@@ -12,6 +12,7 @@
 #include "tokenizer.h"
 #include "tts_backend.h"
 #include "tts_config.h"
+#include "tts_voice_cache.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,12 +24,6 @@
 
 namespace cinder
 {
-
-struct TtsIclRef {
-	std::vector<int32_t> ref_text_ids;
-	std::vector<int32_t> ref_codec_frames; /* [n_ref_frames * num_code_groups] */
-	uint32_t n_ref_frames = 0u;
-};
 
 struct TtsRequest {
 	std::string input;
@@ -46,8 +41,12 @@ struct TtsRequest {
 	uint32_t max_audio_seconds = kDefaultMaxTtsSec;
 	uint64_t seed = 0u;
 	bool has_seed = false;
-	std::optional<std::vector<float>> speaker_embedding; /* WS-5c.2 Base x-vector/ICL hook */
-	std::optional<TtsIclRef> icl_ref;                    /* WS-5c.2 Base ICL hook */
+	std::optional<std::vector<float>>
+		speaker_embedding;            /* Precomputed Base speaker embedding */
+	std::optional<TtsIclRef> icl_ref;     /* Precomputed Base ICL ref */
+	std::vector<float> ref_audio_pcm_24k; /* Base reference PCM (24 kHz mono) */
+	std::string ref_text;                 /* Optional transcript for ICL mode */
+	bool x_vector_only = false;           /* Skip Mimi codec ICL when true */
 	std::function<bool(const float *pcm, size_t n_samples)>
 		on_pcm_chunk; /* return false to cancel */
 	std::function<bool()> should_cancel;
@@ -87,9 +86,30 @@ public:
 		return "none";
 	}
 
+	bool supports_voice_cloning() const
+	{
+		return ready_ && cfg_.is_base() && backend_ && backend_->supports_voice_cloning();
+	}
+
+	/*
+	 * Extract and register a named reusable Base voice profile (speaker embedding +
+	 * optional ICL reference) from mono 24 kHz PCM so subsequent requests can pass
+	 * `voice = name` without re-uploading reference audio.
+	 */
+	int register_voice_profile(const std::string &name, const float *pcm_24k, size_t n_samples,
+	                           std::string_view ref_text, bool x_vector_only,
+	                           std::string *err = nullptr);
+	bool remove_voice_profile(std::string_view name);
+	std::vector<std::shared_ptr<const TtsVoiceProfile>> list_voice_profiles() const;
+	TtsVoiceCacheStats voice_cache_stats() const;
+
 	int synthesize(const TtsRequest &req, TtsResult &out, std::string *err = nullptr);
 
 private:
+	int extract_voice_profile(const float *pcm_24k, size_t n_samples, std::string_view ref_text,
+	                          bool x_vector_only, std::string_view profile_name,
+	                          std::shared_ptr<const TtsVoiceProfile> &out_profile,
+	                          std::string *err);
 	int text_embed_proj(int32_t tid, float *dst, std::string *err) const;
 
 	bool ready_ = false;
@@ -97,6 +117,7 @@ private:
 	Tokenizer tok_;
 	std::unique_ptr<TtsBackend> backend_;
 	TtsHostWeights emb_weights_;
+	TtsVoiceCache voice_cache_{kDefaultTtsVoiceCacheMb * 1024u * 1024u};
 
 	std::vector<float> tts_bos_emb_;
 	std::vector<float> tts_eos_emb_;

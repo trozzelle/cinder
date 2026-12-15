@@ -461,6 +461,8 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 		return 0u; /* ViT widths are unrelated to the text decoder's d_model */
 	if (starts_with(canon, "audio_vlm."))
 		return 0u; /* Audio-in-VLM encoder widths are unrelated to LLM d_model */
+	if (starts_with(canon, "speaker_encoder."))
+		return 0u; /* ECAPA-TDNN Conv1d widths are unrelated to Talker d_model */
 	if (starts_with(canon, "talker.")) {
 		if (canon == "talker.model.text_embedding.weight" ||
 		    canon == "talker.text_projection.linear_fc1.weight" ||
@@ -1677,6 +1679,31 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			get_f32_any(cp, cp, "rope_theta", t.cp_rope_theta);
 		}
 		t.has_small_to_mtp_projection = (t.hidden_size != t.cp_hidden_size);
+
+		if (const JsonValue *se = rt->find("speaker_encoder_config");
+		    se && se->is_object()) {
+			get_u32_any(se, se, "enc_dim", t.spk_enc_dim);
+			get_u32_any(se, se, "sample_rate", t.spk_sample_rate);
+			get_u32_any(se, se, "mel_dim", t.spk_mel_dim);
+			get_u32_any(se, se, "enc_attention_channels", t.spk_attention_channels);
+			get_u32_any(se, se, "enc_res2net_scale", t.spk_res2net_scale);
+			get_u32_any(se, se, "enc_se_channels", t.spk_se_channels);
+			auto parse_u32_arr5 = [](const JsonValue *a, std::array<uint32_t, 5> &dst) {
+				if (!a || !a->is_array() || a->as_array().size() != 5u)
+					return;
+				for (size_t i = 0u; i < 5u; ++i) {
+					if (a->as_array()[i].is_number() &&
+					    a->as_array()[i].as_int(0) > 0)
+						dst[i] = static_cast<uint32_t>(
+							a->as_array()[i].as_int(0));
+				}
+			};
+			parse_u32_arr5(se->find("enc_channels"), t.spk_channels);
+			parse_u32_arr5(se->find("enc_kernel_sizes"), t.spk_kernel_sizes);
+			parse_u32_arr5(se->find("enc_dilations"), t.spk_dilations);
+		}
+		if (t.spk_enc_dim == 0u)
+			t.spk_enc_dim = t.hidden_size;
 
 		if (!t.valid()) {
 			set_err(err, "incomplete or invalid qwen3_tts config.json");
@@ -3664,6 +3691,50 @@ int hf_parse_qwen3_tts_sidecars(const std::string &dir_path, Qwen3TtsConfig &out
 			}
 			get_u32_any(&sc, &sc, "output_sample_rate", out_cfg.output_sample_rate);
 			get_u32_any(&sc, &sc, "decode_upsample_rate", out_cfg.decode_upsample_rate);
+			get_u32_any(&sc, &sc, "input_sample_rate", out_cfg.enc_input_sample_rate);
+			get_u32_any(&sc, &sc, "encode_downsample_rate",
+			            out_cfg.encode_downsample_rate);
+			get_u32_any(&sc, &sc, "encoder_valid_num_quantizers",
+			            out_cfg.enc_valid_num_quantizers);
+			auto parse_u32_arr = [](const JsonValue *a, std::vector<uint32_t> &dst) {
+				if (!a || !a->is_array())
+					return;
+				dst.clear();
+				for (const JsonValue &v : a->as_array()) {
+					if (v.is_number() && v.as_int(0) > 0)
+						dst.push_back(static_cast<uint32_t>(v.as_int(0)));
+				}
+			};
+			if (const JsonValue *ec = sc.find("encoder_config");
+			    ec && ec->is_object()) {
+				get_u32_any(ec, ec, "sampling_rate", out_cfg.enc_input_sample_rate);
+				get_u32_any(ec, ec, "num_semantic_quantizers",
+				            out_cfg.enc_num_semantic_quantizers);
+				get_u32_any(ec, ec, "codebook_size", out_cfg.enc_codebook_size);
+				get_u32_any(ec, ec, "codebook_dim", out_cfg.enc_codebook_dim);
+				get_u32_any(ec, ec, "hidden_size", out_cfg.enc_hidden_size);
+				get_u32_any(ec, ec, "intermediate_size",
+				            out_cfg.enc_intermediate_size);
+				get_u32_any(ec, ec, "num_hidden_layers",
+				            out_cfg.enc_num_hidden_layers);
+				get_u32_any(ec, ec, "num_attention_heads",
+				            out_cfg.enc_num_attention_heads);
+				get_u32_any(ec, ec, "num_key_value_heads",
+				            out_cfg.enc_num_key_value_heads);
+				get_u32_any(ec, ec, "head_dim", out_cfg.enc_head_dim);
+				get_u32_any(ec, ec, "num_filters", out_cfg.enc_num_filters);
+				get_u32_any(ec, ec, "compress", out_cfg.enc_compress);
+				get_u32_any(ec, ec, "kernel_size", out_cfg.enc_kernel_size);
+				get_u32_any(ec, ec, "last_kernel_size",
+				            out_cfg.enc_last_kernel_size);
+				get_u32_any(ec, ec, "residual_kernel_size",
+				            out_cfg.enc_residual_kernel_size);
+				get_u32_any(ec, ec, "sliding_window", out_cfg.enc_sliding_window);
+				get_f32_any(ec, ec, "norm_eps", out_cfg.enc_norm_eps);
+				get_f32_any(ec, ec, "rope_theta", out_cfg.enc_rope_theta);
+				parse_u32_arr(ec->find("upsampling_ratios"),
+				              out_cfg.enc_upsampling_ratios);
+			}
 			if (const JsonValue *dc = sc.find("decoder_config");
 			    dc && dc->is_object()) {
 				get_u32_any(dc, dc, "codebook_dim", out_cfg.dec_codebook_dim);
@@ -3683,17 +3754,6 @@ int hf_parse_qwen3_tts_sidecars(const std::string &dir_path, Qwen3TtsConfig &out
 				get_u32_any(dc, dc, "sliding_window", out_cfg.dec_sliding_window);
 				get_f32_any(dc, dc, "rms_norm_eps", out_cfg.dec_rms_norm_eps);
 				get_f32_any(dc, dc, "rope_theta", out_cfg.dec_rope_theta);
-				auto parse_u32_arr = [](const JsonValue *a,
-				                        std::vector<uint32_t> &dst) {
-					if (!a || !a->is_array())
-						return;
-					dst.clear();
-					for (const JsonValue &v : a->as_array()) {
-						if (v.is_number() && v.as_int(0) > 0)
-							dst.push_back(
-								static_cast<uint32_t>(v.as_int(0)));
-					}
-				};
 				parse_u32_arr(dc->find("upsampling_ratios"),
 				              out_cfg.dec_upsampling_ratios);
 				parse_u32_arr(dc->find("upsample_rates"),
