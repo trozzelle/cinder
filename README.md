@@ -191,6 +191,7 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 | **Llama 4 (text)** | Meta Llama 4 Scout 17B-16E & Maverick 17B-128E text decoders (iRoPE, chunked local attention, post-RoPE weightless QK-norm, NoPE Q temperature tuning, interleaved dense/MoE with pre-expert sigmoid scaling + shared expert, text-only loading of multimodal checkpoints, `<\|eot\|>` / `<\|eom\|>` stop tokens) |
 | **Mistral / Ministral / Mixtral** | Dense, pure & hybrid bounded-ring SWA, Mistral 3 `llama_4_scaling_beta` all-layer Q temperature scaling, Mixtral MoE, `[INST]` & Mistral tool calling |
 | **Gemma 1 / 2 / 3** | Gemma 1, Gemma 2, and Gemma 3 text decoder (4-norm, GeGLU, softcapping, 1:1 / 5:1 bounded-ring SWA, local/global RoPE, QK-norm; multimodal Gemma 3 checkpoints also load their SigLIP vision encoder) |
+| **Gemma 4 (text)** | Google Gemma 4 E2B, E4B, 26B-A4B MoE, and 31B Dense text decoders (5:1 SWA/global with heterogeneous head dims & KV head counts, Proportional global RoPE, `attention_k_eq_v`, weightless `v_norm`, cross-layer KV sharing, double-wide MLP, parallel dense + routed GeGLU MoE, lazy host-mmap stateless token PLE, `layer_scalar`, text-only loading of multimodal checkpoints, `<turn\|>` stop token & `<\|turn>` chat fallback) |
 | **Qwen 2 / 2.5 / 3** | Dense Qwen2, Qwen2.5, and Qwen3 models |
 | **Qwen 3.5 / 3.6** | Hybrid Gated DeltaNet + Full Attention, MoE, embedded MTP |
 | **Qwen 4** | mHC, QSA, PLE, MoE, standalone or embedded MTP |
@@ -199,7 +200,7 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 | **Inkling 2 Mini** | Looped transformer (depth residuals, SiTU MoE) |
 | **Qwen-VL (Qwen3 / 3.5 / 3.6 / 3.8 / 4)** | Vision-language models with 3D MRoPE and DeepStack visual features (images and PDFs) |
 | **Pixtral / Ministral** | Vision-language models with a Pixtral ViT encoder |
-| **Gemma 3 / 4 and LLaVA-SigLIP** | Vision-language models with a SigLIP encoder |
+| **Gemma 3 and LLaVA-SigLIP** | Vision-language models with a SigLIP encoder |
 | **Embeddings & Rerankers** | BERT, RoBERTa / XLM-RoBERTa / BGE-M3, ModernBERT, EmbeddingGemma, Qwen3-Embedding, Qwen3-Reranker |
 
 Vision weights load from Safetensors checkpoints, FITQ files, or a separate GGUF multimodal projector passed with `--mmproj`.
