@@ -27,6 +27,8 @@ std::string hf_parent_dir(const std::string &path);
 std::string hf_strip_prefix(const std::string &raw);
 bool        hf_is_vision_key(const std::string &raw);
 bool        hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon);
+bool hf_is_audio_vlm_key(const std::string &raw);
+bool hf_map_audio_vlm_tensor_name(const std::string &raw, std::string &out_canon);
 bool hf_map_whisper_tensor_name(const std::string &raw, std::string &out_canon);
 bool hf_map_qwen3_tts_tensor_name(const std::string &raw, std::string &out_canon);
 bool        hf_split_quant_suffix(const std::string &name,

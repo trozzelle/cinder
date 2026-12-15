@@ -12,6 +12,7 @@
 #define CINDER_ENGINE_MODEL_CONFIG_H
 
 #include "audio_config.h"
+#include "audio_vlm_config.h"
 #include "tts_config.h"
 
 #include <cmath>
@@ -720,6 +721,8 @@ struct ModelConfig {
 	WhisperConfig whisper;
 	/* Dedicated Qwen3-TTS text-to-speech parameters (arch == ArchKind::Qwen3Tts) */
 	Qwen3TtsConfig tts;
+	/* Multimodal audio-in-VLM encoder parameters (Gemma 4 AudioConformer / Qwen2.5-Omni) */
+	AudioVlmConfig audio_vlm;
 
 	/*
 	 * DeepSeek-family MoE routing (noaux_tc / group_limited_greedy) and expert
@@ -975,6 +978,10 @@ struct ModelConfig {
 	bool is_tts() const
 	{
 		return arch == ArchKind::Qwen3Tts;
+	}
+	bool has_audio_vlm() const
+	{
+		return audio_vlm.enabled();
 	}
 	bool is_bidirectional() const
 	{

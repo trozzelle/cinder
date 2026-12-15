@@ -173,6 +173,9 @@ ENGINE_VIDEO_LDFLAGS := -framework AVFoundation -framework CoreMedia -framework 
 ENGINE_AUDIO_LDFLAGS := $(ENGINE_VIDEO_LDFLAGS) -framework AudioToolbox -framework Foundation
 ENGINE_IMAGE_LDFLAGS := -framework ImageIO -framework CoreGraphics $(ENGINE_VIDEO_LDFLAGS) -framework AudioToolbox -lz
 ENGINE_VISION_LDFLAGS := $(ENGINE_IMAGE_LDFLAGS) -framework Foundation -framework Metal
+ENGINE_AUDIO_VLM_CPU_OBJS := \
+	$(ENGINE_OBJ_DIR)/audio_embed_cache.o \
+	$(ENGINE_OBJ_DIR)/audio_vlm_cpu.o
 ENGINE_WHISPER_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_mel.o \
 	$(ENGINE_OBJ_DIR)/whisper_cpu.o \
@@ -386,6 +389,9 @@ ASAN_VISION_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_vision_embed_cache.o \
 	$(ASAN_OBJ_DIR)/engine_vision_hip.o
 
+ASAN_ENGINE_AUDIO_VLM_CPU_OBJS := \
+	$(ASAN_OBJ_DIR)/engine_audio_embed_cache.o \
+	$(ASAN_OBJ_DIR)/engine_audio_vlm_cpu.o
 ASAN_ENGINE_WHISPER_CPU_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_audio_mel.o \
 	$(ASAN_OBJ_DIR)/engine_whisper_cpu.o \
@@ -636,6 +642,10 @@ $(ASAN_DIR)/test_engine_audio_encode: $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_
 $(ASAN_DIR)/test_engine_whisper_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_audio_vlm_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_audio_mel.o $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_audio_mel.o $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_tts_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -988,6 +998,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_audio_decode \
 	$(ASAN_DIR)/test_engine_audio_encode \
 	$(ASAN_DIR)/test_engine_whisper_cpu \
+	$(ASAN_DIR)/test_engine_audio_vlm_cpu \
 	$(ASAN_DIR)/test_engine_whisper_hip \
 	$(ASAN_DIR)/test_engine_tts_cpu \
 	$(ASAN_DIR)/test_engine_tts_hip \
@@ -1364,6 +1375,10 @@ test-engine-audio-encode: build/test_engine_audio_encode
 test-engine-whisper-cpu: build/test_engine_whisper_cpu
 	./build/test_engine_whisper_cpu
 
+.PHONY: test-engine-audio-vlm-cpu
+test-engine-audio-vlm-cpu: build/test_engine_audio_vlm_cpu
+	./build/test_engine_audio_vlm_cpu
+
 .PHONY: test-engine-tts-cpu
 test-engine-tts-cpu: build/test_engine_tts_cpu
 	./build/test_engine_tts_cpu
@@ -1704,6 +1719,14 @@ $(ENGINE_OBJ_DIR)/audio_mel.o: engine/audio_mel.cpp engine/audio_mel.h engine/au
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/audio_embed_cache.o: engine/audio_embed_cache.cpp engine/audio_embed_cache.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/audio_vlm_cpu.o: engine/audio_vlm_cpu.cpp engine/audio_vlm_backend.h engine/audio_vlm_config.h engine/audio_embed_cache.h engine/audio_mel.h engine/model_store.h engine/quant_format.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/http_multipart.o: engine/http_multipart.cpp engine/http_multipart.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1949,6 +1972,12 @@ build/test_engine_whisper_cpu: tests/test_engine_whisper_cpu.cpp $(ENGINE_STORE_
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_cpu.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -o $@
+	@echo "Built $@"
+
+build/test_engine_audio_vlm_cpu: tests/test_engine_audio_vlm_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/audio_mel.o $(ENGINE_AUDIO_VLM_CPU_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_audio_vlm_cpu.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
 build/test_engine_tts_cpu: tests/test_engine_tts_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) | check-macrdna-sdk

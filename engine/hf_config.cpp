@@ -47,6 +47,11 @@ const JsonValue *pick_text_config(const JsonValue &root)
 {
 	if (const JsonValue *tc = root.find("text_config"); tc && tc->is_object())
 		return tc;
+	if (const JsonValue *th = root.find("thinker_config"); th && th->is_object()) {
+		if (const JsonValue *tc = th->find("text_config"); tc && tc->is_object())
+			return tc;
+		return th;
+	}
 	return &root;
 }
 
@@ -187,6 +192,10 @@ std::string hf_strip_prefix(const std::string &raw)
 			s.erase(0, std::strlen("language_model."));
 			continue;
 		}
+		if (starts_with(s, "thinker.")) {
+			s.erase(0, std::strlen("thinker."));
+			continue;
+		}
 		if (starts_with(s, "model.")) {
 			s.erase(0, std::strlen("model."));
 			continue;
@@ -216,11 +225,46 @@ std::string hf_strip_prefix(const std::string &raw)
 	return s;
 }
 
+bool hf_is_audio_vlm_key(const std::string &raw)
+{
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s.erase(0, std::strlen("model."));
+	if (starts_with(s, "thinker."))
+		s.erase(0, std::strlen("thinker."));
+	return starts_with(s, "audio_tower.") || starts_with(s, "embed_audio.");
+}
+
+bool hf_map_audio_vlm_tensor_name(const std::string &raw, std::string &out_canon)
+{
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s.erase(0, std::strlen("model."));
+	if (starts_with(s, "thinker."))
+		s.erase(0, std::strlen("thinker."));
+	if (starts_with(s, "audio_tower.")) {
+		out_canon = "audio_vlm." + s.substr(std::strlen("audio_tower."));
+		return true;
+	}
+	if (starts_with(s, "embed_audio.embedding_projection.")) {
+		out_canon = "audio_vlm.embed_projection." +
+		            s.substr(std::strlen("embed_audio.embedding_projection."));
+		return true;
+	}
+	if (starts_with(s, "embed_audio.")) {
+		out_canon = "audio_vlm." + s.substr(std::strlen("embed_audio."));
+		return true;
+	}
+	return false;
+}
+
 bool hf_is_vision_key(const std::string &raw)
 {
 	std::string s = raw;
 	if (starts_with(s, "model."))
 		s.erase(0, std::strlen("model."));
+	if (starts_with(s, "thinker."))
+		s.erase(0, std::strlen("thinker."));
 	return starts_with(s, "vision_tower.") || starts_with(s, "visual.") ||
 	       starts_with(s, "vision_model.") || starts_with(s, "mm_projector.") ||
 	       starts_with(s, "multi_modal_projector.") || starts_with(s, "audio_tower.") ||
@@ -415,6 +459,8 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 {
 	if (starts_with(canon, "vision."))
 		return 0u; /* ViT widths are unrelated to the text decoder's d_model */
+	if (starts_with(canon, "audio_vlm."))
+		return 0u; /* Audio-in-VLM encoder widths are unrelated to LLM d_model */
 	if (starts_with(canon, "talker.")) {
 		if (canon == "talker.model.text_embedding.weight" ||
 		    canon == "talker.text_projection.linear_fc1.weight" ||
@@ -1683,7 +1729,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::Qwen4Exp;
 	else if (mtype == "qwen3" || mtype == "qwen3_moe")
 		out_cfg.arch = ArchKind::Qwen3;
-	else if (mtype == "qwen2")
+	else if (mtype == "qwen2" || mtype == "qwen2_5_omni" || mtype == "qwen2_5_omni_thinker" ||
+	         mtype == "qwen2_5_omni_text")
 		out_cfg.arch = ArchKind::Qwen2;
 	else if (mtype == "llama")
 		out_cfg.arch = ArchKind::Llama;
@@ -2426,6 +2473,81 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			if ((mtype == "gemma3" || mtype == "gemma3_text") &&
 			    out_cfg.has_any_swa() && out_cfg.rope_theta_local == 0.0f)
 				out_cfg.rope_theta_local = 10000.0f;
+		}
+
+		/* Parse optional audio_config (Gemma 4 E2B/E4B USM Conformer or Qwen2.5-Omni) */
+		const JsonValue *thinker_cfg = rt->find("thinker_config");
+		if (thinker_cfg && !thinker_cfg->is_object())
+			thinker_cfg = nullptr;
+		const JsonValue *ac = rt->find("audio_config");
+		if ((!ac || !ac->is_object()) && thinker_cfg)
+			ac = thinker_cfg->find("audio_config");
+		if (ac && ac->is_object()) {
+			std::string amtype;
+			if (const JsonValue *mt = ac->find("model_type"); mt && mt->is_string())
+				amtype = mt->as_string();
+			if (out_cfg.arch == ArchKind::Gemma4 || amtype == "gemma4_audio") {
+				AudioVlmConfig &av = out_cfg.audio_vlm;
+				av = AudioVlmConfig{};
+				av.arch = AudioVlmArch::Gemma4Conformer;
+				av.out_hidden_size = out_cfg.d_model;
+				get_u32_any(ac, ac, "hidden_size", av.hidden_size);
+				get_u32_any(ac, ac, "num_hidden_layers", av.num_hidden_layers);
+				get_u32_any(ac, ac, "num_attention_heads", av.num_attention_heads);
+				if (av.num_attention_heads > 0u)
+					av.head_dim = av.hidden_size / av.num_attention_heads;
+				av.intermediate_size = 4u * av.hidden_size;
+				get_u32_any(ac, ac, "intermediate_size", av.intermediate_size);
+				get_u32_any(ac, ac, "conv_kernel_size", av.conv_kernel_size);
+				get_u32_any(ac, ac, "output_proj_dims", av.output_proj_dims);
+				get_u32_any(ac, ac, "attention_chunk_size",
+				            av.attention_chunk_size);
+				get_u32_any(ac, ac, "attention_context_left",
+				            av.attention_context_left);
+				get_u32_any(ac, ac, "attention_context_right",
+				            av.attention_context_right);
+				get_f32_any(ac, ac, "attention_logit_cap", av.attention_logit_cap);
+				get_f32_any(ac, ac, "residual_weight", av.residual_weight);
+				get_f32_any(ac, ac, "rms_norm_eps", av.rms_norm_eps);
+				get_bool_any(ac, ac, "use_clipped_linears", av.use_clipped_linears);
+				if (const JsonValue *sc = ac->find("subsampling_conv_channels");
+				    sc && sc->is_array() && sc->as_array().size() == 2u) {
+					av.subsampling_conv_channels[0] =
+						static_cast<uint32_t>(std::max<int64_t>(
+							1, sc->as_array()[0].as_int(128)));
+					av.subsampling_conv_channels[1] = static_cast<uint32_t>(
+						std::max<int64_t>(1, sc->as_array()[1].as_int(32)));
+				}
+				get_u32_any(ac, ac, "num_mel_bins", av.n_mels);
+				json_i32_any(rt, rt, "audio_token_id", av.audio_token_id);
+				json_i32_any(rt, rt, "boa_token_id", av.boa_token_id);
+				json_i32_any(rt, rt, "eoa_token_id", av.eoa_token_id);
+			} else if (amtype == "qwen2_5_omni_audio_encoder" ||
+			           amtype == "qwen2_audio_encoder") {
+				AudioVlmConfig &av = out_cfg.audio_vlm;
+				av = AudioVlmConfig{};
+				av.arch = AudioVlmArch::Qwen25Omni;
+				av.n_fft = 400u;
+				av.win_length = 400u;
+				av.hop_length = 160u;
+				av.f_min_hz = 0.0f;
+				av.f_max_hz = 8000.0f;
+				av.out_hidden_size = out_cfg.d_model;
+				get_u32_any(ac, ac, "d_model", av.hidden_size);
+				get_u32_any(ac, ac, "encoder_layers", av.num_hidden_layers);
+				get_u32_any(ac, ac, "encoder_attention_heads",
+				            av.num_attention_heads);
+				get_u32_any(ac, ac, "encoder_ffn_dim", av.intermediate_size);
+				get_u32_any(ac, ac, "num_mel_bins", av.n_mels);
+				get_u32_any(ac, ac, "output_dim", av.out_hidden_size);
+				if (av.num_attention_heads > 0u)
+					av.head_dim = av.hidden_size / av.num_attention_heads;
+				const JsonValue *tok_src = thinker_cfg ? thinker_cfg : rt;
+				json_i32_any(tok_src, rt, "audio_token_index", av.audio_token_id);
+				json_i32_any(tok_src, rt, "audio_token_id", av.audio_token_id);
+				json_i32_any(tok_src, rt, "audio_start_token_id", av.boa_token_id);
+				json_i32_any(tok_src, rt, "audio_end_token_id", av.eoa_token_id);
+			}
 		}
 
 		if (out_cfg.arch == ArchKind::Gemma4) {
