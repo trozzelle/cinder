@@ -406,7 +406,7 @@ QuantizeContainer detect_quantize_container(const std::string &path)
 {
 	if (path.empty())
 		return QuantizeContainer::Unknown;
-	struct stat st{};
+	struct stat st = {};
 	if (::stat(path.c_str(), &st) != 0)
 		return QuantizeContainer::Unknown;
 
@@ -683,7 +683,7 @@ int cmd_quantize(const InstallPaths &paths, const std::vector<std::string> &args
 	if (resolved_input.empty())
 		resolved_input = opts.model_arg;
 
-	struct stat in_st{};
+	struct stat in_st = {};
 	if (::stat(resolved_input.c_str(), &in_st) != 0) {
 		std::fprintf(stderr, "cinder quantize: input model not found: '%s'\n",
 		             resolved_input.c_str());
