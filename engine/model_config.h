@@ -251,6 +251,8 @@ enum class PlaneDtype : uint8_t {
 	F8E4M3 = 8,   /* IEEE/OCP FP8 E4M3FN (finite + NaN, bias 7, max 448.0) */
 	I16 = 9,      /* Signed 16-bit integer (EXL3 trellis words / legacy packed signs) */
 	E8M0 = 10,    /* OCP MX E8M0 biased-127 power-of-two scale (1 byte; 0xFF = NaN) */
+	I64 = 11,     /* Signed 64-bit integer (e.g., EAGLE-3 d2t vocab offset table) */
+	Bool = 12,    /* 1-byte boolean mask (e.g., EAGLE-3 t2d vocab mask) */
 };
 
 /*
@@ -278,8 +280,9 @@ inline size_t plane_dtype_bytes(PlaneDtype dt)
 	case PlaneDtype::U8:     return 1u;
 	case PlaneDtype::F8E4M3: return 1u;
 	case PlaneDtype::I16:    return 2u;
-	case PlaneDtype::E8M0:
-		return 1u;
+	case PlaneDtype::E8M0:   return 1u;
+	case PlaneDtype::I64:    return 8u;
+	case PlaneDtype::Bool:   return 1u;
 	default:                 return 0u;
 	}
 }
