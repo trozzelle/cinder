@@ -974,6 +974,7 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 #include "encoder_ops.metal"
 #include "vision_ops.metal"
 #include "whisper_ops.metal"
+#include "tts_ops.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 6 & 7. swiglu_mul, add_residual, zero_f32, concat_2d                       */
