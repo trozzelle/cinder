@@ -17,6 +17,7 @@
 #include <macrdna/metal.h>
 
 #include "artifact_paths.h"
+#include "audio_mel.h"
 #include "metal_ops_embedded.inc"
 #include "tts_backend.h"
 
@@ -125,7 +126,7 @@ struct TtsConv1dParams {
 	uint32_t dilation;
 	uint32_t groups;
 	uint32_t has_bias;
-	uint32_t pad0;
+	uint32_t replicate_pad;
 	uint32_t pad1;
 	uint32_t pad2;
 };
@@ -152,12 +153,63 @@ struct TtsLayerNormParams {
 	uint32_t channels;
 	uint32_t len;
 	float eps;
-	uint32_t pad0;
+	uint32_t in_is_tc;
 };
 
 struct TtsGammaResParams {
 	uint32_t channels;
 	uint32_t len;
+	uint32_t pad0;
+	uint32_t pad1;
+};
+
+struct TtsConv1dReflectParams {
+	uint32_t len;
+	uint32_t out_channels;
+	uint32_t in_channels;
+	uint32_t kernel_size;
+	uint32_t dilation;
+	uint32_t has_bias;
+	uint32_t act_mode;
+	uint32_t in_elem_offset;
+	uint32_t out_elem_offset;
+	uint32_t pad0;
+	uint32_t pad1;
+	uint32_t pad2;
+};
+
+struct TtsVecAddParams {
+	uint32_t count;
+	uint32_t a_elem_offset;
+	uint32_t b_elem_offset;
+	uint32_t dst_elem_offset;
+	uint32_t has_b;
+	uint32_t pad0;
+	uint32_t pad1;
+	uint32_t pad2;
+};
+
+struct TtsChannelLenParams {
+	uint32_t channels;
+	uint32_t len;
+	uint32_t has_res;
+	uint32_t pad0;
+};
+
+struct TtsRopeNeoxParams {
+	uint32_t n_tokens;
+	uint32_t n_heads;
+	uint32_t n_kv_heads;
+	uint32_t head_dim;
+};
+
+struct TtsRvqEncodeParams {
+	uint32_t n_frames;
+	uint32_t num_code_groups;
+	uint32_t codebook_size;
+	uint32_t cb_dim;
+	uint32_t group_idx;
+	uint32_t subtract_residual;
 	uint32_t pad0;
 	uint32_t pad1;
 };
@@ -175,6 +227,11 @@ static_assert(sizeof(TtsConvTranspose1dParams) % 16u == 0u);
 static_assert(sizeof(TtsSnakeParams) % 16u == 0u);
 static_assert(sizeof(TtsLayerNormParams) % 16u == 0u);
 static_assert(sizeof(TtsGammaResParams) % 16u == 0u);
+static_assert(sizeof(TtsConv1dReflectParams) % 16u == 0u);
+static_assert(sizeof(TtsVecAddParams) % 16u == 0u);
+static_assert(sizeof(TtsChannelLenParams) % 16u == 0u);
+static_assert(sizeof(TtsRopeNeoxParams) % 16u == 0u);
+static_assert(sizeof(TtsRvqEncodeParams) % 16u == 0u);
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -295,6 +352,58 @@ struct DevSpeechDecoder {
 	DevConv1d dec_out_conv;
 };
 
+struct DevSeRes2NetBlock {
+	DevConv1d tdnn1;
+	std::vector<DevConv1d> res2;
+	DevConv1d tdnn2;
+	DevConv1d se_conv1;
+	DevConv1d se_conv2;
+};
+
+struct DevSpeakerEncoder {
+	DevConv1d block0;
+	std::array<DevSeRes2NetBlock, 3> blocks;
+	DevConv1d mfa;
+	DevConv1d asp_tdnn;
+	DevConv1d asp_conv;
+	DevConv1d fc;
+};
+
+struct DevMimiResUnit {
+	DevConv1d conv1;
+	DevConv1d conv2;
+};
+
+struct DevMimiTfLayer {
+	id<MTLBuffer> input_ln_w = nil;
+	id<MTLBuffer> input_ln_b = nil;
+	id<MTLBuffer> post_attn_ln_w = nil;
+	id<MTLBuffer> post_attn_ln_b = nil;
+	id<MTLBuffer> attn_scale = nil;
+	id<MTLBuffer> mlp_scale = nil;
+	DevLinear q_proj;
+	DevLinear k_proj;
+	DevLinear v_proj;
+	DevLinear o_proj;
+	DevLinear fc1;
+	DevLinear fc2;
+};
+
+struct DevSpeechEncoder {
+	DevConv1d in_conv;
+	std::vector<DevMimiResUnit> res_units;
+	std::vector<DevConv1d> down_convs;
+	DevConv1d out_conv;
+	std::vector<DevMimiTfLayer> tf_layers;
+	id<MTLBuffer> inv_freq = nil;
+	bool has_downsample = false;
+	DevConv1d downsample;
+	DevLinear sem_in_proj;
+	id<MTLBuffer> sem_codebook = nil;
+	DevLinear ac_in_proj;
+	std::vector<id<MTLBuffer>> ac_codebooks;
+};
+
 struct TtsPsos {
 	id<MTLComputePipelineState> rmsnorm = nil;
 	id<MTLComputePipelineState> qk_norm_rope = nil;
@@ -315,6 +424,16 @@ struct TtsPsos {
 	id<MTLComputePipelineState> gamma_res_add = nil;
 	id<MTLComputePipelineState> res_add = nil;
 	id<MTLComputePipelineState> clamp = nil;
+	id<MTLComputePipelineState> conv1d_reflect = nil;
+	id<MTLComputePipelineState> vec_add = nil;
+	id<MTLComputePipelineState> channel_mean = nil;
+	id<MTLComputePipelineState> se_gate_res = nil;
+	id<MTLComputePipelineState> asp_stats_cat = nil;
+	id<MTLComputePipelineState> asp_pool = nil;
+	id<MTLComputePipelineState> elu = nil;
+	id<MTLComputePipelineState> mimi_causal_conv1d = nil;
+	id<MTLComputePipelineState> rope_neox = nil;
+	id<MTLComputePipelineState> rvq_nearest_l2 = nil;
 };
 
 class Cmd
@@ -470,7 +589,8 @@ public:
 			return -EINVAL;
 		}
 		if (cfg.head_dim > kMaxTtsHeadDim || cfg.cp_head_dim > kMaxTtsHeadDim ||
-		    cfg.dec_head_dim > kMaxTtsHeadDim) {
+		    cfg.dec_head_dim > kMaxTtsHeadDim ||
+		    (cfg.is_base() && cfg.enc_head_dim > kMaxTtsHeadDim)) {
 			set_err(err, "unsupported Qwen3-TTS head_dim for Metal backend (max 512)");
 			return -EINVAL;
 		}
@@ -481,7 +601,7 @@ public:
 		}
 
 		TtsHostWeights w;
-		int rc = tts_load_host_weights(store, cfg, w, err, /*load_clone_encoders=*/false);
+		int rc = tts_load_host_weights(store, cfg, w, err, /*load_clone_encoders=*/true);
 		if (rc != 0)
 			return rc;
 
@@ -889,6 +1009,323 @@ public:
 		}
 	}
 
+	bool supports_voice_cloning() const override
+	{
+		return initialized_ && has_speaker_encoder_ && has_speech_encoder_;
+	}
+
+	int extract_speaker_embedding(const float *pcm_24k, size_t n_samples,
+	                              std::vector<float> &out_embedding,
+	                              std::string *err = nullptr) override
+	{
+		out_embedding.clear();
+		if (!initialized_) {
+			set_err(err, "MetalTtsBackend not initialized");
+			return -EINVAL;
+		}
+		if (!has_speaker_encoder_) {
+			set_err(err, "speaker_encoder weights are not loaded (Base checkpoint "
+			             "required)");
+			return -ENOTSUP;
+		}
+		if (!pcm_24k || n_samples == 0u) {
+			set_err(err, "empty reference PCM for speaker_encoder");
+			return -EINVAL;
+		}
+		for (size_t i = 0u; i < n_samples; ++i) {
+			if (!std::isfinite(pcm_24k[i])) {
+				set_err(err, "reference PCM contains non-finite samples");
+				return -EINVAL;
+			}
+		}
+
+		std::vector<float> mel;
+		uint32_t T = 0u;
+		int rc = audio_compute_qwen3_spk_mel(pcm_24k, n_samples, cfg_.spk_sample_rate,
+		                                     cfg_.spk_mel_dim, cfg_.spk_n_fft,
+		                                     cfg_.spk_hop_length, cfg_.spk_win_length,
+		                                     cfg_.spk_fmin, cfg_.spk_fmax, mel, T, err);
+		if (rc != 0)
+			return rc;
+		if (T == 0u) {
+			set_err(err, "speaker_encoder mel produced 0 frames");
+			return -EINVAL;
+		}
+
+		@autoreleasepool {
+			rc = ensure_spk_scratch(T);
+			if (rc != 0) {
+				set_err(err, rc == -EINVAL
+				                     ? "speaker_encoder buffer length overflow"
+				                     : "failed to allocate Metal speaker_encoder "
+				                       "scratch");
+				return rc;
+			}
+
+			std::memcpy([spk_mel_ contents], mel.data(), mel.size() * sizeof(float));
+
+			Cmd cmd(queue_);
+			id<MTLComputeCommandEncoder> enc = cmd.begin();
+			if (enc == nil)
+				return -EIO;
+
+			/* Block 0: TDNN (reflect-pad k=5 + ReLU) */
+			dispatch_conv1d_reflect(enc, spk_mel_, spk_.block0, spk_x_, T,
+			                        /*act_mode=*/1u, 0u, 0u);
+
+			/* Blocks 1..3: SE-Res2Net blocks */
+			const uint32_t c4 = cfg_.spk_channels[4];
+			uint32_t prev_c = cfg_.spk_channels[0];
+			uint32_t mfa_elem_off = 0u;
+
+			for (size_t b = 0u; b < 3u; ++b) {
+				const DevSeRes2NetBlock &blk = spk_.blocks[b];
+				const uint32_t C = cfg_.spk_channels[b + 1u];
+				const uint32_t S = cfg_.spk_res2net_scale;
+				const uint32_t chunk_c = C / S;
+				const uint32_t chunk_elems = chunk_c * T;
+
+				dispatch_conv1d_reflect(enc, spk_x_, blk.tdnn1, spk_y_, T,
+				                        /*act_mode=*/1u, 0u, 0u);
+
+				dispatch_vec_add(enc, spk_y_, dummy_, spk_r2_, chunk_elems, 0u, 0u,
+				                 0u, false);
+				for (uint32_t s = 1u; s < S; ++s) {
+					const uint32_t s_off = s * chunk_elems;
+					if (s == 1u) {
+						dispatch_conv1d_reflect(enc, spk_y_, blk.res2[0],
+						                        spk_r2_, T, /*act_mode=*/1u,
+						                        s_off, s_off);
+					} else {
+						const uint32_t prev_off = (s - 1u) * chunk_elems;
+						dispatch_vec_add(enc, spk_y_, spk_r2_, spk_slice_,
+						                 chunk_elems, s_off, prev_off, 0u,
+						                 true);
+						dispatch_conv1d_reflect(
+							enc, spk_slice_, blk.res2[s - 1u], spk_r2_,
+							T, /*act_mode=*/1u, 0u, s_off);
+					}
+				}
+
+				dispatch_conv1d_reflect(enc, spk_r2_, blk.tdnn2, spk_y_, T,
+				                        /*act_mode=*/1u, 0u, 0u);
+
+				/* Squeeze-and-Excitation */
+				dispatch_channel_mean(enc, spk_y_, spk_se_mean_, C, T);
+				dispatch_conv1d_reflect(enc, spk_se_mean_, blk.se_conv1,
+				                        spk_se_mid_, 1u, /*act_mode=*/1u, 0u, 0u);
+				dispatch_conv1d_reflect(enc, spk_se_mid_, blk.se_conv2,
+				                        spk_se_gate_, 1u, /*act_mode=*/0u, 0u, 0u);
+				dispatch_se_gate_res(enc, spk_y_, spk_se_gate_, spk_x_, C, T,
+				                     prev_c == C);
+
+				dispatch_vec_add(enc, spk_y_, dummy_, spk_mfa_in_, C * T, 0u, 0u,
+				                 mfa_elem_off, false);
+				mfa_elem_off += C * T;
+
+				std::swap(spk_x_, spk_y_);
+				prev_c = C;
+			}
+
+			/* Multi-layer Feature Aggregation + ASP + FC */
+			dispatch_conv1d_reflect(enc, spk_mfa_in_, spk_.mfa, spk_m_, T,
+			                        /*act_mode=*/1u, 0u, 0u);
+			dispatch_asp_stats_cat(enc, spk_m_, spk_asp_cat_, c4, T);
+			dispatch_conv1d_reflect(enc, spk_asp_cat_, spk_.asp_tdnn, spk_asp_h_, T,
+			                        /*act_mode=*/2u, 0u, 0u);
+			dispatch_conv1d_reflect(enc, spk_asp_h_, spk_.asp_conv, spk_asp_logits_, T,
+			                        /*act_mode=*/0u, 0u, 0u);
+			dispatch_asp_pool(enc, spk_m_, spk_asp_logits_, spk_pooled_, c4, T);
+			dispatch_conv1d_reflect(enc, spk_pooled_, spk_.fc, spk_out_, 1u,
+			                        /*act_mode=*/0u, 0u, 0u);
+
+			rc = cmd.finish();
+			if (rc != 0) {
+				set_err(err, "Metal speaker_encoder command buffer failed");
+				return rc;
+			}
+
+			const uint32_t edim = cfg_.resolved_spk_enc_dim();
+			out_embedding.resize(edim);
+			std::memcpy(out_embedding.data(), [spk_out_ contents],
+			            static_cast<size_t>(edim) * sizeof(float));
+			return 0;
+		}
+	}
+
+	int encode_audio_codes(const float *pcm_24k, size_t n_samples,
+	                       std::vector<int32_t> &out_codes, uint32_t &out_n_frames,
+	                       std::string *err = nullptr) override
+	{
+		out_codes.clear();
+		out_n_frames = 0u;
+		if (!initialized_) {
+			set_err(err, "MetalTtsBackend not initialized");
+			return -EINVAL;
+		}
+		if (!has_speech_encoder_) {
+			set_err(err, "speech_tokenizer encoder weights are not loaded (Base "
+			             "checkpoint required)");
+			return -ENOTSUP;
+		}
+		if (!pcm_24k || n_samples == 0u) {
+			set_err(err, "empty reference PCM for speech_tokenizer encoder");
+			return -EINVAL;
+		}
+		if (n_samples >
+		    static_cast<size_t>(kMaxMaxRefAudioSec) * cfg_.enc_input_sample_rate) {
+			set_err(err, "reference audio exceeds maximum sample count");
+			return -EINVAL;
+		}
+		for (size_t i = 0u; i < n_samples; ++i) {
+			if (!std::isfinite(pcm_24k[i])) {
+				set_err(err, "reference PCM contains non-finite samples");
+				return -EINVAL;
+			}
+		}
+
+		const uint32_t in_T = static_cast<uint32_t>(n_samples);
+
+		@autoreleasepool {
+			int rc = ensure_enc_scratch(in_T);
+			if (rc != 0) {
+				set_err(err, rc == -EINVAL
+				                     ? "encode_audio_codes length overflow"
+				                     : "failed to allocate Metal speech_encoder "
+				                       "scratch");
+				return rc;
+			}
+
+			std::memcpy([enc_a_ contents], pcm_24k, n_samples * sizeof(float));
+
+			Cmd cmd(queue_);
+			id<MTLComputeCommandEncoder> enc = cmd.begin();
+			if (enc == nil)
+				return -EIO;
+
+			/* 1. SEANet causal encoder */
+			uint32_t cur_T = in_T;
+			uint32_t cur_C = cfg_.enc_num_filters;
+			dispatch_mimi_causal_conv1d(enc, enc_a_, enc_.in_conv, enc_b_, cur_T,
+			                            cur_T);
+			std::swap(enc_a_, enc_b_);
+
+			for (size_t s = 0u; s < enc_.res_units.size(); ++s) {
+				const uint32_t mid_c = cur_C / cfg_.enc_compress;
+				const uint32_t r = enc_.down_convs[s].stride;
+				const uint32_t next_C = cur_C * 2u;
+				const uint32_t next_T = (cur_T + r - 1u) / r;
+
+				dispatch_elu(enc, enc_a_, enc_b_, cur_C * cur_T);
+				dispatch_mimi_causal_conv1d(enc, enc_b_, enc_.res_units[s].conv1,
+				                            enc_c_, cur_T, cur_T);
+				dispatch_elu(enc, enc_c_, enc_c_, mid_c * cur_T);
+				dispatch_mimi_causal_conv1d(enc, enc_c_, enc_.res_units[s].conv2,
+				                            enc_b_, cur_T, cur_T);
+				dispatch_res_add(enc, enc_b_, enc_a_, cur_C * cur_T);
+
+				dispatch_elu(enc, enc_a_, enc_a_, cur_C * cur_T);
+				dispatch_mimi_causal_conv1d(enc, enc_a_, enc_.down_convs[s], enc_b_,
+				                            cur_T, next_T);
+				std::swap(enc_a_, enc_b_);
+				cur_C = next_C;
+				cur_T = next_T;
+			}
+
+			dispatch_elu(enc, enc_a_, enc_a_, cur_C * cur_T);
+			dispatch_mimi_causal_conv1d(enc, enc_a_, enc_.out_conv, enc_b_, cur_T,
+			                            cur_T);
+
+			/* 2. Causal encoder transformer ([T, enc_hidden_size]) */
+			const uint32_t H = cfg_.enc_hidden_size;
+			dispatch_transpose(enc, enc_b_, enc_tf_state_, H, cur_T);
+
+			for (uint32_t l = 0u; l < cfg_.enc_num_hidden_layers; ++l) {
+				if (l > 0u && (l % kLayersPerCommandBuffer) == 0u) {
+					cmd.flush();
+					enc = cmd.begin();
+					if (enc == nil)
+						return -EIO;
+				}
+				const DevMimiTfLayer &lw = enc_.tf_layers[l];
+				dispatch_layernorm(enc, enc_tf_state_, lw.input_ln_w, lw.input_ln_b,
+				                   enc_tf_norm_, H, cur_T, cfg_.enc_norm_eps,
+				                   /*in_is_tc=*/true);
+				dispatch_linear(enc, enc_tf_norm_, lw.q_proj, enc_tf_q_, cur_T,
+				                false);
+				dispatch_linear(enc, enc_tf_norm_, lw.k_proj, enc_tf_k_, cur_T,
+				                false);
+				dispatch_linear(enc, enc_tf_norm_, lw.v_proj, enc_tf_v_, cur_T,
+				                false);
+				dispatch_rope_neox(enc, enc_tf_q_, enc_tf_k_, enc_.inv_freq, cur_T,
+				                   cfg_.enc_num_attention_heads,
+				                   cfg_.enc_num_key_value_heads, cfg_.enc_head_dim);
+				dispatch_gqa_attn(enc, enc_tf_q_, enc_tf_k_, enc_tf_v_,
+				                  enc_tf_attn_, cur_T, /*start_pos=*/0u, cur_T,
+				                  cfg_.enc_num_attention_heads,
+				                  cfg_.enc_num_key_value_heads, cfg_.enc_head_dim,
+				                  cfg_.enc_sliding_window);
+				dispatch_linear(enc, enc_tf_attn_, lw.o_proj, enc_tf_tmp_, cur_T,
+				                false);
+				dispatch_layer_scale_add(enc, enc_tf_tmp_, lw.attn_scale,
+				                         enc_tf_state_, cur_T, H);
+
+				dispatch_layernorm(enc, enc_tf_state_, lw.post_attn_ln_w,
+				                   lw.post_attn_ln_b, enc_tf_norm_, H, cur_T,
+				                   cfg_.enc_norm_eps, /*in_is_tc=*/true);
+				dispatch_linear(enc, enc_tf_norm_, lw.fc1, enc_tf_mlp_, cur_T,
+				                false);
+				dispatch_gelu_exact(enc, enc_tf_mlp_,
+				                    cur_T * cfg_.enc_intermediate_size);
+				dispatch_linear(enc, enc_tf_mlp_, lw.fc2, enc_tf_tmp_, cur_T,
+				                false);
+				dispatch_layer_scale_add(enc, enc_tf_tmp_, lw.mlp_scale,
+				                         enc_tf_state_, cur_T, H);
+			}
+
+			/* 3. Optional 25 Hz -> 12.5 Hz causal downsample */
+			id<MTLBuffer> latent_tc = enc_tf_state_;
+			uint32_t T_out = cur_T;
+			if (enc_.has_downsample) {
+				const uint32_t ds = enc_.downsample.stride;
+				T_out = (cur_T + ds - 1u) / ds;
+				dispatch_transpose(enc, enc_tf_state_, enc_a_, cur_T, H);
+				dispatch_mimi_causal_conv1d(enc, enc_a_, enc_.downsample, enc_b_,
+				                            cur_T, T_out, /*replicate_pad=*/true);
+				dispatch_transpose(enc, enc_b_, enc_latent_tc_, H, T_out);
+				latent_tc = enc_latent_tc_;
+			}
+
+			/* 4. Split semantic + acoustic RVQ quantization */
+			const uint32_t G = cfg_.num_code_groups;
+			const uint32_t cb_size = cfg_.enc_codebook_size;
+			const uint32_t cb_dim = cfg_.enc_codebook_dim;
+
+			dispatch_linear(enc, latent_tc, enc_.sem_in_proj, enc_sem_z_, T_out, false);
+			dispatch_linear(enc, latent_tc, enc_.ac_in_proj, enc_ac_z_, T_out, false);
+
+			dispatch_rvq_nearest_l2(enc, enc_sem_z_, enc_.sem_codebook, enc_codes_,
+			                        T_out, G, cb_size, cb_dim, 0u, false);
+			for (uint32_t g = 0u; g < G - 1u; ++g) {
+				dispatch_rvq_nearest_l2(enc, enc_ac_z_, enc_.ac_codebooks[g],
+				                        enc_codes_, T_out, G, cb_size, cb_dim,
+				                        g + 1u, true);
+			}
+
+			rc = cmd.finish();
+			if (rc != 0) {
+				set_err(err, "Metal speech_encoder command buffer failed");
+				return rc;
+			}
+
+			out_n_frames = T_out;
+			out_codes.resize(static_cast<size_t>(T_out) * G);
+			std::memcpy(out_codes.data(), [enc_codes_ contents],
+			            out_codes.size() * sizeof(int32_t));
+			return 0;
+		}
+	}
+
 private:
 	int load_metallib_file(const std::string &path)
 	{
@@ -975,6 +1412,16 @@ private:
 			{"tts_gamma_res_add_f32", &TtsPsos::gamma_res_add},
 			{"tts_res_add_f32", &TtsPsos::res_add},
 			{"tts_clamp_f32", &TtsPsos::clamp},
+			{"tts_conv1d_reflect_f32", &TtsPsos::conv1d_reflect},
+			{"tts_vec_add_f32", &TtsPsos::vec_add},
+			{"tts_channel_mean_f32", &TtsPsos::channel_mean},
+			{"tts_se_gate_res_f32", &TtsPsos::se_gate_res},
+			{"tts_asp_stats_cat_f32", &TtsPsos::asp_stats_cat},
+			{"tts_asp_pool_f32", &TtsPsos::asp_pool},
+			{"tts_elu_f32", &TtsPsos::elu},
+			{"tts_mimi_causal_conv1d_f32", &TtsPsos::mimi_causal_conv1d},
+			{"tts_rope_neox_f32", &TtsPsos::rope_neox},
+			{"tts_rvq_nearest_l2_f32", &TtsPsos::rvq_nearest_l2},
 		};
 		for (const Spec &s : specs) {
 			psos_.*(s.slot) = make_pso(s.name);
@@ -1209,6 +1656,120 @@ private:
 			rc = upload_snake(dsrc.dec_out_snake, out_dim, dec_.dec_out_snake);
 		if (rc == 0)
 			rc = upload_conv1d(dsrc.dec_out_conv, dec_.dec_out_conv);
+
+		/* Optional Base speaker_encoder (FP32 weights) */
+		if (rc == 0 && w.has_speaker_encoder) {
+			const TtsSpeakerEncoderWeights &ssrc = w.speaker_encoder;
+			rc = upload_conv1d(ssrc.block0, spk_.block0);
+			for (size_t b = 0u; rc == 0 && b < 3u; ++b) {
+				const TtsSeRes2NetBlockWeights &bs = ssrc.blocks[b];
+				DevSeRes2NetBlock &bd = spk_.blocks[b];
+				rc = upload_conv1d(bs.tdnn1, bd.tdnn1);
+				bd.res2.resize(bs.res2.size());
+				for (size_t s = 0u; rc == 0 && s < bs.res2.size(); ++s)
+					rc = upload_conv1d(bs.res2[s], bd.res2[s]);
+				if (rc == 0)
+					rc = upload_conv1d(bs.tdnn2, bd.tdnn2);
+				if (rc == 0)
+					rc = upload_conv1d(bs.se_conv1, bd.se_conv1);
+				if (rc == 0)
+					rc = upload_conv1d(bs.se_conv2, bd.se_conv2);
+			}
+			if (rc == 0)
+				rc = upload_conv1d(ssrc.mfa, spk_.mfa);
+			if (rc == 0)
+				rc = upload_conv1d(ssrc.asp_tdnn, spk_.asp_tdnn);
+			if (rc == 0)
+				rc = upload_conv1d(ssrc.asp_conv, spk_.asp_conv);
+			if (rc == 0)
+				rc = upload_conv1d(ssrc.fc, spk_.fc);
+			if (rc == 0)
+				has_speaker_encoder_ = true;
+		}
+
+		/* Optional Base speech_tokenizer encoder (FP32 weights) */
+		if (rc == 0 && w.has_speech_encoder) {
+			const TtsSpeechEncoderWeights &esrc = w.speech_encoder;
+			rc = upload_conv1d(esrc.in_conv, enc_.in_conv);
+			enc_.res_units.resize(esrc.res_units.size());
+			enc_.down_convs.resize(esrc.down_convs.size());
+			for (size_t s = 0u; rc == 0 && s < esrc.res_units.size(); ++s) {
+				rc = upload_conv1d(esrc.res_units[s].conv1,
+				                   enc_.res_units[s].conv1);
+				if (rc == 0)
+					rc = upload_conv1d(esrc.res_units[s].conv2,
+					                   enc_.res_units[s].conv2);
+				if (rc == 0)
+					rc = upload_conv1d(esrc.down_convs[s], enc_.down_convs[s]);
+			}
+			if (rc == 0)
+				rc = upload_conv1d(esrc.out_conv, enc_.out_conv);
+
+			enc_.tf_layers.resize(esrc.tf_layers.size());
+			for (size_t l = 0u; rc == 0 && l < esrc.tf_layers.size(); ++l) {
+				const TtsMimiTransformerLayerWeights &ls = esrc.tf_layers[l];
+				DevMimiTfLayer &ld = enc_.tf_layers[l];
+				rc = upload_f32(ls.input_ln_w, ld.input_ln_w);
+				if (rc == 0)
+					rc = upload_f32(ls.input_ln_b, ld.input_ln_b);
+				if (rc == 0)
+					rc = upload_f32(ls.post_attn_ln_w, ld.post_attn_ln_w);
+				if (rc == 0)
+					rc = upload_f32(ls.post_attn_ln_b, ld.post_attn_ln_b);
+				if (rc == 0)
+					rc = upload_f32(ls.attn_scale, ld.attn_scale);
+				if (rc == 0)
+					rc = upload_f32(ls.mlp_scale, ld.mlp_scale);
+				if (rc == 0)
+					rc = upload_linear(ls.q_proj, true, ld.q_proj);
+				if (rc == 0)
+					rc = upload_linear(ls.k_proj, true, ld.k_proj);
+				if (rc == 0)
+					rc = upload_linear(ls.v_proj, true, ld.v_proj);
+				if (rc == 0)
+					rc = upload_linear(ls.o_proj, true, ld.o_proj);
+				if (rc == 0)
+					rc = upload_linear(ls.fc1, true, ld.fc1);
+				if (rc == 0)
+					rc = upload_linear(ls.fc2, true, ld.fc2);
+			}
+			if (rc == 0)
+				rc = upload_f32(
+					build_inv_freq(cfg_.enc_head_dim, cfg_.enc_rope_theta),
+					enc_.inv_freq);
+
+			enc_.has_downsample = esrc.has_downsample;
+			if (rc == 0 && enc_.has_downsample)
+				rc = upload_conv1d(esrc.downsample, enc_.downsample);
+
+			/* tts_mimi_causal_conv1d_f32 implements dilation 1 only. */
+			if (rc == 0) {
+				bool dil_ok =
+					enc_.in_conv.dilation == 1u &&
+					enc_.out_conv.dilation == 1u &&
+					(!enc_.has_downsample || enc_.downsample.dilation == 1u);
+				for (const DevConv1d &c : enc_.down_convs)
+					dil_ok = dil_ok && c.dilation == 1u;
+				for (const auto &ru : enc_.res_units)
+					dil_ok = dil_ok && ru.conv1.dilation == 1u &&
+					         ru.conv2.dilation == 1u;
+				if (!dil_ok)
+					rc = -EINVAL; /* mimi_causal_conv1d is dilation-1 only */
+			}
+
+			if (rc == 0)
+				rc = upload_linear(esrc.sem_in_proj, true, enc_.sem_in_proj);
+			if (rc == 0)
+				rc = upload_f32(esrc.sem_codebook, enc_.sem_codebook);
+			if (rc == 0)
+				rc = upload_linear(esrc.ac_in_proj, true, enc_.ac_in_proj);
+			enc_.ac_codebooks.resize(esrc.ac_codebooks.size(), nil);
+			for (size_t g = 0u; rc == 0 && g < esrc.ac_codebooks.size(); ++g)
+				rc = upload_f32(esrc.ac_codebooks[g], enc_.ac_codebooks[g]);
+
+			if (rc == 0)
+				has_speech_encoder_ = true;
+		}
 		return rc;
 	}
 
@@ -1541,6 +2102,219 @@ private:
 		return 0;
 	}
 
+	int ensure_spk_scratch(uint32_t n_frames)
+	{
+		if (n_frames <= cap_spk_frames_)
+			return 0;
+
+		const uint64_t T = n_frames;
+		const uint32_t max_c = std::max({cfg_.spk_channels[0], cfg_.spk_channels[1],
+		                                 cfg_.spk_channels[2], cfg_.spk_channels[3]});
+		const uint32_t S = cfg_.spk_res2net_scale;
+		const uint32_t max_chunk_c =
+			std::max({cfg_.spk_channels[1] / S, cfg_.spk_channels[2] / S,
+		                  cfg_.spk_channels[3] / S});
+		const uint64_t c4 = cfg_.spk_channels[4];
+		const uint64_t edim = cfg_.resolved_spk_enc_dim();
+
+		uint64_t mel_elems = 0u;
+		uint64_t xy_elems = 0u;
+		uint64_t slice_elems = 0u;
+		uint64_t c4_elems = 0u;
+		uint64_t asp_cat_elems = 0u;
+		uint64_t asp_h_elems = 0u;
+		uint64_t pooled_elems = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(cfg_.spk_mel_dim), T,
+		                           &mel_elems) ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(max_c), T, &xy_elems) ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(max_chunk_c), T, &slice_elems) ||
+		    __builtin_mul_overflow(c4, T, &c4_elems) ||
+		    __builtin_mul_overflow(uint64_t{3u}, c4_elems, &asp_cat_elems) ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(cfg_.spk_attention_channels), T,
+		                           &asp_h_elems) ||
+		    __builtin_mul_overflow(uint64_t{2u}, c4, &pooled_elems)) {
+			return -EINVAL;
+		}
+
+		const NSUInteger max_buf_len = [device_ maxBufferLength];
+		size_t mel_bytes = 0u;
+		size_t xy_bytes = 0u;
+		size_t slice_bytes = 0u;
+		size_t se_c_bytes = 0u;
+		size_t se_mid_bytes = 0u;
+		size_t c4_bytes = 0u;
+		size_t asp_cat_bytes = 0u;
+		size_t asp_h_bytes = 0u;
+		size_t pooled_bytes = 0u;
+		size_t out_bytes = 0u;
+		if (!checked_buf_bytes(mel_elems, sizeof(float), max_buf_len, mel_bytes) ||
+		    !checked_buf_bytes(xy_elems, sizeof(float), max_buf_len, xy_bytes) ||
+		    !checked_buf_bytes(slice_elems, sizeof(float), max_buf_len, slice_bytes) ||
+		    !checked_buf_bytes(max_c, sizeof(float), max_buf_len, se_c_bytes) ||
+		    !checked_buf_bytes(cfg_.spk_se_channels, sizeof(float), max_buf_len,
+		                       se_mid_bytes) ||
+		    !checked_buf_bytes(c4_elems, sizeof(float), max_buf_len, c4_bytes) ||
+		    !checked_buf_bytes(asp_cat_elems, sizeof(float), max_buf_len, asp_cat_bytes) ||
+		    !checked_buf_bytes(asp_h_elems, sizeof(float), max_buf_len, asp_h_bytes) ||
+		    !checked_buf_bytes(pooled_elems, sizeof(float), max_buf_len, pooled_bytes) ||
+		    !checked_buf_bytes(edim, sizeof(float), max_buf_len, out_bytes)) {
+			return -EINVAL;
+		}
+
+		release_spk_scratch();
+
+		spk_mel_ = new_shared(mel_bytes);
+		spk_x_ = new_shared(xy_bytes);
+		spk_y_ = new_shared(xy_bytes);
+		spk_r2_ = new_shared(xy_bytes);
+		spk_slice_ = new_shared(slice_bytes);
+		spk_se_mean_ = new_shared(se_c_bytes);
+		spk_se_mid_ = new_shared(se_mid_bytes);
+		spk_se_gate_ = new_shared(se_c_bytes);
+		spk_mfa_in_ = new_shared(c4_bytes);
+		spk_m_ = new_shared(c4_bytes);
+		spk_asp_cat_ = new_shared(asp_cat_bytes);
+		spk_asp_h_ = new_shared(asp_h_bytes);
+		spk_asp_logits_ = new_shared(c4_bytes);
+		spk_pooled_ = new_shared(pooled_bytes);
+		spk_out_ = new_shared(out_bytes);
+
+		id<MTLBuffer> bufs[] = {
+			spk_mel_,     spk_x_,      spk_y_,          spk_r2_,     spk_slice_,
+			spk_se_mean_, spk_se_mid_, spk_se_gate_,    spk_mfa_in_, spk_m_,
+			spk_asp_cat_, spk_asp_h_,  spk_asp_logits_, spk_pooled_, spk_out_,
+		};
+		for (id<MTLBuffer> b : bufs) {
+			if (b == nil) {
+				release_spk_scratch();
+				return -ENOMEM;
+			}
+		}
+		cap_spk_frames_ = n_frames;
+		return 0;
+	}
+
+	int ensure_enc_scratch(uint32_t n_samples)
+	{
+		if (n_samples <= cap_enc_samples_)
+			return 0;
+
+		uint32_t cur_T = n_samples;
+		uint32_t cur_C = cfg_.enc_num_filters;
+		uint64_t max_seanet_elems =
+			std::max<uint64_t>(n_samples, static_cast<uint64_t>(cur_C) * cur_T);
+		uint64_t max_mid_elems = 1u;
+		for (size_t s = 0u; s < enc_.down_convs.size(); ++s) {
+			const uint32_t r = enc_.down_convs[s].stride;
+			const uint32_t next_T = (cur_T + r - 1u) / r;
+			const uint32_t next_C = cur_C * 2u;
+			uint64_t e_cur = 0u;
+			uint64_t e_next = 0u;
+			if (__builtin_mul_overflow(static_cast<uint64_t>(cur_C), cur_T, &e_cur) ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(next_C), next_T,
+			                           &e_next)) {
+				return -EINVAL;
+			}
+			max_seanet_elems = std::max({max_seanet_elems, e_cur, e_next});
+			max_mid_elems = std::max<uint64_t>(
+				max_mid_elems,
+				static_cast<uint64_t>(cur_C / cfg_.enc_compress) * cur_T);
+			cur_T = next_T;
+			cur_C = next_C;
+		}
+
+		const uint64_t tf_T = cur_T;
+		const uint64_t H = cfg_.enc_hidden_size;
+		uint64_t tf_h_elems = 0u;
+		if (__builtin_mul_overflow(H, tf_T, &tf_h_elems))
+			return -EINVAL;
+		max_seanet_elems = std::max(max_seanet_elems, tf_h_elems);
+
+		const uint64_t T_out =
+			enc_.has_downsample
+				? ((tf_T + enc_.downsample.stride - 1u) / enc_.downsample.stride)
+				: tf_T;
+
+		uint64_t q_dim = 0u;
+		uint64_t kv_dim = 0u;
+		uint64_t tf_q_elems = 0u;
+		uint64_t tf_kv_elems = 0u;
+		uint64_t tf_mlp_elems = 0u;
+		uint64_t lat_elems = 0u;
+		uint64_t cb_elems = 0u;
+		uint64_t code_elems = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(cfg_.enc_num_attention_heads),
+		                           static_cast<uint64_t>(cfg_.enc_head_dim), &q_dim) ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(cfg_.enc_num_key_value_heads),
+		                           static_cast<uint64_t>(cfg_.enc_head_dim), &kv_dim) ||
+		    __builtin_mul_overflow(tf_T, q_dim, &tf_q_elems) ||
+		    __builtin_mul_overflow(tf_T, kv_dim, &tf_kv_elems) ||
+		    __builtin_mul_overflow(tf_T, static_cast<uint64_t>(cfg_.enc_intermediate_size),
+		                           &tf_mlp_elems) ||
+		    __builtin_mul_overflow(T_out, H, &lat_elems) ||
+		    __builtin_mul_overflow(T_out, static_cast<uint64_t>(cfg_.enc_codebook_dim),
+		                           &cb_elems) ||
+		    __builtin_mul_overflow(T_out, static_cast<uint64_t>(cfg_.num_code_groups),
+		                           &code_elems)) {
+			return -EINVAL;
+		}
+
+		const NSUInteger max_buf_len = [device_ maxBufferLength];
+		size_t seanet_bytes = 0u;
+		size_t mid_bytes = 0u;
+		size_t tf_h_bytes = 0u;
+		size_t tf_q_bytes = 0u;
+		size_t tf_kv_bytes = 0u;
+		size_t tf_mlp_bytes = 0u;
+		size_t lat_bytes = 0u;
+		size_t cb_bytes = 0u;
+		size_t code_bytes = 0u;
+		if (!checked_buf_bytes(max_seanet_elems, sizeof(float), max_buf_len,
+		                       seanet_bytes) ||
+		    !checked_buf_bytes(max_mid_elems, sizeof(float), max_buf_len, mid_bytes) ||
+		    !checked_buf_bytes(tf_h_elems, sizeof(float), max_buf_len, tf_h_bytes) ||
+		    !checked_buf_bytes(tf_q_elems, sizeof(float), max_buf_len, tf_q_bytes) ||
+		    !checked_buf_bytes(tf_kv_elems, sizeof(float), max_buf_len, tf_kv_bytes) ||
+		    !checked_buf_bytes(tf_mlp_elems, sizeof(float), max_buf_len, tf_mlp_bytes) ||
+		    !checked_buf_bytes(lat_elems, sizeof(float), max_buf_len, lat_bytes) ||
+		    !checked_buf_bytes(cb_elems, sizeof(float), max_buf_len, cb_bytes) ||
+		    !checked_buf_bytes(code_elems, sizeof(int32_t), max_buf_len, code_bytes)) {
+			return -EINVAL;
+		}
+
+		release_enc_scratch();
+
+		enc_a_ = new_shared(seanet_bytes);
+		enc_b_ = new_shared(seanet_bytes);
+		enc_c_ = new_shared(mid_bytes);
+		enc_tf_state_ = new_shared(tf_h_bytes);
+		enc_tf_norm_ = new_shared(tf_h_bytes);
+		enc_tf_q_ = new_shared(tf_q_bytes);
+		enc_tf_k_ = new_shared(tf_kv_bytes);
+		enc_tf_v_ = new_shared(tf_kv_bytes);
+		enc_tf_attn_ = new_shared(tf_q_bytes);
+		enc_tf_tmp_ = new_shared(tf_h_bytes);
+		enc_tf_mlp_ = new_shared(tf_mlp_bytes);
+		enc_latent_tc_ = new_shared(lat_bytes);
+		enc_sem_z_ = new_shared(cb_bytes);
+		enc_ac_z_ = new_shared(cb_bytes);
+		enc_codes_ = new_shared(code_bytes);
+
+		id<MTLBuffer> bufs[] = {
+			enc_a_,      enc_b_,         enc_c_,     enc_tf_state_, enc_tf_norm_,
+			enc_tf_q_,   enc_tf_k_,      enc_tf_v_,  enc_tf_attn_,  enc_tf_tmp_,
+			enc_tf_mlp_, enc_latent_tc_, enc_sem_z_, enc_ac_z_,     enc_codes_,
+		};
+		for (id<MTLBuffer> b : bufs) {
+			if (b == nil) {
+				release_enc_scratch();
+				return -ENOMEM;
+			}
+		}
+		cap_enc_samples_ = n_samples;
+		return 0;
+	}
+
 	void release_linear(DevLinear &l)
 	{
 		release_buf(l.w);
@@ -1614,11 +2388,37 @@ private:
 		cap_dec_frames_ = 0u;
 	}
 
+	void release_spk_scratch()
+	{
+		id<MTLBuffer> *bufs[] = {
+			&spk_mel_,     &spk_x_,      &spk_y_,          &spk_r2_,     &spk_slice_,
+			&spk_se_mean_, &spk_se_mid_, &spk_se_gate_,    &spk_mfa_in_, &spk_m_,
+			&spk_asp_cat_, &spk_asp_h_,  &spk_asp_logits_, &spk_pooled_, &spk_out_,
+		};
+		for (auto *b : bufs)
+			release_buf(*b);
+		cap_spk_frames_ = 0u;
+	}
+
+	void release_enc_scratch()
+	{
+		id<MTLBuffer> *bufs[] = {
+			&enc_a_,      &enc_b_,         &enc_c_,     &enc_tf_state_, &enc_tf_norm_,
+			&enc_tf_q_,   &enc_tf_k_,      &enc_tf_v_,  &enc_tf_attn_,  &enc_tf_tmp_,
+			&enc_tf_mlp_, &enc_latent_tc_, &enc_sem_z_, &enc_ac_z_,     &enc_codes_,
+		};
+		for (auto *b : bufs)
+			release_buf(*b);
+		cap_enc_samples_ = 0u;
+	}
+
 	void unload()
 	{
 		@autoreleasepool {
 			release_talker_scratch();
 			release_dec_scratch();
+			release_spk_scratch();
+			release_enc_scratch();
 
 			for (auto &b : talker_k_)
 				release_buf(b);
@@ -1700,6 +2500,58 @@ private:
 			dec_.dec_blocks.clear();
 			release_snake(dec_.dec_out_snake);
 			release_conv1d(dec_.dec_out_conv);
+
+			release_conv1d(spk_.block0);
+			for (auto &blk : spk_.blocks) {
+				release_conv1d(blk.tdnn1);
+				for (auto &c : blk.res2)
+					release_conv1d(c);
+				blk.res2.clear();
+				release_conv1d(blk.tdnn2);
+				release_conv1d(blk.se_conv1);
+				release_conv1d(blk.se_conv2);
+			}
+			release_conv1d(spk_.mfa);
+			release_conv1d(spk_.asp_tdnn);
+			release_conv1d(spk_.asp_conv);
+			release_conv1d(spk_.fc);
+			has_speaker_encoder_ = false;
+
+			release_conv1d(enc_.in_conv);
+			for (auto &ru : enc_.res_units) {
+				release_conv1d(ru.conv1);
+				release_conv1d(ru.conv2);
+			}
+			enc_.res_units.clear();
+			for (auto &dc : enc_.down_convs)
+				release_conv1d(dc);
+			enc_.down_convs.clear();
+			release_conv1d(enc_.out_conv);
+			for (auto &lw : enc_.tf_layers) {
+				release_buf(lw.input_ln_w);
+				release_buf(lw.input_ln_b);
+				release_buf(lw.post_attn_ln_w);
+				release_buf(lw.post_attn_ln_b);
+				release_buf(lw.attn_scale);
+				release_buf(lw.mlp_scale);
+				release_linear(lw.q_proj);
+				release_linear(lw.k_proj);
+				release_linear(lw.v_proj);
+				release_linear(lw.o_proj);
+				release_linear(lw.fc1);
+				release_linear(lw.fc2);
+			}
+			enc_.tf_layers.clear();
+			release_buf(enc_.inv_freq);
+			release_conv1d(enc_.downsample);
+			enc_.has_downsample = false;
+			release_linear(enc_.sem_in_proj);
+			release_buf(enc_.sem_codebook);
+			release_linear(enc_.ac_in_proj);
+			for (auto &cb : enc_.ac_codebooks)
+				release_buf(cb);
+			enc_.ac_codebooks.clear();
+			has_speech_encoder_ = false;
 		}
 		initialized_ = false;
 	}
@@ -1727,6 +2579,16 @@ private:
 				&psos_.gamma_res_add,
 				&psos_.res_add,
 				&psos_.clamp,
+				&psos_.conv1d_reflect,
+				&psos_.vec_add,
+				&psos_.channel_mean,
+				&psos_.se_gate_res,
+				&psos_.asp_stats_cat,
+				&psos_.asp_pool,
+				&psos_.elu,
+				&psos_.mimi_causal_conv1d,
+				&psos_.rope_neox,
+				&psos_.rvq_nearest_l2,
 			};
 			for (auto *p : all)
 				release_pso(*p);
@@ -2005,13 +2867,13 @@ private:
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
-	void dispatch_layernorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in_ct,
-	                        id<MTLBuffer> w, id<MTLBuffer> b, id<MTLBuffer> out_tc,
-	                        uint32_t channels, uint32_t len, float eps) const
+	void dispatch_layernorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in, id<MTLBuffer> w,
+	                        id<MTLBuffer> b, id<MTLBuffer> out_tc, uint32_t channels,
+	                        uint32_t len, float eps, bool in_is_tc = false) const
 	{
-		TtsLayerNormParams p{channels, len, eps, 0u};
+		TtsLayerNormParams p{channels, len, eps, in_is_tc ? 1u : 0u};
 		[enc setComputePipelineState:psos_.layernorm];
-		[enc setBuffer:in_ct offset:0 atIndex:0];
+		[enc setBuffer:in offset:0 atIndex:0];
 		[enc setBuffer:w offset:0 atIndex:1];
 		[enc setBuffer:b offset:0 atIndex:2];
 		[enc setBuffer:out_tc offset:0 atIndex:3];
@@ -2065,6 +2927,180 @@ private:
 		[enc setBuffer:data offset:0 atIndex:0];
 		[enc setBytes:&p length:sizeof(p) atIndex:1];
 		[enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1u, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_conv1d_reflect(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in,
+	                             const DevConv1d &c, id<MTLBuffer> out, uint32_t len,
+	                             uint32_t act_mode, uint32_t in_elem_offset,
+	                             uint32_t out_elem_offset) const
+	{
+		TtsConv1dReflectParams p{
+			len,
+			c.out_channels,
+			c.in_channels,
+			c.kernel_size,
+			c.dilation,
+			c.b != nil ? 1u : 0u,
+			act_mode,
+			in_elem_offset,
+			out_elem_offset,
+			0u,
+			0u,
+			0u,
+		};
+		[enc setComputePipelineState:psos_.conv1d_reflect];
+		[enc setBuffer:in offset:0 atIndex:0];
+		[enc setBuffer:c.w offset:0 atIndex:1];
+		[enc setBuffer:(c.b != nil ? c.b : dummy_) offset:0 atIndex:2];
+		[enc setBuffer:out offset:0 atIndex:3];
+		[enc setBytes:&p length:sizeof(p) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake((len + 255u) / 256u, c.out_channels, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_vec_add(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> a, id<MTLBuffer> b,
+	                      id<MTLBuffer> dst, uint32_t count, uint32_t a_off, uint32_t b_off,
+	                      uint32_t dst_off, bool has_b) const
+	{
+		TtsVecAddParams p{count, a_off, b_off, dst_off, has_b ? 1u : 0u, 0u, 0u, 0u};
+		[enc setComputePipelineState:psos_.vec_add];
+		[enc setBuffer:a offset:0 atIndex:0];
+		[enc setBuffer:(has_b ? b : dummy_) offset:0 atIndex:1];
+		[enc setBuffer:dst offset:0 atIndex:2];
+		[enc setBytes:&p length:sizeof(p) atIndex:3];
+		[enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1u, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_channel_mean(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in,
+	                           id<MTLBuffer> out_mean, uint32_t channels, uint32_t len) const
+	{
+		TtsChannelLenParams p{channels, len, 0u, 0u};
+		[enc setComputePipelineState:psos_.channel_mean];
+		[enc setBuffer:in offset:0 atIndex:0];
+		[enc setBuffer:out_mean offset:0 atIndex:1];
+		[enc setBytes:&p length:sizeof(p) atIndex:2];
+		[enc dispatchThreadgroups:MTLSizeMake(channels, 1u, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_se_gate_res(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> y,
+	                          id<MTLBuffer> gate, id<MTLBuffer> x_res, uint32_t channels,
+	                          uint32_t len, bool has_res) const
+	{
+		TtsChannelLenParams p{channels, len, has_res ? 1u : 0u, 0u};
+		[enc setComputePipelineState:psos_.se_gate_res];
+		[enc setBuffer:y offset:0 atIndex:0];
+		[enc setBuffer:gate offset:0 atIndex:1];
+		[enc setBuffer:(has_res ? x_res : dummy_) offset:0 atIndex:2];
+		[enc setBytes:&p length:sizeof(p) atIndex:3];
+		[enc dispatchThreadgroups:MTLSizeMake((len + 255u) / 256u, channels, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_asp_stats_cat(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> m,
+	                            id<MTLBuffer> asp_cat, uint32_t channels, uint32_t len) const
+	{
+		TtsChannelLenParams p{channels, len, 0u, 0u};
+		[enc setComputePipelineState:psos_.asp_stats_cat];
+		[enc setBuffer:m offset:0 atIndex:0];
+		[enc setBuffer:asp_cat offset:0 atIndex:1];
+		[enc setBytes:&p length:sizeof(p) atIndex:2];
+		[enc dispatchThreadgroups:MTLSizeMake(channels, 1u, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_asp_pool(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> m,
+	                       id<MTLBuffer> asp_logits, id<MTLBuffer> pooled, uint32_t channels,
+	                       uint32_t len) const
+	{
+		TtsChannelLenParams p{channels, len, 0u, 0u};
+		[enc setComputePipelineState:psos_.asp_pool];
+		[enc setBuffer:m offset:0 atIndex:0];
+		[enc setBuffer:asp_logits offset:0 atIndex:1];
+		[enc setBuffer:pooled offset:0 atIndex:2];
+		[enc setBytes:&p length:sizeof(p) atIndex:3];
+		[enc dispatchThreadgroups:MTLSizeMake(channels, 1u, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_elu(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in, id<MTLBuffer> out,
+	                  uint32_t count) const
+	{
+		TtsElemParams p{count, 0u, 0u, 0u};
+		[enc setComputePipelineState:psos_.elu];
+		[enc setBuffer:in offset:0 atIndex:0];
+		[enc setBuffer:out offset:0 atIndex:1];
+		[enc setBytes:&p length:sizeof(p) atIndex:2];
+		[enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1u, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_mimi_causal_conv1d(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in,
+	                                 const DevConv1d &c, id<MTLBuffer> out, uint32_t in_len,
+	                                 uint32_t out_len, bool replicate_pad = false) const
+	{
+		TtsConv1dParams p{
+			in_len,
+			out_len,
+			c.out_channels,
+			c.in_channels,
+			c.kernel_size,
+			c.stride,
+			c.dilation,
+			c.groups,
+			c.b != nil ? 1u : 0u,
+			replicate_pad ? 1u : 0u,
+			0u,
+			0u,
+		};
+		[enc setComputePipelineState:psos_.mimi_causal_conv1d];
+		[enc setBuffer:in offset:0 atIndex:0];
+		[enc setBuffer:c.w offset:0 atIndex:1];
+		[enc setBuffer:(c.b != nil ? c.b : dummy_) offset:0 atIndex:2];
+		[enc setBuffer:out offset:0 atIndex:3];
+		[enc setBytes:&p length:sizeof(p) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake((out_len + 255u) / 256u, c.out_channels, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	void dispatch_rope_neox(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> q, id<MTLBuffer> k,
+	                        id<MTLBuffer> inv_freq, uint32_t n_tokens, uint32_t n_heads,
+	                        uint32_t n_kv_heads, uint32_t head_dim) const
+	{
+		TtsRopeNeoxParams p{n_tokens, n_heads, n_kv_heads, head_dim};
+		[enc setComputePipelineState:psos_.rope_neox];
+		[enc setBuffer:q offset:0 atIndex:0];
+		[enc setBuffer:k offset:0 atIndex:1];
+		[enc setBuffer:inv_freq offset:0 atIndex:2];
+		[enc setBytes:&p length:sizeof(p) atIndex:3];
+		[enc dispatchThreadgroups:MTLSizeMake(n_heads + n_kv_heads, n_tokens, 1u)
+			threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	}
+
+	void dispatch_rvq_nearest_l2(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> vecs,
+	                             id<MTLBuffer> codebook, id<MTLBuffer> out_codes,
+	                             uint32_t n_frames, uint32_t num_code_groups,
+	                             uint32_t codebook_size, uint32_t cb_dim, uint32_t group_idx,
+	                             bool subtract_residual) const
+	{
+		TtsRvqEncodeParams p{
+			n_frames,
+			num_code_groups,
+			codebook_size,
+			cb_dim,
+			group_idx,
+			subtract_residual ? 1u : 0u,
+			0u,
+			0u,
+		};
+		[enc setComputePipelineState:psos_.rvq_nearest_l2];
+		[enc setBuffer:vecs offset:0 atIndex:0];
+		[enc setBuffer:codebook offset:0 atIndex:1];
+		[enc setBuffer:out_codes offset:0 atIndex:2];
+		[enc setBytes:&p length:sizeof(p) atIndex:3];
+		[enc dispatchThreadgroups:MTLSizeMake(n_frames, 1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -2145,6 +3181,46 @@ private:
 	id<MTLBuffer> dec_c_ = nil;
 	id<MTLBuffer> dec_pw1_ = nil;
 	id<MTLBuffer> dec_pcm_ = nil;
+
+	/* Optional Base speaker_encoder weights & scratch */
+	bool has_speaker_encoder_ = false;
+	DevSpeakerEncoder spk_;
+	uint32_t cap_spk_frames_ = 0u;
+	id<MTLBuffer> spk_mel_ = nil;
+	id<MTLBuffer> spk_x_ = nil;
+	id<MTLBuffer> spk_y_ = nil;
+	id<MTLBuffer> spk_r2_ = nil;
+	id<MTLBuffer> spk_slice_ = nil;
+	id<MTLBuffer> spk_se_mean_ = nil;
+	id<MTLBuffer> spk_se_mid_ = nil;
+	id<MTLBuffer> spk_se_gate_ = nil;
+	id<MTLBuffer> spk_mfa_in_ = nil;
+	id<MTLBuffer> spk_m_ = nil;
+	id<MTLBuffer> spk_asp_cat_ = nil;
+	id<MTLBuffer> spk_asp_h_ = nil;
+	id<MTLBuffer> spk_asp_logits_ = nil;
+	id<MTLBuffer> spk_pooled_ = nil;
+	id<MTLBuffer> spk_out_ = nil;
+
+	/* Optional Base speech_tokenizer encoder weights & scratch */
+	bool has_speech_encoder_ = false;
+	DevSpeechEncoder enc_;
+	uint32_t cap_enc_samples_ = 0u;
+	id<MTLBuffer> enc_a_ = nil;
+	id<MTLBuffer> enc_b_ = nil;
+	id<MTLBuffer> enc_c_ = nil;
+	id<MTLBuffer> enc_tf_state_ = nil;
+	id<MTLBuffer> enc_tf_norm_ = nil;
+	id<MTLBuffer> enc_tf_q_ = nil;
+	id<MTLBuffer> enc_tf_k_ = nil;
+	id<MTLBuffer> enc_tf_v_ = nil;
+	id<MTLBuffer> enc_tf_attn_ = nil;
+	id<MTLBuffer> enc_tf_tmp_ = nil;
+	id<MTLBuffer> enc_tf_mlp_ = nil;
+	id<MTLBuffer> enc_latent_tc_ = nil;
+	id<MTLBuffer> enc_sem_z_ = nil;
+	id<MTLBuffer> enc_ac_z_ = nil;
+	id<MTLBuffer> enc_codes_ = nil;
 };
 
 } /* namespace */
