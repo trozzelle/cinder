@@ -1835,6 +1835,69 @@ struct Dflash2SelectorGreedyParams {
 	cinder_u32 R;
 };
 
+/* -------------------------------------------------------------------------- */
+/* EAGLE-3 speculative drafter: engine/kernels/eagle3_ops.metal               */
+/* Every struct below is a multiple of 16 bytes so host and MSL agree.        */
+/* -------------------------------------------------------------------------- */
+
+struct Eagle3CaptureTapParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d_model;
+	cinder_u32 row_stride;
+	cinder_u32 col_offset;
+};
+
+struct Eagle3HeadNormRopeParams {
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float eps;
+	cinder_u32 pos0;
+	float rope_theta;
+	cinder_u32 has_norm;
+	cinder_u32 rope_neox;
+	cinder_u32 pad0;
+};
+
+struct Eagle3ConcatNormParams {
+	cinder_u32 n_rows;
+	cinder_u32 H;
+	float eps;
+	cinder_u32 has_input_ln_w;
+	cinder_u32 has_hidden_norm_w;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct Eagle3KvAppendParams {
+	cinder_u32 n_rows;
+	cinder_u32 kv_dim;
+	cinder_u32 kv_start;
+	cinder_u32 pad0;
+};
+
+struct Eagle3CausalGqaParams {
+	cinder_u32 n_rows;
+	cinder_u32 n_head;
+	cinder_u32 n_kv;
+	cinder_u32 head_dim;
+	cinder_u32 kv_start;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct Eagle3ArgmaxD2tParams {
+	cinder_u32 draft_vocab_size;
+	cinder_u32 vocab_size;
+	cinder_u32 has_d2t;
+	cinder_u32 step_idx;
+	cinder_u32 copy_logits;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1960,6 +2023,18 @@ static_assert(sizeof(Dflash2SelectorTopkParams) % 16u == 0u,
               "Dflash2SelectorTopkParams must be 16-byte multiple");
 static_assert(sizeof(Dflash2SelectorGreedyParams) % 16u == 0u,
               "Dflash2SelectorGreedyParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3CaptureTapParams) % 16u == 0u,
+              "Eagle3CaptureTapParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3HeadNormRopeParams) % 16u == 0u,
+              "Eagle3HeadNormRopeParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3ConcatNormParams) % 16u == 0u,
+              "Eagle3ConcatNormParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3KvAppendParams) % 16u == 0u,
+              "Eagle3KvAppendParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3CausalGqaParams) % 16u == 0u,
+              "Eagle3CausalGqaParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3ArgmaxD2tParams) % 16u == 0u,
+              "Eagle3ArgmaxD2tParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */
