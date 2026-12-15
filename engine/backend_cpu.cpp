@@ -1084,6 +1084,25 @@ public:
 				    const BatchItem *items,
 				    uint32_t n_items) override
 	{
+		return run_layer_range_batched_impl(layer_start, layer_end, items, n_items,
+						    /*allow_verify_runs=*/false);
+	}
+
+	int run_layer_range_verify_batched(uint32_t layer_start,
+					   uint32_t layer_end,
+					   const BatchItem *items,
+					   uint32_t n_items) override
+	{
+		return run_layer_range_batched_impl(layer_start, layer_end, items, n_items,
+						    /*allow_verify_runs=*/true);
+	}
+
+	int run_layer_range_batched_impl(uint32_t layer_start,
+					 uint32_t layer_end,
+					 const BatchItem *items,
+					 uint32_t n_items,
+					 bool allow_verify_runs)
+	{
 		pending_mrope_pos_.clear();
 		pending_deepstack_.clear();
 		if (n_items == 0u)
@@ -1093,9 +1112,15 @@ public:
 		if (layer_start < layer_start_ || layer_end > layer_end_ ||
 		    layer_start > layer_end)
 			return -EINVAL;
-		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		bool has_repeated = false;
+		int vrc = allow_verify_runs
+				  ? validate_verify_batch_items(items, n_items, max_slots(), max_seq_len_,
+								&has_repeated)
+				  : validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
 		if (vrc != 0)
 			return vrc;
+		if (has_repeated && !model_supports_verify_batched(cfg_))
+			return -ENOTSUP;
 		for (uint32_t i = 0u; i < n_items; i++) {
 			if (slot_states_[items[i].slot_id].size() != layers_.size())
 				return -EINVAL;
@@ -1118,6 +1143,11 @@ public:
 			                                                 cfg_.gemma4_ple_dim)
 				return -EINVAL;
 		}
+
+		const uint32_t max_slot_run = verify_batch_max_slot_run(items, n_items);
+		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, max_slot_run);
+		    swa_rc != 0)
+			return swa_rc;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
 			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
