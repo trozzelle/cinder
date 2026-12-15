@@ -718,6 +718,10 @@ $(ASAN_DIR)/test_engine_verify_batched: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ver
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_verify_batched.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_multislot_spec: $(ASAN_OBJ_DIR)/test_cpp_test_engine_multislot_spec.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_multislot_spec.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_dflash2: $(ASAN_OBJ_DIR)/test_cpp_test_engine_dflash2.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_dflash2.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -1016,6 +1020,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_draft_hybrid \
 	$(ASAN_DIR)/test_engine_spec_adaptive \
 	$(ASAN_DIR)/test_engine_verify_batched \
+	$(ASAN_DIR)/test_engine_multislot_spec \
 	$(ASAN_DIR)/test_engine_dflash2 \
 	$(ASAN_DIR)/test_engine_kv_pool \
 	$(ASAN_DIR)/test_prefix_disk_store \
@@ -1137,6 +1142,7 @@ ASAN_CPU_ARGS_test_engine_serve-core          := --cpu-only --suite=core
 
 ASAN_CPU_ARGS_test_engine_kv_pool           := --cpu-only
 ASAN_CPU_ARGS_test_engine_verify_batched    := --cpu-only
+ASAN_CPU_ARGS_test_engine_multislot_spec    := --cpu-only
 ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_whisper_hip       := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -2379,6 +2385,13 @@ build/test_engine_spec_adaptive: tests/test_engine_spec_adaptive.cpp tests/mini_
 build/test_engine_verify_batched: tests/test_engine_verify_batched.cpp tests/mini_gguf.h engine/backend.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_verify_batched.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_multislot_spec: tests/test_engine_multislot_spec.cpp tests/mini_gguf.h engine/scheduler.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_multislot_spec.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
