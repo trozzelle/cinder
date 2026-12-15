@@ -3065,13 +3065,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return -ENOTSUP;
 			}
-			/* The Metal backend has no DFlash2 path: refuse before any Metal context, backend or target weight exists. */
-			if (opts_.target_gpu == GpuChoice::Metal) {
-				set_err(err, "--draft-mode dflash2 needs a CPU or HIP target: the Metal backend has no DFlash2 "
-					     "drafter path");
-				shutdown();
-				return -ENOTSUP;
-			}
 			DFlash2Config d2_cfg;
 			std::string   d2_err;
 			rc = parse_dflash2_config(opts_.dflash2_model_path, d2_cfg, &d2_err);
@@ -3092,16 +3085,40 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EIO;
 			}
 			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
-			const uint64_t d2_hip_bytes =
-				(opts_.target_gpu == GpuChoice::Hip)
-					? estimate_dflash2_drafter_bytes(d2_cfg, cfg_, opts_, opts_.dflash2_model_path)
+			const uint64_t d2_bytes =
+				(opts_.target_gpu == GpuChoice::Hip ||
+			         opts_.target_gpu == GpuChoice::Metal)
+					? estimate_dflash2_drafter_bytes(d2_cfg, cfg_, opts_,
+			                                                 opts_.dflash2_model_path)
 					: 0u;
+			const uint64_t d2_hip_bytes =
+				(opts_.target_gpu == GpuChoice::Hip) ? d2_bytes : 0u;
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
-				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-							    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
-							    0u, d2_hip_bytes),
-				0u);
+				resolve_auto_kv_pool_tokens(
+					*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+					opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true,
+					true, 0u, d2_hip_bytes),
+				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
+								     : 0u);
+			if (opts_.target_gpu == GpuChoice::Metal) {
+				const uint64_t metal_estimate =
+					estimate_metal_side_bytes(
+						opts_,
+						full_model_side(*store_, cfg_, effective_slots_,
+				                                spec_max_verify_rows(opts_),
+				                                pool_tokens)) +
+					d2_bytes;
+				const uint64_t metal_budget = metal_budget_bytes_for(
+					opts_, opts_.target_gpu, primary_.get());
+				rc = check_metal_working_set_preflight(
+					metal_estimate, metal_budget, opts_.mode, opts_.split_layer,
+					opts_.expert_ratio, err);
+				if (rc != 0) {
+					shutdown();
+					return rc;
+				}
+			}
 
 			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 			if (rc != 0) {

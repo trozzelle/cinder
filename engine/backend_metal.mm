@@ -19,6 +19,7 @@
 #include "artifact_paths.h"
 #include "backend.h"
 #include "backend_state_coordinator.h"
+#include "dflash2_model.h"
 #include "eagle3_model.h"
 #include "encoder_model.h"
 #include "ggml_dequant.h"
@@ -518,6 +519,61 @@ struct MetalMtpWeights {
 	MetalWeight       eh_proj;
 	MetalMhcWeights   hc_head;
 	MetalLayerWeights layer;
+};
+
+struct MetalDflash2Layer {
+	id<MTLBuffer> input_ln_w = nil;
+	id<MTLBuffer> post_ln_w = nil;
+	MetalWeight q_proj;
+	MetalWeight k_proj;
+	MetalWeight v_proj;
+	MetalWeight o_proj;
+	id<MTLBuffer> q_bias = nil;
+	id<MTLBuffer> k_bias = nil;
+	id<MTLBuffer> v_bias = nil;
+	id<MTLBuffer> o_bias = nil;
+	id<MTLBuffer> q_norm_w = nil;
+	id<MTLBuffer> k_norm_w = nil;
+	MetalWeight attn_conv_proj;
+	id<MTLBuffer> attn_conv_base = nil;
+	MetalWeight mlp_conv_proj;
+	id<MTLBuffer> mlp_conv_base = nil;
+	MetalWeight gate_proj;
+	MetalWeight up_proj;
+	MetalWeight down_proj;
+	id<MTLBuffer> ring_k = nil;
+	id<MTLBuffer> ring_v = nil;
+};
+
+struct MetalDflash2 {
+	bool loaded = false;
+	DFlash2Config cfg;
+	uint32_t H = 0u, I = 0u, n_head = 0u, n_kv = 0u, head_dim = 0u;
+	uint32_t q_dim = 0u, kv_dim = 0u, B = 0u, V = 0u, kv_cap = 0u, n_taps = 0u;
+	uint32_t R = 0u, topk = 1u, ks = 0u, group_size = 0u;
+	bool has_selector = false;
+	bool own_embed = false;
+	bool own_head = false;
+	bool head_2b = false;
+	MetalWeight fc;
+	id<MTLBuffer> fc_b = nil;
+	id<MTLBuffer> hidden_norm_w = nil;
+	id<MTLBuffer> norm_w = nil;
+	std::vector<MetalDflash2Layer> layers;
+	MetalWeight embed;
+	MetalWeight head;
+	id<MTLBuffer> head_codes2 = nil;
+	id<MTLBuffer> head_scales2 = nil;
+	MetalWeight sel_proj;
+	id<MTLBuffer> pred_cb = nil;
+	id<MTLBuffer> succ_cb = nil;
+	id<MTLBuffer> x = nil, xn = nil, xc = nil, q = nil, k = nil, v = nil, attn = nil;
+	id<MTLBuffer> proj = nil, conv = nil, craw = nil, gate = nil, up = nil, out_h = nil;
+	id<MTLBuffer> logits = nil, proj_h = nil, topk_ids = nil, topk_unary = nil;
+	id<MTLBuffer> out_tok = nil, tok_ids = nil;
+	id<MTLBuffer> ctx_raw = nil, ctx_proj = nil, ctx_k = nil, ctx_v = nil;
+	std::vector<int32_t> host_tok_ids;
+	std::vector<int32_t> host_out_tok;
 };
 
 struct LoraProjectAParams {
@@ -2263,9 +2319,13 @@ public:
 
 		const bool batched      = spec.is_batched();
 		const bool want_capture = scope_active_for_step(spec.n_tokens, batched);
-		bool tap_capture = false;
-		if (int trc = e3_tap_begin(layer_start, layer_end, spec, tap_capture); trc != 0)
+		bool d2_tap_capture = false;
+		bool e3_tap_capture = false;
+		if (int trc = d2_tap_begin(layer_start, layer_end, spec, d2_tap_capture); trc != 0)
 			return trc;
+		if (int trc = e3_tap_begin(layer_start, layer_end, spec, e3_tap_capture); trc != 0)
+			return trc;
+		const bool tap_capture = d2_tap_capture || e3_tap_capture;
 		PackedSteerMap packed_steer;
 		if (!want_capture) {
 			int rc = prepare_steer_staging(layer_start, layer_end, spec, packed_steer);
@@ -2289,7 +2349,9 @@ public:
 					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
-					if (tap_capture && !cfg_.has_mhc())
+					if (d2_tap_capture && !cfg_.has_mhc())
+						encode_d2_capture_taps(enc, l, spec.n_tokens);
+					if (e3_tap_capture && !cfg_.has_mhc())
 						encode_e3_capture_taps(enc, l, spec.n_tokens);
 				}
 
@@ -2297,7 +2359,9 @@ public:
 				commit_cb(cb);
 			}
 
-			if (tap_capture)
+			if (d2_tap_capture)
+				d2_stage_rows_ = spec.n_tokens;
+			if (e3_tap_capture)
 				e3_stage_rows_ = spec.n_tokens;
 			h_nextn_tokens_ = 0u;
 			return 0;
@@ -2405,7 +2469,9 @@ public:
 					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
-					if (tap_capture && !cfg_.has_mhc())
+					if (d2_tap_capture && !cfg_.has_mhc())
+						encode_d2_capture_taps(enc, l, spec.n_tokens);
+					if (e3_tap_capture && !cfg_.has_mhc())
 						encode_e3_capture_taps(enc, l, spec.n_tokens);
 					[enc endEncoding];
 					rc = commit_and_wait(cb);
@@ -2424,7 +2490,9 @@ public:
 						     spec.n_tokens, batched);
 		}
 
-		if (tap_capture)
+		if (d2_tap_capture)
+			d2_stage_rows_ = spec.n_tokens;
+		if (e3_tap_capture)
 			e3_stage_rows_ = spec.n_tokens;
 		h_nextn_tokens_ = 0u;
 		return 0;
@@ -2791,6 +2859,9 @@ public:
 		if (experts_only_ || layers_.empty())
 			return fail(-EINVAL,
 			            "EAGLE-3 needs a backend that owns the target trunk layers");
+		if (d2_.loaded)
+			return fail(-EBUSY,
+			            "cannot load EAGLE-3 while a DFlash2 drafter is loaded");
 
 		Eagle3ModelStore store;
 		std::string sub_err;
@@ -2809,14 +2880,20 @@ public:
 		fresh = MetalEagle3{};
 		e3_tap_layers_ = e3_.cfg.target_layer_ids;
 		e3_stage_rows_ = 0u;
+		d2_tap_layers_.clear();
+		d2_stage_rows_ = 0u;
 		return 0;
 	}
 
 	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
 	{
 		e3_stage_rows_ = 0u;
+		d2_stage_rows_ = 0u;
+		if (d2_.loaded && e3_.loaded)
+			return -EBUSY;
 		if (layer_ids.empty()) {
 			e3_tap_layers_.clear();
+			d2_tap_layers_.clear();
 			return 0;
 		}
 		if (experts_only_ || layers_.empty())
@@ -2829,11 +2906,22 @@ public:
 					return -EINVAL;
 			}
 		}
-		if (int src = e3_tap_layers_supported(layer_ids); src != 0)
+		if (int src = d2_tap_layers_supported(layer_ids); src != 0)
 			return src;
+		if (d2_.loaded && layer_ids != d2_.cfg.target_layer_ids)
+			return -EINVAL;
 		if (e3_.loaded && layer_ids != e3_.cfg.target_layer_ids)
 			return -EINVAL;
-		e3_tap_layers_ = layer_ids;
+		if (d2_.loaded) {
+			d2_tap_layers_ = layer_ids;
+			e3_tap_layers_.clear();
+		} else if (e3_.loaded) {
+			e3_tap_layers_ = layer_ids;
+			d2_tap_layers_.clear();
+		} else {
+			d2_tap_layers_ = layer_ids;
+			e3_tap_layers_ = layer_ids;
+		}
 		return 0;
 	}
 
@@ -3107,6 +3195,155 @@ public:
 		scope_capture_ = capture;
 		scope_batch_plans_.clear();
 		scope_batch_captures_.clear();
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* DFlash2 block-diffusion speculative drafter                        */
+	/* ------------------------------------------------------------------ */
+
+	int load_dflash2_drafter(const std::string &dir, std::string *err) override
+	{
+		auto fail = [&](int rc, const std::string &msg) {
+			if (err)
+				*err = msg;
+			return rc;
+		};
+		if (device_ == nil || queue_ == nil || pso_d2_capture_tap_ == nil ||
+		    pso_d2_head_norm_rope_ == nil || pso_d2_ring_store_ == nil ||
+		    pso_d2_causal_conv_ == nil || pso_d2_attn_ == nil || pso_d2_topk_ == nil ||
+		    pso_d2_greedy_ == nil) {
+			return fail(-ENOTSUP, "Metal DFlash2 drafter kernels are not compiled");
+		}
+		if (experts_only_ || layers_.empty())
+			return fail(-EINVAL,
+			            "DFlash2 needs a backend that owns the target trunk layers");
+		if (e3_.loaded)
+			return fail(-EBUSY,
+			            "cannot load DFlash2 while an EAGLE-3 drafter is loaded");
+
+		DFlash2ModelStore store;
+		std::string sub_err;
+		int rc = store.open(dir, &sub_err);
+		if (rc != 0)
+			return fail(rc, "DFlash2 checkpoint '" + dir + "': " + sub_err);
+
+		MetalDflash2 fresh;
+		rc = build_dflash2(store, fresh, &sub_err);
+		if (rc != 0) {
+			release_dflash2(fresh);
+			return fail(rc, sub_err);
+		}
+		release_dflash2(d2_);
+		d2_ = std::move(fresh);
+		d2_tap_layers_ = d2_.cfg.target_layer_ids;
+		d2_stage_rows_ = 0u;
+		e3_tap_layers_.clear();
+		e3_stage_rows_ = 0u;
+		d2_restart(0u);
+		residency_.commit_if_dirty();
+		return 0;
+	}
+
+	int commit_dflash2_taps(uint32_t n_accepted_tokens) override
+	{
+		if (n_accepted_tokens > d2_stage_rows_)
+			return -EINVAL;
+		const uint32_t n = n_accepted_tokens;
+		if (n == 0u) {
+			d2_stage_rows_ = 0u;
+			return 0;
+		}
+		if (!d2_.loaded)
+			return -ENOTSUP;
+
+		const uint64_t first_pos = d2_stage_pos_;
+		if (first_pos != d2_next_pos_)
+			d2_restart(first_pos);
+		const uint32_t skip = (n > d2_.kv_cap) ? (n - d2_.kv_cap) : 0u;
+		int rc = d2_ingest(skip, n - skip, first_pos + skip);
+		if (rc != 0) {
+			(void)sync();
+			d2_restart(first_pos);
+			return rc;
+		}
+		d2_next_pos_ = first_pos + n;
+		d2_ring_lo_ = std::max<uint64_t>(d2_ring_lo_, (d2_next_pos_ > d2_.kv_cap)
+		                                                      ? (d2_next_pos_ - d2_.kv_cap)
+		                                                      : 0u);
+		d2_stage_rows_ = 0u;
+		return 0;
+	}
+
+	int run_dflash2_draft_block(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
+	                            std::vector<int32_t> &out_tokens,
+	                            std::vector<float> *out_logits, std::string *err) override
+	{
+		out_tokens.clear();
+		if (out_logits)
+			out_logits->clear();
+		auto fail = [&](int rc, const char *msg) {
+			if (err)
+				*err = msg;
+			return rc;
+		};
+		if (!d2_.loaded)
+			return fail(-ENOTSUP, "no DFlash2 drafter is loaded");
+		if (anchor_token < 0 || static_cast<uint32_t>(anchor_token) >= d2_.V)
+			return fail(-EINVAL, "anchor_token out of range for DFlash2 vocab_size");
+		if (static_cast<uint64_t>(pos) + d2_.B > std::numeric_limits<uint32_t>::max())
+			return fail(-EINVAL, "DFlash2 draft position exceeds 32-bit range");
+		if (max_drafts == 0u)
+			return 0;
+		if (pos != d2_next_pos_)
+			d2_restart(pos);
+
+		const uint32_t n_draft = d2_.B - 1u;
+		const uint32_t n_out = std::min(max_drafts, n_draft);
+		int rc = d2_draft_pass(anchor_token, pos, out_logits);
+		if (rc != 0)
+			return fail(rc, "DFlash2 draft pass failed on the device");
+		for (uint32_t i = 0u; i < n_out; i++) {
+			if (d2_.host_out_tok[i] < 0 ||
+			    static_cast<uint32_t>(d2_.host_out_tok[i]) >= d2_.V) {
+				if (out_logits)
+					out_logits->clear();
+				return fail(-ERANGE, "DFlash2 drafter produced non-finite logits");
+			}
+		}
+		out_tokens.assign(d2_.host_out_tok.begin(), d2_.host_out_tok.begin() + n_out);
+		if (out_logits)
+			out_logits->resize(static_cast<size_t>(n_out) * d2_.V);
+		return 0;
+	}
+
+	int rollback_dflash2_kv(size_t new_kv_len, std::string *err) override
+	{
+		if (!d2_.loaded)
+			return 0;
+		if (new_kv_len > d2_next_pos_) {
+			if (err)
+				*err = "cannot roll the DFlash2 context forward past its committed "
+				       "end";
+			return -ERANGE;
+		}
+		if (new_kv_len <= d2_ring_lo_)
+			d2_restart(new_kv_len);
+		else
+			d2_next_pos_ = new_kv_len;
+		d2_stage_rows_ = 0u;
+		return 0;
+	}
+
+	int reset_dflash2_state() override
+	{
+		d2_restart(0u);
+		d2_stage_rows_ = 0u;
+		return 0;
+	}
+
+	uint32_t dflash2_block_size() const override
+	{
+		return d2_.loaded ? d2_.B : 0u;
 	}
 
 	int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
@@ -4872,6 +5109,13 @@ private:
 			{"head_screen_refine_2b", &MetalBackend::pso_head_screen_refine_2b_},
 			{"head_screen_gather_topk", &MetalBackend::pso_head_screen_gather_topk_},
 			{"head_screen_draft_2b", &MetalBackend::pso_head_screen_draft_2b_},
+			{"dflash2_capture_tap", &MetalBackend::pso_d2_capture_tap_},
+			{"dflash2_head_norm_rope", &MetalBackend::pso_d2_head_norm_rope_},
+			{"dflash2_ring_store", &MetalBackend::pso_d2_ring_store_},
+			{"dflash2_causal_conv", &MetalBackend::pso_d2_causal_conv_},
+			{"dflash2_sw_gqa_attn", &MetalBackend::pso_d2_attn_},
+			{"dflash2_selector_topk", &MetalBackend::pso_d2_topk_},
+			{"dflash2_selector_greedy", &MetalBackend::pso_d2_greedy_},
 			{"eagle3_capture_tap", &MetalBackend::pso_e3_capture_tap_},
 			{"eagle3_head_norm_rope", &MetalBackend::pso_e3_head_norm_rope_},
 			{"eagle3_concat_norm", &MetalBackend::pso_e3_concat_norm_},
@@ -5914,6 +6158,7 @@ private:
 		mtp_.enorm_dim = 0u;
 		mtp_.hnorm_dim = 0u;
 
+		clear_dflash2();
 		clear_eagle3();
 		clear_lora_adapters();
 		ple_table_.clear();
@@ -9858,8 +10103,12 @@ private:
 		if (lw.hc_attn.valid) {
 			encode_mhc_pre_mix(enc, hidden_buf_, 0u, lw.hc_attn,
 					   n_tokens, x_norm_buf_, mhc_inject_buf_);
-			if (tap_capture && global_layer > 0u)
-				encode_e3_capture_mhc_taps(enc, global_layer, n_tokens);
+			if (tap_capture && global_layer > 0u) {
+				if (!d2_tap_layers_.empty())
+					encode_d2_capture_mhc_taps(enc, global_layer, n_tokens);
+				if (!e3_tap_layers_.empty())
+					encode_e3_capture_mhc_taps(enc, global_layer, n_tokens);
+			}
 		} else if (lw.glm5_hc_attn.valid) {
 			encode_glm5_mhc_pre(enc, lw.glm5_hc_attn, lw.attn_norm_w, n_tokens);
 		} else if (cfg_.use_layer_norm) {
@@ -12755,6 +13004,28 @@ private:
 	id<MTLComputePipelineState> pso_head_screen_refine_2b_   = nil;
 	id<MTLComputePipelineState> pso_head_screen_gather_topk_ = nil;
 	id<MTLComputePipelineState> pso_head_screen_draft_2b_    = nil;
+	id<MTLComputePipelineState> pso_d2_capture_tap_ = nil;
+	id<MTLComputePipelineState> pso_d2_head_norm_rope_ = nil;
+	id<MTLComputePipelineState> pso_d2_ring_store_ = nil;
+	id<MTLComputePipelineState> pso_d2_causal_conv_ = nil;
+	id<MTLComputePipelineState> pso_d2_attn_ = nil;
+	id<MTLComputePipelineState> pso_d2_topk_ = nil;
+	id<MTLComputePipelineState> pso_d2_greedy_ = nil;
+
+	static constexpr uint32_t kDflash2MaxKeys = 8208u;
+	static constexpr uint32_t kDflash2MaxBlock = 16u;
+	static constexpr uint32_t kDflash2MaxTopK = 32u;
+	static constexpr uint32_t kDflash2MaxHeadDim = 256u;
+	static constexpr uint32_t kDflash2IngestChunk = 128u;
+
+	MetalDflash2 d2_;
+	std::vector<uint32_t> d2_tap_layers_;
+	id<MTLBuffer> d2_stage_buf_ = nil;
+	size_t d2_stage_cap_bytes_ = 0u;
+	uint32_t d2_stage_rows_ = 0u;
+	uint32_t d2_stage_pos_ = 0u;
+	uint64_t d2_ring_lo_ = 0u;
+	uint64_t d2_next_pos_ = 0u;
 
 	/* Stage 2b.4 paged KV pool & Split-K FlashDecoding state */
 	static constexpr uint32_t kMaxSplitK     = 32u;
@@ -14018,6 +14289,889 @@ private:
 			head_screen_ready_ = true;
 			residency_.commit_if_dirty();
 		}
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* DFlash2 drafter internals                                          */
+	/* ------------------------------------------------------------------ */
+
+	void d2_restart(uint64_t at)
+	{
+		d2_ring_lo_ = at;
+		d2_next_pos_ = at;
+	}
+
+	int d2_upload_f32(const std::vector<float> &v, size_t expected, id<MTLBuffer> &out)
+	{
+		out = nil;
+		if (v.empty())
+			return 0;
+		if (v.size() != expected)
+			return -EINVAL;
+		id<MTLBuffer> buf = upload_raw_buf(v.data(), v.size() * sizeof(float));
+		if (buf == nil)
+			return -ENOMEM;
+		out = buf;
+		return 0;
+	}
+
+	int d2_upload_f16_buf(const float *src, size_t rows, size_t cols, id<MTLBuffer> &out_buf)
+	{
+		out_buf = nil;
+		if (!src || rows == 0u || cols == 0u)
+			return -EINVAL;
+		size_t elems = 0u, bytes = 0u;
+		if (__builtin_mul_overflow(rows, cols, &elems) ||
+		    __builtin_mul_overflow(elems, sizeof(uint16_t), &bytes))
+			return -EINVAL;
+		if (max_buffer_length_ > 0u && bytes > max_buffer_length_)
+			return -ENOMEM;
+		id<MTLBuffer> buf = alloc_shared_buf(bytes);
+		if (buf == nil)
+			return -ENOMEM;
+		uint16_t *dst = static_cast<uint16_t *>([buf contents]);
+		for (size_t i = 0u; i < elems; i++)
+			dst[i] = f32_to_f16(src[i]);
+		out_buf = buf;
+		return 0;
+	}
+
+	int d2_upload_f16_matrix(const std::vector<float> &w, uint32_t K, uint32_t R,
+	                         MetalWeight &out)
+	{
+		if (K == 0u || R == 0u || w.size() != static_cast<size_t>(K) * R)
+			return -EINVAL;
+		id<MTLBuffer> buf = nil;
+		int rc = d2_upload_f16_buf(w.data(), R, K, buf);
+		if (rc != 0)
+			return rc;
+		rc = make_f16_metal_weight(buf, K, R, out);
+		if (rc != 0) {
+			free_buf(buf);
+			return rc;
+		}
+		if (!quant_reg_.supports_weight(out)) {
+			free_weight(out);
+			return -ENOTSUP;
+		}
+		return 0;
+	}
+
+	void release_dflash2(MetalDflash2 &m)
+	{
+		if (queue_ != nil)
+			(void)sync();
+		free_weight(m.fc);
+		free_buf(m.fc_b);
+		free_buf(m.hidden_norm_w);
+		free_buf(m.norm_w);
+		for (MetalDflash2Layer &dl : m.layers) {
+			free_buf(dl.input_ln_w);
+			free_buf(dl.post_ln_w);
+			free_weight(dl.q_proj);
+			free_weight(dl.k_proj);
+			free_weight(dl.v_proj);
+			free_weight(dl.o_proj);
+			free_buf(dl.q_bias);
+			free_buf(dl.k_bias);
+			free_buf(dl.v_bias);
+			free_buf(dl.o_bias);
+			free_buf(dl.q_norm_w);
+			free_buf(dl.k_norm_w);
+			free_weight(dl.attn_conv_proj);
+			free_buf(dl.attn_conv_base);
+			free_weight(dl.mlp_conv_proj);
+			free_buf(dl.mlp_conv_base);
+			free_weight(dl.gate_proj);
+			free_weight(dl.up_proj);
+			free_weight(dl.down_proj);
+			free_buf(dl.ring_k);
+			free_buf(dl.ring_v);
+		}
+		m.layers.clear();
+		free_weight(m.embed);
+		free_weight(m.head);
+		free_buf(m.head_codes2);
+		free_buf(m.head_scales2);
+		free_weight(m.sel_proj);
+		free_buf(m.pred_cb);
+		free_buf(m.succ_cb);
+		id<MTLBuffer> *scratch_ptrs[] = {
+			&m.x,       &m.xn,      &m.xc,       &m.q,        &m.k,          &m.v,
+			&m.attn,    &m.proj,    &m.conv,     &m.craw,     &m.gate,       &m.up,
+			&m.out_h,   &m.logits,  &m.proj_h,   &m.topk_ids, &m.topk_unary, &m.out_tok,
+			&m.tok_ids, &m.ctx_raw, &m.ctx_proj, &m.ctx_k,    &m.ctx_v,
+		};
+		for (id<MTLBuffer> *p : scratch_ptrs)
+			free_buf(*p);
+		m = MetalDflash2{};
+		residency_.commit_if_dirty();
+	}
+
+	void clear_dflash2()
+	{
+		release_dflash2(d2_);
+		free_buf(d2_stage_buf_);
+		d2_stage_cap_bytes_ = 0u;
+		d2_stage_rows_ = 0u;
+		d2_stage_pos_ = 0u;
+		d2_tap_layers_.clear();
+		d2_restart(0u);
+		residency_.commit_if_dirty();
+	}
+
+	int build_dflash2_head(const std::vector<float> &lm_head, uint32_t V, uint32_t H,
+	                       MetalDflash2 &m)
+	{
+		const bool want_2b =
+			head_screen_mode_ != HeadScreenMode::Off &&
+			pso_head_screen_draft_2b_ != nil && (H % kHeadScreenGroupSize) == 0u &&
+			(head_screen_mode_ == HeadScreenMode::On || V >= kHeadScreenMinVocab);
+		if (want_2b) {
+			HeadScreenData hs;
+			if (build_head_screen_draft2b_f32(lm_head.data(), lm_head.size(), V, H,
+			                                  hs) == 0 &&
+			    hs.valid_draft2b()) {
+				m.head_codes2 = upload_raw_buf(hs.codes2.data(),
+				                               hs.codes2.size() * sizeof(uint32_t));
+				m.head_scales2 = upload_raw_buf(
+					hs.scales2.data(), hs.scales2.size() * sizeof(uint16_t));
+				if (m.head_codes2 == nil || m.head_scales2 == nil) {
+					free_buf(m.head_codes2);
+					free_buf(m.head_scales2);
+					return -ENOMEM;
+				}
+				m.head_2b = true;
+				return 0;
+			}
+		}
+		return d2_upload_f16_matrix(lm_head, H, V, m.head);
+	}
+
+	int build_dflash2(const DFlash2ModelStore &store, MetalDflash2 &m, std::string *err)
+	{
+		const DFlash2Config &c = store.config();
+		const DFlash2Weights &w = store.weights();
+		auto fail = [&](int rc, const std::string &msg) {
+			if (err)
+				*err = msg;
+			return rc;
+		};
+
+		const uint32_t V = cfg_.vocab_size;
+		const uint32_t H = c.hidden_size;
+		const uint32_t n_taps = static_cast<uint32_t>(c.target_layer_ids.size());
+		if (V == 0u || H == 0u || c.intermediate_size == 0u || c.num_hidden_layers == 0u ||
+		    c.num_attn_heads == 0u || c.num_kv_heads == 0u ||
+		    (c.num_attn_heads % c.num_kv_heads) != 0u || c.head_dim == 0u ||
+		    (c.head_dim & 1u) != 0u || c.head_dim > kDflash2MaxHeadDim ||
+		    c.sliding_window == 0u || c.block_size < 2u ||
+		    c.block_size > kDflash2MaxBlock || n_taps == 0u || c.mask_token_id < 0 ||
+		    static_cast<uint32_t>(c.mask_token_id) >= V || !std::isfinite(c.rms_eps) ||
+		    c.rms_eps <= 0.0f || !std::isfinite(c.rope_theta) || c.rope_theta <= 0.0f) {
+			return fail(
+				-EINVAL,
+				"DFlash2 config is invalid or outside the Metal drafter limits");
+		}
+		if (static_cast<uint64_t>(c.sliding_window) + c.block_size > kDflash2MaxKeys) {
+			return fail(-ENOTSUP, "DFlash2 sliding_window + block_size exceeds the "
+			                      "Metal attention limit (" +
+			                              std::to_string(kDflash2MaxKeys) + ")");
+		}
+		const size_t attn_tg = align16(
+			(static_cast<size_t>(c.sliding_window) + c.block_size) * sizeof(float));
+		const size_t fixed_tg =
+			static_cast<size_t>(kDflash2MaxHeadDim + 32u) * sizeof(float);
+		const size_t dev_max_tg = static_cast<size_t>([device_ maxThreadgroupMemoryLength]);
+		if (dev_max_tg > 0u && attn_tg + fixed_tg > dev_max_tg) {
+			return fail(-ENOTSUP, "DFlash2 sliding_window + block_size exceeds device "
+			                      "threadgroup memory");
+		}
+		if (w.target_hidden_size != cfg_.d_model) {
+			return fail(-EINVAL, "DFlash2 target_hidden_size " +
+			                             std::to_string(w.target_hidden_size) +
+			                             " != target d_model " +
+			                             std::to_string(cfg_.d_model));
+		}
+		for (uint32_t id : c.target_layer_ids) {
+			if (id < layer_start_ || id >= layer_end_) {
+				return fail(-EINVAL, "DFlash2 target layer " + std::to_string(id) +
+				                             " is not an owned trunk layer [" +
+				                             std::to_string(layer_start_) + ", " +
+				                             std::to_string(layer_end_) + ")");
+			}
+		}
+		if (std::string why; d2_tap_layers_supported(c.target_layer_ids, &why) != 0)
+			return fail(-ENOTSUP, "DFlash2 target_layer_ids: " + why);
+		if (c.vocab_size != 0u && c.vocab_size != V) {
+			return fail(-EINVAL, "DFlash2 vocab_size " + std::to_string(c.vocab_size) +
+			                             " != target vocab_size " + std::to_string(V));
+		}
+		const uint64_t q_dim64 = static_cast<uint64_t>(c.num_attn_heads) * c.head_dim;
+		const uint64_t kv_dim64 = static_cast<uint64_t>(c.num_kv_heads) * c.head_dim;
+		const uint64_t fc_in64 = static_cast<uint64_t>(n_taps) * w.target_hidden_size;
+		const uint64_t lim = std::numeric_limits<uint32_t>::max();
+		if (q_dim64 > lim || kv_dim64 > lim || fc_in64 > lim ||
+		    static_cast<uint64_t>(V) * H > lim * 8ull)
+			return fail(-EINVAL, "DFlash2 dimensions overflow 32-bit kernel indexing");
+		if (w.layers.size() != c.num_hidden_layers)
+			return fail(-EINVAL, "DFlash2 layer count does not match its weights");
+
+		bool any_conv = false;
+		for (const DFlash2LayerWeights &lw : w.layers) {
+			if (lw.attn_conv_kernel_proj_w.empty() !=
+			            lw.attn_conv_base_kernel.empty() ||
+			    lw.mlp_conv_kernel_proj_w.empty() != lw.mlp_conv_base_kernel.empty())
+				return fail(-EINVAL, "DFlash2 conv base_kernel and "
+				                     "kernel_projection must come as a pair");
+			any_conv = any_conv || !lw.attn_conv_kernel_proj_w.empty() ||
+			           !lw.mlp_conv_kernel_proj_w.empty();
+		}
+		uint32_t conv_rows = 0u;
+		if (any_conv) {
+			const uint64_t rows64 = 2ull * c.conv_kernel_size * c.conv_groups();
+			if (c.conv_kernel_size == 0u || c.conv_kernel_size > c.block_size ||
+			    c.conv_group_size == 0u || rows64 > lim) {
+				return fail(-EINVAL, "DFlash2 conv_kernel_size / conv_group_size "
+				                     "is invalid or outside the Metal "
+				                     "drafter limits");
+			}
+			conv_rows = static_cast<uint32_t>(rows64);
+		}
+
+		uint32_t sel_vocab = 0u;
+		if (w.has_selector) {
+			const size_t cb = w.selector.predecessor_codebook.size();
+			if (c.selector_rank == 0u || c.selector_top_k == 0u ||
+			    c.selector_top_k > kDflash2MaxTopK || cb == 0u ||
+			    cb != w.selector.successor_codebook.size() ||
+			    (cb % c.selector_rank) != 0u ||
+			    w.selector.hidden_projection_w.size() !=
+			            static_cast<size_t>(c.selector_rank) * H)
+				return fail(-EINVAL, "DFlash2 selector is invalid or outside the "
+				                     "Metal drafter limits");
+			sel_vocab = static_cast<uint32_t>(cb / c.selector_rank);
+			if (sel_vocab < V)
+				return fail(
+					-EINVAL,
+					"DFlash2 selector codebook is smaller than the vocabulary");
+		}
+
+		const bool same_width = (H == cfg_.d_model);
+		const bool own_embed = !w.embed_tokens_w.empty();
+		const bool own_head = !w.lm_head_w.empty();
+		if (!own_embed &&
+		    !(has_embed_ && same_width && token_embd_.valid() && token_embd_.K == H))
+			return fail(-EINVAL, "DFlash2 checkpoint has no embed_tokens and no target "
+			                     "embedding of its width");
+		if (!own_head && !(has_head_ && same_width && lm_head_.valid() && lm_head_.K == H &&
+		                   lm_head_.R == V))
+			return fail(-EINVAL, "DFlash2 checkpoint has no lm_head and no target "
+			                     "lm_head of its width");
+		if ((own_embed && w.embed_tokens_w.size() != static_cast<size_t>(V) * H) ||
+		    (own_head && w.lm_head_w.size() != static_cast<size_t>(V) * H))
+			return fail(-EINVAL, "DFlash2 embed_tokens / lm_head size does not match "
+			                     "vocab_size * hidden_size");
+
+		m.cfg = c;
+		m.cfg.target_hidden_size = w.target_hidden_size;
+		m.cfg.vocab_size = V;
+		m.H = H;
+		m.I = c.intermediate_size;
+		m.n_head = c.num_attn_heads;
+		m.n_kv = c.num_kv_heads;
+		m.head_dim = c.head_dim;
+		m.q_dim = static_cast<uint32_t>(q_dim64);
+		m.kv_dim = static_cast<uint32_t>(kv_dim64);
+		m.B = c.block_size;
+		m.V = V;
+		m.kv_cap = c.sliding_window + std::max<uint32_t>(c.block_size, 32u);
+		m.n_taps = n_taps;
+		m.ks = any_conv ? c.conv_kernel_size : 0u;
+		m.group_size = c.conv_group_size;
+		m.has_selector = w.has_selector;
+		m.R = w.has_selector ? c.selector_rank : 0u;
+		m.topk = w.has_selector ? std::min<uint32_t>(c.selector_top_k, V) : 1u;
+		m.own_embed = own_embed;
+		m.own_head = own_head;
+
+		int rc = d2_upload_f16_matrix(w.fc_w, static_cast<uint32_t>(fc_in64), H, m.fc);
+		if (rc == 0)
+			rc = d2_upload_f32(w.fc_b, H, m.fc_b);
+		if (rc == 0)
+			rc = d2_upload_f32(w.hidden_norm_w, H, m.hidden_norm_w);
+		if (rc == 0)
+			rc = d2_upload_f32(w.norm_w, H, m.norm_w);
+		if (rc != 0)
+			return fail(rc, "DFlash2: uploading the fc / norm weights failed");
+
+		const size_t ring_bytes = static_cast<size_t>(m.kv_cap) * m.kv_dim * sizeof(float);
+		m.layers.resize(c.num_hidden_layers);
+		for (uint32_t l = 0u; l < c.num_hidden_layers && rc == 0; l++) {
+			const DFlash2LayerWeights &lw = w.layers[l];
+			MetalDflash2Layer &dl = m.layers[l];
+			rc = d2_upload_f32(lw.input_layernorm_w, H, dl.input_ln_w);
+			if (rc == 0)
+				rc = d2_upload_f32(lw.post_attention_layernorm_w, H, dl.post_ln_w);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(lw.q_proj_w, H, m.q_dim, dl.q_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(lw.k_proj_w, H, m.kv_dim, dl.k_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(lw.v_proj_w, H, m.kv_dim, dl.v_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(lw.o_proj_w, m.q_dim, H, dl.o_proj);
+			if (rc == 0)
+				rc = d2_upload_f32(lw.q_bias, m.q_dim, dl.q_bias);
+			if (rc == 0)
+				rc = d2_upload_f32(lw.k_bias, m.kv_dim, dl.k_bias);
+			if (rc == 0)
+				rc = d2_upload_f32(lw.v_bias, m.kv_dim, dl.v_bias);
+			if (rc == 0)
+				rc = d2_upload_f32(lw.o_bias, H, dl.o_bias);
+			if (rc == 0)
+				rc = d2_upload_f32(lw.q_norm_w, m.head_dim, dl.q_norm_w);
+			if (rc == 0)
+				rc = d2_upload_f32(lw.k_norm_w, m.head_dim, dl.k_norm_w);
+			if (rc == 0 && !lw.attn_conv_kernel_proj_w.empty()) {
+				rc = d2_upload_f16_matrix(lw.attn_conv_kernel_proj_w, H, conv_rows,
+				                          dl.attn_conv_proj);
+				if (rc == 0)
+					rc = d2_upload_f32(lw.attn_conv_base_kernel,
+					                   static_cast<size_t>(2u) *
+					                           c.conv_kernel_size * H,
+					                   dl.attn_conv_base);
+			}
+			if (rc == 0 && !lw.mlp_conv_kernel_proj_w.empty()) {
+				rc = d2_upload_f16_matrix(lw.mlp_conv_kernel_proj_w, H, conv_rows,
+				                          dl.mlp_conv_proj);
+				if (rc == 0)
+					rc = d2_upload_f32(lw.mlp_conv_base_kernel,
+					                   static_cast<size_t>(2u) *
+					                           c.conv_kernel_size * H,
+					                   dl.mlp_conv_base);
+			}
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(lw.gate_proj_w, H, m.I, dl.gate_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(lw.up_proj_w, H, m.I, dl.up_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(lw.down_proj_w, m.I, H, dl.down_proj);
+			if (rc == 0) {
+				dl.ring_k = alloc_shared_buf(ring_bytes);
+				dl.ring_v = alloc_shared_buf(ring_bytes);
+				if (dl.ring_k == nil || dl.ring_v == nil)
+					rc = -ENOMEM;
+			}
+		}
+		if (rc != 0)
+			return fail(rc, "DFlash2: uploading the layer weights failed");
+
+		if (w.has_selector) {
+			rc = d2_upload_f16_matrix(w.selector.hidden_projection_w, H, m.R,
+			                          m.sel_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_buf(w.selector.predecessor_codebook.data(),
+				                       sel_vocab, m.R, m.pred_cb);
+			if (rc == 0)
+				rc = d2_upload_f16_buf(w.selector.successor_codebook.data(),
+				                       sel_vocab, m.R, m.succ_cb);
+			if (rc != 0)
+				return fail(rc, "DFlash2: uploading the selector failed");
+		}
+		if (own_embed) {
+			rc = d2_upload_f16_matrix(w.embed_tokens_w, H, V, m.embed);
+			if (rc != 0)
+				return fail(rc, "DFlash2: uploading embed_tokens failed");
+		}
+		if (own_head) {
+			rc = build_dflash2_head(w.lm_head_w, V, H, m);
+			if (rc != 0)
+				return fail(rc, "DFlash2: uploading lm_head failed");
+		}
+
+		const size_t B = m.B;
+		const size_t nd = static_cast<size_t>(m.B) - 1u;
+		const size_t fsz = sizeof(float);
+		struct Scratch {
+			id<MTLBuffer> *slot;
+			size_t bytes;
+		};
+		const Scratch scratch[] = {
+			{&m.x, B * H * fsz},
+			{&m.xn, B * H * fsz},
+			{&m.xc, B * H * fsz},
+			{&m.proj, B * H * fsz},
+			{&m.conv, B * H * fsz},
+			{&m.out_h, B * H * fsz},
+			{&m.q, B * m.q_dim * fsz},
+			{&m.attn, B * m.q_dim * fsz},
+			{&m.k, B * m.kv_dim * fsz},
+			{&m.v, B * m.kv_dim * fsz},
+			{&m.craw, B * std::max<size_t>(conv_rows, 1u) * fsz},
+			{&m.gate, B * m.I * fsz},
+			{&m.up, B * m.I * fsz},
+			{&m.logits, nd * V * fsz},
+			{&m.proj_h, nd * std::max<size_t>(m.R, 1u) * fsz},
+			{&m.topk_ids, nd * m.topk * sizeof(int32_t)},
+			{&m.topk_unary, nd * m.topk * fsz},
+			{&m.out_tok, B * sizeof(int32_t)},
+			{&m.tok_ids, B * sizeof(int32_t)},
+			{&m.ctx_raw, static_cast<size_t>(kDflash2IngestChunk) * H * fsz},
+			{&m.ctx_proj, static_cast<size_t>(kDflash2IngestChunk) * H * fsz},
+			{&m.ctx_k, static_cast<size_t>(kDflash2IngestChunk) * m.kv_dim * fsz},
+			{&m.ctx_v, static_cast<size_t>(kDflash2IngestChunk) * m.kv_dim * fsz},
+		};
+		for (const Scratch &s : scratch) {
+			*s.slot = alloc_shared_buf(s.bytes);
+			if (*s.slot == nil)
+				return fail(
+					-ENOMEM,
+					"DFlash2: out of device memory for the drafter scratch");
+		}
+		m.loaded = true;
+		return 0;
+	}
+
+	int ensure_dflash2_stage(uint32_t rows)
+	{
+		const size_t need = static_cast<size_t>(rows) * d2_tap_layers_.size() *
+		                    cfg_.d_model * sizeof(float);
+		if (d2_stage_buf_ != nil && need <= d2_stage_cap_bytes_)
+			return 0;
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		free_buf(d2_stage_buf_);
+		d2_stage_cap_bytes_ = 0u;
+		d2_stage_buf_ = alloc_shared_buf(need);
+		if (d2_stage_buf_ == nil)
+			return -ENOMEM;
+		d2_stage_cap_bytes_ = need;
+		residency_.commit_if_dirty();
+		return 0;
+	}
+
+	int d2_tap_layers_supported(const std::vector<uint32_t> &ids,
+	                            std::string *why = nullptr) const
+	{
+		if (cfg_.is_glm5() ||
+		    (cfg_.has_mhc() && cfg_.mhc_variant != MhcVariant::Qwen4Exp)) {
+			if (why)
+				*why = "DFlash2 taps are only defined for plain trunks and the "
+				       "Qwen4Exp mHC variant";
+			return -ENOTSUP;
+		}
+		if (!cfg_.has_mhc())
+			return 0;
+		for (uint32_t id : ids) {
+			if (id + 1u >= layer_end_ ||
+			    !layers_[id + 1u - layer_start_].hc_attn.valid) {
+				if (why)
+					*why = "an mHC DFlash2 tap L reads the hc_attn readout at "
+					       "the entry of layer L + 1, "
+					       "which this backend does not own for L = " +
+					       std::to_string(id);
+				return -ENOTSUP;
+			}
+		}
+		return 0;
+	}
+
+	int d2_tap_begin(uint32_t layer_start, uint32_t layer_end, const SlotBatchSpec &spec,
+	                 bool &capture)
+	{
+		capture = false;
+		d2_stage_rows_ = 0u;
+		if (d2_tap_layers_.empty() || spec.is_batched() || spec.slot_id != 0u)
+			return 0;
+		const uint32_t tap_reach = cfg_.has_mhc() ? 1u : 0u;
+		for (uint32_t id : d2_tap_layers_) {
+			if (id < layer_start || id + tap_reach >= layer_end)
+				return 0;
+		}
+		int rc = ensure_dflash2_stage(spec.n_tokens);
+		if (rc != 0)
+			return rc;
+		d2_stage_pos_ = spec.pos;
+		capture = true;
+		return 0;
+	}
+
+	void encode_d2_capture_rows(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src,
+	                            uint32_t n_tokens, uint32_t tap_layer) const
+	{
+		const uint32_t d = cfg_.d_model;
+		const uint32_t n_taps = static_cast<uint32_t>(d2_tap_layers_.size());
+		for (uint32_t k = 0u; k < n_taps; k++) {
+			if (d2_tap_layers_[k] != tap_layer)
+				continue;
+			Dflash2CaptureTapParams p{};
+			p.n_tokens = n_tokens;
+			p.d_model = d;
+			p.row_stride = n_taps * d;
+			p.col_offset = k * d;
+			[enc setComputePipelineState:pso_d2_capture_tap_];
+			[enc setBuffer:src offset:0 atIndex:0];
+			[enc setBuffer:d2_stage_buf_ offset:0 atIndex:1];
+			[enc setBytes:&p length:sizeof(p) atIndex:2];
+			dispatch_1d(enc, pso_d2_capture_tap_, n_tokens * d);
+		}
+	}
+
+	void encode_d2_capture_taps(id<MTLComputeCommandEncoder> enc, uint32_t layer,
+	                            uint32_t n_tokens) const
+	{
+		encode_d2_capture_rows(enc, hidden_buf_, n_tokens, layer);
+	}
+
+	void encode_d2_capture_mhc_taps(id<MTLComputeCommandEncoder> enc, uint32_t layer,
+	                                uint32_t n_tokens) const
+	{
+		if (layer == 0u)
+			return;
+		encode_d2_capture_rows(enc, x_norm_buf_, n_tokens, layer - 1u);
+	}
+
+	void encode_d2_head_norm_rope(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x,
+	                              id<MTLBuffer> norm_w, uint32_t n_rows, uint32_t n_heads,
+	                              uint32_t pos0) const
+	{
+		Dflash2HeadNormRopeParams p{};
+		p.n_heads = n_heads;
+		p.head_dim = d2_.head_dim;
+		p.eps = d2_.cfg.rms_eps;
+		p.pos0 = pos0;
+		p.rope_theta = d2_.cfg.rope_theta;
+		p.has_norm = (norm_w != nil) ? 1u : 0u;
+		[enc setComputePipelineState:pso_d2_head_norm_rope_];
+		[enc setBuffer:x offset:0 atIndex:0];
+		[enc setBuffer:(norm_w != nil ? norm_w : dummy_buf_) offset:0 atIndex:1];
+		[enc setBytes:&p length:sizeof(p) atIndex:2];
+		[enc dispatchThreadgroups:MTLSizeMake(n_heads, n_rows, 1u)
+			threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	}
+
+	void encode_d2_ring_store(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> k_src,
+	                          id<MTLBuffer> v_src, id<MTLBuffer> ring_k, id<MTLBuffer> ring_v,
+	                          uint32_t n_rows, uint32_t first_pos) const
+	{
+		Dflash2RingStoreParams p{};
+		p.n_rows = n_rows;
+		p.kv_dim = d2_.kv_dim;
+		p.first_pos = first_pos;
+		p.kv_cap = d2_.kv_cap;
+		[enc setComputePipelineState:pso_d2_ring_store_];
+		[enc setBuffer:k_src offset:0 atIndex:0];
+		[enc setBuffer:v_src offset:0 atIndex:1];
+		[enc setBuffer:ring_k offset:0 atIndex:2];
+		[enc setBuffer:ring_v offset:0 atIndex:3];
+		[enc setBytes:&p length:sizeof(p) atIndex:4];
+		dispatch_1d(enc, pso_d2_ring_store_, n_rows * d2_.kv_dim);
+	}
+
+	void encode_d2_causal_conv(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src,
+	                           id<MTLBuffer> base, uint32_t side, id<MTLBuffer> out) const
+	{
+		Dflash2CausalConvParams p{};
+		p.hidden = d2_.H;
+		p.group_size = d2_.group_size;
+		p.taps = d2_.ks;
+		p.side = side;
+		[enc setComputePipelineState:pso_d2_causal_conv_];
+		[enc setBuffer:src offset:0 atIndex:0];
+		[enc setBuffer:d2_.craw offset:0 atIndex:1];
+		[enc setBuffer:base offset:0 atIndex:2];
+		[enc setBuffer:out offset:0 atIndex:3];
+		[enc setBytes:&p length:sizeof(p) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake((d2_.H + 255u) / 256u, d2_.B, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	int d2_ingest(uint32_t row0, uint32_t count, uint64_t abs_first)
+	{
+		if (count == 0u)
+			return 0;
+		const MetalDflash2 &m = d2_;
+		const size_t row_floats = static_cast<size_t>(m.n_taps) * cfg_.d_model;
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			if (cb == nil)
+				return -ENOMEM;
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			if (enc == nil)
+				return -ENOMEM;
+
+			for (uint32_t off = 0u; rc == 0 && off < count;
+			     off += kDflash2IngestChunk) {
+				const uint32_t cnt = std::min(kDflash2IngestChunk, count - off);
+				const uint32_t first = static_cast<uint32_t>(abs_first + off);
+				const size_t taps_bytes = (static_cast<size_t>(row0) + off) *
+				                          row_floats * sizeof(float);
+				/* Raw target residuals can exceed FP16 range: fc stays on the FP32 scalar kernel. */
+				rc = quant_reg_.encode_matmul(enc, d2_stage_buf_, taps_bytes, cnt,
+				                              m.fc, m.fc_b, dummy_buf_, m.ctx_raw,
+				                              MatmulPath::Scalar);
+				if (rc != 0)
+					break;
+				encode_rmsnorm(enc, m.ctx_raw, 0u, m.hidden_norm_w, m.ctx_proj, cnt,
+				               m.H, m.cfg.rms_eps);
+				for (size_t l = 0u; l < m.layers.size(); l++) {
+					const MetalDflash2Layer &dl = m.layers[l];
+					rc = quant_reg_.encode_matmul(
+						enc, m.ctx_proj, 0u, cnt, dl.k_proj, dl.k_bias,
+						dummy_buf_, m.ctx_k, matmul_path_);
+					if (rc == 0) {
+						rc = quant_reg_.encode_matmul(
+							enc, m.ctx_proj, 0u, cnt, dl.v_proj,
+							dl.v_bias, dummy_buf_, m.ctx_v,
+							matmul_path_);
+					}
+					if (rc != 0)
+						break;
+					encode_d2_head_norm_rope(enc, m.ctx_k, dl.k_norm_w, cnt,
+					                         m.n_kv, first);
+					encode_d2_ring_store(enc, m.ctx_k, m.ctx_v, dl.ring_k,
+					                     dl.ring_v, cnt, first);
+				}
+			}
+
+			[enc endEncoding];
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			commit_cb(cb);
+		}
+		return 0;
+	}
+
+	int d2_draft_pass(int32_t anchor_token, uint32_t pos, std::vector<float> *logits_out)
+	{
+		MetalDflash2 &m = d2_;
+		const uint32_t B = m.B;
+		const uint32_t H = m.H;
+		const uint32_t nd = B - 1u;
+		const uint32_t V = m.V;
+		const uint32_t sw = m.cfg.sliding_window;
+		const float eps = m.cfg.rms_eps;
+
+		const uint64_t win_lo =
+			std::max<uint64_t>(d2_ring_lo_, (pos > sw) ? (pos - sw) : 0u);
+		const uint32_t win_start = static_cast<uint32_t>(win_lo);
+		const uint32_t win_len = pos - win_start;
+
+		m.host_tok_ids.assign(B, m.cfg.mask_token_id);
+		m.host_tok_ids[0] = anchor_token;
+		std::memcpy([m.tok_ids contents], m.host_tok_ids.data(),
+		            static_cast<size_t>(B) * sizeof(int32_t));
+
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			if (cb == nil)
+				return -ENOMEM;
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			if (enc == nil)
+				return -ENOMEM;
+
+			rc = quant_reg_.encode_embed(enc, m.own_embed ? m.embed : token_embd_,
+			                             nullptr, m.tok_ids, m.x, B, H);
+			const uint32_t is_causal = m.cfg.is_causal ? 1u : 0u;
+			for (size_t l = 0u; rc == 0 && l < m.layers.size(); l++) {
+				const MetalDflash2Layer &dl = m.layers[l];
+				encode_rmsnorm(enc, m.x, 0u, dl.input_ln_w, m.xn, B, H, eps);
+				id<MTLBuffer> attn_in = m.xn;
+				if (dl.attn_conv_proj.valid()) {
+					rc = quant_reg_.encode_matmul(
+						enc, m.xn, 0u, B, dl.attn_conv_proj, nil,
+						dummy_buf_, m.craw, matmul_path_);
+					if (rc == 0)
+						encode_d2_causal_conv(enc, m.xn, dl.attn_conv_base,
+						                      0u, m.xc);
+					attn_in = m.xc;
+				}
+				if (rc == 0)
+					rc = quant_reg_.encode_matmul(
+						enc, attn_in, 0u, B, dl.q_proj, dl.q_bias,
+						dummy_buf_, m.q, matmul_path_);
+				if (rc == 0)
+					rc = quant_reg_.encode_matmul(
+						enc, attn_in, 0u, B, dl.k_proj, dl.k_bias,
+						dummy_buf_, m.k, matmul_path_);
+				if (rc == 0)
+					rc = quant_reg_.encode_matmul(
+						enc, attn_in, 0u, B, dl.v_proj, dl.v_bias,
+						dummy_buf_, m.v, matmul_path_);
+				if (rc != 0)
+					break;
+				encode_d2_head_norm_rope(enc, m.q, dl.q_norm_w, B, m.n_head, pos);
+				encode_d2_head_norm_rope(enc, m.k, dl.k_norm_w, B, m.n_kv, pos);
+
+				Dflash2SwGqaAttnParams ap{};
+				ap.block_rows = B;
+				ap.n_head = m.n_head;
+				ap.n_kv = m.n_kv;
+				ap.head_dim = m.head_dim;
+				ap.win_start = win_start;
+				ap.win_len = win_len;
+				ap.kv_cap = m.kv_cap;
+				ap.sliding_window = sw;
+				ap.is_causal = is_causal;
+				const NSUInteger tg_bytes = static_cast<NSUInteger>(
+					align16(static_cast<size_t>(win_len + B) * sizeof(float)));
+				[enc setComputePipelineState:pso_d2_attn_];
+				[enc setBuffer:m.q offset:0 atIndex:0];
+				[enc setBuffer:m.k offset:0 atIndex:1];
+				[enc setBuffer:m.v offset:0 atIndex:2];
+				[enc setBuffer:dl.ring_k offset:0 atIndex:3];
+				[enc setBuffer:dl.ring_v offset:0 atIndex:4];
+				[enc setBuffer:m.attn offset:0 atIndex:5];
+				[enc setBytes:&ap length:sizeof(ap) atIndex:6];
+				[enc setThreadgroupMemoryLength:tg_bytes atIndex:0];
+				[enc dispatchThreadgroups:MTLSizeMake(m.n_head, B, 1u)
+					threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+				rc = quant_reg_.encode_matmul(enc, m.attn, 0u, B, dl.o_proj,
+				                              dl.o_bias, dummy_buf_, m.proj,
+				                              matmul_path_);
+				if (rc != 0)
+					break;
+				id<MTLBuffer> delta = m.proj;
+				if (dl.attn_conv_proj.valid()) {
+					encode_d2_causal_conv(enc, m.proj, dl.attn_conv_base, 1u,
+					                      m.conv);
+					delta = m.conv;
+				}
+				encode_add_residual(enc, m.x, delta, B * H);
+
+				encode_rmsnorm(enc, m.x, 0u, dl.post_ln_w, m.xn, B, H, eps);
+				id<MTLBuffer> mlp_in = m.xn;
+				if (dl.mlp_conv_proj.valid()) {
+					rc = quant_reg_.encode_matmul(
+						enc, m.xn, 0u, B, dl.mlp_conv_proj, nil, dummy_buf_,
+						m.craw, matmul_path_);
+					if (rc == 0)
+						encode_d2_causal_conv(enc, m.xn, dl.mlp_conv_base,
+						                      0u, m.xc);
+					mlp_in = m.xc;
+				}
+				if (rc == 0)
+					rc = quant_reg_.encode_matmul(enc, mlp_in, 0u, B,
+					                              dl.gate_proj, nil, dummy_buf_,
+					                              m.gate, matmul_path_);
+				if (rc == 0)
+					rc = quant_reg_.encode_matmul(enc, mlp_in, 0u, B,
+					                              dl.up_proj, nil, dummy_buf_,
+					                              m.up, matmul_path_);
+				if (rc != 0)
+					break;
+				{
+					ElemParams ep{B * m.I};
+					[enc setComputePipelineState:pso_swiglu_];
+					[enc setBuffer:m.gate offset:0 atIndex:0];
+					[enc setBuffer:m.up offset:0 atIndex:1];
+					[enc setBuffer:m.gate offset:0 atIndex:2];
+					[enc setBytes:&ep length:sizeof(ep) atIndex:3];
+					dispatch_1d(enc, pso_swiglu_, B * m.I);
+				}
+				rc = quant_reg_.encode_matmul(enc, m.gate, 0u, B, dl.down_proj, nil,
+				                              dummy_buf_, m.proj, matmul_path_);
+				if (rc != 0)
+					break;
+				delta = m.proj;
+				if (dl.mlp_conv_proj.valid()) {
+					encode_d2_causal_conv(enc, m.proj, dl.mlp_conv_base, 1u,
+					                      m.conv);
+					delta = m.conv;
+				}
+				encode_add_residual(enc, m.x, delta, B * H);
+			}
+
+			if (rc == 0) {
+				encode_rmsnorm(enc, m.x, 0u, m.norm_w, m.out_h, B, H, eps);
+				const size_t draft_off = static_cast<size_t>(H) * sizeof(float);
+				if (m.head_2b) {
+					HeadScreenDraft2bParams hp{};
+					hp.V = V;
+					hp.K = H;
+					[enc setComputePipelineState:pso_head_screen_draft_2b_];
+					[enc setBuffer:m.out_h
+						 offset:static_cast<NSUInteger>(draft_off)
+						atIndex:0];
+					[enc setBuffer:m.head_codes2 offset:0 atIndex:1];
+					[enc setBuffer:m.head_scales2 offset:0 atIndex:2];
+					[enc setBuffer:m.logits offset:0 atIndex:3];
+					[enc setBytes:&hp length:sizeof(hp) atIndex:4];
+					[enc dispatchThreadgroups:
+							MTLSizeMake((V + kHeadScreenBlockRows -
+					                             1u) / kHeadScreenBlockRows,
+					                            nd, 1u)
+						threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+				} else {
+					rc = quant_reg_.encode_matmul(
+						enc, m.out_h, draft_off, nd,
+						m.own_head ? m.head : lm_head_, nil, dummy_buf_,
+						m.logits, matmul_path_);
+				}
+				if (rc == 0 && m.has_selector) {
+					rc = quant_reg_.encode_matmul(enc, m.out_h, draft_off, nd,
+					                              m.sel_proj, nil, dummy_buf_,
+					                              m.proj_h, matmul_path_);
+				}
+				if (rc == 0) {
+					Dflash2SelectorTopkParams tp{};
+					tp.V = V;
+					tp.K = m.topk;
+					[enc setComputePipelineState:pso_d2_topk_];
+					[enc setBuffer:m.logits offset:0 atIndex:0];
+					[enc setBuffer:m.topk_ids offset:0 atIndex:1];
+					[enc setBuffer:m.topk_unary offset:0 atIndex:2];
+					[enc setBuffer:m.out_tok offset:0 atIndex:3];
+					[enc setBytes:&tp length:sizeof(tp) atIndex:4];
+					[enc dispatchThreadgroups:MTLSizeMake(nd, 1u, 1u)
+						threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+				}
+				if (rc == 0 && m.has_selector) {
+					Dflash2SelectorGreedyParams gp{};
+					gp.anchor_token = static_cast<uint32_t>(anchor_token);
+					gp.n_draft = nd;
+					gp.K = m.topk;
+					gp.R = m.R;
+					[enc setComputePipelineState:pso_d2_greedy_];
+					[enc setBuffer:m.topk_ids offset:0 atIndex:0];
+					[enc setBuffer:m.topk_unary offset:0 atIndex:1];
+					[enc setBuffer:m.proj_h offset:0 atIndex:2];
+					[enc setBuffer:m.pred_cb offset:0 atIndex:3];
+					[enc setBuffer:m.succ_cb offset:0 atIndex:4];
+					[enc setBuffer:m.out_tok offset:0 atIndex:5];
+					[enc setBytes:&gp length:sizeof(gp) atIndex:6];
+					[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+						threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+				}
+			}
+
+			[enc endEncoding];
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			rc = commit_and_wait(cb);
+			if (rc != 0)
+				return rc;
+		}
+
+		m.host_out_tok.assign(nd, 0);
+		std::memcpy(m.host_out_tok.data(), [m.out_tok contents],
+		            static_cast<size_t>(nd) * sizeof(int32_t));
+		if (logits_out != nullptr) {
+			const size_t n_floats = static_cast<size_t>(nd) * V;
+			logits_out->assign(n_floats, 0.0f);
+			std::memcpy(logits_out->data(), [m.logits contents],
+			            n_floats * sizeof(float));
+		}
+		return 0;
 	}
 
 	/* Cinder Scope capture context & transient split-MoE pre-hidden state */
