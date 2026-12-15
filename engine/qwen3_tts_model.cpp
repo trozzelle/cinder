@@ -238,8 +238,7 @@ void accum_vec(const float *src, uint32_t dim, float *dst)
 int Qwen3TtsEngine::text_embed_proj(int32_t tid, float *dst, std::string *err) const
 {
 	if (!valid_text_tok(cfg_, tid)) {
-		return fail_err(err, -EINVAL,
-		                "text token ID out of range: " + std::to_string(tid));
+		return fail_err(err, -EINVAL, "text token ID out of range: " + std::to_string(tid));
 	}
 	const uint32_t T = cfg_.text_hidden_size;
 	const float *x = &emb_weights_.text_embedding[static_cast<size_t>(tid) * T];
@@ -262,7 +261,8 @@ int Qwen3TtsEngine::init(const ModelStore &store, const Qwen3TtsConfig &cfg, con
 	if (!valid_text_tok(cfg, cfg.im_start_token_id) ||
 	    !valid_text_tok(cfg, cfg.im_end_token_id) ||
 	    !valid_text_tok(cfg, cfg.assistant_token_id)) {
-		return fail_err(err, -EINVAL, "chat special token IDs out of text_vocab_size range");
+		return fail_err(err, -EINVAL,
+		                "chat special token IDs out of text_vocab_size range");
 	}
 	if (!valid_codec_tok(cfg, cfg.codec_think_id) ||
 	    !valid_codec_tok(cfg, cfg.codec_nothink_id) ||
@@ -352,7 +352,7 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 
 	bool lang_valid = false;
 	std::string resolved_lang;
-	const int32_t lang_id = cfg_.resolve_language_id(req.language, lang_valid, &resolved_lang);
+	int32_t lang_id = cfg_.resolve_language_id(req.language, lang_valid, &resolved_lang);
 	if (!lang_valid)
 		return fail_err(err, -EINVAL, "unknown language: " + req.language);
 	if (lang_id >= 0 && !valid_codec_tok(cfg_, lang_id))
@@ -370,6 +370,21 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 			return fail_err(err, -EINVAL, "unknown voice: " + req.voice);
 		speaker_emb_ptr =
 			&emb_weights_.talker_codec_embedding[static_cast<size_t>(spk_id) * H];
+		if (resolved_lang == "auto" || resolved_lang == "chinese") {
+			const auto dit = cfg_.spk_is_dialect.find(resolved_voice);
+			if (dit != cfg_.spk_is_dialect.end() && !dit->second.empty()) {
+				const auto lit = cfg_.codec_language_id.find(dit->second);
+				if (lit != cfg_.codec_language_id.end()) {
+					if (!valid_codec_tok(cfg_, lit->second)) {
+						return fail_err(err, -EINVAL,
+						                "resolved dialect language token "
+						                "ID out of range");
+					}
+					lang_id = lit->second;
+					resolved_lang = dit->second;
+				}
+			}
+		}
 	} else if (cfg_.is_base()) {
 		if (!req.speaker_embedding.has_value()) {
 			return fail_err(err, -ENOTSUP,
@@ -396,9 +411,10 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 			if (!valid_text_tok(cfg_, tid))
 				return fail_err(err, -EINVAL, "icl_ref text token ID out of range");
 		}
+		const uint32_t max_c0 = std::min(cfg_.vocab_size, cfg_.dec_codebook_size);
 		for (uint32_t f = 0u; f < icl.n_ref_frames; ++f) {
 			const int32_t *fr = &icl.ref_codec_frames[static_cast<size_t>(f) * G];
-			if (!valid_codec_tok(cfg_, fr[0]))
+			if (fr[0] < 0 || static_cast<uint32_t>(fr[0]) >= max_c0)
 				return fail_err(err, -EINVAL,
 				                "icl_ref codec_0 token ID out of range");
 			for (uint32_t g = 1u; g < G; ++g) {
@@ -501,43 +517,29 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 
 	if (req.icl_ref.has_value()) {
 		const TtsIclRef &icl = *req.icl_ref;
-		const size_t n_ref_txt = icl.ref_text_ids.size();
-		const size_t n_tgt_txt = target_ids.size();
-		const size_t l_text = n_ref_txt + n_tgt_txt + 1u;
-		const size_t l_codec = icl.n_ref_frames;
-		const size_t l_max = std::max(l_text, l_codec);
-		for (size_t i = 0u; i < l_max; ++i) {
-			const float *t_ptr = tts_pad_emb_.data();
-			if (i < n_ref_txt) {
-				if (text_embed_proj(icl.ref_text_ids[i], tmp_text.data(), err) != 0)
-					return -EINVAL;
-				t_ptr = tmp_text.data();
-			} else if (i < n_ref_txt + n_tgt_txt) {
-				if (text_embed_proj(target_ids[i - n_ref_txt], tmp_text.data(),
-				                    err) != 0) {
-					return -EINVAL;
-				}
-				t_ptr = tmp_text.data();
-			} else if (i == n_ref_txt + n_tgt_txt) {
-				t_ptr = tts_eos_emb_.data();
-			}
-
-			const float *c_ptr = pad_codec_v;
-			if (i < l_codec) {
-				const int32_t *fr = &icl.ref_codec_frames[i * G];
-				const float *c0 = codec_row(fr[0]);
-				std::copy(c0, c0 + H, tmp_codec.begin());
-				for (uint32_t g = 0u; g < G - 1u; ++g) {
-					const float *cg =
-						&emb_weights_.cp_codec_embeddings
-							 [g][static_cast<size_t>(fr[g + 1u]) * H];
-					accum_vec(cg, H, tmp_codec.data());
-				}
-				c_ptr = tmp_codec.data();
-			}
-			push_summed(t_ptr, c_ptr);
+		for (int32_t tid : icl.ref_text_ids) {
+			if (text_embed_proj(tid, tmp_text.data(), err) != 0)
+				return -EINVAL;
+			push_summed(tmp_text.data(), pad_codec_v);
 		}
+		for (int32_t tid : target_ids) {
+			if (text_embed_proj(tid, tmp_text.data(), err) != 0)
+				return -EINVAL;
+			push_summed(tmp_text.data(), pad_codec_v);
+		}
+		push_summed(tts_eos_emb_.data(), pad_codec_v);
 		push_summed(tts_pad_emb_.data(), bos_codec_v);
+		for (uint32_t f = 0u; f < icl.n_ref_frames; ++f) {
+			const int32_t *fr = &icl.ref_codec_frames[static_cast<size_t>(f) * G];
+			const float *c0 = codec_row(fr[0]);
+			std::copy(c0, c0 + H, tmp_codec.begin());
+			for (uint32_t g = 0u; g < G - 1u; ++g) {
+				const float *cg = &emb_weights_.cp_codec_embeddings
+				                           [g][static_cast<size_t>(fr[g + 1u]) * H];
+				accum_vec(cg, H, tmp_codec.data());
+			}
+			push_summed(tts_pad_emb_.data(), tmp_codec.data());
+		}
 	} else {
 		for (int32_t tid : target_ids) {
 			if (text_embed_proj(tid, tmp_text.data(), err) != 0)
@@ -626,6 +628,7 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 		return 0;
 	};
 
+	std::vector<int32_t> decode_scratch;
 	auto decode_and_push = [&](uint32_t start_frame, uint32_t end_frame) -> int {
 		if (end_frame <= start_frame)
 			return 0;
@@ -633,11 +636,27 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 		if (start_frame > kVocoderLeftContextFrames)
 			ctx_start = start_frame - kVocoderLeftContextFrames;
 		const uint32_t ctx_frames = end_frame - ctx_start;
-		int drc = backend_->decode_audio_codes(
-			&all_codes[static_cast<size_t>(ctx_start) * G], ctx_frames, raw_chunk, err);
+		uint32_t ref_ctx = 0u;
+		const int32_t *codes_ptr = &all_codes[static_cast<size_t>(ctx_start) * G];
+		uint32_t total_frames = ctx_frames;
+		if (req.icl_ref.has_value() && start_frame < kVocoderLeftContextFrames &&
+		    req.icl_ref->n_ref_frames > 0u) {
+			ref_ctx = std::min<uint32_t>(kVocoderLeftContextFrames - start_frame,
+			                             req.icl_ref->n_ref_frames);
+			const uint32_t ref_off = req.icl_ref->n_ref_frames - ref_ctx;
+			decode_scratch.resize(static_cast<size_t>(ref_ctx + ctx_frames) * G);
+			std::copy_n(req.icl_ref->ref_codec_frames.data() +
+			                    static_cast<size_t>(ref_off) * G,
+			            static_cast<size_t>(ref_ctx) * G, decode_scratch.data());
+			std::copy_n(codes_ptr, static_cast<size_t>(ctx_frames) * G,
+			            decode_scratch.data() + static_cast<size_t>(ref_ctx) * G);
+			codes_ptr = decode_scratch.data();
+			total_frames = ref_ctx + ctx_frames;
+		}
+		int drc = backend_->decode_audio_codes(codes_ptr, total_frames, raw_chunk, err);
 		if (drc != 0)
 			return drc;
-		const size_t skip = static_cast<size_t>(start_frame - ctx_start) *
+		const size_t skip = static_cast<size_t>(ref_ctx + (start_frame - ctx_start)) *
 		                    static_cast<size_t>(cfg_.decode_upsample_rate);
 		if (skip >= raw_chunk.size())
 			return 0;
@@ -734,8 +753,8 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 			}
 			all_codes[frame_off + 1u + g] = code_g1;
 			const float *cg1_emb =
-				&emb_weights_.cp_codec_embeddings
-					 [g][static_cast<size_t>(code_g1) * H];
+				&emb_weights_
+					 .cp_codec_embeddings[g][static_cast<size_t>(code_g1) * H];
 			accum_vec(cg1_emb, H, next_emb.data());
 		}
 

@@ -84,8 +84,8 @@ void write_wav_header_into(uint32_t sample_rate, uint16_t channels, uint32_t dat
 		riff_size = 0xFFFFFFFFu;
 	const uint32_t data_size = streaming ? 0xFFFFFFFFu : data_bytes;
 	const uint16_t block_align = static_cast<uint16_t>(channels * 2u);
-	const uint32_t byte_rate = static_cast<uint32_t>(
-		static_cast<uint64_t>(sample_rate) * static_cast<uint64_t>(block_align));
+	const uint32_t byte_rate = static_cast<uint32_t>(static_cast<uint64_t>(sample_rate) *
+	                                                 static_cast<uint64_t>(block_align));
 
 	hdr[0] = 'R';
 	hdr[1] = 'I';

@@ -182,9 +182,9 @@ void AudioWsola::flush(std::vector<float> &out)
 	if (!started_) {
 		if (!in_buf_.empty()) {
 			const size_t n = in_buf_.size();
-			const size_t out_n = static_cast<size_t>(std::max<long long>(
-				1ll, std::llround(static_cast<double>(n) /
-			                          static_cast<double>(speed_))));
+			const double est_n = static_cast<double>(n) / static_cast<double>(speed_);
+			const size_t out_n =
+				static_cast<size_t>(std::max<long long>(1ll, std::llround(est_n)));
 			out.resize(out_n);
 			for (size_t i = 0u; i < out_n; ++i) {
 				double src_pos = 0.0;

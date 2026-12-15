@@ -162,7 +162,8 @@ struct Qwen3TtsConfig {
 	uint32_t num_code_groups = 16u;
 	float cp_rms_norm_eps = 1e-6f;
 	float cp_rope_theta = 1000000.0f;
-	bool has_small_to_mtp_projection = false; /* true on 1.7B where hidden_size != cp_hidden_size */
+	bool has_small_to_mtp_projection =
+		false; /* true on 1.7B where hidden_size != cp_hidden_size */
 
 	/* Text special token IDs */
 	int32_t im_start_token_id = 151644;
@@ -336,8 +337,8 @@ struct Qwen3TtsConfig {
 		if (!std::isfinite(rms_norm_eps) || rms_norm_eps <= 0.0f ||
 		    !std::isfinite(rope_theta) || rope_theta <= 0.0f)
 			return false;
-		if (cp_hidden_size == 0u || cp_hidden_size > 16384u ||
-		    cp_intermediate_size == 0u || cp_intermediate_size > 65536u)
+		if (cp_hidden_size == 0u || cp_hidden_size > 16384u || cp_intermediate_size == 0u ||
+		    cp_intermediate_size > 65536u)
 			return false;
 		if (cp_num_hidden_layers == 0u || cp_num_hidden_layers > 64u)
 			return false;

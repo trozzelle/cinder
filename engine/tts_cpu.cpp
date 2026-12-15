@@ -84,8 +84,7 @@ inline float silu_f32(float x)
 /* ---- ModelStore (talker.*) dequantization helpers ---- */
 
 int materialize_and_dequant_rows(const ModelStore &store, const TensorView &tv, uint64_t rows,
-                                 uint64_t cols, bool validate_2d, std::vector<float> &dst,
-                                 std::string *err)
+                                 uint64_t cols, std::vector<float> &dst, std::string *err)
 {
 	uint64_t total = 0u;
 	if (rows == 0u || cols == 0u || __builtin_mul_overflow(rows, cols, &total) ||
@@ -102,12 +101,10 @@ int materialize_and_dequant_rows(const ModelStore &store, const TensorView &tv, 
 		set_err(err, "materialize " + tv.name + " failed: " + lerr);
 		return rc < 0 ? rc : -EIO;
 	}
-	if (validate_2d) {
-		const int vrc = validate_materialized_weight_bundle(bundle, cols, rows);
-		if (vrc != 0) {
-			set_err(err, "invalid weight bundle layout on " + tv.name);
-			return vrc;
-		}
+	const int vrc = validate_materialized_weight_bundle(bundle, cols, rows);
+	if (vrc != 0) {
+		set_err(err, "invalid weight bundle layout on " + tv.name);
+		return vrc;
 	}
 
 	dst.resize(static_cast<size_t>(total));
@@ -135,13 +132,13 @@ int load_store_1d(const ModelStore &store, const std::string &name, uint64_t exp
 		return -ENOENT;
 	}
 	if (tv->ndims != 1u || tv->dims[0] != expected_len) {
-		set_err(err, "qwen3-tts 1D tensor " + name + " has unexpected shape (ndims=" +
-		                     std::to_string(tv->ndims) +
-		                     ", dim0=" + std::to_string(tv->dims[0]) + ", expected=" +
-		                     std::to_string(expected_len) + ")");
+		set_err(err, "qwen3-tts 1D tensor " + name +
+		                     " has unexpected shape (ndims=" + std::to_string(tv->ndims) +
+		                     ", dim0=" + std::to_string(tv->dims[0]) +
+		                     ", expected=" + std::to_string(expected_len) + ")");
 		return -EINVAL;
 	}
-	return materialize_and_dequant_rows(store, *tv, 1u, expected_len, false, dst, err);
+	return materialize_and_dequant_rows(store, *tv, 1u, expected_len, dst, err);
 }
 
 int load_store_2d(const ModelStore &store, const std::string &name, uint64_t expected_rows,
@@ -156,16 +153,15 @@ int load_store_2d(const ModelStore &store, const std::string &name, uint64_t exp
 		return -ENOENT;
 	}
 	if (tv->ndims != 2u || tv->dims[1] != expected_rows || tv->dims[0] != expected_cols) {
-		set_err(err, "qwen3-tts 2D tensor " + name + " has unexpected shape (ndims=" +
-		                     std::to_string(tv->ndims) + ", dims=[" +
-		                     std::to_string(tv->dims[1]) + ", " +
+		set_err(err, "qwen3-tts 2D tensor " + name +
+		                     " has unexpected shape (ndims=" + std::to_string(tv->ndims) +
+		                     ", dims=[" + std::to_string(tv->dims[1]) + ", " +
 		                     std::to_string(tv->dims[0]) + "], expected=[" +
 		                     std::to_string(expected_rows) + ", " +
 		                     std::to_string(expected_cols) + "])");
 		return -EINVAL;
 	}
-	return materialize_and_dequant_rows(store, *tv, expected_rows, expected_cols, true, dst,
-	                                    err);
+	return materialize_and_dequant_rows(store, *tv, expected_rows, expected_cols, dst, err);
 }
 
 [[maybe_unused]] int load_store_3d(const ModelStore &store, const std::string &name, uint64_t d0,
@@ -189,7 +185,7 @@ int load_store_2d(const ModelStore &store, const std::string &name, uint64_t exp
 		set_err(err, "qwen3-tts 3D tensor " + name + " row count overflow");
 		return -EINVAL;
 	}
-	return materialize_and_dequant_rows(store, *tv, rows, d2, false, dst, err);
+	return materialize_and_dequant_rows(store, *tv, rows, d2, dst, err);
 }
 
 int load_store_linear(const ModelStore &store, const std::string &prefix, uint32_t out_dim,
@@ -300,8 +296,8 @@ int decode_safetensors_f32(const SafetensorsRawTensor &rt, std::vector<float> &o
 
 	for (float v : out) {
 		if (!std::isfinite(v)) {
-			set_err(err, "decoder tensor '" + rt.raw_name +
-			                     "' contains non-finite values");
+			set_err(err,
+			        "decoder tensor '" + rt.raw_name + "' contains non-finite values");
 			out.clear();
 			return -EINVAL;
 		}
@@ -309,8 +305,9 @@ int decode_safetensors_f32(const SafetensorsRawTensor &rt, std::vector<float> &o
 	return 0;
 }
 
-const SafetensorsRawTensor *find_st_tensor(
-	const std::unordered_map<std::string, SafetensorsRawTensor> &raw, const std::string &name)
+const SafetensorsRawTensor *
+find_st_tensor(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
+               const std::string &name)
 {
 	auto it = raw.find(name);
 	if (it == raw.end())
@@ -350,8 +347,8 @@ int load_st_tensor(const std::unordered_map<std::string, SafetensorsRawTensor> &
 }
 
 int load_st_linear(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                   const std::string &prefix, uint32_t out_dim, uint32_t in_dim,
-                   bool bias_required, TtsLinearF32 &dst, std::string *err)
+                   const std::string &prefix, uint32_t out_dim, uint32_t in_dim, bool bias_required,
+                   TtsLinearF32 &dst, std::string *err)
 {
 	dst = TtsLinearF32();
 	dst.out_dim = out_dim;
@@ -433,9 +430,9 @@ int load_st_codebook(const std::unordered_map<std::string, SafetensorsRawTensor>
 	}
 	const uint32_t vq_dim = static_cast<uint32_t>(emb_rt->shape[1]);
 	if (expected_vq_dim != 0u && vq_dim != expected_vq_dim) {
-		set_err(err, "speech_tokenizer tensor '" + emb_name + "' vq_dim=" +
-		                     std::to_string(vq_dim) + ", expected=" +
-		                     std::to_string(expected_vq_dim));
+		set_err(err, "speech_tokenizer tensor '" + emb_name +
+		                     "' vq_dim=" + std::to_string(vq_dim) +
+		                     ", expected=" + std::to_string(expected_vq_dim));
 		return -EINVAL;
 	}
 
@@ -503,8 +500,8 @@ int load_speech_decoder_weights(const Qwen3TtsConfig &cfg, TtsSpeechDecoderWeigh
 
 	/* 1. RVQ codebooks & output projections */
 	uint32_t vq_dim = 0u;
-	rc = load_st_codebook(raw, "decoder.quantizer.rvq_first.vq.layers.0",
-	                      cfg.dec_codebook_size, 0u, vq_dim, out.rvq_first_codebook, err);
+	rc = load_st_codebook(raw, "decoder.quantizer.rvq_first.vq.layers.0", cfg.dec_codebook_size,
+	                      0u, vq_dim, out.rvq_first_codebook, err);
 	if (rc != 0)
 		return rc;
 	if (vq_dim != cfg.dec_codebook_dim / 2u) {
@@ -525,8 +522,7 @@ int load_speech_decoder_weights(const Qwen3TtsConfig &cfg, TtsSpeechDecoderWeigh
 	out.rvq_rest_codebooks.resize(n_rest);
 	for (uint32_t g = 0u; g < n_rest; ++g) {
 		uint32_t got_vq = 0u;
-		const std::string p =
-			"decoder.quantizer.rvq_rest.vq.layers." + std::to_string(g);
+		const std::string p = "decoder.quantizer.rvq_rest.vq.layers." + std::to_string(g);
 		rc = load_st_codebook(raw, p, cfg.dec_codebook_size, vq_dim, got_vq,
 		                      out.rvq_rest_codebooks[g], err);
 		if (rc != 0)
@@ -682,10 +678,10 @@ void rmsnorm_vec(const float *x, const float *w, float *y, uint32_t n, float eps
 		const double v = static_cast<double>(x[i]);
 		ss += v * v;
 	}
-	const double inv =
-		1.0 / std::sqrt(ss / static_cast<double>(n) + static_cast<double>(eps));
+	const double inv = 1.0 / std::sqrt(ss / static_cast<double>(n) + static_cast<double>(eps));
 	for (uint32_t i = 0u; i < n; ++i)
-		y[i] = static_cast<float>(static_cast<double>(x[i]) * inv * static_cast<double>(w[i]));
+		y[i] = static_cast<float>(static_cast<double>(x[i]) * inv *
+		                          static_cast<double>(w[i]));
 }
 
 void rmsnorm_rows(const float *x, uint32_t n_rows, uint32_t d, const std::vector<float> &w,
@@ -721,10 +717,9 @@ void layernorm_channels_to_tc(const float *in_ct, uint32_t C, uint32_t T,
 			const double inv_std = 1.0 / std::sqrt(var + static_cast<double>(eps));
 			float *yt = out_tc + t * C;
 			for (uint32_t c = 0u; c < C; ++c) {
-				const double norm =
-					(static_cast<double>(in_ct[static_cast<size_t>(c) * T + t]) -
-					 mean) *
-					inv_std;
+				const double val =
+					static_cast<double>(in_ct[static_cast<size_t>(c) * T + t]);
+				const double norm = (val - mean) * inv_std;
 				yt[c] = static_cast<float>(norm * static_cast<double>(wp[c]) +
 				                           static_cast<double>(bp[c]));
 			}
@@ -774,7 +769,7 @@ void linear_rows(const float *x, uint32_t n_rows, const TtsLinearF32 &lin, float
 	}
 }
 
-void apply_rope_vec(float *vec, uint32_t head_dim, uint32_t pos, float theta, bool interleaved)
+void apply_rope_vec(float *vec, uint32_t head_dim, uint32_t pos, float theta)
 {
 	const uint32_t half = head_dim / 2u;
 	const double dpos = static_cast<double>(pos);
@@ -785,8 +780,8 @@ void apply_rope_vec(float *vec, uint32_t head_dim, uint32_t pos, float theta, bo
 		const double ang = dpos * inv_freq;
 		const float c = static_cast<float>(std::cos(ang));
 		const float s = static_cast<float>(std::sin(ang));
-		const uint32_t i0 = interleaved ? (2u * i) : i;
-		const uint32_t i1 = interleaved ? (2u * i + 1u) : (i + half);
+		const uint32_t i0 = i;
+		const uint32_t i1 = i + half;
 		const float x0 = vec[i0];
 		const float x1 = vec[i1];
 		vec[i0] = x0 * c - x1 * s;
@@ -811,10 +806,9 @@ void gqa_causal_f32(const float *Q, const float *K_cache, const float *V_cache, 
 			const uint32_t h = static_cast<uint32_t>(task % n_heads);
 			const uint32_t kh = h / group_size;
 			const uint32_t q_pos = start_pos + qi;
-			const uint32_t min_ki =
-				(sliding_window > 0u)
-					? swa_min_key_pos(q_pos, sliding_window, false)
-					: 0u;
+			uint32_t min_ki = 0u;
+			if (sliding_window > 0u)
+				min_ki = swa_min_key_pos(q_pos, sliding_window, false);
 			const uint32_t max_ki = std::min<uint32_t>(kv_len, q_pos + 1u);
 			const float *qh = Q + static_cast<size_t>(qi) * q_stride +
 			                  static_cast<size_t>(h) * head_dim;
@@ -868,9 +862,8 @@ struct Qwen3BlockWorkspace {
 
 void run_qwen3_layer(const TtsQwen3LayerWeights &lw, uint32_t n_tokens, uint32_t start_pos,
                      uint32_t hidden, uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
-                     uint32_t inter, float rms_eps, float rope_theta, bool rope_interleaved,
-                     uint32_t sliding_window, float *h, float *k_cache, float *v_cache,
-                     Qwen3BlockWorkspace &ws)
+                     uint32_t inter, float rms_eps, float rope_theta, uint32_t sliding_window,
+                     float *h, float *k_cache, float *v_cache, Qwen3BlockWorkspace &ws)
 {
 	const uint32_t q_dim = n_heads * head_dim;
 	const uint32_t kv_dim = n_kv_heads * head_dim;
@@ -900,14 +893,14 @@ void run_qwen3_layer(const TtsQwen3LayerWeights &lw, uint32_t n_tokens, uint32_t
 				float *qh = qt + static_cast<size_t>(hd) * head_dim;
 				if (!lw.q_norm.empty())
 					rmsnorm_vec(qh, lw.q_norm.data(), qh, head_dim, rms_eps);
-				apply_rope_vec(qh, head_dim, pos, rope_theta, rope_interleaved);
+				apply_rope_vec(qh, head_dim, pos, rope_theta);
 			}
 			for (uint32_t kh = 0u; kh < n_kv_heads; ++kh) {
 				float *kh_p = kt + static_cast<size_t>(kh) * head_dim;
 				if (!lw.k_norm.empty())
 					rmsnorm_vec(kh_p, lw.k_norm.data(), kh_p, head_dim,
 					            rms_eps);
-				apply_rope_vec(kh_p, head_dim, pos, rope_theta, rope_interleaved);
+				apply_rope_vec(kh_p, head_dim, pos, rope_theta);
 			}
 		}
 	});
@@ -979,9 +972,8 @@ void causal_conv1d_f32(const float *in, uint32_t T, const TtsConv1dF32 &conv, fl
 		});
 	} else {
 		for (uint32_t o = 0u; o < out_ch; ++o) {
-			par_for(T, 1024u, [&](size_t tb, size_t te) {
-				compute_channel_range(o, tb, te);
-			});
+			par_for(T, 1024u,
+			        [&](size_t tb, size_t te) { compute_channel_range(o, tb, te); });
 		}
 	}
 }
@@ -1015,10 +1007,9 @@ void causal_conv_transpose1d_f32(const float *in, uint32_t T_in, const TtsConvTr
 					for (uint32_t ic = 0u; ic < in_ch; ++ic) {
 						const float xv =
 							in[static_cast<size_t>(ic) * T_in + t_in];
-						const float wv =
-							W[(static_cast<size_t>(ic) * out_ch + o) *
-							          ksize +
-							  k];
+						const size_t w_row =
+							static_cast<size_t>(ic) * out_ch + o;
+						const float wv = W[w_row * ksize + k];
 						acc += xv * wv;
 					}
 				}
@@ -1077,6 +1068,16 @@ public:
 
 	int init(const ModelStore &store, const Qwen3TtsConfig &cfg, std::string *err) override
 	{
+		initialized_ = false;
+		cfg_ = Qwen3TtsConfig();
+		w_ = TtsHostWeights();
+		talker_kv_cap_ = 0u;
+		talker_kv_len_ = 0u;
+		talker_k_.clear();
+		talker_v_.clear();
+		cp_k_.clear();
+		cp_v_.clear();
+
 		if (!cfg.valid()) {
 			set_err(err, "invalid Qwen3TtsConfig");
 			return -EINVAL;
@@ -1138,7 +1139,8 @@ public:
 			return -EINVAL;
 		}
 		if (static_cast<uint64_t>(start_pos) + n_tokens > cfg_.max_position_embeddings) {
-			set_err(err, "CpuTtsBackend::talker_forward exceeds max_position_embeddings");
+			set_err(err,
+			        "CpuTtsBackend::talker_forward exceeds max_position_embeddings");
 			return -EINVAL;
 		}
 
@@ -1146,7 +1148,8 @@ public:
 		const uint32_t kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
 		if (needed_len > talker_kv_cap_) {
 			uint32_t new_cap = std::max<uint32_t>(needed_len, 64u);
-			if (talker_kv_cap_ > 0u && talker_kv_cap_ <= cfg_.max_position_embeddings / 2u)
+			if (talker_kv_cap_ > 0u &&
+			    talker_kv_cap_ <= cfg_.max_position_embeddings / 2u)
 				new_cap = std::max<uint32_t>(new_cap, talker_kv_cap_ * 2u);
 			new_cap = std::min<uint32_t>(new_cap, cfg_.max_position_embeddings);
 			const size_t new_elems = static_cast<size_t>(new_cap) * kv_dim;
@@ -1158,8 +1161,8 @@ public:
 		}
 		if (start_pos > talker_kv_len_) {
 			const size_t gap_off = static_cast<size_t>(talker_kv_len_) * kv_dim;
-			const size_t gap_cnt = static_cast<size_t>(start_pos - talker_kv_len_) *
-			                       kv_dim;
+			const size_t gap_cnt =
+				static_cast<size_t>(start_pos - talker_kv_len_) * kv_dim;
 			for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
 				std::fill_n(talker_k_[l].data() + gap_off, gap_cnt, 0.0f);
 				std::fill_n(talker_v_[l].data() + gap_off, gap_cnt, 0.0f);
@@ -1174,8 +1177,8 @@ public:
 			run_qwen3_layer(w_.talker_layers[l], n_tokens, start_pos, hidden,
 			                cfg_.num_attention_heads, cfg_.num_key_value_heads,
 			                cfg_.head_dim, cfg_.intermediate_size, cfg_.rms_norm_eps,
-			                cfg_.rope_theta, cfg_.mrope_interleaved, 0u, h.data(),
-			                talker_k_[l].data(), talker_v_[l].data(), ws);
+			                cfg_.rope_theta, 0u, h.data(), talker_k_[l].data(),
+			                talker_v_[l].data(), ws);
 		}
 		talker_kv_len_ = std::max<uint32_t>(talker_kv_len_, needed_len);
 
@@ -1228,14 +1231,13 @@ public:
 			run_qwen3_layer(w_.cp_layers[l], n_tokens, start_pos, cp_h,
 			                cfg_.cp_num_attention_heads, cfg_.cp_num_key_value_heads,
 			                cfg_.cp_head_dim, cfg_.cp_intermediate_size,
-			                cfg_.cp_rms_norm_eps, cfg_.cp_rope_theta,
-			                /*rope_interleaved=*/false, 0u, h.data(), cp_k_[l].data(),
-			                cp_v_[l].data(), ws);
+			                cfg_.cp_rms_norm_eps, cfg_.cp_rope_theta, 0u, h.data(),
+			                cp_k_[l].data(), cp_v_[l].data(), ws);
 		}
 
 		std::vector<float> last_norm(cp_h);
-		rmsnorm_vec(h.data() + static_cast<size_t>(n_tokens - 1u) * cp_h,
-		            w_.cp_norm.data(), last_norm.data(), cp_h, cfg_.cp_rms_norm_eps);
+		rmsnorm_vec(h.data() + static_cast<size_t>(n_tokens - 1u) * cp_h, w_.cp_norm.data(),
+		            last_norm.data(), cp_h, cfg_.cp_rms_norm_eps);
 
 		out_logits.resize(cfg_.cp_vocab_size);
 		linear_rows(last_norm.data(), 1u, w_.cp_lm_heads[group_idx], out_logits.data());
@@ -1257,8 +1259,8 @@ public:
 		const uint32_t G = cfg_.num_code_groups;
 		uint64_t total_codes = 0u;
 		uint64_t total_pcm = 0u;
-		if (__builtin_mul_overflow(static_cast<uint64_t>(n_frames), static_cast<uint64_t>(G),
-		                           &total_codes) ||
+		if (__builtin_mul_overflow(static_cast<uint64_t>(n_frames),
+		                           static_cast<uint64_t>(G), &total_codes) ||
 		    __builtin_mul_overflow(static_cast<uint64_t>(n_frames),
 		                           static_cast<uint64_t>(cfg_.decode_upsample_rate),
 		                           &total_pcm) ||
@@ -1334,8 +1336,8 @@ public:
 			                cfg_.dec_num_attention_heads, cfg_.dec_num_key_value_heads,
 			                cfg_.dec_head_dim, cfg_.dec_intermediate_size,
 			                cfg_.dec_rms_norm_eps, cfg_.dec_rope_theta,
-			                /*rope_interleaved=*/false, cfg_.dec_sliding_window,
-			                pt_state.data(), pt_k_cache.data(), pt_v_cache.data(), ws);
+			                cfg_.dec_sliding_window, pt_state.data(), pt_k_cache.data(),
+			                pt_v_cache.data(), ws);
 		}
 
 		std::vector<float> pt_norm(static_cast<size_t>(T) * pt_h);
@@ -1481,9 +1483,8 @@ int tts_load_embedding_tables(const ModelStore &store, const Qwen3TtsConfig &cfg
 	const uint32_t n_cp_emb = cfg.num_code_groups - 1u;
 	out.cp_codec_embeddings.resize(n_cp_emb);
 	for (uint32_t g = 0u; g < n_cp_emb; ++g) {
-		const std::string name =
-			"talker.code_predictor.model.codec_embedding." + std::to_string(g) +
-			".weight";
+		const std::string name = "talker.code_predictor.model.codec_embedding." +
+		                         std::to_string(g) + ".weight";
 		rc = load_store_2d(store, name, cfg.cp_vocab_size, cfg.hidden_size, false,
 		                   out.cp_codec_embeddings[g], err);
 		if (rc != 0) {
@@ -1508,9 +1509,9 @@ int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, Tt
 
 	/* Talker layers, norm, codec_head */
 	if ((rc = load_store_qwen3_layers(store, "talker.model.layers.", cfg.num_hidden_layers,
-	                                 cfg.hidden_size, cfg.num_attention_heads,
-	                                 cfg.num_key_value_heads, cfg.head_dim,
-	                                 cfg.intermediate_size, out.talker_layers, err)) != 0 ||
+	                                  cfg.hidden_size, cfg.num_attention_heads,
+	                                  cfg.num_key_value_heads, cfg.head_dim,
+	                                  cfg.intermediate_size, out.talker_layers, err)) != 0 ||
 	    (rc = load_store_1d(store, "talker.model.norm.weight", cfg.hidden_size, false,
 	                        out.talker_norm, err)) != 0 ||
 	    (rc = load_store_linear(store, "talker.codec_head", cfg.vocab_size, cfg.hidden_size,
@@ -1521,9 +1522,8 @@ int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, Tt
 	/* Optional small_to_mtp_projection (required when hidden_size != cp_hidden_size or flag set) */
 	const bool require_mtp_proj =
 		(cfg.hidden_size != cfg.cp_hidden_size) || cfg.has_small_to_mtp_projection;
-	const bool has_mtp_tensor =
-		(store.find_tensor("talker.code_predictor.small_to_mtp_projection.weight") !=
-		 nullptr);
+	const std::string mtp_name = "talker.code_predictor.small_to_mtp_projection.weight";
+	const bool has_mtp_tensor = (store.find_tensor(mtp_name) != nullptr);
 	if (require_mtp_proj || has_mtp_tensor) {
 		out.has_small_to_mtp = true;
 		rc = load_store_linear(store, "talker.code_predictor.small_to_mtp_projection",
@@ -1536,11 +1536,10 @@ int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, Tt
 	}
 
 	/* CodePredictor layers, norm, lm_heads */
-	if ((rc = load_store_qwen3_layers(store, "talker.code_predictor.model.layers.",
-	                                 cfg.cp_num_hidden_layers, cfg.cp_hidden_size,
-	                                 cfg.cp_num_attention_heads, cfg.cp_num_key_value_heads,
-	                                 cfg.cp_head_dim, cfg.cp_intermediate_size, out.cp_layers,
-	                                 err)) != 0 ||
+	if ((rc = load_store_qwen3_layers(
+		     store, "talker.code_predictor.model.layers.", cfg.cp_num_hidden_layers,
+		     cfg.cp_hidden_size, cfg.cp_num_attention_heads, cfg.cp_num_key_value_heads,
+		     cfg.cp_head_dim, cfg.cp_intermediate_size, out.cp_layers, err)) != 0 ||
 	    (rc = load_store_1d(store, "talker.code_predictor.model.norm.weight",
 	                        cfg.cp_hidden_size, false, out.cp_norm, err)) != 0) {
 		return fail(rc);
@@ -1549,8 +1548,7 @@ int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, Tt
 	const uint32_t n_heads_cp = cfg.num_code_groups - 1u;
 	out.cp_lm_heads.resize(n_heads_cp);
 	for (uint32_t g = 0u; g < n_heads_cp; ++g) {
-		rc = load_store_linear(store,
-		                       "talker.code_predictor.lm_head." + std::to_string(g),
+		rc = load_store_linear(store, "talker.code_predictor.lm_head." + std::to_string(g),
 		                       cfg.cp_vocab_size, cfg.cp_hidden_size, false,
 		                       out.cp_lm_heads[g], err);
 		if (rc != 0)

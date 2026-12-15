@@ -385,7 +385,8 @@ bool try_prefill_accel(const ModelFootprint &fp, const FitRequest &req, uint64_t
                        uint64_t avail_second, FitGpuChoice first_gpu, FitGpuChoice second_gpu,
                        uint64_t metal_budget, uint64_t hip_budget, FitPlan &out)
 {
-	if (fp.n_layers < 2u || fp.arch == ArchKind::Inkling2Loop || avail_first == 0u ||
+	if (fp.n_layers < 2u || fp.arch == ArchKind::Inkling2Loop || fp.arch == ArchKind::Whisper ||
+	    fp.arch == ArchKind::Qwen3Tts || fp.bidirectional || avail_first == 0u ||
 	    avail_second == 0u)
 		return false;
 	const uint32_t fixed_split =
@@ -1136,9 +1137,12 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 			return fail("explicit single-hip: model (" + fmt_gib(fp.total_weight_bytes) +
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
-		if (fp.bidirectional || fp.arch == ArchKind::Whisper) {
+		if (fp.bidirectional || fp.arch == ArchKind::Whisper ||
+		    fp.arch == ArchKind::Qwen3Tts) {
 			const char *kind = (fp.arch == ArchKind::Whisper)
 			                           ? "Whisper speech-to-text models"
+			                   : (fp.arch == ArchKind::Qwen3Tts)
+			                           ? "Qwen3-TTS text-to-speech models"
 			                           : "bidirectional encoder models";
 			return fail(std::string("explicit ") +
 			            fit_exec_mode_name(req.explicit_mode) + ": " + kind +
@@ -1301,7 +1305,8 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 	}
 
 	auto try_dual = [&]() -> bool {
-		if (!hw.hip_available || fp.bidirectional || fp.arch == ArchKind::Whisper)
+		if (!hw.hip_available || fp.bidirectional || fp.arch == ArchKind::Whisper ||
+		    fp.arch == ArchKind::Qwen3Tts)
 			return false;
 		if (fp.is_moe && fp.routed_expert_bytes > 0u &&
 		    try_expert_split(fp, req, avail_metal, avail_hip, FitGpuChoice::Metal, FitGpuChoice::Hip,

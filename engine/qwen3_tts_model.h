@@ -48,12 +48,14 @@ struct TtsRequest {
 	bool has_seed = false;
 	std::optional<std::vector<float>> speaker_embedding; /* WS-5c.2 Base x-vector/ICL hook */
 	std::optional<TtsIclRef> icl_ref;                    /* WS-5c.2 Base ICL hook */
-	std::function<bool(const float *pcm, size_t n_samples)> on_pcm_chunk; /* return false to cancel */
+	std::function<bool(const float *pcm, size_t n_samples)>
+		on_pcm_chunk; /* return false to cancel */
 	std::function<bool()> should_cancel;
 };
 
 struct TtsResult {
-	std::vector<float> pcm_24k; /* populated when !req.on_pcm_chunk, or always populated if <= max */
+	std::vector<float>
+		pcm_24k; /* populated when !req.on_pcm_chunk, or always populated if <= max */
 	uint32_t sample_rate = 24000u;
 	double duration_sec = 0.0;
 	uint32_t n_codec_frames = 0u;

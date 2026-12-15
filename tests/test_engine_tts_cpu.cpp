@@ -17,6 +17,7 @@
 #include "hf_config.h"
 #include "json.h"
 #include "model_config.h"
+#include "model_fit.h"
 #include "model_store.h"
 #include "qwen3_tts_model.h"
 #include "tokenizer.h"
@@ -186,38 +187,41 @@ std::vector<uint8_t> bf16_bytes(const std::vector<float> &v)
 	return out;
 }
 
-/* Pack an [rows, cols] float matrix into MLX 4-bit affine (group_size = 32):
- * w_u32: [rows, cols/8], scales_f16: [rows, cols/32], biases_f16: [rows, cols/32]. */
-void add_mlx_q4_linear(std::vector<SafetensorsEntry> &entries, const std::string &prefix,
-                       uint32_t rows, uint32_t cols, const std::vector<float> &mat)
+/* Pack an [rows, cols] float matrix into MLX 4-bit or 8-bit affine. */
+void add_mlx_affine_linear(std::vector<SafetensorsEntry> &entries, const std::string &prefix,
+                           uint32_t rows, uint32_t cols, const std::vector<float> &mat,
+                           uint32_t bits, uint32_t group_size)
 {
-	constexpr uint32_t kGs = 32u;
-	const uint32_t n_words = cols / 8u;
-	const uint32_t n_groups = cols / kGs;
+	const uint32_t pack = 32u / bits;
+	const uint32_t qmax = (1u << bits) - 1u;
+	const uint32_t n_words = cols / pack;
+	const uint32_t n_groups = cols / group_size;
 	std::vector<uint32_t> qwords(static_cast<size_t>(rows) * n_words, 0u);
 	std::vector<float> scales(static_cast<size_t>(rows) * n_groups, 1.0f);
 	std::vector<float> biases(static_cast<size_t>(rows) * n_groups, 0.0f);
 
 	for (uint32_t r = 0u; r < rows; ++r) {
 		for (uint32_t g = 0u; g < n_groups; ++g) {
-			const float *src = mat.data() + static_cast<size_t>(r) * cols + g * kGs;
+			const float *src =
+				mat.data() + static_cast<size_t>(r) * cols + g * group_size;
 			float mn = src[0];
 			float mx = src[0];
-			for (uint32_t i = 1u; i < kGs; ++i) {
+			for (uint32_t i = 1u; i < group_size; ++i) {
 				mn = std::min(mn, src[i]);
 				mx = std::max(mx, src[i]);
 			}
-			float sc = (mx - mn) / 15.0f;
+			float sc = (mx - mn) / static_cast<float>(qmax);
 			if (sc < 1e-6f)
 				sc = 1e-4f;
 			scales[static_cast<size_t>(r) * n_groups + g] = sc;
 			biases[static_cast<size_t>(r) * n_groups + g] = mn;
-			for (uint32_t i = 0u; i < kGs; ++i) {
+			for (uint32_t i = 0u; i < group_size; ++i) {
 				const int q = std::clamp(
-					static_cast<int>(std::lround((src[i] - mn) / sc)), 0, 15);
-				const uint32_t col = g * kGs + i;
-				qwords[static_cast<size_t>(r) * n_words + (col / 8u)] |=
-					(static_cast<uint32_t>(q) << ((col % 8u) * 4u));
+					static_cast<int>(std::lround((src[i] - mn) / sc)), 0,
+					static_cast<int>(qmax));
+				const uint32_t col = g * group_size + i;
+				qwords[static_cast<size_t>(r) * n_words + (col / pack)] |=
+					(static_cast<uint32_t>(q) << ((col % pack) * bits));
 			}
 		}
 	}
@@ -290,6 +294,7 @@ enum class TtsCkptDtype : uint8_t {
 	F32 = 0,
 	BF16 = 1,
 	MlxQ4 = 2,
+	MlxQ8 = 3,
 };
 
 struct SyntheticTtsSpec {
@@ -358,10 +363,10 @@ void write_synthetic_tts_checkpoint(const std::filesystem::path &dir, const Synt
 	cfg["tts_eos_token_id"] = static_cast<int64_t>(104);
 	cfg["tts_pad_token_id"] = static_cast<int64_t>(105);
 
-	if (sp.dtype == TtsCkptDtype::MlxQ4) {
+	if (sp.dtype == TtsCkptDtype::MlxQ4 || sp.dtype == TtsCkptDtype::MlxQ8) {
 		JsonValue q = JsonValue::make_object();
-		q["group_size"] = static_cast<int64_t>(32);
-		q["bits"] = static_cast<int64_t>(4);
+		q["group_size"] = static_cast<int64_t>(sp.dtype == TtsCkptDtype::MlxQ8 ? 64 : 32);
+		q["bits"] = static_cast<int64_t>(sp.dtype == TtsCkptDtype::MlxQ8 ? 8 : 4);
 		q["mode"] = "affine";
 		cfg["quantization"] = std::move(q);
 	}
@@ -428,6 +433,7 @@ void write_synthetic_tts_checkpoint(const std::filesystem::path &dir, const Synt
 	lang["Italian"] = static_cast<int64_t>(67);
 	lang["Portuguese"] = static_cast<int64_t>(68);
 	lang["Russian"] = static_cast<int64_t>(69);
+	lang["Sichuan"] = static_cast<int64_t>(70);
 	tk["codec_language_id"] = std::move(lang);
 
 	JsonValue cp = JsonValue::make_object();
@@ -504,7 +510,9 @@ void write_synthetic_tts_checkpoint(const std::filesystem::path &dir, const Synt
 	auto add_2d_weight = [&](const std::string &prefix, uint32_t rows, uint32_t cols,
 	                         const std::vector<float> &vals) {
 		if (sp.dtype == TtsCkptDtype::MlxQ4 && (cols % 32u == 0u)) {
-			add_mlx_q4_linear(entries, prefix, rows, cols, vals);
+			add_mlx_affine_linear(entries, prefix, rows, cols, vals, 4u, 32u);
+		} else if (sp.dtype == TtsCkptDtype::MlxQ8 && (cols % 64u == 0u)) {
+			add_mlx_affine_linear(entries, prefix, rows, cols, vals, 8u, 64u);
 		} else {
 			add_float_tensor(prefix + ".weight", {rows, cols}, vals);
 		}
@@ -1162,6 +1170,98 @@ void test_backend_exactness_and_checkpoints()
 	CHECK(h_c.size() == H && l_c.size() == fx_c.mc.tts.vocab_size);
 	for (float v : l_c)
 		CHECK(std::isfinite(v));
+
+	/* Talker NeoX rotate_half parity: mrope_interleaved=true matches mrope_interleaved=false bit-for-bit */
+	{
+		CHECK(fx_a.mc.tts.mrope_interleaved);
+		Qwen3TtsConfig cfg_neox = fx_a.mc.tts;
+		cfg_neox.mrope_interleaved = false;
+		auto be_neox = create_cpu_tts_backend();
+		CHECK(be_neox->init(*fx_a.store, cfg_neox, &err) == 0);
+
+		const std::vector<float> tok_next = det_vec(H, 123u, 0.25f);
+		std::vector<float> h_t0, l_t0, h_t1, l_t1;
+		be_a->reset_talker_kv();
+		CHECK(be_a->talker_forward(embeds.data(), n_tok, 0u, h_t0, l_t0, &err) == 0);
+		CHECK(be_a->talker_forward(tok_next.data(), 1u, n_tok, h_t1, l_t1, &err) == 0);
+
+		std::vector<float> h_f0, l_f0, h_f1, l_f1;
+		be_neox->reset_talker_kv();
+		CHECK(be_neox->talker_forward(embeds.data(), n_tok, 0u, h_f0, l_f0, &err) == 0);
+		CHECK(be_neox->talker_forward(tok_next.data(), 1u, n_tok, h_f1, l_f1, &err) == 0);
+
+		CHECK(h_t0 == h_f0);
+		CHECK(l_t0 == l_f0);
+		CHECK(h_t1 == h_f1);
+		CHECK(l_t1 == l_f1);
+	}
+
+	/* Failed re-init on CpuTtsBackend clears initialized_ and leaves backend uninitialized */
+	{
+		auto be_reinit = create_cpu_tts_backend();
+		CHECK(be_reinit->init(*fx_a.store, fx_a.mc.tts, &err) == 0);
+		std::vector<float> h_ok, l_ok;
+		be_reinit->reset_talker_kv();
+		CHECK(be_reinit->talker_forward(embeds.data(), 1u, 0u, h_ok, l_ok, &err) == 0);
+
+		Qwen3TtsConfig bad_cfg = fx_a.mc.tts;
+		bad_cfg.hidden_size = 0u;
+		CHECK(be_reinit->init(*fx_a.store, bad_cfg, &err) == -EINVAL);
+		CHECK(be_reinit->talker_forward(embeds.data(), 1u, 0u, h_ok, l_ok, &err) ==
+		      -EINVAL);
+		CHECK(be_reinit->code_predictor_step(embeds.data(), 1u, 0u, 0u, l_ok, &err) ==
+		      -EINVAL);
+		std::vector<float> bad_pcm;
+		CHECK(be_reinit->decode_audio_codes(codes.data(), 1u, bad_pcm, &err) == -EINVAL);
+
+		/* Also verify failure during weight loading leaves initialized_ == false */
+		CHECK(be_reinit->init(*fx_a.store, fx_a.mc.tts, &err) == 0);
+		CHECK(be_reinit->init(*fx_b.store, fx_a.mc.tts, &err) != 0);
+		CHECK(be_reinit->talker_forward(embeds.data(), 1u, 0u, h_ok, l_ok, &err) ==
+		      -EINVAL);
+	}
+
+	/* Checkpoint D: MLX 8-bit affine (group_size = 64) talker.* + F32 decoder */
+	{
+		SyntheticTtsSpec sp_q8;
+		sp_q8.mode_str = "custom_voice";
+		sp_q8.model_size = "0b6";
+		sp_q8.dtype = TtsCkptDtype::MlxQ8;
+		sp_q8.hidden = 64u;
+		sp_q8.text_hidden = 64u;
+		sp_q8.ffn = 128u;
+		sp_q8.q_heads = 4u;
+		sp_q8.kv_heads = 2u;
+		sp_q8.head_dim = 16u;
+		sp_q8.cp_hidden = 64u;
+		sp_q8.cp_ffn = 128u;
+		sp_q8.cp_q_heads = 4u;
+		sp_q8.cp_kv_heads = 2u;
+		sp_q8.cp_head_dim = 16u;
+		LoadedTtsFixture fx_q8;
+		open_fixture("ckpt_q8", sp_q8, fx_q8);
+		const TensorView *q8_tv =
+			fx_q8.store->find_tensor("talker.model.layers.0.self_attn.q_proj.weight");
+		CHECK(q8_tv != nullptr && q8_tv->format == WeightFormat::MlxAffine);
+		CHECK(q8_tv->bundle.bits == 8u && q8_tv->bundle.group_size == 64u);
+
+		auto be_q8 = create_cpu_tts_backend();
+		CHECK(be_q8->init(*fx_q8.store, fx_q8.mc.tts, &err) == 0);
+		const std::vector<float> q8_emb =
+			det_vec(static_cast<size_t>(n_tok) * sp_q8.hidden, 515u, 0.2f);
+		std::vector<float> h_q8, l_q8;
+		be_q8->reset_talker_kv();
+		CHECK(be_q8->talker_forward(q8_emb.data(), n_tok, 0u, h_q8, l_q8, &err) == 0);
+		CHECK(h_q8.size() == sp_q8.hidden && l_q8.size() == fx_q8.mc.tts.vocab_size);
+		for (float v : l_q8)
+			CHECK(std::isfinite(v));
+		std::vector<float> cp_q8;
+		be_q8->reset_code_predictor_kv();
+		CHECK(be_q8->code_predictor_step(q8_emb.data(), 2u, 0u, 0u, cp_q8, &err) == 0);
+		CHECK(cp_q8.size() == fx_q8.mc.tts.cp_vocab_size);
+		for (float v : cp_q8)
+			CHECK(std::isfinite(v));
+	}
 }
 
 /* ---- 4. Qwen3TtsEngine end-to-end ---- */
@@ -1393,6 +1493,386 @@ void test_tts_engine_e2e()
 		req_bad_icl.icl_ref->ref_codec_frames[1] =
 			static_cast<int32_t>(fx_base.mc.tts.cp_vocab_size);
 		CHECK(eng_base.synthesize(req_bad_icl, res_icl, &err) == -EINVAL);
+
+		/* codec_0 >= dec_codebook_size (even when < vocab_size) rejected upfront */
+		TtsRequest req_bad_c0 = req_icl;
+		req_bad_c0.icl_ref->ref_codec_frames[0] =
+			static_cast<int32_t>(fx_base.mc.tts.dec_codebook_size);
+		CHECK(fx_base.mc.tts.dec_codebook_size < fx_base.mc.tts.vocab_size);
+		CHECK(eng_base.synthesize(req_bad_c0, res_icl, &err) == -EINVAL);
+	}
+
+	/* E. CustomVoice spk_is_dialect override ("eric"/"sage" -> "sichuan" on auto/zh/chinese, unchanged on en) */
+	{
+		TtsRequest req_dial = req_det;
+		req_dial.voice = "eric";
+		req_dial.language = "auto";
+		TtsResult res_dial;
+		CHECK(eng_a.synthesize(req_dial, res_dial, &err) == 0);
+		CHECK(res_dial.resolved_voice == "eric");
+		CHECK(res_dial.resolved_language == "sichuan");
+
+		req_dial.voice = "sage";
+		req_dial.language = "zh";
+		CHECK(eng_a.synthesize(req_dial, res_dial, &err) == 0);
+		CHECK(res_dial.resolved_voice == "eric");
+		CHECK(res_dial.resolved_language == "sichuan");
+
+		req_dial.voice = "eric";
+		req_dial.language = "chinese";
+		CHECK(eng_a.synthesize(req_dial, res_dial, &err) == 0);
+		CHECK(res_dial.resolved_voice == "eric");
+		CHECK(res_dial.resolved_language == "sichuan");
+
+		/* Explicit non-Chinese language is preserved */
+		req_dial.language = "en";
+		CHECK(eng_a.synthesize(req_dial, res_dial, &err) == 0);
+		CHECK(res_dial.resolved_voice == "eric");
+		CHECK(res_dial.resolved_language == "english");
+
+		/* Non-dialect speaker keeps "auto" */
+		req_dial.voice = "vivian";
+		req_dial.language = "auto";
+		CHECK(eng_a.synthesize(req_dial, res_dial, &err) == 0);
+		CHECK(res_dial.resolved_voice == "vivian");
+		CHECK(res_dial.resolved_language == "auto");
+	}
+
+	/* F. >= 36-frame streaming synthesis exercising ctx_start > 0 past kVocoderLeftContextFrames (25) */
+	{
+		SyntheticTtsSpec sp_long;
+		sp_long.mode_str = "custom_voice";
+		sp_long.dtype = TtsCkptDtype::F32;
+		sp_long.max_pos = 256u;
+		sp_long.max_new_tokens = 40u;
+		LoadedTtsFixture fx_long;
+		open_fixture("eng_long", sp_long, fx_long);
+
+		Qwen3TtsEngine eng_long;
+		CHECK(eng_long.init(*fx_long.store, fx_long.mc.tts, fx_long.tok,
+		                    create_cpu_tts_backend(), &err) == 0);
+
+		TtsRequest req_long;
+		req_long.input = "Long utterance streaming context test.";
+		req_long.voice = "vivian";
+		req_long.language = "en";
+		req_long.temperature = 0.0f;
+		req_long.has_seed = true;
+		req_long.seed = 42ull;
+
+		TtsResult res_batch;
+		CHECK(eng_long.synthesize(req_long, res_batch, &err) == 0);
+		CHECK(res_batch.n_codec_frames >= 36u);
+
+		std::vector<float> streamed_long;
+		size_t long_chunks = 0u;
+		TtsRequest req_long_s = req_long;
+		req_long_s.on_pcm_chunk = [&](const float *pcm, size_t n) -> bool {
+			++long_chunks;
+			streamed_long.insert(streamed_long.end(), pcm, pcm + n);
+			return true;
+		};
+		TtsResult res_long_s;
+		CHECK(eng_long.synthesize(req_long_s, res_long_s, &err) == 0);
+		CHECK(long_chunks >= 5u);
+		CHECK(res_long_s.n_codec_frames == res_batch.n_codec_frames);
+		CHECK(streamed_long.size() == res_batch.pcm_24k.size());
+		CHECK(max_abs_diff(streamed_long, res_batch.pcm_24k) < 1e-4);
+	}
+
+	/* G. Spy TtsBackend verifying ICL prompt order/length, vocoder left-context prepending/trim, and fr[0] check */
+	{
+		struct SpyTalkerCall {
+			std::vector<float> embeds;
+			uint32_t n_tokens = 0u;
+			uint32_t start_pos = 0u;
+		};
+		struct SpyDecodeCall {
+			std::vector<int32_t> codes;
+			uint32_t n_frames = 0u;
+		};
+		struct SpyState {
+			Qwen3TtsConfig cfg;
+			TtsHostWeights embs;
+			uint32_t target_frames = 4u;
+			uint32_t gen_step = 0u;
+			std::vector<SpyTalkerCall> talker_calls;
+			std::vector<SpyDecodeCall> decode_calls;
+		};
+		class SpyTtsBackend final : public TtsBackend
+		{
+		public:
+			explicit SpyTtsBackend(std::shared_ptr<SpyState> st) : st_(std::move(st)) {}
+			const char *name() const override
+			{
+				return "spy";
+			}
+			int init(const ModelStore &store, const Qwen3TtsConfig &cfg,
+			         std::string *err) override
+			{
+				st_->cfg = cfg;
+				return tts_load_embedding_tables(store, cfg, st_->embs, err);
+			}
+			void reset_talker_kv() override
+			{
+				st_->gen_step = 0u;
+			}
+			void reset_code_predictor_kv() override {}
+			int talker_forward(const float *inputs_embeds, uint32_t n_tokens,
+			                   uint32_t start_pos, std::vector<float> &out_last_hidden,
+			                   std::vector<float> &out_logits, std::string *) override
+			{
+				const uint32_t H = st_->cfg.hidden_size;
+				st_->talker_calls.push_back(SpyTalkerCall{
+					std::vector<float>(
+						inputs_embeds,
+						inputs_embeds + static_cast<size_t>(n_tokens) * H),
+					n_tokens, start_pos});
+				out_last_hidden.assign(H, 0.0f);
+				out_logits.assign(st_->cfg.vocab_size, -10.0f);
+				if (st_->gen_step < st_->target_frames) {
+					const uint32_t tok = 10u + st_->gen_step;
+					out_logits[tok] = 10.0f;
+					++st_->gen_step;
+				} else {
+					out_logits[static_cast<size_t>(
+						st_->cfg.codec_eos_token_id)] = 10.0f;
+				}
+				return 0;
+			}
+			int code_predictor_step(const float *, uint32_t, uint32_t,
+			                        uint32_t group_idx, std::vector<float> &out_logits,
+			                        std::string *) override
+			{
+				out_logits.assign(st_->cfg.cp_vocab_size, -10.0f);
+				out_logits[(group_idx + 1u) % st_->cfg.cp_vocab_size] = 10.0f;
+				return 0;
+			}
+			int decode_audio_codes(const int32_t *codes, uint32_t n_frames,
+			                       std::vector<float> &out_pcm_24k,
+			                       std::string *) override
+			{
+				const uint32_t G = st_->cfg.num_code_groups;
+				const uint32_t up = st_->cfg.decode_upsample_rate;
+				st_->decode_calls.push_back(SpyDecodeCall{
+					std::vector<int32_t>(
+						codes, codes + static_cast<size_t>(n_frames) * G),
+					n_frames});
+				out_pcm_24k.resize(static_cast<size_t>(n_frames) * up);
+				for (uint32_t t = 0u; t < n_frames; ++t) {
+					const float val =
+						0.001f * static_cast<float>(
+								 codes[static_cast<size_t>(t) * G]);
+					std::fill_n(out_pcm_24k.data() +
+					                    static_cast<size_t>(t) * up,
+					            up, val);
+				}
+				return 0;
+			}
+
+		private:
+			std::shared_ptr<SpyState> st_;
+		};
+
+		auto spy_st = std::make_shared<SpyState>();
+		Qwen3TtsEngine eng_spy;
+		CHECK(eng_spy.init(*fx_base.store, fx_base.mc.tts, fx_base.tok,
+		                   std::make_unique<SpyTtsBackend>(spy_st), &err) == 0);
+
+		const uint32_t H = fx_base.mc.tts.hidden_size;
+		const uint32_t G = fx_base.mc.tts.num_code_groups;
+		const uint32_t up = fx_base.mc.tts.decode_upsample_rate;
+
+		TtsIclRef icl;
+		icl.ref_text_ids = fx_base.tok.encode("Ok", false, false);
+		icl.n_ref_frames = 3u;
+		icl.ref_codec_frames = {
+			21, 1, 2, 3, 22, 4, 5, 6, 23, 7, 8, 9,
+		};
+
+		TtsRequest req_spy;
+		req_spy.input = "Hi";
+		req_spy.language = "en";
+		req_spy.temperature = 0.0f;
+		req_spy.subtalker_temperature = 0.0f;
+		req_spy.speaker_embedding = det_vec(H, 66u, 0.2f);
+		req_spy.icl_ref = icl;
+
+		/* Reject fr[0] >= dec_codebook_size before talker_forward is called */
+		{
+			TtsRequest req_bad = req_spy;
+			req_bad.icl_ref->ref_codec_frames[0] =
+				static_cast<int32_t>(fx_base.mc.tts.dec_codebook_size);
+			TtsResult res_bad;
+			CHECK(eng_spy.synthesize(req_bad, res_bad, &err) == -EINVAL);
+			CHECK(spy_st->talker_calls.empty());
+		}
+
+		/* Batch synthesis: check exact prompt length, codec_bos before ref_codec_frames, and vocoder left-context */
+		TtsResult res_spy;
+		CHECK(eng_spy.synthesize(req_spy, res_spy, &err) == 0);
+		CHECK(res_spy.n_codec_frames == 4u);
+		CHECK(!spy_st->talker_calls.empty());
+
+		const std::vector<int32_t> tgt_ids = fx_base.tok.encode("Hi", false, false);
+		const std::vector<int32_t> nl_ids = fx_base.tok.encode("\n", false, false);
+		const size_t role_len = 2u + nl_ids.size();
+		const size_t codec_prefix_len =
+			6u; /* think, think_bos, lang, think_eos, spk, pad */
+		const size_t expected_prompt = role_len + codec_prefix_len +
+		                               icl.ref_text_ids.size() + tgt_ids.size() + 1u + 1u +
+		                               icl.n_ref_frames;
+		CHECK(spy_st->talker_calls[0].start_pos == 0u);
+		CHECK(spy_st->talker_calls[0].n_tokens == expected_prompt);
+
+		/* Verify slot before ref_codec_frames is (tts_pad + codec_bos), and next slot is (tts_pad + ref_frame_0) */
+		auto text_proj = [&](int32_t tid) {
+			const uint32_t T = fx_base.mc.tts.text_hidden_size;
+			const float *x = &spy_st->embs.text_embedding[static_cast<size_t>(tid) * T];
+			std::vector<float> mid(T, 0.0f);
+			for (uint32_t o = 0u; o < T; ++o) {
+				double acc = spy_st->embs.text_proj_fc1.bias[o];
+				for (uint32_t i = 0u; i < T; ++i)
+					acc += static_cast<double>(spy_st->embs.text_proj_fc1
+					                                   .weight[o * T + i]) *
+					       x[i];
+				mid[o] = static_cast<float>(acc / (1.0 + std::exp(-acc)));
+			}
+			std::vector<float> out(H, 0.0f);
+			for (uint32_t o = 0u; o < H; ++o) {
+				double acc = spy_st->embs.text_proj_fc2.bias[o];
+				for (uint32_t i = 0u; i < T; ++i)
+					acc += static_cast<double>(spy_st->embs.text_proj_fc2
+					                                   .weight[o * T + i]) *
+					       mid[i];
+				out[o] = static_cast<float>(acc);
+			}
+			return out;
+		};
+		const std::vector<float> pad_t = text_proj(fx_base.mc.tts.tts_pad_token_id);
+		const size_t bos_id = static_cast<size_t>(fx_base.mc.tts.codec_bos_id);
+		const float *bos_c = &spy_st->embs.talker_codec_embedding[bos_id * H];
+		const size_t bos_slot =
+			role_len + codec_prefix_len + icl.ref_text_ids.size() + tgt_ids.size() + 1u;
+		for (uint32_t d = 0u; d < H; ++d) {
+			CHECK_NEAR(spy_st->talker_calls[0].embeds[bos_slot * H + d],
+			           pad_t[d] + bos_c[d], 1e-5);
+		}
+		const size_t ref0_slot = bos_slot + 1u;
+		const float *ref0_c0 =
+			&spy_st->embs.talker_codec_embedding[static_cast<size_t>(21u) * H];
+		for (uint32_t d = 0u; d < H; ++d) {
+			float ref0_c = ref0_c0[d];
+			for (uint32_t g = 0u; g < G - 1u; ++g) {
+				const size_t cg_id =
+					static_cast<size_t>(icl.ref_codec_frames[g + 1u]);
+				ref0_c += spy_st->embs.cp_codec_embeddings[g][cg_id * H + d];
+			}
+			CHECK_NEAR(spy_st->talker_calls[0].embeds[ref0_slot * H + d],
+			           pad_t[d] + ref0_c, 1e-5);
+		}
+
+		/* Verify vocoder prepended 3 ref frames and trimmed 3 * upsample leading samples */
+		CHECK(spy_st->decode_calls.size() == 1u);
+		CHECK(spy_st->decode_calls[0].n_frames == 7u);
+		CHECK(spy_st->decode_calls[0].codes[0 * G] == 21);
+		CHECK(spy_st->decode_calls[0].codes[1 * G] == 22);
+		CHECK(spy_st->decode_calls[0].codes[2 * G] == 23);
+		CHECK(spy_st->decode_calls[0].codes[3 * G] == 10);
+		CHECK(spy_st->decode_calls[0].codes[6 * G] == 13);
+		CHECK(res_spy.pcm_24k.size() == static_cast<size_t>(4u) * up);
+		CHECK_NEAR(res_spy.pcm_24k[0], 0.010f, 1e-6);
+		CHECK_NEAR(res_spy.pcm_24k[3u * up], 0.013f, 1e-6);
+
+		/* Streaming ICL with n_ref_frames = 10 and 30 generated frames (crosses kVocoderLeftContextFrames=25) */
+		Qwen3TtsConfig cfg_spy_long = fx_base.mc.tts;
+		cfg_spy_long.default_max_new_tokens = 40u;
+		cfg_spy_long.max_position_embeddings = 256u;
+		spy_st->talker_calls.clear();
+		spy_st->decode_calls.clear();
+		spy_st->target_frames = 30u;
+		CHECK(eng_spy.init(*fx_base.store, cfg_spy_long, fx_base.tok,
+		                   std::make_unique<SpyTtsBackend>(spy_st), &err) == 0);
+		TtsIclRef icl_long;
+		icl_long.ref_text_ids = icl.ref_text_ids;
+		icl_long.n_ref_frames = 10u;
+		icl_long.ref_codec_frames.resize(static_cast<size_t>(10u) * G, 1);
+		for (uint32_t f = 0u; f < 10u; ++f)
+			icl_long.ref_codec_frames[static_cast<size_t>(f) * G] =
+				static_cast<int32_t>(30u + f);
+		TtsRequest req_spy_stream = req_spy;
+		req_spy_stream.icl_ref = icl_long;
+		std::vector<float> spy_stream_pcm;
+		req_spy_stream.on_pcm_chunk = [&](const float *pcm, size_t n) -> bool {
+			spy_stream_pcm.insert(spy_stream_pcm.end(), pcm, pcm + n);
+			return true;
+		};
+		TtsResult res_spy_stream;
+		CHECK(eng_spy.synthesize(req_spy_stream, res_spy_stream, &err) == 0);
+		CHECK(res_spy_stream.n_codec_frames == 30u);
+		CHECK(spy_st->decode_calls.size() == 5u);
+		if (spy_st->decode_calls.size() == 5u) {
+			/* Chunk 4 [20, 28): ref_ctx = min(25 - 20, 10) = 5 trailing ref frames (35..39) */
+			CHECK(spy_st->decode_calls[3].n_frames == 5u + 28u);
+			CHECK(spy_st->decode_calls[3].codes[0] == 35);
+			CHECK(spy_st->decode_calls[3].codes[4u * G] == 39);
+			CHECK(spy_st->decode_calls[3].codes[5u * G] == 10);
+			/* Chunk 5 [28, 30): start_frame >= 25 -> ref_ctx = 0, ctx_start = 3, frames = 27 */
+			CHECK(spy_st->decode_calls[4].n_frames == 27u);
+			CHECK(spy_st->decode_calls[4].codes[0] == 13);
+		}
+		CHECK(spy_stream_pcm.size() == static_cast<size_t>(30u) * up);
+		if (spy_stream_pcm.size() == static_cast<size_t>(30u) * up) {
+			for (uint32_t f = 0u; f < 30u; ++f) {
+				CHECK_NEAR(spy_stream_pcm[static_cast<size_t>(f) * up],
+				           0.001f * static_cast<float>(10u + f), 1e-6);
+			}
+		}
+	}
+
+	/* H. model_fit blocks dual-GPU split/speculative modes for ArchKind::Qwen3Tts */
+	{
+		ModelFootprint fp;
+		CHECK(inspect_model_footprint_store(*fx_a.store, fx_a.mc, KvCacheType::F16,
+		                                    KvCacheType::F16, fp) == 0);
+		CHECK(fp.arch == ArchKind::Qwen3Tts);
+		CHECK(fp.n_layers == fx_a.mc.tts.num_hidden_layers);
+
+		HardwareProfile hw;
+		hw.host_ram_bytes = 64ull * 1024ull * 1024ull * 1024ull;
+		hw.metal_working_set_bytes = 48ull * 1024ull * 1024ull * 1024ull;
+		hw.hip_available = true;
+		hw.hip_vram_total_bytes = 32ull * 1024ull * 1024ull * 1024ull;
+		hw.hip_vram_free_bytes = 31ull * 1024ull * 1024ull * 1024ull;
+
+		for (FitExecMode m :
+		     {FitExecMode::SingleCpu, FitExecMode::SingleMetal, FitExecMode::SingleHip}) {
+			FitRequest r;
+			r.mode_explicit = true;
+			r.explicit_mode = m;
+			const FitPlan p = plan_model_fit(fp, hw, r);
+			CHECK(p.fits);
+		}
+		for (FitExecMode m :
+		     {FitExecMode::LayerSplit, FitExecMode::ExpertSplit, FitExecMode::PrefillAccel,
+		      FitExecMode::PrefillDecode, FitExecMode::Speculative}) {
+			FitRequest r;
+			r.mode_explicit = true;
+			r.explicit_mode = m;
+			const FitPlan p = plan_model_fit(fp, hw, r);
+			CHECK(!p.fits);
+			CHECK(p.reason.find("Qwen3-TTS text-to-speech models") !=
+			      std::string::npos);
+		}
+		/* Auto policy never picks LayerSplit/ExpertSplit even if weights exceed one device */
+		ModelFootprint fp_big = fp;
+		fp_big.total_weight_bytes = 30ull * 1024ull * 1024ull * 1024ull;
+		fp_big.shared_trunk_bytes = fp_big.total_weight_bytes;
+		FitRequest r_auto;
+		r_auto.policy = AutoPolicy::HipFirst;
+		const FitPlan p_auto = plan_model_fit(fp_big, hw, r_auto);
+		CHECK(p_auto.fits);
+		CHECK(p_auto.chosen_mode == FitExecMode::SingleMetal);
 	}
 }
 

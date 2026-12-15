@@ -58,8 +58,8 @@ struct TtsQwen3LayerWeights {
 	std::vector<float> post_attn_ln; /* [hidden] */
 	std::vector<float> q_norm;       /* [head_dim] (empty if absent, e.g. pre_transformer) */
 	std::vector<float> k_norm;       /* [head_dim] (empty if absent) */
-	std::vector<float> attn_scale;   /* [hidden] LayerScale (pre_transformer only; empty else) */
-	std::vector<float> mlp_scale;    /* [hidden] LayerScale (pre_transformer only; empty else) */
+	std::vector<float> attn_scale; /* [hidden] LayerScale (pre_transformer only; empty else) */
+	std::vector<float> mlp_scale;  /* [hidden] LayerScale (pre_transformer only; empty else) */
 	TtsLinearF32 q_proj;
 	TtsLinearF32 k_proj;
 	TtsLinearF32 v_proj;
@@ -70,12 +70,12 @@ struct TtsQwen3LayerWeights {
 };
 
 struct TtsConvNeXtWeights {
-	TtsConv1dF32 dwconv;            /* depthwise causal k=7, groups=dim */
-	std::vector<float> norm_w;      /* [dim] */
-	std::vector<float> norm_b;      /* [dim] */
-	TtsLinearF32 pwconv1;           /* [4*dim, dim] + bias */
-	TtsLinearF32 pwconv2;           /* [dim, 4*dim] + bias */
-	std::vector<float> gamma;       /* [dim] */
+	TtsConv1dF32 dwconv;       /* depthwise causal k=7, groups=dim */
+	std::vector<float> norm_w; /* [dim] */
+	std::vector<float> norm_b; /* [dim] */
+	TtsLinearF32 pwconv1;      /* [4*dim, dim] + bias */
+	TtsLinearF32 pwconv2;      /* [dim, 4*dim] + bias */
+	std::vector<float> gamma;  /* [dim] */
 };
 
 struct TtsUpsampleStageWeights {
@@ -99,10 +99,11 @@ struct TtsDecoderBlockWeights {
 struct TtsSpeechDecoderWeights {
 	/* Pre-normalized RVQ codebooks: embedding_sum / max(cluster_usage, 1e-5) */
 	uint32_t vq_dim = 256u;
-	std::vector<float> rvq_first_codebook;      /* [codebook_size, vq_dim] */
-	TtsLinearF32 rvq_first_out_proj;            /* [codebook_dim, vq_dim] */
-	std::vector<std::vector<float>> rvq_rest_codebooks; /* [num_code_groups - 1][codebook_size * vq_dim] */
-	TtsLinearF32 rvq_rest_out_proj;             /* [codebook_dim, vq_dim] */
+	std::vector<float> rvq_first_codebook; /* [codebook_size, vq_dim] */
+	TtsLinearF32 rvq_first_out_proj;       /* [codebook_dim, vq_dim] */
+	std::vector<std::vector<float>>
+		rvq_rest_codebooks;     /* [num_code_groups - 1][codebook_size * vq_dim] */
+	TtsLinearF32 rvq_rest_out_proj; /* [codebook_dim, vq_dim] */
 
 	TtsConv1dF32 pre_conv; /* causal [latent_dim, codebook_dim, 3] */
 
@@ -133,10 +134,12 @@ struct TtsHostWeights {
 	/* CodePredictor */
 	bool has_small_to_mtp = false;
 	TtsLinearF32 small_to_mtp_proj; /* [cp_hidden_size, hidden_size] + bias (1.7B) */
-	std::vector<std::vector<float>> cp_codec_embeddings; /* [num_code_groups - 1][cp_vocab_size * hidden_size] */
+	std::vector<std::vector<float>>
+		cp_codec_embeddings; /* [num_code_groups - 1][cp_vocab_size * hidden_size] */
 	std::vector<TtsQwen3LayerWeights> cp_layers;
 	std::vector<float> cp_norm; /* [cp_hidden_size] */
-	std::vector<TtsLinearF32> cp_lm_heads; /* [num_code_groups - 1][cp_vocab_size, cp_hidden_size] */
+	std::vector<TtsLinearF32>
+		cp_lm_heads; /* [num_code_groups - 1][cp_vocab_size, cp_hidden_size] */
 
 	/* 12 Hz Speech Tokenizer Decoder */
 	TtsSpeechDecoderWeights decoder;
@@ -186,8 +189,7 @@ public:
 	 */
 	virtual int talker_forward(const float *inputs_embeds, uint32_t n_tokens,
 	                           uint32_t start_pos, std::vector<float> &out_last_hidden,
-	                           std::vector<float> &out_logits,
-	                           std::string *err = nullptr) = 0;
+	                           std::vector<float> &out_logits, std::string *err = nullptr) = 0;
 
 	/*
 	 * Run 5-layer CodePredictor forward for `n_tokens` embeddings in Talker space
