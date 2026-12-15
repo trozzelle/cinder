@@ -655,6 +655,7 @@ void GgufFile::close()
 	version_ = 0;
 	alignment_ = 32;
 	meta_.clear();
+	meta_order_.clear();
 	tensors_.clear();
 	tensor_index_.clear();
 	scale_companion_index_.clear();
@@ -748,7 +749,9 @@ int GgufFile::open_single_shard(const std::string &path,
 
 	size_t shard_align = 32;
 	if (load_metadata) {
-		meta_.reserve(static_cast<size_t>(std::min<uint64_t>(n_kv, 65536ull)));
+		const size_t cap = static_cast<size_t>(std::min<uint64_t>(n_kv, 65536ull));
+		meta_.reserve(cap);
+		meta_order_.reserve(cap);
 	}
 	for (uint64_t i = 0; i < n_kv; i++) {
 		std::string key;
@@ -783,7 +786,13 @@ int GgufFile::open_single_shard(const std::string &path,
 				shard_align = static_cast<size_t>(align_u32);
 			}
 			if (load_metadata) {
-				meta_[std::move(key)] = std::move(entry);
+				auto it = meta_.find(key);
+				if (it == meta_.end()) {
+					meta_order_.push_back(key);
+					meta_.emplace(std::move(key), std::move(entry));
+				} else {
+					it->second = std::move(entry);
+				}
 			}
 		} else {
 			int rc = skip_value(r, vt, 0, err);
@@ -1159,6 +1168,18 @@ const GgufMetaEntry *GgufFile::find_meta(const std::string &key) const
 {
 	auto it = meta_.find(key);
 	return it != meta_.end() ? &it->second : nullptr;
+}
+
+void GgufFile::for_each_meta(
+	const std::function<void(const std::string &, const GgufMetaEntry &)> &fn) const
+{
+	if (!fn)
+		return;
+	for (const std::string &key : meta_order_) {
+		auto it = meta_.find(key);
+		if (it != meta_.end())
+			fn(it->first, it->second);
+	}
 }
 
 bool GgufFile::get_string(const std::string &key, std::string &out) const
