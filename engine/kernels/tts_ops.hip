@@ -44,6 +44,27 @@ __device__ __forceinline__ float tts_block_sum256(float v, float *sh)
 	return total;
 }
 
+/* Max across 256 threads (8 wave32 warps); every thread receives the max. */
+__device__ __forceinline__ float tts_block_max256(float v, float *sh)
+{
+	const uint32_t lane = threadIdx.x & 31u;
+	const uint32_t warp = threadIdx.x >> 5;
+	v = wave32_max(v);
+	if (lane == 0u)
+		sh[warp] = v;
+	__syncthreads();
+	if (warp == 0u) {
+		float m = (lane < 8u) ? sh[lane] : -INFINITY;
+		m = wave32_max(m);
+		if (lane == 0u)
+			sh[0] = m;
+	}
+	__syncthreads();
+	const float best = sh[0];
+	__syncthreads();
+	return best;
+}
+
 /* Load up to 16 consecutive u16 elements at p, zero-padding past avail. */
 __device__ __forceinline__ void tts_ld_u16x16(const uint16_t *p, uint32_t avail, uint32_t (&pk)[8])
 {
@@ -716,6 +737,360 @@ extern "C" __global__ __launch_bounds__(256) void tts_clamp_f32(const float *in,
 	else if (v > hi)
 		v = hi;
 	out[gid] = v;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Reflect-padded Conv1d: in [in_ch, T] -> out [out_ch, T]                    */
+/*   act_mode: 0 = none, 1 = ReLU, 2 = tanh                                   */
+/*   Grid: (ceil(T / 256), out_ch, 1), Block: (256, 1, 1)                     */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_conv1d_reflect_f32(
+	const float *in, const float *w, const float *b, float *out, uint32_t in_ch,
+	uint32_t out_ch, uint32_t T, uint32_t ksize, uint32_t dilation, uint32_t act_mode)
+{
+	const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t o = blockIdx.y;
+	if (t >= T || o >= out_ch || ksize == 0u)
+		return;
+
+	const int64_t pad = static_cast<int64_t>((ksize - 1u) * dilation) / 2;
+	const int64_t period = (T > 1u) ? (2 * static_cast<int64_t>(T - 1u)) : 1;
+	const float *wo = w + static_cast<uint64_t>(o) * in_ch * ksize;
+
+	float acc = (b != nullptr) ? b[o] : 0.0f;
+	for (uint32_t k = 0u; k < ksize; k++) {
+		uint32_t in_t = t;
+		if (ksize > 1u) {
+			if (T <= 1u) {
+				in_t = 0u;
+			} else {
+				const int64_t idx =
+					static_cast<int64_t>(t) - pad +
+					static_cast<int64_t>(k) * static_cast<int64_t>(dilation);
+				int64_t m = idx % period;
+				if (m < 0)
+					m += period;
+				if (m >= static_cast<int64_t>(T))
+					m = period - m;
+				in_t = static_cast<uint32_t>(m);
+			}
+		}
+		for (uint32_t ic = 0u; ic < in_ch; ic++) {
+			const float xv = in[static_cast<uint64_t>(ic) * T + in_t];
+			const float wv = wo[static_cast<uint64_t>(ic) * ksize + k];
+			acc = fmaf(xv, wv, acc);
+		}
+	}
+
+	if (act_mode == 1u) {
+		if (acc < 0.0f)
+			acc = 0.0f;
+	} else if (act_mode == 2u) {
+		acc = tanhf(acc);
+	}
+	out[static_cast<uint64_t>(o) * T + t] = acc;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Elementwise add: out[i] = a[i] + b[i] (in-place safe)                      */
+/*   Grid: (ceil(total_elems / 256), 1, 1), Block: (256, 1, 1)                */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_vec_add_f32(const float *a, const float *b,
+                                                                  float *out, uint64_t total_elems)
+{
+	const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (gid >= total_elems)
+		return;
+	out[gid] = a[gid] + b[gid];
+}
+
+/* -------------------------------------------------------------------------- */
+/* SE global average pool: in_ct [C, T] -> out_mean [C]                       */
+/*   Grid: (C, 1, 1), Block: (256, 1, 1)                                      */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_se_mean_f32(const float *in_ct,
+                                                                  float *out_mean, uint32_t C,
+                                                                  uint32_t T)
+{
+	__shared__ float sh[8];
+	const uint32_t c = blockIdx.x;
+	if (c >= C || T == 0u)
+		return;
+
+	const float *xc = in_ct + static_cast<uint64_t>(c) * T;
+	float local_sum = 0.0f;
+	for (uint32_t t = threadIdx.x; t < T; t += 256u)
+		local_sum += xc[t];
+	const float mean = tts_block_sum256(local_sum, sh) / static_cast<float>(T);
+	if (threadIdx.x == 0u)
+		out_mean[c] = mean;
+}
+
+/* -------------------------------------------------------------------------- */
+/* SE sigmoid gate + optional residual add: y_ct[c,t] = y*sig(g[c]) + res[c,t]*/
+/*   Grid: (ceil(T / 256), C, 1), Block: (256, 1, 1)                          */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_se_gate_res_f32(float *y_ct,
+                                                                      const float *se_gate,
+                                                                      const float *res_ct,
+                                                                      uint32_t C, uint32_t T)
+{
+	const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t c = blockIdx.y;
+	if (t >= T || c >= C)
+		return;
+
+	const float g = sigmoid_f32(se_gate[c]);
+	const uint64_t idx = static_cast<uint64_t>(c) * T + t;
+	const float r = (res_ct != nullptr) ? res_ct[idx] : 0.0f;
+	y_ct[idx] = y_ct[idx] * g + r;
+}
+
+/* -------------------------------------------------------------------------- */
+/* ASP feature concat: [m, mean(m), std(m)] -> asp_cat [3*C, T]               */
+/*   Grid: (C, 1, 1), Block: (256, 1, 1)                                      */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_asp_cat_f32(const float *m_ct,
+                                                                  float *asp_cat_ct, uint32_t C,
+                                                                  uint32_t T)
+{
+	__shared__ float sh[8];
+	const uint32_t c = blockIdx.x;
+	if (c >= C || T == 0u)
+		return;
+
+	const float *mc = m_ct + static_cast<uint64_t>(c) * T;
+	float local_sum = 0.0f;
+	for (uint32_t t = threadIdx.x; t < T; t += 256u)
+		local_sum += mc[t];
+	const float mean = tts_block_sum256(local_sum, sh) / static_cast<float>(T);
+
+	float local_ss = 0.0f;
+	for (uint32_t t = threadIdx.x; t < T; t += 256u) {
+		const float diff = mc[t] - mean;
+		local_ss = fmaf(diff, diff, local_ss);
+	}
+	const float var = tts_block_sum256(local_ss, sh) / static_cast<float>(T);
+	const float std_val = sqrtf(fmaxf(var, 1e-12f));
+
+	float *dst0 = asp_cat_ct + static_cast<uint64_t>(c) * T;
+	float *dst1 = asp_cat_ct + static_cast<uint64_t>(C + c) * T;
+	float *dst2 = asp_cat_ct + static_cast<uint64_t>(2u * C + c) * T;
+	for (uint32_t t = threadIdx.x; t < T; t += 256u) {
+		dst0[t] = mc[t];
+		dst1[t] = mean;
+		dst2[t] = std_val;
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Attentive Statistics Pooling: m_ct[C,T], asp_logits_ct[C,T] -> pooled[2*C] */
+/*   Grid: (C, 1, 1), Block: (256, 1, 1)                                      */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_asp_pool_f32(const float *m_ct,
+                                                                   const float *asp_logits_ct,
+                                                                   float *pooled, uint32_t C,
+                                                                   uint32_t T)
+{
+	__shared__ float sh[8];
+	const uint32_t c = blockIdx.x;
+	if (c >= C || T == 0u)
+		return;
+
+	const float *mc = m_ct + static_cast<uint64_t>(c) * T;
+	const float *lc = asp_logits_ct + static_cast<uint64_t>(c) * T;
+
+	float local_max = -INFINITY;
+	for (uint32_t t = threadIdx.x; t < T; t += 256u)
+		local_max = fmaxf(local_max, lc[t]);
+	const float max_l = tts_block_max256(local_max, sh);
+
+	float local_sum = 0.0f;
+	for (uint32_t t = threadIdx.x; t < T; t += 256u)
+		local_sum += expf(lc[t] - max_l);
+	const float sum_e = tts_block_sum256(local_sum, sh);
+	const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+
+	float local_wm = 0.0f;
+	for (uint32_t t = threadIdx.x; t < T; t += 256u) {
+		const float alpha = expf(lc[t] - max_l) * inv_sum;
+		local_wm = fmaf(alpha, mc[t], local_wm);
+	}
+	const float wmean = tts_block_sum256(local_wm, sh);
+
+	float local_wv = 0.0f;
+	for (uint32_t t = threadIdx.x; t < T; t += 256u) {
+		const float alpha = expf(lc[t] - max_l) * inv_sum;
+		const float diff = mc[t] - wmean;
+		local_wv = fmaf(alpha, diff * diff, local_wv);
+	}
+	const float wvar = tts_block_sum256(local_wv, sh);
+
+	if (threadIdx.x == 0u) {
+		pooled[c] = wmean;
+		pooled[C + c] = sqrtf(fmaxf(wvar, 1e-12f));
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Mimi Causal Strided Conv1d: in [in_ch, T_in] -> out [out_ch, T_out]        */
+/*   left_pad = ksize - stride; T_out = (T_in + stride - 1) / stride          */
+/*   Grid: (ceil(T_out / 256), out_ch, 1), Block: (256, 1, 1)                 */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_mimi_causal_conv1d_f32(
+	const float *in, const float *w, const float *b, float *out, uint32_t in_ch,
+	uint32_t out_ch, uint32_t T_in, uint32_t T_out, uint32_t ksize, uint32_t stride,
+	uint32_t add_residual)
+{
+	const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t o = blockIdx.y;
+	if (t >= T_out || o >= out_ch || ksize == 0u || stride == 0u)
+		return;
+
+	const int64_t left_pad = static_cast<int64_t>(ksize) - static_cast<int64_t>(stride);
+	const int64_t base = static_cast<int64_t>(t) * static_cast<int64_t>(stride) - left_pad;
+	const float *wo = w + static_cast<uint64_t>(o) * in_ch * ksize;
+
+	float acc = (b != nullptr) ? b[o] : 0.0f;
+	for (uint32_t ic = 0u; ic < in_ch; ic++) {
+		const float *xin = in + static_cast<uint64_t>(ic) * T_in;
+		const float *wic = wo + static_cast<uint64_t>(ic) * ksize;
+		for (uint32_t k = 0u; k < ksize; k++) {
+			const int64_t pos = base + static_cast<int64_t>(k);
+			if (pos >= 0 && pos < static_cast<int64_t>(T_in))
+				acc = fmaf(xin[pos], wic[k], acc);
+		}
+	}
+
+	float *dst = out + static_cast<uint64_t>(o) * T_out + t;
+	*dst = (add_residual != 0u) ? (*dst + acc) : acc;
+}
+
+/* -------------------------------------------------------------------------- */
+/* ELU: x >= 0 ? x : exp(x) - 1 (in-place safe)                               */
+/*   Grid: (ceil(total_elems / 256), 1, 1), Block: (256, 1, 1)                */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_elu_f32(const float *in, float *out,
+                                                              uint64_t total_elems)
+{
+	const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (gid >= total_elems)
+		return;
+	const float x = in[gid];
+	out[gid] = (x >= 0.0f) ? x : (expf(x) - 1.0f);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Row-major LayerNorm: in [n_rows, dim] -> out [n_rows, dim]                 */
+/*   Grid: (n_rows, 1, 1), Block: (256, 1, 1)                                 */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_layernorm_rows_f32(const float *in,
+                                                                         const float *w,
+                                                                         const float *b, float *out,
+                                                                         uint32_t n_rows,
+                                                                         uint32_t dim, float eps)
+{
+	__shared__ float sh[8];
+	const uint32_t r = blockIdx.x;
+	if (r >= n_rows || dim == 0u)
+		return;
+
+	const float *xi = in + static_cast<uint64_t>(r) * dim;
+	float *yo = out + static_cast<uint64_t>(r) * dim;
+
+	float s = 0.0f;
+	for (uint32_t i = threadIdx.x; i < dim; i += 256u)
+		s += xi[i];
+	const float mean = tts_block_sum256(s, sh) / static_cast<float>(dim);
+
+	float ss = 0.0f;
+	for (uint32_t i = threadIdx.x; i < dim; i += 256u) {
+		const float d = xi[i] - mean;
+		ss = fmaf(d, d, ss);
+	}
+	const float inv = rsqrtf(tts_block_sum256(ss, sh) / static_cast<float>(dim) + eps);
+
+	for (uint32_t i = threadIdx.x; i < dim; i += 256u) {
+		const float n = (xi[i] - mean) * inv;
+		const float wv = (w != nullptr) ? w[i] : 1.0f;
+		const float bv = (b != nullptr) ? b[i] : 0.0f;
+		yo[i] = n * wv + bv;
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Nearest-L2 RVQ codebook lookup + optional in-place residual subtraction    */
+/*   Grid: (T, 1, 1), Block: (256, 1, 1)                                      */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void tts_rvq_nearest_l2_f32(
+	float *vecs, const float *cb, int32_t *out_codes, uint32_t T, uint32_t cb_size,
+	uint32_t cb_dim, uint32_t code_stride, uint32_t code_offset, uint32_t subtract_residual)
+{
+	__shared__ float sh_d[8];
+	__shared__ uint32_t sh_c[8];
+
+	const uint32_t t = blockIdx.x;
+	if (t >= T || cb_size == 0u || cb_dim == 0u || code_stride == 0u)
+		return;
+
+	const uint32_t tid = threadIdx.x;
+	const uint32_t warp = tid >> 5;
+	const uint32_t lane = tid & 31u;
+	float *vec = vecs + static_cast<uint64_t>(t) * cb_dim;
+
+	float best_dist = INFINITY;
+	uint32_t best_c = 0u;
+	for (uint32_t c = warp; c < cb_size; c += 8u) {
+		const float *cb_row = cb + static_cast<uint64_t>(c) * cb_dim;
+		float dist = 0.0f;
+		for (uint32_t d = lane; d < cb_dim; d += 32u) {
+			const float diff = vec[d] - cb_row[d];
+			dist = fmaf(diff, diff, dist);
+		}
+		dist = wave32_sum(dist);
+		if (lane == 0u && (dist < best_dist || (dist == best_dist && c < best_c))) {
+			best_dist = dist;
+			best_c = c;
+		}
+	}
+
+	if (lane == 0u) {
+		sh_d[warp] = best_dist;
+		sh_c[warp] = best_c;
+	}
+	__syncthreads();
+
+	if (tid == 0u) {
+		float gd = sh_d[0];
+		uint32_t gc = sh_c[0];
+		for (uint32_t w = 1u; w < 8u; w++) {
+			if (w < cb_size && (sh_d[w] < gd || (sh_d[w] == gd && sh_c[w] < gc))) {
+				gd = sh_d[w];
+				gc = sh_c[w];
+			}
+		}
+		sh_c[0] = gc;
+		out_codes[static_cast<uint64_t>(t) * code_stride + code_offset] =
+			static_cast<int32_t>(gc);
+	}
+	__syncthreads();
+
+	if (subtract_residual != 0u) {
+		const uint32_t best = sh_c[0];
+		const float *best_row = cb + static_cast<uint64_t>(best) * cb_dim;
+		for (uint32_t d = tid; d < cb_dim; d += 256u)
+			vec[d] -= best_row[d];
+	}
 }
 
 #endif /* CINDER_TTS_OPS_HIP */
