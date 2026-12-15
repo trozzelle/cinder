@@ -80,6 +80,7 @@ ENGINE_METAL_KERNEL_SRCS := \
 	engine/kernels/whisper_ops.metal \
 	engine/kernels/tts_ops.metal \
 	engine/kernels/lora_ops.metal \
+	engine/kernels/head_screen_ops.metal \
 	engine/kernels/metal_ops.metal
 # Companion Metal 4 (-std=metal4.0) library: MetalPerformancePrimitives matmul2d kernels.
 # metal4_quant_<fmt>.metal re-use their own quant_<fmt>.metal tile loaders, so those are
