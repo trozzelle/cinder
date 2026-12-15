@@ -2119,8 +2119,8 @@ public:
 			return vrc;
 		if (has_repeated && !model_supports_verify_batched(cfg_))
 			return -ENOTSUP;
-		if (int src = ensure_scratch(n_items); src != 0)
-			return src;
+		if (scratch_tokens_ < n_items || hidden_buf_ == nil)
+			return -EINVAL;
 
 		std::vector<uint32_t> slot_ids(n_items);
 		std::vector<uint32_t> positions(n_items);
@@ -7977,7 +7977,22 @@ private:
 
 	static uint32_t batched_n_tokens_for_guard(const SlotBatchSpec &spec)
 	{
-		return spec.is_batched() ? 1u : spec.n_tokens;
+		if (!spec.is_batched())
+			return spec.n_tokens;
+		if (spec.n_tokens == 0u)
+			return 0u;
+		uint32_t max_run = 1u;
+		uint32_t cur_run = 1u;
+		for (uint32_t i = 1u; i < spec.n_tokens; i++) {
+			if (spec.batch_slot_ids[i] == spec.batch_slot_ids[i - 1u]) {
+				cur_run++;
+				if (cur_run > max_run)
+					max_run = cur_run;
+			} else {
+				cur_run = 1u;
+			}
+		}
+		return max_run;
 	}
 
 	/* Block table binding; pure-SWA models own no paged pool, so ring layers bind the dummy buffer. */

@@ -123,6 +123,11 @@ void test_validator()
 
 	CHECK(validate_verify_batch_items(nullptr, 1u, 4u, 64u) == -EINVAL, "rejects null items");
 	CHECK(validate_verify_batch_items(ok, 0u, 4u, 64u) == 0, "empty batch is no-op");
+
+	CHECK(cinder::verify_batch_max_slot_run(ok, 6u) == 3u, "max_slot_run detects run of 3");
+	CHECK(cinder::verify_batch_max_slot_run(uniq, 3u) == 1u, "max_slot_run is 1 for unique slots");
+	CHECK(cinder::verify_batch_max_slot_run(nullptr, 1u) == 0u, "max_slot_run null returns 0");
+	CHECK(cinder::verify_batch_max_slot_run(ok, 0u) == 0u, "max_slot_run empty returns 0");
 }
 
 void run_backend_verify_parity(const std::string &llama_path,
@@ -233,6 +238,116 @@ void test_recurrent_model_returns_enotsup()
 	(void)unlink(rec_path.c_str());
 }
 
+void test_swa_ring_overflow(const std::string &llama_path,
+			    cinder::ComputeBackend &dut,
+			    const char *label)
+{
+	std::unique_ptr<cinder::ModelStore> store;
+	cinder::ModelConfig cfg;
+	std::string err;
+	CHECK(cinder::open_model_store(llama_path, store, &err) == 0 && store, "open swa store");
+	CHECK(store->parse_model_config(cfg, &err) == 0, "parse swa config");
+	cfg.sliding_window        = 16u;
+	cfg.layer_sliding_windows = {16u, 0u};
+
+	cinder::KvPoolConfig kvc{};
+	kvc.max_seq_len   = 128u;
+	kvc.max_slots     = 6u;
+	kvc.prefill_chunk = 4u; /* ring_blocks = 3 (< max_blocks = 8) */
+	CHECK(dut.load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0, "swa load");
+	CHECK(dut.alloc_state_paged(kvc) == 0, "swa alloc");
+
+	/* 20 tokens split across 5 slots (max_slot_run = 4 <= prefill_chunk 4): MUST succeed. */
+	std::vector<int32_t> toks_ok(20u, 3);
+	std::vector<cinder::BatchItem> items_ok;
+	for (uint32_t s = 0u; s < 5u; s++) {
+		for (uint32_t p = 0u; p < 4u; p++)
+			items_ok.push_back({s, p});
+	}
+	CHECK(dut.embed_tokens(toks_ok.data(), 20u) == 0, "swa ok embed");
+	CHECK(dut.run_layer_range_verify_batched(0u, cfg.n_layers, items_ok.data(), 20u) == 0,
+	      (std::string(label) + ": SWA verify_batched within ring chunk succeeds").c_str());
+	CHECK(dut.sync() == 0, "swa ok sync");
+
+	/* Single-slot run of 18 tokens (swa_ring_blocks_for(16, 128, 18) = 4 > 3): MUST fail -EINVAL. */
+	std::vector<int32_t> toks_18(18u, 4);
+	std::vector<cinder::BatchItem> items_18;
+	for (uint32_t p = 0u; p < 18u; p++)
+		items_18.push_back({5u, p});
+	CHECK(dut.embed_tokens(toks_18.data(), 18u) == 0, "swa 18 embed");
+	CHECK(dut.run_layer_range_verify_batched(0u, cfg.n_layers, items_18.data(), 18u) == -EINVAL,
+	      (std::string(label) + ": single-slot verify run exceeding SWA ring returns -EINVAL").c_str());
+
+	/* Mixed batch (slot 0: 2 tokens, slot 5: 18 tokens; max_slot_run = 18): MUST also fail -EINVAL. */
+	std::vector<int32_t> toks_mix(20u, 5);
+	std::vector<cinder::BatchItem> items_mix = {{0u, 4u}, {0u, 5u}};
+	for (uint32_t p = 0u; p < 18u; p++)
+		items_mix.push_back({5u, p});
+	CHECK(dut.embed_tokens(toks_mix.data(), 20u) == 0, "swa mix embed");
+	CHECK(dut.run_layer_range_verify_batched(0u, cfg.n_layers, items_mix.data(), 20u) == -EINVAL,
+	      (std::string(label) + ": mixed verify batch with one oversized slot run returns -EINVAL")
+		      .c_str());
+}
+
+void test_metal_scratch_under_sized_fails_without_wiping(const std::string &llama_path)
+{
+	std::unique_ptr<cinder::ModelStore> store;
+	cinder::ModelConfig cfg;
+	std::string err;
+	CHECK(cinder::open_model_store(llama_path, store, &err) == 0 && store, "open scratch store");
+	CHECK(store->parse_model_config(cfg, &err) == 0, "parse scratch config");
+
+	cinder::KvPoolConfig kvc{};
+	kvc.max_seq_len = 256u;
+	kvc.max_slots   = 2u;
+
+	auto cpu = cinder::create_cpu_backend();
+	auto mtl = cinder::create_metal_backend(nullptr);
+	CHECK(mtl != nullptr, "create metal for scratch test");
+	if (!mtl)
+		return;
+
+	CHECK(cpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0, "cpu scratch load");
+	CHECK(cpu->alloc_state_paged(kvc) == 0, "cpu scratch alloc");
+	CHECK(mtl->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0, "mtl scratch load");
+	CHECK(mtl->alloc_state_paged(kvc) == 0, "mtl scratch alloc");
+
+	const int32_t           toks2[2]  = {3, 4};
+	const cinder::BatchItem items2[2] = {{0u, 0u}, {0u, 1u}};
+	/* Before embed_tokens(), scratch_tokens_ == 0 and hidden_buf_ == nil -> must fail -EINVAL. */
+	CHECK(mtl->run_layer_range_verify_batched(0u, cfg.n_layers, items2, 2u) == -EINVAL,
+	      "Metal verify_batched before embed_tokens returns -EINVAL");
+
+	const uint32_t V = cfg.vocab_size;
+	std::vector<float> ref_logits(2u * V);
+	CHECK(cpu->embed_tokens(toks2, 2u) == 0, "cpu ref embed");
+	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 2u) == 0, "cpu ref run");
+	CHECK(cpu->final_norm_and_lm_head(2u, false, ref_logits.data()) == 0, "cpu ref head");
+
+	/* embed_tokens(2) sizes Metal scratch_tokens_ = 128 and populates hidden_buf_. */
+	CHECK(mtl->embed_tokens(toks2, 2u) == 0, "mtl embed 2");
+	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 2u) == 0, "mtl run 2");
+	CHECK(mtl->sync() == 0, "mtl sync 2");
+
+	/* Oversized verify batch (129 > scratch_tokens_ 128) must return -EINVAL without wiping hidden_buf_. */
+	std::vector<cinder::BatchItem> items129;
+	for (uint32_t p = 0u; p < 129u; p++)
+		items129.push_back({1u, p});
+	CHECK(mtl->run_layer_range_verify_batched(0u, cfg.n_layers, items129.data(), 129u) == -EINVAL,
+	      "Metal verify_batched with scratch_tokens_ < n_items returns -EINVAL");
+
+	std::vector<float> actual_logits(2u * V);
+	CHECK(mtl->final_norm_and_lm_head(2u, false, actual_logits.data()) == 0, "mtl head after rejected verify");
+	CHECK(mtl->sync() == 0, "mtl head sync");
+	float max_diff = 0.0f;
+	for (size_t i = 0u; i < ref_logits.size(); i++)
+		max_diff = std::max(max_diff, std::fabs(ref_logits[i] - actual_logits[i]));
+	CHECK(max_diff <= 5e-3f,
+	      ("Metal hidden_buf_ preserved after -EINVAL verify_batched (max_diff=" +
+	       std::to_string(max_diff) + ")")
+		      .c_str());
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -252,12 +367,21 @@ int main(int argc, char **argv)
 		auto dut = cinder::create_cpu_backend();
 		run_backend_verify_parity(llama_path, *ref, *dut, 1e-4f, "CPU");
 	}
+	{
+		auto cpu_swa = cinder::create_cpu_backend();
+		test_swa_ring_overflow(llama_path, *cpu_swa, "CPU");
+	}
 	if (!cpu_only) {
 		auto ref = cinder::create_cpu_backend();
 		auto mtl = cinder::create_metal_backend(nullptr);
 		CHECK(mtl != nullptr, "create_metal_backend");
 		if (mtl)
 			run_backend_verify_parity(llama_path, *ref, *mtl, 5e-3f, "Metal");
+		auto mtl_swa = cinder::create_metal_backend(nullptr);
+		CHECK(mtl_swa != nullptr, "create_metal_backend for SWA");
+		if (mtl_swa)
+			test_swa_ring_overflow(llama_path, *mtl_swa, "Metal");
+		test_metal_scratch_under_sized_fails_without_wiping(llama_path);
 	}
 	(void)unlink(llama_path.c_str());
 

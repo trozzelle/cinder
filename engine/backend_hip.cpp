@@ -2575,6 +2575,11 @@ public:
 		if (layer_start == layer_end)
 			return 0;
 
+		const uint32_t max_slot_run = verify_batch_max_slot_run(items, n_items);
+		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, max_slot_run);
+		    swa_rc != 0)
+			return swa_rc;
+
 		const bool need_paged = state_coord_.has_paged_kv() && range_has_full_attn(layer_start, layer_end);
 		if (need_paged) {
 			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
@@ -10396,6 +10401,12 @@ private:
 			const uint32_t n       = std::min(mla_abs_items(), n_items - off);
 			void          *q_c     = ptr_add_bytes(mla_q_buf_, static_cast<size_t>(off) * H * dq * sizeof(float));
 			void          *attn_c  = ptr_add_bytes(mla_attn_buf_, static_cast<size_t>(off) * H * dv * sizeof(float));
+			void          *slots_c = batched
+						     ? ptr_add_bytes(batch_slots_buf_, static_cast<size_t>(off) * sizeof(uint32_t))
+						     : dummy_buf_;
+			void          *poss_c  = batched
+						     ? ptr_add_bytes(batch_positions_buf_, static_cast<size_t>(off) * sizeof(uint32_t))
+						     : dummy_buf_;
 			const uint32_t max_seq = batched ? batched_max_seq : (pos_base + off + n);
 			const uint32_t ns      = mla_split_count(n, max_seq);
 
@@ -10405,7 +10416,7 @@ private:
 				return rc;
 			rc = launch3d(fn_mla_p1_, H, n, ns, 128u, 0u,
 				      mla_qabs_buf_, q_c, k_cache, bt, splitk_o_buf_, splitk_ml_buf_,
-				      batched ? batch_slots_buf_ : dummy_buf_, batched ? batch_positions_buf_ : dummy_buf_,
+				      slots_c, poss_c,
 				      n, H, kvl, rope, dq, nope, slot_id, pos_base + off, view.max_blocks, view.kv_type,
 				      view.row_bytes, batched ? 1u : 0u, contiguous ? 1u : 0u, ns, p.attn_scale);
 			if (rc != 0)

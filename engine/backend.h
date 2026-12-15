@@ -122,6 +122,29 @@ inline int validate_verify_batch_items(const BatchItem *items,
 }
 
 /*
+ * Maximum per-slot contiguous run length across items[0..n_items).
+ * Assumes items has already passed validate_verify_batch_items() (or
+ * validate_batch_items()), where all entries sharing a slot_id are contiguous.
+ */
+inline uint32_t verify_batch_max_slot_run(const BatchItem *items, uint32_t n_items)
+{
+	if (!items || n_items == 0u)
+		return 0u;
+	uint32_t max_run = 1u;
+	uint32_t cur_run = 1u;
+	for (uint32_t i = 1u; i < n_items; i++) {
+		if (items[i].slot_id == items[i - 1u].slot_id) {
+			cur_run++;
+			if (cur_run > max_run)
+				max_run = cur_run;
+		} else {
+			cur_run = 1u;
+		}
+	}
+	return max_run;
+}
+
+/*
  * Validate a BatchItem[0..n_items) span against active slot capacity and context length.
  * When require_unique_slots is true (required for all batched forward/decode ops to
  * prevent concurrent GPU RMW races), duplicate slot_ids are rejected with -EINVAL.

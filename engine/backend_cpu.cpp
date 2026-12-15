@@ -1143,6 +1143,11 @@ public:
 				return -EINVAL;
 		}
 
+		const uint32_t max_slot_run = verify_batch_max_slot_run(items, n_items);
+		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, max_slot_run);
+		    swa_rc != 0)
+			return swa_rc;
+
 		if (range_has_full_attn(layer_start, layer_end)) {
 			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
 			if (erc != 0)
