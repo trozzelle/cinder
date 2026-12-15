@@ -22,7 +22,9 @@
 #include "encoder_model.h"
 #include "ggml_dequant.h"
 #include "glm5_model.h"
+#include "head_screen.h"
 #include "metal_quant_ops.h"
+#include "metal_residency.h"
 #include "model_weight_manifest.h"
 #include "mla_model.h"
 #include "quant_format.h"
@@ -660,7 +662,8 @@ public:
 			clear_state();
 			clear_scratch();
 			clear_weights();
-			release_buf(dummy_buf_);
+			free_buf(dummy_buf_);
+			residency_.shutdown();
 			release_pipelines();
 			if (library_ != nil) {
 				[library_ release];
@@ -717,16 +720,20 @@ public:
 		@autoreleasepool {
 			device_ = [static_cast<id<MTLDevice>>(raw_dev) retain];
 			queue_  = [static_cast<id<MTLCommandQueue>>(raw_queue) retain];
+			residency_.init(device_, queue_, "cinder.metal");
 
-			dummy_buf_ = [device_ newBufferWithLength:64u
-							  options:MTLResourceStorageModeShared];
+			dummy_buf_ = alloc_zero_buf(64u);
 			if (dummy_buf_ == nil)
 				return -ENOMEM;
-			std::memset([dummy_buf_ contents], 0, 64u);
 
 			rc = compile_pipelines();
 		}
 		return rc;
+	}
+
+	void set_head_screen_mode(HeadScreenMode mode) override
+	{
+		head_screen_mode_ = mode;
 	}
 
 	BackendKind kind() const override { return BackendKind::Metal; }
@@ -962,6 +969,7 @@ public:
 				if (manifest.tied_lm_head && token_embd_.valid()) {
 					lm_head_ = token_embd_;
 					lm_head_.retain_buffers();
+					residency_.track_weight(lm_head_);
 				} else if (manifest.has_lm_head && manifest.lm_head) {
 					rc = upload_matrix_weight(*manifest.lm_head, lm_head_);
 					if (rc != 0)
@@ -1205,6 +1213,8 @@ public:
 				state_coord_.configure(std::move(geom));
 			}
 
+			stage_head_screen(manifest, gguf);
+			residency_.commit_if_dirty();
 			return 0;
 
 		fail:
@@ -1251,6 +1261,7 @@ public:
 			if (sync_rc != 0)
 				return sync_rc;
 		}
+		residency_.commit_if_dirty();
 		return 0;
 	}
 
@@ -1446,8 +1457,7 @@ public:
 			}
 
 			[blit endEncoding];
-			[cb commit];
-			track_cb(cb);
+			commit_cb(cb);
 		}
 		return 0;
 	}
@@ -1584,8 +1594,7 @@ public:
 				}
 
 				[enc endEncoding];
-				[cb commit];
-				track_cb(cb);
+				commit_cb(cb);
 			}
 		}
 		gemma4_ple_cur_tokens_ = n_tokens;
@@ -1762,9 +1771,11 @@ public:
 			return -EINVAL;
 		int rc = 0;
 		@autoreleasepool {
-			id<MTLBuffer> rb = upload_raw_buf(row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
-			id<MTLBuffer> eb = upload_raw_buf(embeddings,
-							  static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+			id<MTLBuffer> rb = upload_transient_buf(
+				row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
+			id<MTLBuffer> eb = upload_transient_buf(
+				embeddings,
+				static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
 			if (rb == nil || eb == nil) {
 				rc = -ENOMEM;
 			} else {
@@ -1775,12 +1786,11 @@ public:
 				} else {
 					encode_rows_kernel(enc, pso_inject_rows_, n_tokens, rb, eb, n_rows);
 					[enc endEncoding];
-					[cb commit];
-					track_cb(cb);
+					commit_cb(cb);
 				}
 			}
-			release_buf(rb);
-			release_buf(eb);
+			cinder::release_buf(rb);
+			cinder::release_buf(eb);
 		}
 		return rc;
 	}
@@ -1793,8 +1803,8 @@ public:
 	{
 		auto it = pending_deepstack_.find(layer);
 		if (it != pending_deepstack_.end()) {
-			release_buf(it->second.rows);
-			release_buf(it->second.emb);
+			cinder::release_buf(it->second.rows);
+			cinder::release_buf(it->second.emb);
 			pending_deepstack_.erase(it);
 		}
 		if (n_rows == 0u)
@@ -1804,11 +1814,13 @@ public:
 		if (!rows_valid_unique(row_indices, n_rows, n_tokens))
 			return -EINVAL;
 		PendingDeepStack e;
-		e.rows = upload_raw_buf(row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
-		e.emb  = upload_raw_buf(embeddings, static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+		e.rows = upload_transient_buf(row_indices,
+		                              static_cast<size_t>(n_rows) * sizeof(uint32_t));
+		e.emb = upload_transient_buf(embeddings, static_cast<size_t>(n_rows) *
+		                                                 cfg_.d_model * sizeof(float));
 		if (e.rows == nil || e.emb == nil) {
-			release_buf(e.rows);
-			release_buf(e.emb);
+			cinder::release_buf(e.rows);
+			cinder::release_buf(e.emb);
 			return -ENOMEM;
 		}
 		e.n_rows                = n_rows;
@@ -1818,13 +1830,14 @@ public:
 
 	int set_mrope_positions(const int32_t *pos_3d, uint32_t n_tokens) override
 	{
-		release_buf(pending_mrope_buf_);
+		cinder::release_buf(pending_mrope_buf_);
 		pending_mrope_tokens_ = 0u;
 		if (n_tokens == 0u)
 			return 0;
 		if (!pos_3d || !cfg_.has_mrope() || mrope_axis_lut_buf_ == nil || pso_rope_mrope_ == nil)
 			return -EINVAL;
-		pending_mrope_buf_ = upload_raw_buf(pos_3d, static_cast<size_t>(n_tokens) * 3u * sizeof(int32_t));
+		pending_mrope_buf_ = upload_transient_buf(pos_3d, static_cast<size_t>(n_tokens) *
+		                                                          3u * sizeof(int32_t));
 		if (pending_mrope_buf_ == nil)
 			return -ENOMEM;
 		pending_mrope_tokens_ = n_tokens;
@@ -1853,11 +1866,11 @@ public:
 	void clear_pending_multimodal()
 	{
 		for (auto &kv : pending_deepstack_) {
-			release_buf(kv.second.rows);
-			release_buf(kv.second.emb);
+			cinder::release_buf(kv.second.rows);
+			cinder::release_buf(kv.second.emb);
 		}
 		pending_deepstack_.clear();
-		release_buf(pending_mrope_buf_);
+		cinder::release_buf(pending_mrope_buf_);
 		pending_mrope_tokens_ = 0u;
 	}
 
@@ -2032,8 +2045,7 @@ public:
 			}
 
 			[enc endEncoding];
-			[cb commit];
-			track_cb(cb);
+			commit_cb(cb);
 		}
 		last_hidden_tokens_ = n_tokens;
 		h_nextn_tokens_ = 0u;
@@ -2164,8 +2176,7 @@ public:
 				}
 
 				[enc endEncoding];
-				[cb commit];
-				track_cb(cb);
+				commit_cb(cb);
 			}
 
 			h_nextn_tokens_ = 0u;
@@ -2375,6 +2386,211 @@ public:
 		return rc;
 	}
 
+	int final_norm_and_lm_head_topk(uint32_t n_tokens,
+					bool last_token_only,
+					uint32_t top_k,
+					CompactLogitRow *out_rows) override
+	{
+		const int rc = head_screen_topk(n_tokens, last_token_only, top_k, out_rows);
+		if (rc == 0 || rc == -ENOTSUP || rc == -EINVAL)
+			return rc;
+		std::fprintf(stderr, "cinder: HeadScreen top-k failed (%d); using the dense LM head from now on\n", rc);
+		(void)sync();
+		clear_head_screen_weights();
+		clear_head_screen_scratch();
+		return -ENOTSUP;
+	}
+
+	int head_screen_topk(uint32_t n_tokens,
+			     bool last_token_only,
+			     uint32_t top_k,
+			     CompactLogitRow *out_rows)
+	{
+		static_assert(sizeof(CompactLogitRow) == (1u + 256u + 256u) * sizeof(uint32_t));
+		static_assert(offsetof(CompactLogitRow, count) == 0u);
+		static_assert(offsetof(CompactLogitRow, ids) == sizeof(uint32_t));
+		static_assert(offsetof(CompactLogitRow, logits) ==
+			      sizeof(uint32_t) + 256u * sizeof(int32_t));
+
+		if (head_screen_mode_ == HeadScreenMode::Off || !head_screen_ready_ ||
+		    has_active_lora_for_key(LoraSlotKey{-1, LoraTarget::LmHead}) ||
+		    !quant_reg_.supports_matmul_blocks(lm_head_.format) || top_k == 0u ||
+		    top_k > kCompactLogitMaxK)
+			return -ENOTSUP;
+		if (!has_head_ || !out_rows || n_tokens == 0u || !lm_head_.valid())
+			return -EINVAL;
+		if (!hc_head_.valid && output_norm_w_ == nil)
+			return -EINVAL;
+		if (scratch_tokens_ < n_tokens || hidden_buf_ == nil || x_norm_buf_ == nil)
+			return -EINVAL;
+		if (pso_head_screen_4b_ == nil || pso_head_screen_mark_topk_ == nil ||
+		    pso_head_screen_refine_2b_ == nil || pso_head_screen_gather_topk_ == nil)
+			return -ENOTSUP;
+
+		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
+		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		const uint64_t x_off64    = static_cast<uint64_t>(first_t) * cfg_.residual_dim();
+		if (x_off64 > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		if (static_cast<uint64_t>(out_tokens) * cfg_.vocab_size >
+		    std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+
+		const uint32_t V = cfg_.vocab_size;
+		const uint32_t K = cfg_.d_model;
+		if (V == 0u || K == 0u || (K % kHeadScreenGroupSize) != 0u)
+			return -ENOTSUP;
+		const uint32_t B = (V + kHeadScreenBlockRows - 1u) / kHeadScreenBlockRows;
+		const uint32_t H = std::min<uint32_t>(kHeadScreenHotBlocks, B);
+
+		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
+					    static_cast<size_t>(V) * sizeof(float);
+		int rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
+		rc = ensure_head_screen_scratch(out_tokens, B, H);
+		if (rc != 0)
+			return rc;
+
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			if (cb == nil)
+				return -ENOMEM;
+
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			if (enc == nil)
+				return -ENOMEM;
+
+			if (hc_head_.valid) {
+				encode_mhc_pre_mix(enc, hidden_buf_,
+						   static_cast<uint32_t>(x_off64),
+						   hc_head_, out_tokens, x_norm_buf_, nil);
+			} else if (cfg_.is_glm5()) {
+				encode_glm5_head_norm(enc, first_t, out_tokens, x_norm_buf_);
+			} else if (cfg_.use_layer_norm || cfg_.encoder.use_layer_norm) {
+				encode_layernorm(enc, hidden_buf_, output_norm_w_, output_norm_b_,
+						 x_norm_buf_, out_tokens, cfg_.d_model,
+						 static_cast<size_t>(x_off64) * sizeof(float));
+			} else {
+				encode_rmsnorm(enc,
+					       hidden_buf_,
+					       static_cast<uint32_t>(x_off64),
+					       output_norm_w_,
+					       x_norm_buf_,
+					       out_tokens,
+					       cfg_.d_model,
+					       cfg_.rms_eps);
+			}
+
+			{
+				HeadScreen4bParams p4{V, K, 0u, 0u};
+				[enc setComputePipelineState:pso_head_screen_4b_];
+				[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
+				[enc setBuffer:hs_codes4_buf_ offset:0 atIndex:1];
+				[enc setBuffer:hs_scales4_buf_ offset:0 atIndex:2];
+				[enc setBuffer:hs_enorm4_buf_ offset:0 atIndex:3];
+				[enc setBuffer:hs_bmax_buf_ offset:0 atIndex:4];
+				[enc setBuffer:hs_bub4_buf_ offset:0 atIndex:5];
+				[enc setBytes:&p4 length:sizeof(p4) atIndex:6];
+				[enc dispatchThreadgroups:MTLSizeMake(B, out_tokens, 1u)
+				    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+			}
+
+			{
+				HeadScreenMarkParams pm{B, H, 0u, 0u};
+				[enc setComputePipelineState:pso_head_screen_mark_topk_];
+				[enc setBuffer:hs_bmax_buf_ offset:0 atIndex:0];
+				[enc setBuffer:hs_hot_flags_buf_ offset:0 atIndex:1];
+				[enc setBuffer:hs_hot_ids_buf_ offset:0 atIndex:2];
+				[enc setBuffer:hs_hot_cnt_buf_ offset:0 atIndex:3];
+				[enc setBytes:&pm length:sizeof(pm) atIndex:4];
+				[enc dispatchThreadgroups:MTLSizeMake(out_tokens, 1u, 1u)
+				    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+			}
+
+			rc = quant_reg_.encode_matmul_blocks(
+				enc, x_norm_buf_, out_tokens, lm_head_, dummy_buf_,
+				hs_hot_logits_buf_, H * 128u, B, hs_hot_flags_buf_,
+				hs_hot_ids_buf_, hs_hot_cnt_buf_, H, true);
+			if (rc != 0) {
+				[enc endEncoding];
+				return rc;
+			}
+
+			{
+				HeadScreenRefineParams pr{V, K, B, H, top_k, 0u, 0u, 0u};
+				[enc setComputePipelineState:pso_head_screen_refine_2b_];
+				[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
+				[enc setBuffer:hs_codes4_buf_ offset:0 atIndex:1];
+				[enc setBuffer:hs_scales4_buf_ offset:0 atIndex:2];
+				[enc setBuffer:hs_codes2_buf_ offset:0 atIndex:3];
+				[enc setBuffer:hs_scales2_buf_ offset:0 atIndex:4];
+				[enc setBuffer:hs_enorm6_buf_ offset:0 atIndex:5];
+				[enc setBuffer:hs_bub4_buf_ offset:0 atIndex:6];
+				[enc setBuffer:hs_hot_flags_buf_ offset:0 atIndex:7];
+				[enc setBuffer:hs_hot_logits_buf_ offset:0 atIndex:8];
+				[enc setBuffer:hs_hot_cnt_buf_ offset:0 atIndex:9];
+				[enc setBuffer:hs_surv_flags_buf_ offset:0 atIndex:10];
+				[enc setBytes:&pr length:sizeof(pr) atIndex:11];
+				[enc dispatchThreadgroups:MTLSizeMake(B, out_tokens, 1u)
+				    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+			}
+
+			rc = quant_reg_.encode_matmul_blocks(
+				enc, x_norm_buf_, out_tokens, lm_head_, dummy_buf_,
+				logits_buf_, V, B, hs_surv_flags_buf_,
+				hs_hot_ids_buf_, hs_hot_cnt_buf_, H, false);
+			if (rc != 0) {
+				[enc endEncoding];
+				return rc;
+			}
+
+			{
+				HeadScreenGatherParams pg{V, B, H, top_k};
+				[enc setComputePipelineState:pso_head_screen_gather_topk_];
+				[enc setBuffer:logits_buf_ offset:0 atIndex:0];
+				[enc setBuffer:hs_hot_logits_buf_ offset:0 atIndex:1];
+				[enc setBuffer:hs_hot_ids_buf_ offset:0 atIndex:2];
+				[enc setBuffer:hs_hot_cnt_buf_ offset:0 atIndex:3];
+				[enc setBuffer:hs_surv_flags_buf_ offset:0 atIndex:4];
+				[enc setBuffer:hs_compact_out_buf_ offset:0 atIndex:5];
+				[enc setBytes:&pg length:sizeof(pg) atIndex:6];
+				[enc dispatchThreadgroups:MTLSizeMake(out_tokens, 1u, 1u)
+				    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+			}
+
+			[enc endEncoding];
+			rc = commit_and_wait(cb);
+			if (rc != 0)
+				return rc;
+
+			const size_t compact_bytes =
+				static_cast<size_t>(out_tokens) * sizeof(CompactLogitRow);
+			std::memcpy(out_rows, [hs_compact_out_buf_ contents], compact_bytes);
+			h_nextn_first_t_ = first_t;
+			h_nextn_tokens_  = out_tokens;
+		}
+
+		/* Positive logit_scale and tanh are monotonic, so the screen's top-k order is unchanged. */
+		if (cfg_.has_logit_scale()) {
+			const float sc = cfg_.logit_scale;
+			for (uint32_t row = 0u; row < out_tokens; row++) {
+				CompactLogitRow &r = out_rows[row];
+				for (uint32_t i = 0u; i < r.count && i < kCompactLogitMaxK; i++)
+					r.logits[i] *= sc;
+			}
+		}
+		if (cfg_.final_logit_softcap > 0.0f) {
+			const float cap = cfg_.final_logit_softcap;
+			for (uint32_t row = 0u; row < out_tokens; row++) {
+				CompactLogitRow &r = out_rows[row];
+				for (uint32_t i = 0u; i < r.count && i < kCompactLogitMaxK; i++)
+					r.logits[i] = cap * std::tanh(r.logits[i] / cap);
+			}
+		}
+		return 0;
+	}
+
 	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
 	{
 		if (!has_head_ || !out_hidden || n_tokens == 0u)
@@ -2454,6 +2670,16 @@ public:
 
 		MetalLoraAdapter loaded;
 		loaded.targets.reserve(adapter.tensors.size());
+		struct LoraGuard {
+			MetalBackend     *self;
+			MetalLoraAdapter &ad;
+			bool              active = true;
+			~LoraGuard()
+			{
+				if (active)
+					self->free_lora_adapter(ad);
+			}
+		} lora_guard{this, loaded};
 		@autoreleasepool {
 			for (const LoraTensor &t : adapter.tensors) {
 				if (experts_only_)
@@ -2558,6 +2784,7 @@ public:
 						mt.rank = t.rank;
 						mt.base_scale = t.base_scale;
 						mt.a_buf = [shared_a retain];
+						residency_.track(mt.a_buf);
 						mt.b_buf = upload_raw_buf(
 							t.b_f16.data() +
 								static_cast<size_t>(sl.row_off) *
@@ -2565,7 +2792,8 @@ public:
 							static_cast<size_t>(sl.out_dim) * t.rank *
 								sizeof(uint16_t));
 						if (mt.b_buf == nil) {
-							release_buf(shared_a);
+							free_buf(mt.a_buf);
+							free_buf(shared_a);
 							if (err)
 								*err = "failed to allocate Metal "
 								       "buffer for LoRA adapter";
@@ -2573,7 +2801,7 @@ public:
 						}
 						loaded.targets.push_back(std::move(mt));
 					}
-					release_buf(shared_a);
+					free_buf(shared_a);
 					continue;
 				}
 
@@ -2615,6 +2843,8 @@ public:
 				mt.b_buf = upload_raw_buf(t.b_f16.data(),
 				                          t.b_f16.size() * sizeof(uint16_t));
 				if (mt.a_buf == nil || mt.b_buf == nil) {
+					free_buf(mt.a_buf);
+					free_buf(mt.b_buf);
 					if (err)
 						*err = "failed to allocate Metal buffer for LoRA "
 						       "adapter";
@@ -2624,7 +2854,13 @@ public:
 			}
 		}
 
+		auto old_it = lora_adapters_.find(adapter_id);
+		if (old_it != lora_adapters_.end()) {
+			free_lora_adapter(old_it->second);
+			lora_adapters_.erase(old_it);
+		}
 		lora_adapters_[adapter_id] = std::move(loaded);
+		lora_guard.active = false;
 		rebuild_active_lora_map();
 		if (!active_lora_by_key_.empty()) {
 			const uint32_t cap = std::max<uint32_t>(scratch_tokens_, 128u);
@@ -2632,12 +2868,17 @@ public:
 			if (rc != 0)
 				return rc;
 		}
+		residency_.commit_if_dirty();
 		return 0;
 	}
 
 	void unload_lora_adapter(uint32_t adapter_id) override
 	{
-		lora_adapters_.erase(adapter_id);
+		auto it = lora_adapters_.find(adapter_id);
+		if (it != lora_adapters_.end()) {
+			free_lora_adapter(it->second);
+			lora_adapters_.erase(it);
+		}
 		active_lora_bindings_.erase(
 			std::remove_if(active_lora_bindings_.begin(), active_lora_bindings_.end(),
 		                       [adapter_id](const ActiveLoraBinding &b) {
@@ -3281,8 +3522,7 @@ public:
 			}
 
 			[enc endEncoding];
-			[cb commit];
-			track_cb(cb);
+			commit_cb(cb);
 		}
 		return 0;
 	}
@@ -3419,8 +3659,7 @@ public:
 							     static_cast<const float *>([hidden_buf_ contents]),
 							     n_tokens, split_batched_);
 			} else {
-				[cb commit];
-				track_cb(cb);
+				commit_cb(cb);
 			}
 		}
 		split_pre_hidden_.clear();
@@ -3588,8 +3827,7 @@ public:
 					return -ENOMEM;
 				encode_glm5_head_norm(enc, last_hidden_tokens_ - n_tokens, n_tokens, x_norm_buf_);
 				[enc endEncoding];
-				[cb commit];
-				track_cb(cb);
+				commit_cb(cb);
 			}
 			/* x_norm_buf_ now holds exactly these rows, so they are the window any narrower export is served from. */
 			h_nextn_first_t_ = last_hidden_tokens_ - n_tokens;
@@ -3642,8 +3880,7 @@ public:
 				               cfg_.rms_eps);
 			}
 			[enc endEncoding];
-			[cb commit];
-			track_cb(cb);
+			commit_cb(cb);
 		}
 		return export_f32_buf_to_shared(x_norm_buf_, n_elems, shared, byte_offset, wire_f32, 0u);
 	}
@@ -4175,6 +4412,11 @@ private:
 			{"bidir_gqa_attention_f32", &MetalBackend::pso_bidir_attn_},
 			{"lora_project_a_f16", &MetalBackend::pso_lora_proj_a_},
 			{"lora_project_b_add_f16", &MetalBackend::pso_lora_proj_b_},
+			{"head_screen_4b", &MetalBackend::pso_head_screen_4b_},
+			{"head_screen_mark_topk", &MetalBackend::pso_head_screen_mark_topk_},
+			{"head_screen_refine_2b", &MetalBackend::pso_head_screen_refine_2b_},
+			{"head_screen_gather_topk", &MetalBackend::pso_head_screen_gather_topk_},
+			{"head_screen_draft_2b", &MetalBackend::pso_head_screen_draft_2b_},
 		};
 		return kTable;
 	}
@@ -4449,8 +4691,11 @@ private:
 	{
 		if (bytes == 0u)
 			bytes = 16u;
-		return [device_ newBufferWithLength:static_cast<NSUInteger>(bytes)
-					    options:MTLResourceStorageModeShared];
+		id<MTLBuffer> buf = [device_ newBufferWithLength:static_cast<NSUInteger>(bytes)
+							options:MTLResourceStorageModeShared];
+		if (buf != nil)
+			residency_.track(buf);
+		return buf;
 	}
 
 	id<MTLBuffer> alloc_zero_buf(size_t bytes)
@@ -4461,7 +4706,8 @@ private:
 		return b;
 	}
 
-	id<MTLBuffer> upload_raw_buf(const void *data, size_t bytes)
+	/* Single-command-buffer staging upload; retained by command encoders rather than MTLResidencySet. */
+	id<MTLBuffer> upload_transient_buf(const void *data, size_t bytes)
 	{
 		if (!data || bytes == 0u)
 			return nil;
@@ -4470,9 +4716,17 @@ private:
 					   options:MTLResourceStorageModeShared];
 	}
 
+	id<MTLBuffer> upload_raw_buf(const void *data, size_t bytes)
+	{
+		id<MTLBuffer> buf = upload_transient_buf(data, bytes);
+		if (buf != nil)
+			residency_.track(buf);
+		return buf;
+	}
+
 	int upload_matrix_weight(const TensorView &tv, MetalWeight &out)
 	{
-		out.release();
+		free_weight(out);
 		if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
 		    tv.dims[1] > std::numeric_limits<uint32_t>::max())
@@ -4507,12 +4761,12 @@ private:
 			    weight_plane_byte_span(pl, tv.dims[1], false, total_bytes) != 0 ||
 			    total_bytes == 0u ||
 			    total_bytes > std::numeric_limits<size_t>::max()) {
-				out.release();
+				free_weight(out);
 				return -EINVAL;
 			}
 			id<MTLBuffer> buf = upload_raw_buf(pl.data, static_cast<size_t>(total_bytes));
 			if (buf == nil) {
-				out.release();
+				free_weight(out);
 				return -ENOMEM;
 			}
 			out.bufs[p]           = buf;
@@ -4526,7 +4780,7 @@ private:
 		}
 
 		if (!quant_reg_.supports_weight(out)) {
-			out.release();
+			free_weight(out);
 			return -ENOTSUP;
 		}
 		return 0;
@@ -4544,7 +4798,7 @@ private:
 		auto release_all = [&]() {
 			for (uint32_t s = 0u; s < n_slices; s++) {
 				if (outs[s])
-					outs[s]->release();
+					free_weight(*outs[s]);
 			}
 		};
 		release_all();
@@ -4606,6 +4860,7 @@ private:
 				    off == shared_off && bytes == shared_bytes) {
 					/* Share auxiliary input vector (e.g., EXL3 suh [K]) with balanced retain. */
 					buf = [shared_in retain];
+					residency_.track(buf);
 				} else {
 					buf = upload_raw_buf(pl.data + off, bytes);
 					if (buf == nil) {
@@ -4707,7 +4962,7 @@ private:
 				uint32_t exp_end,
 				MetalExpertWeight &out)
 	{
-		out.release();
+		free_expert_weight(out);
 		if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
 		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
@@ -4741,7 +4996,7 @@ private:
 				size_t dummy_off = 0u, dummy_len = 0u;
 				if (weight_plane_expert_slice_span(meta.planes[p], tv.dims[1], exp_start, 0u,
 								   derived_stride, dummy_off, dummy_len) != 0) {
-					out.release();
+					free_expert_weight(out);
 					return -EINVAL;
 				}
 				out.plane_dtypes[p]  = meta.planes[p].dtype;
@@ -4752,7 +5007,7 @@ private:
 				out.expert_stride[p] = derived_stride;
 			}
 			if (!quant_reg_.supports_expert_weight(out)) {
-				out.release();
+				free_expert_weight(out);
 				return -ENOTSUP;
 			}
 			return 0;
@@ -4789,12 +5044,12 @@ private:
 			    weight_plane_expert_slice_span(pl, tv.dims[1], exp_start, n_local,
 							   exp_stride, byte_off, slice_bytes) != 0 ||
 			    slice_bytes == 0u) {
-				out.release();
+				free_expert_weight(out);
 				return -EINVAL;
 			}
 			id<MTLBuffer> buf = upload_raw_buf(pl.data + byte_off, slice_bytes);
 			if (buf == nil) {
-				out.release();
+				free_expert_weight(out);
 				return -ENOMEM;
 			}
 			out.bufs[p]          = buf;
@@ -4808,7 +5063,7 @@ private:
 		}
 
 		if (!quant_reg_.supports_expert_weight(out)) {
-			out.release();
+			free_expert_weight(out);
 			return -ENOTSUP;
 		}
 		return 0;
@@ -4853,14 +5108,37 @@ private:
 		return 0;
 	}
 
+	void free_buf(id<MTLBuffer> &buf)
+	{
+		residency_.untrack(buf);
+		cinder::release_buf(buf);
+	}
+
+	void free_weight(MetalWeight &w)
+	{
+		residency_.untrack_weight(w);
+		w.release();
+	}
+
+	void free_expert_weight(MetalExpertWeight &w)
+	{
+		residency_.untrack_expert_weight(w);
+		w.release();
+	}
+
+	void release_buf(id<MTLBuffer> &buf)
+	{
+		free_buf(buf);
+	}
+
 	void release_weight(MetalWeight &w)
 	{
-		w.release();
+		free_weight(w);
 	}
 
 	void release_expert_weight(MetalExpertWeight &w)
 	{
-		w.release();
+		free_expert_weight(w);
 	}
 
 	void release_mhc_weights(MetalMhcWeights &m)
@@ -5114,9 +5392,10 @@ private:
 		release_buf(rope_inv_freq_local_buf_);
 		release_buf(qsa_rope_inv_freq_buf_);
 		rope_mscale_ = 1.0f;
-		release_weight(token_embd_);
-		release_weight(lm_head_);
-		release_buf(output_norm_w_);
+		free_weight(token_embd_);
+		free_weight(lm_head_);
+		clear_head_screen_weights();
+		free_buf(output_norm_w_);
 		release_buf(output_norm_b_);
 		release_buf(position_embd_buf_);
 		release_buf(token_type_embd_buf_);
@@ -5179,7 +5458,7 @@ private:
 		ple_table_shard_scratch_.clear();
 		ple_table_scale_ = 1.0f;
 		for (auto &w : gemma4_ple_model_proj_layers_)
-			w.release();
+			free_weight(w);
 		gemma4_ple_model_proj_layers_.clear();
 		release_buf(gemma4_ple_proj_norm_w_);
 		gemma4_ple_tok_view_ = TensorView{};
@@ -5334,14 +5613,15 @@ private:
 	void clear_scratch()
 	{
 		clear_token_scratch();
-		release_buf(lora_tmp_buf_);
+		clear_head_screen_scratch();
+		free_buf(lora_tmp_buf_);
 		lora_tmp_cap_bytes_ = 0u;
-		release_buf(mtp_h_buf_);
+		free_buf(mtp_h_buf_);
 		mtp_h_cap_    = 0u;
 		mtp_h_tokens_ = 0u;
-		release_buf(logits_buf_);
+		free_buf(logits_buf_);
 		logits_cap_ = 0u;
-		release_buf(steer_staging_buf_);
+		free_buf(steer_staging_buf_);
 		steer_staging_cap_ = 0u;
 	}
 
@@ -6393,8 +6673,26 @@ private:
 		}
 	}
 
+	bool has_active_lora_for_key(const LoraSlotKey &key) const
+	{
+		const auto it = active_lora_by_key_.find(key);
+		return it != active_lora_by_key_.end() && !it->second.empty();
+	}
+
+	void free_lora_adapter(MetalLoraAdapter &ad)
+	{
+		for (MetalLoraTarget &mt : ad.targets) {
+			residency_.untrack(mt.a_buf);
+			residency_.untrack(mt.b_buf);
+			mt.release();
+		}
+		ad.targets.clear();
+	}
+
 	void clear_lora_adapters()
 	{
+		for (auto &kv : lora_adapters_)
+			free_lora_adapter(kv.second);
 		lora_adapters_.clear();
 		active_lora_bindings_.clear();
 		active_lora_by_key_.clear();
@@ -7230,10 +7528,16 @@ private:
 			pending_cbs_.push_back([cb retain]);
 	}
 
-	int commit_and_wait(id<MTLCommandBuffer> cb)
+	void commit_cb(id<MTLCommandBuffer> cb)
 	{
+		residency_.commit_if_dirty();
 		[cb commit];
 		track_cb(cb);
+	}
+
+	int commit_and_wait(id<MTLCommandBuffer> cb)
+	{
+		commit_cb(cb);
 		return sync();
 	}
 
@@ -9482,8 +9786,7 @@ private:
 				encode_bidir_layer(enc, layers_[l - layer_start_], l, n_tokens);
 
 			[enc endEncoding];
-			[cb commit];
-			track_cb(cb);
+			commit_cb(cb);
 		}
 		h_nextn_tokens_ = 0u;
 		return 0;
@@ -10949,8 +11252,7 @@ private:
 			}
 
 			[blit endEncoding];
-			[cb commit];
-			track_cb(cb);
+			commit_cb(cb);
 		}
 		return 0;
 	}
@@ -11961,6 +12263,11 @@ private:
 	id<MTLComputePipelineState> pso_dsa_sparse_p1_     = nil;
 	id<MTLComputePipelineState> pso_lora_proj_a_ = nil;
 	id<MTLComputePipelineState> pso_lora_proj_b_ = nil;
+	id<MTLComputePipelineState> pso_head_screen_4b_          = nil;
+	id<MTLComputePipelineState> pso_head_screen_mark_topk_   = nil;
+	id<MTLComputePipelineState> pso_head_screen_refine_2b_   = nil;
+	id<MTLComputePipelineState> pso_head_screen_gather_topk_ = nil;
+	id<MTLComputePipelineState> pso_head_screen_draft_2b_    = nil;
 
 	/* Stage 2b.4 paged KV pool & Split-K FlashDecoding state */
 	static constexpr uint32_t kMaxSplitK     = 32u;
@@ -12209,6 +12516,187 @@ private:
 	uint32_t max_active_lora_rank_ = 0u;
 	id<MTLBuffer> lora_tmp_buf_ = nil;
 	size_t lora_tmp_cap_bytes_ = 0u;
+
+	/* MTLResidencySet tracker and exact HeadScreen state & scratch */
+	MetalResidencyTracker residency_;
+	static constexpr uint32_t kHeadScreenHotBlocks = 16u;
+	static constexpr uint32_t kHeadScreenMinVocab  = 65536u;
+	HeadScreenMode head_screen_mode_  = HeadScreenMode::Auto;
+	bool           head_screen_ready_ = false;
+	bool           hs_staged_         = false;
+	HeadScreenData staged_hs_;
+	id<MTLBuffer>  hs_codes4_buf_      = nil;
+	id<MTLBuffer>  hs_scales4_buf_     = nil;
+	id<MTLBuffer>  hs_enorm4_buf_      = nil;
+	id<MTLBuffer>  hs_codes2_buf_      = nil;
+	id<MTLBuffer>  hs_scales2_buf_     = nil;
+	id<MTLBuffer>  hs_enorm6_buf_      = nil;
+	id<MTLBuffer>  hs_bmax_buf_        = nil;
+	id<MTLBuffer>  hs_bub4_buf_        = nil;
+	id<MTLBuffer>  hs_hot_flags_buf_   = nil;
+	id<MTLBuffer>  hs_surv_flags_buf_  = nil;
+	id<MTLBuffer>  hs_hot_ids_buf_     = nil;
+	id<MTLBuffer>  hs_hot_cnt_buf_     = nil;
+	id<MTLBuffer>  hs_hot_logits_buf_  = nil;
+	id<MTLBuffer>  hs_compact_out_buf_ = nil;
+	uint32_t       hs_scratch_tokens_  = 0u;
+	uint32_t       hs_scratch_blocks_  = 0u;
+	uint32_t       hs_scratch_hot_     = 0u;
+
+	void clear_head_screen_weights()
+	{
+		head_screen_ready_ = false;
+		hs_staged_         = false;
+		staged_hs_         = {};
+		free_buf(hs_codes4_buf_);
+		free_buf(hs_scales4_buf_);
+		free_buf(hs_enorm4_buf_);
+		free_buf(hs_codes2_buf_);
+		free_buf(hs_scales2_buf_);
+		free_buf(hs_enorm6_buf_);
+	}
+
+	void clear_head_screen_scratch()
+	{
+		free_buf(hs_bmax_buf_);
+		free_buf(hs_bub4_buf_);
+		free_buf(hs_hot_flags_buf_);
+		free_buf(hs_surv_flags_buf_);
+		free_buf(hs_hot_ids_buf_);
+		free_buf(hs_hot_cnt_buf_);
+		free_buf(hs_hot_logits_buf_);
+		free_buf(hs_compact_out_buf_);
+		hs_scratch_tokens_ = 0u;
+		hs_scratch_blocks_ = 0u;
+		hs_scratch_hot_    = 0u;
+	}
+
+	int ensure_head_screen_scratch(uint32_t out_tokens, uint32_t B, uint32_t H)
+	{
+		if (hs_bmax_buf_ != nil &&
+		    out_tokens <= hs_scratch_tokens_ &&
+		    B == hs_scratch_blocks_ &&
+		    H == hs_scratch_hot_)
+			return 0;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		clear_head_screen_scratch();
+
+		const size_t mb    = static_cast<size_t>(out_tokens) * static_cast<size_t>(B);
+		const size_t mh    = static_cast<size_t>(out_tokens) * static_cast<size_t>(H);
+		hs_bmax_buf_       = alloc_shared_buf(mb * sizeof(float));
+		hs_bub4_buf_       = alloc_shared_buf(mb * sizeof(float));
+		hs_hot_flags_buf_  = alloc_shared_buf(mb * sizeof(uint8_t));
+		hs_surv_flags_buf_ = alloc_shared_buf(mb * sizeof(uint8_t));
+		hs_hot_ids_buf_    = alloc_shared_buf(mh * sizeof(uint32_t));
+		hs_hot_cnt_buf_    = alloc_shared_buf(static_cast<size_t>(out_tokens) * sizeof(uint32_t));
+		hs_hot_logits_buf_ = alloc_shared_buf(mh * 128u * sizeof(float));
+		hs_compact_out_buf_ = alloc_shared_buf(static_cast<size_t>(out_tokens) * sizeof(CompactLogitRow));
+		if (hs_bmax_buf_ == nil || hs_bub4_buf_ == nil || hs_hot_flags_buf_ == nil ||
+		    hs_surv_flags_buf_ == nil || hs_hot_ids_buf_ == nil || hs_hot_cnt_buf_ == nil ||
+		    hs_hot_logits_buf_ == nil || hs_compact_out_buf_ == nil) {
+			clear_head_screen_scratch();
+			return -ENOMEM;
+		}
+		hs_scratch_tokens_ = out_tokens;
+		hs_scratch_blocks_ = B;
+		hs_scratch_hot_    = H;
+		return 0;
+	}
+
+	/*
+	 * Build host HeadScreenData during load_model() while ModelStore is alive (no dangling
+	 * store pointer); prepare_head_screen() uploads it after weights & KV pool if working-set
+	 * headroom permits, and always drops the host staging vectors.
+	 */
+	void stage_head_screen(const ModelWeightManifest &manifest, const ModelStore &store)
+	{
+		clear_head_screen_weights();
+		if (head_screen_mode_ == HeadScreenMode::Off || experts_only_ || !has_head_ || !lm_head_.valid())
+			return;
+		if (layers_.empty() && mtp_.loaded)
+			return;
+		if (cfg_.vocab_size == 0u || (cfg_.d_model % kHeadScreenGroupSize) != 0u)
+			return;
+		if (head_screen_mode_ == HeadScreenMode::Auto && cfg_.vocab_size < kHeadScreenMinVocab)
+			return;
+		if (!quant_reg_.supports_matmul_blocks(lm_head_.format))
+			return;
+
+		const TensorView *head_tv = (manifest.tied_lm_head && manifest.token_embd)
+					    ? manifest.token_embd
+					    : manifest.lm_head;
+		if (!head_tv)
+			return;
+
+		WeightBundle head_wb{};
+		int rc = store.materialize_bundle(*head_tv, plane_scratch_, head_wb, nullptr);
+		if (rc != 0) {
+			plane_scratch_.clear();
+			return;
+		}
+
+		HeadScreenData hs;
+		rc = build_head_screen(head_wb, cfg_.vocab_size, cfg_.d_model, hs);
+		plane_scratch_.clear();
+		plane_scratch_.shrink_to_fit();
+		if (rc != 0) {
+			std::fprintf(stderr, "MetalBackend: HeadScreen build failed (rc=%d); using dense lm_head\n", rc);
+			return;
+		}
+		staged_hs_ = std::move(hs);
+		hs_staged_ = true;
+	}
+
+	void prepare_head_screen(uint64_t reserve_bytes) override
+	{
+		HeadScreenData hs = std::move(staged_hs_);
+		staged_hs_ = {};
+		const bool was_staged = hs_staged_;
+		hs_staged_ = false;
+		if (!was_staged || head_screen_ready_ || head_screen_mode_ == HeadScreenMode::Off)
+			return;
+
+		const uint64_t est_bytes = static_cast<uint64_t>(hs.total_device_bytes());
+		const uint64_t total_b   = recommended_working_set_bytes_;
+		const bool     have_info = (total_b > 0u);
+		if (!have_info && head_screen_mode_ != HeadScreenMode::On)
+			return;
+		if (have_info) {
+			const uint64_t used_b = static_cast<uint64_t>([device_ currentAllocatedSize]);
+			const uint64_t free_b = (total_b > used_b) ? (total_b - used_b) : 0u;
+			const uint64_t slack  = std::min<uint64_t>(total_b / 4u, 2048ull << 20);
+			if (reserve_bytes > free_b || est_bytes + slack > free_b - reserve_bytes) {
+				std::fprintf(stderr,
+					     "MetalBackend: skipping HeadScreen index (%llu MiB) due to working-set headroom (%llu MiB free)\n",
+					     static_cast<unsigned long long>(est_bytes >> 20),
+					     static_cast<unsigned long long>(free_b >> 20));
+				return;
+			}
+		}
+
+		@autoreleasepool {
+			auto upload_hs = [&](const auto &vec, id<MTLBuffer> &dst) -> bool {
+				const size_t nb = vec.size() * sizeof(vec[0]);
+				dst = upload_raw_buf(vec.data(), nb);
+				return dst != nil;
+			};
+			if (!upload_hs(hs.codes4, hs_codes4_buf_) ||
+			    !upload_hs(hs.scales4, hs_scales4_buf_) ||
+			    !upload_hs(hs.enorm4, hs_enorm4_buf_) ||
+			    !upload_hs(hs.codes2, hs_codes2_buf_) ||
+			    !upload_hs(hs.scales2, hs_scales2_buf_) ||
+			    !upload_hs(hs.enorm6, hs_enorm6_buf_)) {
+				clear_head_screen_weights();
+				std::fprintf(stderr, "MetalBackend: HeadScreen buffer upload failed; using dense lm_head\n");
+				return;
+			}
+			head_screen_ready_ = true;
+			residency_.commit_if_dirty();
+		}
+	}
 
 	/* Cinder Scope capture context & transient split-MoE pre-hidden state */
 	const scope::ScopePlan                *scope_plan_    = nullptr;
