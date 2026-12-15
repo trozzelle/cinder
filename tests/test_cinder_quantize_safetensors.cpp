@@ -106,6 +106,77 @@ void add_bf16_st(std::vector<SfTensor> &list, const std::string &name, std::vect
 	list.push_back(std::move(t));
 }
 
+void add_f32_st(std::vector<SfTensor> &list, const std::string &name, std::vector<uint64_t> shape,
+		const std::vector<float> &vals)
+{
+	SfTensor t;
+	t.name  = name;
+	t.dtype = "F32";
+	t.shape = std::move(shape);
+	t.bytes.resize(vals.size() * 4u);
+	std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+	list.push_back(std::move(t));
+}
+
+void add_mlx8_st(std::vector<SfTensor> &list, const std::string &stem, uint32_t R, uint32_t K,
+		 const std::vector<float> &vals)
+{
+	const uint32_t gs     = 64u;
+	const uint32_t w_cols = (K >> 5) * 8u;
+	const uint32_t s_cols = K / gs;
+
+	SfTensor w, s, b;
+	w.name  = stem + ".weight";
+	w.dtype = "U32";
+	w.shape = {R, w_cols};
+	w.bytes.resize(static_cast<size_t>(R) * w_cols * 4u);
+
+	s.name  = stem + ".scales";
+	s.dtype = "F16";
+	s.shape = {R, s_cols};
+	s.bytes.resize(static_cast<size_t>(R) * s_cols * 2u);
+
+	b.name  = stem + ".biases";
+	b.dtype = "F16";
+	b.shape = {R, s_cols};
+	b.bytes.resize(static_cast<size_t>(R) * s_cols * 2u);
+
+	for (uint32_t r = 0u; r < R; r++) {
+		quant_encode_row_mlx_affine(vals.data() + static_cast<size_t>(r) * K, K, 8u, gs,
+					    w.bytes.data() + static_cast<size_t>(r) * w_cols * 4u,
+					    s.bytes.data() + static_cast<size_t>(r) * s_cols * 2u,
+					    b.bytes.data() + static_cast<size_t>(r) * s_cols * 2u);
+	}
+	list.push_back(std::move(w));
+	list.push_back(std::move(s));
+	list.push_back(std::move(b));
+}
+
+bool read_safetensors_header(const fs::path &p, JsonValue &hdr_out, std::string &err)
+{
+	std::ifstream f(p, std::ios::binary);
+	if (!f.is_open()) {
+		err = "failed to open safetensors file: " + p.string();
+		return false;
+	}
+	uint8_t lb[8] = {};
+	f.read(reinterpret_cast<char *>(lb), 8);
+	if (!f.good()) {
+		err = "failed to read header length: " + p.string();
+		return false;
+	}
+	uint64_t hlen = 0u;
+	for (int i = 0; i < 8; i++)
+		hlen |= static_cast<uint64_t>(lb[i]) << (i * 8);
+	std::string hstr(static_cast<size_t>(hlen), '\0');
+	f.read(hstr.data(), static_cast<std::streamsize>(hlen));
+	if (!f.good()) {
+		err = "failed to read JSON header: " + p.string();
+		return false;
+	}
+	return json_parse(hstr, hdr_out, &err) == 0 && hdr_out.is_object();
+}
+
 void write_safetensors_file(const fs::path &p, const std::vector<SfTensor> &tensors)
 {
 	JsonValue hdr = JsonValue::make_object();
@@ -883,6 +954,478 @@ void test_zero_centered_norm_unaligned_and_safety()
 	std::printf("[PASS] zero_centered_norm_unaligned_and_safety\n");
 }
 
+void test_qwen35_norm_and_i64_passthrough()
+{
+	/* 1. Qwen3.5 zero-centered RMSNorm conversion across dense -> MLX, dense -> FP8,
+	 *    MLX -> FP8 (--requantize), and FP8 -> MLX (--requantize). */
+	const uint32_t V = 64u, D = 128u, FF = 128u, NH = 4u, NKV = 2u, HD = 32u;
+	std::mt19937 rng(314159u);
+	std::normal_distribution<float> dist(0.0f, 0.05f);
+	auto rvec = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = dist(rng);
+		return v;
+	};
+
+	TempDir q_src("q35_src"), q_mlx("q35_mlx"), q_fp8("q35_fp8"), q_m2f("q35_m2f"),
+		q_f2m("q35_f2m");
+
+	JsonValue cfg = JsonValue::make_object();
+	cfg["model_type"] = "qwen3_5_text";
+	cfg["vocab_size"] = static_cast<int64_t>(V);
+	cfg["num_hidden_layers"] = 1;
+	cfg["hidden_size"] = static_cast<int64_t>(D);
+	cfg["intermediate_size"] = static_cast<int64_t>(FF);
+	cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+	cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+	cfg["head_dim"] = static_cast<int64_t>(HD);
+	cfg["rms_norm_eps"] = 1e-6;
+	cfg["rope_theta"] = 10000.0;
+	cfg["tie_word_embeddings"] = false;
+	cfg["torch_dtype"] = "bfloat16";
+	JsonValue lt = JsonValue::make_array();
+	lt.push_back("full_attention");
+	cfg["layer_types"] = std::move(lt);
+	write_text(q_src.path / "config.json", json_stringify(cfg));
+
+	std::vector<float> zero_w(D);
+	for (uint32_t i = 0u; i < D; i++)
+		zero_w[i] = -0.15f + 0.004f * static_cast<float>(i);
+	std::vector<float> zero_qk(HD);
+	for (uint32_t i = 0u; i < HD; i++)
+		zero_qk[i] = 0.25f - 0.01f * static_cast<float>(i);
+
+	/* Also include an I64 auxiliary tensor (Finding 2) to verify verbatim dtype round-trip. */
+	std::vector<int64_t> pos_ids(16u);
+	for (int64_t i = 0; i < 16; i++)
+		pos_ids[static_cast<size_t>(i)] = i * 3 + 1;
+
+	std::vector<SfTensor> ts;
+	add_bf16_st(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
+	add_bf16_st(ts, "model.norm.weight", {D}, zero_w);
+	add_bf16_st(ts, "lm_head.weight", {V, D}, rvec(V * D));
+	add_bf16_st(ts, "model.layers.0.input_layernorm.weight", {D}, zero_w);
+	add_bf16_st(ts, "model.layers.0.post_attention_layernorm.weight", {D}, zero_w);
+	add_bf16_st(ts, "model.layers.0.self_attn.q_norm.weight", {HD}, zero_qk);
+	add_bf16_st(ts, "model.layers.0.self_attn.k_norm.weight", {HD}, zero_qk);
+	add_bf16_st(ts, "model.layers.0.self_attn.q_proj.weight", {2u * NH * HD, D},
+		    rvec(2u * NH * HD * D));
+	add_bf16_st(ts, "model.layers.0.self_attn.k_proj.weight", {NKV * HD, D},
+		    rvec(NKV * HD * D));
+	add_bf16_st(ts, "model.layers.0.self_attn.v_proj.weight", {NKV * HD, D},
+		    rvec(NKV * HD * D));
+	add_bf16_st(ts, "model.layers.0.self_attn.o_proj.weight", {D, NH * HD},
+		    rvec(D * NH * HD));
+	add_bf16_st(ts, "model.layers.0.mlp.gate_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16_st(ts, "model.layers.0.mlp.up_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16_st(ts, "model.layers.0.mlp.down_proj.weight", {D, FF}, rvec(D * FF));
+	{
+		SfTensor pid;
+		pid.name  = "position_ids";
+		pid.dtype = "I64";
+		pid.shape = {1u, 16u};
+		pid.bytes.resize(16u * sizeof(int64_t));
+		std::memcpy(pid.bytes.data(), pos_ids.data(), pid.bytes.size());
+		ts.push_back(std::move(pid));
+	}
+	write_safetensors_file(q_src.path / "model.safetensors", ts);
+
+	const int32_t toks[2] = {3, 17};
+	std::vector<float> base_logits;
+	std::string err;
+	CHECK(run_cpu_logits(q_src.path.string(), toks, 2u, base_logits, err), err.c_str());
+
+	auto check_norm_and_logits = [&](const fs::path &dir, bool expect_prebaked_disk,
+					 double min_cos, const char *label) {
+		std::unique_ptr<ModelStore> store;
+		CHECK(open_model_store(dir.string(), store, &err) == 0, err.c_str());
+		for (const auto &np : std::vector<std::pair<const char *, const std::vector<float> *>>{
+			     {"output_norm.weight", &zero_w},
+			     {"blk.0.attn_norm.weight", &zero_w},
+			     {"blk.0.post_attention_norm.weight", &zero_w},
+			     {"blk.0.attn_q_norm.weight", &zero_qk},
+			     {"blk.0.attn_k_norm.weight", &zero_qk},
+		     }) {
+			const TensorView *tv = store->find_tensor(np.first);
+			CHECK(tv != nullptr, label);
+			std::vector<uint8_t> sc;
+			const uint8_t *ptr = nullptr;
+			size_t nb          = 0u;
+			CHECK(store->materialize_tensor(*tv, sc, &ptr, &nb, &err) == 0, err.c_str());
+			const auto *fv = reinterpret_cast<const float *>(ptr);
+			for (size_t i = 0u; i < np.second->size(); i++) {
+				const float expected = 1.0f + (*np.second)[i];
+				CHECK(std::fabs(fv[i] - expected) < 2e-2f, label);
+			}
+		}
+
+		SafetensorsHfArchive ar;
+		CHECK(ar.open(dir.string(), &err) == 0, err.c_str());
+		const auto it = ar.raw_tensors().find("model.norm.weight");
+		CHECK(it != ar.raw_tensors().end(), label);
+		std::vector<float> raw_norm(D);
+		quant_decode_float_row(it->second.data, it->second.dtype, D, raw_norm.data());
+		const float exp_disk0 = expect_prebaked_disk ? (1.0f + zero_w[0]) : zero_w[0];
+		CHECK(std::fabs(raw_norm[0] - exp_disk0) < 2e-2f, label);
+
+		/* Verify I64 position_ids survived with verbatim "I64" dtype and exact bytes. */
+		JsonValue hdr;
+		CHECK(read_safetensors_header(dir / "model.safetensors", hdr, err), err.c_str());
+		const JsonValue *pe = hdr.find("position_ids");
+		CHECK(pe && pe->find("dtype") && pe->find("dtype")->as_string() == "I64",
+		      "position_ids verbatim dtype must remain I64");
+		const auto pit = ar.raw_tensors().find("position_ids");
+		CHECK(pit != ar.raw_tensors().end() &&
+			      pit->second.nbytes == pos_ids.size() * sizeof(int64_t) &&
+			      std::memcmp(pit->second.data, pos_ids.data(), pit->second.nbytes) == 0,
+		      "position_ids payload preserved byte-for-byte");
+
+		std::vector<float> ql;
+		CHECK(run_cpu_logits(dir.string(), toks, 2u, ql, err), err.c_str());
+		const double cos = cosine_similarity(base_logits, ql);
+		std::printf("  Qwen3.5 %s cos=%.6f\n", label, cos);
+		CHECK(cos >= min_cos, label);
+	};
+
+	/* dense -> MLX4 */
+	SafetensorsQuantOptions o_mlx;
+	o_mlx.input_path = q_src.path.string();
+	o_mlx.output_dir = q_mlx.path.string();
+	o_mlx.format     = SafetensorsQuantFormat::MlxAffine;
+	o_mlx.bits       = 4u;
+	o_mlx.group_size = 64u;
+	CHECK(quantize_safetensors(o_mlx, nullptr, &err) == 0, err.c_str());
+	check_norm_and_logits(q_mlx.path, true, 0.95, "dense->MLX4");
+
+	/* dense -> FP8 */
+	SafetensorsQuantOptions o_fp8;
+	o_fp8.input_path     = q_src.path.string();
+	o_fp8.output_dir     = q_fp8.path.string();
+	o_fp8.format         = SafetensorsQuantFormat::Fp8;
+	o_fp8.fp8_mode       = Fp8ScaleMode::Block2D;
+	o_fp8.fp8_block_size = 32u;
+	CHECK(quantize_safetensors(o_fp8, nullptr, &err) == 0, err.c_str());
+	check_norm_and_logits(q_fp8.path, false, 0.995, "dense->FP8");
+
+	/* MLX4 -> FP8 (--requantize) */
+	SafetensorsQuantOptions o_m2f = o_fp8;
+	o_m2f.input_path              = q_mlx.path.string();
+	o_m2f.output_dir              = q_m2f.path.string();
+	o_m2f.requantize              = true;
+	CHECK(quantize_safetensors(o_m2f, nullptr, &err) == 0, err.c_str());
+	check_norm_and_logits(q_m2f.path, false, 0.95, "MLX4->FP8");
+
+	/* FP8 -> MLX4 (--requantize) */
+	SafetensorsQuantOptions o_f2m = o_mlx;
+	o_f2m.input_path              = q_fp8.path.string();
+	o_f2m.output_dir              = q_f2m.path.string();
+	o_f2m.requantize              = true;
+	CHECK(quantize_safetensors(o_f2m, nullptr, &err) == 0, err.c_str());
+	check_norm_and_logits(q_f2m.path, true, 0.95, "FP8->MLX4");
+
+	std::printf("[PASS] qwen35_norm_and_i64_passthrough\n");
+}
+
+void test_vision_whisper_requantize_and_llama4_reject()
+{
+	std::mt19937 rng(202612u);
+	std::normal_distribution<float> dist(0.0f, 0.05f);
+	auto rvec = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = dist(rng);
+		return v;
+	};
+	std::string err;
+
+	/* 1. Vision linear weight under --requantize (Qwen3-VL MLX8 -> MLX4) */
+	{
+		TempDir v_src("vis_src"), v_out("vis_out");
+		write_text(v_src.path / "config.json", R"({
+			"model_type": "qwen3_vl",
+			"text_config": {
+				"model_type": "qwen3",
+				"vocab_size": 32,
+				"hidden_size": 64,
+				"intermediate_size": 64,
+				"num_hidden_layers": 1,
+				"num_attention_heads": 2,
+				"num_key_value_heads": 2,
+				"head_dim": 32,
+				"rms_norm_eps": 1e-6,
+				"rope_theta": 10000.0
+			},
+			"vision_config": {
+				"model_type": "qwen3_vl",
+				"depth": 1,
+				"hidden_size": 64,
+				"intermediate_size": 128,
+				"out_hidden_size": 64,
+				"num_heads": 2,
+				"in_channels": 3,
+				"patch_size": 4,
+				"temporal_patch_size": 2,
+				"spatial_merge_size": 2
+			},
+			"quantization": {"bits": 8, "group_size": 64}
+		})");
+
+		const std::vector<float> vis_qkv = rvec(192u * 64u);
+		std::vector<SfTensor> ts;
+		add_bf16_st(ts, "model.language_model.embed_tokens.weight", {32, 64},
+			    rvec(32u * 64u));
+		add_bf16_st(ts, "model.language_model.norm.weight", {64},
+			    std::vector<float>(64, 1.0f));
+		add_mlx8_st(ts, "model.language_model.layers.0.self_attn.q_proj", 64u, 64u,
+			    rvec(64u * 64u));
+		add_mlx8_st(ts, "model.visual.blocks.0.attn.qkv", 192u, 64u, vis_qkv);
+		write_safetensors_file(v_src.path / "model.safetensors", ts);
+
+		SafetensorsQuantOptions opts;
+		opts.input_path = v_src.path.string();
+		opts.output_dir = v_out.path.string();
+		opts.format     = SafetensorsQuantFormat::MlxAffine;
+		opts.bits       = 4u;
+		opts.group_size = 64u;
+		opts.requantize = true;
+		SafetensorsQuantStats st{};
+		CHECK(quantize_safetensors(opts, &st, &err) == 0, err.c_str());
+		CHECK(st.quantized_tensors == 1u, "only text projection quantized");
+
+		std::unique_ptr<ModelStore> store;
+		CHECK(open_model_store(v_out.path.string(), store, &err) == 0, err.c_str());
+		const TensorView *vtv = store->find_tensor("vision.blk.0.attn_qkv.weight");
+		CHECK(vtv != nullptr && vtv->type == GgmlType::BF16,
+		      "vision linear weight dequantized to BF16");
+		std::vector<uint8_t> sc;
+		const uint8_t *ptr = nullptr;
+		size_t nb          = 0u;
+		CHECK(store->materialize_tensor(*vtv, sc, &ptr, &nb, &err) == 0, err.c_str());
+		std::vector<float> got(192u * 64u);
+		quant_decode_float_row(ptr, PlaneDtype::BF16, 192u * 64u, got.data());
+		const double cos = cosine_similarity(vis_qkv, got);
+		CHECK(cos >= 0.999, "vision dequantized weight parity");
+	}
+
+	/* 2. Whisper linear weight under --requantize */
+	{
+		TempDir w_src("whisp_src"), w_out("whisp_out");
+		write_text(w_src.path / "config.json", R"({
+			"architectures": ["WhisperForConditionalGeneration"],
+			"n_mels": 80,
+			"n_audio_state": 64,
+			"n_audio_head": 2,
+			"n_audio_layer": 1,
+			"n_text_state": 64,
+			"n_text_head": 2,
+			"n_text_layer": 1,
+			"n_vocab": 128,
+			"n_audio_ctx": 1500,
+			"n_text_ctx": 64,
+			"quantization": {"bits": 8, "group_size": 64}
+		})");
+
+		const std::vector<float> w_q = rvec(64u * 64u);
+		std::vector<SfTensor> ts;
+		add_mlx8_st(ts, "model.encoder.layers.0.self_attn.q_proj", 64u, 64u, w_q);
+		write_safetensors_file(w_src.path / "model.safetensors", ts);
+
+		SafetensorsQuantOptions opts;
+		opts.input_path = w_src.path.string();
+		opts.output_dir = w_out.path.string();
+		opts.format     = SafetensorsQuantFormat::MlxAffine;
+		opts.bits       = 4u;
+		opts.group_size = 64u;
+		opts.requantize = true;
+		CHECK(quantize_safetensors(opts, nullptr, &err) == 0, err.c_str());
+
+		std::unique_ptr<ModelStore> store;
+		CHECK(open_model_store(w_out.path.string(), store, &err) == 0, err.c_str());
+		const TensorView *wtv =
+			store->find_tensor("whisper.encoder.layers.0.self_attn.q_proj.weight");
+		CHECK(wtv != nullptr && wtv->type == GgmlType::BF16,
+		      "whisper linear weight dequantized to BF16");
+		std::vector<uint8_t> sc;
+		const uint8_t *ptr = nullptr;
+		size_t nb          = 0u;
+		CHECK(store->materialize_tensor(*wtv, sc, &ptr, &nb, &err) == 0, err.c_str());
+		std::vector<float> got(64u * 64u);
+		quant_decode_float_row(ptr, PlaneDtype::BF16, 64u * 64u, got.data());
+		CHECK(cosine_similarity(w_q, got) >= 0.999, "whisper dequantized weight parity");
+	}
+
+	/* 3. Reject Llama 4 HF BF16 transposed [E, in, out] 3D expert tensors before touching out_dir */
+	{
+		TempDir l4_src("l4_src"), l4_parent("l4_parent");
+		const fs::path l4_out = l4_parent.path / "never_created";
+		write_text(l4_src.path / "config.json", R"({
+			"model_type": "llama4_text",
+			"vocab_size": 64,
+			"hidden_size": 64,
+			"intermediate_size": 128,
+			"intermediate_size_mlp": 128,
+			"num_hidden_layers": 1,
+			"num_attention_heads": 2,
+			"num_key_value_heads": 2,
+			"head_dim": 32,
+			"num_local_experts": 2,
+			"num_experts_per_tok": 1,
+			"torch_dtype": "bfloat16"
+		})");
+		std::vector<SfTensor> ts;
+		add_bf16_st(ts, "model.embed_tokens.weight", {64, 64}, rvec(64u * 64u));
+		add_bf16_st(ts, "model.layers.0.feed_forward.experts.gate_up_proj", {2, 64, 256},
+			    rvec(2u * 64u * 256u));
+		write_safetensors_file(l4_src.path / "model.safetensors", ts);
+
+		SafetensorsQuantOptions opts;
+		opts.input_path = l4_src.path.string();
+		opts.output_dir = l4_out.string();
+		opts.format     = SafetensorsQuantFormat::MlxAffine;
+		opts.bits       = 4u;
+		opts.group_size = 64u;
+		CHECK(quantize_safetensors(opts, nullptr, &err) == -ENOTSUP,
+		      "Llama 4 transposed [E, in, out] experts must fail with -ENOTSUP");
+		CHECK(!fs::exists(l4_out),
+		      "Llama 4 rejection must not create or touch output_dir");
+	}
+
+	std::printf("[PASS] vision_whisper_requantize_and_llama4_reject\n");
+}
+
+void test_assets_overwrite_and_sentence_transformers()
+{
+	std::mt19937 rng(778899u);
+	std::normal_distribution<float> dist(0.0f, 0.05f);
+	auto rvec = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = dist(rng);
+		return v;
+	};
+	std::string err;
+
+	/* 1. SentenceTransformers sidecars (modules.json + 1_Pooling + 2_Dense) + st_dense exclusion */
+	TempDir st_src("st_src"), st_out("st_out"), st_src2("st_src2");
+	build_dense_llama_bf16(st_src.path, 64u, 128u, 128u, 4u, 2u, 32u, 1u, 5511u);
+	/* Switch config.json to qwen3 embedding-friendly config while keeping existing tensors. */
+	{
+		JsonValue cfg;
+		CHECK(json_parse(read_text(st_src.path / "config.json"), cfg, &err) == 0,
+		      err.c_str());
+		cfg["model_type"] = "qwen3";
+		write_text(st_src.path / "config.json", json_stringify(cfg));
+	}
+	write_text(st_src.path / "tokenizer.model", "dummy_tok_model");
+	write_text(st_src.path / "chat_template.jinja", "old_template");
+	write_text(st_src.path / "config_sentence_transformers.json",
+		   R"({"prompts":{"query":"Query: "}})");
+	write_text(st_src.path / "modules.json", R"([
+		{"idx":0,"name":"0","path":"","type":"sentence_transformers.models.Transformer"},
+		{"idx":1,"name":"1","path":"1_Pooling","type":"sentence_transformers.models.Pooling"},
+		{"idx":2,"name":"2","path":"2_Dense","type":"sentence_transformers.models.Dense"},
+		{"idx":3,"name":"3","path":"","type":"sentence_transformers.models.Normalize"}
+	])");
+	fs::create_directories(st_src.path / "1_Pooling");
+	write_text(st_src.path / "1_Pooling/config.json",
+		   R"({"pooling_mode_mean_tokens":true,"pooling_mode_cls_token":false})");
+	fs::create_directories(st_src.path / "2_Dense");
+	write_text(st_src.path / "2_Dense/config.json",
+		   R"({"in_features":128,"out_features":64,"bias":true,"activation_function":"torch.nn.modules.activation.Tanh"})");
+	{
+		std::vector<SfTensor> dts;
+		add_f32_st(dts, "linear.weight", {64, 128}, rvec(64u * 128u));
+		add_f32_st(dts, "linear.bias", {64}, rvec(64u));
+		write_safetensors_file(st_src.path / "2_Dense/model.safetensors", dts);
+	}
+
+	SafetensorsQuantOptions opts;
+	opts.input_path = st_src.path.string();
+	opts.output_dir = st_out.path.string();
+	opts.format     = SafetensorsQuantFormat::MlxAffine;
+	opts.bits       = 4u;
+	opts.group_size = 64u;
+	CHECK(quantize_safetensors(opts, nullptr, &err) == 0, err.c_str());
+
+	CHECK(fs::exists(st_out.path / "modules.json"), "modules.json copied");
+	CHECK(fs::exists(st_out.path / "config_sentence_transformers.json"),
+	      "config_sentence_transformers.json copied");
+	CHECK(fs::exists(st_out.path / "1_Pooling/config.json"), "1_Pooling copied");
+	CHECK(fs::exists(st_out.path / "2_Dense/config.json"), "2_Dense config copied");
+	CHECK(fs::exists(st_out.path / "2_Dense/model.safetensors"), "2_Dense weights copied");
+
+	/* Root model.safetensors must NOT contain synthetic "st_dense." tensors. */
+	{
+		JsonValue root_hdr;
+		CHECK(read_safetensors_header(st_out.path / "model.safetensors", root_hdr, err),
+		      err.c_str());
+		for (const auto &kv : root_hdr.as_object()) {
+			CHECK(kv.first.compare(0u, 9u, "st_dense.") != 0,
+			      "root model.safetensors must exclude synthetic st_dense. entries");
+		}
+	}
+
+	/* Reload via open_model_store() and verify SentenceTransformers metadata + st_dense weights. */
+	{
+		std::unique_ptr<ModelStore> store;
+		CHECK(open_model_store(st_out.path.string(), store, &err) == 0, err.c_str());
+		ModelConfig mc{};
+		CHECK(store->parse_model_config(mc, &err) == 0, err.c_str());
+		CHECK(mc.encoder.default_pool == EmbedPoolMode::Mean, "1_Pooling mean mode loaded");
+		CHECK(mc.encoder.normalize_embeddings, "Normalize module active");
+		CHECK(mc.encoder.st_dense_layers.size() == 1u &&
+			      mc.encoder.st_dense_layers[0].in_features == 128u &&
+			      mc.encoder.st_dense_layers[0].out_features == 64u,
+		      "2_Dense layer config loaded");
+		CHECK(store->find_tensor("st_dense.0.weight") != nullptr &&
+			      store->find_tensor("st_dense.0.bias") != nullptr,
+		      "st_dense.0 weights loaded");
+	}
+
+	/* 2. Overwrite with read-only (0444) asset + stale asset/subdir cleanup */
+	std::error_code perm_ec;
+	fs::permissions(st_out.path / "chat_template.jinja",
+			fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
+			fs::perm_options::replace, perm_ec);
+	CHECK(!perm_ec, "chmod 0444 chat_template.jinja");
+
+	build_dense_llama_bf16(st_src2.path, 64u, 128u, 128u, 4u, 2u, 32u, 1u, 6622u);
+	write_text(st_src2.path / "chat_template.jinja", "new_template");
+	/* Note: st_src2 intentionally omits tokenizer.model, modules.json, 1_Pooling, 2_Dense. */
+
+	opts.input_path = st_src2.path.string();
+	opts.overwrite  = true;
+	CHECK(quantize_safetensors(opts, nullptr, &err) == 0, err.c_str());
+	CHECK(read_text(st_out.path / "chat_template.jinja") == "new_template",
+	      "0444 destination asset unlinked and replaced on --overwrite");
+	CHECK(!fs::exists(st_out.path / "tokenizer.model"),
+	      "stale tokenizer.model purged on --overwrite");
+	CHECK(!fs::exists(st_out.path / "modules.json"),
+	      "stale modules.json purged on --overwrite");
+	CHECK(!fs::exists(st_out.path / "1_Pooling") && !fs::exists(st_out.path / "2_Dense"),
+	      "stale SentenceTransformers subdirs purged on --overwrite");
+
+	/* 3. Unsafe relative path in modules.json rejected with -EINVAL */
+	{
+		TempDir bad_st("bad_st"), bad_parent("bad_st_out");
+		const fs::path bad_out = bad_parent.path / "never_created";
+		build_dense_llama_bf16(bad_st.path, 64u, 128u, 128u, 4u, 2u, 32u, 1u, 7733u);
+		write_text(bad_st.path / "modules.json", R"([
+			{"idx":0,"name":"1","path":"../escape","type":"sentence_transformers.models.Pooling"}
+		])");
+		opts.input_path = bad_st.path.string();
+		opts.output_dir = bad_out.string();
+		opts.overwrite  = false;
+		CHECK(quantize_safetensors(opts, nullptr, &err) == -EINVAL,
+		      "unsafe '..' path in modules.json must fail with -EINVAL");
+		CHECK(!fs::exists(bad_out),
+		      "unsafe modules.json path must fail before touching output_dir");
+	}
+
+	std::printf("[PASS] assets_overwrite_and_sentence_transformers\n");
+}
+
 } /* namespace */
 
 int main()
@@ -891,6 +1434,9 @@ int main()
 	test_multi_shard_companion_cohesion();
 	test_moe_3d_and_requantize();
 	test_zero_centered_norm_unaligned_and_safety();
+	test_qwen35_norm_and_i64_passthrough();
+	test_vision_whisper_requantize_and_llama4_reject();
+	test_assets_overwrite_and_sentence_transformers();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_cinder_quantize_safetensors: %d FAILURES\n", g_fails);

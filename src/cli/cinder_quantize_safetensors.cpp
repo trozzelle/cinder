@@ -96,6 +96,236 @@ size_t plane_dtype_elem_bytes(PlaneDtype dt)
 	return 0u;
 }
 
+PlaneDtype ggml_to_float_plane_dtype(GgmlType gt)
+{
+	switch (gt) {
+	case GgmlType::F32:  return PlaneDtype::F32;
+	case GgmlType::F16:  return PlaneDtype::F16;
+	case GgmlType::BF16: return PlaneDtype::BF16;
+	default:             return PlaneDtype::Unknown;
+	}
+}
+
+static constexpr const char *kCopyAssets[] = {
+	"tokenizer.json",
+	"tokenizer_config.json",
+	"special_tokens_map.json",
+	"generation_config.json",
+	"vocab.json",
+	"merges.txt",
+	"tokenizer.model",
+	"tokenizer.tiktoken",
+	"tiktoken.model",
+	"chat_template.jinja",
+	"added_tokens.json",
+	"preprocessor_config.json",
+	"processor_config.json",
+	"image_processor_config.json",
+	"video_preprocessor_config.json",
+	"feature_extractor_config.json",
+	"audio_processor_config.json",
+	"modules.json",
+	"config_sentence_transformers.json",
+};
+
+bool is_copy_asset_filename(const std::string &fname)
+{
+	for (const char *asset : kCopyAssets) {
+		if (fname == asset)
+			return true;
+	}
+	return false;
+}
+
+bool is_safe_relative_subdir(const std::string &raw)
+{
+	if (raw.empty() || raw[0] == '/' || raw[0] == '\\')
+		return false;
+	if (raw.find('\0') != std::string::npos || raw.find('\\') != std::string::npos)
+		return false;
+	std::string p = raw;
+	if (p.size() > 1u && p.back() == '/')
+		p.pop_back();
+	size_t start = 0u;
+	size_t count = 0u;
+	while (start < p.size()) {
+		const size_t slash = p.find('/', start);
+		const std::string seg = (slash == std::string::npos)
+						? p.substr(start)
+						: p.substr(start, slash - start);
+		if (seg.empty() || seg == "." || seg == "..")
+			return false;
+		count++;
+		if (slash == std::string::npos)
+			break;
+		start = slash + 1u;
+	}
+	return count > 0u;
+}
+
+int collect_sentence_transformer_subdirs(const fs::path &dir,
+					 std::vector<std::string> &out_subdirs,
+					 bool validate_paths,
+					 std::string *err)
+{
+	out_subdirs.clear();
+	std::error_code ec;
+	const fs::path mods_path = dir / "modules.json";
+	if (!fs::exists(mods_path, ec) || ec || !fs::is_regular_file(mods_path, ec) || ec)
+		return 0;
+
+	std::ifstream ifs(mods_path, std::ios::binary);
+	if (!ifs.is_open()) {
+		if (validate_paths) {
+			set_err(err, "failed to read modules.json: " + mods_path.string());
+			return -EIO;
+		}
+		return 0;
+	}
+	const std::string raw((std::istreambuf_iterator<char>(ifs)),
+			      std::istreambuf_iterator<char>());
+	JsonValue mods;
+	if (json_parse(raw, mods, nullptr) != 0 || !mods.is_array()) {
+		if (validate_paths) {
+			set_err(err, "invalid modules.json in " + dir.string());
+			return -EINVAL;
+		}
+		return 0;
+	}
+
+	std::set<std::string> seen;
+	for (const JsonValue &entry : mods.as_array()) {
+		if (!entry.is_object())
+			continue;
+		const JsonValue *tv = entry.find("type");
+		const JsonValue *pv = entry.find("path");
+		if (!tv || !tv->is_string() || !pv || !pv->is_string())
+			continue;
+		const std::string &mtype = tv->as_string();
+		const std::string &mpath = pv->as_string();
+		if (mpath.empty())
+			continue;
+		if (mtype.find("Pooling") == std::string::npos &&
+		    mtype.find("Dense") == std::string::npos)
+			continue;
+		if (!is_safe_relative_subdir(mpath)) {
+			if (validate_paths) {
+				set_err(err, "unsafe relative module path in modules.json: " +
+						     mpath);
+				return -EINVAL;
+			}
+			continue;
+		}
+		if (seen.insert(mpath).second)
+			out_subdirs.push_back(mpath);
+	}
+	return 0;
+}
+
+int read_source_shard_dtypes(const fs::path &in_path,
+			     const fs::path &dir_path,
+			     std::unordered_map<std::string, std::string> &out_dtypes,
+			     std::string *err)
+{
+	out_dtypes.clear();
+	std::vector<fs::path> shard_paths;
+	std::error_code ec;
+	if (!fs::is_directory(in_path, ec)) {
+		if (ec) {
+			set_err(err, "failed to stat input path '" + in_path.string() +
+					     "': " + ec.message());
+			return -EIO;
+		}
+		shard_paths.push_back(in_path);
+	} else {
+		const fs::path idx_path = dir_path / "model.safetensors.index.json";
+		if (fs::exists(idx_path, ec) && !ec && fs::is_regular_file(idx_path, ec) && !ec) {
+			std::ifstream ifs(idx_path, std::ios::binary);
+			if (!ifs.is_open()) {
+				set_err(err, "failed to open index: " + idx_path.string());
+				return -EIO;
+			}
+			const std::string idx_raw((std::istreambuf_iterator<char>(ifs)),
+						  std::istreambuf_iterator<char>());
+			JsonValue idx;
+			if (json_parse(idx_raw, idx, err) != 0 || !idx.is_object())
+				return -EINVAL;
+			const JsonValue *wm = idx.find("weight_map");
+			if (!wm || !wm->is_object()) {
+				set_err(err, "model.safetensors.index.json missing weight_map");
+				return -EINVAL;
+			}
+			std::set<std::string> unique_files;
+			for (const auto &kv : wm->as_object()) {
+				if (kv.second.is_string() && !kv.second.as_string().empty())
+					unique_files.insert(kv.second.as_string());
+			}
+			for (const std::string &fname : unique_files)
+				shard_paths.push_back(dir_path / fname);
+		} else {
+			const fs::path single = dir_path / "model.safetensors";
+			if (fs::exists(single, ec) && !ec && fs::is_regular_file(single, ec) && !ec) {
+				shard_paths.push_back(single);
+			} else {
+				for (const auto &ent : fs::directory_iterator(dir_path, ec)) {
+					if (ec) {
+						set_err(err, "failed to list shards in '" +
+								     dir_path.string() +
+								     "': " + ec.message());
+						return -EIO;
+					}
+					if (!ent.is_regular_file(ec) || ec)
+						continue;
+					if (str_ends_with(ent.path().filename().string(),
+							  ".safetensors"))
+						shard_paths.push_back(ent.path());
+				}
+				std::sort(shard_paths.begin(), shard_paths.end());
+			}
+		}
+	}
+
+	constexpr uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
+	for (const fs::path &sp : shard_paths) {
+		std::ifstream ifs(sp, std::ios::binary);
+		if (!ifs.is_open()) {
+			set_err(err, "failed to open source shard header: " + sp.string());
+			return -EIO;
+		}
+		uint8_t len_bytes[8] = {};
+		ifs.read(reinterpret_cast<char *>(len_bytes), 8);
+		if (!ifs.good()) {
+			set_err(err, "failed to read safetensors header length: " + sp.string());
+			return -EINVAL;
+		}
+		uint64_t hdr_len = 0u;
+		for (int b = 0; b < 8; b++)
+			hdr_len |= static_cast<uint64_t>(len_bytes[b]) << (b * 8);
+		if (hdr_len == 0u || hdr_len > kMaxHeaderBytes) {
+			set_err(err, "invalid safetensors header length in " + sp.string());
+			return -EINVAL;
+		}
+		std::string hdr_str(static_cast<size_t>(hdr_len), '\0');
+		ifs.read(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
+		if (!ifs.good()) {
+			set_err(err, "failed to read safetensors JSON header: " + sp.string());
+			return -EINVAL;
+		}
+		JsonValue hdr;
+		if (json_parse(hdr_str, hdr, err) != 0 || !hdr.is_object())
+			return -EINVAL;
+		for (const auto &kv : hdr.as_object()) {
+			if (kv.first == "__metadata__" || !kv.second.is_object())
+				continue;
+			if (const JsonValue *dtv = kv.second.find("dtype");
+			    dtv && dtv->is_string()) {
+				out_dtypes[kv.first] = dtv->as_string();
+			}
+		}
+	}
+	return 0;
+}
+
 bool split_quant_companion_suffix(
 	const std::string &raw_name,
 	const std::unordered_map<std::string, SafetensorsRawTensor> &raw_tensors,
@@ -250,17 +480,19 @@ uint64_t ceil_div_u64(uint64_t n, uint64_t d)
 struct OutputEntry {
 	std::string           name;
 	PlaneDtype            dtype = PlaneDtype::Unknown;
+	std::string           dtype_str;
 	std::vector<uint64_t> shape;
 	uint64_t              nbytes = 0u;
 };
 
 enum class GroupMode : uint8_t {
-	PassthroughRaw  = 0,
-	DequantToFloat  = 1,
-	QuantMlxAffine  = 2,
-	QuantMlxMxfp4   = 3,
-	QuantFp8Block2D = 4,
-	QuantFp8Row     = 5,
+	PassthroughRaw            = 0,
+	DequantToFloat            = 1,
+	QuantMlxAffine            = 2,
+	QuantMlxMxfp4             = 3,
+	QuantFp8Block2D           = 4,
+	QuantFp8Row               = 5,
+	TransformZeroCenteredNorm = 6,
 };
 
 struct TensorGroup {
@@ -357,6 +589,38 @@ PlaneDtype resolve_fallback_float_dtype(const JsonValue &cfg_json)
 	return PlaneDtype::BF16;
 }
 
+int slice_3d_experts(const TensorView &deq_tv,
+		     const WeightBundle &wb,
+		     const QuantCpuOps *qops,
+		     uint32_t e_begin,
+		     uint32_t e_end,
+		     const std::string &tensor_name,
+		     std::vector<WeightBundle> &expert_wbs_out,
+		     std::string *err)
+{
+	if (!qops->slice_expert) {
+		set_err(err, "no CPU 3D expert slicer for tensor: " + tensor_name);
+		return -ENOTSUP;
+	}
+	TensorView tv_mat = deq_tv;
+	tv_mat.bundle     = wb;
+	tv_mat.data       = wb.planes[0].data;
+	tv_mat.nbytes     = wb.planes[0].nbytes;
+	const uint32_t n_rows = static_cast<uint32_t>(deq_tv.dims[1]);
+	expert_wbs_out.clear();
+	expert_wbs_out.reserve(e_end - e_begin);
+	for (uint32_t e = e_begin; e < e_end; e++) {
+		TensorView exp_tv{};
+		const int rc = qops->slice_expert(tv_mat, e, 0u, n_rows, exp_tv);
+		if (rc != 0) {
+			set_err(err, "failed to slice quantized 3D expert tensor: " + tensor_name);
+			return rc;
+		}
+		expert_wbs_out.push_back(weight_bundle_from_tensor_view(exp_tv));
+	}
+	return 0;
+}
+
 int extract_dequantized_expert_slices(
 	const ModelStore &base_store,
 	const TensorGroup &g,
@@ -366,7 +630,7 @@ int extract_dequantized_expert_slices(
 	std::vector<WeightBundle> &expert_wbs_out,
 	std::string *err)
 {
-	int rc = base_store.materialize_bundle(*g.deq_tv, local_psc, wb_out, err);
+	const int rc = base_store.materialize_bundle(*g.deq_tv, local_psc, wb_out, err);
 	if (rc != 0)
 		return rc;
 	qops_out = find_quant_cpu_ops(wb_out.format);
@@ -376,32 +640,73 @@ int extract_dequantized_expert_slices(
 	}
 	expert_wbs_out.clear();
 	if (g.deq_tv->ndims == 3u) {
-		if (!qops_out->slice_expert) {
-			set_err(err, "no CPU 3D expert slicer for tensor: " + g.entries[0].name);
-			return -ENOTSUP;
-		}
-		TensorView tv_mat = *g.deq_tv;
-		tv_mat.bundle     = wb_out;
-		tv_mat.data       = wb_out.planes[0].data;
-		tv_mat.nbytes     = wb_out.planes[0].nbytes;
 		const uint32_t e_begin =
 			(g.deq_expert_idx >= 0) ? static_cast<uint32_t>(g.deq_expert_idx) : 0u;
 		const uint32_t e_end =
 			(g.deq_expert_idx >= 0) ? (e_begin + 1u) : g.E;
-		expert_wbs_out.reserve(e_end - e_begin);
-		for (uint32_t e = e_begin; e < e_end; e++) {
-			TensorView exp_tv{};
-			rc = qops_out->slice_expert(tv_mat, e, 0u, g.R, exp_tv);
-			if (rc != 0) {
-				set_err(err, "failed to slice quantized 3D expert tensor: " +
-						     g.entries[0].name);
-				return rc;
-			}
-			expert_wbs_out.push_back(weight_bundle_from_tensor_view(exp_tv));
-		}
+		return slice_3d_experts(*g.deq_tv, wb_out, qops_out, e_begin, e_end,
+					g.entries[0].name, expert_wbs_out, err);
 	}
 	return 0;
 }
+
+struct StackedExpertCacheEntry {
+	const TensorView                 *tv = nullptr;
+	std::vector<std::vector<uint8_t>> psc;
+	WeightBundle                      wb{};
+	const QuantCpuOps                *qops = nullptr;
+	std::vector<WeightBundle>         expert_wbs;
+};
+
+class StackedExpertCache {
+public:
+	static constexpr size_t kMaxEntries = 4u;
+
+	int get_or_load(const ModelStore &base_store,
+			const TensorView &deq_tv,
+			const std::string &tensor_name,
+			const StackedExpertCacheEntry *&out_entry,
+			std::string *err)
+	{
+		for (size_t i = 0u; i < entries_.size(); i++) {
+			if (entries_[i]->tv == &deq_tv) {
+				if (i > 0u) {
+					auto hit = std::move(entries_[i]);
+					entries_.erase(entries_.begin() +
+						       static_cast<std::ptrdiff_t>(i));
+					entries_.insert(entries_.begin(), std::move(hit));
+				}
+				out_entry = entries_.front().get();
+				return 0;
+			}
+		}
+
+		auto fresh = std::make_unique<StackedExpertCacheEntry>();
+		fresh->tv  = &deq_tv;
+		int rc     = base_store.materialize_bundle(deq_tv, fresh->psc, fresh->wb, err);
+		if (rc != 0)
+			return rc;
+		fresh->qops = find_quant_cpu_ops(fresh->wb.format);
+		if (!fresh->qops || !fresh->qops->dequant_row) {
+			set_err(err, "no CPU dequantizer for tensor: " + tensor_name);
+			return -ENOTSUP;
+		}
+		const uint32_t n_experts = static_cast<uint32_t>(deq_tv.dims[2]);
+		rc = slice_3d_experts(deq_tv, fresh->wb, fresh->qops, 0u, n_experts, tensor_name,
+				      fresh->expert_wbs, err);
+		if (rc != 0)
+			return rc;
+
+		if (entries_.size() >= kMaxEntries)
+			entries_.pop_back();
+		entries_.insert(entries_.begin(), std::move(fresh));
+		out_entry = entries_.front().get();
+		return 0;
+	}
+
+private:
+	std::vector<std::unique_ptr<StackedExpertCacheEntry>> entries_;
+};
 
 bool write_all(std::ofstream &ofs, const void *data, size_t nbytes)
 {
@@ -466,14 +771,33 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 	std::vector<const SafetensorsRawTensor *> sorted_raw;
 	sorted_raw.reserve(archive.raw_tensors().size());
 	uint64_t input_weight_bytes = 0u;
+	bool has_unknown_dtype      = false;
 	for (const auto &kv : archive.raw_tensors()) {
+		if (str_starts_with(kv.first, "st_dense."))
+			continue;
 		sorted_raw.push_back(&kv.second);
 		input_weight_bytes += static_cast<uint64_t>(kv.second.nbytes);
+		if (kv.second.dtype == PlaneDtype::Unknown)
+			has_unknown_dtype = true;
 	}
 	std::sort(sorted_raw.begin(), sorted_raw.end(),
 		  [](const SafetensorsRawTensor *a, const SafetensorsRawTensor *b) {
 			  return a->raw_name < b->raw_name;
 		  });
+
+	std::unordered_map<std::string, std::string> raw_dtype_strings;
+	if (has_unknown_dtype) {
+		rc = read_source_shard_dtypes(in_path_fs, fs::path(archive.dir_path()),
+					      raw_dtype_strings, err);
+		if (rc != 0)
+			return rc;
+	}
+
+	std::vector<std::string> st_subdirs;
+	rc = collect_sentence_transformer_subdirs(fs::path(archive.dir_path()), st_subdirs, true,
+						  err);
+	if (rc != 0)
+		return rc;
 
 	std::set<std::string> quantized_stems;
 	std::set<std::string> skip_companions;
@@ -550,7 +874,16 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 		const bool vis_or_audio = is_vision_or_audio_raw_key(rt->raw_name, cfg.arch);
 		std::string canon;
 		int32_t expert_idx = -1;
-		if (!vis_or_audio) {
+		if (vis_or_audio) {
+			if (is_quant_parent) {
+				const std::string map_name =
+					has_split ? (stem + ".weight") : rt->raw_name;
+				if (cfg.arch == ArchKind::Whisper)
+					(void)hf_map_whisper_tensor_name(map_name, canon);
+				else
+					(void)hf_map_vision_tensor_name(map_name, canon);
+			}
+		} else {
 			const std::string map_name =
 				(has_split && is_quant_parent) ? (stem + ".weight") : rt->raw_name;
 			const std::string stripped = hf_strip_prefix(map_name);
@@ -593,6 +926,26 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 			logical_shape = rt->shape;
 		}
 
+		if (!is_quant_parent && cfg.arch == ArchKind::Llama4 && cfg.n_experts > 0u &&
+		    logical_shape.size() == 3u && logical_shape[0] == cfg.n_experts) {
+			const uint64_t r1 = logical_shape[1];
+			const uint64_t r2 = logical_shape[2];
+			if ((str_ends_with(canon, ".ffn_gate_up_exps.weight") &&
+			     cfg.d_model != 2u * static_cast<uint64_t>(cfg.d_ff_expert) &&
+			     r1 == cfg.d_model &&
+			     r2 == 2u * static_cast<uint64_t>(cfg.d_ff_expert)) ||
+			    (str_ends_with(canon, ".ffn_down_exps.weight") &&
+			     cfg.d_ff_expert != cfg.d_model && r1 == cfg.d_ff_expert &&
+			     r2 == cfg.d_model)) {
+				set_err(err, "Llama 4 transposed [E, in, out] HF BF16 expert "
+					     "layout on '" +
+						     rt->raw_name +
+						     "' is not supported; use GGUF or "
+						     "MLX/standard [E, out, in] checkpoints");
+				return -ENOTSUP;
+			}
+		}
+
 		const uint32_t ndims = static_cast<uint32_t>(logical_shape.size());
 		const uint64_t E     = (ndims == 3u) ? logical_shape[0] : 1u;
 		const uint64_t R     = (ndims == 2u) ? logical_shape[0]
@@ -614,6 +967,13 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 
 		bool do_quantize = false;
 		if (is_candidate) {
+			const uint64_t exp_in = hf_expected_in_dim_for_canonical(canon, cfg);
+			if (exp_in > 0u && K != exp_in) {
+				set_err(err, "input dimension mismatch on '" + rt->raw_name +
+						     "' (expected K=" + std::to_string(exp_in) +
+						     ", got K=" + std::to_string(K) + ")");
+				return -ENOTSUP;
+			}
 			const bool dims_fit_u32 =
 				E > 0u && R > 0u && K > 0u &&
 				E <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) &&
@@ -664,9 +1024,9 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 				g.bits       = eff_bits;
 				g.group_size = opts.group_size;
 				g.entries    = {
-					   {out_stem + ".weight", PlaneDtype::U32, w_sh, w_nb},
-					   {out_stem + ".scales", PlaneDtype::F16, s_sh, s_nb},
-					   {out_stem + ".biases", PlaneDtype::F16, s_sh, s_nb},
+					   {out_stem + ".weight", PlaneDtype::U32, {}, w_sh, w_nb},
+					   {out_stem + ".scales", PlaneDtype::F16, {}, s_sh, s_nb},
+					   {out_stem + ".biases", PlaneDtype::F16, {}, s_sh, s_nb},
 				};
 				g.group_bytes = w_nb + 2u * s_nb;
 			} else if (opts.format == SafetensorsQuantFormat::MlxMxfp4) {
@@ -687,8 +1047,8 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 				g.bits       = 4u;
 				g.group_size = 32u;
 				g.entries    = {
-					   {out_stem + ".weight", PlaneDtype::U32, w_sh, w_nb},
-					   {out_stem + ".scales", PlaneDtype::U8, s_sh, s_nb},
+					   {out_stem + ".weight", PlaneDtype::U32, {}, w_sh, w_nb},
+					   {out_stem + ".scales", PlaneDtype::U8, {}, s_sh, s_nb},
 				};
 				g.group_bytes = w_nb + s_nb;
 			} else if (opts.fp8_mode == Fp8ScaleMode::Block2D) {
@@ -709,8 +1069,8 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 				g.mode           = GroupMode::QuantFp8Block2D;
 				g.fp8_block_size = bs;
 				g.entries        = {
-					       {out_stem + ".weight", PlaneDtype::F8E4M3, w_sh, w_nb},
-					       {out_stem + ".weight_scale_inv", PlaneDtype::F32, s_sh, s_nb},
+					       {out_stem + ".weight", PlaneDtype::F8E4M3, {}, w_sh, w_nb},
+					       {out_stem + ".weight_scale_inv", PlaneDtype::F32, {}, s_sh, s_nb},
 				};
 				g.group_bytes = w_nb + s_nb;
 			} else {
@@ -727,8 +1087,8 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 
 				g.mode    = GroupMode::QuantFp8Row;
 				g.entries = {
-					{out_stem + ".weight", PlaneDtype::F8E4M3, w_sh, w_nb},
-					{out_stem + ".weight_scale_inv", PlaneDtype::F32, s_sh, s_nb},
+					{out_stem + ".weight", PlaneDtype::F8E4M3, {}, w_sh, w_nb},
+					{out_stem + ".weight_scale_inv", PlaneDtype::F32, {}, s_sh, s_nb},
 				};
 				g.group_bytes = w_nb + s_nb;
 			}
@@ -736,6 +1096,13 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 			st.passthrough_tensors++;
 			if (has_split && ndims >= 2u)
 				unquantized_stems.insert(stem);
+
+			const bool is_zero_norm_recenter =
+				!vis_or_audio && !is_quant_parent && ndims == 1u &&
+				is_float_plane_dtype(rt->dtype) && !canon.empty() &&
+				hf_is_zero_centered_norm(cfg.arch, canon) &&
+				cfg.arch != ArchKind::Gemma && cfg.arch != ArchKind::Gemma3 &&
+				(opts.requantize || opts.format != SafetensorsQuantFormat::Fp8);
 
 			if (is_quant_parent) {
 				const uint64_t elem_b =
@@ -746,13 +1113,54 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 				g.R                   = static_cast<uint32_t>(R);
 				g.K                   = static_cast<uint32_t>(K);
 				g.entries             = {
-					{stem + ".weight", fallback_float_dt, logical_shape, out_nb},
+					{stem + ".weight", fallback_float_dt, {}, logical_shape,
+					 out_nb},
 				};
 				g.group_bytes = out_nb;
+			} else if (is_zero_norm_recenter) {
+				if (K == 0u ||
+				    K > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+					set_err(err, "invalid zero-centered norm shape on '" +
+							     rt->raw_name + "'");
+					return -EINVAL;
+				}
+				if (opts.requantize) {
+					const TensorView *norm_tv =
+						base_store ? base_store->find_tensor(canon)
+							   : nullptr;
+					if (!norm_tv) {
+						set_err(err, "--requantize missing zero-centered "
+							     "norm tensor '" +
+								     canon + "'");
+						return -ENOENT;
+					}
+					g.deq_tv = norm_tv;
+				}
+				g.mode            = GroupMode::TransformZeroCenteredNorm;
+				g.E               = 1u;
+				g.R               = 1u;
+				g.K               = static_cast<uint32_t>(K);
+				g.float_out_dtype = rt->dtype;
+				g.entries         = {
+					{rt->raw_name, rt->dtype, {}, rt->shape, rt->nbytes},
+				};
+				g.group_bytes = rt->nbytes;
 			} else {
+				std::string dt_str;
+				if (rt->dtype == PlaneDtype::Unknown) {
+					auto it = raw_dtype_strings.find(rt->raw_name);
+					if (it == raw_dtype_strings.end() || it->second.empty()) {
+						set_err(err, "failed to resolve verbatim "
+							     "safetensors dtype for '" +
+								     rt->raw_name + "'");
+						return -EINVAL;
+					}
+					dt_str = it->second;
+				}
 				g.mode    = GroupMode::PassthroughRaw;
 				g.entries = {
-					{rt->raw_name, rt->dtype, rt->shape, rt->nbytes},
+					{rt->raw_name, rt->dtype, std::move(dt_str), rt->shape,
+					 rt->nbytes},
 				};
 				g.group_bytes = rt->nbytes;
 			}
@@ -791,6 +1199,25 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 		return -EIO;
 	}
 	if (opts.overwrite) {
+		std::vector<std::string> stale_st_subdirs;
+		(void)collect_sentence_transformer_subdirs(out_dir, stale_st_subdirs, false,
+							   nullptr);
+		for (const std::string &sd : st_subdirs) {
+			if (std::find(stale_st_subdirs.begin(), stale_st_subdirs.end(), sd) ==
+			    stale_st_subdirs.end())
+				stale_st_subdirs.push_back(sd);
+		}
+		for (const std::string &sd : stale_st_subdirs) {
+			std::error_code del_ec;
+			fs::remove_all(out_dir / sd, del_ec);
+			if (del_ec) {
+				set_err(err, "failed to remove stale module directory '" +
+						     (out_dir / sd).string() +
+						     "': " + del_ec.message());
+				return -EIO;
+			}
+		}
+
 		std::error_code rm_ec;
 		for (const auto &entry : fs::directory_iterator(out_dir, rm_ec)) {
 			if (rm_ec)
@@ -802,11 +1229,19 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 					   fname == "model.safetensors.index.json" ||
 					   fname == "quantization_config.json" ||
 					   fname == "quantize_config.json" ||
+					   fname == "config.json" ||
 					   (str_starts_with(fname, "model-") &&
-					    str_ends_with(fname, ".safetensors"));
+					    str_ends_with(fname, ".safetensors")) ||
+					   is_copy_asset_filename(fname);
 			if (stale) {
 				std::error_code del_ec;
 				fs::remove(entry.path(), del_ec);
+				if (del_ec) {
+					set_err(err, "failed to remove stale file '" +
+							     entry.path().string() +
+							     "': " + del_ec.message());
+					return -EIO;
+				}
 			}
 		}
 	}
@@ -814,6 +1249,7 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 	/* 6. Stream shards one TensorGroup at a time. */
 	JsonValue weight_map       = JsonValue::make_object();
 	uint64_t total_tensor_bytes = 0u;
+	StackedExpertCache stacked_expert_cache;
 
 	for (size_t si = 0u; si < shards.size(); si++) {
 		const std::string shard_name = format_shard_name(si + 1u, shards.size());
@@ -824,7 +1260,10 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 		for (size_t gi : shards[si]) {
 			for (const OutputEntry &e : groups[gi].entries) {
 				JsonValue entry = JsonValue::make_object();
-				entry["dtype"]  = plane_dtype_st_name(e.dtype);
+				entry["dtype"]  = !e.dtype_str.empty()
+							  ? e.dtype_str
+							  : std::string(plane_dtype_st_name(
+								    e.dtype));
 				JsonValue sh    = JsonValue::make_array();
 				for (uint64_t d : e.shape)
 					sh.push_back(JsonValue(static_cast<int64_t>(d)));
@@ -870,17 +1309,76 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 				continue;
 			}
 
+			if (g.mode == GroupMode::TransformZeroCenteredNorm) {
+				std::vector<float> row_f32(g.K);
+				if (g.deq_tv != nullptr) {
+					std::vector<uint8_t> norm_scratch;
+					const uint8_t *mat_ptr = nullptr;
+					size_t mat_nbytes      = 0u;
+					rc = base_store->materialize_tensor(
+						*g.deq_tv, norm_scratch, &mat_ptr, &mat_nbytes,
+						err);
+					if (rc != 0)
+						return rc;
+					const PlaneDtype mat_dt =
+						ggml_to_float_plane_dtype(g.deq_tv->type);
+					const size_t elem_b = plane_dtype_elem_bytes(mat_dt);
+					if (mat_dt == PlaneDtype::Unknown || elem_b == 0u ||
+					    mat_nbytes != static_cast<size_t>(g.K) * elem_b) {
+						set_err(err, "unexpected materialized zero-centered "
+							     "norm tensor layout: " +
+								     g.entries[0].name);
+						return -EINVAL;
+					}
+					quant_decode_float_row(mat_ptr, mat_dt, g.K, row_f32.data());
+					if (opts.format == SafetensorsQuantFormat::Fp8) {
+						for (uint32_t i = 0u; i < g.K; i++)
+							row_f32[i] -= 1.0f;
+					}
+				} else {
+					quant_decode_float_row(g.raw->data, g.raw->dtype, g.K,
+							       row_f32.data());
+					for (uint32_t i = 0u; i < g.K; i++)
+						row_f32[i] += 1.0f;
+				}
+				std::vector<uint8_t> out_buf(
+					static_cast<size_t>(g.entries[0].nbytes));
+				quant_encode_float_row(row_f32.data(), g.K, g.float_out_dtype,
+						       out_buf.data());
+				if (!write_all(ofs, out_buf.data(), out_buf.size())) {
+					set_err(err, "I/O error writing transformed norm tensor: " +
+							     g.entries[0].name);
+					return -EIO;
+				}
+				st.output_bytes += out_buf.size();
+				continue;
+			}
+
 			/* Optional dequantize source setup when --requantize is active. */
 			std::vector<std::vector<uint8_t>> local_psc;
-			WeightBundle src_wb{};
+			WeightBundle local_wb{};
 			const QuantCpuOps *src_qops = nullptr;
-			std::vector<WeightBundle> expert_wbs;
+			std::vector<WeightBundle> local_expert_wbs;
+			const WeightBundle *mat_wb                  = nullptr;
+			const std::vector<WeightBundle> *mat_exps   = nullptr;
 			if (g.deq_tv != nullptr) {
-				rc = extract_dequantized_expert_slices(
-					*base_store, g, local_psc, src_wb, src_qops, expert_wbs,
-					err);
-				if (rc != 0)
-					return rc;
+				if (g.deq_tv->ndims == 3u && g.deq_expert_idx >= 0) {
+					const StackedExpertCacheEntry *ce = nullptr;
+					rc = stacked_expert_cache.get_or_load(
+						*base_store, *g.deq_tv, g.entries[0].name, ce, err);
+					if (rc != 0)
+						return rc;
+					src_qops = ce->qops;
+					mat_exps = &ce->expert_wbs;
+				} else {
+					rc = extract_dequantized_expert_slices(
+						*base_store, g, local_psc, local_wb, src_qops,
+						local_expert_wbs, err);
+					if (rc != 0)
+						return rc;
+					mat_wb   = &local_wb;
+					mat_exps = &local_expert_wbs;
+				}
 			}
 
 			const uint64_t total_rows = static_cast<uint64_t>(g.E) * g.R;
@@ -895,7 +1393,12 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 				const uint32_t r = static_cast<uint32_t>(er_idx % g.R);
 				if (g.deq_tv != nullptr) {
 					const WeightBundle &wb_use =
-						(g.deq_tv->ndims == 3u) ? expert_wbs[e] : src_wb;
+						(g.deq_tv->ndims == 3u)
+							? (*mat_exps)[(g.deq_expert_idx >= 0)
+									      ? static_cast<uint32_t>(
+											g.deq_expert_idx)
+									      : e]
+							: *mat_wb;
 					src_qops->dequant_row(wb_use, r, g.K, dst_f32);
 				} else {
 					quant_decode_float_row(g.raw->data + er_idx * src_row_bytes,
@@ -1119,32 +1622,99 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts,
 		}
 	}
 
-	/* 9. Copy tokenizer, generation, chat template, and vision/audio preprocessor assets. */
-	static constexpr const char *kCopyAssets[] = {
-		"tokenizer.json",
-		"tokenizer_config.json",
-		"special_tokens_map.json",
-		"generation_config.json",
-		"vocab.json",
-		"merges.txt",
-		"tokenizer.model",
-		"tokenizer.tiktoken",
-		"tiktoken.model",
-		"chat_template.jinja",
-		"added_tokens.json",
-		"preprocessor_config.json",
-		"processor_config.json",
-		"image_processor_config.json",
-		"video_preprocessor_config.json",
-		"feature_extractor_config.json",
-		"audio_processor_config.json",
-	};
+	/* 9. Copy tokenizer, generation, chat template, preprocessor, and SentenceTransformers assets. */
 	const fs::path src_dir(archive.dir_path());
 	for (const char *asset : kCopyAssets) {
 		const fs::path sp = src_dir / asset;
-		if (fs::exists(sp, ec) && fs::is_regular_file(sp, ec)) {
-			fs::copy_file(sp, out_dir / asset, fs::copy_options::overwrite_existing,
-				      ec);
+		ec.clear();
+		const bool exists = fs::exists(sp, ec);
+		if (ec) {
+			set_err(err, "failed to inspect source asset '" + sp.string() +
+					     "': " + ec.message());
+			return -EIO;
+		}
+		if (!exists)
+			continue;
+		ec.clear();
+		const bool is_reg = fs::is_regular_file(sp, ec);
+		if (ec) {
+			set_err(err, "failed to stat source asset '" + sp.string() +
+					     "': " + ec.message());
+			return -EIO;
+		}
+		if (!is_reg)
+			continue;
+
+		const fs::path dp = out_dir / asset;
+		if (opts.overwrite) {
+			std::error_code rm_ec;
+			if (fs::exists(dp, rm_ec) && !rm_ec) {
+				fs::remove(dp, rm_ec);
+				if (rm_ec) {
+					set_err(err, "failed to unlink existing asset '" +
+							     dp.string() +
+							     "': " + rm_ec.message());
+					return -EIO;
+				}
+			}
+		}
+		ec.clear();
+		fs::copy_file(sp, dp, fs::copy_options::overwrite_existing, ec);
+		if (ec) {
+			set_err(err, "failed to copy asset '" + sp.string() + "' to '" +
+					     dp.string() + "': " + ec.message());
+			return -EIO;
+		}
+	}
+
+	for (const std::string &sub : st_subdirs) {
+		const fs::path sp = src_dir / sub;
+		ec.clear();
+		const bool exists = fs::exists(sp, ec);
+		if (ec) {
+			set_err(err, "failed to inspect SentenceTransformers module '" +
+					     sp.string() + "': " + ec.message());
+			return -EIO;
+		}
+		if (!exists)
+			continue;
+		ec.clear();
+		const bool is_dir = fs::is_directory(sp, ec);
+		if (ec) {
+			set_err(err, "failed to stat SentenceTransformers module '" +
+					     sp.string() + "': " + ec.message());
+			return -EIO;
+		}
+		if (!is_dir)
+			continue;
+
+		const fs::path dp = out_dir / sub;
+		if (opts.overwrite) {
+			std::error_code rm_ec;
+			fs::remove_all(dp, rm_ec);
+			if (rm_ec) {
+				set_err(err, "failed to clean SentenceTransformers module '" +
+						     dp.string() + "': " + rm_ec.message());
+				return -EIO;
+			}
+		}
+		if (!dp.parent_path().empty()) {
+			ec.clear();
+			fs::create_directories(dp.parent_path(), ec);
+			if (ec) {
+				set_err(err, "failed to create parent directory for '" +
+						     dp.string() + "': " + ec.message());
+				return -EIO;
+			}
+		}
+		ec.clear();
+		fs::copy(sp, dp,
+			 fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+		if (ec) {
+			set_err(err, "failed to copy SentenceTransformers module '" +
+					     sp.string() + "' to '" + dp.string() +
+					     "': " + ec.message());
+			return -EIO;
 		}
 	}
 
