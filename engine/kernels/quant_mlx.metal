@@ -814,6 +814,70 @@ DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q5, 5u)
 DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q6, 6u)
 DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q8, 8u)
 
+/* -------------------------------------------------------------------------- */
+/* Sparse-block exact GEMV for HeadScreen exact verification                  */
+/*   Grid: (grid_blocks * 32, n_tokens, 1), TG: (128, 1, 1)                   */
+/* -------------------------------------------------------------------------- */
+
+kernel void matmul_mlx_blocks(device const float          *X            [[buffer(0)]],
+			      device const uint           *W_u32        [[buffer(1)]],
+			      device const uchar          *scales       [[buffer(2)]],
+			      device const uchar          *biases       [[buffer(3)]],
+			      device float                *Y            [[buffer(4)]],
+			      device const uchar          *block_flags  [[buffer(5)]],
+			      device const uint           *block_ids    [[buffer(6)]],
+			      device const uint           *block_counts [[buffer(7)]],
+			      constant MatmulBlocksParams &p            [[buffer(8)]],
+			      uint2 tgid [[threadgroup_position_in_grid]],
+			      uint  sg   [[simdgroup_index_in_threadgroup]],
+			      uint  lane [[thread_index_in_simdgroup]])
+{
+	const uint slot       = tgid.x >> 5;
+	const uint sub        = tgid.x & 31u;
+	const uint t          = tgid.y;
+	const uint row_in_blk = (sub << 2) + sg;
+	if (t >= p.n_tokens)
+		return;
+
+	uint  blk     = slot;
+	ulong out_idx = 0ul;
+	if (p.use_ids != 0u) {
+		if (slot >= p.max_hot_blocks)
+			return;
+		out_idx = ulong(t) * ulong(p.y_stride_floats) +
+			  ulong(slot) * 128ul + ulong(row_in_blk);
+		if (slot >= block_counts[t]) {
+			if (lane == 0u)
+				Y[out_idx] = -INFINITY;
+			return;
+		}
+		blk = block_ids[ulong(t) * ulong(p.max_hot_blocks) + slot];
+	} else {
+		if (slot >= p.n_blocks)
+			return;
+		if (block_flags[ulong(t) * ulong(p.n_blocks) + slot] == 0u)
+			return;
+		out_idx = ulong(t) * ulong(p.y_stride_floats) +
+			  (ulong(blk) << 7) + ulong(row_in_blk);
+	}
+
+	const uint r = (blk << 7) + row_in_blk;
+	if (r >= p.R) {
+		if (p.use_ids != 0u && lane == 0u)
+			Y[out_idx] = -INFINITY;
+		return;
+	}
+
+	device const float *xt    = X + ulong(t) * ulong(p.K);
+	device const uint  *w_row = W_u32 + ((ulong(r) * ulong(p.w_row_bytes)) >> 2);
+	device const uchar *s_row = scales + ulong(r) * ulong(p.s_row_bytes);
+	device const uchar *b_row = biases + ulong(r) * ulong(p.b_row_bytes);
+	const float         dot   = dot_mlx_3plane_any(p.bits, p.group_size, xt, w_row, s_row, b_row,
+						       p.scale_dtype, p.bias_dtype, p.K, lane);
+	if (lane == 0u)
+		Y[out_idx] = dot;
+}
+
 #endif /* CINDER_METAL4_COMPANION */
 
 #endif /* CINDER_ENGINE_QUANT_MLX_METAL */
