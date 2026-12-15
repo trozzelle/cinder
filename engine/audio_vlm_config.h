@@ -120,6 +120,25 @@ struct AudioVlmConfig {
 		return t;
 	}
 
+	/* Compute exact soft token count produced for `n_samples` mono PCM samples at sample_rate. */
+	uint32_t compute_soft_token_count_for_samples(size_t n_samples) const
+	{
+		if (n_samples == 0u || hop_length == 0u)
+			return 0u;
+		uint32_t n_frames = 0u;
+		if (arch == AudioVlmArch::Gemma4Conformer) {
+			const size_t nf = (n_samples <= win_length)
+			                          ? 1u
+			                          : ((n_samples - win_length) / hop_length + 1u);
+			n_frames = static_cast<uint32_t>(std::min<size_t>(nf, 65536u));
+		} else if (arch == AudioVlmArch::Qwen25Omni) {
+			const size_t nf =
+				std::max<size_t>(4u, (n_samples + hop_length - 1u) / hop_length);
+			n_frames = static_cast<uint32_t>(std::min<size_t>(nf, 32768u));
+		}
+		return compute_soft_token_count(n_frames);
+	}
+
 	bool valid() const
 	{
 		if (arch == AudioVlmArch::None)

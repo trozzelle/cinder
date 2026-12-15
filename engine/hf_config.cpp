@@ -2512,16 +2512,25 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				get_bool_any(ac, ac, "use_clipped_linears", av.use_clipped_linears);
 				if (const JsonValue *sc = ac->find("subsampling_conv_channels");
 				    sc && sc->is_array() && sc->as_array().size() == 2u) {
-					av.subsampling_conv_channels[0] =
-						static_cast<uint32_t>(std::max<int64_t>(
-							1, sc->as_array()[0].as_int(128)));
-					av.subsampling_conv_channels[1] = static_cast<uint32_t>(
-						std::max<int64_t>(1, sc->as_array()[1].as_int(32)));
+					const int64_t c0 = sc->as_array()[0].as_int(-1);
+					const int64_t c1 = sc->as_array()[1].as_int(-1);
+					if (c0 < 1 || c0 > 4096 || c1 < 1 || c1 > 4096) {
+						set_err(err,
+						        "invalid "
+						        "audio_config.subsampling_conv_channels");
+						return -EINVAL;
+					}
+					av.subsampling_conv_channels[0] = static_cast<uint32_t>(c0);
+					av.subsampling_conv_channels[1] = static_cast<uint32_t>(c1);
 				}
 				get_u32_any(ac, ac, "num_mel_bins", av.n_mels);
 				json_i32_any(rt, rt, "audio_token_id", av.audio_token_id);
 				json_i32_any(rt, rt, "boa_token_id", av.boa_token_id);
 				json_i32_any(rt, rt, "eoa_token_id", av.eoa_token_id);
+				if (!av.valid()) {
+					set_err(err, "invalid Gemma 4 audio_config in config.json");
+					return -EINVAL;
+				}
 			} else if (amtype == "qwen2_5_omni_audio_encoder" ||
 			           amtype == "qwen2_audio_encoder") {
 				AudioVlmConfig &av = out_cfg.audio_vlm;
@@ -2547,6 +2556,11 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				json_i32_any(tok_src, rt, "audio_token_id", av.audio_token_id);
 				json_i32_any(tok_src, rt, "audio_start_token_id", av.boa_token_id);
 				json_i32_any(tok_src, rt, "audio_end_token_id", av.eoa_token_id);
+				if (!av.valid()) {
+					set_err(err,
+					        "invalid Qwen2.5-Omni audio_config in config.json");
+					return -EINVAL;
+				}
 			}
 		}
 

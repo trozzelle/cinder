@@ -637,14 +637,15 @@ private:
 		if (rc != 0)
 			return rc;
 
-		/* 1. Subsampling Conv2d stem: [1, T, n_mels] -> [C1, T2, F2] -> [T2, H] */
+		/* 1. Subsampling Conv2d stem: [1, T, n_mels] -> [C1, T2_raw, F2] -> [T2, H] */
 		std::vector<float> c0_out, c1_out;
-		uint32_t t1 = 0u, f1 = 0u, t2 = 0u, f2 = 0u;
+		uint32_t t1 = 0u, f1 = 0u, t2_raw = 0u, f2 = 0u;
 		conv2d_rmsnorm_relu(mel_tf.data(), n_frames, cfg_.n_mels, w_.sub_conv0,
 		                    w_.sub_norm0, cfg_.rms_norm_eps, c0_out, t1, f1);
 		conv2d_rmsnorm_relu(c0_out.data(), t1, f1, w_.sub_conv1, w_.sub_norm1,
-		                    cfg_.rms_norm_eps, c1_out, t2, f2);
+		                    cfg_.rms_norm_eps, c1_out, t2_raw, f2);
 
+		uint32_t t2 = t2_raw;
 		if (cfg_.max_soft_tokens > 0u && t2 > cfg_.max_soft_tokens)
 			t2 = cfg_.max_soft_tokens;
 		const uint32_t C1 = w_.sub_conv1.out_ch;
@@ -655,7 +656,8 @@ private:
 			for (uint32_t f = 0u; f < f2; ++f) {
 				for (uint32_t c = 0u; c < C1; ++c) {
 					dst[static_cast<size_t>(f) * C1 + c] =
-						c1_out[(static_cast<size_t>(c) * t2 + t) * f2 + f];
+						c1_out[(static_cast<size_t>(c) * t2_raw + t) * f2 +
+					               f];
 				}
 			}
 		}

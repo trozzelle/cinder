@@ -528,6 +528,55 @@ void test_gemma4_end_to_end(const std::string &tmp_root)
 	      "NaN PCM must be rejected");
 	CHECK(be_hf->encode(pcm.data(), 0u, bad_out, &err) != 0, "empty PCM must be rejected");
 
+	/* max_soft_tokens truncation exercises t2_raw > max_soft_tokens stride handling */
+	{
+		AudioVlmConfig trunc_cfg = cfg.audio_vlm;
+		trunc_cfg.max_soft_tokens = 3u;
+		CHECK(trunc_cfg.compute_soft_token_count_for_samples(pcm.size()) == 3u,
+		      "compute_soft_token_count_for_samples must honor max_soft_tokens");
+		auto be_tr = create_cpu_audio_vlm_backend();
+		CHECK(be_tr->init(*store_hf, trunc_cfg, &err) == 0,
+		      ("gemma4 truncated init failed: " + err).c_str());
+		AudioVlmOutput out_tr;
+		CHECK(be_tr->encode(pcm.data(), pcm.size(), out_tr, &err) == 0,
+		      ("gemma4 truncated encode failed: " + err).c_str());
+		CHECK(out_tr.n_tokens == 3u && out_tr.d_model == cfg.audio_vlm.out_hidden_size,
+		      "truncated token count mismatch");
+		for (float v : out_tr.embeddings)
+			CHECK(std::isfinite(v), "non-finite truncated embedding");
+	}
+
+	/* Malformed audio_config rejected at parse_model_config */
+	{
+		const std::string bad_dir = tmp_root + "/gemma4_bad_ac";
+		std::filesystem::create_directories(bad_dir);
+		CHECK(write_text(bad_dir + "/config.json",
+		                 "{\"model_type\":\"gemma4\",\"text_config\":{\"model_type\":"
+		                 "\"gemma4_text\",\"hidden_size\":16,\"intermediate_size\":32,"
+		                 "\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+		                 "\"num_key_value_heads\":2,\"head_dim\":8,\"vocab_size\":64,"
+		                 "\"max_position_embeddings\":128,\"rms_norm_eps\":1e-6},"
+		                 "\"audio_config\":{\"model_type\":\"gemma4_audio\","
+		                 "\"hidden_size\":15,\"num_attention_heads\":4,"
+		                 "\"subsampling_conv_channels\":[128,32]}}"),
+		      "write bad audio_config");
+		std::vector<TensorSpec> dummy = {
+			{"model.language_model.embed_tokens.weight",
+		         {64u, 16u},
+		         make_ones(64u * 16u)},
+		};
+		CHECK(write_safetensors(bad_dir + "/model.safetensors", dummy),
+		      "write bad safetensors");
+		std::unique_ptr<ModelStore> bad_store;
+		std::string berr;
+		int brc = open_model_store(bad_dir, bad_store, &berr);
+		if (brc == 0 && bad_store) {
+			ModelConfig bcfg;
+			brc = bad_store->parse_model_config(bcfg, &berr);
+		}
+		CHECK(brc == -EINVAL, "malformed audio_config must be rejected with -EINVAL");
+	}
+
 	be_hf->unload();
 	CHECK(be_hf->memory_bytes() == 0u, "memory_bytes must be 0 after unload");
 }
