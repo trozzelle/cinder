@@ -13,6 +13,7 @@
 #include "cli/cinder_launch.h"
 #include "cli/cinder_merge.h"
 #include "cli/cinder_models.h"
+#include "cli/cinder_quantize.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router.h"
 #include "cli/cinder_scope.h"
@@ -64,6 +65,8 @@ void print_usage()
 	            "auto-fit placement\n"
 	            "  merge   <MODEL> --lora ...    Merge LoRA adapter(s) into a safetensors "
 	            "checkpoint offline\n"
+	            "  quantize <MODEL> -f <FMT> ... Quantize a safetensors or GGUF checkpoint "
+	            "offline (no Python)\n"
 
 	            "  (serve/chat/infer auto-pull uncached owner/repo[@rev][:quant]; opt out with "
 	            "--no-pull or CINDER_NO_AUTO_PULL=1)\n"
@@ -357,6 +360,8 @@ int main(int argc, char **argv)
 		return cmd_info(paths, sub_args);
 	if (cmd == "merge")
 		return cmd_merge(paths, sub_args);
+	if (cmd == "quantize")
+		return cmd_quantize(paths, sub_args);
 	if (cmd == "doctor")
 		return cmd_doctor(paths, sub_args);
 	if (cmd == "service") {
