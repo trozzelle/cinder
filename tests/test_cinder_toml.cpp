@@ -928,6 +928,27 @@ void test_router_config_forbidden_extra_args()
 	expect_config_error(fx, with_args("[\"--mode\\u0000x\", \"single-hip\"]"), -EINVAL,
 			    "4: NUL (\\u0000) is not allowed in strings");
 
+	/* Two-token enforcement for --target-gpu, --draft-gpu, and --prefill-chunk (cinder-serve
+	 * only accepts `--flag <val>`). */
+	expect_config_error(fx, with_args("[\"--target-gpu=metal\"]"), -EINVAL,
+			    "4: extra_args must use two-token '--target-gpu <value>' form instead of '--target-gpu=...'");
+	expect_config_error(fx, with_args("[\"--target-gpu=\"]"), -EINVAL,
+			    "4: extra_args must use two-token '--target-gpu <value>' form instead of '--target-gpu=...'");
+	expect_config_error(fx, with_args("[\"--draft-gpu=hip\"]"), -EINVAL,
+			    "4: extra_args must use two-token '--draft-gpu <value>' form instead of '--draft-gpu=...'");
+	expect_config_error(fx, with_args("[\"--prefill-chunk=64\"]"), -EINVAL,
+			    "4: extra_args must use two-token '--prefill-chunk <value>' form instead of '--prefill-chunk=...'");
+	expect_config_error(fx, with_args("[\"--target-gpu\"]"), -EINVAL,
+			    "4: '--target-gpu' in extra_args requires a following value");
+	expect_config_error(fx, with_args("[\"--draft-gpu\"]"), -EINVAL,
+			    "4: '--draft-gpu' in extra_args requires a following value");
+	expect_config_error(fx, with_args("[\"--prefill-chunk\"]"), -EINVAL,
+			    "4: '--prefill-chunk' in extra_args requires a following value");
+	expect_config_error(fx, with_args("[\"--target-gpu\", \"tpu\"]"), -EINVAL,
+			    "4: invalid --target-gpu value 'tpu' in 'extra_args' (expected cpu, metal or hip)");
+	expect_config_error(fx, with_args("[\"--prefill-chunk\", \"abc\"]"), -EINVAL,
+			    "4: invalid --prefill-chunk value 'abc' in 'extra_args' (expected an integer >= 0)");
+
 	/* Flags without a dedicated key pass through (speculative placement included). */
 	RouterConfig cfg;
 	std::string  err;

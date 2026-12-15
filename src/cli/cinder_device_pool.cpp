@@ -153,17 +153,8 @@ bool parse_fit_gpu_token(std::string_view val, FitGpuChoice &out)
 
 bool match_arg_value(const std::vector<std::string> &args, size_t &idx, const char *flag, std::string_view &val)
 {
-	const std::string &a    = args[idx];
-	const size_t       flen = std::strlen(flag);
-	if (a == flag) {
-		if (idx + 1u < args.size()) {
-			val = args[++idx];
-			return true;
-		}
-		return false;
-	}
-	if (a.size() > flen && a.compare(0u, flen, flag) == 0 && a[flen] == '=') {
-		val = std::string_view(a).substr(flen + 1u);
+	if (args[idx] == flag && idx + 1u < args.size()) {
+		val = args[++idx];
 		return true;
 	}
 	return false;

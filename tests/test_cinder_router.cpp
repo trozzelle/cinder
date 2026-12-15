@@ -2084,13 +2084,37 @@ bool test_dflash2_router_profiles_and_fit()
 			-EINVAL, "'mtp_model' cannot be used with draft_mode = \"dflash2\""))
 		return false;
 
-	/* 4. --dflash2-model in extra_args rejection */
+	/* 4. --dflash2-model and malformed two-token GPU/prefill-chunk flags in extra_args rejection */
 	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nextra_args = [\"--dflash2-model\", \"./dflash2_ckpt\"]\n",
 			-EINVAL, "set it with the 'dflash2_model' key instead"))
 		return false;
 	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nextra_args = [\"--dflash2-model=./dflash2_ckpt\"]\n",
 			-EINVAL, "set it with the 'dflash2_model' key instead"))
 		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--target-gpu=metal\", \"--draft-gpu\", \"metal\"]\n",
+			-EINVAL, "two-token '--target-gpu <value>'"))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu=hip\"]\n",
+			-EINVAL, "two-token '--draft-gpu <value>'"))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu\", \"hip\", \"--prefill-chunk=64\"]\n",
+			-EINVAL, "two-token '--prefill-chunk <value>'"))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--draft-gpu\", \"hip\", \"--target-gpu\"]\n",
+			-EINVAL, "'--target-gpu' in extra_args requires a following value"))
+		return false;
+	/* Same-device Metal DFlash2 placement remains accepted by router config validation. */
+	{
+		write_file_str(toml_path,
+			       "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"d2-metal\"\n"
+			       "model = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\n"
+			       "dflash2_model = \"./dflash2_ckpt\"\n"
+			       "extra_args = [\"--target-gpu\", \"metal\", \"--draft-gpu\", \"metal\"]\n");
+		RouterConfig metal_cfg;
+		std::string  metal_err;
+		CHECK(load_router_config(toml_path, models_dir, false, metal_cfg, &metal_err) == 0,
+		      ("same-device Metal dflash2 config must load: " + metal_err).c_str());
+	}
 
 	/* 5. pending_pull handling (config flag + router pull_if_unresolved resolution) */
 	const std::string uncached_tomls =
@@ -2189,6 +2213,17 @@ bool test_dflash2_router_profiles_and_fit()
 			      r_base.plan.metal_bytes == 0u,
 		      "--target-gpu/--draft-gpu propagate to same-GPU speculative FitRequest");
 		r_base.lease.release();
+
+		{
+			RouterConfig eq_cfg = make_spec_pool("", 28.0);
+			eq_cfg.models[0].extra_args = {"--target-gpu=hip", "--draft-gpu=hip"};
+			DevicePoolManager pool_eq(cluster.make_ops());
+			CHECK(pool_eq.init(eq_cfg, &perr) == 0, perr.c_str());
+			AcquireResult r_eq = pool_eq.acquire("spec-d2", 1000u);
+			CHECK(r_eq.ok() && r_eq.plan.first_gpu == FitGpuChoice::Metal,
+			      "DevicePoolManager ignores = form --target-gpu=hip and uses two-token convention");
+			r_eq.lease.release();
+		}
 
 		DevicePoolManager pool_d2(cluster.make_ops());
 		CHECK(pool_d2.init(make_spec_pool(large_d2_dir, 28.0), &perr) == 0, perr.c_str());

@@ -15,6 +15,7 @@
 #include "vision_config.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -342,6 +343,19 @@ bool parse_gpu_name(const std::string &s, FitGpuChoice &out)
 	return false;
 }
 
+bool parse_u32_str(const std::string &s, uint32_t &out)
+{
+	if (s.empty() || !std::isdigit(static_cast<unsigned char>(s[0])))
+		return false;
+	char         *end = nullptr;
+	errno             = 0;
+	unsigned long v   = std::strtoul(s.c_str(), &end, 10);
+	if (errno != 0 || end == s.c_str() || *end != '\0' || v > 0xFFFFFFFFul)
+		return false;
+	out = static_cast<uint32_t>(v);
+	return true;
+}
+
 bool parse_auto_policy_name(const std::string &s, AutoPolicy &out) { return parse_auto_policy(s, out); }
 
 bool parse_draft_mode_name(const std::string &s, std::string &out)
@@ -634,6 +648,36 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 			}
 		}
 		out.push_back(item.str);
+	}
+	/* cinder-serve only accepts two-token `--flag <value>` spellings for these options. */
+	for (size_t i = 0u; i < out.size(); ++i) {
+		const std::string &a = out[i];
+		for (const char *flag : {"--target-gpu", "--draft-gpu", "--prefill-chunk"}) {
+			const size_t n = std::strlen(flag);
+			if (a.size() > n && a.compare(0u, n, flag) == 0 && a[n] == '=') {
+				return d.fail(v->line, std::string("extra_args must use two-token '") + flag +
+							       " <value>' form instead of '" + flag + "=...'");
+			}
+		}
+		if (a == "--target-gpu" || a == "--draft-gpu") {
+			if (i + 1u >= out.size())
+				return d.fail(v->line, "'" + a + "' in extra_args requires a following value");
+			FitGpuChoice gpu{};
+			if (!parse_gpu_name(out[i + 1u], gpu)) {
+				return d.fail(v->line, "invalid " + a + " value '" + out[i + 1u] +
+							       "' in 'extra_args' (expected cpu, metal or hip)");
+			}
+			++i;
+		} else if (a == "--prefill-chunk") {
+			if (i + 1u >= out.size())
+				return d.fail(v->line, "'--prefill-chunk' in extra_args requires a following value");
+			uint32_t chunk = 0u;
+			if (!parse_u32_str(out[i + 1u], chunk)) {
+				return d.fail(v->line, "invalid --prefill-chunk value '" + out[i + 1u] +
+							       "' in 'extra_args' (expected an integer >= 0)");
+			}
+			++i;
+		}
 	}
 	return 0;
 }
@@ -1101,12 +1145,6 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 				      "draft_mode = \"dflash2\" requires mode = \"speculative\"");
 		}
 		/* Resolve effective (target_gpu, draft_gpu) from extra_args -> first_gpu/second_gpu -> defaults. */
-		auto parse_gpu_str = [](const std::string &s, FitGpuChoice &out) -> bool {
-			if (s == "cpu") { out = FitGpuChoice::Cpu; return true; }
-			if (s == "metal") { out = FitGpuChoice::Metal; return true; }
-			if (s == "hip" || s == "r9700") { out = FitGpuChoice::Hip; return true; }
-			return false;
-		};
 		bool         has_tg = false;
 		bool         has_dg = false;
 		FitGpuChoice eff_tg = FitGpuChoice::Metal;
@@ -1114,21 +1152,13 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		for (size_t i = 0u; i < m.extra_args.size(); ++i) {
 			const std::string &a = m.extra_args[i];
 			auto consume_gpu = [&](const char *flag, bool &has_flag, FitGpuChoice &dst) -> int {
-				const size_t n = std::strlen(flag);
-				if (a == flag && i + 1u < m.extra_args.size()) {
-					if (!parse_gpu_str(m.extra_args[i + 1u], dst))
-						return -EINVAL;
-					has_flag = true;
-					++i;
-					return 1;
-				}
-				if (a.size() > n + 1u && a.compare(0u, n, flag) == 0 && a[n] == '=') {
-					if (!parse_gpu_str(a.substr(n + 1u), dst))
-						return -EINVAL;
-					has_flag = true;
-					return 1;
-				}
-				return 0;
+				if (a != flag)
+					return 0;
+				if (i + 1u >= m.extra_args.size() || !parse_gpu_name(m.extra_args[i + 1u], dst))
+					return -EINVAL;
+				has_flag = true;
+				++i;
+				return 1;
 			};
 			int rc_g = consume_gpu("--target-gpu", has_tg, eff_tg);
 			if (rc_g < 0)
