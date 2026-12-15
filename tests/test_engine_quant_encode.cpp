@@ -338,6 +338,73 @@ void test_ggml_encoders()
 		CHECK(compute_max_abs(src, dst) < 1e-5, "GGML MXFP4 exact grid round-trip");
 	}
 
+	/* Q4_K negative-shifted & constant-negative sub-blocks (Round 1 regression) */
+	{
+		std::vector<float> neg(256u, 0.0f);
+		/* Sub-block 0: constant -2.5f; Sub-block 1: narrow [-5.1f, -5.0f]; Sub-block 2..7: [-0.5, 0.5] */
+		for (int i = 0; i < 32; i++)
+			neg[i] = -2.5f;
+		for (int i = 0; i < 32; i++)
+			neg[32 + i] = -5.1f + 0.1f * (static_cast<float>(i) / 31.0f);
+		for (int i = 64; i < 256; i++)
+			neg[i] = 0.5f * std::sin(static_cast<float>(i) * 0.17f);
+		std::vector<uint8_t> blk(ggml_row_nbytes(GgmlType::Q4_K, 256u), 0u);
+		CHECK(quant_encode_row_ggml(GgmlType::Q4_K, neg.data(), 256u, blk.data()) == 0,
+		      "Q4_K encodes negative-shifted sub-blocks");
+		std::vector<float> dst(256u, 0.0f);
+		dequantize_row(GgmlType::Q4_K, blk.data(), 256u, dst.data());
+		double err_const = 0.0;
+		for (int i = 0; i < 32; i++)
+			err_const = std::max(err_const, std::fabs(static_cast<double>(dst[i] - (-2.5f))));
+		double err_narrow = 0.0;
+		for (int i = 32; i < 64; i++)
+			err_narrow = std::max(err_narrow, std::fabs(static_cast<double>(dst[i] - neg[i])));
+		CHECK(err_const < 0.06, "Q4_K constant negative sub-block stays accurate");
+		CHECK(err_narrow < 0.02, "Q4_K narrow negative sub-block [-5.1,-5.0] does not collapse");
+		CHECK(dst[63] - dst[32] > 0.05f, "Q4_K narrow negative sub-block preserves spread");
+	}
+
+	/* Tiny normals/subnormals and extreme finite FP32 outliers (Round 1 UBSan/overflow regression) */
+	for (GgmlType gt : {GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::MXFP4, GgmlType::Q4_K,
+			    GgmlType::Q6_K}) {
+		const uint32_t K = 256u;
+		std::vector<float> tiny(K, 0.0f);
+		tiny[0] = 1.5e-38f;
+		tiny[1] = -1.5e-38f;
+		tiny[2] = 2.0f * std::numeric_limits<float>::denorm_min();
+		tiny[3] = -2.0f * std::numeric_limits<float>::denorm_min();
+		std::vector<uint8_t> blk(ggml_row_nbytes(gt, K), 0u);
+		std::vector<float> dst(K, 0.0f);
+		CHECK(quant_encode_row_ggml(gt, tiny.data(), K, blk.data()) == 0,
+		      "GGML encoder handles tiny normals/subnormals");
+		dequantize_row(gt, blk.data(), K, dst.data());
+		bool all_finite = true;
+		for (float v : dst) {
+			if (!std::isfinite(v))
+				all_finite = false;
+		}
+		CHECK(all_finite, "GGML tiny normal/subnormal decodes finite");
+
+		std::vector<float> huge(K, 0.0f);
+		huge[0] = 1.786e16f;
+		huge[1] = -1.786e16f;
+		huge[2] = std::numeric_limits<float>::max();
+		huge[3] = -std::numeric_limits<float>::max();
+		huge[4] = 4.5e15f;
+		huge[5] = -4.5e15f;
+		CHECK(quant_encode_row_ggml(gt, huge.data(), K, blk.data()) == 0,
+		      "GGML encoder handles huge finite outliers without UB");
+		dequantize_row(gt, blk.data(), K, dst.data());
+		all_finite = true;
+		for (float v : dst) {
+			if (!std::isfinite(v))
+				all_finite = false;
+		}
+		CHECK(all_finite, "GGML huge outlier decodes finite");
+		CHECK(dst[2] > 0.0f && dst[3] < 0.0f,
+		      "GGML huge outliers preserve sign (no int wraparound)");
+	}
+
 	/* Error cases */
 	float dummy[100] = {};
 	uint8_t out[512] = {};
@@ -376,8 +443,43 @@ void test_float_rows_and_allowlist()
 	      "output excluded by default");
 	CHECK(is_quantizable_canonical_tensor("output.weight", 2u, 256u, 32u, false, true),
 	      "output included when opted in");
+	/* Float row edge cases: K=0 nullptr safety, NaN/Inf sanitization, BF16 +/-FLT_MAX clamp */
+	quant_encode_float_row(nullptr, 0u, PlaneDtype::F32, nullptr);
+	quant_decode_float_row(nullptr, PlaneDtype::F32, 0u, nullptr);
+	{
+		const std::vector<float> edge = {
+			std::numeric_limits<float>::quiet_NaN(),
+			std::numeric_limits<float>::infinity(),
+			-std::numeric_limits<float>::infinity(),
+			std::numeric_limits<float>::max(),
+			-std::numeric_limits<float>::max(),
+		};
+		for (PlaneDtype dt : {PlaneDtype::F32, PlaneDtype::F16, PlaneDtype::BF16}) {
+			const size_t eb = (dt == PlaneDtype::F32) ? 4u : 2u;
+			std::vector<uint8_t> buf(edge.size() * eb, 0u);
+			std::vector<float> dst(edge.size(), 0.0f);
+			quant_encode_float_row(edge.data(), static_cast<uint32_t>(edge.size()), dt,
+					       buf.data());
+			quant_decode_float_row(buf.data(), dt, static_cast<uint32_t>(edge.size()),
+					       dst.data());
+			bool ok = true;
+			for (float v : dst) {
+				if (!std::isfinite(v))
+					ok = false;
+			}
+			CHECK(ok, "float row encoder produces only finite outputs for NaN/Inf/FLT_MAX");
+			CHECK(dst[0] == 0.0f && dst[1] == 0.0f && dst[2] == 0.0f,
+			      "float row encoder sanitizes NaN/Inf to 0");
+			CHECK(dst[3] > 0.0f && dst[4] < 0.0f,
+			      "float row encoder clamps +/-FLT_MAX to finite signed extremes");
+		}
+	}
+
 	CHECK(!is_quantizable_canonical_tensor("blk.0.attn_q.weight", 2u, 100u, 64u, false, false),
 	      "unaligned K excluded");
+	CHECK(!is_quantizable_canonical_tensor("blk.0.attn_q.weight", 2u, 0x100000000ull, 32u, false,
+					       false),
+	      "K > UINT32_MAX excluded");
 }
 
 } /* namespace */

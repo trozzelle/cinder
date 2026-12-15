@@ -24,6 +24,7 @@ namespace cinder {
 namespace {
 
 constexpr float kFp16MaxFinite = 65504.0f;
+constexpr float kBf16MaxFinite = 0x1.fep+127f; /* largest finite BF16 (0x7F7F) */
 
 inline void write_u32_le(uint8_t *p, uint32_t v)
 {
@@ -75,7 +76,8 @@ inline uint8_t compute_mxfp4_e8m0(const float *x)
 		return 127u; /* 2^0 = 1.0f for all-zero blocks */
 	const int exp_unbiased = static_cast<int>(
 		std::ceil(std::log2(static_cast<double>(amax) / 6.0)));
-	return static_cast<uint8_t>(std::clamp(exp_unbiased + 127, 0, 254));
+	/* Clamp to 252 (2^125) so max E2M1 magnitude 6 * 2^125 (~2.55e38) stays finite in FP32. */
+	return static_cast<uint8_t>(std::clamp(exp_unbiased + 127, 0, 252));
 }
 
 void encode_row_q8_0(const float *src, uint32_t K, uint8_t *dst_blk)
@@ -167,92 +169,97 @@ void encode_row_mxfp4_ggml(const float *src, uint32_t K, uint8_t *dst_blk)
 }
 
 /*
- * Fast 2-pass affine sub-block quantizer for Q4_K (matching llama.cpp make_qkx2_quants
- * semantics: non-negative scale & min offset `-min_v >= 0`, refined by weighted L2 fit).
+ * Fast affine sub-block quantizer for Q4_K (matching llama.cpp make_qkx2_quants
+ * semantics: non-negative scale & min offset `-min_v >= 0`, refined by L2 fit
+ * in double precision to avoid FP32 overflow/NaN on tiny or huge spans).
  */
-void fit_q4k_subblock(const float *x, float &out_scale, float &out_min)
+void fit_q4k_subblock(const float *x, double &out_scale, double &out_min)
 {
-	float clean[32];
-	float xmin = 0.0f;
-	float xmax = 0.0f;
-	for (int i = 0; i < 32; i++) {
-		const float v = std::isfinite(x[i]) ? x[i] : 0.0f;
-		clean[i] = v;
-		if (v < xmin)
-			xmin = v;
-		if (v > xmax)
-			xmax = v;
+	double clean[32];
+	for (int i = 0; i < 32; i++)
+		clean[i] = std::isfinite(x[i]) ? static_cast<double>(x[i]) : 0.0;
+
+	double xmin = clean[0];
+	double xmax = clean[0];
+	for (int i = 1; i < 32; i++) {
+		if (clean[i] < xmin)
+			xmin = clean[i];
+		if (clean[i] > xmax)
+			xmax = clean[i];
 	}
-	if (xmin > 0.0f)
-		xmin = 0.0f;
-	if (xmax == xmin) {
-		out_scale = 0.0f;
-		out_min = 0.0f;
+	if (xmin > 0.0)
+		xmin = 0.0;
+	const double span = xmax - xmin;
+	if (span <= 0.0 || !std::isfinite(span)) {
+		out_scale = 0.0;
+		out_min = std::max(-xmin, 0.0);
 		return;
 	}
 
-	float iscale = 15.0f / (xmax - xmin);
-	float scale = 1.0f / iscale;
-	float min_val = xmin; /* <= 0 */
+	const double iscale = 15.0 / span;
+	if (!std::isfinite(iscale)) {
+		out_scale = 0.0;
+		out_min = std::max(-xmin, 0.0);
+		return;
+	}
+	double scale = span / 15.0;
+	double min_val = xmin; /* <= 0 */
 
-	uint8_t L[32];
-	float best_mad = 0.0f;
+	double best_mad = 0.0;
+	double sum_x = 0.0;
 	for (int i = 0; i < 32; i++) {
-		const int q = std::clamp(static_cast<int>(std::lrintf(iscale * (clean[i] - xmin))),
-					 0, 15);
-		L[i] = static_cast<uint8_t>(q);
-		const float diff = scale * static_cast<float>(q) + xmin - clean[i];
+		sum_x += clean[i];
+		const double qd = std::clamp(iscale * (clean[i] - xmin), 0.0, 15.0);
+		const long q = std::lrint(qd);
+		const double diff = scale * static_cast<double>(q) + xmin - clean[i];
 		best_mad += diff * diff;
 	}
 
 	/* Refine (scale, min_val) via least-squares fit over candidate shift factors. */
-	float sum_x = 0.0f;
-	for (int i = 0; i < 32; i++)
-		sum_x += clean[i];
-
 	for (int step = 0; step < 3; step++) {
-		const float try_scale =
-			(xmax - xmin) / (15.0f - 0.15f * static_cast<float>(step));
-		if (try_scale <= 0.0f)
+		const double try_scale = span / (15.0 - 0.15 * static_cast<double>(step));
+		if (try_scale <= 0.0 || !std::isfinite(try_scale))
 			continue;
-		const float try_inv = 1.0f / try_scale;
-		float sum_l = 0.0f, sum_l2 = 0.0f, sum_xl = 0.0f;
+		const double try_inv = 1.0 / try_scale;
+		if (!std::isfinite(try_inv))
+			continue;
+		double sum_l = 0.0, sum_l2 = 0.0, sum_xl = 0.0;
 		uint8_t cand_L[32];
 		for (int i = 0; i < 32; i++) {
-			const int q = std::clamp(
-				static_cast<int>(std::lrintf(try_inv * (clean[i] - xmin))), 0, 15);
+			const double qd = std::clamp(try_inv * (clean[i] - xmin), 0.0, 15.0);
+			const long q = std::lrint(qd);
 			cand_L[i] = static_cast<uint8_t>(q);
-			const float fq = static_cast<float>(q);
+			const double fq = static_cast<double>(q);
 			sum_l += fq;
 			sum_l2 += fq * fq;
 			sum_xl += clean[i] * fq;
 		}
-		const float denom = 32.0f * sum_l2 - sum_l * sum_l;
-		if (denom <= 0.0f)
+		const double denom = 32.0 * sum_l2 - sum_l * sum_l;
+		if (denom <= 0.0 || !std::isfinite(denom))
 			continue;
-		float cand_scale = (32.0f * sum_xl - sum_x * sum_l) / denom;
-		float cand_min = (sum_x - cand_scale * sum_l) / 32.0f;
-		if (cand_min > 0.0f) {
-			cand_min = 0.0f;
-			cand_scale = (sum_l2 > 0.0f) ? (sum_xl / sum_l2) : 0.0f;
+		double cand_scale = (32.0 * sum_xl - sum_x * sum_l) / denom;
+		double cand_min = (sum_x - cand_scale * sum_l) / 32.0;
+		if (cand_min > 0.0) {
+			cand_min = 0.0;
+			cand_scale = (sum_l2 > 0.0) ? (sum_xl / sum_l2) : 0.0;
 		}
-		if (cand_scale < 0.0f)
+		if (cand_scale < 0.0 || !std::isfinite(cand_scale) || !std::isfinite(cand_min))
 			continue;
-		float mad = 0.0f;
+		double mad = 0.0;
 		for (int i = 0; i < 32; i++) {
-			const float diff =
-				cand_scale * static_cast<float>(cand_L[i]) + cand_min - clean[i];
+			const double diff =
+				cand_scale * static_cast<double>(cand_L[i]) + cand_min - clean[i];
 			mad += diff * diff;
 		}
-		if (mad < best_mad) {
+		if (std::isfinite(mad) && mad < best_mad) {
 			best_mad = mad;
 			scale = cand_scale;
 			min_val = cand_min;
 		}
 	}
 
-	out_scale = std::max(scale, 0.0f);
-	out_min = std::max(-min_val, 0.0f);
+	out_scale = std::max(scale, 0.0);
+	out_min = std::max(-min_val, 0.0);
 }
 
 void encode_row_q4_k(const float *src, uint32_t K, uint8_t *dst_blk)
@@ -262,10 +269,10 @@ void encode_row_q4_k(const float *src, uint32_t K, uint8_t *dst_blk)
 		const float *x = src + static_cast<size_t>(b) * 256u;
 		uint8_t *blk = dst_blk + static_cast<size_t>(b) * 144u;
 
-		float sub_scales[8];
-		float sub_mins[8];
-		float max_scale = 0.0f;
-		float max_min = 0.0f;
+		double sub_scales[8];
+		double sub_mins[8];
+		double max_scale = 0.0;
+		double max_min = 0.0;
 
 		for (int sb = 0; sb < 8; sb++) {
 			fit_q4k_subblock(x + sb * 32, sub_scales[sb], sub_mins[sb]);
@@ -275,29 +282,30 @@ void encode_row_q4_k(const float *src, uint32_t K, uint8_t *dst_blk)
 				max_min = sub_mins[sb];
 		}
 
-		const float d_raw = std::clamp(max_scale / 63.0f, 0.0f, kFp16MaxFinite);
-		const float dmin_raw = std::clamp(max_min / 63.0f, 0.0f, kFp16MaxFinite);
+		const float d_raw = static_cast<float>(
+			std::clamp(max_scale / 63.0, 0.0, static_cast<double>(kFp16MaxFinite)));
+		const float dmin_raw = static_cast<float>(
+			std::clamp(max_min / 63.0, 0.0, static_cast<double>(kFp16MaxFinite)));
 		const uint16_t d16 = f32_to_f16(d_raw);
 		const uint16_t dmin16 = f32_to_f16(dmin_raw);
-		const float d_eff = f16_to_f32(d16);
-		const float dmin_eff = f16_to_f32(dmin16);
+		const double d_eff = static_cast<double>(f16_to_f32(d16));
+		const double dmin_eff = static_cast<double>(f16_to_f32(dmin16));
 
 		write_u16_le(blk, d16);
 		write_u16_le(blk + 2u, dmin16);
 
 		uint8_t sc_q[8] = {};
 		uint8_t mn_q[8] = {};
-		const float inv_d = (d_eff > 0.0f && std::isfinite(d_eff)) ? (1.0f / d_eff) : 0.0f;
-		const float inv_m =
-			(dmin_eff > 0.0f && std::isfinite(dmin_eff)) ? (1.0f / dmin_eff) : 0.0f;
+		const double inv_d =
+			(d_eff > 0.0 && std::isfinite(d_eff)) ? (1.0 / d_eff) : 0.0;
+		const double inv_m =
+			(dmin_eff > 0.0 && std::isfinite(dmin_eff)) ? (1.0 / dmin_eff) : 0.0;
 
 		for (int sb = 0; sb < 8; sb++) {
-			sc_q[sb] = static_cast<uint8_t>(
-				std::clamp(static_cast<int>(std::lrintf(sub_scales[sb] * inv_d)),
-					   0, 63));
-			mn_q[sb] = static_cast<uint8_t>(
-				std::clamp(static_cast<int>(std::lrintf(sub_mins[sb] * inv_m)),
-					   0, 63));
+			const double sc_f = std::clamp(sub_scales[sb] * inv_d, 0.0, 63.0);
+			const double mn_f = std::clamp(sub_mins[sb] * inv_m, 0.0, 63.0);
+			sc_q[sb] = static_cast<uint8_t>(std::lrint(sc_f));
+			mn_q[sb] = static_cast<uint8_t>(std::lrint(mn_f));
 		}
 
 		/* Exact inverse of get_scale_min_k4() in engine/ggml_dequant.h */
@@ -313,23 +321,26 @@ void encode_row_q4_k(const float *src, uint32_t K, uint8_t *dst_blk)
 
 		uint8_t *qs = blk + 16u;
 		for (int j = 0; j < 4; j++) {
-			const float d1 = d_eff * static_cast<float>(sc_q[2 * j]);
-			const float min1 = dmin_eff * static_cast<float>(mn_q[2 * j]);
-			const float inv1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+			const double d1 = d_eff * static_cast<double>(sc_q[2 * j]);
+			const double min1 = dmin_eff * static_cast<double>(mn_q[2 * j]);
+			const double inv1 = (d1 > 0.0 && std::isfinite(d1)) ? (1.0 / d1) : 0.0;
 
-			const float d2 = d_eff * static_cast<float>(sc_q[2 * j + 1]);
-			const float min2 = dmin_eff * static_cast<float>(mn_q[2 * j + 1]);
-			const float inv2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
+			const double d2 = d_eff * static_cast<double>(sc_q[2 * j + 1]);
+			const double min2 = dmin_eff * static_cast<double>(mn_q[2 * j + 1]);
+			const double inv2 = (d2 > 0.0 && std::isfinite(d2)) ? (1.0 / d2) : 0.0;
 
 			const float *y = x + j * 64;
 			uint8_t *q = qs + j * 32;
 			for (int l = 0; l < 32; l++) {
-				const float v0 = std::isfinite(y[l]) ? y[l] : 0.0f;
-				const float v1 = std::isfinite(y[32 + l]) ? y[32 + l] : 0.0f;
-				const int q0 = std::clamp(
-					static_cast<int>(std::lrintf((v0 + min1) * inv1)), 0, 15);
-				const int q1 = std::clamp(
-					static_cast<int>(std::lrintf((v1 + min2) * inv2)), 0, 15);
+				const double v0 = std::isfinite(y[l]) ? static_cast<double>(y[l])
+								      : 0.0;
+				const double v1 = std::isfinite(y[32 + l])
+							  ? static_cast<double>(y[32 + l])
+							  : 0.0;
+				const long q0 = std::lrint(
+					std::clamp((v0 + min1) * inv1, 0.0, 15.0));
+				const long q1 = std::lrint(
+					std::clamp((v1 + min2) * inv2, 0.0, 15.0));
 				q[l] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
 			}
 		}
@@ -346,56 +357,58 @@ void encode_row_q6_k(const float *src, uint32_t K, uint8_t *dst_blk)
 		uint8_t *qh = blk + 128u;
 		auto *sc = reinterpret_cast<int8_t *>(blk + 192u);
 
-		float sub_scales[16];
-		float max_abs_scale = 0.0f;
-		float max_signed_scale = 0.0f;
+		double sub_scales[16];
+		double max_abs_scale = 0.0;
+		double max_signed_scale = 0.0;
 
 		for (int sb = 0; sb < 16; sb++) {
 			const float *xs = x + sb * 16;
-			float amax = 0.0f;
-			float maxv = 0.0f;
+			double amax = 0.0;
+			double maxv = 0.0;
 			for (int i = 0; i < 16; i++) {
 				if (!std::isfinite(xs[i]))
 					continue;
-				const float a = std::fabs(xs[i]);
+				const double v = static_cast<double>(xs[i]);
+				const double a = std::fabs(v);
 				if (a > amax) {
 					amax = a;
-					maxv = xs[i];
+					maxv = v;
 				}
 			}
-			/* Signed 6-bit integer range is [-32, 31], so maxv / -32.0f covers exact max. */
-			const float ls = (amax > 0.0f) ? (maxv / -32.0f) : 0.0f;
+			/* Signed 6-bit integer range is [-32, 31], so maxv / -32.0 covers exact max. */
+			const double ls = (amax > 0.0) ? (maxv / -32.0) : 0.0;
 			sub_scales[sb] = ls;
-			const float als = std::fabs(ls);
+			const double als = std::fabs(ls);
 			if (als > max_abs_scale) {
 				max_abs_scale = als;
 				max_signed_scale = ls;
 			}
 		}
 
-		const float d_raw =
-			std::clamp(max_signed_scale / -127.0f, -kFp16MaxFinite, kFp16MaxFinite);
+		const float d_raw = static_cast<float>(std::clamp(
+			max_signed_scale / -127.0, -static_cast<double>(kFp16MaxFinite),
+			static_cast<double>(kFp16MaxFinite)));
 		const uint16_t d16 = f32_to_f16(d_raw);
-		const float d_eff = f16_to_f32(d16);
+		const double d_eff = static_cast<double>(f16_to_f32(d16));
 		write_u16_le(blk + 208u, d16);
 
-		const float inv_d =
-			(d_eff != 0.0f && std::isfinite(d_eff)) ? (1.0f / d_eff) : 0.0f;
+		const double inv_d =
+			(d_eff != 0.0 && std::isfinite(d_eff)) ? (1.0 / d_eff) : 0.0;
 		for (int sb = 0; sb < 16; sb++) {
-			sc[sb] = static_cast<int8_t>(std::clamp(
-				static_cast<int>(std::lrintf(sub_scales[sb] * inv_d)), -127, 127));
+			const double sc_f = std::clamp(sub_scales[sb] * inv_d, -127.0, 127.0);
+			sc[sb] = static_cast<int8_t>(std::lrint(sc_f));
 		}
 
 		uint8_t L[256];
 		for (int sb = 0; sb < 16; sb++) {
 			const float *xs = x + sb * 16;
-			const float eff = d_eff * static_cast<float>(sc[sb]);
-			const float inv =
-				(eff != 0.0f && std::isfinite(eff)) ? (1.0f / eff) : 0.0f;
+			const double eff = d_eff * static_cast<double>(sc[sb]);
+			const double inv =
+				(eff != 0.0 && std::isfinite(eff)) ? (1.0 / eff) : 0.0;
 			for (int i = 0; i < 16; i++) {
-				const float v = std::isfinite(xs[i]) ? xs[i] : 0.0f;
-				const int q = std::clamp(
-					static_cast<int>(std::lrintf(v * inv)) + 32, 0, 63);
+				const double v =
+					std::isfinite(xs[i]) ? static_cast<double>(xs[i]) : 0.0;
+				const long q = std::lrint(std::clamp(v * inv, -32.0, 31.0)) + 32L;
 				L[sb * 16 + i] = static_cast<uint8_t>(q);
 			}
 		}
@@ -507,7 +520,9 @@ bool is_quantizable_canonical_tensor(std::string_view canon_name, uint32_t ndims
 				     uint64_t K, uint32_t block_size,
 				     bool quantize_embed, bool quantize_output)
 {
-	if ((ndims != 2u && ndims != 3u) || K == 0u || block_size == 0u || (K % block_size) != 0u)
+	if ((ndims != 2u && ndims != 3u) || K == 0u ||
+	    K > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+	    block_size == 0u || (K % block_size) != 0u)
 		return false;
 	if (canon_name == "token_embd.weight")
 		return quantize_embed && ndims == 2u;
@@ -518,6 +533,8 @@ bool is_quantizable_canonical_tensor(std::string_view canon_name, uint32_t ndims
 
 void quant_decode_float_row(const uint8_t *src, PlaneDtype dt, uint32_t K, float *dst)
 {
+	if (K == 0u || !src || !dst)
+		return;
 	if (dt == PlaneDtype::F32) {
 		std::memcpy(dst, src, static_cast<size_t>(K) * sizeof(float));
 		return;
@@ -537,8 +554,13 @@ void quant_decode_float_row(const uint8_t *src, PlaneDtype dt, uint32_t K, float
 
 void quant_encode_float_row(const float *src, uint32_t K, PlaneDtype dt, uint8_t *dst)
 {
+	if (K == 0u || !src || !dst)
+		return;
 	if (dt == PlaneDtype::F32) {
-		std::memcpy(dst, src, static_cast<size_t>(K) * sizeof(float));
+		for (uint32_t k = 0u; k < K; k++) {
+			const float v = std::isfinite(src[k]) ? src[k] : 0.0f;
+			std::memcpy(dst + static_cast<size_t>(k) * 4u, &v, 4u);
+		}
 		return;
 	}
 	if (dt == PlaneDtype::F16) {
@@ -552,7 +574,9 @@ void quant_encode_float_row(const float *src, uint32_t K, PlaneDtype dt, uint8_t
 	}
 	if (dt == PlaneDtype::BF16) {
 		for (uint32_t k = 0u; k < K; k++) {
-			const float v = std::isfinite(src[k]) ? src[k] : 0.0f;
+			const float v = std::isfinite(src[k])
+					? std::clamp(src[k], -kBf16MaxFinite, kBf16MaxFinite)
+					: 0.0f;
 			write_u16_le(dst + static_cast<size_t>(k) * 2u, f32_to_bf16(v));
 		}
 		return;
