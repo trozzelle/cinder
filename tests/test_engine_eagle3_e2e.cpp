@@ -381,9 +381,53 @@ void test_cli_and_model_fit()
 	target_cfg.vocab_size = 48u;
 	const cinder::EngineOptions fit_opts =
 		e3_engine_opts(gguf.path, ckpt.path, cinder::GpuChoice::Metal);
-	const uint64_t bytes =
+	const uint64_t kv_per_tok = cinder::estimate_eagle3_kv_bytes_per_token(e3_cfg);
+	CHECK(kv_per_tok == 1ull * 2ull * (2ull * 8ull) * 4ull,
+	      "estimate_eagle3_kv_bytes_per_token matches L * 2 * kvd * 4");
+	const uint64_t fixed_bytes =
 		cinder::estimate_eagle3_drafter_bytes(e3_cfg, target_cfg, fit_opts, ckpt.path);
-	CHECK(bytes > 0u, "estimate_eagle3_drafter_bytes returns non-zero footprint");
+	cinder::EngineOptions auto_opts = fit_opts;
+	auto_opts.context_len = 0u;
+	const uint64_t auto_fixed_bytes =
+		cinder::estimate_eagle3_drafter_bytes(e3_cfg, target_cfg, auto_opts, ckpt.path);
+	CHECK(fixed_bytes == auto_fixed_bytes + 128ull * kv_per_tok,
+	      "context_len=0 omits context KV from fixed bytes so auto-context charges it per "
+	      "token");
+	const uint64_t min_scratch_and_logits =
+		17ull * 24ull * 4ull +
+		128ull * (8ull * 32ull + 2ull * 32ull + 2ull * 16ull + 2ull * 64ull) * 4ull +
+		2ull * 32ull * 4ull;
+	CHECK(auto_fixed_bytes > min_scratch_and_logits,
+	      "estimate_eagle3_drafter_bytes accounts for multi-step logits and full Metal/HIP "
+	      "scratch");
+
+	/* Auto-context FitPlan must charge EAGLE-3 per-token KV when shrinking context_len. */
+	cinder::ModelFootprint fp{};
+	fp.total_weight_bytes = 100ull * 1024ull * 1024ull;
+	fp.runtime_overhead_bytes = 32ull * 1024ull * 1024ull;
+	fp.kv_bytes_per_token = 4096ull;
+	fp.max_model_context = 32768u;
+	cinder::HardwareProfile hw{};
+	hw.metal_working_set_bytes = 512ull * 1024ull * 1024ull;
+	cinder::FitRequest req{};
+	req.mode_explicit = true;
+	req.explicit_mode = cinder::FitExecMode::Speculative;
+	req.has_first_gpu = true;
+	req.first_gpu = cinder::FitGpuChoice::Metal;
+	req.has_second_gpu = true;
+	req.second_gpu = cinder::FitGpuChoice::Metal;
+	req.requested_context_len = 0u;
+	req.max_batch_size = 1u;
+	req.spec_draft_sized = true;
+	req.spec_draft_fixed_bytes = 64ull * 1024ull * 1024ull;
+	req.spec_draft_kv_bytes_per_token = 0u;
+	const cinder::FitPlan plan_no_kv = cinder::plan_model_fit(fp, hw, req);
+	req.spec_draft_kv_bytes_per_token = 16384ull;
+	const cinder::FitPlan plan_with_kv = cinder::plan_model_fit(fp, hw, req);
+	CHECK(plan_no_kv.fits && plan_with_kv.fits, "auto-context EAGLE-3 fit plans succeed");
+	CHECK(plan_with_kv.resolved_context_len < plan_no_kv.resolved_context_len,
+	      "auto-context FitPlan shrinks resolved_context_len when charging EAGLE-3 per-token "
+	      "KV");
 }
 
 void test_init_validation()

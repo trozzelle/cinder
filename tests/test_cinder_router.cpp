@@ -2538,6 +2538,34 @@ bool test_eagle3_router_profiles_and_fit()
 		AcquireResult r_te = pool_tight_e3.acquire("spec-e3", 1000u);
 		CHECK(r_te.error == AcquireError::ModelTooLarge,
 		      "target + eagle3 drafter exceeding tight HIP budget returns ModelTooLarge");
+
+		/* Auto context_len (0) charges EAGLE-3 per-token KV across resolved context length. */
+		{
+			RouterConfig auto_cfg = make_spec_pool(large_e3_dir, 28.0);
+			auto_cfg.models[0].context_len = 0u;
+			DevicePoolManager pool_auto(cluster.make_ops());
+			CHECK(pool_auto.init(auto_cfg, &perr) == 0, perr.c_str());
+			AcquireResult r_auto = pool_auto.acquire("spec-e3", 1000u);
+			CHECK(r_auto.ok(),
+			      ("auto-context eagle3 acquire failed: " + r_auto.message).c_str());
+			CHECK(r_auto.plan.resolved_context_len > 4096u,
+			      "auto-context eagle3 resolves > 4096 tokens when headroom allows");
+			CHECK(r_auto.plan.hip_bytes > r_e3.plan.hip_bytes,
+			      "auto-context eagle3 reserves more HIP bytes at larger resolved "
+			      "context");
+			r_auto.lease.release();
+
+			RouterConfig auto_base_cfg = make_spec_pool("", 28.0);
+			auto_base_cfg.models[0].context_len = 0u;
+			DevicePoolManager pool_auto_base(cluster.make_ops());
+			CHECK(pool_auto_base.init(auto_base_cfg, &perr) == 0, perr.c_str());
+			AcquireResult r_ab = pool_auto_base.acquire("spec-e3", 1000u);
+			CHECK(r_ab.ok(), "auto-context baseline acquires");
+			CHECK(r_auto.plan.resolved_context_len < r_ab.plan.resolved_context_len,
+			      "auto-context eagle3 shrinks resolved_context_len relative to "
+			      "baseline");
+			r_ab.lease.release();
+		}
 	}
 
 	std::printf("[PASS] test_eagle3_router_profiles_and_fit\n");

@@ -725,6 +725,9 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 		req.spec_draft_sized = true;
 		req.spec_draft_fixed_bytes =
 			estimate_eagle3_drafter_bytes(e3_cfg, cfg, o, o.eagle3_model_path);
+		if (o.context_len == 0u)
+			req.spec_draft_kv_bytes_per_token =
+				estimate_eagle3_kv_bytes_per_token(e3_cfg);
 		return 0;
 	}
 	case DraftMode::Mtp:
@@ -1624,6 +1627,13 @@ uint64_t estimate_dflash2_drafter_bytes(const DFlash2Config &d2_cfg,
 	return bytes;
 }
 
+uint64_t estimate_eagle3_kv_bytes_per_token(const Eagle3Config &e3_cfg)
+{
+	const uint64_t L = std::max<uint64_t>(e3_cfg.num_hidden_layers, 1ull);
+	const uint64_t kvd = static_cast<uint64_t>(e3_cfg.num_kv_heads) * e3_cfg.head_dim;
+	return L * 2ull * kvd * 4ull;
+}
+
 uint64_t estimate_eagle3_drafter_bytes(const Eagle3Config &e3_cfg, const ModelConfig &target_cfg,
                                        const EngineOptions &opts, const std::string &eagle3_dir)
 {
@@ -1641,10 +1651,14 @@ uint64_t estimate_eagle3_drafter_bytes(const Eagle3Config &e3_cfg, const ModelCo
 		(e3_cfg.effective_draft_vocab() != 0u) ? e3_cfg.effective_draft_vocab() : V;
 	const uint64_t max_pos =
 		(e3_cfg.max_position_embeddings != 0u) ? e3_cfg.max_position_embeddings : 32768ull;
-	const uint64_t ctx =
-		(opts.context_len != 0u) ? static_cast<uint64_t>(opts.context_len) : 4096ull;
-	const uint64_t kv_cap =
-		std::min<uint64_t>(ctx + std::max<uint64_t>(opts.draft_tokens, 16ull), max_pos);
+	const uint64_t draft_cap = std::max<uint64_t>(opts.draft_tokens, 16ull);
+	/* When context_len == 0 (auto), only reserve the in-flight draft tail here; callers add
+	 * estimate_eagle3_kv_bytes_per_token() to size_context_for_headroom(). */
+	const uint64_t kv_tokens =
+		(opts.context_len != 0u)
+			? std::min<uint64_t>(static_cast<uint64_t>(opts.context_len) + draft_cap,
+	                                     max_pos)
+			: std::min<uint64_t>(draft_cap, max_pos);
 	const uint64_t chunk = std::max<uint64_t>(opts.prefill_chunk, spec_max_verify_rows(opts));
 
 	uint64_t bytes = 0u;
@@ -1660,12 +1674,13 @@ uint64_t estimate_eagle3_drafter_bytes(const Eagle3Config &e3_cfg, const ModelCo
 	if (has_head)
 		bytes += DV * H * 2ull;
 	if (DV < V)
-		bytes += DV * 4ull;              /* d2t target ID table (int32) */
-	bytes += L * 2ull * kv_cap * kvd * 4ull; /* EAGLE-3 KV cache (F32) */
+		bytes += DV * 4ull; /* d2t target ID table (int32) */
+	bytes +=
+		kv_tokens * estimate_eagle3_kv_bytes_per_token(e3_cfg); /* EAGLE-3 KV cache (F32) */
 	bytes += chunk * nt * th * 4ull;         /* tap staging buffer (F32) */
-	bytes += DV * 4ull;                      /* draft logits scratch (F32) */
-	bytes += 128ull * (2ull * H + qd + 2ull * kvd + 2ull * I) *
-	         4ull; /* ingest/step scratch (F32) */
+	bytes += (draft_cap + 1ull) * DV * 4ull; /* logits_steps + logits_step */
+	bytes += 128ull * (8ull * H + 2ull * qd + 2ull * kvd + 2ull * I) * 4ull +
+	         2ull * H * 4ull; /* chunk/step scratch + seed_hidden/seed_bak (F32) */
 	return bytes;
 }
 
