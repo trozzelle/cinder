@@ -1903,12 +1903,12 @@ bool test_dflash2_router_profiles_and_fit()
 	} cleanup{dir};
 
 	const std::string models_dir = dir + "/cache";
-	const std::string conf_dir   = dir + "/conf";
-	const std::string d2_dir     = conf_dir + "/dflash2_ckpt";
+	const std::string conf_dir = dir + "/conf";
+	const std::string d2_dir = conf_dir + "/dflash2_ckpt";
 	const std::string target_gguf = conf_dir + "/target.gguf";
-	const std::string draft_gguf  = conf_dir + "/draft.gguf";
-	const std::string mtp_gguf    = conf_dir + "/mtp.gguf";
-	const std::string toml_path   = conf_dir + "/router.toml";
+	const std::string draft_gguf = conf_dir + "/draft.gguf";
+	const std::string mtp_gguf = conf_dir + "/mtp.gguf";
+	const std::string toml_path = conf_dir + "/router.toml";
 
 	std::filesystem::create_directories(models_dir);
 	std::filesystem::create_directories(d2_dir);
@@ -1919,9 +1919,15 @@ bool test_dflash2_router_profiles_and_fit()
 	auto make_d2_config = [](uint32_t hidden, uint32_t inter, uint32_t layers) {
 		return std::string("{\n") +
 		       "  \"architectures\": [\"DFlash2DraftModel\"],\n"
-		       "  \"hidden_size\": " + std::to_string(hidden) + ",\n"
-		       "  \"intermediate_size\": " + std::to_string(inter) + ",\n"
-		       "  \"num_hidden_layers\": " + std::to_string(layers) + ",\n"
+		       "  \"hidden_size\": " +
+		       std::to_string(hidden) +
+		       ",\n"
+		       "  \"intermediate_size\": " +
+		       std::to_string(inter) +
+		       ",\n"
+		       "  \"num_hidden_layers\": " +
+		       std::to_string(layers) +
+		       ",\n"
 		       "  \"num_attention_heads\": 16,\n"
 		       "  \"num_key_value_heads\": 2,\n"
 		       "  \"head_dim\": 128,\n"
@@ -1946,37 +1952,37 @@ bool test_dflash2_router_profiles_and_fit()
 	std::filesystem::create_directories(cached_d2_dir);
 	write_file_str(cached_d2_dir + "/config.json", make_d2_config(2048u, 6144u, 5u));
 	write_file_str(cached_d2_dir + "/cinder-model.json",
-		       "{\"id\":\"owner/qwen-dflash2\",\"format\":\"mlx\",\"entry\":\".\","
-		       "\"revision\":\"rev1\",\"total_bytes\":1024,\"files\":[\"config.json\"]}\n");
+	               "{\"id\":\"owner/qwen-dflash2\",\"format\":\"mlx\",\"entry\":\".\","
+	               "\"revision\":\"rev1\",\"total_bytes\":1024,\"files\":[\"config.json\"]}\n");
 
 	/* 1. Valid DFlash2 config parse + build_child_serve_args + router profile routing */
 	write_file_str(toml_path,
-		       "[router]\n"
-		       "discover_cache = false\n"
-		       "\n"
-		       "[[models]]\n"
-		       "id = \"d2-local\"\n"
-		       "model = \"./target.gguf\"\n"
-		       "mode = \"speculative\"\n"
-		       "draft_mode = \"dflash2\"\n"
-		       "dflash2_model = \"./dflash2_ckpt\"\n"
-		       "draft_tokens = 7\n"
-		       "extra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu\", \"hip\"]\n"
-		       "\n"
-		       "[models.profiles.fast]\n"
-		       "enable_thinking = false\n"
-		       "temperature = 0.25\n"
-		       "\n"
-		       "[[models]]\n"
-		       "id = \"d2-cached\"\n"
-		       "model = \"./target.gguf\"\n"
-		       "mode = \"speculative\"\n"
-		       "draft_mode = \"dflash2\"\n"
-		       "dflash2_model = \"owner/qwen-dflash2\"\n"
-		       "extra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu\", \"hip\"]\n");
+	               "[router]\n"
+	               "discover_cache = false\n"
+	               "\n"
+	               "[[models]]\n"
+	               "id = \"d2-local\"\n"
+	               "model = \"./target.gguf\"\n"
+	               "mode = \"speculative\"\n"
+	               "draft_mode = \"dflash2\"\n"
+	               "dflash2_model = \"./dflash2_ckpt\"\n"
+	               "draft_tokens = 7\n"
+	               "extra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu\", \"hip\"]\n"
+	               "\n"
+	               "[models.profiles.fast]\n"
+	               "enable_thinking = false\n"
+	               "temperature = 0.25\n"
+	               "\n"
+	               "[[models]]\n"
+	               "id = \"d2-cached\"\n"
+	               "model = \"./target.gguf\"\n"
+	               "mode = \"speculative\"\n"
+	               "draft_mode = \"dflash2\"\n"
+	               "dflash2_model = \"owner/qwen-dflash2\"\n"
+	               "extra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu\", \"hip\"]\n");
 	{
 		RouterConfig cfg;
-		std::string  err;
+		std::string err;
 		CHECK(load_router_config(toml_path, models_dir, false, cfg, &err) == 0,
 		      ("valid dflash2 config must load: " + err).c_str());
 		CHECK(cfg.models.size() == 2u, "two dflash2 models loaded");
@@ -1991,11 +1997,12 @@ bool test_dflash2_router_profiles_and_fit()
 		CHECK(!m1.pending_pull, "cached dflash2 model not pending_pull");
 
 		FitPlan plan;
-		plan.chosen_mode          = FitExecMode::Speculative;
-		plan.first_gpu            = FitGpuChoice::Hip;
-		plan.second_gpu           = FitGpuChoice::Hip;
+		plan.chosen_mode = FitExecMode::Speculative;
+		plan.first_gpu = FitGpuChoice::Hip;
+		plan.second_gpu = FitGpuChoice::Hip;
 		plan.resolved_context_len = 8192u;
-		const std::vector<std::string> argv = build_child_serve_args(m0, plan, "/run/d2.port");
+		const std::vector<std::string> argv =
+			build_child_serve_args(m0, plan, "/run/d2.port");
 		auto has_pair = [&](const char *flag, const std::string &val) {
 			for (size_t i = 0u; i + 1u < argv.size(); ++i) {
 				if (argv[i] == flag && argv[i + 1u] == val)
@@ -2008,7 +2015,8 @@ bool test_dflash2_router_profiles_and_fit()
 		};
 		CHECK(has_pair("--mode", "speculative"), "child args emit --mode speculative");
 		CHECK(has_pair("--draft-mode", "dflash2"), "child args emit --draft-mode dflash2");
-		CHECK(has_pair("--dflash2-model", m0.dflash2_model_path), "child args emit --dflash2-model");
+		CHECK(has_pair("--dflash2-model", m0.dflash2_model_path),
+		      "child args emit --dflash2-model");
 		CHECK(has_pair("--draft-tokens", "7"), "child args emit --draft-tokens");
 		CHECK(has_pair("--target-gpu", "hip") && has_pair("--draft-gpu", "hip"),
 		      "child args forward --target-gpu/--draft-gpu");
@@ -2019,99 +2027,138 @@ bool test_dflash2_router_profiles_and_fit()
 		cfg.port = 0u;
 		MockCluster cluster;
 		RouterServerOptions opts;
-		opts.config                  = cfg;
+		opts.config = cfg;
 		opts.enable_daemon_telemetry = false;
 		CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
 		CHECK(srv.start(&err) == 0, ("dflash2 router start failed: " + err).c_str());
 		auto r = http_request(srv.bound_port(), "POST", "/v1/chat/completions",
-				      "{\"model\":\"d2-local:fast\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
-		CHECK(r.status == 200,
-		      ("d2-local:fast routes with status 200 (got " + std::to_string(r.status) + ": " + r.body + ")").c_str());
+		                      "{\"model\":\"d2-local:fast\",\"messages\":[{\"role\":"
+		                      "\"user\",\"content\":\"hi\"}]}");
+		CHECK(r.status == 200, ("d2-local:fast routes with status 200 (got " +
+		                        std::to_string(r.status) + ": " + r.body + ")")
+		                               .c_str());
 		auto child = cluster.child_for("d2-local");
 		CHECK(child != nullptr, "d2-local child spawned");
 		JsonValue fwd;
-		CHECK(json_parse(child->last_body, fwd) == 0 && fwd["model"].as_string() == "d2-local" &&
-			      fwd["temperature"].as_double() == 0.25,
+		CHECK(json_parse(child->last_body, fwd) == 0 &&
+		              fwd["model"].as_string() == "d2-local" &&
+		              fwd["temperature"].as_double() == 0.25,
 		      "d2-local:fast profile overlay applied");
 		srv.stop();
 	}
 
 	/* 2. Missing dflash2_model and invalid draft_mode rejections */
 	auto expect_bad = [&](const std::string &toml_body, int want_rc, const std::string &substr,
-			      bool auto_pull = false) {
+	                      bool auto_pull = false) {
 		write_file_str(toml_path, toml_body);
 		RouterConfig bad_cfg;
-		std::string  bad_err;
-		const int    rc = load_router_config(toml_path, models_dir, auto_pull, bad_cfg, &bad_err);
-		CHECK(rc == want_rc, ("unexpected rc for: " + toml_body + " got=" + std::to_string(rc) + " err=" + bad_err).c_str());
+		std::string bad_err;
+		const int rc =
+			load_router_config(toml_path, models_dir, auto_pull, bad_cfg, &bad_err);
+		CHECK(rc == want_rc, ("unexpected rc for: " + toml_body +
+		                      " got=" + std::to_string(rc) + " err=" + bad_err)
+		                             .c_str());
 		CHECK(bad_err.find(substr) != std::string::npos,
 		      ("expected '" + substr + "' in err: " + bad_err).c_str());
 		return true;
 	};
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"dflash2\"\n",
-			-EINVAL, "draft_mode = \"dflash2\" requires 'dflash2_model'"))
+	if (!expect_bad(
+		    "[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"dflash2\"\n",
+		    -EINVAL, "draft_mode = \"dflash2\" requires 'dflash2_model'"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"\"\n",
-			-EINVAL, "'dflash2_model' must not be empty"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = "
+	                "\"dflash2\"\ndflash2_model = \"\"\n",
+	                -EINVAL, "'dflash2_model' must not be empty"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\n",
-			-EINVAL, "draft_mode = \"dflash2\" requires mode = \"speculative\""))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = "
+	                "\"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\n",
+	                -EINVAL, "draft_mode = \"dflash2\" requires mode = \"speculative\""))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--target-gpu\", \"metal\", \"--draft-gpu\", \"hip\"]\n",
-			-EINVAL, "matching --target-gpu and --draft-gpu"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = "
+	                "\"./dflash2_ckpt\"\nextra_args = [\"--target-gpu\", \"metal\", "
+	                "\"--draft-gpu\", \"hip\"]\n",
+	                -EINVAL, "matching --target-gpu and --draft-gpu"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./missing_d2\"\nextra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu\", \"hip\"]\n",
-			-ENOENT, "does not exist"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = "
+	                "\"./missing_d2\"\nextra_args = [\"--target-gpu\", \"hip\", "
+	                "\"--draft-gpu\", \"hip\"]\n",
+	                -ENOENT, "does not exist"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"bogus\"\n",
-			-EINVAL, "external, mtp or dflash2"))
+	if (!expect_bad(
+		    "[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"bogus\"\n",
+		    -EINVAL, "external, mtp or dflash2"))
 		return false;
 
 	/* 3. Mismatched draft_mode and conflicting drafter key rejections */
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndflash2_model = \"./dflash2_ckpt\"\n",
-			-EINVAL, "'dflash2_model' requires draft_mode = \"dflash2\""))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndflash2_model = "
+	                "\"./dflash2_ckpt\"\n",
+	                -EINVAL, "'dflash2_model' requires draft_mode = \"dflash2\""))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"external\"\ndflash2_model = \"./dflash2_ckpt\"\n",
-			-EINVAL, "'dflash2_model' requires draft_mode = \"dflash2\""))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = "
+	                "\"external\"\ndflash2_model = \"./dflash2_ckpt\"\n",
+	                -EINVAL, "'dflash2_model' requires draft_mode = \"dflash2\""))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"mtp\"\ndflash2_model = \"./dflash2_ckpt\"\n",
-			-EINVAL, "'dflash2_model' requires draft_mode = \"dflash2\""))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = "
+	                "\"mtp\"\ndflash2_model = \"./dflash2_ckpt\"\n",
+	                -EINVAL, "'dflash2_model' requires draft_mode = \"dflash2\""))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\ndraft_model = \"./draft.gguf\"\n",
-			-EINVAL, "'draft_model' cannot be used with draft_mode = \"dflash2\""))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = "
+	                "\"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\ndraft_model = "
+	                "\"./draft.gguf\"\n",
+	                -EINVAL, "'draft_model' cannot be used with draft_mode = \"dflash2\""))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nmtp_model = \"./mtp.gguf\"\n",
-			-EINVAL, "'mtp_model' cannot be used with draft_mode = \"dflash2\""))
+	if (!expect_bad(
+		    "[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = "
+		    "\"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nmtp_model = \"./mtp.gguf\"\n",
+		    -EINVAL, "'mtp_model' cannot be used with draft_mode = \"dflash2\""))
 		return false;
 
 	/* 4. --dflash2-model and malformed two-token GPU/prefill-chunk flags in extra_args rejection */
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nextra_args = [\"--dflash2-model\", \"./dflash2_ckpt\"]\n",
-			-EINVAL, "set it with the 'dflash2_model' key instead"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nextra_args = "
+	                "[\"--dflash2-model\", \"./dflash2_ckpt\"]\n",
+	                -EINVAL, "set it with the 'dflash2_model' key instead"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nextra_args = [\"--dflash2-model=./dflash2_ckpt\"]\n",
-			-EINVAL, "set it with the 'dflash2_model' key instead"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nextra_args = "
+	                "[\"--dflash2-model=./dflash2_ckpt\"]\n",
+	                -EINVAL, "set it with the 'dflash2_model' key instead"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--target-gpu=metal\", \"--draft-gpu\", \"metal\"]\n",
-			-EINVAL, "two-token '--target-gpu <value>'"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = "
+	                "\"./dflash2_ckpt\"\nextra_args = [\"--target-gpu=metal\", "
+	                "\"--draft-gpu\", \"metal\"]\n",
+	                -EINVAL, "two-token '--target-gpu <value>'"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu=hip\"]\n",
-			-EINVAL, "two-token '--draft-gpu <value>'"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = "
+	                "\"./dflash2_ckpt\"\nextra_args = [\"--target-gpu\", \"hip\", "
+	                "\"--draft-gpu=hip\"]\n",
+	                -EINVAL, "two-token '--draft-gpu <value>'"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu\", \"hip\", \"--prefill-chunk=64\"]\n",
-			-EINVAL, "two-token '--prefill-chunk <value>'"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = "
+	                "\"./dflash2_ckpt\"\nextra_args = [\"--target-gpu\", \"hip\", "
+	                "\"--draft-gpu\", \"hip\", \"--prefill-chunk=64\"]\n",
+	                -EINVAL, "two-token '--prefill-chunk <value>'"))
 		return false;
-	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = \"./dflash2_ckpt\"\nextra_args = [\"--draft-gpu\", \"hip\", \"--target-gpu\"]\n",
-			-EINVAL, "'--target-gpu' in extra_args requires a following value"))
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"dflash2\"\ndflash2_model = "
+	                "\"./dflash2_ckpt\"\nextra_args = [\"--draft-gpu\", \"hip\", "
+	                "\"--target-gpu\"]\n",
+	                -EINVAL, "'--target-gpu' in extra_args requires a following value"))
 		return false;
 	/* Same-device Metal DFlash2 placement remains accepted by router config validation. */
 	{
-		write_file_str(toml_path,
-			       "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"d2-metal\"\n"
-			       "model = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = \"dflash2\"\n"
-			       "dflash2_model = \"./dflash2_ckpt\"\n"
-			       "extra_args = [\"--target-gpu\", \"metal\", \"--draft-gpu\", \"metal\"]\n");
+		write_file_str(
+			toml_path,
+			"[router]\ndiscover_cache = false\n\n[[models]]\nid = \"d2-metal\"\n"
+			"model = \"./target.gguf\"\nmode = \"speculative\"\ndraft_mode = "
+			"\"dflash2\"\n"
+			"dflash2_model = \"./dflash2_ckpt\"\n"
+			"extra_args = [\"--target-gpu\", \"metal\", \"--draft-gpu\", \"metal\"]\n");
 		RouterConfig metal_cfg;
-		std::string  metal_err;
+		std::string metal_err;
 		CHECK(load_router_config(toml_path, models_dir, false, metal_cfg, &metal_err) == 0,
 		      ("same-device Metal dflash2 config must load: " + metal_err).c_str());
 	}
@@ -2133,12 +2180,13 @@ bool test_dflash2_router_profiles_and_fit()
 	{
 		write_file_str(toml_path, uncached_tomls);
 		RouterConfig pend_cfg;
-		std::string  err;
+		std::string err;
 		CHECK(load_router_config(toml_path, models_dir, true, pend_cfg, &err) == 0,
 		      ("auto-pull dflash2 config must load: " + err).c_str());
 		CHECK(pend_cfg.models.size() == 1u && pend_cfg.models[0].pending_pull,
 		      "uncached dflash2_model marks pending_pull = true");
-		CHECK(!pend_cfg.models[0].model_path.empty() && pend_cfg.models[0].dflash2_model_path.empty(),
+		CHECK(!pend_cfg.models[0].model_path.empty() &&
+		              pend_cfg.models[0].dflash2_model_path.empty(),
 		      "pending dflash2_model_path stays empty until pulled");
 
 		/* Simulate pulling owner/uncached-dflash2 into models_dir before the first request arrives,
@@ -2146,8 +2194,8 @@ bool test_dflash2_router_profiles_and_fit()
 		pend_cfg.port = 0u;
 		MockCluster cluster;
 		RouterServerOptions opts;
-		opts.config                  = pend_cfg;
-		opts.allow_auto_pull         = true;
+		opts.config = pend_cfg;
+		opts.allow_auto_pull = true;
 		opts.enable_daemon_telemetry = false;
 		CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
 		CHECK(srv.start(&err) == 0, ("pending_pull router start failed: " + err).c_str());
@@ -2155,12 +2203,15 @@ bool test_dflash2_router_profiles_and_fit()
 		const std::string pulled_dir = models_dir + "/owner--uncached-dflash2";
 		std::filesystem::create_directories(pulled_dir);
 		write_file_str(pulled_dir + "/config.json", make_d2_config(2048u, 6144u, 5u));
-		write_file_str(pulled_dir + "/cinder-model.json",
-			       "{\"id\":\"owner/uncached-dflash2\",\"format\":\"mlx\",\"entry\":\".\","
-			       "\"revision\":\"main\",\"total_bytes\":2048,\"files\":[\"config.json\"]}\n");
+		write_file_str(
+			pulled_dir + "/cinder-model.json",
+			"{\"id\":\"owner/uncached-dflash2\",\"format\":\"mlx\",\"entry\":\".\","
+			"\"revision\":\"main\",\"total_bytes\":2048,\"files\":[\"config.json\"]}"
+			"\n");
 
 		auto r = http_request(srv.bound_port(), "POST", "/v1/chat/completions",
-				      "{\"model\":\"d2-pull\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+		                      "{\"model\":\"d2-pull\",\"messages\":[{\"role\":\"user\","
+		                      "\"content\":\"hi\"}]}");
 		CHECK(r.status == 200, "request resolves pending dflash2_model and succeeds");
 		srv.stop();
 	}
@@ -2172,7 +2223,7 @@ bool test_dflash2_router_profiles_and_fit()
 		write_file_str(large_d2_dir + "/config.json", make_d2_config(4096u, 8192u, 6u));
 
 		DFlash2Config d2_cfg;
-		std::string   d2_err;
+		std::string d2_err;
 		CHECK(parse_dflash2_config(large_d2_dir, d2_cfg, &d2_err) == 0, d2_err.c_str());
 		CHECK(d2_cfg.hidden_size == 4096u && d2_cfg.num_hidden_layers == 6u,
 		      "parsed large synthetic dflash2 config");
@@ -2184,18 +2235,18 @@ bool test_dflash2_router_profiles_and_fit()
 			RouterConfig pcfg;
 			pcfg.models_dir = models_dir;
 			RouterModelConfig m;
-			m.id                 = "spec-d2";
-			m.model              = "/mock/target-18g.gguf";
-			m.model_path         = "/mock/target-18g.gguf";
-			m.mode_auto          = false;
-			m.mode               = FitExecMode::Speculative;
-			m.context_len        = 4096u;
-			m.max_batch_size     = 1u;
+			m.id = "spec-d2";
+			m.model = "/mock/target-18g.gguf";
+			m.model_path = "/mock/target-18g.gguf";
+			m.mode_auto = false;
+			m.mode = FitExecMode::Speculative;
+			m.context_len = 4096u;
+			m.max_batch_size = 1u;
 			m.hip_vram_budget_gb = hip_budget_gb;
-			m.extra_args         = {"--target-gpu", "hip", "--draft-gpu", "hip"};
+			m.extra_args = {"--target-gpu", "hip", "--draft-gpu", "hip"};
 			if (!dflash2_path.empty()) {
-				m.draft_mode         = "dflash2";
-				m.dflash2_model      = dflash2_path;
+				m.draft_mode = "dflash2";
+				m.dflash2_model = dflash2_path;
 				m.dflash2_model_path = dflash2_path;
 			}
 			pcfg.models.push_back(m);
@@ -2209,8 +2260,8 @@ bool test_dflash2_router_profiles_and_fit()
 		CHECK(r_base.ok() && r_base.plan.chosen_mode == FitExecMode::Speculative,
 		      "baseline same-GPU speculative acquires");
 		CHECK(r_base.plan.first_gpu == FitGpuChoice::Hip &&
-			      r_base.plan.second_gpu == FitGpuChoice::Hip &&
-			      r_base.plan.metal_bytes == 0u,
+		              r_base.plan.second_gpu == FitGpuChoice::Hip &&
+		              r_base.plan.metal_bytes == 0u,
 		      "--target-gpu/--draft-gpu propagate to same-GPU speculative FitRequest");
 		r_base.lease.release();
 
@@ -2221,7 +2272,8 @@ bool test_dflash2_router_profiles_and_fit()
 			CHECK(pool_eq.init(eq_cfg, &perr) == 0, perr.c_str());
 			AcquireResult r_eq = pool_eq.acquire("spec-d2", 1000u);
 			CHECK(r_eq.ok() && r_eq.plan.first_gpu == FitGpuChoice::Metal,
-			      "DevicePoolManager ignores = form --target-gpu=hip and uses two-token convention");
+			      "DevicePoolManager ignores = form --target-gpu=hip and uses "
+			      "two-token convention");
 			r_eq.lease.release();
 		}
 
@@ -2230,7 +2282,7 @@ bool test_dflash2_router_profiles_and_fit()
 		AcquireResult r_d2 = pool_d2.acquire("spec-d2", 1000u);
 		CHECK(r_d2.ok(), ("dflash2 speculative acquire failed: " + r_d2.message).c_str());
 		CHECK(r_d2.plan.hip_bytes > r_base.plan.hip_bytes + 1ull * kGiB &&
-			      r_d2.plan.metal_bytes == 0u,
+		              r_d2.plan.metal_bytes == 0u,
 		      "dflash2_model_path drafter bytes added to same-GPU HIP reservation");
 		r_d2.lease.release();
 
@@ -2242,7 +2294,8 @@ bool test_dflash2_router_profiles_and_fit()
 		r_tb.lease.release();
 
 		DevicePoolManager pool_tight_d2(cluster.make_ops());
-		CHECK(pool_tight_d2.init(make_spec_pool(large_d2_dir, 23.0), &perr) == 0, perr.c_str());
+		CHECK(pool_tight_d2.init(make_spec_pool(large_d2_dir, 23.0), &perr) == 0,
+		      perr.c_str());
 		AcquireResult r_td = pool_tight_d2.acquire("spec-d2", 1000u);
 		CHECK(r_td.error == AcquireError::ModelTooLarge,
 		      "target + dflash2 drafter exceeding tight HIP budget returns ModelTooLarge");
@@ -2252,10 +2305,11 @@ bool test_dflash2_router_profiles_and_fit()
 		std::filesystem::create_directories(broken_d2_dir);
 		write_file_str(broken_d2_dir + "/config.json", "{}");
 		DevicePoolManager pool_broken(cluster.make_ops());
-		CHECK(pool_broken.init(make_spec_pool(broken_d2_dir, 28.0), &perr) == 0, perr.c_str());
+		CHECK(pool_broken.init(make_spec_pool(broken_d2_dir, 28.0), &perr) == 0,
+		      perr.c_str());
 		AcquireResult r_broken = pool_broken.acquire("spec-d2", 1000u);
 		CHECK(r_broken.error == AcquireError::LoadFailed &&
-			      r_broken.message.find("DFlash2 checkpoint") != std::string::npos,
+		              r_broken.message.find("DFlash2 checkpoint") != std::string::npos,
 		      "broken dflash2 config.json fails pool inspection");
 	}
 
