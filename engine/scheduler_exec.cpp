@@ -5558,6 +5558,8 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 	bool used_compact = false;
 	const auto t_verify_0 = SteadyClock::now();
 	rc = eng_.primary_->bind_thread();
+	if (rc == 0 && eng_.cfg_.needs_ple_tokens())
+		rc = eng_.primary_->set_ple_tokens_batched(items.data(), all_tokens.data(), total_items);
 	if (rc == 0)
 		rc = eng_.primary_->embed_tokens(all_tokens.data(), total_items);
 	if (rc == 0) {
