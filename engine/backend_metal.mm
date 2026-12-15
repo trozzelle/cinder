@@ -2100,6 +2100,37 @@ public:
 					    SlotBatchSpec::batched(slot_ids, positions, n_items));
 	}
 
+	int run_layer_range_verify_batched(uint32_t layer_start,
+					   uint32_t layer_end,
+					   const BatchItem *items,
+					   uint32_t n_items) override
+	{
+		clear_pending_multimodal();
+		if (n_items == 0u)
+			return 0;
+		if (cfg_.is_bidirectional())
+			return -ENOTSUP;
+		if (experts_only_ || max_slots_ == 0u || max_seq_len_ == 0u)
+			return -EINVAL;
+		bool has_repeated = false;
+		int vrc = validate_verify_batch_items(items, n_items, max_slots(), max_seq_len_,
+						      &has_repeated);
+		if (vrc != 0)
+			return vrc;
+		if (has_repeated && !model_supports_verify_batched(cfg_))
+			return -ENOTSUP;
+		if (int src = ensure_scratch(n_items); src != 0)
+			return src;
+
+		std::vector<uint32_t> slot_ids(n_items);
+		std::vector<uint32_t> positions(n_items);
+		unpack_batch_items(items, n_items, slot_ids.data(), positions.data());
+
+		return run_layer_range_impl(
+			layer_start, layer_end,
+			SlotBatchSpec::batched(slot_ids.data(), positions.data(), n_items));
+	}
+
 	int run_layer_range_impl(uint32_t layer_start,
 				 uint32_t layer_end,
 				 const SlotBatchSpec &spec)
@@ -7983,12 +8014,12 @@ private:
 			return 0;
 		if (!spec.is_batched())
 			return state_coord_.ensure_writable_slot_blocks(spec.slot_id, spec.pos, spec.n_tokens);
-		BatchItem items[kMaxBatchSlots];
+		std::vector<BatchItem> items(spec.n_tokens);
 		for (uint32_t i = 0u; i < spec.n_tokens; i++) {
 			items[i].slot_id = spec.batch_slot_ids[i];
 			items[i].pos     = spec.batch_positions[i];
 		}
-		return state_coord_.ensure_writable_batch_blocks(items, spec.n_tokens);
+		return state_coord_.ensure_writable_batch_blocks(items.data(), spec.n_tokens);
 	}
 
 	int sync_block_tables()
@@ -8534,13 +8565,13 @@ private:
 			} else {
 				/* RoPE position = max(0, kv_pos + mrope_delta); KV writes / lengths keep spec.pos. */
 				uint32_t        rope_pos = spec.pos;
-				uint32_t        rope_batch[kMaxBatchSlots];
 				std::vector<uint32_t> rope_tok;
 				const uint32_t *rope_bp  = nullptr;
 				if (batched) {
+					rope_tok.resize(n_tokens);
 					for (uint32_t i = 0u; i < n_tokens; i++)
-						rope_batch[i] = rope_position(spec.batch_slot_ids[i], spec.batch_positions[i]);
-					rope_bp = rope_batch;
+						rope_tok[i] = rope_position(spec.batch_slot_ids[i], spec.batch_positions[i]);
+					rope_bp = rope_tok.data();
 				} else {
 					const int64_t delta = spec.slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[spec.slot_id] : 0;
 					if (n_tokens > 1u && delta < 0 && static_cast<int64_t>(spec.pos) + delta < 0) {

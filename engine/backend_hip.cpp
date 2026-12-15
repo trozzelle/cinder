@@ -1166,8 +1166,8 @@ public:
 			return rc;
 
 		dummy_buf_           = alloc_zero_dev(16u);
-		batch_slots_buf_     = alloc_zero_dev(static_cast<size_t>(kMaxBatchSlots) * sizeof(uint32_t));
-		batch_positions_buf_ = alloc_zero_dev(static_cast<size_t>(kMaxBatchSlots) * sizeof(uint32_t));
+		batch_slots_buf_     = alloc_zero_dev(static_cast<size_t>(kMaxVerifyBatchItems) * sizeof(uint32_t));
+		batch_positions_buf_ = alloc_zero_dev(static_cast<size_t>(kMaxVerifyBatchItems) * sizeof(uint32_t));
 		if (!dummy_buf_ || !batch_slots_buf_ || !batch_positions_buf_)
 			return -ENOMEM;
 
@@ -2531,6 +2531,25 @@ public:
 				    const BatchItem *items,
 				    uint32_t n_items) override
 	{
+		return run_layer_range_batched_impl(layer_start, layer_end, items, n_items,
+						    /*allow_verify_runs=*/false);
+	}
+
+	int run_layer_range_verify_batched(uint32_t layer_start,
+					   uint32_t layer_end,
+					   const BatchItem *items,
+					   uint32_t n_items) override
+	{
+		return run_layer_range_batched_impl(layer_start, layer_end, items, n_items,
+						    /*allow_verify_runs=*/true);
+	}
+
+	int run_layer_range_batched_impl(uint32_t layer_start,
+					 uint32_t layer_end,
+					 const BatchItem *items,
+					 uint32_t n_items,
+					 bool allow_verify_runs)
+	{
 		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
@@ -2539,9 +2558,15 @@ public:
 			return -EINVAL;
 		if (states_.size() != layers_.size() || max_slots_ == 0u || max_seq_len_ == 0u)
 			return -EINVAL;
-		int vrc = validate_batch_items(items, n_items, max_slots_, max_seq_len_, true);
+		bool has_repeated = false;
+		int vrc = allow_verify_runs
+				  ? validate_verify_batch_items(items, n_items, max_slots_, max_seq_len_,
+								&has_repeated)
+				  : validate_batch_items(items, n_items, max_slots_, max_seq_len_, true);
 		if (vrc != 0)
 			return vrc;
+		if (has_repeated && !model_supports_verify_batched(cfg_))
+			return -ENOTSUP;
 		if (scratch_tokens_ < n_items || !hidden_buf_)
 			return -EINVAL;
 		if (has_gemma4_ple_ && !scope_gemma4_ple_all_disabled(n_items, true) &&
@@ -2572,14 +2597,14 @@ public:
 			return run_layers_graphed(layer_start, layer_end, items[0].slot_id, items[0].pos);
 		}
 
-		uint32_t slot_ids[kMaxBatchSlots];
-		uint32_t positions[kMaxBatchSlots];
+		std::vector<uint32_t> slot_ids(n_items);
+		std::vector<uint32_t> positions(n_items);
 		for (uint32_t i = 0u; i < n_items; i++) {
 			slot_ids[i]  = items[i].slot_id;
 			positions[i] = items[i].pos;
 		}
 
-		int rc = upload_batch_meta(slot_ids, positions, n_items);
+		int rc = upload_batch_meta(slot_ids.data(), positions.data(), n_items);
 		if (rc != 0)
 			return rc;
 		if (need_paged) {
@@ -2596,12 +2621,12 @@ public:
 			auto &st         = states_[idx];
 
 			if (want_scope) {
-				rc = run_instrumented_layer(l, lw, st, 0u, n_items, 0u, slot_ids, positions, nullptr,
-							    true, /*batched=*/true);
+				rc = run_instrumented_layer(l, lw, st, 0u, n_items, 0u, slot_ids.data(),
+							    positions.data(), nullptr, true, /*batched=*/true);
 			} else {
 				void *next_norm_w = next_layer_fused_norm_w(l, layer_end, lw);
-				rc = run_full_layer_impl(lw, st, 0u, n_items, 0u, slot_ids, positions, false, nullptr,
-							 nullptr, pre_attn_norm_done, next_norm_w);
+				rc = run_full_layer_impl(lw, st, 0u, n_items, 0u, slot_ids.data(), positions.data(),
+							 false, nullptr, nullptr, pre_attn_norm_done, next_norm_w);
 				pre_attn_norm_done = (next_norm_w != nullptr);
 			}
 			if (rc != 0)
@@ -6983,11 +7008,11 @@ private:
 	{
 		if (n_items == 0u)
 			return 0;
-		if (!slot_ids || !positions || n_items > kMaxBatchSlots)
+		if (!slot_ids || !positions || n_items > kMaxVerifyBatchItems)
 			return -EINVAL;
 		const size_t bytes = static_cast<size_t>(n_items) * sizeof(uint32_t);
 		const bool   mrope = cfg_.has_mrope();
-		uint32_t     rope_pos[kMaxBatchSlots];
+		uint32_t     rope_pos[kMaxVerifyBatchItems];
 		if (mrope) {
 			for (uint32_t i = 0u; i < n_items; i++)
 				rope_pos[i] = rope_position(slot_ids[i], positions[i]);
@@ -7020,7 +7045,7 @@ private:
 		if (mrope) {
 			if (!batch_rope_positions_buf_) {
 				batch_rope_positions_buf_ =
-					alloc_zero_dev(static_cast<size_t>(kMaxBatchSlots) * sizeof(uint32_t));
+					alloc_zero_dev(static_cast<size_t>(kMaxVerifyBatchItems) * sizeof(uint32_t));
 				if (!batch_rope_positions_buf_) {
 					(void)sync();
 					return -ENOMEM;
@@ -13244,9 +13269,9 @@ private:
 	mutable bool type_ids_pending_ = false;
 	mutable bool         batch_meta_pending_  = false;
 	uint32_t             batch_meta_cached_n_ = 0u;
-	uint32_t             host_batch_slots_[kMaxBatchSlots]{};
-	uint32_t             host_batch_positions_[kMaxBatchSlots]{};
-	uint32_t             host_batch_rope_positions_[kMaxBatchSlots]{};
+	uint32_t             host_batch_slots_[kMaxVerifyBatchItems]{};
+	uint32_t             host_batch_positions_[kMaxVerifyBatchItems]{};
+	uint32_t             host_batch_rope_positions_[kMaxVerifyBatchItems]{};
 	void                *batch_slots_buf_     = nullptr;
 	void                *batch_positions_buf_ = nullptr;
 	void                *batch_rope_positions_buf_ = nullptr; /* MRoPE models: max(0, pos + mrope_delta) per item */
