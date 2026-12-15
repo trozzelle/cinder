@@ -689,6 +689,13 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 	std::unique_ptr<ModelStore> draft_store;
 	ModelConfig                 draft_cfg;
 	switch (o.draft_mode) {
+	case DraftMode::Ngram: {
+		if (!o.draft_tokens_explicit)
+			o.draft_tokens = 8u;
+		req.spec_draft_sized       = true;
+		req.spec_draft_fixed_bytes = 0u;
+		return 0;
+	}
 	case DraftMode::DFlash2: {
 		if (o.dflash2_model_path.empty())
 			return 0; /* init refuses the launch */

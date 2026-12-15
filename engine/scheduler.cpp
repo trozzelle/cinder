@@ -1218,7 +1218,9 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 			const uint64_t per_block_bytes = n_hip_full * static_cast<uint64_t>(kKvBlockSize) *
 							 kv_pool_token_bytes(cfg, opts);
 			const double budget_bytes = resolve_discrete_budget_bytes(
-				opts, opts.mode == ExecMode::SingleCuda);
+				opts, opts.mode == ExecMode::SingleCuda ||
+					      (opts.mode == ExecMode::Speculative &&
+					       opts.target_gpu == GpuChoice::Cuda));
 			const uint64_t floor_tokens = std::max<uint64_t>(
 				static_cast<uint64_t>(ctx_len), slots * 256ull);
 			if (per_block_bytes > 0u) {
@@ -1972,6 +1974,7 @@ void DualGpuEngine::shutdown()
 	prefill_decode_slot_stride_ = 0u;
 	same_gpu_spec_              = false;
 	dflash2_tap_layers_.clear();
+	spec_hold_cost_curve_.reset();
 	effective_kv_seq_limit_     = 0u;
 	{
 		std::lock_guard<std::mutex> lk(kv_stats_mu_);
@@ -2267,6 +2270,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	if (opts_.draft_tokens == 0u)
 		opts_.draft_tokens = 4u;
 
+	if (opts_.mode == ExecMode::Speculative && opts_.draft_mode == DraftMode::Ngram)
+		opts_.draft_gpu = opts_.target_gpu;
 	const bool cuda_in_dual_mode =
 		(opts_.mode == ExecMode::LayerSplit &&
 	         (opts_.first_gpu == GpuChoice::Cuda || opts_.second_gpu == GpuChoice::Cuda)) ||
@@ -2274,7 +2279,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	         (opts_.first_gpu == GpuChoice::Cuda || opts_.second_gpu == GpuChoice::Cuda)) ||
 		((opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::PrefillAccel) &&
 	         (opts_.prefill_gpu == GpuChoice::Cuda || opts_.decode_gpu == GpuChoice::Cuda)) ||
-		(opts_.mode == ExecMode::Speculative &&
+		(opts_.mode == ExecMode::Speculative && opts_.draft_mode != DraftMode::Ngram &&
 	         (opts_.draft_gpu == GpuChoice::Cuda || opts_.target_gpu == GpuChoice::Cuda));
 	if (cuda_in_dual_mode) {
 		set_err(err, std::string("CUDA backend supports single-cuda mode only; ") +
@@ -2983,6 +2988,70 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	}
 
 	case ExecMode::Speculative: {
+		if (opts_.draft_mode == DraftMode::Ngram) {
+			/* Standalone zero-weight prompt-copy n-gram drafter on the target device. */
+			same_gpu_spec_ = true;
+			opts_.draft_gpu = opts_.target_gpu;
+			if (!opts_.draft_tokens_explicit)
+				opts_.draft_tokens = 8u;
+
+			primary_ = make_backend(opts_.target_gpu, err);
+			if (!primary_) {
+				shutdown();
+				return -EIO;
+			}
+			if (opts_.target_gpu == GpuChoice::Cuda) {
+				opts_.cuda_vram_budget_gb = resolve_auto_cuda_budget_gb(
+					opts_.cuda_vram_budget_gb,
+					discrete_total_vram_bytes(opts_.target_gpu, primary_.get()));
+			} else {
+				resolve_auto_hip_budget(opts_, hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
+			}
+			const bool target_discrete =
+				(opts_.target_gpu == GpuChoice::Hip || opts_.target_gpu == GpuChoice::Cuda);
+			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+				cfg_, opts_,
+				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+							    target_discrete, 0u, cfg_.n_layers, true, true),
+				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+			if (opts_.target_gpu == GpuChoice::Metal) {
+				const uint64_t metal_estimate = estimate_metal_side_bytes(
+					opts_, full_model_side(*store_, cfg_, effective_slots_,
+							       spec_max_verify_rows(opts_), pool_tokens));
+				const uint64_t metal_budget =
+					metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get());
+				rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode,
+								       opts_.split_layer, opts_.expert_ratio, err);
+				if (rc != 0) {
+					shutdown();
+					return rc;
+				}
+			}
+
+			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+			if (rc != 0) {
+				set_err(err, "speculative ngram target load_model failed (" + std::to_string(rc) + ")");
+				shutdown();
+				return rc;
+			}
+			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk
+			                                                   : kDefaultPrefillChunk;
+			const KvPoolConfig ng_kv_cfg{opts_.context_len,
+			                             effective_slots_,
+			                             pool_tokens,
+			                             opts_.kv_type_k,
+			                             opts_.kv_type_v,
+			                             opts_.state_format,
+			                             opts_.resolved_cached_state_format(),
+			                             pchunk};
+			rc = primary_->alloc_state_paged(ng_kv_cfg);
+			if (rc != 0) {
+				set_err(err, "speculative ngram alloc_state_paged failed (" + std::to_string(rc) + ")");
+				shutdown();
+				return rc;
+			}
+			break;
+		}
 		if (opts_.draft_mode == DraftMode::DFlash2) {
 			if (opts_.dflash2_model_path.empty()) {
 				set_err(err, "--draft-mode dflash2 requires --dflash2-model <checkpoint dir>");
@@ -3721,6 +3790,20 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		return -EINVAL;
 	}
 
+	if (opts_.mode == ExecMode::Speculative) {
+		if (!opts_.adaptive_draft_explicit && !opts_.draft_tokens_explicit &&
+		    opts_.target_gpu != GpuChoice::Cpu) {
+			opts_.adaptive_draft.enabled = true;
+		}
+		spec_hold_cost_curve_.reset();
+		spec_hold_cost_curve_.default_draft_ratio =
+			(opts_.draft_mode == DraftMode::Ngram)
+				? 0.0
+				: ((opts_.draft_mode == DraftMode::DFlash2) ? 0.08 : 0.12);
+		spec_hold_cost_curve_.draft_cost_parallel =
+			(opts_.draft_mode == DraftMode::DFlash2 || opts_.draft_mode == DraftMode::Ngram);
+	}
+
 	if (!cfg_.is_bidirectional() && opts_.prefix_cache_slots > 0u &&
 	    opts_.prefix_cache_mb > 0u) {
 		PrefixCacheConfig pcfg;
@@ -3788,6 +3871,57 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			primary_->prepare_head_screen(hs_reserve);
 		if (secondary_ && opts_.mode != ExecMode::Speculative)
 			secondary_->prepare_head_screen(hs_reserve);
+	}
+
+	if (opts_.mode == ExecMode::Speculative && opts_.spec_calibrate_hold_costs && primary_ &&
+	    !cfg_.is_bidirectional() && primary_->bind_thread() == 0) {
+		static constexpr uint32_t kProbeWidths[] = {1u, 2u, 4u, 8u, 16u};
+		const uint32_t max_w = std::min<uint32_t>(
+			{SpecHoldCostCurve::kMaxWidth, spec_max_verify_rows(opts_),
+			 std::max<uint32_t>(1u, opts_.context_len / 2u)});
+		const bool try_head_screen =
+			(opts_.head_screen != HeadScreenMode::Off) && !opts_.dump_logits;
+		const uint32_t hs_top_k =
+			std::clamp<uint32_t>(opts_.top_k > 0u ? opts_.top_k : 1u, 1u, kCompactLogitMaxK);
+		std::vector<int32_t>         probe_toks(max_w, 0);
+		std::vector<CompactLogitRow> probe_compact(max_w);
+		std::vector<float>           probe_logits;
+		for (uint32_t m : kProbeWidths) {
+			if (m > max_w)
+				continue;
+			primary_->reset_slot(0u);
+			const auto t0 = std::chrono::steady_clock::now();
+			int prc = 0;
+			if (cfg_.needs_ple_tokens())
+				prc = primary_->set_ple_tokens(probe_toks.data(), 0u, m);
+			if (prc == 0)
+				prc = primary_->embed_tokens(probe_toks.data(), m);
+			if (prc == 0)
+				prc = primary_->run_layer_range(0u, cfg_.n_layers, 0u, m);
+			if (prc == 0) {
+				if (try_head_screen) {
+					prc = primary_->final_norm_and_lm_head_topk(
+						m, false, hs_top_k, probe_compact.data());
+					if (prc == -ENOTSUP) {
+						if (probe_logits.size() < static_cast<size_t>(max_w) * cfg_.vocab_size)
+							probe_logits.resize(static_cast<size_t>(max_w) * cfg_.vocab_size);
+						prc = primary_->final_norm_and_lm_head(m, false, probe_logits.data());
+					}
+				} else {
+					if (probe_logits.size() < static_cast<size_t>(max_w) * cfg_.vocab_size)
+						probe_logits.resize(static_cast<size_t>(max_w) * cfg_.vocab_size);
+					prc = primary_->final_norm_and_lm_head(m, false, probe_logits.data());
+				}
+			}
+			if (prc == 0)
+				prc = primary_->sync();
+			const auto t1 = std::chrono::steady_clock::now();
+			primary_->reset_slot(0u);
+			if (prc == 0) {
+				const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+				spec_hold_cost_curve_.record_verify_ms(m, ms);
+			}
+		}
 	}
 
 	init_exec_state();

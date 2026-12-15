@@ -1449,7 +1449,8 @@ struct DualGpuEngine::ExecState::SlotCtx {
 	bool   mtp_has_prev_h       = false;
 	size_t cur_mtp_h_offset     = 0u;
 	bool   dflash2_taps         = false; /* DFlash2 tap capture is armed on the target backend for this slot */
-	PromptCopyMatcher copy_matcher;      /* hybrid prompt-copy history: processed tokens + [cur_tok] */
+	PromptCopyMatcher       copy_matcher;  /* hybrid/ngram prompt-copy history: processed tokens + [cur_tok] */
+	AdaptiveDraftController adaptive_ctrl; /* empirical hold_costs adaptive depth controller */
 	std::shared_ptr<const PrefixCacheEntry>
 		pd_prefix_entry; /* matched RAM/SSD snapshot for disagg primary restore */
 
@@ -1475,6 +1476,7 @@ struct DualGpuEngine::ExecState::SlotCtx {
 		cur_mtp_h_offset     = 0u;
 		dflash2_taps         = false;
 		copy_matcher.reset();
+		adaptive_ctrl.reset(0u);
 		pd_prefix_entry.reset();
 	}
 };
@@ -2493,8 +2495,11 @@ void DualGpuEngine::ExecState::disable_spec_history_mode(SlotCtx &slot)
  */
 bool DualGpuEngine::ExecState::hybrid_copy_enabled(const SlotCtx &slot) const
 {
-	return slot.speculative_eligible && slot.id == 0u && eng_.opts_.mode == ExecMode::Speculative &&
-	       eng_.opts_.draft_mode != DraftMode::External && eng_.opts_.hybrid_draft.enable_prompt_copy;
+	if (!slot.speculative_eligible || slot.id != 0u || eng_.opts_.mode != ExecMode::Speculative)
+		return false;
+	if (eng_.opts_.draft_mode == DraftMode::Ngram)
+		return true;
+	return eng_.opts_.draft_mode != DraftMode::External && eng_.opts_.hybrid_draft.enable_prompt_copy;
 }
 
 void DualGpuEngine::ExecState::feed_copy_history(SlotCtx &slot, const int32_t *tokens, size_t count)
@@ -3968,6 +3973,11 @@ int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, u
 void DualGpuEngine::ExecState::arm_solo_spec_slot0(SlotCtx &slot)
 {
 	const bool is_external = (eng_.opts_.draft_mode == DraftMode::External);
+	AdaptiveDraftConfig acfg = eng_.opts_.adaptive_draft;
+	acfg.max_k = std::min<uint32_t>(acfg.max_k, eng_.opts_.draft_tokens);
+	slot.adaptive_ctrl.configure(acfg);
+	slot.adaptive_ctrl.set_cost_curve(eng_.spec_hold_cost_curve_);
+	slot.adaptive_ctrl.reset(eng_.opts_.draft_tokens);
 	/* One history slot per row of the widest verify pass: the anchor plus the neural drafts or a prompt-copy window. */
 	const uint32_t hist_slots = spec_max_verify_rows(eng_.opts_);
 	if (eng_.primary_->bind_thread() == 0 &&
@@ -4862,7 +4872,7 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 		rc = eng_.secondary_->bind_thread();
 		if (rc == 0) {
 			if (commit_idx == K) {
-				if (slot.draft_zero_replay)
+				if (K > 0u && slot.draft_zero_replay)
 					rc = eng_.secondary_->commit_recurrent_slot(K - 1u);
 				const int32_t last_d = verify_tokens[K];
 				if (rc == 0 && eng_.draft_cfg_.needs_ple_tokens())
@@ -4907,6 +4917,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 {
 	const bool is_mtp      = (eng_.opts_.draft_mode == DraftMode::Mtp);
 	const bool is_dflash2  = (eng_.opts_.draft_mode == DraftMode::DFlash2);
+	const bool is_ngram    = (eng_.opts_.draft_mode == DraftMode::Ngram);
 	const bool is_external = (eng_.opts_.draft_mode == DraftMode::External);
 	ComputeBackend *draft  = eng_.draft_backend();
 	const uint32_t V = eng_.cfg_.vocab_size;
@@ -4924,13 +4935,24 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 						      (MACRDNA_METAL_PAGE_SIZE - sizeof(uint32_t)) /
 						      sizeof(int32_t))
 					    : eng_.opts_.draft_tokens;
-	uint32_t K = std::min<uint32_t>(
+	const uint32_t hard_max_k = std::min<uint32_t>(
 		{eng_.opts_.draft_tokens, remaining, ctx_left > 1u ? (ctx_left - 1u) : 0u, max_pkt_k});
 
-	if (K == 0u) {
+	if (hard_max_k == 0u) {
 		/* Only 1 context slot left: run 1 normal batched decode step on slot 0 */
 		transition_slot0_from_spec(slot);
 		return run_decode_batch({0u}, err);
+	}
+
+	uint32_t K = hard_max_k;
+	bool     adaptive_backed_off = false;
+	if (eng_.opts_.adaptive_draft.enabled) {
+		const uint32_t adapt_k = slot.adaptive_ctrl.current_k(
+			count_active_slots(), eng_.opts_.hybrid_draft.max_spec_concurrency);
+		if (adapt_k < K) {
+			K = adapt_k;
+			adaptive_backed_off = (K == 0u);
+		}
 	}
 
 	int rc = apply_loras_for_step(slot.item.resolved_loras, /*include_primary=*/true,
@@ -4978,7 +5000,38 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	 */
 	TokenConstraint *constraint = slot.item.req.constraint.get();
 	ScopedConstraintCheckpoint window(constraint);
-	if (is_dflash2) {
+	const auto t_draft_0 = SteadyClock::now();
+	bool       ngram_miss = false;
+	if (K == 0u) {
+		/* Adaptive backoff to plain 1-token verify: skip drafter, keep slot eligible & probe timer active. */
+		verify_tokens_.resize(1u);
+		draft_probs_.clear();
+	} else if (is_ngram) {
+		hybrid_drafts_.resize(K);
+		const size_t n_ng = slot.copy_matcher.propose_continuation(
+			eng_.opts_.ngram_min_match, hybrid_drafts_.data(), K);
+		K = static_cast<uint32_t>(n_ng);
+		ngram_miss = (K == 0u);
+		verify_tokens_.resize(K + 1u);
+		if (stochastic)
+			draft_probs_.resize(K);
+		for (uint32_t i = 0u; i < K; i++) {
+			const int32_t d = hybrid_drafts_[i];
+			verify_tokens_[i + 1u] = d;
+			if (stochastic) {
+				draft_probs_[i].assign(V, 0.0f);
+				if (d >= 0 && static_cast<uint32_t>(d) < V)
+					draft_probs_[i][static_cast<size_t>(d)] = 1.0f;
+			}
+			if (constraint && (!constraint->accept_token(d) || eng_.tok_.is_eos(d))) {
+				K = i + 1u;
+				verify_tokens_.resize(K + 1u);
+				if (stochastic)
+					draft_probs_.resize(K);
+				break;
+			}
+		}
+	} else if (is_dflash2) {
 		/* One parallel block-diffusion pass over the committed taps drafts every row at once. */
 		std::string d2_err;
 		rc = draft->run_dflash2_draft_block(slot.cur_tok, slot.pos, K, neural_drafts_, nullptr, &d2_err);
@@ -5066,7 +5119,12 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	 * the neural drafts, so one verify pass covers up to hybrid_draft.max_verify_window drafts. Only exact greedy
 	 * rounds use it; a stochastic or grammar-constrained round keeps the neural drafts.
 	 */
-	if (!stochastic && !constraint && hybrid_copy_enabled(slot) &&
+	const auto   t_draft_1 = SteadyClock::now();
+	const double draft_ms  = (K > 0u && !is_ngram)
+					 ? std::chrono::duration<double, std::milli>(t_draft_1 - t_draft_0).count()
+					 : 0.0;
+
+	if (!stochastic && !constraint && !is_ngram && K > 0u && hybrid_copy_enabled(slot) &&
 	    K < eng_.opts_.hybrid_draft.max_verify_window) {
 		const uint32_t max_k = std::min<uint32_t>(
 			{spec_max_verify_rows(eng_.opts_) - 1u, remaining, ctx_left > 1u ? (ctx_left - 1u) : 0u});
@@ -5086,6 +5144,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	const uint32_t spec_compact_topk = compact_topk_needed(
 		slot.item.req, slot.samp, slot.eff_opts, eng_.opts_.head_screen, eng_.opts_.dump_logits);
 	bool spec_used_compact = false;
+	const auto t_verify_0 = SteadyClock::now();
 	rc = eng_.primary_->bind_thread();
 	if (rc == 0 && eng_.cfg_.needs_ple_tokens())
 		rc = eng_.primary_->set_ple_tokens(verify_tokens_.data(), slot.pos, K + 1u);
@@ -5103,6 +5162,8 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		set_err(err, "speculative target verify failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
+	const auto   t_verify_1 = SteadyClock::now();
+	const double verify_ms  = std::chrono::duration<double, std::milli>(t_verify_1 - t_verify_0).count();
 
 	uint32_t n_accepted = 0u;
 	int32_t bonus_tok = 0;
@@ -5123,9 +5184,17 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 					  target_p_, residual_p_, n_accepted, bonus_tok);
 	}
 
-	slot.stats.spec_rounds++;
-	slot.stats.spec_drafted  += K;
-	slot.stats.spec_accepted += n_accepted;
+	if (K > 0u) {
+		slot.stats.spec_rounds++;
+		slot.stats.spec_drafted  += K;
+		slot.stats.spec_accepted += n_accepted;
+	}
+	if (K > 0u || adaptive_backed_off || ngram_miss) {
+		if (!ngram_miss)
+			slot.adaptive_ctrl.observe_round(K, n_accepted, draft_ms, verify_ms);
+		else if (verify_ms > 0.0)
+			slot.adaptive_ctrl.observe_round(0u, 0u, 0.0, verify_ms);
+	}
 
 	eng_.refresh_kv_pool_stats();
 	bool done = false;

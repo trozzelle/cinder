@@ -224,6 +224,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/thinking_budget.o \
 	$(ENGINE_OBJ_DIR)/scope_lens.o \
 	$(ENGINE_OBJ_DIR)/draft_hybrid.o \
+	$(ENGINE_OBJ_DIR)/spec_adaptive.o \
 	$(ENGINE_OBJ_DIR)/scheduler.o \
 	$(ENGINE_OBJ_DIR)/scheduler_exec.o \
 	$(ENGINE_VISION_OBJS) \
@@ -377,7 +378,8 @@ ASAN_ENGINE_CPU_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_backend_cpu.o \
 	$(ASAN_OBJ_DIR)/engine_inkling2_model.o \
 	$(ASAN_OBJ_DIR)/engine_inkling2_cpu.o \
-	$(ASAN_OBJ_DIR)/engine_draft_hybrid.o
+	$(ASAN_OBJ_DIR)/engine_draft_hybrid.o \
+	$(ASAN_OBJ_DIR)/engine_spec_adaptive.o
 
 ASAN_VISION_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_vision_image.o \
@@ -708,6 +710,10 @@ $(ASAN_DIR)/test_engine_draft_hybrid: $(ASAN_OBJ_DIR)/test_cpp_test_engine_draft
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 
+$(ASAN_DIR)/test_engine_spec_adaptive: $(ASAN_OBJ_DIR)/test_cpp_test_engine_spec_adaptive.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_spec_adaptive.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_dflash2: $(ASAN_OBJ_DIR)/test_cpp_test_engine_dflash2.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_dflash2.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -1004,6 +1010,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_moe_grouping \
 	$(ASAN_DIR)/test_engine_prefill_math \
 	$(ASAN_DIR)/test_engine_draft_hybrid \
+	$(ASAN_DIR)/test_engine_spec_adaptive \
 	$(ASAN_DIR)/test_engine_dflash2 \
 	$(ASAN_DIR)/test_engine_kv_pool \
 	$(ASAN_DIR)/test_prefix_disk_store \
@@ -1844,6 +1851,10 @@ $(ENGINE_OBJ_DIR)/draft_hybrid.o: engine/draft_hybrid.cpp engine/draft_hybrid.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/spec_adaptive.o: engine/spec_adaptive.cpp engine/spec_adaptive.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/scheduler_exec.o: engine/scheduler_exec.cpp engine/scheduler.h engine/scope_types.h engine/scope_lens.h engine/token_constraint.h engine/prefix_cache.h engine/reasoning_parser.h engine/sampling.h engine/backend.h engine/tokenizer.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -2350,6 +2361,13 @@ build/test_engine_prefill_math: tests/test_engine_prefill_math.cpp engine/prefil
 build/test_engine_draft_hybrid: tests/test_engine_draft_hybrid.cpp engine/draft_hybrid.h $(ENGINE_OBJ_DIR)/draft_hybrid.o
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_draft_hybrid.cpp $(ENGINE_OBJ_DIR)/draft_hybrid.o -o $@
+	@echo "Built $@"
+
+build/test_engine_spec_adaptive: tests/test_engine_spec_adaptive.cpp tests/mini_gguf.h engine/spec_adaptive.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_spec_adaptive.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/test_engine_dflash2: tests/test_engine_dflash2.cpp tests/mini_gguf.h engine/dflash2_model.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
