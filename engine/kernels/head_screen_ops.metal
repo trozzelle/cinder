@@ -42,6 +42,8 @@ inline void hs_simd_argmax_lowidx(thread float &v, thread uint &idx)
 inline uint hs_tg_sum_u32(uint v, threadgroup uint *sh_u32, uint sg, uint lane, uint n_sg)
 {
 	const uint wv = simd_sum(v);
+	/* Wait for any prior caller's reads of sh_u32[0] across all simdgroups before overwriting. */
+	threadgroup_barrier(mem_flags::mem_threadgroup);
 	if (lane == 0u)
 		sh_u32[sg] = wv;
 	threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -109,6 +111,8 @@ inline void hs_eval_4b_xnorm(device const float  *xm,
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 	out_hat4  = acc4;
 	out_xnorm = sh_red[4];
+	/* Ensure all simdgroups finish reading sh_red[4] before callers reuse sh_red[4..7]. */
+	threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 /* -------------------------------------------------------------------------- */
