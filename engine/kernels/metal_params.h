@@ -1789,9 +1789,9 @@ struct Eagle3CaptureTapParams {
 struct Eagle3HeadNormRopeParams {
 	cinder_u32 n_heads;
 	cinder_u32 head_dim;
-	float      eps;
+	float eps;
 	cinder_u32 pos0;
-	float      rope_theta;
+	float rope_theta;
 	cinder_u32 has_norm;
 	cinder_u32 rope_neox;
 	cinder_u32 pad0;
@@ -1800,7 +1800,7 @@ struct Eagle3HeadNormRopeParams {
 struct Eagle3ConcatNormParams {
 	cinder_u32 n_rows;
 	cinder_u32 H;
-	float      eps;
+	float eps;
 	cinder_u32 has_input_ln_w;
 	cinder_u32 has_hidden_norm_w;
 	cinder_u32 pad0;
