@@ -38,6 +38,70 @@ inline bool flash_attn_prefill_eligible(uint32_t n_tokens, uint32_t head_dim, bo
 	       (head_dim == 64u || head_dim == 128u || head_dim == 256u);
 }
 
+inline constexpr uint32_t kFlashSplitKMinBlocksPerSplit = 16u; /* 256 KV tokens per split */
+inline constexpr uint64_t kMaxFlashSplitKBytes          = 32ull * 1024ull * 1024ull;
+
+/*
+ * Maximum Split-K splits whose partial O ([n_items, n_heads, n_splits, head_dim] FP32) and
+ * (m, l) ([n_items, n_heads, n_splits] float2) buffers fit within `cap_bytes`.
+ */
+inline uint32_t flash_splitk_max_splits_for_bytes(uint64_t cap_bytes,
+						  uint32_t n_items,
+						  uint32_t n_heads,
+						  uint32_t head_dim,
+						  uint32_t max_split_k = 32u)
+{
+	if (cap_bytes == 0u || n_items == 0u || n_heads == 0u || head_dim == 0u || max_split_k == 0u)
+		return 0u;
+	const uint64_t per_head_bytes =
+		static_cast<uint64_t>(head_dim) * sizeof(float) + 2ull * sizeof(float);
+	uint64_t ih              = 0u;
+	uint64_t per_split_bytes = 0u;
+	if (__builtin_mul_overflow(static_cast<uint64_t>(n_items), static_cast<uint64_t>(n_heads), &ih) ||
+	    __builtin_mul_overflow(ih, per_head_bytes, &per_split_bytes) ||
+	    per_split_bytes == 0u)
+		return 0u;
+	const uint64_t fits = cap_bytes / per_split_bytes;
+	return static_cast<uint32_t>(std::min<uint64_t>(fits, static_cast<uint64_t>(max_split_k)));
+}
+
+/*
+ * Occupancy-aware Split-K selector for tiled FlashAttention prefill.
+ * Returns n_splits in [2, min(max_splits_by_buf, max_split_k)] when the single-pass
+ * (n_heads * ceil(n_items / tile_br)) grid under-occupies `target_wg` and the active KV
+ * span covers at least two kFlashSplitKMinBlocksPerSplit chunks; otherwise returns 1.
+ */
+inline uint32_t choose_flash_split_k(uint32_t eff_kv_tokens,
+				     uint32_t n_heads,
+				     uint32_t n_items,
+				     uint32_t tile_br,
+				     uint32_t target_wg,
+				     uint32_t max_splits_by_buf,
+				     uint32_t max_split_k = 32u)
+{
+	if (n_heads == 0u || n_items == 0u || tile_br == 0u || target_wg == 0u ||
+	    max_splits_by_buf < 2u || max_split_k < 2u)
+		return 1u;
+	const uint64_t q_tiles =
+		(static_cast<uint64_t>(n_items) + static_cast<uint64_t>(tile_br) - 1ull) /
+		static_cast<uint64_t>(tile_br);
+	uint64_t base_wg = 0u;
+	if (__builtin_mul_overflow(static_cast<uint64_t>(n_heads), q_tiles, &base_wg) ||
+	    base_wg >= static_cast<uint64_t>(target_wg))
+		return 1u;
+	const uint64_t active_blks =
+		(static_cast<uint64_t>(eff_kv_tokens) + static_cast<uint64_t>(kFlashAttnBlockN) - 1ull) /
+		static_cast<uint64_t>(kFlashAttnBlockN);
+	const uint64_t by_seq = active_blks / static_cast<uint64_t>(kFlashSplitKMinBlocksPerSplit);
+	if (by_seq < 2ull)
+		return 1u;
+	const uint64_t want = (static_cast<uint64_t>(target_wg) + base_wg - 1ull) / base_wg;
+	const uint64_t raw  = std::min({want, by_seq,
+					static_cast<uint64_t>(max_splits_by_buf),
+					static_cast<uint64_t>(max_split_k)});
+	return (raw >= 2ull) ? static_cast<uint32_t>(raw) : 1u;
+}
+
 /* Dimension check shared by prefill eligibility, scratch budgeting, and backend allocation. */
 inline bool deltanet_chunk_dims_eligible(uint32_t k_dim, uint32_t v_dim)
 {

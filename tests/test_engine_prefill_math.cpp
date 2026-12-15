@@ -52,6 +52,48 @@ void test_flash_attn_eligible()
 	CHECK(!flash_attn_prefill_eligible(64u, 0u, false), "hd0 ineligible");
 }
 
+void test_flash_splitk_policy()
+{
+	/* Per-split byte cap: 128 items * 16 heads * (128 * 4 + 8) = 1,064,960 B (~1.02 MiB). */
+	CHECK(flash_splitk_max_splits_for_bytes(kMaxFlashSplitKBytes, 128u, 16u, 128u) == 31u,
+	      "32 MiB cap yields 31 splits for 128x16x128");
+	CHECK(flash_splitk_max_splits_for_bytes(kMaxFlashSplitKBytes, 128u, 32u, 128u) == 15u,
+	      "32 MiB cap yields 15 splits for 128x32x128");
+	CHECK(flash_splitk_max_splits_for_bytes(kMaxFlashSplitKBytes, 512u, 64u, 256u) == 0u,
+	      "oversized shape yields 0 splits under 32 MiB cap");
+	CHECK(flash_splitk_max_splits_for_bytes(kMaxFlashSplitKBytes, 16u, 4u, 64u, 32u) == 32u,
+	      "small shape clamped to max_split_k=32");
+	CHECK(flash_splitk_max_splits_for_bytes(0u, 128u, 16u, 128u) == 0u, "zero cap -> 0 splits");
+	CHECK(flash_splitk_max_splits_for_bytes(kMaxFlashSplitKBytes, 0u, 16u, 128u) == 0u, "zero items -> 0");
+	CHECK(flash_splitk_max_splits_for_bytes(kMaxFlashSplitKBytes, 128u, 0u, 128u) == 0u, "zero heads -> 0");
+	CHECK(flash_splitk_max_splits_for_bytes(kMaxFlashSplitKBytes, 128u, 16u, 0u) == 0u, "zero hd -> 0");
+	CHECK(flash_splitk_max_splits_for_bytes(kMaxFlashSplitKBytes, 0xFFFFFFFFu, 64u, 256u) == 0u,
+	      "overflow-safe huge n_items");
+
+	/* Short KV stays single-pass (< 2 * 16 blocks = 512 tokens, 31 blocks = 496 tokens). */
+	CHECK(choose_flash_split_k(496u, 4u, 16u, 32u, 160u, 32u) == 1u, "496 KV tokens stays single-pass");
+	CHECK(choose_flash_split_k(512u, 4u, 16u, 32u, 160u, 32u) == 2u, "512 KV tokens enables 2 splits");
+
+	/* Narrow grid over long context scales up to saturate target_wg = 160. */
+	/* 16 heads * ceil(128 / 32) = 64 base_wg -> want = ceil(160/64) = 3 splits. */
+	CHECK(choose_flash_split_k(4096u, 16u, 128u, 32u, 160u, 16u) == 3u, "16h x 128t @ 4k -> 3 splits");
+	/* Br = 64 halves base_wg to 32 -> want = ceil(160/32) = 5 splits. */
+	CHECK(choose_flash_split_k(4096u, 16u, 128u, 64u, 160u, 16u) == 5u, "Br=64 16h x 128t @ 4k -> 5 splits");
+	/* Wide grid already saturates target_wg -> single-pass. */
+	CHECK(choose_flash_split_k(16384u, 32u, 256u, 32u, 160u, 16u) == 1u, "256 base_wg stays single-pass");
+	/* Buffer capacity cap clamps splits cleanly, falling back to 1 when < 2. */
+	CHECK(choose_flash_split_k(16384u, 4u, 16u, 32u, 160u, 4u) == 4u, "clamped by max_splits_by_buf=4");
+	CHECK(choose_flash_split_k(16384u, 4u, 16u, 32u, 160u, 1u) == 1u, "buf cap 1 -> single-pass");
+	CHECK(choose_flash_split_k(16384u, 4u, 16u, 32u, 160u, 0u) == 1u, "buf cap 0 -> single-pass");
+	/* Clamped by max_split_k = 32 even when 4 base_wg wants 40 splits. */
+	CHECK(choose_flash_split_k(65536u, 4u, 16u, 32u, 160u, 64u, 32u) == 32u, "clamped to max_split_k=32");
+	/* Zero guards. */
+	CHECK(choose_flash_split_k(4096u, 0u, 16u, 32u, 160u, 32u) == 1u, "zero heads -> 1");
+	CHECK(choose_flash_split_k(4096u, 4u, 0u, 32u, 160u, 32u) == 1u, "zero items -> 1");
+	CHECK(choose_flash_split_k(4096u, 4u, 16u, 0u, 160u, 32u) == 1u, "zero tile_br -> 1");
+	CHECK(choose_flash_split_k(4096u, 4u, 16u, 32u, 0u, 32u) == 1u, "zero target_wg -> 1");
+}
+
 void test_deltanet_eligible()
 {
 	CHECK(deltanet_chunk_prefill_eligible(32u, 128u, 128u, false, false), "32 / 128 / 128 eligible");
@@ -361,6 +403,7 @@ void test_wy_state_carry()
 int main()
 {
 	test_flash_attn_eligible();
+	test_flash_splitk_policy();
 	test_deltanet_eligible();
 	test_scratch_bytes();
 	test_wy_vs_recurrence();
