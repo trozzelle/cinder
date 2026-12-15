@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -41,24 +42,18 @@ int fail(std::string *err, const char *msg, int code)
 	return code;
 }
 
-struct TempFileGuard {
-	int fd = -1;
-	std::string path;
-	TempFileGuard() = default;
-	TempFileGuard(const TempFileGuard &) = delete;
-	TempFileGuard &operator=(const TempFileGuard &) = delete;
-	~TempFileGuard()
+struct TempDirGuard {
+	std::string dir;
+	std::string file;
+	TempDirGuard() = default;
+	TempDirGuard(const TempDirGuard &) = delete;
+	TempDirGuard &operator=(const TempDirGuard &) = delete;
+	~TempDirGuard()
 	{
-		close_fd();
-		if (!path.empty())
-			::unlink(path.c_str());
-	}
-	void close_fd()
-	{
-		if (fd >= 0) {
-			::close(fd);
-			fd = -1;
-		}
+		if (!file.empty())
+			::unlink(file.c_str());
+		if (!dir.empty())
+			::rmdir(dir.c_str());
 	}
 };
 
@@ -146,9 +141,23 @@ void configure_aac_bitrate(ExtAudioFileRef ext)
 
 int read_entire_file(const std::string &path, std::vector<uint8_t> &out, std::string *err)
 {
-	FdGuard fg(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+	FdGuard fg(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
 	if (fg.fd < 0)
 		return fail(err, "failed to open encoded audio file", -(errno ? errno : EIO));
+
+	struct stat st;
+	std::memset(&st, 0, sizeof(st));
+	if (::fstat(fg.fd, &st) != 0)
+		return fail(err, "failed to stat encoded audio file", -(errno ? errno : EIO));
+	if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid())
+		return fail(err, "encoded audio file failed ownership or type check", -EACCES);
+	if (st.st_size > 0) {
+		if (static_cast<uint64_t>(st.st_size) >
+		    static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+			return fail(err, "encoded audio file too large", -EOVERFLOW);
+		}
+		out.reserve(static_cast<size_t>(st.st_size));
+	}
 
 	uint8_t buf[65536];
 	for (;;) {
@@ -203,20 +212,17 @@ int audio_encode_bytes(const float *pcm, size_t n_samples, uint32_t sample_rate,
 			dir.push_back('/');
 
 		const std::string ext_str = (fmt == TtsAudioFormat::Flac) ? ".flac" : ".m4a";
-		std::string tmpl = dir + "cinder-enc-XXXXXX" + ext_str;
+		std::string dir_tmpl = dir + "cinder-enc-XXXXXX";
 
-		TempFileGuard temp;
-		temp.fd = ::mkstemps(&tmpl[0], static_cast<int>(ext_str.size()));
-		if (temp.fd < 0)
-			return fail(err, "failed to create temporary audio encode file",
+		TempDirGuard temp;
+		char *created_dir = ::mkdtemp(&dir_tmpl[0]);
+		if (!created_dir)
+			return fail(err, "failed to create temporary audio encode directory",
 			            -(errno ? errno : EIO));
-		temp.path = tmpl;
-		if (::fcntl(temp.fd, F_SETFD, FD_CLOEXEC) != 0)
-			return fail(err, "failed to set FD_CLOEXEC on temporary audio file",
-			            -(errno ? errno : EIO));
-		temp.close_fd();
+		temp.dir = created_dir;
+		temp.file = temp.dir + "/out" + ext_str;
 
-		NSString *ns_path = [NSString stringWithUTF8String:temp.path.c_str()];
+		NSString *ns_path = [NSString stringWithUTF8String:temp.file.c_str()];
 		NSURL *url = ns_path ? [NSURL fileURLWithPath:ns_path] : nil;
 		if (url == nil)
 			return fail(err, "failed to create NSURL for audio encode output", -EINVAL);
@@ -237,9 +243,9 @@ int audio_encode_bytes(const float *pcm, size_t n_samples, uint32_t sample_rate,
 		}
 
 		ExtAudioFileGuard ext_file;
-		OSStatus st =
-			ExtAudioFileCreateWithURL((__bridge CFURLRef)url, file_type, &out_asbd,
-			                          nullptr, kAudioFileFlags_EraseFile, &ext_file.id);
+		CFURLRef cf_url = (__bridge CFURLRef)url;
+		OSStatus st = ExtAudioFileCreateWithURL(cf_url, file_type, &out_asbd, nullptr,
+		                                        kAudioFileFlags_EraseFile, &ext_file.id);
 		if (st != noErr || ext_file.id == nullptr)
 			return fail(err, "ExtAudioFileCreateWithURL failed", -EIO);
 
@@ -298,7 +304,7 @@ int audio_encode_bytes(const float *pcm, size_t n_samples, uint32_t sample_rate,
 		if (st != noErr)
 			return fail(err, "ExtAudioFileDispose failed", -EIO);
 
-		const int rrc = read_entire_file(temp.path, out, err);
+		const int rrc = read_entire_file(temp.file, out, err);
 		if (rrc != 0) {
 			out.clear();
 			return rrc;

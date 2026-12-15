@@ -395,6 +395,21 @@ std::vector<float> build_inv_freq(uint32_t head_dim, float theta)
 	return out;
 }
 
+bool checked_buf_bytes(uint64_t elems, size_t elem_sz, NSUInteger max_buf_len, size_t &out_bytes)
+{
+	if (elems > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 255u))
+		return false;
+	uint64_t bytes = 0u;
+	if (__builtin_mul_overflow(elems, static_cast<uint64_t>(elem_sz), &bytes))
+		return false;
+	if (bytes > static_cast<uint64_t>(max_buf_len) ||
+	    bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+		return false;
+	}
+	out_bytes = static_cast<size_t>(bytes);
+	return true;
+}
+
 class MetalTtsBackend final : public TtsBackend
 {
 public:
@@ -549,7 +564,10 @@ public:
 			if (rc == 0)
 				rc = ensure_talker_scratch(n_tokens);
 			if (rc != 0) {
-				set_err(err, "failed to allocate Metal Talker buffers");
+				if (rc == -EINVAL)
+					set_err(err, "Metal Talker buffer size overflow");
+				else
+					set_err(err, "failed to allocate Metal Talker buffers");
 				return rc;
 			}
 
@@ -587,7 +605,7 @@ public:
 				                   needed_len, hidden, cfg_.num_attention_heads,
 				                   cfg_.num_key_value_heads, cfg_.head_dim,
 				                   cfg_.intermediate_size, cfg_.rms_norm_eps,
-				                   cfg_.mrope_interleaved, 0u, tk_inv_freq_, tk_h_,
+				                   /*interleaved=*/false, 0u, tk_inv_freq_, tk_h_,
 				                   tk_norm_, tk_q_, tk_k_, tk_v_, tk_attn_, nil,
 				                   tk_gate_, tk_up_, talker_k_[l], talker_v_[l]);
 			}
@@ -703,19 +721,13 @@ public:
 		}
 
 		const uint32_t G = cfg_.num_code_groups;
-		uint64_t total_codes = 0u;
-		uint64_t total_pcm = 0u;
-		if (__builtin_mul_overflow(static_cast<uint64_t>(n_frames),
-		                           static_cast<uint64_t>(G), &total_codes) ||
-		    __builtin_mul_overflow(static_cast<uint64_t>(n_frames),
-		                           static_cast<uint64_t>(cfg_.decode_upsample_rate),
-		                           &total_pcm) ||
-		    total_pcm > std::numeric_limits<size_t>::max()) {
+		DecScratchLayout layout;
+		if (compute_dec_scratch_layout(n_frames, layout) != 0) {
 			set_err(err, "decode_audio_codes length overflow");
 			return -EINVAL;
 		}
 
-		for (uint64_t i = 0u; i < total_codes; ++i) {
+		for (uint64_t i = 0u; i < layout.total_codes; ++i) {
 			const int32_t c = codes[i];
 			if (c < 0 || static_cast<uint32_t>(c) >= cfg_.dec_codebook_size) {
 				set_err(err, "decode_audio_codes codec ID out of range at index " +
@@ -727,12 +739,16 @@ public:
 		@autoreleasepool {
 			int rc = ensure_dec_scratch(n_frames);
 			if (rc != 0) {
-				set_err(err, "failed to allocate Metal decoder scratch buffers");
+				if (rc == -EINVAL) {
+					set_err(err, "decode_audio_codes length overflow");
+				} else {
+					set_err(err,
+					        "failed to allocate Metal decoder scratch buffers");
+				}
 				return rc;
 			}
 
-			std::memcpy([dec_codes_ contents], codes,
-			            static_cast<size_t>(total_codes) * sizeof(int32_t));
+			std::memcpy([dec_codes_ contents], codes, layout.codes_bytes);
 
 			Cmd cmd(queue_);
 			id<MTLComputeCommandEncoder> enc = cmd.begin();
@@ -806,8 +822,8 @@ public:
 				                   st.convnext.norm_b, cur_buf, lat, next_T, 1e-6f);
 				dispatch_linear(enc, cur_buf, st.convnext.pwconv1, dec_pw1_, next_T,
 				                false);
-				dispatch_gelu_exact(enc, dec_pw1_,
-				                    static_cast<uint32_t>(next_T * (4u * lat)));
+				const uint64_t pw1_cnt = static_cast<uint64_t>(next_T) * 4u * lat;
+				dispatch_gelu_exact(enc, dec_pw1_, static_cast<uint32_t>(pw1_cnt));
 				dispatch_linear(enc, dec_pw1_, st.convnext.pwconv2, tmp_c, next_T,
 				                false);
 				dispatch_gamma_res_add(enc, tmp_c, st.convnext.gamma, tmp_b, lat,
@@ -1250,6 +1266,123 @@ private:
 		return 0;
 	}
 
+	struct DecScratchLayout {
+		uint64_t total_codes = 0u;
+		uint64_t total_pcm = 0u;
+		size_t codes_bytes = 0u;
+		size_t vq_bytes = 0u;
+		size_t cb_bytes = 0u;
+		size_t lat_bytes = 0u;
+		size_t pt_h_bytes = 0u;
+		size_t pt_q_bytes = 0u;
+		size_t pt_kv_bytes = 0u;
+		size_t pt_ffn_bytes = 0u;
+		size_t stage_bytes = 0u;
+		size_t pw1_bytes = 0u;
+		size_t pcm_bytes = 0u;
+	};
+
+	int compute_dec_scratch_layout(uint32_t n_frames, DecScratchLayout &out) const
+	{
+		const uint64_t T = n_frames;
+		const uint64_t G = cfg_.num_code_groups;
+		const uint64_t vq_dim = dec_.vq_dim;
+		const uint64_t cb_dim = cfg_.dec_codebook_dim;
+		const uint64_t lat = cfg_.dec_latent_dim;
+		const uint64_t pt_h = cfg_.dec_hidden_size;
+
+		uint64_t pt_q_dim = 0u;
+		uint64_t pt_kv_dim = 0u;
+		uint64_t total_codes = 0u;
+		uint64_t total_pcm = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(cfg_.dec_num_attention_heads),
+		                           static_cast<uint64_t>(cfg_.dec_head_dim), &pt_q_dim) ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(cfg_.dec_num_key_value_heads),
+		                           static_cast<uint64_t>(cfg_.dec_head_dim), &pt_kv_dim) ||
+		    __builtin_mul_overflow(T, G, &total_codes) ||
+		    __builtin_mul_overflow(T, static_cast<uint64_t>(cfg_.decode_upsample_rate),
+		                           &total_pcm)) {
+			return -EINVAL;
+		}
+
+		uint64_t up_T = T;
+		for (uint32_t r : cfg_.dec_upsampling_ratios) {
+			if (__builtin_mul_overflow(up_T, static_cast<uint64_t>(r), &up_T))
+				return -EINVAL;
+		}
+
+		uint64_t cb_t_elems = 0u;
+		uint64_t lat_up_elems = 0u;
+		uint64_t dec_up_elems = 0u;
+		if (__builtin_mul_overflow(cb_dim, T, &cb_t_elems) ||
+		    __builtin_mul_overflow(lat, up_T, &lat_up_elems) ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(cfg_.dec_decoder_dim), up_T,
+		                           &dec_up_elems)) {
+			return -EINVAL;
+		}
+		uint64_t max_stage_elems = std::max({cb_t_elems, lat_up_elems, dec_up_elems});
+
+		uint64_t dec_T = up_T;
+		uint32_t cur_C = cfg_.dec_decoder_dim;
+		for (uint32_t r : cfg_.dec_upsample_rates) {
+			cur_C >>= 1u;
+			if (__builtin_mul_overflow(dec_T, static_cast<uint64_t>(r), &dec_T))
+				return -EINVAL;
+			uint64_t stage_elems = 0u;
+			if (__builtin_mul_overflow(static_cast<uint64_t>(cur_C), dec_T,
+			                           &stage_elems)) {
+				return -EINVAL;
+			}
+			max_stage_elems = std::max(max_stage_elems, stage_elems);
+		}
+
+		uint64_t four_lat = 0u;
+		uint64_t pw1_elems = 0u;
+		uint64_t pt_ffn_elems = 0u;
+		uint64_t pt_q_elems = 0u;
+		uint64_t pt_kv_elems = 0u;
+		uint64_t vq_elems = 0u;
+		uint64_t lat_t_elems = 0u;
+		uint64_t pt_h_elems = 0u;
+		if (__builtin_mul_overflow(uint64_t{4u}, lat, &four_lat) ||
+		    __builtin_mul_overflow(four_lat, up_T, &pw1_elems) ||
+		    __builtin_mul_overflow(T, static_cast<uint64_t>(cfg_.dec_intermediate_size),
+		                           &pt_ffn_elems) ||
+		    __builtin_mul_overflow(T, pt_q_dim, &pt_q_elems) ||
+		    __builtin_mul_overflow(T, pt_kv_dim, &pt_kv_elems) ||
+		    __builtin_mul_overflow(T, vq_dim, &vq_elems) ||
+		    __builtin_mul_overflow(T, lat, &lat_t_elems) ||
+		    __builtin_mul_overflow(T, pt_h, &pt_h_elems)) {
+			return -EINVAL;
+		}
+
+		const NSUInteger max_buf_len = [device_ maxBufferLength];
+		size_t total_pcm_bytes = 0u;
+		size_t up_t_bytes = 0u;
+		if (!checked_buf_bytes(total_codes, sizeof(int32_t), max_buf_len,
+		                       out.codes_bytes) ||
+		    !checked_buf_bytes(vq_elems, sizeof(float), max_buf_len, out.vq_bytes) ||
+		    !checked_buf_bytes(cb_t_elems, sizeof(float), max_buf_len, out.cb_bytes) ||
+		    !checked_buf_bytes(lat_t_elems, sizeof(float), max_buf_len, out.lat_bytes) ||
+		    !checked_buf_bytes(pt_h_elems, sizeof(float), max_buf_len, out.pt_h_bytes) ||
+		    !checked_buf_bytes(pt_q_elems, sizeof(float), max_buf_len, out.pt_q_bytes) ||
+		    !checked_buf_bytes(pt_kv_elems, sizeof(float), max_buf_len, out.pt_kv_bytes) ||
+		    !checked_buf_bytes(pt_ffn_elems, sizeof(float), max_buf_len,
+		                       out.pt_ffn_bytes) ||
+		    !checked_buf_bytes(max_stage_elems, sizeof(float), max_buf_len,
+		                       out.stage_bytes) ||
+		    !checked_buf_bytes(pw1_elems, sizeof(float), max_buf_len, out.pw1_bytes) ||
+		    !checked_buf_bytes(dec_T, sizeof(float), max_buf_len, out.pcm_bytes) ||
+		    !checked_buf_bytes(total_pcm, sizeof(float), max_buf_len, total_pcm_bytes) ||
+		    !checked_buf_bytes(up_T, sizeof(float), max_buf_len, up_t_bytes)) {
+			return -EINVAL;
+		}
+
+		out.total_codes = total_codes;
+		out.total_pcm = total_pcm;
+		return 0;
+	}
+
 	int ensure_talker_kv(uint32_t needed_len)
 	{
 		if (needed_len <= talker_kv_cap_)
@@ -1260,10 +1393,18 @@ private:
 			new_cap = std::max<uint32_t>(new_cap, talker_kv_cap_ * 2u);
 		new_cap = std::min<uint32_t>(new_cap, cfg_.max_position_embeddings);
 
-		const size_t kv_dim = static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.head_dim;
-		const size_t new_bytes = static_cast<size_t>(new_cap) * kv_dim * sizeof(float);
-		const size_t keep_bytes =
-			static_cast<size_t>(talker_kv_len_) * kv_dim * sizeof(float);
+		uint64_t kv_dim = 0u;
+		uint64_t kv_elems = 0u;
+		size_t new_bytes = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(cfg_.num_key_value_heads),
+		                           static_cast<uint64_t>(cfg_.head_dim), &kv_dim) ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(new_cap), kv_dim, &kv_elems) ||
+		    !checked_buf_bytes(kv_elems, sizeof(float), [device_ maxBufferLength],
+		                       new_bytes)) {
+			return -EINVAL;
+		}
+		const size_t keep_bytes = static_cast<size_t>(talker_kv_len_) *
+		                          static_cast<size_t>(kv_dim) * sizeof(float);
 
 		for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
 			id<MTLBuffer> nk = new_shared(new_bytes);
@@ -1296,17 +1437,40 @@ private:
 	{
 		if (n_tokens <= cap_tk_tokens_)
 			return 0;
-		release_talker_scratch();
 
 		const uint32_t alloc_t = std::max<uint32_t>(n_tokens, 32u);
-		const size_t h_bytes =
-			static_cast<size_t>(alloc_t) * cfg_.hidden_size * sizeof(float);
-		const size_t q_bytes = static_cast<size_t>(alloc_t) * cfg_.num_attention_heads *
-		                       cfg_.head_dim * sizeof(float);
-		const size_t kv_bytes = static_cast<size_t>(alloc_t) * cfg_.num_key_value_heads *
-		                        cfg_.head_dim * sizeof(float);
-		const size_t ffn_bytes =
-			static_cast<size_t>(alloc_t) * cfg_.intermediate_size * sizeof(float);
+		const uint64_t t = alloc_t;
+		uint64_t q_dim = 0u;
+		uint64_t kv_dim = 0u;
+		uint64_t h_elems = 0u;
+		uint64_t q_elems = 0u;
+		uint64_t kv_elems = 0u;
+		uint64_t ffn_elems = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(cfg_.num_attention_heads),
+		                           static_cast<uint64_t>(cfg_.head_dim), &q_dim) ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(cfg_.num_key_value_heads),
+		                           static_cast<uint64_t>(cfg_.head_dim), &kv_dim) ||
+		    __builtin_mul_overflow(t, static_cast<uint64_t>(cfg_.hidden_size), &h_elems) ||
+		    __builtin_mul_overflow(t, q_dim, &q_elems) ||
+		    __builtin_mul_overflow(t, kv_dim, &kv_elems) ||
+		    __builtin_mul_overflow(t, static_cast<uint64_t>(cfg_.intermediate_size),
+		                           &ffn_elems)) {
+			return -EINVAL;
+		}
+
+		const NSUInteger max_buf_len = [device_ maxBufferLength];
+		size_t h_bytes = 0u;
+		size_t q_bytes = 0u;
+		size_t kv_bytes = 0u;
+		size_t ffn_bytes = 0u;
+		if (!checked_buf_bytes(h_elems, sizeof(float), max_buf_len, h_bytes) ||
+		    !checked_buf_bytes(q_elems, sizeof(float), max_buf_len, q_bytes) ||
+		    !checked_buf_bytes(kv_elems, sizeof(float), max_buf_len, kv_bytes) ||
+		    !checked_buf_bytes(ffn_elems, sizeof(float), max_buf_len, ffn_bytes)) {
+			return -EINVAL;
+		}
+
+		release_talker_scratch();
 
 		tk_h_ = new_shared(h_bytes);
 		tk_norm_ = new_shared(h_bytes);
@@ -1329,57 +1493,35 @@ private:
 	{
 		if (n_frames <= cap_dec_frames_)
 			return 0;
+
+		DecScratchLayout layout;
+		const int lrc = compute_dec_scratch_layout(n_frames, layout);
+		if (lrc != 0)
+			return lrc;
+
 		release_dec_scratch();
 
-		const uint32_t T = n_frames;
-		const uint32_t G = cfg_.num_code_groups;
-		const uint32_t vq_dim = dec_.vq_dim;
-		const uint32_t cb_dim = cfg_.dec_codebook_dim;
-		const uint32_t lat = cfg_.dec_latent_dim;
-		const uint32_t pt_h = cfg_.dec_hidden_size;
-		const uint32_t pt_q_dim = cfg_.dec_num_attention_heads * cfg_.dec_head_dim;
-		const uint32_t pt_kv_dim = cfg_.dec_num_key_value_heads * cfg_.dec_head_dim;
-
-		uint64_t up_T = T;
-		for (uint32_t r : cfg_.dec_upsampling_ratios)
-			up_T *= r;
-		uint64_t dec_T = up_T;
-		uint64_t max_stage_elems = std::max<uint64_t>(static_cast<uint64_t>(cb_dim) * T,
-		                                              static_cast<uint64_t>(lat) * up_T);
-		max_stage_elems = std::max<uint64_t>(
-			max_stage_elems, static_cast<uint64_t>(cfg_.dec_decoder_dim) * up_T);
-
-		uint32_t cur_C = cfg_.dec_decoder_dim;
-		for (uint32_t r : cfg_.dec_upsample_rates) {
-			cur_C >>= 1u;
-			dec_T *= r;
-			max_stage_elems = std::max<uint64_t>(max_stage_elems, cur_C * dec_T);
-		}
-		const uint64_t pw1_elems = static_cast<uint64_t>(4u) * lat * up_T;
-
-		dec_codes_ = new_shared(static_cast<size_t>(T) * G * sizeof(int32_t));
-		dec_first_tc_ = new_shared(static_cast<size_t>(T) * vq_dim * sizeof(float));
-		dec_rest_tc_ = new_shared(static_cast<size_t>(T) * vq_dim * sizeof(float));
-		dec_proj_tc_ = new_shared(static_cast<size_t>(T) * cb_dim * sizeof(float));
-		dec_pt_in_ = new_shared(static_cast<size_t>(T) * lat * sizeof(float));
-		dec_pt_state_ = new_shared(static_cast<size_t>(T) * pt_h * sizeof(float));
-		dec_pt_norm_ = new_shared(static_cast<size_t>(T) * pt_h * sizeof(float));
-		dec_pt_q_ = new_shared(static_cast<size_t>(T) * pt_q_dim * sizeof(float));
-		dec_pt_k_tmp_ = new_shared(static_cast<size_t>(T) * pt_kv_dim * sizeof(float));
-		dec_pt_v_tmp_ = new_shared(static_cast<size_t>(T) * pt_kv_dim * sizeof(float));
-		dec_pt_k_cache_ = new_shared(static_cast<size_t>(T) * pt_kv_dim * sizeof(float));
-		dec_pt_v_cache_ = new_shared(static_cast<size_t>(T) * pt_kv_dim * sizeof(float));
-		dec_pt_attn_ = new_shared(static_cast<size_t>(T) * pt_q_dim * sizeof(float));
-		dec_pt_attn_tmp_ = new_shared(static_cast<size_t>(T) * pt_h * sizeof(float));
-		dec_pt_gate_ = new_shared(static_cast<size_t>(T) * cfg_.dec_intermediate_size *
-		                          sizeof(float));
-		dec_pt_up_ = new_shared(static_cast<size_t>(T) * cfg_.dec_intermediate_size *
-		                        sizeof(float));
-		dec_a_ = new_shared(static_cast<size_t>(max_stage_elems) * sizeof(float));
-		dec_b_ = new_shared(static_cast<size_t>(max_stage_elems) * sizeof(float));
-		dec_c_ = new_shared(static_cast<size_t>(max_stage_elems) * sizeof(float));
-		dec_pw1_ = new_shared(static_cast<size_t>(pw1_elems) * sizeof(float));
-		dec_pcm_ = new_shared(static_cast<size_t>(dec_T) * sizeof(float));
+		dec_codes_ = new_shared(layout.codes_bytes);
+		dec_first_tc_ = new_shared(layout.vq_bytes);
+		dec_rest_tc_ = new_shared(layout.vq_bytes);
+		dec_proj_tc_ = new_shared(layout.cb_bytes);
+		dec_pt_in_ = new_shared(layout.lat_bytes);
+		dec_pt_state_ = new_shared(layout.pt_h_bytes);
+		dec_pt_norm_ = new_shared(layout.pt_h_bytes);
+		dec_pt_q_ = new_shared(layout.pt_q_bytes);
+		dec_pt_k_tmp_ = new_shared(layout.pt_kv_bytes);
+		dec_pt_v_tmp_ = new_shared(layout.pt_kv_bytes);
+		dec_pt_k_cache_ = new_shared(layout.pt_kv_bytes);
+		dec_pt_v_cache_ = new_shared(layout.pt_kv_bytes);
+		dec_pt_attn_ = new_shared(layout.pt_q_bytes);
+		dec_pt_attn_tmp_ = new_shared(layout.pt_h_bytes);
+		dec_pt_gate_ = new_shared(layout.pt_ffn_bytes);
+		dec_pt_up_ = new_shared(layout.pt_ffn_bytes);
+		dec_a_ = new_shared(layout.stage_bytes);
+		dec_b_ = new_shared(layout.stage_bytes);
+		dec_c_ = new_shared(layout.stage_bytes);
+		dec_pw1_ = new_shared(layout.pw1_bytes);
+		dec_pcm_ = new_shared(layout.pcm_bytes);
 
 		id<MTLBuffer> bufs[] = {
 			dec_codes_,    dec_first_tc_,    dec_rest_tc_,    dec_proj_tc_,

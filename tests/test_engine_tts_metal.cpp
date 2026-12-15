@@ -950,10 +950,42 @@ void run_parity_suite(const std::string &label, const SyntheticTtsSpec &sp,
 		std::vector<int32_t> bad_codes(mc.tts.num_code_groups, 0);
 		CHECK(mtl->decode_audio_codes(nullptr, 1u, vl, &err) == -EINVAL);
 		CHECK(mtl->decode_audio_codes(bad_codes.data(), 0u, vl, &err) == -EINVAL);
+		CHECK(mtl->decode_audio_codes(bad_codes.data(), 0x10000000u, vl, &err) == -EINVAL);
 		bad_codes[0] = -1;
 		CHECK(mtl->decode_audio_codes(bad_codes.data(), 1u, vl, &err) == -EINVAL);
 		bad_codes[0] = static_cast<int32_t>(mc.tts.dec_codebook_size);
 		CHECK(mtl->decode_audio_codes(bad_codes.data(), 1u, vl, &err) == -EINVAL);
+	}
+
+	/* 6. Re-init on already-initialized MetalTtsBackend (clean unload + preserved parity) */
+	{
+		CHECKF(mtl->init(*store, mc.tts, &err) == 0, "%s: metal re-init: %s", label.c_str(),
+		       err.c_str());
+
+		std::vector<float> re_h, re_l;
+		CHECK(mtl->talker_forward(tk_prefill.data(), talker_prefill_n, 0u, re_h, re_l,
+		                          &err) == 0);
+		CHECKF(max_abs_diff(re_h, cpu_h_pre) < 5e-3,
+		       "%s: re-init talker hidden max_abs=%.3e", label.c_str(),
+		       max_abs_diff(re_h, cpu_h_pre));
+		CHECKF(max_abs_diff(re_l, cpu_l_pre) < 5e-3,
+		       "%s: re-init talker logits max_abs=%.3e", label.c_str(),
+		       max_abs_diff(re_l, cpu_l_pre));
+
+		std::vector<float> re_cp;
+		CHECK(mtl->code_predictor_step(cp_in2.data(), 2u, 0u, 0u, re_cp, &err) == 0);
+		CHECKF(max_abs_diff(re_cp, cpu_cp[0]) < 5e-3, "%s: re-init cp logits max_abs=%.3e",
+		       label.c_str(), max_abs_diff(re_cp, cpu_cp[0]));
+
+		const uint32_t n_frames = 4u;
+		const uint32_t G = mc.tts.num_code_groups;
+		std::vector<int32_t> codes(static_cast<size_t>(n_frames) * G, 1);
+		std::vector<float> cpu_dec_re, mtl_dec_re;
+		CHECK(cpu->decode_audio_codes(codes.data(), n_frames, cpu_dec_re, &err) == 0);
+		CHECK(mtl->decode_audio_codes(codes.data(), n_frames, mtl_dec_re, &err) == 0);
+		CHECKF(max_abs_diff(mtl_dec_re, cpu_dec_re) < 5e-4,
+		       "%s: re-init decoder max_abs=%.3e", label.c_str(),
+		       max_abs_diff(mtl_dec_re, cpu_dec_re));
 	}
 }
 
