@@ -3043,7 +3043,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			                             opts_.kv_type_v,
 			                             opts_.state_format,
 			                             opts_.resolved_cached_state_format(),
-			                             pchunk};
+			                             std::max(pchunk, spec_max_verify_rows(opts_))};
 			rc = primary_->alloc_state_paged(ng_kv_cfg);
 			if (rc != 0) {
 				set_err(err, "speculative ngram alloc_state_paged failed (" + std::to_string(rc) + ")");

@@ -1534,6 +1534,8 @@ int build_engine_fit_request(const EngineOptions &opts,
 		first  = o.prefill_gpu;
 		second = o.decode_gpu;
 	} else if (o.mode == ExecMode::Speculative) {
+		if (o.draft_mode == DraftMode::Ngram)
+			o.draft_gpu = o.target_gpu;
 		first  = o.target_gpu;
 		second = o.draft_gpu;
 	}

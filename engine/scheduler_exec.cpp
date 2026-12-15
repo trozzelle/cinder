@@ -5003,7 +5003,25 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	const auto t_draft_0 = SteadyClock::now();
 	bool       ngram_miss = false;
 	if (K == 0u) {
-		/* Adaptive backoff to plain 1-token verify: skip drafter, keep slot eligible & probe timer active. */
+		/*
+		 * Adaptive backoff / concurrency cutoff to plain 1-token verify: skip drafting, keep slot
+		 * eligible & probe timer active. Under DraftMode::Mtp we must still advance the 1-layer MTP KV
+		 * cache at mtp_pos = slot.pos - 1 before verify+commit overwrites shared_[0] with h[slot.pos],
+		 * so subsequent re-probes and prefix-cache snapshots see a contiguous [0 .. slot.pos - 1] cache.
+		 */
+		if (is_mtp && slot.mtp_has_prev_h && slot.pos > 0u) {
+			const uint32_t mtp_pos = slot.pos - 1u;
+			rc = draft->run_mtp_step(
+				&slot.cur_tok, mtp_pos, 1u,
+				eng_.shared_, slot.cur_mtp_h_offset,
+				eng_.opts_.wire_f32, nullptr);
+			if (rc == 0)
+				rc = draft->sync();
+			if (rc != 0) {
+				set_err(err, "speculative MTP KV maintenance failed (" + std::to_string(rc) + ")");
+				return rc;
+			}
+		}
 		verify_tokens_.resize(1u);
 		draft_probs_.clear();
 	} else if (is_ngram) {
