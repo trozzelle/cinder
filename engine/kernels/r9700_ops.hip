@@ -66,13 +66,14 @@ static constexpr uint32_t DECODE_STEP_ARG_ROPE_POS = 4u;
 /*    Grid: (n_rows, 1, 1), Block: (128 or 256, 1, 1) (4 or 8 wave32 warps)   */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(256) void rmsnorm(const float *x,
-				   const float *w,
-				   float       *out,
-				   uint32_t     n_rows,
-				   uint32_t     dim,
-				   float        eps,
-				   uint32_t     x_elem_offset)
+__device__ __forceinline__ void rmsnorm_scaled_impl(const float *x,
+						    const float *w,
+						    float       *out,
+						    uint32_t     n_rows,
+						    uint32_t     dim,
+						    float        eps,
+						    uint32_t     x_elem_offset,
+						    float        scale)
 {
 	const uint32_t tgid    = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
@@ -108,7 +109,7 @@ extern "C" __global__ __launch_bounds__(256) void rmsnorm(const float *x,
 	}
 	__syncthreads();
 
-	const float inv = sh_sum[0];
+	const float inv = sh_sum[0] * scale;
 	if (w != nullptr) {
 		for (uint32_t i = tid; i < dim; i += tg_size)
 			yr[i] = xr[i] * inv * w[i];
@@ -116,6 +117,29 @@ extern "C" __global__ __launch_bounds__(256) void rmsnorm(const float *x,
 		for (uint32_t i = tid; i < dim; i += tg_size)
 			yr[i] = xr[i] * inv;
 	}
+}
+
+extern "C" __global__ __launch_bounds__(256) void rmsnorm(const float *x,
+				   const float *w,
+				   float       *out,
+				   uint32_t     n_rows,
+				   uint32_t     dim,
+				   float        eps,
+				   uint32_t     x_elem_offset)
+{
+	rmsnorm_scaled_impl(x, w, out, n_rows, dim, eps, x_elem_offset, 1.0f);
+}
+
+/* Unit RMSNorm * scalar scale * optional vector weight w (Gemma4TextRouter: scale = 1 / sqrt(d_model)). */
+extern "C" __global__ __launch_bounds__(256) void rmsnorm_unit_scale(const float *x,
+					      const float *w,
+					      float       *out,
+					      uint32_t     n_rows,
+					      uint32_t     dim,
+					      float        eps,
+					      float        scale)
+{
+	rmsnorm_scaled_impl(x, w, out, n_rows, dim, eps, 0u, scale);
 }
 
 extern "C" __global__ __launch_bounds__(256) void add_residual_rmsnorm(float       *h,
@@ -2347,6 +2371,12 @@ extern "C" __global__ __launch_bounds__(256) void gpt_oss_swiglu_fused(const flo
 		gpt_oss_swiglu_dev(g, u, limit, alpha, up_bias);
 }
 
+__device__ __forceinline__ float gelu_tanh_dev(float x)
+{
+	const float inner = 0.7978845608028654f * fmaf(0.044715f * x, x * x, x);
+	return 0.5f * x * (1.0f + tanhf(inner));
+}
+
 /* Gemma GeGLU: out = gelu_tanh(gate) * up. */
 extern "C" __global__ __launch_bounds__(256) void geglu_mul(const float *gate,
 				     const float *up,
@@ -2356,9 +2386,26 @@ extern "C" __global__ __launch_bounds__(256) void geglu_mul(const float *gate,
 	const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
 	if (gid >= count)
 		return;
-	const float x     = gate[gid];
-	const float inner = 0.7978845608028654f * fmaf(0.044715f * x, x * x, x);
-	out[gid]          = 0.5f * x * (1.0f + tanhf(inner)) * up[gid];
+	out[gid] = gelu_tanh_dev(gate[gid]) * up[gid];
+}
+
+/* Gemma 4 token PLE: gate[t, j] = gelu_tanh(gate[t, j]) * ple[t, local_idx, j]. */
+extern "C" __global__ __launch_bounds__(256) void gelu_tanh_mul(float       *gate,
+					 const float *ple,
+					 uint32_t     n_tokens,
+					 uint32_t     ple_dim,
+					 uint32_t     n_local,
+					 uint32_t     local_idx)
+{
+	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(ple_dim);
+	if (gid >= total)
+		return;
+	const uint64_t t   = gid / ple_dim;
+	const uint64_t j   = gid - t * ple_dim;
+	const uint64_t pid = (t * static_cast<uint64_t>(n_local) + local_idx) *
+			     static_cast<uint64_t>(ple_dim) + j;
+	gate[gid] = gelu_tanh_dev(gate[gid]) * ple[pid];
 }
 
 /* In-place x[i] *= scale (Gemma embedding scale). */
@@ -2906,7 +2953,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 					   uint32_t     norm_weights,
 					   float        weights_scale,
 					   uint32_t     softmax_after_topk,
-					   uint32_t     sigmoid)
+					   uint32_t     sigmoid,
+					   const float *per_expert_scale)
 {
 	const uint32_t t       = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
@@ -3055,6 +3103,13 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 						    : weights_scale;
 				for (uint32_t k = 0u; k < top_k; k++)
 					expert_weights[out_base + k] *= scale;
+			}
+			if (per_expert_scale != nullptr) {
+				for (uint32_t k = 0u; k < top_k; k++) {
+					const int32_t eid = expert_ids[out_base + k];
+					if (eid >= 0 && static_cast<uint32_t>(eid) < n_experts)
+						expert_weights[out_base + k] *= per_expert_scale[eid];
+				}
 			}
 		}
 	}

@@ -1302,9 +1302,11 @@ test-engine-swa-hip: build/test_engine_swa_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_swa_hip
 test-engine-encoder-hip: build/test_engine_encoder_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_encoder_hip
-.PHONY: test-engine-gemma-hip test-engine-phi4-hip test-engine-gptoss-hip test-engine-llama4-hip
+.PHONY: test-engine-gemma-hip test-engine-gemma4-hip test-engine-phi4-hip test-engine-gptoss-hip test-engine-llama4-hip
 test-engine-gemma-hip: build/test_engine_gemma_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_gemma_hip
+test-engine-gemma4-hip: build/test_engine_gemma4_hip build/engine/r9700_ops.hsaco
+	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_gemma4_hip
 test-engine-phi4-hip: build/test_engine_phi4_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_phi4_hip
 test-engine-gptoss-hip: build/test_engine_gptoss_hip build/engine/r9700_ops.hsaco
@@ -1929,6 +1931,13 @@ build/test_engine_encoder_hip: tests/test_engine_encoder_hip.cpp $(ENGINE_CORE_O
 build/test_engine_gemma_hip: tests/test_engine_gemma_hip.cpp $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gemma_hip.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_gemma4_hip: tests/test_engine_gemma4_hip.cpp $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gemma4_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"

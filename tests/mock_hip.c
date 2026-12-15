@@ -480,6 +480,12 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 			g_st.launch_moe_sum_slots++;
 		else if (strcmp(nm, "moe_scale_rows") == 0)
 			g_st.launch_moe_scale_rows++;
+		else if (strcmp(nm, "rmsnorm_unit_scale") == 0)
+			g_st.launch_rmsnorm_unit_scale++;
+		else if (strcmp(nm, "gelu_tanh_mul") == 0)
+			g_st.launch_gelu_tanh_mul++;
+		else if (strcmp(nm, "geglu_mul_rows_f32") == 0)
+			g_st.launch_geglu_mul_rows_f32++;
 		else if (strcmp(nm, "scope_steer_apply_row") == 0 && params != NULL) {
 			float       *hidden       = *(float **)params[0];
 			const float *remove_basis = *(const float **)params[1];
