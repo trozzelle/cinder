@@ -101,6 +101,7 @@ ENGINE_METAL4_KERNEL_SRCS := \
 	engine/kernels/metal4_quant_fp4.metal \
 	engine/kernels/metal4_quant_fitq.metal \
 	engine/kernels/metal4_quant_awq_gptq.metal \
+	engine/kernels/metal4_flash_attn.metal \
 	engine/kernels/metal4_ops.metal
 ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/hip_common.hip \

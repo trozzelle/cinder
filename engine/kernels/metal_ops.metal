@@ -687,15 +687,6 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-inline uint swa_min_key_pos_metal(uint q_pos, uint window, uint is_chunked)
-{
-	if (window == 0u)
-		return 0u;
-	if (is_chunked != 0u)
-		return (q_pos / window) * window;
-	return (q_pos >= window) ? (q_pos + 1u - window) : 0u;
-}
-
 kernel void gqa_attention_paged(device const float      *q            [[buffer(0)]],
 				device const uchar      *k_pool       [[buffer(1)]],
 				device const uchar      *v_pool       [[buffer(2)]],

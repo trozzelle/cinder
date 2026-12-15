@@ -5163,6 +5163,10 @@ struct LayerSpec {
 	float       embed_amp = 0.05f;
 	float       head_amp  = 0.02f;  /* LM head: keeps |logit| ~ 1 so the absolute ceilings are meaningful */
 	float       res_scale = 0.1f;   /* attn_output / ssm_out gain: bounds how far KV-quantizer flips reach the logits */
+	uint32_t sliding_window = 0u;
+	bool swa_is_chunked = false;
+	float attn_logit_softcap = 0.0f;
+	bool has_sinks = false;
 	uint32_t    sinn() const { return SVH * SVD; }
 	uint32_t    sqkv() const { return 2u * SKH * SKD + sinn(); }
 	const char *arch() const { return (linear || gated) ? "qwen35" : "qwen3"; }
@@ -5185,6 +5189,8 @@ bool emit_layer_gguf(const LayerSpec &s, uint64_t seed, const fs::path &path)
 	g.kv_u32(a + ".context_length", s.ctx);
 	g.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
 	g.kv_f32(a + ".rope.freq_base", 10000.0f);
+	if (s.sliding_window > 0u)
+		g.kv_u32(a + ".attention.sliding_window", s.sliding_window);
 	if (q35) {
 		g.kv_u32(a + ".full_attention_interval", s.linear ? 2u : 1u);
 		g.kv_u32(a + ".ssm.conv_kernel", s.CONV_K);
@@ -5247,6 +5253,8 @@ bool emit_layer_gguf(const LayerSpec &s, uint64_t seed, const fs::path &path)
 		proj(p + "attn_k.weight", s.D, s.NKV * s.HD);
 		proj(p + "attn_v.weight", s.D, s.NKV * s.HD);
 		proj(p + "attn_output.weight", s.NH * s.HD, s.D, s.res_scale);
+		if (s.has_sinks)
+			g.tensor_f32(p + "attn_sinks", {s.NH}, rvec(s.NH, 1.5f));
 	}
 	proj(p + "ffn_gate.weight", s.D, s.FF);
 	proj(p + "ffn_up.weight", s.D, s.FF);
@@ -5489,6 +5497,12 @@ void run_synth_case(GpuBackendOps &be, const Options &opt, const std::vector<Pat
 		rep_fail("%s %s %s: cannot open synthetic checkpoint: %s", be.name(), suite, sc.label.c_str(), err.c_str());
 		return;
 	}
+	if (sc.spec.swa_is_chunked)
+		cfg.swa_is_chunked = true;
+	if (sc.spec.attn_logit_softcap > 0.0f)
+		cfg.attn_logit_softcap = sc.spec.attn_logit_softcap;
+	if (sc.spec.has_sinks)
+		cfg.has_attn_sinks = true;
 	if (!layer_cfg_matches(sc.spec, cfg)) {
 		rep_fail("%s %s %s: parsed config does not describe the intended layer (arch=%s kind=%u gate=%d)", be.name(),
 			 suite, sc.label.c_str(), cfg.arch_name.c_str(), static_cast<unsigned>(cfg.layer_kind(0u)),
@@ -5663,6 +5677,103 @@ void run_attn_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathP
 					sc.seqs.push_back(noncontiguous_seq());
 				run_synth_case(be, opt, plans, "attn", sc, seed++, explicit_failed);
 			}
+		}
+	}
+
+	/* Split-K FlashAttention exactness: long prefix (1024 tokens) + narrow query chunks (16/33/64)
+	 * with 4 heads so base_wg (4..8) << kMetalTargetWg (160), exercising n_splits >= 4 across
+	 * D in {64, 128, 256}, standard/quantized/rotated KV, and gated/ungated outputs. */
+	static const KvPair splitk_kv[] = {
+		{KvCacheType::F16, KvCacheType::F16},
+		{KvCacheType::Q8_0, KvCacheType::Q4_0},
+		{KvCacheType::TQ4, KvCacheType::TQ4},
+		{KvCacheType::F8_E4M3, KvCacheType::TQ3},
+	};
+	for (uint32_t hd : {64u, 128u, 256u}) {
+		for (bool gated : {false, true}) {
+			const size_t n_pairs = (hd == 128u) ? std::size(splitk_kv) : 2u;
+			for (size_t pi = 0u; pi < n_pairs; pi++) {
+				SynthCase sc;
+				sc.spec.gated = gated;
+				sc.spec.HD = hd;
+				sc.spec.NH = 4u;
+				sc.spec.NKV = 2u;
+				sc.spec.ctx = 1280u;
+				if (hd == 64u && splitk_kv[pi].v == KvCacheType::Q4_0)
+					sc.spec.res_scale = 0.08f;
+				sc.pool.max_seq_len = 1280u;
+				sc.pool.max_slots = 1u;
+				sc.pool.kv_type_k = splitk_kv[pi].k;
+				sc.pool.kv_type_v = splitk_kv[pi].v;
+				sc.label = str_printf("%s splitk hd=%u k=%s v=%s",
+				                      gated ? "qwen35" : "qwen3 ", hd,
+				                      kv_cache_type_name(splitk_kv[pi].k),
+				                      kv_cache_type_name(splitk_kv[pi].v));
+				sc.seqs.push_back(chunk_seq("splitk 512+512+16+33+64",
+				                            {512u, 512u, 16u, 33u, 64u}));
+				run_synth_case(be, opt, plans, "attn", sc, seed++, explicit_failed);
+			}
+		}
+	}
+
+	/* Feature parity: SWA, chunked SWA, logit softcap, and learned attention sinks (both single-pass
+	 * and Split-K lengths). */
+	struct FeatureCase {
+		const char *tag;
+		uint32_t swa;
+		bool chunked;
+		float softcap;
+		bool sinks;
+	};
+	static const FeatureCase fcases[] = {
+		{"swa256", 256u, false, 0.0f, false},
+		{"chunked-swa256", 256u, true, 0.0f, false},
+		{"softcap50", 0u, false, 50.0f, false},
+		{"sinks", 0u, false, 0.0f, true},
+		{"swa256+cap+sink", 256u, false, 50.0f, true},
+	};
+	for (const FeatureCase &fc : fcases) {
+		SynthCase sc;
+		sc.spec.HD = 128u;
+		sc.spec.NH = 4u;
+		sc.spec.NKV = 2u;
+		sc.spec.ctx = 1024u;
+		sc.spec.sliding_window = fc.swa;
+		sc.spec.swa_is_chunked = fc.chunked;
+		sc.spec.attn_logit_softcap = fc.softcap;
+		sc.spec.has_sinks = fc.sinks;
+		sc.pool.max_seq_len = 1024u;
+		sc.pool.max_slots = 1u;
+		sc.pool.kv_type_k = KvCacheType::F16;
+		sc.pool.kv_type_v = KvCacheType::F16;
+		sc.label = str_printf("qwen3  hd=128 %s", fc.tag);
+		sc.seqs.push_back(single_shot_seq(64u));
+		sc.seqs.push_back(
+			chunk_seq("long 6x128+48", {128u, 128u, 128u, 128u, 128u, 128u, 48u}));
+		run_synth_case(be, opt, plans, "attn", sc, seed++, explicit_failed);
+	}
+
+	/* Single-pass Br = 64 promotion exactness (nh = 16, n = 257 -> 16 * 5 = 80 TGs >= 64,
+	 * non-multiple-of-64 tail rows, both F16 and rotated TQ4 KV, ungated + gated). */
+	for (uint32_t hd : {64u, 128u}) {
+		for (bool rotated : {false, true}) {
+			SynthCase sc;
+			sc.spec.gated = rotated;
+			sc.spec.D = 256u;
+			sc.spec.HD = hd;
+			sc.spec.NH = 16u;
+			sc.spec.NKV = 4u;
+			sc.spec.ctx = 512u;
+			sc.pool.max_seq_len = 512u;
+			sc.pool.max_slots = 1u;
+			sc.pool.kv_type_k = rotated ? KvCacheType::TQ4 : KvCacheType::F16;
+			sc.pool.kv_type_v = rotated ? KvCacheType::TQ4 : KvCacheType::F16;
+			sc.label = str_printf("%s br64 hd=%u nh=16 k=%s v=%s",
+			                      rotated ? "qwen35" : "qwen3 ", hd,
+			                      kv_cache_type_name(sc.pool.kv_type_k),
+			                      kv_cache_type_name(sc.pool.kv_type_v));
+			sc.seqs.push_back(single_shot_seq(257u));
+			run_synth_case(be, opt, plans, "attn", sc, seed++, explicit_failed);
 		}
 	}
 }
@@ -6085,10 +6196,10 @@ void run_moe_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathP
  */
 void run_attn_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
 {
-	static const uint32_t hds[]  = {128u, 256u};
-	static const uint32_t ns[]   = {64u, 128u, 512u};
-	static const uint32_t poss[] = {0u, 1024u};
-	constexpr uint32_t kCtx = 2048u, kWarmChunk = 128u;
+	static const uint32_t hds[] = {64u, 128u, 256u};
+	static const uint32_t ns[] = {64u, 128u, 256u, 512u};
+	static const uint32_t poss[] = {0u, 1024u, 4096u, 16384u};
+	constexpr uint32_t kCtx = 20480u, kWarmChunk = 512u;
 	const std::vector<MatmulPath> order = perf_path_order(plans);
 	std::set<std::string> explicit_failed;
 
@@ -6125,6 +6236,7 @@ void run_attn_perf(GpuBackendOps &be, const Options &opt, const std::vector<Path
 				continue;
 			}
 			for (uint32_t pos : poss) {
+				gpu->reset_slot(0u);
 				bool prefilled = true;
 				for (uint32_t off = 0u; off < pos && prefilled; off += kWarmChunk) {
 					const std::vector<int32_t> t = synth_tokens(0u, off, kWarmChunk, s.V);

@@ -34,3 +34,4 @@ using namespace metal;
 #include "metal4_quant_fp4.metal"
 #include "metal4_quant_fitq.metal"
 #include "metal4_quant_awq_gptq.metal"
+#include "metal4_flash_attn.metal"
