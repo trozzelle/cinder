@@ -19,19 +19,20 @@
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_pass = 0;
 int g_fail = 0;
 
-#define CHECK(cond, msg)                                                                          \
-	do {                                                                                      \
-		if (cond) {                                                                       \
-			g_pass++;                                                                 \
-		} else {                                                                          \
-			std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));    \
-			g_fail++;                                                                 \
-		}                                                                                 \
+#define CHECK(cond, msg)                                                                           \
+	do {                                                                                       \
+		if (cond) {                                                                        \
+			g_pass++;                                                                  \
+		} else {                                                                           \
+			std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));     \
+			g_fail++;                                                                  \
+		}                                                                                  \
 	} while (0)
 
 double compute_rmse(const std::vector<float> &a, const std::vector<float> &b)
@@ -90,7 +91,7 @@ void test_mlx_affine_all_configs()
 			std::vector<uint8_t> biases(sb_bytes, 0u);
 
 			quant_encode_row_mlx_affine(src.data(), K, bits, gs, words.data(),
-						    scales.data(), biases.data());
+			                            scales.data(), biases.data());
 
 			WeightBundle wb{};
 			wb.format = WeightFormat::MlxAffine;
@@ -99,15 +100,33 @@ void test_mlx_affine_all_configs()
 			wb.bits = static_cast<uint16_t>(bits);
 			wb.group_size = static_cast<uint16_t>(gs);
 			wb.materialized = true;
-			wb.planes[0] = WeightPlane{words.data(), w_bytes,
-						   static_cast<uint32_t>(w_bytes), w_bytes,
-						   PlaneDtype::U32, PlaneLayout::RowMajor, 1, 1, 0};
-			wb.planes[1] = WeightPlane{scales.data(), sb_bytes,
-						   static_cast<uint32_t>(sb_bytes), sb_bytes,
-						   PlaneDtype::F16, PlaneLayout::RowMajor, 1, 1, 0};
-			wb.planes[2] = WeightPlane{biases.data(), sb_bytes,
-						   static_cast<uint32_t>(sb_bytes), sb_bytes,
-						   PlaneDtype::F16, PlaneLayout::RowMajor, 1, 1, 0};
+			wb.planes[0] = WeightPlane{words.data(),
+			                           w_bytes,
+			                           static_cast<uint32_t>(w_bytes),
+			                           w_bytes,
+			                           PlaneDtype::U32,
+			                           PlaneLayout::RowMajor,
+			                           1,
+			                           1,
+			                           0};
+			wb.planes[1] = WeightPlane{scales.data(),
+			                           sb_bytes,
+			                           static_cast<uint32_t>(sb_bytes),
+			                           sb_bytes,
+			                           PlaneDtype::F16,
+			                           PlaneLayout::RowMajor,
+			                           1,
+			                           1,
+			                           0};
+			wb.planes[2] = WeightPlane{biases.data(),
+			                           sb_bytes,
+			                           static_cast<uint32_t>(sb_bytes),
+			                           sb_bytes,
+			                           PlaneDtype::F16,
+			                           PlaneLayout::RowMajor,
+			                           1,
+			                           1,
+			                           0};
 
 			std::vector<float> dst(K, 0.0f);
 			qops->dequant_row(wb, 0u, K, dst.data());
@@ -127,7 +146,7 @@ void test_mlx_affine_all_configs()
 				edge[2u * gs + 3u] = -1.0f;
 			}
 			quant_encode_row_mlx_affine(edge.data(), K, bits, gs, words.data(),
-						    scales.data(), biases.data());
+			                            scales.data(), biases.data());
 			qops->dequant_row(wb, 0u, K, dst.data());
 			bool all_finite = true;
 			for (float v : dst) {
@@ -152,7 +171,7 @@ void test_mxfp4_packed()
 	const uint32_t K = 256u;
 	/* Block 0: exact E2M1 grid * 0.5 (e8m0=126 -> scale 0.5, max 3.0) */
 	static constexpr float kE2M1[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-					    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+	                                    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
 	std::vector<float> src = make_signal(K, 777u);
 	for (uint32_t i = 0; i < 32u; i++)
 		src[i] = kE2M1[i & 15u] * 0.5f;
@@ -171,10 +190,24 @@ void test_mxfp4_packed()
 	wb.group_size = 32u;
 	wb.format_flags = kFp4FlagMxfp4;
 	wb.materialized = true;
-	wb.planes[0] = WeightPlane{words.data(), words.size(), K / 2u, words.size(),
-				   PlaneDtype::U8, PlaneLayout::RowMajor, 1, 1, 0};
-	wb.planes[1] = WeightPlane{e8m0.data(), e8m0.size(), K / 32u, e8m0.size(),
-				   PlaneDtype::U8, PlaneLayout::Tiled2D, 1, 32, 0};
+	wb.planes[0] = WeightPlane{words.data(),
+	                           words.size(),
+	                           K / 2u,
+	                           words.size(),
+	                           PlaneDtype::U8,
+	                           PlaneLayout::RowMajor,
+	                           1,
+	                           1,
+	                           0};
+	wb.planes[1] = WeightPlane{e8m0.data(),
+	                           e8m0.size(),
+	                           K / 32u,
+	                           e8m0.size(),
+	                           PlaneDtype::U8,
+	                           PlaneLayout::Tiled2D,
+	                           1,
+	                           32,
+	                           0};
 
 	std::vector<float> dst(K, 0.0f);
 	qops->dequant_row(wb, 0u, K, dst.data());
@@ -211,10 +244,24 @@ void test_fp8_row_and_block2d()
 		wb.n_planes = 2u;
 		wb.bits = 8u;
 		wb.materialized = true;
-		wb.planes[0] = WeightPlane{fp8.data(), fp8.size(), K, fp8.size(),
-					   PlaneDtype::F8E4M3, PlaneLayout::RowMajor, 1, 1, 0};
-		wb.planes[1] = WeightPlane{reinterpret_cast<const uint8_t *>(&scale), 4u, 4u, 4u,
-					   PlaneDtype::F32, PlaneLayout::OutputVec, 1, 1, 0};
+		wb.planes[0] = WeightPlane{fp8.data(),
+		                           fp8.size(),
+		                           K,
+		                           fp8.size(),
+		                           PlaneDtype::F8E4M3,
+		                           PlaneLayout::RowMajor,
+		                           1,
+		                           1,
+		                           0};
+		wb.planes[1] = WeightPlane{reinterpret_cast<const uint8_t *>(&scale),
+		                           4u,
+		                           4u,
+		                           4u,
+		                           PlaneDtype::F32,
+		                           PlaneLayout::OutputVec,
+		                           1,
+		                           1,
+		                           0};
 		std::vector<float> dst(K, 0.0f);
 		qops->dequant_row(wb, 0u, K, dst.data());
 		CHECK(compute_rmse(src, dst) < 0.025, "FP8 row round-trip RMSE < 0.025");
@@ -238,14 +285,15 @@ void test_fp8_row_and_block2d()
 		std::vector<uint8_t> fp8_1(static_cast<size_t>(R) * K, 0u);
 		std::vector<float> sc_1(static_cast<size_t>(n_tr) * n_tk, 0.0f);
 		quant_encode_matrix_fp8_block2d(src.data(), R, K, br, bk, 1u, fp8_1.data(),
-						sc_1.data());
+		                                sc_1.data());
 
 		std::vector<uint8_t> fp8_4(static_cast<size_t>(R) * K, 0u);
 		std::vector<float> sc_4(static_cast<size_t>(n_tr) * n_tk, 0.0f);
 		quant_encode_matrix_fp8_block2d(src.data(), R, K, br, bk, 4u, fp8_4.data(),
-						sc_4.data());
+		                                sc_4.data());
 
-		CHECK(fp8_1 == fp8_4 && sc_1 == sc_4, "FP8 block2d deterministic across 1 vs 4 threads");
+		CHECK(fp8_1 == fp8_4 && sc_1 == sc_4,
+		      "FP8 block2d deterministic across 1 vs 4 threads");
 		CHECK(sc_1[static_cast<size_t>(n_tr - 1u) * n_tk + (n_tk - 1u)] == 1.0f,
 		      "FP8 block2d all-zero tile scale is 1.0f");
 
@@ -255,12 +303,24 @@ void test_fp8_row_and_block2d()
 		wb.n_planes = 2u;
 		wb.bits = 8u;
 		wb.materialized = true;
-		wb.planes[0] = WeightPlane{fp8_1.data(), fp8_1.size(), K, fp8_1.size(),
-					   PlaneDtype::F8E4M3, PlaneLayout::RowMajor, 1, 1, 0};
+		wb.planes[0] = WeightPlane{fp8_1.data(),
+		                           fp8_1.size(),
+		                           K,
+		                           fp8_1.size(),
+		                           PlaneDtype::F8E4M3,
+		                           PlaneLayout::RowMajor,
+		                           1,
+		                           1,
+		                           0};
 		wb.planes[1] = WeightPlane{reinterpret_cast<const uint8_t *>(sc_1.data()),
-					   sc_1.size() * 4u, n_tk * 4u, sc_1.size() * 4u,
-					   PlaneDtype::F32, PlaneLayout::Tiled2D,
-					   static_cast<uint16_t>(br), static_cast<uint16_t>(bk), 0};
+		                           sc_1.size() * 4u,
+		                           n_tk * 4u,
+		                           sc_1.size() * 4u,
+		                           PlaneDtype::F32,
+		                           PlaneLayout::Tiled2D,
+		                           static_cast<uint16_t>(br),
+		                           static_cast<uint16_t>(bk),
+		                           0};
 
 		std::vector<float> dst(static_cast<size_t>(R) * K, 0.0f);
 		for (uint32_t r = 0u; r < R; r++)
@@ -278,10 +338,8 @@ void test_ggml_encoders()
 		const char *label;
 	};
 	static constexpr Case kCases[] = {
-		{GgmlType::Q8_0, 256u, 0.006, "Q8_0"},
-		{GgmlType::Q4_0, 256u, 0.085, "Q4_0"},
-		{GgmlType::MXFP4, 256u, 0.16, "MXFP4"},
-		{GgmlType::Q4_K, 512u, 0.055, "Q4_K"},
+		{GgmlType::Q8_0, 256u, 0.006, "Q8_0"},  {GgmlType::Q4_0, 256u, 0.085, "Q4_0"},
+		{GgmlType::MXFP4, 256u, 0.16, "MXFP4"}, {GgmlType::Q4_K, 512u, 0.055, "Q4_K"},
 		{GgmlType::Q6_K, 512u, 0.02, "Q6_K"},
 	};
 
@@ -303,7 +361,7 @@ void test_ggml_encoders()
 		const double rmse = compute_rmse(src, dst);
 		if (rmse >= c.max_rmse) {
 			std::fprintf(stderr, "  %s RMSE=%.6f (limit=%.6f, max_abs=%.6f)\n", c.label,
-				     rmse, c.max_rmse, compute_max_abs(src, dst));
+			             rmse, c.max_rmse, compute_max_abs(src, dst));
 		}
 		CHECK(rmse < c.max_rmse, "GGML encoder round-trip RMSE within bound");
 
@@ -324,9 +382,9 @@ void test_ggml_encoders()
 
 	/* GGML MXFP4 exact E2M1 grid check (validates split-half nibble layout vs dequantize_row) */
 	{
-		static constexpr float kE2M1[16] = {
-			0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-			-0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+		static constexpr float kE2M1[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,
+		                                    4.0f,  6.0f,  -0.0f, -0.5f, -1.0f, -1.5f,
+		                                    -2.0f, -3.0f, -4.0f, -6.0f};
 		std::vector<float> src(32u);
 		for (uint32_t i = 0; i < 32u; i++)
 			src[i] = kE2M1[i & 15u] * 2.0f;
@@ -355,18 +413,21 @@ void test_ggml_encoders()
 		dequantize_row(GgmlType::Q4_K, blk.data(), 256u, dst.data());
 		double err_const = 0.0;
 		for (int i = 0; i < 32; i++)
-			err_const = std::max(err_const, std::fabs(static_cast<double>(dst[i] - (-2.5f))));
+			err_const = std::max(err_const,
+			                     std::fabs(static_cast<double>(dst[i] - (-2.5f))));
 		double err_narrow = 0.0;
 		for (int i = 32; i < 64; i++)
-			err_narrow = std::max(err_narrow, std::fabs(static_cast<double>(dst[i] - neg[i])));
+			err_narrow = std::max(err_narrow,
+			                      std::fabs(static_cast<double>(dst[i] - neg[i])));
 		CHECK(err_const < 0.06, "Q4_K constant negative sub-block stays accurate");
-		CHECK(err_narrow < 0.02, "Q4_K narrow negative sub-block [-5.1,-5.0] does not collapse");
+		CHECK(err_narrow < 0.02,
+		      "Q4_K narrow negative sub-block [-5.1,-5.0] does not collapse");
 		CHECK(dst[63] - dst[32] > 0.05f, "Q4_K narrow negative sub-block preserves spread");
 	}
 
 	/* Tiny normals/subnormals and extreme finite FP32 outliers (Round 1 UBSan/overflow regression) */
-	for (GgmlType gt : {GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::MXFP4, GgmlType::Q4_K,
-			    GgmlType::Q6_K}) {
+	for (GgmlType gt :
+	     {GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::MXFP4, GgmlType::Q4_K, GgmlType::Q6_K}) {
 		const uint32_t K = 256u;
 		std::vector<float> tiny(K, 0.0f);
 		tiny[0] = 1.5e-38f;
@@ -421,19 +482,25 @@ void test_float_rows_and_allowlist()
 		const size_t eb = (dt == PlaneDtype::F32) ? 4u : 2u;
 		std::vector<uint8_t> buf(src.size() * eb, 0u);
 		std::vector<float> dst(src.size(), 0.0f);
-		quant_encode_float_row(src.data(), static_cast<uint32_t>(src.size()), dt, buf.data());
-		quant_decode_float_row(buf.data(), dt, static_cast<uint32_t>(src.size()), dst.data());
-		const double tol = (dt == PlaneDtype::F32) ? 1e-6 : (dt == PlaneDtype::F16 ? 0.08 : 0.6);
+		quant_encode_float_row(src.data(), static_cast<uint32_t>(src.size()), dt,
+		                       buf.data());
+		quant_decode_float_row(buf.data(), dt, static_cast<uint32_t>(src.size()),
+		                       dst.data());
+		const double tol =
+			(dt == PlaneDtype::F32) ? 1e-6 : (dt == PlaneDtype::F16 ? 0.08 : 0.6);
 		CHECK(compute_max_abs(src, dst) < tol, "float row encode/decode round-trip");
 	}
 
 	CHECK(is_quantizable_canonical_projection("blk.0.attn_q.weight"), "attn_q eligible");
-	CHECK(is_quantizable_canonical_projection("blk.12.ffn_down_exps.weight"), "ffn_down_exps eligible");
-	CHECK(is_quantizable_canonical_projection("blk.2.nextn.ffn_up.weight"), "nextn.ffn_up eligible");
+	CHECK(is_quantizable_canonical_projection("blk.12.ffn_down_exps.weight"),
+	      "ffn_down_exps eligible");
+	CHECK(is_quantizable_canonical_projection("blk.2.nextn.ffn_up.weight"),
+	      "nextn.ffn_up eligible");
 	CHECK(!is_quantizable_canonical_projection("blk.0.attn_norm.weight"), "norm excluded");
 	CHECK(!is_quantizable_canonical_projection("blk.0.ffn_gate_inp.weight"), "router excluded");
 	CHECK(!is_quantizable_canonical_projection("blk.0.ssm_conv1d.weight"), "conv1d excluded");
-	CHECK(!is_quantizable_canonical_projection("vision.blk.0.attn_q.weight"), "vision excluded");
+	CHECK(!is_quantizable_canonical_projection("vision.blk.0.attn_q.weight"),
+	      "vision excluded");
 
 	CHECK(!is_quantizable_canonical_tensor("token_embd.weight", 2u, 256u, 32u, false, false),
 	      "embed excluded by default");
@@ -459,15 +526,16 @@ void test_float_rows_and_allowlist()
 			std::vector<uint8_t> buf(edge.size() * eb, 0u);
 			std::vector<float> dst(edge.size(), 0.0f);
 			quant_encode_float_row(edge.data(), static_cast<uint32_t>(edge.size()), dt,
-					       buf.data());
+			                       buf.data());
 			quant_decode_float_row(buf.data(), dt, static_cast<uint32_t>(edge.size()),
-					       dst.data());
+			                       dst.data());
 			bool ok = true;
 			for (float v : dst) {
 				if (!std::isfinite(v))
 					ok = false;
 			}
-			CHECK(ok, "float row encoder produces only finite outputs for NaN/Inf/FLT_MAX");
+			CHECK(ok,
+			      "float row encoder produces only finite outputs for NaN/Inf/FLT_MAX");
 			CHECK(dst[0] == 0.0f && dst[1] == 0.0f && dst[2] == 0.0f,
 			      "float row encoder sanitizes NaN/Inf to 0");
 			CHECK(dst[3] > 0.0f && dst[4] < 0.0f,
@@ -477,8 +545,8 @@ void test_float_rows_and_allowlist()
 
 	CHECK(!is_quantizable_canonical_tensor("blk.0.attn_q.weight", 2u, 100u, 64u, false, false),
 	      "unaligned K excluded");
-	CHECK(!is_quantizable_canonical_tensor("blk.0.attn_q.weight", 2u, 0x100000000ull, 32u, false,
-					       false),
+	CHECK(!is_quantizable_canonical_tensor("blk.0.attn_q.weight", 2u, 0x100000000ull, 32u,
+	                                       false, false),
 	      "K > UINT32_MAX excluded");
 }
 

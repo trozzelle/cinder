@@ -20,8 +20,10 @@
 #include <thread>
 #include <vector>
 
-namespace cinder {
-namespace {
+namespace cinder
+{
+namespace
+{
 
 constexpr float kFp16MaxFinite = 65504.0f;
 constexpr float kBf16MaxFinite = 0x1.fep+127f; /* largest finite BF16 (0x7F7F) */
@@ -74,8 +76,8 @@ inline uint8_t compute_mxfp4_e8m0(const float *x)
 	}
 	if (amax <= 0.0f)
 		return 127u; /* 2^0 = 1.0f for all-zero blocks */
-	const int exp_unbiased = static_cast<int>(
-		std::ceil(std::log2(static_cast<double>(amax) / 6.0)));
+	const int exp_unbiased =
+		static_cast<int>(std::ceil(std::log2(static_cast<double>(amax) / 6.0)));
 	/* Clamp to 252 (2^125) so max E2M1 magnitude 6 * 2^125 (~2.55e38) stays finite in FP32. */
 	return static_cast<uint8_t>(std::clamp(exp_unbiased + 127, 0, 252));
 }
@@ -102,8 +104,8 @@ void encode_row_q8_0(const float *src, uint32_t K, uint8_t *dst_blk)
 		auto *qs = reinterpret_cast<int8_t *>(blk + 2u);
 		for (uint32_t i = 0u; i < 32u; i++) {
 			const float s = std::isfinite(x[i])
-					? std::clamp(x[i] * inv, -127.0f, 127.0f)
-					: 0.0f;
+			                        ? std::clamp(x[i] * inv, -127.0f, 127.0f)
+			                        : 0.0f;
 			qs[i] = static_cast<int8_t>(std::lrintf(s));
 		}
 	}
@@ -134,11 +136,11 @@ void encode_row_q4_0(const float *src, uint32_t K, uint8_t *dst_blk)
 		uint8_t *qs = blk + 2u;
 		for (uint32_t l = 0u; l < 16u; l++) {
 			const float s0 = std::isfinite(x[l])
-					 ? std::clamp(x[l] * inv + 8.5f, 0.0f, 15.0f)
-					 : 8.0f;
+			                         ? std::clamp(x[l] * inv + 8.5f, 0.0f, 15.0f)
+			                         : 8.0f;
 			const float s1 = std::isfinite(x[l + 16u])
-					 ? std::clamp(x[l + 16u] * inv + 8.5f, 0.0f, 15.0f)
-					 : 8.0f;
+			                         ? std::clamp(x[l + 16u] * inv + 8.5f, 0.0f, 15.0f)
+			                         : 8.0f;
 			const int q0 = static_cast<int>(std::floor(s0));
 			const int q1 = static_cast<int>(std::floor(s1));
 			qs[l] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
@@ -296,8 +298,7 @@ void encode_row_q4_k(const float *src, uint32_t K, uint8_t *dst_blk)
 
 		uint8_t sc_q[8] = {};
 		uint8_t mn_q[8] = {};
-		const double inv_d =
-			(d_eff > 0.0 && std::isfinite(d_eff)) ? (1.0 / d_eff) : 0.0;
+		const double inv_d = (d_eff > 0.0 && std::isfinite(d_eff)) ? (1.0 / d_eff) : 0.0;
 		const double inv_m =
 			(dmin_eff > 0.0 && std::isfinite(dmin_eff)) ? (1.0 / dmin_eff) : 0.0;
 
@@ -311,12 +312,12 @@ void encode_row_q4_k(const float *src, uint32_t K, uint8_t *dst_blk)
 		/* Exact inverse of get_scale_min_k4() in engine/ggml_dequant.h */
 		uint8_t *scales = blk + 4u;
 		for (int j = 0; j < 4; j++) {
-			scales[j] = static_cast<uint8_t>(
-				(sc_q[j] & 63u) | ((sc_q[j + 4] >> 4) << 6));
-			scales[j + 4] = static_cast<uint8_t>(
-				(mn_q[j] & 63u) | ((mn_q[j + 4] >> 4) << 6));
-			scales[j + 8] = static_cast<uint8_t>(
-				(sc_q[j + 4] & 0x0Fu) | ((mn_q[j + 4] & 0x0Fu) << 4));
+			scales[j] =
+				static_cast<uint8_t>((sc_q[j] & 63u) | ((sc_q[j + 4] >> 4) << 6));
+			scales[j + 4] =
+				static_cast<uint8_t>((mn_q[j] & 63u) | ((mn_q[j + 4] >> 4) << 6));
+			scales[j + 8] = static_cast<uint8_t>((sc_q[j + 4] & 0x0Fu) |
+			                                     ((mn_q[j + 4] & 0x0Fu) << 4));
 		}
 
 		uint8_t *qs = blk + 16u;
@@ -332,15 +333,15 @@ void encode_row_q4_k(const float *src, uint32_t K, uint8_t *dst_blk)
 			const float *y = x + j * 64;
 			uint8_t *q = qs + j * 32;
 			for (int l = 0; l < 32; l++) {
-				const double v0 = std::isfinite(y[l]) ? static_cast<double>(y[l])
-								      : 0.0;
+				const double v0 =
+					std::isfinite(y[l]) ? static_cast<double>(y[l]) : 0.0;
 				const double v1 = std::isfinite(y[32 + l])
-							  ? static_cast<double>(y[32 + l])
-							  : 0.0;
-				const long q0 = std::lrint(
-					std::clamp((v0 + min1) * inv1, 0.0, 15.0));
-				const long q1 = std::lrint(
-					std::clamp((v1 + min2) * inv2, 0.0, 15.0));
+				                          ? static_cast<double>(y[32 + l])
+				                          : 0.0;
+				const long q0 =
+					std::lrint(std::clamp((v0 + min1) * inv1, 0.0, 15.0));
+				const long q1 =
+					std::lrint(std::clamp((v1 + min2) * inv2, 0.0, 15.0));
 				q[l] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
 			}
 		}
@@ -385,15 +386,14 @@ void encode_row_q6_k(const float *src, uint32_t K, uint8_t *dst_blk)
 			}
 		}
 
-		const float d_raw = static_cast<float>(std::clamp(
-			max_signed_scale / -127.0, -static_cast<double>(kFp16MaxFinite),
-			static_cast<double>(kFp16MaxFinite)));
+		const float d_raw = static_cast<float>(
+			std::clamp(max_signed_scale / -127.0, -static_cast<double>(kFp16MaxFinite),
+		                   static_cast<double>(kFp16MaxFinite)));
 		const uint16_t d16 = f32_to_f16(d_raw);
 		const double d_eff = static_cast<double>(f16_to_f32(d16));
 		write_u16_le(blk + 208u, d16);
 
-		const double inv_d =
-			(d_eff != 0.0 && std::isfinite(d_eff)) ? (1.0 / d_eff) : 0.0;
+		const double inv_d = (d_eff != 0.0 && std::isfinite(d_eff)) ? (1.0 / d_eff) : 0.0;
 		for (int sb = 0; sb < 16; sb++) {
 			const double sc_f = std::clamp(sub_scales[sb] * inv_d, -127.0, 127.0);
 			sc[sb] = static_cast<int8_t>(std::lrint(sc_f));
@@ -403,8 +403,7 @@ void encode_row_q6_k(const float *src, uint32_t K, uint8_t *dst_blk)
 		for (int sb = 0; sb < 16; sb++) {
 			const float *xs = x + sb * 16;
 			const double eff = d_eff * static_cast<double>(sc[sb]);
-			const double inv =
-				(eff != 0.0 && std::isfinite(eff)) ? (1.0 / eff) : 0.0;
+			const double inv = (eff != 0.0 && std::isfinite(eff)) ? (1.0 / eff) : 0.0;
 			for (int i = 0; i < 16; i++) {
 				const double v =
 					std::isfinite(xs[i]) ? static_cast<double>(xs[i]) : 0.0;
@@ -423,12 +422,13 @@ void encode_row_q6_k(const float *src, uint32_t K, uint8_t *dst_blk)
 				const uint8_t q2 = Lp[l + 32];
 				const uint8_t q3 = Lp[l + 64];
 				const uint8_t q4 = Lp[l + 96];
-				qlp[l + 0] = static_cast<uint8_t>((q1 & 0x0Fu) | ((q3 & 0x0Fu) << 4));
-				qlp[l + 32] = static_cast<uint8_t>((q2 & 0x0Fu) | ((q4 & 0x0Fu) << 4));
-				qhp[l] = static_cast<uint8_t>(((q1 >> 4) & 3u) |
-							      (((q2 >> 4) & 3u) << 2) |
-							      (((q3 >> 4) & 3u) << 4) |
-							      (((q4 >> 4) & 3u) << 6));
+				qlp[l + 0] =
+					static_cast<uint8_t>((q1 & 0x0Fu) | ((q3 & 0x0Fu) << 4));
+				qlp[l + 32] =
+					static_cast<uint8_t>((q2 & 0x0Fu) | ((q4 & 0x0Fu) << 4));
+				qhp[l] = static_cast<uint8_t>(
+					((q1 >> 4) & 3u) | (((q2 >> 4) & 3u) << 2) |
+					(((q3 >> 4) & 3u) << 4) | (((q4 >> 4) & 3u) << 6));
 			}
 		}
 	}
@@ -437,7 +437,7 @@ void encode_row_q6_k(const float *src, uint32_t K, uint8_t *dst_blk)
 } /* namespace */
 
 void quant_parallel_for(uint64_t total_items, uint32_t threads,
-			const std::function<void(uint64_t begin, uint64_t end)> &fn)
+                        const std::function<void(uint64_t begin, uint64_t end)> &fn)
 {
 	if (total_items == 0u || !fn)
 		return;
@@ -516,13 +516,12 @@ bool is_quantizable_canonical_projection(std::string_view canon_name)
 	return false;
 }
 
-bool is_quantizable_canonical_tensor(std::string_view canon_name, uint32_t ndims,
-				     uint64_t K, uint32_t block_size,
-				     bool quantize_embed, bool quantize_output)
+bool is_quantizable_canonical_tensor(std::string_view canon_name, uint32_t ndims, uint64_t K,
+                                     uint32_t block_size, bool quantize_embed, bool quantize_output)
 {
 	if ((ndims != 2u && ndims != 3u) || K == 0u ||
-	    K > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
-	    block_size == 0u || (K % block_size) != 0u)
+	    K > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) || block_size == 0u ||
+	    (K % block_size) != 0u)
 		return false;
 	if (canon_name == "token_embd.weight")
 		return quantize_embed && ndims == 2u;
@@ -565,18 +564,18 @@ void quant_encode_float_row(const float *src, uint32_t K, PlaneDtype dt, uint8_t
 	}
 	if (dt == PlaneDtype::F16) {
 		for (uint32_t k = 0u; k < K; k++) {
-			const float v = std::isfinite(src[k])
-					? std::clamp(src[k], -kFp16MaxFinite, kFp16MaxFinite)
-					: 0.0f;
+			const float v = std::isfinite(src[k]) ? std::clamp(src[k], -kFp16MaxFinite,
+			                                                   kFp16MaxFinite)
+			                                      : 0.0f;
 			write_u16_le(dst + static_cast<size_t>(k) * 2u, f32_to_f16(v));
 		}
 		return;
 	}
 	if (dt == PlaneDtype::BF16) {
 		for (uint32_t k = 0u; k < K; k++) {
-			const float v = std::isfinite(src[k])
-					? std::clamp(src[k], -kBf16MaxFinite, kBf16MaxFinite)
-					: 0.0f;
+			const float v = std::isfinite(src[k]) ? std::clamp(src[k], -kBf16MaxFinite,
+			                                                   kBf16MaxFinite)
+			                                      : 0.0f;
 			write_u16_le(dst + static_cast<size_t>(k) * 2u, f32_to_bf16(v));
 		}
 		return;
@@ -584,8 +583,8 @@ void quant_encode_float_row(const float *src, uint32_t K, PlaneDtype dt, uint8_t
 }
 
 void quant_encode_row_mlx_affine(const float *src, uint32_t K, uint32_t bits, uint32_t group_size,
-				 uint8_t *dst_words, uint8_t *dst_scales_f16,
-				 uint8_t *dst_biases_f16)
+                                 uint8_t *dst_words, uint8_t *dst_scales_f16,
+                                 uint8_t *dst_biases_f16)
 {
 	if (!mlx_affine_bits_supported(bits) || !mlx_affine_group_size_supported(group_size) ||
 	    K == 0u || (K % group_size) != 0u)
@@ -625,8 +624,8 @@ void quant_encode_row_mlx_affine(const float *src, uint32_t K, uint32_t bits, ui
 		const uint16_t s16 = f32_to_f16(s_clamped);
 		const float s_eff = f16_to_f32(s16);
 		const double inv = (s_eff > 0.0f && std::isfinite(s_eff))
-				   ? (1.0 / static_cast<double>(s_eff))
-				   : 0.0;
+		                           ? (1.0 / static_cast<double>(s_eff))
+		                           : 0.0;
 
 		write_u16_le(dst_scales_f16 + static_cast<size_t>(g) * 2u, s16);
 		write_u16_le(dst_biases_f16 + static_cast<size_t>(g) * 2u, b16);
@@ -637,13 +636,13 @@ void quant_encode_row_mlx_affine(const float *src, uint32_t K, uint32_t bits, ui
 			uint8_t *wc = wg + static_cast<size_t>(c * bits) * 4u;
 			uint32_t cw[8] = {};
 			for (uint32_t j = 0u; j < 32u; j++) {
-				const double v = std::isfinite(xc[j]) ? static_cast<double>(xc[j])
-								      : 0.0;
+				const double v =
+					std::isfinite(xc[j]) ? static_cast<double>(xc[j]) : 0.0;
 				const double s =
-					(inv > 0.0) ? std::clamp((v - static_cast<double>(b_eff)) *
-									 inv,
-								 0.0, qmax_d)
-						    : 0.0;
+					(inv > 0.0)
+						? std::clamp((v - static_cast<double>(b_eff)) * inv,
+				                             0.0, qmax_d)
+						: 0.0;
 				const uint32_t q = static_cast<uint32_t>(std::lrint(s)) & qmax_u;
 				const uint32_t bit_off = j * bits;
 				const uint32_t wi = bit_off >> 5;
@@ -658,8 +657,8 @@ void quant_encode_row_mlx_affine(const float *src, uint32_t K, uint32_t bits, ui
 	}
 }
 
-void quant_encode_row_mxfp4_packed(const float *src, uint32_t K,
-				   uint8_t *dst_words, uint8_t *dst_e8m0)
+void quant_encode_row_mxfp4_packed(const float *src, uint32_t K, uint8_t *dst_words,
+                                   uint8_t *dst_e8m0)
 {
 	if (K == 0u || (K % kFp4Mxfp4GroupSize) != 0u)
 		return;
@@ -700,9 +699,9 @@ void quant_encode_row_fp8(const float *src, uint32_t K, uint8_t *dst_fp8, float 
 	}
 }
 
-void quant_encode_matrix_fp8_block2d(const float *src_rk, uint32_t R, uint32_t K,
-				     uint32_t br, uint32_t bk, uint32_t threads,
-				     uint8_t *dst_fp8, float *dst_scales)
+void quant_encode_matrix_fp8_block2d(const float *src_rk, uint32_t R, uint32_t K, uint32_t br,
+                                     uint32_t bk, uint32_t threads, uint8_t *dst_fp8,
+                                     float *dst_scales)
 {
 	if (R == 0u || K == 0u || br == 0u || bk == 0u)
 		return;
@@ -737,7 +736,8 @@ void quant_encode_matrix_fp8_block2d(const float *src_rk, uint32_t R, uint32_t K
 				const float *row = src_rk + static_cast<size_t>(r) * K;
 				uint8_t *out_row = dst_fp8 + static_cast<size_t>(r) * K;
 				for (uint32_t k = k0; k < k1; k++) {
-					const float v = std::isfinite(row[k])
+					const float v =
+						std::isfinite(row[k])
 							? std::clamp(row[k] * inv, -448.0f, 448.0f)
 							: 0.0f;
 					out_row[k] = f32_to_fp8_e4m3fn(v);

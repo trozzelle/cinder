@@ -56,10 +56,10 @@ bool is_unquantized_float_type(GgmlType t)
 
 void decode_unquantized_row_f32(const uint8_t *row_ptr, GgmlType src_type, uint32_t K, float *dst)
 {
-	const PlaneDtype dt = (src_type == GgmlType::F32)
-				      ? PlaneDtype::F32
-				      : ((src_type == GgmlType::F16) ? PlaneDtype::F16
-								     : PlaneDtype::BF16);
+	const PlaneDtype dt =
+		(src_type == GgmlType::F32)
+			? PlaneDtype::F32
+			: ((src_type == GgmlType::F16) ? PlaneDtype::F16 : PlaneDtype::BF16);
 	quant_decode_float_row(row_ptr, dt, K, dst);
 }
 
@@ -527,14 +527,14 @@ void isq_quantize_row_mlx8(const float *src, uint32_t K, uint8_t *dst_words,
                            uint8_t *dst_scales_f16, uint8_t *dst_biases_f16)
 {
 	quant_encode_row_mlx_affine(src, K, 8u, kMlxIsqGroupSize, dst_words, dst_scales_f16,
-				    dst_biases_f16);
+	                            dst_biases_f16);
 }
 
 void isq_quantize_row_mlx4(const float *src, uint32_t K, uint8_t *dst_words,
                            uint8_t *dst_scales_f16, uint8_t *dst_biases_f16)
 {
 	quant_encode_row_mlx_affine(src, K, 4u, kMlxIsqGroupSize, dst_words, dst_scales_f16,
-				    dst_biases_f16);
+	                            dst_biases_f16);
 }
 
 void isq_quantize_row_mxfp4(const float *src, uint32_t K, uint8_t *dst_nibbles, uint8_t *dst_e8m0)

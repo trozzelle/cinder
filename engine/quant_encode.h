@@ -18,11 +18,12 @@
 #include <functional>
 #include <string_view>
 
-namespace cinder {
+namespace cinder
+{
 
 /* Run `fn(begin, end)` across [0, total_items) using up to `threads` workers (0 = auto). */
 void quant_parallel_for(uint64_t total_items, uint32_t threads,
-			const std::function<void(uint64_t begin, uint64_t end)> &fn);
+                        const std::function<void(uint64_t begin, uint64_t end)> &fn);
 
 /* Returns true iff `canon_name` is a quantizable `blk.<L>.*` or `blk.<L>.nextn.*` projection. */
 bool is_quantizable_canonical_projection(std::string_view canon_name);
@@ -31,9 +32,9 @@ bool is_quantizable_canonical_projection(std::string_view canon_name);
  * Returns true iff canonical tensor `(canon_name, ndims, K)` is eligible for quantization
  * under `block_size` (with opt-in `quantize_embed` / `quantize_output`).
  */
-bool is_quantizable_canonical_tensor(std::string_view canon_name, uint32_t ndims,
-				     uint64_t K, uint32_t block_size,
-				     bool quantize_embed, bool quantize_output);
+bool is_quantizable_canonical_tensor(std::string_view canon_name, uint32_t ndims, uint64_t K,
+                                     uint32_t block_size, bool quantize_embed,
+                                     bool quantize_output);
 
 /* Decode one unquantized float row (F32 / F16 / BF16) to FP32. */
 void quant_decode_float_row(const uint8_t *src, PlaneDtype dt, uint32_t K, float *dst);
@@ -53,16 +54,16 @@ void quant_encode_float_row(const float *src, uint32_t K, PlaneDtype dt, uint8_t
  *   dst_biases_f16: (K / group_size) * 2 bytes (F16)
  */
 void quant_encode_row_mlx_affine(const float *src, uint32_t K, uint32_t bits, uint32_t group_size,
-				 uint8_t *dst_words, uint8_t *dst_scales_f16,
-				 uint8_t *dst_biases_f16);
+                                 uint8_t *dst_words, uint8_t *dst_scales_f16,
+                                 uint8_t *dst_biases_f16);
 
 /*
  * MLX / OCP MXFP4 row encoder (block-32 E8M0 scales, adjacent E2M1 nibbles):
  *   dst_words: (K / 2) bytes (little-endian uint32_t words when viewed as [K / 8] U32)
  *   dst_e8m0:  (K / 32) bytes (U8 E8M0 exponents)
  */
-void quant_encode_row_mxfp4_packed(const float *src, uint32_t K,
-				   uint8_t *dst_words, uint8_t *dst_e8m0);
+void quant_encode_row_mxfp4_packed(const float *src, uint32_t K, uint8_t *dst_words,
+                                   uint8_t *dst_e8m0);
 
 /* HF FP8 E4M3FN per-row encoder (dst_fp8: K bytes, *dst_scale: F32 weight_scale_inv). */
 void quant_encode_row_fp8(const float *src, uint32_t K, uint8_t *dst_fp8, float *dst_scale);
@@ -72,9 +73,9 @@ void quant_encode_row_fp8(const float *src, uint32_t K, uint8_t *dst_fp8, float 
  *   dst_fp8:    R * K bytes (RowMajor F8_E4M3)
  *   dst_scales: ceil(R / br) * ceil(K / bk) F32 weight_scale_inv values
  */
-void quant_encode_matrix_fp8_block2d(const float *src_rk, uint32_t R, uint32_t K,
-				     uint32_t br, uint32_t bk, uint32_t threads,
-				     uint8_t *dst_fp8, float *dst_scales);
+void quant_encode_matrix_fp8_block2d(const float *src_rk, uint32_t R, uint32_t K, uint32_t br,
+                                     uint32_t bk, uint32_t threads, uint8_t *dst_fp8,
+                                     float *dst_scales);
 
 /*
  * GGML block row encoder (K must be a positive multiple of ggml_block_size(type)).
