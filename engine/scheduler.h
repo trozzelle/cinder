@@ -697,19 +697,13 @@ public:
 	 *  - benchmark_verify_window: prefills `prefix_tokens` once and times single-pass
 	 *    M-row verify forwards (including full-row lm_head logits) at fixed KV offset.
 	 */
-	int benchmark_prefill_chunk(const std::vector<int32_t> &tokens,
-	                            uint32_t chunk_size,
-	                            MatmulPath matmul_path,
-	                            uint32_t warmup_runs,
-	                            uint32_t timed_runs,
-	                            double &out_median_ms,
+	int benchmark_prefill_chunk(const std::vector<int32_t> &tokens, uint32_t chunk_size,
+	                            MatmulPath matmul_path, uint32_t warmup_runs,
+	                            uint32_t timed_runs, double &out_median_ms,
 	                            std::string *err = nullptr);
-	int benchmark_verify_window(const std::vector<int32_t> &prefix_tokens,
-	                            uint32_t m_rows,
-	                            uint32_t warmup_runs,
-	                            uint32_t timed_runs,
-	                            double &out_median_ms,
-	                            std::string *err = nullptr);
+	int benchmark_verify_window(const std::vector<int32_t> &prefix_tokens, uint32_t m_rows,
+	                            uint32_t warmup_runs, uint32_t timed_runs,
+	                            double &out_median_ms, std::string *err = nullptr);
 	/*
 	 * Teacher-forced hidden-state harvesting for offline concept learning and Jacobian
 	 * lens fitting. Prefills `[0, opts.harvest_start_pos)` in chunks without capture,

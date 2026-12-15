@@ -1356,24 +1356,16 @@ struct DualGpuEngine::ExecState {
 			   const ScoreSequenceOptions &opts,
 			   ScoreSequenceResult &out,
 			   std::string *err);
-	int benchmark_prefill_chunk(const std::vector<int32_t> &tokens,
-	                            uint32_t chunk_size,
-	                            MatmulPath matmul_path,
-	                            uint32_t warmup_runs,
-	                            uint32_t timed_runs,
-	                            double &out_median_ms,
-	                            std::string *err);
-	int benchmark_verify_window(const std::vector<int32_t> &prefix_tokens,
-	                            uint32_t m_rows,
-	                            uint32_t warmup_runs,
-	                            uint32_t timed_runs,
-	                            double &out_median_ms,
-	                            std::string *err);
+	int benchmark_prefill_chunk(const std::vector<int32_t> &tokens, uint32_t chunk_size,
+	                            MatmulPath matmul_path, uint32_t warmup_runs,
+	                            uint32_t timed_runs, double &out_median_ms, std::string *err);
+	int benchmark_verify_window(const std::vector<int32_t> &prefix_tokens, uint32_t m_rows,
+	                            uint32_t warmup_runs, uint32_t timed_runs,
+	                            double &out_median_ms, std::string *err);
 	int run_score_chunk(const int32_t *ids, uint32_t p, uint32_t n,
 	                    const scope::ScopePlan *scope_plan, float *logits_out, std::string *err,
 	                    scope::ScopeStepCapture *capture_out = nullptr,
-	                    bool last_token_only = false,
-	                    bool use_decode_backend = false);
+	                    bool last_token_only = false, bool use_decode_backend = false);
 	int harvest_hidden_sequence(const std::vector<int32_t> &all_tokens,
 				    const DualGpuEngine::HarvestHiddenOptions &opts,
 				    const DualGpuEngine::HarvestTokenCallback &on_token,
@@ -7299,22 +7291,20 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids, uint32_t p, ui
                                               const scope::ScopePlan *scope_plan, float *logits_out,
                                               std::string *err,
                                               scope::ScopeStepCapture *capture_out,
-                                              bool last_token_only,
-                                              bool use_decode_backend)
+                                              bool last_token_only, bool use_decode_backend)
 {
 	constexpr uint32_t kSlot = 0u;
 	const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
 	const bool on_secondary =
 		(eng_.opts_.mode == ExecMode::PrefillAccel) ||
 		(use_decode_backend && eng_.opts_.mode == ExecMode::PrefillDecode &&
-		 eng_.secondary_ != nullptr);
-	if (int lrc = apply_loras_for_step(
-		    eng_.default_active_loras(),
-		    /*include_primary=*/!on_secondary,
-		    /*include_secondary=*/on_secondary ||
-			    eng_.opts_.mode == ExecMode::LayerSplit ||
-			    eng_.opts_.mode == ExecMode::ExpertSplit,
-		    err);
+	         eng_.secondary_ != nullptr);
+	if (int lrc = apply_loras_for_step(eng_.default_active_loras(),
+	                                   /*include_primary=*/!on_secondary,
+	                                   /*include_secondary=*/on_secondary ||
+	                                           eng_.opts_.mode == ExecMode::LayerSplit ||
+	                                           eng_.opts_.mode == ExecMode::ExpertSplit,
+	                                   err);
 	    lrc != 0)
 		return lrc;
 	ComputeBackend *util_be = on_secondary ? eng_.secondary_.get() : eng_.primary_.get();
@@ -7635,12 +7625,9 @@ int DualGpuEngine::score_sequence(const std::vector<int32_t> &all_tokens,
 }
 
 int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t> &tokens,
-                                                      uint32_t chunk_size,
-                                                      MatmulPath matmul_path,
-                                                      uint32_t warmup_runs,
-                                                      uint32_t timed_runs,
-                                                      double &out_median_ms,
-                                                      std::string *err)
+                                                      uint32_t chunk_size, MatmulPath matmul_path,
+                                                      uint32_t warmup_runs, uint32_t timed_runs,
+                                                      double &out_median_ms, std::string *err)
 {
 	out_median_ms = 0.0;
 	if (has_work()) {
@@ -7655,7 +7642,8 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 		set_err(err, "chunk_size exceeds engine prefill_chunk scratch capacity");
 		return -EINVAL;
 	}
-	if (tokens.size() > eng_.opts_.context_len || tokens.size() > eng_.effective_kv_seq_limit()) {
+	if (tokens.size() > eng_.opts_.context_len ||
+	    tokens.size() > eng_.effective_kv_seq_limit()) {
 		set_err(err, "benchmark_prefill_chunk token count exceeds context/KV capacity");
 		return -ENOSPC;
 	}
@@ -7663,13 +7651,14 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
 	                                  ? eng_.secondary_.get()
 	                                  : eng_.primary_.get();
-	const bool dual_kv = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	const bool dual_kv =
+		(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
 	const MatmulPath orig_path = eng_.opts_.matmul_path;
 
 	struct ScopedMatmulRestore {
 		ComputeBackend *p;
 		ComputeBackend *s;
-		MatmulPath      orig;
+		MatmulPath orig;
 		~ScopedMatmulRestore()
 		{
 			if (p && p->bind_thread() == 0)
@@ -7687,7 +7676,8 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 		}
 		const int mrc = eng_.primary_->set_matmul_path(matmul_path);
 		if (mrc != 0) {
-			set_err(err, "primary set_matmul_path failed (" + std::to_string(mrc) + ")");
+			set_err(err,
+			        "primary set_matmul_path failed (" + std::to_string(mrc) + ")");
 			return mrc;
 		}
 	}
@@ -7699,7 +7689,8 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 		}
 		const int mrc = eng_.secondary_->set_matmul_path(matmul_path);
 		if (mrc != 0) {
-			set_err(err, "secondary set_matmul_path failed (" + std::to_string(mrc) + ")");
+			set_err(err,
+			        "secondary set_matmul_path failed (" + std::to_string(mrc) + ")");
 			return mrc;
 		}
 	}
@@ -7712,8 +7703,9 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 		eng_.refresh_kv_pool_stats();
 	};
 
-	const uint64_t total_runs = static_cast<uint64_t>(warmup_runs) + static_cast<uint64_t>(timed_runs);
-	const uint32_t feed_len   = static_cast<uint32_t>(tokens.size());
+	const uint64_t total_runs =
+		static_cast<uint64_t>(warmup_runs) + static_cast<uint64_t>(timed_runs);
+	const uint32_t feed_len = static_cast<uint32_t>(tokens.size());
 	std::vector<double> samples_ms;
 	samples_ms.reserve(timed_runs);
 
@@ -7760,10 +7752,8 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 }
 
 int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t> &prefix_tokens,
-                                                      uint32_t m_rows,
-                                                      uint32_t warmup_runs,
-                                                      uint32_t timed_runs,
-                                                      double &out_median_ms,
+                                                      uint32_t m_rows, uint32_t warmup_runs,
+                                                      uint32_t timed_runs, double &out_median_ms,
                                                       std::string *err)
 {
 	out_median_ms = 0.0;
@@ -7776,23 +7766,23 @@ int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t>
 		return -EINVAL;
 	}
 	const uint64_t prefix_len64 = static_cast<uint64_t>(prefix_tokens.size());
-	const uint64_t total_len64  = prefix_len64 + static_cast<uint64_t>(m_rows);
+	const uint64_t total_len64 = prefix_len64 + static_cast<uint64_t>(m_rows);
 	if (total_len64 > static_cast<uint64_t>(eng_.opts_.context_len) ||
 	    total_len64 > static_cast<uint64_t>(eng_.effective_kv_seq_limit())) {
 		set_err(err, "benchmark_verify_window exceeds context/KV capacity");
 		return -ENOSPC;
 	}
 	const uint32_t prefix_len = static_cast<uint32_t>(prefix_len64);
-	const uint32_t total_len  = static_cast<uint32_t>(total_len64);
+	const uint32_t total_len = static_cast<uint32_t>(total_len64);
 
 	/* PrefillDecode / PrefillAccel verify & decode on secondary_ (decode_gpu). */
-	ComputeBackend *util_be =
-		((eng_.opts_.mode == ExecMode::PrefillAccel ||
-		  eng_.opts_.mode == ExecMode::PrefillDecode) &&
-		 eng_.secondary_ != nullptr)
-			? eng_.secondary_.get()
-			: eng_.primary_.get();
-	const bool dual_kv = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	ComputeBackend *util_be = ((eng_.opts_.mode == ExecMode::PrefillAccel ||
+	                            eng_.opts_.mode == ExecMode::PrefillDecode) &&
+	                           eng_.secondary_ != nullptr)
+	                                  ? eng_.secondary_.get()
+	                                  : eng_.primary_.get();
+	const bool dual_kv =
+		(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
 	auto reset_slot0 = [&]() {
 		if (util_be->bind_thread() == 0)
 			util_be->reset_slot(0u);
@@ -7844,7 +7834,8 @@ int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t>
 		probe_ids[i] = static_cast<int32_t>((i + 1u) % vocab);
 	std::vector<float> logits(static_cast<size_t>(m_rows) * vocab, 0.0f);
 
-	const uint64_t total_runs = static_cast<uint64_t>(warmup_runs) + static_cast<uint64_t>(timed_runs);
+	const uint64_t total_runs =
+		static_cast<uint64_t>(warmup_runs) + static_cast<uint64_t>(timed_runs);
 	std::vector<double> samples_ms;
 	samples_ms.reserve(timed_runs);
 
@@ -7874,12 +7865,9 @@ int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t>
 	return 0;
 }
 
-int DualGpuEngine::benchmark_prefill_chunk(const std::vector<int32_t> &tokens,
-                                           uint32_t chunk_size,
-                                           MatmulPath matmul_path,
-                                           uint32_t warmup_runs,
-                                           uint32_t timed_runs,
-                                           double &out_median_ms,
+int DualGpuEngine::benchmark_prefill_chunk(const std::vector<int32_t> &tokens, uint32_t chunk_size,
+                                           MatmulPath matmul_path, uint32_t warmup_runs,
+                                           uint32_t timed_runs, double &out_median_ms,
                                            std::string *err)
 {
 	out_median_ms = 0.0;
@@ -7892,10 +7880,8 @@ int DualGpuEngine::benchmark_prefill_chunk(const std::vector<int32_t> &tokens,
 }
 
 int DualGpuEngine::benchmark_verify_window(const std::vector<int32_t> &prefix_tokens,
-                                           uint32_t m_rows,
-                                           uint32_t warmup_runs,
-                                           uint32_t timed_runs,
-                                           double &out_median_ms,
+                                           uint32_t m_rows, uint32_t warmup_runs,
+                                           uint32_t timed_runs, double &out_median_ms,
                                            std::string *err)
 {
 	out_median_ms = 0.0;

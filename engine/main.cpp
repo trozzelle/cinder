@@ -646,7 +646,8 @@ int main(int argc, char **argv)
 			const char *v = require_arg(i, "--calibrate-device");
 			if (!v || !parse_calibrate_device_target(v, calibrate_device)) {
 				std::fprintf(stderr,
-				             "Error: invalid --calibrate-device '%s' (expected auto|metal|hip|both)\n",
+				             "Error: invalid --calibrate-device '%s' (expected "
+				             "auto|metal|hip|both)\n",
 				             v ? v : "");
 				return 2;
 			}
@@ -668,18 +669,18 @@ int main(int argc, char **argv)
 
 	if (!calibrate_probe &&
 	    (calibrate_device_set || calibrate_quick || calibrate_skip_host || calibrate_json)) {
-		std::fprintf(stderr,
-		             "Error: --calibrate-device/--quick/--skip-host-probe/--json require --calibrate-probe\n");
+		std::fprintf(stderr, "Error: --calibrate-device/--quick/--skip-host-probe/--json "
+		                     "require --calibrate-probe\n");
 		return 2;
 	}
 
 	if (calibrate_probe) {
 		CalibrateProbeOptions popts;
-		popts.device        = calibrate_device;
-		popts.quick         = calibrate_quick;
-		popts.skip_host     = calibrate_skip_host;
+		popts.device = calibrate_device;
+		popts.quick = calibrate_quick;
+		popts.skip_host = calibrate_skip_host;
 		popts.mode_explicit = mode_flag_seen;
-		popts.engine_opts   = opts;
+		popts.engine_opts = opts;
 		popts.engine_opts.no_calibration = true;
 		CalibrateProbeOutput pout;
 		std::string perr;

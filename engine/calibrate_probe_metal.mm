@@ -31,14 +31,16 @@
 #include <unistd.h>
 #include <vector>
 
-namespace cinder {
-namespace {
+namespace cinder
+{
+namespace
+{
 
-constexpr uint32_t kGemmK          = 4096u;
-constexpr uint32_t kGemmN          = 4096u;
-constexpr int      kBwWarmup       = 2;
-constexpr int      kGemmWarmup     = 2;
-constexpr double   kMinSeconds     = 1.0e-12;
+constexpr uint32_t kGemmK = 4096u;
+constexpr uint32_t kGemmN = 4096u;
+constexpr int kBwWarmup = 2;
+constexpr int kGemmWarmup = 2;
+constexpr double kMinSeconds = 1.0e-12;
 
 struct MctxGuard {
 	macrdna_metal_ctx_t *ctx = nullptr;
@@ -55,14 +57,16 @@ struct MctxGuard {
 	}
 };
 
-template <typename T>
-struct MtlRef {
+template <typename T> struct MtlRef {
 	T ptr = nil;
 	MtlRef() = default;
 	explicit MtlRef(T p) : ptr(p) {}
 	MtlRef(const MtlRef &) = delete;
 	MtlRef &operator=(const MtlRef &) = delete;
-	~MtlRef() { reset(); }
+	~MtlRef()
+	{
+		reset();
+	}
 
 	void reset(T next = nil)
 	{
@@ -71,13 +75,22 @@ struct MtlRef {
 		ptr = next;
 	}
 
-	T get() const { return ptr; }
-	explicit operator bool() const { return ptr != nil; }
+	T get() const
+	{
+		return ptr;
+	}
+	explicit operator bool() const
+	{
+		return ptr != nil;
+	}
 };
 
 struct MetalWeightGuard {
 	MetalWeight &w;
-	~MetalWeightGuard() { w.release(); }
+	~MetalWeightGuard()
+	{
+		w.release();
+	}
 };
 
 bool ends_with(const std::string &s, const char *suffix)
@@ -105,9 +118,8 @@ std::string ns_error_desc(NSError *err, const char *fallback)
 	return (s != nullptr) ? std::string(s) : std::string(fallback);
 }
 
-id<MTLLibrary> retain_library_from_url(id<MTLDevice> dev,
-				       const std::string &path,
-				       std::string *err_out)
+id<MTLLibrary> retain_library_from_url(id<MTLDevice> dev, const std::string &path,
+                                       std::string *err_out)
 {
 	NSString *ns_path = [[NSString alloc] initWithUTF8String:path.c_str()];
 	if (ns_path == nil) {
@@ -125,7 +137,8 @@ id<MTLLibrary> retain_library_from_url(id<MTLDevice> dev,
 	NSError *ns_err = nil;
 	id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&ns_err];
 	if (lib == nil && err_out)
-		*err_out = "loading " + path + " failed: " + ns_error_desc(ns_err, "metallib load failed");
+		*err_out = "loading " + path +
+		           " failed: " + ns_error_desc(ns_err, "metallib load failed");
 	return lib;
 }
 
@@ -148,7 +161,7 @@ id<MTLLibrary> retain_embedded_metal_library(id<MTLDevice> dev, std::string *err
 	[ns_src release];
 	if (lib == nil && err_out)
 		*err_out = "compiling embedded metal_ops.metal failed: " +
-			   ns_error_desc(ns_err, "Metal compile failed");
+		           ns_error_desc(ns_err, "Metal compile failed");
 	return lib;
 }
 
@@ -180,7 +193,8 @@ id<MTLLibrary> load_optional_metal4_library(id<MTLDevice> dev)
 	if (env_path != nullptr && env_path[0] != '\0')
 		candidates.emplace_back(env_path);
 	else
-		candidates = engine::metallib_candidates(engine::executable_dir(), "metal4_ops.metallib");
+		candidates = engine::metallib_candidates(engine::executable_dir(),
+		                                         "metal4_ops.metallib");
 
 	for (const std::string &p : candidates) {
 		if (::access(p.c_str(), R_OK) != 0)
@@ -219,10 +233,8 @@ bool probe_metal4_apple10_support()
 	return supported;
 }
 
-int run_metal_host_probe(bool quick,
-                         CalibrationHostFingerprint &host_out,
-                         CalibrationMetalMeasurements &out,
-                         std::string *err)
+int run_metal_host_probe(bool quick, CalibrationHostFingerprint &host_out,
+                         CalibrationMetalMeasurements &out, std::string *err)
 {
 	if (err != nullptr)
 		err->clear();
@@ -252,21 +264,21 @@ int run_metal_host_probe(bool quick,
 	}
 	dinfo.name[sizeof(dinfo.name) - 1u] = '\0';
 
-	host_out                 = detect_local_host_fingerprint(false, "", 0u, 0u);
-	host_out.metal_probed    = true;
-	host_out.metal_device    = dinfo.name;
-	host_out.metal_ws_bytes  = dinfo.recommended_max_working_set_bytes;
+	host_out = detect_local_host_fingerprint(false, "", 0u, 0u);
+	host_out.metal_probed = true;
+	host_out.metal_device = dinfo.name;
+	host_out.metal_ws_bytes = dinfo.recommended_max_working_set_bytes;
 	/* Only Apple10 GPUs on macOS 26+ support MetalBackend's Metal 4 MPP companion library. */
 	host_out.supports_metal4 = false;
 
 	@autoreleasepool {
-		void *raw_dev   = macrdna_metal_ctx_mtl_device(mctx);
+		void *raw_dev = macrdna_metal_ctx_mtl_device(mctx);
 		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx);
 		if (raw_dev == nullptr || raw_queue == nullptr) {
 			set_err("macrdna_metal_ctx missing Metal device or command queue");
 			return -ENODEV;
 		}
-		id<MTLDevice> dev         = (__bridge id<MTLDevice>)raw_dev;
+		id<MTLDevice> dev = (__bridge id<MTLDevice>)raw_dev;
 		id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)raw_queue;
 
 #if defined(__MAC_26_0)
@@ -277,18 +289,20 @@ int run_metal_host_probe(bool quick,
 #endif
 
 		/* 1. Shared-memory blit bandwidth probe */
-		const size_t copy_bytes =
-			(dinfo.recommended_max_working_set_bytes > 0u &&
-			 dinfo.recommended_max_working_set_bytes < (4ull << 30))
-				? (16ull << 20)
-				: (64ull << 20);
+		const size_t copy_bytes = (dinfo.recommended_max_working_set_bytes > 0u &&
+		                           dinfo.recommended_max_working_set_bytes < (4ull << 30))
+		                                  ? (16ull << 20)
+		                                  : (64ull << 20);
 		{
-			MtlRef<id<MTLBuffer>> bw_src([dev newBufferWithLength:static_cast<NSUInteger>(copy_bytes)
-								    options:MTLResourceStorageModeShared]);
-			MtlRef<id<MTLBuffer>> bw_dst([dev newBufferWithLength:static_cast<NSUInteger>(copy_bytes)
-								    options:MTLResourceStorageModeShared]);
+			MtlRef<id<MTLBuffer>> bw_src([dev
+				newBufferWithLength:static_cast<NSUInteger>(copy_bytes)
+					    options:MTLResourceStorageModeShared]);
+			MtlRef<id<MTLBuffer>> bw_dst([dev
+				newBufferWithLength:static_cast<NSUInteger>(copy_bytes)
+					    options:MTLResourceStorageModeShared]);
 			if (!bw_src || !bw_dst) {
-				set_err("Failed to allocate Metal shared buffers for bandwidth probe");
+				set_err("Failed to allocate Metal shared buffers for bandwidth "
+				        "probe");
 				return -ENOMEM;
 			}
 			std::memset([bw_src.get() contents], 0x5A, copy_bytes);
@@ -305,29 +319,43 @@ int run_metal_host_probe(bool quick,
 					id<MTLCommandBuffer> cb = [queue commandBuffer];
 					if (cb == nil) {
 						cb_rc = -EIO;
-						cb_err = "MTLCommandQueue commandBuffer returned nil";
+						cb_err = "MTLCommandQueue commandBuffer returned "
+							 "nil";
 					} else {
-						id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+						id<MTLBlitCommandEncoder> blit =
+							[cb blitCommandEncoder];
 						if (blit == nil) {
 							cb_rc = -EIO;
-							cb_err = "MTLCommandBuffer blitCommandEncoder returned nil";
+							cb_err = "MTLCommandBuffer "
+								 "blitCommandEncoder returned nil";
 						} else {
 							[blit copyFromBuffer:bw_src.get()
-								sourceOffset:0u
-								    toBuffer:bw_dst.get()
-							   destinationOffset:0u
-									size:static_cast<NSUInteger>(copy_bytes)];
+								     sourceOffset:0u
+									 toBuffer:bw_dst.get()
+								destinationOffset:0u
+									     size:static_cast<
+											  NSUInteger>(
+											  copy_bytes)];
 							[blit endEncoding];
-							const auto t0 = std::chrono::steady_clock::now();
+							const auto t0 =
+								std::chrono::steady_clock::now();
 							[cb commit];
 							[cb waitUntilCompleted];
-							const auto t1 = std::chrono::steady_clock::now();
-							if ([cb status] != MTLCommandBufferStatusCompleted) {
+							const auto t1 =
+								std::chrono::steady_clock::now();
+							if ([cb status] !=
+							    MTLCommandBufferStatusCompleted) {
 								cb_rc = -EIO;
-								cb_err = "Metal blit probe failed: " +
-									 ns_error_desc([cb error], "command buffer error");
+								cb_err = "Metal blit probe "
+								         "failed: " +
+								         ns_error_desc(
+										 [cb error],
+										 "command buffer "
+										 "error");
 							} else {
-								elapsed_s = std::chrono::duration<double>(t1 - t0).count();
+								elapsed_s = std::chrono::duration<
+										    double>(t1 - t0)
+								                    .count();
 							}
 						}
 					}
@@ -365,25 +393,26 @@ int run_metal_host_probe(bool quick,
 			return rc;
 		}
 
-		std::vector<uint8_t> w_bytes(static_cast<size_t>(kGemmN) * static_cast<size_t>(kGemmK) *
-					     sizeof(uint16_t));
+		std::vector<uint8_t> w_bytes(static_cast<size_t>(kGemmN) *
+		                             static_cast<size_t>(kGemmK) * sizeof(uint16_t));
 		{
 			uint16_t lut[16];
 			for (size_t k = 0u; k < 16u; k++)
 				lut[k] = f32_to_f16(0.001f * static_cast<float>(k + 1u));
 			uint16_t *w16 = reinterpret_cast<uint16_t *>(w_bytes.data());
-			const size_t n_elems = static_cast<size_t>(kGemmN) * static_cast<size_t>(kGemmK);
+			const size_t n_elems =
+				static_cast<size_t>(kGemmN) * static_cast<size_t>(kGemmK);
 			for (size_t i = 0u; i < n_elems; i++)
 				w16[i] = lut[i & 15u];
 		}
 
 		TensorView tv;
-		tv.type    = GgmlType::F16;
-		tv.ndims   = 2u;
+		tv.type = GgmlType::F16;
+		tv.ndims = 2u;
 		tv.dims[0] = kGemmK;
 		tv.dims[1] = kGemmN;
-		tv.data    = w_bytes.data();
-		tv.nbytes  = w_bytes.size();
+		tv.data = w_bytes.data();
+		tv.nbytes = w_bytes.size();
 
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes) {
@@ -398,41 +427,41 @@ int run_metal_host_probe(bool quick,
 
 		MetalWeight w{};
 		MetalWeightGuard w_guard{w};
-		w.format         = wb.format;
-		w.type           = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
-		w.n_planes       = wb.n_planes;
-		w.bits           = wb.bits;
-		w.group_size     = wb.group_size;
-		w.format_flags   = wb.format_flags;
+		w.format = wb.format;
+		w.type = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+		w.n_planes = wb.n_planes;
+		w.bits = wb.bits;
+		w.group_size = wb.group_size;
+		w.format_flags = wb.format_flags;
 		w.format_meta[0] = wb.format_meta[0];
 		w.format_meta[1] = wb.format_meta[1];
-		w.K              = kGemmK;
-		w.R              = kGemmN;
+		w.K = kGemmK;
+		w.R = kGemmN;
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
 			uint64_t total_bytes = 0u;
 			if (!pl.data ||
 			    weight_plane_byte_span(pl, kGemmN, false, total_bytes) != 0 ||
-			    total_bytes == 0u ||
-			    total_bytes > std::numeric_limits<size_t>::max()) {
+			    total_bytes == 0u || total_bytes > std::numeric_limits<size_t>::max()) {
 				set_err("Invalid plane byte span for synthetic F16 weight");
 				return -EINVAL;
 			}
-			id<MTLBuffer> buf = [dev newBufferWithBytes:pl.data
-								   length:static_cast<NSUInteger>(total_bytes)
-								  options:MTLResourceStorageModeShared];
+			id<MTLBuffer> buf =
+				[dev newBufferWithBytes:pl.data
+						 length:static_cast<NSUInteger>(total_bytes)
+						options:MTLResourceStorageModeShared];
 			if (buf == nil) {
 				set_err("Failed to allocate Metal buffer for synthetic F16 weight");
 				return -ENOMEM;
 			}
-			w.bufs[p]           = buf;
-			w.plane_dtypes[p]   = pl.dtype;
-			w.plane_layouts[p]  = pl.layout;
-			w.row_bytes[p]      = pl.row_bytes;
-			w.plane_bytes[p]    = static_cast<size_t>(total_bytes);
-			w.tile_r[p]         = pl.tile_r;
-			w.tile_k[p]         = pl.tile_k;
+			w.bufs[p] = buf;
+			w.plane_dtypes[p] = pl.dtype;
+			w.plane_layouts[p] = pl.layout;
+			w.row_bytes[p] = pl.row_bytes;
+			w.plane_bytes[p] = static_cast<size_t>(total_bytes);
+			w.tile_r[p] = pl.tile_r;
+			w.tile_k[p] = pl.tile_k;
 			w.tile_row_phase[p] = pl.tile_row_phase;
 		}
 		if (!quant_reg.supports_weight(w)) {
@@ -441,22 +470,25 @@ int run_metal_host_probe(bool quick,
 		}
 		std::vector<uint8_t>{}.swap(w_bytes);
 
-		static constexpr uint32_t kFullMs[]  = {1u, 16u, 128u, 256u, 512u, 1024u};
+		static constexpr uint32_t kFullMs[] = {1u, 16u, 128u, 256u, 512u, 1024u};
 		static constexpr uint32_t kQuickMs[] = {1u, 128u, 512u};
 		const uint32_t *m_list = quick ? kQuickMs : kFullMs;
-		const size_t n_ms = quick
-					    ? (sizeof(kQuickMs) / sizeof(kQuickMs[0]))
-					    : (sizeof(kFullMs) / sizeof(kFullMs[0]));
+		const size_t n_ms = quick ? (sizeof(kQuickMs) / sizeof(kQuickMs[0]))
+		                          : (sizeof(kFullMs) / sizeof(kFullMs[0]));
 		const uint32_t m_max = m_list[n_ms - 1u];
 
-		const size_t x_bytes = static_cast<size_t>(m_max) * static_cast<size_t>(kGemmK) * sizeof(float);
-		const size_t y_bytes = static_cast<size_t>(m_max) * static_cast<size_t>(kGemmN) * sizeof(float);
-		MtlRef<id<MTLBuffer>> x_buf([dev newBufferWithLength:static_cast<NSUInteger>(x_bytes)
-							   options:MTLResourceStorageModeShared]);
-		MtlRef<id<MTLBuffer>> y_buf([dev newBufferWithLength:static_cast<NSUInteger>(y_bytes)
-							   options:MTLResourceStorageModeShared]);
-		MtlRef<id<MTLBuffer>> dummy_buf([dev newBufferWithLength:64u
-							       options:MTLResourceStorageModeShared]);
+		const size_t x_bytes =
+			static_cast<size_t>(m_max) * static_cast<size_t>(kGemmK) * sizeof(float);
+		const size_t y_bytes =
+			static_cast<size_t>(m_max) * static_cast<size_t>(kGemmN) * sizeof(float);
+		MtlRef<id<MTLBuffer>> x_buf([dev
+			newBufferWithLength:static_cast<NSUInteger>(x_bytes)
+				    options:MTLResourceStorageModeShared]);
+		MtlRef<id<MTLBuffer>> y_buf([dev
+			newBufferWithLength:static_cast<NSUInteger>(y_bytes)
+				    options:MTLResourceStorageModeShared]);
+		MtlRef<id<MTLBuffer>> dummy_buf(
+			[dev newBufferWithLength:64u options:MTLResourceStorageModeShared]);
 		if (!x_buf || !y_buf || !dummy_buf) {
 			set_err("Failed to allocate Metal buffers for GEMM probe");
 			return -ENOMEM;
@@ -464,7 +496,8 @@ int run_metal_host_probe(bool quick,
 
 		{
 			float *xp = static_cast<float *>([x_buf.get() contents]);
-			const size_t x_elems = static_cast<size_t>(m_max) * static_cast<size_t>(kGemmK);
+			const size_t x_elems =
+				static_cast<size_t>(m_max) * static_cast<size_t>(kGemmK);
 			for (size_t i = 0u; i < x_elems; i++)
 				xp[i] = 0.01f * static_cast<float>((i & 15u) + 1u);
 			std::memset([y_buf.get() contents], 0, y_bytes);
@@ -473,7 +506,7 @@ int run_metal_host_probe(bool quick,
 
 		const int gemm_iters = quick ? 3 : 6;
 		auto run_gemm_sweep = [&](MatmulPath path,
-					  std::vector<CalibrationGemmPoint> &pts_out) -> int {
+		                          std::vector<CalibrationGemmPoint> &pts_out) -> int {
 			pts_out.clear();
 			pts_out.reserve(n_ms);
 			for (size_t mi = 0u; mi < n_ms; mi++) {
@@ -488,31 +521,64 @@ int run_metal_host_probe(bool quick,
 						id<MTLCommandBuffer> cb = [queue commandBuffer];
 						if (cb == nil) {
 							cb_rc = -EIO;
-							cb_err = "MTLCommandQueue commandBuffer returned nil";
+							cb_err = "MTLCommandQueue commandBuffer "
+								 "returned nil";
 						} else {
-							id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+							id<MTLComputeCommandEncoder> enc =
+								[cb computeCommandEncoder];
 							if (enc == nil) {
 								cb_rc = -EIO;
-								cb_err = "MTLCommandBuffer computeCommandEncoder returned nil";
+								cb_err = "MTLCommandBuffer "
+									 "computeCommandEncoder "
+									 "returned nil";
 							} else {
-								const int enc_rc = quant_reg.encode_matmul(
-									enc, x_buf.get(), 0u, m, w, nil,
-									dummy_buf.get(), y_buf.get(), path);
+								const int enc_rc =
+									quant_reg.encode_matmul(
+										enc, x_buf.get(),
+										0u, m, w, nil,
+										dummy_buf.get(),
+										y_buf.get(), path);
 								[enc endEncoding];
 								if (enc_rc != 0) {
 									cb_rc = enc_rc;
-									cb_err = "MetalQuantRegistry::encode_matmul failed";
+									cb_err = "MetalQuantRegistr"
+										 "y::encode_matmul "
+										 "failed";
 								} else {
-									const auto t0 = std::chrono::steady_clock::now();
+									const auto t0 = std::chrono::
+										steady_clock::now();
 									[cb commit];
 									[cb waitUntilCompleted];
-									const auto t1 = std::chrono::steady_clock::now();
-									if ([cb status] != MTLCommandBufferStatusCompleted) {
+									const auto t1 = std::chrono::
+										steady_clock::now();
+									if ([cb status] !=
+									    MTLCommandBufferStatusCompleted) {
 										cb_rc = -EIO;
-										cb_err = "Metal GEMM probe failed: " +
-											 ns_error_desc([cb error], "command buffer error");
+										cb_err =
+											"Metal "
+											"GEMM "
+											"probe "
+											"failed: " +
+											ns_error_desc(
+												[cb error],
+												"co"
+												"mm"
+												"an"
+												"d "
+												"bu"
+												"ff"
+												"er"
+												" e"
+												"rr"
+												"o"
+												"r");
 									} else {
-										elapsed_s = std::chrono::duration<double>(t1 - t0).count();
+										elapsed_s =
+											std::chrono::duration<
+												double>(
+												t1 -
+												t0)
+												.count();
 									}
 								}
 							}
@@ -527,8 +593,8 @@ int run_metal_host_probe(bool quick,
 				}
 				const double med_s = std::max(median_seconds(samples), kMinSeconds);
 				const double flops = 2.0 * static_cast<double>(m) *
-						     static_cast<double>(kGemmN) *
-						     static_cast<double>(kGemmK);
+				                     static_cast<double>(kGemmN) *
+				                     static_cast<double>(kGemmK);
 				pts_out.push_back(CalibrationGemmPoint{m, flops / med_s / 1.0e9});
 			}
 			return 0;
