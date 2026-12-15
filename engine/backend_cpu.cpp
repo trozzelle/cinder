@@ -1621,10 +1621,18 @@ public:
 			return fail(-EINVAL, "EAGLE-3 vocab_size " + std::to_string(runner.config().vocab_size) +
 						     " != target vocab_size " + std::to_string(cfg_.vocab_size));
 		}
+		if (use_target_head &&
+		    (runner.config().effective_draft_vocab() != cfg_.vocab_size ||
+		     lm_head_.dims[1] != cfg_.vocab_size)) {
+			return fail(-EINVAL, "EAGLE-3 checkpoint omits lm_head.weight but draft_vocab_size (" +
+						     std::to_string(runner.config().effective_draft_vocab()) +
+						     ") != target vocab_size (" + std::to_string(cfg_.vocab_size) + ")");
+		}
 
 		eagle3_runner_       = std::move(runner);
 		eagle3_target_embed_ = use_target_embed;
 		eagle3_target_head_  = use_target_head;
+		eagle3_origin_       = 0u;
 		eagle3_next_pos_     = 0u;
 		tap_layer_ids_       = eagle3_runner_.config().target_layer_ids;
 		tap_stage_rows_      = 0u;
@@ -1644,10 +1652,17 @@ public:
 			return -ENOTSUP;
 		if (!accepted_tokens)
 			return -EINVAL;
+		for (uint32_t i = 0u; i < n_accepted_tokens; i++) {
+			if (accepted_tokens[i] < 0 ||
+			    static_cast<uint32_t>(accepted_tokens[i]) >= cfg_.vocab_size) {
+				return -EINVAL;
+			}
+		}
 
 		const uint64_t first_pos = tap_stage_pos_;
 		if (first_pos != eagle3_next_pos_) {
 			eagle3_runner_.reset();
+			eagle3_origin_   = first_pos;
 			eagle3_next_pos_ = first_pos;
 		}
 
@@ -1694,6 +1709,7 @@ public:
 			return 0;
 		if (pos != eagle3_next_pos_) {
 			eagle3_runner_.reset();
+			eagle3_origin_   = pos;
 			eagle3_next_pos_ = pos;
 			if (err)
 				*err = "EAGLE-3 draft position does not match committed tap context";
@@ -1729,15 +1745,25 @@ public:
 	int rollback_eagle3_kv(size_t new_kv_len, std::string *err) override
 	{
 		tap_stage_rows_ = 0u;
-		const int rc = eagle3_runner_.rollback_kv(new_kv_len, err);
-		if (rc == 0 && new_kv_len == 0u)
-			eagle3_next_pos_ = 0u;
+		if (!eagle3_runner_.is_initialized())
+			return 0;
+		const size_t old_kv_len = eagle3_runner_.kv_len();
+		const int    rc         = eagle3_runner_.rollback_kv(new_kv_len, err);
+		if (rc == 0) {
+			if (new_kv_len == 0u) {
+				eagle3_origin_   = 0u;
+				eagle3_next_pos_ = 0u;
+			} else if (new_kv_len < old_kv_len) {
+				eagle3_next_pos_ = eagle3_origin_ + new_kv_len;
+			}
+		}
 		return rc;
 	}
 
 	int reset_eagle3_state() override
 	{
 		tap_stage_rows_ = 0u;
+		eagle3_origin_   = 0u;
 		eagle3_next_pos_ = 0u;
 		eagle3_runner_.reset();
 		return 0;
@@ -1854,6 +1880,7 @@ public:
 		eagle3_runner_       = Eagle3CpuRunner{};
 		eagle3_target_embed_ = false;
 		eagle3_target_head_  = false;
+		eagle3_origin_       = 0u;
 		eagle3_next_pos_     = 0u;
 		tap_layer_ids_.clear();
 		std::vector<float>().swap(tap_stage_);
@@ -7511,6 +7538,7 @@ private:
 	Eagle3CpuRunner       eagle3_runner_;
 	bool                  eagle3_target_embed_ = false;
 	bool                  eagle3_target_head_  = false;
+	uint64_t              eagle3_origin_       = 0u;
 	uint64_t              eagle3_next_pos_     = 0u;
 
 	std::unique_ptr<SimplePool> pool_;

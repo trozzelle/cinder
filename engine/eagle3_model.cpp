@@ -283,6 +283,13 @@ inline float silu_f32(float x)
 
 } /* namespace */
 
+/*
+ * Upstream SafeAILab/EAGLE (modeling_llama_kv.py), vLLM, and SGLang capture target hidden
+ * states at the entry of 0-based layers {2, L/2, L-3}, which is the residual output after
+ * 0-based layers {1, L/2 - 1, L - 4}. Cinder's tap_stage_capture(l) records the residual
+ * after 0-based layer `l`, so L >= 7 maps to {1, L/2 - 1, L - 4} (smaller L < 7 trunks use
+ * distinct clamped early/mid/late indices so entries never underflow or collide).
+ */
 std::vector<uint32_t> resolve_eagle3_tap_layers(const Eagle3Config &cfg, uint32_t target_n_layers)
 {
 	if (!cfg.target_layer_ids.empty())
@@ -293,9 +300,14 @@ std::vector<uint32_t> resolve_eagle3_tap_layers(const Eagle3Config &cfg, uint32_
 		return {0u};
 	if (target_n_layers == 2u)
 		return {0u, 1u};
-	if (target_n_layers < 6u)
-		return {0u, target_n_layers / 2u, target_n_layers - 1u};
-	return {2u, target_n_layers / 2u, target_n_layers - 3u};
+	std::vector<uint32_t> layers;
+	if (target_n_layers < 7u)
+		layers = {0u, target_n_layers / 2u, target_n_layers - 1u};
+	else
+		layers = {1u, target_n_layers / 2u - 1u, target_n_layers - 4u};
+	std::sort(layers.begin(), layers.end());
+	layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+	return layers;
 }
 
 int parse_eagle3_config_json(const JsonValue &root, Eagle3Config &out, std::string *err)
@@ -407,17 +419,28 @@ int parse_eagle3_config_json(const JsonValue &root, Eagle3Config &out, std::stri
 	else if (const JsonValue *rd2t = root.find("d2t_is_delta"); rd2t && rd2t->is_bool())
 		out.d2t_is_delta = rd2t->as_bool();
 
-	/* Optional explicit aux_hidden_state_layer_ids / target_layer_ids */
+	/* Optional explicit eagle_aux_hidden_state_layer_ids / aux_hidden_state_layer_ids / layer_ids */
+	auto find_non_null = [](const JsonValue *obj, const char *key) -> const JsonValue * {
+		if (!obj || !obj->is_object())
+			return nullptr;
+		const JsonValue *v = obj->find(key);
+		return (v && !v->is_null()) ? v : nullptr;
+	};
 	const JsonValue *tids = nullptr;
 	if (ec) {
-		tids = ec->find("aux_hidden_state_layer_ids");
-		if (!tids)
-			tids = ec->find("target_layer_ids");
+		for (const char *k : {"eagle_aux_hidden_state_layer_ids", "aux_hidden_state_layer_ids",
+				      "layer_ids", "target_layer_ids"}) {
+			if ((tids = find_non_null(ec, k)) != nullptr)
+				break;
+		}
 	}
-	if (!tids)
-		tids = root.find("aux_hidden_state_layer_ids");
-	if (!tids)
-		tids = root.find("target_layer_ids");
+	if (!tids) {
+		for (const char *k : {"eagle_aux_hidden_state_layer_ids", "aux_hidden_state_layer_ids",
+				      "target_layer_ids"}) {
+			if ((tids = find_non_null(&root, k)) != nullptr)
+				break;
+		}
+	}
 	if (tids && !tids->is_null()) {
 		if (!tids->is_array() || tids->as_array().empty()) {
 			set_err(err, "EAGLE-3 aux_hidden_state_layer_ids must be a non-empty array");
@@ -798,6 +821,11 @@ int Eagle3CpuRunner::init(const Eagle3Config &cfg,
 		set_err(err, "compressed EAGLE-3 draft_vocab_size requires d2t mapping table");
 		return -EINVAL;
 	}
+	if (!weights_.d2t_target_ids.empty() &&
+	    weights_.d2t_target_ids.size() != cfg_.draft_vocab_size) {
+		set_err(err, "EAGLE-3 d2t mapping length != draft_vocab_size");
+		return -EINVAL;
+	}
 	for (int32_t tid : weights_.d2t_target_ids) {
 		if (tid < 0 || static_cast<uint32_t>(tid) >= cfg_.vocab_size) {
 			set_err(err, "EAGLE-3 d2t target token ID out of vocab bounds");
@@ -980,11 +1008,24 @@ int Eagle3CpuRunner::commit_target_taps(const int32_t *tokens,
 		set_err(err, "null tokens or taps in commit_target_taps");
 		return -EINVAL;
 	}
+	for (uint32_t i = 0u; i < n_tokens; i++) {
+		if (tokens[i] < 0 || static_cast<uint32_t>(tokens[i]) >= cfg_.vocab_size) {
+			set_err(err, "token out of range in EAGLE-3 commit_target_taps");
+			return -EINVAL;
+		}
+	}
 	const uint32_t H     = cfg_.hidden_size;
 	const uint32_t fc_in = weights_.n_taps * weights_.target_hidden_size;
 	size_t         bytes = 0u;
 	if (!checked_mul(n_tokens, fc_in, bytes))
 		return -EINVAL;
+
+	const bool     use_prev = has_seed_hidden_ && pos_base > 0u;
+	const uint32_t n_adv    = (use_prev ? 1u : 0u) + (n_tokens - 1u);
+	if (n_adv > 0u && !embed_fn && weights_.embed_tokens_w.empty()) {
+		set_err(err, "EAGLE-3 has no embed_tokens table and no embed_fn callback");
+		return -EINVAL;
+	}
 
 	/* Project all n_tokens tap rows through fc -> fused [n_tokens, H]. */
 	std::vector<float> fused(static_cast<size_t>(n_tokens) * H);
@@ -999,8 +1040,6 @@ int Eagle3CpuRunner::commit_target_taps(const int32_t *tokens,
 	 *   - Pair fused[0 .. n - 2] with tok_1 .. tok_{n - 1}.
 	 *   - Save fused[n - 1] as the new seed_hidden_ for the upcoming anchor token!
 	 */
-	const bool     use_prev = has_seed_hidden_ && pos_base > 0u;
-	const uint32_t n_adv    = (use_prev ? 1u : 0u) + (n_tokens - 1u);
 	if (n_adv > 0u) {
 		std::vector<int32_t> adv_toks;
 		adv_toks.reserve(n_adv);

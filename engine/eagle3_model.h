@@ -45,7 +45,7 @@ struct Eagle3Config {
 	float                 rope_theta              = 10000.0f;
 	bool                  rope_neox               = true;
 	bool                  d2t_is_delta            = true; /* target_id = draft_id + d2t[draft_id] */
-	std::vector<uint32_t> target_layer_ids;             /* empty -> default [2, L/2, L-3] */
+	std::vector<uint32_t> target_layer_ids;             /* empty -> default post-layer [1, L/2 - 1, L - 4] */
 
 	uint32_t kv_group_size() const
 	{
@@ -60,8 +60,9 @@ struct Eagle3Config {
 
 /*
  * Resolve EAGLE-3 target tap layer IDs against a target trunk of `target_n_layers` layers.
- * Uses cfg.target_layer_ids if non-empty; otherwise computes the standard upstream 3-layer
- * triplet [2, L/2, L-3] (clamped safely for small test models with L < 6).
+ * Uses cfg.target_layer_ids if non-empty; otherwise computes the 0-based post-layer triplet
+ * [1, L/2 - 1, L - 4] matching upstream SafeAILab/vLLM/SGLang entry taps [2, L/2, L-3]
+ * (with safe small-model fallback for L < 7).
  */
 std::vector<uint32_t> resolve_eagle3_tap_layers(const Eagle3Config &cfg, uint32_t target_n_layers);
 
