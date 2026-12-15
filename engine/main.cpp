@@ -232,6 +232,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "llama4";
 	case ArchKind::Gemma4:
 		return "gemma4";
+	case ArchKind::Qwen3Tts:
+		return "qwen3_tts";
 	}
 
 	return "unknown";

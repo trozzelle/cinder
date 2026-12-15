@@ -82,6 +82,10 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		int wrc = hf_parse_whisper_sidecars(archive_.dir_path(), cfg.whisper, err);
 		if (wrc != 0)
 			return wrc;
+	} else if (cfg.arch == ArchKind::Qwen3Tts) {
+		int trc = hf_parse_qwen3_tts_sidecars(archive_.dir_path(), cfg.tts, err);
+		if (trc != 0)
+			return trc;
 	}
 
 	enum class MlxQuantMode : uint8_t {
@@ -1072,6 +1076,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		uint32_t exp_layer = 0;
 		if (cfg.arch == ArchKind::Whisper) {
 			if (!hf_map_whisper_tensor_name(raw_name, canon))
+				continue;
+		} else if (cfg.arch == ArchKind::Qwen3Tts) {
+			if (!hf_map_qwen3_tts_tensor_name(raw_name, canon))
 				continue;
 		} else if (hf_is_vision_key(raw_name)) {
 			/* Text-only loading for multimodal Llama 4 / Gemma 4 checkpoints. */
