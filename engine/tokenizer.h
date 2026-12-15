@@ -11,6 +11,7 @@
 #include "gguf.h"
 #include "jinja.h"
 #include "vision_config.h"
+#include "audio_vlm_config.h"
 #include "vision_preprocess.h"
 
 #include <array>
@@ -67,11 +68,12 @@ struct ChatToolCall {
 
 /* One ordered piece of multimodal message content. */
 struct ChatContentPart {
-	enum class Kind : uint8_t { Text = 0u, Image = 1u, Video = 2u };
+	enum class Kind : uint8_t { Text = 0u, Image = 1u, Video = 2u, Audio = 3u };
 	Kind        kind = Kind::Text;
 	std::string text;
 	size_t      image_index = 0u;
 	size_t video_index = 0u;
+	size_t audio_index = 0u;
 };
 
 /* Per-video expansion descriptor for Tokenizer::expand_multimodal_prompt(). */
@@ -231,6 +233,19 @@ public:
 	                             std::vector<int32_t> &out_ids,
 	                             std::vector<VisionImageSpan> &out_spans,
 	                             std::string *err = nullptr) const;
+	/*
+	 * Replaces each single-audio placeholder token (or bare boa_token_id) in raw_ids
+	 * with soft_token_counts[i] copies of audio_token_id, recording one AudioVlmSpan
+	 * per audio clip. If existing_vision_spans is non-null, shifts any vision spans
+	 * located after an expanded audio placeholder so mixed image+audio prompts remain
+	 * aligned.
+	 */
+	int expand_audio_prompt(const AudioVlmConfig &acfg,
+	                        const std::vector<uint32_t> &soft_token_counts,
+	                        const std::vector<int32_t> &raw_ids, std::vector<int32_t> &out_ids,
+	                        std::vector<AudioVlmSpan> &out_spans,
+	                        std::vector<VisionImageSpan> *existing_vision_spans = nullptr,
+	                        std::string *err = nullptr) const;
 
 private:
 	std::vector<std::string>            vocab_;

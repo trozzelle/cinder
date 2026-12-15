@@ -725,7 +725,7 @@ void describe_mtp_drafter(const ModelStore &store, const ModelConfig &cfg, FitRe
 	const std::string &block_pfx = blk_has_attn ? blk_pfx : nextn_pfx;
 	uint64_t weights = 0u;
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
-		if (is_vision_canonical_name(name))
+		if (is_vision_canonical_name(name) || is_audio_vlm_canonical_name(name))
 			return;
 		if (name.compare(0u, block_pfx.size(), block_pfx) == 0 || name.compare(0u, 6u, "nextn.") == 0 ||
 		    name.compare(0u, 4u, "mtp.") == 0 || name == "token_embd.weight" || name == "output.weight" ||
@@ -1029,12 +1029,17 @@ int inspect_model_footprint_store(const ModelStore &store,
 	uint64_t routed_bytes = 0u;
 	uint64_t total_bytes  = 0u;
 	uint64_t vision_bytes = 0u;
+	uint64_t audio_vlm_bytes = 0u;
 	std::map<std::string, uint64_t> format_bytes;
 
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
 		if (is_vision_canonical_name(name)) {
 			/* Tower weights run as FP16 (1D biases/norms F32); tallied apart from the text decoder. */
 			vision_bytes += tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
+			return;
+		}
+		if (is_audio_vlm_canonical_name(name)) {
+			audio_vlm_bytes += tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
 			return;
 		}
 		/* Gemma 4 token PLE table stays host-mmap and is never uploaded to GPU VRAM. */
@@ -1108,6 +1113,10 @@ int inspect_model_footprint_store(const ModelStore &store,
 	out.has_vision          = store.has_vision_weights();
 	if (out.has_vision)
 		out.vision_bytes = vision_bytes + 128ull * 1024ull * 1024ull;
+	if (cfg.has_audio_vlm() && audio_vlm_bytes > 0u) {
+		out.vision_bytes += audio_vlm_bytes + 64ull * 1024ull * 1024ull;
+		out.has_vision = true;
+	}
 
 	/* Compute KV bytes/token and recurrent/fixed per-slot state bytes across all layers. */
 	uint64_t kv_per_tok = 0u;

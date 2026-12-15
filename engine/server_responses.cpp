@@ -71,7 +71,7 @@ bool present(const JsonValue &body, const char *key)
 	return v && !v->is_null();
 }
 
-/* Where decoded media goes; opt == nullptr: media parts are unsupported. */
+/* Where decoded media goes; opt == nullptr: image/file parts are unsupported; audio_opt == nullptr: input_audio unsupported. */
 struct MediaSink {
 	const MediaLoadOptions *opt = nullptr;
 	size_t max_images = 0u;
@@ -81,6 +81,8 @@ struct MediaSink {
 	bool native_video = false;
 	std::vector<DecodedVideo> &videos;
 	std::vector<VisionDetailLevel> &video_details;
+	const AudioDecodeOptions *audio_opt = nullptr;
+	std::vector<DecodedAudio> &audios;
 };
 
 constexpr size_t kMaxResponsesVideos = 4u;
@@ -144,6 +146,11 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 			part.text = text->as_string();
 			m.parts.push_back(std::move(part));
 		} else if (t == "input_image") {
+			if (!media.opt)
+				return reject(
+					err,
+					pat + ": input_image requires a vision-capable model (one "
+					      "loaded with an mmproj or embedded vision tensors)");
 			const JsonValue *url = p.find("image_url");
 			const JsonValue *det = p.find("detail");
 			if (url && url->is_object()) {
@@ -260,7 +267,63 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 					media.details.push_back(detail);
 				}
 			}
+		} else if (t == "input_audio") {
+			if (!media.audio_opt) {
+				return reject(err,
+				              pat + ": input_audio requires an audio-capable "
+				                    "VLM (e.g. Gemma 4 E2B/E4B or Qwen2.5-Omni)");
+			}
+			if (m.role != "user")
+				return reject(err, pat + ": only user messages can contain audio");
+			if (media.audios.size() >= kDefaultMaxVlmAudiosPerReq) {
+				return reject(err,
+				              "too many audio clips in one request (at most " +
+				                      std::to_string(kDefaultMaxVlmAudiosPerReq) +
+				                      ")");
+			}
+			const JsonValue *ia = p.find("input_audio");
+			const JsonValue *src = (ia && ia->is_object()) ? ia : &p;
+			const JsonValue *data = src->find("data");
+			const JsonValue *fmt = src->find("format");
+			if (!data || !data->is_string() || data->as_string().empty())
+				return reject(err, pat + ".input_audio.data: must be a non-empty "
+				                         "base64 string");
+			std::string hint = "input.wav";
+			if (fmt && !fmt->is_null()) {
+				if (!fmt->is_string() || fmt->as_string().empty())
+					return reject(
+						err, pat + ".input_audio.format: must be a string");
+				hint = "input." + fmt->as_string();
+			}
+			std::vector<uint8_t> raw;
+			std::string ae;
+			if (vision_decode_base64(data->as_string(), raw,
+			                         media.audio_opt->max_raw_bytes, &ae) != 0) {
+				return reject(
+					err,
+					pat + ".input_audio.data: " +
+						(ae.empty() ? std::string("invalid base64") : ae));
+			}
+			DecodedAudio decoded;
+			if (audio_decode_bytes(raw.data(), raw.size(), hint, *media.audio_opt,
+			                       decoded, &ae) != 0) {
+				return reject(err,
+				              pat + ".input_audio: " +
+				                      (ae.empty()
+				                               ? std::string("cannot decode audio")
+				                               : ae));
+			}
+			ChatContentPart part;
+			part.kind = ChatContentPart::Kind::Audio;
+			part.audio_index = media.audios.size();
+			m.parts.push_back(std::move(part));
+			media.audios.push_back(std::move(decoded));
 		} else if (t == "input_file") {
+			if (!media.opt)
+				return reject(
+					err,
+					pat + ": input_file requires a vision-capable model (one "
+					      "loaded with an mmproj or embedded vision tensors)");
 			const JsonValue *data = p.find("file_data");
 			const JsonValue *url  = p.find("file_url");
 			if (data && data->is_string()) {
@@ -273,15 +336,17 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 				return reject(err, pat + ": input_file needs a string file_data or file_url (file_id is not supported)");
 			}
 		} else {
-			return reject(err, pat + ": unsupported content part type '" + t +
-			                           "' (only input_text, input_image, input_video "
-			                           "and input_file parts are supported)");
+			return reject(err,
+			              pat + ": unsupported content part type '" + t +
+			                      "' (only input_text, input_image, input_video, "
+			                      "input_audio and input_file parts are supported)");
 		}
 	}
 	const bool has_media =
 		std::any_of(m.parts.begin(), m.parts.end(), [](const ChatContentPart &p) {
 			return p.kind == ChatContentPart::Kind::Image ||
-		               p.kind == ChatContentPart::Kind::Video;
+		               p.kind == ChatContentPart::Kind::Video ||
+		               p.kind == ChatContentPart::Kind::Audio;
 		});
 	if (!has_media)
 		m.parts.clear();
@@ -314,6 +379,9 @@ int parse_text_parts(const JsonValue &parts, const std::string &at, std::string 
 				                      std::string(role.empty() ? "this" : role) +
 				                      " messages cannot contain " + t);
 			return reject(err, pat + ": " + t + " requires a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
+		} else if (t == "input_audio") {
+			return reject(err, pat + ": input_audio requires an audio-capable VLM "
+			                         "(e.g. Gemma 4 E2B/E4B or Qwen2.5-Omni)");
 		} else
 			return reject(err, pat + ": unsupported content part type '" + t + "' (only text parts are supported)");
 		const JsonValue *text = p.find(key);
@@ -394,7 +462,8 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 			return reject(err, at + ".content: Field required");
 		std::string text;
 		ChatMessage media_msg;
-		const bool  with_media = media_.opt && r != "assistant" && content->is_array();
+		const bool with_media =
+			(media_.opt || media_.audio_opt) && r != "assistant" && content->is_array();
 		if (with_media) {
 			media_msg.role = r;
 			if (parse_media_parts(*content, at + ".content", media_msg, media_, err) != 0)
@@ -777,7 +846,7 @@ JsonValue item_json(const ResponsesItem &it, const char *status, bool announce)
 int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out,
                                    std::string &err, const MediaLoadOptions *media_opt,
                                    size_t max_images, const VideoLoadOptions *video_opt,
-                                   bool native_video)
+                                   bool native_video, const AudioDecodeOptions *audio_opt)
 {
 	out = ResponsesParseResult{};
 	err.clear();
@@ -813,8 +882,8 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 			out.messages.push_back(std::move(sm));
 		}
 	}
-	MediaSink media{media_opt, max_images,   out.images, out.image_details,
-	                video_opt, native_video, out.videos, out.video_details};
+	MediaSink media{media_opt,    max_images, out.images,        out.image_details, video_opt,
+	                native_video, out.videos, out.video_details, audio_opt,         out.audios};
 	if (parse_input(body, out.messages, media, err) != 0)
 		return -EINVAL;
 

@@ -117,6 +117,10 @@ void print_usage(const char *prog)
 		"  --video <path>              Attach a video or animated GIF (MP4, MOV, M4V, "
 		"WebM, GIF; repeatable;\n"
 		"                              requires a vision-capable model or --mmproj)\n"
+		"  --audio-input <path>        Attach an audio clip (WAV, MP3, FLAC, M4A, etc.; "
+		"repeatable, max 4;\n"
+		"                              requires an audio-capable VLM (Gemma 4 E2B/E4B or "
+		"Qwen2.5-Omni))\n"
 		"  --audio <path>              Transcribe or translate an audio/video file using a "
 		"Whisper model\n"
 		"  --language <code>           Force Whisper language (ISO-639-1 code or name; "
@@ -450,6 +454,7 @@ int main(int argc, char **argv)
 	bool        disable_lookup = false;
 	std::vector<std::string> image_paths;
 	std::vector<std::string> video_paths;
+	std::vector<std::string> audio_input_paths;
 	std::string audio_path;
 	std::string audio_language;
 	bool audio_translate = false;
@@ -517,6 +522,13 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			video_paths.emplace_back(v);
+		} else if (arg == "--audio-input") {
+			const char *v = require_arg(i, "--audio-input");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --audio-input\n");
+				return 2;
+			}
+			audio_input_paths.emplace_back(v);
 		} else if (arg == "--audio") {
 			const char *v = require_arg(i, "--audio");
 			if (!v || v[0] == '\0') {
@@ -1232,6 +1244,8 @@ int main(int argc, char **argv)
 
 	std::vector<DecodedImage> images;
 	std::vector<DecodedVideo> videos;
+	std::vector<DecodedAudio> audios;
+	std::vector<uint32_t> audio_soft_counts;
 	std::vector<VisionGridGeometry> geoms;
 	std::vector<VideoPromptSpec> vspecs;
 	if (!image_paths.empty() || !video_paths.empty()) {
@@ -1285,6 +1299,50 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (!audio_input_paths.empty()) {
+		if (!engine.has_audio_vlm()) {
+			std::fprintf(stderr, "Error: --audio-input requires an audio-capable VLM "
+			                     "(e.g. Gemma 4 E2B/E4B or Qwen2.5-Omni)\n");
+			engine.shutdown();
+			return 1;
+		}
+		if (audio_input_paths.size() > kDefaultMaxVlmAudiosPerReq) {
+			std::fprintf(stderr, "Error: too many --audio-input clips (max %u)\n",
+			             kDefaultMaxVlmAudiosPerReq);
+			engine.shutdown();
+			return 1;
+		}
+		AudioDecodeOptions aopt;
+		aopt.target_sample_rate = engine.audio_vlm_config().sample_rate > 0u
+		                                  ? engine.audio_vlm_config().sample_rate
+		                                  : 16000u;
+		aopt.max_raw_bytes = kDefaultMaxVlmAudioBytes;
+		aopt.max_duration_sec = kDefaultMaxVlmAudioSec;
+		for (const std::string &ap : audio_input_paths) {
+			DecodedAudio dec;
+			std::string aerr;
+			if (audio_decode_file(ap, aopt, dec, &aerr) != 0) {
+				std::fprintf(stderr,
+				             "Error: failed to decode --audio-input '%s': %s\n",
+				             ap.c_str(), aerr.c_str());
+				engine.shutdown();
+				return 1;
+			}
+			const uint32_t cnt =
+				engine.audio_vlm_config().compute_soft_token_count_for_samples(
+					dec.pcm.size());
+			if (cnt == 0u) {
+				std::fprintf(stderr,
+				             "Error: --audio-input '%s' produced 0 audio tokens\n",
+				             ap.c_str());
+				engine.shutdown();
+				return 1;
+			}
+			audio_soft_counts.push_back(cnt);
+			audios.push_back(std::move(dec));
+		}
+	}
+
 	std::vector<int32_t> prompt_ids;
 	if (use_chat) {
 		std::vector<ChatMessage> msgs;
@@ -1303,7 +1361,13 @@ int main(int argc, char **argv)
 			part.video_index = k;
 			user_msg.parts.push_back(std::move(part));
 		}
-		if (!images.empty() || !videos.empty()) {
+		for (size_t k = 0; k < audios.size(); k++) {
+			ChatContentPart part;
+			part.kind = ChatContentPart::Kind::Audio;
+			part.audio_index = k;
+			user_msg.parts.push_back(std::move(part));
+		}
+		if (!images.empty() || !videos.empty() || !audios.empty()) {
 			ChatContentPart text;
 			text.kind = ChatContentPart::Kind::Text;
 			text.text = prompt;
@@ -1320,8 +1384,8 @@ int main(int argc, char **argv)
 	} else {
 		const bool add_bos = tok.should_add_bos(prompt);
 		prompt_ids = tok.encode(prompt, add_bos);
-		if (!images.empty() || !videos.empty()) {
-			std::vector<int32_t> imarker, vmarker;
+		if (!images.empty() || !videos.empty() || !audios.empty()) {
+			std::vector<int32_t> imarker, vmarker, amarker;
 			if (!images.empty() &&
 			    !raw_image_marker(tok, engine.vision_config(), imarker)) {
 				std::fprintf(stderr, "Error: image placeholder token not found in vocabulary\n");
@@ -1336,9 +1400,29 @@ int main(int argc, char **argv)
 				engine.shutdown();
 				return 1;
 			}
+			if (!audios.empty()) {
+				const AudioVlmConfig &acfg = engine.audio_vlm_config();
+				int32_t aid = acfg.audio_token_id;
+				if (aid < 0)
+					aid = tok.find_special_token_id("<|audio|>");
+				if (aid < 0)
+					aid = tok.find_special_token_id("<|AUDIO|>");
+				if (aid < 0) {
+					std::fprintf(stderr, "Error: audio placeholder token not "
+					                     "found in vocabulary\n");
+					engine.shutdown();
+					return 1;
+				}
+				if (acfg.boa_token_id >= 0)
+					amarker.push_back(acfg.boa_token_id);
+				amarker.push_back(aid);
+				if (acfg.eoa_token_id >= 0)
+					amarker.push_back(acfg.eoa_token_id);
+			}
 			std::vector<int32_t> with_media;
 			with_media.reserve(prompt_ids.size() + images.size() * imarker.size() +
-			                   videos.size() * vmarker.size());
+			                   videos.size() * vmarker.size() +
+			                   audios.size() * amarker.size());
 			size_t head = (add_bos && !prompt_ids.empty()) ? 1u : 0u;
 			with_media.insert(with_media.end(), prompt_ids.begin(),
 			                  prompt_ids.begin() + static_cast<ptrdiff_t>(head));
@@ -1346,6 +1430,8 @@ int main(int argc, char **argv)
 				with_media.insert(with_media.end(), imarker.begin(), imarker.end());
 			for (size_t k = 0; k < videos.size(); k++)
 				with_media.insert(with_media.end(), vmarker.begin(), vmarker.end());
+			for (size_t k = 0; k < audios.size(); k++)
+				with_media.insert(with_media.end(), amarker.begin(), amarker.end());
 			with_media.insert(with_media.end(),
 			                  prompt_ids.begin() + static_cast<ptrdiff_t>(head),
 			                  prompt_ids.end());
@@ -1359,6 +1445,21 @@ int main(int argc, char **argv)
 		if (tok.expand_multimodal_prompt(engine.vision_config(), geoms, vspecs, prompt_ids,
 		                                 expanded, image_spans, &xerr) != 0) {
 			std::fprintf(stderr, "Error expanding multimodal placeholders: %s\n",
+			             xerr.c_str());
+			engine.shutdown();
+			return 1;
+		}
+		prompt_ids = std::move(expanded);
+	}
+	std::vector<AudioVlmSpan> audio_spans;
+	if (!audios.empty()) {
+		std::vector<int32_t> expanded;
+		std::string xerr;
+		if (tok.expand_audio_prompt(engine.audio_vlm_config(), audio_soft_counts,
+		                            prompt_ids, expanded, audio_spans,
+		                            image_spans.empty() ? nullptr : &image_spans,
+		                            &xerr) != 0) {
+			std::fprintf(stderr, "Error expanding audio placeholders: %s\n",
 			             xerr.c_str());
 			engine.shutdown();
 			return 1;
@@ -1380,6 +1481,10 @@ int main(int argc, char **argv)
 		req.video_details.assign(videos.size(), VisionDetailLevel::Auto);
 		req.videos = std::move(videos);
 		req.image_spans = std::move(image_spans);
+	}
+	if (!audios.empty()) {
+		req.audios = std::move(audios);
+		req.audio_spans = std::move(audio_spans);
 	}
 	if (!steer_spec.empty() || disable_lookup) {
 		auto plan            = std::make_shared<scope::ScopePlan>();

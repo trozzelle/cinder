@@ -29,6 +29,9 @@
 #include "vision_video.h"
 #include "vision_backend.h"
 #include "vision_embed_cache.h"
+#include "audio_decode.h"
+#include "audio_vlm_backend.h"
+#include "audio_embed_cache.h"
 
 namespace cinder::scope {
 struct LoadedJlens;
@@ -206,6 +209,8 @@ struct EngineOptions {
 	std::string     mmproj_path;                             /* optional external mmproj GGUF/safetensors */
 	VisionGpuChoice vision_gpu       = VisionGpuChoice::Auto; /* Auto = Metal (Cpu for single-cpu), Disabled = --no-vision */
 	size_t          vision_cache_mb  = 512u;                  /* host RAM cap for VisionEmbedCache in MiB */
+	size_t audio_vlm_cache_mb =
+		kDefaultAudioEmbedCacheMb; /* host RAM cap for AudioEmbedCache in MiB */
 	uint32_t        max_pdf_pages    = 16u;
 	uint32_t        pdf_dpi          = 150u;
 	bool            allow_image_urls = false;                 /* allow http(s) image_url fetches */
@@ -341,6 +346,9 @@ struct GenerateRequest {
 	std::vector<DecodedVideo> videos;
 	std::vector<VisionDetailLevel> video_details;
 	std::vector<VisionImageSpan>    image_spans;
+	/* Multimodal audio-in-VLM: decoded 16 kHz mono PCM clips and expanded placeholder spans. */
+	std::vector<DecodedAudio> audios;
+	std::vector<AudioVlmSpan> audio_spans;
 	/* Optional collision-free PrefixCache key tokens (same length as prompt_ids); built by the engine when media or LoRAs are present. */
 	std::vector<int32_t>            prefix_key_ids;
 
@@ -540,6 +548,9 @@ struct PreparedVision {
 	uint32_t                                         d_model = 0u;
 	std::vector<VisionImageSpan>                     spans;
 	std::vector<std::shared_ptr<const VisionOutput>> outputs;       /* parallel to spans */
+	std::vector<AudioVlmSpan> audio_spans;
+	std::vector<std::shared_ptr<const AudioVlmOutput>>
+		audio_outputs; /* parallel to audio_spans */
 	std::vector<int32_t>                             mrope_pos_3d;  /* [n_prompt * 3] or empty */
 	int32_t                                          mrope_delta = 0;
 };
@@ -638,6 +649,18 @@ public:
 	std::string           vision_device_name() const;
 	size_t                vision_memory_bytes() const;
 	VisionEmbedCacheStats vision_embed_cache_stats() const;
+
+	bool has_audio_vlm() const
+	{
+		return audio_vlm_backend_ != nullptr;
+	}
+	const AudioVlmConfig &audio_vlm_config() const
+	{
+		return cfg_.audio_vlm;
+	}
+	std::string audio_vlm_device_name() const;
+	size_t audio_vlm_memory_bytes() const;
+	AudioEmbedCacheStats audio_embed_cache_stats() const;
 	void set_active_jlens(std::shared_ptr<const scope::LoadedJlens> jlens);
 	std::shared_ptr<const scope::LoadedJlens> active_jlens() const;
 
@@ -789,6 +812,11 @@ private:
 	std::unique_ptr<VisionEmbedCache> vision_embed_cache_;
 	std::mutex                        vision_encode_mu_; /* serializes ViT encodes across submitting threads */
 	int prepare_vision_request(BatchSubmitItem &item, std::string *err);
+
+	std::unique_ptr<AudioVlmBackend> audio_vlm_backend_;
+	std::unique_ptr<AudioEmbedCache> audio_embed_cache_;
+	std::mutex audio_encode_mu_; /* serializes AudioVlm encodes across submitting threads */
+	int prepare_audio_vlm_request(BatchSubmitItem &item, std::string *err);
 	bool                        shared_zero_copy_ = false;
 	uint32_t                    effective_slots_  = 1u;
 

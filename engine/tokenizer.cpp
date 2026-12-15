@@ -2658,6 +2658,117 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 	return 0;
 }
 
+int Tokenizer::expand_audio_prompt(const AudioVlmConfig &acfg,
+                                   const std::vector<uint32_t> &soft_token_counts,
+                                   const std::vector<int32_t> &raw_ids,
+                                   std::vector<int32_t> &out_ids,
+                                   std::vector<AudioVlmSpan> &out_spans,
+                                   std::vector<VisionImageSpan> *existing_vision_spans,
+                                   std::string *err) const
+{
+	auto fail = [&](const std::string &msg) {
+		if (err)
+			*err = msg;
+		return -EINVAL;
+	};
+	if (soft_token_counts.empty()) {
+		out_ids = raw_ids;
+		out_spans.clear();
+		return 0;
+	}
+	auto first_of = [&](std::initializer_list<const char *> names) -> int32_t {
+		for (const char *n : names) {
+			const int32_t id = find_special_token_id(n);
+			if (id >= 0)
+				return id;
+		}
+		return -1;
+	};
+	int32_t audio_id = acfg.audio_token_id;
+	if (audio_id < 0)
+		audio_id =
+			first_of({"<|audio|>", "<|AUDIO|>", "<|audio_pad|>", "<audio_soft_token>"});
+	if (audio_id < 0)
+		return fail(
+			"audio_vlm: audio placeholder token id is not configured or in vocabulary");
+
+	int32_t boa_id = acfg.boa_token_id;
+	if (boa_id < 0)
+		boa_id = first_of({"<|audio_bos|>", "<|audio_start|>", "<start_of_audio>"});
+	if (boa_id == audio_id)
+		boa_id = -1;
+
+	int32_t eoa_id = acfg.eoa_token_id;
+	if (eoa_id < 0)
+		eoa_id = first_of({"<|audio_eos|>", "<|audio_end|>", "<end_of_audio>"});
+	if (eoa_id == audio_id)
+		eoa_id = -1;
+
+	auto is_bare_boa = [&](size_t i) -> bool {
+		return boa_id >= 0 && raw_ids[i] == boa_id &&
+		       (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != audio_id);
+	};
+
+	size_t n_placeholders = 0u;
+	for (size_t i = 0u; i < raw_ids.size(); ++i) {
+		if (raw_ids[i] == audio_id || is_bare_boa(i))
+			++n_placeholders;
+	}
+	if (n_placeholders != soft_token_counts.size()) {
+		return fail("audio_vlm: prompt has " + std::to_string(n_placeholders) +
+		            " audio placeholders but " + std::to_string(soft_token_counts.size()) +
+		            " audio clips supplied");
+	}
+	for (uint32_t cnt : soft_token_counts) {
+		if (cnt == 0u)
+			return fail("audio_vlm: audio clip has zero soft tokens");
+	}
+
+	out_ids.clear();
+	out_spans.clear();
+	out_spans.reserve(soft_token_counts.size());
+	out_ids.reserve(raw_ids.size());
+	std::vector<uint32_t> pos_map(raw_ids.size(), 0u);
+
+	size_t audio_idx = 0u;
+	for (size_t i = 0u; i < raw_ids.size(); ++i) {
+		pos_map[i] = static_cast<uint32_t>(out_ids.size());
+		const int32_t t = raw_ids[i];
+		const bool bare_boa = is_bare_boa(i);
+		if (t != audio_id && !bare_boa) {
+			out_ids.push_back(t);
+			continue;
+		}
+		const uint32_t n_tok = soft_token_counts[audio_idx];
+		if (bare_boa)
+			out_ids.push_back(boa_id);
+		AudioVlmSpan sp;
+		sp.prompt_offset = static_cast<uint32_t>(out_ids.size());
+		sp.n_tokens = n_tok;
+		sp.audio_index = static_cast<uint32_t>(audio_idx);
+		out_ids.insert(out_ids.end(), n_tok, audio_id);
+		if (bare_boa && eoa_id >= 0)
+			out_ids.push_back(eoa_id);
+		out_spans.push_back(sp);
+		++audio_idx;
+	}
+
+	if (existing_vision_spans) {
+		for (VisionImageSpan &vsp : *existing_vision_spans) {
+			if (!vsp.explicit_token_offsets.empty()) {
+				for (uint32_t &off : vsp.explicit_token_offsets) {
+					if (off < pos_map.size())
+						off = pos_map[off];
+				}
+				vsp.token_offset = vsp.explicit_token_offsets.front();
+			} else if (vsp.token_offset < pos_map.size()) {
+				vsp.token_offset = pos_map[vsp.token_offset];
+			}
+		}
+	}
+	return 0;
+}
+
 bool Tokenizer::has_llama3_chat_tokens() const
 {
 	return token_to_id_.find("<|begin_of_text|>") != token_to_id_.end() &&
@@ -3142,6 +3253,26 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			return "<|video_pad|>";
 		return image_marker();
 	};
+	auto audio_marker = [&]() -> std::string {
+		if (has_special_token("<|audio_bos|>") && has_special_token("<|AUDIO|>") &&
+		    has_special_token("<|audio_eos|>"))
+			return "<|audio_bos|><|AUDIO|><|audio_eos|>";
+		if (has_special_token("<|audio_start|>") && has_special_token("<|audio|>") &&
+		    has_special_token("<|audio_end|>"))
+			return "<|audio_start|><|audio|><|audio_end|>";
+		if (has_special_token("<start_of_audio>") && has_special_token("<end_of_audio>")) {
+			if (has_special_token("<|audio|>"))
+				return "<start_of_audio><|audio|><end_of_audio>";
+			return "<start_of_audio>";
+		}
+		if (has_special_token("<|audio|>"))
+			return "<|audio|>";
+		if (has_special_token("<|AUDIO|>"))
+			return "<|AUDIO|>";
+		if (has_special_token("<|audio_pad|>"))
+			return "<|audio_pad|>";
+		return "<|audio|>";
+	};
 	auto emit_content = [&](const ChatMessage &m) {
 		if (m.parts.empty()) {
 			usr(m.content);
@@ -3152,6 +3283,8 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 				lit(image_marker());
 			else if (p.kind == ChatContentPart::Kind::Video)
 				lit(video_marker());
+			else if (p.kind == ChatContentPart::Kind::Audio)
+				lit(audio_marker());
 			else
 				usr(p.text);
 		}
@@ -3405,6 +3538,8 @@ int Tokenizer::render_messages_jinja(const std::vector<ChatMessage> &messages,
 					o["type"] = std::string("image");
 				} else if (p.kind == ChatContentPart::Kind::Video) {
 					o["type"] = std::string("video");
+				} else if (p.kind == ChatContentPart::Kind::Audio) {
+					o["type"] = std::string("audio");
 				} else {
 					o["type"] = std::string("text");
 					o["text"] = p.text;

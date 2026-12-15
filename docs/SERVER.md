@@ -145,11 +145,18 @@ curl http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/js
     {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<BASE64>", "fps": 1.0, "max_frames": 16}},
     {"type": "text", "text": "Summarize what happens in this clip."}]}]}'
 
-# OpenAI Responses: input_image / input_video / input_file
+# OpenAI Chat Completions: input_audio parts (Gemma 4 E2B/E4B or Qwen2.5-Omni)
+curl http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": [
+    {"type": "input_audio", "input_audio": {"data": "<BASE64>", "format": "wav"}},
+    {"type": "text", "text": "Summarize what is spoken in this clip."}]}]}'
+
+# OpenAI Responses: input_image / input_video / input_audio / input_file
 curl http://127.0.0.1:18080/v1/responses -H 'Content-Type: application/json' -d '{
   "input": [{"role": "user", "content": [
-    {"type": "input_text", "text": "What is shown here?"},
+    {"type": "input_text", "text": "What is shown and heard here?"},
     {"type": "input_image", "image_url": "data:image/jpeg;base64,<BASE64>"},
+    {"type": "input_audio", "input_audio": {"data": "<BASE64>", "format": "wav"}},
     {"type": "input_video", "video_url": "data:video/mp4;base64,<BASE64>", "fps": 1.0}]}]}'
 
 # Anthropic Messages: image and document blocks (also accepted by /v1/messages/count_tokens)
@@ -164,7 +171,7 @@ curl http://127.0.0.1:18080/api/chat -d '{
   "messages": [{"role": "user", "content": "Describe this image.", "images": ["<BASE64>"]}]}'
 ```
 
-`/v1/messages/count_tokens` computes the exact prompt token count for images and PDF pages from their dimensions without running the vision encoder. PDFs on `/v1/messages` use `{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", ...}}`; on Ollama, send PDFs through the OpenAI or Anthropic endpoints.
+`/v1/messages/count_tokens` computes the exact prompt token count for images and PDF pages from their dimensions without running the vision encoder. PDFs on `/v1/messages` use `{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", ...}}`; on Ollama, send PDFs through the OpenAI or Anthropic endpoints. Audio-in-VLM checkpoints (Gemma 4 E2B/E4B and Qwen2.5-Omni) accept up to 4 base64-encoded `input_audio` clips per user request (25 MiB / 30 s per clip; WAV, MP3, FLAC, M4A, AIFF, CAF), advertise `"audio"` in Ollama `POST /api/show` `capabilities`, and expose `audio_vlm`, `audio_vlm_arch`, `audio_vlm_device`, and `audio_vlm_memory_mb` in `GET /v1/status`; non-audio models reject `input_audio` with HTTP `400`.
 
 ### Security and limits
 
