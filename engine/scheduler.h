@@ -731,6 +731,10 @@ public:
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus batch_status() const;
 	KvPoolRuntimeStats kv_pool_stats() const;
+	/* Unit-testing hooks for multi-slot speculative verification & hold-cost curves. */
+	void debug_set_force_verify_batched_enotsup(bool enable);
+	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
+	                           uint32_t *out_current_k = nullptr) const;
 
 private:
 	struct ExecState;

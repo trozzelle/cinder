@@ -1060,6 +1060,8 @@ struct DualGpuEngine::ExecState {
 	std::atomic<uint32_t> pending_slots_{0u};
 	std::atomic<bool>     spec_mode_active_{false};
 	std::atomic<uint64_t> kv_preemptions_total_{0u};
+	bool                  force_verify_batched_enotsup_ = false;
+	bool                  verify_batched_unsupported_   = false;
 
 	/* Reusable scratch buffers for batched decode & speculative verify */
 	std::vector<float>              batch_logits_;
@@ -1282,8 +1284,18 @@ struct DualGpuEngine::ExecState {
 					   bool done,
 					   std::string *err);
 	int run_speculative_round_slot0(SlotCtx &slot, std::string *err);
+	bool is_slot_multislot_spec_eligible(const SlotCtx &sl) const;
+	bool has_multislot_spec_active() const;
 	bool can_multislot_spec(const std::vector<uint32_t> &group) const;
 	int run_speculative_round_batched(const std::vector<uint32_t> &group, std::string *err);
+	void set_force_verify_batched_enotsup(bool enable)
+	{
+		force_verify_batched_enotsup_ = enable;
+		if (!enable)
+			verify_batched_unsupported_ = false;
+	}
+	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
+	                           uint32_t *out_current_k) const;
 
 	int run_expert_split_layers(const BatchItem *items, uint32_t slot_id,
 				    uint32_t pos, uint32_t n_tokens,
@@ -1499,10 +1511,12 @@ struct DualGpuEngine::ExecState::PreemptedSlot {
 	bool                 checkpoint_saved = false;
 	SteadyClock::time_point prefill_t0{};
 	SteadyClock::time_point decode_t0{};
-	bool                 prefill_timing   = false;
-	bool                 decode_timing    = false;
-	StateSnapshot        primary_snap;
-	StateSnapshot        secondary_snap;
+	bool                    prefill_timing   = false;
+	bool                    decode_timing    = false;
+	PromptCopyMatcher       copy_matcher;
+	AdaptiveDraftController adaptive_ctrl;
+	StateSnapshot           primary_snap;
+	StateSnapshot           secondary_snap;
 };
 
 DualGpuEngine::ExecState::ExecState(DualGpuEngine &engine, uint32_t max_slots)
@@ -2465,8 +2479,9 @@ void DualGpuEngine::ExecState::update_status_gauges(bool has_external_waiters)
 	decoding_slots_.store(dec, std::memory_order_relaxed);
 	prefilling_slots_.store(pf, std::memory_order_relaxed);
 	pending_slots_.store(q_cnt, std::memory_order_relaxed);
-	spec_mode_active_.store(is_solo_spec_ready(has_external_waiters, /*require_decoding=*/false),
-				std::memory_order_relaxed);
+	const bool solo_spec = is_solo_spec_ready(has_external_waiters, /*require_decoding=*/false);
+	const bool multislot_spec = !solo_spec && dec > 0u && has_multislot_spec_active();
+	spec_mode_active_.store(solo_spec || multislot_spec, std::memory_order_relaxed);
 	eng_.refresh_kv_pool_stats();
 }
 
@@ -3188,6 +3203,8 @@ int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::strin
 	pre->decode_t0        = v.decode_t0;
 	pre->prefill_timing   = v.prefill_timing;
 	pre->decode_timing    = v.decode_timing;
+	pre->copy_matcher     = std::move(v.copy_matcher);
+	pre->adaptive_ctrl    = v.adaptive_ctrl;
 
 	v.clear();
 	preempted_.push_front(std::move(pre));
@@ -3431,6 +3448,8 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 	slot.decode_t0            = resumed->decode_t0;
 	slot.prefill_timing       = resumed->prefill_timing;
 	slot.decode_timing        = resumed->decode_timing;
+	slot.copy_matcher         = std::move(resumed->copy_matcher);
+	slot.adaptive_ctrl        = resumed->adaptive_ctrl;
 	slot.speculative_eligible = false;
 	return true;
 }
@@ -5305,11 +5324,68 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	return 0;
 }
 
+bool DualGpuEngine::ExecState::is_slot_multislot_spec_eligible(const SlotCtx &sl) const
+{
+	return sl.state == SlotState::Decoding &&
+	       !sl.item.req.include_logprobs && !sl.item.on_scope_token &&
+	       sl.item.req.scope_plan == nullptr && !sl.samp.penalties_active &&
+	       !sampling_filters_from_options(sl.eff_opts).has_xtc();
+}
+
+bool DualGpuEngine::ExecState::has_multislot_spec_active() const
+{
+	if (eng_.opts_.mode != ExecMode::Speculative ||
+	    eng_.opts_.draft_mode != DraftMode::Ngram ||
+	    !model_supports_verify_batched(eng_.cfg_) || eng_.opts_.dump_logits ||
+	    verify_batched_unsupported_) {
+		return false;
+	}
+	const uint32_t act = count_active_slots();
+	if (eng_.opts_.hybrid_draft.max_spec_concurrency > 0u &&
+	    act >= eng_.opts_.hybrid_draft.max_spec_concurrency) {
+		return false;
+	}
+	for (const auto &s : slots_) {
+		if (!is_slot_multislot_spec_eligible(*s))
+			continue;
+		bool group_ok = true;
+		for (const auto &other : slots_) {
+			if (other->state == SlotState::Decoding &&
+			    lora_bindings_equal(s->item.resolved_loras, other->item.resolved_loras) &&
+			    !is_slot_multislot_spec_eligible(*other)) {
+				group_ok = false;
+				break;
+			}
+		}
+		if (group_ok)
+			return true;
+	}
+	return false;
+}
+
+bool DualGpuEngine::ExecState::debug_slot_hold_curve(uint32_t slot_id,
+						       SpecHoldCostCurve &out_curve,
+						       uint32_t *out_current_k) const
+{
+	if (slot_id >= slots_.size())
+		return false;
+	const auto &sl = *slots_[slot_id];
+	if (sl.state == SlotState::Empty)
+		return false;
+	out_curve = sl.adaptive_ctrl.curve();
+	if (out_current_k) {
+		*out_current_k = sl.adaptive_ctrl.current_k(
+			count_active_slots(), eng_.opts_.hybrid_draft.max_spec_concurrency);
+	}
+	return true;
+}
+
 bool DualGpuEngine::ExecState::can_multislot_spec(const std::vector<uint32_t> &group) const
 {
 	if (group.empty() || eng_.opts_.mode != ExecMode::Speculative ||
 	    eng_.opts_.draft_mode != DraftMode::Ngram ||
-	    !model_supports_verify_batched(eng_.cfg_) || eng_.opts_.dump_logits) {
+	    !model_supports_verify_batched(eng_.cfg_) || eng_.opts_.dump_logits ||
+	    verify_batched_unsupported_) {
 		return false;
 	}
 	const uint32_t act = count_active_slots();
@@ -5318,13 +5394,8 @@ bool DualGpuEngine::ExecState::can_multislot_spec(const std::vector<uint32_t> &g
 		return false;
 	}
 	for (uint32_t sid : group) {
-		const auto &sl = *slots_[sid];
-		if (sl.state != SlotState::Decoding)
+		if (!is_slot_multislot_spec_eligible(*slots_[sid]))
 			return false;
-		if (sl.item.req.include_logprobs || sl.item.on_scope_token ||
-		    sl.item.req.scope_plan != nullptr || sl.samp.penalties_active) {
-			return false;
-		}
 	}
 	return true;
 }
@@ -5424,8 +5495,18 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 	}
 
 	/* If no slot found an n-gram match, delegate cleanly to standard batched decode. */
-	if (total_drafted == 0u)
-		return run_decode_batch(group, err);
+	if (total_drafted == 0u) {
+		int drc = run_decode_batch(group, err);
+		if (drc == 0) {
+			for (const auto &pl : plans) {
+				if (pl.adaptive_backed_off &&
+				    slots_[pl.sid]->state == SlotState::Decoding) {
+					slots_[pl.sid]->adaptive_ctrl.observe_round(0u, 0u, 0.0, 0.0);
+				}
+			}
+		}
+		return drc;
+	}
 
 	const uint32_t total_items = static_cast<uint32_t>(items.size());
 	int rc = eng_.primary_->bind_thread();
@@ -5438,10 +5519,24 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 		return rc;
 	}
 
+	auto release_draft_kv_blocks = [&]() {
+		if (eng_.primary_->bind_thread() == 0) {
+			for (const auto &pl : plans) {
+				if (pl.K > 0u) {
+					eng_.primary_->truncate_slot_kv_blocks(
+						pl.sid, KvBlockPool::blocks_for_tokens(slots_[pl.sid]->pos));
+				}
+			}
+		}
+		eng_.refresh_kv_pool_stats();
+	};
+
 	rc = apply_loras_for_step(slots_[group[0]]->item.resolved_loras, /*include_primary=*/true,
 	                          /*include_secondary=*/false, err);
-	if (rc != 0)
+	if (rc != 0) {
+		release_draft_kv_blocks();
 		return rc;
+	}
 
 	uint32_t batch_compact_topk = 0u;
 	if (eng_.opts_.head_screen != HeadScreenMode::Off && !eng_.opts_.dump_logits) {
@@ -5465,11 +5560,18 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 	rc = eng_.primary_->bind_thread();
 	if (rc == 0)
 		rc = eng_.primary_->embed_tokens(all_tokens.data(), total_items);
-	if (rc == 0)
-		rc = eng_.primary_->run_layer_range_verify_batched(0u, eng_.cfg_.n_layers,
-								   items.data(), total_items);
-	if (rc == -ENOTSUP)
+	if (rc == 0) {
+		rc = force_verify_batched_enotsup_
+			     ? -ENOTSUP
+			     : eng_.primary_->run_layer_range_verify_batched(
+				       0u, eng_.cfg_.n_layers, items.data(), total_items);
+	}
+	if (rc == -ENOTSUP) {
+		release_draft_kv_blocks();
+		verify_batched_unsupported_ = true;
+		update_status_gauges();
 		return run_decode_batch(group, err);
+	}
 	if (rc == 0)
 		rc = call_lm_head(eng_.primary_.get(), total_items, false, batch_compact_topk,
 				  verify_logits_, static_cast<size_t>(total_items) * V,
@@ -5477,11 +5579,13 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 	if (rc == 0)
 		rc = eng_.primary_->sync();
 	if (rc != 0) {
+		release_draft_kv_blocks();
 		set_err(err, "multi-slot speculative verify failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
 	const auto   t_verify_1 = SteadyClock::now();
 	const double verify_ms  = std::chrono::duration<double, std::milli>(t_verify_1 - t_verify_0).count();
+	const double single_slot_verify_ms = (B == 1u) ? verify_ms : 0.0;
 
 	spec_mode_active_.store(true, std::memory_order_relaxed);
 	eng_.refresh_kv_pool_stats();
@@ -5517,9 +5621,9 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 			slot.stats.spec_accepted += n_accepted;
 		}
 		if (pl.K > 0u || pl.adaptive_backed_off)
-			slot.adaptive_ctrl.observe_round(pl.K, n_accepted, 0.0, verify_ms);
-		else if (pl.ngram_miss && verify_ms > 0.0)
-			slot.adaptive_ctrl.observe_round(0u, 0u, 0.0, verify_ms);
+			slot.adaptive_ctrl.observe_round(pl.K, n_accepted, 0.0, single_slot_verify_ms);
+		else if (pl.ngram_miss && single_slot_verify_ms > 0.0)
+			slot.adaptive_ctrl.observe_round(0u, 0u, 0.0, single_slot_verify_ms);
 
 		bool     done           = false;
 		uint32_t last_logit_idx = n_accepted;
@@ -7025,6 +7129,19 @@ BatchRuntimeStatus DualGpuEngine::batch_status() const
 		return st;
 	}
 	return exec_->status();
+}
+void DualGpuEngine::debug_set_force_verify_batched_enotsup(bool enable)
+{
+	if (exec_)
+		exec_->set_force_verify_batched_enotsup(enable);
+}
+
+bool DualGpuEngine::debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
+                                          uint32_t *out_current_k) const
+{
+	if (!exec_)
+		return false;
+	return exec_->debug_slot_hold_curve(slot_id, out_curve, out_current_k);
 }
 
 int DualGpuEngine::embed_sequence(const std::vector<int32_t> &ids, EmbedPoolMode pool,
