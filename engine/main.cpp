@@ -8,6 +8,7 @@
 
 #include "audio_decode.h"
 #include "audio_encode.h"
+#include "calibrate_probe.h"
 #include "cli_options.h"
 #include "model_alias.h"
 #include "model_fit.h"
@@ -463,6 +464,11 @@ int main(int argc, char **argv)
 	bool tts_to_stdout = false;
 	bool seed_explicit = false;
 	bool prompt_explicit = false;
+	bool calibrate_probe = false;
+	bool calibrate_quick = false;
+	bool calibrate_skip_host = false;
+	bool calibrate_json = false;
+	CalibrateDeviceTarget calibrate_device = CalibrateDeviceTarget::Auto;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -630,6 +636,22 @@ int main(int argc, char **argv)
 			scope_model = v;
 		} else if (arg == "--disable-lookup") {
 			disable_lookup = true;
+		} else if (arg == "--calibrate-probe") {
+			calibrate_probe = true;
+		} else if (arg == "--calibrate-device") {
+			const char *v = require_arg(i, "--calibrate-device");
+			if (!v || !parse_calibrate_device_target(v, calibrate_device)) {
+				std::fprintf(stderr,
+				             "Error: invalid --calibrate-device '%s' (expected auto|metal|hip|both)\n",
+				             v ? v : "");
+				return 2;
+			}
+		} else if (arg == "--quick") {
+			calibrate_quick = true;
+		} else if (arg == "--skip-host-probe") {
+			calibrate_skip_host = true;
+		} else if (arg == "--json") {
+			calibrate_json = true;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", arg.c_str());
 			print_usage(argv[0]);
@@ -638,6 +660,28 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(opts, cli_state);
+
+	if (calibrate_probe) {
+		CalibrateProbeOptions popts;
+		popts.device      = calibrate_device;
+		popts.quick       = calibrate_quick;
+		popts.skip_host   = calibrate_skip_host;
+		popts.engine_opts = opts;
+		popts.engine_opts.no_calibration = true;
+		CalibrateProbeOutput pout;
+		std::string perr;
+		const int prc = run_calibrate_probe(popts, pout, &perr);
+		if (prc != 0) {
+			std::fprintf(stderr, "Error: calibration probe failed: %s\n", perr.c_str());
+			return 1;
+		}
+		JsonDumpsOptions jopts;
+		jopts.indent = calibrate_json ? 2 : -1;
+		const std::string text =
+			json_dumps_python(calibrate_probe_output_to_json(pout), jopts);
+		std::printf("%s\n", text.c_str());
+		return 0;
+	}
 
 	if (opts.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model <path> is required\n");
