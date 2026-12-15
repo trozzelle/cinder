@@ -642,11 +642,43 @@ void test_chunked_commit_and_state_lifecycle()
 	/* Rollback checks: committed KV is 138 - 1 = 137 */
 	CHECK(mtl.be->rollback_eagle3_kv(200u, &err) == -ERANGE, "forward rollback -> -ERANGE");
 	CHECK(mtl.be->rollback_eagle3_kv(137u, &err) == 0, "no-op rollback at exact kv_len succeeds");
-	CHECK(mtl.be->rollback_eagle3_kv(100u, &err) == 0, "partial rollback to 100 succeeds");
-	/* Partial rollback invalidates seed_hidden, so drafting before next commit returns -EINVAL */
+	CHECK(cpu.be->rollback_eagle3_kv(100u, &err) == 0, "cpu partial rollback to 100 succeeds");
+	CHECK(mtl.be->rollback_eagle3_kv(100u, &err) == 0, "metal partial rollback to 100 succeeds");
+	/*
+	 * Partial rollback invalidates seed_hidden, so unseeded drafting (at either stale pos 138 or
+	 * rewound pos 100) must fail with -EINVAL WITHOUT wiping the retained 100 KV entries.
+	 */
 	std::vector<int32_t> bad_tok;
 	CHECK(mtl.be->run_eagle3_draft_chain(14, 138u, 2u, bad_tok, nullptr, &err) == -EINVAL,
-	      "partial rollback invalidates seed_hidden");
+	      "partial rollback invalidates seed_hidden (stale pos)");
+	CHECK(mtl.be->run_eagle3_draft_chain(14, 100u, 2u, bad_tok, nullptr, &err) == -EINVAL,
+	      "partial rollback invalidates seed_hidden (rewound pos)");
+	CHECK(mtl.be->rollback_eagle3_kv(101u, &err) == -ERANGE &&
+		      mtl.be->rollback_eagle3_kv(100u, &err) == 0,
+	      "unseeded draft calls preserve retained kv_len == 100");
+
+	/* Resumed commit at rewound pos 100 retains KV[0..99] and matches CPU + uninterrupted parity */
+	std::vector<int32_t> resume_tail(long_prompt.begin() + 100, long_prompt.end());
+	resume_tail.insert(resume_tail.end(), tail.begin(), tail.end());
+	CHECK(fwd_target(cpu, 100u, resume_tail) == 0 &&
+		      cpu.be->commit_eagle3_taps(resume_tail.data(), static_cast<uint32_t>(resume_tail.size())) == 0,
+	      "cpu resumed commit after partial rollback");
+	CHECK(fwd_target(mtl, 100u, resume_tail) == 0 &&
+		      mtl.be->commit_eagle3_taps(resume_tail.data(), static_cast<uint32_t>(resume_tail.size())) == 0,
+	      "metal resumed commit after partial rollback");
+	std::vector<int32_t> c_tok_resumed, m_tok_resumed;
+	std::vector<float>   c_lg_resumed, m_lg_resumed;
+	CHECK(cpu.be->run_eagle3_draft_chain(14, 138u, 4u, c_tok_resumed, &c_lg_resumed, &err) == 0,
+	      "cpu draft after partial rollback continuation");
+	CHECK(mtl.be->run_eagle3_draft_chain(14, 138u, 4u, m_tok_resumed, &m_lg_resumed, &err) == 0,
+	      "metal draft after partial rollback continuation");
+	CHECK(m_tok_resumed == c_tok_resumed && m_tok_resumed == m_tok,
+	      "partial rollback continuation: tokens match CPU and uninterrupted run");
+	CHECK(max_abs_diff_finite(m_lg_resumed, c_lg_resumed, mask_ok) < 5e-3f && mask_ok,
+	      "partial rollback continuation: CPU<->Metal logit parity < 5e-3");
+	CHECK(max_abs_diff_finite(m_lg_resumed, m_lg, mask_ok) < 5e-3f && mask_ok,
+	      "partial rollback continuation: uninterrupted logit parity < 5e-3");
+
 	CHECK(mtl.be->rollback_eagle3_kv(0u, &err) == 0, "rollback to 0 succeeds");
 
 	/* Re-populate after rollback to 0 */
@@ -791,7 +823,46 @@ void test_nonfinite_rejection_and_error_safety()
 	CHECK(mtl.be->rollback_eagle3_kv(5u, &err) == -ERANGE && mtl.be->rollback_eagle3_kv(4u, &err) == 0,
 	      "kv_len == 4 verified after incremental commit");
 
-	/* 3. Target model reload clears EAGLE-3 cleanly */
+	/* 3. Strong error safety on failed discontinuous commit (-ERANGE max_position_embeddings & -EINVAL token) */
+	TempDir           ckpt_small_pos("small_maxpos");
+	SyntheticE3Config sc_small = sc;
+	sc_small.max_pos           = 6u;
+	build_synthetic_eagle3_dir(ckpt_small_pos.path, sc_small);
+	CHECK(mtl.be->load_eagle3_drafter(ckpt_small_pos.path, &err) == 0, "load small max_pos drafter");
+	CHECK(fwd_target(mtl, 0u, p0) == 0 && mtl.be->commit_eagle3_taps(p0.data(), 4u) == 0,
+	      "commit p0 on small max_pos drafter (kv_len == 3)");
+	std::vector<int32_t> small_ref;
+	CHECK(mtl.be->run_eagle3_draft_chain(9, 4u, 2u, small_ref, nullptr, &err) == 0,
+	      "draft baseline on small max_pos drafter");
+
+	const std::vector<int32_t> p_too_long = {10, 11, 12, 13, 14, 15, 16, 17};
+	CHECK(fwd_target(mtl, 20u, p_too_long) == 0 &&
+		      mtl.be->commit_eagle3_taps(p_too_long.data(),
+						 static_cast<uint32_t>(p_too_long.size())) == -ERANGE,
+	      "discontinuous commit exceeding max_position_embeddings returns -ERANGE");
+	CHECK(mtl.be->rollback_eagle3_kv(4u, &err) == -ERANGE && mtl.be->rollback_eagle3_kv(3u, &err) == 0,
+	      "prior kv_len == 3 preserved after discontinuous -ERANGE commit");
+	std::vector<int32_t> small_after;
+	CHECK(mtl.be->run_eagle3_draft_chain(9, 4u, 2u, small_after, nullptr, &err) == 0 &&
+		      small_after == small_ref,
+	      "prior next_pos & seed_hidden intact after discontinuous -ERANGE commit");
+	CHECK(fwd_target(mtl, 4u, p1) == 0 && mtl.be->commit_eagle3_taps(p1.data(), 1u) == 0,
+	      "incremental commit at pos 4 after -ERANGE still uses prior seed");
+	CHECK(mtl.be->rollback_eagle3_kv(5u, &err) == -ERANGE && mtl.be->rollback_eagle3_kv(4u, &err) == 0,
+	      "kv_len == 4 verified after incremental commit following -ERANGE");
+
+	const std::vector<int32_t> p_bad_tok = {10, -1};
+	CHECK(fwd_target(mtl, 20u, {10, 11}) == 0 &&
+		      mtl.be->commit_eagle3_taps(p_bad_tok.data(), 2u) == -EINVAL,
+	      "discontinuous commit with out-of-range token returns -EINVAL");
+	CHECK(mtl.be->rollback_eagle3_kv(5u, &err) == -ERANGE && mtl.be->rollback_eagle3_kv(4u, &err) == 0,
+	      "prior kv_len == 4 preserved after discontinuous -EINVAL commit");
+	std::vector<int32_t> small_after2;
+	CHECK(mtl.be->run_eagle3_draft_chain(10, 5u, 2u, small_after2, nullptr, &err) == 0 &&
+		      small_after2.size() == 2u,
+	      "prior next_pos == 5 & seed_hidden intact after discontinuous -EINVAL commit");
+
+	/* 4. Target model reload clears EAGLE-3 cleanly */
 	CHECK(mtl.be->load_model(*mtl.store, mtl.cfg, 0u, mtl.cfg.n_layers, true, true) == 0,
 	      "reload target model");
 	CHECK(!mtl.be->has_eagle3_drafter(), "has_eagle3_drafter false after clear_weights/reload");

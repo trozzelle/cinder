@@ -639,6 +639,7 @@ struct MetalEagle3 {
 	uint32_t                      n_taps          = 0u;
 	uint32_t                      kv_cap          = 0u;
 	uint32_t                      kv_len          = 0u;
+	uint64_t                      origin          = 0u;
 	uint64_t                      next_pos        = 0u;
 	uint32_t                      draft_cap       = 0u;
 	bool                          has_seed_hidden = false;
@@ -2609,19 +2610,17 @@ public:
 		if (static_cast<uint64_t>(pos_base) + n_accepted_tokens > std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
 
-		if (static_cast<uint64_t>(pos_base) != e3_.next_pos) {
-			e3_.kv_len          = 0u;
-			e3_.has_seed_hidden = false;
-			e3_.next_pos        = pos_base;
-		}
-
-		const bool     use_prev = e3_.has_seed_hidden && pos_base > 0u;
-		const uint32_t n_adv    = (use_prev ? 1u : 0u) + (n_accepted_tokens - 1u);
-		if (static_cast<uint64_t>(e3_.kv_len) + n_adv > e3_.cfg.max_position_embeddings)
+		const bool     restart     = (static_cast<uint64_t>(pos_base) != e3_.next_pos);
+		const uint32_t base_kv     = restart ? 0u : e3_.kv_len;
+		const bool     had_seed    = restart ? false : e3_.has_seed_hidden;
+		const uint64_t next_origin = restart ? static_cast<uint64_t>(pos_base) : e3_.origin;
+		const bool     use_prev    = had_seed && pos_base > 0u;
+		const uint32_t n_adv       = (use_prev ? 1u : 0u) + (n_accepted_tokens - 1u);
+		if (static_cast<uint64_t>(base_kv) + n_adv > e3_.cfg.max_position_embeddings)
 			return -ERANGE;
 
 		if (n_adv > 0u) {
-			const int cap_rc = ensure_e3_kv_cap(e3_.kv_len + n_adv);
+			const int cap_rc = ensure_e3_kv_cap(base_kv + n_adv);
 			if (cap_rc != 0)
 				return cap_rc;
 		}
@@ -2629,8 +2628,8 @@ public:
 		MetalEagle3   &m          = e3_;
 		const uint32_t H          = m.H;
 		const size_t   row_floats = static_cast<size_t>(m.n_taps) * cfg_.d_model;
-		const bool     had_seed   = m.has_seed_hidden;
-		uint32_t       cur_kv     = m.kv_len;
+		const bool     bak_seed   = m.has_seed_hidden;
+		uint32_t       cur_kv     = base_kv;
 		int            rc         = 0;
 
 		@autoreleasepool {
@@ -2641,7 +2640,7 @@ public:
 			if (enc == nil)
 				return -ENOMEM;
 
-			if (had_seed)
+			if (bak_seed)
 				encode_copy_f32(enc, m.seed_hidden, m.seed_bak, H);
 
 			for (uint32_t off = 0u; rc == 0 && off < n_accepted_tokens; off += kEagle3IngestChunk) {
@@ -2697,7 +2696,7 @@ public:
 			}
 			const int src = commit_and_wait(cb);
 			if (src != 0) {
-				if (had_seed) {
+				if (bak_seed) {
 					std::memcpy([m.seed_hidden contents], [m.seed_bak contents],
 						    static_cast<size_t>(H) * sizeof(float));
 				}
@@ -2707,6 +2706,7 @@ public:
 
 		m.kv_len          = cur_kv;
 		m.has_seed_hidden = true;
+		m.origin          = next_origin;
 		m.next_pos        = static_cast<uint64_t>(pos_base) + n_accepted_tokens;
 		e3_stage_rows_    = 0u;
 		return 0;
@@ -2735,14 +2735,15 @@ public:
 			return 0;
 		if (pos == 0u)
 			return fail(-EINVAL, "EAGLE-3 draft_chain requires pos >= 1");
+		if (!e3_.has_seed_hidden)
+			return fail(-EINVAL, "EAGLE-3 has no committed target hidden state to seed draft_chain");
 		if (static_cast<uint64_t>(pos) != e3_.next_pos) {
 			e3_.kv_len          = 0u;
 			e3_.has_seed_hidden = false;
+			e3_.origin          = pos;
 			e3_.next_pos        = pos;
 			return fail(-EINVAL, "EAGLE-3 draft position does not match committed tap context");
 		}
-		if (!e3_.has_seed_hidden)
-			return fail(-EINVAL, "EAGLE-3 has no committed target hidden state to seed draft_chain");
 		if (static_cast<uint64_t>(pos) + n_steps > std::numeric_limits<uint32_t>::max())
 			return fail(-EINVAL, "EAGLE-3 draft position exceeds 32-bit range");
 		if (static_cast<uint64_t>(e3_.kv_len) + n_steps > e3_.cfg.max_position_embeddings)
@@ -2799,12 +2800,16 @@ public:
 				*err = "cannot roll EAGLE-3 KV cache forward past kv_len";
 			return -ERANGE;
 		}
-		if (new_kv_len < e3_.kv_len)
+		const uint32_t old_kv_len = e3_.kv_len;
+		if (new_kv_len < old_kv_len)
 			e3_.has_seed_hidden = false;
 		e3_.kv_len = static_cast<uint32_t>(new_kv_len);
 		if (new_kv_len == 0u) {
 			e3_.has_seed_hidden = false;
+			e3_.origin          = 0u;
 			e3_.next_pos        = 0u;
+		} else if (new_kv_len < old_kv_len) {
+			e3_.next_pos = e3_.origin + new_kv_len;
 		}
 		return 0;
 	}
@@ -2815,6 +2820,7 @@ public:
 		if (e3_.loaded) {
 			e3_.kv_len          = 0u;
 			e3_.has_seed_hidden = false;
+			e3_.origin          = 0u;
 			e3_.next_pos        = 0u;
 		}
 		return 0;
@@ -13304,6 +13310,7 @@ private:
 		m.kv_cap                 = std::min<uint32_t>(
 			c.max_position_embeddings, std::max<uint32_t>(max_seq_len_, 256u));
 		m.kv_len                 = 0u;
+		m.origin                 = 0u;
 		m.next_pos               = 0u;
 		m.draft_cap              = kEagle3DefaultDraftSteps;
 		m.has_seed_hidden        = false;
