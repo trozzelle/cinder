@@ -2452,14 +2452,16 @@ void CinderRouterServer::handle_connection(int client_fd)
 	}
 	const std::string canonical_id    = m_ptr->id;
 	bool              pending_pull    = m_ptr->pending_pull;
-	std::string       model_ref       = m_ptr->model;
-	std::string       draft_model_ref = m_ptr->draft_model;
-	std::string       mtp_model_ref   = m_ptr->mtp_model;
-	std::string       cur_model_path  = m_ptr->model_path;
-	std::string       cur_draft_path  = m_ptr->draft_model_path;
-	std::string       cur_mtp_path    = m_ptr->mtp_model_path;
-	std::string       mmproj_ref      = m_ptr->mmproj;
-	std::string       cur_mmproj_path = m_ptr->mmproj_path;
+	std::string       model_ref          = m_ptr->model;
+	std::string       draft_model_ref    = m_ptr->draft_model;
+	std::string       mtp_model_ref      = m_ptr->mtp_model;
+	std::string       dflash2_model_ref  = m_ptr->dflash2_model;
+	std::string       cur_model_path     = m_ptr->model_path;
+	std::string       cur_draft_path     = m_ptr->draft_model_path;
+	std::string       cur_mtp_path       = m_ptr->mtp_model_path;
+	std::string       cur_dflash2_path   = m_ptr->dflash2_model_path;
+	std::string       mmproj_ref         = m_ptr->mmproj;
+	std::string       cur_mmproj_path    = m_ptr->mmproj_path;
 	std::optional<RouterProfile> profile_copy;
 	if (prof_ptr)
 		profile_copy = *prof_ptr;
@@ -2474,15 +2476,17 @@ void CinderRouterServer::handle_connection(int client_fd)
 			bool still_pending = false;
 			for (const auto &entry : latest.models) {
 				if (entry.id == canonical_id) {
-					still_pending   = entry.pending_pull;
-					model_ref       = entry.model;
-					draft_model_ref = entry.draft_model;
-					mtp_model_ref   = entry.mtp_model;
-					cur_model_path  = entry.model_path;
-					cur_draft_path  = entry.draft_model_path;
-					cur_mtp_path    = entry.mtp_model_path;
-					mmproj_ref      = entry.mmproj;
-					cur_mmproj_path = entry.mmproj_path;
+					still_pending      = entry.pending_pull;
+					model_ref          = entry.model;
+					draft_model_ref    = entry.draft_model;
+					mtp_model_ref      = entry.mtp_model;
+					dflash2_model_ref  = entry.dflash2_model;
+					cur_model_path     = entry.model_path;
+					cur_draft_path     = entry.draft_model_path;
+					cur_mtp_path       = entry.mtp_model_path;
+					cur_dflash2_path   = entry.dflash2_model_path;
+					mmproj_ref         = entry.mmproj;
+					cur_mmproj_path    = entry.mmproj_path;
 					break;
 				}
 			}
@@ -2521,10 +2525,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 				return !out_path.empty();
 			};
 
-			std::string resolved_model, resolved_draft, resolved_mtp, resolved_mmproj, pull_err;
+			std::string resolved_model, resolved_draft, resolved_mtp, resolved_dflash2, resolved_mmproj, pull_err;
 			if (!pull_if_unresolved(model_ref, cur_model_path, resolved_model, pull_err) ||
 			    !pull_if_unresolved(draft_model_ref, cur_draft_path, resolved_draft, pull_err) ||
 			    !pull_if_unresolved(mtp_model_ref, cur_mtp_path, resolved_mtp, pull_err) ||
+			    !pull_if_unresolved(dflash2_model_ref, cur_dflash2_path, resolved_dflash2, pull_err) ||
 			    !pull_if_unresolved(mmproj_ref, cur_mmproj_path, resolved_mmproj, pull_err)) {
 				send_error_envelope(client_fd, 502, err_env, "server_error",
 				                    "model_pull_failed", "api_error",
@@ -2548,6 +2553,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 							entry.draft_model_path = resolved_draft;
 						if (entry.mtp_model_path.empty() && !resolved_mtp.empty())
 							entry.mtp_model_path = resolved_mtp;
+						if (entry.dflash2_model_path.empty() && !resolved_dflash2.empty())
+							entry.dflash2_model_path = resolved_dflash2;
 						if (entry.mmproj_path.empty() && !resolved_mmproj.empty())
 							entry.mmproj_path = resolved_mmproj;
 						entry.pending_pull = false;
