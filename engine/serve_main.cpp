@@ -213,6 +213,10 @@ void print_usage(const char *prog)
 		"(or CINDER_NO_CUDA_GRAPH=1)\n"
 		"  --head-screen <mode>        HeadScreen exact top-k LM head: auto | on | off "
 		"(default: auto)\n"
+		"  --calibration <path>        Load host/model calibration profile (default: "
+		"$CINDER_CALIBRATION_PATH or ~/.config/cinder/calibration.json)\n"
+		"  --no-calibration            Ignore saved host/model calibration profile (or "
+		"CINDER_NO_CALIBRATION=1)\n"
 		"  --fast-prefill              Lossy 8-bit activations in R9700 EXL3 / FITQ "
 		"prefill matrix kernels (default: off)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
@@ -409,6 +413,8 @@ int main(int argc, char **argv)
 		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
 			frc = inspect_mmproj_vision_bytes(sopts.engine.mmproj_path,
 			                                  extra_vision_bytes, &ferr);
+		if (frc == 0)
+			maybe_load_engine_calibration(*store, cfg, sopts.engine);
 		FitRequest freq;
 		if (frc == 0)
 			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);

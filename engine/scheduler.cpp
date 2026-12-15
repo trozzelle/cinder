@@ -1490,7 +1490,7 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device, const ModelStore &st
                                     uint64_t metal_budget_bytes, uint64_t other_resident_bytes,
                                     uint32_t layer_end = 0u, bool has_head = true)
 {
-	const uint32_t ceiling = auto_prefill_chunk_ceiling(device, cfg);
+	const uint32_t ceiling = auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
 	if (ceiling <= kDefaultPrefillChunk)
 		return kDefaultPrefillChunk;
 
@@ -1641,18 +1641,132 @@ AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
 	}
 }
 
-uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg)
+uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg,
+                                    const CalibratedEngineOverrides &cal)
 {
 	const bool many_experts = cfg.n_experts >= 64u;
 	switch (device) {
 	case AutoChunkDevice::Hip:
+		if (cal.hip_active) {
+			const uint32_t c = many_experts ? cal.hip_prefill_chunk_moe
+			                                : cal.hip_prefill_chunk_dense;
+			if (c >= kDefaultPrefillChunk)
+				return c;
+		}
 		return many_experts ? 2048u : 512u;
 	case AutoChunkDevice::Metal:
+		if (cal.metal_active) {
+			const uint32_t c = many_experts ? cal.metal_prefill_chunk_moe
+			                                : cal.metal_prefill_chunk_dense;
+			if (c >= kDefaultPrefillChunk)
+				return c;
+		}
 		return many_experts ? 512u : kDefaultPrefillChunk;
 	case AutoChunkDevice::None:
 		break;
 	}
 	return kDefaultPrefillChunk;
+}
+
+uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg)
+{
+	return auto_prefill_chunk_ceiling(device, cfg, CalibratedEngineOverrides{});
+}
+
+void apply_calibration_overrides_to_options(const CalibratedEngineOverrides &ov,
+                                            const CalibrationExplicitFlags &explicit_flags,
+                                            EngineOptions &opts)
+{
+	if (!ov.active)
+		return;
+	opts.calibrated = ov;
+	/* Note: calibrated Metal matmul_path stays scoped to opts.calibrated and is applied
+	 * only to GpuChoice::Metal backends inside DualGpuEngine::make_backend() so HIP/CUDA/CPU
+	 * backends never receive an unsupported Metal-only MatmulPath::Mpp. */
+	if (!explicit_flags.force_staged_set && ov.has_prefer_staged_tb5 && ov.prefer_staged_tb5)
+		opts.force_staged = true;
+	if (!explicit_flags.pd_min_prompt_tokens_set && ov.has_pd_min_prompt_tokens &&
+	    ov.pd_min_prompt_tokens > 0u) {
+		opts.pd_min_prompt_tokens = ov.pd_min_prompt_tokens;
+	}
+	if (ov.max_spec_concurrency > 0u)
+		opts.hybrid_draft.max_spec_concurrency = ov.max_spec_concurrency;
+}
+
+void maybe_load_engine_calibration(const ModelStore &store, const ModelConfig &cfg,
+                                   EngineOptions &opts)
+{
+	if (opts.no_calibration || opts.calibrated.active)
+		return;
+	if (!opts.auto_mode && opts.mode == ExecMode::SingleCpu)
+		return;
+
+	CalibrationExplicitFlags eff_flags = opts.explicit_flags;
+	if (!eff_flags.cli_parsed) {
+		/* Programmatic C++ callers: honor CINDER_NO_CALIBRATION and infer explicit overrides. */
+		if (const char *env_nc = std::getenv("CINDER_NO_CALIBRATION");
+		    env_nc && (std::strcmp(env_nc, "1") == 0 || std::strcmp(env_nc, "true") == 0)) {
+			opts.no_calibration = true;
+			return;
+		}
+		if (opts.matmul_path != MatmulPath::Auto)
+			eff_flags.matmul_path_set = true;
+		if (opts.force_staged)
+			eff_flags.force_staged_set = true;
+		if (opts.split_layer > 0u)
+			eff_flags.split_layer_set = true;
+		if (opts.expert_ratio > 0.0f)
+			eff_flags.expert_ratio_set = true;
+		if (opts.prefill_chunk_explicit ||
+		    (opts.prefill_chunk > 0u && opts.prefill_chunk != kDefaultPrefillChunk)) {
+			eff_flags.prefill_chunk_set = true;
+		}
+		/* Programmatic EngineOptions defaults pd_min_prompt_tokens to 0 (always offload). */
+		eff_flags.pd_min_prompt_tokens_set = true;
+	}
+
+	const std::string cal_path =
+		opts.calibration_path.empty() ? default_calibration_path() : opts.calibration_path;
+	if (cal_path.empty())
+		return;
+	CalibrationProfile cal_prof;
+	std::string cal_err;
+	const int crc = load_calibration_profile(cal_path, cal_prof, &cal_err);
+	if (crc != 0) {
+		if (crc != -ENOENT) {
+			std::fprintf(stderr, "[cinder] calibration ignored (%s): %s\n",
+			             cal_path.c_str(), cal_err.c_str());
+		}
+		return;
+	}
+
+	bool hip_avail = false;
+	uint64_t hip_total = 0u;
+	uint64_t hip_free = 0u;
+	const bool needs_hip_probe =
+		(opts.auto_mode && opts.auto_policy != AutoPolicy::MetalOnly) ||
+		(!opts.auto_mode && opts.mode != ExecMode::SingleMetal &&
+	         opts.mode != ExecMode::SingleCuda);
+	if (needs_hip_probe && cal_prof.host.hip_present)
+		hip_avail = probe_hip_device_vram(opts.hip_lib_path, hip_total, hip_free);
+
+	const CalibrationHostFingerprint live_fp =
+		detect_local_host_fingerprint(hip_avail, "", hip_total, 0u);
+	const CalibrationMatchResult match = match_calibration_hardware(cal_prof.host, live_fp);
+	if (!match.metal_matches)
+		return;
+
+	ModelFootprint cal_fp;
+	std::string model_key;
+	if (inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, cal_fp,
+	                                  opts.state_format) == 0) {
+		model_key = make_calibration_model_key(cal_fp.arch, cal_fp.weight_format_label,
+		                                       cal_fp.n_layers, cal_fp.d_model,
+		                                       cal_fp.total_weight_bytes, opts.model_path);
+	}
+	const CalibratedEngineOverrides ov =
+		resolve_calibrated_overrides(cal_prof, match, model_key, eff_flags);
+	apply_calibration_overrides_to_options(ov, eff_flags, opts);
 }
 
 uint32_t fit_auto_prefill_chunk(uint32_t ceiling,
@@ -1744,8 +1858,13 @@ uint32_t resolve_split_layer(const ModelStore &store,
 		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
 			fixed_bytes += emb->total_nbytes();
 
+		const double hip_share =
+			(opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f)
+				? static_cast<double>(opts.calibrated.hip_split_ratio)
+				: 0.35;
 		const uint32_t bw_target = std::clamp<uint32_t>(
-			static_cast<uint32_t>(std::lround(0.35 * static_cast<double>(cfg.n_layers))),
+			static_cast<uint32_t>(
+				std::lround(hip_share * static_cast<double>(cfg.n_layers))),
 			1u, max_split);
 		if (cfg.is_inkling2()) {
 			auto fits_fwd = [&](uint32_t c) {
@@ -1776,8 +1895,12 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	/* second_is_hip && !first_is_hip: HIP hosts tail layers [split, n_layers) + head */
 	const uint64_t fixed_bytes = scratch_bytes +
 				     estimate_head_weight_bytes(store, cfg, /*has_embed=*/false);
+	const double hip_share =
+		(opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f)
+			? static_cast<double>(opts.calibrated.hip_split_ratio)
+			: 0.35;
 	const uint32_t hip_target = std::clamp<uint32_t>(
-		static_cast<uint32_t>(std::lround(0.35 * static_cast<double>(cfg.n_layers))),
+		static_cast<uint32_t>(std::lround(hip_share * static_cast<double>(cfg.n_layers))),
 		1u, max_split);
 	const uint32_t split_target = std::clamp<uint32_t>(cfg.n_layers - hip_target, 1u, max_split);
 	if (cfg.is_inkling2()) {
@@ -1856,7 +1979,11 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 			     const EngineOptions &opts)
 {
 	const uint32_t max_exp = (cfg.n_experts > 1u) ? (cfg.n_experts - 1u) : 1u;
-	double ratio = 0.35;
+	const bool has_cal_split =
+		opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f;
+	const double cal_hip_share =
+		has_cal_split ? static_cast<double>(opts.calibrated.hip_split_ratio) : 0.35;
+	double ratio = cal_hip_share;
 
 	if (std::isfinite(opts.expert_ratio) && opts.expert_ratio > 0.0f) {
 		ratio = std::clamp(static_cast<double>(opts.expert_ratio), 0.0, 1.0);
@@ -1874,7 +2001,8 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 				const uint64_t scratch_b = estimate_scratch_vram_bytes(
 					cfg, opts, /*experts_only=*/true, /*has_head=*/false, ctx_len);
 				const double avail = std::max(0.0, budget_bytes - static_cast<double>(scratch_b));
-				ratio = std::min(0.35, avail / static_cast<double>(total_exp_bytes));
+				ratio = std::min(cal_hip_share,
+				                 avail / static_cast<double>(total_exp_bytes));
 			} else {
 				/* HIP is trunk: hosts embed, head, non-expert layer weights, states, scratch + local experts */
 				uint64_t trunk_fixed = estimate_scratch_vram_bytes(
@@ -1900,7 +2028,9 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 					avail_for_hip_exp / static_cast<double>(total_exp_bytes), 0.0, 1.0);
 				/* Worker ratio must absorb whatever experts do not fit in HIP trunk VRAM */
 				const double min_worker_ratio = 1.0 - max_hip_frac;
-				ratio = std::max(0.35, min_worker_ratio);
+				const double target_worker =
+					has_cal_split ? (1.0 - cal_hip_share) : 0.35;
+				ratio = std::max(target_worker, min_worker_ratio);
 			}
 		}
 	}
@@ -2139,11 +2269,28 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 	if (!b)
 		return nullptr;
 
-	const int rc = b->set_matmul_path(opts_.matmul_path);
+	MatmulPath backend_matmul = opts_.matmul_path;
+	bool cal_matmul_applied = false;
+	if (choice == GpuChoice::Metal && !opts_.explicit_flags.matmul_path_set &&
+	    opts_.matmul_path == MatmulPath::Auto && opts_.calibrated.metal_active &&
+	    opts_.calibrated.has_matmul_path) {
+		if (opts_.calibrated.matmul_path == "mpp") {
+			backend_matmul = MatmulPath::Mpp;
+			cal_matmul_applied = true;
+		} else if (opts_.calibrated.matmul_path == "wmma") {
+			backend_matmul = MatmulPath::Wmma;
+			cal_matmul_applied = true;
+		}
+	}
+	int rc = b->set_matmul_path(backend_matmul);
+	if (rc == -ENOTSUP && cal_matmul_applied) {
+		/* Calibrated Metal path unavailable (e.g., Metal 4 library absent): fall back to Auto. */
+		rc = b->set_matmul_path(MatmulPath::Auto);
+	}
 	if (rc != 0) {
-		set_err(err, std::string("--matmul-path ") + matmul_path_name(opts_.matmul_path) +
-				     " unsupported on " + b->device_name() + " (" +
-				     std::to_string(rc) + ")");
+		set_err(err, std::string("--matmul-path ") + matmul_path_name(backend_matmul) +
+		                     " unsupported on " + b->device_name() + " (" +
+		                     std::to_string(rc) + ")");
 		return nullptr;
 	}
 	b->set_hip_graph_enabled(choice == GpuChoice::Cuda ? opts_.enable_cuda_graph : opts_.enable_hip_graph);
@@ -2524,6 +2671,9 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			}
 		}
 	}
+
+	/* Auto-load host/model calibration profile before auto-fit and backend sizing. */
+	maybe_load_engine_calibration(*store_, cfg_, opts_);
 
 	fit_reason_.clear();
 	if (opts_.auto_mode || opts_.context_len == 0u) {

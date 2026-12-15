@@ -227,6 +227,10 @@ void print_usage(const char *prog)
 		"prefill matrix kernels (default: off)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --cubin <path>              Path to cuda_sm<XY>_ops.cubin (or CINDER_CUBIN)\n"
+		"  --calibration <path>        Load host/model calibration profile (default: "
+		"$CINDER_CALIBRATION_PATH or ~/.config/cinder/calibration.json)\n"
+		"  --no-calibration            Ignore saved host/model calibration profile (or "
+		"CINDER_NO_CALIBRATION=1)\n"
 		"  --help / -h                 Show this help message\n",
 		prog ? prog : "cinder-infer");
 	std::fprintf(stderr, "\n%s", cli::vision_usage_text());
