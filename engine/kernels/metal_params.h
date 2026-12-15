@@ -1784,9 +1784,9 @@ struct Dflash2CaptureTapParams {
 struct Dflash2HeadNormRopeParams {
 	cinder_u32 n_heads;
 	cinder_u32 head_dim;
-	float      eps;
+	float eps;
 	cinder_u32 pos0;
-	float      rope_theta;
+	float rope_theta;
 	cinder_u32 has_norm;
 	cinder_u32 pad0;
 	cinder_u32 pad1;
