@@ -17,8 +17,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -316,6 +318,75 @@ void test_arg_parsing()
 	CHECK(parse_quantize_args({"src", "-f", "fp8", "-o", "out", "--block-size", "20"}, opts,
 	                          err) == -EINVAL,
 	      "non-multiple-of-16 --block-size rejected");
+	CHECK(parse_quantize_args({"src", "-f", "mlx4", "-o", "out", "--dir", ""}, opts, err) ==
+	              -EINVAL,
+	      "empty --dir rejected");
+	CHECK(parse_quantize_args({"src", "-f", "mlx4", "-o", "out", "--threads", " 4"}, opts,
+	                          err) == -EINVAL,
+	      "leading-whitespace --threads rejected");
+	CHECK(parse_quantize_args({"src", "-f", "mlx4", "-o", "out", "--threads", " +4"}, opts,
+	                          err) == -EINVAL,
+	      "leading-whitespace signed --threads rejected");
+	CHECK(parse_quantize_args({"src", "-f", "mlx4", "-o", "out", "--max-shard-gb", " 2.0"},
+	                          opts, err) == -EINVAL,
+	      "leading-whitespace --max-shard-gb rejected");
+	CHECK(parse_quantize_args({"src", "-f", "mlx4", "-o", "out", "--max-shard-gb", "0x1p1"},
+	                          opts, err) == -EINVAL,
+	      "hex-float --max-shard-gb rejected");
+}
+
+std::string json_str(const JsonValue &obj, const char *key)
+{
+	const JsonValue *v = obj.find(key);
+	return (v && v->is_string()) ? v->as_string() : std::string();
+}
+
+int64_t json_i64(const JsonValue &obj, const char *key, int64_t def = -1)
+{
+	const JsonValue *v = obj.find(key);
+	return (v && v->is_number()) ? v->as_int(def) : def;
+}
+
+bool json_bool_val(const JsonValue &obj, const char *key, bool def)
+{
+	const JsonValue *v = obj.find(key);
+	return (v && v->is_bool()) ? v->as_bool(def) : def;
+}
+
+double json_num(const JsonValue &obj, const char *key, double def = -1.0)
+{
+	const JsonValue *v = obj.find(key);
+	return (v && v->is_number()) ? v->as_double(def) : def;
+}
+
+int run_capturing_stdout(const std::function<int()> &fn, std::string &captured)
+{
+	captured.clear();
+	std::fflush(stdout);
+	const int saved = ::dup(STDOUT_FILENO);
+	int pipefd[2] = {-1, -1};
+	if (saved < 0 || ::pipe(pipefd) != 0) {
+		if (saved >= 0)
+			::close(saved);
+		return -1;
+	}
+	::dup2(pipefd[1], STDOUT_FILENO);
+	::close(pipefd[1]);
+
+	const int rc = fn();
+	std::fflush(stdout);
+	::dup2(saved, STDOUT_FILENO);
+	::close(saved);
+
+	char buf[1024];
+	for (;;) {
+		const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+		if (n <= 0)
+			break;
+		captured.append(buf, static_cast<size_t>(n));
+	}
+	::close(pipefd[0]);
+	return rc;
 }
 
 void test_e2e_dispatch_and_cross_container()
@@ -363,9 +434,35 @@ void test_e2e_dispatch_and_cross_container()
 
 	/* End-to-end Safetensors -> mxfp4 (ambiguous format name auto-routes to Safetensors) */
 	const fs::path st_mxfp4 = tmp.path / "st_mxfp4";
-	CHECK(cmd_quantize(dummy_paths,
-	                   {st_in.string(), "-f", "mxfp4", "-o", st_mxfp4.string(), "--json"}) == 0,
-	      "cmd_quantize safetensors -> mxfp4 --json succeeds");
+	{
+		std::string st_json_raw;
+		CHECK(run_capturing_stdout(
+			      [&]() {
+				      return cmd_quantize(dummy_paths,
+			                                  {st_in.string(), "-f", "mxfp4", "-o",
+			                                   st_mxfp4.string(), "--json"});
+			      },
+			      st_json_raw) == 0,
+		      "cmd_quantize safetensors -> mxfp4 --json succeeds");
+		JsonValue j;
+		std::string jerr;
+		CHECK(json_parse(st_json_raw, j, &jerr) == 0 && j.is_object(),
+		      "safetensors --json output parses as JSON object");
+		CHECK(json_str(j, "schema") == "cinder.quantize/v1",
+		      "safetensors --json schema == cinder.quantize/v1");
+		CHECK(json_str(j, "container") == "safetensors",
+		      "safetensors --json container == safetensors");
+		CHECK(json_str(j, "format") == "mxfp4", "safetensors --json format == mxfp4");
+		CHECK(json_bool_val(j, "requantized", true) == false,
+		      "safetensors --json requantized == false");
+		CHECK(json_i64(j, "total_tensors") == 12 && json_i64(j, "quantized_tensors") == 7 &&
+		              json_i64(j, "passthrough_tensors") == 5 &&
+		              json_i64(j, "skipped_unaligned_tensors") == 0,
+		      "safetensors --json tensor counts match");
+		CHECK(json_i64(j, "shards_written") == 1 && json_i64(j, "input_weight_bytes") > 0 &&
+		              json_i64(j, "output_bytes") > 0 && json_num(j, "elapsed_ms") >= 0.0,
+		      "safetensors --json shards, bytes, and elapsed_ms valid");
+	}
 	{
 		std::unique_ptr<ModelStore> store;
 		std::string err;
@@ -389,9 +486,34 @@ void test_e2e_dispatch_and_cross_container()
 
 	/* End-to-end GGUF -> mxfp4 (ambiguous format name auto-routes to GGUF) */
 	const fs::path gg_mxfp4 = tmp.path / "out_mxfp4.gguf";
-	CHECK(cmd_quantize(dummy_paths,
-	                   {gg_in.string(), "-f", "mxfp4", "-o", gg_mxfp4.string(), "--json"}) == 0,
-	      "cmd_quantize gguf -> mxfp4 --json succeeds");
+	{
+		std::string gg_json_raw;
+		CHECK(run_capturing_stdout(
+			      [&]() {
+				      return cmd_quantize(dummy_paths,
+			                                  {gg_in.string(), "-f", "mxfp4", "-o",
+			                                   gg_mxfp4.string(), "--json"});
+			      },
+			      gg_json_raw) == 0,
+		      "cmd_quantize gguf -> mxfp4 --json succeeds");
+		JsonValue j;
+		std::string jerr;
+		CHECK(json_parse(gg_json_raw, j, &jerr) == 0 && j.is_object(),
+		      "gguf --json output parses as JSON object");
+		CHECK(json_str(j, "schema") == "cinder.quantize/v1",
+		      "gguf --json schema == cinder.quantize/v1");
+		CHECK(json_str(j, "container") == "gguf", "gguf --json container == gguf");
+		CHECK(json_str(j, "format") == "mxfp4", "gguf --json format == mxfp4");
+		CHECK(json_bool_val(j, "requantized", true) == false,
+		      "gguf --json requantized == false");
+		CHECK(json_i64(j, "total_tensors") == 12 && json_i64(j, "quantized_tensors") == 7 &&
+		              json_i64(j, "passthrough_tensors") == 5 &&
+		              json_i64(j, "skipped_unaligned_tensors") == 0,
+		      "gguf --json tensor counts match");
+		CHECK(json_i64(j, "shards_written") == 1 && json_i64(j, "input_weight_bytes") > 0 &&
+		              json_i64(j, "output_bytes") > 0 && json_num(j, "elapsed_ms") >= 0.0,
+		      "gguf --json shards, bytes, and elapsed_ms valid");
+	}
 	{
 		GgufFile gf;
 		std::string err;
@@ -399,6 +521,51 @@ void test_e2e_dispatch_and_cross_container()
 		uint32_t ftype = 0u;
 		CHECK(gf.get_u32("general.file_type", ftype) && ftype == 38u,
 		      "gguf mxfp4 sets general.file_type = 38");
+	}
+
+	/* Directory with only config.json (no .safetensors files) must not misclassify */
+	const fs::path cfg_only = tmp.path / "config_only_dir";
+	{
+		std::error_code ec;
+		fs::create_directories(cfg_only, ec);
+		std::ofstream ofs(cfg_only / "config.json");
+		ofs << "{\"model_type\":\"llama\"}\n";
+	}
+	CHECK(detect_quantize_container(cfg_only.string()) == QuantizeContainer::Unknown,
+	      "config.json-only directory is not misclassified as safetensors");
+	CHECK(cmd_quantize(dummy_paths, {cfg_only.string(), "--format", "q4_k_m", "-o",
+	                                 (tmp.path / "bad_cfg.gguf").string()}) == 1,
+	      "config.json-only directory returns exit 1 (not cross-container exit 2)");
+
+	/* Non-existent input path returns exit 1; --help returns exit 0 */
+	CHECK(cmd_quantize(dummy_paths, {(tmp.path / "does_not_exist").string(), "-f", "mlx4", "-o",
+	                                 (tmp.path / "bad_missing").string()}) == 1,
+	      "missing input path returns exit 1");
+	{
+		std::string help_out;
+		CHECK(run_capturing_stdout([&]() { return cmd_quantize(dummy_paths, {"--help"}); },
+		                           help_out) == 0 &&
+		              help_out.find("Usage: cinder quantize") != std::string::npos,
+		      "cmd_quantize --help returns 0 and prints usage");
+	}
+
+	/* Cached model resolution via --dir */
+	const fs::path cache_dir = tmp.path / "models_cache";
+	const fs::path cached_entry = cache_dir / "acme--mini-llama";
+	CHECK(write_mini_safetensors_model(cached_entry), "create cached mini safetensors model");
+	{
+		std::ofstream mofs(cached_entry / "cinder-model.json");
+		mofs << R"({"id":"acme/mini-llama","format":"mlx","entry":".","revision":"main","total_bytes":100000,"pulled_at":"2026-12-15T00:00:00Z"})";
+	}
+	const fs::path cached_out = tmp.path / "cached_mlx4";
+	CHECK(cmd_quantize(dummy_paths, {"acme/mini-llama", "--dir", cache_dir.string(), "-f",
+	                                 "mlx4", "-o", cached_out.string()}) == 0,
+	      "cmd_quantize resolves cached model via --dir");
+	{
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(cached_out.string(), store, &err) == 0 && store != nullptr,
+		      "reload quantized cached model via open_model_store");
 	}
 }
 

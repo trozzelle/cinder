@@ -211,7 +211,7 @@ bool parse_gguf_override_type(std::string_view raw, GgmlType &out)
 
 bool parse_u32_strict(const std::string &s, uint32_t &out)
 {
-	if (s.empty() || s[0] == '-' || s[0] == '+')
+	if (s.empty() || !std::isdigit(static_cast<unsigned char>(s[0])))
 		return false;
 	char *end = nullptr;
 	errno = 0;
@@ -219,6 +219,26 @@ bool parse_u32_strict(const std::string &s, uint32_t &out)
 	if (errno != 0 || !end || *end != '\0' || v > 0xFFFFFFFFull)
 		return false;
 	out = static_cast<uint32_t>(v);
+	return true;
+}
+
+bool parse_positive_decimal_strict(const std::string &s, double &out)
+{
+	if (s.empty())
+		return false;
+	const unsigned char first = static_cast<unsigned char>(s[0]);
+	if (!std::isdigit(first) && first != '.')
+		return false;
+	for (char c : s) {
+		if (c == 'x' || c == 'X')
+			return false;
+	}
+	char *end = nullptr;
+	errno = 0;
+	const double v = std::strtod(s.c_str(), &end);
+	if (errno != 0 || !end || *end != '\0' || !std::isfinite(v))
+		return false;
+	out = v;
 	return true;
 }
 
@@ -400,7 +420,7 @@ QuantizeContainer detect_quantize_container(const std::string &path)
 
 	if (S_ISDIR(st.st_mode)) {
 		std::error_code ec;
-		if (fs::is_regular_file(fs::path(path) / "config.json", ec))
+		if (fs::is_regular_file(fs::path(path) / "model.safetensors.index.json", ec))
 			return QuantizeContainer::Safetensors;
 		for (const auto &entry : fs::directory_iterator(path, ec)) {
 			if (ec)
@@ -547,11 +567,8 @@ int parse_quantize_args(const std::vector<std::string> &args, QuantizeCliOptions
 			std::string v;
 			if (!take_value(i, key, v))
 				return -EINVAL;
-			char *end = nullptr;
-			errno = 0;
-			const double gb = std::strtod(v.c_str(), &end);
-			if (errno != 0 || !end || *end != '\0' || !std::isfinite(gb) ||
-			    gb < 0.0001 || gb > 1024.0) {
+			double gb = 0.0;
+			if (!parse_positive_decimal_strict(v, gb) || gb < 0.0001 || gb > 1024.0) {
 				err = "invalid --max-shard-gb '" + v +
 				      "' (expected [0.0001, 1024])";
 				return -EINVAL;
@@ -572,6 +589,10 @@ int parse_quantize_args(const std::vector<std::string> &args, QuantizeCliOptions
 			std::string v;
 			if (!take_value(i, key, v))
 				return -EINVAL;
+			if (v.empty()) {
+				err = "--dir path must not be empty";
+				return -EINVAL;
+			}
 			out.models_dir = std::move(v);
 		} else if (a == "--quantize-embed") {
 			out.quantize_embed = true;
@@ -661,6 +682,13 @@ int cmd_quantize(const InstallPaths &paths, const std::vector<std::string> &args
 	std::string resolved_input = resolve_model_arg(opts.model_arg, models_dir);
 	if (resolved_input.empty())
 		resolved_input = opts.model_arg;
+
+	struct stat in_st{};
+	if (::stat(resolved_input.c_str(), &in_st) != 0) {
+		std::fprintf(stderr, "cinder quantize: input model not found: '%s'\n",
+		             resolved_input.c_str());
+		return 1;
+	}
 
 	const QuantizeContainer container = detect_quantize_container(resolved_input);
 	if (container == QuantizeContainer::Unknown) {
