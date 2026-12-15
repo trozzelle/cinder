@@ -1428,6 +1428,481 @@ void test_global_scale_parity(const ParityEnv &env)
 		    env.have_mpp ? "/MPP" : "");
 }
 
+/* ----------------------- Sparse-block GEMV (matmul_blocks) ----------------------- */
+
+void test_matmul_blocks_parity(const ParityEnv &env)
+{
+	/* 1. Registry capability & -ENOTSUP / -EINVAL guards */
+	CHECK(env.reg->supports_matmul_blocks(WeightFormat::GgmlBlock),
+	      "GgmlBlock supports_matmul_blocks");
+	CHECK(env.reg->supports_matmul_blocks(WeightFormat::MlxAffine),
+	      "MlxAffine supports_matmul_blocks");
+	CHECK(env.reg->supports_matmul_blocks(WeightFormat::Fp8Block2D),
+	      "Fp8Block2D supports_matmul_blocks");
+	CHECK(env.reg->supports_matmul_blocks(WeightFormat::Fp4),
+	      "Fp4 supports_matmul_blocks");
+	CHECK(!env.reg->supports_matmul_blocks(WeightFormat::Exl3),
+	      "Exl3 does not support matmul_blocks");
+	CHECK(!env.reg->supports_matmul_blocks(WeightFormat::Fitq),
+	      "Fitq does not support matmul_blocks");
+	CHECK(!env.reg->supports_matmul_blocks(WeightFormat::AwqGptq),
+	      "AwqGptq does not support matmul_blocks");
+	CHECK(!env.reg->supports_matmul_blocks(WeightFormat::Unknown),
+	      "Unknown does not support matmul_blocks");
+
+	id<MTLBuffer> dummy = new_buf(env.dev, nullptr, 64u);
+	for (const WeightFormat unsup :
+	     {WeightFormat::Exl3, WeightFormat::Fitq, WeightFormat::AwqGptq, WeightFormat::Unknown}) {
+		MetalWeight uw{};
+		uw.format = unsup;
+		uw.K      = 256u;
+		uw.R      = 128u;
+		const int rc = env.reg->encode_matmul_blocks(
+			nil, dummy, 1u, uw, dummy, dummy, 128u, 1u, dummy, dummy, dummy, 1u, true);
+		CHECK(rc == -ENOTSUP, "encode_matmul_blocks returns -ENOTSUP for unsupported format");
+	}
+
+	const uint32_t K        = 256u;
+	const uint32_t R        = 300u; /* non-multiple of 128: block 2 has 44 valid rows */
+	const uint32_t n_blocks = (R + 127u) / 128u;
+	const uint32_t n_tokens = 3u;
+	const uint32_t max_hot  = 3u;
+
+	std::mt19937 rng(0xB10CBu);
+	const std::vector<float> x = random_floats(rng, static_cast<size_t>(n_tokens) * K, 1.0f);
+	id<MTLBuffer> x_buf = new_buf(env.dev, x.data(), x.size() * sizeof(float));
+
+	const std::vector<uint8_t> block_flags = {
+		1u, 0u, 1u, /* token 0: blocks 0 and 2 */
+		0u, 1u, 0u, /* token 1: block 1 */
+		0u, 0u, 0u, /* token 2: none */
+	};
+	const std::vector<uint32_t> block_ids = {
+		2u, 0u, 0u, /* token 0: partial block 2 + block 0 */
+		1u, 0u, 0u, /* token 1: block 1 */
+		0u, 0u, 0u, /* token 2: unused */
+	};
+	const std::vector<uint32_t> block_counts = {2u, 1u, 0u};
+
+	id<MTLBuffer> flags_buf = new_buf(env.dev, block_flags.data(), block_flags.size());
+	id<MTLBuffer> ids_buf   = new_buf(env.dev, block_ids.data(), block_ids.size() * sizeof(uint32_t));
+	id<MTLBuffer> cnt_buf   = new_buf(env.dev, block_counts.data(), block_counts.size() * sizeof(uint32_t));
+
+	const uint32_t y_stride_ids   = max_hot * 128u;
+	const uint32_t y_stride_flags = R;
+	id<MTLBuffer> y_ids_buf   = new_buf(env.dev, nullptr,
+					    (static_cast<size_t>(n_tokens) * y_stride_ids + kSentinelTail) * sizeof(float));
+	id<MTLBuffer> y_flags_buf = new_buf(env.dev, nullptr,
+					    (static_cast<size_t>(n_tokens) * y_stride_flags + kSentinelTail) * sizeof(float));
+
+	auto verify_weight = [&](const char *label, const MetalWeight &w, const std::vector<float> &dq) {
+		CHECK(env.reg->supports_weight(w), label);
+
+		/* Invalid argument checks (use_ids=true missing ids/counts/max_hot, use_ids=false missing flags/n_blocks) */
+		{
+			int rc_bad = 0;
+			gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+				return env.reg->encode_matmul_blocks(
+					enc, x_buf, n_tokens, w, dummy, y_ids_buf, y_stride_ids,
+					n_blocks, nil, nil, cnt_buf, max_hot, true);
+			}, &rc_bad);
+			CHECK(rc_bad == -EINVAL, "use_ids=true rejects nil block_ids");
+
+			rc_bad = 0;
+			gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+				return env.reg->encode_matmul_blocks(
+					enc, x_buf, n_tokens, w, dummy, y_ids_buf, y_stride_ids,
+					n_blocks, nil, ids_buf, cnt_buf, 0u, true);
+			}, &rc_bad);
+			CHECK(rc_bad == -EINVAL, "use_ids=true rejects max_hot_blocks == 0");
+
+			rc_bad = 0;
+			gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+				return env.reg->encode_matmul_blocks(
+					enc, x_buf, n_tokens, w, dummy, y_flags_buf, y_stride_flags,
+					n_blocks, nil, nil, nil, 0u, false);
+			}, &rc_bad);
+			CHECK(rc_bad == -EINVAL, "use_ids=false rejects nil block_flags");
+
+			rc_bad = 0;
+			gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+				return env.reg->encode_matmul_blocks(
+					enc, x_buf, n_tokens, w, dummy, y_flags_buf, y_stride_flags,
+					0u, flags_buf, nil, nil, 0u, false);
+			}, &rc_bad);
+			CHECK(rc_bad == -EINVAL, "use_ids=false rejects n_blocks == 0");
+		}
+
+		/* Mode A: use_ids = true */
+		fill_sentinel(y_ids_buf);
+		int rc_ids = -1;
+		const bool ok_ids = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+			return env.reg->encode_matmul_blocks(
+				enc, x_buf, n_tokens, w, dummy, y_ids_buf, y_stride_ids,
+				n_blocks, nil, ids_buf, cnt_buf, max_hot, true);
+		}, &rc_ids);
+		CHECK(ok_ids && rc_ids == 0, label);
+
+		const float *got_ids = static_cast<const float *>([y_ids_buf contents]);
+		std::vector<float> active_got, active_ref;
+		bool oob_neg_inf_ok = true;
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			for (uint32_t slot = 0u; slot < max_hot; slot++) {
+				for (uint32_t row_in_blk = 0u; row_in_blk < 128u; row_in_blk++) {
+					const size_t idx = static_cast<size_t>(t) * y_stride_ids +
+							   static_cast<size_t>(slot) * 128u + row_in_blk;
+					const uint32_t blk = block_ids[static_cast<size_t>(t) * max_hot + slot];
+					const uint32_t r   = blk * 128u + row_in_blk;
+					if (slot >= block_counts[t] || r >= R) {
+						if (!(std::isinf(got_ids[idx]) && got_ids[idx] < 0.0f))
+							oob_neg_inf_ok = false;
+					} else {
+						active_got.push_back(got_ids[idx]);
+						active_ref.push_back(static_cast<float>(dot_ref(
+							dq.data() + static_cast<size_t>(r) * K,
+							x.data() + static_cast<size_t>(t) * K, K)));
+					}
+				}
+			}
+		}
+		CHECK(oob_neg_inf_ok, "use_ids=true writes -INFINITY for inactive slots and r >= R");
+		bool ids_tail_ok = true;
+		for (size_t i = static_cast<size_t>(n_tokens) * y_stride_ids;
+		     i < static_cast<size_t>(n_tokens) * y_stride_ids + kSentinelTail; i++) {
+			if (!is_sentinel(got_ids[i]))
+				ids_tail_ok = false;
+		}
+		CHECK(ids_tail_ok, "use_ids=true leaves tail sentinel untouched");
+		const Err e_ids = compare(active_got.data(), active_ref.data(), active_got.size());
+		if (!within(e_ids, false))
+			std::fprintf(stderr, "  matmul_blocks (%s, use_ids=true): max_abs=%.3e rel_l2=%.3e\n",
+				     label, e_ids.max_abs, e_ids.rel_l2);
+		CHECK(within(e_ids, false), "use_ids=true active rows match CPU oracle");
+
+		/* Mode B: use_ids = false */
+		fill_sentinel(y_flags_buf);
+		int rc_flg = -1;
+		const bool ok_flg = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+			return env.reg->encode_matmul_blocks(
+				enc, x_buf, n_tokens, w, dummy, y_flags_buf, y_stride_flags,
+				n_blocks, flags_buf, nil, nil, 0u, false);
+		}, &rc_flg);
+		CHECK(ok_flg && rc_flg == 0, label);
+
+		const float *got_flg = static_cast<const float *>([y_flags_buf contents]);
+		active_got.clear();
+		active_ref.clear();
+		bool skip_untouched = true;
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			for (uint32_t r = 0u; r < R; r++) {
+				const uint32_t blk = r / 128u;
+				const size_t idx   = static_cast<size_t>(t) * y_stride_flags + r;
+				if (block_flags[static_cast<size_t>(t) * n_blocks + blk] == 0u) {
+					if (!is_sentinel(got_flg[idx]))
+						skip_untouched = false;
+				} else {
+					if (!std::isfinite(got_flg[idx]) || is_sentinel(got_flg[idx]))
+						skip_untouched = false;
+					active_got.push_back(got_flg[idx]);
+					active_ref.push_back(static_cast<float>(dot_ref(
+						dq.data() + static_cast<size_t>(r) * K,
+						x.data() + static_cast<size_t>(t) * K, K)));
+				}
+			}
+		}
+		CHECK(skip_untouched, "use_ids=false skips inactive blocks without touching output");
+		bool flg_tail_ok = true;
+		for (size_t i = static_cast<size_t>(n_tokens) * y_stride_flags;
+		     i < static_cast<size_t>(n_tokens) * y_stride_flags + kSentinelTail; i++) {
+			if (!is_sentinel(got_flg[i]))
+				flg_tail_ok = false;
+		}
+		CHECK(flg_tail_ok, "use_ids=false leaves tail sentinel untouched");
+		const Err e_flg = compare(active_got.data(), active_ref.data(), active_got.size());
+		if (!within(e_flg, false))
+			std::fprintf(stderr, "  matmul_blocks (%s, use_ids=false): max_abs=%.3e rel_l2=%.3e\n",
+				     label, e_flg.max_abs, e_flg.rel_l2);
+		CHECK(within(e_flg, false), "use_ids=false active rows match CPU oracle");
+	};
+
+	/* 2. GGML: F16, Q8_0, Q4_K */
+	{
+		const std::vector<float> f16_src = random_floats(rng, static_cast<size_t>(R) * K, 0.1f);
+		std::vector<uint8_t> f16_bytes(static_cast<size_t>(R) * K * sizeof(uint16_t));
+		for (size_t i = 0u; i < f16_src.size(); i++)
+			write_u16_le(f16_bytes.data() + i * 2u, f32_to_f16(f16_src[i]));
+		WeightBundle wb{};
+		wb.format              = WeightFormat::GgmlBlock;
+		wb.ggml_type           = GgmlType::F16;
+		wb.n_planes            = 1u;
+		wb.planes[0].data      = f16_bytes.data();
+		wb.planes[0].nbytes    = f16_bytes.size();
+		wb.planes[0].row_bytes = static_cast<uint32_t>(K * sizeof(uint16_t));
+		wb.planes[0].dtype     = PlaneDtype::RawBlock;
+		wb.planes[0].layout    = PlaneLayout::RowMajor;
+		std::vector<float> dq(static_cast<size_t>(R) * K);
+		for (uint32_t r = 0u; r < R; r++)
+			dequant_weight_row(wb, r, K, dq.data() + static_cast<size_t>(r) * K);
+		MetalWeight w{};
+		w.format           = WeightFormat::GgmlBlock;
+		w.type             = GgmlType::F16;
+		w.n_planes         = 1u;
+		w.K                = K;
+		w.R                = R;
+		w.row_bytes[0]     = wb.planes[0].row_bytes;
+		w.plane_dtypes[0]  = PlaneDtype::RawBlock;
+		w.plane_layouts[0] = PlaneLayout::RowMajor;
+		w.plane_bytes[0]   = f16_bytes.size();
+		w.bufs[0]          = new_buf(env.dev, f16_bytes.data(), f16_bytes.size());
+		verify_weight("GGML F16", w, dq);
+		w.release();
+
+		const QuantSpec q_specs[] = {
+			{GgmlType::Q8_0, "GGML Q8_0", {0u, kNoScale}},
+			{GgmlType::Q4_K, "GGML Q4_K", {0u, 2u}},
+		};
+		for (const QuantSpec &sp : q_specs) {
+			HostQuant h;
+			h.init(sp, K, R, 1u, rng);
+			MetalWeight qw = h.to_weight(env.dev);
+			verify_weight(sp.name, qw, h.dq);
+			qw.release();
+		}
+	}
+
+	/* 3. MLX Affine: 4-bit & 8-bit g64 */
+	{
+		const struct {
+			uint32_t   bits;
+			PlaneDtype sdt;
+			PlaneDtype bdt;
+			const char *label;
+		} mlx_cases[] = {
+			{4u, PlaneDtype::F16,  PlaneDtype::F16, "MLX 4-bit g64"},
+			{8u, PlaneDtype::BF16, PlaneDtype::F32, "MLX 8-bit g64"},
+		};
+		auto write_mlx = [](uint8_t *dst, size_t idx, PlaneDtype dt, float v) {
+			if (dt == PlaneDtype::F32)
+				std::memcpy(dst + idx * 4u, &v, 4u);
+			else if (dt == PlaneDtype::F16)
+				write_u16_le(dst + idx * 2u, f32_to_f16(v));
+			else
+				write_u16_le(dst + idx * 2u, f32_to_bf16(v));
+		};
+		for (const auto &mc : mlx_cases) {
+			const uint32_t gs = 64u;
+			uint64_t w_cols = 0u;
+			(void)mlx_affine_row_words(K, mc.bits, w_cols);
+			const size_t w_rb  = static_cast<size_t>(w_cols) * sizeof(uint32_t);
+			const uint32_t ng  = K / gs;
+			const size_t s_rb  = static_cast<size_t>(ng) * plane_dtype_bytes(mc.sdt);
+			const size_t b_rb  = static_cast<size_t>(ng) * plane_dtype_bytes(mc.bdt);
+			std::vector<uint32_t> w_words(static_cast<size_t>(R) * static_cast<size_t>(w_cols));
+			for (uint32_t &wv : w_words)
+				wv = static_cast<uint32_t>(rng());
+			std::vector<uint8_t> s_bytes(static_cast<size_t>(R) * s_rb);
+			std::vector<uint8_t> b_bytes(static_cast<size_t>(R) * b_rb);
+			const uint32_t qmax = (1u << mc.bits) - 1u;
+			const double qstd   = std::sqrt(
+				(static_cast<double>(qmax + 1u) * (qmax + 1u) - 1.0) / 12.0);
+			const float base_sc = static_cast<float>(kTargetRms / qstd);
+			std::uniform_real_distribution<float> mag(0.5f, 1.5f);
+			for (size_t g = 0u; g < static_cast<size_t>(R) * ng; g++) {
+				const float sc = base_sc * mag(rng);
+				const float bi = -sc * 0.5f * static_cast<float>(qmax);
+				write_mlx(s_bytes.data(), g, mc.sdt, sc);
+				write_mlx(b_bytes.data(), g, mc.bdt, bi);
+			}
+			WeightBundle wb{};
+			wb.format     = WeightFormat::MlxAffine;
+			wb.ggml_type  = GgmlType::Unknown;
+			wb.n_planes   = 3u;
+			wb.bits       = mc.bits;
+			wb.group_size = gs;
+			wb.planes[0]  = WeightPlane{reinterpret_cast<const uint8_t *>(w_words.data()),
+						    static_cast<size_t>(R) * w_rb,
+						    static_cast<uint32_t>(w_rb), 0u,
+						    PlaneDtype::U32, PlaneLayout::RowMajor};
+			wb.planes[1]  = WeightPlane{s_bytes.data(), static_cast<size_t>(R) * s_rb,
+						    static_cast<uint32_t>(s_rb), 0u,
+						    mc.sdt, PlaneLayout::RowMajor};
+			wb.planes[2]  = WeightPlane{b_bytes.data(), static_cast<size_t>(R) * b_rb,
+						    static_cast<uint32_t>(b_rb), 0u,
+						    mc.bdt, PlaneLayout::RowMajor};
+			std::vector<float> dq(static_cast<size_t>(R) * K);
+			for (uint32_t r = 0u; r < R; r++)
+				dequant_weight_row(wb, r, K, dq.data() + static_cast<size_t>(r) * K);
+
+			MetalWeight mw{};
+			mw.format           = WeightFormat::MlxAffine;
+			mw.type             = GgmlType::Unknown;
+			mw.n_planes         = 3u;
+			mw.bits             = mc.bits;
+			mw.group_size       = gs;
+			mw.K                = K;
+			mw.R                = R;
+			mw.row_bytes[0]     = static_cast<uint32_t>(w_rb);
+			mw.row_bytes[1]     = static_cast<uint32_t>(s_rb);
+			mw.row_bytes[2]     = static_cast<uint32_t>(b_rb);
+			mw.plane_dtypes[0]  = PlaneDtype::U32;
+			mw.plane_dtypes[1]  = mc.sdt;
+			mw.plane_dtypes[2]  = mc.bdt;
+			mw.plane_layouts[0] = PlaneLayout::RowMajor;
+			mw.plane_layouts[1] = PlaneLayout::RowMajor;
+			mw.plane_layouts[2] = PlaneLayout::RowMajor;
+			mw.plane_bytes[0]   = static_cast<size_t>(R) * w_rb;
+			mw.plane_bytes[1]   = static_cast<size_t>(R) * s_rb;
+			mw.plane_bytes[2]   = static_cast<size_t>(R) * b_rb;
+			mw.bufs[0]          = new_buf(env.dev, w_words.data(), mw.plane_bytes[0]);
+			mw.bufs[1]          = new_buf(env.dev, s_bytes.data(), mw.plane_bytes[1]);
+			mw.bufs[2]          = new_buf(env.dev, b_bytes.data(), mw.plane_bytes[2]);
+			verify_weight(mc.label, mw, dq);
+			mw.release();
+		}
+	}
+
+	/* 4. FP8 Block2D (Tiled2D) */
+	{
+		const uint16_t tile_r = 128u, tile_k = 128u;
+		const uint32_t sr     = (R + tile_r - 1u) / tile_r;
+		const uint32_t sk     = (K + tile_k - 1u) / tile_k;
+		std::vector<uint8_t> w_fp8(static_cast<size_t>(R) * K);
+		std::uniform_int_distribution<uint32_t> fp8_dist(0u, 126u);
+		for (uint8_t &b : w_fp8) {
+			const uint8_t mag = static_cast<uint8_t>(fp8_dist(rng));
+			b = ((rng() & 1u) != 0u) ? static_cast<uint8_t>(mag | 0x80u) : mag;
+		}
+		std::vector<float> s_f32(static_cast<size_t>(sr) * sk);
+		std::uniform_real_distribution<float> s_dist(0.01f, 0.05f);
+		for (float &s : s_f32)
+			s = s_dist(rng);
+
+		WeightBundle wb{};
+		wb.format     = WeightFormat::Fp8Block2D;
+		wb.ggml_type  = GgmlType::Unknown;
+		wb.n_planes   = 2u;
+		wb.bits       = 8u;
+		wb.planes[0]  = WeightPlane{w_fp8.data(), w_fp8.size(), K, 0u,
+					    PlaneDtype::F8E4M3, PlaneLayout::RowMajor};
+		wb.planes[1]  = WeightPlane{reinterpret_cast<const uint8_t *>(s_f32.data()),
+					    s_f32.size() * sizeof(float),
+					    sk * static_cast<uint32_t>(sizeof(float)), 0u,
+					    PlaneDtype::F32, PlaneLayout::Tiled2D, tile_r, tile_k, 0u};
+		std::vector<float> dq(static_cast<size_t>(R) * K);
+		for (uint32_t r = 0u; r < R; r++)
+			dequant_weight_row(wb, r, K, dq.data() + static_cast<size_t>(r) * K);
+
+		MetalWeight fw{};
+		fw.format           = WeightFormat::Fp8Block2D;
+		fw.type             = GgmlType::Unknown;
+		fw.n_planes         = 2u;
+		fw.bits             = 8u;
+		fw.K                = K;
+		fw.R                = R;
+		fw.row_bytes[0]     = K;
+		fw.row_bytes[1]     = sk * static_cast<uint32_t>(sizeof(float));
+		fw.plane_dtypes[0]  = PlaneDtype::F8E4M3;
+		fw.plane_dtypes[1]  = PlaneDtype::F32;
+		fw.plane_layouts[0] = PlaneLayout::RowMajor;
+		fw.plane_layouts[1] = PlaneLayout::Tiled2D;
+		fw.tile_r[1]        = tile_r;
+		fw.tile_k[1]        = tile_k;
+		fw.plane_bytes[0]   = w_fp8.size();
+		fw.plane_bytes[1]   = s_f32.size() * sizeof(float);
+		fw.bufs[0]          = new_buf(env.dev, w_fp8.data(), fw.plane_bytes[0]);
+		fw.bufs[1]          = new_buf(env.dev, s_f32.data(), fw.plane_bytes[1]);
+		verify_weight("FP8 Tiled2D", fw, dq);
+		fw.release();
+	}
+
+	/* 5. FP4: NVFP4 (block-16 + global scale) & MXFP4 (block-32) */
+	{
+		struct Fp4Case {
+			bool        is_mx;
+			const char *label;
+		};
+		const Fp4Case cases[] = {
+			{false, "FP4 NVFP4"},
+			{true,  "FP4 MXFP4"},
+		};
+		for (const auto &fc : cases) {
+			const uint32_t gs   = fc.is_mx ? kFp4Mxfp4GroupSize : kFp4Nvfp4GroupSize;
+			const uint32_t w_rb = K / 2u;
+			const uint32_t s_rb = K / gs;
+			std::vector<uint8_t> w_nib(static_cast<size_t>(R) * w_rb);
+			for (uint8_t &b : w_nib)
+				b = static_cast<uint8_t>(rng() & 0xFFu);
+			std::vector<uint8_t> s_blk(static_cast<size_t>(R) * s_rb);
+			std::uniform_int_distribution<uint32_t> nv_dist(0x08u, 0x3Fu);
+			std::uniform_int_distribution<uint32_t> mx_dist(120u, 125u);
+			for (uint8_t &s : s_blk)
+				s = static_cast<uint8_t>(fc.is_mx ? mx_dist(rng) : nv_dist(rng));
+			const float gscale = 0.25f;
+
+			WeightBundle wb{};
+			wb.format       = WeightFormat::Fp4;
+			wb.ggml_type    = GgmlType::Unknown;
+			wb.n_planes     = fc.is_mx ? 2u : 3u;
+			wb.bits         = 4u;
+			wb.group_size   = gs;
+			wb.format_flags = fc.is_mx ? kFp4FlagMxfp4 : kFp4FlagHasGlobalScale;
+			wb.planes[0]    = WeightPlane{w_nib.data(), w_nib.size(), w_rb, 0u,
+						      PlaneDtype::U8, PlaneLayout::RowMajor};
+			wb.planes[1]    = WeightPlane{s_blk.data(), s_blk.size(), s_rb, 0u,
+						      fc.is_mx ? PlaneDtype::U8 : PlaneDtype::F8E4M3,
+						      PlaneLayout::Tiled2D, 1u,
+						      static_cast<uint16_t>(gs), 0u};
+			if (!fc.is_mx) {
+				wb.planes[2] = WeightPlane{reinterpret_cast<const uint8_t *>(&gscale),
+							   sizeof(gscale), 0u, 0u,
+							   PlaneDtype::F32, PlaneLayout::InputVec};
+			}
+			std::vector<float> dq(static_cast<size_t>(R) * K);
+			for (uint32_t r = 0u; r < R; r++)
+				dequant_weight_row(wb, r, K, dq.data() + static_cast<size_t>(r) * K);
+
+			MetalWeight fw{};
+			fw.format           = WeightFormat::Fp4;
+			fw.type             = GgmlType::Unknown;
+			fw.n_planes         = wb.n_planes;
+			fw.bits             = 4u;
+			fw.group_size       = gs;
+			fw.format_flags     = wb.format_flags;
+			fw.K                = K;
+			fw.R                = R;
+			fw.row_bytes[0]     = w_rb;
+			fw.row_bytes[1]     = s_rb;
+			fw.plane_dtypes[0]  = PlaneDtype::U8;
+			fw.plane_dtypes[1]  = wb.planes[1].dtype;
+			fw.plane_layouts[0] = PlaneLayout::RowMajor;
+			fw.plane_layouts[1] = PlaneLayout::Tiled2D;
+			fw.tile_r[1]        = 1u;
+			fw.tile_k[1]        = static_cast<uint16_t>(gs);
+			fw.plane_bytes[0]   = w_nib.size();
+			fw.plane_bytes[1]   = s_blk.size();
+			fw.bufs[0]          = new_buf(env.dev, w_nib.data(), fw.plane_bytes[0]);
+			fw.bufs[1]          = new_buf(env.dev, s_blk.data(), fw.plane_bytes[1]);
+			if (!fc.is_mx) {
+				fw.plane_dtypes[2]  = PlaneDtype::F32;
+				fw.plane_layouts[2] = PlaneLayout::InputVec;
+				fw.plane_bytes[2]   = sizeof(gscale);
+				fw.bufs[2]          = new_buf(env.dev, &gscale, sizeof(gscale));
+			}
+			verify_weight(fc.label, fw, dq);
+			fw.release();
+		}
+	}
+
+	[x_buf release];
+	[flags_buf release];
+	[ids_buf release];
+	[cnt_buf release];
+	[y_ids_buf release];
+	[y_flags_buf release];
+	[dummy release];
+	std::printf("[PASS] matmul_blocks parity (GGML F16/Q8_0/Q4_K, MLX 4/8-bit g64, FP8 Tiled2D, FP4 NVFP4/MXFP4; use_ids=true/false + -ENOTSUP)\n");
+}
+
 /* ------------------------------- library setup ------------------------------- */
 
 std::string executable_dir()
@@ -2239,6 +2714,7 @@ void run_low_bit_parity(id<MTLDevice> dev)
 					    "diff-bits generic + veto, negative checks)\n");
 			};
 			run_mlx_parity();
+			test_matmul_blocks_parity(env);
 		}
 	}
 	if (queue != nil)

@@ -1082,6 +1082,56 @@ public:
 	virtual uint32_t dflash2_block_size() const { return 0u; }
 
 	/*
+	 * Native EAGLE-3 multi-layer feature-fusion speculative drafter (slot-0-only, solo speculative decoding).
+	 * Shares set_hidden_tap_layers() with DFlash2; loading both simultaneously returns -EBUSY.
+	 *   - load_eagle3_drafter(dir): loads an EAGLE-3 checkpoint next to the target trunk and registers its
+	 *     resolved target tap layers.
+	 *   - commit_eagle3_taps(accepted_tokens, n_accepted): promotes the first n_accepted staged tap rows +
+	 *     their accepted token IDs into EAGLE-3's KV cache and updates the seed hidden state.
+	 *   - run_eagle3_draft_chain(anchor, pos, n_steps, ...): runs n_steps autoregressive EAGLE-3 chain steps
+	 *     without mutating committed KV length (temporary draft KV rows are discarded before returning).
+	 *   - rollback_eagle3_kv(new_kv_len): rewinds EAGLE-3 committed KV length.
+	 *   - reset_eagle3_state(): clears KV context and staged rows; weights stay loaded.
+	 */
+	virtual int load_eagle3_drafter(const std::string &dir, std::string *err = nullptr)
+	{
+		(void)dir;
+		if (err)
+			*err = "this backend has no EAGLE-3 drafter path";
+		return -ENOTSUP;
+	}
+	virtual int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens)
+	{
+		(void)accepted_tokens;
+		(void)n_accepted_tokens;
+		return 0;
+	}
+	virtual int run_eagle3_draft_chain(int32_t anchor_token,
+					   uint32_t pos,
+					   uint32_t n_steps,
+					   std::vector<int32_t> &out_tokens,
+					   std::vector<float> *out_logits = nullptr,
+					   std::string *err = nullptr)
+	{
+		(void)anchor_token;
+		(void)pos;
+		(void)n_steps;
+		(void)out_logits;
+		out_tokens.clear();
+		if (err)
+			*err = "this backend has no EAGLE-3 drafter path";
+		return -ENOTSUP;
+	}
+	virtual int rollback_eagle3_kv(size_t new_kv_len, std::string *err = nullptr)
+	{
+		(void)new_kv_len;
+		(void)err;
+		return 0;
+	}
+	virtual int reset_eagle3_state() { return 0; }
+	virtual bool has_eagle3_drafter() const { return false; }
+
+	/*
 	 * Runtime LoRA adapter lifecycle (format-agnostic over any quantized or unquantized base
 	 * weights). Adapters are uploaded once via load_lora_adapter(), toggled/scaled per forward
 	 * batch via set_active_loras() (empty = zero-overhead fast path), and freed via

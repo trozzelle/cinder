@@ -662,6 +662,69 @@ kernel void moe_grouped_down_fp8_mma(
 				      tgid, tid, sg);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Sparse-block exact GEMV for HeadScreen exact verification                  */
+/*   Grid: (grid_blocks * 32, n_tokens, 1), TG: (128, 1, 1)                   */
+/* -------------------------------------------------------------------------- */
+
+kernel void matmul_fp8_blocks(device const float          *X            [[buffer(0)]],
+			      device const uchar          *W            [[buffer(1)]],
+			      device const uchar          *scales       [[buffer(2)]],
+			      device float                *Y            [[buffer(3)]],
+			      device const uchar          *block_flags  [[buffer(4)]],
+			      device const uint           *block_ids    [[buffer(5)]],
+			      device const uint           *block_counts [[buffer(6)]],
+			      constant MatmulBlocksParams &p            [[buffer(7)]],
+			      uint2 tgid [[threadgroup_position_in_grid]],
+			      uint  sg   [[simdgroup_index_in_threadgroup]],
+			      uint  lane [[thread_index_in_simdgroup]])
+{
+	const uint slot       = tgid.x >> 5;
+	const uint sub        = tgid.x & 31u;
+	const uint t          = tgid.y;
+	const uint row_in_blk = (sub << 2) + sg;
+	if (t >= p.n_tokens)
+		return;
+
+	uint  blk     = slot;
+	ulong out_idx = 0ul;
+	if (p.use_ids != 0u) {
+		if (slot >= p.max_hot_blocks)
+			return;
+		out_idx = ulong(t) * ulong(p.y_stride_floats) +
+			  ulong(slot) * 128ul + ulong(row_in_blk);
+		if (slot >= block_counts[t]) {
+			if (lane == 0u)
+				Y[out_idx] = -INFINITY;
+			return;
+		}
+		blk = block_ids[ulong(t) * ulong(p.max_hot_blocks) + slot];
+	} else {
+		if (slot >= p.n_blocks)
+			return;
+		if (block_flags[ulong(t) * ulong(p.n_blocks) + slot] == 0u)
+			return;
+		out_idx = ulong(t) * ulong(p.y_stride_floats) +
+			  (ulong(blk) << 7) + ulong(row_in_blk);
+	}
+
+	const uint r = (blk << 7) + row_in_blk;
+	if (r >= p.R) {
+		if (p.use_ids != 0u && lane == 0u)
+			Y[out_idx] = -INFINITY;
+		return;
+	}
+
+	device const float *xt        = X + ulong(t) * ulong(p.K);
+	const ulong         w_row_off = ulong(r) * ulong(p.w_row_bytes);
+	const float         dot       = dot_fp8_simd(xt, W, w_row_off, scales, r, p.K,
+						     p.scale_dtype, p.scale_layout,
+						     p.tile_r, p.tile_k, p.scale_row_elems,
+						     p.tile_row_phase, lane);
+	if (lane == 0u)
+		Y[out_idx] = dot;
+}
+
 #endif /* CINDER_METAL4_COMPANION */
 
 #endif /* CINDER_ENGINE_QUANT_FP8_METAL */
