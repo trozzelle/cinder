@@ -1855,9 +1855,10 @@ public:
 		if (reads_ptr)
 			scope_record_reads(layer, reads_ptr, n_tokens, /*batched=*/false);
 
-		return finish_split_moe_route(layer, lw, block_out, attn_inject, n_tokens, /*batched=*/false,
-					      remote_exp_start, remote_exp_end, info,
-					      in_offset, route_offset, wire_f32, out_remote_active);
+		return finish_split_moe_route(layer, lw, x_norm, block_out, attn_inject, n_tokens,
+		                              /*batched=*/false, remote_exp_start, remote_exp_end,
+		                              info, in_offset, route_offset, wire_f32,
+		                              out_remote_active);
 	}
 
 	int run_layer_split_moe_begin_batched(uint32_t layer,
@@ -1942,9 +1943,10 @@ public:
 		if (reads_ptr)
 			scope_record_reads(layer, reads_ptr, n_items, /*batched=*/true);
 
-		return finish_split_moe_route(layer, lw, block_out, attn_inject, n_items, /*batched=*/true,
-					      remote_exp_start, remote_exp_end, info,
-					      in_offset, route_offset, wire_f32, out_remote_active);
+		return finish_split_moe_route(layer, lw, x_norm, block_out, attn_inject, n_items,
+		                              /*batched=*/true, remote_exp_start, remote_exp_end,
+		                              info, in_offset, route_offset, wire_f32,
+		                              out_remote_active);
 	}
 
 	int run_layer_split_moe_local(uint32_t layer, uint32_t n_tokens) override
@@ -3174,19 +3176,13 @@ private:
 		return 0;
 	}
 
-	int finish_split_moe_route(uint32_t layer,
-				   const CpuLayerWeights &lw,
-				   const std::vector<float> &block_out,
-				   const std::vector<float> &attn_inject,
-				   uint32_t n_tokens,
-				   bool batched,
-				   uint32_t remote_exp_start,
-				   uint32_t remote_exp_end,
-				   const struct macrdna_metal_buf_info &info,
-				   size_t in_offset,
-				   size_t route_offset,
-				   bool wire_f32,
-				   uint32_t *out_remote_active)
+	int finish_split_moe_route(uint32_t layer, const CpuLayerWeights &lw,
+	                           const std::vector<float> &attn_x_norm,
+	                           const std::vector<float> &block_out,
+	                           const std::vector<float> &attn_inject, uint32_t n_tokens,
+	                           bool batched, uint32_t remote_exp_start, uint32_t remote_exp_end,
+	                           const struct macrdna_metal_buf_info &info, size_t in_offset,
+	                           size_t route_offset, bool wire_f32, uint32_t *out_remote_active)
 	{
 		const uint32_t d = cfg_.d_model;
 
@@ -3207,23 +3203,31 @@ private:
 		h_nextn_tokens_ = 0u;
 
 		/* Pre-FFN norm / mHC mix saved for local + remote experts */
-		split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
-		if (lw.uses_mhc) {
-			split_ffn_inject_.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
-			layer_pre(lw, true, hidden_.data(), n_tokens, split_x_norm_.data(), split_ffn_inject_.data());
-		} else if (cfg_.moe_parallel_dense && lw.is_moe) {
+		if (cfg_.parallel_attn_ffn) {
 			split_ffn_inject_.clear();
-			rmsnorm_rows(hidden_.data(), lw.ffn_pre_norm_2_w.data(),
-			             split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
-		} else if (cfg_.use_layer_norm) {
-			split_ffn_inject_.clear();
-			layernorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
-			               lw.ffn_norm_b.empty() ? nullptr : lw.ffn_norm_b.data(),
-			               split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
+			split_x_norm_ = attn_x_norm;
 		} else {
-			split_ffn_inject_.clear();
-			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), split_x_norm_.data(),
-				     n_tokens, d, cfg_.rms_eps);
+			split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
+			if (lw.uses_mhc) {
+				split_ffn_inject_.resize(static_cast<size_t>(n_tokens) *
+				                         hc_inject_width());
+				layer_pre(lw, true, hidden_.data(), n_tokens, split_x_norm_.data(),
+				          split_ffn_inject_.data());
+			} else if (cfg_.moe_parallel_dense && lw.is_moe) {
+				split_ffn_inject_.clear();
+				rmsnorm_rows(hidden_.data(), lw.ffn_pre_norm_2_w.data(),
+				             split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
+			} else if (cfg_.use_layer_norm) {
+				split_ffn_inject_.clear();
+				layernorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
+				               lw.ffn_norm_b.empty() ? nullptr
+				                                     : lw.ffn_norm_b.data(),
+				               split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
+			} else {
+				split_ffn_inject_.clear();
+				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
+				             split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
+			}
 		}
 
 		if (!lw.is_moe) {

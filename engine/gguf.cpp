@@ -2811,7 +2811,14 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			uint32_t gating_func = 2u;
 			if (get_u32(p + "expert_gating_func", gating_func)) {
 				if (gating_func == 1u) {
+					if (find_tensor(moe_blk + "exp_probs_b.bias") != nullptr) {
+						set_err(err,
+						        "softmax expert_gating_func cannot "
+						        "carry an exp_probs_b correction bias");
+						return -EINVAL;
+					}
 					out.moe_router_sigmoid = false;
+					out.has_router_bias = false;
 				} else if (gating_func == 2u) {
 					out.moe_router_sigmoid = true;
 				} else {
@@ -2846,9 +2853,10 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				out.qk_norm_per_head_layernorm = true;
 			}
 			if (out.arch_name == "cohere2") {
-				if (out.layer_sliding_windows.empty()) {
-					if (out.sliding_window == 0u)
-						out.sliding_window = 4096u;
+				if (out.sliding_window == 0u &&
+				    find_meta(p + "attention.sliding_window") == nullptr)
+					out.sliding_window = 4096u;
+				if (out.sliding_window > 0u && out.layer_sliding_windows.empty()) {
 					std::vector<uint32_t> pat;
 					uint32_t period = 4u;
 					if (get_u32_array(p + "attention.sliding_window_pattern",
@@ -2887,8 +2895,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				}
 				out.layer_use_rope.resize(out.n_layers, 1u);
 				for (uint32_t l = 0u; l < out.n_layers; l++)
-					out.layer_use_rope[l] =
-						(out.layer_sliding_windows[l] > 0u) ? 1u : 0u;
+					out.layer_use_rope[l] = out.is_swa_layer(l) ? 1u : 0u;
 			}
 		}
 

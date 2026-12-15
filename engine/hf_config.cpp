@@ -1244,6 +1244,30 @@ bool hf_map_to_canonical(const std::string &stripped,
 		out_canon = pfx + "ffn_down_exps.weight";
 		return true;
 	}
+	if (sub == "block_sparse_moe.switch_mlp.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.experts.gate_up_proj" ||
+	    sub == "block_sparse_moe.experts.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.experts.gate_proj" ||
+	    sub == "block_sparse_moe.experts.gate_proj.weight") {
+		out_canon = pfx + "ffn_gate_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.experts.up_proj" ||
+	    sub == "block_sparse_moe.experts.up_proj.weight") {
+		out_canon = pfx + "ffn_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.experts.down_proj" ||
+	    sub == "block_sparse_moe.experts.down_proj.weight") {
+		out_canon = pfx + "ffn_down_exps.weight";
+		return true;
+	}
 	if (starts_with(sub, "block_sparse_moe.experts.")) {
 		constexpr size_t kPfxLen = 25u; /* strlen("block_sparse_moe.experts.") */
 		size_t edot = sub.find('.', kPfxLen);
@@ -2050,9 +2074,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			return nullptr;
 		};
 
+		const bool has_sw_key = (tc->find("sliding_window") != nullptr) ||
+		                        (rt != tc && rt->find("sliding_window") != nullptr);
 		get_u32_any(tc, rt, "sliding_window", out_cfg.sliding_window);
-		if (mtype == "cohere2" && out_cfg.sliding_window == 0u &&
-		    !find_val_any("sliding_window"))
+		if (mtype == "cohere2" && out_cfg.sliding_window == 0u && !has_sw_key)
 			out_cfg.sliding_window = 4096u;
 		get_f32_any(tc, rt, "rope_local_base_freq", out_cfg.rope_theta_local);
 		if (const JsonValue *rp = find_val_any("rope_parameters"); rp && rp->is_object()) {
@@ -2122,18 +2147,19 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					}
 				} else if (pat->is_number()) {
 					const int64_t period = pat->as_int(0);
-					if (period > 0) {
-						out_cfg.layer_sliding_windows.assign(
-							out_cfg.n_layers, 0u);
-						for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
-							const bool is_full =
-								(((l + 1u) %
-							          static_cast<uint32_t>(period)) ==
-							         0u);
-							out_cfg.layer_sliding_windows[l] =
-								is_full ? 0u
-									: out_cfg.sliding_window;
-						}
+					if (period <= 0) {
+						set_err(err, "invalid non-positive "
+						             "sliding_window_pattern in "
+						             "config.json");
+						return -EINVAL;
+					}
+					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+						const bool is_full =
+							(((l + 1u) %
+						          static_cast<uint32_t>(period)) == 0u);
+						out_cfg.layer_sliding_windows[l] =
+							is_full ? 0u : out_cfg.sliding_window;
 					}
 				}
 			} else if (use_swa_present && use_swa_val) {
@@ -2150,7 +2176,9 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 								out_cfg.sliding_window;
 					}
 				}
-			} else if (mtype == "cohere2") {
+			}
+			if (mtype == "cohere2" && out_cfg.sliding_window > 0u &&
+			    out_cfg.layer_sliding_windows.empty()) {
 				out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
 				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
 					const bool is_full = (((l + 1u) % 4u) == 0u);

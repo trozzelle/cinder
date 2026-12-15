@@ -965,6 +965,8 @@ int resolve_layer_weights(const ModelStore &store,
 						return 0;
 					return -EINVAL;
 				}
+				if (tv->ndims != 1u)
+					return -EINVAL;
 				return validate_f32_vector_tensor(tv, full);
 			}
 			return validate_f32_vector_tensor(tv, hd);
@@ -1439,6 +1441,8 @@ int resolve_model_weights(const ModelStore &store,
 	if (plan.layer_start > plan.layer_end || plan.layer_end > cfg.n_layers)
 		return -EINVAL;
 	if (cfg.d_model == 0u || cfg.vocab_size == 0u)
+		return -EINVAL;
+	if (cfg.qk_norm_full_dim && cfg.qk_norm_per_head_layernorm)
 		return -EINVAL;
 	if (!std::isfinite(cfg.logit_scale) || cfg.logit_scale < 0.0f)
 		return -EINVAL;

@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1840,6 +1841,398 @@ void test_negative_validation()
 	}
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 5: Round 1 Review Remediations                                        */
+/* -------------------------------------------------------------------------- */
+
+void test_review_remediations()
+{
+	TempDir dir("remed");
+	std::string err;
+
+	/* 1. backend_cpu parallel_attn_ffn in finish_split_moe_route (slot & batched) */
+	{
+		CohereModelWeights cw = make_cohere_weights(2100u, false);
+		const fs::path gguf_path = dir.path / "cohere_split.gguf";
+		write_cohere_gguf(cw, gguf_path);
+		std::unique_ptr<ModelStore> st;
+		ModelConfig cfg{};
+		CHECK(open_model_store(gguf_path.string(), st, &err) == 0 && st &&
+		              st->parse_model_config(cfg, &err) == 0,
+		      "open/parse cohere_split.gguf");
+		CHECK(cfg.parallel_attn_ffn, "Cohere sets parallel_attn_ffn");
+
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *sbuf = nullptr;
+		const size_t buf_sz = std::max<size_t>(65536u, MACRDNA_METAL_PAGE_SIZE);
+		void *raw = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0 && mctx, "create metal ctx");
+		CHECK(posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, buf_sz) == 0 && raw,
+		      "alloc shared buf");
+		std::memset(raw, 0, buf_sz);
+		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
+		CHECK(macrdna_metal_buf_wrap(mctx, raw, 0u, buf_sz, MACRDNA_METAL_FLAG_ALLOW_STAGED,
+		                             free_raw, nullptr, &sbuf) == 0 &&
+		              sbuf,
+		      "wrap shared buf");
+
+		auto mono = create_cpu_backend();
+		auto split = create_cpu_backend();
+		CHECK(mono->load_model(*st, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		              mono->alloc_state_slots(64u, 2u) == 0,
+		      "mono cohere init");
+		CHECK(split->load_model(*st, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		              split->alloc_state_slots(64u, 2u) == 0,
+		      "split cohere init");
+
+		const std::vector<int32_t> p0 = {3, 7, 11};
+		const std::vector<int32_t> p1 = {5, 9};
+		CHECK(mono->embed_tokens(p0.data(), static_cast<uint32_t>(p0.size())) == 0 &&
+		              mono->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u,
+		                                         static_cast<uint32_t>(p0.size())) == 0,
+		      "mono cohere slot 0");
+		CHECK(mono->embed_tokens(p1.data(), static_cast<uint32_t>(p1.size())) == 0 &&
+		              mono->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u,
+		                                         static_cast<uint32_t>(p1.size())) == 0,
+		      "mono cohere slot 1");
+
+		auto run_split_slot = [&](uint32_t sid, const std::vector<int32_t> &toks) {
+			const uint32_t n = static_cast<uint32_t>(toks.size());
+			CHECK(split->embed_tokens(toks.data(), n) == 0, "split cohere embed");
+			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+				uint32_t rem = 99u;
+				CHECK(split->run_layer_split_moe_begin_slot(l, sid, 0u, n, 0u, 0u,
+				                                            sbuf, 0u, 16384u, true,
+				                                            &rem) == 0 &&
+				              rem == 0u,
+				      "split cohere begin slot");
+				CHECK(split->run_layer_split_moe_local(l, n) == 0,
+				      "split cohere local slot");
+				CHECK(split->run_layer_split_moe_finish(l, n, sbuf, 32768u, false,
+				                                        true) == 0,
+				      "split cohere finish slot");
+			}
+		};
+		run_split_slot(0u, p0);
+		run_split_slot(1u, p1);
+
+		/* Batched decode across slots {1, 0} */
+		const int32_t dec_toks[2] = {13, 17};
+		const BatchItem dec_items[2] = {{1u, static_cast<uint32_t>(p1.size())},
+		                                {0u, static_cast<uint32_t>(p0.size())}};
+		std::vector<float> mono_lg(2u * cw.vocab), split_lg(2u * cw.vocab);
+		CHECK(mono->embed_tokens(dec_toks, 2u) == 0 &&
+		              mono->run_layer_range_batched(0u, cfg.n_layers, dec_items, 2u) == 0 &&
+		              mono->final_norm_and_lm_head(2u, false, mono_lg.data()) == 0,
+		      "mono cohere batched");
+
+		CHECK(split->embed_tokens(dec_toks, 2u) == 0, "split cohere batched embed");
+		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+			uint32_t rem = 99u;
+			CHECK(split->run_layer_split_moe_begin_batched(l, dec_items, 2u, 0u, 0u,
+			                                               sbuf, 0u, 16384u, true,
+			                                               &rem) == 0 &&
+			              rem == 0u,
+			      "split cohere begin batched");
+			CHECK(split->run_layer_split_moe_local(l, 2u) == 0,
+			      "split cohere local batched");
+			CHECK(split->run_layer_split_moe_finish(l, 2u, sbuf, 32768u, false, true) ==
+			              0,
+			      "split cohere finish batched");
+		}
+		CHECK(split->final_norm_and_lm_head(2u, false, split_lg.data()) == 0,
+		      "split cohere batched head");
+		CHECK(max_abs_diff(mono_lg, split_lg) < 1e-5f,
+		      "parallel_attn_ffn split_moe slot + batched matches run_layer_range");
+
+		(void)macrdna_metal_buf_destroy(sbuf);
+		(void)macrdna_metal_ctx_destroy(mctx);
+	}
+
+	/* 2. MiniMaxM2 gating_func == 1 + exp_probs_b.bias rejection vs clean softmax */
+	{
+		MiniMaxModelWeights mw = make_minimax_weights(2200u);
+		auto write_m2_gating1 = [&](const fs::path &p, bool with_bias) {
+			MiniGgufWriter g;
+			g.add_string("general.architecture", "minimax-m2");
+			g.add_u32("minimax-m2.block_count", 1u);
+			g.add_u32("minimax-m2.embedding_length", mw.d_model);
+			g.add_u32("minimax-m2.context_length", 128u);
+			g.add_u32("minimax-m2.attention.head_count", mw.n_heads);
+			g.add_u32("minimax-m2.attention.head_count_kv", mw.n_kv_heads);
+			g.add_u32("minimax-m2.attention.key_length", mw.head_dim);
+			g.add_u32("minimax-m2.rope.dimension_count", mw.rotary_dim);
+			g.add_u32("minimax-m2.expert_count", mw.n_experts);
+			g.add_u32("minimax-m2.expert_used_count", mw.top_k);
+			g.add_u32("minimax-m2.expert_feed_forward_length", mw.d_ff_exp);
+			g.add_u32("minimax-m2.expert_gating_func", 1u);
+			g.add_f32("minimax-m2.expert_weights_scale", 1.0f);
+			g.add_f32_tensor("token_embd.weight", {mw.d_model, mw.vocab}, mw.tok_embd);
+			g.add_f32_tensor("output_norm.weight", {mw.d_model}, mw.output_norm);
+			const auto &lw = mw.layers[0];
+			g.add_f32_tensor("blk.0.ffn_gate_inp.weight", {mw.d_model, mw.n_experts},
+			                 lw.gate_inp);
+			if (with_bias)
+				g.add_f32_tensor("blk.0.exp_probs_b.bias", {mw.n_experts},
+				                 lw.exp_bias);
+			g.add_f32_tensor("blk.0.ffn_gate_exps.weight",
+			                 {mw.d_model, mw.d_ff_exp, mw.n_experts}, lw.exp_gate);
+			g.add_f32_tensor("blk.0.ffn_up_exps.weight",
+			                 {mw.d_model, mw.d_ff_exp, mw.n_experts}, lw.exp_up);
+			g.add_f32_tensor("blk.0.ffn_down_exps.weight",
+			                 {mw.d_ff_exp, mw.d_model, mw.n_experts}, lw.exp_down);
+			CHECK(g.write(p), "write m2 gating1 GGUF");
+		};
+
+		const fs::path bad_p = dir.path / "m2_g1_bias.gguf";
+		write_m2_gating1(bad_p, true);
+		std::unique_ptr<ModelStore> st;
+		ModelConfig cfg{};
+		CHECK(open_model_store(bad_p.string(), st, &err) == 0 && st, "open m2_g1_bias");
+		CHECK(st->parse_model_config(cfg, &err) == -EINVAL,
+		      "reject minimax-m2 gating_func == 1 with exp_probs_b.bias");
+
+		const fs::path ok_p = dir.path / "m2_g1_nobias.gguf";
+		write_m2_gating1(ok_p, false);
+		CHECK(open_model_store(ok_p.string(), st, &err) == 0 && st, "open m2_g1_nobias");
+		CHECK(st->parse_model_config(cfg, &err) == 0,
+		      "accept minimax-m2 gating_func == 1 without exp_probs_b.bias");
+		CHECK(!cfg.moe_router_sigmoid && !cfg.has_router_bias,
+		      "gating_func == 1 clears moe_router_sigmoid and has_router_bias");
+	}
+
+	/* 3. cohere2 SWA + NoPE edge cases (HF null/0, GGUF 0, use_sliding_window, bad pattern) */
+	{
+		ModelConfig cfg{};
+		auto parse_hf = [&](const char *js, int expect_rc, const char *label) {
+			JsonValue jv;
+			CHECK(json_parse(js, jv, &err) == 0, std::string("json_parse ") + label);
+			cfg = ModelConfig{};
+			CHECK(hf_parse_model_config_json(jv, cfg, &err) == expect_rc, label);
+		};
+
+		parse_hf(
+			R"({"model_type":"cohere2","vocab_size":48,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":4,"num_attention_heads":4,"sliding_window":null})",
+			0, "cohere2 HF sliding_window: null succeeds");
+		CHECK(cfg.sliding_window == 0u && cfg.layer_sliding_windows.empty(),
+		      "cohere2 HF sliding_window: null disables SWA");
+		CHECK(cfg.layer_use_rope.size() == 4u &&
+		              std::all_of(cfg.layer_use_rope.begin(), cfg.layer_use_rope.end(),
+		                          [](uint8_t u) { return u == 0u; }),
+		      "cohere2 HF sliding_window: null leaves all layers NoPE");
+
+		parse_hf(
+			R"({"model_type":"cohere2","vocab_size":48,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":4,"num_attention_heads":4,"sliding_window":0})",
+			0, "cohere2 HF sliding_window: 0 succeeds");
+		CHECK(cfg.sliding_window == 0u && cfg.layer_sliding_windows.empty(),
+		      "cohere2 HF sliding_window: 0 disables SWA");
+
+		parse_hf(
+			R"({"model_type":"cohere2","vocab_size":48,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":4,"num_attention_heads":4,"use_sliding_window":true})",
+			0, "cohere2 HF use_sliding_window: true succeeds");
+		CHECK(cfg.sliding_window == 4096u && cfg.layer_sliding_windows.size() == 4u &&
+		              cfg.layer_sliding_windows[0] == 4096u &&
+		              cfg.layer_sliding_windows[1] == 4096u &&
+		              cfg.layer_sliding_windows[2] == 4096u &&
+		              cfg.layer_sliding_windows[3] == 0u,
+		      "cohere2 HF use_sliding_window: true applies 4096 + 4-layer period");
+		CHECK(cfg.layer_use_rope == std::vector<uint8_t>({1u, 1u, 1u, 0u}),
+		      "cohere2 HF use_sliding_window: true sets RoPE on SWA and NoPE on full");
+
+		parse_hf(
+			R"({"model_type":"cohere2","vocab_size":48,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":4,"num_attention_heads":4,"sliding_window":256,"sliding_window_pattern":0})",
+			-EINVAL, "HF rejects sliding_window_pattern == 0");
+		parse_hf(
+			R"({"model_type":"cohere2","vocab_size":48,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":4,"num_attention_heads":4,"sliding_window":256,"sliding_window_pattern":-2})",
+			-EINVAL, "HF rejects sliding_window_pattern < 0");
+
+		/* GGUF cohere2 with explicit attention.sliding_window = 0 */
+		const fs::path coh2_zero = dir.path / "cohere2_sw0.gguf";
+		MiniGgufWriter g;
+		g.add_string("general.architecture", "cohere2");
+		g.add_u32("cohere2.block_count", 4u);
+		g.add_u32("cohere2.embedding_length", 64u);
+		g.add_u32("cohere2.feed_forward_length", 96u);
+		g.add_u32("cohere2.attention.head_count", 4u);
+		g.add_u32("cohere2.attention.sliding_window", 0u);
+		g.add_f32_tensor("token_embd.weight", {64u, 48u},
+		                 std::vector<float>(64u * 48u, 0.0f));
+		CHECK(g.write(coh2_zero), "write cohere2_sw0.gguf");
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(coh2_zero.string(), st, &err) == 0 && st,
+		      "open cohere2_sw0");
+		CHECK(st->parse_model_config(cfg, &err) == 0, "parse cohere2_sw0");
+		CHECK(cfg.sliding_window == 0u && cfg.layer_sliding_windows.empty(),
+		      "GGUF cohere2 explicit sliding_window=0 disables SWA");
+		CHECK(cfg.layer_use_rope == std::vector<uint8_t>({0u, 0u, 0u, 0u}),
+		      "GGUF cohere2 explicit sliding_window=0 sets all layers NoPE");
+	}
+
+	/* 4. HF block_sparse_moe.experts.* and switch_mlp.gate_up_proj.weight mapping */
+	{
+		ModelConfig m2_cfg{};
+		m2_cfg.arch = ArchKind::MiniMaxM2;
+		struct MapCase {
+			const char *raw;
+			const char *canon;
+		};
+		const MapCase cases[] = {
+			{"layers.0.block_sparse_moe.switch_mlp.gate_up_proj.weight",
+		         "blk.0.ffn_gate_up_exps.weight"},
+			{"layers.0.block_sparse_moe.experts.gate_up_proj",
+		         "blk.0.ffn_gate_up_exps.weight"},
+			{"layers.0.block_sparse_moe.experts.gate_up_proj.weight",
+		         "blk.0.ffn_gate_up_exps.weight"},
+			{"layers.0.block_sparse_moe.experts.gate_proj",
+		         "blk.0.ffn_gate_exps.weight"},
+			{"layers.0.block_sparse_moe.experts.gate_proj.weight",
+		         "blk.0.ffn_gate_exps.weight"},
+			{"layers.0.block_sparse_moe.experts.up_proj", "blk.0.ffn_up_exps.weight"},
+			{"layers.0.block_sparse_moe.experts.up_proj.weight",
+		         "blk.0.ffn_up_exps.weight"},
+			{"layers.0.block_sparse_moe.experts.down_proj",
+		         "blk.0.ffn_down_exps.weight"},
+			{"layers.0.block_sparse_moe.experts.down_proj.weight",
+		         "blk.0.ffn_down_exps.weight"},
+		};
+		for (const auto &c : cases) {
+			std::string out_canon;
+			int32_t exp_idx = -1;
+			CHECK(hf_map_to_canonical(c.raw, m2_cfg, out_canon, &exp_idx) &&
+			              out_canon == c.canon && exp_idx == -1,
+			      std::string("map unindexed ") + c.raw);
+		}
+		std::string idx_canon;
+		int32_t idx_val = -1;
+		CHECK(hf_map_to_canonical("layers.0.block_sparse_moe.experts.3.gate_proj.weight",
+		                          m2_cfg, idx_canon, &idx_val) &&
+		              idx_canon == "blk.0.ffn_gate_exps.weight" && idx_val == 3,
+		      "indexed block_sparse_moe.experts.3.gate_proj.weight preserves expert index");
+	}
+
+	/* 5. Tokenizer::render_messages_builtin Cohere framing */
+	{
+		Tokenizer tok;
+		std::vector<ChatMessage> msgs = {
+			ChatMessage{"system", "Sys prompt."},
+			ChatMessage{"user", "Hi"},
+			ChatMessage{"assistant", "Hello!"},
+			ChatMessage{"user", "Next?"},
+		};
+		auto join_segs = [](const std::vector<ChatSegment> &segs) {
+			std::string s;
+			for (const ChatSegment &seg : segs)
+				s += seg.text;
+			return s;
+		};
+		size_t sys_segs = 0u;
+		const auto segs_gen = tok.render_messages(ArchKind::Cohere, msgs, true, false,
+		                                          nullptr, &sys_segs);
+		CHECK(sys_segs > 0u, "Cohere render_messages sets system_prefix_segments");
+		CHECK(join_segs(segs_gen) ==
+		              "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>Sys "
+		              "prompt.<|END_OF_TURN_TOKEN|>"
+		              "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>Hi<|END_OF_TURN_TOKEN|>"
+		              "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>Hello!<|END_OF_TURN_TOKEN|>"
+		              "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>Next?<|END_OF_TURN_TOKEN|>"
+		              "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>",
+		      "Cohere render_messages_builtin with add_generation_prompt=true");
+
+		const auto segs_nogen =
+			tok.render_messages(ArchKind::Cohere, msgs, false, false, nullptr, nullptr);
+		CHECK(join_segs(segs_nogen) ==
+		              "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>Sys "
+		              "prompt.<|END_OF_TURN_TOKEN|>"
+		              "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>Hi<|END_OF_TURN_TOKEN|>"
+		              "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>Hello!<|END_OF_TURN_TOKEN|>"
+		              "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>Next?<|END_OF_TURN_TOKEN|>",
+		      "Cohere render_messages_builtin with add_generation_prompt=false");
+	}
+
+	/* 6. 3D QK-norm rejection, mutual-exclusion rejection, and FP8 Cohere QK-LN inference */
+	{
+		CohereModelWeights cw = make_cohere_weights(2300u, false);
+		const fs::path bad_3d = dir.path / "bad_cohere_3d_qknorm.gguf";
+		MiniGgufWriter g;
+		g.add_string("general.architecture", "command-r");
+		g.add_u32("command-r.block_count", 1u);
+		g.add_u32("command-r.embedding_length", cw.d_model);
+		g.add_u32("command-r.feed_forward_length", cw.d_ff);
+		g.add_u32("command-r.context_length", 128u);
+		g.add_u32("command-r.attention.head_count", cw.n_heads);
+		g.add_u32("command-r.attention.head_count_kv", cw.n_kv_heads);
+		g.add_u32("command-r.attention.key_length", cw.head_dim);
+		g.add_f32("command-r.logit_scale", 0.0625f);
+		const uint32_t q_dim = cw.n_heads * cw.head_dim;
+		const uint32_t kv_dim = cw.n_kv_heads * cw.head_dim;
+		g.add_f32_tensor("token_embd.weight", {cw.d_model, cw.vocab}, cw.tok_embd);
+		g.add_f32_tensor("output_norm.weight", {cw.d_model}, cw.output_norm);
+		const auto &lw = cw.layers[0];
+		g.add_f32_tensor("blk.0.attn_norm.weight", {cw.d_model}, lw.attn_norm);
+		g.add_f32_tensor("blk.0.attn_q.weight", {cw.d_model, q_dim}, lw.wq);
+		g.add_f32_tensor("blk.0.attn_k.weight", {cw.d_model, kv_dim}, lw.wk);
+		g.add_f32_tensor("blk.0.attn_v.weight", {cw.d_model, kv_dim}, lw.wv);
+		g.add_f32_tensor("blk.0.attn_output.weight", {q_dim, cw.d_model}, lw.wo);
+		/* 3D tensor with nelements() == n_heads * head_dim (64) must be rejected */
+		g.add_f32_tensor("blk.0.attn_q_norm.weight", {2u, 8u, 4u}, lw.q_norm);
+		g.add_f32_tensor("blk.0.attn_k_norm.weight", {cw.head_dim, cw.n_kv_heads},
+		                 lw.k_norm);
+		g.add_f32_tensor("blk.0.ffn_gate.weight", {cw.d_model, cw.d_ff}, lw.ffn_gate);
+		g.add_f32_tensor("blk.0.ffn_up.weight", {cw.d_model, cw.d_ff}, lw.ffn_up);
+		g.add_f32_tensor("blk.0.ffn_down.weight", {cw.d_ff, cw.d_model}, lw.ffn_down);
+		CHECK(g.write(bad_3d), "write bad_cohere_3d_qknorm.gguf");
+		std::unique_ptr<ModelStore> st;
+		ModelConfig cfg{};
+		CHECK(open_model_store(bad_3d.string(), st, &err) == 0 && st, "open bad 3d cohere");
+		CHECK(st->parse_model_config(cfg, &err) == 0, "parse bad 3d cohere cfg");
+		ModelWeightManifest man{};
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, {}};
+		CHECK(resolve_model_weights(*st, cfg, plan, man) == -EINVAL,
+		      "reject 3D QK-norm tensor when qk_norm_per_head_layernorm is set");
+
+		/* Mutual-exclusion rejection: both qk_norm_full_dim and qk_norm_per_head_layernorm */
+		ModelConfig conflict = cfg;
+		conflict.qk_norm_full_dim = true;
+		conflict.qk_norm_per_head_layernorm = true;
+		CHECK(resolve_model_weights(*st, conflict, plan, man) == -EINVAL,
+		      "reject simultaneous qk_norm_full_dim and qk_norm_per_head_layernorm");
+
+		/* FP8 safetensors Cohere infers qk_norm_per_head_layernorm from attn_q_norm.weight */
+		const fs::path fp8_dir = dir.path / "cohere_fp8_qkln";
+		fs::create_directories(fp8_dir);
+		MiniSafetensorsWriter sf;
+		sf.add_f32("model.embed_tokens.weight", {cw.vocab, cw.d_model}, cw.tok_embd);
+		sf.add_f32("model.norm.weight", {cw.d_model}, cw.output_norm);
+		sf.add_f32("model.layers.0.input_layernorm.weight", {cw.d_model}, lw.attn_norm);
+		sf.add_f32("model.layers.0.self_attn.q_proj.weight", {q_dim, cw.d_model}, lw.wq);
+		sf.add_f32("model.layers.0.self_attn.q_norm.weight", {cw.n_heads, cw.head_dim},
+		           lw.q_norm);
+		CHECK(sf.write(fp8_dir / "model.safetensors"), "write cohere fp8 safetensors");
+		CHECK(write_text_file(fp8_dir / "config.json", R"({
+			"model_type": "cohere",
+			"vocab_size": 48,
+			"hidden_size": 64,
+			"intermediate_size": 96,
+			"num_hidden_layers": 1,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"head_dim": 16,
+			"quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic"}
+		})"),
+		      "write cohere fp8 config.json");
+		CHECK(write_text_file(fp8_dir / "tokenizer.json",
+		                      make_basic_tokenizer_json(cw.vocab)),
+		      "write cohere fp8 tokenizer.json");
+		std::unique_ptr<ModelStore> fp8_st;
+		ModelConfig fp8_cfg{};
+		CHECK(open_model_store(fp8_dir.string(), fp8_st, &err) == 0 && fp8_st,
+		      "open cohere fp8 store: " + err);
+		CHECK(fp8_st->parse_model_config(fp8_cfg, &err) == 0, "parse cohere fp8 cfg");
+		CHECK(fp8_cfg.has_qk_norm && fp8_cfg.qk_norm_per_head_layernorm,
+		      "FP8 Cohere infers qk_norm_per_head_layernorm from attn_q_norm.weight");
+	}
+}
+
 } /* anonymous namespace */
 
 int main()
@@ -1848,6 +2241,7 @@ int main()
 	test_minimax_m2_end_to_end();
 	test_cohere_command_r_and_a();
 	test_negative_validation();
+	test_review_remediations();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_ws1d: %d FAILURE(S)\n", g_failures);
