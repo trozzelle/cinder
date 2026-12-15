@@ -43,6 +43,8 @@ Common server flags:
 | `--draft-hybrid-agree <N>` | `1` | Prompt-copy tokens that must agree with the neural drafts before a copied continuation (up to 16 tokens) is verified instead (`0` = any longer copy). Applies to `mtp`, `dflash2`, and `eagle3`; on by default when draft and target share a GPU, and giving the flag turns it on for cross-GPU speculation. |
 | `--no-prompt-copy` | off | Disable hybrid prompt-copy lookup for `mtp`, `dflash2`, and `eagle3` speculation. |
 | `--head-screen <mode>` | `auto` | Exact screened LM head on R9700 HIP (`auto`, `on`, `off`); `auto` enables it for vocabularies of at least 65,536 tokens. |
+| `--calibration <path>` | `$CINDER_CALIBRATION_PATH` or `~/.config/cinder/calibration.json` | Automatically load a hardware-matched host/model calibration profile at startup (`CLI` flags always override calibrated values). |
+| `--no-calibration` | off (`CINDER_NO_CALIBRATION=1`) | Bypass saved host/model calibration profiles at startup. |
 | `--fast-prefill` | off | Experimental: lossy 8-bit activations in R9700 HIP EXL3 and FITQ matrix kernels for prompt batches of 64 tokens or more. Replies can differ slightly; currently slower than the default on measured models. |
 | `--prefix-cache-slots <N>` | `4` | Host-RAM prefix cache snapshots (`0` disables). |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB. |
@@ -301,6 +303,8 @@ cinder serve --router --port 18080 --auto-policy hip-first
 # Config-driven router with pinned models, LRU eviction, and zero-reload <model>:<profile> presets
 cinder serve --router --router-config ~/.config/cinder/router.toml --port 18080
 ```
+
+- **Calibration (`--calibration <path>`, `--no-calibration`):** By default, the router loads `~/.config/cinder/calibration.json` (or `$CINDER_CALIBRATION_PATH`, unless `--no-calibration` or `CINDER_NO_CALIBRATION=1` is set), verifies the live Metal and R9700 hardware fingerprint, uses calibrated `hip_split_ratio` during multi-device auto-fit planning, and forwards `--calibration <path>` or `--no-calibration` to every spawned `cinder-serve` child process. Explicit `router.toml` keys and `extra_args` always take precedence (`CLI / router.toml > model calibration > host calibration > built-in defaults`).
 
 ### Example `router.toml`
 

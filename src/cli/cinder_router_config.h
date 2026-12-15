@@ -159,6 +159,8 @@ struct RouterConfig {
 	uint32_t    prefix_cache_disk_writes_gb = 20u; /* router-wide rolling 24h SSD write cap (GiB); 0 = unlimited */
 	uint32_t    cache_history_spacing = 512u; /* default checkpoint spacing (tokens); 0 = keep all */
 	std::string weights; /* default load-time ISQ for models that omit `weights` */
+	std::string calibration_path;             /* explicit --calibration path ("" = default path) */
+	bool        no_calibration = false;       /* --no-calibration / CINDER_NO_CALIBRATION=1 */
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */
 
 	/* Explicit [[models]] entries in file order, then discovered cache entries sorted by id. */

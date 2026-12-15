@@ -1056,6 +1056,8 @@ void print_router_usage()
 		"  --models-dir PATH            Model cache directory (default: $CINDER_MODELS_DIR or ~/.cache/cinder/models)\n"
 		"  --no-discover-cache          Serve only explicit [[models]] entries from router.toml\n"
 		"  --auto-pull                  Allow uncached Hugging Face model references to be pulled on demand\n"
+		"  --calibration PATH           Load host/model calibration profile and forward to children\n"
+		"  --no-calibration             Disable calibration auto-loading for router and children\n"
 		"  --socket PATH                macrdnad Unix socket for telemetry (default: $MACRDNA_SOCKET)\n"
 		"  -h, --help                   Show this help text\n");
 }
@@ -1205,6 +1207,13 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 		} else if (a == "--models-dir" || split_eq("--models-dir", v)) {
 			if (!need_val("--models-dir", v)) return -EINVAL;
 			out.models_dir = v;
+		} else if (a == "--calibration" || split_eq("--calibration", v)) {
+			if (!need_val("--calibration", v)) return -EINVAL;
+			out.calibration_path = v;
+			out.no_calibration   = false;
+		} else if (a == "--no-calibration") {
+			out.no_calibration = true;
+			out.calibration_path.reset();
 		} else if (a == "--socket" || split_eq("--socket", v)) {
 			if (!need_val("--socket", v)) return -EINVAL;
 			out.socket_path = v;
@@ -1291,7 +1300,9 @@ int CinderRouterServer::start(std::string *err)
 			owns_runtime_dir_ = true;
 		}
 		PosixChildOptions popts;
-		popts.stop_grace_ms = std::max<uint32_t>(1000u, saturate_sec_to_ms(cfg_.shutdown_timeout_sec));
+		popts.stop_grace_ms    = std::max<uint32_t>(1000u, saturate_sec_to_ms(cfg_.shutdown_timeout_sec));
+		popts.calibration_path = cfg_.calibration_path;
+		popts.no_calibration   = cfg_.no_calibration;
 		ops = make_posix_child_ops(paths_, runtime_dir_, popts);
 	}
 	bound_loopback_ = is_loopback_bind_host(cfg_.host);
@@ -1471,6 +1482,21 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 		cfg.models.erase(std::remove_if(cfg.models.begin(), cfg.models.end(),
 						[](const RouterModelConfig &m) { return m.discovered; }),
 				 cfg.models.end());
+	}
+	if (ov.no_calibration) {
+		cfg.no_calibration = true;
+		cfg.calibration_path.clear();
+	} else if (ov.calibration_path.has_value()) {
+		cfg.no_calibration   = false;
+		cfg.calibration_path = *ov.calibration_path;
+	} else {
+		if (const char *env_nc = std::getenv("CINDER_NO_CALIBRATION");
+		    env_nc && (std::strcmp(env_nc, "1") == 0 || std::strcmp(env_nc, "true") == 0)) {
+			cfg.no_calibration = true;
+		} else if (const char *env_cp = std::getenv("CINDER_CALIBRATION_PATH");
+		           env_cp && env_cp[0] != '\0') {
+			cfg.calibration_path = env_cp;
+		}
 	}
 }
 

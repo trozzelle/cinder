@@ -7,6 +7,7 @@
  */
 
 #include "cli/cinder_bench.h"
+#include "cli/cinder_calibrate.h"
 #include "cli/cinder_chat.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
@@ -72,6 +73,8 @@ void print_usage()
 	            "--no-pull or CINDER_NO_AUTO_PULL=1)\n"
 	            "\n"
 	            "Services & Diagnostics:\n"
+	            "  calibrate [MODEL|show|reset]  Auto-tune Metal, R9700, TB5, and model "
+	            "settings for this host\n"
 	            "  doctor  [--json]              Verify host, Cinder prefix, macrdna SDK, and "
 	            "macrdnad\n"
 	            "  service <install|status|...>  Manage macOS launchd LaunchAgents "
@@ -364,6 +367,8 @@ int main(int argc, char **argv)
 		return cmd_merge(paths, sub_args);
 	if (cmd == "quantize")
 		return cmd_quantize(paths, sub_args);
+	if (cmd == "calibrate")
+		return run_calibrate_command(paths, sub_args);
 	if (cmd == "doctor")
 		return cmd_doctor(paths, sub_args);
 	if (cmd == "service") {

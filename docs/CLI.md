@@ -256,6 +256,35 @@ cinder launch codex --url http://127.0.0.1:18080 --model coder --dry-run
 - **Flags:** `--url`, `-m/--model`, `--api-key` (default `$CINDER_API_KEY`), `--managed`, `--mode`, `--kv-type`, `--context-len`, `--serve-arg`, `--startup-timeout`, `--print-env` (unsupported with `pi`/`omp`, which require an ephemeral `-e` extension file), `--dry-run` (redacts non-placeholder API keys), `--no-pull`, and `-- <agent args...>`.
 - **Exit codes:** `0` on success, `1` on runtime/probe/server failure, `2` on invalid arguments or unsupported `--print-env` combinations, `127` when the target binary is not found or fails to exec, and `128 + signal` when terminated by a signal.
 
+## Per-Host & Per-Model Calibration (`cinder calibrate`)
+
+`cinder calibrate` measures host GPU/interconnect performance and optional per-model kernel behavior, writing a hardware-fingerprinted profile that `cinder infer`, `cinder serve`, and `cinder serve --router` load automatically at startup.
+
+```sh
+# Fast zero-model host probe (Apple Silicon Metal, attached R9700 HIP 7, and Thunderbolt 5)
+cinder calibrate
+cinder calibrate --device auto --quick
+cinder calibrate --device metal --dry-run --json
+cinder calibrate --device both --output ~/.config/cinder/calibration.json
+
+# Per-model sweep (single load; accepts a local path or HF repo spec)
+cinder calibrate mlx-community/Qwen3-8B-4bit --mode single-metal --kv-type q8_0 --context-len 8192
+cinder calibrate /path/to/model.gguf --mode single-hip --weights none --quick
+
+# Inspect active/partial/stale status and derived settings
+cinder calibrate show
+cinder calibrate show --calibration ~/.config/cinder/calibration.json --json
+
+# Clear one model entry or the entire profile
+cinder calibrate reset --model Qwen3-8B-4bit
+cinder calibrate reset --calibration ~/.config/cinder/calibration.json
+```
+
+- **Host probe (`cinder calibrate [--device auto|metal|hip|both] [--quick] [--dry-run] [--output PATH] [--json]`):** Runs a fast zero-model probe measuring Apple Silicon Metal shared-memory bandwidth plus F16 `4096×4096` WMMA/MPP GEMM throughput, attached R9700 GDDR6 bandwidth plus F16 `4096×4096` GEMM throughput, and Thunderbolt 5 zero-copy vs. staged RTT latency and H2D/D2H bandwidth. Derives host defaults for dense/MoE `prefill_chunk`, Metal `matmul_path` (`auto`, `wmma`, `mpp`), bandwidth-weighted `hip_split_ratio`, `pd_min_prompt_tokens`, and staged TB5 preference. `--device auto` skips R9700/TB5 cleanly when no eGPU is attached; `--dry-run` prints derived settings without writing disk; `--output PATH` targets a custom profile path.
+- **Per-model sweep (`cinder calibrate <MODEL> [--mode ...] [--kv-type ...] [--weights ...] [--context-len N] [--quick]`):** Performs a single-load sweep for autoregressive generation models to tune per-model `prefill_chunk`, Metal 4 WMMA vs. MPP (`matmul_path`), and `M = 1..16` speculative verify-window `hold_costs_ms` plus `max_spec_concurrency` (`2..8`), as well as `pd_min_prompt_tokens` when dual-GPU metrics apply.
+- **Inspect & reset (`show`, `reset`):** `cinder calibrate show [--calibration PATH] [--json]` compares the saved host fingerprint against the live machine, reports `ACTIVE`, `PARTIAL`, or `STALE` status, and prints derived host and per-model settings. `cinder calibrate reset [--model NAME] [--calibration PATH]` deletes a single model entry or removes the calibration file.
+- **Storage, partial matching & precedence:** Profiles are persisted atomically to `~/.config/cinder/calibration.json` with mode `0600` (override path via `--calibration <path>` or `$CINDER_CALIBRATION_PATH`; bypass auto-loading via `--no-calibration` or `CINDER_NO_CALIBRATION=1`). Hardware matching validates the Apple Silicon host separately from the R9700 eGPU: unplugging the eGPU reports `PARTIAL` and keeps Metal calibration active while disabling R9700/TB5 overrides until reattached, whereas changing the Apple host or Metal capabilities marks the profile `STALE`. Startup override resolution follows strict precedence: `CLI / router.toml > model calibration > host calibration > built-in defaults`.
+
 ## Diagnostics (`doctor`)
 
 ```sh

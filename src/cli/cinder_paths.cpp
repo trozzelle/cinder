@@ -516,6 +516,15 @@ std::string default_models_dir()
 	return "/tmp/cinder-models";
 }
 
+std::string default_calibration_path()
+{
+	if (const char *env = std::getenv("CINDER_CALIBRATION_PATH"); env && env[0] != '\0')
+		return std::string(env);
+	if (const char *home = std::getenv("HOME"); home && home[0] != '\0')
+		return std::string(home) + "/.config/cinder/calibration.json";
+	return {};
+}
+
 bool is_safe_relative_path(const std::string &rel_path)
 {
 	if (rel_path.empty() || rel_path[0] == '/')

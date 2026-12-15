@@ -4,8 +4,8 @@
  * Device-aware multi-model pool and the production POSIX child-process operations.
  * See cinder_device_pool.h for the model of operation and the locking discipline.
  */
+#include "calibration.h"
 #include "cli/cinder_device_pool.h"
-
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
 #include "dflash2_model.h"
@@ -402,13 +402,35 @@ int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, boo
 	return 0;
 }
 
+float resolve_router_calibrated_split_ratio(const RouterConfig &cfg, const HardwareProfile &hw)
+{
+	if (cfg.no_calibration)
+		return 0.0f;
+	const std::string cal_path = cfg.calibration_path.empty()
+	                                     ? default_calibration_path()
+	                                     : cfg.calibration_path;
+	if (cal_path.empty())
+		return 0.0f;
+	CalibrationProfile prof;
+	if (load_calibration_profile(cal_path, prof, nullptr) != 0)
+		return 0.0f;
+	const CalibrationHostFingerprint live_fp = detect_local_host_fingerprint(
+		hw.hip_available, "", hw.hip_vram_total_bytes, hw.hip_dart_pool_bytes);
+	const CalibrationMatchResult match = match_calibration_hardware(prof.host, live_fp);
+	if (!match.hip_matches)
+		return 0.0f;
+	return prof.defaults.hip_split_ratio;
+}
+
 /* The planner input for one model: pinned reservations are locked so placement works around them. */
 FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp,
                             AutoPolicy router_policy, uint64_t locked_metal, uint64_t locked_hip,
                             bool spec_draft_sized = false, uint64_t spec_draft_fixed_bytes = 0u,
-                            uint64_t spec_draft_kv_bytes = 0u)
+                            uint64_t spec_draft_kv_bytes = 0u,
+                            float calibrated_hip_split_ratio = 0.0f)
 {
 	FitRequest r;
+	r.calibrated_hip_split_ratio = calibrated_hip_split_ratio;
 	AutoPolicy eff_policy = router_policy;
 	if (m.auto_policy.has_value()) {
 		eff_policy = *m.auto_policy;
@@ -652,7 +674,7 @@ FitRequest DevicePoolManager::make_fit_request_locked(const Slot &slot) const
 	pinned_locked(pinned_metal, pinned_hip);
 	return make_fit_request(slot.cfg, slot.footprint, policy_, pinned_metal, pinned_hip,
 	                        slot.spec_draft_sized, slot.spec_draft_fixed_bytes,
-	                        slot.spec_draft_kv_bytes);
+	                        slot.spec_draft_kv_bytes, calibrated_hip_split_ratio_);
 }
 
 uint32_t DevicePoolManager::idle_ttl_locked(const Slot &slot) const
@@ -712,9 +734,10 @@ void DevicePoolManager::erase_drained_locked()
 void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const HardwareProfile &hw)
 {
 	hw_                   = hw;
-	policy_               = cfg.auto_policy;
-	max_loaded_           = cfg.max_loaded;
-	default_idle_ttl_sec_ = cfg.idle_ttl_sec;
+	policy_                     = cfg.auto_policy;
+	max_loaded_                 = cfg.max_loaded;
+	default_idle_ttl_sec_       = cfg.idle_ttl_sec;
+	calibrated_hip_split_ratio_ = resolve_router_calibrated_split_ratio(cfg, hw);
 
 	std::vector<std::unique_ptr<Slot>> next;
 	next.reserve(cfg.models.size() + slots_.size());
@@ -863,9 +886,10 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 				                         "': " + ierr);
 		}
 
+		const float cal_split = resolve_router_calibrated_split_ratio(cfg, hw);
 		const FitRequest req =
 			make_fit_request(*m, fp, cfg.auto_policy, locked_metal, locked_hip,
-		                         d2_sized, d2_bytes, d2_kv_bytes);
+		                         d2_sized, d2_bytes, d2_kv_bytes, cal_split);
 		const FitPlan    plan = plan_model_fit(fp, hw, req);
 		if (plan.fits) {
 			locked_metal += plan.metal_bytes;
@@ -878,7 +902,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		const FitPlan alone =
 			plan_model_fit(fp, hw,
 		                       make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized,
-		                                        d2_bytes, d2_kv_bytes));
+		                                        d2_bytes, d2_kv_bytes, cal_split));
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
@@ -1519,7 +1543,9 @@ void DevicePoolManager::shutdown_all()
 
 std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 						const FitPlan &plan,
-						const std::string &port_file)
+						const std::string &port_file,
+						const std::string &calibration_path,
+						bool no_calibration)
 {
 	std::vector<std::string> a;
 	auto add = [&](const char *flag, const std::string &value) {
@@ -1635,6 +1661,10 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--hip-vram-budget-gb", fmt_double(*m.hip_vram_budget_gb, "%.15g"));
 	if (m.metal_vram_budget_gb)
 		add("--metal-vram-budget-gb", fmt_double(*m.metal_vram_budget_gb, "%.15g"));
+	if (no_calibration)
+		a.push_back("--no-calibration");
+	else if (!calibration_path.empty())
+		add("--calibration", calibration_path);
 	a.insert(a.end(), m.extra_args.begin(), m.extra_args.end());
 	return a;
 }
@@ -1913,7 +1943,8 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 
 	/* Everything the child needs is built before fork(): only async-signal-safe calls follow it. */
 	std::vector<std::string> argv_s{bin};
-	for (auto &a : build_child_serve_args(m, plan, port_file))
+	for (auto &a : build_child_serve_args(m, plan, port_file,
+	                                      st.opts.calibration_path, st.opts.no_calibration))
 		argv_s.push_back(std::move(a));
 	std::vector<char *> argv;
 	for (auto &s : argv_s)
