@@ -139,6 +139,44 @@ kernel void layernorm_rows_f32(device const float           *x    [[buffer(0)]],
 	}
 }
 
+/* In-place per-head no-bias LayerNorm with per-head [n_heads, head_dim] weight (Cohere Command-R+). */
+kernel void layernorm_heads_2d_f32(device float                        *x    [[buffer(0)]],
+				   device const float                  *w    [[buffer(1)]],
+				   constant MetalLayerNormHeads2DParams &p   [[buffer(2)]],
+				   uint tgid                                 [[threadgroup_position_in_grid]],
+				   uint tid                                  [[thread_index_in_threadgroup]],
+				   uint tg_size                              [[threads_per_threadgroup]],
+				   uint sg                                   [[simdgroup_index_in_threadgroup]],
+				   uint lane                                 [[thread_index_in_simdgroup]],
+				   uint n_sg                                 [[simdgroups_per_threadgroup]])
+{
+	const uint total_rows = p.n_tokens * p.n_heads;
+	if (tgid >= total_rows)
+		return;
+
+	const uint h = tgid % p.n_heads;
+	threadgroup float red[32];
+	device float       *xr = x + ulong(tgid) * ulong(p.head_dim);
+	device const float *wh = w + ulong(h) * ulong(p.head_dim);
+	const float inv_n      = 1.0f / float(p.head_dim);
+
+	float s = 0.0f;
+	for (uint i = tid; i < p.head_dim; i += tg_size)
+		s += xr[i];
+	const float mean = enc_tg_sum(s, red, sg, lane, n_sg) * inv_n;
+
+	float v = 0.0f;
+	for (uint i = tid; i < p.head_dim; i += tg_size) {
+		const float dlt = xr[i] - mean;
+		v = fma(dlt, dlt, v);
+	}
+	const float rstd = rsqrt(enc_tg_sum(v, red, sg, lane, n_sg) * inv_n + p.eps);
+
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	for (uint i = tid; i < p.head_dim; i += tg_size)
+		xr[i] = (xr[i] - mean) * rstd * wh[i];
+}
+
 kernel void gelu_rows_f32(device float                 *x   [[buffer(0)]],
 			  constant MetalGeluParams     &p   [[buffer(1)]],
 			  uint gid                           [[thread_position_in_grid]])

@@ -1473,6 +1473,13 @@ struct MetalLayerNormParams {
 	cinder_u32 has_bias; /* 1: out = (x - mean) * rstd * w + b; 0: no bias term */
 };
 
+struct MetalLayerNormHeads2DParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float eps;
+};
+
 struct MetalGeluParams {
 	cinder_u32 count;
 	cinder_u32 mode; /* 0: exact erf GELU, 1: tanh approximation, 2: SiLU */
@@ -1785,6 +1792,8 @@ static_assert(sizeof(MetalFitqMoeRotateParams) % 16u == 0u, "MetalFitqMoeRotateP
 static_assert(sizeof(MetalFitqMoeParams) % 16u == 0u, "MetalFitqMoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalLayerNormParams) % 16u == 0u,
               "MetalLayerNormParams must be 16-byte multiple");
+static_assert(sizeof(MetalLayerNormHeads2DParams) % 16u == 0u,
+              "MetalLayerNormHeads2DParams must be 16-byte multiple");
 static_assert(sizeof(MetalGeluParams) % 16u == 0u, "MetalGeluParams must be 16-byte multiple");
 static_assert(sizeof(MetalGeGluParams) % 16u == 0u, "MetalGeGluParams must be 16-byte multiple");
 static_assert(sizeof(MetalPosTypeEmbedParams) % 16u == 0u,
