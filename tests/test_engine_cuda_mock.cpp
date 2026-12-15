@@ -1576,6 +1576,398 @@ void test_cuda_gemma4_smoke(const std::string &mock_path, mock_cuda_state *(*get
 	CHECK(get_state()->active_allocs == 0);
 }
 
+void test_cuda_ws1d_smoke(const std::string &mock_path, mock_cuda_state *(*get_state)(),
+                          void (*reset_state)())
+{
+	TempFile elf_cubin;
+	std::vector<uint8_t> elf_data(128u, 0u);
+	elf_data[0] = 0x7Fu;
+	elf_data[1] = 'E';
+	elf_data[2] = 'L';
+	elf_data[3] = 'F';
+	CHECK(elf_cubin.write_bytes(elf_data.data(), elf_data.size()));
+
+	auto first_launch_idx = [](const mock_cuda_state *s, const char *name) -> int {
+		for (int i = 0; i < s->launch_log_count; i++) {
+			if (std::strcmp(s->launch_log[i].name, name) == 0)
+				return i;
+		}
+		return -1;
+	};
+
+	/* 0. Missing required layernorm_heads_2d_f32 kernel unloads module cleanly with zero leaks. */
+	reset_state();
+	{
+		mock_cuda_state *st = get_state();
+		std::snprintf(st->fail_get_fn_name, sizeof(st->fail_get_fn_name), "%s",
+		              "layernorm_heads_2d_f32");
+		st->fail_get_fn_err = -ENOENT;
+		CHECK(create_cuda_backend(mock_path, elf_cubin.path) == nullptr);
+		CHECK(st->module_unload_count == 1);
+		CHECK(st->active_allocs == 0);
+	}
+
+	/* 1. MiniMax-M2: full-dim QK RMSNorm, partial NeoX RoPE, noaux_tc MoE, CUDA Graph capture. */
+	{
+		const uint32_t d = 64u, nh = 4u, nkv = 2u, hd = 16u, rdim = 8u;
+		const uint32_t n_exp = 8u, top_k = 2u, d_ff_exp = 32u, vocab = 32u, n_layers = 2u;
+		TempFile tf;
+		cinder::test_synth::MiniGgufWriter w;
+		w.add_str("general.architecture", "minimax-m2");
+		w.add_u32("minimax-m2.block_count", n_layers);
+		w.add_u32("minimax-m2.context_length", 128u);
+		w.add_u32("minimax-m2.embedding_length", d);
+		w.add_u32("minimax-m2.attention.head_count", nh);
+		w.add_u32("minimax-m2.attention.head_count_kv", nkv);
+		w.add_u32("minimax-m2.attention.key_length", hd);
+		w.add_u32("minimax-m2.attention.value_length", hd);
+		w.add_u32("minimax-m2.rope.dimension_count", rdim);
+		w.add_f32("minimax-m2.rope.freq_base", 5000000.0f);
+		w.add_f32("minimax-m2.attention.layer_norm_rms_epsilon", 1e-6f);
+		w.add_u32("minimax-m2.expert_count", n_exp);
+		w.add_u32("minimax-m2.expert_used_count", top_k);
+		w.add_u32("minimax-m2.expert_feed_forward_length", d_ff_exp);
+
+		std::mt19937 rng(9101u);
+		const uint32_t q_dim = nh * hd;
+		const uint32_t kv_dim = nkv * hd;
+		w.add_f32_tensor("token_embd.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		w.add_f32_tensor("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor("output.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			w.add_f32_tensor(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "ffn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "attn_q.weight", {d, q_dim},
+			                 cinder::test_synth::rvec(rng, d * q_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_k.weight", {d, kv_dim},
+			                 cinder::test_synth::rvec(rng, d * kv_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_v.weight", {d, kv_dim},
+			                 cinder::test_synth::rvec(rng, d * kv_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_output.weight", {q_dim, d},
+			                 cinder::test_synth::rvec(rng, q_dim * d, 0.05f));
+			w.add_f32_tensor(p + "attn_q_norm.weight", {q_dim},
+			                 std::vector<float>(q_dim, 1.0f));
+			w.add_f32_tensor(p + "attn_k_norm.weight", {kv_dim},
+			                 std::vector<float>(kv_dim, 1.0f));
+			w.add_f32_tensor(p + "ffn_gate_inp.weight", {d, n_exp},
+			                 cinder::test_synth::rvec(rng, d * n_exp, 0.1f));
+			w.add_f32_tensor(p + "exp_probs_b.bias", {n_exp},
+			                 cinder::test_synth::rvec(rng, n_exp, 0.2f));
+			w.add_f32_tensor(
+				p + "ffn_gate_exps.weight", {d, d_ff_exp, n_exp},
+				cinder::test_synth::rvec(rng, n_exp * d_ff_exp * d, 0.05f));
+			w.add_f32_tensor(
+				p + "ffn_up_exps.weight", {d, d_ff_exp, n_exp},
+				cinder::test_synth::rvec(rng, n_exp * d_ff_exp * d, 0.05f));
+			w.add_f32_tensor(
+				p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp},
+				cinder::test_synth::rvec(rng, n_exp * d * d_ff_exp, 0.05f));
+		}
+		CHECK(w.write(tf.path));
+
+		GgufFile gguf;
+		ModelConfig cfg;
+		CHECK(gguf.open(tf.path) == 0);
+		CHECK(gguf.parse_model_config(cfg) == 0);
+		CHECK(cfg.arch == ArchKind::MiniMaxM2);
+		CHECK(cfg.qk_norm_full_dim && cfg.uses_noaux_tc_router());
+
+		/* Eager prefill + decode + 2-slot batched decode. */
+		::setenv(kCudaGraphDisableEnv, "1", 1);
+		reset_state();
+		{
+			auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+			CHECK(cu != nullptr);
+			CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+			CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 2u, 128u, KvCacheType::F16,
+			                                         KvCacheType::F16}) == 0);
+			mock_cuda_state *st = get_state();
+			st->launch_log_count = 0;
+			const int32_t prompt[4] = {1, 2, 3, 4};
+			CHECK(cu->embed_tokens(prompt, 4u) == 0);
+			CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0);
+			CHECK(count_cuda_launches(st, "moe_router_noaux_tc") == 2);
+			CHECK(count_cuda_launches(st, "rmsnorm") == 5);
+			CHECK(count_cuda_launches(st, "add_residual_rmsnorm") == 3);
+
+			st->launch_log_count = 0;
+			const int32_t btoks[2] = {5, 6};
+			const BatchItem bitems[2] = {{0u, 4u}, {1u, 0u}};
+			CHECK(cu->reserve_batch_kv_blocks(bitems, 2u) == 0);
+			CHECK(cu->embed_tokens(btoks, 2u) == 0);
+			CHECK(cu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0);
+			CHECK(count_cuda_launches(st, "moe_router_noaux_tc") == 2);
+			CHECK(count_cuda_launches(st, "rope_apply_batched") == 4);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* CUDA Graph capture + replay. */
+		::unsetenv(kCudaGraphDisableEnv);
+		reset_state();
+		{
+			auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+			CHECK(cu != nullptr);
+			CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+			CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 1u, 128u, KvCacheType::F16,
+			                                         KvCacheType::F16}) == 0);
+			for (uint32_t p = 0u; p < 3u; p++) {
+				const int32_t tok = static_cast<int32_t>(p + 2u);
+				CHECK(cu->embed_tokens(&tok, 1u) == 0);
+				CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, p, 1u) == 0);
+			}
+			mock_cuda_state *st = get_state();
+			CHECK(st->captures == 1);
+			CHECK(st->graph_launches == 3);
+			CHECK(st->illegal_capture_ops == 0);
+			CHECK(count_cuda_graph_nodes(st, "moe_router_noaux_tc") == 2);
+			CHECK(count_cuda_graph_nodes(st, "rope_apply_ind") == 4);
+			CHECK(count_cuda_graph_nodes(st, "rmsnorm") == 5);
+			CHECK(count_cuda_graph_nodes(st, "add_residual_rmsnorm") == 3);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->live_graphs == 0);
+		CHECK(get_state()->live_graph_execs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+	}
+
+	/* 2. Cohere Command-R: no-bias LayerNorm, 2D QK-LN, parallel attn+FFN, logit_scale + softcap. */
+	{
+		const uint32_t d = 64u, nh = 4u, nkv = 2u, hd = 16u, d_ff = 96u;
+		const uint32_t vocab = 64u, n_layers = 2u;
+		TempFile tf;
+		cinder::test_synth::MiniGgufWriter w;
+		w.add_str("general.architecture", "command-r");
+		w.add_u32("command-r.block_count", n_layers);
+		w.add_u32("command-r.context_length", 128u);
+		w.add_u32("command-r.embedding_length", d);
+		w.add_u32("command-r.feed_forward_length", d_ff);
+		w.add_u32("command-r.attention.head_count", nh);
+		w.add_u32("command-r.attention.head_count_kv", nkv);
+		w.add_u32("command-r.attention.key_length", hd);
+		w.add_u32("command-r.attention.value_length", hd);
+		w.add_u32("command-r.rope.dimension_count", hd);
+		w.add_f32("command-r.rope.freq_base", 10000.0f);
+		w.add_f32("command-r.attention.layer_norm_epsilon", 1e-5f);
+		w.add_f32("command-r.logit_scale", 0.0625f);
+
+		std::mt19937 rng(9202u);
+		const uint32_t q_dim = nh * hd;
+		const uint32_t kv_dim = nkv * hd;
+		w.add_f32_tensor("token_embd.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		w.add_f32_tensor("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			w.add_f32_tensor(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "attn_q.weight", {d, q_dim},
+			                 cinder::test_synth::rvec(rng, d * q_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_k.weight", {d, kv_dim},
+			                 cinder::test_synth::rvec(rng, d * kv_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_v.weight", {d, kv_dim},
+			                 cinder::test_synth::rvec(rng, d * kv_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_output.weight", {q_dim, d},
+			                 cinder::test_synth::rvec(rng, q_dim * d, 0.05f));
+			w.add_f32_tensor(p + "attn_q_norm.weight", {hd, nh},
+			                 std::vector<float>(q_dim, 1.0f));
+			w.add_f32_tensor(p + "attn_k_norm.weight", {hd, nkv},
+			                 std::vector<float>(kv_dim, 1.0f));
+			w.add_f32_tensor(p + "ffn_gate.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.05f));
+			w.add_f32_tensor(p + "ffn_up.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.05f));
+			w.add_f32_tensor(p + "ffn_down.weight", {d_ff, d},
+			                 cinder::test_synth::rvec(rng, d_ff * d, 0.05f));
+		}
+		CHECK(w.write(tf.path));
+
+		GgufFile gguf;
+		ModelConfig cfg;
+		CHECK(gguf.open(tf.path) == 0);
+		CHECK(gguf.parse_model_config(cfg) == 0);
+		CHECK(cfg.arch == ArchKind::Cohere);
+		CHECK(cfg.use_layer_norm && cfg.parallel_attn_ffn &&
+		      cfg.qk_norm_per_head_layernorm);
+		cfg.final_logit_softcap = 30.0f;
+
+		/* Eager prefill + batched decode + head paths (logit_scale + softcap). */
+		::setenv(kCudaGraphDisableEnv, "1", 1);
+		reset_state();
+		{
+			auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+			CHECK(cu != nullptr);
+			CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+			CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 2u, 128u, KvCacheType::F16,
+			                                         KvCacheType::F16}) == 0);
+			mock_cuda_state *st = get_state();
+			st->launch_log_count = 0;
+			const int32_t prompt[4] = {1, 2, 3, 4};
+			CHECK(cu->embed_tokens(prompt, 4u) == 0);
+			CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0);
+			CHECK(count_cuda_launches(st, "layernorm_rows_f32") == 2);
+			CHECK(count_cuda_launches(st, "layernorm_heads_2d_f32") == 4);
+			CHECK(count_cuda_launches(st, "add_residual_rmsnorm") == 0);
+
+			st->launch_log_count = 0;
+			const int32_t btoks[2] = {5, 6};
+			const BatchItem bitems[2] = {{0u, 4u}, {1u, 0u}};
+			CHECK(cu->reserve_batch_kv_blocks(bitems, 2u) == 0);
+			CHECK(cu->embed_tokens(btoks, 2u) == 0);
+			CHECK(cu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0);
+			CHECK(count_cuda_launches(st, "layernorm_rows_f32") == 2);
+			CHECK(count_cuda_launches(st, "layernorm_heads_2d_f32") == 4);
+			CHECK(count_cuda_launches(st, "add_residual_rmsnorm") == 0);
+
+			st->launch_log_count = 0;
+			std::vector<float> logits(2u * vocab, 0.0f);
+			CHECK(cu->final_norm_and_lm_head(2u, false, logits.data()) == 0);
+			CHECK(count_cuda_launches(st, "layernorm_rows_f32") == 1);
+			CHECK(count_cuda_launches(st, "rmsnorm") == 0);
+			CHECK(count_cuda_launches(st, "vec_scale") == 1);
+			CHECK(count_cuda_launches(st, "logit_softcap") == 1);
+			CHECK(first_launch_idx(st, "vec_scale") >= 0 &&
+			      first_launch_idx(st, "logit_softcap") >
+			              first_launch_idx(st, "vec_scale"));
+
+			st->launch_log_count = 0;
+			std::vector<float> hidden(d, 0.25f);
+			std::vector<float> proj_logits(vocab, 0.0f);
+			CHECK(cu->project_hidden_to_logits(hidden.data(), 1u, proj_logits.data()) ==
+			      0);
+			CHECK(count_cuda_launches(st, "layernorm_rows_f32") == 1);
+			CHECK(count_cuda_launches(st, "rmsnorm") == 0);
+			CHECK(count_cuda_launches(st, "vec_scale") == 1);
+			CHECK(count_cuda_launches(st, "logit_softcap") == 1);
+			CHECK(first_launch_idx(st, "vec_scale") >= 0 &&
+			      first_launch_idx(st, "logit_softcap") >
+			              first_launch_idx(st, "vec_scale"));
+
+			st->launch_log_count = 0;
+			std::vector<float> last_h(d, 0.0f);
+			CHECK(cu->extract_last_hidden(1u, last_h.data()) == 0);
+			CHECK(count_cuda_launches(st, "layernorm_rows_f32") == 1);
+			CHECK(count_cuda_launches(st, "rmsnorm") == 0);
+			CHECK(count_cuda_launches(st, "vec_scale") == 0);
+			CHECK(count_cuda_launches(st, "logit_softcap") == 0);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* CUDA Graph capture + replay. */
+		::unsetenv(kCudaGraphDisableEnv);
+		reset_state();
+		{
+			auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+			CHECK(cu != nullptr);
+			CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+			CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 1u, 128u, KvCacheType::F16,
+			                                         KvCacheType::F16}) == 0);
+			for (uint32_t p = 0u; p < 2u; p++) {
+				const int32_t tok = static_cast<int32_t>(p + 2u);
+				CHECK(cu->embed_tokens(&tok, 1u) == 0);
+				CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, p, 1u) == 0);
+			}
+			mock_cuda_state *st = get_state();
+			CHECK(st->captures == 1);
+			CHECK(st->graph_launches == 2);
+			CHECK(st->illegal_capture_ops == 0);
+			CHECK(count_cuda_graph_nodes(st, "layernorm_rows_f32") == 2);
+			CHECK(count_cuda_graph_nodes(st, "layernorm_heads_2d_f32") == 4);
+			CHECK(count_cuda_graph_nodes(st, "add_residual_rmsnorm") == 0);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->live_graphs == 0);
+		CHECK(get_state()->live_graph_execs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+	}
+
+	/* 3. Cohere Command-A (cohere2): SWA+RoPE on layers 0..2, Full+NoPE on layer 3, CUDA Graph. */
+	{
+		const uint32_t d = 64u, nh = 4u, nkv = 2u, hd = 16u, d_ff = 96u;
+		const uint32_t vocab = 64u, n_layers = 4u;
+		TempFile tf;
+		cinder::test_synth::MiniGgufWriter w;
+		w.add_str("general.architecture", "cohere2");
+		w.add_u32("cohere2.block_count", n_layers);
+		w.add_u32("cohere2.context_length", 128u);
+		w.add_u32("cohere2.embedding_length", d);
+		w.add_u32("cohere2.feed_forward_length", d_ff);
+		w.add_u32("cohere2.attention.head_count", nh);
+		w.add_u32("cohere2.attention.head_count_kv", nkv);
+		w.add_u32("cohere2.attention.key_length", hd);
+		w.add_u32("cohere2.attention.value_length", hd);
+		w.add_u32("cohere2.rope.dimension_count", hd);
+		w.add_f32("cohere2.rope.freq_base", 10000.0f);
+		w.add_f32("cohere2.attention.layer_norm_epsilon", 1e-5f);
+		w.add_f32("cohere2.logit_scale", 0.125f);
+		w.add_u32("cohere2.attention.sliding_window", 4u);
+		w.add_u32("cohere2.attention.sliding_window_pattern", 4u);
+
+		std::mt19937 rng(9303u);
+		const uint32_t q_dim = nh * hd;
+		const uint32_t kv_dim = nkv * hd;
+		w.add_f32_tensor("token_embd.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		w.add_f32_tensor("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor("output.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			w.add_f32_tensor(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "attn_q.weight", {d, q_dim},
+			                 cinder::test_synth::rvec(rng, d * q_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_k.weight", {d, kv_dim},
+			                 cinder::test_synth::rvec(rng, d * kv_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_v.weight", {d, kv_dim},
+			                 cinder::test_synth::rvec(rng, d * kv_dim, 0.05f));
+			w.add_f32_tensor(p + "attn_output.weight", {q_dim, d},
+			                 cinder::test_synth::rvec(rng, q_dim * d, 0.05f));
+			w.add_f32_tensor(p + "ffn_gate.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.05f));
+			w.add_f32_tensor(p + "ffn_up.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.05f));
+			w.add_f32_tensor(p + "ffn_down.weight", {d_ff, d},
+			                 cinder::test_synth::rvec(rng, d_ff * d, 0.05f));
+		}
+		CHECK(w.write(tf.path));
+
+		GgufFile gguf;
+		ModelConfig cfg;
+		CHECK(gguf.open(tf.path) == 0);
+		CHECK(gguf.parse_model_config(cfg) == 0);
+		CHECK(cfg.arch == ArchKind::Cohere);
+		CHECK(cfg.is_swa_layer(0u) && cfg.is_swa_layer(2u) && !cfg.is_swa_layer(3u));
+		CHECK(cfg.layer_uses_rope(0u) && !cfg.layer_uses_rope(3u));
+
+		::unsetenv(kCudaGraphDisableEnv);
+		reset_state();
+		{
+			auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+			CHECK(cu != nullptr);
+			CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+			CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 1u, 128u, KvCacheType::F16,
+			                                         KvCacheType::F16}) == 0);
+			for (uint32_t p = 0u; p < 2u; p++) {
+				const int32_t tok = static_cast<int32_t>(p + 3u);
+				CHECK(cu->embed_tokens(&tok, 1u) == 0);
+				CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, p, 1u) == 0);
+			}
+			mock_cuda_state *st = get_state();
+			CHECK(st->captures == 1);
+			CHECK(st->graph_launches == 2);
+			CHECK(st->illegal_capture_ops == 0);
+			CHECK(count_cuda_graph_nodes(st, "layernorm_rows_f32") == 4);
+			CHECK(count_cuda_graph_nodes(st, "rope_apply_ind") == 6);
+			CHECK(count_cuda_graph_nodes(st, "add_residual_rmsnorm") == 0);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->live_graphs == 0);
+		CHECK(get_state()->live_graph_execs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+	}
+}
+
 void run_tests(const std::string &mock_path)
 {
 	void *dl = dlopen(mock_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -1594,6 +1986,7 @@ void run_tests(const std::string &mock_path)
 	test_cuda_gptoss_smoke(mock_path, get_state, reset_state);
 	test_cuda_llama4_smoke(mock_path, get_state, reset_state);
 	test_cuda_gemma4_smoke(mock_path, get_state, reset_state);
+	test_cuda_ws1d_smoke(mock_path, get_state, reset_state);
 
 	if (g_failures == 0) {
 		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");

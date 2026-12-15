@@ -329,6 +329,55 @@ int run_prefill_and_decode(ComputeBackend &b, const ModelConfig &cfg,
 	return b.final_norm_and_lm_head(1u, true, decode_logits.data());
 }
 
+int run_two_slot_batched_decode(ComputeBackend &b, const ModelConfig &cfg,
+                                const std::vector<int32_t> &slot0_prefill,
+                                const std::vector<int32_t> &slot1_prefill,
+                                const std::vector<std::pair<int32_t, int32_t>> &batched_steps,
+                                std::vector<float> &batched_logits)
+{
+	auto prefill_slot = [&](uint32_t slot, const std::vector<int32_t> &toks) -> int {
+		const uint32_t np = static_cast<uint32_t>(toks.size());
+		std::vector<BatchItem> items(np);
+		for (uint32_t i = 0u; i < np; i++)
+			items[i] = BatchItem{slot, i};
+		int rc = b.reserve_batch_kv_blocks(items.data(), np);
+		if (rc != 0)
+			return rc;
+		rc = b.embed_tokens(toks.data(), np);
+		if (rc != 0)
+			return rc;
+		return b.run_layer_range_slot(0u, cfg.n_layers, slot, 0u, np);
+	};
+
+	int rc = prefill_slot(0u, slot0_prefill);
+	if (rc != 0)
+		return rc;
+	rc = prefill_slot(1u, slot1_prefill);
+	if (rc != 0)
+		return rc;
+
+	uint32_t pos0 = static_cast<uint32_t>(slot0_prefill.size());
+	uint32_t pos1 = static_cast<uint32_t>(slot1_prefill.size());
+	for (const auto &step : batched_steps) {
+		const BatchItem items[2] = {{0u, pos0}, {1u, pos1}};
+		const int32_t toks[2] = {step.first, step.second};
+		rc = b.reserve_batch_kv_blocks(items, 2u);
+		if (rc != 0)
+			return rc;
+		rc = b.embed_tokens(toks, 2u);
+		if (rc != 0)
+			return rc;
+		rc = b.run_layer_range_batched(0u, cfg.n_layers, items, 2u);
+		if (rc != 0)
+			return rc;
+		pos0++;
+		pos1++;
+	}
+
+	batched_logits.resize(2u * static_cast<size_t>(cfg.vocab_size));
+	return b.final_norm_and_lm_head(2u, false, batched_logits.data());
+}
+
 /* -------------------------------------------------------------------------- */
 /* Test 1: MiniMax-M2 (full-dim QK-norm, partial NeoX RoPE, noaux_tc MoE,     */
 /*         HIP Graph capture, PrefixCache, ExpertSplit)                       */
@@ -459,6 +508,32 @@ void test_minimax_m2_hip()
 		                          ")");
 		CHECK(eh < 1e-3f, std::string("MiniMax-M2 extract_last_hidden parity (diff=") +
 		                          std::to_string(eh) + ")");
+	}
+
+	/* 2-slot batched decode parity (distinct sequence positions) */
+	{
+		const std::vector<int32_t> s0 = {3, 7, 15, 29};
+		const std::vector<int32_t> s1 = {11, 41};
+		const std::vector<std::pair<int32_t, int32_t>> steps = {{5, 19}, {31, 47}};
+		auto cpu_b = create_cpu_backend();
+		auto hip_b = make_hip();
+		CHECK(cpu_b && hip_b, "create CPU/HIP backends for MiniMax-M2 batched parity");
+		if (cpu_b && hip_b) {
+			CHECK(load_and_alloc(*cpu_b, *store, cfg, 128u, 2u, 16u,
+			                     KvCacheType::F16) == 0,
+			      "CPU load MiniMax-M2 batched");
+			CHECK(load_and_alloc(*hip_b, *store, cfg, 128u, 2u, 16u,
+			                     KvCacheType::F16) == 0,
+			      "HIP load MiniMax-M2 batched");
+			std::vector<float> cpu_bl, hip_bl;
+			CHECK(run_two_slot_batched_decode(*cpu_b, cfg, s0, s1, steps, cpu_bl) == 0,
+			      "CPU run MiniMax-M2 2-slot batched");
+			CHECK(run_two_slot_batched_decode(*hip_b, cfg, s0, s1, steps, hip_bl) == 0,
+			      "HIP run MiniMax-M2 2-slot batched");
+			const float eb = max_abs_diff(hip_bl, cpu_bl);
+			CHECK(eb < 1e-3f, "MiniMax-M2 2-slot batched decode parity (diff=" +
+			                          std::to_string(eb) + ")");
+		}
 	}
 
 	/* DualGpuEngine: SingleHip (with HIP Graph) + PrefixCache (RAM & SSD) + ExpertSplit */
@@ -709,6 +784,32 @@ void test_command_r_hip()
 			                              std::to_string(hs_err) + ")");
 		}
 	}
+
+	/* 2-slot batched decode parity (distinct positions, par_norm_buf_ -> run_full_attention_batched) */
+	{
+		const std::vector<int32_t> s0 = {5, 19, 102, 411, 900};
+		const std::vector<int32_t> s1 = {27, 255};
+		const std::vector<std::pair<int32_t, int32_t>> steps = {{1024, 3001}, {1500, 77}};
+		auto cpu_b = create_cpu_backend();
+		auto hip_b = make_hip();
+		CHECK(cpu_b && hip_b, "create CPU/HIP backends for Command-R batched parity");
+		if (cpu_b && hip_b) {
+			CHECK(load_and_alloc(*cpu_b, *store, cfg, 128u, 2u, 16u,
+			                     KvCacheType::F16) == 0,
+			      "CPU load Command-R batched");
+			CHECK(load_and_alloc(*hip_b, *store, cfg, 128u, 2u, 16u,
+			                     KvCacheType::F16) == 0,
+			      "HIP load Command-R batched");
+			std::vector<float> cpu_bl, hip_bl;
+			CHECK(run_two_slot_batched_decode(*cpu_b, cfg, s0, s1, steps, cpu_bl) == 0,
+			      "CPU run Command-R 2-slot batched");
+			CHECK(run_two_slot_batched_decode(*hip_b, cfg, s0, s1, steps, hip_bl) == 0,
+			      "HIP run Command-R 2-slot batched");
+			const float eb = max_abs_diff(hip_bl, cpu_bl);
+			CHECK(eb < 1e-3f, "Command-R 2-slot batched decode parity (diff=" +
+			                          std::to_string(eb) + ")");
+		}
+	}
 }
 
 /* -------------------------------------------------------------------------- */
@@ -828,6 +929,32 @@ void test_command_a_hip()
 		CHECK(ed < 1e-3f, std::string("Command-A SWA+NoPE decode parity (graphs=") +
 		                          (graphs ? "1" : "0") + ", diff=" + std::to_string(ed) +
 		                          ")");
+	}
+
+	/* 2-slot batched decode parity with slot 0 past sliding_window (pos=6 > 4) and slot 1 inside (pos=2 < 4) */
+	{
+		const std::vector<int32_t> s0 = {4, 9, 14, 21, 27, 33};
+		const std::vector<int32_t> s1 = {6, 17};
+		const std::vector<std::pair<int32_t, int32_t>> steps = {{39, 52}, {12, 45}};
+		auto cpu_b = create_cpu_backend();
+		auto hip_b = make_hip();
+		CHECK(cpu_b && hip_b, "create CPU/HIP backends for Command-A batched parity");
+		if (cpu_b && hip_b) {
+			CHECK(load_and_alloc(*cpu_b, *store, cfg, 128u, 2u, 16u,
+			                     KvCacheType::F16) == 0,
+			      "CPU load Command-A batched");
+			CHECK(load_and_alloc(*hip_b, *store, cfg, 128u, 2u, 16u,
+			                     KvCacheType::F16) == 0,
+			      "HIP load Command-A batched");
+			std::vector<float> cpu_bl, hip_bl;
+			CHECK(run_two_slot_batched_decode(*cpu_b, cfg, s0, s1, steps, cpu_bl) == 0,
+			      "CPU run Command-A 2-slot batched");
+			CHECK(run_two_slot_batched_decode(*hip_b, cfg, s0, s1, steps, hip_bl) == 0,
+			      "HIP run Command-A 2-slot batched");
+			const float eb = max_abs_diff(hip_bl, cpu_bl);
+			CHECK(eb < 1e-3f, "Command-A 2-slot batched decode parity (diff=" +
+			                          std::to_string(eb) + ")");
+		}
 	}
 
 	/* DualGpuEngine LayerSplit (both Hip->Cpu and Cpu->Hip) across pos > sliding_window */
