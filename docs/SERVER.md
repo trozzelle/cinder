@@ -367,7 +367,7 @@ role = "stt"                  # auto | chat | embed | rerank | stt (alias: audio
 max_audio_bytes = 26214400    # 1 MiB..256 MiB (Whisper STT models)
 max_audio_seconds = 7200      # 1..28800 (Whisper STT models)
 max_tts_chars = 4096          # 64..32768 (Qwen3-TTS models)
-max_tts_seconds = 180         # 5..1800 (Qwen3-TTS models)
+max_tts_seconds = 300         # 1..1800 (Qwen3-TTS models)
 ```
 
 The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and scales its proxy body limit dynamically from the largest configured `max_video_bytes` or `max_audio_bytes` across models (minimum 128 MiB) so base64 images, PDFs, videos, and multipart audio uploads pass through. Under `auto_policy = "hip-first"`, `stt` and `tts` models (including auto-detected `ModelTask::SpeechToText` and `ModelTask::TextToSpeech` checkpoints) follow the same Metal-first auxiliary placement default as `embed` and `rerank` unless overridden by `mode` or per-model `auto_policy`. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, `--pdf-dpi`, `--video-fps`, `--max-video-frames`, `--max-video-bytes`, `--max-audio-bytes`, `--max-audio-seconds`, `--max-tts-chars`, or `--max-tts-seconds`.

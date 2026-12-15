@@ -19,7 +19,11 @@
 #include "tts_backend.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -872,30 +876,70 @@ int main(int argc, char **argv)
 									break;
 							}
 						} else {
-							std::ifstream inf(tts_file,
-							                  std::ios::binary);
-							if (!inf) {
+							const int tfd = ::open(
+								tts_file.c_str(),
+								O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+							if (tfd < 0) {
 								std::fprintf(
 									stderr,
 									"Error opening TTS input "
-									"file '%s'\n",
-									tts_file.c_str());
+									"file '%s': %s\n",
+									tts_file.c_str(),
+									std::strerror(errno));
 								return 1;
 							}
+							struct stat tst;
+							std::memset(&tst, 0, sizeof(tst));
+							if (::fstat(tfd, &tst) != 0) {
+								const int e = errno;
+								::close(tfd);
+								std::fprintf(
+									stderr,
+									"Error stating TTS input "
+									"file '%s': %s\n",
+									tts_file.c_str(),
+									std::strerror(e));
+								return 1;
+							}
+							if (S_ISDIR(tst.st_mode) ||
+							    !S_ISREG(tst.st_mode)) {
+								::close(tfd);
+								std::fprintf(
+									stderr,
+									"Error: TTS input path "
+									"'%s' must be a regular "
+									"file\n",
+									tts_file.c_str());
+								return 2;
+							}
 							char buf[4096];
-							while (inf.good()) {
-								inf.read(buf, sizeof(buf));
-								const std::streamsize got =
-									inf.gcount();
-								if (got > 0)
-									input_text.append(
-										buf,
-										static_cast<size_t>(
-											got));
+							for (;;) {
+								const ssize_t got = ::read(
+									tfd, buf, sizeof(buf));
+								if (got < 0) {
+									if (errno == EINTR)
+										continue;
+									const int e = errno;
+									::close(tfd);
+									std::fprintf(
+										stderr,
+										"Error reading TTS "
+										"input file '%s': "
+										"%s\n",
+										tts_file.c_str(),
+										std::strerror(e));
+									return 1;
+								}
+								if (got == 0)
+									break;
+								input_text.append(
+									buf,
+									static_cast<size_t>(got));
 								if (input_text.size() >
 								    opts.max_tts_chars + 1u)
 									break;
 							}
+							::close(tfd);
 						}
 					}
 					if (input_text.empty()) {

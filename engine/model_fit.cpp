@@ -973,9 +973,23 @@ int inspect_model_footprint_store(const ModelStore &store,
 		if (dec_arch.open_weights_only(cfg.tts.speech_tokenizer_dir) == 0) {
 			for (const auto &kv : dec_arch.raw_tensors()) {
 				uint64_t elems = 1u;
-				for (uint64_t d : kv.second.shape)
-					elems *= d;
-				total_bytes += elems * sizeof(float);
+				bool overflow = false;
+				for (uint64_t d : kv.second.shape) {
+					if (__builtin_mul_overflow(elems, d, &elems)) {
+						overflow = true;
+						break;
+					}
+				}
+				uint64_t tbytes = 0u;
+				if (!overflow &&
+				    !__builtin_mul_overflow(
+					    elems, static_cast<uint64_t>(sizeof(float)), &tbytes)) {
+					uint64_t sum = 0u;
+					if (!__builtin_add_overflow(total_bytes, tbytes, &sum))
+						total_bytes = sum;
+					else
+						total_bytes = std::numeric_limits<uint64_t>::max();
+				}
 			}
 		} else {
 			const std::string dec_path =

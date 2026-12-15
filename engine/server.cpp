@@ -5997,6 +5997,11 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 	job->req.seed = seed;
 	job->req.has_seed = has_seed;
 
+	const uint32_t out_sample_rate =
+		(tts_engine_ && tts_engine_->config().output_sample_rate > 0u)
+			? tts_engine_->config().output_sample_rate
+			: 24000u;
+
 	bool stream_started = false;
 	bool stream_ok = true;
 	std::vector<uint8_t> pcm_wire;
@@ -6015,8 +6020,8 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 				}
 				if (fmt == TtsAudioFormat::Wav) {
 					std::vector<uint8_t> wav_hdr;
-					audio_write_wav_header(24000u, 1u, 0u, /*streaming=*/true,
-					                       wav_hdr);
+					audio_write_wav_header(out_sample_rate, 1u, 0u,
+					                       /*streaming=*/true, wav_hdr);
 					if (!send_chunk(fd, std::string_view(
 								    reinterpret_cast<const char *>(
 									    wav_hdr.data()),
@@ -6081,7 +6086,8 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 				return;
 			if (fmt == TtsAudioFormat::Wav) {
 				std::vector<uint8_t> wav_hdr;
-				audio_write_wav_header(24000u, 1u, 0u, /*streaming=*/true, wav_hdr);
+				audio_write_wav_header(out_sample_rate, 1u, 0u, /*streaming=*/true,
+				                       wav_hdr);
 				if (!send_chunk(fd, std::string_view(reinterpret_cast<const char *>(
 									     wav_hdr.data()),
 				                                     wav_hdr.size())))
