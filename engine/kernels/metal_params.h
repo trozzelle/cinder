@@ -1774,6 +1774,67 @@ struct MatmulBlocksParams {
 	cinder_u32 pad2;
 };
 
+struct Dflash2CaptureTapParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d_model;
+	cinder_u32 row_stride;
+	cinder_u32 col_offset;
+};
+
+struct Dflash2HeadNormRopeParams {
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float      eps;
+	cinder_u32 pos0;
+	float      rope_theta;
+	cinder_u32 has_norm;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct Dflash2RingStoreParams {
+	cinder_u32 n_rows;
+	cinder_u32 kv_dim;
+	cinder_u32 first_pos;
+	cinder_u32 kv_cap;
+};
+
+struct Dflash2CausalConvParams {
+	cinder_u32 hidden;
+	cinder_u32 group_size;
+	cinder_u32 taps;
+	cinder_u32 side;
+};
+
+struct Dflash2SwGqaAttnParams {
+	cinder_u32 block_rows;
+	cinder_u32 n_head;
+	cinder_u32 n_kv;
+	cinder_u32 head_dim;
+	cinder_u32 win_start;
+	cinder_u32 win_len;
+	cinder_u32 kv_cap;
+	cinder_u32 sliding_window;
+	cinder_u32 is_causal;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct Dflash2SelectorTopkParams {
+	cinder_u32 V;
+	cinder_u32 K;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct Dflash2SelectorGreedyParams {
+	cinder_u32 anchor_token;
+	cinder_u32 n_draft;
+	cinder_u32 K;
+	cinder_u32 R;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1885,6 +1946,20 @@ static_assert(sizeof(HeadScreenDraft2bParams) % 16u == 0u,
               "HeadScreenDraft2bParams must be 16-byte multiple");
 static_assert(sizeof(MatmulBlocksParams) % 16u == 0u,
               "MatmulBlocksParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2CaptureTapParams) % 16u == 0u,
+              "Dflash2CaptureTapParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2HeadNormRopeParams) % 16u == 0u,
+              "Dflash2HeadNormRopeParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2RingStoreParams) % 16u == 0u,
+              "Dflash2RingStoreParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2CausalConvParams) % 16u == 0u,
+              "Dflash2CausalConvParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2SwGqaAttnParams) % 16u == 0u,
+              "Dflash2SwGqaAttnParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2SelectorTopkParams) % 16u == 0u,
+              "Dflash2SelectorTopkParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2SelectorGreedyParams) % 16u == 0u,
+              "Dflash2SelectorGreedyParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

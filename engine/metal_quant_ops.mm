@@ -3022,4 +3022,30 @@ int MetalQuantRegistry::encode_moe_grouped_down(id<MTLComputeCommandEncoder> enc
 					      matmul_path, max_sorted_rows);
 }
 
+int make_f16_metal_weight(id<MTLBuffer> buf, uint32_t K, uint32_t R, MetalWeight &out)
+{
+	out.release();
+	if (buf == nil || K == 0u || R == 0u)
+		return -EINVAL;
+	const uint64_t row_bytes64 = static_cast<uint64_t>(K) * sizeof(uint16_t);
+	uint64_t       plane_bytes64 = 0u;
+	if (row_bytes64 > std::numeric_limits<uint32_t>::max() ||
+	    __builtin_mul_overflow(static_cast<uint64_t>(R), row_bytes64, &plane_bytes64) ||
+	    plane_bytes64 > std::numeric_limits<size_t>::max() ||
+	    [buf length] < static_cast<NSUInteger>(plane_bytes64)) {
+		return -EINVAL;
+	}
+	out.format           = WeightFormat::GgmlBlock;
+	out.type             = GgmlType::F16;
+	out.n_planes         = 1u;
+	out.plane_dtypes[0]  = PlaneDtype::RawBlock;
+	out.plane_layouts[0] = PlaneLayout::RowMajor;
+	out.bufs[0]          = buf;
+	out.row_bytes[0]     = static_cast<uint32_t>(row_bytes64);
+	out.plane_bytes[0]   = static_cast<size_t>(plane_bytes64);
+	out.K                = K;
+	out.R                = R;
+	return 0;
+}
+
 } /* namespace cinder */

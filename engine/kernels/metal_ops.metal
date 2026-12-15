@@ -34,6 +34,7 @@ using namespace metal;
 #include "inkling2_ops.metal"
 #include "lora_ops.metal"
 #include "head_screen_ops.metal"
+#include "dflash2_ops.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 2. rmsnorm: per-row RMSNorm (supports in-place and x_elem_offset)          */

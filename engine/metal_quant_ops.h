@@ -508,6 +508,12 @@ private:
 	bool metal4_mpp_ = false;
 };
 
+/*
+ * Populate a 1-plane dense row-major F16 MetalWeight descriptor [R, K] adopting
+ * an already-retained MTLBuffer (caller transfers its +1 retain to MetalWeight).
+ */
+int make_f16_metal_weight(id<MTLBuffer> buf, uint32_t K, uint32_t R, MetalWeight &out);
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_METAL_QUANT_OPS_H */
