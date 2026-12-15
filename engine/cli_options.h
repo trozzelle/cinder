@@ -48,6 +48,10 @@ inline bool parse_draft_mode(const std::string &s, DraftMode &out)
 	if (s == "mtp")      { out = DraftMode::Mtp;      return true; }
 	if (s == "dflash2")  { out = DraftMode::DFlash2;  return true; }
 	if (s == "ngram")    { out = DraftMode::Ngram;    return true; }
+	if (s == "eagle3") {
+		out = DraftMode::Eagle3;
+		return true;
+	}
 	return false;
 }
 
@@ -280,6 +284,13 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		const char *v = require_arg("--dflash2-model");
 		if (!v) return -1;
 		opts.dflash2_model_path = v;
+		return 1;
+	}
+	if (arg == "--eagle3-model") {
+		const char *v = require_arg("--eagle3-model");
+		if (!v)
+			return -1;
+		opts.eagle3_model_path = v;
 		return 1;
 	}
 	if (arg == "--draft-hybrid-agree") {

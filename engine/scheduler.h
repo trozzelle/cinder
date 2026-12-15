@@ -100,9 +100,12 @@ using GpuChoice = BackendKind;
 
 enum class DraftMode : uint32_t {
 	External = 0, /* Separate draft GGUF (e.g. Qwen3.5-0.8B -> 9B/27B) */
-	Mtp      = 1, /* Native nextn MTP block (embedded or separate mtp GGUF) */
-	DFlash2  = 2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
-	Ngram    = 3, /* Zero-weight standalone prompt-copy n-gram drafter (single-GPU, all backends) */
+	Mtp = 1,      /* Native nextn MTP block (embedded or separate mtp GGUF) */
+	DFlash2 =
+		2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
+	Ngram = 3, /* Zero-weight standalone prompt-copy n-gram drafter (single-GPU, all backends) */
+	Eagle3 =
+		4, /* Native EAGLE-3 autoregressive hidden-state drafter (single-GPU, --eagle3-model) */
 };
 
 /* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
@@ -118,6 +121,7 @@ struct EngineOptions {
 	std::string draft_model_path;
 	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */
 	std::string dflash2_model_path; /* DFlash2DraftModel checkpoint directory (--draft-mode dflash2) */
+	std::string eagle3_model_path;  /* EAGLE-3 checkpoint directory (--draft-mode eagle3) */
 
 	/* Layer-split options */
 	uint32_t  split_layer        = 0;     /* 0 = auto VRAM + bandwidth aware */
@@ -294,14 +298,14 @@ struct LoadedLoraInfo {
 
 /*
  * Rows of the largest verify pass one speculative round can run: the anchor plus the neural drafts, or a prompt-copy
- * continuation up to hybrid_draft.max_verify_window (MTP and DFlash2 only; an external draft model verifies exactly
- * its own drafts). Sizes the recurrent history ring, the draft / verify scratch and the VRAM estimates.
+ * continuation up to hybrid_draft.max_verify_window (MTP, DFlash2 and EAGLE-3; an external draft model verifies
+ * exactly its own drafts). Sizes the recurrent history ring, the draft / verify scratch and the VRAM estimates.
  */
 inline uint32_t spec_max_verify_rows(const EngineOptions &o)
 {
-	const bool hybrid =
-		o.hybrid_draft.enable_prompt_copy &&
-		(o.draft_mode == DraftMode::Mtp || o.draft_mode == DraftMode::DFlash2);
+	const bool hybrid = o.hybrid_draft.enable_prompt_copy &&
+	                    (o.draft_mode == DraftMode::Mtp || o.draft_mode == DraftMode::DFlash2 ||
+	                     o.draft_mode == DraftMode::Eagle3);
 	return std::max<uint32_t>(o.draft_tokens, hybrid ? o.hybrid_draft.max_verify_window : 0u) + 1u;
 }
 
@@ -765,11 +769,13 @@ private:
 	std::unique_ptr<ComputeBackend> primary_;   /* single / first / prefill / target / expert-primary */
 	std::unique_ptr<ComputeBackend> secondary_; /* second / decode / draft / expert-worker */
 	/*
-	 * Speculative MTP / DFlash2 with draft_gpu == target_gpu: one backend loads the target plus its embedded MTP block
-	 * (or the DFlash2 sidecar), secondary_ stays null and the draft side runs through draft_backend().
+	 * Speculative MTP / DFlash2 / EAGLE-3 with draft_gpu == target_gpu: one backend loads the target plus its embedded
+	 * MTP block (or the DFlash2 / EAGLE-3 sidecar), secondary_ stays null and the draft side runs through draft_backend().
 	 */
 	bool                            same_gpu_spec_ = false;
 	std::vector<uint32_t>           dflash2_tap_layers_; /* target_layer_ids of the DFlash2 checkpoint (tap capture) */
+	std::vector<uint32_t>
+		eagle3_tap_layers_; /* resolved target tap layer IDs for EAGLE-3 (tap capture) */
 	SpecHoldCostCurve               spec_hold_cost_curve_{}; /* shared empirical verify/draft cost curve */
 
 	mutable std::mutex              kv_stats_mu_;

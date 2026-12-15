@@ -2456,10 +2456,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 	std::string draft_model_ref = m_ptr->draft_model;
 	std::string mtp_model_ref = m_ptr->mtp_model;
 	std::string dflash2_model_ref = m_ptr->dflash2_model;
+	std::string eagle3_model_ref = m_ptr->eagle3_model;
 	std::string cur_model_path = m_ptr->model_path;
 	std::string cur_draft_path = m_ptr->draft_model_path;
 	std::string cur_mtp_path = m_ptr->mtp_model_path;
 	std::string cur_dflash2_path = m_ptr->dflash2_model_path;
+	std::string cur_eagle3_path = m_ptr->eagle3_model_path;
 	std::string mmproj_ref = m_ptr->mmproj;
 	std::string cur_mmproj_path = m_ptr->mmproj_path;
 	std::optional<RouterProfile> profile_copy;
@@ -2481,10 +2483,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 					draft_model_ref = entry.draft_model;
 					mtp_model_ref = entry.mtp_model;
 					dflash2_model_ref = entry.dflash2_model;
+					eagle3_model_ref = entry.eagle3_model;
 					cur_model_path = entry.model_path;
 					cur_draft_path = entry.draft_model_path;
 					cur_mtp_path = entry.mtp_model_path;
 					cur_dflash2_path = entry.dflash2_model_path;
+					cur_eagle3_path = entry.eagle3_model_path;
 					mmproj_ref = entry.mmproj;
 					cur_mmproj_path = entry.mmproj_path;
 					break;
@@ -2526,7 +2530,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			};
 
 			std::string resolved_model, resolved_draft, resolved_mtp, resolved_dflash2,
-				resolved_mmproj, pull_err;
+				resolved_eagle3, resolved_mmproj, pull_err;
 			if (!pull_if_unresolved(model_ref, cur_model_path, resolved_model,
 			                        pull_err) ||
 			    !pull_if_unresolved(draft_model_ref, cur_draft_path, resolved_draft,
@@ -2535,6 +2539,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 			                        pull_err) ||
 			    !pull_if_unresolved(dflash2_model_ref, cur_dflash2_path,
 			                        resolved_dflash2, pull_err) ||
+			    !pull_if_unresolved(eagle3_model_ref, cur_eagle3_path, resolved_eagle3,
+			                        pull_err) ||
 			    !pull_if_unresolved(mmproj_ref, cur_mmproj_path, resolved_mmproj,
 			                        pull_err)) {
 				send_error_envelope(client_fd, 502, err_env, "server_error",
@@ -2562,6 +2568,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 						if (entry.dflash2_model_path.empty() &&
 						    !resolved_dflash2.empty())
 							entry.dflash2_model_path = resolved_dflash2;
+						if (entry.eagle3_model_path.empty() &&
+						    !resolved_eagle3.empty())
+							entry.eagle3_model_path = resolved_eagle3;
 						if (entry.mmproj_path.empty() && !resolved_mmproj.empty())
 							entry.mmproj_path = resolved_mmproj;
 						entry.pending_pull = false;

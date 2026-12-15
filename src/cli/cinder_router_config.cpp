@@ -360,7 +360,7 @@ bool parse_auto_policy_name(const std::string &s, AutoPolicy &out) { return pars
 
 bool parse_draft_mode_name(const std::string &s, std::string &out)
 {
-	if (s != "external" && s != "mtp" && s != "dflash2")
+	if (s != "external" && s != "mtp" && s != "dflash2" && s != "eagle3")
 		return false;
 	out = s;
 	return true;
@@ -599,6 +599,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--draft-model", "draft_model"},
 	{"--mtp-model", "mtp_model"},
 	{"--dflash2-model", "dflash2_model"},
+	{"--eagle3-model", "eagle3_model"},
 	{"--mmproj", "mmproj"},
 	{"--vision-gpu", "vision_gpu"},
 	{"--no-vision", "vision_gpu"},
@@ -833,6 +834,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "draft_model",
 	                                  "mtp_model",
 	                                  "dflash2_model",
+	                                  "eagle3_model",
 	                                  "mmproj",
 	                                  "vision_gpu",
 	                                  "allow_image_urls",
@@ -1031,8 +1033,8 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		if (has)
 			m.decode_gpu = g;
 	}
-	if (int rc = get_enum(d, t, "draft_mode", "external, mtp or dflash2", parse_draft_mode_name,
-	                      m.draft_mode, present))
+	if (int rc = get_enum(d, t, "draft_mode", "external, mtp, dflash2 or eagle3",
+	                      parse_draft_mode_name, m.draft_mode, present))
 		return rc;
 	if (int rc = get_enum(d, t, "weights", "none, auto, q8_0, fp8, q4_0, mlx8, mlx4 or mxfp4",
 	                      parse_weights_name, m.weights, present))
@@ -1125,6 +1127,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	bool has_draft_model = false;
 	bool has_mtp_model = false;
 	bool has_dflash2_model = false;
+	bool has_eagle3_model = false;
 	bool has_mmproj = false;
 	if (int rc = get_string(d, t, "draft_model", m.draft_model, has_draft_model))
 		return rc;
@@ -1132,27 +1135,20 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		return rc;
 	if (int rc = get_string(d, t, "dflash2_model", m.dflash2_model, has_dflash2_model))
 		return rc;
+	if (int rc = get_string(d, t, "eagle3_model", m.eagle3_model, has_eagle3_model))
+		return rc;
 	if (int rc = get_string(d, t, "mmproj", m.mmproj, has_mmproj))
 		return rc;
 
 	if (has_dflash2_model && m.dflash2_model.empty())
 		return d.fail(t.find("dflash2_model")->line, "'dflash2_model' must not be empty");
-	if (m.draft_mode == "dflash2") {
-		if (!has_dflash2_model) {
-			return d.fail(t.find("draft_mode")->line,
-			              "draft_mode = \"dflash2\" requires 'dflash2_model'");
-		}
-		if (has_draft_model && !m.draft_model.empty()) {
-			return d.fail(t.find("draft_model")->line,
-			              "'draft_model' cannot be used with draft_mode = \"dflash2\"");
-		}
-		if (has_mtp_model && !m.mtp_model.empty()) {
-			return d.fail(t.find("mtp_model")->line,
-			              "'mtp_model' cannot be used with draft_mode = \"dflash2\"");
-		}
+	if (has_eagle3_model && m.eagle3_model.empty())
+		return d.fail(t.find("eagle3_model")->line, "'eagle3_model' must not be empty");
+	auto validate_same_gpu_sidecar = [&](const char *mode_label) -> int {
 		if (m.mode_auto || m.mode != FitExecMode::Speculative) {
 			return d.fail(t.find("draft_mode")->line,
-			              "draft_mode = \"dflash2\" requires mode = \"speculative\"");
+			              std::string("draft_mode = \"") + mode_label +
+			                      "\" requires mode = \"speculative\"");
 		}
 		/* Resolve effective (target_gpu, draft_gpu) from extra_args -> first_gpu/second_gpu -> defaults. */
 		bool has_tg = false;
@@ -1193,12 +1189,54 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		}
 		if (eff_tg != eff_dg) {
 			return d.fail(t.find("draft_mode")->line,
-			              "draft_mode = \"dflash2\" requires matching --target-gpu and "
-			              "--draft-gpu (same device)");
+			              std::string("draft_mode = \"") + mode_label +
+			                      "\" requires matching --target-gpu and --draft-gpu "
+			                      "(same device)");
 		}
+		return 0;
+	};
+	if (m.draft_mode == "dflash2") {
+		if (!has_dflash2_model) {
+			return d.fail(t.find("draft_mode")->line,
+			              "draft_mode = \"dflash2\" requires 'dflash2_model'");
+		}
+		if (has_draft_model && !m.draft_model.empty()) {
+			return d.fail(t.find("draft_model")->line,
+			              "'draft_model' cannot be used with draft_mode = \"dflash2\"");
+		}
+		if (has_mtp_model && !m.mtp_model.empty()) {
+			return d.fail(t.find("mtp_model")->line,
+			              "'mtp_model' cannot be used with draft_mode = \"dflash2\"");
+		}
+		if (has_eagle3_model) {
+			return d.fail(
+				t.find("eagle3_model")->line,
+				"'eagle3_model' cannot be used with draft_mode = \"dflash2\"");
+		}
+		if (int rc = validate_same_gpu_sidecar("dflash2"))
+			return rc;
 	} else if (has_dflash2_model) {
 		return d.fail(t.find("dflash2_model")->line,
 		              "'dflash2_model' requires draft_mode = \"dflash2\"");
+	}
+	if (m.draft_mode == "eagle3") {
+		if (!has_eagle3_model) {
+			return d.fail(t.find("draft_mode")->line,
+			              "draft_mode = \"eagle3\" requires 'eagle3_model'");
+		}
+		if (has_draft_model && !m.draft_model.empty()) {
+			return d.fail(t.find("draft_model")->line,
+			              "'draft_model' cannot be used with draft_mode = \"eagle3\"");
+		}
+		if (has_mtp_model && !m.mtp_model.empty()) {
+			return d.fail(t.find("mtp_model")->line,
+			              "'mtp_model' cannot be used with draft_mode = \"eagle3\"");
+		}
+		if (int rc = validate_same_gpu_sidecar("eagle3"))
+			return rc;
+	} else if (has_eagle3_model) {
+		return d.fail(t.find("eagle3_model")->line,
+		              "'eagle3_model' requires draft_mode = \"eagle3\"");
 	}
 
 	/* Finally the filesystem: the checkpoint and optional draft / MTP / DFlash2 / projector refs. */
@@ -1222,6 +1260,9 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		return rc;
 	if (int rc = resolve_optional("dflash2_model", m.dflash2_model, m.dflash2_model_path,
 	                              has_dflash2_model))
+		return rc;
+	if (int rc = resolve_optional("eagle3_model", m.eagle3_model, m.eagle3_model_path,
+	                              has_eagle3_model))
 		return rc;
 	if (int rc = resolve_optional("mmproj", m.mmproj, m.mmproj_path, has_mmproj))
 		return rc;

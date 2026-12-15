@@ -22,6 +22,7 @@
 namespace cinder {
 
 struct DFlash2Config; /* engine/dflash2_model.h */
+struct Eagle3Config;  /* engine/eagle3_model.h */
 struct EngineOptions; /* engine/scheduler.h */
 
 /* Mirror of ExecMode / GpuChoice without pulling GPU runtime headers into zero-GPU CLI binaries. */
@@ -195,6 +196,13 @@ uint64_t estimate_dflash2_drafter_bytes(const DFlash2Config &d2_cfg,
 					const ModelConfig &target_cfg,
 					const EngineOptions &opts,
 					const std::string &dflash2_dir);
+
+/*
+ * Device bytes of an EAGLE-3 sidecar drafter next to its target: F16 fc and decoder projections,
+ * optional own embed / lm_head and d2t table, F32 KV cache, tap staging and scratch buffers.
+ */
+uint64_t estimate_eagle3_drafter_bytes(const Eagle3Config &e3_cfg, const ModelConfig &target_cfg,
+                                       const EngineOptions &opts, const std::string &eagle3_dir);
 
 std::string format_fit_plan_json(const ModelFootprint &fp,
 				 const HardwareProfile &hw,
