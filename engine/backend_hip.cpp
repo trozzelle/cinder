@@ -1016,6 +1016,7 @@ struct HipEagle3 {
 	uint32_t                    V = 0u, DV = 0u, n_taps = 0u;
 	uint32_t                    kv_cap          = 0u;
 	uint32_t                    kv_len          = 0u;
+	uint64_t                    origin          = 0u;
 	uint64_t                    next_pos        = 0u;
 	uint32_t                    draft_cap       = 0u;
 	bool                        has_seed_hidden = false;
@@ -4649,33 +4650,33 @@ public:
 		if (static_cast<uint64_t>(pos_base) + n_accepted_tokens > std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
 
-		if (static_cast<uint64_t>(pos_base) != e3_.next_pos) {
-			e3_.kv_len          = 0u;
-			e3_.has_seed_hidden = false;
-			e3_.next_pos        = pos_base;
-		}
-
-		const bool     use_prev = e3_.has_seed_hidden && pos_base > 0u;
-		const uint32_t n_adv    = (use_prev ? 1u : 0u) + (n_accepted_tokens - 1u);
-		if (static_cast<uint64_t>(e3_.kv_len) + n_adv > e3_.cfg.max_position_embeddings)
+		const bool     restart     = (static_cast<uint64_t>(pos_base) != e3_.next_pos);
+		const uint32_t base_kv     = restart ? 0u : e3_.kv_len;
+		const bool     had_seed    = e3_.has_seed_hidden;
+		const bool     use_prev    = !restart && had_seed && pos_base > 0u;
+		const uint64_t next_origin = restart ? static_cast<uint64_t>(pos_base) : e3_.origin;
+		const uint32_t n_adv       = (use_prev ? 1u : 0u) + (n_accepted_tokens - 1u);
+		if (static_cast<uint64_t>(base_kv) + n_adv > e3_.cfg.max_position_embeddings)
 			return -ERANGE;
 
 		if (n_adv > 0u) {
-			const int cap_rc = ensure_eagle3_kv_cap(e3_.kv_len + n_adv);
+			const int cap_rc = ensure_eagle3_kv_cap(base_kv + n_adv);
 			if (cap_rc != 0)
 				return cap_rc;
 		}
 
-		const uint32_t H          = e3_.H;
-		const size_t   row_floats = static_cast<size_t>(e3_.n_taps) * cfg_.d_model;
-		const bool     had_seed   = e3_.has_seed_hidden;
-		int            rc         = 0;
+		const uint32_t H              = e3_.H;
+		const size_t   row_floats     = static_cast<size_t>(e3_.n_taps) * cfg_.d_model;
+		bool           backed_up_seed = false;
+		int            rc             = 0;
 		if (had_seed) {
 			rc = memcpy_async(e3_.seed_bak, e3_.seed_hidden, static_cast<size_t>(H) * sizeof(float),
 					  kHipMemcpyDeviceToDevice);
+			if (rc == 0)
+				backed_up_seed = true;
 		}
 
-		uint32_t cur_kv = e3_.kv_len;
+		uint32_t cur_kv = base_kv;
 		for (uint32_t off = 0u; rc == 0 && off < n_accepted_tokens; off += kEagle3IngestChunk) {
 			const uint32_t cnt            = std::min(kEagle3IngestChunk, n_accepted_tokens - off);
 			const uint32_t chunk_pos      = pos_base + off;
@@ -4731,7 +4732,7 @@ public:
 
 		const int src = sync();
 		if (rc != 0 || src != 0) {
-			if (had_seed) {
+			if (backed_up_seed) {
 				(void)memcpy_async(e3_.seed_hidden, e3_.seed_bak,
 						   static_cast<size_t>(H) * sizeof(float),
 						   kHipMemcpyDeviceToDevice);
@@ -4741,6 +4742,7 @@ public:
 		}
 		e3_.kv_len          = cur_kv;
 		e3_.has_seed_hidden = true;
+		e3_.origin          = next_origin;
 		e3_.next_pos        = static_cast<uint64_t>(pos_base) + n_accepted_tokens;
 		d2_stage_rows_      = 0u;
 		return 0;
@@ -4769,14 +4771,15 @@ public:
 			return 0;
 		if (pos == 0u)
 			return fail(-EINVAL, "EAGLE-3 draft_chain requires pos >= 1");
+		if (!e3_.has_seed_hidden)
+			return fail(-EINVAL, "EAGLE-3 has no committed target hidden state to seed draft_chain");
 		if (static_cast<uint64_t>(pos) != e3_.next_pos) {
 			e3_.kv_len          = 0u;
 			e3_.has_seed_hidden = false;
+			e3_.origin          = pos;
 			e3_.next_pos        = pos;
 			return fail(-EINVAL, "EAGLE-3 draft position does not match committed tap context");
 		}
-		if (!e3_.has_seed_hidden)
-			return fail(-EINVAL, "EAGLE-3 has no committed target hidden state to seed draft_chain");
 		if (static_cast<uint64_t>(pos) + n_steps > std::numeric_limits<uint32_t>::max())
 			return fail(-EINVAL, "EAGLE-3 draft position exceeds 32-bit range");
 		if (static_cast<uint64_t>(e3_.kv_len) + n_steps > e3_.cfg.max_position_embeddings)
@@ -4836,12 +4839,15 @@ public:
 				*err = "cannot roll EAGLE-3 KV cache forward past kv_len";
 			return -ERANGE;
 		}
-		if (new_kv_len < e3_.kv_len)
-			e3_.has_seed_hidden = false;
-		e3_.kv_len = static_cast<uint32_t>(new_kv_len);
 		if (new_kv_len == 0u) {
+			e3_.kv_len          = 0u;
 			e3_.has_seed_hidden = false;
+			e3_.origin          = 0u;
 			e3_.next_pos        = 0u;
+		} else if (new_kv_len < e3_.kv_len) {
+			e3_.kv_len          = static_cast<uint32_t>(new_kv_len);
+			e3_.has_seed_hidden = false;
+			e3_.next_pos        = e3_.origin + new_kv_len;
 		}
 		return 0;
 	}
@@ -4852,6 +4858,7 @@ public:
 		if (e3_.loaded) {
 			e3_.kv_len          = 0u;
 			e3_.has_seed_hidden = false;
+			e3_.origin          = 0u;
 			e3_.next_pos        = 0u;
 		}
 		return 0;

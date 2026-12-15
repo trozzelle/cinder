@@ -519,33 +519,33 @@ void test_missing_kernels_enotsup(const std::string &code_path)
 		const int allocs_before = g_mock.active_allocs();
 		std::string err;
 
+		static constexpr const char *kSyms[] = {
+			"eagle3_concat_norm",
+			"eagle3_kv_append",
+			"eagle3_causal_gqa",
+			"eagle3_argmax_d2t",
+		};
 		if (g_mock.is_cuda) {
-			static constexpr const char *kSyms[] = {
-				"eagle3_concat_norm",
-				"eagle3_kv_append",
-				"eagle3_causal_gqa",
-				"eagle3_argmax_d2t",
-			};
 			for (const char *sym : kSyms) {
 				std::strncpy(g_mock.cst()->fail_get_fn_name, sym, MOCK_CUDA_LAUNCH_NAME_MAX - 1);
 				g_mock.cst()->fail_get_fn_err = 500;
 				err.clear();
 				CHECK_EQ(be->load_eagle3_drafter(ckpt.path.string(), &err), -ENOTSUP);
-				CHECK(!err.empty());
+				CHECK(err.find(sym) != std::string::npos);
 				CHECK(!be->has_eagle3_drafter());
 				CHECK_EQ(g_mock.active_allocs(), allocs_before);
 			}
 			g_mock.cst()->fail_get_fn_name[0] = '\0';
 			g_mock.cst()->fail_get_fn_err     = 0;
 		} else {
-			const int base_idx = g_mock.hst()->get_fn_calls;
-			/* 0: dflash2_capture_tap, 1: dflash2_head_norm_rope (already cached in init),
-			 * so next 4 get_fn calls are the 4 eagle3_* kernels. */
+			/* dflash2_capture_tap and dflash2_head_norm_rope are already cached during init,
+			 * so each attempt resolves the 4 eagle3_* kernels starting at current get_fn_calls. */
 			for (int k = 0; k < 4; k++) {
+				const int base_idx = g_mock.hst()->get_fn_calls;
 				g_mock.hst()->fail_get_fn_index = base_idx + k;
 				err.clear();
 				CHECK_EQ(be->load_eagle3_drafter(ckpt.path.string(), &err), -ENOTSUP);
-				CHECK(!err.empty());
+				CHECK(err.find(kSyms[k]) != std::string::npos);
 				CHECK(!be->has_eagle3_drafter());
 				CHECK_EQ(g_mock.active_allocs(), allocs_before);
 			}
@@ -792,10 +792,70 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 			CHECK_EQ(d2h_bytes, 2u * sizeof(int32_t));
 		}
 
-		/* 4. Rollback beyond kv_len (3) fails with -ERANGE; partial rollback invalidates stale seed_hidden */
+		/* 4. Rollback beyond kv_len (3) fails with -ERANGE; partial rollback invalidates stale seed_hidden
+		 * without wiping retained KV slot 0 when draft_chain rejects for missing seed_hidden. */
 		CHECK_EQ(be->rollback_eagle3_kv(4u, &err), -ERANGE);
 		CHECK_EQ(be->rollback_eagle3_kv(1u, &err), 0);
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 2u, 1u, toks, nullptr, &err), -EINVAL);
+		CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 1u, toks, nullptr, &err), -EINVAL);
+
+		/* Resuming commit at rewound pos=1 retains KV slot 0 (kv_start=1, no wipe). */
+		const std::vector<int32_t> tail = {2, 3, 4};
+		CHECK_EQ(be->embed_tokens(tail.data(), 3u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 1u, 3u), 0);
+		g_mock.clear_logs();
+		CHECK_EQ(be->commit_eagle3_taps(tail.data(), 3u), 0);
+		CHECK_EQ(g_mock.count_launches("eagle3_kv_append"), 1);
+		if (!g_mock.is_cuda) {
+			int commit_kv_rows  = -1;
+			int commit_kv_start = -1;
+			for (int i = 0; i < g_mock.hst()->launch_log_count; i++) {
+				const mock_hip_launch_record &r = g_mock.hst()->launch_log[i];
+				if (std::strcmp(r.name, "eagle3_kv_append") == 0) {
+					commit_kv_rows  = static_cast<int>(r.args[4]);
+					commit_kv_start = static_cast<int>(r.args[6]);
+					break;
+				}
+			}
+			CHECK_EQ(commit_kv_rows, 2);
+			CHECK_EQ(commit_kv_start, 1);
+		}
+		g_mock.clear_logs();
+		CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), 0);
+		if (!g_mock.is_cuda) {
+			int kv_starts[2] = {-1, -1};
+			int ki           = 0;
+			for (int i = 0; i < g_mock.hst()->launch_log_count && ki < 2; i++) {
+				const mock_hip_launch_record &r = g_mock.hst()->launch_log[i];
+				if (std::strcmp(r.name, "eagle3_kv_append") == 0)
+					kv_starts[ki++] = static_cast<int>(r.args[6]);
+			}
+			CHECK_EQ(ki, 2);
+			CHECK_EQ(kv_starts[0], 3);
+			CHECK_EQ(kv_starts[1], 4);
+		}
+
+		/* Discontinuous commit at pos=10 sets origin=10; partial rollback(1) rewinds next_pos=11
+		 * so resumed commit at pos=11 preserves KV slot 0 (kv_start=1). */
+		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 4u), 0);
+		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+		CHECK_EQ(be->rollback_eagle3_kv(1u, &err), 0);
+		CHECK_EQ(be->embed_tokens(tail.data(), 3u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 11u, 3u), 0);
+		g_mock.clear_logs();
+		CHECK_EQ(be->commit_eagle3_taps(tail.data(), 3u), 0);
+		if (!g_mock.is_cuda) {
+			int commit_kv_start = -1;
+			for (int i = 0; i < g_mock.hst()->launch_log_count; i++) {
+				const mock_hip_launch_record &r = g_mock.hst()->launch_log[i];
+				if (std::strcmp(r.name, "eagle3_kv_append") == 0) {
+					commit_kv_start = static_cast<int>(r.args[6]);
+					break;
+				}
+			}
+			CHECK_EQ(commit_kv_start, 1);
+		}
+		CHECK_EQ(be->run_eagle3_draft_chain(5, 14u, 2u, toks, nullptr, &err), 0);
 
 		/* Rollback to 0 clears seed_hidden and resets continuity */
 		CHECK_EQ(be->rollback_eagle3_kv(0u, &err), 0);
@@ -836,6 +896,125 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 	CHECK_EQ(g_mock.free_while_async_pending(), 0);
 
 	std::printf("  [PASS] %s commit/draft/rollback/reset, single-sync chain, chunked commit & 2-layer shared tables\n",
+		    g_mock.is_cuda ? "mock-CUDA" : "mock-HIP");
+}
+
+void test_commit_strong_error_safety(const std::string &code_path)
+{
+	TempFile tf;
+	write_qwen3_test_gguf(tf, 2u, 32u, 64u, 2u, 2u, 16u, 48u, 512u);
+	GgufFile    gguf;
+	ModelConfig cfg;
+	CHECK_EQ(gguf.open(tf.path), 0);
+	CHECK_EQ(gguf.parse_model_config(cfg), 0);
+
+	TempDir small_ckpt("err_small"), cap_ckpt("err_cap");
+	write_eagle3_ckpt(small_ckpt.path, 32u, 32u, 64u, 1u, 2u, 1u, 48u, 16u, {0u, 1u}, true, true, 8u);
+	write_eagle3_ckpt(cap_ckpt.path, 32u, 32u, 64u, 1u, 2u, 1u, 48u, 16u, {0u, 1u}, true, true, 512u);
+
+	g_mock.reset();
+	{
+		auto be = g_mock.create_backend(code_path);
+		CHECK(be != nullptr);
+		CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
+		CHECK_EQ(be->alloc_state(512u), 0);
+		std::string err;
+		CHECK_EQ(be->load_eagle3_drafter(small_ckpt.path.string(), &err), 0);
+
+		const std::vector<int32_t> prompt = {1, 2, 3, 4};
+		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
+		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+
+		auto verify_prior_state_intact = [&]() {
+			std::vector<int32_t> toks;
+			g_mock.clear_logs();
+			CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), 0);
+			CHECK_EQ(toks.size(), 2u);
+			if (!g_mock.is_cuda) {
+				int kv_starts[2] = {-1, -1};
+				int ki           = 0;
+				for (int i = 0; i < g_mock.hst()->launch_log_count && ki < 2; i++) {
+					const mock_hip_launch_record &r = g_mock.hst()->launch_log[i];
+					if (std::strcmp(r.name, "eagle3_kv_append") == 0)
+						kv_starts[ki++] = static_cast<int>(r.args[6]);
+				}
+				CHECK_EQ(ki, 2);
+				CHECK_EQ(kv_starts[0], 3);
+				CHECK_EQ(kv_starts[1], 4);
+			}
+		};
+
+		/* 1. Token ID validation failure on discontinuous commit preserves prior state */
+		const std::vector<int32_t> bad_toks = {48, 2};
+		CHECK_EQ(be->embed_tokens(prompt.data(), 2u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 2u), 0);
+		CHECK_EQ(be->commit_eagle3_taps(bad_toks.data(), 2u), -EINVAL);
+		verify_prior_state_intact();
+
+		/* 2. max_position_embeddings (-ERANGE) on discontinuous commit preserves prior state */
+		const std::vector<int32_t> too_many(10u, 2);
+		CHECK_EQ(be->embed_tokens(too_many.data(), 10u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 20u, 10u), 0);
+		CHECK_EQ(be->commit_eagle3_taps(too_many.data(), 10u), -ERANGE);
+		verify_prior_state_intact();
+
+	}
+
+	if (!g_mock.is_cuda) {
+		auto be = g_mock.create_backend(code_path);
+		CHECK(be != nullptr);
+		CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
+		std::string err;
+		/* Load drafter before alloc_state(512u) so initial kv_cap is 256u while target supports 512 */
+		CHECK_EQ(be->load_eagle3_drafter(cap_ckpt.path.string(), &err), 0);
+		CHECK_EQ(be->alloc_state(512u), 0);
+
+		const std::vector<int32_t> prompt = {1, 2, 3, 4};
+		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
+		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+
+		auto verify_prior_state_intact = [&]() {
+			std::vector<int32_t> toks;
+			g_mock.clear_logs();
+			CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), 0);
+			CHECK_EQ(toks.size(), 2u);
+			int kv_starts[2] = {-1, -1};
+			int ki           = 0;
+			for (int i = 0; i < g_mock.hst()->launch_log_count && ki < 2; i++) {
+				const mock_hip_launch_record &r = g_mock.hst()->launch_log[i];
+				if (std::strcmp(r.name, "eagle3_kv_append") == 0)
+					kv_starts[ki++] = static_cast<int>(r.args[6]);
+			}
+			CHECK_EQ(ki, 2);
+			CHECK_EQ(kv_starts[0], 3);
+			CHECK_EQ(kv_starts[1], 4);
+		};
+
+		/* 3. ensure_eagle3_kv_cap (-ENOMEM) on discontinuous commit preserves prior state */
+		const std::vector<int32_t> grow_toks(260u, 2);
+		CHECK_EQ(be->embed_tokens(grow_toks.data(), 260u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 260u), 0);
+		g_mock.hst()->fail_malloc_after = 0;
+		CHECK_EQ(be->commit_eagle3_taps(grow_toks.data(), 260u), -ENOMEM);
+		g_mock.hst()->fail_malloc_after = -1;
+		verify_prior_state_intact();
+
+		/* 4. Mid-stream launch failure on discontinuous commit preserves prior state */
+		CHECK_EQ(be->embed_tokens(prompt.data(), 2u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 2u), 0);
+		g_mock.hst()->fail_launch_after = 0;
+		CHECK(be->commit_eagle3_taps(prompt.data(), 2u) != 0);
+		g_mock.hst()->fail_launch_after = -1;
+		verify_prior_state_intact();
+	}
+	CHECK_EQ(g_mock.active_allocs(), 0);
+	CHECK_EQ(g_mock.malloc_count(), g_mock.free_count());
+	CHECK_EQ(g_mock.host_malloc_count(), g_mock.host_free_count());
+	CHECK_EQ(g_mock.free_while_async_pending(), 0);
+
+	std::printf("  [PASS] %s commit_eagle3_taps strong error safety on pre-launch and mid-stream failures\n",
 		    g_mock.is_cuda ? "mock-CUDA" : "mock-HIP");
 }
 
@@ -927,6 +1106,7 @@ int run_suite_for_mock(const std::string &mock_path, const std::string &elf_path
 	test_missing_kernels_enotsup(elf_path);
 	test_validation_oom_and_mutual_exclusion(elf_path);
 	test_commit_draft_rollback_and_reset(elf_path);
+	test_commit_strong_error_safety(elf_path);
 	test_head_screen_2b_own_head(elf_path);
 	if (g_failures == fail_before) {
 		std::printf("=== ALL test_engine_eagle3_hip (%s) PASSED ===\n",
