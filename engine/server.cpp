@@ -24,7 +24,10 @@
 #include "thinking_budget.h"
 #include "tool_call.h"
 #include "vision_preprocess.h"
+#include "parakeet_backend.h"
+#include "parakeet_model.h"
 #include "qwen3_tts_model.h"
+#include "stt_engine.h"
 #include "tts_backend.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
@@ -2665,8 +2668,8 @@ void CinderServer::fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob
 
 struct CinderServer::AudioJob {
 	DecodedAudio audio;
-	WhisperRequest req;
-	WhisperResult result;
+	SttRequest req;
+	SttResult result;
 	std::atomic<bool> cancel_flag{false};
 	std::mutex mu;
 	std::condition_variable cv;
@@ -2814,7 +2817,7 @@ void CinderServer::stop()
 		scope_server_->unbind_and_flush();
 
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
-	whisper_engine_.reset();
+	stt_engine_.reset();
 	tts_engine_.reset();
 	engine_.shutdown();
 	{
@@ -3007,7 +3010,7 @@ bool CinderServer::begin_engine_release_locked(bool engine_idle)
 /* Loads the engine and binds Cinder Scope to it. Worker thread only: the first load and every reload after a release. */
 int CinderServer::init_engine_and_scope(std::string *err)
 {
-	/* Probe for dedicated Whisper STT checkpoints before DualGpuEngine::init(). */
+	/* Probe for dedicated STT checkpoints (Whisper / Parakeet) before DualGpuEngine::init(). */
 	{
 		std::unique_ptr<ModelStore> probe_store;
 		std::string perr;
@@ -3016,30 +3019,41 @@ int CinderServer::init_engine_and_scope(std::string *err)
 		    probe_store) {
 			ModelConfig probe_cfg{};
 			if (probe_store->parse_model_config(probe_cfg, &perr) == 0 &&
-			    probe_cfg.is_whisper()) {
-				std::unique_ptr<ModelStore> wstore;
-				int wrc = open_model_store(opts_.engine.model_path, wstore, err);
-				if (wrc != 0 || !wstore)
-					return wrc != 0 ? wrc : -EIO;
-				ModelConfig wcfg{};
-				wrc = wstore->parse_model_config(wcfg, err);
-				if (wrc != 0)
-					return wrc;
+			    probe_cfg.is_stt()) {
+				std::unique_ptr<ModelStore> sstore;
+				int src = open_model_store(opts_.engine.model_path, sstore, err);
+				if (src != 0 || !sstore)
+					return src != 0 ? src : -EIO;
+				ModelConfig scfg{};
+				src = sstore->parse_model_config(scfg, err);
+				if (src != 0)
+					return src;
+				if (!scfg.is_stt()) {
+					set_err(err, "unexpected non-STT model config");
+					return -EINVAL;
+				}
+				const bool is_parakeet = scfg.is_parakeet();
+				const char *stt_label = is_parakeet ? "Parakeet" : "Whisper";
+
 				Tokenizer wtok;
-				wrc = wstore->load_tokenizer(wtok, err);
-				if (wrc != 0)
-					return wrc;
+				if (scfg.is_whisper()) {
+					src = sstore->load_tokenizer(wtok, err);
+					if (src != 0)
+						return src;
+				}
+
 				ExecMode chosen = opts_.engine.mode;
 				std::string fit_reason;
 				if (opts_.engine.auto_mode) {
 					ModelFootprint fp{};
-					wrc = inspect_model_footprint_store(
-						*wstore, wcfg, opts_.engine.kv_type_k,
+					src = inspect_model_footprint_store(
+						*sstore, scfg, opts_.engine.kv_type_k,
 						opts_.engine.kv_type_v, fp);
-					if (wrc != 0) {
-						set_err(err, "failed to inspect Whisper model "
-						             "footprint");
-						return wrc;
+					if (src != 0) {
+						set_err(err, std::string("failed to inspect ") +
+						                     stt_label +
+						                     " model footprint");
+						return src;
 					}
 					FitRequest freq{};
 					freq.policy = opts_.engine.auto_policy;
@@ -3060,8 +3074,9 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					if (!plan.fits) {
 						std::string fit_err = plan.reason;
 						if (fit_err.empty()) {
-							fit_err = "Whisper model does not fit ";
-							fit_err += "available device memory";
+							fit_err = std::string(stt_label) +
+							          " model does not fit available "
+							          "device memory";
 						}
 						set_err(err, fit_err);
 						return -ENOMEM;
@@ -3069,51 +3084,114 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					chosen = static_cast<ExecMode>(plan.chosen_mode);
 					fit_reason = plan.reason;
 				}
-				std::unique_ptr<WhisperBackend> wb;
-				if (chosen == ExecMode::SingleCpu) {
-					wb = create_cpu_whisper_backend();
-				} else if (chosen == ExecMode::SingleMetal) {
-					wb = create_metal_whisper_backend();
-				} else if (chosen == ExecMode::SingleHip) {
-					wb = create_hip_whisper_backend();
-				} else {
-					set_err(err, std::string("Whisper speech-to-text models "
-					                         "support only "
-					                         "single-cpu, single-metal, and "
-					                         "single-hip (got ") +
-					                     exec_mode_name(chosen) + ")");
-					return -EINVAL;
-				}
-				if (!wb) {
-					set_err(err, "failed to create Whisper backend");
-					return -ENOMEM;
-				}
-				wrc = wb->init(*wstore, wcfg.whisper, err);
-				if (wrc != 0)
-					return wrc;
-				auto weng = std::make_unique<WhisperEngine>();
-				wrc = weng->init(std::move(wb), wcfg.whisper, std::move(wtok), err);
-				if (wrc != 0)
-					return wrc;
-				whisper_engine_ = std::move(weng);
-				resolved_mode_.store(chosen, std::memory_order_release);
+
 				auto ollama_show = std::make_shared<OllamaShowInfo>();
 				ollama_show->modelfile =
 					"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
-				ollama_show->details =
-					ollama_details(opts_.engine.model_path, "whisper");
-				ollama_show->model_info["general.architecture"] = "whisper";
-				ollama_show->model_info["whisper.context_length"] =
-					static_cast<int64_t>(wcfg.whisper.max_target_positions);
-				ollama_show->model_info["whisper.embedding_length"] =
-					static_cast<int64_t>(wcfg.whisper.d_model);
-				const uint32_t total_layers =
-					wcfg.whisper.encoder_layers + wcfg.whisper.decoder_layers;
-				ollama_show->model_info["whisper.block_count"] =
-					static_cast<int64_t>(total_layers);
-				ollama_show->model_info["whisper.attention.head_count"] =
-					static_cast<int64_t>(wcfg.whisper.decoder_attention_heads);
 				ollama_show->capabilities.push_back("audio_transcription");
+				ModelMetadata meta;
+				meta.valid = true;
+				meta.task = model_task_name(ModelTask::SpeechToText);
+				meta.reasoning = false;
+
+				if (is_parakeet) {
+					std::unique_ptr<ParakeetBackend> pb;
+					if (chosen == ExecMode::SingleCpu) {
+						pb = create_cpu_parakeet_backend();
+					} else if (chosen == ExecMode::SingleMetal) {
+						pb = create_metal_parakeet_backend();
+					} else if (chosen == ExecMode::SingleHip) {
+						pb = create_hip_parakeet_backend();
+					} else {
+						set_err(err,
+						        std::string(
+								"Parakeet speech-to-text models "
+								"support only single-cpu, "
+								"single-metal, and single-hip "
+								"(got ") +
+						                exec_mode_name(chosen) + ")");
+						return -EINVAL;
+					}
+					if (!pb) {
+						set_err(err, "failed to create Parakeet backend");
+						return -ENOMEM;
+					}
+					src = pb->init(*sstore, scfg.parakeet, err);
+					if (src != 0)
+						return src;
+					auto peng = std::make_unique<ParakeetEngine>();
+					src = peng->init(std::move(pb), scfg.parakeet, err);
+					if (src != 0)
+						return src;
+					stt_engine_ = std::move(peng);
+
+					ollama_show->details =
+						ollama_details(opts_.engine.model_path, "parakeet");
+					ollama_show->model_info["general.architecture"] =
+						"parakeet";
+					ollama_show->model_info["parakeet.context_length"] =
+						static_cast<int64_t>(scfg.parakeet.pos_emb_max_len);
+					ollama_show->model_info["parakeet.embedding_length"] =
+						static_cast<int64_t>(scfg.parakeet.d_model);
+					ollama_show->model_info["parakeet.block_count"] =
+						static_cast<int64_t>(scfg.parakeet.n_layers);
+					ollama_show->model_info["parakeet.attention.head_count"] =
+						static_cast<int64_t>(scfg.parakeet.n_heads);
+					meta.context_length = scfg.parakeet.pos_emb_max_len;
+					meta.max_model_len = scfg.parakeet.pos_emb_max_len;
+					meta.architecture = "parakeet";
+				} else {
+					std::unique_ptr<WhisperBackend> wb;
+					if (chosen == ExecMode::SingleCpu) {
+						wb = create_cpu_whisper_backend();
+					} else if (chosen == ExecMode::SingleMetal) {
+						wb = create_metal_whisper_backend();
+					} else if (chosen == ExecMode::SingleHip) {
+						wb = create_hip_whisper_backend();
+					} else {
+						set_err(err,
+						        std::string("Whisper speech-to-text models "
+						                    "support only single-cpu, "
+						                    "single-metal, and single-hip "
+						                    "(got ") +
+						                exec_mode_name(chosen) + ")");
+						return -EINVAL;
+					}
+					if (!wb) {
+						set_err(err, "failed to create Whisper backend");
+						return -ENOMEM;
+					}
+					src = wb->init(*sstore, scfg.whisper, err);
+					if (src != 0)
+						return src;
+					auto weng = std::make_unique<WhisperEngine>();
+					src = weng->init(std::move(wb), scfg.whisper,
+					                 std::move(wtok), err);
+					if (src != 0)
+						return src;
+					stt_engine_ = std::move(weng);
+
+					ollama_show->details =
+						ollama_details(opts_.engine.model_path, "whisper");
+					ollama_show->model_info["general.architecture"] = "whisper";
+					ollama_show->model_info["whisper.context_length"] =
+						static_cast<int64_t>(
+							scfg.whisper.max_target_positions);
+					ollama_show->model_info["whisper.embedding_length"] =
+						static_cast<int64_t>(scfg.whisper.d_model);
+					const uint32_t total_layers = scfg.whisper.encoder_layers +
+					                              scfg.whisper.decoder_layers;
+					ollama_show->model_info["whisper.block_count"] =
+						static_cast<int64_t>(total_layers);
+					ollama_show->model_info["whisper.attention.head_count"] =
+						static_cast<int64_t>(
+							scfg.whisper.decoder_attention_heads);
+					meta.context_length = scfg.whisper.max_target_positions;
+					meta.max_model_len = scfg.whisper.max_target_positions;
+					meta.architecture = "whisper";
+				}
+
+				resolved_mode_.store(chosen, std::memory_order_release);
 				{
 					std::lock_guard<std::mutex> lk(phase_mu_);
 					resolved_fit_reason_ = std::move(fit_reason);
@@ -3122,13 +3200,6 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					cached_ollama_show_ = std::move(ollama_show);
 				}
 				{
-					ModelMetadata meta;
-					meta.valid = true;
-					meta.context_length = wcfg.whisper.max_target_positions;
-					meta.max_model_len = wcfg.whisper.max_target_positions;
-					meta.architecture = "whisper";
-					meta.task = model_task_name(ModelTask::SpeechToText);
-					meta.reasoning = false;
 					std::lock_guard<std::mutex> mlk(meta_mu_);
 					model_meta_ = std::move(meta);
 				}
@@ -3359,7 +3430,7 @@ void CinderServer::unload_engine_to_dormant()
 {
 	if (scope_server_)
 		scope_server_->unbind_and_flush();
-	whisper_engine_.reset();
+	stt_engine_.reset();
 	tts_engine_.reset();
 	engine_.shutdown();
 	zero_copy_.store(false, std::memory_order_release);
@@ -5426,12 +5497,12 @@ void CinderServer::run_audio_job(const std::shared_ptr<AudioJob> &job)
 	} else if (job->cancel_flag.load(std::memory_order_relaxed)) {
 		rc = -ECANCELED;
 		err = "request cancelled";
-	} else if (!whisper_engine_ || !whisper_engine_->is_ready()) {
+	} else if (!stt_engine_) {
 		rc = -ENODEV;
-		err = "whisper engine not ready";
+		err = "speech-to-text engine not ready";
 	} else {
-		WhisperRequest wreq = job->req;
-		wreq.on_text_delta = [this, job](std::string_view delta) -> bool {
+		SttRequest sreq = job->req;
+		sreq.on_text_delta = [this, job](std::string_view delta) -> bool {
 			if (stop_requested_.load(std::memory_order_acquire) ||
 			    job->cancel_flag.load(std::memory_order_relaxed))
 				return false;
@@ -5442,8 +5513,8 @@ void CinderServer::run_audio_job(const std::shared_ptr<AudioJob> &job)
 			job->cv.notify_all();
 			return true;
 		};
-		rc = whisper_engine_->transcribe(job->audio.pcm.data(), job->audio.pcm.size(), wreq,
-		                                 job->result, &err);
+		rc = stt_engine_->transcribe(job->audio.pcm.data(), job->audio.pcm.size(), sreq,
+		                             job->result, &err);
 	}
 
 	const auto t1 = std::chrono::steady_clock::now();
@@ -6190,8 +6261,19 @@ void CinderServer::handle_audio_transcription(
 	if (!audio_capable_.load(std::memory_order_acquire)) {
 		send_json_error(
 			fd, 400,
-			"loaded model is not a speech-to-text model (load a Whisper checkpoint to "
-			"use /v1/audio/transcriptions or /v1/audio/translations)");
+			"loaded model is not a speech-to-text model (load a Whisper or Parakeet "
+			"checkpoint to use /v1/audio/transcriptions or /v1/audio/translations)");
+		return;
+	}
+	if (!stt_engine_) {
+		send_json_error(fd, 503, "speech-to-text engine not ready", "service_unavailable");
+		return;
+	}
+	if (translate && !stt_engine_->supports_translation()) {
+		send_json_error(fd, 400,
+		                "loaded model does not support speech translation (Parakeet TDT "
+		                "checkpoints "
+		                "only support /v1/audio/transcriptions)");
 		return;
 	}
 
@@ -6301,14 +6383,18 @@ void CinderServer::handle_audio_transcription(
 	if (!translate && !language.empty()) {
 		norm_lang = whisper_normalize_language(language);
 		if (norm_lang.empty()) {
-			send_json_error(fd, 400, "unsupported Whisper language '" + language + "'");
-			return;
+			if (std::strcmp(stt_engine_->arch_name(), "whisper") == 0) {
+				send_json_error(fd, 400,
+				                "unsupported Whisper language '" + language + "'");
+				return;
+			}
+			norm_lang = language;
 		}
 	}
 
 	auto job = std::make_shared<AudioJob>();
 	AudioDecodeOptions dopt{};
-	dopt.target_sample_rate = 16000u;
+	dopt.target_sample_rate = stt_engine_->sample_rate();
 	dopt.max_raw_bytes = opts_.engine.max_audio_bytes;
 	dopt.max_duration_sec = opts_.engine.max_audio_seconds;
 	std::string derr;

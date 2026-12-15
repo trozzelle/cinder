@@ -42,7 +42,7 @@ namespace cinder {
 
 class JsonValue;
 class Qwen3TtsEngine;
-class WhisperEngine;
+class SttEngine;
 struct OllamaModelEntry;
 struct OllamaShowInfo;
 struct ThinkingTokenIds;
@@ -277,7 +277,7 @@ private:
 	struct AudioJob;
 	struct TtsJob;
 	DualGpuEngine            engine_;
-	std::unique_ptr<WhisperEngine> whisper_engine_;
+	std::unique_ptr<SttEngine> stt_engine_;
 	std::unique_ptr<Qwen3TtsEngine> tts_engine_;
 	std::unique_ptr<ResponsesStore> responses_store_;
 	std::thread              worker_thread_;
@@ -341,7 +341,7 @@ private:
 	std::atomic<bool> audio_vlm_capable_{
 		false}; /* engine_.has_audio_vlm() latched on load, survives dormancy for HTTP body cap */
 	std::atomic<bool> audio_capable_{
-		false}; /* dedicated Whisper STT model latched on load, survives dormancy */
+		false}; /* dedicated STT (Whisper or Parakeet) model latched on load, survives dormancy */
 	std::atomic<bool> tts_capable_{
 		false}; /* dedicated Qwen3-TTS model latched on load, survives dormancy */
 	std::atomic<int64_t>    last_activity_ns_{0};       /* steady clock: the last request, job or lease start or finish */

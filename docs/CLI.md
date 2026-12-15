@@ -89,6 +89,7 @@ cinder-infer --model /path/to/gemma-4-E2B-it --audio-input clip.wav \
 | ModernBERT | `modern-bert`, `modernbert` | `modernbert` | Bidirectional global + local SWA, RoPE, GeGLU/SiLU embeddings & cross-encoder reranking |
 | EmbeddingGemma | `gemma-embedding` | `gemma3`, `gemma3_text` (`use_bidirectional_attention`) | Bidirectional 4-norm Gemma 3 backbone, QK-norm, dual-theta RoPE, SentenceTransformers `Dense` projection stacks |
 | Whisper (v1/v2/v3/turbo/distil) | — | `whisper` (HF & `mlx-community`) | Dedicated encoder-decoder speech-to-text (80/128-bin Slaney Mel, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/{transcriptions,translations}`) |
+| Parakeet TDT (0.6B v2/v3) | — | `parakeet` (HF / NeMo & `mlx-community`) | Dedicated FastConformer-TDT speech-to-text (128-bin NeMo Mel, 8x `dw_striding`, 2-layer LSTM + TDT joint, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/transcriptions`) |
 | Qwen3-TTS (12 Hz 0.6B/1.7B) | — | `qwen3_tts` (HF & `mlx-community`) | Dedicated speech synthesis (28-layer Talker + 5-layer 16-codebook CodePredictor + 12 Hz Speech Tokenizer Decoder, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/speech`) |
 
 Supported checkpoint formats across model families: single/multi-shard GGUF (26 `GgmlType` codecs including `MXFP4` / `NVFP4`), MLX safetensors (Affine 2–8-bit + non-affine `mxfp4`/`nvfp4`/`mxfp8`), HF FP8 (`fp8` / `fbgemm_fp8`), `compressed-tensors` FP8 & NVFP4, native NVFP4 / MXFP4 safetensors, AutoAWQ (`gemm`/`gemv`) & AutoGPTQ/GPTQModel (`gptq`/`gptq_v2`), ExLlamaV3 (`EXL3`), native FITQ v1.0 (`.fitq`), plus load-time in-situ quantization (`--weights`) for unquantized `F32`/`F16`/`BF16` checkpoints.
@@ -151,16 +152,16 @@ kv_swap_disk = false               # opt this model out of ephemeral NVMe KV swa
 
 ## Speech-to-Text Transcription (`transcribe`)
 
-`cinder transcribe <audio-file>` transcribes or translates local audio/video files (WAV, MP3, M4A, AAC, FLAC, AIFF, CAF, MP4, MOV, M4V) either directly against a local Whisper checkpoint (`--model`, delegating to `cinder-infer --audio`) or by uploading `multipart/form-data` to a running `cinder serve` / `--router` instance (`--server`):
+`cinder transcribe <audio-file>` transcribes local audio/video files (WAV, MP3, M4A, AAC, FLAC, AIFF, CAF, MP4, MOV, M4V) via Whisper or Parakeet FastConformer-TDT checkpoints — or translates speech to English via Whisper (`--translate`) — either directly against a local checkpoint (`--model`, delegating to `cinder-infer --audio`) or by uploading `multipart/form-data` to a running `cinder serve` / `--router` instance (`--server`):
 
 ```sh
-# Local Whisper checkpoint on Metal 4 / R9700 HIP 7 / CPU
-cinder transcribe meeting.m4a --model mlx-community/whisper-large-v3-turbo --format srt --output meeting.srt
+# Local Whisper or Parakeet checkpoint on Metal 4 / R9700 HIP 7 / CPU
+cinder transcribe meeting.m4a --model mlx-community/parakeet-tdt-0.6b-v3 --format srt --output meeting.srt
 
 # Remote upload to cinder serve or cinder serve --router with SSE streaming
 cinder transcribe interview.mp3 --server http://127.0.0.1:18080 --model whisper-turbo --stream
 
-# Translate non-English speech to English
+# Translate non-English speech to English (Whisper checkpoints only)
 cinder transcribe lecture.wav --model mlx-community/whisper-large-v3-turbo --translate --format verbose_json
 ```
 

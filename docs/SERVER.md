@@ -94,7 +94,7 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | `POST /v1/completions` | Text completions (`n` in `1..16`, raw GBNF `grammar`, `prompt_cache_key`, `id_slot`, extended samplers, `frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`, `return_progress`). |
 | `POST /v1/embeddings` | Single or batched (up to 64) string or token-ID embeddings across causal LLMs and dedicated bidirectional encoders (`auto`/`mean`/`last`/`cls` pooling, SentenceTransformers `Dense` projection stacks, optional Matryoshka `dimensions`, `float`/`base64` encoding). |
 | `POST /v1/rerank`, `/rerank` | Cohere / Jina / TEI-compatible document reranking (up to 1024 documents per request) across cross-encoder rerankers and causal yes/no rerankers (`query`, `documents` as strings or `{"text": ...}`, `top_n`, `return_documents`, `instruction`, `raw_scores`). |
-| `POST /v1/audio/transcriptions`, `/v1/audio/translations` | OpenAI-compatible Whisper speech-to-text (`multipart/form-data` with `file`, `model`, `language`, `prompt`, `response_format` = `json\|text\|srt\|vtt\|verbose_json`, `temperature`, `timestamp_granularities[]=segment`, and `stream=true` SSE `transcript.text.delta`/`transcript.text.done`). |
+| `POST /v1/audio/transcriptions`, `/v1/audio/translations` | OpenAI-compatible Whisper and Parakeet FastConformer-TDT speech-to-text (`multipart/form-data` with `file`, `model`, `language`, `prompt`, `response_format` = `json\|text\|srt\|vtt\|verbose_json`, `temperature`, `timestamp_granularities[]=segment`, and `stream=true` SSE `transcript.text.delta`/`transcript.text.done`; `/v1/audio/translations` is Whisper-only and returns `400` on Parakeet). |
 | `POST /v1/audio/speech` | OpenAI-compatible Qwen3-TTS text-to-speech (`model`, `input`, `voice`, `response_format` = `wav\|pcm\|flac\|aac`, `speed`, `instructions`, `language`, `stream`, `stream_format`, `seed`; returns `audio/{wav,pcm,flac,aac}` or chunked HTTP audio streaming for `wav`/`pcm`). |
 | `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE with `event: ping` prefill keep-alives and non-streaming, `thinking.budget_tokens`, `cache_control` validation with `cache_creation_input_tokens` / `cache_read_input_tokens`, `min_p`, `repeat_penalty`, tool definitions and `tool_use`/`tool_result` mapping). |
 | `POST /v1/messages/count_tokens` | Anthropic exact prompt token count (`{"input_tokens": N}`) using the same chat template, tool declarations, and thinking mode as `POST /v1/messages` without running inference. |
@@ -198,13 +198,13 @@ curl http://127.0.0.1:18080/api/chat -d '{
 
 ## Speech-to-Text (`/v1/audio/transcriptions` & `/v1/audio/translations`)
 
-Cinder runs Whisper speech-to-text checkpoints (`whisper-tiny` through `whisper-large-v3`, `whisper-large-v3-turbo`, and `distil-whisper` in Hugging Face Safetensors and `mlx-community` formats) natively across CPU, Apple Silicon Metal 4, and AMD R9700 HIP 7:
+Cinder runs Whisper (`whisper-tiny` through `whisper-large-v3`, `whisper-large-v3-turbo`, and `distil-whisper`) and NVIDIA Parakeet FastConformer-TDT (`parakeet-tdt-0.6b-v2` / `v3`, Hugging Face / NeMo and `mlx-community` safetensors including MLX 4/8-bit quantized checkpoints) speech-to-text checkpoints natively across CPU, Apple Silicon Metal 4, and AMD R9700 HIP 7:
 
 - **Audio decoding:** Decodes WAV, MP3, M4A, AAC, FLAC, AIFF, CAF, MP4, MOV, and M4V directly into 16 kHz mono FP32 PCM using macOS `AudioToolbox` with an `AVFoundation` fallback for container tracks.
-- **Flags:** `--max-audio-bytes <N>` (default `25 MiB`, range `1 MiB..256 MiB`) caps raw audio uploads; `--max-audio-seconds <N>` (default `7200`, range `1..28800`) caps decoded duration. `cinder-serve` scales its HTTP body limit dynamically when a Whisper checkpoint is loaded (`max(64 MiB, max_audio_bytes + 8 MiB)`), while keeping text-only servers at `64 MiB`.
+- **Flags:** `--max-audio-bytes <N>` (default `25 MiB`, range `1 MiB..256 MiB`) caps raw audio uploads; `--max-audio-seconds <N>` (default `7200`, range `1..28800`) caps decoded duration. `cinder-serve` scales its HTTP body limit dynamically when an STT checkpoint is loaded (`max(64 MiB, max_audio_bytes + 8 MiB)`), while keeping text-only servers at `64 MiB`.
 - **Formats & streaming:** Supports `json` (default), `text`, `srt`, `vtt`, and `verbose_json` (segment timestamps, `avg_logprob`, `compression_ratio`, `no_speech_prob`, and `temperature`), plus `stream=true` SSE (`transcript.text.delta` / `transcript.text.done`, supported with `json` and `text`; `srt`, `vtt`, and `verbose_json` return `400`) with client-disconnect cancellation. `timestamp_granularities[]=segment` is supported; `word` returns `400`.
-- **Long-form & heuristics:** Audio longer than 30 seconds is processed in timestamp-anchored sliding windows with optional `<|startofprev|>` conditioning and automatic temperature fallback (`0.0..1.0`) on high compression ratio or low average log-probability.
-- **Lifecycle & guards:** `GET /v1/models` reports `"task": "audio_transcription"` and `"audio": true`; `/metrics` exposes `cinder_serve_audio_requests_total`; `--idle-release` and `POST /v1/memory/release` unload and transparently reload the Whisper engine on the next request. Calling `/v1/audio/*` on a non-Whisper server or text/embedding routes on a Whisper server returns `400`.
+- **Whisper vs. Parakeet behavior:** Whisper processes audio longer than 30 seconds in timestamp-anchored sliding windows with optional `<|startofprev|>` conditioning, temperature fallback (`0.0..1.0`), and `/v1/audio/translations`. Parakeet FastConformer-TDT encodes chunked 128-bin NeMo log-Mel spectrograms with 8x `dw_striding` subsampling, RelPos FastConformer layers, and greedy TDT decoding with carried 2-layer LSTM state across chunks; because Parakeet TDT checkpoints do not support speech translation, `POST /v1/audio/translations` returns HTTP `400`.
+- **Lifecycle & guards:** `GET /v1/models` reports `"architecture": "whisper"|"parakeet"`, `"task": "audio_transcription"`, and `"audio": true`; `POST /api/show` exposes `"general.architecture"` and `"audio_transcription"`; `/metrics` exposes `cinder_serve_audio_requests_total`; `--idle-release` and `POST /v1/memory/release` unload and transparently reload the STT engine on the next request. Calling `/v1/audio/*` on a non-STT server or text/embedding routes on an STT server returns `400`.
 
 ```sh
 curl -s http://127.0.0.1:18080/v1/audio/transcriptions \
@@ -388,8 +388,8 @@ video_fps = 1.0               # 0.1..30.0
 max_video_frames = 32         # 1..128
 max_video_bytes = 67108864    # 1 MiB..256 MiB
 role = "stt"                  # auto | chat | embed | rerank | stt (alias: audio) | tts
-max_audio_bytes = 26214400    # 1 MiB..256 MiB (Whisper STT models)
-max_audio_seconds = 7200      # 1..28800 (Whisper STT models)
+max_audio_bytes = 26214400    # 1 MiB..256 MiB (Whisper / Parakeet STT models)
+max_audio_seconds = 7200      # 1..28800 (Whisper / Parakeet STT models)
 max_tts_chars = 4096          # 64..32768 (Qwen3-TTS models)
 max_tts_seconds = 300         # 1..1800 (Qwen3-TTS models)
 ```
