@@ -51,6 +51,7 @@
 #include "vision_ops.hip"
 #include "whisper_ops.hip"
 #include "tts_ops.hip"
+#include "audio_vlm_ops.hip"
 #include "lora_ops.hip"
 
 
