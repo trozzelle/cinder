@@ -412,9 +412,8 @@ float resolve_router_calibrated_split_ratio(const RouterConfig &cfg, const Hardw
 			return 0.0f;
 		}
 	}
-	const std::string cal_path = cfg.calibration_path.empty()
-	                                     ? default_calibration_path()
-	                                     : cfg.calibration_path;
+	const std::string cal_path =
+		cfg.calibration_path.empty() ? default_calibration_path() : cfg.calibration_path;
 	if (cal_path.empty())
 		return 0.0f;
 	CalibrationProfile prof;
@@ -740,10 +739,10 @@ void DevicePoolManager::erase_drained_locked()
 
 void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const HardwareProfile &hw)
 {
-	hw_                         = hw;
-	policy_                     = cfg.auto_policy;
-	max_loaded_                 = cfg.max_loaded;
-	default_idle_ttl_sec_       = cfg.idle_ttl_sec;
+	hw_ = hw;
+	policy_ = cfg.auto_policy;
+	max_loaded_ = cfg.max_loaded;
+	default_idle_ttl_sec_ = cfg.idle_ttl_sec;
 	calibrated_hip_split_ratio_ = resolve_router_calibrated_split_ratio(cfg, hw);
 	if (ops_.update_calibration_options)
 		ops_.update_calibration_options(cfg.calibration_path, cfg.no_calibration);
@@ -1550,11 +1549,10 @@ void DevicePoolManager::shutdown_all()
 
 /* ---- cinder-serve command line --------------------------------------------------------------- */
 
-std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
-						const FitPlan &plan,
-						const std::string &port_file,
-						const std::string &calibration_path,
-						bool no_calibration)
+std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, const FitPlan &plan,
+                                                const std::string &port_file,
+                                                const std::string &calibration_path,
+                                                bool no_calibration)
 {
 	std::vector<std::string> a;
 	auto add = [&](const char *flag, const std::string &value) {
@@ -1952,11 +1950,11 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 
 	/* Everything the child needs is built before fork(): only async-signal-safe calls follow it. */
 	std::string cal_path;
-	bool        no_cal = false;
+	bool no_cal = false;
 	{
 		std::lock_guard<std::mutex> lk(st.mu);
 		cal_path = st.opts.calibration_path;
-		no_cal   = st.opts.no_calibration;
+		no_cal = st.opts.no_calibration;
 	}
 	std::vector<std::string> argv_s{bin};
 	for (auto &a : build_child_serve_args(m, plan, port_file, cal_path, no_cal))
@@ -2264,7 +2262,7 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 	ops.update_calibration_options = [st](const std::string &cal_path, bool no_cal) {
 		std::lock_guard<std::mutex> lk(st->mu);
 		st->opts.calibration_path = cal_path;
-		st->opts.no_calibration   = no_cal;
+		st->opts.no_calibration = no_cal;
 	};
 	return ops;
 }

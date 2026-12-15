@@ -51,8 +51,8 @@ struct RouterCliOverrides {
 	std::optional<std::string>  cors_origin;
 	std::optional<std::string>  models_dir;
 	std::optional<std::string>  socket_path;
-	std::optional<std::string>  calibration_path;
-	bool                        no_calibration    = false;
+	std::optional<std::string> calibration_path;
+	bool no_calibration = false;
 	bool                        no_discover_cache = false;
 	bool                        allow_auto_pull   = false;
 };
