@@ -25,8 +25,10 @@
 #include <sys/sysctl.h>
 #endif
 
-namespace cinder {
-namespace {
+namespace cinder
+{
+namespace
+{
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -67,9 +69,8 @@ float clamp_split_ratio_double(double r)
 {
 	if (!std::isfinite(r) || r <= 0.0)
 		return 0.0f;
-	return static_cast<float>(
-		std::clamp(r, static_cast<double>(kCalMinSplitRatio),
-		           static_cast<double>(kCalMaxSplitRatio)));
+	return static_cast<float>(std::clamp(r, static_cast<double>(kCalMinSplitRatio),
+	                                     static_cast<double>(kCalMaxSplitRatio)));
 }
 
 float clamp_split_ratio(float r)
@@ -94,8 +95,7 @@ bool tb5_should_prefer_staged(const CalibrationTb5Measurements &tb5)
 		return true;
 	const double zc_bw = std::min(tb5.zero_copy_h2d_gbps, tb5.zero_copy_d2h_gbps);
 	const double st_bw = std::min(tb5.staged_h2d_gbps, tb5.staged_d2h_gbps);
-	return std::isfinite(zc_bw) && zc_bw > 0.0 &&
-	       std::isfinite(st_bw) && st_bw >= 1.15 * zc_bw;
+	return std::isfinite(zc_bw) && zc_bw > 0.0 && std::isfinite(st_bw) && st_bw >= 1.15 * zc_bw;
 }
 
 uint32_t round_up_mult64(double v)
@@ -153,7 +153,7 @@ std::string sysctl_string(const char *name)
 uint64_t sysctl_u64(const char *name)
 {
 	uint64_t val = 0u;
-	size_t   len = sizeof(val);
+	size_t len = sizeof(val);
 	if (::sysctlbyname(name, &val, &len, nullptr, 0u) != 0)
 		return 0u;
 	return val;
@@ -179,7 +179,7 @@ int mkdir_p_mode(const std::string &dir, mode_t leaf_mode)
 {
 	if (dir.empty() || dir == ".")
 		return 0;
-	struct stat st{};
+	struct stat st = {};
 	if (::lstat(dir.c_str(), &st) == 0) {
 		if (S_ISLNK(st.st_mode))
 			return -ELOOP;
@@ -200,10 +200,10 @@ int mkdir_p_mode(const std::string &dir, mode_t leaf_mode)
 			if (!cur.empty() && cur.back() != '/')
 				cur.push_back('/');
 			cur += part;
-			struct stat cst{};
+			struct stat cst = {};
 			if (::lstat(cur.c_str(), &cst) != 0) {
 				const bool is_leaf = (next == std::string::npos);
-				const mode_t mode  = is_leaf ? leaf_mode : 0755;
+				const mode_t mode = is_leaf ? leaf_mode : 0755;
 				if (::mkdir(cur.c_str(), mode) != 0 && errno != EEXIST)
 					return -errno;
 				if (is_leaf)
@@ -221,8 +221,7 @@ int mkdir_p_mode(const std::string &dir, mode_t leaf_mode)
 	return 0;
 }
 
-uint32_t pick_plateau_chunk_from_gemm(const std::vector<CalibrationGemmPoint> &pts,
-                                      uint32_t min_m,
+uint32_t pick_plateau_chunk_from_gemm(const std::vector<CalibrationGemmPoint> &pts, uint32_t min_m,
                                       uint32_t max_m)
 {
 	double peak = 0.0;
@@ -246,8 +245,7 @@ uint32_t pick_plateau_chunk_from_gemm(const std::vector<CalibrationGemmPoint> &p
 }
 
 uint32_t pick_plateau_chunk_from_tps(const std::vector<CalibrationChunkSample> &samples,
-                                     uint32_t min_chunk,
-                                     uint32_t max_chunk)
+                                     uint32_t min_chunk, uint32_t max_chunk)
 {
 	double peak = 0.0;
 	for (const auto &s : samples) {
@@ -274,14 +272,14 @@ uint32_t pick_plateau_chunk_from_tps(const std::vector<CalibrationChunkSample> &
 
 double gemm_gflops_near_m(const std::vector<CalibrationGemmPoint> &pts, uint32_t target_m)
 {
-	double   best_gflops = 0.0;
-	uint32_t best_dist   = UINT32_MAX;
+	double best_gflops = 0.0;
+	uint32_t best_dist = UINT32_MAX;
 	for (const auto &pt : pts) {
 		if (pt.m == 0u || !std::isfinite(pt.gflops) || pt.gflops <= 0.0)
 			continue;
 		const uint32_t d = (pt.m >= target_m) ? (pt.m - target_m) : (target_m - pt.m);
 		if (d < best_dist || (d == best_dist && pt.gflops > best_gflops)) {
-			best_dist   = d;
+			best_dist = d;
 			best_gflops = pt.gflops;
 		}
 	}
@@ -295,7 +293,7 @@ JsonValue gemm_points_to_json(const std::vector<CalibrationGemmPoint> &pts)
 		if (pt.m == 0u || !std::isfinite(pt.gflops) || pt.gflops <= 0.0)
 			continue;
 		JsonValue obj = JsonValue::make_object();
-		obj["m"]      = pt.m;
+		obj["m"] = pt.m;
 		obj["gflops"] = pt.gflops;
 		arr.push_back(std::move(obj));
 	}
@@ -315,7 +313,7 @@ void parse_gemm_points(const JsonValue *arr, std::vector<CalibrationGemmPoint> &
 		if (!jm || !jm->is_number() || !jg || !jg->is_number())
 			continue;
 		const int64_t m = jm->as_int(0);
-		const double  g = jg->as_double(0.0);
+		const double g = jg->as_double(0.0);
 		if (m <= 0 || m > 65536 || !std::isfinite(g) || g <= 0.0)
 			continue;
 		out.push_back({static_cast<uint32_t>(m), g});
@@ -395,33 +393,27 @@ CalibrationHostFingerprint detect_local_host_fingerprint(bool hip_present,
 {
 	CalibrationHostFingerprint fp;
 #ifdef __APPLE__
-	fp.apple_chip     = sysctl_string("machdep.cpu.brand_string");
+	fp.apple_chip = sysctl_string("machdep.cpu.brand_string");
 	fp.host_ram_bytes = sysctl_u64("hw.memsize");
-	fp.macos_version  = sysctl_string("kern.osproductversion");
+	fp.macos_version = sysctl_string("kern.osproductversion");
 #endif
-	fp.metal_probed         = false;
-	fp.hip_present          = hip_present;
-	fp.hip_device_name      = hip_device_name;
+	fp.metal_probed = false;
+	fp.hip_present = hip_present;
+	fp.hip_device_name = hip_device_name;
 	fp.hip_vram_total_bytes = hip_vram_total_bytes;
-	fp.hip_dart_pool_bytes  = hip_dart_pool_bytes;
-	fp.macrdna_version      = macrdna_version;
+	fp.hip_dart_pool_bytes = hip_dart_pool_bytes;
+	fp.macrdna_version = macrdna_version;
 	return fp;
 }
 
-std::string make_calibration_model_key(ArchKind arch,
-                                       const std::string &weight_format_label,
-                                       uint32_t n_layers,
-                                       uint32_t d_model,
-                                       uint64_t total_weight_bytes,
-                                       const std::string &model_path)
+std::string make_calibration_model_key(ArchKind arch, const std::string &weight_format_label,
+                                       uint32_t n_layers, uint32_t d_model,
+                                       uint64_t total_weight_bytes, const std::string &model_path)
 {
 	std::ostringstream oss;
 	oss << sanitize_key_field(fit_arch_name(arch)) << '|'
-	    << sanitize_key_field(weight_format_label) << '|'
-	    << n_layers << '|'
-	    << d_model << '|'
-	    << total_weight_bytes << '|'
-	    << normalize_basename(model_path);
+	    << sanitize_key_field(weight_format_label) << '|' << n_layers << '|' << d_model << '|'
+	    << total_weight_bytes << '|' << normalize_basename(model_path);
 	return oss.str();
 }
 
@@ -460,35 +452,36 @@ CalibrationMatchResult match_calibration_hardware(const CalibrationHostFingerpri
 
 	if (!saved.hip_present && !live.hip_present) {
 		res.hip_matches = false;
-		res.reason      = "Metal host matches (no eGPU configured)";
+		res.reason = "Metal host matches (no eGPU configured)";
 		return res;
 	}
 	if (!saved.hip_present && live.hip_present) {
 		res.hip_matches = false;
-		res.reason      = "Metal matches; eGPU attached since calibration (re-run cinder calibrate)";
+		res.reason =
+			"Metal matches; eGPU attached since calibration (re-run cinder calibrate)";
 		return res;
 	}
 	if (saved.hip_present && !live.hip_present) {
 		res.hip_matches = false;
-		res.reason      = "Metal matches; calibrated eGPU is not currently attached";
+		res.reason = "Metal matches; calibrated eGPU is not currently attached";
 		return res;
 	}
 	if (saved.hip_vram_total_bytes == 0u || live.hip_vram_total_bytes == 0u ||
 	    saved.hip_vram_total_bytes != live.hip_vram_total_bytes) {
 		res.hip_matches = false;
-		res.reason      = "Metal matches; eGPU VRAM changed";
+		res.reason = "Metal matches; eGPU VRAM changed";
 		return res;
 	}
 	if (!saved.hip_device_name.empty() && !live.hip_device_name.empty() &&
 	    saved.hip_device_name != live.hip_device_name) {
 		res.hip_matches = false;
-		res.reason      = "Metal matches; eGPU model changed (saved='" +
-		                  saved.hip_device_name + "', live='" + live.hip_device_name + "')";
+		res.reason = "Metal matches; eGPU model changed (saved='" + saved.hip_device_name +
+		             "', live='" + live.hip_device_name + "')";
 		return res;
 	}
 
 	res.hip_matches = true;
-	res.reason      = "Metal and eGPU hardware match";
+	res.reason = "Metal and eGPU hardware match";
 	return res;
 }
 
@@ -527,13 +520,12 @@ CalibrationHostDefaults derive_host_calibration(const CalibrationHostMeasurement
 	const auto &metal_curve = (d.metal_matmul_path == "mpp" && !m.metal.mpp_gflops.empty())
 	                                  ? m.metal.mpp_gflops
 	                                  : m.metal.wmma_gflops;
-	const uint32_t metal_win = pick_plateau_chunk_from_gemm(
-		metal_curve, kCalMinPrefillChunk, kCalMaxMetalDenseChunk);
+	const uint32_t metal_win = pick_plateau_chunk_from_gemm(metal_curve, kCalMinPrefillChunk,
+	                                                        kCalMaxMetalDenseChunk);
 	if (metal_win > 0u) {
 		d.metal_prefill_chunk_dense = metal_win;
-		d.metal_prefill_chunk_moe = clamp_pow2(
-			std::max<uint32_t>(metal_win * 2u, 512u),
-			kCalMinPrefillChunk, kCalMaxMetalMoeChunk);
+		d.metal_prefill_chunk_moe = clamp_pow2(std::max<uint32_t>(metal_win * 2u, 512u),
+		                                       kCalMinPrefillChunk, kCalMaxMetalMoeChunk);
 	}
 
 	/* 3. HIP prefill chunk ceilings. */
@@ -543,8 +535,7 @@ CalibrationHostDefaults derive_host_calibration(const CalibrationHostMeasurement
 		if (hip_win > 0u) {
 			d.hip_prefill_chunk_dense = hip_win;
 			d.hip_prefill_chunk_moe = clamp_pow2(
-				std::max<uint32_t>(hip_win * 2u, 1024u),
-				256u, kCalMaxHipMoeChunk);
+				std::max<uint32_t>(hip_win * 2u, 1024u), 256u, kCalMaxHipMoeChunk);
 		}
 	}
 
@@ -552,47 +543,50 @@ CalibrationHostDefaults derive_host_calibration(const CalibrationHostMeasurement
 	d.prefer_staged_tb5 = tb5_should_prefer_staged(m.tb5);
 
 	/* 5. Bandwidth-weighted HIP split ratio. */
-	if (m.has_hip &&
-	    std::isfinite(m.metal.mem_bw_gbps) && m.metal.mem_bw_gbps > 0.0 &&
+	if (m.has_hip && std::isfinite(m.metal.mem_bw_gbps) && m.metal.mem_bw_gbps > 0.0 &&
 	    std::isfinite(m.hip.vram_bw_gbps) && m.hip.vram_bw_gbps > 0.0) {
 		double tb5_eff = 0.90;
 		if (m.tb5.measured) {
-			const double rtt_us = d.prefer_staged_tb5 ? m.tb5.staged_rtt_us
-			                                          : m.tb5.zero_copy_rtt_us;
-			const double bw_gbps = d.prefer_staged_tb5
-			                               ? std::min(m.tb5.staged_h2d_gbps, m.tb5.staged_d2h_gbps)
-			                               : std::min(m.tb5.zero_copy_h2d_gbps, m.tb5.zero_copy_d2h_gbps);
+			const double rtt_us =
+				d.prefer_staged_tb5 ? m.tb5.staged_rtt_us : m.tb5.zero_copy_rtt_us;
+			const double bw_gbps =
+				d.prefer_staged_tb5
+					? std::min(m.tb5.staged_h2d_gbps, m.tb5.staged_d2h_gbps)
+					: std::min(m.tb5.zero_copy_h2d_gbps,
+			                           m.tb5.zero_copy_d2h_gbps);
 			if ((std::isfinite(rtt_us) && rtt_us > 250.0) ||
 			    (std::isfinite(bw_gbps) && bw_gbps > 0.0 && bw_gbps < 2.0)) {
 				tb5_eff = 0.80;
 			}
 		}
 		const double eff_hip_bw = m.hip.vram_bw_gbps * tb5_eff;
-		const double raw_ratio  = eff_hip_bw / (eff_hip_bw + m.metal.mem_bw_gbps);
-		const double snapped    = std::round(raw_ratio * 20.0) / 20.0; /* 0.05 increments */
+		const double raw_ratio = eff_hip_bw / (eff_hip_bw + m.metal.mem_bw_gbps);
+		const double snapped = std::round(raw_ratio * 20.0) / 20.0; /* 0.05 increments */
 		d.hip_split_ratio = clamp_split_ratio(static_cast<float>(snapped));
 	}
 
 	/* 6. Disaggregated prefill-decode crossover (`pd_min_prompt_tokens`). */
 	if (m.has_hip && m.tb5.measured) {
 		const double metal_gflops = gemm_gflops_near_m(metal_curve, 512u);
-		const double hip_gflops   = gemm_gflops_near_m(m.hip.gemm_gflops, 512u);
-		const double rtt_us       = d.prefer_staged_tb5 ? m.tb5.staged_rtt_us
-		                                                : m.tb5.zero_copy_rtt_us;
-		const double d2h_gbps     = d.prefer_staged_tb5 ? m.tb5.staged_d2h_gbps
-		                                                : m.tb5.zero_copy_d2h_gbps;
+		const double hip_gflops = gemm_gflops_near_m(m.hip.gemm_gflops, 512u);
+		const double rtt_us =
+			d.prefer_staged_tb5 ? m.tb5.staged_rtt_us : m.tb5.zero_copy_rtt_us;
+		const double d2h_gbps =
+			d.prefer_staged_tb5 ? m.tb5.staged_d2h_gbps : m.tb5.zero_copy_d2h_gbps;
 		if (metal_gflops > 0.0 && hip_gflops > 0.0) {
 			if (hip_gflops <= metal_gflops * 1.10) {
 				d.pd_min_prompt_tokens = 1024u;
 			} else if (std::isfinite(rtt_us) && rtt_us > 0.0 &&
 			           std::isfinite(d2h_gbps) && d2h_gbps > 0.0) {
 				/* Reference 14B active-parameter FLOPs/tok (28e9) and 128 KiB/tok F16 KV. */
-				constexpr double kRefFlopsPerTok   = 28.0e9;
+				constexpr double kRefFlopsPerTok = 28.0e9;
 				constexpr double kRefKvBytesPerTok = 131072.0;
-				const double t_metal_per_tok = kRefFlopsPerTok / (metal_gflops * 1.0e9);
-				const double t_hip_per_tok   = kRefFlopsPerTok / (hip_gflops * 1.0e9);
-				const double t_kv_per_tok    = kRefKvBytesPerTok / (d2h_gbps * 1.0e9);
-				const double dt_saved        = t_metal_per_tok - (t_hip_per_tok + t_kv_per_tok);
+				const double t_metal_per_tok =
+					kRefFlopsPerTok / (metal_gflops * 1.0e9);
+				const double t_hip_per_tok = kRefFlopsPerTok / (hip_gflops * 1.0e9);
+				const double t_kv_per_tok = kRefKvBytesPerTok / (d2h_gbps * 1.0e9);
+				const double dt_saved =
+					t_metal_per_tok - (t_hip_per_tok + t_kv_per_tok);
 				if (dt_saved <= 0.0) {
 					d.pd_min_prompt_tokens = kCalMaxPdPromptTokens;
 				} else {
@@ -611,13 +605,13 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 {
 	CalibrationModelEntry e;
 	e.calibrated_at = calibration_utc_timestamp();
-	e.display_name  = raw.display_name;
-	e.device        = raw.device;
+	e.display_name = raw.display_name;
+	e.device = raw.device;
 
 	e.prefill_chunk_metal = pick_plateau_chunk_from_tps(
 		raw.metal_chunk_samples, kCalMinPrefillChunk, kCalMaxMetalMoeChunk);
-	e.prefill_chunk_hip = pick_plateau_chunk_from_tps(
-		raw.hip_chunk_samples, kCalMinPrefillChunk, kCalMaxHipMoeChunk);
+	e.prefill_chunk_hip = pick_plateau_chunk_from_tps(raw.hip_chunk_samples,
+	                                                  kCalMinPrefillChunk, kCalMaxHipMoeChunk);
 
 	if (std::isfinite(raw.metal_wmma_tps) && raw.metal_wmma_tps > 0.0 &&
 	    std::isfinite(raw.metal_mpp_tps) && raw.metal_mpp_tps > 0.0) {
@@ -638,13 +632,14 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 	if (!valid.empty()) {
 		std::sort(valid.begin(), valid.end(),
 		          [](const CalibrationHoldSample &a, const CalibrationHoldSample &b) {
-			          return a.m_rows < b.m_rows;
-		          });
+				  return a.m_rows < b.m_rows;
+			  });
 		/* Deduplicate keeping minimum median for identical m_rows, then enforce monotonicity. */
 		std::vector<CalibrationHoldSample> mono;
 		for (const auto &s : valid) {
 			if (!mono.empty() && mono.back().m_rows == s.m_rows) {
-				mono.back().median_ms = std::min(mono.back().median_ms, s.median_ms);
+				mono.back().median_ms =
+					std::min(mono.back().median_ms, s.median_ms);
 			} else {
 				mono.push_back(s);
 			}
@@ -666,7 +661,8 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 						(p1.median_ms - p0.median_ms) /
 						static_cast<double>(p1.m_rows - p0.m_rows);
 					val = p1.median_ms +
-					      std::max(0.0, slope) * static_cast<double>(m - p1.m_rows);
+					      std::max(0.0, slope) *
+					              static_cast<double>(m - p1.m_rows);
 				} else {
 					val = mono.back().median_ms;
 				}
@@ -678,7 +674,8 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 						const double frac =
 							static_cast<double>(m - p0.m_rows) /
 							static_cast<double>(p1.m_rows - p0.m_rows);
-						val = p0.median_ms + frac * (p1.median_ms - p0.median_ms);
+						val = p0.median_ms +
+						      frac * (p1.median_ms - p0.median_ms);
 						break;
 					}
 				}
@@ -693,7 +690,8 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 		const float t1 = e.hold_costs_ms[0];
 		if (t1 > 0.0f) {
 			uint32_t cutoff = kCalMaxSpecConcurrency;
-			for (uint32_t c = kCalMinSpecConcurrency; c <= kCalMaxSpecConcurrency; ++c) {
+			for (uint32_t c = kCalMinSpecConcurrency; c <= kCalMaxSpecConcurrency;
+			     ++c) {
 				if (e.hold_costs_ms[c - 1u] >= 1.85f * t1) {
 					cutoff = c;
 					break;
@@ -709,14 +707,14 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 		std::vector<CalibrationPdSample> sorted = raw.pd_samples;
 		std::sort(sorted.begin(), sorted.end(),
 		          [](const CalibrationPdSample &a, const CalibrationPdSample &b) {
-			          return a.prompt_tokens < b.prompt_tokens;
-		          });
+				  return a.prompt_tokens < b.prompt_tokens;
+			  });
 		uint32_t found = 0u;
 		bool any_valid = false;
 		for (const auto &ps : sorted) {
-			if (ps.prompt_tokens == 0u ||
-			    !std::isfinite(ps.metal_local_ms) || ps.metal_local_ms <= 0.0 ||
-			    !std::isfinite(ps.hip_offload_ms) || ps.hip_offload_ms <= 0.0) {
+			if (ps.prompt_tokens == 0u || !std::isfinite(ps.metal_local_ms) ||
+			    ps.metal_local_ms <= 0.0 || !std::isfinite(ps.hip_offload_ms) ||
+			    ps.hip_offload_ms <= 0.0) {
 				continue;
 			}
 			any_valid = true;
@@ -728,13 +726,13 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 		if (any_valid) {
 			e.pd_min_prompt_tokens =
 				(found > 0u) ? clamp_u32_nonzero(found, kCalMinPdPromptTokens,
-				                                 kCalMaxPdPromptTokens)
-				             : kCalMaxPdPromptTokens;
+			                                         kCalMaxPdPromptTokens)
+					     : kCalMaxPdPromptTokens;
 		}
 	} else if (host_meas && host_meas->tb5.measured && raw.kv_bytes_per_token > 0u &&
 	           !raw.metal_chunk_samples.empty() && !raw.hip_chunk_samples.empty()) {
 		double best_metal_tps = 0.0;
-		double best_hip_tps   = 0.0;
+		double best_hip_tps = 0.0;
 		for (const auto &s : raw.metal_chunk_samples)
 			if (std::isfinite(s.prefill_tps))
 				best_metal_tps = std::max(best_metal_tps, s.prefill_tps);
@@ -742,72 +740,77 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 			if (std::isfinite(s.prefill_tps))
 				best_hip_tps = std::max(best_hip_tps, s.prefill_tps);
 		const bool prefer_staged = tb5_should_prefer_staged(host_meas->tb5);
-		const double d2h_gbps    = prefer_staged ? host_meas->tb5.staged_d2h_gbps
-		                                         : host_meas->tb5.zero_copy_d2h_gbps;
-		const double rtt_us      = prefer_staged ? host_meas->tb5.staged_rtt_us
-		                                         : host_meas->tb5.zero_copy_rtt_us;
+		const double d2h_gbps = prefer_staged ? host_meas->tb5.staged_d2h_gbps
+		                                      : host_meas->tb5.zero_copy_d2h_gbps;
+		const double rtt_us = prefer_staged ? host_meas->tb5.staged_rtt_us
+		                                    : host_meas->tb5.zero_copy_rtt_us;
 		if (std::isfinite(best_metal_tps) && best_metal_tps > 0.0 &&
-		    std::isfinite(best_hip_tps) && best_hip_tps > 0.0 &&
-		    std::isfinite(d2h_gbps) && d2h_gbps > 0.0 &&
-		    std::isfinite(rtt_us) && rtt_us > 0.0) {
-			const double dt_saved = (1.0 / best_metal_tps) -
-			                        ((1.0 / best_hip_tps) +
-			                         static_cast<double>(raw.kv_bytes_per_token) /
-			                                 (d2h_gbps * 1.0e9));
+		    std::isfinite(best_hip_tps) && best_hip_tps > 0.0 && std::isfinite(d2h_gbps) &&
+		    d2h_gbps > 0.0 && std::isfinite(rtt_us) && rtt_us > 0.0) {
+			const double dt_saved =
+				(1.0 / best_metal_tps) -
+				((1.0 / best_hip_tps) +
+			         static_cast<double>(raw.kv_bytes_per_token) / (d2h_gbps * 1.0e9));
 			e.pd_min_prompt_tokens =
 				(dt_saved <= 0.0) ? kCalMaxPdPromptTokens
-				                  : round_up_mult64((rtt_us * 1.0e-6) / dt_saved);
+						  : round_up_mult64((rtt_us * 1.0e-6) / dt_saved);
 		}
 	}
 
 	return e;
 }
 
-CalibratedEngineOverrides resolve_calibrated_overrides(const CalibrationProfile &prof,
-                                                       const CalibrationMatchResult &match,
-                                                       const std::string &model_key,
-                                                       const CalibrationExplicitFlags &explicit_flags)
+CalibratedEngineOverrides
+resolve_calibrated_overrides(const CalibrationProfile &prof, const CalibrationMatchResult &match,
+                             const std::string &model_key,
+                             const CalibrationExplicitFlags &explicit_flags)
 {
 	CalibratedEngineOverrides ov;
 	if (!match.metal_matches)
 		return ov;
 
-	ov.active       = true;
+	ov.active = true;
 	ov.metal_active = true;
-	ov.hip_active   = match.hip_matches;
+	ov.hip_active = match.hip_matches;
 
 	/* Layer 1: Host defaults (gated by metal_matches / hip_matches). */
 	if (!explicit_flags.prefill_chunk_set) {
-		ov.metal_prefill_chunk_dense = clamp_pow2(
-			prof.defaults.metal_prefill_chunk_dense, kCalMinPrefillChunk, kCalMaxMetalDenseChunk);
-		ov.metal_prefill_chunk_moe = clamp_pow2(
-			prof.defaults.metal_prefill_chunk_moe, kCalMinPrefillChunk, kCalMaxMetalMoeChunk);
+		ov.metal_prefill_chunk_dense =
+			clamp_pow2(prof.defaults.metal_prefill_chunk_dense, kCalMinPrefillChunk,
+		                   kCalMaxMetalDenseChunk);
+		ov.metal_prefill_chunk_moe = clamp_pow2(prof.defaults.metal_prefill_chunk_moe,
+		                                        kCalMinPrefillChunk, kCalMaxMetalMoeChunk);
 		if (match.hip_matches) {
-			ov.hip_prefill_chunk_dense = clamp_pow2(
-				prof.defaults.hip_prefill_chunk_dense, kCalMinPrefillChunk, kCalMaxHipDenseChunk);
-			ov.hip_prefill_chunk_moe = clamp_pow2(
-				prof.defaults.hip_prefill_chunk_moe, kCalMinPrefillChunk, kCalMaxHipMoeChunk);
+			ov.hip_prefill_chunk_dense =
+				clamp_pow2(prof.defaults.hip_prefill_chunk_dense,
+			                   kCalMinPrefillChunk, kCalMaxHipDenseChunk);
+			ov.hip_prefill_chunk_moe =
+				clamp_pow2(prof.defaults.hip_prefill_chunk_moe, kCalMinPrefillChunk,
+			                   kCalMaxHipMoeChunk);
 		}
 	}
 
-	if (!explicit_flags.matmul_path_set && is_valid_matmul_path_str(prof.defaults.metal_matmul_path)) {
+	if (!explicit_flags.matmul_path_set &&
+	    is_valid_matmul_path_str(prof.defaults.metal_matmul_path)) {
 		ov.has_matmul_path = true;
-		ov.matmul_path     = prof.defaults.metal_matmul_path;
+		ov.matmul_path = prof.defaults.metal_matmul_path;
 	}
 
 	if (match.hip_matches) {
 		if (!explicit_flags.split_layer_set && !explicit_flags.expert_ratio_set)
 			ov.hip_split_ratio = clamp_split_ratio(prof.defaults.hip_split_ratio);
 
-		if (!explicit_flags.pd_min_prompt_tokens_set && prof.defaults.pd_min_prompt_tokens > 0u) {
+		if (!explicit_flags.pd_min_prompt_tokens_set &&
+		    prof.defaults.pd_min_prompt_tokens > 0u) {
 			ov.has_pd_min_prompt_tokens = true;
-			ov.pd_min_prompt_tokens     = clamp_u32_nonzero(
-				prof.defaults.pd_min_prompt_tokens, kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
+			ov.pd_min_prompt_tokens =
+				clamp_u32_nonzero(prof.defaults.pd_min_prompt_tokens,
+			                          kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
 		}
 
 		if (!explicit_flags.force_staged_set && prof.defaults.prefer_staged_tb5) {
 			ov.has_prefer_staged_tb5 = true;
-			ov.prefer_staged_tb5     = true;
+			ov.prefer_staged_tb5 = true;
 		}
 	}
 
@@ -818,34 +821,39 @@ CalibratedEngineOverrides resolve_calibrated_overrides(const CalibrationProfile 
 			const CalibrationModelEntry &me = it->second;
 			if (!explicit_flags.prefill_chunk_set) {
 				if (me.prefill_chunk_metal > 0u) {
-					const uint32_t cm = clamp_pow2(
-						me.prefill_chunk_metal, kCalMinPrefillChunk, kCalMaxMetalMoeChunk);
+					const uint32_t cm = clamp_pow2(me.prefill_chunk_metal,
+					                               kCalMinPrefillChunk,
+					                               kCalMaxMetalMoeChunk);
 					ov.metal_prefill_chunk_dense = cm;
-					ov.metal_prefill_chunk_moe   = cm;
+					ov.metal_prefill_chunk_moe = cm;
 				}
 				if (match.hip_matches && me.prefill_chunk_hip > 0u) {
-					const uint32_t ch = clamp_pow2(
-						me.prefill_chunk_hip, kCalMinPrefillChunk, kCalMaxHipMoeChunk);
+					const uint32_t ch =
+						clamp_pow2(me.prefill_chunk_hip,
+					                   kCalMinPrefillChunk, kCalMaxHipMoeChunk);
 					ov.hip_prefill_chunk_dense = ch;
-					ov.hip_prefill_chunk_moe   = ch;
+					ov.hip_prefill_chunk_moe = ch;
 				}
 			}
-			if (!explicit_flags.matmul_path_set && is_valid_matmul_path_str(me.matmul_path)) {
+			if (!explicit_flags.matmul_path_set &&
+			    is_valid_matmul_path_str(me.matmul_path)) {
 				ov.has_matmul_path = true;
-				ov.matmul_path     = me.matmul_path;
+				ov.matmul_path = me.matmul_path;
 			}
 			if (match.hip_matches && !explicit_flags.pd_min_prompt_tokens_set &&
 			    me.pd_min_prompt_tokens > 0u) {
 				ov.has_pd_min_prompt_tokens = true;
-				ov.pd_min_prompt_tokens     = clamp_u32_nonzero(
-					me.pd_min_prompt_tokens, kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
+				ov.pd_min_prompt_tokens = clamp_u32_nonzero(me.pd_min_prompt_tokens,
+				                                            kCalMinPdPromptTokens,
+				                                            kCalMaxPdPromptTokens);
 			}
 			const bool model_device_ok =
 				(me.device != "hip" && me.device != "both") || match.hip_matches;
 			if (model_device_ok) {
 				if (me.max_spec_concurrency > 0u) {
 					ov.max_spec_concurrency = clamp_u32_nonzero(
-						me.max_spec_concurrency, kCalMinSpecConcurrency, kCalMaxSpecConcurrency);
+						me.max_spec_concurrency, kCalMinSpecConcurrency,
+						kCalMaxSpecConcurrency);
 				}
 				if (me.hold_costs_ms[0] > 0.0f)
 					ov.hold_costs_ms = me.hold_costs_ms;
@@ -860,72 +868,72 @@ JsonValue calibration_profile_to_json(const CalibrationProfile &p)
 {
 	JsonValue root = JsonValue::make_object();
 	root["schema_version"] = kCalibrationSchemaVersion;
-	root["calibrated_at"]  = p.calibrated_at;
+	root["calibrated_at"] = p.calibrated_at;
 	root["cinder_version"] = p.cinder_version;
 
 	JsonValue host = JsonValue::make_object();
-	host["apple_chip"]      = p.host.apple_chip;
-	host["metal_device"]    = p.host.metal_device;
-	host["host_ram_bytes"]  = static_cast<int64_t>(p.host.host_ram_bytes);
-	host["metal_ws_bytes"]  = static_cast<int64_t>(p.host.metal_ws_bytes);
+	host["apple_chip"] = p.host.apple_chip;
+	host["metal_device"] = p.host.metal_device;
+	host["host_ram_bytes"] = static_cast<int64_t>(p.host.host_ram_bytes);
+	host["metal_ws_bytes"] = static_cast<int64_t>(p.host.metal_ws_bytes);
 	host["supports_metal4"] = p.host.supports_metal4;
-	host["macos_version"]   = p.host.macos_version;
+	host["macos_version"] = p.host.macos_version;
 
 	JsonValue hip_host = JsonValue::make_object();
-	hip_host["present"]          = p.host.hip_present;
-	hip_host["device_name"]      = p.host.hip_device_name;
+	hip_host["present"] = p.host.hip_present;
+	hip_host["device_name"] = p.host.hip_device_name;
 	hip_host["vram_total_bytes"] = static_cast<int64_t>(p.host.hip_vram_total_bytes);
-	hip_host["dart_pool_bytes"]  = static_cast<int64_t>(p.host.hip_dart_pool_bytes);
-	hip_host["macrdna_version"]  = p.host.macrdna_version;
-	host["hip"]                  = std::move(hip_host);
-	root["host"]                 = std::move(host);
+	hip_host["dart_pool_bytes"] = static_cast<int64_t>(p.host.hip_dart_pool_bytes);
+	hip_host["macrdna_version"] = p.host.macrdna_version;
+	host["hip"] = std::move(hip_host);
+	root["host"] = std::move(host);
 
 	JsonValue meas = JsonValue::make_object();
 	JsonValue m_metal = JsonValue::make_object();
 	m_metal["mem_bw_gbps"] = p.measurements.metal.mem_bw_gbps;
 	m_metal["wmma_gflops"] = gemm_points_to_json(p.measurements.metal.wmma_gflops);
-	m_metal["mpp_gflops"]  = gemm_points_to_json(p.measurements.metal.mpp_gflops);
-	meas["metal"]          = std::move(m_metal);
+	m_metal["mpp_gflops"] = gemm_points_to_json(p.measurements.metal.mpp_gflops);
+	meas["metal"] = std::move(m_metal);
 
 	if (p.measurements.has_hip) {
 		JsonValue m_hip = JsonValue::make_object();
 		m_hip["vram_bw_gbps"] = p.measurements.hip.vram_bw_gbps;
-		m_hip["gemm_gflops"]  = gemm_points_to_json(p.measurements.hip.gemm_gflops);
-		meas["hip"]           = std::move(m_hip);
+		m_hip["gemm_gflops"] = gemm_points_to_json(p.measurements.hip.gemm_gflops);
+		meas["hip"] = std::move(m_hip);
 	}
 	if (p.measurements.tb5.measured) {
 		JsonValue m_tb5 = JsonValue::make_object();
 		m_tb5["zero_copy_supported"] = p.measurements.tb5.zero_copy_supported;
-		m_tb5["zero_copy_h2d_gbps"]  = p.measurements.tb5.zero_copy_h2d_gbps;
-		m_tb5["zero_copy_d2h_gbps"]  = p.measurements.tb5.zero_copy_d2h_gbps;
-		m_tb5["zero_copy_rtt_us"]    = p.measurements.tb5.zero_copy_rtt_us;
-		m_tb5["staged_h2d_gbps"]     = p.measurements.tb5.staged_h2d_gbps;
-		m_tb5["staged_d2h_gbps"]     = p.measurements.tb5.staged_d2h_gbps;
-		m_tb5["staged_rtt_us"]       = p.measurements.tb5.staged_rtt_us;
-		meas["tb5"]                  = std::move(m_tb5);
+		m_tb5["zero_copy_h2d_gbps"] = p.measurements.tb5.zero_copy_h2d_gbps;
+		m_tb5["zero_copy_d2h_gbps"] = p.measurements.tb5.zero_copy_d2h_gbps;
+		m_tb5["zero_copy_rtt_us"] = p.measurements.tb5.zero_copy_rtt_us;
+		m_tb5["staged_h2d_gbps"] = p.measurements.tb5.staged_h2d_gbps;
+		m_tb5["staged_d2h_gbps"] = p.measurements.tb5.staged_d2h_gbps;
+		m_tb5["staged_rtt_us"] = p.measurements.tb5.staged_rtt_us;
+		meas["tb5"] = std::move(m_tb5);
 	}
 	root["measurements"] = std::move(meas);
 
 	JsonValue defs = JsonValue::make_object();
 	defs["metal_prefill_chunk_dense"] = p.defaults.metal_prefill_chunk_dense;
-	defs["metal_prefill_chunk_moe"]   = p.defaults.metal_prefill_chunk_moe;
-	defs["hip_prefill_chunk_dense"]   = p.defaults.hip_prefill_chunk_dense;
-	defs["hip_prefill_chunk_moe"]     = p.defaults.hip_prefill_chunk_moe;
-	defs["metal_matmul_path"]         = p.defaults.metal_matmul_path;
-	defs["hip_split_ratio"]           = static_cast<double>(p.defaults.hip_split_ratio);
-	defs["pd_min_prompt_tokens"]      = p.defaults.pd_min_prompt_tokens;
-	defs["prefer_staged_tb5"]         = p.defaults.prefer_staged_tb5;
-	root["defaults"]                  = std::move(defs);
+	defs["metal_prefill_chunk_moe"] = p.defaults.metal_prefill_chunk_moe;
+	defs["hip_prefill_chunk_dense"] = p.defaults.hip_prefill_chunk_dense;
+	defs["hip_prefill_chunk_moe"] = p.defaults.hip_prefill_chunk_moe;
+	defs["metal_matmul_path"] = p.defaults.metal_matmul_path;
+	defs["hip_split_ratio"] = static_cast<double>(p.defaults.hip_split_ratio);
+	defs["pd_min_prompt_tokens"] = p.defaults.pd_min_prompt_tokens;
+	defs["prefer_staged_tb5"] = p.defaults.prefer_staged_tb5;
+	root["defaults"] = std::move(defs);
 
 	JsonValue models = JsonValue::make_object();
 	for (const auto &[key, me] : p.models) {
 		JsonValue mj = JsonValue::make_object();
-		mj["calibrated_at"]        = me.calibrated_at;
-		mj["display_name"]         = me.display_name;
-		mj["device"]               = me.device;
-		mj["prefill_chunk_metal"]  = me.prefill_chunk_metal;
-		mj["prefill_chunk_hip"]    = me.prefill_chunk_hip;
-		mj["matmul_path"]          = me.matmul_path;
+		mj["calibrated_at"] = me.calibrated_at;
+		mj["display_name"] = me.display_name;
+		mj["device"] = me.device;
+		mj["prefill_chunk_metal"] = me.prefill_chunk_metal;
+		mj["prefill_chunk_hip"] = me.prefill_chunk_hip;
+		mj["matmul_path"] = me.matmul_path;
 		mj["pd_min_prompt_tokens"] = me.pd_min_prompt_tokens;
 		mj["max_spec_concurrency"] = me.max_spec_concurrency;
 		JsonValue hc = JsonValue::make_array();
@@ -934,15 +942,13 @@ JsonValue calibration_profile_to_json(const CalibrationProfile &p)
 				hc.push_back(static_cast<double>(me.hold_costs_ms[i]));
 		}
 		mj["hold_costs_ms"] = std::move(hc);
-		models[key]         = std::move(mj);
+		models[key] = std::move(mj);
 	}
 	root["models"] = std::move(models);
 	return root;
 }
 
-int calibration_profile_from_json(const JsonValue &root,
-                                  CalibrationProfile &out,
-                                  std::string *err)
+int calibration_profile_from_json(const JsonValue &root, CalibrationProfile &out, std::string *err)
 {
 	if (!root.is_object()) {
 		set_err(err, "calibration root must be a JSON object");
@@ -961,7 +967,7 @@ int calibration_profile_from_json(const JsonValue &root,
 
 	CalibrationProfile p;
 	p.schema_version = kCalibrationSchemaVersion;
-	p.calibrated_at  = json_str(root, "calibrated_at");
+	p.calibrated_at = json_str(root, "calibrated_at");
 	p.cinder_version = json_str(root, "cinder_version");
 
 	const JsonValue *jhost = root.find("host");
@@ -969,65 +975,72 @@ int calibration_profile_from_json(const JsonValue &root,
 		set_err(err, "missing calibration host object");
 		return -EINVAL;
 	}
-	p.host.apple_chip      = json_str(*jhost, "apple_chip");
-	p.host.metal_device    = json_str(*jhost, "metal_device");
-	p.host.host_ram_bytes  = json_u64(*jhost, "host_ram_bytes");
-	p.host.metal_ws_bytes  = json_u64(*jhost, "metal_ws_bytes");
+	p.host.apple_chip = json_str(*jhost, "apple_chip");
+	p.host.metal_device = json_str(*jhost, "metal_device");
+	p.host.host_ram_bytes = json_u64(*jhost, "host_ram_bytes");
+	p.host.metal_ws_bytes = json_u64(*jhost, "metal_ws_bytes");
 	p.host.supports_metal4 = json_bool(*jhost, "supports_metal4", false);
-	p.host.metal_probed    = !p.host.metal_device.empty();
-	p.host.macos_version   = json_str(*jhost, "macos_version");
+	p.host.metal_probed = !p.host.metal_device.empty();
+	p.host.macos_version = json_str(*jhost, "macos_version");
 	if (const JsonValue *jhip = jhost->find("hip"); jhip && jhip->is_object()) {
-		p.host.hip_present          = json_bool(*jhip, "present", false);
-		p.host.hip_device_name      = json_str(*jhip, "device_name");
+		p.host.hip_present = json_bool(*jhip, "present", false);
+		p.host.hip_device_name = json_str(*jhip, "device_name");
 		p.host.hip_vram_total_bytes = json_u64(*jhip, "vram_total_bytes");
-		p.host.hip_dart_pool_bytes  = json_u64(*jhip, "dart_pool_bytes");
-		p.host.macrdna_version      = json_str(*jhip, "macrdna_version");
+		p.host.hip_dart_pool_bytes = json_u64(*jhip, "dart_pool_bytes");
+		p.host.macrdna_version = json_str(*jhip, "macrdna_version");
 	}
 
 	if (const JsonValue *jmeas = root.find("measurements"); jmeas && jmeas->is_object()) {
 		if (const JsonValue *jm = jmeas->find("metal"); jm && jm->is_object()) {
 			p.measurements.metal.mem_bw_gbps = json_pos_double(*jm, "mem_bw_gbps");
-			parse_gemm_points(jm->find("wmma_gflops"), p.measurements.metal.wmma_gflops);
+			parse_gemm_points(jm->find("wmma_gflops"),
+			                  p.measurements.metal.wmma_gflops);
 			parse_gemm_points(jm->find("mpp_gflops"), p.measurements.metal.mpp_gflops);
 		}
 		if (const JsonValue *jh = jmeas->find("hip"); jh && jh->is_object()) {
-			p.measurements.has_hip          = true;
+			p.measurements.has_hip = true;
 			p.measurements.hip.vram_bw_gbps = json_pos_double(*jh, "vram_bw_gbps");
 			parse_gemm_points(jh->find("gemm_gflops"), p.measurements.hip.gemm_gflops);
 		}
 		if (const JsonValue *jt = jmeas->find("tb5"); jt && jt->is_object()) {
-			p.measurements.tb5.measured            = true;
-			p.measurements.tb5.zero_copy_supported = json_bool(*jt, "zero_copy_supported", false);
-			p.measurements.tb5.zero_copy_h2d_gbps  = json_pos_double(*jt, "zero_copy_h2d_gbps");
-			p.measurements.tb5.zero_copy_d2h_gbps  = json_pos_double(*jt, "zero_copy_d2h_gbps");
-			p.measurements.tb5.zero_copy_rtt_us    = json_pos_double(*jt, "zero_copy_rtt_us");
-			p.measurements.tb5.staged_h2d_gbps     = json_pos_double(*jt, "staged_h2d_gbps");
-			p.measurements.tb5.staged_d2h_gbps     = json_pos_double(*jt, "staged_d2h_gbps");
-			p.measurements.tb5.staged_rtt_us       = json_pos_double(*jt, "staged_rtt_us");
+			p.measurements.tb5.measured = true;
+			p.measurements.tb5.zero_copy_supported =
+				json_bool(*jt, "zero_copy_supported", false);
+			p.measurements.tb5.zero_copy_h2d_gbps =
+				json_pos_double(*jt, "zero_copy_h2d_gbps");
+			p.measurements.tb5.zero_copy_d2h_gbps =
+				json_pos_double(*jt, "zero_copy_d2h_gbps");
+			p.measurements.tb5.zero_copy_rtt_us =
+				json_pos_double(*jt, "zero_copy_rtt_us");
+			p.measurements.tb5.staged_h2d_gbps =
+				json_pos_double(*jt, "staged_h2d_gbps");
+			p.measurements.tb5.staged_d2h_gbps =
+				json_pos_double(*jt, "staged_d2h_gbps");
+			p.measurements.tb5.staged_rtt_us = json_pos_double(*jt, "staged_rtt_us");
 		}
 	}
 
 	if (const JsonValue *jdefs = root.find("defaults"); jdefs && jdefs->is_object()) {
-		p.defaults.metal_prefill_chunk_dense = clamp_pow2(
-			json_u32(*jdefs, "metal_prefill_chunk_dense"),
-			kCalMinPrefillChunk, kCalMaxMetalDenseChunk);
-		p.defaults.metal_prefill_chunk_moe = clamp_pow2(
-			json_u32(*jdefs, "metal_prefill_chunk_moe"),
-			kCalMinPrefillChunk, kCalMaxMetalMoeChunk);
-		p.defaults.hip_prefill_chunk_dense = clamp_pow2(
-			json_u32(*jdefs, "hip_prefill_chunk_dense"),
-			kCalMinPrefillChunk, kCalMaxHipDenseChunk);
-		p.defaults.hip_prefill_chunk_moe = clamp_pow2(
-			json_u32(*jdefs, "hip_prefill_chunk_moe"),
-			kCalMinPrefillChunk, kCalMaxHipMoeChunk);
+		p.defaults.metal_prefill_chunk_dense =
+			clamp_pow2(json_u32(*jdefs, "metal_prefill_chunk_dense"),
+		                   kCalMinPrefillChunk, kCalMaxMetalDenseChunk);
+		p.defaults.metal_prefill_chunk_moe =
+			clamp_pow2(json_u32(*jdefs, "metal_prefill_chunk_moe"), kCalMinPrefillChunk,
+		                   kCalMaxMetalMoeChunk);
+		p.defaults.hip_prefill_chunk_dense =
+			clamp_pow2(json_u32(*jdefs, "hip_prefill_chunk_dense"), kCalMinPrefillChunk,
+		                   kCalMaxHipDenseChunk);
+		p.defaults.hip_prefill_chunk_moe =
+			clamp_pow2(json_u32(*jdefs, "hip_prefill_chunk_moe"), kCalMinPrefillChunk,
+		                   kCalMaxHipMoeChunk);
 		const std::string mp = json_str(*jdefs, "metal_matmul_path");
 		if (is_valid_matmul_path_str(mp))
 			p.defaults.metal_matmul_path = mp;
-		p.defaults.hip_split_ratio = clamp_split_ratio_double(
-			json_pos_double(*jdefs, "hip_split_ratio"));
-		p.defaults.pd_min_prompt_tokens = clamp_u32_nonzero(
-			json_u32(*jdefs, "pd_min_prompt_tokens"),
-			kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
+		p.defaults.hip_split_ratio =
+			clamp_split_ratio_double(json_pos_double(*jdefs, "hip_split_ratio"));
+		p.defaults.pd_min_prompt_tokens =
+			clamp_u32_nonzero(json_u32(*jdefs, "pd_min_prompt_tokens"),
+		                          kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
 		p.defaults.prefer_staged_tb5 = json_bool(*jdefs, "prefer_staged_tb5", false);
 	}
 
@@ -1037,23 +1050,22 @@ int calibration_profile_from_json(const JsonValue &root,
 				continue;
 			CalibrationModelEntry me;
 			me.calibrated_at = json_str(mv, "calibrated_at");
-			me.display_name  = json_str(mv, "display_name");
-			me.device        = json_str(mv, "device");
-			me.prefill_chunk_metal = clamp_pow2(
-				json_u32(mv, "prefill_chunk_metal"),
-				kCalMinPrefillChunk, kCalMaxMetalMoeChunk);
-			me.prefill_chunk_hip = clamp_pow2(
-				json_u32(mv, "prefill_chunk_hip"),
-				kCalMinPrefillChunk, kCalMaxHipMoeChunk);
+			me.display_name = json_str(mv, "display_name");
+			me.device = json_str(mv, "device");
+			me.prefill_chunk_metal =
+				clamp_pow2(json_u32(mv, "prefill_chunk_metal"), kCalMinPrefillChunk,
+			                   kCalMaxMetalMoeChunk);
+			me.prefill_chunk_hip = clamp_pow2(json_u32(mv, "prefill_chunk_hip"),
+			                                  kCalMinPrefillChunk, kCalMaxHipMoeChunk);
 			const std::string mp = json_str(mv, "matmul_path");
 			if (is_valid_matmul_path_str(mp))
 				me.matmul_path = mp;
-			me.pd_min_prompt_tokens = clamp_u32_nonzero(
-				json_u32(mv, "pd_min_prompt_tokens"),
-				kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
-			me.max_spec_concurrency = clamp_u32_nonzero(
-				json_u32(mv, "max_spec_concurrency"),
-				kCalMinSpecConcurrency, kCalMaxSpecConcurrency);
+			me.pd_min_prompt_tokens =
+				clamp_u32_nonzero(json_u32(mv, "pd_min_prompt_tokens"),
+			                          kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
+			me.max_spec_concurrency =
+				clamp_u32_nonzero(json_u32(mv, "max_spec_concurrency"),
+			                          kCalMinSpecConcurrency, kCalMaxSpecConcurrency);
 			if (const JsonValue *jhc = mv.find("hold_costs_ms");
 			    jhc && jhc->is_array() && jhc->as_array().size() == kCalHoldCostsLen) {
 				bool ok = true;
@@ -1087,9 +1099,7 @@ int calibration_profile_from_json(const JsonValue &root,
 	return 0;
 }
 
-int load_calibration_profile(const std::string &path,
-                             CalibrationProfile &out,
-                             std::string *err)
+int load_calibration_profile(const std::string &path, CalibrationProfile &out, std::string *err)
 {
 	constexpr size_t kMaxCalFileBytes = 4u * 1024u * 1024u;
 	if (path.empty()) {
@@ -1102,7 +1112,7 @@ int load_calibration_profile(const std::string &path,
 		set_err(err, "failed to open calibration file '" + path + "': " + std::strerror(e));
 		return -e;
 	}
-	struct stat st{};
+	struct stat st = {};
 	if (::fstat(fd, &st) != 0) {
 		const int e = errno ? errno : EIO;
 		::close(fd);
@@ -1129,14 +1139,16 @@ int load_calibration_profile(const std::string &path,
 				continue;
 			const int e = errno ? errno : EIO;
 			::close(fd);
-			set_err(err, "failed to read calibration file '" + path + "': " + std::strerror(e));
+			set_err(err, "failed to read calibration file '" + path +
+			                     "': " + std::strerror(e));
 			return -e;
 		}
 		if (n == 0)
 			break;
 		if (raw.size() + static_cast<size_t>(n) > kMaxCalFileBytes) {
 			::close(fd);
-			set_err(err, "calibration file '" + path + "' exceeds maximum allowed size");
+			set_err(err,
+			        "calibration file '" + path + "' exceeds maximum allowed size");
 			return -EFBIG;
 		}
 		raw.append(buf, static_cast<size_t>(n));
@@ -1153,18 +1165,18 @@ int load_calibration_profile(const std::string &path,
 	return calibration_profile_from_json(root, out, err);
 }
 
-int save_calibration_profile(const std::string &path,
-                             const CalibrationProfile &profile,
+int save_calibration_profile(const std::string &path, const CalibrationProfile &profile,
                              std::string *err)
 {
 	if (path.empty()) {
 		set_err(err, "empty calibration path");
 		return -EINVAL;
 	}
-	struct stat dst_st{};
+	struct stat dst_st = {};
 	if (::lstat(path.c_str(), &dst_st) == 0) {
 		if (S_ISLNK(dst_st.st_mode)) {
-			set_err(err, "refusing to overwrite symlink calibration path '" + path + "'");
+			set_err(err,
+			        "refusing to overwrite symlink calibration path '" + path + "'");
 			return -ELOOP;
 		}
 		if (!S_ISREG(dst_st.st_mode)) {
@@ -1189,7 +1201,8 @@ int save_calibration_profile(const std::string &path,
 	const std::string tmp =
 		path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
 
-	const int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+	const int fd =
+		::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		const int e = errno;
 		set_err(err, "failed to create temp file '" + tmp + "': " + std::strerror(e));
@@ -1227,7 +1240,8 @@ int save_calibration_profile(const std::string &path,
 	if (::rename(tmp.c_str(), path.c_str()) != 0) {
 		const int e = errno;
 		::unlink(tmp.c_str());
-		set_err(err, "failed to rename '" + tmp + "' to '" + path + "': " + std::strerror(e));
+		set_err(err,
+		        "failed to rename '" + tmp + "' to '" + path + "': " + std::strerror(e));
 		return -e;
 	}
 	return 0;

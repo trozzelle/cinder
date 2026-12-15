@@ -1641,8 +1641,7 @@ AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
 	}
 }
 
-uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device,
-                                    const ModelConfig &cfg,
+uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg,
                                     const CalibratedEngineOverrides &cal)
 {
 	const bool many_experts = cfg.n_experts >= 64u;
@@ -1694,8 +1693,7 @@ void apply_calibration_overrides_to_options(const CalibratedEngineOverrides &ov,
 		opts.hybrid_draft.max_spec_concurrency = ov.max_spec_concurrency;
 }
 
-void maybe_load_engine_calibration(const ModelStore &store,
-                                   const ModelConfig &cfg,
+void maybe_load_engine_calibration(const ModelStore &store, const ModelConfig &cfg,
                                    EngineOptions &opts)
 {
 	if (opts.no_calibration || opts.calibrated.active)
@@ -1727,9 +1725,8 @@ void maybe_load_engine_calibration(const ModelStore &store,
 		eff_flags.pd_min_prompt_tokens_set = true;
 	}
 
-	const std::string cal_path = opts.calibration_path.empty()
-	                                     ? default_calibration_path()
-	                                     : opts.calibration_path;
+	const std::string cal_path =
+		opts.calibration_path.empty() ? default_calibration_path() : opts.calibration_path;
 	if (cal_path.empty())
 		return;
 	CalibrationProfile cal_prof;
@@ -1749,7 +1746,7 @@ void maybe_load_engine_calibration(const ModelStore &store,
 	const bool needs_hip_probe =
 		(opts.auto_mode && opts.auto_policy != AutoPolicy::MetalOnly) ||
 		(!opts.auto_mode && opts.mode != ExecMode::SingleMetal &&
-		 opts.mode != ExecMode::SingleCuda);
+	         opts.mode != ExecMode::SingleCuda);
 	if (needs_hip_probe && cal_prof.host.hip_present)
 		hip_avail = probe_hip_device_vram(opts.hip_lib_path, hip_total, hip_free);
 
@@ -1761,8 +1758,8 @@ void maybe_load_engine_calibration(const ModelStore &store,
 
 	ModelFootprint cal_fp;
 	std::string model_key;
-	if (inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v,
-	                                  cal_fp, opts.state_format) == 0) {
+	if (inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, cal_fp,
+	                                  opts.state_format) == 0) {
 		model_key = make_calibration_model_key(cal_fp.arch, cal_fp.weight_format_label,
 		                                       cal_fp.n_layers, cal_fp.d_model,
 		                                       cal_fp.total_weight_bytes, opts.model_path);
@@ -1866,7 +1863,8 @@ uint32_t resolve_split_layer(const ModelStore &store,
 				? static_cast<double>(opts.calibrated.hip_split_ratio)
 				: 0.35;
 		const uint32_t bw_target = std::clamp<uint32_t>(
-			static_cast<uint32_t>(std::lround(hip_share * static_cast<double>(cfg.n_layers))),
+			static_cast<uint32_t>(
+				std::lround(hip_share * static_cast<double>(cfg.n_layers))),
 			1u, max_split);
 		if (cfg.is_inkling2()) {
 			auto fits_fwd = [&](uint32_t c) {
@@ -1981,11 +1979,10 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 			     const EngineOptions &opts)
 {
 	const uint32_t max_exp = (cfg.n_experts > 1u) ? (cfg.n_experts - 1u) : 1u;
-	const bool     has_cal_split =
+	const bool has_cal_split =
 		opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f;
-	const double   cal_hip_share = has_cal_split
-		                               ? static_cast<double>(opts.calibrated.hip_split_ratio)
-		                               : 0.35;
+	const double cal_hip_share =
+		has_cal_split ? static_cast<double>(opts.calibrated.hip_split_ratio) : 0.35;
 	double ratio = cal_hip_share;
 
 	if (std::isfinite(opts.expert_ratio) && opts.expert_ratio > 0.0f) {
@@ -2004,7 +2001,8 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 				const uint64_t scratch_b = estimate_scratch_vram_bytes(
 					cfg, opts, /*experts_only=*/true, /*has_head=*/false, ctx_len);
 				const double avail = std::max(0.0, budget_bytes - static_cast<double>(scratch_b));
-				ratio = std::min(cal_hip_share, avail / static_cast<double>(total_exp_bytes));
+				ratio = std::min(cal_hip_share,
+				                 avail / static_cast<double>(total_exp_bytes));
 			} else {
 				/* HIP is trunk: hosts embed, head, non-expert layer weights, states, scratch + local experts */
 				uint64_t trunk_fixed = estimate_scratch_vram_bytes(
@@ -2030,7 +2028,8 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 					avail_for_hip_exp / static_cast<double>(total_exp_bytes), 0.0, 1.0);
 				/* Worker ratio must absorb whatever experts do not fit in HIP trunk VRAM */
 				const double min_worker_ratio = 1.0 - max_hip_frac;
-				const double target_worker    = has_cal_split ? (1.0 - cal_hip_share) : 0.35;
+				const double target_worker =
+					has_cal_split ? (1.0 - cal_hip_share) : 0.35;
 				ratio = std::max(target_worker, min_worker_ratio);
 			}
 		}
@@ -2270,16 +2269,16 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 	if (!b)
 		return nullptr;
 
-	MatmulPath backend_matmul     = opts_.matmul_path;
-	bool       cal_matmul_applied = false;
+	MatmulPath backend_matmul = opts_.matmul_path;
+	bool cal_matmul_applied = false;
 	if (choice == GpuChoice::Metal && !opts_.explicit_flags.matmul_path_set &&
 	    opts_.matmul_path == MatmulPath::Auto && opts_.calibrated.metal_active &&
 	    opts_.calibrated.has_matmul_path) {
 		if (opts_.calibrated.matmul_path == "mpp") {
-			backend_matmul     = MatmulPath::Mpp;
+			backend_matmul = MatmulPath::Mpp;
 			cal_matmul_applied = true;
 		} else if (opts_.calibrated.matmul_path == "wmma") {
-			backend_matmul     = MatmulPath::Wmma;
+			backend_matmul = MatmulPath::Wmma;
 			cal_matmul_applied = true;
 		}
 	}
@@ -2290,8 +2289,8 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 	}
 	if (rc != 0) {
 		set_err(err, std::string("--matmul-path ") + matmul_path_name(backend_matmul) +
-				     " unsupported on " + b->device_name() + " (" +
-				     std::to_string(rc) + ")");
+		                     " unsupported on " + b->device_name() + " (" +
+		                     std::to_string(rc) + ")");
 		return nullptr;
 	}
 	b->set_hip_graph_enabled(choice == GpuChoice::Cuda ? opts_.enable_cuda_graph : opts_.enable_hip_graph);

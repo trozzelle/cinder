@@ -231,7 +231,8 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 	}
 	if (const char *env_pcdir = std::getenv("CINDER_PREFIX_CACHE_DIR"); env_pcdir && env_pcdir[0] != '\0')
 		opts.prefix_cache_dir = env_pcdir;
-	if (const char *env_cal = std::getenv("CINDER_CALIBRATION_PATH"); env_cal && env_cal[0] != '\0')
+	if (const char *env_cal = std::getenv("CINDER_CALIBRATION_PATH");
+	    env_cal && env_cal[0] != '\0')
 		opts.calibration_path = env_cal;
 	if (const char *env_nocal = std::getenv("CINDER_NO_CALIBRATION");
 	    env_nocal && (std::strcmp(env_nocal, "1") == 0 || std::strcmp(env_nocal, "true") == 0))
@@ -239,17 +240,17 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 }
 
 struct EngineCliState {
-	bool first_gpu_set            = false;
-	bool second_gpu_set           = false;
-	bool kv_type_k_set            = false;
-	bool kv_type_v_set            = false;
-	bool prefix_cache_dir_set     = false;
-	bool hybrid_agree_set         = false;
+	bool first_gpu_set = false;
+	bool second_gpu_set = false;
+	bool kv_type_k_set = false;
+	bool kv_type_v_set = false;
+	bool prefix_cache_dir_set = false;
+	bool hybrid_agree_set = false;
 	bool pd_min_prompt_tokens_set = false;
-	bool matmul_path_set          = false;
-	bool force_staged_set         = false;
-	bool split_layer_set          = false;
-	bool expert_ratio_set         = false;
+	bool matmul_path_set = false;
+	bool force_staged_set = false;
+	bool split_layer_set = false;
+	bool expert_ratio_set = false;
 };
 
 /*
@@ -668,7 +669,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		return 1;
 	}
 	if (arg == "--force-staged") {
-		opts.force_staged      = true;
+		opts.force_staged = true;
 		state.force_staged_set = true;
 		return 1;
 	}
@@ -679,7 +680,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		opts.calibration_path = v;
-		opts.no_calibration   = false;
+		opts.no_calibration = false;
 		return 1;
 	}
 	if (arg == "--no-calibration") {
@@ -1018,13 +1019,13 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 		opts.hybrid_draft.enable_prompt_copy = false;
 	if (!state.pd_min_prompt_tokens_set)
 		opts.pd_min_prompt_tokens = kDefaultPdMinPromptTokens;
-	opts.explicit_flags.cli_parsed               = true;
-	opts.explicit_flags.matmul_path_set          = state.matmul_path_set;
-	opts.explicit_flags.force_staged_set         = state.force_staged_set;
+	opts.explicit_flags.cli_parsed = true;
+	opts.explicit_flags.matmul_path_set = state.matmul_path_set;
+	opts.explicit_flags.force_staged_set = state.force_staged_set;
 	opts.explicit_flags.pd_min_prompt_tokens_set = state.pd_min_prompt_tokens_set;
-	opts.explicit_flags.split_layer_set          = state.split_layer_set;
-	opts.explicit_flags.expert_ratio_set         = state.expert_ratio_set;
-	opts.explicit_flags.prefill_chunk_set        = opts.prefill_chunk_explicit;
+	opts.explicit_flags.split_layer_set = state.split_layer_set;
+	opts.explicit_flags.expert_ratio_set = state.expert_ratio_set;
+	opts.explicit_flags.prefill_chunk_set = opts.prefill_chunk_explicit;
 }
 
 } /* namespace cinder::cli */

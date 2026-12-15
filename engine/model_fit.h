@@ -92,9 +92,10 @@ struct FitRequest {
 	FitGpuChoice first_gpu             = FitGpuChoice::Metal;
 	bool         has_second_gpu        = false;
 	FitGpuChoice second_gpu            = FitGpuChoice::Hip;
-	uint32_t     split_layer                = 0u;    /* 0 = auto */
-	float        expert_ratio               = 0.0f;  /* 0 = auto */
-	float        calibrated_hip_split_ratio = 0.0f;  /* 0 = uncalibrated; else calibrated HIP bandwidth share [0.15, 0.85] */
+	uint32_t split_layer = 0u; /* 0 = auto */
+	float expert_ratio = 0.0f; /* 0 = auto */
+	float calibrated_hip_split_ratio =
+		0.0f; /* 0 = uncalibrated; else calibrated HIP bandwidth share [0.15, 0.85] */
 	/*
 	 * Explicit Speculative drafter, held by the draft GPU (second_gpu). With spec_draft_sized the target GPU
 	 * (first_gpu) holds the target alone and the draft GPU holds spec_draft_fixed_bytes plus
@@ -116,7 +117,7 @@ struct ModelFootprint {
 	std::string           weight_format_label;
 	bool                  is_moe                   = false;
 	uint32_t              n_layers                 = 0u;
-	uint32_t              d_model                  = 0u;
+	uint32_t d_model = 0u;
 	uint32_t max_split_layer =
 		0xFFFFFFFFu; /* < n_layers when KV sharing constrains LayerSplit */
 	uint32_t              n_experts                = 0u;

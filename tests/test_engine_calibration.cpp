@@ -25,7 +25,8 @@
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
@@ -44,7 +45,8 @@ int g_failures = 0;
 		const double _b = static_cast<double>(b);                                          \
 		if (!std::isfinite(_a) || std::fabs(_a - _b) > (tol)) {                            \
 			std::fprintf(stderr, "FAIL %s:%d: %s (%.6f) != %s (%.6f) +/- %.6f\n",      \
-			             __FILE__, __LINE__, #a, _a, #b, _b, static_cast<double>(tol));\
+			             __FILE__, __LINE__, #a, _a, #b, _b,                           \
+			             static_cast<double>(tol));                                    \
 			++g_failures;                                                              \
 			return;                                                                    \
 		}                                                                                  \
@@ -66,67 +68,68 @@ void rm_rf_simple(const std::string &path)
 
 void test_json_roundtrip_and_atomic_save()
 {
-	const std::string dir  = make_temp_dir();
-	const std::string sub  = dir + "/nested";
+	const std::string dir = make_temp_dir();
+	const std::string sub = dir + "/nested";
 	const std::string file = sub + "/calibration.json";
 
 	CalibrationProfile p;
-	p.calibrated_at             = "2026-12-15T12:00:00Z";
-	p.cinder_version            = "0.1.0-test";
-	p.host.apple_chip           = "Apple M5 Max";
-	p.host.metal_device         = "Apple M5 Max";
-	p.host.host_ram_bytes       = 128ull * 1024ull * 1024ull * 1024ull;
-	p.host.metal_ws_bytes       = 96ull * 1024ull * 1024ull * 1024ull;
-	p.host.metal_probed         = true;
-	p.host.supports_metal4      = true;
-	p.host.macos_version        = "26.0";
-	p.host.hip_present          = true;
-	p.host.hip_device_name      = "AMD Radeon AI PRO R9700";
+	p.calibrated_at = "2026-12-15T12:00:00Z";
+	p.cinder_version = "0.1.0-test";
+	p.host.apple_chip = "Apple M5 Max";
+	p.host.metal_device = "Apple M5 Max";
+	p.host.host_ram_bytes = 128ull * 1024ull * 1024ull * 1024ull;
+	p.host.metal_ws_bytes = 96ull * 1024ull * 1024ull * 1024ull;
+	p.host.metal_probed = true;
+	p.host.supports_metal4 = true;
+	p.host.macos_version = "26.0";
+	p.host.hip_present = true;
+	p.host.hip_device_name = "AMD Radeon AI PRO R9700";
 	p.host.hip_vram_total_bytes = 32ull * 1024ull * 1024ull * 1024ull;
-	p.host.hip_dart_pool_bytes  = 2047ull * 1024ull * 1024ull;
-	p.host.macrdna_version      = "0.2.0";
+	p.host.hip_dart_pool_bytes = 2047ull * 1024ull * 1024ull;
+	p.host.macrdna_version = "0.2.0";
 
 	p.measurements.metal.mem_bw_gbps = 520.5;
 	p.measurements.metal.wmma_gflops = {{128u, 18000.0}, {512u, 22000.0}};
-	p.measurements.metal.mpp_gflops  = {{128u, 31000.0}, {512u, 36500.0}};
-	p.measurements.has_hip           = true;
-	p.measurements.hip.vram_bw_gbps  = 618.0;
-	p.measurements.hip.gemm_gflops   = {{128u, 48000.0}, {512u, 67000.0}};
-	p.measurements.tb5.measured            = true;
+	p.measurements.metal.mpp_gflops = {{128u, 31000.0}, {512u, 36500.0}};
+	p.measurements.has_hip = true;
+	p.measurements.hip.vram_bw_gbps = 618.0;
+	p.measurements.hip.gemm_gflops = {{128u, 48000.0}, {512u, 67000.0}};
+	p.measurements.tb5.measured = true;
 	p.measurements.tb5.zero_copy_supported = true;
-	p.measurements.tb5.zero_copy_h2d_gbps  = 5.8;
-	p.measurements.tb5.zero_copy_d2h_gbps  = 5.2;
-	p.measurements.tb5.zero_copy_rtt_us    = 62.0;
-	p.measurements.tb5.staged_h2d_gbps     = 4.9;
-	p.measurements.tb5.staged_d2h_gbps     = 4.4;
-	p.measurements.tb5.staged_rtt_us       = 95.0;
+	p.measurements.tb5.zero_copy_h2d_gbps = 5.8;
+	p.measurements.tb5.zero_copy_d2h_gbps = 5.2;
+	p.measurements.tb5.zero_copy_rtt_us = 62.0;
+	p.measurements.tb5.staged_h2d_gbps = 4.9;
+	p.measurements.tb5.staged_d2h_gbps = 4.4;
+	p.measurements.tb5.staged_rtt_us = 95.0;
 
 	p.defaults = derive_host_calibration(p.measurements, p.host);
 
 	CalibrationModelEntry me;
-	me.calibrated_at        = "2026-12-15T12:05:00Z";
-	me.display_name         = "Qwen3-32B-Q4_K_M.gguf";
-	me.device               = "metal";
-	me.prefill_chunk_metal  = 512u;
-	me.prefill_chunk_hip    = 1024u;
-	me.matmul_path          = "mpp";
+	me.calibrated_at = "2026-12-15T12:05:00Z";
+	me.display_name = "Qwen3-32B-Q4_K_M.gguf";
+	me.device = "metal";
+	me.prefill_chunk_metal = 512u;
+	me.prefill_chunk_hip = 1024u;
+	me.matmul_path = "mpp";
 	me.pd_min_prompt_tokens = 192u;
 	me.max_spec_concurrency = 5u;
 	for (uint32_t i = 0u; i < kCalHoldCostsLen; ++i)
 		me.hold_costs_ms[i] = 3.5f + 0.4f * static_cast<float>(i);
 
-	const std::string key = make_calibration_model_key(
-		ArchKind::Qwen3, "ggml_block", 64u, 5120u, 18000000000ull, "/models/Qwen3-32B-Q4_K_M.gguf/");
+	const std::string key =
+		make_calibration_model_key(ArchKind::Qwen3, "ggml_block", 64u, 5120u,
+	                                   18000000000ull, "/models/Qwen3-32B-Q4_K_M.gguf/");
 	CHECK(key == "qwen3|ggml_block|64|5120|18000000000|Qwen3-32B-Q4_K_M.gguf");
 	p.models[key] = me;
 
 	std::string err;
 	CHECK(save_calibration_profile(file, p, &err) == 0);
 
-	struct stat dst{};
+	struct stat dst = {};
 	CHECK(::stat(sub.c_str(), &dst) == 0);
 	CHECK((dst.st_mode & 0777) == 0700);
-	struct stat fst{};
+	struct stat fst = {};
 	CHECK(::stat(file.c_str(), &fst) == 0);
 	CHECK((fst.st_mode & 0777) == 0600);
 
@@ -156,7 +159,7 @@ void test_json_roundtrip_and_atomic_save()
 
 void test_corrupt_and_future_schema_rejected()
 {
-	const std::string dir  = make_temp_dir();
+	const std::string dir = make_temp_dir();
 	const std::string file = dir + "/bad.json";
 
 	{
@@ -206,13 +209,13 @@ void test_corrupt_and_future_schema_rejected()
 void test_hardware_fingerprint_partial_match()
 {
 	CalibrationHostFingerprint saved;
-	saved.apple_chip           = "Apple M5 Max";
-	saved.metal_device         = "Apple M5 Max";
-	saved.host_ram_bytes       = 128ull << 30;
-	saved.metal_probed         = true;
-	saved.supports_metal4      = true;
-	saved.hip_present          = true;
-	saved.hip_device_name      = "AMD Radeon AI PRO R9700";
+	saved.apple_chip = "Apple M5 Max";
+	saved.metal_device = "Apple M5 Max";
+	saved.host_ram_bytes = 128ull << 30;
+	saved.metal_probed = true;
+	saved.supports_metal4 = true;
+	saved.hip_present = true;
+	saved.hip_device_name = "AMD Radeon AI PRO R9700";
 	saved.hip_vram_total_bytes = 32ull << 30;
 
 	/* 1. Exact Metal + HIP match */
@@ -230,7 +233,7 @@ void test_hardware_fingerprint_partial_match()
 	CHECK(m.hip_matches);
 
 	/* 3. Unplugged eGPU -> partial match (Metal active, HIP inactive) */
-	live.hip_present          = false;
+	live.hip_present = false;
 	live.hip_vram_total_bytes = 0u;
 	m = match_calibration_hardware(saved, live);
 	CHECK(m.metal_matches);
@@ -256,24 +259,26 @@ void test_derive_host_calibration_profiles()
 	/* Case A: M4 Pro (~270 GB/s) + R9700 (~620 GB/s) over healthy TB5 */
 	{
 		CalibrationHostFingerprint host;
-		host.apple_chip      = "Apple M4 Pro";
+		host.apple_chip = "Apple M4 Pro";
 		host.supports_metal4 = false;
-		host.hip_present     = true;
+		host.hip_present = true;
 
 		CalibrationHostMeasurements m;
 		m.metal.mem_bw_gbps = 270.0;
-		m.metal.wmma_gflops = {{128u, 11000.0}, {256u, 12800.0}, {512u, 13000.0}, {1024u, 13050.0}};
-		m.has_hip           = true;
-		m.hip.vram_bw_gbps  = 620.0;
-		m.hip.gemm_gflops   = {{128u, 44000.0}, {256u, 58000.0}, {512u, 68000.0}, {1024u, 69000.0}};
-		m.tb5.measured            = true;
+		m.metal.wmma_gflops = {
+			{128u, 11000.0}, {256u, 12800.0}, {512u, 13000.0}, {1024u, 13050.0}};
+		m.has_hip = true;
+		m.hip.vram_bw_gbps = 620.0;
+		m.hip.gemm_gflops = {
+			{128u, 44000.0}, {256u, 58000.0}, {512u, 68000.0}, {1024u, 69000.0}};
+		m.tb5.measured = true;
 		m.tb5.zero_copy_supported = true;
-		m.tb5.zero_copy_h2d_gbps  = 5.6;
-		m.tb5.zero_copy_d2h_gbps  = 5.2;
-		m.tb5.zero_copy_rtt_us    = 65.0;
-		m.tb5.staged_h2d_gbps     = 4.8;
-		m.tb5.staged_d2h_gbps     = 4.5;
-		m.tb5.staged_rtt_us       = 95.0;
+		m.tb5.zero_copy_h2d_gbps = 5.6;
+		m.tb5.zero_copy_d2h_gbps = 5.2;
+		m.tb5.zero_copy_rtt_us = 65.0;
+		m.tb5.staged_h2d_gbps = 4.8;
+		m.tb5.staged_d2h_gbps = 4.5;
+		m.tb5.staged_rtt_us = 95.0;
 
 		const CalibrationHostDefaults d = derive_host_calibration(m, host);
 		/* 620 * 0.90 = 558; 558 / (558 + 270) = 0.6739 -> snapped 0.65 */
@@ -292,22 +297,22 @@ void test_derive_host_calibration_profiles()
 	/* Case B: M5 Max (~520 GB/s, MPP 1.6x WMMA) + R9700 (~620 GB/s) */
 	{
 		CalibrationHostFingerprint host;
-		host.apple_chip      = "Apple M5 Max";
+		host.apple_chip = "Apple M5 Max";
 		host.supports_metal4 = true;
-		host.hip_present     = true;
+		host.hip_present = true;
 
 		CalibrationHostMeasurements m;
 		m.metal.mem_bw_gbps = 520.0;
 		m.metal.wmma_gflops = {{128u, 18000.0}, {256u, 20000.0}, {512u, 21000.0}};
-		m.metal.mpp_gflops  = {{128u, 29000.0}, {256u, 33000.0}, {512u, 36000.0}};
-		m.has_hip           = true;
-		m.hip.vram_bw_gbps  = 620.0;
-		m.hip.gemm_gflops   = {{128u, 45000.0}, {512u, 68000.0}};
-		m.tb5.measured            = true;
+		m.metal.mpp_gflops = {{128u, 29000.0}, {256u, 33000.0}, {512u, 36000.0}};
+		m.has_hip = true;
+		m.hip.vram_bw_gbps = 620.0;
+		m.hip.gemm_gflops = {{128u, 45000.0}, {512u, 68000.0}};
+		m.tb5.measured = true;
 		m.tb5.zero_copy_supported = true;
-		m.tb5.zero_copy_h2d_gbps  = 5.8;
-		m.tb5.zero_copy_d2h_gbps  = 5.2;
-		m.tb5.zero_copy_rtt_us    = 60.0;
+		m.tb5.zero_copy_h2d_gbps = 5.8;
+		m.tb5.zero_copy_d2h_gbps = 5.2;
+		m.tb5.zero_copy_rtt_us = 60.0;
 
 		const CalibrationHostDefaults d = derive_host_calibration(m, host);
 		CHECK(d.metal_matmul_path == "mpp");
@@ -320,22 +325,22 @@ void test_derive_host_calibration_profiles()
 	/* Case C: M5 Ultra (~800 GB/s) + R9700 (~620 GB/s) + staged faster than zero-copy */
 	{
 		CalibrationHostFingerprint host;
-		host.apple_chip      = "Apple M5 Ultra";
+		host.apple_chip = "Apple M5 Ultra";
 		host.supports_metal4 = true;
-		host.hip_present     = true;
+		host.hip_present = true;
 
 		CalibrationHostMeasurements m;
 		m.metal.mem_bw_gbps = 800.0;
-		m.has_hip           = true;
-		m.hip.vram_bw_gbps  = 620.0;
-		m.tb5.measured            = true;
+		m.has_hip = true;
+		m.hip.vram_bw_gbps = 620.0;
+		m.tb5.measured = true;
 		m.tb5.zero_copy_supported = true;
-		m.tb5.zero_copy_h2d_gbps  = 2.0;
-		m.tb5.zero_copy_d2h_gbps  = 2.0;
-		m.tb5.zero_copy_rtt_us    = 80.0;
-		m.tb5.staged_h2d_gbps     = 4.0;
-		m.tb5.staged_d2h_gbps     = 3.8;
-		m.tb5.staged_rtt_us       = 90.0;
+		m.tb5.zero_copy_h2d_gbps = 2.0;
+		m.tb5.zero_copy_d2h_gbps = 2.0;
+		m.tb5.zero_copy_rtt_us = 80.0;
+		m.tb5.staged_h2d_gbps = 4.0;
+		m.tb5.staged_d2h_gbps = 3.8;
+		m.tb5.staged_rtt_us = 90.0;
 
 		const CalibrationHostDefaults d = derive_host_calibration(m, host);
 		/* 558 / (558 + 800) = 0.4109 -> snapped 0.40 */
@@ -348,24 +353,24 @@ void test_derive_model_calibration_hold_costs_and_concurrency()
 {
 	/* Sparse monotone points -> piecewise linear interpolation + concurrency cutoff */
 	CalibrationModelProbeRaw raw;
-	raw.display_name        = "test-model";
-	raw.device              = "metal";
+	raw.display_name = "test-model";
+	raw.device = "metal";
 	raw.metal_chunk_samples = {{128u, 1100.0}, {256u, 1480.0}, {512u, 1500.0}, {1024u, 1495.0}};
-	raw.metal_wmma_tps      = 1200.0;
-	raw.metal_mpp_tps       = 1500.0;
-	raw.hold_samples        = {{1u, 4.0}, {4u, 6.0}, {8u, 8.0}, {16u, 14.0}};
-	raw.pd_samples          = {{128u, 12.0, 14.0}, {256u, 24.0, 21.0}, {512u, 48.0, 32.0}};
+	raw.metal_wmma_tps = 1200.0;
+	raw.metal_mpp_tps = 1500.0;
+	raw.hold_samples = {{1u, 4.0}, {4u, 6.0}, {8u, 8.0}, {16u, 14.0}};
+	raw.pd_samples = {{128u, 12.0, 14.0}, {256u, 24.0, 21.0}, {512u, 48.0, 32.0}};
 
 	const CalibrationModelEntry me = derive_model_calibration(raw, nullptr);
 	/* 1480 >= 0.97 * 1500 (1455) -> 256 wins */
 	CHECK(me.prefill_chunk_metal == 256u);
 	CHECK(me.matmul_path == "mpp");
 	CHECK(me.pd_min_prompt_tokens == 256u);
-	CHECK_NEAR(me.hold_costs_ms[0], 4.0f, 1e-4);  /* M=1 */
-	CHECK_NEAR(me.hold_costs_ms[3], 6.0f, 1e-4);  /* M=4 */
-	CHECK_NEAR(me.hold_costs_ms[5], 7.0f, 1e-4);  /* M=6 */
-	CHECK_NEAR(me.hold_costs_ms[6], 7.5f, 1e-4);  /* M=7 >= 1.85 * 4.0 = 7.4 */
-	CHECK_NEAR(me.hold_costs_ms[7], 8.0f, 1e-4);  /* M=8 */
+	CHECK_NEAR(me.hold_costs_ms[0], 4.0f, 1e-4); /* M=1 */
+	CHECK_NEAR(me.hold_costs_ms[3], 6.0f, 1e-4); /* M=4 */
+	CHECK_NEAR(me.hold_costs_ms[5], 7.0f, 1e-4); /* M=6 */
+	CHECK_NEAR(me.hold_costs_ms[6], 7.5f, 1e-4); /* M=7 >= 1.85 * 4.0 = 7.4 */
+	CHECK_NEAR(me.hold_costs_ms[7], 8.0f, 1e-4); /* M=8 */
 	CHECK_NEAR(me.hold_costs_ms[15], 14.0f, 1e-4);
 	CHECK(me.max_spec_concurrency == 7u);
 
@@ -386,15 +391,14 @@ void test_cli_flags_precedence_and_scheduler_integration()
 
 	/* Parse explicit CLI flags including --calibration and --matmul-path */
 	const char *argv[] = {
-		"cinder-infer",
-		"--calibration", "/tmp/custom-cal.json",
-		"--matmul-path", "wmma",
-		"--pd-min-prompt-tokens", "512",
-		"--split-layer", "12",
+		"cinder-infer",  "--calibration", "/tmp/custom-cal.json",
+		"--matmul-path", "wmma",          "--pd-min-prompt-tokens",
+		"512",           "--split-layer", "12",
 	};
 	int argc = static_cast<int>(sizeof(argv) / sizeof(argv[0]));
 	for (int i = 1; i < argc; ++i) {
-		const int r = cli::try_parse_engine_flag(argc, const_cast<char **>(argv), i, opts, state);
+		const int r =
+			cli::try_parse_engine_flag(argc, const_cast<char **>(argv), i, opts, state);
 		CHECK(r == 1);
 	}
 	cli::finalize_engine_options(opts, state);
@@ -409,24 +413,24 @@ void test_cli_flags_precedence_and_scheduler_integration()
 	/* Apply calibration where host/model disagree with explicit flags */
 	CalibrationProfile prof;
 	prof.defaults.metal_prefill_chunk_dense = 256u;
-	prof.defaults.metal_prefill_chunk_moe   = 1024u;
-	prof.defaults.hip_prefill_chunk_dense   = 1024u;
-	prof.defaults.hip_prefill_chunk_moe     = 2048u;
-	prof.defaults.metal_matmul_path         = "mpp";
-	prof.defaults.hip_split_ratio           = 0.65f;
-	prof.defaults.pd_min_prompt_tokens      = 128u;
-	prof.defaults.prefer_staged_tb5         = true;
+	prof.defaults.metal_prefill_chunk_moe = 1024u;
+	prof.defaults.hip_prefill_chunk_dense = 1024u;
+	prof.defaults.hip_prefill_chunk_moe = 2048u;
+	prof.defaults.metal_matmul_path = "mpp";
+	prof.defaults.hip_split_ratio = 0.65f;
+	prof.defaults.pd_min_prompt_tokens = 128u;
+	prof.defaults.prefer_staged_tb5 = true;
 
 	CalibrationModelEntry me;
-	me.device               = "metal";
-	me.prefill_chunk_metal  = 512u;
+	me.device = "metal";
+	me.prefill_chunk_metal = 512u;
 	me.max_spec_concurrency = 6u;
-	me.hold_costs_ms[0]     = 4.0f;
-	prof.models["mkey"]     = me;
+	me.hold_costs_ms[0] = 4.0f;
+	prof.models["mkey"] = me;
 
 	CalibrationMatchResult match;
 	match.metal_matches = true;
-	match.hip_matches   = true;
+	match.hip_matches = true;
 
 	const CalibratedEngineOverrides ov =
 		resolve_calibrated_overrides(prof, match, "mkey", opts.explicit_flags);
@@ -443,8 +447,10 @@ void test_cli_flags_precedence_and_scheduler_integration()
 
 	ModelConfig dense_cfg;
 	dense_cfg.n_experts = 0u;
-	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, dense_cfg, opts.calibrated) == 512u);
-	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, dense_cfg) == kDefaultPrefillChunk);
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, dense_cfg, opts.calibrated) ==
+	      512u);
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, dense_cfg) ==
+	      kDefaultPrefillChunk);
 
 	/* Partial match (HIP unplugged): HIP overrides stay inactive, Metal remains active */
 	match.hip_matches = false;
@@ -458,7 +464,8 @@ void test_cli_flags_precedence_and_scheduler_integration()
 	CHECK(opts2.calibrated.has_matmul_path && opts2.calibrated.matmul_path == "mpp");
 	CHECK(opts2.force_staged == false);
 	CHECK_NEAR(opts2.calibrated.hip_split_ratio, 0.0f, 1e-6);
-	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, dense_cfg, opts2.calibrated) == 512u);
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, dense_cfg, opts2.calibrated) ==
+	      512u);
 }
 
 void test_model_fit_calibrated_split_tiebreak()
@@ -466,32 +473,32 @@ void test_model_fit_calibrated_split_tiebreak()
 	/* 40-layer 20 GiB dense model on 96 GiB Metal + 32 GiB HIP: both sides fit easily,
 	 * so layer-split tie-breaker honors calibrated_hip_split_ratio instead of cramming first GPU. */
 	ModelFootprint fp;
-	fp.arch                   = ArchKind::Llama;
-	fp.n_layers               = 40u;
-	fp.d_model                = 4096u;
-	fp.max_model_context      = 8192u;
-	fp.total_weight_bytes     = 20ull << 30;
-	fp.shared_trunk_bytes     = 20ull << 30;
+	fp.arch = ArchKind::Llama;
+	fp.n_layers = 40u;
+	fp.d_model = 4096u;
+	fp.max_model_context = 8192u;
+	fp.total_weight_bytes = 20ull << 30;
+	fp.shared_trunk_bytes = 20ull << 30;
 	fp.per_layer_bytes.assign(40u, 480ull << 20); /* 40 * 480 MiB = 19.2 GiB */
-	fp.kv_bytes_per_token     = 256ull * 1024ull;
+	fp.kv_bytes_per_token = 256ull * 1024ull;
 	fp.runtime_overhead_bytes = 512ull << 20;
 
 	HardwareProfile hw;
-	hw.host_ram_bytes          = 128ull << 30;
+	hw.host_ram_bytes = 128ull << 30;
 	hw.metal_working_set_bytes = 96ull << 30;
-	hw.hip_available           = true;
-	hw.hip_vram_total_bytes    = 32ull << 30;
-	hw.hip_vram_free_bytes     = 31ull << 30;
+	hw.hip_available = true;
+	hw.hip_vram_total_bytes = 32ull << 30;
+	hw.hip_vram_free_bytes = 31ull << 30;
 
 	FitRequest req;
-	req.mode_explicit         = true;
-	req.explicit_mode         = FitExecMode::LayerSplit;
-	req.has_first_gpu         = true;
-	req.first_gpu             = FitGpuChoice::Hip;
-	req.has_second_gpu        = true;
-	req.second_gpu            = FitGpuChoice::Metal;
+	req.mode_explicit = true;
+	req.explicit_mode = FitExecMode::LayerSplit;
+	req.has_first_gpu = true;
+	req.first_gpu = FitGpuChoice::Hip;
+	req.has_second_gpu = true;
+	req.second_gpu = FitGpuChoice::Metal;
 	req.requested_context_len = 4096u;
-	req.max_batch_size        = 1u;
+	req.max_batch_size = 1u;
 
 	/* Uncalibrated: maximizes layers on first GPU (HIP) up to budget */
 	const FitPlan uncal = plan_model_fit(fp, hw, req);
@@ -520,11 +527,11 @@ void test_round1_hardening_and_edge_cases()
 	const std::string link = dir + "/sym.json";
 
 	CalibrationProfile p;
-	p.host.apple_chip     = "Apple M5 Max";
+	p.host.apple_chip = "Apple M5 Max";
 	p.host.host_ram_bytes = 64ull << 30;
 	CHECK(save_calibration_profile(file, p) == 0);
 
-	struct stat dir_st{};
+	struct stat dir_st = {};
 	CHECK(::stat(dir.c_str(), &dir_st) == 0);
 	CHECK((dir_st.st_mode & 0777) == 0755); /* pre-existing dir mode untouched */
 
@@ -570,7 +577,8 @@ void test_round1_hardening_and_edge_cases()
 	const char *argv[] = {"cinder-infer", "--split-layer", "0", "--expert-ratio", "0"};
 	int argc = 5;
 	for (int i = 1; i < argc; ++i)
-		CHECK(cli::try_parse_engine_flag(argc, const_cast<char **>(argv), i, opts, st) == 1);
+		CHECK(cli::try_parse_engine_flag(argc, const_cast<char **>(argv), i, opts, st) ==
+		      1);
 	cli::finalize_engine_options(opts, st);
 	CHECK(opts.explicit_flags.cli_parsed);
 	CHECK(!opts.explicit_flags.split_layer_set);
@@ -578,38 +586,41 @@ void test_round1_hardening_and_edge_cases()
 
 	/* 4. try_expert_split calibrated clamping never fails a constrained first_gpu that fits uncalibrated */
 	ModelFootprint moe;
-	moe.arch                   = ArchKind::Qwen35Moe;
-	moe.is_moe                 = true;
-	moe.n_layers               = 32u;
-	moe.d_model                = 2048u;
-	moe.n_experts              = 64u;
-	moe.max_model_context      = 8192u;
-	moe.shared_trunk_bytes     = 8ull << 30;
-	moe.routed_expert_bytes    = 40ull << 30;
-	moe.total_weight_bytes     = 48ull << 30;
-	moe.kv_bytes_per_token     = 128ull * 1024ull;
+	moe.arch = ArchKind::Qwen35Moe;
+	moe.is_moe = true;
+	moe.n_layers = 32u;
+	moe.d_model = 2048u;
+	moe.n_experts = 64u;
+	moe.max_model_context = 8192u;
+	moe.shared_trunk_bytes = 8ull << 30;
+	moe.routed_expert_bytes = 40ull << 30;
+	moe.total_weight_bytes = 48ull << 30;
+	moe.kv_bytes_per_token = 128ull * 1024ull;
 	moe.runtime_overhead_bytes = 512ull << 20;
 
 	HardwareProfile hw;
-	hw.host_ram_bytes          = 64ull << 30;
-	hw.metal_working_set_bytes = 36ull << 30; /* 90% = 32.4 GiB: trunk+overhead+KV ~9 GiB, max ~23 GiB experts on Metal -> needs >= 43% offload to HIP */
-	hw.hip_available           = true;
-	hw.hip_vram_total_bytes    = 32ull << 30;
-	hw.hip_vram_free_bytes     = 31ull << 30;
+	hw.host_ram_bytes = 64ull << 30;
+	hw.metal_working_set_bytes =
+		36ull
+		<< 30; /* 90% = 32.4 GiB: trunk+overhead+KV ~9 GiB, max ~23 GiB experts on Metal -> needs >= 43% offload to HIP */
+	hw.hip_available = true;
+	hw.hip_vram_total_bytes = 32ull << 30;
+	hw.hip_vram_free_bytes = 31ull << 30;
 
 	FitRequest mreq;
-	mreq.mode_explicit         = true;
-	mreq.explicit_mode         = FitExecMode::ExpertSplit;
-	mreq.has_first_gpu         = true;
-	mreq.first_gpu             = FitGpuChoice::Metal;
-	mreq.has_second_gpu        = true;
-	mreq.second_gpu            = FitGpuChoice::Hip;
+	mreq.mode_explicit = true;
+	mreq.explicit_mode = FitExecMode::ExpertSplit;
+	mreq.has_first_gpu = true;
+	mreq.first_gpu = FitGpuChoice::Metal;
+	mreq.has_second_gpu = true;
+	mreq.second_gpu = FitGpuChoice::Hip;
 	mreq.requested_context_len = 4096u;
-	mreq.max_batch_size        = 1u;
+	mreq.max_batch_size = 1u;
 
 	const FitPlan uncal_moe = plan_model_fit(moe, hw, mreq);
 	CHECK(uncal_moe.fits);
-	mreq.calibrated_hip_split_ratio = 0.25f; /* lower than needed 43% offload -> must still fit! */
+	mreq.calibrated_hip_split_ratio =
+		0.25f; /* lower than needed 43% offload -> must still fit! */
 	const FitPlan cal_moe = plan_model_fit(moe, hw, mreq);
 	CHECK(cal_moe.fits);
 	CHECK(cal_moe.resolved_context_len == uncal_moe.resolved_context_len);
