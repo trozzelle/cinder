@@ -50,6 +50,7 @@
 #include "encoder_ops.hip"
 #include "vision_ops.hip"
 #include "whisper_ops.hip"
+#include "tts_ops.hip"
 #include "lora_ops.hip"
 
 
