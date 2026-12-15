@@ -4668,6 +4668,7 @@ public:
 		const uint32_t H              = e3_.H;
 		const size_t   row_floats     = static_cast<size_t>(e3_.n_taps) * cfg_.d_model;
 		bool           backed_up_seed = false;
+		bool           kv_clobbered   = false;
 		int            rc             = 0;
 		if (had_seed) {
 			rc = memcpy_async(e3_.seed_bak, e3_.seed_hidden, static_cast<size_t>(H) * sizeof(float),
@@ -4715,9 +4716,13 @@ public:
 					}
 				}
 				if (rc == 0) {
-					void          *hid_src = chunk_use_prev ? e3_.ctx_hid : e3_.ctx_fused;
-					const uint32_t adv_pos = chunk_use_prev ? (chunk_pos - 1u) : chunk_pos;
-					rc = e3_forward_steps(e3_.ctx_emb, hid_src, chunk_adv, adv_pos, cur_kv, nullptr);
+					void          *hid_src    = chunk_use_prev ? e3_.ctx_hid : e3_.ctx_fused;
+					const uint32_t adv_pos    = chunk_use_prev ? (chunk_pos - 1u) : chunk_pos;
+					bool           kv_written = false;
+					rc = e3_forward_steps(e3_.ctx_emb, hid_src, chunk_adv, adv_pos, cur_kv, nullptr,
+							      &kv_written);
+					if (restart && e3_.kv_len > 0u && kv_written)
+						kv_clobbered = true;
 				}
 				if (rc == 0)
 					cur_kv += chunk_adv;
@@ -4732,7 +4737,12 @@ public:
 
 		const int src = sync();
 		if (rc != 0 || src != 0) {
-			if (backed_up_seed) {
+			if (kv_clobbered) {
+				e3_.kv_len          = 0u;
+				e3_.has_seed_hidden = false;
+				e3_.origin          = 0u;
+				e3_.next_pos        = 0u;
+			} else if (backed_up_seed) {
 				(void)memcpy_async(e3_.seed_hidden, e3_.seed_bak,
 						   static_cast<size_t>(H) * sizeof(float),
 						   kHipMemcpyDeviceToDevice);
@@ -6377,8 +6387,11 @@ private:
 			     uint32_t n_rows,
 			     uint32_t pos_base,
 			     uint32_t kv_start,
-			     void *out_buf) const
+			     void *out_buf,
+			     bool *kv_written = nullptr) const
 	{
+		if (kv_written)
+			*kv_written = false;
 		const HipEagle3 &m   = e3_;
 		const uint32_t   H   = m.H;
 		const uint32_t   I   = m.I;
@@ -6419,6 +6432,8 @@ private:
 				const uint32_t kv_total = n_rows * m.kv_dim;
 				rc = launch(fn_e3_kv_append_, (kv_total + 255u) / 256u, 1u, 256u, 0u,
 					    m.k, m.v, el.k_cache, el.v_cache, n_rows, m.kv_dim, kv_start);
+				if (rc == 0 && kv_written)
+					*kv_written = true;
 			}
 			if (rc == 0) {
 				rc = launch(fn_e3_causal_gqa_, m.n_head, n_rows, 256u, 0u,

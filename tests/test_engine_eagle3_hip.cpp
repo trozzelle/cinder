@@ -973,7 +973,16 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		const std::vector<int32_t> prompt = {1, 2, 3, 4};
 		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
+		g_mock.clear_logs();
 		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+		int kv_append_idx = -1;
+		for (int i = 0; i < g_mock.hst()->launch_log_count; i++) {
+			if (std::strcmp(g_mock.hst()->launch_log[i].name, "eagle3_kv_append") == 0) {
+				kv_append_idx = i;
+				break;
+			}
+		}
+		CHECK(kv_append_idx >= 0);
 
 		auto verify_prior_state_intact = [&]() {
 			std::vector<int32_t> toks;
@@ -1001,12 +1010,44 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		g_mock.hst()->fail_malloc_after = -1;
 		verify_prior_state_intact();
 
-		/* 4. Mid-stream launch failure on discontinuous commit preserves prior state */
+		/* 4. Mid-stream launch failure BEFORE eagle3_kv_append preserves prior state */
 		CHECK_EQ(be->embed_tokens(prompt.data(), 2u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 2u), 0);
 		g_mock.hst()->fail_launch_after = 0;
 		CHECK(be->commit_eagle3_taps(prompt.data(), 2u) != 0);
 		g_mock.hst()->fail_launch_after = -1;
+		verify_prior_state_intact();
+
+		/* 5. Mid-stream launch failure AFTER eagle3_kv_append on discontinuous commit resets EAGLE-3 state */
+		CHECK_EQ(be->embed_tokens(prompt.data(), 2u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 2u), 0);
+		g_mock.clear_logs();
+		g_mock.hst()->fail_launch_after = kv_append_idx + 1;
+		CHECK(be->commit_eagle3_taps(prompt.data(), 2u) != 0);
+		g_mock.hst()->fail_launch_after = -1;
+		CHECK(g_mock.count_launches("eagle3_kv_append") >= 1);
+
+		/* Prior KV was overwritten, so drafter is unseeded and must reject draft_chain */
+		{
+			std::vector<int32_t> toks;
+			CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), -EINVAL);
+			CHECK_EQ(be->run_eagle3_draft_chain(5, 1u, 2u, toks, nullptr, &err), -EINVAL);
+		}
+
+		/* A fresh commit at pos = 0 starts from kv_start = 0 */
+		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
+		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
+		g_mock.clear_logs();
+		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+		int fresh_kv_start = -1;
+		for (int i = 0; i < g_mock.hst()->launch_log_count; i++) {
+			const mock_hip_launch_record &r = g_mock.hst()->launch_log[i];
+			if (std::strcmp(r.name, "eagle3_kv_append") == 0) {
+				fresh_kv_start = static_cast<int>(r.args[6]);
+				break;
+			}
+		}
+		CHECK_EQ(fresh_kv_start, 0);
 		verify_prior_state_intact();
 	}
 	CHECK_EQ(g_mock.active_allocs(), 0);
