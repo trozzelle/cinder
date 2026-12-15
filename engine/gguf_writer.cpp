@@ -267,39 +267,70 @@ int write_zero_pad(int fd, uint64_t nbytes, std::string *err)
 	return 0;
 }
 
+struct GgmlRawPair {
+	GgmlType type;
+	uint32_t raw;
+};
+
+constexpr GgmlRawPair kGgmlRawMap[] = {
+	{GgmlType::F32,     0u},
+	{GgmlType::F16,     1u},
+	{GgmlType::Q4_0,    2u},
+	{GgmlType::Q4_1,    3u},
+	{GgmlType::Q5_0,    6u},
+	{GgmlType::Q5_1,    7u},
+	{GgmlType::Q8_0,    8u},
+	{GgmlType::Q2_K,    10u},
+	{GgmlType::Q3_K,    11u},
+	{GgmlType::Q4_K,    12u},
+	{GgmlType::Q5_K,    13u},
+	{GgmlType::Q6_K,    14u},
+	{GgmlType::IQ2_XXS, 16u},
+	{GgmlType::IQ2_XS,  17u},
+	{GgmlType::IQ3_XXS, 18u},
+	{GgmlType::IQ1_S,   19u},
+	{GgmlType::IQ4_NL,  20u},
+	{GgmlType::IQ3_S,   21u},
+	{GgmlType::IQ2_S,   22u},
+	{GgmlType::IQ4_XS,  23u},
+	{GgmlType::IQ1_M,   29u},
+	{GgmlType::BF16,    30u},
+	{GgmlType::TQ1_0,   34u},
+	{GgmlType::TQ2_0,   35u},
+	{GgmlType::MXFP4,   39u},
+	{GgmlType::NVFP4,   40u},
+};
+
+bool gguf_raw_type_geometry(uint32_t raw_type, uint32_t &bs, size_t &ts)
+{
+	for (const GgmlRawPair &p : kGgmlRawMap) {
+		if (p.raw == raw_type) {
+			bs = ggml_block_size(p.type);
+			ts = ggml_type_size(p.type);
+			return bs != 0u && ts != 0u;
+		}
+	}
+	switch (raw_type) {
+	case 9u:  bs = 32u;  ts = 36u;  return true; /* Q8_1 */
+	case 15u: bs = 256u; ts = 292u; return true; /* Q8_K */
+	case 24u: bs = 1u;   ts = 1u;   return true; /* I8 */
+	case 25u: bs = 1u;   ts = 2u;   return true; /* I16 */
+	case 26u: bs = 1u;   ts = 4u;   return true; /* I32 */
+	case 27u: bs = 1u;   ts = 8u;   return true; /* I64 */
+	case 28u: bs = 1u;   ts = 8u;   return true; /* F64 */
+	default:  return false;
+	}
+}
+
 } /* namespace */
 
 uint32_t ggml_type_to_gguf_raw(GgmlType type)
 {
-	switch (type) {
-	case GgmlType::F32:     return 0u;
-	case GgmlType::F16:     return 1u;
-	case GgmlType::Q4_0:    return 2u;
-	case GgmlType::Q4_1:    return 3u;
-	case GgmlType::Q5_0:    return 6u;
-	case GgmlType::Q5_1:    return 7u;
-	case GgmlType::Q8_0:    return 8u;
-	case GgmlType::Q2_K:    return 10u;
-	case GgmlType::Q3_K:    return 11u;
-	case GgmlType::Q4_K:    return 12u;
-	case GgmlType::Q5_K:    return 13u;
-	case GgmlType::Q6_K:    return 14u;
-	case GgmlType::IQ2_XXS: return 16u;
-	case GgmlType::IQ2_XS:  return 17u;
-	case GgmlType::IQ3_XXS: return 18u;
-	case GgmlType::IQ1_S:   return 19u;
-	case GgmlType::IQ4_NL:  return 20u;
-	case GgmlType::IQ3_S:   return 21u;
-	case GgmlType::IQ2_S:   return 22u;
-	case GgmlType::IQ4_XS:  return 23u;
-	case GgmlType::IQ1_M:   return 29u;
-	case GgmlType::BF16:    return 30u;
-	case GgmlType::TQ1_0:   return 34u;
-	case GgmlType::TQ2_0:   return 35u;
-	case GgmlType::MXFP4:   return 39u;
-	case GgmlType::NVFP4:   return 40u;
-	default:                return UINT32_MAX;
+	for (const GgmlRawPair &p : kGgmlRawMap) {
+		if (p.type == type)
+			return p.raw;
 	}
+	return UINT32_MAX;
 }
 
 GgufWriter::~GgufWriter()
@@ -350,6 +381,15 @@ int GgufWriter::add_tensor(const std::string &name,
 			   uint64_t nbytes,
 			   std::string *err)
 {
+	return add_tensor_raw(name, dims, ggml_type_to_gguf_raw(type), nbytes, err);
+}
+
+int GgufWriter::add_tensor_raw(const std::string &name,
+			       const std::vector<uint64_t> &dims,
+			       uint32_t raw_type,
+			       uint64_t nbytes,
+			       std::string *err)
+{
 	if (begun_) {
 		set_err(err, "cannot add tensor after begin_file()");
 		return -EINVAL;
@@ -373,17 +413,24 @@ int GgufWriter::add_tensor(const std::string &name,
 		}
 	}
 
-	const uint32_t raw_type = ggml_type_to_gguf_raw(type);
-	if (raw_type == UINT32_MAX) {
-		set_err(err, "unsupported GGML type for GGUF tensor '" + name + "'");
+	uint32_t bs = 0u;
+	size_t   ts = 0u;
+	if (!gguf_raw_type_geometry(raw_type, bs, ts)) {
+		set_err(err, "unsupported GGML type " + std::to_string(raw_type) +
+			     " for GGUF tensor '" + name + "'");
 		return -ENOTSUP;
 	}
-
-	const size_t row_bytes = ggml_row_nbytes(type, dims[0]);
-	if (row_bytes == 0u) {
+	if (bs == 0u || ts == 0u || (dims[0] % static_cast<uint64_t>(bs)) != 0u) {
 		set_err(err, "invalid row width " + std::to_string(dims[0]) +
 			     " for GGUF tensor '" + name + "'");
 		return -EINVAL;
+	}
+
+	const uint64_t blocks = dims[0] / static_cast<uint64_t>(bs);
+	uint64_t row_bytes_u64 = 0u;
+	if (__builtin_mul_overflow(blocks, static_cast<uint64_t>(ts), &row_bytes_u64)) {
+		set_err(err, "tensor row byte count overflow for '" + name + "'");
+		return -EOVERFLOW;
 	}
 
 	uint64_t n_rows = 1u;
@@ -395,7 +442,7 @@ int GgufWriter::add_tensor(const std::string &name,
 	}
 
 	uint64_t expected_nbytes = 0u;
-	if (__builtin_mul_overflow(static_cast<uint64_t>(row_bytes), n_rows, &expected_nbytes)) {
+	if (__builtin_mul_overflow(row_bytes_u64, n_rows, &expected_nbytes)) {
 		set_err(err, "tensor byte count overflow for '" + name + "'");
 		return -EOVERFLOW;
 	}

@@ -429,6 +429,54 @@ void test_gguf_writer_standalone()
 		e.u64_arr   = {7u, 11u, 13u};
 		w.set_meta("kv.arr_u32", e);
 	}
+	{
+		GgufMetaEntry e = mk(GgufValType::Array);
+		e.elem_type = GgufValType::Uint8;
+		e.u64_arr   = {0u, 17u, 255u};
+		w.set_meta("kv.arr_u8", e);
+	}
+	{
+		GgufMetaEntry e = mk(GgufValType::Array);
+		e.elem_type = GgufValType::Uint16;
+		e.u64_arr   = {1u, 1024u, 65535u};
+		w.set_meta("kv.arr_u16", e);
+	}
+	{
+		GgufMetaEntry e = mk(GgufValType::Array);
+		e.elem_type = GgufValType::Uint64;
+		e.u64_arr   = {0ull, 0x123456789ABCDEF0ull};
+		w.set_meta("kv.arr_u64", e);
+	}
+	{
+		GgufMetaEntry e = mk(GgufValType::Array);
+		e.elem_type = GgufValType::Int8;
+		e.i64_arr   = {-128, 0, 127};
+		w.set_meta("kv.arr_i8", e);
+	}
+	{
+		GgufMetaEntry e = mk(GgufValType::Array);
+		e.elem_type = GgufValType::Int16;
+		e.i64_arr   = {-32768, 42, 32767};
+		w.set_meta("kv.arr_i16", e);
+	}
+	{
+		GgufMetaEntry e = mk(GgufValType::Array);
+		e.elem_type = GgufValType::Int64;
+		e.i64_arr   = {-123456789012345ll, 0ll, 987654321098765ll};
+		w.set_meta("kv.arr_i64", e);
+	}
+	{
+		GgufMetaEntry e = mk(GgufValType::Array);
+		e.elem_type = GgufValType::Float64;
+		e.f64_arr   = {-1.25, 0.0, 3.141592653589793};
+		w.set_meta("kv.arr_f64", e);
+	}
+	{
+		GgufMetaEntry e = mk(GgufValType::Array);
+		e.elem_type = GgufValType::Bool;
+		e.u64_arr   = {1u, 0u, 1u};
+		w.set_meta("kv.arr_bool", e);
+	}
 	/* Overwrite existing key in place (should preserve original slot in meta_order_) */
 	w.set_u32("kv.u32", 0xCAFEBABEu);
 
@@ -442,6 +490,19 @@ void test_gguf_writer_standalone()
 	CHECK_EQ(w.add_tensor("t0", {3u}, GgmlType::F32, 12u, &err), -EEXIST, "dup tensor rejected");
 	/* Reject bad size */
 	CHECK_EQ(w.add_tensor("t2", {3u}, GgmlType::F32, 16u, &err), -EINVAL, "bad size rejected");
+	/* Reject 64-bit dims[0] row-byte overflow (-EOVERFLOW) */
+	{
+		GgufWriter ov;
+		CHECK_EQ(ov.add_tensor("ov_f32", {1ull << 62}, GgmlType::F32, 0u, &err),
+			 -EOVERFLOW, "dims[0] overflow F32 rejected");
+		const uint64_t q8_ne0 = ((std::numeric_limits<uint64_t>::max() / 34ull) + 1ull) * 32ull;
+		CHECK_EQ(ov.add_tensor("ov_q8", {q8_ne0}, GgmlType::Q8_0, 0u, &err),
+			 -EOVERFLOW, "dims[0] overflow Q8_0 rejected");
+		CHECK_EQ(ov.add_tensor_raw("ov_i64", {1ull << 61}, 27u, 0u, &err),
+			 -EOVERFLOW, "dims[0] overflow raw I64 rejected");
+		CHECK_EQ(ov.add_tensor_raw("bad_raw", {32u}, 99u, 32u, &err),
+			 -ENOTSUP, "unknown raw type rejected");
+	}
 
 	CHECK_EQ(w.begin_file(out_path, 64u, &err), 0, err.c_str());
 	CHECK_EQ(w.write_tensor_bytes(t0_vals.data(), 8u, &err), 0, err.c_str());
@@ -459,9 +520,9 @@ void test_gguf_writer_standalone()
 
 	std::vector<std::string> keys;
 	gf.for_each_meta([&](const std::string &k, const GgufMetaEntry &) { keys.push_back(k); });
-	CHECK(keys.size() == 18u, "17 KVs + general.alignment");
+	CHECK(keys.size() == 26u, "25 KVs + general.alignment");
 	CHECK(keys[0] == "kv.u8" && keys[4] == "kv.u32" && keys[16] == "kv.arr_u32" &&
-		      keys[17] == "general.alignment",
+		      keys[24] == "kv.arr_bool" && keys[25] == "general.alignment",
 	      "meta insertion order preserved");
 
 	uint32_t u32 = 0u;
@@ -491,6 +552,42 @@ void test_gguf_writer_standalone()
 	CHECK(gf.get_i32_array("kv.arr_i32", iarr) && iarr == (std::vector<int32_t>{-10, 0, 42}), "arr_i32");
 	CHECK(gf.get_f32_array("kv.arr_f32", farr) && farr.size() == 2u && std::fabs(farr[1] + 3.5f) < 1e-6f, "arr_f32");
 	CHECK(gf.get_u32_array("kv.arr_u32", uarr) && uarr == (std::vector<uint32_t>{7u, 11u, 13u}), "arr_u32");
+
+	const GgufMetaEntry *eu8 = gf.find_meta("kv.arr_u8");
+	CHECK(eu8 && eu8->type == GgufValType::Array && eu8->elem_type == GgufValType::Uint8 &&
+		      eu8->u64_arr == (std::vector<uint64_t>{0u, 17u, 255u}),
+	      "arr_u8");
+	const GgufMetaEntry *eu16 = gf.find_meta("kv.arr_u16");
+	CHECK(eu16 && eu16->type == GgufValType::Array && eu16->elem_type == GgufValType::Uint16 &&
+		      eu16->u64_arr == (std::vector<uint64_t>{1u, 1024u, 65535u}),
+	      "arr_u16");
+	const GgufMetaEntry *eu64 = gf.find_meta("kv.arr_u64");
+	CHECK(eu64 && eu64->type == GgufValType::Array && eu64->elem_type == GgufValType::Uint64 &&
+		      eu64->u64_arr == (std::vector<uint64_t>{0ull, 0x123456789ABCDEF0ull}),
+	      "arr_u64");
+	const GgufMetaEntry *ei8 = gf.find_meta("kv.arr_i8");
+	CHECK(ei8 && ei8->type == GgufValType::Array && ei8->elem_type == GgufValType::Int8 &&
+		      ei8->i64_arr == (std::vector<int64_t>{-128, 0, 127}),
+	      "arr_i8");
+	const GgufMetaEntry *ei16 = gf.find_meta("kv.arr_i16");
+	CHECK(ei16 && ei16->type == GgufValType::Array && ei16->elem_type == GgufValType::Int16 &&
+		      ei16->i64_arr == (std::vector<int64_t>{-32768, 42, 32767}),
+	      "arr_i16");
+	const GgufMetaEntry *ei64 = gf.find_meta("kv.arr_i64");
+	CHECK(ei64 && ei64->type == GgufValType::Array && ei64->elem_type == GgufValType::Int64 &&
+		      ei64->i64_arr == (std::vector<int64_t>{-123456789012345ll, 0ll, 987654321098765ll}),
+	      "arr_i64");
+	const GgufMetaEntry *ef64 = gf.find_meta("kv.arr_f64");
+	CHECK(ef64 && ef64->type == GgufValType::Array && ef64->elem_type == GgufValType::Float64 &&
+		      ef64->f64_arr.size() == 3u &&
+		      std::fabs(ef64->f64_arr[0] + 1.25) < 1e-12 &&
+		      ef64->f64_arr[1] == 0.0 &&
+		      std::fabs(ef64->f64_arr[2] - 3.141592653589793) < 1e-12,
+	      "arr_f64");
+	const GgufMetaEntry *ebool = gf.find_meta("kv.arr_bool");
+	CHECK(ebool && ebool->type == GgufValType::Array && ebool->elem_type == GgufValType::Bool &&
+		      ebool->u64_arr == (std::vector<uint64_t>{1u, 0u, 1u}),
+	      "arr_bool");
 
 	const TensorView *tv0 = gf.find_tensor("t0");
 	const TensorView *tv1 = gf.find_tensor("t1");
@@ -866,6 +963,238 @@ void test_overrides_unaligned_requantize_multishard_and_errors()
 	std::printf("[PASS] overrides_unaligned_requantize_multishard_and_errors\n");
 }
 
+void test_round1_regressions()
+{
+	TempDir td("r1");
+	std::mt19937 rng(2026u);
+
+	/* (a) Same-type passthrough bit-exactness & passthrough_tensors accounting */
+	{
+		/* Float overrides: F16 token_embd & output with --embed-type f16 --output-type f16 */
+		const std::string flt_in  = td.p("same_flt_in.gguf");
+		const std::string flt_out = td.p("same_flt_out.gguf");
+		std::vector<uint8_t> emb_f16(256u * 32u * 2u);
+		std::vector<uint8_t> out_f16(256u * 32u * 2u);
+		/* Include non-canonical F16 bit patterns (-0.0 = 0x8000, subnormal = 0x0001) to prove bit-exactness */
+		for (size_t i = 0u; i < emb_f16.size(); i += 2u) {
+			const uint16_t bits = (i == 0u) ? 0x8000u : ((i == 2u) ? 0x0001u : static_cast<uint16_t>(0x3C00u ^ (i & 0x03FFu)));
+			emb_f16[i]     = static_cast<uint8_t>(bits & 0xFFu);
+			emb_f16[i + 1] = static_cast<uint8_t>(bits >> 8);
+			const uint16_t obits = static_cast<uint16_t>(0xBC00u ^ (i & 0x01FFu));
+			out_f16[i]     = static_cast<uint8_t>(obits & 0xFFu);
+			out_f16[i + 1] = static_cast<uint8_t>(obits >> 8);
+		}
+		using TensorSpec = std::tuple<std::string, std::vector<uint64_t>, GgmlType, std::vector<uint8_t>>;
+		std::vector<std::pair<std::string, GgufMetaEntry>> metas = {
+			{"general.architecture", make_str_meta("llama")},
+		};
+		std::vector<TensorSpec> ts;
+		ts.emplace_back("token_embd.weight", std::vector<uint64_t>{256u, 32u}, GgmlType::F16, emb_f16);
+		ts.emplace_back("output.weight", std::vector<uint64_t>{256u, 32u}, GgmlType::F16, out_f16);
+		ts.emplace_back("blk.0.attn_norm.weight", std::vector<uint64_t>{256u}, GgmlType::F32,
+				make_f32_bytes(std::vector<float>(256u, 1.0f)));
+		ts.emplace_back("blk.0.attn_q.weight", std::vector<uint64_t>{256u, 256u}, GgmlType::BF16,
+				make_bf16_bytes(rand_vec(rng, 256u * 256u)));
+		CHECK_EQ(write_gguf_from_spec(flt_in, metas, ts, 32u), 0, "write same_flt_in");
+
+		GgufQuantOptions opts;
+		opts.input_path  = flt_in;
+		opts.output_path = flt_out;
+		opts.preset      = GgufQuantPreset::Q8_0;
+		opts.embed_type  = GgmlType::F16;
+		opts.output_type = GgmlType::F16;
+		GgufQuantStats st{};
+		std::string err;
+		CHECK_EQ(quantize_gguf(opts, &st, &err), 0, err.c_str());
+		CHECK_EQ(st.quantized_tensors, static_cast<size_t>(1u), "only attn_q quantized");
+		CHECK_EQ(st.passthrough_tensors, static_cast<size_t>(3u), "embed+output+norm passthrough");
+
+		GgufFile gf;
+		CHECK_EQ(gf.open(flt_out, &err), 0, err.c_str());
+		const TensorView *ge = gf.find_tensor("token_embd.weight");
+		const TensorView *go = gf.find_tensor("output.weight");
+		CHECK(ge && ge->type == GgmlType::F16 && ge->nbytes == emb_f16.size(), "embed F16");
+		CHECK(go && go->type == GgmlType::F16 && go->nbytes == out_f16.size(), "output F16");
+		CHECK_EQ(std::memcmp(ge->data, emb_f16.data(), emb_f16.size()), 0,
+			 "embed F16 passthrough bit-exact");
+		CHECK_EQ(std::memcmp(go->data, out_f16.data(), out_f16.size()), 0,
+			 "output F16 passthrough bit-exact");
+
+		/* --requantize same-type Q8_0 passthrough bit-exactness */
+		const std::string req_in  = td.p("same_q8_in.gguf");
+		const std::string req_out = td.p("same_q8_out.gguf");
+		const size_t q8_rb = ggml_row_nbytes(GgmlType::Q8_0, 256u);
+		std::vector<uint8_t> q8_raw(256u * q8_rb, 0u);
+		/* Deliberately non-optimal Q8_0 blocks (d=1.0, small qs) that re-encoding would alter */
+		for (size_t r = 0u; r < 256u; r++) {
+			for (size_t b = 0u; b < 8u; b++) {
+				uint8_t *blk = q8_raw.data() + r * q8_rb + b * 34u;
+				blk[0] = 0x00u;
+				blk[1] = 0x3Cu; /* fp16 1.0 */
+				for (size_t k = 0u; k < 32u; k++)
+					blk[2u + k] = static_cast<uint8_t>((r + b + k) & 0x07u);
+			}
+		}
+		std::vector<TensorSpec> ts2;
+		ts2.emplace_back("blk.0.attn_q.weight", std::vector<uint64_t>{256u, 256u}, GgmlType::Q8_0, q8_raw);
+		ts2.emplace_back("blk.0.attn_k.weight", std::vector<uint64_t>{256u, 256u}, GgmlType::BF16,
+				 make_bf16_bytes(rand_vec(rng, 256u * 256u)));
+		CHECK_EQ(write_gguf_from_spec(req_in, metas, ts2, 32u), 0, "write same_q8_in");
+
+		GgufQuantOptions ropts;
+		ropts.input_path  = req_in;
+		ropts.output_path = req_out;
+		ropts.preset      = GgufQuantPreset::Q8_0;
+		ropts.requantize  = true;
+		GgufQuantStats rst{};
+		CHECK_EQ(quantize_gguf(ropts, &rst, &err), 0, err.c_str());
+		CHECK_EQ(rst.quantized_tensors, static_cast<size_t>(1u), "attn_k quantized");
+		CHECK_EQ(rst.passthrough_tensors, static_cast<size_t>(1u), "same-type Q8_0 passthrough");
+
+		GgufFile rgf;
+		CHECK_EQ(rgf.open(req_out, &err), 0, err.c_str());
+		const TensorView *gq = rgf.find_tensor("blk.0.attn_q.weight");
+		CHECK(gq && gq->type == GgmlType::Q8_0 && gq->nbytes == q8_raw.size(), "attn_q Q8_0");
+		CHECK_EQ(std::memcmp(gq->data, q8_raw.data(), q8_raw.size()), 0,
+			 "Q8_0 --requantize same-type passthrough bit-exact");
+	}
+
+	/* (b) -ENOTSUP when --requantize encounters unsupported raw GGML types (Q8_1=9, Q8_K=15) */
+	{
+		for (const uint32_t raw_id : {9u, 15u}) {
+			const std::string p_in  = td.p("unsup_" + std::to_string(raw_id) + "_in.gguf");
+			const std::string p_out = td.p("unsup_" + std::to_string(raw_id) + "_out.gguf");
+			const size_t row_bytes  = (raw_id == 9u) ? (8u * 36u) : (1u * 292u);
+			const std::vector<uint8_t> payload(64u * row_bytes, 0x11u);
+
+			GgufWriter w;
+			w.set_string("general.architecture", "llama");
+			std::string err;
+			CHECK_EQ(w.add_tensor_raw("blk.0.attn_q.weight", {256u, 64u}, raw_id,
+						  payload.size(), &err),
+				 0, err.c_str());
+			CHECK_EQ(w.begin_file(p_in, 32u, &err), 0, err.c_str());
+			CHECK_EQ(w.write_tensor_bytes(payload.data(), payload.size(), &err), 0, err.c_str());
+			CHECK_EQ(w.finish_tensor(&err), 0, err.c_str());
+			CHECK_EQ(w.finish(&err), 0, err.c_str());
+
+			GgufQuantOptions opts;
+			opts.input_path  = p_in;
+			opts.output_path = p_out;
+			opts.preset      = GgufQuantPreset::Q4_K_M;
+			opts.requantize  = true;
+			CHECK_EQ(quantize_gguf(opts, nullptr, &err), -ENOTSUP,
+				 "unsupported raw GGML type rejected under --requantize");
+		}
+	}
+
+	/* (c) 4D v.patch_embd.weight shape preservation & extra-type (I32 raw=26) passthrough */
+	{
+		const std::string raw_in  = td.p("raw_pass_in.gguf");
+		const std::string raw_out = td.p("raw_pass_out.gguf");
+
+		const std::vector<uint8_t> proj_bf16 = make_bf16_bytes(rand_vec(rng, 256u * 256u));
+		std::vector<uint8_t> patch_f16(14u * 14u * 3u * 64u * 2u);
+		for (size_t i = 0u; i < patch_f16.size(); i++)
+			patch_f16[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+		std::vector<uint8_t> aux_i32(16u * 4u * 4u);
+		for (size_t i = 0u; i < aux_i32.size(); i++)
+			aux_i32[i] = static_cast<uint8_t>((i * 13u + 3u) & 0xFFu);
+
+		GgufWriter w;
+		w.set_string("general.architecture", "llama");
+		std::string err;
+		CHECK_EQ(w.add_tensor("blk.0.attn_q.weight", {256u, 256u}, GgmlType::BF16,
+				      proj_bf16.size(), &err),
+			 0, err.c_str());
+		CHECK_EQ(w.add_tensor_raw("v.patch_embd.weight", {14u, 14u, 3u, 64u}, 1u /* F16 */,
+					  patch_f16.size(), &err),
+			 0, err.c_str());
+		CHECK_EQ(w.add_tensor_raw("aux.indices", {16u, 4u}, 26u /* I32 */,
+					  aux_i32.size(), &err),
+			 0, err.c_str());
+		CHECK_EQ(w.begin_file(raw_in, 32u, &err), 0, err.c_str());
+		CHECK_EQ(w.write_tensor_bytes(proj_bf16.data(), proj_bf16.size(), &err), 0, err.c_str());
+		CHECK_EQ(w.finish_tensor(&err), 0, err.c_str());
+		CHECK_EQ(w.write_tensor_bytes(patch_f16.data(), patch_f16.size(), &err), 0, err.c_str());
+		CHECK_EQ(w.finish_tensor(&err), 0, err.c_str());
+		CHECK_EQ(w.write_tensor_bytes(aux_i32.data(), aux_i32.size(), &err), 0, err.c_str());
+		CHECK_EQ(w.finish_tensor(&err), 0, err.c_str());
+		CHECK_EQ(w.finish(&err), 0, err.c_str());
+
+		/* Verify input reader mutated TensorView to 2D while preserving raw_tensor_desc as 4D */
+		{
+			GgufFile igf;
+			CHECK_EQ(igf.open(raw_in, &err), 0, err.c_str());
+			const TensorView *pv = igf.find_tensor("v.patch_embd.weight");
+			const GgufRawTensorDesc *prd = igf.raw_tensor_desc(1u);
+			CHECK(pv && pv->ndims == 2u, "register_vision_aliases mutated TensorView to 2D");
+			CHECK(prd && prd->raw_ndims == 4u && prd->raw_type == 1u &&
+				      prd->raw_dims[0] == 14u && prd->raw_dims[1] == 14u &&
+				      prd->raw_dims[2] == 3u && prd->raw_dims[3] == 64u,
+			      "input raw_tensor_desc preserves 4D shape");
+		}
+
+		GgufQuantOptions opts;
+		opts.input_path  = raw_in;
+		opts.output_path = raw_out;
+		opts.preset      = GgufQuantPreset::Q8_0;
+		GgufQuantStats st{};
+		CHECK_EQ(quantize_gguf(opts, &st, &err), 0, err.c_str());
+		CHECK_EQ(st.quantized_tensors, static_cast<size_t>(1u), "1 quantized");
+		CHECK_EQ(st.passthrough_tensors, static_cast<size_t>(2u), "2 passthrough");
+
+		GgufFile ogf;
+		CHECK_EQ(ogf.open(raw_out, &err), 0, err.c_str());
+		const GgufRawTensorDesc *opatch = ogf.raw_tensor_desc(1u);
+		const TensorView *ovpatch = ogf.find_tensor("v.patch_embd.weight");
+		CHECK(opatch && opatch->raw_ndims == 4u && opatch->raw_type == 1u &&
+			      opatch->raw_dims[0] == 14u && opatch->raw_dims[1] == 14u &&
+			      opatch->raw_dims[2] == 3u && opatch->raw_dims[3] == 64u,
+		      "output preserves 4D v.patch_embd.weight");
+		CHECK(ovpatch && ovpatch->nbytes == patch_f16.size() &&
+			      std::memcmp(ovpatch->data, patch_f16.data(), patch_f16.size()) == 0,
+		      "output v.patch_embd.weight bytes verbatim");
+
+		const GgufRawTensorDesc *oaux = ogf.raw_tensor_desc(2u);
+		const TensorView *ovaux = ogf.find_tensor("aux.indices");
+		CHECK(oaux && oaux->raw_ndims == 2u && oaux->raw_type == 26u &&
+			      oaux->raw_dims[0] == 16u && oaux->raw_dims[1] == 4u,
+		      "output preserves I32 raw_type=26");
+		CHECK(ovaux && ovaux->nbytes == aux_i32.size() &&
+			      std::memcmp(ovaux->data, aux_i32.data(), aux_i32.size()) == 0,
+		      "output aux.indices bytes verbatim");
+	}
+
+	/* (f) Malformed single-shard filename *-0-of-4294967295.gguf does not loop or fail */
+	{
+		const std::string mal_in  = td.p("model-0-of-4294967295.gguf");
+		const std::string mal_out = td.p("model_mal_out.gguf");
+		using TensorSpec = std::tuple<std::string, std::vector<uint64_t>, GgmlType, std::vector<uint8_t>>;
+		std::vector<std::pair<std::string, GgufMetaEntry>> metas = {
+			{"general.architecture", make_str_meta("llama")},
+		};
+		std::vector<TensorSpec> ts;
+		ts.emplace_back("blk.0.attn_q.weight", std::vector<uint64_t>{256u, 256u}, GgmlType::BF16,
+				make_bf16_bytes(rand_vec(rng, 256u * 256u)));
+		CHECK_EQ(write_gguf_from_spec(mal_in, metas, ts, 32u), 0, "write malformed-name gguf");
+
+		GgufQuantOptions opts;
+		opts.input_path  = mal_in;
+		opts.output_path = mal_out;
+		opts.preset      = GgufQuantPreset::Q8_0;
+		std::string err;
+		CHECK_EQ(quantize_gguf(opts, nullptr, &err), 0, err.c_str());
+
+		GgufFile gf;
+		CHECK_EQ(gf.open(mal_out, &err), 0, err.c_str());
+		CHECK_EQ(gf.find_tensor("blk.0.attn_q.weight")->type, GgmlType::Q8_0,
+			 "malformed single-shard name quantized cleanly");
+	}
+
+	std::printf("[PASS] round1_regressions\n");
+}
+
 } /* namespace */
 
 int main()
@@ -873,6 +1202,7 @@ int main()
 	test_gguf_writer_standalone();
 	test_llama_and_moe_all_presets_e2e();
 	test_overrides_unaligned_requantize_multishard_and_errors();
+	test_round1_regressions();
 
 	if (g_fails > 0) {
 		std::fprintf(stderr, "test_cinder_quantize_gguf: %d FAILED\n", g_fails);

@@ -147,7 +147,13 @@ bool parse_shard_parts(const std::string &path, ShardPathParts &out)
 		if (total > std::numeric_limits<uint32_t>::max())
 			return false;
 	}
-	if (total == 0u)
+	uint64_t shard_idx = 0u;
+	for (size_t i = idx_start; i < idx_end; i++) {
+		shard_idx = shard_idx * 10u + static_cast<uint64_t>(path[i] - '0');
+		if (shard_idx > std::numeric_limits<uint32_t>::max())
+			return false;
+	}
+	if (total == 0u || shard_idx == 0u || shard_idx > total)
 		return false;
 
 	out.prefix      = path.substr(0u, idx_start - 1u);
@@ -176,6 +182,7 @@ fs::path normalize_path(const fs::path &p)
 
 struct TensorPlan {
 	const TensorView *tv          = nullptr;
+	size_t            src_idx     = 0u;
 	GgmlType          target_type = GgmlType::Unknown;
 	bool              quantize    = false;
 	uint64_t          out_nbytes  = 0u;
@@ -243,13 +250,9 @@ int quantize_gguf(const GgufQuantOptions &opts,
 
 	/* Check all shard paths if multi-shard GGUF so output cannot overwrite any shard. */
 	ShardPathParts shard_parts;
-	if (parse_shard_parts(opts.input_path, shard_parts)) {
-		uint32_t total_shards = shard_parts.shard_total;
-		uint32_t split_count = 0u;
-		if (src.get_u32("split.count", split_count) && split_count > 0u)
-			total_shards = split_count;
-		for (uint32_t s = 1u; s <= total_shards; s++) {
-			if (normalize_path(format_shard_path(shard_parts, s)) == out_norm) {
+	if (src.is_multi_shard() && parse_shard_parts(opts.input_path, shard_parts)) {
+		for (size_t s = 1u; s <= src.shard_count(); s++) {
+			if (normalize_path(format_shard_path(shard_parts, static_cast<uint32_t>(s))) == out_norm) {
 				set_err(err, "output path overlaps input shard: " +
 					     opts.output_path);
 				return -EINVAL;
@@ -271,7 +274,9 @@ int quantize_gguf(const GgufQuantOptions &opts,
 	size_t skipped_unaligned = 0u;
 	uint64_t input_weight_bytes = 0u;
 
-	for (const TensorView &tv : src.tensors()) {
+	const auto &src_tensors = src.tensors();
+	for (size_t src_idx = 0u; src_idx < src_tensors.size(); src_idx++) {
+		const TensorView &tv = src_tensors[src_idx];
 		input_weight_bytes += static_cast<uint64_t>(tv.nbytes);
 
 		const bool is_float = is_float_ggml_type(tv.type);
@@ -308,6 +313,12 @@ int quantize_gguf(const GgufQuantOptions &opts,
 		}
 
 		if ((is_proj || desired_type != GgmlType::Unknown) &&
+		    !ggml_type_supported(tv.type)) {
+			set_err(err, "unsupported source GGML type for tensor '" + tv.name + "'");
+			return -ENOTSUP;
+		}
+
+		if ((is_proj || desired_type != GgmlType::Unknown) &&
 		    already_quantized && !opts.requantize) {
 			set_err(err, "input GGUF tensor '" + tv.name +
 				     "' is already quantized; pass --requantize to re-quantize");
@@ -334,9 +345,11 @@ int quantize_gguf(const GgufQuantOptions &opts,
 		}
 
 		TensorPlan tp{};
-		tp.tv = &tv;
+		tp.tv      = &tv;
+		tp.src_idx = src_idx;
 		if (desired_type != GgmlType::Unknown &&
-		    !(tv.type == desired_type && tv.bundle.n_planes == 1u)) {
+		    !(tv.type == desired_type && tv.bundle.n_planes <= 1u &&
+		      !ggml_has_global_scale(tv.bundle.format_flags))) {
 			if (K > std::numeric_limits<uint32_t>::max()) {
 				set_err(err, "tensor '" + tv.name + "' row width exceeds uint32_t");
 				return -EINVAL;
@@ -418,11 +431,36 @@ int quantize_gguf(const GgufQuantOptions &opts,
 	writer.set_u32("general.file_type", preset_file_type(opts.preset));
 
 	for (const TensorPlan &tp : plans) {
-		std::vector<uint64_t> dims;
-		dims.reserve(tp.tv->ndims);
-		for (uint32_t d = 0u; d < tp.tv->ndims; d++)
-			dims.push_back(tp.tv->dims[d]);
-		rc = writer.add_tensor(tp.tv->name, dims, tp.target_type, tp.out_nbytes, err);
+		if (!tp.quantize) {
+			const GgufRawTensorDesc *raw_desc = src.raw_tensor_desc(tp.src_idx);
+			if (raw_desc) {
+				if (raw_desc->raw_ndims == 0u || raw_desc->raw_ndims > 4u) {
+					set_err(err, "invalid raw ndims for passthrough tensor '" +
+						     tp.tv->name + "'");
+					return -EINVAL;
+				}
+				std::vector<uint64_t> dims;
+				dims.reserve(raw_desc->raw_ndims);
+				for (uint32_t d = 0u; d < raw_desc->raw_ndims; d++)
+					dims.push_back(raw_desc->raw_dims[d]);
+				rc = writer.add_tensor_raw(tp.tv->name, dims, raw_desc->raw_type,
+							   tp.out_nbytes, err);
+			} else {
+				std::vector<uint64_t> dims;
+				dims.reserve(tp.tv->ndims);
+				for (uint32_t d = 0u; d < tp.tv->ndims; d++)
+					dims.push_back(tp.tv->dims[d]);
+				rc = writer.add_tensor(tp.tv->name, dims, tp.target_type,
+						       tp.out_nbytes, err);
+			}
+		} else {
+			std::vector<uint64_t> dims;
+			dims.reserve(tp.tv->ndims);
+			for (uint32_t d = 0u; d < tp.tv->ndims; d++)
+				dims.push_back(tp.tv->dims[d]);
+			rc = writer.add_tensor(tp.tv->name, dims, tp.target_type,
+					       tp.out_nbytes, err);
+		}
 		if (rc != 0)
 			return rc;
 	}
@@ -454,6 +492,27 @@ int quantize_gguf(const GgufQuantOptions &opts,
 		rc = src.materialize_bundle(tv, plane_scratch, wb, err);
 		if (rc != 0)
 			return rc;
+
+		if (!wb.materialized || wb.n_planes == 0u || !wb.planes[0].data ||
+		    wb.planes[0].row_bytes == 0u) {
+			set_err(err, "invalid materialized weight bundle for tensor '" +
+				     tv.name + "'");
+			return -EINVAL;
+		}
+
+		TensorView val_tv = tv;
+		val_tv.bundle = wb;
+		if (tv.ndims == 2u) {
+			rc = validate_weight_matrix(&val_tv, tv.dims[0], tv.dims[1]);
+		} else if (tv.ndims == 3u) {
+			rc = validate_weight_expert(&val_tv, tv.dims[0], tv.dims[1], tv.dims[2]);
+		} else {
+			rc = -ENOTSUP;
+		}
+		if (rc != 0) {
+			set_err(err, "invalid weight bundle geometry for tensor '" + tv.name + "'");
+			return rc;
+		}
 
 		const QuantCpuOps *qops = find_quant_cpu_ops(wb.format);
 		if (!qops || !qops->dequant_row) {

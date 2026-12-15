@@ -40,6 +40,12 @@ public:
 		       uint64_t nbytes,
 		       std::string *err = nullptr);
 
+	int add_tensor_raw(const std::string &name,
+			   const std::vector<uint64_t> &dims,
+			   uint32_t raw_type,
+			   uint64_t nbytes,
+			   std::string *err = nullptr);
+
 	int begin_file(const std::string &out_path,
 		       uint64_t alignment = 32u,
 		       std::string *err = nullptr);
