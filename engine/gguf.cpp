@@ -811,9 +811,9 @@ int GgufFile::open_single_shard(const std::string &path,
 	}
 
 	struct PendingTensor {
-		TensorView        view;
+		TensorView view;
 		GgufRawTensorDesc raw;
-		uint64_t          rel_offset = 0;
+		uint64_t rel_offset = 0;
 	};
 	std::vector<PendingTensor> pending;
 	pending.reserve(static_cast<size_t>(std::min<uint64_t>(n_tensors, 65536ull)));

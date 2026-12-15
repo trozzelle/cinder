@@ -15,11 +15,13 @@
 #include <limits>
 #include <unistd.h>
 
-namespace cinder {
+namespace cinder
+{
 
-namespace {
+namespace
+{
 
-constexpr uint32_t kGgufMagic   = 0x46554747u; /* "GGUF" little-endian */
+constexpr uint32_t kGgufMagic = 0x46554747u; /* "GGUF" little-endian */
 constexpr uint32_t kGgufVersion = 3u;
 
 void set_err(std::string *err, const std::string &msg)
@@ -28,8 +30,7 @@ void set_err(std::string *err, const std::string &msg)
 		*err = msg;
 }
 
-template <typename T>
-void append_pod(std::vector<uint8_t> &dst, const T &v)
+template <typename T> void append_pod(std::vector<uint8_t> &dst, const T &v)
 {
 	const auto *p = reinterpret_cast<const uint8_t *>(&v);
 	dst.insert(dst.end(), p, p + sizeof(T));
@@ -49,14 +50,10 @@ void append_u32(std::vector<uint8_t> &dst, uint32_t v)
 void append_u64(std::vector<uint8_t> &dst, uint64_t v)
 {
 	const uint8_t buf[8] = {
-		static_cast<uint8_t>(v & 0xFFu),
-		static_cast<uint8_t>((v >> 8) & 0xFFu),
-		static_cast<uint8_t>((v >> 16) & 0xFFu),
-		static_cast<uint8_t>((v >> 24) & 0xFFu),
-		static_cast<uint8_t>((v >> 32) & 0xFFu),
-		static_cast<uint8_t>((v >> 40) & 0xFFu),
-		static_cast<uint8_t>((v >> 48) & 0xFFu),
-		static_cast<uint8_t>((v >> 56) & 0xFFu),
+		static_cast<uint8_t>(v & 0xFFu),         static_cast<uint8_t>((v >> 8) & 0xFFu),
+		static_cast<uint8_t>((v >> 16) & 0xFFu), static_cast<uint8_t>((v >> 24) & 0xFFu),
+		static_cast<uint8_t>((v >> 32) & 0xFFu), static_cast<uint8_t>((v >> 40) & 0xFFu),
+		static_cast<uint8_t>((v >> 48) & 0xFFu), static_cast<uint8_t>((v >> 56) & 0xFFu),
 	};
 	dst.insert(dst.end(), buf, buf + 8);
 }
@@ -72,10 +69,8 @@ bool is_valid_val_type(uint32_t raw)
 	return raw <= static_cast<uint32_t>(GgufValType::Float64);
 }
 
-int append_meta_value(std::vector<uint8_t> &dst,
-		      const std::string &key,
-		      const GgufMetaEntry &entry,
-		      std::string *err)
+int append_meta_value(std::vector<uint8_t> &dst, const std::string &key, const GgufMetaEntry &entry,
+                      std::string *err)
 {
 	const uint32_t raw_t = static_cast<uint32_t>(entry.type);
 	if (!is_valid_val_type(raw_t)) {
@@ -160,8 +155,8 @@ int append_meta_value(std::vector<uint8_t> &dst,
 			append_u64(dst, static_cast<uint64_t>(entry.u64_arr.size()));
 			for (uint64_t v : entry.u64_arr) {
 				const uint8_t b = (entry.elem_type == GgufValType::Bool)
-							  ? (v != 0u ? 1u : 0u)
-							  : static_cast<uint8_t>(v);
+				                          ? (v != 0u ? 1u : 0u)
+				                          : static_cast<uint8_t>(v);
 				append_pod(dst, b);
 			}
 			return 0;
@@ -273,32 +268,15 @@ struct GgmlRawPair {
 };
 
 constexpr GgmlRawPair kGgmlRawMap[] = {
-	{GgmlType::F32,     0u},
-	{GgmlType::F16,     1u},
-	{GgmlType::Q4_0,    2u},
-	{GgmlType::Q4_1,    3u},
-	{GgmlType::Q5_0,    6u},
-	{GgmlType::Q5_1,    7u},
-	{GgmlType::Q8_0,    8u},
-	{GgmlType::Q2_K,    10u},
-	{GgmlType::Q3_K,    11u},
-	{GgmlType::Q4_K,    12u},
-	{GgmlType::Q5_K,    13u},
-	{GgmlType::Q6_K,    14u},
-	{GgmlType::IQ2_XXS, 16u},
-	{GgmlType::IQ2_XS,  17u},
-	{GgmlType::IQ3_XXS, 18u},
-	{GgmlType::IQ1_S,   19u},
-	{GgmlType::IQ4_NL,  20u},
-	{GgmlType::IQ3_S,   21u},
-	{GgmlType::IQ2_S,   22u},
-	{GgmlType::IQ4_XS,  23u},
-	{GgmlType::IQ1_M,   29u},
-	{GgmlType::BF16,    30u},
-	{GgmlType::TQ1_0,   34u},
-	{GgmlType::TQ2_0,   35u},
-	{GgmlType::MXFP4,   39u},
-	{GgmlType::NVFP4,   40u},
+	{GgmlType::F32, 0u},      {GgmlType::F16, 1u},     {GgmlType::Q4_0, 2u},
+	{GgmlType::Q4_1, 3u},     {GgmlType::Q5_0, 6u},    {GgmlType::Q5_1, 7u},
+	{GgmlType::Q8_0, 8u},     {GgmlType::Q2_K, 10u},   {GgmlType::Q3_K, 11u},
+	{GgmlType::Q4_K, 12u},    {GgmlType::Q5_K, 13u},   {GgmlType::Q6_K, 14u},
+	{GgmlType::IQ2_XXS, 16u}, {GgmlType::IQ2_XS, 17u}, {GgmlType::IQ3_XXS, 18u},
+	{GgmlType::IQ1_S, 19u},   {GgmlType::IQ4_NL, 20u}, {GgmlType::IQ3_S, 21u},
+	{GgmlType::IQ2_S, 22u},   {GgmlType::IQ4_XS, 23u}, {GgmlType::IQ1_M, 29u},
+	{GgmlType::BF16, 30u},    {GgmlType::TQ1_0, 34u},  {GgmlType::TQ2_0, 35u},
+	{GgmlType::MXFP4, 39u},   {GgmlType::NVFP4, 40u},
 };
 
 bool gguf_raw_type_geometry(uint32_t raw_type, uint32_t &bs, size_t &ts)
@@ -311,14 +289,36 @@ bool gguf_raw_type_geometry(uint32_t raw_type, uint32_t &bs, size_t &ts)
 		}
 	}
 	switch (raw_type) {
-	case 9u:  bs = 32u;  ts = 36u;  return true; /* Q8_1 */
-	case 15u: bs = 256u; ts = 292u; return true; /* Q8_K */
-	case 24u: bs = 1u;   ts = 1u;   return true; /* I8 */
-	case 25u: bs = 1u;   ts = 2u;   return true; /* I16 */
-	case 26u: bs = 1u;   ts = 4u;   return true; /* I32 */
-	case 27u: bs = 1u;   ts = 8u;   return true; /* I64 */
-	case 28u: bs = 1u;   ts = 8u;   return true; /* F64 */
-	default:  return false;
+	case 9u:
+		bs = 32u;
+		ts = 36u;
+		return true; /* Q8_1 */
+	case 15u:
+		bs = 256u;
+		ts = 292u;
+		return true; /* Q8_K */
+	case 24u:
+		bs = 1u;
+		ts = 1u;
+		return true; /* I8 */
+	case 25u:
+		bs = 1u;
+		ts = 2u;
+		return true; /* I16 */
+	case 26u:
+		bs = 1u;
+		ts = 4u;
+		return true; /* I32 */
+	case 27u:
+		bs = 1u;
+		ts = 8u;
+		return true; /* I64 */
+	case 28u:
+		bs = 1u;
+		ts = 8u;
+		return true; /* F64 */
+	default:
+		return false;
 	}
 }
 
@@ -362,8 +362,8 @@ void GgufWriter::set_u32(const std::string &key, uint32_t v)
 {
 	GgufMetaEntry entry;
 	entry.type = GgufValType::Uint32;
-	entry.u64  = v;
-	entry.i64  = static_cast<int64_t>(v);
+	entry.u64 = v;
+	entry.i64 = static_cast<int64_t>(v);
 	set_meta(key, entry);
 }
 
@@ -371,24 +371,18 @@ void GgufWriter::set_string(const std::string &key, const std::string &v)
 {
 	GgufMetaEntry entry;
 	entry.type = GgufValType::String;
-	entry.str  = v;
+	entry.str = v;
 	set_meta(key, entry);
 }
 
-int GgufWriter::add_tensor(const std::string &name,
-			   const std::vector<uint64_t> &dims,
-			   GgmlType type,
-			   uint64_t nbytes,
-			   std::string *err)
+int GgufWriter::add_tensor(const std::string &name, const std::vector<uint64_t> &dims,
+                           GgmlType type, uint64_t nbytes, std::string *err)
 {
 	return add_tensor_raw(name, dims, ggml_type_to_gguf_raw(type), nbytes, err);
 }
 
-int GgufWriter::add_tensor_raw(const std::string &name,
-			       const std::vector<uint64_t> &dims,
-			       uint32_t raw_type,
-			       uint64_t nbytes,
-			       std::string *err)
+int GgufWriter::add_tensor_raw(const std::string &name, const std::vector<uint64_t> &dims,
+                               uint32_t raw_type, uint64_t nbytes, std::string *err)
 {
 	if (begun_) {
 		set_err(err, "cannot add tensor after begin_file()");
@@ -414,15 +408,15 @@ int GgufWriter::add_tensor_raw(const std::string &name,
 	}
 
 	uint32_t bs = 0u;
-	size_t   ts = 0u;
+	size_t ts = 0u;
 	if (!gguf_raw_type_geometry(raw_type, bs, ts)) {
 		set_err(err, "unsupported GGML type " + std::to_string(raw_type) +
-			     " for GGUF tensor '" + name + "'");
+		                     " for GGUF tensor '" + name + "'");
 		return -ENOTSUP;
 	}
 	if (bs == 0u || ts == 0u || (dims[0] % static_cast<uint64_t>(bs)) != 0u) {
-		set_err(err, "invalid row width " + std::to_string(dims[0]) +
-			     " for GGUF tensor '" + name + "'");
+		set_err(err, "invalid row width " + std::to_string(dims[0]) + " for GGUF tensor '" +
+		                     name + "'");
 		return -EINVAL;
 	}
 
@@ -448,25 +442,23 @@ int GgufWriter::add_tensor_raw(const std::string &name,
 	}
 	if (nbytes != expected_nbytes) {
 		set_err(err, "tensor byte size mismatch for '" + name + "' (expected " +
-			     std::to_string(expected_nbytes) + ", got " +
-			     std::to_string(nbytes) + ")");
+		                     std::to_string(expected_nbytes) + ", got " +
+		                     std::to_string(nbytes) + ")");
 		return -EINVAL;
 	}
 
 	PendingTensor pt;
-	pt.name     = name;
-	pt.dims     = dims;
+	pt.name = name;
+	pt.dims = dims;
 	pt.raw_type = raw_type;
-	pt.nbytes   = nbytes;
+	pt.nbytes = nbytes;
 
 	tensor_names_.insert(name);
 	tensors_.push_back(std::move(pt));
 	return 0;
 }
 
-int GgufWriter::begin_file(const std::string &out_path,
-			   uint64_t alignment,
-			   std::string *err)
+int GgufWriter::begin_file(const std::string &out_path, uint64_t alignment, std::string *err)
 {
 	if (begun_) {
 		set_err(err, "GgufWriter::begin_file() already called");
@@ -546,13 +538,13 @@ int GgufWriter::begin_file(const std::string &out_path,
 		return wrc;
 	}
 
-	out_path_           = out_path;
-	tmp_path_           = tmp;
-	alignment_          = alignment;
-	fd_                 = fd;
-	begun_              = true;
-	finished_           = false;
-	cur_tensor_idx_     = 0u;
+	out_path_ = out_path;
+	tmp_path_ = tmp;
+	alignment_ = alignment;
+	fd_ = fd;
+	begun_ = true;
+	finished_ = false;
+	cur_tensor_idx_ = 0u;
 	cur_tensor_written_ = 0u;
 	return 0;
 }
@@ -601,8 +593,8 @@ int GgufWriter::finish_tensor(std::string *err)
 	const PendingTensor &t = tensors_[cur_tensor_idx_];
 	if (cur_tensor_written_ != t.nbytes) {
 		set_err(err, "incomplete tensor payload for '" + t.name + "' (wrote " +
-			     std::to_string(cur_tensor_written_) + " of " +
-			     std::to_string(t.nbytes) + " bytes)");
+		                     std::to_string(cur_tensor_written_) + " of " +
+		                     std::to_string(t.nbytes) + " bytes)");
 		return -EINVAL;
 	}
 
@@ -626,7 +618,7 @@ int GgufWriter::finish(std::string *err)
 	}
 	if (cur_tensor_idx_ != tensors_.size()) {
 		set_err(err, "cannot finish GGUF: wrote " + std::to_string(cur_tensor_idx_) +
-			     " of " + std::to_string(tensors_.size()) + " tensors");
+		                     " of " + std::to_string(tensors_.size()) + " tensors");
 		return -EINVAL;
 	}
 
@@ -634,8 +626,7 @@ int GgufWriter::finish(std::string *err)
 	fd_ = -1;
 	if (::close(fd) != 0) {
 		const int e = errno ? errno : EIO;
-		set_err(err, "close failed on temp GGUF '" + tmp_path_ + "': " +
-			     std::strerror(e));
+		set_err(err, "close failed on temp GGUF '" + tmp_path_ + "': " + std::strerror(e));
 		::unlink(tmp_path_.c_str());
 		tmp_path_.clear();
 		return -e;
@@ -643,8 +634,8 @@ int GgufWriter::finish(std::string *err)
 
 	if (::rename(tmp_path_.c_str(), out_path_.c_str()) != 0) {
 		const int e = errno ? errno : EIO;
-		set_err(err, "rename failed '" + tmp_path_ + "' -> '" + out_path_ + "': " +
-			     std::strerror(e));
+		set_err(err, "rename failed '" + tmp_path_ + "' -> '" + out_path_ +
+		                     "': " + std::strerror(e));
 		::unlink(tmp_path_.c_str());
 		tmp_path_.clear();
 		return -e;

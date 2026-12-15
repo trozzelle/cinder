@@ -27,8 +27,10 @@
 
 namespace fs = std::filesystem;
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -38,8 +40,7 @@ void set_err(std::string *err, const std::string &msg)
 
 bool ends_with(std::string_view s, std::string_view suffix)
 {
-	return s.size() >= suffix.size() &&
-	       s.substr(s.size() - suffix.size()) == suffix;
+	return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
 }
 
 bool is_float_ggml_type(GgmlType t)
@@ -68,12 +69,18 @@ bool is_valid_override_type(GgmlType t)
 GgmlType preset_base_type(GgufQuantPreset p)
 {
 	switch (p) {
-	case GgufQuantPreset::Q8_0:   return GgmlType::Q8_0;
-	case GgufQuantPreset::Q4_0:   return GgmlType::Q4_0;
-	case GgufQuantPreset::Mxfp4:  return GgmlType::MXFP4;
-	case GgufQuantPreset::Q4_K:   return GgmlType::Q4_K;
-	case GgufQuantPreset::Q6_K:   return GgmlType::Q6_K;
-	case GgufQuantPreset::Q4_K_M: return GgmlType::Q4_K;
+	case GgufQuantPreset::Q8_0:
+		return GgmlType::Q8_0;
+	case GgufQuantPreset::Q4_0:
+		return GgmlType::Q4_0;
+	case GgufQuantPreset::Mxfp4:
+		return GgmlType::MXFP4;
+	case GgufQuantPreset::Q4_K:
+		return GgmlType::Q4_K;
+	case GgufQuantPreset::Q6_K:
+		return GgmlType::Q6_K;
+	case GgufQuantPreset::Q4_K_M:
+		return GgmlType::Q4_K;
 	}
 	return GgmlType::Q4_K;
 }
@@ -81,12 +88,18 @@ GgmlType preset_base_type(GgufQuantPreset p)
 uint32_t preset_file_type(GgufQuantPreset p)
 {
 	switch (p) {
-	case GgufQuantPreset::Q4_0:   return 2u;  /* MOSTLY_Q4_0 */
-	case GgufQuantPreset::Q8_0:   return 7u;  /* MOSTLY_Q8_0 */
-	case GgufQuantPreset::Q4_K:   return 14u; /* MOSTLY_Q4_K_S */
-	case GgufQuantPreset::Q4_K_M: return 15u; /* MOSTLY_Q4_K_M */
-	case GgufQuantPreset::Q6_K:   return 18u; /* MOSTLY_Q6_K */
-	case GgufQuantPreset::Mxfp4:  return 38u; /* MOSTLY_MXFP4_MOE */
+	case GgufQuantPreset::Q4_0:
+		return 2u; /* MOSTLY_Q4_0 */
+	case GgufQuantPreset::Q8_0:
+		return 7u; /* MOSTLY_Q8_0 */
+	case GgufQuantPreset::Q4_K:
+		return 14u; /* MOSTLY_Q4_K_S */
+	case GgufQuantPreset::Q4_K_M:
+		return 15u; /* MOSTLY_Q4_K_M */
+	case GgufQuantPreset::Q6_K:
+		return 18u; /* MOSTLY_Q6_K */
+	case GgufQuantPreset::Mxfp4:
+		return 38u; /* MOSTLY_MXFP4_MOE */
 	}
 	return 15u;
 }
@@ -101,17 +114,15 @@ bool is_q4_k_m_high_precision_proj(std::string_view name)
 	std::string_view sub = name.substr(dot + 1u);
 	if (sub.compare(0u, 6u, "nextn.") == 0)
 		sub = sub.substr(6u);
-	return sub == "attn_v.weight" ||
-	       sub == "ffn_down.weight" ||
-	       sub == "ffn_down_exps.weight" ||
-	       sub == "ffn_down_shexp.weight";
+	return sub == "attn_v.weight" || sub == "ffn_down.weight" ||
+	       sub == "ffn_down_exps.weight" || sub == "ffn_down_shexp.weight";
 }
 
 struct ShardPathParts {
 	std::string prefix;
 	std::string suffix;
-	uint32_t    shard_total = 0u;
-	size_t      idx_width   = 5u;
+	uint32_t shard_total = 0u;
+	size_t idx_width = 5u;
 };
 
 bool parse_shard_parts(const std::string &path, ShardPathParts &out)
@@ -156,10 +167,10 @@ bool parse_shard_parts(const std::string &path, ShardPathParts &out)
 	if (total == 0u || shard_idx == 0u || shard_idx > total)
 		return false;
 
-	out.prefix      = path.substr(0u, idx_start - 1u);
-	out.suffix      = path.substr(sep_pos);
+	out.prefix = path.substr(0u, idx_start - 1u);
+	out.suffix = path.substr(sep_pos);
 	out.shard_total = static_cast<uint32_t>(total);
-	out.idx_width   = idx_end - idx_start;
+	out.idx_width = idx_end - idx_start;
 	return true;
 }
 
@@ -181,11 +192,11 @@ fs::path normalize_path(const fs::path &p)
 }
 
 struct TensorPlan {
-	const TensorView *tv          = nullptr;
-	size_t            src_idx     = 0u;
-	GgmlType          target_type = GgmlType::Unknown;
-	bool              quantize    = false;
-	uint64_t          out_nbytes  = 0u;
+	const TensorView *tv = nullptr;
+	size_t src_idx = 0u;
+	GgmlType target_type = GgmlType::Unknown;
+	bool quantize = false;
+	uint64_t out_nbytes = 0u;
 };
 
 int encode_row(GgmlType target_type, const float *src_f32, uint32_t K, uint8_t *dst)
@@ -207,9 +218,7 @@ int encode_row(GgmlType target_type, const float *src_f32, uint32_t K, uint8_t *
 
 } /* namespace */
 
-int quantize_gguf(const GgufQuantOptions &opts,
-		  GgufQuantStats *stats,
-		  std::string *err)
+int quantize_gguf(const GgufQuantOptions &opts, GgufQuantStats *stats, std::string *err)
 {
 	const auto t_start = std::chrono::steady_clock::now();
 	if (stats)
@@ -236,7 +245,7 @@ int quantize_gguf(const GgufQuantOptions &opts,
 		return -EISDIR;
 	}
 
-	const fs::path in_norm  = normalize_path(in_path);
+	const fs::path in_norm = normalize_path(in_path);
 	const fs::path out_norm = normalize_path(out_path);
 	if (in_norm == out_norm) {
 		set_err(err, "output path must not match input path");
@@ -252,9 +261,10 @@ int quantize_gguf(const GgufQuantOptions &opts,
 	ShardPathParts shard_parts;
 	if (src.is_multi_shard() && parse_shard_parts(opts.input_path, shard_parts)) {
 		for (size_t s = 1u; s <= src.shard_count(); s++) {
-			if (normalize_path(format_shard_path(shard_parts, static_cast<uint32_t>(s))) == out_norm) {
-				set_err(err, "output path overlaps input shard: " +
-					     opts.output_path);
+			if (normalize_path(format_shard_path(
+				    shard_parts, static_cast<uint32_t>(s))) == out_norm) {
+				set_err(err,
+				        "output path overlaps input shard: " + opts.output_path);
 				return -EINVAL;
 			}
 		}
@@ -262,7 +272,7 @@ int quantize_gguf(const GgufQuantOptions &opts,
 
 	if (fs::exists(out_path, ec) && !opts.overwrite) {
 		set_err(err, "output GGUF already exists (pass --overwrite to replace): " +
-			     opts.output_path);
+		                     opts.output_path);
 		return -EEXIST;
 	}
 
@@ -282,7 +292,7 @@ int quantize_gguf(const GgufQuantOptions &opts,
 		const bool is_float = is_float_ggml_type(tv.type);
 		const bool already_quantized = (!is_float || tv.bundle.n_planes > 1u);
 		const bool is_proj = (tv.ndims == 2u || tv.ndims == 3u) &&
-				     is_quantizable_canonical_projection(tv.name);
+		                     is_quantizable_canonical_projection(tv.name);
 
 		GgmlType desired_type = GgmlType::Unknown;
 		if (tv.name == "token_embd.weight" && tv.ndims == 2u) {
@@ -290,26 +300,25 @@ int quantize_gguf(const GgufQuantOptions &opts,
 				desired_type = opts.embed_type;
 			} else if (opts.quantize_embed) {
 				desired_type = (opts.preset == GgufQuantPreset::Q4_K_M)
-						       ? GgmlType::Q6_K
-						       : preset_base_type(opts.preset);
+				                       ? GgmlType::Q6_K
+				                       : preset_base_type(opts.preset);
 			}
 		} else if (tv.name == "output.weight" && tv.ndims == 2u) {
 			if (opts.output_type != GgmlType::Unknown) {
 				desired_type = opts.output_type;
-			} else if (opts.quantize_output ||
-				   opts.preset == GgufQuantPreset::Q4_K_M ||
-				   opts.preset == GgufQuantPreset::Q8_0 ||
-				   opts.preset == GgufQuantPreset::Q6_K) {
+			} else if (opts.quantize_output || opts.preset == GgufQuantPreset::Q4_K_M ||
+			           opts.preset == GgufQuantPreset::Q8_0 ||
+			           opts.preset == GgufQuantPreset::Q6_K) {
 				desired_type = (opts.preset == GgufQuantPreset::Q4_K_M)
-						       ? GgmlType::Q6_K
-						       : preset_base_type(opts.preset);
+				                       ? GgmlType::Q6_K
+				                       : preset_base_type(opts.preset);
 			}
 		} else if (is_proj) {
-			desired_type = (opts.preset == GgufQuantPreset::Q4_K_M)
-					       ? (is_q4_k_m_high_precision_proj(tv.name)
-							  ? GgmlType::Q6_K
-							  : GgmlType::Q4_K)
-					       : preset_base_type(opts.preset);
+			desired_type =
+				(opts.preset == GgufQuantPreset::Q4_K_M)
+					? (is_q4_k_m_high_precision_proj(tv.name) ? GgmlType::Q6_K
+			                                                          : GgmlType::Q4_K)
+					: preset_base_type(opts.preset);
 		}
 
 		if ((is_proj || desired_type != GgmlType::Unknown) &&
@@ -318,10 +327,11 @@ int quantize_gguf(const GgufQuantOptions &opts,
 			return -ENOTSUP;
 		}
 
-		if ((is_proj || desired_type != GgmlType::Unknown) &&
-		    already_quantized && !opts.requantize) {
-			set_err(err, "input GGUF tensor '" + tv.name +
-				     "' is already quantized; pass --requantize to re-quantize");
+		if ((is_proj || desired_type != GgmlType::Unknown) && already_quantized &&
+		    !opts.requantize) {
+			set_err(err,
+			        "input GGUF tensor '" + tv.name +
+			                "' is already quantized; pass --requantize to re-quantize");
 			return -ENOTSUP;
 		}
 
@@ -335,9 +345,8 @@ int quantize_gguf(const GgufQuantOptions &opts,
 					skipped_unaligned++;
 				}
 			}
-		} else if (desired_type == GgmlType::Q8_0 ||
-			   desired_type == GgmlType::Q4_0 ||
-			   desired_type == GgmlType::MXFP4) {
+		} else if (desired_type == GgmlType::Q8_0 || desired_type == GgmlType::Q4_0 ||
+		           desired_type == GgmlType::MXFP4) {
 			if (K % 32u != 0u) {
 				desired_type = GgmlType::Unknown;
 				skipped_unaligned++;
@@ -345,7 +354,7 @@ int quantize_gguf(const GgufQuantOptions &opts,
 		}
 
 		TensorPlan tp{};
-		tp.tv      = &tv;
+		tp.tv = &tv;
 		tp.src_idx = src_idx;
 		if (desired_type != GgmlType::Unknown &&
 		    !(tv.type == desired_type && tv.bundle.n_planes <= 1u &&
@@ -356,25 +365,27 @@ int quantize_gguf(const GgufQuantOptions &opts,
 			}
 			const size_t dst_row_bytes = ggml_row_nbytes(desired_type, K);
 			if (dst_row_bytes == 0u) {
-				set_err(err, "invalid target row size for tensor '" + tv.name + "'");
+				set_err(err,
+				        "invalid target row size for tensor '" + tv.name + "'");
 				return -EINVAL;
 			}
 			uint64_t total_rows = 1u;
 			for (uint32_t d = 1u; d < tv.ndims; d++) {
 				if (__builtin_mul_overflow(total_rows, tv.dims[d], &total_rows)) {
-					set_err(err, "tensor row count overflow for '" + tv.name + "'");
+					set_err(err,
+					        "tensor row count overflow for '" + tv.name + "'");
 					return -EOVERFLOW;
 				}
 			}
 			uint64_t out_bytes = 0u;
-			if (__builtin_mul_overflow(static_cast<uint64_t>(dst_row_bytes),
-						   total_rows, &out_bytes)) {
+			if (__builtin_mul_overflow(static_cast<uint64_t>(dst_row_bytes), total_rows,
+			                           &out_bytes)) {
 				set_err(err, "tensor byte size overflow for '" + tv.name + "'");
 				return -EOVERFLOW;
 			}
-			tp.quantize    = true;
+			tp.quantize = true;
 			tp.target_type = desired_type;
-			tp.out_nbytes  = out_bytes;
+			tp.out_nbytes = out_bytes;
 
 			if (ends_with(tv.name, ".weight")) {
 				const std::string stem = tv.name.substr(0u, tv.name.size() - 7u);
@@ -383,9 +394,9 @@ int quantize_gguf(const GgufQuantOptions &opts,
 					folded_scale_stems.insert(stem);
 			}
 		} else {
-			tp.quantize    = false;
+			tp.quantize = false;
 			tp.target_type = tv.type;
-			tp.out_nbytes  = static_cast<uint64_t>(tv.nbytes);
+			tp.out_nbytes = static_cast<uint64_t>(tv.nbytes);
 		}
 		raw_plans.push_back(tp);
 	}
@@ -393,7 +404,7 @@ int quantize_gguf(const GgufQuantOptions &opts,
 	/* Filter orphaned companion scale tensors whose parent .weight was requantized. */
 	std::vector<TensorPlan> plans;
 	plans.reserve(raw_plans.size());
-	size_t quantized_count   = 0u;
+	size_t quantized_count = 0u;
 	size_t passthrough_count = 0u;
 
 	for (const TensorPlan &tp : raw_plans) {
@@ -421,8 +432,7 @@ int quantize_gguf(const GgufQuantOptions &opts,
 
 	GgufWriter writer;
 	src.for_each_meta([&](const std::string &key, const GgufMetaEntry &entry) {
-		if (key == "split.no" || key == "split.count" ||
-		    key == "split.tensors.count") {
+		if (key == "split.no" || key == "split.count" || key == "split.tensors.count") {
 			return;
 		}
 		writer.set_meta(key, entry);
@@ -436,7 +446,7 @@ int quantize_gguf(const GgufQuantOptions &opts,
 			if (raw_desc) {
 				if (raw_desc->raw_ndims == 0u || raw_desc->raw_ndims > 4u) {
 					set_err(err, "invalid raw ndims for passthrough tensor '" +
-						     tp.tv->name + "'");
+					                     tp.tv->name + "'");
 					return -EINVAL;
 				}
 				std::vector<uint64_t> dims;
@@ -444,22 +454,22 @@ int quantize_gguf(const GgufQuantOptions &opts,
 				for (uint32_t d = 0u; d < raw_desc->raw_ndims; d++)
 					dims.push_back(raw_desc->raw_dims[d]);
 				rc = writer.add_tensor_raw(tp.tv->name, dims, raw_desc->raw_type,
-							   tp.out_nbytes, err);
+				                           tp.out_nbytes, err);
 			} else {
 				std::vector<uint64_t> dims;
 				dims.reserve(tp.tv->ndims);
 				for (uint32_t d = 0u; d < tp.tv->ndims; d++)
 					dims.push_back(tp.tv->dims[d]);
 				rc = writer.add_tensor(tp.tv->name, dims, tp.target_type,
-						       tp.out_nbytes, err);
+				                       tp.out_nbytes, err);
 			}
 		} else {
 			std::vector<uint64_t> dims;
 			dims.reserve(tp.tv->ndims);
 			for (uint32_t d = 0u; d < tp.tv->ndims; d++)
 				dims.push_back(tp.tv->dims[d]);
-			rc = writer.add_tensor(tp.tv->name, dims, tp.target_type,
-					       tp.out_nbytes, err);
+			rc = writer.add_tensor(tp.tv->name, dims, tp.target_type, tp.out_nbytes,
+			                       err);
 		}
 		if (rc != 0)
 			return rc;
@@ -476,7 +486,8 @@ int quantize_gguf(const GgufQuantOptions &opts,
 		const TensorView &tv = *tp.tv;
 		if (!tp.quantize) {
 			if (!tv.data && tv.nbytes > 0u) {
-				set_err(err, "missing tensor data for passthrough '" + tv.name + "'");
+				set_err(err,
+				        "missing tensor data for passthrough '" + tv.name + "'");
 				return -EINVAL;
 			}
 			rc = writer.write_tensor_bytes(tv.data, tv.nbytes, err);
@@ -495,8 +506,8 @@ int quantize_gguf(const GgufQuantOptions &opts,
 
 		if (!wb.materialized || wb.n_planes == 0u || !wb.planes[0].data ||
 		    wb.planes[0].row_bytes == 0u) {
-			set_err(err, "invalid materialized weight bundle for tensor '" +
-				     tv.name + "'");
+			set_err(err,
+			        "invalid materialized weight bundle for tensor '" + tv.name + "'");
 			return -EINVAL;
 		}
 
@@ -531,11 +542,11 @@ int quantize_gguf(const GgufQuantOptions &opts,
 			mat_tv.bundle = wb;
 			expert_views.resize(static_cast<size_t>(E));
 			for (uint64_t e = 0u; e < E; e++) {
-				rc = slice_weight_expert_2d(mat_tv, static_cast<uint32_t>(e),
-							    0u, R, expert_views[static_cast<size_t>(e)]);
+				rc = slice_weight_expert_2d(mat_tv, static_cast<uint32_t>(e), 0u, R,
+				                            expert_views[static_cast<size_t>(e)]);
 				if (rc != 0) {
 					set_err(err, "failed to slice expert " + std::to_string(e) +
-						     " for '" + tv.name + "'");
+					                     " for '" + tv.name + "'");
 					return rc;
 				}
 			}
@@ -544,7 +555,8 @@ int quantize_gguf(const GgufQuantOptions &opts,
 		const uint64_t total_rows = E * R;
 		constexpr uint64_t kBatchRows = 4096u;
 		for (uint64_t row_base = 0u; row_base < total_rows; row_base += kBatchRows) {
-			const uint64_t batch_rows = std::min<uint64_t>(kBatchRows, total_rows - row_base);
+			const uint64_t batch_rows =
+				std::min<uint64_t>(kBatchRows, total_rows - row_base);
 			out_batch.resize(static_cast<size_t>(batch_rows) * dst_row_bytes);
 
 			std::atomic<int> encode_err{0};
@@ -556,24 +568,27 @@ int quantize_gguf(const GgufQuantOptions &opts,
 					uint64_t local_row = global_row;
 					if (!expert_views.empty()) {
 						const uint64_t e = global_row / R;
-						local_row        = global_row % R;
-						row_wb           = &expert_views[static_cast<size_t>(e)].bundle;
+						local_row = global_row % R;
+						row_wb = &expert_views[static_cast<size_t>(e)]
+						                  .bundle;
 					}
 					qops->dequant_row(*row_wb, local_row, K, f32_row.data());
 					uint8_t *dst_ptr = out_batch.data() +
-							   static_cast<size_t>(bi) * dst_row_bytes;
-					const int erc = encode_row(tp.target_type, f32_row.data(),
-								   static_cast<uint32_t>(K), dst_ptr);
+					                   static_cast<size_t>(bi) * dst_row_bytes;
+					const int erc =
+						encode_row(tp.target_type, f32_row.data(),
+					                   static_cast<uint32_t>(K), dst_ptr);
 					if (erc != 0) {
 						int expected = 0;
-						encode_err.compare_exchange_strong(expected, erc,
-										   std::memory_order_relaxed);
+						encode_err.compare_exchange_strong(
+							expected, erc, std::memory_order_relaxed);
 					}
 				}
 			});
 			const int erc_final = encode_err.load(std::memory_order_relaxed);
 			if (erc_final != 0) {
-				set_err(err, "failed to encode quantized rows for '" + tv.name + "'");
+				set_err(err,
+				        "failed to encode quantized rows for '" + tv.name + "'");
 				return erc_final;
 			}
 
@@ -593,14 +608,14 @@ int quantize_gguf(const GgufQuantOptions &opts,
 
 	if (stats) {
 		const auto t_end = std::chrono::steady_clock::now();
-		stats->total_tensors             = plans.size();
-		stats->quantized_tensors         = quantized_count;
-		stats->passthrough_tensors       = passthrough_count;
+		stats->total_tensors = plans.size();
+		stats->quantized_tensors = quantized_count;
+		stats->passthrough_tensors = passthrough_count;
 		stats->skipped_unaligned_tensors = skipped_unaligned;
-		stats->input_weight_bytes        = input_weight_bytes;
+		stats->input_weight_bytes = input_weight_bytes;
 		const uintmax_t fsz = fs::file_size(out_path, ec);
-		stats->output_bytes              = ec ? 0u : static_cast<uint64_t>(fsz);
-		stats->elapsed_ms                =
+		stats->output_bytes = ec ? 0u : static_cast<uint64_t>(fsz);
+		stats->elapsed_ms =
 			std::chrono::duration<double, std::milli>(t_end - t_start).count();
 	}
 
