@@ -7,16 +7,24 @@
  */
 
 #include "audio_decode.h"
+#include "audio_encode.h"
 #include "cli_options.h"
 #include "model_alias.h"
 #include "model_fit.h"
 #include "model_store.h"
+#include "qwen3_tts_model.h"
 #include "scheduler.h"
 #include "scope_steer.h"
 #include "scope_store.h"
+#include "tts_backend.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -108,6 +116,20 @@ void print_usage(const char *prog)
 		"26214400)\n"
 		"  --max-audio-seconds <N>     Max decoded audio duration in seconds (default: "
 		"7200)\n"
+		"  --tts <text>                Synthesize speech from text using a Qwen3-TTS "
+		"model\n"
+		"  --tts-file <path>           Read TTS input text from a file (or '-' for stdin)\n"
+		"  --voice <name>              TTS speaker name or OpenAI voice alias (default: "
+		"alloy)\n"
+		"  --instructions <text>       Optional TTS style/emotion or VoiceDesign persona\n"
+		"  --tts-format <fmt>          TTS output format: wav | pcm | flac | aac "
+		"(default: wav)\n"
+		"  --speed <float>             TTS speaking speed in [0.25, 4.0] (default: 1.0)\n"
+		"  --stdout                    Allow writing binary TTS audio directly to stdout\n"
+		"  --max-tts-chars <N>         Max TTS input characters, 64..32768 (default: "
+		"4096)\n"
+		"  --max-tts-seconds <N>       Max TTS audio duration in seconds, 1..1800 "
+		"(default: 300)\n"
 		"  --no-chat / --raw           Pass prompt directly without chat template\n"
 		"  --chat                      Wrap prompt in model chat template (default)\n"
 		"  --chat-template-file <path> Override chat template with an explicit Jinja2 "
@@ -412,6 +434,14 @@ int main(int argc, char **argv)
 	bool audio_translate = false;
 	std::string audio_format = "text";
 	std::string audio_output_path;
+	std::string tts_text;
+	std::string tts_file;
+	std::string tts_voice = "alloy";
+	std::string tts_instructions;
+	std::string tts_format_str = "wav";
+	float tts_speed = 1.0f;
+	bool tts_to_stdout = false;
+	bool seed_explicit = false;
 	bool prompt_explicit = false;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
@@ -491,6 +521,50 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			audio_output_path = v;
+		} else if (arg == "--tts") {
+			const char *v = require_arg(i, "--tts");
+			if (!v)
+				return 2;
+			tts_text = v;
+		} else if (arg == "--tts-file") {
+			const char *v = require_arg(i, "--tts-file");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --tts-file\n");
+				return 2;
+			}
+			tts_file = v;
+		} else if (arg == "--voice") {
+			const char *v = require_arg(i, "--voice");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --voice\n");
+				return 2;
+			}
+			tts_voice = v;
+		} else if (arg == "--instructions") {
+			const char *v = require_arg(i, "--instructions");
+			if (!v)
+				return 2;
+			tts_instructions = v;
+		} else if (arg == "--tts-format") {
+			const char *v = require_arg(i, "--tts-format");
+			TtsAudioFormat parsed_fmt = TtsAudioFormat::Wav;
+			if (!v || !parse_tts_audio_format(v, parsed_fmt)) {
+				std::fprintf(stderr,
+				             "Error: invalid --tts-format (must be wav, pcm, "
+				             "flac, or aac)\n");
+				return 2;
+			}
+			tts_format_str = tts_audio_format_name(parsed_fmt);
+		} else if (arg == "--speed") {
+			const char *v = require_arg(i, "--speed");
+			if (!v || !cli::parse_f32(v, tts_speed) || !std::isfinite(tts_speed) ||
+			    tts_speed < 0.25f || tts_speed > 4.0f) {
+				std::fprintf(stderr,
+				             "Error: invalid --speed (must be in 0.25..4.0)\n");
+				return 2;
+			}
+		} else if (arg == "--stdout") {
+			tts_to_stdout = true;
 		} else if (arg == "--no-chat" || arg == "--raw") {
 			use_chat = false;
 		} else if (arg == "--chat") {
@@ -519,6 +593,7 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --seed\n");
 				return 2;
 			}
+			seed_explicit = true;
 		} else if (arg == "--dump-logits") {
 			opts.dump_logits = true;
 		} else if (arg == "--steer") {
@@ -770,10 +845,295 @@ int main(int argc, char **argv)
 						std::fflush(stdout);
 					}
 					return 0;
+				} else if (probe_cfg.is_tts()) {
+					if (!audio_path.empty()) {
+						std::fprintf(stderr,
+						             "Error: --audio requires a Whisper "
+						             "speech-to-text model\n");
+						return 2;
+					}
+					if (!tts_text.empty() && !tts_file.empty()) {
+						std::fprintf(
+							stderr,
+							"Error: --tts and --tts-file are mutually "
+							"exclusive\n");
+						return 2;
+					}
+					std::string input_text = tts_text;
+					if (!tts_file.empty()) {
+						if (tts_file == "-") {
+							char buf[4096];
+							while (true) {
+								const size_t n = std::fread(
+									buf, 1u, sizeof(buf),
+									stdin);
+								if (n > 0u)
+									input_text.append(buf, n);
+								if (input_text.size() >
+								    opts.max_tts_chars + 1u)
+									break;
+								if (n < sizeof(buf))
+									break;
+							}
+						} else {
+							const int tfd = ::open(
+								tts_file.c_str(),
+								O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+							if (tfd < 0) {
+								std::fprintf(
+									stderr,
+									"Error opening TTS input "
+									"file '%s': %s\n",
+									tts_file.c_str(),
+									std::strerror(errno));
+								return 1;
+							}
+							struct stat tst;
+							std::memset(&tst, 0, sizeof(tst));
+							if (::fstat(tfd, &tst) != 0) {
+								const int e = errno;
+								::close(tfd);
+								std::fprintf(
+									stderr,
+									"Error stating TTS input "
+									"file '%s': %s\n",
+									tts_file.c_str(),
+									std::strerror(e));
+								return 1;
+							}
+							if (S_ISDIR(tst.st_mode) ||
+							    !S_ISREG(tst.st_mode)) {
+								::close(tfd);
+								std::fprintf(
+									stderr,
+									"Error: TTS input path "
+									"'%s' must be a regular "
+									"file\n",
+									tts_file.c_str());
+								return 2;
+							}
+							char buf[4096];
+							for (;;) {
+								const ssize_t got = ::read(
+									tfd, buf, sizeof(buf));
+								if (got < 0) {
+									if (errno == EINTR)
+										continue;
+									const int e = errno;
+									::close(tfd);
+									std::fprintf(
+										stderr,
+										"Error reading TTS "
+										"input file '%s': "
+										"%s\n",
+										tts_file.c_str(),
+										std::strerror(e));
+									return 1;
+								}
+								if (got == 0)
+									break;
+								input_text.append(
+									buf,
+									static_cast<size_t>(got));
+								if (input_text.size() >
+								    opts.max_tts_chars + 1u)
+									break;
+							}
+							::close(tfd);
+						}
+					}
+					if (input_text.empty()) {
+						std::fprintf(
+							stderr,
+							"Error: Qwen3-TTS models require --tts "
+							"<text> or --tts-file <path>\n");
+						return 2;
+					}
+					if (input_text.size() > opts.max_tts_chars) {
+						std::fprintf(
+							stderr,
+							"Error: TTS input exceeds --max-tts-chars "
+							"(%zu > %u)\n",
+							input_text.size(), opts.max_tts_chars);
+						return 2;
+					}
+					if (audio_output_path.empty() && !tts_to_stdout &&
+					    ::isatty(STDOUT_FILENO) != 0) {
+						std::fprintf(
+							stderr,
+							"Error: refusing to write binary audio to "
+							"a terminal; pass --output <path> or "
+							"--stdout\n");
+						return 2;
+					}
+					TtsAudioFormat tts_fmt = TtsAudioFormat::Wav;
+					if (!parse_tts_audio_format(tts_format_str, tts_fmt)) {
+						std::fprintf(stderr,
+						             "Error: invalid --tts-format '%s'\n",
+						             tts_format_str.c_str());
+						return 2;
+					}
+					std::unique_ptr<ModelStore> tstore;
+					std::string terr;
+					if (open_model_store(opts.model_path, tstore, &terr) != 0 ||
+					    !tstore) {
+						std::fprintf(stderr,
+						             "Error opening Qwen3-TTS model: %s\n",
+						             terr.c_str());
+						return 1;
+					}
+					ModelConfig tcfg{};
+					if (tstore->parse_model_config(tcfg, &terr) != 0 ||
+					    !tcfg.is_tts()) {
+						std::fprintf(stderr,
+						             "Error parsing Qwen3-TTS config: %s\n",
+						             terr.c_str());
+						return 1;
+					}
+					Tokenizer ttok;
+					if (tstore->load_tokenizer(ttok, &terr) != 0) {
+						std::fprintf(
+							stderr,
+							"Error loading Qwen3-TTS tokenizer: %s\n",
+							terr.c_str());
+						return 1;
+					}
+					ExecMode chosen = opts.mode;
+					if (opts.auto_mode) {
+						ModelFootprint fp{};
+						const int frc = inspect_model_footprint_store(
+							*tstore, tcfg, opts.kv_type_k,
+							opts.kv_type_v, fp);
+						if (frc != 0) {
+							std::fprintf(
+								stderr,
+								"Error inspecting Qwen3-TTS model "
+								"footprint (%d)\n",
+								frc);
+							return 1;
+						}
+						FitRequest freq{};
+						freq.policy = opts.auto_policy;
+						freq.hip_vram_budget_gb = opts.hip_vram_budget_gb;
+						freq.metal_vram_budget_gb =
+							opts.metal_vram_budget_gb;
+						bool hip_avail = false;
+						uint64_t hip_total = 0u;
+						uint64_t hip_free = 0u;
+						if (fit_request_needs_hip(freq)) {
+							hip_avail = probe_hip_device_vram(
+								opts.hip_lib_path, hip_total,
+								hip_free);
+						}
+						const HardwareProfile hw =
+							detect_host_hardware_profile(
+								hip_avail, hip_total, hip_free, 0u);
+						const FitPlan plan = plan_model_fit(fp, hw, freq);
+						if (!plan.fits) {
+							std::string reason = plan.reason;
+							if (reason.empty()) {
+								reason = "Qwen3-TTS model does "
+									 "not fit available device "
+									 "memory";
+							}
+							std::fprintf(stderr, "Error: %s\n",
+							             reason.c_str());
+							return 1;
+						}
+						chosen = static_cast<ExecMode>(plan.chosen_mode);
+					}
+					std::unique_ptr<TtsBackend> tb;
+					if (chosen == ExecMode::SingleCpu) {
+						tb = create_cpu_tts_backend();
+					} else if (chosen == ExecMode::SingleMetal) {
+						tb = create_metal_tts_backend();
+					} else if (chosen == ExecMode::SingleHip) {
+						tb = create_hip_tts_backend();
+					} else {
+						std::fprintf(
+							stderr,
+							"Error: Qwen3-TTS models support only "
+							"single-cpu, single-metal, and single-hip "
+							"(got %s)\n",
+							exec_mode_name(chosen));
+						return 2;
+					}
+					Qwen3TtsEngine teng;
+					if (teng.init(*tstore, tcfg.tts, std::move(ttok),
+					              std::move(tb), &terr) != 0) {
+						std::fprintf(
+							stderr,
+							"Error initializing Qwen3-TTS engine: %s\n",
+							terr.c_str());
+						return 1;
+					}
+					TtsRequest treq;
+					treq.input = input_text;
+					treq.voice = tts_voice;
+					treq.instructions = tts_instructions;
+					treq.language =
+						audio_language.empty() ? "auto" : audio_language;
+					treq.speed = tts_speed;
+					treq.max_audio_seconds = opts.max_tts_seconds;
+					treq.seed = opts.seed;
+					treq.has_seed = seed_explicit;
+					TtsResult tres;
+					if (teng.synthesize(treq, tres, &terr) != 0) {
+						std::fprintf(stderr,
+						             "Error synthesizing speech: %s\n",
+						             terr.c_str());
+						return 1;
+					}
+					std::vector<uint8_t> encoded;
+					if (audio_encode_bytes(tres.pcm_24k.data(),
+					                       tres.pcm_24k.size(),
+					                       tres.sample_rate, tts_fmt, encoded,
+					                       &terr) != 0) {
+						std::fprintf(stderr,
+						             "Error encoding TTS audio: %s\n",
+						             terr.c_str());
+						return 1;
+					}
+					if (!audio_output_path.empty()) {
+						std::ofstream outf(audio_output_path,
+						                   std::ios::binary |
+						                           std::ios::trunc);
+						if (!outf) {
+							std::fprintf(
+								stderr,
+								"Error opening output file '%s'\n",
+								audio_output_path.c_str());
+							return 1;
+						}
+						outf.write(reinterpret_cast<const char *>(
+								   encoded.data()),
+						           static_cast<std::streamsize>(
+								   encoded.size()));
+						if (!outf.good()) {
+							std::fprintf(
+								stderr,
+								"Error writing output file '%s'\n",
+								audio_output_path.c_str());
+							return 1;
+						}
+					} else {
+						if (!encoded.empty()) {
+							std::fwrite(encoded.data(), 1u,
+							            encoded.size(), stdout);
+						}
+						std::fflush(stdout);
+					}
+					return 0;
 				} else if (!audio_path.empty()) {
 					std::fprintf(
 						stderr,
 						"Error: --audio requires a Whisper speech-to-text "
+						"model\n");
+					return 2;
+				} else if (!tts_text.empty() || !tts_file.empty()) {
+					std::fprintf(
+						stderr,
+						"Error: --tts requires a Qwen3-TTS text-to-speech "
 						"model\n");
 					return 2;
 				}

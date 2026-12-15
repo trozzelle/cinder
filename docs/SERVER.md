@@ -78,12 +78,13 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | Endpoint | Description |
 | --- | --- |
 | `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, or `200` (`"status":"dormant"`) after idle memory release (always public). |
-| `GET /v1/models` | OpenAI model listing with `context_length`, `max_model_len`, `architecture`, `task` (`generation`, `embedding`, `rerank`, or `audio_transcription`), `audio`, `vision`, `video`, and `reasoning` capability metadata (plus router placement, `aliases`, and `profiles` in `--router` mode). |
+| `GET /v1/models` | OpenAI model listing with `context_length`, `max_model_len`, `architecture`, `task` (`generation`, `embedding`, `rerank`, `audio_transcription`, or `audio_speech`), `audio`, `vision`, `video`, and `reasoning` capability metadata (plus router placement, `aliases`, and `profiles` in `--router` mode). |
 | `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `chat_template_kwargs`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `xtc_*`, `dry_*`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, `thinking_token_budget`, `reasoning_effort`, `return_progress`, periodic `: keep-alive` SSE comments during long prefills, tool calling, structured outputs). |
 | `POST /v1/completions` | Text completions (extended samplers, `frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`, `return_progress`). |
 | `POST /v1/embeddings` | Single or batched (up to 64) string or token-ID embeddings across causal LLMs and dedicated bidirectional encoders (`auto`/`mean`/`last`/`cls` pooling, SentenceTransformers `Dense` projection stacks, optional Matryoshka `dimensions`, `float`/`base64` encoding). |
 | `POST /v1/rerank`, `/rerank` | Cohere / Jina / TEI-compatible document reranking (up to 1024 documents per request) across cross-encoder rerankers and causal yes/no rerankers (`query`, `documents` as strings or `{"text": ...}`, `top_n`, `return_documents`, `instruction`, `raw_scores`). |
 | `POST /v1/audio/transcriptions`, `/v1/audio/translations` | OpenAI-compatible Whisper speech-to-text (`multipart/form-data` with `file`, `model`, `language`, `prompt`, `response_format` = `json\|text\|srt\|vtt\|verbose_json`, `temperature`, `timestamp_granularities[]=segment`, and `stream=true` SSE `transcript.text.delta`/`transcript.text.done`). |
+| `POST /v1/audio/speech` | OpenAI-compatible Qwen3-TTS text-to-speech (`model`, `input`, `voice`, `response_format` = `wav\|pcm\|flac\|aac`, `speed`, `instructions`, `language`, `stream`, `stream_format`, `seed`; returns `audio/{wav,pcm,flac,aac}` or chunked HTTP audio streaming for `wav`/`pcm`). |
 | `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE with `event: ping` prefill keep-alives and non-streaming, `thinking.budget_tokens`, `cache_control` validation with `cache_creation_input_tokens` / `cache_read_input_tokens`, `min_p`, `repeat_penalty`, tool definitions and `tool_use`/`tool_result` mapping). |
 | `POST /v1/messages/count_tokens` | Anthropic exact prompt token count (`{"input_tokens": N}`) using the same chat template, tool declarations, and thinking mode as `POST /v1/messages` without running inference. |
 | `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, `reasoning.effort` thinking budgets, extended samplers, function tools, structured outputs; `previous_response_id` is not stored). |
@@ -191,6 +192,38 @@ curl -s http://127.0.0.1:18080/v1/audio/transcriptions \
   -F model=whisper-turbo \
   -F response_format=verbose_json \
   -F 'timestamp_granularities[]=segment'
+```
+
+## Text-to-Speech (`/v1/audio/speech`)
+
+Cinder runs Qwen3-TTS 12 Hz speech synthesis checkpoints (`Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`, `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`, `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, and `mlx-community/Qwen3-TTS-12Hz-*` in BF16 / 8-bit / 6-bit / 5-bit / 4-bit) natively across CPU, Apple Silicon Metal 4, and AMD R9700 HIP 7:
+
+- **Request JSON fields:**
+  - `model` — target model ID or alias (used by `cinder serve --router` to route to a TTS child).
+  - `input` — non-empty UTF-8 text to synthesize, bounded by `--max-tts-chars` (default `4096`).
+  - `voice` — native `talker_config.spk_id` speaker name (case-insensitive) or OpenAI default voice alias (`alloy` → `vivian`, `echo` → `ryan`, `fable` → `serena`, `onyx` → `uncle_fu`, `nova` → `aiden`, `shimmer` → `ono_anna`, `ash` → `dylan`, `coral` → `sohee`, `sage` → `eric`, `ballad` → `serena`, `verse` → `ryan`); omitted or empty `voice` defaults to `vivian` (or the first configured speaker).
+  - `response_format` — `wav` (default, 24 kHz mono PCM S16LE with RIFF/WAVE header), `pcm` (raw 24 kHz mono PCM S16LE), `flac` (16-bit lossless FLAC via macOS `AudioToolbox`), or `aac` (MPEG-4 AAC in M4A container via macOS `AudioToolbox`). Unsupported formats such as `mp3` or `opus` return `400`.
+  - `speed` — finite float in `[0.25, 4.0]` (default `1.0`), applied via pitch-preserving stateful WSOLA time-scaling.
+  - `instructions` — optional style/emotion prompt on `CustomVoice` checkpoints and required persona/timbre description on `VoiceDesign` checkpoints.
+  - `language` — `"auto"` (default), native language name, or ISO-639-1 / regional tag (`en`, `zh`, `ja`, `ko`, `de`, `fr`, `es`, `it`, `pt`, `ru`, and regional forms); speakers configured with `talker_config.spk_is_dialect` switch dialects automatically when compatible.
+  - `stream` / `stream_format` — setting `stream: true` or `stream_format: "audio"` enables chunked HTTP audio streaming (`Transfer-Encoding: chunked`) for `pcm` and `wav`; requesting streaming with `flac` or `aac` returns `400`.
+  - `seed` — optional unsigned 64-bit integer seed for reproducible sampling.
+- **Response headers & streaming semantics:** `Content-Type` is `audio/wav`, `audio/pcm`, `audio/flac`, or `audio/aac`. Streaming `wav` writes a single 44-byte RIFF/WAVE header with `0xFFFFFFFF` RIFF and `data` chunk sizes followed by streamed PCM S16LE chunks. HTTP status and headers are deferred until the first audio chunk is ready, so validation, dormant-wake, or pre-first-chunk runtime failures return HTTP `400`, `503`, or `500` JSON error envelopes instead of a truncated audio stream.
+- **Flags:** `--max-tts-chars <N>` (default `4096`, range `64..32768`) caps input text length; `--max-tts-seconds <N>` (default `300`, range `1..1800`) caps synthesized audio duration.
+- **Lifecycle & guards:** `GET /v1/models` reports `"task": "audio_speech"`, `"tts": true`, and `"voices"` (sorted native speaker list on `CustomVoice` checkpoints); `GET /api/tags`, `GET /api/ps`, and `POST /api/show` expose Qwen3-TTS metadata and the `"audio_speech"` capability; `/metrics` exposes `cinder_serve_tts_requests_total`; `--idle-release` and `POST /v1/memory/release` unload into `dormant` state and transparently reload the TTS engine on the next request. Calling `/v1/audio/speech` on a non-TTS server, or calling chat/completions/embeddings/rerank/transcriptions routes on a TTS server, returns `400`.
+
+```sh
+# Synthesize WAV audio from CustomVoice
+curl -s http://127.0.0.1:18080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-tts","input":"Hello from Cinder.","voice":"alloy","response_format":"wav"}' \
+  -o speech.wav
+
+# Stream 24 kHz mono S16LE PCM chunks with style instructions
+curl -sN http://127.0.0.1:18080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-tts","input":"Streaming speech synthesis.","voice":"vivian","instructions":"Warm, measured cadence.","language":"en","response_format":"pcm","stream":true}' \
+  > speech.pcm
 ```
 
 ## Authentication & Browser-Origin Security
@@ -330,18 +363,20 @@ pdf_dpi = 150                 # 72..300
 video_fps = 1.0               # 0.1..30.0
 max_video_frames = 32         # 1..128
 max_video_bytes = 67108864    # 1 MiB..256 MiB
-role = "stt"                  # auto | chat | embed | rerank | stt (alias: audio)
+role = "stt"                  # auto | chat | embed | rerank | stt (alias: audio) | tts
 max_audio_bytes = 26214400    # 1 MiB..256 MiB (Whisper STT models)
 max_audio_seconds = 7200      # 1..28800 (Whisper STT models)
+max_tts_chars = 4096          # 64..32768 (Qwen3-TTS models)
+max_tts_seconds = 300         # 1..1800 (Qwen3-TTS models)
 ```
 
-The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and scales its proxy body limit dynamically from the largest configured `max_video_bytes` or `max_audio_bytes` across models (minimum 128 MiB) so base64 images, PDFs, videos, and multipart audio uploads pass through. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, `--pdf-dpi`, `--video-fps`, `--max-video-frames`, `--max-video-bytes`, `--max-audio-bytes`, or `--max-audio-seconds`.
+The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and scales its proxy body limit dynamically from the largest configured `max_video_bytes` or `max_audio_bytes` across models (minimum 128 MiB) so base64 images, PDFs, videos, and multipart audio uploads pass through. Under `auto_policy = "hip-first"`, `stt` and `tts` models (including auto-detected `ModelTask::SpeechToText` and `ModelTask::TextToSpeech` checkpoints) follow the same Metal-first auxiliary placement default as `embed` and `rerank` unless overridden by `mode` or per-model `auto_policy`. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, `--pdf-dpi`, `--video-fps`, `--max-video-frames`, `--max-video-bytes`, `--max-audio-bytes`, `--max-audio-seconds`, `--max-tts-chars`, or `--max-tts-seconds`.
 
 Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
 
 ### Router Endpoints & Lifecycle
 
-- **OpenAI / Anthropic / utility proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /rerank`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` (transparent `multipart/form-data` binary and SSE forwarding), `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/responses`, `POST /tokenize`, and `POST /detokenize` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models). For `/tokenize` and `/detokenize`, `model` may be omitted when exactly one model is currently loaded or configured.
+- **OpenAI / Anthropic / utility proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /rerank`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` (transparent `multipart/form-data` binary and SSE forwarding), `POST /v1/audio/speech` (routing by JSON `model` to a `role = "tts"` child with transparent fixed-`Content-Length` and chunked audio streaming), `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/responses`, `POST /tokenize`, and `POST /detokenize` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models). For `/tokenize` and `/detokenize`, `model` may be omitted when exactly one model is currently loaded or configured.
 - **Ollama proxy & aggregation:** `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`, and `POST /api/show` (accepting `model` or legacy `name`) forward to the target child with incremental NDJSON streaming and `<model>:<profile>` overlays. `GET /api/version`, `GET /api/tags` (all configured and cache-discovered models, profiles, and named `<id>:<adapter>` / `<alias>:<adapter>` LoRA tags without waking dormant children), and `GET /api/ps` (currently loaded children with VRAM usage, device mode, and context length) are served natively by the router.
 - **Model catalog & LoRA adapters:** `GET /v1/models` lists configured models, aliases, `<id>:<profile>` / `<alias>:<profile>` virtual entries, and `<id>:<adapter>` / `<alias>:<adapter>` named LoRA entries (from `[[models]]` `loras = ["name=path[:scale]", ...]`, whose FP16 bytes are accounted for in per-device VRAM reservations and forwarded as `--lora` to spawned children). Standalone `cinder-serve` also supports per-request adapter selection on `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/api/chat`, and `/api/generate` via `model: "<alias>:<adapter>"`, `"lora": "<name>"` (`null` for base-only), or `"adapters": [{"name": "<name>", "scale": 0.8}]` with automatic continuous sub-batching and PrefixCache/CoW KV isolation (per-request LoRA selection is rejected with HTTP `400` on `/v1/embeddings`, `/v1/rerank`, `/api/embed`, and `/api/embeddings`).
 

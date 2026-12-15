@@ -6,6 +6,7 @@
  */
 #include "server.h"
 #include "audio_decode.h"
+#include "audio_encode.h"
 #include "http_multipart.h"
 #include "json.h"
 #include "model_alias.h"
@@ -20,6 +21,8 @@
 #include "thinking_budget.h"
 #include "tool_call.h"
 #include "vision_preprocess.h"
+#include "qwen3_tts_model.h"
+#include "tts_backend.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
 
@@ -2253,6 +2256,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	zero_copy_.store(false, std::memory_order_release);
 	vision_capable_.store(false, std::memory_order_release);
 	audio_capable_.store(false, std::memory_order_release);
+	tts_capable_.store(false, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		engine_leases_     = 0u;
@@ -2344,8 +2348,34 @@ struct CinderServer::AudioJob {
 	std::string err;
 };
 
+struct CinderServer::TtsJob {
+	TtsRequest req;
+	TtsResult result;
+	bool streaming = false;
+	std::atomic<bool> cancel_flag{false};
+	std::mutex mu;
+	std::condition_variable cv;
+	std::deque<std::vector<float>> pcm_queue;
+	bool done = false;
+	int rc = 0;
+	std::string err;
+};
+
 void CinderServer::fail_pending_audio_jobs(std::deque<std::shared_ptr<AudioJob>> &jobs,
                                            const char *err_msg) const
+{
+	for (auto &j : jobs) {
+		std::lock_guard<std::mutex> jlk(j->mu);
+		j->rc = -ECANCELED;
+		j->err = err_msg ? err_msg : "request cancelled";
+		j->done = true;
+		j->cv.notify_all();
+	}
+	jobs.clear();
+}
+
+void CinderServer::fail_pending_tts_jobs(std::deque<std::shared_ptr<TtsJob>> &jobs,
+                                         const char *err_msg) const
 {
 	for (auto &j : jobs) {
 		std::lock_guard<std::mutex> jlk(j->mu);
@@ -2409,6 +2439,7 @@ void CinderServer::stop()
 	std::deque<std::shared_ptr<EmbedJob>>      drained_embeds;
 	std::deque<std::shared_ptr<RerankJob>> drained_reranks;
 	std::deque<std::shared_ptr<AudioJob>> drained_audio;
+	std::deque<std::shared_ptr<TtsJob>> drained_tts;
 	std::deque<std::shared_ptr<ExclusiveTask>> drained_exclusive;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
@@ -2416,6 +2447,7 @@ void CinderServer::stop()
 		drained_embeds.swap(embed_queue_);
 		drained_reranks.swap(rerank_queue_);
 		drained_audio.swap(audio_queue_);
+		drained_tts.swap(tts_queue_);
 		drained_exclusive.swap(exclusive_queue_);
 		if (exclusive_lease_task_)
 			drained_exclusive.push_back(std::move(exclusive_lease_task_));
@@ -2424,6 +2456,7 @@ void CinderServer::stop()
 	fail_pending_embed_jobs(drained_embeds, "server shutting down");
 	fail_pending_rerank_jobs(drained_reranks, "server shutting down");
 	fail_pending_audio_jobs(drained_audio, "server shutting down");
+	fail_pending_tts_jobs(drained_tts, "server shutting down");
 	fail_pending_exclusive_tasks(drained_exclusive, "server shutting down");
 	queue_cv_.notify_all();
 
@@ -2454,6 +2487,7 @@ void CinderServer::stop()
 
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
 	whisper_engine_.reset();
+	tts_engine_.reset();
 	engine_.shutdown();
 	{
 		/* The trie and thinking IDs belong to this model's tokenizer; a restart may load another model. */
@@ -2576,7 +2610,7 @@ int CinderServer::request_memory_release(std::string &msg)
 		 * Scope job holds no lease between its engine steps, yet releasing would cancel it: it counts as work. */
 		const bool working = !queue_.empty() || !embed_queue_.empty() ||
 		                     !rerank_queue_.empty() || !audio_queue_.empty() ||
-		                     !exclusive_queue_.empty() ||
+		                     !tts_queue_.empty() || !exclusive_queue_.empty() ||
 		                     exclusive_lease_task_ != nullptr || exclusive_lease_active_ ||
 		                     (engine_leases_ > 0u &&
 		                      active_requests_.load(std::memory_order_relaxed) > 0u) ||
@@ -2620,7 +2654,7 @@ int CinderServer::request_memory_release(std::string &msg)
 bool CinderServer::begin_engine_release_locked(bool engine_idle)
 {
 	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() &&
-	                   rerank_queue_.empty() && audio_queue_.empty() &&
+	                   rerank_queue_.empty() && audio_queue_.empty() && tts_queue_.empty() &&
 	                   exclusive_queue_.empty() && !exclusive_lease_task_ &&
 	                   !exclusive_lease_active_ && engine_leases_ == 0u &&
 	                   !(scope_server_ && scope_server_->has_active_job());
@@ -2773,6 +2807,131 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				zero_copy_.store(false, std::memory_order_release);
 				vision_capable_.store(false, std::memory_order_release);
 				audio_capable_.store(true, std::memory_order_release);
+				tts_capable_.store(false, std::memory_order_release);
+				return 0;
+			}
+			if (probe_store->parse_model_config(probe_cfg, &perr) == 0 &&
+			    probe_cfg.is_tts()) {
+				std::unique_ptr<ModelStore> tstore;
+				int trc = open_model_store(opts_.engine.model_path, tstore, err);
+				if (trc != 0 || !tstore)
+					return trc != 0 ? trc : -EIO;
+				ModelConfig tcfg{};
+				trc = tstore->parse_model_config(tcfg, err);
+				if (trc != 0)
+					return trc;
+				Tokenizer ttok;
+				trc = tstore->load_tokenizer(ttok, err);
+				if (trc != 0)
+					return trc;
+				ExecMode chosen = opts_.engine.mode;
+				std::string fit_reason;
+				if (opts_.engine.auto_mode) {
+					ModelFootprint fp{};
+					trc = inspect_model_footprint_store(
+						*tstore, tcfg, opts_.engine.kv_type_k,
+						opts_.engine.kv_type_v, fp);
+					if (trc != 0) {
+						set_err(err, "failed to inspect Qwen3-TTS model "
+						             "footprint");
+						return trc;
+					}
+					FitRequest freq{};
+					freq.policy = opts_.engine.auto_policy;
+					freq.hip_vram_budget_gb = opts_.engine.hip_vram_budget_gb;
+					freq.metal_vram_budget_gb =
+						opts_.engine.metal_vram_budget_gb;
+					bool hip_avail = false;
+					uint64_t hip_total = 0u;
+					uint64_t hip_free = 0u;
+					if (fit_request_needs_hip(freq)) {
+						hip_avail = probe_hip_device_vram(
+							opts_.engine.hip_lib_path, hip_total,
+							hip_free);
+					}
+					const HardwareProfile hw = detect_host_hardware_profile(
+						hip_avail, hip_total, hip_free, 0u);
+					const FitPlan plan = plan_model_fit(fp, hw, freq);
+					if (!plan.fits) {
+						std::string fit_err = plan.reason;
+						if (fit_err.empty()) {
+							fit_err = "Qwen3-TTS model does not fit ";
+							fit_err += "available device memory";
+						}
+						set_err(err, fit_err);
+						return -ENOMEM;
+					}
+					chosen = static_cast<ExecMode>(plan.chosen_mode);
+					fit_reason = plan.reason;
+				}
+				std::unique_ptr<TtsBackend> tb;
+				if (chosen == ExecMode::SingleCpu) {
+					tb = create_cpu_tts_backend();
+				} else if (chosen == ExecMode::SingleMetal) {
+					tb = create_metal_tts_backend();
+				} else if (chosen == ExecMode::SingleHip) {
+					tb = create_hip_tts_backend();
+				} else {
+					set_err(err, std::string("Qwen3-TTS text-to-speech models "
+					                         "support only "
+					                         "single-cpu, single-metal, and "
+					                         "single-hip (got ") +
+					                     exec_mode_name(chosen) + ")");
+					return -EINVAL;
+				}
+				if (!tb) {
+					set_err(err, "failed to create Qwen3-TTS backend");
+					return -ENOMEM;
+				}
+				auto teng = std::make_unique<Qwen3TtsEngine>();
+				trc = teng->init(*tstore, tcfg.tts, std::move(ttok), std::move(tb),
+				                 err);
+				if (trc != 0)
+					return trc;
+				tts_engine_ = std::move(teng);
+				resolved_mode_.store(chosen, std::memory_order_release);
+				auto ollama_show = std::make_shared<OllamaShowInfo>();
+				ollama_show->modelfile =
+					"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
+				ollama_show->details =
+					ollama_details(opts_.engine.model_path, "qwen3_tts");
+				ollama_show->model_info["general.architecture"] = "qwen3_tts";
+				ollama_show->model_info["qwen3_tts.context_length"] =
+					static_cast<int64_t>(tcfg.tts.max_position_embeddings);
+				ollama_show->model_info["qwen3_tts.embedding_length"] =
+					static_cast<int64_t>(tcfg.tts.hidden_size);
+				const uint32_t total_layers =
+					tcfg.tts.num_hidden_layers + tcfg.tts.cp_num_hidden_layers;
+				ollama_show->model_info["qwen3_tts.block_count"] =
+					static_cast<int64_t>(total_layers);
+				ollama_show->model_info["qwen3_tts.attention.head_count"] =
+					static_cast<int64_t>(tcfg.tts.num_attention_heads);
+				ollama_show->capabilities.push_back("audio_speech");
+				{
+					std::lock_guard<std::mutex> lk(phase_mu_);
+					resolved_fit_reason_ = std::move(fit_reason);
+					resolved_chat_template_source_.clear();
+					resolved_tool_call_parser_.clear();
+					cached_ollama_show_ = std::move(ollama_show);
+				}
+				{
+					ModelMetadata meta;
+					meta.valid = true;
+					meta.context_length = tcfg.tts.max_position_embeddings;
+					meta.max_model_len = tcfg.tts.max_position_embeddings;
+					meta.architecture = "qwen3_tts";
+					meta.task = model_task_name(ModelTask::TextToSpeech);
+					meta.reasoning = false;
+					for (const auto &kv : tcfg.tts.spk_id)
+						meta.voices.push_back(kv.first);
+					std::sort(meta.voices.begin(), meta.voices.end());
+					std::lock_guard<std::mutex> mlk(meta_mu_);
+					model_meta_ = std::move(meta);
+				}
+				zero_copy_.store(false, std::memory_order_release);
+				vision_capable_.store(false, std::memory_order_release);
+				audio_capable_.store(false, std::memory_order_release);
+				tts_capable_.store(true, std::memory_order_release);
 				return 0;
 			}
 		}
@@ -2869,6 +3028,7 @@ void CinderServer::unload_engine_to_dormant()
 	if (scope_server_)
 		scope_server_->unbind_and_flush();
 	whisper_engine_.reset();
+	tts_engine_.reset();
 	engine_.shutdown();
 	zero_copy_.store(false, std::memory_order_release);
 	{
@@ -2967,14 +3127,19 @@ void CinderServer::worker_loop()
 		};
 	};
 
-	uint32_t max_slots = audio_capable_.load(std::memory_order_acquire)
-	                             ? 1u
-	                             : std::max<uint32_t>(1u, engine_.max_batch_slots());
+	const auto is_dedicated_audio = [&]() -> bool {
+		return audio_capable_.load(std::memory_order_acquire) ||
+		       tts_capable_.load(std::memory_order_acquire);
+	};
+	uint32_t max_slots =
+		is_dedicated_audio() ? 1u : std::max<uint32_t>(1u, engine_.max_batch_slots());
 	bool more_work = false;
 	bool generation_turn = false; /* an embedding just ran: admit waiting generation before the next one */
 	uint32_t aux_rr = 0u; /* round-robin across embed_queue_, rerank_queue_, exclusive_queue_ */
 	for (;;) {
 		const bool is_audio = audio_capable_.load(std::memory_order_acquire);
+		const bool is_tts = tts_capable_.load(std::memory_order_acquire);
+		const bool is_dedicated = is_audio || is_tts;
 		std::deque<std::shared_ptr<PendingJob>> newly_queued;
 		std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
 		std::deque<std::shared_ptr<EmbedJob>> cancelled_embeds;
@@ -2983,21 +3148,23 @@ void CinderServer::worker_loop()
 		std::shared_ptr<RerankJob> rerank_job;
 		std::deque<std::shared_ptr<AudioJob>> cancelled_audio;
 		std::shared_ptr<AudioJob> audio_job;
+		std::deque<std::shared_ptr<TtsJob>> cancelled_tts;
+		std::shared_ptr<TtsJob> tts_job;
 		std::deque<std::shared_ptr<ExclusiveTask>> cancelled_exclusive;
 		std::shared_ptr<ExclusiveTask>             exclusive_task;
 		bool has_external_waiters = false;
 		bool release_engine = false;
 		const BatchRuntimeStatus bstat =
-			is_audio ? BatchRuntimeStatus{} : engine_.batch_status();
+			is_dedicated ? BatchRuntimeStatus{} : engine_.batch_status();
 		const uint32_t cur_active = bstat.active_slots;
 		const bool engine_idle = !more_work && cur_active == 0u && bstat.pending_slots == 0u;
 		uint32_t free_slots = 0u;
-		if (!is_audio && bstat.pending_slots == 0u && max_slots > cur_active)
+		if (!is_dedicated && bstat.pending_slots == 0u && max_slots > cur_active)
 			free_slots = max_slots - cur_active;
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
 			if (!more_work && queue_.empty() && embed_queue_.empty() &&
-			    rerank_queue_.empty() && audio_queue_.empty() &&
+			    rerank_queue_.empty() && audio_queue_.empty() && tts_queue_.empty() &&
 			    exclusive_queue_.empty() && !exclusive_lease_task_ &&
 			    !release_requested_ &&
 			    !stop_requested_.load(std::memory_order_acquire)) {
@@ -3005,7 +3172,7 @@ void CinderServer::worker_loop()
 					return stop_requested_.load(std::memory_order_acquire) ||
 					       !queue_.empty() || !embed_queue_.empty() ||
 					       !rerank_queue_.empty() || !audio_queue_.empty() ||
-					       !exclusive_queue_.empty() ||
+					       !tts_queue_.empty() || !exclusive_queue_.empty() ||
 					       exclusive_lease_task_ != nullptr ||
 					       release_requested_;
 				};
@@ -3021,12 +3188,13 @@ void CinderServer::worker_loop()
 				}
 			}
 			if (stop_requested_.load(std::memory_order_acquire)) {
-				if (!is_audio)
+				if (!is_dedicated)
 					engine_.cancel_all_batch_requests();
 				cancelled_queued.swap(queue_);
 				cancelled_embeds.swap(embed_queue_);
 				cancelled_reranks.swap(rerank_queue_);
 				cancelled_audio.swap(audio_queue_);
+				cancelled_tts.swap(tts_queue_);
 				cancelled_exclusive.swap(exclusive_queue_);
 				if (exclusive_lease_task_)
 					cancelled_exclusive.push_back(std::move(exclusive_lease_task_));
@@ -3074,6 +3242,18 @@ void CinderServer::worker_loop()
 				if (is_audio && engine_idle && !audio_queue_.empty()) {
 					audio_job = std::move(audio_queue_.front());
 					audio_queue_.pop_front();
+				}
+				for (auto tit = tts_queue_.begin(); tit != tts_queue_.end();) {
+					if ((*tit)->cancel_flag.load(std::memory_order_relaxed)) {
+						cancelled_tts.push_back(*tit);
+						tit = tts_queue_.erase(tit);
+					} else {
+						++tit;
+					}
+				}
+				if (is_tts && engine_idle && !tts_queue_.empty()) {
+					tts_job = std::move(tts_queue_.front());
+					tts_queue_.pop_front();
 				}
 				for (auto xit = exclusive_queue_.begin(); xit != exclusive_queue_.end();) {
 					if ((*xit)->cancel_flag &&
@@ -3140,7 +3320,7 @@ void CinderServer::worker_loop()
 				has_external_waiters = !queue_.empty();
 				release_engine = begin_engine_release_locked(
 					engine_idle && newly_queued.empty() && !embed_job &&
-					!rerank_job && !audio_job && !exclusive_task);
+					!rerank_job && !audio_job && !tts_job && !exclusive_task);
 			}
 		}
 
@@ -3160,12 +3340,18 @@ void CinderServer::worker_loop()
 		if (stop_requested_.load(std::memory_order_acquire))
 			audio_cancel_msg = "server shutting down";
 		fail_pending_audio_jobs(cancelled_audio, audio_cancel_msg);
+		fail_pending_tts_jobs(cancelled_tts, audio_cancel_msg);
 		fail_pending_exclusive_tasks(cancelled_exclusive,
 					     stop_requested_.load(std::memory_order_acquire)
 						     ? "server shutting down"
 						     : "task cancelled while queued");
 		if (audio_job) {
 			run_audio_job(audio_job);
+			touch_activity();
+			continue;
+		}
+		if (tts_job) {
+			run_tts_job(tts_job);
 			touch_activity();
 			continue;
 		}
@@ -3194,7 +3380,7 @@ void CinderServer::worker_loop()
 			unload_engine_to_dormant();
 			if (!wake_engine())
 				break;
-			max_slots = audio_capable_.load(std::memory_order_acquire)
+			max_slots = is_dedicated_audio()
 			                    ? 1u
 			                    : std::max<uint32_t>(1u, engine_.max_batch_slots());
 			continue;
@@ -3445,6 +3631,12 @@ std::string CinderServer::format_models_json() const
 				m["architecture"] = model_meta_.architecture;
 				m["reasoning"] = model_meta_.reasoning;
 				m["task"] = model_meta_.task;
+				if (!model_meta_.voices.empty()) {
+					JsonValue varr = JsonValue::make_array();
+					for (const std::string &v : model_meta_.voices)
+						varr.push_back(v);
+					m["voices"] = std::move(varr);
+				}
 			}
 		}
 		data.push_back(std::move(m));
@@ -3465,18 +3657,20 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		queued = queue_.size() + embed_queue_.size() + rerank_queue_.size() +
-		         audio_queue_.size() + exclusive_queue_.size() +
+		         audio_queue_.size() + tts_queue_.size() + exclusive_queue_.size() +
 		         (exclusive_lease_task_ ? 1u : 0u);
 	}
 
 	const bool is_audio = audio_capable_.load(std::memory_order_acquire);
+	const bool is_tts = tts_capable_.load(std::memory_order_acquire);
+	const bool is_dedicated = is_audio || is_tts;
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
-	bs.max_slots = is_audio ? 1u : opts_.engine.max_batch_size;
+	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	kvs.pool.kv_type_k = opts_.engine.kv_type_k;
 	kvs.pool.kv_type_v = opts_.engine.kv_type_v;
-	if (engine_resident && !is_audio) {
+	if (engine_resident && !is_dedicated) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
@@ -3550,7 +3744,8 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	}
 	cobj["zero_copy"]    = engine_resident && zero_copy_.load(std::memory_order_acquire);
 	cobj["audio"] = is_audio;
-	add_vision_fields(cobj, (engine_resident && !is_audio) ? &engine_ : nullptr);
+	cobj["tts"] = is_tts;
+	add_vision_fields(cobj, (engine_resident && !is_dedicated) ? &engine_ : nullptr);
 	cobj["status"]       = std::move(st);
 	cobj["prefix_cache"] = std::move(pc);
 	cobj["batch"]        = std::move(bo);
@@ -3576,15 +3771,17 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		queued = queue_.size() + embed_queue_.size() + rerank_queue_.size() +
-		         audio_queue_.size() + exclusive_queue_.size() +
+		         audio_queue_.size() + tts_queue_.size() + exclusive_queue_.size() +
 		         (exclusive_lease_task_ ? 1u : 0u);
 	}
 	const bool is_audio = audio_capable_.load(std::memory_order_acquire);
+	const bool is_tts = tts_capable_.load(std::memory_order_acquire);
+	const bool is_dedicated = is_audio || is_tts;
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
-	bs.max_slots = is_audio ? 1u : opts_.engine.max_batch_size;
-	if (engine_resident && !is_audio) {
+	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
+	if (engine_resident && !is_dedicated) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
@@ -3663,7 +3860,10 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << rerank_requests_total_.load(std::memory_order_relaxed) << "\n"
 	   << "# TYPE cinder_serve_audio_requests_total counter\n"
 	   << "cinder_serve_audio_requests_total "
-	   << audio_requests_total_.load(std::memory_order_relaxed) << "\n";
+	   << audio_requests_total_.load(std::memory_order_relaxed) << "\n"
+	   << "# TYPE cinder_serve_tts_requests_total counter\n"
+	   << "cinder_serve_tts_requests_total "
+	   << tts_requests_total_.load(std::memory_order_relaxed) << "\n";
 	return ss.str();
 }
 
@@ -3872,12 +4072,16 @@ void CinderServer::handle_connection(int fd)
 			EngineLease lease;
 			const bool resident = acquire_engine_lease(lease, /*wake=*/false);
 			const bool is_audio = audio_capable_.load(std::memory_order_acquire);
+			const bool is_tts = tts_capable_.load(std::memory_order_acquire);
+			const bool is_dedicated = is_audio || is_tts;
 			auto &arr = root["data"].as_array();
 			for (JsonValue &m : arr) {
 				m["audio"] = is_audio;
-				add_vision_fields(m, (resident && !is_audio) ? &engine_ : nullptr);
+				m["tts"] = is_tts;
+				add_vision_fields(m,
+				                  (resident && !is_dedicated) ? &engine_ : nullptr);
 			}
-			if (!is_audio && !arr.empty() && model_listed()) {
+			if (!is_dedicated && !arr.empty() && model_listed()) {
 				std::vector<LoadedLoraInfo> loras;
 				if (resident) {
 					loras = engine_.list_loras();
@@ -3985,6 +4189,12 @@ void CinderServer::handle_connection(int fd)
 		                           req.path == "/v1/audio/translations");
 		return;
 	}
+	if (req.path == "/v1/audio/speech") {
+		if (!require_method("POST"))
+			return;
+		handle_audio_speech(fd, req.body, req.headers);
+		return;
+	}
 	if (req.path == "/v1/messages") {
 		if (req.method != "POST") {
 			send_anthropic_error(fd, 405, "method not allowed");
@@ -4081,6 +4291,11 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 		reject(400,
 		       "loaded model is a speech-to-text model (use /v1/audio/transcriptions or "
 		       "/v1/audio/translations)",
+		       "invalid_request_error");
+		return false;
+	}
+	if (tts_capable_.load(std::memory_order_acquire)) {
+		reject(400, "loaded model is a text-to-speech model (use /v1/audio/speech)",
 		       "invalid_request_error");
 		return false;
 	}
@@ -4651,6 +4866,122 @@ void CinderServer::run_audio_job(const std::shared_ptr<AudioJob> &job)
 	request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
 	if (rc == 0)
 		output_tokens_total_.fetch_add(job->result.decode_tokens,
+		                               std::memory_order_relaxed);
+	active_requests_.store(0u, std::memory_order_relaxed);
+	{
+		std::lock_guard<std::mutex> lk(job->mu);
+		job->rc = rc;
+		job->err = std::move(err);
+		job->done = true;
+	}
+	job->cv.notify_all();
+}
+
+int CinderServer::enqueue_tts_and_wait(
+	int fd, const std::shared_ptr<TtsJob> &job,
+	const std::function<bool(const std::vector<float> &)> &on_pcm_chunk,
+	std::string &reject_msg)
+{
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (stop_requested_.load(std::memory_order_acquire) ||
+		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
+			reject_msg = "server shutting down";
+			return 503;
+		}
+		if (exclusive_lease_active_) {
+			reject_msg = exclusive_pause_reason_.empty()
+			                     ? "server is paused for an exclusive scope job"
+			                     : exclusive_pause_reason_;
+			return 503;
+		}
+		if (tts_queue_.size() >= opts_.max_queue) {
+			reject_msg = "inference queue full";
+			return 503;
+		}
+		tts_queue_.push_back(job);
+	}
+	queue_cv_.notify_one();
+
+	for (;;) {
+		std::deque<std::vector<float>> chunks;
+		bool is_done = false;
+		{
+			std::unique_lock<std::mutex> jlk(job->mu);
+			if (!job->done && job->pcm_queue.empty()) {
+				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() {
+					return job->done || !job->pcm_queue.empty();
+				});
+			}
+			chunks.swap(job->pcm_queue);
+			is_done = job->done;
+		}
+		if (on_pcm_chunk && !job->cancel_flag.load(std::memory_order_relaxed)) {
+			for (const std::vector<float> &c : chunks) {
+				if (!on_pcm_chunk(c)) {
+					job->cancel_flag.store(true, std::memory_order_relaxed);
+					queue_cv_.notify_one();
+					break;
+				}
+			}
+		}
+		if (is_done)
+			break;
+		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			queue_cv_.notify_one();
+		}
+	}
+	return 0;
+}
+
+void CinderServer::run_tts_job(const std::shared_ptr<TtsJob> &job)
+{
+	requests_total_.fetch_add(1u, std::memory_order_relaxed);
+	tts_requests_total_.fetch_add(1u, std::memory_order_relaxed);
+	active_requests_.store(1u, std::memory_order_relaxed);
+	const auto t0 = std::chrono::steady_clock::now();
+
+	int rc = 0;
+	std::string err;
+	if (stop_requested_.load(std::memory_order_acquire)) {
+		rc = -ECANCELED;
+		err = "server shutting down";
+	} else if (job->cancel_flag.load(std::memory_order_relaxed)) {
+		rc = -ECANCELED;
+		err = "request cancelled";
+	} else if (!tts_engine_ || !tts_engine_->is_ready()) {
+		rc = -ENODEV;
+		err = "Qwen3-TTS engine not ready";
+	} else {
+		TtsRequest treq = job->req;
+		treq.should_cancel = [this, job]() -> bool {
+			return stop_requested_.load(std::memory_order_acquire) ||
+			       job->cancel_flag.load(std::memory_order_relaxed);
+		};
+		if (job->streaming) {
+			treq.on_pcm_chunk = [this, job](const float *pcm, size_t n) -> bool {
+				if (stop_requested_.load(std::memory_order_acquire) ||
+				    job->cancel_flag.load(std::memory_order_relaxed))
+					return false;
+				if (pcm && n > 0u) {
+					std::vector<float> copy(pcm, pcm + n);
+					std::lock_guard<std::mutex> jlk(job->mu);
+					job->pcm_queue.push_back(std::move(copy));
+				}
+				job->cv.notify_all();
+				return true;
+			};
+		}
+		rc = tts_engine_->synthesize(treq, job->result, &err);
+	}
+
+	const auto t1 = std::chrono::steady_clock::now();
+	const uint64_t dur_us = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+	request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
+	if (rc == 0)
+		output_tokens_total_.fetch_add(job->result.n_codec_frames,
 		                               std::memory_order_relaxed);
 	active_requests_.store(0u, std::memory_order_relaxed);
 	{
@@ -5499,6 +5830,285 @@ void CinderServer::handle_audio_transcription(
 		send_http_response(fd, 200, "text/plain; charset=utf-8",
 		                   whisper_format_text(job->result));
 	}
+}
+
+void CinderServer::handle_audio_speech(int fd, const std::string &body,
+                                       const std::unordered_map<std::string, std::string> &headers)
+{
+	(void)headers;
+	EngineLease lease;
+	if (!acquire_engine_lease(lease, /*wake=*/true)) {
+		std::string why = "server not ready";
+		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
+			std::lock_guard<std::mutex> lk(phase_mu_);
+			if (!init_error_.empty())
+				why += ": " + init_error_;
+		}
+		send_json_error(fd, 503, why, "service_unavailable");
+		return;
+	}
+	if (!tts_capable_.load(std::memory_order_acquire)) {
+		send_json_error(
+			fd, 400,
+			"loaded model is not a text-to-speech model (load a Qwen3-TTS checkpoint "
+			"to use /v1/audio/speech)");
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (exclusive_lease_active_) {
+			send_json_error(fd, 503,
+			                exclusive_pause_reason_.empty()
+			                        ? "server is paused for an exclusive scope job"
+			                        : exclusive_pause_reason_,
+			                "service_unavailable");
+			return;
+		}
+	}
+
+	JsonValue j;
+	std::string perr;
+	if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
+		send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+		return;
+	}
+
+	const JsonValue *input_v = j.find("input");
+	if (!input_v || !input_v->is_string() || input_v->as_string().empty()) {
+		send_json_error(fd, 400, "'input' must be a non-empty string");
+		return;
+	}
+	const std::string &input_text = input_v->as_string();
+	if (input_text.size() > opts_.engine.max_tts_chars) {
+		send_json_error(fd, 400,
+		                "'input' length (" + std::to_string(input_text.size()) +
+		                        ") exceeds max_tts_chars (" +
+		                        std::to_string(opts_.engine.max_tts_chars) + ")");
+		return;
+	}
+
+	std::string voice = "alloy";
+	if (const JsonValue *vv = j.find("voice"); vv && !vv->is_null()) {
+		if (!vv->is_string()) {
+			send_json_error(fd, 400, "'voice' must be a string");
+			return;
+		}
+		voice = vv->as_string();
+	}
+
+	std::string instructions;
+	if (const JsonValue *iv = j.find("instructions"); iv && !iv->is_null()) {
+		if (!iv->is_string()) {
+			send_json_error(fd, 400, "'instructions' must be a string");
+			return;
+		}
+		instructions = iv->as_string();
+	}
+
+	std::string language = "auto";
+	if (const JsonValue *lv = j.find("language"); lv && !lv->is_null()) {
+		if (!lv->is_string()) {
+			send_json_error(fd, 400, "'language' must be a string");
+			return;
+		}
+		language = lv->as_string();
+	}
+
+	std::string fmt_str = "wav";
+	if (const JsonValue *fv = j.find("response_format"); fv && !fv->is_null()) {
+		if (!fv->is_string()) {
+			send_json_error(fd, 400, "'response_format' must be a string");
+			return;
+		}
+		fmt_str = fv->as_string();
+	}
+	TtsAudioFormat fmt = TtsAudioFormat::Wav;
+	if (!parse_tts_audio_format(fmt_str, fmt)) {
+		send_json_error(fd, 400,
+		                "unsupported response_format '" + fmt_str +
+		                        "' (supported: wav, pcm, flac, aac)");
+		return;
+	}
+
+	float speed = 1.0f;
+	if (const JsonValue *sv = j.find("speed"); sv && !sv->is_null()) {
+		if (!sv->is_number()) {
+			send_json_error(fd, 400, "'speed' must be a number in [0.25, 4.0]");
+			return;
+		}
+		const double sd = sv->as_double();
+		if (!std::isfinite(sd) || sd < 0.25 || sd > 4.0) {
+			send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]");
+			return;
+		}
+		speed = static_cast<float>(sd);
+	}
+
+	bool stream = false;
+	if (const JsonValue *stv = j.find("stream"); stv && !stv->is_null()) {
+		if (!stv->is_bool()) {
+			send_json_error(fd, 400, "'stream' must be a boolean");
+			return;
+		}
+		stream = stv->as_bool();
+	}
+	if (const JsonValue *sfv = j.find("stream_format"); sfv && !sfv->is_null()) {
+		if (!sfv->is_string()) {
+			send_json_error(fd, 400, "'stream_format' must be 'audio'");
+			return;
+		}
+		const std::string &sf = sfv->as_string();
+		if (sf == "audio") {
+			stream = true;
+		} else {
+			send_json_error(fd, 400,
+			                "unsupported stream_format '" + sf +
+			                        "' (supported: 'audio')");
+			return;
+		}
+	}
+	if (stream && fmt != TtsAudioFormat::Pcm && fmt != TtsAudioFormat::Wav) {
+		send_json_error(fd, 400,
+		                "streaming audio is only supported for response_format 'pcm' or "
+		                "'wav' (got '" +
+		                        fmt_str + "')");
+		return;
+	}
+
+	uint64_t seed = 0u;
+	bool has_seed = false;
+	if (const JsonValue *sdv = j.find("seed"); sdv && !sdv->is_null()) {
+		if (!sdv->is_int() || sdv->as_int() < 0) {
+			send_json_error(fd, 400, "'seed' must be a non-negative integer");
+			return;
+		}
+		seed = static_cast<uint64_t>(sdv->as_int());
+		has_seed = true;
+	}
+
+	auto job = std::make_shared<TtsJob>();
+	job->streaming = stream;
+	job->req.input = input_text;
+	job->req.voice = std::move(voice);
+	job->req.instructions = std::move(instructions);
+	job->req.language = std::move(language);
+	job->req.speed = speed;
+	job->req.max_audio_seconds = opts_.engine.max_tts_seconds;
+	job->req.seed = seed;
+	job->req.has_seed = has_seed;
+
+	const uint32_t out_sample_rate =
+		(tts_engine_ && tts_engine_->config().output_sample_rate > 0u)
+			? tts_engine_->config().output_sample_rate
+			: 24000u;
+
+	bool stream_started = false;
+	bool stream_ok = true;
+	std::vector<uint8_t> pcm_wire;
+	std::function<bool(const std::vector<float> &)> on_chunk;
+	if (stream) {
+		on_chunk = [&](const std::vector<float> &pcm) -> bool {
+			if (!stream_ok)
+				return false;
+			if (pcm.empty())
+				return true;
+			if (!stream_started) {
+				stream_started = true;
+				if (!start_sse_response(fd, tts_audio_mime_type(fmt))) {
+					stream_ok = false;
+					return false;
+				}
+				if (fmt == TtsAudioFormat::Wav) {
+					std::vector<uint8_t> wav_hdr;
+					audio_write_wav_header(out_sample_rate, 1u, 0u,
+					                       /*streaming=*/true, wav_hdr);
+					if (!send_chunk(fd, std::string_view(
+								    reinterpret_cast<const char *>(
+									    wav_hdr.data()),
+								    wav_hdr.size()))) {
+						stream_ok = false;
+						return false;
+					}
+				}
+			}
+			pcm_wire.clear();
+			audio_pcm_f32_to_s16le(pcm.data(), pcm.size(), pcm_wire);
+			if (!send_chunk(fd, std::string_view(
+						    reinterpret_cast<const char *>(pcm_wire.data()),
+						    pcm_wire.size()))) {
+				stream_ok = false;
+				return false;
+			}
+			return true;
+		};
+	}
+
+	std::string reject_msg;
+	if (int rej = enqueue_tts_and_wait(fd, job, on_chunk, reject_msg); rej != 0) {
+		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                "service_unavailable");
+		return;
+	}
+
+	if (job->rc != 0) {
+		if (job->cancel_flag.load(std::memory_order_relaxed) || (stream && !stream_ok))
+			return;
+		if (stream && stream_started)
+			return;
+		int status = 500;
+		const char *etype = "server_error";
+		std::string msg = job->err;
+		if (job->rc == -EINVAL) {
+			status = 400;
+			etype = "invalid_request_error";
+			if (msg.empty())
+				msg = "invalid speech synthesis request";
+		} else if (job->rc == -ENOTSUP) {
+			status = 400;
+			etype = "invalid_request_error";
+			if (msg.empty())
+				msg = "unsupported speech synthesis mode";
+		} else if (job->rc == -ECANCELED || job->rc == -ENODEV) {
+			status = 503;
+			etype = "service_unavailable";
+			if (msg.empty())
+				msg = "server not ready";
+		} else if (msg.empty()) {
+			msg = "speech synthesis failed";
+		}
+		send_json_error(fd, status, msg, etype);
+		return;
+	}
+
+	if (stream) {
+		if (!stream_started) {
+			if (!start_sse_response(fd, tts_audio_mime_type(fmt)))
+				return;
+			if (fmt == TtsAudioFormat::Wav) {
+				std::vector<uint8_t> wav_hdr;
+				audio_write_wav_header(out_sample_rate, 1u, 0u, /*streaming=*/true,
+				                       wav_hdr);
+				if (!send_chunk(fd, std::string_view(reinterpret_cast<const char *>(
+									     wav_hdr.data()),
+				                                     wav_hdr.size())))
+					return;
+			}
+		}
+		if (stream_ok)
+			(void)send_chunk_eof(fd);
+		return;
+	}
+
+	std::vector<uint8_t> encoded;
+	std::string eerr;
+	if (audio_encode_bytes(job->result.pcm_24k.data(), job->result.pcm_24k.size(),
+	                       job->result.sample_rate, fmt, encoded, &eerr) != 0) {
+		send_json_error(fd, 500, eerr.empty() ? "failed to encode TTS audio" : eerr,
+		                "server_error");
+		return;
+	}
+	std::string resp_body(reinterpret_cast<const char *>(encoded.data()), encoded.size());
+	send_http_response(fd, 200, tts_audio_mime_type(fmt), resp_body);
 }
 
 void CinderServer::handle_chat_completions(int fd,
@@ -6786,9 +7396,11 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 		mtime_s = static_cast<int64_t>(st.st_mtime);
 	m.modified_at = format_ollama_timestamp(mtime_s * 1000000000);
 	const bool is_audio = audio_capable_.load(std::memory_order_acquire);
+	const bool is_tts = tts_capable_.load(std::memory_order_acquire);
+	const bool is_dedicated = is_audio || is_tts;
 	std::string family;
 	int64_t audio_ctx_len = 0;
-	if (is_audio) {
+	if (is_dedicated) {
 		std::lock_guard<std::mutex> mlk(meta_mu_);
 		if (model_meta_.valid) {
 			family = model_meta_.architecture;
@@ -6807,11 +7419,12 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 			m.size_vram = 0;
 		else
 			m.size_vram = m.size;
-		m.context_length = is_audio ? audio_ctx_len
-		                            : static_cast<int64_t>(engine_.options().context_len);
+		m.context_length = is_dedicated
+		                           ? audio_ctx_len
+		                           : static_cast<int64_t>(engine_.options().context_len);
 	}
 	std::vector<LoadedLoraInfo> loras;
-	if (!resident_only) {
+	if (!is_dedicated && !resident_only) {
 		if (resident) {
 			loras = engine_.list_loras();
 		} else {

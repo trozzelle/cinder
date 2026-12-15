@@ -198,7 +198,11 @@ inline const char *vision_usage_text()
 	       "  --max-audio-bytes <N>       Max raw audio upload size, 1 MiB..256 MiB "
 	       "(default: 26214400)\n"
 	       "  --max-audio-seconds <N>     Max decoded audio duration in seconds, 1..28800 "
-	       "(default: 7200)\n";
+	       "(default: 7200)\n"
+	       "\nAudio (text-to-speech):\n"
+	       "  --max-tts-chars <N>         Max TTS input characters, 64..32768 (default: 4096)\n"
+	       "  --max-tts-seconds <N>       Max TTS audio duration in seconds, 1..1800 "
+	       "(default: 300)\n";
 }
 
 inline void apply_engine_env_defaults(EngineOptions &opts)
@@ -889,6 +893,30 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		opts.max_audio_seconds = sec;
+		return 1;
+	}
+	if (arg == "--max-tts-chars") {
+		const char *v = require_arg("--max-tts-chars");
+		uint32_t chars = 0u;
+		if (!v || !parse_u32(v, chars) || chars < kMinMaxTtsChars ||
+		    chars > kMaxMaxTtsChars) {
+			std::fprintf(stderr, "Error: invalid --max-tts-chars (must be in %u..%u)\n",
+			             kMinMaxTtsChars, kMaxMaxTtsChars);
+			return -1;
+		}
+		opts.max_tts_chars = chars;
+		return 1;
+	}
+	if (arg == "--max-tts-seconds") {
+		const char *v = require_arg("--max-tts-seconds");
+		uint32_t sec = 0u;
+		if (!v || !parse_u32(v, sec) || sec < kMinMaxTtsSec || sec > kMaxMaxTtsSec) {
+			std::fprintf(stderr,
+			             "Error: invalid --max-tts-seconds (must be in %u..%u)\n",
+			             kMinMaxTtsSec, kMaxMaxTtsSec);
+			return -1;
+		}
+		opts.max_tts_seconds = sec;
 		return 1;
 	}
 	if (arg == "--pd-min-prompt-tokens") {
