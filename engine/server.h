@@ -511,6 +511,11 @@ private:
 	                                bool translate);
 	void handle_audio_speech(int fd, const std::string &body,
 	                         const std::unordered_map<std::string, std::string> &headers);
+	void handle_audio_voices_list(int fd);
+	void
+	handle_audio_voices_create(int fd, const std::string &body,
+	                           const std::unordered_map<std::string, std::string> &headers);
+	void handle_audio_voices_delete(int fd, const std::string &voice_name);
 	void handle_anthropic_messages(int fd, const std::string &body,
 				       const std::unordered_map<std::string, std::string> &headers);
 	void handle_anthropic_count_tokens(int fd, const std::string &body);

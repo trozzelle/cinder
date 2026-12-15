@@ -62,6 +62,9 @@ void print_speak_usage()
 		"  --voice <name>            Speaker name or OpenAI voice alias (default: alloy)\n"
 		"  --instructions <text>     Style / prosody instructions (VoiceDesign / "
 		"CustomVoice)\n"
+		"  --ref-audio <path>        Reference audio file for Base voice cloning\n"
+		"  --ref-text <text>         Transcript of --ref-audio for Base ICL cloning\n"
+		"  --x-vector-only           Use speaker embedding only (skip ICL codec prompt)\n"
 		"  --language <lang>         Language code or name (default: auto)\n"
 		"  --format <fmt>            wav | pcm | flac | aac (default: wav)\n"
 		"  --speed <float>           Speech speed multiplier in [0.25, 4.0] (default: "
@@ -479,7 +482,46 @@ int run_remote_speak(const SpeakCliOptions &opts)
 		return 1;
 	}
 
-	const std::string body = json_stringify(build_speech_request_json(opts, text));
+	std::string content_type = "application/json";
+	std::string body;
+	if (!opts.ref_audio_path.empty()) {
+		const int rfd =
+			::open(opts.ref_audio_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		if (rfd < 0) {
+			std::fprintf(stderr, "cinder speak: failed to open --ref-audio '%s': %s\n",
+			             opts.ref_audio_path.c_str(), std::strerror(errno));
+			return 1;
+		}
+		struct stat rst;
+		std::memset(&rst, 0, sizeof(rst));
+		if (::fstat(rfd, &rst) != 0 || !S_ISREG(rst.st_mode)) {
+			::close(rfd);
+			std::fprintf(stderr,
+			             "cinder speak: --ref-audio '%s' must be a regular file\n",
+			             opts.ref_audio_path.c_str());
+			return 2;
+		}
+		std::string ref_bytes;
+		const int rrc = read_fd_bounded(rfd, kDefaultMaxRefAudioBytes, "--ref-audio",
+		                                ref_bytes, err);
+		::close(rfd);
+		if (rrc != 0) {
+			std::fprintf(stderr, "cinder speak: %s\n", err.c_str());
+			return 1;
+		}
+		std::string fname = opts.ref_audio_path;
+		if (const size_t sl = fname.find_last_of('/'); sl != std::string::npos)
+			fname = fname.substr(sl + 1u);
+		if (fname.empty())
+			fname = "ref.wav";
+		if (build_speech_multipart_request(opts, text, fname, ref_bytes, content_type, body,
+		                                   &err) != 0) {
+			std::fprintf(stderr, "cinder speak: %s\n", err.c_str());
+			return 1;
+		}
+	} else {
+		body = json_stringify(build_speech_request_json(opts, text));
+	}
 
 	struct addrinfo hints;
 	std::memset(&hints, 0, sizeof(hints));
@@ -520,7 +562,7 @@ int run_remote_speak(const SpeakCliOptions &opts)
 	std::ostringstream req;
 	req << "POST " << endpoint << " HTTP/1.1\r\n"
 	    << "Host: " << u.host_header << "\r\n"
-	    << "Content-Type: application/json\r\n"
+	    << "Content-Type: " << content_type << "\r\n"
 	    << "Content-Length: " << body.size() << "\r\n";
 	if (!api_key.empty())
 		req << "Authorization: Bearer " << api_key << "\r\n";
@@ -941,10 +983,21 @@ int parse_speak_cli_args(const std::vector<std::string> &args, SpeakCliOptions &
 			if (!need_val("--voice", v))
 				return -EINVAL;
 			out.voice = v;
+			out.voice_explicit = true;
 		} else if (a == "--instructions" || split_eq("--instructions", v)) {
 			if (!need_val("--instructions", v))
 				return -EINVAL;
 			out.instructions = v;
+		} else if (a == "--ref-audio" || split_eq("--ref-audio", v)) {
+			if (!need_val("--ref-audio", v))
+				return -EINVAL;
+			out.ref_audio_path = v;
+		} else if (a == "--ref-text" || split_eq("--ref-text", v)) {
+			if (!need_val("--ref-text", v))
+				return -EINVAL;
+			out.ref_text = v;
+		} else if (a == "--x-vector-only") {
+			out.x_vector_only = true;
 		} else if (a == "--language" || split_eq("--language", v)) {
 			if (!need_val("--language", v))
 				return -EINVAL;
@@ -1096,7 +1149,88 @@ JsonValue build_speech_request_json(const SpeakCliOptions &opts, const std::stri
 		else
 			body["seed"] = static_cast<double>(opts.seed);
 	}
+	if (!opts.ref_text.empty())
+		body["ref_text"] = opts.ref_text;
+	if (opts.x_vector_only)
+		body["x_vector_only"] = true;
 	return body;
+}
+
+int build_speech_multipart_request(const SpeakCliOptions &opts, const std::string &text,
+                                   const std::string &ref_filename,
+                                   const std::string &ref_audio_bytes,
+                                   std::string &out_content_type, std::string &out_body,
+                                   std::string *err)
+{
+	if (ref_audio_bytes.empty()) {
+		if (err)
+			*err = "ref_audio payload is empty";
+		return -EINVAL;
+	}
+	if (ref_audio_bytes.size() > kDefaultMaxRefAudioBytes) {
+		if (err)
+			*err = "ref_audio payload exceeds 16 MiB limit";
+		return -EFBIG;
+	}
+	std::string safe_fname;
+	for (char c : ref_filename) {
+		const unsigned char uc = static_cast<unsigned char>(c);
+		if (uc >= 0x20u && uc != 0x7fu && c != '"' && c != '\\' && c != '\r' && c != '\n')
+			safe_fname.push_back(c);
+	}
+	if (safe_fname.empty())
+		safe_fname = "ref.wav";
+
+	std::string boundary = "----CinderSpeakBoundary7a9f2e1c";
+	for (int attempt = 0; attempt < 32; ++attempt) {
+		if (ref_audio_bytes.find(boundary) == std::string::npos &&
+		    text.find(boundary) == std::string::npos &&
+		    opts.ref_text.find(boundary) == std::string::npos)
+			break;
+		boundary += std::to_string(attempt);
+	}
+	out_content_type = "multipart/form-data; boundary=" + boundary;
+	out_body.clear();
+	auto add_field = [&](std::string_view k, std::string_view v) {
+		out_body += "--" + boundary + "\r\n";
+		out_body += "Content-Disposition: form-data; name=\"";
+		out_body.append(k.data(), k.size());
+		out_body += "\"\r\n\r\n";
+		out_body.append(v.data(), v.size());
+		out_body += "\r\n";
+	};
+	if (!opts.model.empty())
+		add_field("model", opts.model);
+	add_field("input", text);
+	if (opts.voice_explicit && !opts.voice.empty())
+		add_field("voice", opts.voice);
+	add_field("response_format", opts.format);
+	if (opts.speed != 1.0f) {
+		char sbuf[32];
+		std::snprintf(sbuf, sizeof(sbuf), "%.4g", static_cast<double>(opts.speed));
+		add_field("speed", sbuf);
+	}
+	if (!opts.instructions.empty())
+		add_field("instructions", opts.instructions);
+	if (!opts.language.empty() && opts.language != "auto")
+		add_field("language", opts.language);
+	if (opts.stream) {
+		add_field("stream", "true");
+		add_field("stream_format", "audio");
+	}
+	if (opts.has_seed)
+		add_field("seed", std::to_string(opts.seed));
+	if (!opts.ref_text.empty())
+		add_field("ref_text", opts.ref_text);
+	if (opts.x_vector_only)
+		add_field("x_vector_only", "true");
+
+	out_body += "--" + boundary + "\r\n";
+	out_body += "Content-Disposition: form-data; name=\"ref_audio\"; filename=\"" + safe_fname +
+	            "\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+	out_body.append(ref_audio_bytes.data(), ref_audio_bytes.size());
+	out_body += "\r\n--" + boundary + "--\r\n";
+	return 0;
 }
 
 int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args)
@@ -1167,7 +1301,10 @@ int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args)
 		infer_args.push_back("--tts-file");
 		infer_args.push_back(opts.input_file);
 	}
-	if (!opts.voice.empty()) {
+	if (opts.voice_explicit && !opts.voice.empty()) {
+		infer_args.push_back("--voice");
+		infer_args.push_back(opts.voice);
+	} else if (opts.ref_audio_path.empty() && !opts.voice.empty()) {
 		infer_args.push_back("--voice");
 		infer_args.push_back(opts.voice);
 	}
@@ -1175,6 +1312,16 @@ int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args)
 		infer_args.push_back("--instructions");
 		infer_args.push_back(opts.instructions);
 	}
+	if (!opts.ref_audio_path.empty()) {
+		infer_args.push_back("--ref-audio");
+		infer_args.push_back(opts.ref_audio_path);
+	}
+	if (!opts.ref_text.empty()) {
+		infer_args.push_back("--ref-text");
+		infer_args.push_back(opts.ref_text);
+	}
+	if (opts.x_vector_only)
+		infer_args.push_back("--x-vector-only");
 	if (!opts.language.empty()) {
 		infer_args.push_back("--language");
 		infer_args.push_back(opts.language);

@@ -498,7 +498,11 @@ int main(int argc, char **argv)
 	std::string tts_text;
 	std::string tts_file;
 	std::string tts_voice = "alloy";
+	bool tts_voice_explicit = false;
 	std::string tts_instructions;
+	std::string tts_ref_audio;
+	std::string tts_ref_text;
+	bool tts_x_vector_only = false;
 	std::string tts_format_str = "wav";
 	float tts_speed = 1.0f;
 	bool tts_to_stdout = false;
@@ -617,11 +621,26 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			tts_voice = v;
+			tts_voice_explicit = true;
 		} else if (arg == "--instructions") {
 			const char *v = require_arg(i, "--instructions");
 			if (!v)
 				return 2;
 			tts_instructions = v;
+		} else if (arg == "--ref-audio") {
+			const char *v = require_arg(i, "--ref-audio");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --ref-audio\n");
+				return 2;
+			}
+			tts_ref_audio = v;
+		} else if (arg == "--ref-text") {
+			const char *v = require_arg(i, "--ref-text");
+			if (!v)
+				return 2;
+			tts_ref_text = v;
+		} else if (arg == "--x-vector-only") {
+			tts_x_vector_only = true;
 		} else if (arg == "--tts-format") {
 			const char *v = require_arg(i, "--tts-format");
 			TtsAudioFormat parsed_fmt = TtsAudioFormat::Wav;
@@ -1256,7 +1275,9 @@ int main(int argc, char **argv)
 					}
 					TtsRequest treq;
 					treq.input = input_text;
-					treq.voice = tts_voice;
+					treq.voice = (tcfg.tts.is_base() && !tts_voice_explicit)
+					                     ? std::string()
+					                     : tts_voice;
 					treq.instructions = tts_instructions;
 					treq.language =
 						audio_language.empty() ? "auto" : audio_language;
@@ -1264,6 +1285,29 @@ int main(int argc, char **argv)
 					treq.max_audio_seconds = opts.max_tts_seconds;
 					treq.seed = opts.seed;
 					treq.has_seed = seed_explicit;
+					treq.ref_text = tts_ref_text;
+					treq.x_vector_only = tts_x_vector_only;
+					if (!tts_ref_audio.empty()) {
+						AudioDecodeOptions ropt;
+						ropt.target_sample_rate =
+							tcfg.tts.spk_sample_rate > 0u
+								? tcfg.tts.spk_sample_rate
+								: 24000u;
+						ropt.max_raw_bytes = kDefaultMaxRefAudioBytes;
+						ropt.max_duration_sec = kDefaultMaxRefAudioSec;
+						DecodedAudio rdec;
+						if (audio_decode_file(tts_ref_audio, ropt, rdec,
+						                      &terr) != 0) {
+							std::fprintf(
+								stderr,
+								"Error decoding --ref-audio '%s': "
+								"%s\n",
+								tts_ref_audio.c_str(),
+								terr.c_str());
+							return 1;
+						}
+						treq.ref_audio_pcm_24k = std::move(rdec.pcm);
+					}
 					TtsResult tres;
 					if (teng.synthesize(treq, tres, &terr) != 0) {
 						std::fprintf(stderr,

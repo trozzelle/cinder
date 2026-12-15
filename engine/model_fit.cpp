@@ -658,7 +658,8 @@ uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 				peak_elems = e;
 		}
 		const uint64_t dec_scratch = 3ull * peak_elems * sizeof(float);
-		return 128ull * kMiB + talker_kv + cp_kv + dec_scratch;
+		const uint64_t clone_scratch = tc.is_base() ? (64ull * kMiB) : 0ull;
+		return 128ull * kMiB + talker_kv + cp_kv + dec_scratch + clone_scratch;
 	}
 	if (cfg.is_whisper()) {
 		const WhisperConfig &wc = cfg.whisper;
