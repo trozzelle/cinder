@@ -17,6 +17,7 @@
 #include "encoder_model.h"
 #include "inkling2_model.h"
 #include "draft_hybrid.h"
+#include "spec_adaptive.h"
 #include "model_store.h"
 #include "model_fit.h"
 #include "token_constraint.h"
@@ -101,6 +102,7 @@ enum class DraftMode : uint32_t {
 	External = 0, /* Separate draft GGUF (e.g. Qwen3.5-0.8B -> 9B/27B) */
 	Mtp      = 1, /* Native nextn MTP block (embedded or separate mtp GGUF) */
 	DFlash2  = 2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
+	Ngram    = 3, /* Zero-weight standalone prompt-copy n-gram drafter (single-GPU, all backends) */
 };
 
 /* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
@@ -150,6 +152,16 @@ struct EngineOptions {
 	 * token history, so one verify pass can cover up to hybrid_draft.max_verify_window drafts.
 	 */
 	HybridDraftConfig hybrid_draft{};
+
+	/*
+	 * Standalone n-gram drafter minimum match length (--ngram-min-match, --draft-mode ngram),
+	 * empirical hold_costs adaptive draft depth (--adaptive-draft / --no-adaptive-draft), and
+	 * optional startup verify-width warmup calibration (--spec-calibrate / --no-spec-calibrate).
+	 */
+	uint32_t            ngram_min_match          = 4u;
+	AdaptiveDraftConfig adaptive_draft{};
+	bool                adaptive_draft_explicit   = false;
+	bool                spec_calibrate_hold_costs = false;
 
 	/* Runtime & sampling */
 	uint32_t    context_len   = 2048;
@@ -287,7 +299,9 @@ struct LoadedLoraInfo {
  */
 inline uint32_t spec_max_verify_rows(const EngineOptions &o)
 {
-	const bool hybrid = o.hybrid_draft.enable_prompt_copy && o.draft_mode != DraftMode::External;
+	const bool hybrid =
+		o.hybrid_draft.enable_prompt_copy &&
+		(o.draft_mode == DraftMode::Mtp || o.draft_mode == DraftMode::DFlash2);
 	return std::max<uint32_t>(o.draft_tokens, hybrid ? o.hybrid_draft.max_verify_window : 0u) + 1u;
 }
 
@@ -752,6 +766,7 @@ private:
 	 */
 	bool                            same_gpu_spec_ = false;
 	std::vector<uint32_t>           dflash2_tap_layers_; /* target_layer_ids of the DFlash2 checkpoint (tap capture) */
+	SpecHoldCostCurve               spec_hold_cost_curve_{}; /* shared empirical verify/draft cost curve */
 
 	mutable std::mutex              kv_stats_mu_;
 	KvPoolStats                     cached_kv_stats_{};

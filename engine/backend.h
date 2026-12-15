@@ -51,6 +51,99 @@ struct BatchItem {
 	uint32_t pos     = 0u;
 };
 
+/* Maximum total tokens across all slots in one multi-slot speculative verify batch. */
+inline constexpr uint32_t kMaxVerifyBatchItems = 256u;
+
+/* True when all trunk layers support multi-token-per-slot batched speculative verify. */
+inline bool model_supports_verify_batched(const ModelConfig &cfg)
+{
+	if (cfg.is_bidirectional() || cfg.has_ple() || cfg.is_glm5() || cfg.is_inkling2())
+		return false;
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		if (cfg.layer_kind(l) != LayerKind::FullAttention)
+			return false;
+		if (cfg.qsa_compress_ratio(l) > 0u && cfg.indexer_head_dim > 0u)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Validate BatchItem[0..n_items) for multi-slot speculative verify:
+ *   - n_items <= kMaxVerifyBatchItems
+ *   - each slot_id < max_slots and pos < max_seq_len
+ *   - all items sharing a slot_id form ONE contiguous run with strictly consecutive
+ *     ascending positions (pos0, pos0 + 1, ..., pos0 + k).
+ * Returns 0 on success or -EINVAL otherwise.
+ */
+inline int validate_verify_batch_items(const BatchItem *items,
+				       uint32_t n_items,
+				       uint32_t max_slots,
+				       uint32_t max_seq_len,
+				       bool *out_has_repeated_slots = nullptr)
+{
+	if (out_has_repeated_slots)
+		*out_has_repeated_slots = false;
+	if (n_items == 0u)
+		return 0;
+	if (!items || max_slots == 0u || max_seq_len == 0u || n_items > kMaxVerifyBatchItems)
+		return -EINVAL;
+	uint64_t closed_mask = 0u;
+	bool     repeated    = false;
+	for (uint32_t i = 0u; i < n_items; i++) {
+		const uint32_t sid = items[i].slot_id;
+		const uint32_t pos = items[i].pos;
+		if (sid >= max_slots || pos >= max_seq_len)
+			return -EINVAL;
+		if (i > 0u) {
+			if (sid == items[i - 1u].slot_id) {
+				if (pos != items[i - 1u].pos + 1u)
+					return -EINVAL;
+				repeated = true;
+			} else {
+				const uint32_t prev_sid = items[i - 1u].slot_id;
+				if (prev_sid < 64u)
+					closed_mask |= (uint64_t{1} << prev_sid);
+				if (sid < 64u) {
+					if ((closed_mask & (uint64_t{1} << sid)) != 0u)
+						return -EINVAL;
+				} else {
+					for (uint32_t j = 0u; j < i; j++) {
+						if (items[j].slot_id == sid)
+							return -EINVAL;
+					}
+				}
+			}
+		}
+	}
+	if (out_has_repeated_slots)
+		*out_has_repeated_slots = repeated;
+	return 0;
+}
+
+/*
+ * Maximum per-slot contiguous run length across items[0..n_items).
+ * Assumes items has already passed validate_verify_batch_items() (or
+ * validate_batch_items()), where all entries sharing a slot_id are contiguous.
+ */
+inline uint32_t verify_batch_max_slot_run(const BatchItem *items, uint32_t n_items)
+{
+	if (!items || n_items == 0u)
+		return 0u;
+	uint32_t max_run = 1u;
+	uint32_t cur_run = 1u;
+	for (uint32_t i = 1u; i < n_items; i++) {
+		if (items[i].slot_id == items[i - 1u].slot_id) {
+			cur_run++;
+			if (cur_run > max_run)
+				max_run = cur_run;
+		} else {
+			cur_run = 1u;
+		}
+	}
+	return max_run;
+}
+
 /*
  * Validate a BatchItem[0..n_items) span against active slot capacity and context length.
  * When require_unique_slots is true (required for all batched forward/decode ops to
@@ -633,6 +726,24 @@ public:
 			return run_layer_range_slot(layer_start, layer_end,
 						    items[0].slot_id, items[0].pos, 1u);
 		return -ENOSYS;
+	}
+	/*
+	 * Multi-slot speculative verify forward pass: like run_layer_range_batched()
+	 * but allows contiguous ascending runs [(slot_s, pos_s), ..., (slot_s, pos_s + K_s)]
+	 * per slot (validated by validate_verify_batch_items). Returns -ENOTSUP when the
+	 * backend or loaded architecture (e.g. recurrent DeltaNet/KDA/PLE layers) cannot
+	 * run multi-token-per-slot batched verify.
+	 */
+	virtual int run_layer_range_verify_batched(uint32_t layer_start,
+						   uint32_t layer_end,
+						   const BatchItem *items,
+						   uint32_t n_items)
+	{
+		(void)layer_start;
+		(void)layer_end;
+		(void)items;
+		(void)n_items;
+		return -ENOTSUP;
 	}
 	virtual int final_norm_and_lm_head(uint32_t n_tokens,
 					   bool last_token_only,
