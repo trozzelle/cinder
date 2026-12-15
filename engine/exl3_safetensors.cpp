@@ -691,8 +691,12 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 		cfg.tied_embeddings = true;
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
 		if (cfg.layer_kind(l) == LayerKind::FullAttention) {
-			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") != nullptr)
+			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") !=
+			    nullptr) {
 				cfg.has_qk_norm = true;
+				if (cfg.arch == ArchKind::Cohere)
+					cfg.qk_norm_per_head_layernorm = true;
+			}
 			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
 				const uint64_t q_out  = qv->dims[1];
 				const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) *

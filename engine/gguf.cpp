@@ -1691,6 +1691,10 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::Llama4;
 	} else if (out.arch_name == "gemma4") {
 		out.arch = ArchKind::Gemma4;
+	} else if (out.arch_name == "minimax-m2") {
+		out.arch = ArchKind::MiniMaxM2;
+	} else if (out.arch_name == "command-r" || out.arch_name == "cohere2") {
+		out.arch = ArchKind::Cohere;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1837,7 +1841,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	out.max_seq_len = 4096;
 	get_u32(p + "context_length", out.max_seq_len);
 
-	out.rms_eps = (out.arch == ArchKind::Bert) ? 1e-12f : 1e-6f;
+	out.rms_eps = (out.arch == ArchKind::Bert)
+	                      ? 1e-12f
+	                      : ((out.arch == ArchKind::Cohere) ? 1e-5f : 1e-6f);
 	if (!get_f32(p + "attention.layer_norm_epsilon", out.rms_eps))
 		get_f32(p + "attention.layer_norm_rms_epsilon", out.rms_eps);
 	if (!std::isfinite(out.rms_eps) || out.rms_eps <= 0.0f) {
@@ -1846,7 +1852,11 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		return -EINVAL;
 	}
 
-	out.rope_theta = 10000.0f;
+	out.rope_theta =
+		(out.arch == ArchKind::MiniMaxM2)
+			? 5000000.0f
+			: ((out.arch == ArchKind::Cohere && out.arch_name != "cohere2") ? 500000.0f
+	                                                                                : 10000.0f);
 	get_f32(p + "rope.freq_base", out.rope_theta);
 	if (!std::isfinite(out.rope_theta) || out.rope_theta <= 0.0f) {
 		set_err(err, "invalid non-positive or non-finite '" + p + "rope.freq_base'");
@@ -1905,7 +1915,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma ||
 	                 out.arch == ArchKind::ModernBert || out.arch == ArchKind::Gemma3 ||
 	                 out.arch == ArchKind::Phi3 || out.arch == ArchKind::GptOss ||
-	                 out.arch == ArchKind::Gemma4);
+	                 out.arch == ArchKind::Gemma4 || out.arch == ArchKind::MiniMaxM2);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -2788,6 +2798,104 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			} else if (out.arch_name == "gemma3" && out.d_model == 5376u &&
 			           out.n_heads == 32u && out.head_dim == 128u) {
 				out.attn_scale_override = 1.0f / std::sqrt(168.0f);
+			}
+		}
+
+		if (out.arch == ArchKind::MiniMaxM2) {
+			out.qk_norm_full_dim = true;
+			out.has_qk_norm = true;
+			out.moe_router_sigmoid = true;
+			out.has_router_bias = true;
+			out.n_group = 1u;
+			out.topk_group = 1u;
+			uint32_t gating_func = 2u;
+			if (get_u32(p + "expert_gating_func", gating_func)) {
+				if (gating_func == 1u) {
+					if (find_tensor(moe_blk + "exp_probs_b.bias") != nullptr) {
+						set_err(err,
+						        "softmax expert_gating_func cannot "
+						        "carry an exp_probs_b correction bias");
+						return -EINVAL;
+					}
+					out.moe_router_sigmoid = false;
+					out.has_router_bias = false;
+				} else if (gating_func == 2u) {
+					out.moe_router_sigmoid = true;
+				} else {
+					set_err(err, "unsupported '" + p + "expert_gating_func' (" +
+					                     std::to_string(gating_func) + ")");
+					return -ENOTSUP;
+				}
+			}
+			if (!std::isfinite(out.expert_weights_scale) ||
+			    out.expert_weights_scale <= 0.0f) {
+				set_err(err, "invalid non-positive or non-finite '" + p +
+				                     "expert_weights_scale'");
+				return -EINVAL;
+			}
+			out.norm_topk_prob = out.expert_weights_norm;
+			out.routed_scaling_factor = out.expert_weights_scale;
+		}
+
+		if (out.arch == ArchKind::Cohere) {
+			out.use_layer_norm = true;
+			out.parallel_attn_ffn = true;
+			out.tied_embeddings = (find_tensor("output.weight") == nullptr);
+			if (get_f32(p + "logit_scale", out.logit_scale)) {
+				if (!std::isfinite(out.logit_scale) || out.logit_scale <= 0.0f) {
+					set_err(err, "invalid non-positive or non-finite '" + p +
+					                     "logit_scale'");
+					return -EINVAL;
+				}
+			}
+			if (find_tensor("blk.0.attn_q_norm.weight") != nullptr) {
+				out.has_qk_norm = true;
+				out.qk_norm_per_head_layernorm = true;
+			}
+			if (out.arch_name == "cohere2") {
+				if (out.sliding_window == 0u &&
+				    find_meta(p + "attention.sliding_window") == nullptr)
+					out.sliding_window = 4096u;
+				if (out.sliding_window > 0u && out.layer_sliding_windows.empty()) {
+					std::vector<uint32_t> pat;
+					uint32_t period = 4u;
+					if (get_u32_array(p + "attention.sliding_window_pattern",
+					                  pat)) {
+						if (pat.size() != out.n_layers) {
+							set_err(err,
+							        "'" + p +
+							                "attention.sliding_window_"
+							                "pattern' array length "
+							                "must match block_count");
+							return -EINVAL;
+						}
+						out.layer_sliding_windows.resize(out.n_layers, 0u);
+						for (uint32_t l = 0u; l < out.n_layers; l++)
+							out.layer_sliding_windows[l] =
+								(pat[l] != 0u) ? out.sliding_window
+									       : 0u;
+					} else {
+						if (get_u32(p + "attention.sliding_window_pattern",
+						            period) &&
+						    period == 0u) {
+							set_err(err,
+							        "invalid zero '" + p +
+							                "attention.sliding_window_"
+							                "pattern'");
+							return -EINVAL;
+						}
+						out.layer_sliding_windows.resize(out.n_layers, 0u);
+						for (uint32_t l = 0u; l < out.n_layers; l++) {
+							const bool is_full =
+								(((l + 1u) % period) == 0u);
+							out.layer_sliding_windows[l] =
+								is_full ? 0u : out.sliding_window;
+						}
+					}
+				}
+				out.layer_use_rope.resize(out.n_layers, 1u);
+				for (uint32_t l = 0u; l < out.n_layers; l++)
+					out.layer_use_rope[l] = out.is_swa_layer(l) ? 1u : 0u;
 			}
 		}
 

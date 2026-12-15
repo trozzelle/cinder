@@ -614,7 +614,12 @@ uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 		return 128ull * kMiB + act_scratch;
 	}
 	const uint64_t act_scratch = static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 1024u)) * 128ull * 64ull;
-	return 512ull * kMiB + act_scratch;
+	const uint64_t par_norm_scratch =
+		cfg.parallel_attn_ffn
+			? (static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 1024u)) * 2048ull *
+	                   sizeof(float))
+			: 0ull;
+	return 512ull * kMiB + act_scratch + par_norm_scratch;
 }
 
 int open_drafter_store(const std::string &path,
@@ -831,6 +836,10 @@ const char *fit_arch_name(ArchKind a)
 		return "gemma4";
 	case ArchKind::Qwen3Tts:
 		return "qwen3_tts";
+	case ArchKind::MiniMaxM2:
+		return "minimax_m2";
+	case ArchKind::Cohere:
+		return "cohere";
 	}
 
 	return "unknown";

@@ -1786,6 +1786,20 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		out += "<|end|><|start|>assistant";
 		return out;
 	}
+	case ArchKind::MiniMaxM2:
+		return user_prompt;
+	case ArchKind::Cohere: {
+		std::string out;
+		if (!system_prompt.empty()) {
+			out += "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>";
+			out += system_prompt;
+			out += "<|END_OF_TURN_TOKEN|>";
+		}
+		out += "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>";
+		out += user_prompt;
+		out += "<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>";
+		return out;
+	}
 	case ArchKind::Whisper:
 	case ArchKind::Qwen3Tts:
 		return user_prompt;
@@ -2358,10 +2372,13 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return ToolCallFormat::Mistral;
 	case ArchKind::Gemma:
 		return ToolCallFormat::Gemma;
+	case ArchKind::MiniMaxM2:
+		return ToolCallFormat::MiniMax;
 	case ArchKind::Bert:
 	case ArchKind::ModernBert:
 	case ArchKind::Gemma3:
 	case ArchKind::Gemma4:
+	case ArchKind::Cohere:
 	case ArchKind::Phi3:
 	case ArchKind::GptOss:
 	case ArchKind::Whisper:
@@ -3084,6 +3101,7 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 	         has_llama3_chat_tokens());
 	const bool is_phi3 = (arch == ArchKind::Phi3);
 	const bool is_gptoss = (arch == ArchKind::GptOss);
+	const bool is_cohere = (arch == ArchKind::Cohere);
 	const bool has_gemma4_tokens =
 		(has_special_token("<|turn>") && has_special_token("<turn|>"));
 	const bool is_gemma4 = (arch == ArchKind::Gemma4 && has_gemma4_tokens);
@@ -3174,6 +3192,15 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			usr(g_role + "\n");
 			emit_content(m);
 			lit("<turn|>\n");
+		} else if (is_cohere) {
+			const char *role_tok = "<|USER_TOKEN|>";
+			if (role == "system")
+				role_tok = "<|SYSTEM_TOKEN|>";
+			else if (role == "assistant" || role == "chatbot")
+				role_tok = "<|CHATBOT_TOKEN|>";
+			lit(std::string("<|START_OF_TURN_TOKEN|>") + role_tok);
+			emit_content(m);
+			lit("<|END_OF_TURN_TOKEN|>");
 		} else if (!m.parts.empty()) {
 			if (!m.role.empty())
 				usr(m.role + ": ");
@@ -3342,6 +3369,8 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			lit("<|start|>assistant");
 		} else if (is_gemma4) {
 			lit("<|turn>model\n");
+		} else if (is_cohere) {
+			lit("<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>");
 		}
 	}
 	return out;

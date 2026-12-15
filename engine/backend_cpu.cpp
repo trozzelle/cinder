@@ -63,6 +63,14 @@ inline float gelu_tanh_f32(float x)
 	return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + kCoeff * x * x * x)));
 }
 
+inline void apply_logit_scale(float *data, size_t count, float scale)
+{
+	if (!(scale > 0.0f) || scale == 1.0f)
+		return;
+	for (size_t i = 0; i < count; i++)
+		data[i] *= scale;
+}
+
 inline void apply_logit_softcap(float *data, size_t count, float cap)
 {
 	if (cap <= 0.0f)
@@ -1184,6 +1192,13 @@ public:
 			h_nextn_.assign(h_src, h_src + static_cast<size_t>(out_tokens) * res_dim);
 			h_nextn_tokens_ = out_tokens;
 			run_hc_mix(h_src, output_hc_head_, out_tokens, normed.data(), nullptr);
+		} else if (cfg_.use_layer_norm || cfg_.encoder.use_layer_norm) {
+			layernorm_rows(h_src, output_norm_w_.data(),
+			               output_norm_b_.empty() ? nullptr : output_norm_b_.data(),
+			               normed.data(), out_tokens, d, cfg_.rms_eps);
+			/* Save post-output_norm [out_tokens, d_model] for MTP */
+			h_nextn_ = normed;
+			h_nextn_tokens_ = out_tokens;
 		} else {
 			rmsnorm_rows(h_src, output_norm_w_.data(), normed.data(),
 				     out_tokens, d, cfg_.rms_eps);
@@ -1193,6 +1208,8 @@ public:
 		}
 
 		matmul(normed.data(), out_tokens, lm_head_, nullptr, logits_out);
+		apply_logit_scale(logits_out, static_cast<size_t>(out_tokens) * cfg_.vocab_size,
+		                  cfg_.logit_scale);
 		apply_logit_softcap(logits_out, static_cast<size_t>(out_tokens) * cfg_.vocab_size,
 		                    cfg_.final_logit_softcap);
 		return 0;
@@ -1215,7 +1232,7 @@ public:
 		} else if (output_norm_w_.empty()) {
 			std::memcpy(out_hidden, hidden_.data(),
 			            static_cast<size_t>(n_tokens) * d * sizeof(float));
-		} else if (cfg_.encoder.use_layer_norm) {
+		} else if (cfg_.use_layer_norm || cfg_.encoder.use_layer_norm) {
 			layernorm_rows(hidden_.data(), output_norm_w_.data(),
 			               output_norm_b_.empty() ? nullptr : output_norm_b_.data(),
 			               out_hidden, n_tokens, d, cfg_.rms_eps);
@@ -1298,9 +1315,17 @@ public:
 		if (output_norm_w_.size() != d)
 			return -EINVAL;
 		std::vector<float> normed(static_cast<size_t>(n_rows) * d);
-		rmsnorm_rows(d_model_rows, output_norm_w_.data(), normed.data(),
-			     n_rows, d, cfg_.rms_eps);
+		if (cfg_.use_layer_norm || cfg_.encoder.use_layer_norm) {
+			layernorm_rows(d_model_rows, output_norm_w_.data(),
+			               output_norm_b_.empty() ? nullptr : output_norm_b_.data(),
+			               normed.data(), n_rows, d, cfg_.rms_eps);
+		} else {
+			rmsnorm_rows(d_model_rows, output_norm_w_.data(), normed.data(), n_rows, d,
+			             cfg_.rms_eps);
+		}
 		matmul(normed.data(), n_rows, lm_head_, nullptr, logits_out);
+		apply_logit_scale(logits_out, static_cast<size_t>(n_rows) * cfg_.vocab_size,
+		                  cfg_.logit_scale);
 		apply_logit_softcap(logits_out, static_cast<size_t>(n_rows) * cfg_.vocab_size,
 		                    cfg_.final_logit_softcap);
 		return 0;
@@ -1830,9 +1855,10 @@ public:
 		if (reads_ptr)
 			scope_record_reads(layer, reads_ptr, n_tokens, /*batched=*/false);
 
-		return finish_split_moe_route(layer, lw, block_out, attn_inject, n_tokens, /*batched=*/false,
-					      remote_exp_start, remote_exp_end, info,
-					      in_offset, route_offset, wire_f32, out_remote_active);
+		return finish_split_moe_route(layer, lw, x_norm, block_out, attn_inject, n_tokens,
+		                              /*batched=*/false, remote_exp_start, remote_exp_end,
+		                              info, in_offset, route_offset, wire_f32,
+		                              out_remote_active);
 	}
 
 	int run_layer_split_moe_begin_batched(uint32_t layer,
@@ -1917,9 +1943,10 @@ public:
 		if (reads_ptr)
 			scope_record_reads(layer, reads_ptr, n_items, /*batched=*/true);
 
-		return finish_split_moe_route(layer, lw, block_out, attn_inject, n_items, /*batched=*/true,
-					      remote_exp_start, remote_exp_end, info,
-					      in_offset, route_offset, wire_f32, out_remote_active);
+		return finish_split_moe_route(layer, lw, x_norm, block_out, attn_inject, n_items,
+		                              /*batched=*/true, remote_exp_start, remote_exp_end,
+		                              info, in_offset, route_offset, wire_f32,
+		                              out_remote_active);
 	}
 
 	int run_layer_split_moe_local(uint32_t layer, uint32_t n_tokens) override
@@ -2784,6 +2811,10 @@ private:
 				  read_shares_out);
 			if (tap_capture)
 				tap_stage_capture_mixed(static_cast<uint32_t>(layer_start_ + idx), x_norm.data(), n_tokens);
+		} else if (cfg_.use_layer_norm) {
+			layernorm_rows(hidden_.data(), lw.attn_norm_w.data(),
+			               lw.attn_norm_b.empty() ? nullptr : lw.attn_norm_b.data(),
+			               x_norm.data(), n_tokens, d, cfg_.rms_eps);
 		} else {
 			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
 				     n_tokens, d, cfg_.rms_eps);
@@ -2835,6 +2866,10 @@ private:
 			attn_inject.resize(static_cast<size_t>(n_items) * hc_inject_width());
 			layer_pre(lw, false, hidden_.data(), n_items, x_norm.data(), attn_inject.data(),
 				  read_shares_out);
+		} else if (cfg_.use_layer_norm) {
+			layernorm_rows(hidden_.data(), lw.attn_norm_w.data(),
+			               lw.attn_norm_b.empty() ? nullptr : lw.attn_norm_b.data(),
+			               x_norm.data(), n_items, d, cfg_.rms_eps);
 		} else {
 			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
 				     n_items, d, cfg_.rms_eps);
@@ -2921,13 +2956,21 @@ private:
 			for (size_t i = 0u; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
 		} else {
-			if (lw.uses_mhc) {
-				inject.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
-				layer_pre(lw, true, hidden_.data(), n_tokens, x_norm.data(),
-				          inject.data());
-			} else {
-				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
-				             n_tokens, d, cfg_.rms_eps);
+			if (!cfg_.parallel_attn_ffn) {
+				if (lw.uses_mhc) {
+					inject.resize(static_cast<size_t>(n_tokens) *
+					              hc_inject_width());
+					layer_pre(lw, true, hidden_.data(), n_tokens, x_norm.data(),
+					          inject.data());
+				} else if (cfg_.use_layer_norm) {
+					layernorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
+					               lw.ffn_norm_b.empty() ? nullptr
+					                                     : lw.ffn_norm_b.data(),
+					               x_norm.data(), n_tokens, d, cfg_.rms_eps);
+				} else {
+					rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
+					             x_norm.data(), n_tokens, d, cfg_.rms_eps);
+				}
 			}
 
 			if (lw.is_moe) {
@@ -3133,19 +3176,13 @@ private:
 		return 0;
 	}
 
-	int finish_split_moe_route(uint32_t layer,
-				   const CpuLayerWeights &lw,
-				   const std::vector<float> &block_out,
-				   const std::vector<float> &attn_inject,
-				   uint32_t n_tokens,
-				   bool batched,
-				   uint32_t remote_exp_start,
-				   uint32_t remote_exp_end,
-				   const struct macrdna_metal_buf_info &info,
-				   size_t in_offset,
-				   size_t route_offset,
-				   bool wire_f32,
-				   uint32_t *out_remote_active)
+	int finish_split_moe_route(uint32_t layer, const CpuLayerWeights &lw,
+	                           const std::vector<float> &attn_x_norm,
+	                           const std::vector<float> &block_out,
+	                           const std::vector<float> &attn_inject, uint32_t n_tokens,
+	                           bool batched, uint32_t remote_exp_start, uint32_t remote_exp_end,
+	                           const struct macrdna_metal_buf_info &info, size_t in_offset,
+	                           size_t route_offset, bool wire_f32, uint32_t *out_remote_active)
 	{
 		const uint32_t d = cfg_.d_model;
 
@@ -3166,18 +3203,31 @@ private:
 		h_nextn_tokens_ = 0u;
 
 		/* Pre-FFN norm / mHC mix saved for local + remote experts */
-		split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
-		if (lw.uses_mhc) {
-			split_ffn_inject_.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
-			layer_pre(lw, true, hidden_.data(), n_tokens, split_x_norm_.data(), split_ffn_inject_.data());
-		} else if (cfg_.moe_parallel_dense && lw.is_moe) {
+		if (cfg_.parallel_attn_ffn) {
 			split_ffn_inject_.clear();
-			rmsnorm_rows(hidden_.data(), lw.ffn_pre_norm_2_w.data(),
-			             split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
+			split_x_norm_ = attn_x_norm;
 		} else {
-			split_ffn_inject_.clear();
-			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), split_x_norm_.data(),
-				     n_tokens, d, cfg_.rms_eps);
+			split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
+			if (lw.uses_mhc) {
+				split_ffn_inject_.resize(static_cast<size_t>(n_tokens) *
+				                         hc_inject_width());
+				layer_pre(lw, true, hidden_.data(), n_tokens, split_x_norm_.data(),
+				          split_ffn_inject_.data());
+			} else if (cfg_.moe_parallel_dense && lw.is_moe) {
+				split_ffn_inject_.clear();
+				rmsnorm_rows(hidden_.data(), lw.ffn_pre_norm_2_w.data(),
+				             split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
+			} else if (cfg_.use_layer_norm) {
+				split_ffn_inject_.clear();
+				layernorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
+				               lw.ffn_norm_b.empty() ? nullptr
+				                                     : lw.ffn_norm_b.data(),
+				               split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
+			} else {
+				split_ffn_inject_.clear();
+				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
+				             split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
+			}
 		}
 
 		if (!lw.is_moe) {
@@ -3381,6 +3431,19 @@ private:
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			layernorm_vec(x + static_cast<size_t>(t) * d, w, b,
 			              out + static_cast<size_t>(t) * d, d, eps);
+		}
+	}
+
+	static void layernorm_heads_2d(float *buf, const float *w, uint32_t n_tokens,
+	                               uint32_t n_heads, uint32_t head_dim, float eps)
+	{
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			for (uint32_t h = 0u; h < n_heads; h++) {
+				float *row =
+					buf + (static_cast<size_t>(t) * n_heads + h) * head_dim;
+				const float *wh = w + static_cast<size_t>(h) * head_dim;
+				layernorm_vec(row, wh, nullptr, row, head_dim, eps);
+			}
 		}
 	}
 
@@ -5692,15 +5755,6 @@ private:
 			gate_buf.resize(static_cast<size_t>(n_tokens) * nh * hd);
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
-			const uint32_t cur_pos = pos + t;
-			const uint32_t rope_pos = rope_position(slot_id, cur_pos);
-			const float temp_mult =
-				use_attn_temp
-					? attn_temp_multiplier_f32(cur_pos, cfg_.attn_temp_scale,
-			                                           cfg_.attn_temp_floor_scale,
-			                                           cfg_.attn_temp_pos_offset)
-					: 1.0f;
-
 			for (uint32_t h = 0; h < nh; h++) {
 				float *qh = q_buf.data() + (static_cast<size_t>(t) * nh + h) * hd;
 				if (lw.has_output_gate) {
@@ -5713,8 +5767,39 @@ private:
 					const float *src = q_raw.data() + (static_cast<size_t>(t) * nh + h) * hd;
 					std::memcpy(qh, src, hd * sizeof(float));
 				}
+			}
+		}
 
-				if (!lw.attn_q_norm_w.empty())
+		if (cfg_.qk_norm_full_dim) {
+			if (!lw.attn_q_norm_w.empty())
+				rmsnorm_rows(q_buf.data(), lw.attn_q_norm_w.data(), q_buf.data(),
+				             n_tokens, nh * hd, cfg_.rms_eps);
+			if (owns_kv && !lw.attn_k_norm_w.empty())
+				rmsnorm_rows(k_buf.data(), lw.attn_k_norm_w.data(), k_buf.data(),
+				             n_tokens, kv_dim, cfg_.rms_eps);
+		} else if (cfg_.qk_norm_per_head_layernorm) {
+			if (!lw.attn_q_norm_w.empty())
+				layernorm_heads_2d(q_buf.data(), lw.attn_q_norm_w.data(), n_tokens,
+				                   nh, hd, cfg_.rms_eps);
+			if (owns_kv && !lw.attn_k_norm_w.empty())
+				layernorm_heads_2d(k_buf.data(), lw.attn_k_norm_w.data(), n_tokens,
+				                   nkvh, hd, cfg_.rms_eps);
+		}
+
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			const uint32_t cur_pos = pos + t;
+			const uint32_t rope_pos = rope_position(slot_id, cur_pos);
+			const float temp_mult =
+				use_attn_temp
+					? attn_temp_multiplier_f32(cur_pos, cfg_.attn_temp_scale,
+			                                           cfg_.attn_temp_floor_scale,
+			                                           cfg_.attn_temp_pos_offset)
+					: 1.0f;
+
+			for (uint32_t h = 0; h < nh; h++) {
+				float *qh = q_buf.data() + (static_cast<size_t>(t) * nh + h) * hd;
+				if (!cfg_.qk_norm_full_dim && !cfg_.qk_norm_per_head_layernorm &&
+				    !lw.attn_q_norm_w.empty())
 					rmsnorm_vec(qh, lw.attn_q_norm_w.data(), qh, hd, cfg_.rms_eps);
 				if (use_rope)
 					apply_rope_chunk_token(qh, t, rope_pos, global_layer);
@@ -5747,7 +5832,9 @@ private:
 					float *vh = v_buf.data() +
 					            (static_cast<size_t>(t) * nkvh + kvh) * hd;
 
-					if (!lw.attn_k_norm_w.empty())
+					if (!cfg_.qk_norm_full_dim &&
+					    !cfg_.qk_norm_per_head_layernorm &&
+					    !lw.attn_k_norm_w.empty())
 						rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, hd,
 						            cfg_.rms_eps);
 					if (use_rope)
@@ -6456,8 +6543,8 @@ private:
 				: nullptr;
 		matmul(router_in, n_tokens, lw.ffn_gate_inp, pre_gate_bias, logits.data());
 
-		if (cfg_.uses_mla()) {
-			/* DeepSeek routing: sigmoid + score-correction bias + group limit (noaux_tc) or V2 softmax. */
+		if (cfg_.uses_noaux_tc_router()) {
+			/* DeepSeek / MiniMax-M2 routing: sigmoid + score-correction bias + group limit (noaux_tc) or V2 softmax. */
 			exp_ids.resize(static_cast<size_t>(n_tokens) * top_k);
 			exp_weights.resize(static_cast<size_t>(n_tokens) * top_k);
 			const float *bias = (lw.router_bias.size() == n_exp) ? lw.router_bias.data() : nullptr;

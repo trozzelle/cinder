@@ -1180,7 +1180,7 @@ bool hf_map_to_canonical(const std::string &stripped,
 		out_canon = pfx + "ffn_down_exps.bias";
 		return true;
 	}
-	if (sub == "mlp.experts.gate_up_proj.weight") {
+	if (sub == "mlp.experts.gate_up_proj" || sub == "mlp.experts.gate_up_proj.weight") {
 		out_canon = pfx + "ffn_gate_up_exps.weight";
 		return true;
 	}
@@ -1204,7 +1204,7 @@ bool hf_map_to_canonical(const std::string &stripped,
 		out_canon = pfx + "ffn_up_exps.bias";
 		return true;
 	}
-	if (sub == "mlp.experts.down_proj.weight") {
+	if (sub == "mlp.experts.down_proj" || sub == "mlp.experts.down_proj.weight") {
 		out_canon = pfx + "ffn_down_exps.weight";
 		return true;
 	}
@@ -1217,8 +1217,12 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "mlp.shared_expert.up_proj.weight")  { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
 	if (sub == "mlp.shared_expert.down_proj.weight"){ out_canon = pfx + "ffn_down_shexp.weight"; return true; }
 
-	/* DeepSeek-family routed-expert score correction and (ungated) shared experts. */
-	if (sub == "mlp.gate.e_score_correction_bias")      { out_canon = pfx + "exp_probs_b.bias"; return true; }
+	/* DeepSeek / MiniMax-M2 routed-expert score correction and (ungated) shared experts. */
+	if (sub == "mlp.gate.e_score_correction_bias" || sub == "mlp.e_score_correction_bias" ||
+	    sub == "block_sparse_moe.e_score_correction_bias") {
+		out_canon = pfx + "exp_probs_b.bias";
+		return true;
+	}
 	if (sub == "mlp.shared_experts.gate_proj.weight")   { out_canon = pfx + "ffn_gate_shexp.weight"; return true; }
 	if (sub == "mlp.shared_experts.up_proj.weight")     { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
 	if (sub == "mlp.shared_experts.down_proj.weight")   { out_canon = pfx + "ffn_down_shexp.weight"; return true; }
@@ -1237,6 +1241,30 @@ bool hf_map_to_canonical(const std::string &stripped,
 		return true;
 	}
 	if (sub == "block_sparse_moe.switch_mlp.down_proj.weight") {
+		out_canon = pfx + "ffn_down_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.switch_mlp.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.experts.gate_up_proj" ||
+	    sub == "block_sparse_moe.experts.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.experts.gate_proj" ||
+	    sub == "block_sparse_moe.experts.gate_proj.weight") {
+		out_canon = pfx + "ffn_gate_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.experts.up_proj" ||
+	    sub == "block_sparse_moe.experts.up_proj.weight") {
+		out_canon = pfx + "ffn_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.experts.down_proj" ||
+	    sub == "block_sparse_moe.experts.down_proj.weight") {
 		out_canon = pfx + "ffn_down_exps.weight";
 		return true;
 	}
@@ -1677,6 +1705,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::Llama4;
 	else if (mtype == "gemma4" || mtype == "gemma4_text")
 		out_cfg.arch = ArchKind::Gemma4;
+	else if (mtype == "minimax_m2")
+		out_cfg.arch = ArchKind::MiniMaxM2;
+	else if (mtype == "cohere" || mtype == "cohere2")
+		out_cfg.arch = ArchKind::Cohere;
 	else if (glm5_hf_model_type_supported(mtype))
 		out_cfg.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
@@ -1695,6 +1727,13 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.max_seq_len = 131072u;
 		out_cfg.rope_theta = 1000000.0f;
 		out_cfg.sliding_window = 4096u;
+	}
+	if (out_cfg.arch == ArchKind::MiniMaxM2) {
+		out_cfg.rms_eps = 1e-6f;
+		out_cfg.rope_theta = 5000000.0f;
+	} else if (out_cfg.arch == ArchKind::Cohere) {
+		out_cfg.rms_eps = 1e-5f;
+		out_cfg.rope_theta = (mtype == "cohere2") ? 10000.0f : 500000.0f;
 	}
 
 	get_u32_any(tc, rt, "vocab_size", out_cfg.vocab_size);
@@ -1717,8 +1756,15 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.head_dim = out_cfg.d_model / out_cfg.n_heads;
 	get_u32_any(tc, rt, "max_position_embeddings", out_cfg.max_seq_len);
 	get_f32_any(tc, rt, "rms_norm_eps", out_cfg.rms_eps);
+	if (out_cfg.arch == ArchKind::Cohere)
+		get_f32_any(tc, rt, "layer_norm_eps", out_cfg.rms_eps);
+	if (!std::isfinite(out_cfg.rms_eps) || out_cfg.rms_eps <= 0.0f) {
+		set_err(err, "invalid non-positive or non-finite norm epsilon in config.json");
+		return -EINVAL;
+	}
 	bool has_explicit_rope_theta = get_f32_any(tc, rt, "rope_theta", out_cfg.rope_theta);
-	if (out_cfg.arch == ArchKind::Gemma || out_cfg.arch == ArchKind::Gemma4)
+	if (out_cfg.arch == ArchKind::Gemma || out_cfg.arch == ArchKind::Gemma4 ||
+	    out_cfg.arch == ArchKind::Cohere)
 		out_cfg.tied_embeddings = true;
 	get_bool_any(tc, rt, "tie_word_embeddings", out_cfg.tied_embeddings);
 	get_bool_any(tc, rt, "attention_bias", out_cfg.has_qkv_bias);
@@ -1761,11 +1807,25 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			             "rotary_dim");
 			return -EINVAL;
 		}
+		if (out_cfg.arch == ArchKind::MiniMaxM2) {
+			uint32_t explicit_rot_dim = 0u;
+			if (get_u32_any(tc, rt, "rotary_dim", explicit_rot_dim)) {
+				if (explicit_rot_dim < 2u || (explicit_rot_dim & 1u) != 0u ||
+				    explicit_rot_dim > out_cfg.head_dim) {
+					set_err(err,
+					        "invalid rotary_dim in MiniMax-M2 config.json");
+					return -EINVAL;
+				}
+				if (!has_partial_rotary)
+					out_cfg.rotary_dim = explicit_rot_dim;
+			}
+		}
 		if (out_cfg.rotary_dim == 0u || out_cfg.rotary_dim > out_cfg.head_dim)
 			out_cfg.rotary_dim = out_cfg.head_dim;
 	}
 
-	out_cfg.rope_neox = (out_cfg.arch != ArchKind::Llama && out_cfg.arch != ArchKind::Llama4);
+	out_cfg.rope_neox = (out_cfg.arch != ArchKind::Llama && out_cfg.arch != ArchKind::Llama4 &&
+	                     out_cfg.arch != ArchKind::Cohere);
 
 	if (!get_u32_any(tc, rt, "num_experts", out_cfg.n_experts))
 		get_u32_any(tc, rt, "num_local_experts", out_cfg.n_experts);
@@ -1789,6 +1849,16 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.has_shared_expert = true;
 	out_cfg.expert_weights_norm = true;
 	get_bool_any(tc, rt, "norm_topk_prob", out_cfg.expert_weights_norm);
+	if (out_cfg.arch == ArchKind::MiniMaxM2) {
+		out_cfg.qk_norm_full_dim = true;
+		out_cfg.has_qk_norm = true;
+		out_cfg.moe_router_sigmoid = true;
+		out_cfg.has_router_bias = true;
+		out_cfg.norm_topk_prob = out_cfg.expert_weights_norm;
+		out_cfg.n_group = 1u;
+		out_cfg.topk_group = 1u;
+		out_cfg.routed_scaling_factor = 1.0f;
+	}
 	if (out_cfg.arch == ArchKind::Qwen35 || out_cfg.arch == ArchKind::Qwen35Moe ||
 	    out_cfg.arch == ArchKind::Qwen4Exp) {
 		out_cfg.has_attn_output_gate = true;
@@ -2004,7 +2074,11 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			return nullptr;
 		};
 
+		const bool has_sw_key = (tc->find("sliding_window") != nullptr) ||
+		                        (rt != tc && rt->find("sliding_window") != nullptr);
 		get_u32_any(tc, rt, "sliding_window", out_cfg.sliding_window);
+		if (mtype == "cohere2" && out_cfg.sliding_window == 0u && !has_sw_key)
+			out_cfg.sliding_window = 4096u;
 		get_f32_any(tc, rt, "rope_local_base_freq", out_cfg.rope_theta_local);
 		if (const JsonValue *rp = find_val_any("rope_parameters"); rp && rp->is_object()) {
 			if (const JsonValue *sa = rp->find("sliding_attention");
@@ -2073,18 +2147,19 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					}
 				} else if (pat->is_number()) {
 					const int64_t period = pat->as_int(0);
-					if (period > 0) {
-						out_cfg.layer_sliding_windows.assign(
-							out_cfg.n_layers, 0u);
-						for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
-							const bool is_full =
-								(((l + 1u) %
-							          static_cast<uint32_t>(period)) ==
-							         0u);
-							out_cfg.layer_sliding_windows[l] =
-								is_full ? 0u
-									: out_cfg.sliding_window;
-						}
+					if (period <= 0) {
+						set_err(err, "invalid non-positive "
+						             "sliding_window_pattern in "
+						             "config.json");
+						return -EINVAL;
+					}
+					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+						const bool is_full =
+							(((l + 1u) %
+						          static_cast<uint32_t>(period)) == 0u);
+						out_cfg.layer_sliding_windows[l] =
+							is_full ? 0u : out_cfg.sliding_window;
 					}
 				}
 			} else if (use_swa_present && use_swa_val) {
@@ -2101,6 +2176,40 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 								out_cfg.sliding_window;
 					}
 				}
+			}
+			if (mtype == "cohere2" && out_cfg.sliding_window > 0u &&
+			    out_cfg.layer_sliding_windows.empty()) {
+				out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+					const bool is_full = (((l + 1u) % 4u) == 0u);
+					out_cfg.layer_sliding_windows[l] =
+						is_full ? 0u : out_cfg.sliding_window;
+				}
+			}
+		}
+		if (out_cfg.arch == ArchKind::Cohere) {
+			out_cfg.use_layer_norm = true;
+			out_cfg.parallel_attn_ffn = true;
+			out_cfg.logit_scale = 0.0625f;
+			if (get_f32_any(tc, rt, "logit_scale", out_cfg.logit_scale)) {
+				if (!std::isfinite(out_cfg.logit_scale) ||
+				    out_cfg.logit_scale <= 0.0f) {
+					set_err(err, "invalid non-positive or non-finite "
+					             "logit_scale in config.json");
+					return -EINVAL;
+				}
+			}
+			bool use_qk_norm = false;
+			get_bool_any(tc, rt, "use_qk_norm", use_qk_norm);
+			if (use_qk_norm) {
+				out_cfg.has_qk_norm = true;
+				out_cfg.qk_norm_per_head_layernorm = true;
+			}
+			if (mtype == "cohere2") {
+				out_cfg.layer_use_rope.assign(out_cfg.n_layers, 1u);
+				for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+					out_cfg.layer_use_rope[l] =
+						out_cfg.is_swa_layer(l) ? 1u : 0u;
 			}
 		}
 		if (out_cfg.arch == ArchKind::Phi3 && out_cfg.layer_sliding_windows.empty() &&
@@ -3496,8 +3605,12 @@ void hf_reconcile_model_config(
 		cfg.tied_embeddings = true;
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
 		if (cfg.layer_kind(l) == LayerKind::FullAttention) {
-			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") != nullptr)
+			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") !=
+			    nullptr) {
 				cfg.has_qk_norm = true;
+				if (cfg.arch == ArchKind::Cohere)
+					cfg.qk_norm_per_head_layernorm = true;
+			}
 			if (cfg.arch != ArchKind::Gemma4) {
 				if (const TensorView *qv = find_tensor("blk." + std::to_string(l) +
 				                                       ".attn_q.weight")) {

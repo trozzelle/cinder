@@ -256,6 +256,10 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "gemma4";
 	case ArchKind::Qwen3Tts:
 		return "qwen3_tts";
+	case ArchKind::MiniMaxM2:
+		return "minimax_m2";
+	case ArchKind::Cohere:
+		return "cohere";
 	}
 
 	return "unknown";

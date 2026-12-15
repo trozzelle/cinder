@@ -47,6 +47,10 @@ enum class ArchKind : uint32_t {
 	Gemma4 =
 		18, /* Google Gemma 4 text (heterogeneous head_dim, k_eq_v, KV sharing, PLE, parallel MoE) */
 	Qwen3Tts = 19, /* Qwen3-TTS 12 Hz dual-track talker + speech tokenizer decoder */
+	MiniMaxM2 =
+		20, /* MiniMax-M2 / M2.5 / M2.7 (full-dim QK-norm, partial RoPE, sigmoid+bias MoE) */
+	Cohere =
+		21, /* Cohere Command-R / Command-R+ / Command-A (LayerNorm, parallel attn+FFN, logit_scale, SWA+NoPE) */
 };
 
 enum class FfnActivation : uint8_t {
@@ -771,6 +775,28 @@ struct ModelConfig {
 		FfnActivation::SwiGlu; /* routed expert activation (GeGluTanh for Gemma 4) */
 	uint32_t gemma4_ple_dim = 0u;  /* > 0: stateless per-layer token embeddings (E2B/E4B) */
 	uint32_t gemma4_ple_vocab_size = 0u; /* rows of per_layer_token_embd (0 -> vocab_size) */
+
+	/* MiniMax-M2 & Cohere Command-R / Command-A orthogonal capabilities */
+	bool qk_norm_full_dim =
+		false; /* RMSNorm across full q_dim / kv_dim pre-reshape (MiniMax-M2) */
+	bool use_layer_norm =
+		false; /* Decoder attn_norm & output_norm use no-bias LayerNorm (Cohere) */
+	bool qk_norm_per_head_layernorm =
+		false; /* Per-head no-bias LayerNorm with 2D [n_heads, head_dim] weight (Command-R+) */
+	bool parallel_attn_ffn =
+		false; /* Shared attn_norm feeds Attn and FFN in parallel; no ffn_norm (Cohere) */
+	float logit_scale =
+		0.0f; /* > 0 && != 1: post-lm_head multiplicative logit scale (Cohere) */
+
+	bool uses_noaux_tc_router() const
+	{
+		return uses_mla() ||
+		       (moe_router_sigmoid && has_router_bias && !moe_router_bias_pre_gate);
+	}
+	bool has_logit_scale() const
+	{
+		return logit_scale > 0.0f && logit_scale != 1.0f;
+	}
 
 	bool is_moe() const { return n_experts > 0u; }
 	uint32_t head_dim_for_layer(uint32_t l) const
