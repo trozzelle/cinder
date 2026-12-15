@@ -281,38 +281,10 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 				                      std::to_string(kDefaultMaxVlmAudiosPerReq) +
 				                      ")");
 			}
-			const JsonValue *ia = p.find("input_audio");
-			const JsonValue *src = (ia && ia->is_object()) ? ia : &p;
-			const JsonValue *data = src->find("data");
-			const JsonValue *fmt = src->find("format");
-			if (!data || !data->is_string() || data->as_string().empty())
-				return reject(err, pat + ".input_audio.data: must be a non-empty "
-				                         "base64 string");
-			std::string hint = "input.wav";
-			if (fmt && !fmt->is_null()) {
-				if (!fmt->is_string() || fmt->as_string().empty())
-					return reject(
-						err, pat + ".input_audio.format: must be a string");
-				hint = "input." + fmt->as_string();
-			}
-			std::vector<uint8_t> raw;
-			std::string ae;
-			if (vision_decode_base64(data->as_string(), raw,
-			                         media.audio_opt->max_raw_bytes, &ae) != 0) {
-				return reject(
-					err,
-					pat + ".input_audio.data: " +
-						(ae.empty() ? std::string("invalid base64") : ae));
-			}
 			DecodedAudio decoded;
-			if (audio_decode_bytes(raw.data(), raw.size(), hint, *media.audio_opt,
-			                       decoded, &ae) != 0) {
-				return reject(err,
-				              pat + ".input_audio: " +
-				                      (ae.empty()
-				                               ? std::string("cannot decode audio")
-				                               : ae));
-			}
+			if (decode_openai_input_audio_part(p, pat, *media.audio_opt, decoded,
+			                                   err) != 0)
+				return -EINVAL;
 			ChatContentPart part;
 			part.kind = ChatContentPart::Kind::Audio;
 			part.audio_index = media.audios.size();
@@ -919,6 +891,120 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 	    parse_openai_sampler_fields(body, out.samplers, err) != 0)
 		return -EINVAL;
 	out.echo = build_echo(body, instructions, out);
+	return 0;
+}
+
+int decode_openai_input_audio_part(const JsonValue &part, const std::string &path,
+                                   const AudioDecodeOptions &audio_opt, DecodedAudio &out,
+                                   std::string &err)
+{
+	const JsonValue *ia = part.find("input_audio");
+	if (ia && !ia->is_null() && !ia->is_object())
+		return reject(err, path + ".input_audio: must be an object");
+	const JsonValue *src = (ia && ia->is_object()) ? ia : &part;
+	const JsonValue *data = src->find("data");
+	const JsonValue *fmt = src->find("format");
+	if (!data || !data->is_string() || data->as_string().empty())
+		return reject(err, path + ".input_audio.data: must be a non-empty base64 string");
+
+	std::string hint = "input.wav";
+	bool has_explicit_fmt = false;
+	if (fmt && !fmt->is_null()) {
+		if (!fmt->is_string())
+			return reject(err, path + ".input_audio.format: must be a string");
+		const std::string &fs = fmt->as_string();
+		if (fs.empty() || fs.size() > 16u) {
+			return reject(
+				err,
+				path + ".input_audio.format: must be 1-16 alphanumeric characters");
+		}
+		std::string lower_fmt;
+		lower_fmt.reserve(fs.size());
+		for (unsigned char c : fs) {
+			const bool is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			                      (c >= '0' && c <= '9');
+			if (!is_alnum) {
+				return reject(
+					err,
+					path + ".input_audio.format: must contain only ASCII "
+					       "alphanumeric characters (e.g. wav, mp3, flac)");
+			}
+			lower_fmt.push_back(
+				static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+		}
+		hint = "input." + lower_fmt;
+		has_explicit_fmt = true;
+	}
+
+	std::string_view payload(data->as_string());
+	auto starts_with_ci = [](std::string_view s, std::string_view prefix) {
+		if (s.size() < prefix.size())
+			return false;
+		for (size_t i = 0u; i < prefix.size(); ++i) {
+			unsigned char a = static_cast<unsigned char>(s[i]);
+			unsigned char b = static_cast<unsigned char>(prefix[i]);
+			if (a >= 'A' && a <= 'Z')
+				a = static_cast<unsigned char>(a - 'A' + 'a');
+			if (b >= 'A' && b <= 'Z')
+				b = static_cast<unsigned char>(b - 'A' + 'a');
+			if (a != b)
+				return false;
+		}
+		return true;
+	};
+	if (starts_with_ci(payload, "data:")) {
+		const size_t comma = payload.find(',');
+		if (comma == std::string_view::npos) {
+			return reject(err,
+			              path + ".input_audio.data: malformed data URI (missing ',')");
+		}
+		std::string hdr;
+		hdr.reserve(comma - 5u);
+		for (size_t i = 5u; i < comma; ++i) {
+			unsigned char c = static_cast<unsigned char>(payload[i]);
+			hdr.push_back(
+				static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+		}
+		if (hdr.rfind("audio/", 0u) != 0u) {
+			return reject(err, path + ".input_audio.data: data URI must have an "
+			                          "audio/* MIME type");
+		}
+		if (hdr.size() < 7u || hdr.compare(hdr.size() - 7u, 7u, ";base64") != 0) {
+			return reject(err, path + ".input_audio.data: data URI must be base64 "
+			                          "encoded (;base64)");
+		}
+		if (!has_explicit_fmt) {
+			const size_t semi = hdr.find(';');
+			const std::string subtype = hdr.substr(
+				6u, semi == std::string::npos ? std::string::npos : semi - 6u);
+			if (subtype == "wav" || subtype == "x-wav" || subtype == "wave")
+				hint = "input.wav";
+			else if (subtype == "mpeg" || subtype == "mp3")
+				hint = "input.mp3";
+			else if (subtype == "flac" || subtype == "x-flac")
+				hint = "input.flac";
+			else if (subtype == "mp4" || subtype == "m4a" || subtype == "x-m4a")
+				hint = "input.m4a";
+			else if (subtype == "ogg")
+				hint = "input.ogg";
+		}
+		payload = payload.substr(comma + 1u);
+		if (payload.empty()) {
+			return reject(
+				err, path + ".input_audio.data: must be a non-empty base64 string");
+		}
+	}
+
+	std::vector<uint8_t> raw;
+	std::string ae;
+	if (vision_decode_base64(payload, raw, audio_opt.max_raw_bytes, &ae) != 0) {
+		return reject(err, path + ".input_audio.data: " +
+		                           (ae.empty() ? std::string("invalid base64") : ae));
+	}
+	if (audio_decode_bytes(raw.data(), raw.size(), hint, audio_opt, out, &ae) != 0) {
+		return reject(err, path + ".input_audio: " +
+		                           (ae.empty() ? std::string("cannot decode audio") : ae));
+	}
 	return 0;
 }
 

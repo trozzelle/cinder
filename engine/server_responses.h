@@ -59,6 +59,15 @@ struct OpenAiSamplerFields {
 /* Reads the controls above from a request body: -EINVAL with a message naming the field when one has the wrong type. */
 int parse_openai_sampler_fields(const JsonValue &body, OpenAiSamplerFields &out, std::string &err);
 
+/*
+ * Validates and decodes an OpenAI `input_audio` content part (`{"input_audio": {"data": ..., "format": ...}}`
+ * or flattened `{"data": ..., "format": ...}`). Accepts raw base64 or an optional `data:audio/...;base64,`
+ * URI prefix; validates `format` as 1..16 ASCII alphanumeric characters (`[A-Za-z0-9]`).
+ */
+int decode_openai_input_audio_part(const JsonValue &part, const std::string &path,
+                                   const AudioDecodeOptions &audio_opt, DecodedAudio &out,
+                                   std::string &err);
+
 /* `text.format`: plain text, a JSON object, or JSON matching a schema (a grammar constrains the output). */
 struct ResponsesTextFormat {
 	enum class Kind : uint8_t {

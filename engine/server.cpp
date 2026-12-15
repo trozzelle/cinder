@@ -1397,51 +1397,11 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 							      ")";
 							return -EINVAL;
 						}
-						const JsonValue *ia = part.find("input_audio");
-						const JsonValue *src =
-							(ia && ia->is_object()) ? ia : &part;
-						const JsonValue *data = src->find("data");
-						const JsonValue *fmt = src->find("format");
-						if (!data || !data->is_string() ||
-						    data->as_string().empty()) {
-							err = at + ".input_audio.data: must be a "
-							           "non-empty base64 string";
-							return -EINVAL;
-						}
-						std::string hint = "input.wav";
-						if (fmt && !fmt->is_null()) {
-							if (!fmt->is_string() ||
-							    fmt->as_string().empty()) {
-								err = at +
-								      ".input_audio.format: must "
-								      "be a string";
-								return -EINVAL;
-							}
-							hint = "input." + fmt->as_string();
-						}
-						std::vector<uint8_t> raw;
-						std::string ae;
-						if (vision_decode_base64(data->as_string(), raw,
-						                         audio_opt->max_raw_bytes,
-						                         &ae) != 0) {
-							err = at + ".input_audio.data: " +
-							      (ae.empty()
-							               ? std::string(
-										 "invalid base64")
-							               : ae);
-							return -EINVAL;
-						}
 						DecodedAudio decoded;
-						if (audio_decode_bytes(raw.data(), raw.size(), hint,
-						                       *audio_opt, decoded,
-						                       &ae) != 0) {
-							err = at + ".input_audio: " +
-							      (ae.empty()
-							               ? std::string("cannot "
-							                             "decode audio")
-							               : ae);
+						if (decode_openai_input_audio_part(
+							    part, at, *audio_opt, decoded, err) !=
+						    0)
 							return -EINVAL;
-						}
 						ChatContentPart ap;
 						ap.kind = ChatContentPart::Kind::Audio;
 						ap.audio_index = ing.audios.size();
@@ -2920,6 +2880,7 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				}
 				zero_copy_.store(false, std::memory_order_release);
 				vision_capable_.store(false, std::memory_order_release);
+				audio_vlm_capable_.store(false, std::memory_order_release);
 				audio_capable_.store(true, std::memory_order_release);
 				tts_capable_.store(false, std::memory_order_release);
 				return 0;
@@ -3044,6 +3005,7 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				}
 				zero_copy_.store(false, std::memory_order_release);
 				vision_capable_.store(false, std::memory_order_release);
+				audio_vlm_capable_.store(false, std::memory_order_release);
 				audio_capable_.store(false, std::memory_order_release);
 				tts_capable_.store(true, std::memory_order_release);
 				return 0;

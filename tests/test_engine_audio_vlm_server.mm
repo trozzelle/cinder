@@ -755,6 +755,48 @@ void test_http_audio_vlm_server(const fs::path &audio_model_dir, const fs::path 
 				b64_1 + "\",\"format\":\"wav\"}}]}]}");
 		CHECK_MSG(sys_audio.status == 400, sys_audio.body);
 
+		/* Data-URI prefix accepted on both /v1/chat/completions and /v1/responses */
+		HttpResp chat_uri =
+			http_req(so.port, "POST", "/v1/chat/completions",
+		                 "{\"model\":\"default\",\"max_tokens\":2,\"temperature\":0,"
+		                 "\"messages\":[{\"role\":\"user\",\"content\":["
+		                 "{\"type\":\"input_audio\",\"input_audio\":{\"data\":"
+		                 "\"data:audio/wav;base64," +
+		                         b64_1 + "\",\"format\":\"WAV\"}}]}]}");
+		CHECK_MSG(chat_uri.status == 200, chat_uri.body);
+
+		HttpResp resp_uri =
+			http_req(so.port, "POST", "/v1/responses",
+		                 "{\"model\":\"default\",\"max_output_tokens\":2,\"temperature\":0,"
+		                 "\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":["
+		                 "{\"type\":\"input_audio\",\"input_audio\":{\"data\":"
+		                 "\"data:audio/wav;base64," +
+		                         b64_1 + "\"}}]}]}");
+		CHECK_MSG(resp_uri.status == 200, resp_uri.body);
+
+		/* Invalid format tags and non-audio data URIs rejected with HTTP 400 */
+		HttpResp bad_fmt = http_req(
+			so.port, "POST", "/v1/chat/completions",
+			"{\"model\":\"default\",\"messages\":[{\"role\":\"user\",\"content\":["
+			"{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" +
+				b64_1 + "\",\"format\":\"../wav\"}}]}]}");
+		CHECK_MSG(bad_fmt.status == 400, bad_fmt.body);
+
+		HttpResp long_fmt = http_req(
+			so.port, "POST", "/v1/responses",
+			"{\"model\":\"default\",\"input\":[{\"type\":\"message\",\"role\":\"user\","
+			"\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" +
+				b64_1 + "\",\"format\":\"abcdefghijklmnopq\"}}]}]}");
+		CHECK_MSG(long_fmt.status == 400, long_fmt.body);
+
+		HttpResp bad_uri = http_req(
+			so.port, "POST", "/v1/chat/completions",
+			"{\"model\":\"default\",\"messages\":[{\"role\":\"user\",\"content\":["
+			"{\"type\":\"input_audio\",\"input_audio\":{\"data\":"
+			"\"data:image/png;base64," +
+				b64_1 + "\",\"format\":\"wav\"}}]}]}");
+		CHECK_MSG(bad_uri.status == 400, bad_uri.body);
+
 		srv.stop();
 	}
 
