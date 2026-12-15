@@ -564,7 +564,7 @@ private:
 			return -ENOMEM;
 		_Float16 *dst = static_cast<_Float16 *>([out contents]);
 		for (size_t i = 0u; i < v.size(); ++i)
-			dst[i] = static_cast<_Float16>(v[i]);
+			dst[i] = static_cast<_Float16>(std::clamp(v[i], -65504.0f, 65504.0f));
 		if (count_weight)
 			weight_bytes_ += bytes;
 		return 0;

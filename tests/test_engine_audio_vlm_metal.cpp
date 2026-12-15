@@ -414,6 +414,24 @@ void run_parity_case(const std::string &dir, const char *label)
 		check_parity(out_cpu, out_mtl, label);
 	}
 
+	/* max_soft_tokens truncation parity (exercises t2_raw > max_soft_tokens stride) */
+	{
+		AudioVlmConfig trunc_cfg = cfg.audio_vlm;
+		trunc_cfg.max_soft_tokens = 3u;
+		auto cpu_tr = create_cpu_audio_vlm_backend();
+		auto mtl_tr = create_metal_audio_vlm_backend();
+		CHECK(cpu_tr->init(*store, trunc_cfg, &err) == 0,
+		      (std::string(label) + ": cpu trunc init failed: " + err).c_str());
+		CHECK(mtl_tr->init(*store, trunc_cfg, &err) == 0,
+		      (std::string(label) + ": metal trunc init failed: " + err).c_str());
+		auto pcm_tr = make_sine_pcm(6400u, 440.0f);
+		AudioVlmOutput oc_tr, om_tr;
+		CHECK(cpu_tr->encode(pcm_tr.data(), pcm_tr.size(), oc_tr, &err) == 0, label);
+		CHECK(mtl_tr->encode(pcm_tr.data(), pcm_tr.size(), om_tr, &err) == 0, label);
+		CHECK(oc_tr.n_tokens == 3u && om_tr.n_tokens == 3u, "truncated token count");
+		check_parity(oc_tr, om_tr, (std::string(label) + "_trunc").c_str());
+	}
+
 	/* Error paths */
 	std::vector<float> bad = make_sine_pcm(1600u, 300.0f);
 	bad[42] = std::numeric_limits<float>::quiet_NaN();
