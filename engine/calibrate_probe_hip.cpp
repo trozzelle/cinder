@@ -188,6 +188,11 @@ struct ProbeCtx {
 
 	void teardown()
 	{
+		/* Always drain in-flight stream copies before destroying TB5/device buffers. */
+		if (stream)
+			(void)sync_stream();
+		/* Reset HipQuantRegistry before dev_allocs cleanup so registry-owned buffers are freed once. */
+		quant_reg.reset();
 		if (tb5_buf) {
 			(void)macrdna_metal_buf_destroy(tb5_buf);
 			tb5_buf = nullptr;
@@ -201,7 +206,6 @@ struct ProbeCtx {
 			macrdna_metal_ctx_destroy(mctx);
 			mctx = nullptr;
 		}
-		quant_reg.reset();
 		if (sync_ev && api.hipEventDestroy) {
 			(void)api.hipEventDestroy(sync_ev);
 			sync_ev = nullptr;
@@ -616,6 +620,19 @@ int measure_tb5_buf(ProbeCtx &ctx,
 		return (rc != 0) ? rc : -EINVAL;
 	}
 
+	/* Use device-address DART GTT DMA (memcpy_d2d) when r9700_gpuva is mapped, matching HipBackend::copy_vram_and_shared. */
+	void *shared_gpu_ptr = (info.r9700_gpuva != 0u)
+	                               ? reinterpret_cast<void *>(static_cast<uintptr_t>(info.r9700_gpuva))
+	                               : nullptr;
+	auto copy_shared_to_dev = [&](size_t bytes) -> hipError_t {
+		return shared_gpu_ptr ? ctx.memcpy_d2d(dev_buf, shared_gpu_ptr, bytes)
+		                      : ctx.memcpy_h2d(dev_buf, info.cpu_ptr, bytes);
+	};
+	auto copy_dev_to_shared = [&](size_t bytes) -> hipError_t {
+		return shared_gpu_ptr ? ctx.memcpy_d2d(shared_gpu_ptr, dev_buf, bytes)
+		                      : ctx.memcpy_d2h(info.cpu_ptr, dev_buf, bytes);
+	};
+
 	constexpr size_t kRttBytes    = 4096u;
 	constexpr int    kRttWarmup   = 4;
 	const int        rtt_timed    = quick ? 8 : 16;
@@ -627,10 +644,11 @@ int measure_tb5_buf(ProbeCtx &ctx,
 	for (int i = 0; i < kRttWarmup + rtt_timed; ++i) {
 		const auto t0 = std::chrono::steady_clock::now();
 		if (macrdna_metal_buf_sync_to_r9700(buf, 0u, kRttBytes) != 0 ||
-		    ctx.memcpy_h2d(dev_buf, info.cpu_ptr, kRttBytes) != kHipSuccess ||
-		    ctx.memcpy_d2h(info.cpu_ptr, dev_buf, kRttBytes) != kHipSuccess ||
+		    copy_shared_to_dev(kRttBytes) != kHipSuccess ||
+		    copy_dev_to_shared(kRttBytes) != kHipSuccess ||
 		    ctx.sync_stream() != 0 ||
 		    macrdna_metal_buf_sync_to_metal(buf, 0u, kRttBytes) != 0) {
+			(void)ctx.sync_stream();
 			set_err(err, "TB5 4 KiB RTT probe failed");
 			return -EIO;
 		}
@@ -645,8 +663,9 @@ int measure_tb5_buf(ProbeCtx &ctx,
 	for (int i = 0; i < kBulkWarmup + bulk_timed; ++i) {
 		const auto t0 = std::chrono::steady_clock::now();
 		if (macrdna_metal_buf_sync_to_r9700(buf, 0u, bulk_bytes) != 0 ||
-		    ctx.memcpy_h2d(dev_buf, info.cpu_ptr, bulk_bytes) != kHipSuccess ||
+		    copy_shared_to_dev(bulk_bytes) != kHipSuccess ||
 		    ctx.sync_stream() != 0) {
+			(void)ctx.sync_stream();
 			set_err(err, "TB5 16 MiB H2D probe failed");
 			return -EIO;
 		}
@@ -661,9 +680,10 @@ int measure_tb5_buf(ProbeCtx &ctx,
 	d2h_s.reserve(static_cast<size_t>(bulk_timed));
 	for (int i = 0; i < kBulkWarmup + bulk_timed; ++i) {
 		const auto t0 = std::chrono::steady_clock::now();
-		if (ctx.memcpy_d2h(info.cpu_ptr, dev_buf, bulk_bytes) != kHipSuccess ||
+		if (copy_dev_to_shared(bulk_bytes) != kHipSuccess ||
 		    ctx.sync_stream() != 0 ||
 		    macrdna_metal_buf_sync_to_metal(buf, 0u, bulk_bytes) != 0) {
+			(void)ctx.sync_stream();
 			set_err(err, "TB5 16 MiB D2H probe failed");
 			return -EIO;
 		}

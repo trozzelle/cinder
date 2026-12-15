@@ -26,10 +26,11 @@ bool        parse_calibrate_device_target(std::string_view s, CalibrateDeviceTar
 const char *calibrate_device_target_name(CalibrateDeviceTarget d);
 
 struct CalibrateProbeOptions {
-	CalibrateDeviceTarget device       = CalibrateDeviceTarget::Auto;
-	bool                  quick        = false;
-	bool                  skip_host    = false; /* true when only probing a model */
-	EngineOptions         engine_opts;          /* non-empty model_path triggers model probe */
+	CalibrateDeviceTarget device        = CalibrateDeviceTarget::Auto;
+	bool                  quick         = false;
+	bool                  skip_host     = false; /* true when only probing a model */
+	bool                  mode_explicit = false; /* true when caller explicitly passed --mode */
+	EngineOptions         engine_opts;           /* non-empty model_path triggers model probe */
 };
 
 struct CalibrateProbeOutput {
@@ -48,6 +49,9 @@ struct CalibrateProbeOutput {
  *   - Measures 64 MiB shared-memory blit bandwidth (GB/s)
  *   - Measures production F16 4096x4096 GEMM via MetalQuantRegistry (WMMA + Metal 4 MPP)
  */
+/* Lightweight check for Apple10 Metal 4 capability (used when --skip-host-probe runs a model sweep). */
+bool probe_metal4_apple10_support();
+
 int run_metal_host_probe(bool quick,
                          CalibrationHostFingerprint &host_out,
                          CalibrationMetalMeasurements &out,

@@ -194,6 +194,31 @@ id<MTLLibrary> load_optional_metal4_library(id<MTLDevice> dev)
 
 } /* namespace */
 
+bool probe_metal4_apple10_support()
+{
+	macrdna_metal_ctx_t *mctx = nullptr;
+	if (macrdna_metal_ctx_create(&mctx) != 0 || mctx == nullptr) {
+		if (mctx != nullptr)
+			macrdna_metal_ctx_destroy(mctx);
+		return false;
+	}
+	MctxGuard mctx_guard(mctx);
+	bool supported = false;
+	@autoreleasepool {
+		void *raw_dev = macrdna_metal_ctx_mtl_device(mctx);
+		if (raw_dev != nullptr) {
+			id<MTLDevice> dev = (__bridge id<MTLDevice>)raw_dev;
+#if defined(__MAC_26_0)
+			if (@available(macOS 26.0, *))
+				supported = [dev supportsFamily:MTLGPUFamilyApple10];
+#else
+			(void)dev;
+#endif
+		}
+	}
+	return supported;
+}
+
 int run_metal_host_probe(bool quick,
                          CalibrationHostFingerprint &host_out,
                          CalibrationMetalMeasurements &out,
@@ -231,7 +256,8 @@ int run_metal_host_probe(bool quick,
 	host_out.metal_probed    = true;
 	host_out.metal_device    = dinfo.name;
 	host_out.metal_ws_bytes  = dinfo.recommended_max_working_set_bytes;
-	host_out.supports_metal4 = (dinfo.supports_metal4 != 0u);
+	/* Only Apple10 GPUs on macOS 26+ support MetalBackend's Metal 4 MPP companion library. */
+	host_out.supports_metal4 = false;
 
 	@autoreleasepool {
 		void *raw_dev   = macrdna_metal_ctx_mtl_device(mctx);

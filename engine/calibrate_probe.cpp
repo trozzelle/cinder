@@ -123,20 +123,38 @@ int run_model_probe(const CalibrateProbeOptions &opts,
 	const uint32_t target_ctx       = (eopts.context_len > 0u) ? eopts.context_len : 2048u;
 	eopts.context_len               = std::min(native_ctx, std::max<uint32_t>(target_ctx, 256u));
 
-	if (eopts.auto_mode) {
-		if (opts.device == CalibrateDeviceTarget::Metal) {
+	if (!opts.mode_explicit) {
+		/* Route --calibrate-device onto EngineOptions when --mode was not explicitly set. */
+		switch (opts.device) {
+		case CalibrateDeviceTarget::Metal:
 			eopts.auto_mode = false;
 			eopts.mode      = ExecMode::SingleMetal;
-		} else if (opts.device == CalibrateDeviceTarget::Hip) {
+			break;
+		case CalibrateDeviceTarget::Hip:
 			eopts.auto_mode = false;
 			eopts.mode      = ExecMode::SingleHip;
+			break;
+		case CalibrateDeviceTarget::Both: {
+			uint64_t hip_total = 0u, hip_free = 0u;
+			if (!probe_hip_device_vram(eopts.hip_lib_path, hip_total, hip_free)) {
+				set_err(err, "--calibrate-device both requires an attached R9700/HIP device");
+				return -ENODEV;
+			}
+			eopts.auto_mode   = true;
+			eopts.auto_policy = AutoPolicy::UnifiedFirst;
+			break;
+		}
+		case CalibrateDeviceTarget::Auto:
+			eopts.auto_mode = true;
+			break;
 		}
 	}
 
 	const bool is_hip_mode =
-		(!eopts.auto_mode && (eopts.mode == ExecMode::SingleHip ||
-		                      eopts.mode == ExecMode::PrefillDecode ||
-		                      eopts.mode == ExecMode::PrefillAccel));
+		(!eopts.auto_mode &&
+		 (eopts.mode == ExecMode::SingleHip ||
+		  ((eopts.mode == ExecMode::PrefillDecode || eopts.mode == ExecMode::PrefillAccel) &&
+		   eopts.prefill_gpu == GpuChoice::Hip)));
 	const bool is_cpu_mode = (!eopts.auto_mode && eopts.mode == ExecMode::SingleCpu);
 
 	std::vector<uint32_t> chunk_candidates;
@@ -185,20 +203,29 @@ int run_model_probe(const CalibrateProbeOptions &opts,
 	}
 
 	const ExecMode actual_mode = engine.options().mode;
-	const bool actual_hip = (actual_mode == ExecMode::SingleHip ||
-	                         actual_mode == ExecMode::PrefillDecode ||
-	                         actual_mode == ExecMode::PrefillAccel);
+	/* Attribute chunk samples strictly to the backend that actually executes benchmark_prefill_chunk. */
+	const bool prefill_on_hip =
+		(actual_mode == ExecMode::SingleHip) ||
+		(actual_mode == ExecMode::PrefillDecode &&
+		 engine.options().prefill_gpu == GpuChoice::Hip);
+	const bool prefill_on_metal =
+		(actual_mode == ExecMode::SingleMetal) ||
+		(actual_mode == ExecMode::PrefillDecode &&
+		 engine.options().prefill_gpu == GpuChoice::Metal) ||
+		(actual_mode == ExecMode::PrefillAccel &&
+		 engine.options().decode_gpu == GpuChoice::Metal);
 	const bool actual_metal = (actual_mode == ExecMode::SingleMetal);
 	out.device = (actual_mode == ExecMode::SingleCpu) ? "cpu"
-	             : actual_hip                         ? "hip"
-	             : actual_metal                       ? "metal"
-	                                                  : "both";
+	             : (actual_mode == ExecMode::SingleHip) ? "hip"
+	             : actual_metal                         ? "metal"
+	                                                    : "both";
 
 	const uint32_t vocab = std::max<uint32_t>(1u, engine.config().vocab_size);
-	const uint32_t prompt_len = std::min<uint32_t>(
-		engine.options().context_len,
+	const uint32_t max_chunk_cand = valid_chunks.empty() ? kDefaultPrefillChunk : valid_chunks.back();
+	const uint32_t base_prompt =
 		is_cpu_mode ? std::min<uint32_t>(64u, engine.options().context_len)
-		            : (opts.quick ? 512u : 1024u));
+		            : std::max<uint32_t>(opts.quick ? 512u : 1024u, max_chunk_cand);
+	const uint32_t prompt_len = std::min<uint32_t>(engine.options().context_len, base_prompt);
 	std::vector<int32_t> prompt_tokens(prompt_len, 0);
 	for (uint32_t i = 0u; i < prompt_len; ++i)
 		prompt_tokens[i] = static_cast<int32_t>((i * 131u + 7u) % vocab);
@@ -222,9 +249,9 @@ int run_model_probe(const CalibrateProbeOptions &opts,
 			continue;
 		}
 		const double tps = static_cast<double>(prompt_len) / (median_ms * 1.0e-3);
-		if (actual_hip)
+		if (prefill_on_hip)
 			out.hip_chunk_samples.push_back({c, tps});
-		else
+		else if (prefill_on_metal || actual_mode == ExecMode::SingleCpu)
 			out.metal_chunk_samples.push_back({c, tps});
 		if (tps > best_tps) {
 			best_tps   = tps;
@@ -318,6 +345,11 @@ int run_calibrate_probe(const CalibrateProbeOptions &opts,
 {
 	out = CalibrateProbeOutput{};
 
+	if (opts.skip_host && opts.engine_opts.model_path.empty()) {
+		set_err(err, "--skip-host-probe requires --model <path>");
+		return -EINVAL;
+	}
+
 	if (!opts.skip_host) {
 		out.has_host = true;
 		out.host     = detect_local_host_fingerprint(false, "", 0u, 0u);
@@ -361,6 +393,10 @@ int run_calibrate_probe(const CalibrateProbeOptions &opts,
 		}
 	} else {
 		out.host = detect_local_host_fingerprint(false, "", 0u, 0u);
+		if (opts.device != CalibrateDeviceTarget::Hip &&
+		    (!opts.mode_explicit || opts.engine_opts.mode != ExecMode::SingleCpu)) {
+			out.host.supports_metal4 = probe_metal4_apple10_support();
+		}
 	}
 
 	if (!opts.engine_opts.model_path.empty()) {

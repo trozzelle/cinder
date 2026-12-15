@@ -468,6 +468,8 @@ int main(int argc, char **argv)
 	bool calibrate_quick = false;
 	bool calibrate_skip_host = false;
 	bool calibrate_json = false;
+	bool calibrate_device_set = false;
+	bool mode_flag_seen = false;
 	CalibrateDeviceTarget calibrate_device = CalibrateDeviceTarget::Auto;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
@@ -484,6 +486,8 @@ int main(int argc, char **argv)
 			print_usage(argv[0]);
 			return 0;
 		}
+		if (arg == "--mode")
+			mode_flag_seen = true;
 		int shared = cli::try_parse_engine_flag(argc, argv, i, opts, cli_state);
 		if (shared < 0)
 			return 2;
@@ -646,6 +650,7 @@ int main(int argc, char **argv)
 				             v ? v : "");
 				return 2;
 			}
+			calibrate_device_set = true;
 		} else if (arg == "--quick") {
 			calibrate_quick = true;
 		} else if (arg == "--skip-host-probe") {
@@ -661,12 +666,20 @@ int main(int argc, char **argv)
 
 	cli::finalize_engine_options(opts, cli_state);
 
+	if (!calibrate_probe &&
+	    (calibrate_device_set || calibrate_quick || calibrate_skip_host || calibrate_json)) {
+		std::fprintf(stderr,
+		             "Error: --calibrate-device/--quick/--skip-host-probe/--json require --calibrate-probe\n");
+		return 2;
+	}
+
 	if (calibrate_probe) {
 		CalibrateProbeOptions popts;
-		popts.device      = calibrate_device;
-		popts.quick       = calibrate_quick;
-		popts.skip_host   = calibrate_skip_host;
-		popts.engine_opts = opts;
+		popts.device        = calibrate_device;
+		popts.quick         = calibrate_quick;
+		popts.skip_host     = calibrate_skip_host;
+		popts.mode_explicit = mode_flag_seen;
+		popts.engine_opts   = opts;
 		popts.engine_opts.no_calibration = true;
 		CalibrateProbeOutput pout;
 		std::string perr;

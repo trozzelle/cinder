@@ -99,6 +99,7 @@ void test_cpu_synthetic_model_probe_and_solver()
 
 	CalibrateProbeOptions popts;
 	popts.skip_host               = true;
+	popts.mode_explicit           = true;
 	popts.quick                   = true;
 	popts.engine_opts.model_path  = gguf_path;
 	popts.engine_opts.auto_mode   = false;
@@ -143,6 +144,61 @@ void test_hip_probe_missing_lib_returns_enodev()
 	CHECK(!err.empty());
 }
 
+void test_round1_validation_and_benchmark_edges()
+{
+	/* 1. --skip-host-probe without --model returns -EINVAL */
+	{
+		CalibrateProbeOptions popts;
+		popts.skip_host = true;
+		CalibrateProbeOutput pout;
+		std::string err;
+		CHECK(run_calibrate_probe(popts, pout, &err) == -EINVAL);
+		CHECK(!err.empty());
+	}
+
+	/* 2. --calibrate-device both with missing HIP library fails with -ENODEV even with skip_host */
+	{
+		const std::string gguf_path = test_synth::write_cycle_model(79u, 8u, false, "cal_both");
+		CalibrateProbeOptions popts;
+		popts.skip_host                = true;
+		popts.mode_explicit            = false;
+		popts.device                   = CalibrateDeviceTarget::Both;
+		popts.engine_opts.model_path   = gguf_path;
+		popts.engine_opts.hip_lib_path = "/nonexistent/libamdhip64.dylib";
+		CalibrateProbeOutput pout;
+		std::string err;
+		const int rc = run_calibrate_probe(popts, pout, &err);
+		(void)::unlink(gguf_path.c_str());
+		CHECK(rc == -ENODEV);
+	}
+
+	/* 3. DualGpuEngine benchmark validation and MatmulPath RAII restore on -ENOTSUP */
+	{
+		const std::string gguf_path = test_synth::write_cycle_model(81u, 8u, false, "cal_bench");
+		EngineOptions eopts;
+		eopts.model_path             = gguf_path;
+		eopts.mode                   = ExecMode::SingleCpu;
+		eopts.context_len            = 64u;
+		eopts.prefill_chunk          = 16u;
+		eopts.prefill_chunk_explicit = true;
+		eopts.no_calibration         = true;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(eopts, &err) == 0);
+		double ms = 0.0;
+		/* Invalid params */
+		CHECK(eng.benchmark_prefill_chunk({}, 16u, MatmulPath::Auto, 0u, 1u, ms, &err) == -EINVAL);
+		CHECK(eng.benchmark_prefill_chunk({1, 2}, 32u, MatmulPath::Auto, 0u, 1u, ms, &err) == -EINVAL);
+		CHECK(eng.benchmark_verify_window({1, 2}, 0u, 0u, 1u, ms, &err) == -EINVAL);
+		/* Unsupported MatmulPath::Mpp on CPU returns -ENOTSUP and restores Auto so subsequent call succeeds */
+		CHECK(eng.benchmark_prefill_chunk({1, 2, 3, 4}, 4u, MatmulPath::Mpp, 0u, 1u, ms, &err) == -ENOTSUP);
+		CHECK(eng.benchmark_prefill_chunk({1, 2, 3, 4}, 4u, MatmulPath::Auto, 0u, 1u, ms, &err) == 0);
+		CHECK(ms > 0.0);
+		eng.shutdown();
+		(void)::unlink(gguf_path.c_str());
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -151,6 +207,7 @@ int main()
 	test_probe_json_roundtrip();
 	test_cpu_synthetic_model_probe_and_solver();
 	test_hip_probe_missing_lib_returns_enodev();
+	test_round1_validation_and_benchmark_edges();
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "test_engine_calibrate_probe: %d failure(s)\n", g_failures);
