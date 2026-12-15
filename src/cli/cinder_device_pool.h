@@ -99,11 +99,20 @@ struct ChildProcessOps {
 	 * waiting for a child abort promptly (returning -ECANCELED) instead of for minutes.
 	 */
 	std::function<void()> cancel_spawns;
+	/*
+	 * Optional: keeps production PosixChildOptions calibration forwarding synchronized across
+	 * DevicePoolManager::init() and reload_config().
+	 */
+	std::function<void(const std::string &calibration_path, bool no_calibration)>
+		update_calibration_options;
 };
 
 struct PosixChildOptions {
-	uint32_t stop_grace_ms      = 10000u; /* SIGTERM -> SIGKILL grace period */
-	uint32_t startup_timeout_ms = 0u;     /* 0 = max(120 s, 30 s + 6 s per GiB of planned memory), capped at 900 s */
+	uint32_t stop_grace_ms = 10000u; /* SIGTERM -> SIGKILL grace period */
+	uint32_t startup_timeout_ms =
+		0u; /* 0 = max(120 s, 30 s + 6 s per GiB of planned memory), capped at 900 s */
+	std::string calibration_path; /* forwarded as --calibration when non-empty */
+	bool no_calibration = false;  /* forwarded as --no-calibration when true */
 };
 
 /*
@@ -130,9 +139,10 @@ std::string read_child_log_tail(const std::string &runtime_dir,
 /* cinder-serve arguments (without argv[0]) that realize `plan` for `model`: the placement the
  * pool budgeted for (mode, GPUs, split layer, expert ratio, context) is always passed explicitly
  * and taken from the plan alone, never `--mode auto`. */
-std::vector<std::string> build_child_serve_args(const RouterModelConfig &model,
-						const FitPlan &plan,
-						const std::string &port_file);
+std::vector<std::string> build_child_serve_args(const RouterModelConfig &model, const FitPlan &plan,
+                                                const std::string &port_file,
+                                                const std::string &calibration_path = {},
+                                                bool no_calibration = false);
 
 class DevicePoolManager;
 
@@ -303,9 +313,10 @@ private:
 	bool                    initialized_   = false;
 	bool                    shutting_down_ = false;
 	HardwareProfile         hw_;
-	AutoPolicy              policy_               = AutoPolicy::HipFirst;
-	uint32_t                max_loaded_           = 0u;
-	uint32_t                default_idle_ttl_sec_ = 0u;
+	AutoPolicy policy_ = AutoPolicy::HipFirst;
+	uint32_t max_loaded_ = 0u;
+	uint32_t default_idle_ttl_sec_ = 0u;
+	float calibrated_hip_split_ratio_ = 0.0f;
 	std::vector<std::unique_ptr<Slot>> slots_;
 	std::map<std::string, Slot *>      by_id_;
 	uint64_t                evictions_total_       = 0u;
