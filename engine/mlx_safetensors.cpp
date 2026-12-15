@@ -1077,6 +1077,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		if (cfg.arch == ArchKind::Whisper) {
 			if (!hf_map_whisper_tensor_name(raw_name, canon))
 				continue;
+		} else if (cfg.arch == ArchKind::Parakeet) {
+			if (!hf_map_parakeet_tensor_name(raw_name, canon))
+				continue;
 		} else if (cfg.arch == ArchKind::Qwen3Tts) {
 			if (!hf_map_qwen3_tts_tensor_name(raw_name, canon))
 				continue;

@@ -46,6 +46,21 @@ int audio_compute_gemma4_mel(const float *pcm, size_t n_samples, uint32_t sample
                              std::vector<float> &out_mel_tf, uint32_t &out_frames,
                              std::string *err = nullptr);
 
+/*
+ * Compute NeMo / Parakeet log-Mel spectrogram over mono FP32 PCM samples.
+ * Applies pre-emphasis, center constant zero-padding (n_fft / 2), periodic or
+ * symmetric Hann window of `win_length` centered inside `n_fft`, radix-2 FFT
+ * power spectrum, Slaney Mel filterbank, natural log ln(mel + log_zero_guard_value)
+ * (when `apply_log=true`), and optional per-feature mean/std normalization.
+ * Output shape: [n_mels, out_frames] row-major FP32.
+ */
+int audio_compute_nemo_log_mel(const float *pcm, size_t n_samples, uint32_t sample_rate,
+                               uint32_t n_mels, uint32_t n_fft, uint32_t win_length,
+                               uint32_t hop_length, float preemph, float log_zero_guard_value,
+                               bool normalize_per_feature, bool periodic_window,
+                               std::vector<float> &out_mel, uint32_t &out_frames,
+                               std::string *err = nullptr, bool apply_log = true);
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_AUDIO_MEL_H */

@@ -13,6 +13,7 @@
 
 #include "audio_config.h"
 #include "audio_vlm_config.h"
+#include "parakeet_config.h"
 #include "tts_config.h"
 
 #include <cmath>
@@ -52,6 +53,7 @@ enum class ArchKind : uint32_t {
 		20, /* MiniMax-M2 / M2.5 / M2.7 (full-dim QK-norm, partial RoPE, sigmoid+bias MoE) */
 	Cohere =
 		21, /* Cohere Command-R / Command-R+ / Command-A (LayerNorm, parallel attn+FFN, logit_scale, SWA+NoPE) */
+	Parakeet = 22, /* NVIDIA Parakeet FastConformer-TDT speech-to-text */
 };
 
 enum class FfnActivation : uint8_t {
@@ -722,6 +724,8 @@ struct ModelConfig {
 	EncoderParams encoder;
 	/* Dedicated Whisper speech-to-text parameters (arch == ArchKind::Whisper) */
 	WhisperConfig whisper;
+	/* Dedicated Parakeet FastConformer-TDT parameters (arch == ArchKind::Parakeet) */
+	ParakeetConfig parakeet;
 	/* Dedicated Qwen3-TTS text-to-speech parameters (arch == ArchKind::Qwen3Tts) */
 	Qwen3TtsConfig tts;
 	/* Multimodal audio-in-VLM encoder parameters (Gemma 4 AudioConformer / Qwen2.5-Omni) */
@@ -977,6 +981,14 @@ struct ModelConfig {
 	bool is_whisper() const
 	{
 		return arch == ArchKind::Whisper;
+	}
+	bool is_parakeet() const
+	{
+		return arch == ArchKind::Parakeet;
+	}
+	bool is_stt() const
+	{
+		return arch == ArchKind::Whisper || arch == ArchKind::Parakeet;
 	}
 	bool is_tts() const
 	{

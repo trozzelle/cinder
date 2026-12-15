@@ -443,6 +443,16 @@ bool hf_map_whisper_tensor_name(const std::string &raw, std::string &out_canon)
 	return false;
 }
 
+bool hf_map_parakeet_tensor_name(const std::string &raw, std::string &out_canon)
+{
+	if (starts_with(raw, "encoder.") || starts_with(raw, "decoder.") ||
+	    starts_with(raw, "joint.")) {
+		out_canon = raw;
+		return true;
+	}
+	return false;
+}
+
 bool hf_map_qwen3_tts_tensor_name(const std::string &raw, std::string &out_canon)
 {
 	std::string s = raw;
@@ -457,8 +467,8 @@ bool hf_map_qwen3_tts_tensor_name(const std::string &raw, std::string &out_canon
 
 uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelConfig &cfg)
 {
-	if (starts_with(canon, "vision."))
-		return 0u; /* ViT widths are unrelated to the text decoder's d_model */
+	if (cfg.arch == ArchKind::Parakeet || starts_with(canon, "vision."))
+		return 0u; /* Parakeet & ViT widths are validated by their own loaders */
 	if (starts_with(canon, "audio_vlm."))
 		return 0u; /* Audio-in-VLM encoder widths are unrelated to LLM d_model */
 	if (starts_with(canon, "talker.")) {
@@ -1690,6 +1700,177 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.head_dim = t.head_dim;
 		out_cfg.d_ff = t.intermediate_size;
 		out_cfg.max_seq_len = t.max_position_embeddings;
+		out_cfg.tied_embeddings = false;
+		return 0;
+	}
+
+	bool is_parakeet_arch = (mtype == "parakeet");
+	if (!is_parakeet_arch) {
+		if (const JsonValue *tgt = rt->find("target"); tgt && tgt->is_string()) {
+			const std::string &ts = tgt->as_string();
+			if (ts == "nemo.collections.asr.models.rnnt_bpe_models."
+			          "EncDecRNNTBPEModel" ||
+			    ends_with(ts, ".EncDecRNNTBPEModel")) {
+				is_parakeet_arch = true;
+			}
+		}
+	}
+	if (is_parakeet_arch) {
+		out_cfg.arch = ArchKind::Parakeet;
+		out_cfg.arch_name = "parakeet";
+		out_cfg.encoder.task = ModelTask::SpeechToText;
+		ParakeetConfig &p = out_cfg.parakeet;
+		p = ParakeetConfig{};
+
+		get_u32_any(rt, rt, "sample_rate", p.mel.sample_rate);
+		if (const JsonValue *pp = rt->find("preprocessor"); pp && pp->is_object()) {
+			get_u32_any(pp, pp, "sample_rate", p.mel.sample_rate);
+			get_u32_any(pp, pp, "features", p.mel.features);
+			get_u32_any(pp, pp, "n_fft", p.mel.n_fft);
+			get_f32_any(pp, pp, "window_size", p.mel.window_size_sec);
+			get_f32_any(pp, pp, "window_stride", p.mel.window_stride_sec);
+			get_f32_any(pp, pp, "preemph", p.mel.preemph);
+			get_f32_any(pp, pp, "log_zero_guard_value", p.mel.log_zero_guard_value);
+			get_bool_any(pp, pp, "log", p.mel.log);
+			if (const JsonValue *norm = pp->find("normalize");
+			    norm && norm->is_string()) {
+				const std::string &ns = norm->as_string();
+				if (ns == "per_feature") {
+					p.mel.normalize_per_feature = true;
+				} else if (ns == "none" || ns.empty()) {
+					p.mel.normalize_per_feature = false;
+				} else {
+					set_err(err,
+					        "unsupported Parakeet preprocessor.normalize: '" +
+					                ns + "'");
+					return -ENOTSUP;
+				}
+			}
+			if (const JsonValue *win = pp->find("window"); win && win->is_string()) {
+				if (win->as_string() != "hann") {
+					set_err(err, "unsupported Parakeet preprocessor.window: '" +
+					                     win->as_string() + "'");
+					return -ENOTSUP;
+				}
+			}
+		}
+		p.feat_in = p.mel.features;
+
+		if (const JsonValue *enc = rt->find("encoder"); enc && enc->is_object()) {
+			get_u32_any(enc, enc, "feat_in", p.feat_in);
+			get_u32_any(enc, enc, "n_layers", p.n_layers);
+			get_u32_any(enc, enc, "d_model", p.d_model);
+			get_u32_any(enc, enc, "n_heads", p.n_heads);
+			get_u32_any(enc, enc, "ff_expansion_factor", p.ff_expansion_factor);
+			get_u32_any(enc, enc, "subsampling_factor", p.subsampling_factor);
+			get_u32_any(enc, enc, "subsampling_conv_channels",
+			            p.subsampling_conv_channels);
+			get_u32_any(enc, enc, "conv_kernel_size", p.conv_kernel_size);
+			get_u32_any(enc, enc, "pos_emb_max_len", p.pos_emb_max_len);
+			get_bool_any(enc, enc, "use_bias", p.use_bias);
+			get_bool_any(enc, enc, "xscaling", p.xscaling);
+			if (const JsonValue *sub = enc->find("subsampling");
+			    sub && sub->is_string() && sub->as_string() != "dw_striding") {
+				set_err(err, "unsupported Parakeet encoder.subsampling: '" +
+				                     sub->as_string() + "'");
+				return -ENOTSUP;
+			}
+			if (const JsonValue *cn = enc->find("conv_norm_type");
+			    cn && cn->is_string() && cn->as_string() != "batch_norm") {
+				set_err(err, "unsupported Parakeet encoder.conv_norm_type: '" +
+				                     cn->as_string() + "'");
+				return -ENOTSUP;
+			}
+			if (const JsonValue *sa = enc->find("self_attention_model");
+			    sa && sa->is_string() && sa->as_string() != "rel_pos") {
+				set_err(err,
+				        "unsupported Parakeet encoder.self_attention_model: '" +
+				                sa->as_string() + "'");
+				return -ENOTSUP;
+			}
+		}
+
+		if (const JsonValue *dec = rt->find("decoder"); dec && dec->is_object()) {
+			get_u32_any(dec, dec, "vocab_size", p.vocab_size);
+			get_bool_any(dec, dec, "blank_as_pad", p.blank_as_pad);
+			if (const JsonValue *pn = dec->find("prednet"); pn && pn->is_object()) {
+				get_u32_any(pn, pn, "pred_hidden", p.pred_hidden);
+				get_u32_any(pn, pn, "pred_rnn_layers", p.pred_rnn_layers);
+			}
+		}
+
+		p.joint_encoder_hidden = p.d_model;
+		p.joint_pred_hidden = p.pred_hidden;
+		if (const JsonValue *jnt = rt->find("joint"); jnt && jnt->is_object()) {
+			get_u32_any(jnt, jnt, "num_classes", p.num_classes);
+			get_u32_any(jnt, jnt, "num_extra_outputs", p.num_extra_outputs);
+			if (const JsonValue *jn = jnt->find("jointnet"); jn && jn->is_object()) {
+				get_u32_any(jn, jn, "joint_hidden", p.joint_hidden);
+				get_u32_any(jn, jn, "encoder_hidden", p.joint_encoder_hidden);
+				get_u32_any(jn, jn, "pred_hidden", p.joint_pred_hidden);
+				if (const JsonValue *act = jn->find("activation");
+				    act && act->is_string() && act->as_string() != "relu") {
+					set_err(err, "unsupported Parakeet jointnet.activation: '" +
+					                     act->as_string() + "'");
+					return -ENOTSUP;
+				}
+			}
+			if (const JsonValue *voc = jnt->find("vocabulary");
+			    voc && voc->is_array()) {
+				p.vocabulary.clear();
+				p.vocabulary.reserve(voc->as_array().size());
+				for (const JsonValue &item : voc->as_array()) {
+					if (!item.is_string()) {
+						set_err(err, "non-string entry in Parakeet "
+						             "joint.vocabulary");
+						return -EINVAL;
+					}
+					p.vocabulary.push_back(item.as_string());
+				}
+			}
+		}
+
+		if (p.vocab_size == 0u && p.num_classes > 0u)
+			p.vocab_size = p.num_classes;
+		if (p.num_classes == 0u && p.vocab_size > 0u)
+			p.num_classes = p.vocab_size;
+		p.blank_id = static_cast<int32_t>(p.vocab_size);
+
+		const JsonValue *dur_arr = nullptr;
+		if (const JsonValue *dk = rt->find("decoding"); dk && dk->is_object())
+			dur_arr = dk->find("durations");
+		if (!dur_arr) {
+			if (const JsonValue *md = rt->find("model_defaults"); md && md->is_object())
+				dur_arr = md->find("tdt_durations");
+		}
+		if (dur_arr) {
+			if (!dur_arr->is_array() || dur_arr->as_array().empty()) {
+				set_err(err, "invalid Parakeet TDT durations array");
+				return -EINVAL;
+			}
+			p.durations.clear();
+			for (const JsonValue &dv : dur_arr->as_array()) {
+				if (!dv.is_int() || dv.as_int(-1) < 0 || dv.as_int(-1) > 1000) {
+					set_err(err, "invalid duration entry in Parakeet config");
+					return -EINVAL;
+				}
+				p.durations.push_back(static_cast<uint32_t>(dv.as_int(0)));
+			}
+			p.num_extra_outputs = static_cast<uint32_t>(p.durations.size());
+		}
+
+		if (!p.valid()) {
+			set_err(err, "incomplete or invalid Parakeet config.json");
+			return -EINVAL;
+		}
+		out_cfg.vocab_size = p.vocab_size;
+		out_cfg.d_model = p.d_model;
+		out_cfg.n_layers = p.n_layers;
+		out_cfg.n_heads = p.n_heads;
+		out_cfg.n_kv_heads = p.n_heads;
+		out_cfg.head_dim = p.head_dim();
+		out_cfg.d_ff = p.d_ff();
+		out_cfg.max_seq_len = p.pos_emb_max_len;
 		out_cfg.tied_embeddings = false;
 		return 0;
 	}
@@ -3719,6 +3900,8 @@ void hf_reconcile_model_config(
 		cfg.tied_embeddings = cfg.whisper.tied_embeddings;
 		return;
 	}
+	if (cfg.arch == ArchKind::Parakeet)
+		return;
 	if (cfg.arch == ArchKind::Qwen3Tts) {
 		const auto *proj_t =
 			find_tensor("talker.code_predictor.small_to_mtp_projection.weight");

@@ -197,6 +197,12 @@ ENGINE_WHISPER_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_decode.o \
 	$(ENGINE_OBJ_DIR)/whisper_hip.o \
 	$(ENGINE_OBJ_DIR)/whisper_metal.o
+ENGINE_PARAKEET_OBJS := \
+	$(ENGINE_OBJ_DIR)/parakeet_cpu.o \
+	$(ENGINE_OBJ_DIR)/parakeet_model.o
+ENGINE_PARAKEET_CPU_OBJS := \
+	$(ENGINE_OBJ_DIR)/audio_mel.o \
+	$(ENGINE_PARAKEET_OBJS)
 ENGINE_TTS_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_wsola.o \
 	$(ENGINE_OBJ_DIR)/audio_encode_pcm.o \
@@ -249,6 +255,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_VISION_OBJS) \
 	$(ENGINE_AUDIO_VLM_OBJS) \
 	$(ENGINE_WHISPER_OBJS) \
+	$(ENGINE_PARAKEET_OBJS) \
 	$(ENGINE_TTS_OBJS)
 # HTTP server objects: the OpenAI chat/completions/embeddings handlers plus the Anthropic Messages and OpenAI Responses adapters.
 ENGINE_SERVER_OBJS := \
@@ -430,6 +437,14 @@ ASAN_WHISPER_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_audio_decode.o \
 	$(ASAN_OBJ_DIR)/engine_whisper_hip.o
 
+ASAN_PARAKEET_OBJS := \
+	$(ASAN_OBJ_DIR)/engine_parakeet_cpu.o \
+	$(ASAN_OBJ_DIR)/engine_parakeet_model.o
+
+ASAN_ENGINE_PARAKEET_CPU_OBJS := \
+	$(ASAN_OBJ_DIR)/engine_audio_mel.o \
+	$(ASAN_PARAKEET_OBJS)
+
 ASAN_ENGINE_TTS_CPU_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_audio_wsola.o \
 	$(ASAN_OBJ_DIR)/engine_audio_encode_pcm.o \
@@ -446,6 +461,7 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_VISION_OBJS) \
 	$(ASAN_AUDIO_VLM_OBJS) \
 	$(ASAN_WHISPER_OBJS) \
+	$(ASAN_PARAKEET_OBJS) \
 	$(ASAN_TTS_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_prefix_disk_store.o \
 	$(ASAN_OBJ_DIR)/engine_prefix_cache.o \
@@ -685,6 +701,10 @@ $(ASAN_DIR)/test_engine_whisper_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whispe
 $(ASAN_DIR)/test_engine_audio_vlm_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_audio_mel.o $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_audio_mel.o $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_parakeet_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_model.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_model.o $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_tts_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1100,6 +1120,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_whisper_cpu \
 	$(ASAN_DIR)/test_engine_audio_vlm_cpu \
 	$(ASAN_DIR)/test_engine_audio_vlm_hip \
+	$(ASAN_DIR)/test_engine_parakeet_cpu \
 	$(ASAN_DIR)/test_engine_whisper_hip \
 	$(ASAN_DIR)/test_engine_tts_cpu \
 	$(ASAN_DIR)/test_engine_tts_hip \
@@ -1506,6 +1527,10 @@ test-engine-whisper-cpu: build/test_engine_whisper_cpu
 test-engine-audio-vlm-cpu: build/test_engine_audio_vlm_cpu
 	./build/test_engine_audio_vlm_cpu
 
+.PHONY: test-engine-parakeet-cpu
+test-engine-parakeet-cpu: build/test_engine_parakeet_cpu
+	./build/test_engine_parakeet_cpu
+
 .PHONY: test-engine-tts-cpu
 test-engine-tts-cpu: build/test_engine_tts_cpu
 	./build/test_engine_tts_cpu
@@ -1907,7 +1932,15 @@ $(ENGINE_OBJ_DIR)/whisper_hip.o: engine/whisper_hip.cpp engine/whisper_backend.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/whisper_model.o: engine/whisper_model.cpp engine/whisper_model.h engine/whisper_backend.h engine/audio_mel.h engine/audio_config.h engine/json.h engine/tokenizer.h
+$(ENGINE_OBJ_DIR)/whisper_model.o: engine/whisper_model.cpp engine/whisper_model.h engine/stt_engine.h engine/whisper_backend.h engine/audio_mel.h engine/audio_config.h engine/json.h engine/tokenizer.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/parakeet_cpu.o: engine/parakeet_cpu.cpp engine/parakeet_backend.h engine/parakeet_config.h engine/model_store.h engine/quant_format.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/parakeet_model.o: engine/parakeet_model.cpp engine/parakeet_model.h engine/stt_engine.h engine/parakeet_backend.h engine/parakeet_config.h engine/audio_mel.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -2170,6 +2203,11 @@ build/test_engine_audio_vlm_cpu: tests/test_engine_audio_vlm_cpu.cpp $(ENGINE_ST
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_audio_vlm_cpu.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+
+build/test_engine_parakeet_cpu: tests/test_engine_parakeet_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_model.o | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_cpu.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -o $@
 	@echo "Built $@"
 
 build/test_engine_tts_cpu: tests/test_engine_tts_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) | check-macrdna-sdk
