@@ -208,6 +208,12 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		                       (cfg->moe_parallel_dense ? (1u << 29) : 0u) |
 		                       (cfg->moe_router_rms_scale ? (1u << 30) : 0u);
 		append_val(buf, flags);
+		const uint32_t flags2 = (cfg->qk_norm_full_dim ? (1u << 0) : 0u) |
+		                        (cfg->use_layer_norm ? (1u << 1) : 0u) |
+		                        (cfg->qk_norm_per_head_layernorm ? (1u << 2) : 0u) |
+		                        (cfg->parallel_attn_ffn ? (1u << 3) : 0u);
+		append_val(buf, flags2);
+		append_val(buf, cfg->logit_scale);
 		append_val(buf, cfg->attn_temp_scale);
 		append_val(buf, cfg->attn_temp_floor_scale);
 		append_val(buf, cfg->attn_temp_pos_offset);

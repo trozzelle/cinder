@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <initializer_list>
 #include <string>
 
@@ -414,6 +415,8 @@ int resolve_moe_weights(const ModelStore &store,
 {
 	if (cfg.n_experts == 0u || cfg.n_experts_used == 0u || cfg.n_experts_used > cfg.n_experts)
 		return -EINVAL;
+	if (cfg.uses_noaux_tc_router() && cfg.n_experts > 1024u)
+		return -EINVAL;
 
 	out = MoeWeightManifest{};
 	out.present   = true;
@@ -430,8 +433,8 @@ int resolve_moe_weights(const ModelStore &store,
 		out.router = router;
 	}
 
-	/* DeepSeek noaux_tc: per-expert score correction added to the routing scores of the selection only. */
-	if (!experts_only && cfg.uses_mla()) {
+	/* DeepSeek / MiniMax-M2 noaux_tc: per-expert score correction added to the routing scores of the selection only. */
+	if (!experts_only && cfg.uses_noaux_tc_router()) {
 		if (const TensorView *rb = store.find_tensor(pfx + "exp_probs_b.bias")) {
 			if (validate_f32_vector_tensor(rb, cfg.n_experts) != 0)
 				return -EINVAL;
@@ -712,7 +715,7 @@ int resolve_layer_weights(const ModelStore &store,
 							  "ffn_norm.weight",
 							  "post_attention_norm.weight",
 						  });
-		if (!fnorm && !cfg.encoder.post_norm)
+		if (!fnorm && !cfg.encoder.post_norm && !cfg.parallel_attn_ffn)
 			return -ENOENT;
 		if (fnorm) {
 			if (validate_f32_vector_tensor(fnorm, cfg.d_model) != 0)
@@ -947,16 +950,42 @@ int resolve_layer_weights(const ModelStore &store,
 				return -EINVAL;
 			lw.full_attn.output_bias = bo;
 		}
+		auto validate_qk_norm = [](const TensorView *tv, uint32_t n_h, uint32_t hd,
+		                           bool full_dim, bool per_head_ln) -> int {
+			if (!tv)
+				return -EINVAL;
+			const uint64_t full = static_cast<uint64_t>(n_h) * hd;
+			if (full_dim)
+				return validate_f32_vector_tensor(tv, full);
+			if (per_head_ln) {
+				if (tv->ndims == 2u) {
+					if (!ggml_type_supported(tv->type))
+						return -EINVAL;
+					if (tv->dims[0] == hd && tv->dims[1] == n_h)
+						return 0;
+					return -EINVAL;
+				}
+				return validate_f32_vector_tensor(tv, full);
+			}
+			return validate_f32_vector_tensor(tv, hd);
+		};
+		const bool require_qk_norm = cfg.qk_norm_full_dim || cfg.qk_norm_per_head_layernorm;
 		if (const TensorView *qn = store.find_tensor(pfx + "attn_q_norm.weight")) {
-			if (validate_f32_vector_tensor(qn, layer_hd) != 0)
+			if (validate_qk_norm(qn, cfg.n_heads, layer_hd, cfg.qk_norm_full_dim,
+			                     cfg.qk_norm_per_head_layernorm) != 0)
 				return -EINVAL;
 			lw.full_attn.q_norm = qn;
+		} else if (require_qk_norm) {
+			return -ENOENT;
 		}
 		if (owns_kv) {
 			if (const TensorView *kn = store.find_tensor(pfx + "attn_k_norm.weight")) {
-				if (validate_f32_vector_tensor(kn, layer_hd) != 0)
+				if (validate_qk_norm(kn, layer_kvh, layer_hd, cfg.qk_norm_full_dim,
+				                     cfg.qk_norm_per_head_layernorm) != 0)
 					return -EINVAL;
 				lw.full_attn.k_norm = kn;
+			} else if (require_qk_norm) {
+				return -ENOENT;
 			}
 		}
 		if (const TensorView *sinks =
@@ -1410,6 +1439,8 @@ int resolve_model_weights(const ModelStore &store,
 	if (plan.layer_start > plan.layer_end || plan.layer_end > cfg.n_layers)
 		return -EINVAL;
 	if (cfg.d_model == 0u || cfg.vocab_size == 0u)
+		return -EINVAL;
+	if (!std::isfinite(cfg.logit_scale) || cfg.logit_scale < 0.0f)
 		return -EINVAL;
 	if (plan.slice.experts_only && !cfg.is_moe())
 		return -EINVAL;

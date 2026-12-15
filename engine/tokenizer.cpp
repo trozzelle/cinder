@@ -1786,6 +1786,20 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		out += "<|end|><|start|>assistant";
 		return out;
 	}
+	case ArchKind::MiniMaxM2:
+		return user_prompt;
+	case ArchKind::Cohere: {
+		std::string out;
+		if (!system_prompt.empty()) {
+			out += "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>";
+			out += system_prompt;
+			out += "<|END_OF_TURN_TOKEN|>";
+		}
+		out += "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>";
+		out += user_prompt;
+		out += "<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>";
+		return out;
+	}
 	case ArchKind::Whisper:
 	case ArchKind::Qwen3Tts:
 		return user_prompt;
@@ -2358,10 +2372,13 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return ToolCallFormat::Mistral;
 	case ArchKind::Gemma:
 		return ToolCallFormat::Gemma;
+	case ArchKind::MiniMaxM2:
+		return ToolCallFormat::MiniMax;
 	case ArchKind::Bert:
 	case ArchKind::ModernBert:
 	case ArchKind::Gemma3:
 	case ArchKind::Gemma4:
+	case ArchKind::Cohere:
 	case ArchKind::Phi3:
 	case ArchKind::GptOss:
 	case ArchKind::Whisper:
