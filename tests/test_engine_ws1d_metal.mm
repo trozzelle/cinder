@@ -62,8 +62,8 @@ struct TempDir {
 	{
 		static uint64_t seq = 0u;
 		path = fs::temp_directory_path() /
-		       ("cinder_ws1d_metal_" + std::string(tag) + "_" +
-		        std::to_string(::getpid()) + "_" + std::to_string(seq++));
+		       ("cinder_ws1d_metal_" + std::string(tag) + "_" + std::to_string(::getpid()) +
+		        "_" + std::to_string(seq++));
 		std::error_code ec;
 		fs::remove_all(path, ec);
 		fs::create_directories(path, ec);
@@ -373,14 +373,15 @@ MiniMaxWeights make_minimax_weights(uint32_t seed)
 		lw.wo = det_weights(static_cast<size_t>(m.d_model) * q_dim, ls + 6u, 0.10f);
 		lw.q_norm = det_pos_weights(q_dim, ls + 7u);
 		lw.k_norm = det_pos_weights(kv_dim, ls + 8u);
-		lw.gate_inp = det_weights(static_cast<size_t>(m.n_experts) * m.d_model, ls + 9u, 0.25f);
+		lw.gate_inp =
+			det_weights(static_cast<size_t>(m.n_experts) * m.d_model, ls + 9u, 0.25f);
 		lw.exp_bias = det_weights(m.n_experts, ls + 10u, 0.15f);
-		lw.exp_gate = det_weights(
-			static_cast<size_t>(m.n_experts) * m.d_ff_exp * m.d_model, ls + 11u, 0.10f);
-		lw.exp_up = det_weights(
-			static_cast<size_t>(m.n_experts) * m.d_ff_exp * m.d_model, ls + 12u, 0.10f);
-		lw.exp_down = det_weights(
-			static_cast<size_t>(m.n_experts) * m.d_model * m.d_ff_exp, ls + 13u, 0.10f);
+		lw.exp_gate = det_weights(static_cast<size_t>(m.n_experts) * m.d_ff_exp * m.d_model,
+		                          ls + 11u, 0.10f);
+		lw.exp_up = det_weights(static_cast<size_t>(m.n_experts) * m.d_ff_exp * m.d_model,
+		                        ls + 12u, 0.10f);
+		lw.exp_down = det_weights(static_cast<size_t>(m.n_experts) * m.d_model * m.d_ff_exp,
+		                          ls + 13u, 0.10f);
 	}
 	return m;
 }
@@ -472,8 +473,8 @@ void write_minimax_hf_v5(const MiniMaxWeights &m, const fs::path &dir)
 		}
 		sf.add_f32(p + "mlp.experts.gate_up_proj",
 		           {m.n_experts, 2u * m.d_ff_exp, m.d_model}, gu);
-		sf.add_f32(p + "mlp.experts.down_proj",
-		           {m.n_experts, m.d_model, m.d_ff_exp}, lw.exp_down);
+		sf.add_f32(p + "mlp.experts.down_proj", {m.n_experts, m.d_model, m.d_ff_exp},
+		           lw.exp_down);
 	}
 	CHECK(sf.write(dir / "model.safetensors"), "write MiniMax-M2 safetensors");
 
@@ -499,7 +500,7 @@ void write_minimax_hf_v5(const MiniMaxWeights &m, const fs::path &dir)
 }
 
 struct CohereLayer {
-	std::vector<float> attn_norm;
+	std::vector<float> attn_norm, attn_norm_bias;
 	std::vector<float> wq, wk, wv, wo, q_norm, k_norm;
 	std::vector<float> ffn_gate, ffn_up, ffn_down;
 };
@@ -514,7 +515,7 @@ struct CohereWeights {
 	float rms_eps = 1e-5f;
 	float rope_theta = 500000.0f;
 	float logit_scale = 0.0625f;
-	std::vector<float> tok_embd, output_norm, lm_head;
+	std::vector<float> tok_embd, output_norm, output_norm_bias, lm_head;
 	std::vector<CohereLayer> layers;
 };
 
@@ -579,6 +580,8 @@ void write_cohere_gguf(const CohereWeights &m, const fs::path &path)
 
 	g.add_f32_tensor("token_embd.weight", {m.d_model, m.vocab}, m.tok_embd);
 	g.add_f32_tensor("output_norm.weight", {m.d_model}, m.output_norm);
+	if (!m.output_norm_bias.empty())
+		g.add_f32_tensor("output_norm.bias", {m.d_model}, m.output_norm_bias);
 	if (!m.tied_embeddings)
 		g.add_f32_tensor("output.weight", {m.d_model, m.vocab}, m.lm_head);
 
@@ -588,6 +591,8 @@ void write_cohere_gguf(const CohereWeights &m, const fs::path &path)
 		const auto &lw = m.layers[l];
 		const std::string bp = "blk." + std::to_string(l) + ".";
 		g.add_f32_tensor(bp + "attn_norm.weight", {m.d_model}, lw.attn_norm);
+		if (!lw.attn_norm_bias.empty())
+			g.add_f32_tensor(bp + "attn_norm.bias", {m.d_model}, lw.attn_norm_bias);
 		g.add_f32_tensor(bp + "attn_q.weight", {m.d_model, q_dim}, lw.wq);
 		g.add_f32_tensor(bp + "attn_k.weight", {m.d_model, kv_dim}, lw.wk);
 		g.add_f32_tensor(bp + "attn_v.weight", {m.d_model, kv_dim}, lw.wv);
@@ -679,8 +684,7 @@ void write_cohere_hf(const CohereWeights &m, const fs::path &dir)
 /* Parity Harness                                                             */
 /* -------------------------------------------------------------------------- */
 
-void open_store_and_cfg(const fs::path &path, std::unique_ptr<ModelStore> &store,
-                        ModelConfig &cfg)
+void open_store_and_cfg(const fs::path &path, std::unique_ptr<ModelStore> &store, ModelConfig &cfg)
 {
 	std::string err;
 	CHECK(open_model_store(path.string(), store, &err) == 0 && store,
@@ -717,8 +721,8 @@ bool run_backend_parity_step(ComputeBackend &be, const ModelStore &store, const 
 	uint32_t pos = 0u;
 	uint32_t last_n = 1u;
 	while (pos < prompt.size()) {
-		const uint32_t n =
-			std::min<uint32_t>(prefill_chunk, static_cast<uint32_t>(prompt.size()) - pos);
+		const uint32_t n = std::min<uint32_t>(prefill_chunk,
+		                                      static_cast<uint32_t>(prompt.size()) - pos);
 		for (uint32_t t = 0u; t < n; t++) {
 			BatchItem bi{0u, pos + t};
 			if (be.reserve_batch_kv_blocks(&bi, 1u) != 0)
@@ -739,8 +743,7 @@ bool run_backend_parity_step(ComputeBackend &be, const ModelStore &store, const 
 		const int32_t tok = static_cast<int32_t>(3u + (s * 7u + 11u) % (V - 3u));
 		const uint32_t cur_pos = static_cast<uint32_t>(prompt.size()) + s;
 		BatchItem bi{0u, cur_pos};
-		if (be.reserve_batch_kv_blocks(&bi, 1u) != 0 ||
-		    be.embed_tokens(&tok, 1u) != 0 ||
+		if (be.reserve_batch_kv_blocks(&bi, 1u) != 0 || be.embed_tokens(&tok, 1u) != 0 ||
 		    be.run_layer_range_slot(0u, cfg.n_layers, 0u, cur_pos, 1u) != 0 ||
 		    be.final_norm_and_lm_head(1u, true, row.data()) != 0)
 			return false;
@@ -767,8 +770,7 @@ bool run_backend_parity_step(ComputeBackend &be, const ModelStore &store, const 
 		};
 		const int32_t toks[2] = {17, 23};
 		std::vector<float> bl(2u * V);
-		if (be.reserve_batch_kv_blocks(items, 2u) != 0 ||
-		    be.embed_tokens(toks, 2u) != 0 ||
+		if (be.reserve_batch_kv_blocks(items, 2u) != 0 || be.embed_tokens(toks, 2u) != 0 ||
 		    be.run_layer_range_batched(0u, cfg.n_layers, items, 2u) != 0 ||
 		    be.final_norm_and_lm_head(2u, false, bl.data()) != 0)
 			return false;
@@ -985,7 +987,8 @@ void test_cohere_command_r_metal()
 	              mtl->extract_last_hidden(n_tok, mtl_h.data()) == 0,
 	      "Command-R extract_last_hidden");
 	const double h_diff = max_abs_diff(cpu_h, mtl_h);
-	std::printf("  %-52s max_abs_err=%.3e\n", "Command-R extract_last_hidden (LayerNorm)", h_diff);
+	std::printf("  %-52s max_abs_err=%.3e\n", "Command-R extract_last_hidden (LayerNorm)",
+	            h_diff);
 	CHECK(h_diff < 1e-3, "Command-R extract_last_hidden parity");
 
 	const std::vector<float> probe_h =
@@ -996,9 +999,30 @@ void test_cohere_command_r_metal()
 	              mtl->project_hidden_to_logits(probe_h.data(), 3u, mtl_proj.data()) == 0,
 	      "Command-R project_hidden_to_logits");
 	const double p_diff = max_abs_diff(cpu_proj, mtl_proj);
-	std::printf("  %-52s max_abs_err=%.3e\n",
-	            "Command-R project_hidden_to_logits (LN+scale)", p_diff);
+	std::printf("  %-52s max_abs_err=%.3e\n", "Command-R project_hidden_to_logits (LN+scale)",
+	            p_diff);
 	CHECK(p_diff < 1e-3, "Command-R project_hidden_to_logits parity");
+
+	/* Biased causal LayerNorm decoder parity (non-zero attn_norm.bias + output_norm.bias) */
+	{
+		CohereWeights biased = cw;
+		biased.output_norm_bias = det_weights(biased.d_model, 901u, 0.25f);
+		for (uint32_t l = 0u; l < biased.n_layers; l++)
+			biased.layers[l].attn_norm_bias =
+				det_weights(biased.d_model, 910u + l, 0.25f);
+		const fs::path biased_path = dir.path / "command_r_biased.gguf";
+		write_cohere_gguf(biased, biased_path);
+
+		std::unique_ptr<ModelStore> bs;
+		ModelConfig bcfg{};
+		open_store_and_cfg(biased_path, bs, bcfg);
+		if (bs) {
+			CHECK(bcfg.use_layer_norm && !bcfg.is_bidirectional(),
+			      "Command-R biased LayerNorm causal decoder config");
+			expect_cpu_vs_metal("Command-R GGUF Metal Auto (biased LayerNorm)", *bs,
+			                    bcfg, MatmulPath::Auto, prompt, 3u, 3u, true);
+		}
+	}
 }
 
 /* -------------------------------------------------------------------------- */

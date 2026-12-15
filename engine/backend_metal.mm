@@ -6925,19 +6925,8 @@ private:
 			    (rc = upload_f32_tensor(m.ffn_norm, cfg_.d_model, lw.ffn_norm_w)) != 0)
 				return rc;
 		}
-		if (cfg_.is_bidirectional()) {
-			if ((rc = upload_encoder_norms(m, lw)) != 0)
-				return rc;
-		} else {
-			if (m.attn_post_norm &&
-			    (rc = upload_f32_tensor(m.attn_post_norm, cfg_.d_model,
-			                            lw.attn_post_norm_w)) != 0)
-				return rc;
-			if (m.ffn_post_norm &&
-			    (rc = upload_f32_tensor(m.ffn_post_norm, cfg_.d_model,
-			                            lw.ffn_post_norm_w)) != 0)
-				return rc;
-		}
+		if ((rc = upload_encoder_norms(m, lw)) != 0)
+			return rc;
 		if (m.glm5_hc_attn.valid) {
 			if ((rc = upload_glm5_hc(m.glm5_hc_attn, lw.glm5_hc_attn)) != 0 ||
 			    (rc = upload_glm5_hc(m.glm5_hc_ffn, lw.glm5_hc_ffn)) != 0)
