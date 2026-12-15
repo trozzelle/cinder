@@ -15,6 +15,7 @@
 #include "vision_config.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -342,11 +343,24 @@ bool parse_gpu_name(const std::string &s, FitGpuChoice &out)
 	return false;
 }
 
+bool parse_u32_str(const std::string &s, uint32_t &out)
+{
+	if (s.empty() || !std::isdigit(static_cast<unsigned char>(s[0])))
+		return false;
+	char *end = nullptr;
+	errno = 0;
+	unsigned long v = std::strtoul(s.c_str(), &end, 10);
+	if (errno != 0 || end == s.c_str() || *end != '\0' || v > 0xFFFFFFFFul)
+		return false;
+	out = static_cast<uint32_t>(v);
+	return true;
+}
+
 bool parse_auto_policy_name(const std::string &s, AutoPolicy &out) { return parse_auto_policy(s, out); }
 
 bool parse_draft_mode_name(const std::string &s, std::string &out)
 {
-	if (s != "external" && s != "mtp")
+	if (s != "external" && s != "mtp" && s != "dflash2")
 		return false;
 	out = s;
 	return true;
@@ -460,7 +474,7 @@ std::string find_cached_model(const std::string &models_dir, const std::string &
 }
 
 /*
- * Resolve a `model` / `draft_model` / `mtp_model` value to a checkpoint path:
+ * Resolve a `model` / `draft_model` / `mtp_model` / `dflash2_model` value to a checkpoint path:
  *   `/abs`, `~/x`, `./x`, `../x`  -> that local path (relative ones against the config directory)
  *   anything else                 -> a path next to router.toml, else a cached model id (never a
  *                                    path relative to the working directory)
@@ -584,6 +598,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--draft-mode", "draft_mode"},
 	{"--draft-model", "draft_model"},
 	{"--mtp-model", "mtp_model"},
+	{"--dflash2-model", "dflash2_model"},
 	{"--mmproj", "mmproj"},
 	{"--vision-gpu", "vision_gpu"},
 	{"--no-vision", "vision_gpu"},
@@ -597,7 +612,6 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--max-audio-seconds", "max_audio_seconds"},
 	{"--max-tts-chars", "max_tts_chars"},
 	{"--max-tts-seconds", "max_tts_seconds"},
-	{"--dflash2-model", nullptr},
 };
 
 int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out)
@@ -634,6 +648,45 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 			}
 		}
 		out.push_back(item.str);
+	}
+	/* cinder-serve only accepts two-token `--flag <value>` spellings for these options. */
+	for (size_t i = 0u; i < out.size(); ++i) {
+		const std::string &a = out[i];
+		for (const char *flag : {"--target-gpu", "--draft-gpu", "--prefill-chunk"}) {
+			const size_t n = std::strlen(flag);
+			if (a.size() > n && a.compare(0u, n, flag) == 0 && a[n] == '=') {
+				return d.fail(v->line,
+				              std::string("extra_args must use two-token '") +
+				                      flag + " <value>' form instead of '" + flag +
+				                      "=...'");
+			}
+		}
+		if (a == "--target-gpu" || a == "--draft-gpu") {
+			if (i + 1u >= out.size())
+				return d.fail(v->line,
+				              "'" + a +
+				                      "' in extra_args requires a following value");
+			FitGpuChoice gpu{};
+			if (!parse_gpu_name(out[i + 1u], gpu)) {
+				return d.fail(
+					v->line,
+					"invalid " + a + " value '" + out[i + 1u] +
+						"' in 'extra_args' (expected cpu, metal or hip)");
+			}
+			++i;
+		} else if (a == "--prefill-chunk") {
+			if (i + 1u >= out.size())
+				return d.fail(v->line, "'--prefill-chunk' in extra_args requires a "
+				                       "following value");
+			uint32_t chunk = 0u;
+			if (!parse_u32_str(out[i + 1u], chunk)) {
+				return d.fail(
+					v->line,
+					"invalid --prefill-chunk value '" + out[i + 1u] +
+						"' in 'extra_args' (expected an integer >= 0)");
+			}
+			++i;
+		}
 	}
 	return 0;
 }
@@ -779,6 +832,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "pd_min_prompt_tokens",
 	                                  "draft_model",
 	                                  "mtp_model",
+	                                  "dflash2_model",
 	                                  "mmproj",
 	                                  "vision_gpu",
 	                                  "allow_image_urls",
@@ -977,7 +1031,8 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		if (has)
 			m.decode_gpu = g;
 	}
-	if (int rc = get_enum(d, t, "draft_mode", "external or mtp (dflash2 router profiles are not supported yet)", parse_draft_mode_name, m.draft_mode, present))
+	if (int rc = get_enum(d, t, "draft_mode", "external, mtp or dflash2", parse_draft_mode_name,
+	                      m.draft_mode, present))
 		return rc;
 	if (int rc = get_enum(d, t, "weights", "none, auto, q8_0, fp8, q4_0, mlx8, mlx4 or mxfp4",
 	                      parse_weights_name, m.weights, present))
@@ -1065,26 +1120,110 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		}
 	}
 
-	/* Finally the filesystem: the checkpoint and optional draft / MTP models. */
+	/* Read optional drafter / projector string keys and validate draft_mode consistency before
+	 * touching the filesystem. */
+	bool has_draft_model = false;
+	bool has_mtp_model = false;
+	bool has_dflash2_model = false;
+	bool has_mmproj = false;
+	if (int rc = get_string(d, t, "draft_model", m.draft_model, has_draft_model))
+		return rc;
+	if (int rc = get_string(d, t, "mtp_model", m.mtp_model, has_mtp_model))
+		return rc;
+	if (int rc = get_string(d, t, "dflash2_model", m.dflash2_model, has_dflash2_model))
+		return rc;
+	if (int rc = get_string(d, t, "mmproj", m.mmproj, has_mmproj))
+		return rc;
+
+	if (has_dflash2_model && m.dflash2_model.empty())
+		return d.fail(t.find("dflash2_model")->line, "'dflash2_model' must not be empty");
+	if (m.draft_mode == "dflash2") {
+		if (!has_dflash2_model) {
+			return d.fail(t.find("draft_mode")->line,
+			              "draft_mode = \"dflash2\" requires 'dflash2_model'");
+		}
+		if (has_draft_model && !m.draft_model.empty()) {
+			return d.fail(t.find("draft_model")->line,
+			              "'draft_model' cannot be used with draft_mode = \"dflash2\"");
+		}
+		if (has_mtp_model && !m.mtp_model.empty()) {
+			return d.fail(t.find("mtp_model")->line,
+			              "'mtp_model' cannot be used with draft_mode = \"dflash2\"");
+		}
+		if (m.mode_auto || m.mode != FitExecMode::Speculative) {
+			return d.fail(t.find("draft_mode")->line,
+			              "draft_mode = \"dflash2\" requires mode = \"speculative\"");
+		}
+		/* Resolve effective (target_gpu, draft_gpu) from extra_args -> first_gpu/second_gpu -> defaults. */
+		bool has_tg = false;
+		bool has_dg = false;
+		FitGpuChoice eff_tg = FitGpuChoice::Metal;
+		FitGpuChoice eff_dg = FitGpuChoice::Hip;
+		for (size_t i = 0u; i < m.extra_args.size(); ++i) {
+			const std::string &a = m.extra_args[i];
+			auto consume_gpu = [&](const char *flag, bool &has_flag,
+			                       FitGpuChoice &dst) -> int {
+				if (a != flag)
+					return 0;
+				if (i + 1u >= m.extra_args.size() ||
+				    !parse_gpu_name(m.extra_args[i + 1u], dst))
+					return -EINVAL;
+				has_flag = true;
+				++i;
+				return 1;
+			};
+			int rc_g = consume_gpu("--target-gpu", has_tg, eff_tg);
+			if (rc_g < 0)
+				return d.fail(t.find("extra_args")->line,
+				              "invalid --target-gpu value in 'extra_args'");
+			if (rc_g > 0)
+				continue;
+			rc_g = consume_gpu("--draft-gpu", has_dg, eff_dg);
+			if (rc_g < 0)
+				return d.fail(t.find("extra_args")->line,
+				              "invalid --draft-gpu value in 'extra_args'");
+		}
+		if (!has_tg && m.first_gpu.has_value()) {
+			eff_tg = *m.first_gpu;
+			has_tg = true;
+		}
+		if (!has_dg && m.second_gpu.has_value()) {
+			eff_dg = *m.second_gpu;
+			has_dg = true;
+		}
+		if (eff_tg != eff_dg) {
+			return d.fail(t.find("draft_mode")->line,
+			              "draft_mode = \"dflash2\" requires matching --target-gpu and "
+			              "--draft-gpu (same device)");
+		}
+	} else if (has_dflash2_model) {
+		return d.fail(t.find("dflash2_model")->line,
+		              "'dflash2_model' requires draft_mode = \"dflash2\"");
+	}
+
+	/* Finally the filesystem: the checkpoint and optional draft / MTP / DFlash2 / projector refs. */
 	bool pending = false;
 	if (int rc = resolve_model_ref(d, t.find("model")->line, "model", m.model, ctx, m.model_path, pending))
 		return rc;
 	m.pending_pull = pending;
-	auto resolve_optional = [&](const char *key, std::string &raw, std::string &resolved) {
-		if (int rc = get_string(d, t, key, raw, present))
-			return rc;
-		if (!present)
+	auto resolve_optional = [&](const char *key, const std::string &raw, std::string &resolved,
+	                            bool is_present) {
+		if (!is_present)
 			return 0;
 		if (int rc = resolve_model_ref(d, t.find(key)->line, key, raw, ctx, resolved, pending))
 			return rc;
 		m.pending_pull = m.pending_pull || pending;
 		return 0;
 	};
-	if (int rc = resolve_optional("draft_model", m.draft_model, m.draft_model_path))
+	if (int rc = resolve_optional("draft_model", m.draft_model, m.draft_model_path,
+	                              has_draft_model))
 		return rc;
-	if (int rc = resolve_optional("mtp_model", m.mtp_model, m.mtp_model_path))
+	if (int rc = resolve_optional("mtp_model", m.mtp_model, m.mtp_model_path, has_mtp_model))
 		return rc;
-	if (int rc = resolve_optional("mmproj", m.mmproj, m.mmproj_path))
+	if (int rc = resolve_optional("dflash2_model", m.dflash2_model, m.dflash2_model_path,
+	                              has_dflash2_model))
+		return rc;
+	if (int rc = resolve_optional("mmproj", m.mmproj, m.mmproj_path, has_mmproj))
 		return rc;
 
 	if (const TomlValue *lv = t.find("loras")) {
