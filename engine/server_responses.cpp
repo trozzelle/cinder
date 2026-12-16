@@ -71,7 +71,7 @@ bool present(const JsonValue &body, const char *key)
 	return v && !v->is_null();
 }
 
-/* Where decoded media goes; opt == nullptr: media parts are unsupported. */
+/* Where decoded media goes; opt == nullptr: image/file parts are unsupported; audio_opt == nullptr: input_audio unsupported. */
 struct MediaSink {
 	const MediaLoadOptions *opt = nullptr;
 	size_t max_images = 0u;
@@ -81,6 +81,8 @@ struct MediaSink {
 	bool native_video = false;
 	std::vector<DecodedVideo> &videos;
 	std::vector<VisionDetailLevel> &video_details;
+	const AudioDecodeOptions *audio_opt = nullptr;
+	std::vector<DecodedAudio> &audios;
 };
 
 constexpr size_t kMaxResponsesVideos = 4u;
@@ -144,6 +146,11 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 			part.text = text->as_string();
 			m.parts.push_back(std::move(part));
 		} else if (t == "input_image") {
+			if (!media.opt)
+				return reject(
+					err,
+					pat + ": input_image requires a vision-capable model (one "
+					      "loaded with an mmproj or embedded vision tensors)");
 			const JsonValue *url = p.find("image_url");
 			const JsonValue *det = p.find("detail");
 			if (url && url->is_object()) {
@@ -260,7 +267,35 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 					media.details.push_back(detail);
 				}
 			}
+		} else if (t == "input_audio") {
+			if (!media.audio_opt) {
+				return reject(err,
+				              pat + ": input_audio requires an audio-capable "
+				                    "VLM (e.g. Gemma 4 E2B/E4B or Qwen2.5-Omni)");
+			}
+			if (m.role != "user")
+				return reject(err, pat + ": only user messages can contain audio");
+			if (media.audios.size() >= kDefaultMaxVlmAudiosPerReq) {
+				return reject(err,
+				              "too many audio clips in one request (at most " +
+				                      std::to_string(kDefaultMaxVlmAudiosPerReq) +
+				                      ")");
+			}
+			DecodedAudio decoded;
+			if (decode_openai_input_audio_part(p, pat, *media.audio_opt, decoded,
+			                                   err) != 0)
+				return -EINVAL;
+			ChatContentPart part;
+			part.kind = ChatContentPart::Kind::Audio;
+			part.audio_index = media.audios.size();
+			m.parts.push_back(std::move(part));
+			media.audios.push_back(std::move(decoded));
 		} else if (t == "input_file") {
+			if (!media.opt)
+				return reject(
+					err,
+					pat + ": input_file requires a vision-capable model (one "
+					      "loaded with an mmproj or embedded vision tensors)");
 			const JsonValue *data = p.find("file_data");
 			const JsonValue *url  = p.find("file_url");
 			if (data && data->is_string()) {
@@ -273,15 +308,17 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 				return reject(err, pat + ": input_file needs a string file_data or file_url (file_id is not supported)");
 			}
 		} else {
-			return reject(err, pat + ": unsupported content part type '" + t +
-			                           "' (only input_text, input_image, input_video "
-			                           "and input_file parts are supported)");
+			return reject(err,
+			              pat + ": unsupported content part type '" + t +
+			                      "' (only input_text, input_image, input_video, "
+			                      "input_audio and input_file parts are supported)");
 		}
 	}
 	const bool has_media =
 		std::any_of(m.parts.begin(), m.parts.end(), [](const ChatContentPart &p) {
 			return p.kind == ChatContentPart::Kind::Image ||
-		               p.kind == ChatContentPart::Kind::Video;
+		               p.kind == ChatContentPart::Kind::Video ||
+		               p.kind == ChatContentPart::Kind::Audio;
 		});
 	if (!has_media)
 		m.parts.clear();
@@ -314,6 +351,9 @@ int parse_text_parts(const JsonValue &parts, const std::string &at, std::string 
 				                      std::string(role.empty() ? "this" : role) +
 				                      " messages cannot contain " + t);
 			return reject(err, pat + ": " + t + " requires a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
+		} else if (t == "input_audio") {
+			return reject(err, pat + ": input_audio requires an audio-capable VLM "
+			                         "(e.g. Gemma 4 E2B/E4B or Qwen2.5-Omni)");
 		} else
 			return reject(err, pat + ": unsupported content part type '" + t + "' (only text parts are supported)");
 		const JsonValue *text = p.find(key);
@@ -394,7 +434,8 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 			return reject(err, at + ".content: Field required");
 		std::string text;
 		ChatMessage media_msg;
-		const bool  with_media = media_.opt && r != "assistant" && content->is_array();
+		const bool with_media =
+			(media_.opt || media_.audio_opt) && r != "assistant" && content->is_array();
 		if (with_media) {
 			media_msg.role = r;
 			if (parse_media_parts(*content, at + ".content", media_msg, media_, err) != 0)
@@ -777,7 +818,7 @@ JsonValue item_json(const ResponsesItem &it, const char *status, bool announce)
 int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out,
                                    std::string &err, const MediaLoadOptions *media_opt,
                                    size_t max_images, const VideoLoadOptions *video_opt,
-                                   bool native_video)
+                                   bool native_video, const AudioDecodeOptions *audio_opt)
 {
 	out = ResponsesParseResult{};
 	err.clear();
@@ -813,8 +854,8 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 			out.messages.push_back(std::move(sm));
 		}
 	}
-	MediaSink media{media_opt, max_images,   out.images, out.image_details,
-	                video_opt, native_video, out.videos, out.video_details};
+	MediaSink media{media_opt,    max_images, out.images,        out.image_details, video_opt,
+	                native_video, out.videos, out.video_details, audio_opt,         out.audios};
 	if (parse_input(body, out.messages, media, err) != 0)
 		return -EINVAL;
 
@@ -850,6 +891,120 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 	    parse_openai_sampler_fields(body, out.samplers, err) != 0)
 		return -EINVAL;
 	out.echo = build_echo(body, instructions, out);
+	return 0;
+}
+
+int decode_openai_input_audio_part(const JsonValue &part, const std::string &path,
+                                   const AudioDecodeOptions &audio_opt, DecodedAudio &out,
+                                   std::string &err)
+{
+	const JsonValue *ia = part.find("input_audio");
+	if (ia && !ia->is_null() && !ia->is_object())
+		return reject(err, path + ".input_audio: must be an object");
+	const JsonValue *src = (ia && ia->is_object()) ? ia : &part;
+	const JsonValue *data = src->find("data");
+	const JsonValue *fmt = src->find("format");
+	if (!data || !data->is_string() || data->as_string().empty())
+		return reject(err, path + ".input_audio.data: must be a non-empty base64 string");
+
+	std::string hint = "input.wav";
+	bool has_explicit_fmt = false;
+	if (fmt && !fmt->is_null()) {
+		if (!fmt->is_string())
+			return reject(err, path + ".input_audio.format: must be a string");
+		const std::string &fs = fmt->as_string();
+		if (fs.empty() || fs.size() > 16u) {
+			return reject(
+				err,
+				path + ".input_audio.format: must be 1-16 alphanumeric characters");
+		}
+		std::string lower_fmt;
+		lower_fmt.reserve(fs.size());
+		for (unsigned char c : fs) {
+			const bool is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			                      (c >= '0' && c <= '9');
+			if (!is_alnum) {
+				return reject(
+					err,
+					path + ".input_audio.format: must contain only ASCII "
+					       "alphanumeric characters (e.g. wav, mp3, flac)");
+			}
+			lower_fmt.push_back(
+				static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+		}
+		hint = "input." + lower_fmt;
+		has_explicit_fmt = true;
+	}
+
+	std::string_view payload(data->as_string());
+	auto starts_with_ci = [](std::string_view s, std::string_view prefix) {
+		if (s.size() < prefix.size())
+			return false;
+		for (size_t i = 0u; i < prefix.size(); ++i) {
+			unsigned char a = static_cast<unsigned char>(s[i]);
+			unsigned char b = static_cast<unsigned char>(prefix[i]);
+			if (a >= 'A' && a <= 'Z')
+				a = static_cast<unsigned char>(a - 'A' + 'a');
+			if (b >= 'A' && b <= 'Z')
+				b = static_cast<unsigned char>(b - 'A' + 'a');
+			if (a != b)
+				return false;
+		}
+		return true;
+	};
+	if (starts_with_ci(payload, "data:")) {
+		const size_t comma = payload.find(',');
+		if (comma == std::string_view::npos) {
+			return reject(err,
+			              path + ".input_audio.data: malformed data URI (missing ',')");
+		}
+		std::string hdr;
+		hdr.reserve(comma - 5u);
+		for (size_t i = 5u; i < comma; ++i) {
+			unsigned char c = static_cast<unsigned char>(payload[i]);
+			hdr.push_back(
+				static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+		}
+		if (hdr.rfind("audio/", 0u) != 0u) {
+			return reject(err, path + ".input_audio.data: data URI must have an "
+			                          "audio/* MIME type");
+		}
+		if (hdr.size() < 7u || hdr.compare(hdr.size() - 7u, 7u, ";base64") != 0) {
+			return reject(err, path + ".input_audio.data: data URI must be base64 "
+			                          "encoded (;base64)");
+		}
+		if (!has_explicit_fmt) {
+			const size_t semi = hdr.find(';');
+			const std::string subtype = hdr.substr(
+				6u, semi == std::string::npos ? std::string::npos : semi - 6u);
+			if (subtype == "wav" || subtype == "x-wav" || subtype == "wave")
+				hint = "input.wav";
+			else if (subtype == "mpeg" || subtype == "mp3")
+				hint = "input.mp3";
+			else if (subtype == "flac" || subtype == "x-flac")
+				hint = "input.flac";
+			else if (subtype == "mp4" || subtype == "m4a" || subtype == "x-m4a")
+				hint = "input.m4a";
+			else if (subtype == "ogg")
+				hint = "input.ogg";
+		}
+		payload = payload.substr(comma + 1u);
+		if (payload.empty()) {
+			return reject(
+				err, path + ".input_audio.data: must be a non-empty base64 string");
+		}
+	}
+
+	std::vector<uint8_t> raw;
+	std::string ae;
+	if (vision_decode_base64(payload, raw, audio_opt.max_raw_bytes, &ae) != 0) {
+		return reject(err, path + ".input_audio.data: " +
+		                           (ae.empty() ? std::string("invalid base64") : ae));
+	}
+	if (audio_decode_bytes(raw.data(), raw.size(), hint, audio_opt, out, &ae) != 0) {
+		return reject(err, path + ".input_audio: " +
+		                           (ae.empty() ? std::string("cannot decode audio") : ae));
+	}
 	return 0;
 }
 

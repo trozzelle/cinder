@@ -308,6 +308,8 @@ private:
 	std::atomic<bool>       zero_copy_{false};          /* engine_.is_zero_copy() of the resident engine, readable without a lease */
 	std::atomic<bool> vision_capable_{
 		false}; /* engine_.has_vision() latched on load, survives dormancy for HTTP body cap */
+	std::atomic<bool> audio_vlm_capable_{
+		false}; /* engine_.has_audio_vlm() latched on load, survives dormancy for HTTP body cap */
 	std::atomic<bool> audio_capable_{
 		false}; /* dedicated Whisper STT model latched on load, survives dormancy */
 	std::atomic<bool> tts_capable_{

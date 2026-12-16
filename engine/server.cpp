@@ -951,16 +951,28 @@ std::string extract_message_text(const JsonValue &content_val)
 	return {};
 }
 
-/* Decoded images and videos of one request, in prompt marker order. */
+/* Decoded images, videos, and audio clips of one request, in prompt marker order. */
 struct MediaIngest {
 	std::vector<DecodedImage>      images;
 	std::vector<VisionDetailLevel> details;
 	std::vector<DecodedVideo> videos;
 	std::vector<VisionDetailLevel> video_details;
+	std::vector<DecodedAudio> audios;
 };
 
 const char *const kNoVisionMessage = "image/video input requires a vision-capable model (one "
 				     "loaded with an mmproj or embedded vision tensors)";
+const char *const kNoAudioVlmMessage =
+	"input_audio requires an audio-capable VLM (e.g. Gemma 4 E2B/E4B or Qwen2.5-Omni)";
+
+AudioDecodeOptions make_vlm_audio_options(const AudioVlmConfig &acfg)
+{
+	AudioDecodeOptions opt;
+	opt.target_sample_rate = acfg.sample_rate > 0u ? acfg.sample_rate : 16000u;
+	opt.max_raw_bytes = kDefaultMaxVlmAudioBytes;
+	opt.max_duration_sec = kDefaultMaxVlmAudioSec;
+	return opt;
+}
 
 /* HTTP clients never read server files; remote URLs only behind --allow-image-urls. */
 MediaLoadOptions make_media_options(const EngineOptions &e)
@@ -1239,6 +1251,36 @@ int attach_media(const Tokenizer &tok, const VisionConfig &cfg, std::vector<Deco
 	return 0;
 }
 
+/* Expands audio placeholders in req.prompt_ids (shifting any vision spans) and attaches audio clips. */
+int attach_vlm_audio(const Tokenizer &tok, const AudioVlmConfig &acfg,
+                     std::vector<DecodedAudio> &audios, GenerateRequest &req, std::string &err)
+{
+	std::vector<uint32_t> counts(audios.size(), 0u);
+	for (size_t i = 0u; i < audios.size(); ++i) {
+		counts[i] = acfg.compute_soft_token_count_for_samples(audios[i].pcm.size());
+		if (counts[i] == 0u) {
+			err = "decoded audio clip is too short to produce audio tokens";
+			return -EINVAL;
+		}
+	}
+	std::vector<int32_t> expanded;
+	err.clear();
+	if (tok.expand_audio_prompt(acfg, counts, req.prompt_ids, expanded, req.audio_spans,
+	                            req.image_spans.empty() ? nullptr : &req.image_spans,
+	                            &err) != 0) {
+		if (err.empty())
+			err = "cannot expand audio placeholders";
+		return -EINVAL;
+	}
+	req.prompt_ids = std::move(expanded);
+	if (!req.audio_spans.empty() &&
+	    req.prefix_checkpoint_pos > req.audio_spans.front().prompt_offset) {
+		req.prefix_checkpoint_pos = 0u;
+	}
+	req.audios = std::move(audios);
+	return 0;
+}
+
 /* The family's single-image placeholder token (what a raw prompt holds one of per image), or -1. */
 int32_t image_placeholder_id(const Tokenizer &tok, const VisionConfig &cfg)
 {
@@ -1260,7 +1302,8 @@ int32_t image_placeholder_id(const Tokenizer &tok, const VisionConfig &cfg)
 /* Parse OpenAI chat messages, including assistant tool_calls history and tool results. */
 int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::string &err,
                         const MediaLoadOptions *media, MediaIngest &ing,
-                        const VideoLoadOptions *video_opt = nullptr, bool native_video = false)
+                        const VideoLoadOptions *video_opt = nullptr, bool native_video = false,
+                        const AudioDecodeOptions *audio_opt = nullptr)
 {
 	out.clear();
 	out.reserve(msgs.as_array().size());
@@ -1335,6 +1378,35 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 						                 *video_opt, native_video, ing, cm,
 						                 at + ".video_url", err) != 0)
 							return -EINVAL;
+					} else if (kind == "input_audio") {
+						if (!audio_opt) {
+							err = at + ": " + kNoAudioVlmMessage;
+							return -EINVAL;
+						}
+						if (cm.role != "user") {
+							err = at + ": only user messages can "
+							           "contain audio";
+							return -EINVAL;
+						}
+						if (ing.audios.size() >=
+						    kDefaultMaxVlmAudiosPerReq) {
+							err = "too many audio clips in one request "
+							      "(at most " +
+							      std::to_string(
+								      kDefaultMaxVlmAudiosPerReq) +
+							      ")";
+							return -EINVAL;
+						}
+						DecodedAudio decoded;
+						if (decode_openai_input_audio_part(
+							    part, at, *audio_opt, decoded, err) !=
+						    0)
+							return -EINVAL;
+						ChatContentPart ap;
+						ap.kind = ChatContentPart::Kind::Audio;
+						ap.audio_index = ing.audios.size();
+						cm.parts.push_back(std::move(ap));
+						ing.audios.push_back(std::move(decoded));
 					} else if (kind == "file") {
 						if (!media) {
 							err = at + ": " + kNoVisionMessage;
@@ -1360,7 +1432,8 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 					cm.parts.begin(), cm.parts.end(),
 					[](const ChatContentPart &p) {
 						return p.kind == ChatContentPart::Kind::Image ||
-					               p.kind == ChatContentPart::Kind::Video;
+					               p.kind == ChatContentPart::Kind::Video ||
+					               p.kind == ChatContentPart::Kind::Audio;
 					});
 				if (!has_media)
 					cm.parts.clear();
@@ -2255,6 +2328,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	reloading_.store(false, std::memory_order_release);
 	zero_copy_.store(false, std::memory_order_release);
 	vision_capable_.store(false, std::memory_order_release);
+	audio_vlm_capable_.store(false, std::memory_order_release);
 	audio_capable_.store(false, std::memory_order_release);
 	tts_capable_.store(false, std::memory_order_release);
 	{
@@ -2806,6 +2880,7 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				}
 				zero_copy_.store(false, std::memory_order_release);
 				vision_capable_.store(false, std::memory_order_release);
+				audio_vlm_capable_.store(false, std::memory_order_release);
 				audio_capable_.store(true, std::memory_order_release);
 				tts_capable_.store(false, std::memory_order_release);
 				return 0;
@@ -2930,6 +3005,7 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				}
 				zero_copy_.store(false, std::memory_order_release);
 				vision_capable_.store(false, std::memory_order_release);
+				audio_vlm_capable_.store(false, std::memory_order_release);
 				audio_capable_.store(false, std::memory_order_release);
 				tts_capable_.store(true, std::memory_order_release);
 				return 0;
@@ -3001,8 +3077,10 @@ int CinderServer::init_engine_and_scope(std::string *err)
 		cached_loras_ = std::move(loras_snap);
 	}
 	zero_copy_.store(rc == 0 && engine_.is_zero_copy(), std::memory_order_release);
-	if (rc == 0)
+	if (rc == 0) {
 		vision_capable_.store(engine_.has_vision(), std::memory_order_release);
+		audio_vlm_capable_.store(engine_.has_audio_vlm(), std::memory_order_release);
+	}
 	return rc;
 }
 
@@ -3603,11 +3681,22 @@ bool CinderServer::model_listed() const
 static void add_vision_fields(JsonValue &obj, const DualGpuEngine *engine)
 {
 	const bool vision = engine && engine->has_vision();
+	const bool audio_vlm = engine && engine->has_audio_vlm();
 	obj["vision"]        = vision;
 	obj["video"] = vision;
+	obj["audio_vlm"] = audio_vlm;
+	if (audio_vlm)
+		obj["audio"] = true;
 	obj["vision_arch"]   = std::string(vision ? vision_arch_name(engine->vision_config().arch) : "none");
 	obj["vision_device"] = vision ? engine->vision_device_name() : std::string();
 	obj["vision_memory_mb"] = vision ? static_cast<double>(engine->vision_memory_bytes()) / (1024.0 * 1024.0) : 0.0;
+	obj["audio_vlm_arch"] = std::string(
+		audio_vlm ? audio_vlm_arch_name(engine->audio_vlm_config().arch) : "none");
+	obj["audio_vlm_device"] = audio_vlm ? engine->audio_vlm_device_name() : std::string();
+	obj["audio_vlm_memory_mb"] =
+		audio_vlm
+			? static_cast<double>(engine->audio_vlm_memory_bytes()) / (1024.0 * 1024.0)
+			: 0.0;
 }
 
 std::string CinderServer::format_models_json() const
@@ -3945,7 +4034,8 @@ void CinderServer::handle_connection(int fd)
 	HttpRequest req;
 	const bool vision_capable = (opts_.engine.vision_gpu != VisionGpuChoice::Disabled) &&
 	                            vision_capable_.load(std::memory_order_acquire);
-	const bool audio_capable = audio_capable_.load(std::memory_order_acquire);
+	const bool audio_capable = audio_capable_.load(std::memory_order_acquire) ||
+	                           audio_vlm_capable_.load(std::memory_order_acquire);
 	int rrc = read_http_request(
 		fd, req, compute_max_http_body_bytes(opts_.engine, vision_capable, audio_capable));
 	if (rrc < 0)
@@ -4344,6 +4434,7 @@ struct CinderServer::AdapterJobSpec {
 	std::vector<VisionDetailLevel> *image_details = nullptr;
 	std::vector<DecodedVideo> *videos = nullptr;
 	std::vector<VisionDetailLevel> *video_details = nullptr;
+	std::vector<DecodedAudio> *audios = nullptr;
 };
 
 struct CinderServer::PreparedAdapterJob {
@@ -4401,8 +4492,13 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 
 	const bool has_images = spec.images && !spec.images->empty();
 	const bool has_videos = spec.videos && !spec.videos->empty();
+	const bool has_audios = spec.audios && !spec.audios->empty();
 	if ((has_images || has_videos) && !engine_.has_vision()) {
 		err = kNoVisionMessage;
+		return 400;
+	}
+	if (has_audios && !engine_.has_audio_vlm()) {
+		err = kNoAudioVlmMessage;
 		return 400;
 	}
 	uint32_t sys_prefix_len = 0u;
@@ -4441,6 +4537,11 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 		auto &vid_d = spec.video_details ? *spec.video_details : empty_vid_d;
 		if (attach_media(engine_.tokenizer(), engine_.vision_config(), imgs, img_d, vids,
 		                 vid_d, job->req, err) != 0)
+			return 400;
+	}
+	if (has_audios) {
+		if (attach_vlm_audio(engine_.tokenizer(), engine_.audio_vlm_config(), *spec.audios,
+		                     job->req, err) != 0)
 			return 400;
 	}
 	if (job->req.prompt_ids.empty()) {
@@ -6136,10 +6237,13 @@ void CinderServer::handle_chat_completions(int fd,
 	const VideoLoadOptions video_opts = make_video_options(opts_.engine);
 	const bool native_vid =
 		engine_.has_vision() && vision_uses_native_video(engine_.vision_config());
+	const AudioDecodeOptions audio_vlm_opts =
+		make_vlm_audio_options(engine_.audio_vlm_config());
 	MediaIngest            ingest;
 	if (parse_chat_messages(*msgs_v, messages, perr,
 	                        engine_.has_vision() ? &media_opts : nullptr, ingest,
-	                        engine_.has_vision() ? &video_opts : nullptr, native_vid) != 0) {
+	                        engine_.has_vision() ? &video_opts : nullptr, native_vid,
+	                        engine_.has_audio_vlm() ? &audio_vlm_opts : nullptr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -6284,6 +6388,12 @@ void CinderServer::handle_chat_completions(int fd,
 	    attach_media(engine_.tokenizer(), engine_.vision_config(), ingest.images,
 	                 ingest.details, ingest.videos, ingest.video_details, job->req,
 	                 perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+	if (!ingest.audios.empty() &&
+	    attach_vlm_audio(engine_.tokenizer(), engine_.audio_vlm_config(), ingest.audios,
+	                     job->req, perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -7146,9 +7256,12 @@ void CinderServer::handle_responses(int fd,
 	const VideoLoadOptions video_opts = make_video_options(opts_.engine);
 	const bool native_vid =
 		engine_.has_vision() && vision_uses_native_video(engine_.vision_config());
+	const AudioDecodeOptions audio_vlm_opts =
+		make_vlm_audio_options(engine_.audio_vlm_config());
 	if (parse_openai_responses_request(
 		    j, p, perr, engine_.has_vision() ? &media_opts : nullptr, kMaxRequestImages,
-		    engine_.has_vision() ? &video_opts : nullptr, native_vid) != 0) {
+		    engine_.has_vision() ? &video_opts : nullptr, native_vid,
+		    engine_.has_audio_vlm() ? &audio_vlm_opts : nullptr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -7163,6 +7276,7 @@ void CinderServer::handle_responses(int fd,
 	spec.image_details       = &p.image_details;
 	spec.videos = &p.videos;
 	spec.video_details = &p.video_details;
+	spec.audios = &p.audios;
 	if (p.text_format.kind == ResponsesTextFormat::Kind::JsonObject) {
 		spec.format.kind = ResponseFormat::Kind::JsonObject;
 	} else if (p.text_format.kind == ResponsesTextFormat::Kind::JsonSchema) {
@@ -7478,6 +7592,10 @@ std::shared_ptr<const OllamaShowInfo> CinderServer::build_ollama_show_info(bool 
 		info->capabilities.push_back("tools");
 	if (reasoning_enabled_for_model())
 		info->capabilities.push_back("thinking");
+	if (engine_.has_vision())
+		info->capabilities.push_back("vision");
+	if (engine_.has_audio_vlm())
+		info->capabilities.push_back("audio");
 	return info;
 }
 

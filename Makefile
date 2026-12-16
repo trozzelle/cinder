@@ -184,6 +184,10 @@ ENGINE_VISION_LDFLAGS := $(ENGINE_IMAGE_LDFLAGS) -framework Foundation -framewor
 ENGINE_AUDIO_VLM_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_embed_cache.o \
 	$(ENGINE_OBJ_DIR)/audio_vlm_cpu.o
+ENGINE_AUDIO_VLM_OBJS := \
+	$(ENGINE_AUDIO_VLM_CPU_OBJS) \
+	$(ENGINE_OBJ_DIR)/audio_vlm_hip.o \
+	$(ENGINE_OBJ_DIR)/audio_vlm_metal.o
 ENGINE_WHISPER_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_mel.o \
 	$(ENGINE_OBJ_DIR)/whisper_cpu.o \
@@ -243,6 +247,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/calibrate_probe_hip.o \
 	$(ENGINE_OBJ_DIR)/calibrate_probe_metal.o \
 	$(ENGINE_VISION_OBJS) \
+	$(ENGINE_AUDIO_VLM_OBJS) \
 	$(ENGINE_WHISPER_OBJS) \
 	$(ENGINE_TTS_OBJS)
 # HTTP server objects: the OpenAI chat/completions/embeddings handlers plus the Anthropic Messages and OpenAI Responses adapters.
@@ -411,6 +416,10 @@ ASAN_VISION_OBJS := \
 ASAN_ENGINE_AUDIO_VLM_CPU_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_audio_embed_cache.o \
 	$(ASAN_OBJ_DIR)/engine_audio_vlm_cpu.o
+
+ASAN_AUDIO_VLM_OBJS := \
+	$(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_audio_vlm_hip.o
 ASAN_ENGINE_WHISPER_CPU_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_audio_mel.o \
 	$(ASAN_OBJ_DIR)/engine_whisper_cpu.o \
@@ -435,6 +444,7 @@ ASAN_TTS_OBJS := \
 ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_ENGINE_CPU_OBJS) \
 	$(ASAN_VISION_OBJS) \
+	$(ASAN_AUDIO_VLM_OBJS) \
 	$(ASAN_WHISPER_OBJS) \
 	$(ASAN_TTS_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_prefix_disk_store.o \
@@ -480,7 +490,7 @@ ASAN_METAL_CORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mm_inkling2_metal.o
 
 # The Metal vision backend needs the CPU vision weight loader, so only targets that link ASAN_ENGINE_FULL_OBJS use it.
-ASAN_METAL_OBJS := $(ASAN_METAL_CORE_OBJS) $(ASAN_OBJ_DIR)/engine_mm_calibrate_probe_metal.o $(ASAN_OBJ_DIR)/engine_mm_vision_metal.o $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o
+ASAN_METAL_OBJS := $(ASAN_METAL_CORE_OBJS) $(ASAN_OBJ_DIR)/engine_mm_calibrate_probe_metal.o $(ASAN_OBJ_DIR)/engine_mm_vision_metal.o $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o
 
 ASAN_REL_METAL_OBJS := \
 	$(ENGINE_OBJ_DIR)/metal_quant_ops.o \
@@ -494,7 +504,8 @@ ASAN_REL_METAL_OBJS := \
 	$(ENGINE_OBJ_DIR)/calibrate_probe_metal.o \
 	$(ENGINE_OBJ_DIR)/vision_metal.o \
 	$(ENGINE_OBJ_DIR)/whisper_metal.o \
-	$(ENGINE_OBJ_DIR)/tts_metal.o
+	$(ENGINE_OBJ_DIR)/tts_metal.o \
+	$(ENGINE_OBJ_DIR)/audio_vlm_metal.o
 
 $(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
@@ -545,6 +556,10 @@ $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_server.o: tests/test_engine_audio_serv
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
 $(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o: tests/test_engine_tts_server.mm engine/server.h engine/audio_decode.h engine/audio_encode.h engine/audio_encode_pcm.h engine/tts_config.h engine/model_fit.h src/cli/cinder_speak.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o: tests/test_engine_audio_vlm_server.mm engine/server.h engine/audio_vlm_config.h engine/audio_vlm_backend.h engine/audio_decode.h engine/audio_encode_pcm.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
@@ -856,6 +871,10 @@ $(ASAN_DIR)/test_engine_audio_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_
 $(ASAN_DIR)/test_engine_tts_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_speak.o $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_speak.o $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_audio_vlm_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 $(ASAN_DIR)/test_engine_ollama: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ollama.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ollama.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
@@ -1085,6 +1104,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_tts_cpu \
 	$(ASAN_DIR)/test_engine_tts_hip \
 	$(ASAN_DIR)/test_engine_audio_server \
+	$(ASAN_DIR)/test_engine_audio_vlm_server \
 	$(ASAN_DIR)/test_engine_tts_server \
 	$(ASAN_DIR)/test_engine_gemma \
 	$(ASAN_DIR)/test_engine_phi4 \
@@ -1498,9 +1518,11 @@ test-engine-whisper-metal: build/test_engine_whisper_metal
 test-engine-tts-metal: build/test_engine_tts_metal
 	./build/test_engine_tts_metal
 
-.PHONY: test-engine-audio-vlm-metal
+.PHONY: test-engine-audio-vlm-metal test-engine-audio-vlm-server
 test-engine-audio-vlm-metal: build/test_engine_audio_vlm_metal
 	./build/test_engine_audio_vlm_metal
+test-engine-audio-vlm-server: build/test_engine_audio_vlm_server
+	./build/test_engine_audio_vlm_server
 .PHONY: test-engine-whisper-hip
 test-engine-whisper-hip: build/test_engine_whisper_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_whisper_hip
@@ -2172,6 +2194,12 @@ build/test_engine_audio_vlm_metal: tests/test_engine_audio_vlm_metal.cpp $(ENGIN
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_audio_vlm_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_audio_vlm_server: tests/test_engine_audio_vlm_server.mm $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_audio_vlm_server.mm $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.h engine/whisper_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_hip.o | check-macrdna-sdk

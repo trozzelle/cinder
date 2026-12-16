@@ -20,6 +20,8 @@
 #ifndef CINDER_ENGINE_SERVER_RESPONSES_H
 #define CINDER_ENGINE_SERVER_RESPONSES_H
 
+#include "audio_decode.h"
+#include "audio_vlm_config.h"
 #include "json.h"
 #include "tool_call.h"
 #include "vision_config.h"
@@ -57,6 +59,15 @@ struct OpenAiSamplerFields {
 /* Reads the controls above from a request body: -EINVAL with a message naming the field when one has the wrong type. */
 int parse_openai_sampler_fields(const JsonValue &body, OpenAiSamplerFields &out, std::string &err);
 
+/*
+ * Validates and decodes an OpenAI `input_audio` content part (`{"input_audio": {"data": ..., "format": ...}}`
+ * or flattened `{"data": ..., "format": ...}`). Accepts raw base64 or an optional `data:audio/...;base64,`
+ * URI prefix; validates `format` as 1..16 ASCII alphanumeric characters (`[A-Za-z0-9]`).
+ */
+int decode_openai_input_audio_part(const JsonValue &part, const std::string &path,
+                                   const AudioDecodeOptions &audio_opt, DecodedAudio &out,
+                                   std::string &err);
+
 /* `text.format`: plain text, a JSON object, or JSON matching a schema (a grammar constrains the output). */
 struct ResponsesTextFormat {
 	enum class Kind : uint8_t {
@@ -92,6 +103,8 @@ struct ResponsesParseResult {
 	/* Decoded native input_video clips in prompt order; ChatContentPart::video_index indexes these. */
 	std::vector<DecodedVideo> videos;
 	std::vector<VisionDetailLevel> video_details; /* parallel to videos */
+	/* Decoded input_audio clips (16 kHz mono FP32 PCM) in prompt order; ChatContentPart::audio_index indexes these. */
+	std::vector<DecodedAudio> audios;
 };
 
 /*
@@ -106,7 +119,8 @@ struct ResponsesParseResult {
 int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out,
                                    std::string &err, const MediaLoadOptions *media = nullptr,
                                    size_t max_images = 0u, const VideoLoadOptions *video = nullptr,
-                                   bool native_video = false);
+                                   bool native_video = false,
+                                   const AudioDecodeOptions *audio = nullptr);
 
 /* "<prefix>" followed by 24 random hex digits (resp_, msg_, rs_, fc_). */
 std::string make_responses_id(const char *prefix);

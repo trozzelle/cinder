@@ -2081,6 +2081,11 @@ void DualGpuEngine::shutdown()
 	vision_embed_cache_.reset();
 	vision_cfg_ = VisionConfig{};
 	vision_model_fp_.fill(0u);
+	if (audio_vlm_backend_) {
+		audio_vlm_backend_->unload();
+		audio_vlm_backend_.reset();
+	}
+	audio_embed_cache_.reset();
 	if (mctx_) {
 		macrdna_metal_ctx_destroy(mctx_);
 		mctx_ = nullptr;
@@ -2137,6 +2142,21 @@ size_t DualGpuEngine::vision_memory_bytes() const
 VisionEmbedCacheStats DualGpuEngine::vision_embed_cache_stats() const
 {
 	return vision_embed_cache_ ? vision_embed_cache_->stats() : VisionEmbedCacheStats{};
+}
+
+std::string DualGpuEngine::audio_vlm_device_name() const
+{
+	return audio_vlm_backend_ ? audio_vlm_backend_->device_name() : std::string();
+}
+
+size_t DualGpuEngine::audio_vlm_memory_bytes() const
+{
+	return audio_vlm_backend_ ? audio_vlm_backend_->memory_bytes() : 0u;
+}
+
+AudioEmbedCacheStats DualGpuEngine::audio_embed_cache_stats() const
+{
+	return audio_embed_cache_ ? audio_embed_cache_->stats() : AudioEmbedCacheStats{};
 }
 
 PrefixCacheStats DualGpuEngine::prefix_cache_stats() const
@@ -2582,6 +2602,64 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			vision_embed_cache_ = std::make_unique<VisionEmbedCache>(opts_.vision_cache_mb * 1024u * 1024u);
 		}
 		/* mmproj_store (if any) is released here; the backend owns its materialized weights. */
+	}
+
+	/* Embedded Audio-in-VLM tower (Gemma 4 USM Conformer / Qwen2.5-Omni). */
+	if (cfg_.has_audio_vlm() && opts_.vision_gpu != VisionGpuChoice::Disabled) {
+		if (cfg_.audio_vlm.out_hidden_size != cfg_.d_model) {
+			set_err(err, "audio_vlm out_hidden_size (" +
+			                     std::to_string(cfg_.audio_vlm.out_hidden_size) +
+			                     ") != text d_model (" + std::to_string(cfg_.d_model) +
+			                     ")");
+			shutdown();
+			return -EINVAL;
+		}
+		VisionGpuChoice achoice = opts_.vision_gpu;
+		if (achoice == VisionGpuChoice::Auto) {
+			if (opts_.mode == ExecMode::SingleCpu)
+				achoice = VisionGpuChoice::Cpu;
+			else if (opts_.mode == ExecMode::SingleHip)
+				achoice = VisionGpuChoice::Hip;
+			else
+				achoice = VisionGpuChoice::Metal;
+		}
+		std::string aerr;
+		auto try_audio_choice = [&](VisionGpuChoice ch) -> int {
+			std::unique_ptr<AudioVlmBackend> cand;
+			switch (ch) {
+			case VisionGpuChoice::Metal:
+				cand = create_metal_audio_vlm_backend();
+				break;
+			case VisionGpuChoice::Hip:
+				cand = create_hip_audio_vlm_backend();
+				break;
+			case VisionGpuChoice::Cpu:
+				cand = create_cpu_audio_vlm_backend();
+				break;
+			default:
+				return -ENODEV;
+			}
+			if (!cand)
+				return -ENODEV;
+			const int arc = cand->init(*store_, cfg_.audio_vlm, &aerr);
+			if (arc != 0)
+				return arc;
+			audio_vlm_backend_ = std::move(cand);
+			return 0;
+		};
+		int arc = try_audio_choice(achoice);
+		if (arc != 0 && opts_.vision_gpu == VisionGpuChoice::Auto &&
+		    achoice != VisionGpuChoice::Cpu) {
+			aerr.clear();
+			arc = try_audio_choice(VisionGpuChoice::Cpu);
+		}
+		if (arc != 0) {
+			set_err(err, "audio_vlm backend init failed: " + aerr);
+			shutdown();
+			return arc;
+		}
+		audio_embed_cache_ =
+			std::make_unique<AudioEmbedCache>(opts_.audio_vlm_cache_mb * 1024u * 1024u);
 	}
 
 	/* Load-time in-situ quantization (--weights auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4). */

@@ -964,20 +964,52 @@ int vision_stage_chunk(ComputeBackend *be,
 			srcs.emplace_back(si, sp.slice_offset + k);
 		}
 	}
+	std::vector<uint32_t> audio_rows;
+	std::vector<std::pair<uint32_t, uint32_t>> audio_srcs;
+	for (uint32_t si = 0u; si < pv.audio_spans.size(); si++) {
+		const AudioVlmSpan &sp = pv.audio_spans[si];
+		if (si >= pv.audio_outputs.size() || !pv.audio_outputs[si])
+			return -EINVAL;
+		const AudioVlmOutput &o = *pv.audio_outputs[si];
+		if (o.d_model != d || o.n_tokens < sp.n_tokens ||
+		    o.embeddings.size() != static_cast<size_t>(o.n_tokens) * d)
+			return -EINVAL;
+		for (uint32_t k = 0u; k < sp.n_tokens; k++) {
+			const uint32_t row = sp.prompt_offset + k;
+			if (row < p || (row - p) >= n)
+				continue;
+			audio_rows.push_back(row - p);
+			audio_srcs.emplace_back(si, k);
+		}
+	}
+	if (inject && (!rows.empty() || !audio_rows.empty())) {
+		const uint32_t v_nrows = static_cast<uint32_t>(rows.size());
+		const uint32_t a_nrows = static_cast<uint32_t>(audio_rows.size());
+		const uint32_t total_nrows = v_nrows + a_nrows;
+		std::vector<uint32_t> all_rows;
+		all_rows.reserve(total_nrows);
+		all_rows.insert(all_rows.end(), rows.begin(), rows.end());
+		all_rows.insert(all_rows.end(), audio_rows.begin(), audio_rows.end());
+		emb.resize(static_cast<size_t>(total_nrows) * d);
+		for (uint32_t i = 0u; i < v_nrows; i++) {
+			const VisionOutput &o = *pv.outputs[srcs[i].first];
+			std::memcpy(emb.data() + static_cast<size_t>(i) * d,
+			            o.embeddings.data() + static_cast<size_t>(srcs[i].second) * d,
+			            d * sizeof(float));
+		}
+		for (uint32_t i = 0u; i < a_nrows; i++) {
+			const AudioVlmOutput &o = *pv.audio_outputs[audio_srcs[i].first];
+			std::memcpy(emb.data() + static_cast<size_t>(v_nrows + i) * d,
+			            o.embeddings.data() +
+			                    static_cast<size_t>(audio_srcs[i].second) * d,
+			            d * sizeof(float));
+		}
+		int rc = be->inject_token_embeddings(n, all_rows.data(), emb.data(), total_nrows);
+		if (rc != 0)
+			return rc;
+	}
 	if (!rows.empty()) {
 		const uint32_t nrows = static_cast<uint32_t>(rows.size());
-		if (inject) {
-			emb.resize(static_cast<size_t>(nrows) * d);
-			for (uint32_t i = 0u; i < nrows; i++) {
-				const VisionOutput &o = *pv.outputs[srcs[i].first];
-				std::memcpy(emb.data() + static_cast<size_t>(i) * d,
-					    o.embeddings.data() + static_cast<size_t>(srcs[i].second) * d,
-					    d * sizeof(float));
-			}
-			int rc = be->inject_token_embeddings(n, rows.data(), emb.data(), nrows);
-			if (rc != 0)
-				return rc;
-		}
 		/* DeepStack: one residual buffer per target layer, zero rows where a span lacks that layer. */
 		std::vector<uint32_t> layers;
 		for (const auto &o : pv.outputs) {
@@ -7187,6 +7219,120 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 	return 0;
 }
 
+int DualGpuEngine::prepare_audio_vlm_request(BatchSubmitItem &item, std::string *err)
+{
+	GenerateRequest &req = item.req;
+	if (!audio_vlm_backend_) {
+		set_err(err,
+		        "request contains audio input but no audio-capable VLM tower is loaded");
+		return -ENOTSUP;
+	}
+	const uint32_t n_prompt = static_cast<uint32_t>(req.prompt_ids.size());
+	if (req.audio_spans.empty()) {
+		set_err(err, "request contains audio input but no audio spans");
+		return -EINVAL;
+	}
+
+	auto pv = item.vision ? std::make_shared<PreparedVision>(*item.vision)
+	                      : std::make_shared<PreparedVision>();
+	pv->d_model = cfg_.d_model;
+	pv->audio_spans = req.audio_spans;
+	pv->audio_outputs.reserve(req.audio_spans.size());
+
+	std::vector<std::shared_ptr<const AudioVlmOutput>> clip_memo(req.audios.size());
+	std::vector<uint64_t> clip_hashes(req.audios.size(), 0u);
+
+	for (size_t si = 0u; si < req.audio_spans.size(); ++si) {
+		AudioVlmSpan &sp = pv->audio_spans[si];
+		if (sp.n_tokens == 0u) {
+			set_err(err, "audio span has zero soft tokens");
+			return -EINVAL;
+		}
+		if (sp.prompt_offset >= n_prompt || sp.n_tokens > n_prompt - sp.prompt_offset) {
+			set_err(err, "audio span lies outside prompt_ids");
+			return -EINVAL;
+		}
+		if (sp.audio_index >= req.audios.size()) {
+			set_err(err, "audio span references a missing audio clip");
+			return -EINVAL;
+		}
+		const uint32_t ai = sp.audio_index;
+		if (!clip_memo[ai]) {
+			const DecodedAudio &au = req.audios[ai];
+			if (au.pcm.empty()) {
+				set_err(err, "audio clip has empty PCM buffer");
+				return -EINVAL;
+			}
+			const uint64_t h =
+				audio_vlm_pcm_hash(au.pcm.data(), au.pcm.size(), au.sample_rate);
+			clip_hashes[ai] = h;
+			std::shared_ptr<const AudioVlmOutput> cached;
+			if (audio_embed_cache_)
+				cached = audio_embed_cache_->get(h);
+			if (!cached) {
+				std::string aerr;
+				auto fresh = std::make_shared<AudioVlmOutput>();
+				int rc = 0;
+				{
+					std::lock_guard<std::mutex> lk(audio_encode_mu_);
+					rc = audio_vlm_backend_->encode(
+						au.pcm.data(), au.pcm.size(), *fresh, &aerr);
+				}
+				if (rc != 0) {
+					set_err(err, "audio_vlm encode failed: " + aerr);
+					return rc;
+				}
+				if (fresh->d_model != cfg_.d_model ||
+				    fresh->embeddings.size() !=
+				            static_cast<size_t>(fresh->n_tokens) * fresh->d_model) {
+					set_err(err, "audio_vlm embedding shape does not match "
+					             "text d_model");
+					return -EINVAL;
+				}
+				cached = std::move(fresh);
+				if (audio_embed_cache_)
+					audio_embed_cache_->put(h, cached);
+			}
+			clip_memo[ai] = std::move(cached);
+		}
+		const AudioVlmOutput &ao = *clip_memo[ai];
+		if (ao.n_tokens != sp.n_tokens || ao.d_model != cfg_.d_model) {
+			set_err(err, "audio_vlm encoded soft token count (" +
+			                     std::to_string(ao.n_tokens) + ") != prompt span (" +
+			                     std::to_string(sp.n_tokens) + ")");
+			return -EINVAL;
+		}
+		sp.content_hash = clip_hashes[ai];
+		pv->audio_outputs.push_back(clip_memo[ai]);
+	}
+
+	/* Collision-free prefix cache keys across audio clips (compatible with existing vision keys). */
+	if (req.prefix_key_ids.size() != req.prompt_ids.size())
+		req.prefix_key_ids = req.prompt_ids;
+	for (size_t si = 0u; si < pv->audio_spans.size(); ++si) {
+		const AudioVlmSpan &sp = pv->audio_spans[si];
+		uint8_t buf[32u];
+		std::memcpy(buf, "AVLMKEY1", 8u);
+		put_le32(buf + 8u, static_cast<uint32_t>(cfg_.audio_vlm.arch));
+		put_le32(buf + 12u, cfg_.audio_vlm.out_hidden_size);
+		const uint64_t ch = sp.content_hash;
+		std::memcpy(buf + 16u, &ch, sizeof(ch));
+		put_le32(buf + 24u, sp.n_tokens);
+		for (uint32_t k = 0u; k < sp.n_tokens; ++k) {
+			put_le32(buf + 28u, k);
+			const Digest32 hd = sha256_bytes(buf, sizeof(buf));
+			uint32_t hv = 0u;
+			std::memcpy(&hv, hd.data(), sizeof(hv));
+			req.prefix_key_ids[sp.prompt_offset + k] =
+				-static_cast<int32_t>((hv & 0x7FFFFFFEu) | 1u);
+		}
+	}
+
+	item.vision = std::move(pv);
+	std::vector<DecodedAudio>().swap(item.req.audios);
+	return 0;
+}
+
 int DualGpuEngine::submit_batch_request(BatchSubmitItem item)
 {
 	if (!exec_)
@@ -7202,6 +7348,18 @@ int DualGpuEngine::submit_batch_request(BatchSubmitItem item)
 			RunStats st;
 			st.prompt_tokens = static_cast<uint32_t>(item.req.prompt_ids.size());
 			item.on_done(rc, st, verr);
+			return 0;
+		}
+	}
+	if (!item.req.audios.empty() || !item.req.audio_spans.empty()) {
+		std::string aerr;
+		const int rc = prepare_audio_vlm_request(item, &aerr);
+		if (rc != 0) {
+			if (!item.on_done)
+				return rc;
+			RunStats st;
+			st.prompt_tokens = static_cast<uint32_t>(item.req.prompt_ids.size());
+			item.on_done(rc, st, aerr);
 			return 0;
 		}
 	}
