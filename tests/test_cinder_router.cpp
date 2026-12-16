@@ -660,6 +660,21 @@ struct MockChildServer {
 			return;
 		}
 
+		if (bool_field("mock_lora_404")) {
+			const std::string err_body =
+				"{\"error\":{\"message\":\"unknown lora\",\"type\":\"not_found_error\"}}";
+			std::ostringstream oss;
+			oss << "HTTP/1.1 404 Not Found\r\n"
+			    << "Content-Type: application/json\r\n"
+			    << "Content-Length: " << err_body.size() << "\r\n"
+			    << "Connection: close\r\n\r\n"
+			    << err_body;
+			std::string s = oss.str();
+			send_all(cfd, s.data(), s.size());
+			::close(cfd);
+			return;
+		}
+
 		JsonValue resp_obj = JsonValue::make_object();
 		resp_obj["id"]     = generated_resp_id;
 		resp_obj["model"]  = model_id;
@@ -2920,6 +2935,26 @@ bool test_responses_stateful_lifecycle_routing()
 		CHECK(helper_child->requests_seen.load() == helper_reqs_before,
 		      "mismatched model + previous_response_id must not forward to helper");
 
+		/* 5b3. Unrelated upstream 404 (e.g., missing LoRA) on POST does NOT prune prev_resp_id */
+		auto f_lora_404 = http_request(
+			port, "POST", "/v1/responses",
+			"{\"model\":\"coder\",\"previous_response_id\":\"" + resp_followup +
+				"\",\"input\":\"bad lora\",\"mock_lora_404\":true}",
+			auth);
+		CHECK(f_lora_404.status == 404, "mock_lora_404 POST returns 404");
+		auto g_still_valid =
+			http_request(port, "GET", "/v1/responses/" + resp_followup, "", auth);
+		CHECK(g_still_valid.status == 200,
+		      "unrelated POST 404 must not prune valid previous_response_id from router LRU");
+
+		/* 5b4. Cross-site browser DELETE is rejected with 403 when CORS is not opted in */
+		auto xsite_hdrs = auth;
+		xsite_hdrs.push_back({"Sec-Fetch-Site", "cross-site"});
+		auto del_xsite = http_request(
+			port, "DELETE", "/v1/responses/" + resp_followup, "", xsite_hdrs);
+		CHECK(del_xsite.status == 403,
+		      "cross-site browser DELETE without CORS opt-in must return 403");
+
 		/* 5d. Unknown previous_response_id with omitted model -> 404 response_not_found */
 		auto f_unk = http_request(
 			port, "POST", "/v1/responses",
@@ -2969,6 +3004,16 @@ bool test_responses_stateful_lifecycle_routing()
 		CHECK(prev_explicit_dead.status == 404 &&
 		              cluster.spawn_count.load() == spawns_before,
 		      "previous_response_id (explicit model) after unload must 404 without cold-load");
+
+		/* Unmapped previous_response_id + explicit unloaded model must also 404 with zero cold-load */
+		auto prev_unmapped_unloaded = http_request(
+			port, "POST", "/v1/responses",
+			"{\"model\":\"coder\",\"previous_response_id\":\"resp-never-existed\","
+			"\"input\":\"dead\"}",
+			auth);
+		CHECK(prev_unmapped_unloaded.status == 404 &&
+		              cluster.spawn_count.load() == spawns_before,
+		      "unmapped previous_response_id + explicit unloaded model must 404 without cold-load");
 
 		/* Now reload coder (new pid); verify stale resp_id from previous pid still 404s cleanly */
 		auto reload_coder = http_request(port, "POST", "/v1/models/load",

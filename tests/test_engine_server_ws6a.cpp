@@ -163,7 +163,7 @@ std::string decode_chunked(const std::string &raw)
 }
 
 HttpRes http_call(uint16_t port, const std::string &method, const std::string &target,
-                  const std::string &body = "")
+                  const std::string &body = "", const std::string &extra_headers = "")
 {
 	HttpRes res;
 	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -180,6 +180,7 @@ HttpRes http_call(uint16_t port, const std::string &method, const std::string &t
 	std::ostringstream req;
 	req << method << " " << target << " HTTP/1.1\r\n"
 	    << "Host: 127.0.0.1:" << port << "\r\n"
+	    << extra_headers
 	    << "Connection: close\r\n";
 	if (!body.empty() || method == "POST") {
 		req << "Content-Type: application/json\r\n"
@@ -235,13 +236,15 @@ void run_suite(const std::string &gguf, cinder::ExecMode mode)
 	char *slot_dir_p = ::mkdtemp(slot_dir_tmpl);
 	CHECK(slot_dir_p != nullptr, "mkdtemp slot dir");
 	const std::string slot_dir(slot_dir_p);
+	/* Intentionally widen to 0755 so startup must enforce 0700 on pre-existing directories */
+	CHECK(::chmod(slot_dir.c_str(), 0755) == 0, "chmod 0755 slot_dir");
 
 	cinder::ServerOptions sopts;
 	sopts.host                    = "127.0.0.1";
 	sopts.port                    = 0u;
 	sopts.model_alias             = "ws6a-test";
 	sopts.max_queue               = 32u;
-	sopts.slot_save_path          = slot_dir;
+	sopts.slot_save_path          = slot_dir + "/";
 	sopts.responses_store_max     = 64u;
 	sopts.responses_store_mb      = 8u;
 	sopts.responses_store_ttl_sec = 3600u;
@@ -257,6 +260,11 @@ void run_suite(const std::string &gguf, cinder::ExecMode mode)
 	std::string err;
 	CHECK(srv.start(sopts, &err) == 0, ("server start failed: " + err).c_str());
 	CHECK(srv.wait_ready(15000u, &err) == 0, ("server wait_ready failed: " + err).c_str());
+	{
+		struct stat st{};
+		CHECK(::lstat(slot_dir.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "startup tightens pre-existing --slot-save-path to 0700");
+	}
 	const uint16_t port = srv.bound_port();
 
 	/* 1. Raw GBNF grammar on /v1/chat/completions, /v1/completions, /v1/responses + conflict */
@@ -448,10 +456,76 @@ void run_suite(const std::string &gguf, cinder::ExecMode mode)
 		CHECK(g1.status == 200 && must_json(g1.body)["id"].as_string() == id1,
 		      "GET /v1/responses/{id} returns stored response");
 
-		/* GET /v1/responses/{id}/input_items */
+		/* GET /v1/responses/{id}/input_items + strict param validation */
 		auto ii = http_call(port, "GET", "/v1/responses/" + id1 + "/input_items?limit=10&order=asc");
 		CHECK(ii.status == 200 && must_json(ii.body)["data"].as_array().size() == 1u,
 		      ("GET input_items: " + ii.body).c_str());
+		CHECK(http_call(port, "GET", "/v1/responses/" + id1 + "/input_items?limit=").status == 400,
+		      "empty limit rejected with 400");
+		CHECK(http_call(port, "GET", "/v1/responses/" + id1 + "/input_items?limit=+1").status == 400,
+		      "signed limit rejected with 400");
+		CHECK(http_call(port, "GET", "/v1/responses/" + id1 + "/input_items?order=").status == 400,
+		      "empty order rejected with 400");
+
+		/* Multi-item input_items cursor pagination (after / before) */
+		auto rm = http_call(
+			port, "POST", "/v1/responses",
+			R"({"model":"ws6a-test","input":[{"role":"user","content":"m1"},{"role":"user","content":"m2"},{"role":"user","content":"m3"}],"max_output_tokens":3,"temperature":0})");
+		CHECK(rm.status == 200, ("multi-item responses: " + rm.body).c_str());
+		const std::string idm = must_json(rm.body)["id"].as_string();
+		auto p1 = http_call(port, "GET", "/v1/responses/" + idm + "/input_items?limit=1&order=asc");
+		CHECK(p1.status == 200, "page 1 200");
+		auto jp1 = must_json(p1.body);
+		CHECK(jp1["has_more"].as_bool(false) && jp1["data"].as_array().size() == 1u,
+		      "page 1 has_more=true len=1");
+		const std::string cursor1 = jp1["last_id"].as_string();
+		auto p2 = http_call(port, "GET",
+		                    "/v1/responses/" + idm + "/input_items?limit=1&order=asc&after=" + cursor1);
+		CHECK(p2.status == 200, ("page 2 200: " + p2.body).c_str());
+		auto jp2 = must_json(p2.body);
+		const std::string cursor2 = jp2["last_id"].as_string();
+		CHECK(jp2["has_more"].as_bool(false) && jp2["data"].as_array().size() == 1u &&
+		              cursor2 != cursor1,
+		      "page 2 advances past after cursor");
+		auto p3 = http_call(port, "GET",
+		                    "/v1/responses/" + idm + "/input_items?limit=5&order=asc&after=" + cursor2);
+		CHECK(p3.status == 200 && !must_json(p3.body)["has_more"].as_bool(true) &&
+		              must_json(p3.body)["data"].as_array().size() == 1u,
+		      "page 3 terminates with has_more=false");
+		auto pb = http_call(port, "GET",
+		                    "/v1/responses/" + idm + "/input_items?limit=5&order=asc&before=" + cursor2);
+		CHECK(pb.status == 200 && must_json(pb.body)["data"].as_array().size() == 1u &&
+		              must_json(pb.body)["first_id"].as_string() == cursor1,
+		      "before cursor slices preceding items");
+		CHECK(http_call(port, "GET", "/v1/responses/" + idm + "/input_items?after=bad_id").status == 400,
+		      "unknown after cursor rejected with 400");
+
+		/* Active Scope headers with n > 1 must be rejected with 400 (not silently dropped) */
+		CHECK(http_call(port, "POST", "/v1/chat/completions",
+		                R"({"model":"ws6a-test","messages":[{"role":"user","content":"hi"}],"n":2,"max_tokens":3})",
+		                "X-Scope-Trace: 1\r\n")
+			      .status == 400,
+		      "chat n>1 with X-Scope-Trace returns 400");
+		CHECK(http_call(port, "POST", "/v1/completions",
+		                R"({"model":"ws6a-test","prompt":"hi","n":2,"max_tokens":3})",
+		                "X-Scope-Trace: 1\r\n")
+			      .status == 400,
+		      "completions n>1 with X-Scope-Trace returns 400");
+
+		/* Streaming POST /v1/responses persists before response.completed */
+		auto rs_sse = http_call(
+			port, "POST", "/v1/responses",
+			R"({"model":"ws6a-test","input":"stream persist","stream":true,"max_output_tokens":8,"temperature":0,"grammar":"root ::= \"ALPHA\""})");
+		CHECK(rs_sse.status == 200 && rs_sse.body.find("event: response.completed") != std::string::npos,
+		      "streaming /v1/responses emits response.completed");
+		const size_t id_pos = rs_sse.body.find("\"resp_");
+		CHECK(id_pos != std::string::npos, "streaming /v1/responses contains resp_ id");
+		if (id_pos != std::string::npos) {
+			const size_t id_end = rs_sse.body.find('"', id_pos + 1u);
+			const std::string stream_id = rs_sse.body.substr(id_pos + 1u, id_end - id_pos - 1u);
+			CHECK(http_call(port, "GET", "/v1/responses/" + stream_id).status == 200,
+			      "GET immediately after streaming response.completed returns 200");
+		}
 
 		/* Turn 2 with previous_response_id */
 		auto r2 = http_call(port, "POST", "/v1/responses",
@@ -474,7 +548,10 @@ void run_suite(const std::string &gguf, cinder::ExecMode mode)
 
 		/* DELETE /v1/responses/{id} */
 		auto d1 = http_call(port, "DELETE", "/v1/responses/" + id1);
-		CHECK(d1.status == 200 && must_json(d1.body)["deleted"].as_bool(false), "DELETE returns deleted:true");
+		auto jd1 = must_json(d1.body);
+		CHECK(d1.status == 200 && jd1["deleted"].as_bool(false) &&
+		              jd1["object"].as_string() == "response.deleted",
+		      "DELETE returns object:response.deleted and deleted:true");
 		auto g_after = http_call(port, "GET", "/v1/responses/" + id1);
 		CHECK(g_after.status == 404 &&
 		              must_json(g_after.body)["error"]["code"].as_string() == "response_not_found",
@@ -488,6 +565,20 @@ void run_suite(const std::string &gguf, cinder::ExecMode mode)
 	}
 
 	srv.stop();
+
+	/* Verify trailing-slash symlink is rejected at startup */
+	{
+		const std::string sym_path = slot_dir + "_link";
+		::unlink(sym_path.c_str());
+		CHECK(::symlink(slot_dir.c_str(), sym_path.c_str()) == 0, "create symlink for slot_dir");
+		cinder::ServerOptions sym_opts = sopts;
+		sym_opts.slot_save_path = sym_path + "/";
+		cinder::CinderServer srv_sym;
+		std::string sym_err;
+		CHECK(srv_sym.start(sym_opts, &sym_err) == -ELOOP,
+		      ("trailing-slash symlink --slot-save-path must fail with -ELOOP: " + sym_err).c_str());
+		::unlink(sym_path.c_str());
+	}
 	::rmdir(slot_dir.c_str());
 
 	/* Verify 501 when --slot-save-path is not configured */

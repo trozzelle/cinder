@@ -702,46 +702,103 @@ int parse_ws6a_request_extras(const JsonValue &j, uint32_t max_slots, bool allow
 	return 0;
 }
 
-int ensure_slot_save_directory(const std::string &dir, std::string *err)
+std::string strip_slot_dir_slashes(std::string p)
 {
-	struct stat st{};
-	if (::lstat(dir.c_str(), &st) == 0) {
-		if (S_ISLNK(st.st_mode)) {
-			if (err)
-				*err = "--slot-save-path must not be a symlink: " + dir;
-			return -ELOOP;
-		}
-		if (!S_ISDIR(st.st_mode)) {
-			if (err)
-				*err = "--slot-save-path is not a directory: " + dir;
-			return -ENOTDIR;
-		}
-		if (st.st_uid != ::geteuid()) {
-			if (err)
-				*err = "--slot-save-path must be owned by the current user: " + dir;
-			return -EACCES;
-		}
-		return 0;
-	}
-	if (errno != ENOENT) {
+	while (p.size() > 1u && p.back() == '/')
+		p.pop_back();
+	return p;
+}
+
+int ensure_slot_save_directory(const std::string &raw_dir, bool allow_create, std::string *err)
+{
+	const std::string dir = strip_slot_dir_slashes(raw_dir);
+	if (dir.empty()) {
 		if (err)
-			*err = "stat failed on --slot-save-path: " + dir;
-		return -errno;
-	}
-	std::error_code ec;
-	std::filesystem::create_directories(dir, ec);
-	if (ec) {
-		if (err)
-			*err = "failed to create --slot-save-path '" + dir + "': " + ec.message();
-		return -EIO;
-	}
-	(void)::chmod(dir.c_str(), 0700);
-	if (::lstat(dir.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
-		if (err)
-			*err = "--slot-save-path validation failed: " + dir;
+			*err = "--slot-save-path must not be empty";
 		return -EINVAL;
 	}
+	struct stat st{};
+	if (::lstat(dir.c_str(), &st) != 0) {
+		if (errno != ENOENT) {
+			const int e = errno;
+			if (err)
+				*err = "stat failed on --slot-save-path: " + dir;
+			return -e;
+		}
+		if (!allow_create) {
+			if (err)
+				*err = "--slot-save-path directory no longer exists: " + dir;
+			return -ENOENT;
+		}
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+		if (ec) {
+			if (err)
+				*err = "failed to create --slot-save-path '" + dir + "': " + ec.message();
+			return -EIO;
+		}
+		if (::lstat(dir.c_str(), &st) != 0) {
+			const int e = errno;
+			if (err)
+				*err = "stat failed after creating --slot-save-path: " + dir;
+			return -e;
+		}
+	}
+	if (S_ISLNK(st.st_mode)) {
+		if (err)
+			*err = "--slot-save-path must not be a symlink: " + dir;
+		return -ELOOP;
+	}
+	if (!S_ISDIR(st.st_mode)) {
+		if (err)
+			*err = "--slot-save-path is not a directory: " + dir;
+		return -ENOTDIR;
+	}
+	if (st.st_uid != ::geteuid()) {
+		if (err)
+			*err = "--slot-save-path must be owned by the current user: " + dir;
+		return -EACCES;
+	}
+	if ((st.st_mode & 0777) != 0700) {
+		if (::chmod(dir.c_str(), 0700) != 0) {
+			const int e = errno;
+			if (err)
+				*err = "chmod 0700 failed on --slot-save-path '" + dir + "': " + std::strerror(e);
+			return -e;
+		}
+		if (::lstat(dir.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) ||
+		    st.st_uid != ::geteuid() || (st.st_mode & 0777) != 0700) {
+			if (err)
+				*err = "--slot-save-path validation failed after chmod 0700: " + dir;
+			return -EINVAL;
+		}
+	}
 	return 0;
+}
+
+void check_scope_headers_for_multi_choice(
+	const std::unordered_map<std::string, std::string> &headers,
+	bool peer_is_loopback,
+	scope::ScopeHookError &scope_err)
+{
+	const scope::ScopeRequestHeaders hdrs = scope::parse_scope_headers(headers);
+	const bool has_steer = hdrs.has_steer && !hdrs.steer.empty();
+	const bool has_edit  = hdrs.has_edit && !hdrs.edit.empty();
+	if (has_steer || has_edit) {
+		std::string hdr_err;
+		if (!peer_is_loopback || !scope::validate_scope_request_headers(headers, &hdr_err)) {
+			scope_err.http_status = 403;
+			scope_err.detail      = !peer_is_loopback ? "scope steering is loopback-only" : hdr_err;
+			return;
+		}
+		scope_err.http_status = 400;
+		scope_err.detail      = "X-Scope-Steer and X-Scope-Edit headers are not supported when n > 1";
+		return;
+	}
+	if (hdrs.trace) {
+		scope_err.http_status = 400;
+		scope_err.detail      = "X-Scope-Trace is not supported when n > 1";
+	}
 }
 
 const char *compute_finish_reason(const GenerateRequest &req,
@@ -2414,7 +2471,8 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		}
 	}
 	if (!opts_.slot_save_path.empty()) {
-		if (int drc = ensure_slot_save_directory(opts_.slot_save_path, err); drc != 0)
+		opts_.slot_save_path = strip_slot_dir_slashes(opts_.slot_save_path);
+		if (int drc = ensure_slot_save_directory(opts_.slot_save_path, /*allow_create=*/true, err); drc != 0)
 			return drc;
 	}
 	{
@@ -5011,7 +5069,7 @@ int CinderServer::enqueue_and_wait_many(int fd,
 					for (const PrefillEvent &ev : local_events) {
 						if (j->cancel_flag.load(std::memory_order_relaxed))
 							break;
-						if (j->on_prefill) {
+						if (!any_first_token && j->on_prefill) {
 							j->on_prefill(ev, queued_at);
 							last_write = Clock::now();
 						}
@@ -6866,11 +6924,17 @@ void CinderServer::handle_chat_completions(int fd,
 	}
 
 	scope::ScopeHookError scope_err;
-	auto scope_guard = (scope_server_ && n_choices == 1u)
-	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  jobs[0]->req, jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
-						  scope::is_loopback_peer(fd), &scope_err)
-	    : scope::ScopeServer::RequestHookGuard{};
+	scope::ScopeServer::RequestHookGuard scope_guard;
+	if (scope_server_) {
+		if (n_choices == 1u) {
+			scope_guard = scope_server_->attach_request_hooks(
+				headers, model_alias_, engine_.tokenizer(),
+				jobs[0]->req, jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
+				scope::is_loopback_peer(fd), &scope_err);
+		} else {
+			check_scope_headers_for_multi_choice(headers, scope::is_loopback_peer(fd), scope_err);
+		}
+	}
 	if (scope_err.http_status != 0) {
 		send_json_error(fd, scope_err.http_status, scope_err.detail);
 		return;
@@ -7059,7 +7123,8 @@ void CinderServer::handle_chat_completions(int fd,
 					ev.total, ev.cached, ev.processed,
 					std::chrono::duration<double, std::milli>(ev.at - queued_at)
 						.count());
-				(void)sse.send_json(chunk);
+				if (!sse.send_json(chunk))
+					cancel_all_jobs();
 			};
 		}
 	}
@@ -7309,11 +7374,17 @@ void CinderServer::handle_completions(int fd,
 	}
 
 	scope::ScopeHookError scope_err;
-	auto scope_guard = (scope_server_ && n_choices == 1u)
-	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  jobs[0]->req, jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
-						  scope::is_loopback_peer(fd), &scope_err)
-	    : scope::ScopeServer::RequestHookGuard{};
+	scope::ScopeServer::RequestHookGuard scope_guard;
+	if (scope_server_) {
+		if (n_choices == 1u) {
+			scope_guard = scope_server_->attach_request_hooks(
+				headers, model_alias_, engine_.tokenizer(),
+				jobs[0]->req, jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
+				scope::is_loopback_peer(fd), &scope_err);
+		} else {
+			check_scope_headers_for_multi_choice(headers, scope::is_loopback_peer(fd), scope_err);
+		}
+	}
 	if (scope_err.http_status != 0) {
 		send_json_error(fd, scope_err.http_status, scope_err.detail);
 		return;
@@ -7430,7 +7501,8 @@ void CinderServer::handle_completions(int fd,
 					ev.total, ev.cached, ev.processed,
 					std::chrono::duration<double, std::milli>(ev.at - queued_at)
 						.count());
-				(void)sse.send_json(chunk);
+				if (!sse.send_json(chunk))
+					cancel_all_jobs();
 			};
 		}
 	}
@@ -7867,6 +7939,23 @@ void CinderServer::handle_responses(int fd,
 			send_http_response(fd, 404, "application/json", json_stringify(root));
 			return;
 		}
+		bool prev_has_media = false;
+		for (const auto &msg : prev_rec->conversation_messages) {
+			for (const auto &part : msg.parts) {
+				if (part.kind != ChatContentPart::Kind::Text) {
+					prev_has_media = true;
+					break;
+				}
+			}
+			if (prev_has_media)
+				break;
+		}
+		if (prev_has_media) {
+			send_json_error(fd, 400,
+			                "previous_response_id chaining is not supported for responses "
+			                "containing image, video, or audio inputs; resend media items in 'input'");
+			return;
+		}
 		if (!p.instructions.empty()) {
 			ChatMessage sm;
 			sm.role    = "system";
@@ -8014,8 +8103,8 @@ void CinderServer::handle_responses(int fd,
 		tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
 	const ResponsesUsage usage =
 		responses_usage(st.prompt_tokens, st.cached_prompt_tokens, st.generated_tokens, router.reasoning_tokens());
-	emit(builder.finish(hit_length, usage));
-	const std::string final_json = builder.response_json();
+	const std::string finish_frames = builder.finish(hit_length, usage);
+	const std::string final_json    = builder.response_json();
 	if (p.store && responses_store_ && responses_store_->enabled()) {
 		StoredResponseRecord rec;
 		rec.id                   = builder.id();
@@ -8034,6 +8123,7 @@ void CinderServer::handle_responses(int fd,
 		rec.input_items = p.input_items;
 		(void)responses_store_->put(std::move(rec), static_cast<int64_t>(std::time(nullptr)));
 	}
+	emit(finish_frames);
 	if (p.stream) {
 		sse.finish_eof();
 		return;
@@ -8078,7 +8168,7 @@ void CinderServer::handle_responses_delete(int fd, const std::string &id)
 	}
 	JsonValue resp = JsonValue::make_object();
 	resp["id"]      = id;
-	resp["object"]  = "response";
+	resp["object"]  = "response.deleted";
 	resp["deleted"] = true;
 	send_http_response(fd, 200, "application/json", json_stringify(resp));
 }
@@ -8107,11 +8197,23 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 
 	size_t limit = 20u;
 	std::string limit_s;
-	if (find_query_param(query, "limit", limit_s) && !limit_s.empty()) {
-		char *endp = nullptr;
-		errno = 0;
-		const unsigned long v = std::strtoul(limit_s.c_str(), &endp, 10);
-		if (errno != 0 || !endp || *endp != '\0' || v < 1ul || v > 100ul) {
+	if (find_query_param(query, "limit", limit_s)) {
+		bool digits_ok = !limit_s.empty();
+		for (char c : limit_s) {
+			if (c < '0' || c > '9') {
+				digits_ok = false;
+				break;
+			}
+		}
+		unsigned long v = 0ul;
+		if (digits_ok) {
+			char *endp = nullptr;
+			errno = 0;
+			v = std::strtoul(limit_s.c_str(), &endp, 10);
+			if (errno != 0 || !endp || *endp != '\0' || v < 1ul || v > 100ul)
+				digits_ok = false;
+		}
+		if (!digits_ok) {
 			send_json_error(fd, 400, "'limit' must be an integer between 1 and 100");
 			return;
 		}
@@ -8119,7 +8221,7 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 	}
 	bool asc = false;
 	std::string order_s;
-	if (find_query_param(query, "order", order_s) && !order_s.empty()) {
+	if (find_query_param(query, "order", order_s)) {
 		if (order_s == "asc") {
 			asc = true;
 		} else if (order_s == "desc") {
@@ -8129,10 +8231,63 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 			return;
 		}
 	}
+	std::string after_s;
+	const bool has_after = find_query_param(query, "after", after_s);
+	if (has_after && after_s.empty()) {
+		send_json_error(fd, 400, "'after' must not be empty");
+		return;
+	}
+	std::string before_s;
+	const bool has_before = find_query_param(query, "before", before_s);
+	if (has_before && before_s.empty()) {
+		send_json_error(fd, 400, "'before' must not be empty");
+		return;
+	}
 
 	std::vector<JsonValue> ordered = rec->input_items;
 	if (!asc)
 		std::reverse(ordered.begin(), ordered.end());
+	size_t start_idx = 0u;
+	size_t end_idx   = ordered.size();
+	if (has_after) {
+		size_t found = ordered.size();
+		for (size_t i = 0u; i < ordered.size(); i++) {
+			if (const JsonValue *iv = ordered[i].find("id");
+			    iv && iv->is_string() && iv->as_string() == after_s) {
+				found = i;
+				break;
+			}
+		}
+		if (found == ordered.size()) {
+			send_json_error(fd, 400, "unknown 'after' cursor: " + after_s);
+			return;
+		}
+		start_idx = found + 1u;
+	}
+	if (has_before) {
+		size_t found = ordered.size();
+		for (size_t i = 0u; i < ordered.size(); i++) {
+			if (const JsonValue *iv = ordered[i].find("id");
+			    iv && iv->is_string() && iv->as_string() == before_s) {
+				found = i;
+				break;
+			}
+		}
+		if (found == ordered.size()) {
+			send_json_error(fd, 400, "unknown 'before' cursor: " + before_s);
+			return;
+		}
+		end_idx = found;
+	}
+	if (start_idx >= end_idx) {
+		ordered.clear();
+	} else if (start_idx > 0u || end_idx < ordered.size()) {
+		std::vector<JsonValue> sliced;
+		sliced.reserve(end_idx - start_idx);
+		for (size_t i = start_idx; i < end_idx; i++)
+			sliced.push_back(std::move(ordered[i]));
+		ordered = std::move(sliced);
+	}
 	const bool has_more = ordered.size() > limit;
 	if (has_more)
 		ordered.resize(limit);
@@ -8259,6 +8414,15 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 	if (!fv || !fv->is_string() || !is_valid_slot_filename(fv->as_string())) {
 		send_json_error(fd, 400,
 		                "'filename' must be a safe basename (1..128 chars, [A-Za-z0-9._-], no '..' or '/')");
+		return;
+	}
+	std::string dir_err;
+	if (const int drc = ensure_slot_save_directory(opts_.slot_save_path, /*allow_create=*/false, &dir_err);
+	    drc != 0) {
+		const int http_code = (drc == -ELOOP || drc == -ENOTDIR) ? 400 : 500;
+		send_json_error(fd, http_code,
+		                dir_err.empty() ? "slot save directory validation failed" : dir_err,
+		                http_code == 400 ? "invalid_request_error" : "server_error");
 		return;
 	}
 	const std::string &filename = fv->as_string();

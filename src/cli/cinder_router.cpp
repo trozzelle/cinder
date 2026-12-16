@@ -1913,12 +1913,13 @@ void CinderRouterServer::handle_connection(int client_fd)
 		return;
 	}
 
-	/* Reject cross-site browser POSTs when no explicit CORS opt-in is configured. */
-	if (req.method == "POST" && !cors_wildcard_ && cors_allowed_origins_.empty() &&
+	/* Reject cross-site browser POST/DELETE requests when no explicit CORS opt-in is configured. */
+	if ((req.method == "POST" || req.method == "DELETE") &&
+	    !cors_wildcard_ && cors_allowed_origins_.empty() &&
 	    is_cross_site_fetch(req.headers)) {
 		send_error_envelope(client_fd, 403, err_env, "invalid_request_error",
 		                    "cross_site_forbidden", "permission_error",
-		                    "cross-site browser POST rejected", "", false);
+		                    "cross-site browser " + req.method + " rejected", "", false);
 		return;
 	}
 	/* Health endpoints are always unauthenticated */
@@ -2715,6 +2716,23 @@ void CinderRouterServer::handle_connection(int client_fd)
 				return;
 			}
 			required_owner_pid = owner_pid;
+		} else {
+			/* Unmapped previous_response_id: never cold-load an unloaded child (its in-memory
+			 * ResponsesStore would be empty anyway). Only forward if a Ready slot already
+			 * exists for m_ptr->id, pinned to that live PID. */
+			const PoolStatusSnapshot snap = pool_->snapshot();
+			pid_t ready_pid = 0;
+			for (const auto &sl : snap.slots) {
+				if (sl.id == m_ptr->id && sl.state == SlotState::Ready) {
+					ready_pid = sl.pid;
+					break;
+				}
+			}
+			if (ready_pid <= 0) {
+				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				return;
+			}
+			required_owner_pid = ready_pid;
 		}
 	}
 	if ((req.path == "/v1/embeddings" || req.path == "/v1/rerank" || req.path == "/rerank" ||
@@ -3111,7 +3129,7 @@ void CinderRouterServer::forward_http_to_child(
 
 	/* Path A: Streaming SSE / NDJSON / chunked audio relay */
 	if (is_sse || is_ndjson || (is_audio && (up_chunked || !up_content_len.has_value()))) {
-		if (!prune_resp_id.empty() && up_status == 404)
+		if (!prune_resp_id.empty() && up_status == 404 && method != "POST")
 			prune_response_route(prune_resp_id, child_pid);
 
 		std::ostringstream resp_hdr;
@@ -3355,15 +3373,24 @@ void CinderRouterServer::forward_http_to_child(
 	unregister_upstream_fd(upstream_fd);
 	::close(upstream_fd);
 
+	const bool check_post_404_prune = (!prune_resp_id.empty() && method == "POST" && up_status == 404);
 	if (!prune_resp_id.empty() &&
-	    ((method == "DELETE" && (up_status == 200 || up_status == 204)) || up_status == 404)) {
+	    ((method == "DELETE" && (up_status == 200 || up_status == 204 || up_status == 404)) ||
+	     (method == "GET" && up_status == 404))) {
 		prune_response_route(prune_resp_id, child_pid);
 	}
 
 	const bool want_record_json = record_responses_route && up_status == 200;
-	if ((need_model_rewrite || want_record_json) && is_json && !decoded_body.empty()) {
+	if ((need_model_rewrite || want_record_json || check_post_404_prune) && is_json &&
+	    !decoded_body.empty()) {
 		JsonValue resp_json;
 		if (json_parse(decoded_body, resp_json) == 0 && resp_json.is_object()) {
+			if (check_post_404_prune) {
+				const JsonValue *ev = resp_json.find("error");
+				const JsonValue *cv = (ev && ev->is_object()) ? ev->find("code") : nullptr;
+				if (cv && cv->is_string() && cv->as_string() == "response_not_found")
+					prune_response_route(prune_resp_id, child_pid);
+			}
 			if (want_record_json) {
 				if (const JsonValue *idv = resp_json.find("id");
 				    idv && idv->is_string() && !idv->as_string().empty()) {
