@@ -3404,7 +3404,8 @@ void GgufFile::register_vision_aliases()
 	alias_wb("mm.input_norm", "vision.merger.norm");
 
 	std::string proj;
-	get_string("clip.projector_type", proj);
+	if (!get_string("clip.projector_type", proj) || proj.empty())
+		get_string("clip.vision.projector_type", proj);
 	if (proj == "gemma3" || proj == "gemma3n")
 		alias("mm.0.weight", "vision.merger.input_proj.weight");
 	if (proj == "llama4") {
@@ -3450,8 +3451,11 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 		return -ENOTSUP;
 	}
 
-	std::string proj = "mlp";
-	get_string("clip.projector_type", proj);
+	std::string proj;
+	if (!get_string("clip.projector_type", proj) || proj.empty())
+		get_string("clip.vision.projector_type", proj);
+	if (proj.empty())
+		proj = "mlp";
 	if (proj == "qwen3vl" || proj == "qwen35vl" || proj == "qwen25vl" || proj == "qwen2vl" ||
 	    proj == "qwen3vl_merger" || proj == "qwen2vl_merger") {
 		out.arch = VisionArch::Qwen3Vl;
@@ -3545,7 +3549,8 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 	get_u32(v + "spatial_merge_size", out.spatial_merge_size);
 	{
 		uint32_t psf = 0u;
-		if (get_u32("clip.vision.projection_scale_factor", psf) ||
+		if (get_u32("clip.vision.projector.scale_factor", psf) ||
+		    get_u32("clip.vision.projection_scale_factor", psf) ||
 		    get_u32("clip.vision.proj_scale_factor", psf)) {
 			if (psf > 0u) {
 				out.spatial_merge_size = psf;

@@ -2057,13 +2057,23 @@ public:
 		split_layer_    = 0xFFFFFFFFu;
 		split_n_tokens_ = 0u;
 		split_local_out_.clear();
+		struct SplitPendingErrorGuard {
+			CpuRefBackend *self;
+			bool armed = true;
+			~SplitPendingErrorGuard()
+			{
+				if (armed) {
+					self->pending_mrope_pos_.clear();
+					self->pending_bidir_max_k_.clear();
+					self->pending_deepstack_.clear();
+				}
+			}
+		} split_err_guard{this};
 		if (!pending_mrope_pos_.empty() &&
-		    pending_mrope_pos_.size() != static_cast<size_t>(n_tokens) * 3u) {
-			pending_mrope_pos_.clear();
-			pending_bidir_max_k_.clear();
-			pending_deepstack_.clear();
+		    pending_mrope_pos_.size() != static_cast<size_t>(n_tokens) * 3u)
 			return -EINVAL;
-		}
+		if (!pending_bidir_max_k_.empty() && pending_bidir_max_k_.size() != n_tokens)
+			return -EINVAL;
 		if (experts_only_ || !shared || !out_remote_active || n_tokens == 0u ||
 		    slot_id >= slot_states_.size())
 			return -EINVAL;
@@ -2125,6 +2135,7 @@ public:
 		if (reads_ptr)
 			scope_record_reads(layer, reads_ptr, n_tokens, /*batched=*/false);
 
+		split_err_guard.armed = false;
 		return finish_split_moe_route(layer, lw, x_norm, block_out, attn_inject, n_tokens,
 		                              /*batched=*/false, remote_exp_start, remote_exp_end,
 		                              info, in_offset, route_offset, wire_f32,
@@ -3504,8 +3515,8 @@ private:
 
 		if (!lw.is_moe) {
 			*out_remote_active = 0u;
-			split_layer_       = layer;
-			split_n_tokens_    = n_tokens;
+			split_layer_ = layer;
+			split_n_tokens_ = n_tokens;
 			return 0;
 		}
 
@@ -3546,8 +3557,8 @@ private:
 		}
 
 		*out_remote_active = remote_active;
-		split_layer_       = layer;
-		split_n_tokens_    = n_tokens;
+		split_layer_ = layer;
+		split_n_tokens_ = n_tokens;
 		return 0;
 	}
 

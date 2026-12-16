@@ -168,6 +168,13 @@ public:
 	int load(const ModelStore &store, const VisionConfig &cfg, std::string *err) override
 	{
 		unload();
+		if (cfg.arch == VisionArch::Gemma4 || cfg.arch == VisionArch::Llama4 ||
+		    cfg.projector_kind == VisionProjectorKind::Gemma4PoolRmsProj ||
+		    cfg.projector_kind == VisionProjectorKind::Llama4PixelShuffleProj ||
+		    cfg.act_kind == VisionActKind::GeluTanhGated) {
+			set_err(err, "MetalVisionBackend: vision architecture not supported yet");
+			return -ENOTSUP;
+		}
 		VisionMaterializedWeights w;
 		int rc = vision_load_materialized_weights(store, cfg, w, err);
 		if (rc != 0)
