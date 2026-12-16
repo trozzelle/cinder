@@ -15,6 +15,7 @@
 #include "kokoro_config.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,6 +35,15 @@ class KokoroG2P
 public:
 	static std::string normalize_text(std::string_view text);
 	static bool is_espeak_available();
+
+	/* Split text into maximal punctuation-free spans (internal spaces kept) and send each to
+	 * phonemize_span in one call; punctuation and the whitespace around it are preserved verbatim.
+	 * phonemize_span appends to its output and returns false when a span yields nothing (skipped).
+	 * Returns false when no span produced phonemes. */
+	static bool phonemize_preserving_punct(
+		std::string_view text,
+		const std::function<bool(std::string_view, std::string &)> &phonemize_span,
+		std::string &out);
 
 	/* Map raw eSpeak IPA to Kokoro's phoneme alphabet (affricate ligatures, tie bar, ...). */
 	static std::string map_espeak_ipa(std::string_view raw);

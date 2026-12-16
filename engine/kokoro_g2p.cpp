@@ -163,40 +163,12 @@ bool try_espeak_phonemes(std::string_view text, std::string_view lang, std::stri
 		if (api.set_voice_by_name("en-us") != 0)
 			return false;
 	}
-	std::string accum;
-	bool any_words = false;
-	bool pending_space = false;
-	size_t i = 0u;
-	while (i < text.size()) {
-		if (const size_t pl = punct_len_at(text, i); pl > 0u) {
-			accum.append(text.substr(i, pl));
-			i += pl;
-			continue;
-		}
-		if (std::isspace(static_cast<unsigned char>(text[i]))) {
-			pending_space = true;
-			++i;
-			continue;
-		}
-		size_t j = i;
-		while (j < text.size() && !std::isspace(static_cast<unsigned char>(text[j])) &&
-		       punct_len_at(text, j) == 0u)
-			++j;
-		const std::string_view word = text.substr(i, j - i);
-		std::string ph;
-		if (!espeak_span(api, word, ph))
-			return false;
-		if (!accum.empty() && pending_space)
-			accum.push_back(' ');
-		accum += ph;
-		any_words = true;
-		pending_space = false;
-		i = j;
-	}
-	if (!any_words)
-		return false;
-	out = std::move(accum);
-	return true;
+	return KokoroG2P::phonemize_preserving_punct(
+		text,
+		[&api](std::string_view span, std::string &dst) {
+			return espeak_span(api, span, dst);
+		},
+		out);
 }
 
 /* ---- Tier 1: Text Normalizer ---- */
@@ -1182,6 +1154,42 @@ std::vector<KokoroPhonemeChunk> KokoroG2P::process(const KokoroConfig &cfg, std:
 {
 	const std::string phonemes = text_to_phonemes(text, lang, allow_espeak);
 	return chunk_phonemes(cfg.vocab, phonemes, kKokoroMaxPhonemeTokens);
+}
+
+bool KokoroG2P::phonemize_preserving_punct(
+	std::string_view text,
+	const std::function<bool(std::string_view, std::string &)> &phonemize_span,
+	std::string &out)
+{
+	std::string accum;
+	bool any_words = false;
+	size_t i = 0u;
+	while (i < text.size()) {
+		if (const size_t pl = punct_len_at(text, i); pl > 0u) {
+			accum.append(text.substr(i, pl));
+			i += pl;
+			continue;
+		}
+		if (std::isspace(static_cast<unsigned char>(text[i]))) {
+			if (!accum.empty() && accum.back() != ' ')
+				accum.push_back(' ');
+			++i;
+			continue;
+		}
+		size_t j = i;
+		while (j < text.size() && punct_len_at(text, j) == 0u)
+			++j;
+		size_t e = j;
+		while (e > i && std::isspace(static_cast<unsigned char>(text[e - 1u])))
+			--e;
+		if (phonemize_span(text.substr(i, e - i), accum))
+			any_words = true;
+		i = e;
+	}
+	if (!any_words)
+		return false;
+	out = std::move(accum);
+	return true;
 }
 
 } /* namespace cinder */

@@ -1322,12 +1322,58 @@ void test_qwen3_tts_polymorphic()
 
 } /* namespace */
 
+static void test_espeak_span_stitching()
+{
+	/* Stub phonemizer: records spans and maps each to "<span>" so grouping is observable. */
+	std::vector<std::string> spans;
+	auto stub = [&spans](std::string_view span, std::string &dst) {
+		spans.emplace_back(span);
+		if (span == "zzz")
+			return false;
+		dst += "<" + std::string(span) + ">";
+		return true;
+	};
+	std::string out;
+
+	/* Multi-word spans go to eSpeak in one call, trailing punctuation kept. */
+	CHECK(KokoroG2P::phonemize_preserving_punct("hello big world.", stub, out));
+	CHECK(out == "<hello big world>.");
+	CHECK(spans.size() == 1u);
+	CHECK(spans[0] == "hello big world");
+
+	/* Spaces around opening/closing marks stay verbatim, not glued to the previous word. */
+	spans.clear();
+	CHECK(KokoroG2P::phonemize_preserving_punct("said \"hi\" (ok)", stub, out));
+	CHECK(out == "<said> \"<hi>\" (<ok>)");
+	CHECK(spans.size() == 3u);
+
+	/* Comma splits spans; the space after it is kept. */
+	spans.clear();
+	CHECK(KokoroG2P::phonemize_preserving_punct("one two, three four!", stub, out));
+	CHECK(out == "<one two>, <three four>!");
+
+	/* Empty-output spans are skipped, not fatal. */
+	spans.clear();
+	CHECK(KokoroG2P::phonemize_preserving_punct("zzz, hello", stub, out));
+	CHECK(out == ", <hello>");
+
+	/* Whitespace-only / punctuation-only text yields no phonemes: false, out untouched. */
+	spans.clear();
+	out = "keep";
+	CHECK(!KokoroG2P::phonemize_preserving_punct("  ...  ", stub, out));
+	CHECK(out == "keep");
+	CHECK(spans.empty());
+	CHECK(!KokoroG2P::phonemize_preserving_punct("zzz", stub, out));
+	CHECK(out == "keep");
+}
+
 int main()
 {
 	test_config_detection();
 	test_orpheus_snac_cpu();
 	test_kokoro_g2p_and_cpu();
 	test_round1_review_regressions();
+	test_espeak_span_stitching();
 	test_qwen3_tts_polymorphic();
 
 	if (g_failures > 0) {
