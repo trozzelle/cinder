@@ -835,6 +835,10 @@ $(ASAN_DIR)/test_engine_eagle3_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_eagle3_
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_eagle3_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_kv_grow_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_grow_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_grow_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_mock_cuda.dylib: tests/test_mock_cuda.cpp tests/mock_cuda.h
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) -fPIC -dynamiclib $(ASAN_SAN_FLAGS) tests/test_mock_cuda.cpp -o $@
@@ -1176,6 +1180,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_scope_hip_mock \
 	$(ASAN_DIR)/test_engine_lora_hip \
 	$(ASAN_DIR)/test_engine_eagle3_hip \
+	$(ASAN_DIR)/test_engine_kv_grow_hip \
 	$(ASAN_DIR)/test_mock_cuda.dylib \
 	$(ASAN_DIR)/test_engine_cuda_mock \
 	$(ASAN_DIR)/test_engine_batch \
@@ -1312,6 +1317,7 @@ ASAN_CPU_ARGS_test_engine_inkling2_hip_mock := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_scope_hip_mock    := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_lora_hip          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_eagle3_hip        := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib
+ASAN_CPU_ARGS_test_engine_kv_grow_hip       := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib
 ASAN_CPU_ARGS_test_engine_cuda_mock         := ./$(ASAN_DIR)/test_mock_cuda.dylib
 
 asan-cpu-run-test_engine_parity-spec-ext:      $(ASAN_DIR)/test_engine_parity
@@ -1329,6 +1335,7 @@ asan-cpu-run-test_engine_inkling2_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_scope_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_lora_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_eagle3_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_cuda.dylib
+asan-cpu-run-test_engine_kv_grow_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_cuda.dylib
 asan-cpu-run-test_engine_cuda_mock: $(ASAN_DIR)/test_mock_cuda.dylib
 
 $(addprefix asan-cpu-run-,$(ASAN_CPU_UNSHARDED_NAMES)): asan-cpu-run-%: $(ASAN_DIR)/%
@@ -1729,6 +1736,9 @@ test-engine-lora-hip: build/test_engine_lora_hip build/test_mock_hip.dylib
 test-engine-eagle3-hip: build/test_engine_eagle3_hip build/test_mock_hip.dylib build/test_mock_cuda.dylib
 	./build/test_engine_eagle3_hip ./build/test_mock_hip.dylib
 	./build/test_engine_eagle3_hip ./build/test_mock_cuda.dylib
+
+test-engine-kv-grow-hip: build/test_engine_kv_grow_hip build/test_mock_hip.dylib build/test_mock_cuda.dylib
+	./build/test_engine_kv_grow_hip ./build/test_mock_hip.dylib ./build/test_mock_cuda.dylib
 
 test-engine-cuda-mock: build/test_engine_cuda_mock build/test_mock_cuda.dylib
 	./build/test_engine_cuda_mock ./build/test_mock_cuda.dylib
@@ -2976,6 +2986,13 @@ build/test_engine_lora_hip: tests/test_engine_lora_hip.cpp tests/mock_hip.h test
 build/test_engine_eagle3_hip: tests/test_engine_eagle3_hip.cpp tests/mock_hip.h tests/mock_cuda.h tests/mini_gguf.h engine/eagle3_model.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_eagle3_hip.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_kv_grow_hip: tests/test_engine_kv_grow_hip.cpp tests/mock_hip.h tests/mock_cuda.h tests/mini_gguf.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_kv_grow_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
