@@ -132,9 +132,10 @@ struct DevVec {
 };
 
 struct DevBlock {
-	DevVec ln1_w, ln1_b, ln2_w, ln2_b;
+	DevVec ln1_w, ln1_b, post_attn_ln_w, q_norm_w, k_norm_w, ln2_w, ln2_b, post_ffn_ln_w;
 	DevMat qkv, attn_out, fc1, gate, up, fc2;
 	DevVec qkv_b, attn_out_b, fc1_b, gate_b, up_b, fc2_b;
+	VisionClipBounds clip_q, clip_k, clip_v, clip_o, clip_gate, clip_up, clip_down;
 };
 
 struct DevMerger {
@@ -161,13 +162,6 @@ public:
 	int load(const ModelStore &store, const VisionConfig &cfg, std::string *err) override
 	{
 		unload();
-		if (cfg.arch == VisionArch::Gemma4 || cfg.arch == VisionArch::Llama4 ||
-		    cfg.projector_kind == VisionProjectorKind::Gemma4PoolRmsProj ||
-		    cfg.projector_kind == VisionProjectorKind::Llama4PixelShuffleProj ||
-		    cfg.act_kind == VisionActKind::GeluTanhGated) {
-			set_err(err, "HipVisionBackend: vision architecture not supported yet");
-			return -ENOTSUP;
-		}
 		VisionMaterializedWeights w;
 		int rc = vision_load_materialized_weights(store, cfg, w, err);
 		if (rc != 0)
@@ -213,9 +207,12 @@ public:
 		merger_             = DevMerger{};
 		pixtral_patch_merger_ = DevMat{};
 		input_proj_         = DevMat{};
+		llama4_proj_ = DevMat{};
 		patch_              = DevMat{};
 		patch_b_            = DevVec{};
+		class_embed_w_ = DevVec{};
 		pre_ln_w_ = pre_ln_b_ = post_ln_w_ = post_ln_b_ = soft_emb_norm_w_ = DevVec{};
+		std_bias_w_ = std_scale_w_ = DevVec{};
 		inv_freq_           = DevVec{};
 		pos_embed_w_.clear();
 		pos_embed_w_.shrink_to_fit();
@@ -273,9 +270,13 @@ private:
 	};
 
 	struct Fns {
-		hipFunction_t gemm = nullptr, layernorm = nullptr, rmsnorm = nullptr, rope2d = nullptr,
-			      attn = nullptr, gelu_tanh = nullptr, gelu_exact = nullptr, swiglu = nullptr,
-			      add_residual = nullptr, avg_pool = nullptr, unfold = nullptr;
+		hipFunction_t gemm = nullptr, layernorm = nullptr, rmsnorm = nullptr,
+			      rope2d = nullptr, attn = nullptr, gelu_tanh = nullptr,
+			      gelu_exact = nullptr, swiglu = nullptr, add_residual = nullptr,
+			      avg_pool = nullptr, unfold = nullptr, clamp = nullptr,
+			      scatter_qkv_part = nullptr, qkv_rmsnorm = nullptr,
+			      geglu_tanh = nullptr, standardize = nullptr, cls_append = nullptr,
+			      cls_drop = nullptr, pixel_shuffle = nullptr;
 	};
 
 	std::string resolve_lib_path() const
@@ -383,17 +384,25 @@ private:
 			hipFunction_t Fns::*slot;
 		};
 		static const Spec kSpecs[] = {
-			{"vision_gemm_f16",         &Fns::gemm},
-			{"vision_layernorm",        &Fns::layernorm},
-			{"vision_rmsnorm",          &Fns::rmsnorm},
-			{"vision_rope_2d",          &Fns::rope2d},
+			{"vision_gemm_f16", &Fns::gemm},
+			{"vision_layernorm", &Fns::layernorm},
+			{"vision_rmsnorm", &Fns::rmsnorm},
+			{"vision_rope_2d", &Fns::rope2d},
 			{"vision_flash_attn_bidir", &Fns::attn},
-			{"vision_gelu_tanh",        &Fns::gelu_tanh},
-			{"vision_gelu_exact",       &Fns::gelu_exact},
-			{"vision_swiglu",           &Fns::swiglu},
-			{"vision_add_residual",     &Fns::add_residual},
-			{"vision_avg_pool_2d",      &Fns::avg_pool},
-			{"vision_unfold_merge",     &Fns::unfold},
+			{"vision_gelu_tanh", &Fns::gelu_tanh},
+			{"vision_gelu_exact", &Fns::gelu_exact},
+			{"vision_swiglu", &Fns::swiglu},
+			{"vision_add_residual", &Fns::add_residual},
+			{"vision_avg_pool_2d", &Fns::avg_pool},
+			{"vision_unfold_merge", &Fns::unfold},
+			{"vision_clamp_f32", &Fns::clamp},
+			{"vision_scatter_qkv_part", &Fns::scatter_qkv_part},
+			{"vision_qkv_rmsnorm_f32", &Fns::qkv_rmsnorm},
+			{"vision_geglu_tanh", &Fns::geglu_tanh},
+			{"vision_standardize_f32", &Fns::standardize},
+			{"vision_cls_append", &Fns::cls_append},
+			{"vision_cls_drop", &Fns::cls_drop},
+			{"vision_pixel_shuffle_2d", &Fns::pixel_shuffle},
 		};
 		for (const auto &spec : kSpecs) {
 			hipFunction_t &fn = fn_.*(spec.slot);
@@ -536,9 +545,13 @@ private:
 	{
 		const VisionConfig &c = w.cfg;
 		const uint64_t D = c.hidden_size, I = c.intermediate_size, K = c.patch_input_dim();
+		const bool gated = (c.act_kind == VisionActKind::SiluGated ||
+		                    c.act_kind == VisionActKind::GeluTanhGated);
 		int rc = upload_mat(w.patch_w, D, K, patch_, err, "patch_embed.weight");
 		if (rc == 0)
 			rc = upload_vec(w.patch_b, patch_b_, err, "patch_embed.bias");
+		if (rc == 0 && c.has_cls_token_end)
+			rc = upload_vec(w.class_embed_w, class_embed_w_, err, "class_embed.weight");
 		if (rc == 0)
 			rc = upload_vec(w.pre_ln_w, pre_ln_w_, err, "pre_ln.weight");
 		if (rc == 0)
@@ -549,14 +562,24 @@ private:
 			DevBlock                 &d = blocks_[L];
 			rc = upload_vec(b.ln1_w, d.ln1_w, err, "ln1.weight");
 			if (rc == 0) rc = upload_vec(b.ln1_b, d.ln1_b, err, "ln1.bias");
+			if (rc == 0)
+				rc = upload_vec(b.post_attn_ln_w, d.post_attn_ln_w, err,
+				                "post_attn_ln.weight");
 			if (rc == 0) rc = upload_mat(b.qkv_w, 3u * D, D, d.qkv, err, "qkv.weight");
 			if (rc == 0) rc = upload_vec(b.qkv_b, d.qkv_b, err, "qkv.bias");
+			if (rc == 0)
+				rc = upload_vec(b.q_norm_w, d.q_norm_w, err, "attn_q_norm.weight");
+			if (rc == 0)
+				rc = upload_vec(b.k_norm_w, d.k_norm_w, err, "attn_k_norm.weight");
 			if (rc == 0) rc = upload_mat(b.attn_out_w, D, D, d.attn_out, err, "attn_out.weight");
 			if (rc == 0) rc = upload_vec(b.attn_out_b, d.attn_out_b, err, "attn_out.bias");
 			if (rc == 0) rc = upload_vec(b.ln2_w, d.ln2_w, err, "ln2.weight");
 			if (rc == 0) rc = upload_vec(b.ln2_b, d.ln2_b, err, "ln2.bias");
+			if (rc == 0)
+				rc = upload_vec(b.post_ffn_ln_w, d.post_ffn_ln_w, err,
+				                "post_ffn_ln.weight");
 			if (rc == 0) {
-				if (c.act_kind == VisionActKind::SiluGated) {
+				if (gated) {
 					rc = upload_mat(b.mlp_gate_w, I, D, d.gate, err, "mlp_gate.weight");
 					if (rc == 0) rc = upload_vec(b.mlp_gate_b, d.gate_b, err, "mlp_gate.bias");
 					if (rc == 0) rc = upload_mat(b.mlp_up_w, I, D, d.up, err, "mlp_up.weight");
@@ -568,6 +591,13 @@ private:
 			}
 			if (rc == 0) rc = upload_mat(b.mlp_fc2_w, D, I, d.fc2, err, "mlp_fc2.weight");
 			if (rc == 0) rc = upload_vec(b.mlp_fc2_b, d.fc2_b, err, "mlp_fc2.bias");
+			d.clip_q = b.clip_q;
+			d.clip_k = b.clip_k;
+			d.clip_v = b.clip_v;
+			d.clip_o = b.clip_o;
+			d.clip_gate = b.clip_gate;
+			d.clip_up = b.clip_up;
+			d.clip_down = b.clip_down;
 		}
 		if (rc == 0)
 			rc = upload_vec(w.post_ln_w, post_ln_w_, err, "post_ln.weight");
@@ -600,9 +630,23 @@ private:
 				rc = upload_merger(w.merger, merger_, err);
 				break;
 			case VisionProjectorKind::Gemma4PoolRmsProj:
+				if (c.standardize) {
+					rc = upload_vec(w.std_bias_w, std_bias_w_, err, "std_bias");
+					if (rc == 0)
+						rc = upload_vec(w.std_scale_w, std_scale_w_, err,
+						                "std_scale");
+				}
+				if (rc == 0)
+					rc = upload_mat(w.input_proj_w, c.out_hidden_size, D,
+					                input_proj_, err,
+					                "merger.input_proj.weight");
+				break;
 			case VisionProjectorKind::Llama4PixelShuffleProj:
-				set_err(err, "HipVisionBackend: projector kind not supported yet");
-				rc = -ENOTSUP;
+				rc = upload_merger(w.merger, merger_, err);
+				if (rc == 0)
+					rc = upload_mat(w.llama4_proj_w, c.out_hidden_size,
+					                merger_.out_dim, llama4_proj_, err,
+					                "merger.fc1.weight");
 				break;
 			}
 		}
@@ -641,6 +685,27 @@ private:
 		return launch(fn_.gemm, (W.rows + 63u) / 64u, (M + 63u) / 64u, 128u,
 			      A, static_cast<const void *>(W.w), static_cast<const void *>(bias.p), C,
 			      M, W.rows, W.cols, static_cast<uint32_t>(bias.p != nullptr ? 1u : 0u));
+	}
+
+	int gemm_clipped(const void *A, uint32_t M, const DevMat &W, const DevVec &bias, void *C,
+	                 const VisionClipBounds &clip, bool use_clip, void *clamp_tmp)
+	{
+		const void *A_in = A;
+		if (use_clip && clip.has_in() && M > 0u) {
+			const uint64_t in_n = static_cast<uint64_t>(M) * W.cols;
+			const int rc = launch(fn_.clamp, blocks_for(in_n), 1u, 256u, A, clamp_tmp,
+			                      in_n, clip.in_min, clip.in_max);
+			if (rc != 0)
+				return rc;
+			A_in = clamp_tmp;
+		}
+		int rc = gemm(A_in, W, bias, C, M);
+		if (rc == 0 && use_clip && clip.has_out() && M > 0u) {
+			const uint64_t out_n = static_cast<uint64_t>(M) * W.rows;
+			rc = launch(fn_.clamp, blocks_for(out_n), 1u, 256u, C, C, out_n,
+			            clip.out_min, clip.out_max);
+		}
+		return rc;
 	}
 
 	int add_residual(void *x, const void *y, uint64_t n)
@@ -699,7 +764,8 @@ private:
 	/* ---------------------------------------------------------------- */
 
 	struct Scratch {
-		ScratchBuf patches, x, tmp, qkv, ctx, proj, h1, h2, pos, hidx, widx, mid, out, ds_out;
+		ScratchBuf patches, x, tmp, qkv, ctx, proj, h1, h2, pos, hidx, widx, mid, out,
+			ds_out, clamp_tmp, part_out;
 	};
 
 	int reserve(ScratchBuf &b, size_t bytes)
@@ -728,34 +794,41 @@ private:
 
 	int encode_impl(const PreprocessedImage &img, VisionOutput &out, std::string *err)
 	{
-		const VisionConfig       &cfg = cfg_;
-		const VisionGridGeometry &g   = img.geom;
-		const size_t D   = cfg.hidden_size;
-		const size_t gt  = std::max<uint32_t>(g.grid_t, 1u);
-		const size_t N   = gt * g.grid_h * g.grid_w;
-		const size_t seg = static_cast<size_t>(g.grid_h) * g.grid_w;
-		if (N == 0u || img.patch_dim != cfg.patch_input_dim() || img.patches.size() != N * img.patch_dim) {
+		const VisionConfig &cfg = cfg_;
+		const VisionGridGeometry &g = img.geom;
+		const size_t D = cfg.hidden_size;
+		const size_t gt = std::max<uint32_t>(g.grid_t, 1u);
+		const size_t N_patch = gt * g.grid_h * g.grid_w;
+		const size_t patch_seg = static_cast<size_t>(g.grid_h) * g.grid_w;
+		const size_t seg_len = patch_seg + (cfg.has_cls_token_end ? 1u : 0u);
+		const size_t N_enc = gt * seg_len;
+		if (N_patch == 0u || img.patch_dim != cfg.patch_input_dim() ||
+		    img.patches.size() != N_patch * img.patch_dim) {
 			set_err(err, "preprocessed image does not match vision config");
 			return -EINVAL;
 		}
-		if (N > std::numeric_limits<uint32_t>::max() / 4u) {
+		if (N_enc > std::numeric_limits<uint32_t>::max() / 4u) {
 			set_err(err, "image has too many patches");
 			return -EINVAL;
 		}
-		const uint32_t m = (cfg.projector_kind == VisionProjectorKind::QwenSpatialMerger ||
-				    (cfg.projector_kind == VisionProjectorKind::PixtralMergerMlp &&
-				     cfg.has_spatial_patch_merger))
-					   ? std::max<uint32_t>(cfg.spatial_merge_size, 1u)
-					   : 1u;
+		const uint32_t m =
+			(cfg.projector_kind == VisionProjectorKind::QwenSpatialMerger ||
+		         cfg.projector_kind == VisionProjectorKind::Llama4PixelShuffleProj ||
+		         (cfg.projector_kind == VisionProjectorKind::PixtralMergerMlp &&
+		          cfg.has_spatial_patch_merger))
+				? std::max<uint32_t>(cfg.spatial_merge_size, 1u)
+				: 1u;
 		if (g.grid_h % m != 0u || g.grid_w % m != 0u) {
 			set_err(err, "patch grid is not divisible by spatial_merge_size");
 			return -EINVAL;
 		}
 		const uint32_t mm = m * m;
-		const size_t   I  = cfg.intermediate_size;
-		const size_t   hd = cfg.head_dim();
-		const size_t   O  = cfg.out_hidden_size;
-		const bool     gated    = (cfg.act_kind == VisionActKind::SiluGated);
+		const size_t I = cfg.intermediate_size;
+		const size_t hd = cfg.head_dim();
+		const size_t O = cfg.out_hidden_size;
+		const bool gated = (cfg.act_kind == VisionActKind::SiluGated ||
+		                    cfg.act_kind == VisionActKind::GeluTanhGated);
+		const bool use_clip = cfg.use_clipped_linears;
 		const bool     use_rope = (cfg.arch != VisionArch::SigLip);
 
 		/* Output geometry (rows emitted by the projector) and projector validation, before any device work. */
@@ -767,7 +840,7 @@ private:
 				set_err(err, "merger fc1 input width mismatch");
 				return -EINVAL;
 			}
-			out_rows = N / mm;
+			out_rows = N_patch / mm;
 			out_cols = merger_.out_dim;
 			break;
 		case VisionProjectorKind::PixtralMergerMlp:
@@ -775,7 +848,7 @@ private:
 				set_err(err, "projector fc1 input width mismatch");
 				return -EINVAL;
 			}
-			out_rows = N / mm;
+			out_rows = N_patch / mm;
 			out_cols = merger_.out_dim;
 			break;
 		case VisionProjectorKind::SigLipAvgPoolRms:
@@ -795,19 +868,36 @@ private:
 				set_err(err, "projector fc1 input width mismatch");
 				return -EINVAL;
 			}
-			out_rows = N;
+			out_rows = N_patch;
 			out_cols = merger_.out_dim;
 			break;
 		case VisionProjectorKind::Gemma4PoolRmsProj:
+			pool_k =
+				std::max<uint32_t>(cfg.pooling_kernel_size ? cfg.pooling_kernel_size
+			                                                   : cfg.spatial_merge_size,
+			                           1u);
+			if (g.grid_h % pool_k != 0u || g.grid_w % pool_k != 0u) {
+				set_err(err,
+				        "Gemma 4 patch grid not divisible by pooling_kernel_size");
+				return -EINVAL;
+			}
+			out_rows = gt * (g.grid_h / pool_k) * (g.grid_w / pool_k);
+			break;
 		case VisionProjectorKind::Llama4PixelShuffleProj:
-			set_err(err, "HipVisionBackend: projector kind not supported yet");
-			return -ENOTSUP;
+			if (merger_.in_dim != static_cast<size_t>(mm) * D ||
+			    llama4_proj_.cols != merger_.out_dim) {
+				set_err(err, "Llama 4 adapter input/output width mismatch");
+				return -EINVAL;
+			}
+			out_rows = N_patch / mm;
+			out_cols = llama4_proj_.rows;
+			break;
 		}
 
 		std::vector<float> pos_host;
 		if (cfg.pos_embed_kind != VisionPosEmbedKind::None) {
 			const int rc = vision_compute_pos_embed_for_grid(cfg, pos_embed_w_, g, pos_host);
-			if (rc != 0 || pos_host.size() != N * D) {
+			if (rc != 0 || pos_host.size() != N_enc * D) {
 				set_err(err, "failed to compute position embeddings for grid");
 				return rc != 0 ? rc : -EINVAL;
 			}
@@ -815,7 +905,7 @@ private:
 		std::vector<uint32_t> hi, wi;
 		if (use_rope) {
 			vision_compute_2d_rope_coords(cfg, g, hi, wi);
-			if (hi.size() != N || wi.size() != N) {
+			if (hi.size() != N_enc || wi.size() != N_enc) {
 				set_err(err, "unsupported head_dim for 2D vision RoPE");
 				return -EINVAL;
 			}
@@ -832,55 +922,82 @@ private:
 			if (rc == 0)
 				rc = reserve(b, elems * elem_bytes);
 		};
-		need(scratch_.patches, N * img.patch_dim);
-		need(scratch_.x, N * D);
-		need(scratch_.tmp, N * D);
-		need(scratch_.qkv, N * 3u * D);
-		need(scratch_.ctx, N * D);
-		need(scratch_.proj, N * D);
-		need(scratch_.h1, N * I);
+		need(scratch_.patches, N_patch * img.patch_dim);
+		need(scratch_.x, N_enc * D);
+		need(scratch_.tmp, N_enc * D);
+		need(scratch_.qkv, N_enc * 3u * D);
+		need(scratch_.ctx, N_enc * D);
+		need(scratch_.proj,
+		     std::max(N_enc * D, out_rows * static_cast<size_t>(merger_.out_dim)));
+		need(scratch_.h1, N_enc * I);
 		if (gated)
-			need(scratch_.h2, N * I);
+			need(scratch_.h2, N_enc * I);
+		if (use_clip) {
+			need(scratch_.clamp_tmp, N_enc * std::max(D, I));
+			need(scratch_.part_out, N_enc * D);
+		}
 		if (!pos_host.empty())
-			need(scratch_.pos, N * D);
+			need(scratch_.pos, N_enc * D);
 		if (use_rope) {
-			need(scratch_.hidx, N, sizeof(uint32_t));
-			need(scratch_.widx, N, sizeof(uint32_t));
+			need(scratch_.hidx, N_enc, sizeof(uint32_t));
+			need(scratch_.widx, N_enc, sizeof(uint32_t));
 		}
 		need(scratch_.mid, out_rows * mid_cols);
 		need(scratch_.out, out_rows * out_cols);
 		if (n_ds != 0u)
-			need(scratch_.ds_out, n_ds * (N / mm) * (deepstack_.empty() ? 0u : deepstack_[0].out_dim));
+			need(scratch_.ds_out,
+			     n_ds * (N_patch / mm) *
+			             (deepstack_.empty() ? 0u : deepstack_[0].out_dim));
 		if (rc != 0) {
 			set_err(err, "HipVisionBackend: device scratch allocation failed");
 			return rc;
 		}
 
 		auto h = [](const ScratchBuf &b) { return b.p; };
-		const uint32_t Nu = static_cast<uint32_t>(N);
+		const uint32_t N_patch_u = static_cast<uint32_t>(N_patch);
+		const uint32_t Nu = static_cast<uint32_t>(N_enc);
 		const uint32_t Du = static_cast<uint32_t>(D);
 
-		/* Patch embedding + positions */
+		/* Patch embedding (+ optional per-tile trailing CLS token) + positions */
 		rc = upload(scratch_.patches.p, img.patches.data(), img.patches.size() * sizeof(float));
 		if (rc == 0 && !pos_host.empty())
 			rc = upload(scratch_.pos.p, pos_host.data(), pos_host.size() * sizeof(float));
 		if (rc == 0 && use_rope) {
-			rc = upload(scratch_.hidx.p, hi.data(), N * sizeof(uint32_t));
+			rc = upload(scratch_.hidx.p, hi.data(), N_enc * sizeof(uint32_t));
 			if (rc == 0)
-				rc = upload(scratch_.widx.p, wi.data(), N * sizeof(uint32_t));
+				rc = upload(scratch_.widx.p, wi.data(), N_enc * sizeof(uint32_t));
 		}
 		if (rc != 0)
 			return fail(err, rc, "host to device copy failed");
 		void *x = h(scratch_.x), *tmp = h(scratch_.tmp);
-		rc = gemm(h(scratch_.patches), patch_, patch_b_, x, Nu);
+		if (cfg.has_cls_token_end) {
+			rc = gemm(h(scratch_.patches), patch_, patch_b_, tmp, N_patch_u);
+			if (rc == 0)
+				rc = launch(fn_.cls_append,
+				            blocks_for(static_cast<uint64_t>(N_enc) * D), 1u, 256u,
+				            static_cast<const void *>(tmp),
+				            static_cast<const void *>(class_embed_w_.p), x,
+				            static_cast<uint32_t>(gt),
+				            static_cast<uint32_t>(patch_seg), Du);
+		} else {
+			rc = gemm(h(scratch_.patches), patch_, patch_b_, x, N_patch_u);
+		}
 		if (rc == 0 && !pos_host.empty())
-			rc = add_residual(x, h(scratch_.pos), static_cast<uint64_t>(N) * D);
+			rc = add_residual(x, h(scratch_.pos), static_cast<uint64_t>(N_enc) * D);
 		if (rc == 0 && cfg.has_pre_norm)
 			rc = norm(x, pre_ln_w_, pre_ln_b_, x, Nu, Du);
 		if (rc != 0)
 			return fail(err, rc, "kernel launch failed");
 
-		const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+		const float attn_scale = (cfg.attn_scale_override > 0.0f)
+		                                 ? cfg.attn_scale_override
+		                                 : (1.0f / std::sqrt(static_cast<float>(hd)));
+		uint32_t rope_mode = 0u;
+		if (cfg.arch == VisionArch::Gemma4)
+			rope_mode = 1u;
+		else if (cfg.arch == VisionArch::Llama4)
+			rope_mode = 2u;
+
 		/* HF hidden_states[vision_feature_layer]: index 0 is the embeddings, depth the last block (same as CPU). */
 		uint32_t effective_depth = cfg.depth;
 		if (cfg.vision_feature_layer < -1) {
@@ -892,50 +1009,130 @@ private:
 		for (uint32_t L = 0u; rc == 0 && L < effective_depth; L++) {
 			const DevBlock &b = blocks_[L];
 			rc = norm(x, b.ln1_w, b.ln1_b, tmp, Nu, Du);
-			if (rc == 0)
-				rc = gemm(tmp, b.qkv, b.qkv_b, h(scratch_.qkv), Nu);
+			if (rc == 0) {
+				const bool split_qkv_clip =
+					use_clip && (b.clip_q.has_in() || b.clip_q.has_out() ||
+				                     b.clip_k.has_in() || b.clip_k.has_out() ||
+				                     b.clip_v.has_in() || b.clip_v.has_out());
+				if (split_qkv_clip) {
+					const VisionClipBounds *clips[3] = {&b.clip_q, &b.clip_k,
+					                                    &b.clip_v};
+					for (uint32_t p = 0u; rc == 0 && p < 3u; p++) {
+						DevMat w_part;
+						w_part.w = static_cast<uint8_t *>(b.qkv.w) +
+						           static_cast<size_t>(p) * D * D *
+						                   sizeof(uint16_t);
+						w_part.rows = Du;
+						w_part.cols = Du;
+						DevVec b_part;
+						if (b.qkv_b.p != nullptr) {
+							b_part.p =
+								static_cast<uint8_t *>(b.qkv_b.p) +
+								static_cast<size_t>(p) * D *
+									sizeof(float);
+							b_part.n = Du;
+						}
+						rc = gemm_clipped(tmp, Nu, w_part, b_part,
+						                  h(scratch_.part_out), *clips[p],
+						                  true, h(scratch_.clamp_tmp));
+						if (rc == 0)
+							rc = launch(
+								fn_.scatter_qkv_part,
+								blocks_for(static_cast<uint64_t>(
+										   N_enc) *
+							                   D),
+								1u, 256u,
+								static_cast<const void *>(
+									h(scratch_.part_out)),
+								h(scratch_.qkv), Nu, Du, p);
+					}
+				} else {
+					rc = gemm(tmp, b.qkv, b.qkv_b, h(scratch_.qkv), Nu);
+				}
+			}
+			if (rc == 0 && (cfg.has_qk_norm || cfg.has_v_norm_weightless))
+				rc = launch(fn_.qkv_rmsnorm, Nu, 3u * cfg.num_heads, 32u,
+				            h(scratch_.qkv),
+				            static_cast<const void *>(b.q_norm_w.p),
+				            static_cast<const void *>(b.k_norm_w.p), Nu, Du,
+				            cfg.num_heads, static_cast<uint32_t>(hd),
+				            cfg.has_v_norm_weightless ? 1u : 0u, cfg.norm_eps);
 			if (rc == 0 && use_rope)
-				rc = launch(fn_.rope2d, blocks_for(static_cast<uint64_t>(N) * 2u * cfg.num_heads * (hd / 2u)),
-					    1u, 256u, h(scratch_.qkv), static_cast<const void *>(h(scratch_.hidx)),
-					    static_cast<const void *>(h(scratch_.widx)),
-					    static_cast<const void *>(inv_freq_.p), Nu, Du, cfg.num_heads,
-					    static_cast<uint32_t>(hd));
+				rc = launch(fn_.rope2d,
+				            blocks_for(static_cast<uint64_t>(N_enc) * 2u *
+				                       cfg.num_heads * (hd / 2u)),
+				            1u, 256u, h(scratch_.qkv),
+				            static_cast<const void *>(h(scratch_.hidx)),
+				            static_cast<const void *>(h(scratch_.widx)),
+				            static_cast<const void *>(inv_freq_.p), Nu, Du,
+				            cfg.num_heads, static_cast<uint32_t>(hd), rope_mode);
 			if (rc == 0)
 				rc = launch(fn_.attn, (Nu + 15u) / 16u, cfg.num_heads, 256u,
-					    static_cast<const void *>(h(scratch_.qkv)), h(scratch_.ctx), Nu,
-					    static_cast<uint32_t>(seg), cfg.num_heads, static_cast<uint32_t>(hd), attn_scale);
+				            static_cast<const void *>(h(scratch_.qkv)),
+				            h(scratch_.ctx), Nu, static_cast<uint32_t>(seg_len),
+				            cfg.num_heads, static_cast<uint32_t>(hd), attn_scale);
 			if (rc == 0)
-				rc = gemm(h(scratch_.ctx), b.attn_out, b.attn_out_b, h(scratch_.proj), Nu);
-			if (rc == 0)
-				rc = add_residual(x, h(scratch_.proj), static_cast<uint64_t>(N) * D);
+				rc = gemm_clipped(h(scratch_.ctx), Nu, b.attn_out, b.attn_out_b,
+				                  h(scratch_.proj), b.clip_o, use_clip,
+				                  h(scratch_.clamp_tmp));
+			if (rc == 0 && cfg.has_4_norms) {
+				rc = norm(h(scratch_.proj), b.post_attn_ln_w, DevVec{}, tmp, Nu,
+				          Du);
+				if (rc == 0)
+					rc = add_residual(x, tmp, static_cast<uint64_t>(N_enc) * D);
+			} else if (rc == 0) {
+				rc = add_residual(x, h(scratch_.proj),
+				                  static_cast<uint64_t>(N_enc) * D);
+			}
 
 			if (rc == 0)
 				rc = norm(x, b.ln2_w, b.ln2_b, tmp, Nu, Du);
 			if (rc == 0 && gated) {
-				rc = gemm(tmp, b.gate, b.gate_b, h(scratch_.h1), Nu);
+				rc = gemm_clipped(tmp, Nu, b.gate, b.gate_b, h(scratch_.h1),
+				                  b.clip_gate, use_clip, h(scratch_.clamp_tmp));
 				if (rc == 0)
-					rc = gemm(tmp, b.up, b.up_b, h(scratch_.h2), Nu);
-				if (rc == 0)
-					rc = launch(fn_.swiglu, blocks_for(static_cast<uint64_t>(N) * I), 1u, 256u,
-						    static_cast<const void *>(h(scratch_.h1)),
-						    static_cast<const void *>(h(scratch_.h2)), h(scratch_.h1),
-						    static_cast<uint64_t>(N) * I);
+					rc = gemm_clipped(tmp, Nu, b.up, b.up_b, h(scratch_.h2),
+					                  b.clip_up, use_clip,
+					                  h(scratch_.clamp_tmp));
+				if (rc == 0) {
+					const hipFunction_t act_fn =
+						(cfg.act_kind == VisionActKind::GeluTanhGated)
+							? fn_.geglu_tanh
+							: fn_.swiglu;
+					rc = launch(
+						act_fn,
+						blocks_for(static_cast<uint64_t>(N_enc) * I), 1u,
+						256u, static_cast<const void *>(h(scratch_.h1)),
+						static_cast<const void *>(h(scratch_.h2)),
+						h(scratch_.h1), static_cast<uint64_t>(N_enc) * I);
+				}
 			} else if (rc == 0) {
 				rc = gemm(tmp, b.fc1, b.fc1_b, h(scratch_.h1), Nu);
 				if (rc == 0)
-					rc = launch(cfg.act_kind == VisionActKind::GeluTanh ? fn_.gelu_tanh : fn_.gelu_exact,
-						    blocks_for(static_cast<uint64_t>(N) * I), 1u, 256u, h(scratch_.h1),
-						    static_cast<uint64_t>(N) * I);
+					rc = launch(cfg.act_kind == VisionActKind::GeluTanh
+					                    ? fn_.gelu_tanh
+					                    : fn_.gelu_exact,
+					            blocks_for(static_cast<uint64_t>(N_enc) * I),
+					            1u, 256u, h(scratch_.h1),
+					            static_cast<uint64_t>(N_enc) * I);
 			}
 			if (rc == 0)
-				rc = gemm(h(scratch_.h1), b.fc2, b.fc2_b, h(scratch_.proj), Nu);
-			if (rc == 0)
-				rc = add_residual(x, h(scratch_.proj), static_cast<uint64_t>(N) * D);
+				rc = gemm_clipped(h(scratch_.h1), Nu, b.fc2, b.fc2_b,
+				                  h(scratch_.proj), b.clip_down, use_clip,
+				                  h(scratch_.clamp_tmp));
+			if (rc == 0 && cfg.has_4_norms) {
+				rc = norm(h(scratch_.proj), b.post_ffn_ln_w, DevVec{}, tmp, Nu, Du);
+				if (rc == 0)
+					rc = add_residual(x, tmp, static_cast<uint64_t>(N_enc) * D);
+			} else if (rc == 0) {
+				rc = add_residual(x, h(scratch_.proj),
+				                  static_cast<uint64_t>(N_enc) * D);
+			}
 
 			for (size_t di = 0u; rc == 0 && di < n_ds; di++) {
 				if (cfg.deepstack_visual_indexes[di] != L)
 					continue;
-				const size_t rows = N / mm;
+				const size_t rows = N_patch / mm;
 				const size_t odim = deepstack_[di].out_dim;
 				void *dst = static_cast<uint8_t *>(scratch_.ds_out.p) + di * rows * odim * sizeof(float);
 				rc = run_qwen_merger(deepstack_[di], x, Nu, tmp, h(scratch_.mid), dst);
@@ -944,6 +1141,13 @@ private:
 		}
 		if (rc == 0 && cfg.has_post_norm)
 			rc = norm(x, post_ln_w_, post_ln_b_, x, Nu, Du);
+		if (rc == 0 && cfg.has_cls_token_end) {
+			rc = launch(fn_.cls_drop, blocks_for(static_cast<uint64_t>(N_patch) * D),
+			            1u, 256u, static_cast<const void *>(x), tmp,
+			            static_cast<uint32_t>(gt), static_cast<uint32_t>(patch_seg),
+			            Du);
+			x = tmp;
+		}
 		if (rc != 0)
 			return fail(err, rc, "kernel launch failed");
 
@@ -952,20 +1156,23 @@ private:
 		out.grid_t    = static_cast<uint32_t>(gt);
 		switch (cfg.projector_kind) {
 		case VisionProjectorKind::QwenSpatialMerger:
-			rc = run_qwen_merger(merger_, x, Nu, tmp, h(scratch_.mid), out_dev);
+			rc = run_qwen_merger(merger_, x, N_patch_u, tmp, h(scratch_.mid), out_dev);
 			out.grid_h = g.grid_h / m;
 			out.grid_w = g.grid_w / m;
 			break;
 		case VisionProjectorKind::PixtralMergerMlp: {
 			if (merger_.norm_w.p != nullptr)
-				rc = launch(fn_.rmsnorm, Nu, 1u, 256u, static_cast<const void *>(x),
-					    static_cast<const void *>(merger_.norm_w.p), x, Nu, Du, cfg.norm_eps, 0u);
+				rc = launch(fn_.rmsnorm, N_patch_u, 1u, 256u,
+				            static_cast<const void *>(x),
+				            static_cast<const void *>(merger_.norm_w.p), x,
+				            N_patch_u, Du, cfg.norm_eps, 0u);
 			const void *cur = x;
 			if (rc == 0 && cfg.has_spatial_patch_merger) {
 				/* torch.unfold channel order: d * m^2 + (kh * m + kw). */
-				rc = launch(fn_.unfold, blocks_for(static_cast<uint64_t>(N) * D), 1u, 256u,
-					    static_cast<const void *>(x), tmp, static_cast<uint32_t>(gt), g.grid_h, g.grid_w,
-					    m, Du);
+				rc = launch(fn_.unfold,
+				            blocks_for(static_cast<uint64_t>(N_patch) * D), 1u,
+				            256u, static_cast<const void *>(x), tmp,
+				            static_cast<uint32_t>(gt), g.grid_h, g.grid_w, m, Du);
 				if (rc == 0)
 					rc = gemm(tmp, pixtral_patch_merger_, DevVec{}, h(scratch_.proj),
 						  static_cast<uint32_t>(out_rows));
@@ -978,9 +1185,10 @@ private:
 			break;
 		}
 		case VisionProjectorKind::SigLipAvgPoolRms: {
-			rc = launch(fn_.avg_pool, blocks_for(static_cast<uint64_t>(out_rows) * D), 1u, 256u,
-				    static_cast<const void *>(x), tmp, static_cast<uint32_t>(gt), g.grid_h, g.grid_w,
-				    pool_k, Du);
+			rc = launch(fn_.avg_pool, blocks_for(static_cast<uint64_t>(out_rows) * D),
+			            1u, 256u, static_cast<const void *>(x), tmp,
+			            static_cast<uint32_t>(gt), g.grid_h, g.grid_w, pool_k, Du,
+			            1.0f);
 			if (rc == 0)
 				rc = launch(fn_.rmsnorm, static_cast<uint32_t>(out_rows), 1u, 256u,
 					    static_cast<const void *>(tmp), static_cast<const void *>(soft_emb_norm_w_.p),
@@ -993,14 +1201,55 @@ private:
 			break;
 		}
 		case VisionProjectorKind::Mlp2LayerGelu:
-			rc = run_mlp_gelu(merger_, x, Nu, h(scratch_.mid), out_dev);
+			rc = run_mlp_gelu(merger_, x, N_patch_u, h(scratch_.mid), out_dev);
 			out.grid_h = g.grid_h;
 			out.grid_w = g.grid_w;
 			break;
-		case VisionProjectorKind::Gemma4PoolRmsProj:
-		case VisionProjectorKind::Llama4PixelShuffleProj:
-			rc = -ENOTSUP;
+		case VisionProjectorKind::Gemma4PoolRmsProj: {
+			const float pool_scale = std::sqrt(static_cast<float>(D));
+			rc = launch(fn_.avg_pool, blocks_for(static_cast<uint64_t>(out_rows) * D),
+			            1u, 256u, static_cast<const void *>(x), tmp,
+			            static_cast<uint32_t>(gt), g.grid_h, g.grid_w, pool_k, Du,
+			            pool_scale);
+			if (rc == 0 && cfg.standardize && std_bias_w_.p != nullptr &&
+			    std_scale_w_.p != nullptr)
+				rc = launch(fn_.standardize,
+				            blocks_for(static_cast<uint64_t>(out_rows) * D), 1u,
+				            256u, static_cast<const void *>(tmp),
+				            static_cast<const void *>(std_bias_w_.p),
+				            static_cast<const void *>(std_scale_w_.p), tmp,
+				            static_cast<uint32_t>(out_rows), Du);
+			if (rc == 0)
+				rc = launch(fn_.rmsnorm, static_cast<uint32_t>(out_rows), 1u, 256u,
+				            static_cast<const void *>(tmp),
+				            static_cast<const void *>(nullptr), h(scratch_.proj),
+				            static_cast<uint32_t>(out_rows), Du, cfg.norm_eps, 0u);
+			if (rc == 0)
+				rc = gemm(h(scratch_.proj), input_proj_, DevVec{}, out_dev,
+				          static_cast<uint32_t>(out_rows));
+			out.grid_h = g.grid_h / pool_k;
+			out.grid_w = g.grid_w / pool_k;
 			break;
+		}
+		case VisionProjectorKind::Llama4PixelShuffleProj: {
+			/* x may alias tmp after cls_drop; write shuffled patches into scratch_.ctx (unused now). */
+			void *shuf = h(scratch_.ctx);
+			rc = launch(fn_.pixel_shuffle,
+			            blocks_for(static_cast<uint64_t>(N_patch) * D), 1u, 256u,
+			            static_cast<const void *>(x), shuf, static_cast<uint32_t>(gt),
+			            g.grid_h, g.grid_w, m, Du);
+			if (rc == 0)
+				rc = run_mlp_gelu(merger_, shuf, static_cast<uint32_t>(out_rows),
+				                  h(scratch_.mid), h(scratch_.proj));
+			if (rc == 0)
+				rc = gelu_exact(h(scratch_.proj), out_rows * merger_.out_dim);
+			if (rc == 0)
+				rc = gemm(h(scratch_.proj), llama4_proj_, DevVec{}, out_dev,
+				          static_cast<uint32_t>(out_rows));
+			out.grid_h = g.grid_h / m;
+			out.grid_w = g.grid_w / m;
+			break;
+		}
 		}
 		if (rc != 0)
 			return fail(err, rc, "kernel launch failed");
@@ -1011,7 +1260,7 @@ private:
 					kHipMemcpyDeviceToHost, stream_) != kHipSuccess)
 			return fail(err, -EIO, "device to host copy failed");
 		for (size_t di : ds_done_) {
-			const size_t rows = N / mm;
+			const size_t rows = N_patch / mm;
 			const size_t odim = deepstack_[di].out_dim;
 			std::vector<float> ds(rows * odim);
 			const void *src = static_cast<const uint8_t *>(scratch_.ds_out.p) + di * rows * odim * sizeof(float);
@@ -1049,11 +1298,12 @@ private:
 	std::vector<Alloc> allocs_;
 
 	DevMat patch_;
-	DevVec patch_b_, pre_ln_w_, pre_ln_b_, post_ln_w_, post_ln_b_, soft_emb_norm_w_, inv_freq_;
+	DevVec patch_b_, class_embed_w_, pre_ln_w_, pre_ln_b_, post_ln_w_, post_ln_b_,
+		soft_emb_norm_w_, std_bias_w_, std_scale_w_, inv_freq_;
 	std::vector<DevBlock> blocks_;
 	DevMerger             merger_;
 	std::vector<DevMerger> deepstack_;
-	DevMat                pixtral_patch_merger_, input_proj_;
+	DevMat pixtral_patch_merger_, input_proj_, llama4_proj_;
 	std::vector<float>    pos_embed_w_; /* host FP32 [num_pos, D]: interpolated per grid at encode time */
 
 	Scratch             scratch_;
