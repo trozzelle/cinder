@@ -67,6 +67,7 @@ public:
 };
 
 std::unique_ptr<KokoroBackend> create_cpu_kokoro_backend();
+std::unique_ptr<KokoroBackend> create_metal_kokoro_backend();
 std::unique_ptr<KokoroBackend> create_hip_kokoro_backend();
 
 } /* namespace cinder */
