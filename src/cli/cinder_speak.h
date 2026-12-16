@@ -4,8 +4,8 @@
  * Native `cinder speak` subcommand supporting:
  *   - Remote HTTP JSON synthesis (`--server URL`) to `POST /v1/audio/speech`
  *     (including chunked audio streaming for WAV and PCM)
- *   - Local Qwen3-TTS inference (`--model REF`) delegating to `cinder-infer --tts`
- *     so `build/cinder` remains strictly zero-GPU.
+ *   - Local TTS inference (`--model REF`, Qwen3-TTS / Orpheus-3B / Kokoro-82M)
+ *     delegating to `cinder-infer --tts` so `build/cinder` remains strictly zero-GPU.
  */
 #ifndef CINDER_CLI_SPEAK_H
 #define CINDER_CLI_SPEAK_H
@@ -28,6 +28,8 @@ struct SpeakCliOptions {
 	std::string server_url; /* e.g. http://127.0.0.1:18080 */
 	std::string api_key;
 	std::string model;
+	std::string snac_model;
+	std::string tts_arch; /* auto | qwen3 | orpheus | kokoro */
 	std::string voice = "alloy";
 	bool voice_explicit = false;
 	std::string instructions;
@@ -61,6 +63,12 @@ int build_speech_multipart_request(const SpeakCliOptions &opts, const std::strin
                                    const std::string &ref_audio_bytes,
                                    std::string &out_content_type, std::string &out_body,
                                    std::string *err = nullptr);
+
+/* Build the argument vector passed to `cinder-infer` for local TTS synthesis. */
+std::vector<std::string> build_speak_infer_args(const SpeakCliOptions &opts,
+                                                const std::string &resolved_model,
+                                                const std::string &resolved_snac_model = {},
+                                                const std::string &stdin_text = {});
 
 int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args);
 

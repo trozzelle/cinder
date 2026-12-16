@@ -522,6 +522,51 @@ struct Qwen3TtsConfig {
 	}
 };
 
+/* Explicit TTS architecture override (--tts-arch auto|qwen3|orpheus|kokoro). */
+enum class TtsArchOverride : uint8_t {
+	Auto = 0,
+	Qwen3 = 1,
+	Orpheus = 2,
+	Kokoro = 3,
+};
+
+inline bool parse_tts_arch_override(std::string_view s, TtsArchOverride &out)
+{
+	const std::string lc = tts_ascii_lower(tts_trim_sv(s));
+	if (lc == "auto") {
+		out = TtsArchOverride::Auto;
+		return true;
+	}
+	if (lc == "qwen3" || lc == "qwen3_tts" || lc == "qwen3-tts") {
+		out = TtsArchOverride::Qwen3;
+		return true;
+	}
+	if (lc == "orpheus" || lc == "orpheus_tts" || lc == "orpheus-tts") {
+		out = TtsArchOverride::Orpheus;
+		return true;
+	}
+	if (lc == "kokoro") {
+		out = TtsArchOverride::Kokoro;
+		return true;
+	}
+	return false;
+}
+
+inline const char *tts_arch_override_name(TtsArchOverride a)
+{
+	switch (a) {
+	case TtsArchOverride::Auto:
+		return "auto";
+	case TtsArchOverride::Qwen3:
+		return "qwen3";
+	case TtsArchOverride::Orpheus:
+		return "orpheus";
+	case TtsArchOverride::Kokoro:
+		return "kokoro";
+	}
+	return "auto";
+}
+
 /* True if `name` is a Qwen3-TTS talker tensor name. */
 inline bool qwen3_tts_is_talker_tensor(std::string_view name)
 {

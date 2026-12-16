@@ -461,6 +461,10 @@ int main(int argc, char **argv)
 			frc = -EIO;
 		if (frc == 0)
 			frc = store->parse_model_config(cfg, &ferr);
+		if (frc == 0)
+			frc = tts_apply_arch_override(sopts.engine.tts_arch, cfg,
+			                              sopts.engine.model_path,
+			                              sopts.engine.snac_model_path, &ferr);
 		uint64_t extra_vision_bytes = 0u;
 		if (frc == 0 && !sopts.engine.mmproj_path.empty() &&
 		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)

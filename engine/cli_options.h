@@ -205,6 +205,9 @@ inline const char *vision_usage_text()
 	       "  --max-audio-seconds <N>     Max decoded audio duration in seconds, 1..28800 "
 	       "(default: 7200)\n"
 	       "\nAudio (text-to-speech):\n"
+	       "  --snac-model <path>         SNAC 24 kHz vocoder path for Orpheus-3B TTS\n"
+	       "  --tts-arch <arch>           TTS architecture override: auto | qwen3 | orpheus | "
+	       "kokoro (default: auto)\n"
 	       "  --max-tts-chars <N>         Max TTS input characters, 64..32768 (default: 4096)\n"
 	       "  --max-tts-seconds <N>       Max TTS audio duration in seconds, 1..1800 "
 	       "(default: 300)\n";
@@ -1021,6 +1024,26 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		opts.max_tts_chars = chars;
+		return 1;
+	}
+	if (arg == "--snac-model") {
+		const char *v = require_arg("--snac-model");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: invalid --snac-model\n");
+			return -1;
+		}
+		opts.snac_model_path = v;
+		return 1;
+	}
+	if (arg == "--tts-arch") {
+		const char *v = require_arg("--tts-arch");
+		if (!v || !parse_tts_arch_override(v, opts.tts_arch)) {
+			std::fprintf(stderr,
+			             "Error: invalid --tts-arch '%s' (expected auto | qwen3 | "
+			             "orpheus | kokoro)\n",
+			             v ? v : "");
+			return -1;
+		}
 		return 1;
 	}
 	if (arg == "--max-tts-seconds") {

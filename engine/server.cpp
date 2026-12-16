@@ -24,11 +24,16 @@
 #include "thinking_budget.h"
 #include "tool_call.h"
 #include "vision_preprocess.h"
+#include "kokoro_backend.h"
+#include "kokoro_tts_model.h"
+#include "orpheus_tts_model.h"
 #include "parakeet_backend.h"
 #include "parakeet_model.h"
 #include "qwen3_tts_model.h"
+#include "snac_decoder_backend.h"
 #include "stt_engine.h"
 #include "tts_backend.h"
+#include "tts_engine.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
 
@@ -86,6 +91,59 @@ OllamaModelDetails ollama_details(const std::string &model_path, const std::stri
 	d.format = gguf ? "gguf" : "safetensors";
 	d.family = arch_name;
 	return d;
+}
+
+std::string format_supported_voices_suffix(const std::vector<std::string> &voices)
+{
+	if (voices.empty())
+		return {};
+	std::string out = "; supported voices: ";
+	for (size_t i = 0u; i < voices.size(); ++i) {
+		if (i > 0u)
+			out += ", ";
+		out += voices[i];
+	}
+	return out;
+}
+
+int resolve_single_device_tts_mode(const ModelStore &store, const ModelConfig &cfg,
+                                   const EngineOptions &eopts, const char *label, ExecMode &chosen,
+                                   std::string &fit_reason, std::string *err)
+{
+	chosen = eopts.mode;
+	fit_reason.clear();
+	if (!eopts.auto_mode)
+		return 0;
+	ModelFootprint fp{};
+	const int frc =
+		inspect_model_footprint_store(store, cfg, eopts.kv_type_k, eopts.kv_type_v, fp);
+	if (frc != 0) {
+		if (err)
+			*err = std::string("failed to inspect ") + label + " model footprint";
+		return frc;
+	}
+	FitRequest freq{};
+	freq.policy = eopts.auto_policy;
+	freq.hip_vram_budget_gb = eopts.hip_vram_budget_gb;
+	freq.metal_vram_budget_gb = eopts.metal_vram_budget_gb;
+	bool hip_avail = false;
+	uint64_t hip_total = 0u;
+	uint64_t hip_free = 0u;
+	if (fit_request_needs_hip(freq))
+		hip_avail = probe_hip_device_vram(eopts.hip_lib_path, hip_total, hip_free);
+	const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
+	const FitPlan plan = plan_model_fit(fp, hw, freq);
+	if (!plan.fits) {
+		if (err) {
+			*err = plan.reason.empty() ? (std::string(label) +
+			                              " model does not fit available device memory")
+			                           : plan.reason;
+		}
+		return -ENOMEM;
+	}
+	chosen = static_cast<ExecMode>(plan.chosen_mode);
+	fit_reason = plan.reason;
+	return 0;
 }
 
 void set_err(std::string *err, const std::string &msg)
@@ -3212,13 +3270,130 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				tts_capable_.store(false, std::memory_order_release);
 				return 0;
 			}
-			if (probe_store->parse_model_config(probe_cfg, &perr) == 0 &&
-			    probe_cfg.is_tts()) {
-				if (probe_cfg.arch != ArchKind::Qwen3Tts) {
-					set_err(err, "server TTS support for Kokoro and Orpheus "
-					             "lands in PR 3");
-					return -ENOTSUP;
+			if (probe_store->parse_model_config(probe_cfg, &perr) == 0) {
+				if (tts_apply_arch_override(opts_.engine.tts_arch, probe_cfg,
+				                            opts_.engine.model_path,
+				                            opts_.engine.snac_model_path, err) != 0)
+					return -EINVAL;
+			}
+			if (probe_cfg.is_tts()) {
+				auto publish_tts_meta = [&](const std::string &arch_str,
+				                            uint32_t ctx_len, uint32_t embed_len,
+				                            uint32_t block_count,
+				                            uint32_t head_count,
+				                            uint32_t kv_head_count,
+				                            std::vector<std::string> voices,
+				                            std::string fit_reason,
+				                            bool zero_copy) {
+					std::sort(voices.begin(), voices.end());
+					auto ollama_show = std::make_shared<OllamaShowInfo>();
+					ollama_show->modelfile =
+						"# Modelfile served by cinder\nFROM " +
+						model_alias_ + "\n";
+					ollama_show->details =
+						ollama_details(opts_.engine.model_path, arch_str);
+					ollama_show->model_info["general.architecture"] = arch_str;
+					ollama_show->model_info[arch_str + ".context_length"] =
+						static_cast<int64_t>(ctx_len);
+					ollama_show->model_info[arch_str + ".embedding_length"] =
+						static_cast<int64_t>(embed_len);
+					ollama_show->model_info[arch_str + ".block_count"] =
+						static_cast<int64_t>(block_count);
+					ollama_show
+						->model_info[arch_str + ".attention.head_count"] =
+						static_cast<int64_t>(head_count);
+					if (kv_head_count > 0u) {
+						ollama_show
+							->model_info[arch_str +
+						                     ".attention.head_count_kv"] =
+							static_cast<int64_t>(kv_head_count);
+					}
+					ollama_show->capabilities.push_back("audio_speech");
+					ollama_show->capabilities.push_back("tts");
+					ollama_show->capabilities.push_back("voices");
+					JsonValue varr = JsonValue::make_array();
+					for (const std::string &v : voices)
+						varr.push_back(v);
+					ollama_show->model_info[arch_str + ".voices"] = varr;
+					ollama_show->model_info["tts.voices"] = std::move(varr);
+					{
+						std::lock_guard<std::mutex> lk(phase_mu_);
+						resolved_fit_reason_ = std::move(fit_reason);
+						resolved_chat_template_source_.clear();
+						resolved_tool_call_parser_.clear();
+						cached_ollama_show_ = std::move(ollama_show);
+					}
+					{
+						ModelMetadata meta;
+						meta.valid = true;
+						meta.context_length = ctx_len;
+						meta.max_model_len = ctx_len;
+						meta.architecture = arch_str;
+						meta.task =
+							model_task_name(ModelTask::TextToSpeech);
+						meta.reasoning = false;
+						meta.voices = std::move(voices);
+						std::lock_guard<std::mutex> mlk(meta_mu_);
+						model_meta_ = std::move(meta);
+					}
+					zero_copy_.store(zero_copy, std::memory_order_release);
+					vision_capable_.store(false, std::memory_order_release);
+					audio_vlm_capable_.store(false, std::memory_order_release);
+					audio_capable_.store(false, std::memory_order_release);
+					tts_capable_.store(true, std::memory_order_release);
+				};
+
+				if (probe_cfg.arch == ArchKind::OrpheusTts) {
+					std::string snac_path;
+					int src = snac_resolve_model_path(
+						opts_.engine.snac_model_path,
+						probe_cfg.orpheus.model_dir, snac_path, err);
+					if (src != 0)
+						return src;
+					int rc = engine_.init(opts_.engine, err);
+					if (rc != 0)
+						return rc;
+					const ExecMode chosen = engine_.options().mode;
+					std::unique_ptr<SnacDecoderBackend> snac;
+					if (chosen == ExecMode::SingleCpu) {
+						snac = create_cpu_snac_decoder_backend();
+					} else if (chosen == ExecMode::SingleHip) {
+						snac = create_hip_snac_decoder_backend();
+					} else {
+						snac = create_metal_snac_decoder_backend();
+					}
+					if (!snac) {
+						engine_.shutdown();
+						set_err(err, "failed to create SNAC 24 kHz decoder "
+						             "backend");
+						return -ENOMEM;
+					}
+					src = snac->init(snac_path, err);
+					if (src != 0) {
+						engine_.shutdown();
+						return src;
+					}
+					OrpheusTtsConfig ocfg = probe_cfg.orpheus;
+					ocfg.snac_model_path = snac_path;
+					auto oeng = std::make_unique<OrpheusTtsEngine>();
+					const int orc =
+						oeng->init(&engine_, ocfg, std::move(snac), err);
+					if (orc != 0) {
+						engine_.shutdown();
+						return orc;
+					}
+					tts_engine_ = std::move(oeng);
+					resolved_mode_.store(chosen, std::memory_order_release);
+					publish_tts_meta(
+						"orpheus_tts", engine_.options().context_len,
+						engine_.config().d_model, engine_.config().n_layers,
+						engine_.config().n_heads,
+						engine_.config().n_kv_heads,
+						tts_engine_->supported_voices(),
+						engine_.fit_reason(), engine_.is_zero_copy());
+					return 0;
 				}
+
 				std::unique_ptr<ModelStore> tstore;
 				int trc = open_model_store(opts_.engine.model_path, tstore, err);
 				if (trc != 0 || !tstore)
@@ -3227,50 +3402,65 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				trc = tstore->parse_model_config(tcfg, err);
 				if (trc != 0)
 					return trc;
+
+				if (probe_cfg.arch == ArchKind::Kokoro) {
+					if (tcfg.kokoro.model_dir.empty())
+						tcfg.kokoro.model_dir = opts_.engine.model_path;
+					ExecMode chosen = opts_.engine.mode;
+					std::string fit_reason;
+					trc = resolve_single_device_tts_mode(
+						*tstore, tcfg, opts_.engine, "Kokoro-82M", chosen,
+						fit_reason, err);
+					if (trc != 0)
+						return trc;
+					std::unique_ptr<KokoroBackend> kb;
+					if (chosen == ExecMode::SingleCpu) {
+						kb = create_cpu_kokoro_backend();
+					} else if (chosen == ExecMode::SingleMetal) {
+						kb = create_metal_kokoro_backend();
+					} else if (chosen == ExecMode::SingleHip) {
+						kb = create_hip_kokoro_backend();
+					} else {
+						set_err(err,
+						        std::string("Kokoro-82M text-to-speech "
+						                    "models support only "
+						                    "single-cpu, single-metal, and "
+						                    "single-hip (got ") +
+						                exec_mode_name(chosen) + ")");
+						return -EINVAL;
+					}
+					if (!kb) {
+						set_err(err, "failed to create Kokoro-82M backend");
+						return -ENOMEM;
+					}
+					auto keng = std::make_unique<KokoroTtsEngine>();
+					trc = keng->init(*tstore, tcfg.kokoro, std::move(kb), err);
+					if (trc != 0)
+						return trc;
+					tts_engine_ = std::move(keng);
+					resolved_mode_.store(chosen, std::memory_order_release);
+					publish_tts_meta("kokoro",
+					                 tcfg.kokoro.plbert.max_position_embeddings,
+					                 tcfg.kokoro.hidden_dim,
+					                 tcfg.kokoro.plbert.num_hidden_layers,
+					                 tcfg.kokoro.plbert.num_attention_heads, 0u,
+					                 tts_engine_->supported_voices(),
+					                 std::move(fit_reason), false);
+					return 0;
+				}
+
+				/* ArchKind::Qwen3Tts */
 				Tokenizer ttok;
 				trc = tstore->load_tokenizer(ttok, err);
 				if (trc != 0)
 					return trc;
 				ExecMode chosen = opts_.engine.mode;
 				std::string fit_reason;
-				if (opts_.engine.auto_mode) {
-					ModelFootprint fp{};
-					trc = inspect_model_footprint_store(
-						*tstore, tcfg, opts_.engine.kv_type_k,
-						opts_.engine.kv_type_v, fp);
-					if (trc != 0) {
-						set_err(err, "failed to inspect Qwen3-TTS model "
-						             "footprint");
-						return trc;
-					}
-					FitRequest freq{};
-					freq.policy = opts_.engine.auto_policy;
-					freq.hip_vram_budget_gb = opts_.engine.hip_vram_budget_gb;
-					freq.metal_vram_budget_gb =
-						opts_.engine.metal_vram_budget_gb;
-					bool hip_avail = false;
-					uint64_t hip_total = 0u;
-					uint64_t hip_free = 0u;
-					if (fit_request_needs_hip(freq)) {
-						hip_avail = probe_hip_device_vram(
-							opts_.engine.hip_lib_path, hip_total,
-							hip_free);
-					}
-					const HardwareProfile hw = detect_host_hardware_profile(
-						hip_avail, hip_total, hip_free, 0u);
-					const FitPlan plan = plan_model_fit(fp, hw, freq);
-					if (!plan.fits) {
-						std::string fit_err = plan.reason;
-						if (fit_err.empty()) {
-							fit_err = "Qwen3-TTS model does not fit ";
-							fit_err += "available device memory";
-						}
-						set_err(err, fit_err);
-						return -ENOMEM;
-					}
-					chosen = static_cast<ExecMode>(plan.chosen_mode);
-					fit_reason = plan.reason;
-				}
+				trc = resolve_single_device_tts_mode(*tstore, tcfg, opts_.engine,
+				                                     "Qwen3-TTS", chosen,
+				                                     fit_reason, err);
+				if (trc != 0)
+					return trc;
 				std::unique_ptr<TtsBackend> tb;
 				if (chosen == ExecMode::SingleCpu) {
 					tb = create_cpu_tts_backend();
@@ -3297,49 +3487,13 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					return trc;
 				tts_engine_ = std::move(teng);
 				resolved_mode_.store(chosen, std::memory_order_release);
-				auto ollama_show = std::make_shared<OllamaShowInfo>();
-				ollama_show->modelfile =
-					"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
-				ollama_show->details =
-					ollama_details(opts_.engine.model_path, "qwen3_tts");
-				ollama_show->model_info["general.architecture"] = "qwen3_tts";
-				ollama_show->model_info["qwen3_tts.context_length"] =
-					static_cast<int64_t>(tcfg.tts.max_position_embeddings);
-				ollama_show->model_info["qwen3_tts.embedding_length"] =
-					static_cast<int64_t>(tcfg.tts.hidden_size);
 				const uint32_t total_layers =
 					tcfg.tts.num_hidden_layers + tcfg.tts.cp_num_hidden_layers;
-				ollama_show->model_info["qwen3_tts.block_count"] =
-					static_cast<int64_t>(total_layers);
-				ollama_show->model_info["qwen3_tts.attention.head_count"] =
-					static_cast<int64_t>(tcfg.tts.num_attention_heads);
-				ollama_show->capabilities.push_back("audio_speech");
-				{
-					std::lock_guard<std::mutex> lk(phase_mu_);
-					resolved_fit_reason_ = std::move(fit_reason);
-					resolved_chat_template_source_.clear();
-					resolved_tool_call_parser_.clear();
-					cached_ollama_show_ = std::move(ollama_show);
-				}
-				{
-					ModelMetadata meta;
-					meta.valid = true;
-					meta.context_length = tcfg.tts.max_position_embeddings;
-					meta.max_model_len = tcfg.tts.max_position_embeddings;
-					meta.architecture = "qwen3_tts";
-					meta.task = model_task_name(ModelTask::TextToSpeech);
-					meta.reasoning = false;
-					for (const auto &kv : tcfg.tts.spk_id)
-						meta.voices.push_back(kv.first);
-					std::sort(meta.voices.begin(), meta.voices.end());
-					std::lock_guard<std::mutex> mlk(meta_mu_);
-					model_meta_ = std::move(meta);
-				}
-				zero_copy_.store(false, std::memory_order_release);
-				vision_capable_.store(false, std::memory_order_release);
-				audio_vlm_capable_.store(false, std::memory_order_release);
-				audio_capable_.store(false, std::memory_order_release);
-				tts_capable_.store(true, std::memory_order_release);
+				publish_tts_meta("qwen3_tts", tcfg.tts.max_position_embeddings,
+				                 tcfg.tts.hidden_size, total_layers,
+				                 tcfg.tts.num_attention_heads, 0u,
+				                 tts_engine_->supported_voices(),
+				                 std::move(fit_reason), false);
 				return 0;
 			}
 		}
@@ -5637,7 +5791,7 @@ void CinderServer::run_tts_job(const std::shared_ptr<TtsJob> &job)
 		err = "request cancelled";
 	} else if (!tts_engine_ || !tts_engine_->is_ready()) {
 		rc = -ENODEV;
-		err = "Qwen3-TTS engine not ready";
+		err = "TTS engine not ready";
 	} else if (job->register_voice) {
 		rc = tts_engine_->register_voice_profile(
 			job->register_voice_name, job->req.ref_audio_pcm_24k.data(),
@@ -6600,29 +6754,60 @@ void CinderServer::handle_audio_voices_list(int fd)
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		std::string why = "server not ready";
+		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
+			std::lock_guard<std::mutex> lk(phase_mu_);
+			if (!init_error_.empty())
+				why += ": " + init_error_;
+		}
+		send_json_error(fd, 503, why, "service_unavailable");
 		return;
 	}
-	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_) {
-		send_json_error(fd, 400, "loaded model is not a text-to-speech model");
+	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_ ||
+	    !tts_engine_->is_ready()) {
+		send_json_error(fd, 400,
+		                "loaded model is not a text-to-speech model (load a Qwen3-TTS, "
+		                "Orpheus-3B, or Kokoro-82M checkpoint to use /v1/audio/voices)");
 		return;
 	}
-	JsonValue resp = JsonValue::make_object();
-	resp["object"] = "list";
-	resp["mode"] = qwen3_tts_mode_name(tts_engine_->config().mode);
-	resp["voice_cloning"] = tts_engine_->supports_voice_cloning();
-	JsonValue data = JsonValue::make_array();
-	if (tts_engine_->config().is_custom_voice()) {
-		for (const std::string &spk : tts_engine_->config().supported_voices()) {
-			JsonValue item = JsonValue::make_object();
-			item["name"] = spk;
-			item["type"] = "builtin";
-			data.push_back(std::move(item));
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (exclusive_lease_active_) {
+			send_json_error(fd, 503,
+			                exclusive_pause_reason_.empty()
+			                        ? "server is paused for an exclusive scope job"
+			                        : exclusive_pause_reason_,
+			                "service_unavailable");
+			return;
 		}
 	}
-	for (const auto &prof : tts_engine_->list_voice_profiles()) {
+	std::vector<std::string> voices = tts_engine_->supported_voices();
+	std::sort(voices.begin(), voices.end());
+
+	JsonValue resp = JsonValue::make_object();
+	resp["object"] = "list";
+	resp["model"] = model_alias_;
+	resp["architecture"] = tts_engine_->arch_name();
+	resp["mode"] = tts_engine_->mode_name();
+	resp["backend"] = tts_engine_->backend_name();
+	resp["voice_cloning"] = tts_engine_->supports_voice_cloning();
+	JsonValue varr = JsonValue::make_array();
+	JsonValue data = JsonValue::make_array();
+	for (const std::string &v : voices) {
+		varr.push_back(v);
 		JsonValue item = JsonValue::make_object();
+		item["id"] = v;
+		item["name"] = v;
+		item["object"] = "voice";
+		item["type"] = "builtin";
+		data.push_back(std::move(item));
+	}
+	for (const auto &prof : tts_engine_->list_voice_profiles()) {
+		varr.push_back(prof->name);
+		JsonValue item = JsonValue::make_object();
+		item["id"] = prof->name;
 		item["name"] = prof->name;
+		item["object"] = "voice";
 		item["type"] = "cloned";
 		item["x_vector_only"] = prof->x_vector_only;
 		item["ref_duration_sec"] = prof->ref_duration_sec;
@@ -6630,6 +6815,7 @@ void CinderServer::handle_audio_voices_list(int fd)
 			item["ref_text"] = prof->ref_text;
 		data.push_back(std::move(item));
 	}
+	resp["voices"] = std::move(varr);
 	resp["data"] = std::move(data);
 	send_http_response(fd, 200, "application/json", json_stringify(resp));
 }
@@ -6742,7 +6928,8 @@ void CinderServer::handle_audio_voices_create(
 	}
 
 	AudioDecodeOptions dec_opt;
-	dec_opt.target_sample_rate = tts_engine_->config().spk_sample_rate;
+	dec_opt.target_sample_rate =
+		tts_engine_->ref_sample_rate() > 0u ? tts_engine_->ref_sample_rate() : 24000u;
 	dec_opt.max_raw_bytes = kDefaultMaxRefAudioBytes;
 	dec_opt.max_duration_sec = kDefaultMaxRefAudioSec;
 	DecodedAudio dec_audio;
@@ -6828,10 +7015,9 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire)) {
-		send_json_error(
-			fd, 400,
-			"loaded model is not a text-to-speech model (load a Qwen3-TTS checkpoint "
-			"to use /v1/audio/speech)");
+		send_json_error(fd, 400,
+		                "loaded model is not a text-to-speech model (load a Qwen3-TTS, "
+		                "Orpheus-3B, or Kokoro-82M checkpoint to use /v1/audio/speech)");
 		return;
 	}
 	{
@@ -7089,17 +7275,15 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		return;
 	}
 
-	/* Default to "alloy" only on CustomVoice when caller omitted `voice`. */
-	if (!voice_explicit && (!tts_engine_ || !tts_engine_->config().is_base()))
+	/* Default to "alloy" when caller omitted `voice` unless the model requires an explicit voice. */
+	if (!voice_explicit && (!tts_engine_ || !tts_engine_->requires_explicit_voice()))
 		voice = "alloy";
 
 	std::vector<float> ref_pcm_24k;
 	if (!ref_bytes.empty()) {
 		AudioDecodeOptions dec_opt;
-		dec_opt.target_sample_rate =
-			(tts_engine_ && tts_engine_->config().spk_sample_rate > 0u)
-				? tts_engine_->config().spk_sample_rate
-				: 24000u;
+		const uint32_t ref_sr = tts_engine_ ? tts_engine_->ref_sample_rate() : 0u;
+		dec_opt.target_sample_rate = ref_sr > 0u ? ref_sr : 24000u;
 		dec_opt.max_raw_bytes = kDefaultMaxRefAudioBytes;
 		dec_opt.max_duration_sec = kDefaultMaxRefAudioSec;
 		DecodedAudio dec_audio;
@@ -7128,10 +7312,9 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 	job->req.ref_text = std::move(ref_text);
 	job->req.x_vector_only = x_vector_only;
 
-	const uint32_t out_sample_rate =
-		(tts_engine_ && tts_engine_->config().output_sample_rate > 0u)
-			? tts_engine_->config().output_sample_rate
-			: 24000u;
+	const uint32_t out_sample_rate = (tts_engine_ && tts_engine_->output_sample_rate() > 0u)
+	                                         ? tts_engine_->output_sample_rate()
+	                                         : 24000u;
 
 	bool stream_started = false;
 	bool stream_ok = true;
@@ -7189,11 +7372,17 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		int status = 500;
 		const char *etype = "server_error";
 		std::string msg = job->err;
-		if (job->rc == -EINVAL) {
+		if (job->rc == -EINVAL || job->rc == -ENOENT) {
 			status = 400;
 			etype = "invalid_request_error";
 			if (msg.empty())
 				msg = "invalid speech synthesis request";
+			if (tts_engine_ && msg.find("voice") != std::string::npos) {
+				std::vector<std::string> supported =
+					tts_engine_->supported_voices();
+				std::sort(supported.begin(), supported.end());
+				msg += format_supported_voices_suffix(supported);
+			}
 		} else if (job->rc == -ENOTSUP) {
 			status = 400;
 			etype = "invalid_request_error";

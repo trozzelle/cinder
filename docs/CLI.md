@@ -91,6 +91,8 @@ cinder-infer --model /path/to/gemma-4-E2B-it --audio-input clip.wav \
 | Whisper (v1/v2/v3/turbo/distil) | — | `whisper` (HF & `mlx-community`) | Dedicated encoder-decoder speech-to-text (80/128-bin Slaney Mel, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/{transcriptions,translations}`) |
 | Parakeet TDT (0.6B v2/v3) | — | `parakeet` (HF / NeMo & `mlx-community`) | Dedicated FastConformer-TDT speech-to-text (128-bin NeMo Mel, 8x `dw_striding`, 2-layer LSTM + TDT joint, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/transcriptions`) |
 | Qwen3-TTS (12 Hz 0.6B/1.7B) | — | `qwen3_tts` (HF & `mlx-community`) | Dedicated speech synthesis (28-layer Talker + 5-layer 16-codebook CodePredictor + 12 Hz Speech Tokenizer Decoder, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/speech`) |
+| Orpheus-3B (+ SNAC 24 kHz) | `llama` (`<custom_token_1/10>`) | `llama` (`orpheus_tts` sidecar) | Llama-3.2 3B speech backbone (single-device or dual-GPU) + 7-token SNAC 24 kHz vocoder (`--snac-model`, 8 English voices + inline emotion tags, `/v1/audio/speech`) |
+| Kokoro-82M | — | `kokoro` (`plbert` + `istftnet`) | StyleTTS2 + ALBERT + iSTFTNet speech synthesis (zero-Python G2P, 54 voices + voice blends, single-device CPU / Metal 4 / R9700 HIP 7, `/v1/audio/speech`) |
 
 Supported checkpoint formats across model families: single/multi-shard GGUF (26 `GgmlType` codecs including `MXFP4` / `NVFP4`), MLX safetensors (Affine 2–8-bit + non-affine `mxfp4`/`nvfp4`/`mxfp8`), HF FP8 (`fp8` / `fbgemm_fp8`), `compressed-tensors` FP8 & NVFP4, native NVFP4 / MXFP4 safetensors, AutoAWQ (`gemm`/`gemv`) & AutoGPTQ/GPTQModel (`gptq`/`gptq_v2`), ExLlamaV3 (`EXL3`), native FITQ v1.0 (`.fitq`), plus load-time in-situ quantization (`--weights`) for unquantized `F32`/`F16`/`BF16` checkpoints.
 
@@ -169,7 +171,7 @@ Key flags: `--model <path|ref>`, `--server <url>`, `--api-key <key>` (or `$CINDE
 
 ## Text-to-Speech Synthesis (`speak`)
 
-`cinder speak [text]` synthesizes speech from text (positional argument or `--input-file <path|->`) either directly against a local Qwen3-TTS checkpoint (`--model`, delegating to `cinder-infer --tts`) or via `POST /v1/audio/speech` on a running `cinder serve` / `--router` instance (`--server`):
+`cinder speak [text]` synthesizes speech from text (positional argument or `--input-file <path|->`) either directly against a local TTS checkpoint (`--model` across Qwen3-TTS, Orpheus-3B + SNAC 24 kHz, or Kokoro-82M, delegating to `cinder-infer --tts`) or via `POST /v1/audio/speech` on a running `cinder serve` / `--router` instance (`--server`):
 
 ```sh
 # Remote synthesis via cinder serve or --router (WAV, FLAC, or AAC)
@@ -195,19 +197,24 @@ cinder speak "Welcome to Cinder." \
   --voice ryan --instructions "Warm, energetic studio announcer." \
   --language en --mode single-metal -o welcome.wav
 
-# Local Metal 4 VoiceDesign synthesis from a persona prompt
-cinder speak --input-file script.txt \
-  --model Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign \
-  --instructions "Calm, deep documentary narrator with crisp diction." \
-  --language en --speed 0.95 --mode single-metal -o narration.wav
+# Local Orpheus-3B synthesis with explicit SNAC 24 kHz vocoder
+cinder speak "That was hilarious <laugh>." \
+  --model mlx-community/orpheus-3b-0.1-ft-4bit --snac-model mlx-community/snac_24khz \
+  --voice tara --mode single-metal -o orpheus.wav
+
+# Local Kokoro-82M synthesis with weighted voice blending
+cinder speak "Crisp zero-Python Kokoro speech." \
+  --model mlx-community/Kokoro-82M-4bit --voice "af_bella:0.6,af_heart:0.4" \
+  --mode single-metal -o kokoro.wav
 
 # Direct cinder-infer invocation
-cinder-infer --model /path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice --mode single-metal \
-  --tts "Hello from cinder-infer." --voice alloy --tts-format wav --output out.wav
+cinder-infer --model /path/to/orpheus-3b --snac-model /path/to/snac_24khz --mode single-metal \
+  --tts "Hello from cinder-infer." --voice tara --tts-format wav --output out.wav
 ```
 
-- **Key flags (`cinder speak`):** `--server <url>`, `--model <path|ref>`, `--voice <name>` (default `alloy`; accepts native `CustomVoice` speakers or OpenAI voice aliases), `--instructions <text>`, `--language <lang>` (default `auto`), `--format <wav|pcm|flac|aac>` (default `wav`), `--speed <0.25..4.0>` (default `1.0`), `--stream` (`--server` mode with `wav` or `pcm`), `--seed <u64>`, `-o` / `--output <path>`, `--stdout` (required when writing raw audio to a terminal), `--input-file <path|->`, `--mode <auto|single-metal|single-hip|single-cpu>`, `--api-key <key>` (or `$CINDER_API_KEY`), `--max-tts-chars <N>` (`64..32768`, default `4096`), `--max-tts-seconds <N>` (`1..1800`, default `300`), and `--no-pull`.
-- **Direct `cinder-infer` flags:** `--tts <text>` (or `--tts-file <path|->`), `--model <path>`, `--voice <name>`, `--instructions <text>`, `--language <lang>`, `--tts-format <wav|pcm|flac|aac>`, `--speed <float>`, `--output <path>`, `--stdout`, `--seed <u64>`, `--mode <auto|single-metal|single-hip|single-cpu>`, `--max-tts-chars <N>`, and `--max-tts-seconds <N>`.
+- **Key flags (`cinder speak`):** `--server <url>`, `--model <path|ref>`, `--snac-model <path|ref>` (SNAC 24 kHz vocoder path for local Orpheus-3B), `--tts-arch <auto|qwen3|orpheus|kokoro>`, `--voice <name>` (default `alloy`; accepts native speakers, Kokoro voice blends, or OpenAI voice aliases), `--instructions <text>`, `--language <lang>` (default `auto`), `--format <wav|pcm|flac|aac>` (default `wav`), `--speed <0.25..4.0>` (default `1.0`), `--stream` (`--server` mode with `wav` or `pcm`), `--seed <u64>`, `-o` / `--output <path>`, `--stdout` (required when writing raw audio to a terminal), `--input-file <path|->`, `--mode <auto|single-metal|single-hip|single-cpu|layer-split|...>`, `--api-key <key>` (or `$CINDER_API_KEY`), `--max-tts-chars <N>` (`64..32768`, default `4096`), `--max-tts-seconds <N>` (`1..1800`, default `300`), and `--no-pull`.
+- **Direct `cinder-infer` flags:** `--tts <text>` (or `--tts-file <path|->`), `--model <path>`, `--snac-model <path>`, `--tts-arch <auto|qwen3|orpheus|kokoro>`, `--voice <name>`, `--instructions <text>`, `--language <lang>`, `--tts-format <wav|pcm|flac|aac>`, `--speed <float>`, `--output <path>`, `--stdout`, `--seed <u64>`, `--mode <auto|single-metal|single-hip|single-cpu|layer-split|...>`, `--max-tts-chars <N>`, and `--max-tts-seconds <N>`.
+
 
 ## Benchmarking (`bench`)
 

@@ -45,6 +45,59 @@ uint64_t sat_sub(uint64_t a, uint64_t b)
 	return (a > b) ? (a - b) : 0u;
 }
 
+uint64_t measure_snac_safetensors_bytes(const std::string &path)
+{
+	if (path.empty())
+		return 0u;
+	SafetensorsHfArchive dec_arch;
+	if (dec_arch.open_weights_only(path) == 0) {
+		uint64_t total = 0u;
+		for (const auto &kv : dec_arch.raw_tensors()) {
+			uint64_t elems = 1u;
+			bool overflow = false;
+			for (uint64_t d : kv.second.shape) {
+				if (__builtin_mul_overflow(elems, d, &elems)) {
+					overflow = true;
+					break;
+				}
+			}
+			uint64_t tbytes = 0u;
+			if (!overflow &&
+			    !__builtin_mul_overflow(elems, static_cast<uint64_t>(sizeof(float)),
+			                            &tbytes)) {
+				uint64_t sum = 0u;
+				if (!__builtin_add_overflow(total, tbytes, &sum))
+					total = sum;
+				else
+					return std::numeric_limits<uint64_t>::max();
+			}
+		}
+		return total;
+	}
+	struct stat st = {};
+	if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+		return static_cast<uint64_t>(st.st_size);
+	return 0u;
+}
+
+uint64_t probe_orpheus_snac_bytes(const OrpheusTtsConfig &oc)
+{
+	constexpr uint64_t kDefaultSnac24kHzBytes = 80ull * kMiB;
+	if (!oc.snac_model_path.empty()) {
+		const uint64_t b = measure_snac_safetensors_bytes(oc.snac_model_path);
+		if (b > 0u)
+			return b;
+	}
+	if (!oc.model_dir.empty()) {
+		for (const char *rel : {"/snac_24khz", "/snac.safetensors"}) {
+			const uint64_t b = measure_snac_safetensors_bytes(oc.model_dir + rel);
+			if (b > 0u)
+				return b;
+		}
+	}
+	return kDefaultSnac24kHzBytes;
+}
+
 std::string fmt_gib(uint64_t bytes)
 {
 	char buf[48];
@@ -455,8 +508,9 @@ bool try_prefill_accel(const ModelFootprint &fp, const FitRequest &req, uint64_t
                        uint64_t metal_budget, uint64_t hip_budget, FitPlan &out)
 {
 	if (fp.n_layers < 2u || fp.arch == ArchKind::Inkling2Loop || fp.arch == ArchKind::Whisper ||
-	    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts || fp.bidirectional ||
-	    avail_first == 0u || avail_second == 0u)
+	    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
+	    fp.arch == ArchKind::Kokoro || fp.bidirectional || avail_first == 0u ||
+	    avail_second == 0u)
 		return false;
 	const uint32_t fixed_split =
 		(req.mode_explicit && req.split_layer > 0u) ? req.split_layer : 0u;
@@ -661,6 +715,21 @@ uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 		const uint64_t clone_scratch = tc.is_base() ? (64ull * kMiB) : 0ull;
 		return 128ull * kMiB + talker_kv + cp_kv + dec_scratch + clone_scratch;
 	}
+	if (cfg.arch == ArchKind::Kokoro) {
+		const KokoroConfig &kc = cfg.kokoro;
+		const uint64_t seq = std::min<uint64_t>(
+			std::max<uint32_t>(kc.plbert.max_position_embeddings, 64u), 512u);
+		const uint64_t bert_w =
+			std::max<uint64_t>(kc.plbert.hidden_size, kc.plbert.intermediate_size);
+		const uint64_t bert_scratch = seq * bert_w * 2ull * sizeof(float);
+		const uint64_t up0 =
+			kc.istftnet.upsample_rates.empty() ? 1u : kc.istftnet.upsample_rates[0];
+		const uint64_t up_ch =
+			std::max<uint64_t>(kc.istftnet.upsample_initial_channel / 2u, 32u);
+		const uint64_t istft_scratch = std::min<uint64_t>(
+			24ull * kMiB, seq * 3ull * up0 * up_ch * sizeof(float) / 4ull);
+		return 16ull * kMiB + bert_scratch + istft_scratch;
+	}
 	if (cfg.is_whisper()) {
 		const WhisperConfig &wc = cfg.whisper;
 		const uint64_t cross_kv = 2ull * static_cast<uint64_t>(wc.decoder_layers) *
@@ -697,7 +766,8 @@ uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 			? (static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 1024u)) * 2048ull *
 	                   sizeof(float))
 			: 0ull;
-	return 512ull * kMiB + act_scratch + par_norm_scratch;
+	const uint64_t snac_scratch = (cfg.arch == ArchKind::OrpheusTts) ? (8ull * kMiB) : 0ull;
+	return 512ull * kMiB + act_scratch + par_norm_scratch + snac_scratch;
 }
 
 int open_drafter_store(const std::string &path,
@@ -1062,10 +1132,11 @@ int inspect_model_footprint_store(const ModelStore &store,
 		/* Gemma 4 token PLE table stays host-mmap and is never uploaded to GPU VRAM. */
 		if (name == "per_layer_token_embd.weight")
 			return;
-		const uint64_t tb =
-			(cfg.is_whisper() || cfg.is_parakeet() || cfg.arch == ArchKind::Qwen3Tts)
-				? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
-				: tv.total_nbytes();
+		uint64_t tb = tv.total_nbytes();
+		if (cfg.is_whisper() || cfg.is_parakeet() || cfg.arch == ArchKind::Qwen3Tts)
+			tb = tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
+		else if (cfg.arch == ArchKind::Kokoro)
+			tb = tv.nelements() * sizeof(float);
 		total_bytes += tb;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
@@ -1124,6 +1195,14 @@ int inspect_model_footprint_store(const ModelStore &store,
 			    st.st_size > 0)
 				total_bytes += static_cast<uint64_t>(st.st_size);
 		}
+	}
+	if (cfg.arch == ArchKind::OrpheusTts) {
+		const uint64_t snac_bytes = probe_orpheus_snac_bytes(cfg.orpheus);
+		uint64_t sum = 0u;
+		if (!__builtin_add_overflow(total_bytes, snac_bytes, &sum))
+			total_bytes = sum;
+		else
+			total_bytes = std::numeric_limits<uint64_t>::max();
 	}
 	out.total_weight_bytes  = total_bytes;
 	out.routed_expert_bytes = routed_bytes;
@@ -1360,7 +1439,8 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
 		if (fp.bidirectional || fp.arch == ArchKind::Whisper ||
-		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts) {
+		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
+		    fp.arch == ArchKind::Kokoro) {
 			const char *kind = "bidirectional encoder models";
 			if (fp.arch == ArchKind::Whisper)
 				kind = "Whisper speech-to-text models";
@@ -1368,6 +1448,8 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 				kind = "Parakeet speech-to-text models";
 			else if (fp.arch == ArchKind::Qwen3Tts)
 				kind = "Qwen3-TTS text-to-speech models";
+			else if (fp.arch == ArchKind::Kokoro)
+				kind = "Kokoro-82M text-to-speech models";
 			return fail(std::string("explicit ") +
 			            fit_exec_mode_name(req.explicit_mode) + ": " + kind +
 			            " support only single-cpu, single-metal, and single-hip");
@@ -1530,8 +1612,10 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 
 	auto try_dual = [&]() -> bool {
 		if (!hw.hip_available || fp.bidirectional || fp.arch == ArchKind::Whisper ||
-		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts)
+		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
+		    fp.arch == ArchKind::Kokoro)
 			return false;
+
 		if (fp.is_moe && fp.routed_expert_bytes > 0u &&
 		    try_expert_split(fp, req, avail_metal, avail_hip, FitGpuChoice::Metal, FitGpuChoice::Hip,
 				     metal_budget, hip_budget, plan))
