@@ -715,12 +715,14 @@ JsonValue build_echo(const JsonValue &body, const JsonValue &instructions_text, 
 	e["instructions"]        = instructions_text;
 	e["max_output_tokens"]   = copy_or("max_output_tokens", JsonValue(nullptr));
 	e["parallel_tool_calls"] = r.parallel_tool_calls;
-	e["previous_response_id"] = JsonValue(nullptr);
+	e["previous_response_id"] = r.previous_response_id.empty()
+	                                    ? JsonValue(nullptr)
+	                                    : JsonValue(r.previous_response_id);
 	JsonValue reasoning_default = JsonValue::make_object();
 	reasoning_default["effort"]  = JsonValue(nullptr);
 	reasoning_default["summary"] = JsonValue(nullptr);
 	e["reasoning"]   = copy_or("reasoning", reasoning_default);
-	e["store"]       = copy_or("store", JsonValue(true));
+	e["store"]       = r.store;
 	e["temperature"] = copy_or("temperature", JsonValue(nullptr));
 	JsonValue text_default = JsonValue::make_object();
 	JsonValue fmt_default  = JsonValue::make_object();
@@ -829,10 +831,37 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 	if (!model || !model->is_string() || model->as_string().empty())
 		return reject(err, "model: must be a non-empty string");
 
-	if (present(body, "previous_response_id"))
-		return reject(err, "previous_response_id: not supported (cinder-serve keeps no conversation state; send the whole conversation in 'input')");
+	if (const JsonValue *prid = body.find("previous_response_id"); prid && !prid->is_null()) {
+		if (!prid->is_string())
+			return reject(err, "previous_response_id: must be a string");
+		const std::string &s = prid->as_string();
+		if (s.empty() || s.size() > 128u)
+			return reject(err, "previous_response_id: must be 1..128 characters");
+		for (unsigned char ch : s) {
+			if (ch <= 0x20u || ch >= 0x7Fu)
+				return reject(err, "previous_response_id: must contain printable non-whitespace ASCII");
+		}
+		out.previous_response_id = s;
+	}
+	if (const JsonValue *st = body.find("store"); st && !st->is_null()) {
+		if (!st->is_bool())
+			return reject(err, "store: must be a boolean");
+		out.store = st->as_bool(true);
+	}
+	if (const JsonValue *pck = body.find("prompt_cache_key"); pck && !pck->is_null()) {
+		if (!pck->is_string())
+			return reject(err, "prompt_cache_key: must be a string");
+		if (pck->as_string().size() > 256u)
+			return reject(err, "prompt_cache_key: exceeds 256 byte limit");
+		out.prompt_cache_key = pck->as_string();
+	}
+	if (const JsonValue *gv = body.find("grammar"); gv && !gv->is_null()) {
+		if (!gv->is_string() || gv->as_string().empty())
+			return reject(err, "grammar: must be a non-empty GBNF string");
+		out.grammar = gv->as_string();
+	}
 	if (present(body, "conversation"))
-		return reject(err, "conversation: not supported (cinder-serve keeps no conversation state; send the whole conversation in 'input')");
+		return reject(err, "conversation: not supported (use 'previous_response_id' or send the conversation in 'input')");
 	if (present(body, "prompt"))
 		return reject(err, "prompt: prompt templates are not supported");
 	if (const JsonValue *bg = body.find("background"); bg && !bg->is_null()) {
@@ -847,17 +876,58 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 		if (!ins->is_string())
 			return reject(err, "instructions: must be a string");
 		instructions = *ins;
-		if (!ins->as_string().empty()) {
+		out.instructions = ins->as_string();
+		if (!out.instructions.empty()) {
 			ChatMessage sm;
 			sm.role    = "system";
-			sm.content = ins->as_string();
+			sm.content = out.instructions;
 			out.messages.push_back(std::move(sm));
 		}
 	}
 	MediaSink media{media_opt,    max_images, out.images,        out.image_details, video_opt,
 	                native_video, out.videos, out.video_details, audio_opt,         out.audios};
-	if (parse_input(body, out.messages, media, err) != 0)
+	if (parse_input(body, out.turn_messages, media, err) != 0)
 		return -EINVAL;
+	out.messages.insert(out.messages.end(), out.turn_messages.begin(), out.turn_messages.end());
+
+	/* Record normalized OpenAI input_items for GET /v1/responses/{id}/input_items. */
+	if (const JsonValue *inp = body.find("input"); inp) {
+		if (inp->is_string()) {
+			JsonValue item = JsonValue::make_object();
+			item["id"]     = make_responses_id("msg_");
+			item["type"]   = "message";
+			item["role"]   = "user";
+			JsonValue content = JsonValue::make_array();
+			JsonValue part    = JsonValue::make_object();
+			part["type"]      = "input_text";
+			part["text"]      = inp->as_string();
+			content.push_back(std::move(part));
+			item["content"] = std::move(content);
+			out.input_items.push_back(std::move(item));
+		} else if (inp->is_array()) {
+			for (const JsonValue &raw_item : inp->as_array()) {
+				if (!raw_item.is_object())
+					continue;
+				JsonValue item = raw_item;
+				if (!item.find("id") || !item.find("id")->is_string() ||
+				    item.find("id")->as_string().empty()) {
+					const JsonValue *tv = item.find("type");
+					const std::string t = (tv && tv->is_string()) ? tv->as_string() : "message";
+					const char *pfx = "msg_";
+					if (t == "function_call")
+						pfx = "fc_";
+					else if (t == "function_call_output")
+						pfx = "fco_";
+					else if (t == "reasoning")
+						pfx = "rs_";
+					item["id"] = make_responses_id(pfx);
+				}
+				if (!item.find("type"))
+					item["type"] = "message";
+				out.input_items.push_back(std::move(item));
+			}
+		}
+	}
 
 	if (const JsonValue *tools = body.find("tools"); tools && !tools->is_null()) {
 		if (parse_response_tools(*tools, out, err) != 0)
@@ -887,11 +957,42 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 			out.reasoning_effort = effort->as_string();
 		}
 	}
+	if (!out.grammar.empty()) {
+		if (out.text_format.kind != ResponsesTextFormat::Kind::Text)
+			return reject(err, "grammar: cannot be combined with non-text text.format");
+		if (!out.tools.empty() && out.tool_choice.mode != ToolChoiceMode::None)
+			return reject(err, "grammar: cannot be combined with active tools");
+	}
 	if (parse_sampling(body, out, err) != 0 ||
 	    parse_openai_sampler_fields(body, out.samplers, err) != 0)
 		return -EINVAL;
 	out.echo = build_echo(body, instructions, out);
 	return 0;
+}
+
+ChatMessage responses_items_to_assistant_message(const std::vector<ResponsesItem> &items)
+{
+	ChatMessage msg;
+	msg.role = "assistant";
+	for (const ResponsesItem &it : items) {
+		switch (it.kind) {
+		case ResponsesItem::Kind::Reasoning:
+			msg.reasoning_content += it.text;
+			break;
+		case ResponsesItem::Kind::Message:
+			msg.content += it.text;
+			break;
+		case ResponsesItem::Kind::FunctionCall: {
+			ChatToolCall tc;
+			tc.id        = it.call_id;
+			tc.name      = it.name;
+			tc.arguments = it.arguments;
+			msg.tool_calls.push_back(std::move(tc));
+			break;
+		}
+		}
+	}
+	return msg;
 }
 
 int decode_openai_input_audio_part(const JsonValue &part, const std::string &path,
