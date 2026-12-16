@@ -110,7 +110,8 @@ public:
 	 * of the primary snapshot) the new snapshot lacks.
 	 */
 	bool insert(std::vector<int32_t> tokens, StateSnapshot primary_snap,
-	            StateSnapshot secondary_snap);
+	            StateSnapshot secondary_snap,
+	            std::shared_ptr<const PrefixCacheEntry> *out_entry = nullptr);
 
 	/*
 	 * Persist dirty non-superseded RAM entries to SSD (most-recently-used /
