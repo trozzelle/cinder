@@ -383,7 +383,7 @@ kernel void kokoro_gelu_new_f32(device float          *data [[buffer(0)]],
 	if (gid >= p.count)
 		return;
 	const float x = data[gid];
-	data[gid] = 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+	data[gid] = 0.5f * x * (1.0f + tts_extra_tanh_f32(0.7978845608028654f * (x + 0.044715f * x * x * x)));
 }
 
 kernel void kokoro_bert_embed_f32(device const int         *input_ids   [[buffer(0)]],

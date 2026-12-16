@@ -508,7 +508,8 @@ void build_synthetic_snac_checkpoint(const std::filesystem::path &dir, bool mlx_
 }
 
 void build_synthetic_kokoro_checkpoint(const std::filesystem::path &dir, bool mlx_layout,
-                                       uint32_t mlx_bits, const KokoroGeom &geom = kGeomSmall)
+                                       uint32_t mlx_bits, const KokoroGeom &geom = kGeomSmall,
+                                       float ffn_scale = 1.0f)
 {
 	constexpr uint32_t emb_sz = 64u;
 	constexpr uint32_t bert_h = 64u;
@@ -671,7 +672,9 @@ void build_synthetic_kokoro_checkpoint(const std::filesystem::path &dir, bool ml
 	add_linear(ap + "attention.value", bert_h, bert_h);
 	add_linear(ap + "attention.dense", bert_h, bert_h);
 	add_ln(ap + "attention.LayerNorm", bert_h, false);
-	add_linear(ap + "ffn", bert_inter, bert_h);
+	/* ffn_scale > 1 drives pre-GELU activations far beyond +-11 (fast-math tanh overflow). */
+	add_mat(ap + "ffn", bert_inter, bert_h, 0.05f * ffn_scale);
+	add_vec(ap + "ffn.bias", bert_inter, -0.02f * ffn_scale, 0.02f * ffn_scale);
 	add_linear(ap + "ffn_output", bert_h, bert_inter);
 	add_ln(ap + "full_layer_layer_norm", bert_h, false);
 	add_linear("bert_encoder", hidden_dim, bert_h);
@@ -1085,6 +1088,50 @@ void test_kokoro_metal_parity()
 				seeded_prev = mtl_pcm;
 			}
 		}
+	}
+
+	/*
+	 * Regression: PLBERT feed-forward pre-GELU activations of +-15..+-150 must stay finite
+	 * (fast-math tanh returned NaN for |arg| beyond ~11) and match the CPU reference.
+	 */
+	for (const float ffn_scale : {10.0f, 60.0f}) {
+		const auto big_dir =
+			tmp.path / ("kokoro_big_ffn_" + std::to_string(int(ffn_scale)));
+		build_synthetic_kokoro_checkpoint(big_dir, false, 0u, kGeomSmall, ffn_scale);
+		std::unique_ptr<ModelStore> store;
+		CHECK(open_model_store(big_dir.string(), store, &err) == 0);
+		ModelConfig mc{};
+		CHECK(store->parse_model_config(mc, &err) == 0);
+		auto cpu_kb = create_cpu_kokoro_backend();
+		auto mtl_kb = create_metal_kokoro_backend();
+		CHECK(cpu_kb->init(*store, mc.kokoro, &err) == 0);
+		CHECK(mtl_kb->init(*store, mc.kokoro, &err) == 0);
+		KokoroVoicePack vp;
+		std::string rv;
+		CHECK(kokoro_load_voicepack(big_dir.string(), "af_heart", vp, rv, &err,
+		                            2u * mc.kokoro.style_dim) == 0);
+		const float *s_row = vp.row_for_phoneme_count(14u);
+		CHECK(s_row != nullptr);
+		std::vector<float> cpu_pcm, mtl_pcm;
+		CHECK(cpu_kb->synthesize_chunk(ids_long, 16u, s_row, 1.0f, true, 0u, cpu_pcm,
+		                               &err) == 0);
+		CHECK(mtl_kb->synthesize_chunk(ids_long, 16u, s_row, 1.0f, true, 0u, mtl_pcm,
+		                               &err) == 0);
+		CHECK(cpu_pcm.size() == mtl_pcm.size());
+		CHECK(!mtl_pcm.empty());
+		for (float s : cpu_pcm)
+			CHECK(std::isfinite(s));
+		for (float s : mtl_pcm)
+			CHECK(std::isfinite(s) && s >= -1.0f && s <= 1.0f);
+		double max_abs = 0.0;
+		double snr_db = 0.0;
+		compute_diff_and_snr(cpu_pcm, mtl_pcm, max_abs, snr_db);
+		g_worst_kokoro_diff = std::max(g_worst_kokoro_diff, max_abs);
+		g_min_kokoro_snr = std::min(g_min_kokoro_snr, snr_db);
+		std::printf("  [kokoro:big_ffn x%.0f] max_abs=%.3e snr=%.2f dB\n", ffn_scale,
+		            max_abs, snr_db);
+		CHECKF(max_abs < 5e-3, "max_abs=%.3e", max_abs);
+		CHECKF(snr_db > 55.0, "snr=%.2f", snr_db);
 	}
 
 	/* Full KokoroTtsEngine end-to-end CPU vs Metal parity */
