@@ -2099,6 +2099,8 @@ void DualGpuEngine::shutdown()
 		(void)prefix_cache_->flush_to_disk(5000u);
 		prefix_cache_.reset();
 	}
+	prefix_ns_hash_.fill(0u);
+	prefix_portable_pure_kv_    = false;
 	shared_zero_copy_           = false;
 	effective_slots_            = 1u;
 	resolved_split_layer_       = 0u;
@@ -4175,6 +4177,24 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			(opts_.draft_mode == DraftMode::DFlash2 || opts_.draft_mode == DraftMode::Ngram);
 	}
 
+	if (!cfg_.is_bidirectional()) {
+		bool portable = false;
+		const bool has_rec_delta_s =
+			model_has_recurrent_delta_s(cfg_) ||
+			(opts_.mode == ExecMode::Speculative && opts_.draft_mode == DraftMode::External &&
+			 draft_store_ != nullptr && model_has_recurrent_delta_s(draft_cfg_));
+		const ModelConfig *dcfg =
+			(opts_.mode == ExecMode::Speculative &&
+			 opts_.draft_mode == DraftMode::External && draft_store_ != nullptr)
+				? &draft_cfg_
+				: nullptr;
+		prefix_ns_hash_ = compute_prefix_namespace(
+			opts_, cfg_, *store_, draft_store_.get(), dcfg, tok_,
+			primary_.get(), secondary_.get(), resolved_split_layer_,
+			resolved_hip_experts_, has_rec_delta_s, portable);
+		prefix_portable_pure_kv_ = portable;
+	}
+
 	if (!cfg_.is_bidirectional() && opts_.prefix_cache_slots > 0u &&
 	    opts_.prefix_cache_mb > 0u) {
 		PrefixCacheConfig pcfg;
@@ -4192,21 +4212,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			opts_.mode != ExecMode::Speculative;
 		pcfg.is_hybrid = !all_pure_kv;
 		if (opts_.prefix_cache_disk_mb > 0u) {
-			bool portable = false;
-			const bool has_rec_delta_s =
-				model_has_recurrent_delta_s(cfg_) ||
-				(opts_.mode == ExecMode::Speculative && opts_.draft_mode == DraftMode::External &&
-				 draft_store_ != nullptr && model_has_recurrent_delta_s(draft_cfg_));
-			const ModelConfig *dcfg =
-				(opts_.mode == ExecMode::Speculative &&
-			         opts_.draft_mode == DraftMode::External && draft_store_ != nullptr)
-					? &draft_cfg_
-					: nullptr;
-			pcfg.disk.namespace_hash = compute_prefix_namespace(
-				opts_, cfg_, *store_, draft_store_.get(), dcfg, tok_,
-				primary_.get(), secondary_.get(), resolved_split_layer_,
-				resolved_hip_experts_, has_rec_delta_s, portable);
-			pcfg.disk.portable_pure_kv = portable;
+			pcfg.disk.namespace_hash   = prefix_ns_hash_;
+			pcfg.disk.portable_pure_kv = prefix_portable_pure_kv_;
 			pcfg.disk.dir = opts_.prefix_cache_dir.empty()
 						? default_prefix_cache_dir()
 						: expand_tilde_path(opts_.prefix_cache_dir);

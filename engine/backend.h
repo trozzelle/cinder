@@ -508,6 +508,11 @@ public:
 	 *   - kv_pool_stats(): returns live block pool utilization and hit/eviction counters.
 	 */
 	virtual int      alloc_state_paged(const KvPoolConfig &cfg) = 0;
+	virtual int grow_kv_pool(uint32_t new_num_blocks)
+	{
+		(void)new_num_blocks;
+		return -ENOTSUP;
+	}
 	virtual bool     can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const
 	{
 		(void)items;

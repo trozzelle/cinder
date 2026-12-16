@@ -210,10 +210,13 @@ ENGINE_TTS_OBJS := \
 ENGINE_CORE_OBJS := \
 	$(ENGINE_STORE_OBJS) \
 	$(ENGINE_OBJ_DIR)/grammar.o \
+	$(ENGINE_OBJ_DIR)/grammar_gbnf.o \
+	$(ENGINE_OBJ_DIR)/prediction_cursor.o \
 	$(ENGINE_OBJ_DIR)/tool_call.o \
 	$(ENGINE_OBJ_DIR)/tool_call_grammar.o \
 	$(ENGINE_OBJ_DIR)/prefix_disk_store.o \
 	$(ENGINE_OBJ_DIR)/prefix_cache.o \
+	$(ENGINE_OBJ_DIR)/kv_swap_store.o \
 	$(ENGINE_OBJ_DIR)/kv_block_pool.o \
 	$(ENGINE_OBJ_DIR)/backend_state_coordinator.o \
 	$(ENGINE_OBJ_DIR)/model_weight_manifest.o \
@@ -261,6 +264,7 @@ ENGINE_SERVER_OBJS := \
 	$(ENGINE_OBJ_DIR)/scope_server.o \
 	$(ENGINE_OBJ_DIR)/server_anthropic.o \
 	$(ENGINE_OBJ_DIR)/server_ollama.o \
+	$(ENGINE_OBJ_DIR)/responses_store.o \
 	$(ENGINE_OBJ_DIR)/server_responses.o
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/serve_main.d
 
@@ -449,7 +453,10 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_TTS_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_prefix_disk_store.o \
 	$(ASAN_OBJ_DIR)/engine_prefix_cache.o \
+	$(ASAN_OBJ_DIR)/engine_kv_swap_store.o \
 	$(ASAN_OBJ_DIR)/engine_grammar.o \
+	$(ASAN_OBJ_DIR)/engine_grammar_gbnf.o \
+	$(ASAN_OBJ_DIR)/engine_prediction_cursor.o \
 	$(ASAN_OBJ_DIR)/engine_tool_call.o \
 	$(ASAN_OBJ_DIR)/engine_tool_call_grammar.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
@@ -478,6 +485,7 @@ ASAN_ENGINE_SERVER_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_scope_server.o \
 	$(ASAN_OBJ_DIR)/engine_server_anthropic.o \
 	$(ASAN_OBJ_DIR)/engine_server_ollama.o \
+	$(ASAN_OBJ_DIR)/engine_responses_store.o \
 	$(ASAN_OBJ_DIR)/engine_server_responses.o
 ASAN_METAL_CORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o \
@@ -777,6 +785,10 @@ $(ASAN_DIR)/test_engine_multislot_spec: $(ASAN_OBJ_DIR)/test_cpp_test_engine_mul
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_multislot_spec.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_ws6a: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ws6a.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ws6a.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_calibration: $(ASAN_OBJ_DIR)/test_cpp_test_engine_calibration.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_calibration.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -898,6 +910,15 @@ $(ASAN_DIR)/test_scope_server: $(ASAN_OBJ_DIR)/test_cpp_test_scope_server.o $(AS
 $(ASAN_DIR)/test_engine_grammar: $(ASAN_OBJ_DIR)/test_cpp_test_engine_grammar.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_grammar.o $(ASAN_OBJ_DIR)/engine_tool_call.o $(ASAN_OBJ_DIR)/engine_tool_call_grammar.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+$(ASAN_DIR)/test_grammar_gbnf: $(ASAN_OBJ_DIR)/test_cpp_test_grammar_gbnf.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_grammar.o $(ASAN_OBJ_DIR)/engine_grammar_gbnf.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+$(ASAN_DIR)/test_responses_store: $(ASAN_OBJ_DIR)/test_cpp_test_responses_store.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_responses_store.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+$(ASAN_DIR)/test_prediction_cursor: $(ASAN_OBJ_DIR)/test_cpp_test_prediction_cursor.o $(ASAN_OBJ_DIR)/engine_prediction_cursor.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 $(ASAN_DIR)/test_engine_jinja: $(ASAN_OBJ_DIR)/test_cpp_test_engine_jinja.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
@@ -908,6 +929,10 @@ $(ASAN_DIR)/test_engine_sampling: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sampling.
 $(ASAN_DIR)/test_prefix_disk_store: $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_kv_swap: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fp4.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fitq.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_fitq.o $(ASAN_OBJ_DIR)/engine_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_format.o $(ASAN_OBJ_DIR)/engine_ggml_dequant.o | $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	@mkdir -p $(ASAN_DIR)
@@ -1129,12 +1154,14 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_spec_adaptive \
 	$(ASAN_DIR)/test_engine_verify_batched \
 	$(ASAN_DIR)/test_engine_multislot_spec \
+	$(ASAN_DIR)/test_engine_ws6a \
 	$(ASAN_DIR)/test_engine_calibration \
 	$(ASAN_DIR)/test_engine_calibrate_probe \
 	$(ASAN_DIR)/test_engine_dflash2 \
 	$(ASAN_DIR)/test_engine_eagle3 \
 	$(ASAN_DIR)/test_engine_eagle3_e2e \
 	$(ASAN_DIR)/test_engine_kv_pool \
+	$(ASAN_DIR)/test_engine_kv_swap \
 	$(ASAN_DIR)/test_prefix_disk_store \
 	$(ASAN_DIR)/test_mock_hip.dylib \
 	$(ASAN_DIR)/test_engine_hip_mock \
@@ -1157,6 +1184,9 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_scope_live \
 	$(ASAN_DIR)/test_scope_server \
 	$(ASAN_DIR)/test_engine_grammar \
+	$(ASAN_DIR)/test_grammar_gbnf \
+	$(ASAN_DIR)/test_responses_store \
+	$(ASAN_DIR)/test_prediction_cursor \
 	$(ASAN_DIR)/test_engine_jinja \
 	$(ASAN_DIR)/test_engine_ollama \
 	$(ASAN_DIR)/test_engine_sampling \
@@ -1261,6 +1291,7 @@ ASAN_CPU_ARGS_test_engine_serve-core          := --cpu-only --suite=core
 ASAN_CPU_ARGS_test_engine_kv_pool           := --cpu-only
 ASAN_CPU_ARGS_test_engine_verify_batched    := --cpu-only
 ASAN_CPU_ARGS_test_engine_multislot_spec    := --cpu-only
+ASAN_CPU_ARGS_test_engine_ws6a              := --cpu-only
 ASAN_CPU_ARGS_test_engine_eagle3_e2e        := --cpu-only
 ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -1708,6 +1739,16 @@ test-server-idle-release: build/test_server_idle_release
 test-engine-grammar: build/test_engine_grammar
 	./build/test_engine_grammar
 
+.PHONY: test-grammar-gbnf test-responses-store test-prediction-cursor
+test-grammar-gbnf: build/test_grammar_gbnf
+	./build/test_grammar_gbnf
+
+test-responses-store: build/test_responses_store
+	./build/test_responses_store
+
+test-prediction-cursor: build/test_prediction_cursor
+	./build/test_prediction_cursor
+
 test-engine-jinja: build/test_engine_jinja
 	./build/test_engine_jinja
 
@@ -1822,6 +1863,14 @@ $(ENGINE_OBJ_DIR)/grammar.o: engine/grammar.cpp engine/grammar.h engine/token_co
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/grammar_gbnf.o: engine/grammar_gbnf.cpp engine/grammar_gbnf.h engine/grammar.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/prediction_cursor.o: engine/prediction_cursor.cpp engine/prediction_cursor.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/tool_call.o: engine/tool_call.cpp engine/tool_call_internal.h engine/tool_call.h engine/grammar.h engine/json.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1834,6 +1883,10 @@ $(ENGINE_OBJ_DIR)/prefix_disk_store.o: engine/prefix_disk_store.cpp engine/prefi
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/prefix_cache.o: engine/prefix_cache.cpp engine/prefix_cache.h engine/prefix_disk_store.h engine/backend.h engine/scheduler.h engine/scope_types.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/kv_swap_store.o: engine/kv_swap_store.cpp engine/kv_swap_store.h engine/prefix_disk_store.h engine/backend.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 $(ENGINE_OBJ_DIR)/kv_block_pool.o: engine/kv_block_pool.cpp engine/kv_block_pool.h engine/backend.h engine/ggml_dequant.h engine/quant_format.h
@@ -2126,6 +2179,10 @@ $(ENGINE_OBJ_DIR)/scope_server.o: engine/scope_server.cpp engine/scope_server.h 
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/server_anthropic.o: engine/server_anthropic.cpp engine/server_anthropic.h engine/json.h engine/tool_call.h engine/tokenizer.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/responses_store.o: engine/responses_store.cpp engine/responses_store.h engine/json.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -2645,6 +2702,17 @@ build/test_engine_multislot_spec: tests/test_engine_multislot_spec.cpp tests/min
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
+.PHONY: test-engine-ws6a
+test-engine-ws6a: build/test_engine_ws6a
+	./build/test_engine_ws6a --cpu-only
+
+build/test_engine_ws6a: tests/test_engine_ws6a.cpp tests/mini_gguf.h engine/scheduler.h engine/prefix_cache.h engine/prefix_disk_store.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_ws6a.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
 build/test_engine_calibration: tests/test_engine_calibration.cpp engine/calibration.h engine/cli_options.h engine/model_fit.h engine/scheduler.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_calibration.cpp $(ENGINE_CORE_OBJS) \
@@ -2816,6 +2884,21 @@ build/test_scope_server: tests/test_scope_server.cpp tests/inkling2_synth.h $(EN
 build/test_engine_grammar: tests/test_engine_grammar.cpp tests/test_engine_grammar_golden.inc $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/grammar.o $(ENGINE_OBJ_DIR)/tool_call.o $(ENGINE_OBJ_DIR)/tool_call_grammar.o
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_grammar.cpp $(filter %.o,$^) -o $@
+	@echo "Built $@"
+
+build/test_grammar_gbnf: tests/test_grammar_gbnf.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/grammar.o $(ENGINE_OBJ_DIR)/grammar_gbnf.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_grammar_gbnf.cpp $(filter %.o,$^) -o $@
+	@echo "Built $@"
+
+build/test_responses_store: tests/test_responses_store.cpp $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/responses_store.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_responses_store.cpp $(filter %.o,$^) -lpthread -o $@
+	@echo "Built $@"
+
+build/test_prediction_cursor: tests/test_prediction_cursor.cpp $(ENGINE_OBJ_DIR)/prediction_cursor.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_prediction_cursor.cpp $(filter %.o,$^) -o $@
 	@echo "Built $@"
 
 build/test_engine_jinja: tests/test_engine_jinja.cpp $(ENGINE_STORE_OBJS)
