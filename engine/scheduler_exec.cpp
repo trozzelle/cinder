@@ -1098,6 +1098,7 @@ struct DualGpuEngine::ExecState {
 	mutable std::mutex                                     slot_meta_mu_;
 	std::vector<BatchSlotStatus>                           slot_statuses_;
 	std::vector<std::shared_ptr<const PrefixCacheEntry>>   retained_snapshots_;
+	std::vector<bool>                                      slot_installing_;
 
 	/* Lock-free telemetry gauges */
 	std::atomic<uint32_t> active_slots_{0u};
@@ -1596,6 +1597,7 @@ DualGpuEngine::ExecState::ExecState(DualGpuEngine &engine, uint32_t max_slots)
 	slots_.reserve(max_slots_);
 	slot_statuses_.resize(max_slots_);
 	retained_snapshots_.resize(max_slots_);
+	slot_installing_.assign(max_slots_, false);
 	const uint32_t eff_ctx = eng_.effective_kv_seq_limit();
 	for (uint32_t s = 0u; s < max_slots_; s++) {
 		auto ctx = std::make_unique<SlotCtx>();
@@ -1942,7 +1944,8 @@ int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot, uint32_t k
 	                       ? MACRDNA_METAL_DIR_METAL_TO_R9700
 	                       : MACRDNA_METAL_DIR_R9700_TO_METAL;
 	job.prompt_ids = prompt_ids;
-	if (slot.item.vision || slot.item.lora_sig != 0u)
+	if (slot.item.vision || slot.item.lora_sig != 0u ||
+	    slot.item.prompt_cache_salt != 0u || !slot.item.req.prefix_key_ids.empty())
 		job.key_ids = prefix_keys(slot.item.req);
 	if (slot.item.vision)
 		job.vision = slot.item.vision;
@@ -3055,6 +3058,50 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	const bool pri_has_kv = (owner->kv_pool_stats().total_blocks > 0u);
 	const bool sec_has_kv  = ((sec_is_ls || sec_is_ext) &&
 				  eng_.secondary_->kv_pool_stats().total_blocks > 0u);
+	const size_t expected_h_row_bytes =
+		static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) *
+		(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
+
+	/* Soft affinity: inspect this slot's retained snapshot up front so both the
+	 * CoW upgrade threshold check and RAM lookup can consider it consistently. */
+	std::shared_ptr<const PrefixCacheEntry> retained_snap;
+	uint32_t retained_match_len = 0u;
+	if (slot.item.req.preferred_slot == static_cast<int32_t>(slot.id) &&
+	    slot.id < retained_snapshots_.size() && prompt_ids.size() > 1u) {
+		std::shared_ptr<const PrefixCacheEntry> slot_snap;
+		{
+			std::lock_guard<std::mutex> lk(slot_meta_mu_);
+			slot_snap = retained_snapshots_[slot.id];
+		}
+		if (slot_snap && !slot_snap->tokens.empty()) {
+			const StateSnapshot &slot_boundary =
+				mtp_on_target ? slot_snap->primary_snap : slot_snap->secondary_snap;
+			const bool meets_sec = !require_sec || !slot_snap->secondary_snap.empty();
+			const bool meets_mtp =
+				!is_mtp_spec ||
+				slot_boundary.mtp_boundary_h.size() == expected_h_row_bytes;
+			if (meets_sec && meets_mtp) {
+				const size_t max_u = prompt_ids.size() - 1u;
+				size_t match_n = 0u;
+				if (is_hybrid) {
+					if (slot_snap->tokens.size() <= max_u &&
+					    std::equal(slot_snap->tokens.begin(),
+					               slot_snap->tokens.end(),
+					               prompt_ids.begin()))
+						match_n = slot_snap->tokens.size();
+				} else {
+					const size_t lim = std::min(slot_snap->tokens.size(), max_u);
+					while (match_n < lim &&
+					       slot_snap->tokens[match_n] == prompt_ids[match_n])
+						match_n++;
+				}
+				if (match_n > 0u) {
+					retained_snap      = std::move(slot_snap);
+					retained_match_len = static_cast<uint32_t>(match_n);
+				}
+			}
+		}
+	}
 
 	/*
 	 * 1. Pure-attention models: attempt zero-copy 0 ms in-VRAM CoW prefix block
@@ -3090,18 +3137,20 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 			matched_kv = matched_sec;
 		}
 		if (matched_kv > 0u) {
-			const uint32_t cached_peek =
+			uint32_t cached_peek =
 				(eng_.prefix_cache_ && eng_.prefix_cache_->enabled())
 					? eng_.prefix_cache_->peek_best_match_len(prompt_ids, false, needs)
 					: 0u;
+			if (retained_match_len > cached_peek)
+				cached_peek = retained_match_len;
 			if (cached_peek < matched_kv + kKvBlockSize) {
 				slot.stats.prefix_cache_hit     = true;
 				slot.stats.cached_prompt_tokens = matched_kv;
 				return matched_kv;
 			}
-			/* A meaningfully longer (>= 1 KV block) RAM/SSD snapshot exists: keep these
-			 * pinned VRAM blocks so restore_state_snapshot_slot skips re-copying them,
-			 * and fall back to matched_kv if the cold snapshot disappears or fails. */
+			/* A meaningfully longer (>= 1 KV block) RAM/SSD/retained snapshot exists: keep
+			 * these pinned VRAM blocks so restore_state_snapshot_slot skips re-copying them,
+			 * and fall back to matched_kv if the snapshot disappears or fails. */
 			vram_matched_kv = matched_kv;
 			vram_pinned_pri = pri_has_kv ? matched_kv : 0u;
 			vram_pinned_sec = sec_has_kv ? matched_kv : 0u;
@@ -3116,33 +3165,9 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 		hit = eng_.prefix_cache_->find_best_match(
 			prompt_ids, is_hybrid, cached_len, needs);
 	}
-	/* Soft affinity: if the caller targeted this slot via id_slot, also consider its retained snapshot. */
-	if (slot.item.req.preferred_slot == static_cast<int32_t>(slot.id) &&
-	    slot.id < retained_snapshots_.size()) {
-		std::shared_ptr<const PrefixCacheEntry> slot_snap;
-		{
-			std::lock_guard<std::mutex> lk(slot_meta_mu_);
-			slot_snap = retained_snapshots_[slot.id];
-		}
-		if (slot_snap && !slot_snap->tokens.empty() && prompt_ids.size() > 1u) {
-			const size_t max_u = prompt_ids.size() - 1u;
-			size_t match_n = 0u;
-			if (is_hybrid) {
-				if (slot_snap->tokens.size() <= max_u &&
-				    std::equal(slot_snap->tokens.begin(), slot_snap->tokens.end(),
-				               prompt_ids.begin()))
-					match_n = slot_snap->tokens.size();
-			} else {
-				const size_t lim = std::min(slot_snap->tokens.size(), max_u);
-				while (match_n < lim && slot_snap->tokens[match_n] == prompt_ids[match_n])
-					match_n++;
-			}
-			const bool meets_sec = !require_sec || !slot_snap->secondary_snap.empty();
-			if (meets_sec && match_n > cached_len) {
-				hit        = std::move(slot_snap);
-				cached_len = static_cast<uint32_t>(match_n);
-			}
-		}
+	if (retained_snap && retained_match_len > cached_len) {
+		hit        = std::move(retained_snap);
+		cached_len = retained_match_len;
 	}
 	if (!hit || cached_len <= vram_matched_kv) {
 		if (vram_matched_kv > 0u) {
@@ -3155,9 +3180,6 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 		return 0u;
 	}
 
-	const size_t expected_h_row_bytes =
-		static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) *
-		(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
 	const StateSnapshot &boundary_snap = mtp_on_target ? hit->primary_snap : hit->secondary_snap;
 	if ((require_sec && hit->secondary_snap.empty()) ||
 	    (is_mtp_spec && boundary_snap.mtp_boundary_h.size() != expected_h_row_bytes)) {
@@ -3496,6 +3518,30 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 	if (active_now > 0u && total_blks > 0u && eff_avail < need_blks)
 		return false;
 
+	/* Atomically claim free_sid under slot_meta_mu_ so concurrent /slots operations
+	 * see it as busy while backend state is restored (rolled back on early return). */
+	{
+		std::lock_guard<std::mutex> lk(slot_meta_mu_);
+		if (free_sid >= max_slots_ || slot_installing_[free_sid] ||
+		    slot_statuses_[free_sid].is_processing)
+			return false;
+		slot_statuses_[free_sid].is_processing = true;
+	}
+	bool commit_slot = false;
+	struct ClaimRollback {
+		std::mutex &mu;
+		std::vector<BatchSlotStatus> &statuses;
+		uint32_t sid;
+		bool &committed;
+		~ClaimRollback()
+		{
+			if (!committed) {
+				std::lock_guard<std::mutex> lk(mu);
+				statuses[sid].is_processing = false;
+			}
+		}
+	} claim_guard{slot_meta_mu_, slot_statuses_, free_sid, commit_slot};
+
 	if (eng_.opts_.mode == ExecMode::Speculative &&
 	    slots_[0]->state != SlotState::Empty && slots_[0]->speculative_eligible) {
 		transition_slot0_from_spec(*slots_[0]);
@@ -3608,23 +3654,27 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 	slot.decode_t0            = resumed->decode_t0;
 	slot.prefill_timing       = resumed->prefill_timing;
 	slot.decode_timing        = resumed->decode_timing;
-		slot.id_task       = resumed->id_task;
-		slot.copy_matcher  = std::move(resumed->copy_matcher);
-		slot.adaptive_ctrl = resumed->adaptive_ctrl;
-		slot.pred_cursor   = std::move(resumed->pred_cursor);
-		slot.speculative_eligible = false;
+	slot.id_task              = resumed->id_task;
+	slot.copy_matcher         = std::move(resumed->copy_matcher);
+	slot.adaptive_ctrl        = resumed->adaptive_ctrl;
+	slot.pred_cursor          = std::move(resumed->pred_cursor);
+	slot.speculative_eligible = false;
+	commit_slot = true;
 	return true;
 }
 
 void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 {
 	for (;;) {
-		/* Find a free slot */
+		/* Find a free slot that is not concurrently installing a restored snapshot */
 		uint32_t free_sid = UINT32_MAX;
-		for (uint32_t s = 0u; s < max_slots_; s++) {
-			if (slots_[s]->state == SlotState::Empty) {
-				free_sid = s;
-				break;
+		{
+			std::lock_guard<std::mutex> lk(slot_meta_mu_);
+			for (uint32_t s = 0u; s < max_slots_; s++) {
+				if (slots_[s]->state == SlotState::Empty && !slot_installing_[s]) {
+					free_sid = s;
+					break;
+				}
 			}
 		}
 		if (free_sid == UINT32_MAX)
@@ -3784,11 +3834,38 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 			transition_slot0_from_spec(*slots_[0]);
 		}
 
-		/* Honor optional soft slot affinity (`id_slot`) when the preferred slot is idle. */
-		if (item.req.preferred_slot >= 0 &&
-		    static_cast<uint32_t>(item.req.preferred_slot) < max_slots_ &&
-		    slots_[static_cast<uint32_t>(item.req.preferred_slot)]->state == SlotState::Empty) {
-			free_sid = static_cast<uint32_t>(item.req.preferred_slot);
+		/* Atomically claim an idle, non-installing slot (honoring soft id_slot affinity)
+		 * and mark is_processing = true under slot_meta_mu_ before touching slot state. */
+		uint32_t chosen = UINT32_MAX;
+		{
+			std::lock_guard<std::mutex> lk(slot_meta_mu_);
+			if (item.req.preferred_slot >= 0 &&
+			    static_cast<uint32_t>(item.req.preferred_slot) < max_slots_) {
+				const uint32_t pref = static_cast<uint32_t>(item.req.preferred_slot);
+				if (slots_[pref]->state == SlotState::Empty && !slot_installing_[pref])
+					chosen = pref;
+			}
+			if (chosen == UINT32_MAX &&
+			    slots_[free_sid]->state == SlotState::Empty && !slot_installing_[free_sid]) {
+				chosen = free_sid;
+			}
+			if (chosen == UINT32_MAX) {
+				for (uint32_t s = 0u; s < max_slots_; s++) {
+					if (slots_[s]->state == SlotState::Empty && !slot_installing_[s]) {
+						chosen = s;
+						break;
+					}
+				}
+			}
+			if (chosen != UINT32_MAX) {
+				free_sid = chosen;
+				slot_statuses_[free_sid].is_processing = true;
+			}
+		}
+		if (chosen == UINT32_MAX) {
+			std::lock_guard<std::mutex> qlk(queue_mu_);
+			pending_.push_front(std::move(item));
+			break;
 		}
 
 		const bool solo_spec = (eng_.opts_.mode == ExecMode::Speculative &&
@@ -3803,9 +3880,23 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		slot.id_task = next_task_id_++;
 		slot.item = std::move(item);
 		if (!slot.item.req.prediction_ids.empty()) {
-			slot.pred_cursor.init(slot.item.req.prediction_ids,
-			                      slot.item.req.prediction_think_close_id >= 0,
-			                      slot.item.req.prediction_think_close_id);
+			const int32_t vocab_sz = static_cast<int32_t>(eng_.cfg_.vocab_size);
+			std::vector<int32_t> valid_pred;
+			valid_pred.reserve(slot.item.req.prediction_ids.size());
+			for (int32_t tid : slot.item.req.prediction_ids) {
+				if (tid >= 0 && tid < vocab_sz)
+					valid_pred.push_back(tid);
+			}
+			const int32_t think_close =
+				(slot.item.req.prediction_think_close_id >= 0 &&
+				 slot.item.req.prediction_think_close_id < vocab_sz)
+					? slot.item.req.prediction_think_close_id
+					: -1;
+			if (!valid_pred.empty()) {
+				slot.pred_cursor.init(std::move(valid_pred),
+				                      think_close >= 0,
+				                      think_close);
+			}
 		}
 		slot.eff_opts = eff_preview;
 		slot.rng.seed(slot.eff_opts.seed);
@@ -5942,21 +6033,29 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 		}
 
 		bool done = false;
+		bool stopped_in_drafts = false;
+		uint32_t emitted_accepted = 0u;
 		uint32_t last_logit_idx = n_accepted;
 		for (uint32_t i = 0u; i < n_accepted; i++) {
 			const int32_t tok = pl.verify_tokens[i + 1u];
 			last_logit_idx = i;
 			emit_token(slot, tok);
+			emitted_accepted++;
+			if (!pl.from_prediction && slot.pred_cursor.initialized())
+				slot.pred_cursor.on_standard_token(tok, slot.stats.generated_ids);
 			if (should_stop_slot(slot, tok, /*check_context=*/false)) {
 				if (is_req_cancelled(slot.item.req))
 					slot.stats.cancelled = true;
 				done = true;
+				stopped_in_drafts = true;
 				break;
 			}
 		}
 		if (!done && slot.stats.generated_tokens < slot.item.req.max_tokens) {
 			last_logit_idx = n_accepted;
 			emit_token(slot, bonus_tok);
+			if (!pl.from_prediction && slot.pred_cursor.initialized())
+				slot.pred_cursor.on_standard_token(bonus_tok, slot.stats.generated_ids);
 			if (should_stop_slot(slot, bonus_tok, /*check_context=*/false)) {
 				if (is_req_cancelled(slot.item.req))
 					slot.stats.cancelled = true;
@@ -5965,11 +6064,13 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 		}
 
 		if (pl.from_prediction) {
-			slot.pred_cursor.on_verify_result(pl.K, n_accepted,
+			const uint32_t eff_drafted = stopped_in_drafts ? emitted_accepted : pl.K;
+			slot.pred_cursor.on_verify_result(eff_drafted, emitted_accepted,
 			                                  done ? -1 : bonus_tok,
 			                                  slot.stats.generated_ids);
-		} else if (slot.pred_cursor.initialized() && !done) {
-			slot.pred_cursor.on_standard_token(bonus_tok, slot.stats.generated_ids);
+			const PredictionStats pstats = slot.pred_cursor.stats();
+			slot.stats.accepted_prediction_tokens = pstats.accepted_tokens;
+			slot.stats.rejected_prediction_tokens = pstats.rejected_tokens;
 		}
 
 		const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
@@ -7600,7 +7701,7 @@ int DualGpuEngine::ExecState::get_slot_snapshot(uint32_t slot_id,
 	std::lock_guard<std::mutex> lk(slot_meta_mu_);
 	if (slot_id >= max_slots_)
 		return -EINVAL;
-	if (slot_statuses_[slot_id].is_processing)
+	if (slot_statuses_[slot_id].is_processing || slot_installing_[slot_id])
 		return -EBUSY;
 	if (!retained_snapshots_[slot_id])
 		return -ENOENT;
@@ -7621,28 +7722,43 @@ int DualGpuEngine::ExecState::install_slot_snapshot(uint32_t slot_id,
 		std::lock_guard<std::mutex> lk(slot_meta_mu_);
 		if (slot_id >= max_slots_)
 			return -EINVAL;
-		if (slot_statuses_[slot_id].is_processing)
+		if (slot_statuses_[slot_id].is_processing || slot_installing_[slot_id])
 			return -EBUSY;
+		slot_installing_[slot_id] = true;
 	}
+	struct InstallGuard {
+		std::mutex &mu;
+		std::vector<bool> &installing;
+		uint32_t sid;
+		bool active = true;
+		~InstallGuard()
+		{
+			if (active) {
+				std::lock_guard<std::mutex> lk(mu);
+				installing[sid] = false;
+			}
+		}
+	} guard{slot_meta_mu_, slot_installing_, slot_id};
+
+	auto owned = std::make_shared<PrefixCacheEntry>();
+	owned->tokens         = std::move(tokens);
+	owned->primary_snap   = std::move(primary);
+	owned->secondary_snap = std::move(secondary);
 	std::shared_ptr<const PrefixCacheEntry> entry;
 	if (eng_.prefix_cache_ && eng_.prefix_cache_->enabled()) {
-		(void)eng_.prefix_cache_->insert(tokens, primary, secondary, &entry);
+		(void)eng_.prefix_cache_->insert(owned, &entry);
 	}
-	if (!entry) {
-		auto owned = std::make_shared<PrefixCacheEntry>();
-		owned->tokens         = std::move(tokens);
-		owned->primary_snap   = std::move(primary);
-		owned->secondary_snap = std::move(secondary);
+	if (!entry)
 		entry = std::move(owned);
-	}
+
 	const uint32_t ntok = static_cast<uint32_t>(entry->tokens.size());
 	{
 		std::lock_guard<std::mutex> lk(slot_meta_mu_);
-		if (slot_statuses_[slot_id].is_processing)
-			return -EBUSY;
-		retained_snapshots_[slot_id]          = std::move(entry);
-		slot_statuses_[slot_id].has_snapshot  = true;
+		retained_snapshots_[slot_id]            = std::move(entry);
+		slot_statuses_[slot_id].has_snapshot    = true;
 		slot_statuses_[slot_id].snapshot_tokens = ntok;
+		slot_installing_[slot_id]               = false;
+		guard.active                            = false;
 	}
 	out_tokens = ntok;
 	return 0;
@@ -7654,7 +7770,7 @@ int DualGpuEngine::ExecState::erase_slot_snapshot(uint32_t slot_id, uint32_t &ou
 	std::lock_guard<std::mutex> lk(slot_meta_mu_);
 	if (slot_id >= max_slots_)
 		return -EINVAL;
-	if (slot_statuses_[slot_id].is_processing)
+	if (slot_statuses_[slot_id].is_processing || slot_installing_[slot_id])
 		return -EBUSY;
 	if (retained_snapshots_[slot_id]) {
 		out_erased_tokens = static_cast<uint32_t>(retained_snapshots_[slot_id]->tokens.size());

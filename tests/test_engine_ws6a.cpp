@@ -289,6 +289,30 @@ void test_prediction_verify_and_fallback(const std::string &model_path, cinder::
 	CHECK(sp_fb.accepted_prediction_tokens == 0u,
 	      "ineligible prediction falls back to standard decode");
 
+	/* 5. Out-of-vocab prediction_ids and think_close_id are filtered safely */
+	cinder::GenerateRequest pred_oov = base_a;
+	pred_oov.prediction_ids = {-5, 99999, 48};
+	pred_oov.prediction_ids.insert(pred_oov.prediction_ids.end(),
+	                               sb_a.generated_ids.begin(),
+	                               sb_a.generated_ids.end());
+	pred_oov.prediction_think_close_id = 99999;
+	auto sp_oov = run_one(eng, pred_oov, rc);
+	CHECK(rc == 0, "OOV prediction rc");
+	CHECK(sp_oov.generated_ids == sb_a.generated_ids,
+	      "OOV prediction must match baseline tokens bit-for-bit");
+	CHECK(sp_oov.accepted_prediction_tokens > 0u,
+	      "valid tokens after OOV filter still accelerate");
+
+	/* 6. Mid-draft max_tokens stop must not inflate accepted/rejected prediction counts */
+	cinder::GenerateRequest pred_short = base_a;
+	pred_short.max_tokens     = 3u;
+	pred_short.prediction_ids = sb_a.generated_ids;
+	auto sp_short = run_one(eng, pred_short, rc);
+	CHECK(rc == 0 && sp_short.generated_ids.size() == 3u, "mid-draft max_tokens stop rc");
+	CHECK(sp_short.accepted_prediction_tokens <= 2u &&
+	              sp_short.rejected_prediction_tokens == 0u,
+	      "mid-draft stop does not count unemitted drafts");
+
 	eng.shutdown();
 }
 
@@ -387,6 +411,70 @@ void test_slots_snapshot_and_affinity(const std::string &model_path, cinder::Exe
 	auto s2_cold = run_one(eng, r2, rc);
 	CHECK(rc == 0 && s2.generated_ids == s2_cold.generated_ids,
 	      "restored snapshot output must match cold run bit-for-bit");
+
+	/* Retained snapshot upgrades over a shorter warm 16-token CoW prefix even with PrefixCache off */
+	{
+		std::vector<int32_t> long_prompt;
+		for (int i = 0; i < 36; i++)
+			long_prompt.push_back(5 + (i % 8));
+
+		cinder::GenerateRequest rl;
+		rl.prompt_ids     = long_prompt;
+		rl.max_tokens     = 4u;
+		rl.preferred_slot = 0;
+		auto sl = run_one(eng, rl, rc);
+		CHECK(rc == 0, "long prompt run rc");
+		std::shared_ptr<const cinder::PrefixCacheEntry> long_snap;
+		CHECK(eng.get_slot_snapshot(0u, long_snap) == 0 && long_snap != nullptr &&
+		              long_snap->tokens.size() >= 36u,
+		      "capture 36+ token snapshot");
+
+		const std::string cpx_long = std::string(dir) + "/slot_long.cpx";
+		uint64_t lw = 0u;
+		CHECK(cinder::write_cpx_file(cpx_long, eng.prefix_namespace_hash(),
+		                             eng.prefix_portable_pure_kv(), long_snap->tokens,
+		                             long_snap->primary_snap, long_snap->secondary_snap,
+		                             &lw, &io_err) == 0,
+		      "write long cpx");
+
+		cinder::EngineOptions opts_nocache = opts;
+		opts_nocache.prefix_cache_slots = 0u;
+		opts_nocache.prefix_cache_mb    = 0u;
+		cinder::DualGpuEngine eng_nc;
+		CHECK(eng_nc.init(opts_nocache, &err) == 0, "init no-cache engine");
+
+		/* Warm 16-token CoW block via a 17-token prefix run on slot 0 */
+		cinder::GenerateRequest rw;
+		rw.prompt_ids.assign(long_prompt.begin(), long_prompt.begin() + 17);
+		rw.max_tokens     = 2u;
+		rw.preferred_slot = 0;
+		(void)run_one(eng_nc, rw, rc);
+		CHECK(rc == 0, "warm 16-tok CoW run rc");
+
+		/* Install 36+ token snapshot into slot 1 with PrefixCache disabled */
+		std::vector<int32_t> lt;
+		cinder::StateSnapshot lpri, lsec;
+		uint64_t lr = 0u;
+		CHECK(cinder::read_cpx_file(cpx_long, eng_nc.prefix_namespace_hash(), lt, lpri,
+		                            lsec, &lr, &io_err) == 0,
+		      "read long cpx");
+		uint32_t lrest = 0u;
+		CHECK(eng_nc.install_slot_snapshot(1u, std::move(lt), std::move(lpri),
+		                                   std::move(lsec), lrest) == 0 &&
+		              lrest >= 36u,
+		      "install long snapshot into slot 1");
+
+		/* Querying a 37-token extension targeting slot 1 must upgrade beyond the 16-tok CoW hit */
+		cinder::GenerateRequest rq = rl;
+		rq.prompt_ids.push_back(5);
+		rq.preferred_slot = 1;
+		auto sq = run_one(eng_nc, rq, rc);
+		CHECK(rc == 0 && sq.prefix_cache_hit && sq.cached_prompt_tokens >= 36u,
+		      "retained snapshot upgrades over partial 16-tok CoW hit when PrefixCache disabled");
+
+		eng_nc.shutdown();
+		::unlink(cpx_long.c_str());
+	}
 
 	::unlink(cpx_path.c_str());
 	::rmdir(dir);

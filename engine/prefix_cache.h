@@ -114,6 +114,15 @@ public:
 	            std::shared_ptr<const PrefixCacheEntry> *out_entry = nullptr);
 
 	/*
+	 * Zero-copy overload taking a caller-owned entry. On success the cache
+	 * takes shared ownership (and sets *out_entry if non-null). On failure
+	 * (disabled or exceeds max_bytes), `entry` is left unmodified so the
+	 * caller can retain it directly without duplicating buffers.
+	 */
+	bool insert(std::shared_ptr<PrefixCacheEntry> entry,
+	            std::shared_ptr<const PrefixCacheEntry> *out_entry = nullptr);
+
+	/*
 	 * Persist dirty non-superseded RAM entries to SSD (most-recently-used /
 	 * longest first) within `deadline_ms` (0 = unlimited). Also refreshes
 	 * mtime on clean RAM entries' backing files. Returns entries written.
