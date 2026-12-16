@@ -477,6 +477,24 @@ public:
 			return -EINVAL;
 		}
 
+		/* Every 1D kernel count is a uint32_t dispatched in 256-thread groups. */
+		constexpr uint64_t kMax1d = static_cast<uint64_t>(UINT32_MAX) - 255u;
+		const uint64_t d64 = cfg_.d_model;
+		const uint64_t counts[] = {
+			static_cast<uint64_t>(n_mels) * n_frames,
+			static_cast<uint64_t>(C) * T_enc * w3,
+			static_cast<uint64_t>(T_enc) * d64,
+			static_cast<uint64_t>(T_enc) * 2u * d64,
+			static_cast<uint64_t>(T_enc) * cfg_.d_ff(),
+		};
+		for (uint64_t c : counts) {
+			if (c > kMax1d) {
+				set_err(err, "Parakeet encoder tensor exceeds 32-bit kernel "
+				             "element limit");
+				return -EINVAL;
+			}
+		}
+
 		const size_t conv_a_elems = std::max(static_cast<size_t>(C) * h1 * w1,
 		                                     static_cast<size_t>(C) * h2 * w2);
 		const size_t conv_b_elems = std::max(static_cast<size_t>(n_frames) * n_mels,
@@ -758,7 +776,7 @@ private:
 				stderr,
 				"MetalParakeetBackend: compiling embedded kernels failed: %s\n",
 				nserr != nil ? [[nserr localizedDescription] UTF8String]
-				             : "unknown error");
+					     : "unknown error");
 			return -EINVAL;
 		}
 		return 0;
@@ -818,6 +836,8 @@ private:
 
 	id<MTLBuffer> new_shared(size_t bytes)
 	{
+		if (std::max<size_t>(bytes, 16u) > static_cast<size_t>([device_ maxBufferLength]))
+			return nil;
 		return [device_
 			newBufferWithLength:static_cast<NSUInteger>(std::max<size_t>(bytes, 16u))
 				    options:MTLResourceStorageModeShared];
@@ -825,8 +845,11 @@ private:
 
 	int upload_f32(const std::vector<float> &v, id<MTLBuffer> &out)
 	{
+		out = nil;
 		if (v.empty())
 			return 0;
+		if (v.size() > static_cast<size_t>([device_ maxBufferLength]) / sizeof(float))
+			return -ENOMEM;
 		out = [device_ newBufferWithBytes:v.data()
 					   length:static_cast<NSUInteger>(v.size() * sizeof(float))
 					  options:MTLResourceStorageModeShared];
@@ -835,14 +858,18 @@ private:
 
 	int upload_f16(const std::vector<float> &v, id<MTLBuffer> &out)
 	{
+		out = nil;
 		if (v.empty())
 			return 0;
+		if (v.size() > static_cast<size_t>([device_ maxBufferLength]) / sizeof(_Float16))
+			return -ENOMEM;
 		id<MTLBuffer> b = new_shared(v.size() * sizeof(_Float16));
 		if (b == nil)
 			return -ENOMEM;
 		_Float16 *dst = static_cast<_Float16 *>([b contents]);
 		for (size_t i = 0u; i < v.size(); ++i)
-			dst[i] = static_cast<_Float16>(v[i]);
+			dst[i] = static_cast<_Float16>(
+				std::min(std::max(v[i], -65504.0f), 65504.0f));
 		out = b;
 		return 0;
 	}
@@ -1207,7 +1234,9 @@ private:
 		[enc setBuffer:in offset:0 atIndex:0];
 		[enc setBuffer:out offset:0 atIndex:1];
 		[enc setBytes:&p length:sizeof(p) atIndex:2];
-		[enc dispatchThreadgroups:MTLSizeMake((total + 255u) / 256u, 1u, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(total) + 255u) /
+		                                              256u,
+		                                      1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -1239,7 +1268,9 @@ private:
 		[enc setBuffer:in offset:0 atIndex:0];
 		[enc setBuffer:out offset:0 atIndex:1];
 		[enc setBytes:&p length:sizeof(p) atIndex:2];
-		[enc dispatchThreadgroups:MTLSizeMake((total + 255u) / 256u, 1u, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(total) + 255u) /
+		                                              256u,
+		                                      1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -1250,7 +1281,9 @@ private:
 		[enc setComputePipelineState:psos_.scale];
 		[enc setBuffer:buf offset:0 atIndex:0];
 		[enc setBytes:&p length:sizeof(p) atIndex:1];
-		[enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1u, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(count) + 255u) /
+		                                              256u,
+		                                      1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -1276,7 +1309,9 @@ private:
 		[enc setComputePipelineState:psos_.silu];
 		[enc setBuffer:buf offset:0 atIndex:0];
 		[enc setBytes:&p length:sizeof(p) atIndex:1];
-		[enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1u, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(count) + 255u) /
+		                                              256u,
+		                                      1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -1289,7 +1324,9 @@ private:
 		[enc setBuffer:in offset:0 atIndex:0];
 		[enc setBuffer:out offset:0 atIndex:1];
 		[enc setBytes:&p length:sizeof(p) atIndex:2];
-		[enc dispatchThreadgroups:MTLSizeMake((total + 255u) / 256u, 1u, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(total) + 255u) /
+		                                              256u,
+		                                      1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -1303,7 +1340,9 @@ private:
 		[enc setBuffer:dw.b offset:0 atIndex:2];
 		[enc setBuffer:out offset:0 atIndex:3];
 		[enc setBytes:&p length:sizeof(p) atIndex:4];
-		[enc dispatchThreadgroups:MTLSizeMake((dw.channels + 255u) / 256u, T, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(dw.channels) +
+		                                       255u) / 256u,
+		                                      T, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -1315,7 +1354,9 @@ private:
 		[enc setBuffer:x offset:0 atIndex:0];
 		[enc setBuffer:y offset:0 atIndex:1];
 		[enc setBytes:&p length:sizeof(p) atIndex:2];
-		[enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1u, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(count) + 255u) /
+		                                              256u,
+		                                      1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -1414,7 +1455,9 @@ private:
 		[enc setBuffer:h offset:0 atIndex:2];
 		[enc setBuffer:out_in offset:0 atIndex:3];
 		[enc setBytes:&p length:sizeof(p) atIndex:4];
-		[enc dispatchThreadgroups:MTLSizeMake((hidden_size + 255u) / 256u, 1u, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(hidden_size) +
+		                                       255u) / 256u,
+		                                      1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
@@ -1428,7 +1471,8 @@ private:
 		[enc setBuffer:pred_proj offset:0 atIndex:1];
 		[enc setBuffer:out offset:0 atIndex:2];
 		[enc setBytes:&p length:sizeof(p) atIndex:3];
-		[enc dispatchThreadgroups:MTLSizeMake((dim + 255u) / 256u, 1u, 1u)
+		[enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(dim) + 255u) / 256u,
+		                                      1u, 1u)
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 

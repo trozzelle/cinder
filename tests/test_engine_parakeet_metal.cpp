@@ -367,13 +367,13 @@ std::vector<SafetensorsEntry> build_synthetic_parakeet_weights(const ParakeetCon
 						for (uint32_t w = 0u; w < kw; ++w) {
 							const size_t s_i =
 								((static_cast<size_t>(o) * in_ch +
-								  ic) * kh +
-								 h) * kw +
+							          ic) * kh +
+							         h) * kw +
 								w;
 							const size_t d_i =
 								((static_cast<size_t>(o) * kh + h) *
-								         kw +
-								 w) * in_ch +
+							                 kw +
+							         w) * in_ch +
 								ic;
 							w_ohwi[d_i] = w_oihw[s_i];
 						}
@@ -715,6 +715,58 @@ void run_parity_suite(const std::string &label, bool pytorch_layout, bool mlx_q4
 		CHECKF(argmax(mtl_j2) == argmax(cpu_j2), "%s: joint2 argmax mismatch (%d vs %d)",
 		       label.c_str(), argmax(mtl_j2), argmax(cpu_j2));
 	}
+
+	/* Repeated init() on the same instance releases and rebuilds all state */
+	CHECKF(mtl->init(*store, mc.parakeet, &err) == 0, "%s: metal re-init: %s", label.c_str(),
+	       err.c_str());
+	uint32_t reinit_frames = 0u;
+	CHECKF(mtl->encode_mel(mel.data(), feat_in, n_mel_frames, reinit_frames, &err) == 0,
+	       "%s: metal encode after re-init: %s", label.c_str(), err.c_str());
+	CHECK(reinit_frames == cpu_enc_frames);
+	std::vector<float> reinit_enc;
+	CHECK(mtl->debug_copy_encoder_hidden(reinit_enc, &err) == 0);
+	CHECKF(max_abs_diff(reinit_enc, cpu_enc) < 5e-3, "%s: re-init encoder hidden diverged",
+	       label.c_str());
+}
+
+/* Pre-init() error guards and unsupported head_dim rejection. */
+void run_lifecycle_checks()
+{
+	if (g_skip_metal)
+		return;
+	auto mtl = create_metal_parakeet_backend();
+	if (!mtl) {
+		std::printf("lifecycle: skipping Metal checks (no Metal device available)\n");
+		return;
+	}
+
+	std::string err;
+	std::vector<float> out;
+	uint32_t frames = 0u;
+	const std::vector<float> mel(16u * 8u, 0.1f);
+	const std::vector<float> pred(4u, 0.0f);
+	CHECK(mtl->encode_mel(mel.data(), 16u, 8u, frames, &err) == -EINVAL);
+	CHECK(mtl->debug_copy_encoder_hidden(out, &err) == -EINVAL);
+	CHECK(mtl->predict_step(0, out, &err) == -EINVAL);
+	CHECK(mtl->joint_step(0u, pred.data(), 4u, out, &err) == -EINVAL);
+
+	/* head_dim = 520 > 512 must be rejected by init() */
+	TempDir dir("parakeet_metal_headdim");
+	const std::string cfg_str = make_parakeet_config_json(16u, 4u, 520u, 1u, 1u, 3u, 6u, 4u, 1u,
+	                                                      4u, 128u, false, false, false);
+	write_text_file(dir.path / "config.json", cfg_str);
+	JsonValue root;
+	CHECKF(json_parse(cfg_str, root, &err) == 0, "lifecycle: json_parse: %s", err.c_str());
+	ModelConfig mc{};
+	CHECKF(hf_parse_model_config_json(root, mc, &err) == 0, "lifecycle: hf_parse: %s",
+	       err.c_str());
+	write_safetensors_file(dir.path / "model.safetensors",
+	                       build_synthetic_parakeet_weights(mc.parakeet, false, false, false));
+	std::unique_ptr<ModelStore> store;
+	CHECKF(open_model_store(dir.path.string(), store, &err) == 0,
+	       "lifecycle: open_model_store: %s", err.c_str());
+	CHECK(mtl->init(*store, mc.parakeet, &err) != 0);
+	CHECK(mtl->encode_mel(mel.data(), 16u, 8u, frames, &err) == -EINVAL);
 }
 
 void run_e2e_engine_parity()
@@ -817,6 +869,18 @@ int main()
 	                 /*d_model=*/32u, /*n_heads=*/4u, /*n_layers=*/2u, /*conv_k=*/5u,
 	                 /*vocab_size=*/8u, /*pred_hidden=*/32u, /*pred_layers=*/2u,
 	                 /*joint_hidden=*/32u, /*pos_emb_max_len=*/256u, /*n_mel_frames=*/1040u);
+
+	/* 3b. d_model > 256 (LayerNorm stride loop), head_dim > 128 (multi-accumulator
+	 * RelPos attention) and K % 4 != 0 (scalar GEMV fallback: d_model=290 single head, pred_hidden=18) */
+	run_parity_suite("wide_unaligned", /*pytorch_layout=*/false, /*mlx_q4=*/false,
+	                 /*use_bias=*/true, /*xscaling=*/false, /*feat_in=*/16u, /*C=*/4u,
+	                 /*d_model=*/290u, /*n_heads=*/1u, /*n_layers=*/1u, /*conv_k=*/5u,
+	                 /*vocab_size=*/6u, /*pred_hidden=*/18u, /*pred_layers=*/2u,
+	                 /*joint_hidden=*/10u, /*pos_emb_max_len=*/128u, /*n_mel_frames=*/24u,
+	                 /*second_n_mel_frames=*/80u);
+
+	/* 3c. Pre-init guards and head_dim > 512 rejection */
+	run_lifecycle_checks();
 
 	/* 4. End-to-end ParakeetEngine text + timestamps parity */
 	run_e2e_engine_parity();
