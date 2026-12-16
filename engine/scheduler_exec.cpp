@@ -1051,7 +1051,39 @@ int vision_stage_chunk(ComputeBackend *be,
 		if (rc != 0)
 			return rc;
 	}
+	if (!pv.bidir_max_k.empty()) {
+		if (p > pv.bidir_max_k.size() || n > pv.bidir_max_k.size() - p)
+			return -EINVAL;
+		bool any_bidir = false;
+		for (uint32_t i = 0u; i < n; ++i) {
+			if (pv.bidir_max_k[p + i] > p + i) {
+				any_bidir = true;
+				break;
+			}
+		}
+		if (any_bidir) {
+			int rc = be->set_bidir_attention_spans(pv.bidir_max_k.data() + p, n);
+			if (rc != 0)
+				return rc;
+		}
+	}
 	return 0;
+}
+
+/*
+ * Snap a prefix-cache length out of the interior of any bidirectional visual span [s, e):
+ * returning s ensures a span is either 100% cached or 100% recomputed with full bidirectional
+ * self-attention. When block_align is true (VRAM CoW blocks), round s down to a KV block boundary.
+ */
+uint32_t snap_prefix_to_bidir_boundary(const PreparedVision *pv, uint32_t len, bool block_align)
+{
+	if (!pv || pv->bidir_spans.empty() || len == 0u)
+		return len;
+	for (const auto &sp : pv->bidir_spans) {
+		if (sp.first < len && len < sp.second)
+			return block_align ? (sp.first & ~(kKvBlockSize - 1u)) : sp.first;
+	}
+	return len;
 }
 
 } /* anonymous namespace */
@@ -3175,6 +3207,18 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 		} else {
 			matched_kv = matched_sec;
 		}
+		const PreparedVision *pv_pref = slot.item.vision.get();
+		const uint32_t snapped_kv =
+			snap_prefix_to_bidir_boundary(pv_pref, matched_kv, /*block_align=*/true);
+		if (snapped_kv < matched_kv) {
+			matched_kv = snapped_kv;
+			if (pri_has_kv && owner->bind_thread() == 0)
+				owner->truncate_slot_kv_blocks(slot.id,
+				                               matched_kv >> kKvBlockShift);
+			if (sec_has_kv && eng_.secondary_->bind_thread() == 0)
+				eng_.secondary_->truncate_slot_kv_blocks(
+					sec_sid, matched_kv >> kKvBlockShift);
+		}
 		if (matched_kv > 0u) {
 			uint32_t cached_peek =
 				(eng_.prefix_cache_ && eng_.prefix_cache_->enabled())
@@ -3182,6 +3226,8 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 					: 0u;
 			if (retained_match_len > cached_peek)
 				cached_peek = retained_match_len;
+			cached_peek = snap_prefix_to_bidir_boundary(pv_pref, cached_peek,
+			                                            /*block_align=*/false);
 			if (cached_peek < matched_kv + kKvBlockSize) {
 				slot.stats.prefix_cache_hit     = true;
 				slot.stats.cached_prompt_tokens = matched_kv;
@@ -3203,12 +3249,24 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	if (pc_enabled) {
 		hit = eng_.prefix_cache_->find_best_match(
 			prompt_ids, is_hybrid, cached_len, needs);
+		if (hit && cached_len > 0u) {
+			const uint32_t snapped_cached = snap_prefix_to_bidir_boundary(
+				slot.item.vision.get(), cached_len, /*block_align=*/false);
+			if (snapped_cached < cached_len)
+				cached_len = is_hybrid ? 0u : snapped_cached;
+		}
 	}
-	if (retained_snap && retained_match_len > cached_len) {
-		hit        = std::move(retained_snap);
-		cached_len = retained_match_len;
+	if (retained_snap && retained_match_len > 0u) {
+		uint32_t eff_retained = snap_prefix_to_bidir_boundary(
+			slot.item.vision.get(), retained_match_len, /*block_align=*/false);
+		if (eff_retained < retained_match_len && is_hybrid)
+			eff_retained = 0u;
+		if (eff_retained > cached_len) {
+			hit        = std::move(retained_snap);
+			cached_len = eff_retained;
+		}
 	}
-	if (!hit || cached_len <= vram_matched_kv) {
+	if (!hit || cached_len == 0u || cached_len <= vram_matched_kv) {
 		if (vram_matched_kv > 0u) {
 			slot.stats.prefix_cache_hit     = true;
 			slot.stats.cached_prompt_tokens = vram_matched_kv;
@@ -5012,10 +5070,15 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	apply_slot_mrope_delta(slot);
 	const PreparedVision *pv = slot.item.vision.get();
 
-	const uint32_t target_end = (!slot.checkpoint_saved && slot.ckpt_target > slot.prompt_pos)
-					    ? slot.ckpt_target
-					    : prompt_len;
 	const uint32_t p = slot.prompt_pos;
+	if (!slot.checkpoint_saved && slot.ckpt_target > p && pv && !pv->bidir_spans.empty()) {
+		slot.ckpt_target =
+			snap_prefix_to_bidir_boundary(pv, slot.ckpt_target, /*block_align=*/false);
+		if (slot.ckpt_target <= p)
+			slot.ckpt_target = 0u;
+	}
+	const uint32_t target_end =
+		(!slot.checkpoint_saved && slot.ckpt_target > p) ? slot.ckpt_target : prompt_len;
 	const uint32_t V = eng_.cfg_.vocab_size;
 	const bool is_mtp = (eng_.opts_.mode == ExecMode::Speculative &&
 			     eng_.opts_.draft_mode == DraftMode::Mtp);
@@ -5029,9 +5092,12 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	 * An auto-sized chunk (no explicit --prefill-chunk) only runs at full size while this slot is alone: with other
 	 * streams decoding, each step interleaves one chunk and one decode step, so the default chunk bounds their wait.
 	 */
-	const uint32_t chunk_cap = (!eng_.opts_.prefill_chunk_explicit && !solo_uncontended)
-					   ? std::max<uint32_t>(1u, std::min(eng_.opts_.prefill_chunk, kDefaultPrefillChunk))
-					   : std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
+	const uint32_t max_scratch_chunk = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
+	const uint32_t chunk_cap =
+		(!eng_.opts_.prefill_chunk_explicit && !solo_uncontended)
+			? std::max<uint32_t>(
+				  1u, std::min(eng_.opts_.prefill_chunk, kDefaultPrefillChunk))
+			: max_scratch_chunk;
 	const bool use_pd_local = is_disagg_mode();
 	const bool ls_two_segments = !eng_.cfg_.is_inkling2() ||
 				     (eng_.inkling2_segments_.size() == 2u &&
@@ -5047,9 +5113,24 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 					solo_uncontended && !pv);
 	const uint32_t local_chunk_cap =
 		use_pd_local ? std::min(chunk_cap, kDefaultPrefillChunk) : chunk_cap;
-	const uint32_t n = (use_ls_solo_pipe || use_spec_ext_solo)
-	                           ? (target_end - p)
-	                           : std::min(local_chunk_cap, target_end - p);
+	uint32_t n = (use_ls_solo_pipe || use_spec_ext_solo)
+	                     ? (target_end - p)
+	                     : std::min(local_chunk_cap, target_end - p);
+	/* Keep every Gemma 4 bidirectional vision span whole inside a single prefill chunk
+	 * whenever it fits within the backend's allocated prefill_chunk scratch capacity. */
+	if (pv && !pv->bidir_spans.empty() && !(use_ls_solo_pipe || use_spec_ext_solo)) {
+		const uint32_t chunk_end = p + n;
+		for (const auto &sp : pv->bidir_spans) {
+			if (sp.first < chunk_end && chunk_end < sp.second) {
+				if (sp.first > p) {
+					n = sp.first - p;
+				} else if (sp.second - p <= max_scratch_chunk) {
+					n = std::min(sp.second - p, target_end - p);
+				}
+				break;
+			}
+		}
+	}
 	const bool is_last_chunk = (p + n == prompt_len);
 
 	/* Atomically reserve paged KV blocks across primary (+ secondary in LayerSplit) or secondary (disagg) */
@@ -7795,6 +7876,32 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 			set_err(err, "MRoPE position build failed: " + merr);
 			return rc;
 		}
+	}
+
+	if (vision_cfg_.arch == VisionArch::Gemma4 && !pv->spans.empty()) {
+		pv->bidir_max_k.resize(n_prompt);
+		for (uint32_t q = 0u; q < n_prompt; ++q)
+			pv->bidir_max_k[q] = q;
+		pv->bidir_spans.reserve(pv->spans.size());
+		for (const VisionImageSpan &sp : pv->spans) {
+			if (sp.n_tokens == 0u)
+				continue;
+			uint32_t s = sp.token_offset;
+			uint32_t e = sp.token_offset + sp.n_tokens;
+			if (!sp.explicit_token_offsets.empty()) {
+				s = *std::min_element(sp.explicit_token_offsets.begin(),
+				                      sp.explicit_token_offsets.end());
+				e = *std::max_element(sp.explicit_token_offsets.begin(),
+				                      sp.explicit_token_offsets.end()) +
+				    1u;
+			}
+			if (s < e && e <= n_prompt) {
+				pv->bidir_spans.emplace_back(s, e);
+				for (uint32_t q = s; q < e; ++q)
+					pv->bidir_max_k[q] = std::max(pv->bidir_max_k[q], e - 1u);
+			}
+		}
+		std::sort(pv->bidir_spans.begin(), pv->bidir_spans.end());
 	}
 
 	item.vision = std::move(pv);

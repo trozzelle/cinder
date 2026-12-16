@@ -2578,8 +2578,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EINVAL;
 			}
 			vstore = mmproj_store.get();
-		} else if (cfg_.arch != ArchKind::Llama4 && cfg_.arch != ArchKind::Gemma4 &&
-		           store_->has_vision_weights()) {
+		} else if (store_->has_vision_weights()) {
 			vstore = store_.get();
 		}
 
@@ -2638,11 +2637,30 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			std::vector<uint8_t> fb;
 			append_str(fb, "cinder:vision-fp:v1");
 			fb.insert(fb.end(), vfp.begin(), vfp.end());
+			uint32_t rope_theta_bits = 0u;
+			std::memcpy(&rope_theta_bits, &vision_cfg_.rope_theta,
+			            sizeof(rope_theta_bits));
 			const uint32_t fields[] = {
-				static_cast<uint32_t>(vision_cfg_.arch), vision_cfg_.depth, vision_cfg_.hidden_size,
-				vision_cfg_.intermediate_size, vision_cfg_.out_hidden_size, vision_cfg_.num_heads,
-				vision_cfg_.patch_size, vision_cfg_.temporal_patch_size, vision_cfg_.spatial_merge_size,
-				vision_cfg_.num_position_embeddings, vision_cfg_.image_size, vision_cfg_.mm_tokens_per_image,
+				static_cast<uint32_t>(vision_cfg_.arch),
+				vision_cfg_.depth,
+				vision_cfg_.hidden_size,
+				vision_cfg_.intermediate_size,
+				vision_cfg_.out_hidden_size,
+				vision_cfg_.num_heads,
+				vision_cfg_.patch_size,
+				vision_cfg_.temporal_patch_size,
+				vision_cfg_.spatial_merge_size,
+				vision_cfg_.num_position_embeddings,
+				vision_cfg_.image_size,
+				vision_cfg_.mm_tokens_per_image,
+				vision_cfg_.pooling_kernel_size,
+				vision_cfg_.default_output_length,
+				vision_cfg_.max_tiles,
+				static_cast<uint32_t>(vision_cfg_.projector_kind),
+				static_cast<uint32_t>(vision_cfg_.act_kind),
+				static_cast<uint32_t>(vision_cfg_.standardize ? 1u : 0u),
+				static_cast<uint32_t>(vision_cfg_.use_clipped_linears ? 1u : 0u),
+				rope_theta_bits,
 				static_cast<uint32_t>(vision_cfg_.deepstack_visual_indexes.size()),
 			};
 			const auto *fbytes = reinterpret_cast<const uint8_t *>(fields);

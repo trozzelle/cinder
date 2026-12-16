@@ -574,6 +574,10 @@ struct PreparedVision {
 		audio_outputs; /* parallel to audio_spans */
 	std::vector<int32_t>                             mrope_pos_3d;  /* [n_prompt * 3] or empty */
 	int32_t                                          mrope_delta = 0;
+	/* Gemma 4 SWA blockwise bidirectional attention spans: [n_prompt] max_k_pos per prompt
+	 * token (empty when strictly causal) and sorted disjoint [start, end) span intervals. */
+	std::vector<uint32_t> bidir_max_k;
+	std::vector<std::pair<uint32_t, uint32_t>> bidir_spans;
 };
 
 struct BatchSubmitItem {
