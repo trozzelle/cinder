@@ -951,6 +951,15 @@ public:
 		return 0;
 	}
 
+	int set_bidir_attention_spans(const uint32_t *max_k_pos, uint32_t n_tokens) override
+	{
+		pending_bidir_max_k_.clear();
+		if (!max_k_pos || n_tokens == 0u)
+			return 0;
+		pending_bidir_max_k_.assign(max_k_pos, max_k_pos + n_tokens);
+		return 0;
+	}
+
 	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
 	{
 		if (slot_id < slot_mrope_delta_.size())
@@ -974,11 +983,14 @@ public:
 			~PendingGuard()
 			{
 				self->pending_mrope_pos_.clear();
+				self->pending_bidir_max_k_.clear();
 				self->pending_deepstack_.clear();
 			}
 		} pending_guard{this};
 		if (!pending_mrope_pos_.empty() &&
 		    pending_mrope_pos_.size() != static_cast<size_t>(n_tokens) * 3u)
+			return -EINVAL;
+		if (!pending_bidir_max_k_.empty() && pending_bidir_max_k_.size() != n_tokens)
 			return -EINVAL;
 		if (experts_only_ || slot_id >= slot_states_.size())
 			return -EINVAL;
@@ -1104,6 +1116,7 @@ public:
 					 bool allow_verify_runs)
 	{
 		pending_mrope_pos_.clear();
+		pending_bidir_max_k_.clear();
 		pending_deepstack_.clear();
 		if (n_items == 0u)
 			return 0;
@@ -2047,6 +2060,7 @@ public:
 		if (!pending_mrope_pos_.empty() &&
 		    pending_mrope_pos_.size() != static_cast<size_t>(n_tokens) * 3u) {
 			pending_mrope_pos_.clear();
+			pending_bidir_max_k_.clear();
 			pending_deepstack_.clear();
 			return -EINVAL;
 		}
@@ -2132,6 +2146,7 @@ public:
 			*out_remote_active = 0u;
 		/* Multimodal inputs are single-slot only; never leak them into a batched step. */
 		pending_mrope_pos_.clear();
+		pending_bidir_max_k_.clear();
 		pending_deepstack_.clear();
 		if (n_items == 0u)
 			return 0;
@@ -2325,6 +2340,7 @@ public:
 		}
 		if (layer + 1u >= layer_end_) {
 			pending_mrope_pos_.clear();
+			pending_bidir_max_k_.clear();
 			pending_deepstack_.clear();
 		}
 		scope_apply_steering(layer, split_pos_,
@@ -3567,6 +3583,7 @@ private:
 		mrope_axis_lut_.clear();
 		slot_mrope_delta_.clear();
 		pending_mrope_pos_.clear();
+		pending_bidir_max_k_.clear();
 		pending_deepstack_.clear();
 		rope_mscale_ = 1.0f;
 		output_hc_head_ = CpuHcBlock{};
@@ -6148,7 +6165,13 @@ private:
 		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
-			const uint32_t seq_len = pos + t + 1u;
+			const uint32_t max_k_pos =
+				(pk.sliding_window > 0u && !pending_bidir_max_k_.empty() &&
+			         t < pending_bidir_max_k_.size())
+					? std::min(std::max(pending_bidir_max_k_[t], pos + t),
+			                           pos + n_tokens - 1u)
+					: (pos + t);
+			const uint32_t seq_len = max_k_pos + 1u;
 			const bool use_sparse = (lw.has_qsa && cfg_.indexer_top_k > 0u &&
 						 lw.qsa_kpool > 0u &&
 						 cfg_.indexer_top_k >= lw.qsa_kpool &&
@@ -7449,6 +7472,7 @@ private:
 	std::vector<uint8_t>                          mrope_axis_lut_;
 	std::vector<int32_t>                          slot_mrope_delta_;
 	std::vector<int32_t>                          pending_mrope_pos_;
+	std::vector<uint32_t> pending_bidir_max_k_;
 	std::unordered_map<uint32_t, DeepStackEntry>  pending_deepstack_;
 	bool        has_head_     = false;
 

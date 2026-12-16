@@ -163,6 +163,92 @@ uint64_t round_to_factor(double v, uint32_t factor)
 	return static_cast<uint64_t>(q) * factor;
 }
 
+/*
+ * Exact port of HF Llama4ImageProcessor's find_supported_resolutions() + get_best_fit():
+ * chooses local tile grid (ratio_h, ratio_w) with 1 <= ratio_h * ratio_w <= max_tiles.
+ */
+void llama4_best_tile_grid(uint32_t src_h, uint32_t src_w, uint32_t tile_size, uint32_t max_tiles,
+                           uint32_t &out_rh, uint32_t &out_rw)
+{
+	out_rh = 1u;
+	out_rw = 1u;
+	if (max_tiles <= 1u || tile_size == 0u || src_h == 0u || src_w == 0u)
+		return;
+
+	struct Cand {
+		uint32_t rh;
+		uint32_t rw;
+		double scale;
+		uint64_t area;
+	};
+	std::vector<Cand> cands;
+	for (uint32_t n = 1u; n <= max_tiles; ++n) {
+		for (uint32_t rh = 1u; rh * rh <= n; ++rh) {
+			if (n % rh != 0u)
+				continue;
+			const uint32_t pairs[2][2] = {{rh, n / rh}, {n / rh, rh}};
+			const uint32_t count = (rh * rh == n) ? 1u : 2u;
+			for (uint32_t p = 0u; p < count; ++p) {
+				const uint32_t r = pairs[p][0];
+				const uint32_t c = pairs[p][1];
+				const double th = static_cast<double>(r) * tile_size;
+				const double tw = static_cast<double>(c) * tile_size;
+				const double sc = std::min(tw / static_cast<double>(src_w),
+				                           th / static_cast<double>(src_h));
+				const uint64_t area =
+					static_cast<uint64_t>(r) * c * tile_size * tile_size;
+				cands.push_back({r, c, sc, area});
+			}
+		}
+	}
+	bool has_up = false;
+	double best_sc = 0.0;
+	for (const Cand &c : cands) {
+		if (c.scale >= 1.0) {
+			if (!has_up || c.scale < best_sc) {
+				has_up = true;
+				best_sc = c.scale;
+			}
+		} else if (!has_up && c.scale > best_sc) {
+			best_sc = c.scale;
+		}
+	}
+	uint64_t best_area = std::numeric_limits<uint64_t>::max();
+	uint32_t best_rh = 1u;
+	uint32_t best_rw = 1u;
+	for (const Cand &c : cands) {
+		if (std::fabs(c.scale - best_sc) <= 1e-9 * std::max(1.0, std::fabs(best_sc))) {
+			if (c.area < best_area || (c.area == best_area && c.rh < best_rh)) {
+				best_area = c.area;
+				best_rh = c.rh;
+				best_rw = c.rw;
+			}
+		}
+	}
+	out_rh = best_rh;
+	out_rw = best_rw;
+}
+
+void llama4_max_res_no_distortion(uint32_t src_h, uint32_t src_w, uint32_t target_h,
+                                  uint32_t target_w, uint32_t &out_h, uint32_t &out_w)
+{
+	const double sw = static_cast<double>(target_w) / static_cast<double>(src_w);
+	const double sh = static_cast<double>(target_h) / static_cast<double>(src_h);
+	if (sw < sh) {
+		out_w = target_w;
+		out_h = std::max<uint32_t>(
+			1u, std::min<uint32_t>(static_cast<uint32_t>(
+						       std::floor(static_cast<double>(src_h) * sw)),
+		                               target_h));
+	} else {
+		out_h = target_h;
+		out_w = std::max<uint32_t>(
+			1u, std::min<uint32_t>(static_cast<uint32_t>(
+						       std::floor(static_cast<double>(src_w) * sh)),
+		                               target_w));
+	}
+}
+
 } /* namespace */
 
 int vision_compute_grid(const VisionConfig &cfg, uint32_t src_w, uint32_t src_h,
@@ -260,6 +346,88 @@ int vision_compute_grid(const VisionConfig &cfg, uint32_t src_w, uint32_t src_h,
 		out.n_prompt_tokens = out.n_visual_tokens;
 		break;
 	}
+	case VisionArch::Gemma4: {
+		const uint32_t K = std::max<uint32_t>(
+			cfg.pooling_kernel_size ? cfg.pooling_kernel_size : cfg.spatial_merge_size,
+			1u);
+		const uint64_t side_mult = static_cast<uint64_t>(K) * P;
+		if (side_mult == 0u || side_mult > 0xffffffffull)
+			return fail(err, "invalid Gemma 4 pooling_kernel_size * patch_size");
+		uint32_t max_soft = cfg.default_output_length ? cfg.default_output_length : 280u;
+		if (detail == VisionDetailLevel::Low)
+			max_soft = std::min<uint32_t>(max_soft, 70u);
+		else if (detail == VisionDetailLevel::High)
+			max_soft = std::max<uint32_t>(max_soft, 1120u);
+		const uint64_t max_patches = static_cast<uint64_t>(max_soft) * K * K;
+		const double total_px = static_cast<double>(src_h) * static_cast<double>(src_w);
+		const double target_px = static_cast<double>(max_patches) * P * P;
+		const double scale = std::sqrt(target_px / total_px);
+		uint64_t th = static_cast<uint64_t>(std::floor(scale * static_cast<double>(src_h) /
+		                                               static_cast<double>(side_mult))) *
+		              side_mult;
+		uint64_t tw = static_cast<uint64_t>(std::floor(scale * static_cast<double>(src_w) /
+		                                               static_cast<double>(side_mult))) *
+		              side_mult;
+		const uint64_t max_side = static_cast<uint64_t>(max_soft) * side_mult;
+		if (th == 0u && tw == 0u)
+			return fail(err, "Gemma 4 aspect-preserving resize collapsed to 0x0");
+		if (th == 0u) {
+			th = side_mult;
+			const uint64_t ratio_w = std::max<uint64_t>(
+				1u, static_cast<uint64_t>(std::floor(static_cast<double>(src_w) /
+			                                             static_cast<double>(src_h))));
+			tw = std::min<uint64_t>(ratio_w * side_mult, max_side);
+		} else if (tw == 0u) {
+			tw = side_mult;
+			const uint64_t ratio_h = std::max<uint64_t>(
+				1u, static_cast<uint64_t>(std::floor(static_cast<double>(src_h) /
+			                                             static_cast<double>(src_w))));
+			th = std::min<uint64_t>(ratio_h * side_mult, max_side);
+		}
+		if (th > 0xffffffffull || tw > 0xffffffffull || (th / P) * (tw / P) > max_patches)
+			return fail(err, "Gemma 4 resized dimensions exceed patch budget");
+		out.resized_h = static_cast<uint32_t>(th);
+		out.resized_w = static_cast<uint32_t>(tw);
+		out.grid_t = 1u;
+		out.grid_h = out.resized_h / P;
+		out.grid_w = out.resized_w / P;
+		out.merged_h = out.grid_h / K;
+		out.merged_w = out.grid_w / K;
+		out.n_visual_tokens = out.merged_h * out.merged_w;
+		out.n_prompt_tokens = out.n_visual_tokens;
+		break;
+	}
+	case VisionArch::Llama4: {
+		const uint32_t tile_size = cfg.image_size ? cfg.image_size : 336u;
+		if (tile_size < P || (tile_size % P) != 0u || ((tile_size / P) % m) != 0u)
+			return fail(err, "Llama 4 image_size must be divisible by patch_size * "
+			                 "spatial_merge_size");
+		uint32_t max_tiles = cfg.max_tiles ? cfg.max_tiles : 16u;
+		if (detail == VisionDetailLevel::Low)
+			max_tiles = std::min<uint32_t>(max_tiles, 4u);
+		uint32_t rh = 1u, rw = 1u;
+		llama4_best_tile_grid(src_h, src_w, tile_size, max_tiles, rh, rw);
+		const uint32_t n_local = rh * rw;
+		const uint32_t n_tiles = (n_local > 1u) ? (n_local + 1u) : 1u;
+		const uint32_t tile_grid = tile_size / P;
+		const uint32_t merged_side = tile_grid / m;
+		const uint32_t tokens_per_tile = merged_side * merged_side;
+		out.resized_h = rh * tile_size;
+		out.resized_w = rw * tile_size;
+		out.tile_rows = rh;
+		out.tile_cols = rw;
+		out.grid_t = n_tiles;
+		out.grid_h = tile_grid;
+		out.grid_w = tile_grid;
+		out.merged_h = merged_side;
+		out.merged_w = merged_side;
+		out.n_visual_tokens = n_tiles * tokens_per_tile;
+		/* <|image_start|> + [local tiles + x/y separators] + <|image|> + global/single + <|image_end|> */
+		out.n_prompt_tokens = 3u + tokens_per_tile;
+		if (n_local > 1u)
+			out.n_prompt_tokens += n_local * tokens_per_tile + rh * (rw - 1u) + rh;
+		break;
+	}
 	default:
 		return fail(err, "unsupported vision architecture");
 	}
@@ -288,16 +456,86 @@ int vision_preprocess_image(const VisionConfig &cfg, const DecodedImage &img,
 	out.patch_dim = 3u * T * P * P;
 	out.image_sha256 = img.sha256;
 
+	out.patches.assign(static_cast<size_t>(g.n_patches) * out.patch_dim, 0.0f);
+
+	if (cfg.arch == VisionArch::Llama4) {
+		const uint32_t tile_size = g.grid_h * P;
+		const uint32_t rh = g.tile_rows;
+		const uint32_t rw = g.tile_cols;
+		const uint32_t target_h = rh * tile_size;
+		const uint32_t target_w = rw * tile_size;
+		const uint32_t cap_h = std::min(std::max(img.height, tile_size), target_h);
+		const uint32_t cap_w = std::min(std::max(img.width, tile_size), target_w);
+		uint32_t fit_h = 1u, fit_w = 1u;
+		llama4_max_res_no_distortion(img.height, img.width, cap_h, cap_w, fit_h, fit_w);
+
+		std::vector<uint8_t> resized;
+		resize_rgb8(img.rgb.data(), img.width, img.height, fit_w, fit_h,
+		            cfg.use_bilinear_resize, resized);
+
+		std::vector<uint8_t> canvas(static_cast<size_t>(target_h) * target_w * 3u, 0u);
+		for (uint32_t y = 0u; y < fit_h; ++y) {
+			std::copy_n(&resized[static_cast<size_t>(y) * fit_w * 3u],
+			            static_cast<size_t>(fit_w) * 3u,
+			            &canvas[static_cast<size_t>(y) * target_w * 3u]);
+		}
+
+		auto pack_tile_from = [&](const uint8_t *buf, uint32_t buf_w, uint32_t y0,
+		                          uint32_t x0, size_t &patch_idx) {
+			for (uint32_t r = 0u; r < g.grid_h; ++r) {
+				for (uint32_t c = 0u; c < g.grid_w; ++c) {
+					float *dst = &out.patches[patch_idx++ * out.patch_dim];
+					for (int ch = 0; ch < 3; ++ch) {
+						const float inv_std =
+							(cfg.image_std[ch] != 0.0f)
+								? (1.0f / cfg.image_std[ch])
+								: 1.0f;
+						for (uint32_t py = 0u; py < P; ++py) {
+							for (uint32_t pxx = 0u; pxx < P; ++pxx) {
+								const uint32_t y = y0 + r * P + py;
+								const uint32_t x = x0 + c * P + pxx;
+								const float v = static_cast<float>(
+									buf[(static_cast<size_t>(
+										     y) *
+								                     buf_w +
+								             x) * 3u +
+								            ch]);
+								*dst++ = (v / 255.0f -
+								          cfg.image_mean[ch]) *
+								         inv_std;
+							}
+						}
+					}
+				}
+			}
+		};
+
+		size_t idx = 0u;
+		for (uint32_t ty = 0u; ty < rh; ++ty)
+			for (uint32_t tx = 0u; tx < rw; ++tx)
+				pack_tile_from(canvas.data(), target_w, ty * tile_size,
+				               tx * tile_size, idx);
+
+		if (rh * rw > 1u) {
+			std::vector<uint8_t> global_px;
+			resize_rgb8(img.rgb.data(), img.width, img.height, tile_size, tile_size,
+			            cfg.use_bilinear_resize, global_px);
+			pack_tile_from(global_px.data(), tile_size, 0u, 0u, idx);
+		}
+		return 0;
+	}
+
 	std::vector<uint8_t> px;
 	resize_rgb8(img.rgb.data(), img.width, img.height, g.resized_w, g.resized_h,
 		   cfg.use_bilinear_resize, px);
 
+	const bool gemma4_scale = (cfg.arch == VisionArch::Gemma4);
 	auto norm = [&](uint32_t y, uint32_t x, int c) {
 		const float v = static_cast<float>(px[(static_cast<size_t>(y) * g.resized_w + x) * 3u + c]);
+		if (gemma4_scale)
+			return 2.0f * (v / 255.0f - 0.5f);
 		return (v / 255.0f - cfg.image_mean[c]) / (cfg.image_std[c] != 0.0f ? cfg.image_std[c] : 1.0f);
 	};
-
-	out.patches.assign(static_cast<size_t>(g.n_patches) * out.patch_dim, 0.0f);
 
 	auto pack_patch = [&](float *dst, uint32_t prow, uint32_t pcol) {
 		for (int c = 0; c < 3; ++c)

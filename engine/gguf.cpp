@@ -3348,8 +3348,16 @@ void GgufFile::register_vision_aliases()
 	alias("v.patch_embd.weight.1", "vision.patch_embed.weight.1");
 	alias("v.patch_embd.bias", "vision.patch_embed.bias");
 	alias("v.position_embd.weight", "vision.pos_embed.weight");
+	alias("v.class_embd", "vision.class_embed.weight");
+	alias("v.std_bias", "vision.std_bias");
+	alias("v.std_scale", "vision.std_scale");
 	alias_wb("v.pre_ln", "vision.pre_ln");
 	alias_wb("v.post_ln", "vision.post_ln");
+
+	auto alias_clip = [&](const std::string &from, const std::string &to) {
+		for (const char *cs : {".input_min", ".input_max", ".output_min", ".output_max"})
+			alias(from + cs, to + cs);
+	};
 
 	for (uint32_t l = 0; l < 4096u; l++) {
 		const std::string src = "v.blk." + std::to_string(l);
@@ -3359,12 +3367,21 @@ void GgufFile::register_vision_aliases()
 		const std::string dst = "vision.blk." + std::to_string(l);
 		alias_wb(src + ".ln1", dst + ".ln1");
 		alias_wb(src + ".ln2", dst + ".ln2");
-		for (const char *a : {"attn_qkv", "attn_q", "attn_k", "attn_v", "attn_out"})
+		alias_wb(src + ".attn_post_norm", dst + ".post_attn_ln");
+		alias_wb(src + ".ffn_post_norm", dst + ".post_ffn_ln");
+		alias_wb(src + ".attn_q_norm", dst + ".attn_q_norm");
+		alias_wb(src + ".attn_k_norm", dst + ".attn_k_norm");
+		for (const char *a : {"attn_qkv", "attn_q", "attn_k", "attn_v", "attn_out"}) {
 			alias_wb(src + "." + a, dst + "." + a);
+			alias_clip(src + "." + a, dst + "." + a);
+		}
 		const bool gated = has(src + ".ffn_gate.weight");
 		alias_wb(src + ".ffn_up", dst + (gated ? ".mlp_up" : ".mlp_fc1"));
+		alias_clip(src + ".ffn_up", dst + (gated ? ".mlp_up" : ".mlp_fc1"));
 		alias_wb(src + ".ffn_gate", dst + ".mlp_gate");
+		alias_clip(src + ".ffn_gate", dst + ".mlp_gate");
 		alias_wb(src + ".ffn_down", dst + ".mlp_fc2");
+		alias_clip(src + ".ffn_down", dst + ".mlp_fc2");
 	}
 
 	/* Projector / merger. */
@@ -3390,6 +3407,11 @@ void GgufFile::register_vision_aliases()
 	get_string("clip.projector_type", proj);
 	if (proj == "gemma3" || proj == "gemma3n")
 		alias("mm.0.weight", "vision.merger.input_proj.weight");
+	if (proj == "llama4") {
+		alias("mm.model.mlp.1.weight", "vision.adapter.fc1.weight");
+		alias("mm.model.mlp.2.weight", "vision.adapter.fc2.weight");
+		alias("mm.model.fc.weight", "vision.merger.fc1.weight");
+	}
 	if (proj.compare(0, 4, "qwen") == 0)
 		alias_wb("v.post_ln", "vision.merger.norm");
 
@@ -3463,6 +3485,47 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 			out.soft_emb_norm_offset_applied = true;
 			out.use_bilinear_resize = true;
 		}
+	} else if (proj == "gemma4v") {
+		out.arch = VisionArch::Gemma4;
+		out.norm_kind = VisionNormKind::RmsNorm;
+		out.act_kind = VisionActKind::GeluTanhGated;
+		out.pos_embed_kind = VisionPosEmbedKind::Learned2DAxialSum;
+		out.projector_kind = VisionProjectorKind::Gemma4PoolRmsProj;
+		out.has_4_norms = true;
+		out.has_qk_norm = true;
+		out.has_v_norm_weightless = true;
+		out.has_qkv_bias = false;
+		out.has_mlp_bias = false;
+		out.has_patch_bias = false;
+		out.use_bidir_image_attn_swa = true;
+		out.patch_size = 16u;
+		out.pooling_kernel_size = 3u;
+		out.spatial_merge_size = 3u;
+		out.default_output_length = 280u;
+		out.rope_theta = 100.0f;
+		out.norm_eps = 1e-6f;
+		out.attn_scale_override = 1.0f;
+		out.image_mean[0] = out.image_mean[1] = out.image_mean[2] = 0.0f;
+		out.image_std[0] = out.image_std[1] = out.image_std[2] = 1.0f;
+	} else if (proj == "llama4") {
+		out.arch = VisionArch::Llama4;
+		out.norm_kind = VisionNormKind::LayerNorm;
+		out.act_kind = VisionActKind::GeluExact;
+		out.pos_embed_kind = VisionPosEmbedKind::LearnedFixed1D;
+		out.projector_kind = VisionProjectorKind::Llama4PixelShuffleProj;
+		out.has_pre_norm = true;
+		out.has_post_norm = true;
+		out.has_qkv_bias = true;
+		out.has_mlp_bias = true;
+		out.has_patch_bias = false;
+		out.has_cls_token_end = true;
+		out.use_bilinear_resize = true;
+		out.patch_size = 14u;
+		out.image_size = 336u;
+		out.spatial_merge_size = 2u;
+		out.max_tiles = 16u;
+		out.rope_theta = 10000.0f;
+		out.norm_eps = 1e-5f;
 	} else {
 		set_err(err, "unsupported clip.projector_type '" + proj + "'");
 		return -ENOTSUP;
@@ -3480,7 +3543,20 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 	get_u32(v + "num_channels", out.in_channels);
 	get_f32(v + "rope_theta", out.rope_theta);
 	get_u32(v + "spatial_merge_size", out.spatial_merge_size);
+	{
+		uint32_t psf = 0u;
+		if (get_u32("clip.vision.projection_scale_factor", psf) ||
+		    get_u32("clip.vision.proj_scale_factor", psf)) {
+			if (psf > 0u) {
+				out.spatial_merge_size = psf;
+				if (out.arch == VisionArch::Gemma4)
+					out.pooling_kernel_size = psf;
+			}
+		}
+	}
 	get_u32("clip.vision.mm_tokens_per_image", out.mm_tokens_per_image);
+	if (out.arch == VisionArch::Gemma4 && out.mm_tokens_per_image > 0u)
+		out.default_output_length = out.mm_tokens_per_image;
 	{
 		uint32_t px = 0u;
 		if ((get_u32(v + "image_min_pixels", px) || get_u32(v + "min_pixels", px)) && px > 0u)
@@ -3516,9 +3592,17 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 			out.spatial_merge_size = 2u;
 	}
 
+	if (out.arch == VisionArch::Gemma4) {
+		out.standardize = find_tensor("vision.std_bias") != nullptr &&
+		                  find_tensor("vision.std_scale") != nullptr;
+		out.use_clipped_linears =
+			find_tensor("vision.blk.0.attn_q.input_min") != nullptr ||
+			find_tensor("vision.blk.0.attn_q.output_min") != nullptr ||
+			find_tensor("vision.blk.0.mlp_gate.input_min") != nullptr;
+	}
 	out.has_pre_norm = find_tensor("vision.pre_ln.weight") != nullptr;
-	out.has_post_norm = (out.arch == VisionArch::SigLip) &&
-			    find_tensor("vision.post_ln.weight") != nullptr;
+	out.has_post_norm = (out.arch == VisionArch::SigLip || out.arch == VisionArch::Llama4) &&
+	                    find_tensor("vision.post_ln.weight") != nullptr;
 	out.has_patch_bias = find_tensor("vision.patch_embed.bias") != nullptr;
 	out.has_qkv_bias = find_tensor("vision.blk.0.attn_qkv.bias") != nullptr ||
 			   find_tensor("vision.blk.0.attn_q.bias") != nullptr;

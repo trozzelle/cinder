@@ -592,6 +592,11 @@ private:
 			case VisionProjectorKind::Mlp2LayerGelu:
 				rc = upload_merger(w.merger, merger_, err);
 				break;
+			case VisionProjectorKind::Gemma4PoolRmsProj:
+			case VisionProjectorKind::Llama4PixelShuffleProj:
+				set_err(err, "HipVisionBackend: projector kind not supported yet");
+				rc = -ENOTSUP;
+				break;
 			}
 		}
 		if (rc == 0 && c.arch != VisionArch::SigLip) {
@@ -786,6 +791,10 @@ private:
 			out_rows = N;
 			out_cols = merger_.out_dim;
 			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			set_err(err, "HipVisionBackend: projector kind not supported yet");
+			return -ENOTSUP;
 		}
 
 		std::vector<float> pos_host;
@@ -980,6 +989,10 @@ private:
 			rc = run_mlp_gelu(merger_, x, Nu, h(scratch_.mid), out_dev);
 			out.grid_h = g.grid_h;
 			out.grid_w = g.grid_w;
+			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			rc = -ENOTSUP;
 			break;
 		}
 		if (rc != 0)

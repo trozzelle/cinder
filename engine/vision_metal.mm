@@ -876,6 +876,10 @@ private:
 				return -EINVAL;
 			}
 			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			set_err(err, "MetalVisionBackend: projector kind not supported yet");
+			return -ENOTSUP;
 		}
 
 		int rc = ensure_scratch(N, img.patch_dim);
@@ -1074,6 +1078,10 @@ private:
 			n_out  = N;
 			out.grid_h = g.grid_h;
 			out.grid_w = g.grid_w;
+			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			result = nil;
 			break;
 		}
 		if (result == nil)
