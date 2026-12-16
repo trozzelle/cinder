@@ -17,7 +17,12 @@ void PredictionCursor::init(std::vector<int32_t> prediction_ids,
 			    bool wait_for_think_close,
 			    int32_t think_close_token_id)
 {
-	pred_                 = std::move(prediction_ids);
+	pred_.clear();
+	pred_.reserve(prediction_ids.size());
+	for (int32_t id : prediction_ids) {
+		if (id >= 0)
+			pred_.push_back(id);
+	}
 	pos_                  = 0u;
 	stats_                = {};
 	synced_               = !pred_.empty();
@@ -77,10 +82,16 @@ void PredictionCursor::on_verify_result(uint32_t drafted,
 	pos_ = std::min(pred_.size(), pos_ + static_cast<size_t>(accepted));
 
 	if (accepted == drafted) {
-		if (bonus_token >= 0 && pos_ < pred_.size() && pred_[pos_] == bonus_token)
+		if (bonus_token < 0 || pos_ >= pred_.size()) {
+			synced_ = (pos_ < pred_.size());
+			return;
+		}
+		if (pred_[pos_] == bonus_token) {
 			pos_ += 1u;
-		synced_ = (pos_ < pred_.size());
-		return;
+			synced_ = (pos_ < pred_.size());
+			return;
+		}
+		/* Diverging bonus token: fall through to anchor resync / park. */
 	}
 
 	if (!try_resync(recent_generated))
@@ -90,7 +101,7 @@ void PredictionCursor::on_verify_result(uint32_t drafted,
 void PredictionCursor::on_standard_token(int32_t token_id,
 					 const std::vector<int32_t> &recent_generated)
 {
-	if (pred_.empty() || pos_ >= pred_.size())
+	if (token_id < 0 || pred_.empty() || pos_ >= pred_.size())
 		return;
 
 	if (waiting_think_close_) {

@@ -225,6 +225,37 @@ void test_empty_exhausted_and_reset()
 	      "proposes after re-init");
 }
 
+void test_bonus_divergence_and_negative_ids()
+{
+	/* Full draft accept where bonus_token diverges from pred_[pos_] must park or resync. */
+	cinder::PredictionCursor cur;
+	cur.init({10, 11, 12, 13, 14, 15});
+	std::vector<int32_t> drafts;
+	CHECK(cur.propose(2u, drafts) == 2u && (drafts == std::vector<int32_t>{10, 11}),
+	      "propose first 2 tokens");
+	cur.on_verify_result(2u, 2u, 99, {10, 11, 99});
+	CHECK(!cur.active(), "diverging bonus token with no anchor match must park cursor");
+	CHECK(cur.propose(4u, drafts) == 0u, "parked cursor proposes 0");
+
+	/* Resync when model rejoins [13, 14]. */
+	cur.on_standard_token(13, {10, 11, 99, 13});
+	CHECK(!cur.active(), "1-token match not yet resynced");
+	cur.on_standard_token(14, {10, 11, 99, 13, 14});
+	CHECK(cur.active(), "2-token anchor [13, 14] resyncs after bonus divergence");
+	CHECK(cur.propose(4u, drafts) == 1u && (drafts == std::vector<int32_t>{15}),
+	      "proposes remaining token 15");
+
+	/* Negative token IDs in init() are filtered, and negative token_id in on_standard_token() is ignored. */
+	cur.init({-5, 20, -1, 21});
+	CHECK(cur.active(), "filtered init stays active");
+	CHECK(cur.propose(4u, drafts) == 2u && (drafts == std::vector<int32_t>{20, 21}),
+	      "negative ids filtered from prediction_ids");
+	cur.on_standard_token(-1, {20});
+	CHECK(cur.active(), "negative sentinel in on_standard_token does not park cursor");
+	CHECK(cur.propose(4u, drafts) == 2u && (drafts == std::vector<int32_t>{20, 21}),
+	      "cursor position unchanged by negative sentinel");
+}
+
 } /* namespace */
 
 int main()
@@ -233,6 +264,7 @@ int main()
 	test_localized_edit_and_resync();
 	test_think_close_gating();
 	test_empty_exhausted_and_reset();
+	test_bonus_divergence_and_negative_ids();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

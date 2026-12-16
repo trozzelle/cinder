@@ -344,8 +344,12 @@ public:
 
 		Grammar tmp;
 		const int rc = b_.finish(final_root, tmp, err_);
-		if (rc == 0)
+		if (rc == 0) {
 			out = std::move(tmp);
+			return 0;
+		}
+		if (rc == -ENOTSUP)
+			return fail(-E2BIG, "GBNF grammar exceeds per-step state fan-out limit");
 		return rc;
 	}
 
@@ -523,6 +527,12 @@ private:
 					break;
 				case 't':
 					bytes.push_back('\t');
+					break;
+				case '[':
+					bytes.push_back('[');
+					break;
+				case ']':
+					bytes.push_back(']');
 					break;
 				case 'x': {
 					uint32_t v = 0u;
@@ -828,10 +838,17 @@ private:
 				return fail(-EINVAL, std::string("unexpected character '") + c + "' in GBNF expression");
 			}
 
-			if (pos_ < src_.size()) {
+			/* Allow whitespace between atom and trailing quantifier (matching llama.cpp GBNF). */
+			const size_t before_q_ws = pos_;
+			if (in_group)
+				skip_top_ws();
+			else
+				skip_horiz_ws();
+			if (pos_ < src_.size() &&
+			    (src_[pos_] == '?' || src_[pos_] == '*' || src_[pos_] == '+' ||
+			     src_[pos_] == '{')) {
 				const char q = src_[pos_];
-				if (q == '?' || q == '*' || q == '+' || q == '{') {
-					uint32_t rmin = 0u, rmax = 0u;
+				uint32_t rmin = 0u, rmax = 0u;
 					if (q == '?') {
 						pos_++;
 						rmin = 0u;
@@ -852,7 +869,8 @@ private:
 					const int qrc = apply_quantifier(atom, rmin, rmax);
 					if (qrc != 0)
 						return qrc;
-				}
+			} else {
+				pos_ = before_q_ws;
 			}
 
 			if (b_.over_budget())

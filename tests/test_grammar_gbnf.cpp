@@ -346,6 +346,19 @@ void test_error_cases()
 	std::printf("[PASS] error_cases\n");
 }
 
+void test_whitespace_before_quantifier_and_bracket_escapes()
+{
+	const char *gbnf =
+		"root ::= (\"a\" | \"b\") + \"\\[ok\\]\" [0-9] *\n";
+	auto g = compile_ok(gbnf);
+	CHECK(g != nullptr, "whitespace before quantifier and bracket escapes compile");
+	CHECK(full_match(g, "aba[ok]123"), "matches valid string");
+	CHECK(full_match(g, "a[ok]"), "matches zero trailing digits");
+	CHECK(!full_match(g, "[ok]123"), "rejects zero leading a/b");
+
+	std::printf("[PASS] whitespace_before_quantifier_and_bracket_escapes\n");
+}
+
 } /* namespace */
 
 int main()
@@ -358,6 +371,7 @@ int main()
 	test_utf8_literals_and_classes();
 	test_optional_think_root_wrapper();
 	test_error_cases();
+	test_whitespace_before_quantifier_and_bracket_escapes();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_grammar_gbnf: %d FAILURES\n", g_fails);
 		return 1;
