@@ -1439,6 +1439,45 @@ public:
 		return 0;
 	}
 
+	bool supports_voice_cloning() const override
+	{
+		return initialized_ && w_.has_speaker_encoder && w_.has_speech_encoder;
+	}
+
+	int extract_speaker_embedding(const float *pcm_24k, size_t n_samples,
+	                              std::vector<float> &out_embedding,
+	                              std::string *err = nullptr) override
+	{
+		if (!initialized_) {
+			set_err(err, "CpuTtsBackend is not initialized");
+			return -EINVAL;
+		}
+		if (!w_.has_speaker_encoder) {
+			set_err(err, "speaker_encoder weights are not loaded (Base checkpoint "
+			             "required)");
+			return -ENOTSUP;
+		}
+		return tts_cpu_extract_speaker_embedding(cfg_, w_.speaker_encoder, pcm_24k,
+		                                         n_samples, out_embedding, err);
+	}
+
+	int encode_audio_codes(const float *pcm_24k, size_t n_samples,
+	                       std::vector<int32_t> &out_codes, uint32_t &out_n_frames,
+	                       std::string *err = nullptr) override
+	{
+		if (!initialized_) {
+			set_err(err, "CpuTtsBackend is not initialized");
+			return -EINVAL;
+		}
+		if (!w_.has_speech_encoder) {
+			set_err(err, "speech_tokenizer encoder weights are not loaded (Base "
+			             "checkpoint required)");
+			return -ENOTSUP;
+		}
+		return tts_cpu_encode_audio_codes(cfg_, w_.speech_encoder, pcm_24k, n_samples,
+		                                  out_codes, out_n_frames, err);
+	}
+
 private:
 	bool initialized_ = false;
 	Qwen3TtsConfig cfg_;
@@ -1496,7 +1535,7 @@ int tts_load_embedding_tables(const ModelStore &store, const Qwen3TtsConfig &cfg
 }
 
 int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, TtsHostWeights &out,
-                          std::string *err)
+                          std::string *err, bool load_clone_encoders)
 {
 	int rc = tts_load_embedding_tables(store, cfg, out, err);
 	if (rc != 0)
@@ -1559,6 +1598,28 @@ int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, Tt
 	rc = load_speech_decoder_weights(cfg, out.decoder, err);
 	if (rc != 0)
 		return fail(rc);
+
+	/* Optional Base voice-cloning encoders (speaker_encoder.* + speech_tokenizer encoder.*) */
+	if (load_clone_encoders && cfg.is_base() &&
+	    store.find_tensor("speaker_encoder.blocks.0.conv.weight") != nullptr) {
+		rc = tts_load_speaker_encoder_weights(store, cfg, out.speaker_encoder, err);
+		if (rc != 0)
+			return fail(rc);
+		out.has_speaker_encoder = true;
+	}
+	if (load_clone_encoders && cfg.is_base() && !cfg.speech_tokenizer_dir.empty()) {
+		SafetensorsHfArchive enc_probe;
+		const std::string st_path =
+			hf_join_path(cfg.speech_tokenizer_dir, "model.safetensors");
+		if (enc_probe.open_weights_only(st_path, nullptr) == 0 &&
+		    enc_probe.raw_tensors().find("encoder.encoder.layers.0.conv.weight") !=
+		            enc_probe.raw_tensors().end()) {
+			rc = tts_load_speech_encoder_weights(cfg, out.speech_encoder, err);
+			if (rc != 0)
+				return fail(rc);
+			out.has_speech_encoder = true;
+		}
+	}
 
 	return 0;
 }

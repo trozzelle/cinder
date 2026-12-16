@@ -53,6 +53,7 @@
 #include "tts_ops.hip"
 #include "tts_extra_ops.hip"
 #include "audio_vlm_ops.hip"
+#include "parakeet_ops.hip"
 #include "lora_ops.hip"
 #include "eagle3_ops.hip"
 
@@ -1425,6 +1426,7 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 							 uint32_t        t,
 							 uint32_t        sid,
 							 uint32_t        seq_len,
+							 uint32_t        q_seq_len,
 							 uint32_t        n_heads,
 							 uint32_t        n_kv_heads,
 							 uint32_t        head_dim,
@@ -1459,7 +1461,7 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 	float l_global = 0.0f;
 	float sg_scale[4];
 
-	const uint32_t min_pos = swa_min_key_pos_seq(seq_len, sliding_window, swa_is_chunked);
+	const uint32_t min_pos = swa_min_key_pos_seq(q_seq_len, sliding_window, swa_is_chunked);
 	const uint32_t b_first = min_pos >> KV_BLOCK_SHIFT;
 
 	gqa_paged_block_range(q + q_base, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
@@ -1522,7 +1524,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	uint32_t        ring_blocks,
 	const float    *sinks,
 	uint32_t        has_sinks,
-	uint32_t        swa_is_chunked)
+	uint32_t        swa_is_chunked,
+	const uint32_t *bidir_max_k)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1533,13 +1536,25 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	__shared__ float sh_m[4];
 	__shared__ float sh_l[4];
 
-	const uint32_t sid     = (is_batched != 0u) ? slot_ids[t] : slot_id;
-	const uint32_t seq_len = (is_batched != 0u) ? (positions[t] + 1u) : (pos_base + t + 1u);
+	const uint32_t sid       = (is_batched != 0u) ? slot_ids[t] : slot_id;
+	const uint32_t q_seq_len = (is_batched != 0u) ? (positions[t] + 1u) : (pos_base + t + 1u);
+	uint32_t       seq_len   = q_seq_len;
+	if (is_batched == 0u && sliding_window > 0u && bidir_max_k != nullptr) {
+		uint32_t       mk         = bidir_max_k[t];
+		const uint32_t causal_pos = pos_base + t;
+		const uint32_t chunk_end  = pos_base + n_items - 1u;
+		if (mk < causal_pos)
+			mk = causal_pos;
+		if (mk > chunk_end)
+			mk = chunk_end;
+		seq_len = mk + 1u;
+	}
 
 	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t, sid,
-				 seq_len, n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k,
-				 kv_type_v, k_row_bytes, v_row_bytes, has_output_gate, scale, attn_logit_softcap, sliding_window,
-				 ring_blocks, sinks, has_sinks, swa_is_chunked);
+				 seq_len, q_seq_len, n_heads, n_kv_heads, head_dim, max_blocks_per_slot,
+				 kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, has_output_gate, scale,
+				 attn_logit_softcap, sliding_window, ring_blocks, sinks, has_sinks,
+				 swa_is_chunked);
 }
 
 /* gqa_attention_paged_ind: gqa_attention_paged for a HIP Graph decode replay (single sequence). The slot and
@@ -1580,8 +1595,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_ind(
 	__shared__ float sh_m[4];
 	__shared__ float sh_l[4];
 
+	const uint32_t seq_len = d_step_args[DECODE_STEP_ARG_N_KV] + t;
 	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t,
-				 d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_N_KV] + t,
+				 d_step_args[DECODE_STEP_ARG_SLOT], seq_len, seq_len,
 				 n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k, kv_type_v,
 				 k_row_bytes, v_row_bytes, has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
 				 sinks, has_sinks, swa_is_chunked);

@@ -1801,6 +1801,7 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		return out;
 	}
 	case ArchKind::Whisper:
+	case ArchKind::Parakeet:
 	case ArchKind::Qwen3Tts:
 	case ArchKind::Kokoro:
 	case ArchKind::OrpheusTts:
@@ -2384,6 +2385,7 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Phi3:
 	case ArchKind::GptOss:
 	case ArchKind::Whisper:
+	case ArchKind::Parakeet:
 	case ArchKind::Qwen3Tts:
 	case ArchKind::Kokoro:
 	case ArchKind::OrpheusTts:
@@ -2481,6 +2483,13 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 		case VisionArch::SigLip:
 			image_id = first_of({"<image_soft_token>", "<start_of_image>"});
 			break;
+		case VisionArch::Gemma4:
+			image_id =
+				first_of({"<|image|>", "<image_soft_token>", "<start_of_image>"});
+			break;
+		case VisionArch::Llama4:
+			image_id = first_of({"<|image|>"});
+			break;
 		default:
 			break;
 		}
@@ -2519,8 +2528,8 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 	                                   : find_special_token_id("<|vision_end|>");
 
 	/*
-	 * The official Gemma 3 chat template emits a bare <start_of_image> per image; the placeholder run and
-	 * <end_of_image> are ours to add. A <start_of_image> already followed by the soft token passes through as is.
+	 * Gemma 3 chat templates emit a bare <start_of_image>, while Gemma 4 chat templates emit a bare <|image|>
+	 * that expands to <|image> + N * <|image|> + <image|> (without duplicating delimiters already present).
 	 */
 	int32_t siglip_start_id = -1;
 	if (vcfg.arch == VisionArch::SigLip) {
@@ -2530,7 +2539,40 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 								: find_special_token_id("<end_of_image>");
 		if (siglip_start_id == image_id)
 			siglip_start_id = -1;
+	} else if (vcfg.arch == VisionArch::Gemma4) {
+		siglip_start_id = vcfg.vision_start_token_id >= 0
+		                          ? vcfg.vision_start_token_id
+		                          : first_of({"<|image>", "<start_of_image>"});
+		end_id = vcfg.vision_end_token_id >= 0 ? vcfg.vision_end_token_id
+		                                       : first_of({"<image|>", "<end_of_image>"});
+		if (siglip_start_id == image_id)
+			siglip_start_id = -1;
+		if (end_id == image_id)
+			end_id = -1;
 	}
+
+	int32_t llama4_start_id = -1;
+	int32_t llama4_end_id = -1;
+	int32_t llama4_patch_id = -1;
+	int32_t llama4_tile_x_id = -1;
+	int32_t llama4_tile_y_id = -1;
+	if (vcfg.arch == VisionArch::Llama4) {
+		llama4_start_id = vcfg.vision_start_token_id >= 0 ? vcfg.vision_start_token_id
+		                                                  : first_of({"<|image_start|>"});
+		llama4_end_id = vcfg.vision_end_token_id >= 0 ? vcfg.vision_end_token_id
+		                                              : first_of({"<|image_end|>"});
+		llama4_patch_id =
+			vcfg.patch_token_id >= 0 ? vcfg.patch_token_id : first_of({"<|patch|>"});
+		if (llama4_patch_id < 0)
+			llama4_patch_id = image_id;
+		llama4_tile_x_id = vcfg.tile_x_sep_token_id >= 0
+		                           ? vcfg.tile_x_sep_token_id
+		                           : first_of({"<|tile_x_separator|>"});
+		llama4_tile_y_id = vcfg.tile_y_sep_token_id >= 0
+		                           ? vcfg.tile_y_sep_token_id
+		                           : first_of({"<|tile_y_separator|>"});
+	}
+
 	auto is_bare_start = [&](size_t i) {
 		return siglip_start_id >= 0 && raw_ids[i] == siglip_start_id &&
 		       (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != image_id);
@@ -2582,35 +2624,111 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 		if (is_img) {
 			const VisionGridGeometry &g = image_geoms[img_idx];
 			VisionImageSpan span;
-			if (bare_start)
-				out_ids.push_back(t);
-			span.token_offset = static_cast<uint32_t>(out_ids.size());
 			span.grid_t = g.grid_t;
 			span.grid_h = g.merged_h;
 			span.grid_w = g.merged_w;
 			span.image_index = static_cast<uint32_t>(img_idx);
-			if (vcfg.arch == VisionArch::Pixtral && break_id >= 0) {
-				span.n_tokens = g.merged_h * g.merged_w;
-				span.explicit_token_offsets.reserve(span.n_tokens);
-				for (uint32_t r = 0u; r < g.merged_h; r++) {
-					for (uint32_t col = 0u; col < g.merged_w; col++) {
-						span.explicit_token_offsets.push_back(
-							static_cast<uint32_t>(out_ids.size()));
-						out_ids.push_back(image_id);
-					}
-					const bool last = (r + 1u == g.merged_h);
-					out_ids.push_back(last ? (end_id >= 0 ? end_id : break_id)
-					                       : break_id);
+			if (vcfg.arch == VisionArch::Llama4) {
+				/* Collapse any pre-existing <|image_start|><|image|><|image_end|> wrapper. */
+				bool skip_trailing_end = false;
+				if (llama4_start_id >= 0 && !out_ids.empty() &&
+				    out_ids.back() == llama4_start_id) {
+					out_ids.pop_back();
+					if (llama4_end_id >= 0 && i + 1u < raw_ids.size() &&
+					    raw_ids[i + 1u] == llama4_end_id)
+						skip_trailing_end = true;
 				}
-				if (!span.explicit_token_offsets.empty())
-					span.token_offset = span.explicit_token_offsets.front();
-			} else {
+				const uint32_t rh = g.tile_rows ? g.tile_rows : 1u;
+				const uint32_t rw = g.tile_cols ? g.tile_cols : 1u;
+				const uint64_t n_local_u64 = static_cast<uint64_t>(rh) * rw;
+				const uint64_t expected_tiles =
+					(n_local_u64 > 1u) ? (n_local_u64 + 1u) : 1u;
+				const uint64_t tpt_u64 =
+					static_cast<uint64_t>(g.merged_h) * g.merged_w;
+				if (tpt_u64 == 0u || g.grid_t != expected_tiles ||
+				    tpt_u64 > 0xffffffffull / expected_tiles ||
+				    g.n_visual_tokens != expected_tiles * tpt_u64)
+					return fail("vision: malformed Llama 4 tile geometry");
+				const uint32_t tpt = static_cast<uint32_t>(tpt_u64);
+				const uint64_t worst_add =
+					static_cast<uint64_t>(g.n_visual_tokens) +
+					n_local_u64 * 2u + 4u;
+				if (out_ids.size() > 0xffffffffull - worst_add)
+					return fail("vision: expanded prompt exceeds token offset "
+					            "limit");
+
+				if (llama4_start_id >= 0)
+					out_ids.push_back(llama4_start_id);
 				span.n_tokens = g.n_visual_tokens;
-				out_ids.insert(out_ids.end(), g.n_visual_tokens, image_id);
+				span.explicit_token_offsets.reserve(span.n_tokens);
+				if (n_local_u64 > 1u) {
+					for (uint32_t r = 0u; r < rh; ++r) {
+						for (uint32_t c = 0u; c < rw; ++c) {
+							for (uint32_t k = 0u; k < tpt; ++k) {
+								span.explicit_token_offsets
+									.push_back(static_cast<
+										   uint32_t>(
+										out_ids.size()));
+								out_ids.push_back(llama4_patch_id);
+							}
+							if (c + 1u < rw && llama4_tile_x_id >= 0)
+								out_ids.push_back(llama4_tile_x_id);
+						}
+						if (llama4_tile_y_id >= 0)
+							out_ids.push_back(llama4_tile_y_id);
+					}
+				}
+				/* Global / single-tile section: <|image|> followed by tpt <|patch|> tokens. */
+				out_ids.push_back(image_id);
+				for (uint32_t k = 0u; k < tpt; ++k) {
+					span.explicit_token_offsets.push_back(
+						static_cast<uint32_t>(out_ids.size()));
+					out_ids.push_back(llama4_patch_id);
+				}
+				if (llama4_end_id >= 0)
+					out_ids.push_back(llama4_end_id);
+				span.token_offset = span.explicit_token_offsets.front();
+				if (skip_trailing_end)
+					i++;
+			} else {
+				const bool need_gemma4_wrap =
+					(vcfg.arch == VisionArch::Gemma4 && !bare_start);
+				if (bare_start)
+					out_ids.push_back(t);
+				else if (need_gemma4_wrap && siglip_start_id >= 0 &&
+				         (out_ids.empty() || out_ids.back() != siglip_start_id))
+					out_ids.push_back(siglip_start_id);
+				if (out_ids.size() >
+				    0xffffffffull - std::max(g.n_visual_tokens, 1u) - 4u)
+					return fail("vision: expanded prompt exceeds token offset "
+					            "limit");
+				span.token_offset = static_cast<uint32_t>(out_ids.size());
+				if (vcfg.arch == VisionArch::Pixtral && break_id >= 0) {
+					span.n_tokens = g.merged_h * g.merged_w;
+					span.explicit_token_offsets.reserve(span.n_tokens);
+					for (uint32_t r = 0u; r < g.merged_h; r++) {
+						for (uint32_t col = 0u; col < g.merged_w; col++) {
+							span.explicit_token_offsets.push_back(
+								static_cast<uint32_t>(
+									out_ids.size()));
+							out_ids.push_back(image_id);
+						}
+						const bool last = (r + 1u == g.merged_h);
+						out_ids.push_back(
+							last ? (end_id >= 0 ? end_id : break_id)
+							     : break_id);
+					}
+					if (!span.explicit_token_offsets.empty())
+						span.token_offset =
+							span.explicit_token_offsets.front();
+				} else {
+					span.n_tokens = g.n_visual_tokens;
+					out_ids.insert(out_ids.end(), g.n_visual_tokens, image_id);
+				}
+				if ((bare_start || need_gemma4_wrap) && end_id >= 0 &&
+				    (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != end_id))
+					out_ids.push_back(end_id);
 			}
-			if (bare_start && end_id >= 0 &&
-			    (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != end_id))
-				out_ids.push_back(end_id);
 			out_spans.push_back(std::move(span));
 			img_idx++;
 		} else {
@@ -3242,6 +3360,11 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			return "<|vision_start|><|image_pad|><|vision_end|>";
 		if (has_special_token("[IMG]"))
 			return "[IMG]";
+		if (has_special_token("<|image>") && has_special_token("<|image|>") &&
+		    has_special_token("<image|>"))
+			return "<|image><|image|><image|>";
+		if (has_special_token("<|image|>"))
+			return "<|image|>";
 		if (has_special_token("<start_of_image>") && has_special_token("<image_soft_token>") &&
 		    has_special_token("<end_of_image>"))
 			return "<start_of_image><image_soft_token><end_of_image>";

@@ -1053,10 +1053,11 @@ struct HipLayerState {
 	size_t kv_bytes = 0u;
 
 	/* Stage 2b.4 Head-major paged KV pools: [num_blocks, n_kv_heads, 16, row_bytes] */
-	void  *k_pool       = nullptr;
-	void  *v_pool       = nullptr;
+	void *k_pool = nullptr;
+	void *v_pool = nullptr;
 	size_t k_pool_bytes = 0u;
 	size_t v_pool_bytes = 0u;
+	uint32_t kv_cap_blocks = 0u;
 
 	/* Per-layer attention geometry: sliding_window > 0 attends only the last W keys; ring_blocks > 0 stores the
 	 * layer's K/V in a bounded per-slot ring (slot s owns blocks [s * ring_blocks, (s + 1) * ring_blocks)). */
@@ -1814,6 +1815,11 @@ public:
 		return rc;
 	}
 
+	int grow_kv_pool(uint32_t new_num_blocks) override
+	{
+		return state_coord_.grow_kv_pool(new_num_blocks, *this);
+	}
+
 	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
 	{
 		return state_coord_.can_reserve_batch_kv_blocks(items, n_items);
@@ -1863,6 +1869,7 @@ public:
 	void reset_state() override
 	{
 		invalidate_graphs();
+		clear_pending_multimodal();
 		std::fill(slot_mrope_delta_.begin(), slot_mrope_delta_.end(), 0);
 		state_coord_.reset_state(*this);
 	}
@@ -2508,6 +2515,23 @@ public:
 		return 0;
 	}
 
+	int set_bidir_attention_spans(const uint32_t *max_k_pos, uint32_t n_tokens) override
+	{
+		pending_bidir_tokens_ = 0u;
+		if (!max_k_pos || n_tokens == 0u)
+			return 0;
+		if (!hip_)
+			return -ENODEV;
+		const size_t bytes = static_cast<size_t>(n_tokens) * sizeof(uint32_t);
+		int rc = ensure_mm_buf(bidir_max_k_buf_, bidir_max_k_cap_, bytes);
+		if (rc == 0)
+			rc = upload_mm_sync(bidir_max_k_buf_, max_k_pos, bytes);
+		if (rc != 0)
+			return rc;
+		pending_bidir_tokens_ = n_tokens;
+		return 0;
+	}
+
 	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
 	{
 		if (slot_id < slot_mrope_delta_.size())
@@ -2531,6 +2555,8 @@ public:
 			~MmPendingGuard() { self->clear_pending_multimodal(); }
 		} mm_guard{this};
 		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens)
+			return -EINVAL;
+		if (pending_bidir_tokens_ != 0u && pending_bidir_tokens_ != n_tokens)
 			return -EINVAL;
 		for (const auto &ds : pending_deepstack_) {
 			if (ds.second.n_tokens > n_tokens)
@@ -2588,7 +2614,8 @@ public:
 		int  trc         = d2_tap_begin(layer_start, layer_end, slot_id, pos, n_tokens, tap_capture);
 		if (trc != 0)
 			return trc;
-		if (!want_scope && !tap_capture && pending_mrope_tokens_ == 0u && pending_deepstack_.empty() &&
+		if (!want_scope && !tap_capture && pending_mrope_tokens_ == 0u &&
+		    pending_bidir_tokens_ == 0u && pending_deepstack_.empty() &&
 		    graph_decode_eligible(layer_start, layer_end, n_tokens))
 			return run_layers_graphed(layer_start, layer_end, slot_id, pos);
 		trc = run_layer_loop(layer_start, layer_end, pos, n_tokens, slot_id, nullptr, want_scope, tap_capture);
@@ -3570,6 +3597,8 @@ public:
 		/* Pending multimodal inputs must match this chunk; any error drops them. */
 		int rc = 0;
 		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens)
+			rc = -EINVAL;
+		if (pending_bidir_tokens_ != 0u && pending_bidir_tokens_ != n_tokens)
 			rc = -EINVAL;
 		for (const auto &ds : pending_deepstack_) {
 			if (ds.second.n_tokens > n_tokens)
@@ -8066,6 +8095,7 @@ private:
 		mtp_h_tokens_        = 0u;
 		batch_meta_cached_n_ = 0u;
 		slot_mrope_delta_.clear();
+		clear_pending_multimodal();
 	}
 
 	/* RoPE position of the token at KV row kv_pos of a slot; KV storage stays linear. */
@@ -8187,10 +8217,11 @@ private:
 		pending_deepstack_.erase(it);
 	}
 
-	/* Drops the transient per-chunk multimodal inputs (3D MRoPE coordinates, DeepStack residuals). */
+	/* Drops the transient per-chunk multimodal inputs (3D MRoPE coordinates, SWA bidir spans, DeepStack residuals). */
 	void clear_pending_multimodal()
 	{
 		pending_mrope_tokens_ = 0u;
+		pending_bidir_tokens_ = 0u;
 		if (pending_deepstack_.empty())
 			return;
 		(void)sync();
@@ -8205,10 +8236,11 @@ private:
 	{
 		clear_pending_multimodal();
 		free_dev(mrope_pos_buf_);
+		free_dev(bidir_max_k_buf_);
 		free_dev(mm_rows_buf_);
 		free_dev(mm_emb_buf_);
 		free_dev(batch_rope_positions_buf_);
-		mrope_pos_cap_ = mm_rows_cap_ = mm_emb_cap_ = 0u;
+		mrope_pos_cap_ = bidir_max_k_cap_ = mm_rows_cap_ = mm_emb_cap_ = 0u;
 	}
 
 	void free_history_buffers()
@@ -10377,7 +10409,7 @@ private:
 	                               bool is_batched, uint32_t sliding_window,
 	                               uint32_t ring_blocks, void *sinks = nullptr,
 	                               const GraphDecodeStep *ind = nullptr, uint32_t nkvh_in = 0u,
-	                               uint32_t hd_in = 0u) const
+	                               uint32_t hd_in = 0u, void *bidir_max_k = nullptr) const
 	{
 		const uint32_t nh         = cfg_.n_heads;
 		const uint32_t nkvh = (nkvh_in > 0u) ? nkvh_in : cfg_.n_kv_heads;
@@ -10400,6 +10432,8 @@ private:
 		void *pos_p               = is_batched ? batch_positions_buf_ : dummy_buf_;
 		void *gate_p              = has_output_gate ? gate_in : dummy_buf_;
 		void *sinks_p = (has_sinks != 0u) ? sinks : dummy_buf_;
+		void *bidir_p =
+			(!is_batched && !ind && sliding_window > 0u) ? bidir_max_k : nullptr;
 
 		/* Tiled paged FlashAttention: single-sequence prefill of >= 16 tokens on a non-scalar path. */
 		if (active_matmul_path() != MatmulPath::Scalar && flash_attn_prefill_eligible(n_items, hd, is_batched)) {
@@ -10417,7 +10451,7 @@ private:
 				              nh, nkvh, slot_id, pos_base, max_blks, kv_tk, kv_tv,
 				              k_rb, v_rb, has_gate, attn_scale, softcap,
 				              sliding_window, ring_blocks, sinks_p, has_sinks,
-				              chunked_u);
+				              chunked_u, bidir_p);
 			}
 		}
 
@@ -10425,7 +10459,8 @@ private:
 		const uint32_t eff_seq =
 			(sliding_window > 0u) ? std::min(max_seq, sliding_window) : max_seq;
 		const uint32_t n_splits =
-			ind ? ind->n_splits : attention_split_count(n_items, eff_seq, nkvh, hd);
+			ind ? ind->n_splits
+			    : (bidir_p ? 1u : attention_split_count(n_items, eff_seq, nkvh, hd));
 
 		if (n_splits <= 1u) {
 			if (ind)
@@ -10439,7 +10474,8 @@ private:
 			              block_table_buf_, gate_p, out_buf, slots_p, pos_p, n_items,
 			              nh, nkvh, hd, slot_id, pos_base, max_blks, kv_tk, kv_tv, k_rb,
 			              v_rb, has_gate, batched_u, attn_scale, softcap,
-			              sliding_window, ring_blocks, sinks_p, has_sinks, chunked_u);
+			              sliding_window, ring_blocks, sinks_p, has_sinks, chunked_u,
+			              bidir_p);
 		}
 
 		const uint32_t grp_sz = gqa_splitk_group_size(nkvh, hd);
@@ -10773,13 +10809,17 @@ private:
 			}
 		}
 
-		/* Paged causal GQA attention (single-pass or adaptive Split-K) */
+		/* Paged causal / SWA-bidirectional GQA attention (single-pass or adaptive Split-K) */
 		if (!run_sparse) {
+			void *bidir_p = (!ind && kv_st.sliding_window > 0u &&
+			                 pending_bidir_tokens_ == n_tokens)
+			                        ? bidir_max_k_buf_
+			                        : nullptr;
 			rc = launch_gqa_paged_or_splitk(
 				q_active, kv_st.k_pool, kv_st.v_pool, gate_buf_, attn_out_buf_,
 				n_tokens, slot_id, pos, pos + n_tokens, lw.has_output_gate,
 				/*is_batched=*/false, kv_st.sliding_window, kv_st.ring_blocks,
-				lw.attn_sinks, ind, nkvh, hd);
+				lw.attn_sinks, ind, nkvh, hd, bidir_p);
 			if (rc != 0)
 				return rc;
 		}
@@ -13359,6 +13399,11 @@ private:
 			                       plan.live_state_format);
 			if (rc != 0)
 				goto fail;
+			states_[idx].kv_cap_blocks =
+				(owns_kv && ring_blks == 0u && plan.has_paged_kv &&
+			         states_[idx].k_pool != nullptr)
+					? plan.num_blocks
+					: 0u;
 			if (is_kv) {
 				const uint32_t global_rdim =
 					(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
@@ -13428,6 +13473,83 @@ private:
 		(void)sync();
 		clear_state();
 		return rc;
+	}
+
+	int grow_kv_pool(uint32_t new_num_blocks, size_t new_k_pool_bytes,
+	                 size_t new_v_pool_bytes) override
+	{
+		if (experts_only_)
+			return 0;
+		int rc = bind_thread();
+		if (rc != 0)
+			return rc;
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		bool swapped_any = false;
+		for (auto &st : states_) {
+			if (st.ring_blocks > 0u || st.k_pool == nullptr ||
+			    st.kv_cap_blocks >= new_num_blocks)
+				continue;
+			if (new_k_pool_bytes < st.k_pool_bytes ||
+			    (new_v_pool_bytes == 0u && st.v_pool != nullptr) ||
+			    (new_v_pool_bytes > 0u && new_v_pool_bytes < st.v_pool_bytes)) {
+				if (swapped_any)
+					invalidate_graphs();
+				return -EINVAL;
+			}
+
+			void *new_k = alloc_dev(new_k_pool_bytes);
+			void *new_v = (new_k && new_v_pool_bytes > 0u) ? alloc_dev(new_v_pool_bytes)
+			                                               : nullptr;
+			if (!new_k || (new_v_pool_bytes > 0u && !new_v)) {
+				free_dev(new_k);
+				free_dev(new_v);
+				if (swapped_any)
+					invalidate_graphs();
+				return -ENOMEM;
+			}
+
+			rc = memcpy_async(new_k, st.k_pool, st.k_pool_bytes,
+			                  kHipMemcpyDeviceToDevice);
+			if (rc == 0 && new_k_pool_bytes > st.k_pool_bytes) {
+				rc = memset_async(ptr_add_bytes(new_k, st.k_pool_bytes), 0,
+				                  new_k_pool_bytes - st.k_pool_bytes);
+			}
+			if (rc == 0 && new_v_pool_bytes > 0u) {
+				if (st.v_pool != nullptr && st.v_pool_bytes > 0u) {
+					rc = memcpy_async(new_v, st.v_pool, st.v_pool_bytes,
+					                  kHipMemcpyDeviceToDevice);
+				}
+				if (rc == 0 && new_v_pool_bytes > st.v_pool_bytes) {
+					rc = memset_async(ptr_add_bytes(new_v, st.v_pool_bytes), 0,
+					                  new_v_pool_bytes - st.v_pool_bytes);
+				}
+			}
+			if (rc == 0)
+				rc = sync();
+			if (rc != 0) {
+				(void)sync();
+				free_dev(new_k);
+				free_dev(new_v);
+				if (swapped_any)
+					invalidate_graphs();
+				return rc;
+			}
+
+			free_dev(st.k_pool);
+			free_dev(st.v_pool);
+			st.k_pool = new_k;
+			st.v_pool = new_v;
+			st.k_pool_bytes = new_k_pool_bytes;
+			st.v_pool_bytes = new_v_pool_bytes;
+			st.kv_cap_blocks = new_num_blocks;
+			swapped_any = true;
+		}
+		if (swapped_any)
+			invalidate_graphs();
+		return 0;
 	}
 
 	void reset_slot_non_kv(uint32_t slot_id, bool do_sync) override
@@ -14574,11 +14696,14 @@ private:
 	void                                        *mrope_axis_lut_buf_  = nullptr; /* uint8 [rotary_dim / 2] */
 	void                                        *mrope_pos_buf_       = nullptr; /* int32 [n_tokens, 3] */
 	size_t                                       mrope_pos_cap_       = 0u;
+	void *bidir_max_k_buf_ = nullptr; /* uint32 [n_tokens] */
+	size_t bidir_max_k_cap_ = 0u;
 	void                                        *mm_rows_buf_         = nullptr;
 	size_t                                       mm_rows_cap_         = 0u;
 	void                                        *mm_emb_buf_          = nullptr;
 	size_t                                       mm_emb_cap_          = 0u;
 	uint32_t                                     pending_mrope_tokens_ = 0u;
+	uint32_t pending_bidir_tokens_ = 0u;
 	std::unordered_map<uint32_t, DeepStackDev>   pending_deepstack_;
 	float    rope_mscale_           = 1.0f;
 	void    *mla_inv_freq_buf_ = nullptr; /* float [rope_dim / 2]: YaRN-aware RoPE pair frequencies (weights-level) */

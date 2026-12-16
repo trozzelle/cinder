@@ -8,6 +8,7 @@
 #define CINDER_ENGINE_TTS_ENGINE_H
 
 #include "tts_config.h"
+#include "tts_voice_cache.h"
 
 #include <cerrno>
 #include <cstddef>
@@ -21,14 +22,6 @@
 
 namespace cinder
 {
-
-struct TtsVoiceProfile;
-
-struct TtsIclRef {
-	std::vector<int32_t> ref_text_ids;
-	std::vector<int32_t> ref_codec_frames; /* [n_ref_frames * num_code_groups] */
-	uint32_t n_ref_frames = 0u;
-};
 
 struct TtsRequest {
 	std::string input;
@@ -46,8 +39,12 @@ struct TtsRequest {
 	uint32_t max_audio_seconds = kDefaultMaxTtsSec;
 	uint64_t seed = 0u;
 	bool has_seed = false;
-	std::optional<std::vector<float>> speaker_embedding; /* WS-5c.2 Base x-vector/ICL hook */
-	std::optional<TtsIclRef> icl_ref;                    /* WS-5c.2 Base ICL hook */
+	std::optional<std::vector<float>>
+		speaker_embedding;            /* Precomputed Base speaker embedding */
+	std::optional<TtsIclRef> icl_ref;     /* Precomputed Base ICL ref */
+	std::vector<float> ref_audio_pcm_24k; /* Base reference PCM (24 kHz mono) */
+	std::string ref_text;                 /* Optional transcript for ICL mode */
+	bool x_vector_only = false;           /* Skip Mimi codec ICL when true */
 	std::function<bool(const float *pcm, size_t n_samples)>
 		on_pcm_chunk; /* return false to cancel */
 	std::function<bool()> should_cancel;

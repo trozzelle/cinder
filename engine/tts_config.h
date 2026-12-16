@@ -32,6 +32,11 @@ constexpr uint32_t kMinMaxTtsSec = 1u;
 constexpr uint32_t kMaxMaxTtsSec = 1800u; /* 30 minutes */
 constexpr float kMinTtsSpeed = 0.25f;
 constexpr float kMaxTtsSpeed = 4.0f;
+constexpr size_t kDefaultMaxRefAudioBytes = 16u * 1024u * 1024u; /* 16 MiB */
+constexpr uint32_t kDefaultMaxRefAudioSec = 30u;
+constexpr uint32_t kMaxMaxRefAudioSec = 120u;
+constexpr float kMinRefAudioSec = 0.5f;
+constexpr size_t kDefaultTtsVoiceCacheMb = 64u;
 
 enum class Qwen3TtsMode : uint8_t {
 	CustomVoice = 0,
@@ -216,6 +221,65 @@ struct Qwen3TtsConfig {
 	std::vector<uint32_t> dec_upsampling_ratios = {2u, 2u};
 	std::vector<uint32_t> dec_upsample_rates = {8u, 5u, 4u, 3u};
 	std::string speech_tokenizer_dir;
+
+	/* ECAPA-TDNN Speaker Encoder (Base checkpoints; config.json speaker_encoder_config) */
+	uint32_t spk_enc_dim = 0u; /* 0 = inherit hidden_size (1024 for 0.6B, 2048 for 1.7B) */
+	uint32_t spk_sample_rate = 24000u;
+	uint32_t spk_mel_dim = 128u;
+	uint32_t spk_n_fft = 1024u;
+	uint32_t spk_hop_length = 256u;
+	uint32_t spk_win_length = 1024u;
+	float spk_fmin = 0.0f;
+	float spk_fmax = 12000.0f;
+	std::array<uint32_t, 5> spk_channels = {512u, 512u, 512u, 512u, 1536u};
+	std::array<uint32_t, 5> spk_kernel_sizes = {5u, 3u, 3u, 3u, 1u};
+	std::array<uint32_t, 5> spk_dilations = {1u, 2u, 3u, 4u, 1u};
+	uint32_t spk_attention_channels = 128u;
+	uint32_t spk_res2net_scale = 8u;
+	uint32_t spk_se_channels = 128u;
+
+	/* Speech Tokenizer 12 Hz Encoder (speech_tokenizer/config.json encoder_config) */
+	uint32_t enc_input_sample_rate = 24000u;
+	uint32_t encode_downsample_rate = 1920u;
+	uint32_t enc_valid_num_quantizers = 16u;
+	uint32_t enc_num_semantic_quantizers = 1u;
+	uint32_t enc_codebook_size = 2048u;
+	uint32_t enc_codebook_dim = 256u;
+	uint32_t enc_hidden_size = 512u;
+	uint32_t enc_intermediate_size = 2048u;
+	uint32_t enc_num_hidden_layers = 8u;
+	uint32_t enc_num_attention_heads = 8u;
+	uint32_t enc_num_key_value_heads = 8u;
+	uint32_t enc_head_dim = 64u;
+	uint32_t enc_num_filters = 64u;
+	uint32_t enc_compress = 2u;
+	uint32_t enc_kernel_size = 7u;
+	uint32_t enc_last_kernel_size = 3u;
+	uint32_t enc_residual_kernel_size = 3u;
+	uint32_t enc_sliding_window = 250u;
+	float enc_norm_eps = 1e-5f;
+	float enc_rope_theta = 10000.0f;
+	std::vector<uint32_t> enc_upsampling_ratios = {8u, 6u, 5u, 4u};
+
+	uint32_t resolved_spk_enc_dim() const
+	{
+		return spk_enc_dim != 0u ? spk_enc_dim : hidden_size;
+	}
+
+	uint32_t resolved_enc_downsample_stride() const
+	{
+		uint64_t seanet_prod = 1ull;
+		for (uint32_t r : enc_upsampling_ratios) {
+			if (r == 0u)
+				return 1u;
+			seanet_prod *= static_cast<uint64_t>(r);
+		}
+		if (seanet_prod == 0ull || encode_downsample_rate <= seanet_prod)
+			return 1u;
+		if ((encode_downsample_rate % seanet_prod) != 0ull)
+			return 0u;
+		return static_cast<uint32_t>(encode_downsample_rate / seanet_prod);
+	}
 
 	bool is_custom_voice() const
 	{
@@ -403,6 +467,57 @@ struct Qwen3TtsConfig {
 		}
 		if (prod != static_cast<uint64_t>(decode_upsample_rate))
 			return false;
+		/* Speaker encoder & speech tokenizer encoder validation (required on Base) */
+		if (is_base()) {
+			const uint32_t edim = resolved_spk_enc_dim();
+			if (edim != hidden_size)
+				return false;
+			if (spk_sample_rate == 0u || spk_mel_dim == 0u || spk_mel_dim > 512u)
+				return false;
+			if (spk_n_fft < 2u || spk_n_fft > 16384u || (spk_n_fft % 2u) != 0u ||
+			    spk_hop_length == 0u || spk_hop_length > spk_n_fft ||
+			    spk_win_length == 0u || spk_win_length > spk_n_fft)
+				return false;
+			if (!std::isfinite(spk_fmin) || !std::isfinite(spk_fmax) ||
+			    spk_fmin < 0.0f || spk_fmax <= spk_fmin ||
+			    spk_fmax > static_cast<float>(spk_sample_rate) * 0.5f + 1e-3f)
+				return false;
+			if (spk_res2net_scale < 2u || spk_res2net_scale > 32u ||
+			    spk_attention_channels == 0u || spk_se_channels == 0u)
+				return false;
+			for (size_t i = 0u; i < 5u; ++i) {
+				if (spk_channels[i] == 0u || spk_kernel_sizes[i] == 0u ||
+				    (spk_kernel_sizes[i] % 2u) == 0u || spk_dilations[i] == 0u)
+					return false;
+			}
+			for (size_t i = 1u; i <= 3u; ++i) {
+				if ((spk_channels[i] % spk_res2net_scale) != 0u)
+					return false;
+			}
+			if (spk_channels[4] != spk_channels[1] + spk_channels[2] + spk_channels[3])
+				return false;
+			if (enc_input_sample_rate == 0u || encode_downsample_rate == 0u ||
+			    enc_valid_num_quantizers < num_code_groups ||
+			    enc_num_semantic_quantizers != 1u || enc_codebook_size == 0u ||
+			    enc_codebook_dim == 0u || enc_hidden_size == 0u ||
+			    enc_intermediate_size == 0u || enc_num_hidden_layers == 0u ||
+			    enc_num_hidden_layers > 64u || enc_num_attention_heads == 0u ||
+			    enc_num_key_value_heads == 0u ||
+			    (enc_num_attention_heads % enc_num_key_value_heads) != 0u ||
+			    enc_head_dim == 0u || (enc_head_dim % 2u) != 0u ||
+			    enc_num_filters == 0u || enc_compress == 0u ||
+			    (enc_num_filters % enc_compress) != 0u || enc_kernel_size == 0u ||
+			    enc_last_kernel_size == 0u || enc_residual_kernel_size == 0u ||
+			    enc_sliding_window == 0u || enc_upsampling_ratios.empty() ||
+			    enc_upsampling_ratios.size() > 8u)
+				return false;
+			if (!std::isfinite(enc_norm_eps) || enc_norm_eps <= 0.0f ||
+			    !std::isfinite(enc_rope_theta) || enc_rope_theta <= 0.0f)
+				return false;
+			const uint32_t ds_stride = resolved_enc_downsample_stride();
+			if (ds_stride == 0u || ds_stride > 16u)
+				return false;
+		}
 		return true;
 	}
 };

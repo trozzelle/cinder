@@ -1248,6 +1248,10 @@ int CompressedTensorsSafetensorsStore::build_plain_recipe(const std::string &raw
 		rec.view.ndims   = 2u;
 		rec.view.dims[0] = in_flat;
 		rec.view.dims[1] = rt.shape[0];
+	} else if (canon == "vision.pos_embed.weight" && rt.shape.size() == 3u) {
+		rec.view.ndims = 2u;
+		rec.view.dims[0] = rt.shape[2];
+		rec.view.dims[1] = rt.shape[0] * rt.shape[1];
 	} else if (rt.shape.empty() && rt.nbytes > 0u) {
 		rec.view.ndims = 1u;
 		rec.view.dims[0] = 1u;
@@ -1308,10 +1312,10 @@ int CompressedTensorsSafetensorsStore::build_canonical_recipes(std::string *err)
 		std::string exp_kind;
 		uint32_t    exp_layer = 0u;
 		if (hf_is_vision_key(raw_name)) {
-			if (cfg.arch == ArchKind::Llama4 || cfg.arch == ArchKind::Gemma4 ||
-			    !hf_map_vision_tensor_name(raw_name, canon))
+			if (!hf_map_vision_tensor_name(raw_name, canon))
 				continue;
-			has_vision_ = true;
+			if (canon == "vision.patch_embed.weight")
+				has_vision_ = true;
 
 		} else if (!hf_map_to_canonical(hf_strip_prefix(is_packed ? stem + ".weight" : raw_name), cfg,
 						 canon, &exp_idx, &exp_kind, &exp_layer)) {

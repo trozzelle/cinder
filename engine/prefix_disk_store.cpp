@@ -201,18 +201,210 @@ int read_all_fd(int fd, void *buf, size_t nbytes)
 	return 0;
 }
 
-/* Reads the v1 header and, for version 2, the extension. out_hdr_bytes = on-disk header size. */
-int read_cpx_header(int fd, CpxFileHeader &hdr, CpxFileHeaderV2Ext &ext, uint64_t &out_hdr_bytes)
+uint32_t compute_cpx_body_crc(const std::vector<int32_t> &tokens,
+			      const StateSnapshot &primary,
+			      const StateSnapshot &secondary)
 {
-	ext = CpxFileHeaderV2Ext{};
-	out_hdr_bytes = sizeof(CpxFileHeader);
-	if (int rc = read_all_fd(fd, &hdr, sizeof(hdr)); rc != 0)
-		return rc;
-	if (hdr.version == kCpxVersionV2) {
-		if (int rc = read_all_fd(fd, &ext, sizeof(ext)); rc != 0)
-			return rc;
-		out_hdr_bytes += sizeof(ext);
+	uint32_t crc = 0u;
+	crc = crc32c_update(crc, tokens.data(), tokens.size() * sizeof(int32_t));
+	crc = crc32c_update(crc, primary.payload.data(), primary.payload.size());
+	crc = crc32c_update(crc, primary.ple_tail_tokens.data(),
+			    primary.ple_tail_tokens.size() * sizeof(int32_t));
+	crc = crc32c_update(crc, primary.mtp_boundary_h.data(), primary.mtp_boundary_h.size());
+	crc = crc32c_update(crc, secondary.payload.data(), secondary.payload.size());
+	crc = crc32c_update(crc, secondary.ple_tail_tokens.data(),
+			    secondary.ple_tail_tokens.size() * sizeof(int32_t));
+	crc = crc32c_update(crc, secondary.mtp_boundary_h.data(), secondary.mtp_boundary_h.size());
+	return crc;
+}
+
+int build_cpx_header(const Digest16 &namespace_hash,
+		     bool portable_pure_kv,
+		     const std::vector<int32_t> &tokens,
+		     const StateSnapshot &primary,
+		     const StateSnapshot &secondary,
+		     CpxFileHeader &out_hdr,
+		     CpxFileHeaderV2Ext &out_ext,
+		     bool &out_use_v2,
+		     uint64_t &out_hdr_bytes,
+		     uint64_t &out_body_bytes,
+		     Digest16 &out_key_hash,
+		     std::string *err = nullptr)
+{
+	if (tokens.empty() || primary.empty()) {
+		set_err(err, "tokens and primary snapshot must be non-empty");
+		return -EINVAL;
 	}
+	if (tokens.size() > kMaxCpxTokenCount) {
+		set_err(err, "token count exceeds maximum CPX limit");
+		return -EFBIG;
+	}
+	if (primary.ple_tail_tokens.size() > UINT32_MAX ||
+	    primary.mtp_boundary_h.size() > UINT32_MAX ||
+	    secondary.ple_tail_tokens.size() > UINT32_MAX ||
+	    secondary.mtp_boundary_h.size() > UINT32_MAX) {
+		set_err(err, "snapshot auxiliary payload exceeds uint32_t limit");
+		return -EFBIG;
+	}
+
+	out_hdr = CpxFileHeader{};
+	out_hdr.magic       = kCpxMagic;
+	out_hdr.version     = kCpxVersion;
+	out_hdr.compression = kCpxCompressionNone;
+	out_hdr.flags       = (!secondary.empty() ? kCpxFlagHasSecondary : 0u) |
+			      (portable_pure_kv ? kCpxFlagPortablePureKv : 0u);
+	out_hdr.token_count = static_cast<uint32_t>(tokens.size());
+	std::memcpy(out_hdr.namespace_hash, namespace_hash.data(), 16u);
+	out_key_hash = sha256_prefix16(tokens.data(), tokens.size() * sizeof(int32_t));
+	std::memcpy(out_hdr.key_hash, out_key_hash.data(), 16u);
+	out_hdr.pri_seq_len       = primary.seq_len;
+	out_hdr.pri_mtp_seq_len   = primary.mtp_seq_len;
+	out_hdr.sec_seq_len       = secondary.seq_len;
+	out_hdr.sec_mtp_seq_len   = secondary.mtp_seq_len;
+	out_hdr.pri_payload_bytes = primary.payload.size();
+	out_hdr.pri_ple_tokens    = static_cast<uint32_t>(primary.ple_tail_tokens.size());
+	out_hdr.pri_mtp_h_bytes   = static_cast<uint32_t>(primary.mtp_boundary_h.size());
+	out_hdr.sec_payload_bytes = secondary.payload.size();
+	out_hdr.sec_ple_tokens    = static_cast<uint32_t>(secondary.ple_tail_tokens.size());
+	out_hdr.sec_mtp_h_bytes   = static_cast<uint32_t>(secondary.mtp_boundary_h.size());
+
+	out_use_v2 = primary.mrope_delta != 0 || secondary.mrope_delta != 0;
+	out_ext    = CpxFileHeaderV2Ext{};
+	if (out_use_v2) {
+		out_hdr.version         = kCpxVersionV2;
+		out_ext.pri_mrope_delta = primary.mrope_delta;
+		out_ext.sec_mrope_delta = secondary.mrope_delta;
+	}
+	out_hdr_bytes = sizeof(CpxFileHeader) + (out_use_v2 ? sizeof(CpxFileHeaderV2Ext) : 0u);
+
+	if (!compute_expected_body_bytes(out_hdr, out_body_bytes)) {
+		set_err(err, "CPX payload exceeds maximum file size");
+		return -EFBIG;
+	}
+	uint64_t total_bytes = 0u;
+	if (__builtin_add_overflow(out_hdr_bytes, out_body_bytes, &total_bytes) ||
+	    total_bytes > kMaxCpxFileBytes) {
+		set_err(err, "CPX file size exceeds maximum limit");
+		return -EFBIG;
+	}
+	return 0;
+}
+
+void finalize_cpx_header_crcs(CpxFileHeader &hdr,
+			      const CpxFileHeaderV2Ext *ext,
+			      const std::vector<int32_t> &tokens,
+			      const StateSnapshot &primary,
+			      const StateSnapshot &secondary)
+{
+	hdr.body_crc32c   = compute_cpx_body_crc(tokens, primary, secondary);
+	hdr.header_crc32c = compute_header_crc(hdr, ext);
+}
+
+/* Read and verify CpxFileHeader (+ optional CpxFileHeaderV2Ext) against expected
+ * namespace hash and file size. Returns 0, -EINVAL (format/namespace), or -EIO (CRC/truncation). */
+int read_and_verify_cpx_header(int fd,
+			       const Digest16 &expected_namespace_hash,
+			       uint64_t actual_file_size,
+			       CpxFileHeader &out_hdr,
+			       CpxFileHeaderV2Ext &out_ext,
+			       uint64_t &out_hdr_bytes,
+			       uint64_t &out_body_bytes,
+			       std::string *err = nullptr)
+{
+	out_hdr        = CpxFileHeader{};
+	out_ext        = CpxFileHeaderV2Ext{};
+	out_hdr_bytes  = sizeof(CpxFileHeader);
+	out_body_bytes = 0u;
+
+	if (int rc = read_all_fd(fd, &out_hdr, sizeof(out_hdr)); rc != 0) {
+		set_err(err, "failed to read CPX header: " + std::string(std::strerror(-rc)));
+		return rc;
+	}
+	if (out_hdr.magic != kCpxMagic) {
+		set_err(err, "invalid CPX magic");
+		return -EINVAL;
+	}
+	if (out_hdr.version != kCpxVersion && out_hdr.version != kCpxVersionV2) {
+		set_err(err, "unsupported CPX version " + std::to_string(out_hdr.version));
+		return -EINVAL;
+	}
+	if (out_hdr.compression != kCpxCompressionNone) {
+		set_err(err, "unsupported CPX compression " + std::to_string(out_hdr.compression));
+		return -EINVAL;
+	}
+	if (out_hdr.version == kCpxVersionV2) {
+		if (int rc = read_all_fd(fd, &out_ext, sizeof(out_ext)); rc != 0) {
+			set_err(err, "truncated CPX v2 header extension");
+			return rc;
+		}
+		out_hdr_bytes += sizeof(out_ext);
+	}
+	const uint32_t expected_hcrc =
+		compute_header_crc(out_hdr, out_hdr.version == kCpxVersionV2 ? &out_ext : nullptr);
+	if (out_hdr.header_crc32c != expected_hcrc) {
+		set_err(err, "CPX header CRC32C mismatch");
+		return -EIO;
+	}
+	if (std::memcmp(out_hdr.namespace_hash, expected_namespace_hash.data(), 16u) != 0) {
+		set_err(err, "CPX namespace hash mismatch");
+		return -EINVAL;
+	}
+	if (!compute_expected_body_bytes(out_hdr, out_body_bytes) ||
+	    actual_file_size != out_hdr_bytes + out_body_bytes) {
+		set_err(err, "CPX file size or header bounds mismatch");
+		return -EIO;
+	}
+	return 0;
+}
+
+int read_cpx_body_from_fd(int fd,
+			  const CpxFileHeader &hdr,
+			  const CpxFileHeaderV2Ext &ext,
+			  std::vector<int32_t> &out_tokens,
+			  StateSnapshot &out_primary,
+			  StateSnapshot &out_secondary)
+{
+	std::vector<int32_t> tokens(hdr.token_count);
+	StateSnapshot pri;
+	pri.seq_len     = hdr.pri_seq_len;
+	pri.mtp_seq_len = hdr.pri_mtp_seq_len;
+	pri.mrope_delta = ext.pri_mrope_delta;
+	pri.payload.resize(static_cast<size_t>(hdr.pri_payload_bytes));
+	pri.ple_tail_tokens.resize(hdr.pri_ple_tokens);
+	pri.mtp_boundary_h.resize(hdr.pri_mtp_h_bytes);
+
+	StateSnapshot sec;
+	sec.seq_len     = hdr.sec_seq_len;
+	sec.mtp_seq_len = hdr.sec_mtp_seq_len;
+	sec.mrope_delta = ext.sec_mrope_delta;
+	sec.payload.resize(static_cast<size_t>(hdr.sec_payload_bytes));
+	sec.ple_tail_tokens.resize(hdr.sec_ple_tokens);
+	sec.mtp_boundary_h.resize(hdr.sec_mtp_h_bytes);
+
+	int rc = read_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t));
+	if (rc == 0 && !pri.payload.empty())
+		rc = read_all_fd(fd, pri.payload.data(), pri.payload.size());
+	if (rc == 0 && !pri.ple_tail_tokens.empty())
+		rc = read_all_fd(fd, pri.ple_tail_tokens.data(), pri.ple_tail_tokens.size() * sizeof(int32_t));
+	if (rc == 0 && !pri.mtp_boundary_h.empty())
+		rc = read_all_fd(fd, pri.mtp_boundary_h.data(), pri.mtp_boundary_h.size());
+	if (rc == 0 && !sec.payload.empty())
+		rc = read_all_fd(fd, sec.payload.data(), sec.payload.size());
+	if (rc == 0 && !sec.ple_tail_tokens.empty())
+		rc = read_all_fd(fd, sec.ple_tail_tokens.data(), sec.ple_tail_tokens.size() * sizeof(int32_t));
+	if (rc == 0 && !sec.mtp_boundary_h.empty())
+		rc = read_all_fd(fd, sec.mtp_boundary_h.data(), sec.mtp_boundary_h.size());
+	if (rc != 0)
+		return rc;
+
+	const uint32_t body_crc = compute_cpx_body_crc(tokens, pri, sec);
+	const Digest16 kh = sha256_prefix16(tokens.data(), tokens.size() * sizeof(int32_t));
+	if (body_crc != hdr.body_crc32c || std::memcmp(kh.data(), hdr.key_hash, 16u) != 0)
+		return -EIO;
+
+	out_tokens    = std::move(tokens);
+	out_primary   = std::move(pri);
+	out_secondary = std::move(sec);
 	return 0;
 }
 
@@ -236,6 +428,49 @@ int write_all_fd(int fd, const void *buf, size_t nbytes)
 		if (w == 0)
 			return -EIO;
 		done += static_cast<size_t>(w);
+	}
+	return 0;
+}
+
+int write_cpx_to_fd_and_rename(int fd,
+			       const std::string &tmp_path,
+			       const std::string &dst_path,
+			       const CpxFileHeader &hdr,
+			       const CpxFileHeaderV2Ext *ext,
+			       const std::vector<int32_t> &tokens,
+			       const StateSnapshot &primary,
+			       const StateSnapshot &secondary)
+{
+	int wrc = write_all_fd(fd, &hdr, sizeof(hdr));
+	if (wrc == 0 && ext)
+		wrc = write_all_fd(fd, ext, sizeof(*ext));
+	if (wrc == 0)
+		wrc = write_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t));
+	if (wrc == 0 && !primary.payload.empty())
+		wrc = write_all_fd(fd, primary.payload.data(), primary.payload.size());
+	if (wrc == 0 && !primary.ple_tail_tokens.empty())
+		wrc = write_all_fd(fd, primary.ple_tail_tokens.data(),
+				   primary.ple_tail_tokens.size() * sizeof(int32_t));
+	if (wrc == 0 && !primary.mtp_boundary_h.empty())
+		wrc = write_all_fd(fd, primary.mtp_boundary_h.data(), primary.mtp_boundary_h.size());
+	if (wrc == 0 && !secondary.payload.empty())
+		wrc = write_all_fd(fd, secondary.payload.data(), secondary.payload.size());
+	if (wrc == 0 && !secondary.ple_tail_tokens.empty())
+		wrc = write_all_fd(fd, secondary.ple_tail_tokens.data(),
+				   secondary.ple_tail_tokens.size() * sizeof(int32_t));
+	if (wrc == 0 && !secondary.mtp_boundary_h.empty())
+		wrc = write_all_fd(fd, secondary.mtp_boundary_h.data(), secondary.mtp_boundary_h.size());
+	if (::close(fd) != 0 && wrc == 0)
+		wrc = -errno;
+
+	if (wrc != 0) {
+		(void)::unlink(tmp_path.c_str());
+		return wrc;
+	}
+	if (::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+		const int e = errno;
+		(void)::unlink(tmp_path.c_str());
+		return -e;
 	}
 	return 0;
 }
@@ -482,27 +717,14 @@ void refund_wear_bytes_locked(const std::string &root_dir,
 	}
 }
 
-bool validate_cpx_header(const CpxFileHeader &hdr,
-			 const CpxFileHeaderV2Ext &ext,
-			 uint64_t hdr_bytes,
-			 const PrefixDiskConfig &cfg,
-			 const std::string &filename,
-			 uint64_t actual_file_size,
-			 uint64_t &out_body_bytes)
+bool matches_store_cpx_metadata(const CpxFileHeader &hdr,
+				const PrefixDiskConfig &cfg,
+				const std::string &filename)
 {
 	const bool portable_flag = (hdr.flags & kCpxFlagPortablePureKv) != 0u;
-	if (hdr.magic != kCpxMagic ||
-	    (hdr.version != kCpxVersion && hdr.version != kCpxVersionV2) ||
-	    hdr.compression != kCpxCompressionNone ||
-	    hdr.header_crc32c != compute_header_crc(hdr, hdr.version == kCpxVersionV2 ? &ext : nullptr) ||
-	    portable_flag != cfg.portable_pure_kv ||
-	    std::memcmp(hdr.namespace_hash, cfg.namespace_hash.data(), 16u) != 0 ||
-	    !compute_expected_body_bytes(hdr, out_body_bytes) ||
-	    actual_file_size != hdr_bytes + out_body_bytes) {
+	if (portable_flag != cfg.portable_pure_kv)
 		return false;
-	}
-	const std::string expected_name = hex_encode(hdr.key_hash, 16u) + ".cpx";
-	return filename == expected_name;
+	return filename == (hex_encode(hdr.key_hash, 16u) + ".cpx");
 }
 
 } /* namespace */
@@ -631,9 +853,10 @@ int PrefixDiskStore::open(const PrefixDiskConfig &cfg,
 		CpxFileHeaderV2Ext ext{};
 		uint64_t hdr_bytes = 0u;
 		uint64_t body_bytes = 0u;
-		bool valid = (read_cpx_header(fd, hdr, ext, hdr_bytes) == 0) &&
-			     validate_cpx_header(hdr, ext, hdr_bytes, cfg_, fname,
-						 static_cast<uint64_t>(st.st_size), body_bytes);
+		bool valid = (read_and_verify_cpx_header(fd, cfg_.namespace_hash,
+							 static_cast<uint64_t>(st.st_size),
+							 hdr, ext, hdr_bytes, body_bytes) == 0) &&
+			     matches_store_cpx_metadata(hdr, cfg_, fname);
 
 		std::vector<int32_t> tokens;
 		if (valid) {
@@ -682,49 +905,21 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 {
 	out_meta = ColdIndexEntry{};
 	out_skipped_budget = false;
-	if (!open_ || tokens.empty() || primary.empty())
+	if (!open_)
 		return -EINVAL;
-	if (tokens.size() > kMaxCpxTokenCount)
-		return -EFBIG;
-	if (primary.ple_tail_tokens.size() > UINT32_MAX ||
-	    primary.mtp_boundary_h.size() > UINT32_MAX ||
-	    secondary.ple_tail_tokens.size() > UINT32_MAX ||
-	    secondary.mtp_boundary_h.size() > UINT32_MAX)
-		return -EFBIG;
 
 	CpxFileHeader hdr{};
-	hdr.magic       = kCpxMagic;
-	hdr.version     = kCpxVersion;
-	hdr.compression = kCpxCompressionNone;
-	hdr.flags       = (!secondary.empty() ? kCpxFlagHasSecondary : 0u) |
-			  (cfg_.portable_pure_kv ? kCpxFlagPortablePureKv : 0u);
-	hdr.token_count = static_cast<uint32_t>(tokens.size());
-	std::memcpy(hdr.namespace_hash, cfg_.namespace_hash.data(), 16u);
-	const Digest16 key_hash = sha256_prefix16(tokens.data(), tokens.size() * sizeof(int32_t));
-	std::memcpy(hdr.key_hash, key_hash.data(), 16u);
-	hdr.pri_seq_len       = primary.seq_len;
-	hdr.pri_mtp_seq_len   = primary.mtp_seq_len;
-	hdr.sec_seq_len       = secondary.seq_len;
-	hdr.sec_mtp_seq_len   = secondary.mtp_seq_len;
-	hdr.pri_payload_bytes = primary.payload.size();
-	hdr.pri_ple_tokens    = static_cast<uint32_t>(primary.ple_tail_tokens.size());
-	hdr.pri_mtp_h_bytes   = static_cast<uint32_t>(primary.mtp_boundary_h.size());
-	hdr.sec_payload_bytes = secondary.payload.size();
-	hdr.sec_ple_tokens    = static_cast<uint32_t>(secondary.ple_tail_tokens.size());
-	hdr.sec_mtp_h_bytes   = static_cast<uint32_t>(secondary.mtp_boundary_h.size());
-
-	const bool use_v2 = primary.mrope_delta != 0 || secondary.mrope_delta != 0;
 	CpxFileHeaderV2Ext ext{};
-	if (use_v2) {
-		hdr.version         = kCpxVersionV2;
-		ext.pri_mrope_delta = primary.mrope_delta;
-		ext.sec_mrope_delta = secondary.mrope_delta;
-	}
-	const uint64_t hdr_bytes = sizeof(CpxFileHeader) + (use_v2 ? sizeof(CpxFileHeaderV2Ext) : 0u);
-
+	bool use_v2 = false;
+	uint64_t hdr_bytes = 0u;
 	uint64_t body_bytes = 0u;
-	if (!compute_expected_body_bytes(hdr, body_bytes))
-		return -EFBIG;
+	Digest16 key_hash{};
+	if (int hrc = build_cpx_header(cfg_.namespace_hash, cfg_.portable_pure_kv,
+				       tokens, primary, secondary,
+				       hdr, ext, use_v2, hdr_bytes, body_bytes, key_hash);
+	    hrc != 0) {
+		return hrc;
+	}
 	const uint64_t file_bytes = hdr_bytes + body_bytes;
 
 	/* Oversized single entry: skip without evicting valid cached entries. */
@@ -766,18 +961,7 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 			refund_wear_bytes_locked(root_dir_, reserved_hour, file_bytes);
 	};
 
-	uint32_t body_crc = 0u;
-	body_crc = crc32c_update(body_crc, tokens.data(), tokens.size() * sizeof(int32_t));
-	body_crc = crc32c_update(body_crc, primary.payload.data(), primary.payload.size());
-	body_crc = crc32c_update(body_crc, primary.ple_tail_tokens.data(),
-				 primary.ple_tail_tokens.size() * sizeof(int32_t));
-	body_crc = crc32c_update(body_crc, primary.mtp_boundary_h.data(), primary.mtp_boundary_h.size());
-	body_crc = crc32c_update(body_crc, secondary.payload.data(), secondary.payload.size());
-	body_crc = crc32c_update(body_crc, secondary.ple_tail_tokens.data(),
-				 secondary.ple_tail_tokens.size() * sizeof(int32_t));
-	body_crc = crc32c_update(body_crc, secondary.mtp_boundary_h.data(), secondary.mtp_boundary_h.size());
-	hdr.body_crc32c   = body_crc;
-	hdr.header_crc32c = compute_header_crc(hdr, use_v2 ? &ext : nullptr);
+	finalize_cpx_header_crcs(hdr, use_v2 ? &ext : nullptr, tokens, primary, secondary);
 
 	const std::string filename = hex_encode(key_hash.data(), key_hash.size()) + ".cpx";
 	const std::string dst_path = ns_dir_ + "/" + filename;
@@ -792,38 +976,12 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 		return fd;
 	}
 
-	int wrc = write_all_fd(fd, &hdr, sizeof(hdr));
-	if (wrc == 0 && use_v2)
-		wrc = write_all_fd(fd, &ext, sizeof(ext));
-	if (wrc == 0)
-		wrc = write_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t));
-	if (wrc == 0 && !primary.payload.empty())
-		wrc = write_all_fd(fd, primary.payload.data(), primary.payload.size());
-	if (wrc == 0 && !primary.ple_tail_tokens.empty())
-		wrc = write_all_fd(fd, primary.ple_tail_tokens.data(),
-				   primary.ple_tail_tokens.size() * sizeof(int32_t));
-	if (wrc == 0 && !primary.mtp_boundary_h.empty())
-		wrc = write_all_fd(fd, primary.mtp_boundary_h.data(), primary.mtp_boundary_h.size());
-	if (wrc == 0 && !secondary.payload.empty())
-		wrc = write_all_fd(fd, secondary.payload.data(), secondary.payload.size());
-	if (wrc == 0 && !secondary.ple_tail_tokens.empty())
-		wrc = write_all_fd(fd, secondary.ple_tail_tokens.data(),
-				   secondary.ple_tail_tokens.size() * sizeof(int32_t));
-	if (wrc == 0 && !secondary.mtp_boundary_h.empty())
-		wrc = write_all_fd(fd, secondary.mtp_boundary_h.data(), secondary.mtp_boundary_h.size());
-	if (::close(fd) != 0 && wrc == 0)
-		wrc = -errno;
-
-	if (wrc != 0) {
-		(void)::unlink(tmp_path.c_str());
+	if (int wrc = write_cpx_to_fd_and_rename(fd, tmp_path, dst_path, hdr,
+						 use_v2 ? &ext : nullptr,
+						 tokens, primary, secondary);
+	    wrc != 0) {
 		refund_on_fail();
 		return wrc;
-	}
-	if (::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
-		const int e = errno;
-		(void)::unlink(tmp_path.c_str());
-		refund_on_fail();
-		return -e;
 	}
 
 	writes_.fetch_add(1u, std::memory_order_relaxed);
@@ -995,61 +1153,19 @@ int PrefixDiskStore::get(const std::string &filename,
 	CpxFileHeaderV2Ext ext{};
 	uint64_t hdr_bytes = 0u;
 	uint64_t body_bytes = 0u;
-	if (read_cpx_header(fd, hdr, ext, hdr_bytes) != 0 ||
-	    !validate_cpx_header(hdr, ext, hdr_bytes, cfg_, filename,
-				 static_cast<uint64_t>(st.st_size), body_bytes)) {
+	if (read_and_verify_cpx_header(fd, cfg_.namespace_hash,
+				       static_cast<uint64_t>(st.st_size),
+				       hdr, ext, hdr_bytes, body_bytes) != 0 ||
+	    !matches_store_cpx_metadata(hdr, cfg_, filename)) {
 		return fail_corrupt(-EBADMSG);
 	}
 	if (!expected_tokens.empty() && hdr.token_count != expected_tokens.size())
 		return fail_corrupt(-EBADMSG);
 
-	std::vector<int32_t> tokens(hdr.token_count);
+	std::vector<int32_t> tokens;
 	StateSnapshot pri;
-	pri.seq_len     = hdr.pri_seq_len;
-	pri.mtp_seq_len = hdr.pri_mtp_seq_len;
-	pri.mrope_delta = ext.pri_mrope_delta;
-	pri.payload.resize(static_cast<size_t>(hdr.pri_payload_bytes));
-	pri.ple_tail_tokens.resize(hdr.pri_ple_tokens);
-	pri.mtp_boundary_h.resize(hdr.pri_mtp_h_bytes);
-
 	StateSnapshot sec;
-	sec.seq_len     = hdr.sec_seq_len;
-	sec.mtp_seq_len = hdr.sec_mtp_seq_len;
-	sec.mrope_delta = ext.sec_mrope_delta;
-	sec.payload.resize(static_cast<size_t>(hdr.sec_payload_bytes));
-	sec.ple_tail_tokens.resize(hdr.sec_ple_tokens);
-	sec.mtp_boundary_h.resize(hdr.sec_mtp_h_bytes);
-
-	int rc = read_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t));
-	if (rc == 0 && !pri.payload.empty())
-		rc = read_all_fd(fd, pri.payload.data(), pri.payload.size());
-	if (rc == 0 && !pri.ple_tail_tokens.empty())
-		rc = read_all_fd(fd, pri.ple_tail_tokens.data(), pri.ple_tail_tokens.size() * sizeof(int32_t));
-	if (rc == 0 && !pri.mtp_boundary_h.empty())
-		rc = read_all_fd(fd, pri.mtp_boundary_h.data(), pri.mtp_boundary_h.size());
-	if (rc == 0 && !sec.payload.empty())
-		rc = read_all_fd(fd, sec.payload.data(), sec.payload.size());
-	if (rc == 0 && !sec.ple_tail_tokens.empty())
-		rc = read_all_fd(fd, sec.ple_tail_tokens.data(), sec.ple_tail_tokens.size() * sizeof(int32_t));
-	if (rc == 0 && !sec.mtp_boundary_h.empty())
-		rc = read_all_fd(fd, sec.mtp_boundary_h.data(), sec.mtp_boundary_h.size());
-	if (rc != 0)
-		return fail_corrupt(-EBADMSG);
-
-	uint32_t body_crc = 0u;
-	body_crc = crc32c_update(body_crc, tokens.data(), tokens.size() * sizeof(int32_t));
-	body_crc = crc32c_update(body_crc, pri.payload.data(), pri.payload.size());
-	body_crc = crc32c_update(body_crc, pri.ple_tail_tokens.data(),
-				 pri.ple_tail_tokens.size() * sizeof(int32_t));
-	body_crc = crc32c_update(body_crc, pri.mtp_boundary_h.data(), pri.mtp_boundary_h.size());
-	body_crc = crc32c_update(body_crc, sec.payload.data(), sec.payload.size());
-	body_crc = crc32c_update(body_crc, sec.ple_tail_tokens.data(),
-				 sec.ple_tail_tokens.size() * sizeof(int32_t));
-	body_crc = crc32c_update(body_crc, sec.mtp_boundary_h.data(), sec.mtp_boundary_h.size());
-
-	const Digest16 kh = sha256_prefix16(tokens.data(), tokens.size() * sizeof(int32_t));
-	if (body_crc != hdr.body_crc32c ||
-	    std::memcmp(kh.data(), hdr.key_hash, 16u) != 0 ||
+	if (read_cpx_body_from_fd(fd, hdr, ext, tokens, pri, sec) != 0 ||
 	    (!expected_tokens.empty() && tokens != expected_tokens)) {
 		return fail_corrupt(-EBADMSG);
 	}
@@ -1117,6 +1233,172 @@ PrefixDiskStats PrefixDiskStore::stats() const
 	s.corrupt_purges     = corrupt_purges_.load(std::memory_order_relaxed);
 	s.write_errors       = write_errors_.load(std::memory_order_relaxed);
 	return s;
+}
+
+bool is_valid_slot_filename(std::string_view name)
+{
+	if (name.empty() || name.size() > 128u)
+		return false;
+	auto is_alnum = [](char c) {
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+	};
+	if (!is_alnum(name.front()))
+		return false;
+	for (size_t i = 1u; i < name.size(); ++i) {
+		const char c = name[i];
+		if (!is_alnum(c) && c != '.' && c != '_' && c != '-')
+			return false;
+	}
+	return name.find("..") == std::string_view::npos;
+}
+
+int write_cpx_file(const std::string &full_path,
+		   const Digest16 &namespace_hash,
+		   bool portable_pure_kv,
+		   const std::vector<int32_t> &tokens,
+		   const StateSnapshot &primary,
+		   const StateSnapshot &secondary,
+		   uint64_t *out_bytes_written,
+		   std::string *err)
+{
+	if (out_bytes_written)
+		*out_bytes_written = 0u;
+	if (err)
+		err->clear();
+
+	if (full_path.empty() || full_path.back() == '/') {
+		set_err(err, "invalid CPX file path '" + full_path + "'");
+		return -EINVAL;
+	}
+
+	CpxFileHeader hdr{};
+	CpxFileHeaderV2Ext ext{};
+	bool use_v2 = false;
+	uint64_t hdr_bytes = 0u;
+	uint64_t body_bytes = 0u;
+	Digest16 key_hash{};
+	if (int hrc = build_cpx_header(namespace_hash, portable_pure_kv,
+				       tokens, primary, secondary,
+				       hdr, ext, use_v2, hdr_bytes, body_bytes, key_hash, err);
+	    hrc != 0) {
+		return hrc;
+	}
+
+	struct stat st{};
+	if (::lstat(full_path.c_str(), &st) == 0) {
+		if (S_ISLNK(st.st_mode)) {
+			set_err(err, "refusing to overwrite symlink target '" + full_path + "'");
+			return -ELOOP;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			set_err(err, "target path '" + full_path + "' is a directory");
+			return -EISDIR;
+		}
+		if (!S_ISREG(st.st_mode)) {
+			set_err(err, "target path '" + full_path + "' is not a regular file");
+			return -EINVAL;
+		}
+	} else if (errno != ENOENT) {
+		const int e = errno;
+		set_err(err, "lstat failed on '" + full_path + "': " + std::strerror(e));
+		return -e;
+	}
+
+	const size_t slash = full_path.rfind('/');
+	const std::string parent_dir = (slash == std::string::npos) ? "."
+				     : ((slash == 0u) ? "/" : full_path.substr(0u, slash));
+	std::string tmp_path;
+	const int fd = open_unique_temp(parent_dir, ".tmp.", tmp_path);
+	if (fd < 0) {
+		set_err(err, "failed to create temp CPX file in '" + parent_dir + "': " +
+			std::strerror(-fd));
+		return fd;
+	}
+
+	finalize_cpx_header_crcs(hdr, use_v2 ? &ext : nullptr, tokens, primary, secondary);
+
+	if (int wrc = write_cpx_to_fd_and_rename(fd, tmp_path, full_path, hdr,
+						 use_v2 ? &ext : nullptr,
+						 tokens, primary, secondary);
+	    wrc != 0) {
+		set_err(err, "failed writing CPX file '" + full_path + "': " + std::strerror(-wrc));
+		return wrc;
+	}
+
+	if (out_bytes_written)
+		*out_bytes_written = hdr_bytes + body_bytes;
+	return 0;
+}
+
+int read_cpx_file(const std::string &full_path,
+		  const Digest16 &expected_namespace_hash,
+		  std::vector<int32_t> &out_tokens,
+		  StateSnapshot &out_primary,
+		  StateSnapshot &out_secondary,
+		  uint64_t *out_bytes_read,
+		  std::string *err)
+{
+	out_tokens.clear();
+	out_primary   = StateSnapshot{};
+	out_secondary = StateSnapshot{};
+	if (out_bytes_read)
+		*out_bytes_read = 0u;
+	if (err)
+		err->clear();
+
+	if (full_path.empty()) {
+		set_err(err, "empty CPX file path");
+		return -EINVAL;
+	}
+
+	const int fd = ::open(full_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		const int e = errno;
+		set_err(err, "failed to open '" + full_path + "': " + std::strerror(e));
+		return -e;
+	}
+
+	struct stat st{};
+	if (::fstat(fd, &st) != 0) {
+		const int e = errno;
+		::close(fd);
+		set_err(err, "fstat failed on '" + full_path + "': " + std::strerror(e));
+		return -e;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		::close(fd);
+		set_err(err, "path '" + full_path + "' is not a regular file");
+		return -EINVAL;
+	}
+
+	CpxFileHeader hdr{};
+	CpxFileHeaderV2Ext ext{};
+	uint64_t hdr_bytes = 0u;
+	uint64_t body_bytes = 0u;
+	if (int rc = read_and_verify_cpx_header(fd, expected_namespace_hash,
+						static_cast<uint64_t>(st.st_size),
+						hdr, ext, hdr_bytes, body_bytes, err);
+	    rc != 0) {
+		::close(fd);
+		return rc;
+	}
+
+	std::vector<int32_t> tokens;
+	StateSnapshot pri;
+	StateSnapshot sec;
+	if (int rc = read_cpx_body_from_fd(fd, hdr, ext, tokens, pri, sec); rc != 0) {
+		::close(fd);
+		set_err(err, "CPX body read or checksum verification failed in '" + full_path + "'");
+		return rc;
+	}
+	::close(fd);
+
+	out_tokens    = std::move(tokens);
+	out_primary   = std::move(pri);
+	out_secondary = std::move(sec);
+	if (out_bytes_read)
+		*out_bytes_read = static_cast<uint64_t>(st.st_size);
+	return 0;
 }
 
 } /* namespace cinder */

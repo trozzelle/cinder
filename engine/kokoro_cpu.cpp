@@ -61,7 +61,7 @@ bool read_file_bytes(const std::string &path, std::vector<uint8_t> &out)
 	int fd = ::open(path.c_str(), O_RDONLY);
 	if (fd < 0)
 		return false;
-	struct stat st{};
+	struct stat st = {};
 	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
 	    static_cast<uint64_t>(st.st_size) > 256ull * 1024ull * 1024ull) {
 		::close(fd);

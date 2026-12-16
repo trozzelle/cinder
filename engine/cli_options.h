@@ -231,6 +231,9 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 	}
 	if (const char *env_pcdir = std::getenv("CINDER_PREFIX_CACHE_DIR"); env_pcdir && env_pcdir[0] != '\0')
 		opts.prefix_cache_dir = env_pcdir;
+	if (const char *env_swdir = std::getenv("CINDER_KV_SWAP_DIR");
+	    env_swdir && env_swdir[0] != '\0')
+		opts.kv_swap_dir = env_swdir;
 	if (const char *env_cal = std::getenv("CINDER_CALIBRATION_PATH");
 	    env_cal && env_cal[0] != '\0')
 		opts.calibration_path = env_cal;
@@ -650,6 +653,51 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		const char *v = require_arg("--kv-pool-tokens");
 		if (!v || !parse_u32(v, opts.kv_pool_tokens)) {
 			std::fprintf(stderr, "Error: invalid --kv-pool-tokens\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--kv-pool-grow") {
+		opts.kv_pool_grow = true;
+		return 1;
+	}
+	if (arg == "--no-kv-pool-grow") {
+		opts.kv_pool_grow = false;
+		return 1;
+	}
+	if (arg == "--kv-swap-ram-mb") {
+		const char *v = require_arg("--kv-swap-ram-mb");
+		uint32_t mb = 0u;
+		if (!v || !parse_u32(v, mb)) {
+			std::fprintf(stderr, "Error: invalid --kv-swap-ram-mb\n");
+			return -1;
+		}
+		opts.kv_swap_ram_mb = mb;
+		return 1;
+	}
+	if (arg == "--kv-swap-disk-mb") {
+		const char *v = require_arg("--kv-swap-disk-mb");
+		uint32_t mb = 0u;
+		if (!v || !parse_u32(v, mb)) {
+			std::fprintf(stderr, "Error: invalid --kv-swap-disk-mb\n");
+			return -1;
+		}
+		opts.kv_swap_disk_mb = mb;
+		return 1;
+	}
+	if (arg == "--kv-swap-dir") {
+		const char *v = require_arg("--kv-swap-dir");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: invalid --kv-swap-dir\n");
+			return -1;
+		}
+		opts.kv_swap_dir = v;
+		return 1;
+	}
+	if (arg == "--kv-swap-disk-writes-gb") {
+		const char *v = require_arg("--kv-swap-disk-writes-gb");
+		if (!v || !parse_u32(v, opts.kv_swap_disk_writes_gb)) {
+			std::fprintf(stderr, "Error: invalid --kv-swap-disk-writes-gb\n");
 			return -1;
 		}
 		return 1;

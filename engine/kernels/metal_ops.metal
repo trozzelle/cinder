@@ -700,6 +700,7 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 				constant uint           *positions    [[buffer(7)]],
 				constant AttnPagedParams &p           [[buffer(8)]],
 				device const float      *sinks        [[buffer(9)]],
+				device const uint       *bidir_max_k  [[buffer(10)]],
 				threadgroup float       *tg_o         [[threadgroup(0)]],
 				uint2 tgid                            [[threadgroup_position_in_grid]],
 				uint  tid                             [[thread_index_in_threadgroup]],
@@ -716,7 +717,11 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 	const uint tg_size   = tg_size2.x * tg_size2.y;
 	const uint hd        = p.head_dim;
 	const uint sid       = (p.is_batched != 0u) ? slot_ids[t] : p.slot_id;
-	const uint seq_len   = (p.is_batched != 0u) ? (positions[t] + 1u) : (p.pos_base + t + 1u);
+	const uint q_pos     = (p.is_batched != 0u) ? positions[t] : (p.pos_base + t);
+	const uint max_k_pos = (p.has_bidir_mask != 0u && p.is_batched == 0u)
+				       ? min(max(bidir_max_k[t], q_pos), p.pos_base + p.n_items - 1u)
+				       : q_pos;
+	const uint seq_len   = max_k_pos + 1u;
 	const uint total_blks = (seq_len + 15u) >> 4;
 	const uint gqa_ratio = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
 	const uint kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
@@ -725,7 +730,7 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 	device const float *qh = q + q_base;
 	device const uint  *bt = block_tables + ulong(sid) * ulong(p.max_blocks_per_slot);
 
-	const uint min_pos = swa_min_key_pos_metal(seq_len - 1u, p.sliding_window, p.swa_is_chunked);
+	const uint min_pos = swa_min_key_pos_metal(q_pos, p.sliding_window, p.swa_is_chunked);
 	const uint b_first = min_pos >> 4;
 
 	threadgroup float tg_m[8];
@@ -798,6 +803,7 @@ kernel void gqa_attention_paged_splitk(device const float      *q            [[b
 				       device float            *o_out        [[buffer(6)]],
 				       device float2           *ml_out       [[buffer(7)]],
 				       constant AttnPagedParams &p           [[buffer(8)]],
+				       device const uint       *bidir_max_k  [[buffer(9)]],
 				       threadgroup float       *tg_o         [[threadgroup(0)]],
 				       uint3 tgid                            [[threadgroup_position_in_grid]],
 				       uint  tid                             [[thread_index_in_threadgroup]],
@@ -812,10 +818,14 @@ kernel void gqa_attention_paged_splitk(device const float      *q            [[b
 	if (h >= p.n_heads || t >= p.n_items || split >= p.n_splits)
 		return;
 
-	const uint sid     = (p.is_batched != 0u) ? slot_ids[t] : p.slot_id;
-	const uint seq_len = (p.is_batched != 0u) ? (positions[t] + 1u) : (p.pos_base + t + 1u);
+	const uint sid       = (p.is_batched != 0u) ? slot_ids[t] : p.slot_id;
+	const uint q_pos     = (p.is_batched != 0u) ? positions[t] : (p.pos_base + t);
+	const uint max_k_pos = (p.has_bidir_mask != 0u && p.is_batched == 0u)
+				       ? min(max(bidir_max_k[t], q_pos), p.pos_base + p.n_items - 1u)
+				       : q_pos;
+	const uint seq_len        = max_k_pos + 1u;
 	const uint total_blks     = (seq_len + 15u) >> 4;
-	const uint min_pos        = swa_min_key_pos_metal(seq_len - 1u, p.sliding_window, p.swa_is_chunked);
+	const uint min_pos        = swa_min_key_pos_metal(q_pos, p.sliding_window, p.swa_is_chunked);
 	const uint b_first        = min_pos >> 4;
 	const uint n_active       = total_blks - b_first;
 	const uint blks_per_split = (n_active + p.n_splits - 1u) / p.n_splits;
@@ -979,6 +989,7 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 #include "whisper_ops.metal"
 #include "tts_ops.metal"
 #include "audio_vlm_ops.metal"
+#include "parakeet_ops.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 6 & 7. swiglu_mul, add_residual, zero_f32, concat_2d                       */

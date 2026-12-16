@@ -248,6 +248,7 @@ void BackendStateCoordinator::clear_allocation()
 	kv_type_v_           = KvCacheType::F16;
 	live_state_format_   = RecurrentStateFormat::Fp32;
 	cached_state_format_ = RecurrentStateFormat::Fp32;
+	paged_n_kv_heads_ = 0u;
 	k_row_bytes_         = 0u;
 	v_row_bytes_         = 0u;
 }
@@ -405,6 +406,14 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 		if (num_blocks == 0u)
 			return -EINVAL;
 
+		uint32_t max_blocks = num_blocks;
+		if (cfg.kv_pool_max_tokens > 0u) {
+			const uint32_t req_max = std::max<uint32_t>(
+				1u, KvBlockPool::blocks_for_tokens(cfg.kv_pool_max_tokens));
+			if (req_max > max_blocks)
+				max_blocks = req_max;
+		}
+
 		uint64_t bh = 0u, bht = 0u, kb = 0u, vb = 0u;
 		if (__builtin_mul_overflow(static_cast<uint64_t>(num_blocks),
 		                           static_cast<uint64_t>(paged_nkvh), &bh) ||
@@ -416,11 +425,12 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 			return -EINVAL;
 
 		plan.num_blocks   = num_blocks;
+		plan.max_blocks = max_blocks;
 		plan.k_pool_bytes = static_cast<size_t>(kb);
 		plan.v_pool_bytes = static_cast<size_t>(vb);
 
-		int prc = new_pool.init(cfg.max_slots, cfg.max_seq_len, num_blocks,
-					cfg.kv_type_k, cfg.kv_type_v);
+		int prc = new_pool.init(cfg.max_slots, cfg.max_seq_len, num_blocks, cfg.kv_type_k,
+		                        cfg.kv_type_v, max_blocks);
 		if (prc != 0)
 			return prc;
 	}
@@ -476,11 +486,41 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 	kv_type_v_ = cfg.kv_type_v;
 	live_state_format_ = cfg.live_state_format;
 	cached_state_format_ = cfg.cached_state_format;
+	paged_n_kv_heads_ = paged_nkvh;
 	k_row_bytes_ = k_rb;
 	v_row_bytes_ = v_rb;
 	layer_swa_ring_blocks_ = std::move(plan.layer_swa_ring_blocks);
 	kv_pool_ = std::move(new_pool);
 	return 0;
+}
+
+int BackendStateCoordinator::grow_kv_pool(uint32_t new_num_blocks, DeviceStateAdapter &adapter)
+{
+	if (!allocated_ || !has_paged_kv_ || geom_.experts_only)
+		return -EINVAL;
+	const uint32_t cur = kv_pool_.total_blocks();
+	if (new_num_blocks <= cur || new_num_blocks > kv_pool_.max_blocks())
+		return -EINVAL;
+
+	uint64_t bh = 0u, bht = 0u, kb = 0u, vb = 0u;
+	if (__builtin_mul_overflow(static_cast<uint64_t>(new_num_blocks),
+	                           static_cast<uint64_t>(paged_n_kv_heads_), &bh) ||
+	    __builtin_mul_overflow(bh, static_cast<uint64_t>(kKvBlockSize), &bht) ||
+	    __builtin_mul_overflow(bht, static_cast<uint64_t>(k_row_bytes_), &kb) ||
+	    (!geom_.latent_kv &&
+	     __builtin_mul_overflow(bht, static_cast<uint64_t>(v_row_bytes_), &vb)) ||
+	    kb > std::numeric_limits<size_t>::max() || vb > std::numeric_limits<size_t>::max())
+		return -EINVAL;
+
+	const int rc = adapter.grow_kv_pool(new_num_blocks, static_cast<size_t>(kb),
+	                                    geom_.latent_kv ? 0u : static_cast<size_t>(vb));
+	if (rc == -ENOMEM) {
+		kv_pool_.clamp_max_blocks(cur);
+		return -ENOMEM;
+	}
+	if (rc != 0)
+		return rc;
+	return kv_pool_.grow(new_num_blocks);
 }
 
 bool BackendStateCoordinator::can_reserve_batch_kv_blocks(const BatchItem *items,

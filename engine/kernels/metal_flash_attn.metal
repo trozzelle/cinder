@@ -144,6 +144,7 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 					   device const uint          *block_tables,
 					   constant AttnPagedParams   &p,
 					   device const float         *sinks,
+					   device const uint          *bidir_max_k,
 					   threadgroup FlashAttnTg<D> &tg,
 					   uint2                       tgid,
 					   uint                        tid,
@@ -163,8 +164,17 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 	const uint gqa_ratio = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
 	const uint kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
 
-	/* Last query position of the tile; KV blocks 0 .. q_max >> 4 are the only visible ones. */
-	const uint q_max = p.pos_base + min(q0 + FA_BR, p.n_items) - 1u;
+	/* Last visible key position of the tile; KV blocks 0 .. q_max >> 4 are the only visible ones. */
+	uint q_max = p.pos_base + min(q0 + FA_BR, p.n_items) - 1u;
+	if (p.has_bidir_mask != 0u) {
+		const uint chunk_end = p.pos_base + p.n_items - 1u;
+		const uint r_end     = min(FA_BR, p.n_items - q0);
+		for (uint rr = 0u; rr < r_end; rr++) {
+			const uint q_r = p.pos_base + q0 + rr;
+			const uint mk  = min(max(bidir_max_k[q0 + rr], q_r), chunk_end);
+			q_max          = max(q_max, mk);
+		}
+	}
 	const uint n_blk = (q_max >> 4) + 1u;
 
 	/* Sliding/chunked window: the tile's first query has minimum visible key tile_min_pos; earlier blocks are skipped. */
@@ -263,12 +273,16 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 		const bool need_swa    = (max_min_pos > 0u) && (kv_start < max_min_pos);
 		if ((kv_start + (FA_BC - 1u) > p.pos_base + q0) || need_swa) {
 			const uint q_pos   = p.pos_base + q0 + r;
+			const uint max_k_r = (p.has_bidir_mask != 0u && (q0 + r) < p.n_items)
+						     ? min(max(bidir_max_k[q0 + r], q_pos),
+							   p.pos_base + p.n_items - 1u)
+						     : q_pos;
 			const uint kv_c    = kv_start + 4u * qd;
 			const uint min_pos = swa_min_key_pos_metal(q_pos, p.sliding_window, p.swa_is_chunked);
-			sv.x = (kv_c + 0u > q_pos || kv_c + 0u < min_pos) ? -INFINITY : sv.x;
-			sv.y = (kv_c + 1u > q_pos || kv_c + 1u < min_pos) ? -INFINITY : sv.y;
-			sv.z = (kv_c + 2u > q_pos || kv_c + 2u < min_pos) ? -INFINITY : sv.z;
-			sv.w = (kv_c + 3u > q_pos || kv_c + 3u < min_pos) ? -INFINITY : sv.w;
+			sv.x = (kv_c + 0u > max_k_r || kv_c + 0u < min_pos) ? -INFINITY : sv.x;
+			sv.y = (kv_c + 1u > max_k_r || kv_c + 1u < min_pos) ? -INFINITY : sv.y;
+			sv.z = (kv_c + 2u > max_k_r || kv_c + 2u < min_pos) ? -INFINITY : sv.z;
+			sv.w = (kv_c + 3u > max_k_r || kv_c + 3u < min_pos) ? -INFINITY : sv.w;
 		}
 
 		float mx = max(max(sv.x, sv.y), max(sv.z, sv.w));
@@ -412,6 +426,7 @@ kernel void gqa_attention_paged_flash_d64(device const float       *q           
 					  device const uint        *block_tables [[buffer(5)]],
 					  constant AttnPagedParams &p            [[buffer(6)]],
 					  device const float       *sinks        [[buffer(7)]],
+					  device const uint        *bidir_max_k  [[buffer(8)]],
 					  uint2 tgid                             [[threadgroup_position_in_grid]],
 					  uint  tid                              [[thread_index_in_threadgroup]],
 					  uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -419,7 +434,7 @@ kernel void gqa_attention_paged_flash_d64(device const float       *q           
 {
 	threadgroup FlashAttnTg<64u> tg;
 	gqa_attention_paged_flash_impl<64u>(q, k_pool, v_pool, gate, out, block_tables, p, sinks,
-					    tg, tgid, tid, sg, lane);
+					    bidir_max_k, tg, tgid, tid, sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_d128(device const float       *q            [[buffer(0)]],
@@ -430,6 +445,7 @@ kernel void gqa_attention_paged_flash_d128(device const float       *q          
 					   device const uint        *block_tables [[buffer(5)]],
 					   constant AttnPagedParams &p            [[buffer(6)]],
 					   device const float       *sinks        [[buffer(7)]],
+					   device const uint        *bidir_max_k  [[buffer(8)]],
 					   uint2 tgid                             [[threadgroup_position_in_grid]],
 					   uint  tid                              [[thread_index_in_threadgroup]],
 					   uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -437,7 +453,7 @@ kernel void gqa_attention_paged_flash_d128(device const float       *q          
 {
 	threadgroup FlashAttnTg<128u> tg;
 	gqa_attention_paged_flash_impl<128u>(q, k_pool, v_pool, gate, out, block_tables, p, sinks,
-					     tg, tgid, tid, sg, lane);
+					     bidir_max_k, tg, tgid, tid, sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_d256(device const float       *q            [[buffer(0)]],
@@ -448,6 +464,7 @@ kernel void gqa_attention_paged_flash_d256(device const float       *q          
 					   device const uint        *block_tables [[buffer(5)]],
 					   constant AttnPagedParams &p            [[buffer(6)]],
 					   device const float       *sinks        [[buffer(7)]],
+					   device const uint        *bidir_max_k  [[buffer(8)]],
 					   uint2 tgid                             [[threadgroup_position_in_grid]],
 					   uint  tid                              [[thread_index_in_threadgroup]],
 					   uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -455,7 +472,7 @@ kernel void gqa_attention_paged_flash_d256(device const float       *q          
 {
 	threadgroup FlashAttnTg<256u> tg;
 	gqa_attention_paged_flash_impl<256u>(q, k_pool, v_pool, gate, out, block_tables, p, sinks,
-					     tg, tgid, tid, sg, lane);
+					     bidir_max_k, tg, tgid, tid, sg, lane);
 }
 
 #endif /* CINDER_METAL_FLASH_ATTN_METAL */
