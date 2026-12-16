@@ -55,9 +55,9 @@ enum class ArchKind : uint32_t {
 		20, /* MiniMax-M2 / M2.5 / M2.7 (full-dim QK-norm, partial RoPE, sigmoid+bias MoE) */
 	Cohere =
 		21, /* Cohere Command-R / Command-R+ / Command-A (LayerNorm, parallel attn+FFN, logit_scale, SWA+NoPE) */
-	Kokoro = 23,     /* Kokoro-82M StyleTTS2 + ALBERT + iSTFTNet (22 reserved for Parakeet) */
+	Parakeet = 22,   /* NVIDIA Parakeet FastConformer-TDT speech-to-text */
+	Kokoro = 23,     /* Kokoro-82M StyleTTS2 + ALBERT + iSTFTNet */
 	OrpheusTts = 24, /* Orpheus-3B Llama-3.2 3B + SNAC 24 kHz audio codec */
-	Parakeet = 22, /* NVIDIA Parakeet FastConformer-TDT speech-to-text */
 };
 
 enum class FfnActivation : uint8_t {

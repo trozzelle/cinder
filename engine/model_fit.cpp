@@ -1061,10 +1061,10 @@ int inspect_model_footprint_store(const ModelStore &store,
 		/* Gemma 4 token PLE table stays host-mmap and is never uploaded to GPU VRAM. */
 		if (name == "per_layer_token_embd.weight")
 			return;
-		const uint64_t tb = (cfg.is_whisper() || cfg.is_parakeet() ||
-		                     cfg.arch == ArchKind::Qwen3Tts)
-		                            ? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
-		                            : tv.total_nbytes();
+		const uint64_t tb =
+			(cfg.is_whisper() || cfg.is_parakeet() || cfg.arch == ArchKind::Qwen3Tts)
+				? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
+				: tv.total_nbytes();
 		total_bytes += tb;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
@@ -1164,9 +1164,9 @@ int inspect_model_footprint_store(const ModelStore &store,
 		out.n_layers = cfg.n_layers;
 		out.max_model_context = cfg.kokoro.plbert.max_position_embeddings;
 	}
-	for (uint32_t l = 0u; !cfg.is_bidirectional() && !cfg.is_whisper() && !cfg.is_parakeet() &&
-	                      cfg.arch != ArchKind::Qwen3Tts && cfg.arch != ArchKind::Kokoro &&
-	                      l < cfg.n_layers;
+	for (uint32_t l = 0u;
+	     !cfg.is_bidirectional() && !cfg.is_whisper() && !cfg.is_parakeet() &&
+	     cfg.arch != ArchKind::Qwen3Tts && cfg.arch != ArchKind::Kokoro && l < cfg.n_layers;
 	     ++l) {
 		const LayerKind kind = cfg.layer_kind(l);
 		if (cfg.is_inkling2()) {
