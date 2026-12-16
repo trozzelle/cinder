@@ -93,6 +93,7 @@ int snac_resolve_model_path(const std::string &explicit_path, const std::string 
 
 std::unique_ptr<SnacDecoderBackend> create_cpu_snac_decoder_backend();
 std::unique_ptr<SnacDecoderBackend> create_metal_snac_decoder_backend();
+std::unique_ptr<SnacDecoderBackend> create_hip_snac_decoder_backend();
 
 } /* namespace cinder */
 

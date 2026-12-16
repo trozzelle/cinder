@@ -10,6 +10,11 @@
  *       tts_layer_scale_add_f32, tts_causal_conv1d_f32, tts_causal_conv_transpose1d_f32,
  *       tts_snake_beta_f32, tts_layernorm_f32, tts_gelu_exact_f32,
  *       tts_gamma_res_add_f32, tts_res_add_f32, tts_clamp_f32
+ *   - Base Voice Cloning Encoders (ECAPA-TDNN + Mimi 12 Hz encoder, FP32):
+ *       tts_conv1d_reflect_f32, tts_vec_add_f32, tts_channel_mean_f32,
+ *       tts_se_gate_res_f32, tts_asp_stats_cat_f32, tts_asp_pool_f32,
+ *       tts_elu_f32, tts_mimi_causal_conv1d_f32, tts_rope_neox_f32,
+ *       tts_rvq_nearest_l2_f32
  *
  * Included by metal_ops.metal; uses metal_common.metal primitives and zero atomics.
  */
@@ -106,7 +111,7 @@ struct TtsConv1dParams {
 	uint dilation;
 	uint groups;
 	uint has_bias;
-	uint pad0;
+	uint replicate_pad; /* out-of-range taps read the nearest edge frame instead of zero */
 	uint pad1;
 	uint pad2;
 };
@@ -133,12 +138,63 @@ struct TtsLayerNormParams {
 	uint  channels;
 	uint  len;
 	float eps;
-	uint  pad0;
+	uint  in_is_tc; /* 0: [C, T] -> [T, C]; 1: [T, C] -> [T, C] */
 };
 
 struct TtsGammaResParams {
 	uint channels;
 	uint len;
+	uint pad0;
+	uint pad1;
+};
+
+struct TtsConv1dReflectParams {
+	uint len;
+	uint out_channels;
+	uint in_channels;
+	uint kernel_size;
+	uint dilation;
+	uint has_bias;
+	uint act_mode; /* 0: none, 1: ReLU, 2: tanh */
+	uint in_elem_offset;
+	uint out_elem_offset;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+};
+
+struct TtsVecAddParams {
+	uint count;
+	uint a_elem_offset;
+	uint b_elem_offset;
+	uint dst_elem_offset;
+	uint has_b;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+};
+
+struct TtsChannelLenParams {
+	uint channels;
+	uint len;
+	uint has_res;
+	uint pad0;
+};
+
+struct TtsRopeNeoxParams {
+	uint n_tokens;
+	uint n_heads;
+	uint n_kv_heads;
+	uint head_dim;
+};
+
+struct TtsRvqEncodeParams {
+	uint n_frames;
+	uint num_code_groups;
+	uint codebook_size;
+	uint cb_dim;
+	uint group_idx;
+	uint subtract_residual;
 	uint pad0;
 	uint pad1;
 };
@@ -186,6 +242,54 @@ inline float tts_tg_max(float v, threadgroup float *red, uint sg, uint lane, uin
 	for (uint i = 1u; i < n_sg; i++)
 		m = max(m, red[i]);
 	return m;
+}
+
+inline float tts_tg_min_f32(float v, threadgroup float *red, uint sg, uint lane, uint n_sg)
+{
+	v = simd_min(v);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (lane == 0u)
+		red[sg] = v;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	float m = red[0];
+	for (uint i = 1u; i < n_sg; i++)
+		m = min(m, red[i]);
+	return m;
+}
+
+inline uint tts_tg_min_u32(uint v, threadgroup uint *red, uint sg, uint lane, uint n_sg)
+{
+	v = simd_min(v);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (lane == 0u)
+		red[sg] = v;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	uint m = red[0];
+	for (uint i = 1u; i < n_sg; i++)
+		m = min(m, red[i]);
+	return m;
+}
+
+inline float tts_elu_core_f32(float x)
+{
+	if (x >= 0.0f)
+		return x;
+	if (x > -1.0e-4f)
+		return x + 0.5f * x * x;
+	return precise::exp(max(x, -40.0f)) - 1.0f;
+}
+
+inline uint tts_reflect_pos(int idx, uint T)
+{
+	if (T <= 1u)
+		return 0u;
+	const int period = 2 * int(T - 1u);
+	int m = idx % period;
+	if (m < 0)
+		m += period;
+	if (m >= int(T))
+		m = period - m;
+	return uint(m);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -807,8 +911,8 @@ kernel void tts_snake_beta_f32(device const float      *in    [[buffer(0)]],
 	out[idx]          = fma(s * s, inv_b, x);
 }
 
-/* Channel-wise LayerNorm reading [C, T] and writing [T, C]. */
-kernel void tts_layernorm_f32(device const float          *in_ct  [[buffer(0)]],
+/* Channel-wise LayerNorm reading [C, T] (in_is_tc==0) or [T, C] (in_is_tc==1) and writing [T, C]. */
+kernel void tts_layernorm_f32(device const float          *in     [[buffer(0)]],
 			      device const float          *w      [[buffer(1)]],
 			      device const float          *b      [[buffer(2)]],
 			      device float                *out_tc [[buffer(3)]],
@@ -823,17 +927,19 @@ kernel void tts_layernorm_f32(device const float          *in_ct  [[buffer(0)]],
 	if (t >= p.len)
 		return;
 
-	const uint C = p.channels;
-	const uint T = p.len;
+	const uint  C         = p.channels;
+	const uint  T         = p.len;
+	const ulong in_base   = (p.in_is_tc != 0u) ? (ulong(t) * ulong(C)) : ulong(t);
+	const ulong in_stride = (p.in_is_tc != 0u) ? 1ul : ulong(T);
 
 	float sum = 0.0f;
 	for (uint c = tid; c < C; c += TTS_NORM_TG)
-		sum += in_ct[ulong(c) * ulong(T) + ulong(t)];
+		sum += in[in_base + ulong(c) * in_stride];
 	const float mean = tts_tg_sum(sum, red, sg, lane, n_sg) / float(C);
 
 	float var_acc = 0.0f;
 	for (uint c = tid; c < C; c += TTS_NORM_TG) {
-		const float d = in_ct[ulong(c) * ulong(T) + ulong(t)] - mean;
+		const float d = in[in_base + ulong(c) * in_stride] - mean;
 		var_acc = fma(d, d, var_acc);
 	}
 	const float var = tts_tg_sum(var_acc, red, sg, lane, n_sg) / float(C);
@@ -841,7 +947,7 @@ kernel void tts_layernorm_f32(device const float          *in_ct  [[buffer(0)]],
 
 	device float *yt = out_tc + ulong(t) * ulong(C);
 	for (uint c = tid; c < C; c += TTS_NORM_TG) {
-		const float norm = (in_ct[ulong(c) * ulong(T) + ulong(t)] - mean) * inv;
+		const float norm = (in[in_base + ulong(c) * in_stride] - mean) * inv;
 		yt[c] = fma(norm, w[c], b[c]);
 	}
 }
@@ -889,6 +995,342 @@ kernel void tts_clamp_f32(device float          *data [[buffer(0)]],
 	if (gid >= p.count)
 		return;
 	data[gid] = clamp(data[gid], -1.0f, 1.0f);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Base Voice Cloning Encoders: ECAPA-TDNN + Mimi 12 Hz Encoder               */
+/* -------------------------------------------------------------------------- */
+
+/* Reflect-padded 1D convolution with optional dilation & activation (0: none, 1: ReLU, 2: tanh). */
+kernel void tts_conv1d_reflect_f32(device const float              *in  [[buffer(0)]],
+				   device const float              *w   [[buffer(1)]],
+				   device const float              *b   [[buffer(2)]],
+				   device float                    *out [[buffer(3)]],
+				   constant TtsConv1dReflectParams &p   [[buffer(4)]],
+				   uint2 gid                            [[thread_position_in_grid]])
+{
+	const uint t = gid.x;
+	const uint o = gid.y;
+	if (t >= p.len || o >= p.out_channels)
+		return;
+
+	const int pad = int((p.kernel_size - 1u) * p.dilation) / 2;
+	float acc = (p.has_bias != 0u) ? b[o] : 0.0f;
+	device const float *in_base = in + ulong(p.in_elem_offset);
+	device const float *wo      = w + ulong(o) * ulong(p.in_channels) * ulong(p.kernel_size);
+
+	for (uint ic = 0u; ic < p.in_channels; ic++) {
+		device const float *xin = in_base + ulong(ic) * ulong(p.len);
+		device const float *wic = wo + ulong(ic) * ulong(p.kernel_size);
+		for (uint k = 0u; k < p.kernel_size; k++) {
+			const int  pos = int(t) - pad + int(k * p.dilation);
+			const uint rp  = tts_reflect_pos(pos, p.len);
+			acc = fma(xin[rp], wic[k], acc);
+		}
+	}
+
+	if (p.act_mode == 1u)
+		acc = max(acc, 0.0f);
+	else if (p.act_mode == 2u)
+		acc = precise::tanh(clamp(max(acc, 0.0f), -15.0f, 15.0f));
+
+	out[ulong(p.out_elem_offset) + ulong(o) * ulong(p.len) + ulong(t)] = acc;
+}
+
+/* Offset vector copy / add: dst[dst_off + i] = a[a_off + i] + (has_b ? b[b_off + i] : 0). */
+kernel void tts_vec_add_f32(device const float       *a   [[buffer(0)]],
+			    device const float       *b   [[buffer(1)]],
+			    device float             *dst [[buffer(2)]],
+			    constant TtsVecAddParams &p   [[buffer(3)]],
+			    uint gid                      [[thread_position_in_grid]])
+{
+	if (gid >= p.count)
+		return;
+	float v = a[ulong(p.a_elem_offset) + ulong(gid)];
+	if (p.has_b != 0u)
+		v += b[ulong(p.b_elem_offset) + ulong(gid)];
+	dst[ulong(p.dst_elem_offset) + ulong(gid)] = v;
+}
+
+/* Global temporal mean per channel: out_mean[c] = mean_t(in[c, t]). */
+kernel void tts_channel_mean_f32(device const float           *in       [[buffer(0)]],
+				 device float                 *out_mean [[buffer(1)]],
+				 constant TtsChannelLenParams &p        [[buffer(2)]],
+				 uint c                                 [[threadgroup_position_in_grid]],
+				 uint tid                               [[thread_index_in_threadgroup]],
+				 uint sg                                [[simdgroup_index_in_threadgroup]],
+				 uint lane                              [[thread_index_in_simdgroup]],
+				 uint n_sg                              [[simdgroups_per_threadgroup]])
+{
+	threadgroup float red[32];
+	if (c >= p.channels)
+		return;
+
+	device const float *xc = in + ulong(c) * ulong(p.len);
+	float sum = 0.0f;
+	for (uint t = tid; t < p.len; t += TTS_NORM_TG)
+		sum += xc[t];
+	const float mean = tts_tg_sum(sum, red, sg, lane, n_sg) / float(p.len);
+	if (tid == 0u)
+		out_mean[c] = mean;
+}
+
+/* Squeeze-and-Excitation sigmoid gate + optional residual: y[c,t] = y[c,t]*sig(gate[c]) + res. */
+kernel void tts_se_gate_res_f32(device float                 *y     [[buffer(0)]],
+				device const float           *gate  [[buffer(1)]],
+				device const float           *x_res [[buffer(2)]],
+				constant TtsChannelLenParams &p     [[buffer(3)]],
+				uint2 gid                           [[thread_position_in_grid]])
+{
+	const uint t = gid.x;
+	const uint c = gid.y;
+	if (t >= p.len || c >= p.channels)
+		return;
+
+	const float g   = 1.0f / (1.0f + precise::exp(-clamp(gate[c], -40.0f, 40.0f)));
+	const ulong idx = ulong(c) * ulong(p.len) + ulong(t);
+	float v = y[idx] * g;
+	if (p.has_res != 0u)
+		v += x_res[idx];
+	y[idx] = v;
+}
+
+/* ASP statistics concatenation: [m, broadcast(mean(m)), broadcast(std(m))] -> [3*C, T]. */
+kernel void tts_asp_stats_cat_f32(device const float           *m       [[buffer(0)]],
+				  device float                 *asp_cat [[buffer(1)]],
+				  constant TtsChannelLenParams &p       [[buffer(2)]],
+				  uint c                                [[threadgroup_position_in_grid]],
+				  uint tid                              [[thread_index_in_threadgroup]],
+				  uint sg                               [[simdgroup_index_in_threadgroup]],
+				  uint lane                             [[thread_index_in_simdgroup]],
+				  uint n_sg                             [[simdgroups_per_threadgroup]])
+{
+	threadgroup float red[32];
+	if (c >= p.channels)
+		return;
+
+	const uint C = p.channels;
+	const uint T = p.len;
+	device const float *mc = m + ulong(c) * ulong(T);
+
+	float sum = 0.0f;
+	for (uint t = tid; t < T; t += TTS_NORM_TG)
+		sum += mc[t];
+	const float mean = tts_tg_sum(sum, red, sg, lane, n_sg) / float(T);
+
+	float var_acc = 0.0f;
+	for (uint t = tid; t < T; t += TTS_NORM_TG) {
+		const float d = mc[t] - mean;
+		var_acc = fma(d, d, var_acc);
+	}
+	const float var     = tts_tg_sum(var_acc, red, sg, lane, n_sg) / float(T);
+	const float std_val = sqrt(max(var, 1.0e-12f));
+
+	device float *dst_x = asp_cat + ulong(c) * ulong(T);
+	device float *dst_m = asp_cat + ulong(C + c) * ulong(T);
+	device float *dst_s = asp_cat + ulong(2u * C + c) * ulong(T);
+	for (uint t = tid; t < T; t += TTS_NORM_TG) {
+		dst_x[t] = mc[t];
+		dst_m[t] = mean;
+		dst_s[t] = std_val;
+	}
+}
+
+/* ASP channel-wise softmax over asp_logits[c, t] and weighted mean/std pooling into [2*C]. */
+kernel void tts_asp_pool_f32(device const float           *m          [[buffer(0)]],
+			     device const float           *asp_logits [[buffer(1)]],
+			     device float                 *pooled     [[buffer(2)]],
+			     constant TtsChannelLenParams &p          [[buffer(3)]],
+			     uint c                                   [[threadgroup_position_in_grid]],
+			     uint tid                                 [[thread_index_in_threadgroup]],
+			     uint sg                                  [[simdgroup_index_in_threadgroup]],
+			     uint lane                                [[thread_index_in_simdgroup]],
+			     uint n_sg                                [[simdgroups_per_threadgroup]])
+{
+	threadgroup float red[32];
+	if (c >= p.channels)
+		return;
+
+	const uint C = p.channels;
+	const uint T = p.len;
+	device const float *mc = m + ulong(c) * ulong(T);
+	device const float *lc = asp_logits + ulong(c) * ulong(T);
+
+	float local_max = -FLT_MAX;
+	for (uint t = tid; t < T; t += TTS_NORM_TG)
+		local_max = max(local_max, lc[t]);
+	const float max_l = tts_tg_max(local_max, red, sg, lane, n_sg);
+
+	float local_sum = 0.0f;
+	for (uint t = tid; t < T; t += TTS_NORM_TG)
+		local_sum += precise::exp(lc[t] - max_l);
+	const float sum_e = tts_tg_sum(local_sum, red, sg, lane, n_sg);
+	const float inv   = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+
+	float local_wm = 0.0f;
+	for (uint t = tid; t < T; t += TTS_NORM_TG) {
+		const float w = precise::exp(lc[t] - max_l) * inv;
+		local_wm = fma(w, mc[t], local_wm);
+	}
+	const float wmean = tts_tg_sum(local_wm, red, sg, lane, n_sg);
+
+	float local_wv = 0.0f;
+	for (uint t = tid; t < T; t += TTS_NORM_TG) {
+		const float w = precise::exp(lc[t] - max_l) * inv;
+		const float d = mc[t] - wmean;
+		local_wv = fma(w, d * d, local_wv);
+	}
+	const float wvar = tts_tg_sum(local_wv, red, sg, lane, n_sg);
+
+	if (tid == 0u) {
+		pooled[c]     = wmean;
+		pooled[C + c] = sqrt(max(wvar, 1.0e-12f));
+	}
+}
+
+/* Elementwise ELU (in-place or out-of-place safe). */
+kernel void tts_elu_f32(device const float    *in  [[buffer(0)]],
+			device float          *out [[buffer(1)]],
+			constant TtsElemParams &p  [[buffer(2)]],
+			uint gid                   [[thread_position_in_grid]])
+{
+	if (gid >= p.count)
+		return;
+	out[gid] = tts_elu_core_f32(in[gid]);
+}
+
+/* Mimi causal strided 1D convolution (dilation 1 only): left_pad = K - S, out_T = (T + S - 1) / S.
+ * Out-of-range taps read zero, or the clamped edge frame when replicate_pad is set. */
+kernel void tts_mimi_causal_conv1d_f32(device const float       *in  [[buffer(0)]],
+				       device const float       *w   [[buffer(1)]],
+				       device const float       *b   [[buffer(2)]],
+				       device float             *out [[buffer(3)]],
+				       constant TtsConv1dParams &p   [[buffer(4)]],
+				       uint2 gid                     [[thread_position_in_grid]])
+{
+	const uint t = gid.x;
+	const uint o = gid.y;
+	if (t >= p.out_len || o >= p.out_channels)
+		return;
+
+	const uint out_per_grp = p.out_channels / p.groups;
+	const uint g           = o / out_per_grp;
+	const uint ic_base     = g * p.in_per_group;
+	const int  left_pad    = int(p.kernel_size) - int(p.stride);
+	const int  base        = int(t) * int(p.stride) - left_pad;
+	const bool replicate   = (p.replicate_pad != 0u);
+
+	float acc = (p.has_bias != 0u) ? b[o] : 0.0f;
+	device const float *wo = w + ulong(o) * ulong(p.in_per_group) * ulong(p.kernel_size);
+	for (uint ic = 0u; ic < p.in_per_group; ic++) {
+		device const float *xin = in + ulong(ic_base + ic) * ulong(p.in_len);
+		device const float *wic = wo + ulong(ic) * ulong(p.kernel_size);
+		for (uint k = 0u; k < p.kernel_size; k++) {
+			const int in_t = base + int(k);
+			if (replicate) {
+				acc = fma(xin[clamp(in_t, 0, int(p.in_len) - 1)], wic[k], acc);
+			} else if (in_t >= 0 && in_t < int(p.in_len)) {
+				acc = fma(xin[in_t], wic[k], acc);
+			}
+		}
+	}
+	out[ulong(o) * ulong(p.out_len) + ulong(t)] = acc;
+}
+
+/* In-place NeoX RoPE on Q and K (no Q/K norm, no KV cache copy). Grid: (n_heads + n_kv_heads, n_tokens, 1). */
+kernel void tts_rope_neox_f32(device float              *q        [[buffer(0)]],
+			      device float              *k        [[buffer(1)]],
+			      device const float        *inv_freq [[buffer(2)]],
+			      constant TtsRopeNeoxParams &p       [[buffer(3)]],
+			      uint2 tgid                          [[threadgroup_position_in_grid]],
+			      uint  tid                           [[thread_index_in_threadgroup]])
+{
+	const uint h_all = tgid.x;
+	const uint t     = tgid.y;
+	if (h_all >= p.n_heads + p.n_kv_heads || t >= p.n_tokens)
+		return;
+
+	const uint D      = p.head_dim;
+	const uint half_d = D >> 1;
+	const bool is_q   = (h_all < p.n_heads);
+	const uint h      = is_q ? h_all : (h_all - p.n_heads);
+	const ulong off   = is_q
+		? (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(D)
+		: (ulong(t) * ulong(p.n_kv_heads) + ulong(h)) * ulong(D);
+	device float *vec = (is_q ? q : k) + off;
+
+	for (uint i = tid; i < half_d; i += TTS_ROPE_TG) {
+		const float ang = float(t) * inv_freq[i];
+		const float c   = precise::cos(ang);
+		const float s   = precise::sin(ang);
+		const float x0  = vec[i];
+		const float x1  = vec[i + half_d];
+		vec[i]          = x0 * c - x1 * s;
+		vec[i + half_d] = x1 * c + x0 * s;
+	}
+}
+
+/* Nearest-L2 codebook search per frame with optional in-place residual subtraction. Grid: (n_frames, 1, 1). */
+kernel void tts_rvq_nearest_l2_f32(device float                *vecs      [[buffer(0)]],
+				   device const float          *codebook  [[buffer(1)]],
+				   device int                  *out_codes [[buffer(2)]],
+				   constant TtsRvqEncodeParams &p         [[buffer(3)]],
+				   uint t                                 [[threadgroup_position_in_grid]],
+				   uint tid                               [[thread_index_in_threadgroup]],
+				   uint sg                                [[simdgroup_index_in_threadgroup]],
+				   uint lane                              [[thread_index_in_simdgroup]],
+				   uint n_sg                              [[simdgroups_per_threadgroup]])
+{
+	threadgroup float q_sh[512];
+	threadgroup float red_f[32];
+	threadgroup uint  red_u[32];
+	if (t >= p.n_frames)
+		return;
+
+	device float *vec = vecs + ulong(t) * ulong(p.cb_dim);
+	if (p.cb_dim <= 512u) {
+		for (uint d = tid; d < p.cb_dim; d += TTS_NORM_TG)
+			q_sh[d] = vec[d];
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+
+	float best_dist = INFINITY;
+	uint  best_idx  = 0xFFFFFFFFu;
+	for (uint c = tid; c < p.codebook_size; c += TTS_NORM_TG) {
+		device const float *row = codebook + ulong(c) * ulong(p.cb_dim);
+		float dist = 0.0f;
+		if (p.cb_dim <= 512u) {
+			for (uint d = 0u; d < p.cb_dim; d++) {
+				const float diff = q_sh[d] - row[d];
+				dist = fma(diff, diff, dist);
+			}
+		} else {
+			for (uint d = 0u; d < p.cb_dim; d++) {
+				const float diff = vec[d] - row[d];
+				dist = fma(diff, diff, dist);
+			}
+		}
+		if (dist < best_dist) {
+			best_dist = dist;
+			best_idx  = c;
+		}
+	}
+
+	const float min_dist = tts_tg_min_f32(best_dist, red_f, sg, lane, n_sg);
+	const uint  cand_idx = (best_dist == min_dist) ? best_idx : 0xFFFFFFFFu;
+	uint        best     = tts_tg_min_u32(cand_idx, red_u, sg, lane, n_sg);
+	/* NaN/Inf distances never win a comparison: fall back to code 0 instead of indexing OOB. */
+	if (best >= p.codebook_size)
+		best = 0u;
+
+	if (tid == 0u)
+		out_codes[ulong(t) * ulong(p.num_code_groups) + ulong(p.group_idx)] = int(best);
+
+	if (p.subtract_residual != 0u) {
+		device const float *row = codebook + ulong(best) * ulong(p.cb_dim);
+		for (uint d = tid; d < p.cb_dim; d += TTS_NORM_TG)
+			vec[d] -= row[d];
+	}
 }
 
 #endif /* CINDER_METAL_TTS_OPS_METAL */
