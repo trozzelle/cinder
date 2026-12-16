@@ -281,6 +281,10 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "minimax_m2";
 	case ArchKind::Cohere:
 		return "cohere";
+	case ArchKind::Kokoro:
+		return "kokoro";
+	case ArchKind::OrpheusTts:
+		return "orpheus_tts";
 	}
 
 	return "unknown";
@@ -936,6 +940,13 @@ int main(int argc, char **argv)
 					}
 					return 0;
 				} else if (probe_cfg.is_tts()) {
+					if (probe_cfg.arch != ArchKind::Qwen3Tts) {
+						std::fprintf(stderr,
+						             "Error: CLI --tts for %s is not "
+						             "wired yet (available in PR 3)\n",
+						             arch_fallback_name(probe_cfg));
+						return 2;
+					}
 					if (!audio_path.empty()) {
 						std::fprintf(stderr,
 						             "Error: --audio requires a Whisper "

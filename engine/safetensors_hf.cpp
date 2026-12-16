@@ -232,7 +232,10 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 
 int SafetensorsHfArchive::build_config_from_json(std::string *err)
 {
-	return hf_parse_model_config_json(config_json_, cfg_, err);
+	int rc = hf_parse_model_config_json(config_json_, cfg_, err);
+	if (rc != 0)
+		return rc;
+	return hf_parse_orpheus_sidecars(dir_path_, cfg_, err);
 }
 
 int SafetensorsHfArchive::open(const std::string &path, std::string *err)
@@ -350,6 +353,9 @@ int SafetensorsHfArchive::open_impl(const std::string &path, bool parse_model_co
 			return rc;
 		}
 	}
+
+	if (parse_model_config && cfg_.arch == ArchKind::Kokoro && !dir_path_.empty())
+		cfg_.kokoro.model_dir = dir_path_;
 
 	if (parse_model_config && !dir_path_.empty()) {
 		std::vector<StDenseModuleFile> dense_files;

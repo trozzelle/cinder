@@ -86,6 +86,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		int trc = hf_parse_qwen3_tts_sidecars(archive_.dir_path(), cfg.tts, err);
 		if (trc != 0)
 			return trc;
+	} else if (cfg.arch == ArchKind::Kokoro) {
+		cfg.kokoro.model_dir = archive_.dir_path();
 	}
 
 	enum class MlxQuantMode : uint8_t {
@@ -1079,6 +1081,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				continue;
 		} else if (cfg.arch == ArchKind::Qwen3Tts) {
 			if (!hf_map_qwen3_tts_tensor_name(raw_name, canon))
+				continue;
+		} else if (cfg.arch == ArchKind::Kokoro) {
+			if (!hf_map_kokoro_tensor_name(raw_name, canon))
 				continue;
 		} else if (hf_is_audio_vlm_key(raw_name)) {
 			if (!cfg.has_audio_vlm() || !hf_map_audio_vlm_tensor_name(raw_name, canon))

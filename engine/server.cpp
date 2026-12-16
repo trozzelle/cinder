@@ -2887,6 +2887,11 @@ int CinderServer::init_engine_and_scope(std::string *err)
 			}
 			if (probe_store->parse_model_config(probe_cfg, &perr) == 0 &&
 			    probe_cfg.is_tts()) {
+				if (probe_cfg.arch != ArchKind::Qwen3Tts) {
+					set_err(err, "server TTS support for Kokoro and Orpheus "
+					             "lands in PR 3");
+					return -ENOTSUP;
+				}
 				std::unique_ptr<ModelStore> tstore;
 				int trc = open_model_store(opts_.engine.model_path, tstore, err);
 				if (trc != 0 || !tstore)

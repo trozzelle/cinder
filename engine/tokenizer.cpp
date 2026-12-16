@@ -1802,6 +1802,8 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 	}
 	case ArchKind::Whisper:
 	case ArchKind::Qwen3Tts:
+	case ArchKind::Kokoro:
+	case ArchKind::OrpheusTts:
 		return user_prompt;
 	}
 	return user_prompt;
@@ -2383,6 +2385,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::GptOss:
 	case ArchKind::Whisper:
 	case ArchKind::Qwen3Tts:
+	case ArchKind::Kokoro:
+	case ArchKind::OrpheusTts:
 		return ToolCallFormat::None;
 	}
 	return ToolCallFormat::None;
@@ -3207,9 +3211,9 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 		(has_special_token("<|header_start|>") && has_special_token("<|header_end|>") &&
 	         has_special_token("<|eot|>"));
 	const bool is_llama4 = (arch == ArchKind::Llama4 && has_llama4_tokens);
-	const bool is_llama3 =
-		((arch == ArchKind::Llama || (arch == ArchKind::Llama4 && !is_llama4)) &&
-	         has_llama3_chat_tokens());
+	const bool is_llama3 = ((arch == ArchKind::Llama || arch == ArchKind::OrpheusTts ||
+	                         (arch == ArchKind::Llama4 && !is_llama4)) &&
+	                        has_llama3_chat_tokens());
 	const bool is_phi3 = (arch == ArchKind::Phi3);
 	const bool is_gptoss = (arch == ArchKind::GptOss);
 	const bool is_cohere = (arch == ArchKind::Cohere);

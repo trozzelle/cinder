@@ -13,6 +13,8 @@
 
 #include "audio_config.h"
 #include "audio_vlm_config.h"
+#include "kokoro_config.h"
+#include "orpheus_config.h"
 #include "tts_config.h"
 
 #include <cmath>
@@ -52,6 +54,8 @@ enum class ArchKind : uint32_t {
 		20, /* MiniMax-M2 / M2.5 / M2.7 (full-dim QK-norm, partial RoPE, sigmoid+bias MoE) */
 	Cohere =
 		21, /* Cohere Command-R / Command-R+ / Command-A (LayerNorm, parallel attn+FFN, logit_scale, SWA+NoPE) */
+	Kokoro = 23,     /* Kokoro-82M StyleTTS2 + ALBERT + iSTFTNet (22 reserved for Parakeet) */
+	OrpheusTts = 24, /* Orpheus-3B Llama-3.2 3B + SNAC 24 kHz audio codec */
 };
 
 enum class FfnActivation : uint8_t {
@@ -724,6 +728,10 @@ struct ModelConfig {
 	WhisperConfig whisper;
 	/* Dedicated Qwen3-TTS text-to-speech parameters (arch == ArchKind::Qwen3Tts) */
 	Qwen3TtsConfig tts;
+	/* Dedicated Kokoro-82M text-to-speech parameters (arch == ArchKind::Kokoro) */
+	KokoroConfig kokoro;
+	/* Dedicated Orpheus-3B text-to-speech parameters (arch == ArchKind::OrpheusTts) */
+	OrpheusTtsConfig orpheus;
 	/* Multimodal audio-in-VLM encoder parameters (Gemma 4 AudioConformer / Qwen2.5-Omni) */
 	AudioVlmConfig audio_vlm;
 
@@ -978,9 +986,18 @@ struct ModelConfig {
 	{
 		return arch == ArchKind::Whisper;
 	}
+	bool is_kokoro() const
+	{
+		return arch == ArchKind::Kokoro;
+	}
+	bool is_orpheus_tts() const
+	{
+		return arch == ArchKind::OrpheusTts;
+	}
 	bool is_tts() const
 	{
-		return arch == ArchKind::Qwen3Tts;
+		return arch == ArchKind::Qwen3Tts || arch == ArchKind::Kokoro ||
+		       arch == ArchKind::OrpheusTts;
 	}
 	bool has_audio_vlm() const
 	{

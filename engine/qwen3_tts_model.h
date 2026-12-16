@@ -12,59 +12,18 @@
 #include "tokenizer.h"
 #include "tts_backend.h"
 #include "tts_config.h"
+#include "tts_engine.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
 namespace cinder
 {
 
-struct TtsIclRef {
-	std::vector<int32_t> ref_text_ids;
-	std::vector<int32_t> ref_codec_frames; /* [n_ref_frames * num_code_groups] */
-	uint32_t n_ref_frames = 0u;
-};
-
-struct TtsRequest {
-	std::string input;
-	std::string voice;
-	std::string instructions;
-	std::string language = "auto";
-	float speed = 1.0f;
-	float temperature = -1.0f;        /* <0 = use cfg default */
-	float top_p = -1.0f;              /* <0 = use cfg default */
-	int32_t top_k = -1;               /* <0 = use cfg default */
-	float repetition_penalty = -1.0f; /* <0 = use cfg default */
-	float subtalker_temperature = -1.0f;
-	float subtalker_top_p = -1.0f;
-	int32_t subtalker_top_k = -1;
-	uint32_t max_audio_seconds = kDefaultMaxTtsSec;
-	uint64_t seed = 0u;
-	bool has_seed = false;
-	std::optional<std::vector<float>> speaker_embedding; /* WS-5c.2 Base x-vector/ICL hook */
-	std::optional<TtsIclRef> icl_ref;                    /* WS-5c.2 Base ICL hook */
-	std::function<bool(const float *pcm, size_t n_samples)>
-		on_pcm_chunk; /* return false to cancel */
-	std::function<bool()> should_cancel;
-};
-
-struct TtsResult {
-	std::vector<float>
-		pcm_24k; /* populated when !req.on_pcm_chunk, or always populated if <= max */
-	uint32_t sample_rate = 24000u;
-	double duration_sec = 0.0;
-	uint32_t n_codec_frames = 0u;
-	std::string resolved_voice;
-	std::string resolved_language;
-	bool cancelled = false;
-};
-
-class Qwen3TtsEngine
+class Qwen3TtsEngine final : public TtsEngine
 {
 public:
 	Qwen3TtsEngine() = default;
@@ -72,22 +31,42 @@ public:
 	int init(const ModelStore &store, const Qwen3TtsConfig &cfg, const Tokenizer &tok,
 	         std::unique_ptr<TtsBackend> backend, std::string *err = nullptr);
 
-	bool is_ready() const
+	const char *arch_name() const override
 	{
-		return ready_;
+		return "qwen3_tts";
 	}
-	const Qwen3TtsConfig &config() const
+	const char *mode_name() const override
 	{
-		return cfg_;
+		return qwen3_tts_mode_name(cfg_.mode);
 	}
-	const char *backend_name() const
+	const char *backend_name() const override
 	{
 		if (backend_)
 			return backend_->name();
 		return "none";
 	}
+	bool is_ready() const override
+	{
+		return ready_;
+	}
+	uint32_t output_sample_rate() const override
+	{
+		return cfg_.output_sample_rate;
+	}
+	bool requires_explicit_voice() const override
+	{
+		return cfg_.is_base();
+	}
+	std::vector<std::string> supported_voices() const override
+	{
+		return cfg_.supported_voices();
+	}
+	const Qwen3TtsConfig &config() const
+	{
+		return cfg_;
+	}
 
-	int synthesize(const TtsRequest &req, TtsResult &out, std::string *err = nullptr);
+	int synthesize(const TtsRequest &req, TtsResult &out, std::string *err = nullptr) override;
 
 private:
 	int text_embed_proj(int32_t tid, float *dst, std::string *err) const;

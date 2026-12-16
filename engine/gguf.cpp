@@ -3224,6 +3224,23 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
+	if (out.arch == ArchKind::Llama && out.vocab_size >= 156938u && out.vocab_size <= 156960u) {
+		if (const GgufMetaEntry *toks = find_meta("tokenizer.ggml.tokens");
+		    toks && toks->type == GgufValType::Array &&
+		    toks->elem_type == GgufValType::String &&
+		    toks->str_arr.size() > static_cast<size_t>(kOrpheusFirstAudioMarkerId) &&
+		    toks->str_arr[static_cast<size_t>(kOrpheusStartOfSpeechId)] ==
+		            "<custom_token_1>" &&
+		    toks->str_arr[static_cast<size_t>(kOrpheusFirstAudioMarkerId)] ==
+		            "<custom_token_10>") {
+			out.arch = ArchKind::OrpheusTts;
+			out.arch_name = "orpheus_tts";
+			out.encoder.task = ModelTask::TextToSpeech;
+			out.orpheus = OrpheusTtsConfig{};
+			out.orpheus.has_custom_token_markers = true;
+		}
+	}
+
 	return 0;
 }
 

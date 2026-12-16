@@ -455,8 +455,51 @@ bool hf_map_qwen3_tts_tensor_name(const std::string &raw, std::string &out_canon
 	return false;
 }
 
+bool hf_map_kokoro_tensor_name(const std::string &raw, std::string &out_canon)
+{
+	if (starts_with(raw, "bert.") || starts_with(raw, "bert_encoder.") ||
+	    starts_with(raw, "text_encoder.") || starts_with(raw, "predictor.") ||
+	    starts_with(raw, "decoder.")) {
+		out_canon = raw;
+		return true;
+	}
+	return false;
+}
+
 uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelConfig &cfg)
 {
+	if (cfg.arch == ArchKind::Kokoro) {
+		if (canon == "bert.embeddings.word_embeddings.weight" ||
+		    canon == "bert.embeddings.position_embeddings.weight" ||
+		    canon == "bert.embeddings.token_type_embeddings.weight" ||
+		    canon == "bert.encoder.embedding_hidden_mapping_in.weight")
+			return cfg.kokoro.plbert.embedding_size;
+		if (canon == "bert.encoder.albert_layer_groups.0.albert_layers.0.ffn_output.weight")
+			return cfg.kokoro.plbert.intermediate_size;
+		if (starts_with(canon, "bert.encoder.albert_layer_groups.") ||
+		    canon == "bert.pooler.weight" || canon == "bert_encoder.weight")
+			return cfg.kokoro.plbert.hidden_size;
+		if (canon == "text_encoder.embedding.weight")
+			return cfg.kokoro.hidden_dim;
+		if (starts_with(canon, "text_encoder.lstm.Wx_"))
+			return cfg.kokoro.hidden_dim;
+		if (starts_with(canon, "text_encoder.lstm.Wh_"))
+			return cfg.kokoro.hidden_dim / 2u;
+		if (starts_with(canon, "predictor.text_encoder.lstms.") &&
+		    ends_with(canon, ".fc.weight"))
+			return cfg.kokoro.style_dim;
+		if (canon == "predictor.duration_proj.linear_layer.weight")
+			return cfg.kokoro.hidden_dim;
+		if (starts_with(canon, "predictor.") && (canon.find(".Wx_") != std::string::npos))
+			return static_cast<uint64_t>(cfg.kokoro.hidden_dim) + cfg.kokoro.style_dim;
+		if (starts_with(canon, "predictor.") && (canon.find(".Wh_") != std::string::npos))
+			return cfg.kokoro.hidden_dim / 2u;
+		if (ends_with(canon, ".fc.weight"))
+			return cfg.kokoro.style_dim;
+		if (canon == "decoder.generator.m_source.l_linear.weight")
+			return 9u;
+		return 0u;
+	}
 	if (starts_with(canon, "vision."))
 		return 0u; /* ViT widths are unrelated to the text decoder's d_model */
 	if (starts_with(canon, "audio_vlm."))
@@ -1694,6 +1737,93 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		return 0;
 	}
 
+	if ((mtype.empty() || mtype == "kokoro") && rt->find("plbert") && rt->find("istftnet") &&
+	    rt->find("vocab") && rt->find("n_token")) {
+		out_cfg.arch = ArchKind::Kokoro;
+		out_cfg.arch_name = "kokoro";
+		out_cfg.encoder.task = ModelTask::TextToSpeech;
+		KokoroConfig &k = out_cfg.kokoro;
+		k = KokoroConfig{};
+
+		get_u32_any(rt, rt, "dim_in", k.dim_in);
+		get_u32_any(rt, rt, "hidden_dim", k.hidden_dim);
+		get_u32_any(rt, rt, "max_conv_dim", k.max_conv_dim);
+		get_u32_any(rt, rt, "max_dur", k.max_dur);
+		get_bool_any(rt, rt, "multispeaker", k.multispeaker);
+		get_u32_any(rt, rt, "n_layer", k.n_layer);
+		get_u32_any(rt, rt, "n_mels", k.n_mels);
+		get_u32_any(rt, rt, "n_token", k.n_token);
+		get_u32_any(rt, rt, "style_dim", k.style_dim);
+		get_u32_any(rt, rt, "text_encoder_kernel_size", k.text_encoder_kernel_size);
+
+		const JsonValue *pb = rt->find("plbert");
+		if (pb && pb->is_object()) {
+			get_u32_any(pb, pb, "embedding_size", k.plbert.embedding_size);
+			get_u32_any(pb, pb, "hidden_size", k.plbert.hidden_size);
+			get_u32_any(pb, pb, "num_attention_heads", k.plbert.num_attention_heads);
+			get_u32_any(pb, pb, "intermediate_size", k.plbert.intermediate_size);
+			get_u32_any(pb, pb, "max_position_embeddings",
+			            k.plbert.max_position_embeddings);
+			get_u32_any(pb, pb, "num_hidden_layers", k.plbert.num_hidden_layers);
+			get_u32_any(pb, pb, "type_vocab_size", k.plbert.type_vocab_size);
+		}
+		const JsonValue *ist = rt->find("istftnet");
+		if (ist && ist->is_object()) {
+			auto parse_u32_arr = [](const JsonValue *arr, std::vector<uint32_t> &dst) {
+				if (!arr || !arr->is_array())
+					return;
+				dst.clear();
+				for (const JsonValue &v : arr->as_array()) {
+					if (v.is_number() && v.as_int(0) > 0)
+						dst.push_back(static_cast<uint32_t>(v.as_int(0)));
+				}
+			};
+			parse_u32_arr(ist->find("upsample_rates"), k.istftnet.upsample_rates);
+			parse_u32_arr(ist->find("upsample_kernel_sizes"),
+			              k.istftnet.upsample_kernel_sizes);
+			parse_u32_arr(ist->find("resblock_kernel_sizes"),
+			              k.istftnet.resblock_kernel_sizes);
+			get_u32_any(ist, ist, "gen_istft_hop_size", k.istftnet.gen_istft_hop_size);
+			get_u32_any(ist, ist, "gen_istft_n_fft", k.istftnet.gen_istft_n_fft);
+			get_u32_any(ist, ist, "upsample_initial_channel",
+			            k.istftnet.upsample_initial_channel);
+			if (const JsonValue *rds = ist->find("resblock_dilation_sizes");
+			    rds && rds->is_array()) {
+				k.istftnet.resblock_dilation_sizes.clear();
+				for (const JsonValue &row : rds->as_array()) {
+					std::vector<uint32_t> drow;
+					parse_u32_arr(&row, drow);
+					k.istftnet.resblock_dilation_sizes.push_back(
+						std::move(drow));
+				}
+			}
+		}
+		const JsonValue *vb = rt->find("vocab");
+		if (vb && vb->is_object()) {
+			for (const auto &kv : vb->as_object()) {
+				if (kv.second.is_number()) {
+					const int64_t tid = kv.second.as_int(-1);
+					if (tid > 0 && tid < static_cast<int64_t>(k.n_token))
+						k.vocab[kv.first] = static_cast<int32_t>(tid);
+				}
+			}
+		}
+		if (!k.valid()) {
+			set_err(err, "incomplete or invalid Kokoro config.json");
+			return -EINVAL;
+		}
+		out_cfg.vocab_size = k.n_token;
+		out_cfg.d_model = k.hidden_dim;
+		out_cfg.n_layers = k.plbert.num_hidden_layers;
+		out_cfg.n_heads = k.plbert.num_attention_heads;
+		out_cfg.n_kv_heads = k.plbert.num_attention_heads;
+		out_cfg.head_dim = k.plbert.hidden_size / k.plbert.num_attention_heads;
+		out_cfg.d_ff = k.plbert.intermediate_size;
+		out_cfg.max_seq_len = k.plbert.max_position_embeddings;
+		out_cfg.tied_embeddings = false;
+		return 0;
+	}
+
 	bool is_bidir_gemma3 = false;
 	if (mtype == "gemma3_text" || mtype == "gemma3")
 		get_bool_any(tc, rt, "use_bidirectional_attention", is_bidir_gemma3);
@@ -1871,8 +2001,9 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			out_cfg.rotary_dim = out_cfg.head_dim;
 	}
 
-	out_cfg.rope_neox = (out_cfg.arch != ArchKind::Llama && out_cfg.arch != ArchKind::Llama4 &&
-	                     out_cfg.arch != ArchKind::Cohere);
+	out_cfg.rope_neox =
+		(out_cfg.arch != ArchKind::Llama && out_cfg.arch != ArchKind::OrpheusTts &&
+		 out_cfg.arch != ArchKind::Llama4 && out_cfg.arch != ArchKind::Cohere);
 
 	if (!get_u32_any(tc, rt, "num_experts", out_cfg.n_experts))
 		get_u32_any(tc, rt, "num_local_experts", out_cfg.n_experts);
@@ -3704,6 +3835,95 @@ int hf_parse_qwen3_tts_sidecars(const std::string &dir_path, Qwen3TtsConfig &out
 	if (!out_cfg.valid()) {
 		set_err(err, "invalid Qwen3-TTS sidecar configuration");
 		return -EINVAL;
+	}
+	return 0;
+}
+
+int hf_parse_orpheus_sidecars(const std::string &dir_path, ModelConfig &out_cfg, std::string *err)
+{
+	(void)err;
+	if (dir_path.empty() || out_cfg.arch != ArchKind::Llama || out_cfg.vocab_size < 156938u ||
+	    out_cfg.vocab_size > 156960u)
+		return 0;
+
+	bool has_tok1 = false;
+	bool has_tok10 = false;
+
+	std::string tc_raw;
+	if (hf_read_file_string(hf_join_path(dir_path, "tokenizer_config.json"), tc_raw) &&
+	    tc_raw.find("<custom_token_1>") != std::string::npos &&
+	    tc_raw.find("<custom_token_10>") != std::string::npos) {
+		JsonValue tc_json;
+		if (json_parse(tc_raw, tc_json, nullptr) == 0 && tc_json.is_object()) {
+			if (const JsonValue *dec = tc_json.find("added_tokens_decoder");
+			    dec && dec->is_object()) {
+				const JsonValue *t1 = dec->find("128257");
+				const JsonValue *t10 = dec->find("128266");
+				if (t1 && t1->is_object()) {
+					if (const JsonValue *c = t1->find("content");
+					    c && c->is_string() &&
+					    c->as_string() == "<custom_token_1>")
+						has_tok1 = true;
+				}
+				if (t10 && t10->is_object()) {
+					if (const JsonValue *c = t10->find("content");
+					    c && c->is_string() &&
+					    c->as_string() == "<custom_token_10>")
+						has_tok10 = true;
+				}
+			}
+		}
+	}
+
+	if (!has_tok1 || !has_tok10) {
+		std::string tj_raw;
+		if (hf_read_file_string(hf_join_path(dir_path, "tokenizer.json"), tj_raw) &&
+		    tj_raw.find("<custom_token_1>") != std::string::npos &&
+		    tj_raw.find("<custom_token_10>") != std::string::npos) {
+			JsonValue tj_json;
+			if (json_parse(tj_raw, tj_json, nullptr) == 0 && tj_json.is_object()) {
+				if (const JsonValue *at = tj_json.find("added_tokens");
+				    at && at->is_array()) {
+					for (const JsonValue &entry : at->as_array()) {
+						if (!entry.is_object())
+							continue;
+						const JsonValue *idv = entry.find("id");
+						const JsonValue *cv = entry.find("content");
+						if (!idv || !idv->is_number() || !cv ||
+						    !cv->is_string())
+							continue;
+						const int64_t tid = idv->as_int(-1);
+						if (tid == kOrpheusStartOfSpeechId &&
+						    cv->as_string() == "<custom_token_1>")
+							has_tok1 = true;
+						else if (tid == kOrpheusFirstAudioMarkerId &&
+						         cv->as_string() == "<custom_token_10>")
+							has_tok10 = true;
+					}
+				}
+			}
+		}
+	}
+
+	if (!has_tok1 || !has_tok10)
+		return 0;
+
+	out_cfg.arch = ArchKind::OrpheusTts;
+	out_cfg.arch_name = "orpheus_tts";
+	out_cfg.encoder.task = ModelTask::TextToSpeech;
+	out_cfg.orpheus = OrpheusTtsConfig{};
+	out_cfg.orpheus.has_custom_token_markers = true;
+	out_cfg.orpheus.model_dir = dir_path;
+
+	std::string gc_raw;
+	if (hf_read_file_string(hf_join_path(dir_path, "generation_config.json"), gc_raw)) {
+		JsonValue gc;
+		if (json_parse(gc_raw, gc, nullptr) == 0 && gc.is_object()) {
+			get_f32_any(&gc, &gc, "temperature", out_cfg.orpheus.default_temperature);
+			get_f32_any(&gc, &gc, "top_p", out_cfg.orpheus.default_top_p);
+			get_f32_any(&gc, &gc, "repetition_penalty",
+			            out_cfg.orpheus.default_repetition_penalty);
+		}
 	}
 	return 0;
 }

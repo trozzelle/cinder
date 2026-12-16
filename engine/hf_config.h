@@ -31,6 +31,7 @@ bool hf_is_audio_vlm_key(const std::string &raw);
 bool hf_map_audio_vlm_tensor_name(const std::string &raw, std::string &out_canon);
 bool hf_map_whisper_tensor_name(const std::string &raw, std::string &out_canon);
 bool hf_map_qwen3_tts_tensor_name(const std::string &raw, std::string &out_canon);
+bool hf_map_kokoro_tensor_name(const std::string &raw, std::string &out_canon);
 bool        hf_split_quant_suffix(const std::string &name,
 				  std::string &stem,
 				  std::string &suffix);
@@ -58,6 +59,9 @@ int hf_parse_whisper_sidecars(const std::string &dir_path, WhisperConfig &out_cf
 
 int hf_parse_qwen3_tts_sidecars(const std::string &dir_path, Qwen3TtsConfig &out_cfg,
                                 std::string *err = nullptr);
+
+int hf_parse_orpheus_sidecars(const std::string &dir_path, ModelConfig &out_cfg,
+                              std::string *err = nullptr);
 
 int hf_load_tokenizer_from_dir(const std::string &dir_path,
 			       Tokenizer &tok,
