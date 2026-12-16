@@ -79,6 +79,7 @@ ENGINE_METAL_KERNEL_SRCS := \
 	engine/kernels/vision_ops.metal \
 	engine/kernels/whisper_ops.metal \
 	engine/kernels/tts_ops.metal \
+	engine/kernels/audio_vlm_ops.metal \
 	engine/kernels/lora_ops.metal \
 	engine/kernels/head_screen_ops.metal \
 	engine/kernels/dflash2_ops.metal \
@@ -949,6 +950,10 @@ $(ASAN_DIR)/test_engine_tts_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_meta
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_audio_vlm_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_audio_mel.o $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_audio_mel.o $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_gemma_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_gemma_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_gemma_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -1166,7 +1171,8 @@ ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_prefix_cache_metal \
 	$(ASAN_DIR)/test_engine_vision_metal \
 	$(ASAN_DIR)/test_engine_whisper_metal \
-	$(ASAN_DIR)/test_engine_tts_metal
+	$(ASAN_DIR)/test_engine_tts_metal \
+	$(ASAN_DIR)/test_engine_audio_vlm_metal
 
 ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
@@ -1303,6 +1309,7 @@ test-asan: check-format-seams
 	./$(ASAN_DIR)/test_engine_vision_metal
 	./$(ASAN_DIR)/test_engine_whisper_metal
 	./$(ASAN_DIR)/test_engine_tts_metal
+	./$(ASAN_DIR)/test_engine_audio_vlm_metal
 	./$(ASAN_DIR)/test_engine_gemma_metal
 	./$(ASAN_DIR)/test_engine_phi4_metal
 	./$(ASAN_DIR)/test_engine_gptoss_metal
@@ -1490,6 +1497,10 @@ test-engine-whisper-metal: build/test_engine_whisper_metal
 .PHONY: test-engine-tts-metal
 test-engine-tts-metal: build/test_engine_tts_metal
 	./build/test_engine_tts_metal
+
+.PHONY: test-engine-audio-vlm-metal
+test-engine-audio-vlm-metal: build/test_engine_audio_vlm_metal
+	./build/test_engine_audio_vlm_metal
 .PHONY: test-engine-whisper-hip
 test-engine-whisper-hip: build/test_engine_whisper_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_whisper_hip
@@ -1898,6 +1909,10 @@ $(ENGINE_OBJ_DIR)/tts_metal.o: engine/tts_metal.mm engine/tts_backend.h engine/t
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/audio_vlm_metal.o: engine/audio_vlm_metal.mm engine/audio_vlm_backend.h engine/audio_vlm_config.h engine/audio_mel.h engine/artifact_paths.h $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/tts_hip.o: engine/tts_hip.cpp engine/tts_backend.h engine/tts_config.h engine/model_store.h engine/artifact_paths.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -2150,6 +2165,12 @@ build/test_engine_whisper_metal: tests/test_engine_whisper_metal.cpp $(ENGINE_ST
 build/test_engine_tts_metal: tests/test_engine_tts_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_tts_metal.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_audio_vlm_metal: tests/test_engine_audio_vlm_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/audio_mel.o $(ENGINE_AUDIO_VLM_CPU_OBJS) $(ENGINE_OBJ_DIR)/audio_vlm_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_audio_vlm_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
