@@ -1525,6 +1525,12 @@ int32_t image_placeholder_id(const Tokenizer &tok, const VisionConfig &cfg)
 	case VisionArch::Qwen3Vl: names = {"<|image_pad|>", "<|vision_pad|>"}; break;
 	case VisionArch::Pixtral: names = {"[IMG]"}; break;
 	case VisionArch::SigLip:  names = {"<image_soft_token>", "<start_of_image>"}; break;
+	case VisionArch::Gemma4:
+		names = {"<|image|>", "<image_soft_token>", "<start_of_image>"};
+		break;
+	case VisionArch::Llama4:
+		names = {"<|image|>"};
+		break;
 	default:                  names = {}; break;
 	}
 	for (const char *n : names)

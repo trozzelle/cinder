@@ -331,6 +331,20 @@ bool raw_image_marker(const Tokenizer &tok, const VisionConfig &vcfg, std::vecto
 		if (start_id < 0) start_id = first_special_id(tok, {"<start_of_image>"});
 		if (end_id < 0)   end_id   = first_special_id(tok, {"<end_of_image>"});
 		break;
+	case VisionArch::Gemma4:
+		if (image_id < 0)
+			image_id = first_special_id(
+				tok, {"<|image|>", "<image_soft_token>", "<start_of_image>"});
+		if (start_id < 0)
+			start_id = first_special_id(tok, {"<|image>", "<start_of_image>"});
+		if (end_id < 0)
+			end_id = first_special_id(tok, {"<image|>", "<end_of_image>"});
+		break;
+	case VisionArch::Llama4:
+		if (image_id < 0)
+			image_id = first_special_id(tok, {"<|image|>"});
+		start_id = end_id = -1;
+		break;
 	default:
 		break;
 	}

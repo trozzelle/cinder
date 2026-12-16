@@ -125,7 +125,7 @@ Cinder runs dedicated embedding and reranker checkpoints natively across CPU, Ap
 
 ## Vision, Images & PDFs
 
-Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral, Gemma 3, and LLaVA-SigLIP; Gemma 4 multimodal checkpoints currently load as text-only, stripping vision and audio towers) accept images (PNG, JPEG, WebP, GIF, HEIC), PDFs, and videos (MP4, MOV, M4V, WebM where supported by macOS media frameworks, and animated GIF). Vision weights are read from Safetensors checkpoints and FITQ files directly, or from a GGUF multimodal projector supplied with `--mmproj <path>`. Sending media to a model without a vision encoder returns `400`. `GET /v1/models` and `GET /v1/status` report `vision`, `video`, `vision_arch`, `vision_device`, and `vision_memory_mb`.
+Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral, Gemma 3, LLaVA-SigLIP, Gemma 4, and Llama 4) accept images (PNG, JPEG, WebP, GIF, HEIC), PDFs, and videos (MP4, MOV, M4V, WebM where supported by macOS media frameworks, and animated GIF). Vision weights are read from Safetensors checkpoints and FITQ files directly, or from a GGUF multimodal projector supplied with `--mmproj <path>`. Sending media to a model without a vision encoder returns `400`. `GET /v1/models` and `GET /v1/status` report `vision`, `video`, `vision_arch`, `vision_device`, and `vision_memory_mb`.
 
 ### Flags
 
@@ -188,7 +188,7 @@ curl http://127.0.0.1:18080/api/chat -d '{
 
 - **Remote URLs are off by default.** With `--allow-image-urls`, fetches are guarded against SSRF: loopback, private, link-local, and other non-public addresses are rejected. Without it, `http(s)` image URLs return `400` and only `data:` URIs are accepted.
 - **Body cap & limits:** `cinder-serve` scales its HTTP body limit dynamically from `--max-video-bytes` (`max(64 MiB, ceil(max_video_bytes * 4/3) + 4 MiB)`); `cinder serve --router` scales its proxy body limit dynamically from the largest configured `max_video_bytes` across models (minimum 128 MiB). Oversized bodies return `413`. Each image/PDF item is limited to 32 MiB (max 32 images/pages per request), each video to `--max-video-bytes` (default 64 MiB, up to 256 MiB; max 4 native videos per request), and total decoded pixels across images and video frames are capped at 64 MP. Videos in non-`user` messages (`system`, `assistant`, `tool`) are rejected with `400`.
-- **Per-family video encoding:** Qwen3-VL / Qwen3.5 / Qwen3.6 models pack sampled frames into `temporal_patch_size = 2` tubelets encoded in one batched ViT call and framed with upstream `<{t:.1f} seconds>` interleaved timestamps; Pixtral and SigLIP / Gemma 3 models expand sampled video frames into sequential image spans automatically.
+- **Per-family video encoding:** Qwen3-VL / Qwen3.5 / Qwen3.6 models pack sampled frames into `temporal_patch_size = 2` tubelets encoded in one batched ViT call and framed with upstream `<{t:.1f} seconds>` interleaved timestamps; Pixtral, SigLIP / Gemma 3, Gemma 4, and Llama 4 models expand sampled video frames into sequential image spans automatically.
 - Corrupt files, unsupported types, and exceeded limits return `400` with a descriptive message.
 - Images and videos are content-hashed, so repeated turns that reference the same media reuse the RAM and SSD prefix cache.
 
