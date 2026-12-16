@@ -7,6 +7,7 @@
  */
 
 #include "cli/cinder_bench.h"
+#include "cli/cinder_calibrate.h"
 #include "cli/cinder_chat.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
@@ -72,6 +73,8 @@ void print_usage()
 	            "--no-pull or CINDER_NO_AUTO_PULL=1)\n"
 	            "\n"
 	            "Services & Diagnostics:\n"
+	            "  calibrate [MODEL|show|reset]  Auto-tune Metal, R9700, TB5, and model "
+	            "settings for this host\n"
 	            "  doctor  [--json]              Verify host, Cinder prefix, macrdna SDK, and "
 	            "macrdnad\n"
 	            "  service <install|status|...>  Manage macOS launchd LaunchAgents "
@@ -172,7 +175,9 @@ std::vector<std::string> normalize_and_resolve_model_args(const InstallPaths &pa
 		return true;
 	};
 
-	static const char *const kModelFlags[] = {"--model", "-m", "--draft-model", "--mtp-model", "--dflash2-model"};
+	static const char *const kModelFlags[] = {"--model",         "-m",
+	                                          "--draft-model",   "--mtp-model",
+	                                          "--dflash2-model", "--eagle3-model"};
 	for (size_t i = 0u; i < out.size(); ++i) {
 		if (out[i] == "--")
 			break;
@@ -362,6 +367,8 @@ int main(int argc, char **argv)
 		return cmd_merge(paths, sub_args);
 	if (cmd == "quantize")
 		return cmd_quantize(paths, sub_args);
+	if (cmd == "calibrate")
+		return run_calibrate_command(paths, sub_args);
 	if (cmd == "doctor")
 		return cmd_doctor(paths, sub_args);
 	if (cmd == "service") {

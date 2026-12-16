@@ -77,6 +77,10 @@ const char *plane_dtype_st_name(PlaneDtype dt)
 		return "U32";
 	case PlaneDtype::I32:
 		return "I32";
+	case PlaneDtype::I64:
+		return "I64";
+	case PlaneDtype::Bool:
+		return "BOOL";
 	case PlaneDtype::Unknown:
 		break;
 	}
@@ -86,6 +90,8 @@ const char *plane_dtype_st_name(PlaneDtype dt)
 size_t plane_dtype_elem_bytes(PlaneDtype dt)
 {
 	switch (dt) {
+	case PlaneDtype::I64:
+		return 8u;
 	case PlaneDtype::F32:
 	case PlaneDtype::U32:
 	case PlaneDtype::I32:
@@ -98,6 +104,7 @@ size_t plane_dtype_elem_bytes(PlaneDtype dt)
 	case PlaneDtype::U8:
 	case PlaneDtype::RawBlock:
 	case PlaneDtype::E8M0:
+	case PlaneDtype::Bool:
 		return 1u;
 	case PlaneDtype::Unknown:
 		break;

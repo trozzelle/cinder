@@ -1708,6 +1708,196 @@ struct MetalMoeGroupedAwqGptqParams {
 	cinder_u32 pad2;
 };
 
+struct HeadScreen4bParams {
+	cinder_u32 V;
+	cinder_u32 K;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct HeadScreenMarkParams {
+	cinder_u32 B;
+	cinder_u32 H;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct HeadScreenRefineParams {
+	cinder_u32 V;
+	cinder_u32 K;
+	cinder_u32 B;
+	cinder_u32 H;
+	cinder_u32 top_k;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct HeadScreenGatherParams {
+	cinder_u32 V;
+	cinder_u32 B;
+	cinder_u32 H;
+	cinder_u32 top_k;
+};
+
+struct HeadScreenDraft2bParams {
+	cinder_u32 V;
+	cinder_u32 K;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct MatmulBlocksParams {
+	cinder_u32 n_tokens;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 y_stride_floats;
+	cinder_u32 n_blocks;
+	cinder_u32 max_hot_blocks;
+	cinder_u32 use_ids;
+	cinder_u32 w_row_bytes;
+	cinder_u32 s_row_bytes;
+	cinder_u32 b_row_bytes;
+	cinder_u32 qtype;
+	cinder_u32 bits;
+	cinder_u32 group_size;
+	cinder_u32 scale_dtype;
+	cinder_u32 bias_dtype;
+	cinder_u32 scale_layout;
+	cinder_u32 tile_r;
+	cinder_u32 tile_k;
+	cinder_u32 scale_row_elems;
+	cinder_u32 tile_row_phase;
+	cinder_u32 flags;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct Dflash2CaptureTapParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d_model;
+	cinder_u32 row_stride;
+	cinder_u32 col_offset;
+};
+
+struct Dflash2HeadNormRopeParams {
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float eps;
+	cinder_u32 pos0;
+	float rope_theta;
+	cinder_u32 has_norm;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct Dflash2RingStoreParams {
+	cinder_u32 n_rows;
+	cinder_u32 kv_dim;
+	cinder_u32 first_pos;
+	cinder_u32 kv_cap;
+};
+
+struct Dflash2CausalConvParams {
+	cinder_u32 hidden;
+	cinder_u32 group_size;
+	cinder_u32 taps;
+	cinder_u32 side;
+};
+
+struct Dflash2SwGqaAttnParams {
+	cinder_u32 block_rows;
+	cinder_u32 n_head;
+	cinder_u32 n_kv;
+	cinder_u32 head_dim;
+	cinder_u32 win_start;
+	cinder_u32 win_len;
+	cinder_u32 kv_cap;
+	cinder_u32 sliding_window;
+	cinder_u32 is_causal;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct Dflash2SelectorTopkParams {
+	cinder_u32 V;
+	cinder_u32 K;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct Dflash2SelectorGreedyParams {
+	cinder_u32 anchor_token;
+	cinder_u32 n_draft;
+	cinder_u32 K;
+	cinder_u32 R;
+};
+
+/* -------------------------------------------------------------------------- */
+/* EAGLE-3 speculative drafter: engine/kernels/eagle3_ops.metal               */
+/* Every struct below is a multiple of 16 bytes so host and MSL agree.        */
+/* -------------------------------------------------------------------------- */
+
+struct Eagle3CaptureTapParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d_model;
+	cinder_u32 row_stride;
+	cinder_u32 col_offset;
+};
+
+struct Eagle3HeadNormRopeParams {
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float eps;
+	cinder_u32 pos0;
+	float rope_theta;
+	cinder_u32 has_norm;
+	cinder_u32 rope_neox;
+	cinder_u32 pad0;
+};
+
+struct Eagle3ConcatNormParams {
+	cinder_u32 n_rows;
+	cinder_u32 H;
+	float eps;
+	cinder_u32 has_input_ln_w;
+	cinder_u32 has_hidden_norm_w;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct Eagle3KvAppendParams {
+	cinder_u32 n_rows;
+	cinder_u32 kv_dim;
+	cinder_u32 kv_start;
+	cinder_u32 pad0;
+};
+
+struct Eagle3CausalGqaParams {
+	cinder_u32 n_rows;
+	cinder_u32 n_head;
+	cinder_u32 n_kv;
+	cinder_u32 head_dim;
+	cinder_u32 kv_start;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct Eagle3ArgmaxD2tParams {
+	cinder_u32 draft_vocab_size;
+	cinder_u32 vocab_size;
+	cinder_u32 has_d2t;
+	cinder_u32 step_idx;
+	cinder_u32 copy_logits;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1807,6 +1997,44 @@ static_assert(sizeof(MetalAwqGptqMoeParams) % 16u == 0u,
               "MetalAwqGptqMoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedAwqGptqParams) % 16u == 0u,
               "MetalMoeGroupedAwqGptqParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreen4bParams) % 16u == 0u,
+              "HeadScreen4bParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreenMarkParams) % 16u == 0u,
+              "HeadScreenMarkParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreenRefineParams) % 16u == 0u,
+              "HeadScreenRefineParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreenGatherParams) % 16u == 0u,
+              "HeadScreenGatherParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreenDraft2bParams) % 16u == 0u,
+              "HeadScreenDraft2bParams must be 16-byte multiple");
+static_assert(sizeof(MatmulBlocksParams) % 16u == 0u,
+              "MatmulBlocksParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2CaptureTapParams) % 16u == 0u,
+              "Dflash2CaptureTapParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2HeadNormRopeParams) % 16u == 0u,
+              "Dflash2HeadNormRopeParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2RingStoreParams) % 16u == 0u,
+              "Dflash2RingStoreParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2CausalConvParams) % 16u == 0u,
+              "Dflash2CausalConvParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2SwGqaAttnParams) % 16u == 0u,
+              "Dflash2SwGqaAttnParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2SelectorTopkParams) % 16u == 0u,
+              "Dflash2SelectorTopkParams must be 16-byte multiple");
+static_assert(sizeof(Dflash2SelectorGreedyParams) % 16u == 0u,
+              "Dflash2SelectorGreedyParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3CaptureTapParams) % 16u == 0u,
+              "Eagle3CaptureTapParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3HeadNormRopeParams) % 16u == 0u,
+              "Eagle3HeadNormRopeParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3ConcatNormParams) % 16u == 0u,
+              "Eagle3ConcatNormParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3KvAppendParams) % 16u == 0u,
+              "Eagle3KvAppendParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3CausalGqaParams) % 16u == 0u,
+              "Eagle3CausalGqaParams must be 16-byte multiple");
+static_assert(sizeof(Eagle3ArgmaxD2tParams) % 16u == 0u,
+              "Eagle3ArgmaxD2tParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

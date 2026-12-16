@@ -123,6 +123,7 @@ struct Fp4MetalState {
 	id<MTLComputePipelineState> pso_embed = nil;
 	id<MTLComputePipelineState> pso_gemv                 = nil;
 	id<MTLComputePipelineState> pso_gemm                 = nil;
+	id<MTLComputePipelineState> pso_matmul_blocks        = nil;
 	id<MTLComputePipelineState> pso_moe_gu               = nil;
 	id<MTLComputePipelineState> pso_moe_down             = nil;
 	id<MTLComputePipelineState> pso_mma                  = nil;
@@ -146,6 +147,7 @@ const Fp4PsoSpec kFp4PsoSpecs[] = {
 	{"embed_lookup_fp4", false, 256u, &Fp4MetalState::pso_embed},
 	{"matmul_fp4_gemv", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_gemv},
 	{"matmul_fp4_gemm", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_gemm},
+	{"matmul_fp4_blocks", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_matmul_blocks},
 	{"moe_gate_up_swiglu_fp4", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_gu},
 	{"moe_down_weighted_reduce_fp4", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_down},
 	{"matmul_fp4_mma", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_mma},
@@ -537,6 +539,73 @@ int fp4_mtl_encode_matmul(const void *raw,
 	return 0;
 }
 
+int fp4_mtl_encode_matmul_blocks(const void *raw,
+				 id<MTLComputeCommandEncoder> enc,
+				 id<MTLBuffer> x,
+				 uint32_t n_tokens,
+				 const MetalWeight &w,
+				 id<MTLBuffer> dummy_buf,
+				 id<MTLBuffer> y,
+				 uint32_t y_stride_floats,
+				 uint32_t n_blocks,
+				 id<MTLBuffer> block_flags,
+				 id<MTLBuffer> block_ids,
+				 id<MTLBuffer> block_counts,
+				 uint32_t max_hot_blocks,
+				 bool use_ids)
+{
+	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
+		return 0;
+	const auto *st = static_cast<const Fp4MetalState *>(raw);
+	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil)
+		return -EINVAL;
+	if (use_ids && (block_ids == nil || block_counts == nil || max_hot_blocks == 0u))
+		return -EINVAL;
+	if (!use_ids && (block_flags == nil || n_blocks == 0u))
+		return -EINVAL;
+	if (st->pso_matmul_blocks == nil || st->dummy_one_buf == nil)
+		return -ENOTSUP;
+	if (!fp4_mtl_supports_weight(raw, w))
+		return -EINVAL;
+	Fp4Geom g;
+	if (!fp4_mtl_geom(w, g))
+		return -EINVAL;
+
+	MatmulBlocksParams p{};
+	p.n_tokens        = n_tokens;
+	p.K               = g.K;
+	p.R               = g.R;
+	p.y_stride_floats = y_stride_floats;
+	p.n_blocks        = n_blocks;
+	p.max_hot_blocks  = max_hot_blocks;
+	p.use_ids         = use_ids ? 1u : 0u;
+	p.w_row_bytes     = g.w_rb;
+	p.s_row_bytes     = g.s_rb;
+	p.flags           = (g.is_mxfp4 ? kFp4FlagMxfp4 : 0u) |
+			    (g.has_global ? kFp4FlagHasGlobalScale : 0u);
+
+	id<MTLBuffer> gscale_buf = g.has_global ? w.bufs[g.global_plane] : st->dummy_one_buf;
+	id<MTLBuffer> flags_buf  = (block_flags != nil) ? block_flags : dummy_buf;
+	id<MTLBuffer> ids_buf    = (block_ids != nil) ? block_ids : dummy_buf;
+	id<MTLBuffer> counts_buf = (block_counts != nil) ? block_counts : dummy_buf;
+
+	[enc setComputePipelineState:st->pso_matmul_blocks];
+	[enc setBuffer:x offset:0 atIndex:0];
+	[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:gscale_buf offset:0 atIndex:3];
+	[enc setBuffer:y offset:0 atIndex:4];
+	[enc setBuffer:flags_buf offset:0 atIndex:5];
+	[enc setBuffer:ids_buf offset:0 atIndex:6];
+	[enc setBuffer:counts_buf offset:0 atIndex:7];
+	[enc setBytes:&p length:sizeof(p) atIndex:8];
+
+	const uint32_t grid_blocks = use_ids ? max_hot_blocks : n_blocks;
+	[enc dispatchThreadgroups:MTLSizeMake(grid_blocks * 32u, n_tokens, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+	return 0;
+}
+
 int fp4_mtl_encode_moe_gate_up(const void *raw,
 			       id<MTLComputeCommandEncoder> enc,
 			       id<MTLBuffer> x,
@@ -863,6 +932,11 @@ const MetalQuantOps kFp4MetalOps = {
 	&fp4_mtl_encode_moe_down,
 	&fp4_mtl_encode_moe_grouped_gate_up,
 	&fp4_mtl_encode_moe_grouped_down,
+	nullptr, /* encode_moe_gate_up_situ */
+	nullptr, /* encode_moe_grouped_gate_up_situ */
+	nullptr, /* supports_grouped_moe_layer */
+	nullptr, /* max_grouped_moe_rows */
+	&fp4_mtl_encode_matmul_blocks,
 };
 
 } /* namespace */

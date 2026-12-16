@@ -48,9 +48,14 @@ cinder infer /path/to/moe-model.gguf --mode expert-split --first-gpu metal --sec
 cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
   --draft-gpu hip --target-gpu metal --draft-tokens 2 --prompt "Explain Thunderbolt 5." --max-tokens 128
 
-# Same-GPU speculative decoding with a DFlash2 block drafter (CPU or R9700 HIP target)
+# Same-GPU speculative decoding with a DFlash2 block drafter (CPU, Metal, or R9700 HIP target)
 cinder infer /path/to/Qwen4-35B-A3B --mode speculative --draft-mode dflash2 \
   --dflash2-model /path/to/Qwen4-35B-A3B-Dflash2 --draft-gpu hip --target-gpu hip \
+  --prompt "Explain Thunderbolt 5." --max-tokens 128
+
+# Same-GPU speculative decoding with a native EAGLE-3 drafter (CPU, Metal, R9700 HIP, or CUDA target)
+cinder infer /path/to/target-model --mode speculative --draft-mode eagle3 \
+  --eagle3-model /path/to/eagle3-drafter --draft-gpu metal --target-gpu metal \
   --prompt "Explain Thunderbolt 5." --max-tokens 128
 
 # Multimodal single-shot inference (Safetensors/FITQ vision checkpoint or GGUF with --mmproj)
@@ -104,9 +109,11 @@ Supported checkpoint formats across model families: single/multi-shard GGUF (26 
 - **Auto prefill chunk:** with `--prefill-chunk` left at its default, `single-hip`, `single-metal`, `prefill-decode` and `prefill-accel` size the chunk to the free memory (up to 2,048 tokens for MoE models on the R9700). The larger chunk is only used while one request is being served; with other requests decoding, prompts are read 128 tokens at a time so their replies keep streaming.
 - **Disaggregated prefill-decode & prefill accelerator:** `--mode prefill-decode` keeps a single-slot prefill instance on `--prefill-gpu` (default `hip`) and a multi-slot (`1..16`) decode instance on `--decode-gpu` (default `metal`), overlapping remote prompt prefill with active batched decode over the 4-slot shared ring while sharing host-RAM and SSD prefix caches. `--mode prefill-accel` loads only the first `--split-layer <K>` layers (`0` = auto-sized to prefill GPU VRAM) onto `--prefill-gpu` and the full model onto `--decode-gpu`, accelerating long prompts on models that fit Apple Silicon UMA but exceed R9700 VRAM. `--pd-min-prompt-tokens <N>` (default `256`; `0` = always offload) keeps short prompts and cached-prefix short suffixes local on the decode GPU to avoid ring transfer overhead.
 - **Daemon fail-fast:** `single-metal` and `single-cpu` run without `macrdnad`. Any HIP or hybrid dual-GPU mode probes `macrdnad` via `macrdna-stat --json` first and fails fast with remediation instructions if the daemon is not running (override socket with `--socket`, `MACRDNA_SOCKET`, or legacy `CINDER_SOCKET`; default `/tmp/macrdnad.sock`).
-- **DFlash2 speculative drafting:** `--draft-mode dflash2 --dflash2-model <dir>` loads a `DFlash2DraftModel` checkpoint and drafts from the target's own hidden states, so `--draft-gpu` must equal `--target-gpu` and the target must be CPU or R9700 HIP (Metal has no DFlash2 path). `--draft-tokens` defaults to the drafter's `block_size - 1`.
-- **Hybrid prompt-copy drafting:** with `--draft-mode mtp` or `dflash2`, Cinder also looks for the current text earlier in the prompt and history (at least 8 matching tokens). A copied continuation of up to 16 tokens replaces the neural drafts in one verify pass once its first `--draft-hybrid-agree <N>` tokens agree with them (default `1`; `0` promotes any longer copy). It is on by default when the drafter and the target share a GPU. Cross-GPU speculation keeps `--draft-tokens` + 1 verify rows unless `--draft-hybrid-agree` is given, because the 16-token window also grows the recurrent-state history on the target. `--no-prompt-copy` turns the lookup off. The lookup stands down while 4 or more requests are decoding at once.
-- **Exact LM-head screen (R9700 HIP):** `--head-screen <auto|on|off>` (default `auto`) screens the vocabulary with a compact 4-bit + 2-bit index and Cauchy-Schwarz error bounds, then computes exact logits only for rows that can still reach the top-k. Results match the full LM head. `auto` enables it for vocabularies of at least 65,536 tokens; it is skipped for constrained, penalized, logprob and Scope token-stats requests. The index is built after the weights and KV cache are allocated and only when the VRAM left over still covers it and the prefill scratch; if a screen kernel fails, the server falls back to the full LM head.
+- **DFlash2 speculative drafting:** `--draft-mode dflash2 --dflash2-model <dir>` loads a `DFlash2DraftModel` checkpoint and drafts from the target's own hidden states on CPU, Metal, or R9700 HIP (`--draft-gpu` must equal `--target-gpu`). `--draft-tokens` defaults to the drafter's `block_size - 1`.
+- **EAGLE-3 speculative drafting:** `--draft-mode eagle3 --eagle3-model <dir>` loads a Hugging Face EAGLE-3 checkpoint (`fc` 3-layer target hidden feature fusion, concatenated `[embed(tok) ; hidden]` single-layer decoder, optional compressed `draft_vocab_size` with `d2t` mapping) and drafts autoregressively on the target's own device (CPU, Metal 4, R9700 HIP 7, or CUDA; `--draft-gpu` must equal `--target-gpu`).
+- **Standalone n-gram & adaptive speculative decoding:** `--draft-mode ngram` runs zero-weight prompt/history n-gram matching (`--ngram-min-match <N>`, default `4`, up to `16` tokens per verify pass) on CPU, Metal, R9700 HIP, or CUDA without loading a separate drafter model; pure-attention models speculate concurrently across multiple active slots via `run_layer_range_verify_batched()`. Empirical `hold_costs` adaptive depth (`--adaptive-draft` / `--no-adaptive-draft`, auto-enabled on GPU when `--draft-tokens` is unset; optional startup micro-calibration via `--spec-calibrate`) tunes `K` per slot with hysteresis and automatic `K=0` backoff/re-probing.
+- **Hybrid prompt-copy drafting:** with `--draft-mode mtp`, `dflash2`, or `eagle3`, Cinder also looks for the current text earlier in the prompt and history (at least 8 matching tokens). A copied continuation of up to 16 tokens replaces the neural drafts in one verify pass once its first `--draft-hybrid-agree <N>` tokens agree with them (default `1`; `0` promotes any longer copy). It is on by default when the drafter and the target share a GPU. Cross-GPU speculation keeps `--draft-tokens` + 1 verify rows unless `--draft-hybrid-agree` is given, because the 16-token window also grows the recurrent-state history on the target. `--no-prompt-copy` turns the lookup off. The lookup stands down while 4 or more requests are decoding at once.
+- **Exact LM-head screen (Metal 4 & R9700 HIP):** `--head-screen <auto|on|off>` (default `auto`) screens the vocabulary with a compact 4-bit + 2-bit index and Cauchy-Schwarz error bounds, then computes exact logits only for rows that can still reach the top-k. Results match the full LM head. `auto` enables it for vocabularies of at least 65,536 tokens; it is skipped for constrained, penalized, logprob, and Scope token-stats requests (and active `lm_head` LoRAs). The index is uploaded after the weights and KV cache are allocated and only when the remaining GPU memory / working-set headroom still covers it and the prefill scratch; if a screen kernel fails, the backend falls back to the full LM head. On Metal 4 (macOS 15+), `CINDER_NO_METAL_RESIDENCY=1` disables `MTLResidencySet` buffer residency tracking.
 - **Persistent prefix cache (`serve`):** `--prefix-cache-disk-mb <M>` (opt-in, `0` = off), `--prefix-cache-dir <path>`, `--prefix-cache-disk-writes-gb <GB>`, and `--cache-history-spacing <N>`; see [docs/SERVER.md](SERVER.md#persistent-ssd-prefix-cache).
 - **Chat templates & tool-call parsers (`infer` and `serve`):** `--chat-template-file <path>` overrides the checkpoint's embedded Jinja2 chat template (fails fast on bad files or syntax errors); `--tool-call-parser <auto|none|hermes|qwen_xml|llama3|inkling2|glm_xml|kimi_k2|mistral|deepseek|gemma|minimax>` (for `serve`) overrides automatic tool-call format detection. See [docs/SERVER.md](SERVER.md#chat-templates-jinja2).
 - **Samplers & thinking budgets:** Full `llama.cpp`-style host-side sampler controls (`--min-p`, `--typical-p`, `--repeat-penalty`, `--repeat-last-n`, `--xtc-probability`, `--xtc-threshold`, `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`, repeatable `--dry-sequence-breaker`) on `infer` and `serve`, plus enforced `<think>…</think>` budgets (`--thinking-token-budget <N>`, `--strict-thinking`) on `serve`. See [docs/SERVER.md](SERVER.md#samplers-thinking-budgets--ollama-compatibility).
@@ -248,6 +255,35 @@ cinder launch codex --url http://127.0.0.1:18080 --model coder --dry-run
 - **Targets:** `claude` (Anthropic `/v1/messages`, scrubbing inherited Bedrock/Vertex/Foundry override vars), `codex` (OpenAI `/v1/responses`), `opencode` (ephemeral `OPENCODE_CONFIG_CONTENT` provider), `pi` / `omp` (ephemeral `-e <temp-dir>/cinder-provider.js` extension registering provider `"cinder"` via env-referenced `OPENAI_API_KEY`, keeping user settings, extensions, profiles, and session history intact), `env`, and `exec`.
 - **Flags:** `--url`, `-m/--model`, `--api-key` (default `$CINDER_API_KEY`), `--managed`, `--mode`, `--kv-type`, `--context-len`, `--serve-arg`, `--startup-timeout`, `--print-env` (unsupported with `pi`/`omp`, which require an ephemeral `-e` extension file), `--dry-run` (redacts non-placeholder API keys), `--no-pull`, and `-- <agent args...>`.
 - **Exit codes:** `0` on success, `1` on runtime/probe/server failure, `2` on invalid arguments or unsupported `--print-env` combinations, `127` when the target binary is not found or fails to exec, and `128 + signal` when terminated by a signal.
+
+## Per-Host & Per-Model Calibration (`cinder calibrate`)
+
+`cinder calibrate` measures host GPU/interconnect performance and optional per-model kernel behavior, writing a hardware-fingerprinted profile that `cinder infer`, `cinder serve`, and `cinder serve --router` load automatically at startup.
+
+```sh
+# Fast zero-model host probe (Apple Silicon Metal, attached R9700 HIP 7, and Thunderbolt 5)
+cinder calibrate
+cinder calibrate --device auto --quick
+cinder calibrate --device metal --dry-run --json
+cinder calibrate --device both --output ~/.config/cinder/calibration.json
+
+# Per-model sweep (single load; accepts a local path or HF repo spec)
+cinder calibrate mlx-community/Qwen3-8B-4bit --mode single-metal --kv-type q8_0 --context-len 8192
+cinder calibrate /path/to/model.gguf --mode single-hip --weights none --quick
+
+# Inspect active/partial/stale status and derived settings
+cinder calibrate show
+cinder calibrate show --calibration ~/.config/cinder/calibration.json --json
+
+# Clear one model entry or the entire profile
+cinder calibrate reset --model Qwen3-8B-4bit
+cinder calibrate reset --calibration ~/.config/cinder/calibration.json
+```
+
+- **Host probe (`cinder calibrate [--device auto|metal|hip|both] [--quick] [--dry-run] [--output PATH] [--json]`):** Runs a fast zero-model probe measuring Apple Silicon Metal shared-memory bandwidth plus F16 `4096×4096` WMMA/MPP GEMM throughput, attached R9700 GDDR6 bandwidth plus F16 `4096×4096` GEMM throughput, and Thunderbolt 5 zero-copy vs. staged RTT latency and H2D/D2H bandwidth. Derives host defaults for dense/MoE `prefill_chunk`, Metal `matmul_path` (`auto`, `wmma`, `mpp`), bandwidth-weighted `hip_split_ratio`, `pd_min_prompt_tokens`, and staged TB5 preference. `--device auto` skips R9700/TB5 cleanly when no eGPU is attached; `--dry-run` prints derived settings without writing disk; `--output PATH` targets a custom profile path.
+- **Per-model sweep (`cinder calibrate <MODEL> [--mode ...] [--kv-type ...] [--weights ...] [--context-len N] [--quick]`):** Performs a single-load sweep for autoregressive generation models to tune per-model `prefill_chunk` (`prefill_chunk_metal` / `prefill_chunk_hip`), Metal 4 WMMA vs. MPP (`matmul_path`), and `M = 1..16` speculative verify-window `hold_costs_ms` plus `max_spec_concurrency` (`2..8`). Disaggregated `pd_min_prompt_tokens` defaults are derived from the host Metal, R9700, and Thunderbolt 5 calibration profile.
+- **Inspect & reset (`show`, `reset`):** `cinder calibrate show [--calibration PATH] [--json]` compares the saved host fingerprint against the live machine, reports `ACTIVE`, `PARTIAL`, or `STALE` status, and prints derived host and per-model settings. `cinder calibrate reset [--model NAME] [--calibration PATH]` deletes a single model entry or removes the calibration file.
+- **Storage, partial matching & precedence:** Profiles are persisted atomically to `~/.config/cinder/calibration.json` with mode `0600` (override path via `--calibration <path>` or `$CINDER_CALIBRATION_PATH`; bypass auto-loading via `--no-calibration` or `CINDER_NO_CALIBRATION=1`). Hardware matching validates the Apple Silicon host separately from the R9700 eGPU: unplugging the eGPU reports `PARTIAL` and keeps Metal calibration active while disabling R9700/TB5 overrides until reattached, whereas changing the Apple host or Metal capabilities marks the profile `STALE`. Startup override resolution follows strict precedence: `CLI / router.toml > model calibration > host calibration > built-in defaults`.
 
 ## Diagnostics (`doctor`)
 

@@ -163,6 +163,8 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 		else if (dts == "U8")      dt = PlaneDtype::U8;
 		else if (dts == "F8_E4M3") dt = PlaneDtype::F8E4M3;
 		else if (dts == "I16")     dt = PlaneDtype::I16;
+		else if (dts == "I64")     dt = PlaneDtype::I64;
+		else if (dts == "BOOL")    dt = PlaneDtype::Bool;
 		else if (dts == "F8_E5M2") {
 			set_err(err, "unsupported safetensors dtype F8_E5M2 on '" + kv.first + "'");
 			return -ENOTSUP;

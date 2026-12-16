@@ -8,6 +8,7 @@
 #include "model_fit.h"
 
 #include "dflash2_model.h"
+#include "eagle3_model.h"
 #include "encoder_model.h"
 #include "json.h"
 #include "inkling2_model.h"
@@ -228,6 +229,48 @@ bool try_expert_split(const ModelFootprint &fp,
 	} else {
 		raw_ratio = std::min(1.0, static_cast<double>(second_room) /
 						  static_cast<double>(fp.routed_expert_bytes));
+		const bool is_metal_hip_pair =
+			(first_gpu == FitGpuChoice::Hip && second_gpu == FitGpuChoice::Metal) ||
+			(first_gpu == FitGpuChoice::Metal && second_gpu == FitGpuChoice::Hip);
+		if (std::isfinite(req.calibrated_hip_split_ratio) &&
+		    req.calibrated_hip_split_ratio > 0.0f && is_metal_hip_pair) {
+			const double cal_hip = std::clamp(
+				static_cast<double>(req.calibrated_hip_split_ratio), 0.15, 0.85);
+			const double cal_worker =
+				(second_gpu == FitGpuChoice::Hip) ? cal_hip : (1.0 - cal_hip);
+			/* Never reduce worker offload below what first_gpu needs for trunk + states + target context KV. */
+			const uint32_t target_ctx =
+				(req.requested_context_len > 0u)
+					? req.requested_context_len
+					: std::min<uint32_t>(
+						  std::max<uint32_t>(fp.max_model_context, 2048u),
+						  32768u);
+			const uint64_t kv_need = static_cast<uint64_t>(target_ctx) *
+			                         static_cast<uint64_t>(slots) *
+			                         fp.kv_bytes_per_token;
+			const uint64_t first_non_exp = fp.shared_trunk_bytes +
+			                               (static_cast<uint64_t>(slots) + 1ull) *
+			                                       fp.recurrent_state_per_slot +
+			                               fp.runtime_overhead_bytes + kv_need;
+			const uint64_t first_exp_cap = sat_sub(avail_first, first_non_exp);
+			const uint64_t must_offload =
+				sat_sub(fp.routed_expert_bytes, first_exp_cap);
+			double min_offload = static_cast<double>(must_offload) /
+			                     static_cast<double>(fp.routed_expert_bytes);
+			if (fp.n_experts >= 2u && must_offload > 0u) {
+				/* Round required offload UP to whole-expert granularity so floor(raw_ratio * n_experts) never under-offloads. */
+				const uint64_t min_exps =
+					(must_offload * static_cast<uint64_t>(fp.n_experts) +
+				         fp.routed_expert_bytes - 1ull) /
+					fp.routed_expert_bytes;
+				min_offload = (static_cast<double>(std::min<uint64_t>(
+						       min_exps, fp.n_experts - 1u)) +
+				               1e-6) /
+				              static_cast<double>(fp.n_experts);
+			}
+			const double desired = std::max(cal_worker, min_offload);
+			raw_ratio = std::min(raw_ratio, desired);
+		}
 		if (raw_ratio < 0.10)
 			return false;
 	}
@@ -355,8 +398,32 @@ bool try_layer_split(const ModelFootprint &fp,
 		const uint64_t adj_1 = fixed_first + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_first;
 		const uint64_t adj_2 = fixed_second + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_second;
 
-		/* Prefer the largest context, then maximize layers placed on the first GPU. */
-		if (ctx > best_ctx || (ctx == best_ctx && s > best_split)) {
+		/* Prefer the largest context; break ties by calibrated bandwidth share when available, else maximize first GPU layers. */
+		bool better = (ctx > best_ctx);
+		if (!better && ctx == best_ctx && best_split > 0u) {
+			const bool is_metal_hip_pair = (first_gpu == FitGpuChoice::Hip &&
+			                                second_gpu == FitGpuChoice::Metal) ||
+			                               (first_gpu == FitGpuChoice::Metal &&
+			                                second_gpu == FitGpuChoice::Hip);
+			if (fixed_split == 0u && std::isfinite(req.calibrated_hip_split_ratio) &&
+			    req.calibrated_hip_split_ratio > 0.0f && is_metal_hip_pair) {
+				const double cal_hip = std::clamp(
+					static_cast<double>(req.calibrated_hip_split_ratio), 0.15,
+					0.85);
+				const double target_first = (first_gpu == FitGpuChoice::Hip)
+				                                    ? cal_hip
+				                                    : (1.0 - cal_hip);
+				const double cur_dist = std::fabs(frac_first - target_first);
+				const double best_dist =
+					std::fabs(static_cast<double>(best_split) /
+				                          static_cast<double>(fp.n_layers) -
+				                  target_first);
+				better = (cur_dist + 1e-9 < best_dist);
+			} else {
+				better = (s > best_split);
+			}
+		}
+		if (better) {
 			best_ctx    = ctx;
 			best_split  = s;
 			best_first  = adj_1;
@@ -689,6 +756,13 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 	std::unique_ptr<ModelStore> draft_store;
 	ModelConfig                 draft_cfg;
 	switch (o.draft_mode) {
+	case DraftMode::Ngram: {
+		if (!o.draft_tokens_explicit)
+			o.draft_tokens = 8u;
+		req.spec_draft_sized       = true;
+		req.spec_draft_fixed_bytes = 0u;
+		return 0;
+	}
 	case DraftMode::DFlash2: {
 		if (o.dflash2_model_path.empty())
 			return 0; /* init refuses the launch */
@@ -703,6 +777,23 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 			o.draft_tokens = d2_cfg.block_size - 1u;
 		req.spec_draft_sized       = true;
 		req.spec_draft_fixed_bytes = estimate_dflash2_drafter_bytes(d2_cfg, cfg, o, o.dflash2_model_path);
+		return 0;
+	}
+	case DraftMode::Eagle3: {
+		if (o.eagle3_model_path.empty())
+			return 0; /* init refuses the launch */
+		Eagle3Config e3_cfg;
+		std::string e;
+		if (int rc = parse_eagle3_config(o.eagle3_model_path, e3_cfg, &e); rc != 0) {
+			set_fit_err(err, "EAGLE-3 checkpoint '" + o.eagle3_model_path + "': " + e);
+			return rc;
+		}
+		req.spec_draft_sized = true;
+		req.spec_draft_fixed_bytes =
+			estimate_eagle3_drafter_bytes(e3_cfg, cfg, o, o.eagle3_model_path);
+		if (o.context_len == 0u)
+			req.spec_draft_kv_bytes_per_token =
+				estimate_eagle3_kv_bytes_per_token(e3_cfg);
 		return 0;
 	}
 	case DraftMode::Mtp:
@@ -928,6 +1019,7 @@ int inspect_model_footprint_store(const ModelStore &store,
 	out.arch              = cfg.arch;
 	out.is_moe            = cfg.n_experts > 0u;
 	out.n_layers          = cfg.n_layers;
+	out.d_model = cfg.d_model;
 	if (cfg.has_kv_sharing())
 		out.max_split_layer = cfg.first_kv_producer_layer();
 	out.n_experts         = cfg.n_experts;
@@ -1515,9 +1607,10 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.max_batch_size = std::clamp(o.max_batch_size, 1u, kMaxBatchSlots);
 	out.kv_type_k             = o.kv_type_k;
 	out.kv_type_v             = o.kv_type_v;
-	out.hip_vram_budget_gb    = o.hip_vram_budget_gb;
-	out.metal_vram_budget_gb  = o.metal_vram_budget_gb;
-	out.vision_gpu            = o.vision_gpu;
+	out.hip_vram_budget_gb = o.hip_vram_budget_gb;
+	out.metal_vram_budget_gb = o.metal_vram_budget_gb;
+	out.vision_gpu = o.vision_gpu;
+	out.calibrated_hip_split_ratio = o.calibrated.hip_split_ratio;
 	if (o.auto_mode)
 		return 0;
 
@@ -1527,6 +1620,8 @@ int build_engine_fit_request(const EngineOptions &opts,
 		first  = o.prefill_gpu;
 		second = o.decode_gpu;
 	} else if (o.mode == ExecMode::Speculative) {
+		if (o.draft_mode == DraftMode::Ngram)
+			o.draft_gpu = o.target_gpu;
 		first  = o.target_gpu;
 		second = o.draft_gpu;
 	}
@@ -1597,6 +1692,63 @@ uint64_t estimate_dflash2_drafter_bytes(const DFlash2Config &d2_cfg,
 	bytes += chunk * nt * th * 4ull;                             /* tap staging buffer (F32) */
 	bytes += (B > 1u ? (B - 1u) : 1ull) * V * 4ull;              /* draft logits scratch (F32) */
 	bytes += 128ull * (H + 2ull * kvd) * 4ull;                   /* ingest chunk scratch (F32) */
+	return bytes;
+}
+
+uint64_t estimate_eagle3_kv_bytes_per_token(const Eagle3Config &e3_cfg)
+{
+	const uint64_t L = std::max<uint64_t>(e3_cfg.num_hidden_layers, 1ull);
+	const uint64_t kvd = static_cast<uint64_t>(e3_cfg.num_kv_heads) * e3_cfg.head_dim;
+	return L * 2ull * kvd * 4ull;
+}
+
+uint64_t estimate_eagle3_drafter_bytes(const Eagle3Config &e3_cfg, const ModelConfig &target_cfg,
+                                       const EngineOptions &opts, const std::string &eagle3_dir)
+{
+	const uint64_t H = e3_cfg.hidden_size;
+	const uint64_t I = e3_cfg.intermediate_size;
+	const uint64_t L = std::max<uint64_t>(e3_cfg.num_hidden_layers, 1ull);
+	const uint64_t qd = static_cast<uint64_t>(e3_cfg.num_attn_heads) * e3_cfg.head_dim;
+	const uint64_t kvd = static_cast<uint64_t>(e3_cfg.num_kv_heads) * e3_cfg.head_dim;
+	const uint64_t th =
+		(e3_cfg.target_hidden_size != 0u) ? e3_cfg.target_hidden_size : target_cfg.d_model;
+	const std::vector<uint32_t> taps = resolve_eagle3_tap_layers(e3_cfg, target_cfg.n_layers);
+	const uint64_t nt = std::max<uint64_t>(taps.size(), 1ull);
+	const uint64_t V = (e3_cfg.vocab_size != 0u) ? e3_cfg.vocab_size : target_cfg.vocab_size;
+	const uint64_t DV =
+		(e3_cfg.effective_draft_vocab() != 0u) ? e3_cfg.effective_draft_vocab() : V;
+	const uint64_t max_pos =
+		(e3_cfg.max_position_embeddings != 0u) ? e3_cfg.max_position_embeddings : 32768ull;
+	const uint64_t draft_cap = std::max<uint64_t>(opts.draft_tokens, 16ull);
+	/* When context_len == 0 (auto), only reserve the in-flight draft tail here; callers add
+	 * estimate_eagle3_kv_bytes_per_token() to size_context_for_headroom(). */
+	const uint64_t kv_tokens =
+		(opts.context_len != 0u)
+			? std::min<uint64_t>(static_cast<uint64_t>(opts.context_len) + draft_cap,
+	                                     max_pos)
+			: std::min<uint64_t>(draft_cap, max_pos);
+	const uint64_t chunk = std::max<uint64_t>(opts.prefill_chunk, spec_max_verify_rows(opts));
+
+	uint64_t bytes = 0u;
+	bytes += H * (nt * th) * 2ull; /* fc (F16) */
+	/* Layer 0 takes concatenated [embed ; hidden] of width 2 * H; subsequent layers take H. */
+	bytes += (qd * (2ull * H) + 2ull * kvd * (2ull * H) + qd * H + 3ull * I * H) * 2ull;
+	if (L > 1ull)
+		bytes += (L - 1ull) * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull;
+	bool has_embed = false, has_head = false;
+	eagle3_probe_own_tables(eagle3_dir, has_embed, has_head);
+	if (has_embed)
+		bytes += V * H * 2ull;
+	if (has_head)
+		bytes += DV * H * 2ull;
+	if (DV < V)
+		bytes += DV * 4ull; /* d2t target ID table (int32) */
+	bytes +=
+		kv_tokens * estimate_eagle3_kv_bytes_per_token(e3_cfg); /* EAGLE-3 KV cache (F32) */
+	bytes += chunk * nt * th * 4ull;         /* tap staging buffer (F32) */
+	bytes += (draft_cap + 1ull) * DV * 4ull; /* logits_steps + logits_step */
+	bytes += 128ull * (8ull * H + 2ull * qd + 2ull * kvd + 2ull * I) * 4ull +
+	         2ull * H * 4ull; /* chunk/step scratch + seed_hidden/seed_bak (F32) */
 	return bytes;
 }
 

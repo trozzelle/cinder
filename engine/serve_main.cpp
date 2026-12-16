@@ -89,6 +89,8 @@ void print_usage(const char *prog)
 		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
 		"  --dflash2-model <dir>       DFlash2DraftModel checkpoint directory "
 		"(--draft-mode dflash2; draft-gpu must equal target-gpu)\n"
+		"  --eagle3-model <dir>        EAGLE-3 drafter checkpoint directory "
+		"(--draft-mode eagle3; draft-gpu must equal target-gpu)\n"
 		"  --mode <mode>               auto | single-cpu | single-metal | single-hip | "
 		"single-cuda |\n"
 		"                              layer-split | expert-split | speculative | "
@@ -112,10 +114,19 @@ void print_usage(const char *prog)
 		"  --prefill-gpu / --decode-gpu cpu | metal | hip\n"
 		"  --pd-min-prompt-tokens <N>  Short-prompt/suffix decode-GPU bypass threshold "
 		"(default: 256; 0 = always offload)\n"
-		"  --draft-mode <mode>         external | mtp | dflash2 (default: external)\n"
+		"  --draft-mode <mode>         external | mtp | dflash2 | ngram | eagle3 (default: "
+		"external)\n"
 		"  --draft-gpu / --target-gpu  cpu | metal | hip\n"
 		"  --draft-tokens <K>          Speculative draft tokens per round (default: 4; "
-		"dflash2: its block_size - 1)\n"
+		"dflash2: its block_size - 1; ngram: 8)\n"
+		"  --ngram-min-match <N>       Minimum matching tokens for --draft-mode ngram "
+		"(default: 4, range 1..64)\n"
+		"  --adaptive-draft            Enable empirical hold-cost adaptive draft depth "
+		"(default: auto on GPU when --draft-tokens unset)\n"
+		"  --no-adaptive-draft         Keep fixed --draft-tokens without adaptive depth\n"
+		"  --spec-calibrate            Run startup verify-width warmup calibration for "
+		"hold_costs\n"
+		"  --no-spec-calibrate         Skip startup verify-width warmup calibration\n"
 		"  --draft-hybrid-agree <N>    Promote a prompt-copy continuation (up to 16 "
 		"drafts) once its first N tokens agree\n"
 		"                              with the neural drafts (default: 1; 0 = whenever it "
@@ -123,6 +134,7 @@ void print_usage(const char *prog)
 		"                              when draft and target share a GPU; setting it "
 		"enables cross-GPU use\n"
 		"  --no-prompt-copy            Disable hybrid prompt-copy lookup for mtp / dflash2 "
+		"/ eagle3 "
 		"speculation\n"
 		"  --context-len <N>           KV cache context length (default: 4096)\n"
 		"  --max-tokens <N>            Default max_tokens if omitted by client (default: "
@@ -201,6 +213,10 @@ void print_usage(const char *prog)
 		"(or CINDER_NO_CUDA_GRAPH=1)\n"
 		"  --head-screen <mode>        HeadScreen exact top-k LM head: auto | on | off "
 		"(default: auto)\n"
+		"  --calibration <path>        Load host/model calibration profile (default: "
+		"$CINDER_CALIBRATION_PATH or ~/.config/cinder/calibration.json)\n"
+		"  --no-calibration            Ignore saved host/model calibration profile (or "
+		"CINDER_NO_CALIBRATION=1)\n"
 		"  --fast-prefill              Lossy 8-bit activations in R9700 EXL3 / FITQ "
 		"prefill matrix kernels (default: off)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
@@ -397,6 +413,8 @@ int main(int argc, char **argv)
 		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
 			frc = inspect_mmproj_vision_bytes(sopts.engine.mmproj_path,
 			                                  extra_vision_bytes, &ferr);
+		if (frc == 0)
+			maybe_load_engine_calibration(*store, cfg, sopts.engine);
 		FitRequest freq;
 		if (frc == 0)
 			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
