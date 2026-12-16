@@ -264,6 +264,7 @@ struct CpuPagedKvLayer {
 	std::vector<uint8_t> v_pool;
 	uint32_t sliding_window = 0u;
 	uint32_t ring_blocks = 0u;
+	uint32_t kv_cap_blocks = 0u;
 };
 
 struct CpuLayerState {
@@ -639,6 +640,11 @@ public:
 	void truncate_slot_kv_blocks(uint32_t slot_id, uint32_t keep_blocks) override
 	{
 		state_coord_.truncate_slot_kv_blocks(slot_id, keep_blocks);
+	}
+
+	int grow_kv_pool(uint32_t new_num_blocks) override
+	{
+		return state_coord_.grow_kv_pool(new_num_blocks, *this);
 	}
 
 	KvPoolStats kv_pool_stats() const override
@@ -2837,6 +2843,7 @@ private:
 					paged_kv_layers_[idx].v_pool.assign(plan.v_pool_bytes, 0u);
 					paged_kv_layers_[idx].ring_blocks = 0u;
 					paged_kv_layers_[idx].sliding_window = 0u;
+					paged_kv_layers_[idx].kv_cap_blocks = plan.num_blocks;
 				}
 			}
 		}
@@ -2866,6 +2873,31 @@ private:
 		if (recurrent_history_enabled_ && recurrent_history_slots_ > 0u)
 			(void)set_recurrent_history_mode(true, recurrent_history_slots_);
 
+		return 0;
+	}
+
+	int grow_kv_pool(uint32_t new_num_blocks, size_t new_k_pool_bytes,
+	                 size_t new_v_pool_bytes) override
+	{
+		if (experts_only_)
+			return 0;
+		for (auto &pl : paged_kv_layers_) {
+			if (pl.ring_blocks > 0u || pl.k_pool.empty())
+				continue;
+			if (pl.kv_cap_blocks >= new_num_blocks)
+				continue;
+			if (new_k_pool_bytes < pl.k_pool.size() ||
+			    (new_v_pool_bytes > 0u && new_v_pool_bytes < pl.v_pool.size()))
+				return -EINVAL;
+			try {
+				pl.k_pool.resize(new_k_pool_bytes, 0u);
+				if (new_v_pool_bytes > 0u)
+					pl.v_pool.resize(new_v_pool_bytes, 0u);
+			} catch (const std::bad_alloc &) {
+				return -ENOMEM;
+			}
+			pl.kv_cap_blocks = new_num_blocks;
+		}
 		return 0;
 	}
 
