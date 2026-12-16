@@ -4,7 +4,8 @@
  * Native `cinder transcribe <audio-file>` subcommand supporting:
  *   - Remote HTTP multipart upload (`--server URL`) to `/v1/audio/transcriptions`
  *     or `/v1/audio/translations` (including SSE `stream=true` deltas)
- *   - Local Whisper inference (`--model REF`) delegating to `cinder-infer --audio`
+ *   - Local Whisper or Parakeet STT inference (`--model REF`) delegating to
+ *     `cinder-infer --audio`
  *     so `build/cinder` remains strictly zero-GPU.
  */
 #ifndef CINDER_CLI_TRANSCRIBE_H
