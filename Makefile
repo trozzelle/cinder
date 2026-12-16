@@ -80,6 +80,7 @@ ENGINE_METAL_KERNEL_SRCS := \
 	engine/kernels/whisper_ops.metal \
 	engine/kernels/tts_ops.metal \
 	engine/kernels/audio_vlm_ops.metal \
+	engine/kernels/parakeet_ops.metal \
 	engine/kernels/lora_ops.metal \
 	engine/kernels/head_screen_ops.metal \
 	engine/kernels/dflash2_ops.metal \
@@ -126,6 +127,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/whisper_ops.hip \
 	engine/kernels/tts_ops.hip \
 	engine/kernels/audio_vlm_ops.hip \
+	engine/kernels/parakeet_ops.hip \
 	engine/kernels/inkling2_ops.hip \
 	engine/kernels/encoder_ops.hip \
 	engine/kernels/lora_ops.hip \
@@ -197,11 +199,12 @@ ENGINE_WHISPER_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_decode.o \
 	$(ENGINE_OBJ_DIR)/whisper_hip.o \
 	$(ENGINE_OBJ_DIR)/whisper_metal.o
-ENGINE_PARAKEET_OBJS := \
+ENGINE_PARAKEET_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/parakeet_cpu.o \
 	$(ENGINE_OBJ_DIR)/parakeet_model.o
-ENGINE_PARAKEET_CPU_OBJS := \
-	$(ENGINE_PARAKEET_OBJS)
+ENGINE_PARAKEET_OBJS := \
+	$(ENGINE_PARAKEET_CPU_OBJS) \
+	$(ENGINE_OBJ_DIR)/parakeet_metal.o
 ENGINE_TTS_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_wsola.o \
 	$(ENGINE_OBJ_DIR)/audio_encode_pcm.o \
@@ -260,6 +263,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_AUDIO_VLM_OBJS) \
 	$(ENGINE_WHISPER_OBJS) \
 	$(ENGINE_PARAKEET_OBJS) \
+	$(ENGINE_OBJ_DIR)/parakeet_hip.o \
 	$(ENGINE_TTS_OBJS)
 # HTTP server objects: the OpenAI chat/completions/embeddings handlers plus the Anthropic Messages and OpenAI Responses adapters.
 ENGINE_SERVER_OBJS := \
@@ -468,6 +472,7 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_AUDIO_VLM_OBJS) \
 	$(ASAN_WHISPER_OBJS) \
 	$(ASAN_PARAKEET_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_parakeet_hip.o \
 	$(ASAN_TTS_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_prefix_disk_store.o \
 	$(ASAN_OBJ_DIR)/engine_prefix_cache.o \
@@ -516,7 +521,7 @@ ASAN_METAL_CORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mm_inkling2_metal.o
 
 # The Metal vision backend needs the CPU vision weight loader, so only targets that link ASAN_ENGINE_FULL_OBJS use it.
-ASAN_METAL_OBJS := $(ASAN_METAL_CORE_OBJS) $(ASAN_OBJ_DIR)/engine_mm_calibrate_probe_metal.o $(ASAN_OBJ_DIR)/engine_mm_vision_metal.o $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o
+ASAN_METAL_OBJS := $(ASAN_METAL_CORE_OBJS) $(ASAN_OBJ_DIR)/engine_mm_calibrate_probe_metal.o $(ASAN_OBJ_DIR)/engine_mm_vision_metal.o $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o
 
 ASAN_REL_METAL_OBJS := \
 	$(ENGINE_OBJ_DIR)/metal_quant_ops.o \
@@ -531,7 +536,8 @@ ASAN_REL_METAL_OBJS := \
 	$(ENGINE_OBJ_DIR)/vision_metal.o \
 	$(ENGINE_OBJ_DIR)/whisper_metal.o \
 	$(ENGINE_OBJ_DIR)/tts_metal.o \
-	$(ENGINE_OBJ_DIR)/audio_vlm_metal.o
+	$(ENGINE_OBJ_DIR)/audio_vlm_metal.o \
+	$(ENGINE_OBJ_DIR)/parakeet_metal.o
 
 $(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
@@ -731,6 +737,10 @@ $(ASAN_DIR)/test_engine_tts_cloning_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tt
 $(ASAN_DIR)/test_engine_whisper_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_hip.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_hip.o $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_parakeet_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_parakeet_hip.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_parakeet_hip.o $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_tts_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1042,6 +1052,10 @@ $(ASAN_DIR)/test_engine_whisper_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whis
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_parakeet_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_tts_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
@@ -1182,6 +1196,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_audio_vlm_hip \
 	$(ASAN_DIR)/test_engine_parakeet_cpu \
 	$(ASAN_DIR)/test_engine_whisper_hip \
+	$(ASAN_DIR)/test_engine_parakeet_hip \
 	$(ASAN_DIR)/test_engine_tts_cpu \
 	$(ASAN_DIR)/test_engine_tts_cloning_cpu \
 	$(ASAN_DIR)/test_engine_tts_hip \
@@ -1282,6 +1297,7 @@ ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_vision_metal \
 	$(ASAN_DIR)/test_engine_vision_ws1e_metal \
 	$(ASAN_DIR)/test_engine_whisper_metal \
+	$(ASAN_DIR)/test_engine_parakeet_metal \
 	$(ASAN_DIR)/test_engine_tts_metal \
 	$(ASAN_DIR)/test_engine_audio_vlm_metal
 
@@ -1349,6 +1365,7 @@ ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_ws1e_hip   := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_whisper_hip       := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_parakeet_hip      := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_tts_hip           := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_audio_vlm_hip     := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_inkling2_hip_mock := ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -1368,6 +1385,7 @@ asan-cpu-run-test_engine_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_ws1e_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_whisper_hip: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_parakeet_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_tts_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_audio_vlm_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_inkling2_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
@@ -1427,6 +1445,7 @@ test-asan: check-format-seams
 	./$(ASAN_DIR)/test_engine_vision_metal
 	./$(ASAN_DIR)/test_engine_vision_ws1e_metal
 	./$(ASAN_DIR)/test_engine_whisper_metal
+	./$(ASAN_DIR)/test_engine_parakeet_metal
 	./$(ASAN_DIR)/test_engine_tts_metal
 	./$(ASAN_DIR)/test_engine_audio_vlm_metal
 	./$(ASAN_DIR)/test_engine_gemma_metal
@@ -1624,6 +1643,10 @@ test-engine-tts-cloning-cpu: build/test_engine_tts_cloning_cpu
 test-engine-whisper-metal: build/test_engine_whisper_metal
 	./build/test_engine_whisper_metal
 
+.PHONY: test-engine-parakeet-metal
+test-engine-parakeet-metal: build/test_engine_parakeet_metal
+	./build/test_engine_parakeet_metal
+
 .PHONY: test-engine-tts-metal
 test-engine-tts-metal: build/test_engine_tts_metal
 	./build/test_engine_tts_metal
@@ -1636,6 +1659,13 @@ test-engine-audio-vlm-server: build/test_engine_audio_vlm_server
 .PHONY: test-engine-whisper-hip
 test-engine-whisper-hip: build/test_engine_whisper_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_whisper_hip
+.PHONY: test-engine-parakeet-hip
+test-engine-parakeet-hip: build/test_engine_parakeet_hip build/test_mock_hip.dylib build/engine/r9700_ops.hsaco
+	@if [ "$$CINDER_TEST_LIVE_HIP" = "1" ]; then \
+		CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_parakeet_hip; \
+	else \
+		./build/test_engine_parakeet_hip --mock ./build/test_mock_hip.dylib; \
+	fi
 .PHONY: test-engine-tts-hip
 test-engine-tts-hip: build/test_engine_tts_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_tts_hip
@@ -2064,6 +2094,14 @@ $(ENGINE_OBJ_DIR)/parakeet_model.o: engine/parakeet_model.cpp engine/parakeet_mo
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/parakeet_metal.o: engine/parakeet_metal.mm engine/parakeet_backend.h engine/parakeet_config.h engine/artifact_paths.h $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/parakeet_hip.o: engine/parakeet_hip.cpp engine/parakeet_backend.h engine/parakeet_config.h engine/model_store.h engine/artifact_paths.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/audio_wsola.o: engine/audio_wsola.cpp engine/audio_wsola.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -2365,6 +2403,12 @@ build/test_engine_whisper_metal: tests/test_engine_whisper_metal.cpp $(ENGINE_ST
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
+build/test_engine_parakeet_metal: tests/test_engine_parakeet_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_metal.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
+	@echo "Built $@"
+
 build/test_engine_tts_metal: tests/test_engine_tts_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_tts_metal.cpp $(filter %.o,$^) \
@@ -2386,6 +2430,12 @@ build/test_engine_audio_vlm_server: tests/test_engine_audio_vlm_server.mm $(ENGI
 build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.h engine/whisper_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_hip.o | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_hip.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_parakeet_hip: tests/test_engine_parakeet_hip.cpp tests/mock_hip.h engine/parakeet_backend.h engine/parakeet_config.h $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_hip.o | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 

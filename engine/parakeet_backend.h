@@ -166,6 +166,8 @@ public:
 };
 
 std::unique_ptr<ParakeetBackend> create_cpu_parakeet_backend();
+std::unique_ptr<ParakeetBackend> create_metal_parakeet_backend();
+std::unique_ptr<ParakeetBackend> create_hip_parakeet_backend();
 
 } /* namespace cinder */
 
