@@ -72,6 +72,10 @@ void print_usage(const char *prog)
 		"/v1/memory/release releases on demand\n"
 		"  --port-file <path>          Write the bound listen port to this file once "
 		"listening (removed on exit)\n"
+		"  --slot-save-path <dir>      Directory (0700) enabling POST /slots/{id}?action=save|restore\n"
+		"  --responses-store-max <N>   Max in-memory /v1/responses entries; 0 disables (default: 1000)\n"
+		"  --responses-store-mb <MiB>  Max in-memory /v1/responses memory cap in MiB (default: 64)\n"
+		"  --responses-store-ttl <dur> In-memory /v1/responses TTL: off | <s> | 10m | 24h (default: 24h)\n"
 		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
 		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
@@ -318,6 +322,39 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			sopts.port_file = v;
+		} else if (a == "--slot-save-path") {
+			const char *v = req_arg(i, "--slot-save-path");
+			if (!v) return 2;
+			if (v[0] == '\0') {
+				std::fprintf(stderr, "Error: --slot-save-path must not be empty\n");
+				return 2;
+			}
+			sopts.slot_save_path = v;
+		} else if (a == "--responses-store-max") {
+			uint32_t m = 0u;
+			const char *v = req_arg(i, "--responses-store-max");
+			if (!v || !cli::parse_u32(v, m)) {
+				std::fprintf(stderr, "Error: invalid --responses-store-max\n");
+				return 2;
+			}
+			sopts.responses_store_max = m;
+		} else if (a == "--responses-store-mb") {
+			uint32_t mb = 0u;
+			const char *v = req_arg(i, "--responses-store-mb");
+			if (!v || !cli::parse_u32(v, mb)) {
+				std::fprintf(stderr, "Error: invalid --responses-store-mb\n");
+				return 2;
+			}
+			sopts.responses_store_mb = mb;
+		} else if (a == "--responses-store-ttl") {
+			const char *v = req_arg(i, "--responses-store-ttl");
+			if (!v) return 2;
+			if (!parse_idle_release_duration(v, sopts.responses_store_ttl_sec)) {
+				std::fprintf(stderr,
+					     "Error: invalid --responses-store-ttl '%s' (expected off, seconds, or a number with an s, m or h suffix)\n",
+					     v);
+				return 2;
+			}
 		} else if (a == "--max-batch-size") {
 			const char *v = req_arg(i, "--max-batch-size");
 			if (!v || !cli::parse_u32(v, sopts.engine.max_batch_size) ||

@@ -253,8 +253,11 @@ struct MockChildServer {
 	/* Observability for assertions */
 	mutable std::mutex mu;
 	std::string        last_auth_header;
+	std::string        last_method;
 	std::string        last_path;
 	std::string        last_body;
+	std::map<std::string, std::string> stored_responses;
+	std::atomic<int>   resp_seq{1};
 	std::atomic<int>   requests_seen{0};
 	std::atomic<bool>  sse_disconnect_observed{false};
 	std::atomic<int64_t> sse_disconnect_ms{0};
@@ -419,6 +422,7 @@ struct MockChildServer {
 		{
 			std::lock_guard<std::mutex> lk(mu);
 			last_auth_header = auth_hdr;
+			last_method      = method;
 			last_path        = target;
 			last_body        = body;
 		}
@@ -436,6 +440,75 @@ struct MockChildServer {
 			return;
 		}
 
+		if (method == "GET" || method == "DELETE") {
+			std::string req_path = target;
+			std::string query;
+			size_t qpos = target.find('?');
+			if (qpos != std::string::npos) {
+				req_path = target.substr(0u, qpos);
+				query    = target.substr(qpos + 1u);
+			}
+			constexpr std::string_view kRespPrefix = "/v1/responses/";
+			constexpr std::string_view kItemsSuffix = "/input_items";
+			if (req_path.rfind(kRespPrefix, 0u) == 0u) {
+				std::string rid = req_path.substr(kRespPrefix.size());
+				bool is_items = false;
+				if (rid.size() > kItemsSuffix.size() &&
+				    rid.substr(rid.size() - kItemsSuffix.size()) == kItemsSuffix) {
+					rid.resize(rid.size() - kItemsSuffix.size());
+					is_items = true;
+				}
+				std::string found_body;
+				bool found = false;
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					auto it = stored_responses.find(rid);
+					if (it != stored_responses.end()) {
+						found = true;
+						found_body = it->second;
+						if (method == "DELETE" && !is_items)
+							stored_responses.erase(it);
+					}
+				}
+				int st = 200;
+				std::string resp_body;
+				if (!found) {
+					st = 404;
+					resp_body =
+						"{\"error\":{\"message\":\"Response not found\","
+						"\"type\":\"invalid_request_error\","
+						"\"code\":\"response_not_found\"}}";
+				} else if (method == "DELETE") {
+					resp_body = "{\"id\":\"" + rid +
+					            "\",\"object\":\"response.deleted\",\"deleted\":true}";
+				} else if (is_items) {
+					JsonValue list = JsonValue::make_object();
+					list["object"] = "list";
+					list["target"] = target;
+					list["query"]  = query;
+					JsonValue arr  = JsonValue::make_array();
+					JsonValue itm  = JsonValue::make_object();
+					itm["id"]      = "item_1";
+					itm["role"]    = "user";
+					arr.push_back(std::move(itm));
+					list["data"] = std::move(arr);
+					resp_body    = json_stringify(list);
+				} else {
+					resp_body = found_body;
+				}
+				std::ostringstream oss;
+				oss << "HTTP/1.1 " << st << (st == 200 ? " OK\r\n" : " Not Found\r\n")
+				    << "Content-Type: application/json\r\n"
+				    << "Content-Length: " << resp_body.size() << "\r\n"
+				    << "Connection: close\r\n\r\n"
+				    << resp_body;
+				std::string s = oss.str();
+				send_all(cfd, s.data(), s.size());
+				::close(cfd);
+				return;
+			}
+		}
+
 		JsonValue parsed;
 		(void)json_parse(body, parsed);
 		auto bool_field = [&](const char *k) -> bool {
@@ -445,6 +518,15 @@ struct MockChildServer {
 		bool stream    = bool_field("stream");
 		bool slow_sse  = bool_field("slow_sse");
 		bool slow_hold = bool_field("slow_hold");
+		const bool is_responses_req = (target == "/v1/responses");
+		const JsonValue *store_v = parsed.find("store");
+		const bool store_enabled =
+			!(store_v && store_v->is_bool() && !store_v->as_bool()) &&
+			!bool_field("mock_forget_store");
+		const std::string generated_resp_id =
+			is_responses_req ? ("resp-" + model_id + "-" + std::to_string(fake_pid) +
+			                    "-" + std::to_string(resp_seq.fetch_add(1)))
+			                 : std::string("resp-1");
 
 		if (slow_hold) {
 			slow_hold_active.store(true);
@@ -534,6 +616,33 @@ struct MockChildServer {
 				std::string e2 = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n";
 				(void)send_chunk(e1);
 				(void)send_chunk(e2);
+			} else if (is_responses_req) {
+				JsonValue resp_obj = JsonValue::make_object();
+				resp_obj["id"]     = generated_resp_id;
+				resp_obj["object"] = "response";
+				resp_obj["model"]  = model_id;
+				resp_obj["status"] = "completed";
+				if (store_enabled) {
+					std::lock_guard<std::mutex> lk(mu);
+					stored_responses[generated_resp_id] = json_stringify(resp_obj);
+				}
+				std::string e1 =
+					"event: response.created\ndata: {\"type\":\"response.created\","
+					"\"response\":{\"id\":\"" + generated_resp_id +
+					"\",\"object\":\"response\",\"model\":\"" + model_id +
+					"\",\"status\":\"in_progress\"}}\n\n";
+				std::string e2 =
+					"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\","
+					"\"delta\":\"hi\"}\n\n";
+				std::string e3 =
+					"event: response.completed\ndata: {\"type\":\"response.completed\","
+					"\"response\":{\"id\":\"" + generated_resp_id +
+					"\",\"object\":\"response\",\"model\":\"" + model_id +
+					"\",\"status\":\"completed\"}}\n\n";
+				(void)send_chunk(e1);
+				(void)send_chunk(e2);
+				(void)send_chunk(e3);
+				(void)send_chunk("data: [DONE]\n\n");
 			} else {
 				for (int i = 0; i < 3; ++i) {
 					std::string c = "data: {\"id\":\"cmpl-" + std::to_string(i) +
@@ -552,12 +661,16 @@ struct MockChildServer {
 		}
 
 		JsonValue resp_obj = JsonValue::make_object();
-		resp_obj["id"]     = "resp-1";
+		resp_obj["id"]     = generated_resp_id;
 		resp_obj["model"]  = model_id;
 		resp_obj["echo_path"] = target;
 		if (parsed.is_object())
 			resp_obj["echo_req"] = parsed;
 		std::string resp_body = json_stringify(resp_obj);
+		if (is_responses_req && store_enabled) {
+			std::lock_guard<std::mutex> lk(mu);
+			stored_responses[generated_resp_id] = resp_body;
+		}
 
 		std::ostringstream oss;
 		oss << "HTTP/1.1 200 OK\r\n"
@@ -2574,6 +2687,350 @@ bool test_eagle3_router_profiles_and_fit()
 
 } /* namespace */
 
+bool test_responses_stateful_lifecycle_routing()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.api_key                 = "resp-secret";
+	opts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {
+		{"Authorization", "Bearer resp-secret"}};
+
+	/* helper is pinned & already spawned; coder is unpinned and unloaded initially. */
+	const int spawns_initial = cluster.spawn_count.load();
+
+	/* 1. Auth, method, path validation, and unknown response_id 404 without spawning */
+	{
+		CHECK(http_request(port, "GET", "/v1/responses/resp-missing").status == 401,
+		      "GET /v1/responses/{id} without auth must return 401");
+		CHECK(http_request(port, "POST", "/v1/responses/resp-missing", "{}", auth).status == 405,
+		      "POST /v1/responses/{id} must return 405");
+		CHECK(http_request(port, "DELETE", "/v1/responses/resp-missing/input_items", "", auth)
+			      .status == 405,
+		      "DELETE /v1/responses/{id}/input_items must return 405");
+		CHECK(http_request(port, "GET", "/v1/responses//input_items", "", auth).status == 404,
+		      "empty response id before /input_items must return 404");
+		CHECK(http_request(port, "GET", "/v1/responses/a/b", "", auth).status == 404,
+		      "nested slash in response id must return 404");
+		const std::string long_id(129u, 'x');
+		CHECK(http_request(port, "GET", "/v1/responses/" + long_id, "", auth).status == 404,
+		      "response id > 128 chars must return 404");
+
+		auto miss = http_request(port, "GET", "/v1/responses/resp-never-seen", "", auth);
+		CHECK(miss.status == 404, "unknown response id must return 404");
+		JsonValue mj;
+		CHECK(json_parse(miss.body, mj) == 0 &&
+		              mj["error"]["code"].as_string() == "response_not_found" &&
+		              mj["error"]["type"].as_string() == "invalid_request_error",
+		      "unknown response id 404 must use response_not_found code");
+		CHECK(cluster.spawn_count.load() == spawns_initial,
+		      "unknown response id must not spawn any child");
+	}
+
+	/* 2. Non-streaming POST /v1/responses records id; GET, input_items (with query), DELETE work */
+	std::string resp_ns;
+	{
+		auto r = http_request(port, "POST", "/v1/responses",
+		                      "{\"model\":\"coder\",\"input\":\"hello\"}", auth);
+		CHECK(r.status == 200, "non-streaming POST /v1/responses must return 200");
+		JsonValue rj;
+		CHECK(json_parse(r.body, rj) == 0 && rj["id"].is_string(),
+		      "non-streaming POST /v1/responses returns JSON id");
+		resp_ns = rj["id"].as_string();
+		CHECK(!resp_ns.empty(), "recorded non-streaming response id non-empty");
+
+		auto g = http_request(port, "GET", "/v1/responses/" + resp_ns, "", auth);
+		CHECK(g.status == 200, "GET /v1/responses/{id} must return 200");
+		JsonValue gj;
+		CHECK(json_parse(g.body, gj) == 0 && gj["id"].as_string() == resp_ns,
+		      "GET /v1/responses/{id} returns stored response");
+
+		auto items = http_request(port, "GET",
+		                          "/v1/responses/" + resp_ns +
+		                                  "/input_items?limit=5&order=asc",
+		                          "", auth);
+		CHECK(items.status == 200, "GET /v1/responses/{id}/input_items must return 200");
+		JsonValue ij;
+		CHECK(json_parse(items.body, ij) == 0 &&
+		              ij["query"].as_string() == "limit=5&order=asc",
+		      "input_items query string must be preserved to child");
+
+		auto coder_child = cluster.child_for("coder");
+		CHECK(coder_child != nullptr, "coder child exists");
+		{
+			std::lock_guard<std::mutex> lk(coder_child->mu);
+			CHECK(coder_child->last_method == "GET" &&
+			              coder_child->last_path ==
+			                      "/v1/responses/" + resp_ns +
+			                              "/input_items?limit=5&order=asc",
+			      "child received exact GET target with query string");
+		}
+
+		auto del = http_request(port, "DELETE", "/v1/responses/" + resp_ns, "", auth);
+		CHECK(del.status == 200, "DELETE /v1/responses/{id} must return 200");
+		JsonValue dj;
+		CHECK(json_parse(del.body, dj) == 0 && dj["deleted"].as_bool(),
+		      "DELETE /v1/responses/{id} returns deleted=true");
+
+		const int reqs_before = coder_child->requests_seen.load();
+		auto after_del = http_request(port, "GET", "/v1/responses/" + resp_ns, "", auth);
+		CHECK(after_del.status == 404,
+		      "GET after DELETE must return 404 response_not_found");
+		JsonValue adj;
+		CHECK(json_parse(after_del.body, adj) == 0 &&
+		              adj["error"]["code"].as_string() == "response_not_found",
+		      "GET after DELETE 404 code must be response_not_found");
+		CHECK(coder_child->requests_seen.load() == reqs_before,
+		      "pruned id after DELETE must not forward to child");
+	}
+
+	/* 3. store: false skips recording for both non-streaming and streaming POST /v1/responses */
+	{
+		auto coder_child = cluster.child_for("coder");
+		CHECK(coder_child != nullptr, "coder child active");
+
+		auto ns = http_request(port, "POST", "/v1/responses",
+		                       "{\"model\":\"coder\",\"input\":\"ephemeral\",\"store\":false}",
+		                       auth);
+		CHECK(ns.status == 200, "non-streaming store=false POST must return 200");
+		JsonValue nsj;
+		CHECK(json_parse(ns.body, nsj) == 0 && nsj["id"].is_string(),
+		      "store=false response has id");
+		const std::string id_ns = nsj["id"].as_string();
+
+		auto st = http_request(
+			port, "POST", "/v1/responses",
+			"{\"model\":\"coder\",\"input\":\"ephemeral\",\"stream\":true,\"store\":false}",
+			auth);
+		CHECK(st.status == 200, "streaming store=false POST must return 200");
+		const size_t pos = st.body.find("\"response\":{\"id\":\"");
+		CHECK(pos != std::string::npos, "streaming response.created carries id");
+		const size_t start = pos + std::strlen("\"response\":{\"id\":\"");
+		const size_t end   = st.body.find('"', start);
+		CHECK(end != std::string::npos, "parse streaming id");
+		const std::string id_st = st.body.substr(start, end - start);
+
+		const int reqs_before = coder_child->requests_seen.load();
+		CHECK(http_request(port, "GET", "/v1/responses/" + id_ns, "", auth).status == 404,
+		      "non-streaming store=false id must not be recorded");
+		CHECK(http_request(port, "GET", "/v1/responses/" + id_st, "", auth).status == 404,
+		      "streaming store=false id must not be recorded");
+		CHECK(coder_child->requests_seen.load() == reqs_before,
+		      "store=false unrecorded ids must not forward to child");
+	}
+
+	/* 4. Streaming SSE POST /v1/responses with profile records id, restores model, and supports follow-ups */
+	std::string resp_sse;
+	{
+		auto r = http_request(
+			port, "POST", "/v1/responses",
+			"{\"model\":\"coder:fast\",\"stream\":true,\"input\":\"turn 1\"}", auth);
+		CHECK(r.status == 200, "streaming POST /v1/responses must return 200");
+		CHECK(r.body.find("\"model\":\"coder:fast\"") != std::string::npos,
+		      "SSE response.created must restore coder:fast");
+		const size_t pos = r.body.find("\"response\":{\"id\":\"");
+		CHECK(pos != std::string::npos, "SSE response.created includes response.id");
+		const size_t start = pos + std::strlen("\"response\":{\"id\":\"");
+		const size_t end   = r.body.find('"', start);
+		CHECK(end != std::string::npos, "parse SSE response.id");
+		resp_sse = r.body.substr(start, end - start);
+
+		auto g = http_request(port, "GET", "/v1/responses/" + resp_sse, "", auth);
+		CHECK(g.status == 200, "GET on SSE-recorded response id must return 200");
+	}
+
+	/* 5. Follow-up POST /v1/responses with previous_response_id */
+	std::string resp_followup;
+	std::string resp_f2;
+	{
+		/* 5a. Omitted model -> auto-routed to coder and "model" injected into forwarded body */
+		auto f1 = http_request(port, "POST", "/v1/responses",
+		                       "{\"previous_response_id\":\"" + resp_sse +
+		                               "\",\"input\":\"turn 2\"}",
+		                       auth);
+		CHECK(f1.status == 200,
+		      "POST /v1/responses with previous_response_id and omitted model must return 200");
+		JsonValue f1j;
+		CHECK(json_parse(f1.body, f1j) == 0 && f1j["id"].is_string(),
+		      "follow-up response returns new id");
+		resp_followup = f1j["id"].as_string();
+		auto coder_child = cluster.child_for("coder");
+		CHECK(coder_child != nullptr, "coder child active");
+		{
+			std::lock_guard<std::mutex> lk(coder_child->mu);
+			JsonValue fwd;
+			CHECK(json_parse(coder_child->last_body, fwd) == 0 &&
+			              fwd["model"].as_string() == "coder" &&
+			              fwd["previous_response_id"].as_string() == resp_sse,
+			      "follow-up must inject canonical model and preserve previous_response_id");
+		}
+
+		/* 5b. Explicit matching alias/profile ("default:fast" -> coder) succeeds */
+		auto f2 = http_request(port, "POST", "/v1/responses",
+		                       "{\"model\":\"default:fast\",\"previous_response_id\":\"" +
+		                               resp_followup + "\",\"input\":\"turn 3\"}",
+		                       auth);
+		CHECK(f2.status == 200,
+		      "POST /v1/responses with matching alias/profile and previous_response_id succeeds");
+		JsonValue f2j;
+		CHECK(json_parse(f2.body, f2j) == 0 && f2j["id"].is_string(),
+		      "f2 response returns new id");
+		resp_f2 = f2j["id"].as_string();
+
+		/* 5b2. Upstream 404 prunes resp_id from router LRU */
+		auto f_drop = http_request(
+			port, "POST", "/v1/responses",
+			"{\"model\":\"coder\",\"input\":\"ephemeral on child\",\"mock_forget_store\":true}",
+			auth);
+		CHECK(f_drop.status == 200, "mock_forget_store POST returns 200");
+		JsonValue fdj;
+		CHECK(json_parse(f_drop.body, fdj) == 0 && fdj["id"].is_string(),
+		      "mock_forget_store response has id");
+		const std::string dropped_id = fdj["id"].as_string();
+		const int reqs_before_404 = coder_child->requests_seen.load();
+		auto g_up404 = http_request(port, "GET", "/v1/responses/" + dropped_id, "", auth);
+		CHECK(g_up404.status == 404, "first GET hits child and returns upstream 404");
+		CHECK(coder_child->requests_seen.load() == reqs_before_404 + 1,
+		      "first GET forwarded to child");
+		auto g_pruned = http_request(port, "GET", "/v1/responses/" + dropped_id, "", auth);
+		CHECK(g_pruned.status == 404 &&
+		              coder_child->requests_seen.load() == reqs_before_404 + 1,
+		      "second GET after upstream 404 is pruned and does not hit child");
+
+		/* 5c. Explicit DIFFERENT model ("helper") -> 404 response_not_found */
+		auto helper_child = cluster.child_for("helper");
+		CHECK(helper_child != nullptr, "helper child exists");
+		const int helper_reqs_before = helper_child->requests_seen.load();
+		auto f_mismatch = http_request(port, "POST", "/v1/responses",
+		                               "{\"model\":\"helper\",\"previous_response_id\":\"" +
+		                                       resp_followup + "\",\"input\":\"wrong\"}",
+		                               auth);
+		CHECK(f_mismatch.status == 404,
+		      "mismatched model + previous_response_id must return 404");
+		JsonValue fmj;
+		CHECK(json_parse(f_mismatch.body, fmj) == 0 &&
+		              fmj["error"]["code"].as_string() == "response_not_found",
+		      "mismatched model 404 code must be response_not_found");
+		CHECK(helper_child->requests_seen.load() == helper_reqs_before,
+		      "mismatched model + previous_response_id must not forward to helper");
+
+		/* 5d. Unknown previous_response_id with omitted model -> 404 response_not_found */
+		auto f_unk = http_request(
+			port, "POST", "/v1/responses",
+			"{\"previous_response_id\":\"resp-unknown\",\"input\":\"turn\"}", auth);
+		CHECK(f_unk.status == 404,
+		      "unknown previous_response_id with omitted model must return 404");
+	}
+
+	/* 6. Unload / restart invalidates old resp_id -> immediate 404 with ZERO cold-load spawn */
+	{
+		auto unl = http_request(port, "POST", "/v1/models/unload",
+		                        "{\"model\":\"coder\",\"force\":false}", auth);
+		CHECK(unl.status == 200, "unload coder succeeds");
+
+		const int spawns_before = cluster.spawn_count.load();
+
+		auto g_dead = http_request(port, "GET", "/v1/responses/" + resp_followup, "", auth);
+		CHECK(g_dead.status == 404, "GET after unload must return 404");
+		JsonValue gdj;
+		CHECK(json_parse(g_dead.body, gdj) == 0 &&
+		              gdj["error"]["code"].as_string() == "response_not_found",
+		      "GET after unload 404 code must be response_not_found");
+		CHECK(cluster.spawn_count.load() == spawns_before,
+		      "GET after unload must not cold-load child");
+
+		auto items_dead = http_request(
+			port, "GET", "/v1/responses/" + resp_sse + "/input_items", "", auth);
+		CHECK(items_dead.status == 404 && cluster.spawn_count.load() == spawns_before,
+		      "GET input_items after unload must return 404 without cold-load");
+
+		auto del_dead = http_request(port, "DELETE", "/v1/responses/" + resp_sse, "", auth);
+		CHECK(del_dead.status == 404 && cluster.spawn_count.load() == spawns_before,
+		      "DELETE after unload must return 404 without cold-load");
+
+		auto prev_omitted_dead = http_request(
+			port, "POST", "/v1/responses",
+			"{\"previous_response_id\":\"" + resp_sse + "\",\"input\":\"dead\"}", auth);
+		CHECK(prev_omitted_dead.status == 404 &&
+		              cluster.spawn_count.load() == spawns_before,
+		      "previous_response_id (omitted model) after unload must 404 without cold-load");
+
+		auto prev_explicit_dead = http_request(
+			port, "POST", "/v1/responses",
+			"{\"model\":\"coder\",\"previous_response_id\":\"" + resp_f2 +
+				"\",\"input\":\"dead\"}",
+			auth);
+		CHECK(prev_explicit_dead.status == 404 &&
+		              cluster.spawn_count.load() == spawns_before,
+		      "previous_response_id (explicit model) after unload must 404 without cold-load");
+
+		/* Now reload coder (new pid); verify stale resp_id from previous pid still 404s cleanly */
+		auto reload_coder = http_request(port, "POST", "/v1/models/load",
+		                                 "{\"model\":\"coder\"}", auth);
+		CHECK(reload_coder.status == 200, "reload coder with new pid succeeds");
+		auto new_coder_child = cluster.child_for("coder");
+		CHECK(new_coder_child != nullptr, "new coder child exists");
+		const int new_reqs_before = new_coder_child->requests_seen.load();
+
+		/* resp_followup was already pruned above; also check an un-queried id from the old pid */
+		/* First test that resp_followup is gone without touching new child: */
+		CHECK(http_request(port, "GET", "/v1/responses/" + resp_followup, "", auth).status == 404,
+		      "pruned resp_id stays 404 after child reload");
+		CHECK(new_coder_child->requests_seen.load() == new_reqs_before,
+		      "new child not hit for stale pruned resp_id");
+	}
+
+	/* 7. Pid-mismatch check after child restart for un-queried stale resp_ids */
+	{
+		auto r1 = http_request(port, "POST", "/v1/responses",
+		                       "{\"model\":\"coder\",\"input\":\"before restart 1\"}", auth);
+		CHECK(r1.status == 200, "POST /v1/responses 1 before restart succeeds");
+		JsonValue r1j;
+		CHECK(json_parse(r1.body, r1j) == 0 && r1j["id"].is_string(), "extract id 1");
+		const std::string stale_id_1 = r1j["id"].as_string();
+
+		auto r2 = http_request(port, "POST", "/v1/responses",
+		                       "{\"model\":\"coder\",\"input\":\"before restart 2\"}", auth);
+		CHECK(r2.status == 200, "POST /v1/responses 2 before restart succeeds");
+		JsonValue r2j;
+		CHECK(json_parse(r2.body, r2j) == 0 && r2j["id"].is_string(), "extract id 2");
+		const std::string stale_id_2 = r2j["id"].as_string();
+
+		CHECK(http_request(port, "POST", "/v1/models/unload",
+		                   "{\"model\":\"coder\",\"force\":false}", auth)
+			      .status == 200,
+		      "unload coder");
+		CHECK(http_request(port, "POST", "/v1/models/load", "{\"model\":\"coder\"}", auth)
+			      .status == 200,
+		      "reload coder with fresh pid");
+		auto fresh_child = cluster.child_for("coder");
+		CHECK(fresh_child != nullptr, "fresh child exists");
+		const int fresh_reqs_before = fresh_child->requests_seen.load();
+
+		auto g_stale = http_request(port, "GET", "/v1/responses/" + stale_id_1, "", auth);
+		CHECK(g_stale.status == 404,
+		      "un-queried stale id from previous pid must return 404 after restart");
+		auto p_stale = http_request(port, "POST", "/v1/responses",
+		                            "{\"model\":\"coder\",\"previous_response_id\":\"" +
+		                                    stale_id_2 + "\",\"input\":\"continue\"}",
+		                            auth);
+		CHECK(p_stale.status == 404,
+		      "previous_response_id from previous pid must return 404 after restart");
+		CHECK(fresh_child->requests_seen.load() == fresh_reqs_before,
+		      "fresh child must not be hit for stale pid resp_ids");
+	}
+
+	srv.stop();
+	std::printf("[PASS] test_responses_stateful_lifecycle_routing\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -2590,6 +3047,7 @@ int main()
 	(void)test_extended_routes_ollama_and_profiles();
 	(void)test_dflash2_router_profiles_and_fit();
 	(void)test_eagle3_router_profiles_and_fit();
+	(void)test_responses_stateful_lifecycle_routing();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);
