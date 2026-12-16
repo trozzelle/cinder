@@ -34,6 +34,18 @@ int audio_compute_log_mel(const float *pcm, size_t n_samples, uint32_t sample_ra
                           uint32_t n_fft, uint32_t hop_length, uint32_t target_frames,
                           std::vector<float> &out_mel, std::string *err = nullptr);
 
+/*
+ * Compute Gemma 4 USM AudioConformer log-Mel spectrogram over mono 16 kHz FP32
+ * PCM (`n_mels=128`, `n_fft=512`, `win_length=320`, `hop_length=160`,
+ * `f_min=125 Hz`, `f_max=7500 Hz`, `ln(max(mel, 1e-3))`).
+ * Output shape: `[out_frames, n_mels]` row-major FP32.
+ */
+int audio_compute_gemma4_mel(const float *pcm, size_t n_samples, uint32_t sample_rate,
+                             uint32_t n_mels, uint32_t n_fft, uint32_t win_length,
+                             uint32_t hop_length, float f_min_hz, float f_max_hz,
+                             std::vector<float> &out_mel_tf, uint32_t &out_frames,
+                             std::string *err = nullptr);
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_AUDIO_MEL_H */

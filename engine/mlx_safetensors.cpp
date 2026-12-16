@@ -1080,6 +1080,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		} else if (cfg.arch == ArchKind::Qwen3Tts) {
 			if (!hf_map_qwen3_tts_tensor_name(raw_name, canon))
 				continue;
+		} else if (hf_is_audio_vlm_key(raw_name)) {
+			if (!cfg.has_audio_vlm() || !hf_map_audio_vlm_tensor_name(raw_name, canon))
+				continue;
 		} else if (hf_is_vision_key(raw_name)) {
 			/* Text-only loading for multimodal Llama 4 / Gemma 4 checkpoints. */
 			if (cfg.arch == ArchKind::Llama4 || cfg.arch == ArchKind::Gemma4 ||

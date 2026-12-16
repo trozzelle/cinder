@@ -190,6 +190,40 @@ const Fft400Plan &get_fft400_plan()
 	return plan;
 }
 
+inline bool is_pow2(uint32_t n)
+{
+	return n >= 2u && (n & (n - 1u)) == 0u;
+}
+
+void fft_radix2_inplace(std::vector<Cpx> &x)
+{
+	const size_t n = x.size();
+	for (size_t i = 1u, j = 0u; i < n; ++i) {
+		size_t bit = n >> 1;
+		for (; (j & bit) != 0u; bit >>= 1)
+			j ^= bit;
+		j ^= bit;
+		if (i < j)
+			std::swap(x[i], x[j]);
+	}
+	for (size_t len = 2u; len <= n; len <<= 1) {
+		const size_t half = len >> 1;
+		const double ang = -2.0 * kPi / static_cast<double>(len);
+		const Cpx wlen = {static_cast<float>(std::cos(ang)),
+		                  static_cast<float>(std::sin(ang))};
+		for (size_t i = 0u; i < n; i += len) {
+			Cpx w = {1.0f, 0.0f};
+			for (size_t j = 0u; j < half; ++j) {
+				const Cpx u = x[i + j];
+				const Cpx v = c_mul(x[i + j + half], w);
+				x[i + j] = c_add(u, v);
+				x[i + j + half] = c_sub(u, v);
+				w = c_mul(w, wlen);
+			}
+		}
+	}
+}
+
 } /* namespace */
 
 int audio_build_slaney_mel_filters(uint32_t n_fft, uint32_t n_mels, uint32_t sample_rate,
@@ -362,6 +396,119 @@ int audio_compute_log_mel(const float *pcm, size_t n_samples, uint32_t sample_ra
 		if (v < floor_val)
 			v = floor_val;
 		v = (v + 4.0f) * 0.25f;
+	}
+	return 0;
+}
+
+int audio_compute_gemma4_mel(const float *pcm, size_t n_samples, uint32_t sample_rate,
+                             uint32_t n_mels, uint32_t n_fft, uint32_t win_length,
+                             uint32_t hop_length, float f_min_hz, float f_max_hz,
+                             std::vector<float> &out_mel_tf, uint32_t &out_frames, std::string *err)
+{
+	out_mel_tf.clear();
+	out_frames = 0u;
+	if (!pcm || n_samples == 0u)
+		return fail(err, "empty PCM buffer for Gemma 4 audio mel");
+	if (n_fft < 2u || n_fft > 16384u || (n_fft % 2u) != 0u)
+		return fail(err, "n_fft must be an even integer in [2, 16384]");
+	if (n_mels == 0u || n_mels > 512u || sample_rate == 0u || sample_rate > 384000u)
+		return fail(err, "invalid n_mels or sample_rate");
+	if (win_length == 0u || win_length > n_fft || hop_length == 0u || hop_length > n_fft)
+		return fail(err, "invalid win_length or hop_length");
+	if (!std::isfinite(f_min_hz) || !std::isfinite(f_max_hz) || f_min_hz < 0.0f ||
+	    f_max_hz <= f_min_hz || f_max_hz > static_cast<float>(sample_rate) * 0.5f + 1e-3f)
+		return fail(err, "invalid [f_min_hz, f_max_hz] range");
+
+	const uint32_t n_bins = n_fft / 2u + 1u;
+	std::vector<float> filters(static_cast<size_t>(n_mels) * n_bins, 0.0f);
+	const double m_min = hz_to_mel_slaney(static_cast<double>(f_min_hz));
+	const double m_max = hz_to_mel_slaney(static_cast<double>(f_max_hz));
+	std::vector<double> f_pts(static_cast<size_t>(n_mels) + 2u, 0.0);
+	for (uint32_t i = 0u; i < n_mels + 2u; ++i) {
+		const double frac = static_cast<double>(i) / static_cast<double>(n_mels + 1u);
+		f_pts[i] = mel_to_hz_slaney(m_min + frac * (m_max - m_min));
+	}
+	std::vector<double> fft_freqs(n_bins, 0.0);
+	for (uint32_t k = 0u; k < n_bins; ++k)
+		fft_freqs[k] = static_cast<double>(k) * static_cast<double>(sample_rate) /
+		               static_cast<double>(n_fft);
+	for (uint32_t m = 0u; m < n_mels; ++m) {
+		const double fl = f_pts[m], fc = f_pts[m + 1u], fr = f_pts[m + 2u];
+		const double dl = fc - fl, dr = fr - fc, w = fr - fl;
+		if (dl <= 0.0 || dr <= 0.0 || w <= 0.0)
+			continue;
+		const double enorm = 2.0 / w;
+		float *row = &filters[static_cast<size_t>(m) * n_bins];
+		for (uint32_t k = 0u; k < n_bins; ++k) {
+			const double fk = fft_freqs[k];
+			row[k] = static_cast<float>(
+				std::max(0.0, std::min((fk - fl) / dl, (fr - fk) / dr)) * enorm);
+		}
+	}
+
+	/* Unfold frames of length win_length with stride hop_length (zero-pad tail if < win_length). */
+	const size_t n_frames_sz =
+		(n_samples <= win_length) ? 1u : ((n_samples - win_length) / hop_length + 1u);
+	if (n_frames_sz == 0u || n_frames_sz > 65536u)
+		return fail(err, "Gemma 4 audio mel frame count out of bounds");
+	out_frames = static_cast<uint32_t>(n_frames_sz);
+
+	std::vector<float> hann(win_length, 0.0f);
+	for (uint32_t n = 0u; n < win_length; ++n) {
+		hann[n] = static_cast<float>(
+			0.5 * (1.0 - std::cos(2.0 * kPi * (static_cast<double>(n) + 0.5) /
+		                              static_cast<double>(win_length))));
+	}
+
+	const bool use_radix2 = is_pow2(n_fft);
+	std::vector<Cpx> fft_buf(use_radix2 ? n_fft : 0u);
+	std::vector<float> frame_buf(n_fft, 0.0f);
+	std::vector<float> mag_buf(n_bins, 0.0f);
+	out_mel_tf.assign(static_cast<size_t>(out_frames) * n_mels, 0.0f);
+
+	for (uint32_t t = 0u; t < out_frames; ++t) {
+		const size_t base = static_cast<size_t>(t) * hop_length;
+		if (use_radix2) {
+			for (uint32_t n = 0u; n < n_fft; ++n) {
+				float s = 0.0f;
+				if (n < win_length && base + n < n_samples) {
+					const float raw = pcm[base + n];
+					s = (std::isfinite(raw) ? raw : 0.0f) * hann[n];
+				}
+				fft_buf[n] = {s, 0.0f};
+			}
+			fft_radix2_inplace(fft_buf);
+			for (uint32_t k = 0u; k < n_bins; ++k) {
+				const float p = fft_buf[k].re * fft_buf[k].re +
+				                fft_buf[k].im * fft_buf[k].im;
+				mag_buf[k] = std::sqrt(p + 1e-10f);
+			}
+		} else {
+			std::fill(frame_buf.begin(), frame_buf.end(), 0.0f);
+			for (uint32_t n = 0u; n < win_length && base + n < n_samples; ++n) {
+				const float raw = pcm[base + n];
+				frame_buf[n] = (std::isfinite(raw) ? raw : 0.0f) * hann[n];
+			}
+			for (uint32_t k = 0u; k < n_bins; ++k) {
+				float re = 0.0f, im = 0.0f;
+				for (uint32_t n = 0u; n < n_fft; ++n) {
+					const double a = -2.0 * kPi * static_cast<double>(k) *
+					                 static_cast<double>(n) /
+					                 static_cast<double>(n_fft);
+					re += frame_buf[n] * static_cast<float>(std::cos(a));
+					im += frame_buf[n] * static_cast<float>(std::sin(a));
+				}
+				mag_buf[k] = std::sqrt(re * re + im * im + 1e-10f);
+			}
+		}
+		float *out_row = out_mel_tf.data() + static_cast<size_t>(t) * n_mels;
+		for (uint32_t m = 0u; m < n_mels; ++m) {
+			const float *frow = &filters[static_cast<size_t>(m) * n_bins];
+			float acc = 0.0f;
+			for (uint32_t k = 0u; k < n_bins; ++k)
+				acc += frow[k] * mag_buf[k];
+			out_row[m] = std::log(std::max(acc, 1e-3f));
+		}
 	}
 	return 0;
 }
