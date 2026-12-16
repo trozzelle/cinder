@@ -24,6 +24,15 @@ int audio_build_slaney_mel_filters(uint32_t n_fft, uint32_t n_mels, uint32_t sam
                                    std::vector<float> &out_filters, std::string *err = nullptr);
 
 /*
+ * Build Slaney-normalized triangular Mel filterbank over explicit frequency
+ * range [f_min_hz, f_max_hz]. Output shape: [n_mels, n_fft / 2 + 1] FP32.
+ */
+int audio_build_slaney_mel_filters_range(uint32_t n_fft, uint32_t n_mels, uint32_t sample_rate,
+                                         double f_min_hz, double f_max_hz,
+                                         std::vector<float> &out_filters,
+                                         std::string *err = nullptr);
+
+/*
  * Compute Whisper log-Mel spectrogram over mono FP32 PCM samples.
  * Pads or trims the PCM window to `target_frames * hop_length` samples
  * (matching openai/whisper pad_or_trim + center=True reflect STFT + drop last frame),
@@ -45,6 +54,19 @@ int audio_compute_gemma4_mel(const float *pcm, size_t n_samples, uint32_t sample
                              uint32_t hop_length, float f_min_hz, float f_max_hz,
                              std::vector<float> &out_mel_tf, uint32_t &out_frames,
                              std::string *err = nullptr);
+
+/*
+ * Compute Qwen3-TTS ECAPA-TDNN speaker-encoder log-Mel spectrogram over mono FP32
+ * PCM (typically 24 kHz, n_mels=128, n_fft=1024, hop_length=256, win_length=1024,
+ * f_min=0, f_max=12000): reflect pad (n_fft - hop_length) / 2, periodic Hann window,
+ * magnitude spectrum sqrt(|X|^2 + 1e-9), Slaney mel projection, and ln(max(mel, 1e-5)).
+ * Output shape: [n_mels, out_frames] row-major FP32.
+ */
+int audio_compute_qwen3_spk_mel(const float *pcm, size_t n_samples, uint32_t sample_rate,
+                                uint32_t n_mels, uint32_t n_fft, uint32_t hop_length,
+                                uint32_t win_length, float f_min_hz, float f_max_hz,
+                                std::vector<float> &out_mel, uint32_t &out_frames,
+                                std::string *err = nullptr);
 
 /*
  * Compute NeMo / Parakeet log-Mel spectrogram over mono FP32 PCM samples.

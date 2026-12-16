@@ -277,7 +277,7 @@ public:
 		}
 
 		TtsHostWeights w;
-		int rc = tts_load_host_weights(store, cfg, w, err);
+		int rc = tts_load_host_weights(store, cfg, w, err, /*load_clone_encoders=*/false);
 		if (rc != 0)
 			return rc;
 
