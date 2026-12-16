@@ -1801,6 +1801,7 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		return out;
 	}
 	case ArchKind::Whisper:
+	case ArchKind::Parakeet:
 	case ArchKind::Qwen3Tts:
 		return user_prompt;
 	}
@@ -2382,6 +2383,7 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Phi3:
 	case ArchKind::GptOss:
 	case ArchKind::Whisper:
+	case ArchKind::Parakeet:
 	case ArchKind::Qwen3Tts:
 		return ToolCallFormat::None;
 	}

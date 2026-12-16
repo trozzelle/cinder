@@ -293,6 +293,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "minimax_m2";
 	case ArchKind::Cohere:
 		return "cohere";
+	case ArchKind::Parakeet:
+		return "parakeet";
 	}
 
 	return "unknown";
