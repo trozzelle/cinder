@@ -119,6 +119,62 @@ struct TtsSpeechDecoderWeights {
 	TtsConv1dF32 dec_out_conv; /* causal [1, out_dim, 7] */
 };
 
+/* ECAPA-TDNN SE-Res2Net block (speaker_encoder.blocks.{1,2,3}) */
+struct TtsSeRes2NetBlockWeights {
+	TtsConv1dF32 tdnn1;             /* k=1, C -> C */
+	std::vector<TtsConv1dF32> res2; /* scale - 1 reflect-pad dilated k=3 convs */
+	TtsConv1dF32 tdnn2;             /* k=1, C -> C */
+	TtsConv1dF32 se_conv1;          /* k=1, C -> se_channels */
+	TtsConv1dF32 se_conv2;          /* k=1, se_channels -> C */
+};
+
+/* ECAPA-TDNN Speaker Encoder (Base checkpoints; speaker_encoder.*) */
+struct TtsSpeakerEncoderWeights {
+	TtsConv1dF32 block0;                            /* reflect-pad k=5, mel_dim -> C0 */
+	std::array<TtsSeRes2NetBlockWeights, 3> blocks; /* dilations 2, 3, 4 */
+	TtsConv1dF32 mfa;                               /* k=1, C1+C2+C3 -> C4 */
+	TtsConv1dF32 asp_tdnn;                          /* k=1, 3*C4 -> attn_channels */
+	TtsConv1dF32 asp_conv;                          /* k=1, attn_channels -> C4 */
+	TtsConv1dF32 fc;                                /* k=1, 2*C4 -> enc_dim */
+};
+
+/* Mimi SEANet encoder residual block */
+struct TtsMimiResUnitWeights {
+	TtsConv1dF32 conv1; /* causal k=3, C -> C/compress */
+	TtsConv1dF32 conv2; /* causal k=1, C/compress -> C */
+};
+
+/* Mimi causal encoder transformer layer (LayerNorm + RoPE + SWA + 2-matrix GELU MLP) */
+struct TtsMimiTransformerLayerWeights {
+	std::vector<float> input_ln_w;
+	std::vector<float> input_ln_b;
+	std::vector<float> post_attn_ln_w;
+	std::vector<float> post_attn_ln_b;
+	std::vector<float> attn_scale;
+	std::vector<float> mlp_scale;
+	TtsLinearF32 q_proj;
+	TtsLinearF32 k_proj;
+	TtsLinearF32 v_proj;
+	TtsLinearF32 o_proj;
+	TtsLinearF32 fc1;
+	TtsLinearF32 fc2;
+};
+
+/* Mimi 12 Hz Speech Tokenizer Encoder (speech_tokenizer/model.safetensors encoder.*) */
+struct TtsSpeechEncoderWeights {
+	TtsConv1dF32 in_conv; /* causal k=7, 1 -> num_filters */
+	std::vector<TtsMimiResUnitWeights> res_units;
+	std::vector<TtsConv1dF32> down_convs; /* causal strided k=2*r, s=r */
+	TtsConv1dF32 out_conv;                /* causal k=3, C_last -> enc_hidden_size */
+	std::vector<TtsMimiTransformerLayerWeights> tf_layers;
+	bool has_downsample = false;
+	TtsConv1dF32 downsample;         /* optional causal strided k=2*s, s=ds_stride */
+	TtsLinearF32 sem_in_proj;        /* [codebook_dim, enc_hidden_size] */
+	std::vector<float> sem_codebook; /* [codebook_size, codebook_dim] */
+	TtsLinearF32 ac_in_proj;         /* [codebook_dim, enc_hidden_size] */
+	std::vector<std::vector<float>> ac_codebooks; /* [num_code_groups - 1][cb_size * cb_dim] */
+};
+
 struct TtsHostWeights {
 	/* Text embedding & 2-layer SiLU projection (used on host for prompt & step inputs) */
 	std::vector<float> text_embedding; /* [text_vocab_size, text_hidden_size] */
@@ -143,16 +199,45 @@ struct TtsHostWeights {
 
 	/* 12 Hz Speech Tokenizer Decoder */
 	TtsSpeechDecoderWeights decoder;
+
+	/* Optional Base voice-cloning encoders */
+	bool has_speaker_encoder = false;
+	TtsSpeakerEncoderWeights speaker_encoder;
+	bool has_speech_encoder = false;
+	TtsSpeechEncoderWeights speech_encoder;
 };
+
+/*
+ * Materialize and dequantize `speaker_encoder.*` from `store` (supporting both
+ * PyTorch [O,I,K] and MLX [O,K,I] Conv1d layouts) and `encoder.*` from
+ * `<cfg.speech_tokenizer_dir>/model.safetensors`.
+ */
+int tts_load_speaker_encoder_weights(const ModelStore &store, const Qwen3TtsConfig &cfg,
+                                     TtsSpeakerEncoderWeights &out, std::string *err = nullptr);
+
+int tts_load_speech_encoder_weights(const Qwen3TtsConfig &cfg, TtsSpeechEncoderWeights &out,
+                                    std::string *err = nullptr);
+
+/* Pure FP32 CPU reference implementations shared by CpuTtsBackend and tests. */
+int tts_cpu_extract_speaker_embedding(const Qwen3TtsConfig &cfg, const TtsSpeakerEncoderWeights &w,
+                                      const float *pcm_24k, size_t n_samples,
+                                      std::vector<float> &out_embedding,
+                                      std::string *err = nullptr);
+
+int tts_cpu_encode_audio_codes(const Qwen3TtsConfig &cfg, const TtsSpeechEncoderWeights &w,
+                               const float *pcm_24k, size_t n_samples,
+                               std::vector<int32_t> &out_codes, uint32_t &out_n_frames,
+                               std::string *err = nullptr);
 
 /*
  * Materialize and dequantize all Qwen3-TTS `talker.*` tensors from `store` via
  * ModelStore::materialize_bundle() + dequant_weight_row(), and load the 12 Hz
  * speech tokenizer decoder from `<cfg.speech_tokenizer_dir>/model.safetensors`
- * via SafetensorsHfArchive.
+ * via SafetensorsHfArchive. Backends that do not run voice-cloning encoders pass
+ * `load_clone_encoders = false` to skip loading the speaker/speech-tokenizer encoders.
  */
 int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, TtsHostWeights &out,
-                          std::string *err = nullptr);
+                          std::string *err = nullptr, bool load_clone_encoders = true);
 
 /*
  * Load only the lightweight host-side embedding & projection tables needed by
@@ -211,6 +296,46 @@ public:
 	virtual int decode_audio_codes(const int32_t *codes, uint32_t n_frames,
 	                               std::vector<float> &out_pcm_24k,
 	                               std::string *err = nullptr) = 0;
+
+	/* True if this backend loaded Base speaker_encoder + speech_tokenizer encoder weights. */
+	virtual bool supports_voice_cloning() const
+	{
+		return false;
+	}
+
+	/*
+	 * Extract an `[hidden_size]` FP32 speaker embedding from mono 24 kHz reference PCM
+	 * using the ECAPA-TDNN `speaker_encoder`.
+	 */
+	virtual int extract_speaker_embedding(const float *pcm_24k, size_t n_samples,
+	                                      std::vector<float> &out_embedding,
+	                                      std::string *err = nullptr)
+	{
+		(void)pcm_24k;
+		(void)n_samples;
+		out_embedding.clear();
+		if (err)
+			*err = "voice cloning speaker_encoder not supported on this backend";
+		return -ENOTSUP;
+	}
+
+	/*
+	 * Encode mono 24 kHz reference PCM into `[out_n_frames * num_code_groups]` discrete
+	 * 12.5 Hz RVQ codec IDs using the Mimi `speech_tokenizer` encoder.
+	 */
+	virtual int encode_audio_codes(const float *pcm_24k, size_t n_samples,
+	                               std::vector<int32_t> &out_codes, uint32_t &out_n_frames,
+	                               std::string *err = nullptr)
+	{
+		(void)pcm_24k;
+		(void)n_samples;
+		out_codes.clear();
+		out_n_frames = 0u;
+		if (err)
+			*err = "voice cloning speech_tokenizer encoder not supported on this "
+			       "backend";
+		return -ENOTSUP;
+	}
 };
 
 std::unique_ptr<TtsBackend> create_cpu_tts_backend();

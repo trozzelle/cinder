@@ -96,6 +96,13 @@ struct ResponsesParseResult {
 		reasoning_effort; /* reasoning.effort as sent ("" when absent): the handler maps it to a thinking budget */
 	OpenAiSamplerFields samplers;
 	ResponsesTextFormat       text_format;
+	bool                      store = true;
+	std::string               previous_response_id;
+	std::string               prompt_cache_key;
+	std::string               grammar;
+	std::string               instructions;        /* raw `instructions` string (empty if absent) */
+	std::vector<ChatMessage>  turn_messages;       /* `input` messages only (without `instructions`) */
+	std::vector<JsonValue>    input_items;         /* normalized OpenAI input items for /input_items */
 	JsonValue                 echo; /* the request settings every Response object repeats (tools, tool_choice, ...) */
 	/* Decoded input_image / input_file media in prompt order; ChatContentPart::image_index indexes these. */
 	std::vector<DecodedImage>      images;
@@ -150,6 +157,9 @@ struct ResponsesItem {
 	std::string name;      /* FunctionCall */
 	std::string arguments; /* FunctionCall: JSON object text */
 };
+
+/* Convert generated output items into a single assistant ChatMessage for multi-turn state chaining. */
+ChatMessage responses_items_to_assistant_message(const std::vector<ResponsesItem> &items);
 
 /*
  * Accumulates the output items of a response from the model output, in the order the model produced it:

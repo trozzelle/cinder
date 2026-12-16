@@ -745,6 +745,7 @@ struct MetalLayerState {
 	size_t        v_pool_bytes = 0u;
 	uint32_t ring_blocks =
 		0u; /* > 0: bounded per-slot SWA ring (k_pool / v_pool hold only ring blocks) */
+	uint32_t kv_cap_blocks = 0u; /* > 0: capacity (blocks) of paged k_pool / v_pool */
 	uint32_t sliding_window =
 		0u; /* > 0: attention restricted to the last sliding_window positions */
 	bool rope_local = false; /* Layer uses the unscaled local rope_theta_local table */
@@ -1403,6 +1404,11 @@ public:
 		return 0;
 	}
 
+	int grow_kv_pool(uint32_t new_num_blocks) override
+	{
+		return state_coord_.grow_kv_pool(new_num_blocks, *this);
+	}
+
 	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
 	{
 		return state_coord_.can_reserve_batch_kv_blocks(items, n_items);
@@ -1456,6 +1462,7 @@ public:
 
 	void reset_state() override
 	{
+		clear_pending_multimodal();
 		state_coord_.reset_state(*this);
 	}
 
@@ -1982,6 +1989,20 @@ public:
 		return 0;
 	}
 
+	int set_bidir_attention_spans(const uint32_t *max_k_pos, uint32_t n_tokens) override
+	{
+		cinder::release_buf(pending_bidir_buf_);
+		pending_bidir_tokens_ = 0u;
+		if (!max_k_pos || n_tokens == 0u)
+			return 0;
+		pending_bidir_buf_ = upload_transient_buf(max_k_pos, static_cast<size_t>(n_tokens) *
+		                                                             sizeof(uint32_t));
+		if (pending_bidir_buf_ == nil)
+			return -ENOMEM;
+		pending_bidir_tokens_ = n_tokens;
+		return 0;
+	}
+
 	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
 	{
 		if (slot_id < slot_mrope_delta_.size())
@@ -2010,6 +2031,8 @@ public:
 		pending_deepstack_.clear();
 		cinder::release_buf(pending_mrope_buf_);
 		pending_mrope_tokens_ = 0u;
+		cinder::release_buf(pending_bidir_buf_);
+		pending_bidir_tokens_ = 0u;
 	}
 
 	void encode_rows_kernel(id<MTLComputeCommandEncoder> enc,
@@ -2202,6 +2225,8 @@ public:
 			~PendingGuard() { self->clear_pending_multimodal(); }
 		} pending_guard{this};
 		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens)
+			return -EINVAL;
+		if (pending_bidir_tokens_ != 0u && pending_bidir_tokens_ != n_tokens)
 			return -EINVAL;
 		if (experts_only_ || slot_id >= max_slots_)
 			return -EINVAL;
@@ -3892,7 +3917,8 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
-		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens) {
+		if ((pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens) ||
+		    (pending_bidir_tokens_ != 0u && pending_bidir_tokens_ != n_tokens)) {
 			clear_pending_multimodal();
 			return -EINVAL;
 		}
@@ -6031,6 +6057,7 @@ private:
 		st.s_bytes = 0u;
 		st.ple_conv_bytes = 0u;
 		st.ring_blocks = 0u;
+		st.kv_cap_blocks = 0u;
 		st.sliding_window = 0u;
 		st.rope_local = false;
 	}
@@ -9141,7 +9168,12 @@ private:
 		ap.ring_blocks = st.ring_blocks;
 		ap.has_attn_sinks = (lw.attn_sinks != nil) ? 1u : 0u;
 		ap.swa_is_chunked = cfg_.swa_is_chunked ? 1u : 0u;
+		const bool use_bidir = !batched && st.sliding_window > 0u &&
+		                       pending_bidir_tokens_ == n_items &&
+		                       pending_bidir_buf_ != nil;
+		ap.has_bidir_mask = use_bidir ? 1u : 0u;
 		id<MTLBuffer> sinks_buf = (lw.attn_sinks != nil) ? lw.attn_sinks : dummy_buf_;
+		id<MTLBuffer> bidir_buf = use_bidir ? pending_bidir_buf_ : dummy_buf_;
 
 		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
 
@@ -9201,6 +9233,7 @@ private:
 					[enc setBuffer:sk_o offset:0 atIndex:4];
 					[enc setBuffer:sk_ml offset:0 atIndex:5];
 					[enc setBytes:&ap length:sizeof(ap) atIndex:6];
+					[enc setBuffer:bidir_buf offset:0 atIndex:7];
 					[enc dispatchThreadgroups:MTLSizeMake(nh,
 					                                      (n_items + 31u) / 32u,
 					                                      flash_splits)
@@ -9248,6 +9281,7 @@ private:
 				[enc setBuffer:bt_buf() offset:0 atIndex:5];
 				[enc setBytes:&ap length:sizeof(ap) atIndex:6];
 				[enc setBuffer:sinks_buf offset:0 atIndex:7];
+				[enc setBuffer:bidir_buf offset:0 atIndex:8];
 				[enc dispatchThreadgroups:MTLSizeMake(nh,
 				                                      (n_items + tile_br - 1u) /
 				                                              tile_br,
@@ -9269,6 +9303,7 @@ private:
 			[enc setBuffer:bt_buf() offset:0 atIndex:5];
 			[enc setBytes:&ap length:sizeof(ap) atIndex:6];
 			[enc setBuffer:sinks_buf offset:0 atIndex:7];
+			[enc setBuffer:bidir_buf offset:0 atIndex:8];
 			[enc dispatchThreadgroups:MTLSizeMake(nh, (n_items + 31u) / 32u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 			return;
@@ -9292,6 +9327,7 @@ private:
 			}
 			[enc setBytes:&ap length:sizeof(ap) atIndex:8];
 			[enc setBuffer:sinks_buf offset:0 atIndex:9];
+			[enc setBuffer:bidir_buf offset:0 atIndex:10];
 			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
 			[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
@@ -9314,6 +9350,7 @@ private:
 		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:6];
 		[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:7];
 		[enc setBytes:&ap length:sizeof(ap) atIndex:8];
+		[enc setBuffer:bidir_buf offset:0 atIndex:9];
 		[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
 		[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, n_splits)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
@@ -12113,6 +12150,11 @@ private:
 						return rc;
 					}
 					states_[idx].ring_blocks = ring_blocks;
+					states_[idx].kv_cap_blocks =
+						(owns_kv && !ring && plan.has_paged_kv &&
+					         layer_kind_has_kv(layers_[idx].kind))
+							? plan.num_blocks
+							: 0u;
 					states_[idx].sliding_window =
 						ring ? cfg_.layer_sliding_window(gl) : 0u;
 					states_[idx].rope_local = rope_uses_local_table(cfg_, gl);
@@ -12139,6 +12181,80 @@ private:
 			}
 		}
 
+		return 0;
+	}
+
+	int grow_kv_pool(uint32_t new_num_blocks, size_t new_k_pool_bytes,
+	                 size_t new_v_pool_bytes) override
+	{
+		if (experts_only_)
+			return 0;
+		const uint64_t max_buf = max_buffer_length();
+		if (max_buf > 0u && (new_k_pool_bytes > max_buf || new_v_pool_bytes > max_buf))
+			return -ENOMEM;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+
+		@autoreleasepool {
+			for (auto &st : states_) {
+				if (st.ring_blocks > 0u || st.k_pool == nil ||
+				    st.kv_cap_blocks >= new_num_blocks)
+					continue;
+				if (new_k_pool_bytes < st.k_pool_bytes ||
+				    (new_v_pool_bytes == 0u
+				             ? (st.v_pool != nil)
+				             : (new_v_pool_bytes < st.v_pool_bytes))) {
+					residency_.commit_if_dirty();
+					return -EINVAL;
+				}
+
+				id<MTLBuffer> new_k = alloc_shared_buf(new_k_pool_bytes);
+				id<MTLBuffer> new_v = (new_v_pool_bytes > 0u)
+				                              ? alloc_shared_buf(new_v_pool_bytes)
+				                              : nil;
+				if (new_k == nil || (new_v_pool_bytes > 0u && new_v == nil)) {
+					free_buf(new_k);
+					free_buf(new_v);
+					residency_.commit_if_dirty();
+					return -ENOMEM;
+				}
+
+				if (st.k_pool_bytes > 0u) {
+					std::memcpy([new_k contents], [st.k_pool contents],
+					            st.k_pool_bytes);
+				}
+				if (new_k_pool_bytes > st.k_pool_bytes) {
+					std::memset(static_cast<uint8_t *>([new_k contents]) +
+					                    st.k_pool_bytes,
+					            0, new_k_pool_bytes - st.k_pool_bytes);
+				}
+				if (new_v != nil) {
+					if (st.v_pool_bytes > 0u && st.v_pool != nil) {
+						std::memcpy([new_v contents], [st.v_pool contents],
+						            st.v_pool_bytes);
+					}
+					if (new_v_pool_bytes > st.v_pool_bytes) {
+						std::memset(
+							static_cast<uint8_t *>([new_v contents]) +
+								st.v_pool_bytes,
+							0, new_v_pool_bytes - st.v_pool_bytes);
+					}
+				}
+
+				free_buf(st.k_pool);
+				st.k_pool = new_k;
+				st.k_pool_bytes = new_k_pool_bytes;
+				if (new_v != nil) {
+					free_buf(st.v_pool);
+					st.v_pool = new_v;
+					st.v_pool_bytes = new_v_pool_bytes;
+				}
+				st.kv_cap_blocks = new_num_blocks;
+			}
+			residency_.commit_if_dirty();
+		}
 		return 0;
 	}
 
@@ -13061,6 +13177,8 @@ private:
 	std::vector<int32_t>                            slot_mrope_delta_;
 	id<MTLBuffer>                                   pending_mrope_buf_    = nil;
 	uint32_t                                        pending_mrope_tokens_ = 0u;
+	id<MTLBuffer> pending_bidir_buf_ = nil;
+	uint32_t pending_bidir_tokens_ = 0u;
 	std::unordered_map<uint32_t, PendingDeepStack>  pending_deepstack_;
 	id<MTLBuffer> splitk_o_buf_     = nil;
 	id<MTLBuffer> splitk_ml_buf_    = nil;

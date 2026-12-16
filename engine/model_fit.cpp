@@ -455,8 +455,8 @@ bool try_prefill_accel(const ModelFootprint &fp, const FitRequest &req, uint64_t
                        uint64_t metal_budget, uint64_t hip_budget, FitPlan &out)
 {
 	if (fp.n_layers < 2u || fp.arch == ArchKind::Inkling2Loop || fp.arch == ArchKind::Whisper ||
-	    fp.arch == ArchKind::Qwen3Tts || fp.bidirectional || avail_first == 0u ||
-	    avail_second == 0u)
+	    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts || fp.bidirectional ||
+	    avail_first == 0u || avail_second == 0u)
 		return false;
 	const uint32_t fixed_split =
 		(req.mode_explicit && req.split_layer > 0u) ? req.split_layer : 0u;
@@ -672,6 +672,16 @@ uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 		const uint64_t scratch = 3ull * static_cast<uint64_t>(wc.max_source_positions) *
 		                         peak_w * sizeof(float);
 		return 128ull * kMiB + cross_kv + self_kv + scratch;
+	}
+	if (cfg.is_parakeet()) {
+		const ParakeetConfig &pc = cfg.parakeet;
+		const uint64_t chunk_frames =
+			std::min<uint64_t>(std::max<uint32_t>(pc.pos_emb_max_len, 375u), 512ull);
+		const uint64_t lstm_state = 2ull * static_cast<uint64_t>(pc.pred_rnn_layers) *
+		                            static_cast<uint64_t>(pc.pred_hidden) * sizeof(float);
+		const uint64_t scratch =
+			4ull * chunk_frames * static_cast<uint64_t>(pc.d_ff()) * sizeof(float);
+		return 128ull * kMiB + lstm_state + scratch;
 	}
 	if (cfg.is_bidirectional()) {
 		const uint64_t seq =
@@ -935,6 +945,8 @@ const char *fit_arch_name(ArchKind a)
 		return "kokoro";
 	case ArchKind::OrpheusTts:
 		return "orpheus_tts";
+	case ArchKind::Parakeet:
+		return "parakeet";
 	}
 
 	return "unknown";
@@ -1049,7 +1061,8 @@ int inspect_model_footprint_store(const ModelStore &store,
 		/* Gemma 4 token PLE table stays host-mmap and is never uploaded to GPU VRAM. */
 		if (name == "per_layer_token_embd.weight")
 			return;
-		const uint64_t tb = (cfg.is_whisper() || cfg.arch == ArchKind::Qwen3Tts)
+		const uint64_t tb = (cfg.is_whisper() || cfg.is_parakeet() ||
+		                     cfg.arch == ArchKind::Qwen3Tts)
 		                            ? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
 		                            : tv.total_nbytes();
 		total_bytes += tb;
@@ -1115,8 +1128,14 @@ int inspect_model_footprint_store(const ModelStore &store,
 	out.routed_expert_bytes = routed_bytes;
 	out.shared_trunk_bytes  = sat_sub(total_bytes, routed_bytes);
 	out.has_vision          = store.has_vision_weights();
-	if (out.has_vision)
-		out.vision_bytes = vision_bytes + 128ull * 1024ull * 1024ull;
+	if (out.has_vision) {
+		uint64_t scratch_bytes = 128ull * 1024ull * 1024ull;
+		VisionConfig vcfg{};
+		if (store.parse_vision_config(vcfg, nullptr) == 0 &&
+		    (vcfg.arch == VisionArch::Gemma4 || vcfg.arch == VisionArch::Llama4))
+			scratch_bytes = 256ull * 1024ull * 1024ull;
+		out.vision_bytes = vision_bytes + scratch_bytes;
+	}
 	if (cfg.has_audio_vlm() && audio_vlm_bytes > 0u) {
 		out.vision_bytes += audio_vlm_bytes + 64ull * 1024ull * 1024ull;
 		out.has_vision = true;
@@ -1132,6 +1151,10 @@ int inspect_model_footprint_store(const ModelStore &store,
 		out.n_layers = wc.encoder_layers + wc.decoder_layers;
 		out.max_model_context =
 			wc.max_target_positions > 0u ? wc.max_target_positions : 448u;
+	} else if (cfg.is_parakeet()) {
+		const ParakeetConfig &pc = cfg.parakeet;
+		out.n_layers = pc.n_layers;
+		out.max_model_context = pc.pos_emb_max_len > 0u ? pc.pos_emb_max_len : 5000u;
 	} else if (cfg.arch == ArchKind::Qwen3Tts) {
 		const Qwen3TtsConfig &tc = cfg.tts;
 		out.n_layers = tc.num_hidden_layers;
@@ -1141,9 +1164,9 @@ int inspect_model_footprint_store(const ModelStore &store,
 		out.n_layers = cfg.n_layers;
 		out.max_model_context = cfg.kokoro.plbert.max_position_embeddings;
 	}
-	for (uint32_t l = 0u;
-	     !cfg.is_bidirectional() && !cfg.is_whisper() && cfg.arch != ArchKind::Qwen3Tts &&
-	     cfg.arch != ArchKind::Kokoro && l < cfg.n_layers;
+	for (uint32_t l = 0u; !cfg.is_bidirectional() && !cfg.is_whisper() && !cfg.is_parakeet() &&
+	                      cfg.arch != ArchKind::Qwen3Tts && cfg.arch != ArchKind::Kokoro &&
+	                      l < cfg.n_layers;
 	     ++l) {
 		const LayerKind kind = cfg.layer_kind(l);
 		if (cfg.is_inkling2()) {
@@ -1259,7 +1282,12 @@ int inspect_mmproj_vision_bytes(const std::string &mmproj_path, uint64_t &out_by
 		if (is_vision_canonical_name(name) || name.compare(0u, 2u, "v.") == 0 || name.compare(0u, 3u, "mm.") == 0)
 			vision_bytes += tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
 	});
-	out_bytes = vision_bytes + 128ull * 1024ull * 1024ull;
+	uint64_t scratch_bytes = 128ull * 1024ull * 1024ull;
+	VisionConfig vcfg{};
+	if (store->parse_vision_config(vcfg, nullptr) == 0 &&
+	    (vcfg.arch == VisionArch::Gemma4 || vcfg.arch == VisionArch::Llama4))
+		scratch_bytes = 256ull * 1024ull * 1024ull;
+	out_bytes = vision_bytes + scratch_bytes;
 	return 0;
 }
 
@@ -1331,12 +1359,14 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
 		if (fp.bidirectional || fp.arch == ArchKind::Whisper ||
-		    fp.arch == ArchKind::Qwen3Tts) {
-			const char *kind = (fp.arch == ArchKind::Whisper)
-			                           ? "Whisper speech-to-text models"
-			                   : (fp.arch == ArchKind::Qwen3Tts)
-			                           ? "Qwen3-TTS text-to-speech models"
-			                           : "bidirectional encoder models";
+		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts) {
+			const char *kind = "bidirectional encoder models";
+			if (fp.arch == ArchKind::Whisper)
+				kind = "Whisper speech-to-text models";
+			else if (fp.arch == ArchKind::Parakeet)
+				kind = "Parakeet speech-to-text models";
+			else if (fp.arch == ArchKind::Qwen3Tts)
+				kind = "Qwen3-TTS text-to-speech models";
 			return fail(std::string("explicit ") +
 			            fit_exec_mode_name(req.explicit_mode) + ": " + kind +
 			            " support only single-cpu, single-metal, and single-hip");
@@ -1499,7 +1529,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 
 	auto try_dual = [&]() -> bool {
 		if (!hw.hip_available || fp.bidirectional || fp.arch == ArchKind::Whisper ||
-		    fp.arch == ArchKind::Qwen3Tts)
+		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts)
 			return false;
 		if (fp.is_moe && fp.routed_expert_bytes > 0u &&
 		    try_expert_split(fp, req, avail_metal, avail_hip, FitGpuChoice::Metal, FitGpuChoice::Hip,

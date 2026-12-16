@@ -127,6 +127,10 @@ struct AttnPagedParams {
 	float attn_logit_softcap;  /* > 0: score = cap * tanh(score / cap) after scaling */
 	cinder_u32 has_attn_sinks; /* > 0: fold per-head sink logit sinks[h] once into softmax */
 	cinder_u32 swa_is_chunked; /* > 0: chunked local attn min_pos = (q_pos / W) * W */
+	cinder_u32 has_bidir_mask; /* > 0: SWA blockwise bidirectional attention upper bounds */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 struct AttnSplitKReduceParams {
@@ -1548,6 +1552,10 @@ struct VisionGemmParams {
 	cinder_u32 N;
 	cinder_u32 K;
 	cinder_u32 has_bias;
+	cinder_u32 dst_stride;  /* 0 = N */
+	cinder_u32 dst_col_off; /* column offset inside dst row */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
 };
 
 struct VisionNormParams {
@@ -1561,11 +1569,27 @@ struct VisionNormParams {
 	cinder_u32 pad1;
 };
 
+struct VisionQkvRmsNormParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hidden; /* D = n_heads * head_dim */
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float eps;
+	cinder_u32 has_q_norm;
+	cinder_u32 has_k_norm;
+	cinder_u32 v_weightless;
+};
+
 struct VisionRopeParams {
 	cinder_u32 n_tokens;
 	cinder_u32 hidden; /* D = n_heads * head_dim; qkv row stride is 3 * D */
 	cinder_u32 n_heads;
 	cinder_u32 head_dim;
+	cinder_u32
+		rope_mode; /* 0 = Qwen/Pixtral half-split, 1 = Gemma 4 axial NeoX, 2 = Llama 4 interleaved */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 struct VisionAttnParams {
@@ -1586,13 +1610,42 @@ struct VisionEltParams {
 	cinder_u32 pad2;
 };
 
+struct VisionClampParams {
+	cinder_u32 rows;
+	cinder_u32 cols;
+	cinder_u32 src_stride; /* 0 = cols */
+	cinder_u32 src_col_off;
+	cinder_u32 dst_stride; /* 0 = cols */
+	cinder_u32 dst_col_off;
+	float lo;
+	float hi;
+	cinder_u32 flags; /* bit 0: apply lo, bit 1: apply hi */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct VisionStdParams {
+	cinder_u32 rows;
+	cinder_u32 dim;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct VisionClsParams {
+	cinder_u32 grid_t;
+	cinder_u32 patch_seg; /* grid_h * grid_w */
+	cinder_u32 dim;
+	cinder_u32 pad0;
+};
+
 struct VisionPoolParams {
 	cinder_u32 grid_t;
 	cinder_u32 grid_h;
 	cinder_u32 grid_w;
 	cinder_u32 k;
 	cinder_u32 dim;
-	cinder_u32 pad0;
+	float scale; /* 1.0f for SigLIP, sqrtf((float)dim) for Gemma 4 */
 	cinder_u32 pad1;
 	cinder_u32 pad2;
 };
@@ -1935,9 +1988,14 @@ static_assert(sizeof(RopeMropeParams) % 16u == 0u, "RopeMropeParams must be 16-b
 static_assert(sizeof(InjectRowsParams) % 16u == 0u, "InjectRowsParams must be 16-byte multiple");
 static_assert(sizeof(VisionGemmParams) % 16u == 0u, "VisionGemmParams must be 16-byte multiple");
 static_assert(sizeof(VisionNormParams) % 16u == 0u, "VisionNormParams must be 16-byte multiple");
+static_assert(sizeof(VisionQkvRmsNormParams) % 16u == 0u,
+              "VisionQkvRmsNormParams must be 16-byte multiple");
 static_assert(sizeof(VisionRopeParams) % 16u == 0u, "VisionRopeParams must be 16-byte multiple");
 static_assert(sizeof(VisionAttnParams) % 16u == 0u, "VisionAttnParams must be 16-byte multiple");
 static_assert(sizeof(VisionEltParams) % 16u == 0u, "VisionEltParams must be 16-byte multiple");
+static_assert(sizeof(VisionClampParams) % 16u == 0u, "VisionClampParams must be 16-byte multiple");
+static_assert(sizeof(VisionStdParams) % 16u == 0u, "VisionStdParams must be 16-byte multiple");
+static_assert(sizeof(VisionClsParams) % 16u == 0u, "VisionClsParams must be 16-byte multiple");
 static_assert(sizeof(VisionPoolParams) % 16u == 0u, "VisionPoolParams must be 16-byte multiple");
 static_assert(sizeof(VisionUnfoldParams) % 16u == 0u, "VisionUnfoldParams must be 16-byte multiple");
 static_assert(sizeof(KvWritePagedParams) % 16u == 0u,

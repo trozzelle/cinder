@@ -7,8 +7,11 @@
 #include "server.h"
 #include "audio_decode.h"
 #include "audio_encode.h"
+#include "grammar_gbnf.h"
 #include "http_multipart.h"
 #include "json.h"
+#include "prefix_cache.h"
+#include "prefix_disk_store.h"
 #include "model_alias.h"
 #include "model_fit.h"
 #include "model_store.h"
@@ -21,7 +24,10 @@
 #include "thinking_budget.h"
 #include "tool_call.h"
 #include "vision_preprocess.h"
+#include "parakeet_backend.h"
+#include "parakeet_model.h"
 #include "qwen3_tts_model.h"
+#include "stt_engine.h"
 #include "tts_backend.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
@@ -553,18 +559,249 @@ struct SseStream {
 	}
 };
 
-JsonValue build_usage_json(const RunStats &st)
+JsonValue build_usage_json(const RunStats &st, bool include_prediction_details = false,
+                           uint64_t override_completion_tokens = UINT64_MAX)
 {
+	const uint64_t comp_toks = (override_completion_tokens != UINT64_MAX)
+	                                   ? override_completion_tokens
+	                                   : static_cast<uint64_t>(st.generated_tokens);
 	JsonValue usage = JsonValue::make_object();
 	usage["prompt_tokens"]     = static_cast<int64_t>(st.prompt_tokens);
-	usage["completion_tokens"] = static_cast<int64_t>(st.generated_tokens);
-	usage["total_tokens"]      = static_cast<int64_t>(st.prompt_tokens + st.generated_tokens);
+	usage["completion_tokens"] = static_cast<int64_t>(comp_toks);
+	usage["total_tokens"]      = static_cast<int64_t>(st.prompt_tokens + comp_toks);
 	if (st.cached_prompt_tokens > 0u) {
 		JsonValue ptd = JsonValue::make_object();
 		ptd["cached_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
 		usage["prompt_tokens_details"] = std::move(ptd);
 	}
+	if (include_prediction_details) {
+		JsonValue ctd = JsonValue::make_object();
+		ctd["accepted_prediction_tokens"] = static_cast<int64_t>(st.accepted_prediction_tokens);
+		ctd["rejected_prediction_tokens"] = static_cast<int64_t>(st.rejected_prediction_tokens);
+		usage["completion_tokens_details"] = std::move(ctd);
+	}
 	return usage;
+}
+
+bool find_query_param(std::string_view query, std::string_view key, std::string &out_val)
+{
+	out_val.clear();
+	size_t pos = 0u;
+	while (pos <= query.size()) {
+		const size_t amp = query.find('&', pos);
+		const std::string_view part = (amp == std::string_view::npos)
+		                                      ? query.substr(pos)
+		                                      : query.substr(pos, amp - pos);
+		const size_t eq = part.find('=');
+		const std::string_view k = (eq == std::string_view::npos) ? part : part.substr(0u, eq);
+		if (k == key) {
+			out_val = (eq == std::string_view::npos) ? std::string() : std::string(part.substr(eq + 1u));
+			return true;
+		}
+		if (amp == std::string_view::npos)
+			break;
+		pos = amp + 1u;
+	}
+	return false;
+}
+
+struct Ws6aRequestExtras {
+	uint32_t    n = 1u;
+	std::string prompt_cache_key;
+	int32_t     id_slot = -1;
+	std::string grammar;
+	bool        has_prediction = false;
+	std::string prediction_text;
+};
+
+int parse_ws6a_request_extras(const JsonValue &j, uint32_t max_slots, bool allow_prediction,
+                              Ws6aRequestExtras &out, std::string &err)
+{
+	out = Ws6aRequestExtras{};
+	if (const JsonValue *nv = j.find("n"); nv && !nv->is_null()) {
+		if (!nv->is_int()) {
+			err = "'n' must be an integer between 1 and 16";
+			return -EINVAL;
+		}
+		const int64_t nval = nv->as_int(0);
+		if (nval < 1 || nval > 16) {
+			err = "'n' must be between 1 and 16";
+			return -EINVAL;
+		}
+		out.n = static_cast<uint32_t>(nval);
+	}
+	if (const JsonValue *pck = j.find("prompt_cache_key"); pck && !pck->is_null()) {
+		if (!pck->is_string()) {
+			err = "'prompt_cache_key' must be a string";
+			return -EINVAL;
+		}
+		if (pck->as_string().size() > 256u) {
+			err = "'prompt_cache_key' exceeds 256 byte limit";
+			return -EINVAL;
+		}
+		out.prompt_cache_key = pck->as_string();
+	}
+	if (const JsonValue *sv = j.find("id_slot"); sv && !sv->is_null()) {
+		if (!sv->is_int()) {
+			err = "'id_slot' must be an integer (-1 or 0.." +
+			      std::to_string(max_slots > 0u ? max_slots - 1u : 0u) + ")";
+			return -EINVAL;
+		}
+		const int64_t sid = sv->as_int(-1);
+		if (sid < -1 || (sid >= 0 && static_cast<uint64_t>(sid) >= max_slots)) {
+			err = "'id_slot' out of range (expected -1 or 0.." +
+			      std::to_string(max_slots > 0u ? max_slots - 1u : 0u) + ")";
+			return -EINVAL;
+		}
+		out.id_slot = static_cast<int32_t>(sid);
+	}
+	if (const JsonValue *gv = j.find("grammar"); gv && !gv->is_null()) {
+		if (!gv->is_string() || gv->as_string().empty()) {
+			err = "'grammar' must be a non-empty GBNF string";
+			return -EINVAL;
+		}
+		out.grammar = gv->as_string();
+	}
+	if (allow_prediction) {
+		if (const JsonValue *pv = j.find("prediction"); pv && !pv->is_null()) {
+			if (!pv->is_object()) {
+				err = "'prediction' must be an object";
+				return -EINVAL;
+			}
+			const JsonValue *tv = pv->find("type");
+			if (!tv || !tv->is_string() || tv->as_string() != "content") {
+				err = "'prediction.type' must be \"content\"";
+				return -EINVAL;
+			}
+			const JsonValue *cv = pv->find("content");
+			if (!cv) {
+				err = "'prediction.content' is required";
+				return -EINVAL;
+			}
+			out.has_prediction = true;
+			if (cv->is_string()) {
+				out.prediction_text = cv->as_string();
+			} else if (cv->is_array()) {
+				for (const JsonValue &part : cv->as_array()) {
+					if (!part.is_object()) {
+						err = "'prediction.content' items must be objects";
+						return -EINVAL;
+					}
+					const JsonValue *pt = part.find("type");
+					const JsonValue *tx = part.find("text");
+					if (!pt || !pt->is_string() || pt->as_string() != "text" ||
+					    !tx || !tx->is_string()) {
+						err = "'prediction.content' items must have type \"text\" and string \"text\"";
+						return -EINVAL;
+					}
+					out.prediction_text += tx->as_string();
+				}
+			} else {
+				err = "'prediction.content' must be a string or an array of text parts";
+				return -EINVAL;
+			}
+		}
+	}
+	return 0;
+}
+
+std::string strip_slot_dir_slashes(std::string p)
+{
+	while (p.size() > 1u && p.back() == '/')
+		p.pop_back();
+	return p;
+}
+
+int ensure_slot_save_directory(const std::string &raw_dir, bool allow_create, std::string *err)
+{
+	const std::string dir = strip_slot_dir_slashes(raw_dir);
+	if (dir.empty()) {
+		if (err)
+			*err = "--slot-save-path must not be empty";
+		return -EINVAL;
+	}
+	struct stat st{};
+	if (::lstat(dir.c_str(), &st) != 0) {
+		if (errno != ENOENT) {
+			const int e = errno;
+			if (err)
+				*err = "stat failed on --slot-save-path: " + dir;
+			return -e;
+		}
+		if (!allow_create) {
+			if (err)
+				*err = "--slot-save-path directory no longer exists: " + dir;
+			return -ENOENT;
+		}
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+		if (ec) {
+			if (err)
+				*err = "failed to create --slot-save-path '" + dir + "': " + ec.message();
+			return -EIO;
+		}
+		if (::lstat(dir.c_str(), &st) != 0) {
+			const int e = errno;
+			if (err)
+				*err = "stat failed after creating --slot-save-path: " + dir;
+			return -e;
+		}
+	}
+	if (S_ISLNK(st.st_mode)) {
+		if (err)
+			*err = "--slot-save-path must not be a symlink: " + dir;
+		return -ELOOP;
+	}
+	if (!S_ISDIR(st.st_mode)) {
+		if (err)
+			*err = "--slot-save-path is not a directory: " + dir;
+		return -ENOTDIR;
+	}
+	if (st.st_uid != ::geteuid()) {
+		if (err)
+			*err = "--slot-save-path must be owned by the current user: " + dir;
+		return -EACCES;
+	}
+	if ((st.st_mode & 0777) != 0700) {
+		if (::chmod(dir.c_str(), 0700) != 0) {
+			const int e = errno;
+			if (err)
+				*err = "chmod 0700 failed on --slot-save-path '" + dir + "': " + std::strerror(e);
+			return -e;
+		}
+		if (::lstat(dir.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) ||
+		    st.st_uid != ::geteuid() || (st.st_mode & 0777) != 0700) {
+			if (err)
+				*err = "--slot-save-path validation failed after chmod 0700: " + dir;
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+void check_scope_headers_for_multi_choice(
+	const std::unordered_map<std::string, std::string> &headers,
+	bool peer_is_loopback,
+	scope::ScopeHookError &scope_err)
+{
+	const scope::ScopeRequestHeaders hdrs = scope::parse_scope_headers(headers);
+	const bool has_steer = hdrs.has_steer && !hdrs.steer.empty();
+	const bool has_edit  = hdrs.has_edit && !hdrs.edit.empty();
+	if (has_steer || has_edit) {
+		std::string hdr_err;
+		if (!peer_is_loopback || !scope::validate_scope_request_headers(headers, &hdr_err)) {
+			scope_err.http_status = 403;
+			scope_err.detail      = !peer_is_loopback ? "scope steering is loopback-only" : hdr_err;
+			return;
+		}
+		scope_err.http_status = 400;
+		scope_err.detail      = "X-Scope-Steer and X-Scope-Edit headers are not supported when n > 1";
+		return;
+	}
+	if (hdrs.trace) {
+		scope_err.http_status = 400;
+		scope_err.detail      = "X-Scope-Trace is not supported when n > 1";
+	}
 }
 
 const char *compute_finish_reason(const GenerateRequest &req,
@@ -1291,6 +1528,12 @@ int32_t image_placeholder_id(const Tokenizer &tok, const VisionConfig &cfg)
 	case VisionArch::Qwen3Vl: names = {"<|image_pad|>", "<|vision_pad|>"}; break;
 	case VisionArch::Pixtral: names = {"[IMG]"}; break;
 	case VisionArch::SigLip:  names = {"<image_soft_token>", "<start_of_image>"}; break;
+	case VisionArch::Gemma4:
+		names = {"<|image|>", "<image_soft_token>", "<start_of_image>"};
+		break;
+	case VisionArch::Llama4:
+		names = {"<|image|>"};
+		break;
 	default:                  names = {}; break;
 	}
 	for (const char *n : names)
@@ -2236,6 +2479,18 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 			return -EINVAL;
 		}
 	}
+	if (!opts_.slot_save_path.empty()) {
+		opts_.slot_save_path = strip_slot_dir_slashes(opts_.slot_save_path);
+		if (int drc = ensure_slot_save_directory(opts_.slot_save_path, /*allow_create=*/true, err); drc != 0)
+			return drc;
+	}
+	{
+		ResponsesStoreConfig rcfg;
+		rcfg.max_entries = opts_.responses_store_max;
+		rcfg.max_bytes   = opts_.responses_store_mb * 1024ull * 1024ull;
+		rcfg.ttl_sec     = opts_.responses_store_ttl_sec;
+		responses_store_ = std::make_unique<ResponsesStore>(rcfg);
+	}
 	model_alias_ = opts_.model_alias.empty()
 		       ? engine::derive_default_model_alias(opts_.engine.model_path)
 		       : opts_.model_alias;
@@ -2373,12 +2628,14 @@ void CinderServer::fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jo
 				     const char *err_msg) const
 {
 	for (auto &j : jobs) {
-		std::lock_guard<std::mutex> jlk(j->mu);
-		j->stats.cancelled = true;
-		j->rc              = -ECANCELED;
-		j->err             = err_msg ? err_msg : "request cancelled";
-		j->done            = true;
-		j->cv.notify_all();
+		{
+			std::lock_guard<std::mutex> jlk(j->mu);
+			j->stats.cancelled = true;
+			j->rc              = -ECANCELED;
+			j->err             = err_msg ? err_msg : "request cancelled";
+			j->done            = true;
+		}
+		j->notify_waiters();
 	}
 	jobs.clear();
 }
@@ -2411,8 +2668,8 @@ void CinderServer::fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob
 
 struct CinderServer::AudioJob {
 	DecodedAudio audio;
-	WhisperRequest req;
-	WhisperResult result;
+	SttRequest req;
+	SttResult result;
 	std::atomic<bool> cancel_flag{false};
 	std::mutex mu;
 	std::condition_variable cv;
@@ -2560,7 +2817,7 @@ void CinderServer::stop()
 		scope_server_->unbind_and_flush();
 
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
-	whisper_engine_.reset();
+	stt_engine_.reset();
 	tts_engine_.reset();
 	engine_.shutdown();
 	{
@@ -2753,7 +3010,7 @@ bool CinderServer::begin_engine_release_locked(bool engine_idle)
 /* Loads the engine and binds Cinder Scope to it. Worker thread only: the first load and every reload after a release. */
 int CinderServer::init_engine_and_scope(std::string *err)
 {
-	/* Probe for dedicated Whisper STT checkpoints before DualGpuEngine::init(). */
+	/* Probe for dedicated STT checkpoints (Whisper / Parakeet) before DualGpuEngine::init(). */
 	{
 		std::unique_ptr<ModelStore> probe_store;
 		std::string perr;
@@ -2762,30 +3019,41 @@ int CinderServer::init_engine_and_scope(std::string *err)
 		    probe_store) {
 			ModelConfig probe_cfg{};
 			if (probe_store->parse_model_config(probe_cfg, &perr) == 0 &&
-			    probe_cfg.is_whisper()) {
-				std::unique_ptr<ModelStore> wstore;
-				int wrc = open_model_store(opts_.engine.model_path, wstore, err);
-				if (wrc != 0 || !wstore)
-					return wrc != 0 ? wrc : -EIO;
-				ModelConfig wcfg{};
-				wrc = wstore->parse_model_config(wcfg, err);
-				if (wrc != 0)
-					return wrc;
+			    probe_cfg.is_stt()) {
+				std::unique_ptr<ModelStore> sstore;
+				int src = open_model_store(opts_.engine.model_path, sstore, err);
+				if (src != 0 || !sstore)
+					return src != 0 ? src : -EIO;
+				ModelConfig scfg{};
+				src = sstore->parse_model_config(scfg, err);
+				if (src != 0)
+					return src;
+				if (!scfg.is_stt()) {
+					set_err(err, "unexpected non-STT model config");
+					return -EINVAL;
+				}
+				const bool is_parakeet = scfg.is_parakeet();
+				const char *stt_label = is_parakeet ? "Parakeet" : "Whisper";
+
 				Tokenizer wtok;
-				wrc = wstore->load_tokenizer(wtok, err);
-				if (wrc != 0)
-					return wrc;
+				if (scfg.is_whisper()) {
+					src = sstore->load_tokenizer(wtok, err);
+					if (src != 0)
+						return src;
+				}
+
 				ExecMode chosen = opts_.engine.mode;
 				std::string fit_reason;
 				if (opts_.engine.auto_mode) {
 					ModelFootprint fp{};
-					wrc = inspect_model_footprint_store(
-						*wstore, wcfg, opts_.engine.kv_type_k,
+					src = inspect_model_footprint_store(
+						*sstore, scfg, opts_.engine.kv_type_k,
 						opts_.engine.kv_type_v, fp);
-					if (wrc != 0) {
-						set_err(err, "failed to inspect Whisper model "
-						             "footprint");
-						return wrc;
+					if (src != 0) {
+						set_err(err, std::string("failed to inspect ") +
+						                     stt_label +
+						                     " model footprint");
+						return src;
 					}
 					FitRequest freq{};
 					freq.policy = opts_.engine.auto_policy;
@@ -2806,8 +3074,9 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					if (!plan.fits) {
 						std::string fit_err = plan.reason;
 						if (fit_err.empty()) {
-							fit_err = "Whisper model does not fit ";
-							fit_err += "available device memory";
+							fit_err = std::string(stt_label) +
+							          " model does not fit available "
+							          "device memory";
 						}
 						set_err(err, fit_err);
 						return -ENOMEM;
@@ -2815,51 +3084,114 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					chosen = static_cast<ExecMode>(plan.chosen_mode);
 					fit_reason = plan.reason;
 				}
-				std::unique_ptr<WhisperBackend> wb;
-				if (chosen == ExecMode::SingleCpu) {
-					wb = create_cpu_whisper_backend();
-				} else if (chosen == ExecMode::SingleMetal) {
-					wb = create_metal_whisper_backend();
-				} else if (chosen == ExecMode::SingleHip) {
-					wb = create_hip_whisper_backend();
-				} else {
-					set_err(err, std::string("Whisper speech-to-text models "
-					                         "support only "
-					                         "single-cpu, single-metal, and "
-					                         "single-hip (got ") +
-					                     exec_mode_name(chosen) + ")");
-					return -EINVAL;
-				}
-				if (!wb) {
-					set_err(err, "failed to create Whisper backend");
-					return -ENOMEM;
-				}
-				wrc = wb->init(*wstore, wcfg.whisper, err);
-				if (wrc != 0)
-					return wrc;
-				auto weng = std::make_unique<WhisperEngine>();
-				wrc = weng->init(std::move(wb), wcfg.whisper, std::move(wtok), err);
-				if (wrc != 0)
-					return wrc;
-				whisper_engine_ = std::move(weng);
-				resolved_mode_.store(chosen, std::memory_order_release);
+
 				auto ollama_show = std::make_shared<OllamaShowInfo>();
 				ollama_show->modelfile =
 					"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
-				ollama_show->details =
-					ollama_details(opts_.engine.model_path, "whisper");
-				ollama_show->model_info["general.architecture"] = "whisper";
-				ollama_show->model_info["whisper.context_length"] =
-					static_cast<int64_t>(wcfg.whisper.max_target_positions);
-				ollama_show->model_info["whisper.embedding_length"] =
-					static_cast<int64_t>(wcfg.whisper.d_model);
-				const uint32_t total_layers =
-					wcfg.whisper.encoder_layers + wcfg.whisper.decoder_layers;
-				ollama_show->model_info["whisper.block_count"] =
-					static_cast<int64_t>(total_layers);
-				ollama_show->model_info["whisper.attention.head_count"] =
-					static_cast<int64_t>(wcfg.whisper.decoder_attention_heads);
 				ollama_show->capabilities.push_back("audio_transcription");
+				ModelMetadata meta;
+				meta.valid = true;
+				meta.task = model_task_name(ModelTask::SpeechToText);
+				meta.reasoning = false;
+
+				if (is_parakeet) {
+					std::unique_ptr<ParakeetBackend> pb;
+					if (chosen == ExecMode::SingleCpu) {
+						pb = create_cpu_parakeet_backend();
+					} else if (chosen == ExecMode::SingleMetal) {
+						pb = create_metal_parakeet_backend();
+					} else if (chosen == ExecMode::SingleHip) {
+						pb = create_hip_parakeet_backend();
+					} else {
+						set_err(err,
+						        std::string(
+								"Parakeet speech-to-text models "
+								"support only single-cpu, "
+								"single-metal, and single-hip "
+								"(got ") +
+						                exec_mode_name(chosen) + ")");
+						return -EINVAL;
+					}
+					if (!pb) {
+						set_err(err, "failed to create Parakeet backend");
+						return -ENOMEM;
+					}
+					src = pb->init(*sstore, scfg.parakeet, err);
+					if (src != 0)
+						return src;
+					auto peng = std::make_unique<ParakeetEngine>();
+					src = peng->init(std::move(pb), scfg.parakeet, err);
+					if (src != 0)
+						return src;
+					stt_engine_ = std::move(peng);
+
+					ollama_show->details =
+						ollama_details(opts_.engine.model_path, "parakeet");
+					ollama_show->model_info["general.architecture"] =
+						"parakeet";
+					ollama_show->model_info["parakeet.context_length"] =
+						static_cast<int64_t>(scfg.parakeet.pos_emb_max_len);
+					ollama_show->model_info["parakeet.embedding_length"] =
+						static_cast<int64_t>(scfg.parakeet.d_model);
+					ollama_show->model_info["parakeet.block_count"] =
+						static_cast<int64_t>(scfg.parakeet.n_layers);
+					ollama_show->model_info["parakeet.attention.head_count"] =
+						static_cast<int64_t>(scfg.parakeet.n_heads);
+					meta.context_length = scfg.parakeet.pos_emb_max_len;
+					meta.max_model_len = scfg.parakeet.pos_emb_max_len;
+					meta.architecture = "parakeet";
+				} else {
+					std::unique_ptr<WhisperBackend> wb;
+					if (chosen == ExecMode::SingleCpu) {
+						wb = create_cpu_whisper_backend();
+					} else if (chosen == ExecMode::SingleMetal) {
+						wb = create_metal_whisper_backend();
+					} else if (chosen == ExecMode::SingleHip) {
+						wb = create_hip_whisper_backend();
+					} else {
+						set_err(err,
+						        std::string("Whisper speech-to-text models "
+						                    "support only single-cpu, "
+						                    "single-metal, and single-hip "
+						                    "(got ") +
+						                exec_mode_name(chosen) + ")");
+						return -EINVAL;
+					}
+					if (!wb) {
+						set_err(err, "failed to create Whisper backend");
+						return -ENOMEM;
+					}
+					src = wb->init(*sstore, scfg.whisper, err);
+					if (src != 0)
+						return src;
+					auto weng = std::make_unique<WhisperEngine>();
+					src = weng->init(std::move(wb), scfg.whisper,
+					                 std::move(wtok), err);
+					if (src != 0)
+						return src;
+					stt_engine_ = std::move(weng);
+
+					ollama_show->details =
+						ollama_details(opts_.engine.model_path, "whisper");
+					ollama_show->model_info["general.architecture"] = "whisper";
+					ollama_show->model_info["whisper.context_length"] =
+						static_cast<int64_t>(
+							scfg.whisper.max_target_positions);
+					ollama_show->model_info["whisper.embedding_length"] =
+						static_cast<int64_t>(scfg.whisper.d_model);
+					const uint32_t total_layers = scfg.whisper.encoder_layers +
+					                              scfg.whisper.decoder_layers;
+					ollama_show->model_info["whisper.block_count"] =
+						static_cast<int64_t>(total_layers);
+					ollama_show->model_info["whisper.attention.head_count"] =
+						static_cast<int64_t>(
+							scfg.whisper.decoder_attention_heads);
+					meta.context_length = scfg.whisper.max_target_positions;
+					meta.max_model_len = scfg.whisper.max_target_positions;
+					meta.architecture = "whisper";
+				}
+
+				resolved_mode_.store(chosen, std::memory_order_release);
 				{
 					std::lock_guard<std::mutex> lk(phase_mu_);
 					resolved_fit_reason_ = std::move(fit_reason);
@@ -2868,13 +3200,6 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					cached_ollama_show_ = std::move(ollama_show);
 				}
 				{
-					ModelMetadata meta;
-					meta.valid = true;
-					meta.context_length = wcfg.whisper.max_target_positions;
-					meta.max_model_len = wcfg.whisper.max_target_positions;
-					meta.architecture = "whisper";
-					meta.task = model_task_name(ModelTask::SpeechToText);
-					meta.reasoning = false;
 					std::lock_guard<std::mutex> mlk(meta_mu_);
 					model_meta_ = std::move(meta);
 				}
@@ -3110,7 +3435,7 @@ void CinderServer::unload_engine_to_dormant()
 {
 	if (scope_server_)
 		scope_server_->unbind_and_flush();
-	whisper_engine_.reset();
+	stt_engine_.reset();
 	tts_engine_.reset();
 	engine_.shutdown();
 	zero_copy_.store(false, std::memory_order_release);
@@ -3185,7 +3510,7 @@ void CinderServer::worker_loop()
 					job->token_queue.push_back(std::move(qt));
 				}
 			}
-			job->cv.notify_one();
+			job->notify_waiters();
 		};
 	};
 	/* Logprob entries ride the same ordered queue so the HTTP thread sees each one before its text. */
@@ -3206,7 +3531,7 @@ void CinderServer::worker_loop()
 					job->token_queue.push_back(std::move(qt));
 				}
 			}
-			job->cv.notify_one();
+			job->notify_waiters();
 		};
 	};
 
@@ -3494,7 +3819,7 @@ void CinderServer::worker_loop()
 							{processed, total, cached,
 						         std::chrono::steady_clock::now()});
 					}
-					job->cv.notify_all();
+					job->notify_waiters();
 				};
 			}
 			bitem.on_done  = [this, job, t0](int jrc,
@@ -3511,15 +3836,17 @@ void CinderServer::worker_loop()
 					job->err   = jerr;
 					job->done  = true;
 				}
-				job->cv.notify_all();
+				job->notify_waiters();
 			};
 			int src = engine_.submit_batch_request(std::move(bitem));
 			if (src != 0) {
-				std::lock_guard<std::mutex> jlk(job->mu);
-				job->rc   = src;
-				job->err  = "failed to submit batch request";
-				job->done = true;
-				job->cv.notify_all();
+				{
+					std::lock_guard<std::mutex> jlk(job->mu);
+					job->rc   = src;
+					job->err  = "failed to submit batch request";
+					job->done = true;
+				}
+				job->notify_waiters();
 			} else {
 				submitted++;
 				more_work = true;
@@ -3761,6 +4088,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
+	KvSwapStats sws{};
 	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	kvs.pool.kv_type_k = opts_.engine.kv_type_k;
 	kvs.pool.kv_type_v = opts_.engine.kv_type_v;
@@ -3768,6 +4096,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
+		sws = engine_.kv_swap_stats();
 		if (bs.max_slots <= 1u) {
 			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
 			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
@@ -3813,6 +4142,9 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	JsonValue kv = JsonValue::make_object();
 	kv["block_size"]        = static_cast<int64_t>(kvs.pool.block_size);
 	kv["total_blocks"]      = static_cast<int64_t>(kvs.pool.total_blocks);
+	kv["initial_blocks"] = static_cast<int64_t>(kvs.pool.initial_blocks);
+	kv["max_blocks"] = static_cast<int64_t>(kvs.pool.max_blocks);
+	kv["grow_count"] = static_cast<int64_t>(kvs.pool.grow_count);
 	kv["used_blocks"]       = static_cast<int64_t>(kvs.pool.used_blocks);
 	kv["warm_blocks"]       = static_cast<int64_t>(kvs.pool.warm_blocks);
 	kv["free_blocks"]       = static_cast<int64_t>(kvs.pool.free_blocks);
@@ -3823,6 +4155,21 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	kv["kv_type_v"]         = kv_cache_type_name(kvs.pool.kv_type_v);
 	kv["state_format"]        = recurrent_state_format_name(opts_.engine.state_format);
 	kv["cached_state_format"] = recurrent_state_format_name(opts_.engine.resolved_cached_state_format());
+
+	JsonValue sw = JsonValue::make_object();
+	sw["disk_enabled"] = sws.disk_enabled;
+	sw["ram_entries"] = static_cast<int64_t>(sws.ram_entries);
+	sw["ram_bytes"] = static_cast<int64_t>(sws.ram_bytes);
+	sw["disk_entries"] = static_cast<int64_t>(sws.disk_entries);
+	sw["disk_bytes"] = static_cast<int64_t>(sws.disk_bytes);
+	sw["disk_spills"] = static_cast<int64_t>(sws.disk_spills);
+	sw["disk_restores"] = static_cast<int64_t>(sws.disk_restores);
+	sw["disk_bytes_written"] = static_cast<int64_t>(sws.disk_bytes_written);
+	sw["disk_bytes_read"] = static_cast<int64_t>(sws.disk_bytes_read);
+	sw["prefetch_hits"] = static_cast<int64_t>(sws.prefetch_hits);
+	sw["wear_budget_skips"] = static_cast<int64_t>(sws.wear_budget_skips);
+	sw["disk_full_skips"] = static_cast<int64_t>(sws.disk_full_skips);
+	sw["errors"] = static_cast<int64_t>(sws.errors);
 
 	JsonValue cobj = JsonValue::make_object();
 	cobj["registration"] = reg;
@@ -3844,6 +4191,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	cobj["prefix_cache"] = std::move(pc);
 	cobj["batch"]        = std::move(bo);
 	cobj["kv_pool"]      = std::move(kv);
+	cobj["kv_swap"] = std::move(sw);
 
 	JsonValue item = JsonValue::make_object();
 	item["id"]     = model_alias_;
@@ -3874,11 +4222,13 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
+	KvSwapStats sws{};
 	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	if (engine_resident && !is_dedicated) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
+		sws = engine_.kv_swap_stats();
 		if (bs.max_slots <= 1u) {
 			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
 			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
@@ -3938,8 +4288,26 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "cinder_serve_kv_blocks_warm " << kvs.pool.warm_blocks << "\n"
 	   << "# TYPE cinder_serve_kv_shared_hits_total counter\n"
 	   << "cinder_serve_kv_shared_hits_total " << kvs.pool.shared_block_hits << "\n"
+	   << "# TYPE cinder_serve_kv_blocks_initial gauge\n"
+	   << "cinder_serve_kv_blocks_initial " << kvs.pool.initial_blocks << "\n"
+	   << "# TYPE cinder_serve_kv_blocks_max gauge\n"
+	   << "cinder_serve_kv_blocks_max " << kvs.pool.max_blocks << "\n"
+	   << "# TYPE cinder_serve_kv_pool_grows_total counter\n"
+	   << "cinder_serve_kv_pool_grows_total " << kvs.pool.grow_count << "\n"
 	   << "# TYPE cinder_serve_kv_preemptions_total counter\n"
 	   << "cinder_serve_kv_preemptions_total " << kvs.preemptions << "\n"
+	   << "# TYPE cinder_serve_kv_swap_ram_bytes gauge\n"
+	   << "cinder_serve_kv_swap_ram_bytes " << sws.ram_bytes << "\n"
+	   << "# TYPE cinder_serve_kv_swap_disk_bytes gauge\n"
+	   << "cinder_serve_kv_swap_disk_bytes " << sws.disk_bytes << "\n"
+	   << "# TYPE cinder_serve_kv_swap_spills_total counter\n"
+	   << "cinder_serve_kv_swap_spills_total " << sws.disk_spills << "\n"
+	   << "# TYPE cinder_serve_kv_swap_restores_total counter\n"
+	   << "cinder_serve_kv_swap_restores_total " << sws.disk_restores << "\n"
+	   << "# TYPE cinder_serve_kv_swap_prefetch_hits_total counter\n"
+	   << "cinder_serve_kv_swap_prefetch_hits_total " << sws.prefetch_hits << "\n"
+	   << "# TYPE cinder_serve_kv_swap_errors_total counter\n"
+	   << "cinder_serve_kv_swap_errors_total " << sws.errors << "\n"
 	   << "# TYPE cinder_serve_constrained_requests_total counter\n"
 	   << "cinder_serve_constrained_requests_total "
 	   << constrained_requests_total_.load(std::memory_order_relaxed) << "\n"
@@ -4318,11 +4686,45 @@ void CinderServer::handle_connection(int fd)
 		handle_detokenize(fd, req.body);
 		return;
 	}
+	if (req.path == "/slots") {
+		if (!require_method("GET"))
+			return;
+		handle_slots_list(fd);
+		return;
+	}
+	if (req.path.size() > 7u && req.path.compare(0u, 7u, "/slots/") == 0) {
+		if (!require_method("POST"))
+			return;
+		handle_slot_action(fd, req.path.substr(7u), req.query, req.body);
+		return;
+	}
 	if (req.path == "/v1/responses") {
 		if (!require_method("POST"))
 			return;
 		handle_responses(fd, req.body, req.headers);
 		return;
+	}
+	if (req.path.size() > 14u && req.path.compare(0u, 14u, "/v1/responses/") == 0) {
+		const std::string rest = req.path.substr(14u);
+		const size_t slash = rest.find('/');
+		if (slash == std::string::npos) {
+			if (req.method == "GET") {
+				handle_responses_get(fd, rest);
+				return;
+			}
+			if (req.method == "DELETE") {
+				handle_responses_delete(fd, rest);
+				return;
+			}
+			send_json_error(fd, 405, "method not allowed", "invalid_request_error");
+			return;
+		}
+		if (rest.substr(slash) == "/input_items" && slash > 0u) {
+			if (!require_method("GET"))
+				return;
+			handle_responses_input_items(fd, rest.substr(0u, slash), req.query);
+			return;
+		}
 	}
 
 	if (is_ollama_path(req.path)) {
@@ -4440,6 +4842,8 @@ struct CinderServer::AdapterJobSpec {
 	std::vector<DecodedVideo> *videos = nullptr;
 	std::vector<VisionDetailLevel> *video_details = nullptr;
 	std::vector<DecodedAudio> *audios = nullptr;
+	std::string                prompt_cache_key;
+	std::string                gbnf_grammar;
 };
 
 struct CinderServer::PreparedAdapterJob {
@@ -4470,14 +4874,23 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 		root_opts.optional_block_close = "</think>";
 	}
 	std::shared_ptr<const Grammar> grammar;
-	if (build_request_grammar(out.tools_active, out.tool_format, resolved_tool.variant,
+	if (!spec.gbnf_grammar.empty()) {
+		auto g = std::make_shared<Grammar>();
+		GbnfCompileOptions gopts;
+		gopts.root = root_opts;
+		if (build_gbnf_grammar(spec.gbnf_grammar, *g, &err, gopts) != 0)
+			return 400;
+		grammar = std::move(g);
+	} else if (build_request_grammar(out.tools_active, out.tool_format, resolved_tool.variant,
 				  *spec.tools, spec.tool_choice, spec.parallel_tool_calls,
-				  spec.format, root_opts, grammar, err) != 0)
+				  spec.format, root_opts, grammar, err) != 0) {
 		return 400;
+	}
 	if (grammar)
 		out.constraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
 
 	auto job             = std::make_shared<PendingJob>();
+	job->req.prompt_cache_key = spec.prompt_cache_key;
 	job->req.max_tokens  = spec.max_tokens != 0u ? spec.max_tokens
 						     : (opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
 	job->req.temperature = spec.temperature;
@@ -4690,6 +5103,149 @@ int CinderServer::enqueue_and_wait(int fd,
 		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			queue_cv_.notify_one();
+		}
+	}
+	return 0;
+}
+
+int CinderServer::enqueue_and_wait_many(int fd,
+					std::vector<std::shared_ptr<PendingJob>> &jobs,
+					std::string &reject_msg,
+					const std::function<bool()> &on_keepalive)
+{
+	reject_msg.clear();
+	if (jobs.empty())
+		return 0;
+	if (jobs.size() == 1u) {
+		if (on_keepalive && !jobs[0]->on_keepalive)
+			jobs[0]->on_keepalive = on_keepalive;
+		return enqueue_and_wait(fd, jobs[0], reject_msg);
+	}
+
+	auto wake = std::make_shared<MultiJobWake>();
+	for (auto &j : jobs)
+		j->multi_wake = wake;
+
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (stop_requested_.load(std::memory_order_acquire) ||
+		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
+			reject_msg = "server shutting down";
+			return 503;
+		}
+		if (exclusive_lease_active_) {
+			reject_msg = exclusive_pause_reason_.empty()
+					     ? "server is paused for an exclusive scope job"
+					     : exclusive_pause_reason_;
+			return 503;
+		}
+		if (queue_.size() + jobs.size() > opts_.max_queue) {
+			reject_msg = jobs.size() > opts_.max_queue
+					     ? "requested n exceeds server --max-queue"
+					     : "inference queue full";
+			return 503;
+		}
+		for (auto &j : jobs)
+			queue_.push_back(j);
+	}
+	queue_cv_.notify_all();
+
+	using Clock = std::chrono::steady_clock;
+	const Clock::time_point queued_at = Clock::now();
+	const auto keepalive = std::chrono::milliseconds(opts_.sse_keepalive_ms);
+	const bool use_ka = opts_.sse_keepalive_ms > 0u && static_cast<bool>(on_keepalive);
+	const auto poll_period = use_ka ? std::min(std::chrono::milliseconds(25), keepalive)
+	                                : std::chrono::milliseconds(25);
+	Clock::time_point last_write = queued_at;
+	bool any_first_token = false;
+	bool cancelled_all = false;
+	std::deque<QueuedToken> local_tokens;
+	std::deque<PrefillEvent> local_events;
+
+	auto cancel_all = [&]() {
+		if (cancelled_all)
+			return;
+		cancelled_all = true;
+		for (auto &j : jobs)
+			j->cancel_flag.store(true, std::memory_order_relaxed);
+		queue_cv_.notify_all();
+	};
+
+	for (;;) {
+		bool all_done = true;
+		bool any_work = false;
+		for (auto &j : jobs) {
+			bool j_done = false;
+			{
+				std::lock_guard<std::mutex> jlk(j->mu);
+				if (!j->token_queue.empty())
+					local_tokens.swap(j->token_queue);
+				if (!j->prefill_queue.empty())
+					local_events.swap(j->prefill_queue);
+				j_done = j->done;
+			}
+			if (!j_done)
+				all_done = false;
+			if (!local_events.empty()) {
+				any_work = true;
+				try {
+					for (const PrefillEvent &ev : local_events) {
+						if (j->cancel_flag.load(std::memory_order_relaxed))
+							break;
+						if (!any_first_token && j->on_prefill) {
+							j->on_prefill(ev, queued_at);
+							last_write = Clock::now();
+						}
+					}
+				} catch (...) {
+					cancel_all();
+				}
+				local_events.clear();
+			}
+			if (!local_tokens.empty()) {
+				any_work = true;
+				any_first_token = true;
+				try {
+					for (const auto &tk : local_tokens) {
+						if (j->cancel_flag.load(std::memory_order_relaxed))
+							break;
+						if (tk.is_logprob) {
+							if (j->on_logprob)
+								j->on_logprob(tk.id, tk.logprob);
+						} else if (j->on_token) {
+							j->on_token(tk.id, tk.piece);
+						}
+					}
+				} catch (...) {
+					cancel_all();
+				}
+				local_tokens.clear();
+			}
+		}
+
+		if (all_done)
+			break;
+
+		if (use_ka && !any_first_token && !cancelled_all &&
+		    Clock::now() - last_write >= keepalive) {
+			last_write = Clock::now();
+			bool sent = false;
+			try {
+				sent = on_keepalive();
+			} catch (...) {
+			}
+			if (!sent)
+				cancel_all();
+		}
+
+		if (!cancelled_all && peer_disconnected(fd))
+			cancel_all();
+
+		if (!any_work) {
+			std::unique_lock<std::mutex> wlk(wake->mu);
+			if (!wake->notified)
+				wake->cv.wait_for(wlk, poll_period, [&]() { return wake->notified; });
+			wake->notified = false;
 		}
 	}
 	return 0;
@@ -4946,12 +5502,12 @@ void CinderServer::run_audio_job(const std::shared_ptr<AudioJob> &job)
 	} else if (job->cancel_flag.load(std::memory_order_relaxed)) {
 		rc = -ECANCELED;
 		err = "request cancelled";
-	} else if (!whisper_engine_ || !whisper_engine_->is_ready()) {
+	} else if (!stt_engine_) {
 		rc = -ENODEV;
-		err = "whisper engine not ready";
+		err = "speech-to-text engine not ready";
 	} else {
-		WhisperRequest wreq = job->req;
-		wreq.on_text_delta = [this, job](std::string_view delta) -> bool {
+		SttRequest sreq = job->req;
+		sreq.on_text_delta = [this, job](std::string_view delta) -> bool {
 			if (stop_requested_.load(std::memory_order_acquire) ||
 			    job->cancel_flag.load(std::memory_order_relaxed))
 				return false;
@@ -4962,8 +5518,8 @@ void CinderServer::run_audio_job(const std::shared_ptr<AudioJob> &job)
 			job->cv.notify_all();
 			return true;
 		};
-		rc = whisper_engine_->transcribe(job->audio.pcm.data(), job->audio.pcm.size(), wreq,
-		                                 job->result, &err);
+		rc = stt_engine_->transcribe(job->audio.pcm.data(), job->audio.pcm.size(), sreq,
+		                             job->result, &err);
 	}
 
 	const auto t1 = std::chrono::steady_clock::now();
@@ -5710,8 +6266,19 @@ void CinderServer::handle_audio_transcription(
 	if (!audio_capable_.load(std::memory_order_acquire)) {
 		send_json_error(
 			fd, 400,
-			"loaded model is not a speech-to-text model (load a Whisper checkpoint to "
-			"use /v1/audio/transcriptions or /v1/audio/translations)");
+			"loaded model is not a speech-to-text model (load a Whisper or Parakeet "
+			"checkpoint to use /v1/audio/transcriptions or /v1/audio/translations)");
+		return;
+	}
+	if (!stt_engine_) {
+		send_json_error(fd, 503, "speech-to-text engine not ready", "service_unavailable");
+		return;
+	}
+	if (translate && !stt_engine_->supports_translation()) {
+		send_json_error(fd, 400,
+		                "loaded model does not support speech translation (Parakeet TDT "
+		                "checkpoints "
+		                "only support /v1/audio/transcriptions)");
 		return;
 	}
 
@@ -5821,14 +6388,18 @@ void CinderServer::handle_audio_transcription(
 	if (!translate && !language.empty()) {
 		norm_lang = whisper_normalize_language(language);
 		if (norm_lang.empty()) {
-			send_json_error(fd, 400, "unsupported Whisper language '" + language + "'");
-			return;
+			if (std::strcmp(stt_engine_->arch_name(), "whisper") == 0) {
+				send_json_error(fd, 400,
+				                "unsupported Whisper language '" + language + "'");
+				return;
+			}
+			norm_lang = language;
 		}
 	}
 
 	auto job = std::make_shared<AudioJob>();
 	AudioDecodeOptions dopt{};
-	dopt.target_sample_rate = 16000u;
+	dopt.target_sample_rate = stt_engine_->sample_rate();
 	dopt.max_raw_bytes = opts_.engine.max_audio_bytes;
 	dopt.max_duration_sec = opts_.engine.max_audio_seconds;
 	std::string derr;
@@ -6337,11 +6908,28 @@ void CinderServer::handle_chat_completions(int fd,
 		return;
 	}
 
-	/* Structured outputs: response_format json_object / json_schema. */
+	Ws6aRequestExtras extras;
+	if (parse_ws6a_request_extras(j, engine_.max_batch_slots(), /*allow_prediction=*/true,
+	                              extras, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+
+	/* Structured outputs: response_format json_object / json_schema, or raw GBNF grammar. */
 	ResponseFormat rfmt;
 	if (parse_response_format(j.find("response_format"), rfmt, perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
+	}
+	if (!extras.grammar.empty()) {
+		if (rfmt.kind != ResponseFormat::Kind::Text) {
+			send_json_error(fd, 400, "'grammar' cannot be combined with non-text 'response_format'");
+			return;
+		}
+		if (tools_active) {
+			send_json_error(fd, 400, "'grammar' cannot be combined with active 'tools'");
+			return;
+		}
 	}
 	/*
 	 * With reasoning enabled the answer may follow one <think>...</think> block;
@@ -6354,21 +6942,26 @@ void CinderServer::handle_chat_completions(int fd,
 		root_opts.optional_block_close = "</think>";
 	}
 	std::shared_ptr<const Grammar> grammar;
-	if (build_request_grammar(tools_active, tool_fmt, resolved_tool.variant,
+	if (!extras.grammar.empty()) {
+		auto g = std::make_shared<Grammar>();
+		GbnfCompileOptions gopts;
+		gopts.root = root_opts;
+		if (build_gbnf_grammar(extras.grammar, *g, &perr, gopts) != 0) {
+			send_json_error(fd, 400, perr);
+			return;
+		}
+		grammar = std::move(g);
+	} else if (build_request_grammar(tools_active, tool_fmt, resolved_tool.variant,
 				  tools, choice, parallel_calls, rfmt, root_opts, grammar, perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
-	std::shared_ptr<GrammarConstraint> gconstraint;
-	if (grammar)
-		gconstraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
-	std::shared_ptr<TokenConstraint> constraint = gconstraint;
 
-	auto job = std::make_shared<PendingJob>();
-	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
+	GenerateRequest base_req;
+	parse_common_sampling(j, base_req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
 	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/false,
-	                            job->req, perr) != 0 ||
-	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, job->req,
+	                            base_req, perr) != 0 ||
+	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, base_req,
 	                         perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
@@ -6384,104 +6977,174 @@ void CinderServer::handle_chat_completions(int fd,
 	uint32_t sys_prefix_len = 0u;
 	if (engine_.tokenizer().format_messages(
 		    engine_.config().arch, messages, true, enable_thinking,
-		    job->req.prompt_ids, &sys_prefix_len, tools_active ? tools_v : nullptr, ctk, &perr) != 0) {
+		    base_req.prompt_ids, &sys_prefix_len, tools_active ? tools_v : nullptr, ctk, &perr) != 0) {
 		send_json_error(fd, 400, perr.empty() ? "failed to render chat template" : perr);
 		return;
 	}
-	job->req.prefix_checkpoint_pos = sys_prefix_len;
+	base_req.prefix_checkpoint_pos = sys_prefix_len;
+	base_req.prompt_cache_key      = extras.prompt_cache_key;
+	base_req.preferred_slot        = extras.id_slot;
 	if ((!ingest.images.empty() || !ingest.videos.empty()) &&
 	    attach_media(engine_.tokenizer(), engine_.vision_config(), ingest.images,
-	                 ingest.details, ingest.videos, ingest.video_details, job->req,
+	                 ingest.details, ingest.videos, ingest.video_details, base_req,
 	                 perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
 	if (!ingest.audios.empty() &&
 	    attach_vlm_audio(engine_.tokenizer(), engine_.audio_vlm_config(), ingest.audios,
-	                     job->req, perr) != 0) {
+	                     base_req, perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
 
-	if (job->req.prompt_ids.empty()) {
+	if (base_req.prompt_ids.empty()) {
 		send_json_error(fd, 400, "formatted prompt is empty");
 		return;
 	}
-	if (job->req.prompt_ids.size() > engine_.options().context_len) {
+	if (base_req.prompt_ids.size() > engine_.options().context_len) {
 		send_json_error(fd, 400, "prompt exceeds server context_len");
 		return;
 	}
-	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+	if (base_req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
 		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
 		return;
 	}
-	if (const int lcode = parse_request_lora_selection(j, job->req, perr); lcode != 0) {
+	if (const int lcode = parse_request_lora_selection(j, base_req, perr); lcode != 0) {
 		send_json_error(fd, lcode, perr,
 		                lcode == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
 
-	job->req.cancel_flag = &job->cancel_flag;
-	job->req.constraint = compose_thinking_constraint(thinking_plan, enable_thinking,
-	                                                  job->req.prompt_ids, constraint);
+	/* Tokenize OpenAI prediction content for n == 1 (n > 1 transparently falls back to normal decode). */
+	if (extras.has_prediction && extras.n == 1u && !extras.prediction_text.empty()) {
+		auto pred_ids = engine_.tokenizer().encode(extras.prediction_text, false);
+		if (pred_ids.size() > engine_.options().context_len)
+			pred_ids.resize(engine_.options().context_len);
+		base_req.prediction_ids = std::move(pred_ids);
+		if (split_reason) {
+			auto close_ids = engine_.tokenizer().encode("</think>", false);
+			if (close_ids.size() == 1u && close_ids[0] >= 0)
+				base_req.prediction_think_close_id = close_ids[0];
+		}
+	}
+
+	const uint64_t comp_seq   = ++req_id_counter_;
+	const std::string comp_id = "chatcmpl-" + std::to_string(comp_seq);
+	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
+
+	const uint32_t n_choices = extras.n;
+	std::vector<std::shared_ptr<PendingJob>> jobs;
+	std::vector<std::shared_ptr<GrammarConstraint>> gconstraints;
+	jobs.reserve(n_choices);
+	gconstraints.reserve(n_choices);
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		auto jptr = std::make_shared<PendingJob>();
+		jptr->req = base_req;
+		if (n_choices > 1u) {
+			jptr->req.has_seed = true;
+			const uint64_t seed_base =
+				base_req.has_seed
+					? base_req.seed
+					: (opts_.engine.seed ^ (comp_seq * 0x9E3779B97F4A7C15ULL));
+			jptr->req.seed = seed_base + static_cast<uint64_t>(ci);
+			if (ci > 0u)
+				jptr->req.preferred_slot = -1;
+		}
+		jptr->req.cancel_flag = &jptr->cancel_flag;
+		std::shared_ptr<GrammarConstraint> gc;
+		if (grammar)
+			gc = std::make_shared<GrammarConstraint>(grammar, token_trie());
+		jptr->req.constraint = compose_thinking_constraint(
+			thinking_plan, enable_thinking, jptr->req.prompt_ids, gc);
+		gconstraints.push_back(std::move(gc));
+		jobs.push_back(std::move(jptr));
+	}
+
 	scope::ScopeHookError scope_err;
-	auto scope_guard = scope_server_
-	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  job->req, job->on_scope_prefill, job->on_scope_token,
-						  scope::is_loopback_peer(fd), &scope_err)
-	    : scope::ScopeServer::RequestHookGuard{};
+	scope::ScopeServer::RequestHookGuard scope_guard;
+	if (scope_server_) {
+		if (n_choices == 1u) {
+			scope_guard = scope_server_->attach_request_hooks(
+				headers, model_alias_, engine_.tokenizer(),
+				jobs[0]->req, jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
+				scope::is_loopback_peer(fd), &scope_err);
+		} else {
+			check_scope_headers_for_multi_choice(headers, scope::is_loopback_peer(fd), scope_err);
+		}
+	}
 	if (scope_err.http_status != 0) {
 		send_json_error(fd, scope_err.http_status, scope_err.detail);
 		return;
 	}
 
-	const std::string comp_id = "chatcmpl-" + std::to_string(++req_id_counter_);
-	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
-	/* Tool calls are split out of the post-reasoning content stream. */
-	ToolCallStreamParser tparser(tool_fmt, &tools);
-	/* Under a tool grammar the output is well formed: no recovery heuristics for malformed calls. */
-	tparser.set_well_formed(grammar != nullptr);
-	std::vector<ParsedToolCall> calls;
-	std::vector<std::string> call_ids;
-	size_t calls_sent = 0u;
-	auto route_content = [&](std::string_view in, std::string &out_content) {
-		if (tools_active)
-			tparser.feed(in, out_content, calls);
-		else
-			out_content.append(in);
-	};
-	auto assign_call_ids = [&]() {
-		if (!parallel_calls && calls.size() > 1u)
-			calls.resize(1u);
-		while (call_ids.size() < calls.size())
-			call_ids.push_back(make_tool_call_id());
+	struct ChatChoiceState {
+		ToolCallStreamParser        tparser;
+		ReasoningStreamParser       rparser;
+		Utf8StreamBuffer            utf8_buf;
+		std::vector<ParsedToolCall> calls;
+		std::vector<std::string>    call_ids;
+		size_t                      calls_sent = 0u;
+		std::string                 full_reasoning;
+		std::string                 full_content;
+		bool                        sent_role = false;
+		std::vector<TokenLogprob>   lp_all;
+		std::vector<TokenLogprob>   lp_pending;
+
+		ChatChoiceState(ToolCallFormat fmt, const std::vector<ToolFunction> *tools_ptr,
+		                bool well_formed, bool split)
+			: tparser(fmt, tools_ptr), rparser(split, false)
+		{
+			tparser.set_well_formed(well_formed);
+		}
 	};
 
-	ReasoningStreamParser rparser(split_reason, false);
-	Utf8StreamBuffer utf8_buf;
+	std::vector<std::unique_ptr<ChatChoiceState>> states;
+	states.reserve(n_choices);
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		states.push_back(std::make_unique<ChatChoiceState>(
+			tool_fmt, &tools, grammar != nullptr, split_reason));
+	}
 	if (!scope_err.edit_reply_prefix.empty()) {
+		auto &st0 = *states[0];
 		for (int32_t tid : scope_err.edit_reply_prefix) {
 			if (tid >= 0 && engine_.tokenizer().is_eos(tid))
 				continue;
-			const std::string whole = utf8_buf.feed(engine_.tokenizer().decode_token(tid));
+			const std::string whole = st0.utf8_buf.feed(engine_.tokenizer().decode_token(tid));
 			if (whole.empty())
 				continue;
-			const ReasoningDelta d = rparser.feed(whole);
+			const ReasoningDelta d = st0.rparser.feed(whole);
 			if (tools_active && !d.content.empty()) {
 				std::string                 discard_text;
 				std::vector<ParsedToolCall> discard_calls;
-				tparser.feed(d.content, discard_text, discard_calls);
+				st0.tparser.feed(d.content, discard_text, discard_calls);
 			}
 		}
 	}
-	std::string full_reasoning;
-	std::string full_content;
-	bool sent_role = false;
-	SseStream sse{fd, job->cancel_flag};
-	std::vector<TokenLogprob> lp_all;     /* non-streaming: the logprobs of every visible token */
-	std::vector<TokenLogprob> lp_pending; /* streaming: collected since the last delta chunk */
 
-	auto send_sse_delta = [&](const std::string &reasoning,
+	std::atomic<bool> sse_cancel{false};
+	SseStream sse{fd, sse_cancel};
+	auto cancel_all_jobs = [&]() {
+		sse_cancel.store(true, std::memory_order_relaxed);
+		for (auto &jp : jobs)
+			jp->cancel_flag.store(true, std::memory_order_relaxed);
+	};
+
+	auto route_content = [&](ChatChoiceState &st, std::string_view in, std::string &out_content) {
+		if (tools_active)
+			st.tparser.feed(in, out_content, st.calls);
+		else
+			out_content.append(in);
+	};
+	auto assign_call_ids = [&](ChatChoiceState &st) {
+		if (!parallel_calls && st.calls.size() > 1u)
+			st.calls.resize(1u);
+		while (st.call_ids.size() < st.calls.size())
+			st.call_ids.push_back(make_tool_call_id());
+	};
+
+	auto send_sse_delta = [&](uint32_t ci,
+				  const std::string &reasoning,
 				  const std::string &content,
 				  const char *finish_reason,
 				  const JsonValue *usage_obj,
@@ -6496,10 +7159,11 @@ void CinderServer::handle_chat_completions(int fd,
 
 		JsonValue choices = JsonValue::make_array();
 		if (usage_obj == nullptr) {
+			auto &st = *states[ci];
 			JsonValue delta = JsonValue::make_object();
-			if (!sent_role) {
+			if (!st.sent_role) {
 				delta["role"] = "assistant";
-				sent_role = true;
+				st.sent_role = true;
 			}
 			if (!reasoning.empty())
 				delta["reasoning_content"] = reasoning;
@@ -6509,12 +7173,12 @@ void CinderServer::handle_chat_completions(int fd,
 				delta["tool_calls"] = *tool_calls;
 
 			JsonValue ch = JsonValue::make_object();
-			ch["index"]         = 0;
+			ch["index"]         = static_cast<int64_t>(ci);
 			ch["delta"]         = std::move(delta);
 			ch["finish_reason"] = finish_reason ? JsonValue(finish_reason) : JsonValue(nullptr);
-			if (!lp_pending.empty()) {
-				ch["logprobs"] = chat_logprobs_json(engine_.tokenizer(), lp_pending);
-				lp_pending.clear();
+			if (!st.lp_pending.empty()) {
+				ch["logprobs"] = chat_logprobs_json(engine_.tokenizer(), st.lp_pending);
+				st.lp_pending.clear();
 			}
 			choices.push_back(std::move(ch));
 		}
@@ -6522,55 +7186,65 @@ void CinderServer::handle_chat_completions(int fd,
 		if (usage_obj != nullptr)
 			chunk["usage"] = *usage_obj;
 		(void)sse.send_json(chunk);
+		if (!sse.ok)
+			cancel_all_jobs();
 	};
 
-	/* Stream each completed tool call once (id, type, name and full arguments in one delta). */
-	auto flush_tool_calls = [&]() {
-		assign_call_ids();
-		for (; calls_sent < calls.size(); calls_sent++) {
+	auto flush_tool_calls = [&](uint32_t ci) {
+		auto &st = *states[ci];
+		assign_call_ids(st);
+		for (; st.calls_sent < st.calls.size(); st.calls_sent++) {
 			JsonValue arr = JsonValue::make_array();
-			arr.push_back(tool_call_json(calls[calls_sent], call_ids[calls_sent],
-						     static_cast<int64_t>(calls_sent)));
-			send_sse_delta("", "", nullptr, nullptr, &arr);
+			arr.push_back(tool_call_json(st.calls[st.calls_sent], st.call_ids[st.calls_sent],
+						     static_cast<int64_t>(st.calls_sent)));
+			send_sse_delta(ci, "", "", nullptr, nullptr, &arr);
 		}
 	};
 
-	job->on_logprob = [&](int32_t, const TokenLogprob &lp) {
-		if (stream)
-			lp_pending.push_back(lp);
-		else
-			lp_all.push_back(lp);
-	};
-
-	job->on_token = [&](int32_t tok_id, const std::string &piece) {
-		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
-			return;
-		if (peer_disconnected(fd)) {
-			job->cancel_flag.store(true, std::memory_order_relaxed);
-			sse.ok = false;
-			return;
-		}
-		std::string safe = utf8_buf.feed(piece);
-		if (!safe.empty()) {
-			ReasoningDelta d = rparser.feed(safe);
-			if (stream) {
-				std::string content;
-				route_content(d.content, content);
-				if (!d.reasoning.empty() || !content.empty())
-					send_sse_delta(d.reasoning, content, nullptr, nullptr);
-				flush_tool_calls();
-			} else {
-				full_reasoning.append(d.reasoning);
-				route_content(d.content, full_content);
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		jobs[ci]->on_logprob = [&, ci](int32_t, const TokenLogprob &lp) {
+			if (stream)
+				states[ci]->lp_pending.push_back(lp);
+			else
+				states[ci]->lp_all.push_back(lp);
+		};
+		jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
+			if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
+				return;
+			if (peer_disconnected(fd)) {
+				sse.ok = false;
+				cancel_all_jobs();
+				return;
 			}
-		}
-	};
+			auto &st = *states[ci];
+			std::string safe = st.utf8_buf.feed(piece);
+			if (!safe.empty()) {
+				ReasoningDelta d = st.rparser.feed(safe);
+				if (stream) {
+					std::string content;
+					route_content(st, d.content, content);
+					if (!d.reasoning.empty() || !content.empty())
+						send_sse_delta(ci, d.reasoning, content, nullptr, nullptr);
+					flush_tool_calls(ci);
+				} else {
+					st.full_reasoning.append(d.reasoning);
+					route_content(st, d.content, st.full_content);
+				}
+			}
+		};
+	}
 
+	std::function<bool()> ka_fn;
 	if (stream) {
-		job->on_keepalive = [&]() { return sse.send_keepalive_comment(); };
+		ka_fn = [&]() {
+			const bool ok = sse.send_keepalive_comment();
+			if (!ok)
+				cancel_all_jobs();
+			return ok;
+		};
 		if (return_progress) {
-			job->on_prefill = [&](const PrefillEvent &ev,
-			                      std::chrono::steady_clock::time_point queued_at) {
+			jobs[0]->on_prefill = [&](const PrefillEvent &ev,
+			                          std::chrono::steady_clock::time_point queued_at) {
 				JsonValue chunk = JsonValue::make_object();
 				chunk["id"] = comp_id;
 				chunk["object"] = "chat.completion.chunk";
@@ -6587,110 +7261,125 @@ void CinderServer::handle_chat_completions(int fd,
 					ev.total, ev.cached, ev.processed,
 					std::chrono::duration<double, std::milli>(ev.at - queued_at)
 						.count());
-				(void)sse.send_json(chunk);
+				if (!sse.send_json(chunk))
+					cancel_all_jobs();
 			};
 		}
 	}
 
 	std::string reject_msg;
-	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
+	if (int rej = enqueue_and_wait_many(fd, jobs, reject_msg, ka_fn); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
 		return;
 	}
 
-	if (job->stats.cancelled || job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
-		sse.finish_eof();
-		return;
-	}
-	if (job->rc != 0) {
-		const int code = (job->rc == -ENOENT)
-		                         ? 404
-		                         : ((job->rc == -ENOSPC || job->rc == -EINVAL) ? 400 : 500);
-		const char *type =
-			(code == 404) ? "not_found_error"
-				      : ((code == 400) ? "invalid_request_error" : "server_error");
-		std::string msg = job->err;
-		if (msg.empty())
-			msg = (job->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
-			                           : "generation failed";
-		if (!sse.started)
-			send_json_error(fd, code, msg, type);
-		else
-			sse.send_error_and_finish(msg, type);
-		return;
-	}
-	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty "stop". */
-	if (gconstraint && gconstraint->overflowed()) {
-		const std::string msg =
-			"the response_format / tool grammar exceeded the decoder's parse-state "
-			"limit; "
-			"simplify the schema (fewer anyOf branches or optional properties)";
-		if (!sse.started)
-			send_json_error(fd, 500, msg, "server_error");
-		else
-			sse.send_error_and_finish(msg, "server_error");
-		return;
-	}
-
-	ReasoningDelta tail;
-	{
-		std::string u8_rem = utf8_buf.finish();
-		if (!u8_rem.empty()) {
-			ReasoningDelta d = rparser.feed(u8_rem);
-			tail.reasoning.append(d.reasoning);
-			tail.content.append(d.content);
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		const auto &jp = jobs[ci];
+		if (jp->stats.cancelled || jp->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
+			sse.finish_eof();
+			return;
+		}
+		if (jp->rc != 0) {
+			const int code = (jp->rc == -ENOENT)
+			                         ? 404
+			                         : ((jp->rc == -ENOSPC || jp->rc == -EINVAL) ? 400 : 500);
+			const char *type =
+				(code == 404) ? "not_found_error"
+					      : ((code == 400) ? "invalid_request_error" : "server_error");
+			std::string msg = jp->err;
+			if (msg.empty())
+				msg = (jp->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
+				                          : "generation failed";
+			if (!sse.started)
+				send_json_error(fd, code, msg, type);
+			else
+				sse.send_error_and_finish(msg, type);
+			return;
+		}
+		if (gconstraints[ci] && gconstraints[ci]->overflowed()) {
+			const std::string msg =
+				"the response_format / tool / GBNF grammar exceeded the decoder's parse-state "
+				"limit; simplify the grammar or schema";
+			if (!sse.started)
+				send_json_error(fd, 500, msg, "server_error");
+			else
+				sse.send_error_and_finish(msg, "server_error");
+			return;
 		}
 	}
-	ReasoningDelta fin = rparser.finish();
-	tail.reasoning.append(fin.reasoning);
-	tail.content.append(fin.content);
-	std::string tail_content;
-	route_content(tail.content, tail_content);
-	if (tools_active)
-		tparser.finish(tail_content, calls);
-	assign_call_ids();
-	if (!calls.empty())
-		tool_calls_total_.fetch_add(calls.size(), std::memory_order_relaxed);
-	const char *finish_reason = compute_finish_reason(job->req, job->stats, engine_.tokenizer());
-	if (!calls.empty() && std::strcmp(finish_reason, "stop") == 0)
-		finish_reason = "tool_calls";
-	JsonValue usage = build_usage_json(job->stats);
+
+	uint64_t total_comp_tokens = 0u;
+	std::vector<const char *> finish_reasons(n_choices, "stop");
+	std::vector<ReasoningDelta> tails(n_choices);
+	std::vector<std::string> tail_contents(n_choices);
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		auto &st = *states[ci];
+		total_comp_tokens += jobs[ci]->stats.generated_tokens;
+		{
+			std::string u8_rem = st.utf8_buf.finish();
+			if (!u8_rem.empty()) {
+				ReasoningDelta d = st.rparser.feed(u8_rem);
+				tails[ci].reasoning.append(d.reasoning);
+				tails[ci].content.append(d.content);
+			}
+		}
+		ReasoningDelta fin = st.rparser.finish();
+		tails[ci].reasoning.append(fin.reasoning);
+		tails[ci].content.append(fin.content);
+		route_content(st, tails[ci].content, tail_contents[ci]);
+		if (tools_active)
+			st.tparser.finish(tail_contents[ci], st.calls);
+		assign_call_ids(st);
+		if (!st.calls.empty())
+			tool_calls_total_.fetch_add(st.calls.size(), std::memory_order_relaxed);
+		const char *fr = compute_finish_reason(jobs[ci]->req, jobs[ci]->stats, engine_.tokenizer());
+		if (!st.calls.empty() && std::strcmp(fr, "stop") == 0)
+			fr = "tool_calls";
+		finish_reasons[ci] = fr;
+	}
+	JsonValue usage = build_usage_json(jobs[0]->stats, extras.has_prediction, total_comp_tokens);
 
 	if (stream) {
-		if (!tail.reasoning.empty() || !tail_content.empty())
-			send_sse_delta(tail.reasoning, tail_content, nullptr, nullptr);
-		flush_tool_calls();
-		send_sse_delta("", "", finish_reason, nullptr);
+		for (uint32_t ci = 0u; ci < n_choices; ci++) {
+			if (!tails[ci].reasoning.empty() || !tail_contents[ci].empty())
+				send_sse_delta(ci, tails[ci].reasoning, tail_contents[ci], nullptr, nullptr);
+			flush_tool_calls(ci);
+			send_sse_delta(ci, "", "", finish_reasons[ci], nullptr);
+		}
 		if (include_usage)
-			send_sse_delta("", "", nullptr, &usage);
+			send_sse_delta(0u, "", "", nullptr, &usage);
 		sse.finish_done();
 		return;
 	}
 
-	full_reasoning.append(tail.reasoning);
-	full_content.append(tail_content);
-
-	JsonValue msg = JsonValue::make_object();
-	msg["role"]    = "assistant";
-	msg["content"] = (full_content.empty() && !calls.empty()) ? JsonValue(nullptr) : JsonValue(full_content);
-	if (!full_reasoning.empty())
-		msg["reasoning_content"] = full_reasoning;
-	if (!calls.empty()) {
-		JsonValue arr = JsonValue::make_array();
-		for (size_t k = 0; k < calls.size(); k++)
-			arr.push_back(tool_call_json(calls[k], call_ids[k], -1));
-		msg["tool_calls"] = std::move(arr);
-	}
-
-	JsonValue ch = JsonValue::make_object();
-	ch["index"]         = 0;
-	ch["message"]       = std::move(msg);
-	ch["finish_reason"] = finish_reason;
-	if (job->req.include_logprobs)
-		ch["logprobs"] = chat_logprobs_json(engine_.tokenizer(), lp_all);
-
 	JsonValue choices = JsonValue::make_array();
-	choices.push_back(std::move(ch));
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		auto &st = *states[ci];
+		st.full_reasoning.append(tails[ci].reasoning);
+		st.full_content.append(tail_contents[ci]);
+
+		JsonValue msg = JsonValue::make_object();
+		msg["role"]    = "assistant";
+		msg["content"] = (st.full_content.empty() && !st.calls.empty())
+		                         ? JsonValue(nullptr)
+		                         : JsonValue(st.full_content);
+		if (!st.full_reasoning.empty())
+			msg["reasoning_content"] = st.full_reasoning;
+		if (!st.calls.empty()) {
+			JsonValue arr = JsonValue::make_array();
+			for (size_t k = 0; k < st.calls.size(); k++)
+				arr.push_back(tool_call_json(st.calls[k], st.call_ids[k], -1));
+			msg["tool_calls"] = std::move(arr);
+		}
+
+		JsonValue ch = JsonValue::make_object();
+		ch["index"]         = static_cast<int64_t>(ci);
+		ch["message"]       = std::move(msg);
+		ch["finish_reason"] = finish_reasons[ci];
+		if (jobs[ci]->req.include_logprobs)
+			ch["logprobs"] = chat_logprobs_json(engine_.tokenizer(), st.lp_all);
+		choices.push_back(std::move(ch));
+	}
 
 	JsonValue resp = JsonValue::make_object();
 	resp["id"]      = comp_id;
@@ -6735,68 +7424,133 @@ void CinderServer::handle_completions(int fd,
 			include_usage = iu->as_bool(false);
 	}
 
-	auto job = std::make_shared<PendingJob>();
-	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
 	std::string sampling_err;
+	Ws6aRequestExtras extras;
+	if (parse_ws6a_request_extras(j, engine_.max_batch_slots(), /*allow_prediction=*/false,
+	                              extras, sampling_err) != 0) {
+		send_json_error(fd, 400, sampling_err);
+		return;
+	}
+	std::shared_ptr<const Grammar> grammar;
+	if (!extras.grammar.empty()) {
+		auto g = std::make_shared<Grammar>();
+		GbnfCompileOptions gopts;
+		if (build_gbnf_grammar(extras.grammar, *g, &sampling_err, gopts) != 0) {
+			send_json_error(fd, 400, sampling_err);
+			return;
+		}
+		grammar = std::move(g);
+	}
+
+	GenerateRequest base_req;
+	parse_common_sampling(j, base_req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
 	OpenAiSamplerFields sampler_in;
 	bool return_progress = false;
 	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/true,
-	                            job->req, sampling_err) != 0 ||
+	                            base_req, sampling_err) != 0 ||
 	    parse_openai_sampler_fields(j, sampler_in, sampling_err) != 0 ||
-	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, job->req,
+	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, base_req,
 	                         sampling_err) != 0 ||
 	    parse_return_progress(j, return_progress, sampling_err) != 0) {
 		send_json_error(fd, 400, sampling_err);
 		return;
 	}
-	if (job->req.include_logprobs && echo) {
+	if (base_req.include_logprobs && echo) {
 		send_json_error(fd, 400, "'logprobs' cannot be combined with 'echo' (prompt logprobs are not available)");
 		return;
 	}
-	job->req.prompt_ids = engine_.tokenizer().encode(prompt_text, false);
-	if (job->req.prompt_ids.empty()) {
+	base_req.prompt_ids       = engine_.tokenizer().encode(prompt_text, false);
+	base_req.prompt_cache_key = extras.prompt_cache_key;
+	base_req.preferred_slot   = extras.id_slot;
+	if (base_req.prompt_ids.empty()) {
 		send_json_error(fd, 400, "prompt tokenized to empty sequence");
 		return;
 	}
-	if (job->req.prompt_ids.size() > engine_.options().context_len) {
+	if (base_req.prompt_ids.size() > engine_.options().context_len) {
 		send_json_error(fd, 400, "prompt exceeds server context_len");
 		return;
 	}
-	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+	if (base_req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
 		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
 		return;
 	}
-	if (const int lcode = parse_request_lora_selection(j, job->req, sampling_err); lcode != 0) {
+	if (const int lcode = parse_request_lora_selection(j, base_req, sampling_err); lcode != 0) {
 		send_json_error(fd, lcode, sampling_err,
 		                lcode == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
 
-	job->req.cancel_flag = &job->cancel_flag;
+	const uint64_t comp_seq   = ++req_id_counter_;
+	const std::string comp_id = "cmpl-" + std::to_string(comp_seq);
+	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
+
+	const uint32_t n_choices = extras.n;
+	std::vector<std::shared_ptr<PendingJob>> jobs;
+	std::vector<std::shared_ptr<GrammarConstraint>> gconstraints;
+	jobs.reserve(n_choices);
+	gconstraints.reserve(n_choices);
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		auto jptr = std::make_shared<PendingJob>();
+		jptr->req = base_req;
+		if (n_choices > 1u) {
+			jptr->req.has_seed = true;
+			const uint64_t seed_base =
+				base_req.has_seed
+					? base_req.seed
+					: (opts_.engine.seed ^ (comp_seq * 0x9E3779B97F4A7C15ULL));
+			jptr->req.seed = seed_base + static_cast<uint64_t>(ci);
+			if (ci > 0u)
+				jptr->req.preferred_slot = -1;
+		}
+		jptr->req.cancel_flag = &jptr->cancel_flag;
+		std::shared_ptr<GrammarConstraint> gc;
+		if (grammar)
+			gc = std::make_shared<GrammarConstraint>(grammar, token_trie());
+		jptr->req.constraint = gc;
+		gconstraints.push_back(std::move(gc));
+		jobs.push_back(std::move(jptr));
+	}
+
 	scope::ScopeHookError scope_err;
-	auto scope_guard = scope_server_
-	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  job->req, job->on_scope_prefill, job->on_scope_token,
-						  scope::is_loopback_peer(fd), &scope_err)
-	    : scope::ScopeServer::RequestHookGuard{};
+	scope::ScopeServer::RequestHookGuard scope_guard;
+	if (scope_server_) {
+		if (n_choices == 1u) {
+			scope_guard = scope_server_->attach_request_hooks(
+				headers, model_alias_, engine_.tokenizer(),
+				jobs[0]->req, jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
+				scope::is_loopback_peer(fd), &scope_err);
+		} else {
+			check_scope_headers_for_multi_choice(headers, scope::is_loopback_peer(fd), scope_err);
+		}
+	}
 	if (scope_err.http_status != 0) {
 		send_json_error(fd, scope_err.http_status, scope_err.detail);
 		return;
 	}
 
-	const std::string comp_id = "cmpl-" + std::to_string(++req_id_counter_);
-	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
+	const std::string echo_prompt = echo ? (scope_err.edited ? engine_.tokenizer().decode(jobs[0]->req.prompt_ids) : prompt_text) : "";
+	struct CompletionChoiceState {
+		Utf8StreamBuffer          utf8_buf;
+		std::string               full_text;
+		bool                      echo_sent = false;
+		std::vector<TokenLogprob> lp_all;
+		std::vector<TokenLogprob> lp_pending;
+		size_t                    lp_text_offset = 0u;
+	};
+	std::vector<CompletionChoiceState> states(n_choices);
+	for (auto &st : states)
+		st.full_text = echo_prompt;
 
-	Utf8StreamBuffer utf8_buf;
-	const std::string echo_prompt = echo ? (scope_err.edited ? engine_.tokenizer().decode(job->req.prompt_ids) : prompt_text) : "";
-	std::string       full_text   = echo_prompt;
-	bool echo_sent = false;
-	SseStream sse{fd, job->cancel_flag};
-	std::vector<TokenLogprob> lp_all;
-	std::vector<TokenLogprob> lp_pending;
-	size_t lp_text_offset = 0u; /* running character offset of the logprob tokens in the completion text */
+	std::atomic<bool> sse_cancel{false};
+	SseStream sse{fd, sse_cancel};
+	auto cancel_all_jobs = [&]() {
+		sse_cancel.store(true, std::memory_order_relaxed);
+		for (auto &jp : jobs)
+			jp->cancel_flag.store(true, std::memory_order_relaxed);
+	};
 
-	auto send_sse_text = [&](const std::string &txt,
+	auto send_sse_text = [&](uint32_t ci,
+				 const std::string &txt,
 				 const char *finish_reason,
 				 const JsonValue *usage_obj) {
 		if (!sse.ok)
@@ -6809,13 +7563,14 @@ void CinderServer::handle_completions(int fd,
 
 		JsonValue choices = JsonValue::make_array();
 		if (usage_obj == nullptr) {
+			auto &st = states[ci];
 			JsonValue ch = JsonValue::make_object();
-			ch["index"]         = 0;
+			ch["index"]         = static_cast<int64_t>(ci);
 			ch["text"]          = txt;
 			ch["finish_reason"] = finish_reason ? JsonValue(finish_reason) : JsonValue(nullptr);
-			if (!lp_pending.empty()) {
-				ch["logprobs"] = completion_logprobs_json(engine_.tokenizer(), lp_pending, lp_text_offset);
-				lp_pending.clear();
+			if (!st.lp_pending.empty()) {
+				ch["logprobs"] = completion_logprobs_json(engine_.tokenizer(), st.lp_pending, st.lp_text_offset);
+				st.lp_pending.clear();
 			}
 			choices.push_back(std::move(ch));
 		}
@@ -6823,41 +7578,51 @@ void CinderServer::handle_completions(int fd,
 		if (usage_obj != nullptr)
 			chunk["usage"] = *usage_obj;
 		(void)sse.send_json(chunk);
+		if (!sse.ok)
+			cancel_all_jobs();
 	};
 
-	job->on_logprob = [&](int32_t, const TokenLogprob &lp) {
-		if (stream)
-			lp_pending.push_back(lp);
-		else
-			lp_all.push_back(lp);
-	};
-
-	job->on_token = [&](int32_t tok_id, const std::string &piece) {
-		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
-			return;
-		if (peer_disconnected(fd)) {
-			job->cancel_flag.store(true, std::memory_order_relaxed);
-			sse.ok = false;
-			return;
-		}
-		if (stream) {
-			if (echo && !echo_sent) {
-				echo_sent = true;
-				send_sse_text(echo_prompt, nullptr, nullptr);
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		jobs[ci]->on_logprob = [&, ci](int32_t, const TokenLogprob &lp) {
+			if (stream)
+				states[ci].lp_pending.push_back(lp);
+			else
+				states[ci].lp_all.push_back(lp);
+		};
+		jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
+			if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
+				return;
+			if (peer_disconnected(fd)) {
+				sse.ok = false;
+				cancel_all_jobs();
+				return;
 			}
-			std::string safe = utf8_buf.feed(piece);
-			if (!safe.empty())
-				send_sse_text(safe, nullptr, nullptr);
-		} else {
-			full_text.append(piece);
-		}
-	};
+			auto &st = states[ci];
+			if (stream) {
+				if (echo && !st.echo_sent) {
+					st.echo_sent = true;
+					send_sse_text(ci, echo_prompt, nullptr, nullptr);
+				}
+				std::string safe = st.utf8_buf.feed(piece);
+				if (!safe.empty())
+					send_sse_text(ci, safe, nullptr, nullptr);
+			} else {
+				st.full_text.append(piece);
+			}
+		};
+	}
 
+	std::function<bool()> ka_fn;
 	if (stream) {
-		job->on_keepalive = [&]() { return sse.send_keepalive_comment(); };
+		ka_fn = [&]() {
+			const bool ok = sse.send_keepalive_comment();
+			if (!ok)
+				cancel_all_jobs();
+			return ok;
+		};
 		if (return_progress) {
-			job->on_prefill = [&](const PrefillEvent &ev,
-			                      std::chrono::steady_clock::time_point queued_at) {
+			jobs[0]->on_prefill = [&](const PrefillEvent &ev,
+			                          std::chrono::steady_clock::time_point queued_at) {
 				JsonValue chunk = JsonValue::make_object();
 				chunk["id"] = comp_id;
 				chunk["object"] = "text_completion";
@@ -6874,66 +7639,90 @@ void CinderServer::handle_completions(int fd,
 					ev.total, ev.cached, ev.processed,
 					std::chrono::duration<double, std::milli>(ev.at - queued_at)
 						.count());
-				(void)sse.send_json(chunk);
+				if (!sse.send_json(chunk))
+					cancel_all_jobs();
 			};
 		}
 	}
 
 	std::string reject_msg;
-	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
+	if (int rej = enqueue_and_wait_many(fd, jobs, reject_msg, ka_fn); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
 		return;
 	}
 
-	if (job->stats.cancelled || job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
-		sse.finish_eof();
-		return;
-	}
-	if (job->rc != 0) {
-		const int code = (job->rc == -ENOENT)
-		                         ? 404
-		                         : ((job->rc == -ENOSPC || job->rc == -EINVAL) ? 400 : 500);
-		const char *type =
-			(code == 404) ? "not_found_error"
-				      : ((code == 400) ? "invalid_request_error" : "server_error");
-		std::string msg = job->err;
-		if (msg.empty())
-			msg = (job->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
-			                           : "generation failed";
-		if (!sse.started)
-			send_json_error(fd, code, msg, type);
-		else
-			sse.send_error_and_finish(msg, type);
-		return;
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		const auto &jp = jobs[ci];
+		if (jp->stats.cancelled || jp->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
+			sse.finish_eof();
+			return;
+		}
+		if (jp->rc != 0) {
+			const int code = (jp->rc == -ENOENT)
+			                         ? 404
+			                         : ((jp->rc == -ENOSPC || jp->rc == -EINVAL) ? 400 : 500);
+			const char *type =
+				(code == 404) ? "not_found_error"
+					      : ((code == 400) ? "invalid_request_error" : "server_error");
+			std::string msg = jp->err;
+			if (msg.empty())
+				msg = (jp->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
+				                          : "generation failed";
+			if (!sse.started)
+				send_json_error(fd, code, msg, type);
+			else
+				sse.send_error_and_finish(msg, type);
+			return;
+		}
+		if (gconstraints[ci] && gconstraints[ci]->overflowed()) {
+			const std::string msg =
+				"the GBNF grammar exceeded the decoder's parse-state limit; simplify the grammar";
+			if (!sse.started)
+				send_json_error(fd, 500, msg, "server_error");
+			else
+				sse.send_error_and_finish(msg, "server_error");
+			return;
+		}
 	}
 
-	const char *finish_reason = compute_finish_reason(job->req, job->stats, engine_.tokenizer());
-	JsonValue usage = build_usage_json(job->stats);
+	uint64_t total_comp_tokens = 0u;
+	std::vector<const char *> finish_reasons(n_choices, "stop");
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		total_comp_tokens += jobs[ci]->stats.generated_tokens;
+		finish_reasons[ci] = compute_finish_reason(jobs[ci]->req, jobs[ci]->stats, engine_.tokenizer());
+	}
+	JsonValue usage = build_usage_json(jobs[0]->stats, /*include_prediction_details=*/false,
+	                                   total_comp_tokens);
 
 	if (stream) {
-		if (echo && !echo_sent) {
-			echo_sent = true;
-			send_sse_text(echo_prompt, nullptr, nullptr);
+		for (uint32_t ci = 0u; ci < n_choices; ci++) {
+			auto &st = states[ci];
+			if (echo && !st.echo_sent) {
+				st.echo_sent = true;
+				send_sse_text(ci, echo_prompt, nullptr, nullptr);
+			}
+			std::string u8_rem = st.utf8_buf.finish();
+			if (!u8_rem.empty())
+				send_sse_text(ci, u8_rem, nullptr, nullptr);
+			send_sse_text(ci, "", finish_reasons[ci], nullptr);
 		}
-		std::string u8_rem = utf8_buf.finish();
-		if (!u8_rem.empty())
-			send_sse_text(u8_rem, nullptr, nullptr);
-		send_sse_text("", finish_reason, nullptr);
 		if (include_usage)
-			send_sse_text("", nullptr, &usage);
+			send_sse_text(0u, "", nullptr, &usage);
 		sse.finish_done();
 		return;
 	}
 
-	JsonValue ch = JsonValue::make_object();
-	ch["index"]         = 0;
-	ch["text"]          = full_text;
-	ch["finish_reason"] = finish_reason;
-	if (job->req.include_logprobs)
-		ch["logprobs"] = completion_logprobs_json(engine_.tokenizer(), lp_all, lp_text_offset);
-
 	JsonValue choices = JsonValue::make_array();
-	choices.push_back(std::move(ch));
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		auto &st = states[ci];
+		JsonValue ch = JsonValue::make_object();
+		ch["index"]         = static_cast<int64_t>(ci);
+		ch["text"]          = st.full_text;
+		ch["finish_reason"] = finish_reasons[ci];
+		if (jobs[ci]->req.include_logprobs)
+			ch["logprobs"] = completion_logprobs_json(engine_.tokenizer(), st.lp_all, st.lp_text_offset);
+		choices.push_back(std::move(ch));
+	}
 
 	JsonValue resp = JsonValue::make_object();
 	resp["id"]      = comp_id;
@@ -7271,8 +8060,57 @@ void CinderServer::handle_responses(int fd,
 		return;
 	}
 
+	const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+	std::shared_ptr<const StoredResponseRecord> prev_rec;
+	std::vector<ChatMessage> chained_messages;
+	const std::vector<ChatMessage> *effective_messages = &p.messages;
+	if (!p.previous_response_id.empty()) {
+		if (responses_store_)
+			prev_rec = responses_store_->get(p.previous_response_id, now_sec);
+		if (!prev_rec) {
+			JsonValue eo = JsonValue::make_object();
+			eo["message"] = "Previous response not found: " + p.previous_response_id;
+			eo["type"]    = "invalid_request_error";
+			eo["code"]    = "response_not_found";
+			JsonValue root = JsonValue::make_object();
+			root["error"] = std::move(eo);
+			send_http_response(fd, 404, "application/json", json_stringify(root));
+			return;
+		}
+		bool prev_has_media = false;
+		for (const auto &msg : prev_rec->conversation_messages) {
+			for (const auto &part : msg.parts) {
+				if (part.kind != ChatContentPart::Kind::Text) {
+					prev_has_media = true;
+					break;
+				}
+			}
+			if (prev_has_media)
+				break;
+		}
+		if (prev_has_media) {
+			send_json_error(fd, 400,
+			                "previous_response_id chaining is not supported for responses "
+			                "containing image, video, or audio inputs; resend media items in 'input'");
+			return;
+		}
+		if (!p.instructions.empty()) {
+			ChatMessage sm;
+			sm.role    = "system";
+			sm.content = p.instructions;
+			chained_messages.push_back(std::move(sm));
+		}
+		chained_messages.insert(chained_messages.end(),
+		                        prev_rec->conversation_messages.begin(),
+		                        prev_rec->conversation_messages.end());
+		chained_messages.insert(chained_messages.end(),
+		                        p.turn_messages.begin(),
+		                        p.turn_messages.end());
+		effective_messages = &chained_messages;
+	}
+
 	AdapterJobSpec spec;
-	spec.messages            = &p.messages;
+	spec.messages            = effective_messages;
 	spec.tools               = &p.tools;
 	spec.chat_tools          = &p.chat_tools;
 	spec.tool_choice         = p.tool_choice;
@@ -7282,6 +8120,8 @@ void CinderServer::handle_responses(int fd,
 	spec.videos = &p.videos;
 	spec.video_details = &p.video_details;
 	spec.audios = &p.audios;
+	spec.prompt_cache_key = p.prompt_cache_key;
+	spec.gbnf_grammar     = p.grammar;
 	if (p.text_format.kind == ResponsesTextFormat::Kind::JsonObject) {
 		spec.format.kind = ResponseFormat::Kind::JsonObject;
 	} else if (p.text_format.kind == ResponsesTextFormat::Kind::JsonSchema) {
@@ -7401,12 +8241,413 @@ void CinderServer::handle_responses(int fd,
 		tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
 	const ResponsesUsage usage =
 		responses_usage(st.prompt_tokens, st.cached_prompt_tokens, st.generated_tokens, router.reasoning_tokens());
-	emit(builder.finish(hit_length, usage));
+	const std::string finish_frames = builder.finish(hit_length, usage);
+	const std::string final_json    = builder.response_json();
+	if (p.store && responses_store_ && responses_store_->enabled()) {
+		StoredResponseRecord rec;
+		rec.id                   = builder.id();
+		rec.previous_response_id = p.previous_response_id;
+		rec.model                = model_alias_;
+		rec.created_at           = now_sec;
+		rec.response_json        = final_json;
+		if (prev_rec) {
+			rec.conversation_messages = prev_rec->conversation_messages;
+		}
+		rec.conversation_messages.insert(rec.conversation_messages.end(),
+		                                 p.turn_messages.begin(),
+		                                 p.turn_messages.end());
+		rec.conversation_messages.push_back(
+			responses_items_to_assistant_message(builder.items()));
+		rec.input_items = p.input_items;
+		(void)responses_store_->put(std::move(rec), static_cast<int64_t>(std::time(nullptr)));
+	}
+	emit(finish_frames);
 	if (p.stream) {
 		sse.finish_eof();
 		return;
 	}
-	send_http_response(fd, 200, "application/json", builder.response_json());
+	send_http_response(fd, 200, "application/json", final_json);
+}
+
+void CinderServer::handle_responses_get(int fd, const std::string &id)
+{
+	auto send_not_found = [&]() {
+		JsonValue eo = JsonValue::make_object();
+		eo["message"] = "Response not found: " + id;
+		eo["type"]    = "invalid_request_error";
+		eo["code"]    = "response_not_found";
+		JsonValue root = JsonValue::make_object();
+		root["error"] = std::move(eo);
+		send_http_response(fd, 404, "application/json", json_stringify(root));
+	};
+	if (!responses_store_ || id.empty()) {
+		send_not_found();
+		return;
+	}
+	auto rec = responses_store_->get(id, static_cast<int64_t>(std::time(nullptr)));
+	if (!rec) {
+		send_not_found();
+		return;
+	}
+	send_http_response(fd, 200, "application/json", rec->response_json);
+}
+
+void CinderServer::handle_responses_delete(int fd, const std::string &id)
+{
+	if (!responses_store_ || id.empty() || !responses_store_->erase(id)) {
+		JsonValue eo = JsonValue::make_object();
+		eo["message"] = "Response not found: " + id;
+		eo["type"]    = "invalid_request_error";
+		eo["code"]    = "response_not_found";
+		JsonValue root = JsonValue::make_object();
+		root["error"] = std::move(eo);
+		send_http_response(fd, 404, "application/json", json_stringify(root));
+		return;
+	}
+	JsonValue resp = JsonValue::make_object();
+	resp["id"]      = id;
+	resp["object"]  = "response.deleted";
+	resp["deleted"] = true;
+	send_http_response(fd, 200, "application/json", json_stringify(resp));
+}
+
+void CinderServer::handle_responses_input_items(int fd, const std::string &id,
+                                                const std::string &query)
+{
+	auto send_not_found = [&]() {
+		JsonValue eo = JsonValue::make_object();
+		eo["message"] = "Response not found: " + id;
+		eo["type"]    = "invalid_request_error";
+		eo["code"]    = "response_not_found";
+		JsonValue root = JsonValue::make_object();
+		root["error"] = std::move(eo);
+		send_http_response(fd, 404, "application/json", json_stringify(root));
+	};
+	if (!responses_store_ || id.empty()) {
+		send_not_found();
+		return;
+	}
+	auto rec = responses_store_->get(id, static_cast<int64_t>(std::time(nullptr)));
+	if (!rec) {
+		send_not_found();
+		return;
+	}
+
+	size_t limit = 20u;
+	std::string limit_s;
+	if (find_query_param(query, "limit", limit_s)) {
+		bool digits_ok = !limit_s.empty();
+		for (char c : limit_s) {
+			if (c < '0' || c > '9') {
+				digits_ok = false;
+				break;
+			}
+		}
+		unsigned long v = 0ul;
+		if (digits_ok) {
+			char *endp = nullptr;
+			errno = 0;
+			v = std::strtoul(limit_s.c_str(), &endp, 10);
+			if (errno != 0 || !endp || *endp != '\0' || v < 1ul || v > 100ul)
+				digits_ok = false;
+		}
+		if (!digits_ok) {
+			send_json_error(fd, 400, "'limit' must be an integer between 1 and 100");
+			return;
+		}
+		limit = static_cast<size_t>(v);
+	}
+	bool asc = false;
+	std::string order_s;
+	if (find_query_param(query, "order", order_s)) {
+		if (order_s == "asc") {
+			asc = true;
+		} else if (order_s == "desc") {
+			asc = false;
+		} else {
+			send_json_error(fd, 400, "'order' must be \"asc\" or \"desc\"");
+			return;
+		}
+	}
+	std::string after_s;
+	const bool has_after = find_query_param(query, "after", after_s);
+	if (has_after && after_s.empty()) {
+		send_json_error(fd, 400, "'after' must not be empty");
+		return;
+	}
+	std::string before_s;
+	const bool has_before = find_query_param(query, "before", before_s);
+	if (has_before && before_s.empty()) {
+		send_json_error(fd, 400, "'before' must not be empty");
+		return;
+	}
+
+	std::vector<JsonValue> ordered = rec->input_items;
+	if (!asc)
+		std::reverse(ordered.begin(), ordered.end());
+	size_t start_idx = 0u;
+	size_t end_idx   = ordered.size();
+	if (has_after) {
+		size_t found = ordered.size();
+		for (size_t i = 0u; i < ordered.size(); i++) {
+			if (const JsonValue *iv = ordered[i].find("id");
+			    iv && iv->is_string() && iv->as_string() == after_s) {
+				found = i;
+				break;
+			}
+		}
+		if (found == ordered.size()) {
+			send_json_error(fd, 400, "unknown 'after' cursor: " + after_s);
+			return;
+		}
+		start_idx = found + 1u;
+	}
+	if (has_before) {
+		size_t found = ordered.size();
+		for (size_t i = 0u; i < ordered.size(); i++) {
+			if (const JsonValue *iv = ordered[i].find("id");
+			    iv && iv->is_string() && iv->as_string() == before_s) {
+				found = i;
+				break;
+			}
+		}
+		if (found == ordered.size()) {
+			send_json_error(fd, 400, "unknown 'before' cursor: " + before_s);
+			return;
+		}
+		end_idx = found;
+	}
+	if (start_idx >= end_idx) {
+		ordered.clear();
+	} else if (start_idx > 0u || end_idx < ordered.size()) {
+		std::vector<JsonValue> sliced;
+		sliced.reserve(end_idx - start_idx);
+		for (size_t i = start_idx; i < end_idx; i++)
+			sliced.push_back(std::move(ordered[i]));
+		ordered = std::move(sliced);
+	}
+	const bool has_more = ordered.size() > limit;
+	if (has_more)
+		ordered.resize(limit);
+
+	JsonValue data = JsonValue::make_array();
+	std::string first_id;
+	std::string last_id;
+	for (size_t i = 0u; i < ordered.size(); i++) {
+		if (const JsonValue *iv = ordered[i].find("id"); iv && iv->is_string()) {
+			if (i == 0u)
+				first_id = iv->as_string();
+			last_id = iv->as_string();
+		}
+		data.push_back(std::move(ordered[i]));
+	}
+
+	JsonValue resp = JsonValue::make_object();
+	resp["object"]   = "list";
+	resp["data"]     = std::move(data);
+	resp["first_id"] = first_id.empty() ? JsonValue(nullptr) : JsonValue(first_id);
+	resp["last_id"]  = last_id.empty() ? JsonValue(nullptr) : JsonValue(last_id);
+	resp["has_more"] = has_more;
+	send_http_response(fd, 200, "application/json", json_stringify(resp));
+}
+
+void CinderServer::handle_slots_list(int fd)
+{
+	const Phase ph = phase_.load(std::memory_order_acquire);
+	if (ph == Phase::Dormant) {
+		send_http_response(fd, 200, "application/json", "[]");
+		return;
+	}
+	EngineLease lease;
+	if (!acquire_engine_lease(lease, /*wake=*/false)) {
+		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		return;
+	}
+	const auto slots = engine_.list_slot_statuses();
+	JsonValue arr = JsonValue::make_array();
+	for (const auto &st : slots) {
+		JsonValue o = JsonValue::make_object();
+		o["id"]              = static_cast<int64_t>(st.id);
+		o["is_processing"]   = st.is_processing;
+		o["n_ctx"]           = static_cast<int64_t>(st.n_ctx);
+		o["id_task"]         = static_cast<int64_t>(st.id_task);
+		o["n_past"]          = static_cast<int64_t>(st.n_past);
+		o["n_decoded"]       = static_cast<int64_t>(st.n_decoded);
+		o["has_snapshot"]    = st.has_snapshot;
+		o["snapshot_tokens"] = static_cast<int64_t>(st.snapshot_tokens);
+		arr.push_back(std::move(o));
+	}
+	send_http_response(fd, 200, "application/json", json_stringify(arr));
+}
+
+void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
+                                      const std::string &query, const std::string &body)
+{
+	if (slot_id_str.empty()) {
+		send_json_error(fd, 400, "invalid slot id");
+		return;
+	}
+	for (unsigned char c : slot_id_str) {
+		if (c < '0' || c > '9') {
+			send_json_error(fd, 400, "slot id must be a non-negative integer");
+			return;
+		}
+	}
+	char *endp = nullptr;
+	errno = 0;
+	const unsigned long raw_id = std::strtoul(slot_id_str.c_str(), &endp, 10);
+	if (errno != 0 || !endp || *endp != '\0' || raw_id > UINT32_MAX) {
+		send_json_error(fd, 400, "invalid slot id");
+		return;
+	}
+	const uint32_t slot_id = static_cast<uint32_t>(raw_id);
+
+	std::string action;
+	if (!find_query_param(query, "action", action) ||
+	    (action != "save" && action != "restore" && action != "erase")) {
+		send_json_error(fd, 400, "query parameter 'action' must be save, restore, or erase");
+		return;
+	}
+
+	EngineLease lease;
+	if (!acquire_engine_lease(lease, /*wake=*/false)) {
+		send_json_error(fd, 503, "engine not resident", "service_unavailable");
+		return;
+	}
+	if (slot_id >= engine_.max_batch_slots()) {
+		send_json_error(fd, 400, "slot id out of range");
+		return;
+	}
+
+	if (action == "erase") {
+		uint32_t erased = 0u;
+		const int rc = engine_.erase_slot_snapshot(slot_id, erased);
+		if (rc == -EBUSY) {
+			send_json_error(fd, 409, "slot is currently processing", "conflict");
+			return;
+		}
+		if (rc != 0) {
+			send_json_error(fd, 400, "failed to erase slot");
+			return;
+		}
+		JsonValue resp = JsonValue::make_object();
+		resp["id_slot"]  = static_cast<int64_t>(slot_id);
+		resp["n_erased"] = static_cast<int64_t>(erased);
+		send_http_response(fd, 200, "application/json", json_stringify(resp));
+		return;
+	}
+
+	if (opts_.slot_save_path.empty()) {
+		send_json_error(fd, 501, "slot save/restore requires --slot-save-path", "not_implemented");
+		return;
+	}
+
+	JsonValue j;
+	std::string jerr;
+	if (json_parse(body, j, &jerr) != 0 || !j.is_object()) {
+		send_json_error(fd, 400, jerr.empty() ? "request body must be a JSON object" : jerr);
+		return;
+	}
+	const JsonValue *fv = j.find("filename");
+	if (!fv || !fv->is_string() || !is_valid_slot_filename(fv->as_string())) {
+		send_json_error(fd, 400,
+		                "'filename' must be a safe basename (1..128 chars, [A-Za-z0-9._-], no '..' or '/')");
+		return;
+	}
+	std::string dir_err;
+	if (const int drc = ensure_slot_save_directory(opts_.slot_save_path, /*allow_create=*/false, &dir_err);
+	    drc != 0) {
+		const int http_code = (drc == -ELOOP || drc == -ENOTDIR) ? 400 : 500;
+		send_json_error(fd, http_code,
+		                dir_err.empty() ? "slot save directory validation failed" : dir_err,
+		                http_code == 400 ? "invalid_request_error" : "server_error");
+		return;
+	}
+	const std::string &filename = fv->as_string();
+	const std::string full_path = opts_.slot_save_path + "/" + filename;
+	const auto t0 = std::chrono::steady_clock::now();
+
+	if (action == "save") {
+		std::shared_ptr<const PrefixCacheEntry> snap;
+		const int grc = engine_.get_slot_snapshot(slot_id, snap);
+		if (grc == -EBUSY) {
+			send_json_error(fd, 409, "slot is currently processing", "conflict");
+			return;
+		}
+		if (grc == -ENOENT || !snap) {
+			send_json_error(fd, 404, "slot has no snapshot to save", "not_found_error");
+			return;
+		}
+		uint64_t n_written = 0u;
+		std::string io_err;
+		const int wrc = write_cpx_file(full_path, engine_.prefix_namespace_hash(),
+		                               engine_.prefix_portable_pure_kv(), snap->tokens,
+		                               snap->primary_snap, snap->secondary_snap, &n_written,
+		                               &io_err);
+		if (wrc != 0) {
+			const int http_code = (wrc == -EINVAL || wrc == -ELOOP) ? 400 : 500;
+			send_json_error(fd, http_code,
+			                io_err.empty() ? "failed to save slot snapshot" : io_err,
+			                http_code == 400 ? "invalid_request_error" : "server_error");
+			return;
+		}
+		const double ms = std::chrono::duration<double, std::milli>(
+			std::chrono::steady_clock::now() - t0).count();
+		JsonValue timings = JsonValue::make_object();
+		timings["save_ms"] = ms;
+		JsonValue resp = JsonValue::make_object();
+		resp["id_slot"]   = static_cast<int64_t>(slot_id);
+		resp["filename"]  = filename;
+		resp["n_saved"]   = static_cast<int64_t>(snap->tokens.size());
+		resp["n_written"] = static_cast<int64_t>(n_written);
+		resp["timings"]   = std::move(timings);
+		send_http_response(fd, 200, "application/json", json_stringify(resp));
+		return;
+	}
+
+	/* action == "restore" */
+	std::vector<int32_t> tokens;
+	StateSnapshot pri, sec;
+	uint64_t n_read = 0u;
+	std::string io_err;
+	const int rrc = read_cpx_file(full_path, engine_.prefix_namespace_hash(), tokens, pri, sec,
+	                              &n_read, &io_err);
+	if (rrc == -ENOENT) {
+		send_json_error(fd, 404, "slot snapshot file not found: " + filename, "not_found_error");
+		return;
+	}
+	if (rrc == -EINVAL || rrc == -ELOOP) {
+		send_json_error(fd, 400,
+		                io_err.empty() ? "incompatible or invalid slot snapshot file" : io_err);
+		return;
+	}
+	if (rrc != 0) {
+		send_json_error(fd, 500, io_err.empty() ? "failed to read slot snapshot" : io_err,
+		                "server_error");
+		return;
+	}
+	uint32_t n_restored = 0u;
+	const int irc = engine_.install_slot_snapshot(slot_id, std::move(tokens), std::move(pri),
+	                                              std::move(sec), n_restored);
+	if (irc == -EBUSY) {
+		send_json_error(fd, 409, "slot is currently processing", "conflict");
+		return;
+	}
+	if (irc != 0) {
+		send_json_error(fd, 500, "failed to install slot snapshot", "server_error");
+		return;
+	}
+	const double ms = std::chrono::duration<double, std::milli>(
+		std::chrono::steady_clock::now() - t0).count();
+	JsonValue timings = JsonValue::make_object();
+	timings["restore_ms"] = ms;
+	JsonValue resp = JsonValue::make_object();
+	resp["id_slot"]    = static_cast<int64_t>(slot_id);
+	resp["filename"]   = filename;
+	resp["n_restored"] = static_cast<int64_t>(n_restored);
+	resp["n_read"]     = static_cast<int64_t>(n_read);
+	resp["timings"]    = std::move(timings);
+	send_http_response(fd, 200, "application/json", json_stringify(resp));
 }
 
 /* ---- Ollama-compatible API (/api routes, engine/server_ollama.h) ---- */

@@ -4014,6 +4014,198 @@ void test_cpu_extended_kv_and_live_bf16_recurrent()
 	std::printf("[PASS] test_cpu_extended_kv_and_live_bf16_recurrent\n");
 }
 
+void test_pool_grow_preserves_cow_and_lru()
+{
+	KvBlockPool pool;
+	CHECK(pool.init(2u, 128u, 8u, KvCacheType::F16, KvCacheType::F16, 4u) == -EINVAL,
+	      "reject max_blocks < num_blocks");
+	CHECK(pool.init(2u, 128u, 4u, KvCacheType::F16, KvCacheType::F16, 12u) == 0,
+	      "init growable pool");
+
+	KvPoolStats st = pool.stats();
+	CHECK(st.initial_blocks == 4u && st.total_blocks == 4u && st.max_blocks == 12u &&
+	              st.grow_count == 0u,
+	      "initial grow stats");
+
+	std::vector<int32_t> s0_toks(32u), s1_toks(32u);
+	for (uint32_t i = 0u; i < 32u; i++) {
+		s0_toks[i] = static_cast<int32_t>(100u + i);
+		s1_toks[i] = static_cast<int32_t>(200u + i);
+	}
+	CHECK(pool.ensure_slot_blocks(0u, 32u) == 0, "reserve slot 0");
+	pool.commit_full_blocks(0u, s0_toks.data(), 0u, 32u);
+	const uint32_t s0_b0 = pool.lookup_block(0u, 0u);
+	const uint32_t s0_b1 = pool.lookup_block(0u, 1u);
+
+	CHECK(pool.ensure_slot_blocks(1u, 32u) == 0, "reserve slot 1");
+	pool.commit_full_blocks(1u, s1_toks.data(), 0u, 32u);
+	pool.free_slot(1u); /* 2 warm blocks */
+
+	CHECK(pool.grow(4u) == -EINVAL && pool.grow(3u) == -EINVAL && pool.grow(13u) == -EINVAL,
+	      "reject out-of-range grow targets");
+	CHECK(pool.grow(8u) == 0, "grow 4 -> 8 blocks");
+
+	st = pool.stats();
+	CHECK(st.total_blocks == 8u && st.initial_blocks == 4u && st.max_blocks == 12u &&
+	              st.used_blocks == 2u && st.warm_blocks == 2u && st.free_blocks == 4u &&
+	              st.grow_count == 1u,
+	      "post-grow counts accurate");
+	CHECK(pool.lookup_block(0u, 0u) == s0_b0 && pool.lookup_block(0u, 1u) == s0_b1,
+	      "slot 0 physical block IDs preserved across grow");
+	CHECK(pool.match_and_pin_prefix(1u, s1_toks.data(), 32u) == 32u,
+	      "warm prefix blocks survive grow intact");
+	CHECK(pool.ensure_slot_blocks(0u, 96u) == 0, "newly appended blocks allocatable");
+
+	pool.clamp_max_blocks(8u);
+	CHECK(pool.max_blocks() == 8u && pool.grow(10u) == -EINVAL,
+	      "clamp_max_blocks enforces ceiling");
+	pool.clamp_max_blocks(2u);
+	CHECK(pool.max_blocks() == 8u, "clamp_max_blocks never drops below total_blocks");
+	std::printf("[PASS] test_pool_grow_preserves_cow_and_lru\n");
+}
+
+void test_coordinator_grow_and_enomem_clamp()
+{
+	struct GrowFakeAdapter : DeviceStateAdapter {
+		uint32_t last_blocks = 0u;
+		size_t last_k_bytes = 0u;
+		size_t last_v_bytes = 0u;
+		int next_grow_rc = 0;
+
+		int alloc_device_state(const DeviceStateAllocPlan &plan,
+		                       const KvBlockPool & /*initial_pool*/) override
+		{
+			last_blocks = plan.num_blocks;
+			last_k_bytes = plan.k_pool_bytes;
+			last_v_bytes = plan.v_pool_bytes;
+			return 0;
+		}
+		int grow_kv_pool(uint32_t new_num_blocks, size_t new_k_pool_bytes,
+		                 size_t new_v_pool_bytes) override
+		{
+			if (next_grow_rc != 0)
+				return next_grow_rc;
+			last_blocks = new_num_blocks;
+			last_k_bytes = new_k_pool_bytes;
+			last_v_bytes = new_v_pool_bytes;
+			return 0;
+		}
+		void reset_slot_non_kv(uint32_t, bool) override {}
+		void reset_all_non_kv() override {}
+		int transfer_batch(const StateTransferBatch &) override
+		{
+			return 0;
+		}
+	};
+
+	BackendStateGeometry geom{};
+	geom.magic = kSnapMagicCpu;
+	geom.layer_start = 0u;
+	geom.layer_end = 2u;
+	geom.n_kv_heads = 2u;
+	geom.head_dim = 32u;
+	geom.layers.resize(2u);
+
+	BackendStateCoordinator coord;
+	coord.configure(geom);
+	GrowFakeAdapter ad;
+
+	KvPoolConfig cfg{};
+	cfg.max_seq_len = 128u;
+	cfg.max_slots = 2u;
+	cfg.kv_pool_tokens = 64u;      /* 4 blocks */
+	cfg.kv_pool_max_tokens = 256u; /* 16 blocks */
+	cfg.kv_type_k = KvCacheType::F16;
+	cfg.kv_type_v = KvCacheType::F16;
+	CHECK(coord.alloc_state_paged(cfg, ad) == 0,
+	      "coordinator alloc_state_paged with max_tokens");
+	CHECK(coord.kv_pool_stats().total_blocks == 4u && coord.kv_pool_stats().max_blocks == 16u,
+	      "coordinator initial & max blocks");
+
+	CHECK(coord.grow_kv_pool(8u, ad) == 0, "coordinator grow 4 -> 8");
+	const size_t expect_bytes = 8u * 2u * kKvBlockSize * (32u * sizeof(uint16_t));
+	CHECK(ad.last_blocks == 8u && ad.last_k_bytes == expect_bytes &&
+	              ad.last_v_bytes == expect_bytes,
+	      "coordinator passes exact K/V byte sizes to adapter");
+	CHECK(coord.kv_pool_stats().total_blocks == 8u && coord.kv_pool_stats().grow_count == 1u,
+	      "coordinator committed grow");
+
+	ad.next_grow_rc = -ENOMEM;
+	CHECK(coord.grow_kv_pool(16u, ad) == -ENOMEM, "adapter -ENOMEM propagated");
+	CHECK(coord.kv_pool_stats().total_blocks == 8u && coord.kv_pool_stats().max_blocks == 8u,
+	      "adapter -ENOMEM clamps max_blocks without mutating pool");
+	std::printf("[PASS] test_coordinator_grow_and_enomem_clamp\n");
+}
+
+void test_cpu_backend_grow_mid_generation_exact_parity()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 456u, 64u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	std::vector<int32_t> p0(35u), p1(35u);
+	for (uint32_t i = 0u; i < 35u; i++) {
+		p0[i] = static_cast<int32_t>(2u + (i * 5u) % (cfg.vocab_size - 3u));
+		p1[i] = static_cast<int32_t>(3u + (i * 11u) % (cfg.vocab_size - 4u));
+	}
+
+	auto run_cpu = [&](bool dynamic_grow, std::vector<float> &out_lg) {
+		auto be = create_cpu_backend();
+		CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0,
+		      "load cpu model");
+		KvPoolConfig pcfg{};
+		pcfg.max_seq_len = 128u;
+		pcfg.max_slots = 2u;
+		pcfg.kv_pool_tokens = dynamic_grow ? 64u : 256u; /* 4 vs 16 blocks */
+		pcfg.kv_pool_max_tokens = dynamic_grow ? 256u : 0u;
+		pcfg.kv_type_k = KvCacheType::F16;
+		pcfg.kv_type_v = KvCacheType::F16;
+		CHECK(be->alloc_state_paged(pcfg) == 0, "alloc_state_paged");
+
+		/* Slot 0 prefills 35 tokens (3 blocks) and commits 2 full prefix blocks. */
+		CHECK(be->embed_tokens(p0.data(), 35u) == 0 &&
+		              be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 35u) == 0,
+		      "slot 0 prefill");
+		CHECK(be->commit_full_kv_blocks(0u, p0.data(), 0u, 35u) == 0, "commit slot 0");
+
+		if (dynamic_grow) {
+			/* Pool has only 1 free block left; slot 1 needs 3 -> grow 4 -> 16 mid-generation! */
+			CHECK(be->grow_kv_pool(16u) == 0, "cpu grow_kv_pool 4 -> 16 mid-gen");
+			CHECK(be->kv_pool_stats().grow_count == 1u &&
+			              be->kv_pool_stats().total_blocks == 16u,
+			      "cpu grow_kv_pool stats");
+		}
+
+		/* Slot 1 prefills 35 tokens, then 4 batched decode steps on both slots. */
+		CHECK(be->embed_tokens(p1.data(), 35u) == 0 &&
+		              be->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 35u) == 0,
+		      "slot 1 prefill");
+		int32_t t0 = 5, t1 = 7;
+		out_lg.assign(2u * cfg.vocab_size, 0.0f);
+		for (uint32_t step = 0u; step < 4u; step++) {
+			const int32_t toks[2] = {t0, t1};
+			const BatchItem items[2] = {{0u, 35u + step}, {1u, 35u + step}};
+			CHECK(be->embed_tokens(toks, 2u) == 0 &&
+			              be->run_layer_range_batched(0u, cfg.n_layers, items, 2u) ==
+			                      0 &&
+			              be->final_norm_and_lm_head(2u, false, out_lg.data()) == 0,
+			      "batched decode step");
+			t0 = (t0 + 1) % static_cast<int32_t>(cfg.vocab_size);
+			t1 = (t1 + 2) % static_cast<int32_t>(cfg.vocab_size);
+		}
+	};
+
+	std::vector<float> ref_lg, grow_lg;
+	run_cpu(false, ref_lg);
+	run_cpu(true, grow_lg);
+	CHECK(max_abs_diff(ref_lg, grow_lg) == 0.0f,
+	      "CPU dynamic KV grow mid-generation logits are bit-exact vs fixed pool");
+	std::printf("[PASS] test_cpu_backend_grow_mid_generation_exact_parity\n");
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char **argv)
@@ -4053,6 +4245,9 @@ int main(int argc, char **argv)
 	test_kv_types_extended_metadata_and_codecs();
 	test_coordinator_recurrent_state_v3_and_codec();
 	test_cpu_extended_kv_and_live_bf16_recurrent();
+	test_pool_grow_preserves_cow_and_lru();
+	test_coordinator_grow_and_enomem_clamp();
+	test_cpu_backend_grow_mid_generation_exact_parity();
 
 	if (!cpu_only) {
 		macrdna_metal_ctx_t *mctx = nullptr;

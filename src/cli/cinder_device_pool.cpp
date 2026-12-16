@@ -1610,6 +1610,17 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 		if (m.cache_history_spacing)
 			add("--cache-history-spacing", std::to_string(*m.cache_history_spacing));
 	}
+	if (m.kv_pool_grow.has_value())
+		a.push_back(*m.kv_pool_grow ? "--kv-pool-grow" : "--no-kv-pool-grow");
+	if (m.kv_swap_disk_mb && *m.kv_swap_disk_mb > 0u) {
+		if (m.kv_swap_ram_mb)
+			add("--kv-swap-ram-mb", std::to_string(*m.kv_swap_ram_mb));
+		add("--kv-swap-disk-mb", std::to_string(*m.kv_swap_disk_mb));
+		if (!m.kv_swap_dir.empty())
+			add("--kv-swap-dir", m.kv_swap_dir);
+		if (m.kv_swap_disk_writes_gb)
+			add("--kv-swap-disk-writes-gb", std::to_string(*m.kv_swap_disk_writes_gb));
+	}
 	if (m.prefill_gpu)
 		add("--prefill-gpu", fit_gpu_choice_name(*m.prefill_gpu));
 	if (m.decode_gpu)

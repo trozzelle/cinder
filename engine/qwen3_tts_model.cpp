@@ -326,11 +326,116 @@ int Qwen3TtsEngine::init(const ModelStore &store, const Qwen3TtsConfig &cfg, con
 	return 0;
 }
 
+int Qwen3TtsEngine::extract_voice_profile(const float *pcm_24k, size_t n_samples,
+                                          std::string_view ref_text, bool x_vector_only,
+                                          std::string_view profile_name,
+                                          std::shared_ptr<const TtsVoiceProfile> &out_profile,
+                                          std::string *err)
+{
+	out_profile.reset();
+	if (!ready_ || !backend_)
+		return fail_err(err, -EINVAL, "Qwen3TtsEngine is not initialized");
+	if (!cfg_.is_base())
+		return fail_err(err, -EINVAL, "voice cloning requires a Qwen3-TTS Base checkpoint");
+	if (!pcm_24k || n_samples == 0u)
+		return fail_err(err, -EINVAL, "reference audio is empty");
+	const double dur_sec =
+		static_cast<double>(n_samples) / static_cast<double>(cfg_.spk_sample_rate);
+	if (dur_sec < static_cast<double>(kMinRefAudioSec))
+		return fail_err(err, -EINVAL,
+		                "reference audio is shorter than minimum 0.5 seconds");
+	if (dur_sec > static_cast<double>(kMaxMaxRefAudioSec))
+		return fail_err(err, -EINVAL, "reference audio exceeds maximum duration");
+
+	const std::string trimmed_ref(tts_trim_sv(ref_text));
+	const bool eff_xvec_only = x_vector_only || trimmed_ref.empty();
+
+	const std::string key = tts_voice_cache_key(pcm_24k, n_samples, trimmed_ref, eff_xvec_only);
+	if (profile_name.empty()) {
+		auto hit = voice_cache_.lookup_lru(key);
+		if (hit) {
+			out_profile = std::move(hit);
+			return 0;
+		}
+	}
+
+	auto prof = std::make_shared<TtsVoiceProfile>();
+	prof->name = tts_ascii_lower(tts_trim_sv(profile_name));
+	prof->ref_text = trimmed_ref;
+	prof->x_vector_only = eff_xvec_only;
+	prof->ref_duration_sec = dur_sec;
+
+	int rc = backend_->extract_speaker_embedding(pcm_24k, n_samples, prof->speaker_embedding,
+	                                             err);
+	if (rc != 0)
+		return rc;
+	if (prof->speaker_embedding.size() != cfg_.hidden_size)
+		return fail_err(err, -EINVAL, "extracted speaker_embedding dimension mismatch");
+
+	if (!eff_xvec_only) {
+		TtsIclRef icl;
+		icl.ref_text_ids = tok_.encode(trimmed_ref, false, false);
+		if (icl.ref_text_ids.empty())
+			return fail_err(err, -EINVAL, "ref_text produced zero tokens");
+		for (int32_t tid : icl.ref_text_ids) {
+			if (!valid_text_tok(cfg_, tid))
+				return fail_err(err, -EINVAL,
+				                "ref_text token ID out of text_vocab_size");
+		}
+		rc = backend_->encode_audio_codes(pcm_24k, n_samples, icl.ref_codec_frames,
+		                                  icl.n_ref_frames, err);
+		if (rc != 0)
+			return rc;
+		if (icl.n_ref_frames == 0u ||
+		    icl.ref_codec_frames.size() !=
+		            static_cast<size_t>(icl.n_ref_frames) * cfg_.num_code_groups) {
+			return fail_err(err, -EINVAL,
+			                "speech_tokenizer encoder returned invalid codec frames");
+		}
+		prof->icl_ref = std::move(icl);
+	}
+
+	if (profile_name.empty())
+		voice_cache_.insert_lru(key, prof);
+	out_profile = std::move(prof);
+	return 0;
+}
+
+int Qwen3TtsEngine::register_voice_profile(const std::string &name, const float *pcm_24k,
+                                           size_t n_samples, std::string_view ref_text,
+                                           bool x_vector_only, std::string *err)
+{
+	const std::string norm_name = tts_ascii_lower(tts_trim_sv(name));
+	if (!tts_valid_voice_profile_name(norm_name))
+		return fail_err(err, -EINVAL,
+		                "invalid voice name (expected 1..64 ASCII [a-zA-Z0-9_-])");
+	std::shared_ptr<const TtsVoiceProfile> prof;
+	int rc = extract_voice_profile(pcm_24k, n_samples, ref_text, x_vector_only, norm_name, prof,
+	                               err);
+	if (rc != 0)
+		return rc;
+	return voice_cache_.register_named(norm_name, std::move(prof), err);
+}
+
+bool Qwen3TtsEngine::remove_voice_profile(std::string_view name)
+{
+	return voice_cache_.remove_named(name);
+}
+
+std::vector<std::shared_ptr<const TtsVoiceProfile>> Qwen3TtsEngine::list_voice_profiles() const
+{
+	return voice_cache_.list_named();
+}
+
+TtsVoiceCacheStats Qwen3TtsEngine::voice_cache_stats() const
+{
+	return voice_cache_.stats();
+}
+
 int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::string *err)
 {
 	out = TtsResult();
 	out.sample_rate = cfg_.output_sample_rate;
-
 	if (!ready_ || !backend_)
 		return fail_err(err, -EINVAL, "Qwen3TtsEngine is not initialized");
 	if (tts_trim_sv(req.input).empty())
@@ -362,8 +467,16 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 	const uint32_t G = cfg_.num_code_groups;
 
 	std::string resolved_voice;
-	std::vector<float> spk_emb_buf;
 	const float *speaker_emb_ptr = nullptr;
+	std::shared_ptr<const TtsVoiceProfile> resolved_profile;
+	const TtsIclRef *active_icl_ref = nullptr;
+
+	if (!cfg_.is_base() && !req.ref_audio_pcm_24k.empty()) {
+		return fail_err(err, -EINVAL,
+		                "ref_audio voice cloning is only supported on Qwen3-TTS Base "
+		                "checkpoints");
+	}
+
 	if (cfg_.is_custom_voice()) {
 		const int32_t spk_id = cfg_.resolve_speaker_id(req.voice, &resolved_voice);
 		if (spk_id < 0 || !valid_codec_tok(cfg_, spk_id))
@@ -386,25 +499,57 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 			}
 		}
 	} else if (cfg_.is_base()) {
-		if (!req.speaker_embedding.has_value()) {
-			return fail_err(err, -ENOTSUP,
-			                "Qwen3-TTS Base mode requires speaker_embedding");
-		}
-		if (req.speaker_embedding->size() != H)
-			return fail_err(err, -EINVAL, "speaker_embedding dimension mismatch");
-		for (float v : *req.speaker_embedding) {
-			if (!std::isfinite(v))
+		if (req.speaker_embedding.has_value()) {
+			if (req.speaker_embedding->size() != H)
 				return fail_err(err, -EINVAL,
-				                "speaker_embedding contains non-finite values");
+				                "speaker_embedding dimension mismatch");
+			for (float v : *req.speaker_embedding) {
+				if (!std::isfinite(v))
+					return fail_err(
+						err, -EINVAL,
+						"speaker_embedding contains non-finite values");
+			}
+			speaker_emb_ptr = req.speaker_embedding->data();
+			if (req.icl_ref.has_value())
+				active_icl_ref = &(*req.icl_ref);
+			resolved_voice = req.voice.empty() ? "base" : req.voice;
+		} else if (!req.ref_audio_pcm_24k.empty()) {
+			int prc = extract_voice_profile(req.ref_audio_pcm_24k.data(),
+			                                req.ref_audio_pcm_24k.size(), req.ref_text,
+			                                req.x_vector_only, std::string_view{},
+			                                resolved_profile, err);
+			if (prc != 0)
+				return prc;
+			speaker_emb_ptr = resolved_profile->speaker_embedding.data();
+			if (resolved_profile->icl_ref.has_value())
+				active_icl_ref = &(*resolved_profile->icl_ref);
+			resolved_voice = req.voice.empty() ? "cloned" : req.voice;
+		} else if (!tts_trim_sv(req.voice).empty()) {
+			resolved_profile = voice_cache_.lookup_named(req.voice);
+			if (!resolved_profile) {
+				return fail_err(err, -EINVAL,
+				                "unknown Base voice profile '" + req.voice +
+				                        "' (register via /v1/audio/voices or "
+				                        "provide ref_audio)");
+			}
+			speaker_emb_ptr = resolved_profile->speaker_embedding.data();
+			if (resolved_profile->icl_ref.has_value())
+				active_icl_ref = &(*resolved_profile->icl_ref);
+			resolved_voice = resolved_profile->name;
+		} else {
+			return fail_err(err, -ENOTSUP,
+			                "Qwen3-TTS Base mode requires ref_audio, a registered "
+			                "voice profile, or speaker_embedding");
 		}
-		speaker_emb_ptr = req.speaker_embedding->data();
-		resolved_voice = req.voice.empty() ? "base" : req.voice;
 	} else {
 		resolved_voice = req.voice.empty() ? "voice_design" : req.voice;
 	}
 
-	if (req.icl_ref.has_value()) {
-		const TtsIclRef &icl = *req.icl_ref;
+	if (active_icl_ref == nullptr && req.icl_ref.has_value())
+		active_icl_ref = &(*req.icl_ref);
+
+	if (active_icl_ref != nullptr) {
+		const TtsIclRef &icl = *active_icl_ref;
 		if (icl.ref_codec_frames.size() != static_cast<size_t>(icl.n_ref_frames) * G)
 			return fail_err(err, -EINVAL, "icl_ref codec frame buffer size mismatch");
 		for (int32_t tid : icl.ref_text_ids) {
@@ -515,8 +660,8 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 	const float *pad_codec_v = codec_row(cfg_.codec_pad_id);
 	const float *bos_codec_v = codec_row(cfg_.codec_bos_id);
 
-	if (req.icl_ref.has_value()) {
-		const TtsIclRef &icl = *req.icl_ref;
+	if (active_icl_ref != nullptr) {
+		const TtsIclRef &icl = *active_icl_ref;
 		for (int32_t tid : icl.ref_text_ids) {
 			if (text_embed_proj(tid, tmp_text.data(), err) != 0)
 				return -EINVAL;
@@ -639,13 +784,13 @@ int Qwen3TtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::strin
 		uint32_t ref_ctx = 0u;
 		const int32_t *codes_ptr = &all_codes[static_cast<size_t>(ctx_start) * G];
 		uint32_t total_frames = ctx_frames;
-		if (req.icl_ref.has_value() && start_frame < kVocoderLeftContextFrames &&
-		    req.icl_ref->n_ref_frames > 0u) {
+		if (active_icl_ref != nullptr && start_frame < kVocoderLeftContextFrames &&
+		    active_icl_ref->n_ref_frames > 0u) {
 			ref_ctx = std::min<uint32_t>(kVocoderLeftContextFrames - start_frame,
-			                             req.icl_ref->n_ref_frames);
-			const uint32_t ref_off = req.icl_ref->n_ref_frames - ref_ctx;
+			                             active_icl_ref->n_ref_frames);
+			const uint32_t ref_off = active_icl_ref->n_ref_frames - ref_ctx;
 			decode_scratch.resize(static_cast<size_t>(ref_ctx + ctx_frames) * G);
-			std::copy_n(req.icl_ref->ref_codec_frames.data() +
+			std::copy_n(active_icl_ref->ref_codec_frames.data() +
 			                    static_cast<size_t>(ref_off) * G,
 			            static_cast<size_t>(ref_ctx) * G, decode_scratch.data());
 			std::copy_n(codes_ptr, static_cast<size_t>(ctx_frames) * G,
