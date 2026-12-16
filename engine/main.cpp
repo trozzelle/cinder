@@ -8,6 +8,7 @@
 
 #include "audio_decode.h"
 #include "audio_encode.h"
+#include "calibrate_probe.h"
 #include "cli_options.h"
 #include "model_alias.h"
 #include "model_fit.h"
@@ -53,6 +54,8 @@ void print_usage(const char *prog)
 		"mtp)\n"
 		"  --dflash2-model <dir>       DFlash2DraftModel checkpoint directory "
 		"(--draft-mode dflash2; draft-gpu must equal target-gpu)\n"
+		"  --eagle3-model <dir>        EAGLE-3 drafter checkpoint directory "
+		"(--draft-mode eagle3; draft-gpu must equal target-gpu)\n"
 		"  --mode <mode>               auto | single-cpu | single-metal | single-hip | "
 		"single-cuda |\n"
 		"                              layer-split | expert-split | speculative | "
@@ -81,12 +84,21 @@ void print_usage(const char *prog)
 		"(default: metal)\n"
 		"  --pd-min-prompt-tokens <N>  Short-prompt/suffix decode-GPU bypass threshold for "
 		"prefill-decode / prefill-accel (default: 256; 0 = always offload)\n"
-		"  --draft-mode <mode>         Speculative drafter: external | mtp | dflash2 "
+		"  --draft-mode <mode>         Speculative drafter: external | mtp | dflash2 | "
+		"ngram | eagle3 "
 		"(default: external)\n"
 		"  --draft-gpu <dev>           Draft GPU for speculative (default: hip)\n"
 		"  --target-gpu <dev>          Target GPU for speculative (default: metal)\n"
 		"  --draft-tokens <K>          Draft tokens per speculative round (default: 4; "
-		"dflash2: its block_size - 1)\n"
+		"dflash2: its block_size - 1; ngram: 8)\n"
+		"  --ngram-min-match <N>       Minimum matching tokens for --draft-mode ngram "
+		"(default: 4, range 1..64)\n"
+		"  --adaptive-draft            Enable empirical hold-cost adaptive draft depth "
+		"(default: auto on GPU when --draft-tokens unset)\n"
+		"  --no-adaptive-draft         Keep fixed --draft-tokens without adaptive depth\n"
+		"  --spec-calibrate            Run startup verify-width warmup calibration for "
+		"hold_costs\n"
+		"  --no-spec-calibrate         Skip startup verify-width warmup calibration\n"
 		"  --draft-hybrid-agree <N>    Promote a prompt-copy continuation (up to 16 "
 		"drafts, one verify pass) once its first N\n"
 		"                              tokens agree with the neural drafts (default: 1; 0 "
@@ -94,6 +106,7 @@ void print_usage(const char *prog)
 		"                              On by default when draft and target share a GPU; "
 		"setting it enables cross-GPU use\n"
 		"  --no-prompt-copy            Disable hybrid prompt-copy lookup for mtp / dflash2 "
+		"/ eagle3 "
 		"speculation\n\n"
 		"Prompt & Sampling:\n"
 		"  --prompt <text>             Input prompt (default: \"Hello\")\n"
@@ -215,6 +228,10 @@ void print_usage(const char *prog)
 		"prefill matrix kernels (default: off)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --cubin <path>              Path to cuda_sm<XY>_ops.cubin (or CINDER_CUBIN)\n"
+		"  --calibration <path>        Load host/model calibration profile (default: "
+		"$CINDER_CALIBRATION_PATH or ~/.config/cinder/calibration.json)\n"
+		"  --no-calibration            Ignore saved host/model calibration profile (or "
+		"CINDER_NO_CALIBRATION=1)\n"
 		"  --help / -h                 Show this help message\n",
 		prog ? prog : "cinder-infer");
 	std::fprintf(stderr, "\n%s", cli::vision_usage_text());
@@ -447,6 +464,13 @@ int main(int argc, char **argv)
 	bool tts_to_stdout = false;
 	bool seed_explicit = false;
 	bool prompt_explicit = false;
+	bool calibrate_probe = false;
+	bool calibrate_quick = false;
+	bool calibrate_skip_host = false;
+	bool calibrate_json = false;
+	bool calibrate_device_set = false;
+	bool mode_flag_seen = false;
+	CalibrateDeviceTarget calibrate_device = CalibrateDeviceTarget::Auto;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -462,6 +486,8 @@ int main(int argc, char **argv)
 			print_usage(argv[0]);
 			return 0;
 		}
+		if (arg == "--mode")
+			mode_flag_seen = true;
 		int shared = cli::try_parse_engine_flag(argc, argv, i, opts, cli_state);
 		if (shared < 0)
 			return 2;
@@ -614,6 +640,24 @@ int main(int argc, char **argv)
 			scope_model = v;
 		} else if (arg == "--disable-lookup") {
 			disable_lookup = true;
+		} else if (arg == "--calibrate-probe") {
+			calibrate_probe = true;
+		} else if (arg == "--calibrate-device") {
+			const char *v = require_arg(i, "--calibrate-device");
+			if (!v || !parse_calibrate_device_target(v, calibrate_device)) {
+				std::fprintf(stderr,
+				             "Error: invalid --calibrate-device '%s' (expected "
+				             "auto|metal|hip|both)\n",
+				             v ? v : "");
+				return 2;
+			}
+			calibrate_device_set = true;
+		} else if (arg == "--quick") {
+			calibrate_quick = true;
+		} else if (arg == "--skip-host-probe") {
+			calibrate_skip_host = true;
+		} else if (arg == "--json") {
+			calibrate_json = true;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", arg.c_str());
 			print_usage(argv[0]);
@@ -622,6 +666,36 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(opts, cli_state);
+
+	if (!calibrate_probe &&
+	    (calibrate_device_set || calibrate_quick || calibrate_skip_host || calibrate_json)) {
+		std::fprintf(stderr, "Error: --calibrate-device/--quick/--skip-host-probe/--json "
+		                     "require --calibrate-probe\n");
+		return 2;
+	}
+
+	if (calibrate_probe) {
+		CalibrateProbeOptions popts;
+		popts.device = calibrate_device;
+		popts.quick = calibrate_quick;
+		popts.skip_host = calibrate_skip_host;
+		popts.mode_explicit = mode_flag_seen;
+		popts.engine_opts = opts;
+		popts.engine_opts.no_calibration = true;
+		CalibrateProbeOutput pout;
+		std::string perr;
+		const int prc = run_calibrate_probe(popts, pout, &perr);
+		if (prc != 0) {
+			std::fprintf(stderr, "Error: calibration probe failed: %s\n", perr.c_str());
+			return 1;
+		}
+		JsonDumpsOptions jopts;
+		jopts.indent = calibrate_json ? 2 : -1;
+		const std::string text =
+			json_dumps_python(calibrate_probe_output_to_json(pout), jopts);
+		std::printf("%s\n", text.c_str());
+		return 0;
+	}
 
 	if (opts.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model <path> is required\n");

@@ -47,6 +47,11 @@ inline bool parse_draft_mode(const std::string &s, DraftMode &out)
 	if (s == "external") { out = DraftMode::External; return true; }
 	if (s == "mtp")      { out = DraftMode::Mtp;      return true; }
 	if (s == "dflash2")  { out = DraftMode::DFlash2;  return true; }
+	if (s == "ngram")    { out = DraftMode::Ngram;    return true; }
+	if (s == "eagle3") {
+		out = DraftMode::Eagle3;
+		return true;
+	}
 	return false;
 }
 
@@ -226,16 +231,26 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 	}
 	if (const char *env_pcdir = std::getenv("CINDER_PREFIX_CACHE_DIR"); env_pcdir && env_pcdir[0] != '\0')
 		opts.prefix_cache_dir = env_pcdir;
+	if (const char *env_cal = std::getenv("CINDER_CALIBRATION_PATH");
+	    env_cal && env_cal[0] != '\0')
+		opts.calibration_path = env_cal;
+	if (const char *env_nocal = std::getenv("CINDER_NO_CALIBRATION");
+	    env_nocal && (std::strcmp(env_nocal, "1") == 0 || std::strcmp(env_nocal, "true") == 0))
+		opts.no_calibration = true;
 }
 
 struct EngineCliState {
-	bool first_gpu_set        = false;
-	bool second_gpu_set       = false;
-	bool kv_type_k_set        = false;
-	bool kv_type_v_set        = false;
+	bool first_gpu_set = false;
+	bool second_gpu_set = false;
+	bool kv_type_k_set = false;
+	bool kv_type_v_set = false;
 	bool prefix_cache_dir_set = false;
-	bool hybrid_agree_set     = false;
+	bool hybrid_agree_set = false;
 	bool pd_min_prompt_tokens_set = false;
+	bool matmul_path_set = false;
+	bool force_staged_set = false;
+	bool split_layer_set = false;
+	bool expert_ratio_set = false;
 };
 
 /*
@@ -281,6 +296,13 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.dflash2_model_path = v;
 		return 1;
 	}
+	if (arg == "--eagle3-model") {
+		const char *v = require_arg("--eagle3-model");
+		if (!v)
+			return -1;
+		opts.eagle3_model_path = v;
+		return 1;
+	}
 	if (arg == "--draft-hybrid-agree") {
 		const char *v = require_arg("--draft-hybrid-agree");
 		if (!v || !parse_u32(v, opts.hybrid_draft.copy_agree_tokens)) {
@@ -292,6 +314,34 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--no-prompt-copy") {
 		opts.hybrid_draft.enable_prompt_copy = false;
+		return 1;
+	}
+	if (arg == "--ngram-min-match") {
+		const char *v = require_arg("--ngram-min-match");
+		if (!v || !parse_u32(v, opts.ngram_min_match) || opts.ngram_min_match == 0u ||
+		    opts.ngram_min_match > 64u) {
+			std::fprintf(stderr,
+				     "Error: invalid --ngram-min-match (expected integer in 1..64)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--adaptive-draft") {
+		opts.adaptive_draft.enabled  = true;
+		opts.adaptive_draft_explicit = true;
+		return 1;
+	}
+	if (arg == "--no-adaptive-draft") {
+		opts.adaptive_draft.enabled  = false;
+		opts.adaptive_draft_explicit = true;
+		return 1;
+	}
+	if (arg == "--spec-calibrate") {
+		opts.spec_calibrate_hold_costs = true;
+		return 1;
+	}
+	if (arg == "--no-spec-calibrate") {
+		opts.spec_calibrate_hold_costs = false;
 		return 1;
 	}
 	if (arg == "--mode") {
@@ -328,6 +378,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --split-layer\n");
 			return -1;
 		}
+		state.split_layer_set = (opts.split_layer > 0u);
 		return 1;
 	}
 	if (arg == "--hip-vram-budget-gb") {
@@ -361,6 +412,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --expert-ratio (must be in [0.0, 1.0])\n");
 			return -1;
 		}
+		state.expert_ratio_set = (opts.expert_ratio > 0.0f);
 		return 1;
 	}
 	if (arg == "--draft-mode") {
@@ -609,6 +661,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 				     v ? v : "");
 			return -1;
 		}
+		state.matmul_path_set = true;
 		return 1;
 	}
 	if (arg == "--wire-f32") {
@@ -617,6 +670,21 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--force-staged") {
 		opts.force_staged = true;
+		state.force_staged_set = true;
+		return 1;
+	}
+	if (arg == "--calibration") {
+		const char *v = require_arg("--calibration");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: --calibration requires a non-empty path\n");
+			return -1;
+		}
+		opts.calibration_path = v;
+		opts.no_calibration = false;
+		return 1;
+	}
+	if (arg == "--no-calibration") {
+		opts.no_calibration = true;
 		return 1;
 	}
 	if (arg == "--hip-lib") {
@@ -951,6 +1019,13 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 		opts.hybrid_draft.enable_prompt_copy = false;
 	if (!state.pd_min_prompt_tokens_set)
 		opts.pd_min_prompt_tokens = kDefaultPdMinPromptTokens;
+	opts.explicit_flags.cli_parsed = true;
+	opts.explicit_flags.matmul_path_set = state.matmul_path_set;
+	opts.explicit_flags.force_staged_set = state.force_staged_set;
+	opts.explicit_flags.pd_min_prompt_tokens_set = state.pd_min_prompt_tokens_set;
+	opts.explicit_flags.split_layer_set = state.split_layer_set;
+	opts.explicit_flags.expert_ratio_set = state.expert_ratio_set;
+	opts.explicit_flags.prefill_chunk_set = opts.prefill_chunk_explicit;
 }
 
 } /* namespace cinder::cli */

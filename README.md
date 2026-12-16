@@ -163,7 +163,7 @@ Choose single-GPU or dual-GPU execution with `--mode`:
 | `expert-split` | Metal + R9700 | MoE models with shared trunk on Metal and routed experts on R9700 |
 | `prefill-decode` | Metal + R9700 | Disaggregated prompt prefill and token decode across both GPUs |
 | `prefill-accel` | Metal + R9700 | Partial-layer `[0, K)` prefill acceleration on R9700 with full-model decode on Apple Silicon UMA |
-| `speculative` | Metal + R9700 | Zero-replay drafting with an external drafter or native MTP head |
+| `speculative` | Metal + R9700 / single-GPU | Zero-replay drafting with an external drafter, native MTP head, DFlash2, EAGLE-3, or standalone n-gram |
 | `single-cpu` | CPU | Reference parity checks and headless testing |
 
 ```sh
@@ -280,4 +280,4 @@ Cinder uses techniques and formats from these projects:
 - **[TinyGPU](https://github.com/tinygrad/tinygrad)** from tinygrad: the Apple-signed PCIDriverKit bridge that [`macrdna`](https://github.com/trozzelle/macrdna) uses to reach the R9700.
 - **[TensorFold](https://github.com/ashhart/TensorFold)** by ashhart, through jayleaton's [Qwen4-35B-A3B R9700 recipe](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold): the exact Cauchy-Schwarz vocabulary screen for the LM head, W4A8 INT8 WMMA for trellis weights, the LDS-free DPP/`permlane16` 128-point Hadamard transform, and the L3-pinned deterministic `int32` MoE combine.
 - **[RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)**: the DFlash2 block drafter for Qwen4-35B-A3B. Cinder implements its architecture and loads its weights.
-- **[radiance](https://codeberg.org/StillDeadcode/radiance)** by StillDeadcode, with spizzerp's [R9700 patches](https://github.com/Spizzerp/qwen4-35b-a3b-r9700-radiance): prompt-copy drafting next to a drafter, where a copy is accepted only when it agrees with the drafter (`--draft-hybrid-agree`).
+- **[radiance](https://codeberg.org/StillDeadcode/radiance)** by StillDeadcode, with spizzerp's [R9700 patches](https://github.com/Spizzerp/qwen4-35b-a3b-r9700-radiance): prompt-copy drafting next to a drafter, where a copy is accepted only when it agrees with the drafter (`--draft-hybrid-agree`), and empirical verify-width `hold_costs` modeling for adaptive speculative depth (`engine/spec_adaptive.{h,cpp}`).

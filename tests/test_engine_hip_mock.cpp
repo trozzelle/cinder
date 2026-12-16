@@ -13287,6 +13287,52 @@ void test_hip_mla(const std::string &mock_lib_path,
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
 
+	/* 5c. Multi-slot verify_batched with n_items > mla_abs_items() (16) offsets batch_slots_buf_ and
+	 *     batch_positions_buf_ across sub-chunks (16 + 16 + 3) in mla_attend_absorbed(). */
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_slots(64u, 4u) == 0);
+		mock_hip_state *st = get_state();
+
+		std::vector<BatchItem> vitems;
+		for (uint32_t s = 0u; s < 3u; s++) {
+			for (uint32_t p = 0u; p < 10u; p++)
+				vitems.push_back({s, p});
+		}
+		for (uint32_t p = 0u; p < 5u; p++)
+			vitems.push_back({3u, p});
+		std::vector<int32_t> vtoks(35u);
+		for (size_t i = 0u; i < vtoks.size(); i++)
+			vtoks[i] = static_cast<int32_t>(i % cfg.vocab_size);
+
+		CHECK(hip->embed_tokens(vtoks.data(), 35u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_verify_batched(0u, cfg.n_layers, vitems.data(), 35u) == 0);
+		CHECK_EQ(s1b_count(st, "mla_decode_splitk_p1"), 6);
+		const mock_hip_launch_record *c0 = mla_find(st, "mla_decode_splitk_p1", 0);
+		const mock_hip_launch_record *c1 = mla_find(st, "mla_decode_splitk_p1", 1);
+		const mock_hip_launch_record *c2 = mla_find(st, "mla_decode_splitk_p1", 2);
+		CHECK(c0 != nullptr && c1 != nullptr && c2 != nullptr);
+		CHECK_EQ(c0->gy, 16u);
+		CHECK_EQ(c0->args[8], 16u);
+		CHECK_EQ(c0->args[19], 1u);
+		CHECK_EQ(c1->gy, 16u);
+		CHECK_EQ(c1->args[8], 16u);
+		CHECK_EQ(c1->args[19], 1u);
+		CHECK_EQ(c1->args[6], c0->args[6] + 16ull * sizeof(uint32_t));
+		CHECK_EQ(c1->args[7], c0->args[7] + 16ull * sizeof(uint32_t));
+		CHECK_EQ(c2->gy, 3u);
+		CHECK_EQ(c2->args[8], 3u);
+		CHECK_EQ(c2->args[19], 1u);
+		CHECK_EQ(c2->args[6], c0->args[6] + 32ull * sizeof(uint32_t));
+		CHECK_EQ(c2->args[7], c0->args[7] + 32ull * sizeof(uint32_t));
+		CHECK(hip->sync() == 0);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
 	/* 6. Expert-split + embedded MTP: the experts-only worker skips the leading dense layer, the trunk routes with
 	 *    noaux_tc through the split path, and the MTP block commits its latent row into the contiguous F16 cache. */
 	MlaGgufSpec mtp_spec;

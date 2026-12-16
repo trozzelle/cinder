@@ -125,7 +125,11 @@ struct RouterModelConfig {
 	std::optional<uint32_t> max_tts_seconds;      /* 1..1800 */
 	std::string                 mtp_model;
 	std::string                 mtp_model_path;
-	std::string                 draft_mode;       /* "" | "external" | "mtp" */
+	std::string dflash2_model;      /* as written; DFlash2DraftModel directory */
+	std::string dflash2_model_path; /* resolved; empty when unset or pending_pull */
+	std::string eagle3_model;       /* as written; EAGLE-3 checkpoint directory */
+	std::string eagle3_model_path;  /* resolved; empty when unset or pending_pull */
+	std::string draft_mode;         /* "" | "external" | "mtp" | "dflash2" | "eagle3" */
 	std::optional<uint32_t>     draft_tokens;
 	std::string weights; /* "" | none | auto | q8_0 | fp8 | q4_0 | mlx8 | mlx4 | mxfp4 */
 	std::string                 matmul_path;      /* "" | auto | scalar | wmma | mpp */
@@ -155,6 +159,8 @@ struct RouterConfig {
 	uint32_t    prefix_cache_disk_writes_gb = 20u; /* router-wide rolling 24h SSD write cap (GiB); 0 = unlimited */
 	uint32_t    cache_history_spacing = 512u; /* default checkpoint spacing (tokens); 0 = keep all */
 	std::string weights; /* default load-time ISQ for models that omit `weights` */
+	std::string calibration_path; /* explicit --calibration path ("" = default path) */
+	bool no_calibration = false;  /* --no-calibration / CINDER_NO_CALIBRATION=1 */
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */
 
 	/* Explicit [[models]] entries in file order, then discovered cache entries sorted by id. */

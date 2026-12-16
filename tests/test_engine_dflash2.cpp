@@ -1370,12 +1370,6 @@ void test_engine_init_validation()
 	CHECK(eng.init(o, &err) == -ENOTSUP && err.find("--draft-gpu") != std::string::npos,
 	      "the drafter must run on the target GPU");
 
-	o = d2_engine_opts(gguf.path(), good.path);
-	o.target_gpu = GpuChoice::Metal;
-	o.draft_gpu  = GpuChoice::Metal;
-	CHECK(eng.init(o, &err) == -ENOTSUP && err.find("Metal") != std::string::npos,
-	      "the Metal backend has no DFlash2 path: refused before a Metal context or any target weight exists");
-
 	o = d2_engine_opts(gguf.path(), "/nonexistent/dflash2");
 	CHECK(eng.init(o, &err) != 0 && !err.empty(), "a missing checkpoint directory is refused");
 

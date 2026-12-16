@@ -10,6 +10,7 @@
 #define CINDER_ENGINE_SCHEDULER_H
 
 #include "backend.h"
+#include "calibration.h"
 #include "lora.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_ring.h>
@@ -17,6 +18,7 @@
 #include "encoder_model.h"
 #include "inkling2_model.h"
 #include "draft_hybrid.h"
+#include "spec_adaptive.h"
 #include "model_store.h"
 #include "model_fit.h"
 #include "token_constraint.h"
@@ -99,8 +101,12 @@ using GpuChoice = BackendKind;
 
 enum class DraftMode : uint32_t {
 	External = 0, /* Separate draft GGUF (e.g. Qwen3.5-0.8B -> 9B/27B) */
-	Mtp      = 1, /* Native nextn MTP block (embedded or separate mtp GGUF) */
-	DFlash2  = 2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
+	Mtp = 1,      /* Native nextn MTP block (embedded or separate mtp GGUF) */
+	DFlash2 =
+		2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
+	Ngram = 3, /* Zero-weight standalone prompt-copy n-gram drafter (single-GPU, all backends) */
+	Eagle3 =
+		4, /* Native EAGLE-3 autoregressive hidden-state drafter (single-GPU, --eagle3-model) */
 };
 
 /* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
@@ -116,6 +122,7 @@ struct EngineOptions {
 	std::string draft_model_path;
 	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */
 	std::string dflash2_model_path; /* DFlash2DraftModel checkpoint directory (--draft-mode dflash2) */
+	std::string eagle3_model_path;  /* EAGLE-3 checkpoint directory (--draft-mode eagle3) */
 
 	/* Layer-split options */
 	uint32_t  split_layer        = 0;     /* 0 = auto VRAM + bandwidth aware */
@@ -150,6 +157,16 @@ struct EngineOptions {
 	 * token history, so one verify pass can cover up to hybrid_draft.max_verify_window drafts.
 	 */
 	HybridDraftConfig hybrid_draft{};
+
+	/*
+	 * Standalone n-gram drafter minimum match length (--ngram-min-match, --draft-mode ngram),
+	 * empirical hold_costs adaptive draft depth (--adaptive-draft / --no-adaptive-draft), and
+	 * optional startup verify-width warmup calibration (--spec-calibrate / --no-spec-calibrate).
+	 */
+	uint32_t            ngram_min_match          = 4u;
+	AdaptiveDraftConfig adaptive_draft{};
+	bool                adaptive_draft_explicit   = false;
+	bool                spec_calibrate_hold_costs = false;
 
 	/* Runtime & sampling */
 	uint32_t    context_len   = 2048;
@@ -259,6 +276,12 @@ struct EngineOptions {
 	std::string chat_template_file;
 	/* Startup runtime LoRA adapters (--lora [<name>=]<path>[:<scale>]). */
 	std::vector<LoraSpec> loras;
+
+	/* Per-host / per-model calibration (--calibration / --no-calibration). */
+	std::string calibration_path;
+	bool no_calibration = false;
+	CalibrationExplicitFlags explicit_flags{};
+	CalibratedEngineOverrides calibrated{};
 };
 
 struct LoraRequestItem {
@@ -282,12 +305,14 @@ struct LoadedLoraInfo {
 
 /*
  * Rows of the largest verify pass one speculative round can run: the anchor plus the neural drafts, or a prompt-copy
- * continuation up to hybrid_draft.max_verify_window (MTP and DFlash2 only; an external draft model verifies exactly
- * its own drafts). Sizes the recurrent history ring, the draft / verify scratch and the VRAM estimates.
+ * continuation up to hybrid_draft.max_verify_window (MTP, DFlash2 and EAGLE-3; an external draft model verifies
+ * exactly its own drafts). Sizes the recurrent history ring, the draft / verify scratch and the VRAM estimates.
  */
 inline uint32_t spec_max_verify_rows(const EngineOptions &o)
 {
-	const bool hybrid = o.hybrid_draft.enable_prompt_copy && o.draft_mode != DraftMode::External;
+	const bool hybrid = o.hybrid_draft.enable_prompt_copy &&
+	                    (o.draft_mode == DraftMode::Mtp || o.draft_mode == DraftMode::DFlash2 ||
+	                     o.draft_mode == DraftMode::Eagle3);
 	return std::max<uint32_t>(o.draft_tokens, hybrid ? o.hybrid_draft.max_verify_window : 0u) + 1u;
 }
 
@@ -479,6 +504,13 @@ enum class AutoChunkDevice : uint32_t { None = 0, Hip, Metal };
 
 AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts);
 uint32_t        auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg);
+uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg,
+                                    const CalibratedEngineOverrides &cal);
+void apply_calibration_overrides_to_options(const CalibratedEngineOverrides &ov,
+                                            const CalibrationExplicitFlags &explicit_flags,
+                                            EngineOptions &opts);
+void maybe_load_engine_calibration(const ModelStore &store, const ModelConfig &cfg,
+                                   EngineOptions &opts);
 uint32_t        fit_auto_prefill_chunk(uint32_t ceiling,
 				       uint64_t headroom_bytes,
 				       const std::function<uint64_t(uint32_t)> &scratch_bytes);
@@ -656,6 +688,22 @@ public:
 			   const ScoreSequenceOptions &opts,
 			   ScoreSequenceResult &out,
 			   std::string *err = nullptr);
+
+	/*
+	 * Idle-engine calibration benchmarks executed on slot 0 without touching the
+	 * prefix cache (-EBUSY while batch work is active).
+	 *  - benchmark_prefill_chunk: times chunked prefill of `tokens` using `chunk_size`
+	 *    (<= opts_.prefill_chunk) and `matmul_path`, restoring the original matmul path.
+	 *  - benchmark_verify_window: prefills `prefix_tokens` once and times single-pass
+	 *    M-row verify forwards (including full-row lm_head logits) at fixed KV offset.
+	 */
+	int benchmark_prefill_chunk(const std::vector<int32_t> &tokens, uint32_t chunk_size,
+	                            MatmulPath matmul_path, uint32_t warmup_runs,
+	                            uint32_t timed_runs, double &out_median_ms,
+	                            std::string *err = nullptr);
+	int benchmark_verify_window(const std::vector<int32_t> &prefix_tokens, uint32_t m_rows,
+	                            uint32_t warmup_runs, uint32_t timed_runs,
+	                            double &out_median_ms, std::string *err = nullptr);
 	/*
 	 * Teacher-forced hidden-state harvesting for offline concept learning and Jacobian
 	 * lens fitting. Prefills `[0, opts.harvest_start_pos)` in chunks without capture,
@@ -717,6 +765,10 @@ public:
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus batch_status() const;
 	KvPoolRuntimeStats kv_pool_stats() const;
+	/* Unit-testing hooks for multi-slot speculative verification & hold-cost curves. */
+	void debug_set_force_verify_batched_enotsup(bool enable);
+	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
+	                           uint32_t *out_current_k = nullptr) const;
 
 private:
 	struct ExecState;
@@ -747,11 +799,14 @@ private:
 	std::unique_ptr<ComputeBackend> primary_;   /* single / first / prefill / target / expert-primary */
 	std::unique_ptr<ComputeBackend> secondary_; /* second / decode / draft / expert-worker */
 	/*
-	 * Speculative MTP / DFlash2 with draft_gpu == target_gpu: one backend loads the target plus its embedded MTP block
-	 * (or the DFlash2 sidecar), secondary_ stays null and the draft side runs through draft_backend().
+	 * Speculative MTP / DFlash2 / EAGLE-3 with draft_gpu == target_gpu: one backend loads the target plus its embedded
+	 * MTP block (or the DFlash2 / EAGLE-3 sidecar), secondary_ stays null and the draft side runs through draft_backend().
 	 */
 	bool                            same_gpu_spec_ = false;
 	std::vector<uint32_t>           dflash2_tap_layers_; /* target_layer_ids of the DFlash2 checkpoint (tap capture) */
+	std::vector<uint32_t>
+		eagle3_tap_layers_; /* resolved target tap layer IDs for EAGLE-3 (tap capture) */
+	SpecHoldCostCurve               spec_hold_cost_curve_{}; /* shared empirical verify/draft cost curve */
 
 	mutable std::mutex              kv_stats_mu_;
 	KvPoolStats                     cached_kv_stats_{};

@@ -22,6 +22,7 @@
 namespace cinder {
 
 struct DFlash2Config; /* engine/dflash2_model.h */
+struct Eagle3Config;  /* engine/eagle3_model.h */
 struct EngineOptions; /* engine/scheduler.h */
 
 /* Mirror of ExecMode / GpuChoice without pulling GPU runtime headers into zero-GPU CLI binaries. */
@@ -91,8 +92,10 @@ struct FitRequest {
 	FitGpuChoice first_gpu             = FitGpuChoice::Metal;
 	bool         has_second_gpu        = false;
 	FitGpuChoice second_gpu            = FitGpuChoice::Hip;
-	uint32_t     split_layer           = 0u;    /* 0 = auto */
-	float        expert_ratio          = 0.0f;  /* 0 = auto */
+	uint32_t split_layer = 0u; /* 0 = auto */
+	float expert_ratio = 0.0f; /* 0 = auto */
+	float calibrated_hip_split_ratio =
+		0.0f; /* 0 = uncalibrated; else calibrated HIP bandwidth share [0.15, 0.85] */
 	/*
 	 * Explicit Speculative drafter, held by the draft GPU (second_gpu). With spec_draft_sized the target GPU
 	 * (first_gpu) holds the target alone and the draft GPU holds spec_draft_fixed_bytes plus
@@ -114,6 +117,7 @@ struct ModelFootprint {
 	std::string           weight_format_label;
 	bool                  is_moe                   = false;
 	uint32_t              n_layers                 = 0u;
+	uint32_t d_model = 0u;
 	uint32_t max_split_layer =
 		0xFFFFFFFFu; /* < n_layers when KV sharing constrains LayerSplit */
 	uint32_t              n_experts                = 0u;
@@ -195,6 +199,20 @@ uint64_t estimate_dflash2_drafter_bytes(const DFlash2Config &d2_cfg,
 					const ModelConfig &target_cfg,
 					const EngineOptions &opts,
 					const std::string &dflash2_dir);
+
+/*
+ * Per-token F32 KV cache footprint of an EAGLE-3 drafter (L * 2 * n_kv_heads * head_dim * 4).
+ */
+uint64_t estimate_eagle3_kv_bytes_per_token(const Eagle3Config &e3_cfg);
+
+/*
+ * Device bytes of an EAGLE-3 sidecar drafter next to its target: F16 fc and decoder projections,
+ * optional own embed / lm_head and d2t table, F32 KV cache (when opts.context_len > 0, else tail
+ * draft-step KV only so auto-context planners charge per-token KV separately), tap staging and
+ * scratch buffers.
+ */
+uint64_t estimate_eagle3_drafter_bytes(const Eagle3Config &e3_cfg, const ModelConfig &target_cfg,
+                                       const EngineOptions &opts, const std::string &eagle3_dir);
 
 std::string format_fit_plan_json(const ModelFootprint &fp,
 				 const HardwareProfile &hw,

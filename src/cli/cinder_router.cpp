@@ -1037,26 +1037,43 @@ void print_router_usage()
 	std::printf(
 		"Usage: cinder serve --router [options]\n"
 		"\n"
-		"Device-aware multi-model HTTP/SSE router spawning isolated cinder-serve children.\n"
+		"Device-aware multi-model HTTP/SSE router spawning isolated cinder-serve "
+		"children.\n"
 		"\n"
 		"Options:\n"
 		"  --router                     Enable multi-model router mode\n"
-		"  --router-config PATH         TOML configuration file (default: $CINDER_ROUTER_CONFIG or ~/.config/cinder/router.toml)\n"
-		"  --no-default-config          Ignore ~/.config/cinder/router.toml when --router-config is omitted\n"
+		"  --router-config PATH         TOML configuration file (default: "
+		"$CINDER_ROUTER_CONFIG or ~/.config/cinder/router.toml)\n"
+		"  --no-default-config          Ignore ~/.config/cinder/router.toml when "
+		"--router-config is omitted\n"
 		"  --host ADDR                  Bind address (default: 127.0.0.1)\n"
 		"  --port PORT                  Listen port (default: 18080)\n"
-		"  --auto-policy POLICY         Placement policy: hip-first | metal-first | unified-first | metal-only\n"
-		"  --max-loaded N               Max concurrently loaded models (0 = unlimited, default: 4)\n"
-		"  --idle-ttl DUR               Default per-model idle unload TTL (e.g. 10m, 300s, off; default: 10m)\n"
-		"  --load-wait-timeout DUR      Max wait for cold load or busy capacity (default: 60s)\n"
+		"  --auto-policy POLICY         Placement policy: hip-first | metal-first | "
+		"unified-first | metal-only\n"
+		"  --max-loaded N               Max concurrently loaded models (0 = unlimited, "
+		"default: 4)\n"
+		"  --idle-ttl DUR               Default per-model idle unload TTL (e.g. 10m, 300s, "
+		"off; default: 10m)\n"
+		"  --load-wait-timeout DUR      Max wait for cold load or busy capacity (default: "
+		"60s)\n"
 		"  --shutdown-timeout DUR       Drain timeout on SIGINT/SIGTERM (default: 10s)\n"
 		"  --max-connections N          Max concurrent HTTP connections (default: 64)\n"
-		"  --api-key KEY                Require Bearer/X-Api-Key auth on non-health routes (or $CINDER_API_KEY)\n"
-		"  --cors-origin ORIGINS        Allowed CORS origins ('*' or comma-separated http(s)://host[:port])\n"
-		"  --models-dir PATH            Model cache directory (default: $CINDER_MODELS_DIR or ~/.cache/cinder/models)\n"
-		"  --no-discover-cache          Serve only explicit [[models]] entries from router.toml\n"
-		"  --auto-pull                  Allow uncached Hugging Face model references to be pulled on demand\n"
-		"  --socket PATH                macrdnad Unix socket for telemetry (default: $MACRDNA_SOCKET)\n"
+		"  --api-key KEY                Require Bearer/X-Api-Key auth on non-health routes "
+		"(or $CINDER_API_KEY)\n"
+		"  --cors-origin ORIGINS        Allowed CORS origins ('*' or comma-separated "
+		"http(s)://host[:port])\n"
+		"  --models-dir PATH            Model cache directory (default: $CINDER_MODELS_DIR "
+		"or ~/.cache/cinder/models)\n"
+		"  --no-discover-cache          Serve only explicit [[models]] entries from "
+		"router.toml\n"
+		"  --auto-pull                  Allow uncached Hugging Face model references to be "
+		"pulled on demand\n"
+		"  --calibration PATH           Load host/model calibration profile and forward to "
+		"children\n"
+		"  --no-calibration             Disable calibration auto-loading for router and "
+		"children\n"
+		"  --socket PATH                macrdnad Unix socket for telemetry (default: "
+		"$MACRDNA_SOCKET)\n"
 		"  -h, --help                   Show this help text\n");
 }
 
@@ -1205,6 +1222,18 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 		} else if (a == "--models-dir" || split_eq("--models-dir", v)) {
 			if (!need_val("--models-dir", v)) return -EINVAL;
 			out.models_dir = v;
+		} else if (a == "--calibration" || split_eq("--calibration", v)) {
+			if (!need_val("--calibration", v))
+				return -EINVAL;
+			if (v.empty()) {
+				err = "--calibration requires a non-empty value";
+				return -EINVAL;
+			}
+			out.calibration_path = v;
+			out.no_calibration = false;
+		} else if (a == "--no-calibration") {
+			out.no_calibration = true;
+			out.calibration_path.reset();
 		} else if (a == "--socket" || split_eq("--socket", v)) {
 			if (!need_val("--socket", v)) return -EINVAL;
 			out.socket_path = v;
@@ -1291,7 +1320,10 @@ int CinderRouterServer::start(std::string *err)
 			owns_runtime_dir_ = true;
 		}
 		PosixChildOptions popts;
-		popts.stop_grace_ms = std::max<uint32_t>(1000u, saturate_sec_to_ms(cfg_.shutdown_timeout_sec));
+		popts.stop_grace_ms =
+			std::max<uint32_t>(1000u, saturate_sec_to_ms(cfg_.shutdown_timeout_sec));
+		popts.calibration_path = cfg_.calibration_path;
+		popts.no_calibration = cfg_.no_calibration;
 		ops = make_posix_child_ops(paths_, runtime_dir_, popts);
 	}
 	bound_loopback_ = is_loopback_bind_host(cfg_.host);
@@ -1472,6 +1504,21 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 						[](const RouterModelConfig &m) { return m.discovered; }),
 				 cfg.models.end());
 	}
+	if (ov.no_calibration) {
+		cfg.no_calibration = true;
+		cfg.calibration_path.clear();
+	} else if (ov.calibration_path.has_value()) {
+		cfg.no_calibration = false;
+		cfg.calibration_path = *ov.calibration_path;
+	} else {
+		if (const char *env_nc = std::getenv("CINDER_NO_CALIBRATION");
+		    env_nc && (std::strcmp(env_nc, "1") == 0 || std::strcmp(env_nc, "true") == 0)) {
+			cfg.no_calibration = true;
+		} else if (const char *env_cp = std::getenv("CINDER_CALIBRATION_PATH");
+		           env_cp && env_cp[0] != '\0') {
+			cfg.calibration_path = env_cp;
+		}
+	}
 }
 
 int CinderRouterServer::reload_config(std::string *err)
@@ -1483,8 +1530,12 @@ int CinderRouterServer::reload_config(std::string *err)
 	int rc = load_router_config(cur.config_path, models_dir, opts_.allow_auto_pull, next, err);
 	if (rc != 0)
 		return rc;
-	if (opts_.cli_overrides.has_value())
+	if (opts_.cli_overrides.has_value()) {
 		apply_cli_overrides_to_config(next, *opts_.cli_overrides);
+	} else {
+		next.calibration_path = cur.calibration_path;
+		next.no_calibration = cur.no_calibration;
+	}
 	next.host = cur.host;
 	next.port = cur.port;
 	if (!pool_) {
@@ -2452,14 +2503,18 @@ void CinderRouterServer::handle_connection(int client_fd)
 	}
 	const std::string canonical_id    = m_ptr->id;
 	bool              pending_pull    = m_ptr->pending_pull;
-	std::string       model_ref       = m_ptr->model;
-	std::string       draft_model_ref = m_ptr->draft_model;
-	std::string       mtp_model_ref   = m_ptr->mtp_model;
-	std::string       cur_model_path  = m_ptr->model_path;
-	std::string       cur_draft_path  = m_ptr->draft_model_path;
-	std::string       cur_mtp_path    = m_ptr->mtp_model_path;
-	std::string       mmproj_ref      = m_ptr->mmproj;
-	std::string       cur_mmproj_path = m_ptr->mmproj_path;
+	std::string model_ref = m_ptr->model;
+	std::string draft_model_ref = m_ptr->draft_model;
+	std::string mtp_model_ref = m_ptr->mtp_model;
+	std::string dflash2_model_ref = m_ptr->dflash2_model;
+	std::string eagle3_model_ref = m_ptr->eagle3_model;
+	std::string cur_model_path = m_ptr->model_path;
+	std::string cur_draft_path = m_ptr->draft_model_path;
+	std::string cur_mtp_path = m_ptr->mtp_model_path;
+	std::string cur_dflash2_path = m_ptr->dflash2_model_path;
+	std::string cur_eagle3_path = m_ptr->eagle3_model_path;
+	std::string mmproj_ref = m_ptr->mmproj;
+	std::string cur_mmproj_path = m_ptr->mmproj_path;
 	std::optional<RouterProfile> profile_copy;
 	if (prof_ptr)
 		profile_copy = *prof_ptr;
@@ -2474,14 +2529,18 @@ void CinderRouterServer::handle_connection(int client_fd)
 			bool still_pending = false;
 			for (const auto &entry : latest.models) {
 				if (entry.id == canonical_id) {
-					still_pending   = entry.pending_pull;
-					model_ref       = entry.model;
+					still_pending = entry.pending_pull;
+					model_ref = entry.model;
 					draft_model_ref = entry.draft_model;
-					mtp_model_ref   = entry.mtp_model;
-					cur_model_path  = entry.model_path;
-					cur_draft_path  = entry.draft_model_path;
-					cur_mtp_path    = entry.mtp_model_path;
-					mmproj_ref      = entry.mmproj;
+					mtp_model_ref = entry.mtp_model;
+					dflash2_model_ref = entry.dflash2_model;
+					eagle3_model_ref = entry.eagle3_model;
+					cur_model_path = entry.model_path;
+					cur_draft_path = entry.draft_model_path;
+					cur_mtp_path = entry.mtp_model_path;
+					cur_dflash2_path = entry.dflash2_model_path;
+					cur_eagle3_path = entry.eagle3_model_path;
+					mmproj_ref = entry.mmproj;
 					cur_mmproj_path = entry.mmproj_path;
 					break;
 				}
@@ -2521,11 +2580,20 @@ void CinderRouterServer::handle_connection(int client_fd)
 				return !out_path.empty();
 			};
 
-			std::string resolved_model, resolved_draft, resolved_mtp, resolved_mmproj, pull_err;
-			if (!pull_if_unresolved(model_ref, cur_model_path, resolved_model, pull_err) ||
-			    !pull_if_unresolved(draft_model_ref, cur_draft_path, resolved_draft, pull_err) ||
-			    !pull_if_unresolved(mtp_model_ref, cur_mtp_path, resolved_mtp, pull_err) ||
-			    !pull_if_unresolved(mmproj_ref, cur_mmproj_path, resolved_mmproj, pull_err)) {
+			std::string resolved_model, resolved_draft, resolved_mtp, resolved_dflash2,
+				resolved_eagle3, resolved_mmproj, pull_err;
+			if (!pull_if_unresolved(model_ref, cur_model_path, resolved_model,
+			                        pull_err) ||
+			    !pull_if_unresolved(draft_model_ref, cur_draft_path, resolved_draft,
+			                        pull_err) ||
+			    !pull_if_unresolved(mtp_model_ref, cur_mtp_path, resolved_mtp,
+			                        pull_err) ||
+			    !pull_if_unresolved(dflash2_model_ref, cur_dflash2_path,
+			                        resolved_dflash2, pull_err) ||
+			    !pull_if_unresolved(eagle3_model_ref, cur_eagle3_path, resolved_eagle3,
+			                        pull_err) ||
+			    !pull_if_unresolved(mmproj_ref, cur_mmproj_path, resolved_mmproj,
+			                        pull_err)) {
 				send_error_envelope(client_fd, 502, err_env, "server_error",
 				                    "model_pull_failed", "api_error",
 				                    pull_err.empty() ? ("failed to pull model '" +
@@ -2548,6 +2616,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 							entry.draft_model_path = resolved_draft;
 						if (entry.mtp_model_path.empty() && !resolved_mtp.empty())
 							entry.mtp_model_path = resolved_mtp;
+						if (entry.dflash2_model_path.empty() &&
+						    !resolved_dflash2.empty())
+							entry.dflash2_model_path = resolved_dflash2;
+						if (entry.eagle3_model_path.empty() &&
+						    !resolved_eagle3.empty())
+							entry.eagle3_model_path = resolved_eagle3;
 						if (entry.mmproj_path.empty() && !resolved_mmproj.empty())
 							entry.mmproj_path = resolved_mmproj;
 						entry.pending_pull = false;

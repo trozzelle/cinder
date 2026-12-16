@@ -312,6 +312,26 @@ struct MetalQuantOps {
 					 const MetalExpertWeight &down_w,
 					 uint32_t d_model,
 					 uint32_t d_ff_exp) = nullptr;
+
+	/* Optional sparse-block matmul: evaluates only 128-row blocks where
+	 * (use_ids ? block == block_ids[m, idx] for some idx < block_counts[m]
+	 *          : block_flags[m * n_blocks + block] != 0)
+	 * and writes exact FP32 logits to y. Optional: may be nullptr for formats
+	 * that do not implement block-sparse evaluation. */
+	int (*encode_matmul_blocks)(const void *state,
+				    id<MTLComputeCommandEncoder> enc,
+				    id<MTLBuffer> x,
+				    uint32_t n_tokens,
+				    const MetalWeight &w,
+				    id<MTLBuffer> dummy_buf,
+				    id<MTLBuffer> y,
+				    uint32_t y_stride_floats,
+				    uint32_t n_blocks,
+				    id<MTLBuffer> block_flags,
+				    id<MTLBuffer> block_ids,
+				    id<MTLBuffer> block_counts,
+				    uint32_t max_hot_blocks,
+				    bool use_ids) = nullptr;
 };
 
 class MetalQuantRegistry {
@@ -369,6 +389,21 @@ public:
 			  id<MTLBuffer> dummy_buf,
 			  id<MTLBuffer> y,
 			  MatmulPath matmul_path = MatmulPath::Auto) const;
+
+	bool supports_matmul_blocks(WeightFormat fmt) const;
+	int encode_matmul_blocks(id<MTLComputeCommandEncoder> enc,
+				 id<MTLBuffer> x,
+				 uint32_t n_tokens,
+				 const MetalWeight &w,
+				 id<MTLBuffer> dummy_buf,
+				 id<MTLBuffer> y,
+				 uint32_t y_stride_floats,
+				 uint32_t n_blocks,
+				 id<MTLBuffer> block_flags,
+				 id<MTLBuffer> block_ids,
+				 id<MTLBuffer> block_counts,
+				 uint32_t max_hot_blocks,
+				 bool use_ids) const;
 
 	int encode_moe_gate_up(id<MTLComputeCommandEncoder> enc,
 			       id<MTLBuffer> x,
@@ -472,6 +507,12 @@ private:
 	void *awq_gptq_state_ = nullptr;
 	bool metal4_mpp_ = false;
 };
+
+/*
+ * Populate a 1-plane dense row-major F16 MetalWeight descriptor [R, K] adopting
+ * an already-retained MTLBuffer (caller transfers its +1 retain to MetalWeight).
+ */
+int make_f16_metal_weight(id<MTLBuffer> buf, uint32_t K, uint32_t R, MetalWeight &out);
 
 } /* namespace cinder */
 
