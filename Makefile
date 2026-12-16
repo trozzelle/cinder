@@ -614,6 +614,10 @@ $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o: tests/test_engine_audio_
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
+$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_cloning_server.o: tests/test_engine_tts_cloning_server.mm engine/server.h engine/audio_encode_pcm.h engine/tts_config.h engine/model_fit.h src/cli/cinder_speak.h | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
+
 $(ASAN_OBJ_DIR)/cli_cinder_paths.o: src/cli/cinder_paths.cpp $(CINDER_VERSION_STAMP)
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) $(CINDER_VERSION_FLAG) -c $< -o $@
@@ -975,6 +979,10 @@ $(ASAN_DIR)/test_engine_tts_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_tts_serv
 $(ASAN_DIR)/test_engine_audio_vlm_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_tts_cloning_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_tts_cloning_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_speak.o $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_tts_cloning_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_speak.o $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 $(ASAN_DIR)/test_engine_ollama: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ollama.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ollama.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
@@ -1245,6 +1253,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_audio_vlm_server \
 	$(ASAN_DIR)/test_engine_parakeet_server \
 	$(ASAN_DIR)/test_engine_tts_server \
+	$(ASAN_DIR)/test_engine_tts_cloning_server \
 	$(ASAN_DIR)/test_engine_gemma \
 	$(ASAN_DIR)/test_engine_phi4 \
 	$(ASAN_DIR)/test_engine_gptoss \
@@ -1689,6 +1698,10 @@ test-engine-tts-extra-cpu: build/test_engine_tts_extra_cpu
 .PHONY: test-engine-tts-cloning-cpu
 test-engine-tts-cloning-cpu: build/test_engine_tts_cloning_cpu
 	./build/test_engine_tts_cloning_cpu
+
+.PHONY: test-engine-tts-cloning-server
+test-engine-tts-cloning-server: $(ASAN_DIR)/test_engine_tts_cloning_server
+	./$(ASAN_DIR)/test_engine_tts_cloning_server
 
 .PHONY: test-engine-whisper-metal
 test-engine-whisper-metal: build/test_engine_whisper_metal

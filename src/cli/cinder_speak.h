@@ -29,7 +29,11 @@ struct SpeakCliOptions {
 	std::string api_key;
 	std::string model;
 	std::string voice = "alloy";
+	bool voice_explicit = false;
 	std::string instructions;
+	std::string ref_audio_path;
+	std::string ref_text;
+	bool x_vector_only = false;
 	std::string language = "auto";
 	std::string format = "wav"; /* wav | pcm | flac | aac */
 	float speed = 1.0f;
@@ -50,6 +54,13 @@ int parse_speak_cli_args(const std::vector<std::string> &args, SpeakCliOptions &
 
 /* Build the OpenAI-compatible JSON request payload for POST /v1/audio/speech. */
 JsonValue build_speech_request_json(const SpeakCliOptions &opts, const std::string &text);
+
+/* Build an RFC 7578 multipart/form-data request for POST /v1/audio/speech with ref_audio. */
+int build_speech_multipart_request(const SpeakCliOptions &opts, const std::string &text,
+                                   const std::string &ref_filename,
+                                   const std::string &ref_audio_bytes,
+                                   std::string &out_content_type, std::string &out_body,
+                                   std::string *err = nullptr);
 
 int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args);
 

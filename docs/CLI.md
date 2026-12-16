@@ -183,6 +183,12 @@ cinder speak "Streaming low-latency speech." \
   --server http://127.0.0.1:18080 --model qwen3-tts --voice vivian --format pcm --stream --stdout \
   > speech.pcm
 
+# Zero-shot voice cloning on a Qwen3-TTS Base checkpoint (full ICL or --x-vector-only)
+cinder speak "Cloned speech from reference audio." \
+  --model Qwen/Qwen3-TTS-12Hz-0.6B-Base \
+  --ref-audio reference.wav --ref-text "Transcript of reference audio." \
+  --output cloned.wav
+
 # Local Metal 4 synthesis with CustomVoice style instructions
 cinder speak "Welcome to Cinder." \
   --model Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \

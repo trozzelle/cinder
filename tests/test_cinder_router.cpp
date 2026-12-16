@@ -2827,6 +2827,99 @@ bool test_kv_grow_and_swap_router_config()
 	return true;
 }
 
+bool test_tts_voices_router_forwarding()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.config.models[0].role = RouterModelRole::Tts; /* sole TTS model: "helper" */
+	opts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	auto child = [&]() { return cluster.child_for("helper"); };
+
+	/* POST register: model from JSON body, forwarded as POST */
+	auto post = http_request(port, "POST", "/v1/audio/voices",
+	                         R"({"model":"helper","name":"narrator","ref_audio":"AAAA"})");
+	CHECK(post.status == 200, "POST /v1/audio/voices must be forwarded");
+	CHECK(child() != nullptr, "tts child spawned");
+	if (child()) {
+		std::lock_guard<std::mutex> lk(child()->mu);
+		CHECK(child()->last_method == "POST" && child()->last_path == "/v1/audio/voices",
+		      "POST upstream method/path preserved");
+	}
+
+	/* GET list: no body, sole tts model resolved, forwarded as GET */
+	auto get = http_request(port, "GET", "/v1/audio/voices");
+	CHECK(get.status == 200, "GET /v1/audio/voices must be forwarded");
+	if (child()) {
+		std::lock_guard<std::mutex> lk(child()->mu);
+		CHECK(child()->last_method == "GET" && child()->last_path == "/v1/audio/voices",
+		      "GET upstream method/path preserved");
+		CHECK(child()->last_body.empty(), "GET upstream carries no body");
+	}
+
+	/* DELETE with explicit ?model= */
+	auto del = http_request(port, "DELETE", "/v1/audio/voices/narrator?model=helper");
+	CHECK(del.status == 200, "DELETE /v1/audio/voices/{name} must be forwarded");
+	if (child()) {
+		std::lock_guard<std::mutex> lk(child()->mu);
+		CHECK(child()->last_method == "DELETE" &&
+		              child()->last_path == "/v1/audio/voices/narrator?model=helper",
+		      "DELETE upstream method/path preserved");
+	}
+
+	/* Unsupported methods stay 405 */
+	CHECK(http_request(port, "DELETE", "/v1/audio/voices").status == 405,
+	      "DELETE on collection must be 405");
+	CHECK(http_request(port, "GET", "/v1/audio/voices/narrator").status == 405,
+	      "GET on item must be 405");
+	CHECK(http_request(port, "GET", "/v1/audio/speech").status == 405,
+	      "GET on speech must stay 405");
+
+	/* Unknown ?model= -> 404 */
+	CHECK(http_request(port, "GET", "/v1/audio/voices?model=nope").status == 404,
+	      "unknown ?model= must be 404");
+	srv.stop();
+
+	/* Two TTS models: ?model= required (400), explicit selection works */
+	{
+		MockCluster c2;
+		RouterServerOptions o2;
+		o2.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+		o2.config.models[0].role = RouterModelRole::Tts;
+		o2.config.models[1].role = RouterModelRole::Tts;
+		o2.enable_daemon_telemetry = false;
+		CinderRouterServer s2(InstallPaths{}, o2, c2.make_ops());
+		CHECK(s2.start(&err) == 0, ("start failed: " + err).c_str());
+		CHECK(http_request(s2.bound_port(), "GET", "/v1/audio/voices").status == 400,
+		      "multiple tts models without ?model= must be 400");
+		CHECK(http_request(s2.bound_port(), "GET", "/v1/audio/voices?model=helper")
+		                      .status == 200,
+		      "?model= selects among multiple tts models");
+		s2.stop();
+	}
+
+	/* No TTS model registered -> 404 */
+	{
+		MockCluster c3;
+		RouterServerOptions o3;
+		o3.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+		o3.enable_daemon_telemetry = false;
+		CinderRouterServer s3(InstallPaths{}, o3, c3.make_ops());
+		CHECK(s3.start(&err) == 0, ("start failed: " + err).c_str());
+		CHECK(http_request(s3.bound_port(), "GET", "/v1/audio/voices").status == 404,
+		      "no tts model registered must be 404");
+		s3.stop();
+	}
+
+	std::printf("[PASS] test_tts_voices_router_forwarding\n");
+	return true;
+}
+
 } /* namespace */
 
 bool test_responses_stateful_lifecycle_routing()
@@ -3221,6 +3314,7 @@ int main()
 	(void)test_eagle3_router_profiles_and_fit();
 	(void)test_responses_stateful_lifecycle_routing();
 	(void)test_kv_grow_and_swap_router_config();
+	(void)test_tts_voices_router_forwarding();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

@@ -1024,15 +1024,80 @@ bool is_audio_multipart_path(std::string_view path)
 	return path == "/v1/audio/transcriptions" || path == "/v1/audio/translations";
 }
 
+bool is_tts_path(std::string_view path)
+{
+	return path == "/v1/audio/speech" || path == "/v1/audio/voices" ||
+	       (path.size() > std::strlen("/v1/audio/voices/") &&
+	        path.compare(0u, std::strlen("/v1/audio/voices/"), "/v1/audio/voices/") == 0);
+}
+
+bool is_tts_voices_collection_path(std::string_view path)
+{
+	return path == "/v1/audio/voices";
+}
+
+bool is_tts_voices_item_path(std::string_view path)
+{
+	constexpr std::string_view kPrefix = "/v1/audio/voices/";
+	return path.size() > kPrefix.size() && path.compare(0u, kPrefix.size(), kPrefix) == 0;
+}
+
+/* Extract and percent-decode `key` from a raw request target's query string. */
+std::string query_param(std::string_view target, std::string_view key)
+{
+	const size_t qpos = target.find('?');
+	if (qpos == std::string_view::npos)
+		return {};
+	std::string_view q = target.substr(qpos + 1u);
+	if (const size_t hash = q.find('#'); hash != std::string_view::npos)
+		q = q.substr(0u, hash);
+	while (!q.empty()) {
+		const size_t amp = q.find('&');
+		std::string_view pair = q.substr(0u, amp);
+		q = (amp == std::string_view::npos) ? std::string_view{} : q.substr(amp + 1u);
+		const size_t eq = pair.find('=');
+		if (pair.substr(0u, eq) != key)
+			continue;
+		if (eq == std::string_view::npos)
+			return {};
+		std::string_view raw = pair.substr(eq + 1u);
+		std::string out;
+		out.reserve(raw.size());
+		auto hexv = [](char c) -> int {
+			if (c >= '0' && c <= '9')
+				return c - '0';
+			if (c >= 'a' && c <= 'f')
+				return c - 'a' + 10;
+			if (c >= 'A' && c <= 'F')
+				return c - 'A' + 10;
+			return -1;
+		};
+		for (size_t i = 0u; i < raw.size(); ++i) {
+			if (raw[i] == '+') {
+				out.push_back(' ');
+			} else if (raw[i] == '%' && i + 2u < raw.size() && hexv(raw[i + 1u]) >= 0 &&
+			           hexv(raw[i + 2u]) >= 0) {
+				out.push_back(static_cast<char>(hexv(raw[i + 1u]) * 16 +
+				                                hexv(raw[i + 2u])));
+				i += 2u;
+			} else {
+				out.push_back(raw[i]);
+			}
+		}
+		return out;
+	}
+	return {};
+}
+
 bool is_forwarded_inference_path(std::string_view path)
 {
 	return path == "/v1/chat/completions" || path == "/v1/completions" ||
 	       path == "/v1/embeddings" || path == "/v1/rerank" || path == "/rerank" ||
-	       is_audio_multipart_path(path) || path == "/v1/audio/speech" ||
-	       path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
-	       path == "/v1/responses" || path == "/tokenize" || path == "/detokenize" ||
-	       path == "/api/chat" || path == "/api/generate" || path == "/api/embed" ||
-	       path == "/api/embeddings" || path == "/api/show";
+	       is_audio_multipart_path(path) || is_tts_path(path) || path == "/v1/messages" ||
+	       path == "/v1/messages/count_tokens" || path == "/v1/responses" ||
+	       path == "/tokenize" || path == "/detokenize" || path == "/api/chat" ||
+	       path == "/api/generate" || path == "/api/embed" || path == "/api/embeddings" ||
+	       path == "/api/show";
 }
 
 bool is_profile_overlay_path(std::string_view path)
@@ -2538,26 +2603,70 @@ void CinderRouterServer::handle_connection(int client_fd)
 		                    cors.allow_origin, cors.vary);
 		return;
 	}
-	if (req.method != "POST") {
+	const bool voices_bodyless =
+		(req.method == "GET" && is_tts_voices_collection_path(req.path)) ||
+		(req.method == "DELETE" && is_tts_voices_item_path(req.path));
+	if (req.method != "POST" && !voices_bodyless) {
+		const char *expected = is_tts_voices_collection_path(req.path)
+		                               ? "expected GET or POST"
+		                       : is_tts_voices_item_path(req.path) ? "expected DELETE"
+		                                                           : "expected POST";
 		send_error_envelope(client_fd, 405, err_env, "invalid_request_error",
-		                    "method_not_allowed", "invalid_request_error", "expected POST",
+		                    "method_not_allowed", "invalid_request_error", expected,
 		                    cors.allow_origin, cors.vary);
 		return;
 	}
 
-	const bool is_audio_multipart = is_audio_multipart_path(req.path);
+	bool is_audio_multipart = is_audio_multipart_path(req.path);
 	const bool is_responses_post = (req.path == "/v1/responses");
 	bool record_responses_route = false;
 	bool injected_responses_model = false;
 	std::string prev_resp_id;
 	std::optional<pid_t> required_owner_pid;
+	if (!is_audio_multipart && is_tts_path(req.path)) {
+		auto ct_probe = req.headers.find("content-type");
+		std::string tmp_b;
+		if (ct_probe != req.headers.end() &&
+		    parse_multipart_content_type(ct_probe->second, tmp_b, nullptr) == 0) {
+			is_audio_multipart = true;
+		}
+	}
 	JsonValue req_json;
 	RouterConfig cfg = copy_config();
 	std::string requested_model;
 	std::string model_field_key = "model";
 	std::string outbound_content_type = "application/json";
 
-	if (is_audio_multipart) {
+	if (voices_bodyless) {
+		requested_model = query_param(req.target, "model");
+		if (requested_model.empty()) {
+			std::string sole_tts;
+			size_t tts_count = 0u;
+			for (const RouterModelConfig &mc : cfg.models) {
+				if (mc.role == RouterModelRole::Tts) {
+					sole_tts = mc.id;
+					++tts_count;
+				}
+			}
+			if (tts_count == 0u) {
+				send_error_envelope(client_fd, 404, err_env,
+				                    "invalid_request_error", "model_not_found",
+				                    "not_found_error", "no tts model is registered",
+				                    cors.allow_origin, cors.vary);
+				return;
+			}
+			if (tts_count > 1u) {
+				send_error_envelope(client_fd, 400, err_env,
+				                    "invalid_request_error", "model_required",
+				                    "invalid_request_error",
+				                    "multiple tts models are registered; pass "
+				                    "?model=<id>",
+				                    cors.allow_origin, cors.vary);
+				return;
+			}
+			requested_model = sole_tts;
+		}
+	} else if (is_audio_multipart) {
 		auto ct_it = req.headers.find("content-type");
 		if (ct_it == req.headers.end()) {
 			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
@@ -2746,22 +2855,23 @@ void CinderRouterServer::handle_connection(int client_fd)
 		                    cors.allow_origin, cors.vary);
 		return;
 	}
-	if (req.path == "/v1/audio/speech" && m_ptr->role != RouterModelRole::Auto &&
+	if (is_tts_path(req.path) && m_ptr->role != RouterModelRole::Auto &&
 	    m_ptr->role != RouterModelRole::Tts) {
 		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 		                    "invalid_model_role", "invalid_request_error",
 		                    "model '" + m_ptr->id + "' has role '" +
 		                            router_role_name(m_ptr->role) +
-		                            "' and does not serve /v1/audio/speech",
+		                            "' and does not serve " + req.path,
 		                    cors.allow_origin, cors.vary);
 		return;
 	}
-	if (req.path != "/v1/audio/speech" && req.path != "/api/show" && req.path != "/tokenize" &&
+	if (!is_tts_path(req.path) && req.path != "/api/show" && req.path != "/tokenize" &&
 	    req.path != "/detokenize" && m_ptr->role == RouterModelRole::Tts) {
 		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 		                    "invalid_model_role", "invalid_request_error",
 		                    "model '" + m_ptr->id +
-		                            "' has role 'tts' and only serves /v1/audio/speech",
+		                            "' has role 'tts' and only serves /v1/audio/speech and "
+		                            "/v1/audio/voices",
 		                    cors.allow_origin, cors.vary);
 		return;
 	}
@@ -2912,7 +3022,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	const std::string target_child_model =
 		selected_lora.empty() ? canonical_id : (canonical_id + ":" + selected_lora);
 	const bool need_model_rewrite =
-		!is_audio_multipart && (requested_model != target_child_model);
+		!voices_bodyless && !is_audio_multipart && (requested_model != target_child_model);
 	std::string outbound_body;
 	if (!is_audio_multipart && profile_copy.has_value() && is_profile_overlay_path(req.path)) {
 		ProfileApiDialect dialect = ProfileApiDialect::OpenAiChat;

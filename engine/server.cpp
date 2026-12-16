@@ -2683,6 +2683,8 @@ struct CinderServer::TtsJob {
 	TtsRequest req;
 	TtsResult result;
 	bool streaming = false;
+	bool register_voice = false;
+	std::string register_voice_name;
 	std::atomic<bool> cancel_flag{false};
 	std::mutex mu;
 	std::condition_variable cv;
@@ -4658,6 +4660,27 @@ void CinderServer::handle_connection(int fd)
 		handle_audio_speech(fd, req.body, req.headers);
 		return;
 	}
+	if (req.path == "/v1/audio/voices") {
+		if (req.method == "GET") {
+			handle_audio_voices_list(fd);
+			return;
+		}
+		if (req.method == "POST") {
+			handle_audio_voices_create(fd, req.body, req.headers);
+			return;
+		}
+		send_json_error(fd, 405, "method not allowed", "invalid_request_error");
+		return;
+	}
+	if (req.path.size() > std::strlen("/v1/audio/voices/") &&
+	    req.path.compare(0u, std::strlen("/v1/audio/voices/"), "/v1/audio/voices/") == 0) {
+		if (req.method != "DELETE") {
+			send_json_error(fd, 405, "method not allowed", "invalid_request_error");
+			return;
+		}
+		handle_audio_voices_delete(fd, req.path.substr(std::strlen("/v1/audio/voices/")));
+		return;
+	}
 	if (req.path == "/v1/messages") {
 		if (req.method != "POST") {
 			send_anthropic_error(fd, 405, "method not allowed");
@@ -5615,6 +5638,11 @@ void CinderServer::run_tts_job(const std::shared_ptr<TtsJob> &job)
 	} else if (!tts_engine_ || !tts_engine_->is_ready()) {
 		rc = -ENODEV;
 		err = "Qwen3-TTS engine not ready";
+	} else if (job->register_voice) {
+		rc = tts_engine_->register_voice_profile(
+			job->register_voice_name, job->req.ref_audio_pcm_24k.data(),
+			job->req.ref_audio_pcm_24k.size(), job->req.ref_text,
+			job->req.x_vector_only, &err);
 	} else {
 		TtsRequest treq = job->req;
 		treq.should_cancel = [this, job]() -> bool {
@@ -6509,10 +6537,285 @@ void CinderServer::handle_audio_transcription(
 	}
 }
 
+namespace
+{
+
+int decode_ref_audio_b64_or_data_uri(std::string_view raw, std::vector<uint8_t> &out_bytes,
+                                     std::string &out_hint, std::string *err)
+{
+	out_bytes.clear();
+	out_hint = "ref.wav";
+	std::string_view b64 = tts_trim_sv(raw);
+	if (b64.size() > 5u && b64.substr(0u, 5u) == "data:") {
+		const size_t comma = b64.find(',');
+		if (comma == std::string_view::npos) {
+			if (err)
+				*err = "'ref_audio' data URI is missing ',' separator";
+			return -EINVAL;
+		}
+		const std::string_view meta = b64.substr(5u, comma - 5u);
+		if (meta.find(";base64") == std::string_view::npos) {
+			if (err)
+				*err = "'ref_audio' data URI must be base64-encoded";
+			return -EINVAL;
+		}
+		if (meta.find("audio/mpeg") != std::string_view::npos ||
+		    meta.find("audio/mp3") != std::string_view::npos)
+			out_hint = "ref.mp3";
+		else if (meta.find("audio/flac") != std::string_view::npos)
+			out_hint = "ref.flac";
+		else if (meta.find("audio/mp4") != std::string_view::npos ||
+		         meta.find("audio/m4a") != std::string_view::npos ||
+		         meta.find("audio/aac") != std::string_view::npos)
+			out_hint = "ref.m4a";
+		else if (meta.find("audio/ogg") != std::string_view::npos)
+			out_hint = "ref.ogg";
+		b64 = b64.substr(comma + 1u);
+	}
+	if (b64.empty()) {
+		if (err)
+			*err = "'ref_audio' must be non-empty base64 audio bytes";
+		return -EINVAL;
+	}
+	return vision_decode_base64(b64, out_bytes, kDefaultMaxRefAudioBytes, err);
+}
+
+bool parse_bool_field(std::string_view raw, bool &out)
+{
+	const std::string lc = tts_ascii_lower(tts_trim_sv(raw));
+	if (lc == "1" || lc == "true" || lc == "yes") {
+		out = true;
+		return true;
+	}
+	if (lc == "0" || lc == "false" || lc == "no" || lc.empty()) {
+		out = false;
+		return true;
+	}
+	return false;
+}
+
+} /* namespace */
+
+void CinderServer::handle_audio_voices_list(int fd)
+{
+	EngineLease lease;
+	if (!acquire_engine_lease(lease, /*wake=*/true)) {
+		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		return;
+	}
+	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_) {
+		send_json_error(fd, 400, "loaded model is not a text-to-speech model");
+		return;
+	}
+	JsonValue resp = JsonValue::make_object();
+	resp["object"] = "list";
+	resp["mode"] = qwen3_tts_mode_name(tts_engine_->config().mode);
+	resp["voice_cloning"] = tts_engine_->supports_voice_cloning();
+	JsonValue data = JsonValue::make_array();
+	if (tts_engine_->config().is_custom_voice()) {
+		for (const std::string &spk : tts_engine_->config().supported_voices()) {
+			JsonValue item = JsonValue::make_object();
+			item["name"] = spk;
+			item["type"] = "builtin";
+			data.push_back(std::move(item));
+		}
+	}
+	for (const auto &prof : tts_engine_->list_voice_profiles()) {
+		JsonValue item = JsonValue::make_object();
+		item["name"] = prof->name;
+		item["type"] = "cloned";
+		item["x_vector_only"] = prof->x_vector_only;
+		item["ref_duration_sec"] = prof->ref_duration_sec;
+		if (!prof->ref_text.empty())
+			item["ref_text"] = prof->ref_text;
+		data.push_back(std::move(item));
+	}
+	resp["data"] = std::move(data);
+	send_http_response(fd, 200, "application/json", json_stringify(resp));
+}
+
+void CinderServer::handle_audio_voices_create(
+	int fd, const std::string &body,
+	const std::unordered_map<std::string, std::string> &headers)
+{
+	EngineLease lease;
+	if (!acquire_engine_lease(lease, /*wake=*/true)) {
+		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		return;
+	}
+	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_) {
+		send_json_error(fd, 400, "loaded model is not a text-to-speech model");
+		return;
+	}
+	if (!tts_engine_->supports_voice_cloning()) {
+		send_json_error(fd, 400,
+		                "loaded TTS model does not support voice cloning (load a "
+		                "Qwen3-TTS Base checkpoint)");
+		return;
+	}
+
+	std::string name;
+	std::string ref_text;
+	bool x_vector_only = false;
+	std::vector<uint8_t> ref_bytes;
+	std::string ref_filename = "ref.wav";
+
+	auto ct_it = headers.find("content-type");
+	std::string boundary;
+	const bool is_multipart =
+		(ct_it != headers.end() &&
+	         parse_multipart_content_type(ct_it->second, boundary, nullptr) == 0);
+	if (is_multipart) {
+		std::vector<MultipartPart> parts;
+		std::string merr;
+		if (parse_multipart_form_data(body, boundary, parts, &merr) != 0) {
+			send_json_error(fd, 400,
+			                merr.empty() ? "invalid multipart/form-data body" : merr);
+			return;
+		}
+		for (const MultipartPart &p : parts) {
+			if (p.name == "name") {
+				name = p.data;
+			} else if (p.name == "ref_text") {
+				ref_text = p.data;
+			} else if (p.name == "x_vector_only") {
+				if (!parse_bool_field(p.data, x_vector_only)) {
+					send_json_error(fd, 400,
+					                "'x_vector_only' must be a boolean");
+					return;
+				}
+			} else if (p.name == "ref_audio" || p.name == "file") {
+				if (p.data.size() > kDefaultMaxRefAudioBytes) {
+					send_json_error(fd, 413,
+					                "'ref_audio' exceeds 16 MiB limit");
+					return;
+				}
+				ref_bytes.assign(reinterpret_cast<const uint8_t *>(p.data.data()),
+				                 reinterpret_cast<const uint8_t *>(p.data.data()) +
+				                         p.data.size());
+				if (!p.filename.empty())
+					ref_filename = p.filename;
+			}
+		}
+	} else {
+		JsonValue j;
+		std::string perr;
+		if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
+			send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+			return;
+		}
+		if (const JsonValue *nv = j.find("name"); nv && nv->is_string())
+			name = nv->as_string();
+		if (const JsonValue *rtv = j.find("ref_text"); rtv && !rtv->is_null()) {
+			if (!rtv->is_string()) {
+				send_json_error(fd, 400, "'ref_text' must be a string");
+				return;
+			}
+			ref_text = rtv->as_string();
+		}
+		if (const JsonValue *xv = j.find("x_vector_only"); xv && !xv->is_null()) {
+			if (!xv->is_bool()) {
+				send_json_error(fd, 400, "'x_vector_only' must be a boolean");
+				return;
+			}
+			x_vector_only = xv->as_bool();
+		}
+		if (const JsonValue *rv = j.find("ref_audio"); rv && rv->is_string()) {
+			std::string derr;
+			if (const int brc = decode_ref_audio_b64_or_data_uri(
+				    rv->as_string(), ref_bytes, ref_filename, &derr);
+			    brc != 0) {
+				send_json_error(fd, brc == -EFBIG ? 413 : 400, derr);
+				return;
+			}
+		}
+	}
+
+	const std::string norm_name = tts_ascii_lower(tts_trim_sv(name));
+	if (!tts_valid_voice_profile_name(norm_name)) {
+		send_json_error(fd, 400, "'name' must be 1..64 ASCII characters in [a-zA-Z0-9_-]");
+		return;
+	}
+	if (ref_bytes.empty()) {
+		send_json_error(fd, 400, "'ref_audio' is required");
+		return;
+	}
+
+	AudioDecodeOptions dec_opt;
+	dec_opt.target_sample_rate = tts_engine_->config().spk_sample_rate;
+	dec_opt.max_raw_bytes = kDefaultMaxRefAudioBytes;
+	dec_opt.max_duration_sec = kDefaultMaxRefAudioSec;
+	DecodedAudio dec_audio;
+	std::string aerr;
+	if (const int arc = audio_decode_bytes(ref_bytes.data(), ref_bytes.size(), ref_filename,
+	                                       dec_opt, dec_audio, &aerr);
+	    arc != 0) {
+		send_json_error(fd, arc == -EFBIG ? 413 : 400,
+		                aerr.empty() ? "failed to decode ref_audio" : aerr);
+		return;
+	}
+
+	auto job = std::make_shared<TtsJob>();
+	job->register_voice = true;
+	job->register_voice_name = norm_name;
+	job->req.ref_audio_pcm_24k = std::move(dec_audio.pcm);
+	job->req.ref_text = std::move(ref_text);
+	job->req.x_vector_only = x_vector_only;
+
+	std::string reject_msg;
+	if (int rej = enqueue_tts_and_wait(fd, job, nullptr, reject_msg); rej != 0) {
+		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                "service_unavailable");
+		return;
+	}
+	if (job->rc != 0) {
+		const int status = (job->rc == -EINVAL || job->rc == -ENOTSUP) ? 400
+		                   : (job->rc == -ENOSPC)                      ? 429
+		                                                               : 500;
+		send_json_error(fd, status,
+		                job->err.empty() ? "failed to register voice profile" : job->err);
+		return;
+	}
+
+	JsonValue resp = JsonValue::make_object();
+	resp["name"] = norm_name;
+	resp["type"] = "cloned";
+	resp["x_vector_only"] = x_vector_only || tts_trim_sv(job->req.ref_text).empty();
+	resp["ref_duration_sec"] = dec_audio.duration_sec;
+	if (!job->req.ref_text.empty())
+		resp["ref_text"] = job->req.ref_text;
+	send_http_response(fd, 201, "application/json", json_stringify(resp));
+}
+
+void CinderServer::handle_audio_voices_delete(int fd, const std::string &voice_name)
+{
+	EngineLease lease;
+	if (!acquire_engine_lease(lease, /*wake=*/true)) {
+		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		return;
+	}
+	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_) {
+		send_json_error(fd, 400, "loaded model is not a text-to-speech model");
+		return;
+	}
+	const std::string norm = tts_ascii_lower(tts_trim_sv(voice_name));
+	if (!tts_valid_voice_profile_name(norm)) {
+		send_json_error(fd, 400, "invalid voice profile name");
+		return;
+	}
+	if (!tts_engine_->remove_voice_profile(norm)) {
+		send_json_error(fd, 404, "voice profile '" + norm + "' not found");
+		return;
+	}
+	JsonValue resp = JsonValue::make_object();
+	resp["deleted"] = true;
+	resp["name"] = norm;
+	send_http_response(fd, 200, "application/json", json_stringify(resp));
+}
+
 void CinderServer::handle_audio_speech(int fd, const std::string &body,
                                        const std::unordered_map<std::string, std::string> &headers)
 {
-	(void)headers;
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
 		std::string why = "server not ready";
@@ -6543,19 +6846,227 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		}
 	}
 
-	JsonValue j;
-	std::string perr;
-	if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
-		send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
-		return;
+	std::string input_text;
+	std::string voice;
+	bool voice_explicit = false;
+	std::string instructions;
+	std::string language = "auto";
+	std::string fmt_str = "wav";
+	float speed = 1.0f;
+	bool stream = false;
+	uint64_t seed = 0u;
+	bool has_seed = false;
+	std::vector<uint8_t> ref_bytes;
+	std::string ref_filename = "ref.wav";
+	std::string ref_text;
+	bool x_vector_only = false;
+
+	auto ct_it = headers.find("content-type");
+	std::string boundary;
+	const bool is_multipart =
+		(ct_it != headers.end() &&
+	         parse_multipart_content_type(ct_it->second, boundary, nullptr) == 0);
+
+	if (is_multipart) {
+		std::vector<MultipartPart> parts;
+		std::string merr;
+		if (parse_multipart_form_data(body, boundary, parts, &merr) != 0) {
+			send_json_error(fd, 400,
+			                merr.empty() ? "invalid multipart/form-data body" : merr);
+			return;
+		}
+		for (const MultipartPart &p : parts) {
+			if (p.name == "input") {
+				input_text = p.data;
+			} else if (p.name == "voice") {
+				voice = p.data;
+				voice_explicit = true;
+			} else if (p.name == "instructions") {
+				instructions = p.data;
+			} else if (p.name == "language") {
+				language = p.data;
+			} else if (p.name == "response_format") {
+				fmt_str = p.data;
+			} else if (p.name == "speed") {
+				const std::string sp_str(p.data);
+				char *endp = nullptr;
+				errno = 0;
+				const double sd = std::strtod(sp_str.c_str(), &endp);
+				if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(sd) ||
+				    sd < 0.25 || sd > 4.0) {
+					send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]");
+					return;
+				}
+				speed = static_cast<float>(sd);
+			} else if (p.name == "stream") {
+				if (!parse_bool_field(p.data, stream)) {
+					send_json_error(fd, 400, "'stream' must be a boolean");
+					return;
+				}
+			} else if (p.name == "stream_format") {
+				if (p.data == "audio") {
+					stream = true;
+				} else {
+					send_json_error(fd, 400,
+					                "unsupported stream_format '" +
+					                        std::string(p.data) +
+					                        "' (supported: 'audio')");
+					return;
+				}
+			} else if (p.name == "seed") {
+				const std::string sd_str(p.data);
+				char *endp = nullptr;
+				errno = 0;
+				const unsigned long long sv =
+					std::strtoull(sd_str.c_str(), &endp, 10);
+				if (errno != 0 || !endp || *endp != '\0' || sd_str.empty() ||
+				    sd_str[0] == '-') {
+					send_json_error(fd, 400,
+					                "'seed' must be a non-negative integer");
+					return;
+				}
+				seed = static_cast<uint64_t>(sv);
+				has_seed = true;
+			} else if (p.name == "ref_text") {
+				ref_text = p.data;
+			} else if (p.name == "x_vector_only") {
+				if (!parse_bool_field(p.data, x_vector_only)) {
+					send_json_error(fd, 400,
+					                "'x_vector_only' must be a boolean");
+					return;
+				}
+			} else if (p.name == "ref_audio" || p.name == "file") {
+				if (p.data.size() > kDefaultMaxRefAudioBytes) {
+					send_json_error(fd, 413,
+					                "'ref_audio' exceeds 16 MiB limit");
+					return;
+				}
+				ref_bytes.assign(reinterpret_cast<const uint8_t *>(p.data.data()),
+				                 reinterpret_cast<const uint8_t *>(p.data.data()) +
+				                         p.data.size());
+				if (!p.filename.empty())
+					ref_filename = p.filename;
+			}
+		}
+	} else {
+		JsonValue j;
+		std::string perr;
+		if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
+			send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+			return;
+		}
+		const JsonValue *input_v = j.find("input");
+		if (!input_v || !input_v->is_string() || input_v->as_string().empty()) {
+			send_json_error(fd, 400, "'input' must be a non-empty string");
+			return;
+		}
+		input_text = input_v->as_string();
+
+		if (const JsonValue *vv = j.find("voice"); vv && !vv->is_null()) {
+			if (!vv->is_string()) {
+				send_json_error(fd, 400, "'voice' must be a string");
+				return;
+			}
+			voice = vv->as_string();
+			voice_explicit = true;
+		}
+		if (const JsonValue *iv = j.find("instructions"); iv && !iv->is_null()) {
+			if (!iv->is_string()) {
+				send_json_error(fd, 400, "'instructions' must be a string");
+				return;
+			}
+			instructions = iv->as_string();
+		}
+		if (const JsonValue *lv = j.find("language"); lv && !lv->is_null()) {
+			if (!lv->is_string()) {
+				send_json_error(fd, 400, "'language' must be a string");
+				return;
+			}
+			language = lv->as_string();
+		}
+		if (const JsonValue *fv = j.find("response_format"); fv && !fv->is_null()) {
+			if (!fv->is_string()) {
+				send_json_error(fd, 400, "'response_format' must be a string");
+				return;
+			}
+			fmt_str = fv->as_string();
+		}
+		if (const JsonValue *sv = j.find("speed"); sv && !sv->is_null()) {
+			if (!sv->is_number()) {
+				send_json_error(fd, 400, "'speed' must be a number in [0.25, 4.0]");
+				return;
+			}
+			const double sd = sv->as_double();
+			if (!std::isfinite(sd) || sd < 0.25 || sd > 4.0) {
+				send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]");
+				return;
+			}
+			speed = static_cast<float>(sd);
+		}
+		if (const JsonValue *stv = j.find("stream"); stv && !stv->is_null()) {
+			if (!stv->is_bool()) {
+				send_json_error(fd, 400, "'stream' must be a boolean");
+				return;
+			}
+			stream = stv->as_bool();
+		}
+		if (const JsonValue *sfv = j.find("stream_format"); sfv && !sfv->is_null()) {
+			if (!sfv->is_string()) {
+				send_json_error(fd, 400, "'stream_format' must be 'audio'");
+				return;
+			}
+			const std::string &sf = sfv->as_string();
+			if (sf == "audio") {
+				stream = true;
+			} else {
+				send_json_error(fd, 400,
+				                "unsupported stream_format '" + sf +
+				                        "' (supported: 'audio')");
+				return;
+			}
+		}
+		if (const JsonValue *sdv = j.find("seed"); sdv && !sdv->is_null()) {
+			if (!sdv->is_int() || sdv->as_int() < 0) {
+				send_json_error(fd, 400, "'seed' must be a non-negative integer");
+				return;
+			}
+			seed = static_cast<uint64_t>(sdv->as_int());
+			has_seed = true;
+		}
+		if (const JsonValue *rtv = j.find("ref_text"); rtv && !rtv->is_null()) {
+			if (!rtv->is_string()) {
+				send_json_error(fd, 400, "'ref_text' must be a string");
+				return;
+			}
+			ref_text = rtv->as_string();
+		}
+		if (const JsonValue *xv = j.find("x_vector_only"); xv && !xv->is_null()) {
+			if (!xv->is_bool()) {
+				send_json_error(fd, 400, "'x_vector_only' must be a boolean");
+				return;
+			}
+			x_vector_only = xv->as_bool();
+		}
+		if (const JsonValue *rv = j.find("ref_audio"); rv && !rv->is_null()) {
+			if (!rv->is_string()) {
+				send_json_error(fd, 400,
+				                "'ref_audio' must be a base64 string or data URI");
+				return;
+			}
+			std::string derr;
+			if (const int brc = decode_ref_audio_b64_or_data_uri(
+				    rv->as_string(), ref_bytes, ref_filename, &derr);
+			    brc != 0) {
+				send_json_error(fd, brc == -EFBIG ? 413 : 400, derr);
+				return;
+			}
+		}
 	}
 
-	const JsonValue *input_v = j.find("input");
-	if (!input_v || !input_v->is_string() || input_v->as_string().empty()) {
+	if (input_text.empty()) {
 		send_json_error(fd, 400, "'input' must be a non-empty string");
 		return;
 	}
-	const std::string &input_text = input_v->as_string();
 	if (input_text.size() > opts_.engine.max_tts_chars) {
 		send_json_error(fd, 400,
 		                "'input' length (" + std::to_string(input_text.size()) +
@@ -6563,86 +7074,12 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		                        std::to_string(opts_.engine.max_tts_chars) + ")");
 		return;
 	}
-
-	std::string voice = "alloy";
-	if (const JsonValue *vv = j.find("voice"); vv && !vv->is_null()) {
-		if (!vv->is_string()) {
-			send_json_error(fd, 400, "'voice' must be a string");
-			return;
-		}
-		voice = vv->as_string();
-	}
-
-	std::string instructions;
-	if (const JsonValue *iv = j.find("instructions"); iv && !iv->is_null()) {
-		if (!iv->is_string()) {
-			send_json_error(fd, 400, "'instructions' must be a string");
-			return;
-		}
-		instructions = iv->as_string();
-	}
-
-	std::string language = "auto";
-	if (const JsonValue *lv = j.find("language"); lv && !lv->is_null()) {
-		if (!lv->is_string()) {
-			send_json_error(fd, 400, "'language' must be a string");
-			return;
-		}
-		language = lv->as_string();
-	}
-
-	std::string fmt_str = "wav";
-	if (const JsonValue *fv = j.find("response_format"); fv && !fv->is_null()) {
-		if (!fv->is_string()) {
-			send_json_error(fd, 400, "'response_format' must be a string");
-			return;
-		}
-		fmt_str = fv->as_string();
-	}
 	TtsAudioFormat fmt = TtsAudioFormat::Wav;
 	if (!parse_tts_audio_format(fmt_str, fmt)) {
 		send_json_error(fd, 400,
 		                "unsupported response_format '" + fmt_str +
 		                        "' (supported: wav, pcm, flac, aac)");
 		return;
-	}
-
-	float speed = 1.0f;
-	if (const JsonValue *sv = j.find("speed"); sv && !sv->is_null()) {
-		if (!sv->is_number()) {
-			send_json_error(fd, 400, "'speed' must be a number in [0.25, 4.0]");
-			return;
-		}
-		const double sd = sv->as_double();
-		if (!std::isfinite(sd) || sd < 0.25 || sd > 4.0) {
-			send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]");
-			return;
-		}
-		speed = static_cast<float>(sd);
-	}
-
-	bool stream = false;
-	if (const JsonValue *stv = j.find("stream"); stv && !stv->is_null()) {
-		if (!stv->is_bool()) {
-			send_json_error(fd, 400, "'stream' must be a boolean");
-			return;
-		}
-		stream = stv->as_bool();
-	}
-	if (const JsonValue *sfv = j.find("stream_format"); sfv && !sfv->is_null()) {
-		if (!sfv->is_string()) {
-			send_json_error(fd, 400, "'stream_format' must be 'audio'");
-			return;
-		}
-		const std::string &sf = sfv->as_string();
-		if (sf == "audio") {
-			stream = true;
-		} else {
-			send_json_error(fd, 400,
-			                "unsupported stream_format '" + sf +
-			                        "' (supported: 'audio')");
-			return;
-		}
 	}
 	if (stream && fmt != TtsAudioFormat::Pcm && fmt != TtsAudioFormat::Wav) {
 		send_json_error(fd, 400,
@@ -6652,15 +7089,29 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		return;
 	}
 
-	uint64_t seed = 0u;
-	bool has_seed = false;
-	if (const JsonValue *sdv = j.find("seed"); sdv && !sdv->is_null()) {
-		if (!sdv->is_int() || sdv->as_int() < 0) {
-			send_json_error(fd, 400, "'seed' must be a non-negative integer");
+	/* Default to "alloy" only on CustomVoice when caller omitted `voice`. */
+	if (!voice_explicit && (!tts_engine_ || !tts_engine_->config().is_base()))
+		voice = "alloy";
+
+	std::vector<float> ref_pcm_24k;
+	if (!ref_bytes.empty()) {
+		AudioDecodeOptions dec_opt;
+		dec_opt.target_sample_rate =
+			(tts_engine_ && tts_engine_->config().spk_sample_rate > 0u)
+				? tts_engine_->config().spk_sample_rate
+				: 24000u;
+		dec_opt.max_raw_bytes = kDefaultMaxRefAudioBytes;
+		dec_opt.max_duration_sec = kDefaultMaxRefAudioSec;
+		DecodedAudio dec_audio;
+		std::string aerr;
+		if (const int arc = audio_decode_bytes(ref_bytes.data(), ref_bytes.size(),
+		                                       ref_filename, dec_opt, dec_audio, &aerr);
+		    arc != 0) {
+			send_json_error(fd, arc == -EFBIG ? 413 : 400,
+			                aerr.empty() ? "failed to decode ref_audio" : aerr);
 			return;
 		}
-		seed = static_cast<uint64_t>(sdv->as_int());
-		has_seed = true;
+		ref_pcm_24k = std::move(dec_audio.pcm);
 	}
 
 	auto job = std::make_shared<TtsJob>();
@@ -6673,6 +7124,9 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 	job->req.max_audio_seconds = opts_.engine.max_tts_seconds;
 	job->req.seed = seed;
 	job->req.has_seed = has_seed;
+	job->req.ref_audio_pcm_24k = std::move(ref_pcm_24k);
+	job->req.ref_text = std::move(ref_text);
+	job->req.x_vector_only = x_vector_only;
 
 	const uint32_t out_sample_rate =
 		(tts_engine_ && tts_engine_->config().output_sample_rate > 0u)
