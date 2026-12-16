@@ -125,6 +125,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/vision_ops.hip \
 	engine/kernels/whisper_ops.hip \
 	engine/kernels/tts_ops.hip \
+	engine/kernels/tts_extra_ops.hip \
 	engine/kernels/audio_vlm_ops.hip \
 	engine/kernels/inkling2_ops.hip \
 	engine/kernels/encoder_ops.hip \
@@ -211,6 +212,8 @@ ENGINE_TTS_OBJS := \
 	$(ENGINE_TTS_CPU_OBJS) \
 	$(ENGINE_OBJ_DIR)/audio_encode.o \
 	$(ENGINE_OBJ_DIR)/tts_hip.o \
+	$(ENGINE_OBJ_DIR)/snac_decoder_hip.o \
+	$(ENGINE_OBJ_DIR)/kokoro_hip.o \
 	$(ENGINE_OBJ_DIR)/tts_metal.o
 ENGINE_CORE_OBJS := \
 	$(ENGINE_STORE_OBJS) \
@@ -449,7 +452,9 @@ ASAN_ENGINE_TTS_CPU_OBJS := \
 ASAN_TTS_OBJS := \
 	$(ASAN_ENGINE_TTS_CPU_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_audio_encode.o \
-	$(ASAN_OBJ_DIR)/engine_tts_hip.o
+	$(ASAN_OBJ_DIR)/engine_tts_hip.o \
+	$(ASAN_OBJ_DIR)/engine_snac_decoder_hip.o \
+	$(ASAN_OBJ_DIR)/engine_kokoro_hip.o
 
 ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_ENGINE_CPU_OBJS) \
@@ -711,6 +716,10 @@ $(ASAN_DIR)/test_engine_whisper_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whispe
 $(ASAN_DIR)/test_engine_tts_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_tts_extra_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_snac_decoder_hip.o $(ASAN_OBJ_DIR)/engine_kokoro_hip.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_snac_decoder_hip.o $(ASAN_OBJ_DIR)/engine_kokoro_hip.o $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_audio_vlm_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_audio_mel.o $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_audio_vlm_hip.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1118,6 +1127,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_tts_cpu \
 	$(ASAN_DIR)/test_engine_tts_extra_cpu \
 	$(ASAN_DIR)/test_engine_tts_hip \
+	$(ASAN_DIR)/test_engine_tts_extra_hip \
 	$(ASAN_DIR)/test_engine_audio_server \
 	$(ASAN_DIR)/test_engine_audio_vlm_server \
 	$(ASAN_DIR)/test_engine_tts_server \
@@ -1271,6 +1281,7 @@ ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_whisper_hip       := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_tts_hip           := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_tts_extra_hip     := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_audio_vlm_hip     := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_inkling2_hip_mock := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_scope_hip_mock    := ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -1288,6 +1299,7 @@ asan-cpu-run-test_engine_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_whisper_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_tts_hip: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_tts_extra_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_audio_vlm_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_inkling2_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_scope_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
@@ -1548,6 +1560,9 @@ test-engine-whisper-hip: build/test_engine_whisper_hip build/engine/r9700_ops.hs
 .PHONY: test-engine-tts-hip
 test-engine-tts-hip: build/test_engine_tts_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_tts_hip
+.PHONY: test-engine-tts-extra-hip
+test-engine-tts-extra-hip: build/test_engine_tts_extra_hip build/engine/r9700_ops.hsaco
+	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_tts_extra_hip
 .PHONY: test-engine-audio-vlm-hip
 test-engine-audio-vlm-hip: build/test_engine_audio_vlm_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_audio_vlm_hip
@@ -1958,6 +1973,14 @@ $(ENGINE_OBJ_DIR)/tts_hip.o: engine/tts_hip.cpp engine/tts_backend.h engine/tts_
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/snac_decoder_hip.o: engine/snac_decoder_hip.cpp engine/snac_decoder_backend.h engine/safetensors_hf.h engine/hf_config.h engine/ggml_dequant.h engine/tts_backend.h engine/artifact_paths.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/kokoro_hip.o: engine/kokoro_hip.cpp engine/kokoro_backend.h engine/kokoro_config.h engine/model_store.h engine/hf_config.h engine/quant_format.h engine/ggml_dequant.h engine/tts_backend.h engine/artifact_paths.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/audio_vlm_hip.o: engine/audio_vlm_hip.cpp engine/audio_vlm_backend.h engine/audio_vlm_config.h engine/audio_mel.h engine/model_store.h engine/artifact_paths.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -2256,6 +2279,12 @@ build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.
 build/test_engine_tts_hip: tests/test_engine_tts_hip.cpp tests/mock_hip.h engine/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_tts_hip.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_tts_extra_hip: tests/test_engine_tts_extra_hip.cpp tests/mock_hip.h engine/snac_decoder_backend.h engine/kokoro_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/snac_decoder_hip.o $(ENGINE_OBJ_DIR)/kokoro_hip.o | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_tts_extra_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
 
