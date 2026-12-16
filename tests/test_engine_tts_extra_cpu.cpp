@@ -444,7 +444,7 @@ void build_synthetic_snac_checkpoint(const std::filesystem::path &dir, bool mlx_
 						v_out[static_cast<size_t>(o) * k * chan +
 						      kk * chan + c] =
 							v_canon[static_cast<size_t>(o) * chan * k +
-							        c * k + kk];
+						                c * k + kk];
 					}
 				}
 			}
@@ -453,14 +453,14 @@ void build_synthetic_snac_checkpoint(const std::filesystem::path &dir, bool mlx_
 		}
 		entries.push_back(
 			SafetensorsEntry{mlx_layout ? (pfx + ".weight_g")
-			                            : (pfx + ".parametrizations.weight.original0"),
-			                 "F32",
-			                 {d0, 1, 1},
-			                 f32_bytes(g)});
+		                                    : (pfx + ".parametrizations.weight.original0"),
+		                         "F32",
+		                         {d0, 1, 1},
+		                         f32_bytes(g)});
 		entries.push_back(
 			SafetensorsEntry{mlx_layout ? (pfx + ".weight_v")
-			                            : (pfx + ".parametrizations.weight.original1"),
-			                 "F32", v_shape, f32_bytes(v_out)});
+		                                    : (pfx + ".parametrizations.weight.original1"),
+		                         "F32", v_shape, f32_bytes(v_out)});
 		if (has_bias)
 			entries.push_back(SafetensorsEntry{
 				pfx + ".bias", "F32", {d0}, f32_bytes(det_vec(d0, ++seed, 0.02f))});
@@ -492,9 +492,9 @@ void build_synthetic_snac_checkpoint(const std::filesystem::path &dir, bool mlx_
 
 		entries.push_back(
 			SafetensorsEntry{mlx_layout ? (bm + "0.alpha") : (bp + "0.alpha"),
-			                 "F32",
-			                 {1u, c_in, 1u},
-			                 f32_bytes(det_pos_vec(c_in, ++seed, 0.5f, 1.5f))});
+		                         "F32",
+		                         {1u, c_in, 1u},
+		                         f32_bytes(det_pos_vec(c_in, ++seed, 0.5f, 1.5f))});
 
 		/* ConvTranspose1d: [c_in, c_out, 2*stride] -> if MLX [c_in, 2*stride, c_out] */
 		const std::string ct_pfx = mlx_layout ? (bm + "1") : (bp + "1");
@@ -510,23 +510,23 @@ void build_synthetic_snac_checkpoint(const std::filesystem::path &dir, bool mlx_
 						ct_v_out[static_cast<size_t>(o) * k_t * c_out +
 						         kk * c_out + c] =
 							ct_v[static_cast<size_t>(o) * c_out * k_t +
-							     c * k_t + kk];
+						             c * k_t + kk];
 					}
 				}
 			}
 		}
 		entries.push_back(SafetensorsEntry{
 			mlx_layout ? (ct_pfx + ".weight_g")
-			           : (ct_pfx + ".parametrizations.weight.original0"),
+				   : (ct_pfx + ".parametrizations.weight.original0"),
 			"F32",
 			{c_in, 1, 1},
 			f32_bytes(ct_g)});
 		entries.push_back(SafetensorsEntry{
 			mlx_layout ? (ct_pfx + ".weight_v")
-			           : (ct_pfx + ".parametrizations.weight.original1"),
+				   : (ct_pfx + ".parametrizations.weight.original1"),
 			"F32",
 			mlx_layout ? std::vector<uint64_t>{c_in, k_t, c_out}
-			           : std::vector<uint64_t>{c_in, c_out, k_t},
+				   : std::vector<uint64_t>{c_in, c_out, k_t},
 			f32_bytes(ct_v_out)});
 		entries.push_back(SafetensorsEntry{ct_pfx + ".bias",
 		                                   "F32",
@@ -577,7 +577,7 @@ void build_synthetic_kokoro_checkpoint(const std::filesystem::path &dir, bool ml
 	constexpr uint32_t bert_inter = 128u;
 	constexpr uint32_t hidden_dim = 64u;
 	constexpr uint32_t style_dim = 64u;
-	constexpr uint32_t max_conv_dim = 64u;
+	constexpr uint32_t max_conv_dim = 32u; /* != 2 * hidden_dim, like Kokoro-82M */
 	constexpr uint32_t dim_in = 16u;
 	constexpr uint32_t up_init = 32u;
 
@@ -623,18 +623,18 @@ void build_synthetic_kokoro_checkpoint(const std::filesystem::path &dir, bool ml
 		if (wn) {
 			entries.push_back(
 				SafetensorsEntry{prefix + ".weight_g",
-				                 "F32",
-				                 {d0, 1, 1},
-				                 f32_bytes(det_pos_vec(d0, ++seed, 0.4f, 0.8f))});
+			                         "F32",
+			                         {d0, 1, 1},
+			                         f32_bytes(det_pos_vec(d0, ++seed, 0.4f, 0.8f))});
 			entries.push_back(SafetensorsEntry{
 				prefix + ".weight_v", "F32", sh,
 				f32_bytes(det_vec(static_cast<size_t>(d0) * chan * k, ++seed,
-				                  0.05f))});
+			                          0.05f))});
 		} else {
 			entries.push_back(SafetensorsEntry{
 				prefix + ".weight", "F32", sh,
 				f32_bytes(det_vec(static_cast<size_t>(d0) * chan * k, ++seed,
-				                  0.05f))});
+			                          0.05f))});
 		}
 		if (has_bias)
 			add_vec(prefix + ".bias", d0, -0.02f, 0.02f);
@@ -661,13 +661,13 @@ void build_synthetic_kokoro_checkpoint(const std::filesystem::path &dir, bool ml
 					"F32",
 					{g4, in_d},
 					f32_bytes(det_vec(static_cast<size_t>(g4) * in_d, ++seed,
-					                  0.03f))});
+				                          0.03f))});
 				entries.push_back(SafetensorsEntry{
 					prefix + ".weight_hh" + suf,
 					"F32",
 					{g4, h_d},
 					f32_bytes(det_vec(static_cast<size_t>(g4) * h_d, ++seed,
-					                  0.03f))});
+				                          0.03f))});
 				add_vec(prefix + ".bias_ih" + suf, g4, -0.02f, 0.02f);
 				add_vec(prefix + ".bias_hh" + suf, g4, -0.02f, 0.02f);
 			}
@@ -678,13 +678,13 @@ void build_synthetic_kokoro_checkpoint(const std::filesystem::path &dir, bool ml
 					"F32",
 					{g4, in_d},
 					f32_bytes(det_vec(static_cast<size_t>(g4) * in_d, ++seed,
-					                  0.03f))});
+				                          0.03f))});
 				entries.push_back(SafetensorsEntry{
 					prefix + ".Wh" + suf,
 					"F32",
 					{g4, h_d},
 					f32_bytes(det_vec(static_cast<size_t>(g4) * h_d, ++seed,
-					                  0.03f))});
+				                          0.03f))});
 				add_vec(prefix + ".bias" + suf, g4, -0.02f, 0.02f);
 			}
 		}
@@ -709,14 +709,14 @@ void build_synthetic_kokoro_checkpoint(const std::filesystem::path &dir, bool ml
 			add_linear(prefix + ".adain2." + ms + ".fc", 2u * ch, style_dim);
 			entries.push_back(
 				SafetensorsEntry{prefix + ".alpha1." + ms,
-				                 "F32",
-				                 {1u, ch, 1u},
-				                 f32_bytes(det_pos_vec(ch, ++seed, 0.5f, 1.5f))});
+			                         "F32",
+			                         {1u, ch, 1u},
+			                         f32_bytes(det_pos_vec(ch, ++seed, 0.5f, 1.5f))});
 			entries.push_back(
 				SafetensorsEntry{prefix + ".alpha2." + ms,
-				                 "F32",
-				                 {1u, ch, 1u},
-				                 f32_bytes(det_pos_vec(ch, ++seed, 0.5f, 1.5f))});
+			                         "F32",
+			                         {1u, ch, 1u},
+			                         f32_bytes(det_pos_vec(ch, ++seed, 0.5f, 1.5f))});
 		}
 	};
 
@@ -771,11 +771,13 @@ void build_synthetic_kokoro_checkpoint(const std::filesystem::path &dir, bool ml
 	add_conv("decoder.F0_conv", 1u, 1u, 3u, true, true);
 	add_conv("decoder.N_conv", 1u, 1u, 3u, true, true);
 	add_conv("decoder.asr_res.0", dim_in, hidden_dim, 1u, true, true);
-	add_adain_blk("decoder.encode", hidden_dim + 2u, max_conv_dim, false);
+	/* Upstream istftnet.Decoder: width is 2 * hidden_dim, independent of max_conv_dim. */
+	const uint32_t dec_mid = 2u * hidden_dim;
+	add_adain_blk("decoder.encode", hidden_dim + 2u, dec_mid, false);
 	for (uint32_t b = 0u; b < 3u; ++b)
-		add_adain_blk("decoder.decode." + std::to_string(b), max_conv_dim + dim_in + 2u,
-		              max_conv_dim, false);
-	add_adain_blk("decoder.decode.3", max_conv_dim + dim_in + 2u, up_init, true);
+		add_adain_blk("decoder.decode." + std::to_string(b), dec_mid + dim_in + 2u, dec_mid,
+		              false);
+	add_adain_blk("decoder.decode.3", dec_mid + dim_in + 2u, up_init, true);
 
 	add_linear("decoder.generator.m_source.l_linear", 1u, 9u);
 	const uint32_t u_rates[2] = {4u, 2u};
@@ -862,9 +864,9 @@ void test_config_detection()
 		write_safetensors_file(
 			orph_dir / "model.safetensors",
 			{SafetensorsEntry{"model.norm.weight",
-			                  "F32",
-			                  {3072u},
-			                  f32_bytes(std::vector<float>(3072u, 1.0f))}});
+		                          "F32",
+		                          {3072u},
+		                          f32_bytes(std::vector<float>(3072u, 1.0f))}});
 
 		std::unique_ptr<ModelStore> store;
 		std::string err;
@@ -883,9 +885,9 @@ void test_config_detection()
 		write_safetensors_file(
 			llama_dir / "model.safetensors",
 			{SafetensorsEntry{"model.norm.weight",
-			                  "F32",
-			                  {3072u},
-			                  f32_bytes(std::vector<float>(3072u, 1.0f))}});
+		                          "F32",
+		                          {3072u},
+		                          f32_bytes(std::vector<float>(3072u, 1.0f))}});
 		std::unique_ptr<ModelStore> lstore;
 		CHECK(open_model_store(llama_dir.string(), lstore, &err) == 0);
 		ModelConfig lmc{};
@@ -975,8 +977,8 @@ void test_orpheus_snac_cpu()
 		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 14, 13, 12, 11, 10, 9,
 	};
 	std::vector<float> pcm_mlx, pcm_pt;
-	CHECK(dec_mlx->decode_frames(test_frames, 3u, pcm_mlx, true, &err) == 0);
-	CHECK(dec_pt->decode_frames(test_frames, 3u, pcm_pt, true, &err) == 0);
+	CHECK(dec_mlx->decode_frames(test_frames, 3u, pcm_mlx, true, 0u, &err) == 0);
+	CHECK(dec_pt->decode_frames(test_frames, 3u, pcm_pt, true, 0u, &err) == 0);
 	CHECK(pcm_mlx.size() == 3u * 256u);
 	CHECK(pcm_pt.size() == pcm_mlx.size());
 	double max_diff = 0.0;
@@ -989,7 +991,7 @@ void test_orpheus_snac_cpu()
 	/* Invalid code rejected */
 	const int32_t bad_frame[7] = {0, 1, 2, 99, 4, 5, 6};
 	std::vector<float> bad_pcm;
-	CHECK(dec_mlx->decode_frames(bad_frame, 1u, bad_pcm, true, &err) != 0);
+	CHECK(dec_mlx->decode_frames(bad_frame, 1u, bad_pcm, true, 0u, &err) != 0);
 
 	/* 3. SNAC discovery order */
 	const auto orph_dir = tmp.path / "orpheus_model";
@@ -1199,6 +1201,14 @@ void test_kokoro_g2p_and_cpu()
 		for (float s : res1.pcm_24k)
 			CHECK(std::isfinite(s) && s >= -1.0f && s <= 1.0f);
 
+		/* A request seed seeds the source noise: same seed repeats, different seeds differ. */
+		TtsRequest req8 = req;
+		req8.seed = 8u;
+		TtsResult res8;
+		CHECK(poly->synthesize(req8, res8, &err) == 0);
+		CHECK(res8.pcm_24k.size() == res1.pcm_24k.size());
+		CHECK(res8.pcm_24k != res1.pcm_24k);
+
 		/* Speed scaling check */
 		TtsRequest slow_req = req;
 		slow_req.speed = 0.5f;
@@ -1227,6 +1237,74 @@ void test_kokoro_g2p_and_cpu()
 	run_kokoro_dir(mlx4_dir, "mlx4");
 }
 
+void test_round1_review_regressions()
+{
+	std::printf("[test] PR #320 round-1 regressions\n");
+
+	/* Kokoro-82M decoder widths: 514->1024, 1090->1024, decode[3] 1090->512. */
+	KokoroConfig k82;
+	k82.hidden_dim = 512u;
+	k82.max_conv_dim = 512u;
+	k82.dim_in = 64u;
+	k82.istftnet.upsample_initial_channel = 512u;
+	CHECK((k82.decoder_encode_in_dim()) == 514u);
+	CHECK((k82.decoder_mid_dim()) == 1024u);
+	CHECK((2u * k82.decoder_mid_dim()) == 2048u); /* decoder.encode.norm2.fc rows */
+	CHECK((k82.decoder_block_in_dim()) == 1090u);
+	CHECK((k82.decoder_block_out_dim(0u)) == 1024u);
+	CHECK((k82.decoder_block_out_dim(2u)) == 1024u);
+	CHECK((k82.decoder_block_out_dim(3u)) == 512u);
+
+	/* Large numbers never index past the word tables. */
+	const std::string huge = KokoroG2P::normalize_text("call 99999999999999999999 now");
+	CHECK(huge.find("nine nine nine") != std::string::npos);
+	const std::string dollars = KokoroG2P::normalize_text("$999999999999999");
+	CHECK(dollars.find("dollars") != std::string::npos);
+	const std::string ord = KokoroG2P::normalize_text("2000000000000th");
+	CHECK(ord.find("two trillionth") != std::string::npos);
+	const std::string tri = KokoroG2P::normalize_text("1500000000000");
+	CHECK(tri.find("one trillion five hundred billion") != std::string::npos);
+
+	/* eSpeak affricates at end of string are mapped. */
+	CHECK(KokoroG2P::map_espeak_ipa("m\xcc\x83\xca\x8c"
+	                                "t\xca\x83") == std::string("m\xcc\x83\xca\x8c\xca\xa7"));
+	CHECK(KokoroG2P::map_espeak_ipa("d\xca\x92") == std::string("\xca\xa4"));
+	CHECK(KokoroG2P::map_espeak_ipa("t\xca\x83"
+	                                "a") == std::string("\xca\xa7"
+	                                                    "a"));
+
+	/* Voice blends: capped at 8 distinct terms, duplicates merged. */
+	std::vector<KokoroVoiceBlendTerm> terms;
+	CHECK(KokoroConfig::parse_voice_blend("af_heart,af_heart,af_bella", terms));
+	CHECK((terms.size()) == 2u);
+	CHECK_NEAR(terms[0].weight, 2.0f / 3.0f, 1e-6);
+	std::string many;
+	for (int i = 0; i < 9; ++i)
+		many += (i ? ",v" : "v") + std::to_string(i);
+	CHECK(!KokoroConfig::parse_voice_blend(many, terms));
+	many.clear();
+	for (int i = 0; i < 8; ++i)
+		many += (i ? ",v" : "v") + std::to_string(i);
+	CHECK(KokoroConfig::parse_voice_blend(many, terms));
+	CHECK((terms.size()) == 8u);
+
+	/* SNAC NoiseBlock: caller seed changes noise; same seed repeats; zero_noise differs. */
+	TempDir tmp("snac_seed");
+	build_synthetic_snac_checkpoint(tmp.path / "snac", true);
+	auto dec = create_cpu_snac_decoder_backend();
+	std::string err;
+	CHECK(dec->init((tmp.path / "snac").string(), &err) == 0);
+	const int32_t fr[7] = {1, 2, 3, 4, 5, 6, 7};
+	std::vector<float> a1, a2, b, z;
+	CHECK(dec->decode_frames(fr, 1u, a1, false, 1u, &err) == 0);
+	CHECK(dec->decode_frames(fr, 1u, a2, false, 1u, &err) == 0);
+	CHECK(dec->decode_frames(fr, 1u, b, false, 2u, &err) == 0);
+	CHECK(dec->decode_frames(fr, 1u, z, true, 1u, &err) == 0);
+	CHECK(a1 == a2);
+	CHECK(a1 != b);
+	CHECK(a1 != z);
+}
+
 void test_qwen3_tts_polymorphic()
 {
 	std::printf("[test] Qwen3TtsEngine : public TtsEngine polymorphism\n");
@@ -1249,6 +1327,7 @@ int main()
 	test_config_detection();
 	test_orpheus_snac_cpu();
 	test_kokoro_g2p_and_cpu();
+	test_round1_review_regressions();
 	test_qwen3_tts_polymorphic();
 
 	if (g_failures > 0) {

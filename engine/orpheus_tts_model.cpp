@@ -136,7 +136,7 @@ int OrpheusTtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::str
 
 	AudioWsola wsola;
 	wsola.reset(cfg_.output_sample_rate, req.speed);
-	const bool det_noise = req.has_seed;
+	const uint64_t noise_seed = req.has_seed ? req.seed : 0u;
 
 	auto emit_pcm = [&](const float *samples, size_t n_samples) -> bool {
 		if (n_samples == 0u)
@@ -195,7 +195,8 @@ int OrpheusTtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::str
 		if (total_frames >= 4u) {
 			const int32_t *win =
 				all_codes.data() + static_cast<size_t>(total_frames - 4u) * 7u;
-			decode_rc = snac_->decode_frames(win, 4u, win_pcm, det_noise, &decode_err);
+			decode_rc = snac_->decode_frames(win, 4u, win_pcm, false, noise_seed,
+			                                 &decode_err);
 			if (decode_rc != 0) {
 				cancel_flag.store(true, std::memory_order_relaxed);
 				return;
@@ -228,8 +229,8 @@ int OrpheusTtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::str
 	}
 
 	if (total_frames > 0u && total_frames < 4u) {
-		decode_rc = snac_->decode_frames(all_codes.data(), total_frames, win_pcm, det_noise,
-		                                 &decode_err);
+		decode_rc = snac_->decode_frames(all_codes.data(), total_frames, win_pcm, false,
+		                                 noise_seed, &decode_err);
 		if (decode_rc != 0)
 			return fail_err(err, decode_rc,
 			                decode_err.empty() ? "SNAC decode failed" : decode_err);
@@ -242,7 +243,7 @@ int OrpheusTtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::str
 		}
 	} else if (total_frames >= 4u) {
 		const int32_t *win = all_codes.data() + static_cast<size_t>(total_frames - 4u) * 7u;
-		decode_rc = snac_->decode_frames(win, 4u, win_pcm, det_noise, &decode_err);
+		decode_rc = snac_->decode_frames(win, 4u, win_pcm, false, noise_seed, &decode_err);
 		if (decode_rc != 0)
 			return fail_err(err, decode_rc,
 			                decode_err.empty() ? "SNAC decode failed" : decode_err);

@@ -202,12 +202,12 @@ int load_wn_conv_3d(const std::unordered_map<std::string, SafetensorsRawTensor> 
 {
 	const SafetensorsRawTensor *rt_g =
 		find_tensor_any(raw, {pfx_mlx + ".weight_g", pfx_pt + ".weight_g",
-		                      pfx_mlx + ".parametrizations.weight.original0",
-		                      pfx_pt + ".parametrizations.weight.original0"});
+	                              pfx_mlx + ".parametrizations.weight.original0",
+	                              pfx_pt + ".parametrizations.weight.original0"});
 	const SafetensorsRawTensor *rt_v =
 		find_tensor_any(raw, {pfx_mlx + ".weight_v", pfx_pt + ".weight_v",
-		                      pfx_mlx + ".parametrizations.weight.original1",
-		                      pfx_pt + ".parametrizations.weight.original1"});
+	                              pfx_mlx + ".parametrizations.weight.original1",
+	                              pfx_pt + ".parametrizations.weight.original1"});
 	const SafetensorsRawTensor *rt_w = nullptr;
 	if (!rt_g || !rt_v) {
 		rt_w = find_tensor_any(raw, {pfx_mlx + ".weight", pfx_pt + ".weight"});
@@ -549,9 +549,9 @@ public:
 		                       raw.find("decoder.model.layers.0.weight") != raw.end());
 		if (const SafetensorsRawTensor *stem0 = find_tensor_any(
 			    raw, {"decoder.model.layers.0.weight_v", "decoder.model.0.weight_v",
-			          "decoder.model.layers.0.parametrizations.weight.original1",
-			          "decoder.model.0.parametrizations.weight.original1",
-			          "decoder.model.layers.0.weight", "decoder.model.0.weight"});
+		                  "decoder.model.layers.0.parametrizations.weight.original1",
+		                  "decoder.model.0.parametrizations.weight.original1",
+		                  "decoder.model.layers.0.weight", "decoder.model.0.weight"});
 		    stem0 && stem0->shape.size() == 3u) {
 			if (stem0->shape[1] == 7u && stem0->shape[2] == 1u)
 				archive_is_mlx = true;
@@ -659,7 +659,7 @@ public:
 	}
 
 	int decode_frames(const int32_t *frames_7, uint32_t n_frames,
-	                  std::vector<float> &out_pcm_24k, bool deterministic_noise,
+	                  std::vector<float> &out_pcm_24k, bool zero_noise, uint64_t noise_seed,
 	                  std::string *err) override
 	{
 		out_pcm_24k.clear();
@@ -737,7 +737,9 @@ public:
 		x = std::move(tmp);
 		t_cur = t_next;
 
-		std::mt19937 rng(0x534e4143u);
+		std::seed_seq seq{0x534e4143u, static_cast<uint32_t>(noise_seed),
+		                  static_cast<uint32_t>(noise_seed >> 32u)};
+		std::mt19937 rng(seq);
 		std::normal_distribution<float> norm_dist(0.0f, 1.0f);
 
 		for (uint32_t b = 0u; b < 4u; ++b) {
@@ -747,7 +749,7 @@ public:
 			x = std::move(tmp);
 			t_cur = t_next;
 
-			if (cfg_.noise && !deterministic_noise) {
+			if (cfg_.noise && !zero_noise) {
 				std::vector<float> n_scale;
 				uint32_t t_ns = 0u;
 				run_conv1d_pad(blk.noise_linear, x.data(), t_cur, 0u, n_scale,

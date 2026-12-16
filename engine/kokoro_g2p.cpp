@@ -42,7 +42,6 @@ EspeakApi &get_espeak_api()
 		static constexpr const char *kLibPaths[] = {
 			"/opt/homebrew/lib/libespeak-ng.dylib",
 			"/usr/local/lib/libespeak-ng.dylib",
-			"libespeak-ng.dylib",
 		};
 		for (const char *p : kLibPaths) {
 			api.handle = ::dlopen(p, RTLD_LAZY | RTLD_LOCAL);
@@ -79,14 +78,14 @@ std::string map_espeak_ipa_to_kokoro(std::string_view raw)
 	out.reserve(raw.size());
 	for (size_t i = 0u; i < raw.size();) {
 		/* Replace tʃ -> ʧ, dʒ -> ʤ, drop length mark ː */
-		if (i + 3u < raw.size() && raw[i] == 't' &&
+		if (i + 3u <= raw.size() && raw[i] == 't' &&
 		    static_cast<unsigned char>(raw[i + 1u]) == 0xca &&
 		    static_cast<unsigned char>(raw[i + 2u]) == 0x83) {
 			out += "\xca\xa7"; /* ʧ */
 			i += 3u;
 			continue;
 		}
-		if (i + 3u < raw.size() && raw[i] == 'd' &&
+		if (i + 3u <= raw.size() && raw[i] == 'd' &&
 		    static_cast<unsigned char>(raw[i + 1u]) == 0xca &&
 		    static_cast<unsigned char>(raw[i + 2u]) == 0x92) {
 			out += "\xca\xa4"; /* ʤ */
@@ -105,18 +104,37 @@ std::string map_espeak_ipa_to_kokoro(std::string_view raw)
 	return out;
 }
 
-bool try_espeak_phonemes(std::string_view text, std::string_view lang, std::string &out)
+/* Length of the punctuation mark at s[i] (0 when s[i] starts ordinary text). */
+size_t punct_len_at(std::string_view s, size_t i)
 {
-	EspeakApi &api = get_espeak_api();
-	if (!api.ready)
-		return false;
-	std::lock_guard<std::mutex> lk(api.mu);
-	std::string lang_str(lang.empty() ? "en-us" : lang);
-	if (api.set_voice_by_name(lang_str.c_str()) != 0) {
-		if (api.set_voice_by_name("en-us") != 0)
-			return false;
+	switch (s[i]) {
+	case '.':
+	case ',':
+	case '!':
+	case '?':
+	case ';':
+	case ':':
+	case '"':
+	case '(':
+	case ')':
+		return 1u;
+	default:
+		break;
 	}
-	std::string buf(text);
+	if (i + 3u <= s.size() && static_cast<unsigned char>(s[i]) == 0xe2 &&
+	    static_cast<unsigned char>(s[i + 1u]) == 0x80) {
+		const unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+		/* — … “ ” */
+		if (b2 == 0x94 || b2 == 0xa6 || b2 == 0x9c || b2 == 0x9d)
+			return 3u;
+	}
+	return 0u;
+}
+
+/* Run eSpeak over one punctuation-free span; false when it yields no phonemes. */
+bool espeak_span(EspeakApi &api, std::string_view span, std::string &out)
+{
+	std::string buf(span);
 	const void *ptr = buf.c_str();
 	std::string accum;
 	while (ptr && *static_cast<const char *>(ptr) != '\0') {
@@ -129,6 +147,53 @@ bool try_espeak_phonemes(std::string_view text, std::string_view lang, std::stri
 		accum += map_espeak_ipa_to_kokoro(ph);
 	}
 	if (accum.empty())
+		return false;
+	out += accum;
+	return true;
+}
+
+bool try_espeak_phonemes(std::string_view text, std::string_view lang, std::string &out)
+{
+	EspeakApi &api = get_espeak_api();
+	if (!api.ready)
+		return false;
+	std::lock_guard<std::mutex> lk(api.mu);
+	std::string lang_str(lang.empty() ? "en-us" : lang);
+	if (api.set_voice_by_name(lang_str.c_str()) != 0) {
+		if (api.set_voice_by_name("en-us") != 0)
+			return false;
+	}
+	std::string accum;
+	bool any_words = false;
+	bool pending_space = false;
+	size_t i = 0u;
+	while (i < text.size()) {
+		if (const size_t pl = punct_len_at(text, i); pl > 0u) {
+			accum.append(text.substr(i, pl));
+			i += pl;
+			continue;
+		}
+		if (std::isspace(static_cast<unsigned char>(text[i]))) {
+			pending_space = true;
+			++i;
+			continue;
+		}
+		size_t j = i;
+		while (j < text.size() && !std::isspace(static_cast<unsigned char>(text[j])) &&
+		       punct_len_at(text, j) == 0u)
+			++j;
+		const std::string_view word = text.substr(i, j - i);
+		std::string ph;
+		if (!espeak_span(api, word, ph))
+			return false;
+		if (!accum.empty() && pending_space)
+			accum.push_back(' ');
+		accum += ph;
+		any_words = true;
+		pending_space = false;
+		i = j;
+	}
+	if (!any_words)
 		return false;
 	out = std::move(accum);
 	return true;
@@ -167,15 +232,35 @@ std::string number_under_1000_to_words(uint64_t n)
 	return out;
 }
 
+std::string digits_spelled_out(std::string_view d)
+{
+	static constexpr const char *kDig[] = {
+		"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+	};
+	std::string out;
+	for (char c : d) {
+		if (c >= '0' && c <= '9') {
+			if (!out.empty())
+				out.push_back(' ');
+			out += kDig[c - '0'];
+		}
+	}
+	return out;
+}
+
 std::string integer_to_words(uint64_t n)
 {
 	if (n == 0u)
 		return "zero";
+	/* Largest named scale is trillion (n < 1e15); beyond that spell digit by digit. */
+	if (n >= 1000000000000000ull)
+		return digits_spelled_out(std::to_string(n));
 	struct Scale {
 		uint64_t div;
 		const char *name;
 	};
 	static constexpr Scale kScales[] = {
+		{1000000000000ull, "trillion"},
 		{1000000000ull, "billion"},
 		{1000000ull, "million"},
 		{1000ull, "thousand"},
@@ -199,9 +284,21 @@ std::string integer_to_words(uint64_t n)
 	return out;
 }
 
-std::string ordinal_to_words(uint64_t n)
+/* Words for a decimal digit string of any length (no integer overflow). */
+std::string digit_string_to_words(std::string_view digits)
 {
-	std::string w = integer_to_words(n);
+	size_t nz = 0u;
+	while (nz + 1u < digits.size() && digits[nz] == '0')
+		++nz;
+	digits.remove_prefix(nz);
+	if (digits.size() > 15u)
+		return digits_spelled_out(digits);
+	return integer_to_words(std::strtoull(std::string(digits).c_str(), nullptr, 10));
+}
+
+std::string ordinal_to_words(std::string_view digits)
+{
+	std::string w = digit_string_to_words(digits);
 	size_t sp = w.find_last_of(' ');
 	std::string prefix = (sp == std::string::npos) ? "" : w.substr(0u, sp + 1u);
 	std::string last = (sp == std::string::npos) ? w : w.substr(sp + 1u);
@@ -227,22 +324,6 @@ std::string ordinal_to_words(uint64_t n)
 		last += "th";
 	}
 	return prefix + last;
-}
-
-std::string digits_spelled_out(std::string_view d)
-{
-	static constexpr const char *kDig[] = {
-		"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-	};
-	std::string out;
-	for (char c : d) {
-		if (c >= '0' && c <= '9') {
-			if (!out.empty())
-				out.push_back(' ');
-			out += kDig[c - '0'];
-		}
-	}
-	return out;
 }
 
 std::string normalize_plain_text(std::string_view s)
@@ -341,9 +422,9 @@ std::string normalize_plain_text(std::string_view s)
 				if (s[k] != ',')
 					int_digits.push_back(s[k]);
 			}
-			uint64_t dollars = std::strtoull(int_digits.c_str(), nullptr, 10);
-			out += integer_to_words(dollars);
-			out += (dollars == 1u) ? " dollar" : " dollars";
+			out += digit_string_to_words(int_digits);
+			out += (digit_string_to_words(int_digits) == "one") ? " dollar"
+			                                                    : " dollars";
 			if (j + 1u < s.size() && s[j] == '.' &&
 			    std::isdigit(static_cast<unsigned char>(s[j + 1u]))) {
 				size_t k = j + 1u;
@@ -386,7 +467,6 @@ std::string normalize_plain_text(std::string_view s)
 				if (s[k] != ',')
 					int_digits.push_back(s[k]);
 			}
-			uint64_t val = std::strtoull(int_digits.c_str(), nullptr, 10);
 
 			/* Check ordinal suffix: st/nd/rd/th */
 			if (j + 2u <= s.size()) {
@@ -396,17 +476,17 @@ std::string normalize_plain_text(std::string_view s)
 					std::tolower(static_cast<unsigned char>(s[j + 1u])));
 				const bool is_ord =
 					((c0 == 's' && c1 == 't') || (c0 == 'n' && c1 == 'd') ||
-					 (c0 == 'r' && c1 == 'd') || (c0 == 't' && c1 == 'h')) &&
+				         (c0 == 'r' && c1 == 'd') || (c0 == 't' && c1 == 'h')) &&
 					(j + 2u == s.size() ||
-					 !std::isalnum(static_cast<unsigned char>(s[j + 2u])));
+				         !std::isalnum(static_cast<unsigned char>(s[j + 2u])));
 				if (is_ord) {
-					out += ordinal_to_words(val);
+					out += ordinal_to_words(int_digits);
 					i = j + 2u;
 					continue;
 				}
 			}
 
-			out += integer_to_words(val);
+			out += digit_string_to_words(int_digits);
 			if (j + 1u < s.size() && s[j] == '.' &&
 			    std::isdigit(static_cast<unsigned char>(s[j + 1u]))) {
 				size_t k = j + 1u;
@@ -961,6 +1041,11 @@ std::string KokoroG2P::normalize_text(std::string_view text)
 		pos = close + 2u;
 	}
 	return out;
+}
+
+std::string KokoroG2P::map_espeak_ipa(std::string_view raw)
+{
+	return map_espeak_ipa_to_kokoro(raw);
 }
 
 bool KokoroG2P::is_espeak_available()

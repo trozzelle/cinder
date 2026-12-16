@@ -97,9 +97,9 @@ int KokoroTtsEngine::synthesize(const TtsRequest &req, TtsResult &out, std::stri
 			return fail_err(err, -EINVAL, "empty Kokoro voicepack");
 
 		std::vector<float> pcm;
-		rc = backend_->synthesize_chunk(ch.input_ids.data(),
-		                                static_cast<uint32_t>(ch.input_ids.size()), ref_s,
-		                                req.speed, req.has_seed, pcm, err);
+		rc = backend_->synthesize_chunk(
+			ch.input_ids.data(), static_cast<uint32_t>(ch.input_ids.size()), ref_s,
+			req.speed, false, req.has_seed ? req.seed : 0u, pcm, err);
 		if (rc != 0)
 			return rc;
 

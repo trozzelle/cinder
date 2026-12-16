@@ -57,11 +57,12 @@ public:
 	/*
 	 * Synthesize one Kokoro chunk (`input_ids`: `[0, *phonemes, 0]` of length `n_tokens`,
 	 * `ref_style_256`: `256` floats `[decoder_style(128), predictor_style(128)]`) into
-	 * mono 24 kHz FP32 PCM samples in `[-1, 1]`.
+	 * mono 24 kHz FP32 PCM samples in `[-1, 1]`. Source noise is drawn from a PRNG seeded by
+	 * `noise_seed` (0 selects the fixed default seed); `zero_noise` disables it (parity tests).
 	 */
 	virtual int synthesize_chunk(const int32_t *input_ids, uint32_t n_tokens,
-	                             const float *ref_style_256, float speed,
-	                             bool deterministic_noise, std::vector<float> &out_pcm_24k,
+	                             const float *ref_style_256, float speed, bool zero_noise,
+	                             uint64_t noise_seed, std::vector<float> &out_pcm_24k,
 	                             std::string *err = nullptr) = 0;
 };
 

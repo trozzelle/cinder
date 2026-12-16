@@ -152,6 +152,9 @@ inline std::string kokoro_lang_for_voice(std::string_view lower_voice)
 	}
 }
 
+/* Maximum distinct voices in a blend expression. */
+constexpr size_t kMaxVoiceBlendTerms = 8u;
+
 struct KokoroVoiceBlendTerm {
 	std::string name;
 	float weight = 1.0f;
@@ -261,8 +264,8 @@ struct KokoroConfig {
 			size_t comma = lc.find(',', pos);
 			std::string_view part =
 				(comma == std::string::npos)
-			                ? std::string_view(lc).substr(pos)
-			                : std::string_view(lc).substr(pos, comma - pos);
+					? std::string_view(lc).substr(pos)
+					: std::string_view(lc).substr(pos, comma - pos);
 			part = tts_trim_sv(part);
 			if (part.empty())
 				return false;
@@ -285,7 +288,19 @@ struct KokoroConfig {
 				alias.empty() ? std::string(name_sv) : std::string(alias);
 			if (!is_safe_voice_name(resolved_name))
 				return false;
-			out_terms.push_back({resolved_name, weight});
+			bool dup = false;
+			for (auto &t : out_terms) {
+				if (t.name == resolved_name) {
+					t.weight += weight;
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				if (out_terms.size() >= kMaxVoiceBlendTerms)
+					return false;
+				out_terms.push_back({resolved_name, weight});
+			}
 			if (comma == std::string::npos)
 				break;
 			pos = comma + 1u;
@@ -300,6 +315,35 @@ struct KokoroConfig {
 		for (auto &t : out_terms)
 			t.weight /= wsum;
 		return true;
+	}
+
+	/*
+	 * Upstream istftnet.Decoder widths (single source of truth for every backend):
+	 * `encode` is (hidden_dim + 2) -> decoder_mid_dim(); `decode[0..2]` are
+	 * decoder_block_in_dim() -> decoder_mid_dim(); `decode[3]` is
+	 * decoder_block_in_dim() -> decoder_final_dim() with 2x upsampling.
+	 * The decoder width is 2 * hidden_dim (1024 on Kokoro-82M); `max_conv_dim` (512) is
+	 * the text/predictor width and does not size the decoder.
+	 */
+	uint32_t decoder_mid_dim() const
+	{
+		return 2u * hidden_dim;
+	}
+	uint32_t decoder_encode_in_dim() const
+	{
+		return hidden_dim + 2u;
+	}
+	uint32_t decoder_block_in_dim() const
+	{
+		return decoder_mid_dim() + dim_in + 2u;
+	}
+	uint32_t decoder_final_dim() const
+	{
+		return istftnet.upsample_initial_channel;
+	}
+	uint32_t decoder_block_out_dim(uint32_t i) const
+	{
+		return i >= 3u ? decoder_final_dim() : decoder_mid_dim();
 	}
 
 	bool valid() const

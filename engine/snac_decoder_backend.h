@@ -77,8 +77,8 @@ public:
 	 * into `n_frames * samples_per_frame()` mono FP32 samples in `[-1, 1]`.
 	 */
 	virtual int decode_frames(const int32_t *frames_7, uint32_t n_frames,
-	                          std::vector<float> &out_pcm_24k, bool deterministic_noise = false,
-	                          std::string *err = nullptr) = 0;
+	                          std::vector<float> &out_pcm_24k, bool zero_noise = false,
+	                          uint64_t noise_seed = 0u, std::string *err = nullptr) = 0;
 };
 
 /*

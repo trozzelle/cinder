@@ -35,6 +35,9 @@ public:
 	static std::string normalize_text(std::string_view text);
 	static bool is_espeak_available();
 
+	/* Map raw eSpeak IPA to Kokoro's phoneme alphabet (affricate ligatures, tie bar, ...). */
+	static std::string map_espeak_ipa(std::string_view raw);
+
 	static std::string text_to_phonemes(std::string_view text, std::string_view lang = "en-us",
 	                                    bool allow_espeak = true);
 

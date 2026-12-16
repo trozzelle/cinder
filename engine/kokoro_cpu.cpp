@@ -1212,18 +1212,18 @@ public:
 		}
 
 		/* 4. Decoder & iSTFTNet Generator */
-		const uint32_t M = cfg_.max_conv_dim;
+		const uint32_t M = cfg_.decoder_mid_dim();
 		const uint32_t dim_in = cfg_.dim_in;
-		const uint32_t dec_ch_in = M + dim_in + 2u;
-		const uint32_t up_init = cfg_.istftnet.upsample_initial_channel;
+		const uint32_t dec_ch_in = cfg_.decoder_block_in_dim();
+		const uint32_t up_init = cfg_.decoder_final_dim();
 		if ((rc = load_conv1d(store, "decoder.F0_conv", 1u, 1u, 3u, 2u, 1u, 1u, true,
 		                      is_mlx_conv, dec_f0_conv_, err)) != 0 ||
 		    (rc = load_conv1d(store, "decoder.N_conv", 1u, 1u, 3u, 2u, 1u, 1u, true,
 		                      is_mlx_conv, dec_n_conv_, err)) != 0 ||
 		    (rc = load_conv1d(store, "decoder.asr_res.0", dim_in, H, 1u, 1u, 1u, 1u, true,
 		                      is_mlx_conv, dec_asr_res_, err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "decoder.encode", H + 2u, M, S, false,
-		                             is_mlx_conv, dec_encode_, err)) != 0 ||
+		    (rc = load_adain_res_blk(store, "decoder.encode", cfg_.decoder_encode_in_dim(),
+		                             M, S, false, is_mlx_conv, dec_encode_, err)) != 0 ||
 		    (rc = load_adain_res_blk(store, "decoder.decode.0", dec_ch_in, M, S, false,
 		                             is_mlx_conv, dec_decode_[0], err)) != 0 ||
 		    (rc = load_adain_res_blk(store, "decoder.decode.1", dec_ch_in, M, S, false,
@@ -1304,8 +1304,8 @@ public:
 	}
 
 	int synthesize_chunk(const int32_t *input_ids, uint32_t n_tokens, const float *ref_style,
-	                     float speed, bool deterministic_noise, std::vector<float> &out_pcm_24k,
-	                     std::string *err) override
+	                     float speed, bool zero_noise, uint64_t noise_seed,
+	                     std::vector<float> &out_pcm_24k, std::string *err) override
 	{
 		out_pcm_24k.clear();
 		if (!ready_) {
@@ -1358,7 +1358,6 @@ public:
 
 		std::vector<float> q_buf, k_buf, v_buf, attn_cat, attn_proj, ffn_mid, ffn_out;
 		const double inv_sqrt_hd = 1.0 / std::sqrt(static_cast<double>(hd));
-		constexpr double kInvSqrt2 = 0.70710678118654752440;
 
 		for (uint32_t l = 0u; l < cfg_.plbert.num_hidden_layers; ++l) {
 			linear_seq(bert_q_, h_b.data(), T, q_buf);
@@ -1409,9 +1408,11 @@ public:
 			              1e-12f, h_b);
 
 			linear_seq(bert_ffn_, h_b.data(), T, ffn_mid);
+			/* ALBERT hidden_act defaults to gelu_new (tanh approximation). */
+			constexpr float kGeluC = 0.7978845608028654f; /* sqrt(2/pi) */
 			for (float &v : ffn_mid)
 				v = 0.5f * v *
-				    (1.0f + std::erff(v * static_cast<float>(kInvSqrt2)));
+				    (1.0f + std::tanh(kGeluC * (v + 0.044715f * v * v * v)));
 			linear_seq(bert_ffn_out_, ffn_mid.data(), T, ffn_out);
 			for (size_t i = 0u; i < h_b.size(); ++i)
 				h_b[i] += ffn_out[i];
@@ -1567,7 +1568,7 @@ public:
 		run_adain_res_blk(dec_encode_, s_dec, dec_x, t_dec, dec_tmp, t_dec);
 		dec_x = std::move(dec_tmp);
 
-		const uint32_t M = cfg_.max_conv_dim;
+		const uint32_t M = cfg_.decoder_mid_dim();
 		const uint32_t dim_in = cfg_.dim_in;
 		for (uint32_t b = 0u; b < 4u; ++b) {
 			/* Note: decode[0..3] concatenate [dec_x, asr_res, f0_dec, n_dec] before upsampling at b=3 */
@@ -1591,7 +1592,9 @@ public:
 		const uint32_t upp = prod_ups * cfg_.istftnet.gen_istft_hop_size;
 		const uint32_t l_audio = t_f0_curve * upp;
 
-		std::mt19937 rng(0x4b4f4b4fu);
+		std::seed_seq seq{0x4b4f4b4fu, static_cast<uint32_t>(noise_seed),
+		                  static_cast<uint32_t>(noise_seed >> 32u)};
+		std::mt19937 rng(seq);
 		std::normal_distribution<float> norm_dist(0.0f, 1.0f);
 
 		constexpr uint32_t kHarmonics = 9u; /* 1 + harmonic_num(8) */
@@ -1610,10 +1613,9 @@ public:
 				const double inc = f0v * static_cast<double>(h + 1u) /
 				                   static_cast<double>(cfg_.output_sample_rate);
 				rad_acc[h] += inc - std::floor(inc);
-				const float noise = deterministic_noise
-				                            ? 0.0f
-				                            : ((voiced ? 0.003f : 0.1f / 3.0f) *
-				                               norm_dist(rng));
+				const float noise = zero_noise ? 0.0f
+				                               : ((voiced ? 0.003f : 0.1f / 3.0f) *
+				                                  norm_dist(rng));
 				const float sv = voiced ? (0.1f * static_cast<float>(std::sin(
 									  2.0 * kPi * rad_acc[h])))
 				                        : 0.0f;

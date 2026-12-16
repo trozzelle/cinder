@@ -2003,7 +2003,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 	out_cfg.rope_neox =
 		(out_cfg.arch != ArchKind::Llama && out_cfg.arch != ArchKind::OrpheusTts &&
-		 out_cfg.arch != ArchKind::Llama4 && out_cfg.arch != ArchKind::Cohere);
+	         out_cfg.arch != ArchKind::Llama4 && out_cfg.arch != ArchKind::Cohere);
 
 	if (!get_u32_any(tc, rt, "num_experts", out_cfg.n_experts))
 		get_u32_any(tc, rt, "num_local_experts", out_cfg.n_experts);
