@@ -201,7 +201,6 @@ ENGINE_PARAKEET_OBJS := \
 	$(ENGINE_OBJ_DIR)/parakeet_cpu.o \
 	$(ENGINE_OBJ_DIR)/parakeet_model.o
 ENGINE_PARAKEET_CPU_OBJS := \
-	$(ENGINE_OBJ_DIR)/audio_mel.o \
 	$(ENGINE_PARAKEET_OBJS)
 ENGINE_TTS_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_wsola.o \
@@ -448,7 +447,6 @@ ASAN_PARAKEET_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_parakeet_model.o
 
 ASAN_ENGINE_PARAKEET_CPU_OBJS := \
-	$(ASAN_OBJ_DIR)/engine_audio_mel.o \
 	$(ASAN_PARAKEET_OBJS)
 
 ASAN_ENGINE_TTS_CPU_OBJS := \
