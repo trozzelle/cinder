@@ -210,22 +210,27 @@ void  axpy_kv_row_rotated(KvCacheType t, const uint8_t *row, float w, float *acc
 struct KvPoolConfig {
 	uint32_t             max_seq_len         = 0u;
 	uint32_t             max_slots           = 1u;
-	uint32_t             kv_pool_tokens      = 0u; /* 0 = max_slots * ceil(max_seq_len / kKvBlockSize) blocks */
+	uint32_t kv_pool_tokens =
+		0u; /* initial pool size (0 = max_slots * ceil(max_seq_len / kKvBlockSize) blocks) */
 	KvCacheType          kv_type_k           = KvCacheType::F16;
 	KvCacheType          kv_type_v           = KvCacheType::F16;
 	RecurrentStateFormat live_state_format   = RecurrentStateFormat::Fp32;
 	RecurrentStateFormat cached_state_format = RecurrentStateFormat::Fp32;
 	uint32_t prefill_chunk = 128u; /* Max tokens per prefill forward call (sizes SWA rings) */
+	uint32_t kv_pool_max_tokens = 0u; /* 0 = fixed pool (no dynamic growth) */
 };
 
 struct KvPoolStats {
 	uint32_t    block_size        = kKvBlockSize;
 	uint32_t    total_blocks      = 0u;
+	uint32_t initial_blocks = 0u;
+	uint32_t max_blocks = 0u;
 	uint32_t    used_blocks       = 0u; /* refcount >= 1 */
 	uint32_t    warm_blocks       = 0u; /* refcount == 0, hashed & reclaimable */
 	uint32_t    free_blocks       = 0u; /* refcount == 0, unhashed */
 	uint64_t    shared_block_hits = 0u;
 	uint64_t    block_evictions   = 0u;
+	uint64_t grow_count = 0u;
 	KvCacheType kv_type_k         = KvCacheType::F16;
 	KvCacheType kv_type_v         = KvCacheType::F16;
 };
@@ -286,11 +291,11 @@ public:
 		return static_cast<uint32_t>(std::min<uint64_t>(need, max_blocks));
 	}
 
-	int  init(uint32_t max_slots,
-		  uint32_t max_seq_len,
-		  uint32_t num_blocks,
-		  KvCacheType kv_type_k = KvCacheType::F16,
-		  KvCacheType kv_type_v = KvCacheType::F16);
+	int init(uint32_t max_slots, uint32_t max_seq_len, uint32_t num_blocks,
+	         KvCacheType kv_type_k = KvCacheType::F16, KvCacheType kv_type_v = KvCacheType::F16,
+	         uint32_t max_blocks = 0u);
+	int grow(uint32_t new_num_blocks);
+	void clamp_max_blocks(uint32_t new_max_blocks);
 	void reset_all();
 	void free_slot(uint32_t slot_id);
 	void truncate_slot(uint32_t slot_id, uint32_t keep_blocks);
@@ -349,6 +354,18 @@ public:
 	uint32_t max_seq_len() const { return max_seq_len_; }
 	uint32_t max_blocks_per_slot() const { return max_blocks_per_slot_; }
 	uint32_t total_blocks() const { return num_blocks_; }
+	uint32_t initial_blocks() const
+	{
+		return initial_blocks_;
+	}
+	uint32_t max_blocks() const
+	{
+		return max_blocks_;
+	}
+	uint64_t grow_count() const
+	{
+		return grow_count_;
+	}
 
 	const uint32_t *block_table_data() const { return block_tables_.data(); }
 	size_t          block_table_count() const { return block_tables_.size(); }
@@ -380,6 +397,9 @@ private:
 	uint32_t    max_seq_len_         = 0u;
 	uint32_t    max_blocks_per_slot_ = 0u;
 	uint32_t    num_blocks_          = 0u;
+	uint32_t initial_blocks_ = 0u;
+	uint32_t max_blocks_ = 0u;
+	uint64_t grow_count_ = 0u;
 	KvCacheType kv_type_k_           = KvCacheType::F16;
 	KvCacheType kv_type_v_           = KvCacheType::F16;
 

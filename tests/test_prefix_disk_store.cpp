@@ -812,6 +812,163 @@ void test_v3_recurrent_state_cpx_round_trip()
 	}
 }
 
+void test_slot_filename_validation()
+{
+	/* Positive cases */
+	assert(is_valid_slot_filename("a"));
+	assert(is_valid_slot_filename("Z9"));
+	assert(is_valid_slot_filename("slot_01-v2.cpx"));
+	assert(is_valid_slot_filename("My.Slot-Name_42"));
+	assert(is_valid_slot_filename(std::string(128u, 'a')));
+
+	/* Negative cases */
+	assert(!is_valid_slot_filename(""));
+	assert(!is_valid_slot_filename(std::string(129u, 'a')));
+	assert(!is_valid_slot_filename("."));
+	assert(!is_valid_slot_filename(".."));
+	assert(!is_valid_slot_filename(".hidden"));
+	assert(!is_valid_slot_filename("-leading-dash"));
+	assert(!is_valid_slot_filename("_leading_under"));
+	assert(!is_valid_slot_filename("a..b"));
+	assert(!is_valid_slot_filename("slot..cpx"));
+	assert(!is_valid_slot_filename("sub/slot.cpx"));
+	assert(!is_valid_slot_filename("sub\\slot.cpx"));
+	assert(!is_valid_slot_filename("slot name.cpx"));
+	assert(!is_valid_slot_filename("slot!name"));
+	assert(!is_valid_slot_filename(std::string_view("slot\0name", 9u)));
+}
+
+void test_standalone_cpx_file_helpers()
+{
+	ScopedTempDir td;
+	const Digest16 ns1 = sha256_prefix16("slot-ns-1", 9u);
+	const Digest16 ns2 = sha256_prefix16("slot-ns-2", 9u);
+
+	const auto tokens = make_seq(24u, 300);
+	auto pri = make_synth_snap(24u, 2048u, 17u, /*with_ple_and_mtp=*/true);
+	pri.mrope_delta = -3;
+	auto sec = make_synth_snap(24u, 512u, 83u, /*with_ple_and_mtp=*/true);
+	sec.mrope_delta = 5;
+
+	const fs::path slot_path = td.path / "session_slot.cpx";
+	std::string err;
+	uint64_t written = 0u;
+
+	/* Reject empty tokens or empty primary snapshot */
+	assert(write_cpx_file(slot_path.string(), ns1, false, {}, pri, sec, &written, &err) == -EINVAL);
+	assert(written == 0u);
+	assert(write_cpx_file(slot_path.string(), ns1, false, tokens, StateSnapshot{}, sec, &written, &err) == -EINVAL);
+
+	/* Write v2 CPX with secondary, MRoPE deltas, PLE tokens, and MTP boundary state */
+	assert(write_cpx_file(slot_path.string(), ns1, /*portable_pure_kv=*/true,
+			      tokens, pri, sec, &written, &err) == 0);
+	assert(written > sizeof(CpxFileHeader) + sizeof(CpxFileHeaderV2Ext) + 2048u + 512u);
+
+	struct stat st{};
+	assert(::lstat(slot_path.c_str(), &st) == 0);
+	assert(S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+
+	/* Round-trip read verification */
+	std::vector<int32_t> got_tokens;
+	StateSnapshot got_pri, got_sec;
+	uint64_t bytes_read = 0u;
+	assert(read_cpx_file(slot_path.string(), ns1, got_tokens, got_pri, got_sec,
+			     &bytes_read, &err) == 0);
+	assert(bytes_read == written);
+	assert(got_tokens == tokens);
+	assert(got_pri.seq_len == pri.seq_len);
+	assert(got_pri.mtp_seq_len == pri.mtp_seq_len);
+	assert(got_pri.mrope_delta == -3);
+	assert(got_pri.payload == pri.payload);
+	assert(got_pri.ple_tail_tokens == pri.ple_tail_tokens);
+	assert(got_pri.mtp_boundary_h == pri.mtp_boundary_h);
+	assert(got_sec.seq_len == sec.seq_len);
+	assert(got_sec.mtp_seq_len == sec.mtp_seq_len);
+	assert(got_sec.mrope_delta == 5);
+	assert(got_sec.payload == sec.payload);
+	assert(got_sec.ple_tail_tokens == sec.ple_tail_tokens);
+	assert(got_sec.mtp_boundary_h == sec.mtp_boundary_h);
+
+	/* Missing file -> -ENOENT */
+	assert(read_cpx_file((td.path / "missing.cpx").string(), ns1,
+			     got_tokens, got_pri, got_sec, &bytes_read, &err) == -ENOENT);
+	assert(got_tokens.empty() && got_pri.empty() && got_sec.empty());
+
+	/* Namespace hash mismatch -> -EINVAL */
+	assert(read_cpx_file(slot_path.string(), ns2,
+			     got_tokens, got_pri, got_sec, &bytes_read, &err) == -EINVAL);
+	assert(!err.empty());
+	assert(got_tokens.empty() && got_pri.empty() && got_sec.empty());
+
+	/* Symlink rejection (-ELOOP) on both read and write (existing and dangling) */
+	const fs::path link_to_file = td.path / "link_slot.cpx";
+	fs::create_symlink(slot_path, link_to_file);
+	assert(read_cpx_file(link_to_file.string(), ns1,
+			     got_tokens, got_pri, got_sec, &bytes_read, &err) == -ELOOP);
+	assert(write_cpx_file(link_to_file.string(), ns1, false,
+			      tokens, pri, sec, &written, &err) == -ELOOP);
+
+	const fs::path dangling_link = td.path / "dangling_slot.cpx";
+	fs::create_symlink(td.path / "does_not_exist.cpx", dangling_link);
+	assert(write_cpx_file(dangling_link.string(), ns1, false,
+			      tokens, pri, sec, &written, &err) == -ELOOP);
+
+	/* Directory target rejected (-EISDIR on write, -EINVAL on read) */
+	const fs::path subdir = td.path / "adir";
+	fs::create_directories(subdir);
+	assert(write_cpx_file(subdir.string(), ns1, false,
+			      tokens, pri, sec, &written, &err) == -EISDIR);
+	assert(read_cpx_file(subdir.string(), ns1,
+			     got_tokens, got_pri, got_sec, &bytes_read, &err) == -EINVAL);
+
+	/* Atomic overwrite of existing regular file (also tests v1 without secondary/MRoPE) */
+	const auto v1_tokens = make_seq(12u, 77);
+	const auto v1_pri    = make_synth_snap(12u, 1024u, 5u, /*with_ple_and_mtp=*/false);
+	assert(write_cpx_file(slot_path.string(), ns1, false,
+			      v1_tokens, v1_pri, StateSnapshot{}, &written, &err) == 0);
+	assert(read_cpx_file(slot_path.string(), ns1,
+			     got_tokens, got_pri, got_sec, &bytes_read, &err) == 0);
+	assert(got_tokens == v1_tokens);
+	assert(got_pri.mrope_delta == 0 && got_pri.payload == v1_pri.payload);
+	assert(got_sec.empty());
+
+	/* Corrupted payload byte -> -EIO */
+	const fs::path corrupt_path = td.path / "corrupt.cpx";
+	fs::copy_file(slot_path, corrupt_path);
+	{
+		int fd = ::open(corrupt_path.c_str(), O_RDWR);
+		assert(fd >= 0);
+		uint8_t b = 0u;
+		const off_t off = static_cast<off_t>(sizeof(CpxFileHeader) + 64u);
+		assert(::pread(fd, &b, 1u, off) == 1);
+		b ^= 0xFFu;
+		assert(::pwrite(fd, &b, 1u, off) == 1);
+		::close(fd);
+	}
+	assert(read_cpx_file(corrupt_path.string(), ns1,
+			     got_tokens, got_pri, got_sec, &bytes_read, &err) == -EIO);
+
+	/* Truncated file -> -EIO */
+	const fs::path trunc_path = td.path / "trunc.cpx";
+	fs::copy_file(slot_path, trunc_path);
+	fs::resize_file(trunc_path, written - 1u);
+	assert(read_cpx_file(trunc_path.string(), ns1,
+			     got_tokens, got_pri, got_sec, &bytes_read, &err) == -EIO);
+
+	/* Corrupted magic -> -EINVAL */
+	const fs::path bad_magic_path = td.path / "bad_magic.cpx";
+	fs::copy_file(slot_path, bad_magic_path);
+	{
+		int fd = ::open(bad_magic_path.c_str(), O_RDWR);
+		assert(fd >= 0);
+		const uint32_t bad_magic = 0xDEADBEEFu;
+		assert(::pwrite(fd, &bad_magic, sizeof(bad_magic), 0) == sizeof(bad_magic));
+		::close(fd);
+	}
+	assert(read_cpx_file(bad_magic_path.string(), ns1,
+			     got_tokens, got_pri, got_sec, &bytes_read, &err) == -EINVAL);
+}
+
 } /* namespace */
 
 int main()
@@ -825,6 +982,8 @@ int main()
 	test_prefix_cache_mtp_primary_needs();
 	test_concurrent_stress();
 	test_v3_recurrent_state_cpx_round_trip();
+	test_slot_filename_validation();
+	test_standalone_cpx_file_helpers();
 	std::printf("PASS: test_prefix_disk_store\n");
 	return 0;
 }

@@ -357,15 +357,29 @@ void PrefixCache::record_miss()
 }
 
 bool PrefixCache::insert(std::vector<int32_t> tokens, StateSnapshot primary_snap,
-                         StateSnapshot secondary_snap)
+                         StateSnapshot secondary_snap,
+                         std::shared_ptr<const PrefixCacheEntry> *out_entry)
 {
+	if (out_entry)
+		out_entry->reset();
 	if (!enabled() || tokens.empty() || primary_snap.empty())
 		return false;
 	auto entry = std::make_shared<PrefixCacheEntry>();
 	entry->tokens         = std::move(tokens);
 	entry->primary_snap   = std::move(primary_snap);
 	entry->secondary_snap = std::move(secondary_snap);
+	return insert(std::move(entry), out_entry);
+}
 
+bool PrefixCache::insert(std::shared_ptr<PrefixCacheEntry> entry,
+                         std::shared_ptr<const PrefixCacheEntry> *out_entry)
+{
+	if (out_entry)
+		out_entry->reset();
+	if (!enabled() || !entry || entry->tokens.empty() || entry->primary_snap.empty())
+		return false;
+
+	std::shared_ptr<const PrefixCacheEntry> stored;
 	std::vector<std::shared_ptr<const PrefixCacheEntry>> dirty_victims;
 	uint64_t start_disk_gen = 0u;
 	{
@@ -383,13 +397,21 @@ bool PrefixCache::insert(std::vector<int32_t> tokens, StateSnapshot primary_snap
 				 * the MTP block lives on the target backend, the MTP rows and boundary hidden state inside the
 				 * primary snapshot. The trunk part of both snapshots is identical at the same token boundary.
 				 */
-				if (entry->secondary_snap.empty() && !old.secondary_snap.empty())
+				const bool inherit_sec = entry->secondary_snap.empty() && !old.secondary_snap.empty();
+				const bool inherit_mtp = entry->primary_snap.mtp_boundary_h.empty() &&
+							 !old.primary_snap.mtp_boundary_h.empty();
+				const size_t merged_bytes =
+					entry->tokens.size() * sizeof(int32_t) +
+					(inherit_mtp ? old.primary_snap.byte_size() : entry->primary_snap.byte_size()) +
+					(inherit_sec ? old.secondary_snap.byte_size() : entry->secondary_snap.byte_size());
+				if (merged_bytes > max_bytes_)
+					return false;
+				if (inherit_sec)
 					entry->secondary_snap = old.secondary_snap;
-				if (entry->primary_snap.mtp_boundary_h.empty() && !old.primary_snap.mtp_boundary_h.empty())
+				if (inherit_mtp)
 					entry->primary_snap = old.primary_snap;
 				new_bytes = entry->byte_size();
-				if (new_bytes > max_bytes_)
-					return false;
+				stored = entry;
 				Slot slot{std::move(entry), ++use_clock_, new_bytes,
 					  /*dirty=*/true, /*disk_hit_pending=*/false};
 				cur_bytes_ -= entries_[i].bytes;
@@ -403,6 +425,7 @@ bool PrefixCache::insert(std::vector<int32_t> tokens, StateSnapshot primary_snap
 		if (new_bytes > max_bytes_)
 			return false;
 
+		stored = entry;
 		Slot slot{std::move(entry), ++use_clock_, new_bytes,
 			  /*dirty=*/true, /*disk_hit_pending=*/false};
 		cur_bytes_ += new_bytes;
@@ -413,6 +436,8 @@ bool PrefixCache::insert(std::vector<int32_t> tokens, StateSnapshot primary_snap
 spill_out:
 	if (!dirty_victims.empty())
 		spill_victims(dirty_victims, start_disk_gen);
+	if (out_entry)
+		*out_entry = std::move(stored);
 	return true;
 }
 

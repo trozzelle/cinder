@@ -100,6 +100,14 @@ struct RouterModelConfig {
 	std::optional<uint32_t>     prefix_cache_disk_writes_gb;  /* inherited from [router]; 0 = unlimited */
 	std::optional<uint32_t>     cache_history_spacing;        /* min token spacing of retained checkpoints; 0 = keep all */
 	std::optional<uint32_t>     prefix_cache_slots;
+	std::optional<bool> kv_pool_grow;
+	std::optional<bool>
+		kv_swap_disk; /* false opts this model out of [router] kv_swap_disk_mb */
+	std::optional<uint32_t> kv_swap_ram_mb; /* inherited from [router] when enabled */
+	std::optional<uint32_t>
+		kv_swap_disk_mb; /* inherited from [router] when enabled; 0 / unset = off */
+	std::string kv_swap_dir; /* inherited from [router]; "" = engine default directory */
+	std::optional<uint32_t> kv_swap_disk_writes_gb; /* inherited from [router]; 0 = unlimited */
 	std::optional<uint32_t>     split_layer;  /* explicit layer-split only; 0 = let the planner choose */
 	std::optional<double>       expert_ratio; /* explicit expert-split only; 0 = let the planner choose */
 	std::optional<FitGpuChoice> first_gpu;    /* explicit layer-split / expert-split only */
@@ -158,6 +166,13 @@ struct RouterConfig {
 	std::string prefix_cache_dir;             /* router-wide SSD prefix cache directory; "" = engine default */
 	uint32_t    prefix_cache_disk_writes_gb = 20u; /* router-wide rolling 24h SSD write cap (GiB); 0 = unlimited */
 	uint32_t    cache_history_spacing = 512u; /* default checkpoint spacing (tokens); 0 = keep all */
+	uint32_t kv_swap_ram_mb =
+		2048u; /* router-wide host-RAM swap cap (MiB) when kv_swap_disk_mb > 0 */
+	uint32_t kv_swap_disk_mb =
+		0u;              /* router-wide ephemeral NVMe KV swap cap (MiB); 0 = disabled */
+	std::string kv_swap_dir; /* router-wide NVMe KV swap dir; "" = engine default */
+	uint32_t kv_swap_disk_writes_gb =
+		40u;         /* router-wide rolling 24h SSD write cap (GiB); 0 = unlimited */
 	std::string weights; /* default load-time ISQ for models that omit `weights` */
 	std::string calibration_path; /* explicit --calibration path ("" = default path) */
 	bool no_calibration = false;  /* --no-calibration / CINDER_NO_CALIBRATION=1 */

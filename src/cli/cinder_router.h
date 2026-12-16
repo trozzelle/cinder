@@ -25,12 +25,15 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace cinder::cli {
@@ -106,6 +109,12 @@ private:
 		std::string allow_origin;
 		bool        vary = false;
 	};
+	struct ResponseRouteEntry {
+		std::string resp_id;
+		std::string model_id;
+		pid_t       child_pid = 0;
+	};
+	static constexpr size_t kMaxResponseRoutes = 4096u;
 
 	void accept_loop();
 	void handle_connection(int client_fd);
@@ -113,6 +122,30 @@ private:
 	void unregister_conn_fd(int fd);
 	void register_upstream_fd(int fd);
 	void unregister_upstream_fd(int fd);
+
+	void record_response_route(const std::string &resp_id,
+				   const std::string &model_id,
+				   pid_t child_pid);
+	bool lookup_response_route(const std::string &resp_id,
+				   std::string &out_model_id,
+				   pid_t &out_child_pid);
+	void prune_response_route(const std::string &resp_id,
+				  std::optional<pid_t> expected_pid = std::nullopt);
+	bool is_slot_ready_with_pid(const std::string &model_id, pid_t expected_pid) const;
+	void forward_http_to_child(int client_fd,
+				   const CorsPolicy &cors,
+				   const std::string &canonical_id,
+				   AcquireResult &acq,
+				   std::string_view req_path,
+				   std::string_view method,
+				   std::string_view target,
+				   const std::unordered_map<std::string, std::string> &req_headers,
+				   std::string_view outbound_content_type,
+				   std::string_view outbound_body,
+				   bool need_model_rewrite,
+				   const std::string &requested_model,
+				   bool record_responses_route,
+				   const std::string &prune_resp_id);
 
 	RouterConfig copy_config() const;
 
@@ -149,6 +182,10 @@ private:
 	uint32_t                active_conns_ = 0u;
 	std::set<int>           active_client_fds_;
 	std::set<int>           active_upstream_fds_;
+
+	mutable std::mutex                                                       resp_mu_;
+	std::list<ResponseRouteEntry>                                            resp_lru_;
+	std::unordered_map<std::string, std::list<ResponseRouteEntry>::iterator> resp_map_;
 };
 
 /* CLI entrypoint for `cinder serve --router [...]`. */

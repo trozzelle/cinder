@@ -1364,8 +1364,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 		std::string exp_kind;
 		uint32_t    exp_layer = 0u;
 		const bool is_vision = rkv.second.role == "vision" || hf_is_vision_key(rname);
-		if (is_vision && (cfg_.arch == ArchKind::Llama4 || cfg_.arch == ArchKind::Gemma4))
-			continue;
 		const bool mapped = is_vision
 			? hf_map_vision_tensor_name(rname, canon)
 			: map_fitq_record_name(rname, names, cfg_, canon, exp_idx, exp_kind, exp_layer);
@@ -1378,13 +1376,18 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			}
 			continue;
 		}
-		if (is_vision)
+		if (is_vision && canon == "vision.patch_embed.weight")
 			has_vision_ = true;
 
-		/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [out, in_flat] (same row-major bytes). */
+		/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [out, in_flat], and Gemma 4
+		 * pos_embed [2, pos_size, D] -> 2D [2 * pos_size, D] (same row-major bytes). */
 		ParsedRecord pr_flat;
-		const bool   flatten = canon == "vision.patch_embed.weight" && rkv.second.shape.size() > 2u;
-		if (flatten) {
+		const bool flatten_patch =
+			canon == "vision.patch_embed.weight" && rkv.second.shape.size() > 2u;
+		const bool flatten_pos =
+			canon == "vision.pos_embed.weight" && rkv.second.shape.size() == 3u;
+		const bool flatten = flatten_patch || flatten_pos;
+		if (flatten_patch) {
 			pr_flat = rkv.second;
 			uint64_t in_flat = 1u;
 			for (size_t i = 1u; i < pr_flat.shape.size(); i++) {
@@ -1394,6 +1397,14 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 				}
 			}
 			pr_flat.shape = {rkv.second.shape[0], in_flat};
+		} else if (flatten_pos) {
+			pr_flat = rkv.second;
+			uint64_t rows = 1u;
+			if (!mul_u64(pr_flat.shape[0], pr_flat.shape[1], rows)) {
+				set_err(err, "pos_embed shape overflow on '" + rname + "'");
+				return -EINVAL;
+			}
+			pr_flat.shape = {rows, pr_flat.shape[2]};
 		}
 		const ParsedRecord &pr = flatten ? pr_flat : rkv.second;
 
