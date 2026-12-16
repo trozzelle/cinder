@@ -745,6 +745,7 @@ struct MetalLayerState {
 	size_t        v_pool_bytes = 0u;
 	uint32_t ring_blocks =
 		0u; /* > 0: bounded per-slot SWA ring (k_pool / v_pool hold only ring blocks) */
+	uint32_t kv_cap_blocks = 0u; /* > 0: capacity (blocks) of paged k_pool / v_pool */
 	uint32_t sliding_window =
 		0u; /* > 0: attention restricted to the last sliding_window positions */
 	bool rope_local = false; /* Layer uses the unscaled local rope_theta_local table */
@@ -1401,6 +1402,11 @@ public:
 		}
 		residency_.commit_if_dirty();
 		return 0;
+	}
+
+	int grow_kv_pool(uint32_t new_num_blocks) override
+	{
+		return state_coord_.grow_kv_pool(new_num_blocks, *this);
 	}
 
 	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
@@ -6051,6 +6057,7 @@ private:
 		st.s_bytes = 0u;
 		st.ple_conv_bytes = 0u;
 		st.ring_blocks = 0u;
+		st.kv_cap_blocks = 0u;
 		st.sliding_window = 0u;
 		st.rope_local = false;
 	}
@@ -12143,6 +12150,11 @@ private:
 						return rc;
 					}
 					states_[idx].ring_blocks = ring_blocks;
+					states_[idx].kv_cap_blocks =
+						(owns_kv && !ring && plan.has_paged_kv &&
+					         layer_kind_has_kv(layers_[idx].kind))
+							? plan.num_blocks
+							: 0u;
 					states_[idx].sliding_window =
 						ring ? cfg_.layer_sliding_window(gl) : 0u;
 					states_[idx].rope_local = rope_uses_local_table(cfg_, gl);
@@ -12169,6 +12181,80 @@ private:
 			}
 		}
 
+		return 0;
+	}
+
+	int grow_kv_pool(uint32_t new_num_blocks, size_t new_k_pool_bytes,
+	                 size_t new_v_pool_bytes) override
+	{
+		if (experts_only_)
+			return 0;
+		const uint64_t max_buf = max_buffer_length();
+		if (max_buf > 0u && (new_k_pool_bytes > max_buf || new_v_pool_bytes > max_buf))
+			return -ENOMEM;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+
+		@autoreleasepool {
+			for (auto &st : states_) {
+				if (st.ring_blocks > 0u || st.k_pool == nil ||
+				    st.kv_cap_blocks >= new_num_blocks)
+					continue;
+				if (new_k_pool_bytes < st.k_pool_bytes ||
+				    (new_v_pool_bytes == 0u
+				             ? (st.v_pool != nil)
+				             : (new_v_pool_bytes < st.v_pool_bytes))) {
+					residency_.commit_if_dirty();
+					return -EINVAL;
+				}
+
+				id<MTLBuffer> new_k = alloc_shared_buf(new_k_pool_bytes);
+				id<MTLBuffer> new_v = (new_v_pool_bytes > 0u)
+				                              ? alloc_shared_buf(new_v_pool_bytes)
+				                              : nil;
+				if (new_k == nil || (new_v_pool_bytes > 0u && new_v == nil)) {
+					free_buf(new_k);
+					free_buf(new_v);
+					residency_.commit_if_dirty();
+					return -ENOMEM;
+				}
+
+				if (st.k_pool_bytes > 0u) {
+					std::memcpy([new_k contents], [st.k_pool contents],
+					            st.k_pool_bytes);
+				}
+				if (new_k_pool_bytes > st.k_pool_bytes) {
+					std::memset(static_cast<uint8_t *>([new_k contents]) +
+					                    st.k_pool_bytes,
+					            0, new_k_pool_bytes - st.k_pool_bytes);
+				}
+				if (new_v != nil) {
+					if (st.v_pool_bytes > 0u && st.v_pool != nil) {
+						std::memcpy([new_v contents], [st.v_pool contents],
+						            st.v_pool_bytes);
+					}
+					if (new_v_pool_bytes > st.v_pool_bytes) {
+						std::memset(
+							static_cast<uint8_t *>([new_v contents]) +
+								st.v_pool_bytes,
+							0, new_v_pool_bytes - st.v_pool_bytes);
+					}
+				}
+
+				free_buf(st.k_pool);
+				st.k_pool = new_k;
+				st.k_pool_bytes = new_k_pool_bytes;
+				if (new_v != nil) {
+					free_buf(st.v_pool);
+					st.v_pool = new_v;
+					st.v_pool_bytes = new_v_pool_bytes;
+				}
+				st.kv_cap_blocks = new_num_blocks;
+			}
+			residency_.commit_if_dirty();
+		}
 		return 0;
 	}
 
