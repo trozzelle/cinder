@@ -80,6 +80,7 @@ ENGINE_METAL_KERNEL_SRCS := \
 	engine/kernels/whisper_ops.metal \
 	engine/kernels/tts_ops.metal \
 	engine/kernels/audio_vlm_ops.metal \
+	engine/kernels/parakeet_ops.metal \
 	engine/kernels/lora_ops.metal \
 	engine/kernels/head_screen_ops.metal \
 	engine/kernels/dflash2_ops.metal \
@@ -126,6 +127,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/whisper_ops.hip \
 	engine/kernels/tts_ops.hip \
 	engine/kernels/audio_vlm_ops.hip \
+	engine/kernels/parakeet_ops.hip \
 	engine/kernels/inkling2_ops.hip \
 	engine/kernels/encoder_ops.hip \
 	engine/kernels/lora_ops.hip \
@@ -197,6 +199,12 @@ ENGINE_WHISPER_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_decode.o \
 	$(ENGINE_OBJ_DIR)/whisper_hip.o \
 	$(ENGINE_OBJ_DIR)/whisper_metal.o
+ENGINE_PARAKEET_CPU_OBJS := \
+	$(ENGINE_OBJ_DIR)/parakeet_cpu.o \
+	$(ENGINE_OBJ_DIR)/parakeet_model.o
+ENGINE_PARAKEET_OBJS := \
+	$(ENGINE_PARAKEET_CPU_OBJS) \
+	$(ENGINE_OBJ_DIR)/parakeet_metal.o
 ENGINE_TTS_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_wsola.o \
 	$(ENGINE_OBJ_DIR)/audio_encode_pcm.o \
@@ -212,10 +220,13 @@ ENGINE_TTS_OBJS := \
 ENGINE_CORE_OBJS := \
 	$(ENGINE_STORE_OBJS) \
 	$(ENGINE_OBJ_DIR)/grammar.o \
+	$(ENGINE_OBJ_DIR)/grammar_gbnf.o \
+	$(ENGINE_OBJ_DIR)/prediction_cursor.o \
 	$(ENGINE_OBJ_DIR)/tool_call.o \
 	$(ENGINE_OBJ_DIR)/tool_call_grammar.o \
 	$(ENGINE_OBJ_DIR)/prefix_disk_store.o \
 	$(ENGINE_OBJ_DIR)/prefix_cache.o \
+	$(ENGINE_OBJ_DIR)/kv_swap_store.o \
 	$(ENGINE_OBJ_DIR)/kv_block_pool.o \
 	$(ENGINE_OBJ_DIR)/backend_state_coordinator.o \
 	$(ENGINE_OBJ_DIR)/model_weight_manifest.o \
@@ -251,6 +262,8 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_VISION_OBJS) \
 	$(ENGINE_AUDIO_VLM_OBJS) \
 	$(ENGINE_WHISPER_OBJS) \
+	$(ENGINE_PARAKEET_OBJS) \
+	$(ENGINE_OBJ_DIR)/parakeet_hip.o \
 	$(ENGINE_TTS_OBJS)
 # HTTP server objects: the OpenAI chat/completions/embeddings handlers plus the Anthropic Messages and OpenAI Responses adapters.
 ENGINE_SERVER_OBJS := \
@@ -263,6 +276,7 @@ ENGINE_SERVER_OBJS := \
 	$(ENGINE_OBJ_DIR)/scope_server.o \
 	$(ENGINE_OBJ_DIR)/server_anthropic.o \
 	$(ENGINE_OBJ_DIR)/server_ollama.o \
+	$(ENGINE_OBJ_DIR)/responses_store.o \
 	$(ENGINE_OBJ_DIR)/server_responses.o
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/serve_main.d
 
@@ -318,9 +332,9 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_quantize_gguf.o \
 	$(CLI_OBJ_DIR)/cinder_quantize.o \
 	$(CLI_OBJ_DIR)/cinder_calibrate.o
-.PHONY: all cli engine-metallib check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1d test-engine-swa-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-swa-hip test-engine-encoder-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar exact-gate perf-gate clean test-server-idle-release
+.PHONY: all cli engine-metallib check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1d test-engine-swa-metal test-engine-kv-grow-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-swa-hip test-engine-encoder-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar exact-gate perf-gate clean test-server-idle-release test-engine-audio-server test-engine-parakeet-server
 
-all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1d test-engine-swa-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar
+all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1d test-engine-swa-metal test-engine-kv-grow-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar
 
 
 cli: build/cinder
@@ -432,6 +446,13 @@ ASAN_WHISPER_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_audio_decode.o \
 	$(ASAN_OBJ_DIR)/engine_whisper_hip.o
 
+ASAN_PARAKEET_OBJS := \
+	$(ASAN_OBJ_DIR)/engine_parakeet_cpu.o \
+	$(ASAN_OBJ_DIR)/engine_parakeet_model.o
+
+ASAN_ENGINE_PARAKEET_CPU_OBJS := \
+	$(ASAN_PARAKEET_OBJS)
+
 ASAN_ENGINE_TTS_CPU_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_audio_wsola.o \
 	$(ASAN_OBJ_DIR)/engine_audio_encode_pcm.o \
@@ -450,10 +471,15 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_VISION_OBJS) \
 	$(ASAN_AUDIO_VLM_OBJS) \
 	$(ASAN_WHISPER_OBJS) \
+	$(ASAN_PARAKEET_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_parakeet_hip.o \
 	$(ASAN_TTS_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_prefix_disk_store.o \
 	$(ASAN_OBJ_DIR)/engine_prefix_cache.o \
+	$(ASAN_OBJ_DIR)/engine_kv_swap_store.o \
 	$(ASAN_OBJ_DIR)/engine_grammar.o \
+	$(ASAN_OBJ_DIR)/engine_grammar_gbnf.o \
+	$(ASAN_OBJ_DIR)/engine_prediction_cursor.o \
 	$(ASAN_OBJ_DIR)/engine_tool_call.o \
 	$(ASAN_OBJ_DIR)/engine_tool_call_grammar.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
@@ -482,6 +508,7 @@ ASAN_ENGINE_SERVER_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_scope_server.o \
 	$(ASAN_OBJ_DIR)/engine_server_anthropic.o \
 	$(ASAN_OBJ_DIR)/engine_server_ollama.o \
+	$(ASAN_OBJ_DIR)/engine_responses_store.o \
 	$(ASAN_OBJ_DIR)/engine_server_responses.o
 ASAN_METAL_CORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o \
@@ -494,7 +521,7 @@ ASAN_METAL_CORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mm_inkling2_metal.o
 
 # The Metal vision backend needs the CPU vision weight loader, so only targets that link ASAN_ENGINE_FULL_OBJS use it.
-ASAN_METAL_OBJS := $(ASAN_METAL_CORE_OBJS) $(ASAN_OBJ_DIR)/engine_mm_calibrate_probe_metal.o $(ASAN_OBJ_DIR)/engine_mm_vision_metal.o $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o
+ASAN_METAL_OBJS := $(ASAN_METAL_CORE_OBJS) $(ASAN_OBJ_DIR)/engine_mm_calibrate_probe_metal.o $(ASAN_OBJ_DIR)/engine_mm_vision_metal.o $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o
 
 ASAN_REL_METAL_OBJS := \
 	$(ENGINE_OBJ_DIR)/metal_quant_ops.o \
@@ -509,7 +536,8 @@ ASAN_REL_METAL_OBJS := \
 	$(ENGINE_OBJ_DIR)/vision_metal.o \
 	$(ENGINE_OBJ_DIR)/whisper_metal.o \
 	$(ENGINE_OBJ_DIR)/tts_metal.o \
-	$(ENGINE_OBJ_DIR)/audio_vlm_metal.o
+	$(ENGINE_OBJ_DIR)/audio_vlm_metal.o \
+	$(ENGINE_OBJ_DIR)/parakeet_metal.o
 
 $(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
@@ -556,6 +584,10 @@ $(ASAN_OBJ_DIR)/test_mm_test_engine_video_server.o: tests/test_engine_video_serv
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
 $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_server.o: tests/test_engine_audio_server.mm engine/server.h engine/audio_decode.h engine/http_multipart.h engine/model_fit.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/test_mm_test_engine_parakeet_server.o: tests/test_engine_parakeet_server.mm engine/server.h engine/audio_decode.h engine/http_multipart.h engine/model_fit.h engine/parakeet_config.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
@@ -674,6 +706,10 @@ $(ASAN_DIR)/test_engine_vision_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_cpu.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_cpu.o $(ASAN_OBJ_DIR)/engine_vision_embed_cache.o $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
 
+$(ASAN_DIR)/test_engine_vision_ws1e: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_cpu.o $(ASAN_OBJ_DIR)/engine_vision_embed_cache.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_cpu.o $(ASAN_OBJ_DIR)/engine_vision_embed_cache.o $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
+
 $(ASAN_DIR)/test_engine_audio_decode: $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_audio_decode.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_audio_decode.o $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
@@ -690,6 +726,10 @@ $(ASAN_DIR)/test_engine_audio_vlm_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audi
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
 
+$(ASAN_DIR)/test_engine_parakeet_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_model.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_model.o $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -o $@
+
 $(ASAN_DIR)/test_engine_tts_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
@@ -701,6 +741,10 @@ $(ASAN_DIR)/test_engine_tts_cloning_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tt
 $(ASAN_DIR)/test_engine_whisper_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_hip.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_hip.o $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_parakeet_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_parakeet_hip.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_parakeet_hip.o $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_tts_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -729,6 +773,10 @@ $(ASAN_DIR)/test_engine_video_scheduler: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vi
 $(ASAN_DIR)/test_engine_vision_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_vision_ws1e_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_gemma: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gemma.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -785,6 +833,10 @@ $(ASAN_DIR)/test_engine_multislot_spec: $(ASAN_OBJ_DIR)/test_cpp_test_engine_mul
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_multislot_spec.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_ws6a: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ws6a.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ws6a.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_calibration: $(ASAN_OBJ_DIR)/test_cpp_test_engine_calibration.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_calibration.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -831,6 +883,10 @@ $(ASAN_DIR)/test_engine_eagle3_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_eagle3_
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_eagle3_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_kv_grow_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_grow_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_grow_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_mock_cuda.dylib: tests/test_mock_cuda.cpp tests/mock_cuda.h
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) -fPIC -dynamiclib $(ASAN_SAN_FLAGS) tests/test_mock_cuda.cpp -o $@
@@ -865,6 +921,9 @@ $(ASAN_DIR)/test_engine_parity: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parity.o $(
 $(ASAN_DIR)/test_engine_serve: $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+$(ASAN_DIR)/test_engine_server_ws6a: $(ASAN_OBJ_DIR)/test_cpp_test_engine_server_ws6a.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_server_ws6a.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 $(ASAN_DIR)/test_engine_lora_serve: $(ASAN_OBJ_DIR)/test_cpp_test_engine_lora_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_lora_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
@@ -874,12 +933,18 @@ $(ASAN_DIR)/test_engine_rerank: $(ASAN_OBJ_DIR)/test_cpp_test_engine_rerank.o $(
 $(ASAN_DIR)/test_engine_vision_server: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_chat.o $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_chat.o $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+$(ASAN_DIR)/test_engine_vision_ws1e_server: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 $(ASAN_DIR)/test_engine_video_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_video_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_chat.o $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_video_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_chat.o $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 $(ASAN_DIR)/test_engine_audio_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_transcribe.o $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_transcribe.o $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+$(ASAN_DIR)/test_engine_parakeet_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_parakeet_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_transcribe.o $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_parakeet_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_transcribe.o $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 $(ASAN_DIR)/test_engine_tts_server: $(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_speak.o $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_speak.o $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
@@ -906,6 +971,15 @@ $(ASAN_DIR)/test_scope_server: $(ASAN_OBJ_DIR)/test_cpp_test_scope_server.o $(AS
 $(ASAN_DIR)/test_engine_grammar: $(ASAN_OBJ_DIR)/test_cpp_test_engine_grammar.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_grammar.o $(ASAN_OBJ_DIR)/engine_tool_call.o $(ASAN_OBJ_DIR)/engine_tool_call_grammar.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+$(ASAN_DIR)/test_grammar_gbnf: $(ASAN_OBJ_DIR)/test_cpp_test_grammar_gbnf.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_grammar.o $(ASAN_OBJ_DIR)/engine_grammar_gbnf.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+$(ASAN_DIR)/test_responses_store: $(ASAN_OBJ_DIR)/test_cpp_test_responses_store.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_responses_store.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+$(ASAN_DIR)/test_prediction_cursor: $(ASAN_OBJ_DIR)/test_cpp_test_prediction_cursor.o $(ASAN_OBJ_DIR)/engine_prediction_cursor.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 $(ASAN_DIR)/test_engine_jinja: $(ASAN_OBJ_DIR)/test_cpp_test_engine_jinja.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
@@ -916,6 +990,10 @@ $(ASAN_DIR)/test_engine_sampling: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sampling.
 $(ASAN_DIR)/test_prefix_disk_store: $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_kv_swap: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fp4.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fitq.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_fitq.o $(ASAN_OBJ_DIR)/engine_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_format.o $(ASAN_OBJ_DIR)/engine_ggml_dequant.o | $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	@mkdir -p $(ASAN_DIR)
@@ -969,13 +1047,25 @@ $(ASAN_DIR)/test_engine_swa_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_swa_metal
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_swa_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_kv_grow_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_kv_grow_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_kv_grow_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_vision_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_vision_ws1e_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_whisper_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_parakeet_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_tts_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1101,24 +1191,30 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_swa_rope \
 	$(ASAN_DIR)/test_engine_encoder \
 	$(ASAN_DIR)/test_engine_vision_cpu \
+	$(ASAN_DIR)/test_engine_vision_ws1e \
 	$(ASAN_DIR)/test_engine_video_core \
 	$(ASAN_DIR)/test_engine_video_decode \
 	$(ASAN_DIR)/test_engine_video_scheduler \
 	$(ASAN_DIR)/test_engine_vision_hip \
+	$(ASAN_DIR)/test_engine_vision_ws1e_hip \
 	$(ASAN_DIR)/test_engine_vision_server \
+	$(ASAN_DIR)/test_engine_vision_ws1e_server \
 	$(ASAN_DIR)/test_engine_video_server \
 	$(ASAN_DIR)/test_engine_audio_decode \
 	$(ASAN_DIR)/test_engine_audio_encode \
 	$(ASAN_DIR)/test_engine_whisper_cpu \
 	$(ASAN_DIR)/test_engine_audio_vlm_cpu \
 	$(ASAN_DIR)/test_engine_audio_vlm_hip \
+	$(ASAN_DIR)/test_engine_parakeet_cpu \
 	$(ASAN_DIR)/test_engine_whisper_hip \
+	$(ASAN_DIR)/test_engine_parakeet_hip \
 	$(ASAN_DIR)/test_engine_tts_cpu \
 	$(ASAN_DIR)/test_engine_tts_cloning_cpu \
 	$(ASAN_DIR)/test_engine_tts_hip \
 	$(ASAN_DIR)/test_engine_tts_cloning_hip \
 	$(ASAN_DIR)/test_engine_audio_server \
 	$(ASAN_DIR)/test_engine_audio_vlm_server \
+	$(ASAN_DIR)/test_engine_parakeet_server \
 	$(ASAN_DIR)/test_engine_tts_server \
 	$(ASAN_DIR)/test_engine_gemma \
 	$(ASAN_DIR)/test_engine_phi4 \
@@ -1134,12 +1230,14 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_spec_adaptive \
 	$(ASAN_DIR)/test_engine_verify_batched \
 	$(ASAN_DIR)/test_engine_multislot_spec \
+	$(ASAN_DIR)/test_engine_ws6a \
 	$(ASAN_DIR)/test_engine_calibration \
 	$(ASAN_DIR)/test_engine_calibrate_probe \
 	$(ASAN_DIR)/test_engine_dflash2 \
 	$(ASAN_DIR)/test_engine_eagle3 \
 	$(ASAN_DIR)/test_engine_eagle3_e2e \
 	$(ASAN_DIR)/test_engine_kv_pool \
+	$(ASAN_DIR)/test_engine_kv_swap \
 	$(ASAN_DIR)/test_prefix_disk_store \
 	$(ASAN_DIR)/test_mock_hip.dylib \
 	$(ASAN_DIR)/test_engine_hip_mock \
@@ -1147,6 +1245,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_scope_hip_mock \
 	$(ASAN_DIR)/test_engine_lora_hip \
 	$(ASAN_DIR)/test_engine_eagle3_hip \
+	$(ASAN_DIR)/test_engine_kv_grow_hip \
 	$(ASAN_DIR)/test_mock_cuda.dylib \
 	$(ASAN_DIR)/test_engine_cuda_mock \
 	$(ASAN_DIR)/test_engine_batch \
@@ -1156,12 +1255,16 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_scope_jobs \
 	$(ASAN_DIR)/test_engine_parity \
 	$(ASAN_DIR)/test_engine_serve \
+	$(ASAN_DIR)/test_engine_server_ws6a \
 	$(ASAN_DIR)/test_engine_lora_serve \
 	$(ASAN_DIR)/test_engine_rerank \
 	$(ASAN_DIR)/test_server_idle_release \
 	$(ASAN_DIR)/test_scope_live \
 	$(ASAN_DIR)/test_scope_server \
 	$(ASAN_DIR)/test_engine_grammar \
+	$(ASAN_DIR)/test_grammar_gbnf \
+	$(ASAN_DIR)/test_responses_store \
+	$(ASAN_DIR)/test_prediction_cursor \
 	$(ASAN_DIR)/test_engine_jinja \
 	$(ASAN_DIR)/test_engine_ollama \
 	$(ASAN_DIR)/test_engine_sampling \
@@ -1190,6 +1293,7 @@ ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_inkling2_metal \
 	$(ASAN_DIR)/test_engine_eagle3_metal \
 	$(ASAN_DIR)/test_engine_swa_metal \
+	$(ASAN_DIR)/test_engine_kv_grow_metal \
 	$(ASAN_DIR)/test_engine_encoder_metal \
 	$(ASAN_DIR)/test_engine_gemma_metal \
 	$(ASAN_DIR)/test_engine_phi4_metal \
@@ -1204,7 +1308,9 @@ ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_scope_steer_metal \
 	$(ASAN_DIR)/test_prefix_cache_metal \
 	$(ASAN_DIR)/test_engine_vision_metal \
+	$(ASAN_DIR)/test_engine_vision_ws1e_metal \
 	$(ASAN_DIR)/test_engine_whisper_metal \
+	$(ASAN_DIR)/test_engine_parakeet_metal \
 	$(ASAN_DIR)/test_engine_tts_metal \
 	$(ASAN_DIR)/test_engine_audio_vlm_metal
 
@@ -1265,10 +1371,14 @@ ASAN_CPU_ARGS_test_engine_serve-core          := --cpu-only --suite=core
 ASAN_CPU_ARGS_test_engine_kv_pool           := --cpu-only
 ASAN_CPU_ARGS_test_engine_verify_batched    := --cpu-only
 ASAN_CPU_ARGS_test_engine_multislot_spec    := --cpu-only
+ASAN_CPU_ARGS_test_engine_ws6a              := --cpu-only
+ASAN_CPU_ARGS_test_engine_server_ws6a       := --cpu-only
 ASAN_CPU_ARGS_test_engine_eagle3_e2e        := --cpu-only
 ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_vision_ws1e_hip   := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_whisper_hip       := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_parakeet_hip      := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_tts_hip           := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_audio_vlm_hip     := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_tts_cloning_hip   := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -1276,6 +1386,7 @@ ASAN_CPU_ARGS_test_engine_inkling2_hip_mock := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_scope_hip_mock    := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_lora_hip          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_eagle3_hip        := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib
+ASAN_CPU_ARGS_test_engine_kv_grow_hip       := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib
 ASAN_CPU_ARGS_test_engine_cuda_mock         := ./$(ASAN_DIR)/test_mock_cuda.dylib
 
 asan-cpu-run-test_engine_parity-spec-ext:      $(ASAN_DIR)/test_engine_parity
@@ -1286,7 +1397,9 @@ asan-cpu-run-test_engine_serve-adapters:       $(ASAN_DIR)/test_engine_serve
 asan-cpu-run-test_engine_serve-core:           $(ASAN_DIR)/test_engine_serve
 asan-cpu-run-test_engine_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_hip: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_vision_ws1e_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_whisper_hip: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_parakeet_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_tts_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_audio_vlm_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_tts_cloning_hip: $(ASAN_DIR)/test_mock_hip.dylib
@@ -1294,6 +1407,7 @@ asan-cpu-run-test_engine_inkling2_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_scope_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_lora_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_eagle3_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_cuda.dylib
+asan-cpu-run-test_engine_kv_grow_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_cuda.dylib
 asan-cpu-run-test_engine_cuda_mock: $(ASAN_DIR)/test_mock_cuda.dylib
 
 $(addprefix asan-cpu-run-,$(ASAN_CPU_UNSHARDED_NAMES)): asan-cpu-run-%: $(ASAN_DIR)/%
@@ -1341,9 +1455,12 @@ test-asan: check-format-seams
 	./$(ASAN_DIR)/test_engine_inkling2_metal
 	./$(ASAN_DIR)/test_engine_eagle3_metal
 	./$(ASAN_DIR)/test_engine_swa_metal
+	./$(ASAN_DIR)/test_engine_kv_grow_metal
 	./$(ASAN_DIR)/test_engine_encoder_metal
 	./$(ASAN_DIR)/test_engine_vision_metal
+	./$(ASAN_DIR)/test_engine_vision_ws1e_metal
 	./$(ASAN_DIR)/test_engine_whisper_metal
+	./$(ASAN_DIR)/test_engine_parakeet_metal
 	./$(ASAN_DIR)/test_engine_tts_metal
 	./$(ASAN_DIR)/test_engine_audio_vlm_metal
 	./$(ASAN_DIR)/test_engine_gemma_metal
@@ -1498,9 +1615,12 @@ test-engine-swa-rope: build/test_engine_swa_rope
 	./build/test_engine_swa_rope
 test-engine-encoder: build/test_engine_encoder
 	./build/test_engine_encoder
-.PHONY: test-engine-vision-cpu test-engine-vision-server
+.PHONY: test-engine-vision-cpu test-engine-vision-ws1e test-engine-vision-server test-engine-vision-ws1e-server
 test-engine-vision-cpu: build/test_engine_vision_cpu
 	./build/test_engine_vision_cpu
+
+test-engine-vision-ws1e: build/test_engine_vision_ws1e
+	./build/test_engine_vision_ws1e
 
 .PHONY: test-engine-video-core
 test-engine-video-core: build/test_engine_video_core
@@ -1522,6 +1642,10 @@ test-engine-whisper-cpu: build/test_engine_whisper_cpu
 test-engine-audio-vlm-cpu: build/test_engine_audio_vlm_cpu
 	./build/test_engine_audio_vlm_cpu
 
+.PHONY: test-engine-parakeet-cpu
+test-engine-parakeet-cpu: build/test_engine_parakeet_cpu
+	./build/test_engine_parakeet_cpu
+
 .PHONY: test-engine-tts-cpu
 test-engine-tts-cpu: build/test_engine_tts_cpu
 	./build/test_engine_tts_cpu
@@ -1533,6 +1657,10 @@ test-engine-tts-cloning-cpu: build/test_engine_tts_cloning_cpu
 .PHONY: test-engine-whisper-metal
 test-engine-whisper-metal: build/test_engine_whisper_metal
 	./build/test_engine_whisper_metal
+
+.PHONY: test-engine-parakeet-metal
+test-engine-parakeet-metal: build/test_engine_parakeet_metal
+	./build/test_engine_parakeet_metal
 
 .PHONY: test-engine-tts-metal
 test-engine-tts-metal: build/test_engine_tts_metal
@@ -1546,6 +1674,13 @@ test-engine-audio-vlm-server: build/test_engine_audio_vlm_server
 .PHONY: test-engine-whisper-hip
 test-engine-whisper-hip: build/test_engine_whisper_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_whisper_hip
+.PHONY: test-engine-parakeet-hip
+test-engine-parakeet-hip: build/test_engine_parakeet_hip build/test_mock_hip.dylib build/engine/r9700_ops.hsaco
+	@if [ "$$CINDER_TEST_LIVE_HIP" = "1" ]; then \
+		CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_parakeet_hip; \
+	else \
+		./build/test_engine_parakeet_hip --mock ./build/test_mock_hip.dylib; \
+	fi
 .PHONY: test-engine-tts-hip
 test-engine-tts-hip: build/test_engine_tts_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_tts_hip
@@ -1562,9 +1697,15 @@ test-engine-tts-cloning-hip: build/test_engine_tts_cloning_hip build/test_mock_h
 .PHONY: test-engine-vision-metal
 test-engine-vision-metal: build/test_engine_vision_metal
 	./build/test_engine_vision_metal
-.PHONY: test-engine-vision-hip
+.PHONY: test-engine-vision-ws1e-metal
+test-engine-vision-ws1e-metal: build/test_engine_vision_ws1e_metal
+	./build/test_engine_vision_ws1e_metal
+.PHONY: test-engine-vision-hip test-engine-vision-ws1e-hip
 test-engine-vision-hip: build/test_engine_vision_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_vision_hip
+
+test-engine-vision-ws1e-hip: build/test_engine_vision_ws1e_hip build/test_mock_hip.dylib
+	./build/test_engine_vision_ws1e_hip --mock ./build/test_mock_hip.dylib
 test-engine-gemma: build/test_engine_gemma
 	./build/test_engine_gemma
 test-engine-phi4: build/test_engine_phi4
@@ -1587,6 +1728,8 @@ test-engine-eagle3-metal: build/test_engine_eagle3_metal
 	./build/test_engine_eagle3_metal
 test-engine-swa-metal: build/test_engine_swa_metal
 	./build/test_engine_swa_metal
+test-engine-kv-grow-metal: build/test_engine_kv_grow_metal
+	./build/test_engine_kv_grow_metal
 test-engine-encoder-metal: build/test_engine_encoder_metal
 	./build/test_engine_encoder_metal
 test-engine-gemma-metal: build/test_engine_gemma_metal
@@ -1696,6 +1839,9 @@ test-engine-eagle3-hip: build/test_engine_eagle3_hip build/test_mock_hip.dylib b
 	./build/test_engine_eagle3_hip ./build/test_mock_hip.dylib
 	./build/test_engine_eagle3_hip ./build/test_mock_cuda.dylib
 
+test-engine-kv-grow-hip: build/test_engine_kv_grow_hip build/test_mock_hip.dylib build/test_mock_cuda.dylib
+	./build/test_engine_kv_grow_hip ./build/test_mock_hip.dylib ./build/test_mock_cuda.dylib
+
 test-engine-cuda-mock: build/test_engine_cuda_mock build/test_mock_cuda.dylib
 	./build/test_engine_cuda_mock ./build/test_mock_cuda.dylib
 
@@ -1708,6 +1854,14 @@ test-engine-rerank: build/test_engine_rerank
 
 test-engine-vision-server: build/test_engine_vision_server
 	./build/test_engine_vision_server
+test-engine-vision-ws1e-server: build/test_engine_vision_ws1e_server
+	./build/test_engine_vision_ws1e_server
+
+test-engine-audio-server: build/test_engine_audio_server
+	./build/test_engine_audio_server
+
+test-engine-parakeet-server: build/test_engine_parakeet_server
+	./build/test_engine_parakeet_server
 
 test-engine-ollama: build/test_engine_ollama
 	./build/test_engine_ollama
@@ -1717,6 +1871,16 @@ test-server-idle-release: build/test_server_idle_release
 
 test-engine-grammar: build/test_engine_grammar
 	./build/test_engine_grammar
+
+.PHONY: test-grammar-gbnf test-responses-store test-prediction-cursor
+test-grammar-gbnf: build/test_grammar_gbnf
+	./build/test_grammar_gbnf
+
+test-responses-store: build/test_responses_store
+	./build/test_responses_store
+
+test-prediction-cursor: build/test_prediction_cursor
+	./build/test_prediction_cursor
 
 test-engine-jinja: build/test_engine_jinja
 	./build/test_engine_jinja
@@ -1832,6 +1996,14 @@ $(ENGINE_OBJ_DIR)/grammar.o: engine/grammar.cpp engine/grammar.h engine/token_co
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/grammar_gbnf.o: engine/grammar_gbnf.cpp engine/grammar_gbnf.h engine/grammar.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/prediction_cursor.o: engine/prediction_cursor.cpp engine/prediction_cursor.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/tool_call.o: engine/tool_call.cpp engine/tool_call_internal.h engine/tool_call.h engine/grammar.h engine/json.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1844,6 +2016,10 @@ $(ENGINE_OBJ_DIR)/prefix_disk_store.o: engine/prefix_disk_store.cpp engine/prefi
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/prefix_cache.o: engine/prefix_cache.cpp engine/prefix_cache.h engine/prefix_disk_store.h engine/backend.h engine/scheduler.h engine/scope_types.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/kv_swap_store.o: engine/kv_swap_store.cpp engine/kv_swap_store.h engine/prefix_disk_store.h engine/backend.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 $(ENGINE_OBJ_DIR)/kv_block_pool.o: engine/kv_block_pool.cpp engine/kv_block_pool.h engine/backend.h engine/ggml_dequant.h engine/quant_format.h
@@ -1934,7 +2110,23 @@ $(ENGINE_OBJ_DIR)/whisper_hip.o: engine/whisper_hip.cpp engine/whisper_backend.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/whisper_model.o: engine/whisper_model.cpp engine/whisper_model.h engine/whisper_backend.h engine/audio_mel.h engine/audio_config.h engine/json.h engine/tokenizer.h
+$(ENGINE_OBJ_DIR)/whisper_model.o: engine/whisper_model.cpp engine/whisper_model.h engine/stt_engine.h engine/whisper_backend.h engine/audio_mel.h engine/audio_config.h engine/json.h engine/tokenizer.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/parakeet_cpu.o: engine/parakeet_cpu.cpp engine/parakeet_backend.h engine/parakeet_config.h engine/model_store.h engine/quant_format.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/parakeet_model.o: engine/parakeet_model.cpp engine/parakeet_model.h engine/stt_engine.h engine/parakeet_backend.h engine/parakeet_config.h engine/audio_mel.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/parakeet_metal.o: engine/parakeet_metal.mm engine/parakeet_backend.h engine/parakeet_config.h engine/artifact_paths.h $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/parakeet_hip.o: engine/parakeet_hip.cpp engine/parakeet_backend.h engine/parakeet_config.h engine/model_store.h engine/artifact_paths.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -2106,12 +2298,12 @@ $(ENGINE_OBJ_DIR)/thinking_budget.o: engine/thinking_budget.cpp engine/thinking_
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/model_alias.h engine/scheduler.h engine/scope_types.h engine/scope_steer.h engine/scope_store.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/model_alias.h engine/scheduler.h engine/scope_types.h engine/scope_steer.h engine/scope_store.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h engine/stt_engine.h engine/parakeet_backend.h engine/parakeet_model.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/main.o $(ENGINE_OBJ_DIR)/serve_main.o: | check-macrdna-sdk
-$(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/model_alias.h engine/server_anthropic.h engine/server_ollama.h engine/server_responses.h engine/thinking_budget.h engine/scheduler.h engine/scope_types.h engine/sampling.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/grammar.h engine/tool_call.h engine/token_constraint.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/model_alias.h engine/server_anthropic.h engine/server_ollama.h engine/server_responses.h engine/thinking_budget.h engine/scheduler.h engine/scope_types.h engine/sampling.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/grammar.h engine/tool_call.h engine/token_constraint.h engine/model_config.h engine/stt_engine.h engine/parakeet_backend.h engine/parakeet_model.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -2147,6 +2339,10 @@ $(ENGINE_OBJ_DIR)/server_anthropic.o: engine/server_anthropic.cpp engine/server_
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/responses_store.o: engine/responses_store.cpp engine/responses_store.h engine/json.h engine/tokenizer.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/server_responses.o: engine/server_responses.cpp engine/server_responses.h engine/json.h engine/tool_call.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -2174,6 +2370,11 @@ build/cinder-serve: $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/
 build/test_engine_vision_cpu: tests/test_engine_vision_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_VISION_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_cpu.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
+
+build/test_engine_vision_ws1e: tests/test_engine_vision_ws1e.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_VISION_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_ws1e.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
@@ -2205,6 +2406,11 @@ build/test_engine_audio_vlm_cpu: tests/test_engine_audio_vlm_cpu.cpp $(ENGINE_ST
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_audio_vlm_cpu.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+
+build/test_engine_parakeet_cpu: tests/test_engine_parakeet_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_model.o | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_cpu.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -o $@
 	@echo "Built $@"
 
 build/test_engine_tts_cpu: tests/test_engine_tts_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) | check-macrdna-sdk
@@ -2222,6 +2428,12 @@ build/test_engine_tts_cloning_cpu: tests/test_engine_tts_cloning_cpu.cpp $(ENGIN
 build/test_engine_whisper_metal: tests/test_engine_whisper_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_metal.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_parakeet_metal: tests/test_engine_parakeet_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
@@ -2249,6 +2461,12 @@ build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.
 		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
+build/test_engine_parakeet_hip: tests/test_engine_parakeet_hip.cpp tests/mock_hip.h engine/parakeet_backend.h engine/parakeet_config.h $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_hip.o | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_hip.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
+	@echo "Built $@"
+
 build/test_engine_tts_hip: tests/test_engine_tts_hip.cpp tests/mock_hip.h engine/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_tts_hip.cpp $(filter %.o,$^) \
@@ -2270,10 +2488,21 @@ build/test_engine_vision_metal: tests/test_engine_vision_metal.cpp $(ENGINE_CORE
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_metal.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+build/test_engine_vision_ws1e_metal: tests/test_engine_vision_ws1e_metal.cpp $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_ws1e_metal.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 build/test_engine_vision_hip: tests/test_engine_vision_hip.cpp tests/mock_hip.h engine/vision_backend.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_hip.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_vision_ws1e_hip: tests/test_engine_vision_ws1e_hip.cpp tests/mock_hip.h engine/vision_backend.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_ws1e_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
@@ -2554,6 +2783,13 @@ build/test_engine_swa_metal: tests/test_engine_swa_metal.mm $(ENGINE_CORE_OBJS) 
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
+build/test_engine_kv_grow_metal: tests/test_engine_kv_grow_metal.mm $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_kv_grow_metal.mm $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
 build/test_engine_gemma_metal: tests/test_engine_gemma_metal.mm $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_gemma_metal.mm $(ENGINE_CORE_OBJS) \
@@ -2662,6 +2898,27 @@ build/test_engine_verify_batched: tests/test_engine_verify_batched.cpp tests/min
 build/test_engine_multislot_spec: tests/test_engine_multislot_spec.cpp tests/mini_gguf.h engine/scheduler.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_multislot_spec.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+.PHONY: test-engine-ws6a test-engine-server-ws6a
+test-engine-ws6a: build/test_engine_ws6a
+	./build/test_engine_ws6a --cpu-only
+
+test-engine-server-ws6a: build/test_engine_server_ws6a
+	./build/test_engine_server_ws6a --cpu-only
+
+build/test_engine_server_ws6a: tests/test_engine_server_ws6a.cpp tests/mini_gguf.h engine/server.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_server_ws6a.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_ws6a: tests/test_engine_ws6a.cpp tests/mini_gguf.h engine/scheduler.h engine/prefix_cache.h engine/prefix_disk_store.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_ws6a.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
@@ -2810,6 +3067,18 @@ build/test_engine_vision_server: tests/test_engine_vision_server.cpp $(ENGINE_CO
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_server.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_chat.o \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+build/test_engine_vision_ws1e_server: tests/test_engine_vision_ws1e_server.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_ws1e_server.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+build/test_engine_audio_server: tests/test_engine_audio_server.mm $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_transcribe.o $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_audio_server.mm $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_transcribe.o \
+		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+build/test_engine_parakeet_server: tests/test_engine_parakeet_server.mm $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_transcribe.o $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_parakeet_server.mm $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_transcribe.o \
+		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 build/test_engine_ollama: tests/test_engine_ollama.cpp tests/scripted_qwen3_synth.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_ollama.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) \
@@ -2837,6 +3106,21 @@ build/test_scope_server: tests/test_scope_server.cpp tests/inkling2_synth.h $(EN
 build/test_engine_grammar: tests/test_engine_grammar.cpp tests/test_engine_grammar_golden.inc $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/grammar.o $(ENGINE_OBJ_DIR)/tool_call.o $(ENGINE_OBJ_DIR)/tool_call_grammar.o
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_grammar.cpp $(filter %.o,$^) -o $@
+	@echo "Built $@"
+
+build/test_grammar_gbnf: tests/test_grammar_gbnf.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/grammar.o $(ENGINE_OBJ_DIR)/grammar_gbnf.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_grammar_gbnf.cpp $(filter %.o,$^) -o $@
+	@echo "Built $@"
+
+build/test_responses_store: tests/test_responses_store.cpp $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/responses_store.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_responses_store.cpp $(filter %.o,$^) -lpthread -o $@
+	@echo "Built $@"
+
+build/test_prediction_cursor: tests/test_prediction_cursor.cpp $(ENGINE_OBJ_DIR)/prediction_cursor.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_prediction_cursor.cpp $(filter %.o,$^) -o $@
 	@echo "Built $@"
 
 build/test_engine_jinja: tests/test_engine_jinja.cpp $(ENGINE_STORE_OBJS)
@@ -2884,6 +3168,13 @@ build/test_engine_lora_hip: tests/test_engine_lora_hip.cpp tests/mock_hip.h test
 build/test_engine_eagle3_hip: tests/test_engine_eagle3_hip.cpp tests/mock_hip.h tests/mock_cuda.h tests/mini_gguf.h engine/eagle3_model.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_eagle3_hip.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_kv_grow_hip: tests/test_engine_kv_grow_hip.cpp tests/mock_hip.h tests/mock_cuda.h tests/mini_gguf.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_kv_grow_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"

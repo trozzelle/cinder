@@ -508,6 +508,11 @@ public:
 	 *   - kv_pool_stats(): returns live block pool utilization and hit/eviction counters.
 	 */
 	virtual int      alloc_state_paged(const KvPoolConfig &cfg) = 0;
+	virtual int grow_kv_pool(uint32_t new_num_blocks)
+	{
+		(void)new_num_blocks;
+		return -ENOTSUP;
+	}
 	virtual bool     can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const
 	{
 		(void)items;
@@ -698,6 +703,15 @@ public:
 					uint32_t /*n_tokens*/)
 	{
 		return -ENOTSUP;
+	}
+	/*
+	 * Optional per-token upper key bound [n_tokens] for blockwise bidirectional attention
+	 * inside contiguous multimodal spans on SWA layers (e.g. Gemma 4). Consumed and cleared
+	 * by the immediately following run_layer_range_slot() call; nullptr clears any pending mask.
+	 */
+	virtual int set_bidir_attention_spans(const uint32_t * /*max_k_pos*/, uint32_t /*n_tokens*/)
+	{
+		return 0;
 	}
 	virtual void    set_slot_mrope_delta(uint32_t /*slot_id*/, int32_t /*delta*/) {}
 	virtual int32_t slot_mrope_delta(uint32_t /*slot_id*/) const { return 0; }

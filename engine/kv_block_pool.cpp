@@ -559,14 +559,11 @@ uint64_t hash_kv_block(uint64_t parent_hash, const int32_t *tokens_16)
 	return h;
 }
 
-int KvBlockPool::init(uint32_t max_slots,
-		      uint32_t max_seq_len,
-		      uint32_t num_blocks,
-		      KvCacheType kv_type_k,
-		      KvCacheType kv_type_v)
+int KvBlockPool::init(uint32_t max_slots, uint32_t max_seq_len, uint32_t num_blocks,
+                      KvCacheType kv_type_k, KvCacheType kv_type_v, uint32_t max_blocks)
 {
-	if (max_slots == 0u || max_slots > kMaxBatchSlots ||
-	    max_seq_len == 0u || num_blocks == 0u ||
+	if (max_slots == 0u || max_slots > kMaxBatchSlots || max_seq_len == 0u ||
+	    num_blocks == 0u || (max_blocks > 0u && max_blocks < num_blocks) ||
 	    !kv_type_is_valid(kv_type_k) || !kv_type_is_valid(kv_type_v))
 		return -EINVAL;
 
@@ -578,6 +575,9 @@ int KvBlockPool::init(uint32_t max_slots,
 	max_seq_len_         = max_seq_len;
 	max_blocks_per_slot_ = blks_per_slot;
 	num_blocks_          = num_blocks;
+	initial_blocks_ = num_blocks;
+	max_blocks_ = (max_blocks > 0u) ? max_blocks : num_blocks;
+	grow_count_ = 0u;
 	kv_type_k_           = kv_type_k;
 	kv_type_v_           = kv_type_v;
 
@@ -601,6 +601,32 @@ int KvBlockPool::init(uint32_t max_slots,
 	hash_to_block_.clear();
 	hash_to_block_.reserve(num_blocks_);
 	return 0;
+}
+
+int KvBlockPool::grow(uint32_t new_num_blocks)
+{
+	if (num_blocks_ == 0u || new_num_blocks <= num_blocks_ || new_num_blocks > max_blocks_)
+		return -EINVAL;
+
+	const uint32_t old_num = num_blocks_;
+	const uint32_t added = new_num_blocks - old_num;
+	meta_.resize(new_num_blocks);
+	free_list_.reserve(free_list_.size() + added);
+	/* Push in descending order so pop_back() yields lower physical block IDs first. */
+	for (uint32_t b = new_num_blocks; b > old_num; b--)
+		free_list_.push_back(b - 1u);
+
+	num_blocks_ = new_num_blocks;
+	grow_count_++;
+	return 0;
+}
+
+void KvBlockPool::clamp_max_blocks(uint32_t new_max_blocks)
+{
+	if (new_max_blocks < num_blocks_)
+		new_max_blocks = num_blocks_;
+	if (new_max_blocks < max_blocks_)
+		max_blocks_ = new_max_blocks;
 }
 
 void KvBlockPool::reset_all()
@@ -1002,11 +1028,14 @@ KvPoolStats KvBlockPool::stats() const
 	KvPoolStats s{};
 	s.block_size        = kKvBlockSize;
 	s.total_blocks      = num_blocks_;
+	s.initial_blocks = initial_blocks_;
+	s.max_blocks = max_blocks_;
 	s.used_blocks       = used_blocks_;
 	s.warm_blocks       = warm_blocks_;
 	s.free_blocks       = static_cast<uint32_t>(free_list_.size());
 	s.shared_block_hits = shared_hits_;
 	s.block_evictions   = evictions_;
+	s.grow_count = grow_count_;
 	s.kv_type_k         = kv_type_k_;
 	s.kv_type_v         = kv_type_v_;
 	return s;

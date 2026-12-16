@@ -57,6 +57,7 @@ struct DeviceStateAllocPlan {
 	uint32_t             max_seq_len         = 0u;
 	uint32_t             max_slots           = 0u;
 	uint32_t             num_blocks          = 0u; /* 0 when !has_paged_kv */
+	uint32_t max_blocks = 0u;                      /* >= num_blocks when has_paged_kv */
 	bool                 has_paged_kv        = false;
 	KvCacheType          kv_type_k           = KvCacheType::F16;
 	KvCacheType          kv_type_v           = KvCacheType::F16;
@@ -153,6 +154,14 @@ public:
 
 	virtual int  alloc_device_state(const DeviceStateAllocPlan &plan,
 					const KvBlockPool &initial_pool) = 0;
+	virtual int grow_kv_pool(uint32_t new_num_blocks, size_t new_k_pool_bytes,
+	                         size_t new_v_pool_bytes)
+	{
+		(void)new_num_blocks;
+		(void)new_k_pool_bytes;
+		(void)new_v_pool_bytes;
+		return -ENOTSUP;
+	}
 	virtual void reset_slot_non_kv(uint32_t slot_id, bool do_sync) = 0;
 	virtual void reset_all_non_kv() = 0;
 	virtual int  transfer_batch(const StateTransferBatch &batch) = 0;
@@ -209,6 +218,7 @@ public:
 	void reset_all_metadata();
 
 	int      alloc_state_paged(const KvPoolConfig &cfg, DeviceStateAdapter &adapter);
+	int grow_kv_pool(uint32_t new_num_blocks, DeviceStateAdapter &adapter);
 
 	bool     can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const;
 	int      reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items);
@@ -297,6 +307,7 @@ private:
 	KvCacheType          kv_type_v_           = KvCacheType::F16;
 	RecurrentStateFormat live_state_format_   = RecurrentStateFormat::Fp32;
 	RecurrentStateFormat cached_state_format_ = RecurrentStateFormat::Fp32;
+	uint32_t paged_n_kv_heads_ = 0u;
 	size_t               k_row_bytes_         = 0u;
 	size_t               v_row_bytes_         = 0u;
 };
