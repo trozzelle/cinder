@@ -125,7 +125,8 @@ std::vector<std::string> make_vocab(uint32_t V)
 std::string write_tiny_model(ArchKind arch, uint32_t seed, uint32_t idx_topk_override = 2u,
                              uint32_t idx_kpool_override = 2u, bool with_mtp = false,
                              uint32_t conv_k_override = 4u, uint32_t head_dim_override = 16u,
-                             GgmlType qtype = GgmlType::F32, uint32_t n_trunk_override = 2u)
+                             GgmlType qtype = GgmlType::F32, uint32_t n_trunk_override = 2u,
+                             uint32_t context_len_override = 128u)
 {
 	const uint32_t NH = 4u, NKV = 2u;
 	const uint32_t HD = head_dim_override;
@@ -156,7 +157,7 @@ std::string write_tiny_model(ArchKind arch, uint32_t seed, uint32_t idx_topk_ove
 	w.add_u32(a + ".attention.head_count_kv", NKV);
 	w.add_u32(a + ".attention.key_length", HD);
 	w.add_u32(a + ".rope.dimension_count", (arch == ArchKind::Qwen3) ? R : (HD / 2u));
-	w.add_u32(a + ".context_length", 128u);
+	w.add_u32(a + ".context_length", context_len_override);
 	w.add_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
 	w.add_f32(a + ".rope.freq_base", 10000.0f);
 
@@ -5884,6 +5885,263 @@ void test_batch_dynamic_kv_grow_and_nvme_swap(bool cpu_only)
 		CHECK(!o.kv_pool_grow && o.kv_swap_ram_mb == 512u && o.kv_swap_disk_mb == 4096u &&
 		              o.kv_swap_dir == "/tmp/cswp-test" && o.kv_swap_disk_writes_gb == 15u,
 		      "CLI kv-grow and kv-swap flags parsed cleanly");
+	}
+
+	/* 4. One-sided full-attention SWA LayerSplit dynamic KV growth (primary has 0 paged KV layers) */
+	{
+		ScopedTempFile swa_tmp(
+			write_tiny_swa_model(1902u, {16u, 16u, 0u, 0u}, /*yarn=*/false));
+		EngineOptions base{};
+		base.mode = ExecMode::LayerSplit;
+		base.model_path = swa_tmp.path();
+		base.split_layer =
+			2u; /* layers 0..1 SWA-only (0 paged KV), layers 2..3 FullAttention */
+		base.first_gpu = GpuChoice::Cpu;
+		base.second_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		base.wire_f32 = true;
+		base.context_len = 128u;
+		base.prefill_chunk = 32u;
+		base.temperature = 0.0f;
+		base.prefix_cache_slots = 0u;
+		base.kv_pool_grow = false;
+
+		std::vector<std::vector<int32_t>> swa_ref(4u);
+		{
+			DualGpuEngine reng;
+			std::string err;
+			CHECK(reng.init(base, &err) == 0, err.c_str());
+			for (uint32_t r = 0u; r < 4u; r++) {
+				RunStats st{};
+				CHECK(reng.generate(prompts[r], kGen, st, nullptr, &err) == 0,
+				      err.c_str());
+				swa_ref[r] = st.generated_ids;
+			}
+		}
+
+		EngineOptions bo = base;
+		bo.max_batch_size = 4u;
+		bo.kv_pool_tokens = 0u;
+		bo.kv_pool_grow = true;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(bo, &err) == 0, err.c_str());
+		const auto init_st = eng.kv_pool_stats();
+		CHECK(init_st.pool.initial_blocks == 8u && init_st.pool.max_blocks == 32u &&
+		              init_st.pool.grow_count == 0u,
+		      "one-sided SWA LayerSplit starts at 8/32 blocks");
+
+		std::vector<std::vector<int32_t>> got(4u);
+		std::vector<int> rcs(4u, -1);
+		uint32_t done = 0u;
+		for (uint32_t r = 0u; r < 4u; r++) {
+			BatchSubmitItem item{};
+			item.req.prompt_ids = prompts[r];
+			item.req.max_tokens = kGen;
+			item.on_done = [&, r](int rc, const RunStats &st, const std::string &) {
+				rcs[r] = rc;
+				got[r] = st.generated_ids;
+				done++;
+			};
+			CHECK(eng.submit_batch_request(std::move(item)) == 0,
+			      "submit one-sided SWA LS req");
+		}
+		while (done < 4u) {
+			if (!eng.step_batch(&err))
+				break;
+		}
+		CHECK(done == 4u, "all 4 one-sided SWA LayerSplit grow requests finished");
+		for (uint32_t r = 0u; r < 4u; r++) {
+			CHECK(rcs[r] == 0 && got[r] == swa_ref[r],
+			      "one-sided SWA LayerSplit dynamic grow parity");
+		}
+		const auto end_st = eng.kv_pool_stats();
+		CHECK(end_st.pool.grow_count >= 1u &&
+		              end_st.pool.total_blocks > init_st.pool.initial_blocks &&
+		              end_st.preemptions == 0u,
+		      "one-sided SWA LayerSplit grew cleanly without preemption");
+	}
+
+	/*
+	 * 5. Beyond-initial-blocks regression suite (context_len=5120 -> initial_blocks=256 (4096 toks),
+	 *    max_blocks=320 (5120 toks)):
+	 *    (a) prompt > initial_blocks * 16 admitted and grown dynamically
+	 *    (b) solo ExecMode::Speculative (DraftMode::Ngram) verify window crossing initial_blocks * 16
+	 *    (c) cold PrefixCache (.cpx) restore > initial_blocks * 16 grows instead of discarding hit
+	 *    (d) score_sequence() > initial_blocks * 16 grows via reserve_slot0_or_grow()
+	 */
+	{
+		ScopedTempFile long_tmp(write_tiny_model(ArchKind::Qwen3, 1903u, 2u, 2u, false, 4u,
+		                                         16u, GgmlType::F32, /*n_trunk=*/1u,
+		                                         /*context_len=*/5120u));
+		/* Repeating 8-token motif so N-gram drafts across the 4096-token boundary. */
+		std::vector<int32_t> prompt_4112(4112u);
+		for (uint32_t i = 0u; i < 4112u; i++)
+			prompt_4112[i] = static_cast<int32_t>(4u + (i % 8u));
+		std::vector<int32_t> prompt_4094(prompt_4112.begin(), prompt_4112.begin() + 4094u);
+		std::vector<int32_t> prompt_4120 = prompt_4112;
+		for (uint32_t i = 0u; i < 8u; i++)
+			prompt_4120.push_back(static_cast<int32_t>(12u + i));
+
+		/* Reference greedy outputs with static pool (kv_pool_grow = false) */
+		std::vector<int32_t> ref_4112, ref_4094;
+		{
+			EngineOptions ro{};
+			ro.mode = mode;
+			ro.model_path = long_tmp.path();
+			ro.context_len = 5120u;
+			ro.prefill_chunk = 512u;
+			ro.temperature = 0.0f;
+			ro.max_batch_size = 1u;
+			ro.prefix_cache_slots = 0u;
+			ro.kv_pool_grow = false;
+			DualGpuEngine reng;
+			std::string err;
+			CHECK(reng.init(ro, &err) == 0, err.c_str());
+			RunStats st1{}, st2{};
+			CHECK(reng.generate(prompt_4112, 4u, st1, nullptr, &err) == 0, err.c_str());
+			CHECK(reng.generate(prompt_4094, 8u, st2, nullptr, &err) == 0, err.c_str());
+			ref_4112 = st1.generated_ids;
+			ref_4094 = st2.generated_ids;
+		}
+
+		/* (a) Prompt > initial_blocks * 16 (257 blocks > 256 initial) + (c) warm .cpx */
+		char pfx_tmpl[] = "/tmp/cinder_grow_pfx_XXXXXX";
+		char *pd = ::mkdtemp(pfx_tmpl);
+		CHECK(pd != nullptr, "mkdtemp for grow prefix cache");
+		std::string pfx_dir = pd ? pd : "";
+		{
+			EngineOptions bo{};
+			bo.mode = mode;
+			bo.model_path = long_tmp.path();
+			bo.context_len = 5120u;
+			bo.prefill_chunk = 512u;
+			bo.temperature = 0.0f;
+			bo.max_batch_size = 1u;
+			bo.kv_pool_tokens = 0u;
+			bo.kv_pool_grow = true;
+			bo.prefix_cache_slots = 2u;
+			bo.prefix_cache_mb = 64u;
+			bo.prefix_cache_disk_mb = 64u;
+			bo.prefix_cache_dir = pfx_dir;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(bo, &err) == 0, err.c_str());
+			const auto init_st = eng.kv_pool_stats();
+			CHECK(init_st.pool.initial_blocks == 256u &&
+			              init_st.pool.max_blocks == 320u &&
+			              init_st.pool.grow_count == 0u,
+			      "5120-ctx starts at 256/320 blocks");
+
+			GenerateRequest req{};
+			req.prompt_ids = prompt_4112;
+			req.max_tokens = 4u;
+			req.prefix_checkpoint_pos = 4112u;
+			RunStats st{};
+			CHECK(eng.generate(req, st, nullptr, &err) == 0, err.c_str());
+			CHECK(st.generated_ids == ref_4112,
+			      "prompt > initial_blocks*16 exact greedy parity");
+			const auto end_st = eng.kv_pool_stats();
+			CHECK(end_st.pool.grow_count >= 1u && end_st.pool.total_blocks >= 257u,
+			      "prompt > initial_blocks*16 grew KV pool dynamically");
+			eng.shutdown();
+		}
+
+		/* (c) Fresh engine restores 4112-tok .cpx prefix (> initial_blocks*16) via grow */
+		{
+			EngineOptions bo{};
+			bo.mode = mode;
+			bo.model_path = long_tmp.path();
+			bo.context_len = 5120u;
+			bo.prefill_chunk = 512u;
+			bo.temperature = 0.0f;
+			bo.max_batch_size = 1u;
+			bo.kv_pool_tokens = 0u;
+			bo.kv_pool_grow = true;
+			bo.prefix_cache_slots = 2u;
+			bo.prefix_cache_mb = 64u;
+			bo.prefix_cache_disk_mb = 64u;
+			bo.prefix_cache_dir = pfx_dir;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(bo, &err) == 0, err.c_str());
+			CHECK(eng.kv_pool_stats().pool.total_blocks == 256u,
+			      "cold restore engine starts at 256 blocks");
+			RunStats st{};
+			CHECK(eng.generate(prompt_4120, 2u, st, nullptr, &err) == 0, err.c_str());
+			CHECK(st.prefix_cache_hit && st.cached_prompt_tokens >= 4096u,
+			      "cold PrefixCache restore > initial_blocks*16 preserved hit via "
+			      "grow");
+			const auto end_st = eng.kv_pool_stats();
+			CHECK(end_st.pool.grow_count >= 1u && end_st.pool.total_blocks >= 258u,
+			      "cold PrefixCache restore triggered dynamic KV growth");
+			eng.shutdown();
+		}
+		if (!pfx_dir.empty()) {
+			std::error_code ec;
+			std::filesystem::remove_all(pfx_dir, ec);
+		}
+
+		/* (b) Solo ExecMode::Speculative (DraftMode::Ngram) crossing initial_blocks * 16 */
+		{
+			EngineOptions so{};
+			so.mode = ExecMode::Speculative;
+			so.draft_mode = DraftMode::Ngram;
+			so.target_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+			so.model_path = long_tmp.path();
+			so.context_len = 5120u;
+			so.prefill_chunk = 512u;
+			so.draft_tokens = 4u;
+			so.draft_tokens_explicit = true;
+			so.temperature = 0.0f;
+			so.max_batch_size = 1u;
+			so.kv_pool_tokens = 0u;
+			so.kv_pool_grow = true;
+			so.prefix_cache_slots = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(so, &err) == 0, err.c_str());
+			CHECK(eng.kv_pool_stats().pool.total_blocks == 256u,
+			      "solo spec engine starts at 256 blocks");
+			RunStats st{};
+			CHECK(eng.generate(prompt_4094, 8u, st, nullptr, &err) == 0, err.c_str());
+			CHECK(st.generated_ids == ref_4094,
+			      "solo spec crossing initial_blocks*16 exact greedy parity");
+			const auto end_st = eng.kv_pool_stats();
+			CHECK(end_st.pool.grow_count >= 1u && end_st.pool.total_blocks > 256u,
+			      "solo spec verify window grew KV pool across initial_blocks*16");
+		}
+
+		/* (d) score_sequence() > initial_blocks * 16 grows via reserve_slot0_or_grow() */
+		{
+			EngineOptions sco{};
+			sco.mode = mode;
+			sco.model_path = long_tmp.path();
+			sco.context_len = 5120u;
+			sco.prefill_chunk = 512u;
+			sco.temperature = 0.0f;
+			sco.max_batch_size = 1u;
+			sco.kv_pool_tokens = 0u;
+			sco.kv_pool_grow = true;
+			sco.prefix_cache_slots = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(sco, &err) == 0, err.c_str());
+			CHECK(eng.kv_pool_stats().pool.total_blocks == 256u,
+			      "score_sequence engine starts at 256 blocks");
+			ScoreSequenceOptions sopts{};
+			sopts.score_start_pos = 4100u;
+			ScoreSequenceResult sres{};
+			CHECK(eng.score_sequence(prompt_4112, sopts, sres, &err) == 0, err.c_str());
+			CHECK(sres.target_ids.size() == 4111u - 4100u,
+			      "score_sequence beyond initial_blocks*16 scored tail positions");
+			const auto end_st = eng.kv_pool_stats();
+			CHECK(end_st.pool.grow_count >= 1u && end_st.pool.total_blocks >= 257u,
+			      "score_sequence beyond initial_blocks*16 grew KV pool dynamically");
+		}
 	}
 
 	std::printf("[PASS] test_batch_dynamic_kv_grow_and_nvme_swap (%s)\n",

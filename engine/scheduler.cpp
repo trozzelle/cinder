@@ -4270,12 +4270,34 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	 * leaves room for the prefill scratch allocated on first use. An external draft model only ever runs its dense head.
 	 */
 	if (!cfg_.is_encoder_only()) {
-		const uint64_t hs_reserve = estimate_scratch_vram_bytes(cfg_, opts_, /*experts_only=*/false,
-									/*has_head=*/true, opts_.context_len);
-		if (primary_)
-			primary_->prepare_head_screen(hs_reserve);
-		if (secondary_ && opts_.mode != ExecMode::Speculative)
-			secondary_->prepare_head_screen(hs_reserve);
+		const uint64_t base_hs_reserve = estimate_scratch_vram_bytes(
+			cfg_, opts_, /*experts_only=*/false, /*has_head=*/true, opts_.context_len);
+		const uint64_t kv_tok_bytes = kv_pool_token_bytes(cfg_, opts_);
+		auto deferred_kv_reserve = [&](ComputeBackend *be, uint32_t l0,
+		                               uint32_t l1) -> uint64_t {
+			if (!be || kv_tok_bytes == 0u)
+				return 0u;
+			const KvPoolStats st = be->kv_pool_stats();
+			if (st.total_blocks == 0u || st.max_blocks <= st.total_blocks)
+				return 0u;
+			const uint64_t growth_tokens =
+				static_cast<uint64_t>(st.max_blocks - st.total_blocks) *
+				kKvBlockSize;
+			return growth_tokens * count_paged_kv_layers(cfg_, l0, l1) * kv_tok_bytes;
+		};
+		const uint32_t pri_l1 = (opts_.mode == ExecMode::LayerSplit) ? resolved_split_layer_
+		                                                             : cfg_.n_layers;
+		const uint32_t sec_l0 =
+			(opts_.mode == ExecMode::LayerSplit) ? resolved_split_layer_ : 0u;
+		if (primary_) {
+			primary_->prepare_head_screen(
+				base_hs_reserve + deferred_kv_reserve(primary_.get(), 0u, pri_l1));
+		}
+		if (secondary_ && opts_.mode != ExecMode::Speculative) {
+			secondary_->prepare_head_screen(
+				base_hs_reserve +
+				deferred_kv_reserve(secondary_.get(), sec_l0, cfg_.n_layers));
+		}
 	}
 
 	if (opts_.mode == ExecMode::Speculative && opts_.spec_calibrate_hold_costs && primary_ &&
