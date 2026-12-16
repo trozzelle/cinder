@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cinder {
@@ -185,6 +186,33 @@ private:
 	int run_global_gc_locked(const std::string &protected_path,
 				 std::vector<std::string> *out_evicted_local);
 };
+
+/* Validate strict safe basename for /slots save/restore filenames:
+ * 1..128 chars matching ^[A-Za-z0-9][A-Za-z0-9._-]*$ with no ".." substring. */
+bool is_valid_slot_filename(std::string_view name);
+
+/* Write `tokens` + `primary` + `secondary` snapshots atomically (0600 temp file + rename, O_NOFOLLOW,
+ * rejecting symlink targets) into `full_path` with `namespace_hash` and CRC32C checksums.
+ * Returns 0 on success or negated errno. */
+int write_cpx_file(const std::string &full_path,
+		   const Digest16 &namespace_hash,
+		   bool portable_pure_kv,
+		   const std::vector<int32_t> &tokens,
+		   const StateSnapshot &primary,
+		   const StateSnapshot &secondary,
+		   uint64_t *out_bytes_written = nullptr,
+		   std::string *err = nullptr);
+
+/* Read and verify a .cpx v1/v2 file (`O_NOFOLLOW`), checking `expected_namespace_hash`, key_hash,
+ * and header/body CRC32C. Populates `out_tokens`, `out_primary`, `out_secondary`.
+ * Returns 0, -ENOENT (missing), -EINVAL (namespace/format mismatch), -ELOOP (symlink), or -EIO (CRC/truncation). */
+int read_cpx_file(const std::string &full_path,
+		  const Digest16 &expected_namespace_hash,
+		  std::vector<int32_t> &out_tokens,
+		  StateSnapshot &out_primary,
+		  StateSnapshot &out_secondary,
+		  uint64_t *out_bytes_read = nullptr,
+		  std::string *err = nullptr);
 
 } /* namespace cinder */
 
