@@ -16,10 +16,13 @@
 namespace cinder {
 
 enum class VisionArch : uint32_t {
-	None    = 0u,
+	None = 0u,
 	Qwen3Vl = 1u, /* Qwen3-VL / Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4 ViT */
 	Pixtral = 2u, /* Mistral / Ministral Pixtral ViT */
-	SigLip  = 3u, /* Gemma 3/4 / LLaVA-SigLIP ViT */
+	SigLip = 3u,  /* Gemma 3 / LLaVA-SigLIP ViT */
+	Gemma4 = 4u, /* Google Gemma 4 ViT (axial 2D NeoX RoPE, 4-norm, QK/V-norm, pool+std+proj) */
+	Llama4 =
+		5u, /* Meta Llama 4 ViT (multi-tile + global tile, CLS, 2D complex RoPE, PixelShuffle) */
 };
 
 enum class VisionNormKind : uint8_t {
@@ -28,22 +31,28 @@ enum class VisionNormKind : uint8_t {
 };
 
 enum class VisionActKind : uint8_t {
-	GeluTanh  = 0u, /* gelu_pytorch_tanh */
-	GeluExact = 1u, /* erf GELU */
-	SiluGated = 2u, /* SwiGLU (gate + up -> silu(gate) * up) */
+	GeluTanh = 0u,      /* gelu_pytorch_tanh */
+	GeluExact = 1u,     /* erf GELU */
+	SiluGated = 2u,     /* SwiGLU (gate + up -> silu(gate) * up) */
+	GeluTanhGated = 3u, /* GeGLU tanh (gate + up -> gelu_tanh(gate) * up) */
 };
 
 enum class VisionPosEmbedKind : uint8_t {
-	None              = 0u, /* Pixtral: 2D RoPE only */
+	None = 0u,              /* Pixtral: 2D RoPE only */
 	Learned2DBilinear = 1u, /* Qwen3-VL: align_corners=true bilinear 2D pos_embed + 2D RoPE */
-	Learned2DBicubic  = 2u, /* SigLIP: fixed or bicubic-resized 2D pos_embed */
+	Learned2DBicubic = 2u,  /* SigLIP: fixed or bicubic-resized 2D pos_embed */
+	Learned2DAxialSum = 3u, /* Gemma 4: table[0][x] + table[1][y] learned 2D axial table */
+	LearnedFixed1D = 4u,    /* Llama 4: fixed [num_patches + 1, D] per tile (patches + CLS) */
 };
 
 enum class VisionProjectorKind : uint8_t {
 	QwenSpatialMerger = 0u, /* 2x2 concat -> LN -> FC1 -> exact GELU -> FC2 */
-	PixtralMergerMlp  = 1u, /* optional spatial patch merger + FC1 -> GELU -> FC2 */
-	SigLipAvgPoolRms  = 2u, /* 2D avg-pool -> Gemma (1+w) RMSNorm -> Linear */
-	Mlp2LayerGelu     = 3u, /* FC1 -> GELU -> FC2 (LLaVA-SigLIP / generic) */
+	PixtralMergerMlp = 1u,  /* optional spatial patch merger + FC1 -> GELU -> FC2 */
+	SigLipAvgPoolRms = 2u,  /* 2D avg-pool -> Gemma (1+w) RMSNorm -> Linear */
+	Mlp2LayerGelu = 3u,     /* FC1 -> GELU -> FC2 (LLaVA-SigLIP / generic) */
+	Gemma4PoolRmsProj =
+		4u, /* KxK avg-pool * sqrt(D) -> standardize -> weightless RMSNorm -> Linear */
+	Llama4PixelShuffleProj = 5u, /* PixelShuffle(0.5) -> FC1 -> GELU -> FC2 -> GELU -> Linear */
 };
 
 enum class VisionDetailLevel : uint8_t {
@@ -59,6 +68,10 @@ inline const char *vision_arch_name(VisionArch a)
 	case VisionArch::Qwen3Vl: return "qwen3_vl";
 	case VisionArch::Pixtral: return "pixtral";
 	case VisionArch::SigLip:  return "siglip";
+	case VisionArch::Gemma4:
+		return "gemma4";
+	case VisionArch::Llama4:
+		return "llama4";
 	}
 	return "unknown";
 }
@@ -83,8 +96,17 @@ struct VisionConfig {
 	bool has_spatial_patch_merger = false; /* Pixtral 3 / Ministral 3 spatial merger */
 	bool soft_emb_norm_offset_applied = false; /* GGUF Gemma3: mm.soft_emb_norm.weight already has +1 baked in */
 	bool vision_rope_interleaved      = false; /* GGUF Pixtral: Q/K stored as interleaved RoPE pairs */
-	bool patch_embed_channels_last    = false; /* MLX VLM: kernel stored [out,(kT,)kH,kW,in] */
-	bool use_bilinear_resize          = false; /* Gemma 3 / HF resample==2 */
+	bool patch_embed_channels_last =
+		false; /* MLX VLM / Gemma 4 HF: kernel stored [out,(kT,)kH,kW,in] */
+	bool use_bilinear_resize = false;   /* Gemma 3 / Llama 4 / HF resample==2 */
+	bool has_4_norms = false;           /* Gemma 4: post-attention & post-FFN RMSNorm */
+	bool has_qk_norm = false;           /* Gemma 4: per-head RMSNorm on Q and K */
+	bool has_v_norm_weightless = false; /* Gemma 4: weightless per-head RMSNorm on V */
+	bool use_clipped_linears = false;   /* Gemma 4 E2B/E4B: Gemma4ClippableLinear */
+	bool standardize = false;           /* Gemma 4: (h - std_bias) * std_scale after pool */
+	bool has_cls_token_end = false;     /* Llama 4: append 1 learnable CLS token per tile */
+	bool use_bidir_image_attn_swa =
+		false; /* Gemma 4: blockwise bidirectional SWA in text decoder */
 	int32_t vision_feature_layer      = -1;    /* HF hidden_states index; -1 = all blocks */
 
 	uint32_t depth                   = 0u;
@@ -104,9 +126,13 @@ struct VisionConfig {
 	uint64_t video_min_pixels = 0u; /* Qwen3Vl video_processor shortest_edge (default 4096) */
 	uint64_t video_max_pixels =
 		0u; /* Qwen3Vl video_processor longest_edge (default 25165824) */
+	uint32_t pooling_kernel_size = 1u;   /* Gemma 4: KxK spatial avg-pool kernel (default 3) */
+	uint32_t default_output_length = 0u; /* Gemma 4: default soft-token budget (default 280) */
+	uint32_t max_tiles = 16u;            /* Llama 4: max_patches tile budget (default 16) */
 
 	float rope_theta = 10000.0f;
-	float norm_eps   = 1e-6f;
+	float norm_eps = 1e-6f;
+	float attn_scale_override = 0.0f; /* 0 = default 1/sqrt(head_dim); 1.0 for Gemma 4 */
 
 	float image_mean[3] = {0.5f, 0.5f, 0.5f};
 	float image_std[3]  = {0.5f, 0.5f, 0.5f};
@@ -121,6 +147,9 @@ struct VisionConfig {
 	int32_t vision_end_token_id   = -1;
 	int32_t image_break_token_id  = -1;
 	int32_t image_end_token_id    = -1;
+	int32_t patch_token_id = -1;      /* Llama 4: <|patch|> */
+	int32_t tile_x_sep_token_id = -1; /* Llama 4: <|tile_x_separator|> */
+	int32_t tile_y_sep_token_id = -1; /* Llama 4: <|tile_y_separator|> */
 
 	uint32_t head_dim() const
 	{

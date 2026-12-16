@@ -443,6 +443,18 @@ bool hf_map_whisper_tensor_name(const std::string &raw, std::string &out_canon)
 	return false;
 }
 
+bool hf_map_parakeet_tensor_name(const std::string &raw, std::string &out_canon)
+{
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s.erase(0u, std::strlen("model."));
+	if (starts_with(s, "encoder.") || starts_with(s, "decoder.") || starts_with(s, "joint.")) {
+		out_canon = std::move(s);
+		return true;
+	}
+	return false;
+}
+
 bool hf_map_qwen3_tts_tensor_name(const std::string &raw, std::string &out_canon)
 {
 	std::string s = raw;
@@ -457,8 +469,8 @@ bool hf_map_qwen3_tts_tensor_name(const std::string &raw, std::string &out_canon
 
 uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelConfig &cfg)
 {
-	if (starts_with(canon, "vision."))
-		return 0u; /* ViT widths are unrelated to the text decoder's d_model */
+	if (cfg.arch == ArchKind::Parakeet || starts_with(canon, "vision."))
+		return 0u; /* Parakeet & ViT widths are validated by their own loaders */
 	if (starts_with(canon, "audio_vlm."))
 		return 0u; /* Audio-in-VLM encoder widths are unrelated to LLM d_model */
 	if (starts_with(canon, "speaker_encoder."))
@@ -1717,6 +1729,202 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.head_dim = t.head_dim;
 		out_cfg.d_ff = t.intermediate_size;
 		out_cfg.max_seq_len = t.max_position_embeddings;
+		out_cfg.tied_embeddings = false;
+		return 0;
+	}
+
+	bool is_parakeet_arch = (mtype == "parakeet");
+	if (!is_parakeet_arch) {
+		const JsonValue *tgt = rt->find("target");
+		if (!tgt || !tgt->is_string())
+			tgt = rt->find("_target_");
+		if (tgt && tgt->is_string()) {
+			const std::string &ts = tgt->as_string();
+			if (ts == "nemo.collections.asr.models.rnnt_bpe_models."
+			          "EncDecRNNTBPEModel" ||
+			    ends_with(ts, ".EncDecRNNTBPEModel")) {
+				is_parakeet_arch = true;
+			}
+		}
+	}
+	if (is_parakeet_arch) {
+		out_cfg.arch = ArchKind::Parakeet;
+		out_cfg.arch_name = "parakeet";
+		out_cfg.encoder.task = ModelTask::SpeechToText;
+		ParakeetConfig &p = out_cfg.parakeet;
+		p = ParakeetConfig{};
+
+		get_u32_any(rt, rt, "sample_rate", p.mel.sample_rate);
+		if (const JsonValue *pp = rt->find("preprocessor"); pp && pp->is_object()) {
+			get_u32_any(pp, pp, "sample_rate", p.mel.sample_rate);
+			get_u32_any(pp, pp, "features", p.mel.features);
+			get_u32_any(pp, pp, "n_fft", p.mel.n_fft);
+			get_f32_any(pp, pp, "window_size", p.mel.window_size_sec);
+			get_f32_any(pp, pp, "window_stride", p.mel.window_stride_sec);
+			if (const JsonValue *pe = pp->find("preemph"); pe && pe->is_null())
+				p.mel.preemph = 0.0f;
+			else
+				get_f32_any(pp, pp, "preemph", p.mel.preemph);
+			get_bool_any(pp, pp, "periodic_window", p.mel.periodic_window);
+			get_f32_any(pp, pp, "log_zero_guard_value", p.mel.log_zero_guard_value);
+			get_bool_any(pp, pp, "log", p.mel.log);
+			if (const JsonValue *norm = pp->find("normalize");
+			    norm && norm->is_null()) {
+				p.mel.normalize_per_feature = false;
+			} else if (norm && norm->is_string()) {
+				const std::string &ns = norm->as_string();
+				if (ns == "per_feature") {
+					p.mel.normalize_per_feature = true;
+				} else if (ns == "none" || ns == "NA" || ns.empty()) {
+					p.mel.normalize_per_feature = false;
+				} else {
+					set_err(err,
+					        "unsupported Parakeet preprocessor.normalize: '" +
+					                ns + "'");
+					return -ENOTSUP;
+				}
+			} else if (norm) {
+				set_err(err, "invalid Parakeet preprocessor.normalize type");
+				return -EINVAL;
+			}
+			if (const JsonValue *win = pp->find("window"); win && win->is_string()) {
+				if (win->as_string() != "hann") {
+					set_err(err, "unsupported Parakeet preprocessor.window: '" +
+					                     win->as_string() + "'");
+					return -ENOTSUP;
+				}
+			}
+		}
+		p.feat_in = p.mel.features;
+
+		if (const JsonValue *enc = rt->find("encoder"); enc && enc->is_object()) {
+			get_u32_any(enc, enc, "feat_in", p.feat_in);
+			get_u32_any(enc, enc, "n_layers", p.n_layers);
+			get_u32_any(enc, enc, "d_model", p.d_model);
+			get_u32_any(enc, enc, "n_heads", p.n_heads);
+			get_u32_any(enc, enc, "ff_expansion_factor", p.ff_expansion_factor);
+			get_u32_any(enc, enc, "subsampling_factor", p.subsampling_factor);
+			get_u32_any(enc, enc, "subsampling_conv_channels",
+			            p.subsampling_conv_channels);
+			get_u32_any(enc, enc, "conv_kernel_size", p.conv_kernel_size);
+			get_u32_any(enc, enc, "pos_emb_max_len", p.pos_emb_max_len);
+			get_bool_any(enc, enc, "use_bias", p.use_bias);
+			get_bool_any(enc, enc, "xscaling", p.xscaling);
+			if (const JsonValue *sub = enc->find("subsampling");
+			    sub && sub->is_string() && sub->as_string() != "dw_striding") {
+				set_err(err, "unsupported Parakeet encoder.subsampling: '" +
+				                     sub->as_string() + "'");
+				return -ENOTSUP;
+			}
+			if (const JsonValue *cn = enc->find("conv_norm_type");
+			    cn && cn->is_string() && cn->as_string() != "batch_norm") {
+				set_err(err, "unsupported Parakeet encoder.conv_norm_type: '" +
+				                     cn->as_string() + "'");
+				return -ENOTSUP;
+			}
+			if (const JsonValue *sa = enc->find("self_attention_model");
+			    sa && sa->is_string() && sa->as_string() != "rel_pos") {
+				set_err(err,
+				        "unsupported Parakeet encoder.self_attention_model: '" +
+				                sa->as_string() + "'");
+				return -ENOTSUP;
+			}
+		}
+
+		if (const JsonValue *dec = rt->find("decoder"); dec && dec->is_object()) {
+			get_u32_any(dec, dec, "vocab_size", p.vocab_size);
+			get_bool_any(dec, dec, "blank_as_pad", p.blank_as_pad);
+			if (const JsonValue *pn = dec->find("prednet"); pn && pn->is_object()) {
+				get_u32_any(pn, pn, "pred_hidden", p.pred_hidden);
+				get_u32_any(pn, pn, "pred_rnn_layers", p.pred_rnn_layers);
+			}
+		}
+
+		p.joint_encoder_hidden = p.d_model;
+		p.joint_pred_hidden = p.pred_hidden;
+		if (const JsonValue *jnt = rt->find("joint"); jnt && jnt->is_object()) {
+			get_u32_any(jnt, jnt, "num_classes", p.num_classes);
+			get_u32_any(jnt, jnt, "num_extra_outputs", p.num_extra_outputs);
+			if (const JsonValue *jn = jnt->find("jointnet"); jn && jn->is_object()) {
+				get_u32_any(jn, jn, "joint_hidden", p.joint_hidden);
+				get_u32_any(jn, jn, "encoder_hidden", p.joint_encoder_hidden);
+				get_u32_any(jn, jn, "pred_hidden", p.joint_pred_hidden);
+				if (const JsonValue *act = jn->find("activation");
+				    act && act->is_string() && act->as_string() != "relu") {
+					set_err(err, "unsupported Parakeet jointnet.activation: '" +
+					                     act->as_string() + "'");
+					return -ENOTSUP;
+				}
+			}
+			const JsonValue *voc = jnt->find("vocabulary");
+			if (!voc) {
+				if (const JsonValue *dec2 = rt->find("decoder");
+				    dec2 && dec2->is_object())
+					voc = dec2->find("vocabulary");
+			}
+			if (!voc || !voc->is_array() || voc->as_array().empty()) {
+				set_err(err, "missing or invalid Parakeet vocabulary array");
+				return -EINVAL;
+			}
+			{
+				p.vocabulary.clear();
+				p.vocabulary.reserve(voc->as_array().size());
+				for (const JsonValue &item : voc->as_array()) {
+					if (!item.is_string()) {
+						set_err(err, "non-string entry in Parakeet "
+						             "joint.vocabulary");
+						return -EINVAL;
+					}
+					p.vocabulary.push_back(item.as_string());
+				}
+			}
+		}
+
+		if (p.vocab_size == 0u && p.num_classes > 0u)
+			p.vocab_size = p.num_classes;
+		if (p.num_classes == 0u && p.vocab_size > 0u)
+			p.num_classes = p.vocab_size;
+		p.blank_id = static_cast<int32_t>(p.vocab_size);
+
+		const JsonValue *dur_arr = nullptr;
+		if (const JsonValue *dk = rt->find("decoding"); dk && dk->is_object())
+			dur_arr = dk->find("durations");
+		if (!dur_arr) {
+			if (const JsonValue *md = rt->find("model_defaults"); md && md->is_object())
+				dur_arr = md->find("tdt_durations");
+		}
+		if (dur_arr) {
+			if (!dur_arr->is_array() || dur_arr->as_array().empty()) {
+				set_err(err, "invalid Parakeet TDT durations array");
+				return -EINVAL;
+			}
+			p.durations.clear();
+			for (const JsonValue &dv : dur_arr->as_array()) {
+				if (!dv.is_int() || dv.as_int(-1) < 0 || dv.as_int(-1) > 1000) {
+					set_err(err, "invalid duration entry in Parakeet config");
+					return -EINVAL;
+				}
+				p.durations.push_back(static_cast<uint32_t>(dv.as_int(0)));
+			}
+			p.num_extra_outputs = static_cast<uint32_t>(p.durations.size());
+		}
+
+		if (p.vocabulary.empty() || p.vocabulary.size() != p.vocab_size) {
+			set_err(err, "Parakeet vocabulary missing or length != vocab_size");
+			return -EINVAL;
+		}
+		if (!p.valid()) {
+			set_err(err, "incomplete or invalid Parakeet config.json");
+			return -EINVAL;
+		}
+		out_cfg.vocab_size = p.vocab_size;
+		out_cfg.d_model = p.d_model;
+		out_cfg.n_layers = p.n_layers;
+		out_cfg.n_heads = p.n_heads;
+		out_cfg.n_kv_heads = p.n_heads;
+		out_cfg.head_dim = p.head_dim();
+		out_cfg.d_ff = p.d_ff();
+		out_cfg.max_seq_len = p.pos_emb_max_len;
 		out_cfg.tied_embeddings = false;
 		return 0;
 	}
@@ -3080,6 +3288,31 @@ const VisionNameEntry kProjTop[] = {
 	{"0",                           "vision.merger.fc1"},
 	{"2",                           "vision.merger.fc2"},
 };
+const VisionNameEntry kGemma4Top[] = {
+	{"patch_embedder.input_proj", "vision.patch_embed"},
+};
+const VisionNameEntry kGemma4Blk[] = {
+	{"input_layernorm", "ln1"},           {"post_attention_layernorm", "post_attn_ln"},
+	{"pre_feedforward_layernorm", "ln2"}, {"post_feedforward_layernorm", "post_ffn_ln"},
+	{"self_attn.q_proj", "attn_q"},       {"self_attn.k_proj", "attn_k"},
+	{"self_attn.v_proj", "attn_v"},       {"self_attn.o_proj", "attn_out"},
+	{"self_attn.q_norm", "attn_q_norm"},  {"self_attn.k_norm", "attn_k_norm"},
+	{"mlp.gate_proj", "mlp_gate"},        {"mlp.up_proj", "mlp_up"},
+	{"mlp.down_proj", "mlp_fc2"},
+};
+const VisionNameEntry kLlama4Top[] = {
+	{"patch_embedding.linear", "vision.patch_embed"},
+	{"layernorm_pre", "vision.pre_ln"},
+	{"layernorm_post", "vision.post_ln"},
+	{"vision_adapter.mlp.fc1", "vision.adapter.fc1"},
+	{"vision_adapter.mlp.fc2", "vision.adapter.fc2"},
+};
+const VisionNameEntry kLlama4Blk[] = {
+	{"input_layernorm", "ln1"},     {"post_attention_layernorm", "ln2"},
+	{"self_attn.q_proj", "attn_q"}, {"self_attn.k_proj", "attn_k"},
+	{"self_attn.v_proj", "attn_v"}, {"self_attn.o_proj", "attn_out"},
+	{"mlp.fc1", "mlp_fc1"},         {"mlp.fc2", "mlp_fc2"},
+};
 
 std::string ascii_lower(std::string s)
 {
@@ -3140,23 +3373,41 @@ bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
 	if (starts_with(s, "model."))
 		s.erase(0u, std::strlen("model."));
 
-	enum class Fam { Qwen, Pixtral, Siglip, Proj };
+	enum class Fam { Qwen, Pixtral, Siglip, Gemma4, Llama4, Proj };
 	Fam         fam = Fam::Qwen;
 	std::string rest;
 	if (starts_with(s, "visual.")) {
 		rest = s.substr(std::strlen("visual."));
+	} else if (starts_with(s, "embed_vision.")) {
+		rest = s.substr(std::strlen("embed_vision."));
+		if (rest == "embedding_projection.weight") {
+			out_canon = "vision.merger.input_proj.weight";
+			return true;
+		}
+		return false;
 	} else if (starts_with(s, "vision_tower.")) {
 		rest = s.substr(std::strlen("vision_tower."));
 		if (starts_with(rest, "vision_model.")) {
 			fam = Fam::Siglip;
 			rest.erase(0u, std::strlen("vision_model."));
+		} else if (starts_with(rest, "patch_embedder.") ||
+		           starts_with(rest, "encoder.layers.") || rest == "std_bias" ||
+		           rest == "std_scale") {
+			fam = Fam::Gemma4;
 		} else if (starts_with(rest, "transformer.") || starts_with(rest, "patch_conv.") ||
-			   starts_with(rest, "ln_pre.")) {
+		           starts_with(rest, "ln_pre.")) {
 			fam = Fam::Pixtral;
 		}
 	} else if (starts_with(s, "vision_model.")) {
-		fam  = Fam::Siglip;
 		rest = s.substr(std::strlen("vision_model."));
+		if (starts_with(rest, "patch_embedding.") || rest == "class_embedding" ||
+		    rest == "positional_embedding_vlm" || starts_with(rest, "layernorm_pre.") ||
+		    starts_with(rest, "layernorm_post.") || starts_with(rest, "model.layers.") ||
+		    starts_with(rest, "vision_adapter.")) {
+			fam = Fam::Llama4;
+		} else {
+			fam = Fam::Siglip;
+		}
 	} else if (starts_with(s, "multi_modal_projector.")) {
 		fam  = Fam::Proj;
 		rest = s.substr(std::strlen("multi_modal_projector."));
@@ -3171,6 +3422,30 @@ bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
 		out_canon = "vision.merger.input_proj.weight";
 		return true;
 	}
+	if (fam == Fam::Gemma4) {
+		if (rest == "patch_embedder.position_embedding_table") {
+			out_canon = "vision.pos_embed.weight";
+			return true;
+		}
+		if (rest == "std_bias") {
+			out_canon = "vision.std_bias";
+			return true;
+		}
+		if (rest == "std_scale") {
+			out_canon = "vision.std_scale";
+			return true;
+		}
+	}
+	if (fam == Fam::Llama4) {
+		if (rest == "class_embedding") {
+			out_canon = "vision.class_embed.weight";
+			return true;
+		}
+		if (rest == "positional_embedding_vlm") {
+			out_canon = "vision.pos_embed.weight";
+			return true;
+		}
+	}
 
 	std::string stem, suf;
 	if (ends_with(rest, ".weight")) {
@@ -3179,6 +3454,18 @@ bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
 	} else if (ends_with(rest, ".bias")) {
 		stem = rest.substr(0u, rest.size() - 5u);
 		suf  = "bias";
+	} else if (fam == Fam::Gemma4) {
+		for (const char *clip_suf :
+		     {"input_min", "input_max", "output_min", "output_max"}) {
+			const std::string dot_suf = std::string(".") + clip_suf;
+			if (ends_with(rest, dot_suf)) {
+				stem = rest.substr(0u, rest.size() - dot_suf.size());
+				suf = clip_suf;
+				break;
+			}
+		}
+		if (suf.empty())
+			return false;
 	} else {
 		return false;
 	}
@@ -3219,6 +3506,26 @@ bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
 			ok = vision_lookup(CINDER_VNE(kSiglipTop), stem, canon);
 		}
 		break;
+	case Fam::Gemma4:
+		if (vision_split_indexed(stem, "encoder.layers.", idx, tail)) {
+			if (ends_with(tail, ".linear"))
+				tail.erase(tail.size() - 7u);
+			ok = vision_lookup(CINDER_VNE(kGemma4Blk), tail, leaf);
+			if (ok)
+				canon = "vision.blk." + idx + "." + leaf;
+		} else {
+			ok = vision_lookup(CINDER_VNE(kGemma4Top), stem, canon);
+		}
+		break;
+	case Fam::Llama4:
+		if (vision_split_indexed(stem, "model.layers.", idx, tail)) {
+			ok = vision_lookup(CINDER_VNE(kLlama4Blk), tail, leaf);
+			if (ok)
+				canon = "vision.blk." + idx + "." + leaf;
+		} else {
+			ok = vision_lookup(CINDER_VNE(kLlama4Top), stem, canon);
+		}
+		break;
 	case Fam::Proj:
 		ok = vision_lookup(CINDER_VNE(kProjTop), stem, canon);
 		break;
@@ -3257,12 +3564,20 @@ int hf_parse_vision_config(const std::string &dir_path,
 	const std::string rctx = rtype + " " + archs;
 	auto has = [](const std::string &s, const char *n) { return s.find(n) != std::string::npos; };
 
-	if (has(vtype, "pixtral"))
+	if (has(vtype, "gemma4"))
+		out_cfg.arch = VisionArch::Gemma4;
+	else if (has(vtype, "llama4"))
+		out_cfg.arch = VisionArch::Llama4;
+	else if (has(vtype, "pixtral"))
 		out_cfg.arch = VisionArch::Pixtral;
 	else if (has(vtype, "siglip"))
 		out_cfg.arch = VisionArch::SigLip;
 	else if (has(vtype, "qwen"))
 		out_cfg.arch = VisionArch::Qwen3Vl;
+	else if (has(rctx, "gemma4"))
+		out_cfg.arch = VisionArch::Gemma4;
+	else if (has(rctx, "llama4"))
+		out_cfg.arch = VisionArch::Llama4;
 	else if (has(rctx, "qwen"))
 		out_cfg.arch = VisionArch::Qwen3Vl;
 	else if (has(rctx, "pixtral") || has(rctx, "mistral3") || has(rctx, "ministral"))
@@ -3316,6 +3631,49 @@ int hf_parse_vision_config(const std::string &dir_path,
 		out_cfg.patch_size     = 14u;
 		out_cfg.image_size     = 224u;
 		out_cfg.norm_eps       = 1e-6f;
+		break;
+	case VisionArch::Gemma4:
+		out_cfg.norm_kind = VisionNormKind::RmsNorm;
+		out_cfg.act_kind = VisionActKind::GeluTanhGated;
+		out_cfg.pos_embed_kind = VisionPosEmbedKind::Learned2DAxialSum;
+		out_cfg.projector_kind = VisionProjectorKind::Gemma4PoolRmsProj;
+		out_cfg.has_4_norms = true;
+		out_cfg.has_qk_norm = true;
+		out_cfg.has_v_norm_weightless = true;
+		out_cfg.has_qkv_bias = false;
+		out_cfg.has_mlp_bias = false;
+		out_cfg.has_patch_bias = false;
+		out_cfg.patch_embed_channels_last = true; /* HF input_proj takes HWC patches */
+		out_cfg.use_bidir_image_attn_swa = true;
+		out_cfg.patch_size = 16u;
+		out_cfg.pooling_kernel_size = 3u;
+		out_cfg.spatial_merge_size = 3u;
+		out_cfg.default_output_length = 280u;
+		out_cfg.num_position_embeddings = 10240u;
+		out_cfg.rope_theta = 100.0f;
+		out_cfg.norm_eps = 1e-6f;
+		out_cfg.attn_scale_override = 1.0f;
+		out_cfg.image_mean[0] = out_cfg.image_mean[1] = out_cfg.image_mean[2] = 0.0f;
+		out_cfg.image_std[0] = out_cfg.image_std[1] = out_cfg.image_std[2] = 1.0f;
+		break;
+	case VisionArch::Llama4:
+		out_cfg.norm_kind = VisionNormKind::LayerNorm;
+		out_cfg.act_kind = VisionActKind::GeluExact;
+		out_cfg.pos_embed_kind = VisionPosEmbedKind::LearnedFixed1D;
+		out_cfg.projector_kind = VisionProjectorKind::Llama4PixelShuffleProj;
+		out_cfg.has_pre_norm = true;
+		out_cfg.has_post_norm = true;
+		out_cfg.has_qkv_bias = true;
+		out_cfg.has_mlp_bias = true;
+		out_cfg.has_patch_bias = false;
+		out_cfg.has_cls_token_end = true;
+		out_cfg.use_bilinear_resize = true;
+		out_cfg.patch_size = 14u;
+		out_cfg.image_size = 336u;
+		out_cfg.spatial_merge_size = 2u;
+		out_cfg.max_tiles = 16u;
+		out_cfg.rope_theta = 10000.0f;
+		out_cfg.norm_eps = 1e-5f;
 		break;
 	case VisionArch::None:
 		break;
@@ -3391,6 +3749,16 @@ int hf_parse_vision_config(const std::string &dir_path,
 			if (out_cfg.arch == VisionArch::Qwen3Vl) {
 				if (get_u32_any(pp, nullptr, "merge_size", u) && u > 0u)
 					out_cfg.spatial_merge_size = u;
+			} else if (out_cfg.arch == VisionArch::Gemma4) {
+				if (get_u32_any(pp, nullptr, "pooling_kernel_size", u) && u > 0u) {
+					out_cfg.pooling_kernel_size = u;
+					out_cfg.spatial_merge_size = u;
+				}
+				if (get_u32_any(pp, nullptr, "max_soft_tokens", u) && u > 0u)
+					out_cfg.default_output_length = u;
+			} else if (out_cfg.arch == VisionArch::Llama4) {
+				if (get_u32_any(pp, nullptr, "max_patches", u) && u > 0u)
+					out_cfg.max_tiles = u;
 			}
 			const JsonValue *sz = pp->find("size");
 			if (sz && sz->is_object()) {
@@ -3491,6 +3859,42 @@ int hf_parse_vision_config(const std::string &dir_path,
 			out_cfg.has_post_norm = false;
 		break;
 	}
+	case VisionArch::Gemma4: {
+		uint32_t u = 0u;
+		if (get_u32_any(vc, nullptr, "pooling_kernel_size", u) && u > 0u) {
+			out_cfg.pooling_kernel_size = u;
+			out_cfg.spatial_merge_size = u;
+		}
+		if (get_u32_any(vc, nullptr, "default_output_length", u) && u > 0u)
+			out_cfg.default_output_length = u;
+		else if (get_u32_any(rt, nullptr, "vision_soft_tokens_per_image", u) && u > 0u)
+			out_cfg.default_output_length = u;
+		if (get_u32_any(vc, nullptr, "position_embedding_size", u) && u > 0u)
+			out_cfg.num_position_embeddings = u;
+		if (const JsonValue *v = vc->find("standardize"); v && v->is_bool())
+			out_cfg.standardize = v->as_bool();
+		if (const JsonValue *v = vc->find("use_clipped_linears"); v && v->is_bool())
+			out_cfg.use_clipped_linears = v->as_bool();
+		/* Gemma 4 HF vision encoder never uses external mean/std (scales 2*(x-0.5) internally). */
+		out_cfg.image_mean[0] = out_cfg.image_mean[1] = out_cfg.image_mean[2] = 0.0f;
+		out_cfg.image_std[0] = out_cfg.image_std[1] = out_cfg.image_std[2] = 1.0f;
+		break;
+	}
+	case VisionArch::Llama4: {
+		float psr = 0.5f;
+		if (get_f32_any(vc, nullptr, "pixel_shuffle_ratio", psr) && psr > 0.0f &&
+		    psr <= 1.0f) {
+			const uint32_t inv =
+				static_cast<uint32_t>(std::lround(1.0 / static_cast<double>(psr)));
+			if (inv > 0u)
+				out_cfg.spatial_merge_size = inv;
+		}
+		if (out_cfg.patch_size > 0u && out_cfg.image_size > 0u) {
+			const uint32_t side = out_cfg.image_size / out_cfg.patch_size;
+			out_cfg.num_position_embeddings = side * side + 1u;
+		}
+		break;
+	}
 	case VisionArch::None:
 		break;
 	}
@@ -3499,7 +3903,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 	    out_cfg.pos_embed_kind != VisionPosEmbedKind::None && out_cfg.patch_size > 0u &&
 	    out_cfg.image_size > 0u) {
 		const uint32_t side = out_cfg.image_size / out_cfg.patch_size;
-		out_cfg.num_position_embeddings = side * side;
+		out_cfg.num_position_embeddings =
+			side * side + (out_cfg.has_cls_token_end ? 1u : 0u);
 	}
 	if (out_cfg.out_hidden_size == 0u)
 		out_cfg.out_hidden_size = text_hidden;
@@ -3508,8 +3913,10 @@ int hf_parse_vision_config(const std::string &dir_path,
 		json_i32_any(rt, tc, "image_token_index", out_cfg.image_token_id);
 	if (!json_i32_any(rt, tc, "video_token_id", out_cfg.video_token_id))
 		json_i32_any(rt, tc, "video_token_index", out_cfg.video_token_id);
-	json_i32_any(rt, tc, "vision_start_token_id", out_cfg.vision_start_token_id);
-	json_i32_any(rt, tc, "vision_end_token_id", out_cfg.vision_end_token_id);
+	if (!json_i32_any(rt, tc, "vision_start_token_id", out_cfg.vision_start_token_id))
+		json_i32_any(rt, tc, "boi_token_id", out_cfg.vision_start_token_id);
+	if (!json_i32_any(rt, tc, "vision_end_token_id", out_cfg.vision_end_token_id))
+		json_i32_any(rt, tc, "eoi_token_id", out_cfg.vision_end_token_id);
 	json_i32_any(vc, rt, "image_break_token_id", out_cfg.image_break_token_id);
 	json_i32_any(vc, rt, "image_end_token_id", out_cfg.image_end_token_id);
 	for (const JsonValue *o : {vc, rt}) {
@@ -3779,6 +4186,8 @@ void hf_reconcile_model_config(
 		cfg.tied_embeddings = cfg.whisper.tied_embeddings;
 		return;
 	}
+	if (cfg.arch == ArchKind::Parakeet)
+		return;
 	if (cfg.arch == ArchKind::Qwen3Tts) {
 		const auto *proj_t =
 			find_tensor("talker.code_predictor.small_to_mtp_projection.weight");

@@ -110,7 +110,17 @@ public:
 	 * of the primary snapshot) the new snapshot lacks.
 	 */
 	bool insert(std::vector<int32_t> tokens, StateSnapshot primary_snap,
-	            StateSnapshot secondary_snap);
+	            StateSnapshot secondary_snap,
+	            std::shared_ptr<const PrefixCacheEntry> *out_entry = nullptr);
+
+	/*
+	 * Zero-copy overload taking a caller-owned entry. On success the cache
+	 * takes shared ownership (and sets *out_entry if non-null). On failure
+	 * (disabled or exceeds max_bytes), `entry` is left unmodified so the
+	 * caller can retain it directly without duplicating buffers.
+	 */
+	bool insert(std::shared_ptr<PrefixCacheEntry> entry,
+	            std::shared_ptr<const PrefixCacheEntry> *out_entry = nullptr);
 
 	/*
 	 * Persist dirty non-superseded RAM entries to SSD (most-recently-used /

@@ -10,11 +10,11 @@
 #define CINDER_ENGINE_WHISPER_MODEL_H
 
 #include "audio_config.h"
+#include "stt_engine.h"
 #include "tokenizer.h"
 #include "whisper_backend.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,40 +23,9 @@
 namespace cinder
 {
 
-struct WhisperRequest {
-	std::string language;     /* empty = auto-detect (multilingual) or "en" (.en model) */
-	std::string prompt;       /* optional initial text conditioning */
-	bool translate = false;   /* true for /v1/audio/translations */
-	float temperature = 0.0f; /* 0.0 = greedy (+ fallback if temperature_fallback) */
-	bool temperature_fallback = true;
-	bool timestamps = true; /* false forces <|notimestamps|> */
-	bool condition_on_previous_text = true;
-	uint64_t seed = 42ull;
-	/* Called incrementally as decoded text becomes available; return false to cancel. */
-	std::function<bool(std::string_view delta)> on_text_delta;
-};
-
-struct WhisperSegment {
-	uint32_t id = 0u;
-	uint32_t seek = 0u; /* frame offset (10 ms/frame) */
-	double start_sec = 0.0;
-	double end_sec = 0.0;
-	std::string text;
-	std::vector<int32_t> tokens;
-	float temperature = 0.0f;
-	float avg_logprob = 0.0f;
-	float compression_ratio = 1.0f;
-	float no_speech_prob = 0.0f;
-};
-
-struct WhisperResult {
-	std::string task;     /* "transcribe" | "translate" */
-	std::string language; /* detected or requested ISO-639-1 code */
-	double duration_sec = 0.0;
-	std::string text;
-	std::vector<WhisperSegment> segments;
-	uint64_t decode_tokens = 0u;
-};
+using WhisperRequest = SttRequest;
+using WhisperSegment = SttSegment;
+using WhisperResult = SttResult;
 
 /* Compute exact zlib compression ratio = raw_bytes / zlib_compressed_bytes (1.0f for empty). */
 float whisper_compression_ratio(std::string_view text);
@@ -67,7 +36,7 @@ void whisper_apply_logit_rules(const WhisperConfig &cfg,
                                bool timestamps_enabled, uint32_t max_initial_timestamp_idx,
                                std::vector<float> &logits);
 
-class WhisperEngine
+class WhisperEngine : public SttEngine
 {
 public:
 	WhisperEngine() = default;
@@ -87,9 +56,21 @@ public:
 	{
 		return tok_;
 	}
-	const char *backend_name() const
+	const char *arch_name() const override
+	{
+		return "whisper";
+	}
+	const char *backend_name() const override
 	{
 		return backend_ ? backend_->name() : "none";
+	}
+	uint32_t sample_rate() const override
+	{
+		return cfg_.sample_rate;
+	}
+	bool supports_translation() const override
+	{
+		return true;
 	}
 
 	/*
@@ -97,7 +78,7 @@ public:
 	 * Returns 0 on success, -ECANCELED if cancelled via on_text_delta, or negative errno.
 	 */
 	int transcribe(const float *pcm, size_t n_samples, const WhisperRequest &req,
-	               WhisperResult &out, std::string *err = nullptr);
+	               WhisperResult &out, std::string *err = nullptr) override;
 
 private:
 	std::unique_ptr<WhisperBackend> backend_;

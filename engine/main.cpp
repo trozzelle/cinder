@@ -212,7 +212,19 @@ void print_usage(const char *prog)
 		"  --cached-state-format <fmt> Cached snapshot recurrent state format: auto | fp32 "
 		"| bf16 | q8_0 (default: auto)\n"
 		"  --kv-pool-tokens <N>        Paged KV pool capacity per backend in tokens (0 = "
-		"auto)\n\n"
+		"auto)\n"
+		"  --kv-pool-grow              Enable dynamic layer-by-layer KV pool growth "
+		"(default)\n"
+		"  --no-kv-pool-grow           Disable dynamic KV pool growth (pre-allocate full "
+		"pool)\n"
+		"  --kv-swap-ram-mb <N>        Host-RAM cap in MiB for preempted slot snapshots "
+		"when disk swap is enabled (default: 2048)\n"
+		"  --kv-swap-disk-mb <N>       Ephemeral NVMe KV swap cap in MiB for preempted "
+		"slots (default: 0 = disabled)\n"
+		"  --kv-swap-dir <PATH>        Ephemeral NVMe KV swap directory (default: "
+		"$CINDER_KV_SWAP_DIR or ~/.cache/cinder/kv-swap)\n"
+		"  --kv-swap-disk-writes-gb <N> Rolling 24h SSD write-wear cap in GiB for KV swap "
+		"(default: 40, 0 = unlimited)\n\n"
 		"Fabric & Diagnostics:\n"
 		"  --wire-f32                  Transfer FP32 hidden states instead of FP16\n"
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
@@ -281,6 +293,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "minimax_m2";
 	case ArchKind::Cohere:
 		return "cohere";
+	case ArchKind::Parakeet:
+		return "parakeet";
 	}
 
 	return "unknown";
@@ -318,6 +332,20 @@ bool raw_image_marker(const Tokenizer &tok, const VisionConfig &vcfg, std::vecto
 		if (image_id < 0) image_id = first_special_id(tok, {"<image_soft_token>", "<start_of_image>"});
 		if (start_id < 0) start_id = first_special_id(tok, {"<start_of_image>"});
 		if (end_id < 0)   end_id   = first_special_id(tok, {"<end_of_image>"});
+		break;
+	case VisionArch::Gemma4:
+		if (image_id < 0)
+			image_id = first_special_id(
+				tok, {"<|image|>", "<image_soft_token>", "<start_of_image>"});
+		if (start_id < 0)
+			start_id = first_special_id(tok, {"<|image>", "<start_of_image>"});
+		if (end_id < 0)
+			end_id = first_special_id(tok, {"<image|>", "<end_of_image>"});
+		break;
+	case VisionArch::Llama4:
+		if (image_id < 0)
+			image_id = first_special_id(tok, {"<|image|>"});
+		start_id = end_id = -1;
 		break;
 	default:
 		break;

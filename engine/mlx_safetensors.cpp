@@ -1049,6 +1049,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.ndims   = 2u;
 			rec.view.dims[0] = in_flat;
 			rec.view.dims[1] = rt.shape[0];
+		} else if (canon == "vision.pos_embed.weight" && rt.shape.size() == 3u) {
+			/* Gemma 4 [2, pos_size, D] -> 2D [D, 2 * pos_size] (GGML [cols, rows]). */
+			rec.view.ndims = 2u;
+			rec.view.dims[0] = rt.shape[2];
+			rec.view.dims[1] = rt.shape[0] * rt.shape[1];
 		} else if (rt.shape.empty() && rt.nbytes > 0u) {
 			/* 0-D scalar tensor (e.g. layer_scalar): expose as 1-element 1-D tensor. */
 			rec.view.ndims = 1u;
@@ -1077,6 +1082,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		if (cfg.arch == ArchKind::Whisper) {
 			if (!hf_map_whisper_tensor_name(raw_name, canon))
 				continue;
+		} else if (cfg.arch == ArchKind::Parakeet) {
+			if (!hf_map_parakeet_tensor_name(raw_name, canon))
+				continue;
 		} else if (cfg.arch == ArchKind::Qwen3Tts) {
 			if (!hf_map_qwen3_tts_tensor_name(raw_name, canon))
 				continue;
@@ -1084,11 +1092,10 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			if (!cfg.has_audio_vlm() || !hf_map_audio_vlm_tensor_name(raw_name, canon))
 				continue;
 		} else if (hf_is_vision_key(raw_name)) {
-			/* Text-only loading for multimodal Llama 4 / Gemma 4 checkpoints. */
-			if (cfg.arch == ArchKind::Llama4 || cfg.arch == ArchKind::Gemma4 ||
-			    !hf_map_vision_tensor_name(raw_name, canon))
+			if (!hf_map_vision_tensor_name(raw_name, canon))
 				continue;
-			has_vision_ = true;
+			if (canon == "vision.patch_embed.weight")
+				has_vision_ = true;
 		} else if (!hf_map_to_canonical(stripped, cfg, canon, &exp_idx, &exp_kind,
 		                                &exp_layer)) {
 			continue;
@@ -1268,8 +1275,8 @@ int MlxSafetensorsStore::parse_vision_config(VisionConfig &out, std::string *err
 		return -ENOTSUP;
 	}
 	const int rc = hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
-	if (rc == 0)
-		out.patch_embed_channels_last = patch_embed_channels_last_;
+	if (rc == 0 && patch_embed_channels_last_)
+		out.patch_embed_channels_last = true;
 	return rc;
 }
 
