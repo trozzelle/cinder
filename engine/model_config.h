@@ -18,6 +18,7 @@
 #include "parakeet_config.h"
 #include "tts_config.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1185,6 +1186,67 @@ inline uint32_t swa_min_key_pos(uint32_t q_pos, uint32_t window, bool is_chunked
 	if (is_chunked)
 		return (q_pos / window) * window;
 	return (q_pos >= window) ? (q_pos + 1u - window) : 0u;
+}
+
+/*
+ * Apply --tts-arch override and populate Orpheus model_dir / snac_model_path metadata.
+ * Returns 0 on success or -EINVAL on incompatible override.
+ */
+inline int tts_apply_arch_override(TtsArchOverride ov, ModelConfig &cfg,
+                                   const std::string &model_path,
+                                   const std::string &snac_model_path, std::string *err)
+{
+	if (ov == TtsArchOverride::Qwen3 && cfg.arch != ArchKind::Qwen3Tts) {
+		if (err)
+			*err = "--tts-arch qwen3 does not match loaded model architecture '" +
+			       cfg.arch_name + "'";
+		return -EINVAL;
+	}
+	if (ov == TtsArchOverride::Kokoro && cfg.arch != ArchKind::Kokoro) {
+		if (err)
+			*err = "--tts-arch kokoro does not match loaded model architecture '" +
+			       cfg.arch_name + "'";
+		return -EINVAL;
+	}
+	if (ov == TtsArchOverride::Orpheus) {
+		if (cfg.arch == ArchKind::Llama) {
+			if (cfg.vocab_size <= static_cast<uint32_t>(kOrpheusFirstAudioMarkerId)) {
+				if (err)
+					*err = "--tts-arch orpheus requires Orpheus audio token "
+					       "vocabulary (> " +
+					       std::to_string(kOrpheusFirstAudioMarkerId) +
+					       ", got " + std::to_string(cfg.vocab_size) + ")";
+				return -EINVAL;
+			}
+			cfg.arch = ArchKind::OrpheusTts;
+			cfg.arch_name = "orpheus_tts";
+			cfg.encoder.task = ModelTask::TextToSpeech;
+			cfg.orpheus = OrpheusTtsConfig{};
+		} else if (cfg.arch != ArchKind::OrpheusTts) {
+			if (err)
+				*err = "--tts-arch orpheus does not match loaded model "
+				       "architecture '" +
+				       cfg.arch_name + "'";
+			return -EINVAL;
+		}
+	}
+	if (cfg.arch == ArchKind::OrpheusTts) {
+		if (!snac_model_path.empty())
+			cfg.orpheus.snac_model_path = snac_model_path;
+		if (cfg.orpheus.model_dir.empty() && !model_path.empty()) {
+			const size_t slash = model_path.find_last_of('/');
+			const bool looks_like_gguf =
+				model_path.size() >= 5u &&
+				model_path.compare(model_path.size() - 5u, 5u, ".gguf") == 0;
+			if (looks_like_gguf)
+				cfg.orpheus.model_dir = (slash != std::string::npos)
+				                                ? model_path.substr(0u, slash)
+				                                : std::string(".");
+			else
+				cfg.orpheus.model_dir = model_path;
+		}
+	}
+	return 0;
 }
 
 } /* namespace cinder */

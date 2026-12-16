@@ -2,8 +2,8 @@
  * Cinder CLI: src/cli/cinder_speak.cpp
  *
  * Implements `cinder speak` for both remote OpenAI-compatible HTTP servers
- * (`--server`) and local Qwen3-TTS checkpoints (`--model`, delegating to
- * `cinder-infer --tts`).
+ * (`--server`) and local TTS checkpoints (Qwen3-TTS, Orpheus-3B, Kokoro-82M via
+ * `--model`, delegating to `cinder-infer --tts`).
  */
 #include "cli/cinder_speak.h"
 
@@ -44,15 +44,17 @@ void print_speak_usage()
 	std::printf(
 		"Usage: cinder speak [TEXT | --input-file PATH|-] [options]\n"
 		"\n"
-		"Synthesize speech via Qwen3-TTS (local checkpoint or remote server).\n"
+		"Synthesize speech via Qwen3-TTS, Orpheus-3B, or Kokoro-82M (local or remote).\n"
 		"\n"
 		"Input (choose one):\n"
 		"  <text>                    Text to synthesize\n"
 		"  --input-file <path|->     Read input text from a file or stdin ('-')\n"
 		"\n"
 		"Target (choose one):\n"
-		"  --model <path|ref>        Local Qwen3-TTS checkpoint path or HF/cache model "
-		"ref\n"
+		"  --model <path|ref>        Local TTS checkpoint path or HF/cache model ref\n"
+		"  --snac-model <path|ref>   SNAC 24 kHz vocoder path for local Orpheus-3B\n"
+		"  --tts-arch <arch>         TTS architecture override: auto | qwen3 | orpheus | "
+		"kokoro\n"
 		"  --server <url>            Remote Cinder / OpenAI server URL (e.g. "
 		"http://127.0.0.1:18080)\n"
 		"  --api-key <key>           Optional Bearer token for --server (or "
@@ -979,6 +981,19 @@ int parse_speak_cli_args(const std::vector<std::string> &args, SpeakCliOptions &
 			if (!need_val("--model", v))
 				return -EINVAL;
 			out.model = v;
+		} else if (a == "--snac-model" || split_eq("--snac-model", v)) {
+			if (!need_val("--snac-model", v))
+				return -EINVAL;
+			out.snac_model = v;
+		} else if (a == "--tts-arch" || split_eq("--tts-arch", v)) {
+			if (!need_val("--tts-arch", v))
+				return -EINVAL;
+			TtsArchOverride parsed_arch = TtsArchOverride::Auto;
+			if (!parse_tts_arch_override(v, parsed_arch)) {
+				err = "--tts-arch must be auto, qwen3, orpheus, or kokoro";
+				return -EINVAL;
+			}
+			out.tts_arch = tts_arch_override_name(parsed_arch);
 		} else if (a == "--voice" || split_eq("--voice", v)) {
 			if (!need_val("--voice", v))
 				return -EINVAL;
@@ -1233,64 +1248,22 @@ int build_speech_multipart_request(const SpeakCliOptions &opts, const std::strin
 	return 0;
 }
 
-int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args)
+std::vector<std::string> build_speak_infer_args(const SpeakCliOptions &opts,
+                                                const std::string &resolved_model,
+                                                const std::string &resolved_snac_model,
+                                                const std::string &stdin_text)
 {
-	SpeakCliOptions opts;
-	std::string err;
-	if (parse_speak_cli_args(args, opts, err) != 0) {
-		std::fprintf(stderr, "cinder speak: %s\n", err.c_str());
-		print_speak_usage();
-		return 2;
-	}
-	if (opts.show_help) {
-		print_speak_usage();
-		return 0;
-	}
-	if (opts.output_path.empty() && !opts.to_stdout && ::isatty(STDOUT_FILENO) == 1) {
-		std::fprintf(stderr,
-		             "cinder speak: refusing to write binary audio to a terminal; pass "
-		             "--output <path> or --stdout\n");
-		return 2;
-	}
-	if (!opts.server_url.empty())
-		return run_remote_speak(opts);
-
-	/* Local execution: delegate to cinder-infer so `build/cinder` remains zero-GPU. */
-	std::string stdin_text;
-	if (opts.text.empty() && opts.input_file == "-") {
-		if (read_fd_bounded(STDIN_FILENO, kMaxTextInputBytes, "stdin", stdin_text, err) !=
-		    0) {
-			std::fprintf(stderr, "cinder speak: %s\n", err.c_str());
-			return 1;
-		}
-		if (stdin_text.find('\0') != std::string::npos) {
-			std::fprintf(stderr,
-			             "cinder speak: stdin text must not contain NUL bytes\n");
-			return 1;
-		}
-	}
-
-	const std::string models_dir = default_models_dir();
-	bool attempted = false;
-	std::string perr;
-	const char *no_auto_pull_env = std::getenv("CINDER_NO_AUTO_PULL");
-	const bool env_no_pull = no_auto_pull_env && std::strcmp(no_auto_pull_env, "1") == 0;
-	const bool allow_pull = !opts.no_pull && !env_no_pull;
-	std::string resolved_model = resolve_or_pull_model_arg(paths, opts.model, models_dir,
-	                                                       allow_pull, &attempted, &perr);
-	if (resolved_model.empty()) {
-		if (attempted) {
-			std::fprintf(stderr, "cinder speak: failed to pull '%s': %s\n",
-			             opts.model.c_str(), perr.c_str());
-			return 1;
-		}
-		resolved_model = opts.model;
-	}
-
-	const std::string bin_path = find_libexec_binary(paths, "cinder-infer");
 	std::vector<std::string> infer_args;
 	infer_args.push_back("--model");
 	infer_args.push_back(resolved_model);
+	if (!resolved_snac_model.empty()) {
+		infer_args.push_back("--snac-model");
+		infer_args.push_back(resolved_snac_model);
+	}
+	if (!opts.tts_arch.empty()) {
+		infer_args.push_back("--tts-arch");
+		infer_args.push_back(opts.tts_arch);
+	}
 	if (!opts.text.empty()) {
 		infer_args.push_back("--tts");
 		infer_args.push_back(opts.text);
@@ -1352,6 +1325,82 @@ int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args)
 	infer_args.push_back(std::to_string(opts.max_tts_chars));
 	infer_args.push_back("--max-tts-seconds");
 	infer_args.push_back(std::to_string(opts.max_tts_seconds));
+	return infer_args;
+}
+
+int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args)
+{
+	SpeakCliOptions opts;
+	std::string err;
+	if (parse_speak_cli_args(args, opts, err) != 0) {
+		std::fprintf(stderr, "cinder speak: %s\n", err.c_str());
+		print_speak_usage();
+		return 2;
+	}
+	if (opts.show_help) {
+		print_speak_usage();
+		return 0;
+	}
+	if (opts.output_path.empty() && !opts.to_stdout && ::isatty(STDOUT_FILENO) == 1) {
+		std::fprintf(stderr,
+		             "cinder speak: refusing to write binary audio to a terminal; pass "
+		             "--output <path> or --stdout\n");
+		return 2;
+	}
+	if (!opts.server_url.empty())
+		return run_remote_speak(opts);
+
+	/* Local execution: delegate to cinder-infer so `build/cinder` remains zero-GPU. */
+	std::string stdin_text;
+	if (opts.text.empty() && opts.input_file == "-") {
+		if (read_fd_bounded(STDIN_FILENO, kMaxTextInputBytes, "stdin", stdin_text, err) !=
+		    0) {
+			std::fprintf(stderr, "cinder speak: %s\n", err.c_str());
+			return 1;
+		}
+		if (stdin_text.find('\0') != std::string::npos) {
+			std::fprintf(stderr,
+			             "cinder speak: stdin text must not contain NUL bytes\n");
+			return 1;
+		}
+	}
+
+	const std::string models_dir = default_models_dir();
+	bool attempted = false;
+	std::string perr;
+	const char *no_auto_pull_env = std::getenv("CINDER_NO_AUTO_PULL");
+	const bool env_no_pull = no_auto_pull_env && std::strcmp(no_auto_pull_env, "1") == 0;
+	const bool allow_pull = !opts.no_pull && !env_no_pull;
+	std::string resolved_model = resolve_or_pull_model_arg(paths, opts.model, models_dir,
+	                                                       allow_pull, &attempted, &perr);
+	if (resolved_model.empty()) {
+		if (attempted) {
+			std::fprintf(stderr, "cinder speak: failed to pull '%s': %s\n",
+			             opts.model.c_str(), perr.c_str());
+			return 1;
+		}
+		resolved_model = opts.model;
+	}
+
+	std::string resolved_snac;
+	if (!opts.snac_model.empty()) {
+		bool snac_attempted = false;
+		resolved_snac = resolve_or_pull_model_arg(paths, opts.snac_model, models_dir,
+		                                          allow_pull, &snac_attempted, &perr);
+		if (resolved_snac.empty()) {
+			if (snac_attempted) {
+				std::fprintf(stderr,
+				             "cinder speak: failed to pull SNAC model '%s': %s\n",
+				             opts.snac_model.c_str(), perr.c_str());
+				return 1;
+			}
+			resolved_snac = opts.snac_model;
+		}
+	}
+
+	const std::string bin_path = find_libexec_binary(paths, "cinder-infer");
+	std::vector<std::string> infer_args =
+		build_speak_infer_args(opts, resolved_model, resolved_snac, stdin_text);
 
 	if (::access(bin_path.c_str(), X_OK) != 0) {
 		std::fprintf(stderr, "cinder speak: executable not found: %s\n", bin_path.c_str());

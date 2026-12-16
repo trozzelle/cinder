@@ -13,14 +13,19 @@
 #include "model_alias.h"
 #include "model_fit.h"
 #include "model_store.h"
+#include "kokoro_backend.h"
+#include "kokoro_tts_model.h"
+#include "orpheus_tts_model.h"
 #include "parakeet_backend.h"
 #include "parakeet_model.h"
 #include "qwen3_tts_model.h"
 #include "scheduler.h"
 #include "scope_steer.h"
 #include "scope_store.h"
+#include "snac_decoder_backend.h"
 #include "stt_engine.h"
 #include "tts_backend.h"
+#include "tts_engine.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
 #include <cerrno>
@@ -136,9 +141,12 @@ void print_usage(const char *prog)
 		"26214400)\n"
 		"  --max-audio-seconds <N>     Max decoded audio duration in seconds (default: "
 		"7200)\n"
-		"  --tts <text>                Synthesize speech from text using a Qwen3-TTS "
-		"model\n"
+		"  --tts <text>                Synthesize speech from text using a TTS model "
+		"(Qwen3-TTS, Orpheus-3B, or Kokoro-82M)\n"
 		"  --tts-file <path>           Read TTS input text from a file (or '-' for stdin)\n"
+		"  --snac-model <path>         SNAC 24 kHz vocoder path for Orpheus-3B TTS\n"
+		"  --tts-arch <arch>           TTS architecture override: auto | qwen3 | orpheus | "
+		"kokoro (default: auto)\n"
 		"  --voice <name>              TTS speaker name or OpenAI voice alias (default: "
 		"alloy)\n"
 		"  --instructions <text>       Optional TTS style/emotion or VoiceDesign persona\n"
@@ -787,6 +795,12 @@ int main(int argc, char **argv)
 		    probe_store) {
 			ModelConfig probe_cfg{};
 			if (probe_store->parse_model_config(probe_cfg, &perr) == 0) {
+				if (tts_apply_arch_override(opts.tts_arch, probe_cfg,
+				                            opts.model_path, opts.snac_model_path,
+				                            &perr) != 0) {
+					std::fprintf(stderr, "Error: %s\n", perr.c_str());
+					return 2;
+				}
 				if (probe_cfg.is_stt()) {
 					const char *stt_label =
 						probe_cfg.is_parakeet() ? "Parakeet" : "Whisper";
@@ -1045,13 +1059,6 @@ int main(int argc, char **argv)
 					}
 					return 0;
 				} else if (probe_cfg.is_tts()) {
-					if (probe_cfg.arch != ArchKind::Qwen3Tts) {
-						std::fprintf(stderr,
-						             "Error: CLI --tts for %s is not "
-						             "wired yet (available in PR 3)\n",
-						             arch_fallback_name(probe_cfg));
-						return 2;
-					}
 					if (!audio_path.empty()) {
 						std::fprintf(stderr,
 						             "Error: --audio requires a Whisper or "
@@ -1151,8 +1158,8 @@ int main(int argc, char **argv)
 					if (input_text.empty()) {
 						std::fprintf(
 							stderr,
-							"Error: Qwen3-TTS models require --tts "
-							"<text> or --tts-file <path>\n");
+							"Error: TTS models require --tts <text> "
+							"or --tts-file <path>\n");
 						return 2;
 					}
 					if (input_text.size() > opts.max_tts_chars) {
@@ -1179,43 +1186,22 @@ int main(int argc, char **argv)
 						             tts_format_str.c_str());
 						return 2;
 					}
-					std::unique_ptr<ModelStore> tstore;
-					std::string terr;
-					if (open_model_store(opts.model_path, tstore, &terr) != 0 ||
-					    !tstore) {
-						std::fprintf(stderr,
-						             "Error opening Qwen3-TTS model: %s\n",
-						             terr.c_str());
-						return 1;
-					}
-					ModelConfig tcfg{};
-					if (tstore->parse_model_config(tcfg, &terr) != 0 ||
-					    !tcfg.is_tts()) {
-						std::fprintf(stderr,
-						             "Error parsing Qwen3-TTS config: %s\n",
-						             terr.c_str());
-						return 1;
-					}
-					Tokenizer ttok;
-					if (tstore->load_tokenizer(ttok, &terr) != 0) {
-						std::fprintf(
-							stderr,
-							"Error loading Qwen3-TTS tokenizer: %s\n",
-							terr.c_str());
-						return 1;
-					}
-					ExecMode chosen = opts.mode;
-					if (opts.auto_mode) {
+
+					auto resolve_single_device_mode =
+						[&](const ModelStore &st, const ModelConfig &mcfg,
+					            const char *label, ExecMode &chosen) -> int {
+						chosen = opts.mode;
+						if (!opts.auto_mode)
+							return 0;
 						ModelFootprint fp{};
 						const int frc = inspect_model_footprint_store(
-							*tstore, tcfg, opts.kv_type_k,
-							opts.kv_type_v, fp);
+							st, mcfg, opts.kv_type_k, opts.kv_type_v,
+							fp);
 						if (frc != 0) {
-							std::fprintf(
-								stderr,
-								"Error inspecting Qwen3-TTS model "
-								"footprint (%d)\n",
-								frc);
+							std::fprintf(stderr,
+							             "Error inspecting %s model "
+							             "footprint (%d)\n",
+							             label, frc);
 							return 1;
 						}
 						FitRequest freq{};
@@ -1238,44 +1224,194 @@ int main(int argc, char **argv)
 						if (!plan.fits) {
 							std::string reason = plan.reason;
 							if (reason.empty()) {
-								reason = "Qwen3-TTS model does "
-									 "not fit available device "
-									 "memory";
+								reason = std::string(label) +
+								         " model does not fit "
+								         "available device memory";
 							}
 							std::fprintf(stderr, "Error: %s\n",
 							             reason.c_str());
 							return 1;
 						}
 						chosen = static_cast<ExecMode>(plan.chosen_mode);
-					}
-					std::unique_ptr<TtsBackend> tb;
-					if (chosen == ExecMode::SingleCpu) {
-						tb = create_cpu_tts_backend();
-					} else if (chosen == ExecMode::SingleMetal) {
-						tb = create_metal_tts_backend();
-					} else if (chosen == ExecMode::SingleHip) {
-						tb = create_hip_tts_backend();
+						return 0;
+					};
+
+					DualGpuEngine orpheus_llm;
+					std::unique_ptr<TtsEngine> tts_engine;
+					std::string terr;
+
+					if (probe_cfg.arch == ArchKind::OrpheusTts) {
+						std::string snac_path;
+						if (snac_resolve_model_path(
+							    opts.snac_model_path,
+							    probe_cfg.orpheus.model_dir, snac_path,
+							    &terr) != 0) {
+							std::fprintf(stderr,
+							             "Error resolving SNAC 24 kHz "
+							             "model: %s\n",
+							             terr.c_str());
+							return 1;
+						}
+						if (orpheus_llm.init(opts, &terr) != 0) {
+							std::fprintf(
+								stderr,
+								"Error initializing Orpheus-3B "
+								"backbone: %s\n",
+								terr.c_str());
+							return 1;
+						}
+						const ExecMode chosen = orpheus_llm.options().mode;
+						std::unique_ptr<SnacDecoderBackend> snac;
+						if (chosen == ExecMode::SingleCpu) {
+							snac = create_cpu_snac_decoder_backend();
+						} else if (chosen == ExecMode::SingleHip) {
+							snac = create_hip_snac_decoder_backend();
+						} else {
+							snac = create_metal_snac_decoder_backend();
+						}
+						if (!snac || snac->init(snac_path, &terr) != 0) {
+							orpheus_llm.shutdown();
+							std::fprintf(
+								stderr,
+								"Error initializing SNAC 24 kHz "
+								"decoder: %s\n",
+								terr.empty() ? "backend error"
+									     : terr.c_str());
+							return 1;
+						}
+						OrpheusTtsConfig ocfg = probe_cfg.orpheus;
+						ocfg.snac_model_path = snac_path;
+						auto oeng = std::make_unique<OrpheusTtsEngine>();
+						if (oeng->init(&orpheus_llm, ocfg, std::move(snac),
+						               &terr) != 0) {
+							orpheus_llm.shutdown();
+							std::fprintf(
+								stderr,
+								"Error initializing Orpheus-3B "
+								"engine: %s\n",
+								terr.c_str());
+							return 1;
+						}
+						tts_engine = std::move(oeng);
 					} else {
-						std::fprintf(
-							stderr,
-							"Error: Qwen3-TTS models support only "
-							"single-cpu, single-metal, and single-hip "
-							"(got %s)\n",
-							exec_mode_name(chosen));
-						return 2;
+						std::unique_ptr<ModelStore> tstore;
+						if (open_model_store(opts.model_path, tstore,
+						                     &terr) != 0 ||
+						    !tstore) {
+							std::fprintf(
+								stderr,
+								"Error opening TTS model: %s\n",
+								terr.c_str());
+							return 1;
+						}
+						ModelConfig tcfg{};
+						if (tstore->parse_model_config(tcfg, &terr) != 0 ||
+						    !tcfg.is_tts()) {
+							std::fprintf(
+								stderr,
+								"Error parsing TTS config: %s\n",
+								terr.c_str());
+							return 1;
+						}
+						if (probe_cfg.arch == ArchKind::Kokoro) {
+							if (tcfg.kokoro.model_dir.empty())
+								tcfg.kokoro.model_dir =
+									opts.model_path;
+							ExecMode chosen = opts.mode;
+							if (resolve_single_device_mode(
+								    *tstore, tcfg, "Kokoro-82M",
+								    chosen) != 0)
+								return 1;
+							std::unique_ptr<KokoroBackend> kb;
+							if (chosen == ExecMode::SingleCpu) {
+								kb = create_cpu_kokoro_backend();
+							} else if (chosen ==
+							           ExecMode::SingleMetal) {
+								kb = create_metal_kokoro_backend();
+							} else if (chosen == ExecMode::SingleHip) {
+								kb = create_hip_kokoro_backend();
+							} else {
+								std::fprintf(
+									stderr,
+									"Error: Kokoro-82M models "
+									"support only single-cpu, "
+									"single-metal, and "
+									"single-hip (got %s)\n",
+									exec_mode_name(chosen));
+								return 2;
+							}
+							auto keng =
+								std::make_unique<KokoroTtsEngine>();
+							if (!kb ||
+							    keng->init(*tstore, tcfg.kokoro,
+							               std::move(kb), &terr) != 0) {
+								std::fprintf(
+									stderr,
+									"Error initializing "
+									"Kokoro-82M engine: %s\n",
+									terr.empty()
+										? "backend error"
+										: terr.c_str());
+								return 1;
+							}
+							tts_engine = std::move(keng);
+						} else {
+							Tokenizer ttok;
+							if (tstore->load_tokenizer(ttok, &terr) !=
+							    0) {
+								std::fprintf(
+									stderr,
+									"Error loading Qwen3-TTS "
+									"tokenizer: %s\n",
+									terr.c_str());
+								return 1;
+							}
+							ExecMode chosen = opts.mode;
+							if (resolve_single_device_mode(
+								    *tstore, tcfg, "Qwen3-TTS",
+								    chosen) != 0)
+								return 1;
+							std::unique_ptr<TtsBackend> tb;
+							if (chosen == ExecMode::SingleCpu) {
+								tb = create_cpu_tts_backend();
+							} else if (chosen ==
+							           ExecMode::SingleMetal) {
+								tb = create_metal_tts_backend();
+							} else if (chosen == ExecMode::SingleHip) {
+								tb = create_hip_tts_backend();
+							} else {
+								std::fprintf(
+									stderr,
+									"Error: Qwen3-TTS models "
+									"support only single-cpu, "
+									"single-metal, and "
+									"single-hip (got %s)\n",
+									exec_mode_name(chosen));
+								return 2;
+							}
+							auto teng =
+								std::make_unique<Qwen3TtsEngine>();
+							if (!tb ||
+							    teng->init(*tstore, tcfg.tts,
+							               std::move(ttok),
+							               std::move(tb), &terr) != 0) {
+								std::fprintf(
+									stderr,
+									"Error initializing "
+									"Qwen3-TTS engine: %s\n",
+									terr.empty()
+										? "backend error"
+										: terr.c_str());
+								return 1;
+							}
+							tts_engine = std::move(teng);
+						}
 					}
-					Qwen3TtsEngine teng;
-					if (teng.init(*tstore, tcfg.tts, std::move(ttok),
-					              std::move(tb), &terr) != 0) {
-						std::fprintf(
-							stderr,
-							"Error initializing Qwen3-TTS engine: %s\n",
-							terr.c_str());
-						return 1;
-					}
+
 					TtsRequest treq;
 					treq.input = input_text;
-					treq.voice = (tcfg.tts.is_base() && !tts_voice_explicit)
+					treq.voice = (tts_engine->requires_explicit_voice() &&
+					              !tts_voice_explicit)
 					                     ? std::string()
 					                     : tts_voice;
 					treq.instructions = tts_instructions;
@@ -1289,15 +1425,17 @@ int main(int argc, char **argv)
 					treq.x_vector_only = tts_x_vector_only;
 					if (!tts_ref_audio.empty()) {
 						AudioDecodeOptions ropt;
+						const uint32_t ref_sr =
+							tts_engine->ref_sample_rate();
 						ropt.target_sample_rate =
-							tcfg.tts.spk_sample_rate > 0u
-								? tcfg.tts.spk_sample_rate
-								: 24000u;
+							ref_sr > 0u ? ref_sr : 24000u;
 						ropt.max_raw_bytes = kDefaultMaxRefAudioBytes;
 						ropt.max_duration_sec = kDefaultMaxRefAudioSec;
 						DecodedAudio rdec;
 						if (audio_decode_file(tts_ref_audio, ropt, rdec,
 						                      &terr) != 0) {
+							tts_engine.reset();
+							orpheus_llm.shutdown();
 							std::fprintf(
 								stderr,
 								"Error decoding --ref-audio '%s': "
@@ -1309,12 +1447,16 @@ int main(int argc, char **argv)
 						treq.ref_audio_pcm_24k = std::move(rdec.pcm);
 					}
 					TtsResult tres;
-					if (teng.synthesize(treq, tres, &terr) != 0) {
+					if (tts_engine->synthesize(treq, tres, &terr) != 0) {
+						tts_engine.reset();
+						orpheus_llm.shutdown();
 						std::fprintf(stderr,
 						             "Error synthesizing speech: %s\n",
 						             terr.c_str());
 						return 1;
 					}
+					tts_engine.reset();
+					orpheus_llm.shutdown();
 					std::vector<uint8_t> encoded;
 					if (audio_encode_bytes(tres.pcm_24k.data(),
 					                       tres.pcm_24k.size(),
@@ -1364,8 +1506,8 @@ int main(int argc, char **argv)
 				} else if (!tts_text.empty() || !tts_file.empty()) {
 					std::fprintf(
 						stderr,
-						"Error: --tts requires a Qwen3-TTS text-to-speech "
-						"model\n");
+						"Error: --tts requires a TTS text-to-speech model "
+						"(Qwen3-TTS, Orpheus-3B, or Kokoro-82M)\n");
 					return 2;
 				}
 			}
