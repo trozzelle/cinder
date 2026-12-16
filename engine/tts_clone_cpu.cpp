@@ -426,6 +426,19 @@ void reflect_conv1d_f32(const float *in_ct, uint32_t T, const TtsConv1dF32 &c, f
 		return static_cast<uint32_t>(m);
 	};
 
+	/* Reflect indices depend only on (t, k); resolve them once for all channels. */
+	std::vector<uint32_t> tap_idx;
+	if (K > 1u) {
+		tap_idx.resize(static_cast<size_t>(T) * K);
+		for (uint32_t t = 0u; t < T; ++t) {
+			for (uint32_t k = 0u; k < K; ++k) {
+				tap_idx[static_cast<size_t>(t) * K + k] =
+					reflect_pos(static_cast<int64_t>(t) - pad +
+				                    static_cast<int64_t>(k * D));
+			}
+		}
+	}
+
 	par_for(C_out, 8u, [&](size_t ob, size_t oe) {
 		for (size_t o = ob; o < oe; ++o) {
 			float *y = out_ct + o * T;
@@ -433,13 +446,19 @@ void reflect_conv1d_f32(const float *in_ct, uint32_t T, const TtsConv1dF32 &c, f
 			const float *wo = W + o * C_in * K;
 			for (uint32_t t = 0u; t < T; ++t) {
 				float acc = bias;
-				for (uint32_t i = 0u; i < C_in; ++i) {
-					const float *xi = in_ct + static_cast<size_t>(i) * T;
-					const float *wi = wo + static_cast<size_t>(i) * K;
-					for (uint32_t k = 0u; k < K; ++k) {
-						const int64_t pos = static_cast<int64_t>(t) - pad +
-						                    static_cast<int64_t>(k * D);
-						acc += xi[reflect_pos(pos)] * wi[k];
+				if (K == 1u) {
+					for (uint32_t i = 0u; i < C_in; ++i)
+						acc += in_ct[static_cast<size_t>(i) * T + t] *
+						       wo[i];
+				} else {
+					const uint32_t *idx =
+						tap_idx.data() + static_cast<size_t>(t) * K;
+					for (uint32_t i = 0u; i < C_in; ++i) {
+						const float *xi =
+							in_ct + static_cast<size_t>(i) * T;
+						const float *wi = wo + static_cast<size_t>(i) * K;
+						for (uint32_t k = 0u; k < K; ++k)
+							acc += xi[idx[k]] * wi[k];
 					}
 				}
 				if (apply_relu && acc < 0.0f)
@@ -455,9 +474,11 @@ void reflect_conv1d_f32(const float *in_ct, uint32_t T, const TtsConv1dF32 &c, f
  *   left_pad = k - s
  *   out_T = (T + s - 1) / s   (matching Mimi's extra right zero-pad)
  *   input index for output t and tap k_idx: t * s + k_idx - left_pad.
+ * Out-of-range taps read zero, or the nearest edge frame when `replicate` is set
+ * (Mimi's pad_mode="replicate", used by the 25 Hz -> 12.5 Hz downsample).
  */
 uint32_t mimi_causal_conv1d_f32(const float *in_ct, uint32_t T, const TtsConv1dF32 &c,
-                                std::vector<float> &out_ct)
+                                std::vector<float> &out_ct, bool replicate = false)
 {
 	const uint32_t C_out = c.out_channels;
 	const uint32_t C_in = c.in_channels;
@@ -481,7 +502,11 @@ uint32_t mimi_causal_conv1d_f32(const float *in_ct, uint32_t T, const TtsConv1dF
 					const float *xi = in_ct + static_cast<size_t>(i) * T;
 					const float *wi = wo + static_cast<size_t>(i) * K;
 					for (uint32_t k = 0u; k < K; ++k) {
-						const int64_t pos = base + static_cast<int64_t>(k);
+						int64_t pos = base + static_cast<int64_t>(k);
+						if (replicate)
+							pos = std::clamp<int64_t>(
+								pos, 0,
+								static_cast<int64_t>(T) - 1);
 						if (pos >= 0 && pos < static_cast<int64_t>(T))
 							acc += xi[static_cast<size_t>(pos)] * wi[k];
 					}
@@ -892,6 +917,12 @@ int tts_cpu_extract_speaker_embedding(const Qwen3TtsConfig &cfg, const TtsSpeake
 		set_err(err, "empty reference PCM for speaker_encoder");
 		return -EINVAL;
 	}
+	for (size_t i = 0u; i < n_samples; ++i) {
+		if (!std::isfinite(pcm_24k[i])) {
+			set_err(err, "reference PCM contains non-finite samples");
+			return -EINVAL;
+		}
+	}
 
 	std::vector<float> mel;
 	uint32_t T = 0u;
@@ -1008,7 +1039,8 @@ int tts_cpu_extract_speaker_embedding(const Qwen3TtsConfig &cfg, const TtsSpeake
 	}
 
 	std::vector<float> asp_h(static_cast<size_t>(cfg.spk_attention_channels) * T);
-	reflect_conv1d_f32(asp_cat.data(), T, w.asp_tdnn, asp_h.data(), /*apply_relu=*/false);
+	/* Upstream AttentiveStatisticsPooling: tanh(relu(tdnn(x))). */
+	reflect_conv1d_f32(asp_cat.data(), T, w.asp_tdnn, asp_h.data(), /*apply_relu=*/true);
 	for (float &v : asp_h)
 		v = std::tanhf(v);
 
@@ -1070,6 +1102,12 @@ int tts_cpu_encode_audio_codes(const Qwen3TtsConfig &cfg, const TtsSpeechEncoder
 		set_err(err, "reference audio exceeds maximum sample count");
 		return -EINVAL;
 	}
+	for (size_t i = 0u; i < n_samples; ++i) {
+		if (!std::isfinite(pcm_24k[i])) {
+			set_err(err, "reference PCM contains non-finite samples");
+			return -EINVAL;
+		}
+	}
 
 	/* 1. SEANet causal encoder */
 	std::vector<float> cur;
@@ -1129,7 +1167,8 @@ int tts_cpu_encode_audio_codes(const Qwen3TtsConfig &cfg, const TtsSpeechEncoder
 					tf_state[static_cast<size_t>(t) * H + c];
 		}
 		std::vector<float> ds_ct;
-		T_out = mimi_causal_conv1d_f32(tf_ct.data(), cur_T, w.downsample, ds_ct);
+		T_out = mimi_causal_conv1d_f32(tf_ct.data(), cur_T, w.downsample, ds_ct,
+		                               /*replicate=*/true);
 		latent_tc.resize(static_cast<size_t>(T_out) * H);
 		transpose_ct_to_tc(ds_ct.data(), H, T_out, latent_tc.data());
 	} else {

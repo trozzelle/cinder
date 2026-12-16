@@ -233,10 +233,11 @@ int tts_cpu_encode_audio_codes(const Qwen3TtsConfig &cfg, const TtsSpeechEncoder
  * Materialize and dequantize all Qwen3-TTS `talker.*` tensors from `store` via
  * ModelStore::materialize_bundle() + dequant_weight_row(), and load the 12 Hz
  * speech tokenizer decoder from `<cfg.speech_tokenizer_dir>/model.safetensors`
- * via SafetensorsHfArchive.
+ * via SafetensorsHfArchive. Backends that do not run voice-cloning encoders pass
+ * `load_clone_encoders = false` to skip loading the speaker/speech-tokenizer encoders.
  */
 int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, TtsHostWeights &out,
-                          std::string *err = nullptr);
+                          std::string *err = nullptr, bool load_clone_encoders = true);
 
 /*
  * Load only the lightweight host-side embedding & projection tables needed by

@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -751,6 +752,156 @@ void test_hf_and_mlx_layout_parity_and_encoders()
 	CHECK(nf2 == 41u);
 }
 
+TtsConv1dF32 make_conv(uint32_t out_c, uint32_t in_c, uint32_t k, uint32_t stride,
+                       std::vector<float> weight, std::vector<float> bias)
+{
+	TtsConv1dF32 c;
+	c.out_channels = out_c;
+	c.in_channels = in_c;
+	c.kernel_size = k;
+	c.stride = stride;
+	c.weight = std::move(weight);
+	c.bias = std::move(bias);
+	return c;
+}
+
+/*
+ * Single-channel Mimi encoder with identity convs, no residual stack and no transformer, so
+ * the latent equals the downsample conv output and code 0 is round(latent).
+ */
+void test_mimi_downsample_replicate_padding()
+{
+	Qwen3TtsConfig cfg;
+	cfg.enc_hidden_size = 1u;
+	cfg.enc_num_hidden_layers = 0u;
+	cfg.enc_codebook_dim = 1u;
+	cfg.enc_codebook_size = 64u;
+	cfg.num_code_groups = 2u;
+
+	TtsSpeechEncoderWeights w;
+	w.in_conv = make_conv(1u, 1u, 1u, 1u, {1.0f}, {0.0f});
+	w.out_conv = make_conv(1u, 1u, 1u, 1u, {1.0f}, {0.0f});
+	w.has_downsample = true;
+	w.downsample = make_conv(1u, 1u, 4u, 2u, {1.0f, 1.0f, 1.0f, 1.0f}, {0.0f});
+	w.sem_in_proj.out_dim = 1u;
+	w.sem_in_proj.in_dim = 1u;
+	w.sem_in_proj.weight = {1.0f};
+	w.ac_in_proj = w.sem_in_proj;
+	w.ac_in_proj.weight = {0.0f};
+	std::vector<float> cb(64u);
+	for (size_t i = 0u; i < cb.size(); ++i)
+		cb[i] = static_cast<float>(i);
+	w.sem_codebook = cb;
+	w.ac_codebooks = {cb};
+
+	/* T=5 is not a multiple of the stride: out_T=3, taps for t=0 start at -2, t=2 ends at 5. */
+	const std::vector<float> pcm = {2.0f, 1.0f, 1.0f, 1.0f, 3.0f};
+	std::vector<int32_t> codes;
+	uint32_t nf = 0u;
+	std::string err;
+	CHECK(tts_cpu_encode_audio_codes(cfg, w, pcm.data(), pcm.size(), codes, nf, &err) == 0);
+	CHECK(nf == 3u);
+	CHECK(codes.size() == 6u);
+	if (codes.size() == 6u) {
+		/* Replicate: first = 2+2+2+1, middle = 2+1+1+1, last = 1+1+3+3. Zero pad gives 5/5/5. */
+		CHECK(codes[0] == 7);
+		CHECK(codes[2] == 5);
+		CHECK(codes[4] == 8);
+	}
+
+	/* Non-finite PCM is rejected instead of producing arbitrary codes. */
+	std::vector<float> bad = pcm;
+	bad[2] = std::numeric_limits<float>::quiet_NaN();
+	CHECK(tts_cpu_encode_audio_codes(cfg, w, bad.data(), bad.size(), codes, nf, &err) ==
+	      -EINVAL);
+	bad[2] = std::numeric_limits<float>::infinity();
+	CHECK(tts_cpu_encode_audio_codes(cfg, w, bad.data(), bad.size(), codes, nf, &err) ==
+	      -EINVAL);
+}
+
+/*
+ * One-channel ECAPA stack whose pooled mean depends on the attention logits only through
+ * tanh(relu(tdnn(.))). Blocks are identity (zero convs), so m(t) = relu(mel(t) + offset).
+ */
+void test_asp_relu_before_tanh()
+{
+	Qwen3TtsConfig cfg;
+	cfg.spk_mel_dim = 1u;
+	cfg.spk_n_fft = 256u;
+	cfg.spk_hop_length = 64u;
+	cfg.spk_win_length = 256u;
+	cfg.spk_channels = {1u, 1u, 1u, 1u, 3u};
+	cfg.spk_res2net_scale = 1u;
+	cfg.spk_se_channels = 1u;
+	cfg.spk_attention_channels = 1u;
+	cfg.spk_enc_dim = 1u;
+
+	const float offset = 20.0f;
+	TtsSpeakerEncoderWeights w;
+	w.block0 = make_conv(1u, 1u, 1u, 1u, {1.0f}, {offset});
+	for (auto &b : w.blocks) {
+		b.tdnn1 = make_conv(1u, 1u, 1u, 1u, {0.0f}, {0.0f});
+		b.tdnn2 = make_conv(1u, 1u, 1u, 1u, {0.0f}, {0.0f});
+		b.se_conv1 = make_conv(1u, 1u, 1u, 1u, {0.0f}, {0.0f});
+		b.se_conv2 = make_conv(1u, 1u, 1u, 1u, {0.0f}, {0.0f});
+	}
+	w.mfa = make_conv(3u, 3u, 1u, 1u, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 0, 0});
+
+	/* Rising amplitude envelope so the log-mel energy varies across frames. */
+	auto pcm = make_sine_pcm(8192u, 300.0f);
+	for (size_t i = 0u; i < pcm.size(); ++i)
+		pcm[i] *= static_cast<float>(i) / static_cast<float>(pcm.size()) + 1e-3f;
+	std::vector<float> mel;
+	uint32_t T = 0u;
+	std::string err;
+	CHECK(audio_compute_qwen3_spk_mel(pcm.data(), pcm.size(), 24000u, 1u, 256u, 64u, 256u, 0.0f,
+	                                  12000.0f, mel, T, &err) == 0);
+	CHECK(T > 8u);
+	std::vector<double> m(T);
+	double mean = 0.0;
+	for (uint32_t t = 0u; t < T; ++t) {
+		m[t] = std::max(0.0, static_cast<double>(mel[t]) + offset);
+		mean += m[t];
+	}
+	mean /= T;
+
+	/* attention logit = tanh(h) with h = m0 - mean(m0), so h has both signs */
+	w.asp_tdnn =
+		make_conv(1u, 9u, 1u, 1u, {1, 0, 0, 0, 0, 0, 0, 0, 0}, {static_cast<float>(-mean)});
+	w.asp_conv = make_conv(3u, 1u, 1u, 1u, {1.0f, 1.0f, 1.0f}, {0, 0, 0});
+	w.fc = make_conv(1u, 6u, 1u, 1u, {1, 0, 0, 0, 0, 0}, {0.0f});
+
+	auto weighted_mean = [&](bool with_relu) {
+		std::vector<double> e(T);
+		double sum = 0.0;
+		for (uint32_t t = 0u; t < T; ++t) {
+			double h = static_cast<double>(static_cast<float>(m[t] - mean));
+			if (with_relu)
+				h = std::max(0.0, h);
+			e[t] = std::exp(std::tanh(h));
+			sum += e[t];
+		}
+		double r = 0.0;
+		for (uint32_t t = 0u; t < T; ++t)
+			r += e[t] / sum * m[t];
+		return r;
+	};
+	const double expect_relu = weighted_mean(true);
+	const double expect_plain = weighted_mean(false);
+	CHECK(std::fabs(expect_relu - expect_plain) > 1e-2);
+
+	std::vector<float> emb;
+	CHECK(tts_cpu_extract_speaker_embedding(cfg, w, pcm.data(), pcm.size(), emb, &err) == 0);
+	CHECK(emb.size() == 1u);
+	if (emb.size() == 1u)
+		CHECK_NEAR(emb[0], expect_relu, 2e-3);
+
+	std::vector<float> bad = pcm;
+	bad[10] = std::numeric_limits<float>::infinity();
+	CHECK(tts_cpu_extract_speaker_embedding(cfg, w, bad.data(), bad.size(), emb, &err) ==
+	      -EINVAL);
+}
+
 void test_engine_end_to_end_cloning()
 {
 	TempDir dir_base("e2e_base");
@@ -895,6 +1046,8 @@ int main()
 	test_spk_mel_frontend();
 	test_voice_cache();
 	test_hf_and_mlx_layout_parity_and_encoders();
+	test_mimi_downsample_replicate_padding();
+	test_asp_relu_before_tanh();
 	test_engine_end_to_end_cloning();
 	if (g_failures == 0) {
 		std::printf("PASS: test_engine_tts_cloning_cpu\n");

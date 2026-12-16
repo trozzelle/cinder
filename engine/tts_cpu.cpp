@@ -1535,7 +1535,7 @@ int tts_load_embedding_tables(const ModelStore &store, const Qwen3TtsConfig &cfg
 }
 
 int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, TtsHostWeights &out,
-                          std::string *err)
+                          std::string *err, bool load_clone_encoders)
 {
 	int rc = tts_load_embedding_tables(store, cfg, out, err);
 	if (rc != 0)
@@ -1600,13 +1600,14 @@ int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, Tt
 		return fail(rc);
 
 	/* Optional Base voice-cloning encoders (speaker_encoder.* + speech_tokenizer encoder.*) */
-	if (cfg.is_base() && store.find_tensor("speaker_encoder.blocks.0.conv.weight") != nullptr) {
+	if (load_clone_encoders && cfg.is_base() &&
+	    store.find_tensor("speaker_encoder.blocks.0.conv.weight") != nullptr) {
 		rc = tts_load_speaker_encoder_weights(store, cfg, out.speaker_encoder, err);
 		if (rc != 0)
 			return fail(rc);
 		out.has_speaker_encoder = true;
 	}
-	if (cfg.is_base() && !cfg.speech_tokenizer_dir.empty()) {
+	if (load_clone_encoders && cfg.is_base() && !cfg.speech_tokenizer_dir.empty()) {
 		SafetensorsHfArchive enc_probe;
 		const std::string st_path =
 			hf_join_path(cfg.speech_tokenizer_dir, "model.safetensors");
