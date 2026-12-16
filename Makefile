@@ -730,6 +730,10 @@ $(ASAN_DIR)/test_engine_vision_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_vision_ws1e_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_gemma: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gemma.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_gemma.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -1138,6 +1142,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_video_decode \
 	$(ASAN_DIR)/test_engine_video_scheduler \
 	$(ASAN_DIR)/test_engine_vision_hip \
+	$(ASAN_DIR)/test_engine_vision_ws1e_hip \
 	$(ASAN_DIR)/test_engine_vision_server \
 	$(ASAN_DIR)/test_engine_video_server \
 	$(ASAN_DIR)/test_engine_audio_decode \
@@ -1310,6 +1315,7 @@ ASAN_CPU_ARGS_test_engine_server_ws6a       := --cpu-only
 ASAN_CPU_ARGS_test_engine_eagle3_e2e        := --cpu-only
 ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_vision_ws1e_hip   := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_whisper_hip       := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_tts_hip           := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_audio_vlm_hip     := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -1328,6 +1334,7 @@ asan-cpu-run-test_engine_serve-adapters:       $(ASAN_DIR)/test_engine_serve
 asan-cpu-run-test_engine_serve-core:           $(ASAN_DIR)/test_engine_serve
 asan-cpu-run-test_engine_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_hip: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_vision_ws1e_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_whisper_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_tts_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_audio_vlm_hip: $(ASAN_DIR)/test_mock_hip.dylib
@@ -1601,9 +1608,12 @@ test-engine-vision-metal: build/test_engine_vision_metal
 .PHONY: test-engine-vision-ws1e-metal
 test-engine-vision-ws1e-metal: build/test_engine_vision_ws1e_metal
 	./build/test_engine_vision_ws1e_metal
-.PHONY: test-engine-vision-hip
+.PHONY: test-engine-vision-hip test-engine-vision-ws1e-hip
 test-engine-vision-hip: build/test_engine_vision_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_vision_hip
+
+test-engine-vision-ws1e-hip: build/test_engine_vision_ws1e_hip build/test_mock_hip.dylib
+	./build/test_engine_vision_ws1e_hip --mock ./build/test_mock_hip.dylib
 test-engine-gemma: build/test_engine_gemma
 	./build/test_engine_gemma
 test-engine-phi4: build/test_engine_phi4
@@ -2333,6 +2343,13 @@ build/test_engine_vision_ws1e_metal: tests/test_engine_vision_ws1e_metal.cpp $(E
 build/test_engine_vision_hip: tests/test_engine_vision_hip.cpp tests/mock_hip.h engine/vision_backend.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_hip.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_vision_ws1e_hip: tests/test_engine_vision_ws1e_hip.cpp tests/mock_hip.h engine/vision_backend.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_ws1e_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
