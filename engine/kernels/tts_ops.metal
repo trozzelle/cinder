@@ -1032,7 +1032,7 @@ kernel void tts_conv1d_reflect_f32(device const float              *in  [[buffer
 	if (p.act_mode == 1u)
 		acc = max(acc, 0.0f);
 	else if (p.act_mode == 2u)
-		acc = precise::tanh(clamp(acc, -15.0f, 15.0f));
+		acc = precise::tanh(clamp(max(acc, 0.0f), -15.0f, 15.0f));
 
 	out[ulong(p.out_elem_offset) + ulong(o) * ulong(p.len) + ulong(t)] = acc;
 }

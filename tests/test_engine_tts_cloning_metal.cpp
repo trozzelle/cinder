@@ -198,7 +198,7 @@ void push_lin(std::vector<StEntry> &list, const std::string &prefix, uint32_t O,
  */
 void build_tiny_checkpoint(const std::filesystem::path &dir, bool mlx_spk_conv_layout,
                            bool is_base_mode, uint32_t enc_cb_sz = 16u,
-                           bool enc_cb_identical = false)
+                           bool enc_cb_identical = false, bool negative_asp_tdnn = false)
 {
 	std::filesystem::create_directories(dir / "speech_tokenizer");
 
@@ -453,10 +453,32 @@ void build_tiny_checkpoint(const std::filesystem::path &dir, bool mlx_spk_conv_l
 		          mlx_spk_conv_layout, spk_seed);
 		push_conv(main_st, "speaker_encoder.asp.tdnn.conv", SPK_ATTN, 3u * SPK_C4, 1u,
 		          mlx_spk_conv_layout, spk_seed);
+		if (negative_asp_tdnn) {
+			/* Strongly negative pre-activations on half the channels so the ReLU that
+			 * precedes tanh decides the output (tanh(x) vs tanh(max(x, 0))). */
+			std::vector<float> bias(SPK_ATTN);
+			for (uint32_t o = 0u; o < SPK_ATTN; ++o)
+				bias[o] = (o % 2u == 0u) ? -2.0f : 0.5f;
+			main_st.back().bytes = f32_bytes(bias);
+		}
 		push_conv(main_st, "speaker_encoder.asp.conv", SPK_C4, SPK_ATTN, 1u,
 		          mlx_spk_conv_layout, spk_seed);
+		if (negative_asp_tdnn) {
+			/* Amplify the attention logits so the softmax weights are sensitive to asp_h. */
+			auto &w = main_st[main_st.size() - 2u].bytes;
+			auto *f = reinterpret_cast<float *>(w.data());
+			for (size_t i = 0u; i < w.size() / sizeof(float); ++i)
+				f[i] *= 3000.0f;
+		}
 		push_conv(main_st, "speaker_encoder.fc", H, 2u * SPK_C4, 1u, mlx_spk_conv_layout,
 		          spk_seed);
+		if (negative_asp_tdnn) {
+			/* Lift the embedding out of the noise floor so a ReLU mismatch is visible. */
+			auto &w = main_st[main_st.size() - 2u].bytes;
+			auto *f = reinterpret_cast<float *>(w.data());
+			for (size_t i = 0u; i < w.size() / sizeof(float); ++i)
+				f[i] *= 1000.0f;
+		}
 	}
 	write_safetensors(dir / "model.safetensors", main_st);
 
@@ -954,6 +976,63 @@ void test_cloning_backend_parity()
  * Codebook larger than one threadgroup pass (> 256 entries): rows are strided across
  * simdgroups, so the argmin and its lowest-index tie-break must reduce across simdgroups.
  */
+std::vector<float> make_modulated_chirp_pcm(size_t n_samples)
+{
+	std::vector<float> pcm(n_samples);
+	uint32_t s = 12345u;
+	for (size_t i = 0u; i < n_samples; ++i) {
+		const float t = static_cast<float>(i) / 24000.0f;
+		s = s * 1664525u + 1013904223u;
+		const float noise =
+			(static_cast<float>(s >> 8) / static_cast<float>(1u << 24)) - 0.5f;
+		const float amp =
+			0.1f + 0.3f * (0.5f + 0.5f * std::sinf(2.0f * 3.14159265f * 3.0f * t));
+		const float phase = 2.0f * 3.14159265f * (150.0f * t + 1500.0f * t * t);
+		pcm[i] = amp * std::sinf(phase) + 0.05f * noise;
+	}
+	return pcm;
+}
+
+/* ASP tdnn is tanh(relu(conv)); negative pre-activations must clamp to zero before tanh. */
+void test_asp_relu_before_tanh_parity()
+{
+	if (g_skip_metal)
+		return;
+	const auto pcm = make_modulated_chirp_pcm(14400u);
+	for (const bool mlx_layout : {false, true}) {
+		TempDir dir("asp_relu");
+		build_tiny_checkpoint(dir.path, mlx_layout, true, 16u, false, true);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(dir.path.string(), store, &err) == 0);
+		ModelConfig cfg{};
+		CHECK(store->parse_model_config(cfg, &err) == 0);
+
+		auto cpu = create_cpu_tts_backend();
+		auto mtl = create_metal_tts_backend();
+		CHECKF(cpu && cpu->init(*store, cfg.tts, &err) == 0, "cpu asp init: %s",
+		       err.c_str());
+		CHECKF(mtl && mtl->init(*store, cfg.tts, &err) == 0, "metal asp init: %s",
+		       err.c_str());
+		if (!cpu || !mtl)
+			return;
+
+		std::vector<float> ce, me;
+		CHECK(cpu->extract_speaker_embedding(pcm.data(), pcm.size(), ce, &err) == 0);
+		CHECKF(mtl->extract_speaker_embedding(pcm.data(), pcm.size(), me, &err) == 0,
+		       "metal asp embed: %s", err.c_str());
+		const double cs = cosine_sim(me, ce);
+		const double md = max_abs_diff(me, ce);
+		double nrm = 0.0;
+		for (float v : ce)
+			nrm = std::max(nrm, std::fabs(static_cast<double>(v)));
+		std::printf("asp_relu parity (mlx=%d): cos=%.8f max_abs=%.3e (|emb|max=%.3e)\n",
+		            mlx_layout ? 1 : 0, cs, md, nrm);
+		CHECKF(cs >= 0.99999, "asp relu cos=%.8f", cs);
+		CHECKF(md < 1e-4, "asp relu max_abs=%.3e", md);
+	}
+}
+
 void test_large_codebook_parity()
 {
 	if (g_skip_metal)
@@ -1014,6 +1093,7 @@ int main()
 
 	test_cloning_backend_parity();
 	test_large_codebook_parity();
+	test_asp_relu_before_tanh_parity();
 
 	if (g_failures == 0) {
 		std::printf("test_engine_tts_cloning_metal: PASS%s (min_spk_cos=%.6f, "
