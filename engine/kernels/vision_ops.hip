@@ -182,10 +182,10 @@ extern "C" __global__ __launch_bounds__(256) void vision_rmsnorm(const float *x,
 /* -------------------------------------------------------------------------- */
 
 /*
- * qkv is [N, 3 * D] (Q | K | V per token, D = heads * hd); rotates Q and K in place. Pair i rotates the
- * elements (i, i + hd/2) of a head by angle pos * inv_freq[i], with pos = h_idx[t] for i < hd/4 and
- * w_idx[t] otherwise. inv_freq[hd/2] encodes the architecture's frequency layout. Thread per
- * (token, Q|K, head, pair).
+ * qkv is [N, 3 * D] (Q | K | V per token, D = heads * hd); rotates Q and K in place.
+ *   rope_mode == 0: Qwen3-VL / Pixtral half-split (i, i + hd/2), i < hd/4 uses h_idx, else w_idx
+ *   rope_mode == 1: Gemma 4 axial NeoX (i, i + hd/4) in [0, hd/2) and [hd/2, hd), x (w_idx) then y (h_idx)
+ *   rope_mode == 2: Llama 4 complex interleaved (2i, 2i+1), x (w_idx) for i < hd/4 else y (h_idx)
  */
 extern "C" __global__ __launch_bounds__(256) void vision_rope_2d(float          *qkv,
 								 const uint32_t *h_idx,
@@ -194,7 +194,8 @@ extern "C" __global__ __launch_bounds__(256) void vision_rope_2d(float          
 								 uint32_t        n_tokens,
 								 uint32_t        dim,
 								 uint32_t        heads,
-								 uint32_t        head_dim)
+								 uint32_t        head_dim,
+								 uint32_t        rope_mode)
 {
 	const uint32_t half  = head_dim >> 1;
 	const uint32_t quart = half >> 1;
@@ -209,16 +210,27 @@ extern "C" __global__ __launch_bounds__(256) void vision_rope_2d(float          
 	const uint32_t part = static_cast<uint32_t>(rest & 1u);
 	const uint32_t t    = static_cast<uint32_t>(rest >> 1);
 
-	const float pos = static_cast<float>((i < quart) ? h_idx[t] : w_idx[t]);
-	const float ang = pos * inv_freq[i];
+	const uint32_t coord = (rope_mode == 0u)
+				       ? ((i < quart) ? h_idx[t] : w_idx[t])
+				       : ((i < quart) ? w_idx[t] : h_idx[t]);
+	const float ang = static_cast<float>(coord) * inv_freq[i];
 	const float c   = cosf(ang);
 	const float s   = sinf(ang);
 	float      *v   = qkv + static_cast<uint64_t>(t) * 3u * dim + static_cast<uint64_t>(part) * dim +
 			static_cast<uint64_t>(h) * head_dim;
-	const float a = v[i];
-	const float b = v[i + half];
-	v[i]          = a * c - b * s;
-	v[i + half]   = b * c + a * s;
+	uint32_t idx0 = i;
+	uint32_t idx1 = i + half;
+	if (rope_mode == 1u) {
+		idx0 = (i < quart) ? i : (i + quart);
+		idx1 = idx0 + quart;
+	} else if (rope_mode == 2u) {
+		idx0 = 2u * i;
+		idx1 = 2u * i + 1u;
+	}
+	const float a = v[idx0];
+	const float b = v[idx1];
+	v[idx0]       = a * c - b * s;
+	v[idx1]       = b * c + a * s;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -402,8 +414,8 @@ extern "C" __global__ __launch_bounds__(256) void vision_add_residual(float *x, 
 }
 
 /*
- * out[((t * oh + ph) * ow + pw) * D + d] = mean over the k x k window of in[(t * gh * gw + (ph * k + kh) * gw +
- * pw * k + kw) * D + d]; oh = gh / k, ow = gw / k. Thread per output element.
+ * out[((t * oh + ph) * ow + pw) * D + d] = sum over k x k window * (scale / (k * k)).
+ * scale = 1.0f for SigLIP, sqrt(D) for Gemma 4. Thread per output element.
  */
 extern "C" __global__ __launch_bounds__(256) void vision_avg_pool_2d(const float *in,
 								     float       *out,
@@ -411,7 +423,8 @@ extern "C" __global__ __launch_bounds__(256) void vision_avg_pool_2d(const float
 								     uint32_t     gh,
 								     uint32_t     gw,
 								     uint32_t     k,
-								     uint32_t     dim)
+								     uint32_t     dim,
+								     float        scale)
 {
 	const uint32_t oh    = gh / k;
 	const uint32_t ow    = gw / k;
@@ -430,7 +443,7 @@ extern "C" __global__ __launch_bounds__(256) void vision_avg_pool_2d(const float
 	for (uint32_t kh = 0u; kh < k; kh++)
 		for (uint32_t kw = 0u; kw < k; kw++)
 			acc += in[((static_cast<uint64_t>(t) * gh + ph * k + kh) * gw + pw * k + kw) * dim + d];
-	out[gid] = acc * (1.0f / static_cast<float>(k * k));
+	out[gid] = acc * (scale / static_cast<float>(k * k));
 }
 
 /*
@@ -462,6 +475,192 @@ extern "C" __global__ __launch_bounds__(256) void vision_unfold_merge(const floa
 	const uint32_t t  = static_cast<uint32_t>(rest / mh);
 	const uint32_t d  = c / mm;
 	const uint32_t kk = c - d * mm;
+	const uint32_t kh = kk / m;
+	const uint32_t kw = kk - kh * m;
+	out[gid] = in[((static_cast<uint64_t>(t) * gh + bh * m + kh) * gw + bw * m + kw) * dim + d];
+}
+
+/* out[i] = min(hi, max(lo, src[i])). In place (out == src) is safe. */
+extern "C" __global__ __launch_bounds__(256) void vision_clamp_f32(const float *src,
+								   float       *out,
+								   uint64_t     n,
+								   float        lo,
+								   float        hi)
+{
+	const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (gid >= n)
+		return;
+	float v = src[gid];
+	if (v < lo)
+		v = lo;
+	if (v > hi)
+		v = hi;
+	out[gid] = v;
+}
+
+/* Copy [n_tokens, dim] into part (0=Q, 1=K, 2=V) of [n_tokens, 3 * dim]. */
+extern "C" __global__ __launch_bounds__(256) void vision_scatter_qkv_part(const float *part_in,
+									  float       *qkv_out,
+									  uint32_t     n_tokens,
+									  uint32_t     dim,
+									  uint32_t     part)
+{
+	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(n_tokens) * dim;
+	if (gid >= total)
+		return;
+	const uint32_t d = static_cast<uint32_t>(gid % dim);
+	const uint32_t t = static_cast<uint32_t>(gid / dim);
+	qkv_out[(static_cast<uint64_t>(t) * 3u + part) * dim + d] = part_in[gid];
+}
+
+/*
+ * Per-head RMSNorm on Q (q_norm_w), K (k_norm_w), and optional weightless V inside [N, 3 * D].
+ * Grid: (n_tokens, 3 * heads, 1), block: 32 (one wave32 per (token, Q|K|V, head)).
+ */
+extern "C" __global__ __launch_bounds__(32) void vision_qkv_rmsnorm_f32(float       *qkv,
+									const float *q_norm_w,
+									const float *k_norm_w,
+									uint32_t     n_tokens,
+									uint32_t     dim,
+									uint32_t     heads,
+									uint32_t     hd,
+									uint32_t     v_weightless,
+									float        eps)
+{
+	const uint32_t t    = blockIdx.x;
+	const uint32_t ph   = blockIdx.y;
+	const uint32_t part = ph / heads;
+	const uint32_t h    = ph - part * heads;
+	if (t >= n_tokens || part >= 3u)
+		return;
+	const float *w = nullptr;
+	if (part == 0u) {
+		if (q_norm_w == nullptr)
+			return;
+		w = q_norm_w;
+	} else if (part == 1u) {
+		if (k_norm_w == nullptr)
+			return;
+		w = k_norm_w;
+	} else if (v_weightless == 0u) {
+		return;
+	}
+
+	const uint32_t lane = threadIdx.x & 31u;
+	float         *v    = qkv + static_cast<uint64_t>(t) * 3u * dim + static_cast<uint64_t>(part) * dim +
+			      static_cast<uint64_t>(h) * hd;
+	float ss = 0.0f;
+	for (uint32_t i = lane; i < hd; i += 32u) {
+		const float x = v[i];
+		ss += x * x;
+	}
+	const float inv = 1.0f / sqrtf(warp_sum_32(ss) / static_cast<float>(hd) + eps);
+	for (uint32_t i = lane; i < hd; i += 32u) {
+		const float wi = (w != nullptr) ? w[i] : 1.0f;
+		v[i]           = v[i] * inv * wi;
+	}
+}
+
+/* out[i] = gelu_tanh(gate[i]) * up[i]. In place on gate (out == gate) is safe. */
+extern "C" __global__ __launch_bounds__(256) void vision_geglu_tanh(const float *gate,
+								    const float *up,
+								    float       *out,
+								    uint64_t     n)
+{
+	const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (gid >= n)
+		return;
+	const float g    = gate[gid];
+	const float gelu = 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)));
+	out[gid]         = gelu * up[gid];
+}
+
+/* out[r * dim + d] = (x[r * dim + d] - bias[d]) * scale[d]. In place (out == x) is safe. */
+extern "C" __global__ __launch_bounds__(256) void vision_standardize_f32(const float *x,
+									 const float *bias,
+									 const float *scale,
+									 float       *out,
+									 uint32_t     rows,
+									 uint32_t     dim)
+{
+	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(rows) * dim;
+	if (gid >= total)
+		return;
+	const uint32_t d = static_cast<uint32_t>(gid % dim);
+	out[gid]         = (x[gid] - bias[d]) * scale[d];
+}
+
+/* Per-tile trailing CLS append: [grid_t * patch_seg, dim] + cls_w[dim] -> [grid_t * (patch_seg + 1), dim]. */
+extern "C" __global__ __launch_bounds__(256) void vision_cls_append(const float *patches,
+								    const float *cls_w,
+								    float       *out,
+								    uint32_t     grid_t,
+								    uint32_t     patch_seg,
+								    uint32_t     dim)
+{
+	const uint32_t seg_len = patch_seg + 1u;
+	const uint64_t gid     = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total   = static_cast<uint64_t>(grid_t) * seg_len * dim;
+	if (gid >= total)
+		return;
+	const uint32_t d   = static_cast<uint32_t>(gid % dim);
+	const uint64_t tok = gid / dim;
+	const uint32_t t   = static_cast<uint32_t>(tok / seg_len);
+	const uint32_t s   = static_cast<uint32_t>(tok - static_cast<uint64_t>(t) * seg_len);
+	out[gid] = (s < patch_seg)
+			   ? patches[(static_cast<uint64_t>(t) * patch_seg + s) * dim + d]
+			   : cls_w[d];
+}
+
+/* Per-tile trailing CLS drop: [grid_t * (patch_seg + 1), dim] -> [grid_t * patch_seg, dim]. */
+extern "C" __global__ __launch_bounds__(256) void vision_cls_drop(const float *in,
+								  float       *out,
+								  uint32_t     grid_t,
+								  uint32_t     patch_seg,
+								  uint32_t     dim)
+{
+	const uint32_t seg_len = patch_seg + 1u;
+	const uint64_t gid     = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total   = static_cast<uint64_t>(grid_t) * patch_seg * dim;
+	if (gid >= total)
+		return;
+	const uint32_t d   = static_cast<uint32_t>(gid % dim);
+	const uint64_t tok = gid / dim;
+	const uint32_t t   = static_cast<uint32_t>(tok / patch_seg);
+	const uint32_t s   = static_cast<uint32_t>(tok - static_cast<uint64_t>(t) * patch_seg);
+	out[gid] = in[(static_cast<uint64_t>(t) * seg_len + s) * dim + d];
+}
+
+/*
+ * Llama 4 PixelShuffle: [grid_t, gh, gw, dim] -> [grid_t, gh / m, gw / m, m * m * dim]
+ * with row-major m * m block concat ((kh * m + kw) * dim + d).
+ */
+extern "C" __global__ __launch_bounds__(256) void vision_pixel_shuffle_2d(const float *in,
+									  float       *out,
+									  uint32_t     grid_t,
+									  uint32_t     gh,
+									  uint32_t     gw,
+									  uint32_t     m,
+									  uint32_t     dim)
+{
+	const uint32_t mm    = m * m;
+	const uint32_t mh    = gh / m;
+	const uint32_t mw    = gw / m;
+	const uint64_t row_w = static_cast<uint64_t>(mm) * dim;
+	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(grid_t) * mh * mw * row_w;
+	if (gid >= total)
+		return;
+	const uint32_t c    = static_cast<uint32_t>(gid % row_w);
+	uint64_t       rest = gid / row_w;
+	const uint32_t bw   = static_cast<uint32_t>(rest % mw);
+	rest /= mw;
+	const uint32_t bh = static_cast<uint32_t>(rest % mh);
+	const uint32_t t  = static_cast<uint32_t>(rest / mh);
+	const uint32_t kk = c / dim;
+	const uint32_t d  = c - kk * dim;
 	const uint32_t kh = kk / m;
 	const uint32_t kw = kk - kh * m;
 	out[gid] = in[((static_cast<uint64_t>(t) * gh + bh * m + kh) * gw + bw * m + kw) * dim + d];

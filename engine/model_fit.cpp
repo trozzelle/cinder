@@ -1123,8 +1123,14 @@ int inspect_model_footprint_store(const ModelStore &store,
 	out.routed_expert_bytes = routed_bytes;
 	out.shared_trunk_bytes  = sat_sub(total_bytes, routed_bytes);
 	out.has_vision          = store.has_vision_weights();
-	if (out.has_vision)
-		out.vision_bytes = vision_bytes + 128ull * 1024ull * 1024ull;
+	if (out.has_vision) {
+		uint64_t scratch_bytes = 128ull * 1024ull * 1024ull;
+		VisionConfig vcfg{};
+		if (store.parse_vision_config(vcfg, nullptr) == 0 &&
+		    (vcfg.arch == VisionArch::Gemma4 || vcfg.arch == VisionArch::Llama4))
+			scratch_bytes = 256ull * 1024ull * 1024ull;
+		out.vision_bytes = vision_bytes + scratch_bytes;
+	}
 	if (cfg.has_audio_vlm() && audio_vlm_bytes > 0u) {
 		out.vision_bytes += audio_vlm_bytes + 64ull * 1024ull * 1024ull;
 		out.has_vision = true;
@@ -1267,7 +1273,12 @@ int inspect_mmproj_vision_bytes(const std::string &mmproj_path, uint64_t &out_by
 		if (is_vision_canonical_name(name) || name.compare(0u, 2u, "v.") == 0 || name.compare(0u, 3u, "mm.") == 0)
 			vision_bytes += tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
 	});
-	out_bytes = vision_bytes + 128ull * 1024ull * 1024ull;
+	uint64_t scratch_bytes = 128ull * 1024ull * 1024ull;
+	VisionConfig vcfg{};
+	if (store->parse_vision_config(vcfg, nullptr) == 0 &&
+	    (vcfg.arch == VisionArch::Gemma4 || vcfg.arch == VisionArch::Llama4))
+		scratch_bytes = 256ull * 1024ull * 1024ull;
+	out_bytes = vision_bytes + scratch_bytes;
 	return 0;
 }
 

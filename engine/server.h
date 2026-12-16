@@ -19,6 +19,7 @@
 #define CINDER_ENGINE_SERVER_H
 
 #include "grammar.h"
+#include "responses_store.h"
 #include "scheduler.h"
 #include "thinking_budget.h"
 
@@ -76,6 +77,10 @@ struct ServerOptions {
 	uint32_t        idle_release_sec        = 0u; /* release the engine after this many idle seconds; the next request reloads it; 0 = never (--idle-release) */
 	std::string     port_file;   /* write the bound port here once the socket listens, remove it on stop() (--port-file) */
 	std::string     tool_call_parser        = "auto"; /* auto | none | hermes | qwen_xml | llama3 | inkling2 | glm_xml | kimi_k2 | mistral | deepseek | gemma | minimax */
+	std::string     slot_save_path; /* optional 0700 dir enabling POST /slots/{id}?action=save|restore (--slot-save-path) */
+	size_t          responses_store_max     = 1000u; /* max in-memory /v1/responses entries; 0 disables (--responses-store-max) */
+	size_t          responses_store_mb      = 64u;   /* max in-memory /v1/responses MiB (--responses-store-mb) */
+	uint32_t        responses_store_ttl_sec = 86400u; /* /v1/responses entry TTL in sec; 0 = no expiry (--responses-store-ttl) */
 };
 
 /*
@@ -146,6 +151,22 @@ private:
 		std::chrono::steady_clock::time_point at;
 	};
 
+	/* Shared wakeup coordinator used by enqueue_and_wait_many() for multi-choice (n > 1) requests. */
+	struct MultiJobWake {
+		std::mutex              mu;
+		std::condition_variable cv;
+		bool                    notified = false;
+
+		void notify()
+		{
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				notified = true;
+			}
+			cv.notify_all();
+		}
+	};
+
 	struct PendingJob {
 		GenerateRequest req;
 		RunStats        stats;
@@ -166,11 +187,19 @@ private:
 		std::atomic<bool> cancel_flag{false};
 		std::mutex      mu;
 		std::condition_variable cv;
+		std::shared_ptr<MultiJobWake> multi_wake;
 		std::deque<QueuedToken> token_queue;
 		std::deque<PrefillEvent> prefill_queue;
 		bool            done = false;
 		int             rc   = 0;
 		std::string     err;
+
+		void notify_waiters()
+		{
+			cv.notify_all();
+			if (multi_wake)
+				multi_wake->notify();
+		}
 	};
 
 	/*
@@ -250,6 +279,7 @@ private:
 	DualGpuEngine            engine_;
 	std::unique_ptr<WhisperEngine> whisper_engine_;
 	std::unique_ptr<Qwen3TtsEngine> tts_engine_;
+	std::unique_ptr<ResponsesStore> responses_store_;
 	std::thread              worker_thread_;
 	std::unique_ptr<scope::ScopeServer> scope_server_;
 	std::thread              accept_thread_;
@@ -399,8 +429,12 @@ private:
 	void record_job_metrics(const RunStats &st, uint64_t dur_us);
 
 	int  enqueue_and_wait(int fd,
-			     const std::shared_ptr<PendingJob> &job,
-			     std::string &reject_msg);
+			      const std::shared_ptr<PendingJob> &job,
+			      std::string &reject_msg);
+	int  enqueue_and_wait_many(int fd,
+				   std::vector<std::shared_ptr<PendingJob>> &jobs,
+				   std::string &reject_msg,
+				   const std::function<bool()> &on_keepalive = {});
 	int  enqueue_embed_and_wait(int fd,
 				   const std::shared_ptr<EmbedJob> &job,
 				   std::string &reject_msg);
@@ -484,6 +518,12 @@ private:
 	void handle_detokenize(int fd, const std::string &body);
 	void handle_responses(int fd, const std::string &body,
 			      const std::unordered_map<std::string, std::string> &headers);
+	void handle_responses_get(int fd, const std::string &id);
+	void handle_responses_delete(int fd, const std::string &id);
+	void handle_responses_input_items(int fd, const std::string &id, const std::string &query);
+	void handle_slots_list(int fd);
+	void handle_slot_action(int fd, const std::string &slot_id_str,
+	                        const std::string &query, const std::string &body);
 	void handle_loras_list(int fd);
 	void handle_loras_load(int fd, const std::string &body,
 	                       const std::unordered_map<std::string, std::string> &headers);
