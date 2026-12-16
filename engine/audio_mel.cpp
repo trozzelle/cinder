@@ -225,6 +225,68 @@ void fft_radix2_inplace(std::vector<Cpx> &x)
 	}
 }
 
+/* Precomputed bit-reversal and twiddle table for 512-point radix-2 FFT. */
+struct Fft512Plan {
+	uint16_t bitrev[512];
+	Cpx tw[256];
+
+	Fft512Plan()
+	{
+		for (uint32_t i = 0u; i < 512u; ++i) {
+			uint32_t r = 0u;
+			uint32_t x = i;
+			for (int b = 0; b < 9; ++b) {
+				r = (r << 1u) | (x & 1u);
+				x >>= 1u;
+			}
+			bitrev[i] = static_cast<uint16_t>(r);
+		}
+		for (uint32_t j = 0u; j < 256u; ++j) {
+			const double a = -2.0 * kPi * static_cast<double>(j) / 512.0;
+			tw[j] = {static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a))};
+		}
+	}
+
+	void real_power_512(const float frame[512], float out_power[257]) const
+	{
+		Cpx x[512];
+		for (uint32_t i = 0u; i < 512u; ++i)
+			x[i] = {frame[bitrev[i]], 0.0f};
+		for (uint32_t len = 2u; len <= 512u; len <<= 1u) {
+			const uint32_t half = len >> 1u;
+			const uint32_t step = 512u / len;
+			for (uint32_t i = 0u; i < 512u; i += len) {
+				for (uint32_t j = 0u; j < half; ++j) {
+					const Cpx u = x[i + j];
+					const Cpx v = c_mul(x[i + j + half], tw[j * step]);
+					x[i + j] = c_add(u, v);
+					x[i + j + half] = c_sub(u, v);
+				}
+			}
+		}
+		for (uint32_t k = 0u; k <= 256u; ++k)
+			out_power[k] = x[k].re * x[k].re + x[k].im * x[k].im;
+	}
+};
+
+const Fft512Plan &get_fft512_plan()
+{
+	static const Fft512Plan plan;
+	return plan;
+}
+
+/* Generic power-of-2 radix-2 FFT power spectrum for non-512 n_fft. */
+void real_power_radix2(const float *frame, uint32_t n_fft, float *out_power)
+{
+	std::vector<Cpx> x(n_fft);
+	for (uint32_t i = 0u; i < n_fft; ++i)
+		x[i] = {frame[i], 0.0f};
+	fft_radix2_inplace(x);
+	const uint32_t n_bins = n_fft / 2u + 1u;
+	for (uint32_t k = 0u; k < n_bins; ++k)
+		out_power[k] = x[k].re * x[k].re + x[k].im * x[k].im;
+}
+
 } /* namespace */
 
 int audio_build_slaney_mel_filters_range(uint32_t n_fft, uint32_t n_mels, uint32_t sample_rate,
@@ -642,6 +704,124 @@ int audio_compute_qwen3_spk_mel(const float *pcm, size_t n_samples, uint32_t sam
 				acc += frow[k] * mag_buf[k];
 			out_mel[static_cast<size_t>(m) * out_frames + t] =
 				std::log(std::max(acc, 1e-5f));
+		}
+	}
+	return 0;
+}
+
+int audio_compute_nemo_log_mel(const float *pcm, size_t n_samples, uint32_t sample_rate,
+                               uint32_t n_mels, uint32_t n_fft, uint32_t win_length,
+                               uint32_t hop_length, float preemph, float log_zero_guard_value,
+                               bool normalize_per_feature, bool periodic_window,
+                               std::vector<float> &out_mel, uint32_t &out_frames, std::string *err,
+                               bool apply_log)
+{
+	out_mel.clear();
+	out_frames = 0u;
+	if (!pcm && n_samples > 0u)
+		return fail(err, "null PCM buffer with non-zero length");
+	if ((n_fft & (n_fft - 1u)) != 0u)
+		return fail(err, "n_fft must be a power of 2 for radix-2 STFT");
+	if (win_length == 0u || win_length > n_fft)
+		return fail(err, "win_length must be in [1, n_fft]");
+	if (hop_length == 0u || hop_length > 16384u)
+		return fail(err, "hop_length must be in [1, 16384]");
+	if (!std::isfinite(preemph) || preemph < 0.0f || preemph >= 1.0f)
+		return fail(err, "preemph must be in [0.0, 1.0)");
+	if (!std::isfinite(log_zero_guard_value) || log_zero_guard_value <= 0.0f)
+		return fail(err, "log_zero_guard_value must be finite and > 0");
+
+	std::vector<float> filters;
+	const int frc = audio_build_slaney_mel_filters(n_fft, n_mels, sample_rate, filters, err);
+	if (frc != 0)
+		return frc;
+
+	if (n_samples == 0u)
+		return 0;
+
+	const uint64_t frames_u64 = n_samples / static_cast<uint64_t>(hop_length) + 1ull;
+	if (frames_u64 > 65536ull)
+		return fail(err, "NeMo log-Mel frame count exceeds limit");
+	out_frames = static_cast<uint32_t>(frames_u64);
+
+	const size_t pad = static_cast<size_t>(n_fft / 2u);
+	const uint32_t n_bins = n_fft / 2u + 1u;
+
+	/* Center constant zero-padding + pre-emphasis (x[0], x[t] - preemph * x[t - 1]). */
+	std::vector<float> padded(n_samples + 2u * pad, 0.0f);
+	float prev = std::isfinite(pcm[0]) ? pcm[0] : 0.0f;
+	padded[pad] = prev;
+	for (size_t i = 1u; i < n_samples; ++i) {
+		const float cur = std::isfinite(pcm[i]) ? pcm[i] : 0.0f;
+		padded[pad + i] = cur - preemph * prev;
+		prev = cur;
+	}
+
+	/* Hann window of win_length samples (periodic or symmetric). */
+	std::vector<float> hann(win_length, 0.0f);
+	if (win_length == 1u) {
+		hann[0] = 1.0f;
+	} else {
+		const double denom = periodic_window ? static_cast<double>(win_length)
+		                                     : static_cast<double>(win_length - 1u);
+		for (uint32_t n = 0u; n < win_length; ++n) {
+			hann[n] = static_cast<float>(
+				0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(n) / denom)));
+		}
+	}
+
+	const size_t win_off = static_cast<size_t>((n_fft - win_length) / 2u);
+	out_mel.assign(static_cast<size_t>(n_mels) * out_frames, 0.0f);
+	std::vector<float> frame_buf(n_fft, 0.0f);
+	std::vector<float> power_buf(n_bins, 0.0f);
+	const Fft512Plan *plan512 = (n_fft == 512u) ? &get_fft512_plan() : nullptr;
+
+	for (uint32_t t = 0u; t < out_frames; ++t) {
+		std::fill(frame_buf.begin(), frame_buf.end(), 0.0f);
+		const size_t base = static_cast<size_t>(t) * hop_length + win_off;
+		for (uint32_t n = 0u; n < win_length; ++n)
+			frame_buf[win_off + n] = padded[base + n] * hann[n];
+
+		if (plan512)
+			plan512->real_power_512(frame_buf.data(), power_buf.data());
+		else
+			real_power_radix2(frame_buf.data(), n_fft, power_buf.data());
+
+		for (uint32_t m = 0u; m < n_mels; ++m) {
+			const float *frow = &filters[static_cast<size_t>(m) * n_bins];
+			float acc = 0.0f;
+			for (uint32_t k = 0u; k < n_bins; ++k)
+				acc += frow[k] * power_buf[k];
+			if (acc < 0.0f)
+				acc = 0.0f;
+			const float val = apply_log ? std::log(acc + log_zero_guard_value) : acc;
+			out_mel[static_cast<size_t>(m) * out_frames + t] = val;
+		}
+	}
+
+	if (normalize_per_feature) {
+		for (uint32_t m = 0u; m < n_mels; ++m) {
+			float *row = &out_mel[static_cast<size_t>(m) * out_frames];
+			if (out_frames <= 1u) {
+				row[0] = 0.0f;
+				continue;
+			}
+			double mean = 0.0;
+			for (uint32_t t = 0u; t < out_frames; ++t)
+				mean += static_cast<double>(row[t]);
+			mean /= static_cast<double>(out_frames);
+
+			double sq_sum = 0.0;
+			for (uint32_t t = 0u; t < out_frames; ++t) {
+				const double diff = static_cast<double>(row[t]) - mean;
+				sq_sum += diff * diff;
+			}
+			const double var = sq_sum / static_cast<double>(out_frames - 1u);
+			const double inv_std = 1.0 / (std::sqrt(var) + 1e-5);
+			for (uint32_t t = 0u; t < out_frames; ++t) {
+				row[t] = static_cast<float>((static_cast<double>(row[t]) - mean) *
+				                            inv_std);
+			}
 		}
 	}
 	return 0;

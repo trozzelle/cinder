@@ -13,10 +13,13 @@
 #include "model_alias.h"
 #include "model_fit.h"
 #include "model_store.h"
+#include "parakeet_backend.h"
+#include "parakeet_model.h"
 #include "qwen3_tts_model.h"
 #include "scheduler.h"
 #include "scope_steer.h"
 #include "scope_store.h"
+#include "stt_engine.h"
 #include "tts_backend.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
@@ -122,13 +125,13 @@ void print_usage(const char *prog)
 		"                              requires an audio-capable VLM (Gemma 4 E2B/E4B or "
 		"Qwen2.5-Omni))\n"
 		"  --audio <path>              Transcribe or translate an audio/video file using a "
-		"Whisper model\n"
-		"  --language <code>           Force Whisper language (ISO-639-1 code or name; "
+		"Whisper or Parakeet STT model\n"
+		"  --language <code>           Force STT language (ISO-639-1 code or name; "
 		"default: auto-detect)\n"
-		"  --translate                 Translate Whisper output to English\n"
-		"  --audio-format <fmt>        Whisper output format: text | json | verbose_json | "
+		"  --translate                 Translate speech to English (Whisper only)\n"
+		"  --audio-format <fmt>        STT output format: text | json | verbose_json | "
 		"srt | vtt (default: text)\n"
-		"  --output <path>             Write Whisper transcription output to a file\n"
+		"  --output <path>             Write STT transcription output to a file\n"
 		"  --max-audio-bytes <N>       Max raw audio file size in bytes (default: "
 		"26214400)\n"
 		"  --max-audio-seconds <N>     Max decoded audio duration in seconds (default: "
@@ -212,7 +215,19 @@ void print_usage(const char *prog)
 		"  --cached-state-format <fmt> Cached snapshot recurrent state format: auto | fp32 "
 		"| bf16 | q8_0 (default: auto)\n"
 		"  --kv-pool-tokens <N>        Paged KV pool capacity per backend in tokens (0 = "
-		"auto)\n\n"
+		"auto)\n"
+		"  --kv-pool-grow              Enable dynamic layer-by-layer KV pool growth "
+		"(default)\n"
+		"  --no-kv-pool-grow           Disable dynamic KV pool growth (pre-allocate full "
+		"pool)\n"
+		"  --kv-swap-ram-mb <N>        Host-RAM cap in MiB for preempted slot snapshots "
+		"when disk swap is enabled (default: 2048)\n"
+		"  --kv-swap-disk-mb <N>       Ephemeral NVMe KV swap cap in MiB for preempted "
+		"slots (default: 0 = disabled)\n"
+		"  --kv-swap-dir <PATH>        Ephemeral NVMe KV swap directory (default: "
+		"$CINDER_KV_SWAP_DIR or ~/.cache/cinder/kv-swap)\n"
+		"  --kv-swap-disk-writes-gb <N> Rolling 24h SSD write-wear cap in GiB for KV swap "
+		"(default: 40, 0 = unlimited)\n\n"
 		"Fabric & Diagnostics:\n"
 		"  --wire-f32                  Transfer FP32 hidden states instead of FP16\n"
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
@@ -281,6 +296,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "minimax_m2";
 	case ArchKind::Cohere:
 		return "cohere";
+	case ArchKind::Parakeet:
+		return "parakeet";
 	}
 
 	return "unknown";
@@ -318,6 +335,20 @@ bool raw_image_marker(const Tokenizer &tok, const VisionConfig &vcfg, std::vecto
 		if (image_id < 0) image_id = first_special_id(tok, {"<image_soft_token>", "<start_of_image>"});
 		if (start_id < 0) start_id = first_special_id(tok, {"<start_of_image>"});
 		if (end_id < 0)   end_id   = first_special_id(tok, {"<end_of_image>"});
+		break;
+	case VisionArch::Gemma4:
+		if (image_id < 0)
+			image_id = first_special_id(
+				tok, {"<|image|>", "<image_soft_token>", "<start_of_image>"});
+		if (start_id < 0)
+			start_id = first_special_id(tok, {"<|image>", "<start_of_image>"});
+		if (end_id < 0)
+			end_id = first_special_id(tok, {"<image|>", "<end_of_image>"});
+		break;
+	case VisionArch::Llama4:
+		if (image_id < 0)
+			image_id = first_special_id(tok, {"<|image|>"});
+		start_id = end_id = -1;
 		break;
 	default:
 		break;
@@ -724,7 +755,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* Detect dedicated Whisper STT checkpoints (or explicit --audio). */
+	/* Detect dedicated Whisper / Parakeet STT checkpoints (or explicit --audio). */
 	{
 		std::unique_ptr<ModelStore> probe_store;
 		std::string perr;
@@ -733,11 +764,22 @@ int main(int argc, char **argv)
 		    probe_store) {
 			ModelConfig probe_cfg{};
 			if (probe_store->parse_model_config(probe_cfg, &perr) == 0) {
-				if (probe_cfg.is_whisper()) {
+				if (probe_cfg.is_stt()) {
+					const char *stt_label =
+						probe_cfg.is_parakeet() ? "Parakeet" : "Whisper";
 					if (audio_path.empty()) {
 						std::fprintf(stderr,
-						             "Error: Whisper speech-to-text models "
-						             "require --audio <path>\n");
+						             "Error: %s speech-to-text models "
+						             "require --audio <path>\n",
+						             stt_label);
+						return 2;
+					}
+					if (probe_cfg.is_parakeet() && audio_translate) {
+						std::fprintf(
+							stderr,
+							"Error: Parakeet speech-to-text models "
+							"do not support --translate (use "
+							"transcription only)\n");
 						return 2;
 					}
 					std::string norm_lang;
@@ -745,50 +787,54 @@ int main(int argc, char **argv)
 						norm_lang =
 							whisper_normalize_language(audio_language);
 						if (norm_lang.empty()) {
-							std::fprintf(stderr,
-							             "Error: unsupported Whisper "
-							             "language '%s'\n",
-							             audio_language.c_str());
-							return 2;
+							if (probe_cfg.is_whisper()) {
+								std::fprintf(
+									stderr,
+									"Error: unsupported "
+									"Whisper language "
+									"'%s'\n",
+									audio_language.c_str());
+								return 2;
+							}
+							norm_lang = audio_language;
 						}
 					}
-					std::unique_ptr<ModelStore> wstore;
-					std::string werr;
-					if (open_model_store(opts.model_path, wstore, &werr) != 0 ||
-					    !wstore) {
-						std::fprintf(stderr,
-						             "Error opening Whisper model: %s\n",
-						             werr.c_str());
+					std::unique_ptr<ModelStore> sstore;
+					std::string serr;
+					if (open_model_store(opts.model_path, sstore, &serr) != 0 ||
+					    !sstore) {
+						std::fprintf(stderr, "Error opening %s model: %s\n",
+						             stt_label, serr.c_str());
 						return 1;
 					}
-					ModelConfig wcfg{};
-					if (wstore->parse_model_config(wcfg, &werr) != 0 ||
-					    !wcfg.is_whisper()) {
+					ModelConfig scfg{};
+					if (sstore->parse_model_config(scfg, &serr) != 0 ||
+					    !scfg.is_stt()) {
 						std::fprintf(stderr,
-						             "Error parsing Whisper config: %s\n",
-						             werr.c_str());
+						             "Error parsing %s config: %s\n",
+						             stt_label, serr.c_str());
 						return 1;
 					}
 					Tokenizer wtok;
-					if (wstore->load_tokenizer(wtok, &werr) != 0) {
+					if (scfg.is_whisper() &&
+					    sstore->load_tokenizer(wtok, &serr) != 0) {
 						std::fprintf(
 							stderr,
 							"Error loading Whisper tokenizer: %s\n",
-							werr.c_str());
+							serr.c_str());
 						return 1;
 					}
 					ExecMode chosen = opts.mode;
 					if (opts.auto_mode) {
 						ModelFootprint fp{};
 						const int frc = inspect_model_footprint_store(
-							*wstore, wcfg, opts.kv_type_k,
+							*sstore, scfg, opts.kv_type_k,
 							opts.kv_type_v, fp);
 						if (frc != 0) {
-							std::fprintf(
-								stderr,
-								"Error inspecting Whisper model "
-								"footprint (%d)\n",
-								frc);
+							std::fprintf(stderr,
+							             "Error inspecting %s model "
+							             "footprint (%d)\n",
+							             stt_label, frc);
 							return 1;
 						}
 						FitRequest freq{};
@@ -811,9 +857,9 @@ int main(int argc, char **argv)
 						if (!plan.fits) {
 							std::string reason = plan.reason;
 							if (reason.empty()) {
-								reason = "Whisper model does not ";
-								reason += "fit available device ";
-								reason += "memory";
+								reason = std::string(stt_label) +
+								         " model does not fit "
+								         "available device memory";
 							}
 							std::fprintf(stderr, "Error: %s\n",
 							             reason.c_str());
@@ -821,60 +867,100 @@ int main(int argc, char **argv)
 						}
 						chosen = static_cast<ExecMode>(plan.chosen_mode);
 					}
-					std::unique_ptr<WhisperBackend> wb;
-					if (chosen == ExecMode::SingleCpu) {
-						wb = create_cpu_whisper_backend();
-					} else if (chosen == ExecMode::SingleMetal) {
-						wb = create_metal_whisper_backend();
-					} else if (chosen == ExecMode::SingleHip) {
-						wb = create_hip_whisper_backend();
+					std::unique_ptr<SttEngine> stt_eng;
+					if (scfg.is_parakeet()) {
+						std::unique_ptr<ParakeetBackend> pb;
+						if (chosen == ExecMode::SingleCpu) {
+							pb = create_cpu_parakeet_backend();
+						} else if (chosen == ExecMode::SingleMetal) {
+							pb = create_metal_parakeet_backend();
+						} else if (chosen == ExecMode::SingleHip) {
+							pb = create_hip_parakeet_backend();
+						} else {
+							std::fprintf(
+								stderr,
+								"Error: Parakeet models support "
+								"only single-cpu, single-metal, "
+								"and single-hip (got %s)\n",
+								exec_mode_name(chosen));
+							return 2;
+						}
+						if (!pb ||
+						    pb->init(*sstore, scfg.parakeet, &serr) != 0) {
+							std::fprintf(stderr,
+							             "Error initializing Parakeet "
+							             "backend: %s\n",
+							             serr.c_str());
+							return 1;
+						}
+						auto peng = std::make_unique<ParakeetEngine>();
+						if (peng->init(std::move(pb), scfg.parakeet,
+						               &serr) != 0) {
+							std::fprintf(stderr,
+							             "Error initializing Parakeet "
+							             "engine: %s\n",
+							             serr.c_str());
+							return 1;
+						}
+						stt_eng = std::move(peng);
 					} else {
-						std::fprintf(
-							stderr,
-							"Error: Whisper models support only "
-							"single-cpu, single-metal, and single-hip "
-							"(got %s)\n",
-							exec_mode_name(chosen));
-						return 2;
-					}
-					if (!wb || wb->init(*wstore, wcfg.whisper, &werr) != 0) {
-						std::fprintf(
-							stderr,
-							"Error initializing Whisper backend: %s\n",
-							werr.c_str());
-						return 1;
-					}
-					WhisperEngine weng;
-					if (weng.init(std::move(wb), wcfg.whisper, std::move(wtok),
-					              &werr) != 0) {
-						std::fprintf(
-							stderr,
-							"Error initializing Whisper engine: %s\n",
-							werr.c_str());
-						return 1;
+						std::unique_ptr<WhisperBackend> wb;
+						if (chosen == ExecMode::SingleCpu) {
+							wb = create_cpu_whisper_backend();
+						} else if (chosen == ExecMode::SingleMetal) {
+							wb = create_metal_whisper_backend();
+						} else if (chosen == ExecMode::SingleHip) {
+							wb = create_hip_whisper_backend();
+						} else {
+							std::fprintf(
+								stderr,
+								"Error: Whisper models support "
+								"only single-cpu, single-metal, "
+								"and single-hip (got %s)\n",
+								exec_mode_name(chosen));
+							return 2;
+						}
+						if (!wb ||
+						    wb->init(*sstore, scfg.whisper, &serr) != 0) {
+							std::fprintf(stderr,
+							             "Error initializing Whisper "
+							             "backend: %s\n",
+							             serr.c_str());
+							return 1;
+						}
+						auto weng = std::make_unique<WhisperEngine>();
+						if (weng->init(std::move(wb), scfg.whisper,
+						               std::move(wtok), &serr) != 0) {
+							std::fprintf(stderr,
+							             "Error initializing Whisper "
+							             "engine: %s\n",
+							             serr.c_str());
+							return 1;
+						}
+						stt_eng = std::move(weng);
 					}
 					AudioDecodeOptions dopt{};
-					dopt.target_sample_rate = wcfg.whisper.sample_rate;
+					dopt.target_sample_rate = stt_eng->sample_rate();
 					dopt.max_raw_bytes = opts.max_audio_bytes;
 					dopt.max_duration_sec = opts.max_audio_seconds;
 					DecodedAudio audio{};
-					if (audio_decode_file(audio_path, dopt, audio, &werr) !=
+					if (audio_decode_file(audio_path, dopt, audio, &serr) !=
 					    0) {
 						std::fprintf(stderr,
 						             "Error decoding audio '%s': %s\n",
-						             audio_path.c_str(), werr.c_str());
+						             audio_path.c_str(), serr.c_str());
 						return 1;
 					}
-					WhisperRequest wreq{};
-					wreq.language = norm_lang;
-					wreq.prompt = prompt_explicit ? prompt : std::string();
-					wreq.translate = audio_translate;
-					wreq.temperature = opts.temperature;
-					wreq.seed = opts.seed;
+					SttRequest sreq{};
+					sreq.language = norm_lang;
+					sreq.prompt = prompt_explicit ? prompt : std::string();
+					sreq.translate = audio_translate;
+					sreq.temperature = opts.temperature;
+					sreq.seed = opts.seed;
 					const bool stream_stdout = (audio_format == "text" &&
 					                            audio_output_path.empty());
 					if (stream_stdout) {
-						wreq.on_text_delta = [](std::string_view delta) {
+						sreq.on_text_delta = [](std::string_view delta) {
 							if (!delta.empty()) {
 								std::fwrite(delta.data(), 1u,
 								            delta.size(), stdout);
@@ -883,12 +969,12 @@ int main(int argc, char **argv)
 							return true;
 						};
 					}
-					WhisperResult wres{};
-					if (weng.transcribe(audio.pcm.data(), audio.pcm.size(),
-					                    wreq, wres, &werr) != 0) {
+					SttResult sres{};
+					if (stt_eng->transcribe(audio.pcm.data(), audio.pcm.size(),
+					                        sreq, sres, &serr) != 0) {
 						std::fprintf(stderr,
 						             "Error transcribing audio: %s\n",
-						             werr.c_str());
+						             serr.c_str());
 						return 1;
 					}
 					if (stream_stdout) {
@@ -898,16 +984,16 @@ int main(int argc, char **argv)
 					}
 					std::string formatted;
 					if (audio_format == "json")
-						formatted = whisper_format_json(wres) + "\n";
+						formatted = whisper_format_json(sres) + "\n";
 					else if (audio_format == "verbose_json")
 						formatted =
-							whisper_format_verbose_json(wres) + "\n";
+							whisper_format_verbose_json(sres) + "\n";
 					else if (audio_format == "srt")
-						formatted = whisper_format_srt(wres);
+						formatted = whisper_format_srt(sres);
 					else if (audio_format == "vtt")
-						formatted = whisper_format_vtt(wres);
+						formatted = whisper_format_vtt(sres);
 					else
-						formatted = whisper_format_text(wres);
+						formatted = whisper_format_text(sres);
 					if (!audio_output_path.empty()) {
 						std::ofstream outf(audio_output_path,
 						                   std::ios::binary |
@@ -938,8 +1024,8 @@ int main(int argc, char **argv)
 				} else if (probe_cfg.is_tts()) {
 					if (!audio_path.empty()) {
 						std::fprintf(stderr,
-						             "Error: --audio requires a Whisper "
-						             "speech-to-text model\n");
+						             "Error: --audio requires a Whisper or "
+						             "Parakeet speech-to-text model\n");
 						return 2;
 					}
 					if (!tts_text.empty() && !tts_file.empty()) {
@@ -1217,8 +1303,8 @@ int main(int argc, char **argv)
 				} else if (!audio_path.empty()) {
 					std::fprintf(
 						stderr,
-						"Error: --audio requires a Whisper speech-to-text "
-						"model\n");
+						"Error: --audio requires a Whisper or Parakeet "
+						"speech-to-text model\n");
 					return 2;
 				} else if (!tts_text.empty() || !tts_file.empty()) {
 					std::fprintf(

@@ -79,8 +79,10 @@ struct DevVec {
 };
 
 struct DevBlock {
-	DevVec ln1_w, ln1_b, qkv_b, attn_out_b, ln2_w, ln2_b, fc1_b, gate_b, up_b, fc2_b;
+	DevVec ln1_w, ln1_b, post_attn_ln_w, qkv_b, q_norm_w, k_norm_w, attn_out_b, ln2_w, ln2_b,
+		post_ffn_ln_w, fc1_b, gate_b, up_b, fc2_b;
 	DevMat qkv, attn_out, fc1, gate, up, fc2;
+	VisionClipBounds clip_q, clip_k, clip_v, clip_o, clip_gate, clip_up, clip_down;
 };
 
 struct DevMerger {
@@ -93,33 +95,41 @@ struct DevMerger {
 };
 
 struct Psos {
-	id<MTLComputePipelineState> gemm        = nil;
-	id<MTLComputePipelineState> layernorm   = nil;
-	id<MTLComputePipelineState> rmsnorm     = nil;
-	id<MTLComputePipelineState> rope        = nil;
-	id<MTLComputePipelineState> attn        = nil;
-	id<MTLComputePipelineState> gelu_tanh   = nil;
-	id<MTLComputePipelineState> gelu_exact  = nil;
-	id<MTLComputePipelineState> swiglu      = nil;
-	id<MTLComputePipelineState> add         = nil;
-	id<MTLComputePipelineState> pool        = nil;
-	id<MTLComputePipelineState> unfold      = nil;
+	id<MTLComputePipelineState> gemm = nil;
+	id<MTLComputePipelineState> layernorm = nil;
+	id<MTLComputePipelineState> rmsnorm = nil;
+	id<MTLComputePipelineState> qkv_rmsnorm = nil;
+	id<MTLComputePipelineState> rope = nil;
+	id<MTLComputePipelineState> attn = nil;
+	id<MTLComputePipelineState> gelu_tanh = nil;
+	id<MTLComputePipelineState> gelu_exact = nil;
+	id<MTLComputePipelineState> swiglu = nil;
+	id<MTLComputePipelineState> geglu_tanh = nil;
+	id<MTLComputePipelineState> clamp = nil;
+	id<MTLComputePipelineState> standardize = nil;
+	id<MTLComputePipelineState> cls_append = nil;
+	id<MTLComputePipelineState> cls_drop = nil;
+	id<MTLComputePipelineState> add = nil;
+	id<MTLComputePipelineState> pool = nil;
+	id<MTLComputePipelineState> unfold = nil;
+	id<MTLComputePipelineState> pixel_shuffle = nil;
 };
 
 struct Scratch {
-	id<MTLBuffer> patches = nil; /* [N, patch_dim] */
-	id<MTLBuffer> x       = nil; /* [N, D] residual stream */
-	id<MTLBuffer> tmp     = nil; /* [N, D] */
-	id<MTLBuffer> qkv     = nil; /* [N, 3D] */
-	id<MTLBuffer> ctx     = nil; /* [N, D] */
-	id<MTLBuffer> proj    = nil; /* [N, D] */
-	id<MTLBuffer> h1      = nil; /* [N, I] */
-	id<MTLBuffer> h2      = nil; /* [N, I] (SwiGLU only) */
-	id<MTLBuffer> pos     = nil; /* [N, D] */
-	id<MTLBuffer> hidx    = nil; /* [N] uint32 */
-	id<MTLBuffer> widx    = nil; /* [N] uint32 */
-	size_t        cap_n   = 0u;
-	size_t        cap_pd  = 0u;
+	id<MTLBuffer> patches = nil;   /* [N_patch, patch_dim] */
+	id<MTLBuffer> x = nil;         /* [N_enc, D] residual stream */
+	id<MTLBuffer> tmp = nil;       /* [N_enc, D] */
+	id<MTLBuffer> qkv = nil;       /* [N_enc, 3D] */
+	id<MTLBuffer> ctx = nil;       /* [N_enc, D] */
+	id<MTLBuffer> proj = nil;      /* [N_enc, D] */
+	id<MTLBuffer> h1 = nil;        /* [N_enc, I] */
+	id<MTLBuffer> h2 = nil;        /* [N_enc, I] (gated FFN only) */
+	id<MTLBuffer> clamp_tmp = nil; /* [N_enc, max(D, I)] (clipped linears only) */
+	id<MTLBuffer> pos = nil;       /* [N_enc, D] */
+	id<MTLBuffer> hidx = nil;      /* [N_enc] uint32 */
+	id<MTLBuffer> widx = nil;      /* [N_enc] uint32 */
+	size_t cap_n = 0u;
+	size_t cap_pd = 0u;
 };
 
 class MetalVisionBackend final : public VisionBackend {
@@ -299,14 +309,21 @@ private:
 			{"vision_gemm_f16", &Psos::gemm},
 			{"vision_layernorm", &Psos::layernorm},
 			{"vision_rmsnorm", &Psos::rmsnorm},
+			{"vision_qkv_rmsnorm_f32", &Psos::qkv_rmsnorm},
 			{"vision_rope_2d", &Psos::rope},
 			{"vision_flash_attn_bidir", &Psos::attn},
 			{"vision_gelu_tanh", &Psos::gelu_tanh},
 			{"vision_gelu_exact", &Psos::gelu_exact},
 			{"vision_swiglu", &Psos::swiglu},
+			{"vision_geglu_tanh", &Psos::geglu_tanh},
+			{"vision_clamp_f32", &Psos::clamp},
+			{"vision_standardize_f32", &Psos::standardize},
+			{"vision_cls_append", &Psos::cls_append},
+			{"vision_cls_drop", &Psos::cls_drop},
 			{"vision_add_residual", &Psos::add},
 			{"vision_avg_pool_2d", &Psos::pool},
 			{"vision_spatial_unfold", &Psos::unfold},
+			{"vision_pixel_shuffle_2d", &Psos::pixel_shuffle},
 		};
 		for (const Spec &s : specs) {
 			psos_.*(s.slot) = make_pso(s.name);
@@ -319,10 +336,13 @@ private:
 	void shutdown()
 	{
 		@autoreleasepool {
-			id<MTLComputePipelineState> *all[] = {&psos_.gemm, &psos_.layernorm, &psos_.rmsnorm,
-							      &psos_.rope, &psos_.attn, &psos_.gelu_tanh,
-							      &psos_.gelu_exact, &psos_.swiglu, &psos_.add,
-							      &psos_.pool, &psos_.unfold};
+			id<MTLComputePipelineState> *all[] = {
+				&psos_.gemm,        &psos_.layernorm,  &psos_.rmsnorm,
+				&psos_.qkv_rmsnorm, &psos_.rope,       &psos_.attn,
+				&psos_.gelu_tanh,   &psos_.gelu_exact, &psos_.swiglu,
+				&psos_.geglu_tanh,  &psos_.clamp,      &psos_.standardize,
+				&psos_.cls_append,  &psos_.cls_drop,   &psos_.add,
+				&psos_.pool,        &psos_.unfold,     &psos_.pixel_shuffle};
 			for (auto *p : all)
 				release_pso(*p);
 			release_buf(dummy_);
@@ -414,6 +434,8 @@ private:
 		const uint32_t pd = w.cfg.patch_input_dim();
 		int rc = up_mat(w.patch_w, pd, patch_w_);
 		if (rc == 0) rc = up_vec(w.patch_b, patch_b_);
+		if (rc == 0)
+			rc = up_vec(w.class_embed_w, class_embed_);
 		if (rc == 0) rc = up_vec(w.pre_ln_w, pre_ln_w_);
 		if (rc == 0) rc = up_vec(w.pre_ln_b, pre_ln_b_);
 		if (rc == 0 && (patch_w_.rows != D))
@@ -424,10 +446,18 @@ private:
 			DevBlock                 &d = blocks_[l];
 			rc = up_vec(s.ln1_w, d.ln1_w);
 			if (rc == 0) rc = up_vec(s.ln1_b, d.ln1_b);
+			if (rc == 0)
+				rc = up_vec(s.post_attn_ln_w, d.post_attn_ln_w);
 			if (rc == 0) rc = up_vec(s.qkv_b, d.qkv_b);
+			if (rc == 0)
+				rc = up_vec(s.q_norm_w, d.q_norm_w);
+			if (rc == 0)
+				rc = up_vec(s.k_norm_w, d.k_norm_w);
 			if (rc == 0) rc = up_vec(s.attn_out_b, d.attn_out_b);
 			if (rc == 0) rc = up_vec(s.ln2_w, d.ln2_w);
 			if (rc == 0) rc = up_vec(s.ln2_b, d.ln2_b);
+			if (rc == 0)
+				rc = up_vec(s.post_ffn_ln_w, d.post_ffn_ln_w);
 			if (rc == 0) rc = up_vec(s.mlp_fc1_b, d.fc1_b);
 			if (rc == 0) rc = up_vec(s.mlp_gate_b, d.gate_b);
 			if (rc == 0) rc = up_vec(s.mlp_up_b, d.up_b);
@@ -438,12 +468,20 @@ private:
 			if (rc == 0) rc = up_mat(s.mlp_gate_w, D, d.gate);
 			if (rc == 0) rc = up_mat(s.mlp_up_w, D, d.up);
 			if (rc == 0) rc = up_mat(s.mlp_fc2_w, I, d.fc2);
+			d.clip_q = s.clip_q;
+			d.clip_k = s.clip_k;
+			d.clip_v = s.clip_v;
+			d.clip_o = s.clip_o;
+			d.clip_gate = s.clip_gate;
+			d.clip_up = s.clip_up;
+			d.clip_down = s.clip_down;
 			if (rc == 0 && (d.qkv.rows != 3u * D || d.attn_out.rows != D || d.fc2.rows != D))
 				rc = -EINVAL;
 		}
 		if (rc == 0) rc = up_vec(w.post_ln_w, post_ln_w_);
 		if (rc == 0) rc = up_vec(w.post_ln_b, post_ln_b_);
-		if (rc == 0 && w.cfg.projector_kind != VisionProjectorKind::SigLipAvgPoolRms)
+		if (rc == 0 && w.cfg.projector_kind != VisionProjectorKind::SigLipAvgPoolRms &&
+		    w.cfg.projector_kind != VisionProjectorKind::Gemma4PoolRmsProj)
 			rc = up_merger(w.merger, merger_);
 		mergers_ds_.resize(w.deepstack_mergers.size());
 		for (size_t i = 0u; rc == 0 && i < w.deepstack_mergers.size(); i++)
@@ -451,7 +489,19 @@ private:
 		if (rc == 0) rc = up_mat(w.pixtral_patch_merger_w, D * w.cfg.spatial_merge_size * w.cfg.spatial_merge_size,
 					 pixtral_patch_merger_);
 		if (rc == 0) rc = up_vec(w.soft_emb_norm_w, soft_emb_norm_);
+		if (rc == 0)
+			rc = up_vec(w.std_bias_w, std_bias_);
+		if (rc == 0)
+			rc = up_vec(w.std_scale_w, std_scale_);
 		if (rc == 0) rc = up_mat(w.input_proj_w, D, input_proj_);
+		if (rc == 0 && !w.llama4_proj_w.empty()) {
+			if (merger_.out_dim == 0u ||
+			    w.llama4_proj_w.size() !=
+			            static_cast<size_t>(w.cfg.out_hidden_size) * merger_.out_dim)
+				rc = -EINVAL;
+			else
+				rc = up_mat(w.llama4_proj_w, merger_.out_dim, llama4_proj_);
+		}
 		return rc;
 	}
 
@@ -477,11 +527,15 @@ private:
 		@autoreleasepool {
 			release_mat(patch_w_);
 			release_vec(patch_b_);
+			release_vec(class_embed_);
 			release_vec(pre_ln_w_);
 			release_vec(pre_ln_b_);
 			for (DevBlock &b : blocks_) {
-				DevVec *vecs[] = {&b.ln1_w, &b.ln1_b, &b.qkv_b, &b.attn_out_b, &b.ln2_w,
-						  &b.ln2_b, &b.fc1_b, &b.gate_b, &b.up_b, &b.fc2_b};
+				DevVec *vecs[] = {&b.ln1_w,         &b.ln1_b,    &b.post_attn_ln_w,
+				                  &b.qkv_b,         &b.q_norm_w, &b.k_norm_w,
+				                  &b.attn_out_b,    &b.ln2_w,    &b.ln2_b,
+				                  &b.post_ffn_ln_w, &b.fc1_b,    &b.gate_b,
+				                  &b.up_b,          &b.fc2_b};
 				for (DevVec *v : vecs)
 					release_vec(*v);
 				DevMat *mats[] = {&b.qkv, &b.attn_out, &b.fc1, &b.gate, &b.up, &b.fc2};
@@ -497,7 +551,10 @@ private:
 			mergers_ds_.clear();
 			release_mat(pixtral_patch_merger_);
 			release_vec(soft_emb_norm_);
+			release_vec(std_bias_);
+			release_vec(std_scale_);
 			release_mat(input_proj_);
+			release_mat(llama4_proj_);
 			release_buf(rope_inv_buf_);
 		}
 	}
@@ -505,9 +562,11 @@ private:
 	void release_scratch()
 	{
 		@autoreleasepool {
-			id<MTLBuffer> *bufs[] = {&scratch_.patches, &scratch_.x, &scratch_.tmp, &scratch_.qkv,
-						 &scratch_.ctx, &scratch_.proj, &scratch_.h1, &scratch_.h2,
-						 &scratch_.pos, &scratch_.hidx, &scratch_.widx};
+			id<MTLBuffer> *bufs[] = {
+				&scratch_.patches, &scratch_.x,    &scratch_.tmp,
+				&scratch_.qkv,     &scratch_.ctx,  &scratch_.proj,
+				&scratch_.h1,      &scratch_.h2,   &scratch_.clamp_tmp,
+				&scratch_.pos,     &scratch_.hidx, &scratch_.widx};
 			for (auto *b : bufs)
 				release_buf(*b);
 			scratch_.cap_n  = 0u;
@@ -660,19 +719,86 @@ private:
 
 	id<MTLBuffer> or_dummy(const DevVec &v) const { return v.buf != nil ? v.buf : dummy_; }
 
-	/* C[M, W.rows] = A[M, W.cols] x W^T (+ bias) */
-	void gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, const DevMat &W, const DevVec &bias,
-		  id<MTLBuffer> C, uint32_t M) const
+	void clamp_mat(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, id<MTLBuffer> dst,
+	               uint32_t rows, uint32_t cols, uint32_t src_stride, uint32_t src_col_off,
+	               uint32_t dst_stride, uint32_t dst_col_off, float lo, float hi) const
 	{
-		VisionGemmParams p{M, W.rows, W.cols, bias.buf != nil ? 1u : 0u};
+		const uint32_t flags =
+			(std::isfinite(lo) ? 1u : 0u) | (std::isfinite(hi) ? 2u : 0u);
+		if (flags == 0u)
+			return;
+		VisionClampParams cp{rows,
+		                     cols,
+		                     src_stride,
+		                     src_col_off,
+		                     dst_stride,
+		                     dst_col_off,
+		                     std::isfinite(lo) ? lo : 0.0f,
+		                     std::isfinite(hi) ? hi : 0.0f,
+		                     flags,
+		                     0u,
+		                     0u,
+		                     0u};
+		[enc setComputePipelineState:psos_.clamp];
+		[enc setBuffer:src offset:0 atIndex:0];
+		[enc setBuffer:dst offset:0 atIndex:1];
+		[enc setBytes:&cp length:sizeof(cp) atIndex:2];
+		dispatch_1d(enc, psos_.clamp, static_cast<uint64_t>(rows) * cols);
+	}
+
+	/* C[M, out_rows] = A[M, in_cols] x W^T (+ bias), with optional dst row stride / column offset. */
+	void gemm_slice(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuffer> W_buf,
+	                NSUInteger w_off, uint32_t out_rows, uint32_t in_cols,
+	                id<MTLBuffer> bias_buf, NSUInteger bias_off, bool has_bias, id<MTLBuffer> C,
+	                uint32_t M, uint32_t dst_stride, uint32_t dst_col_off) const
+	{
+		VisionGemmParams p{M,          out_rows,    in_cols, has_bias ? 1u : 0u,
+		                   dst_stride, dst_col_off, 0u,      0u};
 		[enc setComputePipelineState:psos_.gemm];
 		[enc setBuffer:A offset:0 atIndex:0];
-		[enc setBuffer:W.buf offset:0 atIndex:1];
-		[enc setBuffer:or_dummy(bias) offset:0 atIndex:2];
+		[enc setBuffer:W_buf offset:w_off atIndex:1];
+		[enc setBuffer:bias_buf offset:bias_off atIndex:2];
 		[enc setBuffer:C offset:0 atIndex:3];
 		[enc setBytes:&p length:sizeof(p) atIndex:4];
-		[enc dispatchThreadgroups:MTLSizeMake((W.rows + 31u) / 32u, (M + 31u) / 32u, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+		[enc dispatchThreadgroups:MTLSizeMake((out_rows + 31u) / 32u, (M + 31u) / 32u, 1u)
+			threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	}
+
+	/* C[M, W.rows] = A[M, W.cols] x W^T (+ bias) */
+	void gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, const DevMat &W,
+	          const DevVec &bias, id<MTLBuffer> C, uint32_t M) const
+	{
+		gemm_slice(enc, A, W.buf, 0u, W.rows, W.cols, or_dummy(bias), 0u, bias.buf != nil,
+		           C, M, 0u, 0u);
+	}
+
+	void gemm_clipped_slice(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A,
+	                        id<MTLBuffer> W_buf, NSUInteger w_off, uint32_t out_rows,
+	                        uint32_t in_cols, id<MTLBuffer> bias_buf, NSUInteger bias_off,
+	                        bool has_bias, id<MTLBuffer> C, uint32_t M,
+	                        const VisionClipBounds &clip, bool use_clip, uint32_t dst_stride,
+	                        uint32_t dst_col_off) const
+	{
+		id<MTLBuffer> in_buf = A;
+		if (use_clip && clip.has_in()) {
+			clamp_mat(enc, A, scratch_.clamp_tmp, M, in_cols, 0u, 0u, 0u, 0u,
+			          clip.in_min, clip.in_max);
+			in_buf = scratch_.clamp_tmp;
+		}
+		gemm_slice(enc, in_buf, W_buf, w_off, out_rows, in_cols, bias_buf, bias_off,
+		           has_bias, C, M, dst_stride, dst_col_off);
+		if (use_clip && clip.has_out()) {
+			clamp_mat(enc, C, C, M, out_rows, dst_stride, dst_col_off, dst_stride,
+			          dst_col_off, clip.out_min, clip.out_max);
+		}
+	}
+
+	void gemm_clipped(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, const DevMat &W,
+	                  const DevVec &bias, id<MTLBuffer> C, uint32_t M,
+	                  const VisionClipBounds &clip, bool use_clip) const
+	{
+		gemm_clipped_slice(enc, A, W.buf, 0u, W.rows, W.cols, or_dummy(bias), 0u,
+		                   bias.buf != nil, C, M, clip, use_clip, 0u, 0u);
 	}
 
 	void layernorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, const DevVec &w, const DevVec &b,
@@ -767,33 +893,41 @@ private:
 		return run_mlp_gelu(enc, fr, m, normed, N / mm);
 	}
 
-	int ensure_scratch(size_t N, size_t patch_dim)
+	int ensure_scratch(size_t N_enc, size_t patch_dim)
 	{
-		if (scratch_.cap_n >= N && scratch_.cap_pd >= patch_dim)
+		if (scratch_.cap_n >= N_enc && scratch_.cap_pd >= patch_dim)
 			return 0;
 		release_scratch();
 		const size_t D = cfg_.hidden_size;
 		const size_t I = cfg_.intermediate_size;
-		scratch_.patches = new_shared(N * patch_dim * sizeof(float));
-		scratch_.x       = new_shared(N * D * sizeof(float));
-		scratch_.tmp     = new_shared(N * D * sizeof(float));
-		scratch_.qkv     = new_shared(N * 3u * D * sizeof(float));
-		scratch_.ctx     = new_shared(N * D * sizeof(float));
-		scratch_.proj    = new_shared(N * D * sizeof(float));
-		scratch_.h1      = new_shared(N * I * sizeof(float));
-		scratch_.h2      = (cfg_.act_kind == VisionActKind::SiluGated) ? new_shared(N * I * sizeof(float)) : nil;
-		scratch_.pos     = (cfg_.pos_embed_kind != VisionPosEmbedKind::None) ? new_shared(N * D * sizeof(float)) : nil;
-		scratch_.hidx    = new_shared(N * sizeof(uint32_t));
-		scratch_.widx    = new_shared(N * sizeof(uint32_t));
-		const bool ok = scratch_.patches && scratch_.x && scratch_.tmp && scratch_.qkv && scratch_.ctx &&
-				scratch_.proj && scratch_.h1 && scratch_.hidx && scratch_.widx &&
-				(cfg_.act_kind != VisionActKind::SiluGated || scratch_.h2) &&
-				(cfg_.pos_embed_kind == VisionPosEmbedKind::None || scratch_.pos);
+		const bool gated = (cfg_.act_kind == VisionActKind::SiluGated ||
+		                    cfg_.act_kind == VisionActKind::GeluTanhGated);
+		scratch_.patches = new_shared(N_enc * patch_dim * sizeof(float));
+		scratch_.x = new_shared(N_enc * D * sizeof(float));
+		scratch_.tmp = new_shared(N_enc * D * sizeof(float));
+		scratch_.qkv = new_shared(N_enc * 3u * D * sizeof(float));
+		scratch_.ctx = new_shared(N_enc * D * sizeof(float));
+		scratch_.proj = new_shared(N_enc * D * sizeof(float));
+		scratch_.h1 = new_shared(N_enc * I * sizeof(float));
+		scratch_.h2 = gated ? new_shared(N_enc * I * sizeof(float)) : nil;
+		scratch_.clamp_tmp = cfg_.use_clipped_linears
+		                             ? new_shared(N_enc * std::max(D, I) * sizeof(float))
+		                             : nil;
+		scratch_.pos = (cfg_.pos_embed_kind != VisionPosEmbedKind::None)
+		                       ? new_shared(N_enc * D * sizeof(float))
+		                       : nil;
+		scratch_.hidx = new_shared(N_enc * sizeof(uint32_t));
+		scratch_.widx = new_shared(N_enc * sizeof(uint32_t));
+		const bool ok = scratch_.patches && scratch_.x && scratch_.tmp && scratch_.qkv &&
+		                scratch_.ctx && scratch_.proj && scratch_.h1 && scratch_.hidx &&
+		                scratch_.widx && (!gated || scratch_.h2) &&
+		                (!cfg_.use_clipped_linears || scratch_.clamp_tmp) &&
+		                (cfg_.pos_embed_kind == VisionPosEmbedKind::None || scratch_.pos);
 		if (!ok) {
 			release_scratch();
 			return -ENOMEM;
 		}
-		scratch_.cap_n  = N;
+		scratch_.cap_n = N_enc;
 		scratch_.cap_pd = patch_dim;
 		return 0;
 	}
@@ -806,32 +940,42 @@ private:
 	{
 		const VisionConfig       &cfg = cfg_;
 		const VisionGridGeometry &g   = img.geom;
-		const size_t D      = cfg.hidden_size;
-		const size_t gt     = std::max<uint32_t>(g.grid_t, 1u);
-		const size_t N      = gt * g.grid_h * g.grid_w;
-		const size_t seg_len = static_cast<size_t>(g.grid_h) * g.grid_w;
-		if (N == 0u || img.patch_dim != cfg.patch_input_dim() || img.patches.size() != N * img.patch_dim) {
+		const size_t D = cfg.hidden_size;
+		const size_t gt = std::max<uint32_t>(g.grid_t, 1u);
+		const size_t N_patch = gt * g.grid_h * g.grid_w;
+		const size_t patch_seg = static_cast<size_t>(g.grid_h) * g.grid_w;
+		const size_t seg_len = patch_seg + (cfg.has_cls_token_end ? 1u : 0u);
+		const size_t N_enc = gt * seg_len;
+		if (N_patch == 0u || img.patch_dim != cfg.patch_input_dim() ||
+		    img.patches.size() != N_patch * img.patch_dim) {
 			set_err(err, "preprocessed image does not match vision config");
 			return -EINVAL;
 		}
-		if (N * std::max<size_t>(3u * D, cfg.intermediate_size) > 0xFFFFFFFFull) {
+		if (N_enc * std::max<size_t>(3u * D, cfg.intermediate_size) > 0xFFFFFFFFull) {
 			set_err(err, "vision grid too large for Metal kernels");
 			return -EINVAL;
 		}
-		const uint32_t m = (cfg.projector_kind == VisionProjectorKind::QwenSpatialMerger ||
-				    (cfg.projector_kind == VisionProjectorKind::PixtralMergerMlp &&
-				     cfg.has_spatial_patch_merger))
-					   ? std::max<uint32_t>(cfg.spatial_merge_size, 1u)
-					   : 1u;
+		const uint32_t m =
+			(cfg.projector_kind == VisionProjectorKind::QwenSpatialMerger ||
+		         cfg.projector_kind == VisionProjectorKind::Llama4PixelShuffleProj ||
+		         (cfg.projector_kind == VisionProjectorKind::PixtralMergerMlp &&
+		          cfg.has_spatial_patch_merger))
+				? std::max<uint32_t>(cfg.spatial_merge_size, 1u)
+				: 1u;
 		if (g.grid_h % m != 0u || g.grid_w % m != 0u) {
 			set_err(err, "patch grid is not divisible by spatial_merge_size");
+			return -EINVAL;
+		}
+		if (cfg.has_cls_token_end && class_embed_.buf == nil) {
+			set_err(err, "missing class_embed weight");
 			return -EINVAL;
 		}
 		const bool use_rope = (cfg.arch != VisionArch::SigLip);
 		std::vector<uint32_t> hi, wi;
 		if (use_rope) {
 			vision_compute_2d_rope_coords(cfg, g, hi, wi);
-			if (hi.size() != N || cfg.head_dim() % 4u != 0u || rope_inv_buf_ == nil) {
+			if (hi.size() != N_enc || cfg.head_dim() % 4u != 0u ||
+			    rope_inv_buf_ == nil) {
 				set_err(err, "unsupported head_dim for 2D vision RoPE");
 				return -EINVAL;
 			}
@@ -839,7 +983,7 @@ private:
 		std::vector<float> pos;
 		if (cfg.pos_embed_kind != VisionPosEmbedKind::None) {
 			const int prc = vision_compute_pos_embed_for_grid(cfg, pos_embed_host_, g, pos);
-			if (prc != 0 || pos.size() != N * D) {
+			if (prc != 0 || pos.size() != N_enc * D) {
 				set_err(err, "failed to compute position embeddings for grid");
 				return prc != 0 ? prc : -EINVAL;
 			}
@@ -876,9 +1020,27 @@ private:
 				return -EINVAL;
 			}
 			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+			pool_k =
+				std::max<uint32_t>(cfg.pooling_kernel_size ? cfg.pooling_kernel_size
+			                                                   : cfg.spatial_merge_size,
+			                           1u);
+			if (g.grid_h % pool_k != 0u || g.grid_w % pool_k != 0u) {
+				set_err(err,
+				        "Gemma 4 patch grid not divisible by pooling_kernel_size");
+				return -EINVAL;
+			}
+			break;
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			if (merger_.in_dim != static_cast<size_t>(m) * m * D ||
+			    llama4_proj_.buf == nil) {
+				set_err(err, "Llama 4 adapter fc1 input width mismatch");
+				return -EINVAL;
+			}
+			break;
 		}
 
-		int rc = ensure_scratch(N, img.patch_dim);
+		int rc = ensure_scratch(N_enc, img.patch_dim);
 		if (rc != 0) {
 			set_err(err, "failed to allocate Metal vision scratch buffers");
 			return rc;
@@ -887,15 +1049,19 @@ private:
 		if (!pos.empty())
 			std::memcpy([scratch_.pos contents], pos.data(), pos.size() * sizeof(float));
 		if (use_rope) {
-			std::memcpy([scratch_.hidx contents], hi.data(), N * sizeof(uint32_t));
-			std::memcpy([scratch_.widx contents], wi.data(), N * sizeof(uint32_t));
+			std::memcpy([scratch_.hidx contents], hi.data(), N_enc * sizeof(uint32_t));
+			std::memcpy([scratch_.widx contents], wi.data(), N_enc * sizeof(uint32_t));
 		}
 
-		const uint32_t n32 = static_cast<uint32_t>(N);
+		const uint32_t n_patch32 = static_cast<uint32_t>(N_patch);
+		const uint32_t n_enc32 = static_cast<uint32_t>(N_enc);
 		const uint32_t D32 = static_cast<uint32_t>(D);
 		const uint32_t I32 = cfg.intermediate_size;
 		const uint32_t heads = cfg.num_heads;
-		const uint32_t hd    = cfg.head_dim();
+		const uint32_t hd = cfg.head_dim();
+		const bool gated = (cfg.act_kind == VisionActKind::SiluGated ||
+		                    cfg.act_kind == VisionActKind::GeluTanhGated);
+		const bool use_clip = cfg.use_clipped_linears;
 
 		Frame frame(this);
 		Cmd   cmd(queue_);
@@ -906,12 +1072,23 @@ private:
 		id<MTLBuffer> X = scratch_.x;
 		id<MTLBuffer> T = scratch_.tmp;
 
-		/* Patch embedding + positions (+ Pixtral pre-norm) */
-		gemm(enc, scratch_.patches, patch_w_, patch_b_, X, n32);
+		/* Patch embedding (+ per-tile trailing CLS token) + positions (+ pre-norm) */
+		gemm(enc, scratch_.patches, patch_w_, patch_b_, X, n_patch32);
+		if (cfg.has_cls_token_end) {
+			VisionClsParams cp{static_cast<uint32_t>(gt),
+			                   static_cast<uint32_t>(patch_seg), D32, 0u};
+			[enc setComputePipelineState:psos_.cls_append];
+			[enc setBuffer:X offset:0 atIndex:0];
+			[enc setBuffer:class_embed_.buf offset:0 atIndex:1];
+			[enc setBuffer:T offset:0 atIndex:2];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:3];
+			dispatch_1d(enc, psos_.cls_append, N_enc * D);
+			std::swap(X, T);
+		}
 		if (cfg.pos_embed_kind != VisionPosEmbedKind::None)
-			add_residual(enc, X, scratch_.pos, N * D);
+			add_residual(enc, X, scratch_.pos, N_enc * D);
 		if (cfg.has_pre_norm) {
-			apply_norm(enc, X, pre_ln_w_, pre_ln_b_, T, n32, D32);
+			apply_norm(enc, X, pre_ln_w_, pre_ln_b_, T, n_enc32, D32);
 			std::swap(X, T);
 		}
 
@@ -927,68 +1104,137 @@ private:
 			effective_depth = std::min<uint32_t>(cfg.depth, static_cast<uint32_t>(cfg.vision_feature_layer));
 		}
 
+		const uint32_t rope_mode = (cfg.arch == VisionArch::Gemma4)
+		                                   ? 1u
+		                                   : ((cfg.arch == VisionArch::Llama4) ? 2u : 0u);
+		const float attn_scale = (cfg.attn_scale_override > 0.0f)
+		                                 ? cfg.attn_scale_override
+		                                 : (1.0f / std::sqrt(static_cast<float>(hd)));
+
 		for (uint32_t L = 0u; L < effective_depth; L++) {
 			const DevBlock &b = blocks_[L];
 			enc = cmd.begin();
 			if (enc == nil)
 				return -ENOMEM;
 
-			apply_norm(enc, X, b.ln1_w, b.ln1_b, T, n32, D32);
-			gemm(enc, T, b.qkv, b.qkv_b, scratch_.qkv, n32);
+			apply_norm(enc, X, b.ln1_w, b.ln1_b, T, n_enc32, D32);
+			if (use_clip &&
+			    (b.clip_q.has_in() || b.clip_q.has_out() || b.clip_k.has_in() ||
+			     b.clip_k.has_out() || b.clip_v.has_in() || b.clip_v.has_out())) {
+				const VisionClipBounds *clips[3] = {&b.clip_q, &b.clip_k,
+				                                    &b.clip_v};
+				for (uint32_t p = 0u; p < 3u; p++) {
+					const NSUInteger w_off = static_cast<NSUInteger>(p) * D *
+					                         D * sizeof(_Float16);
+					const bool hb = (b.qkv_b.buf != nil);
+					const NSUInteger b_off =
+						hb ? static_cast<NSUInteger>(p) * D * sizeof(float)
+						   : 0u;
+					gemm_clipped_slice(enc, T, b.qkv.buf, w_off, D32, D32,
+					                   or_dummy(b.qkv_b), b_off, hb,
+					                   scratch_.qkv, n_enc32, *clips[p], true,
+					                   3u * D32, p * D32);
+				}
+			} else {
+				gemm(enc, T, b.qkv, b.qkv_b, scratch_.qkv, n_enc32);
+			}
+			if (cfg.has_qk_norm || cfg.has_v_norm_weightless) {
+				VisionQkvRmsNormParams qp{};
+				qp.n_tokens = n_enc32;
+				qp.hidden = D32;
+				qp.n_heads = heads;
+				qp.head_dim = hd;
+				qp.eps = cfg.norm_eps;
+				qp.has_q_norm = (b.q_norm_w.buf != nil) ? 1u : 0u;
+				qp.has_k_norm = (b.k_norm_w.buf != nil) ? 1u : 0u;
+				qp.v_weightless = cfg.has_v_norm_weightless ? 1u : 0u;
+				[enc setComputePipelineState:psos_.qkv_rmsnorm];
+				[enc setBuffer:scratch_.qkv offset:0 atIndex:0];
+				[enc setBuffer:or_dummy(b.q_norm_w) offset:0 atIndex:1];
+				[enc setBuffer:or_dummy(b.k_norm_w) offset:0 atIndex:2];
+				[enc setBytes:&qp length:sizeof(qp) atIndex:3];
+				[enc dispatchThreadgroups:MTLSizeMake(n_enc32, heads, 3u)
+					threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+			}
 			if (use_rope) {
-				VisionRopeParams rp{n32, D32, heads, hd};
+				VisionRopeParams rp{n_enc32, D32, heads, hd, rope_mode, 0u, 0u, 0u};
 				[enc setComputePipelineState:psos_.rope];
 				[enc setBuffer:scratch_.qkv offset:0 atIndex:0];
 				[enc setBuffer:scratch_.hidx offset:0 atIndex:1];
 				[enc setBuffer:scratch_.widx offset:0 atIndex:2];
 				[enc setBuffer:rope_inv_buf_ offset:0 atIndex:3];
 				[enc setBytes:&rp length:sizeof(rp) atIndex:4];
-				dispatch_1d(enc, psos_.rope, static_cast<uint64_t>(N) * 2u * heads * (hd / 2u));
+				dispatch_1d(enc, psos_.rope,
+				            static_cast<uint64_t>(N_enc) * 2u * heads * (hd / 2u));
 			}
 			{
 				VisionAttnParams ap{};
-				ap.n_tokens = n32;
+				ap.n_tokens = n_enc32;
 				ap.seg_len  = static_cast<uint32_t>(seg_len);
 				ap.hidden   = D32;
 				ap.n_heads  = heads;
 				ap.head_dim = hd;
-				ap.scale    = 1.0f / std::sqrt(static_cast<float>(hd));
+				ap.scale = attn_scale;
 				const uint32_t tiles_per_seg = (ap.seg_len + 15u) / 16u;
 				[enc setComputePipelineState:psos_.attn];
 				[enc setBuffer:scratch_.qkv offset:0 atIndex:0];
 				[enc setBuffer:scratch_.ctx offset:0 atIndex:1];
 				[enc setBytes:&ap length:sizeof(ap) atIndex:2];
-				[enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(gt) * tiles_per_seg, heads, 1u)
-				    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+				[enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(gt) *
+				                                              tiles_per_seg,
+				                                      heads, 1u)
+					threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 			}
-			gemm(enc, scratch_.ctx, b.attn_out, b.attn_out_b, scratch_.proj, n32);
-			add_residual(enc, X, scratch_.proj, N * D);
+			gemm_clipped(enc, scratch_.ctx, b.attn_out, b.attn_out_b, scratch_.proj,
+			             n_enc32, b.clip_o, use_clip);
+			if (cfg.has_4_norms) {
+				apply_norm(enc, scratch_.proj, b.post_attn_ln_w, DevVec{}, T,
+				           n_enc32, D32);
+				add_residual(enc, X, T, N_enc * D);
+			} else {
+				add_residual(enc, X, scratch_.proj, N_enc * D);
+			}
 
-			apply_norm(enc, X, b.ln2_w, b.ln2_b, T, n32, D32);
-			if (cfg.act_kind == VisionActKind::SiluGated) {
-				gemm(enc, T, b.gate, b.gate_b, scratch_.h1, n32);
-				gemm(enc, T, b.up, b.up_b, scratch_.h2, n32);
-				VisionEltParams ep{static_cast<uint32_t>(N * I32), 0u, 0u, 0u};
-				[enc setComputePipelineState:psos_.swiglu];
+			apply_norm(enc, X, b.ln2_w, b.ln2_b, T, n_enc32, D32);
+			if (gated) {
+				gemm_clipped(enc, T, b.gate, b.gate_b, scratch_.h1, n_enc32,
+				             b.clip_gate, use_clip);
+				gemm_clipped(enc, T, b.up, b.up_b, scratch_.h2, n_enc32, b.clip_up,
+				             use_clip);
+				id<MTLComputePipelineState> act_pso =
+					(cfg.act_kind == VisionActKind::GeluTanhGated)
+						? psos_.geglu_tanh
+						: psos_.swiglu;
+				VisionEltParams ep{static_cast<uint32_t>(N_enc * I32), 0u, 0u, 0u};
+				[enc setComputePipelineState:act_pso];
 				[enc setBuffer:scratch_.h1 offset:0 atIndex:0];
 				[enc setBuffer:scratch_.h2 offset:0 atIndex:1];
 				[enc setBuffer:scratch_.h1 offset:0 atIndex:2];
 				[enc setBytes:&ep length:sizeof(ep) atIndex:3];
-				dispatch_1d(enc, psos_.swiglu, N * I32);
+				dispatch_1d(enc, act_pso, N_enc * I32);
 			} else {
-				gemm(enc, T, b.fc1, b.fc1_b, scratch_.h1, n32);
+				gemm(enc, T, b.fc1, b.fc1_b, scratch_.h1, n_enc32);
 				elt1(enc,
-				     cfg.act_kind == VisionActKind::GeluTanh ? psos_.gelu_tanh : psos_.gelu_exact,
-				     scratch_.h1, N * I32);
+				     cfg.act_kind == VisionActKind::GeluTanh ? psos_.gelu_tanh
+				                                             : psos_.gelu_exact,
+				     scratch_.h1, N_enc * I32);
 			}
-			gemm(enc, scratch_.h1, b.fc2, b.fc2_b, scratch_.proj, n32);
-			add_residual(enc, X, scratch_.proj, N * D);
+			gemm_clipped(enc, scratch_.h1, b.fc2, b.fc2_b, scratch_.proj, n_enc32,
+			             b.clip_down, use_clip);
+			if (cfg.has_4_norms) {
+				apply_norm(enc, scratch_.proj, b.post_ffn_ln_w, DevVec{}, T,
+				           n_enc32, D32);
+				add_residual(enc, X, T, N_enc * D);
+			} else {
+				add_residual(enc, X, scratch_.proj, N_enc * D);
+			}
 
 			if (cfg.projector_kind == VisionProjectorKind::QwenSpatialMerger) {
 				for (size_t di = 0u; di < cfg.deepstack_visual_indexes.size(); di++) {
 					if (cfg.deepstack_visual_indexes[di] != L)
 						continue;
-					id<MTLBuffer> ds = run_qwen_merger(enc, frame, mergers_ds_[di], X, T, n32);
+					id<MTLBuffer> ds = run_qwen_merger(
+						enc, frame, mergers_ds_[di], X, T, n_enc32);
 					if (ds == nil)
 						return -ENOMEM;
 					deepstack.emplace_back(static_cast<uint32_t>(di), ds);
@@ -1003,24 +1249,35 @@ private:
 		if (enc == nil)
 			return -ENOMEM;
 		if (cfg.has_post_norm) {
-			apply_norm(enc, X, post_ln_w_, post_ln_b_, T, n32, D32);
+			apply_norm(enc, X, post_ln_w_, post_ln_b_, T, n_enc32, D32);
+			std::swap(X, T);
+		}
+		if (cfg.has_cls_token_end) {
+			VisionClsParams cp{static_cast<uint32_t>(gt),
+			                   static_cast<uint32_t>(patch_seg), D32, 0u};
+			[enc setComputePipelineState:psos_.cls_drop];
+			[enc setBuffer:X offset:0 atIndex:0];
+			[enc setBuffer:T offset:0 atIndex:1];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:2];
+			dispatch_1d(enc, psos_.cls_drop, N_patch * D);
 			std::swap(X, T);
 		}
 
+		const size_t N = N_patch;
 		const size_t O = cfg.out_hidden_size;
 		id<MTLBuffer> result = nil;
 		size_t        n_out  = 0u;
 		out.grid_t = static_cast<uint32_t>(gt);
 		switch (cfg.projector_kind) {
 		case VisionProjectorKind::QwenSpatialMerger:
-			result = run_qwen_merger(enc, frame, merger_, X, T, n32);
+			result = run_qwen_merger(enc, frame, merger_, X, T, n_patch32);
 			n_out  = N / mm;
 			out.grid_h = g.grid_h / m;
 			out.grid_w = g.grid_w / m;
 			break;
 		case VisionProjectorKind::PixtralMergerMlp: {
 			if (norm_present(merger_)) {
-				rmsnorm(enc, X, merger_.norm_w, T, n32, D32, false);
+				rmsnorm(enc, X, merger_.norm_w, T, n_patch32, D32, false);
 				std::swap(X, T);
 			}
 			size_t        Nm  = N;
@@ -1055,7 +1312,14 @@ private:
 			result               = frame.alloc(Np * O * sizeof(float));
 			if (pooled == nil || normed == nil || result == nil)
 				return -ENOMEM;
-			VisionPoolParams pp{g.grid_t > 0u ? g.grid_t : 1u, g.grid_h, g.grid_w, pool_k, D32, 0u, 0u, 0u};
+			VisionPoolParams pp{g.grid_t > 0u ? g.grid_t : 1u,
+			                    g.grid_h,
+			                    g.grid_w,
+			                    pool_k,
+			                    D32,
+			                    1.0f,
+			                    0u,
+			                    0u};
 			[enc setComputePipelineState:psos_.pool];
 			[enc setBuffer:X offset:0 atIndex:0];
 			[enc setBuffer:pooled offset:0 atIndex:1];
@@ -1070,11 +1334,79 @@ private:
 			break;
 		}
 		case VisionProjectorKind::Mlp2LayerGelu:
-			result = run_mlp_gelu(enc, frame, merger_, X, n32);
+			result = run_mlp_gelu(enc, frame, merger_, X, n_patch32);
 			n_out  = N;
 			out.grid_h = g.grid_h;
 			out.grid_w = g.grid_w;
 			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj: {
+			const uint32_t oh = g.grid_h / pool_k;
+			const uint32_t ow = g.grid_w / pool_k;
+			const size_t Np = gt * oh * ow;
+			id<MTLBuffer> pooled = frame.alloc(Np * D * sizeof(float));
+			id<MTLBuffer> normed = frame.alloc(Np * D * sizeof(float));
+			result = frame.alloc(Np * O * sizeof(float));
+			if (pooled == nil || normed == nil || result == nil)
+				return -ENOMEM;
+			VisionPoolParams pp{
+				g.grid_t > 0u ? g.grid_t : 1u,    g.grid_h, g.grid_w, pool_k, D32,
+				std::sqrt(static_cast<float>(D)), 0u,       0u};
+			[enc setComputePipelineState:psos_.pool];
+			[enc setBuffer:X offset:0 atIndex:0];
+			[enc setBuffer:pooled offset:0 atIndex:1];
+			[enc setBytes:&pp length:sizeof(pp) atIndex:2];
+			dispatch_1d(enc, psos_.pool, Np * D);
+			if (cfg.standardize && std_bias_.buf != nil && std_scale_.buf != nil) {
+				VisionStdParams sp{static_cast<uint32_t>(Np), D32, 0u, 0u};
+				[enc setComputePipelineState:psos_.standardize];
+				[enc setBuffer:pooled offset:0 atIndex:0];
+				[enc setBuffer:std_bias_.buf offset:0 atIndex:1];
+				[enc setBuffer:std_scale_.buf offset:0 atIndex:2];
+				[enc setBytes:&sp length:sizeof(sp) atIndex:3];
+				dispatch_1d(enc, psos_.standardize, Np * D);
+			}
+			rmsnorm(enc, pooled, DevVec{}, normed, static_cast<uint32_t>(Np), D32,
+			        false);
+			gemm(enc, normed, input_proj_, DevVec{}, result, static_cast<uint32_t>(Np));
+			n_out = Np;
+			out.grid_h = oh;
+			out.grid_w = ow;
+			break;
+		}
+		case VisionProjectorKind::Llama4PixelShuffleProj: {
+			const uint32_t mh = g.grid_h / m;
+			const uint32_t mw = g.grid_w / m;
+			const size_t Nm = gt * mh * mw;
+			const size_t mmm = static_cast<size_t>(m) * m;
+			id<MTLBuffer> shuffled = frame.alloc(Nm * mmm * D * sizeof(float));
+			result = frame.alloc(Nm * O * sizeof(float));
+			if (shuffled == nil || result == nil)
+				return -ENOMEM;
+			VisionUnfoldParams up{g.grid_t > 0u ? g.grid_t : 1u,
+			                      g.grid_h,
+			                      g.grid_w,
+			                      m,
+			                      D32,
+			                      0u,
+			                      0u,
+			                      0u};
+			[enc setComputePipelineState:psos_.pixel_shuffle];
+			[enc setBuffer:X offset:0 atIndex:0];
+			[enc setBuffer:shuffled offset:0 atIndex:1];
+			[enc setBytes:&up length:sizeof(up) atIndex:2];
+			dispatch_1d(enc, psos_.pixel_shuffle, Nm * mmm * D);
+			id<MTLBuffer> adapter_out = run_mlp_gelu(enc, frame, merger_, shuffled,
+			                                         static_cast<uint32_t>(Nm));
+			if (adapter_out == nil)
+				return -ENOMEM;
+			elt1(enc, psos_.gelu_exact, adapter_out, Nm * merger_.out_dim);
+			gemm(enc, adapter_out, llama4_proj_, DevVec{}, result,
+			     static_cast<uint32_t>(Nm));
+			n_out = Nm;
+			out.grid_h = mh;
+			out.grid_w = mw;
+			break;
+		}
 		}
 		if (result == nil)
 			return -ENOMEM;
@@ -1120,13 +1452,13 @@ private:
 	std::vector<float>          pos_embed_host_;
 
 	DevMat                      patch_w_;
-	DevVec                      patch_b_, pre_ln_w_, pre_ln_b_, post_ln_w_, post_ln_b_;
+	DevVec patch_b_, class_embed_, pre_ln_w_, pre_ln_b_, post_ln_w_, post_ln_b_;
 	std::vector<DevBlock>       blocks_;
 	DevMerger                   merger_;
 	std::vector<DevMerger>      mergers_ds_;
 	DevMat                      pixtral_patch_merger_;
-	DevVec                      soft_emb_norm_;
-	DevMat                      input_proj_;
+	DevVec soft_emb_norm_, std_bias_, std_scale_;
+	DevMat input_proj_, llama4_proj_;
 	id<MTLBuffer>               rope_inv_buf_ = nil;
 	Scratch                     scratch_{};
 };

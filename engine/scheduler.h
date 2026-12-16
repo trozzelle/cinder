@@ -11,6 +11,7 @@
 
 #include "backend.h"
 #include "calibration.h"
+#include "kv_swap_store.h"
 #include "lora.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_ring.h>
@@ -51,6 +52,7 @@ struct LoadedJlens;
 namespace cinder {
 
 class PrefixCache;
+struct PrefixCacheEntry;
 
 struct PrefixCacheStats {
 	size_t   entries      = 0u;
@@ -228,9 +230,17 @@ struct EngineOptions {
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
 
 	/* Stage 2b.4 Paged & quantized KV cache options */
-	KvCacheType kv_type_k          = KvCacheType::F16;
-	KvCacheType kv_type_v          = KvCacheType::F16;
-	uint32_t    kv_pool_tokens     = 0u;    /* 0 = auto */
+	KvCacheType kv_type_k = KvCacheType::F16;
+	KvCacheType kv_type_v = KvCacheType::F16;
+	uint32_t kv_pool_tokens = 0u; /* 0 = auto */
+	bool kv_pool_grow =
+		true; /* dynamic layer-by-layer KV pool growth when kv_pool_tokens == 0 */
+	size_t kv_swap_ram_mb =
+		2048u; /* bounded host-RAM swap cap in MiB when NVMe swap is enabled */
+	size_t kv_swap_disk_mb = 0u; /* ephemeral NVMe swap cap in MiB (0 = disabled / RAM-only) */
+	std::string kv_swap_dir;     /* empty = $CINDER_KV_SWAP_DIR or ~/.cache/cinder/kv-swap */
+	uint32_t kv_swap_disk_writes_gb =
+		40u; /* rolling 24h SSD write-wear cap in GiB (0 = unlimited) */
 	/* Tier 1D Part 2 Recurrent state compression options (GDN / KDA delta_s) */
 	RecurrentStateFormat state_format             = RecurrentStateFormat::Fp32;
 	RecurrentStateFormat cached_state_format      = RecurrentStateFormat::Fp32;
@@ -351,6 +361,13 @@ struct GenerateRequest {
 	std::vector<AudioVlmSpan> audio_spans;
 	/* Optional collision-free PrefixCache key tokens (same length as prompt_ids); built by the engine when media or LoRAs are present. */
 	std::vector<int32_t>            prefix_key_ids;
+	/* Optional caller-supplied prefix cache namespace key (0..256 bytes); isolates PrefixCache entries. */
+	std::string                     prompt_cache_key;
+	/* Optional OpenAI Predicted Outputs token IDs and optional </think> token ID to gate activation. */
+	std::vector<int32_t>            prediction_ids;
+	int32_t                         prediction_think_close_id = -1;
+	/* Optional soft batch-slot affinity (-1 = auto, 0..max_batch_slots()-1 = prefer that slot). */
+	int32_t                         preferred_slot = -1;
 
 	/* Optional per-request runtime LoRA selection. When has_explicit_loras is false, default-active startup adapters apply. */
 	std::vector<LoraRequestItem> loras;
@@ -430,6 +447,10 @@ struct RunStats {
 	uint64_t spec_accepted      = 0;
 	uint64_t spec_rounds        = 0;
 	bool     spec_zero_replay   = false;
+
+	/* OpenAI Predicted Outputs stats */
+	uint64_t accepted_prediction_tokens = 0u;
+	uint64_t rejected_prediction_tokens = 0u;
 
 	/* Expert-split stats */
 	uint64_t expert_split_active_layers = 0;
@@ -553,6 +574,10 @@ struct PreparedVision {
 		audio_outputs; /* parallel to audio_spans */
 	std::vector<int32_t>                             mrope_pos_3d;  /* [n_prompt * 3] or empty */
 	int32_t                                          mrope_delta = 0;
+	/* Gemma 4 SWA blockwise bidirectional attention spans: [n_prompt] max_k_pos per prompt
+	 * token (empty when strictly causal) and sorted disjoint [start, end) span intervals. */
+	std::vector<uint32_t> bidir_max_k;
+	std::vector<std::pair<uint32_t, uint32_t>> bidir_spans;
 };
 
 struct BatchSubmitItem {
@@ -563,6 +588,8 @@ struct BatchSubmitItem {
 		resolved_loras; /* resolved & ref-counted by submit_batch_request() */
 	uint64_t lora_sig =
 		0u; /* non-zero deterministic hash of resolved_loras for KV/prefix isolation */
+	uint64_t prompt_cache_salt =
+		0u; /* non-zero deterministic hash of req.prompt_cache_key for KV/prefix isolation */
 	TokenCallback        on_token;
 	TokenLogprobCallback on_logprob;       /* optional; only called when req.include_logprobs */
 	ScopePrefillCallback on_scope_prefill; /* optional; prefill progress for scope observers */
@@ -579,6 +606,17 @@ struct BatchRuntimeStatus {
 	uint32_t prefilling_slots = 0u;
 	uint32_t pending_slots    = 0u; /* queued in batcher pending_ + preempted_ */
 	bool     spec_mode_active = false;
+};
+
+struct BatchSlotStatus {
+	uint32_t id              = 0u;
+	bool     is_processing   = false;
+	uint32_t n_ctx           = 0u;
+	uint64_t id_task         = 0u;
+	uint32_t n_past          = 0u;
+	uint32_t n_decoded       = 0u;
+	bool     has_snapshot    = false;
+	uint32_t snapshot_tokens = 0u;
 };
 
 struct KvPoolRuntimeStats {
@@ -786,8 +824,17 @@ public:
 	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
 	const std::string &fit_reason() const { return fit_reason_; }
 	void               cancel_all_batch_requests();
-	BatchRuntimeStatus batch_status() const;
+	BatchRuntimeStatus           batch_status() const;
+	std::vector<BatchSlotStatus> list_slot_statuses() const;
+	std::array<uint8_t, 16>      prefix_namespace_hash() const { return prefix_ns_hash_; }
+	bool                         prefix_portable_pure_kv() const { return prefix_portable_pure_kv_; }
+	int get_slot_snapshot(uint32_t slot_id, std::shared_ptr<const PrefixCacheEntry> &out) const;
+	int install_slot_snapshot(uint32_t slot_id, std::vector<int32_t> tokens,
+	                          StateSnapshot primary, StateSnapshot secondary,
+	                          uint32_t &out_tokens);
+	int erase_slot_snapshot(uint32_t slot_id, uint32_t &out_erased_tokens);
 	KvPoolRuntimeStats kv_pool_stats() const;
+	KvSwapStats kv_swap_stats() const;
 	/* Unit-testing hooks for multi-slot speculative verification & hold-cost curves. */
 	void debug_set_force_verify_batched_enotsup(bool enable);
 	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
@@ -804,6 +851,9 @@ private:
 	Tokenizer                   tok_;
 	EncoderHeadWeights encoder_heads_;
 	std::unique_ptr<PrefixCache> prefix_cache_;
+	std::array<uint8_t, 16>      prefix_ns_hash_{};
+	bool                         prefix_portable_pure_kv_ = false;
+	std::unique_ptr<KvSwapStore> kv_swap_store_;
 	std::unique_ptr<ExecState>   exec_;
 
 	VisionConfig                      vision_cfg_;

@@ -2,8 +2,8 @@
  * Cinder CLI: src/cli/cinder_transcribe.cpp
  *
  * Implements `cinder transcribe <audio-file>` for both remote OpenAI-compatible
- * HTTP servers (`--server`) and local Whisper checkpoints (`--model`, delegating
- * to `cinder-infer --audio`).
+ * HTTP servers (`--server`) and local Whisper or Parakeet STT checkpoints (`--model`,
+ * delegating to `cinder-infer --audio`).
  */
 #include "cli/cinder_transcribe.h"
 
@@ -40,11 +40,13 @@ void print_transcribe_usage()
 	std::printf(
 		"Usage: cinder transcribe <audio-file> [options]\n"
 		"\n"
-		"Transcribe or translate speech via a Whisper checkpoint (local or remote "
-		"server).\n"
+		"Transcribe speech via a Whisper or Parakeet checkpoint, or translate via "
+		"Whisper\n"
+		"(local or remote server).\n"
 		"\n"
 		"Target (choose one):\n"
-		"  --model <path|ref>        Local Whisper checkpoint path or HF/cache model ref\n"
+		"  --model <path|ref>        Local Whisper or Parakeet checkpoint path or HF/cache "
+		"model ref\n"
 		"  --server <url>            Remote Cinder / OpenAI server URL (e.g. "
 		"http://127.0.0.1:18080)\n"
 		"  --api-key <key>           Optional Bearer token for --server (or "
@@ -53,7 +55,8 @@ void print_transcribe_usage()
 		"Options:\n"
 		"  --language <code>         ISO-639-1 code or language name (default: "
 		"auto-detect)\n"
-		"  --translate               Translate speech to English (/v1/audio/translations)\n"
+		"  --translate               Translate speech to English (/v1/audio/translations, "
+		"Whisper only)\n"
 		"  --prompt <text>           Optional conditioning prompt\n"
 		"  --format <fmt>            text | json | verbose_json | srt | vtt (default: "
 		"text)\n"

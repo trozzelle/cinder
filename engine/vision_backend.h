@@ -13,8 +13,10 @@
 #include "vision_config.h"
 #include "vision_preprocess.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -46,17 +48,38 @@ struct VisionOutput {
  * (Safetensors, FITQ, GGUF --mmproj). CPU keeps them directly; Metal and HIP
  * convert linear weight matrices to FP16 on device once at load time.
  */
+struct VisionClipBounds {
+	float in_min = -std::numeric_limits<float>::infinity();
+	float in_max = std::numeric_limits<float>::infinity();
+	float out_min = -std::numeric_limits<float>::infinity();
+	float out_max = std::numeric_limits<float>::infinity();
+
+	bool has_in() const
+	{
+		return std::isfinite(in_min) || std::isfinite(in_max);
+	}
+	bool has_out() const
+	{
+		return std::isfinite(out_min) || std::isfinite(out_max);
+	}
+};
+
 struct VisionBlockWeights {
 	std::vector<float> ln1_w, ln1_b;       /* [D] */
+	std::vector<float> post_attn_ln_w;     /* [D] (Gemma 4 post_attention_layernorm) */
 	std::vector<float> qkv_w, qkv_b;       /* [3*D, D] / [3*D] (fused from q/k/v if split) */
+	std::vector<float> q_norm_w, k_norm_w; /* [head_dim] (Gemma 4 QK-norm) */
 	std::vector<float> attn_out_w, attn_out_b; /* [D, D] / [D] */
-	std::vector<float> ln2_w, ln2_b;       /* [D] */
-	/* Non-gated MLP (Qwen3Vl, SigLIP): mlp_fc1 [I, D], mlp_fc2 [D, I] */
+	std::vector<float> ln2_w, ln2_b;           /* [D] (pre_feedforward_layernorm for Gemma 4) */
+	std::vector<float> post_ffn_ln_w;          /* [D] (Gemma 4 post_feedforward_layernorm) */
+	/* Non-gated MLP (Qwen3Vl, SigLIP, Llama4): mlp_fc1 [I, D], mlp_fc2 [D, I] */
 	std::vector<float> mlp_fc1_w, mlp_fc1_b;
-	/* Gated MLP (Pixtral SwiGLU): mlp_gate [I, D], mlp_up [I, D] */
+	/* Gated MLP (Pixtral SwiGLU, Gemma 4 GeGLU): mlp_gate [I, D], mlp_up [I, D] */
 	std::vector<float> mlp_gate_w, mlp_gate_b;
 	std::vector<float> mlp_up_w, mlp_up_b;
 	std::vector<float> mlp_fc2_w, mlp_fc2_b;
+	/* Optional Gemma 4 ClippableLinear bounds (active only when cfg.use_clipped_linears) */
+	VisionClipBounds clip_q, clip_k, clip_v, clip_o, clip_gate, clip_up, clip_down;
 };
 
 struct VisionMergerWeights {
@@ -74,8 +97,9 @@ struct VisionMaterializedWeights {
 	/* Patch & position */
 	std::vector<float> patch_w;     /* [D, patch_input_dim] */
 	std::vector<float> patch_b;     /* [D] (optional) */
-	std::vector<float> pos_embed_w; /* [num_pos, D] (optional) */
-	std::vector<float> pre_ln_w, pre_ln_b; /* [D] (optional, Pixtral) */
+	std::vector<float> class_embed_w;      /* [D] (optional, Llama 4) */
+	std::vector<float> pos_embed_w;        /* [num_pos, D] or [2*pos_size, D] (optional) */
+	std::vector<float> pre_ln_w, pre_ln_b; /* [D] (optional, Pixtral / Llama 4) */
 
 	std::vector<VisionBlockWeights> blocks;
 
@@ -86,9 +110,13 @@ struct VisionMaterializedWeights {
 	VisionMergerWeights merger;
 	/* Optional Pixtral spatial patch merger: [D, merge^2 * D] */
 	std::vector<float>  pixtral_patch_merger_w;
-	/* Optional Gemma 3/4 SigLIP projector: soft_emb_norm [D] + input_proj [out_D, D] */
+	/* Optional Gemma 3/4 projector: soft_emb_norm [D], std_bias/scale [D], input_proj [out_D, D] */
 	std::vector<float>  soft_emb_norm_w;
+	std::vector<float> std_bias_w;
+	std::vector<float> std_scale_w;
 	std::vector<float>  input_proj_w;
+	/* Optional Llama 4 multimodal projector linear_1 [out_D, projector_output_dim] */
+	std::vector<float> llama4_proj_w;
 
 	/* Optional Qwen3-VL DeepStack mergers matching cfg.deepstack_visual_indexes */
 	std::vector<VisionMergerWeights> deepstack_mergers;
