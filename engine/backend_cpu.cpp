@@ -2881,19 +2881,41 @@ private:
 	{
 		if (experts_only_)
 			return 0;
-		for (auto &pl : paged_kv_layers_) {
+		struct PriorLayer {
+			size_t idx;
+			size_t old_k;
+			size_t old_v;
+			uint32_t old_cap;
+		};
+		std::vector<PriorLayer> modified;
+		modified.reserve(paged_kv_layers_.size());
+		for (size_t idx = 0u; idx < paged_kv_layers_.size(); idx++) {
+			auto &pl = paged_kv_layers_[idx];
 			if (pl.ring_blocks > 0u || pl.k_pool.empty())
 				continue;
 			if (pl.kv_cap_blocks >= new_num_blocks)
 				continue;
 			if (new_k_pool_bytes < pl.k_pool.size() ||
-			    (new_v_pool_bytes > 0u && new_v_pool_bytes < pl.v_pool.size()))
+			    new_v_pool_bytes < pl.v_pool.size())
 				return -EINVAL;
+			modified.push_back(PriorLayer{idx, pl.k_pool.size(), pl.v_pool.size(),
+			                              pl.kv_cap_blocks});
 			try {
 				pl.k_pool.resize(new_k_pool_bytes, 0u);
 				if (new_v_pool_bytes > 0u)
 					pl.v_pool.resize(new_v_pool_bytes, 0u);
 			} catch (const std::bad_alloc &) {
+				for (const auto &pr : modified) {
+					auto &rb = paged_kv_layers_[pr.idx];
+					rb.k_pool.resize(pr.old_k);
+					rb.v_pool.resize(pr.old_v);
+					rb.kv_cap_blocks = pr.old_cap;
+					try {
+						rb.k_pool.shrink_to_fit();
+						rb.v_pool.shrink_to_fit();
+					} catch (...) {
+					}
+				}
 				return -ENOMEM;
 			}
 			pl.kv_cap_blocks = new_num_blocks;

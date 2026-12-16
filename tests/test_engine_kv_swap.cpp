@@ -60,7 +60,7 @@ public:
 private:
 	static void remove_recursive(const std::string &p)
 	{
-		struct stat st{};
+		struct stat st = {};
 		if (::lstat(p.c_str(), &st) != 0)
 			return;
 		if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
@@ -166,7 +166,7 @@ void test_spill_coldest_first_permissions_and_prefetch()
 	CHECK(store.open(cfg, &err) == 0, err.c_str());
 	CHECK(store.disk_enabled(), "disk enabled");
 
-	struct stat dir_st{};
+	struct stat dir_st = {};
 	CHECK(::lstat(store.session_dir().c_str(), &dir_st) == 0 && (dir_st.st_mode & 0777) == 0700,
 	      "session dir has 0700 permissions");
 
@@ -188,7 +188,7 @@ void test_spill_coldest_first_permissions_and_prefetch()
 
 	const std::string f1 = store.entry_file_path_for_test(h1);
 	CHECK(!f1.empty(), "coldest rank=1 entry spilled to .cswp file");
-	struct stat file_st{};
+	struct stat file_st = {};
 	CHECK(::lstat(f1.c_str(), &file_st) == 0 && (file_st.st_mode & 0777) == 0600,
 	      ".cswp file has 0600 permissions");
 
@@ -246,7 +246,7 @@ void test_crc_corruption_and_truncation()
 	}
 	StateSnapshot gp, gs;
 	CHECK(store.take(h1, gp, gs) == -EIO, "corrupt body rejected with -EIO");
-	struct stat st{};
+	struct stat st = {};
 	CHECK(::lstat(p1.c_str(), &st) != 0 && errno == ENOENT, "corrupt body file unlinked");
 
 	/* 2. Corrupt header byte -> prefetch + take() returns -EIO. */
@@ -297,7 +297,7 @@ void test_cancel_during_active_spill_and_prefetch()
 	}
 	const std::string sdir = store.session_dir();
 	store.close();
-	struct stat st{};
+	struct stat st = {};
 	CHECK(::lstat(sdir.c_str(), &st) != 0 && errno == ENOENT, "stress session dir cleaned up");
 	std::printf("[PASS] test_cancel_during_active_spill_and_prefetch\n");
 }
@@ -341,7 +341,7 @@ void test_symlink_disk_cap_wear_cap_and_orphan_sweep()
 		cfg.max_daily_write_bytes = 0u;
 		CHECK(store.open(cfg) == 0, "open sweep store");
 
-		struct stat st{};
+		struct stat st = {};
 		CHECK(::lstat(dead_dir.c_str(), &st) != 0 && errno == ENOENT,
 		      "dead-PID orphan dir swept");
 		CHECK(::lstat(live_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode),
@@ -382,6 +382,41 @@ void test_symlink_disk_cap_wear_cap_and_orphan_sweep()
 		StateSnapshot gp, gs;
 		CHECK(store.take(h1, gp, gs) == 0 && store.take(h2, gp, gs) == 0,
 		      "wear-capped entries recoverable");
+		store.close();
+	}
+
+	/* 5. Transient disk-full skip clears once disk space frees up, and non-payload secondary metadata round-trips. */
+	{
+		KvSwapStore store;
+		KvSwapConfig cfg{};
+		cfg.dir = tmp.path() + "/resched_root";
+		cfg.max_ram_bytes = 0u;
+		cfg.max_disk_bytes = 40u * 1024u; /* fits one 32 KiB entry at a time */
+		cfg.max_daily_write_bytes = 0u;
+		CHECK(store.open(cfg) == 0, "open resched store");
+
+		StateSnapshot p1 = make_snap(101u, 32u * 1024u, false);
+		StateSnapshot p2 = make_snap(102u, 32u * 1024u, false);
+		StateSnapshot s2_meta_only{};
+		s2_meta_only.seq_len = 17u;
+		s2_meta_only.mrope_delta = -3;
+		s2_meta_only.ple_tail_tokens = {9, 8, 7};
+
+		const uint64_t h1 = store.put(p1, StateSnapshot{}, 1u);
+		const uint64_t h2 = store.put(p2, s2_meta_only, 2u);
+		CHECK(wait_until([&]() { return store.stats().disk_spills == 1u; }), "h1 spilled");
+		CHECK(store.stats().disk_full_skips >= 1u && store.stats().ram_entries == 1u,
+		      "h2 transiently skipped when disk full");
+
+		/* Freeing h1 should re-trigger spilling of h2! */
+		StateSnapshot gp, gs;
+		CHECK(store.take(h1, gp, gs) == 0 && snaps_equal(gp, p1),
+		      "take h1 frees disk space");
+		CHECK(wait_until([&]() { return store.stats().disk_spills >= 2u; }),
+		      "h2 automatically spilled after disk space freed");
+		CHECK(store.take(h2, gp, gs) == 0 && snaps_equal(gp, p2) &&
+		              snaps_equal(gs, s2_meta_only),
+		      "h2 with non-payload secondary metadata round-tripped bit-identically");
 		store.close();
 	}
 

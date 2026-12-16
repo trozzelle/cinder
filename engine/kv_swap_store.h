@@ -141,6 +141,7 @@ private:
 		Spilling = 1,
 		OnDisk = 2,
 		Prefetching = 3,
+		ReadingSync = 4,
 	};
 
 	struct Entry {
@@ -150,7 +151,7 @@ private:
 		bool tombstone = false;
 		bool cancel_spill = false;
 		bool prefetched = false;
-		bool spill_attempted = false;
+		bool spill_perm_fail = false;
 		int prefetch_err = 0;
 		size_t byte_size = 0u;
 		uint64_t file_bytes = 0u;
@@ -169,7 +170,8 @@ private:
 	bool wear_budget_allows_locked(uint64_t add_bytes, SteadyClock::time_point now);
 	int write_entry_file(const std::string &path, const StateSnapshot &primary,
 	                     const StateSnapshot &secondary, uint64_t handle,
-	                     uint64_t &out_file_bytes, bool &out_cancelled);
+	                     uint64_t &out_file_bytes, uint64_t &out_bytes_written,
+	                     bool &out_cancelled);
 	int read_entry_file(const std::string &path, StateSnapshot &out_primary,
 	                    StateSnapshot &out_secondary, uint64_t &out_file_bytes);
 
@@ -191,6 +193,7 @@ private:
 
 	uint64_t ram_entries_ = 0u;
 	uint64_t ram_bytes_ = 0u;
+	uint64_t prefetch_bytes_ = 0u;
 	uint64_t disk_entries_ = 0u;
 	uint64_t disk_bytes_ = 0u;
 	uint64_t disk_spills_ = 0u;
