@@ -8,7 +8,11 @@
  * tts_load_host_weights() (ADR 0002 compliant, zero WeightFormat::* / GgmlType
  * references), uploads Talker & CodePredictor linear weights as FP16 and
  * norms, biases, and 12 Hz Decoder weights as FP32, and executes all stages on
- * an owned HIP stream via engine/kernels/tts_ops.hip.
+ * an owned HIP stream via engine/kernels/tts_ops.hip. Base checkpoints also run
+ * the voice-cloning encoders: the ECAPA-TDNN speaker encoder (ASP tdnn applies
+ * ReLU then tanh) and the Mimi speech tokenizer encoder (SEANet causal convs,
+ * causal transformer, replicate-padded 25 -> 12.5 Hz downsample, split RVQ),
+ * whose reductions use wave32_sum / wave32_max. Reference PCM must be finite.
  */
 
 #include "tts_backend.h"
@@ -326,7 +330,7 @@ public:
 		}
 
 		TtsHostWeights w;
-		int rc = tts_load_host_weights(store, cfg, w, err, /*load_clone_encoders=*/false);
+		int rc = tts_load_host_weights(store, cfg, w, err, /*load_clone_encoders=*/true);
 		if (rc != 0)
 			return rc;
 		if (w.has_speech_encoder && cfg.enc_head_dim > kTtsMaxHeadDim) {
@@ -569,6 +573,13 @@ public:
 			set_err(err, "HipTtsBackend::encode_audio_codes reference audio exceeds "
 			             "maximum sample count");
 			return -EINVAL;
+		}
+		for (size_t i = 0u; i < n_samples; ++i) {
+			if (!std::isfinite(pcm_24k[i])) {
+				set_err(err, "HipTtsBackend::encode_audio_codes reference PCM "
+				             "contains non-finite samples");
+				return -EINVAL;
+			}
 		}
 
 		const int rc = encode_audio_codes_impl(pcm_24k, static_cast<uint32_t>(n_samples),
@@ -2371,12 +2382,14 @@ private:
 	}
 
 	int mimi_causal_conv1d(const void *in, const DevConv1dF32 &c, void *out, uint32_t T_in,
-	                       uint32_t T_out, bool add_residual = false)
+	                       uint32_t T_out, bool add_residual = false, bool replicate = false)
 	{
 		const uint32_t res_u32 = add_residual ? 1u : 0u;
+		const uint32_t rep_u32 = replicate ? 1u : 0u;
 		return launch(fn_.mimi_causal_conv1d, blocks_for(T_out), c.out_ch, 256u, in,
 		              static_cast<const void *>(c.w.p), static_cast<const void *>(c.b.p),
-		              out, c.in_ch, c.out_ch, T_in, T_out, c.ksize, c.stride, res_u32);
+		              out, c.in_ch, c.out_ch, T_in, T_out, c.ksize, c.stride, res_u32,
+		              rep_u32);
 	}
 
 	int reserve_speaker_encoder(uint32_t T, std::string *err)
@@ -2488,7 +2501,7 @@ private:
 			const size_t chunk_bytes = static_cast<size_t>(chunk_elems) * sizeof(float);
 			const void *in_ptr =
 				(b == 0u) ? spk_x_.p
-				          : static_cast<const void *>(
+					  : static_cast<const void *>(
 						    static_cast<const uint8_t *>(spk_mfa_in_.p) +
 						    prev_off);
 			void *out_ptr = static_cast<uint8_t *>(spk_mfa_in_.p) + cur_off;
@@ -2556,7 +2569,7 @@ private:
 			            spk_asp_cat_.p, c4, T);
 		}
 		if (rc == 0)
-			rc = conv1d_reflect(spk_asp_cat_.p, spk_.asp_tdnn, spk_asp_h_.p, T, 2u);
+			rc = conv1d_reflect(spk_asp_cat_.p, spk_.asp_tdnn, spk_asp_h_.p, T, 3u);
 		if (rc == 0)
 			rc = conv1d_reflect(spk_asp_h_.p, spk_.asp_conv, spk_asp_logits_.p, T, 0u);
 		if (rc == 0) {
@@ -2846,7 +2859,8 @@ private:
 			rc = transpose_f32(enc_tf_state_.p, cur_buf->p, tf_T, H);
 			if (rc == 0) {
 				rc = mimi_causal_conv1d(cur_buf->p, enc_.downsample, tmp1->p, tf_T,
-				                        T_out);
+				                        T_out, /*add_residual=*/false,
+				                        /*replicate=*/true);
 			}
 			if (rc == 0)
 				rc = transpose_f32(tmp1->p, enc_tf_state_.p, H, T_out);

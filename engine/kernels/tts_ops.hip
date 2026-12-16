@@ -3,12 +3,16 @@
  *
  * AMD Radeon AI PRO R9700 (gfx1201, RDNA 4, Wave32) HIP 7 kernels for Qwen3-TTS
  * 12 Hz speech synthesis (Talker, CodePredictor, and 12 Hz Speech Tokenizer
- * Decoder in engine/tts_hip.cpp), included by r9700_ops.hip.
+ * Decoder in engine/tts_hip.cpp), included by r9700_ops.hip. Also carries the
+ * Base voice-cloning encoder stages: the ECAPA-TDNN speaker encoder (reflect-padded
+ * Conv1d with ReLU / tanh / ReLU-then-tanh modes, SE gate, attentive statistics
+ * pooling) and the Mimi speech tokenizer encoder (causal strided Conv1d with
+ * optional replicate edge padding, causal transformer, split RVQ nearest-L2).
  *
  * Hardware invariants:
  *   - Zero PCIe/system atomics
  *   - Wave32 reductions exclusively via hip_common.hip helpers (wave32_sum /
- *     wave32_sum_all); zero raw __shfl_down / __shfl_xor calls
+ *     wave32_max / wave32_sum_all); zero raw __shfl_down / __shfl_xor calls
  *   - No duplicated helpers from hip_common.hip or hip_wmma.hip
  *   - Trailing __syncthreads() in shared-memory reductions to prevent WAR races
  *   - Lean register/LDS footprint for 0 scratch across all gfx1201 kernels
@@ -741,7 +745,7 @@ extern "C" __global__ __launch_bounds__(256) void tts_clamp_f32(const float *in,
 
 /* -------------------------------------------------------------------------- */
 /* Reflect-padded Conv1d: in [in_ch, T] -> out [out_ch, T]                    */
-/*   act_mode: 0 = none, 1 = ReLU, 2 = tanh                                   */
+/*   act_mode: 0 = none, 1 = ReLU, 2 = tanh, 3 = ReLU then tanh (ASP tdnn)   */
 /*   Grid: (ceil(T / 256), out_ch, 1), Block: (256, 1, 1)                     */
 /* -------------------------------------------------------------------------- */
 
@@ -788,6 +792,8 @@ extern "C" __global__ __launch_bounds__(256) void tts_conv1d_reflect_f32(
 			acc = 0.0f;
 	} else if (act_mode == 2u) {
 		acc = tanhf(acc);
+	} else if (act_mode == 3u) {
+		acc = tanhf(fmaxf(acc, 0.0f));
 	}
 	out[static_cast<uint64_t>(o) * T + t] = acc;
 }
@@ -941,17 +947,19 @@ extern "C" __global__ __launch_bounds__(256) void tts_asp_pool_f32(const float *
 /* -------------------------------------------------------------------------- */
 /* Mimi Causal Strided Conv1d: in [in_ch, T_in] -> out [out_ch, T_out]        */
 /*   left_pad = ksize - stride; T_out = (T_in + stride - 1) / stride          */
+/*   replicate: out-of-range taps read the nearest edge frame (clamp to       */
+/*   [0, T_in-1], Mimi pad_mode="replicate") instead of zero                  */
 /*   Grid: (ceil(T_out / 256), out_ch, 1), Block: (256, 1, 1)                 */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(256) void tts_mimi_causal_conv1d_f32(
 	const float *in, const float *w, const float *b, float *out, uint32_t in_ch,
 	uint32_t out_ch, uint32_t T_in, uint32_t T_out, uint32_t ksize, uint32_t stride,
-	uint32_t add_residual)
+	uint32_t add_residual, uint32_t replicate)
 {
 	const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 	const uint32_t o = blockIdx.y;
-	if (t >= T_out || o >= out_ch || ksize == 0u || stride == 0u)
+	if (t >= T_out || o >= out_ch || ksize == 0u || stride == 0u || T_in == 0u)
 		return;
 
 	const int64_t left_pad = static_cast<int64_t>(ksize) - static_cast<int64_t>(stride);
@@ -963,7 +971,13 @@ extern "C" __global__ __launch_bounds__(256) void tts_mimi_causal_conv1d_f32(
 		const float *xin = in + static_cast<uint64_t>(ic) * T_in;
 		const float *wic = wo + static_cast<uint64_t>(ic) * ksize;
 		for (uint32_t k = 0u; k < ksize; k++) {
-			const int64_t pos = base + static_cast<int64_t>(k);
+			int64_t pos = base + static_cast<int64_t>(k);
+			if (replicate != 0u) {
+				if (pos < 0)
+					pos = 0;
+				else if (pos > static_cast<int64_t>(T_in) - 1)
+					pos = static_cast<int64_t>(T_in) - 1;
+			}
 			if (pos >= 0 && pos < static_cast<int64_t>(T_in))
 				acc = fmaf(xin[pos], wic[k], acc);
 		}
@@ -1079,6 +1093,9 @@ extern "C" __global__ __launch_bounds__(256) void tts_rvq_nearest_l2_f32(
 				gc = sh_c[w];
 			}
 		}
+		/* NaN/Inf distances never win a comparison: keep the index in range. */
+		if (gc >= cb_size)
+			gc = 0u;
 		sh_c[0] = gc;
 		out_codes[static_cast<uint64_t>(t) * code_stride + code_offset] =
 			static_cast<int32_t>(gc);

@@ -786,7 +786,7 @@ void register_all_tts_signatures(const MockCtx &mc)
 		{"tts_se_gate_res_f32", "pppuu"},
 		{"tts_asp_cat_f32", "ppuu"},
 		{"tts_asp_pool_f32", "pppuu"},
-		{"tts_mimi_causal_conv1d_f32", "ppppuuuuuuu"},
+		{"tts_mimi_causal_conv1d_f32", "ppppuuuuuuuu"},
 		{"tts_elu_f32", "ppQ"},
 		{"tts_layernorm_rows_f32", "ppppuuf"},
 		{"tts_rvq_nearest_l2_f32", "pppuuuuuu"},
@@ -929,9 +929,9 @@ void run_mock_base_case(const MockCtx &mc, CloneCase &c)
 	}
 	CHECK_EQ(spk_d2d, 3);
 
-	/* Check block0 ReLU, asp_tdnn tanh, fc none + T=1 */
+	/* Check block0 ReLU, asp_tdnn ReLU-then-tanh, fc none + T=1 */
 	CHECK_EQ(conv_ref.front()->args[9], 1u);
-	CHECK_EQ(conv_ref[conv_ref.size() - 3u]->args[9], 2u); /* asp_tdnn: tanh */
+	CHECK_EQ(conv_ref[conv_ref.size() - 3u]->args[9], 3u); /* asp_tdnn: ReLU then tanh */
 	CHECK_EQ(conv_ref.back()->args[6], 1u);                /* fc: T=1 */
 	CHECK_EQ(conv_ref.back()->args[9], 0u);                /* fc: no act */
 
@@ -972,7 +972,7 @@ void run_mock_base_case(const MockCtx &mc, CloneCase &c)
 	                               &err) == 0);
 	const uint32_t expected_frames =
 		static_cast<uint32_t>((c.pcm_short.size() + c.mc.tts.encode_downsample_rate - 1u) /
-		                      c.mc.tts.encode_downsample_rate);
+	                              c.mc.tts.encode_downsample_rate);
 	CHECK_EQ(n_frames, expected_frames);
 	CHECK_EQ(codes.size(), static_cast<size_t>(expected_frames) * c.mc.tts.num_code_groups);
 	CHECK_EQ(s->pending_async_ops, 0);
@@ -993,6 +993,11 @@ void run_mock_base_case(const MockCtx &mc, CloneCase &c)
 		1u + 3u * n_stages + 1u + (c.spec.has_downsample ? 1u : 0u);
 	CHECK_EQ(mimi_conv.size(), expected_mimi_convs);
 	CHECK_EQ(elu_l.size(), 3u * n_stages + 1u);
+	/* Only the optional 25 -> 12.5 Hz downsample (last mimi conv) uses replicate padding */
+	for (size_t i = 0u; i < mimi_conv.size(); ++i) {
+		const bool is_ds = c.spec.has_downsample && i + 1u == mimi_conv.size();
+		CHECK_EQ(mimi_conv[i]->args[11], is_ds ? 1u : 0u);
+	}
 	CHECK_EQ(transp_l.size(), c.spec.has_downsample ? 3u : 1u);
 	CHECK_EQ(ln_rows.size(), static_cast<size_t>(c.mc.tts.enc_num_hidden_layers * 2u));
 	CHECK_EQ(rope_l.size(), static_cast<size_t>(c.mc.tts.enc_num_hidden_layers));
@@ -1045,6 +1050,21 @@ void run_mock_base_case(const MockCtx &mc, CloneCase &c)
 	                                        1u,
 	                                codes, n_frames, &err),
 	         -EINVAL);
+	{
+		/* Non-finite PCM must be rejected before any device work. */
+		std::vector<float> bad = c.pcm_short;
+		const auto launches_before = s->launch_count;
+		for (float v : {std::numeric_limits<float>::quiet_NaN(),
+		                std::numeric_limits<float>::infinity()}) {
+			bad[bad.size() / 2u] = v;
+			CHECK_EQ(be->encode_audio_codes(bad.data(), bad.size(), codes, n_frames,
+			                                &err),
+			         -EINVAL);
+			CHECK(codes.empty());
+			CHECK_EQ(n_frames, 0u);
+		}
+		CHECK_EQ(s->launch_count, launches_before);
+	}
 
 	be.reset();
 	CHECK_EQ(s->active_allocs, 0);
@@ -1241,8 +1261,10 @@ bool run_live_case(CloneCase &c)
 	auto cpu = create_cpu_tts_backend();
 	auto hip = create_hip_tts_backend();
 	if (!cpu || !hip) {
+		std::fprintf(stderr, "FAIL live backend factory returned null (cpu=%d hip=%d)\n",
+		             cpu ? 1 : 0, hip ? 1 : 0);
 		g_failures++;
-		return false;
+		return true;
 	}
 
 	const int hip_rc = hip->init(*c.store, c.mc.tts, &err);
