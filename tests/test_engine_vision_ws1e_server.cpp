@@ -37,7 +37,8 @@
 namespace fs = std::filesystem;
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_fails = 0;
 
@@ -234,7 +235,7 @@ std::string http_request(uint16_t port, const std::string &method, const std::st
 	const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0)
 		return "";
-	struct sockaddr_in sa{};
+	sockaddr_in sa{};
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(port);
 	::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
@@ -242,8 +243,8 @@ std::string http_request(uint16_t port, const std::string &method, const std::st
 		::close(fd);
 		return "";
 	}
-	std::string req = method + " " + path +
-	                  " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+	std::string req =
+		method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
 	if (!body.empty()) {
 		req += "Content-Type: application/json\r\nContent-Length: " +
 		       std::to_string(body.size()) + "\r\n";
@@ -339,8 +340,7 @@ bool write_tokenizer_json(const std::string &dir, const std::vector<std::string>
 /* ================================================================== */
 void test_tokenizer_gemma4_and_llama4()
 {
-	const std::string tmp =
-		"/tmp/cinder_ws1e_tok_" + std::to_string(getpid());
+	const std::string tmp = "/tmp/cinder_ws1e_tok_" + std::to_string(getpid());
 	fs::remove_all(tmp);
 	fs::create_directories(tmp);
 
@@ -348,10 +348,12 @@ void test_tokenizer_gemma4_and_llama4()
 	{
 		const std::string gdir = tmp + "/gemma4";
 		fs::create_directories(gdir);
-		const std::vector<std::string> sp = {
-			"<|turn>", "<turn|>", "<|image>", "<|image|>", "<image|>",
-			"<|audio>", "<|audio|>", "<audio|>", "<start_of_image>",
-			"<image_soft_token>", "<end_of_image>"};
+		const std::vector<std::string> sp = {"<|turn>",          "<turn|>",
+		                                     "<|image>",         "<|image|>",
+		                                     "<image|>",         "<|audio>",
+		                                     "<|audio|>",        "<audio|>",
+		                                     "<start_of_image>", "<image_soft_token>",
+		                                     "<end_of_image>"};
 		REQUIRE(write_tokenizer_json(gdir, sp, 1, 2));
 		Tokenizer tok;
 		std::string err;
@@ -442,8 +444,8 @@ void test_tokenizer_gemma4_and_llama4()
 		const std::string ldir = tmp + "/llama4";
 		fs::create_directories(ldir);
 		const std::vector<std::string> sp = {
-			"<|header_start|>", "<|header_end|>", "<|eot|>",
-			"<|image_start|>",  "<|image_end|>",  "<|image|>",
+			"<|header_start|>", "<|header_end|>",       "<|eot|>",
+			"<|image_start|>",  "<|image_end|>",        "<|image|>",
 			"<|patch|>",        "<|tile_x_separator|>", "<|tile_y_separator|>"};
 		REQUIRE(write_tokenizer_json(ldir, sp, 1, 2));
 		Tokenizer tok;
@@ -603,19 +605,26 @@ bool build_synthetic_gemma4_vlm_dir(const std::string &dir)
 		ts.push_back({lp + "input_layernorm.weight", {O}, std::vector<float>(O, 1.0f)});
 		ts.push_back(
 			{lp + "post_attention_layernorm.weight", {O}, std::vector<float>(O, 1.0f)});
+		ts.push_back({lp + "pre_feedforward_layernorm.weight",
+		              {O},
+		              std::vector<float>(O, 1.0f)});
+		ts.push_back({lp + "post_feedforward_layernorm.weight",
+		              {O},
+		              std::vector<float>(O, 1.0f)});
 		ts.push_back(
-			{lp + "pre_feedforward_layernorm.weight", {O}, std::vector<float>(O, 1.0f)});
-		ts.push_back(
-			{lp + "post_feedforward_layernorm.weight", {O}, std::vector<float>(O, 1.0f)});
-		ts.push_back({lp + "self_attn.q_proj.weight", {16u, O}, det_vec(16u * O, base + 1u)});
+			{lp + "self_attn.q_proj.weight", {16u, O}, det_vec(16u * O, base + 1u)});
 		ts.push_back({lp + "self_attn.k_proj.weight", {8u, O}, det_vec(8u * O, base + 2u)});
 		ts.push_back({lp + "self_attn.v_proj.weight", {8u, O}, det_vec(8u * O, base + 3u)});
-		ts.push_back({lp + "self_attn.o_proj.weight", {O, 16u}, det_vec(O * 16u, base + 4u)});
+		ts.push_back(
+			{lp + "self_attn.o_proj.weight", {O, 16u}, det_vec(O * 16u, base + 4u)});
 		ts.push_back({lp + "self_attn.q_norm.weight", {8u}, std::vector<float>(8u, 1.0f)});
 		ts.push_back({lp + "self_attn.k_norm.weight", {8u}, std::vector<float>(8u, 1.0f)});
-		ts.push_back({lp + "mlp.gate_proj.weight", {I_txt, O}, det_vec(I_txt * O, base + 5u)});
-		ts.push_back({lp + "mlp.up_proj.weight", {I_txt, O}, det_vec(I_txt * O, base + 6u)});
-		ts.push_back({lp + "mlp.down_proj.weight", {O, I_txt}, det_vec(O * I_txt, base + 7u)});
+		ts.push_back(
+			{lp + "mlp.gate_proj.weight", {I_txt, O}, det_vec(I_txt * O, base + 5u)});
+		ts.push_back(
+			{lp + "mlp.up_proj.weight", {I_txt, O}, det_vec(I_txt * O, base + 6u)});
+		ts.push_back(
+			{lp + "mlp.down_proj.weight", {O, I_txt}, det_vec(O * I_txt, base + 7u)});
 	}
 	/* Vision tower weights */
 	ts.push_back({"vision_tower.patch_embedder.input_proj.weight",
@@ -676,8 +685,8 @@ bool build_synthetic_llama4_vlm_dir(const std::string &dir)
 	fs::create_directories(dir);
 
 	const std::vector<std::string> sp = {
-		"<|header_start|>", "<|header_end|>", "<|eot|>",
-		"<|image_start|>",  "<|image_end|>",  "<|image|>",
+		"<|header_start|>", "<|header_end|>",       "<|eot|>",
+		"<|image_start|>",  "<|image_end|>",        "<|image|>",
 		"<|patch|>",        "<|tile_x_separator|>", "<|tile_y_separator|>"};
 	if (!write_tokenizer_json(dir, sp, 1, 2))
 		return false;
@@ -772,9 +781,7 @@ bool build_synthetic_llama4_vlm_dir(const std::string &dir)
 	         {D, 3u * P * P},
 	         det_vec(D * 3u * P * P, 601u)},
 		{"vision_model.class_embedding", {D}, det_vec(D, 602u)},
-		{"vision_model.positional_embedding_vlm",
-	         {seg_len, D},
-	         det_vec(seg_len * D, 603u)},
+		{"vision_model.positional_embedding_vlm", {seg_len, D}, det_vec(seg_len * D, 603u)},
 		{"vision_model.layernorm_pre.weight", {D}, std::vector<float>(D, 1.0f)},
 		{"vision_model.layernorm_pre.bias", {D}, std::vector<float>(D, 0.0f)},
 		{"vision_model.layernorm_post.weight", {D}, std::vector<float>(D, 1.0f)},
@@ -807,9 +814,13 @@ bool build_synthetic_llama4_vlm_dir(const std::string &dir)
 	         {D, D},
 	         det_vec(D * D, 610u)},
 		{"vision_model.model.layers.0.self_attn.o_proj.bias", {D}, det_vec(D, 611u)},
-		{"vision_model.model.layers.0.mlp.fc1.weight", {I_vis, D}, det_vec(I_vis * D, 612u)},
+		{"vision_model.model.layers.0.mlp.fc1.weight",
+	         {I_vis, D},
+	         det_vec(I_vis * D, 612u)},
 		{"vision_model.model.layers.0.mlp.fc1.bias", {I_vis}, det_vec(I_vis, 613u)},
-		{"vision_model.model.layers.0.mlp.fc2.weight", {D, I_vis}, det_vec(D * I_vis, 614u)},
+		{"vision_model.model.layers.0.mlp.fc2.weight",
+	         {D, I_vis},
+	         det_vec(D * I_vis, 614u)},
 		{"vision_model.model.layers.0.mlp.fc2.bias", {D}, det_vec(D, 615u)},
 		{"vision_model.vision_adapter.mlp.fc1.weight",
 	         {A_hid, D * m * m},
@@ -827,15 +838,15 @@ bool build_synthetic_llama4_vlm_dir(const std::string &dir)
 /* ================================================================== */
 void test_gemma4_scheduler_and_server()
 {
-	const std::string dir =
-		"/tmp/cinder_ws1e_gemma4_srv_" + std::to_string(getpid());
+	const std::string dir = "/tmp/cinder_ws1e_gemma4_srv_" + std::to_string(getpid());
 	REQUIRE(build_synthetic_gemma4_vlm_dir(dir));
 
 	/* 2a. model_fit accounts for Gemma 4 vision tower with 256 MiB scratch */
 	{
 		ModelFootprint fp{};
 		std::string err;
-		CHECK(inspect_model_footprint(dir, KvCacheType::F16, KvCacheType::F16, fp, &err) == 0);
+		CHECK(inspect_model_footprint(dir, KvCacheType::F16, KvCacheType::F16, fp, &err) ==
+		      0);
 		CHECK(fp.has_vision);
 		CHECK(fp.vision_bytes >= 256ull * 1024ull * 1024ull);
 	}
@@ -843,10 +854,8 @@ void test_gemma4_scheduler_and_server()
 	/* 2b. Bidirectional chunk alignment: chunk_size=10 (would split span [8, 12) without
 	 *     alignment) MUST produce identical logits to single-chunk prefill (chunk_size=64). */
 	auto run_gemma4_logits = [&](uint32_t prefill_chunk, uint32_t prefix_mb,
-	                             const std::vector<int32_t> &raw_ids,
-	                             const DecodedImage &img,
-	                             std::vector<float> &out_logits,
-	                             uint32_t *out_cached = nullptr,
+	                             const std::vector<int32_t> &raw_ids, const DecodedImage &img,
+	                             std::vector<float> &out_logits, uint32_t *out_cached = nullptr,
 	                             DualGpuEngine *reuse_eng = nullptr,
 	                             uint32_t ckpt_pos = 0u) -> bool {
 		DualGpuEngine local_eng;
@@ -902,23 +911,23 @@ void test_gemma4_scheduler_and_server()
 	REQUIRE(logits_single.size() == logits_chunked.size());
 	double max_diff = 0.0;
 	for (size_t i = 0u; i < logits_single.size(); ++i)
-		max_diff = std::max<double>(max_diff, std::fabs(logits_single[i] - logits_chunked[i]));
-	CHECK_MSG(max_diff < 1e-5, "chunked vs single-chunk Gemma 4 max_diff=" + std::to_string(max_diff));
+		max_diff =
+			std::max<double>(max_diff, std::fabs(logits_single[i] - logits_chunked[i]));
+	CHECK_MSG(max_diff < 1e-5,
+	          "chunked vs single-chunk Gemma 4 max_diff=" + std::to_string(max_diff));
 
-	/* 2c. PrefixCache + VRAM CoW span-boundary snapping:
-	 *     17 prefix tokens -> <|image> at 17, 4 soft tokens [18, 22), <image|> at 22, tail.
-	 *     Prefill A (cached), then B (different image: must snap to <= 18 and match cold B),
-	 *     then C (same image A, different tail: must reuse full span >= 22 and match cold C). */
+	/* 2c. SWA hybrid PrefixCache span-boundary checkpoint snapping and full-span reuse:
+	 *     17 prefix tokens -> <|image> at 17, 4 soft tokens [18, 22), <image|> at 22, tail. */
 	/* Prompt A has a mid-span checkpoint request at pos 20 (inside [18, 22)): scheduler
 	 * MUST snap the checkpoint to 18 (span start) and also cache full A (len 25).
 	 * Prompt B (different image) reuses the snapped prefix at 18 without corrupting [18, 22);
 	 * Prompt C (same image A + extended tail) reuses the full 25-token prefix. */
-	const std::vector<int32_t> p_A = {1,  3,  4,  5,  6,  7,  8,  9, 10, 11,
+	const std::vector<int32_t> p_A = {1,  3,  4,  5,  6,  7,  8,  9,  10, 11,
 	                                  12, 13, 14, 15, 16, 17, 18, 22, 3,  4};
-	const std::vector<int32_t> p_B = {1,  3,  4,  5,  6,  7,  8,  9, 10, 11,
+	const std::vector<int32_t> p_B = {1,  3,  4,  5,  6,  7,  8,  9,  10, 11,
 	                                  12, 13, 14, 15, 16, 17, 18, 22, 5,  6};
-	const std::vector<int32_t> p_C = {1,  3,  4,  5,  6,  7,  8,  9, 10, 11,
-	                                  12, 13, 14, 15, 16, 17, 18, 22, 3,  4, 7, 8};
+	const std::vector<int32_t> p_C = {1,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12,
+	                                  13, 14, 15, 16, 17, 18, 22, 3, 4,  7,  8};
 	std::vector<float> cold_B, cold_C;
 	REQUIRE(run_gemma4_logits(64u, 0u, p_B, imgB, cold_B));
 	REQUIRE(run_gemma4_logits(64u, 0u, p_C, imgA, cold_C));
@@ -953,7 +962,40 @@ void test_gemma4_scheduler_and_server()
 	CHECK_MSG(diff_C < 1e-5, "imgC warm vs cold diff=" + std::to_string(diff_C));
 	cached_eng.shutdown();
 
-	/* 2d. CinderServer HTTP E2E for Gemma 4 */
+	/* 2d. PrefillDecode remote-prefill bidirectional chunk alignment parity:
+	 *     chunk_size=10 across remote prefill (pd_min_prompt_tokens=1) must match single-chunk
+	 *     logits_single to < 1e-5 without splitting span [8, 12). */
+	{
+		DualGpuEngine pd_eng;
+		EngineOptions opts;
+		opts.model_path = dir;
+		opts.mode = ExecMode::PrefillDecode;
+		opts.prefill_gpu = BackendKind::Cpu;
+		opts.decode_gpu = BackendKind::Cpu;
+		opts.vision_gpu = VisionGpuChoice::Cpu;
+		opts.pd_min_prompt_tokens = 1u;
+		opts.context_len = 128u;
+		opts.prefill_chunk = 10u;
+		opts.prefill_chunk_explicit = true;
+		opts.wire_f32 = true;
+		opts.dump_logits = true;
+		std::string err;
+		REQUIRE(pd_eng.init(opts, &err) == 0);
+		std::vector<float> pd_logits;
+		REQUIRE(run_gemma4_logits(10u, 0u, prompt_chunk, imgA, pd_logits, nullptr,
+		                          &pd_eng));
+		REQUIRE(pd_logits.size() == logits_single.size());
+		double pd_diff = 0.0;
+		for (size_t i = 0u; i < logits_single.size(); ++i)
+			pd_diff = std::max<double>(pd_diff,
+			                           std::fabs(logits_single[i] - pd_logits[i]));
+		CHECK_MSG(pd_diff < 1e-5,
+		          "PrefillDecode chunked vs single-chunk Gemma 4 max_diff=" +
+		                  std::to_string(pd_diff));
+		pd_eng.shutdown();
+	}
+
+	/* 2e. CinderServer HTTP E2E for Gemma 4 */
 	{
 		ServerOptions sopts;
 		sopts.host = "127.0.0.1";
@@ -972,7 +1014,8 @@ void test_gemma4_scheduler_and_server()
 
 		const std::string st_resp = http_request(port, "GET", "/v1/status");
 		CHECK_MSG(is_http_status(st_resp, 200), st_resp);
-		CHECK_MSG(http_body(st_resp).find("\"vision_arch\":\"gemma4\"") != std::string::npos,
+		CHECK_MSG(http_body(st_resp).find("\"vision_arch\":\"gemma4\"") !=
+		                  std::string::npos,
 		          http_body(st_resp));
 
 		const std::string png_uri =
@@ -980,8 +1023,7 @@ void test_gemma4_scheduler_and_server()
 		const std::string chat_body =
 			R"({"model":"gemma4-synth","max_tokens":3,"temperature":0,"messages":[{"role":"user","content":[)"
 			R"({"type":"image_url","image_url":{"url":")" +
-			png_uri +
-			R"("}},{"type":"text","text":"describe"}]}]})";
+			png_uri + R"("}},{"type":"text","text":"describe"}]}]})";
 		const std::string chat_resp =
 			http_request(port, "POST", "/v1/chat/completions", chat_body);
 		CHECK_MSG(is_http_status(chat_resp, 200), http_body(chat_resp));
@@ -989,8 +1031,7 @@ void test_gemma4_scheduler_and_server()
 		const std::string resp_body =
 			R"({"model":"gemma4-synth","max_output_tokens":3,"temperature":0,"input":[{"role":"user","content":[)"
 			R"({"type":"input_image","image_url":")" +
-			png_uri +
-			R"("},{"type":"input_text","text":"describe"}]}]})";
+			png_uri + R"("},{"type":"input_text","text":"describe"}]}]})";
 		const std::string resp_http =
 			http_request(port, "POST", "/v1/responses", resp_body);
 		CHECK_MSG(is_http_status(resp_http, 200), http_body(resp_http));
@@ -1006,15 +1047,15 @@ void test_gemma4_scheduler_and_server()
 /* ================================================================== */
 void test_llama4_server()
 {
-	const std::string dir =
-		"/tmp/cinder_ws1e_llama4_srv_" + std::to_string(getpid());
+	const std::string dir = "/tmp/cinder_ws1e_llama4_srv_" + std::to_string(getpid());
 	REQUIRE(build_synthetic_llama4_vlm_dir(dir));
 
 	/* 3a. model_fit accounts for Llama 4 vision tower with 256 MiB scratch */
 	{
 		ModelFootprint fp{};
 		std::string err;
-		CHECK(inspect_model_footprint(dir, KvCacheType::F16, KvCacheType::F16, fp, &err) == 0);
+		CHECK(inspect_model_footprint(dir, KvCacheType::F16, KvCacheType::F16, fp, &err) ==
+		      0);
 		CHECK(fp.has_vision);
 		CHECK(fp.vision_bytes >= 256ull * 1024ull * 1024ull);
 	}
@@ -1038,7 +1079,8 @@ void test_llama4_server()
 
 		const std::string st_resp = http_request(port, "GET", "/v1/status");
 		CHECK_MSG(is_http_status(st_resp, 200), st_resp);
-		CHECK_MSG(http_body(st_resp).find("\"vision_arch\":\"llama4\"") != std::string::npos,
+		CHECK_MSG(http_body(st_resp).find("\"vision_arch\":\"llama4\"") !=
+		                  std::string::npos,
 		          http_body(st_resp));
 
 		const std::string png_uri =
@@ -1046,8 +1088,7 @@ void test_llama4_server()
 		const std::string chat_body =
 			R"({"model":"llama4-synth","max_tokens":3,"temperature":0,"messages":[{"role":"user","content":[)"
 			R"({"type":"image_url","image_url":{"url":")" +
-			png_uri +
-			R"("}},{"type":"text","text":"describe"}]}]})";
+			png_uri + R"("}},{"type":"text","text":"describe"}]}]})";
 		const std::string chat_resp =
 			http_request(port, "POST", "/v1/chat/completions", chat_body);
 		CHECK_MSG(is_http_status(chat_resp, 200), http_body(chat_resp));

@@ -1086,6 +1086,29 @@ uint32_t snap_prefix_to_bidir_boundary(const PreparedVision *pv, uint32_t len, b
 	return len;
 }
 
+/*
+ * Keep every bidirectional visual span [s, e) whole inside a single prefill chunk whenever it
+ * fits within max_scratch_chunk: shrink to s - p if the span starts inside the chunk, or expand
+ * to e - p if it starts at/before p and fits within max_scratch_chunk.
+ */
+uint32_t align_chunk_for_bidir_spans(const PreparedVision *pv, uint32_t p, uint32_t n,
+                                     uint32_t target_end, uint32_t max_scratch_chunk)
+{
+	if (!pv || pv->bidir_spans.empty() || n == 0u)
+		return n;
+	const uint32_t chunk_end = p + n;
+	for (const auto &sp : pv->bidir_spans) {
+		if (sp.first < chunk_end && chunk_end < sp.second) {
+			if (sp.first > p)
+				return sp.first - p;
+			if (sp.second - p <= max_scratch_chunk)
+				return std::min(sp.second - p, target_end - p);
+			break;
+		}
+	}
+	return n;
+}
+
 } /* anonymous namespace */
 
 enum class SlotState : uint8_t {
@@ -1916,6 +1939,14 @@ int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot, uint32_t k
 	const auto &prompt_ids = slot.item.req.prompt_ids;
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const uint32_t p = slot.prompt_pos;
+	const PreparedVision *pd_pv = slot.item.vision.get();
+	if (!slot.checkpoint_saved && slot.ckpt_target > p && pd_pv &&
+	    !pd_pv->bidir_spans.empty()) {
+		slot.ckpt_target = snap_prefix_to_bidir_boundary(pd_pv, slot.ckpt_target,
+		                                                 /*block_align=*/false);
+		if (slot.ckpt_target <= p)
+			slot.ckpt_target = 0u;
+	}
 	const uint32_t target_end =
 		(!slot.checkpoint_saved && slot.ckpt_target > p) ? slot.ckpt_target : prompt_len;
 	const uint32_t suffix_len = target_end - p;
@@ -2037,7 +2068,8 @@ int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot, uint32_t k
 			static_cast<size_t>(eng_.cfg_.residual_dim()) * h_elem_bytes;
 		uint32_t cp = p;
 		while (cp < target_end) {
-			const uint32_t cn = std::min(chunk, target_end - cp);
+			const uint32_t cn = align_chunk_for_bidir_spans(
+				pd_pv, cp, std::min(chunk, target_end - cp), target_end, chunk);
 			const bool is_last_c = (cp + cn == target_end);
 			const size_t pkt_begin = job.packets.size();
 			for (uint32_t l = 0u; l < k_layers; l++) {
@@ -3262,7 +3294,7 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 		if (eff_retained < retained_match_len && is_hybrid)
 			eff_retained = 0u;
 		if (eff_retained > cached_len) {
-			hit        = std::move(retained_snap);
+			hit = std::move(retained_snap);
 			cached_len = eff_retained;
 		}
 	}
@@ -5116,20 +5148,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	uint32_t n = (use_ls_solo_pipe || use_spec_ext_solo)
 	                     ? (target_end - p)
 	                     : std::min(local_chunk_cap, target_end - p);
-	/* Keep every Gemma 4 bidirectional vision span whole inside a single prefill chunk
-	 * whenever it fits within the backend's allocated prefill_chunk scratch capacity. */
-	if (pv && !pv->bidir_spans.empty() && !(use_ls_solo_pipe || use_spec_ext_solo)) {
-		const uint32_t chunk_end = p + n;
-		for (const auto &sp : pv->bidir_spans) {
-			if (sp.first < chunk_end && chunk_end < sp.second) {
-				if (sp.first > p) {
-					n = sp.first - p;
-				} else if (sp.second - p <= max_scratch_chunk) {
-					n = std::min(sp.second - p, target_end - p);
-				}
-				break;
-			}
-		}
+	if (!(use_ls_solo_pipe || use_spec_ext_solo)) {
+		n = align_chunk_for_bidir_spans(pv, p, n, target_end, max_scratch_chunk);
 	}
 	const bool is_last_chunk = (p + n == prompt_len);
 
@@ -7878,7 +7898,8 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 		}
 	}
 
-	if (vision_cfg_.arch == VisionArch::Gemma4 && !pv->spans.empty()) {
+	if ((vision_cfg_.arch == VisionArch::Gemma4 || vision_cfg_.use_bidir_image_attn_swa) &&
+	    !pv->spans.empty()) {
 		pv->bidir_max_k.resize(n_prompt);
 		for (uint32_t q = 0u; q < n_prompt; ++q)
 			pv->bidir_max_k[q] = q;

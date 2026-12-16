@@ -2635,7 +2635,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			/* Deterministic model fingerprint: vision weights content + every shape-affecting config field. */
 			const Digest32 vfp = compute_store_fingerprint(*vstore, nullptr, nullptr);
 			std::vector<uint8_t> fb;
-			append_str(fb, "cinder:vision-fp:v1");
+			append_str(fb, "cinder:vision-fp:v2");
 			fb.insert(fb.end(), vfp.begin(), vfp.end());
 			uint32_t rope_theta_bits = 0u;
 			std::memcpy(&rope_theta_bits, &vision_cfg_.rope_theta,
