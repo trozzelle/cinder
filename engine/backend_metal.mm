@@ -1456,6 +1456,7 @@ public:
 
 	void reset_state() override
 	{
+		clear_pending_multimodal();
 		state_coord_.reset_state(*this);
 	}
 
@@ -1982,6 +1983,20 @@ public:
 		return 0;
 	}
 
+	int set_bidir_attention_spans(const uint32_t *max_k_pos, uint32_t n_tokens) override
+	{
+		cinder::release_buf(pending_bidir_buf_);
+		pending_bidir_tokens_ = 0u;
+		if (!max_k_pos || n_tokens == 0u)
+			return 0;
+		pending_bidir_buf_ = upload_transient_buf(max_k_pos, static_cast<size_t>(n_tokens) *
+		                                                             sizeof(uint32_t));
+		if (pending_bidir_buf_ == nil)
+			return -ENOMEM;
+		pending_bidir_tokens_ = n_tokens;
+		return 0;
+	}
+
 	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
 	{
 		if (slot_id < slot_mrope_delta_.size())
@@ -2010,6 +2025,8 @@ public:
 		pending_deepstack_.clear();
 		cinder::release_buf(pending_mrope_buf_);
 		pending_mrope_tokens_ = 0u;
+		cinder::release_buf(pending_bidir_buf_);
+		pending_bidir_tokens_ = 0u;
 	}
 
 	void encode_rows_kernel(id<MTLComputeCommandEncoder> enc,
@@ -2202,6 +2219,8 @@ public:
 			~PendingGuard() { self->clear_pending_multimodal(); }
 		} pending_guard{this};
 		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens)
+			return -EINVAL;
+		if (pending_bidir_tokens_ != 0u && pending_bidir_tokens_ != n_tokens)
 			return -EINVAL;
 		if (experts_only_ || slot_id >= max_slots_)
 			return -EINVAL;
@@ -3892,7 +3911,8 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
-		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens) {
+		if ((pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens) ||
+		    (pending_bidir_tokens_ != 0u && pending_bidir_tokens_ != n_tokens)) {
 			clear_pending_multimodal();
 			return -EINVAL;
 		}
@@ -9141,7 +9161,12 @@ private:
 		ap.ring_blocks = st.ring_blocks;
 		ap.has_attn_sinks = (lw.attn_sinks != nil) ? 1u : 0u;
 		ap.swa_is_chunked = cfg_.swa_is_chunked ? 1u : 0u;
+		const bool use_bidir = !batched && st.sliding_window > 0u &&
+		                       pending_bidir_tokens_ == n_items &&
+		                       pending_bidir_buf_ != nil;
+		ap.has_bidir_mask = use_bidir ? 1u : 0u;
 		id<MTLBuffer> sinks_buf = (lw.attn_sinks != nil) ? lw.attn_sinks : dummy_buf_;
+		id<MTLBuffer> bidir_buf = use_bidir ? pending_bidir_buf_ : dummy_buf_;
 
 		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
 
@@ -9201,6 +9226,7 @@ private:
 					[enc setBuffer:sk_o offset:0 atIndex:4];
 					[enc setBuffer:sk_ml offset:0 atIndex:5];
 					[enc setBytes:&ap length:sizeof(ap) atIndex:6];
+					[enc setBuffer:bidir_buf offset:0 atIndex:7];
 					[enc dispatchThreadgroups:MTLSizeMake(nh,
 					                                      (n_items + 31u) / 32u,
 					                                      flash_splits)
@@ -9248,6 +9274,7 @@ private:
 				[enc setBuffer:bt_buf() offset:0 atIndex:5];
 				[enc setBytes:&ap length:sizeof(ap) atIndex:6];
 				[enc setBuffer:sinks_buf offset:0 atIndex:7];
+				[enc setBuffer:bidir_buf offset:0 atIndex:8];
 				[enc dispatchThreadgroups:MTLSizeMake(nh,
 				                                      (n_items + tile_br - 1u) /
 				                                              tile_br,
@@ -9269,6 +9296,7 @@ private:
 			[enc setBuffer:bt_buf() offset:0 atIndex:5];
 			[enc setBytes:&ap length:sizeof(ap) atIndex:6];
 			[enc setBuffer:sinks_buf offset:0 atIndex:7];
+			[enc setBuffer:bidir_buf offset:0 atIndex:8];
 			[enc dispatchThreadgroups:MTLSizeMake(nh, (n_items + 31u) / 32u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 			return;
@@ -9292,6 +9320,7 @@ private:
 			}
 			[enc setBytes:&ap length:sizeof(ap) atIndex:8];
 			[enc setBuffer:sinks_buf offset:0 atIndex:9];
+			[enc setBuffer:bidir_buf offset:0 atIndex:10];
 			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
 			[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
@@ -9314,6 +9343,7 @@ private:
 		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:6];
 		[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:7];
 		[enc setBytes:&ap length:sizeof(ap) atIndex:8];
+		[enc setBuffer:bidir_buf offset:0 atIndex:9];
 		[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
 		[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, n_splits)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
@@ -13061,6 +13091,8 @@ private:
 	std::vector<int32_t>                            slot_mrope_delta_;
 	id<MTLBuffer>                                   pending_mrope_buf_    = nil;
 	uint32_t                                        pending_mrope_tokens_ = 0u;
+	id<MTLBuffer> pending_bidir_buf_ = nil;
+	uint32_t pending_bidir_tokens_ = 0u;
 	std::unordered_map<uint32_t, PendingDeepStack>  pending_deepstack_;
 	id<MTLBuffer> splitk_o_buf_     = nil;
 	id<MTLBuffer> splitk_ml_buf_    = nil;

@@ -95,6 +95,7 @@ kernel void vision_gemm_f16(device const float *A     [[buffer(0)]],
 					VISION_GEMM_TILE);
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 
+	const uint ldc = (p.dst_stride != 0u) ? p.dst_stride : p.N;
 	for (uint e = tid; e < VISION_GEMM_TILE * VISION_GEMM_TILE; e += 128u) {
 		const uint ml = e >> 5;
 		const uint nl = e & 31u;
@@ -104,7 +105,7 @@ kernel void vision_gemm_f16(device const float *A     [[buffer(0)]],
 			float v = sh_C[e];
 			if (p.has_bias != 0u)
 				v += bias[gn];
-			C[ulong(gm) * ulong(p.N) + ulong(gn)] = v;
+			C[ulong(gm) * ulong(ldc) + ulong(p.dst_col_off + gn)] = v;
 		}
 	}
 }
@@ -190,11 +191,42 @@ kernel void vision_rmsnorm(device const float *x   [[buffer(0)]],
 	}
 }
 
+/* Per-head Q / K / weightless-V RMSNorm inside [n_tokens, 3 * D]. */
+kernel void vision_qkv_rmsnorm_f32(device float              *qkv      [[buffer(0)]],
+				   device const float        *q_norm_w [[buffer(1)]],
+				   device const float        *k_norm_w [[buffer(2)]],
+				   constant VisionQkvRmsNormParams &p  [[buffer(3)]],
+				   uint3 tg                            [[threadgroup_position_in_grid]],
+				   uint  lane                          [[thread_index_in_simdgroup]])
+{
+	const uint t    = tg.x;
+	const uint h    = tg.y;
+	const uint part = tg.z;
+	if (t >= p.n_tokens || h >= p.n_heads || part >= 3u)
+		return;
+	if ((part == 0u && p.has_q_norm == 0u) || (part == 1u && p.has_k_norm == 0u) ||
+	    (part == 2u && p.v_weightless == 0u))
+		return;
+
+	device float *v = qkv + ulong(t) * 3ul * ulong(p.hidden) + ulong(part) * ulong(p.hidden) +
+			  ulong(h) * ulong(p.head_dim);
+	float ss = 0.0f;
+	for (uint i = lane; i < p.head_dim; i += 32u)
+		ss += v[i] * v[i];
+	ss = simd_sum(ss);
+	const float inv = 1.0f / precise::sqrt(ss / float(p.head_dim) + p.eps);
+
+	for (uint i = lane; i < p.head_dim; i += 32u) {
+		const float wi = (part == 0u) ? q_norm_w[i] : ((part == 1u) ? k_norm_w[i] : 1.0f);
+		v[i] = v[i] * inv * wi;
+	}
+}
+
 /* -------------------------------------------------------------------------- */
 /* 2D RoPE on the Q and K parts of qkv[N, 3 * D]                               */
-/*   pair i rotates elements (i, i + head_dim / 2); the first head_dim / 4      */
-/*   pairs use the row index, the rest the column index. inv_freq[head_dim/2]  */
-/*   is built on the host (Qwen3-VL split halves vs Pixtral even / odd freqs).  */
+/*   rope_mode == 0: Qwen3-VL / Pixtral half-split (i, i + hd/2), h then w     */
+/*   rope_mode == 1: Gemma 4 axial NeoX (i, i + hd/4) per half, x (w) then y   */
+/*   rope_mode == 2: Llama 4 complex interleaved (2i, 2i+1), x+1 then y+1      */
 /* -------------------------------------------------------------------------- */
 
 kernel void vision_rope_2d(device float        *qkv      [[buffer(0)]],
@@ -217,17 +249,30 @@ kernel void vision_rope_2d(device float        *qkv      [[buffer(0)]],
 	const uint part = rest & 1u; /* 0 = Q, 1 = K */
 	const uint t    = rest >> 1;
 
-	const uint  pos = (i < quarter) ? h_idx[t] : w_idx[t];
-	const float ang = float(pos) * inv_freq[i];
-	const float c   = precise::cos(ang);
-	const float s   = precise::sin(ang);
+	const bool x_first = (p.rope_mode == 1u || p.rope_mode == 2u);
+	const uint pos     = (i < quarter) ? (x_first ? w_idx[t] : h_idx[t])
+					   : (x_first ? h_idx[t] : w_idx[t]);
+	const float ang    = float(pos) * inv_freq[i];
+	const float c      = precise::cos(ang);
+	const float s      = precise::sin(ang);
 
 	device float *v = qkv + ulong(t) * 3ul * ulong(p.hidden) + ulong(part) * ulong(p.hidden) +
 			  ulong(h) * ulong(p.head_dim);
-	const float a = v[i];
-	const float b = v[i + half_hd];
-	v[i]          = a * c - b * s;
-	v[i + half_hd] = b * c + a * s;
+	uint idx0, idx1;
+	if (p.rope_mode == 1u) {
+		idx0 = (i < quarter) ? i : (half_hd + (i - quarter));
+		idx1 = idx0 + quarter;
+	} else if (p.rope_mode == 2u) {
+		idx0 = 2u * i;
+		idx1 = 2u * i + 1u;
+	} else {
+		idx0 = i;
+		idx1 = i + half_hd;
+	}
+	const float a = v[idx0];
+	const float b = v[idx1];
+	v[idx0] = a * c - b * s;
+	v[idx1] = b * c + a * s;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -402,6 +447,54 @@ kernel void vision_swiglu(device const float *gate [[buffer(0)]],
 	out[gid] = (g / (1.0f + precise::exp(-g))) * up[gid];
 }
 
+/* out[i] = gelu_tanh(gate[i]) * up[i]  (out may alias gate) */
+kernel void vision_geglu_tanh(device const float *gate [[buffer(0)]],
+			      device const float *up   [[buffer(1)]],
+			      device float       *out  [[buffer(2)]],
+			      constant VisionEltParams &p [[buffer(3)]],
+			      uint gid [[thread_position_in_grid]])
+{
+	if (gid >= p.n)
+		return;
+	const float g = gate[gid];
+	const float act =
+		0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));
+	out[gid] = act * up[gid];
+}
+
+kernel void vision_clamp_f32(device const float *src [[buffer(0)]],
+			     device float       *dst [[buffer(1)]],
+			     constant VisionClampParams &p [[buffer(2)]],
+			     uint gid [[thread_position_in_grid]])
+{
+	const ulong total = ulong(p.rows) * ulong(p.cols);
+	if (ulong(gid) >= total)
+		return;
+	const uint r   = uint(ulong(gid) / ulong(p.cols));
+	const uint c   = uint(ulong(gid) % ulong(p.cols));
+	const uint lds = (p.src_stride != 0u) ? p.src_stride : p.cols;
+	const uint ldd = (p.dst_stride != 0u) ? p.dst_stride : p.cols;
+	float v = src[ulong(r) * ulong(lds) + ulong(p.src_col_off + c)];
+	if ((p.flags & 1u) != 0u && v < p.lo)
+		v = p.lo;
+	if ((p.flags & 2u) != 0u && v > p.hi)
+		v = p.hi;
+	dst[ulong(r) * ulong(ldd) + ulong(p.dst_col_off + c)] = v;
+}
+
+kernel void vision_standardize_f32(device float       *x     [[buffer(0)]],
+				   device const float *bias  [[buffer(1)]],
+				   device const float *scale [[buffer(2)]],
+				   constant VisionStdParams &p [[buffer(3)]],
+				   uint gid [[thread_position_in_grid]])
+{
+	const ulong total = ulong(p.rows) * ulong(p.dim);
+	if (ulong(gid) >= total)
+		return;
+	const uint d = uint(ulong(gid) % ulong(p.dim));
+	x[gid] = (x[gid] - bias[d]) * scale[d];
+}
+
 kernel void vision_add_residual(device float       *x [[buffer(0)]],
 				device const float *y [[buffer(1)]],
 				constant VisionEltParams &p [[buffer(2)]],
@@ -413,8 +506,45 @@ kernel void vision_add_residual(device float       *x [[buffer(0)]],
 }
 
 /* -------------------------------------------------------------------------- */
-/* Spatial reorder kernels                                                     */
+/* Spatial reorder & token framing kernels                                     */
 /* -------------------------------------------------------------------------- */
+
+/* Append class_embed[dim] after every patch_seg rows across grid_t tiles. */
+kernel void vision_cls_append(device const float *x_patch   [[buffer(0)]],
+			      device const float *cls_embed [[buffer(1)]],
+			      device float       *out       [[buffer(2)]],
+			      constant VisionClsParams &p   [[buffer(3)]],
+			      uint gid [[thread_position_in_grid]])
+{
+	const uint  seg_len = p.patch_seg + 1u;
+	const ulong total   = ulong(p.grid_t) * ulong(seg_len) * ulong(p.dim);
+	if (ulong(gid) >= total)
+		return;
+	const uint  d   = uint(ulong(gid) % ulong(p.dim));
+	const ulong r   = ulong(gid) / ulong(p.dim);
+	const uint  t   = uint(r / ulong(seg_len));
+	const uint  pos = uint(r % ulong(seg_len));
+	out[gid] = (pos == p.patch_seg)
+			   ? cls_embed[d]
+			   : x_patch[(ulong(t) * ulong(p.patch_seg) + ulong(pos)) * ulong(p.dim) + ulong(d)];
+}
+
+/* Drop trailing CLS token per tile: [grid_t, patch_seg + 1, dim] -> [grid_t, patch_seg, dim]. */
+kernel void vision_cls_drop(device const float *x   [[buffer(0)]],
+			    device float       *out [[buffer(1)]],
+			    constant VisionClsParams &p [[buffer(2)]],
+			    uint gid [[thread_position_in_grid]])
+{
+	const ulong total = ulong(p.grid_t) * ulong(p.patch_seg) * ulong(p.dim);
+	if (ulong(gid) >= total)
+		return;
+	const uint  d       = uint(ulong(gid) % ulong(p.dim));
+	const ulong r       = ulong(gid) / ulong(p.dim);
+	const uint  t       = uint(r / ulong(p.patch_seg));
+	const uint  pos     = uint(r % ulong(p.patch_seg));
+	const uint  seg_len = p.patch_seg + 1u;
+	out[gid] = x[(ulong(t) * ulong(seg_len) + ulong(pos)) * ulong(p.dim) + ulong(d)];
+}
 
 /* x [grid_t * grid_h * grid_w, dim] -> out [grid_t * (grid_h / k) * (grid_w / k), dim] */
 kernel void vision_avg_pool_2d(device const float *x   [[buffer(0)]],
@@ -440,7 +570,7 @@ kernel void vision_avg_pool_2d(device const float *x   [[buffer(0)]],
 		for (uint kw = 0u; kw < p.k; kw++)
 			acc += x[(ulong(t) * seg + ulong(ph * p.k + kh) * ulong(p.grid_w) + ulong(pw * p.k + kw)) *
 					 ulong(p.dim) + ulong(d)];
-	out[gid] = acc * (1.0f / float(p.k * p.k));
+	out[gid] = acc * (p.scale / float(p.k * p.k));
 }
 
 /*
@@ -463,6 +593,38 @@ kernel void vision_spatial_unfold(device const float *x   [[buffer(0)]],
 	uint       row = uint(ulong(gid) / width);
 	const uint d   = col / mm;
 	const uint kk  = col % mm;
+	const uint kh  = kk / p.m;
+	const uint kw  = kk % p.m;
+	const uint bw  = row % mw;
+	row /= mw;
+	const uint bh  = row % mh;
+	const uint t   = row / mh;
+
+	const ulong seg = ulong(p.grid_h) * ulong(p.grid_w);
+	out[gid] = x[(ulong(t) * seg + ulong(bh * p.m + kh) * ulong(p.grid_w) + ulong(bw * p.m + kw)) *
+			     ulong(p.dim) + ulong(d)];
+}
+
+/*
+ * Llama 4 2D pixel shuffle ([grid_t, H, W, D] -> [grid_t, H/m, W/m, m^2 * D]):
+ * channel order (kh * m + kw) * dim + d.
+ */
+kernel void vision_pixel_shuffle_2d(device const float *x   [[buffer(0)]],
+				    device float       *out [[buffer(1)]],
+				    constant VisionUnfoldParams &p [[buffer(2)]],
+				    uint gid [[thread_position_in_grid]])
+{
+	const uint mm = p.m * p.m;
+	const uint mh = p.grid_h / p.m;
+	const uint mw = p.grid_w / p.m;
+	const ulong width = ulong(mm) * ulong(p.dim);
+	const ulong total = ulong(p.grid_t) * ulong(mh) * ulong(mw) * width;
+	if (ulong(gid) >= total)
+		return;
+	const uint col = uint(ulong(gid) % width);
+	uint       row = uint(ulong(gid) / width);
+	const uint kk  = col / p.dim;
+	const uint d   = col % p.dim;
 	const uint kh  = kk / p.m;
 	const uint kw  = kk % p.m;
 	const uint bw  = row % mw;
