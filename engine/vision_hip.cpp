@@ -161,6 +161,13 @@ public:
 	int load(const ModelStore &store, const VisionConfig &cfg, std::string *err) override
 	{
 		unload();
+		if (cfg.arch == VisionArch::Gemma4 || cfg.arch == VisionArch::Llama4 ||
+		    cfg.projector_kind == VisionProjectorKind::Gemma4PoolRmsProj ||
+		    cfg.projector_kind == VisionProjectorKind::Llama4PixelShuffleProj ||
+		    cfg.act_kind == VisionActKind::GeluTanhGated) {
+			set_err(err, "HipVisionBackend: vision architecture not supported yet");
+			return -ENOTSUP;
+		}
 		VisionMaterializedWeights w;
 		int rc = vision_load_materialized_weights(store, cfg, w, err);
 		if (rc != 0)
@@ -592,6 +599,11 @@ private:
 			case VisionProjectorKind::Mlp2LayerGelu:
 				rc = upload_merger(w.merger, merger_, err);
 				break;
+			case VisionProjectorKind::Gemma4PoolRmsProj:
+			case VisionProjectorKind::Llama4PixelShuffleProj:
+				set_err(err, "HipVisionBackend: projector kind not supported yet");
+				rc = -ENOTSUP;
+				break;
 			}
 		}
 		if (rc == 0 && c.arch != VisionArch::SigLip) {
@@ -786,6 +798,10 @@ private:
 			out_rows = N;
 			out_cols = merger_.out_dim;
 			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			set_err(err, "HipVisionBackend: projector kind not supported yet");
+			return -ENOTSUP;
 		}
 
 		std::vector<float> pos_host;
@@ -980,6 +996,10 @@ private:
 			rc = run_mlp_gelu(merger_, x, Nu, h(scratch_.mid), out_dev);
 			out.grid_h = g.grid_h;
 			out.grid_w = g.grid_w;
+			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			rc = -ENOTSUP;
 			break;
 		}
 		if (rc != 0)

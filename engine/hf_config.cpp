@@ -3053,6 +3053,31 @@ const VisionNameEntry kProjTop[] = {
 	{"0",                           "vision.merger.fc1"},
 	{"2",                           "vision.merger.fc2"},
 };
+const VisionNameEntry kGemma4Top[] = {
+	{"patch_embedder.input_proj", "vision.patch_embed"},
+};
+const VisionNameEntry kGemma4Blk[] = {
+	{"input_layernorm", "ln1"},           {"post_attention_layernorm", "post_attn_ln"},
+	{"pre_feedforward_layernorm", "ln2"}, {"post_feedforward_layernorm", "post_ffn_ln"},
+	{"self_attn.q_proj", "attn_q"},       {"self_attn.k_proj", "attn_k"},
+	{"self_attn.v_proj", "attn_v"},       {"self_attn.o_proj", "attn_out"},
+	{"self_attn.q_norm", "attn_q_norm"},  {"self_attn.k_norm", "attn_k_norm"},
+	{"mlp.gate_proj", "mlp_gate"},        {"mlp.up_proj", "mlp_up"},
+	{"mlp.down_proj", "mlp_fc2"},
+};
+const VisionNameEntry kLlama4Top[] = {
+	{"patch_embedding.linear", "vision.patch_embed"},
+	{"layernorm_pre", "vision.pre_ln"},
+	{"layernorm_post", "vision.post_ln"},
+	{"vision_adapter.mlp.fc1", "vision.adapter.fc1"},
+	{"vision_adapter.mlp.fc2", "vision.adapter.fc2"},
+};
+const VisionNameEntry kLlama4Blk[] = {
+	{"input_layernorm", "ln1"},     {"post_attention_layernorm", "ln2"},
+	{"self_attn.q_proj", "attn_q"}, {"self_attn.k_proj", "attn_k"},
+	{"self_attn.v_proj", "attn_v"}, {"self_attn.o_proj", "attn_out"},
+	{"mlp.fc1", "mlp_fc1"},         {"mlp.fc2", "mlp_fc2"},
+};
 
 std::string ascii_lower(std::string s)
 {
@@ -3113,23 +3138,41 @@ bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
 	if (starts_with(s, "model."))
 		s.erase(0u, std::strlen("model."));
 
-	enum class Fam { Qwen, Pixtral, Siglip, Proj };
+	enum class Fam { Qwen, Pixtral, Siglip, Gemma4, Llama4, Proj };
 	Fam         fam = Fam::Qwen;
 	std::string rest;
 	if (starts_with(s, "visual.")) {
 		rest = s.substr(std::strlen("visual."));
+	} else if (starts_with(s, "embed_vision.")) {
+		rest = s.substr(std::strlen("embed_vision."));
+		if (rest == "embedding_projection.weight") {
+			out_canon = "vision.merger.input_proj.weight";
+			return true;
+		}
+		return false;
 	} else if (starts_with(s, "vision_tower.")) {
 		rest = s.substr(std::strlen("vision_tower."));
 		if (starts_with(rest, "vision_model.")) {
 			fam = Fam::Siglip;
 			rest.erase(0u, std::strlen("vision_model."));
+		} else if (starts_with(rest, "patch_embedder.") ||
+		           starts_with(rest, "encoder.layers.") || rest == "std_bias" ||
+		           rest == "std_scale") {
+			fam = Fam::Gemma4;
 		} else if (starts_with(rest, "transformer.") || starts_with(rest, "patch_conv.") ||
-			   starts_with(rest, "ln_pre.")) {
+		           starts_with(rest, "ln_pre.")) {
 			fam = Fam::Pixtral;
 		}
 	} else if (starts_with(s, "vision_model.")) {
-		fam  = Fam::Siglip;
 		rest = s.substr(std::strlen("vision_model."));
+		if (starts_with(rest, "patch_embedding.") || rest == "class_embedding" ||
+		    rest == "positional_embedding_vlm" || starts_with(rest, "layernorm_pre.") ||
+		    starts_with(rest, "layernorm_post.") || starts_with(rest, "model.layers.") ||
+		    starts_with(rest, "vision_adapter.")) {
+			fam = Fam::Llama4;
+		} else {
+			fam = Fam::Siglip;
+		}
 	} else if (starts_with(s, "multi_modal_projector.")) {
 		fam  = Fam::Proj;
 		rest = s.substr(std::strlen("multi_modal_projector."));
@@ -3144,6 +3187,30 @@ bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
 		out_canon = "vision.merger.input_proj.weight";
 		return true;
 	}
+	if (fam == Fam::Gemma4) {
+		if (rest == "patch_embedder.position_embedding_table") {
+			out_canon = "vision.pos_embed.weight";
+			return true;
+		}
+		if (rest == "std_bias") {
+			out_canon = "vision.std_bias";
+			return true;
+		}
+		if (rest == "std_scale") {
+			out_canon = "vision.std_scale";
+			return true;
+		}
+	}
+	if (fam == Fam::Llama4) {
+		if (rest == "class_embedding") {
+			out_canon = "vision.class_embed.weight";
+			return true;
+		}
+		if (rest == "positional_embedding_vlm") {
+			out_canon = "vision.pos_embed.weight";
+			return true;
+		}
+	}
 
 	std::string stem, suf;
 	if (ends_with(rest, ".weight")) {
@@ -3152,6 +3219,18 @@ bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
 	} else if (ends_with(rest, ".bias")) {
 		stem = rest.substr(0u, rest.size() - 5u);
 		suf  = "bias";
+	} else if (fam == Fam::Gemma4) {
+		for (const char *clip_suf :
+		     {"input_min", "input_max", "output_min", "output_max"}) {
+			const std::string dot_suf = std::string(".") + clip_suf;
+			if (ends_with(rest, dot_suf)) {
+				stem = rest.substr(0u, rest.size() - dot_suf.size());
+				suf = clip_suf;
+				break;
+			}
+		}
+		if (suf.empty())
+			return false;
 	} else {
 		return false;
 	}
@@ -3192,6 +3271,26 @@ bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
 			ok = vision_lookup(CINDER_VNE(kSiglipTop), stem, canon);
 		}
 		break;
+	case Fam::Gemma4:
+		if (vision_split_indexed(stem, "encoder.layers.", idx, tail)) {
+			if (ends_with(tail, ".linear"))
+				tail.erase(tail.size() - 7u);
+			ok = vision_lookup(CINDER_VNE(kGemma4Blk), tail, leaf);
+			if (ok)
+				canon = "vision.blk." + idx + "." + leaf;
+		} else {
+			ok = vision_lookup(CINDER_VNE(kGemma4Top), stem, canon);
+		}
+		break;
+	case Fam::Llama4:
+		if (vision_split_indexed(stem, "model.layers.", idx, tail)) {
+			ok = vision_lookup(CINDER_VNE(kLlama4Blk), tail, leaf);
+			if (ok)
+				canon = "vision.blk." + idx + "." + leaf;
+		} else {
+			ok = vision_lookup(CINDER_VNE(kLlama4Top), stem, canon);
+		}
+		break;
 	case Fam::Proj:
 		ok = vision_lookup(CINDER_VNE(kProjTop), stem, canon);
 		break;
@@ -3230,12 +3329,20 @@ int hf_parse_vision_config(const std::string &dir_path,
 	const std::string rctx = rtype + " " + archs;
 	auto has = [](const std::string &s, const char *n) { return s.find(n) != std::string::npos; };
 
-	if (has(vtype, "pixtral"))
+	if (has(vtype, "gemma4"))
+		out_cfg.arch = VisionArch::Gemma4;
+	else if (has(vtype, "llama4"))
+		out_cfg.arch = VisionArch::Llama4;
+	else if (has(vtype, "pixtral"))
 		out_cfg.arch = VisionArch::Pixtral;
 	else if (has(vtype, "siglip"))
 		out_cfg.arch = VisionArch::SigLip;
 	else if (has(vtype, "qwen"))
 		out_cfg.arch = VisionArch::Qwen3Vl;
+	else if (has(rctx, "gemma4"))
+		out_cfg.arch = VisionArch::Gemma4;
+	else if (has(rctx, "llama4"))
+		out_cfg.arch = VisionArch::Llama4;
 	else if (has(rctx, "qwen"))
 		out_cfg.arch = VisionArch::Qwen3Vl;
 	else if (has(rctx, "pixtral") || has(rctx, "mistral3") || has(rctx, "ministral"))
@@ -3289,6 +3396,49 @@ int hf_parse_vision_config(const std::string &dir_path,
 		out_cfg.patch_size     = 14u;
 		out_cfg.image_size     = 224u;
 		out_cfg.norm_eps       = 1e-6f;
+		break;
+	case VisionArch::Gemma4:
+		out_cfg.norm_kind = VisionNormKind::RmsNorm;
+		out_cfg.act_kind = VisionActKind::GeluTanhGated;
+		out_cfg.pos_embed_kind = VisionPosEmbedKind::Learned2DAxialSum;
+		out_cfg.projector_kind = VisionProjectorKind::Gemma4PoolRmsProj;
+		out_cfg.has_4_norms = true;
+		out_cfg.has_qk_norm = true;
+		out_cfg.has_v_norm_weightless = true;
+		out_cfg.has_qkv_bias = false;
+		out_cfg.has_mlp_bias = false;
+		out_cfg.has_patch_bias = false;
+		out_cfg.patch_embed_channels_last = true; /* HF input_proj takes HWC patches */
+		out_cfg.use_bidir_image_attn_swa = true;
+		out_cfg.patch_size = 16u;
+		out_cfg.pooling_kernel_size = 3u;
+		out_cfg.spatial_merge_size = 3u;
+		out_cfg.default_output_length = 280u;
+		out_cfg.num_position_embeddings = 10240u;
+		out_cfg.rope_theta = 100.0f;
+		out_cfg.norm_eps = 1e-6f;
+		out_cfg.attn_scale_override = 1.0f;
+		out_cfg.image_mean[0] = out_cfg.image_mean[1] = out_cfg.image_mean[2] = 0.0f;
+		out_cfg.image_std[0] = out_cfg.image_std[1] = out_cfg.image_std[2] = 1.0f;
+		break;
+	case VisionArch::Llama4:
+		out_cfg.norm_kind = VisionNormKind::LayerNorm;
+		out_cfg.act_kind = VisionActKind::GeluExact;
+		out_cfg.pos_embed_kind = VisionPosEmbedKind::LearnedFixed1D;
+		out_cfg.projector_kind = VisionProjectorKind::Llama4PixelShuffleProj;
+		out_cfg.has_pre_norm = true;
+		out_cfg.has_post_norm = true;
+		out_cfg.has_qkv_bias = true;
+		out_cfg.has_mlp_bias = true;
+		out_cfg.has_patch_bias = false;
+		out_cfg.has_cls_token_end = true;
+		out_cfg.use_bilinear_resize = true;
+		out_cfg.patch_size = 14u;
+		out_cfg.image_size = 336u;
+		out_cfg.spatial_merge_size = 2u;
+		out_cfg.max_tiles = 16u;
+		out_cfg.rope_theta = 10000.0f;
+		out_cfg.norm_eps = 1e-5f;
 		break;
 	case VisionArch::None:
 		break;
@@ -3364,6 +3514,16 @@ int hf_parse_vision_config(const std::string &dir_path,
 			if (out_cfg.arch == VisionArch::Qwen3Vl) {
 				if (get_u32_any(pp, nullptr, "merge_size", u) && u > 0u)
 					out_cfg.spatial_merge_size = u;
+			} else if (out_cfg.arch == VisionArch::Gemma4) {
+				if (get_u32_any(pp, nullptr, "pooling_kernel_size", u) && u > 0u) {
+					out_cfg.pooling_kernel_size = u;
+					out_cfg.spatial_merge_size = u;
+				}
+				if (get_u32_any(pp, nullptr, "max_soft_tokens", u) && u > 0u)
+					out_cfg.default_output_length = u;
+			} else if (out_cfg.arch == VisionArch::Llama4) {
+				if (get_u32_any(pp, nullptr, "max_patches", u) && u > 0u)
+					out_cfg.max_tiles = u;
 			}
 			const JsonValue *sz = pp->find("size");
 			if (sz && sz->is_object()) {
@@ -3464,6 +3624,42 @@ int hf_parse_vision_config(const std::string &dir_path,
 			out_cfg.has_post_norm = false;
 		break;
 	}
+	case VisionArch::Gemma4: {
+		uint32_t u = 0u;
+		if (get_u32_any(vc, nullptr, "pooling_kernel_size", u) && u > 0u) {
+			out_cfg.pooling_kernel_size = u;
+			out_cfg.spatial_merge_size = u;
+		}
+		if (get_u32_any(vc, nullptr, "default_output_length", u) && u > 0u)
+			out_cfg.default_output_length = u;
+		else if (get_u32_any(rt, nullptr, "vision_soft_tokens_per_image", u) && u > 0u)
+			out_cfg.default_output_length = u;
+		if (get_u32_any(vc, nullptr, "position_embedding_size", u) && u > 0u)
+			out_cfg.num_position_embeddings = u;
+		if (const JsonValue *v = vc->find("standardize"); v && v->is_bool())
+			out_cfg.standardize = v->as_bool();
+		if (const JsonValue *v = vc->find("use_clipped_linears"); v && v->is_bool())
+			out_cfg.use_clipped_linears = v->as_bool();
+		/* Gemma 4 HF vision encoder never uses external mean/std (scales 2*(x-0.5) internally). */
+		out_cfg.image_mean[0] = out_cfg.image_mean[1] = out_cfg.image_mean[2] = 0.0f;
+		out_cfg.image_std[0] = out_cfg.image_std[1] = out_cfg.image_std[2] = 1.0f;
+		break;
+	}
+	case VisionArch::Llama4: {
+		float psr = 0.5f;
+		if (get_f32_any(vc, nullptr, "pixel_shuffle_ratio", psr) && psr > 0.0f &&
+		    psr <= 1.0f) {
+			const uint32_t inv =
+				static_cast<uint32_t>(std::lround(1.0 / static_cast<double>(psr)));
+			if (inv > 0u)
+				out_cfg.spatial_merge_size = inv;
+		}
+		if (out_cfg.patch_size > 0u && out_cfg.image_size > 0u) {
+			const uint32_t side = out_cfg.image_size / out_cfg.patch_size;
+			out_cfg.num_position_embeddings = side * side + 1u;
+		}
+		break;
+	}
 	case VisionArch::None:
 		break;
 	}
@@ -3472,7 +3668,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 	    out_cfg.pos_embed_kind != VisionPosEmbedKind::None && out_cfg.patch_size > 0u &&
 	    out_cfg.image_size > 0u) {
 		const uint32_t side = out_cfg.image_size / out_cfg.patch_size;
-		out_cfg.num_position_embeddings = side * side;
+		out_cfg.num_position_embeddings =
+			side * side + (out_cfg.has_cls_token_end ? 1u : 0u);
 	}
 	if (out_cfg.out_hidden_size == 0u)
 		out_cfg.out_hidden_size = text_hidden;
@@ -3481,8 +3678,10 @@ int hf_parse_vision_config(const std::string &dir_path,
 		json_i32_any(rt, tc, "image_token_index", out_cfg.image_token_id);
 	if (!json_i32_any(rt, tc, "video_token_id", out_cfg.video_token_id))
 		json_i32_any(rt, tc, "video_token_index", out_cfg.video_token_id);
-	json_i32_any(rt, tc, "vision_start_token_id", out_cfg.vision_start_token_id);
-	json_i32_any(rt, tc, "vision_end_token_id", out_cfg.vision_end_token_id);
+	if (!json_i32_any(rt, tc, "vision_start_token_id", out_cfg.vision_start_token_id))
+		json_i32_any(rt, tc, "boi_token_id", out_cfg.vision_start_token_id);
+	if (!json_i32_any(rt, tc, "vision_end_token_id", out_cfg.vision_end_token_id))
+		json_i32_any(rt, tc, "eoi_token_id", out_cfg.vision_end_token_id);
 	json_i32_any(vc, rt, "image_break_token_id", out_cfg.image_break_token_id);
 	json_i32_any(vc, rt, "image_end_token_id", out_cfg.image_end_token_id);
 	for (const JsonValue *o : {vc, rt}) {

@@ -168,6 +168,13 @@ public:
 	int load(const ModelStore &store, const VisionConfig &cfg, std::string *err) override
 	{
 		unload();
+		if (cfg.arch == VisionArch::Gemma4 || cfg.arch == VisionArch::Llama4 ||
+		    cfg.projector_kind == VisionProjectorKind::Gemma4PoolRmsProj ||
+		    cfg.projector_kind == VisionProjectorKind::Llama4PixelShuffleProj ||
+		    cfg.act_kind == VisionActKind::GeluTanhGated) {
+			set_err(err, "MetalVisionBackend: vision architecture not supported yet");
+			return -ENOTSUP;
+		}
 		VisionMaterializedWeights w;
 		int rc = vision_load_materialized_weights(store, cfg, w, err);
 		if (rc != 0)
@@ -876,6 +883,10 @@ private:
 				return -EINVAL;
 			}
 			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			set_err(err, "MetalVisionBackend: projector kind not supported yet");
+			return -ENOTSUP;
 		}
 
 		int rc = ensure_scratch(N, img.patch_dim);
@@ -1074,6 +1085,10 @@ private:
 			n_out  = N;
 			out.grid_h = g.grid_h;
 			out.grid_w = g.grid_w;
+			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj:
+		case VisionProjectorKind::Llama4PixelShuffleProj:
+			result = nil;
 			break;
 		}
 		if (result == nil)
