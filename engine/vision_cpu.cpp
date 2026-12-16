@@ -159,11 +159,52 @@ int load_norm(const ModelStore &store, const std::string &prefix, uint64_t n,
 	return load_vec(store, prefix + ".bias", n, b, true, err);
 }
 
+int load_clip_bounds(const ModelStore &store, const std::string &prefix, VisionClipBounds &out,
+                     std::string *err)
+{
+	out = VisionClipBounds{};
+	auto load_scalar = [&](const char *suf, float &dst) -> int {
+		const std::string name = prefix + suf;
+		const TensorView *tv = store.find_tensor(name);
+		if (!tv)
+			return 0;
+		if (tv->nelements() != 1u) {
+			set_err(err, "vision clip bound " + name + " must have 1 element");
+			return -EINVAL;
+		}
+		std::vector<std::vector<uint8_t>> scratch;
+		WeightBundle bundle{};
+		std::string lerr;
+		const int rc = store.materialize_bundle(*tv, scratch, bundle, &lerr);
+		if (rc != 0) {
+			set_err(err, "materialize " + name + " failed: " + lerr);
+			return rc < 0 ? rc : -EIO;
+		}
+		float v = 0.0f;
+		dequant_weight_row(bundle, 0u, 1u, &v);
+		if (std::isnan(v)) {
+			set_err(err, "vision clip bound " + name + " is NaN");
+			return -EINVAL;
+		}
+		dst = v;
+		return 0;
+	};
+	int rc;
+	if ((rc = load_scalar(".input_min", out.in_min)) != 0)
+		return rc;
+	if ((rc = load_scalar(".input_max", out.in_max)) != 0)
+		return rc;
+	if ((rc = load_scalar(".output_min", out.out_min)) != 0)
+		return rc;
+	return load_scalar(".output_max", out.out_max);
+}
+
 int load_block(const ModelStore &store, const VisionConfig &cfg, uint32_t L,
 	       VisionBlockWeights &b, std::string *err)
 {
 	const uint64_t D = cfg.hidden_size;
 	const uint64_t I = cfg.intermediate_size;
+	const uint64_t hd = cfg.head_dim();
 	const std::string p = "vision.blk." + std::to_string(L) + ".";
 	int rc;
 
@@ -171,6 +212,22 @@ int load_block(const ModelStore &store, const VisionConfig &cfg, uint32_t L,
 		return rc;
 	if ((rc = load_norm(store, p + "ln2", D, b.ln2_w, b.ln2_b, true, err)) != 0)
 		return rc;
+	if (cfg.has_4_norms) {
+		if ((rc = load_vec(store, p + "post_attn_ln.weight", D, b.post_attn_ln_w, false,
+		                   err)) != 0)
+			return rc;
+		if ((rc = load_vec(store, p + "post_ffn_ln.weight", D, b.post_ffn_ln_w, false,
+		                   err)) != 0)
+			return rc;
+	}
+	if (cfg.has_qk_norm) {
+		if ((rc = load_vec(store, p + "attn_q_norm.weight", hd, b.q_norm_w, false, err)) !=
+		    0)
+			return rc;
+		if ((rc = load_vec(store, p + "attn_k_norm.weight", hd, b.k_norm_w, false, err)) !=
+		    0)
+			return rc;
+	}
 
 	if (store.find_tensor(p + "attn_qkv.weight")) {
 		if ((rc = load_matrix_f32(store, p + "attn_qkv.weight", 3u * D, D, b.qkv_w, false, err)) != 0)
@@ -208,7 +265,9 @@ int load_block(const ModelStore &store, const VisionConfig &cfg, uint32_t L,
 	if ((rc = load_vec(store, p + "attn_out.bias", D, b.attn_out_b, true, err)) != 0)
 		return rc;
 
-	if (cfg.act_kind == VisionActKind::SiluGated) {
+	const bool gated = (cfg.act_kind == VisionActKind::SiluGated ||
+	                    cfg.act_kind == VisionActKind::GeluTanhGated);
+	if (gated) {
 		if ((rc = load_matrix_f32(store, p + "mlp_gate.weight", I, D, b.mlp_gate_w, false, err)) != 0)
 			return rc;
 		if ((rc = load_vec(store, p + "mlp_gate.bias", I, b.mlp_gate_b, true, err)) != 0)
@@ -225,7 +284,26 @@ int load_block(const ModelStore &store, const VisionConfig &cfg, uint32_t L,
 	}
 	if ((rc = load_matrix_f32(store, p + "mlp_fc2.weight", D, I, b.mlp_fc2_w, false, err)) != 0)
 		return rc;
-	return load_vec(store, p + "mlp_fc2.bias", D, b.mlp_fc2_b, true, err);
+	if ((rc = load_vec(store, p + "mlp_fc2.bias", D, b.mlp_fc2_b, true, err)) != 0)
+		return rc;
+
+	if (cfg.use_clipped_linears) {
+		if ((rc = load_clip_bounds(store, p + "attn_q", b.clip_q, err)) != 0)
+			return rc;
+		if ((rc = load_clip_bounds(store, p + "attn_k", b.clip_k, err)) != 0)
+			return rc;
+		if ((rc = load_clip_bounds(store, p + "attn_v", b.clip_v, err)) != 0)
+			return rc;
+		if ((rc = load_clip_bounds(store, p + "attn_out", b.clip_o, err)) != 0)
+			return rc;
+		if ((rc = load_clip_bounds(store, p + "mlp_gate", b.clip_gate, err)) != 0)
+			return rc;
+		if ((rc = load_clip_bounds(store, p + "mlp_up", b.clip_up, err)) != 0)
+			return rc;
+		if ((rc = load_clip_bounds(store, p + "mlp_fc2", b.clip_down, err)) != 0)
+			return rc;
+	}
+	return 0;
 }
 
 /* fc1 -> act -> fc2 projector weights shared by every projector kind. */
@@ -344,12 +422,33 @@ int vision_load_materialized_weights(const ModelStore &store,
 	if ((rc = load_vec(store, "vision.patch_embed.bias", D, out.patch_b, true, err)) != 0)
 		return rc;
 
-	if (cfg.pos_embed_kind != VisionPosEmbedKind::None) {
+	if (cfg.has_cls_token_end) {
+		if ((rc = load_vec(store, "vision.class_embed.weight", D, out.class_embed_w, false,
+		                   err)) != 0)
+			return rc;
+	}
+
+	if (cfg.pos_embed_kind == VisionPosEmbedKind::Learned2DAxialSum) {
+		MatShape sh;
+		const uint64_t expected_rows =
+			cfg.num_position_embeddings
+				? static_cast<uint64_t>(cfg.num_position_embeddings) * 2u
+				: 0u;
+		if ((rc = load_matrix_f32(store, "vision.pos_embed.weight", expected_rows, D,
+		                          out.pos_embed_w, false, err, &sh)) != 0)
+			return rc;
+		if (sh.rows == 0u || (sh.rows & 1u) != 0u) {
+			set_err(err, "vision.pos_embed.weight must have 2 * pos_size rows");
+			return -EINVAL;
+		}
+		out.cfg.num_position_embeddings = static_cast<uint32_t>(sh.rows / 2u);
+	} else if (cfg.pos_embed_kind != VisionPosEmbedKind::None) {
 		MatShape sh;
 		if ((rc = load_matrix_f32(store, "vision.pos_embed.weight", cfg.num_position_embeddings, D,
 					  out.pos_embed_w, false, err, &sh)) != 0)
 			return rc;
-	} else if ((rc = load_matrix_f32(store, "vision.pos_embed.weight", 0u, D, out.pos_embed_w, true, err)) != 0) {
+	} else if ((rc = load_matrix_f32(store, "vision.pos_embed.weight", 0u, D, out.pos_embed_w,
+	                                 true, err)) != 0) {
 		return rc;
 	}
 
@@ -451,6 +550,59 @@ int vision_load_materialized_weights(const ModelStore &store,
 		if ((rc = load_mlp_pair(store, "vision.merger.", cfg, out.merger, D, err)) != 0)
 			return rc;
 		break;
+	case VisionProjectorKind::Gemma4PoolRmsProj: {
+		if (cfg.standardize) {
+			if ((rc = load_vec(store, "vision.std_bias", D, out.std_bias_w, false,
+			                   err)) != 0)
+				return rc;
+			if ((rc = load_vec(store, "vision.std_scale", D, out.std_scale_w, false,
+			                   err)) != 0)
+				return rc;
+		}
+		const TensorView *tv = store.find_tensor("vision.merger.input_proj.weight");
+		if (!tv) {
+			set_err(err, "missing vision tensor: vision.merger.input_proj.weight");
+			return -ENOENT;
+		}
+		const uint64_t O = cfg.out_hidden_size;
+		if (tv->dims[0] == D && tv->dims[1] == O) {
+			if ((rc = load_matrix_f32(store, "vision.merger.input_proj.weight", O, D,
+			                          out.input_proj_w, false, err)) != 0)
+				return rc;
+		} else if (tv->dims[0] == O && tv->dims[1] == D) {
+			std::vector<float> t;
+			if ((rc = load_matrix_f32(store, "vision.merger.input_proj.weight", D, O, t,
+			                          false, err)) != 0)
+				return rc;
+			out.input_proj_w.resize(static_cast<size_t>(O * D));
+			for (uint64_t d = 0u; d < D; d++)
+				for (uint64_t o = 0u; o < O; o++)
+					out.input_proj_w[static_cast<size_t>(o * D + d)] =
+						t[static_cast<size_t>(d * O + o)];
+		} else {
+			set_err(err, "vision.merger.input_proj.weight has unexpected shape");
+			return -EINVAL;
+		}
+		break;
+	}
+	case VisionProjectorKind::Llama4PixelShuffleProj: {
+		MatShape sh1, sh2;
+		if ((rc = load_matrix_f32(store, "vision.adapter.fc1.weight", 0u, mm * D,
+		                          out.merger.fc1_w, false, err, &sh1)) != 0)
+			return rc;
+		out.merger.in_dim = static_cast<uint32_t>(sh1.cols);
+		out.merger.mid_dim = static_cast<uint32_t>(sh1.rows);
+		if ((rc = load_matrix_f32(store, "vision.adapter.fc2.weight", 0u, sh1.rows,
+		                          out.merger.fc2_w, false, err, &sh2)) != 0)
+			return rc;
+		const std::string proj_name = has_tensor(store, "vision.merger.fc1.weight")
+		                                      ? "vision.merger.fc1.weight"
+		                                      : "vision.merger.input_proj.weight";
+		if ((rc = load_matrix_f32(store, proj_name, cfg.out_hidden_size, sh2.rows,
+		                          out.llama4_proj_w, false, err)) != 0)
+			return rc;
+		break;
+	}
 	}
 	return 0;
 }
@@ -519,19 +671,60 @@ int vision_compute_pos_embed_for_grid(const VisionConfig &cfg,
 				      std::vector<float> &out_pos)
 {
 	out_pos.clear();
+	if (cfg.pos_embed_kind == VisionPosEmbedKind::None || pos_embed_w.empty())
+		return 0;
 	const size_t D = cfg.hidden_size;
-	if (D == 0u || pos_embed_w.empty() || pos_embed_w.size() % D != 0u)
-		return -EINVAL;
-	const uint32_t num_pos = static_cast<uint32_t>(pos_embed_w.size() / D);
-	if (cfg.num_position_embeddings != 0u && cfg.num_position_embeddings != num_pos)
-		return -EINVAL;
-	const uint32_t side = isqrt_u32(num_pos);
-	if (side == 0u || side * side != num_pos)
+	if (D == 0u || pos_embed_w.size() % D != 0u)
 		return -EINVAL;
 	const uint32_t gh = geom.grid_h;
 	const uint32_t gw = geom.grid_w;
 	const uint32_t gt = std::max<uint32_t>(geom.grid_t, 1u);
 	if (gh == 0u || gw == 0u)
+		return -EINVAL;
+
+	if (cfg.pos_embed_kind == VisionPosEmbedKind::Learned2DAxialSum) {
+		const size_t rows = pos_embed_w.size() / D;
+		if (rows == 0u || (rows & 1u) != 0u)
+			return -EINVAL;
+		const size_t pos_size = rows / 2u;
+		if (gw > pos_size || gh > pos_size)
+			return -EINVAL;
+		const float *tbl_x = pos_embed_w.data();
+		const float *tbl_y = pos_embed_w.data() + pos_size * D;
+		const size_t frame = static_cast<size_t>(gh) * gw;
+		out_pos.assign(frame * gt * D, 0.0f);
+		for (uint32_t h = 0u; h < gh; h++) {
+			const float *py = tbl_y + static_cast<size_t>(h) * D;
+			for (uint32_t w = 0u; w < gw; w++) {
+				const float *px = tbl_x + static_cast<size_t>(w) * D;
+				float *dst = out_pos.data() + (static_cast<size_t>(h) * gw + w) * D;
+				for (size_t c = 0u; c < D; c++)
+					dst[c] = px[c] + py[c];
+			}
+		}
+		for (uint32_t t = 1u; t < gt; t++)
+			std::memcpy(out_pos.data() + static_cast<size_t>(t) * frame * D,
+			            out_pos.data(), frame * D * sizeof(float));
+		return 0;
+	}
+
+	if (cfg.pos_embed_kind == VisionPosEmbedKind::LearnedFixed1D) {
+		const size_t tile_len =
+			static_cast<size_t>(gh) * gw + (cfg.has_cls_token_end ? 1u : 0u);
+		if (pos_embed_w.size() != tile_len * D)
+			return -EINVAL;
+		out_pos.resize(static_cast<size_t>(gt) * tile_len * D);
+		for (uint32_t t = 0u; t < gt; t++)
+			std::memcpy(out_pos.data() + static_cast<size_t>(t) * tile_len * D,
+			            pos_embed_w.data(), tile_len * D * sizeof(float));
+		return 0;
+	}
+
+	const uint32_t num_pos = static_cast<uint32_t>(pos_embed_w.size() / D);
+	if (cfg.num_position_embeddings != 0u && cfg.num_position_embeddings != num_pos)
+		return -EINVAL;
+	const uint32_t side = isqrt_u32(num_pos);
+	if (side == 0u || side * side != num_pos)
 		return -EINVAL;
 
 	if (cfg.pos_embed_kind == VisionPosEmbedKind::Learned2DBilinear) {
@@ -616,10 +809,11 @@ void vision_compute_2d_rope_coords(const VisionConfig &cfg,
 				   std::vector<uint32_t> &w_idx)
 {
 	const uint32_t gt = std::max<uint32_t>(geom.grid_t, 1u);
-	const size_t   n  = static_cast<size_t>(gt) * geom.grid_h * geom.grid_w;
+	const size_t frame =
+		static_cast<size_t>(geom.grid_h) * geom.grid_w + (cfg.has_cls_token_end ? 1u : 0u);
+	const size_t n = static_cast<size_t>(gt) * frame;
 	h_idx.assign(n, 0u);
 	w_idx.assign(n, 0u);
-	const size_t frame = static_cast<size_t>(geom.grid_h) * geom.grid_w;
 	if (cfg.arch == VisionArch::Qwen3Vl) {
 		const uint32_t m = std::max<uint32_t>(cfg.spatial_merge_size, 1u);
 		size_t tok = 0u;
@@ -630,6 +824,15 @@ void vision_compute_2d_rope_coords(const VisionConfig &cfg,
 						h_idx[tok] = bh * m + mh;
 						w_idx[tok] = bw * m + mw;
 					}
+	} else if (cfg.arch == VisionArch::Llama4) {
+		/* Llama 4: 1-based (y+1, x+1) for patches; 0 for trailing CLS token (identity RoPE). */
+		size_t tok = 0u;
+		for (uint32_t h = 0u; h < geom.grid_h; h++)
+			for (uint32_t w = 0u; w < geom.grid_w; w++, tok++) {
+				h_idx[tok] = h + 1u;
+				w_idx[tok] = w + 1u;
+			}
+		/* Trailing CLS at index frame - 1 remains (0, 0). */
 	} else {
 		size_t tok = 0u;
 		for (uint32_t h = 0u; h < geom.grid_h; h++)
@@ -752,7 +955,10 @@ void apply_norm(const VisionConfig &cfg, const float *x, size_t rows, size_t dim
 		layernorm_rows(x, rows, dim, w, b, cfg.norm_eps, out);
 }
 
-/* cos/sin [N, hd/2] for 2D vision RoPE; pair i rotates elements (i, i + hd/2). */
+/* cos/sin [N, hd/2] for 2D vision RoPE.
+ *   Qwen3Vl / Pixtral: first q pairs use h, second q pairs use w; rotate (i, i + hd/2).
+ *   Gemma4:            first q pairs use x (w), second q pairs use y (h); axial NeoX within each half.
+ *   Llama4:            first q pairs use x+1 (w), second q pairs use y+1 (h); interleaved (2i, 2i+1). */
 void build_rope_tables(const VisionConfig &cfg, const std::vector<uint32_t> &h_idx,
 		       const std::vector<uint32_t> &w_idx, std::vector<float> &cosv,
 		       std::vector<float> &sinv)
@@ -771,7 +977,7 @@ void build_rope_tables(const VisionConfig &cfg, const std::vector<uint32_t> &h_i
 								 -static_cast<double>(2u * (2u * i + 1u)) / static_cast<double>(hd)));
 		}
 	} else {
-		/* Qwen3-VL: dim = hd/2, inv[j] = theta^(-2j/dim) for each of the h / w halves. */
+		/* Qwen3-VL / Gemma 4 / Llama 4: spatial_dim = hd/2, inv[j] = theta^(-2j/spatial_dim). */
 		for (size_t i = 0u; i < q; i++) {
 			const float f = static_cast<float>(std::pow(static_cast<double>(cfg.rope_theta),
 								    -static_cast<double>(2u * i) / static_cast<double>(half)));
@@ -779,35 +985,66 @@ void build_rope_tables(const VisionConfig &cfg, const std::vector<uint32_t> &h_i
 			inv[q + i] = f;
 		}
 	}
+	const bool x_first = (cfg.arch == VisionArch::Gemma4 || cfg.arch == VisionArch::Llama4);
 	cosv.assign(n * half, 1.0f);
 	sinv.assign(n * half, 0.0f);
 	for (size_t t = 0u; t < n; t++) {
 		for (size_t i = 0u; i < half; i++) {
-			const float pos = (i < q) ? static_cast<float>(h_idx[t]) : static_cast<float>(w_idx[t]);
-			const float ang = pos * inv[i];
+			const uint32_t coord = (i < q) ? (x_first ? w_idx[t] : h_idx[t])
+			                               : (x_first ? h_idx[t] : w_idx[t]);
+			const float ang = static_cast<float>(coord) * inv[i];
 			cosv[t * half + i] = std::cos(ang);
 			sinv[t * half + i] = std::sin(ang);
 		}
 	}
 }
 
-void apply_rope(float *qkv, size_t N, size_t D, size_t heads, size_t hd,
-		const std::vector<float> &cosv, const std::vector<float> &sinv)
+void apply_rope(const VisionConfig &cfg, float *qkv, size_t N, size_t D, size_t heads, size_t hd,
+                const std::vector<float> &cosv, const std::vector<float> &sinv)
 {
 	const size_t half = hd / 2u;
+	const size_t q = half / 2u;
 	par_for(N, 16u, [&](size_t t0, size_t t1) {
 		for (size_t t = t0; t < t1; t++) {
 			for (size_t part = 0u; part < 2u; part++) { /* Q then K */
 				float *base = qkv + t * 3u * D + part * D;
 				for (size_t h = 0u; h < heads; h++) {
 					float *v = base + h * hd;
-					for (size_t i = 0u; i < half; i++) {
-						const float c = cosv[t * half + i];
-						const float s = sinv[t * half + i];
-						const float a = v[i];
-						const float b = v[i + half];
-						v[i]        = a * c - b * s;
-						v[i + half] = b * c + a * s;
+					if (cfg.arch == VisionArch::Gemma4) {
+						/* Axial NeoX: rotate (i, i + q) in [0, half) and [half, hd). */
+						for (size_t i = 0u; i < q; i++) {
+							const float cx = cosv[t * half + i];
+							const float sx = sinv[t * half + i];
+							const float ax = v[i], bx = v[i + q];
+							v[i] = ax * cx - bx * sx;
+							v[i + q] = bx * cx + ax * sx;
+
+							const float cy = cosv[t * half + q + i];
+							const float sy = sinv[t * half + q + i];
+							const float ay = v[half + i],
+								    by = v[half + i + q];
+							v[half + i] = ay * cy - by * sy;
+							v[half + i + q] = by * cy + ay * sy;
+						}
+					} else if (cfg.arch == VisionArch::Llama4) {
+						/* Complex interleaved pairs (2i, 2i+1). */
+						for (size_t i = 0u; i < half; i++) {
+							const float c = cosv[t * half + i];
+							const float s = sinv[t * half + i];
+							const float a = v[2u * i];
+							const float b = v[2u * i + 1u];
+							v[2u * i] = a * c - b * s;
+							v[2u * i + 1u] = a * s + b * c;
+						}
+					} else {
+						for (size_t i = 0u; i < half; i++) {
+							const float c = cosv[t * half + i];
+							const float s = sinv[t * half + i];
+							const float a = v[i];
+							const float b = v[i + half];
+							v[i] = a * c - b * s;
+							v[i + half] = b * c + a * s;
+						}
 					}
 				}
 			}
@@ -815,10 +1052,93 @@ void apply_rope(float *qkv, size_t N, size_t D, size_t heads, size_t hd,
 	});
 }
 
-/* Bidirectional MHA within contiguous segments of seg_len tokens; ctx[N, D]. */
-void attention(const float *qkv, size_t N, size_t seg_len, size_t D, size_t heads, size_t hd, float *ctx)
+void clamp_f32(const float *src, float *dst, size_t n, float lo, float hi)
 {
-	const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+	for (size_t i = 0u; i < n; i++) {
+		float v = src[i];
+		if (v < lo)
+			v = lo;
+		if (v > hi)
+			v = hi;
+		dst[i] = v;
+	}
+}
+
+void gemm_nt_clipped(const float *X, size_t N, size_t K, const float *W, const float *bias,
+                     size_t M, const VisionClipBounds &clip, bool use_clip,
+                     std::vector<float> &clamp_tmp, float *Y)
+{
+	const float *Xin = X;
+	if (use_clip && clip.has_in()) {
+		clamp_tmp.resize(N * K);
+		clamp_f32(X, clamp_tmp.data(), N * K, clip.in_min, clip.in_max);
+		Xin = clamp_tmp.data();
+	}
+	constexpr size_t kTile = 32u;
+	par_for(M, 16u, [&](size_t m0, size_t m1) {
+		for (size_t n0 = 0u; n0 < N; n0 += kTile) {
+			const size_t n1 = std::min(N, n0 + kTile);
+			for (size_t m = m0; m < m1; m++) {
+				const float *w = W + m * K;
+				const float b = bias ? bias[m] : 0.0f;
+				for (size_t n = n0; n < n1; n++) {
+					float v = dot_f32(Xin + n * K, w, K) + b;
+					if (use_clip && clip.has_out()) {
+						if (v < clip.out_min)
+							v = clip.out_min;
+						if (v > clip.out_max)
+							v = clip.out_max;
+					}
+					Y[n * M + m] = v;
+				}
+			}
+		}
+	});
+}
+
+void apply_qkv_rmsnorm(float *qkv, size_t N, size_t D, size_t heads, size_t hd,
+                       const std::vector<float> &q_norm_w, const std::vector<float> &k_norm_w,
+                       bool v_weightless, float eps)
+{
+	par_for(N, 16u, [&](size_t t0, size_t t1) {
+		for (size_t t = t0; t < t1; t++) {
+			for (size_t part = 0u; part < 3u; part++) {
+				const std::vector<float> *w = nullptr;
+				if (part == 0u) {
+					if (q_norm_w.empty())
+						continue;
+					w = &q_norm_w;
+				} else if (part == 1u) {
+					if (k_norm_w.empty())
+						continue;
+					w = &k_norm_w;
+				} else {
+					if (!v_weightless)
+						continue;
+				}
+				float *base = qkv + t * 3u * D + part * D;
+				for (size_t h = 0u; h < heads; h++) {
+					float *v = base + h * hd;
+					double ss = 0.0;
+					for (size_t i = 0u; i < hd; i++)
+						ss += static_cast<double>(v[i]) * v[i];
+					const float inv = static_cast<float>(
+						1.0 /
+						std::sqrt(ss / static_cast<double>(hd) + eps));
+					for (size_t i = 0u; i < hd; i++)
+						v[i] = v[i] * inv * (w ? (*w)[i] : 1.0f);
+				}
+			}
+		}
+	});
+}
+
+/* Bidirectional MHA within contiguous segments of seg_len tokens; ctx[N, D]. */
+void attention(const float *qkv, size_t N, size_t seg_len, size_t D, size_t heads, size_t hd,
+               float scale_override, float *ctx)
+{
+	const float scale = (scale_override > 0.0f) ? scale_override
+	                                            : (1.0f / std::sqrt(static_cast<float>(hd)));
 	par_for(N, 8u, [&](size_t q0, size_t q1) {
 		std::vector<float> sc(seg_len);
 		for (size_t qi = q0; qi < q1; qi++) {
@@ -878,10 +1198,27 @@ public:
 			return 0u;
 		size_t n = 0u;
 		auto add = [&n](const std::vector<float> &v) { n += v.size() * sizeof(float); };
-		add(w_.patch_w); add(w_.patch_b); add(w_.pos_embed_w); add(w_.pre_ln_w); add(w_.pre_ln_b);
+		add(w_.patch_w);
+		add(w_.patch_b);
+		add(w_.class_embed_w);
+		add(w_.pos_embed_w);
+		add(w_.pre_ln_w);
+		add(w_.pre_ln_b);
 		for (const auto &b : w_.blocks) {
-			add(b.ln1_w); add(b.ln1_b); add(b.qkv_w); add(b.qkv_b); add(b.attn_out_w);
-			add(b.attn_out_b); add(b.ln2_w); add(b.ln2_b); add(b.mlp_fc1_w); add(b.mlp_fc1_b);
+			add(b.ln1_w);
+			add(b.ln1_b);
+			add(b.post_attn_ln_w);
+			add(b.qkv_w);
+			add(b.qkv_b);
+			add(b.q_norm_w);
+			add(b.k_norm_w);
+			add(b.attn_out_w);
+			add(b.attn_out_b);
+			add(b.ln2_w);
+			add(b.ln2_b);
+			add(b.post_ffn_ln_w);
+			add(b.mlp_fc1_w);
+			add(b.mlp_fc1_b);
 			add(b.mlp_gate_w); add(b.mlp_gate_b); add(b.mlp_up_w); add(b.mlp_up_b);
 			add(b.mlp_fc2_w); add(b.mlp_fc2_b);
 		}
@@ -892,7 +1229,12 @@ public:
 		add_m(w_.merger);
 		for (const auto &m : w_.deepstack_mergers)
 			add_m(m);
-		add(w_.pixtral_patch_merger_w); add(w_.soft_emb_norm_w); add(w_.input_proj_w);
+		add(w_.pixtral_patch_merger_w);
+		add(w_.soft_emb_norm_w);
+		add(w_.std_bias_w);
+		add(w_.std_scale_w);
+		add(w_.input_proj_w);
+		add(w_.llama4_proj_w);
 		return n;
 	}
 
@@ -911,28 +1253,47 @@ public:
 		}
 		const VisionConfig &cfg = w_.cfg;
 		const VisionGridGeometry &g = img.geom;
-		const size_t D  = cfg.hidden_size;
+		const size_t D = cfg.hidden_size;
 		const size_t gt = std::max<uint32_t>(g.grid_t, 1u);
-		const size_t N  = gt * g.grid_h * g.grid_w;
-		const size_t seg_len = static_cast<size_t>(g.grid_h) * g.grid_w;
-		if (N == 0u || img.patch_dim != cfg.patch_input_dim() ||
-		    img.patches.size() != N * img.patch_dim) {
+		const size_t N_patch = gt * g.grid_h * g.grid_w;
+		const size_t patch_seg = static_cast<size_t>(g.grid_h) * g.grid_w;
+		if (N_patch == 0u || img.patch_dim != cfg.patch_input_dim() ||
+		    img.patches.size() != N_patch * img.patch_dim) {
 			set_err(err, "preprocessed image does not match vision config");
 			return -EINVAL;
 		}
-		const uint32_t m = (cfg.projector_kind == VisionProjectorKind::QwenSpatialMerger ||
-				    (cfg.projector_kind == VisionProjectorKind::PixtralMergerMlp &&
-				     cfg.has_spatial_patch_merger))
-					   ? std::max<uint32_t>(cfg.spatial_merge_size, 1u)
-					   : 1u;
+		const uint32_t m =
+			(cfg.projector_kind == VisionProjectorKind::QwenSpatialMerger ||
+		         cfg.projector_kind == VisionProjectorKind::Llama4PixelShuffleProj ||
+		         (cfg.projector_kind == VisionProjectorKind::PixtralMergerMlp &&
+		          cfg.has_spatial_patch_merger))
+				? std::max<uint32_t>(cfg.spatial_merge_size, 1u)
+				: 1u;
 		if (g.grid_h % m != 0u || g.grid_w % m != 0u) {
 			set_err(err, "patch grid is not divisible by spatial_merge_size");
 			return -EINVAL;
 		}
 
-		/* Patch embedding + positions */
-		std::vector<float> x(N * D);
-		gemm_nt(img.patches.data(), N, img.patch_dim, w_.patch_w, w_.patch_b, D, x.data());
+		/* Patch embedding (+ optional per-tile trailing CLS token) + positions */
+		const size_t seg_len = patch_seg + (cfg.has_cls_token_end ? 1u : 0u);
+		const size_t N_enc = gt * seg_len;
+		std::vector<float> x_patch(N_patch * D);
+		gemm_nt(img.patches.data(), N_patch, img.patch_dim, w_.patch_w, w_.patch_b, D,
+		        x_patch.data());
+
+		std::vector<float> x;
+		if (cfg.has_cls_token_end) {
+			x.resize(N_enc * D);
+			for (size_t t = 0u; t < gt; t++) {
+				float *tile_dst = x.data() + t * seg_len * D;
+				std::memcpy(tile_dst, x_patch.data() + t * patch_seg * D,
+				            patch_seg * D * sizeof(float));
+				std::memcpy(tile_dst + patch_seg * D, w_.class_embed_w.data(),
+				            D * sizeof(float));
+			}
+		} else {
+			x = std::move(x_patch);
+		}
 		if (cfg.pos_embed_kind != VisionPosEmbedKind::None) {
 			std::vector<float> pos;
 			const int rc = vision_compute_pos_embed_for_grid(cfg, w_.pos_embed_w, g, pos);
@@ -943,9 +1304,9 @@ public:
 			for (size_t i = 0u; i < x.size(); i++)
 				x[i] += pos[i];
 		}
-		std::vector<float> tmp(N * D);
+		std::vector<float> tmp(N_enc * D);
 		if (cfg.has_pre_norm) {
-			apply_norm(cfg, x.data(), N, D, w_.pre_ln_w, w_.pre_ln_b, tmp.data());
+			apply_norm(cfg, x.data(), N_enc, D, w_.pre_ln_w, w_.pre_ln_b, tmp.data());
 			x.swap(tmp);
 		}
 
@@ -954,18 +1315,25 @@ public:
 		if (use_rope) {
 			std::vector<uint32_t> hi, wi;
 			vision_compute_2d_rope_coords(cfg, g, hi, wi);
-			if (hi.size() != N || cfg.head_dim() % 4u != 0u) {
+			if (hi.size() != N_enc || cfg.head_dim() % 4u != 0u) {
 				set_err(err, "unsupported head_dim for 2D vision RoPE");
 				return -EINVAL;
 			}
 			build_rope_tables(cfg, hi, wi, rope_cos, rope_sin);
 		}
 
-		const size_t I  = cfg.intermediate_size;
+		const size_t I = cfg.intermediate_size;
 		const size_t hd = cfg.head_dim();
-		std::vector<float> qkv(N * 3u * D), ctx(N * D), proj(N * D), h1(N * I), h2;
-		if (cfg.act_kind == VisionActKind::SiluGated)
-			h2.resize(N * I);
+		const bool gated = (cfg.act_kind == VisionActKind::SiluGated ||
+		                    cfg.act_kind == VisionActKind::GeluTanhGated);
+		const bool use_clip = cfg.use_clipped_linears;
+		std::vector<float> qkv(N_enc * 3u * D), ctx(N_enc * D), proj(N_enc * D),
+			h1(N_enc * I), h2;
+		std::vector<float> clamp_tmp, part_out;
+		if (gated)
+			h2.resize(N_enc * I);
+		if (use_clip)
+			part_out.resize(N_enc * D);
 
 		/* HF hidden_states[vision_feature_layer]: index 0 is the embeddings, depth the last block. */
 		uint32_t effective_depth = cfg.depth;
@@ -977,28 +1345,78 @@ public:
 		}
 		for (uint32_t L = 0u; L < effective_depth; L++) {
 			const VisionBlockWeights &b = w_.blocks[L];
-			apply_norm(cfg, x.data(), N, D, b.ln1_w, b.ln1_b, tmp.data());
-			gemm_nt(tmp.data(), N, D, b.qkv_w, b.qkv_b, 3u * D, qkv.data());
+			apply_norm(cfg, x.data(), N_enc, D, b.ln1_w, b.ln1_b, tmp.data());
+			if (use_clip &&
+			    (b.clip_q.has_in() || b.clip_q.has_out() || b.clip_k.has_in() ||
+			     b.clip_k.has_out() || b.clip_v.has_in() || b.clip_v.has_out())) {
+				const VisionClipBounds *clips[3] = {&b.clip_q, &b.clip_k,
+				                                    &b.clip_v};
+				for (size_t p = 0u; p < 3u; p++) {
+					const float *bp = b.qkv_b.empty()
+					                          ? nullptr
+					                          : (b.qkv_b.data() + p * D);
+					gemm_nt_clipped(
+						tmp.data(), N_enc, D, b.qkv_w.data() + p * D * D,
+						bp, D, *clips[p], true, clamp_tmp, part_out.data());
+					for (size_t n = 0u; n < N_enc; n++)
+						std::memcpy(qkv.data() + n * 3u * D + p * D,
+						            part_out.data() + n * D,
+						            D * sizeof(float));
+				}
+			} else {
+				gemm_nt(tmp.data(), N_enc, D, b.qkv_w, b.qkv_b, 3u * D, qkv.data());
+			}
+			if (cfg.has_qk_norm || cfg.has_v_norm_weightless)
+				apply_qkv_rmsnorm(qkv.data(), N_enc, D, cfg.num_heads, hd,
+				                  b.q_norm_w, b.k_norm_w, cfg.has_v_norm_weightless,
+				                  cfg.norm_eps);
 			if (use_rope)
-				apply_rope(qkv.data(), N, D, cfg.num_heads, hd, rope_cos, rope_sin);
-			attention(qkv.data(), N, seg_len, D, cfg.num_heads, hd, ctx.data());
-			gemm_nt(ctx.data(), N, D, b.attn_out_w, b.attn_out_b, D, proj.data());
+				apply_rope(cfg, qkv.data(), N_enc, D, cfg.num_heads, hd, rope_cos,
+				           rope_sin);
+			attention(qkv.data(), N_enc, seg_len, D, cfg.num_heads, hd,
+			          cfg.attn_scale_override, ctx.data());
+			gemm_nt_clipped(ctx.data(), N_enc, D, b.attn_out_w.data(),
+			                b.attn_out_b.empty() ? nullptr : b.attn_out_b.data(), D,
+			                b.clip_o, use_clip, clamp_tmp, proj.data());
+			if (cfg.has_4_norms) {
+				apply_norm(cfg, proj.data(), N_enc, D, b.post_attn_ln_w, {},
+				           tmp.data());
+				proj.swap(tmp);
+			}
 			for (size_t i = 0u; i < x.size(); i++)
 				x[i] += proj[i];
 
-			apply_norm(cfg, x.data(), N, D, b.ln2_w, b.ln2_b, tmp.data());
-			if (cfg.act_kind == VisionActKind::SiluGated) {
-				gemm_nt(tmp.data(), N, D, b.mlp_gate_w, b.mlp_gate_b, I, h1.data());
-				gemm_nt(tmp.data(), N, D, b.mlp_up_w, b.mlp_up_b, I, h2.data());
-				for (size_t i = 0u; i < h1.size(); i++)
-					h1[i] = silu_f32(h1[i]) * h2[i];
+			apply_norm(cfg, x.data(), N_enc, D, b.ln2_w, b.ln2_b, tmp.data());
+			if (gated) {
+				gemm_nt_clipped(tmp.data(), N_enc, D, b.mlp_gate_w.data(),
+				                b.mlp_gate_b.empty() ? nullptr
+				                                     : b.mlp_gate_b.data(),
+				                I, b.clip_gate, use_clip, clamp_tmp, h1.data());
+				gemm_nt_clipped(tmp.data(), N_enc, D, b.mlp_up_w.data(),
+				                b.mlp_up_b.empty() ? nullptr : b.mlp_up_b.data(), I,
+				                b.clip_up, use_clip, clamp_tmp, h2.data());
+				if (cfg.act_kind == VisionActKind::GeluTanhGated) {
+					for (size_t i = 0u; i < h1.size(); i++)
+						h1[i] = gelu_tanh_f32(h1[i]) * h2[i];
+				} else {
+					for (size_t i = 0u; i < h1.size(); i++)
+						h1[i] = silu_f32(h1[i]) * h2[i];
+				}
 			} else {
-				gemm_nt(tmp.data(), N, D, b.mlp_fc1_w, b.mlp_fc1_b, I, h1.data());
+				gemm_nt(tmp.data(), N_enc, D, b.mlp_fc1_w, b.mlp_fc1_b, I,
+				        h1.data());
 				const bool tanh_act = (cfg.act_kind == VisionActKind::GeluTanh);
 				for (float &v : h1)
 					v = tanh_act ? gelu_tanh_f32(v) : gelu_erf_f32(v);
 			}
-			gemm_nt(h1.data(), N, I, b.mlp_fc2_w, b.mlp_fc2_b, D, proj.data());
+			gemm_nt_clipped(h1.data(), N_enc, I, b.mlp_fc2_w.data(),
+			                b.mlp_fc2_b.empty() ? nullptr : b.mlp_fc2_b.data(), D,
+			                b.clip_down, use_clip, clamp_tmp, proj.data());
+			if (cfg.has_4_norms) {
+				apply_norm(cfg, proj.data(), N_enc, D, b.post_ffn_ln_w, {},
+				           tmp.data());
+				proj.swap(tmp);
+			}
 			for (size_t i = 0u; i < x.size(); i++)
 				x[i] += proj[i];
 
@@ -1007,14 +1425,25 @@ public:
 				if (cfg.deepstack_visual_indexes[di] != L)
 					continue;
 				std::vector<float> ds;
-				run_qwen_merger(w_.deepstack_mergers[di], x.data(), N, ds);
+				run_qwen_merger(w_.deepstack_mergers[di], x.data(), N_enc, ds);
 				out.deepstack.emplace_back(static_cast<uint32_t>(di), std::move(ds));
 			}
 		}
 
 		if (cfg.has_post_norm) {
-			apply_norm(cfg, x.data(), N, D, w_.post_ln_w, w_.post_ln_b, tmp.data());
+			apply_norm(cfg, x.data(), N_enc, D, w_.post_ln_w, w_.post_ln_b, tmp.data());
 			x.swap(tmp);
+		}
+
+		/* Drop trailing CLS token per tile before spatial pooling / PixelShuffle. */
+		const size_t N = N_patch;
+		if (cfg.has_cls_token_end) {
+			std::vector<float> stripped(N * D);
+			for (size_t t = 0u; t < gt; t++)
+				std::memcpy(stripped.data() + t * patch_seg * D,
+				            x.data() + t * seg_len * D,
+				            patch_seg * D * sizeof(float));
+			x.swap(stripped);
 		}
 
 		const size_t O = cfg.out_hidden_size;
@@ -1050,8 +1479,13 @@ public:
 							float *dst = gathered.data() + ((t * mh + bh) * mw + bw) * mm * D;
 							for (size_t kh = 0u; kh < m; kh++)
 								for (size_t kw = 0u; kw < m; kw++) {
-									const float *src = x.data() +
-											   (t * seg_len + (bh * m + kh) * g.grid_w + bw * m + kw) * D;
+									const float *src =
+										x.data() +
+										(t * patch_seg +
+									         (bh * m + kh) *
+									                 g.grid_w +
+									         bw * m + kw) *
+											D;
 									for (size_t d = 0u; d < D; d++)
 										dst[d * mm + kh * m + kw] = src[d];
 								}
@@ -1092,8 +1526,12 @@ public:
 						float *dst = pooled.data() + ((t * oh + ph) * ow + pw) * D;
 						for (size_t kh = 0u; kh < k; kh++)
 							for (size_t kw = 0u; kw < k; kw++) {
-								const float *src = x.data() +
-										   (t * seg_len + (ph * k + kh) * g.grid_w + pw * k + kw) * D;
+								const float *src =
+									x.data() +
+									(t * patch_seg +
+								         (ph * k + kh) * g.grid_w +
+								         pw * k + kw) *
+										D;
 								for (size_t d = 0u; d < D; d++)
 									dst[d] += src[d];
 							}
@@ -1118,6 +1556,98 @@ public:
 			out.grid_h = g.grid_h;
 			out.grid_w = g.grid_w;
 			break;
+		case VisionProjectorKind::Gemma4PoolRmsProj: {
+			const uint32_t k =
+				std::max<uint32_t>(cfg.pooling_kernel_size ? cfg.pooling_kernel_size
+			                                                   : cfg.spatial_merge_size,
+			                           1u);
+			if (g.grid_h % k != 0u || g.grid_w % k != 0u) {
+				set_err(err,
+				        "Gemma 4 patch grid not divisible by pooling_kernel_size");
+				return -EINVAL;
+			}
+			const size_t oh = g.grid_h / k;
+			const size_t ow = g.grid_w / k;
+			const size_t Np = gt * oh * ow;
+			std::vector<float> pooled(Np * D, 0.0f);
+			const float scale_pool =
+				std::sqrt(static_cast<float>(D)) / static_cast<float>(k * k);
+			for (size_t t = 0u; t < gt; t++)
+				for (size_t ph = 0u; ph < oh; ph++)
+					for (size_t pw = 0u; pw < ow; pw++) {
+						float *dst = pooled.data() +
+						             ((t * oh + ph) * ow + pw) * D;
+						for (size_t kh = 0u; kh < k; kh++)
+							for (size_t kw = 0u; kw < k; kw++) {
+								const float *src =
+									x.data() +
+									(t * patch_seg +
+								         (ph * k + kh) * g.grid_w +
+								         pw * k + kw) *
+										D;
+								for (size_t d = 0u; d < D; d++)
+									dst[d] += src[d];
+							}
+						for (size_t d = 0u; d < D; d++)
+							dst[d] *= scale_pool;
+					}
+			if (cfg.standardize && w_.std_bias_w.size() == D &&
+			    w_.std_scale_w.size() == D) {
+				for (size_t r = 0u; r < Np; r++) {
+					float *row = pooled.data() + r * D;
+					for (size_t d = 0u; d < D; d++)
+						row[d] = (row[d] - w_.std_bias_w[d]) *
+						         w_.std_scale_w[d];
+				}
+			}
+			std::vector<float> normed(Np * D);
+			rmsnorm_rows(pooled.data(), Np, D, {}, cfg.norm_eps, false, normed.data());
+			out.embeddings.resize(Np * O);
+			gemm_nt(normed.data(), Np, D, w_.input_proj_w, {}, O,
+			        out.embeddings.data());
+			out.grid_h = static_cast<uint32_t>(oh);
+			out.grid_w = static_cast<uint32_t>(ow);
+			break;
+		}
+		case VisionProjectorKind::Llama4PixelShuffleProj: {
+			const size_t mm = static_cast<size_t>(m) * m;
+			const size_t mh = g.grid_h / m;
+			const size_t mw = g.grid_w / m;
+			const size_t Nm = gt * mh * mw;
+			if (w_.merger.in_dim != mm * D) {
+				set_err(err, "Llama 4 adapter fc1 input width mismatch");
+				return -EINVAL;
+			}
+			std::vector<float> shuffled(Nm * mm * D);
+			for (size_t t = 0u; t < gt; t++)
+				for (size_t bh = 0u; bh < mh; bh++)
+					for (size_t bw = 0u; bw < mw; bw++) {
+						float *dst = shuffled.data() +
+						             ((t * mh + bh) * mw + bw) * mm * D;
+						for (size_t kh = 0u; kh < m; kh++)
+							for (size_t kw = 0u; kw < m; kw++) {
+								const float *src =
+									x.data() +
+									(t * patch_seg +
+								         (bh * m + kh) * g.grid_w +
+								         bw * m + kw) *
+										D;
+								std::memcpy(dst + (kh * m + kw) * D,
+								            src, D * sizeof(float));
+							}
+					}
+			std::vector<float> adapter_out;
+			run_mlp_gelu(w_.merger, shuffled.data(), Nm, adapter_out);
+			for (float &v : adapter_out)
+				v = gelu_erf_f32(v);
+			const size_t proj_in = w_.merger.fc2_w.size() / w_.merger.mid_dim;
+			out.embeddings.resize(Nm * O);
+			gemm_nt(adapter_out.data(), Nm, proj_in, w_.llama4_proj_w, {}, O,
+			        out.embeddings.data());
+			out.grid_h = static_cast<uint32_t>(mh);
+			out.grid_w = static_cast<uint32_t>(mw);
+			break;
+		}
 		}
 		out.d_model  = static_cast<uint32_t>(O);
 		out.n_tokens = static_cast<uint32_t>(out.embeddings.size() / O);

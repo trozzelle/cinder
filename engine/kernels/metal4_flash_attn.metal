@@ -252,6 +252,7 @@ inline void flash_attn_mpp_core(device const float                     *q,
 				device float2                          *ml_partial,
 				constant AttnPagedParams               &p,
 				device const float                     *sinks,
+				device const uint                      *bidir_max_k,
 				threadgroup FlashAttnMppTg<D, BR, D_TILE> &tg,
 				uint3                                   tgid,
 				uint                                    tid,
@@ -275,7 +276,16 @@ inline void flash_attn_mpp_core(device const float                     *q,
 	const uint gqa_ratio = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
 	const uint kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
 
-	const uint q_max        = p.pos_base + min(q0 + BR, p.n_items) - 1u;
+	uint q_max = p.pos_base + min(q0 + BR, p.n_items) - 1u;
+	if (p.has_bidir_mask != 0u) {
+		const uint chunk_end = p.pos_base + p.n_items - 1u;
+		const uint r_end     = min(BR, p.n_items - q0);
+		for (uint rr = 0u; rr < r_end; rr++) {
+			const uint q_r = p.pos_base + q0 + rr;
+			const uint mk  = min(max(bidir_max_k[q0 + rr], q_r), chunk_end);
+			q_max          = max(q_max, mk);
+		}
+	}
 	const uint n_blk        = (q_max >> 4) + 1u;
 	const uint q_min        = p.pos_base + q0;
 	const uint tile_min_pos = swa_min_key_pos_metal(q_min, p.sliding_window, p.swa_is_chunked);
@@ -397,9 +407,13 @@ inline void flash_attn_mpp_core(device const float                     *q,
 				     tanh(clamp(sv / p.attn_logit_softcap, -15.0f, 15.0f));
 			if (need_mask) {
 				const uint q_pos   = p.pos_base + q0 + r;
+				const uint max_k_r = (p.has_bidir_mask != 0u && (q0 + r) < p.n_items)
+							     ? min(max(bidir_max_k[q0 + r], q_pos),
+								   p.pos_base + p.n_items - 1u)
+							     : q_pos;
 				const uint min_pos = swa_min_key_pos_metal(
 					q_pos, p.sliding_window, p.swa_is_chunked);
-				if (kv_col_pos >= valid_end || kv_col_pos > q_pos || kv_col_pos < min_pos)
+				if (kv_col_pos >= valid_end || kv_col_pos > max_k_r || kv_col_pos < min_pos)
 					sv = -INFINITY;
 			}
 
@@ -604,6 +618,7 @@ kernel void gqa_attention_paged_flash_mpp_d64(device const float       *q       
 					      device const uint        *block_tables [[buffer(5)]],
 					      constant AttnPagedParams &p            [[buffer(6)]],
 					      device const float       *sinks        [[buffer(7)]],
+					      device const uint        *bidir_max_k  [[buffer(8)]],
 					      uint2 tgid                             [[threadgroup_position_in_grid]],
 					      uint  tid                              [[thread_index_in_threadgroup]],
 					      uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -611,7 +626,8 @@ kernel void gqa_attention_paged_flash_mpp_d64(device const float       *q       
 {
 	threadgroup FlashAttnMppTg<64u, 32u, 64u> tg;
 	flash_attn_mpp_core<64u, 32u, 64u, false>(q, k_pool, v_pool, gate, out, block_tables,
-						  nullptr, p, sinks, tg, uint3(tgid, 0u), tid, sg, lane);
+						  nullptr, p, sinks, bidir_max_k, tg, uint3(tgid, 0u),
+						  tid, sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_mpp_d128(device const float       *q            [[buffer(0)]],
@@ -622,6 +638,7 @@ kernel void gqa_attention_paged_flash_mpp_d128(device const float       *q      
 					       device const uint        *block_tables [[buffer(5)]],
 					       constant AttnPagedParams &p            [[buffer(6)]],
 					       device const float       *sinks        [[buffer(7)]],
+					       device const uint        *bidir_max_k  [[buffer(8)]],
 					       uint2 tgid                             [[threadgroup_position_in_grid]],
 					       uint  tid                              [[thread_index_in_threadgroup]],
 					       uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -629,7 +646,8 @@ kernel void gqa_attention_paged_flash_mpp_d128(device const float       *q      
 {
 	threadgroup FlashAttnMppTg<128u, 32u, 128u> tg;
 	flash_attn_mpp_core<128u, 32u, 128u, false>(q, k_pool, v_pool, gate, out, block_tables,
-						    nullptr, p, sinks, tg, uint3(tgid, 0u), tid, sg, lane);
+						    nullptr, p, sinks, bidir_max_k, tg, uint3(tgid, 0u),
+						    tid, sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_mpp_d256(device const float       *q            [[buffer(0)]],
@@ -640,6 +658,7 @@ kernel void gqa_attention_paged_flash_mpp_d256(device const float       *q      
 					       device const uint        *block_tables [[buffer(5)]],
 					       constant AttnPagedParams &p            [[buffer(6)]],
 					       device const float       *sinks        [[buffer(7)]],
+					       device const uint        *bidir_max_k  [[buffer(8)]],
 					       uint2 tgid                             [[threadgroup_position_in_grid]],
 					       uint  tid                              [[thread_index_in_threadgroup]],
 					       uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -647,7 +666,8 @@ kernel void gqa_attention_paged_flash_mpp_d256(device const float       *q      
 {
 	threadgroup FlashAttnMppTg<256u, 32u, 128u> tg;
 	flash_attn_mpp_core<256u, 32u, 128u, false>(q, k_pool, v_pool, gate, out, block_tables,
-						    nullptr, p, sinks, tg, uint3(tgid, 0u), tid, sg, lane);
+						    nullptr, p, sinks, bidir_max_k, tg, uint3(tgid, 0u),
+						    tid, sg, lane);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -662,6 +682,7 @@ kernel void gqa_attention_paged_flash_mpp_br64_d64(device const float       *q  
 						   device const uint        *block_tables [[buffer(5)]],
 						   constant AttnPagedParams &p            [[buffer(6)]],
 						   device const float       *sinks        [[buffer(7)]],
+						   device const uint        *bidir_max_k  [[buffer(8)]],
 						   uint2 tgid                             [[threadgroup_position_in_grid]],
 						   uint  tid                              [[thread_index_in_threadgroup]],
 						   uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -669,7 +690,8 @@ kernel void gqa_attention_paged_flash_mpp_br64_d64(device const float       *q  
 {
 	threadgroup FlashAttnMppTg<64u, 64u, 64u> tg;
 	flash_attn_mpp_core<64u, 64u, 64u, false>(q, k_pool, v_pool, gate, out, block_tables,
-						  nullptr, p, sinks, tg, uint3(tgid, 0u), tid, sg, lane);
+						  nullptr, p, sinks, bidir_max_k, tg, uint3(tgid, 0u),
+						  tid, sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_mpp_br64_d128(device const float       *q            [[buffer(0)]],
@@ -680,6 +702,7 @@ kernel void gqa_attention_paged_flash_mpp_br64_d128(device const float       *q 
 						    device const uint        *block_tables [[buffer(5)]],
 						    constant AttnPagedParams &p            [[buffer(6)]],
 						    device const float       *sinks        [[buffer(7)]],
+						    device const uint        *bidir_max_k  [[buffer(8)]],
 						    uint2 tgid                             [[threadgroup_position_in_grid]],
 						    uint  tid                              [[thread_index_in_threadgroup]],
 						    uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -687,7 +710,8 @@ kernel void gqa_attention_paged_flash_mpp_br64_d128(device const float       *q 
 {
 	threadgroup FlashAttnMppTg<128u, 64u, 128u> tg;
 	flash_attn_mpp_core<128u, 64u, 128u, false>(q, k_pool, v_pool, gate, out, block_tables,
-						    nullptr, p, sinks, tg, uint3(tgid, 0u), tid, sg, lane);
+						    nullptr, p, sinks, bidir_max_k, tg, uint3(tgid, 0u),
+						    tid, sg, lane);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -701,6 +725,7 @@ kernel void gqa_attention_paged_flash_mpp_splitk_d64(device const float       *q
 						     device float             *o_partial    [[buffer(4)]],
 						     device float2            *ml_partial   [[buffer(5)]],
 						     constant AttnPagedParams &p            [[buffer(6)]],
+						     device const uint        *bidir_max_k  [[buffer(7)]],
 						     uint3 tgid                             [[threadgroup_position_in_grid]],
 						     uint  tid                              [[thread_index_in_threadgroup]],
 						     uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -708,7 +733,8 @@ kernel void gqa_attention_paged_flash_mpp_splitk_d64(device const float       *q
 {
 	threadgroup FlashAttnMppTg<64u, 32u, 64u> tg;
 	flash_attn_mpp_core<64u, 32u, 64u, true>(q, k_pool, v_pool, nullptr, o_partial, block_tables,
-						 ml_partial, p, nullptr, tg, tgid, tid, sg, lane);
+						 ml_partial, p, nullptr, bidir_max_k, tg, tgid, tid,
+						 sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_mpp_splitk_d128(device const float       *q            [[buffer(0)]],
@@ -718,6 +744,7 @@ kernel void gqa_attention_paged_flash_mpp_splitk_d128(device const float       *
 						      device float             *o_partial    [[buffer(4)]],
 						      device float2            *ml_partial   [[buffer(5)]],
 						      constant AttnPagedParams &p            [[buffer(6)]],
+						      device const uint        *bidir_max_k  [[buffer(7)]],
 						      uint3 tgid                             [[threadgroup_position_in_grid]],
 						      uint  tid                              [[thread_index_in_threadgroup]],
 						      uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -725,7 +752,8 @@ kernel void gqa_attention_paged_flash_mpp_splitk_d128(device const float       *
 {
 	threadgroup FlashAttnMppTg<128u, 32u, 128u> tg;
 	flash_attn_mpp_core<128u, 32u, 128u, true>(q, k_pool, v_pool, nullptr, o_partial, block_tables,
-						   ml_partial, p, nullptr, tg, tgid, tid, sg, lane);
+						   ml_partial, p, nullptr, bidir_max_k, tg, tgid, tid,
+						   sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_mpp_splitk_d256(device const float       *q            [[buffer(0)]],
@@ -735,6 +763,7 @@ kernel void gqa_attention_paged_flash_mpp_splitk_d256(device const float       *
 						      device float             *o_partial    [[buffer(4)]],
 						      device float2            *ml_partial   [[buffer(5)]],
 						      constant AttnPagedParams &p            [[buffer(6)]],
+						      device const uint        *bidir_max_k  [[buffer(7)]],
 						      uint3 tgid                             [[threadgroup_position_in_grid]],
 						      uint  tid                              [[thread_index_in_threadgroup]],
 						      uint  sg                               [[simdgroup_index_in_threadgroup]],
@@ -742,7 +771,8 @@ kernel void gqa_attention_paged_flash_mpp_splitk_d256(device const float       *
 {
 	threadgroup FlashAttnMppTg<256u, 32u, 128u> tg;
 	flash_attn_mpp_core<256u, 32u, 128u, true>(q, k_pool, v_pool, nullptr, o_partial, block_tables,
-						   ml_partial, p, nullptr, tg, tgid, tid, sg, lane);
+						   ml_partial, p, nullptr, bidir_max_k, tg, tgid, tid,
+						   sg, lane);
 }
 
 #endif /* CINDER_ENGINE_METAL4_FLASH_ATTN_METAL */

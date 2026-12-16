@@ -577,6 +577,12 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--prefix-cache-disk-mb", "[router] prefix_cache_disk_mb"},
 	{"--prefix-cache-dir", "[router] prefix_cache_dir"},
 	{"--prefix-cache-disk-writes-gb", "[router] prefix_cache_disk_writes_gb"},
+	{"--kv-pool-grow", "kv_pool_grow"},
+	{"--no-kv-pool-grow", "kv_pool_grow"},
+	{"--kv-swap-ram-mb", "[router] kv_swap_ram_mb"},
+	{"--kv-swap-disk-mb", "[router] kv_swap_disk_mb"},
+	{"--kv-swap-dir", "[router] kv_swap_dir"},
+	{"--kv-swap-disk-writes-gb", "[router] kv_swap_disk_writes_gb"},
 	{"--cache-history-spacing", "cache_history_spacing"},
 	{"--mode", "mode"},
 	{"--auto-policy", "auto_policy"},
@@ -823,6 +829,8 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "prefix_cache_mb",
 	                                  "prefix_cache_slots",
 	                                  "prefix_cache_disk",
+	                                  "kv_pool_grow",
+	                                  "kv_swap_disk",
 	                                  "cache_history_spacing",
 	                                  "split_layer",
 	                                  "expert_ratio",
@@ -985,6 +993,14 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.prefix_cache_slots = u;
+		if (int rc = get_bool(d, t, "kv_pool_grow", b, present))
+			return rc;
+		if (present)
+			m.kv_pool_grow = b;
+		if (int rc = get_bool(d, t, "kv_swap_disk", b, present))
+			return rc;
+		if (present)
+			m.kv_swap_disk = b;
 		if (int rc = get_uint(d, t, "split_layer", 0, static_cast<int64_t>(UINT32_MAX), u, present))
 			return rc;
 		if (present)
@@ -1344,13 +1360,14 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 
 int parse_router_table(const Diag &d, const TomlTable &t, const std::string &config_dir, RouterConfig &cfg)
 {
-	if (int rc = reject_unknown_keys(d, t,
-	                                 {"host", "port", "auto_policy", "discover_cache",
-	                                  "max_loaded", "idle_ttl", "load_wait_timeout",
-	                                  "shutdown_timeout", "prefix_cache_disk_mb",
-	                                  "prefix_cache_dir", "prefix_cache_disk_writes_gb",
-	                                  "cache_history_spacing", "weights"},
-	                                 "[router]"))
+	if (int rc = reject_unknown_keys(
+		    d, t,
+		    {"host", "port", "auto_policy", "discover_cache", "max_loaded", "idle_ttl",
+	             "load_wait_timeout", "shutdown_timeout", "prefix_cache_disk_mb",
+	             "prefix_cache_dir", "prefix_cache_disk_writes_gb", "kv_swap_ram_mb",
+	             "kv_swap_disk_mb", "kv_swap_dir", "kv_swap_disk_writes_gb",
+	             "cache_history_spacing", "weights"},
+		    "[router]"))
 		return rc;
 
 	bool present = false;
@@ -1408,6 +1425,21 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		return rc;
 	if (present)
 		cfg.cache_history_spacing = u;
+	if (int rc = get_uint(d, t, "kv_swap_ram_mb", 0, static_cast<int64_t>(UINT32_MAX), u,
+	                      present))
+		return rc;
+	if (present)
+		cfg.kv_swap_ram_mb = u;
+	if (int rc = get_uint(d, t, "kv_swap_disk_mb", 0, static_cast<int64_t>(UINT32_MAX), u,
+	                      present))
+		return rc;
+	if (present)
+		cfg.kv_swap_disk_mb = u;
+	if (int rc = get_uint(d, t, "kv_swap_disk_writes_gb", 0, static_cast<int64_t>(UINT32_MAX),
+	                      u, present))
+		return rc;
+	if (present)
+		cfg.kv_swap_disk_writes_gb = u;
 	if (int rc = get_enum(d, t, "weights", "none, auto, q8_0, fp8, q4_0, mlx8, mlx4 or mxfp4",
 	                      parse_weights_name, cfg.weights, present))
 		return rc;
@@ -1439,6 +1471,39 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 			dir = normalize_lexical(config_dir + "/" + dir);
 		}
 		cfg.prefix_cache_dir = std::move(dir);
+	}
+	if (const TomlValue *sv = t.find("kv_swap_dir")) {
+		bool ok = sv->is_string() && !sv->str.empty();
+		if (ok) {
+			for (unsigned char c : sv->str) {
+				if (c < 0x20u || c == 0x7Fu)
+					ok = false;
+			}
+		}
+		if (!ok) {
+			return d.fail(sv->line, "'kv_swap_dir' must be a non-empty string without "
+			                        "control characters");
+		}
+		std::string dir = sv->str;
+		if (dir == "~" || dir.rfind("~/", 0u) == 0u) {
+			const char *home = std::getenv("HOME");
+			if (!home || home[0] == '\0') {
+				return d.fail(
+					sv->line,
+					"'kv_swap_dir' '" + shorten(dir) +
+						"': cannot expand '~' because $HOME is not set");
+			}
+			dir = std::string(home) + dir.substr(1u);
+		} else if (dir[0] != '/') {
+			if (config_dir.empty()) {
+				return d.fail(
+					sv->line,
+					"'kv_swap_dir' '" + shorten(dir) +
+						"' must be an absolute path or start with '~/'");
+			}
+			dir = normalize_lexical(config_dir + "/" + dir);
+		}
+		cfg.kv_swap_dir = std::move(dir);
 	}
 	return 0;
 }
@@ -1825,6 +1890,12 @@ int load_router_config(const std::string &toml_path,
 				return d.fail(entry.find("prefix_cache_disk")->line,
 					      "'prefix_cache_disk = true' requires [router] prefix_cache_disk_mb > 0");
 			}
+			if (m.kv_swap_disk.has_value() && *m.kv_swap_disk &&
+			    cfg.kv_swap_disk_mb == 0u) {
+				return d.fail(entry.find("kv_swap_disk")->line,
+				              "'kv_swap_disk = true' requires [router] "
+				              "kv_swap_disk_mb > 0");
+			}
 			cfg.models.push_back(std::move(m));
 		}
 	}
@@ -1851,6 +1922,22 @@ int load_router_config(const std::string &toml_path,
 		m.prefix_cache_disk_writes_gb = cfg.prefix_cache_disk_writes_gb;
 		if (!m.cache_history_spacing)
 			m.cache_history_spacing = cfg.cache_history_spacing;
+	}
+
+	for (RouterModelConfig &m : cfg.models) {
+		const bool opted_out = m.kv_swap_disk.has_value() && !*m.kv_swap_disk;
+		if (opted_out || cfg.kv_swap_disk_mb == 0u) {
+			m.kv_swap_ram_mb = std::nullopt;
+			m.kv_swap_disk_mb = std::nullopt;
+			m.kv_swap_dir.clear();
+			m.kv_swap_disk_writes_gb = std::nullopt;
+			continue;
+		}
+		m.kv_swap_ram_mb = cfg.kv_swap_ram_mb;
+		m.kv_swap_disk_mb = cfg.kv_swap_disk_mb;
+		if (!cfg.kv_swap_dir.empty())
+			m.kv_swap_dir = cfg.kv_swap_dir;
+		m.kv_swap_disk_writes_gb = cfg.kv_swap_disk_writes_gb;
 	}
 
 	out = std::move(cfg);
