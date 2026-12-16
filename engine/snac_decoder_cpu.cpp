@@ -42,19 +42,19 @@ void set_err(std::string *err, const std::string &msg)
 
 bool path_exists(const std::string &p)
 {
-	struct stat st{};
+	struct stat st = {};
 	return !p.empty() && ::stat(p.c_str(), &st) == 0;
 }
 
 bool is_dir_path(const std::string &p)
 {
-	struct stat st{};
+	struct stat st = {};
 	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 bool is_reg_file(const std::string &p)
 {
-	struct stat st{};
+	struct stat st = {};
 	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
