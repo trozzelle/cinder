@@ -256,12 +256,12 @@ int load_conv2d_f32(const ModelStore &store, const std::string &prefix, uint32_t
 					for (uint32_t ic = 0u; ic < in_ch; ++ic) {
 						const size_t src_i =
 							((static_cast<size_t>(o) * kh + h) * kw +
-							 w) * in_ch +
+						         w) * in_ch +
 							ic;
 						const size_t dst_i =
 							((static_cast<size_t>(o) * in_ch + ic) *
-							         kh +
-							 h) * kw +
+						                 kh +
+						         h) * kw +
 							w;
 						dst.weight[dst_i] = raw[src_i];
 					}
@@ -413,7 +413,7 @@ void linear_rows(const float *x, uint32_t n_rows, const ParakeetLinearF32 &lin, 
 				const float *xr = x + static_cast<size_t>(r) * in_d;
 				const float *resr =
 					residual ? (residual + static_cast<size_t>(r) * out_d)
-					         : nullptr;
+						 : nullptr;
 				float *yr = y + static_cast<size_t>(r) * out_d;
 				for (size_t o = ob; o < oe; ++o) {
 					const float *wo = W + o * in_d;
@@ -949,8 +949,8 @@ int parakeet_load_host_weights(const ModelStore &store, const ParakeetConfig &cf
 		                     err);
 		if (rc != 0)
 			return rc;
-		rc = load_linear_f32(store, p + "self_attn.linear_pos", d, d, bias_opt, lw.pos_proj,
-		                     err);
+		rc = load_linear_f32(store, p + "self_attn.linear_pos", d, d,
+		                     /*bias_optional=*/true, lw.pos_proj, err);
 		if (rc != 0)
 			return rc;
 		rc = load_linear_f32(store, p + "self_attn.linear_out", d, d, bias_opt, lw.out_proj,

@@ -1340,12 +1340,13 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 		}
 		if (fp.bidirectional || fp.arch == ArchKind::Whisper ||
 		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts) {
-			const char *kind =
-				(fp.arch == ArchKind::Whisper)    ? "Whisper speech-to-text models"
-				: (fp.arch == ArchKind::Parakeet) ? "Parakeet speech-to-text models"
-				: (fp.arch == ArchKind::Qwen3Tts)
-			                ? "Qwen3-TTS text-to-speech models"
-			                : "bidirectional encoder models";
+			const char *kind = "bidirectional encoder models";
+			if (fp.arch == ArchKind::Whisper)
+				kind = "Whisper speech-to-text models";
+			else if (fp.arch == ArchKind::Parakeet)
+				kind = "Parakeet speech-to-text models";
+			else if (fp.arch == ArchKind::Qwen3Tts)
+				kind = "Qwen3-TTS text-to-speech models";
 			return fail(std::string("explicit ") +
 			            fit_exec_mode_name(req.explicit_mode) + ": " + kind +
 			            " support only single-cpu, single-metal, and single-hip");

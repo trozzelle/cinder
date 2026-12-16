@@ -28,7 +28,7 @@ struct ParakeetMelConfig {
 	float log_zero_guard_value = 5.9604645e-8f; /* 2^-24 */
 	bool log = true;
 	bool normalize_per_feature = true;
-	bool periodic_window = true;
+	bool periodic_window = false;
 
 	uint32_t win_length() const
 	{
@@ -37,8 +37,8 @@ struct ParakeetMelConfig {
 		const long v = std::lround(static_cast<double>(window_size_sec) *
 		                           static_cast<double>(sample_rate));
 		return (v > 0l && v <= static_cast<long>(std::numeric_limits<uint32_t>::max()))
-			       ? static_cast<uint32_t>(v)
-			       : 0u;
+		               ? static_cast<uint32_t>(v)
+		               : 0u;
 	}
 
 	uint32_t hop_length() const
@@ -49,8 +49,8 @@ struct ParakeetMelConfig {
 		const long v = std::lround(static_cast<double>(window_stride_sec) *
 		                           static_cast<double>(sample_rate));
 		return (v > 0l && v <= static_cast<long>(std::numeric_limits<uint32_t>::max()))
-			       ? static_cast<uint32_t>(v)
-			       : 0u;
+		               ? static_cast<uint32_t>(v)
+		               : 0u;
 	}
 
 	bool valid() const
@@ -156,8 +156,8 @@ struct ParakeetConfig {
 		const uint64_t v = static_cast<uint64_t>(subsampling_conv_channels) *
 		                   static_cast<uint64_t>(subsampled_freq());
 		return (v <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
-			       ? static_cast<uint32_t>(v)
-			       : 0u;
+		               ? static_cast<uint32_t>(v)
+		               : 0u;
 	}
 
 	double frame_duration_sec() const
@@ -174,8 +174,8 @@ struct ParakeetConfig {
 		const uint64_t total = static_cast<uint64_t>(vocab_size) + 1ull +
 		                       static_cast<uint64_t>(durations.size());
 		return (total <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
-			       ? static_cast<uint32_t>(total)
-			       : 0u;
+		               ? static_cast<uint32_t>(total)
+		               : 0u;
 	}
 
 	bool valid() const
@@ -211,7 +211,7 @@ struct ParakeetConfig {
 			return false;
 		if (num_classes != 0u && num_classes != vocab_size)
 			return false;
-		if (blank_id < 0 || static_cast<uint32_t>(blank_id) > vocab_size)
+		if (blank_id < 0 || static_cast<uint32_t>(blank_id) != vocab_size)
 			return false;
 		if (pred_hidden == 0u || pred_hidden > 8192u)
 			return false;

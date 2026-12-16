@@ -244,7 +244,7 @@ public:
 
 		const size_t ci =
 			std::min<size_t>(static_cast<size_t>(std::max(encode_calls - 1, 0)),
-			                 chunk_scripts.empty() ? 0u : chunk_scripts.size() - 1u);
+		                         chunk_scripts.empty() ? 0u : chunk_scripts.size() - 1u);
 		StepEmission em{static_cast<int32_t>(blank_id_), 1u, 12.0f};
 		if (!chunk_scripts.empty() && step_idx_ < chunk_scripts[ci].size())
 			em = chunk_scripts[ci][step_idx_];
@@ -722,13 +722,13 @@ std::vector<SafetensorsEntry> build_synthetic_parakeet_weights(const ParakeetCon
 						for (uint32_t w = 0u; w < kw; ++w) {
 							const size_t s_i =
 								((static_cast<size_t>(o) * in_ch +
-								  ic) * kh +
-								 h) * kw +
+							          ic) * kh +
+							         h) * kw +
 								w;
 							const size_t d_i =
 								((static_cast<size_t>(o) * kh + h) *
-								         kw +
-								 w) * in_ch +
+							                 kw +
+							         w) * in_ch +
 								ic;
 							w_ohwi[d_i] = w_oihw[s_i];
 						}
@@ -1477,6 +1477,122 @@ void test_parakeet_end_to_end_synthetic()
 
 } /* namespace */
 
+std::string replace_first(std::string s, const std::string &from, const std::string &to)
+{
+	const size_t pos = s.find(from);
+	CHECK(pos != std::string::npos);
+	if (pos != std::string::npos)
+		s.replace(pos, from.size(), to);
+	return s;
+}
+
+void test_parakeet_review_remediation()
+{
+	std::string err;
+	const std::string base =
+		make_tiny_parakeet_config_json(16u, 4u, 8u, 2u, 1u, 3u, 4u, 4u, 2u, 4u);
+	auto parse = [&](const std::string &json, ModelConfig &mc, std::string *e) {
+		JsonValue root;
+		CHECK(json_parse(json, root, e) == 0);
+		return hf_parse_model_config_json(root, mc, e);
+	};
+
+	/* Symmetric Hann default; explicit periodic_window override. */
+	ModelConfig mc{};
+	CHECK(parse(base, mc, &err) == 0);
+	CHECK(!mc.parakeet.mel.periodic_window);
+	CHECK(!ParakeetMelConfig{}.periodic_window);
+	ModelConfig mcp{};
+	CHECK(parse(replace_first(base, "\"log\": true,",
+	                          "\"log\": true, \"periodic_window\": true,"),
+	            mcp, &err) == 0);
+	CHECK(mcp.parakeet.mel.periodic_window);
+
+	/* preemph null / normalize null / "NA" disable the stages. */
+	ModelConfig mcn{};
+	std::string j = replace_first(base, "\"preemph\": 0.97", "\"preemph\": null");
+	j = replace_first(j, "\"normalize\": \"per_feature\"", "\"normalize\": null");
+	CHECK(parse(j, mcn, &err) == 0);
+	CHECK_NEAR(mcn.parakeet.mel.preemph, 0.0f, 1e-9f);
+	CHECK(!mcn.parakeet.mel.normalize_per_feature);
+	ModelConfig mca{};
+	CHECK(parse(replace_first(base, "\"per_feature\"", "\"NA\""), mca, &err) == 0);
+	CHECK(!mca.parakeet.mel.normalize_per_feature);
+	ModelConfig mcb{};
+	CHECK(parse(replace_first(base, "\"normalize\": \"per_feature\"", "\"normalize\": 3"), mcb,
+	            &err) != 0);
+
+	/* blank_id must equal vocab_size. */
+	ParakeetConfig bad = mc.parakeet;
+	bad.blank_id = 0;
+	CHECK(!bad.valid());
+	bad.blank_id = static_cast<int32_t>(bad.vocab_size) - 1;
+	CHECK(!bad.valid());
+
+	/* Vocabulary: decoder fallback, missing/empty/non-array rejected. */
+	const std::string vocab_arr = build_vocab_json_array(4u);
+	const std::string joint_vocab = "\"vocabulary\": " + vocab_arr + ",";
+	ModelConfig mcd{};
+	CHECK(parse(replace_first(replace_first(base, joint_vocab, ""), "\"blank_as_pad\": true,",
+	                          "\"blank_as_pad\": true, " + joint_vocab),
+	            mcd, &err) == 0);
+	CHECK(mcd.parakeet.vocabulary.size() == 4u);
+	ModelConfig mcm{};
+	CHECK(parse(replace_first(base, joint_vocab, ""), mcm, &err) != 0);
+	ModelConfig mce{};
+	CHECK(parse(replace_first(base, joint_vocab, "\"vocabulary\": [],"), mce, &err) != 0);
+	ModelConfig mcs{};
+	CHECK(parse(replace_first(base, joint_vocab, "\"vocabulary\": \"x\","), mcs, &err) != 0);
+
+	/* Engine rejects an empty vocabulary. */
+	ParakeetConfig ecfg = mc.parakeet;
+	ecfg.vocabulary.clear();
+	ParakeetEngine eng;
+	CHECK(eng.init(std::make_unique<ScriptedParakeetBackend>(ecfg), ecfg, &err) != 0);
+
+	/* model. prefix stripped; Hydra _target_ detection. */
+	std::string canon;
+	CHECK(hf_map_parakeet_tensor_name("model.encoder.layers.0.norm_out.weight", canon));
+	CHECK(canon == "encoder.layers.0.norm_out.weight");
+	CHECK(hf_map_parakeet_tensor_name("joint.enc.bias", canon) && canon == "joint.enc.bias");
+	CHECK(!hf_map_parakeet_tensor_name("model.lm_head.weight", canon));
+	ModelConfig mch{};
+	CHECK(parse(replace_first(base, "\"target\":", "\"_target_\":"), mch, &err) == 0);
+	CHECK(mch.arch == ArchKind::Parakeet);
+
+	/* use_bias=true checkpoint: linear_pos is bias-free, other linears carry biases. */
+	ModelConfig mcu{};
+	CHECK(parse(replace_first(base, "\"use_bias\": false", "\"use_bias\": true"), mcu, &err) ==
+	      0);
+	CHECK(mcu.parakeet.use_bias);
+	std::vector<SafetensorsEntry> w = build_synthetic_parakeet_weights(mcu.parakeet, false);
+	std::vector<SafetensorsEntry> extra;
+	for (const SafetensorsEntry &e : w) {
+		if (e.name.rfind("encoder.layers.", 0) != 0 || e.name.size() < 7u ||
+		    e.name.compare(e.name.size() - 7u, 7u, ".weight") != 0)
+			continue;
+		if (e.name.find("linear_pos") != std::string::npos)
+			continue;
+		if (e.name.find("linear") == std::string::npos &&
+		    e.name.find("pointwise_conv") == std::string::npos)
+			continue;
+		const std::string bname = e.name.substr(0, e.name.size() - 7u) + ".bias";
+		extra.push_back(
+			make_f32_tensor(bname, {e.shape[0]}, det_vec(e.shape[0], 9u, 0.02f)));
+	}
+	CHECK(!extra.empty());
+	w.insert(w.end(), extra.begin(), extra.end());
+	TempDir dir("usebias");
+	write_text_file(dir.path / "config.json",
+	                replace_first(base, "\"use_bias\": false", "\"use_bias\": true"));
+	write_safetensors_file(dir.path / "model.safetensors", w);
+	std::unique_ptr<ModelStore> store;
+	CHECK(open_model_store(dir.path.string(), store, &err) == 0);
+	CHECK(store->find_tensor("encoder.layers.0.self_attn.linear_pos.bias") == nullptr);
+	ParakeetHostWeights hw;
+	CHECK(parakeet_load_host_weights(*store, mcu.parakeet, hw, &err) == 0);
+}
+
 int main()
 {
 	test_parakeet_config_parsing();
@@ -1487,6 +1603,7 @@ int main()
 	test_tdt_greedy_decode_edge_cases();
 	test_stt_engine_polymorphism();
 	test_parakeet_end_to_end_synthetic();
+	test_parakeet_review_remediation();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_parakeet_cpu: %d failure(s)\n", g_failures);

@@ -445,9 +445,11 @@ bool hf_map_whisper_tensor_name(const std::string &raw, std::string &out_canon)
 
 bool hf_map_parakeet_tensor_name(const std::string &raw, std::string &out_canon)
 {
-	if (starts_with(raw, "encoder.") || starts_with(raw, "decoder.") ||
-	    starts_with(raw, "joint.")) {
-		out_canon = raw;
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s.erase(0u, std::strlen("model."));
+	if (starts_with(s, "encoder.") || starts_with(s, "decoder.") || starts_with(s, "joint.")) {
+		out_canon = std::move(s);
 		return true;
 	}
 	return false;
@@ -1706,7 +1708,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 	bool is_parakeet_arch = (mtype == "parakeet");
 	if (!is_parakeet_arch) {
-		if (const JsonValue *tgt = rt->find("target"); tgt && tgt->is_string()) {
+		const JsonValue *tgt = rt->find("target");
+		if (!tgt || !tgt->is_string())
+			tgt = rt->find("_target_");
+		if (tgt && tgt->is_string()) {
 			const std::string &ts = tgt->as_string();
 			if (ts == "nemo.collections.asr.models.rnnt_bpe_models."
 			          "EncDecRNNTBPEModel" ||
@@ -1729,15 +1734,21 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			get_u32_any(pp, pp, "n_fft", p.mel.n_fft);
 			get_f32_any(pp, pp, "window_size", p.mel.window_size_sec);
 			get_f32_any(pp, pp, "window_stride", p.mel.window_stride_sec);
-			get_f32_any(pp, pp, "preemph", p.mel.preemph);
+			if (const JsonValue *pe = pp->find("preemph"); pe && pe->is_null())
+				p.mel.preemph = 0.0f;
+			else
+				get_f32_any(pp, pp, "preemph", p.mel.preemph);
+			get_bool_any(pp, pp, "periodic_window", p.mel.periodic_window);
 			get_f32_any(pp, pp, "log_zero_guard_value", p.mel.log_zero_guard_value);
 			get_bool_any(pp, pp, "log", p.mel.log);
 			if (const JsonValue *norm = pp->find("normalize");
-			    norm && norm->is_string()) {
+			    norm && norm->is_null()) {
+				p.mel.normalize_per_feature = false;
+			} else if (norm && norm->is_string()) {
 				const std::string &ns = norm->as_string();
 				if (ns == "per_feature") {
 					p.mel.normalize_per_feature = true;
-				} else if (ns == "none" || ns.empty()) {
+				} else if (ns == "none" || ns == "NA" || ns.empty()) {
 					p.mel.normalize_per_feature = false;
 				} else {
 					set_err(err,
@@ -1745,6 +1756,9 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					                ns + "'");
 					return -ENOTSUP;
 				}
+			} else if (norm) {
+				set_err(err, "invalid Parakeet preprocessor.normalize type");
+				return -EINVAL;
 			}
 			if (const JsonValue *win = pp->find("window"); win && win->is_string()) {
 				if (win->as_string() != "hann") {
@@ -1815,8 +1829,17 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					return -ENOTSUP;
 				}
 			}
-			if (const JsonValue *voc = jnt->find("vocabulary");
-			    voc && voc->is_array()) {
+			const JsonValue *voc = jnt->find("vocabulary");
+			if (!voc) {
+				if (const JsonValue *dec2 = rt->find("decoder");
+				    dec2 && dec2->is_object())
+					voc = dec2->find("vocabulary");
+			}
+			if (!voc || !voc->is_array() || voc->as_array().empty()) {
+				set_err(err, "missing or invalid Parakeet vocabulary array");
+				return -EINVAL;
+			}
+			{
 				p.vocabulary.clear();
 				p.vocabulary.reserve(voc->as_array().size());
 				for (const JsonValue &item : voc->as_array()) {
@@ -1859,6 +1882,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			p.num_extra_outputs = static_cast<uint32_t>(p.durations.size());
 		}
 
+		if (p.vocabulary.empty() || p.vocabulary.size() != p.vocab_size) {
+			set_err(err, "Parakeet vocabulary missing or length != vocab_size");
+			return -EINVAL;
+		}
 		if (!p.valid()) {
 			set_err(err, "incomplete or invalid Parakeet config.json");
 			return -EINVAL;

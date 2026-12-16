@@ -52,7 +52,7 @@ float compression_ratio_zlib(std::string_view text)
 	std::vector<Bytef> dst(dst_len);
 	const int zrc =
 		compress2(dst.data(), &dst_len, reinterpret_cast<const Bytef *>(text.data()),
-		          static_cast<uLong>(text.size()), Z_DEFAULT_COMPRESSION);
+	                  static_cast<uLong>(text.size()), Z_DEFAULT_COMPRESSION);
 	if (zrc != Z_OK || dst_len == 0u)
 		return 1.0f;
 	return static_cast<float>(text.size()) / static_cast<float>(dst_len);
@@ -156,7 +156,7 @@ std::string parakeet_detokenize(const std::vector<std::string> &vocabulary,
 int ParakeetEngine::init(std::unique_ptr<ParakeetBackend> backend, const ParakeetConfig &cfg,
                          std::string *err)
 {
-	if (!backend || !cfg.valid()) {
+	if (!backend || !cfg.valid() || cfg.vocabulary.size() != cfg.vocab_size) {
 		set_err(err, "invalid ParakeetBackend or ParakeetConfig");
 		return -EINVAL;
 	}
@@ -335,12 +335,12 @@ int ParakeetEngine::transcribe(const float *pcm, size_t n_samples, const SttRequ
 			const uint64_t global_frame = global_enc_offset + t;
 			const double tok_start =
 				std::min(out.duration_sec,
-				         chunk_offset_sec + static_cast<double>(t) * frame_dur);
+			                 chunk_offset_sec + static_cast<double>(t) * frame_dur);
 			const uint32_t span_frames = std::max<uint32_t>(dur, 1u);
 			const double tok_end =
 				std::min(out.duration_sec,
-				         chunk_offset_sec +
-				                 static_cast<double>(t + span_frames) * frame_dur);
+			                 chunk_offset_sec +
+			                         static_cast<double>(t + span_frames) * frame_dur);
 
 			if (cur.active && global_frame > cur.last_global_frame + kPauseSplitFrames)
 				flush_segment();
