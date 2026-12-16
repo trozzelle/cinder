@@ -4006,6 +4006,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
+	KvSwapStats sws{};
 	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	kvs.pool.kv_type_k = opts_.engine.kv_type_k;
 	kvs.pool.kv_type_v = opts_.engine.kv_type_v;
@@ -4013,6 +4014,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
+		sws = engine_.kv_swap_stats();
 		if (bs.max_slots <= 1u) {
 			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
 			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
@@ -4058,6 +4060,9 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	JsonValue kv = JsonValue::make_object();
 	kv["block_size"]        = static_cast<int64_t>(kvs.pool.block_size);
 	kv["total_blocks"]      = static_cast<int64_t>(kvs.pool.total_blocks);
+	kv["initial_blocks"] = static_cast<int64_t>(kvs.pool.initial_blocks);
+	kv["max_blocks"] = static_cast<int64_t>(kvs.pool.max_blocks);
+	kv["grow_count"] = static_cast<int64_t>(kvs.pool.grow_count);
 	kv["used_blocks"]       = static_cast<int64_t>(kvs.pool.used_blocks);
 	kv["warm_blocks"]       = static_cast<int64_t>(kvs.pool.warm_blocks);
 	kv["free_blocks"]       = static_cast<int64_t>(kvs.pool.free_blocks);
@@ -4068,6 +4073,21 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	kv["kv_type_v"]         = kv_cache_type_name(kvs.pool.kv_type_v);
 	kv["state_format"]        = recurrent_state_format_name(opts_.engine.state_format);
 	kv["cached_state_format"] = recurrent_state_format_name(opts_.engine.resolved_cached_state_format());
+
+	JsonValue sw = JsonValue::make_object();
+	sw["disk_enabled"] = sws.disk_enabled;
+	sw["ram_entries"] = static_cast<int64_t>(sws.ram_entries);
+	sw["ram_bytes"] = static_cast<int64_t>(sws.ram_bytes);
+	sw["disk_entries"] = static_cast<int64_t>(sws.disk_entries);
+	sw["disk_bytes"] = static_cast<int64_t>(sws.disk_bytes);
+	sw["disk_spills"] = static_cast<int64_t>(sws.disk_spills);
+	sw["disk_restores"] = static_cast<int64_t>(sws.disk_restores);
+	sw["disk_bytes_written"] = static_cast<int64_t>(sws.disk_bytes_written);
+	sw["disk_bytes_read"] = static_cast<int64_t>(sws.disk_bytes_read);
+	sw["prefetch_hits"] = static_cast<int64_t>(sws.prefetch_hits);
+	sw["wear_budget_skips"] = static_cast<int64_t>(sws.wear_budget_skips);
+	sw["disk_full_skips"] = static_cast<int64_t>(sws.disk_full_skips);
+	sw["errors"] = static_cast<int64_t>(sws.errors);
 
 	JsonValue cobj = JsonValue::make_object();
 	cobj["registration"] = reg;
@@ -4089,6 +4109,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	cobj["prefix_cache"] = std::move(pc);
 	cobj["batch"]        = std::move(bo);
 	cobj["kv_pool"]      = std::move(kv);
+	cobj["kv_swap"] = std::move(sw);
 
 	JsonValue item = JsonValue::make_object();
 	item["id"]     = model_alias_;
@@ -4119,11 +4140,13 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
+	KvSwapStats sws{};
 	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	if (engine_resident && !is_dedicated) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
+		sws = engine_.kv_swap_stats();
 		if (bs.max_slots <= 1u) {
 			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
 			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
@@ -4183,8 +4206,26 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "cinder_serve_kv_blocks_warm " << kvs.pool.warm_blocks << "\n"
 	   << "# TYPE cinder_serve_kv_shared_hits_total counter\n"
 	   << "cinder_serve_kv_shared_hits_total " << kvs.pool.shared_block_hits << "\n"
+	   << "# TYPE cinder_serve_kv_blocks_initial gauge\n"
+	   << "cinder_serve_kv_blocks_initial " << kvs.pool.initial_blocks << "\n"
+	   << "# TYPE cinder_serve_kv_blocks_max gauge\n"
+	   << "cinder_serve_kv_blocks_max " << kvs.pool.max_blocks << "\n"
+	   << "# TYPE cinder_serve_kv_pool_grows_total counter\n"
+	   << "cinder_serve_kv_pool_grows_total " << kvs.pool.grow_count << "\n"
 	   << "# TYPE cinder_serve_kv_preemptions_total counter\n"
 	   << "cinder_serve_kv_preemptions_total " << kvs.preemptions << "\n"
+	   << "# TYPE cinder_serve_kv_swap_ram_bytes gauge\n"
+	   << "cinder_serve_kv_swap_ram_bytes " << sws.ram_bytes << "\n"
+	   << "# TYPE cinder_serve_kv_swap_disk_bytes gauge\n"
+	   << "cinder_serve_kv_swap_disk_bytes " << sws.disk_bytes << "\n"
+	   << "# TYPE cinder_serve_kv_swap_spills_total counter\n"
+	   << "cinder_serve_kv_swap_spills_total " << sws.disk_spills << "\n"
+	   << "# TYPE cinder_serve_kv_swap_restores_total counter\n"
+	   << "cinder_serve_kv_swap_restores_total " << sws.disk_restores << "\n"
+	   << "# TYPE cinder_serve_kv_swap_prefetch_hits_total counter\n"
+	   << "cinder_serve_kv_swap_prefetch_hits_total " << sws.prefetch_hits << "\n"
+	   << "# TYPE cinder_serve_kv_swap_errors_total counter\n"
+	   << "cinder_serve_kv_swap_errors_total " << sws.errors << "\n"
 	   << "# TYPE cinder_serve_constrained_requests_total counter\n"
 	   << "cinder_serve_constrained_requests_total "
 	   << constrained_requests_total_.load(std::memory_order_relaxed) << "\n"

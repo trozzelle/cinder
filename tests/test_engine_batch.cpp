@@ -5709,6 +5709,187 @@ void test_prefill_accel_bypass_prefix_cancel()
 	std::printf("[PASS] test_prefill_accel_bypass_prefix_cancel\n");
 }
 
+void test_batch_dynamic_kv_grow_and_nvme_swap(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1901u, 2u, 2u, false, 4u, 32u));
+	const ExecMode mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	std::vector<std::vector<int32_t>> prompts(4u);
+	for (uint32_t r = 0u; r < 4u; r++) {
+		prompts[r].resize(24u);
+		for (uint32_t i = 0u; i < 24u; i++)
+			prompts[r][i] = static_cast<int32_t>(3u + ((i * 7u + r * 13u + 1u) % 40u));
+	}
+	constexpr uint32_t kGen = 28u;
+
+	/* Reference single-slot greedy token IDs */
+	std::vector<std::vector<int32_t>> ref_ids(4u);
+	{
+		EngineOptions ro{};
+		ro.mode = mode;
+		ro.model_path = tmp.path();
+		ro.context_len = 128u;
+		ro.prefill_chunk = 32u;
+		ro.temperature = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		ro.kv_pool_grow = false;
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		for (uint32_t r = 0u; r < 4u; r++) {
+			RunStats st{};
+			CHECK(reng.generate(prompts[r], kGen, st, nullptr, &err) == 0, err.c_str());
+			ref_ids[r] = st.generated_ids;
+		}
+	}
+
+	/* 1. Dynamic KV pool growth avoids preemption when kv_pool_tokens == 0 and kv_pool_grow == true */
+	{
+		EngineOptions bo{};
+		bo.mode = mode;
+		bo.model_path = tmp.path();
+		bo.context_len = 128u;
+		bo.prefill_chunk = 32u;
+		bo.temperature = 0.0f;
+		bo.max_batch_size = 4u;
+		bo.kv_pool_tokens =
+			0u; /* auto: starts at 128 toks (8 blks), grows up to 512 toks (32 blks) */
+		bo.kv_pool_grow = true;
+		bo.prefix_cache_slots = 0u;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(bo, &err) == 0, err.c_str());
+		const auto init_st = eng.kv_pool_stats();
+		CHECK(init_st.pool.initial_blocks == 8u && init_st.pool.max_blocks == 32u &&
+		              init_st.pool.total_blocks == 8u && init_st.pool.grow_count == 0u,
+		      "dynamic KV pool starts at initial_blocks=8 with max_blocks=32");
+
+		std::vector<std::vector<int32_t>> got(4u);
+		std::vector<int> rcs(4u, -1);
+		uint32_t done = 0u;
+		for (uint32_t r = 0u; r < 4u; r++) {
+			BatchSubmitItem item{};
+			item.req.prompt_ids = prompts[r];
+			item.req.max_tokens = kGen;
+			item.on_done = [&, r](int rc, const RunStats &st, const std::string &) {
+				rcs[r] = rc;
+				got[r] = st.generated_ids;
+				done++;
+			};
+			CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit grow req");
+		}
+		while (done < 4u) {
+			if (!eng.step_batch(&err))
+				break;
+		}
+		CHECK(done == 4u, "all 4 dynamic-grow requests finished");
+		for (uint32_t r = 0u; r < 4u; r++) {
+			CHECK(rcs[r] == 0 && got[r] == ref_ids[r],
+			      "dynamic-grow request matches single-slot reference");
+		}
+		const auto end_st = eng.kv_pool_stats();
+		CHECK(end_st.pool.grow_count >= 1u &&
+		              end_st.pool.total_blocks > init_st.pool.initial_blocks,
+		      "dynamic KV pool grew on demand");
+		CHECK(end_st.preemptions == 0u, "dynamic KV growth avoided preemption");
+	}
+
+	/* 2. Forced preemption with bounded RAM -> ephemeral NVMe .cswp spill & restore */
+	{
+		char tmpl[] = "/tmp/cinder_batch_swap_XXXXXX";
+		char *d = ::mkdtemp(tmpl);
+		CHECK(d != nullptr, "mkdtemp for batch kv swap");
+		std::string swap_dir = d ? d : "";
+
+		EngineOptions bo{};
+		bo.mode = mode;
+		bo.model_path = tmp.path();
+		bo.context_len = 128u;
+		bo.prefill_chunk = 32u;
+		bo.temperature = 0.0f;
+		bo.max_batch_size = 4u;
+		bo.kv_pool_tokens = 96u; /* fixed 6 blocks -> forces preemption */
+		bo.kv_pool_grow = false;
+		bo.prefix_cache_slots = 0u;
+		bo.kv_swap_ram_mb = 0u; /* spill preempted slots directly to NVMe */
+		bo.kv_swap_disk_mb = 64u;
+		bo.kv_swap_dir = swap_dir;
+		bo.kv_swap_disk_writes_gb = 10u;
+
+		{
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(bo, &err) == 0, err.c_str());
+
+			std::vector<std::vector<int32_t>> got(4u);
+			std::vector<int> rcs(4u, -1);
+			uint32_t done = 0u;
+			for (uint32_t r = 0u; r < 4u; r++) {
+				BatchSubmitItem item{};
+				item.req.prompt_ids = prompts[r];
+				item.req.max_tokens = kGen;
+				item.on_done = [&, r](int rc, const RunStats &st,
+				                      const std::string &) {
+					rcs[r] = rc;
+					got[r] = st.generated_ids;
+					done++;
+				};
+				CHECK(eng.submit_batch_request(std::move(item)) == 0,
+				      "submit swap req");
+			}
+			while (done < 4u) {
+				if (!eng.step_batch(&err))
+					break;
+			}
+			CHECK(done == 4u, "all 4 NVMe-swapped requests finished");
+			for (uint32_t r = 0u; r < 4u; r++) {
+				CHECK(rcs[r] == 0 && got[r] == ref_ids[r],
+				      "NVMe-swapped request matches single-slot reference");
+			}
+			const auto kvs = eng.kv_pool_stats();
+			const auto sws = eng.kv_swap_stats();
+			CHECK(kvs.preemptions >= 1u,
+			      "preemptions triggered under tight fixed pool");
+			CHECK(sws.disk_enabled && sws.errors == 0u && sws.ram_entries == 0u &&
+			              sws.disk_entries == 0u,
+			      "NVMe swap drained cleanly with zero errors");
+		}
+		if (!swap_dir.empty()) {
+			(void)::unlink((swap_dir + "/.sweep.lock").c_str());
+			(void)::rmdir(swap_dir.c_str());
+		}
+	}
+
+	/* 3. CLI flag parsing for --kv-pool-grow / --no-kv-pool-grow / --kv-swap-* */
+	if (cpu_only) {
+		EngineOptions o{};
+		cinder::cli::EngineCliState st{};
+		const char *argv[] = {"prog",
+		                      "--no-kv-pool-grow",
+		                      "--kv-swap-ram-mb",
+		                      "512",
+		                      "--kv-swap-disk-mb",
+		                      "4096",
+		                      "--kv-swap-dir",
+		                      "/tmp/cswp-test",
+		                      "--kv-swap-disk-writes-gb",
+		                      "15"};
+		int argc = static_cast<int>(sizeof(argv) / sizeof(argv[0]));
+		for (int i = 1; i < argc; i++) {
+			int r = cinder::cli::try_parse_engine_flag(argc, const_cast<char **>(argv),
+			                                           i, o, st);
+			CHECK(r == 1, "parse kv-grow/swap CLI flag");
+		}
+		CHECK(!o.kv_pool_grow && o.kv_swap_ram_mb == 512u && o.kv_swap_disk_mb == 4096u &&
+		              o.kv_swap_dir == "/tmp/cswp-test" && o.kv_swap_disk_writes_gb == 15u,
+		      "CLI kv-grow and kv-swap flags parsed cleanly");
+	}
+
+	std::printf("[PASS] test_batch_dynamic_kv_grow_and_nvme_swap (%s)\n",
+	            cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
@@ -5751,6 +5932,7 @@ int main()
 	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/true);
 	test_batch_swa_layersplit_and_prefill_decode(/*cpu_only=*/true);
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/true);
+	test_batch_dynamic_kv_grow_and_nvme_swap(/*cpu_only=*/true);
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
 	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
@@ -5787,6 +5969,7 @@ int main()
 	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/false);
 	test_batch_swa_layersplit_and_prefill_decode(/*cpu_only=*/false);
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/false);
+	test_batch_dynamic_kv_grow_and_nvme_swap(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

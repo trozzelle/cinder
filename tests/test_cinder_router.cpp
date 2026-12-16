@@ -2700,6 +2700,133 @@ bool test_eagle3_router_profiles_and_fit()
 	return true;
 }
 
+bool test_kv_grow_and_swap_router_config()
+{
+	char tmpl[] = "/tmp/cinder_router_kvswap_XXXXXX";
+	char *d = ::mkdtemp(tmpl);
+	CHECK(d != nullptr, "mkdtemp for router kv_swap test");
+	std::string root = d;
+	std::string gguf_path = root + "/tiny.gguf";
+	{
+		FILE *f = std::fopen(gguf_path.c_str(), "wb");
+		CHECK(f != nullptr, "touch dummy gguf");
+		const char hdr[4] = {'G', 'G', 'U', 'F'};
+		(void)std::fwrite(hdr, 1, 4, f);
+		std::fclose(f);
+	}
+
+	auto write_toml = [&](const std::string &name, const std::string &body) -> std::string {
+		const std::string p = root + "/" + name;
+		FILE *f = std::fopen(p.c_str(), "wb");
+		if (f) {
+			(void)std::fwrite(body.data(), 1, body.size(), f);
+			std::fclose(f);
+		}
+		return p;
+	};
+
+	const std::string good_path =
+		write_toml("good.toml", "[router]\n"
+	                                "discover_cache = false\n"
+	                                "kv_swap_ram_mb = 1024\n"
+	                                "kv_swap_disk_mb = 8192\n"
+	                                "kv_swap_dir = \"" +
+	                                        root +
+	                                        "/swap\"\n"
+	                                        "kv_swap_disk_writes_gb = 25\n"
+	                                        "\n"
+	                                        "[[models]]\n"
+	                                        "id = \"m1\"\n"
+	                                        "model = \"" +
+	                                        gguf_path +
+	                                        "\"\n"
+	                                        "kv_pool_grow = false\n"
+	                                        "\n"
+	                                        "[[models]]\n"
+	                                        "id = \"m2\"\n"
+	                                        "model = \"" +
+	                                        gguf_path +
+	                                        "\"\n"
+	                                        "kv_swap_disk = false\n");
+
+	RouterConfig cfg{};
+	std::string err;
+	CHECK(load_router_config(good_path, root, /*allow_auto_pull=*/false, cfg, &err) == 0,
+	      err.c_str());
+	CHECK(cfg.kv_swap_ram_mb == 1024u && cfg.kv_swap_disk_mb == 8192u &&
+	              cfg.kv_swap_disk_writes_gb == 25u && cfg.kv_swap_dir == root + "/swap",
+	      "router [router] kv_swap_* parsed");
+	CHECK(cfg.models.size() == 2u, "2 models parsed");
+	CHECK(cfg.models[0].kv_pool_grow.has_value() && !*cfg.models[0].kv_pool_grow &&
+	              cfg.models[0].kv_swap_disk_mb.has_value() &&
+	              *cfg.models[0].kv_swap_disk_mb == 8192u &&
+	              cfg.models[0].kv_swap_ram_mb.has_value() &&
+	              *cfg.models[0].kv_swap_ram_mb == 1024u &&
+	              cfg.models[0].kv_swap_disk_writes_gb.has_value() &&
+	              *cfg.models[0].kv_swap_disk_writes_gb == 25u,
+	      "m1 inherits kv_swap_* and sets kv_pool_grow=false");
+	CHECK(!cfg.models[1].kv_swap_disk_mb.has_value() && cfg.models[1].kv_swap_dir.empty(),
+	      "m2 opted out via kv_swap_disk=false");
+
+	/* Verify child serve arg forwarding for m1 */
+	FitPlan dummy_plan{};
+	dummy_plan.chosen_mode = FitExecMode::SingleMetal;
+	dummy_plan.resolved_context_len = 2048u;
+	const auto args =
+		build_child_serve_args(cfg.models[0], dummy_plan, root + "/port", "", true);
+	auto has_flag = [&](const std::string &flag, const std::string &val = "") {
+		for (size_t i = 0u; i < args.size(); i++) {
+			if (args[i] == flag) {
+				if (val.empty())
+					return true;
+				if (i + 1u < args.size() && args[i + 1u] == val)
+					return true;
+			}
+		}
+		return false;
+	};
+	CHECK(has_flag("--no-kv-pool-grow"), "child args forward --no-kv-pool-grow");
+	CHECK(has_flag("--kv-swap-ram-mb", "1024"), "child args forward --kv-swap-ram-mb");
+	CHECK(has_flag("--kv-swap-disk-mb", "8192"), "child args forward --kv-swap-disk-mb");
+	CHECK(has_flag("--kv-swap-dir", root + "/swap"), "child args forward --kv-swap-dir");
+	CHECK(has_flag("--kv-swap-disk-writes-gb", "25"),
+	      "child args forward --kv-swap-disk-writes-gb");
+
+	/* Reject kv_swap_disk = true when [router] kv_swap_disk_mb == 0 */
+	const std::string bad_path = write_toml("bad.toml", "[router]\n"
+	                                                    "discover_cache = false\n"
+	                                                    "[[models]]\n"
+	                                                    "id = \"m1\"\n"
+	                                                    "model = \"" +
+	                                                            gguf_path +
+	                                                            "\"\n"
+	                                                            "kv_swap_disk = true\n");
+	RouterConfig bad_cfg{};
+	CHECK(load_router_config(bad_path, root, false, bad_cfg, &err) != 0,
+	      "reject kv_swap_disk=true without [router] kv_swap_disk_mb > 0");
+
+	/* Reject duplicate --kv-swap-disk-mb in extra_args */
+	const std::string dup_path =
+		write_toml("dup.toml", "[router]\n"
+	                               "discover_cache = false\n"
+	                               "[[models]]\n"
+	                               "id = \"m1\"\n"
+	                               "model = \"" +
+	                                       gguf_path +
+	                                       "\"\n"
+	                                       "extra_args = [\"--kv-swap-disk-mb\", \"512\"]\n");
+	CHECK(load_router_config(dup_path, root, false, bad_cfg, &err) != 0,
+	      "reject duplicate --kv-swap-disk-mb in extra_args");
+
+	(void)::unlink(good_path.c_str());
+	(void)::unlink(bad_path.c_str());
+	(void)::unlink(dup_path.c_str());
+	(void)::unlink(gguf_path.c_str());
+	(void)::rmdir(root.c_str());
+	std::printf("[PASS] test_kv_grow_and_swap_router_config\n");
+	return true;
+}
+
 } /* namespace */
 
 bool test_responses_stateful_lifecycle_routing()
@@ -3093,6 +3220,7 @@ int main()
 	(void)test_dflash2_router_profiles_and_fit();
 	(void)test_eagle3_router_profiles_and_fit();
 	(void)test_responses_stateful_lifecycle_routing();
+	(void)test_kv_grow_and_swap_router_config();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

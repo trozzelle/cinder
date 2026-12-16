@@ -1094,6 +1094,7 @@ struct DualGpuEngine::ExecState {
 	std::deque<std::unique_ptr<PreemptedSlot>> preempted_;
 	uint32_t                                   prefill_rr_cursor_ = 0u;
 	uint64_t                                   next_task_id_      = 1u;
+	uint64_t                                   swap_priority_seq_ = 0u;
 
 	mutable std::mutex                                     slot_meta_mu_;
 	std::vector<BatchSlotStatus>                           slot_statuses_;
@@ -1278,11 +1279,12 @@ struct DualGpuEngine::ExecState {
 				   uint32_t pos_start, uint32_t n_tokens,
 				   bool include_ext_draft = false);
 	uint32_t pick_victim_slot(bool require_has_blocks) const;
+	int try_grow_kv_pool(uint32_t deficit_blocks);
+	void maybe_prefetch_preempted();
 	int preempt_victim_slot(uint32_t victim_id, std::string *err);
-	int reserve_or_preempt(const BatchItem *items, uint32_t n_items,
-			       bool &preempted_any, std::string *err,
-			       uint32_t prefill_self_slot = UINT32_MAX,
-			       bool decode_phase = false);
+	int reserve_or_preempt(const BatchItem *items, uint32_t n_items, bool &preempted_any,
+	                       std::string *err, uint32_t prefill_self_slot = UINT32_MAX,
+	                       bool decode_phase = false);
 	bool try_resume_preempted(uint32_t free_sid, bool has_external_waiters);
 	void admit_pending(bool has_external_waiters);
 	void finish_slot(uint32_t slot_id, int rc, const std::string &err_msg);
@@ -1586,8 +1588,8 @@ struct DualGpuEngine::ExecState::PreemptedSlot {
 	PromptCopyMatcher copy_matcher;
 	AdaptiveDraftController adaptive_ctrl;
 	PredictionCursor pred_cursor;
-	StateSnapshot primary_snap;
-	StateSnapshot secondary_snap;
+	uint64_t swap_handle = 0u;
+	uint64_t swap_priority = 0u;
 };
 
 DualGpuEngine::ExecState::ExecState(DualGpuEngine &engine, uint32_t max_slots)
@@ -2927,6 +2929,7 @@ void DualGpuEngine::ExecState::finish_slot(uint32_t slot_id, int rc, const std::
 	eng_.release_request_loras(slot.item.resolved_loras);
 	slot.clear();
 	eng_.sweep_draining_loras();
+	maybe_prefetch_preempted();
 	update_status_gauges();
 
 	if (cb)
@@ -2985,6 +2988,10 @@ void DualGpuEngine::ExecState::sweep_cancelled()
 		update_status_gauges();
 
 	for (auto &p : dropped_preempted) {
+		if (p->swap_handle != 0u && eng_.kv_swap_store_) {
+			eng_.kv_swap_store_->remove(p->swap_handle);
+			p->swap_handle = 0u;
+		}
 		if (p->decode_timing) {
 			p->stats.decode_ms = elapsed_ms(p->decode_t0, SteadyClock::now());
 			p->decode_timing = false;
@@ -3327,6 +3334,60 @@ uint32_t DualGpuEngine::ExecState::pick_victim_slot(bool require_has_blocks) con
 	return select(/*skip_slot0=*/false);
 }
 
+int DualGpuEngine::ExecState::try_grow_kv_pool(uint32_t deficit_blocks)
+{
+	const bool pd_decode = (is_disagg_mode() && eng_.secondary_ != nullptr);
+	const bool dual_ls =
+		(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	ComputeBackend *pri = pd_decode ? eng_.secondary_.get() : eng_.primary_.get();
+	if (!pri)
+		return -ENOTSUP;
+
+	const KvPoolStats ps = pri->kv_pool_stats();
+	if (ps.total_blocks == 0u || ps.total_blocks >= ps.max_blocks)
+		return -ENOSPC;
+
+	uint32_t cur_common = ps.total_blocks;
+	uint32_t max_common = ps.max_blocks;
+	if (dual_ls) {
+		const KvPoolStats ss = eng_.secondary_->kv_pool_stats();
+		if (ss.total_blocks == 0u || ss.total_blocks >= ss.max_blocks)
+			return -ENOSPC;
+		cur_common = std::min(cur_common, ss.total_blocks);
+		max_common = std::min(max_common, ss.max_blocks);
+		if (cur_common >= max_common)
+			return -ENOSPC;
+	}
+
+	const uint32_t need_min =
+		cur_common + std::max<uint32_t>(1u, deficit_blocks) + kDecodeHeadroomBlocks;
+	const uint32_t doubled = (cur_common <= max_common / 2u) ? (cur_common * 2u) : max_common;
+	uint32_t target = std::max(doubled, need_min);
+	const uint32_t gran = (max_common >= 128u) ? 64u : 1u;
+	target = ((target + gran - 1u) / gran) * gran;
+	target = std::min(target, max_common);
+	if (target <= cur_common)
+		return -ENOSPC;
+
+	int rc = pri->bind_thread();
+	if (rc == 0 && ps.total_blocks < target)
+		rc = pri->grow_kv_pool(target);
+	if (rc == 0 && dual_ls) {
+		const KvPoolStats ss = eng_.secondary_->kv_pool_stats();
+		rc = eng_.secondary_->bind_thread();
+		if (rc == 0 && ss.total_blocks < target)
+			rc = eng_.secondary_->grow_kv_pool(target);
+	}
+	eng_.refresh_kv_pool_stats();
+	return rc;
+}
+
+void DualGpuEngine::ExecState::maybe_prefetch_preempted()
+{
+	if (!preempted_.empty() && eng_.kv_swap_store_ && preempted_.front()->swap_handle != 0u)
+		eng_.kv_swap_store_->prefetch(preempted_.front()->swap_handle);
+}
+
 int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::string *err)
 {
 	auto &v = *slots_[victim_id];
@@ -3339,21 +3400,25 @@ int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::strin
 	auto pre = std::make_unique<PreemptedSlot>();
 	ComputeBackend *owner = decode_state_backend();
 	if (v.pos > 0u) {
+		StateSnapshot pri_snap;
+		StateSnapshot sec_snap;
 		int rc = owner->bind_thread();
 		if (rc == 0)
-			rc = owner->capture_state_snapshot_slot(victim_id, v.pos, 0u,
-			                                        pre->primary_snap);
+			rc = owner->capture_state_snapshot_slot(victim_id, v.pos, 0u, pri_snap);
 		if (rc == 0 && eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
 			rc = eng_.secondary_->bind_thread();
 			if (rc == 0)
-				rc = eng_.secondary_->capture_state_snapshot_slot(
-					victim_id, v.pos, 0u, pre->secondary_snap);
+				rc = eng_.secondary_->capture_state_snapshot_slot(victim_id, v.pos,
+				                                                  0u, sec_snap);
 		}
 		if (rc != 0) {
 			set_err(err, "failed to capture state snapshot for preempted slot (" +
 					     std::to_string(rc) + ")");
 			return rc;
 		}
+		pre->swap_priority = ++swap_priority_seq_;
+		pre->swap_handle = eng_.kv_swap_store_->put(
+			std::move(pri_snap), std::move(sec_snap), pre->swap_priority);
 	}
 
 	if (owner->bind_thread() == 0)
@@ -3430,6 +3495,46 @@ int DualGpuEngine::ExecState::reserve_or_preempt(const BatchItem *items,
 	}
 	if (rc == 0)
 		return 0;
+	if (rc == -ENOSPC) {
+		/* Attempt dynamic KV pool growth before preempting any active slot. */
+		uint32_t need_extra = 0u;
+		for (uint32_t i = 0u; i < n_items; i++) {
+			const uint32_t req_blks = KvBlockPool::blocks_for_tokens(items[i].pos + 1u);
+			const uint32_t cur_blks = (items[i].slot_id < slots_.size())
+			                                  ? KvBlockPool::blocks_for_tokens(
+								    slots_[items[i].slot_id]->pos)
+			                                  : 0u;
+			if (req_blks > cur_blks)
+				need_extra += (req_blks - cur_blks);
+		}
+		const uint32_t avail = min_avail_kv_blocks();
+		const uint32_t deficit = (need_extra > avail) ? (need_extra - avail) : 1u;
+		if (try_grow_kv_pool(deficit) == 0) {
+			if (pd_decode) {
+				rc = eng_.secondary_->bind_thread();
+				if (rc == 0)
+					rc = eng_.secondary_->reserve_batch_kv_blocks(items,
+					                                              n_items);
+			} else if (dual_ls &&
+			           (!eng_.primary_->can_reserve_batch_kv_blocks(items, n_items) ||
+			            !eng_.secondary_->can_reserve_batch_kv_blocks(items,
+			                                                          n_items))) {
+				rc = -ENOSPC;
+			} else {
+				rc = eng_.primary_->bind_thread();
+				if (rc == 0)
+					rc = eng_.primary_->reserve_batch_kv_blocks(items, n_items);
+				if (rc == 0 && dual_ls) {
+					rc = eng_.secondary_->bind_thread();
+					if (rc == 0)
+						rc = eng_.secondary_->reserve_batch_kv_blocks(
+							items, n_items);
+				}
+			}
+			if (rc == 0)
+				return 0;
+		}
+	}
 	if (rc != -ENOSPC) {
 		set_err(err, "reserve_batch_kv_blocks failed (" + std::to_string(rc) + ")");
 		return rc;
@@ -3515,8 +3620,19 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 	 * Only defer when active_now > 0u; when zero slots are active, fall through to
 	 * restore (or clean error-completion) so step_once() can never busy-spin.
 	 */
-	if (active_now > 0u && total_blks > 0u && eff_avail < need_blks)
-		return false;
+	if (active_now > 0u && total_blks > 0u && eff_avail < need_blks) {
+		const uint32_t deficit = need_blks - eff_avail;
+		if (try_grow_kv_pool(deficit) != 0) {
+			maybe_prefetch_preempted();
+			return false;
+		}
+		const uint32_t new_avail = min_avail_kv_blocks();
+		const uint32_t new_eff = (new_avail > uncommitted) ? (new_avail - uncommitted) : 0u;
+		if (new_eff < need_blks) {
+			maybe_prefetch_preempted();
+			return false;
+		}
+	}
 
 	/* Atomically claim free_sid under slot_meta_mu_ so concurrent /slots operations
 	 * see it as busy while backend state is restored (rolled back on early return). */
@@ -3564,17 +3680,25 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 					free_sid, pre.processed.data(), full_limit, pinned_sec);
 		}
 
-		int rrc = owner->bind_thread();
+		StateSnapshot pri_snap;
+		StateSnapshot sec_snap;
+		int rrc = 0;
+		if (pre.swap_handle != 0u && eng_.kv_swap_store_) {
+			rrc = eng_.kv_swap_store_->take(pre.swap_handle, pri_snap, sec_snap);
+			pre.swap_handle = 0u;
+		}
+		if (rrc == 0)
+			rrc = owner->bind_thread();
 		if (rrc == 0) {
 			rrc = owner->restore_state_snapshot_slot(
-				free_sid, pre.primary_snap, pre.pos,
+				free_sid, pri_snap, pre.pos,
 				pri_has_kv ? (pinned_pri >> kKvBlockShift) : 0u);
 		}
 		if (rrc == 0 && sec_is_ls) {
 			rrc = eng_.secondary_->bind_thread();
 			if (rrc == 0) {
 				rrc = eng_.secondary_->restore_state_snapshot_slot(
-					free_sid, pre.secondary_snap, pre.pos,
+					free_sid, sec_snap, pre.pos,
 					sec_has_kv ? (pinned_sec >> kKvBlockShift) : 0u);
 			}
 		}
@@ -3584,8 +3708,14 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 				owner->reset_slot(free_sid);
 			if (sec_is_ls && eng_.secondary_->bind_thread() == 0)
 				eng_.secondary_->reset_slot(free_sid);
-			if (rrc == -ENOSPC && active_now > 0u)
+			if (rrc == -ENOSPC && active_now > 0u) {
+				if (!pri_snap.empty() && eng_.kv_swap_store_) {
+					pre.swap_handle = eng_.kv_swap_store_->put(
+						std::move(pri_snap), std::move(sec_snap),
+						pre.swap_priority);
+				}
 				return false; /* wait for active slots to finish */
+			}
 			auto failed = std::move(preempted_.front());
 			preempted_.pop_front();
 			if (failed->decode_timing) {
@@ -6441,6 +6571,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 
 	/* 2. Admit queued requests into free slots (triggers Option 2 switch if slot 0 was solo spec) */
 	admit_pending(has_external_waiters);
+	maybe_prefetch_preempted();
 
 	if (count_active_slots() == 0u) {
 		eng_.sweep_draining_loras();

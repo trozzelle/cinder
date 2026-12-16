@@ -11,6 +11,7 @@
 
 #include "backend.h"
 #include "calibration.h"
+#include "kv_swap_store.h"
 #include "lora.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_ring.h>
@@ -229,9 +230,17 @@ struct EngineOptions {
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
 
 	/* Stage 2b.4 Paged & quantized KV cache options */
-	KvCacheType kv_type_k          = KvCacheType::F16;
-	KvCacheType kv_type_v          = KvCacheType::F16;
-	uint32_t    kv_pool_tokens     = 0u;    /* 0 = auto */
+	KvCacheType kv_type_k = KvCacheType::F16;
+	KvCacheType kv_type_v = KvCacheType::F16;
+	uint32_t kv_pool_tokens = 0u; /* 0 = auto */
+	bool kv_pool_grow =
+		true; /* dynamic layer-by-layer KV pool growth when kv_pool_tokens == 0 */
+	size_t kv_swap_ram_mb =
+		2048u; /* bounded host-RAM swap cap in MiB when NVMe swap is enabled */
+	size_t kv_swap_disk_mb = 0u; /* ephemeral NVMe swap cap in MiB (0 = disabled / RAM-only) */
+	std::string kv_swap_dir;     /* empty = $CINDER_KV_SWAP_DIR or ~/.cache/cinder/kv-swap */
+	uint32_t kv_swap_disk_writes_gb =
+		40u; /* rolling 24h SSD write-wear cap in GiB (0 = unlimited) */
 	/* Tier 1D Part 2 Recurrent state compression options (GDN / KDA delta_s) */
 	RecurrentStateFormat state_format             = RecurrentStateFormat::Fp32;
 	RecurrentStateFormat cached_state_format      = RecurrentStateFormat::Fp32;
@@ -821,6 +830,7 @@ public:
 	                          uint32_t &out_tokens);
 	int erase_slot_snapshot(uint32_t slot_id, uint32_t &out_erased_tokens);
 	KvPoolRuntimeStats kv_pool_stats() const;
+	KvSwapStats kv_swap_stats() const;
 	/* Unit-testing hooks for multi-slot speculative verification & hold-cost curves. */
 	void debug_set_force_verify_batched_enotsup(bool enable);
 	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
@@ -839,6 +849,7 @@ private:
 	std::unique_ptr<PrefixCache> prefix_cache_;
 	std::array<uint8_t, 16>      prefix_ns_hash_{};
 	bool                         prefix_portable_pure_kv_ = false;
+	std::unique_ptr<KvSwapStore> kv_swap_store_;
 	std::unique_ptr<ExecState>   exec_;
 
 	VisionConfig                      vision_cfg_;

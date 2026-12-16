@@ -104,7 +104,7 @@ Supported checkpoint formats across model families: single/multi-shard GGUF (26 
   - **Safetensors → Safetensors directory:** `mlx2`, `mlx3`, `mlx4`, `mlx5`, `mlx6`, `mlx8` (`--group-size 32|64|128`, default `64`, optional `--embed-bits` / `--output-bits` mixed-precision overrides), `mxfp4` (MLX block-32 E8M0), and `fp8` (`--fp8-mode block|row`, `--block-size 128`, default `[128, 128]`), streaming sharded safetensors (`--max-shard-gb 4.5`) with companion planes kept in the same shard, updated `config.json`, and copied tokenizer/chat/preprocessor assets.
   - **GGUF → GGUF v3 file:** `q8_0`, `q4_0`, `mxfp4`, `q4_k`, `q6_k`, and mixed `q4_k_m` (`Q6_K` on `attn_v`, `ffn_down*`, and `output.weight`; `Q4_K` on remaining projections with automatic `Q8_0` fallback when `K % 256 != 0 && K % 32 == 0`), optional `--embed-type` / `--output-type` overrides, multi-shard GGUF consolidation (stripping `split.*`), and atomic temp-file rename.
   - Sensitive norms, biases, routers, SSM/conv kernels, and vision/audio towers stay unquantized; pass `--quantize-embed` / `--quantize-output`, `--threads <N>`, `--overwrite`, or `--json` (`cinder.quantize/v1`).
-- **Paged KV cache & recurrent state compression:** `--kv-type <f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3>`, `--kv-type-k <type>`, `--kv-type-v <type>`, `--state-format <fp32|bf16>` (live GDN/KDA recurrent state), `--cached-state-format <auto|fp32|bf16|q8_0>` (host-RAM and `.cpx` SSD snapshot state), and `--kv-pool-tokens <N>` (`0` = automatic sizing).
+- **Paged KV cache, dynamic growth & tiered NVMe swap:** `--kv-type <f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3>`, `--kv-type-k <type>`, `--kv-type-v <type>`, `--state-format <fp32|bf16>` (live GDN/KDA recurrent state), `--cached-state-format <auto|fp32|bf16|q8_0>` (host-RAM and `.cpx` SSD snapshot state), `--kv-pool-tokens <N>` (`0` = automatic sizing), `--kv-pool-grow` / `--no-kv-pool-grow` (default on when `--kv-pool-tokens 0`, starting with a modest initial KV allocation and expanding layer-by-layer on demand up to the budgeted ceiling before preempting), and opt-in mid-generation NVMe swap for preempted slots (`--kv-swap-disk-mb <M>`, `--kv-swap-ram-mb <M>`, `--kv-swap-dir <path>`, `--kv-swap-disk-writes-gb <GB>`).
 - **HIP Graph decode capture:** Enabled by default on `single-hip` for low-overhead R9700 decode; disable with `--no-hip-graph` or `CINDER_NO_HIP_GRAPH=1`.
 - **Matrix-core & prefill kernel paths (`--matmul-path <auto|scalar|wmma|mpp>`):** `auto` routes by shape across Scalar, Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d`, and R9700 `gfx1201` Wave32 WMMA, with tiled paged FlashAttention (single-sequence prefill `>= 16` tokens) and 2-stage Chunked WY Gated DeltaNet prefill (`>= 32` tokens). `--matmul-path scalar` forces scalar attention and step-by-step DeltaNet recurrence without allocating Chunked DeltaNet scratch.
 - **Fast prefill (R9700 HIP, lossy, opt-in, experimental):** `--fast-prefill` stages activations as 8-bit integers in the EXL3 and FITQ matrix-core kernels for prompt-sized batches (64 tokens or more). Speculative verify passes, batched decode and decode stay on the FP16 path. Replies can differ slightly from the default. On the models measured so far it is slower than the default (Qwen4-35B-A3B FITQ: 810 vs 1,001 prompt tok/s), so leave it off unless you are benchmarking it.
@@ -127,6 +127,10 @@ Supported checkpoint formats across model families: single/multi-shard GGUF (26 
 prefix_cache_disk_mb = 8192        # global SSD prefix cache cap in MiB across all models (0 = off, default)
 prefix_cache_dir = "~/.cache/cinder/prefix-cache"
 prefix_cache_disk_writes_gb = 20   # rolling 24h write cap in GiB (0 = unlimited)
+kv_swap_ram_mb = 2048              # bounded host-RAM swap cap in MiB when kv_swap_disk_mb > 0
+kv_swap_disk_mb = 0                # opt-in ephemeral NVMe swap cap in MiB for preempted slots (0 = off)
+kv_swap_dir = "~/.cache/cinder/kv-swap"
+kv_swap_disk_writes_gb = 40        # rolling 24h SSD write cap in GiB (0 = unlimited)
 cache_history_spacing = 512        # tokens between retained checkpoints for pure-attention models (0 = keep all)
 shutdown_timeout = "10s"           # allow GPU teardown plus SSD flush (no new writes start after 5s; an in-flight write finishes)
 
@@ -139,6 +143,8 @@ cache_history_spacing = 1024       # per-model spacing override
 id = "scratch"
 model = "mlx-community/Qwen3-8B-4bit"
 prefix_cache_disk = false          # opt this model out of the persistent cache
+kv_pool_grow = true                # enable/disable dynamic layer-by-layer KV pool growth
+kv_swap_disk = false               # opt this model out of ephemeral NVMe KV swap
 ```
 
 `[router]` sets the shared directory, global size cap (`prefix_cache_disk_mb`), and daily write cap for all supervised models (relative `prefix_cache_dir` paths resolve against the config file directory); `[[models]]` entries may override `cache_history_spacing` or opt out with `prefix_cache_disk = false`.
