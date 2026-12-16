@@ -1053,10 +1053,11 @@ struct HipLayerState {
 	size_t kv_bytes = 0u;
 
 	/* Stage 2b.4 Head-major paged KV pools: [num_blocks, n_kv_heads, 16, row_bytes] */
-	void  *k_pool       = nullptr;
-	void  *v_pool       = nullptr;
+	void *k_pool = nullptr;
+	void *v_pool = nullptr;
 	size_t k_pool_bytes = 0u;
 	size_t v_pool_bytes = 0u;
+	uint32_t kv_cap_blocks = 0u;
 
 	/* Per-layer attention geometry: sliding_window > 0 attends only the last W keys; ring_blocks > 0 stores the
 	 * layer's K/V in a bounded per-slot ring (slot s owns blocks [s * ring_blocks, (s + 1) * ring_blocks)). */
@@ -1812,6 +1813,11 @@ public:
 		if (rc == 0)
 			slot_mrope_delta_.assign(max_slots(), 0);
 		return rc;
+	}
+
+	int grow_kv_pool(uint32_t new_num_blocks) override
+	{
+		return state_coord_.grow_kv_pool(new_num_blocks, *this);
 	}
 
 	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
@@ -13359,6 +13365,11 @@ private:
 			                       plan.live_state_format);
 			if (rc != 0)
 				goto fail;
+			states_[idx].kv_cap_blocks =
+				(owns_kv && ring_blks == 0u && plan.has_paged_kv &&
+			         states_[idx].k_pool != nullptr)
+					? plan.num_blocks
+					: 0u;
 			if (is_kv) {
 				const uint32_t global_rdim =
 					(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
@@ -13428,6 +13439,83 @@ private:
 		(void)sync();
 		clear_state();
 		return rc;
+	}
+
+	int grow_kv_pool(uint32_t new_num_blocks, size_t new_k_pool_bytes,
+	                 size_t new_v_pool_bytes) override
+	{
+		if (experts_only_)
+			return 0;
+		int rc = bind_thread();
+		if (rc != 0)
+			return rc;
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		bool swapped_any = false;
+		for (auto &st : states_) {
+			if (st.ring_blocks > 0u || st.k_pool == nullptr ||
+			    st.kv_cap_blocks >= new_num_blocks)
+				continue;
+			if (new_k_pool_bytes < st.k_pool_bytes ||
+			    (new_v_pool_bytes == 0u && st.v_pool != nullptr) ||
+			    (new_v_pool_bytes > 0u && new_v_pool_bytes < st.v_pool_bytes)) {
+				if (swapped_any)
+					invalidate_graphs();
+				return -EINVAL;
+			}
+
+			void *new_k = alloc_dev(new_k_pool_bytes);
+			void *new_v = (new_k && new_v_pool_bytes > 0u) ? alloc_dev(new_v_pool_bytes)
+			                                               : nullptr;
+			if (!new_k || (new_v_pool_bytes > 0u && !new_v)) {
+				free_dev(new_k);
+				free_dev(new_v);
+				if (swapped_any)
+					invalidate_graphs();
+				return -ENOMEM;
+			}
+
+			rc = memcpy_async(new_k, st.k_pool, st.k_pool_bytes,
+			                  kHipMemcpyDeviceToDevice);
+			if (rc == 0 && new_k_pool_bytes > st.k_pool_bytes) {
+				rc = memset_async(ptr_add_bytes(new_k, st.k_pool_bytes), 0,
+				                  new_k_pool_bytes - st.k_pool_bytes);
+			}
+			if (rc == 0 && new_v_pool_bytes > 0u) {
+				if (st.v_pool != nullptr && st.v_pool_bytes > 0u) {
+					rc = memcpy_async(new_v, st.v_pool, st.v_pool_bytes,
+					                  kHipMemcpyDeviceToDevice);
+				}
+				if (rc == 0 && new_v_pool_bytes > st.v_pool_bytes) {
+					rc = memset_async(ptr_add_bytes(new_v, st.v_pool_bytes), 0,
+					                  new_v_pool_bytes - st.v_pool_bytes);
+				}
+			}
+			if (rc == 0)
+				rc = sync();
+			if (rc != 0) {
+				(void)sync();
+				free_dev(new_k);
+				free_dev(new_v);
+				if (swapped_any)
+					invalidate_graphs();
+				return rc;
+			}
+
+			free_dev(st.k_pool);
+			free_dev(st.v_pool);
+			st.k_pool = new_k;
+			st.v_pool = new_v;
+			st.k_pool_bytes = new_k_pool_bytes;
+			st.v_pool_bytes = new_v_pool_bytes;
+			st.kv_cap_blocks = new_num_blocks;
+			swapped_any = true;
+		}
+		if (swapped_any)
+			invalidate_graphs();
+		return 0;
 	}
 
 	void reset_slot_non_kv(uint32_t slot_id, bool do_sync) override
