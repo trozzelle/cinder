@@ -627,7 +627,7 @@ void set_fit_err(std::string *err, std::string msg)
 /* Allocator slack plus activation scratch of one backend holding a model of `cfg`. */
 uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 {
-	if (cfg.is_tts()) {
+	if (cfg.arch == ArchKind::Qwen3Tts) {
 		const Qwen3TtsConfig &tc = cfg.tts;
 		const uint64_t talker_cap = std::min<uint64_t>(
 			std::max<uint32_t>(tc.max_position_embeddings, 1024u), 4096ull);
@@ -941,6 +941,10 @@ const char *fit_arch_name(ArchKind a)
 		return "minimax_m2";
 	case ArchKind::Cohere:
 		return "cohere";
+	case ArchKind::Kokoro:
+		return "kokoro";
+	case ArchKind::OrpheusTts:
+		return "orpheus_tts";
 	case ArchKind::Parakeet:
 		return "parakeet";
 	}
@@ -1057,9 +1061,10 @@ int inspect_model_footprint_store(const ModelStore &store,
 		/* Gemma 4 token PLE table stays host-mmap and is never uploaded to GPU VRAM. */
 		if (name == "per_layer_token_embd.weight")
 			return;
-		const uint64_t tb = (cfg.is_whisper() || cfg.is_parakeet() || cfg.is_tts())
-		                            ? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
-		                            : tv.total_nbytes();
+		const uint64_t tb =
+			(cfg.is_whisper() || cfg.is_parakeet() || cfg.arch == ArchKind::Qwen3Tts)
+				? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
+				: tv.total_nbytes();
 		total_bytes += tb;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
@@ -1086,7 +1091,7 @@ int inspect_model_footprint_store(const ModelStore &store,
 		out.weight_format_label +=
 			std::string(" (ISQ ") + isq_scheme_name(isq_store->scheme()) + ")";
 	}
-	if (cfg.is_tts() && !cfg.tts.speech_tokenizer_dir.empty()) {
+	if (cfg.arch == ArchKind::Qwen3Tts && !cfg.tts.speech_tokenizer_dir.empty()) {
 		SafetensorsHfArchive dec_arch;
 		if (dec_arch.open_weights_only(cfg.tts.speech_tokenizer_dir) == 0) {
 			for (const auto &kv : dec_arch.raw_tensors()) {
@@ -1150,14 +1155,18 @@ int inspect_model_footprint_store(const ModelStore &store,
 		const ParakeetConfig &pc = cfg.parakeet;
 		out.n_layers = pc.n_layers;
 		out.max_model_context = pc.pos_emb_max_len > 0u ? pc.pos_emb_max_len : 5000u;
-	} else if (cfg.is_tts()) {
+	} else if (cfg.arch == ArchKind::Qwen3Tts) {
 		const Qwen3TtsConfig &tc = cfg.tts;
 		out.n_layers = tc.num_hidden_layers;
 		out.max_model_context =
 			tc.max_position_embeddings > 0u ? tc.max_position_embeddings : 32768u;
+	} else if (cfg.arch == ArchKind::Kokoro) {
+		out.n_layers = cfg.n_layers;
+		out.max_model_context = cfg.kokoro.plbert.max_position_embeddings;
 	}
-	for (uint32_t l = 0u; !cfg.is_bidirectional() && !cfg.is_whisper() && !cfg.is_parakeet() &&
-	                      !cfg.is_tts() && l < cfg.n_layers;
+	for (uint32_t l = 0u;
+	     !cfg.is_bidirectional() && !cfg.is_whisper() && !cfg.is_parakeet() &&
+	     cfg.arch != ArchKind::Qwen3Tts && cfg.arch != ArchKind::Kokoro && l < cfg.n_layers;
 	     ++l) {
 		const LayerKind kind = cfg.layer_kind(l);
 		if (cfg.is_inkling2()) {

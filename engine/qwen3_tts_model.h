@@ -12,58 +12,18 @@
 #include "tokenizer.h"
 #include "tts_backend.h"
 #include "tts_config.h"
-#include "tts_voice_cache.h"
+#include "tts_engine.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
 namespace cinder
 {
 
-struct TtsRequest {
-	std::string input;
-	std::string voice;
-	std::string instructions;
-	std::string language = "auto";
-	float speed = 1.0f;
-	float temperature = -1.0f;        /* <0 = use cfg default */
-	float top_p = -1.0f;              /* <0 = use cfg default */
-	int32_t top_k = -1;               /* <0 = use cfg default */
-	float repetition_penalty = -1.0f; /* <0 = use cfg default */
-	float subtalker_temperature = -1.0f;
-	float subtalker_top_p = -1.0f;
-	int32_t subtalker_top_k = -1;
-	uint32_t max_audio_seconds = kDefaultMaxTtsSec;
-	uint64_t seed = 0u;
-	bool has_seed = false;
-	std::optional<std::vector<float>>
-		speaker_embedding;            /* Precomputed Base speaker embedding */
-	std::optional<TtsIclRef> icl_ref;     /* Precomputed Base ICL ref */
-	std::vector<float> ref_audio_pcm_24k; /* Base reference PCM (24 kHz mono) */
-	std::string ref_text;                 /* Optional transcript for ICL mode */
-	bool x_vector_only = false;           /* Skip Mimi codec ICL when true */
-	std::function<bool(const float *pcm, size_t n_samples)>
-		on_pcm_chunk; /* return false to cancel */
-	std::function<bool()> should_cancel;
-};
-
-struct TtsResult {
-	std::vector<float>
-		pcm_24k; /* populated when !req.on_pcm_chunk, or always populated if <= max */
-	uint32_t sample_rate = 24000u;
-	double duration_sec = 0.0;
-	uint32_t n_codec_frames = 0u;
-	std::string resolved_voice;
-	std::string resolved_language;
-	bool cancelled = false;
-};
-
-class Qwen3TtsEngine
+class Qwen3TtsEngine final : public TtsEngine
 {
 public:
 	Qwen3TtsEngine() = default;
@@ -71,22 +31,42 @@ public:
 	int init(const ModelStore &store, const Qwen3TtsConfig &cfg, const Tokenizer &tok,
 	         std::unique_ptr<TtsBackend> backend, std::string *err = nullptr);
 
-	bool is_ready() const
+	const char *arch_name() const override
 	{
-		return ready_;
+		return "qwen3_tts";
 	}
-	const Qwen3TtsConfig &config() const
+	const char *mode_name() const override
 	{
-		return cfg_;
+		return qwen3_tts_mode_name(cfg_.mode);
 	}
-	const char *backend_name() const
+	const char *backend_name() const override
 	{
 		if (backend_)
 			return backend_->name();
 		return "none";
 	}
+	bool is_ready() const override
+	{
+		return ready_;
+	}
+	uint32_t output_sample_rate() const override
+	{
+		return cfg_.output_sample_rate;
+	}
+	bool requires_explicit_voice() const override
+	{
+		return cfg_.is_base();
+	}
+	std::vector<std::string> supported_voices() const override
+	{
+		return cfg_.supported_voices();
+	}
+	const Qwen3TtsConfig &config() const
+	{
+		return cfg_;
+	}
 
-	bool supports_voice_cloning() const
+	bool supports_voice_cloning() const override
 	{
 		return ready_ && cfg_.is_base() && backend_ && backend_->supports_voice_cloning();
 	}
@@ -98,12 +78,12 @@ public:
 	 */
 	int register_voice_profile(const std::string &name, const float *pcm_24k, size_t n_samples,
 	                           std::string_view ref_text, bool x_vector_only,
-	                           std::string *err = nullptr);
-	bool remove_voice_profile(std::string_view name);
-	std::vector<std::shared_ptr<const TtsVoiceProfile>> list_voice_profiles() const;
+	                           std::string *err = nullptr) override;
+	bool remove_voice_profile(std::string_view name) override;
+	std::vector<std::shared_ptr<const TtsVoiceProfile>> list_voice_profiles() const override;
 	TtsVoiceCacheStats voice_cache_stats() const;
 
-	int synthesize(const TtsRequest &req, TtsResult &out, std::string *err = nullptr);
+	int synthesize(const TtsRequest &req, TtsResult &out, std::string *err = nullptr) override;
 
 private:
 	int extract_voice_profile(const float *pcm_24k, size_t n_samples, std::string_view ref_text,
