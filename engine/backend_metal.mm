@@ -545,6 +545,20 @@ struct MetalLayerWeights {
 	id<MTLBuffer> gemma4_ple_post_norm_w = nil;
 	float layer_output_scale = 1.0f;
 
+	/* Gemma 3n AltUp / Laurel / Gaussian Top-K sparsity */
+	bool has_altup = false;
+	id<MTLBuffer> altup_correct_coef = nil; /* FP32 [p * p] */
+	id<MTLBuffer> altup_predict_coef = nil; /* FP32 [p * p * p] */
+	id<MTLBuffer> altup_correct_scale =
+		nil; /* FP32 [d_model] (nil when cfg.altup_correct_scale is false) */
+	id<MTLBuffer> altup_router_norm_w = nil; /* FP32 [d_model] */
+	MetalWeight altup_router;                /* [d_model, p] */
+	bool has_laurel = false;
+	MetalWeight laurel_l;                   /* [d_model, laurel_rank] */
+	MetalWeight laurel_r;                   /* [laurel_rank, d_model] */
+	id<MTLBuffer> laurel_post_norm_w = nil; /* FP32 [d_model] */
+	float ffn_sparsity_std_mul = -std::numeric_limits<float>::infinity();
+
 	bool          has_shared_expert  = false;
 	id<MTLBuffer> ffn_gate_inp_shexp = nil;
 	MetalWeight   ffn_gate_shexp;
@@ -997,11 +1011,6 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		if (cfg.is_gemma3n() || cfg.has_altup() || cfg.has_laurel()) {
-			std::fprintf(stderr, "MetalBackend: Gemma 3n AltUp/Laurel is not yet "
-			                     "supported on Metal\n");
-			return -ENOTSUP;
-		}
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
 				if (cfg.qsa_compress_ratio(l) > 0u &&
@@ -1233,6 +1242,17 @@ public:
 
 			if (manifest.gemma4_ple.present) {
 				rc = load_gemma4_ple_weights(gguf, manifest.gemma4_ple);
+				if (rc != 0)
+					goto fail;
+			}
+
+			if (manifest.altup.present) {
+				rc = upload_altup_stack(manifest.altup.proj_3d,
+				                        manifest.altup.proj_list, altup_proj_);
+				if (rc == 0)
+					rc = upload_altup_stack(manifest.altup.unembd_proj_3d,
+					                        manifest.altup.unembd_proj_list,
+					                        altup_unembd_proj_);
 				if (rc != 0)
 					goto fail;
 			}
@@ -2048,7 +2068,11 @@ public:
 				if (enc == nil) {
 					rc = -ENOMEM;
 				} else {
-					encode_rows_kernel(enc, pso_inject_rows_, n_tokens, rb, eb, n_rows);
+					if (cfg_.has_altup())
+						encode_altup_expand(enc, eb, n_rows, rb);
+					else
+						encode_rows_kernel(enc, pso_inject_rows_, n_tokens,
+						                   rb, eb, n_rows);
 					[enc endEncoding];
 					commit_cb(cb);
 				}
@@ -2261,7 +2285,8 @@ public:
 			if (enc == nil)
 				return -ENOMEM;
 
-			id<MTLBuffer> embed_dst = cfg_.has_mhc() ? x_norm_buf_ : hidden_buf_;
+			id<MTLBuffer> embed_dst =
+				(cfg_.has_mhc() || cfg_.has_altup()) ? x_norm_buf_ : hidden_buf_;
 
 			rc = quant_reg_.encode_embed(enc, token_embd_,
 						     use_inline_bytes ? token_ids : nullptr,
@@ -2314,6 +2339,9 @@ public:
 				encode_vec_scale(enc, embed_dst, n_tokens * cfg_.d_model,
 				                 cfg_.embed_scale);
 			}
+
+			if (cfg_.has_altup())
+				encode_altup_expand(enc, x_norm_buf_, n_tokens, nil);
 
 			if (cfg_.has_mhc()) {
 				MhcBroadcastParams bp{n_tokens, cfg_.hc_mult, cfg_.d_model};
@@ -2740,6 +2768,8 @@ public:
 						   hc_head_, out_tokens, x_norm_buf_, nil);
 			} else if (cfg_.is_glm5()) {
 				encode_glm5_head_norm(enc, first_t, out_tokens, x_norm_buf_);
+			} else if (cfg_.has_altup()) {
+				encode_altup_unembed_norm(enc, first_t, out_tokens);
 			} else if (cfg_.use_layer_norm || cfg_.encoder.use_layer_norm) {
 				encode_layernorm(enc, hidden_buf_, output_norm_w_, output_norm_b_,
 				                 x_norm_buf_, out_tokens, cfg_.d_model,
@@ -2855,6 +2885,8 @@ public:
 						   hc_head_, out_tokens, x_norm_buf_, nil);
 			} else if (cfg_.is_glm5()) {
 				encode_glm5_head_norm(enc, first_t, out_tokens, x_norm_buf_);
+			} else if (cfg_.has_altup()) {
+				encode_altup_unembed_norm(enc, first_t, out_tokens);
 			} else if (cfg_.use_layer_norm || cfg_.encoder.use_layer_norm) {
 				encode_layernorm(enc, hidden_buf_, output_norm_w_, output_norm_b_,
 						 x_norm_buf_, out_tokens, cfg_.d_model,
@@ -3013,6 +3045,8 @@ public:
 				encode_mhc_pre_mix(enc, hidden_buf_, 0u, hc_head_, n_tokens, x_norm_buf_, nil);
 			} else if (cfg_.is_glm5()) {
 				encode_glm5_head_norm(enc, 0u, n_tokens, x_norm_buf_);
+			} else if (cfg_.has_altup()) {
+				encode_altup_unembed_norm(enc, 0u, n_tokens);
 			} else if (cfg_.use_layer_norm || cfg_.encoder.use_layer_norm) {
 				encode_layernorm(enc, hidden_buf_, output_norm_w_, output_norm_b_,
 				                 x_norm_buf_, n_tokens, cfg_.d_model);
@@ -3837,6 +3871,59 @@ public:
 				}
 			}
 			return 0;
+		}
+		if (cfg_.has_altup()) {
+			if (altup_unembd_proj_.size() != cfg_.altup_num_inputs - 1u)
+				return -EINVAL;
+			if (scratch_tokens_ == 0u || altup_active_buf_ == nil) {
+				int rc = ensure_scratch(std::min<uint32_t>(n_rows, 128u));
+				if (rc != 0)
+					return rc;
+			}
+			int rc = sync();
+			if (rc != 0)
+				return rc;
+			const uint32_t chunk_cap = std::max<uint32_t>(1u, scratch_tokens_);
+			const uint32_t res_dim = cfg_.residual_dim();
+			const uint32_t first_m = std::min(n_rows, chunk_cap);
+			@autoreleasepool {
+				id<MTLBuffer> in_buf = alloc_shared_buf(
+					static_cast<size_t>(first_m) * res_dim * sizeof(float));
+				id<MTLBuffer> out_buf = alloc_shared_buf(
+					static_cast<size_t>(first_m) * d * sizeof(float));
+				if (in_buf == nil || out_buf == nil) {
+					release_buf(in_buf);
+					release_buf(out_buf);
+					return -ENOMEM;
+				}
+				for (uint32_t row0 = 0u; row0 < n_rows && rc == 0;
+				     row0 += chunk_cap) {
+					const uint32_t m = std::min(chunk_cap, n_rows - row0);
+					std::memcpy([in_buf contents],
+					            res_rows + static_cast<size_t>(row0) * res_dim,
+					            static_cast<size_t>(m) * res_dim *
+					                    sizeof(float));
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc =
+						(cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil) {
+						rc = -ENOMEM;
+						break;
+					}
+					encode_altup_collapse(enc, in_buf, 0u, m, out_buf);
+					[enc endEncoding];
+					rc = commit_and_wait(cb);
+					if (rc == 0) {
+						std::memcpy(
+							d_model_out + static_cast<size_t>(row0) * d,
+							[out_buf contents],
+							static_cast<size_t>(m) * d * sizeof(float));
+					}
+				}
+				release_buf(in_buf);
+				release_buf(out_buf);
+			}
+			return rc;
 		}
 		if (cfg_.has_mhc()) {
 			if (!hc_head_.valid)
@@ -5272,6 +5359,13 @@ private:
 			{"gqa_attention", &MetalBackend::pso_gqa_attn_},
 			{"swiglu_mul", &MetalBackend::pso_swiglu_},
 			{"geglu_mul", &MetalBackend::pso_geglu_mul_},
+			{"altup_extract_stream_f32", &MetalBackend::pso_altup_extract_},
+			{"altup_mag_norm_store_f32", &MetalBackend::pso_altup_mag_norm_},
+			{"altup_predict_mix_f32", &MetalBackend::pso_altup_predict_},
+			{"altup_correct_mix_f32", &MetalBackend::pso_altup_correct_},
+			{"altup_ple_add_inactive_f32", &MetalBackend::pso_altup_ple_add_},
+			{"laurel_combine_f32", &MetalBackend::pso_laurel_combine_},
+			{"gaussian_topk_geglu_tanh_f32", &MetalBackend::pso_gaussian_geglu_},
 			{"vec_scale", &MetalBackend::pso_vec_scale_},
 			{"logit_softcap", &MetalBackend::pso_logit_softcap_},
 			{"add_residual", &MetalBackend::pso_add_res_},
@@ -6234,6 +6328,17 @@ private:
 		release_buf(lw.gemma4_ple_post_norm_w);
 		lw.has_gemma4_ple = false;
 		lw.layer_output_scale = 1.0f;
+		release_buf(lw.altup_correct_coef);
+		release_buf(lw.altup_predict_coef);
+		release_buf(lw.altup_correct_scale);
+		release_buf(lw.altup_router_norm_w);
+		release_weight(lw.altup_router);
+		lw.has_altup = false;
+		release_weight(lw.laurel_l);
+		release_weight(lw.laurel_r);
+		release_buf(lw.laurel_post_norm_w);
+		lw.has_laurel = false;
+		lw.ffn_sparsity_std_mul = -std::numeric_limits<float>::infinity();
 
 		release_glm5_hc(lw.glm5_hc_attn);
 		release_glm5_hc(lw.glm5_hc_ffn);
@@ -6448,6 +6553,12 @@ private:
 		gemma4_ple_tok_ndims_ = 0u;
 		gemma4_ple_cur_tokens_ = 0u;
 		has_gemma4_ple_ = false;
+		for (auto &w : altup_proj_)
+			free_weight(w);
+		altup_proj_.clear();
+		for (auto &w : altup_unembd_proj_)
+			free_weight(w);
+		altup_unembd_proj_.clear();
 		state_coord_.reset_all_metadata();
 	}
 
@@ -6573,6 +6684,11 @@ private:
 		release_buf(gemma4_ple_inp_buf_);
 		release_buf(gemma4_ple_cur_buf_);
 		release_buf(gemma4_ple_gate_buf_);
+		release_buf(altup_pred_buf_);
+		release_buf(altup_active_buf_);
+		release_buf(altup_routed_buf_);
+		release_buf(laurel_mid_buf_);
+		release_buf(laurel_out_buf_);
 		release_buf(ffn_parallel_buf_);
 		release_buf(par_norm_buf_);
 		gemma4_ple_cur_tokens_ = 0u;
@@ -7193,6 +7309,7 @@ private:
 		    (!mamba_scratch_wanted() || mamba_proj_buf_ != nil) &&
 		    (!moe_latent_scratch_wanted() || moe_lat_in_buf_ != nil) &&
 		    (!has_gemma4_ple_ || experts_only_ || gemma4_ple_cur_buf_ != nil) &&
+		    (!cfg_.has_altup() || experts_only_ || altup_pred_buf_ != nil) &&
 		    (!cfg_.moe_parallel_dense || experts_only_ || ffn_parallel_buf_ != nil) &&
 		    (need_fsk == 0u || (flash_splitk_cap_item_splits_ >= need_fsk &&
 		                        flash_splitk_head_dim_ >= need_fsk_hd)) &&
@@ -7518,6 +7635,24 @@ private:
 				                         cfg_.gemma4_ple_dim * sizeof(float));
 				if (!gemma4_ple_inp_buf_ || !gemma4_ple_cur_buf_ ||
 				    !gemma4_ple_gate_buf_)
+					goto oom;
+			}
+
+			if (need_trunk && cfg_.has_altup()) {
+				const size_t np = cfg_.altup_num_inputs;
+				altup_pred_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
+				                                   res_d * sizeof(float));
+				altup_active_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * d *
+				                                     sizeof(float));
+				altup_routed_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * np *
+				                                     sizeof(float));
+				laurel_mid_buf_ = alloc_shared_buf(
+					static_cast<size_t>(cap) *
+					std::max<size_t>(1u, cfg_.laurel_rank) * sizeof(float));
+				laurel_out_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * d *
+				                                   sizeof(float));
+				if (!altup_pred_buf_ || !altup_active_buf_ || !altup_routed_buf_ ||
+				    !laurel_mid_buf_ || !laurel_out_buf_)
 					goto oom;
 			}
 
@@ -8020,6 +8155,91 @@ private:
 			if ((rc = load(m.gate_exps)) != 0 || (rc = to_half(0u, lw.moe_gate_f16)) != 0 ||
 			    (rc = load(m.up_exps)) != 0 || (rc = to_half(0u, lw.moe_up_f16)) != 0)
 				return rc;
+		}
+		return 0;
+	}
+
+	/*
+	 * Gemma 3n altup_proj / altup_unembd_proj: either one stacked 3D [d_model, d_model, p - 1] tensor
+	 * (GGUF) sliced per expert plane, or p - 1 separate 2D matrices (HF). Empty inputs leave `out` empty.
+	 */
+	int upload_altup_stack(const TensorView *t3d, const std::vector<const TensorView *> &list,
+	                       std::vector<MetalWeight> &out)
+	{
+		for (auto &w : out)
+			free_weight(w);
+		out.clear();
+		if (!t3d && list.empty())
+			return 0;
+		const uint32_t n_extra = cfg_.altup_num_inputs - 1u;
+		out.resize(n_extra);
+		if (!t3d) {
+			if (list.size() != n_extra)
+				return -EINVAL;
+			for (uint32_t k = 0u; k < n_extra; k++) {
+				if (!list[k])
+					return -EIO;
+				int rc = upload_matrix_weight(*list[k], out[k]);
+				if (rc != 0)
+					return rc;
+			}
+			return 0;
+		}
+		if (t3d->ndims != 3u || t3d->dims[2] != n_extra || t3d->dims[0] != cfg_.d_model ||
+		    t3d->dims[1] != cfg_.d_model)
+			return -EINVAL;
+		WeightBundle wb{};
+		int rc = active_store_->materialize_bundle(*t3d, plane_scratch_, wb, nullptr);
+		if (rc != 0)
+			return rc;
+		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
+			return -EINVAL;
+		rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(t3d->dims[0]),
+		                                static_cast<uint32_t>(t3d->dims[1]), true);
+		if (rc != 0)
+			return rc;
+		for (uint32_t k = 0u; k < n_extra; k++) {
+			MetalWeight &dst = out[k];
+			dst.format = wb.format;
+			dst.type = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : t3d->type;
+			dst.n_planes = wb.n_planes;
+			dst.bits = wb.bits;
+			dst.group_size = wb.group_size;
+			dst.format_flags = wb.format_flags;
+			dst.format_meta[0] = wb.format_meta[0];
+			dst.format_meta[1] = wb.format_meta[1];
+			dst.K = static_cast<uint32_t>(t3d->dims[0]);
+			dst.R = static_cast<uint32_t>(t3d->dims[1]);
+			for (uint32_t pl_i = 0u; pl_i < wb.n_planes; pl_i++) {
+				const WeightPlane &pl = wb.planes[pl_i];
+				uint64_t exp_stride = 0u;
+				size_t byte_off = 0u, slice_bytes = 0u;
+				if (!pl.data ||
+				    weight_plane_expert_slice_span(pl, t3d->dims[1], k, 1u,
+				                                   exp_stride, byte_off,
+				                                   slice_bytes) != 0 ||
+				    slice_bytes == 0u) {
+					free_weight(dst);
+					return -EINVAL;
+				}
+				id<MTLBuffer> buf = upload_raw_buf(pl.data + byte_off, slice_bytes);
+				if (buf == nil) {
+					free_weight(dst);
+					return -ENOMEM;
+				}
+				dst.bufs[pl_i] = buf;
+				dst.plane_dtypes[pl_i] = pl.dtype;
+				dst.plane_layouts[pl_i] = pl.layout;
+				dst.row_bytes[pl_i] = pl.row_bytes;
+				dst.plane_bytes[pl_i] = slice_bytes;
+				dst.tile_r[pl_i] = pl.tile_r;
+				dst.tile_k[pl_i] = pl.tile_k;
+				dst.tile_row_phase[pl_i] = pl.tile_row_phase;
+			}
+			if (!quant_reg_.supports_weight(dst)) {
+				free_weight(dst);
+				return -ENOTSUP;
+			}
 		}
 		return 0;
 	}
@@ -8964,6 +9184,34 @@ private:
 				return rc;
 			lw.has_gemma4_ple = true;
 		}
+
+		if (m.altup.present) {
+			const uint32_t np = cfg_.altup_num_inputs;
+			if ((rc = upload_f32_tensor(m.altup.correct_coef,
+			                            static_cast<size_t>(np) * np,
+			                            lw.altup_correct_coef)) != 0 ||
+			    (rc = upload_f32_tensor(m.altup.predict_coef,
+			                            static_cast<size_t>(np) * np * np,
+			                            lw.altup_predict_coef)) != 0 ||
+			    (rc = upload_f32_tensor(m.altup.router_norm, cfg_.d_model,
+			                            lw.altup_router_norm_w)) != 0 ||
+			    (rc = upload_matrix_weight(*m.altup.router, lw.altup_router)) != 0)
+				return rc;
+			if (m.altup.correct_scale &&
+			    (rc = upload_f32_tensor(m.altup.correct_scale, cfg_.d_model,
+			                            lw.altup_correct_scale)) != 0)
+				return rc;
+			lw.has_altup = true;
+		}
+		if (m.laurel.present) {
+			if ((rc = upload_matrix_weight(*m.laurel.linear_left, lw.laurel_l)) != 0 ||
+			    (rc = upload_matrix_weight(*m.laurel.linear_right, lw.laurel_r)) != 0 ||
+			    (rc = upload_f32_tensor(m.laurel.post_norm, cfg_.d_model,
+			                            lw.laurel_post_norm_w)) != 0)
+				return rc;
+			lw.has_laurel = true;
+		}
+		lw.ffn_sparsity_std_mul = cfg_.layer_activation_sparsity_mul(m.layer_index);
 
 		if (m.layer_output_scale) {
 			std::vector<float> ls;
@@ -11357,6 +11605,21 @@ private:
 			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
 			[enc setBytes:&sp length:sizeof(sp) atIndex:3];
 			dispatch_1d(enc, pso_swiglu_limit_, n_ff);
+		} else if (cfg_.ffn_act == FfnActivation::GeGluTanh &&
+		           std::isfinite(lw.ffn_sparsity_std_mul)) {
+			GaussianTopkGegluParams gp{n_tokens, d_ff, lw.ffn_sparsity_std_mul, 0u};
+			[enc setComputePipelineState:pso_gaussian_geglu_];
+			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:0];
+			[enc setBuffer:ffn_up_buf_ offset:0 atIndex:1];
+			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
+			[enc setBytes:&gp length:sizeof(gp) atIndex:3];
+			[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
+				threadsPerThreadgroup:
+					MTLSizeMake(std::min<NSUInteger>(
+							    (d_ff <= 128u) ? 128u : 256u,
+							    [pso_gaussian_geglu_
+								    maxTotalThreadsPerThreadgroup]),
+			                            1u, 1u)];
 		} else {
 			ElemParams ep{n_ff};
 			id<MTLComputePipelineState> act_pso =
@@ -12426,6 +12689,10 @@ private:
 	                            uint32_t global_layer = 0u, bool tap_capture = false,
 	                            MoeStage stage = MoeStage::Full) const
 	{
+		if (lw.has_altup) {
+			encode_gemma3n_layer(enc, lw, st, local_idx, spec, skip_gemma4_ple);
+			return;
+		}
 		if (stage != MoeStage::Post) {
 			if (lw.has_ple)
 				encode_ple_block_impl(enc, lw, st, spec);
@@ -12433,6 +12700,283 @@ private:
 			                               tap_capture);
 		}
 		encode_ffn_sublayer_impl(enc, lw, local_idx, spec, skip_gemma4_ple, stage);
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Gemma 3n: AltUp + Laurel + Gaussian Top-K MLP                      */
+	/* ------------------------------------------------------------------ */
+
+	/* dst[row(t) * dst_stride + dst_off + i] = src[t * src_stride + src_off + i] (row(t) = rows[t] when `rows` is set). */
+	void encode_altup_copy(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src,
+	                       NSUInteger src_byte_off, id<MTLBuffer> dst, NSUInteger dst_byte_off,
+	                       uint32_t n_tokens, uint32_t src_stride, uint32_t src_off,
+	                       uint32_t dst_stride, uint32_t dst_off,
+	                       id<MTLBuffer> rows = nil) const
+	{
+		if (n_tokens == 0u)
+			return;
+		AltUpCopyParams cp{n_tokens, cfg_.d_model,          src_stride, src_off, dst_stride,
+		                   dst_off,  rows != nil ? 1u : 0u, 0u};
+		[enc setComputePipelineState:pso_altup_extract_];
+		[enc setBuffer:src offset:src_byte_off atIndex:0];
+		[enc setBuffer:dst offset:dst_byte_off atIndex:1];
+		[enc setBuffer:(rows != nil ? rows : dummy_buf_) offset:0 atIndex:2];
+		[enc setBytes:&cp length:sizeof(cp) atIndex:3];
+		dispatch_1d(enc, pso_altup_extract_, n_tokens * cfg_.d_model);
+	}
+
+	/* dst (+)= proj * sqrt(mean(ref^2)) / sqrt(max(mean(proj^2), 1e-5)) per token. */
+	void encode_altup_mag_norm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> ref,
+	                           NSUInteger ref_byte_off, uint32_t ref_stride, id<MTLBuffer> proj,
+	                           id<MTLBuffer> dst, NSUInteger dst_byte_off, uint32_t dst_stride,
+	                           uint32_t dst_off, bool accumulate, uint32_t n_tokens,
+	                           id<MTLBuffer> rows = nil) const
+	{
+		if (n_tokens == 0u)
+			return;
+		AltUpMagNormParams mp{n_tokens,
+		                      cfg_.d_model,
+		                      ref_stride,
+		                      dst_stride,
+		                      dst_off,
+		                      accumulate ? 1u : 0u,
+		                      rows != nil ? 1u : 0u,
+		                      0u};
+		[enc setComputePipelineState:pso_altup_mag_norm_];
+		[enc setBuffer:ref offset:ref_byte_off atIndex:0];
+		[enc setBuffer:proj offset:0 atIndex:1];
+		[enc setBuffer:dst offset:dst_byte_off atIndex:2];
+		[enc setBuffer:(rows != nil ? rows : dummy_buf_) offset:0 atIndex:3];
+		[enc setBytes:&mp length:sizeof(mp) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
+			threadsPerThreadgroup:
+				MTLSizeMake(std::min<NSUInteger>(
+						    (cfg_.d_model <= 128u) ? 128u : 256u,
+						    [pso_altup_mag_norm_
+							    maxTotalThreadsPerThreadgroup]),
+		                            1u, 1u)];
+	}
+
+	/*
+	 * Input expansion: h0 [n, d] becomes stream 0 of hidden_buf_ rows (row(t) = rows[t] when `rows` is set) and
+	 * streams 1..p-1 are magnitude-matched altup_proj[s - 1] projections of h0.
+	 */
+	void encode_altup_expand(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> h0, uint32_t n,
+	                         id<MTLBuffer> rows) const
+	{
+		const uint32_t d = cfg_.d_model;
+		const uint32_t np = cfg_.altup_num_inputs;
+		const uint32_t res = np * d;
+		if (altup_proj_.size() != np - 1u || proj_buf_ == nil) {
+			pending_error_ = true;
+			return;
+		}
+		encode_altup_copy(enc, h0, 0u, hidden_buf_, 0u, n, d, 0u, res, 0u, rows);
+		for (uint32_t k = 1u; k < np; k++) {
+			encode_matmul(enc, h0, n, altup_proj_[k - 1u], nil, proj_buf_);
+			encode_altup_mag_norm(enc, h0, 0u, d, proj_buf_, hidden_buf_, 0u, res,
+			                      k * d, false, n, rows);
+		}
+	}
+
+	/*
+	 * Output unembed: out [n, d] = (src[0] + sum_s magnitude_matched(altup_unembd_proj[s - 1] @ src[s])) / p,
+	 * with `src` holding n contiguous [p * d] rows starting at `src_byte_off`.
+	 */
+	void encode_altup_collapse(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src,
+	                           NSUInteger src_byte_off, uint32_t n, id<MTLBuffer> out) const
+	{
+		const uint32_t d = cfg_.d_model;
+		const uint32_t np = cfg_.altup_num_inputs;
+		const uint32_t res = np * d;
+		if (altup_unembd_proj_.size() != np - 1u || laurel_out_buf_ == nil ||
+		    proj_buf_ == nil) {
+			pending_error_ = true;
+			return;
+		}
+		encode_altup_copy(enc, src, src_byte_off, out, 0u, n, res, 0u, d, 0u);
+		for (uint32_t k = 1u; k < np; k++) {
+			encode_altup_copy(enc, src, src_byte_off, laurel_out_buf_, 0u, n, res,
+			                  k * d, d, 0u);
+			encode_matmul(enc, laurel_out_buf_, n, altup_unembd_proj_[k - 1u], nil,
+			              proj_buf_);
+			encode_altup_mag_norm(enc, src, src_byte_off, res, proj_buf_, out, 0u, d,
+			                      0u, true, n);
+		}
+		encode_vec_scale(enc, out, n * d, 1.0f / static_cast<float>(np));
+	}
+
+	/* Final hidden -> x_norm_buf_ for AltUp trunks: unembed the p streams, then the output RMSNorm. */
+	void encode_altup_unembed_norm(id<MTLComputeCommandEncoder> enc, uint32_t first_t,
+	                               uint32_t out_tokens) const
+	{
+		const NSUInteger off =
+			static_cast<NSUInteger>(first_t) * cfg_.residual_dim() * sizeof(float);
+		encode_altup_collapse(enc, hidden_buf_, off, out_tokens, altup_active_buf_);
+		encode_rmsnorm(enc, altup_active_buf_, 0u, output_norm_w_, x_norm_buf_, out_tokens,
+		               cfg_.d_model, cfg_.rms_eps);
+	}
+
+	/* modalities pre-tanh: routed = router(rmsnorm(x, router_norm) * (1 / d)) -> altup_routed_buf_ */
+	void encode_altup_route(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
+	                        id<MTLBuffer> x, uint32_t n) const
+	{
+		const uint32_t d = cfg_.d_model;
+		encode_rmsnorm(enc, x, 0u, lw.altup_router_norm_w, x_norm_buf_, n, d, cfg_.rms_eps);
+		encode_vec_scale(enc, x_norm_buf_, n * d, 1.0f / static_cast<float>(d));
+		encode_matmul(enc, x_norm_buf_, n, lw.altup_router, nil, altup_routed_buf_);
+	}
+
+	void encode_gemma3n_layer(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
+	                          MetalLayerState &st, uint32_t local_idx,
+	                          const SlotBatchSpec &spec, bool skip_ple) const
+	{
+		if (altup_pred_buf_ == nil || altup_active_buf_ == nil ||
+		    altup_routed_buf_ == nil || laurel_out_buf_ == nil ||
+		    (lw.has_laurel && laurel_mid_buf_ == nil) || lw.altup_predict_coef == nil ||
+		    lw.altup_correct_coef == nil || lw.altup_router_norm_w == nil) {
+			pending_error_ = true;
+			return;
+		}
+		const uint32_t n = spec.n_tokens;
+		const uint32_t d = cfg_.d_model;
+		const uint32_t np = cfg_.altup_num_inputs;
+		const uint32_t act = cfg_.altup_active_idx;
+		const uint32_t res = np * d;
+		const NSUInteger tg_d = (d <= 128u) ? 128u : 256u;
+
+		/* 1. AltUp predict */
+		encode_altup_copy(enc, hidden_buf_, 0u, altup_active_buf_, 0u, n, res, act * d, d,
+		                  0u);
+		encode_altup_route(enc, lw, altup_active_buf_, n);
+		{
+			AltUpPredictParams pp{n, d, np, act};
+			[enc setComputePipelineState:pso_altup_predict_];
+			[enc setBuffer:hidden_buf_ offset:0 atIndex:0];
+			[enc setBuffer:altup_routed_buf_ offset:0 atIndex:1];
+			[enc setBuffer:lw.altup_predict_coef offset:0 atIndex:2];
+			[enc setBuffer:altup_pred_buf_ offset:0 atIndex:3];
+			[enc setBuffer:altup_active_buf_ offset:0 atIndex:4];
+			[enc setBytes:&pp length:sizeof(pp) atIndex:5];
+			[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u)
+				threadsPerThreadgroup:
+					MTLSizeMake(std::min<NSUInteger>(
+							    tg_d,
+							    [pso_altup_predict_
+								    maxTotalThreadsPerThreadgroup]),
+			                            1u, 1u)];
+		}
+
+		/* 2. Input RMSNorm of the active prediction + Laurel branch */
+		encode_rmsnorm(enc, altup_active_buf_, 0u, lw.attn_norm_w, x_norm_buf_, n, d,
+		               cfg_.rms_eps);
+		if (lw.has_laurel) {
+			encode_matmul(enc, x_norm_buf_, n, lw.laurel_l, nil, laurel_mid_buf_);
+			encode_matmul(enc, laurel_mid_buf_, n, lw.laurel_r, nil, laurel_out_buf_);
+			encode_rmsnorm(enc, laurel_out_buf_, 0u, lw.laurel_post_norm_w,
+			               laurel_out_buf_, n, d, cfg_.rms_eps);
+			encode_add_residual(enc, laurel_out_buf_, x_norm_buf_, n * d);
+		}
+
+		/* 3. Self-attention (own or shared KV) -> proj_buf_, post-norm, Laurel combine */
+		encode_full_attention_impl(enc, lw, st, spec, x_norm_buf_);
+		if (lw.attn_post_norm_w != nil)
+			encode_rmsnorm(enc, proj_buf_, 0u, lw.attn_post_norm_w, proj_buf_, n, d,
+			               cfg_.rms_eps);
+		if (lw.has_laurel) {
+			LaurelCombineParams lp{n * d, 1.0f / std::sqrt(2.0f), 0u, 0u};
+			[enc setComputePipelineState:pso_laurel_combine_];
+			[enc setBuffer:altup_active_buf_ offset:0 atIndex:0];
+			[enc setBuffer:proj_buf_ offset:0 atIndex:1];
+			[enc setBuffer:laurel_out_buf_ offset:0 atIndex:2];
+			[enc setBuffer:laurel_out_buf_ offset:0 atIndex:3];
+			[enc setBytes:&lp length:sizeof(lp) atIndex:4];
+			dispatch_1d(enc, pso_laurel_combine_, n * d);
+		} else {
+			encode_copy_f32(enc, altup_active_buf_, laurel_out_buf_, n * d);
+			encode_add_residual(enc, laurel_out_buf_, proj_buf_, n * d);
+		}
+
+		/* 4. MLP (Gaussian Top-K on sparse layers) on attn_laurel; activated = attn_laurel + ffn_out */
+		encode_rmsnorm(enc, laurel_out_buf_, 0u, lw.ffn_norm_w, x_norm_buf_, n, d,
+		               cfg_.rms_eps);
+		encode_dense_swiglu_body(enc, lw, n, proj_buf_);
+		if (lw.ffn_post_norm_w != nil)
+			encode_rmsnorm(enc, proj_buf_, 0u, lw.ffn_post_norm_w, proj_buf_, n, d,
+			               cfg_.rms_eps);
+		encode_add_residual(enc, laurel_out_buf_, proj_buf_, n * d);
+
+		/* 5. AltUp correct -> hidden_buf_, first_pred -> altup_active_buf_ */
+		encode_altup_route(enc, lw, laurel_out_buf_, n);
+		{
+			AltUpCorrectParams cp{
+				n, d, np, act, lw.altup_correct_scale != nil ? 1u : 0u, 0u, 0u, 0u};
+			[enc setComputePipelineState:pso_altup_correct_];
+			[enc setBuffer:altup_pred_buf_ offset:0 atIndex:0];
+			[enc setBuffer:laurel_out_buf_ offset:0 atIndex:1];
+			[enc setBuffer:altup_routed_buf_ offset:0 atIndex:2];
+			[enc setBuffer:lw.altup_correct_coef offset:0 atIndex:3];
+			[enc setBuffer:(lw.altup_correct_scale != nil ? lw.altup_correct_scale
+			                                              : dummy_buf_)
+				 offset:0
+				atIndex:4];
+			[enc setBuffer:hidden_buf_ offset:0 atIndex:5];
+			[enc setBuffer:altup_active_buf_ offset:0 atIndex:6];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:7];
+			[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u)
+				threadsPerThreadgroup:
+					MTLSizeMake(std::min<NSUInteger>(
+							    tg_d,
+							    [pso_altup_correct_
+								    maxTotalThreadsPerThreadgroup]),
+			                            1u, 1u)];
+		}
+
+		/* 6. Stateless token PLE injected into the inactive streams 1..p-1 */
+		if (!lw.has_gemma4_ple || skip_ple || scope_ple_all_disabled(spec))
+			return;
+		if (gemma4_ple_cur_buf_ == nil || gemma4_ple_gate_buf_ == nil) {
+			pending_error_ = true;
+			return;
+		}
+		const uint32_t ple_d = cfg_.gemma4_ple_dim;
+		const NSUInteger layer_byte_off = static_cast<NSUInteger>(local_idx) *
+		                                  scratch_tokens_ * ple_d * sizeof(float);
+		uint32_t mask[kMaxBatchSlots]{};
+		bool has_mask = false;
+		if (spec.is_batched()) {
+			if (n > kMaxBatchSlots) {
+				pending_error_ = true;
+				return;
+			}
+			for (uint32_t t = 0u; t < n; t++) {
+				mask[t] = scope_disable_lookup_item(t) ? 0u : 1u;
+				has_mask |= (mask[t] == 0u);
+			}
+		}
+		encode_matmul(enc, altup_active_buf_, n, lw.gemma4_ple_inp_gate, nil,
+		              gemma4_ple_gate_buf_);
+		{
+			ElemParams ep{n * ple_d};
+			[enc setComputePipelineState:pso_geglu_mul_];
+			[enc setBuffer:gemma4_ple_gate_buf_ offset:0 atIndex:0];
+			[enc setBuffer:gemma4_ple_cur_buf_ offset:layer_byte_off atIndex:1];
+			[enc setBuffer:gemma4_ple_gate_buf_ offset:0 atIndex:2];
+			[enc setBytes:&ep length:sizeof(ep) atIndex:3];
+			dispatch_1d(enc, pso_geglu_mul_, n * ple_d);
+		}
+		encode_matmul(enc, gemma4_ple_gate_buf_, n, lw.gemma4_ple_proj, nil, proj_buf_);
+		encode_rmsnorm(enc, proj_buf_, 0u, lw.gemma4_ple_post_norm_w, proj_buf_, n, d,
+		               cfg_.rms_eps);
+		{
+			AltUpPleAddParams ap{n, d, np, has_mask ? 1u : 0u};
+			[enc setComputePipelineState:pso_altup_ple_add_];
+			[enc setBuffer:hidden_buf_ offset:0 atIndex:0];
+			[enc setBuffer:proj_buf_ offset:0 atIndex:1];
+			[enc setBytes:mask length:sizeof(mask) atIndex:2];
+			[enc setBytes:&ap length:sizeof(ap) atIndex:3];
+			dispatch_1d(enc, pso_altup_ple_add_, n * (np - 1u) * d);
+		}
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -14236,6 +14780,13 @@ private:
 	id<MTLComputePipelineState> pso_gqa_attn_         = nil;
 	id<MTLComputePipelineState> pso_swiglu_           = nil;
 	id<MTLComputePipelineState> pso_geglu_mul_ = nil;
+	id<MTLComputePipelineState> pso_altup_extract_ = nil;
+	id<MTLComputePipelineState> pso_altup_mag_norm_ = nil;
+	id<MTLComputePipelineState> pso_altup_predict_ = nil;
+	id<MTLComputePipelineState> pso_altup_correct_ = nil;
+	id<MTLComputePipelineState> pso_altup_ple_add_ = nil;
+	id<MTLComputePipelineState> pso_laurel_combine_ = nil;
+	id<MTLComputePipelineState> pso_gaussian_geglu_ = nil;
 	id<MTLComputePipelineState> pso_vec_scale_ = nil;
 	id<MTLComputePipelineState> pso_logit_softcap_ = nil;
 	id<MTLComputePipelineState> pso_add_res_          = nil;
@@ -14486,6 +15037,10 @@ private:
 	uint32_t gemma4_ple_tok_ndims_ = 0u;
 	std::vector<MetalWeight> gemma4_ple_model_proj_layers_;
 	id<MTLBuffer> gemma4_ple_proj_norm_w_ = nil;
+
+	/* Gemma 3n AltUp global projections: [p - 1] matrices of [d_model, d_model] each */
+	std::vector<MetalWeight> altup_proj_;
+	std::vector<MetalWeight> altup_unembd_proj_;
 	uint32_t gemma4_ple_cur_tokens_ = 0u;
 
 	/* Weights & state */
@@ -14601,6 +15156,13 @@ private:
 	id<MTLBuffer> gemma4_ple_inp_buf_ = nil;
 	id<MTLBuffer> gemma4_ple_cur_buf_ = nil;
 	id<MTLBuffer> gemma4_ple_gate_buf_ = nil;
+	id<MTLBuffer> altup_pred_buf_ = nil; /* [T, p * d] AltUp predictions */
+	id<MTLBuffer> altup_active_buf_ =
+		nil; /* [T, d] active prediction / router input / first_pred / collapse accumulator */
+	id<MTLBuffer> altup_routed_buf_ = nil; /* [T, p] pre-tanh router logits */
+	id<MTLBuffer> laurel_mid_buf_ = nil;   /* [T, laurel_rank] */
+	id<MTLBuffer> laurel_out_buf_ =
+		nil; /* [T, d] Laurel branch, then attn_laurel, then activated */
 	id<MTLBuffer> ffn_parallel_buf_ = nil;
 	id<MTLBuffer> par_norm_buf_ = nil;
 	id<MTLBuffer> mtp_h_buf_           = nil;
@@ -14917,7 +15479,7 @@ private:
 	int e3_tap_layers_supported(const std::vector<uint32_t> &ids,
 	                            std::string *why = nullptr) const
 	{
-		if (cfg_.is_glm5() ||
+		if (cfg_.is_glm5() || cfg_.has_altup() ||
 		    (cfg_.has_mhc() && cfg_.mhc_variant != MhcVariant::Qwen4Exp)) {
 			if (why)
 				*why = "EAGLE-3 taps are only defined for plain trunks and the "
@@ -16141,7 +16703,7 @@ private:
 	int d2_tap_layers_supported(const std::vector<uint32_t> &ids,
 	                            std::string *why = nullptr) const
 	{
-		if (cfg_.is_glm5() ||
+		if (cfg_.is_glm5() || cfg_.has_altup() ||
 		    (cfg_.has_mhc() && cfg_.mhc_variant != MhcVariant::Qwen4Exp)) {
 			if (why)
 				*why = "DFlash2 taps are only defined for plain trunks and the "

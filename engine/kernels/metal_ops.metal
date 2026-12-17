@@ -1035,6 +1035,8 @@ kernel void geglu_mul(device const float *gate [[buffer(0)]],
 	out[gid] = gelu_tanh_f32(gate[gid]) * up[gid];
 }
 
+#include "gemma3n_ops.metal"
+
 kernel void logit_softcap(device float *x [[buffer(0)]],
 			  constant ScaleParams &p [[buffer(1)]],
 			  uint gid [[thread_position_in_grid]])
