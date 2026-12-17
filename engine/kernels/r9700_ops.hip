@@ -56,6 +56,7 @@
 #include "parakeet_ops.hip"
 #include "lora_ops.hip"
 #include "eagle3_ops.hip"
+#include "mamba2_ops.hip"
 
 
 /* Fifth DecodeStepArgs word (inkling2_ops.hip documents words 0..3): the RoPE position of the decoded token,
