@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
+#include <set>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
@@ -3393,6 +3395,765 @@ bool test_ollama_keep_alive_and_ps_expires_at()
 	return true;
 }
 
+/* One NDJSON line per element; an unparsable line becomes a null value. */
+std::vector<JsonValue> parse_ndjson_lines(const std::string &body)
+{
+	std::vector<JsonValue> out;
+	std::istringstream     iss(body);
+	std::string            line;
+	while (std::getline(iss, line)) {
+		if (line.empty())
+			continue;
+		JsonValue v;
+		if (json_parse(line, v) != 0)
+			v = JsonValue();
+		out.push_back(std::move(v));
+	}
+	return out;
+}
+
+std::string json_str_field(const JsonValue &obj, const char *key)
+{
+	const JsonValue *v = obj.is_object() ? obj.find(key) : nullptr;
+	return (v && v->is_string()) ? v->as_string() : std::string();
+}
+
+/* The message of an Ollama {"error": "..."} envelope ("" when the body is anything else). */
+std::string ollama_error_message(const std::string &body)
+{
+	JsonValue j;
+	if (json_parse(body, j) != 0 || !j.is_object() || j.as_object().size() != 1u)
+		return {};
+	return json_str_field(j, "error");
+}
+
+bool near(double a, double b)
+{
+	return std::fabs(a - b) < 1e-3;
+}
+
+struct FakePullState {
+	std::mutex            mu;
+	PullModelOptions      last;
+	int                   calls = 0;
+	std::atomic<bool>     block_next{false};
+	std::atomic<bool>     blocked{false};
+	std::atomic<bool>     release{false};
+};
+
+bool test_ollama_lifecycle_routes()
+{
+	const std::string root       = make_temp_dir("cinder-router-lifecycle");
+	CHECK(!root.empty(), "temp dir");
+	const std::string models_dir = root + "/models";
+	std::filesystem::create_directories(models_dir);
+	const std::string manifest = models_dir + "/.cinder-ollama-models.json";
+
+	FakePullState ps;
+	/* Stand-in for pull_hf_model(): reports progress and caches a tiny model under models_dir. */
+	PullModelFn fake_pull = [&ps](const PullModelOptions &po, const PullProgressCallback &cb,
+	                               CachedModel *out, std::vector<std::string> *,
+	                               std::string *perr) -> int {
+		{
+			std::lock_guard<std::mutex> lk(ps.mu);
+			ps.last = po;
+			++ps.calls;
+		}
+		auto emit = [&](const char *status, const char *digest, uint64_t total,
+		                uint64_t completed) -> bool {
+			if (!cb)
+				return true;
+			PullProgressEvent ev;
+			ev.status    = status;
+			ev.digest    = digest;
+			ev.total     = total;
+			ev.completed = completed;
+			return cb(ev);
+		};
+		if (!emit("pulling manifest", "", 0u, 0u))
+			return -ECANCELED;
+		if (po.repo_spec.rfind("owner/broken", 0u) == 0u) {
+			if (perr)
+				*perr = "boom: upstream refused";
+			return -EIO;
+		}
+		if (ps.block_next.exchange(false)) {
+			ps.blocked.store(true);
+			while (!ps.release.load())
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		std::string id = po.repo_spec;
+		if (const size_t at = id.find('@'); at != std::string::npos)
+			id.resize(at);
+		std::string dir_name = id;
+		for (size_t p = dir_name.find('/'); p != std::string::npos; p = dir_name.find('/', p))
+			dir_name.replace(p, 1u, "--");
+		const std::string dir = po.models_dir + "/" + dir_name;
+		std::filesystem::create_directories(dir);
+		write_file_str(dir + "/config.json", "{}");
+		write_file_str(dir + "/cinder-model.json",
+		               "{\"id\":\"" + id + "\",\"format\":\"mlx\",\"entry\":\".\","
+		               "\"revision\":\"main\",\"total_bytes\":2048,"
+		               "\"files\":[\"config.json\"]}\n");
+		if (!emit("downloading model.safetensors", "sha256:0123abcd", 2048u, 1024u) ||
+		    !emit("downloading model.safetensors", "sha256:0123abcd", 2048u, 2048u) ||
+		    !emit("verifying sha256 digest", "", 0u, 0u) || !emit("writing manifest", "", 0u, 0u) ||
+		    !emit("success", "", 0u, 0u))
+			return -ECANCELED;
+		if (out) {
+			out->id         = id;
+			out->dir_name   = dir_name;
+			out->format     = "mlx";
+			out->entry_path = dir;
+		}
+		return 0;
+	};
+
+	MockCluster cluster;
+	MockCluster cluster2; /* backs the restarted router; declared before it so it outlives it */
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.config.models_dir       = models_dir;
+	opts.config.discover_cache   = true;
+	opts.config.models[1].lora_names = {"peft"};
+	opts.api_key                 = "k123";
+	opts.enable_daemon_telemetry = false;
+	opts.pull_model_fn           = fake_pull;
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"]   = 14ull * kGiB;
+
+	auto srv = std::make_unique<CinderRouterServer>(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv->start(&err) == 0, ("start failed: " + err).c_str());
+	uint16_t port = srv->bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {{"Authorization", "Bearer k123"}};
+
+	auto call = [&](const std::string &method, const std::string &path,
+	                const std::string &body) {
+		return http_request(port, method, path, body, auth);
+	};
+	auto tag_names = [&]() {
+		std::set<std::string> names;
+		auto r = call("GET", "/api/tags", "");
+		JsonValue j;
+		if (json_parse(r.body, j) == 0 && j.find("models") && j.find("models")->is_array()) {
+			for (const JsonValue &m : j.find("models")->as_array())
+				names.insert(json_str_field(m, "name"));
+		}
+		return names;
+	};
+	auto tag_entry = [&](const std::string &name) -> JsonValue {
+		auto r = call("GET", "/api/tags", "");
+		JsonValue j;
+		if (json_parse(r.body, j) == 0 && j.find("models") && j.find("models")->is_array()) {
+			for (const JsonValue &m : j.find("models")->as_array())
+				if (json_str_field(m, "name") == name)
+					return m;
+		}
+		return JsonValue();
+	};
+	auto read_manifest = [&]() -> JsonValue {
+		std::ifstream ifs(manifest);
+		std::ostringstream oss;
+		oss << ifs.rdbuf();
+		JsonValue j;
+		if (json_parse(oss.str(), j) != 0)
+			return JsonValue();
+		return j;
+	};
+	auto manifest_entry = [&](const std::string &name) -> JsonValue {
+		const JsonValue m = read_manifest();
+		if (m.find("models") && m.find("models")->is_array()) {
+			for (const JsonValue &e : m.find("models")->as_array())
+				if (json_str_field(e, "name") == name)
+					return e;
+		}
+		return JsonValue();
+	};
+
+	/* ---- (a) structured /api/create: NDJSON stream, then stream:false ---- */
+	CHECK(!std::filesystem::exists(manifest), "no manifest before the first create");
+	auto cr_stream = call("POST", "/api/create",
+	                      R"({"model":"writer","from":"coder","system":"You are a poet.",)"
+	                      R"("parameters":{"temperature":0.7,"top_p":0.9,"num_predict":64,"stop":["END"]},)"
+	                      R"("adapters":["peft"]})");
+	CHECK(cr_stream.status == 200, "streaming create returns 200");
+	CHECK(lower_str(cr_stream.headers["content-type"]).find("application/x-ndjson") !=
+	              std::string::npos,
+	      "streaming create is NDJSON");
+	{
+		const auto lines = parse_ndjson_lines(cr_stream.body);
+		CHECK(lines.size() >= 2u, "streaming create emits progress lines");
+		for (const JsonValue &l : lines)
+			CHECK(l.is_object() && !json_str_field(l, "status").empty(),
+			      "every create line is a status object");
+		CHECK(json_str_field(lines.back(), "status") == "success",
+		      "streaming create ends with success");
+	}
+	auto cr_plain = call("POST", "/api/create",
+	                     R"({"model":"writer2","from":"coder","stream":false,)"
+	                     R"("system":"Be formal.","parameters":{"temperature":0.1}})");
+	CHECK(cr_plain.status == 200 && cr_plain.body == R"({"status":"success"})",
+	      ("stream:false create returns a single status JSON: " + cr_plain.body).c_str());
+	{
+		struct stat st{};
+		CHECK(::stat(manifest.c_str(), &st) == 0, "manifest written inside models_dir");
+		CHECK((st.st_mode & 0777) == 0600, "manifest permissions are 0600");
+		const JsonValue m = read_manifest();
+		CHECK(m.find("version") && m.find("version")->as_int() == 1, "manifest version 1");
+		const JsonValue w = manifest_entry("writer");
+		CHECK(json_str_field(w, "from") == "coder" &&
+		              json_str_field(w, "system_prompt") == "You are a poet.",
+		      "writer persisted with base and system prompt");
+		const JsonValue *wad = w.find("adapters");
+		CHECK(wad && wad->is_array() && wad->as_array().size() == 1u &&
+		              wad->as_array()[0].as_string() == "peft",
+		      "writer persisted its adapter");
+		const JsonValue *wp = w.find("profile");
+		CHECK(wp && wp->find("temperature") && near(wp->find("temperature")->as_double(), 0.7) &&
+		              wp->find("top_p") && near(wp->find("top_p")->as_double(), 0.9) &&
+		              wp->find("max_tokens") && wp->find("max_tokens")->as_int() == 64,
+		      "writer persisted sampling parameters");
+		CHECK(!manifest_entry("writer2").is_null(), "writer2 persisted");
+	}
+
+	/* ---- (b) legacy modelfile syntax ---- */
+	{
+		const std::string modelfile =
+			"# a comment\n"
+			"FROM coder\n"
+			"SYSTEM \"\"\"You are Bob.\nStay brief.\"\"\"\n"
+			"PARAMETER temperature 0.2\n"
+			"PARAMETER num_ctx 4096\n"
+			"ADAPTER peft\n"
+			"LICENSE \"\"\"MIT-ish license text\nsecond license line\"\"\"\n"
+			"MESSAGE user \"\"\"hello there\"\"\"\n";
+		JsonValue body = JsonValue::make_object();
+		body["model"]     = "bob";
+		body["modelfile"] = modelfile;
+		body["stream"]    = false;
+		auto r = call("POST", "/api/create", json_stringify(body));
+		CHECK(r.status == 200 && r.body == R"({"status":"success"})",
+		      ("modelfile create: " + r.body).c_str());
+		const JsonValue b = manifest_entry("bob");
+		CHECK(json_str_field(b, "from") == "coder" &&
+		              json_str_field(b, "system_prompt") == "You are Bob.\nStay brief.",
+		      "modelfile FROM and multi-line SYSTEM are stored");
+		const JsonValue *bp = b.find("profile");
+		CHECK(bp && bp->find("temperature") && near(bp->find("temperature")->as_double(), 0.2),
+		      "modelfile PARAMETER temperature is stored");
+		const JsonValue *bad = b.find("adapters");
+		CHECK(bad && bad->is_array() && bad->as_array().size() == 1u &&
+		              bad->as_array()[0].as_string() == "peft",
+		      "modelfile ADAPTER is stored");
+		std::ifstream ifs(manifest);
+		std::ostringstream oss;
+		oss << ifs.rdbuf();
+		CHECK(oss.str().find("MIT-ish") == std::string::npos &&
+		              oss.str().find("hello there") == std::string::npos,
+		      "LICENSE and MESSAGE directives are ignored");
+	}
+
+	auto is_err = [](const HttpResp &r, int status, const char *needle) {
+		const std::string msg = ollama_error_message(r.body);
+		return r.status == status && !msg.empty() && msg.find(needle) != std::string::npos;
+	};
+
+	/* ---- (c) chain flattening, profile bases and rejections ---- */
+	{
+		auto r = call("POST", "/api/create",
+		              R"({"model":"chain-c","from":"bob","stream":false,"parameters":{"top_k":40}})");
+		CHECK(r.status == 200, ("chain create: " + r.body).c_str());
+		const JsonValue c = manifest_entry("chain-c");
+		CHECK(json_str_field(c, "from") == "coder",
+		      "a model created from a custom model resolves to the underlying router model");
+		CHECK(json_str_field(c, "system_prompt") == "You are Bob.\nStay brief.",
+		      "chained model inherits the parent system prompt");
+		const JsonValue *cp = c.find("profile");
+		CHECK(cp && cp->find("temperature") && near(cp->find("temperature")->as_double(), 0.2) &&
+		              cp->find("top_k") && cp->find("top_k")->as_int() == 40,
+		      "chained model merges parent and own parameters");
+		const JsonValue *cad = c.find("adapters");
+		CHECK(cad && cad->is_array() && cad->as_array().size() == 1u &&
+		              cad->as_array()[0].as_string() == "peft",
+		      "chained model inherits the parent adapter");
+
+		auto t = call("POST", "/api/create", R"({"model":"tersely","from":"coder:fast","stream":false})");
+		CHECK(t.status == 200, ("profile-based create: " + t.body).c_str());
+		const JsonValue te = manifest_entry("tersely");
+		CHECK(json_str_field(te, "from") == "coder" &&
+		              json_str_field(te, "system_prompt") == "Be terse.",
+		      "creating from <model>:<profile> keeps the profile system prompt");
+		const JsonValue *tp = te.find("profile");
+		CHECK(tp && tp->find("temperature") && near(tp->find("temperature")->as_double(), 0.2) &&
+		              tp->find("enable_thinking") && tp->find("enable_thinking")->is_bool() &&
+		              !tp->find("enable_thinking")->as_bool(true),
+		      "creating from <model>:<profile> keeps the profile sampling defaults");
+
+		CHECK(is_err(call("POST", "/api/create", R"({"model":"ghost","from":"nope","stream":false})"),
+		             404, "nope"),
+		      "unknown from -> 404");
+		CHECK(is_err(call("POST", "/api/create",
+		                  R"({"model":"ghost","from":"coder","adapters":["missing"],"stream":false})"),
+		             400, "adapter"),
+		      "unknown adapter -> 400");
+		CHECK(is_err(call("POST", "/api/create",
+		                  R"({"model":"ghost","from":"coder","adapters":["../evil.gguf"],"stream":false})"),
+		             400, "adapter"),
+		      "path-like adapter -> 400");
+		for (const char *taken : {"coder", "helper", "small", "default", "coder:fast", "coder:peft"}) {
+			const std::string body = std::string(R"({"model":")") + taken +
+			                         R"(","from":"coder","stream":false})";
+			CHECK(is_err(call("POST", "/api/create", body), 409, "cannot overwrite"),
+			      ("create must not shadow base catalog name " + std::string(taken)).c_str());
+		}
+		for (const char *bad : {"../evil", "a/b", "bad name", "-lead", ".hidden", "a:b:c", "x\\y",
+		                        "trail:"}) {
+			JsonValue body = JsonValue::make_object();
+			body["model"]  = bad;
+			body["from"]   = "coder";
+			body["stream"] = false;
+			CHECK(is_err(call("POST", "/api/create", json_stringify(body)), 400,
+			             "invalid custom model name"),
+			      ("invalid custom model name must be rejected: " + std::string(bad)).c_str());
+		}
+		CHECK(call("POST", "/api/create", "{").status == 400, "malformed create body -> 400");
+		CHECK(call("POST", "/api/create", "{}").status == 400, "create without model -> 400");
+		CHECK(call("POST", "/api/create", R"({"model":"ghost","stream":false})").status == 400,
+		      "create without from -> 400");
+		CHECK(call("GET", "/api/create", "").status == 405, "GET /api/create -> 405");
+		const auto names = tag_names();
+		for (const char *absent : {"ghost", "../evil", "a/b", "bad name", "-lead", ".hidden"})
+			CHECK(names.count(absent) == 0u,
+			      ("rejected create must not register " + std::string(absent)).c_str());
+	}
+
+	/* ---- (d) listing and show for custom models never spawn a child ---- */
+	{
+		const int spawns_before = cluster.spawn_count.load();
+		const auto names        = tag_names();
+		for (const char *n : {"writer", "writer2", "bob", "chain-c", "tersely", "coder", "helper"})
+			CHECK(names.count(n) == 1u, ("/api/tags lists " + std::string(n)).c_str());
+		const JsonValue wt = tag_entry("writer");
+		const JsonValue *wd = wt.find("details");
+		CHECK(wd && json_str_field(*wd, "parent_model") == "coder" &&
+		              json_str_field(wt, "custom_from") == "coder",
+		      "/api/tags custom entry names its backing model");
+		const JsonValue *wl = wt.find("loaded");
+		CHECK(wl && wl->is_bool() && !wl->as_bool(true), "custom entry reports the unloaded base");
+
+		auto models = call("GET", "/v1/models", "");
+		CHECK(models.status == 200, "/v1/models 200");
+		JsonValue mj;
+		CHECK(json_parse(models.body, mj) == 0 && mj.find("data") && mj.find("data")->is_array(),
+		      "/v1/models JSON");
+		bool saw_writer = false;
+		for (const JsonValue &m : mj.find("data")->as_array()) {
+			if (json_str_field(m, "id") != "writer")
+				continue;
+			saw_writer = true;
+			CHECK(json_str_field(m, "custom_from") == "coder" &&
+			              json_str_field(m, "alias_of") == "coder",
+			      "/v1/models custom entry names its backing model");
+		}
+		CHECK(saw_writer, "/v1/models lists the custom model");
+
+		auto show = call("POST", "/api/show", R"({"model":"writer"})");
+		CHECK(show.status == 200, ("show custom: " + show.body).c_str());
+		JsonValue sj;
+		CHECK(json_parse(show.body, sj) == 0 && sj.is_object(), "show JSON");
+		const std::string mf = json_str_field(sj, "modelfile");
+		CHECK(mf.find("FROM coder") != std::string::npos &&
+		              mf.find("SYSTEM \"\"\"You are a poet.\"\"\"") != std::string::npos &&
+		              mf.find("PARAMETER temperature 0.7") != std::string::npos &&
+		              mf.find("ADAPTER peft") != std::string::npos,
+		      ("show modelfile: " + mf).c_str());
+		CHECK(json_str_field(sj, "parameters").find("top_p 0.9") != std::string::npos,
+		      "show parameters carry top_p");
+		const JsonValue *sd = sj.find("details");
+		CHECK(sd && json_str_field(*sd, "parent_model") == "coder", "show details name the parent");
+
+		auto show_bob = call("POST", "/api/show", R"({"name":"bob"})");
+		CHECK(show_bob.status == 200, "show accepts the legacy name field");
+		JsonValue bj;
+		CHECK(json_parse(show_bob.body, bj) == 0, "show bob JSON");
+		CHECK(json_str_field(bj, "modelfile").find("MIT-ish") == std::string::npos,
+		      "ignored LICENSE never surfaces in show");
+
+		CHECK(cluster.spawn_count.load() == spawns_before && cluster.child_for("coder") == nullptr,
+		      "tags, /v1/models and show for custom models must not spawn a child");
+	}
+
+	/* ---- (e) inference through custom models reuses the base child ---- */
+	{
+		auto warm = call("POST", "/api/chat",
+		                 R"({"model":"coder","stream":false,"messages":[{"role":"user","content":"warm"}]})");
+		CHECK(warm.status == 200 && cluster.child_for("coder") != nullptr, "base model loads");
+		const int spawns = cluster.spawn_count.load();
+
+		auto w = call("POST", "/api/chat",
+		              R"({"model":"writer","stream":false,"messages":[{"role":"user","content":"hi"}]})");
+		CHECK(w.status == 200, ("custom chat: " + w.body).c_str());
+		JsonValue wj;
+		CHECK(json_parse(w.body, wj) == 0 && json_str_field(wj, "model") == "writer",
+		      "response model is rewritten to the custom model name");
+		const JsonValue *echo = wj.find("echo_req");
+		CHECK(echo && json_str_field(*echo, "model") == "coder:peft",
+		      "request is forwarded to the base model with the custom adapter selected");
+		const JsonValue *msgs = echo ? echo->find("messages") : nullptr;
+		CHECK(msgs && msgs->is_array() && msgs->as_array().size() == 2u &&
+		              json_str_field(msgs->as_array()[0], "role") == "system" &&
+		              json_str_field(msgs->as_array()[0], "content") == "You are a poet." &&
+		              json_str_field(msgs->as_array()[1], "role") == "user",
+		      "custom system prompt is injected ahead of the user message");
+		const JsonValue *wo = echo ? echo->find("options") : nullptr;
+		CHECK(wo && wo->find("temperature") && near(wo->find("temperature")->as_double(), 0.7) &&
+		              wo->find("top_p") && near(wo->find("top_p")->as_double(), 0.9) &&
+		              wo->find("num_predict") && wo->find("num_predict")->as_int() == 64,
+		      "custom parameters are injected as request options");
+		CHECK(cluster.spawn_count.load() == spawns, "custom chat reuses the base child");
+
+		/* Client options still win over the custom defaults; no adapter => plain base id. */
+		auto w2 = call("POST", "/api/chat",
+		               R"({"model":"writer2","stream":false,"options":{"temperature":1.5},)"
+		               R"("messages":[{"role":"user","content":"hi"}]})");
+		JsonValue w2j;
+		CHECK(w2.status == 200 && json_parse(w2.body, w2j) == 0 &&
+		              json_str_field(w2j, "model") == "writer2",
+		      "writer2 chat");
+		const JsonValue *e2 = w2j.find("echo_req");
+		CHECK(e2 && json_str_field(*e2, "model") == "coder" && e2->find("options") &&
+		              near(e2->find("options")->find("temperature")->as_double(), 1.5),
+		      "explicit request options override custom defaults");
+		CHECK(e2->find("messages")->as_array()[0].find("content")->as_string() == "Be formal.",
+		      "writer2 system prompt injected");
+
+		/* Chain-merged and profile-derived models. */
+		auto cc = call("POST", "/api/chat",
+		               R"({"model":"chain-c","stream":false,"messages":[{"role":"user","content":"hi"}]})");
+		JsonValue ccj;
+		CHECK(cc.status == 200 && json_parse(cc.body, ccj) == 0, "chain-c chat");
+		const JsonValue *ce = ccj.find("echo_req");
+		CHECK(ce && json_str_field(*ce, "model") == "coder:peft" &&
+		              ce->find("messages")->as_array()[0].find("content")->as_string() ==
+		                      "You are Bob.\nStay brief." &&
+		              near(ce->find("options")->find("temperature")->as_double(), 0.2) &&
+		              ce->find("options")->find("top_k")->as_int() == 40,
+		      "chain-merged system prompt and parameters reach the child");
+		auto tc = call("POST", "/api/chat",
+		               R"({"model":"tersely","stream":false,"messages":[{"role":"user","content":"hi"}]})");
+		JsonValue tcj;
+		CHECK(tc.status == 200 && json_parse(tc.body, tcj) == 0, "tersely chat");
+		const JsonValue *te = tcj.find("echo_req");
+		CHECK(te && json_str_field(*te, "model") == "coder" &&
+		              te->find("messages")->as_array()[0].find("content")->as_string() == "Be terse." &&
+		              te->find("think") && te->find("think")->is_bool() &&
+		              !te->find("think")->as_bool(true),
+		      "profile-derived system prompt and thinking default reach the child");
+
+		/* OpenAI-compatible route sees the same overlay. */
+		auto oa = call("POST", "/v1/chat/completions",
+		               R"({"model":"writer","messages":[{"role":"user","content":"hi"}]})");
+		JsonValue oaj;
+		CHECK(oa.status == 200 && json_parse(oa.body, oaj) == 0 &&
+		              json_str_field(oaj, "model") == "writer",
+		      "/v1/chat/completions on a custom model");
+		const JsonValue *oe = oaj.find("echo_req");
+		CHECK(oe && json_str_field(*oe, "model") == "coder:peft" && oe->find("temperature") &&
+		              near(oe->find("temperature")->as_double(), 0.7) &&
+		              json_str_field(oe->find("messages")->as_array()[0], "role") == "system",
+		      "OpenAI route applies the custom overlay");
+
+		/* Streaming: every NDJSON line reports the custom name. */
+		auto ws = call("POST", "/api/chat",
+		               R"({"model":"writer","messages":[{"role":"user","content":"hi"}]})");
+		CHECK(ws.status == 200, "streaming custom chat");
+		const auto sl = parse_ndjson_lines(ws.body);
+		CHECK(sl.size() >= 2u, "streaming custom chat emits lines");
+		for (const JsonValue &l : sl)
+			CHECK(json_str_field(l, "model") == "writer", "streamed model name is restored");
+		CHECK(cluster.spawn_count.load() == spawns, "no child was spawned for any custom model");
+	}
+
+	/* ---- (f) /api/copy ---- */
+	{
+		auto c1 = call("POST", "/api/copy", R"({"source":"writer","destination":"writer-copy"})");
+		CHECK(c1.status == 200 && c1.body == "{}", ("copy custom: " + c1.body).c_str());
+		const JsonValue wc = manifest_entry("writer-copy");
+		CHECK(json_str_field(wc, "from") == "coder" &&
+		              json_str_field(wc, "system_prompt") == "You are a poet." &&
+		              wc.find("adapters") && wc.find("adapters")->as_array().size() == 1u &&
+		              wc.find("profile")->find("temperature") &&
+		              near(wc.find("profile")->find("temperature")->as_double(), 0.7),
+		      "copy of a custom model carries system, adapter and parameters");
+
+		CHECK(call("POST", "/api/copy", R"({"source":"coder","destination":"coder-clone"})").status == 200,
+		      "copy of a base model");
+		const JsonValue cl = manifest_entry("coder-clone");
+		CHECK(json_str_field(cl, "from") == "coder" && json_str_field(cl, "system_prompt").empty() &&
+		              cl.find("adapters")->as_array().empty(),
+		      "copy of a plain base model is a bare overlay");
+		CHECK(call("POST", "/api/copy", R"({"source":"default","destination":"alias-clone"})").status == 200 &&
+		              json_str_field(manifest_entry("alias-clone"), "from") == "coder",
+		      "copy from an alias resolves to the canonical id");
+		CHECK(call("POST", "/api/copy", R"({"source":"coder:fast","destination":"fast-clone"})").status == 200 &&
+		              json_str_field(manifest_entry("fast-clone"), "system_prompt") == "Be terse.",
+		      "copy from a profile keeps its system prompt");
+
+		for (const char *taken : {"coder", "helper", "small", "default"}) {
+			const std::string body = std::string(R"({"source":"writer","destination":")") + taken + R"("})";
+			CHECK(is_err(call("POST", "/api/copy", body), 409, "cannot overwrite"),
+			      ("copy must not overwrite " + std::string(taken)).c_str());
+		}
+		CHECK(is_err(call("POST", "/api/copy", R"({"source":"nope","destination":"x1"})"), 404, "nope"),
+		      "unknown copy source -> 404");
+		CHECK(is_err(call("POST", "/api/copy", R"({"source":"writer","destination":"bad/name"})"), 400,
+		             "invalid destination"),
+		      "invalid copy destination -> 400");
+		CHECK(call("POST", "/api/copy", R"({"source":"writer"})").status == 400,
+		      "copy without destination -> 400");
+		CHECK(call("GET", "/api/copy", "").status == 405, "GET /api/copy -> 405");
+		const auto names = tag_names();
+		CHECK(names.count("x1") == 0u && names.count("writer-copy") == 1u &&
+		              names.count("coder-clone") == 1u,
+		      "copy results show in /api/tags");
+
+		const int spawns = cluster.spawn_count.load();
+		auto cc = call("POST", "/api/chat",
+		               R"({"model":"writer-copy","stream":false,"messages":[{"role":"user","content":"hi"}]})");
+		JsonValue ccj;
+		CHECK(cc.status == 200 && json_parse(cc.body, ccj) == 0 &&
+		              json_str_field(ccj, "model") == "writer-copy" &&
+		              json_str_field(*ccj.find("echo_req"), "model") == "coder:peft",
+		      "a copied model serves requests through the same base child");
+		CHECK(cluster.spawn_count.load() == spawns, "copied model reuses the base child");
+	}
+
+	/* ---- (g) /api/pull ---- */
+	{
+		CHECK(tag_names().count("owner/tiny") == 0u, "model is not cached before the pull");
+		auto pull = call("POST", "/api/pull", R"({"model":"owner/tiny"})");
+		CHECK(pull.status == 200, ("streaming pull: " + pull.raw.substr(0u, 200u)).c_str());
+		CHECK(lower_str(pull.headers["content-type"]).find("application/x-ndjson") != std::string::npos,
+		      "streaming pull is NDJSON");
+		const auto lines = parse_ndjson_lines(pull.body);
+		CHECK(lines.size() >= 4u, "pull streams progress");
+		CHECK(json_str_field(lines.front(), "status") == "pulling manifest", "first pull status");
+		bool saw_half = false, saw_full = false;
+		size_t successes = 0u;
+		for (const JsonValue &l : lines) {
+			CHECK(l.is_object() && !l.find("error"), "no pull line is an error");
+			const std::string st = json_str_field(l, "status");
+			if (st == "success")
+				++successes;
+			if (st.rfind("downloading", 0u) == 0u && l.find("total") && l.find("completed")) {
+				CHECK(l.find("total")->as_int() == 2048, "download total");
+				saw_half = saw_half || l.find("completed")->as_int() == 1024;
+				saw_full = saw_full || l.find("completed")->as_int() == 2048;
+			}
+		}
+		CHECK(saw_half && saw_full, "download progress reports completed bytes");
+		CHECK(successes == 1u && json_str_field(lines.back(), "status") == "success",
+		      "pull ends with exactly one success line");
+		{
+			std::lock_guard<std::mutex> lk(ps.mu);
+			CHECK(ps.last.repo_spec == "owner/tiny" && ps.last.models_dir == models_dir &&
+			              ps.last.file_pattern.empty(),
+			      "pull options carry the repo and the router models_dir");
+		}
+		CHECK(std::filesystem::exists(models_dir + "/owner--tiny/cinder-model.json"),
+		      "pulled model is cached on disk");
+		CHECK(tag_names().count("owner/tiny") == 1u,
+		      "pulled model is visible in /api/tags immediately after success");
+		auto v1 = call("GET", "/v1/models", "");
+		CHECK(v1.body.find("\"owner/tiny\"") != std::string::npos,
+		      "pulled model is visible in /v1/models immediately after success");
+
+		/* Failures: option parsing, upstream errors, both transports. */
+		{
+			std::lock_guard<std::mutex> lk(ps.mu);
+			ps.calls = 0;
+		}
+		for (const char *bad : {"../etc/passwd", "/abs/path", "not a ref", "owner/repo.gguf"}) {
+			JsonValue body = JsonValue::make_object();
+			body["model"]  = bad;
+			body["stream"] = false;
+			CHECK(is_err(call("POST", "/api/pull", json_stringify(body)), 400,
+			             "invalid Hugging Face model reference"),
+			      ("invalid pull reference: " + std::string(bad)).c_str());
+		}
+		CHECK(call("POST", "/api/pull", "{}").status == 400, "pull without model -> 400");
+		CHECK(call("POST", "/api/pull", "[").status == 400, "malformed pull body -> 400");
+		CHECK(call("GET", "/api/pull", "").status == 405, "GET /api/pull -> 405");
+		{
+			std::lock_guard<std::mutex> lk(ps.mu);
+			CHECK(ps.calls == 0, "invalid pulls never reach the downloader");
+		}
+		auto bad_plain = call("POST", "/api/pull", R"({"model":"owner/broken@v2:Q4_K_M","stream":false})");
+		CHECK(is_err(bad_plain, 502, "boom"), "upstream failure maps to 502 with the reason");
+		{
+			std::lock_guard<std::mutex> lk(ps.mu);
+			CHECK(ps.last.repo_spec == "owner/broken@v2" && ps.last.file_pattern == "Q4_K_M",
+			      "revision and quant selector are split for the downloader");
+		}
+		auto bad_stream = call("POST", "/api/pull", R"({"model":"owner/broken"})");
+		const auto bl   = parse_ndjson_lines(bad_stream.body);
+		CHECK(bad_stream.status == 200 && !bl.empty() &&
+		              json_str_field(bl.back(), "error").find("boom") != std::string::npos,
+		      "streaming pull reports a failure as a trailing error line");
+		CHECK(tag_names().count("owner/broken") == 0u, "failed pull adds nothing to the catalog");
+
+		/* stream:false success, with a concurrent duplicate rejected while it runs. */
+		ps.release.store(false);
+		ps.blocked.store(false);
+		ps.block_next.store(true);
+		HttpResp first;
+		std::thread puller([&]() {
+			first = http_request(port, "POST", "/api/pull",
+			                     R"({"model":"owner/other","stream":false})", auth);
+		});
+		const int64_t deadline = steady_ms() + 5000;
+		while (!ps.blocked.load() && steady_ms() < deadline)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		const bool saw_block = ps.blocked.load();
+		auto dup_plain  = call("POST", "/api/pull", R"({"model":"owner/other","stream":false})");
+		auto dup_stream = call("POST", "/api/pull", R"({"model":"owner/other"})");
+		ps.release.store(true);
+		puller.join();
+		CHECK(saw_block, "first pull reached the downloader");
+		CHECK(is_err(dup_plain, 409, "in progress"), "concurrent duplicate pull -> 409");
+		CHECK(is_err(dup_stream, 409, "in progress"), "concurrent duplicate streaming pull -> 409");
+		CHECK(first.status == 200 && first.body == R"({"status":"success"})",
+		      ("stream:false pull returns a single status JSON: " + first.body).c_str());
+		CHECK(tag_names().count("owner/other") == 1u, "second pulled model is listed immediately");
+	}
+
+	/* ---- (h) /api/delete ---- */
+	{
+		CHECK(call("POST", "/api/create",
+		           R"({"model":"tinychat","from":"owner/tiny","stream":false,"system":"Hi."})")
+		              .status == 200,
+		      "custom model on a pulled base");
+		const std::string del_writer_copy = R"({"model":"writer-copy"})";
+
+		auto noauth = http_request(port, "DELETE", "/api/delete", del_writer_copy);
+		CHECK(noauth.status == 401 && !ollama_error_message(noauth.body).empty(),
+		      "DELETE without credentials -> 401 Ollama envelope");
+		auto xsite = http_request(port, "DELETE", "/api/delete", del_writer_copy,
+		                          {{"Authorization", "Bearer k123"}, {"Sec-Fetch-Site", "cross-site"}});
+		CHECK(xsite.status == 403, "cross-site DELETE without CORS opt-in -> 403");
+		auto xsite_pull = http_request(port, "POST", "/api/pull", R"({"model":"owner/never"})",
+		                               {{"Authorization", "Bearer k123"}, {"Sec-Fetch-Site", "cross-site"}});
+		CHECK(xsite_pull.status == 403, "cross-site pull -> 403");
+		CHECK(tag_names().count("writer-copy") == 1u && !manifest_entry("writer-copy").is_null(),
+		      "rejected deletes changed nothing");
+		CHECK(call("GET", "/api/delete", "").status == 405, "GET /api/delete -> 405");
+		CHECK(call("POST", "/api/delete", del_writer_copy).status == 405, "POST /api/delete -> 405");
+
+		/* Custom overlay: removed from the store, base untouched. */
+		const int reaps = cluster.reap_count.load();
+		auto d1 = call("DELETE", "/api/delete", del_writer_copy);
+		CHECK(d1.status == 200 && d1.body == "{}", ("delete custom: " + d1.body).c_str());
+		CHECK(tag_names().count("writer-copy") == 0u && manifest_entry("writer-copy").is_null(),
+		      "deleted overlay leaves /api/tags and the manifest");
+		CHECK(tag_names().count("coder") == 1u && cluster.child_for("coder") != nullptr &&
+		              cluster.reap_count.load() == reaps,
+		      "deleting an overlay leaves the base model and its child alone");
+		CHECK(is_err(call("DELETE", "/api/delete", del_writer_copy), 404, "not found"),
+		      "deleting twice -> 404");
+
+		/* Base with a dependent overlay. */
+		auto dep = call("DELETE", "/api/delete", R"({"model":"owner/tiny"})");
+		CHECK(is_err(dep, 409, "tinychat"), "base with a dependent overlay -> 409 naming it");
+		CHECK(std::filesystem::exists(models_dir + "/owner--tiny/cinder-model.json") &&
+		              tag_names().count("owner/tiny") == 1u,
+		      "blocked delete keeps the cached model");
+
+		/* Explicit router.toml entries (by id and alias). */
+		for (const char *cfgd : {"coder", "default", "helper"}) {
+			const std::string body = std::string(R"({"model":")") + cfgd + R"("})";
+			CHECK(is_err(call("DELETE", "/api/delete", body), 409, "router.toml"),
+			      ("configured model must be protected: " + std::string(cfgd)).c_str());
+		}
+		CHECK(tag_names().count("coder") == 1u && tag_names().count("helper") == 1u,
+		      "configured models stay listed");
+
+		CHECK(is_err(call("DELETE", "/api/delete", R"({"model":"nope"})"), 404, "nope"),
+		      "unknown model -> 404");
+		CHECK(call("DELETE", "/api/delete", "{}").status == 400, "delete without model -> 400");
+
+		/* Once the dependent is gone, the pulled model can be removed. */
+		CHECK(call("DELETE", "/api/delete", R"({"model":"tinychat"})").status == 200, "delete tinychat");
+		auto d2 = call("DELETE", "/api/delete", R"({"model":"owner/tiny"})");
+		CHECK(d2.status == 200 && d2.body == "{}", ("delete cached: " + d2.body).c_str());
+		CHECK(!std::filesystem::exists(models_dir + "/owner--tiny") &&
+		              tag_names().count("owner/tiny") == 0u &&
+		              call("GET", "/v1/models", "").body.find("\"owner/tiny\"") == std::string::npos,
+		      "deleted cached model leaves disk, /api/tags and /v1/models");
+
+		/* A loaded discovered model is unloaded before its directory is removed. */
+		auto chat = call("POST", "/api/chat",
+		                 R"({"model":"owner/other","stream":false,"messages":[{"role":"user","content":"hi"}]})");
+		CHECK(chat.status == 200 && cluster.child_for("owner/other") != nullptr,
+		      ("discovered model loads: " + chat.body).c_str());
+		const int reaps_before = cluster.reap_count.load();
+		auto d3 = call("DELETE", "/api/delete", R"({"model":"owner/other"})");
+		CHECK(d3.status == 200 && d3.body == "{}", ("delete loaded: " + d3.body).c_str());
+		CHECK(cluster.reap_count.load() > reaps_before && cluster.child_for("owner/other") == nullptr,
+		      "delete stops the loaded child");
+		CHECK(!std::filesystem::exists(models_dir + "/owner--other") &&
+		              tag_names().count("owner/other") == 0u,
+		      "loaded model removed from disk and /api/tags");
+		CHECK(call("POST", "/api/chat",
+		           R"({"model":"owner/other","stream":false,"messages":[{"role":"user","content":"hi"}]})")
+		                      .status == 404,
+		      "deleted model no longer routes");
+	}
+
+	/* ---- (i) custom models survive a restart ---- */
+	{
+		srv->stop();
+		srv.reset();
+		cluster2.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+		cluster2.weight_bytes_by_path["/mock/hip.gguf"]   = 14ull * kGiB;
+		srv = std::make_unique<CinderRouterServer>(InstallPaths{}, opts, cluster2.make_ops());
+		CHECK(srv->start(&err) == 0, ("restart failed: " + err).c_str());
+		port = srv->bound_port();
+		const int spawns = cluster2.spawn_count.load();
+
+		const auto names = tag_names();
+		for (const char *n : {"writer", "writer2", "bob", "chain-c", "tersely", "coder-clone",
+		                      "alias-clone", "fast-clone"})
+			CHECK(names.count(n) == 1u, ("custom model survives restart: " + std::string(n)).c_str());
+		for (const char *gone : {"writer-copy", "tinychat"})
+			CHECK(names.count(gone) == 0u, ("deleted model stays deleted: " + std::string(gone)).c_str());
+		auto show = call("POST", "/api/show", R"({"model":"chain-c"})");
+		JsonValue sj;
+		CHECK(show.status == 200 && json_parse(show.body, sj) == 0 &&
+		              json_str_field(sj, "modelfile").find("FROM coder") != std::string::npos &&
+		              json_str_field(sj, "modelfile").find("You are Bob.") != std::string::npos,
+		      "/api/show answers for a restored custom model");
+		CHECK(cluster2.spawn_count.load() == spawns, "restored listings spawn nothing");
+		struct stat st{};
+		CHECK(::stat(manifest.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
+		      "manifest keeps 0600 permissions");
+
+		auto chat = call("POST", "/api/chat",
+		                 R"({"model":"writer","stream":false,"messages":[{"role":"user","content":"hi"}]})");
+		JsonValue cj;
+		CHECK(chat.status == 200 && json_parse(chat.body, cj) == 0 &&
+		              json_str_field(cj, "model") == "writer" &&
+		              json_str_field(*cj.find("echo_req"), "model") == "coder:peft",
+		      "restored custom model serves requests");
+	}
+
+	srv->stop();
+	srv.reset();
+	std::filesystem::remove_all(root);
+	std::printf("[PASS] test_ollama_lifecycle_routes\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -3413,6 +4174,7 @@ int main()
 	(void)test_kv_grow_and_swap_router_config();
 	(void)test_tts_voices_router_forwarding();
 	(void)test_ollama_keep_alive_and_ps_expires_at();
+	(void)test_ollama_lifecycle_routes();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

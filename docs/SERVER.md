@@ -108,7 +108,8 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | `POST /detokenize` | Decode an array of `tokens` back into UTF-8 `content`. |
 | `POST /api/chat`, `/api/generate` | Native Ollama-compatible chat and completion endpoints with NDJSON streaming (`application/x-ndjson`, `stream: true` by default), `options` sampler mapping, `think` (`bool` or `low`/`medium`/`high`), `format` (`"json"` or JSON Schema), and chat `tools`. |
 | `POST /api/embed`, `/api/embeddings` | Native Ollama-compatible single/batch (`input`) and legacy single (`prompt`) embedding endpoints. |
-| `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show` | Native Ollama-compatible model catalog, resident VRAM/context status, server version, and model template/metadata inspection. |
+| `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show` | Native Ollama-compatible model catalog, resident VRAM/context status (with `expires_at`), server version, and model template/metadata inspection. |
+| `POST /api/pull`, `DELETE /api/delete`, `POST /api/copy`, `POST /api/create` | Ollama model lifecycle routes, available in router mode only (`cinder serve --router`); single-model `cinder-serve` answers them with HTTP `501`. See [Ollama Model Lifecycle](#ollama-model-lifecycle-router-mode). |
 | `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.chat_template_source`, and `cinder.tool_call_parser`, plus prefix cache hit/miss and SSD write counters. |
 | `GET /v1/loras` | List loaded runtime LoRA adapters (`id`, `name`, `path`, `format`, `default_scale`, `default_active`, `rank_max`, `target_count`, `memory_bytes`, `draining`). |
 | `POST /v1/loras` | Hot-load a named LoRA adapter (`{"name":"coder","path":"/path/to/adapter","scale":1.0,"default_active":false}`) without restarting (loopback or `--api-key`). |
@@ -267,6 +268,9 @@ curl -sN http://127.0.0.1:18080/v1/audio/speech \
 - **Thinking token budgets & `reasoning_effort`:** Enforce a hard token budget inside `<think>…</think>` via `thinking_token_budget` (OpenAI), `thinking.budget_tokens` (Anthropic), or symbolic `reasoning_effort` / `reasoning.effort` tiers (`none`: off + strict, `minimal`: `256`, `low`: `1024`, `medium`: `4096`, `high`: `16384`). Once the budget is exhausted, decoding forces the tokenizer's `</think>` closing sequence and composes cleanly with JSON Schema / tool-call grammars and speculative rollback.
 - **Prefill progress & SSE keep-alives:** Streaming requests emit periodic keep-alive frames every 5 seconds while queued or prefilling (`: keep-alive` comments on OpenAI / Responses; `event: ping` on Anthropic) so reverse proxies and SDKs do not time out on long prompts. Set `return_progress: true` on streamed `/v1/chat/completions` or `/v1/completions` requests to receive `prompt_progress` chunks (`total`, `cache`, `processed`, `time_ms`) as prefill chunks complete.
 - **Ollama API (`/api/*`):** Clients such as Open WebUI, Continue, and Ollama SDKs can point directly at `http://127.0.0.1:18080`. All `/api/*` routes enforce the same `--api-key` and CORS / DNS-rebinding policy as `/v1/*`, return `{"error": "..."}` error envelopes, and cancel queued/prefilling generations promptly when a streaming client disconnects.
+- **`keep_alive` residency control:** `/api/chat`, `/api/generate`, `/api/embed`, and `/api/embeddings` accept Ollama's `keep_alive` to set how long the model stays loaded after the request. Accepted values are duration strings (`"5m"`, `"1h30m"`, `"500ms"`, `"200us"` / `"200µs"`), numbers (seconds), and `null` (inherit the server default). `0` or `"0"` unloads the model as soon as it is idle, and any negative value (`-1`, `"-1m"`) keeps it loaded indefinitely. A malformed value returns HTTP `400`. The setting applies until the next request that carries a `keep_alive`, overriding `--idle-release`; in router mode it is applied per model slot, and pinned slots ignore unloads and TTL shortening.
+- **Empty-request load / unload:** Following Ollama's convention, a request with no work to do only manages residency. On `/api/chat` (empty or absent `messages`) and `/api/generate` (empty or absent `prompt` and no `images`), `keep_alive: 0` unloads the model without waking a dormant or unloaded instance and replies with `"done": true` and `"done_reason": "unload"`, while any other (or omitted) `keep_alive` loads the model, applies the TTL, and replies with `"done_reason": "load"`. On `/api/embed` and `/api/embeddings` with empty input, `keep_alive: 0` likewise unloads without waking and returns an empty embedding response (`"embeddings": []` / `"embedding": []`), while non-zero or omitted `keep_alive` loads the model and applies the TTL.
+- **`GET /api/ps` `expires_at`:** Each loaded model reports `expires_at` (an RFC 3339 UTC timestamp for when it will be unloaded if no further request arrives) whenever a finite idle expiration deadline is active. Pinned models, models loaded with an indefinite `keep_alive`, and models with no idle TTL omit `expires_at`.
 
 ## Chat Templates (Jinja2)
 
@@ -410,7 +414,8 @@ Router models accept `draft_mode = "external"`, `"mtp"`, `"dflash2"`, or `"eagle
 ### Router Endpoints & Lifecycle
 
 - **OpenAI / Anthropic / utility proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /rerank`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` (transparent `multipart/form-data` binary and SSE forwarding), `POST /v1/audio/speech` (routing by JSON `model` to a `role = "tts"` child with transparent fixed-`Content-Length` and chunked audio streaming), `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/responses`, `POST /tokenize`, and `POST /detokenize` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models). For `/tokenize` and `/detokenize`, `model` may be omitted when exactly one model is currently loaded or configured.
-- **Ollama proxy & aggregation:** `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`, and `POST /api/show` (accepting `model` or legacy `name`) forward to the target child with incremental NDJSON streaming and `<model>:<profile>` overlays. `GET /api/version`, `GET /api/tags` (all configured and cache-discovered models, profiles, and named `<id>:<adapter>` / `<alias>:<adapter>` LoRA tags without waking dormant children), and `GET /api/ps` (currently loaded children with VRAM usage, device mode, and context length) are served natively by the router.
+- **Ollama proxy & aggregation:** `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`, and `POST /api/show` (accepting `model` or legacy `name`) forward to the target child (including `keep_alive`, which sets the per-slot idle TTL) with incremental NDJSON streaming and `<model>:<profile>` overlays. `GET /api/version`, `GET /api/tags` (all configured and cache-discovered models, profiles, and named `<id>:<adapter>` / `<alias>:<adapter>` LoRA tags without waking dormant children), and `GET /api/ps` (currently loaded children with VRAM usage, device mode, context length, and `expires_at`) are served natively by the router.
+- **Ollama model lifecycle:** `POST /api/pull`, `DELETE /api/delete`, `POST /api/copy`, and `POST /api/create` are handled by the router itself; see [Ollama Model Lifecycle](#ollama-model-lifecycle-router-mode).
 - **Model catalog & LoRA adapters:** `GET /v1/models` lists configured models, aliases, `<id>:<profile>` / `<alias>:<profile>` virtual entries, and `<id>:<adapter>` / `<alias>:<adapter>` named LoRA entries (from `[[models]]` `loras = ["name=path[:scale]", ...]`, whose FP16 bytes are accounted for in per-device VRAM reservations and forwarded as `--lora` to spawned children). Standalone `cinder-serve` also supports per-request adapter selection on `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/api/chat`, and `/api/generate` via `model: "<alias>:<adapter>"`, `"lora": "<name>"` (`null` for base-only), or `"adapters": [{"name": "<name>", "scale": 0.8}]` with automatic continuous sub-batching and PrefixCache/CoW KV isolation (per-request LoRA selection is rejected with HTTP `400` on `/v1/embeddings`, `/v1/rerank`, `/api/embed`, and `/api/embeddings`).
 
 - **Lifecycle & observability (API-key gated):**
@@ -420,6 +425,35 @@ Router models accept `draft_mode = "external"`, `"mtp"`, `"dflash2"`, or `"eagle
   - `POST /v1/router/reload` (or `SIGHUP`) — atomically reload `router.toml` without dropping in-flight traffic.
   - `GET /v1/status` and `GET /metrics` — live per-device pool usage, loaded/pinned slots, active in-flight counts, and load/eviction counters.
 - **Background service:** Install as a persistent LaunchAgent via `cinder service install --router --router-config ~/.config/cinder/router.toml --port 18080`.
+
+### Ollama Model Lifecycle (Router Mode)
+
+Router mode implements Ollama's model management routes so Ollama clients can pull, copy, customize, and delete models. They require the same `--api-key` and CORS / DNS-rebinding policy as every other `/api/*` route, and failures return `{"error": "..."}` envelopes. Single-model `cinder-serve` has no model catalog to manage and answers these routes with HTTP `501` (`requires router mode (cinder serve --router)`).
+
+| Route | Body | Behavior |
+| --- | --- | --- |
+| `POST /api/pull` | `{"model": "owner/repo[@rev][:quant]", "stream": true}` | Downloads a Hugging Face model into `models_dir` through the same path as `cinder pull`, then adds it to the router's cache-discovered catalog without a restart. With `stream: true` (default) it emits NDJSON progress (`{"status", "digest", "total", "completed"}`) ending in `{"status": "success"}`; with `stream: false` it returns a single `{"status": "success"}`. An ambiguous GGUF repo returns an error naming a quant to choose. |
+| `DELETE /api/delete` | `{"model": "<name>"}` | Removes a custom model overlay (base weights untouched) or a cache-discovered model and its files; replies `{}`. |
+| `POST /api/copy` | `{"source": "<name>", "destination": "<name>"}` | Creates a custom model overlay named `destination` from a configured, cached, or custom model; replies `{}`. |
+| `POST /api/create` | `{"model": "<name>", "from": "<base>", ...}` or `{"model": "<name>", "modelfile": "..."}` | Creates or updates a custom model overlay; replies `{"status": "success"}`. |
+
+**Custom model overlays.** `/api/copy` and `/api/create` never duplicate weights. An overlay records a backing model, an optional system prompt, template, named LoRA adapters, and sampling / thinking defaults, and requests for it run on the backing model's loaded child. Overlays are listed by `GET /api/tags`, `GET /v1/models`, and `POST /api/show`, and persist across restarts in `<models_dir>/.cinder-ollama-models.json` (written atomically with mode `0600`; symlinked directories or manifests are refused). Names are 1-128 characters of `[A-Za-z0-9._:-]`, must not start with `-` or `.`, must not contain `..`, and contain at most one `:` with text on both sides.
+
+`/api/create` accepts either structured JSON or a legacy `modelfile` string:
+
+- **Structured JSON:** `from` (required: a configured model, cached model, or existing custom model), `system`, `template`, `parameters` (the sampler fields accepted in `/api/chat` `options`, plus `think`), and `adapters` (a string, array, or object naming LoRAs configured on the base model; paths are rejected). Fields you omit are inherited when `from` is itself a custom model.
+- **Legacy `modelfile`:** `FROM`, `SYSTEM`, `TEMPLATE`, `ADAPTER`, and `PARAMETER` directives (including triple-quoted values), parsed into the same fields (`LICENSE` and `MESSAGE` are accepted and ignored).
+
+**Status codes.**
+
+| Code | Cause |
+| --- | --- |
+| `400` | Malformed JSON or fields, invalid model or reference name, unknown adapter, or a pull that cannot proceed (for `stream: false`; streamed pulls report errors in the NDJSON stream) |
+| `404` | Source, base, or delete target not found |
+| `409` | `/api/create` or `/api/copy` would overwrite a model from `router.toml` `[[models]]` or the cache; `/api/delete` targets a `[[models]]` entry (by id or alias); a cached model that custom overlays still depend on; a pinned or busy slot; or a pull already running for the same model |
+| `502` | The download failed upstream (`stream: false`) |
+
+`DELETE /api/delete` for a cached model unloads an idle resident child before removing its files and refreshes the catalog.
 
 ## Example `llama-swap` Configuration
 

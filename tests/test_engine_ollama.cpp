@@ -1077,9 +1077,34 @@ void test_ollama_metadata_routes(const fs::path &tmp)
 	      "POST /api/version");
 	CHECK(is_ollama_error(get(port, "/api/chat"), "405", "method not allowed"),
 	      "GET /api/chat");
-	CHECK(is_ollama_error(get(port, "/api/pull"), "404", "/api/pull"), "unknown /api route");
-	CHECK(is_ollama_error(post(port, "/api/pull", "{}"), "404", "unknown endpoint"),
+	CHECK(is_ollama_error(get(port, "/api/unknown"), "404", "/api/unknown"), "unknown /api route");
+	CHECK(is_ollama_error(post(port, "/api/unknown", "{}"), "404", "unknown endpoint"),
 	      "unknown /api POST route");
+	/* Router-only lifecycle routes: wrong methods are 405, the right method is 501 outside router mode */
+	CHECK(is_ollama_error(get(port, "/api/pull"), "405", "method not allowed"),
+	      "GET /api/pull is a method error, not an unknown route");
+	CHECK(is_ollama_error(post(port, "/api/delete", "{}"), "405", "method not allowed"),
+	      "POST /api/delete is a method error");
+	CHECK(is_ollama_error(post(port, "/api/pull", R"({"model":"owner/repo"})"), "501",
+	                      "requires router mode"),
+	      "POST /api/pull on a single-model server");
+	CHECK(is_ollama_error(post(port, "/api/copy", R"({"source":"a","destination":"b"})"), "501",
+	                      "requires router mode"),
+	      "POST /api/copy on a single-model server");
+	CHECK(is_ollama_error(post(port, "/api/create", R"({"model":"x","from":"scripted-meta"})"),
+	                      "501", "requires router mode"),
+	      "POST /api/create on a single-model server");
+	{
+		const std::string del_body = R"({"model":"scripted-meta"})";
+		const std::string del = http_request(
+			port, "DELETE /api/delete HTTP/1.1\r\nHost: localhost\r\n"
+			      "Content-Type: application/json\r\nContent-Length: " +
+				      std::to_string(del_body.size()) + "\r\n\r\n" + del_body);
+		CHECK(is_ollama_error(del, "501", "requires router mode"),
+		      "DELETE /api/delete on a single-model server");
+		CHECK(!resp_json(get(port, "/api/tags")).find("models")->as_array().empty(),
+		      "501 lifecycle route left the served model untouched");
+	}
 	CHECK(is_ollama_error(post(port, "/api/chat", "{not json"), "400 Bad Request"),
 	      "invalid JSON");
 	CHECK(is_ollama_error(post(port, "/api/embed", "[]"), "400 Bad Request"),

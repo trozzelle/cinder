@@ -219,6 +219,9 @@ int load_router_config(const std::string &toml_path,
  * selects the model plus one of its profiles. On success out_model is never null and out_profile
  * is null unless a profile was named. On failure both are null.
  */
+/* Re-scan cfg.models_dir and refresh discovered (non-explicit) model entries in place. */
+void refresh_discovered_models_in_config(RouterConfig &cfg);
+
 bool resolve_router_model_name(const RouterConfig &cfg, std::string_view requested,
                                const RouterModelConfig *&out_model,
                                const RouterProfile *&out_profile,

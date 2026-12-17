@@ -1415,6 +1415,667 @@ RouterConfig CinderRouterServer::copy_config() const
 	return cfg_;
 }
 
+void CinderRouterServer::refresh_discovered_catalog()
+{
+	RouterConfig next = copy_config();
+	refresh_discovered_models_in_config(next);
+	std::string rerr;
+	(void)reload_config(next, &rerr);
+}
+
+bool CinderRouterServer::name_collides_with_base_catalog(const RouterConfig &cfg,
+                                                         std::string_view name) const
+{
+	const RouterModelConfig *m = nullptr;
+	const RouterProfile     *p = nullptr;
+	std::string              lora;
+	if (resolve_router_model_name(cfg, name, m, p, &lora))
+		return true;
+	if (!cfg.models_dir.empty()) {
+		for (const CachedModel &cm : list_cached_models(cfg.models_dir)) {
+			if (cm.id == name)
+				return true;
+		}
+	}
+	return false;
+}
+
+bool CinderRouterServer::resolve_custom_or_router_model(
+	const RouterConfig &cfg,
+	std::string_view requested,
+	const RouterModelConfig *&out_model,
+	std::optional<RouterProfile> &out_profile,
+	std::vector<std::string> &out_adapters,
+	std::optional<CustomOllamaModel> *out_custom) const
+{
+	out_model = nullptr;
+	out_profile.reset();
+	out_adapters.clear();
+	if (out_custom)
+		out_custom->reset();
+
+	if (ollama_store_) {
+		if (auto cm = ollama_store_->find(requested); cm.has_value()) {
+			const RouterModelConfig *base = nullptr;
+			for (const auto &m : cfg.models) {
+				if (m.id == cm->from) {
+					base = &m;
+					break;
+				}
+			}
+			if (!base) {
+				const RouterProfile *bp = nullptr;
+				std::string          bl;
+				if (resolve_router_model_name(cfg, cm->from, base, bp, &bl)) {
+					/* Resolved via alias */
+				}
+			}
+			if (base) {
+				out_model    = base;
+				out_profile  = cm->profile;
+				out_adapters = cm->adapters;
+				if (out_custom)
+					*out_custom = std::move(*cm);
+				return true;
+			}
+			return false;
+		}
+	}
+
+	const RouterProfile *prof_ptr = nullptr;
+	std::string          lora;
+	if (!resolve_router_model_name(cfg, requested, out_model, prof_ptr, &lora))
+		return false;
+	if (prof_ptr)
+		out_profile = *prof_ptr;
+	if (!lora.empty())
+		out_adapters.push_back(std::move(lora));
+	return true;
+}
+
+void CinderRouterServer::handle_ollama_custom_show(int client_fd,
+                                                   const CorsPolicy &cors,
+                                                   const CustomOllamaModel &cm,
+                                                   const RouterModelConfig &base)
+{
+	int64_t     disk_size = 0;
+	std::string modified_at;
+	std::string fmt;
+	inspect_model_disk_meta(base.model_path, disk_size, modified_at, fmt);
+
+	std::ostringstream mf;
+	mf << "FROM " << cm.from << "\n";
+	if (!cm.system_prompt.empty())
+		mf << "SYSTEM \"\"\"" << cm.system_prompt << "\"\"\"\n";
+	if (!cm.template_text.empty())
+		mf << "TEMPLATE \"\"\"" << cm.template_text << "\"\"\"\n";
+
+	std::ostringstream params;
+	auto add_param = [&](const char *k, const std::string &v) {
+		mf << "PARAMETER " << k << " " << v << "\n";
+		params << k << " " << v << "\n";
+	};
+	if (cm.profile.temperature.has_value())
+		add_param("temperature", std::to_string(*cm.profile.temperature));
+	if (cm.profile.top_p.has_value())
+		add_param("top_p", std::to_string(*cm.profile.top_p));
+	if (cm.profile.top_k.has_value())
+		add_param("top_k", std::to_string(*cm.profile.top_k));
+	if (cm.profile.min_p.has_value())
+		add_param("min_p", std::to_string(*cm.profile.min_p));
+	if (cm.profile.typical_p.has_value())
+		add_param("typical_p", std::to_string(*cm.profile.typical_p));
+	if (cm.profile.repeat_penalty.has_value())
+		add_param("repeat_penalty", std::to_string(*cm.profile.repeat_penalty));
+	if (cm.profile.repeat_last_n.has_value())
+		add_param("repeat_last_n", std::to_string(*cm.profile.repeat_last_n));
+	if (cm.profile.max_tokens.has_value())
+		add_param("num_predict", std::to_string(*cm.profile.max_tokens));
+	if (cm.profile.presence_penalty.has_value())
+		add_param("presence_penalty", std::to_string(*cm.profile.presence_penalty));
+	if (cm.profile.frequency_penalty.has_value())
+		add_param("frequency_penalty", std::to_string(*cm.profile.frequency_penalty));
+	if (cm.profile.enable_thinking.has_value())
+		add_param("think", *cm.profile.enable_thinking
+		                           ? (cm.profile.reasoning_effort.empty()
+		                                      ? std::string("true")
+		                                      : cm.profile.reasoning_effort)
+		                           : std::string("false"));
+	for (const std::string &ad : cm.adapters)
+		mf << "ADAPTER " << ad << "\n";
+
+	JsonValue out = JsonValue::make_object();
+	out["modelfile"]   = mf.str();
+	out["parameters"]  = params.str();
+	out["template"]    = cm.template_text;
+	out["details"]     = make_ollama_details(fmt);
+	out["details"]["parent_model"] = cm.from;
+	out["model_info"]  = JsonValue::make_object();
+	out["modified_at"] = cm.modified_at.empty() ? modified_at : cm.modified_at;
+	send_http_response(client_fd, 200, "application/json", json_stringify(out),
+	                   cors.allow_origin, cors.vary);
+}
+
+void CinderRouterServer::handle_ollama_pull(int client_fd,
+                                            const CorsPolicy &cors,
+                                            const std::string &body)
+{
+	JsonValue j;
+	if (json_parse(body, j) != 0 || !j.is_object()) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_json", "invalid_request_error",
+		                    "request body must be a JSON object", cors.allow_origin, cors.vary);
+		return;
+	}
+	OllamaPullRequest pr;
+	std::string       perr;
+	if (parse_ollama_pull_request(j, pr, perr) != 0) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_request", "invalid_request_error", perr,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	std::string repo;
+	std::string rev;
+	std::string file_filter;
+	if (!parse_hf_model_ref(pr.model, repo, rev, file_filter)) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_model_ref", "invalid_request_error",
+		                    "invalid Hugging Face model reference: " + pr.model,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	const std::string pull_key =
+		repo + (rev.empty() ? "" : "@" + rev) + (file_filter.empty() ? "" : ":" + file_filter);
+	{
+		std::lock_guard<std::mutex> lk(api_pull_mu_);
+		if (!active_api_pulls_.insert(pull_key).second) {
+			send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+			                    "pull_in_progress", "conflict",
+			                    "pull already in progress for " + pr.model,
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+	}
+	struct PullKeyGuard {
+		std::mutex            &mu;
+		std::set<std::string> &active;
+		std::string            key;
+		~PullKeyGuard()
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			active.erase(key);
+		}
+	} pull_guard{api_pull_mu_, active_api_pulls_, pull_key};
+
+	const RouterConfig cfg = copy_config();
+	PullModelOptions   popts;
+	popts.repo_spec    = rev.empty() ? repo : (repo + "@" + rev);
+	popts.file_pattern = file_filter;
+	popts.models_dir   = cfg.models_dir.empty() ? default_models_dir() : cfg.models_dir;
+
+	auto send_chunk = [&](const std::string &line) -> bool {
+		std::ostringstream ch;
+		ch << std::hex << line.size() << "\r\n" << line << "\r\n";
+		const std::string wire = ch.str();
+		return send_all(client_fd, wire.data(), wire.size());
+	};
+
+	const PullModelFn &pull_fn = opts_.pull_model_fn ? opts_.pull_model_fn : PullModelFn(pull_hf_model);
+
+	if (pr.stream) {
+		std::ostringstream hdr;
+		hdr << "HTTP/1.1 200 OK\r\n"
+		    << "Content-Type: application/x-ndjson\r\n"
+		    << "Transfer-Encoding: chunked\r\n";
+		append_cors_headers(hdr, cors.allow_origin, cors.vary);
+		hdr << "Connection: close\r\n\r\n";
+		const std::string hdr_s = hdr.str();
+		if (!send_all(client_fd, hdr_s.data(), hdr_s.size()))
+			return;
+
+		bool        client_ok = true;
+		CachedModel pulled;
+		std::vector<std::string> choices;
+		std::string err;
+		const int rc = pull_fn(
+			popts,
+			[&](const PullProgressEvent &ev) -> bool {
+				if (ev.status == "success")
+					return true; /* emit after catalog refresh */
+				const std::string line =
+					format_ollama_pull_status(ev.status, ev.digest, ev.total, ev.completed) +
+					"\n";
+				if (!send_chunk(line)) {
+					client_ok = false;
+					return false;
+				}
+				return true;
+			},
+			&pulled, &choices, &err);
+		if (!client_ok)
+			return;
+		if (rc != 0) {
+			std::string msg = err.empty() ? "model pull failed" : err;
+			if (rc == -EAGAIN && !choices.empty()) {
+				msg += " (specify owner/repo:<quant>, e.g. " + choices.front() + ")";
+			}
+			(void)send_chunk(format_ollama_error(msg) + "\n");
+			(void)send_all(client_fd, "0\r\n\r\n", 5u);
+			return;
+		}
+		{
+			std::lock_guard<std::mutex> llk(lifecycle_mu_);
+			refresh_discovered_catalog();
+		}
+		(void)send_chunk(format_ollama_status("success") + "\n");
+		(void)send_all(client_fd, "0\r\n\r\n", 5u);
+		return;
+	}
+
+	/* stream: false */
+	CachedModel              pulled;
+	std::vector<std::string> choices;
+	std::string              err;
+	const int rc = pull_fn(popts, nullptr, &pulled, &choices, &err);
+	if (rc != 0) {
+		std::string msg = err.empty() ? "model pull failed" : err;
+		if (rc == -EAGAIN && !choices.empty())
+			msg += " (specify owner/repo:<quant>, e.g. " + choices.front() + ")";
+		const int status = (rc == -EINVAL || rc == -EAGAIN) ? 400 : 502;
+		send_error_envelope(client_fd, status, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "pull_failed", "api_error", msg, cors.allow_origin, cors.vary);
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> llk(lifecycle_mu_);
+		refresh_discovered_catalog();
+	}
+	send_http_response(client_fd, 200, "application/json", format_ollama_status("success"),
+	                   cors.allow_origin, cors.vary);
+}
+
+void CinderRouterServer::handle_ollama_delete(int client_fd,
+                                              const CorsPolicy &cors,
+                                              const std::string &body)
+{
+	JsonValue j;
+	if (json_parse(body, j) != 0 || !j.is_object()) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_json", "invalid_request_error",
+		                    "request body must be a JSON object", cors.allow_origin, cors.vary);
+		return;
+	}
+	OllamaDeleteRequest dr;
+	std::string         perr;
+	if (parse_ollama_delete_request(j, dr, perr) != 0) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_request", "invalid_request_error", perr,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	std::lock_guard<std::mutex> llk(lifecycle_mu_);
+
+	/* 1. Custom overlay in OllamaModelStore (base weights untouched). */
+	if (ollama_store_) {
+		bool        removed = false;
+		std::string serr;
+		const int   erc = ollama_store_->erase(dr.model, &removed, &serr);
+		if (erc != 0) {
+			send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
+			                    "store_error", "api_error",
+			                    serr.empty() ? "failed to update custom model store" : serr,
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+		if (removed) {
+			send_http_response(client_fd, 200, "application/json", "{}",
+			                   cors.allow_origin, cors.vary);
+			return;
+		}
+	}
+
+	const RouterConfig cfg = copy_config();
+
+	/* 2. Refuse explicit router.toml [[models]] entries (by id or alias). */
+	for (const auto &m : cfg.models) {
+		if (m.discovered)
+			continue;
+		bool matches = (m.id == dr.model);
+		for (const auto &a : m.aliases) {
+			if (a == dr.model)
+				matches = true;
+		}
+		if (matches) {
+			send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+			                    "configured_model_protected", "conflict",
+			                    "cannot delete model '" + dr.model + "' configured in router.toml",
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+	}
+
+	/* 3. Discovered cached model under models_dir. */
+	std::string target_id;
+	bool        in_pool = false;
+	for (const auto &m : cfg.models) {
+		if (m.discovered && m.id == dr.model) {
+			target_id = m.id;
+			in_pool   = true;
+			break;
+		}
+	}
+	if (target_id.empty() && !cfg.models_dir.empty()) {
+		for (const CachedModel &cm : list_cached_models(cfg.models_dir)) {
+			if (cm.id == dr.model) {
+				target_id = cm.id;
+				break;
+			}
+		}
+	}
+	if (target_id.empty()) {
+		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "model_not_found", "not_found_error",
+		                    "model '" + dr.model + "' not found",
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	/* Refuse if a pull is currently active for this model. */
+	{
+		std::lock_guard<std::mutex> plk(api_pull_mu_);
+		if (active_api_pulls_.count(target_id) != 0u) {
+			send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+			                    "pull_in_progress", "conflict",
+			                    "cannot delete model '" + target_id + "' while pull is in progress",
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+	}
+
+	/* Refuse if custom overlays still depend on this base model. */
+	if (ollama_store_) {
+		const auto deps = ollama_store_->dependents_of(target_id);
+		if (!deps.empty()) {
+			std::string list;
+			for (size_t i = 0u; i < deps.size(); ++i) {
+				if (i > 0u)
+					list += ", ";
+				list += deps[i];
+			}
+			send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+			                    "model_has_dependents", "conflict",
+			                    "cannot delete model '" + target_id +
+			                            "': referenced by custom model(s): " + list,
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+	}
+
+	/* Unload if resident; refuse if pinned or busy. */
+	if (in_pool) {
+		const PoolStatusSnapshot snap = pool_->snapshot();
+		for (const auto &sl : snap.slots) {
+			if (sl.id == target_id) {
+				if (sl.pinned) {
+					send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+					                    "model_pinned", "conflict",
+					                    "cannot delete pinned model '" + target_id + "'",
+					                    cors.allow_origin, cors.vary);
+					return;
+				}
+				break;
+			}
+		}
+		std::string uerr;
+		const int   urc = pool_->unload_model(target_id, /*force=*/false, &uerr);
+		if (urc == -EBUSY) {
+			send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+			                    "model_busy", "conflict",
+			                    uerr.empty() ? "model is currently busy" : uerr,
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+	}
+
+	std::string rerr;
+	const int   rrc = remove_cached_model(cfg.models_dir, target_id, &rerr);
+	if (rrc == -ENOENT) {
+		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "model_not_found", "not_found_error",
+		                    "model '" + target_id + "' not found in cache",
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	if (rrc != 0) {
+		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
+		                    "delete_failed", "api_error",
+		                    rerr.empty() ? "failed to delete cached model" : rerr,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	refresh_discovered_catalog();
+	send_http_response(client_fd, 200, "application/json", "{}", cors.allow_origin, cors.vary);
+}
+
+void CinderRouterServer::handle_ollama_copy(int client_fd,
+                                            const CorsPolicy &cors,
+                                            const std::string &body)
+{
+	JsonValue j;
+	if (json_parse(body, j) != 0 || !j.is_object()) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_json", "invalid_request_error",
+		                    "request body must be a JSON object", cors.allow_origin, cors.vary);
+		return;
+	}
+	OllamaCopyRequest cpr;
+	std::string       perr;
+	if (parse_ollama_copy_request(j, cpr, perr) != 0) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_request", "invalid_request_error", perr,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	if (!is_valid_custom_ollama_model_name(cpr.destination)) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_model_name", "invalid_request_error",
+		                    "invalid destination model name: " + cpr.destination,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	if (!ollama_store_) {
+		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
+		                    "store_unavailable", "api_error",
+		                    "custom model store is unavailable", cors.allow_origin, cors.vary);
+		return;
+	}
+
+	std::lock_guard<std::mutex> llk(lifecycle_mu_);
+	const RouterConfig          cfg = copy_config();
+	if (name_collides_with_base_catalog(cfg, cpr.destination)) {
+		send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+		                    "model_name_conflict", "conflict",
+		                    "cannot overwrite configured or cached model '" + cpr.destination + "'",
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	const RouterModelConfig        *base = nullptr;
+	std::optional<RouterProfile>    prof;
+	std::vector<std::string>        adapters;
+	std::optional<CustomOllamaModel> src_custom;
+	if (!resolve_custom_or_router_model(cfg, cpr.source, base, prof, adapters, &src_custom) || !base) {
+		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "model_not_found", "not_found_error",
+		                    "source model '" + cpr.source + "' not found",
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	const std::string ts = format_ollama_timestamp(now_ns);
+
+	CustomOllamaModel dst;
+	if (src_custom.has_value()) {
+		dst = *src_custom;
+	} else {
+		dst.from     = base->id;
+		dst.adapters = std::move(adapters);
+		if (prof.has_value()) {
+			dst.profile       = *prof;
+			dst.system_prompt = prof->system_prompt;
+		}
+	}
+	dst.name        = cpr.destination;
+	dst.created_at  = ts;
+	dst.modified_at = ts;
+
+	std::string serr;
+	if (ollama_store_->upsert(std::move(dst), &serr) != 0) {
+		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
+		                    "store_error", "api_error",
+		                    serr.empty() ? "failed to save copied model" : serr,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	send_http_response(client_fd, 200, "application/json", "{}", cors.allow_origin, cors.vary);
+}
+
+void CinderRouterServer::handle_ollama_create(int client_fd,
+                                              const CorsPolicy &cors,
+                                              const std::string &body)
+{
+	JsonValue j;
+	if (json_parse(body, j) != 0 || !j.is_object()) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_json", "invalid_request_error",
+		                    "request body must be a JSON object", cors.allow_origin, cors.vary);
+		return;
+	}
+	OllamaCreateRequest crt;
+	std::string         perr;
+	if (parse_ollama_create_request(j, crt, perr) != 0) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_request", "invalid_request_error", perr,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	if (!is_valid_custom_ollama_model_name(crt.model)) {
+		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "invalid_model_name", "invalid_request_error",
+		                    "invalid custom model name: " + crt.model,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	if (!ollama_store_) {
+		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
+		                    "store_unavailable", "api_error",
+		                    "custom model store is unavailable", cors.allow_origin, cors.vary);
+		return;
+	}
+
+	std::lock_guard<std::mutex> llk(lifecycle_mu_);
+	const RouterConfig          cfg = copy_config();
+	if (name_collides_with_base_catalog(cfg, crt.model)) {
+		send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+		                    "model_name_conflict", "conflict",
+		                    "cannot overwrite configured or cached model '" + crt.model + "'",
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	const RouterModelConfig         *base = nullptr;
+	std::optional<RouterProfile>     parent_prof;
+	std::vector<std::string>         parent_adapters;
+	std::optional<CustomOllamaModel> parent_custom;
+	if (!resolve_custom_or_router_model(cfg, crt.from, base, parent_prof, parent_adapters,
+	                                    &parent_custom) ||
+	    !base) {
+		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
+		                    "model_not_found", "not_found_error",
+		                    "base model '" + crt.from + "' not found",
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	/* Validate every requested adapter against the base model's configured lora_names. */
+	for (const std::string &ad : crt.adapters) {
+		if (ad.find('/') != std::string::npos || ad.find('\\') != std::string::npos ||
+		    ad.find("..") != std::string::npos) {
+			send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+			                    "invalid_adapter", "invalid_request_error",
+			                    "adapter must be a named LoRA on the base model, not a path: " + ad,
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+		if (std::find(base->lora_names.begin(), base->lora_names.end(), ad) ==
+		    base->lora_names.end()) {
+			send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+			                    "unknown_adapter", "invalid_request_error",
+			                    "unknown LoRA adapter '" + ad + "' for base model '" + base->id + "'",
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+	}
+
+	const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	const std::string ts = format_ollama_timestamp(now_ns);
+
+	CustomOllamaModel cm;
+	if (parent_custom.has_value()) {
+		cm = *parent_custom;
+	} else {
+		cm.from     = base->id;
+		cm.adapters = std::move(parent_adapters);
+		if (parent_prof.has_value()) {
+			cm.profile       = *parent_prof;
+			cm.system_prompt = parent_prof->system_prompt;
+		}
+	}
+	cm.name = crt.model;
+	if (auto existing = ollama_store_->find(crt.model); existing.has_value())
+		cm.created_at = existing->created_at;
+	else
+		cm.created_at = ts;
+	cm.modified_at = ts;
+	if (!crt.system.empty())
+		cm.system_prompt = crt.system;
+	if (!crt.template_text.empty())
+		cm.template_text = crt.template_text;
+	if (!crt.adapters.empty())
+		cm.adapters = crt.adapters;
+	apply_ollama_options_to_profile(crt.options, crt.enable_thinking, crt.reasoning_effort, cm.profile);
+	cm.profile.name          = cm.name;
+	cm.profile.system_prompt = cm.system_prompt;
+
+	std::string serr;
+	if (ollama_store_->upsert(std::move(cm), &serr) != 0) {
+		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
+		                    "store_error", "api_error",
+		                    serr.empty() ? "failed to persist custom model" : serr,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+
+	if (crt.stream) {
+		std::string ndjson;
+		ndjson += format_ollama_status("reading model metadata") + "\n";
+		ndjson += format_ollama_status("writing manifest") + "\n";
+		ndjson += format_ollama_status("success") + "\n";
+		send_http_response(client_fd, 200, "application/x-ndjson", ndjson,
+		                   cors.allow_origin, cors.vary);
+		return;
+	}
+	send_http_response(client_fd, 200, "application/json", format_ollama_status("success"),
+	                   cors.allow_origin, cors.vary);
+}
+
 uint16_t CinderRouterServer::bound_port() const
 {
 	return bound_port_.load(std::memory_order_acquire);
@@ -1476,6 +2137,22 @@ int CinderRouterServer::start(std::string *err)
 		ops = make_posix_child_ops(paths_, runtime_dir_, popts);
 	}
 	bound_loopback_ = is_loopback_bind_host(cfg_.host);
+	{
+		const std::string store_dir = !cfg_.models_dir.empty() ? cfg_.models_dir : runtime_dir_;
+		if (!store_dir.empty()) {
+			ollama_store_ = std::make_unique<OllamaModelStore>(store_dir);
+			std::string serr;
+			if (const int lrc = ollama_store_->load(&serr); lrc != 0) {
+				set_err(err, serr.empty() ? "failed to load custom Ollama model store" : serr);
+				ollama_store_.reset();
+				if (owns_runtime_dir_) {
+					remove_dir_files_and_rmdir(runtime_dir_);
+					owns_runtime_dir_ = false;
+				}
+				return lrc;
+			}
+		}
+	}
 	max_request_body_bytes_.store(compute_router_max_request_body_bytes(cfg_),
 	                              std::memory_order_release);
 	pool_ = std::make_unique<DevicePoolManager>(std::move(ops));
@@ -2118,6 +2795,22 @@ void CinderRouterServer::handle_connection(int client_fd)
 						make_entry(alias + ":" + ln, m, sl, "", "", ln));
 			}
 		}
+		if (ollama_store_) {
+			std::unordered_map<std::string, const RouterModelConfig *> cfg_by_id;
+			for (const auto &m : cfg.models)
+				cfg_by_id[m.id] = &m;
+			for (const CustomOllamaModel &cm : ollama_store_->list()) {
+				auto it = cfg_by_id.find(cm.from);
+				if (it == cfg_by_id.end())
+					continue;
+				const SlotStatus *sl = nullptr;
+				if (auto sit = slot_by_id.find(it->second->id); sit != slot_by_id.end())
+					sl = sit->second;
+				JsonValue item = make_entry(cm.name, *it->second, sl, "", cm.from);
+				item["custom_from"] = cm.from;
+				data.push_back(std::move(item));
+			}
+		}
 		JsonValue root = JsonValue::make_object();
 		root["object"] = "list";
 		root["data"]   = std::move(data);
@@ -2204,6 +2897,40 @@ void CinderRouterServer::handle_connection(int client_fd)
 					models.push_back(make_tag(alias + ":" + ln, "", ""));
 			}
 		}
+		if (ollama_store_) {
+			std::unordered_map<std::string, const RouterModelConfig *> cfg_by_id;
+			for (const auto &m : cfg.models)
+				cfg_by_id[m.id] = &m;
+			for (const CustomOllamaModel &cm : ollama_store_->list()) {
+				auto it = cfg_by_id.find(cm.from);
+				if (it == cfg_by_id.end())
+					continue;
+				const RouterModelConfig &base = *it->second;
+				const SlotStatus *sl = nullptr;
+				if (auto sit = slot_by_id.find(base.id); sit != slot_by_id.end())
+					sl = sit->second;
+				int64_t disk_size = 0;
+				std::string modified_at, fmt;
+				inspect_model_disk_meta(base.model_path, disk_size, modified_at, fmt);
+				int64_t ctx_len = static_cast<int64_t>(base.context_len);
+				if (sl && sl->plan_valid)
+					ctx_len = static_cast<int64_t>(sl->plan.resolved_context_len);
+				JsonValue item = JsonValue::make_object();
+				item["name"] = cm.name;
+				item["model"] = cm.name;
+				item["modified_at"] = cm.modified_at.empty() ? modified_at : cm.modified_at;
+				item["size"] = disk_size;
+				item["digest"] = "";
+				item["details"] = make_ollama_details(fmt);
+				item["details"]["parent_model"] = cm.from;
+				item["loaded"] = (sl && sl->state == SlotState::Ready);
+				if (ctx_len > 0)
+					item["context_length"] = ctx_len;
+				item["alias_of"] = cm.from;
+				item["custom_from"] = cm.from;
+				models.push_back(std::move(item));
+			}
+		}
 		JsonValue root = JsonValue::make_object();
 		root["models"] = std::move(models);
 		send_http_response(client_fd, 200, "application/json", json_stringify(root),
@@ -2273,6 +3000,29 @@ void CinderRouterServer::handle_connection(int client_fd)
 		root["models"] = std::move(models);
 		send_http_response(client_fd, 200, "application/json", json_stringify(root),
 		                   cors.allow_origin, cors.vary);
+		return;
+	}
+
+	/* POST /api/pull, DELETE /api/delete, POST /api/copy, POST /api/create (Ollama model lifecycle) */
+	if (req.path == "/api/pull" || req.path == "/api/delete" || req.path == "/api/copy" ||
+	    req.path == "/api/create") {
+		const char *expected = (req.path == "/api/delete") ? "DELETE" : "POST";
+		if (req.method != expected) {
+			send_error_envelope(client_fd, 405, ErrorEnvelope::Ollama,
+			                    "invalid_request_error", "method_not_allowed",
+			                    "invalid_request_error",
+			                    std::string("method not allowed; expected ") + expected,
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+		if (req.path == "/api/pull")
+			handle_ollama_pull(client_fd, cors, req.body);
+		else if (req.path == "/api/delete")
+			handle_ollama_delete(client_fd, cors, req.body);
+		else if (req.path == "/api/copy")
+			handle_ollama_copy(client_fd, cors, req.body);
+		else
+			handle_ollama_create(client_fd, cors, req.body);
 		return;
 	}
 
@@ -2822,16 +3572,26 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 	}
 
-	const RouterModelConfig *m_ptr = nullptr;
-	const RouterProfile *prof_ptr  = nullptr;
-	std::string selected_lora;
-	if (!resolve_router_model_name(cfg, requested_model, m_ptr, prof_ptr, &selected_lora)) {
+	const RouterModelConfig        *m_ptr = nullptr;
+	std::optional<RouterProfile>    profile_copy;
+	std::vector<std::string>        resolved_adapters;
+	std::optional<CustomOllamaModel> matched_custom;
+	if (!resolve_custom_or_router_model(cfg, requested_model, m_ptr, profile_copy,
+	                                    resolved_adapters, &matched_custom)) {
 		send_error_envelope(client_fd, 404, err_env, "invalid_request_error",
 		                    "model_not_found", "not_found_error",
 		                    "model not found: " + requested_model, cors.allow_origin,
 		                    cors.vary);
 		return;
 	}
+	if (req.path == "/api/show" && matched_custom.has_value()) {
+		handle_ollama_custom_show(client_fd, cors, *matched_custom, *m_ptr);
+		return;
+	}
+	std::string selected_lora;
+	if (resolved_adapters.size() == 1u)
+		selected_lora = resolved_adapters[0];
+	const bool has_custom_multi_adapters = (resolved_adapters.size() > 1u);
 	if (is_responses_post && !prev_resp_id.empty() && !required_owner_pid.has_value()) {
 		std::string owner_model_id;
 		pid_t owner_pid = 0;
@@ -2868,7 +3628,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	if ((req.path == "/v1/embeddings" || req.path == "/v1/rerank" || req.path == "/rerank" ||
 	     req.path == "/api/embed" || req.path == "/api/embeddings" ||
 	     req.path == "/v1/audio/speech") &&
-	    (!selected_lora.empty() || req_json.find("lora") != nullptr ||
+	    (!selected_lora.empty() || has_custom_multi_adapters || req_json.find("lora") != nullptr ||
 	     req_json.find("adapters") != nullptr)) {
 		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 		                    "unsupported_lora_selection", "invalid_request_error",
@@ -2910,9 +3670,16 @@ void CinderRouterServer::handle_connection(int client_fd)
 	std::string cur_eagle3_path = m_ptr->eagle3_model_path;
 	std::string mmproj_ref = m_ptr->mmproj;
 	std::string cur_mmproj_path = m_ptr->mmproj_path;
-	std::optional<RouterProfile> profile_copy;
-	if (prof_ptr)
-		profile_copy = *prof_ptr;
+	if (has_custom_multi_adapters && req_json.is_object() &&
+	    req_json.find("lora") == nullptr && req_json.find("adapters") == nullptr) {
+		JsonValue arr = JsonValue::make_array();
+		for (const std::string &ad : resolved_adapters) {
+			JsonValue item = JsonValue::make_object();
+			item["name"]   = ad;
+			arr.push_back(std::move(item));
+		}
+		req_json["adapters"] = std::move(arr);
+	}
 
 	/* Parse Ollama keep_alive and short-circuit empty-request unloads BEFORE auto-pull so
 	 * `{"model":"x","keep_alive":0}` or malformed `keep_alive` never downloads weights. */
@@ -3170,6 +3937,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 		selected_lora.empty() ? canonical_id : (canonical_id + ":" + selected_lora);
 	const bool need_model_rewrite =
 		!voices_bodyless && !is_audio_multipart && (requested_model != target_child_model);
+	if (has_custom_multi_adapters)
+		body_mutated = true;
 	std::string outbound_body;
 	if (!is_audio_multipart && profile_copy.has_value() && is_profile_overlay_path(req.path)) {
 		ProfileApiDialect dialect = ProfileApiDialect::OpenAiChat;
