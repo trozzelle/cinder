@@ -1202,17 +1202,52 @@ uint64_t count_paged_kv_layers(const ModelConfig &cfg, uint32_t layer_start, uin
  * the paged KV pool: weights (less the experts offloaded to the other device), per-layer recurrent / index
  * state, and the embedding / head it owns.
  */
-uint64_t estimate_hip_resident_bytes(const ModelStore &store,
-				     const ModelConfig &cfg,
-				     const EngineOptions &opts,
-				     uint32_t ctx_len,
-				     uint32_t effective_slots,
-				     uint32_t hist_slots,
-				     uint32_t layer_start,
-				     uint32_t layer_end,
-				     bool has_embed,
-				     bool has_head,
-				     uint32_t offloaded_experts)
+uint32_t resolve_moe_cache_slots_for_slice(const ModelStore &store, const ModelConfig &cfg,
+                                           const EngineOptions &opts, uint32_t layer_start,
+                                           uint32_t layer_end, uint32_t n_local_experts)
+{
+	if (!cfg.is_moe() || cfg.n_experts <= 1u || n_local_experts <= 1u)
+		return 0u;
+	if (opts.moe_cache_slots > 0u)
+		return (opts.moe_cache_slots < n_local_experts) ? opts.moe_cache_slots : 0u;
+	if (std::isfinite(opts.moe_cache_gb) && opts.moe_cache_gb > 0.0f) {
+		const uint64_t total_exp_b =
+			estimate_expert_bytes_in_layers(store, layer_start, layer_end);
+		const uint64_t per_slot =
+			(total_exp_b + static_cast<uint64_t>(cfg.n_experts) - 1ull) /
+			static_cast<uint64_t>(cfg.n_experts);
+		if (per_slot == 0u)
+			return 0u;
+		const double raw_budget = static_cast<double>(opts.moe_cache_gb) * 1e9;
+		const uint64_t budget_b =
+			(raw_budget >= 0x1p64)
+				? std::numeric_limits<uint64_t>::max()
+				: std::max<uint64_t>(1u, static_cast<uint64_t>(raw_budget));
+		const uint64_t s = std::clamp<uint64_t>(budget_b / per_slot, 1ull, n_local_experts);
+		return (s < n_local_experts) ? static_cast<uint32_t>(s) : 0u;
+	}
+	return 0u;
+}
+
+ExpertSlice make_moe_cache_slice(uint32_t exp_start, uint32_t exp_end, bool experts_only,
+                                 bool load_mtp, uint32_t cache_slots, MoeColdTier cold_tier)
+{
+	ExpertSlice s{};
+	s.exp_start = exp_start;
+	s.exp_end = exp_end;
+	s.experts_only = experts_only;
+	s.load_mtp = load_mtp;
+	s.cache_slots = cache_slots;
+	s.cold_tier = cold_tier;
+	return s;
+}
+
+uint64_t estimate_hip_resident_bytes(const ModelStore &store, const ModelConfig &cfg,
+                                     const EngineOptions &opts, uint32_t ctx_len,
+                                     uint32_t effective_slots, uint32_t hist_slots,
+                                     uint32_t layer_start, uint32_t layer_end, bool has_embed,
+                                     bool has_head, uint32_t offloaded_experts,
+                                     uint32_t moe_cache_slots = 0u)
 {
 	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
 	uint64_t bytes = 0u;
@@ -1229,9 +1264,16 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store,
 		bytes += estimate_layer_state_vram_bytes(cfg, l, ctx_len, hist_slots, effective_slots, opts,
 							 /*include_paged_kv=*/false);
 	}
-	if (offloaded_experts > 0u && cfg.n_experts > 0u) {
-		const uint64_t total_exp_b = estimate_total_expert_bytes(store, cfg.n_layers);
-		const uint64_t off_b = (total_exp_b * offloaded_experts) / cfg.n_experts;
+	const uint32_t n_local =
+		(cfg.n_experts > offloaded_experts) ? (cfg.n_experts - offloaded_experts) : 0u;
+	const uint32_t uncached_experts = (moe_cache_slots > 0u && moe_cache_slots < n_local)
+	                                          ? (n_local - moe_cache_slots)
+	                                          : 0u;
+	const uint32_t unresident_experts = offloaded_experts + uncached_experts;
+	if (unresident_experts > 0u && cfg.n_experts > 0u) {
+		const uint64_t range_exp_b =
+			estimate_expert_bytes_in_layers(store, layer_start, layer_end);
+		const uint64_t off_b = (range_exp_b * unresident_experts) / cfg.n_experts;
 		owned_layer_w = (owned_layer_w > off_b) ? owned_layer_w - off_b : 0u;
 	}
 	return bytes + owned_layer_w;
@@ -1282,18 +1324,13 @@ KvPoolConfig build_paged_kv_config(const EngineOptions &opts, const ModelConfig 
 	return out;
 }
 
-uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
-				     const ModelConfig &cfg,
-				     const EngineOptions &opts,
-				     uint32_t ctx_len,
-				     uint32_t effective_slots,
-				     bool hip_owns_layers,
-				     uint32_t hip_layer_start,
-				     uint32_t hip_layer_end,
-				     bool hip_has_embed,
-				     bool hip_has_head,
-				     uint32_t hip_offloaded_experts = 0u,
-				     uint64_t extra_fixed_bytes = 0u)
+uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store, const ModelConfig &cfg,
+                                     const EngineOptions &opts, uint32_t ctx_len,
+                                     uint32_t effective_slots, bool hip_owns_layers,
+                                     uint32_t hip_layer_start, uint32_t hip_layer_end,
+                                     bool hip_has_embed, bool hip_has_head,
+                                     uint32_t hip_offloaded_experts = 0u,
+                                     uint64_t extra_fixed_bytes = 0u, uint32_t moe_cache_slots = 0u)
 {
 	if (opts.kv_pool_tokens > 0u)
 		return opts.kv_pool_tokens;
@@ -1308,10 +1345,12 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 						    ? spec_max_verify_rows(opts) : 0u;
 			const uint64_t fixed_bytes =
 				extra_fixed_bytes +
-				estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, hip_has_head, ctx_len) +
-				estimate_hip_resident_bytes(store, cfg, opts, ctx_len, effective_slots, hist_slots,
-							    hip_layer_start, hip_layer_end, hip_has_embed,
-							    hip_has_head, hip_offloaded_experts);
+				estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false,
+			                                    hip_has_head, ctx_len) +
+				estimate_hip_resident_bytes(
+					store, cfg, opts, ctx_len, effective_slots, hist_slots,
+					hip_layer_start, hip_layer_end, hip_has_embed, hip_has_head,
+					hip_offloaded_experts, moe_cache_slots);
 			const uint64_t per_block_bytes = n_hip_full * static_cast<uint64_t>(kKvBlockSize) *
 							 kv_pool_token_bytes(cfg, opts);
 			const double budget_bytes = resolve_discrete_budget_bytes(
@@ -1346,6 +1385,7 @@ struct MetalSideSpec {
 	bool              has_head       = false;
 	uint32_t          exp_start      = 0u; /* owned routed experts [exp_start, exp_end) of every owned layer */
 	uint32_t          exp_end        = 0u; /* 0 with exp_start == 0: all experts */
+	uint32_t moe_cache_slots = 0u;         /* 0 = all local experts resident */
 	bool              experts_only   = false;
 	uint32_t          n_slots        = 1u;
 	uint32_t          hist_slots     = 0u;
@@ -1361,11 +1401,17 @@ uint64_t estimate_metal_side_bytes(const EngineOptions &opts, const MetalSideSpe
 	const uint32_t layer_end = std::min(spec.layer_end, cfg.n_layers);
 
 	double owned_experts = 1.0;
-	if (cfg.n_experts > 0u && !(spec.exp_start == 0u && spec.exp_end == 0u)) {
-		const uint32_t end = std::min(spec.exp_end, cfg.n_experts);
-		owned_experts = (end > spec.exp_start)
-					? static_cast<double>(end - spec.exp_start) / static_cast<double>(cfg.n_experts)
-					: 0.0;
+	if (cfg.n_experts > 0u) {
+		uint32_t n_local = cfg.n_experts;
+		if (!(spec.exp_start == 0u && spec.exp_end == 0u)) {
+			const uint32_t end = std::min(spec.exp_end, cfg.n_experts);
+			n_local = (end > spec.exp_start) ? (end - spec.exp_start) : 0u;
+		}
+		const uint32_t resident =
+			(spec.moe_cache_slots > 0u && spec.moe_cache_slots < n_local)
+				? spec.moe_cache_slots
+				: n_local;
+		owned_experts = static_cast<double>(resident) / static_cast<double>(cfg.n_experts);
 	}
 
 	EngineOptions sized = opts;
@@ -1476,20 +1522,19 @@ uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 }
 
 /* A side that owns the whole model: every layer, the embedding, the head and all experts. */
-MetalSideSpec full_model_side(const ModelStore &store,
-			      const ModelConfig &cfg,
-			      uint32_t n_slots,
-			      uint32_t hist_slots,
-			      uint32_t kv_pool_tokens)
+MetalSideSpec full_model_side(const ModelStore &store, const ModelConfig &cfg, uint32_t n_slots,
+                              uint32_t hist_slots, uint32_t kv_pool_tokens,
+                              uint32_t moe_cache_slots = 0u)
 {
 	MetalSideSpec spec;
-	spec.store          = &store;
-	spec.cfg            = &cfg;
-	spec.layer_end      = cfg.n_layers;
-	spec.has_embed      = true;
-	spec.has_head       = true;
-	spec.n_slots        = n_slots;
-	spec.hist_slots     = hist_slots;
+	spec.store = &store;
+	spec.cfg = &cfg;
+	spec.layer_end = cfg.n_layers;
+	spec.has_embed = true;
+	spec.has_head = true;
+	spec.moe_cache_slots = moe_cache_slots;
+	spec.n_slots = n_slots;
+	spec.hist_slots = hist_slots;
 	spec.kv_pool_tokens = kv_pool_tokens;
 	return spec;
 }
@@ -1584,7 +1629,8 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device, const ModelStore &st
                                     const ModelConfig &cfg, const EngineOptions &opts,
                                     uint32_t effective_slots, uint32_t pool_tokens,
                                     uint64_t metal_budget_bytes, uint64_t other_resident_bytes,
-                                    uint32_t layer_end = 0u, bool has_head = true)
+                                    uint32_t layer_end = 0u, bool has_head = true,
+                                    uint32_t moe_cache_slots = 0u)
 {
 	const uint32_t ceiling = auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
 	if (ceiling <= kDefaultPrefillChunk)
@@ -1600,7 +1646,7 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device, const ModelStore &st
 			estimate_hip_resident_bytes(store, cfg, base_opts, ctx_len, effective_slots,
 		                                    /*hist_slots=*/0u, 0u, eff_layer_end,
 		                                    /*has_embed=*/true, has_head,
-		                                    /*offloaded_experts=*/0u) +
+		                                    /*offloaded_experts=*/0u, moe_cache_slots) +
 			static_cast<uint64_t>(pool_tokens) *
 				count_paged_kv_layers(cfg, 0u, eff_layer_end) *
 				kv_pool_token_bytes(cfg, base_opts) +
@@ -1611,7 +1657,8 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device, const ModelStore &st
 		headroom = (budget > static_cast<double>(used)) ? static_cast<uint64_t>(budget - static_cast<double>(used))
 								: 0u;
 	} else if (metal_budget_bytes > 0u) {
-		MetalSideSpec side = full_model_side(store, cfg, effective_slots, 0u, pool_tokens);
+		MetalSideSpec side = full_model_side(store, cfg, effective_slots, 0u, pool_tokens,
+		                                     moe_cache_slots);
 		side.layer_end = eff_layer_end;
 		side.has_head = has_head;
 		const uint64_t used =
@@ -2352,6 +2399,39 @@ KvSwapStats DualGpuEngine::kv_swap_stats() const
 	return kv_swap_store_ ? kv_swap_store_->stats() : KvSwapStats{};
 }
 
+MoeCacheStats DualGpuEngine::moe_cache_stats() const
+{
+	MoeCacheStats out{};
+	auto merge = [&](const MoeCacheStats &s) {
+		if (!s.enabled)
+			return;
+		if (!out.enabled) {
+			out = s;
+			return;
+		}
+		out.cache_vram_bytes += s.cache_vram_bytes;
+		out.hits += s.hits;
+		out.misses += s.misses;
+		out.evictions += s.evictions;
+		out.cpu_cold_evals += s.cpu_cold_evals;
+		out.stream_bytes += s.stream_bytes;
+		out.waves_total += s.waves_total;
+		if (opts_.mode == ExecMode::ExpertSplit) {
+			out.total_local_experts += s.total_local_experts;
+			out.slots_per_layer += s.slots_per_layer;
+			out.n_cached_layers = std::max(out.n_cached_layers, s.n_cached_layers);
+		} else {
+			out.n_cached_layers += s.n_cached_layers;
+			out.slots_per_layer = std::min(out.slots_per_layer, s.slots_per_layer);
+		}
+	};
+	if (primary_)
+		merge(primary_->moe_cache_stats());
+	if (secondary_)
+		merge(secondary_->moe_cache_stats());
+	return out;
+}
+
 std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, std::string *err)
 {
 	std::unique_ptr<ComputeBackend> b;
@@ -2921,6 +3001,9 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				opts_.split_layer = plan.split_layer;
 			if (opts_.expert_ratio == 0.0f && plan.expert_ratio > 0.0f)
 				opts_.expert_ratio = plan.expert_ratio;
+			if (plan.moe_cache_enabled && opts_.moe_cache_slots == 0u &&
+			    plan.moe_cache_slots > 0u)
+				opts_.moe_cache_slots = plan.moe_cache_slots;
 			if (opts_.context_len == 0u)
 				opts_.context_len = plan.resolved_context_len;
 			std::fprintf(stderr, "[cinder] auto-fit: %s\n", plan.reason.c_str());
@@ -2931,6 +3014,9 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return -ENOMEM;
 			}
+			if (plan.moe_cache_enabled && opts_.moe_cache_slots == 0u &&
+			    plan.moe_cache_slots > 0u)
+				opts_.moe_cache_slots = plan.moe_cache_slots;
 			opts_.context_len = plan.resolved_context_len;
 		}
 	}
@@ -3005,28 +3091,40 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(choice, primary_.get()));
 		}
 		const bool discrete_owns = (choice == GpuChoice::Hip || choice == GpuChoice::Cuda);
+		const uint32_t cache_slots =
+			(choice == GpuChoice::Cpu)
+				? 0u
+				: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_, 0u,
+		                                                    cfg_.n_layers, cfg_.n_experts);
 		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
-			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-						    discrete_owns, 0u, cfg_.n_layers, true, true),
+			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len,
+		                                    effective_slots_, discrete_owns, 0u,
+		                                    cfg_.n_layers, true, true, 0u, 0u, cache_slots),
 			choice == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
 		if (auto_chunk) {
 			opts_.prefill_chunk = resolve_auto_prefill_chunk(
-				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_, effective_slots_, pool_tokens,
-				metal_budget_bytes_for(opts_, choice, primary_.get()), /*other_resident_bytes=*/0u);
+				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_,
+				effective_slots_, pool_tokens,
+				metal_budget_bytes_for(opts_, choice, primary_.get()),
+				/*other_resident_bytes=*/0u, 0u, true, cache_slots);
 		}
 		rc = check_metal_working_set_preflight(
 			choice == GpuChoice::Metal
-				? estimate_metal_side_bytes(opts_, full_model_side(*store_, cfg_, effective_slots_, 0u,
-										  pool_tokens))
+				? estimate_metal_side_bytes(
+					  opts_, full_model_side(*store_, cfg_, effective_slots_,
+		                                                 0u, pool_tokens, cache_slots))
 				: 0u,
-			metal_budget_bytes_for(opts_, choice, primary_.get()), opts_.mode, opts_.split_layer,
-			opts_.expert_ratio, err);
+			metal_budget_bytes_for(opts_, choice, primary_.get()), opts_.mode,
+			opts_.split_layer, opts_.expert_ratio, err);
 		if (rc != 0) {
 			shutdown();
 			return rc;
 		}
-		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+		const ExpertSlice single_slice = make_moe_cache_slice(
+			0u, 0xFFFFFFFFu, false, false, cache_slots, opts_.moe_cold_tier);
+		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
+		                          single_slice);
 		if (rc != 0) {
 			set_err(err, "primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
@@ -3103,20 +3201,37 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		const uint64_t metal_buffer_limit = tighter_limit(
 			opts_.first_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u,
 			opts_.second_gpu == GpuChoice::Metal ? secondary_->max_buffer_length() : 0u);
+		const uint32_t pri_cache_slots =
+			(opts_.first_gpu == GpuChoice::Cpu)
+				? 0u
+				: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_, 0u,
+		                                                    resolved_split_layer_,
+		                                                    cfg_.n_experts);
+		const uint32_t sec_cache_slots =
+			(opts_.second_gpu == GpuChoice::Cpu)
+				? 0u
+				: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
+		                                                    resolved_split_layer_,
+		                                                    cfg_.n_layers, cfg_.n_experts);
+		const uint32_t hip_cache_slots =
+			hip_first ? pri_cache_slots : (hip_second ? sec_cache_slots : 0u);
 		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
-			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-						    hip_owns, hip_l0, hip_l1, hip_first, hip_second),
+			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len,
+		                                    effective_slots_, hip_owns, hip_l0, hip_l1,
+		                                    hip_first, hip_second, 0u, 0u, hip_cache_slots),
 			metal_buffer_limit);
 
-		MetalSideSpec primary_side = full_model_side(*store_, cfg_, effective_slots_, 0u, pool_tokens);
+		MetalSideSpec primary_side = full_model_side(*store_, cfg_, effective_slots_, 0u,
+		                                             pool_tokens, pri_cache_slots);
 		primary_side.layer_end = resolved_split_layer_;
 		primary_side.has_head  = head_on_primary;
 		MetalSideSpec secondary_side = primary_side;
 		secondary_side.layer_start = resolved_split_layer_;
-		secondary_side.layer_end   = cfg_.n_layers;
-		secondary_side.has_embed   = false;
-		secondary_side.has_head    = !head_on_primary;
+		secondary_side.layer_end = cfg_.n_layers;
+		secondary_side.has_embed = false;
+		secondary_side.has_head = !head_on_primary;
+		secondary_side.moe_cache_slots = sec_cache_slots;
 		uint64_t metal_estimate = 0u;
 		uint64_t metal_budget   = 0u;
 		if (opts_.first_gpu == GpuChoice::Metal) {
@@ -3134,13 +3249,19 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->load_model(*store_, cfg_, 0u, resolved_split_layer_, true, head_on_primary);
+		const ExpertSlice ls_pri_slice = make_moe_cache_slice(
+			0u, 0xFFFFFFFFu, false, false, pri_cache_slots, opts_.moe_cold_tier);
+		const ExpertSlice ls_sec_slice = make_moe_cache_slice(
+			0u, 0xFFFFFFFFu, false, false, sec_cache_slots, opts_.moe_cold_tier);
+		rc = primary_->load_model(*store_, cfg_, 0u, resolved_split_layer_, true,
+		                          head_on_primary, ls_pri_slice);
 		if (rc != 0) {
 			set_err(err, "layer-split primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
-		rc = secondary_->load_model(*store_, cfg_, resolved_split_layer_, cfg_.n_layers, false, !head_on_primary);
+		rc = secondary_->load_model(*store_, cfg_, resolved_split_layer_, cfg_.n_layers,
+		                            false, !head_on_primary, ls_sec_slice);
 		if (rc != 0) {
 			set_err(err, "layer-split secondary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
@@ -3227,17 +3348,34 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
 		resolved_hip_experts_ = resolve_hip_experts(*store_, cfg_, opts_);
 
+		const uint32_t pri_local_exps = (cfg_.n_experts > resolved_hip_experts_)
+		                                        ? (cfg_.n_experts - resolved_hip_experts_)
+		                                        : 0u;
+		const uint32_t pri_cache_slots =
+			(opts_.first_gpu == GpuChoice::Cpu)
+				? 0u
+				: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_, 0u,
+		                                                    cfg_.n_layers, pri_local_exps);
+		const uint32_t sec_cache_slots =
+			(opts_.second_gpu == GpuChoice::Cpu)
+				? 0u
+				: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_, 0u,
+		                                                    cfg_.n_layers,
+		                                                    resolved_hip_experts_);
 		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
-			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-						    opts_.first_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
-						    resolved_hip_experts_),
+			resolve_auto_kv_pool_tokens(
+				*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+				opts_.first_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
+				resolved_hip_experts_, 0u, pri_cache_slots),
 			opts_.first_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
 
-		MetalSideSpec trunk_side = full_model_side(*store_, cfg_, effective_slots_, 0u, pool_tokens);
+		MetalSideSpec trunk_side = full_model_side(*store_, cfg_, effective_slots_, 0u,
+		                                           pool_tokens, pri_cache_slots);
 		trunk_side.exp_start = resolved_hip_experts_;
 		trunk_side.exp_end   = cfg_.n_experts;
-		MetalSideSpec worker_side = full_model_side(*store_, cfg_, 1u, 0u, 0u);
+		MetalSideSpec worker_side =
+			full_model_side(*store_, cfg_, 1u, 0u, 0u, sec_cache_slots);
 		worker_side.has_embed    = false;
 		worker_side.has_head     = false;
 		worker_side.experts_only = true;
@@ -3260,17 +3398,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		ExpertSlice primary_slice{};
-		primary_slice.exp_start    = resolved_hip_experts_;
-		primary_slice.exp_end      = cfg_.n_experts;
-		primary_slice.experts_only = false;
-		primary_slice.load_mtp     = false;
-
-		ExpertSlice worker_slice{};
-		worker_slice.exp_start    = 0u;
-		worker_slice.exp_end      = resolved_hip_experts_;
-		worker_slice.experts_only = true;
-		worker_slice.load_mtp     = false;
+		ExpertSlice primary_slice =
+			make_moe_cache_slice(resolved_hip_experts_, cfg_.n_experts, false, false,
+		                             pri_cache_slots, opts_.moe_cold_tier);
+		ExpertSlice worker_slice =
+			make_moe_cache_slice(0u, resolved_hip_experts_, true, false,
+		                             sec_cache_slots, opts_.moe_cold_tier);
 
 		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true, primary_slice);
 		if (rc != 0) {
@@ -3353,15 +3486,25 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			}
 			const bool target_discrete =
 				(opts_.target_gpu == GpuChoice::Hip || opts_.target_gpu == GpuChoice::Cuda);
+			const uint32_t target_cache_slots =
+				(opts_.target_gpu == GpuChoice::Cpu)
+					? 0u
+					: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
+			                                                    0u, cfg_.n_layers,
+			                                                    cfg_.n_experts);
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
-				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-							    target_discrete, 0u, cfg_.n_layers, true, true),
-				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len,
+			                                    effective_slots_, target_discrete, 0u,
+			                                    cfg_.n_layers, true, true, 0u, 0u,
+			                                    target_cache_slots),
+				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
+								     : 0u);
 			if (opts_.target_gpu == GpuChoice::Metal) {
 				const uint64_t metal_estimate = estimate_metal_side_bytes(
 					opts_, full_model_side(*store_, cfg_, effective_slots_,
-							       spec_max_verify_rows(opts_), pool_tokens));
+				                               spec_max_verify_rows(opts_),
+				                               pool_tokens, target_cache_slots));
 				const uint64_t metal_budget =
 					metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get());
 				rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode,
@@ -3372,7 +3515,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				}
 			}
 
-			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+			const ExpertSlice ng_slice =
+				make_moe_cache_slice(0u, 0xFFFFFFFFu, false, false,
+			                             target_cache_slots, opts_.moe_cold_tier);
+			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
+			                          ng_slice);
 			if (rc != 0) {
 				set_err(err, "speculative ngram target load_model failed (" + std::to_string(rc) + ")");
 				shutdown();
@@ -3432,12 +3579,18 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					: 0u;
 			const uint64_t d2_hip_bytes =
 				(opts_.target_gpu == GpuChoice::Hip) ? d2_bytes : 0u;
+			const uint32_t d2_cache_slots =
+				(opts_.target_gpu == GpuChoice::Cpu)
+					? 0u
+					: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
+			                                                    0u, cfg_.n_layers,
+			                                                    cfg_.n_experts);
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
 				resolve_auto_kv_pool_tokens(
 					*store_, cfg_, opts_, opts_.context_len, effective_slots_,
 					opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true,
-					true, 0u, d2_hip_bytes),
+					true, 0u, d2_hip_bytes, d2_cache_slots),
 				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
 								     : 0u);
 			if (opts_.target_gpu == GpuChoice::Metal) {
@@ -3446,7 +3599,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 						opts_,
 						full_model_side(*store_, cfg_, effective_slots_,
 				                                spec_max_verify_rows(opts_),
-				                                pool_tokens)) +
+				                                pool_tokens, d2_cache_slots)) +
 					d2_bytes;
 				const uint64_t metal_budget = metal_budget_bytes_for(
 					opts_, opts_.target_gpu, primary_.get());
@@ -3459,7 +3612,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				}
 			}
 
-			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+			const ExpertSlice d2_slice = make_moe_cache_slice(
+				0u, 0xFFFFFFFFu, false, false, d2_cache_slots, opts_.moe_cold_tier);
+			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
+			                          d2_slice);
 			if (rc != 0) {
 				set_err(err, "speculative DFlash2 target load_model failed (" + std::to_string(rc) + ")");
 				shutdown();
@@ -3543,12 +3699,18 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			                                                opts_.eagle3_model_path)
 					: 0u;
 			const uint64_t e3_discrete_bytes = target_discrete ? e3_bytes : 0u;
+			const uint32_t e3_cache_slots =
+				(opts_.target_gpu == GpuChoice::Cpu)
+					? 0u
+					: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
+			                                                    0u, cfg_.n_layers,
+			                                                    cfg_.n_experts);
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
 				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len,
 			                                    effective_slots_, target_discrete, 0u,
 			                                    cfg_.n_layers, true, true, 0u,
-			                                    e3_discrete_bytes),
+			                                    e3_discrete_bytes, e3_cache_slots),
 				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
 								     : 0u);
 			if (opts_.target_gpu == GpuChoice::Metal) {
@@ -3557,7 +3719,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 						opts_,
 						full_model_side(*store_, cfg_, effective_slots_,
 				                                spec_max_verify_rows(opts_),
-				                                pool_tokens)) +
+				                                pool_tokens, e3_cache_slots)) +
 					e3_bytes;
 				const uint64_t metal_budget = metal_budget_bytes_for(
 					opts_, opts_.target_gpu, primary_.get());
@@ -3570,7 +3732,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				}
 			}
 
-			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+			const ExpertSlice e3_slice = make_moe_cache_slice(
+				0u, 0xFFFFFFFFu, false, false, e3_cache_slots, opts_.moe_cold_tier);
+			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
+			                          e3_slice);
 			if (rc != 0) {
 				set_err(err, "speculative EAGLE-3 target load_model failed (" +
 				                     std::to_string(rc) + ")");
@@ -3657,18 +3822,27 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.target_gpu, primary_.get()),
 								hip_total_vram_bytes(opts_.draft_gpu, draft_backend())));
 
+			const uint32_t mtp_cache_slots =
+				(opts_.target_gpu == GpuChoice::Cpu)
+					? 0u
+					: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
+			                                                    0u, cfg_.n_layers,
+			                                                    cfg_.n_experts);
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
-				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-							    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true,
-							    true),
-				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+				resolve_auto_kv_pool_tokens(
+					*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+					opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true,
+					true, 0u, 0u, mtp_cache_slots),
+				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
+								     : 0u);
 			uint64_t metal_estimate = 0u;
 			uint64_t metal_budget   = 0u;
 			if (opts_.target_gpu == GpuChoice::Metal) {
 				metal_estimate += estimate_metal_side_bytes(
 					opts_, full_model_side(*store_, cfg_, effective_slots_,
-						       spec_max_verify_rows(opts_), pool_tokens));
+				                               spec_max_verify_rows(opts_),
+				                               pool_tokens, mtp_cache_slots));
 				metal_budget = std::max(
 					metal_budget, metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get()));
 			}
@@ -3688,14 +3862,22 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			ExpertSlice mtp_slice{};
 			mtp_slice.load_mtp = true;
 			if (same_gpu_spec_) {
-				rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true, mtp_slice);
+				ExpertSlice target_mtp_slice =
+					make_moe_cache_slice(0u, 0xFFFFFFFFu, false, true,
+				                             mtp_cache_slots, opts_.moe_cold_tier);
+				rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true,
+				                          true, target_mtp_slice);
 				if (rc != 0) {
 					set_err(err, "speculative MTP target load_model failed (" + std::to_string(rc) + ")");
 					shutdown();
 					return rc;
 				}
 			} else {
-				rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+				const ExpertSlice target_slice =
+					make_moe_cache_slice(0u, 0xFFFFFFFFu, false, false,
+				                             mtp_cache_slots, opts_.moe_cold_tier);
+				rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true,
+				                          true, target_slice);
 				if (rc != 0) {
 					set_err(err, "speculative MTP target load_model failed (" + std::to_string(rc) + ")");
 					shutdown();
@@ -3783,10 +3965,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.target_gpu, primary_.get()),
 							hip_total_vram_bytes(opts_.draft_gpu, secondary_.get())));
 
+		const uint32_t ext_cache_slots =
+			(opts_.target_gpu == GpuChoice::Cpu)
+				? 0u
+				: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_, 0u,
+		                                                    cfg_.n_layers, cfg_.n_experts);
 		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
-			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-						    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true),
+			resolve_auto_kv_pool_tokens(
+				*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+				opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
+				0u, 0u, ext_cache_slots),
 			opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
 		const bool draft_quant_ok = kv_types_fit_model(draft_cfg_, opts_);
 		EngineOptions draft_opts  = opts_;
@@ -3805,8 +3994,9 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		uint64_t metal_budget   = 0u;
 		if (opts_.target_gpu == GpuChoice::Metal) {
 			metal_estimate += estimate_metal_side_bytes(
-				opts_, full_model_side(*store_, cfg_, effective_slots_, spec_max_verify_rows(opts_),
-						       pool_tokens));
+				opts_, full_model_side(*store_, cfg_, effective_slots_,
+			                               spec_max_verify_rows(opts_), pool_tokens,
+			                               ext_cache_slots));
 			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get()));
 		}
 		if (opts_.draft_gpu == GpuChoice::Metal) {
@@ -3821,7 +4011,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+		const ExpertSlice ext_target_slice = make_moe_cache_slice(
+			0u, 0xFFFFFFFFu, false, false, ext_cache_slots, opts_.moe_cold_tier);
+		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
+		                          ext_target_slice);
 		if (rc != 0) {
 			set_err(err, "speculative target load_model failed (" + std::to_string(rc) + ")");
 			shutdown();

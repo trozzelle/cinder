@@ -108,6 +108,10 @@ struct FitRequest {
 	uint64_t     spec_draft_kv_bytes_per_token = 0u;
 	/* Where the vision tower runs; Auto resolves to Metal. Disabled/Cpu charge no GPU memory. */
 	VisionGpuChoice vision_gpu                 = VisionGpuChoice::Auto;
+	/* Tiered MoE hot/cold expert cache overrides (0 = auto fallback only if full resident doesn't fit). */
+	float moe_cache_gb = 0.0f;
+	uint32_t moe_cache_slots = 0u;
+	MoeColdTier moe_cold_tier = MoeColdTier::Auto;
 };
 
 struct ModelFootprint {
@@ -121,11 +125,14 @@ struct ModelFootprint {
 	uint32_t max_split_layer =
 		0xFFFFFFFFu; /* < n_layers when KV sharing constrains LayerSplit */
 	uint32_t              n_experts                = 0u;
+	uint32_t n_experts_used = 0u;
+	uint32_t moe_layer_count = 0u;
 	uint32_t              max_model_context        = 4096u;
 	uint64_t              total_weight_bytes       = 0u;
 	uint64_t              shared_trunk_bytes       = 0u;
 	uint64_t              routed_expert_bytes      = 0u;
 	std::vector<uint64_t> per_layer_bytes;
+	std::vector<uint64_t> per_layer_routed_expert_bytes;
 	uint64_t              kv_bytes_per_token       = 0u;
 	uint64_t              recurrent_state_per_slot = 0u;
 	uint64_t              runtime_overhead_bytes   = 0u;
@@ -145,6 +152,10 @@ struct FitPlan {
 	uint64_t     hip_bytes            = 0u;
 	uint64_t     metal_budget_bytes   = 0u;
 	uint64_t     hip_budget_bytes     = 0u;
+	bool moe_cache_enabled = false;
+	uint32_t moe_cache_slots = 0u;
+	uint64_t moe_cache_vram_bytes = 0u;
+	MoeColdTier moe_cold_tier = MoeColdTier::Auto;
 	std::string  reason;
 };
 

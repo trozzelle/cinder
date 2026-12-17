@@ -139,6 +139,11 @@ struct EngineOptions {
 	/* Expert-split options (Stage 2b.2 MoE) */
 	float     expert_ratio = 0.0f; /* Fraction of routed experts on secondary GPU (0 = auto) */
 
+	/* Tiered MoE hot/cold expert cache options (0 = auto fallback if full resident doesn't fit) */
+	float moe_cache_gb = 0.0f;     /* Expert cache VRAM budget in GB (0 = auto) */
+	uint32_t moe_cache_slots = 0u; /* Explicit resident expert slots per MoE layer (0 = auto) */
+	MoeColdTier moe_cold_tier = MoeColdTier::Auto;
+
 	/* Prefill-decode options */
 	GpuChoice prefill_gpu = GpuChoice::Hip;
 	GpuChoice decode_gpu  = GpuChoice::Metal;
@@ -846,6 +851,7 @@ public:
 	int erase_slot_snapshot(uint32_t slot_id, uint32_t &out_erased_tokens);
 	KvPoolRuntimeStats kv_pool_stats() const;
 	KvSwapStats kv_swap_stats() const;
+	MoeCacheStats moe_cache_stats() const;
 	/* Unit-testing hooks for multi-slot speculative verification & hold-cost curves. */
 	void debug_set_force_verify_batched_enotsup(bool enable);
 	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,

@@ -2829,6 +2829,152 @@ bool test_kv_grow_and_swap_router_config()
 	return true;
 }
 
+bool test_moe_cache_router_config()
+{
+	char tmpl[] = "/tmp/cinder_router_moecache_XXXXXX";
+	char *d = ::mkdtemp(tmpl);
+	CHECK(d != nullptr, "mkdtemp for router moe_cache test");
+	std::string root = d;
+	std::string gguf_path = root + "/tiny.gguf";
+	{
+		FILE *f = std::fopen(gguf_path.c_str(), "wb");
+		CHECK(f != nullptr, "touch dummy gguf");
+		const char hdr[4] = {'G', 'G', 'U', 'F'};
+		(void)std::fwrite(hdr, 1, 4, f);
+		std::fclose(f);
+	}
+
+	auto write_toml = [&](const std::string &name, const std::string &body) -> std::string {
+		const std::string p = root + "/" + name;
+		FILE *f = std::fopen(p.c_str(), "wb");
+		if (f) {
+			(void)std::fwrite(body.data(), 1, body.size(), f);
+			std::fclose(f);
+		}
+		return p;
+	};
+
+	const std::string good_path =
+		write_toml("good.toml", "[router]\n"
+	                                "discover_cache = false\n"
+	                                "moe_cache_gb = 16.5\n"
+	                                "moe_cold_tier = \"cpu\"\n"
+	                                "\n"
+	                                "[[models]]\n"
+	                                "id = \"inherited\"\n"
+	                                "model = \"" +
+	                                        gguf_path +
+	                                        "\"\n"
+	                                        "\n"
+	                                        "[[models]]\n"
+	                                        "id = \"overridden\"\n"
+	                                        "model = \"" +
+	                                        gguf_path +
+	                                        "\"\n"
+	                                        "moe_cache_slots = 12\n"
+	                                        "moe_cold_tier = \"gpu-stream\"\n");
+
+	RouterConfig cfg{};
+	std::string err;
+	CHECK(load_router_config(good_path, root, /*allow_auto_pull=*/false, cfg, &err) == 0,
+	      err.c_str());
+	CHECK(cfg.moe_cache_gb.has_value() && *cfg.moe_cache_gb == 16.5 &&
+	              cfg.moe_cold_tier == "cpu",
+	      "router [router] moe_cache_* parsed");
+	CHECK(cfg.models.size() == 2u, "2 models parsed");
+	CHECK(cfg.models[0].moe_cache_gb.has_value() && *cfg.models[0].moe_cache_gb == 16.5 &&
+	              cfg.models[0].moe_cold_tier == "cpu",
+	      "inherited model inherits [router] moe_cache_gb & moe_cold_tier");
+	CHECK(cfg.models[1].moe_cache_slots.has_value() && *cfg.models[1].moe_cache_slots == 12u &&
+	              cfg.models[1].moe_cold_tier == "gpu-stream",
+	      "overridden model sets moe_cache_slots & moe_cold_tier");
+
+	auto has_flag = [](const std::vector<std::string> &args, const std::string &flag,
+	                   const std::string &val = "") {
+		for (size_t i = 0u; i < args.size(); i++) {
+			if (args[i] == flag) {
+				if (val.empty())
+					return true;
+				if (i + 1u < args.size() && args[i + 1u] == val)
+					return true;
+			}
+		}
+		return false;
+	};
+
+	/* Case A: planned moe_cache_enabled forwards exact planned --moe-cache-slots */
+	FitPlan cached_plan{};
+	cached_plan.chosen_mode = FitExecMode::SingleMetal;
+	cached_plan.resolved_context_len = 4096u;
+	cached_plan.moe_cache_enabled = true;
+	cached_plan.moe_cache_slots = 24u;
+	const auto args0 =
+		build_child_serve_args(cfg.models[0], cached_plan, root + "/port", "", true);
+	CHECK(has_flag(args0, "--moe-cache-slots", "24"),
+	      "child args forward planned --moe-cache-slots");
+	CHECK(has_flag(args0, "--moe-cold-tier", "cpu"),
+	      "child args forward inherited --moe-cold-tier");
+
+	/* Case B: uncached plan still forwards explicit config overrides */
+	FitPlan plain_plan{};
+	plain_plan.chosen_mode = FitExecMode::SingleMetal;
+	plain_plan.resolved_context_len = 4096u;
+	const auto args1 =
+		build_child_serve_args(cfg.models[1], plain_plan, root + "/port", "", true);
+	CHECK(has_flag(args1, "--moe-cache-slots", "12"),
+	      "child args forward explicit --moe-cache-slots");
+	CHECK(has_flag(args1, "--moe-cold-tier", "gpu-stream"),
+	      "child args forward overridden --moe-cold-tier");
+	const auto args0_plain =
+		build_child_serve_args(cfg.models[0], plain_plan, root + "/port", "", true);
+	CHECK(has_flag(args0_plain, "--moe-cache-gb", "16.5"),
+	      "child args forward explicit --moe-cache-gb when slots unset");
+
+	/* Reject invalid moe_cold_tier */
+	const std::string bad_tier =
+		write_toml("bad_tier.toml", "[router]\n"
+	                                    "discover_cache = false\n"
+	                                    "[[models]]\n"
+	                                    "id = \"m1\"\n"
+	                                    "model = \"" +
+	                                            gguf_path +
+	                                            "\"\n"
+	                                            "moe_cold_tier = \"nvme\"\n");
+	RouterConfig bad_cfg{};
+	CHECK(load_router_config(bad_tier, root, false, bad_cfg, &err) != 0,
+	      "reject invalid moe_cold_tier");
+
+	/* Reject negative moe_cache_gb */
+	const std::string bad_gb = write_toml("bad_gb.toml", "[router]\n"
+	                                                     "discover_cache = false\n"
+	                                                     "[[models]]\n"
+	                                                     "id = \"m1\"\n"
+	                                                     "model = \"" +
+	                                                             gguf_path +
+	                                                             "\"\n"
+	                                                             "moe_cache_gb = -2.0\n");
+	CHECK(load_router_config(bad_gb, root, false, bad_cfg, &err) != 0,
+	      "reject negative moe_cache_gb");
+
+	/* Reject duplicate --moe-cache-slots in extra_args */
+	const std::string dup_flag = write_toml(
+		"dup_flag.toml", "[router]\n"
+				 "discover_cache = false\n"
+				 "[[models]]\n"
+				 "id = \"m1\"\n"
+				 "model = \"" +
+					 gguf_path +
+					 "\"\n"
+					 "extra_args = [\"--moe-cache-slots\", \"8\"]\n");
+	CHECK(load_router_config(dup_flag, root, false, bad_cfg, &err) != 0,
+	      "reject duplicate --moe-cache-slots in extra_args");
+
+	std::error_code ec;
+	std::filesystem::remove_all(root, ec);
+	std::printf("[PASS] test_moe_cache_router_config\n");
+	return true;
+}
+
 bool test_tts_voices_router_forwarding()
 {
 	MockCluster cluster;
@@ -4250,6 +4396,7 @@ int main()
 	(void)test_eagle3_router_profiles_and_fit();
 	(void)test_responses_stateful_lifecycle_routing();
 	(void)test_kv_grow_and_swap_router_config();
+	(void)test_moe_cache_router_config();
 	(void)test_tts_voices_router_forwarding();
 	(void)test_ollama_keep_alive_and_ps_expires_at();
 	(void)test_ollama_lifecycle_routes();

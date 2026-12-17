@@ -152,6 +152,9 @@ kv_swap_ram_mb = 2048              # bounded host-RAM swap cap in MiB when kv_sw
 kv_swap_disk_mb = 0                # opt-in ephemeral NVMe swap cap in MiB for preempted slots (0 = off)
 kv_swap_dir = "~/.cache/cinder/kv-swap"
 kv_swap_disk_writes_gb = 40        # rolling 24h SSD write cap in GiB (0 = unlimited)
+moe_cache_gb = 0                   # default MoE hot expert cache cap in GB (0 = auto fallback if oversized)
+moe_cache_slots = 0                # default resident expert slots per MoE layer (0 = auto from budget)
+moe_cold_tier = "auto"             # cold MoE policy: "auto" | "gpu-stream" | "cpu"
 cache_history_spacing = 512        # tokens between retained checkpoints for pure-attention models (0 = keep all)
 shutdown_timeout = "10s"           # allow GPU teardown plus SSD flush (no new writes start after 5s; an in-flight write finishes)
 
@@ -166,6 +169,8 @@ model = "mlx-community/Qwen3-8B-4bit"
 prefix_cache_disk = false          # opt this model out of the persistent cache
 kv_pool_grow = true                # enable/disable dynamic layer-by-layer KV pool growth
 kv_swap_disk = false               # opt this model out of ephemeral NVMe KV swap
+moe_cache_slots = 16               # per-model MoE cache slot override
+moe_cold_tier = "gpu-stream"       # per-model cold MoE execution policy
 ```
 
 `[router]` sets the shared directory, global size cap (`prefix_cache_disk_mb`), and daily write cap for all supervised models (relative `prefix_cache_dir` paths resolve against the config file directory); `[[models]]` entries may override `cache_history_spacing` or opt out with `prefix_cache_disk = false`.

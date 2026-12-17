@@ -460,6 +460,14 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	r.kv_type_v             = m.kv_type_v.value_or(KvCacheType::F16);
 	r.hip_vram_budget_gb    = static_cast<float>(m.hip_vram_budget_gb.value_or(0.0));
 	r.metal_vram_budget_gb  = static_cast<float>(m.metal_vram_budget_gb.value_or(0.0));
+	r.moe_cache_gb = static_cast<float>(m.moe_cache_gb.value_or(0.0));
+	r.moe_cache_slots = m.moe_cache_slots.value_or(0u);
+	if (m.moe_cold_tier == "gpu-stream")
+		r.moe_cold_tier = MoeColdTier::GpuStream;
+	else if (m.moe_cold_tier == "cpu")
+		r.moe_cold_tier = MoeColdTier::Cpu;
+	else
+		r.moe_cold_tier = MoeColdTier::Auto;
 	r.metal_locked_bytes    = locked_metal;
 	r.hip_locked_bytes      = locked_hip;
 	if (!m.vision_gpu.empty())
@@ -1640,6 +1648,14 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 	 * %.9g round-trips the float. */
 	if (expert_split && plan.expert_ratio > 0.0f)
 		add("--expert-ratio", fmt_double(static_cast<double>(plan.expert_ratio), "%.9g"));
+	if (plan.moe_cache_enabled && plan.moe_cache_slots > 0u)
+		add("--moe-cache-slots", std::to_string(plan.moe_cache_slots));
+	else if (m.moe_cache_slots && *m.moe_cache_slots > 0u)
+		add("--moe-cache-slots", std::to_string(*m.moe_cache_slots));
+	else if (m.moe_cache_gb && *m.moe_cache_gb > 0.0)
+		add("--moe-cache-gb", fmt_double(*m.moe_cache_gb, "%.9g"));
+	if (!m.moe_cold_tier.empty())
+		add("--moe-cold-tier", m.moe_cold_tier);
 	add("--context-len", std::to_string(plan.resolved_context_len));
 
 	if (m.max_batch_size)
