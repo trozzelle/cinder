@@ -32,6 +32,8 @@
 #include "hip_quant_ops.h"
 #include "mla_model.h"
 #include "model_weight_manifest.h"
+#include "moe_cold_cpu.h"
+#include "moe_expert_cache.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
 #include "quant_format.h"
@@ -912,6 +914,28 @@ struct HipLayerWeights {
 	void *moe_latent_up_bias =
 		nullptr; /* primary only: an experts_only worker serves the bare projection */
 
+	/*
+	 * Slot-cached routed experts (ExpertSlice::cache_slots). The ffn_*_exps weights and the bias buffers above hold
+	 * moe_cache_slots slots instead of every local expert, and [exp_start, exp_end) is rewritten to the slot window
+	 * [0, moe_cache_slots) that the registry kernels index; the layer's real expert range lives in moe_cache_. The
+	 * expert tensors stay in the model store and stream into slots on demand; tv_moe_* are the metadata copies the
+	 * stream and the CPU-cold evaluator read.
+	 */
+	bool moe_cached = false;
+	uint32_t moe_cache_slots = 0u;
+	TensorView tv_moe_gate_up;
+	TensorView tv_moe_gate;
+	TensorView tv_moe_up;
+	TensorView tv_moe_down;
+	TensorView tv_moe_gate_up_bias;
+	TensorView tv_moe_gate_bias;
+	TensorView tv_moe_up_bias;
+	TensorView tv_moe_down_bias;
+	bool has_tv_moe_gate_up_bias = false;
+	bool has_tv_moe_gate_bias = false;
+	bool has_tv_moe_up_bias = false;
+	bool has_tv_moe_down_bias = false;
+
 	/* GLM-5.3 generalized mHC sites (attention / FFN); the layer norms above stay in use */
 	HipGlm5Hc glm5_hc_attn;
 	HipGlm5Hc glm5_hc_ffn;
@@ -1623,6 +1647,10 @@ public:
 			}
 		}
 
+		moe_slice_ = slice;
+		if (slice.cache_slots > 0u)
+			moe_cache_.init(cfg_.n_layers, slice.cold_tier, slice.promote_threshold);
+
 		layers_.resize(manifest.layers.size());
 		for (size_t i = 0u; i < manifest.layers.size(); i++) {
 			rc = upload_layer(manifest.layers[i], layers_[i]);
@@ -1935,6 +1963,11 @@ public:
 	KvPoolStats kv_pool_stats() const override
 	{
 		return state_coord_.kv_pool_stats();
+	}
+
+	MoeCacheStats moe_cache_stats() const override
+	{
+		return moe_cache_.stats();
 	}
 
 	bool is_portable_pure_kv() const override { return state_coord_.is_portable_pure_kv(); }
@@ -7194,7 +7227,11 @@ private:
 	/* ------------------------------------------------------------------ */
 
 	/* Decode steps may record and replay: the runtime can, and neither the engine option nor the environment says no. */
-	bool graph_enabled() const { return graph_ready_ && graph_requested_; }
+	bool graph_enabled() const
+	{
+		/* Cached-expert layers upload weights and read the router's picks on the host mid-layer, which no graph can record. */
+		return graph_ready_ && graph_requested_ && !moe_cache_.enabled();
+	}
 
 	/*
 	 * A single-token decode step through a layer range replays as one graph when every kernel in it is
@@ -7775,6 +7812,125 @@ private:
 		return 0;
 	}
 
+	/*
+	 * Allocates the S-slot device window of one expert tensor for the slot cache without copying expert bytes: the
+	 * per-expert planes get S * stride bytes of plain device memory (no pinned or imported host pages), and shared
+	 * planes (expert_stride == 0) upload once. Layout, validation and the single-expert stride come from expert
+	 * `exp_start` as the store materializes it, which is exactly what stream_moe_expert_to_slot copies later.
+	 */
+	int alloc_expert_cache_slots(const TensorView &tv, uint32_t exp_start, uint32_t exp_end,
+	                             uint32_t slots, HipExpertWeight &out, uint64_t &vram_bytes)
+	{
+		if (!active_store_ || slots == 0u || tv.ndims < 3u || tv.dims[0] == 0u ||
+		    tv.dims[1] == 0u || tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max() || exp_end <= exp_start ||
+		    exp_end > tv.dims[2])
+			return -EINVAL;
+
+		WeightBundle wb{};
+		std::string err;
+		int rc = active_store_->materialize_expert_slice(tv, exp_start, plane_scratch_, wb,
+		                                                 &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "%s: expert slice layout for '%s' failed: %s\n",
+			             spec_.tag, tv.name.c_str(), err.c_str());
+			return rc;
+		}
+		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
+			return -EINVAL;
+		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+		                                     static_cast<uint32_t>(tv.dims[1]), true);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
+		if (rc != 0)
+			return rc;
+
+		HipExpertWeight tmp{};
+		tmp.format = wb.format;
+		tmp.type = wb.ggml_type;
+		tmp.n_planes = wb.n_planes;
+		tmp.bits = wb.bits;
+		tmp.group_size = wb.group_size;
+		tmp.format_flags = wb.format_flags;
+		tmp.format_meta[0] = wb.format_meta[0];
+		tmp.format_meta[1] = wb.format_meta[1];
+		tmp.K = static_cast<uint32_t>(tv.dims[0]);
+		tmp.R = static_cast<uint32_t>(tv.dims[1]);
+		tmp.n_local = slots;
+
+		uint64_t added = 0u;
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t stride = 0u;
+			size_t off = 0u;
+			size_t len = 0u;
+			if (!pl.data ||
+			    weight_plane_expert_slice_span(pl, tv.dims[1], 0u, 1u, stride, off,
+			                                   len) != 0 ||
+			    len == 0u) {
+				release_expert_weight(tmp);
+				return -EINVAL;
+			}
+			tmp.plane_dtypes[p] = pl.dtype;
+			tmp.plane_layouts[p] = pl.layout;
+			tmp.row_bytes[p] = pl.row_bytes;
+			tmp.tile_r[p] = pl.tile_r;
+			tmp.tile_k[p] = pl.tile_k;
+			tmp.expert_stride[p] = stride;
+			if (stride == 0u) {
+				/* One plane shared by every expert (e.g. a per-tensor scale): resident once. */
+				tmp.plane_bytes[p] = len;
+				rc = upload_raw_dev_rc(pl.data + off, len, tmp.bufs[p]);
+				if (rc != 0) {
+					release_expert_weight(tmp);
+					return rc;
+				}
+				added += len;
+				continue;
+			}
+			const uint64_t bytes = static_cast<uint64_t>(slots) * stride;
+			if (stride != len || bytes / slots != stride ||
+			    bytes > std::numeric_limits<size_t>::max()) {
+				release_expert_weight(tmp);
+				return -EINVAL;
+			}
+			tmp.plane_bytes[p] = static_cast<size_t>(bytes);
+			tmp.bufs[p] = alloc_dev(static_cast<size_t>(bytes));
+			if (!tmp.bufs[p]) {
+				release_expert_weight(tmp);
+				return -ENOMEM;
+			}
+			added += bytes;
+		}
+
+		release_expert_weight(out);
+		out = tmp;
+		vram_bytes += added;
+		return 0;
+	}
+
+	/* S-slot FP32 device window of one per-expert bias tensor [d_out, n_experts]. */
+	int alloc_expert_bias_slots(const TensorView *tv, uint32_t d_out, uint32_t exp_end,
+	                            uint32_t slots, void *&out_buf, uint64_t &vram_bytes)
+	{
+		if (!tv)
+			return 0;
+		if (d_out == 0u || slots == 0u || tv->ndims < 2u || tv->dims[0] != d_out ||
+		    tv->dims[1] < exp_end ||
+		    (tv->type != GgmlType::F32 && tv->type != GgmlType::F16 &&
+		     tv->type != GgmlType::BF16))
+			return -EINVAL;
+		const size_t bytes = static_cast<size_t>(slots) * d_out * sizeof(float);
+		void *buf = alloc_dev(bytes);
+		if (!buf)
+			return -ENOMEM;
+		free_dev(out_buf);
+		out_buf = buf;
+		vram_bytes += bytes;
+		return 0;
+	}
+
 	int upload_conv1d_transposed(const TensorView *conv,
 				     uint32_t channels,
 				     uint32_t conv_k,
@@ -7991,6 +8147,20 @@ private:
 		for (auto &lw : layers_)
 			release_layer_weights(lw);
 		layers_.clear();
+		moe_cache_.reset();
+		moe_wave_plan_.clear();
+		moe_slice_ = ExpertSlice{};
+		cached_store_ = nullptr;
+		moe_cache_vram_bytes_ = 0u;
+		moe_host_ids_.clear();
+		moe_host_weights_.clear();
+		moe_cpu_x_.clear();
+		moe_cpu_out_.clear();
+		moe_cpu_act_scratch_.clear();
+		moe_bias_f32_.clear();
+		moe_bias_scratch_.clear();
+		moe_slice_scratch_.clear();
+		moe_cold_plane_scratch_.clear();
 		layer_start_         = 0u;
 		layer_end_           = 0u;
 		exp_start_           = 0u;
@@ -8626,6 +8796,7 @@ private:
 		free_dev(ffn_gate_buf_);
 		free_dev(ffn_up_buf_);
 		free_dev(moe_logits_buf_);
+		free_dev(moe_wave_tmp_buf_);
 		free_dev(moe_exp_ids_buf_);
 		free_dev(moe_exp_weights_buf_);
 		free_dev(moe_ones_weights_buf_);
@@ -8912,6 +9083,12 @@ private:
 			                         sizeof(float));
 			if (!moe_exp_ids_buf_ || !moe_exp_weights_buf_ || !moe_act_buf_)
 				goto oom;
+			if (moe_cache_.enabled()) {
+				moe_wave_tmp_buf_ =
+					alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
+				if (!moe_wave_tmp_buf_)
+					goto oom;
+			}
 			if (!experts_only_) {
 				moe_logits_buf_ = alloc_dev(static_cast<size_t>(cap) * cfg_.n_experts * sizeof(float));
 				if (!moe_logits_buf_)
@@ -9402,6 +9579,12 @@ private:
 			return rc;
 
 		const uint32_t d_in = (m.latent_dim > 0u) ? m.latent_dim : cfg_.d_model;
+		/* ExpertSlice::cache_slots: the MTP layer always stays fully resident (it is not part of the cached layer range). */
+		const uint32_t n_local = (m.exp_end > m.exp_start) ? (m.exp_end - m.exp_start) : 0u;
+		const uint32_t slots = moe_slice_.cache_slots;
+		const bool cached = !uploading_mtp_layer_ && slots > 0u && slots < n_local;
+		if (cached && (cfg_.is_inkling2() || m.non_gated || m.latent_dim > 0u))
+			return -ENOTSUP; /* HIP slot cache does not support Inkling 2 SiTU or non-gated/latent MoE */
 		if (m.latent_dim > 0u) {
 			if (!m.latent_down || !m.latent_up)
 				return -EINVAL;
@@ -9419,6 +9602,18 @@ private:
 			                            lw.moe_latent_up_bias)) != 0)
 				return rc;
 		}
+		uint64_t cache_bytes = 0u;
+		const auto place_experts = [&](const TensorView &tv, HipExpertWeight &out) {
+			return cached ? alloc_expert_cache_slots(tv, m.exp_start, m.exp_end, slots,
+			                                         out, cache_bytes)
+			              : upload_expert_slice(tv, m.exp_start, m.exp_end, out);
+		};
+		const auto place_bias = [&](const TensorView *tv, uint32_t d_out, void *&out) {
+			return cached ? alloc_expert_bias_slots(tv, d_out, m.exp_end, slots, out,
+			                                        cache_bytes)
+			              : upload_expert_bias_slice(tv, d_out, m.exp_start, m.exp_end,
+			                                         out);
+		};
 
 		if (m.non_gated) {
 			if ((rc = upload_expert_slice(*m.up_exps, m.exp_start, m.exp_end,
@@ -9431,38 +9626,70 @@ private:
 						       m.exp_end, lw.moe_up_exps_bias)) != 0)
 				return rc;
 		} else if (m.fused_gate_up) {
-			if ((rc = upload_expert_slice(*m.gate_up_exps, m.exp_start, m.exp_end,
-						      lw.ffn_gate_up_exps)) != 0)
+			if ((rc = place_experts(*m.gate_up_exps, lw.ffn_gate_up_exps)) != 0)
 				return rc;
 			lw.moe_fused_gate_up = true;
 			if (m.gate_up_exps_bias &&
-			    (rc = upload_expert_bias_slice(m.gate_up_exps_bias, 2u * m.d_ff_expert,
-			                                   m.exp_start, m.exp_end,
-			                                   lw.moe_gate_up_exps_bias)) != 0)
+			    (rc = place_bias(m.gate_up_exps_bias, 2u * m.d_ff_expert,
+			                     lw.moe_gate_up_exps_bias)) != 0)
 				return rc;
 		} else {
-			if ((rc = upload_expert_slice(*m.gate_exps, m.exp_start, m.exp_end, lw.ffn_gate_exps)) != 0 ||
-			    (rc = upload_expert_slice(*m.up_exps, m.exp_start, m.exp_end, lw.ffn_up_exps)) != 0)
+			if ((rc = place_experts(*m.gate_exps, lw.ffn_gate_exps)) != 0 ||
+			    (rc = place_experts(*m.up_exps, lw.ffn_up_exps)) != 0)
 				return rc;
 			if (m.exp_end > m.exp_start && lw.ffn_gate_exps.format != lw.ffn_up_exps.format)
 				return -ENOTSUP;
 			lw.moe_fused_gate_up = false;
-			if (m.gate_exps_bias &&
-			    (rc = upload_expert_bias_slice(m.gate_exps_bias, m.d_ff_expert,
-			                                   m.exp_start, m.exp_end,
-			                                   lw.moe_gate_exps_bias)) != 0)
+			if (m.gate_exps_bias && (rc = place_bias(m.gate_exps_bias, m.d_ff_expert,
+			                                         lw.moe_gate_exps_bias)) != 0)
 				return rc;
-			if (m.up_exps_bias && (rc = upload_expert_bias_slice(
-						       m.up_exps_bias, m.d_ff_expert, m.exp_start,
-						       m.exp_end, lw.moe_up_exps_bias)) != 0)
+			if (m.up_exps_bias && (rc = place_bias(m.up_exps_bias, m.d_ff_expert,
+			                                       lw.moe_up_exps_bias)) != 0)
 				return rc;
 		}
-		if ((rc = upload_expert_slice(*m.down_exps, m.exp_start, m.exp_end, lw.ffn_down_exps)) != 0)
+		if ((rc = place_experts(*m.down_exps, lw.ffn_down_exps)) != 0)
 			return rc;
 		if (m.down_exps_bias &&
-		    (rc = upload_expert_bias_slice(m.down_exps_bias, d_in, m.exp_start, m.exp_end,
-		                                   lw.moe_down_exps_bias)) != 0)
+		    (rc = place_bias(m.down_exps_bias, d_in, lw.moe_down_exps_bias)) != 0)
 			return rc;
+
+		if (cached) {
+			rc = moe_cache_.configure_layer(lw.layer_index, m.exp_start, m.exp_end,
+			                                slots);
+			if (rc != 0)
+				return rc;
+			cached_store_ = active_store_;
+			moe_cache_vram_bytes_ += cache_bytes;
+			moe_cache_.set_vram_bytes(moe_cache_vram_bytes_);
+			lw.moe_cached = true;
+			lw.moe_cache_slots = slots;
+			if (m.fused_gate_up) {
+				lw.tv_moe_gate_up = *m.gate_up_exps;
+			} else {
+				lw.tv_moe_gate = *m.gate_exps;
+				lw.tv_moe_up = *m.up_exps;
+			}
+			lw.tv_moe_down = *m.down_exps;
+			if (m.gate_up_exps_bias) {
+				lw.tv_moe_gate_up_bias = *m.gate_up_exps_bias;
+				lw.has_tv_moe_gate_up_bias = true;
+			}
+			if (m.gate_exps_bias) {
+				lw.tv_moe_gate_bias = *m.gate_exps_bias;
+				lw.has_tv_moe_gate_bias = true;
+			}
+			if (m.up_exps_bias) {
+				lw.tv_moe_up_bias = *m.up_exps_bias;
+				lw.has_tv_moe_up_bias = true;
+			}
+			if (m.down_exps_bias) {
+				lw.tv_moe_down_bias = *m.down_exps_bias;
+				lw.has_tv_moe_down_bias = true;
+			}
+			/* The registry kernels index the slot window; the real expert range stays with moe_cache_. */
+			lw.exp_start = 0u;
+			lw.exp_end = slots;
+		}
 
 		if (m.has_shared_expert) {
 			if (m.shared_non_gated) {
@@ -10050,7 +10277,10 @@ private:
 			return rc;
 		if (m.hc_head.valid && (rc = upload_mhc_block(m.hc_head, mtp_.hc_head)) != 0)
 			return rc;
-		if ((rc = upload_layer(m.layer, mtp_.layer)) != 0)
+		uploading_mtp_layer_ = true;
+		rc = upload_layer(m.layer, mtp_.layer);
+		uploading_mtp_layer_ = false;
+		if (rc != 0)
 			return rc;
 		if ((rc = upload_matrix_weight(*m.eh_proj, mtp_.eh_proj)) != 0)
 			return rc;
@@ -12635,6 +12865,270 @@ private:
 		return launch_moe_router_topk(lw, n_tokens);
 	}
 
+	/* Copies one expert's tensor planes from the store into slot `slot` of its slot-cache window. */
+	int stream_moe_expert_planes(const TensorView &tv, const HipExpertWeight &ew,
+	                             uint32_t global_expert, uint32_t slot, uint64_t &copied) const
+	{
+		WeightBundle wb{};
+		std::string err;
+		int rc = cached_store_->materialize_expert_slice(tv, global_expert,
+		                                                 moe_slice_scratch_, wb, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "%s: expert %u slice of '%s' failed: %s\n", spec_.tag,
+			             global_expert, tv.name.c_str(), err.c_str());
+			return rc;
+		}
+		if (!wb.materialized || wb.n_planes != ew.n_planes)
+			return -EINVAL;
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			if (ew.expert_stride[p] == 0u)
+				continue; /* shared plane: resident since load */
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t stride = 0u;
+			size_t off = 0u;
+			size_t len = 0u;
+			if (!pl.data ||
+			    weight_plane_expert_slice_span(pl, tv.dims[1], 0u, 1u, stride, off,
+			                                   len) != 0 ||
+			    stride != ew.expert_stride[p] || len != stride)
+				return -EINVAL;
+			rc = memcpy_async(
+				ptr_add_bytes(ew.bufs[p], static_cast<size_t>(slot) * stride),
+				pl.data + off, len, kHipMemcpyHostToDevice);
+			if (rc != 0)
+				return rc;
+			copied += len;
+		}
+		/* A transformed (non zero-copy) expert lives in moe_slice_scratch_, which the next slice overwrites. */
+		for (const auto &plane : moe_slice_scratch_) {
+			if (!plane.empty())
+				return sync_impl();
+		}
+		return 0;
+	}
+
+	/* Copies one expert's bias row (FP32 / FP16 / BF16 in the store) as FP32 into slot `slot` of its bias window. */
+	int stream_moe_expert_bias(const TensorView &tv, uint32_t d_out, void *dev_base,
+	                           uint32_t global_expert, uint32_t slot, uint64_t &copied) const
+	{
+		if (!dev_base)
+			return -EINVAL;
+		const uint8_t *ptr = nullptr;
+		size_t nbytes = 0u;
+		int rc = cached_store_->materialize_tensor(tv, moe_bias_scratch_, &ptr, &nbytes,
+		                                           nullptr);
+		if (rc != 0 || !ptr)
+			return (rc != 0) ? rc : -EINVAL;
+		const size_t row_bytes = ggml_row_nbytes(tv.type, d_out);
+		const size_t byte_off = static_cast<size_t>(global_expert) * row_bytes;
+		if (row_bytes == 0u || byte_off > nbytes || row_bytes > nbytes - byte_off)
+			return -EINVAL;
+		const size_t dst_bytes = static_cast<size_t>(d_out) * sizeof(float);
+		void *dst = ptr_add_bytes(dev_base, static_cast<size_t>(slot) * dst_bytes);
+		if (tv.type == GgmlType::F32) {
+			rc = memcpy_async(dst, ptr + byte_off, dst_bytes, kHipMemcpyHostToDevice);
+			if (rc == 0 && !moe_bias_scratch_.empty())
+				rc = sync_impl();
+		} else if (tv.type == GgmlType::F16 || tv.type == GgmlType::BF16) {
+			moe_bias_f32_.resize(d_out);
+			dequantize_row(tv.type, ptr + byte_off, d_out, moe_bias_f32_.data());
+			rc = memcpy_async(dst, moe_bias_f32_.data(), dst_bytes,
+			                  kHipMemcpyHostToDevice);
+			if (rc == 0)
+				rc = sync_impl();
+		} else {
+			return -ENOTSUP;
+		}
+		if (rc == 0)
+			copied += dst_bytes;
+		return rc;
+	}
+
+	/* Streams every tensor of one routed expert (projections and optional biases) into its cache slot. */
+	int stream_moe_expert_to_slot(const HipLayerWeights &lw, const MoeSlotUpload &up,
+	                              uint64_t &copied) const
+	{
+		copied = 0u;
+		const uint32_t d_ff =
+			(lw.moe_d_ff_expert > 0u) ? lw.moe_d_ff_expert : cfg_.d_ff_expert;
+		int rc = 0;
+		if (lw.moe_fused_gate_up) {
+			rc = stream_moe_expert_planes(lw.tv_moe_gate_up, lw.ffn_gate_up_exps,
+			                              up.global_expert, up.slot_id, copied);
+		} else {
+			rc = stream_moe_expert_planes(lw.tv_moe_gate, lw.ffn_gate_exps,
+			                              up.global_expert, up.slot_id, copied);
+			if (rc == 0)
+				rc = stream_moe_expert_planes(lw.tv_moe_up, lw.ffn_up_exps,
+				                              up.global_expert, up.slot_id, copied);
+		}
+		if (rc == 0)
+			rc = stream_moe_expert_planes(lw.tv_moe_down, lw.ffn_down_exps,
+			                              up.global_expert, up.slot_id, copied);
+		if (rc == 0 && lw.has_tv_moe_gate_up_bias)
+			rc = stream_moe_expert_bias(lw.tv_moe_gate_up_bias, 2u * d_ff,
+			                            lw.moe_gate_up_exps_bias, up.global_expert,
+			                            up.slot_id, copied);
+		if (rc == 0 && lw.has_tv_moe_gate_bias)
+			rc = stream_moe_expert_bias(lw.tv_moe_gate_bias, d_ff,
+			                            lw.moe_gate_exps_bias, up.global_expert,
+			                            up.slot_id, copied);
+		if (rc == 0 && lw.has_tv_moe_up_bias)
+			rc = stream_moe_expert_bias(lw.tv_moe_up_bias, d_ff, lw.moe_up_exps_bias,
+			                            up.global_expert, up.slot_id, copied);
+		if (rc == 0 && lw.has_tv_moe_down_bias)
+			rc = stream_moe_expert_bias(lw.tv_moe_down_bias, cfg_.d_model,
+			                            lw.moe_down_exps_bias, up.global_expert,
+			                            up.slot_id, copied);
+		return rc;
+	}
+
+	/*
+	 * Slot-cached routed experts. The router's picks come back to the host once, MoeExpertCache splits them into GPU
+	 * waves of at most S distinct experts (resident hits first) plus CPU-cold picks, and each wave streams its missing
+	 * experts into victim slots, remaps the picks to slot ids (-1 outside the wave) and runs the ordinary expert
+	 * kernels over the slot window [0, S). Everything rides one in-order stream, so a slot upload and the id remap of
+	 * the next wave never overtake the kernels of the wave before; only a CPU-cold result needs a host round trip.
+	 */
+	int run_moe_cached_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
+	                           void *x_in) const
+	{
+		void *moe_in = x_in ? x_in : x_norm_buf_;
+		const uint32_t top_k = cfg_.n_experts_used;
+		const uint32_t d = cfg_.d_model;
+		const uint32_t layer = lw.layer_index;
+		const size_t total = static_cast<size_t>(n_tokens) * top_k;
+		if (!cached_store_ || !moe_wave_tmp_buf_ || !moe_exp_ids_buf_ ||
+		    !moe_exp_weights_buf_ || !moe_in || !lw.ffn_down_exps.valid())
+			return -EINVAL;
+		if (top_k == 0u || n_tokens == 0u)
+			return launch_zero_f32(out_buf, n_tokens * d);
+
+		moe_host_ids_.resize(total);
+		moe_host_weights_.resize(total);
+		int rc = memcpy_async(moe_host_ids_.data(), moe_exp_ids_buf_,
+		                      total * sizeof(int32_t), kHipMemcpyDeviceToHost);
+		if (rc == 0)
+			rc = memcpy_async(moe_host_weights_.data(), moe_exp_weights_buf_,
+			                  total * sizeof(float), kHipMemcpyDeviceToHost);
+		if (rc == 0)
+			rc = sync_impl();
+		if (rc != 0) {
+			(void)sync_impl();
+			return rc;
+		}
+
+		MoeWavePlan &plan = moe_wave_plan_;
+		rc = moe_cache_.plan_layer_waves(layer, moe_host_ids_.data(),
+		                                 moe_host_weights_.data(), n_tokens, top_k,
+		                                 /*is_discrete=*/true, plan);
+		if (rc != 0)
+			return rc;
+		const bool has_cold = !plan.cpu_cold_entries.empty();
+		if (plan.gpu_waves.empty() && !has_cold)
+			return launch_zero_f32(out_buf, n_tokens * d);
+
+		const size_t x_bytes = static_cast<size_t>(n_tokens) * d * sizeof(float);
+		if (has_cold) {
+			/* The hidden rows are final here; the host reads them while the GPU waves run. */
+			moe_cpu_x_.resize(static_cast<size_t>(n_tokens) * d);
+			rc = memcpy_async(moe_cpu_x_.data(), moe_in, x_bytes,
+			                  kHipMemcpyDeviceToHost);
+			if (rc == 0)
+				rc = sync_impl();
+			if (rc != 0) {
+				(void)sync_impl();
+				return rc;
+			}
+		}
+
+		const size_t n_waves = plan.gpu_waves.size();
+		for (size_t w = 0u; w < n_waves; w++) {
+			const MoeGpuWave &wave = plan.gpu_waves[w];
+			if (wave.remapped_ids.size() != total) {
+				rc = -EINVAL;
+				break;
+			}
+			if (w > 0u && wave.needs_pre_sync) {
+				rc = sync_impl();
+				if (rc != 0)
+					break;
+			}
+			for (const MoeSlotUpload &up : wave.uploads) {
+				uint64_t copied = 0u;
+				rc = stream_moe_expert_to_slot(lw, up, copied);
+				if (rc != 0) {
+					/* The slot may hold a torn expert: drain the copies, then forget it. */
+					(void)sync_impl();
+					moe_cache_.invalidate_slot(layer, up.slot_id);
+					break;
+				}
+				rc = moe_cache_.commit_slot(layer, up.slot_id, up.local_expert,
+				                            copied);
+				if (rc != 0)
+					break;
+			}
+			if (rc != 0)
+				break;
+
+			/* Same stream as the previous wave's kernels: the ids buffer is not rewritten before they have read it. */
+			rc = memcpy_async(moe_exp_ids_buf_, wave.remapped_ids.data(),
+			                  total * sizeof(int32_t), kHipMemcpyHostToDevice);
+			if (rc != 0)
+				break;
+			rc = run_moe_local_experts_core(
+				lw, n_tokens, (w == 0u) ? out_buf : moe_wave_tmp_buf_, moe_in);
+			if (rc == 0 && w > 0u)
+				rc = launch_add_residual(out_buf, moe_wave_tmp_buf_, n_tokens * d);
+			if (rc != 0)
+				break;
+		}
+		if (rc != 0) {
+			(void)sync_impl(); /* the plan and scratch vectors must outlive every queued copy */
+			return rc;
+		}
+
+		if (has_cold) {
+			MoeColdLayerViews views{};
+			views.d_ff_expert = lw.moe_d_ff_expert;
+			views.fused_gate_up = lw.moe_fused_gate_up;
+			if (lw.moe_fused_gate_up) {
+				views.gate_up = &lw.tv_moe_gate_up;
+			} else {
+				views.gate = &lw.tv_moe_gate;
+				views.up = &lw.tv_moe_up;
+			}
+			views.down = &lw.tv_moe_down;
+			if (lw.has_tv_moe_gate_up_bias)
+				views.gate_up_bias = &lw.tv_moe_gate_up_bias;
+			if (lw.has_tv_moe_gate_bias)
+				views.gate_bias = &lw.tv_moe_gate_bias;
+			if (lw.has_tv_moe_up_bias)
+				views.up_bias = &lw.tv_moe_up_bias;
+			if (lw.has_tv_moe_down_bias)
+				views.down_bias = &lw.tv_moe_down_bias;
+
+			moe_cpu_out_.assign(static_cast<size_t>(n_tokens) * d, 0.0f);
+			rc = eval_moe_cold_cpu(*cached_store_, cfg_, views, moe_cpu_x_.data(),
+			                       n_tokens, plan.cpu_cold_entries.data(),
+			                       plan.cpu_cold_entries.size(), moe_cpu_out_.data(),
+			                       moe_cold_plane_scratch_, moe_cpu_act_scratch_);
+			if (rc == 0) {
+				void *dst = (n_waves == 0u) ? out_buf : moe_wave_tmp_buf_;
+				rc = memcpy_async(dst, moe_cpu_out_.data(), x_bytes,
+				                  kHipMemcpyHostToDevice);
+				if (rc == 0 && n_waves > 0u)
+					rc = launch_add_residual(out_buf, moe_wave_tmp_buf_,
+					                         n_tokens * d);
+			}
+			/* moe_cpu_out_ is a host vector: drain before it can be reused. */
+			const int src = sync_impl();
+			if (rc == 0)
+				rc = src;
+		}
+		return rc;
+	}
+
 	/*
 	 * Routed experts of the local partition into out_buf [n_tokens, d_model]. A Nemotron-H latent MoE projects the tokens down to
 	 * moe_latent_dim, runs the experts there and projects the accumulated result back up (the up bias belongs to the primary only).
@@ -12642,6 +13136,8 @@ private:
 	int run_moe_local_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
 	                          void *x_in = nullptr) const
 	{
+		if (lw.moe_cached)
+			return run_moe_cached_experts(lw, n_tokens, out_buf, x_in);
 		if (lw.moe_latent_dim == 0u)
 			return run_moe_local_experts_core(lw, n_tokens, out_buf, x_in);
 		if (!moe_lat_in_buf_ || !moe_lat_acc_buf_)
@@ -15281,6 +15777,28 @@ private:
 	mutable std::vector<uint32_t> host_lim_rows_;
 	mutable std::vector<float>    host_lim_row_wts_;
 	mutable std::vector<uint32_t> host_lim_offsets_;
+
+	/* Slot-cached routed experts (ExpertSlice::cache_slots, see HipLayerWeights::moe_cached) */
+	ExpertSlice moe_slice_{};
+	bool uploading_mtp_layer_ = false; /* the MTP layer is never slot-cached */
+	const ModelStore *cached_store_ =
+		nullptr; /* streams experts and serves CPU-cold picks; outlives the backend's weights */
+	mutable MoeExpertCache moe_cache_;
+	mutable MoeWavePlan moe_wave_plan_;
+	void *moe_wave_tmp_buf_ =
+		nullptr; /* float [scratch cap, d_model]: later waves and the CPU-cold result */
+	uint64_t moe_cache_vram_bytes_ = 0u;
+	mutable std::vector<int32_t> moe_host_ids_;
+	mutable std::vector<float> moe_host_weights_;
+	mutable std::vector<float> moe_cpu_x_;
+	mutable std::vector<float> moe_cpu_out_;
+	mutable std::vector<float> moe_cpu_act_scratch_;
+	mutable std::vector<float> moe_bias_f32_;
+	mutable std::vector<uint8_t> moe_bias_scratch_;
+	mutable std::vector<std::vector<uint8_t>>
+		moe_slice_scratch_; /* source of in-flight slot uploads */
+	mutable std::vector<std::vector<uint8_t>>
+		moe_cold_plane_scratch_; /* host-only: CPU-cold evaluation */
 
 	/* GLM-5.3-Flash kernels (glm5_ops.hip) */
 	hipFunction_t fn_glm5_hc_mix_dot_  = nullptr;
