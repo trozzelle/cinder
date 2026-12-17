@@ -136,6 +136,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/lora_ops.hip \
 	engine/kernels/eagle3_ops.hip \
 	engine/kernels/mamba2_ops.hip \
+	engine/kernels/gemma3n_ops.hip \
 	engine/kernels/r9700_ops.hip
 ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 $(DEBUG_FLAGS) -Wall -Wextra -Werror -Isrc -Iengine $(MACRDNA_METAL_CFLAGS)
 ENGINE_DEPFLAGS := -MMD -MP
@@ -826,6 +827,10 @@ $(ASAN_DIR)/test_engine_ws1c_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ws1c_hip.
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ws1c_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_ws1f_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ws1f_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ws1f_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_gemma: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gemma.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_gemma.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -1289,6 +1294,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_vision_hip \
 	$(ASAN_DIR)/test_engine_vision_ws1e_hip \
 	$(ASAN_DIR)/test_engine_ws1c_hip \
+	$(ASAN_DIR)/test_engine_ws1f_hip \
 	$(ASAN_DIR)/test_engine_vision_server \
 	$(ASAN_DIR)/test_engine_vision_ws1e_server \
 	$(ASAN_DIR)/test_engine_ws1c_server \
@@ -1483,6 +1489,7 @@ ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_ws1e_hip   := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_ws1c_hip          := ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_ws1f_hip          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_whisper_hip       := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_parakeet_hip      := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_tts_hip           := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -1507,6 +1514,7 @@ asan-cpu-run-test_engine_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_ws1e_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_ws1c_hip: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_ws1f_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_whisper_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_parakeet_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_tts_hip: $(ASAN_DIR)/test_mock_hip.dylib
@@ -1900,7 +1908,7 @@ test-engine-swa-hip: build/test_engine_swa_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_swa_hip
 test-engine-encoder-hip: build/test_engine_encoder_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_encoder_hip
-.PHONY: test-engine-gemma-hip test-engine-gemma4-hip test-engine-ws1d-hip test-engine-ws1c-hip test-engine-phi4-hip test-engine-gptoss-hip test-engine-llama4-hip
+.PHONY: test-engine-gemma-hip test-engine-gemma4-hip test-engine-ws1d-hip test-engine-ws1c-hip test-engine-ws1f-hip test-engine-phi4-hip test-engine-gptoss-hip test-engine-llama4-hip
 test-engine-gemma-hip: build/test_engine_gemma_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_gemma_hip
 test-engine-gemma4-hip: build/test_engine_gemma4_hip build/engine/r9700_ops.hsaco
@@ -1910,6 +1918,9 @@ test-engine-ws1d-hip: build/test_engine_ws1d_hip build/engine/r9700_ops.hsaco
 test-engine-ws1c-hip: build/test_engine_ws1c_hip build/test_mock_hip.dylib build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_ws1c_hip ./build/test_mock_hip.dylib
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_ws1c_hip
+test-engine-ws1f-hip: build/test_engine_ws1f_hip build/test_mock_hip.dylib build/engine/r9700_ops.hsaco
+	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_ws1f_hip ./build/test_mock_hip.dylib
+	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_ws1f_hip
 test-engine-phi4-hip: build/test_engine_phi4_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_phi4_hip
 test-engine-gptoss-hip: build/test_engine_gptoss_hip build/engine/r9700_ops.hsaco
@@ -2921,6 +2932,13 @@ build/test_engine_ws1d_hip: tests/test_engine_ws1d_hip.cpp $(ENGINE_CORE_OBJS) |
 build/test_engine_ws1c_hip: tests/test_engine_ws1c_hip.cpp tests/mock_hip.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_ws1c_hip.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_ws1f_hip: tests/test_engine_ws1f_hip.cpp tests/mock_hip.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_ws1f_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
