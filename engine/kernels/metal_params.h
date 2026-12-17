@@ -2034,7 +2034,84 @@ struct MoeExpertRelu2Params {
 	cinder_u32 pad2;
 };
 
+/* Gemma 3n AltUp / Laurel / Gaussian Top-K kernels (engine/kernels/gemma3n_ops.metal). */
+
+/* Strided row copy: dst[row(t) * dst_stride + dst_off + i] = src[t * src_stride + src_off + i]; row(t) = rows[t] when has_rows. */
+struct AltUpCopyParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d;
+	cinder_u32 src_stride;
+	cinder_u32 src_off;
+	cinder_u32 dst_stride;
+	cinder_u32 dst_off;
+	cinder_u32 has_rows;
+	cinder_u32 pad0;
+};
+
+/* dst = proj * (sqrt(mean(ref^2)) / sqrt(max(mean(proj^2), 1e-5))), stored (accumulate == 0) or added (accumulate == 1). */
+struct AltUpMagNormParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d;
+	cinder_u32 ref_stride;
+	cinder_u32 dst_stride;
+	cinder_u32 dst_off;
+	cinder_u32 accumulate;
+	cinder_u32 has_rows;
+	cinder_u32 pad0;
+};
+
+struct AltUpPredictParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d;
+	cinder_u32 p;
+	cinder_u32 active_idx;
+};
+
+struct AltUpCorrectParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d;
+	cinder_u32 p;
+	cinder_u32 active_idx;
+	cinder_u32 has_scale;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct AltUpPleAddParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d;
+	cinder_u32 p;
+	cinder_u32 has_mask;
+};
+
+struct LaurelCombineParams {
+	cinder_u32 count;
+	float inv_sqrt_2;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct GaussianTopkGegluParams {
+	cinder_u32 n_rows;
+	cinder_u32 d_ff;
+	float std_mul;
+	cinder_u32 pad0;
+};
+
 #ifndef __METAL_VERSION__
+static_assert(sizeof(AltUpCopyParams) % 16u == 0u, "AltUpCopyParams must be 16-byte multiple");
+static_assert(sizeof(AltUpMagNormParams) % 16u == 0u,
+              "AltUpMagNormParams must be 16-byte multiple");
+static_assert(sizeof(AltUpPredictParams) % 16u == 0u,
+              "AltUpPredictParams must be 16-byte multiple");
+static_assert(sizeof(AltUpCorrectParams) % 16u == 0u,
+              "AltUpCorrectParams must be 16-byte multiple");
+static_assert(sizeof(AltUpPleAddParams) % 16u == 0u, "AltUpPleAddParams must be 16-byte multiple");
+static_assert(sizeof(LaurelCombineParams) % 16u == 0u,
+              "LaurelCombineParams must be 16-byte multiple");
+static_assert(sizeof(GaussianTopkGegluParams) % 16u == 0u,
+              "GaussianTopkGegluParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
 static_assert(sizeof(EmbedParams) % 16u == 0u, "EmbedParams must be 16-byte multiple");
