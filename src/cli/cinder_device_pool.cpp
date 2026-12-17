@@ -25,6 +25,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <optional>
 #include <poll.h>
 #include <set>
 #include <sys/socket.h>
@@ -604,6 +605,7 @@ struct DevicePoolManager::Slot {
 	uint64_t          gen            = 0u;    /* fresh next_lease_gen_ per child change; guards stale leases */
 	uint32_t          active         = 0u;    /* live leases (a loading slot counts its requester) */
 	int64_t           last_used_ms   = 0;
+	std::optional<int64_t> keep_alive_override_ms; /* per-request keep_alive; reset when the child goes away */
 	uint64_t          metal_reserved = 0u;
 	uint64_t          hip_reserved   = 0u;
 	uint16_t          port           = 0u;
@@ -697,6 +699,7 @@ DevicePoolManager::Victim DevicePoolManager::begin_unload_locked(Slot &slot)
 	slot.state = SlotState::Unloading;
 	slot.gen   = ++next_lease_gen_; /* outstanding leases belong to the dying child */
 	slot.active = 0u;
+	slot.keep_alive_override_ms.reset();
 	return v;
 }
 
@@ -1322,13 +1325,41 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 
 void DevicePoolManager::release_lease(const std::string &model_id, uint64_t generation)
 {
-	std::lock_guard<std::mutex> lk(mu_);
+	std::unique_lock<std::mutex> lk(mu_);
 	Slot *s = find_locked(model_id);
 	if (!s || s->gen != generation || s->state != SlotState::Ready || s->active == 0u)
 		return; /* the child this lease belonged to is already gone */
 	--s->active;
 	s->last_used_ms = ops_.now_ms(); /* idle time counts from the end of the last request */
 	cv_.notify_all();
+	if (!shutting_down_ && s->active == 0u && s->state == SlotState::Ready && !s->cfg.pin &&
+	    s->keep_alive_override_ms.has_value() && *s->keep_alive_override_ms == 0) {
+		reap_locked(lk, {begin_unload_locked(*s)});
+		erase_drained_locked();
+	}
+}
+
+int DevicePoolManager::set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec)
+{
+	std::unique_lock<std::mutex> lk(mu_);
+	Slot *s = find_locked(model_id);
+	if (!s)
+		return -ENOENT;
+	if (s->cfg.pin || s->state == SlotState::Unloaded || s->state == SlotState::Unloading)
+		return 0;
+	if (keep_alive_sec < 0) {
+		s->keep_alive_override_ms = -1;
+	} else if (keep_alive_sec > 0) {
+		s->keep_alive_override_ms = keep_alive_sec * 1000ll;
+		s->last_used_ms           = ops_.now_ms();
+	} else {
+		s->keep_alive_override_ms = 0;
+		if (s->state == SlotState::Ready && s->active == 0u) {
+			reap_locked(lk, {begin_unload_locked(*s)});
+			erase_drained_locked();
+		}
+	}
+	return 0;
 }
 
 int DevicePoolManager::unload_model(const std::string &model_id, bool force, std::string *err)
@@ -1401,6 +1432,7 @@ void DevicePoolManager::mark_child_crashed(const std::string &model_id, pid_t fa
 	if (!s || s->state != SlotState::Ready || (failed_pid > 0 && s->pid != failed_pid))
 		return; /* unknown model, already handled, or a report about an earlier child */
 	++crashes_total_;
+	s->keep_alive_override_ms.reset();
 	reap_locked(lk, {begin_unload_locked(*s)});
 	erase_drained_locked();
 }
@@ -1417,8 +1449,13 @@ void DevicePoolManager::reap_idle_now()
 			continue;
 		bool expire = s->removed; /* dropped from the config: stop as soon as it is idle */
 		if (!expire && !s->cfg.pin) {
-			const uint32_t ttl = idle_ttl_locked(*s);
-			expire             = ttl > 0u && (now - s->last_used_ms) >= static_cast<int64_t>(ttl) * 1000;
+			if (s->keep_alive_override_ms.has_value()) {
+				const int64_t ov = *s->keep_alive_override_ms;
+				expire           = ov == 0 || (ov > 0 && (now - s->last_used_ms) >= ov);
+			} else {
+				const uint32_t ttl = idle_ttl_locked(*s);
+				expire             = ttl > 0u && (now - s->last_used_ms) >= static_cast<int64_t>(ttl) * 1000;
+			}
 		}
 		if (expire)
 			expired.push_back(begin_unload_locked(*s));
@@ -1476,6 +1513,7 @@ PoolStatusSnapshot DevicePoolManager::snapshot() const
 	snap.load_failures_total   = load_failures_total_;
 	snap.crashes_total         = crashes_total_;
 	snap.cold_load_seconds_sum = cold_load_seconds_sum_;
+	const int64_t now_ms = ops_.now_ms();
 	for (const auto &s : slots_) {
 		SlotStatus st;
 		st.id                   = s->cfg.id;
@@ -1491,6 +1529,18 @@ PoolStatusSnapshot DevicePoolManager::snapshot() const
 		st.plan_valid           = s->plan_valid;
 		st.plan                 = s->plan;
 		st.last_error           = s->last_error;
+		if (s->cfg.pin) {
+			st.effective_idle_ttl_ms = -1;
+		} else if (s->keep_alive_override_ms.has_value()) {
+			st.effective_idle_ttl_ms = *s->keep_alive_override_ms;
+		} else {
+			const uint32_t ttl       = idle_ttl_locked(*s);
+			st.effective_idle_ttl_ms = ttl > 0u ? static_cast<int64_t>(ttl) * 1000 : -1;
+		}
+		if (s->state == SlotState::Ready && st.effective_idle_ttl_ms >= 0) {
+			const int64_t elapsed = s->active > 0u ? 0 : now_ms - s->last_used_ms;
+			st.idle_remaining_ms  = std::max<int64_t>(0, st.effective_idle_ttl_ms - elapsed);
+		}
 		snap.slots.push_back(std::move(st));
 	}
 	return snap;

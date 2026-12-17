@@ -43,6 +43,7 @@ namespace cinder {
 class JsonValue;
 class SttEngine;
 class TtsEngine;
+struct OllamaKeepAlive;
 struct OllamaModelEntry;
 struct OllamaShowInfo;
 struct ThinkingTokenIds;
@@ -331,6 +332,12 @@ private:
 	uint32_t                engine_leases_     = 0u;
 	bool                    wake_requested_    = false; /* a request is waiting for the dormant engine to reload */
 	bool                    release_requested_ = false; /* POST /v1/memory/release asked the worker to unload */
+	/* Ollama keep_alive override of the idle-release policy; guarded by queue_mu_. */
+	enum class IdleOverrideMode : uint8_t { Default = 0, DurationSec = 1, Indefinite = 2, UnloadWhenIdle = 3 };
+	IdleOverrideMode        idle_override_mode_ = IdleOverrideMode::Default;
+	uint32_t                idle_override_sec_  = 0u;
+	void apply_keep_alive(const OllamaKeepAlive &ka);
+	bool handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bool chat);
 	uint64_t                release_declined_  = 0u;    /* release requests the worker refused because work arrived meanwhile */
 	uint64_t                unloads_completed_ = 0u;
 	uint64_t                phase_epoch_       = 0u;    /* bumped on every phase change, so a waiter never misses an A-B-A change */

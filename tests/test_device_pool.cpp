@@ -929,6 +929,86 @@ void test_max_loaded_slots()
 	std::printf("  [PASS] max_loaded: LRU eviction across devices, pinned slots protected\n");
 }
 
+void test_keep_alive_overrides()
+{
+	FakeCluster       c;
+	DevicePoolManager pool(c.ops());
+	init_ok(pool, make_config({make_model(c, "a", kGiB, "metal"), make_model(c, "b", kGiB, "metal"),
+				   make_model(c, "pinned", kGiB, "metal", /*pin=*/true),
+				   make_model(c, "never", kGiB, "metal", false, 0u)},
+				  /*max_loaded=*/8u, /*idle_ttl=*/60u));
+	auto state_of = [&](const char *id) { return slot_of(pool.snapshot(), id).state; };
+
+	CHECK(pool.set_slot_keep_alive("nope", 5) == -ENOENT);
+	CHECK(pool.set_slot_keep_alive("a", 5) == 0); /* Unloaded: no-op */
+	CHECK(slot_of(pool.snapshot(), "a").effective_idle_ttl_ms == 60'000);
+
+	{
+		auto l = pool.acquire("a", 0u);
+		CHECK(l.ok());
+		CHECK(slot_of(pool.snapshot(), "a").idle_remaining_ms == 60'000);
+		CHECK(pool.set_slot_keep_alive("a", 5) == 0);
+		SlotStatus st = slot_of(pool.snapshot(), "a");
+		CHECK(st.effective_idle_ttl_ms == 5'000);
+		l.lease.release();
+		c.advance(4'000);
+		CHECK(slot_of(pool.snapshot(), "a").idle_remaining_ms == 1'000);
+		pool.reap_idle_now();
+		CHECK(state_of("a") == SlotState::Ready);
+		c.advance(2'000);
+		pool.reap_idle_now();
+		CHECK(state_of("a") == SlotState::Unloaded);
+	}
+
+	/* Indefinite override beats the default TTL. */
+	{
+		auto l = pool.acquire("a", 0u);
+		CHECK(l.ok());
+		CHECK(pool.set_slot_keep_alive("a", -1) == 0);
+		l.lease.release();
+		c.advance(600'000);
+		pool.reap_idle_now();
+		SlotStatus st = slot_of(pool.snapshot(), "a");
+		CHECK(st.state == SlotState::Ready && st.effective_idle_ttl_ms < 0 && st.idle_remaining_ms == -1);
+	}
+
+	/* 0 on an idle slot unloads immediately; the override does not outlive the child. */
+	CHECK(pool.set_slot_keep_alive("a", 0) == 0);
+	CHECK(state_of("a") == SlotState::Unloaded);
+	{
+		auto l = pool.acquire("a", 0u);
+		CHECK(l.ok());
+		SlotStatus st = slot_of(pool.snapshot(), "a");
+		CHECK(st.effective_idle_ttl_ms == 60'000);
+	}
+
+	/* 0 while a lease is held: unloads when the lease drops. */
+	{
+		auto l = pool.acquire("b", 0u);
+		CHECK(l.ok());
+		CHECK(pool.set_slot_keep_alive("b", 0) == 0);
+		CHECK(state_of("b") == SlotState::Ready);
+		CHECK(slot_of(pool.snapshot(), "b").effective_idle_ttl_ms == 0);
+		l.lease.release();
+		CHECK(state_of("b") == SlotState::Unloaded);
+	}
+
+	/* Pinned slots ignore overrides; ttl=0 config slots report no deadline. */
+	{
+		auto p = pool.acquire("pinned", 0u);
+		CHECK(p.ok());
+		CHECK(pool.set_slot_keep_alive("pinned", 0) == 0);
+		SlotStatus st = slot_of(pool.snapshot(), "pinned");
+		CHECK(st.state == SlotState::Ready && st.effective_idle_ttl_ms < 0 && st.idle_remaining_ms == -1);
+		auto n = pool.acquire("never", 0u);
+		CHECK(n.ok());
+		SlotStatus ns = slot_of(pool.snapshot(), "never");
+		CHECK(ns.effective_idle_ttl_ms < 0 && ns.idle_remaining_ms == -1);
+	}
+
+	std::printf("  [PASS] keep_alive overrides: finite / indefinite / immediate unload, pinned exempt, reset on unload\n");
+}
+
 void test_idle_reaper_ttl()
 {
 	FakeCluster       c;
@@ -2355,6 +2435,7 @@ int main(int argc, char **argv)
 	test_model_too_large_and_errors();
 	test_max_loaded_slots();
 	test_idle_reaper_ttl();
+	test_keep_alive_overrides();
 	test_background_idle_reaper();
 	test_crash_recovery();
 	test_release_memory_scopes();

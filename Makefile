@@ -174,7 +174,8 @@ ENGINE_STORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/model_fit.o \
 	$(ENGINE_OBJ_DIR)/vision_preprocess.o \
 	$(ENGINE_OBJ_DIR)/audio_mel.o \
-	$(ENGINE_OBJ_DIR)/http_multipart.o
+	$(ENGINE_OBJ_DIR)/http_multipart.o \
+	$(ENGINE_OBJ_DIR)/ollama_protocol.o
 ENGINE_VISION_OBJS := \
 	$(ENGINE_OBJ_DIR)/vision_image.o \
 	$(ENGINE_OBJ_DIR)/vision_video.o \
@@ -421,7 +422,8 @@ ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_model_fit.o \
 	$(ASAN_OBJ_DIR)/engine_vision_preprocess.o \
 	$(ASAN_OBJ_DIR)/engine_audio_mel.o \
-	$(ASAN_OBJ_DIR)/engine_http_multipart.o
+	$(ASAN_OBJ_DIR)/engine_http_multipart.o \
+	$(ASAN_OBJ_DIR)/engine_ollama_protocol.o
 
 ASAN_ENGINE_CPU_OBJS := \
 	$(ASAN_ENGINE_STORE_OBJS) \
@@ -2172,6 +2174,10 @@ $(ENGINE_OBJ_DIR)/audio_vlm_cpu.o: engine/audio_vlm_cpu.cpp engine/audio_vlm_bac
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/http_multipart.o: engine/http_multipart.cpp engine/http_multipart.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/ollama_protocol.o: engine/ollama_protocol.cpp engine/ollama_protocol.h engine/json.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

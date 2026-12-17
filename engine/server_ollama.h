@@ -18,6 +18,7 @@
 #define CINDER_ENGINE_SERVER_OLLAMA_H
 
 #include "json.h"
+#include "ollama_protocol.h"
 #include "tool_call.h"
 #include "vision_config.h"
 #include "vision_image.h"
@@ -31,31 +32,6 @@
 namespace cinder
 {
 
-/* options{} of /api/chat and /api/generate. Negative / sentinel values mean "the server default". */
-struct OllamaOptions {
-	float temperature = -1.0f;
-	float top_p = -1.0f;
-	int32_t top_k = -1;
-	float min_p = -1.0f;
-	float typical_p = -1.0f;
-	float repeat_penalty = -1.0f;
-	int32_t repeat_last_n = -2;
-	float presence_penalty = 0.0f;
-	float frequency_penalty = 0.0f;
-	int64_t num_predict = 0; /* <= 0: the server default */
-	uint64_t seed = 0u;
-	bool has_seed = false;
-	std::vector<std::string> stop;
-	float xtc_probability = -1.0f;
-	float xtc_threshold = -1.0f;
-	float dry_multiplier = -1.0f;
-	float dry_base = -1.0f;
-	uint32_t dry_allowed_length = std::numeric_limits<uint32_t>::max();
-	int32_t dry_penalty_last_n = -2;
-	std::vector<std::string> dry_sequence_breakers;
-	bool has_dry_sequence_breakers = false;
-};
-
 /* The `format` field: absent / "" (free text), "json", or a JSON Schema object. */
 struct OllamaFormat {
 	enum class Kind : uint8_t {
@@ -65,27 +41,6 @@ struct OllamaFormat {
 	};
 	Kind kind = Kind::Text;
 	JsonValue schema; /* JsonSchema */
-};
-
-/* The `think` field: absent, a boolean, or an effort tier ("low" / "medium" / "high"). */
-struct OllamaThink {
-	bool present = false;
-	bool enabled = true;
-	std::string effort; /* "" unless a tier was given */
-};
-
-/*
- * Per-request `keep_alive` residency control:
- *   - !present       : inherit server / pool default
- *   - unload_now     : 0 / "0" / "0s" — unload once quiet (or immediately if idle)
- *   - indefinite     : negative number / negative duration (e.g. -1, "-1m") — keep loaded
- *   - duration_sec>0 : positive duration in whole seconds (1..31536000)
- */
-struct OllamaKeepAlive {
-	bool     present      = false;
-	bool     unload_now   = false;
-	bool     indefinite   = false;
-	uint32_t duration_sec = 0u;
 };
 
 struct OllamaChatRequest {
@@ -129,34 +84,6 @@ struct OllamaEmbedRequest {
 	int64_t dimensions = 0; /* 0: the model's full width */
 };
 
-struct OllamaPullRequest {
-	std::string model;
-	bool        stream = true;
-};
-
-struct OllamaDeleteRequest {
-	std::string model;
-};
-
-struct OllamaCopyRequest {
-	std::string source;
-	std::string destination;
-};
-
-struct OllamaCreateRequest {
-	std::string              model;
-	std::string              from;
-	std::string              system;
-	std::string              template_text;
-	bool                     stream = true;
-	OllamaOptions            options;
-	std::optional<bool>      enable_thinking;
-	std::string              reasoning_effort;
-	std::vector<std::string> adapters;
-};
-
-/* Parse a JSON `keep_alive` value (number seconds or duration string). Null leaves out.present=false. */
-int parse_ollama_keep_alive(const JsonValue &val, OllamaKeepAlive &out, std::string &err);
 
 /*
  * Each parser validates a body and fills out. Returns 0, or -EINVAL with a message naming the offending field in
@@ -177,21 +104,6 @@ int parse_ollama_embed_request(const JsonValue &body, bool legacy_single, Ollama
 /* The model name of an /api/show body ("model", or the older "name"); false when absent. */
 bool parse_ollama_show_request(const JsonValue &body, std::string &model, std::string &err);
 
-int parse_ollama_pull_request(const JsonValue &body, OllamaPullRequest &out, std::string &err);
-int parse_ollama_delete_request(const JsonValue &body, OllamaDeleteRequest &out, std::string &err);
-int parse_ollama_copy_request(const JsonValue &body, OllamaCopyRequest &out, std::string &err);
-int parse_ollama_create_request(const JsonValue &body, OllamaCreateRequest &out, std::string &err);
-
-/* {"status": status} */
-std::string format_ollama_status(const std::string &status);
-/* {"status": status[, "digest": digest][, "total": total, "completed": completed]} */
-std::string format_ollama_pull_status(const std::string &status,
-                                      const std::string &digest = "",
-                                      uint64_t total = 0u,
-                                      uint64_t completed = 0u);
-
-/* {"error": msg} */
-std::string format_ollama_error(const std::string &msg);
 /* {"version": ver} */
 std::string format_ollama_version(const std::string &ver);
 /* Built-in Cinder version string (compiled into server_ollama.o from CINDER_VERSION_STRING). */
@@ -231,8 +143,6 @@ struct OllamaShowInfo {
 };
 std::string format_ollama_show(const OllamaShowInfo &info);
 
-/* "2026-12-12T01:02:03.456789012Z" for a Unix time in nanoseconds (UTC). */
-std::string format_ollama_timestamp(int64_t unix_ns);
 
 /* The timings of a finished generation, all durations in nanoseconds. */
 struct OllamaTimings {

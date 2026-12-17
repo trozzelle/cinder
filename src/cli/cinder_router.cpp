@@ -9,11 +9,13 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_models.h"
 #include "json.h"
+#include "ollama_protocol.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -865,6 +867,16 @@ std::string format_rfc3339_utc(std::time_t t)
 	std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", tm.tm_year + 1900,
 	              tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 	return buf;
+}
+
+/* Value for DevicePoolManager::set_slot_keep_alive(). */
+int64_t router_keep_alive_pool_sec(const OllamaKeepAlive &ka)
+{
+	if (ka.unload_now)
+		return 0;
+	if (ka.indefinite)
+		return -1;
+	return static_cast<int64_t>(ka.duration_sec);
 }
 
 bool ends_with_ci(std::string_view s, std::string_view suffix)
@@ -2246,6 +2258,15 @@ void CinderRouterServer::handle_connection(int client_fd)
 				item["context_length"] = ctx_len;
 			item["digest"] = "";
 			item["details"] = make_ollama_details(fmt);
+			if (sl.idle_remaining_ms >= 0) {
+				const int64_t wall_now_ns =
+					std::chrono::duration_cast<std::chrono::nanoseconds>(
+						std::chrono::system_clock::now().time_since_epoch())
+						.count();
+				const int64_t exp_ns = wall_now_ns + sl.idle_remaining_ms * 1000000ll;
+				item["expires_at"] =
+					format_rfc3339_utc(static_cast<std::time_t>(exp_ns / 1000000000ll));
+			}
 			models.push_back(std::move(item));
 		}
 		JsonValue root = JsonValue::make_object();
@@ -3019,6 +3040,84 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 	}
 
+	const bool is_ollama_keep_alive_path =
+		req.path == "/api/chat" || req.path == "/api/generate" || req.path == "/api/embed" ||
+		req.path == "/api/embeddings";
+	OllamaKeepAlive keep_alive;
+	bool            body_mutated = false;
+	if (is_ollama_keep_alive_path && req_json.is_object()) {
+		if (const JsonValue *kv = req_json.find("keep_alive")) {
+			std::string ka_err;
+			if (parse_ollama_keep_alive(*kv, keep_alive, ka_err) != 0) {
+				send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+				                    "invalid_keep_alive", "invalid_request_error", ka_err,
+				                    cors.allow_origin, cors.vary);
+				return;
+			}
+			req_json.as_object().erase("keep_alive");
+			body_mutated = true;
+		}
+		bool lifecycle_only = false;
+		if (req.path == "/api/chat") {
+			const JsonValue *msgs = req_json.find("messages");
+			lifecycle_only = !msgs || msgs->is_null() || (msgs->is_array() && msgs->as_array().empty());
+		} else if (req.path == "/api/generate") {
+			const JsonValue *pr = req_json.find("prompt");
+			const JsonValue *im = req_json.find("images");
+			const bool no_prompt = !pr || pr->is_null() || (pr->is_string() && pr->as_string().empty());
+			const bool no_images = !im || im->is_null() || (im->is_array() && im->as_array().empty());
+			lifecycle_only = no_prompt && no_images;
+		}
+		if (lifecycle_only) {
+			const bool unload = keep_alive.unload_now;
+			if (unload) {
+				pool_->set_slot_keep_alive(canonical_id, 0);
+			} else {
+				AcquireResult pre =
+					pool_->acquire(canonical_id, saturate_sec_to_ms(cfg.load_wait_timeout_sec));
+				if (!pre.ok()) {
+					int status = 503;
+					const char *anth_type = "overloaded_error";
+					if (pre.error == AcquireError::NotFound) {
+						status    = 404;
+						anth_type = "not_found_error";
+					} else if (pre.error == AcquireError::LoadFailed) {
+						status    = 502;
+						anth_type = "api_error";
+					}
+					send_error_envelope(client_fd, status, err_env, "server_error",
+					                    acquire_error_name(pre.error), anth_type, pre.message,
+					                    cors.allow_origin, cors.vary);
+					return;
+				}
+				if (keep_alive.present)
+					pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive));
+			}
+			const JsonValue *sv = req_json.find("stream");
+			const bool       streaming = !(sv && sv->is_bool() && !sv->as_bool());
+			const std::string ts = format_rfc3339_utc(std::time(nullptr));
+			JsonValue         resp = JsonValue::make_object();
+			resp["model"]       = requested_model.empty() ? canonical_id : requested_model;
+			resp["created_at"]  = ts;
+			if (req.path == "/api/chat") {
+				JsonValue msg = JsonValue::make_object();
+				msg["role"]    = "assistant";
+				msg["content"] = "";
+				resp["message"] = std::move(msg);
+			} else {
+				resp["response"] = "";
+			}
+			resp["done"]        = true;
+			resp["done_reason"] = unload ? "unload" : "load";
+			std::string payload = json_stringify(resp);
+			if (streaming)
+				payload += "\n";
+			send_http_response(client_fd, 200, streaming ? "application/x-ndjson" : "application/json",
+			                   payload, cors.allow_origin, cors.vary);
+			return;
+		}
+	}
+
 	const std::string target_child_model =
 		selected_lora.empty() ? canonical_id : (canonical_id + ":" + selected_lora);
 	const bool need_model_rewrite =
@@ -3036,7 +3135,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			dialect = ProfileApiDialect::OllamaGenerate;
 		apply_profile_overlay(*profile_copy, target_child_model, dialect, req_json);
 		outbound_body = json_dumps_python(req_json, JsonDumpsOptions{.compact = true});
-	} else if (need_model_rewrite || injected_responses_model) {
+	} else if (need_model_rewrite || injected_responses_model || body_mutated) {
 		req_json[model_field_key] = target_child_model;
 		outbound_body = json_dumps_python(req_json, JsonDumpsOptions{.compact = true});
 	} else {
@@ -3064,6 +3163,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 		send_response_not_found(client_fd, cors.allow_origin, cors.vary);
 		return;
 	}
+	if (keep_alive.present)
+		pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive));
 
 	forward_http_to_child(client_fd, cors, canonical_id, acq, req.path, req.method, req.target,
 	                      req.headers, outbound_content_type, outbound_body, need_model_rewrite,
