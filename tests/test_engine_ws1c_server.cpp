@@ -960,6 +960,18 @@ void test_scratch_estimate(const fs::path &dir)
 		      "primary scratch includes full Mamba-2 hy_* buffers");
 		CHECK(est(nem, false, false, 256u) > est(nem, false),
 		      "scratch grows with prefill_chunk");
+
+		/* Non-gated ReLU^2 / latent MoE scratch is budgeted on Scalar matmul_path too */
+		EngineOptions scalar_opts = opts;
+		scalar_opts.matmul_path = MatmulPath::Scalar;
+		ModelConfig gated_same = nem;
+		gated_same.moe_latent_size = 0u;
+		gated_same.moe_ffn_act = FfnActivation::SwiGlu;
+		CHECK(estimate_scratch_vram_bytes(nem, scalar_opts, true, false, ctx) >
+		              estimate_scratch_vram_bytes(gated_same, scalar_opts, true, false,
+		                                          ctx) +
+		                      lat,
+		      "ReLU^2 / latent MoE per-expert scratch is budgeted on Scalar path");
 	}
 
 	/* ShortConv: in_w = 3d, conv_w = d, y_w = d; Mamba-2 dims must not leak in */
@@ -1002,7 +1014,7 @@ int main(int argc, char **argv)
 		{"nemotron_h", write_nemotron_h, true, false},
 		{"lfm2_moe", write_lfm2_moe, true, true},
 		{"granite_hybrid", write_granite_hybrid, true, false},
-		{"bamba", write_bamba, false, false},
+		{"bamba", write_bamba, false, true},
 	};
 	for (const Family &f : families)
 		test_family(f, tmp.path);

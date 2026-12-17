@@ -993,10 +993,17 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 		if (cfg.moe_latent_size > 0u)
 			bytes += 2ull * cap * cfg.moe_latent_size * sizeof(float);
 
-		if (cfg.swiglu_limit > 0.0f) {
-			/* Clamped-SwiGLU experts run one expert at a time (HipBackend::moe_limit_scratch_wanted). */
-			bytes += cap * (d + 3ull * cfg.d_ff_expert) * sizeof(float);
+		if (cfg.swiglu_limit > 0.0f || cfg.moe_latent_size > 0u ||
+		    cfg.moe_ffn_act == FfnActivation::ReLU2) {
+			/* Clamped-SwiGLU, non-gated ReLU^2, and latent MoE experts take the per-expert
+			 * path on every matmul_path (HipBackend::moe_limit_scratch_wanted); Metal non-gated
+			 * ReLU^2 experts additionally allocate cap * top_k * (2 * d_ff_expert + 1) floats. */
+			const uint64_t exp_in_d = std::max<uint64_t>(d, cfg.moe_latent_size);
+			bytes += cap * (exp_in_d + 3ull * cfg.d_ff_expert) * sizeof(float);
 			bytes += cap * top_k * (sizeof(uint32_t) + sizeof(float));
+			if (cfg.moe_ffn_act == FfnActivation::ReLU2)
+				bytes += cap * top_k * (2ull * cfg.d_ff_expert + 1ull) *
+				         sizeof(float);
 		} else if (opts.matmul_path != MatmulPath::Scalar) {
 			/* Token-grouped MoE prefill scratch: sorted activations + index maps, the worst-case
 			 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
