@@ -568,6 +568,9 @@ inline void *slot_ptr(void *base, uint32_t slot_id, size_t stride)
 	return base ? ptr_add_bytes(base, static_cast<size_t>(slot_id) * stride) : nullptr;
 }
 
+/* Mamba-2 SSM kernels: (head, row) waves per 256-thread block (kMamba2RowsPerBlock in mamba2_ops.hip) */
+constexpr uint32_t kMamba2RowsPerBlock = 8u;
+
 constexpr uint32_t kMaxSplitK         = 32u;
 constexpr uint32_t kMaxGqaSplitK      = 64u;
 constexpr uint32_t kSplitKMinSeq      = 512u;
@@ -629,6 +632,36 @@ constexpr uint32_t kKdaSubBatch     = 512u;   /* tokens per KDA scratch pass (a 
 
 /* Decompressed prefill keeps at most this many bytes of per-head k_nope | v (and latent rows) resident per key chunk. */
 constexpr size_t kMlaPrefillScratchBytes = size_t{192} << 20;
+
+/*
+ * 0, or -ENOTSUP when the Mamba-2 / ShortConv / non-gated FFN kernels cannot serve the model: Mamba-2 keeps one SSM
+ * state row in kMamba2StateRegs registers per lane (d_state <= 256), and the decoder's non-gated FFN activation is ReLU^2.
+ * Checked before any device state changes.
+ */
+int validate_hybrid_support(const char *tag, const ModelConfig &cfg,
+                            const ModelWeightManifest &manifest)
+{
+	if (manifest.has_any_mamba2 && (cfg.ssm_key_dim > 256u || cfg.ssm_val_dim == 0u)) {
+		std::fprintf(stderr,
+		             "%s: Mamba-2 d_state=%u exceeds the supported 256 (head_dim=%u)\n",
+		             tag, cfg.ssm_key_dim, cfg.ssm_val_dim);
+		return -ENOTSUP;
+	}
+	if (!cfg.is_bidirectional()) {
+		const bool dense_bad = ffn_activation_is_non_gated(cfg.ffn_act) &&
+		                       cfg.ffn_act != FfnActivation::ReLU2;
+		const bool moe_bad = cfg.is_moe() && ffn_activation_is_non_gated(cfg.moe_ffn_act) &&
+		                     cfg.moe_ffn_act != FfnActivation::ReLU2;
+		if (dense_bad || moe_bad) {
+			std::fprintf(stderr,
+			             "%s: decoder non-gated FFN activation other than ReLU^2 is "
+			             "not supported\n",
+			             tag);
+			return -ENOTSUP;
+		}
+	}
+	return 0;
+}
 
 /* 0, or -ENOTSUP when the MLA / GLM-5.3 kernels cannot serve the model; checked before any device state changes. */
 int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &manifest)
@@ -792,6 +825,21 @@ struct HipLayerWeights {
 	void     *ssm_conv1d_w = nullptr;
 	void     *ssm_norm_w   = nullptr;
 
+	/* Mamba-2 (Nemotron-H, Granite 4.0 Hybrid, Bamba): shares ssm_out / ssm_dt_bias / ssm_a / ssm_conv1d_w / ssm_norm_w above */
+	HipWeight ssm_in; /* [d_model -> d_inner + conv_dim + n_heads]: [z | xBC | dt] */
+	void *ssm_in_bias = nullptr;
+	void *ssm_conv1d_bias = nullptr;
+	void *ssm_d = nullptr; /* float [n_heads] */
+	void *ssm_out_bias = nullptr;
+
+	/* LFM2 ShortConv */
+	HipWeight sc_in; /* [d_model -> 3 * d_model]: [B | C | x] */
+	HipWeight sc_out;
+	void *sc_in_bias = nullptr;
+	void *sc_conv_w = nullptr; /* float [d_model][l_cache] */
+	void *sc_conv_bias = nullptr;
+	void *sc_out_bias = nullptr;
+
 	/* DeepSeek-family MLA: replaces the GQA projections above (attn_output / attn_output_bias are shared) */
 	bool      is_mla     = false;
 	bool      mla_q_lora = false;
@@ -852,7 +900,17 @@ struct HipLayerWeights {
 	void *moe_gate_up_exps_bias = nullptr; /* [n_local * 2 * d_ff_expert] FP32 (optional) */
 	void *moe_gate_exps_bias = nullptr;    /* [n_local * d_ff_expert] FP32 (optional) */
 	void *moe_up_exps_bias = nullptr;      /* [n_local * d_ff_expert] FP32 (optional) */
-	void *moe_down_exps_bias = nullptr;    /* [n_local * d_model] FP32 (optional) */
+	void *moe_down_exps_bias =
+		nullptr; /* [n_local * d_in] FP32 (optional); d_in = moe_latent_dim or d_model */
+	bool moe_non_gated = false; /* 2-matrix ReLU^2 experts: ffn_up_exps + ffn_down_exps only */
+	bool shared_non_gated =
+		false; /* 2-matrix ReLU^2 shared expert: ffn_up_shexp + ffn_down_shexp */
+	uint32_t moe_latent_dim = 0u; /* Nemotron-H latent MoE width (0 = experts run at d_model) */
+	HipWeight moe_latent_down;    /* [d_model -> moe_latent_dim] */
+	HipWeight moe_latent_up;      /* [moe_latent_dim -> d_model] */
+	void *moe_latent_down_bias = nullptr;
+	void *moe_latent_up_bias =
+		nullptr; /* primary only: an experts_only worker serves the bare projection */
 
 	/* GLM-5.3 generalized mHC sites (attention / FFN); the layer norms above stay in use */
 	HipGlm5Hc glm5_hc_attn;
@@ -1236,6 +1294,9 @@ public:
 		rc = resolve_encoder_kernels();
 		if (rc != 0)
 			return rc;
+		rc = resolve_hybrid_kernels();
+		if (rc != 0)
+			return rc;
 
 		dummy_buf_           = alloc_zero_dev(16u);
 		batch_slots_buf_     = alloc_zero_dev(static_cast<size_t>(kMaxVerifyBatchItems) * sizeof(uint32_t));
@@ -1378,16 +1439,9 @@ public:
 		rc = validate_mla_support(cfg, manifest);
 		if (rc != 0)
 			return rc;
-		if (manifest.has_any_mamba2 || manifest.has_any_shortconv ||
-		    cfg.single_sublayer_blocks || cfg.has_residual_scale() ||
-		    cfg.ffn_act == FfnActivation::ReLU2 ||
-		    cfg.moe_ffn_act == FfnActivation::ReLU2 || cfg.moe_latent_size > 0u) {
-			std::fprintf(stderr,
-			             "HipBackend: Mamba-2 / ShortConv / ReLU^2 / latent MoE / "
-			             "single-sublayer / residual_scale models are not yet "
-			             "supported on HIP\n");
-			return -ENOTSUP;
-		}
+		rc = validate_hybrid_support(spec_.tag, cfg, manifest);
+		if (rc != 0)
+			return rc;
 
 		rc = bind_thread();
 		if (rc != 0)
@@ -1424,6 +1478,8 @@ public:
 		max_seq_len_         = 0u;
 		has_any_full_        = manifest.has_any_full;
 		has_any_linear_      = manifest.has_any_linear;
+		has_any_mamba2_ = manifest.has_any_mamba2;
+		has_any_shortconv_ = manifest.has_any_shortconv;
 		has_any_gate_        = manifest.has_any_gate;
 		has_any_moe_         = manifest.has_any_moe;
 		has_any_shexp_       = manifest.has_any_shexp;
@@ -1792,9 +1848,18 @@ public:
 					ld.head_dim = cfg_.uses_mla() ? cfg_.mla.kv_row_elems()
 					                              : cfg_.head_dim_for_layer(gl);
 					ld.kv_source_layer = cfg_.kv_source_layer(gl);
-					if (lw.kind == LayerKind::LinearAttention) {
+					if (lw.kind == LayerKind::LinearAttention ||
+					    lw.kind == LayerKind::Mamba2) {
 						ld.conv_bytes = conv_b;
 						ld.s_elems    = s_b / sizeof(float);
+					} else if (lw.kind == LayerKind::ShortConv) {
+						ld.conv_bytes =
+							static_cast<size_t>(cfg_.d_model) *
+							(cfg_.shortconv_l_cache > 1u
+						                 ? cfg_.shortconv_l_cache - 1u
+						                 : 0u) *
+							sizeof(float);
+						ld.s_elems = 0u;
 					} else if (lw.kind == LayerKind::KdaLinearAttention) {
 						ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
 						ld.s_elems    = cfg_.glm5.kda.delta_state_elems();
@@ -3802,9 +3867,14 @@ public:
 			if (rc != 0)
 				return rc;
 		} else {
-			rc = run_pre_ffn_norm(lw, n_tokens);
-			if (rc != 0)
-				return rc;
+			/* A single-sublayer mixer block ended with its own residual; an FFN-only block reads the attn_norm output */
+			if (cfg_.single_sublayer_blocks && !layer_kind_is_ffn_only(lw.kind))
+				return 0;
+			if (!layer_kind_is_ffn_only(lw.kind)) {
+				rc = run_pre_ffn_norm(lw, n_tokens);
+				if (rc != 0)
+					return rc;
+			}
 			if (!lw.is_moe)
 				return 0;
 			rc = run_moe_router_logits_and_topk(lw, x_norm_buf_, n_tokens, proj_buf_);
@@ -3877,6 +3947,8 @@ public:
 			return -EINVAL;
 
 		const auto &lw = layers_[layer - layer_start_];
+		if (cfg_.single_sublayer_blocks && !layer_kind_is_ffn_only(lw.kind))
+			return 0; /* mixer-only block: nothing to add, finish applies no residual */
 		if (lw.is_moe) {
 			int rc = run_moe_local_experts(lw, n_tokens, proj_buf_);
 			if (rc != 0)
@@ -4012,7 +4084,10 @@ public:
 				return rc;
 		}
 
-		rc = run_post_ffn_residual(lw, n_tokens, proj_buf_);
+		/* A single-sublayer mixer block already added its residual in begin */
+		rc = (cfg_.single_sublayer_blocks && !layer_kind_is_ffn_only(lw.kind))
+		             ? 0
+		             : run_post_ffn_residual(lw, n_tokens, proj_buf_);
 		if (rc == 0 && lw.has_gemma4_ple)
 			rc = run_gemma4_ple_layer(layer - layer_start_, lw, n_tokens,
 			                          split_batched_);
@@ -6011,6 +6086,28 @@ private:
 		return 0;
 	}
 
+	/* Mamba-2 / ShortConv hybrid kernels (mamba2_ops.hip), required like every other core kernel. */
+	int resolve_hybrid_kernels()
+	{
+		static const KernelSpec kHybridSpecs[] = {
+			{"mamba2_conv1d_silu_f32", &HipBackend::fn_m2_conv_},
+			{"mamba2_decode_ssm_f32", &HipBackend::fn_m2_ssm_f32_},
+			{"mamba2_decode_ssm_bf16", &HipBackend::fn_m2_ssm_bf16_},
+			{"mamba2_prefill_ssd_chunk_f32", &HipBackend::fn_m2_ssd_f32_},
+			{"mamba2_prefill_ssd_chunk_bf16", &HipBackend::fn_m2_ssd_bf16_},
+			{"mamba2_gated_rmsnorm_f32", &HipBackend::fn_m2_gated_norm_},
+			{"shortconv_fused_f32", &HipBackend::fn_sc_fused_},
+			{"relu2_f32", &HipBackend::fn_relu2_},
+			{"residual_add_scaled_f32", &HipBackend::fn_add_scaled_},
+		};
+		for (const auto &spec : kHybridSpecs) {
+			const int rc = get_kernel(spec.name, this->*(spec.slot));
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
 	/* The DFlash2 drafter kernels are optional: an HSACO without them only loses the DFlash2 drafter. */
 	void resolve_dflash2_kernels()
 	{
@@ -7180,7 +7277,8 @@ private:
 	{
 		if (cfg_.use_layer_norm || cfg_.parallel_attn_ffn || l + 1u >= layer_end ||
 		    lw.glm5_hc_ffn.valid || lw.hc_ffn.valid || lw.has_gemma4_ple ||
-		    lw.layer_output_scale != 1.0f)
+		    lw.layer_output_scale != 1.0f || cfg_.has_residual_scale() ||
+		    cfg_.single_sublayer_blocks)
 			return nullptr;
 		const HipLayerWeights &nlw = layers_[(l + 1u) - layer_start_];
 		if (nlw.has_ple || nlw.glm5_hc_attn.valid || nlw.hc_attn.valid || !nlw.attn_norm_w)
@@ -7766,6 +7864,21 @@ private:
 		free_dev(lw.ssm_a);
 		free_dev(lw.ssm_conv1d_w);
 		free_dev(lw.ssm_norm_w);
+		release_weight(lw.ssm_in);
+		free_dev(lw.ssm_in_bias);
+		free_dev(lw.ssm_conv1d_bias);
+		free_dev(lw.ssm_d);
+		free_dev(lw.ssm_out_bias);
+		release_weight(lw.sc_in);
+		release_weight(lw.sc_out);
+		free_dev(lw.sc_in_bias);
+		free_dev(lw.sc_conv_w);
+		free_dev(lw.sc_conv_bias);
+		free_dev(lw.sc_out_bias);
+		release_weight(lw.moe_latent_down);
+		release_weight(lw.moe_latent_up);
+		free_dev(lw.moe_latent_down_bias);
+		free_dev(lw.moe_latent_up_bias);
 		release_weight(lw.ple_key);
 		release_weight(lw.ple_value);
 		free_dev(lw.ple_key_norm_w);
@@ -7887,6 +8000,8 @@ private:
 		has_head_            = false;
 		has_any_full_        = false;
 		has_any_linear_      = false;
+		has_any_mamba2_ = false;
+		has_any_shortconv_ = false;
 		has_any_gate_        = false;
 		has_any_moe_         = false;
 		has_any_shexp_       = false;
@@ -8370,11 +8485,20 @@ private:
 					return -EIO;
 				st.dsa_pooled.assign(ns, 0u);
 			}
+		} else if (layer_kind_is_ffn_only(lw.kind)) {
+			/* MlpOnly / MoeOnly: stateless */
 		} else {
 			size_t s_elems = 0u;
 			if (lw.kind == LayerKind::KdaLinearAttention) {
 				st.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
 				s_elems       = cfg_.glm5.kda.delta_state_elems();
+			} else if (lw.kind == LayerKind::ShortConv) {
+				const size_t sc_hist =
+					(cfg_.shortconv_l_cache > 1u)
+						? static_cast<size_t>(cfg_.shortconv_l_cache - 1u)
+						: 0u;
+				st.conv_bytes =
+					static_cast<size_t>(cfg_.d_model) * sc_hist * sizeof(float);
 			} else {
 				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
 							 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
@@ -8482,6 +8606,11 @@ private:
 		free_dev(attn_out_buf_);
 		free_dev(enc_gu_buf_);
 		free_dev(enc_type_ids_buf_);
+		free_dev(hy_proj_buf_);
+		free_dev(hy_conv_buf_);
+		free_dev(hy_y_buf_);
+		free_dev(moe_lat_in_buf_);
+		free_dev(moe_lat_acc_buf_);
 		free_dev(lin_qkv_buf_);
 		free_dev(lin_qkv_conv_buf_);
 		free_dev(lin_z_buf_);
@@ -8702,6 +8831,8 @@ private:
 		    dsa_scores_max_blk_ >= need_dsa_blk &&
 		    (kda_raw_buf_ != nullptr || !kda_scratch_wanted()) &&
 		    (moe_lim_x_buf_ != nullptr || !moe_limit_scratch_wanted()) &&
+		    (hy_proj_buf_ != nullptr || !hybrid_scratch_wanted()) &&
+		    (moe_lat_in_buf_ != nullptr || moe_latent_max_dim() == 0u) &&
 		    (enc_gu_buf_ != nullptr || !needs_fused_gate_up_buf()) &&
 		    (fused_qkv_buf_ != nullptr || !needs_fused_qkv_buf()) &&
 		    (enc_type_ids_buf_ != nullptr || !enc_type_ids_wanted()) &&
@@ -8805,7 +8936,9 @@ private:
 			}
 			if (moe_limit_scratch_wanted()) {
 				/* clamped-SwiGLU experts run one at a time over the tokens routed to them (run_moe_limited_experts) */
-				moe_lim_x_buf_    = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
+				moe_lim_x_buf_ = alloc_dev(
+					static_cast<size_t>(cap) *
+					std::max<size_t>(d, moe_latent_max_dim()) * sizeof(float));
 				moe_lim_g_buf_ = alloc_dev(static_cast<size_t>(cap) * 2u *
 				                           d_ff_exp * sizeof(float));
 				moe_lim_u_buf_ = alloc_dev(static_cast<size_t>(cap) * d_ff_exp *
@@ -9010,6 +9143,35 @@ private:
 				goto oom;
 			qsa_scores_max_blk_ = max_blk;
 			qsa_sel_max_blk_    = max_sel;
+		}
+
+		if (hybrid_scratch_wanted()) {
+			/* Mamba-2 in_proj rows [z | xBC | dt] / ShortConv [B | C | x]; convolved xBC (reused for the gated norm); mixer y */
+			const size_t in_w = std::max<size_t>(
+				has_any_mamba2_ ? static_cast<size_t>(cfg_.ssm_inner_dim) +
+							  cfg_.ssm_qkv_dim + cfg_.ssm_val_heads
+						: 0u,
+				has_any_shortconv_ ? 3u * d : 0u);
+			const size_t conv_w =
+				std::max<size_t>(has_any_mamba2_ ? cfg_.ssm_qkv_dim : 0u,
+			                         has_any_shortconv_ ? d : 0u);
+			const size_t y_w =
+				std::max<size_t>(has_any_mamba2_ ? cfg_.ssm_inner_dim : 0u,
+			                         has_any_shortconv_ ? d : 0u);
+			hy_proj_buf_ = alloc_dev(static_cast<size_t>(cap) * in_w * sizeof(float));
+			hy_conv_buf_ = alloc_dev(static_cast<size_t>(cap) * conv_w * sizeof(float));
+			hy_y_buf_ = alloc_dev(static_cast<size_t>(cap) * y_w * sizeof(float));
+			if (!hy_proj_buf_ || !hy_conv_buf_ || !hy_y_buf_)
+				goto oom;
+		}
+
+		if (moe_latent_max_dim() > 0u) {
+			const size_t lat = moe_latent_max_dim();
+			moe_lat_in_buf_ = alloc_dev(static_cast<size_t>(cap) * lat * sizeof(float));
+			moe_lat_acc_buf_ =
+				alloc_dev(static_cast<size_t>(cap) * lat * sizeof(float));
+			if (!moe_lat_in_buf_ || !moe_lat_acc_buf_)
+				goto oom;
 		}
 
 		if (!experts_only_ && has_any_linear_) {
@@ -9239,7 +9401,36 @@ private:
 		                                                 lw.ffn_post_norm_2_w)) != 0)
 			return rc;
 
-		if (m.fused_gate_up) {
+		const uint32_t d_in = (m.latent_dim > 0u) ? m.latent_dim : cfg_.d_model;
+		if (m.latent_dim > 0u) {
+			if (!m.latent_down || !m.latent_up)
+				return -EINVAL;
+			lw.moe_latent_dim = m.latent_dim;
+			if ((rc = upload_matrix_weight(*m.latent_down, lw.moe_latent_down)) != 0 ||
+			    (rc = upload_matrix_weight(*m.latent_up, lw.moe_latent_up)) != 0)
+				return rc;
+			if (m.latent_down_bias &&
+			    (rc = upload_f32_tensor(m.latent_down_bias, m.latent_dim,
+			                            lw.moe_latent_down_bias)) != 0)
+				return rc;
+			/* An experts_only worker serves the bare up projection; the primary adds the bias once. */
+			if (!experts_only_ && m.latent_up_bias &&
+			    (rc = upload_f32_tensor(m.latent_up_bias, cfg_.d_model,
+			                            lw.moe_latent_up_bias)) != 0)
+				return rc;
+		}
+
+		if (m.non_gated) {
+			if ((rc = upload_expert_slice(*m.up_exps, m.exp_start, m.exp_end,
+			                              lw.ffn_up_exps)) != 0)
+				return rc;
+			lw.moe_non_gated = true;
+			lw.moe_fused_gate_up = false;
+			if (m.up_exps_bias && (rc = upload_expert_bias_slice(
+						       m.up_exps_bias, m.d_ff_expert, m.exp_start,
+						       m.exp_end, lw.moe_up_exps_bias)) != 0)
+				return rc;
+		} else if (m.fused_gate_up) {
 			if ((rc = upload_expert_slice(*m.gate_up_exps, m.exp_start, m.exp_end,
 						      lw.ffn_gate_up_exps)) != 0)
 				return rc;
@@ -9269,12 +9460,16 @@ private:
 		if ((rc = upload_expert_slice(*m.down_exps, m.exp_start, m.exp_end, lw.ffn_down_exps)) != 0)
 			return rc;
 		if (m.down_exps_bias &&
-		    (rc = upload_expert_bias_slice(m.down_exps_bias, cfg_.d_model, m.exp_start,
-		                                   m.exp_end, lw.moe_down_exps_bias)) != 0)
+		    (rc = upload_expert_bias_slice(m.down_exps_bias, d_in, m.exp_start, m.exp_end,
+		                                   lw.moe_down_exps_bias)) != 0)
 			return rc;
 
 		if (m.has_shared_expert) {
-			if (m.shared_fused_gate_up) {
+			if (m.shared_non_gated) {
+				if ((rc = upload_matrix_weight(*m.shared_up, lw.ffn_up_shexp)) != 0)
+					return rc;
+				lw.shared_non_gated = true;
+			} else if (m.shared_fused_gate_up) {
 				if ((rc = upload_matrix_split_rows(*m.shared_gate_up, m.d_ff_shared, m.d_ff_shared,
 								   lw.ffn_gate_shexp, lw.ffn_up_shexp)) != 0)
 					return rc;
@@ -9479,6 +9674,55 @@ private:
 				return rc;
 		}
 		lw.has_dsa = true;
+		return 0;
+	}
+
+	/* Mamba-2 mixer weights: matrices through the quant registry, vectors FP32, conv taps [channel][tap] like the oracle. */
+	int upload_mamba2(const Mamba2WeightManifest &a, HipLayerWeights &lw)
+	{
+		const size_t in_proj_dim = static_cast<size_t>(cfg_.ssm_inner_dim) +
+		                           cfg_.ssm_qkv_dim + cfg_.ssm_val_heads;
+		int rc = 0;
+		if ((rc = upload_matrix_weight(*a.in_proj, lw.ssm_in)) != 0 ||
+		    (rc = upload_matrix_weight(*a.out, lw.ssm_out)) != 0 ||
+		    (rc = upload_f32_tensor(a.dt_bias, cfg_.ssm_val_heads, lw.ssm_dt_bias)) != 0 ||
+		    (rc = upload_f32_tensor(a.ssm_a, cfg_.ssm_val_heads, lw.ssm_a)) != 0 ||
+		    (rc = upload_f32_tensor(a.ssm_d, cfg_.ssm_val_heads, lw.ssm_d)) != 0 ||
+		    (rc = upload_f32_tensor(a.norm, cfg_.ssm_inner_dim, lw.ssm_norm_w)) != 0 ||
+		    (rc = upload_conv1d_transposed(a.conv1d, cfg_.ssm_qkv_dim, cfg_.ssm_conv_kernel,
+		                                   lw.ssm_conv1d_w)) != 0)
+			return rc;
+		if (a.in_proj_bias &&
+		    (rc = upload_f32_tensor(a.in_proj_bias, in_proj_dim, lw.ssm_in_bias)) != 0)
+			return rc;
+		if (a.conv1d_bias && (rc = upload_f32_tensor(a.conv1d_bias, cfg_.ssm_qkv_dim,
+		                                             lw.ssm_conv1d_bias)) != 0)
+			return rc;
+		if (a.out_bias &&
+		    (rc = upload_f32_tensor(a.out_bias, cfg_.d_model, lw.ssm_out_bias)) != 0)
+			return rc;
+		return 0;
+	}
+
+	/* LFM2 ShortConv weights. */
+	int upload_shortconv(const ShortConvWeightManifest &a, HipLayerWeights &lw)
+	{
+		const size_t three_d = 3u * static_cast<size_t>(cfg_.d_model);
+		int rc = 0;
+		if ((rc = upload_matrix_weight(*a.in_proj, lw.sc_in)) != 0 ||
+		    (rc = upload_matrix_weight(*a.out, lw.sc_out)) != 0 ||
+		    (rc = upload_conv1d_transposed(a.conv, cfg_.d_model, cfg_.shortconv_l_cache,
+		                                   lw.sc_conv_w)) != 0)
+			return rc;
+		if (a.in_proj_bias &&
+		    (rc = upload_f32_tensor(a.in_proj_bias, three_d, lw.sc_in_bias)) != 0)
+			return rc;
+		if (a.conv_bias &&
+		    (rc = upload_f32_tensor(a.conv_bias, cfg_.d_model, lw.sc_conv_bias)) != 0)
+			return rc;
+		if (a.out_bias &&
+		    (rc = upload_f32_tensor(a.out_bias, cfg_.d_model, lw.sc_out_bias)) != 0)
+			return rc;
 		return 0;
 	}
 
@@ -9699,6 +9943,14 @@ private:
 				lw.has_qsa   = true;
 				lw.qsa_kpool = m.full_attn.qsa.kpool;
 			}
+		} else if (m.kind == LayerKind::Mamba2) {
+			if (!m.mamba2.present || (rc = upload_mamba2(m.mamba2, lw)) != 0)
+				return m.mamba2.present ? rc : -EINVAL;
+		} else if (m.kind == LayerKind::ShortConv) {
+			if (!m.shortconv.present || (rc = upload_shortconv(m.shortconv, lw)) != 0)
+				return m.shortconv.present ? rc : -EINVAL;
+		} else if (layer_kind_is_ffn_only(m.kind)) {
+			/* Nemotron-H MlpOnly / MoeOnly: the norm above is the whole mixer stage */
 		} else {
 			if (m.linear_attn.fused_qkvz) {
 				if ((rc = upload_matrix_split_rows(*m.linear_attn.qkvz, cfg_.ssm_qkv_dim,
@@ -9732,7 +9984,10 @@ private:
 				return rc;
 		}
 
-		if (!m.moe.present || cfg_.moe_parallel_dense) {
+		/* A single-sublayer mixer block (Nemotron-H Mamba-2 / attention) has no FFN sublayer */
+		const bool has_ffn_sublayer =
+			!cfg_.single_sublayer_blocks || layer_kind_is_ffn_only(m.kind);
+		if (has_ffn_sublayer && (!m.moe.present || cfg_.moe_parallel_dense)) {
 			const DenseFfnWeightManifest &fm = m.dense_ffn;
 			if (fm.gate_up) {
 				if ((rc = upload_matrix_weight(*fm.gate_up, lw.ffn_gate_up)) != 0)
@@ -11194,6 +11449,147 @@ private:
 	}
 
 	/* ------------------------------------------------------------------ */
+	/* Mamba-2 / ShortConv hybrid mixers + non-gated ReLU^2 FFN helpers     */
+	/* ------------------------------------------------------------------ */
+
+	/* x = max(x, 0)^2 in place. */
+	int launch_relu2(void *x, uint64_t count) const
+	{
+		if (count == 0u)
+			return 0;
+		if (count > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const uint32_t n = static_cast<uint32_t>(count);
+		return launch(fn_relu2_, (n + 255u) / 256u, 1u, 256u, 0u, x, n);
+	}
+
+	/* Block residual h += scale * delta (cfg_.residual_scale), plain add when the scale is 1. */
+	int launch_block_residual(void *h, void *delta, uint32_t count) const
+	{
+		if (!cfg_.has_residual_scale())
+			return launch_add_residual(h, delta, count);
+		if (count == 0u)
+			return 0;
+		const float scale = cfg_.residual_scale;
+		return launch(fn_add_scaled_, (count + 255u) / 256u, 1u, 256u, 0u, h, delta, scale,
+		              count);
+	}
+
+	/*
+	 * Mamba-2 mixer (single slot, n_tokens rows) or multi-slot decode (batched: one token per slot of batch_slots_buf_):
+	 * in_proj -> causal conv1d + SiLU -> SSM recurrence (sequential kernel, or exact chunked SSD for multi-token prefill without
+	 * per-token history) -> post-gate grouped RMSNorm -> out_proj into proj_buf_.
+	 */
+	int run_mamba2_layer(const HipLayerWeights &lw, HipLayerState &st, uint32_t n_tokens,
+	                     uint32_t slot_id, bool batched) const
+	{
+		const uint32_t d_inner = cfg_.ssm_inner_dim;
+		const uint32_t d_conv_in = cfg_.ssm_qkv_dim;
+		const uint32_t n_heads = cfg_.ssm_val_heads;
+		const uint32_t head_dim = cfg_.ssm_val_dim;
+		const uint32_t n_groups = cfg_.ssm_key_heads;
+		const uint32_t d_state = cfg_.ssm_key_dim;
+		const uint32_t in_proj_dim = d_inner + d_conv_in + n_heads;
+		const uint32_t row_groups =
+			(head_dim + kMamba2RowsPerBlock - 1u) / kMamba2RowsPerBlock;
+		const uint32_t is_bf16 =
+			(state_coord_.live_state_format() == RecurrentStateFormat::Bf16) ? 1u : 0u;
+		if (!hy_proj_buf_ || !hy_conv_buf_ || !hy_y_buf_ || !st.delta_s ||
+		    (st.conv_bytes > 0u && !st.conv_state))
+			return -EINVAL;
+
+		int rc = launch_matmul(x_norm_buf_, n_tokens, lw.ssm_in, lw.ssm_in_bias,
+		                       hy_proj_buf_);
+		if (rc != 0)
+			return rc;
+
+		const uint32_t rec_h = (!batched && slot_id == 0u && rec_history_enabled_ &&
+		                        (st.hist_conv || st.hist_s))
+		                               ? 1u
+		                               : 0u;
+		const uint32_t max_sl = rec_history_max_slots_;
+		const uint32_t sl_off = st.hist_ssm_cursor;
+		void *no_slots = nullptr;
+		void *conv_state =
+			batched ? st.conv_state : slot_ptr(st.conv_state, slot_id, st.conv_bytes);
+		void *s_state = batched ? st.delta_s : slot_ptr(st.delta_s, slot_id, st.s_bytes);
+		void *slot_ids = batched ? batch_slots_buf_ : no_slots;
+		void *hist_c = st.hist_conv ? st.hist_conv : dummy_buf_;
+		void *hist_s = st.hist_s ? st.hist_s : dummy_buf_;
+
+		/* causal depthwise conv1d + rolling conv_state + SiLU over the xBC columns of the in_proj rows */
+		rc = launch(fn_m2_conv_, (d_conv_in + 255u) / 256u, batched ? n_tokens : 1u, 256u,
+		            0u, hy_proj_buf_, lw.ssm_conv1d_w, lw.ssm_conv1d_bias,
+		            conv_state ? conv_state : dummy_buf_, hy_conv_buf_, hist_c, slot_ids,
+		            n_tokens, d_conv_in, in_proj_dim, d_inner, cfg_.ssm_conv_kernel, rec_h,
+		            max_sl, sl_off);
+		if (rc != 0)
+			return rc;
+
+		if (!batched && n_tokens > 1u && rec_h == 0u) {
+			rc = launch(is_bf16 ? fn_m2_ssd_bf16_ : fn_m2_ssd_f32_, n_heads, row_groups,
+			            256u, 0u, hy_proj_buf_, hy_conv_buf_, lw.ssm_dt_bias, lw.ssm_a,
+			            lw.ssm_d, s_state, hy_y_buf_, n_tokens, d_inner, d_conv_in,
+			            in_proj_dim, n_heads, head_dim, n_groups, d_state,
+			            cfg_.ssm_dt_min, cfg_.ssm_dt_max);
+		} else {
+			rc = launch3d(is_bf16 ? fn_m2_ssm_bf16_ : fn_m2_ssm_f32_, n_heads,
+			              row_groups, batched ? n_tokens : 1u, 256u, 0u, hy_proj_buf_,
+			              hy_conv_buf_, lw.ssm_dt_bias, lw.ssm_a, lw.ssm_d, s_state,
+			              hy_y_buf_, hist_s, slot_ids, n_tokens, d_inner, d_conv_in,
+			              in_proj_dim, n_heads, head_dim, n_groups, d_state,
+			              cfg_.ssm_dt_min, cfg_.ssm_dt_max, rec_h, max_sl, sl_off);
+		}
+		if (rc != 0)
+			return rc;
+
+		/* rmsnorm_grouped(y * silu(z)) * ssm_norm_w; the convolved rows are dead, so hy_conv_buf_ takes the result */
+		rc = launch(fn_m2_gated_norm_, cfg_.effective_ssm_norm_groups(), n_tokens, 256u, 0u,
+		            hy_y_buf_, hy_proj_buf_, lw.ssm_norm_w, hy_conv_buf_, n_tokens, d_inner,
+		            in_proj_dim, cfg_.effective_ssm_norm_groups(),
+		            cfg_.effective_ssm_norm_eps());
+		if (rc != 0)
+			return rc;
+		if (rec_h != 0u)
+			st.hist_ssm_cursor += n_tokens;
+		return launch_matmul(hy_conv_buf_, n_tokens, lw.ssm_out, lw.ssm_out_bias,
+		                     proj_buf_);
+	}
+
+	/* LFM2 ShortConv: in_proj -> [B | C | x]; C * causal_conv(B * x) -> out_proj into proj_buf_. */
+	int run_shortconv_layer(const HipLayerWeights &lw, HipLayerState &st, uint32_t n_tokens,
+	                        uint32_t slot_id, bool batched) const
+	{
+		const uint32_t d = cfg_.d_model;
+		if (!hy_proj_buf_ || !hy_y_buf_ || (st.conv_bytes > 0u && !st.conv_state))
+			return -EINVAL;
+		int rc =
+			launch_matmul(x_norm_buf_, n_tokens, lw.sc_in, lw.sc_in_bias, hy_proj_buf_);
+		if (rc != 0)
+			return rc;
+
+		const uint32_t rec_h =
+			(!batched && slot_id == 0u && rec_history_enabled_ && st.hist_conv) ? 1u
+											    : 0u;
+		const uint32_t max_sl = rec_history_max_slots_;
+		const uint32_t sl_off = st.hist_ssm_cursor;
+		void *no_slots = nullptr;
+		void *conv_state =
+			batched ? st.conv_state : slot_ptr(st.conv_state, slot_id, st.conv_bytes);
+		rc = launch(fn_sc_fused_, (d + 255u) / 256u, batched ? n_tokens : 1u, 256u, 0u,
+		            hy_proj_buf_, lw.sc_conv_w, lw.sc_conv_bias,
+		            conv_state ? conv_state : dummy_buf_, hy_y_buf_,
+		            st.hist_conv ? st.hist_conv : dummy_buf_,
+		            batched ? batch_slots_buf_ : no_slots, n_tokens, d,
+		            cfg_.shortconv_l_cache, rec_h, max_sl, sl_off);
+		if (rc != 0)
+			return rc;
+		if (rec_h != 0u)
+			st.hist_ssm_cursor += n_tokens;
+		return launch_matmul(hy_y_buf_, n_tokens, lw.sc_out, lw.sc_out_bias, proj_buf_);
+	}
+
+	/* ------------------------------------------------------------------ */
 	/* DeepSeek-family MLA: attention over the compressed [c_kv | k_pe] KV */
 	/* ------------------------------------------------------------------ */
 
@@ -11266,7 +11662,8 @@ private:
 		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return false;
 		return cfg_.swiglu_limit > 0.0f || cfg_.ffn_act == FfnActivation::GptOssSwiGlu ||
-		       cfg_.moe_ffn_act == FfnActivation::GeGluTanh ||
+		       cfg_.moe_ffn_act == FfnActivation::GeGluTanh || lw.moe_non_gated ||
+		       lw.moe_latent_dim > 0u ||
 		       (lw.moe_fused_gate_up && cfg_.moe_gate_up_interleaved) ||
 		       lw.moe_gate_up_exps_bias != nullptr || lw.moe_gate_exps_bias != nullptr ||
 		       lw.moe_up_exps_bias != nullptr || lw.moe_down_exps_bias != nullptr;
@@ -11951,6 +12348,9 @@ private:
 			if (rc != 0)
 				return rc;
 		}
+		/* Nemotron-H MlpOnly / MoeOnly: the norm above is the whole mixer stage; there is no residual to add */
+		if (layer_kind_is_ffn_only(lw.kind))
+			return 0;
 
 		if (batch_slots) {
 			if (lw.kind == LayerKind::KdaLinearAttention)
@@ -11962,6 +12362,10 @@ private:
 			else if (lw.kind == LayerKind::FullAttention)
 				rc = run_full_attention_batched(lw, st, batch_slots,
 				                                batch_positions, n_tokens, attn_in);
+			else if (lw.kind == LayerKind::Mamba2)
+				rc = run_mamba2_layer(lw, st, n_tokens, 0u, /*batched=*/true);
+			else if (lw.kind == LayerKind::ShortConv)
+				rc = run_shortconv_layer(lw, st, n_tokens, 0u, /*batched=*/true);
 			else
 				rc = run_linear_attention_batched(lw, st, n_tokens);
 		} else {
@@ -11974,6 +12378,11 @@ private:
 			else if (lw.kind == LayerKind::FullAttention)
 				rc = run_full_attention(lw, st, pos, n_tokens, slot_id, is_mtp, ind,
 				                        attn_in);
+			else if (lw.kind == LayerKind::Mamba2)
+				rc = run_mamba2_layer(lw, st, n_tokens, slot_id, /*batched=*/false);
+			else if (lw.kind == LayerKind::ShortConv)
+				rc = run_shortconv_layer(lw, st, n_tokens, slot_id,
+				                         /*batched=*/false);
 			else
 				rc = run_linear_attention(lw, st, n_tokens, slot_id);
 		}
@@ -11993,7 +12402,7 @@ private:
 			return run_mhc_post_combine(hidden_buf_, proj_buf_, mhc_inject_buf_, n_tokens);
 		if (defer_post_residual)
 			return 0;
-		return launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+		return launch_block_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
 	}
 
 	int run_pre_ffn_norm(const HipLayerWeights &lw, uint32_t n_tokens) const
@@ -12018,13 +12427,25 @@ private:
 			return run_glm5_hc_post(ffn_out, n_tokens);
 		if (lw.hc_ffn.valid)
 			return run_mhc_post_combine(hidden_buf_, ffn_out, mhc_inject_buf_, n_tokens);
-		return launch_add_residual(hidden_buf_, ffn_out, n_tokens * cfg_.d_model);
+		return launch_block_residual(hidden_buf_, ffn_out, n_tokens * cfg_.d_model);
 	}
 
 	int run_dense_swiglu_body(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
 	                          void *x_in = nullptr) const
 	{
 		void *ffn_in = x_in ? x_in : x_norm_buf_;
+		if (!lw.ffn_gate_up.valid() && !lw.ffn_gate.valid()) {
+			/* 2-matrix non-gated ReLU^2 FFN (Nemotron-H): down(relu2(up(x))) */
+			int rc = launch_matmul(ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias,
+			                       ffn_gate_buf_);
+			if (rc == 0)
+				rc = launch_relu2(ffn_gate_buf_,
+				                  static_cast<uint64_t>(n_tokens) * lw.ffn_up.R);
+			if (rc != 0)
+				return rc;
+			return launch_matmul(ffn_gate_buf_, n_tokens, lw.ffn_down, lw.ffn_down_bias,
+			                     out_buf);
+		}
 		const uint32_t d_ff =
 			lw.ffn_gate_up.valid() ? (lw.ffn_gate_up.R / 2u) : lw.ffn_gate.R;
 		const uint64_t n_ff64 = static_cast<uint64_t>(n_tokens) * d_ff;
@@ -12214,12 +12635,38 @@ private:
 		return launch_moe_router_topk(lw, n_tokens);
 	}
 
+	/*
+	 * Routed experts of the local partition into out_buf [n_tokens, d_model]. A Nemotron-H latent MoE projects the tokens down to
+	 * moe_latent_dim, runs the experts there and projects the accumulated result back up (the up bias belongs to the primary only).
+	 */
 	int run_moe_local_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
 	                          void *x_in = nullptr) const
 	{
+		if (lw.moe_latent_dim == 0u)
+			return run_moe_local_experts_core(lw, n_tokens, out_buf, x_in);
+		if (!moe_lat_in_buf_ || !moe_lat_acc_buf_)
+			return -EINVAL;
 		void *moe_in = x_in ? x_in : x_norm_buf_;
-		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
-			return launch_zero_f32(out_buf, n_tokens * cfg_.d_model);
+		int rc = launch_matmul(moe_in, n_tokens, lw.moe_latent_down,
+		                       lw.moe_latent_down_bias, moe_lat_in_buf_);
+		if (rc == 0)
+			rc = run_moe_local_experts_core(lw, n_tokens, moe_lat_acc_buf_,
+			                                moe_lat_in_buf_);
+		if (rc == 0)
+			rc = launch_matmul(moe_lat_acc_buf_, n_tokens, lw.moe_latent_up,
+			                   lw.moe_latent_up_bias, out_buf);
+		return rc;
+	}
+
+	int run_moe_local_experts_core(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
+	                               void *x_in = nullptr) const
+	{
+		void *moe_in = x_in ? x_in : x_norm_buf_;
+		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid()) {
+			const uint32_t d_in =
+				(lw.moe_latent_dim > 0u) ? lw.moe_latent_dim : cfg_.d_model;
+			return launch_zero_f32(out_buf, n_tokens * d_in);
+		}
 
 		if (moe_layer_uses_limited_path(lw))
 			return run_moe_limited_experts(lw, n_tokens, out_buf, moe_in);
@@ -12363,7 +12810,7 @@ private:
 	{
 		void *moe_in = x_in ? x_in : x_norm_buf_;
 		const uint32_t top_k   = cfg_.n_experts_used;
-		const uint32_t d       = cfg_.d_model;
+		const uint32_t d = (lw.moe_latent_dim > 0u) ? lw.moe_latent_dim : cfg_.d_model;
 		const uint32_t d_ff =
 			(lw.moe_d_ff_expert > 0u) ? lw.moe_d_ff_expert : cfg_.d_ff_expert;
 		const uint32_t n_local = lw.exp_end - lw.exp_start;
@@ -12426,12 +12873,15 @@ private:
 		}
 
 		const bool fused = lw.moe_fused_gate_up;
+		const bool non_gated = lw.moe_non_gated;
 		const bool use_gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu);
 		const bool use_geglu_tanh = (cfg_.moe_ffn_act == FfnActivation::GeGluTanh);
 		const float act_alpha = use_gptoss_act ? cfg_.swiglu_alpha : 1.0f;
 		const float act_up_bias = use_gptoss_act ? cfg_.swiglu_up_bias : 0.0f;
 		const uint32_t interleaved_u32 = cfg_.moe_gate_up_interleaved ? 1u : 0u;
-		const HipExpertWeight &gate_w = fused ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+		const HipExpertWeight &gate_w =
+			non_gated ? lw.ffn_up_exps
+				  : (fused ? lw.ffn_gate_up_exps : lw.ffn_gate_exps);
 		for (uint32_t e = 0u; e < n_local; e++) {
 			const uint32_t o = host_lim_offsets_[e];
 			const uint32_t c = host_lim_offsets_[e + 1u] - o;
@@ -12439,7 +12889,7 @@ private:
 				continue;
 			HipWeight wg, wu, wd;
 			rc = expert_weight_view(gate_w, e, wg);
-			if (rc == 0 && !fused)
+			if (rc == 0 && !fused && !non_gated)
 				rc = expert_weight_view(lw.ffn_up_exps, e, wu);
 			if (rc == 0)
 				rc = expert_weight_view(lw.ffn_down_exps, e, wd);
@@ -12457,7 +12907,7 @@ private:
 			                                   static_cast<size_t>(e) * d_ff *
 			                                           sizeof(float))
 			                   : nullptr;
-			void *bu = (!fused && lw.moe_up_exps_bias)
+			void *bu = ((!fused || non_gated) && lw.moe_up_exps_bias)
 			                   ? ptr_add_bytes(lw.moe_up_exps_bias,
 			                                   static_cast<size_t>(e) * d_ff *
 			                                           sizeof(float))
@@ -12486,7 +12936,17 @@ private:
 					            1u, 256u, 0u, moe_lim_x_buf_, wts, nullptr, 0u,
 					            cc, d);
 				}
-				if (fused) {
+				if (non_gated) {
+					/* 2-matrix ReLU^2 expert: down(relu2(up(x) + bias)) */
+					if (rc == 0)
+						rc = launch_matmul(moe_lim_x_buf_, cc, wg, bu,
+						                   moe_lim_g_buf_);
+					if (rc == 0)
+						rc = launch_relu2(moe_lim_g_buf_, n_act);
+					if (rc == 0)
+						rc = launch_matmul(moe_lim_g_buf_, cc, wd, bd,
+						                   moe_lim_x_buf_);
+				} else if (fused) {
 					if (rc == 0)
 						rc = launch_matmul(moe_lim_x_buf_, cc, wg, bgu,
 						                   moe_lim_g_buf_);
@@ -12607,6 +13067,21 @@ private:
 				return true;
 		}
 		return mtp_.loaded && moe_layer_supports_grouped(mtp_.layer);
+	}
+
+	/* Mamba-2 / ShortConv layers need token scratch for their in_proj rows, convolved rows and mixer output. */
+	bool hybrid_scratch_wanted() const
+	{
+		return !experts_only_ && (has_any_mamba2_ || has_any_shortconv_);
+	}
+
+	/* Widest Nemotron-H latent MoE bottleneck among the resident layers (0 when none is latent); an experts_only worker runs it too. */
+	uint32_t moe_latent_max_dim() const
+	{
+		uint32_t m = 0u;
+		for (const HipLayerWeights &lw : layers_)
+			m = std::max(m, lw.moe_latent_dim);
+		return m;
 	}
 
 	/* True when single-sequence prefill can use the Chunked WY DeltaNet kernels (6 FP32 dn_* scratch buffers are provisioned). */
@@ -12804,16 +13279,24 @@ private:
 	                          void *x_in = nullptr) const
 	{
 		void *shexp_in = x_in ? x_in : x_norm_buf_;
-		const uint32_t d_sh = lw.ffn_gate_shexp.R;
+		const uint32_t d_sh = lw.shared_non_gated ? lw.ffn_up_shexp.R : lw.ffn_gate_shexp.R;
 		const uint32_t n_sh = n_tokens * d_sh;
 
 		int rc = -ENOTSUP;
-		if (cfg_.swiglu_limit <= 0.0f && n_sh > 0u) {
+		if (lw.shared_non_gated) {
+			/* 2-matrix ReLU^2 shared expert: down(relu2(up(x))) */
+			rc = launch_matmul(shexp_in, n_tokens, lw.ffn_up_shexp, nullptr,
+			                   shexp_gate_buf_);
+			if (rc == 0)
+				rc = launch_relu2(shexp_gate_buf_, n_sh);
+			if (rc != 0)
+				return rc;
+		} else if (cfg_.swiglu_limit <= 0.0f && n_sh > 0u) {
 			rc = quant_registry_.launch_gate_up_swiglu(
 				quant_launch_ctx(), shexp_in, n_tokens, lw.ffn_gate_shexp,
 				lw.ffn_up_shexp, shexp_gate_buf_);
 		}
-		if (rc == -ENOTSUP) {
+		if (rc == -ENOTSUP && !lw.shared_non_gated) {
 			rc = launch_matmul(shexp_in, n_tokens, lw.ffn_gate_shexp, nullptr,
 			                   shexp_gate_buf_);
 			if (rc != 0)
@@ -12888,16 +13371,21 @@ private:
 		const bool fuse_pre_ffn =
 			!cfg_.use_layer_norm && !cfg_.parallel_attn_ffn && !lw.glm5_hc_attn.valid &&
 			!lw.hc_attn.valid && !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
-			lw.ffn_norm_w != nullptr && fn_add_res_rmsnorm_ != nullptr;
+			lw.ffn_norm_w != nullptr && fn_add_res_rmsnorm_ != nullptr &&
+			!cfg_.has_residual_scale() && !cfg_.single_sublayer_blocks;
 		rc = run_attention_sublayer_impl(lw, st, pos, n_tokens, slot_id,
 						 batch_slots, batch_positions, is_mtp, ind, scope_ctx,
 						 pre_attn_norm_done, fuse_pre_ffn);
 		if (rc != 0)
 			return rc;
+		/* A single-sublayer mixer block (Nemotron-H Mamba-2 / attention) ends with its own residual */
+		if (cfg_.single_sublayer_blocks && !layer_kind_is_ffn_only(lw.kind))
+			return run_layer_epilogue(lw, n_tokens, batch_slots != nullptr);
 		if (fuse_pre_ffn) {
 			rc = launch_add_residual_rmsnorm(hidden_buf_, proj_buf_, lw.ffn_norm_w, x_norm_buf_,
 							 n_tokens, cfg_.d_model, cfg_.rms_eps);
-		} else if (!cfg_.parallel_attn_ffn) {
+		} else if (!cfg_.parallel_attn_ffn && !layer_kind_is_ffn_only(lw.kind)) {
+			/* an FFN-only block reads the attn_norm output the mixer stage already left in x_norm_buf_ */
 			rc = run_pre_ffn_norm(lw, n_tokens);
 		}
 		if (rc != 0)
@@ -12968,7 +13456,7 @@ private:
 				const bool can_fuse_shexp =
 					!cfg_.use_layer_norm && !cfg_.parallel_attn_ffn &&
 					!lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
-					!lw.ffn_post_norm_w &&
+					!lw.ffn_post_norm_w && !cfg_.has_residual_scale() &&
 					(fn_shexp_gate_add_res_ != nullptr ||
 				         (next_norm_w &&
 				          fn_shexp_gate_add_res_rmsnorm_ != nullptr));
@@ -13009,9 +13497,16 @@ private:
 			if (rc != 0)
 				return rc;
 		}
+		return run_layer_epilogue(lw, n_tokens, batch_slots != nullptr);
+	}
+
+	/* Gemma 4 PLE and layer_scalar, the tail of every layer. */
+	int run_layer_epilogue(const HipLayerWeights &lw, uint32_t n_tokens, bool batched) const
+	{
+		int rc = 0;
 		if (lw.has_gemma4_ple) {
 			rc = run_gemma4_ple_layer(lw.layer_index - layer_start_, lw, n_tokens,
-			                          batch_slots != nullptr);
+			                          batched);
 			if (rc != 0)
 				return rc;
 		}
@@ -13236,7 +13731,8 @@ private:
 			return 0;
 		if (states_.size() != layers_.size())
 			return -EINVAL;
-		if (!has_any_linear_ && !has_any_kda_ && !has_any_ple_)
+		if (!has_any_linear_ && !has_any_mamba2_ && !has_any_shortconv_ && !has_any_kda_ &&
+		    !has_any_ple_)
 			return 0;
 
 		for (size_t idx = 0; idx < layers_.size(); idx++) {
@@ -13929,6 +14425,16 @@ private:
 	hipFunction_t fn_gqa_paged_splitk_gqa_ = nullptr;
 	hipFunction_t fn_gqa_splitk_reduce_    = nullptr;
 	hipFunction_t fn_conv1d_batched_    = nullptr;
+	/* Mamba-2 / ShortConv / ReLU^2 / scaled-residual kernels (mamba2_ops.hip) */
+	hipFunction_t fn_m2_conv_ = nullptr;
+	hipFunction_t fn_m2_ssm_f32_ = nullptr;
+	hipFunction_t fn_m2_ssm_bf16_ = nullptr;
+	hipFunction_t fn_m2_ssd_f32_ = nullptr;
+	hipFunction_t fn_m2_ssd_bf16_ = nullptr;
+	hipFunction_t fn_m2_gated_norm_ = nullptr;
+	hipFunction_t fn_sc_fused_ = nullptr;
+	hipFunction_t fn_relu2_ = nullptr;
+	hipFunction_t fn_add_scaled_ = nullptr;
 	hipFunction_t fn_deltanet_batched_  = nullptr;
 	hipFunction_t fn_moe_group_         = nullptr;
 	hipFunction_t fn_moe_gather_        = nullptr;
@@ -14324,6 +14830,8 @@ private:
 	bool        has_head_              = false;
 	bool        has_any_full_          = false;
 	bool        has_any_linear_        = false;
+	bool has_any_mamba2_ = false;
+	bool has_any_shortconv_ = false;
 	bool        has_any_gate_          = false;
 	bool        has_any_moe_           = false;
 	bool        has_any_shexp_         = false;
@@ -14417,6 +14925,13 @@ private:
 	void *k_buf_               = nullptr;
 	void *v_buf_               = nullptr;
 	void *attn_out_buf_        = nullptr;
+	/* Mamba-2 / ShortConv token scratch: in_proj rows, convolved rows, mixer output rows */
+	void *hy_proj_buf_ = nullptr;
+	void *hy_conv_buf_ = nullptr;
+	void *hy_y_buf_ = nullptr;
+	/* Latent MoE: x_latent [cap, L] and the expert accumulation [cap, L] */
+	void *moe_lat_in_buf_ = nullptr;
+	void *moe_lat_acc_buf_ = nullptr;
 	void *lin_qkv_buf_         = nullptr;
 	void *lin_qkv_conv_buf_    = nullptr;
 	void *lin_z_buf_           = nullptr;
