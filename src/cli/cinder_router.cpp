@@ -198,16 +198,14 @@ bool is_loopback_host_header(std::string_view host_hdr)
 				return false;
 		}
 	}
-	const std::string h = lower_ascii(host);
-	return h == "localhost" || h == "127.0.0.1" || h == "::1";
+	return cinder::is_loopback_host_address(host);
 }
 
 bool is_loopback_bind_host(std::string_view host)
 {
 	if (host.empty())
 		return true;
-	const std::string h = lower_ascii(trim_ws(host));
-	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]";
+	return cinder::is_loopback_host_address(host);
 }
 
 bool is_cross_site_fetch(const std::unordered_map<std::string, std::string> &headers)
@@ -2387,7 +2385,6 @@ int CinderRouterServer::start(std::string *err)
 		popts.no_calibration = cfg_.no_calibration;
 		ops = make_posix_child_ops(paths_, runtime_dir_, popts);
 	}
-	bound_loopback_ = is_loopback_bind_host(cfg_.host);
 	{
 		const std::string store_dir = !cfg_.models_dir.empty() ? cfg_.models_dir : runtime_dir_;
 		if (!store_dir.empty()) {
@@ -2416,73 +2413,28 @@ int CinderRouterServer::start(std::string *err)
 		return rc;
 	}
 
-	addrinfo hints{};
-	hints.ai_family   = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_flags    = AI_PASSIVE;
-	addrinfo *res     = nullptr;
-	const std::string port_str = std::to_string(cfg_.port);
-	const char *host_c = cfg_.host.empty() ? "127.0.0.1" : cfg_.host.c_str();
-	int gai = ::getaddrinfo(host_c, port_str.c_str(), &hints, &res);
-	if (gai != 0 || !res) {
-		set_err(err, "failed to resolve bind address " + cfg_.host + ":" + port_str + ": " +
-				     std::string(::gai_strerror(gai)));
+	ListenEndpoint listen_ep;
+	int brc = parse_listen_endpoint(cfg_.host, cfg_.port, listen_ep, err);
+	if (brc == 0)
+		brc = bind_listen_socket(listen_ep, 128, listen_sock_, err);
+	if (brc != 0) {
 		pool_->shutdown_all();
 		pool_.reset();
 		if (owns_runtime_dir_) {
 			remove_dir_files_and_rmdir(runtime_dir_);
 			owns_runtime_dir_ = false;
 		}
-		return -EINVAL;
+		return brc;
 	}
-
-	int lfd = -1;
-	int bind_errno = EADDRNOTAVAIL;
-	for (addrinfo *ai = res; ai; ai = ai->ai_next) {
-		int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-		if (fd < 0) {
-			bind_errno = errno;
-			continue;
-		}
-		int one = 1;
-		(void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		set_nosigpipe(fd);
-		set_cloexec(fd);
-		if (::bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(fd, 128) == 0) {
-			lfd = fd;
-			break;
-		}
-		bind_errno = errno;
-		::close(fd);
-	}
-	::freeaddrinfo(res);
-
-	if (lfd < 0) {
-		set_err(err, "failed to bind " + cfg_.host + ":" + port_str + ": " + std::strerror(bind_errno));
-		pool_->shutdown_all();
-		pool_.reset();
-		if (owns_runtime_dir_) {
-			remove_dir_files_and_rmdir(runtime_dir_);
-			owns_runtime_dir_ = false;
-		}
-		return -bind_errno;
-	}
-
-	sockaddr_storage ss{};
-	socklen_t sslen = sizeof(ss);
-	if (::getsockname(lfd, reinterpret_cast<sockaddr *>(&ss), &sslen) == 0) {
-		if (ss.ss_family == AF_INET)
-			bound_port_.store(ntohs(reinterpret_cast<sockaddr_in *>(&ss)->sin_port), std::memory_order_release);
-		else if (ss.ss_family == AF_INET6)
-			bound_port_.store(ntohs(reinterpret_cast<sockaddr_in6 *>(&ss)->sin6_port), std::memory_order_release);
-	}
-	set_nonblock(lfd);
-	listen_fd_ = lfd;
+	bound_loopback_ = listen_sock_.is_loopback;
+	bound_port_.store(listen_sock_.bound_port, std::memory_order_release);
+	set_nosigpipe(listen_sock_.fd);
+	set_nonblock(listen_sock_.fd);
 
 	if (::pipe(wake_pipe_) != 0) {
 		int e = errno;
-		::close(listen_fd_);
-		listen_fd_ = -1;
+		cleanup_listen_socket(listen_sock_);
+		bound_port_.store(0u, std::memory_order_release);
 		pool_->shutdown_all();
 		pool_.reset();
 		if (owns_runtime_dir_) {
@@ -2548,10 +2500,7 @@ void CinderRouterServer::stop()
 		pool_->shutdown_all();
 		pool_.reset();
 	}
-	if (listen_fd_ >= 0) {
-		::close(listen_fd_);
-		listen_fd_ = -1;
-	}
+	cleanup_listen_socket(listen_sock_);
 	for (int i = 0; i < 2; ++i) {
 		if (wake_pipe_[i] >= 0) {
 			::close(wake_pipe_[i]);
@@ -2754,7 +2703,7 @@ void CinderRouterServer::accept_loop()
 {
 	while (!stop_requested_.load(std::memory_order_acquire)) {
 		pollfd pfds[2]{};
-		pfds[0].fd     = listen_fd_;
+		pfds[0].fd = listen_sock_.fd;
 		pfds[0].events = POLLIN;
 		pfds[1].fd     = wake_pipe_[0];
 		pfds[1].events = POLLIN;
@@ -2777,7 +2726,7 @@ void CinderRouterServer::accept_loop()
 			continue;
 
 		for (;;) {
-			int cfd = ::accept(listen_fd_, nullptr, nullptr);
+			int cfd = ::accept(listen_sock_.fd, nullptr, nullptr);
 			if (cfd < 0) {
 				if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 					break;
@@ -4744,7 +4693,8 @@ int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &
 	} else if (const char *env = std::getenv("CINDER_CORS_ORIGIN"); env && env[0] != '\0') {
 		opts.cors_origin = env;
 	}
-	if (!is_loopback_bind_host(cfg.host) && opts.api_key.empty()) {
+	const bool listen_unix = cfg.host.rfind("unix:", 0) == 0;
+	if (!listen_unix && !is_loopback_bind_host(cfg.host) && opts.api_key.empty()) {
 		std::fprintf(stderr,
 			     "[cinder-router] WARNING: listening on non-loopback address '%s' without "
 			     "--api-key / $CINDER_API_KEY; router endpoints are unauthenticated\n",
@@ -4774,16 +4724,17 @@ int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &
 	}
 
 	const PoolStatusSnapshot snap = server.pool_snapshot();
+	const std::string listen_addr =
+		server.bound_unix_path().empty()
+			? "http://" + cfg.host + ":" + std::to_string(server.bound_port())
+			: "unix:" + server.bound_unix_path();
 	std::fprintf(stderr,
-		     "[cinder-router] listening on http://%s:%u (policy=%s, max_loaded=%u, models=%zu, "
-		     "metal_budget=%.1f GiB, hip=%s)\n",
-		     cfg.host.c_str(),
-		     static_cast<unsigned>(server.bound_port()),
-		     auto_policy_name(cfg.auto_policy),
-		     static_cast<unsigned>(cfg.max_loaded),
-		     cfg.models.size(),
-		     static_cast<double>(snap.metal_budget_bytes) / (1024.0 * 1024.0 * 1024.0),
-		     snap.hardware.hip_available ? "online" : "offline");
+	             "[cinder-router] listening on %s (policy=%s, max_loaded=%u, models=%zu, "
+	             "metal_budget=%.1f GiB, hip=%s)\n",
+	             listen_addr.c_str(), auto_policy_name(cfg.auto_policy),
+	             static_cast<unsigned>(cfg.max_loaded), cfg.models.size(),
+	             static_cast<double>(snap.metal_budget_bytes) / (1024.0 * 1024.0 * 1024.0),
+	             snap.hardware.hip_available ? "online" : "offline");
 	if (!cfg.config_path.empty())
 		std::fprintf(stderr, "[cinder-router] config: %s (send SIGHUP to reload)\n", cfg.config_path.c_str());
 

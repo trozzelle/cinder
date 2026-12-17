@@ -33,6 +33,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -696,6 +697,122 @@ int run_captured(const std::function<int()> &fn, std::string &out, std::string &
 	errs = read_file_str(tmp + "/err");
 	rm_rf(tmp);
 	return rc;
+}
+
+void test_chat_unix_socket_client()
+{
+	/* --url unix:/path normalizes to http+unix://<pct-encoded path> (no trailing slash). */
+	ChatOptions opts;
+	std::string err;
+	assert(parse_chat_args({"--url", "unix:/tmp/cinder.sock", "-p", "hi"}, opts, err) == 0);
+	assert(opts.url == "http+unix://%2Ftmp%2Fcinder.sock");
+	assert(parse_chat_args({"--url", "http+unix://%2Ftmp%2Fcinder.sock/", "-p", "hi"}, opts,
+	                       err) == 0);
+	assert(opts.url == "http+unix://%2Ftmp%2Fcinder.sock");
+	assert(parse_chat_args({"--url", "unix:", "-p", "hi"}, opts, err) == -EINVAL);
+	assert(parse_chat_args({"--url", "unix:/tmp/a b.sock", "-p", "hi"}, opts, err) == -EINVAL);
+
+	char tmpl[] = "/tmp/cndr_chat_XXXXXX";
+	const char *dir = ::mkdtemp(tmpl);
+	assert(dir != nullptr);
+	const std::string sock_dir = dir;
+	const std::string sock_path = sock_dir + "/s.sock";
+
+	int listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(listen_fd >= 0);
+	struct sockaddr_un addr = {};
+	addr.sun_family = AF_UNIX;
+	assert(sock_path.size() < sizeof(addr.sun_path));
+	std::strcpy(addr.sun_path, sock_path.c_str());
+	assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+	assert(::listen(listen_fd, 4) == 0);
+
+	std::string captured_get;
+	std::string captured_post;
+	std::thread srv([&]() {
+		for (int i = 0; i < 2; ++i) {
+			const int cfd = ::accept(listen_fd, nullptr, nullptr);
+			if (cfd < 0)
+				return;
+			std::string req;
+			char buf[4096];
+			size_t header_end = std::string::npos;
+			size_t content_len = 0u;
+			while (true) {
+				const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				req.append(buf, static_cast<size_t>(n));
+				if (header_end == std::string::npos) {
+					header_end = req.find("\r\n\r\n");
+					if (header_end != std::string::npos) {
+						const size_t cl = req.find("Content-Length:");
+						if (cl != std::string::npos && cl < header_end)
+							content_len =
+								static_cast<size_t>(std::strtoull(
+									req.c_str() + cl + 15u,
+									nullptr, 10));
+					}
+				}
+				if (header_end != std::string::npos &&
+				    req.size() >= header_end + 4u + content_len)
+					break;
+			}
+			if (i == 0) {
+				captured_get = req;
+				const std::string body = R"({"status":"ok"})";
+				(void)send_all_raw(cfd, "HTTP/1.1 200 OK\r\nContent-Length: " +
+				                                std::to_string(body.size()) +
+				                                "\r\nConnection: close\r\n\r\n" +
+				                                body);
+			} else {
+				captured_post = req;
+				(void)send_all_raw(
+					cfd,
+					"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+					"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+				(void)send_all_raw(cfd, chunk_wrap("data: "
+				                                   "{\"choices\":[{\"delta\":{"
+				                                   "\"content\":\"unix ok\"}}]}\n\n"
+				                                   "data: [DONE]\n\n"));
+				(void)send_all_raw(cfd, "0\r\n\r\n");
+			}
+			::close(cfd);
+		}
+	});
+
+	std::string base;
+	assert(parse_chat_args({"--url", "unix:" + sock_path, "-p", "hi"}, opts, err) == 0);
+	base = opts.url;
+
+	int status = 0;
+	std::string body;
+	assert(http_get_json(base + "/health", status, body, &err) == 0);
+	assert(status == 200);
+	assert(body == R"({"status":"ok"})");
+	assert(captured_get.rfind("GET /health HTTP/1.1\r\n", 0u) == 0u);
+	assert(captured_get.find("Host: localhost\r\n") != std::string::npos);
+
+	std::string content;
+	SseStreamParser parser;
+	parser.on_delta = [&](const std::string &c, const std::string &) { content.append(c); };
+	volatile sig_atomic_t cancel = 0;
+	assert(http_post_chat_stream(base + "/v1/chat/completions", R"({"stream":true})", parser,
+	                             &cancel, &err) == 0);
+	assert(parser.done);
+	assert(content == "unix ok");
+	assert(captured_post.rfind("POST /v1/chat/completions HTTP/1.1\r\n", 0u) == 0u);
+
+	srv.join();
+	::close(listen_fd);
+	(void)::unlink(sock_path.c_str());
+	(void)::rmdir(sock_dir.c_str());
+
+	/* Nothing listening: connect failure is reported, not hung or crashed. */
+	assert(http_get_json(base + "/health", status, body, &err) != 0);
+	assert(!err.empty());
+
+	std::printf("  [PASS] chat HTTP client over AF_UNIX (unix:/path normalization)\n");
 }
 
 void test_pull_selects_hf_quant_config_and_detects_weight_format()
@@ -1684,6 +1801,7 @@ int main()
 	test_parse_chat_args();
 	test_sse_stream_parser();
 	test_loopback_http_client();
+	test_chat_unix_socket_client();
 	test_pull_selects_hf_quant_config_and_detects_weight_format();
 	test_resolve_hf_token_precedence();
 	test_parse_chat_structured_tool_stats_flags();

@@ -2514,15 +2514,12 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	stop();
 
 	opts_ = opts;
-	{
-		std::string h = trim_ws(opts_.host);
-		if (h.empty()) {
-			bound_loopback_ = true;
-		} else if (h.find(':') != std::string::npos && h.front() != '[') {
-			bound_loopback_ = scope::is_loopback_host_header("[" + h + "]");
-		} else {
-			bound_loopback_ = scope::is_loopback_host_header(h);
-		}
+	ListenEndpoint listen_ep;
+	if (int lrc = parse_listen_endpoint(opts_.host, opts_.port, listen_ep, err); lrc != 0)
+		return lrc;
+	if (listen_ep.is_unix && !opts_.port_file.empty()) {
+		set_err(err, "--port-file cannot be combined with a unix: listen address");
+		return -EINVAL;
 	}
 	if (int crc = parse_cors_origin_config(opts_.cors_origin, cors_wildcard_, cors_allowed_origins_, err); crc != 0)
 		return crc;
@@ -2566,55 +2563,12 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		(void)fcntl(wake_pipe_[i], F_SETFD, FD_CLOEXEC);
 	}
 
-	struct addrinfo hints{};
-	hints.ai_family   = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_flags    = AI_PASSIVE;
-	std::string port_s = std::to_string(opts_.port);
-
-	struct addrinfo *res = nullptr;
-	int grc = ::getaddrinfo(opts_.host.empty() ? "127.0.0.1" : opts_.host.c_str(),
-				port_s.c_str(), &hints, &res);
-	if (grc != 0 || !res) {
-		set_err(err, std::string("getaddrinfo failed: ") + gai_strerror(grc));
+	if (int brc = bind_listen_socket(listen_ep, 64, listen_sock_, err); brc != 0) {
 		stop();
-		return -EINVAL;
+		return brc;
 	}
-
-	int fd = -1;
-	int last_err = EADDRINUSE;
-	for (struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
-		fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-		if (fd < 0) {
-			last_err = errno;
-			continue;
-		}
-		(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-		int one = 1;
-		(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		if (::bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(fd, 64) == 0)
-			break;
-		last_err = errno;
-		::close(fd);
-		fd = -1;
-	}
-	::freeaddrinfo(res);
-
-	if (fd < 0) {
-		set_err(err, "failed to bind/listen on " + opts_.host + ":" + port_s);
-		stop();
-		return -last_err;
-	}
-
-	listen_fd_ = fd;
-	struct sockaddr_storage ss{};
-	socklen_t slen = sizeof(ss);
-	if (::getsockname(listen_fd_, reinterpret_cast<struct sockaddr *>(&ss), &slen) == 0) {
-		if (ss.ss_family == AF_INET)
-			bound_port_ = ntohs(reinterpret_cast<struct sockaddr_in *>(&ss)->sin_port);
-		else if (ss.ss_family == AF_INET6)
-			bound_port_ = ntohs(reinterpret_cast<struct sockaddr_in6 *>(&ss)->sin6_port);
-	}
+	bound_loopback_ = listen_sock_.is_loopback;
+	bound_port_ = listen_sock_.bound_port;
 	/* Advertise the port before the model loads: a supervisor polls this file, then /health. */
 	if (!opts_.port_file.empty()) {
 		const int prc = write_port_file_atomic(opts_.port_file, bound_port_, port_file_dev_, port_file_ino_, err);
@@ -2891,10 +2845,7 @@ void CinderServer::stop()
 		cached_ollama_show_.reset();
 	}
 
-	if (listen_fd_ >= 0) {
-		::close(listen_fd_);
-		listen_fd_ = -1;
-	}
+	cleanup_listen_socket(listen_sock_);
 	for (int i = 0; i < 2; i++) {
 		if (wake_pipe_[i] >= 0) {
 			::close(wake_pipe_[i]);
@@ -4105,7 +4056,7 @@ void CinderServer::accept_loop()
 {
 	while (!stop_requested_.load(std::memory_order_acquire)) {
 		struct pollfd pfds[2]{};
-		pfds[0].fd     = listen_fd_;
+		pfds[0].fd = listen_sock_.fd;
 		pfds[0].events = POLLIN;
 		pfds[1].fd     = wake_pipe_[0];
 		pfds[1].events = POLLIN;
@@ -4123,7 +4074,7 @@ void CinderServer::accept_loop()
 				break;
 		}
 		if (pfds[0].revents & POLLIN) {
-			int cfd = ::accept(listen_fd_, nullptr, nullptr);
+			int cfd = ::accept(listen_sock_.fd, nullptr, nullptr);
 			if (cfd < 0)
 				continue;
 			(void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
@@ -4131,8 +4082,11 @@ void CinderServer::accept_loop()
 			int one = 1;
 			(void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-			int nodelay = 1;
-			(void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+			if (!listen_sock_.is_unix) {
+				int nodelay = 1;
+				(void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay,
+				                 sizeof(nodelay));
+			}
 			struct timeval tv{};
 			tv.tv_sec = 30;
 			(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));

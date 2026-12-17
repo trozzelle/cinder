@@ -6,6 +6,7 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_models.h"
 #include "json.h"
+#include "net_socket.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -95,85 +96,6 @@ bool parse_float_strict(const std::string &s, float &out)
 	return true;
 }
 
-struct ParsedUrl {
-	std::string host;
-	std::string port_str;
-	std::string host_header;
-	std::string path;
-};
-
-int parse_http_url(const std::string &url, ParsedUrl &out, std::string *err)
-{
-	out = ParsedUrl{};
-	for (unsigned char c : url) {
-		if (c <= 0x20u || c == 0x7fu) {
-			set_err(err, "URL contains whitespace or control characters");
-			return -EINVAL;
-		}
-	}
-	constexpr std::string_view kPrefix = "http://";
-	if (url.size() <= kPrefix.size() || url.compare(0u, kPrefix.size(), kPrefix) != 0) {
-		set_err(err, "URL must start with http://");
-		return -EINVAL;
-	}
-
-	const std::string rest = url.substr(kPrefix.size());
-	size_t slash = rest.find('/');
-	const std::string authority = (slash == std::string::npos) ? rest : rest.substr(0u, slash);
-	out.path = (slash == std::string::npos) ? "/" : rest.substr(slash);
-
-	if (authority.empty()) {
-		set_err(err, "URL missing host");
-		return -EINVAL;
-	}
-
-	if (authority[0] == '[') {
-		size_t rb = authority.find(']');
-		if (rb == std::string::npos || rb == 1u) {
-			set_err(err, "invalid IPv6 host in URL");
-			return -EINVAL;
-		}
-		out.host = authority.substr(1u, rb - 1u);
-		if (rb + 1u == authority.size()) {
-			out.port_str    = "80";
-			out.host_header = "[" + out.host + "]";
-		} else if (authority[rb + 1u] == ':') {
-			out.port_str = authority.substr(rb + 2u);
-			uint32_t p = 0u;
-			if (!parse_u32_strict(out.port_str, p) || p == 0u || p > 65535u) {
-				set_err(err, "invalid port in URL");
-				return -EINVAL;
-			}
-			out.host_header = "[" + out.host + "]:" + out.port_str;
-		} else {
-			set_err(err, "malformed authority in URL");
-			return -EINVAL;
-		}
-	} else {
-		size_t colon = authority.rfind(':');
-		if (colon == std::string::npos) {
-			out.host        = authority;
-			out.port_str    = "80";
-			out.host_header = out.host;
-		} else {
-			out.host     = authority.substr(0u, colon);
-			out.port_str = authority.substr(colon + 1u);
-			uint32_t p = 0u;
-			if (out.host.empty() || !parse_u32_strict(out.port_str, p) || p == 0u || p > 65535u) {
-				set_err(err, "invalid host or port in URL");
-				return -EINVAL;
-			}
-			out.host_header = out.host + ":" + out.port_str;
-		}
-	}
-
-	if (out.host.empty()) {
-		set_err(err, "empty host in URL");
-		return -EINVAL;
-	}
-	return 0;
-}
-
 struct ScopedFd {
 	int fd = -1;
 	~ScopedFd()
@@ -183,109 +105,24 @@ struct ScopedFd {
 	}
 };
 
-int connect_tcp(const ParsedUrl &u,
-		int timeout_ms,
-		const volatile sig_atomic_t *cancel_flag,
-		int &out_fd,
-		std::string *err)
+/* Connect via the shared TCP/AF_UNIX helper and restore the non-blocking,
+ * SIGPIPE-free mode the poll-driven I/O below expects. */
+int connect_endpoint(const cinder::HttpEndpoint &ep, int timeout_ms,
+                     const volatile sig_atomic_t *cancel_flag, int &out_fd, std::string *err)
 {
 	out_fd = -1;
-	struct addrinfo hints{};
-	hints.ai_family   = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-
-	struct addrinfo *res = nullptr;
-	int gai = ::getaddrinfo(u.host.c_str(), u.port_str.c_str(), &hints, &res);
-	if (gai != 0 || !res) {
-		set_err(err, std::string("failed to resolve ") + u.host + ": " + ::gai_strerror(gai));
-		return -EHOSTUNREACH;
-	}
-
-	int last_errno = ECONNREFUSED;
-	for (struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
-		if (cancel_flag && *cancel_flag) {
-			::freeaddrinfo(res);
-			set_err(err, "request cancelled");
-			return -ECANCELED;
-		}
-		int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-		if (fd < 0) {
-			last_errno = errno;
-			continue;
-		}
+	const int fd = cinder::connect_http_endpoint(ep, timeout_ms, cancel_flag, err);
+	if (fd < 0)
+		return fd;
 #ifdef SO_NOSIGPIPE
-		int one = 1;
-		(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	int one = 1;
+	(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-		int flags = ::fcntl(fd, F_GETFL, 0);
-		if (flags >= 0)
-			(void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-		int crc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
-		if (crc != 0 && errno != EINPROGRESS) {
-			last_errno = errno;
-			::close(fd);
-			continue;
-		}
-		if (crc != 0) {
-			auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-			bool connected = false;
-			while (true) {
-				if (cancel_flag && *cancel_flag) {
-					::close(fd);
-					::freeaddrinfo(res);
-					set_err(err, "request cancelled");
-					return -ECANCELED;
-				}
-				auto now = std::chrono::steady_clock::now();
-				if (now >= deadline) {
-					last_errno = ETIMEDOUT;
-					break;
-				}
-				int rem_ms = static_cast<int>(
-					std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-				int slice_ms = (rem_ms > 50) ? 50 : std::max(rem_ms, 1);
-
-				struct pollfd pfd{};
-				pfd.fd     = fd;
-				pfd.events = POLLOUT;
-				int prc = ::poll(&pfd, 1, slice_ms);
-				if (prc < 0) {
-					if (errno == EINTR)
-						continue;
-					last_errno = errno;
-					break;
-				}
-				if (prc == 0)
-					continue;
-				int so_err = 0;
-				socklen_t slen = sizeof(so_err);
-				if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) {
-					last_errno = errno;
-					break;
-				}
-				if (so_err != 0) {
-					last_errno = so_err;
-					break;
-				}
-				connected = true;
-				break;
-			}
-			if (!connected) {
-				::close(fd);
-				continue;
-			}
-		}
-
-		out_fd = fd;
-		::freeaddrinfo(res);
-		return 0;
-	}
-
-	::freeaddrinfo(res);
-	set_err(err, std::string("failed to connect to ") + u.host + ":" + u.port_str +
-			     ": " + std::strerror(last_errno));
-	return -last_errno;
+	const int flags = ::fcntl(fd, F_GETFL, 0);
+	if (flags >= 0)
+		(void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	out_fd = fd;
+	return 0;
 }
 
 int send_all_poll(int fd,
@@ -832,13 +669,6 @@ std::string detect_image_mime(const std::string &bytes, const std::string &path)
 	return {};
 }
 
-std::string strip_trailing_slashes(std::string s)
-{
-	while (s.size() > 1u && s.back() == '/')
-		s.pop_back();
-	return s;
-}
-
 void print_chat_usage()
 {
 	std::printf(
@@ -1337,9 +1167,10 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 		}
 	}
 	if (!out.url.empty()) {
-		ParsedUrl pu;
-		if (parse_http_url(out.url, pu, &err) != 0)
+		std::string normalized;
+		if (cinder::normalize_http_base_url(out.url, normalized, &err) != 0)
 			return -EINVAL;
+		out.url = std::move(normalized);
 	}
 	if (out.url.empty() && out.model.empty()) {
 		err = "missing MODEL argument or --url <http://host:port>";
@@ -1450,13 +1281,13 @@ int http_get_json(const std::string &url,
 	http_status = 0;
 	body.clear();
 
-	ParsedUrl pu;
-	int rc = parse_http_url(url, pu, err);
+	cinder::HttpEndpoint pu;
+	int rc = cinder::parse_http_endpoint(url, pu, err);
 	if (rc != 0)
 		return rc;
 
 	ScopedFd sock;
-	rc = connect_tcp(pu, 5000, nullptr, sock.fd, err);
+	rc = connect_endpoint(pu, 5000, nullptr, sock.fd, err);
 	if (rc != 0)
 		return rc;
 
@@ -1582,13 +1413,13 @@ int http_post_chat_stream(const std::string &url,
 			  const volatile sig_atomic_t *cancel_flag,
 			  std::string *err)
 {
-	ParsedUrl pu;
-	int rc = parse_http_url(url, pu, err);
+	cinder::HttpEndpoint pu;
+	int rc = cinder::parse_http_endpoint(url, pu, err);
 	if (rc != 0)
 		return rc;
 
 	ScopedFd sock;
-	rc = connect_tcp(pu, 5000, cancel_flag, sock.fd, err);
+	rc = connect_endpoint(pu, 5000, cancel_flag, sock.fd, err);
 	if (rc != 0)
 		return rc;
 
@@ -1919,7 +1750,11 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		}
 	} else {
 		/* Attach mode: connect to existing server and auto-discover model if omitted. */
-		base_url = strip_trailing_slashes(opts.url);
+		if (cinder::normalize_http_base_url(opts.url, base_url, &err) != 0) {
+			std::fprintf(stderr, "cinder chat: invalid --url '%s': %s\n",
+			             opts.url.c_str(), err.c_str());
+			return 1;
+		}
 		if (model_id.empty()) {
 			int status = 0;
 			std::string mbody;

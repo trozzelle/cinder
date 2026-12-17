@@ -8,6 +8,7 @@
 #include "cli/cinder_speak.h"
 
 #include "cli/cinder_models.h"
+#include "net_socket.h"
 
 #include <algorithm>
 #include <cctype>
@@ -202,16 +203,15 @@ bool write_all_fd(int fd, const void *buf, size_t len, int &out_errno)
 }
 
 struct ParsedHttpUrl {
-	std::string host;
-	std::string port = "80";
-	std::string host_header;
-	std::string base_path;
-	bool is_ipv6 = false;
+	cinder::HttpEndpoint ep;
+	std::string base_path; /* request-path prefix without trailing '/' */
 };
 
-bool parse_http_url(std::string_view url, ParsedHttpUrl &out, std::string &err)
+/* Validate a --server URL (http://, http+unix:// or unix:) and normalize it
+ * (trailing '/' stripped, unix:<path> rewritten to http+unix://<encoded>). */
+bool normalize_server_url(std::string_view url, std::string &out, std::string &err)
 {
-	out = ParsedHttpUrl();
+	out.clear();
 	if (has_unsafe_header_bytes(url)) {
 		err = "server URL contains invalid control or whitespace character";
 		return false;
@@ -220,79 +220,28 @@ bool parse_http_url(std::string_view url, ParsedHttpUrl &out, std::string &err)
 		err = "server URL must not contain query or fragment components";
 		return false;
 	}
-	if (url.rfind("http://", 0u) != 0u) {
-		err = "only http:// server URLs are supported (got '" + std::string(url) + "')";
+	std::string nerr;
+	if (cinder::normalize_http_base_url(url, out, &nerr) != 0) {
+		err = "invalid server URL '" + std::string(url) + "': " + nerr;
 		return false;
 	}
-	std::string_view rest = url.substr(7u);
-	std::string_view authority = rest;
-	const size_t slash = rest.find('/');
-	if (slash != std::string_view::npos) {
-		authority = rest.substr(0u, slash);
-		out.base_path = std::string(rest.substr(slash));
-		while (!out.base_path.empty() && out.base_path.back() == '/')
-			out.base_path.pop_back();
-	}
-	if (authority.empty()) {
-		err = "empty host in server URL";
+	return true;
+}
+
+bool parse_http_url(std::string_view url, ParsedHttpUrl &out, std::string &err)
+{
+	out = ParsedHttpUrl();
+	std::string normalized;
+	if (!normalize_server_url(url, normalized, err))
+		return false;
+	std::string perr;
+	if (cinder::parse_http_endpoint(normalized, out.ep, &perr) != 0) {
+		err = "invalid server URL '" + std::string(url) + "': " + perr;
 		return false;
 	}
-	bool explicit_port = false;
-	if (authority.front() == '[') {
-		const size_t close = authority.find(']');
-		if (close == std::string_view::npos || close == 1u) {
-			err = "malformed IPv6 host in server URL";
-			return false;
-		}
-		out.host = std::string(authority.substr(1u, close - 1u));
-		if (out.host.find('[') != std::string::npos ||
-		    out.host.find(']') != std::string::npos) {
-			err = "malformed IPv6 host in server URL";
-			return false;
-		}
-		out.is_ipv6 = true;
-		if (close + 1u < authority.size()) {
-			if (authority[close + 1u] != ':') {
-				err = "malformed port in server URL";
-				return false;
-			}
-			out.port = std::string(authority.substr(close + 2u));
-			explicit_port = true;
-		}
-	} else {
-		const size_t colon = authority.rfind(':');
-		if (colon != std::string_view::npos) {
-			if (authority.find(':') != colon) {
-				err = "IPv6 host in server URL must be enclosed in brackets";
-				return false;
-			}
-			out.host = std::string(authority.substr(0u, colon));
-			out.port = std::string(authority.substr(colon + 1u));
-			explicit_port = true;
-		} else {
-			out.host = std::string(authority);
-		}
-		if (out.host.find('[') != std::string::npos ||
-		    out.host.find(']') != std::string::npos) {
-			err = "malformed host in server URL";
-			return false;
-		}
-	}
-	if (out.host.empty()) {
-		err = "missing host in server URL";
-		return false;
-	}
-	uint64_t port_num = 0u;
-	if (!parse_strict_dec_u64(out.port, port_num) || port_num == 0u || port_num > 65535u) {
-		err = "invalid port in server URL (expected 1..65535)";
-		return false;
-	}
-	if (out.is_ipv6) {
-		out.host_header =
-			explicit_port ? ("[" + out.host + "]:" + out.port) : ("[" + out.host + "]");
-	} else {
-		out.host_header = explicit_port ? (out.host + ":" + out.port) : out.host;
-	}
+	out.base_path = out.ep.path;
+	while (!out.base_path.empty() && out.base_path.back() == '/')
+		out.base_path.pop_back();
 	return true;
 }
 
@@ -525,31 +474,11 @@ int run_remote_speak(const SpeakCliOptions &opts)
 		body = json_stringify(build_speech_request_json(opts, text));
 	}
 
-	struct addrinfo hints;
-	std::memset(&hints, 0, sizeof(hints));
-	hints.ai_family = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	struct addrinfo *res = nullptr;
-	const int grc = ::getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res);
-	if (grc != 0 || !res) {
-		std::fprintf(stderr, "cinder speak: failed to resolve %s:%s (%s)\n", u.host.c_str(),
-		             u.port.c_str(), ::gai_strerror(grc));
-		return 1;
-	}
-	int fd = -1;
-	for (struct addrinfo *p = res; p; p = p->ai_next) {
-		fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-		if (fd < 0)
-			continue;
-		if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0)
-			break;
-		::close(fd);
-		fd = -1;
-	}
-	::freeaddrinfo(res);
+	std::string connect_err;
+	const int fd = cinder::connect_http_endpoint(u.ep, 30000, nullptr, &connect_err);
 	if (fd < 0) {
-		std::fprintf(stderr, "cinder speak: failed to connect to %s:%s\n", u.host.c_str(),
-		             u.port.c_str());
+		std::fprintf(stderr, "cinder speak: failed to connect to server: %s\n",
+		             connect_err.c_str());
 		return 1;
 	}
 	const int one = 1;
@@ -563,7 +492,7 @@ int run_remote_speak(const SpeakCliOptions &opts)
 	const std::string endpoint = u.base_path + "/v1/audio/speech";
 	std::ostringstream req;
 	req << "POST " << endpoint << " HTTP/1.1\r\n"
-	    << "Host: " << u.host_header << "\r\n"
+	    << "Host: " << u.ep.host_header << "\r\n"
 	    << "Content-Type: " << content_type << "\r\n"
 	    << "Content-Length: " << body.size() << "\r\n";
 	if (!api_key.empty())
@@ -965,10 +894,10 @@ int parse_speak_cli_args(const std::vector<std::string> &args, SpeakCliOptions &
 		} else if (a == "--server" || split_eq("--server", v)) {
 			if (!need_val("--server", v))
 				return -EINVAL;
-			ParsedHttpUrl tmp_u;
-			if (!parse_http_url(v, tmp_u, err))
+			std::string normalized_url;
+			if (!normalize_server_url(v, normalized_url, err))
 				return -EINVAL;
-			out.server_url = v;
+			out.server_url = std::move(normalized_url);
 		} else if (a == "--api-key" || split_eq("--api-key", v)) {
 			if (!need_val("--api-key", v))
 				return -EINVAL;

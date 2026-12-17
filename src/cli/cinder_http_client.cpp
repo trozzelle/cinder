@@ -3,6 +3,7 @@
  */
 
 #include "cli/cinder_http_client.h"
+#include "net_socket.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -74,85 +75,6 @@ bool parse_u32_strict(const std::string &s, uint32_t &out)
 	return true;
 }
 
-struct ParsedUrl {
-	std::string host;
-	std::string port_str;
-	std::string host_header;
-	std::string path;
-};
-
-int parse_http_url(const std::string &url, ParsedUrl &out, std::string *err)
-{
-	out = ParsedUrl{};
-	for (unsigned char c : url) {
-		if (c <= 0x20u || c == 0x7fu) {
-			set_err(err, "URL contains whitespace or control characters");
-			return -EINVAL;
-		}
-	}
-	constexpr std::string_view kPrefix = "http://";
-	if (url.size() <= kPrefix.size() || url.compare(0u, kPrefix.size(), kPrefix) != 0) {
-		set_err(err, "URL must start with http://");
-		return -EINVAL;
-	}
-
-	const std::string rest      = url.substr(kPrefix.size());
-	const size_t      slash     = rest.find('/');
-	const std::string authority = (slash == std::string::npos) ? rest : rest.substr(0u, slash);
-	out.path                    = (slash == std::string::npos) ? "/" : rest.substr(slash);
-
-	if (authority.empty()) {
-		set_err(err, "URL missing host");
-		return -EINVAL;
-	}
-
-	if (authority[0] == '[') {
-		const size_t rb = authority.find(']');
-		if (rb == std::string::npos || rb == 1u) {
-			set_err(err, "invalid IPv6 host in URL");
-			return -EINVAL;
-		}
-		out.host = authority.substr(1u, rb - 1u);
-		if (rb + 1u == authority.size()) {
-			out.port_str    = "80";
-			out.host_header = "[" + out.host + "]";
-		} else if (authority[rb + 1u] == ':') {
-			out.port_str = authority.substr(rb + 2u);
-			uint32_t p = 0u;
-			if (!parse_u32_strict(out.port_str, p) || p == 0u || p > 65535u) {
-				set_err(err, "invalid port in URL");
-				return -EINVAL;
-			}
-			out.host_header = "[" + out.host + "]:" + out.port_str;
-		} else {
-			set_err(err, "malformed authority in URL");
-			return -EINVAL;
-		}
-	} else {
-		const size_t colon = authority.rfind(':');
-		if (colon == std::string::npos) {
-			out.host        = authority;
-			out.port_str    = "80";
-			out.host_header = out.host;
-		} else {
-			out.host     = authority.substr(0u, colon);
-			out.port_str = authority.substr(colon + 1u);
-			uint32_t p = 0u;
-			if (out.host.empty() || !parse_u32_strict(out.port_str, p) || p == 0u || p > 65535u) {
-				set_err(err, "invalid host or port in URL");
-				return -EINVAL;
-			}
-			out.host_header = out.host + ":" + out.port_str;
-		}
-	}
-
-	if (out.host.empty()) {
-		set_err(err, "empty host in URL");
-		return -EINVAL;
-	}
-	return 0;
-}
-
 struct ScopedFd {
 	int fd = -1;
 	~ScopedFd()
@@ -161,6 +83,35 @@ struct ScopedFd {
 			::close(fd);
 	}
 };
+
+/* Connect via the shared TCP/AF_UNIX helper, then restore the non-blocking,
+ * SIGPIPE-free mode the poll-driven I/O below expects. */
+int connect_endpoint(const cinder::HttpEndpoint &ep, Clock::time_point deadline,
+                     const volatile sig_atomic_t *cancel_flag, int &out_fd, std::string *err)
+{
+	out_fd = -1;
+	const auto now = Clock::now();
+	const int ms = (now >= deadline)
+	                       ? 1
+	                       : static_cast<int>(std::min<int64_t>(
+					 std::chrono::duration_cast<std::chrono::milliseconds>(
+						 deadline - now)
+							 .count() +
+						 1,
+					 600000));
+	const int fd = cinder::connect_http_endpoint(ep, ms, cancel_flag, err);
+	if (fd < 0)
+		return fd;
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+	const int flags = ::fcntl(fd, F_GETFL, 0);
+	if (flags >= 0)
+		(void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	out_fd = fd;
+	return 0;
+}
 
 int remaining_ms(Clock::time_point deadline)
 {
@@ -202,93 +153,6 @@ int poll_fd_until(int fd,
 			continue;
 		return 0;
 	}
-}
-
-int connect_tcp(const ParsedUrl &u,
-		Clock::time_point deadline,
-		const volatile sig_atomic_t *cancel_flag,
-		int &out_fd,
-		std::string *err)
-{
-	out_fd = -1;
-	if (cancel_flag && *cancel_flag) {
-		set_err(err, "request cancelled");
-		return -ECANCELED;
-	}
-
-	struct addrinfo hints{};
-	hints.ai_family   = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-
-	struct addrinfo *res = nullptr;
-	const int gai = ::getaddrinfo(u.host.c_str(), u.port_str.c_str(), &hints, &res);
-	if (gai != 0 || !res) {
-		set_err(err, std::string("failed to resolve ") + u.host + ": " + ::gai_strerror(gai));
-		return -EHOSTUNREACH;
-	}
-
-	int last_errno = ECONNREFUSED;
-	for (struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
-		if (cancel_flag && *cancel_flag) {
-			::freeaddrinfo(res);
-			set_err(err, "request cancelled");
-			return -ECANCELED;
-		}
-		const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-		if (fd < 0) {
-			last_errno = errno;
-			continue;
-		}
-#ifdef SO_NOSIGPIPE
-		int one = 1;
-		(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-		const int flags = ::fcntl(fd, F_GETFL, 0);
-		if (flags >= 0)
-			(void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-		const int cr = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
-		if (cr == 0) {
-			::freeaddrinfo(res);
-			out_fd = fd;
-			return 0;
-		}
-		if (errno != EINPROGRESS) {
-			last_errno = errno;
-			::close(fd);
-			continue;
-		}
-
-		const Clock::time_point attempt_deadline =
-			(ai->ai_next != nullptr)
-				? std::min(deadline, Clock::now() + std::chrono::seconds(3))
-				: deadline;
-		const int pr = poll_fd_until(fd, POLLOUT, attempt_deadline, cancel_flag, err);
-		if (pr == -ETIMEDOUT && ai->ai_next != nullptr && Clock::now() < deadline) {
-			last_errno = ETIMEDOUT;
-			::close(fd);
-			continue;
-		}
-		if (pr != 0) {
-			::close(fd);
-			::freeaddrinfo(res);
-			return pr;
-		}
-
-		int so_err = 0;
-		socklen_t so_len = sizeof(so_err);
-		if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
-			::freeaddrinfo(res);
-			out_fd = fd;
-			return 0;
-		}
-		last_errno = (so_err != 0) ? so_err : ECONNREFUSED;
-		::close(fd);
-	}
-
-	::freeaddrinfo(res);
-	set_err(err, "failed to connect to " + u.host_header + ": " + std::strerror(last_errno));
-	return -last_errno;
 }
 
 int send_all(int fd,
@@ -662,11 +526,9 @@ bool valid_header_token(std::string_view s)
 	return true;
 }
 
-std::string build_http_request(const char *method,
-			       const ParsedUrl &u,
-			       const std::string &bearer_token,
-			       const char *accept,
-			       const std::string *json_body)
+std::string build_http_request(const char *method, const cinder::HttpEndpoint &u,
+                               const std::string &bearer_token, const char *accept,
+                               const std::string *json_body)
 {
 	std::string req;
 	req.reserve(256u + (json_body ? json_body->size() : 0u));
@@ -822,8 +684,8 @@ int http_roundtrip_buffered(const char *method,
 		set_err(err, "bearer token contains CR/LF characters");
 		return -EINVAL;
 	}
-	ParsedUrl u;
-	int rc = parse_http_url(url, u, err);
+	cinder::HttpEndpoint u;
+	int rc = cinder::parse_http_endpoint(url, u, err);
 	if (rc != 0)
 		return rc;
 
@@ -831,7 +693,7 @@ int http_roundtrip_buffered(const char *method,
 	const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
 
 	ScopedFd sock;
-	rc = connect_tcp(u, deadline, opts.cancel_flag, sock.fd, err);
+	rc = connect_endpoint(u, deadline, opts.cancel_flag, sock.fd, err);
 	if (rc != 0)
 		return rc;
 
@@ -914,8 +776,8 @@ int http_post_sse(const std::string &url,
 		set_err(err, "bearer token contains CR/LF characters");
 		return -EINVAL;
 	}
-	ParsedUrl u;
-	int rc = parse_http_url(url, u, err);
+	cinder::HttpEndpoint u;
+	int rc = cinder::parse_http_endpoint(url, u, err);
 	if (rc != 0)
 		return rc;
 
@@ -923,7 +785,7 @@ int http_post_sse(const std::string &url,
 	const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
 
 	ScopedFd sock;
-	rc = connect_tcp(u, deadline, opts.cancel_flag, sock.fd, err);
+	rc = connect_endpoint(u, deadline, opts.cancel_flag, sock.fd, err);
 	if (rc != 0)
 		return rc;
 

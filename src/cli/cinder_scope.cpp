@@ -9,6 +9,7 @@
 #include "cli/cinder_service.h"
 #include "cli/cinder_daemon_check.h"
 #include "json.h"
+#include "net_socket.h"
 #include "scope_store.h"
 
 #include <algorithm>
@@ -47,6 +48,20 @@ void set_err(std::string *err, const std::string &msg)
 bool is_loopback_host(const std::string &host)
 {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1";
+}
+
+/* AF_UNIX scope targets travel through ParsedLoopbackUrl::host (port 0) as
+ * "unix:<path>"; AF_UNIX peers are local by construction. */
+constexpr const char *kUnixHostPrefix = "unix:";
+
+bool is_unix_host(const std::string &host)
+{
+	return host.rfind(kUnixHostPrefix, 0u) == 0u;
+}
+
+bool is_unix_base_url(const std::string &url)
+{
+	return url.rfind(kUnixHostPrefix, 0u) == 0u || url.rfind("http+unix://", 0u) == 0u;
 }
 
 bool parse_port_str(const std::string &s, uint16_t &out_port)
@@ -1086,12 +1101,32 @@ int parse_base_url(const std::string &raw_url,
 			url = "http://127.0.0.1:18080";
 	}
 
+	if (is_unix_base_url(url)) {
+		/* Scope addresses absolute API paths, so any request path in the URL is dropped. */
+		std::string normalized;
+		std::string nerr;
+		cinder::HttpEndpoint ep;
+		if (cinder::normalize_http_base_url(url, normalized, &nerr) != 0 ||
+		    cinder::parse_http_endpoint(normalized, ep, &nerr) != 0) {
+			err = "invalid unix socket URL: " + url + " (" + nerr + ")";
+			return -EINVAL;
+		}
+		if (cinder::normalize_http_base_url(std::string(kUnixHostPrefix) + ep.unix_path,
+		                                    out.base_url, &nerr) != 0) {
+			err = "invalid unix socket URL: " + url + " (" + nerr + ")";
+			return -EINVAL;
+		}
+		out.host = std::string(kUnixHostPrefix) + ep.unix_path;
+		out.port = 0u;
+		return 0;
+	}
+
 	while (!url.empty() && url.back() == '/')
 		url.pop_back();
 
 	const std::string scheme = "http://";
 	if (url.rfind(scheme, 0u) != 0u) {
-		err = "only http:// loopback URLs are supported: " + url;
+		err = "only http:// loopback, http+unix:// or unix: URLs are supported: " + url;
 		return -EINVAL;
 	}
 
@@ -1213,7 +1248,8 @@ int http_request_loopback(const std::string &method,
 	out_status = 0;
 	out_body.clear();
 
-	if (!is_loopback_host(host)) {
+	const bool unix_target = is_unix_host(host);
+	if (!unix_target && !is_loopback_host(host)) {
 		set_err(err, "refusing non-loopback host: " + host);
 		return -EINVAL;
 	}
@@ -1222,72 +1258,41 @@ int http_request_loopback(const std::string &method,
 		return -EINVAL;
 	}
 
-	struct addrinfo hints {};
-	hints.ai_family = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	std::string port_str = std::to_string(port);
-	struct addrinfo *res = nullptr;
-	int gai = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
-	if (gai != 0 || !res) {
-		set_err(err, std::string("getaddrinfo failed: ") + ::gai_strerror(gai));
-		return -EHOSTUNREACH;
+	cinder::HttpEndpoint ep;
+	std::string host_hdr;
+	if (unix_target) {
+		ep.is_unix = true;
+		ep.unix_path = host.substr(std::strlen(kUnixHostPrefix));
+		ep.host_header = "localhost";
+		host_hdr = ep.host_header;
+	} else {
+		const std::string port_str = std::to_string(port);
+		ep.host = host;
+		ep.port_str = port_str;
+		host_hdr = ((host.find(':') != std::string::npos) ? ("[" + host + "]") : host) +
+		           ":" + port_str;
+		ep.host_header = host_hdr;
 	}
 
-	int fd = -1;
-	int last_err = ECONNREFUSED;
-	for (struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
-		int s = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-		if (s < 0) {
-			last_err = errno;
-			continue;
-		}
-#ifdef SO_NOSIGPIPE
-		{
-			int one = 1;
-			::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-		}
-#endif
-		int flags = ::fcntl(s, F_GETFL, 0);
-		if (flags >= 0)
-			::fcntl(s, F_SETFL, flags | O_NONBLOCK);
-
-		int rc = ::connect(s, ai->ai_addr, ai->ai_addrlen);
-		if (rc == 0) {
-			fd = s;
-			break;
-		}
-		if (errno == EINPROGRESS) {
-			struct pollfd pfd {};
-			pfd.fd = s;
-			pfd.events = POLLOUT;
-			int pr = ::poll(&pfd, 1, timeout_ms);
-			if (pr > 0) {
-				int so_err = 0;
-				socklen_t slen = sizeof(so_err);
-				if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-					fd = s;
-					break;
-				}
-				last_err = (so_err != 0) ? so_err : ECONNREFUSED;
-			} else if (pr == 0) {
-				last_err = ETIMEDOUT;
-			} else {
-				last_err = errno;
-			}
-		} else {
-			last_err = errno;
-		}
-		::close(s);
-	}
-	::freeaddrinfo(res);
-
+	std::string connect_err;
+	const int fd = cinder::connect_http_endpoint(ep, timeout_ms, nullptr, &connect_err);
 	if (fd < 0) {
-		set_err(err, std::string("connect failed: ") + std::strerror(last_err));
-		return -last_err;
+		set_err(err, "connect failed: " + connect_err);
+		return fd;
+	}
+#ifdef SO_NOSIGPIPE
+	{
+		int one = 1;
+		::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	}
+#endif
+	{
+		const int flags = ::fcntl(fd, F_GETFL, 0);
+		if (flags >= 0)
+			::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 	}
 
-	std::string host_hdr = (host.find(':') != std::string::npos) ? ("[" + host + "]") : host;
-	std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + host_hdr + ":" + port_str + "\r\n";
+	std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + host_hdr + "\r\n";
 	if (!content_type.empty()) {
 		req += "Content-Type: " + content_type + "\r\n";
 		req += "Content-Length: " + std::to_string(req_body.size()) + "\r\n";
@@ -1627,9 +1632,17 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		int probe_status = 0;
 		std::string probe_body;
 		if (http_get_loopback(pu.host, pu.port, "/health", 300, probe_status, probe_body) == 0) {
-			std::fprintf(stderr,
-				     "cinder scope switch: port %u on %s already in use by an unmanaged server\n",
-				     static_cast<unsigned>(pu.port), pu.host.c_str());
+			if (is_unix_host(pu.host)) {
+				std::fprintf(stderr,
+				             "cinder scope switch: socket %s already in use by an "
+				             "unmanaged server\n",
+				             pu.host.c_str() + std::strlen(kUnixHostPrefix));
+			} else {
+				std::fprintf(stderr,
+				             "cinder scope switch: port %u on %s already in use by "
+				             "an unmanaged server\n",
+				             static_cast<unsigned>(pu.port), pu.host.c_str());
+			}
 			return 1;
 		}
 	}

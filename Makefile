@@ -144,6 +144,7 @@ ENGINE_DEPFLAGS := -MMD -MP
 ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ibuild/engine
 ENGINE_STORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/json.o \
+	$(ENGINE_OBJ_DIR)/net_socket.o \
 	$(ENGINE_OBJ_DIR)/gguf.o \
 	$(ENGINE_OBJ_DIR)/gguf_writer.o \
 	$(ENGINE_OBJ_DIR)/ggml_dequant.o \
@@ -394,6 +395,7 @@ ASAN_LDFLAGS     := $(MACOS_MIN_FLAG) $(ASAN_SAN_LDFLAGS)
 
 ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_json.o \
+	$(ASAN_OBJ_DIR)/engine_net_socket.o \
 	$(ASAN_OBJ_DIR)/engine_gguf.o \
 	$(ASAN_OBJ_DIR)/engine_gguf_writer.o \
 	$(ASAN_OBJ_DIR)/engine_ggml_dequant.o \
@@ -1063,6 +1065,9 @@ $(ASAN_DIR)/test_prediction_cursor: $(ASAN_OBJ_DIR)/test_cpp_test_prediction_cur
 $(ASAN_DIR)/test_engine_jinja: $(ASAN_OBJ_DIR)/test_cpp_test_engine_jinja.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+$(ASAN_DIR)/test_net_socket: $(ASAN_OBJ_DIR)/test_cpp_test_net_socket.o $(ASAN_OBJ_DIR)/engine_net_socket.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 $(ASAN_DIR)/test_engine_sampling: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sampling.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_sampling.o $(ASAN_OBJ_DIR)/engine_thinking_budget.o $(ASAN_OBJ_DIR)/engine_grammar.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
@@ -1251,7 +1256,7 @@ $(ASAN_DIR)/test_model_fit: $(ASAN_OBJ_DIR)/test_cpp_test_model_fit.o $(ASAN_OBJ
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
-$(ASAN_DIR)/test_cinder_http_client: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/engine_json.o
+$(ASAN_DIR)/test_cinder_http_client: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_net_socket.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
 
@@ -1378,6 +1383,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_responses_store \
 	$(ASAN_DIR)/test_prediction_cursor \
 	$(ASAN_DIR)/test_engine_jinja \
+	$(ASAN_DIR)/test_net_socket \
 	$(ASAN_DIR)/test_engine_ollama \
 	$(ASAN_DIR)/test_engine_sampling \
 	$(ASAN_DIR)/test_cinder_cli \
@@ -2059,11 +2065,19 @@ test-prediction-cursor: build/test_prediction_cursor
 test-engine-jinja: build/test_engine_jinja
 	./build/test_engine_jinja
 
+.PHONY: test-net-socket
+test-net-socket: build/test_net_socket
+	./build/test_net_socket
+
 .PHONY: test-engine-sampling
 test-engine-sampling: build/test_engine_sampling
 	./build/test_engine_sampling
 
 $(ENGINE_OBJ_DIR)/json.o: engine/json.cpp engine/json.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/net_socket.o: engine/net_socket.cpp engine/net_socket.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -3440,6 +3454,11 @@ build/test_engine_jinja: tests/test_engine_jinja.cpp $(ENGINE_STORE_OBJS)
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_jinja.cpp $(filter %.o,$^) -o $@
 	@echo "Built $@"
 
+build/test_net_socket: tests/test_net_socket.cpp $(ENGINE_OBJ_DIR)/net_socket.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_net_socket.cpp $(filter %.o,$^) -lpthread -o $@
+	@echo "Built $@"
+
 build/test_engine_sampling: tests/test_engine_sampling.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/sampling.o $(ENGINE_OBJ_DIR)/thinking_budget.o $(ENGINE_OBJ_DIR)/grammar.o
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_sampling.cpp $(filter %.o,$^) -o $@
@@ -3596,7 +3615,7 @@ build/test_model_fit: tests/test_model_fit.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(C
 test-model-fit: build/test_model_fit
 	./build/test_model_fit
 
-build/test_cinder_http_client: tests/test_cinder_http_client.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(ENGINE_OBJ_DIR)/json.o
+build/test_cinder_http_client: tests/test_cinder_http_client.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/net_socket.o
 	@mkdir -p build
 	$(CXX) $(CLI_CXXFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
 	@echo "Built $@"

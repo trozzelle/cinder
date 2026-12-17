@@ -19,6 +19,7 @@
 #define CINDER_ENGINE_SERVER_H
 
 #include "grammar.h"
+#include "net_socket.h"
 #include "responses_store.h"
 #include "scheduler.h"
 #include "thinking_budget.h"
@@ -119,6 +120,11 @@ public:
 	void stop();
 
 	uint16_t    bound_port() const { return bound_port_; }
+	/* Filesystem path of the bound AF_UNIX listener ("" when listening on TCP). */
+	std::string bound_unix_path() const
+	{
+		return listen_sock_.unix_path;
+	}
 	bool        is_ready() const { return phase_.load(std::memory_order_acquire) == Phase::Ready; } /* false while dormant */
 	std::string model_alias() const { return model_alias_; }
 	scope::ScopeServer *scope_server() const { return scope_server_.get(); }
@@ -258,7 +264,7 @@ private:
 	bool                     cors_wildcard_  = false;
 	std::vector<std::string> cors_allowed_origins_;
 	std::string              model_alias_;
-	int                      listen_fd_   = -1;
+	BoundListenSocket listen_sock_;
 	int                      wake_pipe_[2] = {-1, -1};
 	uint16_t                 bound_port_  = 0u;
 	bool                     port_file_written_ = false;

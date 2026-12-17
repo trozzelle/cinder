@@ -178,6 +178,27 @@ void test_parse_launch_args_and_url_validation()
 	assert(normalize_launch_base_url("http://127.0.0.1:18080/myv1") == "http://127.0.0.1:18080/myv1");
 	assert(normalize_launch_base_url("http://[::1]:18080/v1") == "http://[::1]:18080");
 
+	/* AF_UNIX endpoints: supported for env, exec, and --print-env; rejected for third-party
+	 * agent targets whose HTTP stacks require http:// TCP URLs. */
+	assert(parse_launch_args({"env", "--url", "unix:/tmp/cinder.sock"}, opts, err) == 0);
+	assert(normalize_launch_base_url(opts.url) == "http+unix://%2Ftmp%2Fcinder.sock");
+	assert(parse_launch_args(
+		       {"exec", "--url=http+unix://%2Ftmp%2Fcinder.sock/v1/", "--", "env"}, opts,
+		       err) == 0);
+	assert(normalize_launch_base_url(opts.url) == "http+unix://%2Ftmp%2Fcinder.sock");
+	assert(parse_launch_args({"claude", "--print-env", "--url", "unix:/tmp/cinder.sock"}, opts,
+	                         err) == 0);
+	assert(parse_launch_args({"claude", "--url", "unix:/tmp/cinder.sock"}, opts, err) != 0);
+	assert(err.find("requires an http:// TCP URL") != std::string::npos);
+	assert(parse_launch_args({"codex", "--url", "http+unix://%2Ftmp%2Fcinder.sock"}, opts,
+	                         err) != 0);
+	assert(normalize_launch_base_url("unix:/tmp/cinder.sock/") ==
+	       "http+unix://%2Ftmp%2Fcinder.sock");
+	assert(normalize_launch_base_url("http+unix://%2Ftmp%2Fcinder.sock/v1") ==
+	       "http+unix://%2Ftmp%2Fcinder.sock");
+	assert(normalize_launch_base_url("unix:/tmp/cinder.sock") + "/v1/models" ==
+	       "http+unix://%2Ftmp%2Fcinder.sock/v1/models");
+
 	assert(parse_launch_args({"claude", "--url", "http://[::1]:18080/v1"}, opts, err) == 0);
 	assert(parse_launch_args({"env", "--url=http://127.0.0.1:18080"}, opts, err) == 0);
 	assert(opts.target == LaunchTarget::Env);
@@ -235,6 +256,14 @@ void test_parse_launch_args_and_url_validation()
 	expect_fail({"claude", "--url", "http://127.0.0.1:18080#frag"});
 	expect_fail({"claude", "--url", "http://user@127.0.0.1:18080"});
 	expect_fail({"claude", "--url", "http://[::1]:bad"});
+	expect_fail({"claude", "--url", "unix:"});
+	expect_fail({"claude", "--url", "unix:/"});
+	expect_fail({"claude", "--url", "unix:/tmp/a b.sock"});
+	expect_fail({"claude", "--url", "unix:/tmp/cinder.sock?x=1"});
+	expect_fail({"claude", "--url", "http+unix://"});
+	expect_fail({"claude", "--url", "http+unix://%ZZ"});
+	expect_fail({"claude", "--url", "http+unix://%2Ftmp%2Fcinder.sock#frag"});
+	expect_fail({"claude", "m.gguf", "--url", "unix:/tmp/cinder.sock", "--managed"});
 	expect_fail({"claude", "m.gguf", "--url", "http://127.0.0.1:18080", "--managed"});
 	expect_fail({"claude", "--managed"});
 	expect_fail({"env", "m.gguf", "--managed"});

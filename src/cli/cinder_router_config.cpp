@@ -10,6 +10,7 @@
 
 #include "cli/cinder_models.h"
 #include "cli/cinder_toml.h"
+#include "net_socket.h"
 #include "lora.h"
 #include "tts_config.h"
 #include "vision_config.h"
@@ -1422,6 +1423,12 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		}
 		if (!ok)
 			return d.fail(hv->line, "'host' must be a non-empty string without whitespace");
+		if (hv->str.rfind("unix:", 0) == 0) {
+			ListenEndpoint ep;
+			std::string perr;
+			if (parse_listen_endpoint(hv->str, 0u, ep, &perr) != 0)
+				return d.fail(hv->line, "invalid 'host' unix socket: " + perr);
+		}
 		cfg.host = hv->str;
 	}
 	uint32_t u = 0u;

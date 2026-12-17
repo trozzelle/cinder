@@ -30,6 +30,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -207,6 +208,112 @@ void test_malformed_models_fallback()
 	assert(cinder::json_parse(out, root) == 0);
 	assert(root["running"].as_bool() == true);
 	assert(root["served_model"].is_null());
+}
+
+void test_unix_base_url()
+{
+	ParsedLoopbackUrl pu;
+	std::string err;
+
+	/* unix:<path> and http+unix://<enc> both yield the AF_UNIX scope target. */
+	assert(parse_base_url("unix:/tmp/cinder.sock", pu, err) == 0);
+	assert(pu.host == "unix:/tmp/cinder.sock");
+	assert(pu.port == 0u);
+	assert(pu.base_url == "http+unix://%2Ftmp%2Fcinder.sock");
+
+	assert(parse_base_url("http+unix://%2Ftmp%2Fcinder.sock/", pu, err) == 0);
+	assert(pu.host == "unix:/tmp/cinder.sock");
+	assert(pu.base_url == "http+unix://%2Ftmp%2Fcinder.sock");
+
+	::setenv("CINDER_URL", "unix:/tmp/env.sock", 1);
+	assert(parse_base_url("", pu, err) == 0);
+	assert(pu.host == "unix:/tmp/env.sock");
+	::unsetenv("CINDER_URL");
+
+	assert(parse_base_url("unix:", pu, err) == -EINVAL);
+	assert(parse_base_url("unix:/tmp/a b.sock", pu, err) == -EINVAL);
+	assert(parse_base_url("http+unix://", pu, err) == -EINVAL);
+	assert(parse_base_url("http+unix://%ZZ", pu, err) == -EINVAL);
+
+	/* --url validation in the CLI parser accepts AF_UNIX targets too. */
+	ScopeCliArgs out;
+	assert(parse_scope_cli_args({"jobs", "--url", "unix:/tmp/cinder.sock"}, out, err) == 0);
+	assert(out.jobs.url == "unix:/tmp/cinder.sock");
+	assert(parse_scope_cli_args({"jobs", "--url", "unix:"}, out, err) == -EINVAL);
+
+	/* AF_UNIX transport: GET and POST reach a unix-socket server, Host is "localhost". */
+	char tmpl[] = "/tmp/cndr_scope_XXXXXX";
+	const char *dir = ::mkdtemp(tmpl);
+	assert(dir != nullptr);
+	const std::string sock_dir = dir;
+	const std::string sock_path = sock_dir + "/s.sock";
+
+	const int lfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(lfd >= 0);
+	struct sockaddr_un addr = {};
+	addr.sun_family = AF_UNIX;
+	assert(sock_path.size() < sizeof(addr.sun_path));
+	std::strcpy(addr.sun_path, sock_path.c_str());
+	assert(::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+	assert(::listen(lfd, 4) == 0);
+
+	std::string captured[2];
+	std::thread srv([&]() {
+		for (int i = 0; i < 2; ++i) {
+			const int cfd = ::accept(lfd, nullptr, nullptr);
+			if (cfd < 0)
+				return;
+			std::string req;
+			char buf[2048];
+			size_t need = std::string::npos;
+			while (need == std::string::npos || req.size() < need) {
+				const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				req.append(buf, static_cast<size_t>(n));
+				const size_t he = req.find("\r\n\r\n");
+				if (he != std::string::npos && need == std::string::npos) {
+					const size_t cl = req.find("Content-Length:");
+					need = he + 4u +
+					       ((cl != std::string::npos && cl < he)
+					                ? static_cast<size_t>(std::strtoull(
+								  req.c_str() + cl + 15u, nullptr,
+								  10))
+					                : 0u);
+				}
+			}
+			captured[i] = req;
+			const std::string body = R"({"status":"ok"})";
+			const std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: " +
+			                         std::to_string(body.size()) +
+			                         "\r\nConnection: close\r\n\r\n" + body;
+			(void)::send(cfd, resp.data(), resp.size(), 0);
+			::close(cfd);
+		}
+	});
+
+	assert(parse_base_url("unix:" + sock_path, pu, err) == 0);
+	int status = 0;
+	std::string body;
+	assert(http_get_loopback(pu.host, pu.port, "/scope/api/status", 2000, status, body, &err) ==
+	       0);
+	assert(status == 200);
+	assert(body == R"({"status":"ok"})");
+	assert(http_post_loopback(pu.host, pu.port, "/scope/api/lens/use", "{}", 2000, status, body,
+	                          &err) == 0);
+	assert(status == 200);
+
+	srv.join();
+	::close(lfd);
+	(void)::unlink(sock_path.c_str());
+	(void)::rmdir(sock_dir.c_str());
+
+	assert(captured[0].rfind("GET /scope/api/status HTTP/1.1\r\n", 0u) == 0u);
+	assert(captured[0].find("Host: localhost\r\n") != std::string::npos);
+	assert(captured[1].rfind("POST /scope/api/lens/use HTTP/1.1\r\n", 0u) == 0u);
+
+	/* Socket gone: connect failure is reported as an error, not a crash. */
+	assert(http_get_loopback(pu.host, pu.port, "/health", 500, status, body, &err) != 0);
 }
 
 void test_ipv6_base_url()
@@ -1799,6 +1906,7 @@ int main()
 	test_http_get_loopback();
 	test_malformed_models_fallback();
 	test_ipv6_base_url();
+	test_unix_base_url();
 	test_chunked_http_get_loopback();
 	test_chat_map_entry_path_fallback();
 	test_parse_wave2_scope_cli_args();

@@ -23,6 +23,7 @@
 #include "cli/cinder_ollama_store.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router_config.h"
+#include "net_socket.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -110,6 +111,11 @@ public:
 	int reload_config(const RouterConfig &new_cfg, std::string *err = nullptr);
 
 	uint16_t           bound_port() const;
+	/* Filesystem path of the bound AF_UNIX listener ("" when listening on TCP). */
+	std::string bound_unix_path() const
+	{
+		return listen_sock_.unix_path;
+	}
 	size_t max_request_body_bytes() const;
 	PoolStatusSnapshot pool_snapshot() const;
 
@@ -199,7 +205,7 @@ private:
 	std::set<std::string>              active_api_pulls_;
 	std::set<std::string>              active_api_deletes_;
 
-	int               listen_fd_   = -1;
+	BoundListenSocket listen_sock_;
 	int               wake_pipe_[2] = {-1, -1};
 	std::atomic<uint16_t> bound_port_{0u};
 	std::atomic<size_t> max_request_body_bytes_{128u * 1024u * 1024u};
