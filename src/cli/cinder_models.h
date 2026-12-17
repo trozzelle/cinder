@@ -11,6 +11,7 @@
 #include "cli/cinder_paths.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,6 +35,29 @@ struct HfTreeEntry {
 	uint64_t    size = 0u;
 	std::string lfs_oid;     /* SHA-256 hex if LFS */
 };
+
+struct PullProgressEvent {
+	std::string status;    /* e.g. "pulling manifest", "downloading <file>", "verifying sha256 digest", "writing manifest", "success" */
+	std::string digest;    /* "sha256:<hex>" when known */
+	uint64_t    total     = 0u;
+	uint64_t    completed = 0u;
+};
+using PullProgressCallback = std::function<bool(const PullProgressEvent &)>; /* return false to cancel */
+
+struct PullModelOptions {
+	std::string repo_spec;    /* owner/repo[@rev] */
+	std::string file_pattern; /* optional GGUF quant/file selector */
+	std::string models_dir;
+	std::string token;        /* optional override; falls back to HF_TOKEN / ~/.cache/huggingface/token */
+};
+
+/* Returns 0 on success, -EINVAL invalid ref, -EAGAIN ambiguous GGUF choices (populates out_choices),
+ * -ECANCELED if on_progress returned false, -EIO on network/SHA-256/disk failure. */
+int pull_hf_model(const PullModelOptions &opts,
+		  const PullProgressCallback &on_progress,
+		  CachedModel *out_model = nullptr,
+		  std::vector<std::string> *out_choices = nullptr,
+		  std::string *err = nullptr);
 
 /* Parse Hugging Face /api/models/<repo>/tree/<rev>?recursive=1 JSON array. */
 int parse_hf_tree_json(std::string_view json_text,

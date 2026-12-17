@@ -1615,6 +1615,32 @@ void test_chat_auto_pull_managed_mode()
 }
 
 
+static void test_pull_hf_model_validation_and_cancel()
+{
+	cinder::cli::PullModelOptions o;
+	o.models_dir = "/tmp/cinder-pull-hf-unused";
+	for (const char *bad : {"../etc/passwd", ""}) {
+		o.repo_spec = bad;
+		std::string err;
+		bool called = false;
+		int rc = cinder::cli::pull_hf_model(o, [&](const cinder::cli::PullProgressEvent &) {
+			called = true;
+			return true;
+		}, nullptr, nullptr, &err);
+		assert(rc == -EINVAL);
+		assert(!called);
+	}
+	o.repo_spec = "owner/repo";
+	std::string first;
+	int rc = cinder::cli::pull_hf_model(o, [&](const cinder::cli::PullProgressEvent &ev) {
+		first = ev.status;
+		return false;
+	});
+	assert(rc == -ECANCELED);
+	assert(first == "pulling manifest");
+	std::printf("  [PASS] pull_hf_model rejects invalid refs and honors cancellation\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1636,6 +1662,7 @@ int main()
 	test_chat_no_pull_flag_parsing();
 	test_resolve_or_pull_model_arg();
 	test_chat_auto_pull_managed_mode();
+	test_pull_hf_model_validation_and_cancel();
 	std::printf("All Cinder CLI models & chat tests PASSED.\n");
 	return 0;
 }
