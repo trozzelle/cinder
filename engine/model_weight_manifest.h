@@ -192,6 +192,31 @@ struct Gemma4PleWeightManifest {
 	const TensorView *host_embed = nullptr; /* host mmap token_embd for LayerSplit secondary */
 };
 
+struct AltUpWeightManifest {
+	bool present = false;
+	/* GGUF stores stacked 3D [d_model, d_model, altup_num_inputs - 1]; HF stores (p - 1) 2D [d_model, d_model]. */
+	const TensorView *proj_3d = nullptr;
+	std::vector<const TensorView *> proj_list;
+	const TensorView *unembd_proj_3d = nullptr;
+	std::vector<const TensorView *> unembd_proj_list;
+};
+
+struct AltUpLayerWeightManifest {
+	bool present = false;
+	const TensorView *correct_coef = nullptr;  /* [altup_num_inputs, altup_num_inputs] */
+	const TensorView *correct_scale = nullptr; /* [d_model] (when cfg.altup_correct_scale) */
+	const TensorView *predict_coef = nullptr;  /* [altup_num_inputs, altup_num_inputs^2] */
+	const TensorView *router = nullptr;        /* [d_model, altup_num_inputs] */
+	const TensorView *router_norm = nullptr;   /* [d_model] */
+};
+
+struct LaurelLayerWeightManifest {
+	bool present = false;
+	const TensorView *linear_left = nullptr;  /* [d_model, laurel_rank] */
+	const TensorView *linear_right = nullptr; /* [laurel_rank, d_model] */
+	const TensorView *post_norm = nullptr;    /* [d_model] */
+};
+
 struct DenseFfnWeightManifest {
 	uint32_t d_ff = 0u;
 	const TensorView *gate = nullptr;    /* null for 2-matrix GELU FFN or fused gate_up */
@@ -313,6 +338,8 @@ struct LayerWeightManifest {
 	MoeWeightManifest moe;
 	DenseFfnWeightManifest dense_ffn;
 	Gemma4PleLayerWeightManifest gemma4_ple;
+	AltUpLayerWeightManifest altup;
+	LaurelLayerWeightManifest laurel;
 	const TensorView *layer_output_scale = nullptr; /* [1] (Gemma 4 layer_scalar) */
 };
 
@@ -361,6 +388,7 @@ struct ModelWeightManifest {
 	std::vector<const TensorView *> ple_table_shards;
 	float                           ple_table_scale = 1.0f;
 	Gemma4PleWeightManifest gemma4_ple;
+	AltUpWeightManifest altup;
 
 	std::vector<LayerWeightManifest> layers;
 	MtpWeightManifest                mtp;

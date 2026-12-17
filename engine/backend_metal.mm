@@ -997,6 +997,11 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		if (cfg.is_gemma3n() || cfg.has_altup() || cfg.has_laurel()) {
+			std::fprintf(stderr, "MetalBackend: Gemma 3n AltUp/Laurel is not yet "
+			                     "supported on Metal\n");
+			return -ENOTSUP;
+		}
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
 				if (cfg.qsa_compress_ratio(l) > 0u &&

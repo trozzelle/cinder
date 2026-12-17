@@ -1395,6 +1395,54 @@ int resolve_layer_weights(const ModelStore &store,
 		lw.gemma4_ple.post_norm = pn;
 	}
 
+	/* Optional Gemma 3n per-layer AltUp residual mixer */
+	if (cfg.has_altup() && !is_mtp_layer) {
+		const uint64_t p = cfg.altup_num_inputs;
+		const TensorView *cc = store.find_tensor(pfx + "altup_correct_coef.weight");
+		const TensorView *pc = store.find_tensor(pfx + "altup_predict_coef.weight");
+		const TensorView *rt = store.find_tensor(pfx + "altup_router.weight");
+		const TensorView *rn = store.find_tensor(pfx + "altup_router_norm.weight");
+		if (!cc || !pc || !rt || !rn)
+			return -ENOENT;
+		if (validate_weight_matrix(cc, p, p) != 0 ||
+		    validate_weight_matrix(pc, p, p * p) != 0 ||
+		    validate_weight_matrix(rt, cfg.d_model, p) != 0 ||
+		    validate_f32_vector_tensor(rn, cfg.d_model) != 0)
+			return -EINVAL;
+		const TensorView *cs = nullptr;
+		if (cfg.altup_correct_scale) {
+			cs = find_tensor_any(store, pfx,
+			                     {"altup_correct_scale.weight", "altup_correct_scale"});
+			if (!cs)
+				return -ENOENT;
+			if (validate_f32_vector_tensor(cs, cfg.d_model) != 0)
+				return -EINVAL;
+		}
+		lw.altup.present = true;
+		lw.altup.correct_coef = cc;
+		lw.altup.correct_scale = cs;
+		lw.altup.predict_coef = pc;
+		lw.altup.router = rt;
+		lw.altup.router_norm = rn;
+	}
+
+	/* Optional Gemma 3n per-layer Laurel low-rank residual block */
+	if (cfg.has_laurel() && !is_mtp_layer) {
+		const TensorView *ll = store.find_tensor(pfx + "laurel_l.weight");
+		const TensorView *lr = store.find_tensor(pfx + "laurel_r.weight");
+		const TensorView *ln = store.find_tensor(pfx + "laurel_post_norm.weight");
+		if (!ll || !lr || !ln)
+			return -ENOENT;
+		if (validate_weight_matrix(ll, cfg.d_model, cfg.laurel_rank) != 0 ||
+		    validate_weight_matrix(lr, cfg.laurel_rank, cfg.d_model) != 0 ||
+		    validate_f32_vector_tensor(ln, cfg.d_model) != 0)
+			return -EINVAL;
+		lw.laurel.present = true;
+		lw.laurel.linear_left = ll;
+		lw.laurel.linear_right = lr;
+		lw.laurel.post_norm = ln;
+	}
+
 	/* Optional Gemma 4 per-layer output scalar [1] */
 	if (const TensorView *los = find_tensor_any(
 		    store, pfx, {"layer_output_scale.weight", "out_scale.weight"})) {
@@ -1610,6 +1658,15 @@ int resolve_model_weights(const ModelStore &store,
 		return -EINVAL;
 	if (plan.slice.experts_only && !cfg.is_moe())
 		return -EINVAL;
+	if (cfg.has_altup()) {
+		if (cfg.has_mhc() || cfg.altup_num_inputs < 2u ||
+		    cfg.altup_num_inputs > ModelConfig::kMaxAltUpInputs ||
+		    cfg.altup_active_idx >= cfg.altup_num_inputs)
+			return -EINVAL;
+		uint32_t res_dim_check = 0u;
+		if (__builtin_mul_overflow(cfg.d_model, cfg.altup_num_inputs, &res_dim_check))
+			return -EINVAL;
+	}
 
 	out.experts_only = plan.slice.experts_only;
 	out.exp_start    = cfg.is_moe() ? std::min(plan.slice.exp_start, cfg.n_experts) : 0u;
@@ -1781,6 +1838,53 @@ int resolve_model_weights(const ModelStore &store,
 		out.gemma4_ple.model_proj = mp;
 		out.gemma4_ple.proj_norm = pn;
 		out.gemma4_ple.host_embed = he;
+	}
+
+	if (!out.experts_only && cfg.has_altup()) {
+		const uint32_t n_extra = cfg.altup_num_inputs - 1u;
+		if (out.has_embed) {
+			if (const TensorView *p3 = store.find_tensor("altup_proj.weight")) {
+				if (validate_weight_expert(p3, cfg.d_model, cfg.d_model, n_extra) !=
+				    0)
+					return -EINVAL;
+				out.altup.proj_3d = p3;
+			} else {
+				out.altup.proj_list.resize(n_extra, nullptr);
+				for (uint32_t k = 0u; k < n_extra; k++) {
+					const TensorView *pk = store.find_tensor(
+						"altup_proj." + std::to_string(k) + ".weight");
+					if (!pk)
+						return -ENOENT;
+					if (validate_weight_matrix(pk, cfg.d_model, cfg.d_model) !=
+					    0)
+						return -EINVAL;
+					out.altup.proj_list[k] = pk;
+				}
+			}
+			out.altup.present = true;
+		}
+		if (out.has_head) {
+			if (const TensorView *u3 = store.find_tensor("altup_unembd_proj.weight")) {
+				if (validate_weight_expert(u3, cfg.d_model, cfg.d_model, n_extra) !=
+				    0)
+					return -EINVAL;
+				out.altup.unembd_proj_3d = u3;
+			} else {
+				out.altup.unembd_proj_list.resize(n_extra, nullptr);
+				for (uint32_t k = 0u; k < n_extra; k++) {
+					const TensorView *uk =
+						store.find_tensor("altup_unembd_proj." +
+					                          std::to_string(k) + ".weight");
+					if (!uk)
+						return -ENOENT;
+					if (validate_weight_matrix(uk, cfg.d_model, cfg.d_model) !=
+					    0)
+						return -EINVAL;
+					out.altup.unembd_proj_list[k] = uk;
+				}
+			}
+			out.altup.present = true;
+		}
 	}
 
 	if (out.has_embed) {

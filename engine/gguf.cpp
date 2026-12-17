@@ -608,6 +608,7 @@ bool is_model_tensor_name(const std::string &name, uint32_t total_blocks)
 	    name == "hc_head_down.weight" || name == "hc_head_up.weight" ||
 	    name == "per_layer_token_embd.weight" || name == "per_layer_tok_embd.weight" ||
 	    name == "per_layer_model_proj.weight" || name == "per_layer_proj_norm.weight" ||
+	    name == "altup_proj.weight" || name == "altup_unembd_proj.weight" ||
 	    name == "rope_freqs.weight")
 		return true;
 
@@ -1691,6 +1692,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::Llama4;
 	} else if (out.arch_name == "gemma4") {
 		out.arch = ArchKind::Gemma4;
+	} else if (out.arch_name == "gemma3n") {
+		out.arch = ArchKind::Gemma3n;
 	} else if (out.arch_name == "minimax-m2") {
 		out.arch = ArchKind::MiniMaxM2;
 	} else if (out.arch_name == "command-r" || out.arch_name == "cohere2") {
@@ -1948,8 +1951,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma ||
 	                 out.arch == ArchKind::ModernBert || out.arch == ArchKind::Gemma3 ||
 	                 out.arch == ArchKind::Phi3 || out.arch == ArchKind::GptOss ||
-	                 out.arch == ArchKind::Gemma4 || out.arch == ArchKind::MiniMaxM2 ||
-	                 out.arch == ArchKind::Lfm2);
+	                 out.arch == ArchKind::Gemma4 || out.arch == ArchKind::Gemma3n ||
+	                 out.arch == ArchKind::MiniMaxM2 || out.arch == ArchKind::Lfm2);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -2065,7 +2068,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		if (find_tensor(blk + "attn_q_norm.weight") != nullptr)
 			out.has_qk_norm = true;
 
-		if (kind == LayerKind::FullAttention && out.arch != ArchKind::Gemma4) {
+		if (kind == LayerKind::FullAttention && out.arch != ArchKind::Gemma4 &&
+		    out.arch != ArchKind::Gemma3n) {
 			const TensorView *wq = find_tensor(blk + "attn_q.weight");
 			if (wq && wq->ndims >= 2 && out.n_heads > 0 && out.head_dim > 0) {
 				uint64_t expected_q = static_cast<uint64_t>(out.n_heads) * out.head_dim;
@@ -2267,8 +2271,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	}
 
 	/* Per-Layer N-Gram Hash Embeddings (qwen4exp PLE) */
-	if (out.arch != ArchKind::Gemma4 && get_u32_array(p + "ple.layers", out.ple_layers) &&
-	    !out.ple_layers.empty()) {
+	if (out.arch != ArchKind::Gemma4 && out.arch != ArchKind::Gemma3n &&
+	    get_u32_array(p + "ple.layers", out.ple_layers) && !out.ple_layers.empty()) {
 		get_u32(p + "ple.ngram_size", out.ple_ngram_size);
 		get_u32(p + "ple.heads_per_ngram", out.ple_heads_per_ngram);
 		constexpr uint32_t kMaxPleNgram = 64u;
@@ -2583,6 +2587,14 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				for (uint32_t l = 0u; l < out.n_layers; l++) {
 					const bool is_full =
 						(((l + 1u) % 6u) == 0u) || (l + 1u == out.n_layers);
+					out.layer_sliding_windows[l] =
+						is_full ? 0u : out.sliding_window;
+				}
+			} else if (out.arch == ArchKind::Gemma3n) {
+				/* Gemma 3n default: 4:1 SWA:full ((l + 1) % 5 == 0 -> full). */
+				out.layer_sliding_windows.resize(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++) {
+					const bool is_full = (((l + 1u) % 5u) == 0u);
 					out.layer_sliding_windows[l] =
 						is_full ? 0u : out.sliding_window;
 				}
@@ -3414,6 +3426,172 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				out.norm_topk_prob = true;
 				out.expert_weights_norm = true;
 				out.routed_scaling_factor = 1.0f;
+			}
+
+			/* Stateless token PLE (E2B / E4B). */
+			uint32_t ple_dim = 0u;
+			get_u32(p + "embedding_length_per_layer_input", ple_dim);
+			if (ple_dim > 0u) {
+				out.gemma4_ple_dim = ple_dim;
+				if (const TensorView *pt =
+				            find_tensor("per_layer_token_embd.weight")) {
+					if (pt->ndims == 2u &&
+					    pt->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+						out.gemma4_ple_vocab_size =
+							static_cast<uint32_t>(pt->dims[1]);
+					} else if (pt->ndims == 3u &&
+					           pt->dims[2] <=
+					                   std::numeric_limits<uint32_t>::max()) {
+						out.gemma4_ple_vocab_size =
+							static_cast<uint32_t>(pt->dims[2]);
+					}
+				}
+				if (out.gemma4_ple_vocab_size == 0u)
+					out.gemma4_ple_vocab_size = out.vocab_size;
+			}
+		}
+
+		if (out.arch == ArchKind::Gemma3n) {
+			out.embed_scale = std::sqrt(static_cast<float>(out.d_model));
+			out.ffn_act = FfnActivation::GeGluTanh;
+			out.has_post_norms = true;
+			out.has_qk_norm = true;
+			out.has_v_norm_weightless = true;
+			out.has_layer_scalar = false;
+			out.attn_scale_override = 1.0f;
+			out.final_logit_softcap = 30.0f;
+
+			if (get_f32(p + "final_logit_softcapping", out.final_logit_softcap)) {
+				if (!std::isfinite(out.final_logit_softcap) ||
+				    out.final_logit_softcap < 0.0f) {
+					set_err(err, "invalid negative or non-finite '" + p +
+					                     "final_logit_softcapping'");
+					return -EINVAL;
+				}
+			}
+			if (!get_f32(p + "rope.freq_base_swa", out.rope_theta_local))
+				get_f32(p + "rope.freq_base_local", out.rope_theta_local);
+			if (out.rope_theta_local < 0.0f || !std::isfinite(out.rope_theta_local)) {
+				set_err(err, "invalid '" + p + "rope.freq_base_swa'");
+				return -EINVAL;
+			}
+			if (out.has_any_swa() && out.rope_theta_local == 0.0f)
+				out.rope_theta_local = 10000.0f;
+
+			/* Cross-layer KV sharing (trailing shared_kv_layers reuse last unshared layer of same type). */
+			uint32_t shared_kv_layers = 0u;
+			get_u32(p + "attention.shared_kv_layers", shared_kv_layers);
+			if (shared_kv_layers >= out.n_layers) {
+				set_err(err, "invalid '" + p +
+				                     "attention.shared_kv_layers' >= block_count");
+				return -EINVAL;
+			}
+			if (shared_kv_layers > 0u) {
+				const uint32_t first_shared = out.n_layers - shared_kv_layers;
+				int32_t last_swa = -1;
+				int32_t last_full = -1;
+				for (uint32_t l = 0u; l < first_shared; l++) {
+					if (out.is_swa_layer(l))
+						last_swa = static_cast<int32_t>(l);
+					else
+						last_full = static_cast<int32_t>(l);
+				}
+				out.layer_kv_source.assign(out.n_layers, -1);
+				for (uint32_t l = first_shared; l < out.n_layers; l++) {
+					const int32_t src =
+						out.is_swa_layer(l) ? last_swa : last_full;
+					if (src < 0) {
+						set_err(err,
+						        "Gemma 3n shared KV layer " +
+						                std::to_string(l) +
+						                " has no preceding unshared layer "
+						                "of matching attention type");
+						return -EINVAL;
+					}
+					out.layer_kv_source[l] = src;
+				}
+			}
+
+			/* MatFormer per-layer feed_forward_length array. */
+			std::vector<uint32_t> dff_arr;
+			if (get_u32_array(p + "feed_forward_length", dff_arr)) {
+				if (dff_arr.size() != out.n_layers) {
+					set_err(err, "'" + p +
+					                     "feed_forward_length' array length "
+					                     "must match block_count");
+					return -EINVAL;
+				}
+				uint32_t max_dff = 0u;
+				bool varies = false;
+				for (uint32_t l = 0u; l < out.n_layers; l++) {
+					if (dff_arr[l] == 0u) {
+						set_err(err, "invalid zero Gemma 3n "
+						             "feed_forward_length");
+						return -EINVAL;
+					}
+					if (dff_arr[l] != dff_arr[0])
+						varies = true;
+					if (dff_arr[l] > max_dff)
+						max_dff = dff_arr[l];
+				}
+				if (varies) {
+					out.d_ff = max_dff;
+					out.layer_d_ff = std::move(dff_arr);
+				}
+			}
+
+			/* AltUp & Laurel geometry. */
+			out.altup_num_inputs = 4u;
+			get_u32(p + "altup.num_inputs", out.altup_num_inputs);
+			out.altup_active_idx = 0u;
+			get_u32(p + "altup.active_idx", out.altup_active_idx);
+			if (out.altup_num_inputs < 2u ||
+			    out.altup_num_inputs > ModelConfig::kMaxAltUpInputs ||
+			    out.altup_active_idx >= out.altup_num_inputs) {
+				set_err(err,
+				        "invalid Gemma 3n altup.num_inputs / altup.active_idx");
+				return -EINVAL;
+			}
+			uint32_t res_dim_check = 0u;
+			if (__builtin_mul_overflow(out.d_model, out.altup_num_inputs,
+			                           &res_dim_check)) {
+				set_err(err, "Gemma 3n altup residual_dim overflow");
+				return -EINVAL;
+			}
+			out.altup_correct_scale =
+				(find_tensor("blk.0.altup_correct_scale.weight") != nullptr ||
+			         find_tensor("blk.0.altup_correct_scale") != nullptr);
+
+			out.laurel_rank = 0u;
+			if (!get_u32(p + "laurel_rank", out.laurel_rank)) {
+				if (const TensorView *ll = find_tensor("blk.0.laurel_l.weight");
+				    ll && ll->ndims >= 2u &&
+				    ll->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+					out.laurel_rank = static_cast<uint32_t>(ll->dims[1]);
+				}
+			}
+
+			/* Gaussian Top-K activation sparsity scale (Phi^{-1}(s); -inf => dense). */
+			std::vector<float> sp_arr;
+			if (get_f32_array(p + "activation_sparsity_scale", sp_arr)) {
+				if (sp_arr.size() != out.n_layers) {
+					set_err(err, "'" + p +
+					                     "activation_sparsity_scale' array "
+					                     "length must match block_count");
+					return -EINVAL;
+				}
+				out.layer_activation_sparsity_std_mul.assign(
+					out.n_layers, -std::numeric_limits<float>::infinity());
+				for (uint32_t l = 0u; l < out.n_layers; l++) {
+					if (std::isnan(sp_arr[l])) {
+						set_err(err, "NaN in '" + p +
+						                     "activation_sparsity_scale'");
+						return -EINVAL;
+					}
+					if (std::isfinite(sp_arr[l]))
+						out.layer_activation_sparsity_std_mul[l] =
+							sp_arr[l];
+				}
 			}
 
 			/* Stateless token PLE (E2B / E4B). */

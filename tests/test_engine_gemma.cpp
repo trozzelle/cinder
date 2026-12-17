@@ -490,14 +490,15 @@ void test_gemma_hf_loaders()
 		      "HF gemma3 vision_tower key skipped");
 	}
 
-	/* 4. HF gemma3n explicitly rejected with -ENOTSUP */
+	/* 4. HF gemma3n routes cleanly to ArchKind::Gemma3n */
 	{
 		ModelConfig cfg{};
 		std::string err;
 		CHECK(parse_json_cfg(
 			      R"({"model_type":"gemma3n","text_config":{"model_type":"gemma3n_text","vocab_size":16,"num_hidden_layers":1,"hidden_size":16,"num_attention_heads":2}})",
-			      cfg, &err) == -ENOTSUP,
-		      "HF gemma3n rejected with -ENOTSUP");
+			      cfg, &err) == 0 &&
+		              cfg.arch == ArchKind::Gemma3n,
+		      "HF gemma3n parses as ArchKind::Gemma3n");
 	}
 
 	/* 5. Validation errors: negative softcap or non-positive query_pre_attn_scalar -> -EINVAL */

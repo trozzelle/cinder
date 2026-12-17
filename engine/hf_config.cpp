@@ -633,6 +633,15 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 		return cfg.d_model;
 	if (ends_with(canon, ".proj.weight") && cfg.has_gemma4_ple())
 		return cfg.gemma4_ple_dim;
+	if (canon == "altup_proj.weight" || canon == "altup_unembd_proj.weight" ||
+	    starts_with(canon, "altup_proj.") || starts_with(canon, "altup_unembd_proj.") ||
+	    ends_with(canon, ".altup_router.weight") || ends_with(canon, ".laurel_l.weight"))
+		return cfg.d_model;
+	if (ends_with(canon, ".altup_predict_coef.weight") ||
+	    ends_with(canon, ".altup_correct_coef.weight"))
+		return cfg.altup_num_inputs;
+	if (ends_with(canon, ".laurel_r.weight"))
+		return cfg.laurel_rank;
 	if (ends_with(canon, ".kda_f_a.weight") || ends_with(canon, ".kda_g_a.weight") ||
 	    ends_with(canon, ".kda_b.weight") || ends_with(canon, ".indexer.wk.weight") ||
 	    ends_with(canon, ".indexer.weights_proj.weight") ||
@@ -780,6 +789,40 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (stripped == "per_layer_projection_norm.weight") {
 		out_canon = "per_layer_proj_norm.weight";
 		return true;
+	}
+	if (stripped == "altup_proj.weight" || stripped == "altup_unembd_proj.weight") {
+		out_canon = stripped;
+		return true;
+	}
+	if (starts_with(stripped, "altup_projections.") && ends_with(stripped, ".weight")) {
+		const size_t pfx_len = std::strlen("altup_projections.");
+		const size_t sfx_len = std::strlen(".weight");
+		std::string idx_str = stripped.substr(pfx_len, stripped.size() - pfx_len - sfx_len);
+		if (!idx_str.empty()) {
+			bool all_digits = true;
+			for (char c : idx_str)
+				if (c < '0' || c > '9')
+					all_digits = false;
+			if (all_digits) {
+				out_canon = "altup_proj." + idx_str + ".weight";
+				return true;
+			}
+		}
+	}
+	if (starts_with(stripped, "altup_unembed_projections.") && ends_with(stripped, ".weight")) {
+		const size_t pfx_len = std::strlen("altup_unembed_projections.");
+		const size_t sfx_len = std::strlen(".weight");
+		std::string idx_str = stripped.substr(pfx_len, stripped.size() - pfx_len - sfx_len);
+		if (!idx_str.empty()) {
+			bool all_digits = true;
+			for (char c : idx_str)
+				if (c < '0' || c > '9')
+					all_digits = false;
+			if (all_digits) {
+				out_canon = "altup_unembd_proj." + idx_str + ".weight";
+				return true;
+			}
+		}
 	}
 
 	if (starts_with(stripped, "mtp.")) {
@@ -1559,6 +1602,38 @@ bool hf_map_to_canonical(const std::string &stripped,
 	}
 	if (sub == "post_per_layer_input_norm.weight") {
 		out_canon = pfx + "post_norm.weight";
+		return true;
+	}
+	if (sub == "altup.correct_output_scale" || sub == "altup.correct_output_scale.weight") {
+		out_canon = pfx + "altup_correct_scale.weight";
+		return true;
+	}
+	if (sub == "altup.correction_coefs.weight") {
+		out_canon = pfx + "altup_correct_coef.weight";
+		return true;
+	}
+	if (sub == "altup.prediction_coefs.weight") {
+		out_canon = pfx + "altup_predict_coef.weight";
+		return true;
+	}
+	if (sub == "altup.modality_router.weight") {
+		out_canon = pfx + "altup_router.weight";
+		return true;
+	}
+	if (sub == "altup.router_norm.weight") {
+		out_canon = pfx + "altup_router_norm.weight";
+		return true;
+	}
+	if (sub == "laurel.linear_left.weight") {
+		out_canon = pfx + "laurel_l.weight";
+		return true;
+	}
+	if (sub == "laurel.linear_right.weight") {
+		out_canon = pfx + "laurel_r.weight";
+		return true;
+	}
+	if (sub == "laurel.post_laurel_norm.weight") {
+		out_canon = pfx + "laurel_post_norm.weight";
 		return true;
 	}
 
@@ -2431,12 +2506,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	else if (mtype == "mistral" || mtype == "mistral3" || mtype == "ministral" ||
 	         mtype == "ministral3" || mtype == "mixtral")
 		out_cfg.arch = ArchKind::Mistral;
-	else if (mtype == "gemma3n" || mtype == "gemma3n_text") {
-		set_err(err, "unsupported model_type: '" + mtype +
-		                     "' (Gemma 3n MatFormer/AltUp/Laurel is not yet supported)");
-		return -ENOTSUP;
-	} else if (mtype == "gemma" || mtype == "gemma2" || mtype == "gemma3" ||
-	           mtype == "gemma3_text")
+	else if (mtype == "gemma3n" || mtype == "gemma3n_text")
+		out_cfg.arch = ArchKind::Gemma3n;
+	else if (mtype == "gemma" || mtype == "gemma2" || mtype == "gemma3" ||
+	         mtype == "gemma3_text")
 		out_cfg.arch = ArchKind::Gemma;
 	else if (mtype == "phi3" || mtype == "phi4")
 		out_cfg.arch = ArchKind::Phi3;
@@ -2496,6 +2569,18 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	} else if (out_cfg.arch == ArchKind::Bamba) {
 		out_cfg.rms_eps = 1e-5f;
 		out_cfg.rope_theta = 10000.0f;
+	} else if (out_cfg.arch == ArchKind::Gemma3n) {
+		out_cfg.vocab_size = 262400u;
+		out_cfg.n_layers = 35u;
+		out_cfg.d_model = 2048u;
+		out_cfg.d_ff = 16384u;
+		out_cfg.n_heads = 8u;
+		out_cfg.n_kv_heads = 2u;
+		out_cfg.max_seq_len = 32768u;
+		out_cfg.rms_eps = 1e-6f;
+		out_cfg.rope_theta = 1000000.0f;
+		out_cfg.sliding_window = 512u;
+		out_cfg.tied_embeddings = true;
 	}
 
 	get_u32_any(tc, rt, "vocab_size", out_cfg.vocab_size);
@@ -2541,7 +2626,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	}
 	bool has_explicit_rope_theta = get_f32_any(tc, rt, "rope_theta", out_cfg.rope_theta);
 	if (out_cfg.arch == ArchKind::Gemma || out_cfg.arch == ArchKind::Gemma4 ||
-	    out_cfg.arch == ArchKind::Cohere)
+	    out_cfg.arch == ArchKind::Gemma3n || out_cfg.arch == ArchKind::Cohere)
 		out_cfg.tied_embeddings = true;
 	if (!get_bool_any(tc, rt, "tie_word_embeddings", out_cfg.tied_embeddings))
 		get_bool_any(tc, rt, "tie_embedding", out_cfg.tied_embeddings);
@@ -3804,6 +3889,201 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					             "in config.json");
 					return -EINVAL;
 				}
+			}
+		}
+
+		if (out_cfg.arch == ArchKind::Gemma3n) {
+			out_cfg.embed_scale = std::sqrt(static_cast<float>(out_cfg.d_model));
+			out_cfg.ffn_act = FfnActivation::GeGluTanh;
+			out_cfg.has_post_norms = true;
+			out_cfg.has_qk_norm = true;
+			out_cfg.has_v_norm_weightless = true;
+			out_cfg.has_layer_scalar = false;
+			out_cfg.attn_scale_override = 1.0f;
+
+			out_cfg.final_logit_softcap = 30.0f;
+			const JsonValue *fls = tc->find("final_logit_softcapping");
+			if (!fls && rt != tc)
+				fls = rt->find("final_logit_softcapping");
+			if (fls) {
+				if (fls->is_null()) {
+					out_cfg.final_logit_softcap = 0.0f;
+				} else if (get_f32_any(tc, rt, "final_logit_softcapping",
+				                       out_cfg.final_logit_softcap)) {
+					if (!std::isfinite(out_cfg.final_logit_softcap) ||
+					    out_cfg.final_logit_softcap < 0.0f) {
+						set_err(err, "invalid negative or non-finite "
+						             "final_logit_softcapping in "
+						             "config.json");
+						return -EINVAL;
+					}
+				}
+			}
+
+			/* MatFormer: intermediate_size may be a scalar or a per-layer array. */
+			if (const JsonValue *is_v = find_val_any("intermediate_size");
+			    is_v && is_v->is_array()) {
+				const auto &arr = is_v->as_array();
+				if (arr.size() != out_cfg.n_layers) {
+					set_err(err, "Gemma 3n intermediate_size array length must "
+					             "match num_hidden_layers");
+					return -EINVAL;
+				}
+				out_cfg.layer_d_ff.resize(out_cfg.n_layers, 0u);
+				uint32_t max_dff = 0u;
+				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+					const int64_t v = arr[l].as_int(-1);
+					if (!arr[l].is_number() || v <= 0 ||
+					    v > static_cast<int64_t>(
+							std::numeric_limits<uint32_t>::max())) {
+						set_err(err, "invalid entry in Gemma 3n "
+						             "intermediate_size array");
+						return -EINVAL;
+					}
+					const uint32_t u = static_cast<uint32_t>(v);
+					out_cfg.layer_d_ff[l] = u;
+					if (u > max_dff)
+						max_dff = u;
+				}
+				out_cfg.d_ff = max_dff;
+			}
+
+			/* Default Gemma 3n 4:1 SWA:full pattern ((l + 1) % 5 == 0 -> full). */
+			if (out_cfg.sliding_window > 0u && out_cfg.layer_sliding_windows.empty()) {
+				out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+					const bool is_full = (((l + 1u) % 5u) == 0u);
+					out_cfg.layer_sliding_windows[l] =
+						is_full ? 0u : out_cfg.sliding_window;
+				}
+			}
+			if (out_cfg.has_any_swa() && out_cfg.rope_theta_local == 0.0f)
+				out_cfg.rope_theta_local = 10000.0f;
+			if (!has_explicit_rope_theta)
+				out_cfg.rope_theta = 1000000.0f;
+
+			/* Cross-layer KV sharing (trailing num_kv_shared_layers). */
+			uint32_t shared_kv_layers = (out_cfg.n_layers > 15u) ? 15u : 0u;
+			get_u32_any(tc, rt, "num_kv_shared_layers", shared_kv_layers);
+			if (shared_kv_layers >= out_cfg.n_layers) {
+				set_err(err, "invalid num_kv_shared_layers >= num_hidden_layers");
+				return -EINVAL;
+			}
+			if (shared_kv_layers > 0u) {
+				const uint32_t first_shared = out_cfg.n_layers - shared_kv_layers;
+				int32_t last_swa = -1;
+				int32_t last_full = -1;
+				for (uint32_t l = 0u; l < first_shared; l++) {
+					if (out_cfg.is_swa_layer(l))
+						last_swa = static_cast<int32_t>(l);
+					else
+						last_full = static_cast<int32_t>(l);
+				}
+				out_cfg.layer_kv_source.assign(out_cfg.n_layers, -1);
+				for (uint32_t l = first_shared; l < out_cfg.n_layers; l++) {
+					const int32_t src =
+						out_cfg.is_swa_layer(l) ? last_swa : last_full;
+					if (src < 0) {
+						set_err(err, "Gemma 3n shared KV layer " +
+						                     std::to_string(l) +
+						                     " has no preceding unshared "
+						                     "layer of matching type");
+						return -EINVAL;
+					}
+					out_cfg.layer_kv_source[l] = src;
+				}
+			}
+
+			/* AltUp & Laurel geometry. */
+			out_cfg.altup_num_inputs = 4u;
+			get_u32_any(tc, rt, "altup_num_inputs", out_cfg.altup_num_inputs);
+			out_cfg.altup_active_idx = 0u;
+			get_u32_any(tc, rt, "altup_active_idx", out_cfg.altup_active_idx);
+			out_cfg.altup_correct_scale = true;
+			get_bool_any(tc, rt, "altup_correct_scale", out_cfg.altup_correct_scale);
+			if (out_cfg.altup_num_inputs < 2u ||
+			    out_cfg.altup_num_inputs > ModelConfig::kMaxAltUpInputs ||
+			    out_cfg.altup_active_idx >= out_cfg.altup_num_inputs) {
+				set_err(err, "invalid Gemma 3n altup_num_inputs or "
+				             "altup_active_idx in config.json");
+				return -EINVAL;
+			}
+			uint32_t res_dim_check = 0u;
+			if (__builtin_mul_overflow(out_cfg.d_model, out_cfg.altup_num_inputs,
+			                           &res_dim_check)) {
+				set_err(err, "Gemma 3n altup residual_dim overflow");
+				return -EINVAL;
+			}
+
+			out_cfg.laurel_rank = 64u;
+			get_u32_any(tc, rt, "laurel_rank", out_cfg.laurel_rank);
+			if (out_cfg.laurel_rank == 0u) {
+				set_err(err, "invalid zero Gemma 3n laurel_rank in config.json");
+				return -EINVAL;
+			}
+
+			/* Gaussian Top-K activation sparsity pattern (default: first 10 layers 0.95 when L > 10). */
+			const JsonValue *asp = find_val_any("activation_sparsity_pattern");
+			out_cfg.layer_activation_sparsity_std_mul.assign(
+				out_cfg.n_layers, -std::numeric_limits<float>::infinity());
+			if (asp && !asp->is_null()) {
+				if (asp->is_array()) {
+					const auto &arr = asp->as_array();
+					if (arr.size() != out_cfg.n_layers) {
+						set_err(err, "Gemma 3n activation_sparsity_pattern "
+						             "length must match num_hidden_layers");
+						return -EINVAL;
+					}
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+						if (!arr[l].is_number()) {
+							set_err(err, "invalid non-numeric entry in "
+							             "activation_sparsity_pattern");
+							return -EINVAL;
+						}
+						const float s =
+							static_cast<float>(arr[l].as_double(-1.0));
+						if (!std::isfinite(s) || s < 0.0f || s >= 1.0f) {
+							set_err(err, "activation_sparsity_pattern "
+							             "values must be in [0, 1)");
+							return -EINVAL;
+						}
+						if (s > 0.0f)
+							out_cfg.layer_activation_sparsity_std_mul
+								[l] = normal_icdf_f32(s);
+					}
+				} else if (asp->is_number()) {
+					const float s = static_cast<float>(asp->as_double(-1.0));
+					if (!std::isfinite(s) || s < 0.0f || s >= 1.0f) {
+						set_err(err, "activation_sparsity_pattern scalar "
+						             "must be in [0, 1)");
+						return -EINVAL;
+					}
+					if (s > 0.0f) {
+						const float m = normal_icdf_f32(s);
+						out_cfg.layer_activation_sparsity_std_mul.assign(
+							out_cfg.n_layers, m);
+					}
+				} else {
+					set_err(err, "invalid activation_sparsity_pattern type in "
+					             "config.json");
+					return -EINVAL;
+				}
+			} else if (out_cfg.n_layers > 10u) {
+				const float m95 = normal_icdf_f32(0.95f);
+				for (uint32_t l = 0u; l < 10u; l++)
+					out_cfg.layer_activation_sparsity_std_mul[l] = m95;
+			}
+
+			/* Stateless token PLE (defaults: dim 256, vocab min(262144, vocab_size)). */
+			out_cfg.gemma4_ple_dim = 256u;
+			get_u32_any(tc, rt, "hidden_size_per_layer_input", out_cfg.gemma4_ple_dim);
+			if (out_cfg.gemma4_ple_dim > 0u) {
+				out_cfg.gemma4_ple_vocab_size =
+					std::min<uint32_t>(262144u, out_cfg.vocab_size);
+				get_u32_any(tc, rt, "vocab_size_per_layer_input",
+				            out_cfg.gemma4_ple_vocab_size);
+				if (out_cfg.gemma4_ple_vocab_size == 0u)
+					out_cfg.gemma4_ple_vocab_size = out_cfg.vocab_size;
 			}
 		}
 
@@ -5145,7 +5425,7 @@ void hf_reconcile_model_config(
 				if (cfg.arch == ArchKind::Cohere)
 					cfg.qk_norm_per_head_layernorm = true;
 			}
-			if (cfg.arch != ArchKind::Gemma4) {
+			if (cfg.arch != ArchKind::Gemma4 && cfg.arch != ArchKind::Gemma3n) {
 				if (const TensorView *qv = find_tensor("blk." + std::to_string(l) +
 				                                       ".attn_q.weight")) {
 					const uint64_t q_out = qv->dims[1];
@@ -5189,7 +5469,8 @@ void hf_reconcile_model_config(
 	}
 	if (!found_ple.empty())
 		cfg.ple_layers = std::move(found_ple);
-	if (cfg.ple_head_dim == 0u && !cfg.has_gemma4_ple() && cfg.arch != ArchKind::Gemma4) {
+	if (cfg.ple_head_dim == 0u && !cfg.has_gemma4_ple() && cfg.arch != ArchKind::Gemma4 &&
+	    cfg.arch != ArchKind::Gemma3n) {
 		const TensorView *pt = find_tensor("per_layer_token_embd.weight");
 		if (!pt)
 			pt = find_tensor("per_layer_token_embd.shard.0.weight");

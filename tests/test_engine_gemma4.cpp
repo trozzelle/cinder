@@ -619,8 +619,9 @@ void test_hf_config_tokenizer_and_fit()
 
 	const std::string g3n_json = R"({"model_type": "gemma3n"})";
 	CHECK(json_parse(g3n_json, j, &err) == 0, "parse gemma3n JSON");
-	CHECK(hf_parse_model_config_json(j, bad_cfg, &err) == -ENOTSUP,
-	      "gemma3n rejected with -ENOTSUP");
+	CHECK(hf_parse_model_config_json(j, bad_cfg, &err) == 0 &&
+	              bad_cfg.arch == ArchKind::Gemma3n,
+	      "gemma3n parses as ArchKind::Gemma3n");
 
 	/* 2d: Multimodal vision/audio key detection */
 	CHECK(hf_is_vision_key("model.vision_tower.encoder.weight"), "vision_tower detected");
