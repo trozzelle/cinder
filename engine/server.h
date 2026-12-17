@@ -330,6 +330,7 @@ private:
 
 	std::condition_variable life_cv_;            /* paired with queue_mu_: request threads waiting for a phase change or a lease drain */
 	uint32_t                engine_leases_     = 0u;
+	uint32_t                lease_waiters_     = 0u;    /* waking requests waiting for Dormant/Unloading/Loading -> Ready */
 	bool                    wake_requested_    = false; /* a request is waiting for the dormant engine to reload */
 	bool                    release_requested_ = false; /* POST /v1/memory/release asked the worker to unload */
 	/* Ollama keep_alive override of the idle-release policy; guarded by queue_mu_. */

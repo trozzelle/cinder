@@ -2932,6 +2932,17 @@ void CinderServer::touch_activity()
 bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 {
 	std::unique_lock<std::mutex> lk(queue_mu_);
+	struct WaiterGuard {
+		uint32_t                &waiters;
+		uint32_t                &leases;
+		std::condition_variable &qcv;
+		bool                     counted = false;
+		~WaiterGuard()
+		{
+			if (counted && --waiters == 0u && leases == 0u)
+				qcv.notify_one();
+		}
+	} wg{lease_waiters_, engine_leases_, queue_cv_};
 	for (;;) {
 		if (stop_requested_.load(std::memory_order_acquire))
 			return false;
@@ -2948,6 +2959,10 @@ bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 					 (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
 		if (!wake || !coming_back)
 			return false;
+		if (!wg.counted) {
+			++lease_waiters_;
+			wg.counted = true;
+		}
 		if (p == Phase::Dormant && !wake_requested_) {
 			wake_requested_ = true;
 			queue_cv_.notify_one();
@@ -2962,8 +2977,11 @@ void CinderServer::drop_engine_lease(bool is_request)
 	if (is_request)
 		touch_activity();
 	std::lock_guard<std::mutex> lk(queue_mu_);
-	if (--engine_leases_ == 0u)
+	if (--engine_leases_ == 0u) {
 		life_cv_.notify_all(); /* a pending release waits for the last lease to drop */
+		if (idle_override_mode_ == IdleOverrideMode::UnloadWhenIdle)
+			queue_cv_.notify_one();
+	}
 }
 
 /*
@@ -3047,7 +3065,7 @@ bool CinderServer::begin_engine_release_locked(bool engine_idle)
 	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() &&
 	                   rerank_queue_.empty() && audio_queue_.empty() && tts_queue_.empty() &&
 	                   exclusive_queue_.empty() && !exclusive_lease_task_ &&
-	                   !exclusive_lease_active_ && engine_leases_ == 0u &&
+	                   !exclusive_lease_active_ && engine_leases_ == 0u && lease_waiters_ == 0u &&
 	                   !(scope_server_ && scope_server_->has_active_job());
 	bool release = false;
 	if (release_requested_) {
@@ -3766,7 +3784,7 @@ void CinderServer::worker_loop()
 			 * makes the worker poll instead of spinning). */
 			const auto unload_due = [&]() {
 				return idle_override_mode_ == IdleOverrideMode::UnloadWhenIdle && engine_idle &&
-				       engine_leases_ == 0u && !exclusive_lease_active_ &&
+				       engine_leases_ == 0u && lease_waiters_ == 0u && !exclusive_lease_active_ &&
 				       !(scope_server_ && scope_server_->has_active_job());
 			};
 			if (!more_work && queue_.empty() && embed_queue_.empty() &&
