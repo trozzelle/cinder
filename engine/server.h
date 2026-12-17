@@ -85,9 +85,12 @@ struct ServerOptions {
 	size_t          responses_store_max     = 1000u; /* max in-memory /v1/responses entries; 0 disables (--responses-store-max) */
 	size_t          responses_store_mb      = 64u;   /* max in-memory /v1/responses MiB (--responses-store-mb) */
 	uint32_t        responses_store_ttl_sec = 86400u; /* /v1/responses entry TTL in sec; 0 = no expiry (--responses-store-ttl) */
-	bool            keep_awake              = true;   /* hold a power assertion while a request is active (--no-keep-awake disables) */
-	uint32_t        keep_awake_grace_ms     = 5000u;  /* keep the assertion this long after the last active request ends */
-	std::optional<KeepAwakeOps> keep_awake_ops; /* test seam: replaces the IOPMAssertion backend and clock */
+	bool keep_awake =
+		true; /* hold a power assertion while a request is active (--no-keep-awake disables) */
+	uint32_t keep_awake_grace_ms =
+		5000u; /* keep the assertion this long after the last active request ends */
+	std::optional<KeepAwakeOps>
+		keep_awake_ops; /* test seam: replaces the IOPMAssertion backend and clock */
 };
 
 /*
@@ -294,7 +297,7 @@ private:
 	std::unique_ptr<ResponsesStore> responses_store_;
 	std::thread              worker_thread_;
 	std::unique_ptr<scope::ScopeServer> scope_server_;
-	std::unique_ptr<ActiveKeepAwake>    keep_awake_; /* created in start(), shut down in stop() */
+	std::unique_ptr<ActiveKeepAwake> keep_awake_; /* created in start(), shut down in stop() */
 	std::thread              accept_thread_;
 
 	mutable std::mutex       queue_mu_;
@@ -337,8 +340,9 @@ private:
 			}
 			keep_awake_.release();
 		}
-		CinderServer          *srv_        = nullptr;
-		bool                   is_request_ = false; /* an inference request counts as activity for the idle clock; a status poll does not */
+		CinderServer *srv_ = nullptr;
+		bool is_request_ =
+			false; /* an inference request counts as activity for the idle clock; a status poll does not */
 		ActiveKeepAwake::Lease keep_awake_;
 	};
 

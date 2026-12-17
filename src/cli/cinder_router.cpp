@@ -1213,7 +1213,8 @@ void print_router_usage()
 		"or ~/.cache/cinder/models)\n"
 		"  --no-discover-cache          Serve only explicit [[models]] entries from "
 		"router.toml\n"
-		"  --keep-awake, --no-keep-awake  Hold (default) or skip a macOS power assertion that "
+		"  --keep-awake, --no-keep-awake  Hold (default) or skip a macOS power assertion "
+		"that "
 		"prevents idle system sleep while a request is active\n"
 		"  --auto-pull                  Allow uncached Hugging Face model references to be "
 		"pulled on demand\n"
@@ -2463,10 +2464,11 @@ int CinderRouterServer::start(std::string *err)
 
 	{
 		KeepAwakeOptions kopts;
-		kopts.enabled  = opts_.config.keep_awake;
+		kopts.enabled = opts_.config.keep_awake;
 		kopts.grace_ms = opts_.keep_awake_grace_ms;
-		kopts.reason   = "Cinder router active request";
-		keep_awake_    = std::make_unique<ActiveKeepAwake>(std::move(kopts), opts_.keep_awake_ops);
+		kopts.reason = "Cinder router active request";
+		keep_awake_ =
+			std::make_unique<ActiveKeepAwake>(std::move(kopts), opts_.keep_awake_ops);
 	}
 
 	stop_requested_.store(false, std::memory_order_release);
@@ -2623,7 +2625,8 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 						[](const RouterModelConfig &m) { return m.discovered; }),
 				 cfg.models.end());
 	}
-	if (ov.keep_awake.has_value())            cfg.keep_awake            = *ov.keep_awake;
+	if (ov.keep_awake.has_value())
+		cfg.keep_awake = *ov.keep_awake;
 	if (ov.no_calibration) {
 		cfg.no_calibration = true;
 		cfg.calibration_path.clear();
@@ -3336,20 +3339,25 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 		const PoolStatusSnapshot snap = pool_->snapshot();
 		std::ostringstream out;
-		out << "# HELP cinder_router_loaded_models Number of loaded/loading models in the router pool.\n"
+		out << "# HELP cinder_router_loaded_models Number of loaded/loading models in the "
+		       "router pool.\n"
 		    << "# TYPE cinder_router_loaded_models gauge\n"
 		    << "cinder_router_loaded_models " << snap.loaded_count << "\n"
-		    << "# HELP cinder_router_reserved_bytes Reserved memory bytes per device pool.\n"
+		    << "# HELP cinder_router_reserved_bytes Reserved memory bytes per device "
+		       "pool.\n"
 		    << "# TYPE cinder_router_reserved_bytes gauge\n"
-		    << "cinder_router_reserved_bytes{device=\"metal\"} " << snap.metal_reserved_bytes << "\n"
-		    << "cinder_router_reserved_bytes{device=\"hip\"} " << snap.hip_reserved_bytes << "\n"
+		    << "cinder_router_reserved_bytes{device=\"metal\"} "
+		    << snap.metal_reserved_bytes << "\n"
+		    << "cinder_router_reserved_bytes{device=\"hip\"} " << snap.hip_reserved_bytes
+		    << "\n"
 		    << "# HELP cinder_router_evictions_total Pressure LRU evictions performed.\n"
 		    << "# TYPE cinder_router_evictions_total counter\n"
 		    << "cinder_router_evictions_total " << snap.evictions_total << "\n"
 		    << "# HELP cinder_router_cold_loads_total Successful child cold loads.\n"
 		    << "# TYPE cinder_router_cold_loads_total counter\n"
 		    << "cinder_router_cold_loads_total " << snap.cold_loads_total << "\n"
-		    << "# HELP cinder_router_cold_load_seconds_sum Total seconds spent in child cold loads.\n"
+		    << "# HELP cinder_router_cold_load_seconds_sum Total seconds spent in child "
+		       "cold loads.\n"
 		    << "# TYPE cinder_router_cold_load_seconds_sum counter\n"
 		    << "cinder_router_cold_load_seconds_sum " << snap.cold_load_seconds_sum << "\n"
 		    << "# HELP cinder_router_load_failures_total Failed child starts.\n"
@@ -3358,9 +3366,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 		    << "# HELP cinder_router_crashes_total Detected child crashes.\n"
 		    << "# TYPE cinder_router_crashes_total counter\n"
 		    << "cinder_router_crashes_total " << snap.crashes_total << "\n"
-		    << "# HELP cinder_router_keep_awake_active 1 while the router holds a power assertion that prevents idle system sleep.\n"
+		    << "# HELP cinder_router_keep_awake_active 1 while the router holds a power "
+		       "assertion that prevents idle system sleep.\n"
 		    << "# TYPE cinder_router_keep_awake_active gauge\n"
-		    << "cinder_router_keep_awake_active " << ((keep_awake_ && keep_awake_->is_active()) ? 1 : 0) << "\n";
+		    << "cinder_router_keep_awake_active "
+		    << ((keep_awake_ && keep_awake_->is_active()) ? 1 : 0) << "\n";
 		send_http_response(client_fd, 200, "text/plain; version=0.0.4; charset=utf-8", out.str(),
 				   cors.allow_origin, cors.vary);
 		return;

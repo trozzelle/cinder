@@ -21,16 +21,17 @@
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_fail = 0;
 
-#define CHECK(c)                                                                                  \
-	do {                                                                                      \
-		if (!(c)) {                                                                       \
-			std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);        \
-			++g_fail;                                                                 \
-		}                                                                                 \
+#define CHECK(c)                                                                                   \
+	do {                                                                                       \
+		if (!(c)) {                                                                        \
+			std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);          \
+			++g_fail;                                                                  \
+		}                                                                                  \
 	} while (0)
 
 constexpr uint32_t kGraceMs = 60u;
@@ -38,15 +39,15 @@ constexpr uint32_t kGraceMs = 60u;
 /* Fake backend: counts acquires/releases, fails the first `fail_first` acquires, optionally blocks acquire on a gate,
  * and exposes a clock that only moves when the test advances it. */
 struct FakePower {
-	std::atomic<int>     acquires{0};
-	std::atomic<int>     releases{0};
-	std::atomic<int>     fail_first{0};
+	std::atomic<int> acquires{0};
+	std::atomic<int> releases{0};
+	std::atomic<int> fail_first{0};
 	std::atomic<int64_t> clock{1000};
-	std::atomic<bool>    gate_closed{false};
-	std::atomic<bool>    in_acquire{false};
+	std::atomic<bool> gate_closed{false};
+	std::atomic<bool> in_acquire{false};
 
-	std::mutex            mu;
-	std::string           last_reason;
+	std::mutex mu;
+	std::string last_reason;
 	std::vector<uint32_t> released_ids;
 
 	KeepAwakeOps ops()
@@ -273,7 +274,7 @@ void test_acquire_failure_is_nonfatal_and_recovers()
 	FakePower fp2;
 	fp2.fail_first = 1;
 	ActiveKeepAwake ka2(grace_opts(), fp2.ops());
-	auto first  = ka2.acquire_lease();
+	auto first = ka2.acquire_lease();
 	CHECK(!ka2.is_active());
 	auto second = ka2.acquire_lease();
 	CHECK(ka2.is_active());
@@ -294,7 +295,7 @@ void test_lease_move_semantics()
 	CHECK(ka.active_requests() == 1u);
 	ActiveKeepAwake::Lease b(std::move(a));
 	CHECK(ka.active_requests() == 1u); /* ownership moved, not duplicated */
-	a.release();                        /* moved-from: no-op */
+	a.release();                       /* moved-from: no-op */
 	CHECK(ka.active_requests() == 1u);
 
 	auto c = ka.acquire_lease();
@@ -365,13 +366,12 @@ void test_shutdown_racing_inflight_acquire_does_not_leak()
 	fp.gate_closed = true;
 	ActiveKeepAwake ka(grace_opts(), fp.ops());
 
-	std::thread requester([&ka] {
-		auto lease = ka.acquire_lease();
-	});
+	std::thread requester([&ka] { auto lease = ka.acquire_lease(); });
 	CHECK(wait_for([&] { return fp.in_acquire.load(); }));
 
 	std::thread stopper([&ka] { ka.shutdown(); });
-	std::this_thread::sleep_for(std::chrono::milliseconds(30)); /* let shutdown reach the I/O lock */
+	std::this_thread::sleep_for(
+		std::chrono::milliseconds(30)); /* let shutdown reach the I/O lock */
 	fp.gate_closed = false;
 	requester.join();
 	stopper.join();

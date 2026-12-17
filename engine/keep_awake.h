@@ -26,38 +26,43 @@
 #include <string_view>
 #include <thread>
 
-namespace cinder {
+namespace cinder
+{
 
 struct KeepAwakeOps {
 	/* Takes one power assertion; on success stores its id in out_id. On failure fills *err when non-null. */
 	std::function<bool(std::string_view reason, uint32_t &out_id, std::string *err)> acquire;
-	std::function<void(uint32_t id)>                                                 release;
-	std::function<int64_t()>                                                         now_ms; /* monotonic */
+	std::function<void(uint32_t id)> release;
+	std::function<int64_t()> now_ms; /* monotonic */
 };
 
 struct KeepAwakeOptions {
-	bool        enabled  = true;  /* --no-keep-awake sets false */
-	uint32_t    grace_ms = 5000u; /* hold the assertion this long after the last active request ends */
-	std::string reason   = "Cinder active inference request";
+	bool enabled = true; /* --no-keep-awake sets false */
+	uint32_t grace_ms =
+		5000u; /* hold the assertion this long after the last active request ends */
+	std::string reason = "Cinder active inference request";
 };
 
-class ActiveKeepAwake {
+class ActiveKeepAwake
+{
 public:
 	/* Empty members of `ops` fall back to the platform defaults (IOPMAssertion, steady clock). */
-	explicit ActiveKeepAwake(KeepAwakeOptions opts = {}, std::optional<KeepAwakeOps> ops = std::nullopt);
+	explicit ActiveKeepAwake(KeepAwakeOptions opts = {},
+	                         std::optional<KeepAwakeOps> ops = std::nullopt);
 	~ActiveKeepAwake();
 
-	ActiveKeepAwake(const ActiveKeepAwake &)            = delete;
+	ActiveKeepAwake(const ActiveKeepAwake &) = delete;
 	ActiveKeepAwake &operator=(const ActiveKeepAwake &) = delete;
 
 	/* Move-only RAII handle for one active request; releasing the last one starts the grace period. */
-	class Lease {
+	class Lease
+	{
 	public:
 		Lease() = default;
 		Lease(Lease &&o) noexcept;
 		Lease &operator=(Lease &&o) noexcept;
 		~Lease();
-		Lease(const Lease &)            = delete;
+		Lease(const Lease &) = delete;
 		Lease &operator=(const Lease &) = delete;
 
 		void release(); /* idempotent */
@@ -74,8 +79,11 @@ public:
 	/* Joins the timer thread and releases any held assertion now. Idempotent. */
 	void shutdown();
 
-	bool     enabled() const { return opts_.enabled; }
-	bool     is_active() const;       /* the assertion is currently held */
+	bool enabled() const
+	{
+		return opts_.enabled;
+	}
+	bool is_active() const;           /* the assertion is currently held */
 	uint32_t active_requests() const; /* leases currently alive */
 
 private:
@@ -85,22 +93,22 @@ private:
 	void release_if_due();
 
 	KeepAwakeOptions opts_;
-	KeepAwakeOps     ops_;
+	KeepAwakeOps ops_;
 
 	/* Lock order: io_mu_ -> mu_. io_mu_ serializes ops_.acquire/ops_.release (never held while waiting on cv_);
 	 * mu_ guards the state below and is never held across ops_.acquire/ops_.release. */
-	std::mutex              io_mu_;
-	mutable std::mutex      mu_;
+	std::mutex io_mu_;
+	mutable std::mutex mu_;
 	std::condition_variable cv_;
-	std::thread             timer_;
+	std::thread timer_;
 
-	uint32_t active_count_         = 0u;
-	bool     assertion_held_       = false;
-	uint32_t assertion_id_         = 0u;
-	bool     has_deadline_         = false;
-	int64_t  release_deadline_ms_  = 0;
-	bool     stopping_             = false;
-	bool     warned_fail_          = false; /* guarded by io_mu_ */
+	uint32_t active_count_ = 0u;
+	bool assertion_held_ = false;
+	uint32_t assertion_id_ = 0u;
+	bool has_deadline_ = false;
+	int64_t release_deadline_ms_ = 0;
+	bool stopping_ = false;
+	bool warned_fail_ = false; /* guarded by io_mu_ */
 };
 
 } /* namespace cinder */

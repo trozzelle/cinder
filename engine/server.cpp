@@ -2611,10 +2611,11 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	scope_server_ = std::make_unique<scope::ScopeServer>();
 	{
 		KeepAwakeOptions kopts;
-		kopts.enabled  = opts_.keep_awake;
+		kopts.enabled = opts_.keep_awake;
 		kopts.grace_ms = opts_.keep_awake_grace_ms;
-		kopts.reason   = "Cinder inference server (" + model_alias_ + ")";
-		keep_awake_    = std::make_unique<ActiveKeepAwake>(std::move(kopts), opts_.keep_awake_ops);
+		kopts.reason = "Cinder inference server (" + model_alias_ + ")";
+		keep_awake_ =
+			std::make_unique<ActiveKeepAwake>(std::move(kopts), opts_.keep_awake_ops);
 	}
 
 	worker_thread_ = std::thread(&CinderServer::worker_loop, this);
@@ -2896,12 +2897,12 @@ bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 	 * tokenization) before jobs enter the worker queue, while never acquiring on non-waking status
 	 * probes or already-failed/stopping servers. */
 	ActiveKeepAwake::Lease ka;
-	bool                   ka_taken = false;
+	bool ka_taken = false;
 	if (wake && !stop_requested_.load(std::memory_order_acquire)) {
 		const Phase p0 = phase_.load(std::memory_order_acquire);
 		if (p0 == Phase::Ready || p0 == Phase::Dormant || p0 == Phase::Unloading ||
 		    (p0 == Phase::Loading && reloading_.load(std::memory_order_acquire))) {
-			ka       = keep_awake_lease();
+			ka = keep_awake_lease();
 			ka_taken = true;
 		}
 	}
@@ -2910,10 +2911,10 @@ bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 	{
 		std::unique_lock<std::mutex> lk(queue_mu_);
 		struct WaiterGuard {
-			uint32_t                &waiters;
-			uint32_t                &leases;
+			uint32_t &waiters;
+			uint32_t &leases;
 			std::condition_variable &qcv;
-			bool                     counted = false;
+			bool counted = false;
 			~WaiterGuard()
 			{
 				if (counted && --waiters == 0u && leases == 0u)
@@ -2926,15 +2927,16 @@ bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 			const Phase p = phase_.load(std::memory_order_acquire);
 			if (p == Phase::Ready) {
 				++engine_leases_;
-				lease.srv_        = this;
+				lease.srv_ = this;
 				lease.is_request_ = wake;
 				if (wake)
 					touch_activity();
 				acquired = true;
 				break;
 			}
-			const bool coming_back = p == Phase::Dormant || p == Phase::Unloading ||
-						 (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
+			const bool coming_back =
+				p == Phase::Dormant || p == Phase::Unloading ||
+				(p == Phase::Loading && reloading_.load(std::memory_order_acquire));
 			if (!wake || !coming_back)
 				break;
 			if (!wg.counted) {
@@ -4493,7 +4495,8 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "# TYPE cinder_serve_queued_requests gauge\n"
 	   << "cinder_serve_queued_requests " << queued << "\n"
 	   << "# TYPE cinder_serve_keep_awake_active gauge\n"
-	   << "cinder_serve_keep_awake_active " << ((keep_awake_ && keep_awake_->is_active()) ? 1 : 0) << "\n"
+	   << "cinder_serve_keep_awake_active "
+	   << ((keep_awake_ && keep_awake_->is_active()) ? 1 : 0) << "\n"
 	   << "# TYPE cinder_serve_batch_size gauge\n"
 	   << "cinder_serve_batch_size " << bs.active_slots << "\n"
 	   << "# TYPE cinder_serve_max_batch_size gauge\n"
