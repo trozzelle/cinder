@@ -1136,20 +1136,20 @@ void test_auto_disagg_and_prefill_first()
 	assert(std::string(auto_policy_name(AutoPolicy::PrefillFirst)) == "prefill-first");
 
 	HardwareProfile hw = make_mac64_r9700(/*hip_online=*/true);
-	hw.host_ram_bytes          = 128ull * kGiB;
+	hw.host_ram_bytes = 128ull * kGiB;
 	hw.metal_working_set_bytes = 96ull * kGiB;
 	const ModelFootprint small_fp = make_dense(/*weight_gib=*/14u, /*layers=*/32u);
-	const ModelFootprint big_fp   = make_dense(/*weight_gib=*/48u, /*layers=*/64u);
+	const ModelFootprint big_fp = make_dense(/*weight_gib=*/48u, /*layers=*/64u);
 
 	/* 1. Default HipFirst without allow_auto_disagg stays SingleHip (backward compatibility). */
 	{
 		FitRequest req;
-		req.policy                           = AutoPolicy::HipFirst;
-		req.calibration.valid                = true;
-		req.calibration.hip_peak_gflops      = 45000.0;
-		req.calibration.metal_peak_gflops    = 20000.0;
-		req.calibration.hip_vram_bw_gbps     = 600.0;
-		req.calibration.metal_mem_bw_gbps    = 800.0;
+		req.policy = AutoPolicy::HipFirst;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 600.0;
+		req.calibration.metal_mem_bw_gbps = 800.0;
 		req.calibration.pd_min_prompt_tokens = 384u;
 		const FitPlan p = plan_model_fit(small_fp, hw, req);
 		assert(p.fits);
@@ -1160,13 +1160,13 @@ void test_auto_disagg_and_prefill_first()
 	/* 2. HipFirst + allow_auto_disagg with asymmetric GPUs upgrades small model to PrefillDecode(Hip -> Metal). */
 	{
 		FitRequest req;
-		req.policy                           = AutoPolicy::HipFirst;
-		req.allow_auto_disagg                = true;
-		req.calibration.valid                = true;
-		req.calibration.hip_peak_gflops      = 45000.0;
-		req.calibration.metal_peak_gflops    = 20000.0;
-		req.calibration.hip_vram_bw_gbps     = 600.0;
-		req.calibration.metal_mem_bw_gbps    = 800.0;
+		req.policy = AutoPolicy::HipFirst;
+		req.allow_auto_disagg = true;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 600.0;
+		req.calibration.metal_mem_bw_gbps = 800.0;
 		req.calibration.pd_min_prompt_tokens = 384u;
 		const FitPlan p = plan_model_fit(small_fp, hw, req);
 		assert(p.fits);
@@ -1179,12 +1179,12 @@ void test_auto_disagg_and_prefill_first()
 	/* 3. Reversed asymmetry (Metal compute > 1.15x HIP, HIP BW > Metal BW) flips roles to Metal -> Hip. */
 	{
 		FitRequest req;
-		req.policy                           = AutoPolicy::PrefillFirst;
-		req.calibration.valid                = true;
-		req.calibration.metal_peak_gflops    = 50000.0;
-		req.calibration.hip_peak_gflops      = 25000.0;
-		req.calibration.metal_mem_bw_gbps    = 400.0;
-		req.calibration.hip_vram_bw_gbps     = 640.0;
+		req.policy = AutoPolicy::PrefillFirst;
+		req.calibration.valid = true;
+		req.calibration.metal_peak_gflops = 50000.0;
+		req.calibration.hip_peak_gflops = 25000.0;
+		req.calibration.metal_mem_bw_gbps = 400.0;
+		req.calibration.hip_vram_bw_gbps = 640.0;
 		req.calibration.pd_min_prompt_tokens = 512u;
 		const FitPlan p = plan_model_fit(small_fp, hw, req);
 		assert(p.fits);
@@ -1197,11 +1197,11 @@ void test_auto_disagg_and_prefill_first()
 	/* 4. < 1.15x compute ratio declines calibrated disaggregation -> falls back to SingleHip. */
 	{
 		FitRequest req;
-		req.policy                        = AutoPolicy::PrefillFirst;
-		req.calibration.valid             = true;
-		req.calibration.hip_peak_gflops   = 22000.0;
+		req.policy = AutoPolicy::PrefillFirst;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 22000.0;
 		req.calibration.metal_peak_gflops = 20000.0; /* 1.10x < 1.15x */
-		req.calibration.hip_vram_bw_gbps  = 600.0;
+		req.calibration.hip_vram_bw_gbps = 600.0;
 		req.calibration.metal_mem_bw_gbps = 800.0;
 		const FitPlan p = plan_model_fit(small_fp, hw, req);
 		assert(p.fits);
@@ -1215,14 +1215,14 @@ void test_auto_disagg_and_prefill_first()
 	 *    - Big model (48 GiB, fits Metal 96 GiB but not HIP 32 GiB) picks PrefillAccel(Hip -> Metal). */
 	{
 		FitRequest req;
-		req.policy                           = AutoPolicy::HipFirst;
-		req.allow_auto_disagg                = true;
-		req.max_batch_size                   = 4u;
-		req.calibration.valid                = true;
-		req.calibration.hip_peak_gflops      = 45000.0;
-		req.calibration.metal_peak_gflops    = 20000.0;
-		req.calibration.hip_vram_bw_gbps     = 640.0;
-		req.calibration.metal_mem_bw_gbps    = 273.0;
+		req.policy = AutoPolicy::HipFirst;
+		req.allow_auto_disagg = true;
+		req.max_batch_size = 4u;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 640.0;
+		req.calibration.metal_mem_bw_gbps = 273.0;
 		req.calibration.pd_min_prompt_tokens = 256u;
 
 		const FitPlan p_small_disagg = plan_model_fit(small_fp, hw, req);
@@ -1269,7 +1269,7 @@ void test_auto_disagg_and_prefill_first()
 	/* 7. MetalOnly never disaggregates even with allow_auto_disagg = true. */
 	{
 		FitRequest req;
-		req.policy            = AutoPolicy::MetalOnly;
+		req.policy = AutoPolicy::MetalOnly;
 		req.allow_auto_disagg = true;
 		const FitPlan p = plan_model_fit(small_fp, hw, req);
 		assert(p.fits);
@@ -1286,7 +1286,22 @@ void test_auto_disagg_and_prefill_first()
 		assert(p.chosen_mode == FitExecMode::SingleMetal);
 	}
 
-	std::printf("  [PASS] Calibration-aware auto PrefillDecode/PrefillAccel and PrefillFirst policy\n");
+	/* 9. CLI flag parsing for --auto-policy prefill-first and --auto-disagg. */
+	{
+		EngineOptions opts;
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve";
+		char a1[] = "--auto-policy", a2[] = "prefill-first";
+		char a3[] = "--auto-disagg";
+		char *argv[] = {a0, a1, a2, a3};
+		for (int i = 1; i < 4; ++i)
+			assert(cli::try_parse_engine_flag(4, argv, i, opts, st) == 1);
+		assert(opts.auto_policy == AutoPolicy::PrefillFirst);
+		assert(opts.allow_auto_disagg);
+	}
+
+	std::printf("  [PASS] Calibration-aware auto PrefillDecode/PrefillAccel and PrefillFirst "
+	            "policy\n");
 }
 
 } /* namespace */

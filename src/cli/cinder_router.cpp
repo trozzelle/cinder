@@ -1323,7 +1323,8 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			AutoPolicy p = AutoPolicy::HipFirst;
 			if (!parse_auto_policy(v, p)) {
 				err = "invalid --auto-policy value '" + v +
-				      "' (expected hip-first, metal-first, unified-first, or metal-only)";
+				      "' (expected hip-first, metal-first, unified-first, "
+				      "metal-only, or prefill-first)";
 				return -EINVAL;
 			}
 			out.auto_policy = p;

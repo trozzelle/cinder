@@ -625,8 +625,7 @@ bool disagg_eligible(const ModelFootprint &fp)
 }
 
 void resolve_disagg_roles(const FitRequest &req, FitGpuChoice &prefill_gpu,
-                          FitGpuChoice &decode_gpu, bool &same_gpu_wins_both,
-                          bool &asymmetry_ok)
+                          FitGpuChoice &decode_gpu, bool &same_gpu_wins_both, bool &asymmetry_ok)
 {
 	if (req.calibration.valid && std::isfinite(req.calibration.metal_peak_gflops) &&
 	    std::isfinite(req.calibration.hip_peak_gflops) &&
@@ -636,30 +635,30 @@ void resolve_disagg_roles(const FitRequest &req, FitGpuChoice &prefill_gpu,
 		                      : FitGpuChoice::Metal;
 		decode_gpu = (prefill_gpu == FitGpuChoice::Hip) ? FitGpuChoice::Metal
 		                                                : FitGpuChoice::Hip;
-		const double hi =
-			std::max(req.calibration.hip_peak_gflops, req.calibration.metal_peak_gflops);
-		const double lo =
-			std::min(req.calibration.hip_peak_gflops, req.calibration.metal_peak_gflops);
+		const double hi = std::max(req.calibration.hip_peak_gflops,
+		                           req.calibration.metal_peak_gflops);
+		const double lo = std::min(req.calibration.hip_peak_gflops,
+		                           req.calibration.metal_peak_gflops);
 		asymmetry_ok = (lo > 0.0) && ((hi / lo) >= kAutoDisaggMinComputeRatio);
 
 		if (std::isfinite(req.calibration.metal_mem_bw_gbps) &&
 		    std::isfinite(req.calibration.hip_vram_bw_gbps) &&
 		    req.calibration.metal_mem_bw_gbps > 0.0 &&
 		    req.calibration.hip_vram_bw_gbps > 0.0) {
-			const FitGpuChoice bw_winner =
-				(req.calibration.hip_vram_bw_gbps > req.calibration.metal_mem_bw_gbps)
-					? FitGpuChoice::Hip
-					: FitGpuChoice::Metal;
+			const FitGpuChoice bw_winner = (req.calibration.hip_vram_bw_gbps >
+			                                req.calibration.metal_mem_bw_gbps)
+			                                       ? FitGpuChoice::Hip
+			                                       : FitGpuChoice::Metal;
 			same_gpu_wins_both = (bw_winner == prefill_gpu);
 		} else {
 			same_gpu_wins_both = false;
 		}
 		return;
 	}
-	prefill_gpu        = FitGpuChoice::Hip;
-	decode_gpu         = FitGpuChoice::Metal;
+	prefill_gpu = FitGpuChoice::Hip;
+	decode_gpu = FitGpuChoice::Metal;
 	same_gpu_wins_both = false;
-	asymmetry_ok       = true;
+	asymmetry_ok = true;
 }
 
 bool try_prefill_decode(const ModelFootprint &fp, const FitRequest &req, uint64_t avail_first,
@@ -675,7 +674,7 @@ bool try_prefill_decode(const ModelFootprint &fp, const FitRequest &req, uint64_
 		               : (g == FitGpuChoice::Metal ? FitExecMode::SingleMetal
 		                                           : FitExecMode::SingleCpu);
 	};
-	FitRequest req_first     = req;
+	FitRequest req_first = req;
 	req_first.max_batch_size = 1u;
 	FitPlan p1, p2;
 	if (!try_single_device(fp, req_first, mode_for(first_gpu), avail_first, metal_budget,
@@ -692,23 +691,23 @@ bool try_prefill_decode(const ModelFootprint &fp, const FitRequest &req, uint64_
 			return false;
 	}
 	if (shared_ctx < p2.resolved_context_len) {
-		FitRequest req_second            = req;
+		FitRequest req_second = req;
 		req_second.requested_context_len = shared_ctx;
 		if (!try_single_device(fp, req_second, mode_for(second_gpu), avail_second,
 		                       metal_budget, hip_budget, p2))
 			return false;
 	}
 
-	out                      = FitPlan{};
-	out.fits                 = true;
-	out.chosen_mode          = FitExecMode::PrefillDecode;
-	out.first_gpu            = first_gpu;
-	out.second_gpu           = second_gpu;
+	out = FitPlan{};
+	out.fits = true;
+	out.chosen_mode = FitExecMode::PrefillDecode;
+	out.first_gpu = first_gpu;
+	out.second_gpu = second_gpu;
 	out.resolved_context_len = shared_ctx;
-	out.metal_bytes          = p1.metal_bytes + p2.metal_bytes;
-	out.hip_bytes            = p1.hip_bytes + p2.hip_bytes;
-	out.metal_budget_bytes   = metal_budget;
-	out.hip_budget_bytes     = hip_budget;
+	out.metal_bytes = p1.metal_bytes + p2.metal_bytes;
+	out.hip_bytes = p1.hip_bytes + p2.hip_bytes;
+	out.metal_budget_bytes = metal_budget;
+	out.hip_budget_bytes = hip_budget;
 	return true;
 }
 
@@ -720,9 +719,9 @@ bool try_auto_disagg(const ModelFootprint &fp, const HardwareProfile &hw, const 
 		return false;
 
 	FitGpuChoice prefill_gpu = FitGpuChoice::Hip;
-	FitGpuChoice decode_gpu  = FitGpuChoice::Metal;
-	bool same_gpu_wins_both  = false;
-	bool asymmetry_ok        = true;
+	FitGpuChoice decode_gpu = FitGpuChoice::Metal;
+	bool same_gpu_wins_both = false;
+	bool asymmetry_ok = true;
 	resolve_disagg_roles(req, prefill_gpu, decode_gpu, same_gpu_wins_both, asymmetry_ok);
 	if (!asymmetry_ok)
 		return false;
@@ -740,9 +739,9 @@ bool try_auto_disagg(const ModelFootprint &fp, const HardwareProfile &hw, const 
 	bool try_pd = true;
 	if (same_gpu_wins_both) {
 		FitPlan single_check;
-		const bool fits_prefill_solo = try_single_device(
-			fp, req, dev_mode(prefill_gpu), avail_pre, metal_budget, hip_budget,
-			single_check);
+		const bool fits_prefill_solo =
+			try_single_device(fp, req, dev_mode(prefill_gpu), avail_pre, metal_budget,
+		                          hip_budget, single_check);
 		if (fits_prefill_solo) {
 			if (req.policy != AutoPolicy::PrefillFirst || req.max_batch_size <= 1u)
 				return false;
@@ -1577,7 +1576,8 @@ const char *auto_policy_name(AutoPolicy p)
 	case AutoPolicy::MetalFirst:   return "metal-first";
 	case AutoPolicy::UnifiedFirst: return "unified-first";
 	case AutoPolicy::MetalOnly:    return "metal-only";
-	case AutoPolicy::PrefillFirst: return "prefill-first";
+	case AutoPolicy::PrefillFirst:
+		return "prefill-first";
 	}
 	return "hip-first";
 }
@@ -2561,6 +2561,8 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.metal_vram_budget_gb = o.metal_vram_budget_gb;
 	out.vision_gpu = o.vision_gpu;
 	out.calibrated_hip_split_ratio = o.calibrated.hip_split_ratio;
+	out.allow_auto_disagg = o.allow_auto_disagg;
+	out.calibration = o.calibrated.fit_hint;
 	out.moe_cache_gb = o.moe_cache_gb;
 	out.moe_cache_slots = o.moe_cache_slots;
 	out.moe_cold_tier = o.moe_cold_tier;

@@ -3034,6 +3034,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			opts_.mode        = static_cast<ExecMode>(plan.chosen_mode);
 			opts_.first_gpu   = static_cast<GpuChoice>(plan.first_gpu);
 			opts_.second_gpu  = static_cast<GpuChoice>(plan.second_gpu);
+			if (opts_.mode == ExecMode::PrefillDecode ||
+			    opts_.mode == ExecMode::PrefillAccel) {
+				opts_.prefill_gpu = static_cast<GpuChoice>(plan.first_gpu);
+				opts_.decode_gpu = static_cast<GpuChoice>(plan.second_gpu);
+				if (plan.resolved_pd_min_prompt_tokens > 0u &&
+				    !opts_.explicit_flags.pd_min_prompt_tokens_set) {
+					opts_.pd_min_prompt_tokens =
+						plan.resolved_pd_min_prompt_tokens;
+				}
+			}
 			if (opts_.split_layer == 0u && plan.split_layer > 0u)
 				opts_.split_layer = plan.split_layer;
 			if (opts_.expert_ratio == 0.0f && plan.expert_ratio > 0.0f)

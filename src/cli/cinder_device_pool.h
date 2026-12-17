@@ -326,6 +326,7 @@ private:
 	uint32_t max_loaded_ = 0u;
 	uint32_t default_idle_ttl_sec_ = 0u;
 	float calibrated_hip_split_ratio_ = 0.0f;
+	FitCalibrationHint calibrated_fit_hint_{};
 	std::vector<std::unique_ptr<Slot>> slots_;
 	std::map<std::string, Slot *>      by_id_;
 	uint64_t                evictions_total_       = 0u;

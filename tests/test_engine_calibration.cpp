@@ -634,20 +634,20 @@ void test_round1_hardening_and_edge_cases()
 void test_build_fit_calibration_hint()
 {
 	CalibrationProfile prof;
-	prof.measurements.metal.mem_bw_gbps       = 400.0;
-	prof.measurements.metal.wmma_gflops       = {{128u, 12000.0}, {512u, 15000.0}};
-	prof.measurements.metal.mpp_gflops        = {{512u, 22000.0}};
-	prof.measurements.has_hip                 = true;
-	prof.measurements.hip.vram_bw_gbps        = 620.0;
-	prof.measurements.hip.gemm_gflops         = {{256u, 38000.0}, {1024u, 45000.0}};
-	prof.measurements.tb5.measured            = true;
+	prof.measurements.metal.mem_bw_gbps = 400.0;
+	prof.measurements.metal.wmma_gflops = {{128u, 12000.0}, {512u, 15000.0}};
+	prof.measurements.metal.mpp_gflops = {{512u, 22000.0}};
+	prof.measurements.has_hip = true;
+	prof.measurements.hip.vram_bw_gbps = 620.0;
+	prof.measurements.hip.gemm_gflops = {{256u, 38000.0}, {1024u, 45000.0}};
+	prof.measurements.tb5.measured = true;
 	prof.measurements.tb5.zero_copy_supported = true;
-	prof.measurements.tb5.zero_copy_rtt_us    = 35.0;
-	prof.measurements.tb5.staged_rtt_us       = 110.0;
-	prof.defaults.pd_min_prompt_tokens        = 512u;
+	prof.measurements.tb5.zero_copy_rtt_us = 35.0;
+	prof.measurements.tb5.staged_rtt_us = 110.0;
+	prof.defaults.pd_min_prompt_tokens = 512u;
 	CalibrationModelEntry me;
 	me.pd_min_prompt_tokens = 256u;
-	prof.models["model-a"]  = me;
+	prof.models["model-a"] = me;
 
 	CalibrationMatchResult both_ok{true, true, ""};
 	const FitCalibrationHint h_host = build_fit_calibration_hint(prof, both_ok);

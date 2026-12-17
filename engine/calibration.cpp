@@ -785,9 +785,9 @@ FitCalibrationHint build_fit_calibration_hint(const CalibrationProfile &prof,
 	if (metal_peak <= 0.0 || hip_peak <= 0.0)
 		return h;
 
-	h.valid             = true;
+	h.valid = true;
 	h.metal_peak_gflops = metal_peak;
-	h.hip_peak_gflops   = hip_peak;
+	h.hip_peak_gflops = hip_peak;
 	if (std::isfinite(prof.measurements.metal.mem_bw_gbps) &&
 	    prof.measurements.metal.mem_bw_gbps > 0.0)
 		h.metal_mem_bw_gbps = prof.measurements.metal.mem_bw_gbps;

@@ -2092,7 +2092,9 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 		} else if (a == "--auto-policy") {
 			if (i + 1u >= args.size() || !cinder::parse_auto_policy(args[i + 1u], policy)) {
 				std::fprintf(stderr,
-					     "cinder models: invalid --auto-policy (expected hip-first|metal-first|unified-first|metal-only)\n");
+				             "cinder models: invalid --auto-policy (expected "
+				             "hip-first|metal-first|unified-first|metal-only|"
+				             "prefill-first)\n");
 				return 2;
 			}
 			++i;

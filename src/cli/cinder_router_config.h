@@ -84,6 +84,7 @@ struct RouterModelConfig {
 	bool                      mode_auto = true;                  /* mode = "auto": the pool picks the placement */
 	FitExecMode               mode      = FitExecMode::SingleMetal; /* used when !mode_auto */
 	std::optional<AutoPolicy> auto_policy;                       /* overrides the router-wide policy */
+	std::optional<bool> auto_disagg;              /* overrides router-wide auto_disagg */
 	RouterModelRole role = RouterModelRole::Auto; /* auto | chat | embed | rerank | stt | tts */
 	bool                      pin = false;                       /* never evicted or idle-reaped */
 	std::optional<uint32_t>   idle_ttl_sec;                      /* unset: inherit the router default; 0 = never idle out */
@@ -161,6 +162,7 @@ struct RouterConfig {
 	std::string host                  = "127.0.0.1";
 	uint16_t    port                  = 18080u;
 	AutoPolicy  auto_policy           = AutoPolicy::HipFirst;
+	bool auto_disagg = false; /* opt-in PrefillDecode / PrefillAccel auto upgrade */
 	bool        discover_cache        = true;
 	bool keep_awake =
 		true; /* hold a power assertion while a request is active; false disables */

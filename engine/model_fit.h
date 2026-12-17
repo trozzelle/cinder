@@ -44,10 +44,10 @@ enum class FitGpuChoice : uint32_t {
 };
 
 enum class AutoPolicy : uint8_t {
-	HipFirst     = 0, /* single-hip -> expert/layer-split -> single-metal */
-	MetalFirst   = 1, /* single-metal -> single-hip -> expert/layer-split */
+	HipFirst = 0,     /* single-hip -> expert/layer-split -> single-metal */
+	MetalFirst = 1,   /* single-metal -> single-hip -> expert/layer-split */
 	UnifiedFirst = 2, /* expert/layer-split (>= 8 GiB weights) -> hip-first */
-	MetalOnly    = 3, /* single-metal only; never probes or uses HIP */
+	MetalOnly = 3,    /* single-metal only; never probes or uses HIP */
 	PrefillFirst = 4, /* prefill-decode -> prefill-accel -> hip-first fallback */
 };
 

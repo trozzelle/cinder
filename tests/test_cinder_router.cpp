@@ -4700,6 +4700,97 @@ bool test_router_keep_awake_lifecycle()
 	return true;
 }
 
+bool test_auto_disagg_router_config()
+{
+	const std::string root = make_temp_dir("cinder-router-auto-disagg");
+	CHECK(!root.empty(), "mkdtemp");
+	const std::string m_a = root + "/a.gguf";
+	const std::string m_b = root + "/b.gguf";
+	write_file_str(m_a, "dummy");
+	write_file_str(m_b, "dummy");
+
+	const std::string toml = "[router]\n"
+	                         "discover_cache = false\n"
+	                         "auto_policy = \"prefill-first\"\n"
+	                         "auto_disagg = true\n"
+	                         "\n"
+	                         "[[models]]\n"
+	                         "id = \"inherit\"\n"
+	                         "model = \"" +
+	                         m_a +
+	                         "\"\n"
+	                         "\n"
+	                         "[[models]]\n"
+	                         "id = \"override\"\n"
+	                         "model = \"" +
+	                         m_b +
+	                         "\"\n"
+	                         "auto_policy = \"metal-first\"\n"
+	                         "auto_disagg = false\n";
+	write_file_str(root + "/router.toml", toml);
+
+	RouterConfig cfg;
+	std::string err;
+	CHECK(load_router_config(root + "/router.toml", root, false, cfg, &err) == 0, err.c_str());
+	CHECK(cfg.auto_policy == AutoPolicy::PrefillFirst, "router auto_policy=prefill-first");
+	CHECK(cfg.auto_disagg, "router auto_disagg=true");
+	CHECK(cfg.models.size() == 2u, "2 models loaded");
+	CHECK(cfg.models[0].auto_disagg.has_value() && *cfg.models[0].auto_disagg,
+	      "inherited model gets auto_disagg=true");
+	CHECK(cfg.models[1].auto_disagg.has_value() && !*cfg.models[1].auto_disagg,
+	      "overridden model gets auto_disagg=false");
+	CHECK(cfg.models[1].auto_policy.has_value() &&
+	              *cfg.models[1].auto_policy == AutoPolicy::MetalFirst,
+	      "overridden model gets auto_policy=metal-first");
+
+	/* Child serve args forward planned prefill/decode GPUs, split_layer, and resolved pd_min. */
+	{
+		FitPlan plan;
+		plan.fits = true;
+		plan.chosen_mode = FitExecMode::PrefillAccel;
+		plan.first_gpu = FitGpuChoice::Metal;
+		plan.second_gpu = FitGpuChoice::Hip;
+		plan.split_layer = 12u;
+		plan.resolved_context_len = 8192u;
+		plan.resolved_pd_min_prompt_tokens = 384u;
+
+		const std::vector<std::string> argv =
+			build_child_serve_args(cfg.models[0], plan, "/tmp/port");
+		auto has_pair = [&](const std::string &k, const std::string &v) {
+			for (size_t i = 0; i + 1 < argv.size(); ++i) {
+				if (argv[i] == k && argv[i + 1] == v)
+					return true;
+			}
+			return false;
+		};
+		CHECK(has_pair("--mode", "prefill-accel"), "child --mode prefill-accel");
+		CHECK(has_pair("--prefill-gpu", "metal"), "child --prefill-gpu metal");
+		CHECK(has_pair("--decode-gpu", "hip"), "child --decode-gpu hip");
+		CHECK(has_pair("--split-layer", "12"), "child --split-layer 12");
+		CHECK(has_pair("--pd-min-prompt-tokens", "384"),
+		      "child --pd-min-prompt-tokens 384");
+
+		/* Explicit model pd_min_prompt_tokens takes precedence over plan.resolved_pd_min_prompt_tokens. */
+		RouterModelConfig m_exp = cfg.models[0];
+		m_exp.pd_min_prompt_tokens = 1024u;
+		const std::vector<std::string> argv2 =
+			build_child_serve_args(m_exp, plan, "/tmp/port");
+		auto has_pair2 = [&](const std::string &k, const std::string &v) {
+			for (size_t i = 0; i + 1 < argv2.size(); ++i) {
+				if (argv2[i] == k && argv2[i + 1] == v)
+					return true;
+			}
+			return false;
+		};
+		CHECK(has_pair2("--pd-min-prompt-tokens", "1024"),
+		      "explicit pd_min_prompt_tokens overrides calibrated plan value");
+	}
+
+	std::filesystem::remove_all(root);
+	std::printf("[PASS] test_auto_disagg_router_config\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -4724,6 +4815,7 @@ int main()
 	(void)test_ollama_keep_alive_and_ps_expires_at();
 	(void)test_ollama_lifecycle_routes();
 	(void)test_router_keep_awake_lifecycle();
+	(void)test_auto_disagg_router_config();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

@@ -400,7 +400,8 @@ bool parse_reasoning_name(const std::string &s, std::string &out)
 	return true;
 }
 
-constexpr const char *kAutoPolicyExpect = "one of hip-first, metal-first, unified-first, metal-only";
+constexpr const char *kAutoPolicyExpect =
+	"one of hip-first, metal-first, unified-first, metal-only, prefill-first";
 
 /* ---- model reference resolution ------------------------------------------------------------- */
 
@@ -600,6 +601,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--cache-history-spacing", "cache_history_spacing"},
 	{"--mode", "mode"},
 	{"--auto-policy", "auto_policy"},
+	{"--auto-disagg", "auto_disagg"},
 	{"--context-len", "context_len"},
 	{"--context", "context_len"},
 	{"--weights", "weights"},
@@ -833,6 +835,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "aliases",
 	                                  "mode",
 	                                  "auto_policy",
+	                                  "auto_disagg",
 	                                  "role",
 	                                  "pin",
 	                                  "idle_ttl",
@@ -936,6 +939,14 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (has)
 			m.auto_policy = pol;
+	}
+	{
+		bool ad = false;
+		bool has_ad = false;
+		if (int rc = get_bool(d, t, "auto_disagg", ad, has_ad))
+			return rc;
+		if (has_ad)
+			m.auto_disagg = ad;
 	}
 	{
 		RouterModelRole role = RouterModelRole::Auto;
@@ -1403,6 +1414,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                 {"host",
 	                                  "port",
 	                                  "auto_policy",
+	                                  "auto_disagg",
 	                                  "discover_cache",
 	                                  "keep_awake",
 	                                  "max_loaded",
@@ -1456,6 +1468,8 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		if (present)
 			cfg.auto_policy = pol;
 	}
+	if (int rc = get_bool(d, t, "auto_disagg", cfg.auto_disagg, present))
+		return rc;
 	if (int rc = get_bool(d, t, "discover_cache", cfg.discover_cache, present))
 		return rc;
 	if (int rc = get_bool(d, t, "keep_awake", cfg.keep_awake, present))
@@ -1619,6 +1633,8 @@ void apply_router_model_defaults(RouterConfig &cfg)
 	/* [router] SSD prefix-cache cap is global across the shared directory so no single model can
 	 * shrink another model's quota; individual models opt out via `prefix_cache_disk = false`. */
 	for (RouterModelConfig &m : cfg.models) {
+		if (!m.auto_disagg.has_value() && cfg.auto_disagg)
+			m.auto_disagg = true;
 		if (m.weights.empty() && !cfg.weights.empty())
 			m.weights = cfg.weights;
 		if (!m.moe_cache_gb.has_value() && cfg.moe_cache_gb.has_value())
