@@ -51,7 +51,10 @@ void print_usage(const char *prog)
 		stderr,
 		"Usage: %s --model <path> [options]\n\n"
 		"Server Options:\n"
-		"  --host <addr>               Listen address (default: 127.0.0.1)\n"
+		"  --host <addr>               Listen address (default: 127.0.0.1), or "
+		"unix:/path/to/cinder.sock\n"
+		"                              for an owner-only (0600) Unix domain socket "
+		"(--port is ignored)\n"
 		"  --port <port>               Listen port (default: 18080)\n"
 		"  --model-alias <name>        Model ID advertised in /v1/models and /v1/status\n"
 		"                              (default: model filename; HF cache snapshots use "
@@ -445,6 +448,10 @@ int main(int argc, char **argv)
 		print_usage(argv[0]);
 		return 2;
 	}
+	if (!sopts.port_file.empty() && sopts.host.rfind("unix:", 0) == 0) {
+		std::fprintf(stderr, "Error: --port-file cannot be combined with a unix: --host\n");
+		return 2;
+	}
 	if (cli_state.prefix_cache_dir_set && sopts.engine.prefix_cache_disk_mb == 0u) {
 		std::fprintf(stderr,
 			     "[cinder-serve] warning: --prefix-cache-dir has no effect without --prefix-cache-disk-mb > 0\n");
@@ -564,9 +571,14 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	std::fprintf(stderr, "[cinder-serve] listening on http://%s:%u (loading %s...)\n",
-		     sopts.host.c_str(), static_cast<unsigned>(server.bound_port()),
-		     server.model_alias().c_str());
+	if (!server.bound_unix_path().empty()) {
+		std::fprintf(stderr, "[cinder-serve] listening on unix:%s (loading %s...)\n",
+			     server.bound_unix_path().c_str(), server.model_alias().c_str());
+	} else {
+		std::fprintf(stderr, "[cinder-serve] listening on http://%s:%u (loading %s...)\n",
+			     sopts.host.c_str(), static_cast<unsigned>(server.bound_port()),
+			     server.model_alias().c_str());
+	}
 
 	bool interrupted = false;
 	for (;;) {

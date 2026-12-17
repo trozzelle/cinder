@@ -44,6 +44,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -282,19 +283,9 @@ void create_tiny_qwen35_dir(const fs::path &dir)
 
 /* ---- loopback HTTP client ---- */
 
-std::string raw_request(uint16_t port, const std::string &raw_req)
+/* Sends raw_req on the connected fd, reads to EOF and closes it. */
+std::string raw_exchange(int fd, const std::string &raw_req)
 {
-	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0)
-		return "";
-	struct sockaddr_in sa{};
-	sa.sin_family = AF_INET;
-	sa.sin_port   = htons(port);
-	inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
-	if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
-		::close(fd);
-		return "";
-	}
 	/* A wedged server fails the test instead of hanging the whole run. */
 	struct timeval tv{};
 	tv.tv_sec = 60;
@@ -312,20 +303,57 @@ std::string raw_request(uint16_t port, const std::string &raw_req)
 	return resp;
 }
 
+std::string raw_request(uint16_t port, const std::string &raw_req)
+{
+	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+		return "";
+	struct sockaddr_in sa{};
+	sa.sin_family = AF_INET;
+	sa.sin_port   = htons(port);
+	inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+	if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+		::close(fd);
+		return "";
+	}
+	return raw_exchange(fd, raw_req);
+}
+
+std::string raw_request_unix(const std::string &path, const std::string &raw_req)
+{
+	struct sockaddr_un sa{};
+	if (path.size() >= sizeof(sa.sun_path))
+		return "";
+	int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return "";
+	sa.sun_family = AF_UNIX;
+	std::memcpy(sa.sun_path, path.c_str(), path.size() + 1u);
+	if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+		::close(fd);
+		return "";
+	}
+	return raw_exchange(fd, raw_req);
+}
+
 struct HttpResult {
 	int         status = 0; /* 0 = no (or garbled) response */
 	std::string head;
 	std::string body;
 };
 
-HttpResult call(uint16_t port, const std::string &method, const std::string &path,
-		const std::string &body = "", const std::string &extra_headers = "")
+std::string build_request(const std::string &method, const std::string &path, const std::string &body,
+			  const std::string &extra_headers)
 {
 	std::string raw = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + extra_headers;
 	if (method == "POST")
 		raw += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
 	raw += "\r\n" + body;
-	const std::string resp = raw_request(port, raw);
+	return raw;
+}
+
+HttpResult parse_response(const std::string &resp)
+{
 	HttpResult        r;
 	if (resp.rfind("HTTP/1.1 ", 0u) == 0u && resp.size() >= 12u)
 		r.status = std::atoi(resp.c_str() + 9);
@@ -335,6 +363,18 @@ HttpResult call(uint16_t port, const std::string &method, const std::string &pat
 		r.body = resp.substr(p + 4u);
 	}
 	return r;
+}
+
+HttpResult call(uint16_t port, const std::string &method, const std::string &path,
+		const std::string &body = "", const std::string &extra_headers = "")
+{
+	return parse_response(raw_request(port, build_request(method, path, body, extra_headers)));
+}
+
+HttpResult call_unix(const std::string &sock, const std::string &method, const std::string &path,
+		     const std::string &body = "", const std::string &extra_headers = "")
+{
+	return parse_response(raw_request_unix(sock, build_request(method, path, body, extra_headers)));
 }
 
 JsonValue parse_json(const std::string &text)
@@ -581,6 +621,70 @@ void test_port_file(const fs::path &model, const fs::path &scratch)
 	CHECK(err3.find("port file") != std::string::npos, "the error must name the port file: '" + err3 + "'");
 	std::printf("[PASS] port_file (atomic 0600 publish after listen, untouched by a failed start, removed on stop, "
 		    "a successor's file kept, unwritable path fails)\n");
+}
+
+void test_unix_socket_server(const fs::path &model)
+{
+	/* sun_path is ~104 bytes: keep the socket under /tmp instead of the long per-user temp directory. */
+	char  tmpl[] = "/tmp/cinder_srv_XXXXXX";
+	char *dir    = ::mkdtemp(tmpl);
+	CHECK(dir != nullptr, "mkdtemp for the unix socket directory");
+	struct DirGuard {
+		std::string d;
+		~DirGuard()
+		{
+			std::error_code ec;
+			fs::remove_all(d, ec);
+		}
+	} guard{dir};
+	const std::string sock = std::string(dir) + "/serve.sock";
+
+	/* --port-file publishes a TCP port: it has no meaning for a unix: listener and is rejected up front. */
+	{
+		ServerOptions bad = base_opts(model);
+		bad.host          = "unix:" + sock;
+		bad.port_file     = std::string(dir) + "/serve.port";
+		CinderServer rejected;
+		std::string  err0;
+		CHECK(rejected.start(bad, &err0) == -EINVAL, "unix: + --port-file must fail with -EINVAL: " + err0);
+		CHECK(err0.find("--port-file") != std::string::npos, "the error must name --port-file: '" + err0 + "'");
+		CHECK(!fs::exists(sock) && !fs::exists(bad.port_file), "a rejected start must create no socket or port file");
+	}
+
+	ServerOptions so = base_opts(model);
+	so.host          = "unix:" + sock;
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, so, err), err);
+	CHECK(srv.bound_port() == 0u, "an AF_UNIX listener has no TCP port");
+	CHECK(srv.bound_unix_path() == sock, "bound_unix_path() must report the socket path");
+	struct stat st{};
+	CHECK(::lstat(sock.c_str(), &st) == 0 && S_ISSOCK(st.st_mode), "the socket file must exist");
+	CHECK((st.st_mode & 0777) == 0600, "the unix socket must be owner-only (0600)");
+
+	const HttpResult h = call_unix(sock, "GET", "/health");
+	CHECK(h.status == 200 && h.body.find("\"status\":\"ok\"") != std::string::npos,
+	      "/health over AF_UNIX: " + h.head + " " + h.body.substr(0u, 200u));
+	const HttpResult m = call_unix(sock, "GET", "/v1/models");
+	CHECK(m.status == 200 && m.body.find("idle-q35") != std::string::npos,
+	      "/v1/models over AF_UNIX: " + m.head + " " + m.body.substr(0u, 200u));
+	const HttpResult c = call_unix(sock, "POST", "/v1/chat/completions", kChatBody);
+	CHECK(c.status == 200 && c.body.find("\"object\":\"chat.completion\"") != std::string::npos,
+	      "/v1/chat/completions over AF_UNIX: " + c.head + " " + c.body.substr(0u, 200u));
+
+	/* A second server must not steal a live socket, nor unlink it when its own start() fails. */
+	{
+		CinderServer second;
+		std::string  err2;
+		CHECK(second.start(so, &err2) != 0, "binding a live unix socket must fail");
+		CHECK(call_unix(sock, "GET", "/health").status == 200, "the live server must survive a clashing start");
+	}
+
+	srv.stop();
+	CHECK(::lstat(sock.c_str(), &st) != 0 && errno == ENOENT, "stop() must unlink the unix socket");
+	CHECK(srv.bound_unix_path().empty(), "bound_unix_path() must be empty after stop()");
+	std::printf("[PASS] unix_socket_server (0600 AF_UNIX listener serves health/models/chat, --port-file rejected, "
+		    "live socket protected, unlinked on stop)\n");
 }
 
 void test_memory_release_lifecycle(const fs::path &model, const fs::path &scratch)
@@ -1636,6 +1740,7 @@ int main(int argc, char **argv)
 
 	test_idle_release_duration_syntax();
 	test_port_file(model, tmp_dir);
+	test_unix_socket_server(model);
 	test_memory_release_lifecycle(model, tmp_dir);
 	test_wake_on_every_inference_endpoint(model);
 	test_concurrent_requests_share_one_wake(model);
