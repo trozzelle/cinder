@@ -8,6 +8,7 @@
 #include "cli/cinder_power.h"
 #include "json.h"
 #include "model_store.h"
+#include "net_socket.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -559,9 +560,14 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 		err = "either <MODEL> or --url <http://host:port> is required";
 		return -EINVAL;
 	}
-	if (!out.url.empty() && out.url.rfind("http://", 0u) != 0u) {
-		err = "--url must start with http://";
-		return -EINVAL;
+	if (!out.url.empty()) {
+		std::string normalized;
+		std::string nerr;
+		if (cinder::normalize_http_base_url(out.url, normalized, &nerr) != 0) {
+			err = "--url must be http://host:port, http+unix://<encoded-path> or unix:/path (" + nerr + ")";
+			return -EINVAL;
+		}
+		out.url = std::move(normalized);
 	}
 	if (out.driver == BenchDriverKind::Infer) {
 		if (!out.url.empty()) {
@@ -1538,10 +1544,18 @@ namespace {
 
 using BenchClock = std::chrono::steady_clock;
 
-std::string normalize_base_url(std::string url)
+/* True for AF_UNIX endpoints and TCP endpoints bound to a loopback host. */
+bool is_local_http_url(const std::string &url)
 {
-	while (!url.empty() && url.back() == '/')
-		url.pop_back();
+	cinder::HttpEndpoint ep;
+	return cinder::parse_http_endpoint(url, ep) == 0 && cinder::is_local_http_endpoint(ep);
+}
+
+std::string normalize_base_url(const std::string &raw_url)
+{
+	std::string url;
+	if (cinder::normalize_http_base_url(raw_url, url) != 0)
+		url = raw_url;
 	constexpr std::string_view kV1 = "/v1";
 	if (url.size() > kV1.size() && url.compare(url.size() - kV1.size(), kV1.size(), kV1) == 0)
 		url.resize(url.size() - kV1.size());
@@ -1671,11 +1685,7 @@ public:
 			probe_status_endpoint(base_url_, opts_.api_key, cancel_flag_, ctx);
 			if (ctx.resolved_mode.empty())
 				ctx.resolved_mode = "remote";
-			const bool is_loopback =
-				base_url_.rfind("http://127.0.0.1", 0u) == 0u ||
-				base_url_.rfind("http://localhost", 0u) == 0u ||
-				base_url_.rfind("http://[::1]", 0u) == 0u;
-			if (is_loopback) {
+			if (is_local_http_url(base_url_)) {
 				DaemonTelemetry dt;
 				if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
 					ctx.has_gpu_telemetry = true;
@@ -2419,11 +2429,12 @@ void print_bench_usage()
 	std::printf(
 		"Usage:\n"
 		"  cinder bench <MODEL> [options] [-- <extra cinder-serve / cinder-infer flags>]\n"
-		"  cinder bench --url <http://host:port> [--model <id>] [options]\n"
+		"  cinder bench --url <http://host:port|unix:/path> [--model <id>] [options]\n"
 		"\n"
 		"Target & Driver:\n"
 		"  -m, --model <MODEL>          Local checkpoint path, cached model ID, or HF repo ref\n"
-		"  --url <http://host:port>     Attach to a running Cinder or OpenAI-compatible server\n"
+		"  --url <http://host:port|unix:/path>\n"
+		"                               Attach to a running Cinder or OpenAI-compatible server\n"
 		"  --api-key <key>              Bearer token (default: $CINDER_API_KEY)\n"
 		"  --driver <serve|infer>       Execution driver (default: serve)\n"
 		"  --no-pull                    Never auto-pull an uncached HF model reference\n"
@@ -2505,11 +2516,7 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 	BenchReport report;
 	report.timestamp_utc  = format_utc_now();
 	report.cinder_version = read_cinder_version(paths);
-	const bool local_target =
-		opts.url.empty() ||
-		opts.url.rfind("http://127.0.0.1", 0u) == 0u ||
-		opts.url.rfind("http://localhost", 0u) == 0u ||
-		opts.url.rfind("http://[::1]", 0u) == 0u;
+	const bool local_target = opts.url.empty() || is_local_http_url(opts.url);
 	if (local_target)
 		report.host = probe_host_info();
 	report.model.id = opts.model;

@@ -1243,7 +1243,7 @@ $(ASAN_DIR)/test_model_fit: $(ASAN_OBJ_DIR)/test_cpp_test_model_fit.o $(ASAN_OBJ
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
-$(ASAN_DIR)/test_cinder_http_client: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/engine_json.o
+$(ASAN_DIR)/test_cinder_http_client: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_net_socket.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
 
@@ -3560,7 +3560,7 @@ build/test_model_fit: tests/test_model_fit.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(C
 test-model-fit: build/test_model_fit
 	./build/test_model_fit
 
-build/test_cinder_http_client: tests/test_cinder_http_client.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(ENGINE_OBJ_DIR)/json.o
+build/test_cinder_http_client: tests/test_cinder_http_client.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/net_socket.o
 	@mkdir -p build
 	$(CXX) $(CLI_CXXFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
 	@echo "Built $@"

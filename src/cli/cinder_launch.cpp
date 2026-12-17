@@ -8,6 +8,7 @@
 #include "cli/cinder_models.h"
 #include "json.h"
 #include "model_alias.h"
+#include "net_socket.h"
 
 #include <algorithm>
 #include <cctype>
@@ -61,6 +62,15 @@ bool parse_u32_strict(const std::string &s, uint32_t &out)
 	return true;
 }
 
+/* True for AF_UNIX base URLs: "unix:<path>" and "http+unix://<encoded-path>...". */
+bool is_unix_base_url(std::string_view url)
+{
+	constexpr std::string_view kUnix     = "unix:";
+	constexpr std::string_view kHttpUnix = "http+unix://";
+	return url.compare(0u, kUnix.size(), kUnix) == 0 ||
+	       url.compare(0u, kHttpUnix.size(), kHttpUnix) == 0;
+}
+
 bool validate_http_base_url(std::string_view url, std::string &err)
 {
 	for (unsigned char c : url) {
@@ -69,9 +79,22 @@ bool validate_http_base_url(std::string_view url, std::string &err)
 			return false;
 		}
 	}
+	if (is_unix_base_url(url)) {
+		if (url.find('?') != std::string_view::npos || url.find('#') != std::string_view::npos) {
+			err = "--url must not include a query string or fragment";
+			return false;
+		}
+		std::string normalized;
+		std::string nerr;
+		if (cinder::normalize_http_base_url(url, normalized, &nerr) != 0) {
+			err = "--url is not a valid unix socket URL: " + nerr;
+			return false;
+		}
+		return true;
+	}
 	constexpr std::string_view kPrefix = "http://";
 	if (url.size() <= kPrefix.size() || url.compare(0u, kPrefix.size(), kPrefix) != 0) {
-		err = "--url must start with http:// and include a host";
+		err = "--url must start with http://, http+unix:// or unix: and include a host";
 		return false;
 	}
 	if (url.find('?') != std::string_view::npos || url.find('#') != std::string_view::npos) {
@@ -935,7 +958,8 @@ void print_launch_usage()
 		"\n"
 		"Server Discovery (smart attach-first):\n"
 		"  -m, --model <MODEL>          Model ID (attach) or checkpoint path / cached ID / HF ref (managed)\n"
-		"  --url <http://host:port>     Attach directly to a running Cinder server or router\n"
+		"  --url <http://host:port|unix:/path>\n"
+		"                               Attach directly to a running Cinder server or router\n"
 		"  --api-key <key>              API/Bearer key (default: $CINDER_API_KEY or \"cinder\")\n"
 		"  --managed                    Force spawning a dedicated ephemeral cinder-serve\n"
 		"  --no-pull                    Never auto-pull an uncached HF model reference\n"
@@ -957,6 +981,11 @@ void print_launch_usage()
 
 std::string normalize_launch_base_url(std::string url)
 {
+	if (is_unix_base_url(url)) {
+		std::string normalized;
+		if (cinder::normalize_http_base_url(url, normalized) == 0)
+			url = std::move(normalized);
+	}
 	const size_t scheme_end = url.find("://");
 	const size_t path_start = (scheme_end == std::string::npos)
 					  ? 0u
