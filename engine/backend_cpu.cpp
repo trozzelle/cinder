@@ -282,6 +282,19 @@ struct CpuLayerWeights {
 	TensorView gemma4_ple_proj;                /* [gemma4_ple_dim, d_model] */
 	std::vector<float> gemma4_ple_post_norm_w; /* [d_model] */
 	float layer_output_scale = 1.0f;
+
+	/* Gemma 3n AltUp, Laurel, and Gaussian Top-K activation sparsity */
+	bool has_altup = false;
+	std::vector<float> altup_correct_coef;  /* [p * p] */
+	std::vector<float> altup_predict_coef;  /* [p * p * p] */
+	std::vector<float> altup_correct_scale; /* [d_model] (empty if !altup_correct_scale) */
+	TensorView altup_router;                /* [d_model, p] */
+	std::vector<float> altup_router_norm_w; /* [d_model] */
+	bool has_laurel = false;
+	TensorView laurel_l;                   /* [d_model, laurel_rank] */
+	TensorView laurel_r;                   /* [laurel_rank, d_model] */
+	std::vector<float> laurel_post_norm_w; /* [d_model] */
+	float ffn_sparsity_std_mul = -std::numeric_limits<float>::infinity();
 };
 
 struct CpuPagedKvLayer {
@@ -354,6 +367,15 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		if (!slice.experts_only) {
+			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
+				const int32_t kv_src = cfg.kv_source_layer(l);
+				if (kv_src >= 0 && (static_cast<uint32_t>(kv_src) < layer_start ||
+				                    static_cast<uint32_t>(kv_src) >= layer_end))
+					return -EINVAL;
+			}
+		}
+
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
 		int rc = resolve_model_weights(store, cfg, plan, manifest);
@@ -416,6 +438,68 @@ public:
 				}
 			}
 			has_gemma4_ple_ = true;
+		}
+
+		if (manifest.altup.present) {
+			const uint32_t n_extra = cfg_.altup_num_inputs - 1u;
+			if (manifest.altup.proj_3d || !manifest.altup.proj_list.empty()) {
+				altup_proj_.resize(n_extra);
+				if (manifest.altup.proj_3d) {
+					const TensorView *p3 =
+						materialize_view(store, manifest.altup.proj_3d);
+					if (!p3) {
+						rc = -EIO;
+						goto fail;
+					}
+					for (uint32_t k = 0u; k < n_extra; k++) {
+						altup_proj_[k] = expert_slice_2d(*p3, k);
+						if (altup_proj_[k].ndims == 0u) {
+							rc = -EINVAL;
+							goto fail;
+						}
+					}
+				} else {
+					for (uint32_t k = 0u; k < n_extra; k++) {
+						const TensorView *pk = materialize_view(
+							store, manifest.altup.proj_list[k]);
+						if (!pk) {
+							rc = -EIO;
+							goto fail;
+						}
+						altup_proj_[k] = *pk;
+					}
+				}
+			}
+			if (manifest.altup.unembd_proj_3d ||
+			    !manifest.altup.unembd_proj_list.empty()) {
+				altup_unembd_proj_.resize(n_extra);
+				if (manifest.altup.unembd_proj_3d) {
+					const TensorView *u3 = materialize_view(
+						store, manifest.altup.unembd_proj_3d);
+					if (!u3) {
+						rc = -EIO;
+						goto fail;
+					}
+					for (uint32_t k = 0u; k < n_extra; k++) {
+						altup_unembd_proj_[k] = expert_slice_2d(*u3, k);
+						if (altup_unembd_proj_[k].ndims == 0u) {
+							rc = -EINVAL;
+							goto fail;
+						}
+					}
+				} else {
+					for (uint32_t k = 0u; k < n_extra; k++) {
+						const TensorView *uk = materialize_view(
+							store, manifest.altup.unembd_proj_list[k]);
+						if (!uk) {
+							rc = -EIO;
+							goto fail;
+						}
+						altup_unembd_proj_[k] = *uk;
+					}
+				}
+			}
+			has_altup_ = true;
 		}
 
 		if (manifest.has_embed) {
@@ -492,6 +576,8 @@ public:
 			rc = load_layer_from_manifest(store, manifest.layers[i], layers_[i]);
 			if (rc != 0)
 				goto fail;
+			layers_[i].ffn_sparsity_std_mul = cfg_.layer_activation_sparsity_mul(
+				layer_start_ + static_cast<uint32_t>(i));
 		}
 
 		if (manifest.mtp.present) {
@@ -928,9 +1014,13 @@ public:
 				                      : token_embd_norm_b_.data(),
 				              dst0, static_cast<uint32_t>(d), cfg_.rms_eps);
 			}
-			for (size_t c = 1; c < hc; c++)
-				std::memcpy(dst0 + c * d, dst0, d * sizeof(float));
+			if (!cfg_.has_altup()) {
+				for (size_t c = 1; c < hc; c++)
+					std::memcpy(dst0 + c * d, dst0, d * sizeof(float));
+			}
 		}
+		if (cfg_.has_altup())
+			altup_expand_rows(hidden_.data(), n_tokens);
 		return 0;
 	}
 
@@ -951,6 +1041,16 @@ public:
 		for (uint32_t i = 0u; i < n_rows; i++) {
 			if (row_indices[i] >= n_tokens)
 				return -EINVAL;
+		}
+		if (cfg_.has_altup()) {
+			for (uint32_t i = 0u; i < n_rows; i++) {
+				float *dst = hidden_.data() +
+				             static_cast<size_t>(row_indices[i]) * res_dim;
+				std::memcpy(dst, embeddings + static_cast<size_t>(i) * d,
+				            d * sizeof(float));
+				altup_expand_rows(dst, 1u);
+			}
+			return 0;
 		}
 		for (uint32_t i = 0u; i < n_rows; i++) {
 			float *dst = hidden_.data() + static_cast<size_t>(row_indices[i]) * res_dim;
@@ -1098,12 +1198,21 @@ public:
 				attn_reads.assign(static_cast<size_t>(n_tokens) * cfg_.hc_mult, 0.0f);
 				reads_ptr = attn_reads.data();
 			}
-			int rc = run_layer_attn_slot(idx, slot_id, pos, n_tokens,
-						     x_norm, block_out, inject, reads_ptr, tap_capture);
-			if (rc != 0)
-				return rc;
-			run_layer_post_attn_and_ffn(l, layers_[idx], n_tokens, /*batched=*/false,
-						    x_norm, block_out, inject);
+			if (layers_[idx].has_altup) {
+				int rc = run_gemma3n_layer(idx, slot_id, pos, nullptr, n_tokens,
+				                           /*batched=*/false, x_norm, block_out);
+				if (rc != 0)
+					return rc;
+			} else {
+				int rc = run_layer_attn_slot(idx, slot_id, pos, n_tokens, x_norm,
+				                             block_out, inject, reads_ptr,
+				                             tap_capture);
+				if (rc != 0)
+					return rc;
+				run_layer_post_attn_and_ffn(l, layers_[idx], n_tokens,
+				                            /*batched=*/false, x_norm, block_out,
+				                            inject);
+			}
 			if (!pending_deepstack_.empty()) {
 				auto ds = pending_deepstack_.find(l);
 				if (ds != pending_deepstack_.end()) {
@@ -1233,12 +1342,20 @@ public:
 				attn_reads.assign(static_cast<size_t>(n_items) * cfg_.hc_mult, 0.0f);
 				reads_ptr = attn_reads.data();
 			}
-			int rc = run_layer_attn_batched(idx, items, n_items,
-							x_norm, block_out, inject, reads_ptr);
-			if (rc != 0)
-				return rc;
-			run_layer_post_attn_and_ffn(l, layers_[idx], n_items, /*batched=*/true,
-						    x_norm, block_out, inject);
+			if (layers_[idx].has_altup) {
+				int rc = run_gemma3n_layer(idx, 0u, 0u, items, n_items,
+				                           /*batched=*/true, x_norm, block_out);
+				if (rc != 0)
+					return rc;
+			} else {
+				int rc = run_layer_attn_batched(idx, items, n_items, x_norm,
+				                                block_out, inject, reads_ptr);
+				if (rc != 0)
+					return rc;
+				run_layer_post_attn_and_ffn(l, layers_[idx], n_items,
+				                            /*batched=*/true, x_norm, block_out,
+				                            inject);
+			}
 			scope_apply_steering(l, 0u, items, n_items, /*batched=*/true);
 			if (want_scope) {
 				if (reads_ptr)
@@ -1272,6 +1389,13 @@ public:
 			if (glm5_head_norm(h_src, out_tokens, output_norm_w_, normed.data()) != 0)
 				return -EINVAL;
 			/* Save the head-normed [out_tokens, d_model] hidden for MTP */
+			h_nextn_ = normed;
+			h_nextn_tokens_ = out_tokens;
+		} else if (cfg_.has_altup()) {
+			std::vector<float> collapsed(static_cast<size_t>(out_tokens) * d);
+			altup_unembed_rows(h_src, out_tokens, collapsed.data());
+			rmsnorm_rows(collapsed.data(), output_norm_w_.data(), normed.data(),
+			             out_tokens, d, cfg_.rms_eps);
 			h_nextn_ = normed;
 			h_nextn_tokens_ = out_tokens;
 		} else if (cfg_.has_mhc()) {
@@ -1314,6 +1438,16 @@ public:
 		if (cfg_.is_glm5()) {
 			if (glm5_head_norm(hidden_.data(), n_tokens, output_norm_w_, out_hidden) != 0)
 				return -EINVAL;
+		} else if (cfg_.has_altup()) {
+			std::vector<float> collapsed(static_cast<size_t>(n_tokens) * d);
+			altup_unembed_rows(hidden_.data(), n_tokens, collapsed.data());
+			if (output_norm_w_.empty()) {
+				std::memcpy(out_hidden, collapsed.data(),
+				            static_cast<size_t>(n_tokens) * d * sizeof(float));
+			} else {
+				rmsnorm_rows(collapsed.data(), output_norm_w_.data(), out_hidden,
+				             n_tokens, d, cfg_.rms_eps);
+			}
 		} else if (cfg_.has_mhc()) {
 			run_hc_mix(hidden_.data(), output_hc_head_, n_tokens, out_hidden, nullptr);
 		} else if (output_norm_w_.empty()) {
@@ -1376,6 +1510,10 @@ public:
 					dst[i] = s / static_cast<float>(hc);
 				}
 			}
+			return 0;
+		}
+		if (cfg_.has_altup()) {
+			altup_unembed_rows(res_rows, n_rows, d_model_out);
 			return 0;
 		}
 		if (cfg_.has_mhc()) {
@@ -3519,6 +3657,328 @@ private:
 		return 0;
 	}
 
+	void altup_expand_rows(float *res_buf, uint32_t n_tokens) const
+	{
+		const uint32_t d = cfg_.d_model;
+		const uint32_t p = cfg_.altup_num_inputs;
+		const size_t res_dim = static_cast<size_t>(p) * d;
+		const double inv_d = 1.0 / static_cast<double>(d);
+
+		std::vector<float> h0(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> target_mag(n_tokens, 0.0f);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *src = res_buf + static_cast<size_t>(t) * res_dim;
+			float *dst = h0.data() + static_cast<size_t>(t) * d;
+			std::memcpy(dst, src, static_cast<size_t>(d) * sizeof(float));
+			double ms = 0.0;
+			for (uint32_t i = 0u; i < d; i++) {
+				const double v = static_cast<double>(src[i]);
+				ms += v * v;
+			}
+			target_mag[t] = static_cast<float>(std::sqrt(ms * inv_d));
+		}
+
+		std::vector<float> proj(static_cast<size_t>(n_tokens) * d);
+		for (uint32_t s = 1u; s < p; s++) {
+			matmul(h0.data(), n_tokens, altup_proj_[s - 1u], nullptr, proj.data());
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				const float *pr = proj.data() + static_cast<size_t>(t) * d;
+				float *dst = res_buf + static_cast<size_t>(t) * res_dim +
+				             static_cast<size_t>(s) * d;
+				double ms = 0.0;
+				for (uint32_t i = 0u; i < d; i++) {
+					const double v = static_cast<double>(pr[i]);
+					ms += v * v;
+				}
+				const float new_mag =
+					static_cast<float>(std::sqrt(std::max(ms * inv_d, 1e-5)));
+				const float scale = target_mag[t] / new_mag;
+				for (uint32_t i = 0u; i < d; i++)
+					dst[i] = pr[i] * scale;
+			}
+		}
+	}
+
+	void altup_unembed_rows(const float *res_buf, uint32_t n_tokens, float *out_rows) const
+	{
+		const uint32_t d = cfg_.d_model;
+		const uint32_t p = cfg_.altup_num_inputs;
+		const size_t res_dim = static_cast<size_t>(p) * d;
+		const double inv_d = 1.0 / static_cast<double>(d);
+
+		std::vector<float> target_mag(n_tokens, 0.0f);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *s0 = res_buf + static_cast<size_t>(t) * res_dim;
+			float *acc = out_rows + static_cast<size_t>(t) * d;
+			std::memcpy(acc, s0, static_cast<size_t>(d) * sizeof(float));
+			double ms = 0.0;
+			for (uint32_t i = 0u; i < d; i++) {
+				const double v = static_cast<double>(s0[i]);
+				ms += v * v;
+			}
+			target_mag[t] = static_cast<float>(std::sqrt(ms * inv_d));
+		}
+
+		std::vector<float> stream_in(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> proj(static_cast<size_t>(n_tokens) * d);
+		for (uint32_t s = 1u; s < p; s++) {
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				std::memcpy(stream_in.data() + static_cast<size_t>(t) * d,
+				            res_buf + static_cast<size_t>(t) * res_dim +
+				                    static_cast<size_t>(s) * d,
+				            static_cast<size_t>(d) * sizeof(float));
+			}
+			matmul(stream_in.data(), n_tokens, altup_unembd_proj_[s - 1u], nullptr,
+			       proj.data());
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				const float *pr = proj.data() + static_cast<size_t>(t) * d;
+				float *acc = out_rows + static_cast<size_t>(t) * d;
+				double ms = 0.0;
+				for (uint32_t i = 0u; i < d; i++) {
+					const double v = static_cast<double>(pr[i]);
+					ms += v * v;
+				}
+				const float new_mag =
+					static_cast<float>(std::sqrt(std::max(ms * inv_d, 1e-5)));
+				const float scale = target_mag[t] / new_mag;
+				for (uint32_t i = 0u; i < d; i++)
+					acc[i] += pr[i] * scale;
+			}
+		}
+
+		const float inv_p = 1.0f / static_cast<float>(p);
+		const size_t total = static_cast<size_t>(n_tokens) * d;
+		for (size_t i = 0u; i < total; i++)
+			out_rows[i] *= inv_p;
+	}
+
+	void altup_compute_modalities(const CpuLayerWeights &lw, const float *x, uint32_t n_tokens,
+	                              std::vector<float> &modalities_out) const
+	{
+		const uint32_t d = cfg_.d_model;
+		const uint32_t p = cfg_.altup_num_inputs;
+		const float inv_d = 1.0f / static_cast<float>(d);
+		std::vector<float> rn(static_cast<size_t>(n_tokens) * d);
+		rmsnorm_rows(x, lw.altup_router_norm_w.data(), rn.data(), n_tokens, d,
+		             cfg_.rms_eps);
+		for (float &v : rn)
+			v *= inv_d;
+		modalities_out.resize(static_cast<size_t>(n_tokens) * p);
+		matmul(rn.data(), n_tokens, lw.altup_router, nullptr, modalities_out.data());
+		for (float &v : modalities_out)
+			v = std::tanh(v);
+	}
+
+	int run_gemma3n_layer(size_t idx, uint32_t slot_id, uint32_t pos, const BatchItem *items,
+	                      uint32_t n_tokens, bool batched, std::vector<float> &x_norm,
+	                      std::vector<float> &block_out)
+	{
+		const auto &lw = layers_[idx];
+		const uint32_t d = cfg_.d_model;
+		const uint32_t p = cfg_.altup_num_inputs;
+		const uint32_t active_idx = cfg_.altup_active_idx;
+		const size_t res_dim = static_cast<size_t>(p) * d;
+		const size_t td = static_cast<size_t>(n_tokens) * d;
+
+		/* 1. AltUp predict: predictions[c] = h[c] + sum_r coef[c, r] * h[r] */
+		std::vector<float> active_in(td);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			std::memcpy(active_in.data() + static_cast<size_t>(t) * d,
+			            hidden_.data() + static_cast<size_t>(t) * res_dim +
+			                    static_cast<size_t>(active_idx) * d,
+			            static_cast<size_t>(d) * sizeof(float));
+		}
+		std::vector<float> modalities;
+		altup_compute_modalities(lw, active_in.data(), n_tokens, modalities);
+
+		std::vector<float> predictions(static_cast<size_t>(n_tokens) * res_dim);
+		std::vector<float> active_pred(td);
+		std::vector<float> coefs_pp(static_cast<size_t>(p) * p);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *mod = modalities.data() + static_cast<size_t>(t) * p;
+			for (uint32_t cr = 0u; cr < p * p; cr++) {
+				const float *wrow =
+					lw.altup_predict_coef.data() + static_cast<size_t>(cr) * p;
+				float acc = 0.0f;
+				for (uint32_t k = 0u; k < p; k++)
+					acc += wrow[k] * mod[k];
+				coefs_pp[cr] = acc;
+			}
+			const float *h_tok = hidden_.data() + static_cast<size_t>(t) * res_dim;
+			float *p_tok = predictions.data() + static_cast<size_t>(t) * res_dim;
+			for (uint32_t c = 0u; c < p; c++) {
+				float *pc = p_tok + static_cast<size_t>(c) * d;
+				const float *hc = h_tok + static_cast<size_t>(c) * d;
+				std::memcpy(pc, hc, static_cast<size_t>(d) * sizeof(float));
+				for (uint32_t r = 0u; r < p; r++) {
+					const float w = coefs_pp[static_cast<size_t>(c) * p + r];
+					const float *hr = h_tok + static_cast<size_t>(r) * d;
+					for (uint32_t i = 0u; i < d; i++)
+						pc[i] += w * hr[i];
+				}
+			}
+			std::memcpy(active_pred.data() + static_cast<size_t>(t) * d,
+			            p_tok + static_cast<size_t>(active_idx) * d,
+			            static_cast<size_t>(d) * sizeof(float));
+		}
+
+		/* 2. Input RMSNorm on active_prediction */
+		rmsnorm_rows(active_pred.data(), lw.attn_norm_w.data(), x_norm.data(), n_tokens, d,
+		             cfg_.rms_eps);
+
+		/* 3. Laurel low-rank residual branch on active_prediction_normed */
+		std::vector<float> laurel_out;
+		if (lw.has_laurel) {
+			std::vector<float> lmid(static_cast<size_t>(n_tokens) * cfg_.laurel_rank);
+			laurel_out.resize(td);
+			matmul(x_norm.data(), n_tokens, lw.laurel_l, nullptr, lmid.data());
+			matmul(lmid.data(), n_tokens, lw.laurel_r, nullptr, laurel_out.data());
+			rmsnorm_rows(laurel_out.data(), lw.laurel_post_norm_w.data(),
+			             laurel_out.data(), n_tokens, d, cfg_.rms_eps);
+			for (size_t i = 0u; i < td; i++)
+				laurel_out[i] += x_norm[i];
+		}
+
+		/* 4. Self-attention on active_prediction_normed */
+		if (batched) {
+			for (uint32_t i = 0u; i < n_tokens; i++) {
+				const float *xi = x_norm.data() + static_cast<size_t>(i) * d;
+				float *oi = block_out.data() + static_cast<size_t>(i) * d;
+				int rc = run_full_attention_paged(idx, items[i].slot_id, xi,
+				                                  items[i].pos, 1u, oi);
+				if (rc != 0)
+					return rc;
+			}
+		} else {
+			int rc = run_full_attention_paged(idx, slot_id, x_norm.data(), pos,
+			                                  n_tokens, block_out.data());
+			if (rc != 0)
+				return rc;
+		}
+
+		/* 5. Post-attention norm + residual + Laurel combine (/ sqrt(2)) */
+		if (cfg_.has_post_norms && !lw.attn_post_norm_w.empty()) {
+			rmsnorm_rows(block_out.data(), lw.attn_post_norm_w.data(), block_out.data(),
+			             n_tokens, d, cfg_.rms_eps);
+		}
+		std::vector<float> attn_laurel(td);
+		if (lw.has_laurel) {
+			const float inv_sqrt_2 = 1.0f / std::sqrt(2.0f);
+			for (size_t i = 0u; i < td; i++)
+				attn_laurel[i] = ((active_pred[i] + block_out[i]) + laurel_out[i]) *
+				                 inv_sqrt_2;
+		} else {
+			for (size_t i = 0u; i < td; i++)
+				attn_laurel[i] = active_pred[i] + block_out[i];
+		}
+
+		/* 6. Pre-FFN norm + MLP (with Gaussian Top-K on sparse layers) + post-FFN norm */
+		rmsnorm_rows(attn_laurel.data(), lw.ffn_norm_w.data(), x_norm.data(), n_tokens, d,
+		             cfg_.rms_eps);
+		run_swiglu_ffn(lw, x_norm.data(), n_tokens, block_out.data());
+		if (cfg_.has_post_norms && !lw.ffn_post_norm_w.empty()) {
+			rmsnorm_rows(block_out.data(), lw.ffn_post_norm_w.data(), block_out.data(),
+			             n_tokens, d, cfg_.rms_eps);
+		}
+		std::vector<float> activated(td);
+		for (size_t i = 0u; i < td; i++)
+			activated[i] = attn_laurel[i] + block_out[i];
+
+		/* 7. AltUp correct: corrected[s] = predictions[s] + (coefs[s] + 1) * (activated - predictions[active_idx]) */
+		altup_compute_modalities(lw, activated.data(), n_tokens, modalities);
+		std::vector<float> coefs_p(p);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *mod = modalities.data() + static_cast<size_t>(t) * p;
+			for (uint32_t s = 0u; s < p; s++) {
+				const float *wrow =
+					lw.altup_correct_coef.data() + static_cast<size_t>(s) * p;
+				float acc = 1.0f;
+				for (uint32_t k = 0u; k < p; k++)
+					acc += wrow[k] * mod[k];
+				coefs_p[s] = acc;
+			}
+			const float *act_t = activated.data() + static_cast<size_t>(t) * d;
+			const float *p_tok = predictions.data() + static_cast<size_t>(t) * res_dim;
+			const float *p_act = p_tok + static_cast<size_t>(active_idx) * d;
+			float *h_tok = hidden_.data() + static_cast<size_t>(t) * res_dim;
+			for (uint32_t s = 0u; s < p; s++) {
+				const float c = coefs_p[s];
+				const float *ps = p_tok + static_cast<size_t>(s) * d;
+				float *hs = h_tok + static_cast<size_t>(s) * d;
+				for (uint32_t i = 0u; i < d; i++)
+					hs[i] = ps[i] + c * (act_t[i] - p_act[i]);
+			}
+		}
+
+		/* 8. Optional scale_corrected_output + stateless token PLE injected into inactive streams 1..p-1 */
+		if (lw.has_gemma4_ple) {
+			bool any_enabled = !batched ? !scope_disable_lookup_slot() : false;
+			if (batched) {
+				for (uint32_t t = 0u; t < n_tokens; t++) {
+					if (!scope_disable_lookup_item(t)) {
+						any_enabled = true;
+						break;
+					}
+				}
+			}
+			if (any_enabled) {
+				std::vector<float> first_pred(td);
+				for (uint32_t t = 0u; t < n_tokens; t++) {
+					const float *src = hidden_.data() +
+					                   static_cast<size_t>(t) * res_dim +
+					                   static_cast<size_t>(active_idx) * d;
+					float *dst = first_pred.data() + static_cast<size_t>(t) * d;
+					if (!lw.altup_correct_scale.empty()) {
+						for (uint32_t i = 0u; i < d; i++)
+							dst[i] = src[i] * lw.altup_correct_scale[i];
+					} else {
+						std::memcpy(dst, src,
+						            static_cast<size_t>(d) * sizeof(float));
+					}
+				}
+				const uint32_t ple_d = cfg_.gemma4_ple_dim;
+				const size_t n_local = layers_.size();
+				std::vector<float> gate(static_cast<size_t>(n_tokens) * ple_d);
+				matmul(first_pred.data(), n_tokens, lw.gemma4_ple_inp_gate, nullptr,
+				       gate.data());
+				for (uint32_t t = 0u; t < n_tokens; t++) {
+					float *gt = gate.data() + static_cast<size_t>(t) * ple_d;
+					if (batched && scope_disable_lookup_item(t)) {
+						std::memset(gt, 0,
+						            static_cast<size_t>(ple_d) *
+						                    sizeof(float));
+						continue;
+					}
+					const float *pt =
+						gemma4_ple_cur_.data() +
+						(static_cast<size_t>(t) * n_local + idx) * ple_d;
+					for (uint32_t j = 0u; j < ple_d; j++)
+						gt[j] = gelu_tanh_f32(gt[j]) * pt[j];
+				}
+				std::vector<float> ple_out(td);
+				matmul(gate.data(), n_tokens, lw.gemma4_ple_proj, nullptr,
+				       ple_out.data());
+				rmsnorm_rows(ple_out.data(), lw.gemma4_ple_post_norm_w.data(),
+				             ple_out.data(), n_tokens, d, cfg_.rms_eps);
+				for (uint32_t t = 0u; t < n_tokens; t++) {
+					if (batched && scope_disable_lookup_item(t))
+						continue;
+					const float *psrc =
+						ple_out.data() + static_cast<size_t>(t) * d;
+					float *h_tok =
+						hidden_.data() + static_cast<size_t>(t) * res_dim;
+					for (uint32_t s = 1u; s < p; s++) {
+						float *hs = h_tok + static_cast<size_t>(s) * d;
+						for (uint32_t i = 0u; i < d; i++)
+							hs[i] += psrc[i];
+					}
+				}
+			}
+		}
+
+		return 0;
+	}
+
 	void apply_gemma4_ple_layer(size_t local_idx, const CpuLayerWeights &lw, uint32_t n_tokens,
 	                            bool batched)
 	{
@@ -3732,6 +4192,9 @@ private:
 		gemma4_ple_model_proj_layers_.clear();
 		gemma4_ple_proj_norm_w_.clear();
 		gemma4_ple_cur_.clear();
+		has_altup_ = false;
+		altup_proj_.clear();
+		altup_unembd_proj_.clear();
 		output_norm_w_.clear();
 		output_norm_b_.clear();
 		mla_inv_freq_.clear();
@@ -5172,6 +5635,36 @@ private:
 			lw.gemma4_ple_inp_gate = *ig;
 			lw.gemma4_ple_proj = *pr;
 			lw.has_gemma4_ple = true;
+		}
+		if (m.altup.present) {
+			const TensorView *rt = materialize_view(store, m.altup.router);
+			if (!rt)
+				return -EIO;
+			if ((rc = load_f32_vec(store, m.altup.correct_coef,
+			                       lw.altup_correct_coef)) != 0 ||
+			    (rc = load_f32_vec(store, m.altup.predict_coef,
+			                       lw.altup_predict_coef)) != 0 ||
+			    (rc = load_f32_vec(store, m.altup.router_norm,
+			                       lw.altup_router_norm_w)) != 0)
+				return rc;
+			if (m.altup.correct_scale &&
+			    (rc = load_f32_vec(store, m.altup.correct_scale,
+			                       lw.altup_correct_scale)) != 0)
+				return rc;
+			lw.altup_router = *rt;
+			lw.has_altup = true;
+		}
+		if (m.laurel.present) {
+			const TensorView *ll = materialize_view(store, m.laurel.linear_left);
+			const TensorView *lr = materialize_view(store, m.laurel.linear_right);
+			if (!ll || !lr)
+				return -EIO;
+			if ((rc = load_f32_vec(store, m.laurel.post_norm, lw.laurel_post_norm_w)) !=
+			    0)
+				return rc;
+			lw.laurel_l = *ll;
+			lw.laurel_r = *lr;
+			lw.has_laurel = true;
 		}
 		if (m.layer_output_scale) {
 			std::vector<float> sc;
@@ -7274,6 +7767,30 @@ private:
 		} else {
 			std::vector<float> up(n_ff);
 			matmul(x_norm, n_tokens, lw.ffn_gate, &lw.ffn_gate_bias, gate.data());
+			if (std::isfinite(lw.ffn_sparsity_std_mul)) {
+				const float std_mul = lw.ffn_sparsity_std_mul;
+				const double inv_dff = 1.0 / static_cast<double>(d_ff);
+				for (uint32_t t = 0u; t < n_tokens; t++) {
+					float *row = gate.data() + static_cast<size_t>(t) * d_ff;
+					double sum = 0.0;
+					for (uint32_t j = 0u; j < d_ff; j++)
+						sum += static_cast<double>(row[j]);
+					const double mean = sum * inv_dff;
+					double var = 0.0;
+					for (uint32_t j = 0u; j < d_ff; j++) {
+						const double diff =
+							static_cast<double>(row[j]) - mean;
+						var += diff * diff;
+					}
+					const float cutoff = static_cast<float>(
+						mean + std::sqrt(var * inv_dff) *
+							       static_cast<double>(std_mul));
+					for (uint32_t j = 0u; j < d_ff; j++) {
+						const float v = row[j] - cutoff;
+						row[j] = (v > 0.0f) ? v : 0.0f;
+					}
+				}
+			}
 			matmul(x_norm, n_tokens, lw.ffn_up, &lw.ffn_up_bias, up.data());
 			if (cfg_.ffn_act == FfnActivation::GeGluTanh) {
 				for (size_t i = 0; i < n_ff; i++)
@@ -8075,13 +8592,18 @@ private:
 	float                             ple_scale_    = 1.0f;
 	std::vector<std::vector<int32_t>> slot_ple_tok_hist_;
 
-	/* Gemma 4 stateless token PLE (host-resident table + per-layer projection) */
+	/* Gemma 4 / 3n stateless token PLE (host-resident table + per-layer projection) */
 	bool has_gemma4_ple_ = false;
 	TensorView gemma4_ple_tok_embd_;
 	TensorView gemma4_ple_host_embed_;
 	std::vector<TensorView> gemma4_ple_model_proj_layers_;
 	std::vector<float> gemma4_ple_proj_norm_w_;
 	std::vector<float> gemma4_ple_cur_; /* [n_tokens, layers_.size(), gemma4_ple_dim] */
+
+	/* Gemma 3n AltUp global projections ([altup_num_inputs - 1] views of [d_model, d_model]) */
+	bool has_altup_ = false;
+	std::vector<TensorView> altup_proj_;
+	std::vector<TensorView> altup_unembd_proj_;
 
 	/* Expert-split staged scratch */
 	uint32_t             split_layer_    = 0xFFFFFFFFu;

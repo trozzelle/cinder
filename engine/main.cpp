@@ -324,6 +324,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "granitehybrid";
 	case ArchKind::Bamba:
 		return "bamba";
+	case ArchKind::Gemma3n:
+		return "gemma3n";
 	}
 
 	return "unknown";

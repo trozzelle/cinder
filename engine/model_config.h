@@ -65,6 +65,8 @@ enum class ArchKind : uint32_t {
 	GraniteHybrid =
 		27, /* IBM Granite 4.0 Hybrid (Mamba-2 + NoPE/RoPE GQA + multipliers + SwiGLU/MoE) */
 	Bamba = 28, /* IBM Bamba (Mamba-2 + partial-RoPE GQA + SwiGLU) */
+	Gemma3n =
+		29, /* Google Gemma 3n text (AltUp, Laurel, MatFormer, Gaussian Top-K, KV sharing, PLE) */
 };
 
 enum class FfnActivation : uint8_t {
@@ -888,6 +890,39 @@ struct ModelConfig {
 	float residual_scale =
 		1.0f; /* != 1: Granite 4.0 Hybrid residual multiplier (h += scale * sub_out) */
 
+	/* Google Gemma 3n AltUp, Laurel, and Gaussian Top-K activation sparsity */
+	static constexpr uint32_t kMaxAltUpInputs = 16u;
+	uint32_t altup_num_inputs = 0u;  /* >= 2: AltUp residual stream count (4 for E2B/E4B) */
+	uint32_t altup_active_idx = 0u;  /* active stream index (< altup_num_inputs, typically 0) */
+	bool altup_correct_scale = true; /* apply blk.{l}.altup_correct_scale before PLE gate */
+	uint32_t laurel_rank = 0u; /* > 0: Laurel low-rank residual bottleneck (64 for E2B/E4B) */
+	/* Per-layer Gaussian Top-K std multiplier Phi^{-1}(s); finite => active, -inf/empty => dense. */
+	std::vector<float> layer_activation_sparsity_std_mul;
+
+	bool has_altup() const
+	{
+		return altup_num_inputs > 1u;
+	}
+	bool has_laurel() const
+	{
+		return laurel_rank > 0u;
+	}
+	bool is_gemma3n() const
+	{
+		return arch == ArchKind::Gemma3n;
+	}
+	bool layer_has_activation_sparsity(uint32_t l) const
+	{
+		return l < layer_activation_sparsity_std_mul.size() &&
+		       std::isfinite(layer_activation_sparsity_std_mul[l]);
+	}
+	float layer_activation_sparsity_mul(uint32_t l) const
+	{
+		return (l < layer_activation_sparsity_std_mul.size())
+		               ? layer_activation_sparsity_std_mul[l]
+		               : -std::numeric_limits<float>::infinity();
+	}
+
 	bool uses_noaux_tc_router() const
 	{
 		return uses_mla() || (moe_router_sigmoid && !moe_router_bias_pre_gate &&
@@ -1153,7 +1188,14 @@ struct ModelConfig {
 	/* Compressed latent-row (MLA) attention with DeepSeek-style noaux_tc MoE: DeepSeekMla and Glm5Next. */
 	bool uses_mla() const { return is_deepseek_mla() || is_glm5(); }
 	uint32_t mtp_layer_idx() const { return n_layers; }
-	uint32_t residual_dim() const { return d_model * hc_mult; }
+	uint32_t residual_streams() const
+	{
+		return has_altup() ? altup_num_inputs : hc_mult;
+	}
+	uint32_t residual_dim() const
+	{
+		return d_model * residual_streams();
+	}
 	/* Hidden row width handed from the trunk to the MTP block (GLM-5.3 hands head-normed d_model, not its hc streams). */
 	uint32_t mtp_hidden_dim() const { return is_glm5() ? d_model : residual_dim(); }
 
@@ -1320,6 +1362,66 @@ inline uint32_t swa_min_key_pos(uint32_t q_pos, uint32_t window, bool is_chunked
 	if (is_chunked)
 		return (q_pos / window) * window;
 	return (q_pos >= window) ? (q_pos + 1u - window) : 0u;
+}
+
+/*
+ * Standard normal inverse CDF (quantile) Phi^{-1}(p) via Acklam's rational approximation.
+ * Accurate to < 1e-6 across (0, 1); returns -inf for p <= 0 and +inf for p >= 1.
+ */
+inline float normal_icdf_f32(float pf)
+{
+	if (std::isnan(pf))
+		return pf;
+	if (pf <= 0.0f)
+		return -std::numeric_limits<float>::infinity();
+	if (pf >= 1.0f)
+		return std::numeric_limits<float>::infinity();
+
+	const double p = static_cast<double>(pf);
+	constexpr double a1 = -3.969683028665376e+01;
+	constexpr double a2 = 2.209460984245205e+02;
+	constexpr double a3 = -2.759285104469687e+02;
+	constexpr double a4 = 1.383577518672690e+02;
+	constexpr double a5 = -3.066479806614716e+01;
+	constexpr double a6 = 2.506628277459239e+00;
+
+	constexpr double b1 = -5.447609879822406e+01;
+	constexpr double b2 = 1.615858368580409e+02;
+	constexpr double b3 = -1.556989798598866e+02;
+	constexpr double b4 = 6.680131188771972e+01;
+	constexpr double b5 = -1.328068155288572e+01;
+
+	constexpr double c1 = -7.784894002430293e-03;
+	constexpr double c2 = -3.223964580411365e-01;
+	constexpr double c3 = -2.400758277161838e+00;
+	constexpr double c4 = -2.549732539343734e+00;
+	constexpr double c5 = 4.374664141464968e+00;
+	constexpr double c6 = 2.938163982698783e+00;
+
+	constexpr double d1 = 7.784695709041462e-03;
+	constexpr double d2 = 3.224671290700398e-01;
+	constexpr double d3 = 2.445134137142996e+00;
+	constexpr double d4 = 3.754408661907416e+00;
+
+	constexpr double p_low = 0.02425;
+	constexpr double p_high = 1.0 - p_low;
+
+	double x = 0.0;
+	if (p < p_low) {
+		const double q = std::sqrt(-2.0 * std::log(p));
+		x = (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
+		    ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
+	} else if (p <= p_high) {
+		const double q = p - 0.5;
+		const double r = q * q;
+		x = (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q /
+		    (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0);
+	} else {
+		const double q = std::sqrt(-2.0 * std::log(1.0 - p));
+		x = -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
+		    ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
+	}
+	return static_cast<float>(x);
 }
 
 /*

@@ -1492,6 +1492,8 @@ const char *fit_arch_name(ArchKind a)
 		return "granitehybrid";
 	case ArchKind::Bamba:
 		return "bamba";
+	case ArchKind::Gemma3n:
+		return "gemma3n";
 	}
 
 	return "unknown";

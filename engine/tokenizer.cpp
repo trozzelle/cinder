@@ -1744,7 +1744,8 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		 * prompt is the neutral default.
 		 */
 		break;
-	case ArchKind::Gemma: {
+	case ArchKind::Gemma:
+	case ArchKind::Gemma3n: {
 		std::string out = "<start_of_turn>user\n";
 		if (!system_prompt.empty()) {
 			out += system_prompt;
@@ -2380,6 +2381,7 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Mistral:
 		return ToolCallFormat::Mistral;
 	case ArchKind::Gemma:
+	case ArchKind::Gemma3n:
 		return ToolCallFormat::Gemma;
 	case ArchKind::MiniMaxM2:
 		return ToolCallFormat::MiniMax;
