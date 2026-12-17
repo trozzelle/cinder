@@ -26,6 +26,7 @@ Common server flags:
 | `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`). |
 | `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |
 | `--idle-release <dur>` | `off` | Unload weights into `dormant` state after inactivity (`off`, seconds, `90s`, `10m`, `1.5h`); transparently reloads on next request. |
+| `--keep-awake` / `--no-keep-awake` | on | While a request is active (chat, completions, embeddings, rerank, audio, Scope jobs) and for 5 s afterwards, hold a macOS power assertion that prevents idle system sleep. Idle and `dormant` servers hold nothing. `GET /v1/status` reports `keep_awake_active` and `/metrics` exports `cinder_serve_keep_awake_active`. Router-managed children always run with `--no-keep-awake`; the router holds the single assertion (`[router] keep_awake`, `cinder serve --router --no-keep-awake`, `cinder_router_keep_awake_active`). |
 | `--port-file <path>` | unset | Atomically write the bound TCP port after `listen()` and unlink it on shutdown (useful with `--port 0`). |
 | `--slot-save-path <dir>` | unset | Opt-in `0700` directory enabling `POST /slots/{id}?action=save\|restore` (`.cpx` v2 files with CRC32C and `0600` permissions; save/restore returns `501` when unset). |
 | `--responses-store-max <N>` | `1000` | Maximum in-memory `/v1/responses` records (`0` disables stateful response storage). |
@@ -350,6 +351,7 @@ auto_policy = "hip-first"
 max_loaded = 4
 idle_ttl = "10m"
 discover_cache = true
+keep_awake = true      # hold an idle-sleep assertion while a request is active; false disables
 
 [[models]]
 id = "coder"

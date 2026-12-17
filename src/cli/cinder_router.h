@@ -23,6 +23,7 @@
 #include "cli/cinder_ollama_store.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router_config.h"
+#include "keep_awake.h"
 #include "net_socket.h"
 
 #include <atomic>
@@ -60,6 +61,7 @@ struct RouterCliOverrides {
 	std::optional<std::string> calibration_path;
 	bool no_calibration = false;
 	bool                        no_discover_cache = false;
+	std::optional<bool> keep_awake; /* --keep-awake / --no-keep-awake */
 	bool                        allow_auto_pull   = false;
 };
 using PullModelFn = std::function<int(const PullModelOptions &,
@@ -80,6 +82,10 @@ struct RouterServerOptions {
 	bool         enable_daemon_telemetry  = true;
 	std::optional<RouterCliOverrides> cli_overrides;
 	PullModelFn  pull_model_fn; /* optional test override; defaults to pull_hf_model() */
+	uint32_t keep_awake_grace_ms =
+		5000u; /* hold the power assertion this long after the last active request */
+	std::optional<KeepAwakeOps>
+		keep_awake_ops; /* test seam: replaces the IOPMAssertion backend and clock */
 };
 
 
@@ -147,6 +153,8 @@ private:
 	void prune_response_route(const std::string &resp_id,
 				  std::optional<pid_t> expected_pid = std::nullopt);
 	bool is_slot_ready_with_pid(const std::string &model_id, pid_t expected_pid) const;
+	/* One active-request lease (inert when keep-awake is disabled or the router is not started). */
+	ActiveKeepAwake::Lease keep_awake_lease();
 	void forward_http_to_child(int client_fd,
 				   const CorsPolicy &cors,
 				   const std::string &canonical_id,
@@ -200,6 +208,7 @@ private:
 
 	std::unique_ptr<DevicePoolManager> pool_;
 	std::unique_ptr<OllamaModelStore>  ollama_store_;
+	std::unique_ptr<ActiveKeepAwake> keep_awake_; /* created in start(), shut down in stop() */
 	std::mutex                         lifecycle_mu_;
 	std::mutex                         api_pull_mu_;
 	std::set<std::string>              active_api_pulls_;

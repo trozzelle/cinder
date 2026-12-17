@@ -10,6 +10,7 @@
 #include "grammar_gbnf.h"
 #include "http_multipart.h"
 #include "json.h"
+#include "keep_awake.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
 #include "model_alias.h"
@@ -2608,6 +2609,14 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	}
 	touch_activity();
 	scope_server_ = std::make_unique<scope::ScopeServer>();
+	{
+		KeepAwakeOptions kopts;
+		kopts.enabled = opts_.keep_awake;
+		kopts.grace_ms = opts_.keep_awake_grace_ms;
+		kopts.reason = "Cinder inference server (" + model_alias_ + ")";
+		keep_awake_ =
+			std::make_unique<ActiveKeepAwake>(std::move(kopts), opts_.keep_awake_ops);
+	}
 
 	worker_thread_ = std::thread(&CinderServer::worker_loop, this);
 	accept_thread_ = std::thread(&CinderServer::accept_loop, this);
@@ -2829,6 +2838,8 @@ void CinderServer::stop()
 		worker_thread_.join();
 	if (scope_server_)
 		scope_server_->unbind_and_flush();
+	if (keep_awake_)
+		keep_awake_->shutdown();
 
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
 	stt_engine_.reset();
@@ -2882,45 +2893,70 @@ void CinderServer::touch_activity()
  */
 bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 {
-	std::unique_lock<std::mutex> lk(queue_mu_);
-	struct WaiterGuard {
-		uint32_t                &waiters;
-		uint32_t                &leases;
-		std::condition_variable &qcv;
-		bool                     counted = false;
-		~WaiterGuard()
-		{
-			if (counted && --waiters == 0u && leases == 0u)
-				qcv.notify_one();
+	/* Hold keep-awake across dormant model reloads and request-thread preprocessing (media decode,
+	 * tokenization) before jobs enter the worker queue, while never acquiring on non-waking status
+	 * probes or already-failed/stopping servers. */
+	ActiveKeepAwake::Lease ka;
+	bool ka_taken = false;
+	if (wake && !stop_requested_.load(std::memory_order_acquire)) {
+		const Phase p0 = phase_.load(std::memory_order_acquire);
+		if (p0 == Phase::Ready || p0 == Phase::Dormant || p0 == Phase::Unloading ||
+		    (p0 == Phase::Loading && reloading_.load(std::memory_order_acquire))) {
+			ka = keep_awake_lease();
+			ka_taken = true;
 		}
-	} wg{lease_waiters_, engine_leases_, queue_cv_};
-	for (;;) {
-		if (stop_requested_.load(std::memory_order_acquire))
-			return false;
-		const Phase p = phase_.load(std::memory_order_acquire);
-		if (p == Phase::Ready) {
-			++engine_leases_;
-			lease.srv_        = this;
-			lease.is_request_ = wake;
-			if (wake)
-				touch_activity();
-			return true;
-		}
-		const bool coming_back = p == Phase::Dormant || p == Phase::Unloading ||
-					 (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
-		if (!wake || !coming_back)
-			return false;
-		if (!wg.counted) {
-			++lease_waiters_;
-			wg.counted = true;
-		}
-		if (p == Phase::Dormant && !wake_requested_) {
-			wake_requested_ = true;
-			queue_cv_.notify_one();
-		}
-		const uint64_t seen = phase_epoch_;
-		life_cv_.wait(lk, [&]() { return phase_epoch_ != seen; });
 	}
+
+	bool acquired = false;
+	{
+		std::unique_lock<std::mutex> lk(queue_mu_);
+		struct WaiterGuard {
+			uint32_t &waiters;
+			uint32_t &leases;
+			std::condition_variable &qcv;
+			bool counted = false;
+			~WaiterGuard()
+			{
+				if (counted && --waiters == 0u && leases == 0u)
+					qcv.notify_one();
+			}
+		} wg{lease_waiters_, engine_leases_, queue_cv_};
+		for (;;) {
+			if (stop_requested_.load(std::memory_order_acquire))
+				break;
+			const Phase p = phase_.load(std::memory_order_acquire);
+			if (p == Phase::Ready) {
+				++engine_leases_;
+				lease.srv_ = this;
+				lease.is_request_ = wake;
+				if (wake)
+					touch_activity();
+				acquired = true;
+				break;
+			}
+			const bool coming_back =
+				p == Phase::Dormant || p == Phase::Unloading ||
+				(p == Phase::Loading && reloading_.load(std::memory_order_acquire));
+			if (!wake || !coming_back)
+				break;
+			if (!wg.counted) {
+				++lease_waiters_;
+				wg.counted = true;
+			}
+			if (p == Phase::Dormant && !wake_requested_) {
+				wake_requested_ = true;
+				queue_cv_.notify_one();
+			}
+			const uint64_t seen = phase_epoch_;
+			life_cv_.wait(lk, [&]() { return phase_epoch_ != seen; });
+		}
+	}
+	if (!acquired)
+		return false;
+	if (wake) {
+		lease.keep_awake_ = ka_taken ? std::move(ka) : keep_awake_lease();
+	}
+	return true;
 }
 
 void CinderServer::drop_engine_lease(bool is_request)
@@ -4305,6 +4341,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	st["phase"]           = ph;
 	st["active_requests"] = static_cast<int64_t>(active);
 	st["queued_requests"] = static_cast<int64_t>(queued);
+	st["keep_awake_active"] = keep_awake_ && keep_awake_->is_active();
 
 	JsonValue pc = JsonValue::make_object();
 	pc["entries"]                 = static_cast<int64_t>(pcs.entries);
@@ -4457,6 +4494,9 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "cinder_serve_active_requests " << active << "\n"
 	   << "# TYPE cinder_serve_queued_requests gauge\n"
 	   << "cinder_serve_queued_requests " << queued << "\n"
+	   << "# TYPE cinder_serve_keep_awake_active gauge\n"
+	   << "cinder_serve_keep_awake_active "
+	   << ((keep_awake_ && keep_awake_->is_active()) ? 1 : 0) << "\n"
 	   << "# TYPE cinder_serve_batch_size gauge\n"
 	   << "cinder_serve_batch_size " << bs.active_slots << "\n"
 	   << "# TYPE cinder_serve_max_batch_size gauge\n"
@@ -5253,6 +5293,11 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 	return 0;
 }
 
+ActiveKeepAwake::Lease CinderServer::keep_awake_lease()
+{
+	return keep_awake_ ? keep_awake_->acquire_lease() : ActiveKeepAwake::Lease{};
+}
+
 int CinderServer::enqueue_and_wait(int fd,
 				   const std::shared_ptr<PendingJob> &job,
 				   std::string &reject_msg)
@@ -5277,6 +5322,7 @@ int CinderServer::enqueue_and_wait(int fd,
 		}
 		queue_.push_back(job);
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	/*
@@ -5418,6 +5464,7 @@ int CinderServer::enqueue_and_wait_many(int fd,
 		for (auto &j : jobs)
 			queue_.push_back(j);
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_all();
 
 	using Clock = std::chrono::steady_clock;
@@ -5545,6 +5592,7 @@ int CinderServer::enqueue_embed_and_wait(int fd,
 		}
 		embed_queue_.push_back(job);
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	/* The worker thread computes; this client thread only waits, watching for a client that went away. */
@@ -5632,6 +5680,7 @@ int CinderServer::enqueue_rerank_and_wait(int fd, const std::shared_ptr<RerankJo
 		}
 		rerank_queue_.push_back(job);
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	for (;;) {
@@ -5704,6 +5753,7 @@ int CinderServer::enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob>
 		}
 		audio_queue_.push_back(job);
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	auto last_wire = std::chrono::steady_clock::now();
@@ -5833,6 +5883,7 @@ int CinderServer::enqueue_tts_and_wait(
 		}
 		tts_queue_.push_back(job);
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	for (;;) {
@@ -5981,6 +6032,7 @@ int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, s
 		}
 		exclusive_queue_.push_back(task);
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	std::unique_lock<std::mutex> tlk(task->mu);
@@ -6058,6 +6110,7 @@ int CinderServer::run_exclusive_lease_task(const std::string &pause_reason,
 		lease_guard.srv         = this;
 		exclusive_lease_task_   = task;
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	std::unique_lock<std::mutex> tlk(task->mu);
@@ -6117,6 +6170,7 @@ int CinderServer::run_internal_generate(const GenerateRequest &req,
 		}
 		queue_.push_back(job);
 	}
+	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	std::deque<QueuedToken> local_tokens;

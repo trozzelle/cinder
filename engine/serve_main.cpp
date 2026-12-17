@@ -73,6 +73,9 @@ void print_usage(const char *prog)
 		"time: off | <seconds> | 90s | 10m | 1.5h\n"
 		"                              (default: off). The next request reloads it; POST "
 		"/v1/memory/release releases on demand\n"
+		"  --keep-awake / --no-keep-awake  Hold (default) or skip a macOS power assertion "
+		"that "
+		"prevents idle system sleep while a request is active\n"
 		"  --port-file <path>          Write the bound listen port to this file once "
 		"listening (removed on exit)\n"
 		"  --slot-save-path <dir>      Directory (0700) enabling POST "
@@ -416,6 +419,10 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			sopts.thinking_token_budget = budget;
+		} else if (a == "--keep-awake") {
+			sopts.keep_awake = true;
+		} else if (a == "--no-keep-awake") {
+			sopts.keep_awake = false;
 		} else if (a == "--strict-thinking") {
 			sopts.strict_thinking = true;
 		} else if (a == "--tool-call-parser") {

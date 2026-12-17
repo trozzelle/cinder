@@ -190,7 +190,10 @@ ENGINE_VISION_OBJS := \
 	$(ENGINE_OBJ_DIR)/vision_metal.o
 ENGINE_VIDEO_LDFLAGS := -framework AVFoundation -framework CoreMedia -framework CoreVideo
 ENGINE_AUDIO_LDFLAGS := $(ENGINE_VIDEO_LDFLAGS) -framework AudioToolbox -framework Foundation
-ENGINE_IMAGE_LDFLAGS := -framework ImageIO -framework CoreGraphics $(ENGINE_VIDEO_LDFLAGS) -framework AudioToolbox -lz
+# IOPMAssertion idle-sleep prevention (engine/keep_awake.o, src/cli/cinder_power.o): every binary that links either needs these.
+MACOS_IOKIT_LDFLAGS := -framework IOKit -framework CoreFoundation
+# Every link of ENGINE_SERVER_OBJS (which holds keep_awake.o) takes ENGINE_IMAGE_LDFLAGS, so IOKit rides along with it.
+ENGINE_IMAGE_LDFLAGS := -framework ImageIO -framework CoreGraphics $(ENGINE_VIDEO_LDFLAGS) -framework AudioToolbox $(MACOS_IOKIT_LDFLAGS) -lz
 ENGINE_VISION_LDFLAGS := $(ENGINE_IMAGE_LDFLAGS) -framework Foundation -framework Metal
 ENGINE_AUDIO_VLM_CPU_OBJS := \
 	$(ENGINE_OBJ_DIR)/audio_embed_cache.o \
@@ -296,7 +299,8 @@ ENGINE_SERVER_OBJS := \
 	$(ENGINE_OBJ_DIR)/server_anthropic.o \
 	$(ENGINE_OBJ_DIR)/server_ollama.o \
 	$(ENGINE_OBJ_DIR)/responses_store.o \
-	$(ENGINE_OBJ_DIR)/server_responses.o
+	$(ENGINE_OBJ_DIR)/server_responses.o \
+	$(ENGINE_OBJ_DIR)/keep_awake.o
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/serve_main.d
 
 # Unified native C++20 cinder CLI
@@ -337,6 +341,7 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_router_config.o \
 	$(CLI_OBJ_DIR)/cinder_device_pool.o \
 	$(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_ollama_store.o \
+	$(ENGINE_OBJ_DIR)/keep_awake.o \
 	$(CLI_OBJ_DIR)/cinder_chat.o \
 	$(CLI_OBJ_DIR)/cinder_transcribe.o \
 	$(CLI_OBJ_DIR)/cinder_speak.o \
@@ -539,7 +544,8 @@ ASAN_ENGINE_SERVER_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_server_anthropic.o \
 	$(ASAN_OBJ_DIR)/engine_server_ollama.o \
 	$(ASAN_OBJ_DIR)/engine_responses_store.o \
-	$(ASAN_OBJ_DIR)/engine_server_responses.o
+	$(ASAN_OBJ_DIR)/engine_server_responses.o \
+	$(ASAN_OBJ_DIR)/engine_keep_awake.o
 ASAN_METAL_CORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o \
@@ -1244,13 +1250,17 @@ $(ASAN_DIR)/test_device_pool: $(ASAN_OBJ_DIR)/test_cpp_test_device_pool.o $(ASAN
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
+$(ASAN_DIR)/test_keep_awake: $(ASAN_OBJ_DIR)/test_cpp_test_keep_awake.o $(ASAN_OBJ_DIR)/engine_keep_awake.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
+
 $(ASAN_DIR)/test_ollama_store: $(ASAN_OBJ_DIR)/test_cpp_test_ollama_store.o $(ASAN_OBJ_DIR)/cli_cinder_ollama_store.o $(ASAN_OBJ_DIR)/engine_json.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
-$(ASAN_DIR)/test_cinder_router: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_ollama_store.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_ENGINE_STORE_OBJS)
+$(ASAN_DIR)/test_cinder_router: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_ollama_store.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_keep_awake.o
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 
 $(ASAN_DIR)/test_model_fit: $(ASAN_OBJ_DIR)/test_cpp_test_model_fit.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
@@ -1258,19 +1268,19 @@ $(ASAN_DIR)/test_model_fit: $(ASAN_OBJ_DIR)/test_cpp_test_model_fit.o $(ASAN_OBJ
 
 $(ASAN_DIR)/test_cinder_http_client: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_net_socket.o
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
+	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 
 $(ASAN_DIR)/test_cinder_bench: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_bench.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_bench.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
+	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 
 $(ASAN_DIR)/test_cinder_launch: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_launch.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_launch.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
-$(ASAN_DIR)/test_cinder_calibrate: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_calibrate.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_ollama_store.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_calibrate.o $(ASAN_ENGINE_STORE_OBJS)
+$(ASAN_DIR)/test_cinder_calibrate: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_calibrate.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_toml.o $(ASAN_OBJ_DIR)/cli_cinder_router_config.o $(ASAN_OBJ_DIR)/cli_cinder_device_pool.o $(ASAN_OBJ_DIR)/cli_cinder_router.o $(ASAN_OBJ_DIR)/cli_cinder_ollama_store.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_calibrate.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_keep_awake.o
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 
 -include $(wildcard $(ASAN_OBJ_DIR)/*.d)
 
@@ -1397,7 +1407,8 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_model_fit \
 	$(ASAN_DIR)/test_cinder_http_client \
 	$(ASAN_DIR)/test_cinder_bench \
-	$(ASAN_DIR)/test_cinder_launch
+	$(ASAN_DIR)/test_cinder_launch \
+	$(ASAN_DIR)/test_keep_awake
 
 ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_metal_quant \
@@ -2530,6 +2541,10 @@ $(ENGINE_OBJ_DIR)/sampling.o: engine/sampling.cpp engine/sampling.h engine/sched
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/keep_awake.o: engine/keep_awake.cpp engine/keep_awake.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/thinking_budget.o: engine/thinking_budget.cpp engine/thinking_budget.h engine/token_constraint.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -3561,7 +3576,7 @@ $(CLI_OBJ_DIR)/%.o: src/cli/%.cpp
 -include $(wildcard $(CLI_OBJ_DIR)/*.d)
 build/cinder: $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/audio_encode_pcm.o $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o
 	@mkdir -p build
-	$(CXX) $(CLI_CXXFLAGS) $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/audio_encode_pcm.o $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o $(MACOS_HEADERPAD_FLAG) -framework Accelerate -framework IOKit -framework CoreFoundation -lsqlite3 -lpthread -o $@
+	$(CXX) $(CLI_CXXFLAGS) $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/audio_encode_pcm.o $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o $(MACOS_HEADERPAD_FLAG) -framework Accelerate $(MACOS_IOKIT_LDFLAGS) -lsqlite3 -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_cli: tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o
@@ -3596,6 +3611,13 @@ build/test_device_pool: tests/test_device_pool.cpp $(CLI_OBJ_DIR)/cinder_paths.o
 	$(CXX) $(CLI_CXXFLAGS) $^ -lpthread -o $@
 	@echo "Built $@"
 
+build/test_keep_awake: tests/test_keep_awake.cpp engine/keep_awake.h $(ENGINE_OBJ_DIR)/keep_awake.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_keep_awake.cpp $(ENGINE_OBJ_DIR)/keep_awake.o $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
+	@echo "Built $@"
+.PHONY: test-keep-awake
+test-keep-awake: build/test_keep_awake
+	./build/test_keep_awake
 build/test_ollama_store: tests/test_ollama_store.cpp $(CLI_OBJ_DIR)/cinder_ollama_store.o $(ENGINE_OBJ_DIR)/json.o
 	@mkdir -p build
 	$(CXX) $(CLI_CXXFLAGS) $^ -lpthread -o $@
@@ -3603,9 +3625,9 @@ build/test_ollama_store: tests/test_ollama_store.cpp $(CLI_OBJ_DIR)/cinder_ollam
 test-ollama-store: build/test_ollama_store
 	./build/test_ollama_store
 
-build/test_cinder_router: tests/test_cinder_router.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_ollama_store.o $(CLI_OBJ_DIR)/cinder_service.o $(ENGINE_STORE_OBJS)
+build/test_cinder_router: tests/test_cinder_router.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_ollama_store.o $(CLI_OBJ_DIR)/cinder_service.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/keep_awake.o
 	@mkdir -p build
-	$(CXX) $(CLI_CXXFLAGS) $^ -lpthread -o $@
+	$(CXX) $(CLI_CXXFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
 build/test_model_fit: tests/test_model_fit.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(ENGINE_STORE_OBJS)
@@ -3617,12 +3639,12 @@ test-model-fit: build/test_model_fit
 
 build/test_cinder_http_client: tests/test_cinder_http_client.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/net_socket.o
 	@mkdir -p build
-	$(CXX) $(CLI_CXXFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
+	$(CXX) $(CLI_CXXFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_bench: tests/test_cinder_bench.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(CLI_OBJ_DIR)/cinder_bench.o $(ENGINE_STORE_OBJS)
 	@mkdir -p build
-	$(CXX) $(CLI_CXXFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
+	$(CXX) $(CLI_CXXFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_launch: tests/test_cinder_launch.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_http_client.o $(CLI_OBJ_DIR)/cinder_launch.o $(ENGINE_STORE_OBJS)
@@ -3630,9 +3652,9 @@ build/test_cinder_launch: tests/test_cinder_launch.cpp $(CLI_OBJ_DIR)/cinder_pat
 	$(CXX) $(CLI_CXXFLAGS) $^ -lpthread -o $@
 	@echo "Built $@"
 
-build/test_cinder_calibrate: tests/test_cinder_calibrate.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_ollama_store.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_calibrate.o $(ENGINE_STORE_OBJS)
+build/test_cinder_calibrate: tests/test_cinder_calibrate.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(CLI_OBJ_DIR)/cinder_device_pool.o $(CLI_OBJ_DIR)/cinder_router.o $(CLI_OBJ_DIR)/cinder_ollama_store.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_calibrate.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/keep_awake.o
 	@mkdir -p build
-	$(CXX) $(CLI_CXXFLAGS) $^ -lpthread -o $@
+	$(CXX) $(CLI_CXXFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_merge: tests/test_cinder_merge.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_merge.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o | check-macrdna-sdk
