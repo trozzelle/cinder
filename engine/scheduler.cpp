@@ -1128,6 +1128,20 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			bytes += n_ple * cap * emb_dim * sizeof(float);
 			bytes += cap * 4ull * res_d * sizeof(float);
 		}
+		if (cfg.has_gemma4_ple()) {
+			/* Upper bound of Metal gemma4_ple_{inp,cur,gate}_buf_ and HIP gemma4_ple_{,gate_}buf_. */
+			bytes += cap *
+			         (d + (std::max<uint64_t>(1ull, cfg.n_layers) + 1ull) *
+			                      cfg.gemma4_ple_dim) *
+			         sizeof(float);
+		}
+		if (cfg.has_altup()) {
+			/* Upper bound of Metal altup_* + laurel_* and HIP g3n_* buffers. */
+			bytes += cap *
+			         (res_d + 4ull * d + cfg.altup_num_inputs +
+			          std::max<uint64_t>(1ull, cfg.laurel_rank)) *
+			         sizeof(float);
+		}
 		if (has_head) {
 			const uint64_t logit_rows = std::max<uint64_t>(
 				{1ull,
