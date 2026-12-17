@@ -1267,11 +1267,170 @@ void test_ollama_cors_and_disconnect(const fs::path &tmp)
 
 } /* namespace */
 
+static void test_keep_alive_and_lifecycle_parsers()
+{
+	auto parse_ka = [](const char *json_text, OllamaKeepAlive &ka, std::string &err) -> int {
+		JsonValue v;
+		if (json_parse(json_text, v) != 0)
+			return -EIO;
+		return parse_ollama_keep_alive(v, ka, err);
+	};
+	OllamaKeepAlive ka;
+	std::string err;
+
+	/* Numeric values */
+	CHECK(parse_ka("null", ka, err) == 0 && !ka.present, "ka null");
+	CHECK(parse_ka("0", ka, err) == 0 && ka.present && ka.unload_now && !ka.indefinite, "ka 0");
+	CHECK(parse_ka("-1", ka, err) == 0 && ka.present && ka.indefinite && !ka.unload_now, "ka -1");
+	CHECK(parse_ka("-5.5", ka, err) == 0 && ka.present && ka.indefinite, "ka -5.5");
+	CHECK(parse_ka("300", ka, err) == 0 && ka.present && ka.duration_sec == 300u, "ka 300");
+	CHECK(parse_ka("0.2", ka, err) == 0 && ka.present && ka.duration_sec == 1u, "ka 0.2 ceil to 1s");
+
+	/* String values */
+	CHECK(parse_ka("\"0\"", ka, err) == 0 && ka.unload_now, "ka \"0\"");
+	CHECK(parse_ka("\"0s\"", ka, err) == 0 && ka.unload_now, "ka \"0s\"");
+	CHECK(parse_ka("\"-0\"", ka, err) == 0 && ka.unload_now, "ka \"-0\"");
+	CHECK(parse_ka("\"-1\"", ka, err) == 0 && ka.indefinite, "ka \"-1\"");
+	CHECK(parse_ka("\"-1m\"", ka, err) == 0 && ka.indefinite, "ka \"-1m\"");
+	CHECK(parse_ka("\"5m\"", ka, err) == 0 && ka.duration_sec == 300u, "ka \"5m\"");
+	CHECK(parse_ka("\"1.5h\"", ka, err) == 0 && ka.duration_sec == 5400u, "ka \"1.5h\"");
+	CHECK(parse_ka("\"1h30m15s\"", ka, err) == 0 && ka.duration_sec == 5415u, "ka compound");
+	CHECK(parse_ka("\"500ms\"", ka, err) == 0 && ka.duration_sec == 1u, "ka 500ms ceil to 1s");
+	CHECK(parse_ka("\"250\xC2\xB5s\"", ka, err) == 0 && ka.duration_sec == 1u, "ka micro-sign us");
+	CHECK(parse_ka("\"250\xCE\xBCs\"", ka, err) == 0 && ka.duration_sec == 1u, "ka greek mu us");
+	CHECK(parse_ka("\"120\"", ka, err) == 0 && ka.duration_sec == 120u, "ka plain string secs");
+
+	/* Invalid values */
+	CHECK(parse_ka("true", ka, err) != 0, "bool rejected");
+	CHECK(parse_ka("\"\"", ka, err) != 0, "empty string rejected");
+	CHECK(parse_ka("\"abc\"", ka, err) != 0, "garbage string rejected");
+	CHECK(parse_ka("\"5d\"", ka, err) != 0, "unsupported unit rejected");
+	CHECK(parse_ka("99999999", ka, err) != 0, "overflow >1y rejected");
+
+	/* Chat & generate empty lifecycle + keep_alive */
+	{
+		JsonValue cj;
+		CHECK(json_parse(R"({"model":"qwen","keep_alive":0})", cj) == 0, "chat unload json");
+		OllamaChatRequest cr;
+		CHECK(parse_ollama_chat_request(cj, cr, err) == 0 && cr.is_lifecycle_only &&
+		              cr.keep_alive.present && cr.keep_alive.unload_now,
+		      "chat empty lifecycle unload");
+	}
+	{
+		JsonValue gj;
+		CHECK(json_parse(R"({"model":"qwen","prompt":"","keep_alive":"10m"})", gj) == 0, "gen load json");
+		OllamaGenerateRequest gr;
+		CHECK(parse_ollama_generate_request(gj, gr, err) == 0 && gr.is_lifecycle_only &&
+		              gr.keep_alive.present && gr.keep_alive.duration_sec == 600u,
+		      "generate empty lifecycle load");
+	}
+	{
+		JsonValue ej;
+		CHECK(json_parse(R"({"model":"qwen","input":"hi","keep_alive":"2m"})", ej) == 0, "embed json");
+		OllamaEmbedRequest er;
+		CHECK(parse_ollama_embed_request(ej, false, er, err) == 0 &&
+		              er.keep_alive.present && er.keep_alive.duration_sec == 120u,
+		      "embed keep_alive");
+	}
+
+	/* expires_at in format_ollama_ps */
+	{
+		OllamaModelEntry pe;
+		pe.name = "qwen";
+		pe.expires_at = "2026-12-16T18:30:00.000000000Z";
+		JsonValue psj;
+		CHECK(json_parse(format_ollama_ps({pe}), psj) == 0 &&
+		              psj["models"].as_array()[0]["expires_at"].as_string() ==
+		                      "2026-12-16T18:30:00.000000000Z",
+		      "format_ollama_ps includes expires_at");
+	}
+
+	/* Lifecycle parsers: pull, delete, copy, create (JSON + Modelfile) */
+	{
+		JsonValue pj;
+		CHECK(json_parse(R"({"model":"mlx-community/Qwen3-4B-4bit","stream":false})", pj) == 0,
+		      "pull json");
+		OllamaPullRequest pr;
+		CHECK(parse_ollama_pull_request(pj, pr, err) == 0 &&
+		              pr.model == "mlx-community/Qwen3-4B-4bit" && !pr.stream,
+		      "parse_ollama_pull_request");
+
+		JsonValue pstat;
+		CHECK(json_parse(format_ollama_pull_status("downloading", "sha256:abc", 1000u, 250u), pstat) == 0 &&
+		              pstat["status"].as_string() == "downloading" &&
+		              pstat["digest"].as_string() == "sha256:abc" &&
+		              pstat["total"].as_int() == 1000 && pstat["completed"].as_int() == 250,
+		      "format_ollama_pull_status");
+
+		JsonValue stj;
+		CHECK(json_parse(format_ollama_status("success"), stj) == 0 &&
+		              stj["status"].as_string() == "success",
+		      "format_ollama_status");
+	}
+	{
+		JsonValue dj;
+		CHECK(json_parse(R"({"name":"custom-a"})", dj) == 0, "delete legacy name");
+		OllamaDeleteRequest dr;
+		CHECK(parse_ollama_delete_request(dj, dr, err) == 0 && dr.model == "custom-a",
+		      "parse delete");
+	}
+	{
+		JsonValue cpj;
+		CHECK(json_parse(R"({"source":"qwen","destination":"qwen-copy"})", cpj) == 0, "copy json");
+		OllamaCopyRequest cpr;
+		CHECK(parse_ollama_copy_request(cpj, cpr, err) == 0 && cpr.source == "qwen" &&
+		              cpr.destination == "qwen-copy",
+		      "parse copy");
+	}
+	{
+		JsonValue crj;
+		CHECK(json_parse(R"({
+			"model": "coder-fast",
+			"modelfile": "# comment\nFROM qwen\nSYSTEM \"\"\"Be brief.\nLine 2.\"\"\"\nPARAMETER temperature 0.7\nPARAMETER num_predict 256\nPARAMETER think false\nADAPTER sql\n",
+			"parameters": {"temperature": 0.2, "top_p": 0.9},
+			"stream": false
+		})", crj) == 0, "create json");
+		OllamaCreateRequest crt;
+		CHECK(parse_ollama_create_request(crj, crt, err) == 0 &&
+		              crt.model == "coder-fast" && crt.from == "qwen" &&
+		              crt.system == "Be brief.\nLine 2." &&
+		              std::fabs(crt.options.temperature - 0.2f) < 1e-5f &&
+		              std::fabs(crt.options.top_p - 0.9f) < 1e-5f &&
+		              crt.options.num_predict == 256 &&
+		              crt.enable_thinking.has_value() && !*crt.enable_thinking &&
+		              crt.adapters.size() == 1u && crt.adapters[0] == "sql" && !crt.stream,
+		      "parse_ollama_create_request merges modelfile and structured JSON");
+
+		/* Multi-line MESSAGE with directive-like body lines must not overwrite FROM or fail */
+		JsonValue msg_mf;
+		CHECK(json_parse(R"({
+			"model": "msg-test",
+			"modelfile": "FROM qwen\nMESSAGE assistant \"\"\"From now on\nPARAMETER temperature bogus\n\"\"\"\nPARAMETER temperature 0.3\n"
+		})", msg_mf) == 0, "multiline MESSAGE json");
+		OllamaCreateRequest msg_out;
+		CHECK(parse_ollama_create_request(msg_mf, msg_out, err) == 0 &&
+		              msg_out.from == "qwen" &&
+		              std::fabs(msg_out.options.temperature - 0.3f) < 1e-5f,
+		      "multi-line MESSAGE body is skipped safely");
+
+		/* Unterminated triple quote rejected */
+		JsonValue bad_mf;
+		CHECK(json_parse(R"({"model":"bad","modelfile":"FROM qwen\nSYSTEM \"\"\"unterminated"})",
+		                 bad_mf) == 0,
+		      "bad modelfile json");
+		OllamaCreateRequest bad_out;
+		CHECK(parse_ollama_create_request(bad_mf, bad_out, err) != 0,
+		      "unterminated triple-quoted modelfile rejected");
+	}
+	std::printf("[PASS] ollama_keep_alive_and_lifecycle_parsers\n");
+}
+
 int main()
 {
 	test_ollama_parse_chat();
 	test_ollama_parse_generate_and_embed();
 	test_ollama_formatters();
+	test_keep_alive_and_lifecycle_parsers();
 
 	const fs::path tmp =
 		fs::temp_directory_path() / ("cinder_ollama_test_" + std::to_string(getpid()));

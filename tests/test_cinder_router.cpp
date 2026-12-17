@@ -3296,6 +3296,103 @@ bool test_responses_stateful_lifecycle_routing()
 	return true;
 }
 
+bool test_ollama_keep_alive_and_ps_expires_at()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.api_key                 = "k123";
+	opts.enable_daemon_telemetry = false;
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"]   = 14ull * kGiB;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {{"Authorization", "Bearer k123"}};
+
+	auto ps_entry = [&](const char *name) -> JsonValue {
+		auto ps = http_request(port, "GET", "/api/ps", "", auth);
+		JsonValue pj;
+		if (json_parse(ps.body, pj) == 0 && pj["models"].is_array()) {
+			for (auto &m : pj["models"].as_array())
+				if (m["name"].as_string() == name)
+					return m;
+		}
+		return JsonValue();
+	};
+
+	/* Invalid keep_alive -> 400 without waking the model. */
+	auto bad = http_request(port, "POST", "/api/chat",
+	                        R"({"model":"coder","keep_alive":"soon","messages":[]})", auth);
+	CHECK(bad.status == 400, "invalid keep_alive must return 400");
+	CHECK(cluster.child_for("coder") == nullptr, "invalid keep_alive must not load the model");
+
+	/* Empty-chat unload on a not-loaded model does not load it. */
+	auto unl0 = http_request(port, "POST", "/api/chat",
+	                         R"({"model":"coder","keep_alive":0,"messages":[]})", auth);
+	CHECK(unl0.status == 200, "unload of an unloaded model returns 200");
+	CHECK(cluster.child_for("coder") == nullptr, "keep_alive 0 on empty chat must not load");
+
+	/* Preload with finite keep_alive: loaded, done_reason load, /api/ps carries expires_at. */
+	auto pre = http_request(port, "POST", "/api/generate",
+	                        R"({"model":"coder","keep_alive":"5m"})", auth);
+	CHECK(pre.status == 200, "preload via /api/generate returns 200");
+	JsonValue prej;
+	CHECK(json_parse(pre.body, prej) == 0 && prej["done"].as_bool() &&
+	              prej["done_reason"].as_string() == "load",
+	      "preload reports done_reason load");
+	JsonValue pe = ps_entry("coder");
+	CHECK(pe.is_object() && pe.find("expires_at") && pe["expires_at"].is_string() &&
+	              pe["expires_at"].as_string().size() == 20u,
+	      "ps entry has RFC 3339 expires_at");
+	/* Pinned helper has no finite deadline. */
+	JsonValue hp = ps_entry("helper");
+	CHECK(hp.is_object() && hp.find("expires_at") == nullptr, "pinned model has no expires_at");
+
+	/* Inference with keep_alive: stripped before the child sees it. */
+	auto chat = http_request(port, "POST", "/api/chat",
+	                         R"({"model":"coder","keep_alive":-1,"messages":[{"role":"user","content":"hi"}]})",
+	                         auth);
+	CHECK(chat.status == 200, "chat with keep_alive returns 200");
+	auto child = cluster.child_for("coder");
+	CHECK(child != nullptr, "coder loaded");
+	if (child) {
+		std::lock_guard<std::mutex> lk(child->mu);
+		CHECK(child->last_body.find("keep_alive") == std::string::npos,
+		      "keep_alive must not be forwarded to the child");
+	}
+	CHECK(ps_entry("coder").find("expires_at") == nullptr, "keep_alive -1 clears expires_at");
+
+	/* Empty chat keep_alive 0 unloads. */
+	auto unl = http_request(port, "POST", "/api/chat",
+	                        R"({"model":"coder","keep_alive":0})", auth);
+	CHECK(unl.status == 200, "unload returns 200");
+	JsonValue unlj;
+	CHECK(json_parse(unl.body, unlj) == 0 && unlj["done_reason"].as_string() == "unload",
+	      "unload reports done_reason unload");
+	CHECK(!ps_entry("coder").is_object(), "coder is no longer listed in /api/ps");
+
+	/* Inference with keep_alive 0 unloads once the request finishes. */
+	auto once = http_request(port, "POST", "/api/chat",
+	                         R"({"model":"coder","keep_alive":0,"messages":[{"role":"user","content":"hi"}]})",
+	                         auth);
+	CHECK(once.status == 200, "chat with keep_alive 0 returns 200");
+	CHECK(!ps_entry("coder").is_object(), "keep_alive 0 inference unloads after the request");
+
+	/* Empty /api/embed with keep_alive 0 does not cold-load an unloaded model. */
+	const int spawns_before_embed_unl = cluster.spawn_count.load();
+	auto emb_unl = http_request(port, "POST", "/api/embed",
+	                            R"({"model":"coder","input":"","keep_alive":0})", auth);
+	CHECK(emb_unl.status == 200 && cluster.spawn_count.load() == spawns_before_embed_unl,
+	      "empty /api/embed keep_alive 0 returns 200 without cold-loading");
+
+	srv.stop();
+	std::printf("[PASS] test_ollama_keep_alive_and_ps_expires_at\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -3315,6 +3412,7 @@ int main()
 	(void)test_responses_stateful_lifecycle_routing();
 	(void)test_kv_grow_and_swap_router_config();
 	(void)test_tts_voices_router_forwarding();
+	(void)test_ollama_keep_alive_and_ps_expires_at();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

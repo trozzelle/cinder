@@ -18,42 +18,19 @@
 #define CINDER_ENGINE_SERVER_OLLAMA_H
 
 #include "json.h"
+#include "ollama_protocol.h"
 #include "tool_call.h"
 #include "vision_config.h"
 #include "vision_image.h"
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace cinder
 {
-
-/* options{} of /api/chat and /api/generate. Negative / sentinel values mean "the server default". */
-struct OllamaOptions {
-	float temperature = -1.0f;
-	float top_p = -1.0f;
-	int32_t top_k = -1;
-	float min_p = -1.0f;
-	float typical_p = -1.0f;
-	float repeat_penalty = -1.0f;
-	int32_t repeat_last_n = -2;
-	float presence_penalty = 0.0f;
-	float frequency_penalty = 0.0f;
-	int64_t num_predict = 0; /* <= 0: the server default */
-	uint64_t seed = 0u;
-	bool has_seed = false;
-	std::vector<std::string> stop;
-	float xtc_probability = -1.0f;
-	float xtc_threshold = -1.0f;
-	float dry_multiplier = -1.0f;
-	float dry_base = -1.0f;
-	uint32_t dry_allowed_length = std::numeric_limits<uint32_t>::max();
-	int32_t dry_penalty_last_n = -2;
-	std::vector<std::string> dry_sequence_breakers;
-	bool has_dry_sequence_breakers = false;
-};
 
 /* The `format` field: absent / "" (free text), "json", or a JSON Schema object. */
 struct OllamaFormat {
@@ -66,13 +43,6 @@ struct OllamaFormat {
 	JsonValue schema; /* JsonSchema */
 };
 
-/* The `think` field: absent, a boolean, or an effort tier ("low" / "medium" / "high"). */
-struct OllamaThink {
-	bool present = false;
-	bool enabled = true;
-	std::string effort; /* "" unless a tier was given */
-};
-
 struct OllamaChatRequest {
 	std::string model;
 	std::vector<ChatMessage> messages;
@@ -81,6 +51,8 @@ struct OllamaChatRequest {
 		chat_tools; /* `tools` as an OpenAI chat `tools` array: what the chat templates render */
 	OllamaFormat format;
 	OllamaThink think;
+	OllamaKeepAlive keep_alive;
+	bool is_lifecycle_only = false; /* true when messages absent/empty (preload/unload) */
 	bool stream = true; /* ollama streams unless told otherwise */
 	OllamaOptions options;
 	/* Decoded messages[].images in prompt order; ChatContentPart::image_index indexes these. */
@@ -95,6 +67,8 @@ struct OllamaGenerateRequest {
 	bool raw = false; /* true: prompt goes to the model verbatim, with no chat template */
 	OllamaFormat format;
 	OllamaThink think;
+	OllamaKeepAlive keep_alive;
+	bool is_lifecycle_only = false; /* true when prompt empty and no images (preload/unload) */
 	bool stream = true;
 	OllamaOptions options;
 	/* Decoded top-level images (each page of a PDF is one image); detail is Auto. */
@@ -105,9 +79,11 @@ struct OllamaGenerateRequest {
 struct OllamaEmbedRequest {
 	std::string model;
 	std::vector<std::string> inputs;
+	OllamaKeepAlive keep_alive;
 	bool truncate = true;
 	int64_t dimensions = 0; /* 0: the model's full width */
 };
+
 
 /*
  * Each parser validates a body and fills out. Returns 0, or -EINVAL with a message naming the offending field in
@@ -128,8 +104,6 @@ int parse_ollama_embed_request(const JsonValue &body, bool legacy_single, Ollama
 /* The model name of an /api/show body ("model", or the older "name"); false when absent. */
 bool parse_ollama_show_request(const JsonValue &body, std::string &model, std::string &err);
 
-/* {"error": msg} */
-std::string format_ollama_error(const std::string &msg);
 /* {"version": ver} */
 std::string format_ollama_version(const std::string &ver);
 /* Built-in Cinder version string (compiled into server_ollama.o from CINDER_VERSION_STRING). */
@@ -145,6 +119,7 @@ struct OllamaModelDetails {
 struct OllamaModelEntry {
 	std::string name;
 	std::string modified_at; /* RFC 3339 */
+	std::string expires_at;  /* ps only: RFC 3339 UTC expiration, omitted when empty */
 	int64_t size = 0;
 	int64_t size_vram = 0;      /* ps only */
 	int64_t context_length = 0; /* ps only, 0: omitted */
@@ -168,8 +143,6 @@ struct OllamaShowInfo {
 };
 std::string format_ollama_show(const OllamaShowInfo &info);
 
-/* "2026-12-12T01:02:03.456789012Z" for a Unix time in nanoseconds (UTC). */
-std::string format_ollama_timestamp(int64_t unix_ns);
 
 /* The timings of a finished generation, all durations in nanoseconds. */
 struct OllamaTimings {

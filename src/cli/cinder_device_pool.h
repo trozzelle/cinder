@@ -209,6 +209,8 @@ struct SlotStatus {
 	uint16_t    port           = 0u;
 	pid_t       pid            = 0;
 	int64_t     last_used_ms   = 0;
+	int64_t     effective_idle_ttl_ms = 0; /* < 0 indefinite/disabled, 0 immediate on idle, > 0 finite ms */
+	int64_t     idle_remaining_ms     = -1; /* -1 when pinned or no finite deadline, else remaining ms */
 	uint64_t    metal_reserved_bytes = 0u;
 	uint64_t    hip_reserved_bytes   = 0u;
 	bool        plan_valid     = false; /* plan = live placement, or the latest estimate when Unloaded */
@@ -274,6 +276,13 @@ public:
 
 	/* Stop idle children whose TTL expired (and idle ones dropped from the config). */
 	void reap_idle_now();
+
+	/*
+	 * Per-request keep_alive override for a loaded slot: < 0 stay loaded indefinitely, 0 unload as soon as
+	 * idle (immediately when already idle), > 0 idle TTL in seconds counted from now. No-op (0) for pinned,
+	 * Unloaded and Unloading slots. -ENOENT for an unknown model.
+	 */
+	int set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec);
 
 	/*
 	 * Run reap_idle_now() on a background thread every `interval_ms` (the design calls for 5 s).

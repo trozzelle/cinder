@@ -6,10 +6,13 @@
 #include "server_ollama.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <string_view>
 
 #ifndef CINDER_VERSION_STRING
 #define CINDER_VERSION_STRING "dev"
@@ -21,14 +24,7 @@ namespace cinder
 namespace
 {
 
-constexpr size_t kMaxStopSequences =
-	8u; /* the engine's stop-string cap, as on the OpenAI endpoints */
 constexpr size_t kMaxTools = 128u;
-constexpr size_t kMaxDryBreakers = 64u;
-constexpr size_t kMaxDryBreakerBytes = 64u;
-constexpr int64_t kMaxDryAllowedLengthOllama = 256; /* matches sampling.h kMaxDryAllowedLength */
-constexpr int64_t kMaxPenaltyWindow = 4096;
-constexpr int64_t kNsPerSec = 1000000000;
 
 int reject(std::string &err, std::string msg)
 {
@@ -66,124 +62,6 @@ const JsonValue *member(const JsonValue &obj, const char *key)
 	return (v && !v->is_null()) ? v : nullptr;
 }
 
-/* A numeric option within [lo, hi] (lo_open: lo itself is excluded); untouched when absent. */
-int number_option(const JsonValue &opts, const char *key, double lo, double hi, bool lo_open,
-                  float &dst, std::string &err)
-{
-	const JsonValue *v = member(opts, key);
-	if (!v)
-		return 0;
-	if (!v->is_number())
-		return reject(err, std::string("options.") + key + " must be a number");
-	const double d = v->as_double();
-	if (!std::isfinite(d) || d > hi || (lo_open ? d <= lo : d < lo)) {
-		char range[96];
-		std::snprintf(range, sizeof(range), "%s%g, %g]", lo_open ? "(" : "[", lo, hi);
-		return reject(err, std::string("options.") + key + " must be within " + range);
-	}
-	dst = static_cast<float>(d);
-	return 0;
-}
-
-int parse_options(const JsonValue *opts_v, OllamaOptions &o, std::string &err)
-{
-	if (!opts_v || opts_v->is_null())
-		return 0;
-	if (!opts_v->is_object())
-		return reject(err, "'options' must be an object");
-	const JsonValue &j = *opts_v;
-	int64_t n = 0;
-
-	if (number_option(j, "temperature", 0.0, 100.0, false, o.temperature, err) != 0 ||
-	    number_option(j, "top_p", 0.0, 1.0, true, o.top_p, err) != 0 ||
-	    number_option(j, "min_p", 0.0, 1.0, false, o.min_p, err) != 0 ||
-	    number_option(j, "typical_p", 0.0, 1.0, true, o.typical_p, err) != 0 ||
-	    number_option(j, "repeat_penalty", 0.0, 10.0, true, o.repeat_penalty, err) != 0 ||
-	    number_option(j, "presence_penalty", -2.0, 2.0, false, o.presence_penalty, err) != 0 ||
-	    number_option(j, "frequency_penalty", -2.0, 2.0, false, o.frequency_penalty, err) !=
-	            0 ||
-	    number_option(j, "xtc_probability", 0.0, 1.0, false, o.xtc_probability, err) != 0 ||
-	    number_option(j, "xtc_threshold", 0.0, 0.5, false, o.xtc_threshold, err) != 0 ||
-	    number_option(j, "dry_multiplier", 0.0, 10.0, false, o.dry_multiplier, err) != 0 ||
-	    number_option(j, "dry_base", 1.0, 10.0, false, o.dry_base, err) != 0)
-		return -EINVAL;
-
-	/* top_k: llama.cpp style, any value <= 0 turns the filter off. */
-	if (const JsonValue *v = member(j, "top_k")) {
-		if (!as_integer(*v, n))
-			return reject(err, "options.top_k must be an integer");
-		o.top_k = static_cast<int32_t>(
-			std::clamp<int64_t>(n, 0, std::numeric_limits<int32_t>::max()));
-	}
-	/* The penalty windows may exceed what the engine tracks: they are capped, not rejected. */
-	if (const JsonValue *v = member(j, "repeat_last_n")) {
-		if (!as_integer(*v, n) || n < -1)
-			return reject(err, "options.repeat_last_n must be an integer >= -1");
-		o.repeat_last_n = static_cast<int32_t>(std::min(n, kMaxPenaltyWindow));
-	}
-	if (const JsonValue *v = member(j, "dry_penalty_last_n")) {
-		if (!as_integer(*v, n) || n < -1)
-			return reject(err, "options.dry_penalty_last_n must be an integer >= -1");
-		o.dry_penalty_last_n = static_cast<int32_t>(std::min(n, kMaxPenaltyWindow));
-	}
-	if (const JsonValue *v = member(j, "dry_allowed_length")) {
-		if (!as_integer(*v, n) || n < 1 || n > kMaxDryAllowedLengthOllama)
-			return reject(err, "options.dry_allowed_length must be an integer between "
-			                   "1 and " +
-			                           std::to_string(kMaxDryAllowedLengthOllama));
-		o.dry_allowed_length = static_cast<uint32_t>(n);
-	}
-	if (const JsonValue *v = member(j, "num_predict")) {
-		if (!as_integer(*v, n))
-			return reject(err, "options.num_predict must be an integer");
-		o.num_predict = std::clamp<int64_t>(n, -2, std::numeric_limits<int32_t>::max());
-	}
-	if (const JsonValue *v = member(j, "seed")) {
-		if (!as_integer(*v, n))
-			return reject(err, "options.seed must be an integer");
-		o.seed = static_cast<uint64_t>(n);
-		o.has_seed = true;
-	}
-	if (const JsonValue *v = member(j, "stop")) {
-		if (v->is_string()) {
-			if (!v->as_string().empty())
-				o.stop.push_back(v->as_string());
-		} else if (v->is_array()) {
-			for (const JsonValue &el : v->as_array()) {
-				if (!el.is_string())
-					return reject(err, "options.stop must be a string or an "
-					                   "array of strings");
-				if (!el.as_string().empty())
-					o.stop.push_back(el.as_string());
-			}
-		} else {
-			return reject(err, "options.stop must be a string or an array of strings");
-		}
-		if (o.stop.size() > kMaxStopSequences)
-			return reject(err, "options.stop accepts at most " +
-			                           std::to_string(kMaxStopSequences) +
-			                           " sequences");
-	}
-	if (const JsonValue *v = member(j, "dry_sequence_breakers")) {
-		if (!v->is_array())
-			return reject(err,
-			              "options.dry_sequence_breakers must be an array of strings");
-		if (v->as_array().size() > kMaxDryBreakers)
-			return reject(err, "options.dry_sequence_breakers accepts at most " +
-			                           std::to_string(kMaxDryBreakers) + " entries");
-		for (const JsonValue &el : v->as_array()) {
-			if (!el.is_string() || el.as_string().empty() ||
-			    el.as_string().size() > kMaxDryBreakerBytes)
-				return reject(err, "options.dry_sequence_breakers entries must be "
-				                   "non-empty strings of at most " +
-				                           std::to_string(kMaxDryBreakerBytes) +
-				                           " bytes");
-			o.dry_sequence_breakers.push_back(el.as_string());
-		}
-		o.has_dry_sequence_breakers = true;
-	}
-	return 0;
-}
 
 int parse_format(const JsonValue *v, OllamaFormat &out, std::string &err)
 {
@@ -207,26 +85,6 @@ int parse_format(const JsonValue *v, OllamaFormat &out, std::string &err)
 	return reject(err, "'format' must be \"json\" or a JSON schema object");
 }
 
-int parse_think(const JsonValue *v, OllamaThink &out, std::string &err)
-{
-	out = OllamaThink{};
-	if (!v || v->is_null())
-		return 0;
-	out.present = true;
-	if (v->is_bool()) {
-		out.enabled = v->as_bool(true);
-		return 0;
-	}
-	if (v->is_string()) {
-		const std::string &s = v->as_string();
-		if (s == "low" || s == "medium" || s == "high") {
-			out.enabled = true;
-			out.effort = s;
-			return 0;
-		}
-	}
-	return reject(err, "'think' must be a boolean or one of \"low\", \"medium\", \"high\"");
-}
 
 int parse_stream(const JsonValue &body, bool &stream, std::string &err)
 {
@@ -441,10 +299,22 @@ JsonValue model_entry_json(const OllamaModelEntry &m, bool ps)
 		o["size_vram"] = m.size_vram;
 		if (m.context_length > 0)
 			o["context_length"] = m.context_length;
+		if (!m.expires_at.empty())
+			o["expires_at"] = m.expires_at;
 	}
 	o["details"] = details_json(m.details);
 	return o;
 }
+
+int parse_optional_keep_alive(const JsonValue &body, OllamaKeepAlive &out, std::string &err)
+{
+	out = OllamaKeepAlive{};
+	const JsonValue *v = body.find("keep_alive");
+	if (!v || v->is_null())
+		return 0;
+	return parse_ollama_keep_alive(*v, out, err);
+}
+
 
 void add_timings(JsonValue &o, const OllamaChunk &c)
 {
@@ -470,10 +340,12 @@ int parse_ollama_chat_request(const JsonValue &body, OllamaChatRequest &out, std
 	    parse_messages(body.find("messages"), out.messages, media, err) != 0 ||
 	    parse_request_tools(body.find("tools"), out.tools, out.chat_tools, err) != 0 ||
 	    parse_format(body.find("format"), out.format, err) != 0 ||
-	    parse_think(body.find("think"), out.think, err) != 0 ||
+	    parse_ollama_think(body.find("think"), out.think, err) != 0 ||
+	    parse_optional_keep_alive(body, out.keep_alive, err) != 0 ||
 	    parse_stream(body, out.stream, err) != 0 ||
-	    parse_options(body.find("options"), out.options, err) != 0)
+	    parse_ollama_options(body.find("options"), out.options, err) != 0)
 		return -EINVAL;
+	out.is_lifecycle_only = out.messages.empty();
 	return 0;
 }
 
@@ -512,10 +384,12 @@ int parse_ollama_generate_request(const JsonValue &body, OllamaGenerateRequest &
 			return -EINVAL;
 	}
 	if (parse_format(body.find("format"), out.format, err) != 0 ||
-	    parse_think(body.find("think"), out.think, err) != 0 ||
+	    parse_ollama_think(body.find("think"), out.think, err) != 0 ||
+	    parse_optional_keep_alive(body, out.keep_alive, err) != 0 ||
 	    parse_stream(body, out.stream, err) != 0 ||
-	    parse_options(body.find("options"), out.options, err) != 0)
+	    parse_ollama_options(body.find("options"), out.options, err) != 0)
 		return -EINVAL;
+	out.is_lifecycle_only = out.prompt.empty() && out.images.empty();
 	return 0;
 }
 
@@ -563,6 +437,8 @@ int parse_ollama_embed_request(const JsonValue &body, bool legacy_single, Ollama
 			return reject(err, "'dimensions' must be a positive integer");
 		out.dimensions = n;
 	}
+	if (parse_optional_keep_alive(body, out.keep_alive, err) != 0)
+		return -EINVAL;
 	return 0;
 }
 
@@ -586,13 +462,6 @@ bool parse_ollama_show_request(const JsonValue &body, std::string &model, std::s
 	}
 	err = "'model' is required";
 	return false;
-}
-
-std::string format_ollama_error(const std::string &msg)
-{
-	JsonValue o = JsonValue::make_object();
-	o["error"] = msg;
-	return json_stringify(o);
 }
 
 std::string format_ollama_version(const std::string &ver)
@@ -639,23 +508,6 @@ std::string format_ollama_show(const OllamaShowInfo &info)
 	return json_stringify(o);
 }
 
-std::string format_ollama_timestamp(int64_t unix_ns)
-{
-	int64_t secs = unix_ns / kNsPerSec;
-	int64_t frac = unix_ns % kNsPerSec;
-	if (frac < 0) {
-		frac += kNsPerSec;
-		secs -= 1;
-	}
-	const std::time_t t = static_cast<std::time_t>(secs);
-	std::tm tm{};
-	gmtime_r(&t, &tm);
-	char buf[64];
-	std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ", tm.tm_year + 1900,
-	              tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
-	              static_cast<long long>(frac));
-	return buf;
-}
 
 std::string format_ollama_chat_chunk(const OllamaChunk &c)
 {

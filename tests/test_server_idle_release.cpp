@@ -959,6 +959,96 @@ void test_idle_release_timer(const fs::path &model)
 	std::printf("[PASS] idle_release_timer (--idle-release 1 releases and wakes; steady traffic never releases)\n");
 }
 
+/* Ollama keep_alive: lifecycle requests, idle-limit overrides and /api/ps expires_at. */
+void test_ollama_keep_alive(const fs::path &model)
+{
+	const auto ps_expires = [](uint16_t port, bool &listed) {
+		const JsonValue  j = parse_json(call(port, "GET", "/api/ps").body);
+		const JsonValue *m = j.find("models");
+		listed             = m && m->is_array() && !m->as_array().empty();
+		return listed ? json_str(m->as_array()[0].find("expires_at")) : std::string();
+	};
+	const auto post = [](uint16_t port, const char *path, const std::string &body) {
+		return call(port, "POST", path, body);
+	};
+
+	{
+		ServerOptions so = base_opts(model);
+		CinderServer  srv;
+		std::string   err;
+		CHECK(start_ready(srv, so, err), err);
+		const uint16_t port = srv.bound_port();
+		const fs::path weights = model / "model.safetensors";
+
+		/* (a) empty generate with keep_alive 0 unloads a resident engine. */
+		CHECK(health(port).status == "ok", "resident before the unload request");
+		HttpResult r = post(port, "/api/generate", R"({"model":"idle-q35","keep_alive":0,"stream":false})");
+		CHECK(r.status == 200, "empty generate keep_alive 0: " + r.head);
+		CHECK(json_str(parse_json(r.body).find("done_reason")) == "unload", "done_reason unload: " + r.body);
+		CHECK(wait_for_health(port, "dormant", 20000), "keep_alive 0 must release the engine");
+		CHECK(!file_is_mapped(weights), "unloaded engine has unmapped its weights");
+
+		/* (b) the same request while dormant answers without reloading. */
+		r = post(port, "/api/generate", R"({"model":"idle-q35","keep_alive":0,"stream":false})");
+		CHECK(r.status == 200 && json_str(parse_json(r.body).find("done_reason")) == "unload",
+		      "unload while dormant: " + r.head + r.body);
+		usleep(300000);
+		CHECK(health(port).status == "dormant", "unloading a dormant engine must not wake it");
+
+		/* (c) empty chat with keep_alive 10m wakes it and /api/ps reports an expiry. */
+		r = post(port, "/api/chat", R"({"model":"idle-q35","keep_alive":"10m","stream":false})");
+		CHECK(r.status == 200 && json_str(parse_json(r.body).find("done_reason")) == "load",
+		      "preload with keep_alive 10m: " + r.head + r.body);
+		CHECK(health(port).status == "ok", "resident after the preload");
+		bool listed = false;
+		std::string exp = ps_expires(port, listed);
+		CHECK(listed && exp.size() >= 20u && exp[4] == '-' && exp[10] == 'T',
+		      "/api/ps expires_at must be RFC 3339: '" + exp + "'");
+
+		/* (f) a malformed keep_alive is a 400. */
+		r = post(port, "/api/chat", R"({"model":"idle-q35","keep_alive":"bogus","stream":false})");
+		CHECK(r.status == 400, "malformed keep_alive on empty chat: " + r.head);
+		r = post(port, "/api/generate", R"({"model":"idle-q35","prompt":"hi","keep_alive":"bogus","stream":false})");
+		CHECK(r.status == 400, "malformed keep_alive on generate: " + r.head);
+		srv.stop();
+	}
+
+	/* (d) keep_alive -1 outlives --idle-release and has no expiry. */
+	{
+		ServerOptions so    = base_opts(model);
+		so.idle_release_sec = 1u;
+		CinderServer srv;
+		std::string  err;
+		CHECK(start_ready(srv, so, err), err);
+		const uint16_t port = srv.bound_port();
+		HttpResult     r = post(port, "/api/chat", R"({"model":"idle-q35","keep_alive":-1,"stream":false})");
+		CHECK(r.status == 200, "preload keep_alive -1: " + r.head);
+		usleep(2500000);
+		CHECK(health(port).status == "ok", "keep_alive -1 must suppress the idle release");
+		bool        listed = false;
+		std::string exp    = ps_expires(port, listed);
+		CHECK(listed && exp.empty(), "indefinite residency has no expires_at: '" + exp + "'");
+		srv.stop();
+	}
+
+	/* (e) an ordinary chat with keep_alive 0 answers, then the engine goes dormant. */
+	{
+		CinderServer srv;
+		std::string  err;
+		CHECK(start_ready(srv, base_opts(model), err), err);
+		const uint16_t port = srv.bound_port();
+		const HttpResult r = post(port, "/api/chat",
+		                          R"({"model":"idle-q35","messages":[{"role":"user","content":"def"}],"stream":false,"keep_alive":0,"options":{"num_predict":4,"temperature":0}})");
+		CHECK(r.status == 200, "chat with keep_alive 0: " + r.head + r.body);
+		const JsonValue  j   = parse_json(r.body);
+		const JsonValue *msg = dig(j, {"message", "content"});
+		CHECK(msg && msg->is_string() && json_str(j.find("done_reason")) != "unload", "the reply is still produced: " + r.body);
+		CHECK(wait_for_health(port, "dormant", 20000), "engine goes dormant after the keep_alive 0 reply");
+		srv.stop();
+	}
+	std::printf("[PASS] ollama_keep_alive (unload/preload lifecycle, -1 and duration overrides, expires_at, 400 on malformed)\n");
+}
+
 void test_status_polling_races_release_cycle(const fs::path &model)
 {
 	CinderServer srv;
@@ -1553,6 +1643,7 @@ int main(int argc, char **argv)
 	test_scope_across_dormant_cycle(model);
 	test_scope_job_blocks_release(model, tmp_dir);
 	test_idle_release_timer(model);
+	test_ollama_keep_alive(model);
 	test_status_polling_races_release_cycle(model);
 	test_stop_during_wake(model);
 	test_requests_race_release_loop(model);

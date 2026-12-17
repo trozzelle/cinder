@@ -2932,6 +2932,17 @@ void CinderServer::touch_activity()
 bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 {
 	std::unique_lock<std::mutex> lk(queue_mu_);
+	struct WaiterGuard {
+		uint32_t                &waiters;
+		uint32_t                &leases;
+		std::condition_variable &qcv;
+		bool                     counted = false;
+		~WaiterGuard()
+		{
+			if (counted && --waiters == 0u && leases == 0u)
+				qcv.notify_one();
+		}
+	} wg{lease_waiters_, engine_leases_, queue_cv_};
 	for (;;) {
 		if (stop_requested_.load(std::memory_order_acquire))
 			return false;
@@ -2948,6 +2959,10 @@ bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 					 (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
 		if (!wake || !coming_back)
 			return false;
+		if (!wg.counted) {
+			++lease_waiters_;
+			wg.counted = true;
+		}
 		if (p == Phase::Dormant && !wake_requested_) {
 			wake_requested_ = true;
 			queue_cv_.notify_one();
@@ -2962,8 +2977,11 @@ void CinderServer::drop_engine_lease(bool is_request)
 	if (is_request)
 		touch_activity();
 	std::lock_guard<std::mutex> lk(queue_mu_);
-	if (--engine_leases_ == 0u)
+	if (--engine_leases_ == 0u) {
 		life_cv_.notify_all(); /* a pending release waits for the last lease to drop */
+		if (idle_override_mode_ == IdleOverrideMode::UnloadWhenIdle)
+			queue_cv_.notify_one();
+	}
 }
 
 /*
@@ -3047,7 +3065,7 @@ bool CinderServer::begin_engine_release_locked(bool engine_idle)
 	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() &&
 	                   rerank_queue_.empty() && audio_queue_.empty() && tts_queue_.empty() &&
 	                   exclusive_queue_.empty() && !exclusive_lease_task_ &&
-	                   !exclusive_lease_active_ && engine_leases_ == 0u &&
+	                   !exclusive_lease_active_ && engine_leases_ == 0u && lease_waiters_ == 0u &&
 	                   !(scope_server_ && scope_server_->has_active_job());
 	bool release = false;
 	if (release_requested_) {
@@ -3058,13 +3076,46 @@ bool CinderServer::begin_engine_release_locked(bool engine_idle)
 			++release_declined_;
 			life_cv_.notify_all();
 		}
-	} else if (quiet && opts_.idle_release_sec > 0u) {
+	} else if (quiet) {
 		const int64_t idle_ns = steady_now_ns() - last_activity_ns_.load(std::memory_order_relaxed);
-		release               = idle_ns >= static_cast<int64_t>(opts_.idle_release_sec) * 1000000000ll;
+		switch (idle_override_mode_) {
+		case IdleOverrideMode::UnloadWhenIdle:
+			release             = true;
+			idle_override_mode_ = IdleOverrideMode::Default;
+			break;
+		case IdleOverrideMode::Indefinite:
+			break;
+		case IdleOverrideMode::DurationSec:
+			release = idle_ns >= static_cast<int64_t>(idle_override_sec_) * 1000000000ll;
+			break;
+		case IdleOverrideMode::Default:
+			if (opts_.idle_release_sec > 0u)
+				release = idle_ns >= static_cast<int64_t>(opts_.idle_release_sec) * 1000000000ll;
+			break;
+		}
 	}
 	if (release)
 		set_phase_locked(Phase::Unloading);
 	return release;
+}
+
+/* Ollama keep_alive: overrides the idle-release policy until the next request that carries one. */
+void CinderServer::apply_keep_alive(const OllamaKeepAlive &ka)
+{
+	if (!ka.present)
+		return;
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (ka.unload_now) {
+			idle_override_mode_ = IdleOverrideMode::UnloadWhenIdle;
+		} else if (ka.indefinite) {
+			idle_override_mode_ = IdleOverrideMode::Indefinite;
+		} else {
+			idle_override_mode_ = IdleOverrideMode::DurationSec;
+			idle_override_sec_  = ka.duration_sec;
+		}
+	}
+	queue_cv_.notify_all();
 }
 
 /* Loads the engine and binds Cinder Scope to it. Worker thread only: the first load and every reload after a release. */
@@ -3621,6 +3672,8 @@ bool CinderServer::wake_engine()
 		if (stop_requested_.load(std::memory_order_acquire))
 			return false;
 		wake_requested_ = false;
+		if (idle_override_mode_ == IdleOverrideMode::UnloadWhenIdle)
+			idle_override_mode_ = IdleOverrideMode::Default;
 		reloading_.store(true, std::memory_order_release);
 		set_phase_locked(Phase::Loading);
 	}
@@ -3727,10 +3780,17 @@ void CinderServer::worker_loop()
 			free_slots = max_slots - cur_active;
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
+			/* keep_alive: 0 asked for an unload that nothing blocks right now (a held lease or running scope job
+			 * makes the worker poll instead of spinning). */
+			const auto unload_due = [&]() {
+				return idle_override_mode_ == IdleOverrideMode::UnloadWhenIdle && engine_idle &&
+				       engine_leases_ == 0u && lease_waiters_ == 0u && !exclusive_lease_active_ &&
+				       !(scope_server_ && scope_server_->has_active_job());
+			};
 			if (!more_work && queue_.empty() && embed_queue_.empty() &&
 			    rerank_queue_.empty() && audio_queue_.empty() && tts_queue_.empty() &&
 			    exclusive_queue_.empty() && !exclusive_lease_task_ &&
-			    !release_requested_ &&
+			    !release_requested_ && !unload_due() &&
 			    !stop_requested_.load(std::memory_order_acquire)) {
 				const auto woken = [&]() {
 					return stop_requested_.load(std::memory_order_acquire) ||
@@ -3738,12 +3798,28 @@ void CinderServer::worker_loop()
 					       !rerank_queue_.empty() || !audio_queue_.empty() ||
 					       !tts_queue_.empty() || !exclusive_queue_.empty() ||
 					       exclusive_lease_task_ != nullptr ||
-					       release_requested_;
+					       release_requested_ || unload_due();
 				};
-				if (opts_.idle_release_sec > 0u) {
+				int64_t limit_ns = 0;
+				bool    timed    = false;
+				switch (idle_override_mode_) {
+				case IdleOverrideMode::DurationSec:
+					limit_ns = static_cast<int64_t>(idle_override_sec_) * 1000000000ll;
+					timed    = true;
+					break;
+				case IdleOverrideMode::Default:
+					limit_ns = static_cast<int64_t>(opts_.idle_release_sec) * 1000000000ll;
+					timed    = opts_.idle_release_sec > 0u;
+					break;
+				case IdleOverrideMode::UnloadWhenIdle: /* due now, but a lease still blocks it: poll */
+					timed = true;
+					break;
+				case IdleOverrideMode::Indefinite:
+					break;
+				}
+				if (timed) {
 					/* Wake when the idle limit is reached, and at least every 500 ms; once it is overdue (a
 					 * request thread still holds the engine) check again every 100 ms. */
-					const int64_t limit_ns = static_cast<int64_t>(opts_.idle_release_sec) * 1000000000ll;
 					const int64_t due_ns   = last_activity_ns_.load(std::memory_order_relaxed) + limit_ns - steady_now_ns();
 					const int64_t nap_ns   = (due_ns > 0) ? std::min<int64_t>(due_ns, 500000000ll) : 100000000ll;
 					(void)queue_cv_.wait_for(lk, std::chrono::nanoseconds(nap_ns), woken);
@@ -4937,8 +5013,7 @@ void CinderServer::handle_connection(int fd)
 	send_json_error(fd, 404, "unknown endpoint: " + req.path);
 }
 
-bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
-					    ApiErrorStyle style)
+bool CinderServer::acquire_ready_inference_lease(int fd, EngineLease &lease, ApiErrorStyle style)
 {
 	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
 		if (style == ApiErrorStyle::Anthropic)
@@ -4984,6 +5059,22 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 			return false;
 		}
 	}
+	return true;
+}
+
+bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
+					    ApiErrorStyle style)
+{
+	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
+		if (style == ApiErrorStyle::Anthropic)
+			send_anthropic_error(fd, code, msg);
+		else if (style == ApiErrorStyle::Ollama)
+			send_ollama_error(fd, code, msg);
+		else
+			send_json_error(fd, code, msg, openai_type);
+	};
+	if (!acquire_ready_inference_lease(fd, lease, style))
+		return false;
 	std::string perr;
 	JsonParseOptions po;
 	po.preserve_key_order = true; /* tool schemas / response_format property order is significant */
@@ -9418,6 +9509,22 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 	}
 	m.details = ollama_details(opts_.engine.model_path, family);
 	if (resident) {
+		IdleOverrideMode omode;
+		uint32_t         osec;
+		{
+			std::lock_guard<std::mutex> qlk(queue_mu_);
+			omode = idle_override_mode_;
+			osec  = idle_override_sec_;
+		}
+		const uint32_t eff_sec = omode == IdleOverrideMode::DurationSec ? osec
+		                         : omode == IdleOverrideMode::Default   ? opts_.idle_release_sec
+		                                                                : 0u;
+		if (eff_sec > 0u) {
+			const int64_t rem_ns = std::max<int64_t>(
+				0, last_activity_ns_.load(std::memory_order_relaxed) +
+				           static_cast<int64_t>(eff_sec) * 1000000000ll - steady_now_ns());
+			m.expires_at = format_ollama_timestamp(wall_clock_ns() + rem_ns);
+		}
 		if (resolved_mode_.load(std::memory_order_acquire) == ExecMode::SingleCpu)
 			m.size_vram = 0;
 		else
@@ -9523,21 +9630,49 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 {
 	const auto t0 = std::chrono::steady_clock::now();
 	JsonValue j;
-	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
-		return;
-	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::Ollama,
-	                                   legacy ? "/api/embeddings" : "/api/embed"))
-		return;
-	const int64_t load_ns = ns_since(t0);
-	OllamaEmbedRequest p;
 	std::string perr;
+	{
+		JsonParseOptions po;
+		po.preserve_key_order = true;
+		if (json_parse(body, j, &perr, po) != 0 || !j.is_object()) {
+			send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+			return;
+		}
+	}
+	OllamaEmbedRequest p;
 	if (parse_ollama_embed_request(j, legacy, p, perr) != 0) {
 		send_ollama_error(fd, 400, perr);
 		return;
 	}
 	const std::string model = p.model.empty() ? model_alias_ : p.model;
+	if (p.inputs.empty() && p.keep_alive.present && p.keep_alive.unload_now) {
+		const Phase ph = phase_.load(std::memory_order_acquire);
+		if (ph == Phase::Failed) {
+			std::string why = "server not ready";
+			{
+				std::lock_guard<std::mutex> lk(phase_mu_);
+				if (!init_error_.empty())
+					why += ": " + init_error_;
+			}
+			send_ollama_error(fd, 503, why);
+			return;
+		}
+		if (ph == Phase::Ready || ph == Phase::Loading)
+			apply_keep_alive(p.keep_alive);
+		send_http_response(
+			fd, 200, "application/json",
+			format_ollama_embed_response(model, {}, ns_since(t0), 0, 0, legacy));
+		return;
+	}
+	EngineLease lease;
+	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
+		return;
+	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::Ollama,
+	                                   legacy ? "/api/embeddings" : "/api/embed"))
+		return;
+	const int64_t load_ns = ns_since(t0);
 	if (p.inputs.empty()) {
+		apply_keep_alive(p.keep_alive);
 		send_http_response(
 			fd, 200, "application/json",
 			format_ollama_embed_response(model, {}, ns_since(t0), load_ns, 0, legacy));
@@ -9621,6 +9756,7 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 			}
 		}
 	}
+	apply_keep_alive(p.keep_alive);
 	send_http_response(fd, 200, "application/json",
 	                   format_ollama_embed_response(model, job->out, ns_since(t0), load_ns,
 	                                                static_cast<int64_t>(prompt_tokens),
@@ -9819,14 +9955,87 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	                          : format_ollama_generate_chunk(done));
 }
 
+/*
+ * Ollama's empty "unload" request ({"model": ..., "keep_alive": 0} with no messages / prompt). Answers it without
+ * waking a dormant engine. Returns true when the request was fully handled (reply sent), false when it is an ordinary
+ * request the caller must continue serving.
+ */
+bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bool chat)
+{
+	const JsonValue *kav = j.find("keep_alive");
+	if (!kav)
+		return false;
+	OllamaKeepAlive ka;
+	std::string     kerr;
+	if (parse_ollama_keep_alive(*kav, ka, kerr) != 0) {
+		send_ollama_error(fd, 400, kerr);
+		return true;
+	}
+	bool empty;
+	if (chat) {
+		const JsonValue *m = j.find("messages");
+		empty = !m || m->is_null() || (m->is_array() && m->as_array().empty());
+	} else {
+		const JsonValue *pr = j.find("prompt");
+		const JsonValue *im = j.find("images");
+		empty = (!pr || pr->is_null() || (pr->is_string() && pr->as_string().empty())) &&
+		        (!im || im->is_null() || (im->is_array() && im->as_array().empty()));
+	}
+	if (!empty || !ka.unload_now)
+		return false;
+	const Phase ph = phase_.load(std::memory_order_acquire);
+	if (ph == Phase::Failed) {
+		std::string why = "server not ready";
+		{
+			std::lock_guard<std::mutex> lk(phase_mu_);
+			if (!init_error_.empty())
+				why += ": " + init_error_;
+		}
+		send_ollama_error(fd, 503, why);
+		return true;
+	}
+	if (ph == Phase::Ready || ph == Phase::Loading)
+		apply_keep_alive(ka);
+	const JsonValue *mv = j.find("model");
+	const bool       stream = [&]() {
+		const JsonValue *s = j.find("stream");
+		return !(s && s->is_bool() && !s->as_bool());
+	}();
+	OllamaChunk c;
+	c.model       = (mv && mv->is_string() && !mv->as_string().empty()) ? mv->as_string() : model_alias_;
+	c.created_at  = format_ollama_timestamp(wall_clock_ns());
+	c.done        = true;
+	c.done_reason = "unload";
+	send_http_response(fd, 200, stream ? "application/x-ndjson" : "application/json",
+	                   (chat ? format_ollama_chat_chunk(c) : format_ollama_generate_chunk(c)) +
+	                           (stream ? "\n" : ""));
+	return true;
+}
+
+static bool parse_ollama_probe_body(int fd, const std::string &body, JsonValue &j)
+{
+	std::string      perr;
+	JsonParseOptions po;
+	po.preserve_key_order = true;
+	if (json_parse(body, j, &perr, po) != 0 || !j.is_object()) {
+		send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+		return false;
+	}
+	return true;
+}
+
 void CinderServer::handle_ollama_chat(int fd, const std::string &body,
                                       const std::unordered_map<std::string, std::string> &headers)
 {
 	OllamaGeneration g;
 	g.t_start = std::chrono::steady_clock::now();
 	JsonValue j;
+	if (!parse_ollama_probe_body(fd, body, j))
+		return;
+	if (handle_ollama_lifecycle_unload(fd, j, /*chat=*/true))
+		return;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
 		return;
 	if (engine_.config().is_encoder_only()) {
 		send_ollama_error(fd, 400, "model does not support text generation");
@@ -9860,6 +10069,7 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 		c.done_reason = "load";
 		c.timings.load_duration = g.load_ns;
 		c.timings.total_duration = ns_since(g.t_start);
+		apply_keep_alive(p.keep_alive);
 		send_http_response(fd, 200, p.stream ? "application/x-ndjson" : "application/json",
 		                   format_ollama_chat_chunk(c) + (p.stream ? "\n" : ""));
 		return;
@@ -9881,6 +10091,7 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 		g.spec.format.schema = &p.format.schema;
 	}
 	run_ollama_generation(fd, g);
+	apply_keep_alive(p.keep_alive); /* the lease is still held: a keep_alive of 0 unloads once it drops */
 }
 
 void CinderServer::handle_ollama_generate(
@@ -9890,8 +10101,12 @@ void CinderServer::handle_ollama_generate(
 	OllamaGeneration g;
 	g.t_start = std::chrono::steady_clock::now();
 	JsonValue j;
+	if (!parse_ollama_probe_body(fd, body, j))
+		return;
+	if (handle_ollama_lifecycle_unload(fd, j, /*chat=*/false))
+		return;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
 		return;
 	if (engine_.config().is_encoder_only()) {
 		send_ollama_error(fd, 400, "model does not support text generation");
@@ -9924,6 +10139,7 @@ void CinderServer::handle_ollama_generate(
 		c.done_reason = "load";
 		c.timings.load_duration = g.load_ns;
 		c.timings.total_duration = ns_since(g.t_start);
+		apply_keep_alive(p.keep_alive);
 		send_http_response(fd, 200, p.stream ? "application/x-ndjson" : "application/json",
 		                   format_ollama_generate_chunk(c) + (p.stream ? "\n" : ""));
 		return;
@@ -9964,6 +10180,7 @@ void CinderServer::handle_ollama_generate(
 		g.spec.format.schema = &p.format.schema;
 	}
 	run_ollama_generation(fd, g);
+	apply_keep_alive(p.keep_alive);
 }
 
 static JsonValue lora_info_to_json(const LoadedLoraInfo &li)
