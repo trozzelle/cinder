@@ -92,7 +92,9 @@ void inspect_safetensors_quant_info(const std::string &dir_path,
 	std::string cfg_path = hf_join_path(dir_path, "config.json");
 	if (hf_read_file_string(cfg_path, cfg_raw)) {
 		JsonValue root;
-		if (json_parse(cfg_raw, root, nullptr) == 0 && root.is_object()) {
+		JsonParseOptions cfg_opts{};
+		cfg_opts.allow_nonfinite = true;
+		if (json_parse(cfg_raw, root, nullptr, cfg_opts) == 0 && root.is_object()) {
 			if (find_quant_info_in_obj(&root, out_method, out_algo))
 				return;
 			if (const JsonValue *tc = root.find("text_config"); tc && tc->is_object()) {

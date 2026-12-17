@@ -1734,6 +1734,10 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 	case ArchKind::Bert:
 	case ArchKind::ModernBert:
 	case ArchKind::Gemma3:
+	case ArchKind::NemotronH:
+	case ArchKind::Lfm2:
+	case ArchKind::GraniteHybrid:
+	case ArchKind::Bamba:
 		/*
 		 * DeepSeek-V3, GLM-4.7, GLM-5.3 and Kimi-K2 ship different chat templates under
 		 * their architectures: callers render the checkpoint's own template, the raw
@@ -2389,6 +2393,10 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Qwen3Tts:
 	case ArchKind::Kokoro:
 	case ArchKind::OrpheusTts:
+	case ArchKind::NemotronH:
+	case ArchKind::Lfm2:
+	case ArchKind::GraniteHybrid:
+	case ArchKind::Bamba:
 		return ToolCallFormat::None;
 	}
 	return ToolCallFormat::None;

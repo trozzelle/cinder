@@ -330,7 +330,9 @@ int SafetensorsHfArchive::open_impl(const std::string &path, bool parse_model_co
 			set_err(err, "missing config.json in " + dir_path_);
 			return -ENOENT;
 		}
-		rc = json_parse(cfg_raw, config_json_, err);
+		JsonParseOptions cfg_opts{};
+		cfg_opts.allow_nonfinite = true;
+		rc = json_parse(cfg_raw, config_json_, err, cfg_opts);
 		if (rc != 0 || !config_json_.is_object()) {
 			if (err && err->empty())
 				set_err(err, "invalid config.json");

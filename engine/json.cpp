@@ -39,14 +39,12 @@ void append_utf8(std::string &out, uint32_t cp)
 
 class Parser {
 public:
-	explicit Parser(std::string_view input,
-			std::string *err,
-			bool preserve_key_order = false,
-			bool reject_duplicate_keys = false)
-		: s_(input),
-		  err_(err),
-		  preserve_key_order_(preserve_key_order),
-		  reject_duplicate_keys_(reject_duplicate_keys) {}
+	explicit Parser(std::string_view input, std::string *err, bool preserve_key_order = false,
+	                bool reject_duplicate_keys = false, bool allow_nonfinite = false)
+	    : s_(input), err_(err), preserve_key_order_(preserve_key_order),
+	      reject_duplicate_keys_(reject_duplicate_keys), allow_nonfinite_(allow_nonfinite)
+	{
+	}
 
 	int parse_root(JsonValue &out)
 	{
@@ -66,6 +64,7 @@ private:
 	std::string     *err_ = nullptr;
 	bool             preserve_key_order_    = false;
 	bool             reject_duplicate_keys_ = false;
+	bool allow_nonfinite_ = false;
 
 	int fail(const char *msg)
 	{
@@ -326,6 +325,23 @@ private:
 			out = JsonValue(nullptr);
 			return 0;
 		}
+		if (allow_nonfinite_) {
+			if (c == 'I' && s_.substr(pos_, 8) == "Infinity") {
+				pos_ += 8;
+				out = JsonValue(std::numeric_limits<double>::infinity());
+				return 0;
+			}
+			if (c == '-' && s_.substr(pos_, 9) == "-Infinity") {
+				pos_ += 9;
+				out = JsonValue(-std::numeric_limits<double>::infinity());
+				return 0;
+			}
+			if (c == 'N' && s_.substr(pos_, 3) == "NaN") {
+				pos_ += 3;
+				out = JsonValue(std::numeric_limits<double>::quiet_NaN());
+				return 0;
+			}
+		}
 		if (c == '-' || (c >= '0' && c <= '9'))
 			return parse_number(out);
 		return fail("unexpected character");
@@ -447,7 +463,8 @@ int json_parse(std::string_view input, JsonValue &out, std::string *err)
 
 int json_parse(std::string_view input, JsonValue &out, std::string *err, const JsonParseOptions &opts)
 {
-	Parser p(input, err, opts.preserve_key_order, opts.reject_duplicate_keys);
+	Parser p(input, err, opts.preserve_key_order, opts.reject_duplicate_keys,
+	         opts.allow_nonfinite);
 	return p.parse_root(out);
 }
 

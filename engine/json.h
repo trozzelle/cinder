@@ -142,6 +142,8 @@ struct JsonParseOptions {
 	bool preserve_key_order = false;
 	/* Reject duplicate keys within any JSON object (required by strict canonical formats like FITQ). */
 	bool reject_duplicate_keys = false;
+	/* Accept Python json.dump() non-finite tokens (Infinity, -Infinity, NaN), e.g. HF config.json. */
+	bool allow_nonfinite = false;
 };
 
 /* Parse UTF-8 JSON text into out. Returns 0 on success or -EINVAL on syntax error. */

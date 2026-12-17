@@ -985,6 +985,16 @@ public:
 				"supported with QSA sparse attention or MTP\n");
 			return -ENOTSUP;
 		}
+		if (manifest.has_any_mamba2 || manifest.has_any_shortconv ||
+		    cfg.single_sublayer_blocks || cfg.has_residual_scale() ||
+		    cfg.ffn_act == FfnActivation::ReLU2 ||
+		    cfg.moe_ffn_act == FfnActivation::ReLU2 || cfg.moe_latent_size > 0u) {
+			std::fprintf(stderr,
+			             "MetalBackend: Mamba-2 / ShortConv / ReLU^2 / latent MoE / "
+			             "single-sublayer / residual_scale models are not yet "
+			             "supported on Metal\n");
+			return -ENOTSUP;
+		}
 
 		(void)sync();
 
