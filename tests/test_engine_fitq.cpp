@@ -1293,6 +1293,38 @@ void test_fitq_cpu_e2e_qwen35_moe_mixed_experts_parity()
 	CHECK(dn_si < kMaxWeightPlanes && dn_tv->bundle.planes[dn_si].expert_stride == 8u,
 	      "down per-expert sign_in must have expert_stride == 8");
 
+	/* Verify O(1) FitqStore::materialize_expert_slice matches materialize_bundle byte-for-byte */
+	for (const TensorView *etv : {gu_tv, dn_tv}) {
+		std::vector<std::vector<uint8_t>> full_sc;
+		WeightBundle full_wb{};
+		std::string serr;
+		CHECK(s_fitq->materialize_bundle(*etv, full_sc, full_wb, &serr) == 0,
+		      "FitqStore full materialize_bundle for slice parity");
+		for (uint32_t e = 0u; e < 4u; e++) {
+			std::vector<std::vector<uint8_t>> sl_sc;
+			WeightBundle sl_wb{};
+			CHECK(s_fitq->materialize_expert_slice(*etv, e, sl_sc, sl_wb, &serr) == 0,
+			      "FitqStore::materialize_expert_slice must succeed");
+			CHECK(sl_wb.n_planes == full_wb.n_planes, "FitqStore slice n_planes");
+			for (uint32_t p = 0u; p < full_wb.n_planes; p++) {
+				uint64_t exp_stride = 0u;
+				size_t off = 0u, len = 0u;
+				CHECK(weight_plane_expert_slice_span(full_wb.planes[p],
+				                                     etv->dims[1], e, 1u,
+				                                     exp_stride, off, len) == 0,
+				      "FitqStore expert slice span");
+				CHECK(sl_wb.planes[p].nbytes == len &&
+				              std::memcmp(sl_wb.planes[p].data,
+				                          full_wb.planes[p].data + off, len) == 0,
+				      "FitqStore::materialize_expert_slice plane bytes match");
+			}
+		}
+		std::vector<std::vector<uint8_t>> bad_sc;
+		WeightBundle bad_wb{};
+		CHECK(s_fitq->materialize_expert_slice(*etv, 4u, bad_sc, bad_wb, &serr) == -EINVAL,
+		      "FitqStore::materialize_expert_slice out-of-range expert_id -> -EINVAL");
+	}
+
 	F32MirrorStore s_ref;
 	CHECK(s_ref.build_from(*s_fitq, cfg) == 0, "F32MirrorStore MoE build_from failed");
 

@@ -311,7 +311,10 @@ void test_materialize_expert_slice_and_cpu_cold_parity()
 	const std::vector<float> w_u = rand_vec(static_cast<size_t>(E) * DFF * D);
 	const std::vector<float> w_d = rand_vec(static_cast<size_t>(E) * D * DFF);
 	const std::vector<float> b_gu = rand_vec(static_cast<size_t>(E) * (2u * DFF));
+	const std::vector<float> b_g = rand_vec(static_cast<size_t>(E) * DFF);
+	const std::vector<float> b_u = rand_vec(static_cast<size_t>(E) * DFF);
 	const std::vector<float> b_d = rand_vec(static_cast<size_t>(E) * D);
+	const std::vector<float> s_gu = rand_vec(static_cast<size_t>(E));
 
 	cinder::test_synth::MiniGgufWriter writer;
 	writer.add_str("general.architecture", "qwen35moe");
@@ -325,7 +328,10 @@ void test_materialize_expert_slice_and_cpu_cold_parity()
 	writer.add_f32_tensor("blk.0.ffn_up_exps.weight", {D, DFF, E}, w_u);
 	writer.add_f32_tensor("blk.0.ffn_down_exps.weight", {DFF, D, E}, w_d);
 	writer.add_f32_tensor("blk.0.ffn_gate_up_exps.bias", {2u * DFF, E}, b_gu);
+	writer.add_f32_tensor("blk.0.ffn_gate_exps.bias", {DFF, E}, b_g);
+	writer.add_f32_tensor("blk.0.ffn_up_exps.bias", {DFF, E}, b_u);
 	writer.add_f32_tensor("blk.0.ffn_down_exps.bias", {D, E}, b_d);
+	writer.add_f32_tensor("blk.0.test_situ_scale", {E}, s_gu);
 
 	ScopedTempFile tmp(make_temp_gguf_path("moe_cache"));
 	CHECK(writer.write(tmp.path), "write synthetic MoE GGUF");
@@ -355,8 +361,12 @@ void test_materialize_expert_slice_and_cpu_cold_parity()
 	const TensorView *tv_u = raw_store->find_tensor("blk.0.ffn_up_exps.weight");
 	const TensorView *tv_d = raw_store->find_tensor("blk.0.ffn_down_exps.weight");
 	const TensorView *tv_bgu = raw_store->find_tensor("blk.0.ffn_gate_up_exps.bias");
+	const TensorView *tv_bg = raw_store->find_tensor("blk.0.ffn_gate_exps.bias");
+	const TensorView *tv_bu = raw_store->find_tensor("blk.0.ffn_up_exps.bias");
 	const TensorView *tv_bd = raw_store->find_tensor("blk.0.ffn_down_exps.bias");
-	CHECK(tv_gu && tv_g && tv_u && tv_d && tv_bgu && tv_bd, "all MoE tensors found");
+	const TensorView *tv_sgu = raw_store->find_tensor("blk.0.test_situ_scale");
+	CHECK(tv_g && tv_u && tv_gu && tv_d && tv_bgu && tv_bg && tv_bu && tv_bd && tv_sgu,
+	      "all MoE tensors found");
 
 	{
 		std::vector<std::vector<uint8_t>> psc_full, psc_one;
@@ -465,23 +475,49 @@ void test_materialize_expert_slice_and_cpu_cold_parity()
 					fused ? (w_gu.data() +
 				                 static_cast<size_t>(eid) * 2u * DFF * D + DFF * D)
 					      : (w_u.data() + static_cast<size_t>(eid) * DFF * D);
+				const float gu_scale = cfg.is_inkling2() ? s_gu[eid] : 1.0f;
 				for (uint32_t i = 0u; i < DFF; i++) {
 					float gv = 0.0f, uv = 0.0f;
-					for (uint32_t k = 0u; k < D; k++) {
-						gv += wg[i * D + k] * xt[k];
-						uv += wu[i * D + k] * xt[k];
-					}
-					if (cfg.moe_ffn_act == FfnActivation::GeGluTanh) {
-						constexpr float kS = 0.7978845608028654f;
-						act[i] = 0.5f * gv *
-						         (1.0f +
-						          std::tanh(kS * (gv + 0.044715f * gv * gv *
-						                                       gv))) *
-						         uv;
-					} else if (cfg.swiglu_limit > 0.0f) {
-						act[i] = mla_swiglu(gv, uv, cfg.swiglu_limit);
+					if (cfg.is_inkling2()) {
+						for (uint32_t k = 0u; k < D; k++) {
+							gv += wg[i * D + k] * xt[k];
+							uv += wu[i * D + k] * xt[k];
+						}
+						gv *= gu_scale;
+						uv *= gu_scale;
+						const float beta = cfg.inkling2.situ_beta;
+						const float lbeta = cfg.inkling2.situ_linear_beta;
+						const float g_act = beta * std::tanh(gv / beta) /
+						                    (1.0f + std::expf(-gv));
+						const float u_act = lbeta * std::tanh(uv / lbeta);
+						act[i] = g_act * u_act;
 					} else {
-						act[i] = (gv / (1.0f + std::expf(-gv))) * uv;
+						for (uint32_t k = 0u; k < D; k++) {
+							gv += wg[i * D + k] * xt[k];
+							uv += wu[i * D + k] * xt[k];
+						}
+						if (use_biases && !fused) {
+							gv += b_g[static_cast<size_t>(eid) * DFF +
+							          i];
+							uv += b_u[static_cast<size_t>(eid) * DFF +
+							          i];
+						}
+						if (cfg.moe_ffn_act == FfnActivation::GeGluTanh) {
+							constexpr float kS = 0.7978845608028654f;
+							act[i] = 0.5f * gv *
+							         (1.0f +
+							          std::tanh(kS *
+							                    (gv + 0.044715f * gv *
+							                                  gv *
+							                                  gv))) *
+							         uv;
+						} else if (cfg.swiglu_limit > 0.0f) {
+							act[i] = mla_swiglu(gv, uv,
+							                    cfg.swiglu_limit);
+						} else {
+							act[i] =
+								(gv / (1.0f + std::expf(-gv))) * uv;
+						}
 					}
 				}
 			}
@@ -508,9 +544,13 @@ void test_materialize_expert_slice_and_cpu_cold_parity()
 		views.up = fused ? nullptr : tv_u;
 		views.down = tv_d;
 		views.gate_up_bias = (fused && biases) ? tv_bgu : nullptr;
+		views.gate_bias = (!fused && biases) ? tv_bg : nullptr;
+		views.up_bias = (!fused && biases) ? tv_bu : nullptr;
 		views.down_bias = biases ? tv_bd : nullptr;
+		views.situ_scale = cfg.is_inkling2() ? tv_sgu : nullptr;
 		views.d_ff_expert = DFF;
 		views.fused_gate_up = fused;
+		views.is_inkling2 = cfg.is_inkling2();
 
 		std::vector<float> got(static_cast<size_t>(n_tokens) * D, 0.0f);
 		std::vector<std::vector<uint8_t>> psc;
@@ -553,6 +593,13 @@ void test_materialize_expert_slice_and_cpu_cold_parity()
 	cfg_gptoss.swiglu_alpha = 1.702f;
 	cfg_gptoss.swiglu_up_bias = 1.0f;
 	check_variant("gptoss-interleaved-biases", cfg_gptoss, true, true);
+	check_variant("separate-swiglu-biases", cfg, false, true);
+
+	ModelConfig cfg_ink = cfg;
+	cfg_ink.arch = ArchKind::Inkling2Loop;
+	cfg_ink.inkling2.situ_beta = 4.0f;
+	cfg_ink.inkling2.situ_linear_beta = 6.0f;
+	check_variant("inkling2-situ", cfg_ink, true, false);
 
 	std::printf("[PASS] test_materialize_expert_slice_and_cpu_cold_parity\n");
 }

@@ -66,6 +66,10 @@ public:
 			       WeightBundle &out,
 			       std::string *err = nullptr) const override;
 
+	int materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+	                             std::vector<std::vector<uint8_t>> &plane_scratch,
+	                             WeightBundle &out, std::string *err = nullptr) const override;
+
 	/*
 	 * Zero-copy fingerprint sources: every raw mmap region a tensor is built from (exact tensors before their
 	 * F32 transform, and each plane of every dense or per-expert FITQ record), so prefix-cache fingerprinting

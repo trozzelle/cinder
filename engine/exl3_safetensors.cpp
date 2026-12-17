@@ -969,9 +969,15 @@ int Exl3SafetensorsStore::materialize_expert_slice(const TensorView &tv, uint32_
 		out.planes[0].data = ex.trellis.data;
 		out.planes[0].nbytes = ex.trellis.nbytes;
 
-		/* Planes 1 (suh) & 2 (svh): zero-copy if modern F16, else unpack only this expert. */
-		const size_t suh_bytes = static_cast<size_t>(first.K) * 2u;
-		const size_t svh_bytes = static_cast<size_t>(first.N_pad) * 2u;
+		/* Planes 1 (suh) & 2 (svh): zero-copy if modern float dtype (F16/BF16/F32), else unpack only this expert. */
+		const size_t suh_elem = plane_dtype_bytes(first.suh_dtype);
+		const size_t svh_elem = plane_dtype_bytes(first.svh_dtype);
+		if (suh_elem == 0u || svh_elem == 0u) {
+			set_err(err, "invalid EXL3 sign vector dtype for '" + rec.view.name + "'");
+			return -EINVAL;
+		}
+		const size_t suh_bytes = static_cast<size_t>(first.K) * suh_elem;
+		const size_t svh_bytes = static_cast<size_t>(first.N_pad) * svh_elem;
 		if (ex.info.suh_legacy || ex.info.svh_legacy)
 			plane_scratch.resize(3u);
 
@@ -981,8 +987,11 @@ int Exl3SafetensorsStore::materialize_expert_slice(const TensorView &tv, uint32_
 			out.planes[1].data = plane_scratch[1].data();
 			out.planes[1].nbytes = suh_bytes;
 		} else {
-			if (ex.suh.nbytes != suh_bytes)
+			if (ex.suh.nbytes != suh_bytes) {
+				set_err(err, "EXL3 suh plane size mismatch for '" + rec.view.name +
+				                     "' expert " + std::to_string(expert_id));
 				return -EINVAL;
+			}
 			out.planes[1].data = ex.suh.data;
 			out.planes[1].nbytes = suh_bytes;
 		}
@@ -993,8 +1002,11 @@ int Exl3SafetensorsStore::materialize_expert_slice(const TensorView &tv, uint32_
 			out.planes[2].data = plane_scratch[2].data();
 			out.planes[2].nbytes = svh_bytes;
 		} else {
-			if (ex.svh.nbytes != svh_bytes)
+			if (ex.svh.nbytes != svh_bytes) {
+				set_err(err, "EXL3 svh plane size mismatch for '" + rec.view.name +
+				                     "' expert " + std::to_string(expert_id));
 				return -EINVAL;
+			}
 			out.planes[2].data = ex.svh.data;
 			out.planes[2].nbytes = svh_bytes;
 		}
