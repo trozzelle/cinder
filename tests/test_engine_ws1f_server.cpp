@@ -188,6 +188,15 @@ public:
 			append_u32(kv.payload, v);
 		kvs_.push_back(std::move(kv));
 	}
+	void add_i32_array(const std::string &k, const std::vector<int32_t> &vals)
+	{
+		Kv kv{k, 9u, {}};
+		append_u32(kv.payload, 5u);
+		append_u64(kv.payload, vals.size());
+		for (int32_t v : vals)
+			append_u32(kv.payload, static_cast<uint32_t>(v));
+		kvs_.push_back(std::move(kv));
+	}
 	void add_bool_array(const std::string &k, const std::vector<bool> &vals)
 	{
 		Kv kv{k, 9u, {}};
@@ -556,8 +565,12 @@ bool write_gemma3n_gguf(const fs::path &out_path, const Gemma3nSynthSpec &s,
 	g.add_f32_array("gemma3n.activation_sparsity_scale", sp_scales);
 
 	const std::vector<std::string> toks = synth_tokens(s.vocab_size);
+	std::vector<int32_t> tok_types(s.vocab_size, 1);
+	for (uint32_t i = 0u; i < std::min<uint32_t>(5u, s.vocab_size); i++)
+		tok_types[i] = 3; /* GGUF control / special token */
 	g.add_string("tokenizer.ggml.model", "gpt2");
 	g.add_str_array("tokenizer.ggml.tokens", toks);
+	g.add_i32_array("tokenizer.ggml.token_type", tok_types);
 	g.add_u32("tokenizer.ggml.bos_token_id", 2u);
 	g.add_u32("tokenizer.ggml.eos_token_id", 1u);
 
@@ -1195,13 +1208,73 @@ void test_scratch_estimate(const fs::path &model)
 	no_altup.laurel_rank = 0u;
 	CHECK(est(cfg, false) - est(no_altup, false) >= altup_bytes,
 	      "scratch: AltUp / Laurel budgeted");
-	CHECK(est(cfg, false) - est(cfg, true) >= ple_bytes + altup_bytes,
+	CHECK(est(cfg, true) == est(dense, true),
 	      "scratch: experts-only secondary carries no Gemma 3n scratch");
 
 	EngineOptions big = opts;
 	big.prefill_chunk = 256u;
 	CHECK(estimate_scratch_vram_bytes(cfg, big, false, false, ctx) > est(cfg, false),
 	      "scratch: grows with prefill_chunk");
+}
+
+void test_builtin_chat_renderer(const fs::path &gguf_path, const fs::path &hf_dir)
+{
+	std::printf("--- builtin chat renderer ---\n");
+	auto verify_tok = [](const Tokenizer &tok, const char *label) {
+		std::vector<ChatMessage> msgs;
+		ChatMessage u;
+		u.role = "user";
+		u.content = "hi";
+		msgs.push_back(u);
+		ChatMessage a;
+		a.role = "assistant";
+		a.content = "ok";
+		msgs.push_back(a);
+		ChatMessage u2;
+		u2.role = "user";
+		u2.content = "go";
+		msgs.push_back(u2);
+
+		const std::vector<ChatSegment> segs =
+			tok.render_messages(ArchKind::Gemma3n, msgs, /*add_generation_prompt=*/true,
+		                            /*enable_thinking=*/false);
+		std::string rendered;
+		for (const ChatSegment &s : segs)
+			rendered += s.text;
+		const std::string want = "<start_of_turn>user\nhi<end_of_turn>\n"
+					 "<start_of_turn>model\nok<end_of_turn>\n"
+					 "<start_of_turn>user\ngo<end_of_turn>\n"
+					 "<start_of_turn>model\n";
+		CHECK(rendered == want,
+		      std::string(label) + ": builtin <start_of_turn>/<end_of_turn> render");
+
+		std::vector<int32_t> ids;
+		std::string err;
+		CHECK(tok.format_messages(ArchKind::Gemma3n, msgs, true, false, ids, nullptr,
+		                          nullptr, nullptr, &err) == 0,
+		      std::string(label) + ": format_messages ok");
+		int start_count = 0;
+		int end_count = 0;
+		for (int32_t id : ids) {
+			if (id == 3)
+				start_count++;
+			else if (id == 4)
+				end_count++;
+		}
+		CHECK(start_count == 4 && end_count == 3,
+		      std::string(label) + ": emitted 4 <start_of_turn> and 3 <end_of_turn> ids");
+	};
+
+	GgufFile gf;
+	std::string err;
+	CHECK(gf.open(gguf_path.string(), &err) == 0, "open gguf for renderer test");
+	Tokenizer gtok;
+	CHECK(gtok.load_from_gguf(gf, &err) == 0, "load gguf tokenizer");
+	verify_tok(gtok, "gguf");
+
+	Tokenizer htok;
+	CHECK(htok.load_from_hf_json(hf_dir.string(), &err) == 0, "load hf tokenizer");
+	verify_tok(htok, "hf");
 }
 
 } /* namespace */
@@ -1250,6 +1323,7 @@ int main(int argc, char **argv)
 	test_placement(gguf6);
 	test_disk_persistence(gguf, tmp.path / "cpx");
 	test_scratch_estimate(gguf);
+	test_builtin_chat_renderer(gguf, hf_text);
 
 	if (metal) {
 		std::printf("--- metal ---\n");

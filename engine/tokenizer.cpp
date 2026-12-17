@@ -3347,6 +3347,9 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 	const bool is_phi3 = (arch == ArchKind::Phi3);
 	const bool is_gptoss = (arch == ArchKind::GptOss);
 	const bool is_cohere = (arch == ArchKind::Cohere);
+	const bool has_gemma3n_tokens =
+		(has_special_token("<start_of_turn>") && has_special_token("<end_of_turn>"));
+	const bool is_gemma3n = (arch == ArchKind::Gemma3n && has_gemma3n_tokens);
 	const bool has_gemma4_tokens =
 		(has_special_token("<|turn>") && has_special_token("<turn|>"));
 	const bool is_gemma4 = (arch == ArchKind::Gemma4 && has_gemma4_tokens);
@@ -3458,6 +3461,12 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			lit("<|message|>");
 			emit_content(m);
 			lit("<|end|>");
+		} else if (is_gemma3n) {
+			const std::string g_role = (role == "assistant") ? "model" : role;
+			lit("<start_of_turn>");
+			usr(g_role + "\n");
+			emit_content(m);
+			lit("<end_of_turn>\n");
 		} else if (is_gemma4) {
 			const std::string g_role = (role == "assistant") ? "model" : role;
 			lit("<|turn>");
@@ -3639,6 +3648,8 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			lit("<|assistant|>\n");
 		} else if (is_gptoss) {
 			lit("<|start|>assistant");
+		} else if (is_gemma3n) {
+			lit("<start_of_turn>model\n");
 		} else if (is_gemma4) {
 			lit("<|turn>model\n");
 		} else if (is_cohere) {
