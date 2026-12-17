@@ -115,10 +115,31 @@ cinder-infer --model /path/to/gemma-4-E2B-it --audio-input clip.wav \
 
 Supported checkpoint formats across model families: single/multi-shard GGUF (26 `GgmlType` codecs including `MXFP4` / `NVFP4`), MLX safetensors (Affine 2–8-bit + non-affine `mxfp4`/`nvfp4`/`mxfp8`), HF FP8 (`fp8` / `fbgemm_fp8`), `compressed-tensors` FP8 & NVFP4, native NVFP4 / MXFP4 safetensors, AutoAWQ (`gemm`/`gemv`) & AutoGPTQ/GPTQModel (`gptq`/`gptq_v2`), ExLlamaV3 (`EXL3`), native FITQ v1.0 (`.fitq`), plus load-time in-situ quantization (`--weights`) for unquantized `F32`/`F16`/`BF16` checkpoints.
 
+### Unix-Domain Socket Clients
+
+`cinder serve` and `cinder serve --router` can listen on an owner-only (`0600`) Unix-domain socket with `--host unix:/path/to/cinder.sock` (or `host = "unix:/path/to/cinder.sock"` in the `[router]` table of `router.toml`); `--port` is ignored and `--port-file` is rejected. Stale sockets are cleaned up on startup, a live listener is never replaced, and the socket is unlinked on clean shutdown. Transport and security details are in [docs/SERVER.md](SERVER.md#unix-domain-socket-transport).
+
+```sh
+cinder serve /path/to/model.gguf --host unix:/tmp/cinder.sock
+
+cinder chat --url unix:/tmp/cinder.sock --prompt "Explain Thunderbolt 5."
+cinder bench --url unix:/tmp/cinder.sock -p 512,2048 -n 128
+cinder transcribe meeting.m4a --server unix:/tmp/cinder.sock --model whisper-turbo
+cinder speak "Hello." --server unix:/tmp/cinder.sock --model qwen3-tts --output hello.wav
+cinder scope status --url unix:/tmp/cinder.sock
+eval "$(cinder launch env --url unix:/tmp/cinder.sock)"
+```
+
+- **URL forms:** `cinder chat`, `cinder bench`, `cinder scope`, and `cinder launch` take `--url`; `cinder transcribe` and `cinder speak` take `--server`. Each accepts `unix:/path/to/cinder.sock` or `http+unix://<percent-encoded-path>` (for example `http+unix://%2Ftmp%2Fcinder.sock`) in addition to `http://host[:port]`. A trailing `/` is stripped, and query strings and fragments are rejected.
+- **`cinder launch`:** `env`, `exec`, and `--print-env` accept a Unix-socket URL and print the normalized `http+unix://` base URL for clients that understand it. The `claude`, `codex`, `opencode`, `pi`, and `omp` launchers start third-party tools that need a TCP endpoint and require an `http://` URL.
+- **Trust:** CLI requests over a Unix socket send `Host: localhost` and are treated as local, so they pass the loopback checks without an API key unless the server sets `--api-key`.
+
 ### Tuning Options (`infer` and `serve`)
 
 - **Zero-GPU auto-fit & placement:** `--mode auto` (paired with `--auto-policy <hip-first|metal-first|unified-first|metal-only>`) inspects checkpoint metadata and live Metal / R9700 free memory before allocating GPU buffers to pick `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu`. Pass `--estimate-only` (or run `cinder info <model>`) to print the resolved mode, layer split, and estimated Metal/R9700 footprint without loading weights.
 - **Idle VRAM release (`serve`):** `--idle-release <dur>` (e.g. `5m`, `10m`, `off`) unloads model weights into a dormant state after inactivity and transparently reloads on the next inference request; `POST /v1/memory/release` triggers immediate release on demand.
+- **Active-request keep-awake (`serve`, macOS):** `cinder-serve` and `cinder serve --router` hold an `IOPMAssertion` (`kIOPMAssertionTypePreventUserIdleSystemSleep`) only while requests, jobs, or model reloads are active, plus a 5-second release grace window, so idle or `dormant` servers never prevent system sleep. It is on by default; `--no-keep-awake` (or `keep_awake = false` in `[router]` of `router.toml`) opts out. `GET /v1/status` reports `keep_awake_active`, and `GET /metrics` exports `cinder_serve_keep_awake_active` (single server) and `cinder_router_keep_awake_active` (router). See [docs/SERVER.md](SERVER.md#active-request-keep-awake-macos).
+- **Hung-GPU watchdog (`serve`):** `--gpu-watchdog-sec <N>` (default `120`; `0` disables; `gpu_watchdog_sec` in `[router]` or `[[models]]`) trips when an active inference dispatch (`step_batch`, `embed`, `rerank`, `audio`, `tts`, or a short `exclusive` task) goes silent for `N` seconds; prefill chunks and generated tokens count as progress, and model loading, dormant reloads, idle waiting, and background Scope lease jobs are never armed. A trip makes the server sticky `degraded`: `GET /health` returns `503` with `"status": "degraded"`, inference endpoints return `503`, and `GET /v1/status` and `GET /metrics` expose `watchdog_*` fields and `cinder_serve_watchdog_trips_total` / `cinder_serve_watchdog_tripped`. With `--gpu-watchdog-exit` (`--no-gpu-watchdog-exit` is the single-server default) the process instead exits with status `75` (`EX_TEMPFAIL`) so its supervisor restarts it; the router and `cinder service install` enable that automatically, and the watchdog never touches the DriverKit `.dext` or `macrdnad`. See [docs/SERVER.md](SERVER.md#hung-gpu-watchdog).
 - **Load-time in-situ quantization (`--weights`):** `--weights <none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4>` (default `none`; aliases `f8_e4m3`, `mlx_8bit`, `mlx_4bit`) quantizes eligible `F32`/`F16`/`BF16` linear and MoE projection weights on-the-fly during model load while preserving norms, biases, routers, vision, embeddings, and already-quantized weights. `--weights auto` inspects metadata without reading weight bytes and selects the highest precision in `[none, q8_0, mlx4, q4_0]` that fits the target GPU budget (supported in `cinder infer`, `cinder serve`, `cinder info --weights`, and `router.toml`).
 - **Runtime LoRA adapters (`--lora`):** Repeatable `--lora [<name>=]<path>[:<scale>]` loads HF PEFT safetensors (`adapter_config.json` + `adapter_model.safetensors`), MLX-LM (`adapters.safetensors`), or GGUF LoRA (`adapter.type = "lora"`) adapters over any quantized or unquantized base checkpoint on CPU, Metal 4, and R9700 HIP 7. Unnamed adapters are active by default and stack; named adapters (`coder=/path/to/adapter:0.8`) register for per-request selection (`model: "<alias>:coder"`, `"lora"`, `"adapters"`) or hot-swapping via `/v1/loras` (and `router.toml` `loras`).
 - **Offline streaming LoRA merge (`cinder merge`):** `cinder merge <base_model> --lora <path>[:<scale>] ... -o <out_dir> [--dtype auto|bf16|f16|f32] [--max-shard-gb 4.5] [--dequantize] [--overwrite]` folds one or more HF PEFT, MLX-LM, or GGUF LoRA adapters into a Hugging Face safetensors base checkpoint without Python, streaming one tensor at a time into sharded safetensors + `model.safetensors.index.json` + updated `config.json` and tokenizer assets. Pass `--dequantize` to dequantize MLX/FP8/FP4/AWQ/GPTQ/EXL3 base tensors before merging.
@@ -141,6 +162,22 @@ Supported checkpoint formats across model families: single/multi-shard GGUF (26 
 - **Persistent prefix cache, `/slots`, & stateful `/v1/responses` (`serve`):** `--prefix-cache-disk-mb <M>` (opt-in, `0` = off), `--prefix-cache-dir <path>`, `--prefix-cache-disk-writes-gb <GB>`, `--cache-history-spacing <N>`, `--slot-save-path <dir>` (opt-in `0700` dir for `POST /slots/{id}?action=save|restore`), and `--responses-store-{max,mb,ttl}` (bounded in-memory `/v1/responses` LRU+TTL store); see [docs/SERVER.md](SERVER.md#persistent-ssd-prefix-cache).
 - **Chat templates & tool-call parsers (`infer` and `serve`):** `--chat-template-file <path>` overrides the checkpoint's embedded Jinja2 chat template (fails fast on bad files or syntax errors); `--tool-call-parser <auto|none|hermes|qwen_xml|llama3|inkling2|glm_xml|kimi_k2|mistral|deepseek|gemma|minimax>` (for `serve`) overrides automatic tool-call format detection. See [docs/SERVER.md](SERVER.md#chat-templates-jinja2).
 - **Samplers & thinking budgets:** Full `llama.cpp`-style host-side sampler controls (`--min-p`, `--typical-p`, `--repeat-penalty`, `--repeat-last-n`, `--xtc-probability`, `--xtc-threshold`, `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`, repeatable `--dry-sequence-breaker`) on `infer` and `serve`, plus enforced `<think>…</think>` budgets (`--thinking-token-budget <N>`, `--strict-thinking`) on `serve`. See [docs/SERVER.md](SERVER.md#samplers-thinking-budgets--ollama-compatibility).
+
+### Router Power & Watchdog Settings (`router.toml`)
+
+```toml
+[router]
+# host = "unix:/tmp/cinder.sock"  # serve the router on an owner-only Unix-domain socket (port is ignored)
+keep_awake = true                 # macOS: hold an idle-sleep assertion while requests, loads, or pulls are active (false disables)
+gpu_watchdog_sec = 120            # hung-GPU watchdog timeout in seconds for every child (0 disables)
+
+[[models]]
+id = "coder"
+model = "mlx-community/Qwen3-8B-4bit"
+gpu_watchdog_sec = 300            # per-model override; 0 disables the watchdog for this model
+```
+
+`cinder serve --router` accepts `--no-keep-awake` (and `--keep-awake`, the default) as the command-line form of `[router] keep_awake`. The router holds the single power assertion and starts every child with `--no-keep-awake`, and it starts every child with `--gpu-watchdog-exit` (unless that model's `gpu_watchdog_sec` resolves to `0`) so a stalled child exits with status `75` and is replaced on the next request. `--gpu-watchdog-sec`, `--gpu-watchdog-exit`, and `--no-gpu-watchdog-exit` cannot appear in a model's `extra_args`; use `gpu_watchdog_sec`. A changed `keep_awake` or `host` needs a router restart; `POST /v1/router/reload` does not apply them.
 
 ### Router Prefix Cache Settings (`router.toml`)
 
@@ -242,7 +279,7 @@ cinder-infer --model /path/to/orpheus-3b --snac-model /path/to/snac_24khz --mode
 
 ## Benchmarking (`bench`)
 
-`cinder bench` runs standardized prefill/decode throughput and latency sweeps across execution modes, KV cache formats, prompt/generation lengths, and concurrency levels. By default it spawns one ephemeral `cinder-serve` per `(mode, kv-type)` group so weights load once across all sweep points, isolates cold prefill with a unique per-request prefix nonce, and holds a macOS `IOPMAssertion` to prevent idle sleep (`--no-keep-awake` to disable).
+`cinder bench` runs standardized prefill/decode throughput and latency sweeps across execution modes, KV cache formats, prompt/generation lengths, and concurrency levels. By default it spawns one ephemeral `cinder-serve` per `(mode, kv-type)` group so weights load once across all sweep points, isolates cold prefill with a unique per-request prefix nonce, and holds a macOS `IOPMAssertion` to prevent idle sleep (`--no-keep-awake` to disable). Its managed servers run with `--no-keep-awake` because the sweep holds the assertion itself, and `--url` also accepts `unix:/path/to/cinder.sock` (see [Unix-Domain Socket Clients](#unix-domain-socket-clients)).
 
 ```sh
 # Prompt-length sweep on auto-selected mode (Markdown table output)
@@ -299,6 +336,7 @@ cinder launch codex --url http://127.0.0.1:18080 --model coder --dry-run
 ```
 
 - **Targets:** `claude` (Anthropic `/v1/messages`, scrubbing inherited Bedrock/Vertex/Foundry override vars), `codex` (OpenAI `/v1/responses`), `opencode` (ephemeral `OPENCODE_CONFIG_CONTENT` provider), `pi` / `omp` (ephemeral `-e <temp-dir>/cinder-provider.js` extension registering provider `"cinder"` via env-referenced `OPENAI_API_KEY`, keeping user settings, extensions, profiles, and session history intact), `env`, and `exec`.
+- **Unix sockets:** `--url unix:/path/to/cinder.sock` (or `http+unix://<percent-encoded-path>`) is accepted by `env`, `exec`, and `--print-env`; the `claude`, `codex`, `opencode`, `pi`, and `omp` launchers require an `http://` TCP URL. See [Unix-Domain Socket Clients](#unix-domain-socket-clients).
 - **Flags:** `--url`, `-m/--model`, `--api-key` (default `$CINDER_API_KEY`), `--managed`, `--mode`, `--kv-type`, `--context-len`, `--serve-arg`, `--startup-timeout`, `--print-env` (unsupported with `pi`/`omp`, which require an ephemeral `-e` extension file), `--dry-run` (redacts non-placeholder API keys), `--no-pull`, and `-- <agent args...>`.
 - **Exit codes:** `0` on success, `1` on runtime/probe/server failure, `2` on invalid arguments or unsupported `--print-env` combinations, `127` when the target binary is not found or fails to exec, and `128 + signal` when terminated by a signal.
 
@@ -360,6 +398,8 @@ cinder logs -f
 cinder service restart
 cinder service uninstall
 ```
+
+- **Keep-awake & watchdog:** The `com.cinder.serve` LaunchAgent inherits the server defaults: the macOS keep-awake assertion is held only while requests are active (forward `--no-keep-awake` after `--` to opt out), and `cinder service install` adds `--gpu-watchdog-exit`, so a server whose GPU stalls exits with status `75` and `launchd` restarts it. Forward `--gpu-watchdog-sec 0` after `--` to disable the watchdog (no exit flag is added), or forward your own `--gpu-watchdog-exit` / `--no-gpu-watchdog-exit` to override. See [docs/SERVER.md](SERVER.md#hung-gpu-watchdog).
 
 Store models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC external-volume prompts (`cinder service install` warns if a `/Volumes/*` path is configured). Manage the `macrdnad` LaunchAgent separately via `macrdna service`.
 
