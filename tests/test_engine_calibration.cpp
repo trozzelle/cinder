@@ -631,6 +631,55 @@ void test_round1_hardening_and_edge_cases()
 	rm_rf_simple(dir);
 }
 
+void test_build_fit_calibration_hint()
+{
+	CalibrationProfile prof;
+	prof.measurements.metal.mem_bw_gbps       = 400.0;
+	prof.measurements.metal.wmma_gflops       = {{128u, 12000.0}, {512u, 15000.0}};
+	prof.measurements.metal.mpp_gflops        = {{512u, 22000.0}};
+	prof.measurements.has_hip                 = true;
+	prof.measurements.hip.vram_bw_gbps        = 620.0;
+	prof.measurements.hip.gemm_gflops         = {{256u, 38000.0}, {1024u, 45000.0}};
+	prof.measurements.tb5.measured            = true;
+	prof.measurements.tb5.zero_copy_supported = true;
+	prof.measurements.tb5.zero_copy_rtt_us    = 35.0;
+	prof.measurements.tb5.staged_rtt_us       = 110.0;
+	prof.defaults.pd_min_prompt_tokens        = 512u;
+	CalibrationModelEntry me;
+	me.pd_min_prompt_tokens = 256u;
+	prof.models["model-a"]  = me;
+
+	CalibrationMatchResult both_ok{true, true, ""};
+	const FitCalibrationHint h_host = build_fit_calibration_hint(prof, both_ok);
+	CHECK(h_host.valid);
+	CHECK(std::fabs(h_host.metal_peak_gflops - 22000.0) < 1e-6);
+	CHECK(std::fabs(h_host.hip_peak_gflops - 45000.0) < 1e-6);
+	CHECK(std::fabs(h_host.metal_mem_bw_gbps - 400.0) < 1e-6);
+	CHECK(std::fabs(h_host.hip_vram_bw_gbps - 620.0) < 1e-6);
+	CHECK(std::fabs(h_host.tb5_rtt_us - 35.0) < 1e-6);
+	CHECK(h_host.pd_min_prompt_tokens == 512u);
+
+	const FitCalibrationHint h_model = build_fit_calibration_hint(prof, both_ok, "model-a");
+	CHECK(h_model.valid);
+	CHECK(h_model.pd_min_prompt_tokens == 256u);
+
+	/* resolve_calibrated_overrides embeds fit_hint consistently. */
+	CalibrationExplicitFlags no_explicit;
+	const CalibratedEngineOverrides ov =
+		resolve_calibrated_overrides(prof, both_ok, "model-a", no_explicit);
+	CHECK(ov.fit_hint.valid);
+	CHECK(ov.fit_hint.pd_min_prompt_tokens == 256u);
+	CHECK(std::fabs(ov.fit_hint.hip_peak_gflops - 45000.0) < 1e-6);
+
+	prof.defaults.prefer_staged_tb5 = true;
+	const FitCalibrationHint h_staged = build_fit_calibration_hint(prof, both_ok);
+	CHECK(std::fabs(h_staged.tb5_rtt_us - 110.0) < 1e-6);
+
+	CalibrationMatchResult hip_mismatch{true, false, "hip mismatch"};
+	const FitCalibrationHint h_bad = build_fit_calibration_hint(prof, hip_mismatch);
+	CHECK(!h_bad.valid);
+}
+
 } /* namespace */
 
 int main()
@@ -643,6 +692,7 @@ int main()
 	test_cli_flags_precedence_and_scheduler_integration();
 	test_model_fit_calibrated_split_tiebreak();
 	test_round1_hardening_and_edge_cases();
+	test_build_fit_calibration_hint();
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "test_engine_calibration: %d failure(s)\n", g_failures);

@@ -431,6 +431,17 @@ struct ExpertSlice {
 		2u; /* Auto discrete decode hit threshold before VRAM promotion */
 };
 
+/* Lightweight calibration summary passed into zero-GPU model_fit placement planning. */
+struct FitCalibrationHint {
+	bool valid = false;
+	double metal_peak_gflops = 0.0; /* max measured Metal MPP/WMMA GEMM GFLOPS */
+	double hip_peak_gflops = 0.0;   /* max measured HIP GEMM GFLOPS */
+	double metal_mem_bw_gbps = 0.0; /* measured Metal memory bandwidth (GB/s) */
+	double hip_vram_bw_gbps = 0.0;  /* measured HIP VRAM bandwidth (GB/s) */
+	double tb5_rtt_us = 0.0;        /* measured TB5 ring RTT (microseconds) */
+	uint32_t pd_min_prompt_tokens = 0u; /* 0 = uncalibrated; else [64, 4096] */
+};
+
 struct MoeCacheStats {
 	bool enabled = false;
 	MoeColdTier cold_tier = MoeColdTier::Auto;

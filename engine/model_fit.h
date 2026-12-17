@@ -48,6 +48,7 @@ enum class AutoPolicy : uint8_t {
 	MetalFirst   = 1, /* single-metal -> single-hip -> expert/layer-split */
 	UnifiedFirst = 2, /* expert/layer-split (>= 8 GiB weights) -> hip-first */
 	MetalOnly    = 3, /* single-metal only; never probes or uses HIP */
+	PrefillFirst = 4, /* prefill-decode -> prefill-accel -> hip-first fallback */
 };
 
 bool        parse_auto_policy(std::string_view s, AutoPolicy &out);
@@ -96,6 +97,9 @@ struct FitRequest {
 	float expert_ratio = 0.0f; /* 0 = auto */
 	float calibrated_hip_split_ratio =
 		0.0f; /* 0 = uncalibrated; else calibrated HIP bandwidth share [0.15, 0.85] */
+	bool allow_auto_disagg =
+		false; /* opt-in PrefillDecode / PrefillAccel upgrade under non-MetalOnly policies */
+	FitCalibrationHint calibration{};
 	/*
 	 * Explicit Speculative drafter, held by the draft GPU (second_gpu). With spec_draft_sized the target GPU
 	 * (first_gpu) holds the target alone and the draft GPU holds spec_draft_fixed_bytes plus
@@ -158,6 +162,7 @@ struct FitPlan {
 	uint32_t moe_cache_slots = 0u;
 	uint64_t moe_cache_vram_bytes = 0u;
 	MoeColdTier moe_cold_tier = MoeColdTier::Auto;
+	uint32_t resolved_pd_min_prompt_tokens = 0u;
 	std::string  reason;
 };
 
