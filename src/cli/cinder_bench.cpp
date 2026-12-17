@@ -1716,6 +1716,8 @@ public:
 			serve_args.push_back("--max-queue");
 			serve_args.push_back(std::to_string(max_concurrency));
 		}
+		/* cinder bench owns its own KeepAwakeGuard for the sweep (and honors --no-keep-awake). */
+		serve_args.push_back("--no-keep-awake");
 		for (const auto &a : opts_.extra_args)
 			serve_args.push_back(a);
 

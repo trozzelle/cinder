@@ -3390,6 +3390,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 					"not_found_error", "unknown model: " + requested, cors.allow_origin, cors.vary);
 			return;
 		}
+		const ActiveKeepAwake::Lease keep_awake_load = keep_awake_lease();
 		AcquireResult acq = pool_->acquire(m->id, saturate_sec_to_ms(cfg.load_wait_timeout_sec));
 		if (!acq.ok()) {
 			const int st = (acq.error == AcquireError::NotFound) ? 404

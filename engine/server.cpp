@@ -2892,45 +2892,69 @@ void CinderServer::touch_activity()
  */
 bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 {
-	std::unique_lock<std::mutex> lk(queue_mu_);
-	struct WaiterGuard {
-		uint32_t                &waiters;
-		uint32_t                &leases;
-		std::condition_variable &qcv;
-		bool                     counted = false;
-		~WaiterGuard()
-		{
-			if (counted && --waiters == 0u && leases == 0u)
-				qcv.notify_one();
+	/* Hold keep-awake across dormant model reloads and request-thread preprocessing (media decode,
+	 * tokenization) before jobs enter the worker queue, while never acquiring on non-waking status
+	 * probes or already-failed/stopping servers. */
+	ActiveKeepAwake::Lease ka;
+	bool                   ka_taken = false;
+	if (wake && !stop_requested_.load(std::memory_order_acquire)) {
+		const Phase p0 = phase_.load(std::memory_order_acquire);
+		if (p0 == Phase::Ready || p0 == Phase::Dormant || p0 == Phase::Unloading ||
+		    (p0 == Phase::Loading && reloading_.load(std::memory_order_acquire))) {
+			ka       = keep_awake_lease();
+			ka_taken = true;
 		}
-	} wg{lease_waiters_, engine_leases_, queue_cv_};
-	for (;;) {
-		if (stop_requested_.load(std::memory_order_acquire))
-			return false;
-		const Phase p = phase_.load(std::memory_order_acquire);
-		if (p == Phase::Ready) {
-			++engine_leases_;
-			lease.srv_        = this;
-			lease.is_request_ = wake;
-			if (wake)
-				touch_activity();
-			return true;
-		}
-		const bool coming_back = p == Phase::Dormant || p == Phase::Unloading ||
-					 (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
-		if (!wake || !coming_back)
-			return false;
-		if (!wg.counted) {
-			++lease_waiters_;
-			wg.counted = true;
-		}
-		if (p == Phase::Dormant && !wake_requested_) {
-			wake_requested_ = true;
-			queue_cv_.notify_one();
-		}
-		const uint64_t seen = phase_epoch_;
-		life_cv_.wait(lk, [&]() { return phase_epoch_ != seen; });
 	}
+
+	bool acquired = false;
+	{
+		std::unique_lock<std::mutex> lk(queue_mu_);
+		struct WaiterGuard {
+			uint32_t                &waiters;
+			uint32_t                &leases;
+			std::condition_variable &qcv;
+			bool                     counted = false;
+			~WaiterGuard()
+			{
+				if (counted && --waiters == 0u && leases == 0u)
+					qcv.notify_one();
+			}
+		} wg{lease_waiters_, engine_leases_, queue_cv_};
+		for (;;) {
+			if (stop_requested_.load(std::memory_order_acquire))
+				break;
+			const Phase p = phase_.load(std::memory_order_acquire);
+			if (p == Phase::Ready) {
+				++engine_leases_;
+				lease.srv_        = this;
+				lease.is_request_ = wake;
+				if (wake)
+					touch_activity();
+				acquired = true;
+				break;
+			}
+			const bool coming_back = p == Phase::Dormant || p == Phase::Unloading ||
+						 (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
+			if (!wake || !coming_back)
+				break;
+			if (!wg.counted) {
+				++lease_waiters_;
+				wg.counted = true;
+			}
+			if (p == Phase::Dormant && !wake_requested_) {
+				wake_requested_ = true;
+				queue_cv_.notify_one();
+			}
+			const uint64_t seen = phase_epoch_;
+			life_cv_.wait(lk, [&]() { return phase_epoch_ != seen; });
+		}
+	}
+	if (!acquired)
+		return false;
+	if (wake) {
+		lease.keep_awake_ = ka_taken ? std::move(ka) : keep_awake_lease();
+	}
+	return true;
 }
 
 void CinderServer::drop_engine_lease(bool is_request)

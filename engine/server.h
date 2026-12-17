@@ -335,9 +335,11 @@ private:
 				srv_->drop_engine_lease(is_request_);
 				srv_ = nullptr;
 			}
+			keep_awake_.release();
 		}
-		CinderServer *srv_        = nullptr;
-		bool          is_request_ = false; /* an inference request counts as activity for the idle clock; a status poll does not */
+		CinderServer          *srv_        = nullptr;
+		bool                   is_request_ = false; /* an inference request counts as activity for the idle clock; a status poll does not */
+		ActiveKeepAwake::Lease keep_awake_;
 	};
 
 	std::condition_variable life_cv_;            /* paired with queue_mu_: request threads waiting for a phase change or a lease drain */
