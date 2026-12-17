@@ -995,6 +995,15 @@ int main()
 	test_is_local_http_endpoint();
 	test_connect_errors_and_cancel();
 	test_connect_timeout_and_async_cancel();
+	{
+		ListenEndpoint ep;
+		std::string    err;
+		CHECK_EQ(parse_listen_endpoint("bad\x80host", 18080, ep, &err), -EINVAL);
+		CHECK(is_loopback_host_address("127.0.0.2"));
+		CHECK(is_loopback_host_address("[::1]"));
+		CHECK(is_loopback_host_address("::ffff:127.0.0.1"));
+		CHECK(!is_loopback_host_address("127.evil.example.com"));
+	}
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "test_net_socket: %d failure(s)\n", g_failures);

@@ -97,6 +97,10 @@ int parse_http_endpoint(std::string_view url,
                         HttpEndpoint &out,
                         std::string *err = nullptr);
 
+/* True when a host literal or name resolves to loopback ("localhost", 127.0.0.0/8,
+ * ::1, [::1], or ::ffff:127.0.0.0/8). */
+bool is_loopback_host_address(std::string_view host);
+
 /* True for an AF_UNIX endpoint or a TCP endpoint whose host is a loopback
  * ("localhost", 127.0.0.0/8, ::1). */
 bool is_local_http_endpoint(const HttpEndpoint &ep);

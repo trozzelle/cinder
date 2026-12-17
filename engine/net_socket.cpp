@@ -373,9 +373,9 @@ int parse_listen_endpoint(std::string_view host, uint16_t port, ListenEndpoint &
 	const std::string_view h = trim_ws(host);
 	if (std::any_of(h.begin(), h.end(), [](char c) {
 		    const unsigned char u = static_cast<unsigned char>(c);
-		    return u < 0x20u || u == 0x7fu;
+		    return u < 0x20u || u >= 0x7fu;
 	    })) {
-		set_err(err, "listen host contains control characters");
+		set_err(err, "listen host contains control or non-ASCII characters");
 		return -EINVAL;
 	}
 	out.host = std::string(h);
@@ -802,6 +802,11 @@ int normalize_http_base_url(std::string_view raw_url, std::string &out_normalize
 	return 0;
 }
 
+bool is_loopback_host_address(std::string_view host)
+{
+	return host_is_loopback(trim_ws(host));
+}
+
 bool is_local_http_endpoint(const HttpEndpoint &ep)
 {
 	return ep.is_unix || host_is_loopback(ep.host);
@@ -844,14 +849,32 @@ int connect_http_endpoint(const HttpEndpoint &ep, int timeout_ms,
 
 	int result = -EHOSTUNREACH;
 	for (const addrinfo *ai = res; ai; ai = ai->ai_next) {
+		if (cancel_flag && *cancel_flag) {
+			result = -ECANCELED;
+			break;
+		}
+		if (!deadline.infinite && Clock::now() >= deadline.at) {
+			result = -ETIMEDOUT;
+			break;
+		}
+		Deadline attempt_dl = deadline;
+		if (ai->ai_next != nullptr) {
+			const auto cap = Clock::now() + std::chrono::milliseconds(3000);
+			if (attempt_dl.infinite || cap < attempt_dl.at) {
+				attempt_dl.infinite = false;
+				attempt_dl.at       = cap;
+			}
+		}
 		const int fd = connect_one(ai->ai_family, ai->ai_socktype, ai->ai_protocol,
-					   ai->ai_addr, ai->ai_addrlen, deadline, cancel_flag);
+					   ai->ai_addr, ai->ai_addrlen, attempt_dl, cancel_flag);
 		if (fd >= 0) {
 			result = fd;
 			break;
 		}
 		result = fd;
-		if (fd == -ECANCELED || fd == -ETIMEDOUT)
+		if (fd == -ECANCELED)
+			break;
+		if (fd == -ETIMEDOUT && !deadline.infinite && Clock::now() >= deadline.at)
 			break;
 	}
 	::freeaddrinfo(res);

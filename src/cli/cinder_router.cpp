@@ -198,16 +198,14 @@ bool is_loopback_host_header(std::string_view host_hdr)
 				return false;
 		}
 	}
-	const std::string h = lower_ascii(host);
-	return h == "localhost" || h == "127.0.0.1" || h == "::1";
+	return cinder::is_loopback_host_address(host);
 }
 
 bool is_loopback_bind_host(std::string_view host)
 {
 	if (host.empty())
 		return true;
-	const std::string h = lower_ascii(trim_ws(host));
-	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]";
+	return cinder::is_loopback_host_address(host);
 }
 
 bool is_cross_site_fetch(const std::unordered_map<std::string, std::string> &headers)

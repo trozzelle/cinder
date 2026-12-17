@@ -1163,6 +1163,17 @@ int parse_launch_args(const std::vector<std::string> &args, LaunchOptions &out, 
 
 	if (!out.url.empty() && !validate_http_base_url(out.url, err))
 		return -EINVAL;
+	if (!out.url.empty()) {
+		cinder::HttpEndpoint ep;
+		std::string          perr;
+		if (cinder::parse_http_endpoint(out.url, ep, &perr) == 0 && ep.is_unix &&
+		    out.target != LaunchTarget::Env && out.target != LaunchTarget::Exec &&
+		    !out.print_env) {
+			err = "target '" + std::string(target_name(out.target)) +
+			      "' requires an http:// TCP URL (unix: sockets are supported only for 'env', 'exec', or '--print-env')";
+			return -EINVAL;
+		}
+	}
 	if (!out.url.empty() && out.managed) {
 		err = "--managed cannot be combined with --url";
 		return -EINVAL;
