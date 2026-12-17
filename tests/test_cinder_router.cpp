@@ -4120,8 +4120,36 @@ bool test_ollama_lifecycle_routes()
 			      "cached weights backing explicit router.toml entry must return 409");
 			CHECK(std::filesystem::exists(prot_dir + "/cinder-model.json"),
 			      "protected cached weights must remain intact on disk");
-			/* Remove test cache dir and restore discovered config cleanly. */
+
+			/* Also verify auxiliary draft_model_path backing an explicit router.toml entry
+			 * is protected even when listed as a discovered cached model. */
+			const std::string draft_dir = models_dir + "/acme--draft";
+			std::filesystem::create_directories(draft_dir);
+			{
+				std::ofstream mf(draft_dir + "/cinder-model.json");
+				mf << R"({"id":"acme/draft","format":"mlx","entry":".","revision":"main","total_bytes":16,"pulled_at":"2026-01-01T00:00:00Z","files":["config.json"]})";
+			}
+			{
+				std::ofstream cf(draft_dir + "/config.json");
+				cf << R"({"model_type":"qwen3"})";
+			}
+			for (auto &m : prot_cfg.models) {
+				if (m.id == "protected-alias")
+					m.draft_model_path = draft_dir;
+			}
+			refresh_discovered_models_in_config(prot_cfg);
+			cluster.weight_bytes_by_path[draft_dir] = 512ull * 1024ull * 1024ull;
+			CHECK(srv->reload_config(prot_cfg, &rerr) == 0,
+			      ("reload with protected draft model: " + rerr).c_str());
+			auto draft_del = call("DELETE", "/api/delete", R"({"model":"acme/draft"})");
+			CHECK(is_err(draft_del, 409, "router.toml"),
+			      "cached draft weights backing explicit router.toml entry must return 409");
+			CHECK(std::filesystem::exists(draft_dir + "/cinder-model.json"),
+			      "protected cached draft weights must remain intact on disk");
+
+			/* Remove test cache dirs and restore discovered config cleanly. */
 			std::filesystem::remove_all(prot_dir);
+			std::filesystem::remove_all(draft_dir);
 			RouterConfig restore_cfg = opts.config;
 			refresh_discovered_models_in_config(restore_cfg);
 			CHECK(srv->reload_config(restore_cfg, &rerr) == 0,

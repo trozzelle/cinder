@@ -157,6 +157,7 @@ private:
 				   const std::string &prune_resp_id);
 
 	RouterConfig copy_config() const;
+	int refresh_discovered_catalog_locked(std::string *err = nullptr); /* caller holds reload_mu_ */
 	int refresh_discovered_catalog(std::string *err = nullptr);
 	bool name_collides_with_base_catalog(const RouterConfig &cfg, std::string_view name) const;
 	bool resolve_custom_or_router_model(const RouterConfig &cfg,

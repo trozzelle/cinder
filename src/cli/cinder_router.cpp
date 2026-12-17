@@ -1495,9 +1495,8 @@ bool client_socket_disconnected(int fd)
 
 } /* namespace */
 
-int CinderRouterServer::refresh_discovered_catalog(std::string *err)
+int CinderRouterServer::refresh_discovered_catalog_locked(std::string *err)
 {
-	std::lock_guard<std::mutex> rlk(reload_mu_);
 	RouterConfig next = copy_config();
 	refresh_discovered_models_in_config(next);
 	std::string rerr;
@@ -1512,6 +1511,12 @@ int CinderRouterServer::refresh_discovered_catalog(std::string *err)
 		cfg_ = std::move(next);
 	}
 	return 0;
+}
+
+int CinderRouterServer::refresh_discovered_catalog(std::string *err)
+{
+	std::lock_guard<std::mutex> rlk(reload_mu_);
+	return refresh_discovered_catalog_locked(err);
 }
 
 bool CinderRouterServer::name_collides_with_base_catalog(const RouterConfig &cfg,
@@ -1869,34 +1874,57 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 
 	const std::string req_norm_key = normalize_model_key_for_lock(dr.model);
 
-	/* 2. Refuse explicit router.toml [[models]] entries (by id, alias, or configured model ref). */
-	for (const auto &m : cfg.models) {
-		if (m.discovered)
-			continue;
-		bool matches = (m.id == dr.model || (!m.model.empty() && m.model == dr.model) ||
-		                (!m.model.empty() &&
-		                 normalize_model_key_for_lock(m.model) == req_norm_key));
-		for (const auto &a : m.aliases) {
-			if (a == dr.model)
-				matches = true;
+	auto ref_matches_delete = [&](const std::string &ref) -> bool {
+		return !ref.empty() &&
+		       (ref == dr.model || normalize_model_key_for_lock(ref) == req_norm_key);
+	};
+	auto find_protecting_explicit_model =
+		[&](const RouterConfig &check_cfg,
+		    const std::optional<CachedModel> &cm) -> std::string {
+		const std::string cm_entry =
+			cm.has_value() ? canonical_path_for_compare(cm->entry_path) : std::string();
+		const std::string cm_dir =
+			(cm.has_value() && !check_cfg.models_dir.empty())
+				? canonical_path_for_compare(check_cfg.models_dir + "/" + cm->dir_name)
+				: std::string();
+		for (const auto &m : check_cfg.models) {
+			if (m.discovered)
+				continue;
+			bool matches = (m.id == dr.model || ref_matches_delete(m.model) ||
+			                ref_matches_delete(m.draft_model) ||
+			                ref_matches_delete(m.mtp_model) ||
+			                ref_matches_delete(m.dflash2_model) ||
+			                ref_matches_delete(m.eagle3_model) ||
+			                ref_matches_delete(m.mmproj));
+			for (const auto &a : m.aliases) {
+				if (a == dr.model)
+					matches = true;
+			}
+			if (matches)
+				return m.id;
+			if (cm.has_value()) {
+				const std::string *paths[] = {&m.model_path,       &m.draft_model_path,
+				                              &m.mtp_model_path,   &m.dflash2_model_path,
+				                              &m.eagle3_model_path, &m.mmproj_path};
+				for (const std::string *p : paths) {
+					if (p->empty())
+						continue;
+					const std::string mp = canonical_path_for_compare(*p);
+					if (mp == cm_entry || path_equals_or_inside(mp, cm_dir))
+						return m.id;
+				}
+			}
 		}
-		if (matches) {
-			send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-			                    "configured_model_protected", "conflict",
-			                    "cannot delete model '" + dr.model + "' configured in router.toml",
-			                    cors.allow_origin, cors.vary);
-			return;
-		}
-	}
+		return {};
+	};
 
-	/* 3. Discovered cached model under models_dir. */
+	/* 2. Resolve cached model candidate and refuse explicit router.toml [[models]] entries
+	 * (by id, alias, model/auxiliary refs, or canonical main/auxiliary weight paths). */
 	std::string                target_id;
-	bool                       in_pool = false;
 	std::optional<CachedModel> matched_cached;
 	for (const auto &m : cfg.models) {
 		if (m.discovered && m.id == dr.model) {
 			target_id = m.id;
-			in_pool   = true;
 			break;
 		}
 	}
@@ -1910,25 +1938,13 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 			}
 		}
 	}
-	/* Also refuse deleting a cached model whose weights back any explicit router.toml [[models]] entry. */
-	if (matched_cached.has_value()) {
-		const std::string cm_entry = canonical_path_for_compare(matched_cached->entry_path);
-		const std::string cm_dir =
-			canonical_path_for_compare(cfg.models_dir + "/" + matched_cached->dir_name);
-		for (const auto &m : cfg.models) {
-			if (m.discovered || m.model_path.empty())
-				continue;
-			const std::string mp = canonical_path_for_compare(m.model_path);
-			if (mp == cm_entry || path_equals_or_inside(mp, cm_dir)) {
-				send_error_envelope(
-					client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-					"configured_model_protected", "conflict",
-					"cannot delete cached weights backing model '" + m.id +
-						"' configured in router.toml",
-					cors.allow_origin, cors.vary);
-				return;
-			}
-		}
+	if (const std::string prot = find_protecting_explicit_model(cfg, matched_cached); !prot.empty()) {
+		send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+		                    "configured_model_protected", "conflict",
+		                    "cannot delete model '" + dr.model + "' backing '" + prot +
+		                            "' configured in router.toml",
+		                    cors.allow_origin, cors.vary);
+		return;
 	}
 	if (target_id.empty()) {
 		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
@@ -1993,13 +2009,34 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 		}
 	}
 
-	/* Remove from active catalog & pool BEFORE removing files on disk so no request can reload
-	 * weights during deletion. Refuse if pinned or currently busy. */
+	/* Hold reload_mu_ across re-check -> detach -> busy check -> disk removal -> catalog sync so
+	 * concurrent SIGHUP / POST /v1/router/reload cannot protect or re-add the model while its
+	 * files are being deleted. Lock order remains lifecycle_mu_ -> reload_mu_ -> (pool / cfg_mu_). */
+	std::unique_lock<std::mutex> rlk(reload_mu_);
+	RouterConfig                 next = copy_config();
+	if (const std::string prot = find_protecting_explicit_model(next, matched_cached); !prot.empty()) {
+		rlk.unlock();
+		send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+		                    "configured_model_protected", "conflict",
+		                    "cannot delete model '" + dr.model + "' backing '" + prot +
+		                            "' configured in router.toml",
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	bool in_pool = false;
+	for (const auto &m : next.models) {
+		if (m.discovered && m.id == target_id) {
+			in_pool = true;
+			break;
+		}
+	}
+
 	if (in_pool) {
 		const PoolStatusSnapshot snap = pool_->snapshot();
 		for (const auto &sl : snap.slots) {
 			if (sl.id == target_id) {
 				if (sl.pinned) {
+					rlk.unlock();
 					send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
 					                    "model_pinned", "conflict",
 					                    "cannot delete pinned model '" + target_id + "'",
@@ -2007,6 +2044,7 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 					return;
 				}
 				if (sl.active_requests > 0u || sl.state == SlotState::Loading) {
+					rlk.unlock();
 					send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
 					                    "model_busy", "conflict",
 					                    "model '" + target_id + "' is currently busy",
@@ -2018,35 +2056,32 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 		}
 
 		std::string droperr;
-		int         droprc = 0;
-		{
-			std::lock_guard<std::mutex> rlk(reload_mu_);
-			RouterConfig next = copy_config();
-			next.models.erase(
-				std::remove_if(next.models.begin(), next.models.end(),
-				               [&](const RouterModelConfig &m) {
-					               return m.discovered && m.id == target_id;
-				               }),
-				next.models.end());
-			droprc = pool_->reload_config(next, &droperr);
-			if (droprc == 0) {
-				std::lock_guard<std::mutex> clk(cfg_mu_);
-				cfg_ = std::move(next);
-			}
-		}
+		next.models.erase(
+			std::remove_if(next.models.begin(), next.models.end(),
+			               [&](const RouterModelConfig &m) {
+				               return m.discovered && m.id == target_id;
+			               }),
+			next.models.end());
+		const int droprc = pool_->reload_config(next, &droperr);
 		if (droprc != 0) {
+			rlk.unlock();
 			send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
 			                    "delete_failed", "api_error",
 			                    droperr.empty() ? "failed to detach model before delete" : droperr,
 			                    cors.allow_origin, cors.vary);
 			return;
 		}
+		{
+			std::lock_guard<std::mutex> clk(cfg_mu_);
+			cfg_ = std::move(next);
+		}
 		/* If a request raced in right before reload_config(), the dropped slot remains draining:
 		 * restore catalog membership and return 409 instead of deleting files underneath it. */
 		const PoolStatusSnapshot post = pool_->snapshot();
 		for (const auto &sl : post.slots) {
 			if (sl.id == target_id) {
-				(void)refresh_discovered_catalog();
+				(void)refresh_discovered_catalog_locked();
+				rlk.unlock();
 				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
 				                    "model_busy", "conflict",
 				                    "model '" + target_id + "' is currently busy",
@@ -2058,8 +2093,9 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 
 	std::string rerr;
 	const int   rrc = remove_cached_model(cfg.models_dir, target_id, &rerr);
+	(void)refresh_discovered_catalog_locked();
+	rlk.unlock();
 	if (rrc == -ENOENT) {
-		(void)refresh_discovered_catalog();
 		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "model_not_found", "not_found_error",
 		                    "model '" + target_id + "' not found in cache",
@@ -2067,14 +2103,12 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 		return;
 	}
 	if (rrc != 0) {
-		(void)refresh_discovered_catalog();
 		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
 		                    "delete_failed", "api_error",
 		                    rerr.empty() ? "failed to delete cached model" : rerr,
 		                    cors.allow_origin, cors.vary);
 		return;
 	}
-	(void)refresh_discovered_catalog();
 	send_http_response(client_fd, 200, "application/json", "{}", cors.allow_origin, cors.vary);
 }
 
