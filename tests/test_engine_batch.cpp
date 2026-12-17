@@ -6315,6 +6315,126 @@ void test_batch_moe_expert_cache(bool cpu_only)
 	std::printf("[PASS] test_batch_moe_expert_cache (%s)\n", cpu_only ? "cpu" : "metal");
 }
 
+void test_layer_split_microbatch_pipeline(bool cpu_only)
+{
+	/* Verify CLI flag parsing for --no-layer-split-pipeline (CPU pass only). */
+	if (cpu_only) {
+		EngineOptions o;
+		CHECK(o.layer_split_pipeline, "layer_split_pipeline defaults to true");
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve";
+		char a1[] = "--no-layer-split-pipeline";
+		char *argv[] = {a0, a1};
+		int idx = 1;
+		CHECK(cli::try_parse_engine_flag(2, argv, idx, o, st) == 1,
+		      "--no-layer-split-pipeline parsed");
+		CHECK(!o.layer_split_pipeline, "--no-layer-split-pipeline disables pipeline");
+	}
+
+	const ArchKind arches[] = {ArchKind::Qwen3, ArchKind::Qwen35, ArchKind::Qwen35Moe};
+	const char *arch_names[] = {"qwen3", "qwen35", "qwen35moe"};
+
+	for (size_t ai = 0; ai < 3u; ++ai) {
+		const std::string path = write_tiny_model(
+			arches[ai], static_cast<uint32_t>(7100u + ai),
+			/*idx_topk=*/2u, /*idx_kpool=*/2u, /*with_mtp=*/false,
+			/*conv_k=*/4u, /*head_dim=*/16u, GgmlType::F32, /*n_trunk=*/4u);
+		ScopedTempFile cleanup(path);
+
+		auto run_concurrent = [&](bool pipeline_on, uint32_t n_reqs,
+		                          std::vector<std::vector<int32_t>> &out_toks,
+		                          LayerSplitPipeStats &out_stats) -> bool {
+			EngineOptions o{};
+			o.mode                 = ExecMode::LayerSplit;
+			o.first_gpu            = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+			o.second_gpu           = GpuChoice::Cpu;
+			o.split_layer          = 2u;
+			o.model_path           = path;
+			o.context_len          = 128u;
+			o.max_batch_size       = 4u;
+			o.prefix_cache_slots   = 0u;
+			o.layer_split_pipeline = pipeline_on;
+
+			DualGpuEngine eng;
+			std::string err;
+			if (eng.init(o, &err) != 0) {
+				std::fprintf(stderr, "init failed (%s): %s\n", arch_names[ai], err.c_str());
+				return false;
+			}
+			out_toks.assign(n_reqs, {});
+			std::vector<int> rcs(n_reqs, -1);
+			std::vector<std::mutex> mus(n_reqs);
+			std::vector<std::condition_variable> cvs(n_reqs);
+			std::vector<bool> done(n_reqs, false);
+
+			for (uint32_t r = 0; r < n_reqs; ++r) {
+				BatchSubmitItem it;
+				it.req.prompt_ids = {
+					static_cast<int32_t>(1 + (r * 3u) % 20u),
+					static_cast<int32_t>(4 + (r * 5u) % 20u),
+					static_cast<int32_t>(7 + (r * 7u) % 20u),
+					static_cast<int32_t>(11 + r),
+				};
+				it.req.max_tokens = 8u;
+				it.req.temperature = (r % 2u == 0u) ? 0.0f : 0.7f;
+				it.req.seed = 42u + r;
+				it.on_token = [&, r](int32_t tid, const std::string &) {
+					out_toks[r].push_back(tid);
+				};
+				it.on_done = [&, r](int rc, const RunStats &, const std::string &) {
+					std::lock_guard<std::mutex> lk(mus[r]);
+					rcs[r]  = rc;
+					done[r] = true;
+					cvs[r].notify_one();
+				};
+				if (eng.submit_batch_request(std::move(it)) != 0)
+					return false;
+			}
+			for (uint32_t step = 0; step < 256u; ++step) {
+				std::string serr;
+				const bool did_work = eng.step_batch(&serr);
+				if (!serr.empty()) {
+					std::fprintf(stderr, "step_batch failed (%s): %s\n", arch_names[ai],
+					             serr.c_str());
+					return false;
+				}
+				bool all_done = true;
+				for (uint32_t r = 0; r < n_reqs; ++r) {
+					std::lock_guard<std::mutex> lk(mus[r]);
+					if (!done[r])
+						all_done = false;
+				}
+				if (all_done || !did_work)
+					break;
+			}
+			out_stats = eng.layer_split_pipe_stats();
+			for (uint32_t r = 0; r < n_reqs; ++r) {
+				if (!done[r] || rcs[r] != 0 || out_toks[r].size() != 8u)
+					return false;
+			}
+			return true;
+		};
+
+		/* Test both odd (B=3: A=2, B=1) and even (B=4: A=2, B=2) micro-batch splits. */
+		for (uint32_t n_reqs : {3u, 4u}) {
+			std::vector<std::vector<int32_t>> ref_toks, pipe_toks;
+			LayerSplitPipeStats ref_st{}, pipe_st{};
+			CHECK(run_concurrent(/*pipeline_on=*/false, n_reqs, ref_toks, ref_st),
+			      "layer-split serial baseline succeeds");
+			CHECK(!ref_st.enabled && ref_st.microbatch_steps == 0u,
+			      "serial baseline reports pipeline disabled and 0 microbatch steps");
+			CHECK(run_concurrent(/*pipeline_on=*/true, n_reqs, pipe_toks, pipe_st),
+			      "layer-split microbatch pipeline succeeds");
+			CHECK(pipe_st.enabled && pipe_st.microbatch_steps > 0u,
+			      "microbatch pipeline enabled and records microbatch_steps > 0");
+			CHECK(pipe_toks == ref_toks,
+			      "layer-split 2-micro-batch tokens match serial baseline exactly");
+		}
+	}
+
+	std::printf("[PASS] test_layer_split_microbatch_pipeline (%s)\n", cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
@@ -6359,6 +6479,7 @@ int main()
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/true);
 	test_batch_dynamic_kv_grow_and_nvme_swap(/*cpu_only=*/true);
 	test_batch_moe_expert_cache(/*cpu_only=*/true);
+	test_layer_split_microbatch_pipeline(/*cpu_only=*/true);
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
 	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
@@ -6397,6 +6518,7 @@ int main()
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/false);
 	test_batch_dynamic_kv_grow_and_nvme_swap(/*cpu_only=*/false);
 	test_batch_moe_expert_cache(/*cpu_only=*/false);
+	test_layer_split_microbatch_pipeline(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

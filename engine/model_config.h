@@ -442,6 +442,15 @@ struct FitCalibrationHint {
 	uint32_t pd_min_prompt_tokens = 0u; /* 0 = uncalibrated; else [64, 4096] */
 };
 
+struct LayerSplitPipeStats {
+	bool enabled = false;
+	uint64_t microbatch_steps = 0u; /* LayerSplit decode steps run via 2-micro-batch overlap */
+	uint64_t solo_attempts = 0u;    /* Solo speculative primary lookaheads launched */
+	uint64_t solo_hits = 0u;        /* Lookahead matched secondary sample -> primary skipped */
+	uint64_t solo_misses = 0u;      /* Lookahead mismatched secondary sample */
+	uint64_t solo_rollbacks = 0u;   /* Primary KV/recurrent rollbacks (miss, EOS, cancel, interrupt) */
+};
+
 struct MoeCacheStats {
 	bool enabled = false;
 	MoeColdTier cold_tier = MoeColdTier::Auto;

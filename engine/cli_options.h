@@ -254,6 +254,11 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 	    (std::strcmp(env_disagg, "1") == 0 || std::strcmp(env_disagg, "true") == 0)) {
 		opts.allow_auto_disagg = true;
 	}
+	if (const char *env_nolsp = std::getenv("CINDER_NO_LAYER_SPLIT_PIPELINE");
+	    env_nolsp &&
+	    (std::strcmp(env_nolsp, "1") == 0 || std::strcmp(env_nolsp, "true") == 0)) {
+		opts.layer_split_pipeline = false;
+	}
 	if (const char *env_pcdir = std::getenv("CINDER_PREFIX_CACHE_DIR"); env_pcdir && env_pcdir[0] != '\0')
 		opts.prefix_cache_dir = env_pcdir;
 	if (const char *env_swdir = std::getenv("CINDER_KV_SWAP_DIR");
@@ -408,6 +413,10 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--no-auto-disagg") {
 		opts.allow_auto_disagg = false;
+		return 1;
+	}
+	if (arg == "--no-layer-split-pipeline") {
+		opts.layer_split_pipeline = false;
 		return 1;
 	}
 	if (arg == "--split-layer") {
