@@ -19,6 +19,8 @@
 #define CINDER_CLI_ROUTER_H
 
 #include "cli/cinder_device_pool.h"
+#include "cli/cinder_models.h"
+#include "cli/cinder_ollama_store.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router_config.h"
 
@@ -59,6 +61,12 @@ struct RouterCliOverrides {
 	bool                        no_discover_cache = false;
 	bool                        allow_auto_pull   = false;
 };
+using PullModelFn = std::function<int(const PullModelOptions &,
+                                      const PullProgressCallback &,
+                                      CachedModel *,
+                                      std::vector<std::string> *,
+                                      std::string *)>;
+
 struct RouterServerOptions {
 	RouterConfig config;
 	std::string  api_key;
@@ -70,6 +78,7 @@ struct RouterServerOptions {
 	bool         allow_auto_pull          = false;
 	bool         enable_daemon_telemetry  = true;
 	std::optional<RouterCliOverrides> cli_overrides;
+	PullModelFn  pull_model_fn; /* optional test override; defaults to pull_hf_model() */
 };
 
 
@@ -148,6 +157,23 @@ private:
 				   const std::string &prune_resp_id);
 
 	RouterConfig copy_config() const;
+	int refresh_discovered_catalog_locked(std::string *err = nullptr); /* caller holds reload_mu_ */
+	int refresh_discovered_catalog(std::string *err = nullptr);
+	bool name_collides_with_base_catalog(const RouterConfig &cfg, std::string_view name) const;
+	bool resolve_custom_or_router_model(const RouterConfig &cfg,
+	                                    std::string_view requested,
+	                                    const RouterModelConfig *&out_model,
+	                                    std::optional<RouterProfile> &out_profile,
+	                                    std::vector<std::string> &out_adapters,
+	                                    std::optional<CustomOllamaModel> *out_custom = nullptr) const;
+	void handle_ollama_pull(int client_fd, const CorsPolicy &cors, const std::string &body);
+	void handle_ollama_delete(int client_fd, const CorsPolicy &cors, const std::string &body);
+	void handle_ollama_copy(int client_fd, const CorsPolicy &cors, const std::string &body);
+	void handle_ollama_create(int client_fd, const CorsPolicy &cors, const std::string &body);
+	void handle_ollama_custom_show(int client_fd,
+	                               const CorsPolicy &cors,
+	                               const CustomOllamaModel &cm,
+	                               const RouterModelConfig &base);
 
 	InstallPaths                   paths_;
 	RouterServerOptions            opts_;
@@ -167,6 +193,11 @@ private:
 	RouterConfig       cfg_;
 
 	std::unique_ptr<DevicePoolManager> pool_;
+	std::unique_ptr<OllamaModelStore>  ollama_store_;
+	std::mutex                         lifecycle_mu_;
+	std::mutex                         api_pull_mu_;
+	std::set<std::string>              active_api_pulls_;
+	std::set<std::string>              active_api_deletes_;
 
 	int               listen_fd_   = -1;
 	int               wake_pipe_[2] = {-1, -1};

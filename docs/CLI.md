@@ -31,6 +31,20 @@ cinder chat owner/vision-model --image photo.png --prompt "What is in this pictu
 cinder chat owner/vision-model --video clip.mp4 --prompt "What happens in this video?"
 ```
 
+### Ollama Model Lifecycle in Router Mode
+
+`cinder serve --router` gives Ollama clients the same model management as `ollama`: `POST /api/pull`, `DELETE /api/delete`, `POST /api/copy`, and `POST /api/create`, plus per-request `keep_alive` on `/api/chat`, `/api/generate`, `/api/embed`, and `/api/embeddings` and an `expires_at` timestamp on `GET /api/ps`. Endpoint details, request fields, and status codes are in [docs/SERVER.md](SERVER.md#ollama-model-lifecycle-router-mode); single-model `cinder serve` answers the management routes with HTTP `501`.
+
+```sh
+curl http://127.0.0.1:18080/api/pull -d '{"model": "owner/model-gguf:Q4_K_M"}'
+curl http://127.0.0.1:18080/api/create -d '{"model": "coder-terse", "from": "coder", "system": "Answer briefly.", "parameters": {"temperature": 0.2}}'
+curl -X DELETE http://127.0.0.1:18080/api/delete -d '{"model": "coder-terse"}'
+```
+
+- **Shared download path:** `/api/pull` accepts the same `owner/repo[@rev][:quant]` references as `cinder pull` and stores the files under the same `models_dir`, so a model pulled through either route is available to both. When the download finishes, the router refreshes its discovered-cache catalog live; the model appears in `/v1/models` and `/api/tags` without a reload or restart. Concurrent pulls of the same reference return `409`.
+- **Custom overlays:** `/api/copy` and `/api/create` store a system prompt, template, named LoRA adapters, and sampling defaults on top of an existing model without copying weights. They persist in `<models_dir>/.cinder-ollama-models.json` (mode `0600`).
+- **Deletion semantics:** `DELETE /api/delete` removes a custom overlay (its base model is untouched) or an auto-discovered cached model, unloading it first if it is idle. Models declared as `[[models]]` entries in `router.toml` are protected and return `409`, as do models that custom overlays still depend on, pinned or busy models, and models with a pull in progress.
+
 ## Single-Shot Inference & Kernel Tuning (`infer`)
 
 ```sh

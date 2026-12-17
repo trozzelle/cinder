@@ -1615,6 +1615,63 @@ void test_chat_auto_pull_managed_mode()
 }
 
 
+static void dummy_sighup_sentinel(int) {}
+
+static void test_pull_hf_model_validation_and_cancel()
+{
+	assert(cinder::cli::normalize_hf_pull_key("Owner/Repo", "Q4_K_M.gguf") == "owner/repo:q4_k_m");
+	assert(cinder::cli::normalize_hf_pull_key("owner/repo", "Q4_K_M") == "owner/repo:q4_k_m");
+	assert(cinder::cli::normalize_hf_pull_key("Owner/Repo", "") == "owner/repo");
+
+	cinder::cli::PullModelOptions o;
+	assert(!o.install_signal_handlers);
+	o.models_dir = "/tmp/cinder-pull-hf-unused";
+	for (const char *bad : {"../etc/passwd", ""}) {
+		o.repo_spec = bad;
+		std::string err;
+		bool called = false;
+		int rc = cinder::cli::pull_hf_model(o, [&](const cinder::cli::PullProgressEvent &) {
+			called = true;
+			return true;
+		}, nullptr, nullptr, &err);
+		assert(rc == -EINVAL);
+		assert(!called);
+	}
+	/* Library pull_hf_model with a token must not clobber process signal handlers. */
+	struct sigaction sa{};
+	struct sigaction prev{};
+	sa.sa_handler = dummy_sighup_sentinel;
+	sigemptyset(&sa.sa_mask);
+	assert(::sigaction(SIGHUP, &sa, &prev) == 0);
+	o.repo_spec = "owner/repo";
+	o.token     = "hf_sentinel_token_no_sighup_clobber";
+	std::string first;
+	int rc = cinder::cli::pull_hf_model(o, [&](const cinder::cli::PullProgressEvent &ev) {
+		struct sigaction during{};
+		assert(::sigaction(SIGHUP, nullptr, &during) == 0);
+		assert(during.sa_handler == dummy_sighup_sentinel);
+		first = ev.status;
+		return false;
+	});
+	struct sigaction after{};
+	assert(::sigaction(SIGHUP, nullptr, &after) == 0);
+	assert(after.sa_handler == dummy_sighup_sentinel);
+	::sigaction(SIGHUP, &prev, nullptr);
+	assert(rc == -ECANCELED);
+	assert(first == "pulling manifest");
+
+	/* should_cancel stops pull before emitting progress. */
+	bool saw_progress = false;
+	o.should_cancel = []() { return true; };
+	rc = cinder::cli::pull_hf_model(o, [&](const cinder::cli::PullProgressEvent &) {
+		saw_progress = true;
+		return true;
+	});
+	assert(rc == -ECANCELED);
+	assert(!saw_progress);
+	std::printf("  [PASS] pull_hf_model rejects invalid refs, keeps signal handlers, and honors cancellation\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1636,6 +1693,7 @@ int main()
 	test_chat_no_pull_flag_parsing();
 	test_resolve_or_pull_model_arg();
 	test_chat_auto_pull_managed_mode();
+	test_pull_hf_model_validation_and_cancel();
 	std::printf("All Cinder CLI models & chat tests PASSED.\n");
 	return 0;
 }

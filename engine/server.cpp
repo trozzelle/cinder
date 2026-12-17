@@ -4986,12 +4986,20 @@ void CinderServer::handle_connection(int fd)
 		const bool post_route = req.path == "/api/show" || req.path == "/api/chat" ||
 		                        req.path == "/api/generate" || req.path == "/api/embed" ||
 		                        req.path == "/api/embeddings";
-		if (!get_route && !post_route) {
+		const bool router_only_post =
+			req.path == "/api/pull" || req.path == "/api/copy" || req.path == "/api/create";
+		const bool router_only_delete = (req.path == "/api/delete");
+		if (!get_route && !post_route && !router_only_post && !router_only_delete) {
 			send_ollama_error(fd, 404, "unknown endpoint: " + req.path);
 			return;
 		}
-		if (!require_method(get_route ? "GET" : "POST"))
+		if (!require_method(get_route ? "GET" : (router_only_delete ? "DELETE" : "POST")))
 			return;
+		if (router_only_post || router_only_delete) {
+			send_ollama_error(fd, 501,
+			                  req.path + " requires router mode (cinder serve --router)");
+			return;
+		}
 		if (req.path == "/api/version")
 			send_http_response(fd, 200, "application/json",
 			                   format_ollama_version(ollama_default_version()));

@@ -1531,6 +1531,46 @@ void merge_cached_models(RouterConfig &cfg, RouteLines &routes)
 	}
 }
 
+void apply_router_model_defaults(RouterConfig &cfg)
+{
+	/* [router] SSD prefix-cache cap is global across the shared directory so no single model can
+	 * shrink another model's quota; individual models opt out via `prefix_cache_disk = false`. */
+	for (RouterModelConfig &m : cfg.models) {
+		if (m.weights.empty() && !cfg.weights.empty())
+			m.weights = cfg.weights;
+		const bool opted_out = m.prefix_cache_disk.has_value() && !*m.prefix_cache_disk;
+		if (opted_out || cfg.prefix_cache_disk_mb == 0u) {
+			m.prefix_cache_disk_mb = std::nullopt;
+			m.prefix_cache_dir.clear();
+			m.prefix_cache_disk_writes_gb = std::nullopt;
+			m.cache_history_spacing       = std::nullopt;
+			continue;
+		}
+		m.prefix_cache_disk_mb = cfg.prefix_cache_disk_mb;
+		if (!cfg.prefix_cache_dir.empty())
+			m.prefix_cache_dir = cfg.prefix_cache_dir;
+		m.prefix_cache_disk_writes_gb = cfg.prefix_cache_disk_writes_gb;
+		if (!m.cache_history_spacing)
+			m.cache_history_spacing = cfg.cache_history_spacing;
+	}
+
+	for (RouterModelConfig &m : cfg.models) {
+		const bool opted_out = m.kv_swap_disk.has_value() && !*m.kv_swap_disk;
+		if (opted_out || cfg.kv_swap_disk_mb == 0u) {
+			m.kv_swap_ram_mb = std::nullopt;
+			m.kv_swap_disk_mb = std::nullopt;
+			m.kv_swap_dir.clear();
+			m.kv_swap_disk_writes_gb = std::nullopt;
+			continue;
+		}
+		m.kv_swap_ram_mb = cfg.kv_swap_ram_mb;
+		m.kv_swap_disk_mb = cfg.kv_swap_disk_mb;
+		if (!cfg.kv_swap_dir.empty())
+			m.kv_swap_dir = cfg.kv_swap_dir;
+		m.kv_swap_disk_writes_gb = cfg.kv_swap_disk_writes_gb;
+	}
+}
+
 /* Absolute directory holding `toml_path` ("" for the empty path). */
 std::string config_directory(const std::string &toml_path)
 {
@@ -1903,45 +1943,28 @@ int load_router_config(const std::string &toml_path,
 	if (cfg.discover_cache)
 		merge_cached_models(cfg, routes);
 
-	/* [router] SSD prefix-cache cap is global across the shared directory so no single model can
-	 * shrink another model's quota; individual models opt out via `prefix_cache_disk = false`. */
-	for (RouterModelConfig &m : cfg.models) {
-		if (m.weights.empty() && !cfg.weights.empty())
-			m.weights = cfg.weights;
-		const bool opted_out = m.prefix_cache_disk.has_value() && !*m.prefix_cache_disk;
-		if (opted_out || cfg.prefix_cache_disk_mb == 0u) {
-			m.prefix_cache_disk_mb = std::nullopt;
-			m.prefix_cache_dir.clear();
-			m.prefix_cache_disk_writes_gb = std::nullopt;
-			m.cache_history_spacing       = std::nullopt;
-			continue;
-		}
-		m.prefix_cache_disk_mb = cfg.prefix_cache_disk_mb;
-		if (!cfg.prefix_cache_dir.empty())
-			m.prefix_cache_dir = cfg.prefix_cache_dir;
-		m.prefix_cache_disk_writes_gb = cfg.prefix_cache_disk_writes_gb;
-		if (!m.cache_history_spacing)
-			m.cache_history_spacing = cfg.cache_history_spacing;
-	}
-
-	for (RouterModelConfig &m : cfg.models) {
-		const bool opted_out = m.kv_swap_disk.has_value() && !*m.kv_swap_disk;
-		if (opted_out || cfg.kv_swap_disk_mb == 0u) {
-			m.kv_swap_ram_mb = std::nullopt;
-			m.kv_swap_disk_mb = std::nullopt;
-			m.kv_swap_dir.clear();
-			m.kv_swap_disk_writes_gb = std::nullopt;
-			continue;
-		}
-		m.kv_swap_ram_mb = cfg.kv_swap_ram_mb;
-		m.kv_swap_disk_mb = cfg.kv_swap_disk_mb;
-		if (!cfg.kv_swap_dir.empty())
-			m.kv_swap_dir = cfg.kv_swap_dir;
-		m.kv_swap_disk_writes_gb = cfg.kv_swap_disk_writes_gb;
-	}
+	apply_router_model_defaults(cfg);
 
 	out = std::move(cfg);
 	return 0;
+}
+
+void refresh_discovered_models_in_config(RouterConfig &cfg)
+{
+	cfg.models.erase(
+		std::remove_if(cfg.models.begin(), cfg.models.end(),
+		               [](const RouterModelConfig &m) { return m.discovered; }),
+		cfg.models.end());
+	if (!cfg.discover_cache || cfg.models_dir.empty())
+		return;
+	RouteLines routes;
+	for (const auto &m : cfg.models) {
+		routes.emplace(m.id, m.line);
+		for (const auto &a : m.aliases)
+			routes.emplace(a, m.line);
+	}
+	merge_cached_models(cfg, routes);
+	apply_router_model_defaults(cfg);
 }
 
 bool resolve_router_model_name(const RouterConfig &cfg, std::string_view requested,

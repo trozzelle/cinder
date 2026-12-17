@@ -214,6 +214,9 @@ int load_router_config(const std::string &toml_path,
 		       RouterConfig &out,
 		       std::string *err = nullptr);
 
+/* Re-scan cfg.models_dir and refresh discovered (non-explicit) model entries in place. */
+void refresh_discovered_models_in_config(RouterConfig &cfg);
+
 /*
  * Resolve the "model" a client sent: an `id` or alias selects the model itself; "<name>:<profile>"
  * selects the model plus one of its profiles. On success out_model is never null and out_profile
