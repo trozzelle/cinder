@@ -1483,4 +1483,36 @@ int MlxSafetensorsStore::materialize_bundle(const TensorView &tv,
 	return materialize_recipe_bundle(recipes_[it->second], plane_scratch, out, err);
 }
 
+int MlxSafetensorsStore::materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+                                                  std::vector<std::vector<uint8_t>> &plane_scratch,
+                                                  WeightBundle &out, std::string *err) const
+{
+	plane_scratch.clear();
+	out = WeightBundle{};
+	auto it = recipe_index_.find(tv.name);
+	if (it == recipe_index_.end()) {
+		set_err(err, "tensor not found in MlxSafetensorsStore: " + tv.name);
+		return -ENOENT;
+	}
+	const TensorRecipe &rec = recipes_[it->second];
+	if (rec.transform == TransformKind::StackedExperts) {
+		if (expert_id >= rec.expert_recipes.size()) {
+			set_err(err, "expert_id out of range in MlxSafetensorsStore: " + tv.name);
+			return -EINVAL;
+		}
+		int rc = materialize_recipe_bundle(rec.expert_recipes[expert_id], plane_scratch,
+		                                   out, err);
+		if (rc != 0)
+			return rc;
+		const uint32_t np = rec.view.bundle.n_planes;
+		if (out.n_planes != np)
+			return -EINVAL;
+		for (uint32_t p = 0u; p < np; p++)
+			out.planes[p].expert_stride = rec.view.bundle.planes[p].expert_stride;
+		out.materialized = true;
+		return 0;
+	}
+	return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out, err);
+}
+
 } /* namespace cinder */

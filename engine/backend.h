@@ -546,6 +546,10 @@ public:
 	}
 	virtual void     truncate_slot_kv_blocks(uint32_t /*slot_id*/, uint32_t /*keep_blocks*/) {}
 	virtual KvPoolStats kv_pool_stats() const { return KvPoolStats{}; }
+	virtual MoeCacheStats moe_cache_stats() const
+	{
+		return MoeCacheStats{};
+	}
 	virtual bool     is_portable_pure_kv() const { return false; }
 	virtual uint32_t max_slots() const { return 1u; }
 	virtual void     reset_state() = 0;

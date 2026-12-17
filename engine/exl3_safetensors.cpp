@@ -940,4 +940,68 @@ int Exl3SafetensorsStore::materialize_bundle(const TensorView &tv,
 	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
 }
 
+int Exl3SafetensorsStore::materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+                                                   std::vector<std::vector<uint8_t>> &plane_scratch,
+                                                   WeightBundle &out, std::string *err) const
+{
+	plane_scratch.clear();
+	out = WeightBundle{};
+	auto it = recipe_index_.find(tv.name);
+	if (it == recipe_index_.end()) {
+		set_err(err, "tensor not found in Exl3SafetensorsStore: " + tv.name);
+		return -ENOENT;
+	}
+	const TensorRecipe &rec = recipes_[it->second];
+	if (rec.transform == TransformKind::Exl3Experts) {
+		if (expert_id >= rec.experts.size()) {
+			set_err(err, "expert_id out of range in Exl3SafetensorsStore: " + tv.name);
+			return -EINVAL;
+		}
+		out = rec.view.bundle;
+		if (out.n_planes != 3u || out.format != WeightFormat::Exl3) {
+			set_err(err, "invalid Exl3 bundle for '" + rec.view.name + "'");
+			return -EINVAL;
+		}
+		const Exl3Info &first = rec.experts.front().info;
+		const Exl3Source &ex = rec.experts[expert_id];
+
+		/* Plane 0 (trellis): zero-copy direct mmap view for this expert. */
+		out.planes[0].data = ex.trellis.data;
+		out.planes[0].nbytes = ex.trellis.nbytes;
+
+		/* Planes 1 (suh) & 2 (svh): zero-copy if modern F16, else unpack only this expert. */
+		const size_t suh_bytes = static_cast<size_t>(first.K) * 2u;
+		const size_t svh_bytes = static_cast<size_t>(first.N_pad) * 2u;
+		if (ex.info.suh_legacy || ex.info.svh_legacy)
+			plane_scratch.resize(3u);
+
+		if (ex.info.suh_legacy) {
+			plane_scratch[1].resize(suh_bytes);
+			unpack_signs_f16(ex.suh.data, first.K, plane_scratch[1].data());
+			out.planes[1].data = plane_scratch[1].data();
+			out.planes[1].nbytes = suh_bytes;
+		} else {
+			if (ex.suh.nbytes != suh_bytes)
+				return -EINVAL;
+			out.planes[1].data = ex.suh.data;
+			out.planes[1].nbytes = suh_bytes;
+		}
+
+		if (ex.info.svh_legacy) {
+			plane_scratch[2].resize(svh_bytes);
+			unpack_signs_f16(ex.svh.data, first.N_pad, plane_scratch[2].data());
+			out.planes[2].data = plane_scratch[2].data();
+			out.planes[2].nbytes = svh_bytes;
+		} else {
+			if (ex.svh.nbytes != svh_bytes)
+				return -EINVAL;
+			out.planes[2].data = ex.svh.data;
+			out.planes[2].nbytes = svh_bytes;
+		}
+		out.materialized = true;
+		return 0;
+	}
+	return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out, err);
+}
+
 } /* namespace cinder */

@@ -1578,4 +1578,76 @@ int AwqGptqSafetensorsStore::materialize_bundle(const TensorView &tv,
 	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
 }
 
+int AwqGptqSafetensorsStore::materialize_expert_slice(
+	const TensorView &tv, uint32_t expert_id, std::vector<std::vector<uint8_t>> &plane_scratch,
+	WeightBundle &out, std::string *err) const
+{
+	plane_scratch.clear();
+	out = WeightBundle{};
+	auto it = recipe_index_.find(tv.name);
+	if (it == recipe_index_.end()) {
+		set_err(err, "tensor not found in AwqGptqSafetensorsStore: " + tv.name);
+		return -ENOENT;
+	}
+	const TensorRecipe &rec = recipes_[it->second];
+	if (rec.transform == TransformKind::StackedExperts) {
+		if (expert_id >= rec.expert_recipes.size()) {
+			set_err(err,
+			        "expert_id out of range in AwqGptqSafetensorsStore: " + tv.name);
+			return -EINVAL;
+		}
+		const uint32_t np = rec.view.bundle.n_planes;
+		if (np == 0u || np > kMaxWeightPlanes)
+			return -EINVAL;
+		const bool stacked_has_gidx = (rec.view.format == WeightFormat::AwqGptq) &&
+		                              awq_gptq_has_g_idx(rec.view.bundle.format_flags);
+		const uint32_t gp = stacked_has_gidx
+		                            ? awq_gptq_g_idx_plane(rec.view.bundle.format_flags)
+		                            : kMaxWeightPlanes;
+		const uint32_t base_np = stacked_has_gidx ? (np - 1u) : np;
+
+		WeightBundle eb{};
+		int rc = materialize_recipe_bundle(rec.expert_recipes[expert_id], plane_scratch, eb,
+		                                   err);
+		if (rc != 0)
+			return rc;
+		if (eb.n_planes < base_np)
+			return -EINVAL;
+
+		out = rec.view.bundle;
+		out.materialized = true;
+		for (uint32_t p = 0u; p < base_np; p++) {
+			if (!eb.planes[p].data && eb.planes[p].nbytes > 0u)
+				return -EINVAL;
+			out.planes[p].data = eb.planes[p].data;
+			out.planes[p].nbytes = eb.planes[p].nbytes;
+		}
+		if (stacked_has_gidx) {
+			if (awq_gptq_has_g_idx(eb.format_flags)) {
+				const uint32_t egp = awq_gptq_g_idx_plane(eb.format_flags);
+				if (egp >= eb.n_planes || !eb.planes[egp].data)
+					return -EINVAL;
+				out.planes[gp].data = eb.planes[egp].data;
+				out.planes[gp].nbytes = eb.planes[egp].nbytes;
+			} else {
+				const uint32_t K = static_cast<uint32_t>(rec.view.dims[0]);
+				const uint32_t gs = rec.view.bundle.group_size;
+				if (plane_scratch.size() <= gp)
+					plane_scratch.resize(gp + 1u);
+				plane_scratch[gp].resize(static_cast<size_t>(K) * 4u);
+				for (uint32_t k = 0u; k < K; k++) {
+					const int32_t g = static_cast<int32_t>(k / gs);
+					std::memcpy(plane_scratch[gp].data() +
+					                    static_cast<size_t>(k) * 4u,
+					            &g, sizeof(g));
+				}
+				out.planes[gp].data = plane_scratch[gp].data();
+				out.planes[gp].nbytes = plane_scratch[gp].size();
+			}
+		}
+		return 0;
+	}
+	return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out, err);
+}
+
 } /* namespace cinder */
