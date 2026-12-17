@@ -151,6 +151,30 @@ void test_plist_renderers()
 	assert(p_serve.find("<key>MACRDNA_SOCKET</key>") != std::string::npos);
 	assert(p_serve.find("<string>/tmp/macrdnad.sock</string>") != std::string::npos);
 	assert(p_serve.find("<string>/tmp/CinderLogs/cinder-serve.log</string>") != std::string::npos);
+	/* launchd restarts the server when its GPU watchdog trips and exits. */
+	assert(p_serve.find("<string>--gpu-watchdog-exit</string>") != std::string::npos);
+
+	/* The caller's own watchdog choice is never overridden. */
+	for (const std::vector<std::string> &extra :
+	     {std::vector<std::string>{"--no-gpu-watchdog-exit"},
+	      std::vector<std::string>{"--gpu-watchdog-exit"},
+	      std::vector<std::string>{"--gpu-watchdog-sec", "0"}}) {
+		ServiceInstallConfig wd_cfg = cfg;
+		wd_cfg.extra_server_args = extra;
+		const std::string p_wd = render_cinder_serve_plist(paths, wd_cfg, logs_dir);
+		size_t exits = 0u;
+		for (size_t pos = p_wd.find("<string>--gpu-watchdog-exit</string>");
+		     pos != std::string::npos;
+		     pos = p_wd.find("<string>--gpu-watchdog-exit</string>", pos + 1u))
+			++exits;
+		assert(exits == (extra[0] == "--gpu-watchdog-exit" ? 1u : 0u));
+	}
+	{
+		ServiceInstallConfig wd_cfg = cfg;
+		wd_cfg.extra_server_args = {"--gpu-watchdog-sec", "30"};
+		assert(render_cinder_serve_plist(paths, wd_cfg, logs_dir)
+		               .find("<string>--gpu-watchdog-exit</string>") != std::string::npos);
+	}
 
 	/* 1b. com.cinder.serve in Metal-only mode invokes cinder-serve directly without waiting on macrdnad */
 	ServiceInstallConfig metal_cfg = cfg;

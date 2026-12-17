@@ -687,6 +687,17 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 		serve_flags.push_back(std::to_string(cfg.listen_port));
 		for (const auto &extra : cfg.extra_server_args)
 			serve_flags.push_back(extra);
+		/* launchd (KeepAlive) restarts a server whose GPU watchdog tripped; the caller's own watchdog flags win. */
+		bool watchdog_choice = false;
+		for (size_t i = 0u; i < cfg.extra_server_args.size(); ++i) {
+			const std::string &a = cfg.extra_server_args[i];
+			if (a == "--gpu-watchdog-exit" || a == "--no-gpu-watchdog-exit" ||
+			    (a == "--gpu-watchdog-sec" && i + 1u < cfg.extra_server_args.size() &&
+			     cfg.extra_server_args[i + 1u] == "0"))
+				watchdog_choice = true;
+		}
+		if (!watchdog_choice)
+			serve_flags.push_back("--gpu-watchdog-exit");
 
 		if (engine_args_require_hip(serve_flags)) {
 			std::string stat_bin = find_macrdna_stat();

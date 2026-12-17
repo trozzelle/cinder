@@ -1657,6 +1657,12 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 
 	if (m.max_batch_size)
 		add("--max-batch-size", std::to_string(*m.max_batch_size));
+	/* The router supervises children, so a tripped watchdog makes the child exit (75) and get respawned rather
+	 * than linger degraded; 0 turns the watchdog (and with it the exit) off. */
+	if (m.gpu_watchdog_sec)
+		add("--gpu-watchdog-sec", std::to_string(*m.gpu_watchdog_sec));
+	if (!m.gpu_watchdog_sec || *m.gpu_watchdog_sec > 0u)
+		a.push_back("--gpu-watchdog-exit");
 	if (m.kv_type_k)
 		add("--kv-type-k", kv_cache_type_name(*m.kv_type_k));
 	if (m.kv_type_v)

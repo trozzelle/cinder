@@ -940,6 +940,133 @@ void test_wake_on_every_inference_endpoint(const fs::path &model)
 	std::printf("[PASS] wake_on_every_inference_endpoint (chat, completions, embeddings, messages, responses reload a dormant engine)\n");
 }
 
+/* A dispatch silent for longer than --gpu-watchdog-sec degrades the server: /health, /v1/status and /metrics say so,
+ * inference is refused rather than queued behind the wedged worker, and --gpu-watchdog-exit asks for exit status 75. */
+void test_gpu_watchdog_degraded_and_exit(const fs::path &model)
+{
+	std::atomic<int> exit_calls{0};
+	std::atomic<int> exit_code{-1};
+	ServerOptions so = base_opts(model);
+	so.gpu_watchdog_sec = 1u;
+	so.gpu_watchdog_poll_ms = 25u;
+	so.gpu_watchdog_exit = true;
+	so.gpu_watchdog_exit_fn = [&](int code) {
+		exit_code.store(code);
+		exit_calls.fetch_add(1);
+	};
+
+	CinderServer srv;
+	std::string err;
+	CHECK(start_ready(srv, so, err), err);
+	const uint16_t port = srv.bound_port();
+
+	{
+		const JsonValue j = parse_json(call(port, "GET", "/v1/status").body);
+		const JsonValue *en = status_field(j, "watchdog_enabled");
+		const JsonValue *to = status_field(j, "watchdog_timeout_sec");
+		const JsonValue *tr = status_field(j, "watchdog_tripped");
+		CHECK(en && en->is_bool() && en->as_bool(),
+		      "the watchdog must be reported enabled");
+		CHECK(to && to->as_int() == 1, "the configured timeout must be reported");
+		CHECK(tr && tr->is_bool() && !tr->as_bool(),
+		      "a healthy server must not report a trip");
+	}
+	CHECK(chat(port).status == 200, "a healthy server must serve inference");
+	CHECK(exit_calls.load() == 0, "no trip while dispatches keep making progress");
+
+	/* Park the worker inside an exclusive engine task, well past the 1 s timeout, until the checks are done. */
+	std::atomic<bool> stall_release{false};
+	std::thread staller([&]() {
+		std::string terr;
+		(void)srv.run_engine_task(
+			[&](DualGpuEngine &, std::string *) -> int {
+				for (int i = 0; i < 300 && !stall_release.load(); ++i)
+					usleep(50000);
+				return 0;
+			},
+			&terr);
+	});
+	struct StallGuard {
+		std::atomic<bool> &release;
+		std::thread &t;
+		~StallGuard()
+		{
+			release.store(true);
+			if (t.joinable())
+				t.join();
+		}
+	} stall_guard{stall_release, staller};
+
+	CHECK(wait_until(10000, [&]() { return exit_calls.load() > 0; }),
+	      "the watchdog must trip on a stalled dispatch");
+	CHECK(exit_code.load() == 75, "--gpu-watchdog-exit must exit with status 75");
+
+	{
+		const HttpResult r = call(port, "GET", "/health");
+		const JsonValue j = parse_json(r.body);
+		CHECK(r.status == 503, "/health must be 503 while degraded: " + r.head);
+		CHECK(json_str(j.find("status")) == "degraded", "/health status: " + r.body);
+		CHECK(json_str(j.find("model")) == "idle-q35",
+		      "/health names the model: " + r.body);
+		CHECK(json_str(j.find("error")).find("gpu watchdog tripped") != std::string::npos,
+		      "/health explains the trip: " + r.body);
+	}
+	{
+		const JsonValue j = parse_json(call(port, "GET", "/v1/status").body);
+		CHECK(json_str(status_field(j, "phase")) == "degraded", "/v1/status phase");
+		const JsonValue *tr = status_field(j, "watchdog_tripped");
+		const JsonValue *tt = status_field(j, "watchdog_trips_total");
+		const JsonValue *st = status_field(j, "watchdog_stall_ms");
+		CHECK(tr && tr->is_bool() && tr->as_bool(), "/v1/status must report the trip");
+		CHECK(tt && tt->as_int() == 1, "exactly one trip per stalled dispatch");
+		CHECK(st && st->as_int() >= 1000, "the stall must be at least the timeout");
+		CHECK(json_str(status_field(j, "watchdog_op")) == "exclusive",
+		      "the stalled op must be named");
+	}
+	{
+		const HttpResult r = call(port, "GET", "/metrics");
+		CHECK(r.body.find("# TYPE cinder_serve_watchdog_trips_total counter") !=
+		              std::string::npos,
+		      "trips TYPE line");
+		CHECK(r.body.find("cinder_serve_watchdog_trips_total 1\n") != std::string::npos,
+		      "trips counter value");
+		CHECK(r.body.find("# TYPE cinder_serve_watchdog_tripped gauge") !=
+		              std::string::npos,
+		      "tripped TYPE line");
+		CHECK(r.body.find("cinder_serve_watchdog_tripped 1\n") != std::string::npos,
+		      "tripped gauge value");
+	}
+	{
+		/* Refused outright, not queued behind the wedged worker. */
+		const HttpResult r = chat(port);
+		CHECK(r.status == 503 && r.body.find("server degraded") != std::string::npos,
+		      "inference must be refused while degraded: " + r.head + " " +
+		              r.body.substr(0u, 200u));
+		CHECK(call(port, "POST", "/v1/embeddings", R"({"model":"idle-q35","input":"abc"})")
+		                      .status == 503,
+		      "embeddings must be refused while degraded");
+		CHECK(release(port).status == 503, "a degraded server must not be released");
+	}
+
+	/* The dispatch comes back: degraded stays sticky and the trip is not counted twice. */
+	stall_release.store(true);
+	staller.join();
+	usleep(150000);
+	CHECK(health(port).status == "degraded" && health(port).code == 503,
+	      "degraded is sticky until restart");
+	CHECK(chat(port).status == 503,
+	      "inference stays refused after the stalled dispatch returns");
+	CHECK(exit_calls.load() == 1, "the exit hook runs once per trip");
+	{
+		const JsonValue j = parse_json(call(port, "GET", "/v1/status").body);
+		const JsonValue *tt = status_field(j, "watchdog_trips_total");
+		CHECK(tt && tt->as_int() == 1, "trip counter is monotonic");
+	}
+	stop_or_exit(srv, "gpu watchdog degraded");
+	std::printf("[PASS] gpu_watchdog_degraded_and_exit (503 degraded health, status, metrics, "
+	            "refused inference, exit 75)\n");
+}
+
 void test_concurrent_requests_share_one_wake(const fs::path &model)
 {
 	CinderServer srv;
@@ -1888,6 +2015,7 @@ int main(int argc, char **argv)
 	test_memory_release_lifecycle(model, tmp_dir);
 	test_wake_on_every_inference_endpoint(model);
 	test_keep_awake_lifecycle(model);
+	test_gpu_watchdog_degraded_and_exit(model);
 	test_concurrent_requests_share_one_wake(model);
 	test_release_refused_while_generating(model);
 	test_scope_across_dormant_cycle(model);

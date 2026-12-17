@@ -1560,6 +1560,7 @@ void test_child_args()
 	                                                 "8192",
 	                                                 "--max-batch-size",
 	                                                 "2",
+	                                                 "--gpu-watchdog-exit",
 	                                                 "--kv-type-k",
 	                                                 "q8_0",
 	                                                 "--prefix-cache-mb",
@@ -1648,6 +1649,45 @@ void test_child_args()
 	}
 
 	std::printf("  [PASS] build_child_serve_args: explicit placement flags, router-owned flags, overrides\n");
+}
+
+void test_child_args_gpu_watchdog()
+{
+	FitPlan plan;
+	plan.chosen_mode = FitExecMode::SingleMetal;
+	plan.resolved_context_len = 4096u;
+	auto count_flag = [](const std::vector<std::string> &args, const char *flag) {
+		return std::count(args.begin(), args.end(), flag);
+	};
+
+	RouterModelConfig m;
+	m.id = "qwen";
+	m.model_path = "/models/qwen.gguf";
+
+	/* Unset: the engine's default timeout applies, and the child exits on a trip so the router respawns it. */
+	{
+		const auto a = build_child_serve_args(m, plan, "/p");
+		CHECK_STR(flag_value(a, "--gpu-watchdog-sec"), "<absent>");
+		CHECK(count_flag(a, "--gpu-watchdog-exit") == 1);
+		CHECK(count_flag(a, "--no-gpu-watchdog-exit") == 0);
+	}
+	/* A configured timeout is forwarded verbatim, still with exit-on-trip. */
+	m.gpu_watchdog_sec = 45u;
+	{
+		const auto a = build_child_serve_args(m, plan, "/p");
+		CHECK_STR(flag_value(a, "--gpu-watchdog-sec"), "45");
+		CHECK(count_flag(a, "--gpu-watchdog-exit") == 1);
+	}
+	/* 0 disables the watchdog: forwarded as 0 and no exit flag. */
+	m.gpu_watchdog_sec = 0u;
+	{
+		const auto a = build_child_serve_args(m, plan, "/p");
+		CHECK_STR(flag_value(a, "--gpu-watchdog-sec"), "0");
+		CHECK(count_flag(a, "--gpu-watchdog-exit") == 0);
+	}
+
+	std::printf("  [PASS] build_child_serve_args: --gpu-watchdog-sec forwarding and "
+	            "--gpu-watchdog-exit default\n");
 }
 
 void test_child_args_disk_prefix_cache()
@@ -2489,6 +2529,7 @@ int main(int argc, char **argv)
 	test_reload_respects_live_pins();
 	test_lease_generations_survive_readd();
 	test_child_args();
+	test_child_args_gpu_watchdog();
 	test_child_args_disk_prefix_cache();
 	test_auto_isq_cache_invalidation();
 	test_runtime_files();

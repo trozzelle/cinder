@@ -869,8 +869,17 @@ void test_router_config_forbidden_extra_args()
 		return "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\nextra_args = " + args + "\n";
 	};
 
-	const char *router_owned[] = {"--host", "--port", "--port-file", "--api-key", "--cors-origin",
-				      "--model", "-m", "--model-alias", "--idle-release"};
+	const char *router_owned[] = {"--host",
+	                              "--port",
+	                              "--port-file",
+	                              "--api-key",
+	                              "--cors-origin",
+	                              "--model",
+	                              "-m",
+	                              "--model-alias",
+	                              "--idle-release",
+	                              "--gpu-watchdog-exit",
+	                              "--no-gpu-watchdog-exit"};
 	for (const char *flag : router_owned) {
 		expect_config_error(fx, with_args(std::string("[\"--wire-f32\", \"") + flag + "\", \"x\"]"), -EINVAL,
 				    std::string("4: extra_args must not contain '") + flag +
@@ -901,6 +910,7 @@ void test_router_config_forbidden_extra_args()
 		{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
 		{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
 		{"--pd-min-prompt-tokens", "pd_min_prompt_tokens"},
+		{"--gpu-watchdog-sec", "gpu_watchdog_sec"},
 	};
 	for (const auto &p : placement) {
 		expect_config_error(fx, with_args(std::string("[\"") + p.first + "\", \"1\"]"), -EINVAL,

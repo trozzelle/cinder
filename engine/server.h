@@ -18,6 +18,7 @@
 #ifndef CINDER_ENGINE_SERVER_H
 #define CINDER_ENGINE_SERVER_H
 
+#include "gpu_watchdog.h"
 #include "grammar.h"
 #include "keep_awake.h"
 #include "net_socket.h"
@@ -30,6 +31,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <mutex>
@@ -91,6 +93,13 @@ struct ServerOptions {
 		5000u; /* keep the assertion this long after the last active request ends */
 	std::optional<KeepAwakeOps>
 		keep_awake_ops; /* test seam: replaces the IOPMAssertion backend and clock */
+	uint32_t gpu_watchdog_sec =
+		120u; /* a dispatch silent this long trips the hung-GPU watchdog; 0 disables (--gpu-watchdog-sec) */
+	bool gpu_watchdog_exit =
+		false; /* exit(75) on a trip so a supervisor restarts the process (--gpu-watchdog-exit / --no-gpu-watchdog-exit) */
+	uint32_t gpu_watchdog_poll_ms = 0u; /* test seam: watchdog poll interval; 0 = auto */
+	std::function<void(int)>
+		gpu_watchdog_exit_fn; /* test seam: called instead of std::_Exit on a trip with gpu_watchdog_exit */
 };
 
 /*
@@ -127,6 +136,13 @@ public:
 	/* Signal graceful shutdown, cancel active generation, drain worker, close sockets. */
 	void stop();
 
+	/*
+	 * Runs fn on the worker thread with the engine to itself, between generation rounds (the path the LoRA
+	 * endpoints use). Returns fn's result, or a negative errno when the server is not ready or is stopping.
+	 */
+	int run_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
+	                    std::string *err = nullptr);
+
 	uint16_t    bound_port() const { return bound_port_; }
 	/* Filesystem path of the bound AF_UNIX listener ("" when listening on TCP). */
 	std::string bound_unix_path() const
@@ -139,12 +155,16 @@ public:
 
 private:
 	enum class Phase : uint8_t {
-		Loading   = 0, /* first load, or the reload after Dormant (reloading_) */
-		Ready     = 1,
-		Failed    = 2,
-		Stopping  = 3,
-		Dormant   = 4, /* engine released (--idle-release, POST /v1/memory/release); the next inference request reloads it */
-		Unloading = 5, /* transient: the worker is releasing the engine on its way to Dormant */
+		Loading = 0, /* first load, or the reload after Dormant (reloading_) */
+		Ready = 1,
+		Failed = 2,
+		Stopping = 3,
+		Dormant =
+			4, /* engine released (--idle-release, POST /v1/memory/release); the next inference request reloads it */
+		Unloading =
+			5, /* transient: the worker is releasing the engine on its way to Dormant */
+		Degraded =
+			6, /* the GPU watchdog tripped: sticky until the process restarts; /health is 503, inference is refused */
 	};
 
 	/*
@@ -284,6 +304,9 @@ private:
 	mutable std::mutex       phase_mu_;
 	std::condition_variable  phase_cv_;
 	std::string              init_error_;
+	std::string
+		degraded_error_; /* guarded by phase_mu_; why the watchdog degraded the server */
+	GpuWatchdog gpu_watchdog_;
 	std::string              resolved_fit_reason_;
 	std::string              resolved_chat_template_source_;
 	std::string              resolved_tool_call_parser_;
@@ -412,8 +435,12 @@ private:
 	bool wake_engine();
 	bool begin_engine_release_locked(bool engine_idle);
 	void set_phase_locked(Phase next);
+	static const char *phase_name(Phase p);
 	void touch_activity();
 	bool acquire_engine_lease(EngineLease &lease, bool wake);
+	/* The 503 message for an inference request that could not get an engine lease. */
+	std::string lease_failure_reason() const;
+	void on_gpu_watchdog_trip(const GpuWatchdogTripInfo &info);
 	void drop_engine_lease(bool is_request);
 	int  request_memory_release(std::string &msg);
 	bool model_listed() const;

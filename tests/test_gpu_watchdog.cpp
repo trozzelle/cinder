@@ -26,34 +26,37 @@ using namespace cinder;
 
 static int g_failures = 0;
 
-#define CHECK(cond)                                                                                                    \
-	do {                                                                                                               \
-		if (!(cond)) {                                                                                                 \
-			std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                       \
-			++g_failures;                                                                                              \
-		}                                                                                                              \
+#define CHECK(cond)                                                                                \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+			++g_failures;                                                              \
+		}                                                                                  \
 	} while (0)
 
-namespace {
+namespace
+{
 
 constexpr uint32_t kTimeoutSec = 1u;
-constexpr int64_t  kTimeoutMs  = 1000;
+constexpr int64_t kTimeoutMs = 1000;
 
 struct FakeClock {
 	std::atomic<int64_t> ms{1000};
-	std::function<int64_t()> fn() {
+	std::function<int64_t()> fn()
+	{
 		return [this] { return ms.load(); };
 	}
 };
 
 /* Records every trip; wait_for_trips blocks (bounded) until n trips were delivered. */
 struct TripLog {
-	std::mutex                        mu;
-	std::condition_variable           cv;
-	std::vector<GpuWatchdogTripInfo>  trips;
-	std::function<void()>             on_each;
+	std::mutex mu;
+	std::condition_variable cv;
+	std::vector<GpuWatchdogTripInfo> trips;
+	std::function<void()> on_each;
 
-	GpuWatchdog::TripCallback callback() {
+	GpuWatchdog::TripCallback callback()
+	{
 		return [this](const GpuWatchdogTripInfo &info) {
 			if (on_each) {
 				on_each();
@@ -65,31 +68,37 @@ struct TripLog {
 			cv.notify_all();
 		};
 	}
-	bool wait_for_trips(size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(5000)) {
+	bool wait_for_trips(size_t n,
+	                    std::chrono::milliseconds limit = std::chrono::milliseconds(5000))
+	{
 		std::unique_lock<std::mutex> lk(mu);
 		return cv.wait_for(lk, limit, [&] { return trips.size() >= n; });
 	}
-	size_t count() {
+	size_t count()
+	{
 		std::lock_guard<std::mutex> lk(mu);
 		return trips.size();
 	}
 };
 
-void sleep_ms(int ms) {
+void sleep_ms(int ms)
+{
 	std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
-GpuWatchdogConfig make_cfg(FakeClock &clk, uint32_t timeout_sec = kTimeoutSec) {
+GpuWatchdogConfig make_cfg(FakeClock &clk, uint32_t timeout_sec = kTimeoutSec)
+{
 	GpuWatchdogConfig cfg;
-	cfg.timeout_sec      = timeout_sec;
+	cfg.timeout_sec = timeout_sec;
 	cfg.poll_interval_ms = 10u;
-	cfg.now_ms           = clk.fn();
+	cfg.now_ms = clk.fn();
 	return cfg;
 }
 
-void test_disabled() {
+void test_disabled()
+{
 	FakeClock clk;
-	TripLog   log;
+	TripLog log;
 	GpuWatchdog wd;
 	wd.start(make_cfg(clk, 0u), log.callback());
 	GpuWatchdogStatus s = wd.status();
@@ -116,15 +125,17 @@ void test_disabled() {
 	wd.stop();
 }
 
-void test_healthy_heartbeats_never_trip() {
+void test_healthy_heartbeats_never_trip()
+{
 	FakeClock clk;
-	TripLog   log;
+	TripLog log;
 	GpuWatchdog wd;
 	wd.start(make_cfg(clk), log.callback());
 	CHECK(wd.status().enabled);
 	CHECK(wd.status().timeout_sec == kTimeoutSec);
 	wd.begin_dispatch("step_batch");
-	for (int i = 0; i < 20; ++i) { /* 10s of fake time, never more than 500ms between heartbeats */
+	for (int i = 0; i < 20;
+	     ++i) { /* 10s of fake time, never more than 500ms between heartbeats */
 		clk.ms += kTimeoutMs / 2;
 		wd.heartbeat();
 		sleep_ms(12);
@@ -140,9 +151,10 @@ void test_healthy_heartbeats_never_trip() {
 	wd.stop();
 }
 
-void test_idle_between_dispatches_never_trips() {
+void test_idle_between_dispatches_never_trips()
+{
 	FakeClock clk;
-	TripLog   log;
+	TripLog log;
 	GpuWatchdog wd;
 	wd.start(make_cfg(clk), log.callback());
 	{
@@ -163,14 +175,16 @@ void test_idle_between_dispatches_never_trips() {
 	wd.stop();
 }
 
-void test_stall_trips_once_then_again() {
+void test_stall_trips_once_then_again()
+{
 	FakeClock clk;
-	TripLog   log;
+	TripLog log;
 	GpuWatchdog wd;
 	wd.start(make_cfg(clk), log.callback());
 
 	wd.begin_dispatch("step_batch");
-	clk.ms += kTimeoutMs + 500; /* single jump: stall is exactly 1500ms at the first poll that sees it */
+	clk.ms += kTimeoutMs +
+	          500; /* single jump: stall is exactly 1500ms at the first poll that sees it */
 	CHECK(log.wait_for_trips(1u));
 	sleep_ms(100); /* many more polls: the same dispatch must not trip again */
 	clk.ms += 5 * kTimeoutMs;
@@ -190,7 +204,8 @@ void test_stall_trips_once_then_again() {
 	CHECK(s.trips_total == 1u);
 	CHECK(s.in_dispatch);
 	CHECK(s.last_op == "step_batch");
-	CHECK(s.stall_ms == static_cast<uint64_t>(6 * kTimeoutMs + 500)); /* live stall while still wedged */
+	CHECK(s.stall_ms ==
+	      static_cast<uint64_t>(6 * kTimeoutMs + 500)); /* live stall while still wedged */
 
 	/* The wedged dispatch finally returns: trips_total and tripped stay, stall_ms freezes at the trip value. */
 	wd.end_dispatch();
@@ -221,14 +236,15 @@ void test_stall_trips_once_then_again() {
 	wd.stop();
 }
 
-void test_callback_may_call_status() {
+void test_callback_may_call_status()
+{
 	FakeClock clk;
-	TripLog   log;
+	TripLog log;
 	GpuWatchdog wd;
 	GpuWatchdogStatus seen;
 	std::atomic<bool> seen_ok{false};
 	log.on_each = [&] {
-		seen    = wd.status(); /* would deadlock if the callback ran under the internal mutex */
+		seen = wd.status(); /* would deadlock if the callback ran under the internal mutex */
 		seen_ok = true;
 	};
 	wd.start(make_cfg(clk), log.callback());
@@ -249,20 +265,23 @@ void test_callback_may_call_status() {
 	wd.stop();
 }
 
-void test_stop_mid_dispatch() {
+void test_stop_mid_dispatch()
+{
 	FakeClock clk;
-	TripLog   log;
+	TripLog log;
 	GpuWatchdog wd;
 	GpuWatchdogConfig cfg = make_cfg(clk, 120u);
-	cfg.poll_interval_ms  = 60000u; /* stop() must wake the checker immediately, not wait out the poll */
+	cfg.poll_interval_ms =
+		60000u; /* stop() must wake the checker immediately, not wait out the poll */
 	wd.start(cfg, log.callback());
 	wd.begin_dispatch("exclusive");
 	const auto t0 = std::chrono::steady_clock::now();
 	wd.stop();
-	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - t0);
 	CHECK(elapsed.count() < 2000);
 	CHECK(log.count() == 0u);
-	wd.stop(); /* idempotent */
+	wd.stop();         /* idempotent */
 	wd.end_dispatch(); /* worker may still unwind its scope after stop() */
 	CHECK(!wd.status().enabled);
 
@@ -277,9 +296,10 @@ void test_stop_mid_dispatch() {
 	CHECK(log.count() == 1u);
 }
 
-void test_destructor_joins_running_checker() {
+void test_destructor_joins_running_checker()
+{
 	FakeClock clk;
-	TripLog   log;
+	TripLog log;
 	{
 		GpuWatchdog wd;
 		wd.start(make_cfg(clk), log.callback());
@@ -290,7 +310,8 @@ void test_destructor_joins_running_checker() {
 
 } /* namespace */
 
-int main() {
+int main()
+{
 	test_disabled();
 	test_healthy_heartbeats_never_trip();
 	test_idle_between_dispatches_never_trips();
