@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,20 @@ struct OllamaThink {
 	std::string effort; /* "" unless a tier was given */
 };
 
+/*
+ * Per-request `keep_alive` residency control:
+ *   - !present       : inherit server / pool default
+ *   - unload_now     : 0 / "0" / "0s" — unload once quiet (or immediately if idle)
+ *   - indefinite     : negative number / negative duration (e.g. -1, "-1m") — keep loaded
+ *   - duration_sec>0 : positive duration in whole seconds (1..31536000)
+ */
+struct OllamaKeepAlive {
+	bool     present      = false;
+	bool     unload_now   = false;
+	bool     indefinite   = false;
+	uint32_t duration_sec = 0u;
+};
+
 struct OllamaChatRequest {
 	std::string model;
 	std::vector<ChatMessage> messages;
@@ -81,6 +96,8 @@ struct OllamaChatRequest {
 		chat_tools; /* `tools` as an OpenAI chat `tools` array: what the chat templates render */
 	OllamaFormat format;
 	OllamaThink think;
+	OllamaKeepAlive keep_alive;
+	bool is_lifecycle_only = false; /* true when messages absent/empty (preload/unload) */
 	bool stream = true; /* ollama streams unless told otherwise */
 	OllamaOptions options;
 	/* Decoded messages[].images in prompt order; ChatContentPart::image_index indexes these. */
@@ -95,6 +112,8 @@ struct OllamaGenerateRequest {
 	bool raw = false; /* true: prompt goes to the model verbatim, with no chat template */
 	OllamaFormat format;
 	OllamaThink think;
+	OllamaKeepAlive keep_alive;
+	bool is_lifecycle_only = false; /* true when prompt empty and no images (preload/unload) */
 	bool stream = true;
 	OllamaOptions options;
 	/* Decoded top-level images (each page of a PDF is one image); detail is Auto. */
@@ -105,9 +124,39 @@ struct OllamaGenerateRequest {
 struct OllamaEmbedRequest {
 	std::string model;
 	std::vector<std::string> inputs;
+	OllamaKeepAlive keep_alive;
 	bool truncate = true;
 	int64_t dimensions = 0; /* 0: the model's full width */
 };
+
+struct OllamaPullRequest {
+	std::string model;
+	bool        stream = true;
+};
+
+struct OllamaDeleteRequest {
+	std::string model;
+};
+
+struct OllamaCopyRequest {
+	std::string source;
+	std::string destination;
+};
+
+struct OllamaCreateRequest {
+	std::string              model;
+	std::string              from;
+	std::string              system;
+	std::string              template_text;
+	bool                     stream = true;
+	OllamaOptions            options;
+	std::optional<bool>      enable_thinking;
+	std::string              reasoning_effort;
+	std::vector<std::string> adapters;
+};
+
+/* Parse a JSON `keep_alive` value (number seconds or duration string). Null leaves out.present=false. */
+int parse_ollama_keep_alive(const JsonValue &val, OllamaKeepAlive &out, std::string &err);
 
 /*
  * Each parser validates a body and fills out. Returns 0, or -EINVAL with a message naming the offending field in
@@ -128,6 +177,19 @@ int parse_ollama_embed_request(const JsonValue &body, bool legacy_single, Ollama
 /* The model name of an /api/show body ("model", or the older "name"); false when absent. */
 bool parse_ollama_show_request(const JsonValue &body, std::string &model, std::string &err);
 
+int parse_ollama_pull_request(const JsonValue &body, OllamaPullRequest &out, std::string &err);
+int parse_ollama_delete_request(const JsonValue &body, OllamaDeleteRequest &out, std::string &err);
+int parse_ollama_copy_request(const JsonValue &body, OllamaCopyRequest &out, std::string &err);
+int parse_ollama_create_request(const JsonValue &body, OllamaCreateRequest &out, std::string &err);
+
+/* {"status": status} */
+std::string format_ollama_status(const std::string &status);
+/* {"status": status[, "digest": digest][, "total": total, "completed": completed]} */
+std::string format_ollama_pull_status(const std::string &status,
+                                      const std::string &digest = "",
+                                      uint64_t total = 0u,
+                                      uint64_t completed = 0u);
+
 /* {"error": msg} */
 std::string format_ollama_error(const std::string &msg);
 /* {"version": ver} */
@@ -145,6 +207,7 @@ struct OllamaModelDetails {
 struct OllamaModelEntry {
 	std::string name;
 	std::string modified_at; /* RFC 3339 */
+	std::string expires_at;  /* ps only: RFC 3339 UTC expiration, omitted when empty */
 	int64_t size = 0;
 	int64_t size_vram = 0;      /* ps only */
 	int64_t context_length = 0; /* ps only, 0: omitted */

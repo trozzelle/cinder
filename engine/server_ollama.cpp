@@ -6,10 +6,13 @@
 #include "server_ollama.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <string_view>
 
 #ifndef CINDER_VERSION_STRING
 #define CINDER_VERSION_STRING "dev"
@@ -29,6 +32,8 @@ constexpr size_t kMaxDryBreakerBytes = 64u;
 constexpr int64_t kMaxDryAllowedLengthOllama = 256; /* matches sampling.h kMaxDryAllowedLength */
 constexpr int64_t kMaxPenaltyWindow = 4096;
 constexpr int64_t kNsPerSec = 1000000000;
+constexpr double  kMaxKeepAliveSec = 31536000.0; /* 365 days */
+constexpr size_t  kMaxCreateAdapters = 16u;
 
 int reject(std::string &err, std::string msg)
 {
@@ -441,9 +446,230 @@ JsonValue model_entry_json(const OllamaModelEntry &m, bool ps)
 		o["size_vram"] = m.size_vram;
 		if (m.context_length > 0)
 			o["context_length"] = m.context_length;
+		if (!m.expires_at.empty())
+			o["expires_at"] = m.expires_at;
 	}
 	o["details"] = details_json(m.details);
 	return o;
+}
+
+int parse_optional_keep_alive(const JsonValue &body, OllamaKeepAlive &out, std::string &err)
+{
+	out = OllamaKeepAlive{};
+	const JsonValue *v = body.find("keep_alive");
+	if (!v || v->is_null())
+		return 0;
+	return parse_ollama_keep_alive(*v, out, err);
+}
+
+std::string_view trim_ascii_sv(std::string_view s)
+{
+	while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+		s.remove_prefix(1u);
+	while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+		s.remove_suffix(1u);
+	return s;
+}
+
+std::string upper_ascii(std::string_view s)
+{
+	std::string out;
+	out.reserve(s.size());
+	for (char c : s)
+		out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+	return out;
+}
+
+std::string lower_ascii_str(std::string_view s)
+{
+	std::string out;
+	out.reserve(s.size());
+	for (char c : s)
+		out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+	return out;
+}
+
+int parse_required_model_or_name(const JsonValue &body, std::string &model, std::string &err)
+{
+	model.clear();
+	for (const char *key : {"model", "name"}) {
+		if (const JsonValue *v = member(body, key)) {
+			if (!v->is_string())
+				return reject(err, std::string("'") + key + "' must be a string");
+			model = v->as_string();
+			if (!model.empty())
+				return 0;
+		}
+	}
+	return reject(err, "'model' is required");
+}
+
+/* Strip a single matching pair of double/single quotes around a Modelfile scalar value. */
+std::string unquote_modelfile_value(std::string_view sv)
+{
+	sv = trim_ascii_sv(sv);
+	if (sv.size() >= 2u &&
+	    ((sv.front() == '"' && sv.back() == '"') || (sv.front() == '\'' && sv.back() == '\''))) {
+		sv.remove_prefix(1u);
+		sv.remove_suffix(1u);
+	}
+	return std::string(sv);
+}
+
+int apply_modelfile_parameter(const std::string &key_raw,
+                              const std::string &val_raw,
+                              OllamaCreateRequest &out,
+                              std::string &err)
+{
+	const std::string key = lower_ascii_str(key_raw);
+	const std::string val = unquote_modelfile_value(val_raw);
+	if (key.empty() || val.empty())
+		return reject(err, "PARAMETER directive requires '<name> <value>'");
+
+	if (key == "stop") {
+		if (out.options.stop.size() >= kMaxStopSequences)
+			return reject(err, "options.stop accepts at most " +
+			                           std::to_string(kMaxStopSequences) + " sequences");
+		out.options.stop.push_back(val);
+		return 0;
+	}
+	if (key == "think") {
+		const std::string lv = lower_ascii_str(val);
+		if (lv == "true" || lv == "1") {
+			out.enable_thinking = true;
+			out.reasoning_effort.clear();
+			return 0;
+		}
+		if (lv == "false" || lv == "0") {
+			out.enable_thinking = false;
+			out.reasoning_effort.clear();
+			return 0;
+		}
+		if (lv == "low" || lv == "medium" || lv == "high") {
+			out.enable_thinking = true;
+			out.reasoning_effort = lv;
+			return 0;
+		}
+		return reject(err, "PARAMETER think must be true, false, low, medium, or high");
+	}
+
+	/* Parse numeric value into a synthetic one-key object and reuse parse_options() validation. */
+	char *endp = nullptr;
+	errno = 0;
+	const double dv = std::strtod(val.c_str(), &endp);
+	if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(dv))
+		return reject(err, "PARAMETER " + key + " must be a finite number");
+
+	JsonValue obj = JsonValue::make_object();
+	if (dv == std::floor(dv) && std::fabs(dv) < 9.0e18 && val.find('.') == std::string::npos &&
+	    val.find('e') == std::string::npos && val.find('E') == std::string::npos) {
+		obj[key] = static_cast<int64_t>(dv);
+	} else {
+		obj[key] = dv;
+	}
+	return parse_options(&obj, out.options, err);
+}
+
+int parse_modelfile_text(std::string_view text, OllamaCreateRequest &out, std::string &err)
+{
+	size_t pos = 0u;
+	while (pos < text.size()) {
+		/* Skip blank lines and leading whitespace */
+		while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' ||
+		                             text[pos] == '\r' || text[pos] == '\n'))
+			++pos;
+		if (pos >= text.size())
+			break;
+
+		/* Read directive line or comment */
+		const size_t line_start = pos;
+		size_t line_end = text.find('\n', pos);
+		if (line_end == std::string_view::npos)
+			line_end = text.size();
+		std::string_view line = text.substr(line_start, line_end - line_start);
+		if (!line.empty() && line.back() == '\r')
+			line.remove_suffix(1u);
+		pos = (line_end < text.size()) ? (line_end + 1u) : text.size();
+
+		line = trim_ascii_sv(line);
+		if (line.empty() || line.front() == '#')
+			continue;
+
+		size_t sp = 0u;
+		while (sp < line.size() && !std::isspace(static_cast<unsigned char>(line[sp])))
+			++sp;
+		const std::string kw = upper_ascii(line.substr(0u, sp));
+		std::string_view rest = trim_ascii_sv(line.substr(sp));
+
+		auto read_maybe_triple_quoted = [&](std::string &dst) -> int {
+			if (rest.rfind("\"\"\"", 0u) == 0u) {
+				std::string_view after = rest.substr(3u);
+				const size_t same_close = after.find("\"\"\"");
+				if (same_close != std::string_view::npos) {
+					dst = std::string(after.substr(0u, same_close));
+					return 0;
+				}
+				std::string acc(after);
+				bool closed = false;
+				while (pos < text.size()) {
+					size_t nl = text.find('\n', pos);
+					if (nl == std::string_view::npos)
+						nl = text.size();
+					std::string_view seg = text.substr(pos, nl - pos);
+					if (!seg.empty() && seg.back() == '\r')
+						seg.remove_suffix(1u);
+					pos = (nl < text.size()) ? (nl + 1u) : text.size();
+					const size_t cpos = seg.find("\"\"\"");
+					acc.push_back('\n');
+					if (cpos != std::string_view::npos) {
+						acc.append(seg.data(), cpos);
+						closed = true;
+						break;
+					}
+					acc.append(seg.data(), seg.size());
+				}
+				if (!closed)
+					return reject(err, "unterminated triple-quoted string in modelfile");
+				dst = std::move(acc);
+				return 0;
+			}
+			dst = unquote_modelfile_value(rest);
+			return 0;
+		};
+
+		if (kw == "FROM") {
+			if (rest.empty())
+				return reject(err, "FROM directive in modelfile requires a model name");
+			out.from = unquote_modelfile_value(rest);
+		} else if (kw == "SYSTEM") {
+			if (read_maybe_triple_quoted(out.system) != 0)
+				return -EINVAL;
+		} else if (kw == "TEMPLATE") {
+			if (read_maybe_triple_quoted(out.template_text) != 0)
+				return -EINVAL;
+		} else if (kw == "ADAPTER") {
+			const std::string ad = unquote_modelfile_value(rest);
+			if (ad.empty())
+				return reject(err, "ADAPTER directive in modelfile requires a name");
+			if (out.adapters.size() >= kMaxCreateAdapters)
+				return reject(err, "too many ADAPTER directives in modelfile");
+			out.adapters.push_back(ad);
+		} else if (kw == "PARAMETER") {
+			size_t k_end = 0u;
+			while (k_end < rest.size() &&
+			       !std::isspace(static_cast<unsigned char>(rest[k_end])))
+				++k_end;
+			const std::string pkey(rest.substr(0u, k_end));
+			const std::string pval(trim_ascii_sv(rest.substr(k_end)));
+			if (apply_modelfile_parameter(pkey, pval, out, err) != 0)
+				return -EINVAL;
+		} else if (kw == "LICENSE" || kw == "MESSAGE") {
+			std::string ignored;
+			if (read_maybe_triple_quoted(ignored) != 0)
+				return -EINVAL;
+		}
+	}
+	return 0;
 }
 
 void add_timings(JsonValue &o, const OllamaChunk &c)
@@ -459,6 +685,129 @@ void add_timings(JsonValue &o, const OllamaChunk &c)
 
 } /* namespace */
 
+int parse_ollama_keep_alive(const JsonValue &val, OllamaKeepAlive &out, std::string &err)
+{
+	out = OllamaKeepAlive{};
+	if (val.is_null())
+		return 0;
+	if (val.is_number()) {
+		const double d = val.as_double();
+		if (!std::isfinite(d))
+			return reject(err, "'keep_alive' must be a finite number or duration string");
+		out.present = true;
+		if (d < 0.0) {
+			out.indefinite = true;
+			return 0;
+		}
+		if (d == 0.0) {
+			out.unload_now = true;
+			return 0;
+		}
+		if (d > kMaxKeepAliveSec)
+			return reject(err, "'keep_alive' exceeds maximum allowed duration (365d)");
+		const double ceiled = std::ceil(d);
+		out.duration_sec = static_cast<uint32_t>(std::max(1.0, ceiled));
+		return 0;
+	}
+	if (!val.is_string())
+		return reject(err, "'keep_alive' must be a number or duration string");
+
+	std::string_view sv = trim_ascii_sv(val.as_string());
+	if (sv.empty())
+		return reject(err, "'keep_alive' duration string must not be empty");
+
+	bool neg = false;
+	if (sv.front() == '-') {
+		neg = true;
+		sv.remove_prefix(1u);
+	} else if (sv.front() == '+') {
+		sv.remove_prefix(1u);
+	}
+	if (sv.empty())
+		return reject(err, "'keep_alive' duration string is malformed");
+
+	double total_sec = 0.0;
+	size_t idx = 0u;
+	size_t parts = 0u;
+	bool saw_unit = false;
+	while (idx < sv.size()) {
+		const size_t num_start = idx;
+		bool saw_digit = false;
+		bool saw_dot = false;
+		while (idx < sv.size()) {
+			const char c = sv[idx];
+			if (c >= '0' && c <= '9') {
+				saw_digit = true;
+				++idx;
+			} else if (c == '.' && !saw_dot) {
+				saw_dot = true;
+				++idx;
+			} else {
+				break;
+			}
+		}
+		if (!saw_digit)
+			return reject(err, "'keep_alive' duration string is malformed");
+
+		const std::string num_str(sv.substr(num_start, idx - num_start));
+		char *endp = nullptr;
+		errno = 0;
+		const double num = std::strtod(num_str.c_str(), &endp);
+		if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(num))
+			return reject(err, "'keep_alive' duration number overflow");
+
+		const size_t unit_start = idx;
+		while (idx < sv.size() && std::isalpha(static_cast<unsigned char>(sv[idx])))
+			++idx;
+		const std::string_view unit = sv.substr(unit_start, idx - unit_start);
+
+		double mult = 1.0;
+		if (unit.empty()) {
+			if (parts > 0u || idx < sv.size())
+				return reject(err, "'keep_alive' duration string is malformed");
+		} else {
+			saw_unit = true;
+			if (unit == "h")
+				mult = 3600.0;
+			else if (unit == "m")
+				mult = 60.0;
+			else if (unit == "s")
+				mult = 1.0;
+			else if (unit == "ms")
+				mult = 1e-3;
+			else if (unit == "us")
+				mult = 1e-6;
+			else if (unit == "ns")
+				mult = 1e-9;
+			else
+				return reject(err, "unsupported unit in 'keep_alive' duration");
+		}
+		total_sec += num * mult;
+		if (!std::isfinite(total_sec) || (!neg && total_sec > kMaxKeepAliveSec))
+			return reject(err, "'keep_alive' exceeds maximum allowed duration (365d)");
+		++parts;
+		if (!saw_unit)
+			break;
+	}
+	if (idx != sv.size() || parts == 0u)
+		return reject(err, "'keep_alive' duration string is malformed");
+
+	out.present = true;
+	if (total_sec == 0.0) {
+		out.unload_now = true;
+		return 0;
+	}
+	if (neg) {
+		out.indefinite = true;
+		return 0;
+	}
+	const double ceiled = std::ceil(total_sec);
+	if (ceiled > kMaxKeepAliveSec)
+		return reject(err, "'keep_alive' exceeds maximum allowed duration (365d)");
+	out.duration_sec = static_cast<uint32_t>(std::max(1.0, ceiled));
+	return 0;
+}
+
 int parse_ollama_chat_request(const JsonValue &body, OllamaChatRequest &out, std::string &err,
                               const MediaLoadOptions *media_opt, size_t max_images)
 {
@@ -471,9 +820,11 @@ int parse_ollama_chat_request(const JsonValue &body, OllamaChatRequest &out, std
 	    parse_request_tools(body.find("tools"), out.tools, out.chat_tools, err) != 0 ||
 	    parse_format(body.find("format"), out.format, err) != 0 ||
 	    parse_think(body.find("think"), out.think, err) != 0 ||
+	    parse_optional_keep_alive(body, out.keep_alive, err) != 0 ||
 	    parse_stream(body, out.stream, err) != 0 ||
 	    parse_options(body.find("options"), out.options, err) != 0)
 		return -EINVAL;
+	out.is_lifecycle_only = out.messages.empty();
 	return 0;
 }
 
@@ -513,9 +864,11 @@ int parse_ollama_generate_request(const JsonValue &body, OllamaGenerateRequest &
 	}
 	if (parse_format(body.find("format"), out.format, err) != 0 ||
 	    parse_think(body.find("think"), out.think, err) != 0 ||
+	    parse_optional_keep_alive(body, out.keep_alive, err) != 0 ||
 	    parse_stream(body, out.stream, err) != 0 ||
 	    parse_options(body.find("options"), out.options, err) != 0)
 		return -EINVAL;
+	out.is_lifecycle_only = out.prompt.empty() && out.images.empty();
 	return 0;
 }
 
@@ -563,29 +916,160 @@ int parse_ollama_embed_request(const JsonValue &body, bool legacy_single, Ollama
 			return reject(err, "'dimensions' must be a positive integer");
 		out.dimensions = n;
 	}
+	if (parse_optional_keep_alive(body, out.keep_alive, err) != 0)
+		return -EINVAL;
 	return 0;
 }
 
 bool parse_ollama_show_request(const JsonValue &body, std::string &model, std::string &err)
 {
-	model.clear();
 	if (!body.is_object()) {
+		model.clear();
 		err = "request body must be a JSON object";
 		return false;
 	}
-	for (const char *key : {"model", "name"}) {
-		if (const JsonValue *v = member(body, key)) {
-			if (!v->is_string()) {
-				err = std::string("'") + key + "' must be a string";
-				return false;
-			}
-			model = v->as_string();
-			if (!model.empty())
-				return true;
+	return parse_required_model_or_name(body, model, err) == 0;
+}
+
+int parse_ollama_pull_request(const JsonValue &body, OllamaPullRequest &out, std::string &err)
+{
+	out = OllamaPullRequest{};
+	if (!body.is_object())
+		return reject(err, "request body must be a JSON object");
+	if (parse_required_model_or_name(body, out.model, err) != 0)
+		return -EINVAL;
+	if (parse_stream(body, out.stream, err) != 0)
+		return -EINVAL;
+	if (const JsonValue *ins = member(body, "insecure")) {
+		if (!ins->is_bool())
+			return reject(err, "'insecure' must be a boolean");
+	}
+	return 0;
+}
+
+int parse_ollama_delete_request(const JsonValue &body, OllamaDeleteRequest &out, std::string &err)
+{
+	out = OllamaDeleteRequest{};
+	if (!body.is_object())
+		return reject(err, "request body must be a JSON object");
+	return parse_required_model_or_name(body, out.model, err);
+}
+
+int parse_ollama_copy_request(const JsonValue &body, OllamaCopyRequest &out, std::string &err)
+{
+	out = OllamaCopyRequest{};
+	if (!body.is_object())
+		return reject(err, "request body must be a JSON object");
+	const JsonValue *src = member(body, "source");
+	if (!src || !src->is_string() || src->as_string().empty())
+		return reject(err, "'source' must be a non-empty string");
+	const JsonValue *dst = member(body, "destination");
+	if (!dst || !dst->is_string() || dst->as_string().empty())
+		return reject(err, "'destination' must be a non-empty string");
+	out.source = src->as_string();
+	out.destination = dst->as_string();
+	return 0;
+}
+
+int parse_ollama_create_request(const JsonValue &body, OllamaCreateRequest &out, std::string &err)
+{
+	out = OllamaCreateRequest{};
+	if (!body.is_object())
+		return reject(err, "request body must be a JSON object");
+	if (parse_required_model_or_name(body, out.model, err) != 0)
+		return -EINVAL;
+	if (parse_stream(body, out.stream, err) != 0)
+		return -EINVAL;
+
+	/* Parse legacy modelfile first so explicit structured JSON fields take precedence. */
+	if (const JsonValue *mf = member(body, "modelfile")) {
+		if (!mf->is_string())
+			return reject(err, "'modelfile' must be a string");
+		if (parse_modelfile_text(mf->as_string(), out, err) != 0)
+			return -EINVAL;
+	}
+	if (const JsonValue *fr = member(body, "from")) {
+		if (!fr->is_string() || fr->as_string().empty())
+			return reject(err, "'from' must be a non-empty string");
+		out.from = fr->as_string();
+	}
+	if (const JsonValue *sys = member(body, "system")) {
+		if (!sys->is_string())
+			return reject(err, "'system' must be a string");
+		out.system = sys->as_string();
+	}
+	if (const JsonValue *tpl = member(body, "template")) {
+		if (!tpl->is_string())
+			return reject(err, "'template' must be a string");
+		out.template_text = tpl->as_string();
+	}
+	if (const JsonValue *params = member(body, "parameters")) {
+		if (!params->is_object())
+			return reject(err, "'parameters' must be an object");
+		if (parse_options(params, out.options, err) != 0)
+			return -EINVAL;
+		if (const JsonValue *th = member(*params, "think")) {
+			OllamaThink ot;
+			if (parse_think(th, ot, err) != 0)
+				return -EINVAL;
+			out.enable_thinking = ot.enabled;
+			out.reasoning_effort = ot.effort;
 		}
 	}
-	err = "'model' is required";
-	return false;
+	if (const JsonValue *ads = member(body, "adapters")) {
+		out.adapters.clear();
+		if (ads->is_string()) {
+			if (ads->as_string().empty())
+				return reject(err, "'adapters' entry must not be empty");
+			out.adapters.push_back(ads->as_string());
+		} else if (ads->is_array()) {
+			if (ads->as_array().size() > kMaxCreateAdapters)
+				return reject(err, "'adapters' accepts at most " +
+				                           std::to_string(kMaxCreateAdapters) + " entries");
+			for (const JsonValue &el : ads->as_array()) {
+				if (!el.is_string() || el.as_string().empty())
+					return reject(err, "'adapters' entries must be non-empty strings");
+				out.adapters.push_back(el.as_string());
+			}
+		} else if (ads->is_object()) {
+			if (ads->as_object().size() > kMaxCreateAdapters)
+				return reject(err, "'adapters' accepts at most " +
+				                           std::to_string(kMaxCreateAdapters) + " entries");
+			for (const auto &kv : ads->as_object()) {
+				if (kv.first.empty())
+					return reject(err, "'adapters' keys must not be empty");
+				out.adapters.push_back(kv.first);
+			}
+		} else {
+			return reject(err, "'adapters' must be a string, array of strings, or object");
+		}
+	}
+	if (out.from.empty())
+		return reject(err, "'from' is required");
+	return 0;
+}
+
+std::string format_ollama_status(const std::string &status)
+{
+	JsonValue o = JsonValue::make_object();
+	o["status"] = status;
+	return json_stringify(o);
+}
+
+std::string format_ollama_pull_status(const std::string &status,
+                                      const std::string &digest,
+                                      uint64_t total,
+                                      uint64_t completed)
+{
+	JsonValue o = JsonValue::make_object();
+	o["status"] = status;
+	if (!digest.empty())
+		o["digest"] = digest;
+	if (total > 0u) {
+		o["total"] = static_cast<int64_t>(total);
+		o["completed"] = static_cast<int64_t>(completed);
+	}
+	return json_stringify(o);
 }
 
 std::string format_ollama_error(const std::string &msg)
