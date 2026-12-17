@@ -16466,6 +16466,10 @@ private:
 		steer_pending_ = true;
 
 		for (const auto &item : launches) {
+			const uint32_t row_off =
+				(cfg_.has_altup() && mult == 1u)
+					? (item.token_row * cfg_.residual_streams())
+					: item.token_row;
 			const float *rb_ptr = (item.n_remove > 0u)
 						      ? static_cast<const float *>(ptr_add_bytes(
 							    scope_steer_buf_, item.remove_off_floats * sizeof(float)))
@@ -16474,9 +16478,8 @@ private:
 						      ? static_cast<const float *>(ptr_add_bytes(
 							    scope_steer_buf_, item.add_off_floats * sizeof(float)))
 						      : static_cast<const float *>(dummy_buf_);
-			rc = launch(fn_scope_steer_, mult, 1u, 256u, 0u,
-				    hidden_buf_, rb_ptr, av_ptr,
-				    d, mult, item.n_remove, item.has_add, item.token_row);
+			rc = launch(fn_scope_steer_, mult, 1u, 256u, 0u, hidden_buf_, rb_ptr,
+			            av_ptr, d, mult, item.n_remove, item.has_add, row_off);
 			if (rc != 0)
 				return rc;
 		}

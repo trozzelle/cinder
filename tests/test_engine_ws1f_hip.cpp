@@ -24,6 +24,7 @@
 #include "model_store.h"
 #include "quant_encode.h"
 #include "quant_format.h"
+#include "scope_types.h"
 #include "scheduler.h"
 
 #include <macrdna/metal.h>
@@ -932,6 +933,7 @@ bool register_signatures(void *mock)
 	       set_sig("altup_correct_mix_f32", "pppppuuuu") == 0 &&
 	       set_sig("altup_ple_add_inactive_f32", "ppuuu") == 0 &&
 	       set_sig("laurel_combine_f32", "ppppppuuf") == 0 &&
+	       set_sig("scope_steer_apply_row", "pppuuuuu") == 0 &&
 	       set_sig("gaussian_topk_geglu_tanh_f32", "pppuuf") == 0;
 }
 
@@ -1191,6 +1193,113 @@ void mock_variant(MockCtx &mc, const Variant &v)
 	CHECK(st->active_allocs == 0,
 	      tag + "teardown frees every allocation (AltUp / Laurel scratch)");
 	CHECK(st->free_while_async_pending == 0, tag + "no free while async work is pending");
+}
+
+/* Layer state of the HIP backend matches the CPU oracle for every layer of a non-default active stream. */
+void mock_state_parity(MockCtx &mc, const Variant &v)
+{
+	const std::string tag = std::string(v.name) + " state parity: ";
+	mc.reset_state();
+	mock_hip_state *st = mc.get_state();
+	{
+		auto hip = create_hip_backend(mc.lib, mc.hsaco);
+		auto cpu = create_cpu_backend();
+		Opened o;
+		CHECK(hip != nullptr && cpu != nullptr && open_variant(v.path, o), tag + "setup");
+		if (!hip || !cpu || !o.store)
+			return;
+		const ModelConfig &cfg = o.cfg;
+		CHECK(cfg.altup_active_idx == v.spec.altup_active_idx &&
+		              cfg.altup_num_inputs == v.spec.altup_num_inputs,
+		      tag + "AltUp geometry parsed");
+		const KvPoolConfig kv = pool_cfg();
+		CHECK(hip->load_model(*o.store, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		              cpu->load_model(*o.store, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		              hip->alloc_state_paged(kv) == 0 && cpu->alloc_state_paged(kv) == 0,
+		      tag + "load + alloc");
+		const std::vector<int32_t> toks = {2, 5, 11, 27, 7};
+		const uint32_t n = static_cast<uint32_t>(toks.size());
+		CHECK(prefill_slot(*hip, cfg, 0u, toks) == 0 &&
+		              prefill_slot(*cpu, cfg, 0u, toks) == 0,
+		      tag + "prefill");
+		for (uint32_t l = 0u; l < cfg.n_layers; l++)
+			CHECK(hip->layer_state_bytes(l, n) == cpu->layer_state_bytes(l, n),
+			      tag + "layer " + std::to_string(l) + " state bytes");
+		CHECK(hip->sync() == 0, tag + "sync");
+	}
+	CHECK(st->active_allocs == 0, tag + "teardown");
+}
+
+/* AltUp Scope steering: every token row owns p streams, so the kernel row offset is token_row * p. */
+void check_steer_rows(const mock_hip_state *st, uint32_t p, uint32_t n_rows, const std::string &tag)
+{
+	const auto steer = launches_of(st, "scope_steer_apply_row");
+	CHECK(steer.size() == n_rows, tag + "one steer launch per token row");
+	if (steer.size() != n_rows)
+		return;
+	for (uint32_t r = 0u; r < n_rows; r++) {
+		CHECK(steer[r]->args[7] == static_cast<unsigned long long>(r) * p,
+		      tag + "row " + std::to_string(r) + " offset is token_row * residual_streams");
+		CHECK(steer[r]->args[4] == 1u, tag + "AltUp steers a single stream per row");
+	}
+}
+
+void mock_altup_steering(MockCtx &mc, const Variant &v)
+{
+	const std::string tag = std::string(v.name) + " steering: ";
+	mc.reset_state();
+	mock_hip_state *st = mc.get_state();
+	{
+		auto hip = create_hip_backend(mc.lib, mc.hsaco);
+		Opened o;
+		CHECK(hip != nullptr && open_variant(v.path, o), tag + "setup");
+		if (!hip || !o.store)
+			return;
+		const ModelConfig &cfg = o.cfg;
+		const uint32_t p = cfg.altup_num_inputs;
+		CHECK(p == 4u, tag + "p = 4");
+		CHECK(hip->load_model(*o.store, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		              hip->alloc_state_paged(pool_cfg()) == 0,
+		      tag + "load + alloc");
+
+		scope::ScopePlan plan;
+		scope::SteerOp op;
+		op.layer = 1u;
+		op.add_vec = std::vector<float>(cfg.d_model, 0.25f);
+		plan.steer_ops.push_back(op);
+
+		const std::vector<int32_t> toks = {2, 5, 11};
+		const uint32_t n = static_cast<uint32_t>(toks.size());
+		BatchItem bi{0u, n - 1u};
+		CHECK(hip->reserve_batch_kv_blocks(&bi, 1u) == 0 &&
+		              hip->set_ple_tokens_slot(0u, toks.data(), 0u, n) == 0 &&
+		              hip->embed_tokens(toks.data(), n) == 0,
+		      tag + "prefill setup");
+		st->launch_log_count = 0;
+		hip->set_scope_context(&plan, nullptr);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, n) == 0, tag + "prefill");
+		hip->set_scope_context(nullptr, nullptr);
+		check_steer_rows(st, p, n, tag + "prefill: ");
+
+		/* three single-token slots in one batched decode: rows 0, 1, 2 */
+		for (uint32_t slot = 1u; slot < 3u; slot++)
+			CHECK(prefill_slot(*hip, cfg, slot, toks) == 0, tag + "prefill slot");
+		const BatchItem items[3] = {{0u, n}, {1u, n}, {2u, n}};
+		const int32_t btoks[3] = {7, 8, 9};
+		const scope::ScopePlan *plans[3] = {&plan, &plan, &plan};
+		CHECK(hip->reserve_batch_kv_blocks(items, 3u) == 0 &&
+		              hip->set_ple_tokens_batched(items, btoks, 3u) == 0 &&
+		              hip->embed_tokens(btoks, 3u) == 0,
+		      tag + "batched setup");
+		st->launch_log_count = 0;
+		hip->set_scope_context_batched(plans, nullptr, 3u);
+		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, items, 3u) == 0,
+		      tag + "batched decode");
+		hip->set_scope_context(nullptr, nullptr);
+		check_steer_rows(st, p, 3u, tag + "batched: ");
+		CHECK(hip->sync() == 0, tag + "sync");
+	}
+	CHECK(st->active_allocs == 0, tag + "teardown");
 }
 
 /* HIP Graph decode capture: the AltUp layer body is one static launch sequence that replays at every position. */
@@ -1547,6 +1656,11 @@ std::vector<Variant> make_variants(const fs::path &root)
 	wide.d_ff = {96u, 32u, 64u, 48u};
 	wide.sparsity = {0.95f, 0.90f, 0.80f, 0.0f};
 	add_hf("hf-matformer", wide, 2024u);
+	/* two residual streams, non-zero active stream */
+	Gemma3nSynthSpec p2 = base;
+	p2.altup_num_inputs = 2u;
+	p2.altup_active_idx = 1u;
+	add_gguf("gguf-p2-active1", p2, 3131u);
 	return vs;
 }
 
@@ -1593,6 +1707,8 @@ void run_mock(const std::string &lib, const std::string &hsaco_in)
 	mock_graph_decode(mc, variants[2]);
 	mock_graph_decode(mc, variants[1]);
 	mock_lazy_kernels(mc, variants[0]);
+	mock_state_parity(mc, variants.back());
+	mock_altup_steering(mc, variants[0]);
 
 	/* LayerSplit / PrefillDecode / engine topologies need layers 4, 5 to share the KV of 2, 3 (6-layer model) */
 	Gemma3nSynthSpec six = {};
