@@ -1951,6 +1951,89 @@ struct Eagle3ArgmaxD2tParams {
 	cinder_u32 pad2;
 };
 
+/* Mamba-2 / ShortConv hybrid kernels (engine/kernels/mamba2_ops.metal) */
+struct Mamba2ConvParams {
+	cinder_u32 n_tokens; /* rows convolved per item (batched decode: 1) */
+	cinder_u32 n_items;  /* batched decode: item count; otherwise 1 */
+	cinder_u32 conv_dim;
+	cinder_u32 conv_k;
+	cinder_u32 in_stride;  /* floats between consecutive input rows */
+	cinder_u32 out_stride; /* floats between consecutive output rows */
+	cinder_u32 has_bias;
+	cinder_u32 batched;
+	cinder_u32 record_history;
+	cinder_u32 max_hist_slots;
+	cinder_u32 hist_slot_offset;
+	cinder_u32 pad0;
+};
+
+struct Mamba2SsmParams {
+	cinder_u32 n_tokens; /* tokens per item (batched decode: 1) */
+	cinder_u32 n_items;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	cinder_u32 d_state;
+	cinder_u32 n_groups;
+	cinder_u32 d_inner;
+	cinder_u32 conv_dim;  /* row stride of the convolved [x | B | C] input */
+	cinder_u32 dt_stride; /* row stride of the raw dt source */
+	cinder_u32 batched;
+	cinder_u32 state_is_bf16;
+	cinder_u32 record_history;
+	cinder_u32 max_hist_slots;
+	cinder_u32 hist_slot_offset;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	float dt_min;
+	float dt_max; /* <= 0: unbounded */
+	float pad2;
+	float pad3;
+};
+
+struct Mamba2NormParams {
+	cinder_u32 n_rows;
+	cinder_u32 d_inner;
+	cinder_u32 norm_groups;
+	cinder_u32 z_stride;
+	float eps;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct ShortConvParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_items;
+	cinder_u32 d_model;
+	cinder_u32 conv_k;
+	cinder_u32 has_bias;
+	cinder_u32 batched;
+	cinder_u32 record_history;
+	cinder_u32 max_hist_slots;
+	cinder_u32 hist_slot_offset;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct ScaleAddParams {
+	cinder_u32 count;
+	float scale;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct MoeExpertRelu2Params {
+	cinder_u32 n_rows;
+	cinder_u32 d_ff;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 has_bias;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -2093,6 +2176,13 @@ static_assert(sizeof(Eagle3CausalGqaParams) % 16u == 0u,
               "Eagle3CausalGqaParams must be 16-byte multiple");
 static_assert(sizeof(Eagle3ArgmaxD2tParams) % 16u == 0u,
               "Eagle3ArgmaxD2tParams must be 16-byte multiple");
+static_assert(sizeof(Mamba2ConvParams) % 16u == 0u, "Mamba2ConvParams must be 16-byte multiple");
+static_assert(sizeof(Mamba2SsmParams) % 16u == 0u, "Mamba2SsmParams must be 16-byte multiple");
+static_assert(sizeof(Mamba2NormParams) % 16u == 0u, "Mamba2NormParams must be 16-byte multiple");
+static_assert(sizeof(ShortConvParams) % 16u == 0u, "ShortConvParams must be 16-byte multiple");
+static_assert(sizeof(ScaleAddParams) % 16u == 0u, "ScaleAddParams must be 16-byte multiple");
+static_assert(sizeof(MoeExpertRelu2Params) % 16u == 0u,
+              "MoeExpertRelu2Params must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

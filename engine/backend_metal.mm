@@ -443,6 +443,25 @@ struct MetalLayerWeights {
 	id<MTLBuffer> ssm_conv1d_w = nil;
 	id<MTLBuffer> ssm_norm_w   = nil;
 
+	/*
+	 * Mamba-2 (Nemotron-H, Granite 4.0 Hybrid, Bamba) and ShortConv (LFM2): ssm_in is the fused input
+	 * projection; ssm_conv1d_w ([channel][k]), ssm_norm_w and ssm_out are shared with the DeltaNet fields.
+	 */
+	MetalWeight ssm_in;
+	id<MTLBuffer> ssm_in_bias = nil;
+	id<MTLBuffer> ssm_conv1d_bias = nil;
+	id<MTLBuffer> ssm_out_bias = nil;
+	id<MTLBuffer> ssm_d = nil;
+
+	/* Non-gated ReLU^2 experts / shared expert and the Nemotron-H latent MoE bottleneck */
+	bool moe_non_gated = false;
+	bool shared_non_gated = false;
+	uint32_t moe_latent_dim = 0u;
+	MetalWeight moe_latent_down;
+	MetalWeight moe_latent_up;
+	id<MTLBuffer> moe_latent_down_bias = nil;
+	id<MTLBuffer> moe_latent_up_bias = nil;
+
 	/* PLE Per-Layer N-Gram Hash Embeddings (qwen4exp) */
 	bool          has_ple               = false;
 	uint32_t      ple_layer_idx         = 0u;
@@ -985,14 +1004,47 @@ public:
 				"supported with QSA sparse attention or MTP\n");
 			return -ENOTSUP;
 		}
-		if (manifest.has_any_mamba2 || manifest.has_any_shortconv ||
-		    cfg.single_sublayer_blocks || cfg.has_residual_scale() ||
-		    cfg.ffn_act == FfnActivation::ReLU2 ||
-		    cfg.moe_ffn_act == FfnActivation::ReLU2 || cfg.moe_latent_size > 0u) {
+		if (manifest.has_any_mamba2) {
+			/* Per-lane register state holds d_state <= 256; conv history lives in kernel registers. */
+			if (cfg.ssm_key_dim == 0u || cfg.ssm_key_dim > 256u ||
+			    cfg.ssm_conv_kernel == 0u || cfg.ssm_conv_kernel > 16u ||
+			    cfg.ssm_key_heads == 0u ||
+			    (cfg.ssm_val_heads % cfg.ssm_key_heads) != 0u ||
+			    (cfg.effective_ssm_norm_groups() > 0u &&
+			     (cfg.ssm_inner_dim % cfg.effective_ssm_norm_groups()) != 0u)) {
+				std::fprintf(stderr,
+				             "MetalBackend: unsupported Mamba-2 geometry "
+				             "(d_state=%u conv_k=%u "
+				             "heads=%u groups=%u)\n",
+				             cfg.ssm_key_dim, cfg.ssm_conv_kernel,
+				             cfg.ssm_val_heads, cfg.ssm_key_heads);
+				return -ENOTSUP;
+			}
+		}
+		if (manifest.has_any_shortconv &&
+		    (cfg.shortconv_l_cache == 0u || cfg.shortconv_l_cache > 16u)) {
 			std::fprintf(stderr,
-			             "MetalBackend: Mamba-2 / ShortConv / ReLU^2 / latent MoE / "
-			             "single-sublayer / residual_scale models are not yet "
-			             "supported on Metal\n");
+			             "MetalBackend: unsupported ShortConv kernel length %u\n",
+			             cfg.shortconv_l_cache);
+			return -ENOTSUP;
+		}
+		if (manifest.has_any_moe && ffn_activation_is_non_gated(cfg.moe_ffn_act) &&
+		    cfg.moe_ffn_act != FfnActivation::ReLU2) {
+			std::fprintf(stderr, "MetalBackend: non-gated MoE experts support only "
+			                     "ReLU^2 on Metal\n");
+			return -ENOTSUP;
+		}
+		if (cfg.moe_latent_size > 0u && manifest.has_any_moe &&
+		    !ffn_activation_is_non_gated(cfg.moe_ffn_act)) {
+			std::fprintf(
+				stderr,
+				"MetalBackend: latent MoE requires non-gated ReLU^2 experts\n");
+			return -ENOTSUP;
+		}
+		if (ffn_activation_is_non_gated(cfg.ffn_act) && !cfg.is_bidirectional() &&
+		    cfg.ffn_act != FfnActivation::ReLU2) {
+			std::fprintf(stderr, "MetalBackend: non-gated decoder FFN supports only "
+			                     "ReLU^2 on Metal\n");
 			return -ENOTSUP;
 		}
 
@@ -1029,6 +1081,8 @@ public:
 			max_seq_len_     = 0u;
 			has_any_full_    = manifest.has_any_full;
 			has_any_linear_  = manifest.has_any_linear;
+			has_any_mamba2_ = manifest.has_any_mamba2;
+			has_any_shortconv_ = manifest.has_any_shortconv;
 			has_any_gate_    = manifest.has_any_gate;
 			has_any_moe_     = manifest.has_any_moe;
 			has_any_shexp_   = manifest.has_any_shexp;
@@ -1344,9 +1398,22 @@ public:
 						                      ? cfg_.mla.kv_row_elems()
 						                      : cfg_.head_dim_for_layer(gl);
 						ld.kv_source_layer = cfg_.kv_source_layer(gl);
-						if (lw.kind == LayerKind::LinearAttention) {
+						if (lw.kind == LayerKind::LinearAttention ||
+						    lw.kind == LayerKind::Mamba2) {
 							ld.conv_bytes = conv_b;
 							ld.s_elems    = s_b / sizeof(float);
+						}
+						if (lw.kind == LayerKind::ShortConv) {
+							const size_t sc_hist =
+								(cfg_.shortconv_l_cache > 1u)
+									? static_cast<size_t>(
+										  cfg_.shortconv_l_cache -
+										  1u)
+									: 0u;
+							ld.conv_bytes =
+								static_cast<size_t>(cfg_.d_model) *
+								sc_hist * sizeof(float);
+							ld.s_elems = 0u;
 						}
 						if (lw.kind == LayerKind::KdaLinearAttention) {
 							ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
@@ -1568,7 +1635,7 @@ public:
 			return -EINVAL;
 		if (!rec_history_enabled_ || slot_idx >= rec_history_max_slots_)
 			return -EINVAL;
-		if (!has_any_linear_ && !has_any_kda_ && !has_any_ple_)
+		if (!has_any_recurrent_state() && !has_any_kda_ && !has_any_ple_)
 			return 0;
 		if (slot_idx >= hist_alloc_slots_)
 			return -EINVAL;
@@ -4239,7 +4306,9 @@ public:
 			if (enc == nil)
 				return -ENOMEM;
 
-			if (lw.is_moe) {
+			if (!layer_runs_ffn(lw)) {
+				/* mixer-only block: nothing to compute, finish skips the residual */
+			} else if (lw.is_moe) {
 				encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
 				if (lw.has_shared_expert)
 					encode_shared_expert_add(enc, lw, n_tokens, proj_buf_);
@@ -4364,7 +4433,8 @@ public:
 				encode_add_residual(enc, proj_buf_, ffn_parallel_buf_,
 				                    n_tokens * cfg_.d_model);
 			}
-			encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+			if (layer_runs_ffn(lw))
+				encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
 			if (lw.has_gemma4_ple && !scope_ple_all_disabled(split_spec))
 				encode_gemma4_ple_layer(enc,
 				                        static_cast<uint32_t>(layer - layer_start_),
@@ -5121,6 +5191,16 @@ private:
 			{"deltanet_chunk_state_out_k128",
 		         &MetalBackend::pso_dn_chunk_state_out_k128_},
 			{"deltanet_rms_norm_gate", &MetalBackend::pso_dn_rms_norm_gate_},
+			{"mamba2_conv1d_silu_f32", &MetalBackend::pso_mamba2_conv_},
+			{"mamba2_decode_ssm_f32", &MetalBackend::pso_mamba2_decode_f32_},
+			{"mamba2_decode_ssm_bf16", &MetalBackend::pso_mamba2_decode_bf16_},
+			{"mamba2_prefill_ssd_chunk_f32", &MetalBackend::pso_mamba2_ssd_f32_},
+			{"mamba2_prefill_ssd_chunk_bf16", &MetalBackend::pso_mamba2_ssd_bf16_},
+			{"mamba2_gated_rmsnorm_f32", &MetalBackend::pso_mamba2_norm_},
+			{"shortconv_fused_f32", &MetalBackend::pso_shortconv_},
+			{"relu2_f32", &MetalBackend::pso_relu2_},
+			{"moe_expert_bias_relu2_f32", &MetalBackend::pso_moe_relu2_},
+			{"residual_add_scaled_f32", &MetalBackend::pso_add_res_scaled_},
 			{"moe_group_tokens", &MetalBackend::pso_moe_group_},
 			{"moe_gather_sorted_x", &MetalBackend::pso_moe_gather_},
 			{"moe_ungroup_weighted_reduce", &MetalBackend::pso_moe_ungroup_},
@@ -5949,6 +6029,18 @@ private:
 		release_buf(lw.ssm_a);
 		release_buf(lw.ssm_conv1d_w);
 		release_buf(lw.ssm_norm_w);
+		release_weight(lw.ssm_in);
+		release_buf(lw.ssm_in_bias);
+		release_buf(lw.ssm_conv1d_bias);
+		release_buf(lw.ssm_out_bias);
+		release_buf(lw.ssm_d);
+		release_weight(lw.moe_latent_down);
+		release_weight(lw.moe_latent_up);
+		release_buf(lw.moe_latent_down_bias);
+		release_buf(lw.moe_latent_up_bias);
+		lw.moe_non_gated = false;
+		lw.shared_non_gated = false;
+		lw.moe_latent_dim = 0u;
 
 		release_weight(lw.ple_key);
 		release_weight(lw.ple_value);
@@ -6161,9 +6253,12 @@ private:
 		has_head_           = false;
 		has_any_full_       = false;
 		has_any_linear_     = false;
+		has_any_mamba2_ = false;
+		has_any_shortconv_ = false;
 		has_any_gate_       = false;
 		has_any_moe_        = false;
 		has_any_moe_gu_bias_ = false;
+		has_any_moe_non_gated_ = false;
 		has_any_shexp_      = false;
 		has_any_qsa_        = false;
 		has_any_ple_        = false;
@@ -6260,6 +6355,11 @@ private:
 		release_buf(lin_a_buf_);
 		release_buf(lin_b_buf_);
 		release_buf(lin_y_buf_);
+		release_buf(mamba_proj_buf_);
+		release_buf(mamba_xbc_buf_);
+		release_buf(mamba_y_buf_);
+		release_buf(moe_lat_in_buf_);
+		release_buf(moe_lat_out_buf_);
 		release_buf(dn_q_norm_buf_);
 		release_buf(dn_k_norm_buf_);
 		release_buf(dn_w_buf_);
@@ -6465,16 +6565,29 @@ private:
 				if (st.dsa_idx == nil || st.dsa_pool == nil)
 					return -ENOMEM;
 			}
-		} else {
+		} else if (!layer_kind_is_ffn_only(lw.kind)) {
 			const bool kda = (lw.kind == LayerKind::KdaLinearAttention);
-			const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-						 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-						 : 0u;
-			const size_t conv_bytes = kda ? cfg_.glm5.kda.conv_state_elems() * sizeof(float)
-						      : static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
-			const size_t s_elems = kda ? cfg_.glm5.kda.delta_state_elems()
-						   : static_cast<size_t>(cfg_.ssm_val_heads) *
-							     cfg_.ssm_key_dim * cfg_.ssm_val_dim;
+			const bool shortconv = (lw.kind == LayerKind::ShortConv);
+			const size_t conv_hist =
+				shortconv
+					? ((cfg_.shortconv_l_cache > 1u)
+			                           ? static_cast<size_t>(cfg_.shortconv_l_cache -
+			                                                 1u)
+			                           : 0u)
+					: ((cfg_.ssm_conv_kernel > 1u)
+			                           ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
+			                           : 0u);
+			const size_t conv_bytes =
+				kda ? cfg_.glm5.kda.conv_state_elems() * sizeof(float)
+				    : (shortconv ? static_cast<size_t>(cfg_.d_model) * conv_hist *
+			                                   sizeof(float)
+			                         : static_cast<size_t>(cfg_.ssm_qkv_dim) *
+			                                   conv_hist * sizeof(float));
+			const size_t s_elems =
+				kda ? cfg_.glm5.kda.delta_state_elems()
+				    : (shortconv ? 0u
+			                         : static_cast<size_t>(cfg_.ssm_val_heads) *
+			                                   cfg_.ssm_key_dim * cfg_.ssm_val_dim);
 			const size_t s_bytes = recurrent_state_bytes(live_state_format, s_elems);
 			st.conv_bytes = conv_bytes;
 			st.s_bytes    = s_bytes;
@@ -6524,7 +6637,24 @@ private:
 		return cfg_.ffn_act == FfnActivation::GptOssSwiGlu ||
 		       cfg_.moe_ffn_act == FfnActivation::GeGluTanh ||
 		       cfg_.moe_gate_up_interleaved || cfg_.moe_scale_input ||
-		       (!cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f) || has_any_moe_gu_bias_;
+		       (!cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f) || has_any_moe_gu_bias_ ||
+		       has_any_moe_non_gated_;
+	}
+
+	bool mamba_scratch_wanted() const
+	{
+		return !experts_only_ && (has_any_mamba2_ || has_any_shortconv_);
+	}
+
+	bool moe_latent_scratch_wanted() const
+	{
+		return (has_any_moe_ || cfg_.is_moe()) && cfg_.moe_latent_size > 0u;
+	}
+
+	/* Widest per-row expert input: d_model, or the latent width when a latent bottleneck feeds the experts. */
+	size_t moe_expert_in_max() const
+	{
+		return std::max<size_t>(cfg_.d_model, cfg_.moe_latent_size);
 	}
 
 	/* Chunked DeltaNet prefill scratch is only needed while a matrix-core path can be selected. */
@@ -6920,6 +7050,8 @@ private:
 		      moe_indirect_gu_buf_ != nil &&
 		      (!cfg_.moe_scale_input || moe_sorted_weights_buf_ != nil))) &&
 		    (!dn_chunk_scratch_wanted() || dn_q_norm_buf_ != nil) &&
+		    (!mamba_scratch_wanted() || mamba_proj_buf_ != nil) &&
+		    (!moe_latent_scratch_wanted() || moe_lat_in_buf_ != nil) &&
 		    (!has_gemma4_ple_ || experts_only_ || gemma4_ple_cur_buf_ != nil) &&
 		    (!cfg_.moe_parallel_dense || experts_only_ || ffn_parallel_buf_ != nil) &&
 		    (need_fsk == 0u || (flash_splitk_cap_item_splits_ >= need_fsk &&
@@ -7011,7 +7143,8 @@ private:
 					moe_tok_slot_buf_       = alloc_shared_buf(rows * sizeof(uint32_t));
 					moe_tile_map_buf_       = alloc_shared_buf(tiles * sizeof(MetalMoeTileDesc));
 					moe_indirect_buf_       = alloc_shared_buf(sizeof(MetalMoeIndirectArgs));
-					moe_sorted_x_buf_       = alloc_shared_buf(rows * d * sizeof(float));
+					moe_sorted_x_buf_ = alloc_shared_buf(
+						rows * moe_expert_in_max() * sizeof(float));
 					if (!moe_expert_offsets_buf_ || !moe_tile_offsets_buf_ || !moe_sorted_idx_buf_ ||
 					    !moe_tok_slot_buf_ || !moe_tile_map_buf_ || !moe_indirect_buf_ ||
 					    !moe_sorted_x_buf_)
@@ -7021,8 +7154,8 @@ private:
 				if (custom_moe_scratch_wanted()) {
 					const size_t rows = static_cast<size_t>(cap) * top_k;
 					if (moe_sorted_x_buf_ == nil)
-						moe_sorted_x_buf_ =
-							alloc_shared_buf(rows * d * sizeof(float));
+						moe_sorted_x_buf_ = alloc_shared_buf(
+							rows * moe_expert_in_max() * sizeof(float));
 					moe_raw_gu_buf_ = alloc_shared_buf(rows * 2u * d_ff_exp *
 					                                   sizeof(float));
 					moe_ones_buf_ = alloc_shared_buf(rows * sizeof(float));
@@ -7042,6 +7175,33 @@ private:
 					for (size_t i = 0u; i < rows; i++)
 						ones[i] = 1.0f;
 				}
+			}
+
+			if (moe_latent_scratch_wanted()) {
+				const size_t lat = cfg_.moe_latent_size;
+				moe_lat_in_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * lat *
+				                                   sizeof(float));
+				moe_lat_out_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * lat *
+				                                    sizeof(float));
+				if (!moe_lat_in_buf_ || !moe_lat_out_buf_)
+					goto oom;
+			}
+
+			if (mamba_scratch_wanted()) {
+				const size_t conv_d = cfg_.ssm_qkv_dim;
+				const size_t inner_d = cfg_.ssm_inner_dim;
+				const size_t proj_d = std::max<size_t>(
+					inner_d + conv_d + cfg_.ssm_val_heads, 3u * d);
+				mamba_proj_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
+				                                   proj_d * sizeof(float));
+				mamba_xbc_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
+				                                  std::max<size_t>(conv_d, 1u) *
+				                                  sizeof(float));
+				mamba_y_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
+				                                std::max<size_t>(inner_d, d) *
+				                                sizeof(float));
+				if (!mamba_proj_buf_ || !mamba_xbc_buf_ || !mamba_y_buf_)
+					goto oom;
 			}
 
 			if (need_trunk && cfg_.has_mhc() && !cfg_.is_glm5()) {
@@ -7867,7 +8027,33 @@ private:
 		                                                 lw.ffn_post_norm_2_w)) != 0)
 			return rc;
 
-		if (cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f) {
+		const uint32_t exp_in_dim = (m.latent_dim > 0u) ? m.latent_dim : cfg_.d_model;
+		lw.moe_non_gated = m.non_gated;
+		lw.moe_latent_dim = m.latent_dim;
+		if (m.latent_dim > 0u) {
+			if (!m.latent_down || !m.latent_up)
+				return -EINVAL;
+			if ((rc = upload_matrix_weight(*m.latent_down, lw.moe_latent_down)) != 0 ||
+			    (rc = upload_matrix_weight(*m.latent_up, lw.moe_latent_up)) != 0)
+				return rc;
+			if (m.latent_down_bias &&
+			    (rc = upload_f32_tensor(m.latent_down_bias, m.latent_dim,
+			                            lw.moe_latent_down_bias)) != 0)
+				return rc;
+			/* The primary adds the up-projection bias once; an experts_only secondary must not. */
+			if (!experts_only_ && m.latent_up_bias &&
+			    (rc = upload_f32_tensor(m.latent_up_bias, cfg_.d_model,
+			                            lw.moe_latent_up_bias)) != 0)
+				return rc;
+		}
+
+		if (m.non_gated) {
+			if ((rc = upload_expert_slice(*m.up_exps, m.exp_start, m.exp_end,
+			                              lw.ffn_up_exps)) != 0)
+				return rc;
+			lw.moe_fused_gate_up = false;
+			has_any_moe_non_gated_ = true;
+		} else if (cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f) {
 			if ((rc = upload_moe_limit_experts(m, lw)) != 0)
 				return rc;
 		} else if (m.fused_gate_up) {
@@ -7910,11 +8096,15 @@ private:
 		}
 		if (m.down_exps_bias &&
 		    (rc = upload_expert_bias_slice(m.down_exps_bias, m.exp_start, m.exp_end,
-		                                   cfg_.d_model, lw.moe_down_exps_bias)) != 0)
+		                                   exp_in_dim, lw.moe_down_exps_bias)) != 0)
 			return rc;
 
 		if (m.has_shared_expert) {
-			if (m.shared_fused_gate_up) {
+			lw.shared_non_gated = m.shared_non_gated;
+			if (m.shared_non_gated) {
+				if ((rc = upload_matrix_weight(*m.shared_up, lw.ffn_up_shexp)) != 0)
+					return rc;
+			} else if (m.shared_fused_gate_up) {
 				if ((rc = upload_matrix_split_rows(*m.shared_gate_up, m.d_ff_shared, m.d_ff_shared,
 								   lw.ffn_gate_shexp, lw.ffn_up_shexp)) != 0)
 					return rc;
@@ -8117,6 +8307,14 @@ private:
 				lw.has_qsa   = true;
 				lw.qsa_kpool = m.full_attn.qsa.kpool;
 			}
+		} else if (m.mamba2.present) {
+			if ((rc = upload_mamba2_layer(m.mamba2, lw)) != 0)
+				return rc;
+		} else if (m.shortconv.present) {
+			if ((rc = upload_shortconv_layer(m.shortconv, lw)) != 0)
+				return rc;
+		} else if (layer_kind_is_ffn_only(m.kind)) {
+			/* Nemotron-H MlpOnly / MoeOnly: norm -> FFN only, no mixer weights. */
 		} else {
 			if (m.linear_attn.fused_qkvz) {
 				if ((rc = upload_matrix_split_rows(*m.linear_attn.qkvz, cfg_.ssm_qkv_dim,
@@ -8150,7 +8348,9 @@ private:
 				return rc;
 		}
 
-		if (!m.moe.present || cfg_.moe_parallel_dense) {
+		const bool mixer_only_block =
+			cfg_.single_sublayer_blocks && !layer_kind_is_ffn_only(m.kind);
+		if (!mixer_only_block && (!m.moe.present || cfg_.moe_parallel_dense)) {
 			if (m.dense_ffn.gate_up) {
 				if ((rc = upload_matrix_weight(*m.dense_ffn.gate_up,
 				                               lw.ffn_gate_up)) != 0)
@@ -8206,6 +8406,60 @@ private:
 				return (rc != 0) ? rc : -EINVAL;
 			lw.layer_output_scale = ls[0];
 		}
+		return 0;
+	}
+
+	int upload_mamba2_layer(const Mamba2WeightManifest &a, MetalLayerWeights &lw)
+	{
+		const size_t n_heads = cfg_.ssm_val_heads;
+		const size_t d_inner = cfg_.ssm_inner_dim;
+		const size_t conv_d = cfg_.ssm_qkv_dim;
+		const size_t in_proj_d = d_inner + conv_d + n_heads;
+		int rc = 0;
+		if (!a.in_proj || !a.out || !a.conv1d || !a.dt_bias || !a.ssm_a || !a.ssm_d ||
+		    !a.norm)
+			return -EINVAL;
+		if ((rc = upload_matrix_weight(*a.in_proj, lw.ssm_in)) != 0 ||
+		    (rc = upload_matrix_weight(*a.out, lw.ssm_out)) != 0 ||
+		    (rc = upload_f32_tensor(a.dt_bias, n_heads, lw.ssm_dt_bias)) != 0 ||
+		    (rc = upload_f32_tensor(a.ssm_a, n_heads, lw.ssm_a)) != 0 ||
+		    (rc = upload_f32_tensor(a.ssm_d, n_heads, lw.ssm_d)) != 0 ||
+		    (rc = upload_f32_tensor(a.norm, d_inner, lw.ssm_norm_w)) != 0 ||
+		    (rc = upload_conv1d_transposed(a.conv1d, cfg_.ssm_qkv_dim, cfg_.ssm_conv_kernel,
+		                                   lw.ssm_conv1d_w)) != 0)
+			return rc;
+		if (a.in_proj_bias &&
+		    (rc = upload_f32_tensor(a.in_proj_bias, in_proj_d, lw.ssm_in_bias)) != 0)
+			return rc;
+		if (a.conv1d_bias &&
+		    (rc = upload_f32_tensor(a.conv1d_bias, conv_d, lw.ssm_conv1d_bias)) != 0)
+			return rc;
+		if (a.out_bias &&
+		    (rc = upload_f32_tensor(a.out_bias, cfg_.d_model, lw.ssm_out_bias)) != 0)
+			return rc;
+		return 0;
+	}
+
+	int upload_shortconv_layer(const ShortConvWeightManifest &a, MetalLayerWeights &lw)
+	{
+		int rc = 0;
+		if (!a.in_proj || !a.out || !a.conv)
+			return -EINVAL;
+		if ((rc = upload_matrix_weight(*a.in_proj, lw.ssm_in)) != 0 ||
+		    (rc = upload_matrix_weight(*a.out, lw.ssm_out)) != 0 ||
+		    (rc = upload_conv1d_transposed(a.conv, cfg_.d_model, cfg_.shortconv_l_cache,
+		                                   lw.ssm_conv1d_w)) != 0)
+			return rc;
+		if (a.in_proj_bias &&
+		    (rc = upload_f32_tensor(a.in_proj_bias, 3u * static_cast<size_t>(cfg_.d_model),
+		                            lw.ssm_in_bias)) != 0)
+			return rc;
+		if (a.conv_bias &&
+		    (rc = upload_f32_tensor(a.conv_bias, cfg_.d_model, lw.ssm_conv1d_bias)) != 0)
+			return rc;
+		if (a.out_bias &&
+		    (rc = upload_f32_tensor(a.out_bias, cfg_.d_model, lw.ssm_out_bias)) != 0)
+			return rc;
 		return 0;
 	}
 
@@ -9953,6 +10207,217 @@ private:
 	}
 
 	/*
+	 * Mamba-2 sublayer, x_norm_buf_ -> proj_buf_ (Nemotron-H, Granite 4.0 Hybrid, Bamba): fused in_proj
+	 * [z | xBC | dt], causal conv1d + SiLU of xBC, the scalar-decay SSM recurrence, the post-gate grouped RMSNorm
+	 * and out_proj. State and history use the CpuRefBackend layouts: conv_state [channel][k - 1], S [head][row][d_state].
+	 */
+	void encode_mamba2_impl(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
+	                        MetalLayerState &st, const SlotBatchSpec &spec) const
+	{
+		const uint32_t n = spec.n_tokens;
+		const bool batched = spec.is_batched();
+		const uint32_t d_inner = cfg_.ssm_inner_dim;
+		const uint32_t conv_d = cfg_.ssm_qkv_dim;
+		const uint32_t n_heads = cfg_.ssm_val_heads;
+		const uint32_t in_dim = d_inner + conv_d + n_heads;
+		const uint32_t groups = cfg_.effective_ssm_norm_groups();
+		const NSUInteger meta_bytes = static_cast<NSUInteger>(n) * sizeof(uint32_t);
+		const NSUInteger conv_off =
+			batched ? 0u : static_cast<NSUInteger>(spec.slot_id) * st.conv_bytes;
+		const NSUInteger s_off =
+			batched ? 0u : static_cast<NSUInteger>(spec.slot_id) * st.s_bytes;
+		const bool rec_hist = (!batched && spec.slot_id == 0u && rec_history_enabled_);
+		const bool rec_conv = rec_hist && st.hist_conv != nil;
+		const bool rec_s = rec_hist && st.hist_s != nil;
+		const bool bf16 = (state_coord_.live_state_format() == RecurrentStateFormat::Bf16);
+
+		encode_matmul(enc, x_norm_buf_, n, lw.ssm_in, lw.ssm_in_bias, mamba_proj_buf_);
+
+		{
+			Mamba2ConvParams cp{};
+			cp.n_tokens = batched ? 1u : n;
+			cp.n_items = batched ? n : 1u;
+			cp.conv_dim = conv_d;
+			cp.conv_k = cfg_.ssm_conv_kernel;
+			cp.in_stride = in_dim;
+			cp.out_stride = conv_d;
+			cp.has_bias = (lw.ssm_conv1d_bias != nil) ? 1u : 0u;
+			cp.batched = batched ? 1u : 0u;
+			cp.record_history = rec_conv ? 1u : 0u;
+			cp.max_hist_slots = rec_hist ? rec_history_max_slots_ : 0u;
+			cp.hist_slot_offset = rec_hist ? st.hist_ssm_cursor : 0u;
+			[enc setComputePipelineState:pso_mamba2_conv_];
+			[enc setBuffer:mamba_proj_buf_
+				 offset:static_cast<NSUInteger>(d_inner) * sizeof(float)
+				atIndex:0];
+			[enc setBuffer:lw.ssm_conv1d_w offset:0 atIndex:1];
+			[enc setBuffer:(lw.ssm_conv1d_bias != nil ? lw.ssm_conv1d_bias : dummy_buf_)
+				 offset:0
+				atIndex:2];
+			[enc setBuffer:(st.conv_state != nil ? st.conv_state : dummy_buf_)
+				 offset:(st.conv_state != nil ? conv_off : 0u)
+				atIndex:3];
+			[enc setBuffer:mamba_xbc_buf_ offset:0 atIndex:4];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:5];
+			if (batched)
+				[enc setBytes:spec.batch_slot_ids length:meta_bytes atIndex:6];
+			else
+				[enc setBuffer:dummy_buf_ offset:0 atIndex:6];
+			[enc setBuffer:(rec_conv ? st.hist_conv : dummy_buf_) offset:0 atIndex:7];
+			const NSUInteger tg_x = std::min<NSUInteger>(
+				std::min<NSUInteger>(
+					256u,
+					std::max<NSUInteger>(
+						1u,
+						[pso_mamba2_conv_ maxTotalThreadsPerThreadgroup])),
+				std::max<NSUInteger>(1u, conv_d));
+			[enc dispatchThreads:MTLSizeMake(conv_d, cp.n_items, 1u)
+				threadsPerThreadgroup:MTLSizeMake(tg_x, 1u, 1u)];
+		}
+
+		{
+			Mamba2SsmParams sp{};
+			sp.n_tokens = batched ? 1u : n;
+			sp.n_items = batched ? n : 1u;
+			sp.n_heads = n_heads;
+			sp.head_dim = cfg_.ssm_val_dim;
+			sp.d_state = cfg_.ssm_key_dim;
+			sp.n_groups = cfg_.ssm_key_heads;
+			sp.d_inner = d_inner;
+			sp.conv_dim = conv_d;
+			sp.dt_stride = in_dim;
+			sp.batched = batched ? 1u : 0u;
+			sp.state_is_bf16 = bf16 ? 1u : 0u;
+			sp.record_history = rec_s ? 1u : 0u;
+			sp.max_hist_slots = rec_hist ? rec_history_max_slots_ : 0u;
+			sp.hist_slot_offset = rec_hist ? st.hist_ssm_cursor : 0u;
+			sp.dt_min = cfg_.ssm_dt_min;
+			sp.dt_max = cfg_.ssm_dt_max;
+			id<MTLComputePipelineState> pso =
+				(sp.n_tokens == 1u)
+					? (bf16 ? pso_mamba2_decode_bf16_ : pso_mamba2_decode_f32_)
+					: (bf16 ? pso_mamba2_ssd_bf16_ : pso_mamba2_ssd_f32_);
+			[enc setComputePipelineState:pso];
+			[enc setBuffer:mamba_xbc_buf_ offset:0 atIndex:0];
+			[enc setBuffer:mamba_proj_buf_
+				 offset:static_cast<NSUInteger>(d_inner + conv_d) * sizeof(float)
+				atIndex:1];
+			[enc setBuffer:lw.ssm_dt_bias offset:0 atIndex:2];
+			[enc setBuffer:lw.ssm_a offset:0 atIndex:3];
+			[enc setBuffer:lw.ssm_d offset:0 atIndex:4];
+			[enc setBuffer:st.delta_s offset:s_off atIndex:5];
+			[enc setBuffer:mamba_y_buf_ offset:0 atIndex:6];
+			[enc setBytes:&sp length:sizeof(sp) atIndex:7];
+			if (batched)
+				[enc setBytes:spec.batch_slot_ids length:meta_bytes atIndex:8];
+			else
+				[enc setBuffer:dummy_buf_ offset:0 atIndex:8];
+			[enc setBuffer:(rec_s ? st.hist_s : dummy_buf_) offset:0 atIndex:9];
+			[enc dispatchThreadgroups:MTLSizeMake(n_heads, (sp.head_dim + 7u) / 8u,
+			                                      sp.n_items)
+				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		}
+
+		{
+			Mamba2NormParams np{};
+			np.n_rows = n;
+			np.d_inner = d_inner;
+			np.norm_groups = groups;
+			np.z_stride = in_dim;
+			np.eps = cfg_.effective_ssm_norm_eps();
+			[enc setComputePipelineState:pso_mamba2_norm_];
+			[enc setBuffer:mamba_y_buf_ offset:0 atIndex:0];
+			[enc setBuffer:mamba_proj_buf_ offset:0 atIndex:1];
+			[enc setBuffer:lw.ssm_norm_w offset:0 atIndex:2];
+			[enc setBuffer:mamba_y_buf_ offset:0 atIndex:3];
+			[enc setBytes:&np length:sizeof(np) atIndex:4];
+			[enc dispatchThreadgroups:MTLSizeMake(groups, n, 1u)
+				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		}
+
+		if (rec_conv || rec_s)
+			st.hist_ssm_cursor += n;
+
+		encode_matmul(enc, mamba_y_buf_, n, lw.ssm_out, lw.ssm_out_bias, proj_buf_);
+	}
+
+	/* LFM2 ShortConv sublayer, x_norm_buf_ -> proj_buf_: in_proj [B | C | x], C * conv1d(B * x), out_proj (conv-only state). */
+	void encode_shortconv_impl(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
+	                           MetalLayerState &st, const SlotBatchSpec &spec) const
+	{
+		const uint32_t n = spec.n_tokens;
+		const bool batched = spec.is_batched();
+		const NSUInteger meta_bytes = static_cast<NSUInteger>(n) * sizeof(uint32_t);
+		const NSUInteger conv_off =
+			batched ? 0u : static_cast<NSUInteger>(spec.slot_id) * st.conv_bytes;
+		const bool rec_hist = (!batched && spec.slot_id == 0u && rec_history_enabled_);
+		const bool rec_conv = rec_hist && st.hist_conv != nil;
+
+		encode_matmul(enc, x_norm_buf_, n, lw.ssm_in, lw.ssm_in_bias, mamba_proj_buf_);
+
+		ShortConvParams cp{};
+		cp.n_tokens = batched ? 1u : n;
+		cp.n_items = batched ? n : 1u;
+		cp.d_model = cfg_.d_model;
+		cp.conv_k = cfg_.shortconv_l_cache;
+		cp.has_bias = (lw.ssm_conv1d_bias != nil) ? 1u : 0u;
+		cp.batched = batched ? 1u : 0u;
+		cp.record_history = rec_conv ? 1u : 0u;
+		cp.max_hist_slots = rec_hist ? rec_history_max_slots_ : 0u;
+		cp.hist_slot_offset = rec_hist ? st.hist_ssm_cursor : 0u;
+		[enc setComputePipelineState:pso_shortconv_];
+		[enc setBuffer:mamba_proj_buf_ offset:0 atIndex:0];
+		[enc setBuffer:lw.ssm_conv1d_w offset:0 atIndex:1];
+		[enc setBuffer:(lw.ssm_conv1d_bias != nil ? lw.ssm_conv1d_bias : dummy_buf_)
+			 offset:0
+			atIndex:2];
+		[enc setBuffer:(st.conv_state != nil ? st.conv_state : dummy_buf_)
+			 offset:(st.conv_state != nil ? conv_off : 0u)
+			atIndex:3];
+		[enc setBuffer:mamba_y_buf_ offset:0 atIndex:4];
+		[enc setBytes:&cp length:sizeof(cp) atIndex:5];
+		if (batched)
+			[enc setBytes:spec.batch_slot_ids length:meta_bytes atIndex:6];
+		else
+			[enc setBuffer:dummy_buf_ offset:0 atIndex:6];
+		[enc setBuffer:(rec_conv ? st.hist_conv : dummy_buf_) offset:0 atIndex:7];
+		const NSUInteger tg_x = std::min<NSUInteger>(
+			std::min<NSUInteger>(
+				256u, std::max<NSUInteger>(
+					      1u, [pso_shortconv_ maxTotalThreadsPerThreadgroup])),
+			std::max<NSUInteger>(1u, cfg_.d_model));
+		[enc dispatchThreads:MTLSizeMake(cfg_.d_model, cp.n_items, 1u)
+			threadsPerThreadgroup:MTLSizeMake(tg_x, 1u, 1u)];
+
+		if (rec_conv)
+			st.hist_ssm_cursor += n;
+
+		encode_matmul(enc, mamba_y_buf_, n, lw.ssm_out, lw.ssm_out_bias, proj_buf_);
+	}
+
+	/* h += residual_scale * delta (Granite 4.0 Hybrid); a plain add when the scale is 1. */
+	void encode_block_residual(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> h,
+	                           id<MTLBuffer> delta, uint32_t count) const
+	{
+		if (!cfg_.has_residual_scale()) {
+			encode_add_residual(enc, h, delta, count);
+			return;
+		}
+		ScaleAddParams p{count, cfg_.residual_scale, 0u, 0u};
+		[enc setComputePipelineState:pso_add_res_scaled_];
+		[enc setBuffer:h offset:0 atIndex:0];
+		[enc setBuffer:delta offset:0 atIndex:1];
+		[enc setBytes:&p length:sizeof(p) atIndex:2];
+		dispatch_1d(enc, pso_add_res_scaled_, count);
+	}
+
+	/* Whether the layer carries an FFN / MoE sublayer after its mixer (Nemotron-H mixer blocks do not). */
+	bool layer_runs_ffn(const MetalLayerWeights &lw) const
+	{
+		return !cfg_.single_sublayer_blocks || layer_kind_is_ffn_only(lw.kind);
+	}
+
+	/*
 	 * Kimi Delta Attention sublayer, x_norm_buf_ -> proj_buf_: the q / k / v projections and the low-rank decay / output
 	 * gates, the causal convolution + SiLU of q | k | v, L2 normalization, the delta-rule recurrence (the chunked WY form
 	 * for multi-token single-sequence calls, token by token otherwise and while the history ring records), the per-head
@@ -10166,6 +10631,10 @@ private:
 			               cfg_.d_model, cfg_.rms_eps);
 		}
 
+		/* Nemotron-H MlpOnly / MoeOnly: the single pre-norm above is the whole attention-side work. */
+		if (layer_kind_is_ffn_only(lw.kind))
+			return;
+
 		const bool is_standard_full = !lw.kda.present && !lw.dsa.present &&
 		                              !lw.mla.present &&
 		                              lw.kind == LayerKind::FullAttention;
@@ -10180,6 +10649,10 @@ private:
 			encode_mla_attention_impl(enc, lw, st, spec);
 		else if (lw.kind == LayerKind::FullAttention)
 			encode_full_attention_impl(enc, lw, st, spec, norm_dst);
+		else if (lw.kind == LayerKind::Mamba2)
+			encode_mamba2_impl(enc, lw, st, spec);
+		else if (lw.kind == LayerKind::ShortConv)
+			encode_shortconv_impl(enc, lw, st, spec);
 		else
 			encode_linear_attention_impl(enc, lw, st, spec);
 
@@ -10191,7 +10664,7 @@ private:
 			if (lw.attn_post_norm_w != nil)
 				encode_rmsnorm(enc, proj_buf_, 0u, lw.attn_post_norm_w, proj_buf_,
 				               n_tokens, cfg_.d_model, cfg_.rms_eps);
-			encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+			encode_block_residual(enc, hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
 		}
 	}
 
@@ -10204,6 +10677,9 @@ private:
 				 uint32_t n_tokens) const
 	{
 		if (cfg_.parallel_attn_ffn)
+			return;
+		/* Nemotron-H FFN-only blocks reuse the single pre-norm already in x_norm_buf_; mixer blocks have no FFN. */
+		if (cfg_.single_sublayer_blocks)
 			return;
 		if (lw.hc_ffn.valid) {
 			encode_mhc_pre_mix(enc, hidden_buf_, 0u, lw.hc_ffn,
@@ -10232,7 +10708,7 @@ private:
 			if (lw.ffn_post_norm_w != nil)
 				encode_rmsnorm(enc, ffn_out, 0u, lw.ffn_post_norm_w, ffn_out,
 				               n_tokens, cfg_.d_model, cfg_.rms_eps);
-			encode_add_residual(enc, hidden_buf_, ffn_out, n_tokens * cfg_.d_model);
+			encode_block_residual(enc, hidden_buf_, ffn_out, n_tokens * cfg_.d_model);
 		}
 	}
 
@@ -10241,6 +10717,19 @@ private:
 	                              id<MTLBuffer> ffn_in = nil) const
 	{
 		id<MTLBuffer> x_in = (ffn_in != nil) ? ffn_in : x_norm_buf_;
+		if (!lw.has_ffn_gate_up && !lw.ffn_gate.valid()) {
+			/* 2-matrix non-gated FFN (Nemotron-H): up -> ReLU^2 -> down */
+			const uint32_t n_up = n_tokens * lw.ffn_up.R;
+			encode_matmul(enc, x_in, n_tokens, lw.ffn_up, lw.ffn_up_bias, ffn_up_buf_);
+			ElemParams ep{n_up};
+			[enc setComputePipelineState:pso_relu2_];
+			[enc setBuffer:ffn_up_buf_ offset:0 atIndex:0];
+			[enc setBytes:&ep length:sizeof(ep) atIndex:1];
+			dispatch_1d(enc, pso_relu2_, n_up);
+			encode_matmul(enc, ffn_up_buf_, n_tokens, lw.ffn_down, lw.ffn_down_bias,
+			              out_buf);
+			return;
+		}
 		if (lw.has_ffn_gate_up) {
 			const uint32_t d_ff = lw.ffn_down.K;
 			const uint32_t n_ff = n_tokens * d_ff;
@@ -10895,20 +11384,130 @@ private:
 		return true;
 	}
 
+	/*
+	 * Routed experts of the local range, x_norm_buf_ [n_tokens, d_model] -> out_buf [n_tokens, d_model]. A latent
+	 * MoE (Nemotron-H) runs the experts in the latent space: latent_down, experts, latent_up. The up-projection
+	 * bias exists only on a primary backend, so an experts_only secondary returns the bias-free partial.
+	 */
 	void encode_moe_local_experts(id<MTLComputeCommandEncoder> enc,
 				      const MetalLayerWeights &lw,
 				      uint32_t n_tokens,
 				      id<MTLBuffer> out_buf) const
 	{
+		if (lw.moe_latent_dim == 0u) {
+			encode_moe_experts_in(enc, lw, n_tokens, x_norm_buf_, cfg_.d_model,
+			                      out_buf);
+			return;
+		}
+		if (moe_lat_in_buf_ == nil || moe_lat_out_buf_ == nil) {
+			pending_error_ = true;
+			return;
+		}
+		encode_matmul(enc, x_norm_buf_, n_tokens, lw.moe_latent_down,
+		              lw.moe_latent_down_bias, moe_lat_in_buf_);
+		encode_moe_experts_in(enc, lw, n_tokens, moe_lat_in_buf_, lw.moe_latent_dim,
+		                      moe_lat_out_buf_);
+		encode_matmul(enc, moe_lat_out_buf_, n_tokens, lw.moe_latent_up,
+		              lw.moe_latent_up_bias, out_buf);
+	}
+
+	/* Non-gated ReLU^2 routed experts: up -> (bias, ReLU^2) -> down over x_in [n_tokens, d_in] into out_buf [n_tokens, d_in]. */
+	void encode_moe_nongated_experts(id<MTLComputeCommandEncoder> enc,
+	                                 const MetalLayerWeights &lw, uint32_t n_tokens,
+	                                 id<MTLBuffer> x_in, uint32_t d_in,
+	                                 id<MTLBuffer> out_buf) const
+	{
+		const uint32_t top_k = cfg_.n_experts_used;
+		const uint32_t d_ff_exp = cfg_.d_ff_expert;
+		const uint32_t n_rows = n_tokens * top_k;
+		if (moe_sorted_x_buf_ == nil || moe_ones_buf_ == nil || moe_act_buf_ == nil) {
+			pending_error_ = true;
+			return;
+		}
+
+		MoeRepeatXParams rxp{n_tokens, top_k, d_in, 0u};
+		[enc setComputePipelineState:pso_moe_repeat_x_];
+		[enc setBuffer:x_in offset:0 atIndex:0];
+		[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:1];
+		[enc setBytes:&rxp length:sizeof(rxp) atIndex:2];
+		[enc dispatchThreadgroups:MTLSizeMake((d_in + 255u) / 256u, n_rows, 1u)
+			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		int rc = quant_reg_.encode_moe_down(
+			enc, moe_sorted_x_buf_, lw.ffn_up_exps, moe_exp_ids_buf_, moe_ones_buf_,
+			moe_act_buf_, n_rows, 1u, d_in, d_ff_exp, lw.exp_start, lw.exp_end);
+		if (rc != 0) {
+			std::fprintf(stderr,
+			             "MetalBackend: non-gated expert up projection failed (rc=%d, "
+			             "fmt=%u)\n",
+			             rc, static_cast<unsigned>(lw.ffn_up_exps.format));
+			pending_error_ = true;
+			return;
+		}
+
+		MoeExpertRelu2Params rp{};
+		rp.n_rows = n_rows;
+		rp.d_ff = d_ff_exp;
+		rp.exp_start = lw.exp_start;
+		rp.exp_end = lw.exp_end;
+		rp.has_bias = (lw.moe_up_exps_bias != nil) ? 1u : 0u;
+		[enc setComputePipelineState:pso_moe_relu2_];
+		[enc setBuffer:moe_act_buf_ offset:0 atIndex:0];
+		[enc setBuffer:(lw.moe_up_exps_bias != nil ? lw.moe_up_exps_bias : dummy_buf_)
+			 offset:0
+			atIndex:1];
+		[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:2];
+		[enc setBytes:&rp length:sizeof(rp) atIndex:3];
+		[enc dispatchThreads:MTLSizeMake(d_ff_exp, n_rows, 1u)
+			threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256u, d_ff_exp), 1u,
+		                                          1u)];
+
+		rc = quant_reg_.encode_moe_down(
+			enc, moe_act_buf_, lw.ffn_down_exps, moe_exp_ids_buf_, moe_exp_weights_buf_,
+			out_buf, n_tokens, top_k, d_ff_exp, d_in, lw.exp_start, lw.exp_end);
+		if (rc != 0) {
+			std::fprintf(stderr,
+			             "MetalBackend: non-gated expert down projection failed "
+			             "(rc=%d, fmt=%u)\n",
+			             rc, static_cast<unsigned>(lw.ffn_down_exps.format));
+			pending_error_ = true;
+			return;
+		}
+		if (lw.moe_down_exps_bias != nil) {
+			MoeDownBiasParams db{};
+			db.n_tokens = n_tokens;
+			db.top_k = top_k;
+			db.d_model = d_in;
+			db.exp_start = lw.exp_start;
+			db.exp_end = lw.exp_end;
+			[enc setComputePipelineState:pso_moe_add_down_bias_];
+			[enc setBuffer:lw.moe_down_exps_bias offset:0 atIndex:0];
+			[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:1];
+			[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:2];
+			[enc setBuffer:out_buf offset:0 atIndex:3];
+			[enc setBytes:&db length:sizeof(db) atIndex:4];
+			[enc dispatchThreadgroups:MTLSizeMake((d_in + 255u) / 256u, n_tokens, 1u)
+				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		}
+	}
+
+	void encode_moe_experts_in(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
+	                           uint32_t n_tokens, id<MTLBuffer> x_in, uint32_t d_in,
+	                           id<MTLBuffer> out_buf) const
+	{
+		if (lw.moe_non_gated && lw.exp_end > lw.exp_start && lw.ffn_down_exps.valid()) {
+			encode_moe_nongated_experts(enc, lw, n_tokens, x_in, d_in, out_buf);
+			return;
+		}
 		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid()) {
-			encode_zero_f32(enc, out_buf, n_tokens * cfg_.d_model);
+			encode_zero_f32(enc, out_buf, n_tokens * d_in);
 			return;
 		}
 		if (lw.moe_gate_f16 != nil && lw.moe_up_f16 != nil) {
 			encode_mla_limit_experts(enc, lw, n_tokens, out_buf);
 			return;
 		}
-		if (encode_moe_grouped_experts(enc, lw, n_tokens, out_buf))
+		if (x_in == x_norm_buf_ && encode_moe_grouped_experts(enc, lw, n_tokens, out_buf))
 			return;
 
 		const uint32_t top_k    = cfg_.n_experts_used;
@@ -10925,30 +11524,29 @@ private:
 				return;
 			}
 			const uint32_t n_rows = n_tokens * top_k;
-			MoeRepeatXParams rxp{n_tokens, top_k, cfg_.d_model, 0u};
+			MoeRepeatXParams rxp{n_tokens, top_k, d_in, 0u};
 			[enc setComputePipelineState:pso_moe_repeat_x_];
-			[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
+			[enc setBuffer:x_in offset:0 atIndex:0];
 			[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:1];
 			[enc setBytes:&rxp length:sizeof(rxp) atIndex:2];
-			[enc dispatchThreadgroups:MTLSizeMake((cfg_.d_model + 255u) / 256u, n_rows,
-			                                      1u)
+			[enc dispatchThreadgroups:MTLSizeMake((d_in + 255u) / 256u, n_rows, 1u)
 				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
 			if (lw.moe_fused_gate_up) {
 				rc = quant_reg_.encode_moe_down(
 					enc, moe_sorted_x_buf_, lw.ffn_gate_up_exps,
 					moe_exp_ids_buf_, moe_ones_buf_, moe_raw_gu_buf_, n_rows,
-					1u, cfg_.d_model, 2u * d_ff_exp, lw.exp_start, lw.exp_end);
+					1u, d_in, 2u * d_ff_exp, lw.exp_start, lw.exp_end);
 			} else {
 				rc = quant_reg_.encode_moe_down(
 					enc, moe_sorted_x_buf_, lw.ffn_gate_exps, moe_exp_ids_buf_,
-					moe_ones_buf_, moe_act_buf_, n_rows, 1u, cfg_.d_model,
-					d_ff_exp, lw.exp_start, lw.exp_end);
+					moe_ones_buf_, moe_act_buf_, n_rows, 1u, d_in, d_ff_exp,
+					lw.exp_start, lw.exp_end);
 				if (rc == 0) {
 					rc = quant_reg_.encode_moe_down(
 						enc, moe_sorted_x_buf_, lw.ffn_up_exps,
 						moe_exp_ids_buf_, moe_ones_buf_, moe_raw_gu_buf_,
-						n_rows, 1u, cfg_.d_model, d_ff_exp, lw.exp_start,
+						n_rows, 1u, d_in, d_ff_exp, lw.exp_start,
 						lw.exp_end);
 				}
 			}
@@ -10981,10 +11579,10 @@ private:
 					threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 			}
 		} else {
-			rc = quant_reg_.encode_moe_gate_up(
-				enc, x_norm_buf_, gate_w, up_w, lw.moe_fused_gate_up,
-				moe_exp_ids_buf_, moe_act_buf_, n_tokens, top_k, cfg_.d_model,
-				d_ff_exp, lw.exp_start, lw.exp_end);
+			rc = quant_reg_.encode_moe_gate_up(enc, x_in, gate_w, up_w,
+			                                   lw.moe_fused_gate_up, moe_exp_ids_buf_,
+			                                   moe_act_buf_, n_tokens, top_k, d_in,
+			                                   d_ff_exp, lw.exp_start, lw.exp_end);
 		}
 		if (rc != 0) {
 			std::fprintf(stderr,
@@ -10997,9 +11595,9 @@ private:
 		/* 2. Single-pass down projection + weighted reduction over active local experts */
 		id<MTLBuffer> down_weights =
 			cfg_.moe_scale_input ? moe_ones_buf_ : moe_exp_weights_buf_;
-		rc = quant_reg_.encode_moe_down(
-			enc, moe_act_buf_, lw.ffn_down_exps, moe_exp_ids_buf_, down_weights,
-			out_buf, n_tokens, top_k, d_ff_exp, cfg_.d_model, lw.exp_start, lw.exp_end);
+		rc = quant_reg_.encode_moe_down(enc, moe_act_buf_, lw.ffn_down_exps,
+		                                moe_exp_ids_buf_, down_weights, out_buf, n_tokens,
+		                                top_k, d_ff_exp, d_in, lw.exp_start, lw.exp_end);
 		if (rc != 0) {
 			std::fprintf(stderr,
 				     "MetalBackend: encode_moe_down failed (rc=%d, fmt=%u)\n",
@@ -11011,7 +11609,7 @@ private:
 			MoeDownBiasParams db{};
 			db.n_tokens = n_tokens;
 			db.top_k = top_k;
-			db.d_model = cfg_.d_model;
+			db.d_model = d_in;
 			db.exp_start = lw.exp_start;
 			db.exp_end = lw.exp_end;
 			[enc setComputePipelineState:pso_moe_add_down_bias_];
@@ -11020,8 +11618,7 @@ private:
 			[enc setBuffer:down_weights offset:0 atIndex:2];
 			[enc setBuffer:out_buf offset:0 atIndex:3];
 			[enc setBytes:&db length:sizeof(db) atIndex:4];
-			[enc dispatchThreadgroups:MTLSizeMake((cfg_.d_model + 255u) / 256u,
-			                                      n_tokens, 1u)
+			[enc dispatchThreadgroups:MTLSizeMake((d_in + 255u) / 256u, n_tokens, 1u)
 				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 		}
 	}
@@ -11031,12 +11628,26 @@ private:
 				      uint32_t n_tokens,
 				      id<MTLBuffer> moe_out_buf) const
 	{
-		const uint32_t d_sh = lw.ffn_gate_shexp.R;
+		const uint32_t d_sh = lw.shared_non_gated ? lw.ffn_up_shexp.R : lw.ffn_gate_shexp.R;
 		const uint32_t n_sh = n_tokens * d_sh;
 
-		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_shexp, nil, shexp_gate_buf_);
-		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_up_shexp,   nil, shexp_up_buf_);
-		if (cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f) {
+		if (lw.shared_non_gated) {
+			encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_up_shexp, nil,
+			              shexp_gate_buf_);
+			ElemParams ep{n_sh};
+			[enc setComputePipelineState:pso_relu2_];
+			[enc setBuffer:shexp_gate_buf_ offset:0 atIndex:0];
+			[enc setBytes:&ep length:sizeof(ep) atIndex:1];
+			dispatch_1d(enc, pso_relu2_, n_sh);
+		} else {
+			encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_shexp, nil,
+			              shexp_gate_buf_);
+			encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_up_shexp, nil,
+			              shexp_up_buf_);
+		}
+		if (lw.shared_non_gated) {
+			/* activation applied above */
+		} else if (cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f) {
 			SwigluLimitParams sp{};
 			sp.count = n_sh;
 			sp.limit = cfg_.swiglu_limit;
@@ -11153,7 +11764,9 @@ private:
 	                              bool skip_gemma4_ple = false) const
 	{
 		const uint32_t n_tokens = spec.n_tokens;
-		if (cfg_.moe_parallel_dense && lw.is_moe) {
+		if (!layer_runs_ffn(lw)) {
+			/* Nemotron-H mixer block: no FFN sublayer (its residual was added by the mixer). */
+		} else if (cfg_.moe_parallel_dense && lw.is_moe) {
 			if (cfg_.moe_router_rms_scale) {
 				encode_moe_route(enc, lw, n_tokens);
 				encode_rmsnorm(enc, hidden_buf_, 0u, lw.ffn_pre_norm_2_w,
@@ -11978,11 +12591,16 @@ private:
 		return rc;
 	}
 
+	bool has_any_recurrent_state() const
+	{
+		return has_any_linear_ || has_any_mamba2_ || has_any_shortconv_;
+	}
+
 	int copy_recurrent_states(bool to_snapshot)
 	{
 		if (states_.size() != layers_.size())
 			return -EINVAL;
-		if (!has_any_linear_ && !has_any_kda_ && !has_any_ple_)
+		if (!has_any_recurrent_state() && !has_any_kda_ && !has_any_ple_)
 			return 0;
 
 		@autoreleasepool {
@@ -13094,6 +13712,17 @@ private:
 	id<MTLComputePipelineState> pso_dn_chunk_state_out_k64_  = nil;
 	id<MTLComputePipelineState> pso_dn_chunk_state_out_k128_ = nil;
 	id<MTLComputePipelineState> pso_dn_rms_norm_gate_        = nil;
+	/* Mamba-2 / ShortConv hybrids, ReLU^2 and scaled residual (mamba2_ops.metal) */
+	id<MTLComputePipelineState> pso_mamba2_conv_ = nil;
+	id<MTLComputePipelineState> pso_mamba2_decode_f32_ = nil;
+	id<MTLComputePipelineState> pso_mamba2_decode_bf16_ = nil;
+	id<MTLComputePipelineState> pso_mamba2_ssd_f32_ = nil;
+	id<MTLComputePipelineState> pso_mamba2_ssd_bf16_ = nil;
+	id<MTLComputePipelineState> pso_mamba2_norm_ = nil;
+	id<MTLComputePipelineState> pso_shortconv_ = nil;
+	id<MTLComputePipelineState> pso_relu2_ = nil;
+	id<MTLComputePipelineState> pso_moe_relu2_ = nil;
+	id<MTLComputePipelineState> pso_add_res_scaled_ = nil;
 
 	/* DeepSeek-family MLA pipelines (compiled by the first MLA load_model) */
 	id<MTLComputePipelineState> pso_mla_rope_       = nil;
@@ -13215,9 +13844,12 @@ private:
 	bool        has_head_              = false;
 	bool        has_any_full_          = false;
 	bool        has_any_linear_        = false;
+	bool has_any_mamba2_ = false;
+	bool has_any_shortconv_ = false;
 	bool        has_any_gate_          = false;
 	bool        has_any_moe_           = false;
 	bool has_any_moe_gu_bias_ = false;
+	bool has_any_moe_non_gated_ = false;
 	bool        has_any_shexp_         = false;
 	bool        has_any_qsa_           = false;
 	bool        has_any_ple_           = false;
@@ -13293,6 +13925,13 @@ private:
 	id<MTLBuffer> lin_a_buf_           = nil;
 	id<MTLBuffer> lin_b_buf_           = nil;
 	id<MTLBuffer> lin_y_buf_           = nil;
+	/* Mamba-2 / ShortConv scratch: fused projection rows, convolved [x | B | C] rows, mixer output rows */
+	id<MTLBuffer> mamba_proj_buf_ = nil;
+	id<MTLBuffer> mamba_xbc_buf_ = nil;
+	id<MTLBuffer> mamba_y_buf_ = nil;
+	/* Nemotron-H latent MoE: [n_tokens, latent] expert input and accumulated expert output */
+	id<MTLBuffer> moe_lat_in_buf_ = nil;
+	id<MTLBuffer> moe_lat_out_buf_ = nil;
 	/* Chunked WY DeltaNet prefill scratch, head-major [v_heads, cap, ...] (prefill_kernels.h) */
 	id<MTLBuffer> dn_q_norm_buf_       = nil;
 	id<MTLBuffer> dn_k_norm_buf_       = nil;
