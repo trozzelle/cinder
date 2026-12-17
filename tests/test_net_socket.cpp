@@ -28,7 +28,8 @@
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
@@ -45,7 +46,8 @@ int g_failures = 0;
 		auto _a = (a);                                                                     \
 		auto _b = (b);                                                                     \
 		if (!(_a == _b)) {                                                                 \
-			std::fprintf(stderr, "FAIL %s:%d: %s != %s\n", __FILE__, __LINE__, #a, #b);\
+			std::fprintf(stderr, "FAIL %s:%d: %s != %s\n", __FILE__, __LINE__, #a,     \
+			             #b);                                                          \
 			g_failures++;                                                              \
 		}                                                                                  \
 	} while (0)
@@ -56,7 +58,7 @@ int g_failures = 0;
 		std::string _b = (b);                                                              \
 		if (_a != _b) {                                                                    \
 			std::fprintf(stderr, "FAIL %s:%d:\n  got:  [%s]\n  want: [%s]\n",          \
-				     __FILE__, __LINE__, _a.c_str(), _b.c_str());                  \
+			             __FILE__, __LINE__, _a.c_str(), _b.c_str());                  \
 			g_failures++;                                                              \
 		}                                                                                  \
 	} while (0)
@@ -80,7 +82,10 @@ struct TempDir {
 			std::filesystem::remove_all(path, ec);
 		}
 	}
-	std::string join(const char *name) const { return path + "/" + name; }
+	std::string join(const char *name) const
+	{
+		return path + "/" + name;
+	}
 };
 
 bool is_sock(const std::string &p, struct stat *out = nullptr)
@@ -550,7 +555,8 @@ void test_tcp_bind()
 	CHECK(has_cloexec(b.fd));
 
 	HttpEndpoint he;
-	CHECK_EQ(parse_http_endpoint("http://127.0.0.1:" + std::to_string(b.bound_port) + "/", he), 0);
+	CHECK_EQ(parse_http_endpoint("http://127.0.0.1:" + std::to_string(b.bound_port) + "/", he),
+	         0);
 	const int cfd = connect_http_endpoint(he, 2000, nullptr, &err);
 	CHECK(cfd >= 0);
 	if (cfd >= 0) {
@@ -580,7 +586,9 @@ void test_tcp_bind_loopback_classification()
 		bool want_loopback;
 	};
 	const Case cases[] = {
-		{"", true},          {"localhost", true}, {"127.0.0.1", true},
+		{"", true},
+		{"localhost", true},
+		{"127.0.0.1", true},
 		{"0.0.0.0", false},
 	};
 	for (const Case &c : cases) {
@@ -590,7 +598,8 @@ void test_tcp_bind_loopback_classification()
 		std::string err;
 		const int rc = bind_listen_socket(ep, 4, b, &err);
 		if (rc != 0)
-			std::fprintf(stderr, "bind failed for host '%s': %s\n", c.host, err.c_str());
+			std::fprintf(stderr, "bind failed for host '%s': %s\n", c.host,
+			             err.c_str());
 		CHECK_EQ(rc, 0);
 		if (rc == 0) {
 			CHECK_EQ(b.is_loopback, c.want_loopback);
@@ -735,7 +744,8 @@ void test_parse_http_endpoint_unix()
 
 	/* sun_path boundary through percent-decoding */
 	const std::string ok_path = "/" + std::string(kSunPathCap - 2u, 'a');
-	CHECK_EQ(parse_http_endpoint("http+unix://%2F" + std::string(kSunPathCap - 2u, 'a'), ep), 0);
+	CHECK_EQ(parse_http_endpoint("http+unix://%2F" + std::string(kSunPathCap - 2u, 'a'), ep),
+	         0);
 	CHECK_STR(ep.unix_path, ok_path);
 	CHECK(parse_http_endpoint("http+unix://%2F" + std::string(kSunPathCap - 1u, 'a'), ep) < 0);
 	CHECK(parse_http_endpoint("unix:" + ok_path + "a", ep) < 0);
@@ -922,7 +932,8 @@ void test_connect_errors_and_cancel()
 	BoundListenSocket tcp;
 	CHECK_EQ(bind_listen_socket(le, 4, tcp), 0);
 	HttpEndpoint tcp_ep;
-	CHECK_EQ(parse_http_endpoint("http://127.0.0.1:" + std::to_string(tcp.bound_port), tcp_ep), 0);
+	CHECK_EQ(parse_http_endpoint("http://127.0.0.1:" + std::to_string(tcp.bound_port), tcp_ep),
+	         0);
 	cancel = 1;
 	CHECK_EQ(connect_http_endpoint(tcp_ep, 1000, &cancel, &err), -ECANCELED);
 	cancel = 0;
@@ -946,9 +957,11 @@ void test_connect_timeout_and_async_cancel()
 	using clock = std::chrono::steady_clock;
 	const auto t0 = clock::now();
 	const int rc = connect_http_endpoint(ep, 300, nullptr, &err);
-	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count();
+	const auto elapsed =
+		std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count();
 	if (rc != -ETIMEDOUT) {
-		std::fprintf(stderr, "SKIP timeout/cancel test: unroutable connect returned %d\n", rc);
+		std::fprintf(stderr, "SKIP timeout/cancel test: unroutable connect returned %d\n",
+		             rc);
 		if (rc >= 0)
 			::close(rc);
 		return;
@@ -997,7 +1010,7 @@ int main()
 	test_connect_timeout_and_async_cancel();
 	{
 		ListenEndpoint ep;
-		std::string    err;
+		std::string err;
 		CHECK_EQ(parse_listen_endpoint("bad\x80host", 18080, ep, &err), -EINVAL);
 		CHECK(is_loopback_host_address("127.0.0.2"));
 		CHECK(is_loopback_host_address("[::1]"));

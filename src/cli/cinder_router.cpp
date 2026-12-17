@@ -2414,7 +2414,7 @@ int CinderRouterServer::start(std::string *err)
 	}
 
 	ListenEndpoint listen_ep;
-	int            brc = parse_listen_endpoint(cfg_.host, cfg_.port, listen_ep, err);
+	int brc = parse_listen_endpoint(cfg_.host, cfg_.port, listen_ep, err);
 	if (brc == 0)
 		brc = bind_listen_socket(listen_ep, 128, listen_sock_, err);
 	if (brc != 0) {
@@ -2703,7 +2703,7 @@ void CinderRouterServer::accept_loop()
 {
 	while (!stop_requested_.load(std::memory_order_acquire)) {
 		pollfd pfds[2]{};
-		pfds[0].fd     = listen_sock_.fd;
+		pfds[0].fd = listen_sock_.fd;
 		pfds[0].events = POLLIN;
 		pfds[1].fd     = wake_pipe_[0];
 		pfds[1].events = POLLIN;
@@ -4724,18 +4724,17 @@ int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &
 	}
 
 	const PoolStatusSnapshot snap = server.pool_snapshot();
-	const std::string listen_addr = server.bound_unix_path().empty()
-		? "http://" + cfg.host + ":" + std::to_string(server.bound_port())
-		: "unix:" + server.bound_unix_path();
+	const std::string listen_addr =
+		server.bound_unix_path().empty()
+			? "http://" + cfg.host + ":" + std::to_string(server.bound_port())
+			: "unix:" + server.bound_unix_path();
 	std::fprintf(stderr,
-		     "[cinder-router] listening on %s (policy=%s, max_loaded=%u, models=%zu, "
-		     "metal_budget=%.1f GiB, hip=%s)\n",
-		     listen_addr.c_str(),
-		     auto_policy_name(cfg.auto_policy),
-		     static_cast<unsigned>(cfg.max_loaded),
-		     cfg.models.size(),
-		     static_cast<double>(snap.metal_budget_bytes) / (1024.0 * 1024.0 * 1024.0),
-		     snap.hardware.hip_available ? "online" : "offline");
+	             "[cinder-router] listening on %s (policy=%s, max_loaded=%u, models=%zu, "
+	             "metal_budget=%.1f GiB, hip=%s)\n",
+	             listen_addr.c_str(), auto_policy_name(cfg.auto_policy),
+	             static_cast<unsigned>(cfg.max_loaded), cfg.models.size(),
+	             static_cast<double>(snap.metal_budget_bytes) / (1024.0 * 1024.0 * 1024.0),
+	             snap.hardware.hip_available ? "online" : "offline");
 	if (!cfg.config_path.empty())
 		std::fprintf(stderr, "[cinder-router] config: %s (send SIGHUP to reload)\n", cfg.config_path.c_str());
 

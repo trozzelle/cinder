@@ -245,12 +245,12 @@ void test_unix_base_url()
 	char tmpl[] = "/tmp/cndr_scope_XXXXXX";
 	const char *dir = ::mkdtemp(tmpl);
 	assert(dir != nullptr);
-	const std::string sock_dir  = dir;
+	const std::string sock_dir = dir;
 	const std::string sock_path = sock_dir + "/s.sock";
 
 	const int lfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
 	assert(lfd >= 0);
-	struct sockaddr_un addr {};
+	struct sockaddr_un addr = {};
 	addr.sun_family = AF_UNIX;
 	assert(sock_path.size() < sizeof(addr.sun_path));
 	std::strcpy(addr.sun_path, sock_path.c_str());
@@ -274,17 +274,19 @@ void test_unix_base_url()
 				const size_t he = req.find("\r\n\r\n");
 				if (he != std::string::npos && need == std::string::npos) {
 					const size_t cl = req.find("Content-Length:");
-					need = he + 4u + ((cl != std::string::npos && cl < he)
-								  ? static_cast<size_t>(std::strtoull(req.c_str() + cl + 15u,
-												      nullptr, 10))
-								  : 0u);
+					need = he + 4u +
+					       ((cl != std::string::npos && cl < he)
+					                ? static_cast<size_t>(std::strtoull(
+								  req.c_str() + cl + 15u, nullptr,
+								  10))
+					                : 0u);
 				}
 			}
 			captured[i] = req;
 			const std::string body = R"({"status":"ok"})";
 			const std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: " +
-						 std::to_string(body.size()) +
-						 "\r\nConnection: close\r\n\r\n" + body;
+			                         std::to_string(body.size()) +
+			                         "\r\nConnection: close\r\n\r\n" + body;
 			(void)::send(cfd, resp.data(), resp.size(), 0);
 			::close(cfd);
 		}
@@ -293,10 +295,12 @@ void test_unix_base_url()
 	assert(parse_base_url("unix:" + sock_path, pu, err) == 0);
 	int status = 0;
 	std::string body;
-	assert(http_get_loopback(pu.host, pu.port, "/scope/api/status", 2000, status, body, &err) == 0);
+	assert(http_get_loopback(pu.host, pu.port, "/scope/api/status", 2000, status, body, &err) ==
+	       0);
 	assert(status == 200);
 	assert(body == R"({"status":"ok"})");
-	assert(http_post_loopback(pu.host, pu.port, "/scope/api/lens/use", "{}", 2000, status, body, &err) == 0);
+	assert(http_post_loopback(pu.host, pu.port, "/scope/api/lens/use", "{}", 2000, status, body,
+	                          &err) == 0);
 	assert(status == 200);
 
 	srv.join();

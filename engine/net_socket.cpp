@@ -22,12 +22,14 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-namespace cinder {
+namespace cinder
+{
 
-namespace {
+namespace
+{
 
 constexpr size_t kSunPathCap = sizeof(sockaddr_un::sun_path);
-constexpr int    kConnectPollSliceMs = 50;
+constexpr int kConnectPollSliceMs = 50;
 
 void set_err(std::string *err, std::string msg)
 {
@@ -48,7 +50,7 @@ bool is_ctl_or_space(unsigned char c)
 bool has_ctl_or_space(std::string_view s)
 {
 	return std::any_of(s.begin(), s.end(),
-			   [](char c) { return is_ctl_or_space(static_cast<unsigned char>(c)); });
+	                   [](char c) { return is_ctl_or_space(static_cast<unsigned char>(c)); });
 }
 
 char lower_ascii(char c)
@@ -60,7 +62,7 @@ bool iequals(std::string_view a, std::string_view b)
 {
 	return a.size() == b.size() &&
 	       std::equal(a.begin(), a.end(), b.begin(),
-			  [](char x, char y) { return lower_ascii(x) == lower_ascii(y); });
+	                  [](char x, char y) { return lower_ascii(x) == lower_ascii(y); });
 }
 
 bool istarts_with(std::string_view s, std::string_view prefix)
@@ -167,8 +169,8 @@ std::string percent_encode(std::string_view s)
 	for (char ch : s) {
 		const unsigned char c = static_cast<unsigned char>(ch);
 		const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-					(c >= '0' && c <= '9') || c == '-' || c == '.' ||
-					c == '_' || c == '~';
+		                        (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+		                        c == '_' || c == '~';
 		if (unreserved) {
 			out.push_back(ch);
 		} else {
@@ -218,7 +220,7 @@ bool validate_unix_path_len(const std::string &path, std::string *err)
 	}
 	if (path.size() >= kSunPathCap) {
 		set_err(err, "socket path too long (max " + std::to_string(kSunPathCap - 1u) +
-				     " bytes)");
+		                     " bytes)");
 		return false;
 	}
 	return true;
@@ -229,7 +231,7 @@ bool validate_unix_path_len(const std::string &path, std::string *err)
 using Clock = std::chrono::steady_clock;
 
 struct Deadline {
-	bool              infinite = true;
+	bool infinite = true;
 	Clock::time_point at;
 };
 
@@ -250,9 +252,9 @@ int next_slice_ms(const Deadline &d, const volatile sig_atomic_t *cancel)
 		return -ECANCELED;
 	int slice = kConnectPollSliceMs;
 	if (!d.infinite) {
-		const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-					  d.at - Clock::now())
-					  .count();
+		const auto left =
+			std::chrono::duration_cast<std::chrono::milliseconds>(d.at - Clock::now())
+				.count();
 		if (left <= 0)
 			return 0;
 		slice = static_cast<int>(std::min<long long>(slice, left));
@@ -290,7 +292,7 @@ int wait_connected(int fd, const Deadline &d, const volatile sig_atomic_t *cance
 
 /* Connects one address. Returns a blocking, close-on-exec fd or a negated errno. */
 int connect_one(int family, int socktype, int protocol, const sockaddr *sa, socklen_t salen,
-		const Deadline &d, const volatile sig_atomic_t *cancel)
+                const Deadline &d, const volatile sig_atomic_t *cancel)
 {
 	const int fd = ::socket(family, socktype, protocol);
 	if (fd < 0)
@@ -343,7 +345,7 @@ std::mutex g_umask_mu;
 /* ------------------------------------------------------------------------- */
 
 int parse_listen_endpoint(std::string_view host, uint16_t port, ListenEndpoint &out,
-			  std::string *err)
+                          std::string *err)
 {
 	out = ListenEndpoint{};
 	constexpr std::string_view kPrefix = "unix:";
@@ -363,7 +365,7 @@ int parse_listen_endpoint(std::string_view host, uint16_t port, ListenEndpoint &
 		}
 		if (path.size() >= kSunPathCap) {
 			set_err(err, "unix socket path too long (max " +
-					     std::to_string(kSunPathCap - 1u) + " bytes)");
+			                     std::to_string(kSunPathCap - 1u) + " bytes)");
 			return -EINVAL;
 		}
 		out.is_unix = true;
@@ -383,7 +385,8 @@ int parse_listen_endpoint(std::string_view host, uint16_t port, ListenEndpoint &
 	return 0;
 }
 
-namespace {
+namespace
+{
 
 /* Probes an existing socket file. Returns 0 if stale (safe to unlink). */
 int probe_unix_socket(const sockaddr_un &sa, std::string *err)
@@ -515,8 +518,8 @@ int bind_unix(const ListenEndpoint &ep, int backlog, BoundListenSocket &out, std
 
 int bind_tcp(const ListenEndpoint &ep, int backlog, BoundListenSocket &out, std::string *err)
 {
-	const std::string host = ep.host.empty() ? std::string("127.0.0.1")
-						 : std::string(strip_brackets(ep.host));
+	const std::string host =
+		ep.host.empty() ? std::string("127.0.0.1") : std::string(strip_brackets(ep.host));
 	const std::string service = std::to_string(ep.port);
 
 	addrinfo hints;
@@ -570,7 +573,8 @@ int bind_tcp(const ListenEndpoint &ep, int backlog, BoundListenSocket &out, std:
 	}
 	::freeaddrinfo(res);
 	if (fd < 0) {
-		set_err(err, last_step + " '" + host + ":" + service + "': " + errno_text(last_errno));
+		set_err(err,
+		        last_step + " '" + host + ":" + service + "': " + errno_text(last_errno));
 		return -last_errno;
 	}
 
@@ -598,7 +602,7 @@ int bind_tcp(const ListenEndpoint &ep, int backlog, BoundListenSocket &out, std:
 } /* namespace */
 
 int bind_listen_socket(const ListenEndpoint &ep, int backlog, BoundListenSocket &out,
-		       std::string *err)
+                       std::string *err)
 {
 	return ep.is_unix ? bind_unix(ep, backlog, out, err) : bind_tcp(ep, backlog, out, err);
 }
@@ -714,10 +718,10 @@ int parse_http_endpoint(std::string_view url, HttpEndpoint &out, std::string *er
 	}
 	for (char ch : host_part) {
 		const unsigned char c = static_cast<unsigned char>(ch);
-		const bool alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-				   (c >= 'a' && c <= 'z');
+		const bool alnum =
+			(c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 		const bool ok = bracketed ? (hex_val(ch) >= 0 || c == ':' || c == '.')
-					  : (alnum || c == '.' || c == '-' || c == '_');
+		                          : (alnum || c == '.' || c == '-' || c == '_');
 		if (!ok) {
 			set_err(err, "invalid character in URL host");
 			return -EINVAL;
@@ -756,8 +760,7 @@ int parse_http_endpoint(std::string_view url, HttpEndpoint &out, std::string *er
 	return 0;
 }
 
-int normalize_http_base_url(std::string_view raw_url, std::string &out_normalized,
-			    std::string *err)
+int normalize_http_base_url(std::string_view raw_url, std::string &out_normalized, std::string *err)
 {
 	out_normalized.clear();
 	if (has_ctl_or_space(raw_url)) {
@@ -784,7 +787,8 @@ int normalize_http_base_url(std::string_view raw_url, std::string &out_normalize
 		else if (istarts_with(raw_url, kTcpScheme))
 			scheme_len = kTcpScheme.size();
 		else {
-			set_err(err, "unsupported URL scheme (expected http://, http+unix:// or unix:)");
+			set_err(err,
+			        "unsupported URL scheme (expected http://, http+unix:// or unix:)");
 			return -EINVAL;
 		}
 		std::string_view rest = raw_url.substr(scheme_len);
@@ -813,7 +817,7 @@ bool is_local_http_endpoint(const HttpEndpoint &ep)
 }
 
 int connect_http_endpoint(const HttpEndpoint &ep, int timeout_ms,
-			  const volatile sig_atomic_t *cancel_flag, std::string *err)
+                          const volatile sig_atomic_t *cancel_flag, std::string *err)
 {
 	const Deadline deadline = make_deadline(timeout_ms);
 	if (cancel_flag && *cancel_flag) {
@@ -828,8 +832,8 @@ int connect_http_endpoint(const HttpEndpoint &ep, int timeout_ms,
 			return -ENAMETOOLONG;
 		}
 		const int fd = connect_one(AF_UNIX, SOCK_STREAM, 0,
-					   reinterpret_cast<const sockaddr *>(&sa), sizeof(sa),
-					   deadline, cancel_flag);
+		                           reinterpret_cast<const sockaddr *>(&sa), sizeof(sa),
+		                           deadline, cancel_flag);
 		if (fd < 0)
 			set_err(err, "connect '" + ep.unix_path + "': " + errno_text(-fd));
 		return fd;
@@ -862,11 +866,11 @@ int connect_http_endpoint(const HttpEndpoint &ep, int timeout_ms,
 			const auto cap = Clock::now() + std::chrono::milliseconds(3000);
 			if (attempt_dl.infinite || cap < attempt_dl.at) {
 				attempt_dl.infinite = false;
-				attempt_dl.at       = cap;
+				attempt_dl.at = cap;
 			}
 		}
 		const int fd = connect_one(ai->ai_family, ai->ai_socktype, ai->ai_protocol,
-					   ai->ai_addr, ai->ai_addrlen, attempt_dl, cancel_flag);
+		                           ai->ai_addr, ai->ai_addrlen, attempt_dl, cancel_flag);
 		if (fd >= 0) {
 			result = fd;
 			break;
@@ -879,7 +883,8 @@ int connect_http_endpoint(const HttpEndpoint &ep, int timeout_ms,
 	}
 	::freeaddrinfo(res);
 	if (result < 0)
-		set_err(err, "connect '" + ep.host + ":" + ep.port_str + "': " + errno_text(-result));
+		set_err(err,
+		        "connect '" + ep.host + ":" + ep.port_str + "': " + errno_text(-result));
 	return result;
 }
 

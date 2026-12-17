@@ -1112,7 +1112,7 @@ int parse_base_url(const std::string &raw_url,
 			return -EINVAL;
 		}
 		if (cinder::normalize_http_base_url(std::string(kUnixHostPrefix) + ep.unix_path,
-						    out.base_url, &nerr) != 0) {
+		                                    out.base_url, &nerr) != 0) {
 			err = "invalid unix socket URL: " + url + " (" + nerr + ")";
 			return -EINVAL;
 		}
@@ -1261,16 +1261,16 @@ int http_request_loopback(const std::string &method,
 	cinder::HttpEndpoint ep;
 	std::string host_hdr;
 	if (unix_target) {
-		ep.is_unix     = true;
-		ep.unix_path   = host.substr(std::strlen(kUnixHostPrefix));
+		ep.is_unix = true;
+		ep.unix_path = host.substr(std::strlen(kUnixHostPrefix));
 		ep.host_header = "localhost";
-		host_hdr       = ep.host_header;
+		host_hdr = ep.host_header;
 	} else {
 		const std::string port_str = std::to_string(port);
-		ep.host        = host;
-		ep.port_str    = port_str;
-		host_hdr       = ((host.find(':') != std::string::npos) ? ("[" + host + "]") : host) +
-				 ":" + port_str;
+		ep.host = host;
+		ep.port_str = port_str;
+		host_hdr = ((host.find(':') != std::string::npos) ? ("[" + host + "]") : host) +
+		           ":" + port_str;
 		ep.host_header = host_hdr;
 	}
 
@@ -1634,12 +1634,14 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		if (http_get_loopback(pu.host, pu.port, "/health", 300, probe_status, probe_body) == 0) {
 			if (is_unix_host(pu.host)) {
 				std::fprintf(stderr,
-					     "cinder scope switch: socket %s already in use by an unmanaged server\n",
-					     pu.host.c_str() + std::strlen(kUnixHostPrefix));
+				             "cinder scope switch: socket %s already in use by an "
+				             "unmanaged server\n",
+				             pu.host.c_str() + std::strlen(kUnixHostPrefix));
 			} else {
 				std::fprintf(stderr,
-					     "cinder scope switch: port %u on %s already in use by an unmanaged server\n",
-					     static_cast<unsigned>(pu.port), pu.host.c_str());
+				             "cinder scope switch: port %u on %s already in use by "
+				             "an unmanaged server\n",
+				             static_cast<unsigned>(pu.port), pu.host.c_str());
 			}
 			return 1;
 		}

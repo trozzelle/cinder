@@ -32,31 +32,34 @@ using namespace cinder::cli;
 
 namespace {
 
-struct UnixTag {};
+struct UnixTag {
+};
 
 struct MockTcpServer {
 	int                                         listen_fd = -1;
 	uint16_t                                    port      = 0u;
-	std::string                                 sock_dir;  /* AF_UNIX only */
-	std::string                                 sock_path; /* AF_UNIX only */
+	std::string sock_dir;  /* AF_UNIX only */
+	std::string sock_path; /* AF_UNIX only */
 	std::thread                                 worker;
 	std::function<void(int, const std::string &)> handler;
 
 	/* AF_UNIX variant listening on <tmpdir>/s.sock. */
-	MockTcpServer(UnixTag, std::function<void(int, const std::string &)> h) : handler(std::move(h))
+	MockTcpServer(UnixTag, std::function<void(int, const std::string &)> h)
+	    : handler(std::move(h))
 	{
 		char tmpl[] = "/tmp/cndr_hc_XXXXXX";
 		const char *dir = ::mkdtemp(tmpl);
 		assert(dir != nullptr);
-		sock_dir  = dir;
+		sock_dir = dir;
 		sock_path = sock_dir + "/s.sock";
 		listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
 		assert(listen_fd >= 0);
-		struct sockaddr_un addr{};
+		struct sockaddr_un addr = {};
 		addr.sun_family = AF_UNIX;
 		assert(sock_path.size() < sizeof(addr.sun_path));
 		std::strcpy(addr.sun_path, sock_path.c_str());
-		assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+		assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr),
+		              sizeof(addr)) == 0);
 		assert(::listen(listen_fd, 4) == 0);
 		start_worker();
 	}
@@ -148,8 +151,8 @@ struct MockTcpServer {
 		static const char kHex[] = "0123456789ABCDEF";
 		for (unsigned char c : sock_path) {
 			const bool unreserved = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-						(c >= 'a' && c <= 'z') || c == '-' || c == '.' || c == '_' ||
-						c == '~';
+			                        (c >= 'a' && c <= 'z') || c == '-' || c == '.' ||
+			                        c == '_' || c == '~';
 			if (unreserved) {
 				enc.push_back(static_cast<char>(c));
 			} else {
@@ -258,7 +261,7 @@ void test_http_post_sse_content_length_and_done()
 void test_unix_socket_get_post_sse()
 {
 	const std::string body_json = R"({"ok":true,"transport":"unix"})";
-	const std::string sse       = "data: {\"n\":1}\n\ndata: [DONE]\n\n";
+	const std::string sse = "data: {\"n\":1}\n\ndata: [DONE]\n\n";
 
 	for (const bool encoded : {false, true}) {
 		/* One accepted connection per request: spin up a fresh server per call. */
@@ -271,8 +274,8 @@ void test_unix_socket_get_post_sse()
 			MockTcpServer srv(UnixTag{}, [&](int cfd, const std::string &req) {
 				captured = req;
 				write_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: " +
-						       std::to_string(body_json.size()) +
-						       "\r\nConnection: close\r\n\r\n" + body_json);
+				                       std::to_string(body_json.size()) +
+				                       "\r\nConnection: close\r\n\r\n" + body_json);
 			});
 			HttpRequestOptions opts;
 			opts.bearer_token = "tok";
@@ -290,13 +293,13 @@ void test_unix_socket_get_post_sse()
 			MockTcpServer srv(UnixTag{}, [&](int cfd, const std::string &req) {
 				captured = req;
 				write_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: " +
-						       std::to_string(body_json.size()) +
-						       "\r\nConnection: close\r\n\r\n" + body_json);
+				                       std::to_string(body_json.size()) +
+				                       "\r\nConnection: close\r\n\r\n" + body_json);
 			});
 			HttpResponse resp;
 			std::string err;
-			assert(http_post_json(base_of(srv) + "/v1/test", R"({"x":1})", HttpRequestOptions{},
-					      resp, &err) == 0);
+			assert(http_post_json(base_of(srv) + "/v1/test", R"({"x":1})",
+			                      HttpRequestOptions{}, resp, &err) == 0);
 			assert(resp.status == 200);
 			assert(resp.body == body_json);
 			assert(captured.find("POST /v1/test HTTP/1.1\r\n") == 0u);
@@ -304,20 +307,23 @@ void test_unix_socket_get_post_sse()
 		}
 		{
 			MockTcpServer srv(UnixTag{}, [&](int cfd, const std::string & /*req*/) {
-				write_all(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-					       "Content-Length: " + std::to_string(sse.size()) +
-						       "\r\nConnection: close\r\n\r\n" + sse);
+				write_all(cfd,
+				          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				          "Content-Length: " +
+				                  std::to_string(sse.size()) +
+				                  "\r\nConnection: close\r\n\r\n" + sse);
 			});
 			std::vector<std::string> events;
 			int status = 0;
 			std::string err;
-			assert(http_post_sse(base_of(srv) + "/v1/completions", R"({"stream":true})",
-					     HttpRequestOptions{}, status,
-					     [&](std::string_view ev) {
-						     events.emplace_back(ev);
-						     return true;
-					     },
-					     &err) == 0);
+			assert(http_post_sse(
+				       base_of(srv) + "/v1/completions", R"({"stream":true})",
+				       HttpRequestOptions{}, status,
+				       [&](std::string_view ev) {
+					       events.emplace_back(ev);
+					       return true;
+				       },
+				       &err) == 0);
 			assert(status == 200);
 			assert(events.size() == 1u);
 			assert(events[0] == R"({"n":1})");
@@ -329,7 +335,8 @@ void test_unix_socket_get_post_sse()
 	std::string err;
 	HttpRequestOptions opts;
 	opts.timeout_ms = 2000;
-	assert(http_get("http+unix://%2Ftmp%2Fcndr_hc_missing%2Fs.sock/v1/models", opts, resp, &err) != 0);
+	assert(http_get("http+unix://%2Ftmp%2Fcndr_hc_missing%2Fs.sock/v1/models", opts, resp,
+	                &err) != 0);
 	assert(!err.empty());
 }
 

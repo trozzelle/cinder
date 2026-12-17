@@ -112,7 +112,10 @@ public:
 
 	uint16_t           bound_port() const;
 	/* Filesystem path of the bound AF_UNIX listener ("" when listening on TCP). */
-	std::string        bound_unix_path() const { return listen_sock_.unix_path; }
+	std::string bound_unix_path() const
+	{
+		return listen_sock_.unix_path;
+	}
 	size_t max_request_body_bytes() const;
 	PoolStatusSnapshot pool_snapshot() const;
 

@@ -573,11 +573,11 @@ int main(int argc, char **argv)
 
 	if (!server.bound_unix_path().empty()) {
 		std::fprintf(stderr, "[cinder-serve] listening on unix:%s (loading %s...)\n",
-			     server.bound_unix_path().c_str(), server.model_alias().c_str());
+		             server.bound_unix_path().c_str(), server.model_alias().c_str());
 	} else {
 		std::fprintf(stderr, "[cinder-serve] listening on http://%s:%u (loading %s...)\n",
-			     sopts.host.c_str(), static_cast<unsigned>(server.bound_port()),
-			     server.model_alias().c_str());
+		             sopts.host.c_str(), static_cast<unsigned>(server.bound_port()),
+		             server.model_alias().c_str());
 	}
 
 	bool interrupted = false;

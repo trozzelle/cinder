@@ -86,19 +86,19 @@ struct ScopedFd {
 
 /* Connect via the shared TCP/AF_UNIX helper, then restore the non-blocking,
  * SIGPIPE-free mode the poll-driven I/O below expects. */
-int connect_endpoint(const cinder::HttpEndpoint &ep,
-		     Clock::time_point deadline,
-		     const volatile sig_atomic_t *cancel_flag,
-		     int &out_fd,
-		     std::string *err)
+int connect_endpoint(const cinder::HttpEndpoint &ep, Clock::time_point deadline,
+                     const volatile sig_atomic_t *cancel_flag, int &out_fd, std::string *err)
 {
 	out_fd = -1;
 	const auto now = Clock::now();
-	const int  ms  = (now >= deadline)
-			     ? 1
-			     : static_cast<int>(std::min<int64_t>(
-				       std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count() + 1,
-				       600000));
+	const int ms = (now >= deadline)
+	                       ? 1
+	                       : static_cast<int>(std::min<int64_t>(
+					 std::chrono::duration_cast<std::chrono::milliseconds>(
+						 deadline - now)
+							 .count() +
+						 1,
+					 600000));
 	const int fd = cinder::connect_http_endpoint(ep, ms, cancel_flag, err);
 	if (fd < 0)
 		return fd;
@@ -526,11 +526,9 @@ bool valid_header_token(std::string_view s)
 	return true;
 }
 
-std::string build_http_request(const char *method,
-			       const cinder::HttpEndpoint &u,
-			       const std::string &bearer_token,
-			       const char *accept,
-			       const std::string *json_body)
+std::string build_http_request(const char *method, const cinder::HttpEndpoint &u,
+                               const std::string &bearer_token, const char *accept,
+                               const std::string *json_body)
 {
 	std::string req;
 	req.reserve(256u + (json_body ? json_body->size() : 0u));

@@ -1425,7 +1425,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 			return d.fail(hv->line, "'host' must be a non-empty string without whitespace");
 		if (hv->str.rfind("unix:", 0) == 0) {
 			ListenEndpoint ep;
-			std::string    perr;
+			std::string perr;
 			if (parse_listen_endpoint(hv->str, 0u, ep, &perr) != 0)
 				return d.fail(hv->line, "invalid 'host' unix socket: " + perr);
 		}

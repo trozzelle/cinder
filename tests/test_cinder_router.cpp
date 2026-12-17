@@ -184,12 +184,9 @@ std::string decode_chunked_body(const std::string &in)
 	return out;
 }
 
-HttpResp http_request_on_fd(int fd,
-			    const std::string &host_header,
-			    const std::string &method,
-			    const std::string &path,
-			    const std::string &body,
-			    const std::vector<std::pair<std::string, std::string>> &extra_headers)
+HttpResp http_request_on_fd(int fd, const std::string &host_header, const std::string &method,
+                            const std::string &path, const std::string &body,
+                            const std::vector<std::pair<std::string, std::string>> &extra_headers)
 {
 	HttpResp resp;
 	if (fd < 0)
@@ -255,23 +252,21 @@ HttpResp http_request_on_fd(int fd,
 	return resp;
 }
 
-HttpResp http_request(uint16_t port,
-		      const std::string &method,
-		      const std::string &path,
-		      const std::string &body = "",
-		      const std::vector<std::pair<std::string, std::string>> &extra_headers = {})
+HttpResp http_request(uint16_t port, const std::string &method, const std::string &path,
+                      const std::string &body = "",
+                      const std::vector<std::pair<std::string, std::string>> &extra_headers = {})
 {
 	return http_request_on_fd(connect_loopback(port), "127.0.0.1:" + std::to_string(port),
-				  method, path, body, extra_headers);
+	                          method, path, body, extra_headers);
 }
 
-HttpResp http_request_unix(const std::string &sock_path,
-			   const std::string &method,
-			   const std::string &path,
-			   const std::string &body = "",
-			   const std::vector<std::pair<std::string, std::string>> &extra_headers = {})
+HttpResp
+http_request_unix(const std::string &sock_path, const std::string &method, const std::string &path,
+                  const std::string &body = "",
+                  const std::vector<std::pair<std::string, std::string>> &extra_headers = {})
 {
-	return http_request_on_fd(connect_unix(sock_path), "localhost", method, path, body, extra_headers);
+	return http_request_on_fd(connect_unix(sock_path), "localhost", method, path, body,
+	                          extra_headers);
 }
 
 /*
@@ -960,7 +955,7 @@ bool test_health_auth_and_cors()
 bool test_unix_socket_listener()
 {
 	char tmpl[] = "/tmp/cinder_rtr_XXXXXX";
-	char *dir   = ::mkdtemp(tmpl);
+	char *dir = ::mkdtemp(tmpl);
 	CHECK(dir != nullptr, "mkdtemp");
 	const std::string sock_path = std::string(dir) + "/router.sock";
 	auto cleanup = [&]() {
@@ -970,12 +965,12 @@ bool test_unix_socket_listener()
 
 	MockCluster cluster;
 	RouterServerOptions opts;
-	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
-	opts.config.host             = "unix:" + sock_path;
-	opts.api_key                 = "unix-router-key";
+	opts.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.config.host = "unix:" + sock_path;
+	opts.api_key = "unix-router-key";
 	opts.enable_daemon_telemetry = false;
 	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
-	cluster.weight_bytes_by_path["/mock/hip.gguf"]   = 14ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"] = 14ull * kGiB;
 
 	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
 	std::string err;
@@ -986,9 +981,10 @@ bool test_unix_socket_listener()
 	if (srv.bound_port() != 0u || srv.bound_unix_path() != sock_path) {
 		srv.stop();
 		cleanup();
-		CHECK(false, "unix listener must report bound_port()==0 and bound_unix_path()==path");
+		CHECK(false,
+		      "unix listener must report bound_port()==0 and bound_unix_path()==path");
 	}
-	struct stat st{};
+	struct stat st = {};
 	if (::lstat(sock_path.c_str(), &st) != 0 || !S_ISSOCK(st.st_mode) ||
 	    (st.st_mode & 0777) != 0600) {
 		srv.stop();
@@ -999,7 +995,7 @@ bool test_unix_socket_listener()
 	auto h = http_request_unix(sock_path, "GET", "/health");
 	auto m_unauth = http_request_unix(sock_path, "GET", "/v1/models");
 	auto m_ok = http_request_unix(sock_path, "GET", "/v1/models", "",
-				      {{"Authorization", "Bearer unix-router-key"}});
+	                              {{"Authorization", "Bearer unix-router-key"}});
 	auto c_unauth = http_request_unix(
 		sock_path, "POST", "/v1/chat/completions",
 		"{\"model\":\"helper\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
@@ -1007,7 +1003,8 @@ bool test_unix_socket_listener()
 		sock_path, "POST", "/v1/chat/completions",
 		"{\"model\":\"helper\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
 		{{"Authorization", "Bearer unix-router-key"}});
-	auto wrong_host = http_request_on_fd(connect_unix(sock_path), "evil.example", "GET", "/health", "", {});
+	auto wrong_host = http_request_on_fd(connect_unix(sock_path), "evil.example", "GET",
+	                                     "/health", "", {});
 	srv.stop();
 
 	const bool unlinked = ::lstat(sock_path.c_str(), &st) != 0 && errno == ENOENT;
@@ -1020,7 +1017,8 @@ bool test_unix_socket_listener()
 	      "/v1/models over AF_UNIX must return a model list");
 	CHECK(c_unauth.status == 401, "chat over AF_UNIX without key must be 401");
 	CHECK(c_ok.status == 200, "chat over AF_UNIX with key must be 200");
-	CHECK(wrong_host.status == 403, "non-loopback Host header on a unix listener must be rejected");
+	CHECK(wrong_host.status == 403,
+	      "non-loopback Host header on a unix listener must be rejected");
 	CHECK(unlinked, "stop() must unlink the unix socket");
 	CHECK(srv.bound_unix_path().empty(), "bound_unix_path() must be empty after stop()");
 	std::printf("[PASS] test_unix_socket_listener\n");

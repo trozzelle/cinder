@@ -564,7 +564,9 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 		std::string normalized;
 		std::string nerr;
 		if (cinder::normalize_http_base_url(out.url, normalized, &nerr) != 0) {
-			err = "--url must be http://host:port, http+unix://<encoded-path> or unix:/path (" + nerr + ")";
+			err = "--url must be http://host:port, http+unix://<encoded-path> or "
+			      "unix:/path (" +
+			      nerr + ")";
 			return -EINVAL;
 		}
 		out.url = std::move(normalized);
@@ -2432,9 +2434,11 @@ void print_bench_usage()
 		"  cinder bench --url <http://host:port|unix:/path> [--model <id>] [options]\n"
 		"\n"
 		"Target & Driver:\n"
-		"  -m, --model <MODEL>          Local checkpoint path, cached model ID, or HF repo ref\n"
+		"  -m, --model <MODEL>          Local checkpoint path, cached model ID, or HF repo "
+		"ref\n"
 		"  --url <http://host:port|unix:/path>\n"
-		"                               Attach to a running Cinder or OpenAI-compatible server\n"
+		"                               Attach to a running Cinder or OpenAI-compatible "
+		"server\n"
 		"  --api-key <key>              Bearer token (default: $CINDER_API_KEY)\n"
 		"  --driver <serve|infer>       Execution driver (default: serve)\n"
 		"  --no-pull                    Never auto-pull an uncached HF model reference\n"
@@ -2444,19 +2448,23 @@ void print_bench_usage()
 		"  --kv-type <list>             KV cache formats: f16, q8_0, q4_0 (default: f16)\n"
 		"  -p, --prompt-tokens <list>   Prompt token lengths (default: 512)\n"
 		"  -n, --gen-tokens <list>      Generated token lengths (default: 128)\n"
-		"  -c, --concurrency <list>     Parallel request counts 1..64 (default: 1; serve driver)\n"
+		"  -c, --concurrency <list>     Parallel request counts 1..64 (default: 1; serve "
+		"driver)\n"
 		"\n"
 		"Execution & Reporting:\n"
 		"  --warmup <N>                 Warmup iterations per cell (default: 1)\n"
 		"  -r, --repeats <N>            Measured repeats per cell (default: 3)\n"
 		"  --context-len <N>            Explicit context length (default: auto)\n"
 		"  --seed <N>                   RNG seed (default: 42)\n"
-		"  --warm-prefix                Reuse identical prefix across repeats to benchmark prefix cache\n"
+		"  --warm-prefix                Reuse identical prefix across repeats to benchmark "
+		"prefix cache\n"
 		"  --startup-timeout <sec>      Managed server startup timeout (default: 120)\n"
 		"  --request-timeout <sec>      Per-request timeout (default: 300)\n"
-		"  --keep-awake / --no-keep-awake  Prevent macOS idle sleep during sweeps (default: on)\n"
+		"  --keep-awake / --no-keep-awake  Prevent macOS idle sleep during sweeps "
+		"(default: on)\n"
 		"  --format <md|json|csv>       Output format (default: md)\n"
-		"  -o, --output <path>          Write formatted report to file in addition to stdout\n"
+		"  -o, --output <path>          Write formatted report to file in addition to "
+		"stdout\n"
 		"  --baseline <prev.json>       Compare against a prior cinder.bench/v1 JSON file\n"
 		"  -q, --quiet                  Suppress progress output on stderr\n"
 		"  -h, --help                   Show this help message\n");

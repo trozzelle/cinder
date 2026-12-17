@@ -2568,7 +2568,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		return brc;
 	}
 	bound_loopback_ = listen_sock_.is_loopback;
-	bound_port_     = listen_sock_.bound_port;
+	bound_port_ = listen_sock_.bound_port;
 	/* Advertise the port before the model loads: a supervisor polls this file, then /health. */
 	if (!opts_.port_file.empty()) {
 		const int prc = write_port_file_atomic(opts_.port_file, bound_port_, port_file_dev_, port_file_ino_, err);
@@ -4056,7 +4056,7 @@ void CinderServer::accept_loop()
 {
 	while (!stop_requested_.load(std::memory_order_acquire)) {
 		struct pollfd pfds[2]{};
-		pfds[0].fd     = listen_sock_.fd;
+		pfds[0].fd = listen_sock_.fd;
 		pfds[0].events = POLLIN;
 		pfds[1].fd     = wake_pipe_[0];
 		pfds[1].events = POLLIN;
@@ -4084,7 +4084,8 @@ void CinderServer::accept_loop()
 #endif
 			if (!listen_sock_.is_unix) {
 				int nodelay = 1;
-				(void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+				(void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay,
+				                 sizeof(nodelay));
 			}
 			struct timeval tv{};
 			tv.tv_sec = 30;

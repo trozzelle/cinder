@@ -21,27 +21,28 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-namespace cinder {
+namespace cinder
+{
 
 struct ListenEndpoint {
-	bool        is_unix = false;
+	bool is_unix = false;
 	std::string unix_path; /* non-empty iff is_unix */
 	std::string host;      /* TCP host (empty -> "127.0.0.1") */
-	uint16_t    port = 0u; /* TCP port */
+	uint16_t port = 0u;    /* TCP port */
 };
 
 struct BoundListenSocket {
-	int         fd          = -1;
-	bool        is_unix     = false;
+	int fd = -1;
+	bool is_unix = false;
 	std::string unix_path;
-	dev_t       unix_dev    = 0;
-	ino_t       unix_ino    = 0;
-	uint16_t    bound_port  = 0u; /* TCP only; 0 for AF_UNIX */
-	bool        is_loopback = true;
+	dev_t unix_dev = 0;
+	ino_t unix_ino = 0;
+	uint16_t bound_port = 0u; /* TCP only; 0 for AF_UNIX */
+	bool is_loopback = true;
 };
 
 struct HttpEndpoint {
-	bool        is_unix = false;
+	bool is_unix = false;
 	std::string unix_path;   /* filesystem path when is_unix */
 	std::string host;        /* TCP host when !is_unix (IPv6 literals without brackets) */
 	std::string port_str;    /* TCP port string when !is_unix */
@@ -53,8 +54,8 @@ struct HttpEndpoint {
  * Rejects an empty path, a path with whitespace/control characters (<= 0x20, 0x7f),
  * a trailing '/', or a path >= sizeof(sockaddr_un::sun_path). Anything else is a TCP
  * host: surrounding whitespace is trimmed and control characters are rejected. */
-int parse_listen_endpoint(std::string_view host, uint16_t port,
-                          ListenEndpoint &out, std::string *err = nullptr);
+int parse_listen_endpoint(std::string_view host, uint16_t port, ListenEndpoint &out,
+                          std::string *err = nullptr);
 
 /* Bind and listen on TCP or AF_UNIX.
  * For AF_UNIX:
@@ -70,8 +71,8 @@ int parse_listen_endpoint(std::string_view host, uint16_t port,
  *    (st_dev, st_ino) of the path. is_loopback is true, bound_port is 0.
  * For TCP: getaddrinfo (AF_UNSPEC, AI_PASSIVE), SO_REUSEADDR, FD_CLOEXEC, bind,
  * listen, bound_port from getsockname(), is_loopback from the host. */
-int bind_listen_socket(const ListenEndpoint &ep, int backlog,
-                       BoundListenSocket &out, std::string *err = nullptr);
+int bind_listen_socket(const ListenEndpoint &ep, int backlog, BoundListenSocket &out,
+                       std::string *err = nullptr);
 
 /* Close the fd; for AF_UNIX, unlink the path ONLY if it is still a socket with
  * the (st_dev, st_ino) recorded by bind_listen_socket(), so a successor
@@ -85,17 +86,14 @@ void cleanup_listen_socket(BoundListenSocket &sock);
  *  - "http://host[:port][/]"   -> trailing '/' stripped
  * The result is validated with parse_http_endpoint(). On failure returns
  * -EINVAL and leaves out_normalized empty. */
-int normalize_http_base_url(std::string_view raw_url,
-                            std::string &out_normalized,
+int normalize_http_base_url(std::string_view raw_url, std::string &out_normalized,
                             std::string *err = nullptr);
 
 /* Parse a full request URL: "http://host[:port][/path]",
  * "http+unix://<pct-encoded-path>[/path]" or "unix:<path>" (request path "/").
  * Validates control characters, percent-decoding, port range (1..65535) and
  * sun_path length. For AF_UNIX host_header is "localhost". */
-int parse_http_endpoint(std::string_view url,
-                        HttpEndpoint &out,
-                        std::string *err = nullptr);
+int parse_http_endpoint(std::string_view url, HttpEndpoint &out, std::string *err = nullptr);
 
 /* True when a host literal or name resolves to loopback ("localhost", 127.0.0.0/8,
  * ::1, [::1], or ::ffff:127.0.0.0/8). */
@@ -109,10 +107,8 @@ bool is_local_http_endpoint(const HttpEndpoint &ep);
  * 50 ms slices. timeout_ms < 0 waits without a deadline. `cancel_flag` may be
  * null. Returns a connected blocking fd (>= 0) with FD_CLOEXEC set, or a
  * negated errno (-ETIMEDOUT, -ECANCELED, -ECONNREFUSED, ...). */
-int connect_http_endpoint(const HttpEndpoint &ep,
-                          int timeout_ms,
-                          const volatile sig_atomic_t *cancel_flag,
-                          std::string *err = nullptr);
+int connect_http_endpoint(const HttpEndpoint &ep, int timeout_ms,
+                          const volatile sig_atomic_t *cancel_flag, std::string *err = nullptr);
 
 } /* namespace cinder */
 

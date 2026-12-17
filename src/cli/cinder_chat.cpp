@@ -107,11 +107,8 @@ struct ScopedFd {
 
 /* Connect via the shared TCP/AF_UNIX helper and restore the non-blocking,
  * SIGPIPE-free mode the poll-driven I/O below expects. */
-int connect_endpoint(const cinder::HttpEndpoint &ep,
-		     int timeout_ms,
-		     const volatile sig_atomic_t *cancel_flag,
-		     int &out_fd,
-		     std::string *err)
+int connect_endpoint(const cinder::HttpEndpoint &ep, int timeout_ms,
+                     const volatile sig_atomic_t *cancel_flag, int &out_fd, std::string *err)
 {
 	out_fd = -1;
 	const int fd = cinder::connect_http_endpoint(ep, timeout_ms, cancel_flag, err);
@@ -1755,7 +1752,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		/* Attach mode: connect to existing server and auto-discover model if omitted. */
 		if (cinder::normalize_http_base_url(opts.url, base_url, &err) != 0) {
 			std::fprintf(stderr, "cinder chat: invalid --url '%s': %s\n",
-				     opts.url.c_str(), err.c_str());
+			             opts.url.c_str(), err.c_str());
 			return 1;
 		}
 		if (model_id.empty()) {
