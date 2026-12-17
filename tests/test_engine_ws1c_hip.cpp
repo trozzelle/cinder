@@ -934,7 +934,7 @@ void mock_expert_split(MockCtx &mc, const Family &f)
 		CHECK(macrdna_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
 		                              MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0,
 		      tag + "shared buffer");
-		struct macrdna_metal_buf_info bi{};
+		macrdna_metal_buf_info bi = {};
 		CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0, tag + "buffer info");
 
 		/* worker: latent ReLU^2 experts of layer 3 only */
