@@ -12942,17 +12942,25 @@ private:
 		const uint32_t ple_d = cfg_.gemma4_ple_dim;
 		const NSUInteger layer_byte_off = static_cast<NSUInteger>(local_idx) *
 		                                  scratch_tokens_ * ple_d * sizeof(float);
-		uint32_t mask[kMaxBatchSlots]{};
 		bool has_mask = false;
 		if (spec.is_batched()) {
-			if (n > kMaxBatchSlots) {
+			for (uint32_t t = 0u; t < n; t++) {
+				if (scope_disable_lookup_item(t)) {
+					has_mask = true;
+					break;
+				}
+			}
+		}
+		std::vector<uint32_t> mask;
+		if (has_mask) {
+			/* Metal setBytes inline limit is 4 KiB. */
+			if (n * sizeof(uint32_t) > 4096u) {
 				pending_error_ = true;
 				return;
 			}
-			for (uint32_t t = 0u; t < n; t++) {
+			mask.assign(n, 1u);
+			for (uint32_t t = 0u; t < n; t++)
 				mask[t] = scope_disable_lookup_item(t) ? 0u : 1u;
-				has_mask |= (mask[t] == 0u);
-			}
 		}
 		encode_matmul(enc, altup_active_buf_, n, lw.gemma4_ple_inp_gate, nil,
 		              gemma4_ple_gate_buf_);
@@ -12973,7 +12981,12 @@ private:
 			[enc setComputePipelineState:pso_altup_ple_add_];
 			[enc setBuffer:hidden_buf_ offset:0 atIndex:0];
 			[enc setBuffer:proj_buf_ offset:0 atIndex:1];
-			[enc setBytes:mask length:sizeof(mask) atIndex:2];
+			if (has_mask)
+				[enc setBytes:mask.data()
+					 length:mask.size() * sizeof(uint32_t)
+					atIndex:2];
+			else
+				[enc setBuffer:dummy_buf_ offset:0 atIndex:2];
 			[enc setBytes:&ap length:sizeof(ap) atIndex:3];
 			dispatch_1d(enc, pso_altup_ple_add_, n * (np - 1u) * d);
 		}
@@ -14466,7 +14479,9 @@ private:
 				sp.hc_mult    = mult;
 				sp.n_remove   = p.n_remove;
 				sp.has_add    = p.has_add;
-				sp.row_offset = row_off;
+				sp.row_offset = (cfg_.has_altup() && mult == 1u)
+				                        ? (row_off * cfg_.residual_streams())
+				                        : row_off;
 				[enc setComputePipelineState:pso_scope_steer_];
 				[enc setBuffer:hidden_buf_ offset:0 atIndex:0];
 				[enc setBuffer:steer_staging_buf_ offset:static_cast<NSUInteger>(p.byte_offset) atIndex:1];

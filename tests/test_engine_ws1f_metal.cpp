@@ -29,6 +29,7 @@
 #include "quant_encode.h"
 #include "quant_format.h"
 #include "scheduler.h"
+#include "scope_types.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -427,6 +428,8 @@ struct Gemma3nSynthSpec {
 	std::vector<uint32_t> d_ff = {64u, 48u, 32u, 48u};
 	std::vector<float> sparsity = {0.95f, 0.90f, 0.0f, 0.0f};
 	bool q8_weights = false;
+	bool q8_embd =
+		false; /* GGUF token_embd as Q8_0 (HeadScreen requires a block-quant lm_head) */
 	bool multimodal_hf = false;
 };
 
@@ -583,7 +586,10 @@ bool write_gemma3n_gguf(const fs::path &out_path, const Gemma3nSynthSpec &s,
 			g.add_tensor_f32(name, {in_d, out_d}, vals);
 	};
 
-	g.add_tensor_f32("token_embd.weight", {s.d_model, s.vocab_size}, w.tok_embd);
+	if (s.q8_embd)
+		g.add_tensor_q8_0("token_embd.weight", {s.d_model, s.vocab_size}, w.tok_embd);
+	else
+		g.add_tensor_f32("token_embd.weight", {s.d_model, s.vocab_size}, w.tok_embd);
 	g.add_tensor_f32("output_norm.weight", {s.d_model}, w.output_norm);
 
 	/* Stack altup_proj / altup_unembd_proj to 3D [d_model, d_model, p - 1], matching llama.cpp. */
@@ -1078,6 +1084,303 @@ void test_metal_parity_matrix()
 }
 
 /* ========================================================================== */
+/* Larger dimensions, multimodal seams, wide verify batches, Scope steering    */
+/* ========================================================================== */
+
+/* d_model = 256 / head_dim = 64 / d_ff 384..512 exercise the 256-thread, multi-pass kernel loops. */
+void test_large_dim_parity()
+{
+	TempDir td("metal_large");
+	Gemma3nSynthSpec spec{};
+	spec.d_model = 256u;
+	spec.ple_dim = 32u;
+	spec.n_heads = 4u;
+	spec.n_kv_heads = 2u;
+	spec.head_dim = 64u;
+	spec.laurel_rank = 16u;
+	spec.d_ff = {384u, 512u, 384u, 512u};
+	const Gemma3nSynthWeights weights = make_synth_weights(spec, 4242u);
+	const fs::path hf = td.path / "hf_large", gguf = td.path / "large.gguf";
+	fs::create_directories(hf);
+	CHECK(write_gemma3n_hf_dir(hf, spec, weights) && write_gemma3n_gguf(gguf, spec, weights),
+	      "write large-dim checkpoints");
+	std::printf("--- Gemma 3n Metal vs CPU: d_model=256 head_dim=64 d_ff=384/512 ---\n");
+	expect_model_parity("large HF text", hf);
+	expect_model_parity("large GGUF F32", gguf);
+}
+
+bool run_chunk_inject(ComputeBackend &be, const ModelConfig &cfg, const int32_t *toks, uint32_t n,
+                      const uint32_t *rows, const float *emb, uint32_t n_rows)
+{
+	BatchItem bi{0u, n - 1u};
+	if (be.reserve_batch_kv_blocks(&bi, 1u) != 0)
+		return false;
+	if (cfg.needs_ple_tokens() && be.set_ple_tokens_slot(0u, toks, 0u, n) != 0)
+		return false;
+	return be.embed_tokens(toks, n) == 0 &&
+	       be.inject_token_embeddings(n, rows, emb, n_rows) == 0 &&
+	       be.run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, n) == 0;
+}
+
+void test_multimodal_and_head_seams()
+{
+	TempDir td("metal_seams");
+	Gemma3nSynthSpec spec{};
+	spec.q8_embd = true;
+	/* HeadScreen needs d_model % 128 == 0. */
+	spec.d_model = 128u;
+	spec.ple_dim = 16u;
+	spec.n_heads = 4u;
+	spec.n_kv_heads = 2u;
+	spec.head_dim = 32u;
+	spec.d_ff = {128u, 96u, 64u, 96u};
+	const Gemma3nSynthWeights weights = make_synth_weights(spec, 6161u);
+	const fs::path gguf = td.path / "seams.gguf";
+	CHECK(write_gemma3n_gguf(gguf, spec, weights), "write seams GGUF");
+	std::unique_ptr<ModelStore> store;
+	ModelConfig cfg{};
+	if (!open_model(gguf, store, cfg))
+		return;
+	auto cpu = create_cpu_backend();
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(cpu && mtl, "seams: create backends");
+	if (!cpu || !mtl)
+		return;
+	mtl->set_head_screen_mode(HeadScreenMode::On);
+	CHECK(load_backend(*cpu, *store, cfg, 2u, KvCacheType::F16), "seams: CPU load");
+	CHECK(load_backend(*mtl, *store, cfg, 2u, KvCacheType::F16), "seams: Metal load");
+	mtl->prepare_head_screen(0u);
+
+	std::printf("--- Gemma 3n Metal vs CPU: inject_token_embeddings ---\n");
+	const std::vector<int32_t> toks = {2, 5, 11, 7, 19};
+	const uint32_t n = static_cast<uint32_t>(toks.size());
+	const uint32_t rows[2] = {1u, 3u};
+	const std::vector<float> emb = det_weights(2u * cfg.d_model, 31337u, 0.5f);
+	{
+		std::vector<float> hc(static_cast<size_t>(n) * cfg.d_model), hm = hc;
+		CHECK(cpu->embed_tokens(toks.data(), n) == 0 &&
+		              cpu->inject_token_embeddings(n, rows, emb.data(), 2u) == 0 &&
+		              cpu->extract_last_hidden(n, hc.data()) == 0,
+		      "inject: CPU embed+inject+extract");
+		CHECK(mtl->embed_tokens(toks.data(), n) == 0 &&
+		              mtl->inject_token_embeddings(n, rows, emb.data(), 2u) == 0 &&
+		              mtl->extract_last_hidden(n, hm.data()) == 0,
+		      "inject: Metal embed+inject+extract");
+		expect_parity("inject_token_embeddings -> extract_last_hidden", hc, hm);
+		std::vector<float> lc(static_cast<size_t>(n) * cfg.vocab_size), lm = lc;
+		CHECK(run_chunk_inject(*cpu, cfg, toks.data(), n, rows, emb.data(), 2u) &&
+		              cpu->final_norm_and_lm_head(n, false, lc.data()) == 0,
+		      "inject: CPU layers+head");
+		CHECK(run_chunk_inject(*mtl, cfg, toks.data(), n, rows, emb.data(), 2u) &&
+		              mtl->final_norm_and_lm_head(n, false, lm.data()) == 0,
+		      "inject: Metal layers+head");
+		expect_parity("inject_token_embeddings -> layers -> logits", lc, lm);
+	}
+
+	std::printf("--- Gemma 3n Metal vs CPU: collapse_hc_hidden ---\n");
+	{
+		const uint32_t nr = 5u;
+		const std::vector<float> res =
+			det_weights(static_cast<size_t>(nr) * cfg.residual_dim(), 8080u, 0.6f);
+		std::vector<float> oc(static_cast<size_t>(nr) * cfg.d_model), om = oc;
+		CHECK(cpu->collapse_hc_hidden(res.data(), nr, oc.data()) == 0, "collapse: CPU");
+		CHECK(mtl->collapse_hc_hidden(res.data(), nr, om.data()) == 0, "collapse: Metal");
+		expect_parity("collapse_hc_hidden (AltUp unembed)", oc, om);
+	}
+
+	std::printf("--- Gemma 3n Metal vs CPU: final_norm_and_lm_head_topk ---\n");
+	{
+		const std::vector<int32_t> pr = {2, 9, 4, 13};
+		const uint32_t pn = static_cast<uint32_t>(pr.size());
+		CHECK(run_chunk(*cpu, cfg, 1u, pr.data(), 0u, pn) &&
+		              run_chunk(*mtl, cfg, 1u, pr.data(), 0u, pn),
+		      "topk: prefill both");
+		std::vector<float> full(cfg.vocab_size);
+		CHECK(cpu->final_norm_and_lm_head(pn, true, full.data()) == 0, "topk: CPU logits");
+		const uint32_t k = 8u;
+		CompactLogitRow row{};
+		const int rc = mtl->final_norm_and_lm_head_topk(pn, true, k, &row);
+		CHECK(rc == 0, "topk: Metal returned " + std::to_string(rc));
+		if (rc == 0) {
+			std::vector<uint32_t> order(cfg.vocab_size);
+			for (uint32_t i = 0u; i < cfg.vocab_size; i++)
+				order[i] = i;
+			std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+				return full[a] != full[b] ? full[a] > full[b] : a < b;
+			});
+			CHECK(row.count == k, "topk: count");
+			std::vector<float> ref_l(k), got_l(k);
+			bool ids_ok = row.count == k;
+			for (uint32_t i = 0u; i < k && ids_ok; i++) {
+				ref_l[i] = full[order[i]];
+				got_l[i] = row.logits[i];
+				ids_ok = ids_ok && row.ids[i] == static_cast<int32_t>(order[i]);
+			}
+			CHECK(ids_ok, "topk: ids match CPU full-logit ordering");
+			expect_parity("final_norm_and_lm_head_topk logits", ref_l, got_l);
+		}
+	}
+}
+
+/* n = 24 items (4 slots x 6 consecutive positions) in one verify batch (> kMaxBatchSlots) with PLE. */
+void test_wide_verify_batch()
+{
+	TempDir td("metal_wide");
+	Gemma3nSynthSpec spec{};
+	const Gemma3nSynthWeights weights = make_synth_weights(spec, 9191u);
+	const fs::path hf = td.path / "hf_wide";
+	fs::create_directories(hf);
+	CHECK(write_gemma3n_hf_dir(hf, spec, weights), "write wide HF");
+	std::unique_ptr<ModelStore> store;
+	ModelConfig cfg{};
+	if (!open_model(hf, store, cfg))
+		return;
+	constexpr uint32_t kSlots = 4u, kPerSlot = 6u, N = kSlots * kPerSlot;
+	static_assert(N > kMaxBatchSlots, "regression needs more items than kMaxBatchSlots");
+	CHECK(cfg.needs_ple_tokens() && model_supports_verify_batched(cfg),
+	      "wide: PLE model supports multi-token verify");
+	auto cpu = create_cpu_backend();
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(cpu && mtl && load_backend(*cpu, *store, cfg, kSlots, KvCacheType::F16) &&
+	              load_backend(*mtl, *store, cfg, kSlots, KvCacheType::F16),
+	      "wide: load");
+	if (!cpu || !mtl)
+		return;
+	std::vector<BatchItem> items(N);
+	std::vector<int32_t> toks(N);
+	for (uint32_t s = 0u; s < kSlots; s++) {
+		const uint32_t plen = 1u + s;
+		std::vector<int32_t> pre(plen);
+		for (uint32_t j = 0u; j < plen; j++)
+			pre[j] = static_cast<int32_t>(2u + ((s * 5u + j * 7u) % 28u));
+		CHECK(run_chunk(*cpu, cfg, s, pre.data(), 0u, plen) &&
+		              run_chunk(*mtl, cfg, s, pre.data(), 0u, plen),
+		      "wide: prefix slot " + std::to_string(s));
+		for (uint32_t j = 0u; j < kPerSlot; j++) {
+			const uint32_t i = s * kPerSlot + j;
+			items[i] = {s, plen + j};
+			toks[i] = static_cast<int32_t>(3u + ((i * 11u + 1u) % 27u));
+		}
+	}
+	auto verify = [&](ComputeBackend &be, std::vector<float> &out) {
+		out.assign(static_cast<size_t>(N) * cfg.vocab_size, 0.0f);
+		return be.reserve_batch_kv_blocks(items.data(), N) == 0 &&
+		       be.set_ple_tokens_batched(items.data(), toks.data(), N) == 0 &&
+		       be.embed_tokens(toks.data(), N) == 0 &&
+		       be.run_layer_range_verify_batched(0u, cfg.n_layers, items.data(), N) == 0 &&
+		       be.final_norm_and_lm_head(N, false, out.data()) == 0;
+	};
+	std::printf("--- Gemma 3n Metal vs CPU: 24-item verify batch with PLE ---\n");
+	std::vector<float> lc, lm;
+	CHECK(verify(*cpu, lc), "wide: CPU verify");
+	CHECK(verify(*mtl, lm), "wide: Metal verify (n > kMaxBatchSlots)");
+	expect_parity("24-item batched verify logits", lc, lm);
+	const std::vector<float> lc_plain = lc;
+
+	/* Masked path: a few items disable the PLE lookup. */
+	scope::ScopePlan off{};
+	off.disable_lookup = true;
+	off.steer_signature = 1u;
+	std::vector<const scope::ScopePlan *> plans(N, nullptr);
+	for (uint32_t i : {3u, 17u, 23u})
+		plans[i] = &off;
+	cpu->set_scope_context_batched(plans.data(), nullptr, N);
+	mtl->set_scope_context_batched(plans.data(), nullptr, N);
+	CHECK(verify(*cpu, lc), "wide: CPU masked verify");
+	CHECK(verify(*mtl, lm), "wide: Metal masked verify");
+	expect_parity("24-item batched verify logits (3 PLE lookups disabled)", lc, lm);
+	CHECK(max_abs_diff(lc_plain, lc) > 1e-3f,
+	      "wide: disable_lookup visibly changes CPU logits");
+	cpu->set_scope_context_batched(nullptr, nullptr, 0u);
+	mtl->set_scope_context_batched(nullptr, nullptr, 0u);
+}
+
+scope::SteerOp make_steer_op(uint32_t layer, uint32_t d, uint32_t unit_a, uint32_t unit_b,
+                             uint32_t seed, int64_t only_at_pos)
+{
+	scope::SteerOp op;
+	op.layer = layer;
+	op.only_at_pos = only_at_pos;
+	op.remove_basis.assign(2u, std::vector<float>(d, 0.0f));
+	op.remove_basis[0][unit_a] = 1.0f;
+	op.remove_basis[1][unit_b] = 1.0f;
+	op.add_vec = det_weights(d, seed, 1.5f);
+	return op;
+}
+
+/* Multi-token Scope steering on an AltUp trunk: per-row stride must be p * d_model. */
+void test_scope_steering_multi_token()
+{
+	TempDir td("metal_steer");
+	Gemma3nSynthSpec spec{};
+	const Gemma3nSynthWeights weights = make_synth_weights(spec, 7373u);
+	const fs::path hf = td.path / "hf_steer";
+	fs::create_directories(hf);
+	CHECK(write_gemma3n_hf_dir(hf, spec, weights), "write steer HF");
+	std::unique_ptr<ModelStore> store;
+	ModelConfig cfg{};
+	if (!open_model(hf, store, cfg))
+		return;
+	auto cpu = create_cpu_backend();
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(cpu && mtl && load_backend(*cpu, *store, cfg, 4u, KvCacheType::F16) &&
+	              load_backend(*mtl, *store, cfg, 4u, KvCacheType::F16),
+	      "steer: load");
+	if (!cpu || !mtl)
+		return;
+	const uint32_t d = cfg.d_model;
+
+	scope::ScopePlan plan{};
+	plan.steer_signature = 7u;
+	plan.steer_ops.push_back(make_steer_op(1u, d, 3u, 9u, 55u, -1));
+	plan.steer_ops.push_back(make_steer_op(2u, d, 0u, 20u, 56u, -1));
+
+	std::printf("--- Gemma 3n Metal vs CPU: multi-token Scope steering (AltUp) ---\n");
+	const std::vector<int32_t> toks = {2, 5, 11, 7};
+	const uint32_t n = static_cast<uint32_t>(toks.size());
+	std::vector<float> lc, lm, lu;
+	CHECK(run_prefill(*cpu, cfg, toks, 16u, lu, nullptr), "steer: CPU unsteered");
+	cpu->set_scope_context(&plan, nullptr);
+	mtl->set_scope_context(&plan, nullptr);
+	CHECK(run_prefill(*cpu, cfg, toks, 16u, lc, nullptr), "steer: CPU steered prefill");
+	CHECK(run_prefill(*mtl, cfg, toks, 16u, lm, nullptr), "steer: Metal steered prefill");
+	CHECK(max_abs_diff(lu, lc) > 1e-2f, "steer: steering visibly changes CPU logits");
+	expect_parity("steered prefill logits (n_tokens=4)", lc, lm);
+	cpu->set_scope_context(nullptr, nullptr);
+	mtl->set_scope_context(nullptr, nullptr);
+
+	/* Batched decode: 4 slots, distinct per-slot plans (one only_at_pos-gated, one unsteered). */
+	scope::ScopePlan plan_b{};
+	plan_b.steer_signature = 8u;
+	plan_b.steer_ops.push_back(make_steer_op(0u, d, 1u, 5u, 77u, -1));
+	plan_b.steer_ops.push_back(make_steer_op(3u, d, 2u, 6u, 78u, 3));
+	const scope::ScopePlan *plans[4] = {&plan, nullptr, &plan, &plan_b};
+	const std::vector<int32_t> prefix = {2, 8, 14};
+	for (uint32_t s = 0u; s < 4u; s++) {
+		CHECK(run_chunk(*cpu, cfg, s, prefix.data(), 0u, 3u) &&
+		              run_chunk(*mtl, cfg, s, prefix.data(), 0u, 3u),
+		      "steer: batched prefix");
+	}
+	const BatchItem items[4] = {{0u, 3u}, {1u, 3u}, {2u, 3u}, {3u, 3u}};
+	const int32_t last[4] = {6, 10, 17, 22};
+	auto decode = [&](ComputeBackend &be, std::vector<float> &out) {
+		out.assign(4u * cfg.vocab_size, 0.0f);
+		be.set_scope_context_batched(plans, nullptr, 4u);
+		const bool ok = be.reserve_batch_kv_blocks(items, 4u) == 0 &&
+		                be.set_ple_tokens_batched(items, last, 4u) == 0 &&
+		                be.embed_tokens(last, 4u) == 0 &&
+		                be.run_layer_range_batched(0u, cfg.n_layers, items, 4u) == 0 &&
+		                be.final_norm_and_lm_head(4u, false, out.data()) == 0;
+		be.set_scope_context_batched(nullptr, nullptr, 0u);
+		return ok;
+	};
+	CHECK(decode(*cpu, lc), "steer: CPU batched decode");
+	CHECK(decode(*mtl, lm), "steer: Metal batched decode");
+	expect_parity("steered batched decode logits (4 slots)", lc, lm);
+	(void)n;
+}
+
+/* ========================================================================== */
 /* DualGpuEngine                                                               */
 /* ========================================================================== */
 
@@ -1214,6 +1517,10 @@ int main()
 {
 	std::printf("=== WS-1F Gemma 3n Metal vs CpuRefBackend parity ===\n");
 	test_metal_parity_matrix();
+	test_large_dim_parity();
+	test_multimodal_and_head_seams();
+	test_wide_verify_batch();
+	test_scope_steering_multi_token();
 	test_engine_modes();
 
 	std::printf("worst case over all comparisons: max_abs=%.3e min_cos=%.8f\n", g_worst.max_abs,
