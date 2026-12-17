@@ -479,13 +479,22 @@ std::string utc_iso8601_now()
 	return std::string(buf);
 }
 
+struct SubprocessMonitor {
+	std::function<bool()>         should_cancel;
+	std::string                   watch_file_path;
+	std::function<bool(uint64_t)> on_file_bytes; /* return false to cancel */
+};
+
 int run_subprocess_capture(const std::vector<std::string> &argv,
 			   std::string *out_stdout,
 			   std::string *out_stderr,
-			   bool inherit_stderr = false)
+			   bool inherit_stderr = false,
+			   const SubprocessMonitor *monitor = nullptr)
 {
 	if (argv.empty())
 		return -EINVAL;
+	if (monitor && monitor->should_cancel && monitor->should_cancel())
+		return -ECANCELED;
 	int out_pipe[2] = {-1, -1};
 	int err_pipe[2] = {-1, -1};
 	if (out_stdout && ::pipe(out_pipe) != 0)
@@ -541,9 +550,37 @@ int run_subprocess_capture(const std::vector<std::string> &argv,
 	if (out_stderr && !inherit_stderr)
 		out_stderr->clear();
 
+	const bool has_monitor = monitor && (monitor->should_cancel ||
+					     (!monitor->watch_file_path.empty() && monitor->on_file_bytes));
+	uint64_t last_watched_bytes = 0u;
+	bool     cancelled          = false;
+
+	auto check_monitor = [&]() -> bool {
+		if (!has_monitor)
+			return true;
+		if (monitor->should_cancel && monitor->should_cancel()) {
+			cancelled = true;
+			return false;
+		}
+		if (!monitor->watch_file_path.empty() && monitor->on_file_bytes) {
+			struct stat wst{};
+			if (::stat(monitor->watch_file_path.c_str(), &wst) == 0 && wst.st_size > 0) {
+				const uint64_t sz = static_cast<uint64_t>(wst.st_size);
+				if (sz > last_watched_bytes) {
+					last_watched_bytes = sz;
+					if (!monitor->on_file_bytes(sz)) {
+						cancelled = true;
+						return false;
+					}
+				}
+			}
+		}
+		return true;
+	};
+
 	int fd_out = out_stdout ? out_pipe[0] : -1;
 	int fd_err = (out_stderr && !inherit_stderr) ? err_pipe[0] : -1;
-	while (fd_out >= 0 || fd_err >= 0) {
+	while ((fd_out >= 0 || fd_err >= 0) && !cancelled) {
 		struct pollfd pfds[2]{};
 		nfds_t nfds = 0u;
 		int out_slot = -1;
@@ -560,31 +597,72 @@ int run_subprocess_capture(const std::vector<std::string> &argv,
 			pfds[nfds].events = POLLIN;
 			++nfds;
 		}
-		int prc = ::poll(pfds, nfds, -1);
+		int prc = ::poll(pfds, nfds, has_monitor ? 100 : -1);
 		if (prc < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
-		auto read_fd = [](int &fd, std::string &dst) {
-			char buf[4096];
-			ssize_t n = ::read(fd, buf, sizeof(buf));
-			if (n > 0) {
-				dst.append(buf, static_cast<size_t>(n));
-			} else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
-				::close(fd);
-				fd = -1;
-			}
-		};
-		if (out_slot >= 0 && (pfds[out_slot].revents & (POLLIN | POLLHUP | POLLERR)))
-			read_fd(fd_out, *out_stdout);
-		if (err_slot >= 0 && (pfds[err_slot].revents & (POLLIN | POLLHUP | POLLERR)))
-			read_fd(fd_err, *out_stderr);
+		if (prc > 0) {
+			auto read_fd = [](int &fd, std::string &dst) {
+				char buf[4096];
+				ssize_t n = ::read(fd, buf, sizeof(buf));
+				if (n > 0) {
+					dst.append(buf, static_cast<size_t>(n));
+				} else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+					::close(fd);
+					fd = -1;
+				}
+			};
+			if (out_slot >= 0 && (pfds[out_slot].revents & (POLLIN | POLLHUP | POLLERR)))
+				read_fd(fd_out, *out_stdout);
+			if (err_slot >= 0 && (pfds[err_slot].revents & (POLLIN | POLLHUP | POLLERR)))
+				read_fd(fd_err, *out_stderr);
+		}
+		if (!check_monitor())
+			break;
 	}
 	if (fd_out >= 0) ::close(fd_out);
 	if (fd_err >= 0) ::close(fd_err);
 
 	int status = 0;
+	if (!cancelled && has_monitor) {
+		for (;;) {
+			pid_t wrc = ::waitpid(pid, &status, WNOHANG);
+			if (wrc == pid) {
+				if (WIFEXITED(status))
+					return WEXITSTATUS(status);
+				return 128;
+			}
+			if (wrc < 0) {
+				if (errno == EINTR)
+					continue;
+				return -errno;
+			}
+			if (!check_monitor())
+				break;
+			::poll(nullptr, 0, 50);
+		}
+	}
+
+	if (cancelled) {
+		::kill(pid, SIGTERM);
+		bool reaped = false;
+		for (int i = 0; i < 4; ++i) {
+			pid_t wrc = ::waitpid(pid, &status, WNOHANG);
+			if (wrc == pid || (wrc < 0 && errno != EINTR)) {
+				reaped = true;
+				break;
+			}
+			::poll(nullptr, 0, 50);
+		}
+		if (!reaped) {
+			::kill(pid, SIGKILL);
+			while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+		}
+		return -ECANCELED;
+	}
+
 	while (::waitpid(pid, &status, 0) < 0) {
 		if (errno != EINTR)
 			return -errno;
@@ -648,7 +726,7 @@ struct TempHeaderFile {
 		handlers_installed = false;
 	}
 
-	int create_auth(const std::string &token, std::string &err)
+	int create_auth(const std::string &token, std::string &err, bool install_sigs = false)
 	{
 		for (unsigned char c : token) {
 			if (c < 0x20u || c == 0x7fu) {
@@ -662,7 +740,7 @@ struct TempHeaderFile {
 		while (tmp_dir.size() > 1u && tmp_dir.back() == '/')
 			tmp_dir.pop_back();
 		std::string tmpl = tmp_dir + "/cinder_hf_hdr_XXXXXX";
-		if (tmpl.size() >= sizeof(g_hdr_cleanup_path)) {
+		if (install_sigs && tmpl.size() >= sizeof(g_hdr_cleanup_path)) {
 			err = "TMPDIR path is too long for the temp header file";
 			return -ENAMETOOLONG;
 		}
@@ -674,8 +752,10 @@ struct TempHeaderFile {
 			return -errno;
 		}
 		path = buf.data();
-		std::memcpy(g_hdr_cleanup_path, buf.data(), buf.size());
-		install_handlers();
+		if (install_sigs) {
+			std::memcpy(g_hdr_cleanup_path, buf.data(), buf.size());
+			install_handlers();
+		}
 		if (::fchmod(fd, 0600) != 0) {
 			int e = errno;
 			::close(fd);
@@ -1656,10 +1736,12 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 	TempHeaderFile auth_hdr;
 	const std::string token = resolve_hf_token(opts.token);
 	if (!token.empty()) {
-		if (auth_hdr.create_auth(token, err) != 0)
+		if (auth_hdr.create_auth(token, err, opts.install_signal_handlers) != 0)
 			return fail(-EIO, err);
 	}
 
+	if (opts.should_cancel && opts.should_cancel())
+		return -ECANCELED;
 	if (!emit("pulling manifest", "", 0u, 0u))
 		return -ECANCELED;
 
@@ -1676,7 +1758,12 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 
 	std::string tree_json;
 	std::string curl_err;
-	int rc = run_subprocess_capture(tree_argv, &tree_json, &curl_err, false);
+	SubprocessMonitor tree_mon;
+	tree_mon.should_cancel = opts.should_cancel;
+	int rc = run_subprocess_capture(tree_argv, &tree_json, &curl_err, false,
+					opts.should_cancel ? &tree_mon : nullptr);
+	if (rc == -ECANCELED)
+		return -ECANCELED;
 	if (rc != 0) {
 		return fail(-EIO, "failed to query Hugging Face API for " + repo + "@" + rev +
 				   " (exit " + std::to_string(rc) + "): " + trim_ws(curl_err));
@@ -1784,19 +1871,41 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 				dl_argv.push_back("-o");
 				dl_argv.push_back(part_path);
 				dl_argv.push_back(file_url);
-				return run_subprocess_capture(dl_argv, nullptr, cli_log ? nullptr : &dl_err, cli_log);
+				SubprocessMonitor dl_mon;
+				dl_mon.should_cancel = opts.should_cancel;
+				if (on_progress) {
+					dl_mon.watch_file_path = part_path;
+					dl_mon.on_file_bytes   = [&](uint64_t bytes) -> bool {
+						const uint64_t clamped =
+							(f.size > 0u && bytes > f.size) ? f.size : bytes;
+						return emit("downloading " + f.path, digest, f.size, clamped);
+					};
+				}
+				const SubprocessMonitor *mon_ptr =
+					(opts.should_cancel || on_progress) ? &dl_mon : nullptr;
+				return run_subprocess_capture(dl_argv, nullptr, cli_log ? nullptr : &dl_err, cli_log,
+							      mon_ptr);
 			};
 
 			struct stat pst{};
 			const bool had_part = (::stat(part_path.c_str(), &pst) == 0 && pst.st_size > 0);
 			int dl_rc = run_curl_download(had_part);
+			if (dl_rc == -ECANCELED)
+				return -ECANCELED;
 			if (had_part && (dl_rc == 33 || dl_rc == 22)) {
 				/* Stale .part range mismatch (HTTP 416 / curl 33): reset and retry clean. */
 				::unlink(part_path.c_str());
 				dl_rc = run_curl_download(false);
+				if (dl_rc == -ECANCELED)
+					return -ECANCELED;
 			}
 			if (dl_rc != 0) {
-				return fail(-EIO, "curl failed for " + f.path + " (exit " + std::to_string(dl_rc) + ")");
+				std::string msg = "curl failed for " + f.path + " (exit " +
+						  std::to_string(dl_rc) + ")";
+				const std::string detail = trim_ws(dl_err);
+				if (!detail.empty())
+					msg += ": " + detail;
+				return fail(-EIO, msg);
 			}
 
 			if (!f.lfs_oid.empty()) {
@@ -1851,6 +1960,12 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 }
 
 } /* namespace */
+
+std::string normalize_hf_pull_key(const std::string &repo, const std::string &file_filter)
+{
+	const std::string q = normalize_quant_selector(file_filter);
+	return lower_ascii(q.empty() ? repo : (repo + ":" + q));
+}
 
 int pull_hf_model(const PullModelOptions &opts,
 		  const PullProgressCallback &on_progress,
@@ -1915,10 +2030,11 @@ int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 
 	PullModelOptions opts;
-	opts.repo_spec    = repo_spec;
-	opts.file_pattern = file_pattern;
-	opts.models_dir   = models_dir;
-	opts.token        = cli_token;
+	opts.repo_spec               = repo_spec;
+	opts.file_pattern            = file_pattern;
+	opts.models_dir              = models_dir;
+	opts.token                   = cli_token;
+	opts.install_signal_handlers = true;
 
 	CachedModel meta;
 	std::vector<std::string> choices;

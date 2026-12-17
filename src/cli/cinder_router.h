@@ -157,7 +157,7 @@ private:
 				   const std::string &prune_resp_id);
 
 	RouterConfig copy_config() const;
-	void refresh_discovered_catalog();
+	int refresh_discovered_catalog(std::string *err = nullptr);
 	bool name_collides_with_base_catalog(const RouterConfig &cfg, std::string_view name) const;
 	bool resolve_custom_or_router_model(const RouterConfig &cfg,
 	                                    std::string_view requested,
@@ -196,6 +196,7 @@ private:
 	std::mutex                         lifecycle_mu_;
 	std::mutex                         api_pull_mu_;
 	std::set<std::string>              active_api_pulls_;
+	std::set<std::string>              active_api_deletes_;
 
 	int               listen_fd_   = -1;
 	int               wake_pipe_[2] = {-1, -1};

@@ -324,6 +324,10 @@ int parse_ollama_options(const JsonValue *opts_v, OllamaOptions &o, std::string 
 	    number_option(j, "dry_multiplier", 0.0, 10.0, false, o.dry_multiplier, err) != 0 ||
 	    number_option(j, "dry_base", 1.0, 10.0, false, o.dry_base, err) != 0)
 		return -EINVAL;
+	if (member(j, "presence_penalty") != nullptr)
+		o.has_presence_penalty = true;
+	if (member(j, "frequency_penalty") != nullptr)
+		o.has_frequency_penalty = true;
 
 	if (const JsonValue *v = member(j, "top_k")) {
 		if (!as_integer(*v, n))

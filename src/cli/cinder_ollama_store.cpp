@@ -195,9 +195,9 @@ void apply_ollama_options_to_profile(const OllamaOptions &opts, const std::optio
 		dst.repeat_last_n = opts.repeat_last_n;
 	if (opts.num_predict > 0)
 		dst.max_tokens = static_cast<uint32_t>(opts.num_predict > 0xffffffffLL ? 0xffffffffLL : opts.num_predict);
-	if (opts.presence_penalty != 0.0f)
+	if (opts.has_presence_penalty || opts.presence_penalty != 0.0f)
 		dst.presence_penalty = opts.presence_penalty;
-	if (opts.frequency_penalty != 0.0f)
+	if (opts.has_frequency_penalty || opts.frequency_penalty != 0.0f)
 		dst.frequency_penalty = opts.frequency_penalty;
 	if (enable_thinking)
 		dst.enable_thinking = enable_thinking;
@@ -217,10 +217,10 @@ int OllamaModelStore::load(std::string *err)
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	struct stat st;
-	if (::lstat(models_dir_.c_str(), &st) == 0) {
-		if (S_ISLNK(st.st_mode)) {
-			set_err(err, "models directory is a symlink: " + models_dir_);
-			return -ELOOP;
+	if (::stat(models_dir_.c_str(), &st) == 0) {
+		if (!S_ISDIR(st.st_mode)) {
+			set_err(err, "models path is not a directory: " + models_dir_);
+			return -ENOTDIR;
 		}
 	} else if (errno == ENOENT) {
 		models_.clear();
@@ -304,11 +304,7 @@ int OllamaModelStore::load(std::string *err)
 int OllamaModelStore::save_locked(std::string *err) const
 {
 	struct stat st;
-	if (::lstat(models_dir_.c_str(), &st) == 0) {
-		if (S_ISLNK(st.st_mode)) {
-			set_err(err, "models directory is a symlink: " + models_dir_);
-			return -ELOOP;
-		}
+	if (::stat(models_dir_.c_str(), &st) == 0) {
 		if (!S_ISDIR(st.st_mode)) {
 			set_err(err, "models path is not a directory: " + models_dir_);
 			return -ENOTDIR;
@@ -319,9 +315,9 @@ int OllamaModelStore::save_locked(std::string *err) const
 			set_err(err, "mkdir " + models_dir_ + ": " + std::strerror(e));
 			return -e;
 		}
-		if (::lstat(models_dir_.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
-			set_err(err, "models directory is not a plain directory: " + models_dir_);
-			return -ELOOP;
+		if (::stat(models_dir_.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+			set_err(err, "models path is not a directory: " + models_dir_);
+			return -ENOTDIR;
 		}
 	} else {
 		int e = errno;

@@ -4016,13 +4016,26 @@ bool test_ollama_lifecycle_routes()
 		while (!ps.blocked.load() && steady_ms() < deadline)
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		const bool saw_block = ps.blocked.load();
-		auto dup_plain  = call("POST", "/api/pull", R"({"model":"owner/other","stream":false})");
-		auto dup_stream = call("POST", "/api/pull", R"({"model":"owner/other"})");
+		auto dup_plain    = call("POST", "/api/pull", R"({"model":"owner/other","stream":false})");
+		auto dup_stream   = call("POST", "/api/pull", R"({"model":"owner/other"})");
+		auto dup_rev_case = call("POST", "/api/pull",
+		                         R"({"model":"Owner/Other@main","stream":false})");
+		auto dup_quant    = call("POST", "/api/pull",
+		                         R"({"model":"owner/other:Q4_K_M.gguf","stream":false})");
 		ps.release.store(true);
 		puller.join();
 		CHECK(saw_block, "first pull reached the downloader");
 		CHECK(is_err(dup_plain, 409, "in progress"), "concurrent duplicate pull -> 409");
 		CHECK(is_err(dup_stream, 409, "in progress"), "concurrent duplicate streaming pull -> 409");
+		CHECK(is_err(dup_rev_case, 409, "in progress"),
+		      "concurrent pull with @rev / case variant collides on normalized key -> 409");
+		CHECK(is_err(dup_quant, 409, "in progress"),
+		      "concurrent pull with :quant.gguf collides with active repo pull -> 409");
+		{
+			std::lock_guard<std::mutex> lk(ps.mu);
+			CHECK(!ps.last.install_signal_handlers && static_cast<bool>(ps.last.should_cancel),
+			      "router pull disables CLI signal handlers and wires disconnect cancellation");
+		}
 		CHECK(first.status == 200 && first.body == R"({"status":"success"})",
 		      ("stream:false pull returns a single status JSON: " + first.body).c_str());
 		CHECK(tag_names().count("owner/other") == 1u, "second pulled model is listed immediately");
@@ -4077,6 +4090,43 @@ bool test_ollama_lifecycle_routes()
 		}
 		CHECK(tag_names().count("coder") == 1u && tag_names().count("helper") == 1u,
 		      "configured models stay listed");
+
+		/* Cached weights backing an explicit router.toml [[models]] entry (under a different id)
+		 * must NOT be deletable via the cached-model fallback. */
+		{
+			const std::string prot_dir = models_dir + "/acme--protected";
+			std::filesystem::create_directories(prot_dir);
+			{
+				std::ofstream mf(prot_dir + "/cinder-model.json");
+				mf << R"({"id":"acme/protected","format":"mlx","entry":".","revision":"main","total_bytes":16,"pulled_at":"2026-01-01T00:00:00Z","files":["config.json"]})";
+			}
+			{
+				std::ofstream cf(prot_dir + "/config.json");
+				cf << R"({"model_type":"qwen3"})";
+			}
+			RouterConfig prot_cfg = opts.config;
+			RouterModelConfig pm;
+			pm.id         = "protected-alias";
+			pm.model_path = prot_dir; /* exercises canonical model_path match even without pm.model */
+			pm.discovered = false;
+			prot_cfg.models.push_back(pm);
+			refresh_discovered_models_in_config(prot_cfg);
+			cluster.weight_bytes_by_path[prot_dir] = 1ull * kGiB;
+			std::string rerr;
+			CHECK(srv->reload_config(prot_cfg, &rerr) == 0,
+			      ("reload with protected cached model: " + rerr).c_str());
+			auto prot_del = call("DELETE", "/api/delete", R"({"model":"acme/protected"})");
+			CHECK(is_err(prot_del, 409, "router.toml"),
+			      "cached weights backing explicit router.toml entry must return 409");
+			CHECK(std::filesystem::exists(prot_dir + "/cinder-model.json"),
+			      "protected cached weights must remain intact on disk");
+			/* Remove test cache dir and restore discovered config cleanly. */
+			std::filesystem::remove_all(prot_dir);
+			RouterConfig restore_cfg = opts.config;
+			refresh_discovered_models_in_config(restore_cfg);
+			CHECK(srv->reload_config(restore_cfg, &rerr) == 0,
+			      ("restore config after prot check: " + rerr).c_str());
+		}
 
 		CHECK(is_err(call("DELETE", "/api/delete", R"({"model":"nope"})"), 404, "nope"),
 		      "unknown model -> 404");

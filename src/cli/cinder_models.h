@@ -45,14 +45,19 @@ struct PullProgressEvent {
 using PullProgressCallback = std::function<bool(const PullProgressEvent &)>; /* return false to cancel */
 
 struct PullModelOptions {
-	std::string repo_spec;    /* owner/repo[@rev] */
-	std::string file_pattern; /* optional GGUF quant/file selector */
-	std::string models_dir;
-	std::string token;        /* optional override; falls back to HF_TOKEN / ~/.cache/huggingface/token */
+	std::string           repo_spec;    /* owner/repo[@rev] */
+	std::string           file_pattern; /* optional GGUF quant/file selector */
+	std::string           models_dir;
+	std::string           token;        /* optional override; falls back to HF_TOKEN / ~/.cache/huggingface/token */
+	std::function<bool()> should_cancel; /* optional cooperative cancel predicate polled during download */
+	bool                  install_signal_handlers = false; /* CLI-only; library/router callers keep false */
 };
 
+/* Canonical lowercase pull/cache dedupe key for repo + optional quant/file selector (strips @rev and .gguf). */
+std::string normalize_hf_pull_key(const std::string &repo, const std::string &file_filter);
+
 /* Returns 0 on success, -EINVAL invalid ref, -EAGAIN ambiguous GGUF choices (populates out_choices),
- * -ECANCELED if on_progress returned false, -EIO on network/SHA-256/disk failure. */
+ * -ECANCELED if cancelled via on_progress or should_cancel, -EIO on network/SHA-256/disk failure. */
 int pull_hf_model(const PullModelOptions &opts,
 		  const PullProgressCallback &on_progress,
 		  CachedModel *out_model = nullptr,

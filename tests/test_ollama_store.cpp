@@ -183,12 +183,31 @@ static void test_symlinks_and_rollback()
 	CHECK(s.upsert(changed) == -ELOOP);
 	CHECK(s.find("keep")->from == "b");
 
-	/* symlinked directory */
+	/* symlinked models_dir is allowed (e.g. ~/.cache/cinder/models -> /Volumes/SSD/models),
+	 * while a symlinked manifest inside it is still refused with -ELOOP. */
 	std::string link = root + "/dlink";
 	CHECK(::symlink(dir.c_str(), link.c_str()) == 0);
 	OllamaModelStore s2(link);
 	CHECK(s2.load() == -ELOOP);
 	CHECK(s2.save() == -ELOOP);
+	::unlink(s.manifest_path().c_str());
+	CHECK(s2.load() == 0);
+	CHECK(s2.upsert(make_model("via-link", "b")) == 0);
+	OllamaModelStore s3(dir);
+	CHECK(s3.load() == 0 && s3.find("via-link").has_value());
+
+	/* Explicit 0 presence/frequency penalty overrides an inherited non-zero value. */
+	RouterProfile p;
+	p.presence_penalty  = 0.7f;
+	p.frequency_penalty = 0.5f;
+	OllamaOptions zero_pen;
+	zero_pen.presence_penalty      = 0.0f;
+	zero_pen.has_presence_penalty  = true;
+	zero_pen.frequency_penalty     = 0.0f;
+	zero_pen.has_frequency_penalty = true;
+	apply_ollama_options_to_profile(zero_pen, std::nullopt, "", p);
+	CHECK(p.presence_penalty.has_value() && *p.presence_penalty == 0.0f);
+	CHECK(p.frequency_penalty.has_value() && *p.frequency_penalty == 0.0f);
 	rm_rf(root);
 }
 

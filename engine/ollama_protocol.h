@@ -30,6 +30,8 @@ struct OllamaOptions {
 	int32_t repeat_last_n = -2;
 	float presence_penalty = 0.0f;
 	float frequency_penalty = 0.0f;
+	bool has_presence_penalty = false;
+	bool has_frequency_penalty = false;
 	int64_t num_predict = 0; /* <= 0: the server default */
 	uint64_t seed = 0u;
 	bool has_seed = false;
