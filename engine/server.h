@@ -485,6 +485,8 @@ private:
 		Ollama = 2, /* {"error": "..."} */
 	};
 
+	bool acquire_ready_inference_lease(int fd, EngineLease &lease,
+					   ApiErrorStyle style = ApiErrorStyle::OpenAi);
 	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
 				      ApiErrorStyle style = ApiErrorStyle::OpenAi);
 	/*

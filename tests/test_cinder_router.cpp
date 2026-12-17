@@ -3381,6 +3381,13 @@ bool test_ollama_keep_alive_and_ps_expires_at()
 	CHECK(once.status == 200, "chat with keep_alive 0 returns 200");
 	CHECK(!ps_entry("coder").is_object(), "keep_alive 0 inference unloads after the request");
 
+	/* Empty /api/embed with keep_alive 0 does not cold-load an unloaded model. */
+	const int spawns_before_embed_unl = cluster.spawn_count.load();
+	auto emb_unl = http_request(port, "POST", "/api/embed",
+	                            R"({"model":"coder","input":"","keep_alive":0})", auth);
+	CHECK(emb_unl.status == 200 && cluster.spawn_count.load() == spawns_before_embed_unl,
+	      "empty /api/embed keep_alive 0 returns 200 without cold-loading");
+
 	srv.stop();
 	std::printf("[PASS] test_ollama_keep_alive_and_ps_expires_at\n");
 	return true;

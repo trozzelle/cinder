@@ -282,7 +282,17 @@ int parse_modelfile_text(std::string_view text, OllamaCreateRequest &out, std::s
 			const std::string pval(trim_ascii_sv(rest.substr(k_end)));
 			if (apply_modelfile_parameter(pkey, pval, out, err) != 0)
 				return -EINVAL;
-		} else if (kw == "LICENSE" || kw == "MESSAGE") {
+		} else if (kw == "LICENSE") {
+			std::string ignored;
+			if (read_maybe_triple_quoted(ignored) != 0)
+				return -EINVAL;
+		} else if (kw == "MESSAGE") {
+			/* MESSAGE <role> <content> — strip the role token so triple-quoted bodies match. */
+			size_t r_end = 0u;
+			while (r_end < rest.size() &&
+			       !std::isspace(static_cast<unsigned char>(rest[r_end])))
+				++r_end;
+			rest = trim_ascii_sv(rest.substr(r_end));
 			std::string ignored;
 			if (read_maybe_triple_quoted(ignored) != 0)
 				return -EINVAL;
@@ -476,31 +486,39 @@ int parse_ollama_keep_alive(const JsonValue &val, OllamaKeepAlive &out, std::str
 		if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(num))
 			return reject(err, "'keep_alive' duration number overflow");
 
-		const size_t unit_start = idx;
-		while (idx < sv.size() && std::isalpha(static_cast<unsigned char>(sv[idx])))
-			++idx;
-		const std::string_view unit = sv.substr(unit_start, idx - unit_start);
-
 		double mult = 1.0;
-		if (unit.empty()) {
-			if (parts > 0u || idx < sv.size())
-				return reject(err, "'keep_alive' duration string is malformed");
-		} else {
+		const std::string_view tail = sv.substr(idx);
+		if (tail.rfind("\xC2\xB5s", 0u) == 0u || tail.rfind("\xCE\xBCs", 0u) == 0u) {
+			/* UTF-8 micro-sign (µs) or Greek small letter mu (μs), as formatted by Go durations. */
 			saw_unit = true;
-			if (unit == "h")
-				mult = 3600.0;
-			else if (unit == "m")
-				mult = 60.0;
-			else if (unit == "s")
-				mult = 1.0;
-			else if (unit == "ms")
-				mult = 1e-3;
-			else if (unit == "us")
-				mult = 1e-6;
-			else if (unit == "ns")
-				mult = 1e-9;
-			else
-				return reject(err, "unsupported unit in 'keep_alive' duration");
+			mult = 1e-6;
+			idx += 3u;
+		} else {
+			const size_t unit_start = idx;
+			while (idx < sv.size() && std::isalpha(static_cast<unsigned char>(sv[idx])))
+				++idx;
+			const std::string_view unit = sv.substr(unit_start, idx - unit_start);
+
+			if (unit.empty()) {
+				if (parts > 0u || idx < sv.size())
+					return reject(err, "'keep_alive' duration string is malformed");
+			} else {
+				saw_unit = true;
+				if (unit == "h")
+					mult = 3600.0;
+				else if (unit == "m")
+					mult = 60.0;
+				else if (unit == "s")
+					mult = 1.0;
+				else if (unit == "ms")
+					mult = 1e-3;
+				else if (unit == "us")
+					mult = 1e-6;
+				else if (unit == "ns")
+					mult = 1e-9;
+				else
+					return reject(err, "unsupported unit in 'keep_alive' duration");
+			}
 		}
 		total_sec += num * mult;
 		if (!std::isfinite(total_sec) || (!neg && total_sec > kMaxKeepAliveSec))

@@ -4995,8 +4995,7 @@ void CinderServer::handle_connection(int fd)
 	send_json_error(fd, 404, "unknown endpoint: " + req.path);
 }
 
-bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
-					    ApiErrorStyle style)
+bool CinderServer::acquire_ready_inference_lease(int fd, EngineLease &lease, ApiErrorStyle style)
 {
 	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
 		if (style == ApiErrorStyle::Anthropic)
@@ -5042,6 +5041,22 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 			return false;
 		}
 	}
+	return true;
+}
+
+bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
+					    ApiErrorStyle style)
+{
+	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
+		if (style == ApiErrorStyle::Anthropic)
+			send_anthropic_error(fd, code, msg);
+		else if (style == ApiErrorStyle::Ollama)
+			send_ollama_error(fd, code, msg);
+		else
+			send_json_error(fd, code, msg, openai_type);
+	};
+	if (!acquire_ready_inference_lease(fd, lease, style))
+		return false;
 	std::string perr;
 	JsonParseOptions po;
 	po.preserve_key_order = true; /* tool schemas / response_format property order is significant */
@@ -9597,21 +9612,49 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 {
 	const auto t0 = std::chrono::steady_clock::now();
 	JsonValue j;
-	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
-		return;
-	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::Ollama,
-	                                   legacy ? "/api/embeddings" : "/api/embed"))
-		return;
-	const int64_t load_ns = ns_since(t0);
-	OllamaEmbedRequest p;
 	std::string perr;
+	{
+		JsonParseOptions po;
+		po.preserve_key_order = true;
+		if (json_parse(body, j, &perr, po) != 0 || !j.is_object()) {
+			send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+			return;
+		}
+	}
+	OllamaEmbedRequest p;
 	if (parse_ollama_embed_request(j, legacy, p, perr) != 0) {
 		send_ollama_error(fd, 400, perr);
 		return;
 	}
 	const std::string model = p.model.empty() ? model_alias_ : p.model;
+	if (p.inputs.empty() && p.keep_alive.present && p.keep_alive.unload_now) {
+		const Phase ph = phase_.load(std::memory_order_acquire);
+		if (ph == Phase::Failed) {
+			std::string why = "server not ready";
+			{
+				std::lock_guard<std::mutex> lk(phase_mu_);
+				if (!init_error_.empty())
+					why += ": " + init_error_;
+			}
+			send_ollama_error(fd, 503, why);
+			return;
+		}
+		if (ph == Phase::Ready || ph == Phase::Loading)
+			apply_keep_alive(p.keep_alive);
+		send_http_response(
+			fd, 200, "application/json",
+			format_ollama_embed_response(model, {}, ns_since(t0), 0, 0, legacy));
+		return;
+	}
+	EngineLease lease;
+	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
+		return;
+	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::Ollama,
+	                                   legacy ? "/api/embeddings" : "/api/embed"))
+		return;
+	const int64_t load_ns = ns_since(t0);
 	if (p.inputs.empty()) {
+		apply_keep_alive(p.keep_alive);
 		send_http_response(
 			fd, 200, "application/json",
 			format_ollama_embed_response(model, {}, ns_since(t0), load_ns, 0, legacy));
@@ -9904,6 +9947,12 @@ bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bo
 	const JsonValue *kav = j.find("keep_alive");
 	if (!kav)
 		return false;
+	OllamaKeepAlive ka;
+	std::string     kerr;
+	if (parse_ollama_keep_alive(*kav, ka, kerr) != 0) {
+		send_ollama_error(fd, 400, kerr);
+		return true;
+	}
 	bool empty;
 	if (chat) {
 		const JsonValue *m = j.find("messages");
@@ -9914,15 +9963,7 @@ bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bo
 		empty = (!pr || pr->is_null() || (pr->is_string() && pr->as_string().empty())) &&
 		        (!im || im->is_null() || (im->is_array() && im->as_array().empty()));
 	}
-	if (!empty)
-		return false;
-	OllamaKeepAlive ka;
-	std::string     kerr;
-	if (parse_ollama_keep_alive(*kav, ka, kerr) != 0) {
-		send_ollama_error(fd, 400, kerr);
-		return true;
-	}
-	if (!ka.unload_now)
+	if (!empty || !ka.unload_now)
 		return false;
 	const Phase ph = phase_.load(std::memory_order_acquire);
 	if (ph == Phase::Failed) {
@@ -9935,7 +9976,7 @@ bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bo
 		send_ollama_error(fd, 503, why);
 		return true;
 	}
-	if (ph == Phase::Ready)
+	if (ph == Phase::Ready || ph == Phase::Loading)
 		apply_keep_alive(ka);
 	const JsonValue *mv = j.find("model");
 	const bool       stream = [&]() {
@@ -9971,15 +10012,12 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 	OllamaGeneration g;
 	g.t_start = std::chrono::steady_clock::now();
 	JsonValue j;
-	{
-		JsonValue probe;
-		if (!parse_ollama_probe_body(fd, body, probe))
-			return;
-		if (handle_ollama_lifecycle_unload(fd, probe, /*chat=*/true))
-			return;
-	}
+	if (!parse_ollama_probe_body(fd, body, j))
+		return;
+	if (handle_ollama_lifecycle_unload(fd, j, /*chat=*/true))
+		return;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
 		return;
 	if (engine_.config().is_encoder_only()) {
 		send_ollama_error(fd, 400, "model does not support text generation");
@@ -10045,15 +10083,12 @@ void CinderServer::handle_ollama_generate(
 	OllamaGeneration g;
 	g.t_start = std::chrono::steady_clock::now();
 	JsonValue j;
-	{
-		JsonValue probe;
-		if (!parse_ollama_probe_body(fd, body, probe))
-			return;
-		if (handle_ollama_lifecycle_unload(fd, probe, /*chat=*/false))
-			return;
-	}
+	if (!parse_ollama_probe_body(fd, body, j))
+		return;
+	if (handle_ollama_lifecycle_unload(fd, j, /*chat=*/false))
+		return;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
 		return;
 	if (engine_.config().is_encoder_only()) {
 		send_ollama_error(fd, 400, "model does not support text generation");

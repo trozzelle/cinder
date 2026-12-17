@@ -1296,6 +1296,8 @@ static void test_keep_alive_and_lifecycle_parsers()
 	CHECK(parse_ka("\"1.5h\"", ka, err) == 0 && ka.duration_sec == 5400u, "ka \"1.5h\"");
 	CHECK(parse_ka("\"1h30m15s\"", ka, err) == 0 && ka.duration_sec == 5415u, "ka compound");
 	CHECK(parse_ka("\"500ms\"", ka, err) == 0 && ka.duration_sec == 1u, "ka 500ms ceil to 1s");
+	CHECK(parse_ka("\"250\xC2\xB5s\"", ka, err) == 0 && ka.duration_sec == 1u, "ka micro-sign us");
+	CHECK(parse_ka("\"250\xCE\xBCs\"", ka, err) == 0 && ka.duration_sec == 1u, "ka greek mu us");
 	CHECK(parse_ka("\"120\"", ka, err) == 0 && ka.duration_sec == 120u, "ka plain string secs");
 
 	/* Invalid values */
@@ -1398,6 +1400,18 @@ static void test_keep_alive_and_lifecycle_parsers()
 		              crt.enable_thinking.has_value() && !*crt.enable_thinking &&
 		              crt.adapters.size() == 1u && crt.adapters[0] == "sql" && !crt.stream,
 		      "parse_ollama_create_request merges modelfile and structured JSON");
+
+		/* Multi-line MESSAGE with directive-like body lines must not overwrite FROM or fail */
+		JsonValue msg_mf;
+		CHECK(json_parse(R"({
+			"model": "msg-test",
+			"modelfile": "FROM qwen\nMESSAGE assistant \"\"\"From now on\nPARAMETER temperature bogus\n\"\"\"\nPARAMETER temperature 0.3\n"
+		})", msg_mf) == 0, "multiline MESSAGE json");
+		OllamaCreateRequest msg_out;
+		CHECK(parse_ollama_create_request(msg_mf, msg_out, err) == 0 &&
+		              msg_out.from == "qwen" &&
+		              std::fabs(msg_out.options.temperature - 0.3f) < 1e-5f,
+		      "multi-line MESSAGE body is skipped safely");
 
 		/* Unterminated triple quote rejected */
 		JsonValue bad_mf;

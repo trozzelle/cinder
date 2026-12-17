@@ -1294,6 +1294,7 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			s->metal_reserved   = 0u;
 			s->hip_reserved     = 0u;
 			s->active           = 0u;
+			s->keep_alive_override_ms.reset();
 			s->has_load_failure = true;
 			s->load_failed_gen  = my_gen;
 			s->last_error       = serr.empty() ? std::string("cinder-serve failed to start: ") + std::strerror(-rc) : serr;
