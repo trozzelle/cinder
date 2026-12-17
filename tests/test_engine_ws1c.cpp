@@ -443,7 +443,8 @@ void verify_batch_snapshot_and_history(const ModelStore &store, const ModelConfi
 
 	/* Prefill slot 0 (prompt_a) and slot 1 (prompt_b), copy to slots 2 and 3 */
 	BatchItem r0{0u, na - 1u}, r1{1u, nb - 1u};
-	CHECK(be->reserve_batch_kv_blocks(&r0, 1u) == 0 && be->reserve_batch_kv_blocks(&r1, 1u) == 0,
+	CHECK(be->reserve_batch_kv_blocks(&r0, 1u) == 0 &&
+	              be->reserve_batch_kv_blocks(&r1, 1u) == 0,
 	      std::string(label) + ": reserve prefill");
 	CHECK(be->embed_tokens(prompt_a.data(), na) == 0, std::string(label) + ": embed a");
 	CHECK(be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, na) == 0,
@@ -480,7 +481,8 @@ void verify_batch_snapshot_and_history(const ModelStore &store, const ModelConfi
 	int32_t batch_toks[2] = {next_a, next_b};
 	BatchItem items[2] = {{2u, na}, {3u, nb}};
 	std::vector<float> batch_logits(2u * cfg.vocab_size, 0.0f);
-	CHECK(be->reserve_batch_kv_blocks(items, 2u) == 0 && be->embed_tokens(batch_toks, 2u) == 0 &&
+	CHECK(be->reserve_batch_kv_blocks(items, 2u) == 0 &&
+	              be->embed_tokens(batch_toks, 2u) == 0 &&
 	              be->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0 &&
 	              be->final_norm_and_lm_head(2u, false, batch_logits.data()) == 0,
 	      std::string(label) + ": batched decode");
@@ -493,7 +495,8 @@ void verify_batch_snapshot_and_history(const ModelStore &store, const ModelConfi
 	/* Speculative recurrent history commit/rollback check on slot 0 */
 	CHECK(be->restore_state_snapshot_slot(0u, snap_a, na) == 0,
 	      std::string(label) + ": restore snap_a for history");
-	CHECK(be->snapshot_recurrent_state() == 0, std::string(label) + ": snapshot_recurrent_state");
+	CHECK(be->snapshot_recurrent_state() == 0,
+	      std::string(label) + ": snapshot_recurrent_state");
 	CHECK(be->set_recurrent_history_mode(true, 4u) == 0,
 	      std::string(label) + ": enable recurrent history");
 	int32_t draft[2] = {next_a, next_b};
@@ -504,7 +507,8 @@ void verify_batch_snapshot_and_history(const ModelStore &store, const ModelConfi
 	              be->final_norm_and_lm_head(2u, false, draft_logits.data()) == 0,
 	      std::string(label) + ": draft 2 tokens");
 	/* Commit after first draft token (slot_idx = 0) and verify next token matches */
-	CHECK(be->commit_recurrent_slot(0u) == 0, std::string(label) + ": commit_recurrent_slot(0)");
+	CHECK(be->commit_recurrent_slot(0u) == 0,
+	      std::string(label) + ": commit_recurrent_slot(0)");
 	CHECK(be->set_recurrent_history_mode(false, 0u) == 0,
 	      std::string(label) + ": disable recurrent history");
 	std::vector<float> post_commit(cfg.vocab_size, 0.0f);
@@ -605,7 +609,7 @@ void test_nemotron_h_gguf_and_hf()
 	const uint32_t M_DSTATE = 4u;
 	const uint32_t M_CONV_K = 4u;
 	const uint32_t M_CONV_DIM = M_INNER + 2u * M_GROUPS * M_DSTATE; /* 48 */
-	const uint32_t M_IN_DIM = M_INNER + M_CONV_DIM + M_HEADS;      /* 84 */
+	const uint32_t M_IN_DIM = M_INNER + M_CONV_DIM + M_HEADS;       /* 84 */
 
 	const auto tok_embd = det_weights(V * D, 100u);
 	const auto out_norm = det_pos_weights(D, 101u);
@@ -783,8 +787,10 @@ void test_nemotron_h_gguf_and_hf()
 
 		sw.add_f32("backbone.layers.3.norm.weight", {D}, l3_norm);
 		sw.add_f32("backbone.layers.3.mixer.gate.weight", {N_EXP, D}, l3_router);
-		sw.add_f32("backbone.layers.3.mixer.gate.e_score_correction_bias", {N_EXP}, l3_rbias);
-		sw.add_f32("backbone.layers.3.mixer.fc1_latent_proj.weight", {D_LAT, D}, l3_lat_down);
+		sw.add_f32("backbone.layers.3.mixer.gate.e_score_correction_bias", {N_EXP},
+		           l3_rbias);
+		sw.add_f32("backbone.layers.3.mixer.fc1_latent_proj.weight", {D_LAT, D},
+		           l3_lat_down);
 		sw.add_f32("backbone.layers.3.mixer.fc2_latent_proj.weight", {D, D_LAT}, l3_lat_up);
 		for (uint32_t e = 0u; e < N_EXP; e++) {
 			std::vector<float> eu(l3_up_exps.begin() + e * D_FF_EXP * D_LAT,
@@ -1055,17 +1061,21 @@ void test_lfm2_gguf_and_hf()
 				sw.add_f32(p + "feed_forward.w3.weight", {D_FF, D}, lw[l].fu);
 				sw.add_f32(p + "feed_forward.w2.weight", {D, D_FF}, lw[l].fd);
 			} else {
-				sw.add_f32(p + "feed_forward.gate.weight", {N_EXP, D}, lw[l].router);
+				sw.add_f32(p + "feed_forward.gate.weight", {N_EXP, D},
+				           lw[l].router);
 				sw.add_f32(p + "feed_forward.expert_bias", {N_EXP}, lw[l].rbias);
 				for (uint32_t e = 0u; e < N_EXP; e++) {
-					const std::string ep =
-						p + "feed_forward.experts." + std::to_string(e) + ".";
+					const std::string ep = p + "feed_forward.experts." +
+					                       std::to_string(e) + ".";
 					std::vector<float> eg(lw[l].ge.begin() + e * D_FF_EXP * D,
-					                      lw[l].ge.begin() + (e + 1u) * D_FF_EXP * D);
+					                      lw[l].ge.begin() +
+					                              (e + 1u) * D_FF_EXP * D);
 					std::vector<float> eu(lw[l].ue.begin() + e * D_FF_EXP * D,
-					                      lw[l].ue.begin() + (e + 1u) * D_FF_EXP * D);
+					                      lw[l].ue.begin() +
+					                              (e + 1u) * D_FF_EXP * D);
 					std::vector<float> ed(lw[l].de.begin() + e * D * D_FF_EXP,
-					                      lw[l].de.begin() + (e + 1u) * D * D_FF_EXP);
+					                      lw[l].de.begin() +
+					                              (e + 1u) * D * D_FF_EXP);
 					sw.add_f32(ep + "w1.weight", {D_FF_EXP, D}, eg);
 					sw.add_f32(ep + "w3.weight", {D_FF_EXP, D}, eu);
 					sw.add_f32(ep + "w2.weight", {D, D_FF_EXP}, ed);
@@ -1370,12 +1380,14 @@ void test_granite_hybrid_dense_and_moe()
 		sw.add_f32("model.layers.0.mamba.D", {M_HEADS}, l0_d);
 		sw.add_f32("model.layers.0.mamba.norm.weight", {M_INNER}, l0_sn);
 		sw.add_f32("model.layers.0.mamba.out_proj.weight", {D, M_INNER}, l0_out);
-		sw.add_f32("model.layers.0.block_sparse_moe.router.layer.weight", {N_EXP, D}, l0_rt);
+		sw.add_f32("model.layers.0.block_sparse_moe.router.layer.weight", {N_EXP, D},
+		           l0_rt);
 		sw.add_f32("model.layers.0.block_sparse_moe.input_linear.weight",
 		           {N_EXP, 2u * D_EXP, D}, l0_e_in);
-		sw.add_f32("model.layers.0.block_sparse_moe.output_linear.weight", {N_EXP, D, D_EXP},
-		           l0_e_out);
-		sw.add_f32("model.layers.0.shared_mlp.input_linear.weight", {2u * D_SH, D}, l0_sh_in);
+		sw.add_f32("model.layers.0.block_sparse_moe.output_linear.weight",
+		           {N_EXP, D, D_EXP}, l0_e_out);
+		sw.add_f32("model.layers.0.shared_mlp.input_linear.weight", {2u * D_SH, D},
+		           l0_sh_in);
 		sw.add_f32("model.layers.0.shared_mlp.output_linear.weight", {D, D_SH}, l0_sh_out);
 
 		sw.add_f32("model.layers.1.input_layernorm.weight", {D}, l1_an);
@@ -1384,12 +1396,14 @@ void test_granite_hybrid_dense_and_moe()
 		sw.add_f32("model.layers.1.self_attn.k_proj.weight", {KV * HD, D}, l1_k);
 		sw.add_f32("model.layers.1.self_attn.v_proj.weight", {KV * HD, D}, l1_v);
 		sw.add_f32("model.layers.1.self_attn.o_proj.weight", {D, H * HD}, l1_o);
-		sw.add_f32("model.layers.1.block_sparse_moe.router.layer.weight", {N_EXP, D}, l1_rt);
+		sw.add_f32("model.layers.1.block_sparse_moe.router.layer.weight", {N_EXP, D},
+		           l1_rt);
 		sw.add_f32("model.layers.1.block_sparse_moe.input_linear.weight",
 		           {N_EXP, 2u * D_EXP, D}, l1_e_in);
-		sw.add_f32("model.layers.1.block_sparse_moe.output_linear.weight", {N_EXP, D, D_EXP},
-		           l1_e_out);
-		sw.add_f32("model.layers.1.shared_mlp.input_linear.weight", {2u * D_SH, D}, l1_sh_in);
+		sw.add_f32("model.layers.1.block_sparse_moe.output_linear.weight",
+		           {N_EXP, D, D_EXP}, l1_e_out);
+		sw.add_f32("model.layers.1.shared_mlp.input_linear.weight", {2u * D_SH, D},
+		           l1_sh_in);
 		sw.add_f32("model.layers.1.shared_mlp.output_linear.weight", {D, D_SH}, l1_sh_out);
 
 		CHECK(sw.write(hf_moe / "model.safetensors"), "write granite_moe safetensors");
@@ -1473,7 +1487,8 @@ void test_granite_hybrid_dense_and_moe()
 		sw.add_f32("model.layers.0.mamba.D", {M_HEADS}, l0_d);
 		sw.add_f32("model.layers.0.mamba.norm.weight", {M_INNER}, l0_sn);
 		sw.add_f32("model.layers.0.mamba.out_proj.weight", {D, M_INNER}, l0_out);
-		sw.add_f32("model.layers.0.shared_mlp.input_linear.weight", {2u * D_SH, D}, l0_sh_in);
+		sw.add_f32("model.layers.0.shared_mlp.input_linear.weight", {2u * D_SH, D},
+		           l0_sh_in);
 		sw.add_f32("model.layers.0.shared_mlp.output_linear.weight", {D, D_SH}, l0_sh_out);
 
 		sw.add_f32("model.layers.1.input_layernorm.weight", {D}, l1_an);
@@ -1482,7 +1497,8 @@ void test_granite_hybrid_dense_and_moe()
 		sw.add_f32("model.layers.1.self_attn.k_proj.weight", {KV * HD, D}, l1_k);
 		sw.add_f32("model.layers.1.self_attn.v_proj.weight", {KV * HD, D}, l1_v);
 		sw.add_f32("model.layers.1.self_attn.o_proj.weight", {D, H * HD}, l1_o);
-		sw.add_f32("model.layers.1.shared_mlp.input_linear.weight", {2u * D_SH, D}, l1_sh_in);
+		sw.add_f32("model.layers.1.shared_mlp.input_linear.weight", {2u * D_SH, D},
+		           l1_sh_in);
 		sw.add_f32("model.layers.1.shared_mlp.output_linear.weight", {D, D_SH}, l1_sh_out);
 		CHECK(sw.write(hf_dense / "model.safetensors"), "write granite_dense safetensors");
 	}
@@ -1553,6 +1569,34 @@ void test_bamba_gguf_and_hf()
 	const auto l1_fu = det_weights(D_FF * D, 437u);
 	const auto l1_fd = det_weights(D * D_FF, 438u);
 
+	/*
+	 * Permute Q/K weight rows [n_heads * head_dim, d_model] from HF NeoX half-split
+	 * layout into llama.cpp's GGUF interleaved layout for [0 .. rotary_dim), leaving
+	 * unrotated tail [rotary_dim .. head_dim) untouched.
+	 */
+	auto permute_neox_to_interleaved = [&](const std::vector<float> &w, uint32_t n_h,
+	                                       uint32_t hd, uint32_t rdim, uint32_t d_in) {
+		std::vector<float> out = w;
+		const uint32_t half = rdim / 2u;
+		for (uint32_t h = 0u; h < n_h; h++) {
+			for (uint32_t i = 0u; i < half; i++) {
+				const size_t src0 = (static_cast<size_t>(h) * hd + i) * d_in;
+				const size_t src1 = (static_cast<size_t>(h) * hd + half + i) * d_in;
+				const size_t dst0 = (static_cast<size_t>(h) * hd + 2u * i) * d_in;
+				const size_t dst1 =
+					(static_cast<size_t>(h) * hd + 2u * i + 1u) * d_in;
+				std::memcpy(out.data() + dst0, w.data() + src0,
+				            static_cast<size_t>(d_in) * sizeof(float));
+				std::memcpy(out.data() + dst1, w.data() + src1,
+				            static_cast<size_t>(d_in) * sizeof(float));
+			}
+		}
+		return out;
+	};
+	const auto l1_q_gguf = permute_neox_to_interleaved(l1_q, H, HD, HD / 2u, D);
+	const auto l1_k_gguf = permute_neox_to_interleaved(l1_k, KV, HD, HD / 2u, D);
+
+	/* Test real llama.cpp GGUF arch `granitehybrid` with interleaved RoPE (rope_neox=false) */
 	fs::path gguf_path = tmp.path / "bamba.gguf";
 	{
 		MiniGgufWriter w;
@@ -1595,8 +1639,8 @@ void test_bamba_gguf_and_hf()
 
 		w.add_f32_tensor("blk.1.attn_norm.weight", {D}, l1_an);
 		w.add_f32_tensor("blk.1.ffn_norm.weight", {D}, l1_fn);
-		w.add_f32_tensor("blk.1.attn_q.weight", {D, H * HD}, l1_q);
-		w.add_f32_tensor("blk.1.attn_k.weight", {D, KV * HD}, l1_k);
+		w.add_f32_tensor("blk.1.attn_q.weight", {D, H * HD}, l1_q_gguf);
+		w.add_f32_tensor("blk.1.attn_k.weight", {D, KV * HD}, l1_k_gguf);
 		w.add_f32_tensor("blk.1.attn_v.weight", {D, KV * HD}, l1_v);
 		w.add_f32_tensor("blk.1.attn_output.weight", {H * HD, D}, l1_o);
 		w.add_f32_tensor("blk.1.ffn_gate.weight", {D, D_FF}, l1_fg);
@@ -1674,6 +1718,8 @@ void test_bamba_gguf_and_hf()
 	      "open+parse bamba HF: " + err);
 
 	CHECK(gcfg.arch == ArchKind::Bamba && hcfg.arch == ArchKind::Bamba, "Bamba arch");
+	CHECK(!gcfg.rope_neox && hcfg.rope_neox,
+	      "Bamba GGUF uses interleaved RoPE while HF uses NeoX RoPE");
 	CHECK(gcfg.rotary_dim == HD / 2u && hcfg.rotary_dim == HD / 2u,
 	      "Bamba partial rotary_dim == head_dim / 2");
 
@@ -1773,8 +1819,7 @@ void test_fp8_safetensors_shortconv()
 	CHECK(open_model_store(dir.string(), store, &err) == 0, "open lfm2_fp8: " + err);
 	CHECK(store->parse_model_config(mcfg, &err) == 0, "parse lfm2_fp8: " + err);
 	std::vector<float> p, d;
-	CHECK(eval_prefill_and_decode(*store, mcfg, {1, 4, 2}, p, d) &&
-	              max_abs_diff(p, d) < 1e-4f,
+	CHECK(eval_prefill_and_decode(*store, mcfg, {1, 4, 2}, p, d) && max_abs_diff(p, d) < 1e-4f,
 	      "Lfm2 FP8 safetensors prefill == decode");
 }
 
@@ -1874,6 +1919,45 @@ void test_negative_validation()
 		              jv.as_array()[2].as_double() < 0.0 &&
 		              std::isnan(jv.as_array()[3].as_double()),
 		      "allow_nonfinite json_parse accepts Infinity/-Infinity/NaN");
+		CHECK(json_stringify(jv) == "[0,null,null,null]",
+		      "strict json_stringify stays RFC 8259");
+		CHECK(json_stringify_allow_nonfinite(jv) == "[0,Infinity,-Infinity,NaN]",
+		      "json_stringify_allow_nonfinite preserves Infinity/-Infinity/NaN");
+	}
+
+	/* Verify Tokenizer::load_from_hf_dir reads eos_token_id even when config.json has Infinity */
+	{
+		fs::path tdir = tmp.path / "tok_inf";
+		fs::create_directories(tdir);
+		write_minimal_hf_tokenizer(tdir, 16u);
+		write_text_file(tdir / "config.json",
+		                "{\"model_type\":\"nemotron_h\",\"eos_token_id\":12,\"time_step_"
+		                "limit\":[0.0,Infinity]}");
+		Tokenizer tok;
+		std::string terr;
+		CHECK(tok.load_from_hf_json(tdir.string(), &terr) == 0,
+		      "Tokenizer loads HF dir with Infinity in config.json: " + terr);
+		CHECK(tok.is_eos(12),
+		      "Tokenizer scans eos_token_id=12 from config.json with Infinity");
+	}
+
+	/* Verify non-finite or non-positive LFM2 block_ffn_dim_multiplier is rejected (no UB) */
+	for (const char *bad_mult : {"NaN", "Infinity", "-1.0", "0.0"}) {
+		JsonValue jcfg;
+		JsonParseOptions opts{};
+		opts.allow_nonfinite = true;
+		const std::string raw =
+			std::string(
+				"{\"model_type\":\"lfm2\",\"vocab_size\":16,\"hidden_size\":16,"
+				"\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+				"\"num_key_value_heads\":1,\"intermediate_size\":32,"
+				"\"block_auto_adjust_ff_dim\":true,\"block_ffn_dim_multiplier\":") +
+			bad_mult + "}";
+		CHECK(json_parse(raw, jcfg, nullptr, opts) == 0, "parse bad_mult JSON");
+		ModelConfig mc{};
+		std::string merr;
+		CHECK(hf_parse_model_config_json(jcfg, mc, &merr) == -EINVAL,
+		      std::string("reject bad LFM2 block_ffn_dim_multiplier=") + bad_mult);
 	}
 
 	/* Verify arch helper strings & tool call format defaults */
@@ -1889,6 +1973,340 @@ void test_negative_validation()
 	      "tool_call_format Lfm2");
 }
 
+/* ========================================================================== */
+/* 7. Independent inline analytical reference oracle (no engine math reuse)   */
+/* ========================================================================== */
+
+void test_inline_math_oracles()
+{
+	std::printf("--- test_inline_math_oracles ---\n");
+	TempDir tmp("oracle");
+
+	auto ref_matvec = [](const float *x, const float *W, uint32_t d_in, uint32_t d_out,
+	                     float *y) {
+		for (uint32_t o = 0u; o < d_out; o++) {
+			double acc = 0.0;
+			const float *row = W + static_cast<size_t>(o) * d_in;
+			for (uint32_t i = 0u; i < d_in; i++)
+				acc += static_cast<double>(x[i]) * static_cast<double>(row[i]);
+			y[o] = static_cast<float>(acc);
+		}
+	};
+	auto ref_rmsnorm = [](const float *x, const float *w, uint32_t n, float eps, float *y) {
+		double ss = 0.0;
+		for (uint32_t i = 0u; i < n; i++)
+			ss += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+		const double inv = 1.0 / std::sqrt(ss / static_cast<double>(n) + eps);
+		for (uint32_t i = 0u; i < n; i++)
+			y[i] = static_cast<float>(static_cast<double>(x[i]) * inv * w[i]);
+	};
+	auto ref_silu = [](float x) { return x / (1.0f + std::exp(-x)); };
+	auto ref_relu2 = [](float x) { return (x > 0.0f) ? (x * x) : 0.0f; };
+
+	/* A. 2-token Mamba-2 + 2-matrix ReLU^2 + latent ReLU^2 MoE exact analytical oracle */
+	{
+		const uint32_t V = 8u, D = 8u, D_FF = 6u, D_LAT = 4u, D_EXP = 4u, D_SH = 4u;
+		const uint32_t N_EXP = 2u, TOP_K = 1u;
+		const uint32_t MH = 2u, MHD = 4u, MINNER = 8u, MG = 2u, MDS = 2u, MK = 3u;
+		const uint32_t MCONV = MINNER + 2u * MG * MDS; /* 16 */
+		const uint32_t MINP = MINNER + MCONV + MH;     /* 26 */
+		const float EPS = 1e-5f;
+
+		const auto emb = det_weights(V * D, 701u, 0.3f);
+		const auto onorm = det_pos_weights(D, 702u);
+		const auto head = det_weights(V * D, 703u, 0.2f);
+		/* L0 Mamba2 */
+		const auto n0 = det_pos_weights(D, 710u);
+		const auto in0 = det_weights(MINP * D, 711u, 0.25f);
+		const auto cw0 = det_weights(MCONV * MK, 712u, 0.25f);
+		const auto cb0 = det_weights(MCONV, 713u, 0.1f);
+		const auto dtb0 = det_weights(MH, 714u, 0.3f);
+		const auto alog0 = det_weights(MH, 715u, 0.3f);
+		const auto d0 = det_pos_weights(MH, 716u, 0.5f, 1.5f);
+		const auto sn0 = det_pos_weights(MINNER, 717u);
+		const auto out0 = det_weights(D * MINNER, 718u, 0.25f);
+		/* L1 MlpOnly ReLU^2 */
+		const auto n1 = det_pos_weights(D, 720u);
+		const auto up1 = det_weights(D_FF * D, 721u, 0.25f);
+		const auto dn1 = det_weights(D * D_FF, 722u, 0.25f);
+		/* L2 MoeOnly latent ReLU^2 + shared ReLU^2 */
+		const auto n2 = det_pos_weights(D, 730u);
+		const auto rt2 = det_weights(N_EXP * D, 731u, 0.3f);
+		const auto rb2 = det_weights(N_EXP, 732u, 0.2f);
+		const auto ld2 = det_weights(D_LAT * D, 733u, 0.25f);
+		const auto lu2 = det_weights(D * D_LAT, 734u, 0.25f);
+		const auto ue2 = det_weights(N_EXP * D_EXP * D_LAT, 735u, 0.25f);
+		const auto de2 = det_weights(N_EXP * D_LAT * D_EXP, 736u, 0.25f);
+		const auto su2 = det_weights(D_SH * D, 737u, 0.25f);
+		const auto sd2 = det_weights(D * D_SH, 738u, 0.25f);
+
+		fs::path hdir = tmp.path / "oracle_nem";
+		fs::create_directories(hdir);
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"] = std::string("nemotron_h");
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["num_hidden_layers"] = static_cast<int64_t>(3);
+		cfg["hybrid_override_pattern"] = std::string("M-E");
+		cfg["num_attention_heads"] = static_cast<int64_t>(2);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(1);
+		cfg["head_dim"] = static_cast<int64_t>(4);
+		cfg["intermediate_size"] = static_cast<int64_t>(D_FF);
+		cfg["max_position_embeddings"] = static_cast<int64_t>(32);
+		cfg["layer_norm_epsilon"] = static_cast<double>(EPS);
+		cfg["mamba_num_heads"] = static_cast<int64_t>(MH);
+		cfg["mamba_head_dim"] = static_cast<int64_t>(MHD);
+		cfg["ssm_state_size"] = static_cast<int64_t>(MDS);
+		cfg["n_groups"] = static_cast<int64_t>(MG);
+		cfg["conv_kernel"] = static_cast<int64_t>(MK);
+		cfg["n_routed_experts"] = static_cast<int64_t>(N_EXP);
+		cfg["num_experts_per_tok"] = static_cast<int64_t>(TOP_K);
+		cfg["moe_intermediate_size"] = static_cast<int64_t>(D_EXP);
+		cfg["moe_shared_expert_intermediate_size"] = static_cast<int64_t>(D_SH);
+		cfg["moe_latent_size"] = static_cast<int64_t>(D_LAT);
+		cfg["routed_scaling_factor"] = 2.0;
+		cfg["norm_topk_prob"] = true;
+		cfg["tie_word_embeddings"] = false;
+		write_text_file(hdir / "config.json", json_stringify(cfg));
+		write_minimal_hf_tokenizer(hdir, V);
+		MiniSafetensorsWriter sw;
+		sw.add_f32("backbone.embeddings.weight", {V, D}, emb);
+		sw.add_f32("backbone.norm_f.weight", {D}, onorm);
+		sw.add_f32("lm_head.weight", {V, D}, head);
+		sw.add_f32("backbone.layers.0.norm.weight", {D}, n0);
+		sw.add_f32("backbone.layers.0.mixer.in_proj.weight", {MINP, D}, in0);
+		sw.add_f32("backbone.layers.0.mixer.conv1d.weight", {MCONV, 1u, MK}, cw0);
+		sw.add_f32("backbone.layers.0.mixer.conv1d.bias", {MCONV}, cb0);
+		sw.add_f32("backbone.layers.0.mixer.dt_bias", {MH}, dtb0);
+		sw.add_f32("backbone.layers.0.mixer.A_log", {MH}, alog0);
+		sw.add_f32("backbone.layers.0.mixer.D", {MH}, d0);
+		sw.add_f32("backbone.layers.0.mixer.norm.weight", {MINNER}, sn0);
+		sw.add_f32("backbone.layers.0.mixer.out_proj.weight", {D, MINNER}, out0);
+		sw.add_f32("backbone.layers.1.norm.weight", {D}, n1);
+		sw.add_f32("backbone.layers.1.mixer.up_proj.weight", {D_FF, D}, up1);
+		sw.add_f32("backbone.layers.1.mixer.down_proj.weight", {D, D_FF}, dn1);
+		sw.add_f32("backbone.layers.2.norm.weight", {D}, n2);
+		sw.add_f32("backbone.layers.2.mixer.gate.weight", {N_EXP, D}, rt2);
+		sw.add_f32("backbone.layers.2.mixer.gate.e_score_correction_bias", {N_EXP}, rb2);
+		sw.add_f32("backbone.layers.2.mixer.fc1_latent_proj.weight", {D_LAT, D}, ld2);
+		sw.add_f32("backbone.layers.2.mixer.fc2_latent_proj.weight", {D, D_LAT}, lu2);
+		sw.add_f32("backbone.layers.2.mixer.experts.up_proj.weight", {N_EXP, D_EXP, D_LAT},
+		           ue2);
+		sw.add_f32("backbone.layers.2.mixer.experts.down_proj.weight",
+		           {N_EXP, D_LAT, D_EXP}, de2);
+		sw.add_f32("backbone.layers.2.mixer.shared_experts.up_proj.weight", {D_SH, D}, su2);
+		sw.add_f32("backbone.layers.2.mixer.shared_experts.down_proj.weight", {D, D_SH},
+		           sd2);
+		CHECK(sw.write(hdir / "model.safetensors"), "write oracle_nem");
+
+		/* Hand-compute 2 tokens [1, 4] */
+		const std::vector<int32_t> toks = {1, 4};
+		std::vector<float> cstate(MCONV * (MK - 1u), 0.0f);
+		std::vector<float> sstate(MH * MHD * MDS, 0.0f);
+		std::vector<float> expected_logits(V, 0.0f);
+		for (int32_t tid : toks) {
+			std::vector<float> h(emb.begin() + tid * D, emb.begin() + (tid + 1) * D);
+			/* L0 Mamba2 */
+			std::vector<float> xn(D);
+			ref_rmsnorm(h.data(), n0.data(), D, EPS, xn.data());
+			std::vector<float> proj(MINP);
+			ref_matvec(xn.data(), in0.data(), D, MINP, proj.data());
+			std::vector<float> xbc(MCONV);
+			for (uint32_t c = 0u; c < MCONV; c++) {
+				float acc = cb0[c];
+				for (uint32_t m = 0u; m < MK - 1u; m++)
+					acc += cstate[c * (MK - 1u) + m] * cw0[c * MK + m];
+				acc += proj[MINNER + c] * cw0[c * MK + (MK - 1u)];
+				for (uint32_t m = 0u; m + 1u < MK - 1u; m++)
+					cstate[c * (MK - 1u) + m] = cstate[c * (MK - 1u) + m + 1u];
+				cstate[c * (MK - 1u) + (MK - 2u)] = proj[MINNER + c];
+				xbc[c] = ref_silu(acc);
+			}
+			std::vector<float> y(MINNER);
+			for (uint32_t hd_i = 0u; hd_i < MH; hd_i++) {
+				const uint32_t g = hd_i / (MH / MG);
+				const float dt_in = proj[MINNER + MCONV + hd_i] + dtb0[hd_i];
+				const float dt = std::log1pf(std::expf(dt_in));
+				const float dA = std::expf(dt * (-std::expf(alog0[hd_i])));
+				for (uint32_t di = 0u; di < MHD; di++) {
+					const float xv = xbc[hd_i * MHD + di];
+					float sum = 0.0f;
+					for (uint32_t si = 0u; si < MDS; si++) {
+						const size_t idx = (hd_i * MHD + di) * MDS + si;
+						const float b = xbc[MINNER + g * MDS + si];
+						const float c =
+							xbc[MINNER + MG * MDS + g * MDS + si];
+						sstate[idx] = dA * sstate[idx] + dt * xv * b;
+						sum += sstate[idx] * c;
+					}
+					y[hd_i * MHD + di] = sum + d0[hd_i] * xv;
+				}
+			}
+			for (uint32_t i = 0u; i < MINNER; i++)
+				y[i] *= ref_silu(proj[i]);
+			const uint32_t gs = MINNER / MG;
+			for (uint32_t grp = 0u; grp < MG; grp++)
+				ref_rmsnorm(y.data() + grp * gs, sn0.data() + grp * gs, gs, EPS,
+				            y.data() + grp * gs);
+			std::vector<float> o0(D);
+			ref_matvec(y.data(), out0.data(), MINNER, D, o0.data());
+			for (uint32_t i = 0u; i < D; i++)
+				h[i] += o0[i];
+
+			/* L1 MlpOnly ReLU^2 */
+			ref_rmsnorm(h.data(), n1.data(), D, EPS, xn.data());
+			std::vector<float> u1(D_FF), o1(D);
+			ref_matvec(xn.data(), up1.data(), D, D_FF, u1.data());
+			for (float &v : u1)
+				v = ref_relu2(v);
+			ref_matvec(u1.data(), dn1.data(), D_FF, D, o1.data());
+			for (uint32_t i = 0u; i < D; i++)
+				h[i] += o1[i];
+
+			/* L2 MoeOnly latent ReLU^2 + shared ReLU^2 (top_k = 1 -> weight = 2.0) */
+			ref_rmsnorm(h.data(), n2.data(), D, EPS, xn.data());
+			std::vector<float> rl(N_EXP);
+			ref_matvec(xn.data(), rt2.data(), D, N_EXP, rl.data());
+			const float s0 = 1.0f / (1.0f + std::exp(-rl[0])) + rb2[0];
+			const float s1 = 1.0f / (1.0f + std::exp(-rl[1])) + rb2[1];
+			const uint32_t best_e = (s0 >= s1) ? 0u : 1u;
+			std::vector<float> xlat(D_LAT), eh(D_EXP), ed(D_LAT), rout(D);
+			ref_matvec(xn.data(), ld2.data(), D, D_LAT, xlat.data());
+			ref_matvec(xlat.data(), ue2.data() + best_e * D_EXP * D_LAT, D_LAT, D_EXP,
+			           eh.data());
+			for (float &v : eh)
+				v = ref_relu2(v);
+			ref_matvec(eh.data(), de2.data() + best_e * D_LAT * D_EXP, D_EXP, D_LAT,
+			           ed.data());
+			for (float &v : ed)
+				v *= 2.0f; /* norm_topk_prob=true, top_k=1, routed_scaling_factor=2.0 */
+			ref_matvec(ed.data(), lu2.data(), D_LAT, D, rout.data());
+			std::vector<float> shh(D_SH), sho(D);
+			ref_matvec(xn.data(), su2.data(), D, D_SH, shh.data());
+			for (float &v : shh)
+				v = ref_relu2(v);
+			ref_matvec(shh.data(), sd2.data(), D_SH, D, sho.data());
+			for (uint32_t i = 0u; i < D; i++)
+				h[i] += rout[i] + sho[i];
+
+			/* Final norm & head */
+			ref_rmsnorm(h.data(), onorm.data(), D, EPS, xn.data());
+			ref_matvec(xn.data(), head.data(), D, V, expected_logits.data());
+		}
+
+		std::unique_ptr<ModelStore> st;
+		ModelConfig mc{};
+		std::string err;
+		CHECK(open_model_store(hdir.string(), st, &err) == 0 &&
+		              st->parse_model_config(mc, &err) == 0,
+		      "open+parse oracle_nem: " + err);
+		std::vector<float> gp, gd;
+		CHECK(eval_prefill_and_decode(*st, mc, toks, gp, gd), "run oracle_nem");
+		CHECK(max_abs_diff(gp, expected_logits) < 1e-5f,
+		      "Nemotron-H Mamba2+ReLU2+LatentMoE matches hand-computed analytical oracle");
+	}
+
+	/* B. 2-token ShortConv + SwiGLU exact analytical oracle */
+	{
+		const uint32_t V = 8u, D = 8u, D_FF = 6u, K = 3u;
+		const float EPS = 1e-5f;
+		const auto emb = det_weights(V * D, 801u, 0.3f);
+		const auto onorm = det_pos_weights(D, 802u);
+		const auto an = det_pos_weights(D, 810u);
+		const auto fn = det_pos_weights(D, 811u);
+		const auto sc_in = det_weights(3u * D * D, 812u, 0.25f);
+		const auto sc_cw = det_weights(D * K, 813u, 0.25f);
+		const auto sc_cb = det_weights(D, 814u, 0.1f);
+		const auto sc_out = det_weights(D * D, 815u, 0.25f);
+		const auto fg = det_weights(D_FF * D, 816u, 0.25f);
+		const auto fu = det_weights(D_FF * D, 817u, 0.25f);
+		const auto fd = det_weights(D * D_FF, 818u, 0.25f);
+
+		fs::path hdir = tmp.path / "oracle_lfm2";
+		fs::create_directories(hdir);
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"] = std::string("lfm2");
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["num_hidden_layers"] = static_cast<int64_t>(1);
+		cfg["num_attention_heads"] = static_cast<int64_t>(2);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(1);
+		cfg["intermediate_size"] = static_cast<int64_t>(D_FF);
+		cfg["block_auto_adjust_ff_dim"] = false;
+		cfg["conv_L_cache"] = static_cast<int64_t>(K);
+		cfg["conv_bias"] = true;
+		cfg["norm_eps"] = static_cast<double>(EPS);
+		cfg["max_position_embeddings"] = static_cast<int64_t>(32);
+		cfg["tie_word_embeddings"] = true;
+		JsonValue lt = JsonValue::make_array();
+		lt.push_back(std::string("conv"));
+		cfg["layer_types"] = std::move(lt);
+		write_text_file(hdir / "config.json", json_stringify(cfg));
+		write_minimal_hf_tokenizer(hdir, V);
+		MiniSafetensorsWriter sw;
+		sw.add_f32("model.embed_tokens.weight", {V, D}, emb);
+		sw.add_f32("model.embedding_norm.weight", {D}, onorm);
+		sw.add_f32("model.layers.0.operator_norm.weight", {D}, an);
+		sw.add_f32("model.layers.0.ffn_norm.weight", {D}, fn);
+		sw.add_f32("model.layers.0.conv.in_proj.weight", {3u * D, D}, sc_in);
+		sw.add_f32("model.layers.0.conv.conv.weight", {D, 1u, K}, sc_cw);
+		sw.add_f32("model.layers.0.conv.conv.bias", {D}, sc_cb);
+		sw.add_f32("model.layers.0.conv.out_proj.weight", {D, D}, sc_out);
+		sw.add_f32("model.layers.0.feed_forward.w1.weight", {D_FF, D}, fg);
+		sw.add_f32("model.layers.0.feed_forward.w3.weight", {D_FF, D}, fu);
+		sw.add_f32("model.layers.0.feed_forward.w2.weight", {D, D_FF}, fd);
+		CHECK(sw.write(hdir / "model.safetensors"), "write oracle_lfm2");
+
+		const std::vector<int32_t> toks = {2, 5};
+		std::vector<float> cstate(D * (K - 1u), 0.0f);
+		std::vector<float> expected_logits(V, 0.0f);
+		for (int32_t tid : toks) {
+			std::vector<float> h(emb.begin() + tid * D, emb.begin() + (tid + 1) * D);
+			std::vector<float> xn(D), bcx(3u * D), y(D), sc_o(D);
+			ref_rmsnorm(h.data(), an.data(), D, EPS, xn.data());
+			ref_matvec(xn.data(), sc_in.data(), D, 3u * D, bcx.data());
+			for (uint32_t c = 0u; c < D; c++) {
+				const float bx = bcx[c] * bcx[2u * D + c];
+				float acc = sc_cb[c];
+				for (uint32_t m = 0u; m < K - 1u; m++)
+					acc += cstate[c * (K - 1u) + m] * sc_cw[c * K + m];
+				acc += bx * sc_cw[c * K + (K - 1u)];
+				for (uint32_t m = 0u; m + 1u < K - 1u; m++)
+					cstate[c * (K - 1u) + m] = cstate[c * (K - 1u) + m + 1u];
+				cstate[c * (K - 1u) + (K - 2u)] = bx;
+				y[c] = bcx[D + c] * acc;
+			}
+			ref_matvec(y.data(), sc_out.data(), D, D, sc_o.data());
+			for (uint32_t i = 0u; i < D; i++)
+				h[i] += sc_o[i];
+
+			ref_rmsnorm(h.data(), fn.data(), D, EPS, xn.data());
+			std::vector<float> g(D_FF), u(D_FF), fo(D);
+			ref_matvec(xn.data(), fg.data(), D, D_FF, g.data());
+			ref_matvec(xn.data(), fu.data(), D, D_FF, u.data());
+			for (uint32_t i = 0u; i < D_FF; i++)
+				g[i] = ref_silu(g[i]) * u[i];
+			ref_matvec(g.data(), fd.data(), D_FF, D, fo.data());
+			for (uint32_t i = 0u; i < D; i++)
+				h[i] += fo[i];
+
+			ref_rmsnorm(h.data(), onorm.data(), D, EPS, xn.data());
+			ref_matvec(xn.data(), emb.data(), D, V, expected_logits.data());
+		}
+
+		std::unique_ptr<ModelStore> st;
+		ModelConfig mc{};
+		std::string err;
+		CHECK(open_model_store(hdir.string(), st, &err) == 0 &&
+		              st->parse_model_config(mc, &err) == 0,
+		      "open+parse oracle_lfm2: " + err);
+		std::vector<float> gp, gd;
+		CHECK(eval_prefill_and_decode(*st, mc, toks, gp, gd), "run oracle_lfm2");
+		CHECK(max_abs_diff(gp, expected_logits) < 1e-5f,
+		      "LFM2 ShortConv+SwiGLU matches hand-computed analytical oracle");
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -1899,9 +2317,11 @@ int main()
 	test_bamba_gguf_and_hf();
 	test_fp8_safetensors_shortconv();
 	test_negative_validation();
+	test_inline_math_oracles();
 
 	if (g_failures == 0) {
-		std::printf("[PASS] test_engine_ws1c: all WS-1C contract & CPU oracle tests passed\n");
+		std::printf(
+			"[PASS] test_engine_ws1c: all WS-1C contract & CPU oracle tests passed\n");
 		return 0;
 	}
 	std::fprintf(stderr, "[FAIL] test_engine_ws1c: %d failure(s)\n", g_failures);

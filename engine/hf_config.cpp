@@ -2772,11 +2772,20 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.ssm_norm_groups = out_cfg.ssm_key_heads;
 		if (const JsonValue *tl = tc->find("time_step_limit");
 		    tl && tl->is_array() && tl->as_array().size() >= 2u) {
-			if (tl->as_array()[0].is_number())
-				out_cfg.ssm_dt_min =
-					static_cast<float>(tl->as_array()[0].as_double(0.0));
+			if (tl->as_array()[0].is_number()) {
+				double lo = tl->as_array()[0].as_double(0.0);
+				if (!std::isfinite(lo) || lo < 0.0) {
+					set_err(err, "invalid time_step_limit[0] in config.json");
+					return -EINVAL;
+				}
+				out_cfg.ssm_dt_min = static_cast<float>(lo);
+			}
 			if (tl->as_array()[1].is_number()) {
 				double hi = tl->as_array()[1].as_double(0.0);
+				if (std::isnan(hi) || hi < 0.0) {
+					set_err(err, "invalid time_step_limit[1] in config.json");
+					return -EINVAL;
+				}
 				if (std::isfinite(hi) && hi > 0.0)
 					out_cfg.ssm_dt_max = static_cast<float>(hi);
 			}
@@ -2819,13 +2828,26 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			if (auto_adj && out_cfg.d_ff > 0u) {
 				uint64_t adj = (2ULL * out_cfg.d_ff) / 3ULL;
 				float mult = 1.0f;
-				get_f32_any(tc, rt, "block_ffn_dim_multiplier", mult);
+				if (get_f32_any(tc, rt, "block_ffn_dim_multiplier", mult) &&
+				    (!std::isfinite(mult) || mult <= 0.0f)) {
+					set_err(err, "invalid block_ffn_dim_multiplier in LFM2 "
+					             "config.json");
+					return -EINVAL;
+				}
 				uint32_t mult_of = 256u;
 				get_u32_any(tc, rt, "block_multiple_of", mult_of);
 				if (mult_of == 0u)
 					mult_of = 1u;
-				adj = static_cast<uint64_t>(static_cast<double>(mult) *
-				                            static_cast<double>(adj));
+				const double scaled =
+					static_cast<double>(mult) * static_cast<double>(adj);
+				if (!std::isfinite(scaled) || scaled < 0.0 ||
+				    scaled > static_cast<double>(
+						     std::numeric_limits<uint32_t>::max())) {
+					set_err(err, "overflow in LFM2 block_ffn_dim_multiplier "
+					             "scaling");
+					return -EINVAL;
+				}
+				adj = static_cast<uint64_t>(scaled);
 				adj = static_cast<uint64_t>(mult_of) *
 				      ((adj + mult_of - 1u) / mult_of);
 				if (adj > 0u && adj <= std::numeric_limits<uint32_t>::max())
@@ -2938,11 +2960,20 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.ssm_norm_groups = 1u; /* GraniteMoeHybridRMSNormGated / BambaRMSNormGated */
 		if (const JsonValue *tl = tc->find("time_step_limit");
 		    tl && tl->is_array() && tl->as_array().size() >= 2u) {
-			if (tl->as_array()[0].is_number())
-				out_cfg.ssm_dt_min =
-					static_cast<float>(tl->as_array()[0].as_double(0.0));
+			if (tl->as_array()[0].is_number()) {
+				double lo = tl->as_array()[0].as_double(0.0);
+				if (!std::isfinite(lo) || lo < 0.0) {
+					set_err(err, "invalid time_step_limit[0] in config.json");
+					return -EINVAL;
+				}
+				out_cfg.ssm_dt_min = static_cast<float>(lo);
+			}
 			if (tl->as_array()[1].is_number()) {
 				double hi = tl->as_array()[1].as_double(0.0);
+				if (std::isnan(hi) || hi < 0.0) {
+					set_err(err, "invalid time_step_limit[1] in config.json");
+					return -EINVAL;
+				}
 				if (std::isfinite(hi) && hi > 0.0)
 					out_cfg.ssm_dt_max = static_cast<float>(hi);
 			}

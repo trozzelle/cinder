@@ -152,6 +152,12 @@ int json_parse(std::string_view input, JsonValue &out, std::string *err, const J
 
 /* Serialize JsonValue into compact RFC 8259 JSON string (object keys in sorted order). */
 std::string json_stringify(const JsonValue &v);
+/*
+ * Same as json_stringify(), but emits Python json.dump() non-finite tokens
+ * (Infinity, -Infinity, NaN) instead of null. Use when round-tripping
+ * HuggingFace config.json files that may carry e.g. time_step_limit: [0.0, Infinity].
+ */
+std::string json_stringify_allow_nonfinite(const JsonValue &v);
 
 /*
  * Python json.dumps(ensure_ascii=False, sort_keys=False)-compatible writer used to

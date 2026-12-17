@@ -1003,7 +1003,7 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 			else if (opts.dtype == MergeDtype::F32)
 				out_cfg["torch_dtype"] = "float32";
 		}
-		const std::string cfg_str = json_stringify(out_cfg) + "\n";
+		const std::string cfg_str = json_stringify_allow_nonfinite(out_cfg) + "\n";
 		std::ofstream cofs(out_dir / "config.json", std::ios::binary | std::ios::trunc);
 		if (!cofs.is_open() ||
 		    !cofs.write(cfg_str.data(), static_cast<std::streamsize>(cfg_str.size()))) {

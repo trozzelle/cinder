@@ -1938,14 +1938,18 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			out.image_token_id = tid;
 	}
 
+	/*
+	 * llama.cpp writes `granitehybrid` (covering Granite 4.0 Hybrid and Bamba) with
+	 * LLAMA_ROPE_TYPE_NORM (interleaved pairs, Q/K pre-permuted by convert_hf_to_gguf.py),
+	 * whereas `lfm2`/`lfm2moe` uses LLAMA_ROPE_TYPE_NEOX.
+	 */
 	out.rope_neox = (out.arch == ArchKind::Qwen2 || out.arch == ArchKind::Qwen3 ||
 	                 out.arch == ArchKind::Qwen35 || out.arch == ArchKind::Qwen35Moe ||
 	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma ||
 	                 out.arch == ArchKind::ModernBert || out.arch == ArchKind::Gemma3 ||
 	                 out.arch == ArchKind::Phi3 || out.arch == ArchKind::GptOss ||
 	                 out.arch == ArchKind::Gemma4 || out.arch == ArchKind::MiniMaxM2 ||
-	                 out.arch == ArchKind::Lfm2 || out.arch == ArchKind::GraniteHybrid ||
-	                 out.arch == ArchKind::Bamba);
+	                 out.arch == ArchKind::Lfm2);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&

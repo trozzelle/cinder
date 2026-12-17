@@ -2301,7 +2301,9 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 	std::string cfg_raw;
 	if (read_text_file(join_path(dir_path, "config.json"), cfg_raw)) {
 		JsonValue cfg;
-		if (json_parse(cfg_raw, cfg, nullptr) == 0 && cfg.is_object()) {
+		JsonParseOptions cfg_opts{};
+		cfg_opts.allow_nonfinite = true;
+		if (json_parse(cfg_raw, cfg, nullptr, cfg_opts) == 0 && cfg.is_object()) {
 			scan_eos(cfg);
 			if (const JsonValue *tc = cfg.find("text_config"); tc && tc->is_object())
 				scan_eos(*tc);

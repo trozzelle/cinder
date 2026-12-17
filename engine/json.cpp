@@ -348,7 +348,7 @@ private:
 	}
 };
 
-void stringify_into(std::string &out, const JsonValue &v)
+void stringify_into(std::string &out, const JsonValue &v, bool allow_nonfinite = false)
 {
 	switch (v.type()) {
 	case JsonValue::Type::Null:
@@ -363,7 +363,13 @@ void stringify_into(std::string &out, const JsonValue &v)
 	case JsonValue::Type::Number: {
 		double d = v.as_double();
 		if (!std::isfinite(d)) {
-			out.append("null");
+			if (!allow_nonfinite) {
+				out.append("null");
+			} else if (std::isnan(d)) {
+				out.append("NaN");
+			} else {
+				out.append(d < 0.0 ? "-Infinity" : "Infinity");
+			}
 		} else {
 			if (d == 0.0)
 				d = 0.0; /* normalize -0.0 so compact round-trip is byte-identical */
@@ -382,7 +388,7 @@ void stringify_into(std::string &out, const JsonValue &v)
 		for (size_t i = 0; i < arr.size(); i++) {
 			if (i > 0)
 				out.push_back(',');
-			stringify_into(out, arr[i]);
+			stringify_into(out, arr[i], allow_nonfinite);
 		}
 		out.push_back(']');
 		break;
@@ -396,7 +402,7 @@ void stringify_into(std::string &out, const JsonValue &v)
 			first = false;
 			json_append_escaped(out, kv.first);
 			out.push_back(':');
-			stringify_into(out, kv.second);
+			stringify_into(out, kv.second, allow_nonfinite);
 		}
 		out.push_back('}');
 		break;
@@ -472,7 +478,15 @@ std::string json_stringify(const JsonValue &v)
 {
 	std::string out;
 	out.reserve(128);
-	stringify_into(out, v);
+	stringify_into(out, v, false);
+	return out;
+}
+
+std::string json_stringify_allow_nonfinite(const JsonValue &v)
+{
+	std::string out;
+	out.reserve(128);
+	stringify_into(out, v, true);
 	return out;
 }
 
