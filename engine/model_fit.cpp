@@ -1018,6 +1018,14 @@ const char *fit_arch_name(ArchKind a)
 		return "orpheus_tts";
 	case ArchKind::Parakeet:
 		return "parakeet";
+	case ArchKind::NemotronH:
+		return "nemotron_h";
+	case ArchKind::Lfm2:
+		return "lfm2";
+	case ArchKind::GraniteHybrid:
+		return "granitehybrid";
+	case ArchKind::Bamba:
+		return "bamba";
 	}
 
 	return "unknown";
@@ -1304,7 +1312,14 @@ int inspect_model_footprint_store(const ModelStore &store,
 			rec_per_slot += static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) * sizeof(float) +
 					static_cast<uint64_t>(recurrent_state_bytes(live_state_format,
 										    cfg.glm5.kda.delta_state_elems()));
-		} else {
+		} else if (kind == LayerKind::ShortConv) {
+			const uint64_t sc_hist =
+				(cfg.shortconv_l_cache > 1u)
+					? static_cast<uint64_t>(cfg.shortconv_l_cache - 1u)
+					: 0ull;
+			rec_per_slot +=
+				static_cast<uint64_t>(cfg.d_model) * sc_hist * sizeof(float);
+		} else if (kind == LayerKind::LinearAttention || kind == LayerKind::Mamba2) {
 			const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
 							   ? static_cast<uint64_t>(cfg.ssm_conv_kernel - 1u)
 							   : 0ull;

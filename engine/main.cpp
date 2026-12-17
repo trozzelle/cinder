@@ -310,6 +310,14 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "orpheus_tts";
 	case ArchKind::Parakeet:
 		return "parakeet";
+	case ArchKind::NemotronH:
+		return "nemotron_h";
+	case ArchKind::Lfm2:
+		return "lfm2";
+	case ArchKind::GraniteHybrid:
+		return "granitehybrid";
+	case ArchKind::Bamba:
+		return "bamba";
 	}
 
 	return "unknown";

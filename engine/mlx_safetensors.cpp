@@ -906,10 +906,13 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			return 0;
 		}
 
-		/* Case 2: Special numerical transforms for Qwen3.5+ */
+		/* Case 2: Special numerical transforms for Qwen3.5+ / Mamba-2 / ShortConv */
 		if (ends_with(canon, ".ssm_a") || ends_with(canon, ".ssm_conv1d.weight") ||
-		    hf_is_zero_centered_norm(cfg.arch, canon) ||
-		    ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
+		    ends_with(canon, ".shortconv.conv.weight") ||
+		    hf_is_zero_centered_norm(cfg.arch, canon) || ends_with(canon, ".ssm_dt.bias") ||
+		    ends_with(canon, ".ssm_norm.weight") || ends_with(canon, ".ssm_d") ||
+		    ends_with(canon, ".ssm_conv1d.bias") ||
+		    ends_with(canon, ".shortconv.conv.bias")) {
 			if (!plane_dtype_is_float(rt.dtype)) {
 				set_err(err, "unsupported non-float dtype on transformed tensor '" + raw_name + "'");
 				return -EINVAL;
@@ -936,7 +939,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.data    = rt.data;
 			return 0;
 		}
-		if (ends_with(canon, ".ssm_conv1d.weight")) {
+		if (ends_with(canon, ".ssm_conv1d.weight") ||
+		    ends_with(canon, ".shortconv.conv.weight")) {
 			if (rt.shape.size() < 2u || rt.shape.size() > 3u) {
 				set_err(err, "unexpected conv1d shape on '" + raw_name + "'");
 				return -EINVAL;
@@ -995,7 +999,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.data    = rt.data;
 			return 0;
 		}
-		if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
+		if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight") ||
+		    ends_with(canon, ".ssm_d") || ends_with(canon, ".ssm_conv1d.bias") ||
+		    ends_with(canon, ".shortconv.conv.bias")) {
 			if (rt.shape.size() != 1u) {
 				set_err(err, "unexpected 1D SSM tensor rank on '" + raw_name + "'");
 				return -EINVAL;

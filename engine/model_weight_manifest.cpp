@@ -483,12 +483,47 @@ int resolve_moe_weights(const ModelStore &store,
 		out.ffn_post_norm_2 = post2;
 	}
 
+	/* Optional Nemotron-H latent MoE bottleneck projections (loaded on experts_only too so ExpertSplit stays [d_model]). */
+	const TensorView *lat_down = store.find_tensor(pfx + "ffn_latent_down.weight");
+	const TensorView *lat_up = store.find_tensor(pfx + "ffn_latent_up.weight");
+	if (lat_down || lat_up || cfg.moe_latent_size > 0u) {
+		if (!lat_down || !lat_up)
+			return -ENOENT;
+		uint32_t lat_d = cfg.moe_latent_size;
+		if (lat_d == 0u && lat_down->ndims >= 2u &&
+		    lat_down->dims[1] <= std::numeric_limits<uint32_t>::max())
+			lat_d = static_cast<uint32_t>(lat_down->dims[1]);
+		if (lat_d == 0u || validate_weight_matrix(lat_down, cfg.d_model, lat_d) != 0 ||
+		    validate_weight_matrix(lat_up, lat_d, cfg.d_model) != 0)
+			return -EINVAL;
+		out.latent_dim = lat_d;
+		out.latent_down = lat_down;
+		out.latent_up = lat_up;
+		if (const TensorView *ldb = store.find_tensor(pfx + "ffn_latent_down.bias")) {
+			if (validate_f32_vector_tensor(ldb, lat_d) != 0)
+				return -EINVAL;
+			out.latent_down_bias = ldb;
+		}
+		if (const TensorView *lub = store.find_tensor(pfx + "ffn_latent_up.bias")) {
+			if (validate_f32_vector_tensor(lub, cfg.d_model) != 0)
+				return -EINVAL;
+			out.latent_up_bias = lub;
+		}
+	}
+	const uint32_t exp_in_dim = (out.latent_dim > 0u) ? out.latent_dim : cfg.d_model;
+	const bool want_non_gated = ffn_activation_is_non_gated(cfg.moe_ffn_act);
+
 	const TensorView *gu_exps = store.find_tensor(pfx + "ffn_gate_up_exps.weight");
 	const TensorView *g_exps  = store.find_tensor(pfx + "ffn_gate_exps.weight");
 	const TensorView *u_exps  = store.find_tensor(pfx + "ffn_up_exps.weight");
 	const TensorView *d_exps  = store.find_tensor(pfx + "ffn_down_exps.weight");
-	if (!d_exps || (!gu_exps && (!g_exps || !u_exps)))
-		return -ENOENT;
+	if (want_non_gated) {
+		if (!d_exps || !u_exps)
+			return -ENOENT;
+	} else {
+		if (!d_exps || (!gu_exps && (!g_exps || !u_exps)))
+			return -ENOENT;
+	}
 
 	uint32_t d_ff_exp = cfg.d_ff_expert;
 	if (d_ff_exp == 0u)
@@ -497,27 +532,34 @@ int resolve_moe_weights(const ModelStore &store,
 		return -EINVAL;
 
 	/* Fail fast with -ENOTSUP on transposed HF BF16 Llama 4 [E, in, out] expert layout. */
-	if (d_exps->ndims >= 3u && d_ff_exp != cfg.d_model && d_exps->dims[0] == cfg.d_model &&
+	if (d_exps->ndims >= 3u && d_ff_exp != exp_in_dim && d_exps->dims[0] == exp_in_dim &&
 	    d_exps->dims[1] == d_ff_exp && d_exps->dims[2] == cfg.n_experts)
 		return -ENOTSUP;
-	if (gu_exps && gu_exps->ndims >= 3u &&
-	    cfg.d_model != 2u * static_cast<uint64_t>(d_ff_exp) &&
+	if (!want_non_gated && gu_exps && gu_exps->ndims >= 3u &&
+	    exp_in_dim != 2u * static_cast<uint64_t>(d_ff_exp) &&
 	    gu_exps->dims[0] == 2u * static_cast<uint64_t>(d_ff_exp) &&
-	    gu_exps->dims[1] == cfg.d_model && gu_exps->dims[2] == cfg.n_experts)
+	    gu_exps->dims[1] == exp_in_dim && gu_exps->dims[2] == cfg.n_experts)
 		return -ENOTSUP;
 
-	if (validate_weight_expert(d_exps, d_ff_exp, cfg.d_model, cfg.n_experts) != 0)
+	if (validate_weight_expert(d_exps, d_ff_exp, exp_in_dim, cfg.n_experts) != 0)
 		return -EINVAL;
 
-	if (gu_exps) {
-		if (validate_weight_expert(gu_exps, cfg.d_model, 2u * static_cast<uint64_t>(d_ff_exp),
-					   cfg.n_experts) != 0)
+	if (want_non_gated) {
+		if (validate_weight_expert(u_exps, exp_in_dim, d_ff_exp, cfg.n_experts) != 0)
+			return -EINVAL;
+		out.non_gated = true;
+		out.fused_gate_up = false;
+		out.up_exps = u_exps;
+	} else if (gu_exps) {
+		if (validate_weight_expert(gu_exps, exp_in_dim,
+		                           2u * static_cast<uint64_t>(d_ff_exp),
+		                           cfg.n_experts) != 0)
 			return -EINVAL;
 		out.fused_gate_up = true;
 		out.gate_up_exps  = gu_exps;
 	} else {
-		if (validate_weight_expert(g_exps, cfg.d_model, d_ff_exp, cfg.n_experts) != 0 ||
-		    validate_weight_expert(u_exps, cfg.d_model, d_ff_exp, cfg.n_experts) != 0)
+		if (validate_weight_expert(g_exps, exp_in_dim, d_ff_exp, cfg.n_experts) != 0 ||
+		    validate_weight_expert(u_exps, exp_in_dim, d_ff_exp, cfg.n_experts) != 0)
 			return -EINVAL;
 		out.fused_gate_up = false;
 		out.gate_exps     = g_exps;
@@ -534,10 +576,12 @@ int resolve_moe_weights(const ModelStore &store,
 			out.gate_up_exps_bias = bg;
 		}
 	} else {
-		if (const TensorView *bg = store.find_tensor(pfx + "ffn_gate_exps.bias")) {
-			if (validate_expert_bias_tensor(bg, d_ff_exp, cfg.n_experts) != 0)
-				return -EINVAL;
-			out.gate_exps_bias = bg;
+		if (!out.non_gated) {
+			if (const TensorView *bg = store.find_tensor(pfx + "ffn_gate_exps.bias")) {
+				if (validate_expert_bias_tensor(bg, d_ff_exp, cfg.n_experts) != 0)
+					return -EINVAL;
+				out.gate_exps_bias = bg;
+			}
 		}
 		if (const TensorView *bu = store.find_tensor(pfx + "ffn_up_exps.bias")) {
 			if (validate_expert_bias_tensor(bu, d_ff_exp, cfg.n_experts) != 0)
@@ -546,7 +590,7 @@ int resolve_moe_weights(const ModelStore &store,
 		}
 	}
 	if (const TensorView *bd = store.find_tensor(pfx + "ffn_down_exps.bias")) {
-		if (validate_expert_bias_tensor(bd, cfg.d_model, cfg.n_experts) != 0)
+		if (validate_expert_bias_tensor(bd, exp_in_dim, cfg.n_experts) != 0)
 			return -EINVAL;
 		out.down_exps_bias = bd;
 	}
@@ -556,13 +600,21 @@ int resolve_moe_weights(const ModelStore &store,
 		const TensorView *su  = store.find_tensor(pfx + "ffn_up_shexp.weight");
 		const TensorView *sgu = store.find_tensor(pfx + "ffn_gate_up_shexp.weight");
 		const TensorView *sd  = store.find_tensor(pfx + "ffn_down_shexp.weight");
-		if (sd && ((sg && su) || sgu)) {
+		const bool have_sh_non_gated = (want_non_gated && sd && su && !sg && !sgu);
+		const bool have_sh_gated = (!want_non_gated && sd && ((sg && su) || sgu));
+		if (have_sh_non_gated || have_sh_gated) {
 			const uint32_t d_sh = (cfg.d_ff_shared > 0u)
 						      ? cfg.d_ff_shared
 						      : static_cast<uint32_t>(sd->dims[0]);
 			if (d_sh == 0u)
 				return -EINVAL;
-			if (sgu && (!sg || !su)) {
+			if (have_sh_non_gated) {
+				if (validate_weight_matrix(su, cfg.d_model, d_sh) != 0)
+					return -EINVAL;
+				out.shared_non_gated = true;
+				out.shared_fused_gate_up = false;
+				out.shared_up = su;
+			} else if (sgu && (!sg || !su)) {
 				if (validate_weight_matrix(sgu, cfg.d_model,
 							   2u * static_cast<uint64_t>(d_sh)) != 0)
 					return -EINVAL;
@@ -593,7 +645,7 @@ int resolve_moe_weights(const ModelStore &store,
 			/* Partial shared-expert tensors or config-promised shared expert missing */
 			if (sg || su || sgu || sd)
 				return -ENOENT;
-			if (cfg.uses_mla() && cfg.has_shared_expert)
+			if ((cfg.uses_mla() || cfg.is_nemotron_h()) && cfg.has_shared_expert)
 				return -ENOENT;
 		}
 	}
@@ -621,8 +673,9 @@ int resolve_layer_weights(const ModelStore &store,
 	if (experts_only) {
 		if (!cfg.is_moe())
 			return -EINVAL;
-		/* Dense layers (leading or interleaved) hold no experts for a worker to serve. */
-		if ((!cfg.layer_is_moe.empty() && !cfg.is_moe_layer(layer_index)) ||
+		/* Non-MoE layers (leading dense, interleaved dense, or Nemotron-H Mamba/Attn/MLP) hold no experts. */
+		if ((cfg.single_sublayer_blocks && lw.kind != LayerKind::MoeOnly) ||
+		    (!cfg.layer_is_moe.empty() && !cfg.is_moe_layer(layer_index)) ||
 		    (!store.find_tensor(pfx + "ffn_gate_inp.weight") &&
 		     (store.find_tensor(pfx + "ffn_gate.weight") ||
 		      store.find_tensor(pfx + "ffn_gate_up.weight") ||
@@ -715,7 +768,8 @@ int resolve_layer_weights(const ModelStore &store,
 							  "ffn_norm.weight",
 							  "post_attention_norm.weight",
 						  });
-		if (!fnorm && !cfg.encoder.post_norm && !cfg.parallel_attn_ffn)
+		if (!fnorm && !cfg.encoder.post_norm && !cfg.parallel_attn_ffn &&
+		    !cfg.single_sublayer_blocks)
 			return -ENOENT;
 		if (fnorm) {
 			if (validate_f32_vector_tensor(fnorm, cfg.d_model) != 0)
@@ -1054,6 +1108,101 @@ int resolve_layer_weights(const ModelStore &store,
 					manifest.min_qsa_kpool = kpool;
 			}
 		}
+	} else if (lw.kind == LayerKind::Mamba2) {
+		manifest.has_any_mamba2 = true;
+		if (cfg.ssm_key_heads == 0u || cfg.ssm_val_heads == 0u || cfg.ssm_key_dim == 0u ||
+		    cfg.ssm_val_dim == 0u || cfg.ssm_conv_kernel == 0u)
+			return -EINVAL;
+		if ((cfg.ssm_val_heads % cfg.ssm_key_heads) != 0u)
+			return -EINVAL;
+		const uint64_t expect_inner =
+			static_cast<uint64_t>(cfg.ssm_val_heads) * cfg.ssm_val_dim;
+		const uint64_t expect_conv =
+			expect_inner +
+			2u * static_cast<uint64_t>(cfg.ssm_key_heads) * cfg.ssm_key_dim;
+		const uint64_t expect_in_proj =
+			expect_inner + expect_conv + static_cast<uint64_t>(cfg.ssm_val_heads);
+		const uint32_t norm_groups = cfg.effective_ssm_norm_groups();
+		if (cfg.ssm_inner_dim != expect_inner || cfg.ssm_qkv_dim != expect_conv ||
+		    norm_groups == 0u || (expect_inner % norm_groups) != 0u)
+			return -EINVAL;
+
+		const TensorView *in_p = store.find_tensor(pfx + "ssm_in.weight");
+		const TensorView *conv = store.find_tensor(pfx + "ssm_conv1d.weight");
+		const TensorView *dt_b = store.find_tensor(pfx + "ssm_dt.bias");
+		const TensorView *ssm_a = store.find_tensor(pfx + "ssm_a");
+		const TensorView *ssm_d = store.find_tensor(pfx + "ssm_d");
+		const TensorView *snorm = store.find_tensor(pfx + "ssm_norm.weight");
+		const TensorView *sout = store.find_tensor(pfx + "ssm_out.weight");
+		if (!in_p || !conv || !dt_b || !ssm_a || !ssm_d || !snorm || !sout)
+			return -ENOENT;
+		if (validate_weight_matrix(in_p, cfg.d_model, expect_in_proj) != 0 ||
+		    validate_conv1d_tensor_shape(conv, cfg.ssm_conv_kernel, cfg.ssm_qkv_dim) != 0 ||
+		    validate_f32_vector_tensor(dt_b, cfg.ssm_val_heads) != 0 ||
+		    validate_f32_vector_tensor(ssm_a, cfg.ssm_val_heads) != 0 ||
+		    validate_f32_vector_tensor(ssm_d, cfg.ssm_val_heads) != 0 ||
+		    validate_f32_vector_tensor(snorm, cfg.ssm_inner_dim) != 0 ||
+		    validate_weight_matrix(sout, cfg.ssm_inner_dim, cfg.d_model) != 0)
+			return -EINVAL;
+
+		lw.mamba2.present = true;
+		lw.mamba2.in_proj = in_p;
+		lw.mamba2.conv1d = conv;
+		lw.mamba2.dt_bias = dt_b;
+		lw.mamba2.ssm_a = ssm_a;
+		lw.mamba2.ssm_d = ssm_d;
+		lw.mamba2.norm = snorm;
+		lw.mamba2.out = sout;
+		if (const TensorView *ib = store.find_tensor(pfx + "ssm_in.bias")) {
+			if (validate_f32_vector_tensor(ib, expect_in_proj) != 0)
+				return -EINVAL;
+			lw.mamba2.in_proj_bias = ib;
+		}
+		if (const TensorView *cb = store.find_tensor(pfx + "ssm_conv1d.bias")) {
+			if (validate_f32_vector_tensor(cb, cfg.ssm_qkv_dim) != 0)
+				return -EINVAL;
+			lw.mamba2.conv1d_bias = cb;
+		}
+		if (const TensorView *ob = store.find_tensor(pfx + "ssm_out.bias")) {
+			if (validate_f32_vector_tensor(ob, cfg.d_model) != 0)
+				return -EINVAL;
+			lw.mamba2.out_bias = ob;
+		}
+	} else if (lw.kind == LayerKind::ShortConv) {
+		manifest.has_any_shortconv = true;
+		if (cfg.shortconv_l_cache == 0u)
+			return -EINVAL;
+		const TensorView *in_p = store.find_tensor(pfx + "shortconv.in_proj.weight");
+		const TensorView *conv = store.find_tensor(pfx + "shortconv.conv.weight");
+		const TensorView *out_p = store.find_tensor(pfx + "shortconv.out_proj.weight");
+		if (!in_p || !conv || !out_p)
+			return -ENOENT;
+		const uint64_t three_d = 3u * static_cast<uint64_t>(cfg.d_model);
+		if (validate_weight_matrix(in_p, cfg.d_model, three_d) != 0 ||
+		    validate_conv1d_tensor_shape(conv, cfg.shortconv_l_cache, cfg.d_model) != 0 ||
+		    validate_weight_matrix(out_p, cfg.d_model, cfg.d_model) != 0)
+			return -EINVAL;
+		lw.shortconv.present = true;
+		lw.shortconv.in_proj = in_p;
+		lw.shortconv.conv = conv;
+		lw.shortconv.out = out_p;
+		if (const TensorView *ib = store.find_tensor(pfx + "shortconv.in_proj.bias")) {
+			if (validate_f32_vector_tensor(ib, three_d) != 0)
+				return -EINVAL;
+			lw.shortconv.in_proj_bias = ib;
+		}
+		if (const TensorView *cb = store.find_tensor(pfx + "shortconv.conv.bias")) {
+			if (validate_f32_vector_tensor(cb, cfg.d_model) != 0)
+				return -EINVAL;
+			lw.shortconv.conv_bias = cb;
+		}
+		if (const TensorView *ob = store.find_tensor(pfx + "shortconv.out_proj.bias")) {
+			if (validate_f32_vector_tensor(ob, cfg.d_model) != 0)
+				return -EINVAL;
+			lw.shortconv.out_bias = ob;
+		}
+	} else if (layer_kind_is_ffn_only(lw.kind)) {
+		/* Nemotron-H MlpOnly / MoeOnly: no attention or recurrent mixer sublayer. */
 	} else {
 		manifest.has_any_linear = true;
 		if (cfg.ssm_key_heads == 0u || cfg.ssm_val_heads == 0u ||
@@ -1129,12 +1278,18 @@ int resolve_layer_weights(const ModelStore &store,
 		lw.linear_attn.out     = sout;
 	}
 
-	/* FFN: MoE vs Dense SwiGLU (or parallel Dense + MoE for Gemma 4 26B-A4B) */
+	/* Single-sublayer Mamba-2 / FullAttention blocks have no trailing FFN sublayer. */
+	if (cfg.single_sublayer_blocks && !layer_kind_is_ffn_only(lw.kind))
+		return 0;
+
+	/* FFN: MoE vs Dense SwiGLU / ReLU2 (or parallel Dense + MoE for Gemma 4 26B-A4B) */
 	const bool layer_has_moe =
-		!cfg.layer_is_moe.empty()
-			? cfg.is_moe_layer(layer_index)
-			: (cfg.is_moe() &&
-	                   (store.find_tensor(pfx + "ffn_gate_inp.weight") != nullptr));
+		cfg.single_sublayer_blocks
+			? (lw.kind == LayerKind::MoeOnly)
+			: (!cfg.layer_is_moe.empty()
+	                           ? cfg.is_moe_layer(layer_index)
+	                           : (cfg.is_moe() &&
+	                              (store.find_tensor(pfx + "ffn_gate_inp.weight") != nullptr)));
 	if (layer_has_moe) {
 		int rc = resolve_moe_weights(store, cfg, pfx, false, exp_start, exp_end, lw.moe,
 		                             manifest);
@@ -1150,8 +1305,9 @@ int resolve_layer_weights(const ModelStore &store,
 		if (!fd)
 			return -ENOENT;
 
-		const bool is_two_matrix_ffn = (cfg.encoder.ffn_act == FfnActivation::GeluExact ||
-		                                cfg.encoder.ffn_act == FfnActivation::GeluTanh);
+		const FfnActivation dense_act =
+			cfg.is_bidirectional() ? cfg.encoder.ffn_act : cfg.ffn_act;
+		const bool is_two_matrix_ffn = ffn_activation_is_non_gated(dense_act);
 		uint32_t d_ff = is_mtp_layer ? cfg.d_ff : cfg.d_ff_for_layer(layer_index);
 		/* llama.cpp phi3 and modern-bert GGUFs store fused gate+up as ffn_up.weight with 2 * d_ff rows. */
 		const bool fu_is_fused_gate_up =
@@ -1446,6 +1602,12 @@ int resolve_model_weights(const ModelStore &store,
 		return -EINVAL;
 	if (!std::isfinite(cfg.logit_scale) || cfg.logit_scale < 0.0f)
 		return -EINVAL;
+	if (!std::isfinite(cfg.residual_scale) || cfg.residual_scale <= 0.0f)
+		return -EINVAL;
+	if (!std::isfinite(cfg.ssm_dt_min) || cfg.ssm_dt_min < 0.0f ||
+	    (!std::isfinite(cfg.ssm_dt_max) && !std::isinf(cfg.ssm_dt_max)) ||
+	    (cfg.ssm_dt_max > 0.0f && cfg.ssm_dt_max < cfg.ssm_dt_min))
+		return -EINVAL;
 	if (plan.slice.experts_only && !cfg.is_moe())
 		return -EINVAL;
 
@@ -1646,15 +1808,18 @@ int resolve_model_weights(const ModelStore &store,
 				return -EINVAL;
 			out.token_type_embd = te;
 		}
-		if (const TensorView *en = store.find_tensor("token_embd_norm.weight")) {
-			if (validate_f32_vector_tensor(en, cfg.d_model) != 0)
-				return -EINVAL;
-			out.token_embd_norm = en;
-		}
-		if (const TensorView *enb = store.find_tensor("token_embd_norm.bias")) {
-			if (validate_f32_vector_tensor(enb, cfg.d_model) != 0)
-				return -EINVAL;
-			out.token_embd_norm_bias = enb;
+		/* LFM2 GGUF names its final output RMSNorm `token_embd_norm.weight`, not an input norm. */
+		if (!cfg.is_lfm2()) {
+			if (const TensorView *en = store.find_tensor("token_embd_norm.weight")) {
+				if (validate_f32_vector_tensor(en, cfg.d_model) != 0)
+					return -EINVAL;
+				out.token_embd_norm = en;
+			}
+			if (const TensorView *enb = store.find_tensor("token_embd_norm.bias")) {
+				if (validate_f32_vector_tensor(enb, cfg.d_model) != 0)
+					return -EINVAL;
+				out.token_embd_norm_bias = enb;
+			}
 		}
 	}
 
@@ -1674,6 +1839,8 @@ int resolve_model_weights(const ModelStore &store,
 		}
 		if (!loaded_head_norm) {
 			const TensorView *onorm = store.find_tensor("output_norm.weight");
+			if (!onorm && cfg.is_lfm2())
+				onorm = store.find_tensor("token_embd_norm.weight");
 			const bool optional_output_norm = plan.slice.load_mtp || cfg.is_bert();
 			if (!onorm && !optional_output_norm)
 				return -ENOENT;

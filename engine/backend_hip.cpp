@@ -1378,6 +1378,16 @@ public:
 		rc = validate_mla_support(cfg, manifest);
 		if (rc != 0)
 			return rc;
+		if (manifest.has_any_mamba2 || manifest.has_any_shortconv ||
+		    cfg.single_sublayer_blocks || cfg.has_residual_scale() ||
+		    cfg.ffn_act == FfnActivation::ReLU2 ||
+		    cfg.moe_ffn_act == FfnActivation::ReLU2 || cfg.moe_latent_size > 0u) {
+			std::fprintf(stderr,
+			             "HipBackend: Mamba-2 / ShortConv / ReLU^2 / latent MoE / "
+			             "single-sublayer / residual_scale models are not yet "
+			             "supported on HIP\n");
+			return -ENOTSUP;
+		}
 
 		rc = bind_thread();
 		if (rc != 0)
@@ -3040,6 +3050,7 @@ public:
 			return 1u;
 		case FfnActivation::SwiGlu:
 		case FfnActivation::GptOssSwiGlu:
+		case FfnActivation::ReLU2:
 			break;
 		}
 		return 2u;

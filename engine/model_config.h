@@ -59,6 +59,12 @@ enum class ArchKind : uint32_t {
 	Parakeet = 22,   /* NVIDIA Parakeet FastConformer-TDT speech-to-text */
 	Kokoro = 23,     /* Kokoro-82M StyleTTS2 + ALBERT + iSTFTNet */
 	OrpheusTts = 24, /* Orpheus-3B Llama-3.2 3B + SNAC 24 kHz audio codec */
+	NemotronH =
+		25, /* NVIDIA Nemotron-H / Nemotron-3 (single-sublayer Mamba-2 + NoPE Attn + ReLU2 MLP/MoE) */
+	Lfm2 = 26, /* Liquid AI LFM2 / LFM2.5 / LFM2-MoE (ShortConv + QK-norm GQA + SwiGLU/MoE) */
+	GraniteHybrid =
+		27, /* IBM Granite 4.0 Hybrid (Mamba-2 + NoPE/RoPE GQA + multipliers + SwiGLU/MoE) */
+	Bamba = 28, /* IBM Bamba (Mamba-2 + partial-RoPE GQA + SwiGLU) */
 };
 
 enum class FfnActivation : uint8_t {
@@ -69,13 +75,25 @@ enum class FfnActivation : uint8_t {
 	GeGluExact = 4, /* gelu_exact(gate) * up — ModernBERT */
 	GptOssSwiGlu =
 		5, /* (g' / (1 + exp(-alpha * g'))) * (u' + up_bias), g'=min(g,L), u'=clamp(u,-L,L) */
+	ReLU2 = 6, /* max(up, 0)^2 — 2-matrix non-gated squared ReLU (Nemotron-H MLP & MoE) */
 };
 
+/* True for 2-matrix non-gated FFN activations (up -> act -> down, no gate projection). */
+inline bool ffn_activation_is_non_gated(FfnActivation a)
+{
+	return a == FfnActivation::GeluExact || a == FfnActivation::GeluTanh ||
+	       a == FfnActivation::ReLU2;
+}
+
 enum class LayerKind : uint32_t {
-	FullAttention      = 0,
-	LinearAttention    = 1, /* Qwen3.5 / Qwen3.6 / Qwen3.8 Gated DeltaNet */
+	FullAttention = 0,
+	LinearAttention = 1,    /* Qwen3.5 / Qwen3.6 / Qwen3.8 Gated DeltaNet */
 	KdaLinearAttention = 2, /* GLM-5.3 Kimi Delta Attention: per-key-channel decay delta rule */
-	DsaMla             = 3, /* GLM-5.3 DeepSeek Sparse Attention over compressed latent MLA rows */
+	DsaMla = 3,    /* GLM-5.3 DeepSeek Sparse Attention over compressed latent MLA rows */
+	Mamba2 = 4,    /* Mamba-2 selective state-space mixer (Nemotron-H, Granite 4, Bamba) */
+	ShortConv = 5, /* LFM2 / LFM2.5 gated causal depthwise short convolution */
+	MlpOnly = 6,   /* Single-sublayer dense FFN block (Nemotron-H mlp, zero state) */
+	MoeOnly = 7,   /* Single-sublayer MoE block (Nemotron-H moe, zero state) */
 };
 
 /* Layer kinds that own a paged per-token attention cache (latent rows for MLA). */
@@ -84,10 +102,17 @@ inline bool layer_kind_has_kv(LayerKind k)
 	return k == LayerKind::FullAttention || k == LayerKind::DsaMla;
 }
 
-/* Layer kinds that own a fixed-size recurrent state (conv history + delta-rule matrix). */
+/* Layer kinds that own a fixed-size recurrent state (conv history and/or SSM matrix). */
 inline bool layer_kind_is_recurrent(LayerKind k)
 {
-	return k == LayerKind::LinearAttention || k == LayerKind::KdaLinearAttention;
+	return k == LayerKind::LinearAttention || k == LayerKind::KdaLinearAttention ||
+	       k == LayerKind::Mamba2 || k == LayerKind::ShortConv;
+}
+
+/* Single-sublayer FFN-only blocks with neither KV cache nor recurrent state. */
+inline bool layer_kind_is_ffn_only(LayerKind k)
+{
+	return k == LayerKind::MlpOnly || k == LayerKind::MoeOnly;
 }
 
 /* Matches upstream ggml_type numeric IDs in GGUF v2/v3 */
@@ -805,16 +830,74 @@ struct ModelConfig {
 	bool parallel_attn_ffn =
 		false; /* Shared attn_norm feeds Attn and FFN in parallel; no ffn_norm (Cohere) */
 	float logit_scale =
-		0.0f; /* > 0 && != 1: post-lm_head multiplicative logit scale (Cohere) */
+		0.0f; /* > 0 && != 1: post-lm_head multiplicative logit scale (Cohere, Granite) */
+
+	/* Mamba-2 & Short-Conv hybrid orthogonal capabilities (Nemotron-H, LFM2, Granite 4, Bamba) */
+	bool single_sublayer_blocks =
+		false; /* Each layer runs only its LayerKind sublayer (Nemotron-H) */
+	uint32_t ssm_norm_groups =
+		0u; /* Mamba-2 gated RMSNorm groups (0 -> 1; Nemotron-H sets n_groups) */
+	float ssm_norm_eps = 0.0f;       /* Mamba-2 gated RMSNorm eps (0 -> rms_norm_eps) */
+	float ssm_dt_min = 0.0f;         /* Mamba-2 lower dt clamp (0 = none) */
+	float ssm_dt_max = 0.0f;         /* Mamba-2 upper dt clamp (<= 0 = +inf / none) */
+	uint32_t shortconv_l_cache = 0u; /* LFM2 ShortConv kernel length (typically 3) */
+	uint32_t moe_latent_size =
+		0u; /* > 0: Nemotron-H MoE latent bottleneck fc1_latent_proj / fc2_latent_proj */
+	float residual_scale =
+		1.0f; /* != 1: Granite 4.0 Hybrid residual multiplier (h += scale * sub_out) */
 
 	bool uses_noaux_tc_router() const
 	{
-		return uses_mla() ||
-		       (moe_router_sigmoid && has_router_bias && !moe_router_bias_pre_gate);
+		return uses_mla() || (moe_router_sigmoid && !moe_router_bias_pre_gate &&
+		                      (has_router_bias || n_group > 1u));
 	}
 	bool has_logit_scale() const
 	{
 		return logit_scale > 0.0f && logit_scale != 1.0f;
+	}
+	bool has_residual_scale() const
+	{
+		return residual_scale != 1.0f;
+	}
+	uint32_t effective_ssm_norm_groups() const
+	{
+		return (ssm_norm_groups > 0u) ? ssm_norm_groups : 1u;
+	}
+	float effective_ssm_norm_eps() const
+	{
+		return (ssm_norm_eps > 0.0f) ? ssm_norm_eps : rms_eps;
+	}
+	bool is_nemotron_h() const
+	{
+		return arch == ArchKind::NemotronH;
+	}
+	bool is_lfm2() const
+	{
+		return arch == ArchKind::Lfm2;
+	}
+	bool is_granite_hybrid() const
+	{
+		return arch == ArchKind::GraniteHybrid;
+	}
+	bool is_bamba() const
+	{
+		return arch == ArchKind::Bamba;
+	}
+	bool has_any_mamba2() const
+	{
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			if (layer_kind(l) == LayerKind::Mamba2)
+				return true;
+		}
+		return false;
+	}
+	bool has_any_shortconv() const
+	{
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			if (layer_kind(l) == LayerKind::ShortConv)
+				return true;
+		}
+		return false;
 	}
 
 	bool is_moe() const { return n_experts > 0u; }
@@ -1094,7 +1177,16 @@ struct ModelConfig {
 				bytes += static_cast<size_t>(n_tokens) *
 					 indexer_head_dim * sizeof(float);
 			}
+		} else if (kind == LayerKind::ShortConv) {
+			const size_t conv_hist =
+				(shortconv_l_cache > 1u)
+					? static_cast<size_t>(shortconv_l_cache - 1u)
+					: 0u;
+			bytes += static_cast<size_t>(d_model) * conv_hist * sizeof(float);
+		} else if (layer_kind_is_ffn_only(kind)) {
+			/* MlpOnly / MoeOnly single-sublayer blocks hold zero KV or recurrent state. */
 		} else {
+			/* LinearAttention and Mamba2 share conv_dim=ssm_qkv_dim and S=[ssm_val_heads, ssm_val_dim, ssm_key_dim]. */
 			const size_t conv_hist = (ssm_conv_kernel > 1u)
 						 ? static_cast<size_t>(ssm_conv_kernel - 1u)
 						 : 0u;

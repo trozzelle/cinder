@@ -1050,7 +1050,9 @@ int FitqStore::load_model_config(OpenCtx &ctx, std::string *err)
 		if (rc != 0)
 			return rc;
 		JsonValue cfg_json;
-		if (json_parse(cfg_raw, cfg_json, err) != 0 || !cfg_json.is_object()) {
+		JsonParseOptions cfg_opts{};
+		cfg_opts.allow_nonfinite = true;
+		if (json_parse(cfg_raw, cfg_json, err, cfg_opts) != 0 || !cfg_json.is_object()) {
 			if (err && err->empty())
 				set_err(err, "invalid config.json in " + dir_path_);
 			return -EINVAL;
@@ -1797,7 +1799,10 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 
 			const bool is_zero_norm = hf_is_zero_centered_norm(cfg_.arch, canon);
 			if (ends_with(canon, ".ssm_a") || is_zero_norm ||
-			    ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
+			    ends_with(canon, ".ssm_dt.bias") ||
+			    ends_with(canon, ".ssm_norm.weight") || ends_with(canon, ".ssm_d") ||
+			    ends_with(canon, ".ssm_conv1d.bias") ||
+			    ends_with(canon, ".shortconv.conv.bias")) {
 				if (pr.shape.size() != 1u) {
 					set_err(err, "unexpected 1D transform rank on '" + rname + "'");
 					return -EINVAL;
@@ -1812,7 +1817,8 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 				rec.view.data    = rec.exact_src.data;
 				rec.view.nbytes  = static_cast<size_t>(pr.shape[0] * 4u);
 			} else if (ends_with(canon, ".ssm_conv1d.weight") ||
-				   ends_with(canon, ".ple_conv1d.weight")) {
+			           ends_with(canon, ".shortconv.conv.weight") ||
+			           ends_with(canon, ".ple_conv1d.weight")) {
 				if (pr.shape.size() < 2u || pr.shape.size() > 3u ||
 				    (pr.shape.size() == 3u && pr.shape[1] != 1u && pr.shape[2] != 1u)) {
 					set_err(err, "unexpected conv1d shape on '" + rname + "'");

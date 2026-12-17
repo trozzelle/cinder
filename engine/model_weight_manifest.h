@@ -107,19 +107,52 @@ struct LinearAttnWeightManifest {
 	const TensorView *out        = nullptr;
 };
 
+/* Mamba-2 selective state-space layer weights (Nemotron-H, Granite 4.0 Hybrid, Bamba). */
+struct Mamba2WeightManifest {
+	bool present = false;
+	const TensorView *in_proj = nullptr;      /* [d_model, 2*d_inner + 2*ng*ds + n_heads] */
+	const TensorView *in_proj_bias = nullptr; /* optional [in_proj_dim] */
+	const TensorView *conv1d = nullptr;       /* [d_conv, conv_dim] or [conv_dim, d_conv] */
+	const TensorView *conv1d_bias = nullptr;  /* optional [conv_dim] */
+	const TensorView *dt_bias = nullptr;      /* [n_heads] */
+	const TensorView *ssm_a = nullptr;    /* [n_heads] or [1, n_heads], stored as -exp(A_log) */
+	const TensorView *ssm_d = nullptr;    /* [n_heads] or [1, n_heads] */
+	const TensorView *norm = nullptr;     /* [d_inner] or [d_inner/g, g] */
+	const TensorView *out = nullptr;      /* [d_inner, d_model] */
+	const TensorView *out_bias = nullptr; /* optional [d_model] */
+};
+
+/* LFM2 / LFM2.5 gated causal depthwise short-convolution layer weights. */
+struct ShortConvWeightManifest {
+	bool present = false;
+	const TensorView *in_proj = nullptr;      /* [d_model, 3 * d_model] ([B | C | x]) */
+	const TensorView *in_proj_bias = nullptr; /* optional [3 * d_model] */
+	const TensorView *conv = nullptr;         /* [L_cache, d_model] or [d_model, L_cache] */
+	const TensorView *conv_bias = nullptr;    /* optional [d_model] */
+	const TensorView *out = nullptr;          /* [d_model, d_model] */
+	const TensorView *out_bias = nullptr;     /* optional [d_model] */
+};
+
 struct MoeWeightManifest {
 	bool              present              = false;
 	bool              fused_gate_up        = false;
+	bool non_gated = false; /* 2-matrix ReLU2 experts (up + down only) */
 	uint32_t          exp_start            = 0u;
 	uint32_t          exp_end              = 0u;
 	uint32_t          d_ff_expert          = 0u;
+	uint32_t latent_dim = 0u; /* 0 = d_model; > 0 = Nemotron-H latent MoE */
 	const TensorView *router               = nullptr; /* null when experts_only */
+	const TensorView *latent_down = nullptr;          /* optional [d_model, latent_dim] */
+	const TensorView *latent_down_bias = nullptr;     /* optional [latent_dim] */
+	const TensorView *latent_up = nullptr;            /* optional [latent_dim, d_model] */
+	const TensorView *latent_up_bias = nullptr;       /* optional [d_model] */
 	const TensorView *gate_up_exps         = nullptr;
 	const TensorView *gate_exps            = nullptr;
 	const TensorView *up_exps              = nullptr;
 	const TensorView *down_exps            = nullptr;
 	bool              has_shared_expert    = false;
 	bool              shared_fused_gate_up = false;
+	bool shared_non_gated = false; /* 2-matrix ReLU2 shared expert (up + down) */
 	uint32_t          d_ff_shared          = 0u;
 	const TensorView *shared_gate_up       = nullptr;
 	const TensorView *shared_gate          = nullptr;
@@ -272,6 +305,8 @@ struct LayerWeightManifest {
 	PleLayerWeightManifest   ple;
 	FullAttnWeightManifest   full_attn;
 	LinearAttnWeightManifest linear_attn;
+	Mamba2WeightManifest mamba2;
+	ShortConvWeightManifest shortconv;
 	MlaAttnWeightManifest    mla_attn;
 	KdaAttnWeightManifest    kda_attn;
 	DsaIndexerWeightManifest dsa_indexer;
@@ -331,9 +366,11 @@ struct ModelWeightManifest {
 	MtpWeightManifest                mtp;
 
 	/* Aggregate summary metadata across loaded layers & MTP */
-	bool     has_any_full    = false;
-	bool     has_any_linear  = false;
-	bool     has_any_gate    = false;
+	bool has_any_full = false;
+	bool has_any_linear = false;
+	bool has_any_mamba2 = false;
+	bool has_any_shortconv = false;
+	bool has_any_gate = false;
 	bool     has_any_moe     = false;
 	bool     has_any_shexp   = false;
 	bool     has_any_qsa     = false;

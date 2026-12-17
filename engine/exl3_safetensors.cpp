@@ -576,8 +576,11 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 
 		const bool transformed =
 			ends_with(canon, ".ssm_a") || ends_with(canon, ".ssm_conv1d.weight") ||
+			ends_with(canon, ".shortconv.conv.weight") ||
 			hf_is_zero_centered_norm(cfg.arch, canon) ||
-			ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight");
+			ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight") ||
+			ends_with(canon, ".ssm_d") || ends_with(canon, ".ssm_conv1d.bias") ||
+			ends_with(canon, ".shortconv.conv.bias");
 		if (transformed && !plane_dtype_is_float(rt.dtype)) {
 			set_err(err, "unsupported non-float dtype on transformed tensor '" + raw_name + "'");
 			return -EINVAL;
@@ -607,7 +610,8 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 		int rc = 0;
 		if (ends_with(canon, ".ssm_a")) {
 			rc = set_f32_1d(TransformKind::NegExpF32, "ssm_a");
-		} else if (ends_with(canon, ".ssm_conv1d.weight")) {
+		} else if (ends_with(canon, ".ssm_conv1d.weight") ||
+		           ends_with(canon, ".shortconv.conv.weight")) {
 			if (rt.shape.size() < 2u || rt.shape.size() > 3u) {
 				set_err(err, "unexpected conv1d shape on '" + raw_name + "'");
 				return -EINVAL;
@@ -642,7 +646,10 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.data    = rt.data;
 		} else if (hf_is_zero_centered_norm(cfg.arch, canon)) {
 			rc = set_f32_1d(TransformKind::NormAddOneF32, "RMSNorm");
-		} else if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
+		} else if (ends_with(canon, ".ssm_dt.bias") ||
+		           ends_with(canon, ".ssm_norm.weight") || ends_with(canon, ".ssm_d") ||
+		           ends_with(canon, ".ssm_conv1d.bias") ||
+		           ends_with(canon, ".shortconv.conv.bias")) {
 			rc = set_f32_1d(TransformKind::CastF32, "1D SSM tensor");
 		} else {
 			GgmlType gt = GgmlType::Unknown;
@@ -691,35 +698,8 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 		recipes_.push_back(std::move(rec));
 	}
 
-	if (find_tensor("output.weight") == nullptr)
-		cfg.tied_embeddings = true;
-	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::FullAttention) {
-			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") !=
-			    nullptr) {
-				cfg.has_qk_norm = true;
-				if (cfg.arch == ArchKind::Cohere)
-					cfg.qk_norm_per_head_layernorm = true;
-			}
-			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
-				const uint64_t q_out  = qv->dims[1];
-				const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) *
-				                        cfg.head_dim_for_layer(l);
-				if (q_out == base_q * 2u)
-					cfg.has_attn_output_gate = true;
-				else if (q_out == base_q)
-					cfg.has_attn_output_gate = false;
-			}
-			break;
-		}
-	}
-	if (cfg.n_mtp_layers > 0u) {
-		const std::string mtp_pfx = "blk." + std::to_string(cfg.n_layers) + ".";
-		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
-			cfg.n_mtp_layers = 0u;
-	}
-	hf_reconcile_gptoss_moe_layout(
-		[this](const std::string &name) { return find_tensor(name); }, cfg);
+	hf_reconcile_model_config([this](const std::string &name) { return find_tensor(name); },
+	                          cfg);
 
 	return 0;
 }

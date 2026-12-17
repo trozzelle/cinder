@@ -1734,6 +1734,10 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 	case ArchKind::Bert:
 	case ArchKind::ModernBert:
 	case ArchKind::Gemma3:
+	case ArchKind::NemotronH:
+	case ArchKind::Lfm2:
+	case ArchKind::GraniteHybrid:
+	case ArchKind::Bamba:
 		/*
 		 * DeepSeek-V3, GLM-4.7, GLM-5.3 and Kimi-K2 ship different chat templates under
 		 * their architectures: callers render the checkpoint's own template, the raw
@@ -2297,7 +2301,9 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 	std::string cfg_raw;
 	if (read_text_file(join_path(dir_path, "config.json"), cfg_raw)) {
 		JsonValue cfg;
-		if (json_parse(cfg_raw, cfg, nullptr) == 0 && cfg.is_object()) {
+		JsonParseOptions cfg_opts{};
+		cfg_opts.allow_nonfinite = true;
+		if (json_parse(cfg_raw, cfg, nullptr, cfg_opts) == 0 && cfg.is_object()) {
 			scan_eos(cfg);
 			if (const JsonValue *tc = cfg.find("text_config"); tc && tc->is_object())
 				scan_eos(*tc);
@@ -2389,6 +2395,10 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Qwen3Tts:
 	case ArchKind::Kokoro:
 	case ArchKind::OrpheusTts:
+	case ArchKind::NemotronH:
+	case ArchKind::Lfm2:
+	case ArchKind::GraniteHybrid:
+	case ArchKind::Bamba:
 		return ToolCallFormat::None;
 	}
 	return ToolCallFormat::None;

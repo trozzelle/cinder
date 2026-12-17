@@ -64,6 +64,11 @@ inline float gelu_tanh_f32(float x)
 	return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + kCoeff * x * x * x)));
 }
 
+inline float relu2_f32(float x)
+{
+	return (x > 0.0f) ? (x * x) : 0.0f;
+}
+
 inline void apply_logit_scale(float *data, size_t count, float scale)
 {
 	if (!(scale > 0.0f) || scale == 1.0f)
@@ -182,7 +187,7 @@ struct CpuLayerWeights {
 	std::vector<float> indexer_q_norm; /* [indexer_head_dim] */
 	std::vector<float> indexer_k_norm; /* [indexer_head_dim] */
 
-	/* LinearAttention (Qwen3.5/3.6/3.8 Gated DeltaNet) weights */
+	/* LinearAttention (Qwen3.5/3.6/3.8 Gated DeltaNet) & Mamba-2 (kind == Mamba2) weights */
 	TensorView         attn_qkv;
 	TensorView         attn_gate;
 	TensorView         ssm_alpha;
@@ -191,7 +196,20 @@ struct CpuLayerWeights {
 	std::vector<float> ssm_dt_bias;
 	std::vector<float> ssm_a;
 	std::vector<float> ssm_conv1d_w; /* [ssm_qkv_dim, ssm_conv_kernel] */
-	std::vector<float> ssm_norm_w;   /* [ssm_val_dim] */
+	std::vector<float> ssm_norm_w;   /* [ssm_val_dim] (DeltaNet) or [ssm_inner_dim] (Mamba-2) */
+	TensorView ssm_in;               /* Mamba-2: [d_model, d_inner + d_conv_in + n_heads] */
+	std::vector<float> ssm_in_bias;  /* Mamba-2 optional */
+	std::vector<float> ssm_conv1d_bias; /* Mamba-2 optional [d_conv_in] */
+	std::vector<float> ssm_d;           /* Mamba-2 [n_heads] */
+	std::vector<float> ssm_out_bias;    /* Mamba-2 optional [d_model] */
+
+	/* ShortConv (LFM2/LFM2.5, kind == ShortConv) weights */
+	TensorView shortconv_in;                /* [d_model, 3 * d_model] */
+	std::vector<float> shortconv_in_bias;   /* optional [3 * d_model] */
+	std::vector<float> shortconv_conv_w;    /* [d_model, shortconv_l_cache] */
+	std::vector<float> shortconv_conv_bias; /* optional [d_model] */
+	TensorView shortconv_out;               /* [d_model, d_model] */
+	std::vector<float> shortconv_out_bias;  /* optional [d_model] */
 
 	/* KDA linear attention (kind == KdaLinearAttention): q / k / v / output reuse attn_q / attn_k / attn_v / attn_output */
 	TensorView         kda_f_a;      /* decay gate: [d_model, head_dim] */
@@ -213,8 +231,9 @@ struct CpuLayerWeights {
 	std::vector<float> dsa_k_norm_b; /* [head_dim], empty when the checkpoint has no bias */
 	std::vector<float> dsa_ape;      /* [kpool][head_dim] */
 
-	/* Dense FFN (SwiGLU, 2-matrix GELU, or fused GeGLU) */
+	/* Dense FFN (SwiGLU, 2-matrix GELU/ReLU^2, or fused GeGLU/SwiGLU) */
 	bool has_fused_gate_up = false;
+	bool has_gate = true;
 	TensorView ffn_gate;
 	TensorView ffn_up;
 	TensorView ffn_gate_up;
@@ -226,19 +245,26 @@ struct CpuLayerWeights {
 	/* MoE FFN (when is_moe) */
 	TensorView ffn_gate_inp;      /* [d_model, n_experts] */
 	std::vector<float> router_bias; /* [n_experts] noaux_tc score correction; empty when absent */
-	TensorView ffn_gate_exps;     /* [d_model, d_ff_expert, n_experts] */
-	TensorView ffn_up_exps;       /* [d_model, d_ff_expert, n_experts] */
-	TensorView ffn_gate_up_exps;  /* [d_model, 2 * d_ff_expert, n_experts] */
+	TensorView ffn_gate_exps;       /* [d_in, d_ff_expert, n_experts] */
+	TensorView ffn_up_exps;         /* [d_in, d_ff_expert, n_experts] */
+	TensorView ffn_gate_up_exps;    /* [d_in, 2 * d_ff_expert, n_experts] */
 	bool       fused_gate_up_exps = false;
-	TensorView ffn_down_exps;     /* [d_ff_expert, d_model, n_experts] */
+	bool moe_non_gated = false; /* true: 2-matrix up + down (ReLU^2) */
+	TensorView ffn_down_exps;   /* [d_ff_expert, d_in, n_experts] */
 	uint32_t   d_ff_expert        = 0u;
+	uint32_t moe_latent_dim = 0u; /* > 0: Nemotron-H latent MoE bottleneck */
+	TensorView ffn_latent_down;   /* [d_model, moe_latent_dim] */
+	std::vector<float> ffn_latent_down_bias;
+	TensorView ffn_latent_up; /* [moe_latent_dim, d_model] */
+	std::vector<float> ffn_latent_up_bias;
 	std::vector<float> ffn_gate_up_exps_bias; /* [n_experts * 2 * d_ff_expert] (optional) */
 	std::vector<float> ffn_gate_exps_bias;    /* [n_experts * d_ff_expert] (optional) */
 	std::vector<float> ffn_up_exps_bias;      /* [n_experts * d_ff_expert] (optional) */
-	std::vector<float> ffn_down_exps_bias;    /* [n_experts * d_model] (optional) */
+	std::vector<float> ffn_down_exps_bias;    /* [n_experts * d_in] (optional) */
 
 	/* MoE Shared Expert */
 	bool               has_shared_expert = false;
+	bool shared_non_gated = false;
 	std::vector<float> ffn_gate_inp_shexp; /* [d_model] */
 	TensorView         ffn_gate_shexp;     /* [d_model, d_ff_shared] */
 	TensorView         ffn_up_shexp;       /* [d_model, d_ff_shared] */
@@ -554,9 +580,20 @@ public:
 					ld.head_dim = cfg_.uses_mla() ? cfg_.mla.kv_row_elems()
 					                              : cfg_.head_dim_for_layer(gl);
 					ld.kv_source_layer = cfg_.kv_source_layer(gl);
-					if (lw.kind == LayerKind::LinearAttention) {
+					if (lw.kind == LayerKind::LinearAttention ||
+					    lw.kind == LayerKind::Mamba2) {
 						ld.conv_bytes = conv_b;
 						ld.s_elems    = s_b / sizeof(float);
+					} else if (lw.kind == LayerKind::ShortConv) {
+						const size_t sc_hist =
+							(cfg_.shortconv_l_cache > 1u)
+								? static_cast<size_t>(
+									  cfg_.shortconv_l_cache -
+									  1u)
+								: 0u;
+						ld.conv_bytes = static_cast<size_t>(cfg_.d_model) *
+						                sc_hist * sizeof(float);
+						ld.s_elems = 0u;
 					} else if (lw.kind == LayerKind::KdaLinearAttention) {
 						ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
 						ld.s_elems    = cfg_.glm5.kda.delta_state_elems();
@@ -2248,6 +2285,10 @@ public:
 		const uint32_t d = cfg_.d_model;
 		split_local_out_.assign(static_cast<size_t>(n_tokens) * d, 0.0f);
 
+		if (cfg_.single_sublayer_blocks && !layer_kind_is_ffn_only(lw.kind)) {
+			/* Mixer-only single-sublayer block already added its residual in begin. */
+			return 0;
+		}
 		if (lw.is_moe) {
 			run_moe_routed_subset(lw, split_x_norm_.data(), n_tokens,
 					      split_exp_ids_.data(), split_exp_weights_.data(),
@@ -2324,13 +2365,14 @@ public:
 			}
 			for (size_t i = 0; i < n_elems; i++)
 				hidden_[i] += split_local_out_[i];
-		} else {
+		} else if (!cfg_.single_sublayer_blocks || layer_kind_is_ffn_only(lw.kind)) {
 			if (cfg_.has_post_norms && !lw.ffn_post_norm_w.empty()) {
 				rmsnorm_rows(split_local_out_.data(), lw.ffn_post_norm_w.data(),
 				             split_local_out_.data(), n_tokens, d, cfg_.rms_eps);
 			}
+			const float res_scale = cfg_.residual_scale;
 			for (size_t i = 0; i < n_elems; i++)
-				hidden_[i] += split_local_out_[i];
+				hidden_[i] += res_scale * split_local_out_[i];
 		}
 		if (lw.has_gemma4_ple)
 			apply_gemma4_ple_layer(layer - layer_start_, lw, n_tokens, split_batched_);
@@ -3030,6 +3072,8 @@ private:
 						return -EINVAL;
 					}
 				}
+				if (op.bytes == 0u)
+					continue;
 				if (!dev_ptr || op.dev_byte_offset > dev_cap ||
 				    op.bytes > dev_cap - op.dev_byte_offset)
 					return -EINVAL;
@@ -3167,10 +3211,19 @@ private:
 		case LayerKind::KdaLinearAttention:
 			return run_kda_attention(lw, st, x_norm.data(), n_tokens, block_out.data(), record_history);
 		case LayerKind::LinearAttention:
-			break;
+			return run_linear_attention(lw, st, x_norm.data(), n_tokens,
+			                            block_out.data(), record_history);
+		case LayerKind::Mamba2:
+			return run_mamba2_layer(lw, st, x_norm.data(), n_tokens, block_out.data(),
+			                        record_history);
+		case LayerKind::ShortConv:
+			return run_shortconv_layer(lw, st, x_norm.data(), n_tokens,
+			                           block_out.data(), record_history);
+		case LayerKind::MlpOnly:
+		case LayerKind::MoeOnly:
+			return 0;
 		}
-		return run_linear_attention(lw, st, x_norm.data(), n_tokens,
-					    block_out.data(), record_history);
+		return -EINVAL;
 	}
 
 	int run_layer_attn_batched(size_t idx,
@@ -3232,6 +3285,16 @@ private:
 			case LayerKind::LinearAttention:
 				rc = run_linear_attention(lw, st, xi, 1u, oi, false);
 				break;
+			case LayerKind::Mamba2:
+				rc = run_mamba2_layer(lw, st, xi, 1u, oi, false);
+				break;
+			case LayerKind::ShortConv:
+				rc = run_shortconv_layer(lw, st, xi, 1u, oi, false);
+				break;
+			case LayerKind::MlpOnly:
+			case LayerKind::MoeOnly:
+				rc = 0;
+				break;
 			}
 			if (rc != 0)
 				return rc;
@@ -3248,15 +3311,31 @@ private:
 					 std::vector<float> &inject)
 	{
 		const uint32_t d = cfg_.d_model;
-		if (lw.uses_mhc) {
-			layer_post(hidden_.data(), block_out.data(), inject.data(), n_tokens);
-		} else {
-			if (cfg_.has_post_norms && !lw.attn_post_norm_w.empty()) {
-				rmsnorm_rows(block_out.data(), lw.attn_post_norm_w.data(),
-				             block_out.data(), n_tokens, d, cfg_.rms_eps);
+		const float res_scale = cfg_.residual_scale;
+		if (!layer_kind_is_ffn_only(lw.kind)) {
+			if (lw.uses_mhc) {
+				layer_post(hidden_.data(), block_out.data(), inject.data(),
+				           n_tokens);
+			} else {
+				if (cfg_.has_post_norms && !lw.attn_post_norm_w.empty()) {
+					rmsnorm_rows(block_out.data(), lw.attn_post_norm_w.data(),
+					             block_out.data(), n_tokens, d, cfg_.rms_eps);
+				}
+				for (size_t i = 0; i < block_out.size(); i++)
+					hidden_[i] += res_scale * block_out[i];
 			}
-			for (size_t i = 0; i < block_out.size(); i++)
-				hidden_[i] += block_out[i];
+		}
+
+		if (cfg_.single_sublayer_blocks && !layer_kind_is_ffn_only(lw.kind)) {
+			if (lw.has_gemma4_ple)
+				apply_gemma4_ple_layer(layer - layer_start_, lw, n_tokens, batched);
+			if (lw.layer_output_scale != 1.0f) {
+				const size_t total =
+					static_cast<size_t>(n_tokens) * cfg_.residual_dim();
+				for (size_t i = 0u; i < total; i++)
+					hidden_[i] *= lw.layer_output_scale;
+			}
+			return;
 		}
 
 		if (cfg_.moe_parallel_dense && lw.is_moe) {
@@ -3293,7 +3372,7 @@ private:
 			for (size_t i = 0u; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
 		} else {
-			if (!cfg_.parallel_attn_ffn) {
+			if (!cfg_.parallel_attn_ffn && !layer_kind_is_ffn_only(lw.kind)) {
 				if (lw.uses_mhc) {
 					inject.resize(static_cast<size_t>(n_tokens) *
 					              hc_inject_width());
@@ -3333,7 +3412,7 @@ private:
 					             block_out.data(), n_tokens, d, cfg_.rms_eps);
 				}
 				for (size_t i = 0; i < block_out.size(); i++)
-					hidden_[i] += block_out[i];
+					hidden_[i] += res_scale * block_out[i];
 			}
 		}
 
@@ -3522,25 +3601,38 @@ private:
 	                           size_t route_offset, bool wire_f32, uint32_t *out_remote_active)
 	{
 		const uint32_t d = cfg_.d_model;
+		const float res_scale = cfg_.residual_scale;
 
-		if (lw.uses_mhc) {
-			layer_post(hidden_.data(), block_out.data(), attn_inject.data(), n_tokens);
-		} else {
-			if (cfg_.has_post_norms && !lw.attn_post_norm_w.empty()) {
-				std::vector<float> attn_normed(block_out.size());
-				rmsnorm_rows(block_out.data(), lw.attn_post_norm_w.data(),
-				             attn_normed.data(), n_tokens, d, cfg_.rms_eps);
-				for (size_t i = 0; i < attn_normed.size(); i++)
-					hidden_[i] += attn_normed[i];
+		if (!layer_kind_is_ffn_only(lw.kind)) {
+			if (lw.uses_mhc) {
+				layer_post(hidden_.data(), block_out.data(), attn_inject.data(),
+				           n_tokens);
 			} else {
-				for (size_t i = 0; i < block_out.size(); i++)
-					hidden_[i] += block_out[i];
+				if (cfg_.has_post_norms && !lw.attn_post_norm_w.empty()) {
+					std::vector<float> attn_normed(block_out.size());
+					rmsnorm_rows(block_out.data(), lw.attn_post_norm_w.data(),
+					             attn_normed.data(), n_tokens, d, cfg_.rms_eps);
+					for (size_t i = 0; i < attn_normed.size(); i++)
+						hidden_[i] += res_scale * attn_normed[i];
+				} else {
+					for (size_t i = 0; i < block_out.size(); i++)
+						hidden_[i] += res_scale * block_out[i];
+				}
 			}
 		}
 		h_nextn_tokens_ = 0u;
 
+		if (cfg_.single_sublayer_blocks && !layer_kind_is_ffn_only(lw.kind)) {
+			split_ffn_inject_.clear();
+			split_x_norm_.clear();
+			*out_remote_active = 0u;
+			split_layer_ = layer;
+			split_n_tokens_ = n_tokens;
+			return 0;
+		}
+
 		/* Pre-FFN norm / mHC mix saved for local + remote experts */
-		if (cfg_.parallel_attn_ffn) {
+		if (cfg_.parallel_attn_ffn || layer_kind_is_ffn_only(lw.kind)) {
 			split_ffn_inject_.clear();
 			split_x_norm_ = attn_x_norm;
 		} else {
@@ -3798,6 +3890,8 @@ private:
 		case FfnActivation::GeluTanh:
 		case FfnActivation::GeGluTanh:
 			return encoder_gelu_tanh(x);
+		case FfnActivation::ReLU2:
+			return relu2_f32(x);
 		}
 		return x;
 	}
@@ -4592,7 +4686,14 @@ private:
 		const TensorView *de = materialize_view(store, m.down_exps);
 		if (!de)
 			return -EIO;
-		if (m.fused_gate_up) {
+		lw.moe_non_gated = m.non_gated;
+		if (m.non_gated) {
+			const TensorView *ue = materialize_view(store, m.up_exps);
+			if (!ue)
+				return -EIO;
+			lw.ffn_up_exps = *ue;
+			lw.fused_gate_up_exps = false;
+		} else if (m.fused_gate_up) {
 			const TensorView *gup = materialize_view(store, m.gate_up_exps);
 			if (!gup)
 				return -EIO;
@@ -4609,6 +4710,27 @@ private:
 		}
 		lw.ffn_down_exps = *de;
 		lw.d_ff_expert   = m.d_ff_expert;
+		lw.moe_latent_dim = m.latent_dim;
+		if (m.latent_dim > 0u) {
+			const TensorView *ld = materialize_view(store, m.latent_down);
+			const TensorView *lu = materialize_view(store, m.latent_up);
+			if (!ld || !lu)
+				return -EIO;
+			lw.ffn_latent_down = *ld;
+			lw.ffn_latent_up = *lu;
+			if (m.latent_down_bias) {
+				int rc = load_f32_vec(store, m.latent_down_bias,
+				                      lw.ffn_latent_down_bias);
+				if (rc != 0)
+					return rc;
+			}
+			if (m.latent_up_bias) {
+				int rc = load_f32_vec(store, m.latent_up_bias,
+				                      lw.ffn_latent_up_bias);
+				if (rc != 0)
+					return rc;
+			}
+		}
 		lw.is_moe        = true;
 
 		if (m.gate_up_exps_bias) {
@@ -4672,7 +4794,13 @@ private:
 		}
 
 		if (m.has_shared_expert) {
-			if (m.shared_fused_gate_up) {
+			lw.shared_non_gated = m.shared_non_gated;
+			if (m.shared_non_gated) {
+				const TensorView *su = materialize_view(store, m.shared_up);
+				if (!su)
+					return -EIO;
+				lw.ffn_up_shexp = *su;
+			} else if (m.shared_fused_gate_up) {
 				const TensorView *sgu = materialize_view(store, m.shared_gate_up);
 				if (!sgu)
 					return -EIO;
@@ -4889,7 +5017,53 @@ private:
 				lw.has_qsa   = true;
 				lw.qsa_kpool = m.full_attn.qsa.kpool;
 			}
-		} else {
+		} else if (m.mamba2.present) {
+			const TensorView *sin = materialize_view(store, m.mamba2.in_proj);
+			const TensorView *sout = materialize_view(store, m.mamba2.out);
+			const TensorView *conv = materialize_view(store, m.mamba2.conv1d);
+			if (!sin || !sout || !conv)
+				return -EIO;
+			lw.ssm_in = *sin;
+			lw.ssm_out = *sout;
+			if ((rc = load_f32_vec(store, m.mamba2.dt_bias, lw.ssm_dt_bias)) != 0 ||
+			    (rc = load_f32_vec(store, m.mamba2.ssm_a, lw.ssm_a)) != 0 ||
+			    (rc = load_f32_vec(store, m.mamba2.ssm_d, lw.ssm_d)) != 0 ||
+			    (rc = load_f32_vec(store, m.mamba2.norm, lw.ssm_norm_w)) != 0 ||
+			    load_conv1d_weight_f32(conv, cfg_.ssm_conv_kernel, cfg_.ssm_qkv_dim,
+			                           lw.ssm_conv1d_w) != 0)
+				return -EINVAL;
+			if (m.mamba2.in_proj_bias &&
+			    (rc = load_f32_vec(store, m.mamba2.in_proj_bias, lw.ssm_in_bias)) != 0)
+				return rc;
+			if (m.mamba2.conv1d_bias && (rc = load_f32_vec(store, m.mamba2.conv1d_bias,
+			                                               lw.ssm_conv1d_bias)) != 0)
+				return rc;
+			if (m.mamba2.out_bias &&
+			    (rc = load_f32_vec(store, m.mamba2.out_bias, lw.ssm_out_bias)) != 0)
+				return rc;
+		} else if (m.shortconv.present) {
+			const TensorView *scin = materialize_view(store, m.shortconv.in_proj);
+			const TensorView *scout = materialize_view(store, m.shortconv.out);
+			const TensorView *conv = materialize_view(store, m.shortconv.conv);
+			if (!scin || !scout || !conv)
+				return -EIO;
+			lw.shortconv_in = *scin;
+			lw.shortconv_out = *scout;
+			if (load_conv1d_weight_f32(conv, cfg_.shortconv_l_cache, cfg_.d_model,
+			                           lw.shortconv_conv_w) != 0)
+				return -EINVAL;
+			if (m.shortconv.in_proj_bias &&
+			    (rc = load_f32_vec(store, m.shortconv.in_proj_bias,
+			                       lw.shortconv_in_bias)) != 0)
+				return rc;
+			if (m.shortconv.conv_bias &&
+			    (rc = load_f32_vec(store, m.shortconv.conv_bias,
+			                       lw.shortconv_conv_bias)) != 0)
+				return rc;
+			if (m.shortconv.out_bias && (rc = load_f32_vec(store, m.shortconv.out_bias,
+			                                               lw.shortconv_out_bias)) != 0)
+				return rc;
+		} else if (m.kind == LayerKind::LinearAttention) {
 			if (m.linear_attn.fused_qkvz) {
 				const TensorView *qkvz = materialize_view(store, m.linear_attn.qkvz);
 				if (!qkvz)
@@ -4932,6 +5106,8 @@ private:
 			    load_conv1d_weight_f32(conv, cfg_.ssm_conv_kernel, cfg_.ssm_qkv_dim,
 						   lw.ssm_conv1d_w) != 0)
 				return -EINVAL;
+		} else if (!layer_kind_is_ffn_only(m.kind)) {
+			return -EINVAL;
 		}
 
 		lw.is_moe = false;
@@ -4940,7 +5116,7 @@ private:
 				return rc;
 		}
 
-		if (!m.moe.present || cfg_.moe_parallel_dense) {
+		if (m.dense_ffn.down != nullptr) {
 			const TensorView *fd = materialize_view(store, m.dense_ffn.down);
 			if (!fd)
 				return -EIO;
@@ -4951,6 +5127,7 @@ private:
 				if (!fgu)
 					return -EIO;
 				lw.has_fused_gate_up = true;
+				lw.has_gate = true;
 				lw.ffn_gate_up = *fgu;
 				if (m.dense_ffn.gate_up_bias &&
 				    (rc = load_f32_vec(store, m.dense_ffn.gate_up_bias,
@@ -4961,6 +5138,7 @@ private:
 				if (!fu)
 					return -EIO;
 				lw.ffn_up = *fu;
+				lw.has_gate = (m.dense_ffn.gate != nullptr);
 				if (m.dense_ffn.gate) {
 					const TensorView *fg =
 						materialize_view(store, m.dense_ffn.gate);
@@ -5070,16 +5248,29 @@ private:
 				st.dsa_pool.assign((static_cast<size_t>(max_seq / dp.kpool) + 1u) * dp.head_dim, 0.0f);
 				st.dsa_pooled = 0u;
 			}
-		} else {
-			const bool kda = lw.kind == LayerKind::KdaLinearAttention;
-			const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-						 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-						 : 0u;
-			const size_t conv_elems = kda ? cfg_.glm5.kda.conv_state_elems()
-						      : static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
-			const size_t s_elems = kda ? cfg_.glm5.kda.delta_state_elems()
-						   : static_cast<size_t>(cfg_.ssm_val_heads) *
-							     cfg_.ssm_key_dim * cfg_.ssm_val_dim;
+		} else if (layer_kind_is_recurrent(lw.kind)) {
+			size_t conv_elems = 0u;
+			size_t s_elems = 0u;
+			if (lw.kind == LayerKind::KdaLinearAttention) {
+				conv_elems = cfg_.glm5.kda.conv_state_elems();
+				s_elems = cfg_.glm5.kda.delta_state_elems();
+			} else if (lw.kind == LayerKind::ShortConv) {
+				const size_t sc_hist =
+					(cfg_.shortconv_l_cache > 1u)
+						? static_cast<size_t>(cfg_.shortconv_l_cache - 1u)
+						: 0u;
+				conv_elems = static_cast<size_t>(cfg_.d_model) * sc_hist;
+				s_elems = 0u;
+			} else {
+				/* LinearAttention & Mamba2 */
+				const size_t conv_hist =
+					(cfg_.ssm_conv_kernel > 1u)
+						? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
+						: 0u;
+				conv_elems = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
+				s_elems = static_cast<size_t>(cfg_.ssm_val_heads) *
+				          cfg_.ssm_key_dim * cfg_.ssm_val_dim;
+			}
 			const size_t s_bytes = recurrent_state_bytes(live_state_fmt, s_elems);
 			st.conv_state.assign(conv_elems, 0.0f);
 			st.delta_s.assign(s_bytes, 0u);
@@ -5090,6 +5281,12 @@ private:
 				st.snap_conv_state.clear();
 				st.snap_delta_s.clear();
 			}
+		} else {
+			/* MlpOnly / MoeOnly: stateless */
+			st.conv_state.clear();
+			st.delta_s.clear();
+			st.snap_conv_state.clear();
+			st.snap_delta_s.clear();
 		}
 
 		if (lw.has_ple) {
@@ -6806,7 +7003,223 @@ private:
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Dense SwiGLU & MoE FFN                                             */
+	/* Mamba-2 (Nemotron-H, Granite 4.0 Hybrid, Bamba)                    */
+	/* ------------------------------------------------------------------ */
+
+	int run_mamba2_layer(const CpuLayerWeights &lw, CpuLayerState &st, const float *x_norm,
+	                     uint32_t n_tokens, float *out_proj, bool record_history) const
+	{
+		const uint32_t d_inner = cfg_.ssm_inner_dim;
+		const uint32_t n_heads = cfg_.ssm_val_heads;
+		const uint32_t head_dim = cfg_.ssm_val_dim;
+		const uint32_t n_groups = cfg_.ssm_key_heads;
+		const uint32_t d_state = cfg_.ssm_key_dim;
+		const uint32_t d_conv_in = cfg_.ssm_qkv_dim;
+		const uint32_t conv_k = cfg_.ssm_conv_kernel;
+		const uint32_t conv_hist = (conv_k > 1u) ? (conv_k - 1u) : 0u;
+		const uint32_t in_proj_dim = d_inner + d_conv_in + n_heads;
+		const uint32_t h_per_g = (n_groups > 0u) ? (n_heads / n_groups) : 1u;
+		const uint32_t norm_groups = cfg_.effective_ssm_norm_groups();
+		const uint32_t group_size = (norm_groups > 0u) ? (d_inner / norm_groups) : d_inner;
+		const float norm_eps = cfg_.effective_ssm_norm_eps();
+		const float dt_min = cfg_.ssm_dt_min;
+		const float dt_max = cfg_.ssm_dt_max;
+		const bool has_cbias = (lw.ssm_conv1d_bias.size() == d_conv_in);
+
+		std::vector<float> proj(static_cast<size_t>(n_tokens) * in_proj_dim);
+		matmul(x_norm, n_tokens, lw.ssm_in,
+		       lw.ssm_in_bias.empty() ? nullptr : &lw.ssm_in_bias, proj.data());
+
+		std::vector<float> xbc_conv(d_conv_in);
+		std::vector<float> y_step(d_inner);
+		std::vector<float> y_out(static_cast<size_t>(n_tokens) * d_inner);
+
+		const RecurrentStateFormat s_fmt = state_coord_.live_state_format();
+		const bool s_is_bf16 = (s_fmt == RecurrentStateFormat::Bf16);
+		const size_t s_h_elems = static_cast<size_t>(head_dim) * d_state;
+		std::vector<float> s_head_f32;
+		if (s_is_bf16)
+			s_head_f32.resize(s_h_elems);
+
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *pt = proj.data() + static_cast<size_t>(t) * in_proj_dim;
+			const float *z_t = pt;
+			const float *xbc_t = pt + d_inner;
+			const float *dt_raw = xbc_t + d_conv_in;
+
+			/* 1. Depthwise causal conv1d + rolling state update + SiLU */
+			for (uint32_t c = 0u; c < d_conv_in; c++) {
+				const float *wc =
+					lw.ssm_conv1d_w.data() + static_cast<size_t>(c) * conv_k;
+				float acc = has_cbias ? lw.ssm_conv1d_bias[c] : 0.0f;
+				if (conv_hist > 0u) {
+					float *cs = st.conv_state.data() +
+					            static_cast<size_t>(c) * conv_hist;
+					for (uint32_t m = 0u; m < conv_hist; m++)
+						acc += cs[m] * wc[m];
+					acc += xbc_t[c] * wc[conv_hist];
+					for (uint32_t m = 0u; m + 1u < conv_hist; m++)
+						cs[m] = cs[m + 1u];
+					cs[conv_hist - 1u] = xbc_t[c];
+				} else {
+					acc += xbc_t[c] * wc[0];
+				}
+				xbc_conv[c] = silu_f32(acc);
+			}
+
+			const float *x_all = xbc_conv.data();
+			const float *B_all = xbc_conv.data() + d_inner;
+			const float *C_all = B_all + static_cast<size_t>(n_groups) * d_state;
+
+			/* 2. Per-head scalar-decay state-space recurrence */
+			for (uint32_t h = 0u; h < n_heads; h++) {
+				const uint32_t g = (h_per_g > 0u) ? (h / h_per_g) : 0u;
+				const float *x_h = x_all + static_cast<size_t>(h) * head_dim;
+				const float *B_g = B_all + static_cast<size_t>(g) * d_state;
+				const float *C_g = C_all + static_cast<size_t>(g) * d_state;
+				float *y_h = y_step.data() + static_cast<size_t>(h) * head_dim;
+
+				const float dt_in = dt_raw[h] + lw.ssm_dt_bias[h];
+				float dt = (dt_in > 20.0f) ? dt_in : std::log1pf(std::expf(dt_in));
+				if (dt < dt_min)
+					dt = dt_min;
+				if (dt_max > 0.0f && dt > dt_max)
+					dt = dt_max;
+				const float dA = std::expf(dt * lw.ssm_a[h]);
+				const float D_h = lw.ssm_d[h];
+
+				float *S = nullptr;
+				uint8_t *s_raw_head =
+					st.delta_s.data() +
+					recurrent_state_bytes(s_fmt,
+				                              static_cast<size_t>(h) * s_h_elems);
+				if (s_is_bf16) {
+					convert_recurrent_state(
+						RecurrentStateFormat::Bf16, s_raw_head,
+						RecurrentStateFormat::Fp32,
+						reinterpret_cast<uint8_t *>(s_head_f32.data()),
+						s_h_elems);
+					S = s_head_f32.data();
+				} else {
+					S = reinterpret_cast<float *>(s_raw_head);
+				}
+
+				for (uint32_t di = 0u; di < head_dim; di++) {
+					const float x_d = x_h[di];
+					const float dt_x = dt * x_d;
+					float *Srow = S + static_cast<size_t>(di) * d_state;
+					float acc = 0.0f;
+					for (uint32_t n = 0u; n < d_state; n++) {
+						const float sn = dA * Srow[n] + dt_x * B_g[n];
+						Srow[n] = sn;
+						acc += sn * C_g[n];
+					}
+					y_h[di] = acc + D_h * x_d;
+				}
+
+				if (s_is_bf16) {
+					convert_recurrent_state(RecurrentStateFormat::Fp32,
+					                        reinterpret_cast<const uint8_t *>(
+									s_head_f32.data()),
+					                        RecurrentStateFormat::Bf16,
+					                        s_raw_head, s_h_elems);
+				}
+			}
+
+			/* 3. Post-gate grouped RMSNorm: rmsnorm_grouped(y * silu(z)) * ssm_norm_w */
+			float *yo_t = y_out.data() + static_cast<size_t>(t) * d_inner;
+			for (uint32_t i = 0u; i < d_inner; i++)
+				yo_t[i] = y_step[i] * silu_f32(z_t[i]);
+			for (uint32_t grp = 0u; grp < norm_groups; grp++) {
+				const size_t base = static_cast<size_t>(grp) * group_size;
+				float ss = 0.0f;
+				for (uint32_t j = 0u; j < group_size; j++)
+					ss += yo_t[base + j] * yo_t[base + j];
+				const float inv =
+					1.0f /
+					std::sqrtf(ss / static_cast<float>(group_size) + norm_eps);
+				for (uint32_t j = 0u; j < group_size; j++)
+					yo_t[base + j] =
+						yo_t[base + j] * inv * lw.ssm_norm_w[base + j];
+			}
+
+			/* Save post-token recurrent snapshot into history ring */
+			if (record_history) {
+				const uint32_t slot = st.hist_ssm_cursor;
+				if (slot < st.hist_conv_state.size()) {
+					st.hist_conv_state[slot] = st.conv_state;
+					st.hist_delta_s[slot] = st.delta_s;
+				}
+				st.hist_ssm_cursor = slot + 1u;
+			}
+		}
+
+		matmul(y_out.data(), n_tokens, lw.ssm_out,
+		       lw.ssm_out_bias.empty() ? nullptr : &lw.ssm_out_bias, out_proj);
+		return 0;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* ShortConv (Liquid LFM2 / LFM2.5 / LFM2-MoE)                        */
+	/* ------------------------------------------------------------------ */
+
+	int run_shortconv_layer(const CpuLayerWeights &lw, CpuLayerState &st, const float *x_norm,
+	                        uint32_t n_tokens, float *out_proj, bool record_history) const
+	{
+		const uint32_t d = cfg_.d_model;
+		const uint32_t conv_k = cfg_.shortconv_l_cache;
+		const uint32_t conv_hist = (conv_k > 1u) ? (conv_k - 1u) : 0u;
+		const bool has_cbias = (lw.shortconv_conv_bias.size() == d);
+
+		std::vector<float> bcx(static_cast<size_t>(n_tokens) * 3u * d);
+		matmul(x_norm, n_tokens, lw.shortconv_in,
+		       lw.shortconv_in_bias.empty() ? nullptr : &lw.shortconv_in_bias, bcx.data());
+
+		std::vector<float> y_out(static_cast<size_t>(n_tokens) * d);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *row = bcx.data() + static_cast<size_t>(t) * 3u * d;
+			const float *B_t = row;
+			const float *C_t = row + d;
+			const float *x_t = row + 2u * d;
+			float *yo_t = y_out.data() + static_cast<size_t>(t) * d;
+
+			for (uint32_t c = 0u; c < d; c++) {
+				const float bx = B_t[c] * x_t[c];
+				const float *wc = lw.shortconv_conv_w.data() +
+				                  static_cast<size_t>(c) * conv_k;
+				float acc = has_cbias ? lw.shortconv_conv_bias[c] : 0.0f;
+				if (conv_hist > 0u) {
+					float *cs = st.conv_state.data() +
+					            static_cast<size_t>(c) * conv_hist;
+					for (uint32_t m = 0u; m < conv_hist; m++)
+						acc += cs[m] * wc[m];
+					acc += bx * wc[conv_hist];
+					for (uint32_t m = 0u; m + 1u < conv_hist; m++)
+						cs[m] = cs[m + 1u];
+					cs[conv_hist - 1u] = bx;
+				} else {
+					acc += bx * wc[0];
+				}
+				yo_t[c] = C_t[c] * acc;
+			}
+
+			if (record_history) {
+				const uint32_t slot = st.hist_ssm_cursor;
+				if (slot < st.hist_conv_state.size()) {
+					st.hist_conv_state[slot] = st.conv_state;
+					st.hist_delta_s[slot] = st.delta_s;
+				}
+				st.hist_ssm_cursor = slot + 1u;
+			}
+		}
+
+		matmul(y_out.data(), n_tokens, lw.shortconv_out,
+		       lw.shortconv_out_bias.empty() ? nullptr : &lw.shortconv_out_bias, out_proj);
+		return 0;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Dense SwiGLU / Non-Gated ReLU^2 & MoE FFN                          */
 	/* ------------------------------------------------------------------ */
 
 	void run_swiglu_ffn(const CpuLayerWeights &lw,
@@ -6814,6 +7227,26 @@ private:
 			    uint32_t n_tokens,
 			    float *out_ffn) const
 	{
+		if (!lw.has_fused_gate_up && !lw.has_gate) {
+			/* 2-matrix non-gated FFN (e.g. Nemotron-H ReLU^2, GELU) */
+			const uint32_t d_ff = static_cast<uint32_t>(lw.ffn_up.dims[1]);
+			const size_t n_ff = static_cast<size_t>(n_tokens) * d_ff;
+			std::vector<float> h(n_ff);
+			matmul(x_norm, n_tokens, lw.ffn_up, &lw.ffn_up_bias, h.data());
+			if (cfg_.ffn_act == FfnActivation::ReLU2) {
+				for (size_t i = 0u; i < n_ff; i++)
+					h[i] = relu2_f32(h[i]);
+			} else if (cfg_.ffn_act == FfnActivation::GeluExact) {
+				for (size_t i = 0u; i < n_ff; i++)
+					h[i] = encoder_gelu_exact(h[i]);
+			} else {
+				for (size_t i = 0u; i < n_ff; i++)
+					h[i] = gelu_tanh_f32(h[i]);
+			}
+			matmul(h.data(), n_tokens, lw.ffn_down, &lw.ffn_down_bias, out_ffn);
+			return;
+		}
+
 		const uint32_t d_ff = lw.has_fused_gate_up
 		                              ? static_cast<uint32_t>(lw.ffn_gate_up.dims[1] / 2u)
 		                              : static_cast<uint32_t>(lw.ffn_gate.dims[1]);
@@ -7024,15 +7457,30 @@ private:
 				   float *out_acc) const
 	{
 		const uint32_t d        = cfg_.d_model;
+		const uint32_t d_in = (lw.moe_latent_dim > 0u) ? lw.moe_latent_dim : d;
 		const uint32_t top_k    = cfg_.n_experts_used;
 		const uint32_t d_ff_exp = lw.d_ff_expert;
+
+		std::vector<float> x_lat;
+		std::vector<float> lat_acc;
+		const float *exp_in = x_norm;
+		float *exp_acc = out_acc;
+		if (lw.moe_latent_dim > 0u) {
+			x_lat.resize(static_cast<size_t>(n_tokens) * d_in);
+			matmul(x_norm, n_tokens, lw.ffn_latent_down,
+			       lw.ffn_latent_down_bias.empty() ? nullptr : &lw.ffn_latent_down_bias,
+			       x_lat.data());
+			lat_acc.assign(static_cast<size_t>(n_tokens) * d_in, 0.0f);
+			exp_in = x_lat.data();
+			exp_acc = lat_acc.data();
+		}
 
 		std::vector<float> gate(d_ff_exp);
 		std::vector<float> up(d_ff_exp);
 		std::vector<float> gate_up;
-		if (lw.fused_gate_up_exps && cfg_.moe_gate_up_interleaved)
+		if (!lw.moe_non_gated && lw.fused_gate_up_exps && cfg_.moe_gate_up_interleaved)
 			gate_up.resize(static_cast<size_t>(2u) * d_ff_exp);
-		std::vector<float> down(d);
+		std::vector<float> down(d_in);
 		const bool use_gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu);
 		const bool use_geglu_tanh = (cfg_.moe_ffn_act == FfnActivation::GeGluTanh);
 		const bool has_gu_bias = (lw.ffn_gate_up_exps_bias.size() ==
@@ -7041,12 +7489,12 @@ private:
 		                         static_cast<size_t>(cfg_.n_experts) * d_ff_exp);
 		const bool has_u_bias = (lw.ffn_up_exps_bias.size() ==
 		                         static_cast<size_t>(cfg_.n_experts) * d_ff_exp);
-		const bool has_d_bias =
-			(lw.ffn_down_exps_bias.size() == static_cast<size_t>(cfg_.n_experts) * d);
+		const bool has_d_bias = (lw.ffn_down_exps_bias.size() ==
+		                         static_cast<size_t>(cfg_.n_experts) * d_in);
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
-			const float *xt = x_norm + static_cast<size_t>(t) * d;
-			float *yt = out_acc + static_cast<size_t>(t) * d;
+			const float *xt = exp_in + static_cast<size_t>(t) * d_in;
+			float *yt = exp_acc + static_cast<size_t>(t) * d_in;
 
 			for (uint32_t k = 0; k < top_k; k++) {
 				const int32_t eid_i = exp_ids[static_cast<size_t>(t) * top_k + k];
@@ -7057,7 +7505,31 @@ private:
 					continue;
 				const float w = exp_weights[static_cast<size_t>(t) * top_k + k];
 
-				if (lw.fused_gate_up_exps && cfg_.moe_gate_up_interleaved) {
+				if (lw.moe_non_gated) {
+					TensorView wu = expert_slice_2d(lw.ffn_up_exps, eid);
+					matmul(xt, 1u, wu, nullptr, gate.data());
+					if (cfg_.moe_scale_input) {
+						for (uint32_t i = 0u; i < d_ff_exp; i++)
+							gate[i] *= w;
+					}
+					if (has_u_bias) {
+						const float *bu =
+							lw.ffn_up_exps_bias.data() +
+							static_cast<size_t>(eid) * d_ff_exp;
+						for (uint32_t i = 0u; i < d_ff_exp; i++)
+							gate[i] += bu[i];
+					}
+					if (cfg_.moe_ffn_act == FfnActivation::ReLU2) {
+						for (uint32_t i = 0u; i < d_ff_exp; i++)
+							gate[i] = relu2_f32(gate[i]);
+					} else if (cfg_.moe_ffn_act == FfnActivation::GeluExact) {
+						for (uint32_t i = 0u; i < d_ff_exp; i++)
+							gate[i] = encoder_gelu_exact(gate[i]);
+					} else {
+						for (uint32_t i = 0u; i < d_ff_exp; i++)
+							gate[i] = gelu_tanh_f32(gate[i]);
+					}
+				} else if (lw.fused_gate_up_exps && cfg_.moe_gate_up_interleaved) {
 					TensorView wgu = expert_slice_2d(lw.ffn_gate_up_exps, eid,
 					                                 0u, 2u * d_ff_exp);
 					matmul(xt, 1u, wgu, nullptr, gate_up.data());
@@ -7162,15 +7634,28 @@ private:
 				matmul(gate.data(), 1u, wd, nullptr, down.data());
 				if (has_d_bias) {
 					const float *bd = lw.ffn_down_exps_bias.data() +
-					                  static_cast<size_t>(eid) * d;
-					for (uint32_t i = 0u; i < d; i++)
+					                  static_cast<size_t>(eid) * d_in;
+					for (uint32_t i = 0u; i < d_in; i++)
 						down[i] += bd[i];
 				}
 
 				const float out_w = cfg_.moe_scale_input ? 1.0f : w;
-				for (uint32_t i = 0u; i < d; i++)
+				for (uint32_t i = 0u; i < d_in; i++)
 					yt[i] += out_w * down[i];
 			}
+		}
+
+		if (lw.moe_latent_dim > 0u) {
+			std::vector<float> proj_out(static_cast<size_t>(n_tokens) * d);
+			const std::vector<float> *up_bias =
+				(!experts_only_ && !lw.ffn_latent_up_bias.empty())
+					? &lw.ffn_latent_up_bias
+					: nullptr;
+			matmul(lat_acc.data(), n_tokens, lw.ffn_latent_up, up_bias,
+			       proj_out.data());
+			const size_t total = static_cast<size_t>(n_tokens) * d;
+			for (size_t i = 0u; i < total; i++)
+				out_acc[i] += proj_out[i];
 		}
 	}
 
@@ -7184,14 +7669,29 @@ private:
 		const size_t n_ff = static_cast<size_t>(n_tokens) * d_ff_sh;
 
 		std::vector<float> sg(n_ff);
-		std::vector<float> su(n_ff);
 		std::vector<float> sd(static_cast<size_t>(n_tokens) * d);
 
-		matmul(x_norm, n_tokens, lw.ffn_gate_shexp, nullptr, sg.data());
-		matmul(x_norm, n_tokens, lw.ffn_up_shexp,   nullptr, su.data());
-		for (size_t i = 0; i < n_ff; i++)
-			sg[i] = (cfg_.swiglu_limit > 0.0f) ? mla_swiglu(sg[i], su[i], cfg_.swiglu_limit)
-							   : silu_f32(sg[i]) * su[i];
+		if (lw.shared_non_gated) {
+			matmul(x_norm, n_tokens, lw.ffn_up_shexp, nullptr, sg.data());
+			if (cfg_.ffn_act == FfnActivation::ReLU2) {
+				for (size_t i = 0u; i < n_ff; i++)
+					sg[i] = relu2_f32(sg[i]);
+			} else if (cfg_.ffn_act == FfnActivation::GeluExact) {
+				for (size_t i = 0u; i < n_ff; i++)
+					sg[i] = encoder_gelu_exact(sg[i]);
+			} else {
+				for (size_t i = 0u; i < n_ff; i++)
+					sg[i] = gelu_tanh_f32(sg[i]);
+			}
+		} else {
+			std::vector<float> su(n_ff);
+			matmul(x_norm, n_tokens, lw.ffn_gate_shexp, nullptr, sg.data());
+			matmul(x_norm, n_tokens, lw.ffn_up_shexp, nullptr, su.data());
+			for (size_t i = 0; i < n_ff; i++)
+				sg[i] = (cfg_.swiglu_limit > 0.0f)
+				                ? mla_swiglu(sg[i], su[i], cfg_.swiglu_limit)
+				                : silu_f32(sg[i]) * su[i];
+		}
 		matmul(sg.data(), n_tokens, lw.ffn_down_shexp, nullptr, sd.data());
 
 		for (uint32_t t = 0; t < n_tokens; t++) {

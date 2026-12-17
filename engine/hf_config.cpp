@@ -112,6 +112,23 @@ bool get_bool_any(const JsonValue *a, const JsonValue *b, const char *key, bool 
 	return false;
 }
 
+bool get_str_any(const JsonValue *a, const JsonValue *b, const char *key, std::string &out)
+{
+	if (a) {
+		if (const JsonValue *v = a->find(key); v && v->is_string()) {
+			out = v->as_string();
+			return true;
+		}
+	}
+	if (b && b != a) {
+		if (const JsonValue *v = b->find(key); v && v->is_string()) {
+			out = v->as_string();
+			return true;
+		}
+	}
+	return false;
+}
+
 /* Layer index of a canonical `blk.<n>.` name; false for other names. */
 bool canonical_layer(const std::string &canon, uint32_t &layer)
 {
@@ -198,6 +215,10 @@ std::string hf_strip_prefix(const std::string &raw)
 		}
 		if (starts_with(s, "model.")) {
 			s.erase(0, std::strlen("model."));
+			continue;
+		}
+		if (starts_with(s, "backbone.")) {
+			s.erase(0, std::strlen("backbone."));
 			continue;
 		}
 		if (starts_with(s, "bert.")) {
@@ -561,11 +582,18 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 	    canon == "position_embd.weight" || canon == "token_type_embd.weight" ||
 	    canon == "cls.pooler.weight" || canon == "cls.output.weight")
 		return cfg.d_model;
+	if (ends_with(canon, ".ffn_up_exps.weight") && cfg.moe_latent_size > 0u)
+		return cfg.moe_latent_size;
+	if (ends_with(canon, ".ffn_latent_up.weight"))
+		return cfg.moe_latent_size;
 	if (ends_with(canon, ".attn_q.weight") || ends_with(canon, ".attn_k.weight") ||
 	    ends_with(canon, ".attn_v.weight") || ends_with(canon, ".attn_qkv.weight") ||
 	    ends_with(canon, ".attn_qkvz.weight") || ends_with(canon, ".attn_gate.weight") ||
-	    ends_with(canon, ".ssm_alpha.weight") || ends_with(canon, ".ssm_beta.weight") ||
-	    ends_with(canon, ".ssm_ba.weight") || ends_with(canon, ".ffn_gate.weight") ||
+	    ends_with(canon, ".ssm_in.weight") || ends_with(canon, ".ssm_alpha.weight") ||
+	    ends_with(canon, ".ssm_beta.weight") || ends_with(canon, ".ssm_ba.weight") ||
+	    ends_with(canon, ".shortconv.in_proj.weight") ||
+	    ends_with(canon, ".shortconv.out_proj.weight") ||
+	    ends_with(canon, ".ffn_latent_down.weight") || ends_with(canon, ".ffn_gate.weight") ||
 	    ends_with(canon, ".ffn_up.weight") || ends_with(canon, ".ffn_gate_up.weight") ||
 	    ends_with(canon, ".ffn_gate_inp.weight") || ends_with(canon, ".ffn_gate_exps.weight") ||
 	    ends_with(canon, ".ffn_up_exps.weight") ||
@@ -656,8 +684,15 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (out_expert_idx)
 		*out_expert_idx = -1;
 
-	if (stripped == "embed_tokens.weight") { out_canon = "token_embd.weight"; return true; }
-	if (stripped == "norm.weight")         { out_canon = "output_norm.weight"; return true; }
+	if (stripped == "embed_tokens.weight" || stripped == "embeddings.weight") {
+		out_canon = "token_embd.weight";
+		return true;
+	}
+	if (stripped == "norm.weight" || stripped == "norm_f.weight" ||
+	    stripped == "embedding_norm.weight" || stripped == "final_layernorm.weight") {
+		out_canon = "output_norm.weight";
+		return true;
+	}
 	if (stripped == "lm_head.weight")      { out_canon = "output.weight"; return true; }
 	if (stripped == "embeddings.word_embeddings.weight" ||
 	    stripped == "embeddings.tok_embeddings.weight") {
@@ -748,6 +783,9 @@ bool hf_map_to_canonical(const std::string &stripped,
 	}
 
 	if (starts_with(stripped, "mtp.")) {
+		/* Nemotron-H trailing MTP weights are ignored in causal-LM trunk mode. */
+		if (cfg.is_nemotron_h())
+			return false;
 		std::string rest = stripped.substr(4u);
 		const std::string pfx = "blk." + std::to_string(cfg.n_layers) + ".";
 		if (cfg.is_glm5()) {
@@ -857,8 +895,13 @@ bool hf_map_to_canonical(const std::string &stripped,
 		}
 	}
 
-	if (sub == "input_layernorm.weight") {
+	if (sub == "input_layernorm.weight" || sub == "norm.weight" ||
+	    sub == "operator_norm.weight") {
 		out_canon = pfx + "attn_norm.weight";
+		return true;
+	}
+	if (sub == "pre_ff_layernorm.weight" || sub == "ffn_norm.weight") {
+		out_canon = pfx + "ffn_norm.weight";
 		return true;
 	}
 	if (cfg.has_post_norms || cfg.is_gemma3()) {
@@ -1071,10 +1114,221 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "self_attn.k_proj.bias")   { out_canon = pfx + "attn_k.bias"; return true; }
 	if (sub == "self_attn.v_proj.weight") { out_canon = pfx + "attn_v.weight"; return true; }
 	if (sub == "self_attn.v_proj.bias")   { out_canon = pfx + "attn_v.bias"; return true; }
-	if (sub == "self_attn.o_proj.weight") { out_canon = pfx + "attn_output.weight"; return true; }
-	if (sub == "self_attn.o_proj.bias")   { out_canon = pfx + "attn_output.bias"; return true; }
-	if (sub == "self_attn.q_norm.weight") { out_canon = pfx + "attn_q_norm.weight"; return true; }
-	if (sub == "self_attn.k_norm.weight") { out_canon = pfx + "attn_k_norm.weight"; return true; }
+	if (sub == "self_attn.o_proj.weight" || sub == "self_attn.out_proj.weight") {
+		out_canon = pfx + "attn_output.weight";
+		return true;
+	}
+	if (sub == "self_attn.o_proj.bias" || sub == "self_attn.out_proj.bias") {
+		out_canon = pfx + "attn_output.bias";
+		return true;
+	}
+	if (sub == "self_attn.q_norm.weight" || sub == "self_attn.q_layernorm.weight") {
+		out_canon = pfx + "attn_q_norm.weight";
+		return true;
+	}
+	if (sub == "self_attn.k_norm.weight" || sub == "self_attn.k_layernorm.weight") {
+		out_canon = pfx + "attn_k_norm.weight";
+		return true;
+	}
+
+	/* Mamba-2 (Nemotron-H mixer.*, Granite 4.0 Hybrid & Bamba mamba.*) */
+	if (sub == "mixer.in_proj.weight" || sub == "mamba.in_proj.weight") {
+		out_canon = pfx + "ssm_in.weight";
+		return true;
+	}
+	if (sub == "mixer.in_proj.bias" || sub == "mamba.in_proj.bias") {
+		out_canon = pfx + "ssm_in.bias";
+		return true;
+	}
+	if (sub == "mixer.out_proj.weight" || sub == "mamba.out_proj.weight") {
+		out_canon = pfx + "ssm_out.weight";
+		return true;
+	}
+	if (sub == "mixer.out_proj.bias" || sub == "mamba.out_proj.bias") {
+		out_canon = pfx + "ssm_out.bias";
+		return true;
+	}
+	if (sub == "mixer.conv1d.weight" || sub == "mamba.conv1d.weight") {
+		out_canon = pfx + "ssm_conv1d.weight";
+		return true;
+	}
+	if (sub == "mixer.conv1d.bias" || sub == "mamba.conv1d.bias") {
+		out_canon = pfx + "ssm_conv1d.bias";
+		return true;
+	}
+	if (sub == "mixer.A_log" || sub == "mamba.A_log") {
+		out_canon = pfx + "ssm_a";
+		return true;
+	}
+	if (sub == "mixer.dt_bias" || sub == "mamba.dt_bias") {
+		out_canon = pfx + "ssm_dt.bias";
+		return true;
+	}
+	if (sub == "mixer.D" || sub == "mamba.D") {
+		out_canon = pfx + "ssm_d";
+		return true;
+	}
+	if (sub == "mixer.norm.weight" || sub == "mamba.norm.weight") {
+		out_canon = pfx + "ssm_norm.weight";
+		return true;
+	}
+
+	/* LFM2 / LFM2.5 ShortConv (conv.*) */
+	if (sub == "conv.in_proj.weight") {
+		out_canon = pfx + "shortconv.in_proj.weight";
+		return true;
+	}
+	if (sub == "conv.in_proj.bias") {
+		out_canon = pfx + "shortconv.in_proj.bias";
+		return true;
+	}
+	if (sub == "conv.conv.weight") {
+		out_canon = pfx + "shortconv.conv.weight";
+		return true;
+	}
+	if (sub == "conv.conv.bias") {
+		out_canon = pfx + "shortconv.conv.bias";
+		return true;
+	}
+	if (sub == "conv.out_proj.weight") {
+		out_canon = pfx + "shortconv.out_proj.weight";
+		return true;
+	}
+	if (sub == "conv.out_proj.bias") {
+		out_canon = pfx + "shortconv.out_proj.bias";
+		return true;
+	}
+
+	/* Nemotron-H attention, MLP, and MoE (mixer.*) */
+	if (sub == "mixer.q_proj.weight") {
+		out_canon = pfx + "attn_q.weight";
+		return true;
+	}
+	if (sub == "mixer.q_proj.bias") {
+		out_canon = pfx + "attn_q.bias";
+		return true;
+	}
+	if (sub == "mixer.k_proj.weight") {
+		out_canon = pfx + "attn_k.weight";
+		return true;
+	}
+	if (sub == "mixer.k_proj.bias") {
+		out_canon = pfx + "attn_k.bias";
+		return true;
+	}
+	if (sub == "mixer.v_proj.weight") {
+		out_canon = pfx + "attn_v.weight";
+		return true;
+	}
+	if (sub == "mixer.v_proj.bias") {
+		out_canon = pfx + "attn_v.bias";
+		return true;
+	}
+	if (sub == "mixer.o_proj.weight") {
+		out_canon = pfx + "attn_output.weight";
+		return true;
+	}
+	if (sub == "mixer.o_proj.bias") {
+		out_canon = pfx + "attn_output.bias";
+		return true;
+	}
+	if (sub == "mixer.up_proj.weight") {
+		out_canon = pfx + "ffn_up.weight";
+		return true;
+	}
+	if (sub == "mixer.up_proj.bias") {
+		out_canon = pfx + "ffn_up.bias";
+		return true;
+	}
+	if (sub == "mixer.down_proj.weight") {
+		out_canon = pfx + "ffn_down.weight";
+		return true;
+	}
+	if (sub == "mixer.down_proj.bias") {
+		out_canon = pfx + "ffn_down.bias";
+		return true;
+	}
+	if (sub == "mixer.gate.weight") {
+		out_canon = pfx + "ffn_gate_inp.weight";
+		return true;
+	}
+	if (sub == "mixer.gate.e_score_correction_bias") {
+		out_canon = pfx + "exp_probs_b.bias";
+		return true;
+	}
+	if (sub == "mixer.fc1_latent_proj.weight") {
+		out_canon = pfx + "ffn_latent_down.weight";
+		return true;
+	}
+	if (sub == "mixer.fc1_latent_proj.bias") {
+		out_canon = pfx + "ffn_latent_down.bias";
+		return true;
+	}
+	if (sub == "mixer.fc2_latent_proj.weight") {
+		out_canon = pfx + "ffn_latent_up.weight";
+		return true;
+	}
+	if (sub == "mixer.fc2_latent_proj.bias") {
+		out_canon = pfx + "ffn_latent_up.bias";
+		return true;
+	}
+	if (sub == "mixer.shared_experts.up_proj.weight") {
+		out_canon = pfx + "ffn_up_shexp.weight";
+		return true;
+	}
+	if (sub == "mixer.shared_experts.down_proj.weight") {
+		out_canon = pfx + "ffn_down_shexp.weight";
+		return true;
+	}
+	if (sub == "mixer.experts.up_proj" || sub == "mixer.experts.up_proj.weight" ||
+	    sub == "mixer.switch_mlp.up_proj.weight") {
+		out_canon = pfx + "ffn_up_exps.weight";
+		return true;
+	}
+	if (sub == "mixer.experts.down_proj" || sub == "mixer.experts.down_proj.weight" ||
+	    sub == "mixer.switch_mlp.down_proj.weight") {
+		out_canon = pfx + "ffn_down_exps.weight";
+		return true;
+	}
+	if (starts_with(sub, "mixer.experts.")) {
+		constexpr size_t kPfxLen = 14u; /* strlen("mixer.experts.") */
+		size_t edot = sub.find('.', kPfxLen);
+		if (edot != std::string::npos) {
+			uint64_t eidx_u64 = 0u;
+			bool ok = (edot > kPfxLen);
+			for (size_t i = kPfxLen; i < edot; i++) {
+				char c = sub[i];
+				if (c < '0' || c > '9') {
+					ok = false;
+					break;
+				}
+				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
+				if (eidx_u64 >
+				    static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) {
+				std::string proj = sub.substr(edot + 1u);
+				std::string kind;
+				if (proj == "up_proj.weight")
+					kind = "up";
+				else if (proj == "down_proj.weight")
+					kind = "down";
+				if (!kind.empty()) {
+					out_canon = pfx + "ffn_" + kind + "_exps.weight";
+					if (out_expert_idx)
+						*out_expert_idx = static_cast<int32_t>(eidx_u64);
+					if (out_expert_kind)
+						*out_expert_kind = kind;
+					if (out_expert_layer)
+						*out_expert_layer = layer;
+					return true;
+				}
+			}
+		}
+	}
 	if (sub == "self_attn.sinks" || sub == "self_attn.sinks.weight") {
 		out_canon = pfx + "attn_sinks.weight";
 		return true;
@@ -1161,9 +1415,66 @@ bool hf_map_to_canonical(const std::string &stripped,
 		out_canon = pfx + "ffn_down.bias";
 		return true;
 	}
-	if (sub == "feed_forward.router.weight") {
+	if (sub == "feed_forward.w1.weight") {
+		out_canon = pfx + "ffn_gate.weight";
+		return true;
+	}
+	if (sub == "feed_forward.w3.weight") {
+		out_canon = pfx + "ffn_up.weight";
+		return true;
+	}
+	if (sub == "feed_forward.w2.weight") {
+		out_canon = pfx + "ffn_down.weight";
+		return true;
+	}
+	if (sub == "feed_forward.router.weight" || sub == "feed_forward.gate.weight") {
 		out_canon = pfx + "ffn_gate_inp.weight";
 		return true;
+	}
+	if (sub == "feed_forward.expert_bias") {
+		out_canon = pfx + "exp_probs_b.bias";
+		return true;
+	}
+	if (starts_with(sub, "feed_forward.experts.")) {
+		constexpr size_t kPfxLen = 21u; /* strlen("feed_forward.experts.") */
+		size_t edot = sub.find('.', kPfxLen);
+		if (edot != std::string::npos) {
+			uint64_t eidx_u64 = 0u;
+			bool ok = (edot > kPfxLen);
+			for (size_t i = kPfxLen; i < edot; i++) {
+				char c = sub[i];
+				if (c < '0' || c > '9') {
+					ok = false;
+					break;
+				}
+				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
+				if (eidx_u64 >
+				    static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) {
+				std::string proj = sub.substr(edot + 1u);
+				std::string kind;
+				if (proj == "w1.weight" || proj == "gate_proj.weight")
+					kind = "gate";
+				else if (proj == "w3.weight" || proj == "up_proj.weight")
+					kind = "up";
+				else if (proj == "w2.weight" || proj == "down_proj.weight")
+					kind = "down";
+				if (!kind.empty()) {
+					out_canon = pfx + "ffn_" + kind + "_exps.weight";
+					if (out_expert_idx)
+						*out_expert_idx = static_cast<int32_t>(eidx_u64);
+					if (out_expert_kind)
+						*out_expert_kind = kind;
+					if (out_expert_layer)
+						*out_expert_layer = layer;
+					return true;
+				}
+			}
+		}
 	}
 	if (sub == "feed_forward.shared_expert.gate_proj.weight") {
 		out_canon = pfx + "ffn_gate_shexp.weight";
@@ -1330,9 +1641,27 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "mlp.shared_experts.up_proj.weight")     { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
 	if (sub == "mlp.shared_experts.down_proj.weight")   { out_canon = pfx + "ffn_down_shexp.weight"; return true; }
 
-	/* Mixtral MoE router and MLX switch_mlp tensors */
-	if (sub == "block_sparse_moe.gate.weight") {
+	/* Mixtral / Granite 4.0 Hybrid MoE router, parallel experts, and shared_mlp */
+	if (sub == "block_sparse_moe.gate.weight" ||
+	    sub == "block_sparse_moe.router.layer.weight") {
 		out_canon = pfx + "ffn_gate_inp.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.input_linear.weight") {
+		out_canon = pfx + "ffn_gate_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.output_linear.weight") {
+		out_canon = pfx + "ffn_down_exps.weight";
+		return true;
+	}
+	if (sub == "shared_mlp.input_linear.weight") {
+		out_canon =
+			pfx + (cfg.is_moe() ? "ffn_gate_up_shexp.weight" : "ffn_gate_up.weight");
+		return true;
+	}
+	if (sub == "shared_mlp.output_linear.weight") {
+		out_canon = pfx + (cfg.is_moe() ? "ffn_down_shexp.weight" : "ffn_down.weight");
 		return true;
 	}
 	if (sub == "block_sparse_moe.switch_mlp.gate_proj.weight") {
@@ -2121,6 +2450,14 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::MiniMaxM2;
 	else if (mtype == "cohere" || mtype == "cohere2")
 		out_cfg.arch = ArchKind::Cohere;
+	else if (mtype == "nemotron_h")
+		out_cfg.arch = ArchKind::NemotronH;
+	else if (mtype == "lfm2" || mtype == "lfm2_moe")
+		out_cfg.arch = ArchKind::Lfm2;
+	else if (mtype == "granitemoehybrid")
+		out_cfg.arch = ArchKind::GraniteHybrid;
+	else if (mtype == "bamba")
+		out_cfg.arch = ArchKind::Bamba;
 	else if (glm5_hf_model_type_supported(mtype))
 		out_cfg.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
@@ -2146,17 +2483,41 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	} else if (out_cfg.arch == ArchKind::Cohere) {
 		out_cfg.rms_eps = 1e-5f;
 		out_cfg.rope_theta = (mtype == "cohere2") ? 10000.0f : 500000.0f;
+	} else if (out_cfg.arch == ArchKind::NemotronH) {
+		out_cfg.rms_eps = 1e-5f;
+		out_cfg.rope_theta = 10000.0f;
+	} else if (out_cfg.arch == ArchKind::Lfm2) {
+		out_cfg.rms_eps = 1e-5f;
+		out_cfg.rope_theta = 1000000.0f;
+		out_cfg.tied_embeddings = true;
+	} else if (out_cfg.arch == ArchKind::GraniteHybrid) {
+		out_cfg.rms_eps = 1e-6f;
+		out_cfg.rope_theta = 10000.0f;
+	} else if (out_cfg.arch == ArchKind::Bamba) {
+		out_cfg.rms_eps = 1e-5f;
+		out_cfg.rope_theta = 10000.0f;
 	}
 
 	get_u32_any(tc, rt, "vocab_size", out_cfg.vocab_size);
 	get_u32_any(tc, rt, "num_hidden_layers", out_cfg.n_layers);
+	if (out_cfg.arch == ArchKind::NemotronH) {
+		if (const JsonValue *lbt = tc->find("layers_block_type");
+		    lbt && lbt->is_array() && !lbt->as_array().empty()) {
+			out_cfg.n_layers = static_cast<uint32_t>(lbt->as_array().size());
+		} else {
+			std::string pat;
+			if (get_str_any(tc, rt, "hybrid_override_pattern", pat) && !pat.empty())
+				out_cfg.n_layers = static_cast<uint32_t>(pat.size());
+		}
+	}
 	constexpr uint32_t kMaxModelLayers = 4096u;
 	if (out_cfg.n_layers > kMaxModelLayers) {
 		set_err(err, "num_hidden_layers exceeds maximum supported layer count (4096)");
 		return -EINVAL;
 	}
 	get_u32_any(tc, rt, "hidden_size", out_cfg.d_model);
-	get_u32_any(tc, rt, "intermediate_size", out_cfg.d_ff);
+	if (!get_u32_any(tc, rt, "intermediate_size", out_cfg.d_ff))
+		get_u32_any(tc, rt, "block_ff_dim", out_cfg.d_ff);
 	get_u32_any(tc, rt, "num_attention_heads", out_cfg.n_heads);
 	const bool explicit_kv_heads =
 		get_u32_any(tc, rt, "num_key_value_heads", out_cfg.n_kv_heads);
@@ -2170,6 +2531,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	get_f32_any(tc, rt, "rms_norm_eps", out_cfg.rms_eps);
 	if (out_cfg.arch == ArchKind::Cohere)
 		get_f32_any(tc, rt, "layer_norm_eps", out_cfg.rms_eps);
+	else if (out_cfg.arch == ArchKind::NemotronH)
+		get_f32_any(tc, rt, "layer_norm_epsilon", out_cfg.rms_eps);
+	else if (out_cfg.arch == ArchKind::Lfm2)
+		get_f32_any(tc, rt, "norm_eps", out_cfg.rms_eps);
 	if (!std::isfinite(out_cfg.rms_eps) || out_cfg.rms_eps <= 0.0f) {
 		set_err(err, "invalid non-positive or non-finite norm epsilon in config.json");
 		return -EINVAL;
@@ -2178,7 +2543,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	if (out_cfg.arch == ArchKind::Gemma || out_cfg.arch == ArchKind::Gemma4 ||
 	    out_cfg.arch == ArchKind::Cohere)
 		out_cfg.tied_embeddings = true;
-	get_bool_any(tc, rt, "tie_word_embeddings", out_cfg.tied_embeddings);
+	if (!get_bool_any(tc, rt, "tie_word_embeddings", out_cfg.tied_embeddings))
+		get_bool_any(tc, rt, "tie_embedding", out_cfg.tied_embeddings);
 	get_bool_any(tc, rt, "attention_bias", out_cfg.has_qkv_bias);
 	get_u32_any(tc, rt, "mtp_num_hidden_layers", out_cfg.n_mtp_layers);
 
@@ -2200,6 +2566,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			partial_rotary = static_cast<float>(prf->as_double(partial_rotary));
 			has_partial_rotary = true;
 		}
+	}
+	if (out_cfg.arch == ArchKind::Bamba && !has_partial_rotary) {
+		partial_rotary = 0.5f;
+		has_partial_rotary = true;
 	}
 	if (has_partial_rotary &&
 	    (!std::isfinite(partial_rotary) || partial_rotary <= 0.0f || partial_rotary > 1.0f)) {
@@ -2240,8 +2610,9 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		(out_cfg.arch != ArchKind::Llama && out_cfg.arch != ArchKind::OrpheusTts &&
 	         out_cfg.arch != ArchKind::Llama4 && out_cfg.arch != ArchKind::Cohere);
 
-	if (!get_u32_any(tc, rt, "num_experts", out_cfg.n_experts))
-		get_u32_any(tc, rt, "num_local_experts", out_cfg.n_experts);
+	if (!get_u32_any(tc, rt, "num_experts", out_cfg.n_experts) &&
+	    !get_u32_any(tc, rt, "num_local_experts", out_cfg.n_experts))
+		get_u32_any(tc, rt, "n_routed_experts", out_cfg.n_experts);
 	if (!get_u32_any(tc, rt, "num_experts_per_tok", out_cfg.n_experts_used) &&
 	    !get_u32_any(tc, rt, "experts_per_token", out_cfg.n_experts_used))
 		get_u32_any(tc, rt, "top_k_experts", out_cfg.n_experts_used);
@@ -2255,7 +2626,9 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	get_u32_any(tc, rt, "moe_intermediate_size", out_cfg.d_ff_expert);
 	if (out_cfg.n_experts > 0u && out_cfg.d_ff_expert == 0u)
 		out_cfg.d_ff_expert = out_cfg.d_ff;
-	get_u32_any(tc, rt, "shared_expert_intermediate_size", out_cfg.d_ff_shared);
+	if (!get_u32_any(tc, rt, "shared_expert_intermediate_size", out_cfg.d_ff_shared) &&
+	    !get_u32_any(tc, rt, "moe_shared_expert_intermediate_size", out_cfg.d_ff_shared))
+		get_u32_any(tc, rt, "shared_intermediate_size", out_cfg.d_ff_shared);
 	if (out_cfg.n_experts > 0u && out_cfg.arch == ArchKind::Qwen35)
 		out_cfg.arch = ArchKind::Qwen35Moe;
 	if (out_cfg.d_ff_shared > 0u)
@@ -2315,6 +2688,342 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					    (((l + 1u) % out_cfg.full_attention_interval) == 0u);
 				out_cfg.layer_kinds[l] = full ? LayerKind::FullAttention
 							      : LayerKind::LinearAttention;
+			}
+		}
+	} else if (out_cfg.arch == ArchKind::NemotronH) {
+		out_cfg.single_sublayer_blocks = true;
+		out_cfg.ffn_act = FfnActivation::ReLU2;
+		out_cfg.moe_ffn_act = FfnActivation::ReLU2;
+		out_cfg.n_mtp_layers = 0u; /* Ignore trailing MTP weights in trunk mode. */
+		out_cfg.layer_use_rope.assign(out_cfg.n_layers, 0u);
+		out_cfg.layer_kinds.assign(out_cfg.n_layers, LayerKind::Mamba2);
+
+		auto decode_nemotron_block = [](const std::string &s, LayerKind &lk) -> bool {
+			if (s == "mamba" || s == "M") {
+				lk = LayerKind::Mamba2;
+				return true;
+			}
+			if (s == "attention" || s == "*") {
+				lk = LayerKind::FullAttention;
+				return true;
+			}
+			if (s == "mlp" || s == "-") {
+				lk = LayerKind::MlpOnly;
+				return true;
+			}
+			if (s == "moe" || s == "E") {
+				lk = LayerKind::MoeOnly;
+				return true;
+			}
+			return false;
+		};
+		if (const JsonValue *lbt = tc->find("layers_block_type");
+		    lbt && lbt->is_array() && lbt->as_array().size() == out_cfg.n_layers) {
+			for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+				const auto &el = lbt->as_array()[l];
+				if (!el.is_string() ||
+				    !decode_nemotron_block(el.as_string(),
+				                           out_cfg.layer_kinds[l])) {
+					set_err(err, "invalid Nemotron-H layers_block_type entry");
+					return -EINVAL;
+				}
+			}
+		} else {
+			std::string pat;
+			if (get_str_any(tc, rt, "hybrid_override_pattern", pat) &&
+			    pat.size() == out_cfg.n_layers) {
+				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+					std::string ch(1u, pat[l]);
+					if (!decode_nemotron_block(ch, out_cfg.layer_kinds[l])) {
+						set_err(err, "invalid Nemotron-H "
+						             "hybrid_override_pattern char");
+						return -EINVAL;
+					}
+				}
+			}
+		}
+
+		/* Mamba-2 geometry */
+		out_cfg.ssm_conv_kernel = 4u;
+		if (!get_u32_any(tc, rt, "conv_kernel", out_cfg.ssm_conv_kernel))
+			get_u32_any(tc, rt, "mamba_d_conv", out_cfg.ssm_conv_kernel);
+		out_cfg.ssm_key_dim = 128u;
+		get_u32_any(tc, rt, "ssm_state_size", out_cfg.ssm_key_dim);
+		out_cfg.ssm_key_heads = 8u;
+		if (!get_u32_any(tc, rt, "n_groups", out_cfg.ssm_key_heads))
+			get_u32_any(tc, rt, "mamba_n_groups", out_cfg.ssm_key_heads);
+		out_cfg.ssm_val_heads = 128u;
+		get_u32_any(tc, rt, "mamba_num_heads", out_cfg.ssm_val_heads);
+		out_cfg.ssm_val_dim = 64u;
+		get_u32_any(tc, rt, "mamba_head_dim", out_cfg.ssm_val_dim);
+		const uint64_t inner64 = static_cast<uint64_t>(out_cfg.ssm_val_heads) *
+		                         static_cast<uint64_t>(out_cfg.ssm_val_dim);
+		const uint64_t conv64 =
+			inner64 + 2ULL * static_cast<uint64_t>(out_cfg.ssm_key_heads) *
+					  static_cast<uint64_t>(out_cfg.ssm_key_dim);
+		if (inner64 == 0u || conv64 > std::numeric_limits<uint32_t>::max() ||
+		    out_cfg.ssm_key_heads == 0u ||
+		    (out_cfg.ssm_val_heads % out_cfg.ssm_key_heads) != 0u) {
+			set_err(err, "invalid Nemotron-H Mamba-2 dimensions in config.json");
+			return -EINVAL;
+		}
+		out_cfg.ssm_inner_dim = static_cast<uint32_t>(inner64);
+		out_cfg.ssm_qkv_dim = static_cast<uint32_t>(conv64);
+		out_cfg.ssm_norm_groups = out_cfg.ssm_key_heads;
+		if (const JsonValue *tl = tc->find("time_step_limit");
+		    tl && tl->is_array() && tl->as_array().size() >= 2u) {
+			if (tl->as_array()[0].is_number()) {
+				double lo = tl->as_array()[0].as_double(0.0);
+				if (!std::isfinite(lo) || lo < 0.0) {
+					set_err(err, "invalid time_step_limit[0] in config.json");
+					return -EINVAL;
+				}
+				out_cfg.ssm_dt_min = static_cast<float>(lo);
+			}
+			if (tl->as_array()[1].is_number()) {
+				double hi = tl->as_array()[1].as_double(0.0);
+				if (std::isnan(hi) || hi < 0.0) {
+					set_err(err, "invalid time_step_limit[1] in config.json");
+					return -EINVAL;
+				}
+				if (std::isfinite(hi) && hi > 0.0)
+					out_cfg.ssm_dt_max = static_cast<float>(hi);
+			}
+		}
+
+		/* MoE & optional latent projection */
+		get_u32_any(tc, rt, "moe_latent_size", out_cfg.moe_latent_size);
+		if (out_cfg.n_experts > 0u) {
+			out_cfg.layer_is_moe.resize(out_cfg.n_layers, 0u);
+			for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+				out_cfg.layer_is_moe[l] =
+					(out_cfg.layer_kinds[l] == LayerKind::MoeOnly) ? 1u : 0u;
+			out_cfg.moe_router_sigmoid = true;
+			out_cfg.has_router_bias = true;
+			out_cfg.n_group = 1u;
+			out_cfg.topk_group = 1u;
+			get_u32_any(tc, rt, "n_group", out_cfg.n_group);
+			get_u32_any(tc, rt, "topk_group", out_cfg.topk_group);
+			if (out_cfg.n_group == 0u)
+				out_cfg.n_group = 1u;
+			if (out_cfg.topk_group == 0u)
+				out_cfg.topk_group = out_cfg.n_group;
+			out_cfg.routed_scaling_factor = 1.0f;
+			get_f32_any(tc, rt, "routed_scaling_factor", out_cfg.routed_scaling_factor);
+			out_cfg.expert_weights_scale = out_cfg.routed_scaling_factor;
+			out_cfg.norm_topk_prob = true;
+			get_bool_any(tc, rt, "norm_topk_prob", out_cfg.norm_topk_prob);
+			out_cfg.expert_weights_norm = out_cfg.norm_topk_prob;
+		}
+	} else if (out_cfg.arch == ArchKind::Lfm2) {
+		out_cfg.shortconv_l_cache = 3u;
+		get_u32_any(tc, rt, "conv_L_cache", out_cfg.shortconv_l_cache);
+		if (out_cfg.shortconv_l_cache == 0u) {
+			set_err(err, "invalid zero conv_L_cache in LFM2 config.json");
+			return -EINVAL;
+		}
+		if (mtype == "lfm2") {
+			bool auto_adj = true;
+			get_bool_any(tc, rt, "block_auto_adjust_ff_dim", auto_adj);
+			if (auto_adj && out_cfg.d_ff > 0u) {
+				uint64_t adj = (2ULL * out_cfg.d_ff) / 3ULL;
+				float mult = 1.0f;
+				if (get_f32_any(tc, rt, "block_ffn_dim_multiplier", mult) &&
+				    (!std::isfinite(mult) || mult <= 0.0f)) {
+					set_err(err, "invalid block_ffn_dim_multiplier in LFM2 "
+					             "config.json");
+					return -EINVAL;
+				}
+				uint32_t mult_of = 256u;
+				get_u32_any(tc, rt, "block_multiple_of", mult_of);
+				if (mult_of == 0u)
+					mult_of = 1u;
+				const double scaled =
+					static_cast<double>(mult) * static_cast<double>(adj);
+				if (!std::isfinite(scaled) || scaled < 0.0 ||
+				    scaled > static_cast<double>(
+						     std::numeric_limits<uint32_t>::max())) {
+					set_err(err, "overflow in LFM2 block_ffn_dim_multiplier "
+					             "scaling");
+					return -EINVAL;
+				}
+				adj = static_cast<uint64_t>(scaled);
+				adj = static_cast<uint64_t>(mult_of) *
+				      ((adj + mult_of - 1u) / mult_of);
+				if (adj > 0u && adj <= std::numeric_limits<uint32_t>::max())
+					out_cfg.d_ff = static_cast<uint32_t>(adj);
+			}
+		}
+
+		out_cfg.layer_kinds.assign(out_cfg.n_layers, LayerKind::ShortConv);
+		if (const JsonValue *lt = tc->find("layer_types");
+		    lt && lt->is_array() && lt->as_array().size() == out_cfg.n_layers) {
+			for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+				const auto &el = lt->as_array()[l];
+				if (el.is_string() && el.as_string() == "full_attention")
+					out_cfg.layer_kinds[l] = LayerKind::FullAttention;
+				else
+					out_cfg.layer_kinds[l] = LayerKind::ShortConv;
+			}
+		} else if (const JsonValue *fai = tc->find("full_attn_idxs");
+		           fai && fai->is_array()) {
+			for (const JsonValue &v : fai->as_array()) {
+				if (v.is_number()) {
+					int64_t idx = v.as_int(-1);
+					if (idx >= 0 &&
+					    static_cast<uint64_t>(idx) < out_cfg.n_layers)
+						out_cfg.layer_kinds[static_cast<size_t>(idx)] =
+							LayerKind::FullAttention;
+				}
+			}
+		} else {
+			out_cfg.layer_kinds.assign(out_cfg.n_layers, LayerKind::FullAttention);
+		}
+		out_cfg.has_qk_norm = true;
+
+		if (mtype == "lfm2_moe" || out_cfg.n_experts > 0u) {
+			uint32_t n_dense = 2u;
+			get_u32_any(tc, rt, "num_dense_layers", n_dense);
+			out_cfg.first_k_dense_replace = n_dense;
+			out_cfg.layer_is_moe.resize(out_cfg.n_layers, 0u);
+			for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+				out_cfg.layer_is_moe[l] = (l >= n_dense) ? 1u : 0u;
+			out_cfg.moe_router_sigmoid = true;
+			bool use_eb = true;
+			get_bool_any(tc, rt, "use_expert_bias", use_eb);
+			out_cfg.has_router_bias = use_eb;
+			out_cfg.n_group = 1u;
+			out_cfg.topk_group = 1u;
+			out_cfg.routed_scaling_factor = 1.0f;
+			get_f32_any(tc, rt, "routed_scaling_factor", out_cfg.routed_scaling_factor);
+			out_cfg.expert_weights_scale = out_cfg.routed_scaling_factor;
+			out_cfg.norm_topk_prob = true;
+			get_bool_any(tc, rt, "norm_topk_prob", out_cfg.norm_topk_prob);
+			out_cfg.expert_weights_norm = out_cfg.norm_topk_prob;
+			out_cfg.has_shared_expert = false;
+		}
+	} else if (out_cfg.arch == ArchKind::GraniteHybrid || out_cfg.arch == ArchKind::Bamba) {
+		out_cfg.layer_kinds.assign(out_cfg.n_layers, LayerKind::Mamba2);
+		const JsonValue *lt = tc->find("layer_types");
+		if (!lt || !lt->is_array())
+			lt = tc->find("layers_block_type");
+		if (lt && lt->is_array() && lt->as_array().size() == out_cfg.n_layers) {
+			for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+				const auto &el = lt->as_array()[l];
+				if (el.is_string() && el.as_string() == "attention")
+					out_cfg.layer_kinds[l] = LayerKind::FullAttention;
+				else
+					out_cfg.layer_kinds[l] = LayerKind::Mamba2;
+			}
+		} else if (const JsonValue *ai = tc->find("attn_layer_indices");
+		           ai && ai->is_array()) {
+			for (const JsonValue &v : ai->as_array()) {
+				if (v.is_number()) {
+					int64_t idx = v.as_int(-1);
+					if (idx >= 0 &&
+					    static_cast<uint64_t>(idx) < out_cfg.n_layers)
+						out_cfg.layer_kinds[static_cast<size_t>(idx)] =
+							LayerKind::FullAttention;
+				}
+			}
+		}
+
+		/* Mamba-2 geometry */
+		uint32_t m_expand = 2u;
+		get_u32_any(tc, rt, "mamba_expand", m_expand);
+		out_cfg.ssm_conv_kernel = 4u;
+		get_u32_any(tc, rt, "mamba_d_conv", out_cfg.ssm_conv_kernel);
+		out_cfg.ssm_key_dim = 256u;
+		get_u32_any(tc, rt, "mamba_d_state", out_cfg.ssm_key_dim);
+		out_cfg.ssm_key_heads = 1u;
+		get_u32_any(tc, rt, "mamba_n_groups", out_cfg.ssm_key_heads);
+		out_cfg.ssm_val_heads = 128u;
+		get_u32_any(tc, rt, "mamba_n_heads", out_cfg.ssm_val_heads);
+		const uint64_t inner64 = static_cast<uint64_t>(m_expand) * out_cfg.d_model;
+		uint32_t m_dhead = 0u;
+		if (!get_u32_any(tc, rt, "mamba_d_head", m_dhead) && out_cfg.ssm_val_heads > 0u)
+			m_dhead = static_cast<uint32_t>(inner64 / out_cfg.ssm_val_heads);
+		out_cfg.ssm_val_dim = m_dhead;
+		const uint64_t conv64 =
+			inner64 + 2ULL * static_cast<uint64_t>(out_cfg.ssm_key_heads) *
+					  static_cast<uint64_t>(out_cfg.ssm_key_dim);
+		if (inner64 == 0u || out_cfg.ssm_val_heads == 0u || out_cfg.ssm_val_dim == 0u ||
+		    static_cast<uint64_t>(out_cfg.ssm_val_heads) * out_cfg.ssm_val_dim != inner64 ||
+		    out_cfg.ssm_key_heads == 0u ||
+		    (out_cfg.ssm_val_heads % out_cfg.ssm_key_heads) != 0u ||
+		    conv64 > std::numeric_limits<uint32_t>::max()) {
+			set_err(err, "invalid Granite/Bamba Mamba-2 dimensions in config.json");
+			return -EINVAL;
+		}
+		out_cfg.ssm_inner_dim = static_cast<uint32_t>(inner64);
+		out_cfg.ssm_qkv_dim = static_cast<uint32_t>(conv64);
+		out_cfg.ssm_norm_groups = 1u; /* GraniteMoeHybridRMSNormGated / BambaRMSNormGated */
+		if (const JsonValue *tl = tc->find("time_step_limit");
+		    tl && tl->is_array() && tl->as_array().size() >= 2u) {
+			if (tl->as_array()[0].is_number()) {
+				double lo = tl->as_array()[0].as_double(0.0);
+				if (!std::isfinite(lo) || lo < 0.0) {
+					set_err(err, "invalid time_step_limit[0] in config.json");
+					return -EINVAL;
+				}
+				out_cfg.ssm_dt_min = static_cast<float>(lo);
+			}
+			if (tl->as_array()[1].is_number()) {
+				double hi = tl->as_array()[1].as_double(0.0);
+				if (std::isnan(hi) || hi < 0.0) {
+					set_err(err, "invalid time_step_limit[1] in config.json");
+					return -EINVAL;
+				}
+				if (std::isfinite(hi) && hi > 0.0)
+					out_cfg.ssm_dt_max = static_cast<float>(hi);
+			}
+		}
+
+		if (out_cfg.arch == ArchKind::GraniteHybrid) {
+			std::string pos_emb;
+			if (!get_str_any(tc, rt, "position_embedding_type", pos_emb) ||
+			    pos_emb != "rope") {
+				out_cfg.layer_use_rope.assign(out_cfg.n_layers, 0u);
+			}
+			if (get_f32_any(tc, rt, "embedding_multiplier", out_cfg.embed_scale) &&
+			    (!std::isfinite(out_cfg.embed_scale) || out_cfg.embed_scale <= 0.0f)) {
+				set_err(err, "invalid embedding_multiplier in Granite config.json");
+				return -EINVAL;
+			}
+			if (get_f32_any(tc, rt, "residual_multiplier", out_cfg.residual_scale) &&
+			    !std::isfinite(out_cfg.residual_scale)) {
+				set_err(err, "invalid residual_multiplier in Granite config.json");
+				return -EINVAL;
+			}
+			float attn_mult = 0.0f;
+			if (get_f32_any(tc, rt, "attention_multiplier", attn_mult)) {
+				if (!std::isfinite(attn_mult) || attn_mult <= 0.0f) {
+					set_err(err, "invalid attention_multiplier in Granite "
+					             "config.json");
+					return -EINVAL;
+				}
+				out_cfg.attn_scale_override = attn_mult;
+			}
+			float logits_div = 1.0f;
+			if (get_f32_any(tc, rt, "logits_scaling", logits_div)) {
+				if (!std::isfinite(logits_div) || logits_div <= 0.0f) {
+					set_err(err,
+					        "invalid logits_scaling in Granite config.json");
+					return -EINVAL;
+				}
+				if (logits_div != 1.0f)
+					out_cfg.logit_scale = 1.0f / logits_div;
+			}
+			if (out_cfg.n_experts > 0u) {
+				out_cfg.moe_softmax_after_topk = true;
+				out_cfg.norm_topk_prob = true;
+				out_cfg.expert_weights_norm = true;
+				out_cfg.routed_scaling_factor = 1.0f;
+				out_cfg.has_shared_expert = (out_cfg.d_ff_shared > 0u);
+			} else if (out_cfg.d_ff_shared > 0u) {
+				/* Dense Granite 4.0 Hybrid uses shared_mlp as the sole FFN. */
+				out_cfg.d_ff = out_cfg.d_ff_shared;
+				out_cfg.has_shared_expert = false;
 			}
 		}
 	} else {
@@ -4457,6 +5166,20 @@ void hf_reconcile_model_config(
 			cfg.n_mtp_layers = 0u;
 	}
 	hf_reconcile_gptoss_moe_layout(find_tensor, cfg);
+	/* Reconcile LFM2 dense FFN width against actual checkpoint weight shape if pre-adjusted. */
+	if (cfg.is_lfm2()) {
+		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+			if (!cfg.is_moe_layer(l)) {
+				if (const TensorView *fg = find_tensor("blk." + std::to_string(l) +
+				                                       ".ffn_gate.weight");
+				    fg && fg->ndims >= 2u &&
+				    fg->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+					cfg.d_ff = static_cast<uint32_t>(fg->dims[1]);
+				}
+				break;
+			}
+		}
+	}
 
 	std::vector<uint32_t> found_ple;
 

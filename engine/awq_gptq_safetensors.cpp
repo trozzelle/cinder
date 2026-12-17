@@ -922,7 +922,8 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.data = rt.data;
 			return 0;
 		}
-		if (ends_with(canon, ".ssm_conv1d.weight")) {
+		if (ends_with(canon, ".ssm_conv1d.weight") ||
+		    ends_with(canon, ".shortconv.conv.weight")) {
 			if (!plane_dtype_is_float(rt.dtype)) {
 				set_err(err, "non-float ssm_conv1d dtype on '" + raw_name + "'");
 				return -EINVAL;
@@ -987,7 +988,9 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.data = rt.data;
 			return 0;
 		}
-		if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
+		if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight") ||
+		    ends_with(canon, ".ssm_d") || ends_with(canon, ".ssm_conv1d.bias") ||
+		    ends_with(canon, ".shortconv.conv.bias")) {
 			if (!plane_dtype_is_float(rt.dtype)) {
 				set_err(err, "non-float 1D SSM tensor dtype on '" + raw_name + "'");
 				return -EINVAL;

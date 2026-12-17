@@ -212,9 +212,19 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		const uint32_t flags2 = (cfg->qk_norm_full_dim ? (1u << 0) : 0u) |
 		                        (cfg->use_layer_norm ? (1u << 1) : 0u) |
 		                        (cfg->qk_norm_per_head_layernorm ? (1u << 2) : 0u) |
-		                        (cfg->parallel_attn_ffn ? (1u << 3) : 0u);
+		                        (cfg->parallel_attn_ffn ? (1u << 3) : 0u) |
+		                        (cfg->single_sublayer_blocks ? (1u << 4) : 0u);
 		append_val(buf, flags2);
 		append_val(buf, cfg->logit_scale);
+		append_val(buf, cfg->residual_scale);
+		append_val(buf, cfg->ssm_norm_groups);
+		append_val(buf, cfg->ssm_norm_eps);
+		append_val(buf, cfg->ssm_dt_min);
+		append_val(buf, cfg->ssm_dt_max);
+		append_val(buf, cfg->shortconv_l_cache);
+		append_val(buf, cfg->moe_latent_size);
+		const uint8_t dfa = static_cast<uint8_t>(cfg->ffn_act);
+		append_val(buf, dfa);
 		append_val(buf, cfg->attn_temp_scale);
 		append_val(buf, cfg->attn_temp_floor_scale);
 		append_val(buf, cfg->attn_temp_pos_offset);
@@ -631,9 +641,10 @@ std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store,
 uint64_t estimate_expert_bytes_in_layers(const ModelStore &store, uint32_t layer_start, uint32_t layer_end)
 {
 	static const char *const kExpSuffixes[] = {
-		"ffn_gate_exps.weight",  "ffn_up_exps.weight", "ffn_gate_up_exps.weight",
-		"ffn_down_exps.weight",  "ffn_gate_exps.bias", "ffn_up_exps.bias",
-		"ffn_gate_up_exps.bias", "ffn_down_exps.bias",
+		"ffn_gate_exps.weight",  "ffn_up_exps.weight",   "ffn_gate_up_exps.weight",
+		"ffn_down_exps.weight",  "ffn_gate_exps.bias",   "ffn_up_exps.bias",
+		"ffn_gate_up_exps.bias", "ffn_down_exps.bias",   "ffn_latent_down.weight",
+		"ffn_latent_down.bias",  "ffn_latent_up.weight", "ffn_latent_up.bias",
 	};
 	uint64_t total = 0u;
 	for (uint32_t l = layer_start; l < layer_end; l++) {
@@ -674,11 +685,11 @@ uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &
 		} else if (name == "token_embd.weight") {
 			emb_bytes = tv.total_nbytes();
 		} else if (name == "output_norm.weight" ||
-			   (cfg.is_inkling2() && name == "output_res_query.weight")) {
+		           (cfg.is_lfm2() && name == "token_embd_norm.weight") ||
+		           (cfg.is_inkling2() && name == "output_res_query.weight")) {
 			bytes += tv.total_nbytes();
-		} else if (want_mhc &&
-			   (name.compare(0u, 10u, "output_hc_") == 0 ||
-			    name.compare(0u, 8u, "hc_head_") == 0)) {
+		} else if (want_mhc && (name.compare(0u, 10u, "output_hc_") == 0 ||
+		                        name.compare(0u, 8u, "hc_head_") == 0)) {
 			bytes += tv.total_nbytes();
 		}
 	});
@@ -765,7 +776,8 @@ bool model_has_recurrent_delta_s(const ModelConfig &cfg)
 		return false;
 	for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
 		const LayerKind k = cfg.layer_kind(l);
-		if (k == LayerKind::LinearAttention || k == LayerKind::KdaLinearAttention)
+		if (k == LayerKind::LinearAttention || k == LayerKind::KdaLinearAttention ||
+		    k == LayerKind::Mamba2)
 			return true;
 	}
 	return false;
@@ -785,7 +797,7 @@ bool state_formats_fit_model(const ModelConfig &cfg, const EngineOptions &opts)
 		size_t s_elems = 0u;
 		if (k == LayerKind::KdaLinearAttention) {
 			s_elems = cfg.glm5.kda.delta_state_elems();
-		} else if (k == LayerKind::LinearAttention) {
+		} else if (k == LayerKind::LinearAttention || k == LayerKind::Mamba2) {
 			s_elems = static_cast<size_t>(cfg.ssm_val_heads) *
 				  static_cast<size_t>(cfg.ssm_key_dim) *
 				  static_cast<size_t>(cfg.ssm_val_dim);
@@ -883,8 +895,16 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 		const uint64_t s_bytes    = static_cast<uint64_t>(
 			recurrent_state_bytes(opts.state_format, cfg.glm5.kda.delta_state_elems()));
 		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
-	} else {
-		/* DeltaNet conv + S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
+	} else if (kind == LayerKind::ShortConv) {
+		/* ShortConv rolling conv state only (no S matrix) */
+		const uint64_t sc_hist = (cfg.shortconv_l_cache > 1u)
+		                                 ? static_cast<uint64_t>(cfg.shortconv_l_cache - 1u)
+		                                 : 0ull;
+		const uint64_t conv_bytes =
+			static_cast<uint64_t>(cfg.d_model) * sc_hist * sizeof(float);
+		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * conv_bytes;
+	} else if (kind == LayerKind::LinearAttention || kind == LayerKind::Mamba2) {
+		/* DeltaNet / Mamba-2 conv + S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
 		const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
 					   ? static_cast<uint64_t>(cfg.ssm_conv_kernel - 1u)
 					   : 0ull;

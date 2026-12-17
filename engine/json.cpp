@@ -39,14 +39,12 @@ void append_utf8(std::string &out, uint32_t cp)
 
 class Parser {
 public:
-	explicit Parser(std::string_view input,
-			std::string *err,
-			bool preserve_key_order = false,
-			bool reject_duplicate_keys = false)
-		: s_(input),
-		  err_(err),
-		  preserve_key_order_(preserve_key_order),
-		  reject_duplicate_keys_(reject_duplicate_keys) {}
+	explicit Parser(std::string_view input, std::string *err, bool preserve_key_order = false,
+	                bool reject_duplicate_keys = false, bool allow_nonfinite = false)
+	    : s_(input), err_(err), preserve_key_order_(preserve_key_order),
+	      reject_duplicate_keys_(reject_duplicate_keys), allow_nonfinite_(allow_nonfinite)
+	{
+	}
 
 	int parse_root(JsonValue &out)
 	{
@@ -66,6 +64,7 @@ private:
 	std::string     *err_ = nullptr;
 	bool             preserve_key_order_    = false;
 	bool             reject_duplicate_keys_ = false;
+	bool allow_nonfinite_ = false;
 
 	int fail(const char *msg)
 	{
@@ -326,13 +325,30 @@ private:
 			out = JsonValue(nullptr);
 			return 0;
 		}
+		if (allow_nonfinite_) {
+			if (c == 'I' && s_.substr(pos_, 8) == "Infinity") {
+				pos_ += 8;
+				out = JsonValue(std::numeric_limits<double>::infinity());
+				return 0;
+			}
+			if (c == '-' && s_.substr(pos_, 9) == "-Infinity") {
+				pos_ += 9;
+				out = JsonValue(-std::numeric_limits<double>::infinity());
+				return 0;
+			}
+			if (c == 'N' && s_.substr(pos_, 3) == "NaN") {
+				pos_ += 3;
+				out = JsonValue(std::numeric_limits<double>::quiet_NaN());
+				return 0;
+			}
+		}
 		if (c == '-' || (c >= '0' && c <= '9'))
 			return parse_number(out);
 		return fail("unexpected character");
 	}
 };
 
-void stringify_into(std::string &out, const JsonValue &v)
+void stringify_into(std::string &out, const JsonValue &v, bool allow_nonfinite = false)
 {
 	switch (v.type()) {
 	case JsonValue::Type::Null:
@@ -347,7 +363,13 @@ void stringify_into(std::string &out, const JsonValue &v)
 	case JsonValue::Type::Number: {
 		double d = v.as_double();
 		if (!std::isfinite(d)) {
-			out.append("null");
+			if (!allow_nonfinite) {
+				out.append("null");
+			} else if (std::isnan(d)) {
+				out.append("NaN");
+			} else {
+				out.append(d < 0.0 ? "-Infinity" : "Infinity");
+			}
 		} else {
 			if (d == 0.0)
 				d = 0.0; /* normalize -0.0 so compact round-trip is byte-identical */
@@ -366,7 +388,7 @@ void stringify_into(std::string &out, const JsonValue &v)
 		for (size_t i = 0; i < arr.size(); i++) {
 			if (i > 0)
 				out.push_back(',');
-			stringify_into(out, arr[i]);
+			stringify_into(out, arr[i], allow_nonfinite);
 		}
 		out.push_back(']');
 		break;
@@ -380,7 +402,7 @@ void stringify_into(std::string &out, const JsonValue &v)
 			first = false;
 			json_append_escaped(out, kv.first);
 			out.push_back(':');
-			stringify_into(out, kv.second);
+			stringify_into(out, kv.second, allow_nonfinite);
 		}
 		out.push_back('}');
 		break;
@@ -447,7 +469,8 @@ int json_parse(std::string_view input, JsonValue &out, std::string *err)
 
 int json_parse(std::string_view input, JsonValue &out, std::string *err, const JsonParseOptions &opts)
 {
-	Parser p(input, err, opts.preserve_key_order, opts.reject_duplicate_keys);
+	Parser p(input, err, opts.preserve_key_order, opts.reject_duplicate_keys,
+	         opts.allow_nonfinite);
 	return p.parse_root(out);
 }
 
@@ -455,7 +478,15 @@ std::string json_stringify(const JsonValue &v)
 {
 	std::string out;
 	out.reserve(128);
-	stringify_into(out, v);
+	stringify_into(out, v, false);
+	return out;
+}
+
+std::string json_stringify_allow_nonfinite(const JsonValue &v)
+{
+	std::string out;
+	out.reserve(128);
+	stringify_into(out, v, true);
 	return out;
 }
 

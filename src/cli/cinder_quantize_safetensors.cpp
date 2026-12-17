@@ -1649,7 +1649,7 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts, SafetensorsQuantSt
 			    tc_it != cfg_obj.end() && tc_it->second.is_object())
 				tc_it->second[q_key] = std::move(q_obj);
 		}
-		const std::string cfg_str = json_stringify(out_cfg) + "\n";
+		const std::string cfg_str = json_stringify_allow_nonfinite(out_cfg) + "\n";
 		std::ofstream cofs(out_dir / "config.json", std::ios::binary | std::ios::trunc);
 		if (!cofs.is_open() || !write_all(cofs, cfg_str.data(), cfg_str.size())) {
 			set_err(err, "failed to write config.json");

@@ -1695,6 +1695,14 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::MiniMaxM2;
 	} else if (out.arch_name == "command-r" || out.arch_name == "cohere2") {
 		out.arch = ArchKind::Cohere;
+	} else if (out.arch_name == "nemotron_h" || out.arch_name == "nemotron_h_moe") {
+		out.arch = ArchKind::NemotronH;
+	} else if (out.arch_name == "lfm2" || out.arch_name == "lfm2moe") {
+		out.arch = ArchKind::Lfm2;
+	} else if (out.arch_name == "granitehybrid") {
+		out.arch = ArchKind::GraniteHybrid;
+	} else if (out.arch_name == "bamba") {
+		out.arch = ArchKind::Bamba;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1704,6 +1712,10 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	const bool is_hybrid_arch = (out.arch == ArchKind::Qwen35 ||
 				     out.arch == ArchKind::Qwen35Moe ||
 				     out.arch == ArchKind::Qwen4Exp);
+	const bool is_mamba2_hybrid_arch =
+		(out.arch == ArchKind::NemotronH || out.arch == ArchKind::GraniteHybrid ||
+	         out.arch == ArchKind::Bamba);
+	const bool is_shortconv_hybrid_arch = (out.arch == ArchKind::Lfm2);
 
 	constexpr uint32_t kMaxLayers = 4096u;
 	auto get_u32_or_first = [&](const std::string &key, uint32_t &dst) -> bool {
@@ -1711,6 +1723,12 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			return true;
 		std::vector<uint32_t> arr;
 		if (get_u32_array(key, arr) && !arr.empty()) {
+			for (uint32_t v : arr) {
+				if (v > 0u) {
+					dst = v;
+					return true;
+				}
+			}
 			dst = arr[0];
 			return true;
 		}
@@ -1751,6 +1769,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		} else if (has_nextn_block(block_count)) {
 			out.n_layers = block_count;
 		}
+		/* Nemotron-H trailing NextN MTP blocks are ignored in causal-LM trunk mode. */
+		if (out.arch == ArchKind::NemotronH)
+			out.n_mtp_layers = 0u;
 	}
 
 	if (!get_u32(p + "embedding_length", out.d_model)) {
@@ -1823,7 +1844,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			out.d_ff_shared = static_cast<uint32_t>(shexp_down->dims[0]);
 		}
 	}
-	out.has_shared_expert = (shexp_gate != nullptr);
+	out.has_shared_expert = (shexp_gate != nullptr ||
+	                         find_tensor(moe_blk + "ffn_down_shexp.weight") != nullptr);
 
 	out.expert_weights_scale = 1.0f;
 	get_f32(p + "expert_weights_scale", out.expert_weights_scale);
@@ -1843,9 +1865,12 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 
 	out.rms_eps = (out.arch == ArchKind::Bert)
 	                      ? 1e-12f
-	                      : ((out.arch == ArchKind::Cohere) ? 1e-5f : 1e-6f);
-	if (!get_f32(p + "attention.layer_norm_epsilon", out.rms_eps))
-		get_f32(p + "attention.layer_norm_rms_epsilon", out.rms_eps);
+	                      : ((out.arch == ArchKind::Cohere || out.arch == ArchKind::Lfm2 ||
+	                          out.arch == ArchKind::NemotronH || out.arch == ArchKind::Bamba)
+	                                 ? 1e-5f
+	                                 : 1e-6f);
+	if (!get_f32(p + "attention.layer_norm_rms_epsilon", out.rms_eps))
+		get_f32(p + "attention.layer_norm_epsilon", out.rms_eps);
 	if (!std::isfinite(out.rms_eps) || out.rms_eps <= 0.0f) {
 		set_err(err, "invalid non-positive or non-finite '" + p +
 			     "attention.layer_norm_rms_epsilon'");
@@ -1855,8 +1880,11 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	out.rope_theta =
 		(out.arch == ArchKind::MiniMaxM2)
 			? 5000000.0f
-			: ((out.arch == ArchKind::Cohere && out.arch_name != "cohere2") ? 500000.0f
-	                                                                                : 10000.0f);
+			: (out.arch == ArchKind::Lfm2
+	                           ? 1000000.0f
+	                           : ((out.arch == ArchKind::Cohere && out.arch_name != "cohere2")
+	                                      ? 500000.0f
+	                                      : 10000.0f));
 	get_f32(p + "rope.freq_base", out.rope_theta);
 	if (!std::isfinite(out.rope_theta) || out.rope_theta <= 0.0f) {
 		set_err(err, "invalid non-positive or non-finite '" + p + "rope.freq_base'");
@@ -1910,12 +1938,18 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			out.image_token_id = tid;
 	}
 
+	/*
+	 * llama.cpp writes `granitehybrid` (covering Granite 4.0 Hybrid and Bamba) with
+	 * LLAMA_ROPE_TYPE_NORM (interleaved pairs, Q/K pre-permuted by convert_hf_to_gguf.py),
+	 * whereas `lfm2`/`lfm2moe` uses LLAMA_ROPE_TYPE_NEOX.
+	 */
 	out.rope_neox = (out.arch == ArchKind::Qwen2 || out.arch == ArchKind::Qwen3 ||
 	                 out.arch == ArchKind::Qwen35 || out.arch == ArchKind::Qwen35Moe ||
 	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma ||
 	                 out.arch == ArchKind::ModernBert || out.arch == ArchKind::Gemma3 ||
 	                 out.arch == ArchKind::Phi3 || out.arch == ArchKind::GptOss ||
-	                 out.arch == ArchKind::Gemma4 || out.arch == ArchKind::MiniMaxM2);
+	                 out.arch == ArchKind::Gemma4 || out.arch == ArchKind::MiniMaxM2 ||
+	                 out.arch == ArchKind::Lfm2);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -1943,15 +1977,63 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	std::vector<uint32_t> recurrent_layers;
 	bool has_recurrent_arr = get_u32_array(p + "attention.recurrent_layers", recurrent_layers);
 
+	std::vector<uint32_t> kvh_arr_all;
+	const bool has_kvh_arr = get_u32_array(p + "attention.head_count_kv", kvh_arr_all);
+	std::vector<uint32_t> ff_arr_all;
+	const bool has_ff_arr = get_u32_array(p + "feed_forward_length", ff_arr_all);
+
 	out.layer_kinds.resize(out.n_layers, LayerKind::FullAttention);
 	bool has_linear = false;
 	uint32_t first_linear_layer = 0;
+	bool has_mamba2 = false;
+	uint32_t first_mamba2_layer = 0;
 
 	for (uint32_t l = 0; l < out.n_layers; l++) {
 		std::string blk = "blk." + std::to_string(l) + ".";
 		LayerKind kind = LayerKind::FullAttention;
 
-		if (has_recurrent_arr && l < recurrent_layers.size()) {
+		if (out.arch == ArchKind::NemotronH) {
+			if (find_tensor(blk + "ssm_in.weight") != nullptr) {
+				kind = LayerKind::Mamba2;
+			} else if (find_tensor(blk + "attn_q.weight") != nullptr ||
+			           find_tensor(blk + "attn_qkv.weight") != nullptr) {
+				kind = LayerKind::FullAttention;
+			} else if (find_tensor(blk + "ffn_gate_inp.weight") != nullptr) {
+				kind = LayerKind::MoeOnly;
+			} else if (find_tensor(blk + "ffn_up.weight") != nullptr ||
+			           find_tensor(blk + "ffn_down.weight") != nullptr) {
+				kind = LayerKind::MlpOnly;
+			} else if (has_kvh_arr && l < kvh_arr_all.size() && has_ff_arr &&
+			           l < ff_arr_all.size()) {
+				if (kvh_arr_all[l] == 0u && ff_arr_all[l] == 0u)
+					kind = LayerKind::Mamba2;
+				else if (ff_arr_all[l] == 0u)
+					kind = LayerKind::FullAttention;
+				else
+					kind = (out.n_experts > 0u) ? LayerKind::MoeOnly
+					                            : LayerKind::MlpOnly;
+			}
+		} else if (is_mamba2_hybrid_arch) {
+			if (find_tensor(blk + "ssm_in.weight") != nullptr) {
+				kind = LayerKind::Mamba2;
+			} else if (find_tensor(blk + "attn_q.weight") != nullptr ||
+			           find_tensor(blk + "attn_qkv.weight") != nullptr) {
+				kind = LayerKind::FullAttention;
+			} else if (has_kvh_arr && l < kvh_arr_all.size()) {
+				kind = (kvh_arr_all[l] == 0u) ? LayerKind::Mamba2
+				                              : LayerKind::FullAttention;
+			}
+		} else if (is_shortconv_hybrid_arch) {
+			if (find_tensor(blk + "shortconv.in_proj.weight") != nullptr) {
+				kind = LayerKind::ShortConv;
+			} else if (find_tensor(blk + "attn_q.weight") != nullptr ||
+			           find_tensor(blk + "attn_qkv.weight") != nullptr) {
+				kind = LayerKind::FullAttention;
+			} else if (has_kvh_arr && l < kvh_arr_all.size()) {
+				kind = (kvh_arr_all[l] == 0u) ? LayerKind::ShortConv
+				                              : LayerKind::FullAttention;
+			}
+		} else if (has_recurrent_arr && l < recurrent_layers.size()) {
 			kind = (recurrent_layers[l] != 0u)
 				? LayerKind::LinearAttention
 				: LayerKind::FullAttention;
@@ -1971,6 +2053,10 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		if (kind == LayerKind::LinearAttention && !has_linear) {
 			has_linear = true;
 			first_linear_layer = l;
+		}
+		if (kind == LayerKind::Mamba2 && !has_mamba2) {
+			has_mamba2 = true;
+			first_mamba2_layer = l;
 		}
 
 		if (find_tensor(blk + "attn_q.bias") != nullptr ||
@@ -2087,10 +2173,71 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				     std::to_string(qkv_from_tensor) + ")");
 			return -EINVAL;
 		}
-		if (ssm_a && out.ssm_val_heads > 0 && ssm_a->dims[0] != out.ssm_val_heads) {
+		if (ssm_a && out.ssm_val_heads > 0 && ssm_a->nelements() != out.ssm_val_heads) {
 			set_err(err, "ssm_val_heads (" + std::to_string(out.ssm_val_heads) +
-				     ") does not match ssm_a dim (" +
-				     std::to_string(ssm_a->dims[0]) + ")");
+			                     ") does not match ssm_a element count (" +
+			                     std::to_string(ssm_a->nelements()) + ")");
+			return -EINVAL;
+		}
+	}
+
+	/* Parse Mamba-2 SSM geometry (Nemotron-H, Granite 4.0 Hybrid, Bamba). */
+	if (has_mamba2) {
+		const std::string m2_blk = "blk." + std::to_string(first_mamba2_layer) + ".";
+		const TensorView *conv_w = find_tensor(m2_blk + "ssm_conv1d.weight");
+		const TensorView *out_w = find_tensor(m2_blk + "ssm_out.weight");
+		const TensorView *ssm_a = find_tensor(m2_blk + "ssm_a");
+		const TensorView *snorm = find_tensor(m2_blk + "ssm_norm.weight");
+
+		out.ssm_conv_kernel = 4u;
+		if (!get_u32(p + "ssm.conv_kernel", out.ssm_conv_kernel) && conv_w &&
+		    conv_w->dims[0] <= std::numeric_limits<uint32_t>::max())
+			out.ssm_conv_kernel = static_cast<uint32_t>(conv_w->dims[0]);
+
+		get_u32(p + "ssm.state_size", out.ssm_key_dim);
+		get_u32(p + "ssm.group_count", out.ssm_key_heads);
+		get_u32(p + "ssm.time_step_rank", out.ssm_val_heads);
+		get_u32(p + "ssm.inner_size", out.ssm_inner_dim);
+		get_f32(p + "ssm.norm_epsilon", out.ssm_norm_eps);
+
+		if (out.ssm_val_heads == 0u && ssm_a &&
+		    ssm_a->nelements() <= std::numeric_limits<uint32_t>::max())
+			out.ssm_val_heads = static_cast<uint32_t>(ssm_a->nelements());
+		if (out.ssm_inner_dim == 0u && out_w &&
+		    out_w->dims[0] <= std::numeric_limits<uint32_t>::max())
+			out.ssm_inner_dim = static_cast<uint32_t>(out_w->dims[0]);
+		if (out.ssm_key_heads == 0u)
+			out.ssm_key_heads = 1u;
+		if (out.ssm_val_heads > 0u && out.ssm_inner_dim > 0u)
+			out.ssm_val_dim = out.ssm_inner_dim / out.ssm_val_heads;
+
+		uint64_t kh_kd = 0u;
+		uint64_t conv64 = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(out.ssm_key_heads),
+		                           static_cast<uint64_t>(out.ssm_key_dim), &kh_kd) ||
+		    __builtin_mul_overflow(2ull, kh_kd, &conv64) ||
+		    __builtin_add_overflow(conv64, static_cast<uint64_t>(out.ssm_inner_dim),
+		                           &conv64) ||
+		    conv64 > std::numeric_limits<uint32_t>::max()) {
+			set_err(err, "computed Mamba-2 conv_dim overflows uint32_t");
+			return -EOVERFLOW;
+		}
+		out.ssm_qkv_dim = static_cast<uint32_t>(conv64);
+
+		if (snorm && snorm->ndims >= 2u && snorm->dims[1] > 0u &&
+		    snorm->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+			out.ssm_norm_groups = static_cast<uint32_t>(snorm->dims[1]);
+		} else {
+			out.ssm_norm_groups =
+				(out.arch == ArchKind::NemotronH) ? out.ssm_key_heads : 1u;
+		}
+
+		if (out.ssm_val_heads == 0u || out.ssm_val_dim == 0u || out.ssm_key_dim == 0u ||
+		    out.ssm_key_heads == 0u || out.ssm_conv_kernel == 0u ||
+		    (out.ssm_val_heads % out.ssm_key_heads) != 0u ||
+		    static_cast<uint64_t>(out.ssm_val_heads) * out.ssm_val_dim !=
+		            out.ssm_inner_dim) {
+			set_err(err, "invalid or incomplete Mamba-2 SSM dimensions in GGUF");
 			return -EINVAL;
 		}
 	}
@@ -2896,6 +3043,127 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				out.layer_use_rope.resize(out.n_layers, 1u);
 				for (uint32_t l = 0u; l < out.n_layers; l++)
 					out.layer_use_rope[l] = out.is_swa_layer(l) ? 1u : 0u;
+			}
+		}
+
+		if (out.arch == ArchKind::NemotronH) {
+			out.single_sublayer_blocks = true;
+			out.ffn_act = FfnActivation::ReLU2;
+			out.moe_ffn_act = FfnActivation::ReLU2;
+			out.layer_use_rope.assign(out.n_layers, 0u);
+			get_u32(p + "moe_latent_size", out.moe_latent_size);
+
+			if (has_ff_arr && ff_arr_all.size() >= out.n_layers) {
+				uint32_t max_ff = 0u;
+				bool varies = false;
+				for (uint32_t l = 0u; l < out.n_layers; l++) {
+					if (ff_arr_all[l] > 0u) {
+						if (max_ff == 0u)
+							max_ff = ff_arr_all[l];
+						else if (ff_arr_all[l] != max_ff)
+							varies = true;
+						if (ff_arr_all[l] > max_ff)
+							max_ff = ff_arr_all[l];
+					}
+				}
+				if (max_ff > 0u)
+					out.d_ff = max_ff;
+				if (varies) {
+					out.layer_d_ff.assign(ff_arr_all.begin(),
+					                      ff_arr_all.begin() + out.n_layers);
+				}
+			}
+
+			if (out.n_experts > 0u) {
+				out.layer_is_moe.resize(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++)
+					out.layer_is_moe[l] =
+						(out.layer_kinds[l] == LayerKind::MoeOnly) ? 1u
+											   : 0u;
+				out.moe_router_sigmoid = true;
+				out.has_router_bias =
+					(find_tensor(moe_blk + "exp_probs_b.bias") != nullptr);
+				out.n_group = 1u;
+				out.topk_group = 1u;
+				get_u32(p + "expert_group_count", out.n_group);
+				get_u32(p + "expert_group_used_count", out.topk_group);
+				if (out.n_group == 0u)
+					out.n_group = 1u;
+				if (out.topk_group == 0u)
+					out.topk_group = out.n_group;
+				out.norm_topk_prob = out.expert_weights_norm;
+				out.routed_scaling_factor = out.expert_weights_scale;
+			}
+		}
+
+		if (out.arch == ArchKind::Lfm2) {
+			out.shortconv_l_cache = 3u;
+			get_u32(p + "shortconv.l_cache", out.shortconv_l_cache);
+			if (out.shortconv_l_cache == 0u) {
+				set_err(err, "invalid zero '" + p + "shortconv.l_cache'");
+				return -EINVAL;
+			}
+			if (out.sliding_window > 0u && out.layer_sliding_windows.empty()) {
+				out.layer_sliding_windows.resize(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++)
+					out.layer_sliding_windows[l] =
+						(out.layer_kinds[l] == LayerKind::FullAttention)
+							? out.sliding_window
+							: 0u;
+			}
+			if (out.n_experts > 0u) {
+				out.first_k_dense_replace = first_moe_layer;
+				out.layer_is_moe.resize(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++)
+					out.layer_is_moe[l] = (l >= first_moe_layer) ? 1u : 0u;
+				out.moe_router_sigmoid = true;
+				out.has_router_bias =
+					(find_tensor(moe_blk + "exp_probs_b.bias") != nullptr);
+				out.n_group = 1u;
+				out.topk_group = 1u;
+				out.norm_topk_prob = out.expert_weights_norm;
+				out.routed_scaling_factor = out.expert_weights_scale;
+			}
+		}
+
+		if (out.arch == ArchKind::GraniteHybrid) {
+			bool rope_finetuned = true;
+			get_bool(p + "rope.scaling.finetuned", rope_finetuned);
+			if (!rope_finetuned)
+				out.layer_use_rope.assign(out.n_layers, 0u);
+
+			if (get_f32(p + "embedding_scale", out.embed_scale) &&
+			    (!std::isfinite(out.embed_scale) || out.embed_scale <= 0.0f)) {
+				set_err(err, "invalid '" + p + "embedding_scale'");
+				return -EINVAL;
+			}
+			if (get_f32(p + "residual_scale", out.residual_scale) &&
+			    !std::isfinite(out.residual_scale)) {
+				set_err(err, "invalid '" + p + "residual_scale'");
+				return -EINVAL;
+			}
+			float attn_sc = 0.0f;
+			if (get_f32(p + "attention.scale", attn_sc)) {
+				if (!std::isfinite(attn_sc) || attn_sc <= 0.0f) {
+					set_err(err, "invalid '" + p + "attention.scale'");
+					return -EINVAL;
+				}
+				out.attn_scale_override = attn_sc;
+			}
+			/* Granite GGUF stores logit_scale as a DIVISOR (matching HF logits_scaling). */
+			float logit_div = 0.0f;
+			if (get_f32(p + "logit_scale", logit_div)) {
+				if (!std::isfinite(logit_div) || logit_div <= 0.0f) {
+					set_err(err, "invalid '" + p + "logit_scale'");
+					return -EINVAL;
+				}
+				out.logit_scale = 1.0f / logit_div;
+			}
+			if (out.n_experts > 0u) {
+				out.moe_softmax_after_topk = true;
+				out.norm_topk_prob = true;
+				out.expert_weights_norm = true;
+				out.routed_scaling_factor = out.expert_weights_scale;
 			}
 		}
 

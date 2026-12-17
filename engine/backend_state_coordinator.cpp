@@ -682,7 +682,15 @@ size_t BackendStateCoordinator::layer_state_bytes(const ModelConfig &cfg,
 	} else if (kind == LayerKind::KdaLinearAttention) {
 		bytes += cfg.glm5.kda.conv_state_elems() * sizeof(float) +
 			 recurrent_state_bytes(live_state_format_, cfg.glm5.kda.delta_state_elems());
+	} else if (kind == LayerKind::ShortConv) {
+		const size_t conv_hist = (cfg.shortconv_l_cache > 1u)
+		                                 ? static_cast<size_t>(cfg.shortconv_l_cache - 1u)
+		                                 : 0u;
+		bytes += static_cast<size_t>(cfg.d_model) * conv_hist * sizeof(float);
+	} else if (layer_kind_is_ffn_only(kind)) {
+		/* MlpOnly / MoeOnly blocks hold zero KV or recurrent state. */
 	} else {
+		/* LinearAttention and Mamba2 share conv_dim=ssm_qkv_dim and S=[ssm_val_heads, ssm_val_dim, ssm_key_dim]. */
 		const size_t conv_hist = (cfg.ssm_conv_kernel > 1u)
 						 ? static_cast<size_t>(cfg.ssm_conv_kernel - 1u)
 						 : 0u;
