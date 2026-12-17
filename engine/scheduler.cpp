@@ -967,6 +967,8 @@ uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, const Engi
 	return bytes;
 }
 
+} /* namespace */
+
 uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 				     const EngineOptions &opts,
 				     bool experts_only,
@@ -987,11 +989,21 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			const uint64_t d_sh = (cfg.d_ff_shared > 0u) ? cfg.d_ff_shared : cfg.d_ff_expert;
 			bytes += cap * (2ull * d_sh + d) * sizeof(float);
 		}
+		/* Nemotron-H latent MoE bottleneck: moe_lat_in_buf_ + moe_lat_acc_buf_ (the expert worker runs it too). */
+		if (cfg.moe_latent_size > 0u)
+			bytes += 2ull * cap * cfg.moe_latent_size * sizeof(float);
 
-		if (cfg.swiglu_limit > 0.0f) {
-			/* Clamped-SwiGLU experts run one expert at a time (HipBackend::moe_limit_scratch_wanted). */
-			bytes += cap * (d + 3ull * cfg.d_ff_expert) * sizeof(float);
+		if (cfg.swiglu_limit > 0.0f || cfg.moe_latent_size > 0u ||
+		    cfg.moe_ffn_act == FfnActivation::ReLU2) {
+			/* Clamped-SwiGLU, non-gated ReLU^2, and latent MoE experts take the per-expert
+			 * path on every matmul_path (HipBackend::moe_limit_scratch_wanted); Metal non-gated
+			 * ReLU^2 experts additionally allocate cap * top_k * (2 * d_ff_expert + 1) floats. */
+			const uint64_t exp_in_d = std::max<uint64_t>(d, cfg.moe_latent_size);
+			bytes += cap * (exp_in_d + 3ull * cfg.d_ff_expert) * sizeof(float);
 			bytes += cap * top_k * (sizeof(uint32_t) + sizeof(float));
+			if (cfg.moe_ffn_act == FfnActivation::ReLU2)
+				bytes += cap * top_k * (2ull * cfg.d_ff_expert + 1ull) *
+				         sizeof(float);
 		} else if (opts.matmul_path != MatmulPath::Scalar) {
 			/* Token-grouped MoE prefill scratch: sorted activations + index maps, the worst-case
 			 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
@@ -1010,6 +1022,22 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 	if (!experts_only) {
 		/* token_ids, hidden, optional h_nextn */
 		bytes += cap * (sizeof(int32_t) + 2ull * res_d * sizeof(float));
+
+		if (cfg.has_any_mamba2() || cfg.has_any_shortconv()) {
+			/* hy_proj_buf_ (in_proj rows) + hy_conv_buf_ (convolved xBC) + hy_y_buf_ (mixer output) */
+			const bool m2 = cfg.has_any_mamba2();
+			const bool sc = cfg.has_any_shortconv();
+			const uint64_t in_w = std::max<uint64_t>(
+				m2 ? static_cast<uint64_t>(cfg.ssm_inner_dim) + cfg.ssm_qkv_dim +
+						cfg.ssm_val_heads
+				   : 0ull,
+				sc ? 3ull * d : 0ull);
+			const uint64_t conv_w =
+				std::max<uint64_t>(m2 ? cfg.ssm_qkv_dim : 0ull, sc ? d : 0ull);
+			const uint64_t y_w =
+				std::max<uint64_t>(m2 ? cfg.ssm_inner_dim : 0ull, sc ? d : 0ull);
+			bytes += cap * (in_w + conv_w + y_w) * sizeof(float);
+		}
 
 		if (cfg.uses_mla()) {
 			if (has_dsa_layers(cfg) || has_full_attention_layers(cfg) || cfg.has_mtp())
@@ -1100,6 +1128,9 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 
 	return bytes;
 }
+
+namespace
+{
 
 /* Two-stage scaling: 0.875 * GiB gives 28.0 for 32 GiB; resolve_hip_budget_bytes then applies its 0.90 * 1e9
  * usable share, preserving the exact legacy 32 GiB split. */

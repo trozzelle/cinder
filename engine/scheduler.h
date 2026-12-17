@@ -549,6 +549,13 @@ uint32_t        fit_auto_prefill_chunk(uint32_t ceiling,
 				       const std::function<uint64_t(uint32_t)> &scratch_bytes);
 uint32_t        clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_tokens);
 
+/*
+ * Per-device activation scratch estimate for one backend: `experts_only` for an expert-split secondary,
+ * `has_head` when it owns the LM head (exposed for unit testing).
+ */
+uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg, const EngineOptions &opts,
+                                     bool experts_only, bool has_head, uint32_t ctx_len);
+
 /* Auto-placement resolvers (exposed for unit testing). */
 uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,

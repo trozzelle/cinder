@@ -197,6 +197,10 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 | **Qwen 2 / 2.5 / 3** | Dense Qwen2, Qwen2.5, and Qwen3 models |
 | **Qwen 3.5 / 3.6** | Hybrid Gated DeltaNet + Full Attention, MoE, embedded MTP |
 | **Qwen 4** | mHC, QSA, PLE, MoE, standalone or embedded MTP |
+| **Nemotron-H / Nemotron-3** | NVIDIA hybrid Mamba-2 + NoPE attention + ReLU² MLP / latent MoE (`M` / `*` / `-` / `E` single-sublayer blocks, `noaux_tc` routing with a shared ReLU² expert, trailing `mtp.*` blocks ignored) |
+| **LFM2 / LFM2.5 / LFM2-MoE** | Liquid hybrid gated short convolution (conv-only state) + QK-norm GQA, dense or sigmoid MoE with `expert_bias` |
+| **Granite 4.0 Hybrid** | IBM Mamba-2 + NoPE / RoPE attention, dense or MoE with `shared_mlp`, embedding / attention / residual / logit multipliers |
+| **Bamba** | IBM Mamba-2 + partial-RoPE GQA + SwiGLU |
 | **DeepSeek / GLM-4.7 / Kimi-K2** | DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2 (MLA latent KV, absorbed decode, MTP) |
 | **GLM-5.3-Flash** | 4-stream mHC, KDA + DeepSeek Sparse Attention, MoE, MTP |
 | **Inkling 2 Mini** | Looped transformer (depth residuals, SiTU MoE) |
@@ -237,8 +241,8 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 | `--weights <mode>` | `none` | Load-time in-situ quantization for `F32`/`F16`/`BF16` checkpoints (`none`, `auto`, `q8_0`, `fp8`, `q4_0`, `mlx8`, `mlx4`, `mxfp4`) |
 | `--lora <spec>` | none | Repeatable runtime LoRA adapter (`[<name>=]<path>[:<scale>]`; HF PEFT, MLX-LM, or GGUF LoRA) |
 | `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `bf16`, `f8_e4m3`/`fp8`, `q8_0`, `q4_0`, `tq4`, `tq3`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
-| `--state-format <fmt>` | `fp32` | Live GDN/KDA recurrent state format (`fp32`, `bf16`; halves live recurrent VRAM) |
-| `--cached-state-format <fmt>` | `auto` | Cached snapshot recurrent state format (`auto`, `fp32`, `bf16`, `q8_0`; ~3.8x smaller `.cpx`/RAM snapshots) |
+| `--state-format <fmt>` | `fp32` | Live GDN/KDA/Mamba-2 recurrent state format (`fp32`, `bf16`; halves live recurrent VRAM; ShortConv conv-only state stays `fp32`) |
+| `--cached-state-format <fmt>` | `auto` | Cached snapshot recurrent state format for GDN/KDA/Mamba-2 (`auto`, `fp32`, `bf16`, `q8_0`; ~3.8x smaller `.cpx`/RAM snapshots) |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`) |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB (`--prefix-cache-slots 0` disables) |
