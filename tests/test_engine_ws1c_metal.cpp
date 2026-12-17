@@ -347,9 +347,9 @@ void add_mamba(MiniGgufWriter &w, const std::string &p, const MambaW &mw, const 
 }
 
 /* Nemotron-H: M * - E (dense 3-layer M * - when !with_moe); with_bias adds mixer / MLP / latent / expert biases. */
-fs::path build_nemotron(const fs::path &dir, bool with_moe, bool with_bias)
+fs::path build_nemotron(const fs::path &dir, bool with_moe, bool with_bias,
+                        const MambaDims &m = MambaDims{}, const char *tag = "")
 {
-	const MambaDims m;
 	const uint32_t d_ff = 24u, d_lat = 12u, d_ff_exp = 16u, d_ff_sh = 20u, n_exp = 4u,
 		       top_k = 2u;
 	const uint32_t n_layers = with_moe ? 4u : 3u;
@@ -435,7 +435,7 @@ fs::path build_nemotron(const fs::path &dir, bool with_moe, bool with_bias)
 		}
 	}
 	const fs::path path = dir / (std::string("nemotron_") + (with_moe ? "moe" : "dense") +
-	                             (with_bias ? "_bias" : "") + ".gguf");
+	                             (with_bias ? "_bias" : "") + tag + ".gguf");
 	CHECK(w.write(path), "write " + path.string());
 	return path;
 }
@@ -1124,9 +1124,20 @@ int main()
 	const fs::path bamba = build_bamba(dir.path);
 	expect_family("Bamba", bamba);
 
+	std::printf("--- Wide d_state=128 & odd head_dim=11 ---\n");
+	MambaDims wide_m{};
+	wide_m.heads = 4u;
+	wide_m.hd = 11u; /* non-multiple of 8 exercises inactive threadgroup rows */
+	wide_m.groups = 2u;
+	wide_m.dstate = 128u; /* > 32 exercises multi-stride lane loops (4x32) */
+	wide_m.conv_k = 4u;
+	const fs::path nem_wide = build_nemotron(dir.path, false, false, wide_m, "_wide128_hd11");
+	expect_family("Nemotron-H wide d_state=128 hd=11", nem_wide);
+
 	std::printf("--- SSD chunking, BF16 state, dt clamps ---\n");
 	for (const auto &[label, path] :
 	     {std::pair<const char *, fs::path>{"Nemotron-H", nem_moe},
+	      std::pair<const char *, fs::path>{"Nemotron-H wide128", nem_wide},
 	      std::pair<const char *, fs::path>{"Bamba", bamba},
 	      std::pair<const char *, fs::path>{"Granite MoE", gr_moe}}) {
 		std::unique_ptr<ModelStore> store;
