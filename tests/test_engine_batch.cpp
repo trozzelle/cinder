@@ -6148,6 +6148,173 @@ void test_batch_dynamic_kv_grow_and_nvme_swap(bool cpu_only)
 	            cpu_only ? "cpu" : "metal");
 }
 
+void test_batch_moe_expert_cache(bool cpu_only)
+{
+	const std::string path = write_tiny_model(ArchKind::Qwen35Moe, 0x4B0Eu);
+	ScopedTempFile guard(path);
+
+	const std::vector<std::vector<int32_t>> prompts = {
+		{2, 5, 9, 13, 17, 21, 25, 29, 3, 7},
+		{4, 8, 12, 16, 20, 24, 28, 32, 6, 10, 14, 18},
+		{11, 15, 19, 23, 27, 31, 35, 39, 12, 16, 20},
+		{3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39},
+	};
+	constexpr uint32_t kGenTokens = 6u;
+
+	auto run_batch = [&](const EngineOptions &opts, std::vector<std::vector<int32_t>> &out_toks,
+	                     MoeCacheStats &out_stats) -> bool {
+		DualGpuEngine eng;
+		std::string err;
+		if (eng.init(opts, &err) != 0) {
+			std::fprintf(stderr, "  moe_cache init failed: %s\n", err.c_str());
+			return false;
+		}
+		out_toks.assign(prompts.size(), {});
+		std::vector<int> rcs(prompts.size(), -1);
+		uint32_t done = 0u;
+		for (size_t i = 0u; i < prompts.size(); ++i) {
+			BatchSubmitItem item{};
+			item.req.prompt_ids = prompts[i];
+			item.req.max_tokens = kGenTokens;
+			item.req.temperature = 0.0f;
+			item.req.seed = 42u + i;
+			item.on_done = [&, i](int rc, const RunStats &st, const std::string &gerr) {
+				rcs[i] = rc;
+				out_toks[i] = st.generated_ids;
+				if (rc != 0) {
+					std::fprintf(stderr,
+					             "  moe_cache batch[%zu] failed (%d): %s\n", i,
+					             rc, gerr.c_str());
+				}
+				done++;
+			};
+			if (eng.submit_batch_request(std::move(item)) != 0) {
+				eng.shutdown();
+				return false;
+			}
+		}
+		uint32_t guard = 0u;
+		while (done < prompts.size() && guard++ < 512u) {
+			if (!eng.step_batch(&err))
+				break;
+		}
+		if (done < prompts.size()) {
+			std::fprintf(stderr, "  moe_cache batch incomplete (%u/%zu): %s\n", done,
+			             prompts.size(), err.c_str());
+			eng.shutdown();
+			return false;
+		}
+		out_stats = eng.moe_cache_stats();
+		eng.shutdown();
+		for (int rc : rcs) {
+			if (rc != 0)
+				return false;
+		}
+		return true;
+	};
+
+	EngineOptions ref_opts{};
+	ref_opts.mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+	ref_opts.model_path = path;
+	ref_opts.context_len = 128u;
+	ref_opts.max_batch_size = 4u;
+	ref_opts.prefix_cache_slots = 0u;
+	std::vector<std::vector<int32_t>> ref_toks;
+	MoeCacheStats ref_stats{};
+	CHECK(run_batch(ref_opts, ref_toks, ref_stats),
+	      "moe_cache uncached reference run succeeds");
+	CHECK(!ref_stats.enabled, "uncached reference has moe_cache disabled");
+
+	/* 1. Single device with moe_cache_slots = 2 (E = 4) */
+	{
+		EngineOptions o = ref_opts;
+		o.moe_cache_slots = 2u;
+		o.moe_cold_tier = MoeColdTier::Auto;
+		std::vector<std::vector<int32_t>> got;
+		MoeCacheStats st{};
+		CHECK(run_batch(o, got, st), "moe_cache single-device run succeeds");
+		CHECK(got == ref_toks, "moe_cache single-device tokens match uncached reference");
+		if (cpu_only) {
+			CHECK(!st.enabled, "SingleCpu leaves moe_cache disabled");
+		} else {
+			CHECK(st.enabled && st.slots_per_layer == 2u &&
+			              st.total_local_experts == 4u && st.n_cached_layers == 2u &&
+			              st.cache_vram_bytes > 0u && st.misses > 0u && st.hits > 0u,
+			      "SingleMetal moe_cache stats populated with hits & misses");
+		}
+	}
+
+	/* 2. SingleMetal with MoeColdTier::Cpu */
+	if (!cpu_only) {
+		EngineOptions o = ref_opts;
+		o.moe_cache_slots = 2u;
+		o.moe_cold_tier = MoeColdTier::Cpu;
+		std::vector<std::vector<int32_t>> got;
+		MoeCacheStats st{};
+		CHECK(run_batch(o, got, st), "moe_cache cpu-cold run succeeds");
+		CHECK(got == ref_toks, "moe_cache cpu-cold tokens match uncached reference");
+		CHECK(st.enabled && st.cpu_cold_evals > 0u,
+		      "moe_cache cpu-cold records cpu_cold_evals > 0");
+	}
+
+	/* 3. LayerSplit (split_layer = 1) with moe_cache_slots = 2 */
+	{
+		EngineOptions o = ref_opts;
+		o.mode = ExecMode::LayerSplit;
+		o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		o.second_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		o.split_layer = 1u;
+		o.moe_cache_slots = 2u;
+		std::vector<std::vector<int32_t>> got;
+		MoeCacheStats st{};
+		CHECK(run_batch(o, got, st), "moe_cache layer-split run succeeds");
+		CHECK(got == ref_toks, "moe_cache layer-split tokens match uncached reference");
+		if (!cpu_only) {
+			CHECK(st.enabled && st.n_cached_layers == 2u && st.slots_per_layer == 2u &&
+			              st.misses > 0u,
+			      "LayerSplit aggregates moe_cache stats across both partitions");
+		}
+	}
+
+	/* 4. ExpertSplit (50/50 split: 2 experts/side) with moe_cache_slots = 1 */
+	{
+		EngineOptions o = ref_opts;
+		o.mode = ExecMode::ExpertSplit;
+		o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		o.second_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		o.expert_ratio = 0.5f;
+		o.moe_cache_slots = 1u;
+		std::vector<std::vector<int32_t>> got;
+		MoeCacheStats st{};
+		CHECK(run_batch(o, got, st), "moe_cache expert-split run succeeds");
+		CHECK(got == ref_toks, "moe_cache expert-split tokens match uncached reference");
+		if (!cpu_only) {
+			CHECK(st.enabled && st.slots_per_layer == 2u &&
+			              st.total_local_experts == 4u && st.n_cached_layers == 2u &&
+			              st.misses > 0u,
+			      "ExpertSplit aggregates moe_cache stats across trunk and worker");
+		}
+	}
+
+	/* 5. CLI flag parsing via try_parse_engine_flag */
+	{
+		EngineOptions parsed{};
+		cli::EngineCliState st{};
+		char a0[] = "cinder-infer", a1[] = "--moe-cache-gb", a2[] = "6.5",
+		     a3[] = "--moe-cache-slots", a4[] = "2", a5[] = "--moe-cold-tier",
+		     a6[] = "gpu-stream";
+		char *argv[] = {a0, a1, a2, a3, a4, a5, a6};
+		for (int i = 1; i < 7; ++i)
+			CHECK(cli::try_parse_engine_flag(7, argv, i, parsed, st) == 1,
+			      "parse --moe-cache-* CLI flags");
+		CHECK(parsed.moe_cache_gb == 6.5f && parsed.moe_cache_slots == 2u &&
+		              parsed.moe_cold_tier == MoeColdTier::GpuStream,
+		      "--moe-cache-* CLI values stored");
+	}
+
+	std::printf("[PASS] test_batch_moe_expert_cache (%s)\n", cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
@@ -6191,6 +6358,7 @@ int main()
 	test_batch_swa_layersplit_and_prefill_decode(/*cpu_only=*/true);
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/true);
 	test_batch_dynamic_kv_grow_and_nvme_swap(/*cpu_only=*/true);
+	test_batch_moe_expert_cache(/*cpu_only=*/true);
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
 	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
@@ -6228,6 +6396,7 @@ int main()
 	test_batch_swa_layersplit_and_prefill_decode(/*cpu_only=*/false);
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/false);
 	test_batch_dynamic_kv_grow_and_nvme_swap(/*cpu_only=*/false);
+	test_batch_moe_expert_cache(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

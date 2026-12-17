@@ -110,6 +110,23 @@ inline bool parse_head_screen_mode(const std::string &s, HeadScreenMode &out)
 	return false;
 }
 
+inline bool parse_moe_cold_tier(const std::string &s, MoeColdTier &out)
+{
+	if (s == "auto") {
+		out = MoeColdTier::Auto;
+		return true;
+	}
+	if (s == "gpu-stream") {
+		out = MoeColdTier::GpuStream;
+		return true;
+	}
+	if (s == "cpu") {
+		out = MoeColdTier::Cpu;
+		return true;
+	}
+	return false;
+}
+
 inline bool parse_u32(const char *s, uint32_t &out)
 {
 	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
@@ -419,6 +436,36 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		state.expert_ratio_set = (opts.expert_ratio > 0.0f);
+		return 1;
+	}
+	if (arg == "--moe-cache-gb") {
+		const char *v = require_arg("--moe-cache-gb");
+		if (!v || !parse_f32(v, opts.moe_cache_gb) || opts.moe_cache_gb < 0.0f) {
+			std::fprintf(
+				stderr,
+				"Error: invalid --moe-cache-gb (must be finite >= 0; 0 = auto)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--moe-cache-slots") {
+		const char *v = require_arg("--moe-cache-slots");
+		if (!v || !parse_u32(v, opts.moe_cache_slots)) {
+			std::fprintf(stderr, "Error: invalid --moe-cache-slots (must be integer >= "
+			                     "0; 0 = auto)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--moe-cold-tier") {
+		const char *v = require_arg("--moe-cold-tier");
+		if (!v || !parse_moe_cold_tier(v, opts.moe_cold_tier)) {
+			std::fprintf(stderr,
+			             "Error: invalid --moe-cold-tier '%s' (expected "
+			             "auto|gpu-stream|cpu)\n",
+			             v ? v : "");
+			return -1;
+		}
 		return 1;
 	}
 	if (arg == "--draft-mode") {

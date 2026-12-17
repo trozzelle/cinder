@@ -110,6 +110,9 @@ struct RouterModelConfig {
 	std::optional<uint32_t> kv_swap_disk_writes_gb; /* inherited from [router]; 0 = unlimited */
 	std::optional<uint32_t>     split_layer;  /* explicit layer-split only; 0 = let the planner choose */
 	std::optional<double>       expert_ratio; /* explicit expert-split only; 0 = let the planner choose */
+	std::optional<double> moe_cache_gb;       /* MoE hot expert cache cap in GB; 0 = auto */
+	std::optional<uint32_t> moe_cache_slots; /* Resident expert slots per MoE layer; 0 = auto */
+	std::string moe_cold_tier;               /* "" | auto | gpu-stream | cpu */
 	std::optional<FitGpuChoice> first_gpu;    /* explicit layer-split / expert-split only */
 	std::optional<FitGpuChoice> second_gpu;   /* (the pool reserves memory for exactly this layout) */
 	std::optional<FitGpuChoice> prefill_gpu;
@@ -174,6 +177,9 @@ struct RouterConfig {
 	uint32_t kv_swap_disk_writes_gb =
 		40u;         /* router-wide rolling 24h SSD write cap (GiB); 0 = unlimited */
 	std::string weights; /* default load-time ISQ for models that omit `weights` */
+	std::optional<double> moe_cache_gb;      /* default MoE hot expert cache cap in GB */
+	std::optional<uint32_t> moe_cache_slots; /* default resident expert slots per MoE layer */
+	std::string moe_cold_tier;    /* default cold MoE policy: "" | auto | gpu-stream | cpu */
 	std::string calibration_path; /* explicit --calibration path ("" = default path) */
 	bool no_calibration = false;  /* --no-calibration / CINDER_NO_CALIBRATION=1 */
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */

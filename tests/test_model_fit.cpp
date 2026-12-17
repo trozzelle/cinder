@@ -890,6 +890,244 @@ void test_kv_and_recurrent_state_compression_cli_and_fit()
 	std::printf("  [PASS] KV & recurrent state compression CLI parsing and model_fit accounting\n");
 }
 
+void test_moe_expert_cache_fit_and_cli()
+{
+	const HardwareProfile hw_metal_only = make_mac64_r9700(false);
+	const HardwareProfile hw_dual = make_mac64_r9700(true);
+
+	/* 1. Full-resident MoE stays unchanged (moe_cache_enabled == false). */
+	{
+		ModelFootprint fp = make_moe(4u, 20u, 48u, 128u);
+		fp.n_experts_used = 8u;
+		fp.moe_layer_count = 48u;
+		fp.per_layer_routed_expert_bytes.assign(48u, (20ull * kGiB) / 48u);
+		FitRequest req;
+		req.policy = AutoPolicy::MetalOnly;
+		const FitPlan plan = plan_model_fit(fp, hw_metal_only, req);
+		assert(plan.fits);
+		assert(plan.chosen_mode == FitExecMode::SingleMetal);
+		assert(!plan.moe_cache_enabled);
+		assert(plan.moe_cache_slots == 0u);
+		assert(plan.moe_cache_vram_bytes == 0u);
+	}
+
+	/* 2. Oversized 235B-class MoE (10 GiB trunk + 128 GiB routed experts across 128 experts = 1 GiB/slot)
+	 *    falls back to moe_cache_enabled == true on a 64 GiB Mac (43.2 GiB Metal budget). */
+	{
+		ModelFootprint fp235 = make_moe(10u, 128u, 64u, 128u);
+		fp235.n_experts_used = 8u;
+		fp235.moe_layer_count = 64u;
+		fp235.per_layer_routed_expert_bytes.assign(64u, 2ull * kGiB);
+		FitRequest req;
+		req.policy = AutoPolicy::MetalOnly;
+		req.max_batch_size = 4u;
+		const FitPlan plan = plan_model_fit(fp235, hw_metal_only, req);
+		assert(plan.fits);
+		assert(plan.chosen_mode == FitExecMode::SingleMetal);
+		assert(plan.moe_cache_enabled);
+		assert(plan.moe_cache_slots >= 8u && plan.moe_cache_slots < 128u);
+		assert(plan.moe_cache_vram_bytes > 0u);
+		assert(plan.metal_bytes <= plan.metal_budget_bytes);
+		assert(plan.reason.find("moe-cache=") != std::string::npos);
+
+		/* JSON & text formatters surface moe_cache fields cleanly. */
+		const std::string jtxt = format_fit_plan_json(fp235, hw_metal_only, plan);
+		JsonValue j;
+		std::string perr;
+		assert(json_parse(jtxt, j, &perr) == 0 && j.is_object());
+		assert(j.find("moe_cache_enabled") && j.find("moe_cache_enabled")->as_bool(false));
+		assert(j.find("moe_cache_slots") &&
+		       j.find("moe_cache_slots")->as_int(0) == plan.moe_cache_slots);
+		const std::string ttxt =
+			format_fit_plan_text("qwen-235b", fp235, hw_metal_only, plan);
+		assert(ttxt.find("moe_cache=") != std::string::npos);
+	}
+
+	/* 2b. Oversized 671B-class DeepSeek MoE falls back cleanly in dual-GPU UnifiedFirst too. */
+	{
+		ModelFootprint fp671 = make_moe(16u, 320u, 60u, 256u);
+		fp671.arch = ArchKind::DeepSeekMla;
+		fp671.n_experts_used = 8u;
+		fp671.moe_layer_count = 58u;
+		fp671.per_layer_routed_expert_bytes.assign(60u, 0u);
+		for (uint32_t l = 2u; l < 60u; ++l)
+			fp671.per_layer_routed_expert_bytes[l] = (320ull * kGiB) / 58u;
+		FitRequest req;
+		req.policy = AutoPolicy::UnifiedFirst;
+		req.max_batch_size = 2u;
+		const FitPlan plan = plan_model_fit(fp671, hw_dual, req);
+		assert(plan.fits);
+		assert(plan.moe_cache_enabled);
+		assert(plan.moe_cache_slots >= 8u && plan.moe_cache_slots < 256u);
+		assert(plan.metal_bytes <= plan.metal_budget_bytes);
+		assert(plan.hip_bytes <= plan.hip_budget_bytes);
+	}
+
+	/* 3. Explicit moe_cache_gb and moe_cache_slots overrides work even when full model fits. */
+	{
+		ModelFootprint fp = make_moe(4u, 16u, 32u, 64u); /* 0.25 GiB / slot */
+		fp.n_experts_used = 4u;
+		fp.moe_layer_count = 32u;
+		fp.per_layer_routed_expert_bytes.assign(32u, (16ull * kGiB) / 32u);
+
+		FitRequest r_slots;
+		r_slots.policy = AutoPolicy::MetalOnly;
+		r_slots.moe_cache_slots = 12u;
+		r_slots.moe_cold_tier = MoeColdTier::Cpu;
+		const FitPlan ps = plan_model_fit(fp, hw_metal_only, r_slots);
+		assert(ps.fits && ps.moe_cache_enabled && ps.moe_cache_slots == 12u);
+		assert(ps.moe_cold_tier == MoeColdTier::Cpu);
+		assert(ps.metal_bytes < fp.total_weight_bytes);
+
+		FitRequest r_gb;
+		r_gb.policy = AutoPolicy::MetalOnly;
+		r_gb.moe_cache_gb = 4.0f; /* ~4 GB / 0.25 GiB = ~14 slots */
+		const FitPlan pg = plan_model_fit(fp, hw_metal_only, r_gb);
+		assert(pg.fits && pg.moe_cache_enabled);
+		assert(pg.moe_cache_slots >= 8u && pg.moe_cache_slots <= 16u);
+
+		/* Requesting >= n_experts slots disables caching cleanly. */
+		FitRequest r_all;
+		r_all.policy = AutoPolicy::MetalOnly;
+		r_all.moe_cache_slots = 128u;
+		const FitPlan pa = plan_model_fit(fp, hw_metal_only, r_all);
+		assert(pa.fits && !pa.moe_cache_enabled && pa.moe_cache_slots == 0u);
+	}
+
+	/* 4. Floor violation (even min_slots exceeds budget) returns fits == false with explicit diagnostic. */
+	{
+		ModelFootprint fp_huge =
+			make_moe(38u, 256u, 64u,
+		                 64u); /* 4 GiB/slot, min_slots=8 -> 32 GiB cache + 38 GiB trunk */
+		fp_huge.n_experts_used = 8u;
+		fp_huge.moe_layer_count = 64u;
+		fp_huge.per_layer_routed_expert_bytes.assign(64u, 4ull * kGiB);
+		FitRequest req;
+		req.policy = AutoPolicy::MetalOnly;
+		const FitPlan plan = plan_model_fit(fp_huge, hw_metal_only, req);
+		assert(!plan.fits);
+		assert(plan.reason.find("minimum MoE cached footprint") != std::string::npos);
+	}
+
+	/* 5. Dense models ignore moe_cache_gb / moe_cache_slots cleanly. */
+	{
+		const ModelFootprint fp_dense = make_dense(16u);
+		FitRequest req;
+		req.policy = AutoPolicy::MetalOnly;
+		req.moe_cache_gb = 4.0f;
+		req.moe_cache_slots = 8u;
+		const FitPlan plan = plan_model_fit(fp_dense, hw_metal_only, req);
+		assert(plan.fits);
+		assert(!plan.moe_cache_enabled);
+		assert(plan.moe_cache_slots == 0u);
+		assert(plan.moe_cache_vram_bytes == 0u);
+	}
+
+	/* 6. inspect_model_footprint_store populates n_experts_used, moe_layer_count, per_layer_routed_expert_bytes. */
+	{
+		FakeStore s;
+		s.add("token_embd.weight", 64ull * kMiB);
+		s.add("output.weight", 64ull * kMiB);
+		s.add("blk.0.attn_q.weight", 32ull * kMiB);
+		s.add("blk.0.ffn_gate.weight", 32ull * kMiB); /* dense layer 0 */
+		s.add("blk.1.attn_q.weight", 32ull * kMiB);
+		s.add("blk.1.ffn_gate_exps.weight", 256ull * kMiB);
+		s.add("blk.1.ffn_up_exps.weight", 256ull * kMiB);
+		s.add("blk.1.ffn_down_exps.weight", 256ull * kMiB);
+		ModelConfig mc;
+		mc.arch = ArchKind::Qwen35Moe;
+		mc.n_layers = 2u;
+		mc.d_model = 512u;
+		mc.n_heads = 8u;
+		mc.n_kv_heads = 4u;
+		mc.head_dim = 64u;
+		mc.n_experts = 16u;
+		mc.n_experts_used = 4u;
+		mc.max_seq_len = 8192u;
+		ModelFootprint fp;
+		assert(inspect_model_footprint_store(s, mc, KvCacheType::F16, KvCacheType::F16,
+		                                     fp) == 0);
+		assert(fp.is_moe && fp.n_experts == 16u && fp.n_experts_used == 4u);
+		assert(fp.moe_layer_count == 1u);
+		assert(fp.per_layer_routed_expert_bytes.size() == 2u);
+		assert(fp.per_layer_routed_expert_bytes[0] == 0u);
+		assert(fp.per_layer_routed_expert_bytes[1] == 768ull * kMiB);
+		assert(fp.moe_cache_supported);
+
+		/* Embedded MTP layer (blk.2.*) routed experts stay in shared_trunk_bytes (100% resident). */
+		s.add("blk.2.ffn_gate_exps.weight", 256ull * kMiB);
+		s.add("blk.2.ffn_up_exps.weight", 256ull * kMiB);
+		s.add("blk.2.ffn_down_exps.weight", 256ull * kMiB);
+		ModelFootprint fp_mtp;
+		assert(inspect_model_footprint_store(s, mc, KvCacheType::F16, KvCacheType::F16,
+		                                     fp_mtp) == 0);
+		assert(fp_mtp.routed_expert_bytes == 768ull * kMiB);
+		assert(fp_mtp.shared_trunk_bytes == fp.shared_trunk_bytes + 768ull * kMiB);
+
+		/* Unsupported architectures (mHC / Qwen4Exp, MLA + swiglu_limit > 0) set moe_cache_supported == false. */
+		ModelConfig mc_mhc = mc;
+		mc_mhc.arch = ArchKind::Qwen4Exp;
+		mc_mhc.hc_mult = 4u;
+		ModelFootprint fp_mhc;
+		assert(inspect_model_footprint_store(s, mc_mhc, KvCacheType::F16, KvCacheType::F16,
+		                                     fp_mhc) == 0);
+		assert(!fp_mhc.moe_cache_supported);
+
+		ModelConfig mc_mla_lim = mc;
+		mc_mla_lim.arch = ArchKind::DeepSeekMla;
+		mc_mla_lim.mla.kv_lora_rank = 64u;
+		mc_mla_lim.mla.qk_nope_head_dim = 32u;
+		mc_mla_lim.mla.qk_rope_head_dim = 32u;
+		mc_mla_lim.mla.v_head_dim = 32u;
+		mc_mla_lim.swiglu_limit = 7.0f;
+		ModelFootprint fp_mla_lim;
+		assert(inspect_model_footprint_store(s, mc_mla_lim, KvCacheType::F16,
+		                                     KvCacheType::F16, fp_mla_lim) == 0);
+		assert(!fp_mla_lim.moe_cache_supported);
+
+		/* Oversized Qwen4Exp (mHC) fails fit cleanly instead of producing an unsupported cached plan. */
+		ModelFootprint big_mhc = make_moe(10u, 128u, 64u, 128u);
+		big_mhc.arch = ArchKind::Qwen4Exp;
+		big_mhc.moe_cache_supported = false;
+		FitRequest req_mhc;
+		req_mhc.policy = AutoPolicy::MetalOnly;
+		assert(!plan_model_fit(big_mhc, hw_metal_only, req_mhc).fits);
+	}
+
+	/* 7. CLI flag parsing for --moe-cache-gb, --moe-cache-slots, --moe-cold-tier. */
+	{
+		EngineOptions opts;
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve";
+		char a1[] = "--moe-cache-gb", a2[] = "12.5";
+		char a3[] = "--moe-cache-slots", a4[] = "16";
+		char a5[] = "--moe-cold-tier", a6[] = "cpu";
+		char *argv[] = {a0, a1, a2, a3, a4, a5, a6};
+		for (int i = 1; i < 7; ++i)
+			assert(cli::try_parse_engine_flag(7, argv, i, opts, st) == 1);
+		assert(opts.moe_cache_gb == 12.5f);
+		assert(opts.moe_cache_slots == 16u);
+		assert(opts.moe_cold_tier == MoeColdTier::Cpu);
+
+		char b1[] = "--moe-cold-tier", b2[] = "invalid";
+		char *bad1[] = {a0, b1, b2};
+		int bi = 1;
+		assert(cli::try_parse_engine_flag(3, bad1, bi, opts, st) == -1);
+
+		char c1[] = "--moe-cache-gb", c2[] = "-1.0";
+		char *bad2[] = {a0, c1, c2};
+		bi = 1;
+		assert(cli::try_parse_engine_flag(3, bad2, bi, opts, st) == -1);
+
+		char d1[] = "--moe-cache-slots", d2[] = "abc";
+		char *bad3[] = {a0, d1, d2};
+		bi = 1;
+		assert(cli::try_parse_engine_flag(3, bad3, bi, opts, st) == -1);
+	}
+
+	std::printf("  [PASS] MoE expert cache model_fit placement and CLI flag parsing\n");
+}
+
 } /* namespace */
 
 int main()
@@ -903,6 +1141,7 @@ int main()
 	test_round1_regressions();
 	test_speculative_drafter_sizing();
 	test_kv_and_recurrent_state_compression_cli_and_fit();
+	test_moe_expert_cache_fit_and_cli();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

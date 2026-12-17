@@ -4321,6 +4321,8 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
 	KvSwapStats sws{};
+	MoeCacheStats mcs{};
+	mcs.cold_tier = opts_.engine.moe_cold_tier;
 	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	kvs.pool.kv_type_k = opts_.engine.kv_type_k;
 	kvs.pool.kv_type_v = opts_.engine.kv_type_v;
@@ -4329,6 +4331,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
 		sws = engine_.kv_swap_stats();
+		mcs = engine_.moe_cache_stats();
 		if (bs.max_slots <= 1u) {
 			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
 			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
@@ -4425,6 +4428,25 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	cobj["kv_pool"]      = std::move(kv);
 	cobj["kv_swap"] = std::move(sw);
 
+	JsonValue mc = JsonValue::make_object();
+	mc["enabled"] = mcs.enabled;
+	mc["cold_tier"] = moe_cold_tier_name(mcs.cold_tier);
+	mc["slots_per_layer"] = static_cast<int64_t>(mcs.slots_per_layer);
+	mc["total_experts"] = static_cast<int64_t>(mcs.total_local_experts);
+	mc["n_cached_layers"] = static_cast<int64_t>(mcs.n_cached_layers);
+	mc["cache_vram_bytes"] = static_cast<int64_t>(mcs.cache_vram_bytes);
+	mc["hits"] = static_cast<int64_t>(mcs.hits);
+	mc["misses"] = static_cast<int64_t>(mcs.misses);
+	const uint64_t mc_lookups = mcs.hits + mcs.misses;
+	mc["hit_rate"] = mc_lookups > 0u
+	                         ? static_cast<double>(mcs.hits) / static_cast<double>(mc_lookups)
+	                         : 0.0;
+	mc["evictions"] = static_cast<int64_t>(mcs.evictions);
+	mc["cpu_cold_evals"] = static_cast<int64_t>(mcs.cpu_cold_evals);
+	mc["stream_bytes"] = static_cast<int64_t>(mcs.stream_bytes);
+	mc["waves_total"] = static_cast<int64_t>(mcs.waves_total);
+	cobj["moe_cache"] = std::move(mc);
+
 	JsonValue item = JsonValue::make_object();
 	item["id"]     = model_alias_;
 	item["cinder"] = std::move(cobj);
@@ -4455,12 +4477,14 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
 	KvSwapStats sws{};
+	MoeCacheStats mcs{};
 	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	if (engine_resident && !is_dedicated) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
 		sws = engine_.kv_swap_stats();
+		mcs = engine_.moe_cache_stats();
 		if (bs.max_slots <= 1u) {
 			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
 			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
@@ -4540,6 +4564,22 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "cinder_serve_kv_swap_prefetch_hits_total " << sws.prefetch_hits << "\n"
 	   << "# TYPE cinder_serve_kv_swap_errors_total counter\n"
 	   << "cinder_serve_kv_swap_errors_total " << sws.errors << "\n"
+	   << "# TYPE cinder_serve_moe_cache_slots gauge\n"
+	   << "cinder_serve_moe_cache_slots " << mcs.slots_per_layer << "\n"
+	   << "# TYPE cinder_serve_moe_cache_vram_bytes gauge\n"
+	   << "cinder_serve_moe_cache_vram_bytes " << mcs.cache_vram_bytes << "\n"
+	   << "# TYPE cinder_serve_moe_cache_hits_total counter\n"
+	   << "cinder_serve_moe_cache_hits_total " << mcs.hits << "\n"
+	   << "# TYPE cinder_serve_moe_cache_misses_total counter\n"
+	   << "cinder_serve_moe_cache_misses_total " << mcs.misses << "\n"
+	   << "# TYPE cinder_serve_moe_cache_evictions_total counter\n"
+	   << "cinder_serve_moe_cache_evictions_total " << mcs.evictions << "\n"
+	   << "# TYPE cinder_serve_moe_cache_cpu_cold_evals_total counter\n"
+	   << "cinder_serve_moe_cache_cpu_cold_evals_total " << mcs.cpu_cold_evals << "\n"
+	   << "# TYPE cinder_serve_moe_cache_stream_bytes_total counter\n"
+	   << "cinder_serve_moe_cache_stream_bytes_total " << mcs.stream_bytes << "\n"
+	   << "# TYPE cinder_serve_moe_cache_waves_total counter\n"
+	   << "cinder_serve_moe_cache_waves_total " << mcs.waves_total << "\n"
 	   << "# TYPE cinder_serve_constrained_requests_total counter\n"
 	   << "cinder_serve_constrained_requests_total "
 	   << constrained_requests_total_.load(std::memory_order_relaxed) << "\n"

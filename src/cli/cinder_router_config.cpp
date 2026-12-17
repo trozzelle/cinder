@@ -375,6 +375,14 @@ bool parse_weights_name(const std::string &s, std::string &out)
 	return true;
 }
 
+bool parse_moe_cold_tier_name(const std::string &s, std::string &out)
+{
+	if (s != "auto" && s != "gpu-stream" && s != "cpu")
+		return false;
+	out = s;
+	return true;
+}
+
 bool parse_matmul_name(const std::string &s, std::string &out)
 {
 	if (s != "auto" && s != "scalar" && s != "wmma" && s != "mpp")
@@ -596,6 +604,9 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--max-batch-size", "max_batch_size"},
 	{"--split-layer", "split_layer"},
 	{"--expert-ratio", "expert_ratio"},
+	{"--moe-cache-gb", "moe_cache_gb"},
+	{"--moe-cache-slots", "moe_cache_slots"},
+	{"--moe-cold-tier", "moe_cold_tier"},
 	{"--first-gpu", "first_gpu"},
 	{"--second-gpu", "second_gpu"},
 	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
@@ -834,6 +845,9 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "cache_history_spacing",
 	                                  "split_layer",
 	                                  "expert_ratio",
+	                                  "moe_cache_gb",
+	                                  "moe_cache_slots",
+	                                  "moe_cold_tier",
 	                                  "first_gpu",
 	                                  "second_gpu",
 	                                  "prefill_gpu",
@@ -1028,6 +1042,16 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.metal_vram_budget_gb = x;
+		if (int rc = get_double(d, t, "moe_cache_gb", 0.0, 1048576.0, x, present))
+			return rc;
+		if (present)
+			m.moe_cache_gb = x;
+		uint32_t msu = 0u;
+		if (int rc = get_uint(d, t, "moe_cache_slots", 0, static_cast<int64_t>(UINT32_MAX),
+		                      msu, present))
+			return rc;
+		if (present)
+			m.moe_cache_slots = msu;
 	}
 	{
 		FitGpuChoice g{};
@@ -1054,6 +1078,9 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		return rc;
 	if (int rc = get_enum(d, t, "weights", "none, auto, q8_0, fp8, q4_0, mlx8, mlx4 or mxfp4",
 	                      parse_weights_name, m.weights, present))
+		return rc;
+	if (int rc = get_enum(d, t, "moe_cold_tier", "auto, gpu-stream or cpu",
+	                      parse_moe_cold_tier_name, m.moe_cold_tier, present))
 		return rc;
 	if (int rc = get_enum(d, t, "matmul_path", "auto, scalar, wmma or mpp", parse_matmul_name, m.matmul_path, present))
 		return rc;
@@ -1360,14 +1387,28 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 
 int parse_router_table(const Diag &d, const TomlTable &t, const std::string &config_dir, RouterConfig &cfg)
 {
-	if (int rc = reject_unknown_keys(
-		    d, t,
-		    {"host", "port", "auto_policy", "discover_cache", "max_loaded", "idle_ttl",
-	             "load_wait_timeout", "shutdown_timeout", "prefix_cache_disk_mb",
-	             "prefix_cache_dir", "prefix_cache_disk_writes_gb", "kv_swap_ram_mb",
-	             "kv_swap_disk_mb", "kv_swap_dir", "kv_swap_disk_writes_gb",
-	             "cache_history_spacing", "weights"},
-		    "[router]"))
+	if (int rc = reject_unknown_keys(d, t,
+	                                 {"host",
+	                                  "port",
+	                                  "auto_policy",
+	                                  "discover_cache",
+	                                  "max_loaded",
+	                                  "idle_ttl",
+	                                  "load_wait_timeout",
+	                                  "shutdown_timeout",
+	                                  "prefix_cache_disk_mb",
+	                                  "prefix_cache_dir",
+	                                  "prefix_cache_disk_writes_gb",
+	                                  "kv_swap_ram_mb",
+	                                  "kv_swap_disk_mb",
+	                                  "kv_swap_dir",
+	                                  "kv_swap_disk_writes_gb",
+	                                  "cache_history_spacing",
+	                                  "weights",
+	                                  "moe_cache_gb",
+	                                  "moe_cache_slots",
+	                                  "moe_cold_tier"},
+	                                 "[router]"))
 		return rc;
 
 	bool present = false;
@@ -1442,6 +1483,21 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		cfg.kv_swap_disk_writes_gb = u;
 	if (int rc = get_enum(d, t, "weights", "none, auto, q8_0, fp8, q4_0, mlx8, mlx4 or mxfp4",
 	                      parse_weights_name, cfg.weights, present))
+		return rc;
+	{
+		double x = 0.0;
+		if (int rc = get_double(d, t, "moe_cache_gb", 0.0, 1048576.0, x, present))
+			return rc;
+		if (present)
+			cfg.moe_cache_gb = x;
+	}
+	if (int rc = get_uint(d, t, "moe_cache_slots", 0, static_cast<int64_t>(UINT32_MAX), u,
+	                      present))
+		return rc;
+	if (present)
+		cfg.moe_cache_slots = u;
+	if (int rc = get_enum(d, t, "moe_cold_tier", "auto, gpu-stream or cpu",
+	                      parse_moe_cold_tier_name, cfg.moe_cold_tier, present))
 		return rc;
 	if (const TomlValue *pv = t.find("prefix_cache_dir")) {
 		bool ok = pv->is_string() && !pv->str.empty();
@@ -1538,6 +1594,12 @@ void apply_router_model_defaults(RouterConfig &cfg)
 	for (RouterModelConfig &m : cfg.models) {
 		if (m.weights.empty() && !cfg.weights.empty())
 			m.weights = cfg.weights;
+		if (!m.moe_cache_gb.has_value() && cfg.moe_cache_gb.has_value())
+			m.moe_cache_gb = cfg.moe_cache_gb;
+		if (!m.moe_cache_slots.has_value() && cfg.moe_cache_slots.has_value())
+			m.moe_cache_slots = cfg.moe_cache_slots;
+		if (m.moe_cold_tier.empty() && !cfg.moe_cold_tier.empty())
+			m.moe_cold_tier = cfg.moe_cold_tier;
 		const bool opted_out = m.prefix_cache_disk.has_value() && !*m.prefix_cache_disk;
 		if (opted_out || cfg.prefix_cache_disk_mb == 0u) {
 			m.prefix_cache_disk_mb = std::nullopt;
