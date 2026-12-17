@@ -905,6 +905,7 @@ private:
 
 	mutable std::mutex              kv_stats_mu_;
 	KvPoolStats                     cached_kv_stats_{};
+	MoeCacheStats cached_moe_cache_stats_{};
 	mutable std::mutex                        jlens_mu_;
 	std::shared_ptr<const scope::LoadedJlens> active_jlens_;
 

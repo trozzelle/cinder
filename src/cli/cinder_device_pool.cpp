@@ -1648,14 +1648,11 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 	 * %.9g round-trips the float. */
 	if (expert_split && plan.expert_ratio > 0.0f)
 		add("--expert-ratio", fmt_double(static_cast<double>(plan.expert_ratio), "%.9g"));
-	if (plan.moe_cache_enabled && plan.moe_cache_slots > 0u)
+	if (plan.moe_cache_enabled && plan.moe_cache_slots > 0u) {
 		add("--moe-cache-slots", std::to_string(plan.moe_cache_slots));
-	else if (m.moe_cache_slots && *m.moe_cache_slots > 0u)
-		add("--moe-cache-slots", std::to_string(*m.moe_cache_slots));
-	else if (m.moe_cache_gb && *m.moe_cache_gb > 0.0)
-		add("--moe-cache-gb", fmt_double(*m.moe_cache_gb, "%.9g"));
-	if (!m.moe_cold_tier.empty())
-		add("--moe-cold-tier", m.moe_cold_tier);
+		if (!m.moe_cold_tier.empty())
+			add("--moe-cold-tier", m.moe_cold_tier);
+	}
 	add("--context-len", std::to_string(plan.resolved_context_len));
 
 	if (m.max_batch_size)

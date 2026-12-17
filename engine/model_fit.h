@@ -119,8 +119,10 @@ struct ModelFootprint {
 	ModelTask task = ModelTask::Generation;
 	bool bidirectional = false;
 	std::string           weight_format_label;
-	bool                  is_moe                   = false;
-	uint32_t              n_layers                 = 0u;
+	bool is_moe = false;
+	bool moe_cache_supported =
+		true; /* false when architecture/config cannot use slot-cached MoE */
+	uint32_t n_layers = 0u;
 	uint32_t d_model = 0u;
 	uint32_t max_split_layer =
 		0xFFFFFFFFu; /* < n_layers when KV sharing constrains LayerSplit */

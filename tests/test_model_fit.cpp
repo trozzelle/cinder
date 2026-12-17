@@ -1052,6 +1052,46 @@ void test_moe_expert_cache_fit_and_cli()
 		assert(fp.per_layer_routed_expert_bytes.size() == 2u);
 		assert(fp.per_layer_routed_expert_bytes[0] == 0u);
 		assert(fp.per_layer_routed_expert_bytes[1] == 768ull * kMiB);
+		assert(fp.moe_cache_supported);
+
+		/* Embedded MTP layer (blk.2.*) routed experts stay in shared_trunk_bytes (100% resident). */
+		s.add("blk.2.ffn_gate_exps.weight", 256ull * kMiB);
+		s.add("blk.2.ffn_up_exps.weight", 256ull * kMiB);
+		s.add("blk.2.ffn_down_exps.weight", 256ull * kMiB);
+		ModelFootprint fp_mtp;
+		assert(inspect_model_footprint_store(s, mc, KvCacheType::F16, KvCacheType::F16,
+		                                     fp_mtp) == 0);
+		assert(fp_mtp.routed_expert_bytes == 768ull * kMiB);
+		assert(fp_mtp.shared_trunk_bytes == fp.shared_trunk_bytes + 768ull * kMiB);
+
+		/* Unsupported architectures (mHC / Qwen4Exp, MLA + swiglu_limit > 0) set moe_cache_supported == false. */
+		ModelConfig mc_mhc = mc;
+		mc_mhc.arch = ArchKind::Qwen4Exp;
+		mc_mhc.hc_mult = 4u;
+		ModelFootprint fp_mhc;
+		assert(inspect_model_footprint_store(s, mc_mhc, KvCacheType::F16, KvCacheType::F16,
+		                                     fp_mhc) == 0);
+		assert(!fp_mhc.moe_cache_supported);
+
+		ModelConfig mc_mla_lim = mc;
+		mc_mla_lim.arch = ArchKind::DeepSeekMla;
+		mc_mla_lim.mla.kv_lora_rank = 64u;
+		mc_mla_lim.mla.qk_nope_head_dim = 32u;
+		mc_mla_lim.mla.qk_rope_head_dim = 32u;
+		mc_mla_lim.mla.v_head_dim = 32u;
+		mc_mla_lim.swiglu_limit = 7.0f;
+		ModelFootprint fp_mla_lim;
+		assert(inspect_model_footprint_store(s, mc_mla_lim, KvCacheType::F16,
+		                                     KvCacheType::F16, fp_mla_lim) == 0);
+		assert(!fp_mla_lim.moe_cache_supported);
+
+		/* Oversized Qwen4Exp (mHC) fails fit cleanly instead of producing an unsupported cached plan. */
+		ModelFootprint big_mhc = make_moe(10u, 128u, 64u, 128u);
+		big_mhc.arch = ArchKind::Qwen4Exp;
+		big_mhc.moe_cache_supported = false;
+		FitRequest req_mhc;
+		req_mhc.policy = AutoPolicy::MetalOnly;
+		assert(!plan_model_fit(big_mhc, hw_metal_only, req_mhc).fits);
 	}
 
 	/* 7. CLI flag parsing for --moe-cache-gb, --moe-cache-slots, --moe-cold-tier. */

@@ -616,11 +616,12 @@ bool try_prefill_accel(const ModelFootprint &fp, const FitRequest &req, uint64_t
 
 bool moe_cache_eligible(const ModelFootprint &fp)
 {
-	if (!fp.is_moe || fp.n_experts <= 1u || fp.routed_expert_bytes == 0u || fp.bidirectional ||
-	    fp.arch == ArchKind::Inkling2Loop || fp.arch == ArchKind::Glm5Next ||
-	    fp.arch == ArchKind::Whisper || fp.arch == ArchKind::Parakeet ||
-	    fp.arch == ArchKind::Qwen3Tts || fp.arch == ArchKind::Kokoro ||
-	    fp.arch == ArchKind::OrpheusTts)
+	if (!fp.is_moe || !fp.moe_cache_supported || fp.n_experts <= 1u ||
+	    fp.routed_expert_bytes == 0u || fp.bidirectional || fp.arch == ArchKind::Inkling2Loop ||
+	    fp.arch == ArchKind::Glm5Next || fp.arch == ArchKind::Qwen4Exp ||
+	    fp.arch == ArchKind::NemotronH || fp.arch == ArchKind::Whisper ||
+	    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
+	    fp.arch == ArchKind::Kokoro || fp.arch == ArchKind::OrpheusTts)
 		return false;
 	if (!fp.per_layer_routed_expert_bytes.empty() && fp.moe_layer_count == 0u)
 		return false;
@@ -1576,9 +1577,13 @@ int inspect_model_footprint_store(const ModelStore &store,
 	    !recurrent_state_format_is_valid_live(live_state_format))
 		return -EINVAL;
 	out = ModelFootprint{};
-	out.arch              = cfg.arch;
-	out.is_moe            = cfg.n_experts > 0u;
-	out.n_layers          = cfg.n_layers;
+	out.arch = cfg.arch;
+	out.is_moe = cfg.n_experts > 0u;
+	out.moe_cache_supported = !cfg.is_inkling2() && !cfg.has_mhc() && !cfg.is_glm5() &&
+	                          !(cfg.uses_mla() && cfg.swiglu_limit > 0.0f) &&
+	                          !ffn_activation_is_non_gated(cfg.moe_ffn_act) &&
+	                          cfg.moe_latent_size == 0u;
+	out.n_layers = cfg.n_layers;
 	out.d_model = cfg.d_model;
 	if (cfg.has_kv_sharing())
 		out.max_split_layer = cfg.first_kv_producer_layer();
@@ -1618,13 +1623,14 @@ int inspect_model_footprint_store(const ModelStore &store,
 		if (ops && ops->name)
 			format_bytes[ops->name] += tv.total_nbytes();
 		const bool is_routed = is_routed_expert_tensor_name(name);
-		if (is_routed)
-			routed_bytes += tb;
 		uint32_t layer_idx = 0u;
 		if (parse_blk_layer_idx(name, cfg.n_layers, layer_idx)) {
 			out.per_layer_bytes[layer_idx] += tb;
-			if (is_routed)
+			if (is_routed) {
+				/* Only trunk layers [0, n_layers) are split/cached; embedded MTP layers stay 100% resident. */
+				routed_bytes += tb;
 				out.per_layer_routed_expert_bytes[layer_idx] += tb;
+			}
 		}
 	});
 	uint32_t moe_layers = 0u;

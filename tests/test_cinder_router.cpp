@@ -2915,20 +2915,21 @@ bool test_moe_cache_router_config()
 	CHECK(has_flag(args0, "--moe-cold-tier", "cpu"),
 	      "child args forward inherited --moe-cold-tier");
 
-	/* Case B: uncached plan still forwards explicit config overrides */
+	/* Case B: uncached plan must NOT forward MoE cache flags (protects ineligible/dense models inheriting [router] defaults) */
 	FitPlan plain_plan{};
 	plain_plan.chosen_mode = FitExecMode::SingleMetal;
 	plain_plan.resolved_context_len = 4096u;
 	const auto args1 =
 		build_child_serve_args(cfg.models[1], plain_plan, root + "/port", "", true);
-	CHECK(has_flag(args1, "--moe-cache-slots", "12"),
-	      "child args forward explicit --moe-cache-slots");
-	CHECK(has_flag(args1, "--moe-cold-tier", "gpu-stream"),
-	      "child args forward overridden --moe-cold-tier");
+	CHECK(!has_flag(args1, "--moe-cache-slots") && !has_flag(args1, "--moe-cache-gb") &&
+	              !has_flag(args1, "--moe-cold-tier"),
+	      "uncached plan does not forward --moe-cache-* flags for overridden model");
 	const auto args0_plain =
 		build_child_serve_args(cfg.models[0], plain_plan, root + "/port", "", true);
-	CHECK(has_flag(args0_plain, "--moe-cache-gb", "16.5"),
-	      "child args forward explicit --moe-cache-gb when slots unset");
+	CHECK(!has_flag(args0_plain, "--moe-cache-slots") &&
+	              !has_flag(args0_plain, "--moe-cache-gb") &&
+	              !has_flag(args0_plain, "--moe-cold-tier"),
+	      "uncached plan does not forward inherited [router] --moe-cache-* flags");
 
 	/* Reject invalid moe_cold_tier */
 	const std::string bad_tier =

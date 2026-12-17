@@ -1202,11 +1202,19 @@ uint64_t count_paged_kv_layers(const ModelConfig &cfg, uint32_t layer_start, uin
  * the paged KV pool: weights (less the experts offloaded to the other device), per-layer recurrent / index
  * state, and the embedding / head it owns.
  */
+bool moe_cache_config_supported(const ModelConfig &cfg)
+{
+	return cfg.is_moe() && cfg.n_experts > 1u && !cfg.is_bidirectional() &&
+	       !cfg.is_inkling2() && !cfg.has_mhc() && !cfg.is_glm5() &&
+	       !(cfg.uses_mla() && cfg.swiglu_limit > 0.0f) &&
+	       !ffn_activation_is_non_gated(cfg.moe_ffn_act) && cfg.moe_latent_size == 0u;
+}
+
 uint32_t resolve_moe_cache_slots_for_slice(const ModelStore &store, const ModelConfig &cfg,
                                            const EngineOptions &opts, uint32_t layer_start,
                                            uint32_t layer_end, uint32_t n_local_experts)
 {
-	if (!cfg.is_moe() || cfg.n_experts <= 1u || n_local_experts <= 1u)
+	if (!moe_cache_config_supported(cfg) || n_local_experts <= 1u)
 		return 0u;
 	if (opts.moe_cache_slots > 0u)
 		return (opts.moe_cache_slots < n_local_experts) ? opts.moe_cache_slots : 0u;
@@ -2265,6 +2273,7 @@ void DualGpuEngine::shutdown()
 	{
 		std::lock_guard<std::mutex> lk(kv_stats_mu_);
 		cached_kv_stats_ = KvPoolStats{};
+		cached_moe_cache_stats_ = MoeCacheStats{};
 	}
 	{
 		std::lock_guard<std::mutex> lk(jlens_mu_);
@@ -2379,8 +2388,38 @@ void DualGpuEngine::refresh_kv_pool_stats()
 				st = sec;
 		}
 	}
+	MoeCacheStats mcs{};
+	auto merge_moe = [&](const MoeCacheStats &s) {
+		if (!s.enabled)
+			return;
+		if (!mcs.enabled) {
+			mcs = s;
+			return;
+		}
+		mcs.cache_vram_bytes += s.cache_vram_bytes;
+		mcs.hits += s.hits;
+		mcs.misses += s.misses;
+		mcs.evictions += s.evictions;
+		mcs.cpu_cold_evals += s.cpu_cold_evals;
+		mcs.stream_bytes += s.stream_bytes;
+		mcs.waves_total += s.waves_total;
+		if (opts_.mode == ExecMode::ExpertSplit) {
+			mcs.total_local_experts += s.total_local_experts;
+			mcs.slots_per_layer += s.slots_per_layer;
+			mcs.n_cached_layers = std::max(mcs.n_cached_layers, s.n_cached_layers);
+		} else {
+			mcs.n_cached_layers += s.n_cached_layers;
+			mcs.slots_per_layer = std::min(mcs.slots_per_layer, s.slots_per_layer);
+		}
+	};
+	if (primary_)
+		merge_moe(primary_->moe_cache_stats());
+	if (secondary_)
+		merge_moe(secondary_->moe_cache_stats());
+
 	std::lock_guard<std::mutex> lk(kv_stats_mu_);
 	cached_kv_stats_ = st;
+	cached_moe_cache_stats_ = mcs;
 }
 
 KvPoolRuntimeStats DualGpuEngine::kv_pool_stats() const
@@ -2401,35 +2440,8 @@ KvSwapStats DualGpuEngine::kv_swap_stats() const
 
 MoeCacheStats DualGpuEngine::moe_cache_stats() const
 {
-	MoeCacheStats out{};
-	auto merge = [&](const MoeCacheStats &s) {
-		if (!s.enabled)
-			return;
-		if (!out.enabled) {
-			out = s;
-			return;
-		}
-		out.cache_vram_bytes += s.cache_vram_bytes;
-		out.hits += s.hits;
-		out.misses += s.misses;
-		out.evictions += s.evictions;
-		out.cpu_cold_evals += s.cpu_cold_evals;
-		out.stream_bytes += s.stream_bytes;
-		out.waves_total += s.waves_total;
-		if (opts_.mode == ExecMode::ExpertSplit) {
-			out.total_local_experts += s.total_local_experts;
-			out.slots_per_layer += s.slots_per_layer;
-			out.n_cached_layers = std::max(out.n_cached_layers, s.n_cached_layers);
-		} else {
-			out.n_cached_layers += s.n_cached_layers;
-			out.slots_per_layer = std::min(out.slots_per_layer, s.slots_per_layer);
-		}
-	};
-	if (primary_)
-		merge(primary_->moe_cache_stats());
-	if (secondary_)
-		merge(secondary_->moe_cache_stats());
-	return out;
+	std::lock_guard<std::mutex> lk(kv_stats_mu_);
+	return cached_moe_cache_stats_;
 }
 
 std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, std::string *err)
