@@ -29,6 +29,8 @@
 #include "metal_residency.h"
 #include "model_weight_manifest.h"
 #include "mla_model.h"
+#include "moe_cold_cpu.h"
+#include "moe_expert_cache.h"
 #include "quant_format.h"
 #include "rope_math.h"
 #include "moe_grouping.h"
@@ -119,6 +121,13 @@ inline void unpack_batch_items(const BatchItem *items,
 		positions[i] = items[i].pos;
 	}
 }
+
+/*
+ * Which part of a layer's FFN sublayer to encode. A cached MoE layer is split around the routed
+ * experts, which the host runs between two command buffers: Pre ends after the router, Post
+ * resumes with the expert output in proj_buf_.
+ */
+enum class MoeStage { Full, Pre, Post };
 
 struct SlotBatchSpec {
 	uint32_t        slot_id         = 0u;
@@ -506,6 +515,21 @@ struct MetalLayerWeights {
 	id<MTLBuffer> moe_gate_exps_bias = nil;    /* [n_local, d_ff_exp] FP32 */
 	id<MTLBuffer> moe_up_exps_bias = nil;      /* [n_local, d_ff_exp] FP32 */
 	id<MTLBuffer> moe_down_exps_bias = nil;    /* [n_local, d_model] FP32 */
+
+	/*
+	 * Cached MoE layer: the GPU holds `moe_cache_slots` expert slots (and [slots, row] bias rows)
+	 * instead of [exp_start, exp_end); misses stream from the ModelStore via tv_moe_* metadata.
+	 */
+	bool moe_cached = false;
+	uint32_t moe_cache_slots = 0u;
+	TensorView tv_moe_gate_up;
+	TensorView tv_moe_gate;
+	TensorView tv_moe_up;
+	TensorView tv_moe_down;
+	TensorView tv_moe_gate_up_bias;
+	TensorView tv_moe_gate_bias;
+	TensorView tv_moe_up_bias;
+	TensorView tv_moe_down_bias;
 	id<MTLBuffer> moe_gate_f16 =
 		nil; /* swiglu_limit layers: FP16 [n_local][d_ff_exp][d_model] */
 	id<MTLBuffer> moe_up_f16 = nil;
@@ -898,6 +922,10 @@ public:
 	std::string device_name() const override { return device_name_; }
 	uint64_t recommended_working_set_bytes() const override { return recommended_working_set_bytes_; }
 	uint64_t max_buffer_length() const override { return max_buffer_length_; }
+	MoeCacheStats moe_cache_stats() const override
+	{
+		return moe_cache_.stats();
+	}
 
 	/*
 	 * Smallest per-layer bound of the quantized handlers' fixed grouped-MoE scratch, in tokens: above it a
@@ -1096,6 +1124,13 @@ public:
 			max_d_ff_        = manifest.max_d_ff;
 			max_d_ff_shared_ = manifest.max_d_ff_shared;
 
+			if (slice.cache_slots > 0u) {
+				cached_store_ = &gguf;
+				moe_cache_slots_req_ = slice.cache_slots;
+				moe_cache_.init(cfg_.n_layers, slice.cold_tier,
+				                slice.promote_threshold);
+			}
+
 			if (cfg_.uses_mla()) {
 				rc = prepare_mla_backend();
 				if (rc != 0)
@@ -1203,6 +1238,8 @@ public:
 				if (rc != 0)
 					goto fail;
 			}
+			if (moe_cache_.enabled())
+				moe_cache_.set_vram_bytes(moe_cache_vram_bytes_);
 
 			if (manifest.mtp.present) {
 				rc = upload_mtp_block(manifest.mtp);
@@ -2445,9 +2482,34 @@ public:
 				const bool skip_g4_ple = scope_ple_all_disabled(spec);
 				for (uint32_t l = layer_start; l < layer_end; l++) {
 					const size_t idx = l - layer_start_;
-					encode_full_layer_impl(enc, layers_[idx], states_[idx],
-					                       static_cast<uint32_t>(idx), spec,
-					                       skip_g4_ple, l, tap_capture);
+					if (layers_[idx].moe_cached) {
+						/* The host picks and streams experts between router and experts. */
+						encode_full_layer_impl(
+							enc, layers_[idx], states_[idx],
+							static_cast<uint32_t>(idx), spec,
+							skip_g4_ple, l, tap_capture, MoeStage::Pre);
+						[enc endEncoding];
+						commit_cb(cb);
+						rc = run_moe_cached_experts(
+							layers_[idx], l, spec.n_tokens, proj_buf_);
+						if (rc != 0)
+							return rc;
+						cb = [queue_ commandBuffer];
+						enc = (cb != nil) ? [cb computeCommandEncoder]
+						                  : nil;
+						if (enc == nil)
+							return -ENOMEM;
+						encode_full_layer_impl(enc, layers_[idx],
+						                       states_[idx],
+						                       static_cast<uint32_t>(idx),
+						                       spec, skip_g4_ple, l,
+						                       tap_capture, MoeStage::Post);
+					} else {
+						encode_full_layer_impl(
+							enc, layers_[idx], states_[idx],
+							static_cast<uint32_t>(idx), spec,
+							skip_g4_ple, l, tap_capture);
+					}
 					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
@@ -2565,9 +2627,34 @@ public:
 					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 					if (enc == nil)
 						return -ENOMEM;
-					encode_full_layer_impl(
-						enc, lw, st, static_cast<uint32_t>(idx), spec,
-						scope_ple_all_disabled(spec), l, tap_capture);
+					if (lw.moe_cached) {
+						encode_full_layer_impl(
+							enc, lw, st, static_cast<uint32_t>(idx),
+							spec, scope_ple_all_disabled(spec), l,
+							tap_capture, MoeStage::Pre);
+						[enc endEncoding];
+						rc = commit_and_wait(cb);
+						if (rc != 0)
+							return rc;
+						rc = run_moe_cached_experts(lw, l, spec.n_tokens,
+						                            proj_buf_);
+						if (rc != 0)
+							return rc;
+						cb = [queue_ commandBuffer];
+						enc = (cb != nil) ? [cb computeCommandEncoder]
+						                  : nil;
+						if (enc == nil)
+							return -ENOMEM;
+						encode_full_layer_impl(
+							enc, lw, st, static_cast<uint32_t>(idx),
+							spec, scope_ple_all_disabled(spec), l,
+							tap_capture, MoeStage::Post);
+					} else {
+						encode_full_layer_impl(
+							enc, lw, st, static_cast<uint32_t>(idx),
+							spec, scope_ple_all_disabled(spec), l,
+							tap_capture);
+					}
 					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
@@ -4298,6 +4385,23 @@ public:
 
 		const auto &lw = layers_[layer - layer_start_];
 
+		if (lw.is_moe && lw.moe_cached) {
+			int rc = run_moe_cached_experts(lw, layer, n_tokens, proj_buf_);
+			if (rc != 0 || !lw.has_shared_expert)
+				return rc;
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLComputeCommandEncoder> enc =
+					(cb != nil) ? [cb computeCommandEncoder] : nil;
+				if (enc == nil)
+					return -ENOMEM;
+				encode_shared_expert_add(enc, lw, n_tokens, proj_buf_);
+				[enc endEncoding];
+				commit_cb(cb);
+			}
+			return 0;
+		}
+
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
 			if (cb == nil)
@@ -4560,7 +4664,24 @@ public:
 				dispatch_1d(enc, pso_unpack_f16_, static_cast<uint32_t>(x_elems));
 			}
 
-			encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
+			if (lw.moe_cached) {
+				/* Host-side routing and expert streaming run between two command buffers. */
+				[enc endEncoding];
+				rc = commit_and_wait(cb);
+				if (rc != 0)
+					return rc;
+				rc = run_moe_cached_experts(lw, layer, n_tokens, proj_buf_);
+				if (rc != 0)
+					return rc;
+				cb = [queue_ commandBuffer];
+				if (cb == nil)
+					return -ENOMEM;
+				enc = [cb computeCommandEncoder];
+				if (enc == nil)
+					return -ENOMEM;
+			} else {
+				encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
+			}
 
 			if (!wire_f32) {
 				CastWireParams cp{};
@@ -6094,6 +6215,8 @@ private:
 		release_buf(lw.moe_gate_exps_bias);
 		release_buf(lw.moe_up_exps_bias);
 		release_buf(lw.moe_down_exps_bias);
+		lw.moe_cached = false;
+		lw.moe_cache_slots = 0u;
 		release_buf(lw.moe_gate_f16);
 		release_buf(lw.moe_up_f16);
 		release_buf(lw.moe_router_scale);
@@ -6244,6 +6367,18 @@ private:
 		for (auto &lw : layers_)
 			release_layer_weights(lw);
 		layers_.clear();
+		cached_store_ = nullptr;
+		moe_cache_.reset();
+		moe_cache_slots_req_ = 0u;
+		moe_cache_vram_bytes_ = 0u;
+		moe_wave_plan_.clear();
+		moe_host_ids_.clear();
+		moe_host_weights_.clear();
+		moe_slice_scratch_.clear();
+		moe_cpu_act_scratch_.clear();
+		moe_bias_scratch_.clear();
+		free_buf(moe_wave_tmp_buf_);
+		moe_wave_tmp_cap_ = 0u;
 		layer_start_        = 0u;
 		layer_end_          = 0u;
 		exp_start_          = 0u;
@@ -7998,11 +8133,420 @@ private:
 		return 0;
 	}
 
-	int upload_moe_weights(const MoeWeightManifest &m, MetalLayerWeights &lw)
+	/*
+	 * Allocate `n_slots` expert slots for one projection of a cached MoE layer. Per-expert planes
+	 * (expert_stride > 0) get n_slots * stride bytes filled on demand; shared planes
+	 * (expert_stride == 0) are uploaded once. The layout is read off expert 0's slice.
+	 */
+	int alloc_expert_cache_slots(const TensorView &tv, uint32_t n_slots, MetalExpertWeight &out)
+	{
+		free_expert_weight(out);
+		if (n_slots == 0u || tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+
+		WeightBundle wb{};
+		int rc = active_store_->materialize_expert_slice(tv, 0u, plane_scratch_, wb,
+		                                                 nullptr);
+		if (rc != 0)
+			return rc;
+		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
+			return -EINVAL;
+		rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+		                                static_cast<uint32_t>(tv.dims[1]), true);
+		if (rc != 0)
+			return rc;
+
+		out.format = wb.format;
+		out.type = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+		out.n_planes = wb.n_planes;
+		out.bits = wb.bits;
+		out.group_size = wb.group_size;
+		out.format_flags = wb.format_flags;
+		out.format_meta[0] = wb.format_meta[0];
+		out.format_meta[1] = wb.format_meta[1];
+		out.K = static_cast<uint32_t>(tv.dims[0]);
+		out.R = static_cast<uint32_t>(tv.dims[1]);
+		out.n_experts = n_slots;
+
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t exp_stride = 0u;
+			size_t byte_off = 0u, slice_bytes = 0u;
+			if (!pl.data ||
+			    weight_plane_expert_slice_span(pl, tv.dims[1], 0u, 1u, exp_stride,
+			                                   byte_off, slice_bytes) != 0 ||
+			    slice_bytes == 0u) {
+				free_expert_weight(out);
+				return -EINVAL;
+			}
+			uint64_t buf_bytes = slice_bytes;
+			id<MTLBuffer> buf = nil;
+			if (exp_stride == 0u) {
+				buf = upload_raw_buf(pl.data + byte_off, slice_bytes);
+			} else if (__builtin_mul_overflow(static_cast<uint64_t>(n_slots),
+			                                  exp_stride, &buf_bytes) ||
+			           buf_bytes > std::numeric_limits<size_t>::max()) {
+				free_expert_weight(out);
+				return -EOVERFLOW;
+			} else {
+				buf = alloc_zero_buf(static_cast<size_t>(buf_bytes));
+			}
+			if (buf == nil) {
+				free_expert_weight(out);
+				return -ENOMEM;
+			}
+			out.bufs[p] = buf;
+			out.plane_dtypes[p] = pl.dtype;
+			out.plane_layouts[p] = pl.layout;
+			out.row_bytes[p] = pl.row_bytes;
+			out.plane_bytes[p] = static_cast<size_t>(buf_bytes);
+			out.tile_r[p] = pl.tile_r;
+			out.tile_k[p] = pl.tile_k;
+			out.expert_stride[p] = exp_stride;
+			moe_cache_vram_bytes_ += buf_bytes;
+		}
+
+		if (!quant_reg_.supports_expert_weight(out)) {
+			free_expert_weight(out);
+			return -ENOTSUP;
+		}
+		return 0;
+	}
+
+	/* [n_slots, rows_per_exp] FP32 bias slots of a cached MoE layer, filled per expert on demand. */
+	int alloc_expert_bias_cache(const TensorView &tv, uint32_t rows_per_exp, uint32_t n_slots,
+	                            id<MTLBuffer> &out_buf)
+	{
+		if (rows_per_exp == 0u || n_slots == 0u ||
+		    tv.nelements() != static_cast<uint64_t>(cfg_.n_experts) * rows_per_exp)
+			return -EINVAL;
+		if (tv.type != GgmlType::F32 && tv.type != GgmlType::F16 &&
+		    tv.type != GgmlType::BF16)
+			return -ENOTSUP;
+		const size_t bytes = static_cast<size_t>(n_slots) * rows_per_exp * sizeof(float);
+		id<MTLBuffer> buf = alloc_zero_buf(bytes);
+		if (buf == nil)
+			return -ENOMEM;
+		free_buf(out_buf);
+		out_buf = buf;
+		moe_cache_vram_bytes_ += bytes;
+		return 0;
+	}
+
+	/* Copy expert `global_expert` of one projection into slot `slot` of a cached layer's buffers. */
+	int stream_expert_projection(const TensorView &tv, const MetalExpertWeight &ew,
+	                             uint32_t global_expert, uint32_t slot, uint64_t &copied)
+	{
+		if (slot >= ew.n_experts)
+			return -EINVAL;
+		WeightBundle wb{};
+		int rc = cached_store_->materialize_expert_slice(tv, global_expert,
+		                                                 moe_slice_scratch_, wb, nullptr);
+		if (rc != 0)
+			return rc;
+		if (!wb.materialized || wb.n_planes != ew.n_planes)
+			return -EINVAL;
+		for (uint32_t p = 0u; p < ew.n_planes; p++) {
+			const uint64_t stride = ew.expert_stride[p];
+			if (stride == 0u)
+				continue; /* shared plane, uploaded once at load */
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t exp_stride = 0u;
+			size_t byte_off = 0u, len = 0u;
+			if (!pl.data ||
+			    weight_plane_expert_slice_span(pl, tv.dims[1], 0u, 1u, exp_stride,
+			                                   byte_off, len) != 0 ||
+			    exp_stride != stride || len > stride)
+				return -EINVAL;
+			std::memcpy(static_cast<uint8_t *>([ew.bufs[p] contents]) +
+			                    static_cast<size_t>(slot) * stride,
+			            pl.data + byte_off, len);
+			copied += len;
+		}
+		return 0;
+	}
+
+	/* Copy expert `global_expert`'s bias row [rows] (F32/F16/BF16 source) into FP32 slot `slot`. */
+	int stream_expert_bias_row(const TensorView &tv, uint32_t global_expert, uint32_t rows,
+	                           id<MTLBuffer> dst, uint32_t slot, uint64_t &copied)
+	{
+		const uint8_t *ptr = nullptr;
+		size_t nbytes = 0u;
+		int rc = cached_store_->materialize_tensor(tv, moe_bias_scratch_, &ptr, &nbytes,
+		                                           nullptr);
+		if (rc != 0 || ptr == nullptr)
+			return (rc != 0) ? rc : -EINVAL;
+		const size_t row_bytes = ggml_row_nbytes(tv.type, rows);
+		const size_t byte_off = static_cast<size_t>(global_expert) * row_bytes;
+		if (row_bytes == 0u || byte_off > nbytes || row_bytes > nbytes - byte_off)
+			return -EINVAL;
+		float *out =
+			static_cast<float *>([dst contents]) + static_cast<size_t>(slot) * rows;
+		if (tv.type == GgmlType::F32)
+			std::memcpy(out, ptr + byte_off, row_bytes);
+		else if (tv.type == GgmlType::F16 || tv.type == GgmlType::BF16)
+			dequantize_row(tv.type, ptr + byte_off, rows, out);
+		else
+			return -ENOTSUP;
+		copied += static_cast<uint64_t>(rows) * sizeof(float);
+		return 0;
+	}
+
+	/* Stream every projection and bias row of one upload into the layer's slot buffers. */
+	int stream_moe_cached_slot(const MetalLayerWeights &lw, const MoeSlotUpload &up,
+	                           uint64_t &copied)
+	{
+		const uint32_t d_ff = cfg_.d_ff_expert;
+		int rc = 0;
+		if (lw.moe_fused_gate_up) {
+			rc = stream_expert_projection(lw.tv_moe_gate_up, lw.ffn_gate_up_exps,
+			                              up.global_expert, up.slot_id, copied);
+		} else {
+			rc = stream_expert_projection(lw.tv_moe_gate, lw.ffn_gate_exps,
+			                              up.global_expert, up.slot_id, copied);
+			if (rc == 0)
+				rc = stream_expert_projection(lw.tv_moe_up, lw.ffn_up_exps,
+				                              up.global_expert, up.slot_id, copied);
+		}
+		if (rc == 0)
+			rc = stream_expert_projection(lw.tv_moe_down, lw.ffn_down_exps,
+			                              up.global_expert, up.slot_id, copied);
+		if (rc == 0 && lw.moe_gate_up_exps_bias != nil)
+			rc = stream_expert_bias_row(lw.tv_moe_gate_up_bias, up.global_expert,
+			                            2u * d_ff, lw.moe_gate_up_exps_bias, up.slot_id,
+			                            copied);
+		if (rc == 0 && lw.moe_gate_exps_bias != nil)
+			rc = stream_expert_bias_row(lw.tv_moe_gate_bias, up.global_expert, d_ff,
+			                            lw.moe_gate_exps_bias, up.slot_id, copied);
+		if (rc == 0 && lw.moe_up_exps_bias != nil)
+			rc = stream_expert_bias_row(lw.tv_moe_up_bias, up.global_expert, d_ff,
+			                            lw.moe_up_exps_bias, up.slot_id, copied);
+		if (rc == 0 && lw.moe_down_exps_bias != nil)
+			rc = stream_expert_bias_row(lw.tv_moe_down_bias, up.global_expert,
+			                            cfg_.d_model, lw.moe_down_exps_bias, up.slot_id,
+			                            copied);
+		return rc;
+	}
+
+	MoeColdLayerViews make_moe_cold_views(const MetalLayerWeights &lw) const
+	{
+		auto view = [](const TensorView &tv) { return tv.ndims != 0u ? &tv : nullptr; };
+		MoeColdLayerViews v{};
+		v.gate_up = view(lw.tv_moe_gate_up);
+		v.gate = view(lw.tv_moe_gate);
+		v.up = view(lw.tv_moe_up);
+		v.down = view(lw.tv_moe_down);
+		v.gate_up_bias = view(lw.tv_moe_gate_up_bias);
+		v.gate_bias = view(lw.tv_moe_gate_bias);
+		v.up_bias = view(lw.tv_moe_up_bias);
+		v.down_bias = view(lw.tv_moe_down_bias);
+		v.d_ff_expert = cfg_.d_ff_expert;
+		v.fused_gate_up = lw.moe_fused_gate_up;
+		return v;
+	}
+
+	int ensure_moe_wave_tmp(uint32_t n_tokens)
+	{
+		if (moe_wave_tmp_buf_ != nil && moe_wave_tmp_cap_ >= n_tokens)
+			return 0;
+		const uint32_t cap = std::max(n_tokens, scratch_tokens_);
+		free_buf(moe_wave_tmp_buf_);
+		moe_wave_tmp_cap_ = 0u;
+		moe_wave_tmp_buf_ =
+			alloc_shared_buf(static_cast<size_t>(cap) * cfg_.d_model * sizeof(float));
+		if (moe_wave_tmp_buf_ == nil)
+			return -ENOMEM;
+		moe_wave_tmp_cap_ = cap;
+		return 0;
+	}
+
+	/*
+	 * Routed experts of a cached MoE layer for the tokens whose router output sits in
+	 * moe_exp_ids_buf_ / moe_exp_weights_buf_ and whose expert input is x_norm_buf_. Plans waves
+	 * over the slot cache, streams missing experts into slots, runs each wave through the usual
+	 * MoE kernels against the window [0, slots), and accumulates into out_buf; with the CPU cold
+	 * tier, misses are evaluated on the host and added to out_buf. Returns fully synchronized,
+	 * with the original router ids restored for later readers.
+	 */
+	int run_moe_cached_experts(const MetalLayerWeights &lw, uint32_t layer, uint32_t n_tokens,
+	                           id<MTLBuffer> out_buf)
+	{
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		if (!lw.moe_cached || cached_store_ == nullptr || !moe_cache_.layer_cached(layer))
+			return -EINVAL;
+
+		const uint32_t top_k = cfg_.n_experts_used;
+		const size_t total_tk = static_cast<size_t>(n_tokens) * top_k;
+		const size_t elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const auto *ids = static_cast<const int32_t *>([moe_exp_ids_buf_ contents]);
+		const auto *wts = static_cast<const float *>([moe_exp_weights_buf_ contents]);
+		moe_host_ids_.assign(ids, ids + total_tk);
+		moe_host_weights_.assign(wts, wts + total_tk);
+
+		rc = moe_cache_.plan_layer_waves(layer, moe_host_ids_.data(),
+		                                 moe_host_weights_.data(), n_tokens, top_k,
+		                                 /*is_discrete=*/false, moe_wave_plan_);
+		if (rc != 0)
+			return rc;
+
+		const MoeWavePlan &plan = moe_wave_plan_;
+		if (plan.gpu_waves.empty()) {
+			std::memset([out_buf contents], 0, elems * sizeof(float));
+		} else if (plan.gpu_waves.size() > 1u &&
+		           (rc = ensure_moe_wave_tmp(n_tokens)) != 0) {
+			return rc;
+		}
+
+		for (size_t w = 0u; w < plan.gpu_waves.size(); w++) {
+			const MoeGpuWave &wave = plan.gpu_waves[w];
+			/* Every wave is waited on below, so slots and the ids buffer are idle here. */
+			for (const MoeSlotUpload &up : wave.uploads) {
+				uint64_t copied = 0u;
+				rc = stream_moe_cached_slot(lw, up, copied);
+				if (rc != 0) {
+					moe_cache_.invalidate_slot(layer, up.slot_id);
+					return rc;
+				}
+				moe_cache_.commit_slot(layer, up.slot_id, up.local_expert, copied);
+			}
+			std::memcpy([moe_exp_ids_buf_ contents], wave.remapped_ids.data(),
+			            total_tk * sizeof(int32_t));
+
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLComputeCommandEncoder> enc =
+					(cb != nil) ? [cb computeCommandEncoder] : nil;
+				if (enc == nil)
+					return -ENOMEM;
+				encode_moe_local_experts(enc, lw, n_tokens,
+				                         w == 0u ? out_buf : moe_wave_tmp_buf_);
+				if (w > 0u)
+					encode_add_residual(enc, out_buf, moe_wave_tmp_buf_,
+					                    static_cast<uint32_t>(elems));
+				[enc endEncoding];
+				rc = commit_and_wait(cb);
+			}
+			if (rc != 0)
+				return rc;
+		}
+
+		if (!plan.cpu_cold_entries.empty()) {
+			const MoeColdLayerViews views = make_moe_cold_views(lw);
+			rc = eval_moe_cold_cpu(*cached_store_, cfg_, views,
+			                       static_cast<const float *>([x_norm_buf_ contents]),
+			                       n_tokens, plan.cpu_cold_entries.data(),
+			                       plan.cpu_cold_entries.size(),
+			                       static_cast<float *>([out_buf contents]),
+			                       moe_slice_scratch_, moe_cpu_act_scratch_);
+			if (rc != 0)
+				return rc;
+		}
+
+		std::memcpy([moe_exp_ids_buf_ contents], moe_host_ids_.data(),
+		            total_tk * sizeof(int32_t));
+		return 0;
+	}
+
+	int upload_moe_cached_experts(const MoeWeightManifest &m, MetalLayerWeights &lw,
+	                              uint32_t layer_index)
+	{
+		const uint32_t slots = moe_cache_slots_req_;
+		int rc = 0;
+		if (m.fused_gate_up) {
+			if (!m.gate_up_exps)
+				return -EINVAL;
+			if ((rc = alloc_expert_cache_slots(*m.gate_up_exps, slots,
+			                                   lw.ffn_gate_up_exps)) != 0)
+				return rc;
+			lw.moe_fused_gate_up = true;
+			lw.tv_moe_gate_up = *m.gate_up_exps;
+		} else {
+			if (!m.gate_exps || !m.up_exps)
+				return -EINVAL;
+			if ((rc = alloc_expert_cache_slots(*m.gate_exps, slots,
+			                                   lw.ffn_gate_exps)) != 0 ||
+			    (rc = alloc_expert_cache_slots(*m.up_exps, slots, lw.ffn_up_exps)) != 0)
+				return rc;
+			if (lw.ffn_gate_exps.format != lw.ffn_up_exps.format)
+				return -ENOTSUP;
+			lw.moe_fused_gate_up = false;
+			lw.tv_moe_gate = *m.gate_exps;
+			lw.tv_moe_up = *m.up_exps;
+		}
+		if (!m.down_exps ||
+		    (rc = alloc_expert_cache_slots(*m.down_exps, slots, lw.ffn_down_exps)) != 0)
+			return m.down_exps ? rc : -EINVAL;
+		lw.tv_moe_down = *m.down_exps;
+
+		if (m.fused_gate_up && m.gate_up_exps_bias) {
+			if ((rc = alloc_expert_bias_cache(*m.gate_up_exps_bias, 2u * m.d_ff_expert,
+			                                  slots, lw.moe_gate_up_exps_bias)) != 0)
+				return rc;
+			lw.tv_moe_gate_up_bias = *m.gate_up_exps_bias;
+			has_any_moe_gu_bias_ = true;
+		} else {
+			if (m.gate_exps_bias) {
+				if ((rc = alloc_expert_bias_cache(*m.gate_exps_bias, m.d_ff_expert,
+				                                  slots, lw.moe_gate_exps_bias)) !=
+				    0)
+					return rc;
+				lw.tv_moe_gate_bias = *m.gate_exps_bias;
+				has_any_moe_gu_bias_ = true;
+			}
+			if (m.up_exps_bias) {
+				if ((rc = alloc_expert_bias_cache(*m.up_exps_bias, m.d_ff_expert,
+				                                  slots, lw.moe_up_exps_bias)) != 0)
+					return rc;
+				lw.tv_moe_up_bias = *m.up_exps_bias;
+				has_any_moe_gu_bias_ = true;
+			}
+		}
+		if (m.down_exps_bias) {
+			if ((rc = alloc_expert_bias_cache(*m.down_exps_bias, cfg_.d_model, slots,
+			                                  lw.moe_down_exps_bias)) != 0)
+				return rc;
+			lw.tv_moe_down_bias = *m.down_exps_bias;
+		}
+
+		if ((rc = moe_cache_.configure_layer(layer_index, m.exp_start, m.exp_end, slots)) !=
+		    0)
+			return rc;
+		lw.moe_cached = true;
+		lw.moe_cache_slots = slots;
+		return 0;
+	}
+
+	/* True when this layer's routed experts go through the GPU slot cache. */
+	bool moe_layer_wants_cache(const MoeWeightManifest &m, bool is_mtp) const
+	{
+		return !is_mtp && moe_cache_slots_req_ > 0u && m.exp_end > m.exp_start &&
+		       moe_cache_slots_req_ < m.exp_end - m.exp_start;
+	}
+
+	bool moe_cache_layer_supported() const
+	{
+		return !cfg_.is_inkling2() && !cfg_.has_mhc() && !cfg_.is_glm5() &&
+		       !(cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f);
+	}
+
+	int upload_moe_weights(const MoeWeightManifest &m, MetalLayerWeights &lw,
+	                       uint32_t layer_index, bool is_mtp)
 	{
 		lw.is_moe    = true;
 		lw.exp_start = m.exp_start;
 		lw.exp_end   = m.exp_end;
+
+		const bool use_cache = moe_layer_wants_cache(m, is_mtp);
+		if (use_cache && !moe_cache_layer_supported()) {
+			std::fprintf(stderr, "MetalBackend: MoE expert cache is not supported for "
+			                     "this architecture "
+			                     "(Inkling 2, mHC, GLM-5, or MLA swiglu_limit)\n");
+			return -ENOTSUP;
+		}
 
 		int rc = 0;
 		if (m.router && (rc = upload_matrix_weight(*m.router, lw.ffn_gate_inp)) != 0)
@@ -8030,6 +8574,17 @@ private:
 		const uint32_t exp_in_dim = (m.latent_dim > 0u) ? m.latent_dim : cfg_.d_model;
 		lw.moe_non_gated = m.non_gated;
 		lw.moe_latent_dim = m.latent_dim;
+		if (use_cache) {
+			if (m.non_gated || m.latent_dim > 0u) {
+				std::fprintf(stderr,
+				             "MetalBackend: MoE expert cache is not supported on "
+				             "non-gated or latent MoE layers\n");
+				return -ENOTSUP;
+			}
+			if ((rc = upload_moe_cached_experts(m, lw, layer_index)) != 0)
+				return rc;
+			return upload_moe_shared_expert(m, lw);
+		}
 		if (m.latent_dim > 0u) {
 			if (!m.latent_down || !m.latent_up)
 				return -EINVAL;
@@ -8099,6 +8654,12 @@ private:
 		                                   exp_in_dim, lw.moe_down_exps_bias)) != 0)
 			return rc;
 
+		return upload_moe_shared_expert(m, lw);
+	}
+
+	int upload_moe_shared_expert(const MoeWeightManifest &m, MetalLayerWeights &lw)
+	{
+		int rc = 0;
 		if (m.has_shared_expert) {
 			lw.shared_non_gated = m.shared_non_gated;
 			if (m.shared_non_gated) {
@@ -8128,7 +8689,8 @@ private:
 		lw.kind = m.kind;
 		if (m.experts_only) {
 			/* non-MoE layers (leading or interleaved) hold no experts for a worker to serve */
-			return m.moe.present ? upload_moe_weights(m.moe, lw) : 0;
+			return m.moe.present ? upload_moe_weights(m.moe, lw, m.layer_index, is_mtp)
+			                     : 0;
 		}
 		lw.use_rope = is_mtp ? true : cfg_.layer_uses_rope(m.layer_index);
 		lw.use_weightless_qk_norm =
@@ -8344,7 +8906,7 @@ private:
 		}
 
 		if (m.moe.present) {
-			if ((rc = upload_moe_weights(m.moe, lw)) != 0)
+			if ((rc = upload_moe_weights(m.moe, lw, m.layer_index, is_mtp)) != 0)
 				return rc;
 		}
 
@@ -11144,6 +11706,20 @@ private:
 	}
 
 	/*
+	 * Expert-id window the MoE kernels see: [exp_start, exp_end) for a resident layer, or the slot
+	 * range [0, moe_cache_slots) of a cached layer (router ids are remapped to slot ids per wave).
+	 */
+	static uint32_t moe_window_start(const MetalLayerWeights &lw)
+	{
+		return lw.moe_cached ? 0u : lw.exp_start;
+	}
+
+	static uint32_t moe_window_end(const MetalLayerWeights &lw)
+	{
+		return lw.moe_cached ? lw.moe_cache_slots : lw.exp_end;
+	}
+
+	/*
 	 * Token-grouped MoE prefill: moe_group_tokens (on-chip counting sort of the routed
 	 * (token, k-slot) pairs by local expert, plus the indirect dispatch records) ->
 	 * moe_gather_sorted_x -> grouped gate/up SwiGLU GEMM -> grouped down GEMM ->
@@ -11170,8 +11746,8 @@ private:
 		sp.n_rows = n_rows;
 		sp.top_k = cfg_.n_experts_used;
 		sp.d_ff_exp = cfg_.d_ff_expert;
-		sp.exp_start = lw.exp_start;
-		sp.exp_end = lw.exp_end;
+		sp.exp_start = moe_window_start(lw);
+		sp.exp_end = moe_window_end(lw);
 		sp.is_fused = lw.moe_fused_gate_up ? 1u : 0u;
 		sp.is_interleaved =
 			(lw.moe_fused_gate_up && cfg_.moe_gate_up_interleaved) ? 1u : 0u;
@@ -11194,7 +11770,7 @@ private:
 					id<MTLBuffer> out_buf) const
 	{
 		const MatmulPath path = active_matmul_path();
-		const uint32_t n_local = lw.exp_end - lw.exp_start;
+		const uint32_t n_local = moe_window_end(lw) - moe_window_start(lw);
 		const uint32_t top_k = cfg_.n_experts_used;
 		const uint32_t d_ff_exp = cfg_.d_ff_expert;
 		const uint32_t d_model = cfg_.d_model;
@@ -11226,8 +11802,8 @@ private:
 		MetalMoeGroupParams gp{};
 		gp.n_tokens     = n_tokens;
 		gp.top_k        = top_k;
-		gp.exp_start    = lw.exp_start;
-		gp.exp_end      = lw.exp_end;
+		gp.exp_start = moe_window_start(lw);
+		gp.exp_end = moe_window_end(lw);
 		gp.tile_m       = tile_m;
 		gp.gate_up_cols = d_ff_exp;
 		gp.down_cols    = d_model;
@@ -11355,8 +11931,8 @@ private:
 			db.n_tokens = n_tokens;
 			db.top_k = top_k;
 			db.d_model = d_model;
-			db.exp_start = lw.exp_start;
-			db.exp_end = lw.exp_end;
+			db.exp_start = moe_window_start(lw);
+			db.exp_end = moe_window_end(lw);
 			[enc setComputePipelineState:pso_moe_ungroup_bias_];
 			[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:0];
 			[enc setBuffer:moe_tok_slot_buf_ offset:0 atIndex:1];
@@ -11536,18 +12112,19 @@ private:
 				rc = quant_reg_.encode_moe_down(
 					enc, moe_sorted_x_buf_, lw.ffn_gate_up_exps,
 					moe_exp_ids_buf_, moe_ones_buf_, moe_raw_gu_buf_, n_rows,
-					1u, d_in, 2u * d_ff_exp, lw.exp_start, lw.exp_end);
+					1u, d_in, 2u * d_ff_exp, moe_window_start(lw),
+					moe_window_end(lw));
 			} else {
 				rc = quant_reg_.encode_moe_down(
 					enc, moe_sorted_x_buf_, lw.ffn_gate_exps, moe_exp_ids_buf_,
 					moe_ones_buf_, moe_act_buf_, n_rows, 1u, d_in, d_ff_exp,
-					lw.exp_start, lw.exp_end);
+					moe_window_start(lw), moe_window_end(lw));
 				if (rc == 0) {
 					rc = quant_reg_.encode_moe_down(
 						enc, moe_sorted_x_buf_, lw.ffn_up_exps,
 						moe_exp_ids_buf_, moe_ones_buf_, moe_raw_gu_buf_,
-						n_rows, 1u, d_in, d_ff_exp, lw.exp_start,
-						lw.exp_end);
+						n_rows, 1u, d_in, d_ff_exp, moe_window_start(lw),
+						moe_window_end(lw));
 				}
 			}
 			if (rc == 0) {
@@ -11579,10 +12156,10 @@ private:
 					threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 			}
 		} else {
-			rc = quant_reg_.encode_moe_gate_up(enc, x_in, gate_w, up_w,
-			                                   lw.moe_fused_gate_up, moe_exp_ids_buf_,
-			                                   moe_act_buf_, n_tokens, top_k, d_in,
-			                                   d_ff_exp, lw.exp_start, lw.exp_end);
+			rc = quant_reg_.encode_moe_gate_up(
+				enc, x_in, gate_w, up_w, lw.moe_fused_gate_up, moe_exp_ids_buf_,
+				moe_act_buf_, n_tokens, top_k, d_in, d_ff_exp, moe_window_start(lw),
+				moe_window_end(lw));
 		}
 		if (rc != 0) {
 			std::fprintf(stderr,
@@ -11597,7 +12174,8 @@ private:
 			cfg_.moe_scale_input ? moe_ones_buf_ : moe_exp_weights_buf_;
 		rc = quant_reg_.encode_moe_down(enc, moe_act_buf_, lw.ffn_down_exps,
 		                                moe_exp_ids_buf_, down_weights, out_buf, n_tokens,
-		                                top_k, d_ff_exp, d_in, lw.exp_start, lw.exp_end);
+		                                top_k, d_ff_exp, d_in, moe_window_start(lw),
+		                                moe_window_end(lw));
 		if (rc != 0) {
 			std::fprintf(stderr,
 				     "MetalBackend: encode_moe_down failed (rc=%d, fmt=%u)\n",
@@ -11610,8 +12188,8 @@ private:
 			db.n_tokens = n_tokens;
 			db.top_k = top_k;
 			db.d_model = d_in;
-			db.exp_start = lw.exp_start;
-			db.exp_end = lw.exp_end;
+			db.exp_start = moe_window_start(lw);
+			db.exp_end = moe_window_end(lw);
 			[enc setComputePipelineState:pso_moe_add_down_bias_];
 			[enc setBuffer:lw.moe_down_exps_bias offset:0 atIndex:0];
 			[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:1];
@@ -11761,57 +12339,75 @@ private:
 
 	void encode_ffn_sublayer_impl(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
 	                              uint32_t local_idx, const SlotBatchSpec &spec,
-	                              bool skip_gemma4_ple = false) const
+	                              bool skip_gemma4_ple = false,
+	                              MoeStage stage = MoeStage::Full) const
 	{
 		const uint32_t n_tokens = spec.n_tokens;
+		const bool run_pre = stage != MoeStage::Post;
+		const bool run_experts = stage == MoeStage::Full;
+		const bool run_post = stage != MoeStage::Pre;
 		if (!layer_runs_ffn(lw)) {
 			/* Nemotron-H mixer block: no FFN sublayer (its residual was added by the mixer). */
 		} else if (cfg_.moe_parallel_dense && lw.is_moe) {
-			if (cfg_.moe_router_rms_scale) {
-				encode_moe_route(enc, lw, n_tokens);
-				encode_rmsnorm(enc, hidden_buf_, 0u, lw.ffn_pre_norm_2_w,
-				               x_norm_buf_, n_tokens, cfg_.d_model, cfg_.rms_eps);
-			} else {
-				encode_rmsnorm(enc, hidden_buf_, 0u, lw.ffn_pre_norm_2_w,
-				               x_norm_buf_, n_tokens, cfg_.d_model, cfg_.rms_eps);
-				encode_moe_route(enc, lw, n_tokens);
-			}
-			encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
-			encode_rmsnorm(enc, proj_buf_, 0u, lw.ffn_post_norm_2_w, proj_buf_,
-			               n_tokens, cfg_.d_model, cfg_.rms_eps);
-
-			encode_rmsnorm(enc, hidden_buf_, 0u, lw.ffn_norm_w, x_norm_buf_, n_tokens,
-			               cfg_.d_model, cfg_.rms_eps);
-			encode_dense_swiglu_body(enc, lw, n_tokens, ffn_parallel_buf_);
-			encode_rmsnorm(enc, ffn_parallel_buf_, 0u, lw.ffn_post_norm_1_w,
-			               ffn_parallel_buf_, n_tokens, cfg_.d_model, cfg_.rms_eps);
-			encode_add_residual(enc, proj_buf_, ffn_parallel_buf_,
-			                    n_tokens * cfg_.d_model);
-			encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
-		} else {
-			if (lw.is_moe && cfg_.moe_router_rms_scale) {
-				encode_moe_route(enc, lw, n_tokens);
-				encode_pre_ffn_norm(enc, lw, n_tokens);
-			} else {
-				encode_pre_ffn_norm(enc, lw, n_tokens);
-				if (lw.is_moe && cfg_.parallel_attn_ffn)
-					encode_copy_f32(enc, par_norm_buf_, x_norm_buf_,
-					                n_tokens * cfg_.d_model);
-				if (lw.is_moe)
+			if (run_pre) {
+				if (cfg_.moe_router_rms_scale) {
 					encode_moe_route(enc, lw, n_tokens);
+					encode_rmsnorm(enc, hidden_buf_, 0u, lw.ffn_pre_norm_2_w,
+					               x_norm_buf_, n_tokens, cfg_.d_model,
+					               cfg_.rms_eps);
+				} else {
+					encode_rmsnorm(enc, hidden_buf_, 0u, lw.ffn_pre_norm_2_w,
+					               x_norm_buf_, n_tokens, cfg_.d_model,
+					               cfg_.rms_eps);
+					encode_moe_route(enc, lw, n_tokens);
+				}
+			}
+			if (run_experts)
+				encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
+			if (run_post) {
+				encode_rmsnorm(enc, proj_buf_, 0u, lw.ffn_post_norm_2_w, proj_buf_,
+				               n_tokens, cfg_.d_model, cfg_.rms_eps);
+
+				encode_rmsnorm(enc, hidden_buf_, 0u, lw.ffn_norm_w, x_norm_buf_,
+				               n_tokens, cfg_.d_model, cfg_.rms_eps);
+				encode_dense_swiglu_body(enc, lw, n_tokens, ffn_parallel_buf_);
+				encode_rmsnorm(enc, ffn_parallel_buf_, 0u, lw.ffn_post_norm_1_w,
+				               ffn_parallel_buf_, n_tokens, cfg_.d_model,
+				               cfg_.rms_eps);
+				encode_add_residual(enc, proj_buf_, ffn_parallel_buf_,
+				                    n_tokens * cfg_.d_model);
+				encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+			}
+		} else {
+			if (run_pre) {
+				if (lw.is_moe && cfg_.moe_router_rms_scale) {
+					encode_moe_route(enc, lw, n_tokens);
+					encode_pre_ffn_norm(enc, lw, n_tokens);
+				} else {
+					encode_pre_ffn_norm(enc, lw, n_tokens);
+					if (lw.is_moe && cfg_.parallel_attn_ffn)
+						encode_copy_f32(enc, par_norm_buf_, x_norm_buf_,
+						                n_tokens * cfg_.d_model);
+					if (lw.is_moe)
+						encode_moe_route(enc, lw, n_tokens);
+				}
 			}
 			if (lw.is_moe) {
-				encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
-				if (lw.has_shared_expert)
+				if (run_experts)
+					encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
+				if (run_post && lw.has_shared_expert)
 					encode_shared_expert_add(enc, lw, n_tokens, proj_buf_);
 			} else {
 				encode_dense_swiglu_body(enc, lw, n_tokens, proj_buf_,
 				                         cfg_.parallel_attn_ffn ? par_norm_buf_
 				                                                : x_norm_buf_);
 			}
-			encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+			if (run_post)
+				encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
 		}
 
+		if (!run_post)
+			return;
 		if (lw.has_gemma4_ple && !skip_gemma4_ple)
 			encode_gemma4_ple_layer(enc, local_idx, lw, spec);
 		if (lw.layer_output_scale != 1.0f)
@@ -11822,12 +12418,16 @@ private:
 	void encode_full_layer_impl(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
 	                            MetalLayerState &st, uint32_t local_idx,
 	                            const SlotBatchSpec &spec, bool skip_gemma4_ple = false,
-	                            uint32_t global_layer = 0u, bool tap_capture = false) const
+	                            uint32_t global_layer = 0u, bool tap_capture = false,
+	                            MoeStage stage = MoeStage::Full) const
 	{
-		if (lw.has_ple)
-			encode_ple_block_impl(enc, lw, st, spec);
-		encode_attention_sublayer_impl(enc, lw, st, spec, global_layer, tap_capture);
-		encode_ffn_sublayer_impl(enc, lw, local_idx, spec, skip_gemma4_ple);
+		if (stage != MoeStage::Post) {
+			if (lw.has_ple)
+				encode_ple_block_impl(enc, lw, st, spec);
+			encode_attention_sublayer_impl(enc, lw, st, spec, global_layer,
+			                               tap_capture);
+		}
+		encode_ffn_sublayer_impl(enc, lw, local_idx, spec, skip_gemma4_ple, stage);
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -13945,6 +14545,20 @@ private:
 	id<MTLBuffer> moe_logits_buf_      = nil;
 	id<MTLBuffer> moe_exp_ids_buf_     = nil;
 	id<MTLBuffer> moe_exp_weights_buf_ = nil;
+
+	/* MoE expert slot cache (ExpertSlice::cache_slots): per-layer LRU state and host-side scratch. */
+	MoeExpertCache moe_cache_;
+	const ModelStore *cached_store_ = nullptr;
+	uint32_t moe_cache_slots_req_ = 0u;
+	uint64_t moe_cache_vram_bytes_ = 0u;
+	MoeWavePlan moe_wave_plan_;
+	std::vector<int32_t> moe_host_ids_;
+	std::vector<float> moe_host_weights_;
+	std::vector<std::vector<uint8_t>> moe_slice_scratch_;
+	std::vector<uint8_t> moe_bias_scratch_;
+	std::vector<float> moe_cpu_act_scratch_;
+	id<MTLBuffer> moe_wave_tmp_buf_ = nil;
+	uint32_t moe_wave_tmp_cap_ = 0u;
 	id<MTLBuffer> moe_act_buf_         = nil;
 
 	/* Token-grouped MoE prefill scratch (moe_group_tokens -> grouped GEMMs -> ungroup) */
