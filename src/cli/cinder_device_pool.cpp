@@ -1747,6 +1747,8 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 		a.push_back("--no-calibration");
 	else if (!calibration_path.empty())
 		add("--calibration", calibration_path);
+	/* The router owns the single keep-awake power assertion; children must not take their own. */
+	a.push_back("--no-keep-awake");
 	a.insert(a.end(), m.extra_args.begin(), m.extra_args.end());
 	return a;
 }

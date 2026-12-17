@@ -19,6 +19,7 @@
 #define CINDER_ENGINE_SERVER_H
 
 #include "grammar.h"
+#include "keep_awake.h"
 #include "net_socket.h"
 #include "responses_store.h"
 #include "scheduler.h"
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -83,6 +85,9 @@ struct ServerOptions {
 	size_t          responses_store_max     = 1000u; /* max in-memory /v1/responses entries; 0 disables (--responses-store-max) */
 	size_t          responses_store_mb      = 64u;   /* max in-memory /v1/responses MiB (--responses-store-mb) */
 	uint32_t        responses_store_ttl_sec = 86400u; /* /v1/responses entry TTL in sec; 0 = no expiry (--responses-store-ttl) */
+	bool            keep_awake              = true;   /* hold a power assertion while a request is active (--no-keep-awake disables) */
+	uint32_t        keep_awake_grace_ms     = 5000u;  /* keep the assertion this long after the last active request ends */
+	std::optional<KeepAwakeOps> keep_awake_ops; /* test seam: replaces the IOPMAssertion backend and clock */
 };
 
 /*
@@ -289,6 +294,7 @@ private:
 	std::unique_ptr<ResponsesStore> responses_store_;
 	std::thread              worker_thread_;
 	std::unique_ptr<scope::ScopeServer> scope_server_;
+	std::unique_ptr<ActiveKeepAwake>    keep_awake_; /* created in start(), shut down in stop() */
 	std::thread              accept_thread_;
 
 	mutable std::mutex       queue_mu_;
@@ -477,6 +483,8 @@ private:
 				   std::string &text_out,
 				   std::string *err);
 	void execute_exclusive_task(const std::shared_ptr<ExclusiveTask> &task);
+	/* One active-request lease (inert when keep-awake is disabled or the server is not started). */
+	ActiveKeepAwake::Lease keep_awake_lease();
 	/*
 	 * Shared by /v1/messages and /v1/responses: a protocol request translated into engine terms (AdapterJobSpec),
 	 * and the engine job built from it (PreparedAdapterJob: prompt tokens, sampling, grammar constraint).

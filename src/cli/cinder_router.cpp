@@ -1213,6 +1213,8 @@ void print_router_usage()
 		"or ~/.cache/cinder/models)\n"
 		"  --no-discover-cache          Serve only explicit [[models]] entries from "
 		"router.toml\n"
+		"  --keep-awake, --no-keep-awake  Hold (default) or skip a macOS power assertion that "
+		"prevents idle system sleep while a request is active\n"
 		"  --auto-pull                  Allow uncached Hugging Face model references to be "
 		"pulled on demand\n"
 		"  --calibration PATH           Load host/model calibration profile and forward to "
@@ -1293,6 +1295,10 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			out.no_default_config = true;
 		} else if (a == "--no-discover-cache") {
 			out.no_discover_cache = true;
+		} else if (a == "--keep-awake") {
+			out.keep_awake = true;
+		} else if (a == "--no-keep-awake") {
+			out.keep_awake = false;
 		} else if (a == "--auto-pull") {
 			out.allow_auto_pull = true;
 		} else if (a == "--no-pull") {
@@ -1650,6 +1656,11 @@ void CinderRouterServer::handle_ollama_custom_show(int client_fd,
 	                   cors.allow_origin, cors.vary);
 }
 
+ActiveKeepAwake::Lease CinderRouterServer::keep_awake_lease()
+{
+	return keep_awake_ ? keep_awake_->acquire_lease() : ActiveKeepAwake::Lease{};
+}
+
 void CinderRouterServer::handle_ollama_pull(int client_fd,
                                             const CorsPolicy &cors,
                                             const std::string &body)
@@ -1714,6 +1725,7 @@ void CinderRouterServer::handle_ollama_pull(int client_fd,
 			active.erase(key);
 		}
 	} pull_guard{api_pull_mu_, active_api_pulls_, pull_key};
+	const ActiveKeepAwake::Lease keep_awake_pull = keep_awake_lease();
 
 	const RouterConfig cfg = copy_config();
 	PullModelOptions   popts;
@@ -2449,6 +2461,14 @@ int CinderRouterServer::start(std::string *err)
 	set_cloexec(wake_pipe_[0]);
 	set_cloexec(wake_pipe_[1]);
 
+	{
+		KeepAwakeOptions kopts;
+		kopts.enabled  = opts_.config.keep_awake;
+		kopts.grace_ms = opts_.keep_awake_grace_ms;
+		kopts.reason   = "Cinder router active request";
+		keep_awake_    = std::make_unique<ActiveKeepAwake>(std::move(kopts), opts_.keep_awake_ops);
+	}
+
 	stop_requested_.store(false, std::memory_order_release);
 	started_ = true;
 	pool_->start_idle_reaper(opts_.idle_reaper_interval_ms);
@@ -2500,6 +2520,8 @@ void CinderRouterServer::stop()
 		pool_->shutdown_all();
 		pool_.reset();
 	}
+	if (keep_awake_)
+		keep_awake_->shutdown();
 	cleanup_listen_socket(listen_sock_);
 	for (int i = 0; i < 2; ++i) {
 		if (wake_pipe_[i] >= 0) {
@@ -2601,6 +2623,7 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 						[](const RouterModelConfig &m) { return m.discovered; }),
 				 cfg.models.end());
 	}
+	if (ov.keep_awake.has_value())            cfg.keep_awake            = *ov.keep_awake;
 	if (ov.no_calibration) {
 		cfg.no_calibration = true;
 		cfg.calibration_path.clear();
@@ -2635,6 +2658,7 @@ int CinderRouterServer::reload_config(std::string *err)
 	}
 	next.host = cur.host;
 	next.port = cur.port;
+	next.keep_awake = cur.keep_awake; /* the assertion owner is built once, in start() */
 	if (!pool_) {
 		set_err(err, "router server is not running");
 		return -EINVAL;
@@ -3297,6 +3321,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		root["auto_policy"] = auto_policy_name(cfg.auto_policy);
 		root["hardware"]    = std::move(hw);
 		root["models"]      = std::move(models);
+		root["keep_awake_active"] = keep_awake_ && keep_awake_->is_active();
 		send_http_response(client_fd, 200, "application/json", json_stringify(root),
 				   cors.allow_origin, cors.vary);
 		return;
@@ -3332,7 +3357,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 		    << "cinder_router_load_failures_total " << snap.load_failures_total << "\n"
 		    << "# HELP cinder_router_crashes_total Detected child crashes.\n"
 		    << "# TYPE cinder_router_crashes_total counter\n"
-		    << "cinder_router_crashes_total " << snap.crashes_total << "\n";
+		    << "cinder_router_crashes_total " << snap.crashes_total << "\n"
+		    << "# HELP cinder_router_keep_awake_active 1 while the router holds a power assertion that prevents idle system sleep.\n"
+		    << "# TYPE cinder_router_keep_awake_active gauge\n"
+		    << "cinder_router_keep_awake_active " << ((keep_awake_ && keep_awake_->is_active()) ? 1 : 0) << "\n";
 		send_http_response(client_fd, 200, "text/plain; version=0.0.4; charset=utf-8", out.str(),
 				   cors.allow_origin, cors.vary);
 		return;
@@ -3995,6 +4023,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			}
 		}
 		if (is_puller) {
+			const ActiveKeepAwake::Lease keep_awake_pull = keep_awake_lease();
 			struct PullGuard {
 				std::mutex              &mu;
 				std::condition_variable &cv;
@@ -4090,6 +4119,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	}
 
 	if (ollama_lifecycle_only && (req.path == "/api/chat" || req.path == "/api/generate")) {
+		const ActiveKeepAwake::Lease keep_awake_load = keep_awake_lease();
 		AcquireResult pre =
 			pool_->acquire(canonical_id, saturate_sec_to_ms(cfg.load_wait_timeout_sec));
 		if (!pre.ok()) {
@@ -4159,6 +4189,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 		outbound_body = req.body;
 	}
 
+	/* Held across the cold-load wait and the whole forward to the child. */
+	const ActiveKeepAwake::Lease keep_awake_request = keep_awake_lease();
 	AcquireResult acq = pool_->acquire(canonical_id, saturate_sec_to_ms(cfg.load_wait_timeout_sec));
 	if (!acq.ok()) {
 		int status = 503;

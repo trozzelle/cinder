@@ -160,6 +160,7 @@ struct RouterConfig {
 	uint16_t    port                  = 18080u;
 	AutoPolicy  auto_policy           = AutoPolicy::HipFirst;
 	bool        discover_cache        = true;
+	bool        keep_awake            = true; /* hold a power assertion while a request is active; false disables */
 	uint32_t    max_loaded            = 4u;   /* concurrently loaded children (>= 1) */
 	uint32_t    idle_ttl_sec          = 600u; /* default per-model idle TTL; 0 = never */
 	uint32_t    load_wait_timeout_sec = 60u;  /* how long a request may wait for capacity or a load */

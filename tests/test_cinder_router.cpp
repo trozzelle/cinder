@@ -12,6 +12,7 @@
 #include "json.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -4485,6 +4486,207 @@ bool test_ollama_lifecycle_routes()
 	return true;
 }
 
+/* Fake power backend with a clock that only moves when the test advances it, so the keep-awake grace window is
+ * deterministic: a held assertion survives until the clock passes the release deadline. */
+struct FakePower {
+	std::atomic<int>     acquires{0};
+	std::atomic<int>     releases{0};
+	std::atomic<int64_t> clock{1000};
+	std::mutex           mu;
+	std::string          last_reason;
+
+	KeepAwakeOps ops()
+	{
+		KeepAwakeOps o;
+		o.acquire = [this](std::string_view reason, uint32_t &out_id, std::string *) {
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				last_reason.assign(reason);
+			}
+			out_id = 500u + static_cast<uint32_t>(++acquires);
+			return true;
+		};
+		o.release = [this](uint32_t) { ++releases; };
+		o.now_ms  = [this] { return clock.load(); };
+		return o;
+	}
+};
+
+bool router_keep_awake_flag(uint16_t port, bool &out)
+{
+	auto r = http_request(port, "GET", "/v1/status");
+	JsonValue j;
+	if (r.status != 200 || json_parse(r.body, j) != 0)
+		return false;
+	const JsonValue *v = j.find("keep_awake_active");
+	if (!v || !v->is_bool())
+		return false;
+	out = v->as_bool();
+	return true;
+}
+
+int router_keep_awake_metric(uint16_t port)
+{
+	auto r = http_request(port, "GET", "/metrics");
+	if (r.status != 200)
+		return -1;
+	if (r.body.find("# TYPE cinder_router_keep_awake_active gauge\n") == std::string::npos)
+		return -1;
+	if (r.body.find("cinder_router_keep_awake_active 1\n") != std::string::npos)
+		return 1;
+	if (r.body.find("cinder_router_keep_awake_active 0\n") != std::string::npos)
+		return 0;
+	return -1;
+}
+
+bool test_router_keep_awake_lifecycle()
+{
+	/* Enabled: idle holds nothing, an in-flight request holds the assertion, grace expiry releases it. */
+	{
+		MockCluster cluster;
+		FakePower   power;
+		RouterServerOptions opts;
+		opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+		opts.enable_daemon_telemetry = false;
+		opts.keep_awake_grace_ms     = 60u;
+		opts.keep_awake_ops          = power.ops();
+
+		CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+		std::string err;
+		CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+		const uint16_t port = srv.bound_port();
+
+		bool flag = true;
+		CHECK(router_keep_awake_flag(port, flag) && !flag, "idle router reports keep_awake_active=false");
+		CHECK(router_keep_awake_metric(port) == 0, "idle router metric is 0");
+		CHECK(http_request(port, "GET", "/health").status == 200, "health ok");
+		CHECK(http_request(port, "GET", "/v1/models").status == 200, "models ok");
+		CHECK(power.acquires == 0, "health, models, status and metrics never take the assertion");
+
+		std::thread slow_req([&]() {
+			(void)http_request(port, "POST", "/v1/chat/completions",
+					   "{\"model\":\"coder\",\"slow_hold\":true}");
+		});
+		struct Joiner {
+			CinderRouterServer *srv;
+			std::shared_ptr<MockChildServer> child;
+			std::thread &t;
+			~Joiner()
+			{
+				if (child)
+					child->release_slow_hold.store(true);
+				if (t.joinable())
+					t.join();
+			}
+		} joiner{&srv, nullptr, slow_req};
+		std::shared_ptr<MockChildServer> child;
+		for (int i = 0; i < 300; ++i) {
+			child = cluster.child_for("coder");
+			if (child && child->slow_hold_active.load())
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		CHECK(child && child->slow_hold_active.load(), "slow request reached the child");
+		joiner.child = child;
+		CHECK(power.acquires == 1, "active request took exactly one assertion");
+		CHECK(router_keep_awake_flag(port, flag) && flag, "active request reports keep_awake_active=true");
+		CHECK(router_keep_awake_metric(port) == 1, "active request metric is 1");
+		{
+			std::lock_guard<std::mutex> lk(power.mu);
+			CHECK(power.last_reason == "Cinder router active request", "assertion reason names the router");
+		}
+
+		child->release_slow_hold.store(true);
+		slow_req.join();
+		CHECK(router_keep_awake_flag(port, flag) && flag, "assertion survives the grace window");
+		CHECK(router_keep_awake_metric(port) == 1, "metric stays 1 during grace");
+		CHECK(power.releases == 0, "no release before grace expiry");
+
+		power.clock += 61;
+		bool released = false;
+		for (int i = 0; i < 300 && !released; ++i) {
+			released = power.releases == 1;
+			if (!released)
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		CHECK(released, "assertion released after grace expiry");
+		CHECK(router_keep_awake_flag(port, flag) && !flag, "status false after grace expiry");
+		CHECK(router_keep_awake_metric(port) == 0, "metric 0 after grace expiry");
+		srv.stop();
+	}
+
+	/* Disabled via config (keep_awake = false / --no-keep-awake): never acquires, still reports false. */
+	{
+		MockCluster cluster;
+		FakePower   power;
+		RouterServerOptions opts;
+		opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+		opts.config.keep_awake       = false;
+		opts.enable_daemon_telemetry = false;
+		opts.keep_awake_grace_ms     = 60u;
+		opts.keep_awake_ops          = power.ops();
+
+		CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+		std::string err;
+		CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+		const uint16_t port = srv.bound_port();
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+				      "{\"model\":\"coder\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+		CHECK(r.status == 200, "chat succeeds with keep-awake disabled");
+		bool flag = true;
+		CHECK(router_keep_awake_flag(port, flag) && !flag, "disabled router reports false");
+		CHECK(router_keep_awake_metric(port) == 0, "disabled router metric is 0");
+		CHECK(power.acquires == 0, "disabled router never takes the assertion");
+		srv.stop();
+	}
+
+	/* CLI flags and router.toml key. */
+	{
+		RouterCliOverrides ov;
+		std::string        err;
+		CHECK(parse_router_cli_args({"--router"}, ov, err) == 0 && !ov.keep_awake.has_value(),
+		      "keep_awake override absent by default");
+		RouterCliOverrides off;
+		CHECK(parse_router_cli_args({"--router", "--no-keep-awake"}, off, err) == 0 &&
+			      off.keep_awake.has_value() && !*off.keep_awake,
+		      "--no-keep-awake parsed");
+		RouterCliOverrides on;
+		CHECK(parse_router_cli_args({"--router", "--no-keep-awake", "--keep-awake"}, on, err) == 0 &&
+			      on.keep_awake.has_value() && *on.keep_awake,
+		      "--keep-awake parsed (last wins)");
+
+		const std::string root = make_temp_dir("cinder-router-keep-awake");
+		CHECK(!root.empty(), "mkdtemp");
+		auto load = [&](const std::string &name, const std::string &body, RouterConfig &cfg, std::string &e) {
+			write_file_str(root + "/" + name, body);
+			return load_router_config(root + "/" + name, root, false, cfg, &e);
+		};
+		RouterConfig def_cfg;
+		CHECK(def_cfg.keep_awake, "RouterConfig keep_awake defaults to true");
+		RouterConfig cfg_off;
+		CHECK(load("off.toml", "[router]\ndiscover_cache = false\nkeep_awake = false\n", cfg_off, err) == 0,
+		      err.c_str());
+		CHECK(!cfg_off.keep_awake, "[router] keep_awake = false parsed");
+		RouterConfig cfg_bad;
+		CHECK(load("bad.toml", "[router]\ndiscover_cache = false\nkeep_awake = \"no\"\n", cfg_bad, err) != 0,
+		      "non-boolean keep_awake rejected");
+		std::filesystem::remove_all(root);
+	}
+
+	/* Router-managed children never duplicate the power assertion. */
+	{
+		RouterConfig cfg = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+		const std::vector<std::string> argv = build_child_serve_args(cfg.models[1], FitPlan{}, "/tmp/port");
+		CHECK(std::find(argv.begin(), argv.end(), "--no-keep-awake") != argv.end(),
+		      "child serve argv carries --no-keep-awake");
+		CHECK(std::find(argv.begin(), argv.end(), "--keep-awake") == argv.end(),
+		      "child serve argv never enables keep-awake");
+	}
+
+	std::printf("[PASS] test_router_keep_awake_lifecycle\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -4508,6 +4710,7 @@ int main()
 	(void)test_tts_voices_router_forwarding();
 	(void)test_ollama_keep_alive_and_ps_expires_at();
 	(void)test_ollama_lifecycle_routes();
+	(void)test_router_keep_awake_lifecycle();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

@@ -1546,7 +1546,7 @@ void test_child_args()
 		"--draft-model", "/models/draft.gguf", "--draft-mode", "external", "--draft-tokens", "6",
 		"--matmul-path", "wmma", "--reasoning-format", "deepseek", "--default-enable-thinking", "false",
 		"--hip-vram-budget-gb", "20", "--metal-vram-budget-gb", "30.5",
-		"--no-hip-graph", "--prefill-chunk", "256"};
+		"--no-keep-awake", "--no-hip-graph", "--prefill-chunk", "256"};
 	CHECK(build_child_serve_args(m, plan, "/run/qwen.port") == expected_layer);
 
 	/* The child gets the plan's layout and nothing else: split settings from the config reach it

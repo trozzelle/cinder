@@ -583,6 +583,8 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"-m", nullptr},
 	{"--model-alias", nullptr},
 	{"--idle-release", nullptr},
+	{"--keep-awake", "[router] keep_awake"},
+	{"--no-keep-awake", "[router] keep_awake"},
 	{"--prefix-cache-disk-mb", "[router] prefix_cache_disk_mb"},
 	{"--prefix-cache-dir", "[router] prefix_cache_dir"},
 	{"--prefix-cache-disk-writes-gb", "[router] prefix_cache_disk_writes_gb"},
@@ -1393,6 +1395,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                  "port",
 	                                  "auto_policy",
 	                                  "discover_cache",
+	                                  "keep_awake",
 	                                  "max_loaded",
 	                                  "idle_ttl",
 	                                  "load_wait_timeout",
@@ -1444,6 +1447,8 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 			cfg.auto_policy = pol;
 	}
 	if (int rc = get_bool(d, t, "discover_cache", cfg.discover_cache, present))
+		return rc;
+	if (int rc = get_bool(d, t, "keep_awake", cfg.keep_awake, present))
 		return rc;
 	if (int rc = get_uint(d, t, "max_loaded", 1, 1024, u, present))
 		return rc;

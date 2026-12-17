@@ -13,6 +13,7 @@
  *   - --idle-release duration syntax
  */
 #include "json.h"
+#include "keep_awake.h"
 #include "model_store.h"
 #include "scheduler.h"
 #include "server.h"
@@ -771,6 +772,125 @@ void test_memory_release_lifecycle(const fs::path &model, const fs::path &scratc
 	CHECK(!fs::exists(port_file), "stop() while dormant must remove the port file");
 	std::printf("[PASS] memory_release_lifecycle (401/405, 200 released, dormant health/status/models, idempotent, "
 		    "reload with a rebuilt engine, stop while dormant)\n");
+}
+
+/* Fake power backend with a clock that only moves when the test advances it: the keep-awake grace window is
+ * deterministic and a held assertion survives until the clock passes the release deadline. */
+struct FakePower {
+	std::atomic<int>     acquires{0};
+	std::atomic<int>     releases{0};
+	std::atomic<int64_t> clock{1000};
+	std::mutex           mu;
+	std::string          last_reason;
+
+	KeepAwakeOps ops()
+	{
+		KeepAwakeOps o;
+		o.acquire = [this](std::string_view reason, uint32_t &out_id, std::string *) {
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				last_reason.assign(reason);
+			}
+			out_id = 700u + static_cast<uint32_t>(++acquires);
+			return true;
+		};
+		o.release = [this](uint32_t) { ++releases; };
+		o.now_ms  = [this] { return clock.load(); };
+		return o;
+	}
+};
+
+/* data[0].cinder.status.keep_awake_active of GET /v1/status: -1 when absent or not a bool. */
+int status_keep_awake(uint16_t port)
+{
+	const JsonValue  j = parse_json(call(port, "GET", "/v1/status").body);
+	const JsonValue *v = status_field(j, "keep_awake_active");
+	return (v && v->is_bool()) ? (v->as_bool() ? 1 : 0) : -1;
+}
+
+/* cinder_serve_keep_awake_active of GET /metrics: -1 when the gauge is missing. */
+int metrics_keep_awake(uint16_t port)
+{
+	const std::string body = call(port, "GET", "/metrics").body;
+	if (body.find("# TYPE cinder_serve_keep_awake_active gauge\n") == std::string::npos)
+		return -1;
+	if (body.find("\ncinder_serve_keep_awake_active 1\n") != std::string::npos)
+		return 1;
+	if (body.find("\ncinder_serve_keep_awake_active 0\n") != std::string::npos)
+		return 0;
+	return -1;
+}
+
+void test_keep_awake_lifecycle(const fs::path &model)
+{
+	/* Enabled: nothing idle or dormant holds the assertion; requests do, through the grace window. */
+	{
+		FakePower     power;
+		ServerOptions so         = base_opts(model);
+		so.keep_awake            = true;
+		so.keep_awake_grace_ms   = 60u;
+		so.keep_awake_ops        = power.ops();
+		CinderServer srv;
+		std::string  err;
+		CHECK(start_ready(srv, so, err), err);
+		const uint16_t port = srv.bound_port();
+
+		CHECK(status_keep_awake(port) == 0, "an idle server reports keep_awake_active=false");
+		CHECK(metrics_keep_awake(port) == 0, "an idle server exports cinder_serve_keep_awake_active 0");
+		CHECK(call(port, "GET", "/health").status == 200 && call(port, "GET", "/v1/models").status == 200,
+		      "read-only endpoints answer");
+		CHECK(power.acquires == 0, "health, models, status and metrics never take the assertion");
+
+		CHECK(release(port).status == 200 && health(port).status == "dormant", "release into dormant");
+		CHECK(status_keep_awake(port) == 0 && metrics_keep_awake(port) == 0, "a dormant server holds nothing");
+		CHECK(power.acquires == 0, "dormant status and metrics polling never take the assertion");
+
+		/* A request wakes the engine, generates, and leaves the assertion held during the grace window. */
+		const HttpResult c = chat(port);
+		CHECK(c.status == 200, "chat after the wake: " + c.head);
+		CHECK(power.acquires == 1, "one active request takes one assertion");
+		CHECK(status_keep_awake(port) == 1, "status reports keep_awake_active=true right after a request");
+		CHECK(metrics_keep_awake(port) == 1, "metrics export cinder_serve_keep_awake_active 1 during grace");
+		{
+			std::lock_guard<std::mutex> lk(power.mu);
+			CHECK(power.last_reason == "Cinder inference server (idle-q35)", "assertion reason: " + power.last_reason);
+		}
+
+		/* A second kind of request inside the grace window reuses the same assertion. */
+		const HttpResult e = call(port, "POST", "/v1/embeddings", R"({"model":"idle-q35","input":"abcdef"})");
+		CHECK(e.status == 200, "embeddings: " + e.head);
+		CHECK(power.acquires == 1 && power.releases == 0, "back-to-back requests do not churn the assertion");
+
+		power.clock += 61;
+		CHECK(wait_until(5000, [&]() { return power.releases == 1; }), "the assertion is released after grace expiry");
+		CHECK(status_keep_awake(port) == 0, "status false after grace expiry");
+		CHECK(metrics_keep_awake(port) == 0, "metric 0 after grace expiry");
+
+		/* A later request takes a fresh assertion. */
+		CHECK(chat(port).status == 200, "chat after expiry");
+		CHECK(power.acquires == 2 && status_keep_awake(port) == 1, "a new active request re-acquires");
+		stop_or_exit(srv, "keep-awake enabled");
+		CHECK(power.releases == 2, "stop() releases a held assertion immediately");
+	}
+
+	/* --no-keep-awake: never acquires, still reports false. */
+	{
+		FakePower     power;
+		ServerOptions so         = base_opts(model);
+		so.keep_awake            = false;
+		so.keep_awake_grace_ms   = 60u;
+		so.keep_awake_ops        = power.ops();
+		CinderServer srv;
+		std::string  err;
+		CHECK(start_ready(srv, so, err), err);
+		const uint16_t port = srv.bound_port();
+		CHECK(chat(port).status == 200, "chat with keep-awake disabled");
+		CHECK(power.acquires == 0, "a disabled server never takes the assertion");
+		CHECK(status_keep_awake(port) == 0 && metrics_keep_awake(port) == 0, "a disabled server reports false / 0");
+		srv.stop();
+	}
+	std::printf("[PASS] keep_awake_lifecycle (idle/dormant hold nothing, request holds through grace, expiry releases, "
+		    "disabled never acquires)\n");
 }
 
 void test_wake_on_every_inference_endpoint(const fs::path &model)
@@ -1751,6 +1871,7 @@ int main(int argc, char **argv)
 	test_unix_socket_server(model);
 	test_memory_release_lifecycle(model, tmp_dir);
 	test_wake_on_every_inference_endpoint(model);
+	test_keep_awake_lifecycle(model);
 	test_concurrent_requests_share_one_wake(model);
 	test_release_refused_while_generating(model);
 	test_scope_across_dormant_cycle(model);
