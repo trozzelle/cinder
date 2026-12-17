@@ -93,6 +93,8 @@ struct RouterModelConfig {
 	std::optional<KvCacheType>  kv_type_k;        /* `kv_type` fills whichever of k / v is not set explicitly */
 	std::optional<KvCacheType>  kv_type_v;
 	std::optional<uint32_t>     max_batch_size;
+	std::optional<uint32_t>
+		gpu_watchdog_sec; /* hung-GPU watchdog seconds (inherited from [router] when unset); 0 disables */
 	std::optional<uint32_t>     prefix_cache_mb;
 	std::optional<bool>         prefix_cache_disk;            /* false opts this model out of [router] prefix_cache_disk_mb */
 	std::optional<uint32_t>     prefix_cache_disk_mb;         /* inherited from [router] when enabled; 0 / unset = off */
@@ -166,6 +168,8 @@ struct RouterConfig {
 	uint32_t    idle_ttl_sec          = 600u; /* default per-model idle TTL; 0 = never */
 	uint32_t    load_wait_timeout_sec = 60u;  /* how long a request may wait for capacity or a load */
 	uint32_t    shutdown_timeout_sec  = 10u;
+	std::optional<uint32_t>
+		gpu_watchdog_sec; /* default hung-GPU watchdog seconds for every child; unset = engine default; 0 disables */
 	std::string models_dir;                   /* cache directory used for resolution and discovery */
 	uint32_t    prefix_cache_disk_mb  = 0u;   /* router-wide SSD prefix cache cap (MiB); 0 = disabled */
 	std::string prefix_cache_dir;             /* router-wide SSD prefix cache directory; "" = engine default */
@@ -198,6 +202,7 @@ struct RouterConfig {
  *   - invalid or duplicate names across every `id`, alias and synthesized `<name>:<profile>`
  *   - router-owned, placement, or SSD prefix-cache flags inside `extra_args` (--host, --port,
  *     --port-file, --api-key, --cors-origin, --model, --model-alias, --idle-release,
+ *     --gpu-watchdog-sec, --gpu-watchdog-exit, --no-gpu-watchdog-exit,
  *     --prefix-cache-disk-mb, --prefix-cache-dir, --prefix-cache-disk-writes-gb,
  *     --cache-history-spacing, plus the flags the pool derives its memory reservations from,
  *     e.g. --mode / --context-len / --kv-type) and entries holding control characters

@@ -2593,6 +2593,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	resolved_chat_template_source_.clear();
 	resolved_tool_call_parser_.clear();
 	init_error_.clear();
+	degraded_error_.clear();
 	reloading_.store(false, std::memory_order_release);
 	zero_copy_.store(false, std::memory_order_release);
 	vision_capable_.store(false, std::memory_order_release);
@@ -2617,6 +2618,14 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		keep_awake_ =
 			std::make_unique<ActiveKeepAwake>(std::move(kopts), opts_.keep_awake_ops);
 	}
+
+	/* Armed per dispatch by the worker (never during a model load or while idle), so it must run before the worker. */
+	GpuWatchdogConfig wd_cfg;
+	wd_cfg.timeout_sec = opts_.gpu_watchdog_sec;
+	wd_cfg.poll_interval_ms = opts_.gpu_watchdog_poll_ms;
+	gpu_watchdog_.start(std::move(wd_cfg), [this](const GpuWatchdogTripInfo &info) {
+		on_gpu_watchdog_trip(info);
+	});
 
 	worker_thread_ = std::thread(&CinderServer::worker_loop, this);
 	accept_thread_ = std::thread(&CinderServer::accept_loop, this);
@@ -2834,6 +2843,8 @@ void CinderServer::stop()
 		conn_cv_.wait(lk, [&]() { return active_conns_ == 0u; });
 	}
 
+	/* The trip callback takes queue_mu_ and phase_mu_, so the checker is joined with neither held. */
+	gpu_watchdog_.stop();
 	if (worker_thread_.joinable())
 		worker_thread_.join();
 	if (scope_server_)
@@ -2866,17 +2877,95 @@ void CinderServer::stop()
 	bound_port_ = 0u;
 }
 
-/* queue_mu_ held. Publishes a phase change and wakes everything waiting on one; a requested stop always wins. */
+const char *CinderServer::phase_name(Phase p)
+{
+	switch (p) {
+	case Phase::Loading:
+		return "loading";
+	case Phase::Ready:
+		return "ready";
+	case Phase::Failed:
+		return "failed";
+	case Phase::Stopping:
+		return "stopping";
+	case Phase::Dormant:
+		return "dormant";
+	case Phase::Unloading:
+		return "unloading";
+	case Phase::Degraded:
+		return "degraded";
+	}
+	return "unknown";
+}
+
+/*
+ * queue_mu_ held. Publishes a phase change and wakes everything waiting on one; a requested stop always wins, and a
+ * degraded server (GPU watchdog tripped) stays degraded until the process restarts.
+ */
 void CinderServer::set_phase_locked(Phase next)
 {
 	{
 		std::lock_guard<std::mutex> lk(phase_mu_);
-		phase_.store(stop_requested_.load(std::memory_order_acquire) ? Phase::Stopping : next,
-			     std::memory_order_release);
+		if (stop_requested_.load(std::memory_order_acquire))
+			next = Phase::Stopping;
+		else if (phase_.load(std::memory_order_acquire) == Phase::Degraded)
+			next = Phase::Degraded;
+		phase_.store(next, std::memory_order_release);
 		++phase_epoch_;
 	}
 	phase_cv_.notify_all();
 	life_cv_.notify_all();
+}
+
+/* Checker thread: the hung-GPU watchdog saw a dispatch go silent. */
+void CinderServer::on_gpu_watchdog_trip(const GpuWatchdogTripInfo &info)
+{
+	const std::string msg = "gpu watchdog tripped after " + std::to_string(info.stall_ms) +
+	                        "ms in " + info.op_label;
+	{
+		std::lock_guard<std::mutex> qlk(queue_mu_);
+		{
+			std::lock_guard<std::mutex> plk(phase_mu_);
+			degraded_error_ = msg;
+		}
+		set_phase_locked(Phase::Degraded);
+	}
+	if (opts_.gpu_watchdog_exit) {
+		std::fprintf(stderr,
+		             "[cinder-serve] ERROR: %s (model=%s); exiting with status 75\n",
+		             msg.c_str(), model_alias_.c_str());
+		std::fflush(stderr);
+		if (opts_.gpu_watchdog_exit_fn)
+			opts_.gpu_watchdog_exit_fn(75);
+		else
+			std::_Exit(75);
+		return;
+	}
+	std::fprintf(stderr, "[cinder-serve] ERROR: %s (model=%s)\n", msg.c_str(),
+	             model_alias_.c_str());
+	std::fflush(stderr);
+}
+
+std::string CinderServer::lease_failure_reason() const
+{
+	const Phase p = phase_.load(std::memory_order_acquire);
+	if (p == Phase::Degraded) {
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		return "server degraded: " + degraded_error_;
+	}
+	std::string why = "server not ready";
+	if (p == Phase::Failed) {
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		if (!init_error_.empty())
+			why += ": " + init_error_;
+	}
+	return why;
+}
+
+int CinderServer::run_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
+                                  std::string *err)
+{
+	return run_exclusive_engine_task(std::move(fn), nullptr, err);
 }
 
 void CinderServer::touch_activity()
@@ -2925,6 +3014,8 @@ bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 			if (stop_requested_.load(std::memory_order_acquire))
 				break;
 			const Phase p = phase_.load(std::memory_order_acquire);
+			if (p == Phase::Degraded)
+				break; /* sticky: the engine is not coming back */
 			if (p == Phase::Ready) {
 				++engine_leases_;
 				lease.srv_ = this;
@@ -2992,6 +3083,11 @@ int CinderServer::request_memory_release(std::string &msg)
 			msg = "server not ready";
 			return 503;
 		}
+		if (p == Phase::Degraded) {
+			std::lock_guard<std::mutex> plk(phase_mu_);
+			msg = "server degraded: " + degraded_error_;
+			return 503;
+		}
 		if (p == Phase::Loading) {
 			msg = "cannot release memory while the model is loading";
 			return 409;
@@ -3049,6 +3145,18 @@ int CinderServer::request_memory_release(std::string &msg)
  */
 bool CinderServer::begin_engine_release_locked(bool engine_idle)
 {
+	if (phase_.load(std::memory_order_acquire) == Phase::Degraded) {
+		/* Never unload an engine whose GPU context may be wedged. Also drop any pending
+		 * keep_alive: 0 unload request so worker_loop does not busy-spin on unload_due(). */
+		if (idle_override_mode_ == IdleOverrideMode::UnloadWhenIdle)
+			idle_override_mode_ = IdleOverrideMode::Default;
+		if (release_requested_) {
+			release_requested_ = false;
+			++release_declined_;
+			life_cv_.notify_all();
+		}
+		return false;
+	}
 	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() &&
 	                   rerank_queue_.empty() && audio_queue_.empty() && tts_queue_.empty() &&
 	                   exclusive_queue_.empty() && !exclusive_lease_task_ &&
@@ -3540,10 +3648,12 @@ int CinderServer::init_engine_and_scope(std::string *err)
 	int rc = engine_.init(opts_.engine, err);
 	if (rc == 0 && !stop_requested_.load(std::memory_order_acquire) && scope_server_) {
 		std::string scope_err;
-		auto        runner = [this](std::function<int(DualGpuEngine &, std::string *)> fn,
-					    std::atomic<bool> *cf,
-					    std::string *rerr) -> int {
-			return run_exclusive_engine_task(std::move(fn), cf, rerr);
+		auto runner = [this](std::function<int(DualGpuEngine &, std::string *)> fn,
+		                     std::atomic<bool> *cf, std::string *rerr) -> int {
+			/* Scope counterfactual lookup runs multi-pass scoring over full traces;
+			 * leave it unarmed so long traces do not trigger false watchdog trips. */
+			return run_exclusive_engine_task(std::move(fn), cf, rerr,
+			                                 /*arm_watchdog=*/false);
 		};
 		auto        lease_runner = [this](const std::string &pause_reason,
 						  std::function<int(DualGpuEngine &, std::string *)> fn,
@@ -3688,8 +3798,10 @@ void CinderServer::worker_loop()
 		return;
 
 	static constexpr size_t kMaxPendingTokens = 4096u;
-	auto make_queued_on_token = [](const std::shared_ptr<PendingJob> &job) -> TokenCallback {
-		return [job](int32_t tok_id, const std::string &piece) {
+	auto make_queued_on_token =
+		[this](const std::shared_ptr<PendingJob> &job) -> TokenCallback {
+		return [this, job](int32_t tok_id, const std::string &piece) {
+			gpu_watchdog_.heartbeat();
 			if (job->cancel_flag.load(std::memory_order_relaxed) ||
 			    (job->req.cancel_flag && job->req.cancel_flag->load(std::memory_order_relaxed)))
 				return;
@@ -3756,6 +3868,7 @@ void CinderServer::worker_loop()
 		std::shared_ptr<TtsJob> tts_job;
 		std::deque<std::shared_ptr<ExclusiveTask>> cancelled_exclusive;
 		std::shared_ptr<ExclusiveTask>             exclusive_task;
+		bool exclusive_is_lease = false;
 		bool has_external_waiters = false;
 		bool release_engine = false;
 		const BatchRuntimeStatus bstat =
@@ -3770,8 +3883,10 @@ void CinderServer::worker_loop()
 			/* keep_alive: 0 asked for an unload that nothing blocks right now (a held lease or running scope job
 			 * makes the worker poll instead of spinning). */
 			const auto unload_due = [&]() {
-				return idle_override_mode_ == IdleOverrideMode::UnloadWhenIdle && engine_idle &&
-				       engine_leases_ == 0u && lease_waiters_ == 0u && !exclusive_lease_active_ &&
+				return phase_.load(std::memory_order_acquire) != Phase::Degraded &&
+				       idle_override_mode_ == IdleOverrideMode::UnloadWhenIdle &&
+				       engine_idle && engine_leases_ == 0u &&
+				       lease_waiters_ == 0u && !exclusive_lease_active_ &&
 				       !(scope_server_ && scope_server_->has_active_job());
 			};
 			if (!more_work && queue_.empty() && embed_queue_.empty() &&
@@ -3804,6 +3919,9 @@ void CinderServer::worker_loop()
 				case IdleOverrideMode::Indefinite:
 					break;
 				}
+				/* A degraded server never unloads on idle; wait cleanly without periodic wakeups. */
+				if (phase_.load(std::memory_order_acquire) == Phase::Degraded)
+					timed = false;
 				if (timed) {
 					/* Wake when the idle limit is reached, and at least every 500 ms; once it is overdue (a
 					 * request thread still holds the engine) check again every 100 ms. */
@@ -3900,8 +4018,10 @@ void CinderServer::worker_loop()
 				    embed_queue_.empty() && rerank_queue_.empty() &&
 				    exclusive_queue_.empty()) {
 					free_slots = 0u;
-					if (engine_idle)
+					if (engine_idle) {
 						exclusive_task = std::move(exclusive_lease_task_);
+						exclusive_is_lease = true;
+					}
 				} else if ((!embed_queue_.empty() || !rerank_queue_.empty() ||
 				            !exclusive_queue_.empty()) &&
 				           !generation_turn) {
@@ -3973,29 +4093,49 @@ void CinderServer::worker_loop()
 						     ? "server shutting down"
 						     : "task cancelled while queued");
 		if (audio_job) {
-			run_audio_job(audio_job);
+			{
+				GpuWatchdog::DispatchScope wd(&gpu_watchdog_, "audio");
+				run_audio_job(audio_job);
+			}
 			touch_activity();
 			continue;
 		}
 		if (tts_job) {
-			run_tts_job(tts_job);
+			{
+				GpuWatchdog::DispatchScope wd(&gpu_watchdog_, "tts");
+				run_tts_job(tts_job);
+			}
 			touch_activity();
 			continue;
 		}
 		if (embed_job) {
-			run_embed_job(embed_job);
+			{
+				GpuWatchdog::DispatchScope wd(&gpu_watchdog_, "embed");
+				run_embed_job(embed_job);
+			}
 			touch_activity();
 			generation_turn = true;
 			continue;
 		}
 		if (rerank_job) {
-			run_rerank_job(rerank_job);
+			{
+				GpuWatchdog::DispatchScope wd(&gpu_watchdog_, "rerank");
+				run_rerank_job(rerank_job);
+			}
 			touch_activity();
 			generation_turn = true;
 			continue;
 		}
 		if (exclusive_task) {
-			execute_exclusive_task(exclusive_task);
+			if (exclusive_is_lease || !exclusive_task->arm_watchdog) {
+				/* Background scope lease jobs and multi-pass scope lookups legitimately run
+				 * outside step_batch without per-token heartbeats; leave them unarmed so they
+				 * are not falsely treated as a wedged inference dispatch. */
+				execute_exclusive_task(exclusive_task);
+			} else {
+				GpuWatchdog::DispatchScope wd(&gpu_watchdog_, "exclusive");
+				execute_exclusive_task(exclusive_task);
+			}
 			touch_activity();
 			generation_turn = true;
 			continue;
@@ -4029,18 +4169,20 @@ void CinderServer::worker_loop()
 				bitem.on_logprob = make_queued_on_logprob(job);
 			bitem.on_scope_prefill = job->on_scope_prefill;
 			bitem.on_scope_token   = job->on_scope_token;
-			if (job->on_prefill) {
-				bitem.on_prefill_progress = [job](uint32_t processed,
-				                                  uint32_t total, uint32_t cached) {
-					{
-						std::lock_guard<std::mutex> jlk(job->mu);
-						job->prefill_queue.push_back(
-							{processed, total, cached,
-						         std::chrono::steady_clock::now()});
-					}
-					job->notify_waiters();
-				};
-			}
+			bitem.on_prefill_progress = [this, job](uint32_t processed, uint32_t total,
+			                                        uint32_t cached) {
+				gpu_watchdog_
+					.heartbeat(); /* every prefill chunk proves the GPU is still making progress */
+				if (!job->on_prefill)
+					return;
+				{
+					std::lock_guard<std::mutex> jlk(job->mu);
+					job->prefill_queue.push_back(
+						{processed, total, cached,
+					         std::chrono::steady_clock::now()});
+				}
+				job->notify_waiters();
+			};
 			bitem.on_done  = [this, job, t0](int jrc,
 							 const RunStats &st,
 							 const std::string &jerr) {
@@ -4077,7 +4219,10 @@ void CinderServer::worker_loop()
 				std::min<uint64_t>(max_slots, static_cast<uint64_t>(cur_active) + submitted),
 				std::memory_order_relaxed);
 			std::string berr;
-			more_work = engine_.step_batch(&berr, has_external_waiters);
+			{
+				GpuWatchdog::DispatchScope wd(&gpu_watchdog_, "step_batch");
+				more_work = engine_.step_batch(&berr, has_external_waiters);
+			}
 			active_requests_.store(engine_.batch_status().active_slots,
 					       std::memory_order_relaxed);
 			touch_activity();
@@ -4211,6 +4356,11 @@ std::string CinderServer::format_health_json(int &http_code) const
 	} else if (p == Phase::Unloading) {
 		http_code      = 503;
 		root["status"] = "unloading";
+	} else if (p == Phase::Degraded) {
+		http_code = 503;
+		root["status"] = phase_name(p);
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		root["error"] = degraded_error_;
 	} else if (p == Phase::Failed) {
 		http_code      = 500;
 		root["status"] = "error";
@@ -4330,18 +4480,22 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 			queued += bs.pending_slots;
 		}
 	}
-	const char *ph = (p == Phase::Failed) ? "failed" :
-			 (p == Phase::Loading) ? "loading" :
-			 (p == Phase::Stopping) ? "stopping" :
-			 (p == Phase::Dormant) ? "dormant" :
-			 (p == Phase::Unloading) ? "unloading" :
-			 (active > 0u || bs.pending_slots > 0u) ? "active" : "idle";
+	const char *ph = (p != Phase::Ready)                      ? phase_name(p)
+	                 : (active > 0u || bs.pending_slots > 0u) ? "active"
+	                                                          : "idle";
 
+	const GpuWatchdogStatus wd = gpu_watchdog_.status();
 	JsonValue st = JsonValue::make_object();
 	st["phase"]           = ph;
 	st["active_requests"] = static_cast<int64_t>(active);
 	st["queued_requests"] = static_cast<int64_t>(queued);
 	st["keep_awake_active"] = keep_awake_ && keep_awake_->is_active();
+	st["watchdog_enabled"] = wd.enabled;
+	st["watchdog_timeout_sec"] = static_cast<int64_t>(wd.timeout_sec);
+	st["watchdog_tripped"] = wd.tripped;
+	st["watchdog_trips_total"] = static_cast<int64_t>(wd.trips_total);
+	st["watchdog_stall_ms"] = static_cast<int64_t>(wd.stall_ms);
+	st["watchdog_op"] = wd.last_op;
 
 	JsonValue pc = JsonValue::make_object();
 	pc["entries"]                 = static_cast<int64_t>(pcs.entries);
@@ -4592,6 +4746,11 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "# TYPE cinder_serve_tts_requests_total counter\n"
 	   << "cinder_serve_tts_requests_total "
 	   << tts_requests_total_.load(std::memory_order_relaxed) << "\n";
+	const GpuWatchdogStatus wd = gpu_watchdog_.status();
+	ss << "# TYPE cinder_serve_watchdog_trips_total counter\n"
+	   << "cinder_serve_watchdog_trips_total " << wd.trips_total << "\n"
+	   << "# TYPE cinder_serve_watchdog_tripped gauge\n"
+	   << "cinder_serve_watchdog_tripped " << (wd.tripped ? 1 : 0) << "\n";
 	return ss.str();
 }
 
@@ -5069,13 +5228,7 @@ bool CinderServer::acquire_ready_inference_lease(int fd, EngineLease &lease, Api
 	 * config throughout, and the idle release never unloads an engine that is leased. A dormant engine is woken
 	 * first and the request waits for the reload. */
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		std::string why = "server not ready";
-		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
-			std::lock_guard<std::mutex> lk(phase_mu_);
-			if (!init_error_.empty())
-				why += ": " + init_error_;
-		}
-		reject(503, why, "service_unavailable");
+		reject(503, lease_failure_reason(), "service_unavailable");
 		return false;
 	}
 	if (audio_capable_.load(std::memory_order_acquire)) {
@@ -5828,6 +5981,7 @@ void CinderServer::run_audio_job(const std::shared_ptr<AudioJob> &job)
 	} else {
 		SttRequest sreq = job->req;
 		sreq.on_text_delta = [this, job](std::string_view delta) -> bool {
+			gpu_watchdog_.heartbeat();
 			if (stop_requested_.load(std::memory_order_acquire) ||
 			    job->cancel_flag.load(std::memory_order_relaxed))
 				return false;
@@ -5944,11 +6098,13 @@ void CinderServer::run_tts_job(const std::shared_ptr<TtsJob> &job)
 	} else {
 		TtsRequest treq = job->req;
 		treq.should_cancel = [this, job]() -> bool {
+			gpu_watchdog_.heartbeat();
 			return stop_requested_.load(std::memory_order_acquire) ||
 			       job->cancel_flag.load(std::memory_order_relaxed);
 		};
 		if (job->streaming) {
 			treq.on_pcm_chunk = [this, job](const float *pcm, size_t n) -> bool {
+				gpu_watchdog_.heartbeat();
 				if (stop_requested_.load(std::memory_order_acquire) ||
 				    job->cancel_flag.load(std::memory_order_relaxed))
 					return false;
@@ -5982,8 +6138,8 @@ void CinderServer::run_tts_job(const std::shared_ptr<TtsJob> &job)
 }
 
 int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
-					    std::atomic<bool> *cancel_flag,
-					    std::string *err)
+                                            std::atomic<bool> *cancel_flag, std::string *err,
+                                            bool arm_watchdog)
 {
 	if (!fn) {
 		if (err)
@@ -6002,9 +6158,10 @@ int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, s
 		return -ECANCELED;
 	}
 
-	auto task         = std::make_shared<ExclusiveTask>();
-	task->fn          = std::move(fn);
+	auto task = std::make_shared<ExclusiveTask>();
+	task->fn = std::move(fn);
 	task->cancel_flag = cancel_flag;
+	task->arm_watchdog = arm_watchdog;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		if (stop_requested_.load(std::memory_order_acquire)) {
@@ -6583,13 +6740,7 @@ void CinderServer::handle_audio_transcription(
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		std::string why = "server not ready";
-		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
-			std::lock_guard<std::mutex> lk(phase_mu_);
-			if (!init_error_.empty())
-				why += ": " + init_error_;
-		}
-		send_json_error(fd, 503, why, "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
 		return;
 	}
 	if (!audio_capable_.load(std::memory_order_acquire)) {
@@ -6901,13 +7052,7 @@ void CinderServer::handle_audio_voices_list(int fd)
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		std::string why = "server not ready";
-		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
-			std::lock_guard<std::mutex> lk(phase_mu_);
-			if (!init_error_.empty())
-				why += ": " + init_error_;
-		}
-		send_json_error(fd, 503, why, "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_ ||
@@ -6973,7 +7118,7 @@ void CinderServer::handle_audio_voices_create(
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_) {
@@ -7125,7 +7270,7 @@ void CinderServer::handle_audio_voices_delete(int fd, const std::string &voice_n
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_) {
@@ -7152,13 +7297,7 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		std::string why = "server not ready";
-		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
-			std::lock_guard<std::mutex> lk(phase_mu_);
-			if (!init_error_.empty())
-				why += ": " + init_error_;
-		}
-		send_json_error(fd, 503, why, "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire)) {
@@ -10566,7 +10705,7 @@ void CinderServer::handle_loras_delete(int fd, const std::string &name,
 	}
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
 		return;
 	}
 	std::string lerr;

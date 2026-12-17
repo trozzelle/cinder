@@ -585,6 +585,9 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--idle-release", nullptr},
 	{"--keep-awake", "[router] keep_awake"},
 	{"--no-keep-awake", "[router] keep_awake"},
+	{"--gpu-watchdog-sec", "gpu_watchdog_sec"},
+	{"--gpu-watchdog-exit", nullptr},
+	{"--no-gpu-watchdog-exit", nullptr},
 	{"--prefix-cache-disk-mb", "[router] prefix_cache_disk_mb"},
 	{"--prefix-cache-dir", "[router] prefix_cache_dir"},
 	{"--prefix-cache-disk-writes-gb", "[router] prefix_cache_disk_writes_gb"},
@@ -872,6 +875,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "max_audio_seconds",
 	                                  "max_tts_chars",
 	                                  "max_tts_seconds",
+	                                  "gpu_watchdog_sec",
 	                                  "draft_mode",
 	                                  "draft_tokens",
 	                                  "matmul_path",
@@ -1104,6 +1108,11 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		if (present)
 			m.allow_image_urls = b;
 		uint32_t pu = 0u;
+		if (int rc = get_uint(d, t, "gpu_watchdog_sec", 0, static_cast<int64_t>(UINT32_MAX),
+		                      pu, present))
+			return rc;
+		if (present)
+			m.gpu_watchdog_sec = pu;
 		if (int rc = get_uint(d, t, "max_pdf_pages", 1, 32, pu, present))
 			return rc;
 		if (present)
@@ -1400,6 +1409,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                  "idle_ttl",
 	                                  "load_wait_timeout",
 	                                  "shutdown_timeout",
+	                                  "gpu_watchdog_sec",
 	                                  "prefix_cache_disk_mb",
 	                                  "prefix_cache_dir",
 	                                  "prefix_cache_disk_writes_gb",
@@ -1466,6 +1476,11 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		return rc;
 	if (present)
 		cfg.shutdown_timeout_sec = u;
+	if (int rc = get_uint(d, t, "gpu_watchdog_sec", 0, static_cast<int64_t>(UINT32_MAX), u,
+	                      present))
+		return rc;
+	if (present)
+		cfg.gpu_watchdog_sec = u;
 	if (int rc = get_uint(d, t, "prefix_cache_disk_mb", 0, static_cast<int64_t>(UINT32_MAX), u, present))
 		return rc;
 	if (present)
@@ -1612,6 +1627,8 @@ void apply_router_model_defaults(RouterConfig &cfg)
 			m.moe_cache_slots = cfg.moe_cache_slots;
 		if (m.moe_cold_tier.empty() && !cfg.moe_cold_tier.empty())
 			m.moe_cold_tier = cfg.moe_cold_tier;
+		if (!m.gpu_watchdog_sec.has_value() && cfg.gpu_watchdog_sec.has_value())
+			m.gpu_watchdog_sec = cfg.gpu_watchdog_sec;
 		const bool opted_out = m.prefix_cache_disk.has_value() && !*m.prefix_cache_disk;
 		if (opted_out || cfg.prefix_cache_disk_mb == 0u) {
 			m.prefix_cache_disk_mb = std::nullopt;

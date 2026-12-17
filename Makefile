@@ -300,7 +300,8 @@ ENGINE_SERVER_OBJS := \
 	$(ENGINE_OBJ_DIR)/server_ollama.o \
 	$(ENGINE_OBJ_DIR)/responses_store.o \
 	$(ENGINE_OBJ_DIR)/server_responses.o \
-	$(ENGINE_OBJ_DIR)/keep_awake.o
+	$(ENGINE_OBJ_DIR)/keep_awake.o \
+	$(ENGINE_OBJ_DIR)/gpu_watchdog.o
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/serve_main.d
 
 # Unified native C++20 cinder CLI
@@ -545,7 +546,8 @@ ASAN_ENGINE_SERVER_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_server_ollama.o \
 	$(ASAN_OBJ_DIR)/engine_responses_store.o \
 	$(ASAN_OBJ_DIR)/engine_server_responses.o \
-	$(ASAN_OBJ_DIR)/engine_keep_awake.o
+	$(ASAN_OBJ_DIR)/engine_keep_awake.o \
+	$(ASAN_OBJ_DIR)/engine_gpu_watchdog.o
 ASAN_METAL_CORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o \
@@ -672,6 +674,10 @@ $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o: tests/test_engine_batch.cpp | chec
 $(ASAN_DIR)/test_engine_gguf: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gguf.o $(ASAN_ENGINE_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_gguf.o $(ASAN_ENGINE_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+
+$(ASAN_DIR)/test_gpu_watchdog: $(ASAN_OBJ_DIR)/test_cpp_test_gpu_watchdog.o $(ASAN_OBJ_DIR)/engine_gpu_watchdog.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_gpu_watchdog.o $(ASAN_OBJ_DIR)/engine_gpu_watchdog.o -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_mlx: $(ASAN_OBJ_DIR)/test_cpp_test_engine_mlx.o $(ASAN_ENGINE_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1285,6 +1291,7 @@ $(ASAN_DIR)/test_cinder_calibrate: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_calibrat
 -include $(wildcard $(ASAN_OBJ_DIR)/*.d)
 
 ASAN_CPU_TEST_BINS := \
+	$(ASAN_DIR)/test_gpu_watchdog \
 	$(ASAN_DIR)/test_engine_gguf \
 	$(ASAN_DIR)/test_engine_mlx \
 	$(ASAN_DIR)/test_engine_fp8 \
@@ -2286,6 +2293,10 @@ $(ENGINE_OBJ_DIR)/vision_metal.o: engine/vision_metal.mm engine/vision_backend.h
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/audio_mel.o: engine/audio_mel.cpp engine/audio_mel.h engine/audio_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/gpu_watchdog.o: engine/gpu_watchdog.cpp engine/gpu_watchdog.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -3425,6 +3436,10 @@ build/test_engine_ollama: tests/test_engine_ollama.cpp tests/scripted_qwen3_synt
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_ollama.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+	@echo "Built $@"
+build/test_gpu_watchdog: tests/test_gpu_watchdog.cpp $(ENGINE_OBJ_DIR)/gpu_watchdog.o | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_gpu_watchdog.cpp $(ENGINE_OBJ_DIR)/gpu_watchdog.o -lpthread -o $@
 	@echo "Built $@"
 build/test_server_idle_release: tests/test_server_idle_release.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) | check-macrdna-sdk
 	@mkdir -p build

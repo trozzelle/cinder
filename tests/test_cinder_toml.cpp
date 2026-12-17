@@ -869,8 +869,17 @@ void test_router_config_forbidden_extra_args()
 		return "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\nextra_args = " + args + "\n";
 	};
 
-	const char *router_owned[] = {"--host", "--port", "--port-file", "--api-key", "--cors-origin",
-				      "--model", "-m", "--model-alias", "--idle-release"};
+	const char *router_owned[] = {"--host",
+	                              "--port",
+	                              "--port-file",
+	                              "--api-key",
+	                              "--cors-origin",
+	                              "--model",
+	                              "-m",
+	                              "--model-alias",
+	                              "--idle-release",
+	                              "--gpu-watchdog-exit",
+	                              "--no-gpu-watchdog-exit"};
 	for (const char *flag : router_owned) {
 		expect_config_error(fx, with_args(std::string("[\"--wire-f32\", \"") + flag + "\", \"x\"]"), -EINVAL,
 				    std::string("4: extra_args must not contain '") + flag +
@@ -901,6 +910,7 @@ void test_router_config_forbidden_extra_args()
 		{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
 		{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
 		{"--pd-min-prompt-tokens", "pd_min_prompt_tokens"},
+		{"--gpu-watchdog-sec", "gpu_watchdog_sec"},
 	};
 	for (const auto &p : placement) {
 		expect_config_error(fx, with_args(std::string("[\"") + p.first + "\", \"1\"]"), -EINVAL,
@@ -1783,6 +1793,65 @@ void test_router_config_loras()
 		"  [PASS] router config loras resolution, route registration, and validation\n");
 }
 
+void test_router_config_gpu_watchdog()
+{
+	ConfigFixture fx;
+	write_file(fx.td.at("conf/m.gguf"), "gguf");
+
+	/* [router] gpu_watchdog_sec inherits into models without an explicit override, while a
+	 * per-model setting (including 0 to disable) overrides the router default. */
+	RouterConfig cfg;
+	std::string err;
+	const std::string valid_toml = "[router]\n"
+				       "gpu_watchdog_sec = 90\n"
+				       "\n"
+				       "[[models]]\n"
+				       "id = \"inherited\"\n"
+				       "model = \"./m.gguf\"\n"
+				       "\n"
+				       "[[models]]\n"
+				       "id = \"disabled\"\n"
+				       "model = \"./m.gguf\"\n"
+				       "gpu_watchdog_sec = 0\n"
+				       "\n"
+				       "[[models]]\n"
+				       "id = \"custom\"\n"
+				       "model = \"./m.gguf\"\n"
+				       "gpu_watchdog_sec = 86400\n";
+	CHECK(fx.load(valid_toml, cfg, err) == 0);
+	CHECK(cfg.gpu_watchdog_sec.has_value() && *cfg.gpu_watchdog_sec == 90u);
+	CHECK(cfg.models.size() == 3u);
+	CHECK(cfg.models[0].gpu_watchdog_sec.has_value() && *cfg.models[0].gpu_watchdog_sec == 90u);
+	CHECK(cfg.models[1].gpu_watchdog_sec.has_value() && *cfg.models[1].gpu_watchdog_sec == 0u);
+	CHECK(cfg.models[2].gpu_watchdog_sec.has_value() &&
+	      *cfg.models[2].gpu_watchdog_sec == 86400u);
+
+	/* Range and type validation in [router] and [[models]]. */
+	expect_config_error(
+		fx,
+		"[router]\ngpu_watchdog_sec = -1\n[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n",
+		-EINVAL, "2: 'gpu_watchdog_sec' must be an integer between 0 and 4294967295");
+	expect_config_error(
+		fx,
+		"[router]\ngpu_watchdog_sec = 4294967296\n[[models]]\nid = \"a\"\nmodel = "
+		"\"./m.gguf\"\n",
+		-EINVAL, "2: 'gpu_watchdog_sec' must be an integer between 0 and 4294967295");
+	expect_config_error(fx,
+	                    "[router]\ngpu_watchdog_sec = \"120\"\n[[models]]\nid = \"a\"\nmodel = "
+	                    "\"./m.gguf\"\n",
+	                    -EINVAL,
+	                    "2: 'gpu_watchdog_sec' must be an integer between 0 and 4294967295");
+	expect_config_error(
+		fx, "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\ngpu_watchdog_sec = -5\n",
+		-EINVAL, "4: 'gpu_watchdog_sec' must be an integer between 0 and 4294967295");
+	expect_config_error(
+		fx, "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\ngpu_watchdog_sec = 4294967296\n",
+		-EINVAL, "4: 'gpu_watchdog_sec' must be an integer between 0 and 4294967295");
+
+	std::printf("  [PASS] router config gpu_watchdog_sec inheritance, override, and range "
+	            "validation\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1807,6 +1876,7 @@ int main()
 	test_profile_extended_samplers_and_ollama_overlay();
 	test_router_config_weights_isq();
 	test_router_config_loras();
+	test_router_config_gpu_watchdog();
 	std::printf("[PASS] test_cinder_toml: TOML subset parser, router config loader, routes and profile overlays\n");
 	return 0;
 }

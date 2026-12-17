@@ -20,14 +20,16 @@ Common server flags:
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--host <addr>` | `127.0.0.1` | Listen address. Logs a startup warning if non-loopback without an API key. |
-| `--port <port>` | `18080` | Listen port. |
+| `--host <addr>` | `127.0.0.1` | Listen address, or `unix:/path/to/cinder.sock` for an owner-only Unix-domain socket (see [Unix-Domain Socket Transport](#unix-domain-socket-transport)). Logs a startup warning if a TCP address is non-loopback without an API key. |
+| `--port <port>` | `18080` | Listen port (ignored with a `unix:` `--host`). |
 | `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `single-cuda`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `prefill-accel`, `single-cpu`). |
 | `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`). |
 | `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |
 | `--idle-release <dur>` | `off` | Unload weights into `dormant` state after inactivity (`off`, seconds, `90s`, `10m`, `1.5h`); transparently reloads on next request. |
-| `--keep-awake` / `--no-keep-awake` | on | While a request is active (chat, completions, embeddings, rerank, audio, Scope jobs) and for 5 s afterwards, hold a macOS power assertion that prevents idle system sleep. Idle and `dormant` servers hold nothing. `GET /v1/status` reports `keep_awake_active` and `/metrics` exports `cinder_serve_keep_awake_active`. Router-managed children always run with `--no-keep-awake`; the router holds the single assertion (`[router] keep_awake`, `cinder serve --router --no-keep-awake`, `cinder_router_keep_awake_active`). |
-| `--port-file <path>` | unset | Atomically write the bound TCP port after `listen()` and unlink it on shutdown (useful with `--port 0`). |
+| `--keep-awake` / `--no-keep-awake` | on | On macOS, hold a power assertion that prevents idle system sleep while requests, jobs, or model reloads are active (plus a 5-second grace window). Idle and `dormant` servers hold nothing. See [Active-Request Keep-Awake](#active-request-keep-awake-macos). |
+| `--gpu-watchdog-sec <N>` | `120` | Trip the hung-GPU watchdog when an active inference dispatch makes no progress for `N` seconds (`0` disables). A tripped server turns `degraded`. See [Hung-GPU Watchdog](#hung-gpu-watchdog). |
+| `--gpu-watchdog-exit` / `--no-gpu-watchdog-exit` | off | On a watchdog trip, exit with status `75` (`EX_TEMPFAIL`) so a supervisor restarts the server; by default the server stays up in the `degraded` state. The router and `cinder service install` enable it automatically. |
+| `--port-file <path>` | unset | Atomically write the bound TCP port after `listen()` and unlink it on shutdown (useful with `--port 0`). Rejected with a `unix:` `--host`. |
 | `--slot-save-path <dir>` | unset | Opt-in `0700` directory enabling `POST /slots/{id}?action=save\|restore` (`.cpx` v2 files with CRC32C and `0600` permissions; save/restore returns `501` when unset). |
 | `--responses-store-max <N>` | `1000` | Maximum in-memory `/v1/responses` records (`0` disables stateful response storage). |
 | `--responses-store-mb <M>` | `64` | Memory cap in MiB for the in-memory `/v1/responses` LRU store. |
@@ -86,11 +88,49 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 - **Router:** The same settings are available as `router.toml` keys; see [docs/CLI.md](CLI.md#router-prefix-cache-settings-routertoml).
 - **Privacy:** `.cpx` files store exact prompt and generated token IDs alongside KV/recurrent state; see [SECURITY.md](../SECURITY.md).
 
+### Unix-Domain Socket Transport
+
+`--host unix:/path/to/cinder.sock` makes `cinder-serve` (and `cinder serve --router`) listen on a Unix-domain socket instead of a TCP port. Every HTTP, SSE, and NDJSON endpoint behaves the same; only the transport changes.
+
+```sh
+cinder serve /path/to/model.gguf --host unix:/tmp/cinder.sock
+cinder serve --router --router-config ~/.config/cinder/router.toml --host unix:/tmp/cinder.sock
+curl --unix-socket /tmp/cinder.sock http://localhost/v1/models
+cinder chat --url unix:/tmp/cinder.sock --prompt "Hello"
+```
+
+- **Permissions:** The socket is created with mode `0600` (owner only) and `FD_CLOEXEC`, so only processes of the same user can connect. The parent directory must already exist.
+- **Stale-socket recovery:** If the path already holds a socket, startup probes it with a non-blocking connect. A refused connection means the socket is stale and it is unlinked; a live listener makes startup fail with `EADDRINUSE` instead of stealing the path. A path that exists but is not a socket (a regular file, directory, or symlink) is never removed.
+- **Shutdown:** A clean shutdown closes the listener and unlinks the socket, but only if the path still refers to the socket this process created, so a successor's socket is never removed.
+- **Trust model:** A `unix:` listener is treated as loopback. The loopback `Host`, `Origin`, and CORS rules in [Authentication & Browser-Origin Security](#authentication--browser-origin-security) still apply, and the non-loopback-without-API-key startup warning does not fire. Because only the owning user can reach the socket, there is no network or browser exposure; `--api-key` remains available for defense in depth.
+- **Limits:** `--port` is ignored, `--port-file` is rejected (the socket path is the address), and the path must be non-empty, contain no whitespace or control characters, not end in `/`, and fit in `sockaddr_un.sun_path`.
+- **Clients:** CLI commands accept `unix:/path/to/cinder.sock` or `http+unix://<percent-encoded-path>` (for example `http+unix://%2Ftmp%2Fcinder.sock`); see [docs/CLI.md](CLI.md#unix-domain-socket-clients). Generic HTTP clients connect to the socket with any `Host` such as `localhost` (for example `curl --unix-socket`).
+
+### Active-Request Keep-Awake (macOS)
+
+On macOS, `cinder-serve` and `cinder serve --router` keep the machine from idle-sleeping while there is work to do, so a long generation or model load is not interrupted by the system going to sleep.
+
+- **Mechanism:** An `IOPMAssertion` of type `kIOPMAssertionTypePreventUserIdleSystemSleep` is taken when the first unit of work starts and released 5 seconds after the last one ends (back-to-back requests share one assertion). Active work covers chat, completions, embeddings, rerank, audio, and Scope jobs, request preprocessing, dormant-model reloads, and (in router mode) request proxying, `POST /v1/models/load`, and model pulls. Idle and `dormant` servers hold nothing, so they never prevent system sleep. If the assertion cannot be taken, the server logs one warning and keeps serving.
+- **Opt out:** `--no-keep-awake` on `cinder-serve` or `cinder serve --router`, or `keep_awake = false` in the `[router]` table of `router.toml`. The default is on. Other platforms do nothing.
+- **Router children:** The router holds the single assertion and starts every child with `--no-keep-awake`. Changing `[router] keep_awake` takes effect when the router restarts, not on `POST /v1/router/reload`.
+- **Observability:** `GET /v1/status` reports `keep_awake_active` (`true` while the assertion is held). `GET /metrics` exports the gauges `cinder_serve_keep_awake_active` (single server) and `cinder_router_keep_awake_active` (router), each `1` while held.
+
+### Hung-GPU Watchdog
+
+A wedged GPU dispatch can otherwise leave a server accepting requests it can never finish. The watchdog detects a stalled dispatch, marks the server `degraded`, and optionally exits so a supervisor can restart it.
+
+- **Configuration:** `--gpu-watchdog-sec <N>` (default `120`; `0` disables). In `router.toml`, set `gpu_watchdog_sec` under `[router]` (default for every child) or per `[[models]]` entry. `--gpu-watchdog-sec`, `--gpu-watchdog-exit`, and `--no-gpu-watchdog-exit` are reserved and rejected inside a model's `extra_args`.
+- **What is armed:** The watchdog arms around each active inference dispatch (`step_batch`, `embed`, `rerank`, `audio`, `tts`, and short `exclusive` engine tasks such as LoRA load/unload). Every prefill chunk, generated token, STT text delta, and TTS codec frame/PCM chunk counts as a heartbeat, so long prompts, generations, transcriptions, and syntheses that keep progressing never trip it. Model loading, dormant reloads, idle waiting, Scope counterfactual lookups, and long-running background Scope lease jobs (such as lens learning) are never armed.
+- **On a trip:** A dispatch that stays silent longer than the timeout moves the server to the sticky `degraded` phase until the process restarts. `GET /health` returns HTTP `503` with `"status": "degraded"` and an `error` message, inference endpoints return `503` (`service_unavailable`) with `server degraded: gpu watchdog tripped after <ms>ms in <op>`, `POST /v1/memory/release` returns `503`, and the idle release never unloads a degraded engine. The trip is logged to `stderr` as `[cinder-serve] ERROR: gpu watchdog tripped after <ms>ms in <op> (model=<alias>)`.
+- **Supervisor restart (`--gpu-watchdog-exit`):** With the flag, a trip logs the error and then terminates the process immediately with status `75` (`EX_TEMPFAIL`), so `launchd` or the router respawns a clean worker. `--no-gpu-watchdog-exit` (the single-server default) keeps the degraded server up for inspection. The router enables `--gpu-watchdog-exit` on every child it spawns, and `cinder service install` adds it to the `com.cinder.serve` LaunchAgent, unless the watchdog is disabled with `--gpu-watchdog-sec 0` (router: `gpu_watchdog_sec = 0`) or the caller passes their own `--gpu-watchdog-exit` / `--no-gpu-watchdog-exit`.
+- **Scope of the restart:** The watchdog only ever exits the `cinder-serve` process. It never kills, restarts, or unloads the DriverKit `.dext` or `macrdnad`.
+- **Observability:** `GET /v1/status` reports `watchdog_enabled`, `watchdog_timeout_sec`, `watchdog_tripped`, `watchdog_trips_total`, `watchdog_op` (the last armed operation), and `watchdog_stall_ms`; `phase` reads `"degraded"` after a trip. `GET /metrics` exports `cinder_serve_watchdog_trips_total` (counter) and `cinder_serve_watchdog_tripped` (gauge, `1` once tripped).
+
 ## Endpoints
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, or `200` (`"status":"dormant"`) after idle memory release (always public). |
+| `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, `200` (`"status":"dormant"`) after idle memory release, or `503` (`"status":"degraded"`) after a [hung-GPU watchdog](#hung-gpu-watchdog) trip (always public). |
 | `GET /v1/models` | OpenAI model listing with `context_length`, `max_model_len`, `architecture`, `task` (`generation`, `embedding`, `rerank`, `audio_transcription`, or `audio_speech`), `audio`, `vision`, `video`, and `reasoning` capability metadata (plus router placement, `aliases`, and `profiles` in `--router` mode). |
 | `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`n` in `1..16`, `prediction`, raw GBNF `grammar`, `prompt_cache_key`, `id_slot`, `<think>` → `reasoning_content`, `stream_options.include_usage`, `chat_template_kwargs`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `xtc_*`, `dry_*`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, `thinking_token_budget`, `reasoning_effort`, `return_progress`, periodic `: keep-alive` SSE comments during long prefills, tool calling, structured outputs). |
 | `POST /v1/completions` | Text completions (`n` in `1..16`, raw GBNF `grammar`, `prompt_cache_key`, `id_slot`, extended samplers, `frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`, `return_progress`). |
@@ -112,12 +152,12 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | `POST /api/embed`, `/api/embeddings` | Native Ollama-compatible single/batch (`input`) and legacy single (`prompt`) embedding endpoints. |
 | `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show` | Native Ollama-compatible model catalog, resident VRAM/context status (with `expires_at`), server version, and model template/metadata inspection. |
 | `POST /api/pull`, `DELETE /api/delete`, `POST /api/copy`, `POST /api/create` | Ollama model lifecycle routes, available in router mode only (`cinder serve --router`); single-model `cinder-serve` answers them with HTTP `501`. See [Ollama Model Lifecycle](#ollama-model-lifecycle-router-mode). |
-| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.moe_cache`, `cinder.chat_template_source`, and `cinder.tool_call_parser`, plus prefix cache hit/miss and SSD write counters. |
+| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.moe_cache`, `cinder.chat_template_source`, and `cinder.tool_call_parser`, plus prefix cache hit/miss and SSD write counters, `keep_awake_active`, and the `watchdog_*` fields. |
 | `GET /v1/loras` | List loaded runtime LoRA adapters (`id`, `name`, `path`, `format`, `default_scale`, `default_active`, `rank_max`, `target_count`, `memory_bytes`, `draining`). |
 | `POST /v1/loras` | Hot-load a named LoRA adapter (`{"name":"coder","path":"/path/to/adapter","scale":1.0,"default_active":false}`) without restarting (loopback or `--api-key`). |
 | `DELETE /v1/loras/<name>` | Drain and unload a named LoRA adapter once in-flight slots finish (loopback or `--api-key`). |
 | `POST /v1/memory/release` | Immediately unload weights into `dormant` state when idle (returns `409` if requests are active). |
-| `GET /metrics` | Prometheus text exposition metrics (queue depth, batch utilization, KV pool usage, prefix cache RAM/SSD counters). |
+| `GET /metrics` | Prometheus text exposition metrics (queue depth, batch utilization, KV pool usage, prefix cache RAM/SSD counters, `cinder_serve_keep_awake_active`, and `cinder_serve_watchdog_*`). |
 | `GET /scope/*` | Cinder Scope interpretability UI and `/scope/api/*` endpoints (loopback only, never cross-origin). |
 
 ## Dedicated Embeddings, Bidirectional Encoders & Reranking (`/v1/rerank`)
@@ -261,6 +301,7 @@ curl -sN http://127.0.0.1:18080/v1/audio/speech \
 ## Authentication & Browser-Origin Security
 
 - **API keys:** When `CINDER_API_KEY` or `--api-key` is configured, all `/v1/*` endpoints and `/metrics` require a matching key via `Authorization: Bearer <key>` or `X-Api-Key: <key>` (checked in constant time). `GET /health` and CORS `OPTIONS` preflights remain accessible without a key.
+- **Unix-domain sockets:** A `unix:` listener is loopback-equivalent and owner-only (`0600`); see [Unix-Domain Socket Transport](#unix-domain-socket-transport).
 - **CORS & DNS rebinding:** Wildcard CORS is off by default. Loopback listeners only allow loopback browser origins unless `--cors-origin` is set, reject non-loopback `Host` headers, block cross-origin/cross-site browser `POST` requests without explicit CORS opt-in, and reject duplicate `Host`, `Origin`, or `Sec-Fetch-Site` headers (`400 Bad Request`). See [SECURITY.md](../SECURITY.md).
 
 
@@ -351,7 +392,9 @@ auto_policy = "hip-first"
 max_loaded = 4
 idle_ttl = "10m"
 discover_cache = true
-keep_awake = true      # hold an idle-sleep assertion while a request is active; false disables
+keep_awake = true      # macOS: hold an idle-sleep assertion while requests, loads, or pulls are active; false disables
+gpu_watchdog_sec = 120 # hung-GPU watchdog timeout for every child in seconds (0 disables; per-model override allowed)
+# host = "unix:/tmp/cinder.sock"  # listen on an owner-only Unix-domain socket instead of TCP (port is ignored)
 
 [[models]]
 id = "coder"
@@ -427,6 +470,8 @@ Router models accept `draft_mode = "external"`, `"mtp"`, `"dflash2"`, or `"eagle
   - `POST /v1/memory/release` (`{"device":"all"|"metal"|"hip","include_pinned":false}`) — unload idle models on the requested device scope.
   - `POST /v1/router/reload` (or `SIGHUP`) — atomically reload `router.toml` without dropping in-flight traffic.
   - `GET /v1/status` and `GET /metrics` — live per-device pool usage, loaded/pinned slots, active in-flight counts, and load/eviction counters.
+- **Unix-domain socket:** `host = "unix:/path/to/cinder.sock"` in `[router]` (or `--host unix:/path/to/cinder.sock`) serves the router on an owner-only `0600` socket; see [Unix-Domain Socket Transport](#unix-domain-socket-transport). Router-managed children still listen on loopback TCP, and `[router] host` is not changed by `POST /v1/router/reload`.
+- **Keep-awake & watchdog:** The router holds the single macOS keep-awake assertion for the whole pool (`--no-keep-awake`, `keep_awake = false`) and reports it as `keep_awake_active` in `GET /v1/status` and `cinder_router_keep_awake_active` in `GET /metrics`. Children run with `--no-keep-awake` and `--gpu-watchdog-exit`, so a child whose GPU stalls exits with status `75`, is reaped, and is replaced by a fresh child on the next request; see [Active-Request Keep-Awake](#active-request-keep-awake-macos) and [Hung-GPU Watchdog](#hung-gpu-watchdog).
 - **Background service:** Install as a persistent LaunchAgent via `cinder service install --router --router-config ~/.config/cinder/router.toml --port 18080`.
 
 ### Ollama Model Lifecycle (Router Mode)

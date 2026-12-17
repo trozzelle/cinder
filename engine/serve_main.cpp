@@ -76,6 +76,13 @@ void print_usage(const char *prog)
 		"  --keep-awake / --no-keep-awake  Hold (default) or skip a macOS power assertion "
 		"that "
 		"prevents idle system sleep while a request is active\n"
+		"  --gpu-watchdog-sec <N>      Trip the hung-GPU watchdog when a dispatch is "
+		"silent for N seconds: "
+		"/health turns 503 'degraded' and inference is refused; 0 disables (default: 120)\n"
+		"  --gpu-watchdog-exit         Exit with status 75 on a watchdog trip so a "
+		"supervisor restarts "
+		"the server\n"
+		"  --no-gpu-watchdog-exit      Stay up in the degraded state on a trip (default)\n"
 		"  --port-file <path>          Write the bound listen port to this file once "
 		"listening (removed on exit)\n"
 		"  --slot-save-path <dir>      Directory (0700) enabling POST "
@@ -342,6 +349,17 @@ int main(int argc, char **argv)
 					     v);
 				return 2;
 			}
+		} else if (a == "--gpu-watchdog-sec") {
+			const char *v = req_arg(i, "--gpu-watchdog-sec");
+			if (!v || !cli::parse_u32(v, sopts.gpu_watchdog_sec)) {
+				std::fprintf(stderr, "Error: invalid --gpu-watchdog-sec (expected "
+				                     "whole seconds; 0 disables)\n");
+				return 2;
+			}
+		} else if (a == "--gpu-watchdog-exit") {
+			sopts.gpu_watchdog_exit = true;
+		} else if (a == "--no-gpu-watchdog-exit") {
+			sopts.gpu_watchdog_exit = false;
 		} else if (a == "--port-file") {
 			const char *v = req_arg(i, "--port-file");
 			if (!v) return 2;
