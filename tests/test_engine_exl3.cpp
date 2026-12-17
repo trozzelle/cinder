@@ -1453,6 +1453,27 @@ void test_exl3_golden_tile_and_extra_paths()
 			ts.push_back(SfTensor{pfx + ".su", "I16", {K / 16u}, std::move(sub)});
 			ts.push_back(SfTensor{pfx + ".sv", "I16", {R / 16u}, std::move(svb)});
 			ts.push_back(SfTensor{pfx + ".mcg", "I32", {}, {0u, 0u, 0u, 0u}});
+
+			/* Also add per-expert 2D stacked group with modern F32 suh/svh (verifies non-F16 sign vectors in materialize_expert_slice) */
+			std::vector<uint16_t> dt(e_words);
+			for (auto &w : dt)
+				w = static_cast<uint16_t>(rng());
+			std::vector<uint8_t> dtb(dt.size() * 2u);
+			std::memcpy(dtb.data(), dt.data(), dtb.size());
+			std::vector<float> suh_f32(K), svh_f32(R);
+			for (uint32_t i = 0u; i < K; i++)
+				suh_f32[i] = ((i + e) & 1u) ? -1.0f : 1.0f;
+			for (uint32_t i = 0u; i < R; i++)
+				svh_f32[i] = ((i + e) % 3u == 0u) ? -0.5f : 0.75f;
+			const std::string dpfx =
+				"model.layers.0.mlp.experts." + std::to_string(e) + ".down_proj";
+			ts.push_back(SfTensor{dpfx + ".trellis",
+			                      "I16",
+			                      {K / 16u, R / 16u, exl3_tile_words_u16(halves)},
+			                      std::move(dtb)});
+			add_float_sf_tensor(ts, dpfx + ".suh", {K}, suh_f32, PlaneDtype::F32);
+			add_float_sf_tensor(ts, dpfx + ".svh", {R}, svh_f32, PlaneDtype::F32);
+			ts.push_back(SfTensor{dpfx + ".mcg", "I32", {}, {0u, 0u, 0u, 0u}});
 		}
 
 		write_safetensors_file(td.path / "model.safetensors", ts);
@@ -1496,6 +1517,45 @@ void test_exl3_golden_tile_and_extra_paths()
 			for (uint32_t k = 0u; k < K; k++)
 				md = std::max(md, std::fabs(row[k] - ref_row[k]));
 			CHECK(md < 1e-6f, "slice_weight_expert_2d row must match 3D load_weight_f32");
+		}
+
+		/* Verify materialize_expert_slice byte-for-byte parity on 4D shared-suh, legacy per-expert, and F32 suh/svh per-expert */
+		const TensorView *u_leg_sl = store->find_tensor("blk.0.ffn_up_exps.weight");
+		const TensorView *d_f32_sl = store->find_tensor("blk.0.ffn_down_exps.weight");
+		CHECK(u_leg_sl != nullptr && d_f32_sl != nullptr,
+		      "expected legacy up_exps and F32 down_exps");
+		for (const TensorView *tv_chk : {g4d, u_leg_sl, d_f32_sl}) {
+			std::vector<std::vector<uint8_t>> full_sc;
+			WeightBundle full_wb{};
+			CHECK(store->materialize_bundle(*tv_chk, full_sc, full_wb, &err) == 0,
+			      "EXL3 full materialize_bundle for slice parity");
+			for (uint32_t e = 0u; e < E; e++) {
+				std::vector<std::vector<uint8_t>> sl_sc;
+				WeightBundle sl_wb{};
+				CHECK(store->materialize_expert_slice(*tv_chk, e, sl_sc, sl_wb,
+				                                      &err) == 0,
+				      "EXL3 materialize_expert_slice must succeed (incl. F32 "
+				      "suh/svh)");
+				CHECK(sl_wb.n_planes == full_wb.n_planes,
+				      "EXL3 slice n_planes match");
+				if (tv_chk == d_f32_sl)
+					CHECK(sl_sc.empty(), "EXL3 modern F32 suh/svh expert slice "
+					                     "must be zero-copy");
+				for (uint32_t p = 0u; p < full_wb.n_planes; p++) {
+					uint64_t exp_stride = 0u;
+					size_t off = 0u, len = 0u;
+					CHECK(weight_plane_expert_slice_span(
+						      full_wb.planes[p], tv_chk->dims[1], e, 1u,
+						      exp_stride, off, len) == 0,
+					      "EXL3 expert slice span");
+					CHECK(sl_wb.planes[p].nbytes == len &&
+					              std::memcmp(sl_wb.planes[p].data,
+					                          full_wb.planes[p].data + off,
+					                          len) == 0,
+					      "EXL3 materialize_expert_slice plane bytes match "
+					      "materialize_bundle");
+				}
+			}
 		}
 		TensorView bad_partial{};
 		CHECK(slice_weight_expert_2d(mat4d, 0u, 0u, 64u, bad_partial) == -ENOTSUP,

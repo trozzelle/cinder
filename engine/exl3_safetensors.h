@@ -56,6 +56,10 @@ public:
 			       std::vector<std::vector<uint8_t>> &plane_scratch,
 			       WeightBundle &out,
 			       std::string *err = nullptr) const override;
+
+	int materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+	                             std::vector<std::vector<uint8_t>> &plane_scratch,
+	                             WeightBundle &out, std::string *err = nullptr) const override;
 	void for_each_fingerprint_source(
 		const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const override
 	{

@@ -183,6 +183,16 @@ public:
 		set_err(err, "model store opened in metadata mode; weight access refused: " + tv.name);
 		return -EPERM;
 	}
+	int materialize_expert_slice(const TensorView &tv, uint32_t,
+	                             std::vector<std::vector<uint8_t>> &plane_scratch,
+	                             WeightBundle &out, std::string *err) const override
+	{
+		plane_scratch.clear();
+		out = WeightBundle{};
+		set_err(err,
+		        "model store opened in metadata mode; weight access refused: " + tv.name);
+		return -EPERM;
+	}
 	void for_each_fingerprint_source(
 		const std::function<void(const std::string &, const uint8_t *, size_t)> &) const override {}
 
@@ -356,6 +366,48 @@ int ModelStore::materialize_bundle(const TensorView &tv,
 		out.planes[0].nbytes = mv.nbytes;
 		out.planes[0].dtype  = PlaneDtype::RawBlock;
 	}
+	return 0;
+}
+
+int ModelStore::materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+                                         std::vector<std::vector<uint8_t>> &plane_scratch,
+                                         WeightBundle &out, std::string *err) const
+{
+	plane_scratch.clear();
+	out = WeightBundle{};
+	if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u || expert_id >= tv.dims[2]) {
+		set_err(err, "invalid expert slice request for tensor '" + tv.name + "'");
+		return -EINVAL;
+	}
+
+	WeightBundle full{};
+	int rc = materialize_bundle(tv, plane_scratch, full, err);
+	if (rc != 0)
+		return rc;
+	if (!full.materialized || full.n_planes == 0u || full.n_planes > kMaxWeightPlanes) {
+		set_err(err,
+		        "unmaterialized bundle in materialize_expert_slice('" + tv.name + "')");
+		return -EINVAL;
+	}
+
+	for (uint32_t p = 0u; p < full.n_planes; p++) {
+		WeightPlane &pl = full.planes[p];
+		uint64_t exp_stride = 0u;
+		size_t byte_off = 0u, slice_bytes = 0u;
+		if (!pl.data ||
+		    weight_plane_expert_slice_span(pl, tv.dims[1], expert_id, 1u, exp_stride,
+		                                   byte_off, slice_bytes) != 0 ||
+		    slice_bytes == 0u) {
+			set_err(err, "expert slice bounds check failed for '" + tv.name + "'");
+			return -EINVAL;
+		}
+		pl.data += byte_off;
+		pl.nbytes = slice_bytes;
+		pl.expert_stride = (pl.expert_stride == 0u && byte_off == 0u && exp_stride == 0u)
+		                           ? 0u
+		                           : exp_stride;
+	}
+	out = full;
 	return 0;
 }
 

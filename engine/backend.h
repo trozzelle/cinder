@@ -447,11 +447,13 @@ public:
 	 * and/or loads only routed experts (experts_only) or the MTP draft block.
 	 *
 	 * Lifetime note: CpuRefBackend retains non-owning TensorView pointers into
-	 * gguf's mmap'd region; MetalBackend and HipBackend copy dense/MoE weights
+	 * `store`'s mmap'd region; MetalBackend and HipBackend copy dense/MoE weights
 	 * into GPU memory, except for qwen4exp's lazy host-mmap PLE table
-	 * (`per_layer_token_embd.weight`) which remains mmap-backed when
-	 * `cfg.has_ple()`. Callers must therefore keep `gguf` open for the lifetime
-	 * of a loaded CpuRefBackend or any PLE-enabled GPU backend.
+	 * (`per_layer_token_embd.weight`) when `cfg.has_ple()` and cached MoE layers
+	 * when `slice.cache_slots > 0`, which retain a non-owning `const ModelStore *`
+	 * for on-demand expert streaming until `free_weights()` / destruction.
+	 * Callers must therefore keep `store` open for the lifetime of a loaded
+	 * CpuRefBackend, any PLE-enabled GPU backend, or any MoE-cached GPU backend.
 	 */
 	virtual int load_model(const ModelStore &store,
 			       const ModelConfig &cfg,
@@ -546,6 +548,10 @@ public:
 	}
 	virtual void     truncate_slot_kv_blocks(uint32_t /*slot_id*/, uint32_t /*keep_blocks*/) {}
 	virtual KvPoolStats kv_pool_stats() const { return KvPoolStats{}; }
+	virtual MoeCacheStats moe_cache_stats() const
+	{
+		return MoeCacheStats{};
+	}
 	virtual bool     is_portable_pure_kv() const { return false; }
 	virtual uint32_t max_slots() const { return 1u; }
 	virtual void     reset_state() = 0;

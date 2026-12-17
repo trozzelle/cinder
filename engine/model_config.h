@@ -392,14 +392,56 @@ struct TensorView {
 };
 
 /*
+ * Policy for evaluating or streaming uncached MoE routed experts when GPU expert
+ * caching is active (ExpertSlice::cache_slots > 0).
+ */
+enum class MoeColdTier : uint32_t {
+	Auto = 0, /* Metal: GpuStream; discrete HIP/CUDA: CPU-cold for n_tokens==1 below promote_threshold */
+	GpuStream = 1, /* Always stream missing experts into GPU cache slots */
+	Cpu = 2,       /* Always evaluate cold misses on host CPU without evicting GPU slots */
+};
+
+inline const char *moe_cold_tier_name(MoeColdTier t)
+{
+	switch (t) {
+	case MoeColdTier::Auto:
+		return "auto";
+	case MoeColdTier::GpuStream:
+		return "gpu-stream";
+	case MoeColdTier::Cpu:
+		return "cpu";
+	}
+	return "auto";
+}
+
+/*
  * ExpertSlice controls MoE routed-expert ownership during load_model().
  * Defaults preserve full Stage 2b.1 behavior (all experts loaded on backend).
  */
 struct ExpertSlice {
-	uint32_t exp_start    = 0u;
-	uint32_t exp_end      = 0xFFFFFFFFu;
-	bool     experts_only = false; /* Worker GPU holds ONLY routed experts [exp_start, exp_end) */
-	bool     load_mtp     = false; /* Also load nextn MTP draft block if present */
+	uint32_t exp_start = 0u;
+	uint32_t exp_end = 0xFFFFFFFFu;
+	bool experts_only = false; /* Worker GPU holds ONLY routed experts [exp_start, exp_end) */
+	bool load_mtp = false;     /* Also load nextn MTP draft block if present */
+	uint32_t cache_slots = 0u; /* 0 = fully resident; 1..n_local-1 = per-layer GPU LRU cache */
+	MoeColdTier cold_tier = MoeColdTier::Auto;
+	uint32_t promote_threshold =
+		2u; /* Auto discrete decode hit threshold before VRAM promotion */
+};
+
+struct MoeCacheStats {
+	bool enabled = false;
+	MoeColdTier cold_tier = MoeColdTier::Auto;
+	uint32_t slots_per_layer = 0u;
+	uint32_t total_local_experts = 0u;
+	uint32_t n_cached_layers = 0u;
+	uint64_t cache_vram_bytes = 0u;
+	uint64_t hits = 0u;
+	uint64_t misses = 0u;
+	uint64_t evictions = 0u;
+	uint64_t cpu_cold_evals = 0u;
+	uint64_t stream_bytes = 0u;
+	uint64_t waves_total = 0u;
 };
 
 /*

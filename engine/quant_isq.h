@@ -148,6 +148,9 @@ public:
 	int materialize_bundle(const TensorView &tv,
 	                       std::vector<std::vector<uint8_t>> &plane_scratch, WeightBundle &out,
 	                       std::string *err = nullptr) const override;
+	int materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+	                             std::vector<std::vector<uint8_t>> &plane_scratch,
+	                             WeightBundle &out, std::string *err = nullptr) const override;
 
 private:
 	struct Entry {
@@ -166,7 +169,8 @@ private:
 	uint8_t fp_tag_[4] = {}; /* Persistent pointer-stable fingerprint source payload */
 
 	int quantize_entry(const Entry &e, std::vector<std::vector<uint8_t>> &plane_scratch,
-	                   WeightBundle &out, std::string *err) const;
+	                   WeightBundle &out, std::string *err,
+	                   uint32_t single_expert = UINT32_MAX) const;
 };
 
 /*

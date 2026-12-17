@@ -242,6 +242,8 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/prefix_cache.o \
 	$(ENGINE_OBJ_DIR)/kv_swap_store.o \
 	$(ENGINE_OBJ_DIR)/kv_block_pool.o \
+	$(ENGINE_OBJ_DIR)/moe_expert_cache.o \
+	$(ENGINE_OBJ_DIR)/moe_cold_cpu.o \
 	$(ENGINE_OBJ_DIR)/backend_state_coordinator.o \
 	$(ENGINE_OBJ_DIR)/model_weight_manifest.o \
 	$(ENGINE_OBJ_DIR)/backend_cpu.o \
@@ -430,6 +432,8 @@ ASAN_ENGINE_STORE_OBJS := \
 ASAN_ENGINE_CPU_OBJS := \
 	$(ASAN_ENGINE_STORE_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_kv_block_pool.o \
+	$(ASAN_OBJ_DIR)/engine_moe_expert_cache.o \
+	$(ASAN_OBJ_DIR)/engine_moe_cold_cpu.o \
 	$(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o \
 	$(ASAN_OBJ_DIR)/engine_model_weight_manifest.o \
 	$(ASAN_OBJ_DIR)/engine_backend_cpu.o \
@@ -1054,6 +1058,10 @@ $(ASAN_DIR)/test_engine_kv_swap: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o 
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o -lpthread -o $@
 
+$(ASAN_DIR)/test_engine_moe_cache: $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_cache.o $(ASAN_ENGINE_CPU_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_cache.o $(ASAN_ENGINE_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Accelerate -lpthread -o $@
+
 $(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fp4.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fitq.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_fitq.o $(ASAN_OBJ_DIR)/engine_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_format.o $(ASAN_OBJ_DIR)/engine_ggml_dequant.o | $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -o $@
@@ -1316,6 +1324,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_eagle3_e2e \
 	$(ASAN_DIR)/test_engine_kv_pool \
 	$(ASAN_DIR)/test_engine_kv_swap \
+	$(ASAN_DIR)/test_engine_moe_cache \
 	$(ASAN_DIR)/test_prefix_disk_store \
 	$(ASAN_DIR)/test_mock_hip.dylib \
 	$(ASAN_DIR)/test_engine_hip_mock \
@@ -2140,6 +2149,14 @@ $(ENGINE_OBJ_DIR)/kv_swap_store.o: engine/kv_swap_store.cpp engine/kv_swap_store
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 $(ENGINE_OBJ_DIR)/kv_block_pool.o: engine/kv_block_pool.cpp engine/kv_block_pool.h engine/backend.h engine/ggml_dequant.h engine/quant_format.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/moe_expert_cache.o: engine/moe_expert_cache.cpp engine/moe_expert_cache.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/moe_cold_cpu.o: engine/moe_cold_cpu.cpp engine/moe_cold_cpu.h engine/moe_expert_cache.h engine/model_store.h engine/model_config.h engine/ggml_dequant.h engine/mla_model.h engine/quant_format.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

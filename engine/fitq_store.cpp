@@ -2372,6 +2372,151 @@ int FitqStore::materialize_bundle(const TensorView &tv,
 	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
 }
 
+int FitqStore::materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+                                        std::vector<std::vector<uint8_t>> &plane_scratch,
+                                        WeightBundle &out, std::string *err) const
+{
+	plane_scratch.clear();
+	out = WeightBundle{};
+	if (!payload_verified_) {
+		set_err(err,
+		        "FitqStore opened in metadata mode; weight access refused: " + tv.name);
+		return -EPERM;
+	}
+	auto it = recipe_index_.find(tv.name);
+	if (it == recipe_index_.end())
+		return ModelStore::materialize_expert_slice(tv, expert_id, plane_scratch, out, err);
+
+	const TensorRecipe &rec = recipes_[it->second];
+	if (rec.transform != TransformKind::FitqExperts)
+		return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out,
+		                                            err);
+
+	const WeightBundle &meta = rec.view.bundle;
+	if (expert_id >= rec.fitq_experts.size() || meta.n_planes < 2u ||
+	    meta.n_planes > kMaxWeightPlanes) {
+		set_err(err, "invalid FITQ expert_id or bundle for '" + tv.name + "'");
+		return -EINVAL;
+	}
+
+	const FitqMatrixSrc &src = rec.fitq_experts[expert_id];
+	out = meta;
+	auto ensure_scratch = [&]() {
+		if (plane_scratch.size() < meta.n_planes)
+			plane_scratch.resize(meta.n_planes);
+	};
+
+	/* Plane 0: weights (zero-copy for uniform unpadded experts; O(1) scratch for mixed/padded). */
+	const size_t stride0 = meta.planes[0].expert_stride;
+	if (!rec.mixed_experts) {
+		if (src.w_nbytes > stride0) {
+			set_err(err, "FITQ expert weight exceeds stride for '" + tv.name + "'");
+			return -EINVAL;
+		}
+		if (src.w_nbytes == stride0) {
+			out.planes[0].data = src.w_data;
+			out.planes[0].nbytes = stride0;
+		} else {
+			ensure_scratch();
+			plane_scratch[0].assign(stride0, 0u);
+			if (src.w_data && src.w_nbytes > 0u)
+				std::memcpy(plane_scratch[0].data(), src.w_data, src.w_nbytes);
+			out.planes[0].data = plane_scratch[0].data();
+			out.planes[0].nbytes = stride0;
+		}
+	} else {
+		if (sizeof(FitqExpertMeta) > stride0 ||
+		    src.w_nbytes > stride0 - sizeof(FitqExpertMeta)) {
+			set_err(err,
+			        "FITQ mixed expert weight exceeds stride for '" + tv.name + "'");
+			return -EINVAL;
+		}
+		ensure_scratch();
+		plane_scratch[0].assign(stride0, 0u);
+		FitqExpertMeta em{};
+		em.flags = fitq_pack_flags(src.kind, src.code, src.rot_in_log2, src.rot_out_log2,
+		                           src.rot_in_log2 > 0u, src.rot_out_log2 > 0u, false);
+		em.unit_f32_bits = src.unit_f32_bits;
+		em.payload_bytes = static_cast<uint32_t>(src.w_nbytes);
+		em.w_words = src.words_param;
+		std::memcpy(plane_scratch[0].data(), &em, sizeof(em));
+		if (src.w_data && src.w_nbytes > 0u)
+			std::memcpy(plane_scratch[0].data() + sizeof(em), src.w_data, src.w_nbytes);
+		out.planes[0].data = plane_scratch[0].data();
+		out.planes[0].nbytes = stride0;
+	}
+
+	/* Plane 1: s_row */
+	const size_t stride1 = meta.planes[1].expert_stride;
+	if (src.s_row_nbytes > stride1) {
+		set_err(err, "FITQ expert s_row exceeds stride for '" + tv.name + "'");
+		return -EINVAL;
+	}
+	if (src.s_row_nbytes == stride1) {
+		out.planes[1].data = src.s_row_data;
+		out.planes[1].nbytes = stride1;
+	} else {
+		ensure_scratch();
+		plane_scratch[1].assign(stride1, 0u);
+		if (src.s_row_data && src.s_row_nbytes > 0u)
+			std::memcpy(plane_scratch[1].data(), src.s_row_data, src.s_row_nbytes);
+		out.planes[1].data = plane_scratch[1].data();
+		out.planes[1].nbytes = stride1;
+	}
+
+	/* Optional sign_in */
+	const uint32_t si_idx = fitq_sign_in_plane(meta.format_flags);
+	if (si_idx < kMaxWeightPlanes) {
+		if (rec.shared_sign_in) {
+			out.planes[si_idx].data = rec.fitq_experts[0].sign_in_data;
+		} else {
+			const size_t stride_si = meta.planes[si_idx].expert_stride;
+			if (src.sign_in_nbytes > stride_si) {
+				set_err(err,
+				        "FITQ expert sign_in exceeds stride for '" + tv.name + "'");
+				return -EINVAL;
+			}
+			if (src.sign_in_data && src.sign_in_nbytes == stride_si) {
+				out.planes[si_idx].data = src.sign_in_data;
+				out.planes[si_idx].nbytes = stride_si;
+			} else {
+				ensure_scratch();
+				plane_scratch[si_idx].assign(stride_si, 0u);
+				if (src.sign_in_data && src.sign_in_nbytes > 0u)
+					std::memcpy(plane_scratch[si_idx].data(), src.sign_in_data,
+					            src.sign_in_nbytes);
+				out.planes[si_idx].data = plane_scratch[si_idx].data();
+				out.planes[si_idx].nbytes = stride_si;
+			}
+		}
+	}
+
+	/* Optional out_signs */
+	const uint32_t so_idx = fitq_out_signs_plane(meta.format_flags);
+	if (so_idx < kMaxWeightPlanes) {
+		const size_t stride_so = meta.planes[so_idx].expert_stride;
+		if (src.out_signs_nbytes > stride_so) {
+			set_err(err, "FITQ expert out_signs exceeds stride for '" + tv.name + "'");
+			return -EINVAL;
+		}
+		if (src.out_signs_data && src.out_signs_nbytes == stride_so) {
+			out.planes[so_idx].data = src.out_signs_data;
+			out.planes[so_idx].nbytes = stride_so;
+		} else {
+			ensure_scratch();
+			plane_scratch[so_idx].assign(stride_so, 0u);
+			if (src.out_signs_data && src.out_signs_nbytes > 0u)
+				std::memcpy(plane_scratch[so_idx].data(), src.out_signs_data,
+				            src.out_signs_nbytes);
+			out.planes[so_idx].data = plane_scratch[so_idx].data();
+			out.planes[so_idx].nbytes = stride_so;
+		}
+	}
+
+	out.materialized = true;
+	return 0;
+}
+
 void FitqStore::for_each_fingerprint_source(
 	const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const
 {

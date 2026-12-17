@@ -78,6 +78,16 @@ public:
 				       std::string *err = nullptr) const;
 
 	/*
+	 * Materialize a single expert [expert_id, expert_id + 1) of a 3D MoE tensor
+	 * into a 1-expert WeightBundle. Zero-copy formats (GGUF, packed 3D safetensors)
+	 * slice directly into mmap; per-expert safetensors stores override this to read
+	 * only expert_id without copying all E experts into plane_scratch.
+	 */
+	virtual int materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+	                                     std::vector<std::vector<uint8_t>> &plane_scratch,
+	                                     WeightBundle &out, std::string *err = nullptr) const;
+
+	/*
 	 * Visit underlying mmap-backed storage tensors/planes for content
 	 * fingerprinting without materializing stacked or transformed weights
 	 * into host scratch. Default implementation iterates canonical tensors

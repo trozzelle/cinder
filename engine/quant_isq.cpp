@@ -639,13 +639,37 @@ int IsqModelStore::load_tokenizer(Tokenizer &tok, std::string *err) const
 }
 
 int IsqModelStore::quantize_entry(const Entry &e, std::vector<std::vector<uint8_t>> &plane_scratch,
-                                  WeightBundle &out, std::string *err) const
+                                  WeightBundle &out, std::string *err, uint32_t single_expert) const
 {
 	plane_scratch.clear();
+	const bool is_single = (single_expert != UINT32_MAX);
+	const uint32_t K = static_cast<uint32_t>(e.view.dims[0]);
+	const uint64_t R = e.view.dims[1];
+	const uint64_t full_E = (e.view.ndims == 3u) ? e.view.dims[2] : 1u;
+	if (is_single && (e.view.ndims < 3u || single_expert >= full_E)) {
+		set_err(err, "ISQ single_expert out of range on: " + e.view.name);
+		return -EINVAL;
+	}
+
 	std::vector<uint8_t> src_scratch;
+	std::vector<std::vector<uint8_t>> src_psc;
 	const uint8_t *src_ptr = nullptr;
 	size_t src_nbytes = 0u;
-	int rc = inner_->materialize_tensor(e.src_view, src_scratch, &src_ptr, &src_nbytes, err);
+	int rc = 0;
+	if (is_single) {
+		WeightBundle src_wb{};
+		rc = inner_->materialize_expert_slice(e.src_view, single_expert, src_psc, src_wb,
+		                                      err);
+		if (rc == 0 && (src_wb.n_planes == 0u || !src_wb.planes[0].data))
+			rc = -EINVAL;
+		if (rc == 0) {
+			src_ptr = src_wb.planes[0].data;
+			src_nbytes = src_wb.planes[0].nbytes;
+		}
+	} else {
+		rc = inner_->materialize_tensor(e.src_view, src_scratch, &src_ptr, &src_nbytes,
+		                                err);
+	}
 	if (rc != 0)
 		return rc;
 	if (!src_ptr && src_nbytes > 0u) {
@@ -654,9 +678,7 @@ int IsqModelStore::quantize_entry(const Entry &e, std::vector<std::vector<uint8_
 		return -EINVAL;
 	}
 
-	const uint32_t K = static_cast<uint32_t>(e.view.dims[0]);
-	const uint64_t R = e.view.dims[1];
-	const uint64_t E = (e.view.ndims == 3u) ? e.view.dims[2] : 1u;
+	const uint64_t E = is_single ? 1u : full_E;
 	uint64_t total_rows = 0u;
 	if (!checked_mul_u64(E, R, total_rows) || total_rows == 0u) {
 		set_err(err, "ISQ row count overflow on: " + e.view.name);
@@ -676,8 +698,19 @@ int IsqModelStore::quantize_entry(const Entry &e, std::vector<std::vector<uint8_
 		return -EINVAL;
 
 	plane_scratch.resize(tpl.n_planes);
-	for (uint32_t p = 0u; p < tpl.n_planes; p++)
-		plane_scratch[p].resize(tpl.planes[p].nbytes);
+	for (uint32_t p = 0u; p < tpl.n_planes; p++) {
+		size_t pbytes = tpl.planes[p].nbytes;
+		if (is_single) {
+			uint64_t exp_stride = 0u;
+			size_t byte_off = 0u, slice_b = 0u;
+			if (weight_plane_expert_slice_span(tpl.planes[p], R, 0u, 1u, exp_stride,
+			                                   byte_off, slice_b) != 0 ||
+			    slice_b == 0u)
+				return -EINVAL;
+			pbytes = slice_b;
+		}
+		plane_scratch[p].resize(pbytes);
+	}
 
 	auto quantize_row_range = [&](uint64_t r_beg, uint64_t r_end) {
 		std::vector<float> f32_row(K);
@@ -857,6 +890,36 @@ int IsqModelStore::materialize_bundle(const TensorView &tv,
 	if (!e.quantized)
 		return inner_->materialize_bundle(e.src_view, plane_scratch, out, err);
 	return quantize_entry(e, plane_scratch, out, err);
+}
+
+int IsqModelStore::materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+                                            std::vector<std::vector<uint8_t>> &plane_scratch,
+                                            WeightBundle &out, std::string *err) const
+{
+	plane_scratch.clear();
+	out = WeightBundle{};
+	if (!inner_)
+		return -EINVAL;
+	auto it = index_.find(tv.name);
+	if (it == index_.end()) {
+		if (const TensorView *aliased = inner_->find_tensor(tv.name)) {
+			auto it2 = index_.find(aliased->name);
+			if (it2 == index_.end()) {
+				return inner_->materialize_expert_slice(*aliased, expert_id,
+				                                        plane_scratch, out, err);
+			}
+			it = it2;
+		} else {
+			set_err(err, "tensor not found in IsqModelStore: " + tv.name);
+			return -ENOENT;
+		}
+	}
+	const Entry &e = entries_[it->second];
+	if (!e.quantized) {
+		return inner_->materialize_expert_slice(e.src_view, expert_id, plane_scratch, out,
+		                                        err);
+	}
+	return quantize_entry(e, plane_scratch, out, err, expert_id);
 }
 
 std::unique_ptr<ModelStore> wrap_model_store_isq(std::unique_ptr<ModelStore> inner,
