@@ -1263,6 +1263,41 @@ void test_builtin_chat_renderer(const fs::path &gguf_path, const fs::path &hf_di
 		}
 		CHECK(start_count == 4 && end_count == 3,
 		      std::string(label) + ": emitted 4 <start_of_turn> and 3 <end_of_turn> ids");
+
+		/* Leading system messages fold into the first user turn separated by "\n\n". */
+		std::vector<ChatMessage> sys_msgs;
+		ChatMessage sys;
+		sys.role = "system";
+		sys.content = "be brief";
+		sys_msgs.push_back(sys);
+		sys_msgs.push_back(u);
+		sys_msgs.push_back(a);
+		sys_msgs.push_back(u2);
+
+		size_t sys_segs = 0u;
+		const std::vector<ChatSegment> sys_rendered_segs =
+			tok.render_messages(ArchKind::Gemma3n, sys_msgs,
+		                            /*add_generation_prompt=*/true,
+		                            /*enable_thinking=*/false, nullptr, &sys_segs);
+		std::string sys_rendered;
+		for (const ChatSegment &s : sys_rendered_segs)
+			sys_rendered += s.text;
+		const std::string want_sys = "<start_of_turn>user\nbe brief\n\nhi<end_of_turn>\n"
+					     "<start_of_turn>model\nok<end_of_turn>\n"
+					     "<start_of_turn>user\ngo<end_of_turn>\n"
+					     "<start_of_turn>model\n";
+		CHECK(sys_rendered == want_sys,
+		      std::string(label) + ": leading system prompt folds into first user turn");
+		CHECK(sys_segs > 0u && sys_segs < sys_rendered_segs.size(),
+		      std::string(label) + ": system prefix segment boundary recorded");
+
+		std::vector<int32_t> sys_ids;
+		uint32_t sys_prefix_len = 0u;
+		CHECK(tok.format_messages(ArchKind::Gemma3n, sys_msgs, true, false, sys_ids,
+		                          &sys_prefix_len, nullptr, nullptr, &err) == 0,
+		      std::string(label) + ": format_messages with system ok");
+		CHECK(sys_prefix_len > 0u && sys_prefix_len < sys_ids.size(),
+		      std::string(label) + ": system prefix token count recorded");
 	};
 
 	GgufFile gf;
