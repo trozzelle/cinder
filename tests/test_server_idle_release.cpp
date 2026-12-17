@@ -947,6 +947,7 @@ void test_gpu_watchdog_degraded_and_exit(const fs::path &model)
 	std::atomic<int> exit_calls{0};
 	std::atomic<int> exit_code{-1};
 	ServerOptions so = base_opts(model);
+	so.idle_release_sec = 1u;
 	so.gpu_watchdog_sec = 1u;
 	so.gpu_watchdog_poll_ms = 25u;
 	so.gpu_watchdog_exit = true;
@@ -1048,10 +1049,11 @@ void test_gpu_watchdog_degraded_and_exit(const fs::path &model)
 		CHECK(release(port).status == 503, "a degraded server must not be released");
 	}
 
-	/* The dispatch comes back: degraded stays sticky and the trip is not counted twice. */
+	/* The dispatch comes back: let the 1 s idle_release_sec window elapse while degraded to
+	 * confirm the server stays sticky degraded without unloading or counting the trip twice. */
 	stall_release.store(true);
 	staller.join();
-	usleep(150000);
+	usleep(1500000);
 	CHECK(health(port).status == "degraded" && health(port).code == 503,
 	      "degraded is sticky until restart");
 	CHECK(chat(port).status == 503,

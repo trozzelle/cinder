@@ -279,7 +279,8 @@ private:
 	 */
 	struct ExclusiveTask {
 		std::function<int(DualGpuEngine &, std::string *)> fn;
-		std::atomic<bool>                                 *cancel_flag = nullptr;
+		std::atomic<bool> *cancel_flag = nullptr;
+		bool arm_watchdog = true;
 		std::mutex                                         mu;
 		std::condition_variable                            cv;
 		bool                                               done = false;
@@ -505,9 +506,9 @@ private:
 	                     const std::function<bool(const std::vector<float> &)> &on_pcm_chunk,
 	                     std::string &reject_msg);
 	void run_tts_job(const std::shared_ptr<TtsJob> &job);
-	int  run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
-				       std::atomic<bool> *cancel_flag,
-				       std::string *err);
+	int run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
+	                              std::atomic<bool> *cancel_flag, std::string *err,
+	                              bool arm_watchdog = true);
 	int  run_exclusive_lease_task(const std::string &pause_reason,
 				      std::function<int(DualGpuEngine &, std::string *)> fn,
 				      std::atomic<bool> *cancel_flag,
