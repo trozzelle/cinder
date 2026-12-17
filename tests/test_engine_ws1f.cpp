@@ -549,7 +549,8 @@ bool write_gemma3n_gguf(const fs::path &out_path, const Gemma3nSynthSpec &s,
 	g.add_u32("gemma3n.attention.sliding_window", s.sliding_window);
 	g.add_bool_array("gemma3n.attention.sliding_window_pattern", s.is_swa);
 	g.add_u32("gemma3n.attention.shared_kv_layers", s.num_kv_shared_layers);
-	g.add_f32("gemma3n.final_logit_softcapping", s.final_softcap);
+	if (s.final_softcap >= 0.0f)
+		g.add_f32("gemma3n.final_logit_softcapping", s.final_softcap);
 	g.add_u32("gemma3n.altup.num_inputs", p);
 	g.add_u32("gemma3n.altup.active_idx", s.altup_active_idx);
 	if (s.ple_dim > 0u)
@@ -664,30 +665,29 @@ bool write_gemma3n_hf_dir(const fs::path &dir, const Gemma3nSynthSpec &s,
 	const uint32_t first_shared = L - s.num_kv_shared_layers;
 
 	std::ostringstream tc;
-	tc << "{"
-	   << "\"model_type\":\"gemma3n_text\","
-	   << "\"vocab_size\":" << s.vocab_size << ","
-	   << "\"vocab_size_per_layer_input\":" << s.vocab_ple << ","
-	   << "\"hidden_size\":" << s.d_model << ","
-	   << "\"hidden_size_per_layer_input\":" << s.ple_dim << ","
-	   << "\"num_hidden_layers\":" << L << ","
-	   << "\"num_attention_heads\":" << s.n_heads << ","
-	   << "\"num_key_value_heads\":" << s.n_kv_heads << ","
-	   << "\"head_dim\":" << s.head_dim << ","
-	   << "\"max_position_embeddings\":256,"
-	   << "\"rms_norm_eps\":1e-6,"
-	   << "\"sliding_window\":" << s.sliding_window << ","
-	   << "\"num_kv_shared_layers\":" << s.num_kv_shared_layers << ","
-	   << "\"final_logit_softcapping\":" << s.final_softcap << ","
-	   << "\"altup_num_inputs\":" << p << ","
-	   << "\"altup_active_idx\":" << s.altup_active_idx << ","
-	   << "\"altup_correct_scale\":" << (s.altup_correct_scale ? "true" : "false") << ","
-	   << "\"laurel_rank\":" << s.laurel_rank << ","
-	   << "\"tie_word_embeddings\":true,"
-	   << "\"rope_parameters\":{\"full_attention\":{\"rope_type\":\"default\",\"rope_theta\":"
-	      "1000000.0},"
-	   << "\"sliding_attention\":{\"rope_type\":\"default\",\"rope_theta\":10000.0}},"
-	   << "\"intermediate_size\":[";
+	tc << "{\"model_type\":\"gemma3n_text\",";
+	tc << "\"vocab_size\":" << s.vocab_size << ",";
+	tc << "\"vocab_size_per_layer_input\":" << s.vocab_ple << ",";
+	tc << "\"hidden_size\":" << s.d_model << ",";
+	tc << "\"hidden_size_per_layer_input\":" << s.ple_dim << ",";
+	tc << "\"num_hidden_layers\":" << L << ",";
+	tc << "\"num_attention_heads\":" << s.n_heads << ",";
+	tc << "\"num_key_value_heads\":" << s.n_kv_heads << ",";
+	tc << "\"head_dim\":" << s.head_dim << ",";
+	tc << "\"max_position_embeddings\":256,";
+	tc << "\"rms_norm_eps\":1e-6,";
+	tc << "\"sliding_window\":" << s.sliding_window << ",";
+	tc << "\"num_kv_shared_layers\":" << s.num_kv_shared_layers << ",";
+	tc << "\"final_logit_softcapping\":" << s.final_softcap << ",";
+	tc << "\"altup_num_inputs\":" << p << ",";
+	tc << "\"altup_active_idx\":" << s.altup_active_idx << ",";
+	tc << "\"altup_correct_scale\":" << (s.altup_correct_scale ? "true" : "false") << ",";
+	tc << "\"laurel_rank\":" << s.laurel_rank << ",";
+	tc << "\"tie_word_embeddings\":true,";
+	tc << "\"rope_parameters\":{\"full_attention\":{\"rope_type\":\"default\","
+	      "\"rope_theta\":1000000.0},\"sliding_attention\":{\"rope_type\":\"default\","
+	      "\"rope_theta\":10000.0}},";
+	tc << "\"intermediate_size\":[";
 	for (uint32_t l = 0u; l < L; l++)
 		tc << (l ? "," : "") << s.d_ff[l];
 	tc << "],\"layer_types\":[";
@@ -955,6 +955,13 @@ void test_config_parsing_and_validation()
 			      R"({"model_type":"gemma3n_text","num_hidden_layers":2,"hidden_size":16,"num_attention_heads":2,"num_kv_shared_layers":2})",
 			      cfg, nullptr) == -EINVAL,
 		      "num_kv_shared_layers >= n_layers rejected");
+		/* Explicit null final_logit_softcapping disables softcap (0.0f). */
+		ModelConfig null_sc{};
+		CHECK(parse_json(
+			      R"({"model_type":"gemma3n_text","num_hidden_layers":2,"hidden_size":16,"num_attention_heads":2,"final_logit_softcapping":null})",
+			      null_sc, nullptr) == 0 &&
+		              null_sc.final_logit_softcap == 0.0f,
+		      "null final_logit_softcapping disables softcap");
 	}
 
 	/* 3. Tokenizer chat fallback */
@@ -1135,6 +1142,28 @@ void test_gguf_vs_hf_and_execution_modes()
 			              run_cpu_prefill_logits(*hs, hc, prompt, lh) == 0,
 			      "noscale forward");
 			CHECK(max_abs_diff(lg, lh) < 1e-5f, "noscale GGUF vs HF parity");
+		}
+	}
+
+	/* GGUF without final_logit_softcapping key defaults to 30.0f; CPU taps return -ENOTSUP */
+	{
+		Gemma3nSynthSpec def_sc = spec;
+		def_sc.final_softcap = -1.0f; /* omit GGUF softcap key */
+		const fs::path ds_gguf = td.path / "gemma3n_def_softcap.gguf";
+		CHECK(write_gemma3n_gguf(ds_gguf, def_sc, weights), "write omitted-softcap GGUF");
+		std::unique_ptr<ModelStore> ds_store;
+		CHECK(open_model_store(ds_gguf.string(), ds_store, &err) == 0 && ds_store,
+		      "open omitted-softcap GGUF: " + err);
+		if (ds_store) {
+			ModelConfig dcfg{};
+			CHECK(ds_store->parse_model_config(dcfg, &err) == 0 &&
+			              dcfg.final_logit_softcap == 30.0f,
+			      "GGUF missing final_logit_softcapping defaults to 30.0f");
+			auto cpu = create_cpu_backend();
+			CHECK(cpu->load_model(*ds_store, dcfg, 0u, dcfg.n_layers, true, true) == 0,
+			      "load CPU for tap check");
+			CHECK(cpu->set_hidden_tap_layers({0u}) == -ENOTSUP,
+			      "AltUp trunk rejects speculative hidden taps with -ENOTSUP");
 		}
 	}
 

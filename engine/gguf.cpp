@@ -3459,6 +3459,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			out.has_v_norm_weightless = true;
 			out.has_layer_scalar = false;
 			out.attn_scale_override = 1.0f;
+			out.final_logit_softcap = 30.0f;
 
 			if (get_f32(p + "final_logit_softcapping", out.final_logit_softcap)) {
 				if (!std::isfinite(out.final_logit_softcap) ||

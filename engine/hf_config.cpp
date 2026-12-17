@@ -3902,7 +3902,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			out_cfg.attn_scale_override = 1.0f;
 
 			out_cfg.final_logit_softcap = 30.0f;
-			if (const JsonValue *fls = find_val_any("final_logit_softcapping")) {
+			const JsonValue *fls = tc->find("final_logit_softcapping");
+			if (!fls && rt != tc)
+				fls = rt->find("final_logit_softcapping");
+			if (fls) {
 				if (fls->is_null()) {
 					out_cfg.final_logit_softcap = 0.0f;
 				} else if (get_f32_any(tc, rt, "final_logit_softcapping",

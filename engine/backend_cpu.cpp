@@ -2022,9 +2022,11 @@ public:
 	/* Whether every layer of `ids` (all inside [layer_start_, layer_end_)) can be tapped on this target. */
 	int tap_layers_supported(const std::vector<uint32_t> &ids, std::string *why = nullptr) const
 	{
-		if (cfg_.is_glm5() || (cfg_.has_mhc() && cfg_.mhc_variant != MhcVariant::Qwen4Exp)) {
+		if (cfg_.is_glm5() || cfg_.has_altup() ||
+		    (cfg_.has_mhc() && cfg_.mhc_variant != MhcVariant::Qwen4Exp)) {
 			if (why)
-				*why = "DFlash2 taps are only defined for plain trunks and the Qwen4Exp mHC variant";
+				*why = "DFlash2/EAGLE-3 taps are not defined for GLM-5, AltUp, or "
+				       "non-Qwen4Exp mHC trunks";
 			return -ENOTSUP;
 		}
 		if (!cfg_.has_mhc())

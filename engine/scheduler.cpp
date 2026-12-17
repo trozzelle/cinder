@@ -232,6 +232,17 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, mfa);
 		append_val(buf, cfg->gemma4_ple_dim);
 		append_val(buf, cfg->gemma4_ple_vocab_size);
+		append_val(buf, cfg->altup_num_inputs);
+		append_val(buf, cfg->altup_active_idx);
+		const uint8_t acs_flag = cfg->altup_correct_scale ? 1u : 0u;
+		append_val(buf, acs_flag);
+		append_val(buf, cfg->laurel_rank);
+		const uint32_t nsp =
+			static_cast<uint32_t>(cfg->layer_activation_sparsity_std_mul.size());
+		append_val(buf, nsp);
+		if (!cfg->layer_activation_sparsity_std_mul.empty())
+			append_pod(buf, cfg->layer_activation_sparsity_std_mul.data(),
+			           cfg->layer_activation_sparsity_std_mul.size() * sizeof(float));
 		append_val(buf, cfg->rope_scaling.partial_rotary_factor);
 		const uint32_t nrff =
 			static_cast<uint32_t>(cfg->rope_scaling.rope_freqs_factors.size());
