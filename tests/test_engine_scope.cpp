@@ -102,20 +102,25 @@ void test_entropy_computation()
 void test_backend_default_scope_hooks()
 {
 	auto cpu = create_cpu_backend();
+	auto *cpu_scope = cpu->scope_capability();
+	CHECK(cpu_scope != nullptr, "CpuRefBackend must provide ScopeCapability");
+	CHECK(cpu->moe_cache_capability() == nullptr,
+	      "CpuRefBackend must return nullptr for MoeCacheCapability");
+
 	scope::ScopePlan plan;
 	scope::ScopeStepCapture cap;
-	cpu->set_scope_context(&plan, &cap);
-	cpu->set_scope_context(nullptr, nullptr);
+	cpu_scope->set_scope_context(&plan, &cap);
+	cpu_scope->set_scope_context(nullptr, nullptr);
 
 	const scope::ScopePlan *plans[1] = {&plan};
 	scope::ScopeStepCapture *caps[1] = {&cap};
-	cpu->set_scope_context_batched(plans, caps, 1u);
+	cpu_scope->set_scope_context_batched(plans, caps, 1u);
 
 	float dummy_in[4] = {0.0f};
 	float dummy_out[4] = {0.0f};
-	CHECK(cpu->collapse_hc_hidden(dummy_in, 1u, dummy_out) == -ENOTSUP,
+	CHECK(cpu_scope->collapse_hc_hidden(dummy_in, 1u, dummy_out) == -ENOTSUP,
 	      "default collapse_hc_hidden must return -ENOTSUP");
-	CHECK(cpu->project_hidden_to_logits(dummy_in, 1u, dummy_out) == -ENOTSUP,
+	CHECK(cpu_scope->project_hidden_to_logits(dummy_in, 1u, dummy_out) == -ENOTSUP,
 	      "default project_hidden_to_logits must return -ENOTSUP");
 }
 
@@ -624,13 +629,15 @@ void test_cpu_ref_scope_telemetry_and_head_parity()
 	scope::ScopePlan plan;
 	plan.flags       = scope::kScopeCaptureWrites | scope::kScopeCaptureLens;
 	plan.lens_layers = {0u, 1u};
+	auto *cpu_scope = cpu->scope_capability();
+	CHECK(cpu_scope != nullptr, "CpuRefBackend must provide ScopeCapability");
 	scope::ScopeStepCapture cap;
-	cpu->set_scope_context(&plan, &cap);
+	cpu_scope->set_scope_context(&plan, &cap);
 
 	const int32_t toks[2] = {1, 5};
 	CHECK(cpu->embed_tokens(toks, 2u) == 0, "embed_tokens failed");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 2u) == 0, "run_layer_range_slot failed");
-	cpu->set_scope_context(nullptr, nullptr);
+	cpu_scope->set_scope_context(nullptr, nullptr);
 
 	std::vector<float> final_logits(cfg.vocab_size, 0.0f);
 	CHECK(cpu->final_norm_and_lm_head(2u, true, final_logits.data()) == 0, "final_norm_and_lm_head failed");
@@ -644,9 +651,10 @@ void test_cpu_ref_scope_telemetry_and_head_parity()
 	/* Project the last layer's captured hidden state through collapse_hc_hidden + project_hidden_to_logits */
 	std::vector<float> collapsed(cfg.d_model, 0.0f);
 	const float *h_last = cap.lens_hidden.data() + static_cast<size_t>(cfg.residual_dim());
-	CHECK(cpu->collapse_hc_hidden(h_last, 1u, collapsed.data()) == 0, "collapse_hc_hidden failed");
+	CHECK(cpu_scope->collapse_hc_hidden(h_last, 1u, collapsed.data()) == 0,
+	      "collapse_hc_hidden failed");
 	std::vector<float> proj_logits(cfg.vocab_size, 0.0f);
-	CHECK(cpu->project_hidden_to_logits(collapsed.data(), 1u, proj_logits.data()) == 0,
+	CHECK(cpu_scope->project_hidden_to_logits(collapsed.data(), 1u, proj_logits.data()) == 0,
 	      "project_hidden_to_logits failed");
 	float max_diff = 0.0f;
 	for (uint32_t i = 0u; i < cfg.vocab_size; i++)

@@ -54,8 +54,8 @@ std::vector<LensStepSpec> build_lens_steps(uint32_t n_layers);
 
 /*
  * Loaded Jacobian lens: per-layer affine map h'_l = J_l h_l + b_l in d_model space.
- * Sits cleanly between ComputeBackend::collapse_hc_hidden() and
- * ComputeBackend::project_hidden_to_logits().
+ * Sits cleanly between ScopeCapability::collapse_hc_hidden() and
+ * ScopeCapability::project_hidden_to_logits().
  */
 struct LoadedJlens {
 	std::string name;
@@ -112,9 +112,9 @@ void apply_jlens_row(const LoadedJlens &jlens,
 		     float *out_d);
 
 /*
- * Collapse captured lens_hidden rows via head_backend.collapse_hc_hidden(),
+ * Collapse captured lens_hidden rows via ScopeCapability::collapse_hc_hidden(),
  * optionally transform via jlens, project to logits via
- * head_backend.project_hidden_to_logits() in a single batched call, and populate
+ * ScopeCapability::project_hidden_to_logits() in a single batched call, and populate
  * lens_active (and lens_logit when jlens is active).
  */
 int compute_step_lens_rows(ComputeBackend &head_backend,

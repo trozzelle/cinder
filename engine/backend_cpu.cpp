@@ -345,7 +345,11 @@ struct CpuLayerState {
 /* CpuRefBackend implementation                                               */
 /* -------------------------------------------------------------------------- */
 
-class CpuRefBackend final : public ComputeBackend, private DeviceStateAdapter {
+class CpuRefBackend final : public ComputeBackend,
+			    private DeviceStateAdapter,
+			    private ScopeCapability,
+			    private LoraCapability
+{
 public:
 	CpuRefBackend()
 	{
@@ -361,6 +365,15 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Cpu; }
 	std::string device_name() const override { return "CPU FP32 Reference"; }
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
+	LoraCapability *lora_capability() override
+	{
+		return this;
+	}
 
 	int load_model(const ModelStore &store,
 		       const ModelConfig &cfg,

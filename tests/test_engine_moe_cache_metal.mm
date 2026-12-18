@@ -345,7 +345,8 @@ bool run_scenario(ComputeBackend &be, const OpenedModel &m, const ExpertSlice &s
 	}
 	if (be.sync() != 0)
 		return false;
-	out.stats = be.moe_cache_stats();
+	const auto *mc = be.moe_cache_capability();
+	out.stats = mc ? mc->moe_cache_stats() : MoeCacheStats{};
 	return true;
 }
 
@@ -527,7 +528,8 @@ void test_cache_vram_scaling()
 		if (!be || be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true,
 		                          make_slice(slots)) != 0)
 			return false;
-		bytes = be->moe_cache_stats().cache_vram_bytes;
+		const auto *mc = be->moe_cache_capability();
+		bytes = mc ? mc->moe_cache_stats().cache_vram_bytes : 0u;
 		return true;
 	};
 	uint64_t b2 = 0u, b4 = 0u;

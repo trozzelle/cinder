@@ -1116,7 +1116,8 @@ void test_gemma4_e2b_metal_small_and_large()
 		/* 1. Fresh solo run with disable_lookup=true and NO set_ple_tokens_slot call. */
 		auto run_solo = [&](ComputeBackend &be, const scope::ScopePlan *plan, bool call_ple,
 		                    std::vector<float> &out) {
-			be.set_scope_context(plan, nullptr);
+			CHECK(be.scope_capability() != nullptr, "ScopeCapability expected");
+			be.scope_capability()->set_scope_context(plan, nullptr);
 			be.reset_slot(0u);
 			BatchItem bi{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 			CHECK(be.reserve_batch_kv_blocks(&bi, 1u) == 0, "dl solo reserve");
@@ -1162,7 +1163,9 @@ void test_gemma4_e2b_metal_small_and_large()
 		CHECK(set_off_diff <= 1e-5,
 		      "Metal set_ple_tokens_slot under disable_lookup resets armed state");
 		/* Confirm stale state was disarmed: running opt_on without set_ple must fail -EINVAL. */
-		met->set_scope_context(nullptr, nullptr);
+		auto *met_scope = met->scope_capability();
+		CHECK(met_scope != nullptr, "ScopeCapability expected");
+		met_scope->set_scope_context(nullptr, nullptr);
 		met->reset_slot(0u);
 		BatchItem bi_chk{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 		CHECK(met->reserve_batch_kv_blocks(&bi_chk, 1u) == 0 &&
@@ -1175,18 +1178,18 @@ void test_gemma4_e2b_metal_small_and_large()
 
 		/* 3. Mixed 2-slot decode batch: test BOTH scope bound BEFORE and AFTER set_ple_tokens_batched. */
 		for (int bind_after : {0, 1}) {
-			met->set_scope_context(nullptr, nullptr);
+			met_scope->set_scope_context(nullptr, nullptr);
 			met->reset_slot(0u);
 			met->reset_slot(1u);
 			BatchItem p0{0u, 4u}, p1{1u, 4u};
 			CHECK(met->reserve_batch_kv_blocks(&p0, 1u) == 0 &&
 			              met->reserve_batch_kv_blocks(&p1, 1u) == 0,
 			      "dl mixed reserve");
-			met->set_scope_context(&off_plan, nullptr);
+			met_scope->set_scope_context(&off_plan, nullptr);
 			CHECK(met->embed_tokens(prompt.data(), 5u) == 0 &&
 			              met->run_layer_range_slot(0u, cg.n_layers, 0u, 0u, 5u) == 0,
 			      "dl mixed slot0 prefill off");
-			met->set_scope_context(nullptr, nullptr);
+			met_scope->set_scope_context(nullptr, nullptr);
 			CHECK(met->set_ple_tokens_slot(1u, prompt.data(), 0u, 5u) == 0 &&
 			              met->embed_tokens(prompt.data(), 5u) == 0 &&
 			              met->run_layer_range_slot(0u, cg.n_layers, 1u, 0u, 5u) == 0,
@@ -1197,11 +1200,11 @@ void test_gemma4_e2b_metal_small_and_large()
 			CHECK(met->reserve_batch_kv_blocks(mitems, 2u) == 0,
 			      "dl mixed step reserve");
 			if (!bind_after)
-				met->set_scope_context_batched(mplans, nullptr, 2u);
+				met_scope->set_scope_context_batched(mplans, nullptr, 2u);
 			CHECK(met->set_ple_tokens_batched(mitems, mtoks, 2u) == 0,
 			      "dl mixed set_ple_tokens_batched");
 			if (bind_after)
-				met->set_scope_context_batched(mplans, nullptr, 2u);
+				met_scope->set_scope_context_batched(mplans, nullptr, 2u);
 			CHECK(met->embed_tokens(mtoks, 2u) == 0, "dl mixed embed");
 			CHECK(met->run_layer_range_batched(0u, cg.n_layers, mitems, 2u) == 0,
 			      "dl mixed run_layer_range_batched");
@@ -1218,7 +1221,7 @@ void test_gemma4_e2b_metal_small_and_large()
 			            d0, d1);
 			CHECK(d0 <= 2e-3, "Metal mixed batch item0 (disable_lookup) matches CPU");
 			CHECK(d1 <= 2e-3, "Metal mixed batch item1 (enabled) matches CPU");
-			met->set_scope_context_batched(nullptr, nullptr, 0u);
+			met_scope->set_scope_context_batched(nullptr, nullptr, 0u);
 		}
 	}
 
@@ -1475,8 +1478,10 @@ void test_gemma4_26b_moe_metal()
 		sc.n_decode = 1u;
 		sc.path = MatmulPath::Auto;
 
-		cpu->set_scope_context(&plan, &cap_cpu);
-		metal->set_scope_context(&plan, &cap_mtl);
+		CHECK(cpu->scope_capability() != nullptr && metal->scope_capability() != nullptr,
+		      "ScopeCapability expected");
+		cpu->scope_capability()->set_scope_context(&plan, &cap_cpu);
+		metal->scope_capability()->set_scope_context(&plan, &cap_mtl);
 		std::vector<float> o_cpu, o_mtl;
 		CHECK(run_scenario(*cpu, *sh, ch, sc, o_cpu) &&
 		              run_scenario(*metal, *sh, ch, sc, o_mtl),

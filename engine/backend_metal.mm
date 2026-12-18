@@ -688,7 +688,12 @@ struct MetalLayerState {
 /* MetalBackend implementation                                                */
 /* -------------------------------------------------------------------------- */
 
-class MetalBackend final : public ComputeBackend, private DeviceStateAdapter {
+class MetalBackend final : public ComputeBackend,
+			   private DeviceStateAdapter,
+			   private ScopeCapability,
+			   private LoraCapability,
+			   private MoeCacheCapability
+{
 public:
 	MetalBackend() = default;
 
@@ -749,6 +754,23 @@ public:
 	std::string device_name() const override
 	{
 		return rt_.device_name();
+	}
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
+	LoraCapability *lora_capability() override
+	{
+		return this;
+	}
+	MoeCacheCapability *moe_cache_capability() override
+	{
+		return this;
+	}
+	const MoeCacheCapability *moe_cache_capability() const override
+	{
+		return this;
 	}
 	uint64_t recommended_working_set_bytes() const override
 	{

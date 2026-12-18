@@ -348,12 +348,13 @@ void test_streaming_merge_and_multi_shard_equivalence()
 	auto cpu_rt = create_cpu_backend();
 	CHECK(cpu_rt->load_model(*st_base, mcfg, 0u, 1u, true, true) == 0, "load base");
 	CHECK(cpu_rt->alloc_state(16u) == 0, "alloc base");
-	CHECK(cpu_rt->load_lora_adapter(1u, ad1, &err) == 0 &&
-	              cpu_rt->load_lora_adapter(2u, ad2, &err) == 0 &&
-	              cpu_rt->load_lora_adapter(3u, ad3, &err) == 0,
+	auto *cpu_rt_lora = cpu_rt->lora_capability();
+	CHECK(cpu_rt_lora != nullptr && cpu_rt_lora->load_lora_adapter(1u, ad1, &err) == 0 &&
+	              cpu_rt_lora->load_lora_adapter(2u, ad2, &err) == 0 &&
+	              cpu_rt_lora->load_lora_adapter(3u, ad3, &err) == 0,
 	      "load 3 runtime LoRAs");
 	const ActiveLoraBinding binds[3] = {{1u, 0.7f}, {2u, 0.9f}, {3u, 1.1f}};
-	CHECK(cpu_rt->set_active_loras(binds, 3u) == 0, "activate 3 LoRAs");
+	CHECK(cpu_rt_lora->set_active_loras(binds, 3u) == 0, "activate 3 LoRAs");
 
 	auto cpu_m = create_cpu_backend();
 	CHECK(cpu_m->load_model(*st_merged, mcfg, 0u, 1u, true, true) == 0, "load merged");
@@ -501,9 +502,11 @@ void test_dequantize_mlx4_merge()
 	CHECK(cpu_q->load_model(*st_q, mcfg, 0u, 1u, true, true) == 0 &&
 	              cpu_q->alloc_state(16u) == 0,
 	      "load MLX4 base");
-	CHECK(cpu_q->load_lora_adapter(1u, ad, &err) == 0, "load LoRA on MLX4");
+	auto *cpu_q_lora = cpu_q->lora_capability();
+	CHECK(cpu_q_lora != nullptr && cpu_q_lora->load_lora_adapter(1u, ad, &err) == 0,
+	      "load LoRA on MLX4");
 	const ActiveLoraBinding b{1u, 1.0f};
-	CHECK(cpu_q->set_active_loras(&b, 1u) == 0, "activate LoRA on MLX4");
+	CHECK(cpu_q_lora->set_active_loras(&b, 1u) == 0, "activate LoRA on MLX4");
 
 	auto cpu_m = create_cpu_backend();
 	CHECK(cpu_m->load_model(*st_m, mcfg, 0u, 1u, true, true) == 0 &&
@@ -668,12 +671,13 @@ void test_dequantize_per_expert_moe_and_qwen35_norm()
 		CHECK(load_lora_adapter(ldir.path.string(), &mcfg, ad, &err) == 0, err.c_str());
 		auto cpu_q = create_cpu_backend();
 		auto cpu_m = create_cpu_backend();
+		auto *cpu_q_lora = cpu_q->lora_capability();
 		CHECK(cpu_q->load_model(*st_q, mcfg, 0u, 1u, true, true) == 0 &&
-		              cpu_q->alloc_state(16u) == 0 &&
-		              cpu_q->load_lora_adapter(1u, ad, &err) == 0,
+		              cpu_q->alloc_state(16u) == 0 && cpu_q_lora != nullptr &&
+		              cpu_q_lora->load_lora_adapter(1u, ad, &err) == 0,
 		      "load MLX4 MoE + LoRA");
 		const ActiveLoraBinding b{1u, 1.0f};
-		CHECK(cpu_q->set_active_loras(&b, 1u) == 0, "activate LoRA");
+		CHECK(cpu_q_lora->set_active_loras(&b, 1u) == 0, "activate LoRA");
 		CHECK(cpu_m->load_model(*st_m, mcfg, 0u, 1u, true, true) == 0 &&
 		              cpu_m->alloc_state(16u) == 0,
 		      "load dequantized MoE");

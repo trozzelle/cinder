@@ -995,8 +995,12 @@ void test_cohere_command_r_metal()
 		det_weights(static_cast<size_t>(3u) * hcfg.d_model, 777u, 0.5f);
 	std::vector<float> cpu_proj(3u * hcfg.vocab_size);
 	std::vector<float> mtl_proj(3u * hcfg.vocab_size);
-	CHECK(cpu->project_hidden_to_logits(probe_h.data(), 3u, cpu_proj.data()) == 0 &&
-	              mtl->project_hidden_to_logits(probe_h.data(), 3u, mtl_proj.data()) == 0,
+	auto *cpu_scope = cpu->scope_capability();
+	auto *mtl_scope = mtl->scope_capability();
+	CHECK(cpu_scope != nullptr && mtl_scope != nullptr &&
+	              cpu_scope->project_hidden_to_logits(probe_h.data(), 3u, cpu_proj.data()) ==
+	                      0 &&
+	              mtl_scope->project_hidden_to_logits(probe_h.data(), 3u, mtl_proj.data()) == 0,
 	      "Command-R project_hidden_to_logits");
 	const double p_diff = max_abs_diff(cpu_proj, mtl_proj);
 	std::printf("  %-52s max_abs_err=%.3e\n", "Command-R project_hidden_to_logits (LN+scale)",

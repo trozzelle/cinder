@@ -734,8 +734,12 @@ int compute_step_lens_rows(ComputeBackend &head_backend,
 	if (n_cap == 0u)
 		return 0;
 
+	ScopeCapability *scope = head_backend.scope_capability();
+	if (!scope)
+		return -ENOTSUP;
+
 	std::vector<float> collapsed(static_cast<size_t>(n_cap) * d_model);
-	int rc = head_backend.collapse_hc_hidden(packed_res.data(), n_cap, collapsed.data());
+	int rc = scope->collapse_hc_hidden(packed_res.data(), n_cap, collapsed.data());
 	if (rc != 0)
 		return rc;
 
@@ -763,7 +767,7 @@ int compute_step_lens_rows(ComputeBackend &head_backend,
 	}
 
 	std::vector<float> logits(static_cast<size_t>(proj_rows) * vocab_size);
-	rc = head_backend.project_hidden_to_logits(proj_in.data(), proj_rows, logits.data());
+	rc = scope->project_hidden_to_logits(proj_in.data(), proj_rows, logits.data());
 	if (rc != 0)
 		return rc;
 

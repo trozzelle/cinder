@@ -622,9 +622,12 @@ void run_parity_for_store(const SyntheticLoraSuite &s, const ModelStore &store, 
 	                      0,
 	      "cpu base prefill");
 
-	CHECK(cpu->load_lora_adapter(1u, s.ad1, &err) == 0, err.c_str());
-	CHECK(cpu->load_lora_adapter(2u, s.ad2, &err) == 0, err.c_str());
-	CHECK(cpu->set_active_loras(stack, 2u) == 0, "cpu activate LoRAs");
+	auto *cpu_lora = cpu->lora_capability();
+	auto *cpu_scope = cpu->scope_capability();
+	CHECK(cpu_lora != nullptr && cpu_scope != nullptr, "CPU capabilities expected");
+	CHECK(cpu_lora->load_lora_adapter(1u, s.ad1, &err) == 0, err.c_str());
+	CHECK(cpu_lora->load_lora_adapter(2u, s.ad2, &err) == 0, err.c_str());
+	CHECK(cpu_lora->set_active_loras(stack, 2u) == 0, "cpu activate LoRAs");
 	cpu->reset_state();
 
 	std::vector<float> cpu_lora_p(s.V, 0.0f), cpu_lora_d(s.V, 0.0f);
@@ -647,7 +650,7 @@ void run_parity_for_store(const SyntheticLoraSuite &s, const ModelStore &store, 
 	for (size_t i = 0u; i < hidden_probe.size(); i++)
 		hidden_probe[i] = 0.1f * std::sin(static_cast<float>(i) * 0.37f);
 	std::vector<float> cpu_proj(3u * s.V, 0.0f);
-	CHECK(cpu->project_hidden_to_logits(hidden_probe.data(), 3u, cpu_proj.data()) == 0,
+	CHECK(cpu_scope->project_hidden_to_logits(hidden_probe.data(), 3u, cpu_proj.data()) == 0,
 	      "cpu project_hidden_to_logits");
 
 	for (MatmulPath mp : kPaths) {
@@ -671,9 +674,12 @@ void run_parity_for_store(const SyntheticLoraSuite &s, const ModelStore &store, 
 		              mtl->final_norm_and_lm_head(1u, true, mtl_base_d.data()) == 0,
 		      "metal base decode");
 
-		CHECK(mtl->load_lora_adapter(1u, s.ad1, &err) == 0, err.c_str());
-		CHECK(mtl->load_lora_adapter(2u, s.ad2, &err) == 0, err.c_str());
-		CHECK(mtl->set_active_loras(stack, 2u) == 0, "metal activate LoRAs");
+		auto *mtl_lora = mtl->lora_capability();
+		auto *mtl_scope = mtl->scope_capability();
+		CHECK(mtl_lora != nullptr && mtl_scope != nullptr, "Metal capabilities expected");
+		CHECK(mtl_lora->load_lora_adapter(1u, s.ad1, &err) == 0, err.c_str());
+		CHECK(mtl_lora->load_lora_adapter(2u, s.ad2, &err) == 0, err.c_str());
+		CHECK(mtl_lora->set_active_loras(stack, 2u) == 0, "metal activate LoRAs");
 		mtl->reset_state();
 
 		std::vector<float> mtl_lora_p(s.V, 0.0f), mtl_lora_d(s.V, 0.0f);
@@ -700,7 +706,8 @@ void run_parity_for_store(const SyntheticLoraSuite &s, const ModelStore &store, 
 		}
 
 		std::vector<float> mtl_proj(3u * s.V, 0.0f);
-		CHECK(mtl->project_hidden_to_logits(hidden_probe.data(), 3u, mtl_proj.data()) == 0,
+		CHECK(mtl_scope->project_hidden_to_logits(hidden_probe.data(), 3u,
+		                                          mtl_proj.data()) == 0,
 		      "metal project_hidden_to_logits");
 		const ParityErr eproj = compare_logits(mtl_proj, cpu_proj);
 		if (!eproj.finite || eproj.rel_l2 > max_rel) {
@@ -714,7 +721,8 @@ void run_parity_for_store(const SyntheticLoraSuite &s, const ModelStore &store, 
 
 		if (test_lifecycle && mp == MatmulPath::Auto) {
 			/* Deactivation must restore exact base logits bit-for-bit. */
-			CHECK(mtl->set_active_loras(nullptr, 0u) == 0, "metal deactivate LoRAs");
+			CHECK(mtl_lora->set_active_loras(nullptr, 0u) == 0,
+			      "metal deactivate LoRAs");
 			mtl->reset_state();
 			std::vector<float> restored_p(s.V, 0.0f), restored_d(s.V, 0.0f);
 			CHECK(mtl->embed_tokens(prefill_toks.data(), prefill_toks.size()) == 0 &&
@@ -734,13 +742,13 @@ void run_parity_for_store(const SyntheticLoraSuite &s, const ModelStore &store, 
 			}
 
 			/* Unload removes adapter 1 and rejects reactivation with -ENOENT. */
-			mtl->unload_lora_adapter(1u);
-			CHECK(mtl->set_active_loras(stack, 2u) == -ENOENT,
+			mtl_lora->unload_lora_adapter(1u);
+			CHECK(mtl_lora->set_active_loras(stack, 2u) == -ENOENT,
 			      "reactivating unloaded adapter must return -ENOENT");
 
 			/* Adapter 2 alone still works and matches CPU with adapter 2 alone. */
-			CHECK(cpu->set_active_loras(&stack[1], 1u) == 0, "cpu ad2 only");
-			CHECK(mtl->set_active_loras(&stack[1], 1u) == 0, "metal ad2 only");
+			CHECK(cpu_lora->set_active_loras(&stack[1], 1u) == 0, "cpu ad2 only");
+			CHECK(mtl_lora->set_active_loras(&stack[1], 1u) == 0, "metal ad2 only");
 			cpu->reset_state();
 			mtl->reset_state();
 			std::vector<float> cpu_a2(s.V, 0.0f), mtl_a2(s.V, 0.0f);
@@ -763,7 +771,7 @@ void run_parity_for_store(const SyntheticLoraSuite &s, const ModelStore &store, 
 			bad.tensors[0].in_dim += 16u;
 			bad.tensors[0].a_f16.resize(static_cast<size_t>(bad.tensors[0].rank) *
 			                            bad.tensors[0].in_dim);
-			CHECK(mtl->load_lora_adapter(99u, bad, &err) == -EINVAL,
+			CHECK(mtl_lora->load_lora_adapter(99u, bad, &err) == -EINVAL,
 			      "mismatched LoRA shape must fail with -EINVAL");
 		}
 	}
@@ -776,7 +784,8 @@ void test_metal_lora_unloaded_rejects(const LoraAdapter &ad)
 	std::string err;
 	auto mtl_empty = create_metal_backend(nullptr);
 	CHECK(mtl_empty != nullptr, "create_metal_backend");
-	CHECK(mtl_empty->load_lora_adapter(1u, ad, &err) == -EINVAL,
+	CHECK(mtl_empty->lora_capability() != nullptr &&
+	              mtl_empty->lora_capability()->load_lora_adapter(1u, ad, &err) == -EINVAL,
 	      "load_lora_adapter before load_model must fail with -EINVAL");
 	CHECK(err.find("before loading a base model") != std::string::npos,
 	      "unloaded error message should mention missing base model");
@@ -1048,9 +1057,11 @@ void test_metal_lora_modernbert_split_qkv()
 	              cpu->extract_last_hidden(N, cpu_base.data()) == 0,
 	      "cpu base modernbert");
 
-	CHECK(cpu->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
-	CHECK(cpu->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
-	CHECK(cpu->set_active_loras(stack, 2u) == 0, "cpu activate modernbert LoRAs");
+	auto *cpu_lora = cpu->lora_capability();
+	CHECK(cpu_lora != nullptr, "CPU LoraCapability expected");
+	CHECK(cpu_lora->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
+	CHECK(cpu_lora->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
+	CHECK(cpu_lora->set_active_loras(stack, 2u) == 0, "cpu activate modernbert LoRAs");
 	std::vector<float> cpu_lora(static_cast<size_t>(N) * D, 0.0f);
 	cpu->reset_slot(0u);
 	CHECK(cpu->embed_tokens(toks.data(), N) == 0 &&
@@ -1087,9 +1098,12 @@ void test_metal_lora_modernbert_split_qkv()
 		              mtl->extract_last_hidden(N, mtl_base.data()) == 0,
 		      "metal base modernbert");
 
-		CHECK(mtl->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
-		CHECK(mtl->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
-		CHECK(mtl->set_active_loras(stack, 2u) == 0, "metal activate modernbert LoRAs");
+		auto *mtl_lora = mtl->lora_capability();
+		CHECK(mtl_lora != nullptr, "Metal LoraCapability expected");
+		CHECK(mtl_lora->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
+		CHECK(mtl_lora->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
+		CHECK(mtl_lora->set_active_loras(stack, 2u) == 0,
+		      "metal activate modernbert LoRAs");
 
 		std::vector<float> mtl_lora(static_cast<size_t>(N) * D, 0.0f);
 		mtl->reset_slot(0u);
@@ -1110,7 +1124,7 @@ void test_metal_lora_modernbert_split_qkv()
 		}
 
 		if (mp == MatmulPath::Auto) {
-			CHECK(mtl->set_active_loras(nullptr, 0u) == 0,
+			CHECK(mtl_lora->set_active_loras(nullptr, 0u) == 0,
 			      "metal deactivate modernbert LoRAs");
 			std::vector<float> restored(static_cast<size_t>(N) * D, 0.0f);
 			mtl->reset_slot(0u);
@@ -1132,7 +1146,7 @@ void test_metal_lora_modernbert_split_qkv()
 					break;
 				}
 			}
-			CHECK(mtl->load_lora_adapter(99u, bad, &err) == -EINVAL,
+			CHECK(mtl_lora->load_lora_adapter(99u, bad, &err) == -EINVAL,
 			      "split Wqkv shape mismatch must fail with -EINVAL");
 		}
 	}

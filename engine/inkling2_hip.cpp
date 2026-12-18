@@ -209,7 +209,8 @@ struct HipScratch {
 	uint32_t          moe_group_n_local  = 0u;
 };
 
-class Inkling2HipBackend final : public ComputeBackend {
+class Inkling2HipBackend final : public ComputeBackend, private ScopeCapability
+{
 public:
 	explicit Inkling2HipBackend(const GpuRuntimeSpec &spec = hip_runtime_spec()) : spec_(spec) {}
 
@@ -295,6 +296,11 @@ public:
 	std::string device_name() const override
 	{
 		return rt_.device_name() + " (Inkling 2)";
+	}
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
 	}
 	uint64_t total_vram_bytes() const override
 	{

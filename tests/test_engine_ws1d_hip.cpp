@@ -772,9 +772,13 @@ void test_command_r_hip()
 		/* project_hidden_to_logits parity (use_layer_norm + logit_scale + tied lm_head) */
 		const std::vector<float> probe_h = det_weights(2u * d_model, 2999u, 0.25f);
 		std::vector<float> cpu_proj(2u * vocab), hip_proj(2u * vocab);
-		CHECK(cpu->project_hidden_to_logits(probe_h.data(), 2u, cpu_proj.data()) == 0 &&
-		              hip->project_hidden_to_logits(probe_h.data(), 2u, hip_proj.data()) ==
-		                      0,
+		auto *cpu_scope = cpu->scope_capability();
+		auto *hip_scope = hip->scope_capability();
+		CHECK(cpu_scope != nullptr && hip_scope != nullptr &&
+		              cpu_scope->project_hidden_to_logits(probe_h.data(), 2u,
+		                                                  cpu_proj.data()) == 0 &&
+		              hip_scope->project_hidden_to_logits(probe_h.data(), 2u,
+		                                                  hip_proj.data()) == 0,
 		      "project_hidden_to_logits Command-R");
 		const float eproj = max_abs_diff(hip_proj, cpu_proj);
 		CHECK(eproj < 1e-3f, "Command-R project_hidden_to_logits parity (diff=" +

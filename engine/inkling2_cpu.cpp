@@ -146,7 +146,8 @@ struct DepthState {
 	}
 };
 
-class Inkling2CpuBackend final : public ComputeBackend {
+class Inkling2CpuBackend final : public ComputeBackend, private ScopeCapability
+{
 public:
 	Inkling2CpuBackend()
 	{
@@ -157,6 +158,11 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Cpu; }
 	std::string device_name() const override { return "CPU FP32 Reference (Inkling 2)"; }
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
 
 	int load_model(const ModelStore &store,
 		       const ModelConfig &cfg,

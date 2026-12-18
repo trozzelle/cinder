@@ -2418,7 +2418,8 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			CHECK(hip != nullptr);
 			CHECK(hip->load_model(*store, mcfg, 0u, 2u, true, true) == 0);
 			/* MLX has no fixed grouped-MoE scratch to run out of: the chunk cap stays unbounded. */
-			CHECK(hip->max_grouped_moe_prefill_tokens() == 0u);
+			CHECK(hip->moe_cache_capability() != nullptr &&
+			      hip->moe_cache_capability()->max_grouped_moe_prefill_tokens() == 0u);
 			CHECK(hip->alloc_state(32u) == 0);
 			const int32_t toks[4] = {2, 4, 6, 8};
 			std::vector<float> logits(V, 0.0f);
@@ -10008,7 +10009,10 @@ void test_hip_fitq_moe_chunk_cap(const std::string &mock_lib_path,
 		FitqExpertOverlayStore store(base_gguf, std::move(views));
 		auto                   hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
-		CHECK(hip->max_grouped_moe_prefill_tokens() == 0u); /* nothing loaded: no grouped MoE layer to bound */
+		const auto *hip_mc = hip->moe_cache_capability();
+		CHECK(hip_mc != nullptr);
+		CHECK(hip_mc->max_grouped_moe_prefill_tokens() ==
+		      0u); /* nothing loaded: no grouped MoE layer to bound */
 		CHECK(hip->load_model(store, cfg, 0u, 1u, true, true) == 0);
 
 		constexpr uint32_t kUsableScratch = 16u * 1024u * 1024u - 255u;
@@ -10016,10 +10020,12 @@ void test_hip_fitq_moe_chunk_cap(const std::string &mock_lib_path,
 		const uint32_t     down_row       = kDim * 4u;
 		const uint32_t     rows = std::min(kUsableScratch / gate_up_row, kUsableScratch / down_row);
 		CHECK(rows == 43690u);
-		CHECK(hip->max_grouped_moe_prefill_tokens() == rows / cfg.n_experts_used); /* 21845 */
+		CHECK(hip_mc->max_grouped_moe_prefill_tokens() ==
+		      rows / cfg.n_experts_used); /* 21845 */
 
 		CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0);
-		CHECK(hip->max_grouped_moe_prefill_tokens() == 0u); /* the scalar path never groups: nothing to bound */
+		CHECK(hip_mc->max_grouped_moe_prefill_tokens() ==
+		      0u); /* the scalar path never groups: nothing to bound */
 	}
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
@@ -12714,7 +12720,9 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 			const int prev_captures = s->captures;
 			const int prev_launches = s->graph_launches;
 
-			hip->set_scope_context(&no_lookup, nullptr);
+			auto *hip_scope = hip->scope_capability();
+			CHECK(hip_scope != nullptr);
+			hip_scope->set_scope_context(&no_lookup, nullptr);
 			s->launch_log_count = 0;
 			CHECK(hip->set_ple_tokens_slot(0u, &tok, 4u, 1u) == 0);
 			CHECK(hip->embed_tokens(&tok, 1u) == 0);
@@ -12723,10 +12731,10 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 			CHECK_EQ(s->graph_launches, prev_launches);
 			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
 
-			hip->set_scope_context(nullptr, nullptr);
+			hip_scope->set_scope_context(nullptr, nullptr);
 			const cinder::scope::ScopePlan *bplans[1] = {&no_lookup};
 			cinder::scope::ScopeStepCapture *bcaps[1] = {nullptr};
-			hip->set_scope_context_batched(bplans, bcaps, 1u);
+			hip_scope->set_scope_context_batched(bplans, bcaps, 1u);
 			const BatchItem item{0u, 5u};
 			s->launch_log_count = 0;
 			CHECK(hip->set_ple_tokens_batched(&item, &tok, 1u) == 0);
@@ -12736,7 +12744,7 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 			CHECK_EQ(s->graph_launches, prev_launches);
 			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
 
-			hip->set_scope_context_batched(nullptr, nullptr, 0u);
+			hip_scope->set_scope_context_batched(nullptr, nullptr, 0u);
 			const BatchItem item_ok{0u, 6u};
 			s->launch_log_count = 0;
 			CHECK(hip->set_ple_tokens_batched(&item_ok, &tok, 1u) == 0);
@@ -16925,7 +16933,10 @@ void test_gemma2(const std::string &lib, const std::string &hsaco, mock_hip_stat
 		/* project_hidden_to_logits applies the cap too. */
 		s->launch_log_count = 0;
 		std::vector<float> logits(fx.cfg.vocab_size, 0.0f);
-		CHECK_EQ(hip->project_hidden_to_logits(hidden.data(), 1u, logits.data()), 0);
+		CHECK(hip->scope_capability() != nullptr);
+		CHECK_EQ(hip->scope_capability()->project_hidden_to_logits(hidden.data(), 1u,
+		                                                           logits.data()),
+		         0);
 		CHECK_EQ(count_by_name(s, "logit_softcap"), 1);
 
 		/* A prefill chunk of 20 tokens (FlashAttention when eligible, scalar otherwise) carries the soft-cap too. */
@@ -18102,10 +18113,11 @@ void test_hip_mock_llama4(const std::string &lib, const std::string &hsaco,
 		scope::ScopePlan sp{};
 		sp.flags = scope::kScopeCaptureRouting;
 		scope::ScopeStepCapture sc{};
-		hip->set_scope_context(&sp, &sc);
+		CHECK(hip->scope_capability() != nullptr);
+		hip->scope_capability()->set_scope_context(&sp, &sc);
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range_slot(0u, l4_cfg.n_layers, 0u, 8194u, 1u), 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(sc.n_moe_layers, 2u);
 		CHECK_EQ(sc.expert_k, 1u);
 		CHECK_EQ(sc.expert_ids.size(), 2u);
@@ -18868,15 +18880,18 @@ void test_hip_mock_gemma4(const std::string &lib, const std::string &hsaco,
 		cinder::scope::ScopePlan off_plan{};
 		off_plan.disable_lookup = true;
 
+		auto *hip_scope = hip->scope_capability();
+		CHECK(hip_scope != nullptr);
+
 		/* Fresh solo disable_lookup=true without set_ple_tokens_slot succeeds and skips gelu_tanh_mul. */
-		hip->set_scope_context(&off_plan, nullptr);
+		hip_scope->set_scope_context(&off_plan, nullptr);
 		get_state()->launch_gelu_tanh_mul = 0;
 		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
 		CHECK_EQ(hip->run_layer_range_slot(0u, e2b3d_cfg.n_layers, 0u, 0u, 2u), 0);
 		CHECK_EQ(get_state()->launch_gelu_tanh_mul, 0);
 
 		/* Enabled 3D PLE runs gelu_tanh_mul on all 4 layers. */
-		hip->set_scope_context(nullptr, nullptr);
+		hip_scope->set_scope_context(nullptr, nullptr);
 		get_state()->launch_gelu_tanh_mul = 0;
 		CHECK_EQ(hip->set_ple_tokens_slot(0u, toks, 2u, 2u), 0);
 		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
@@ -18885,9 +18900,9 @@ void test_hip_mock_gemma4(const std::string &lib, const std::string &hsaco,
 
 		/* Calling set_ple_tokens_slot under disable_lookup disarms gemma4_ple_tokens_ so a
 		 * subsequent opt_on step without set_ple_tokens_slot fails with -EINVAL. */
-		hip->set_scope_context(&off_plan, nullptr);
+		hip_scope->set_scope_context(&off_plan, nullptr);
 		CHECK_EQ(hip->set_ple_tokens_slot(0u, toks, 4u, 2u), 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip_scope->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
 		CHECK_EQ(hip->run_layer_range_slot(0u, e2b3d_cfg.n_layers, 0u, 4u, 2u), -EINVAL);
 
@@ -18896,18 +18911,18 @@ void test_hip_mock_gemma4(const std::string &lib, const std::string &hsaco,
 		const BatchItem mitems[2] = {{0u, 4u}, {1u, 0u}};
 		const cinder::scope::ScopePlan *mplans[2] = {&off_plan, nullptr};
 		CHECK_EQ(hip->set_ple_tokens_batched(mitems, toks, 2u), 0);
-		hip->set_scope_context_batched(mplans, nullptr, 2u);
+		hip_scope->set_scope_context_batched(mplans, nullptr, 2u);
 		get_state()->launch_gelu_tanh_mul = 0;
 		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
 		CHECK_EQ(hip->run_layer_range_batched(0u, e2b3d_cfg.n_layers, mitems, 2u), 0);
 		CHECK_EQ(get_state()->launch_gelu_tanh_mul, 4);
-		hip->set_scope_context_batched(nullptr, nullptr, 0u);
+		hip_scope->set_scope_context_batched(nullptr, nullptr, 0u);
 
 		/* ExpertSplit guard: missing set_ple_tokens_slot rejected with -EINVAL in begin. */
-		hip->set_scope_context(&off_plan, nullptr);
+		hip_scope->set_scope_context(&off_plan, nullptr);
 		CHECK_EQ(hip->set_ple_tokens_slot(0u, toks, 5u, 1u),
 		         0); /* disarms gemma4_ple_tokens_ */
-		hip->set_scope_context(nullptr, nullptr);
+		hip_scope->set_scope_context(nullptr, nullptr);
 		macrdna_metal_ctx_t *mctx = nullptr;
 		macrdna_metal_buf_t *shared = nullptr;
 		CHECK_EQ(macrdna_metal_ctx_create(&mctx), 0);
@@ -19465,8 +19480,9 @@ void test_hip_mock_ws1d(const std::string &lib, const std::string &hsaco,
 			std::vector<float> probe_h(2u * d, 0.25f);
 			std::vector<float> proj_logits(2u * vocab, 0.0f);
 			st->launch_log_count = 0;
-			CHECK_EQ(hip->project_hidden_to_logits(probe_h.data(), 2u,
-			                                       proj_logits.data()),
+			CHECK(hip->scope_capability() != nullptr);
+			CHECK_EQ(hip->scope_capability()->project_hidden_to_logits(
+					 probe_h.data(), 2u, proj_logits.data()),
 			         0);
 			CHECK_EQ(ws1d_mock::count_log(st->launch_log, st->launch_log_count,
 			                              "layernorm_rows_f32"),
