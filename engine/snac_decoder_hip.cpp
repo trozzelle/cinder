@@ -10,9 +10,9 @@
  */
 #include "snac_decoder_backend.h"
 
-#include "artifact_paths.h"
 #include "ggml_dequant.h"
 #include "hf_config.h"
+#include "hip_runtime.h"
 #include "json.h"
 #include "safetensors_hf.h"
 #include "tts_backend.h"
@@ -23,11 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <random>
@@ -41,17 +37,7 @@ namespace cinder
 namespace
 {
 
-using hipError_t = int;
-using hipModule_t = void *;
 using hipFunction_t = void *;
-using hipStream_t = void *;
-using hipEvent_t = void *;
-
-constexpr hipError_t kHipSuccess = 0;
-constexpr int kHipMemcpyHostToDevice = 1;
-constexpr int kHipMemcpyDeviceToHost = 2;
-constexpr unsigned int kHipStreamNonBlocking = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
 constexpr uint32_t kMaxKernelElems = std::numeric_limits<uint32_t>::max() - 255u;
 
 void set_err(std::string *err, const std::string &msg)
@@ -64,32 +50,6 @@ bool is_dir_path(const std::string &p)
 {
 	struct stat st = {};
 	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
-}
-
-template <typename FnPtr> bool load_sym(void *dl, const char *name, FnPtr &out)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		std::fprintf(stderr, "HipSnacDecoderBackend: missing symbol '%s'\n", name);
-		out = nullptr;
-		return false;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
 }
 
 int decode_raw_to_f32(const SafetensorsRawTensor &rt, std::vector<float> &out, std::string *err)
@@ -396,15 +356,17 @@ struct ScratchBuf {
 class HipSnacDecoderBackend final : public SnacDecoderBackend
 {
 public:
-	HipSnacDecoderBackend()
+	explicit HipSnacDecoderBackend(HipRuntime *shared_rt = nullptr,
+	                               const HipRuntimeConfig *rt_cfg = nullptr)
+	    : shared_rt_(shared_rt), has_cfg_(rt_cfg != nullptr)
 	{
-		std::memset(&api_, 0, sizeof(api_));
-		std::memset(&fn_, 0, sizeof(fn_));
+		if (rt_cfg)
+			cfg_rt_ = *rt_cfg;
 	}
 
 	~HipSnacDecoderBackend() override
 	{
-		cleanup();
+		unload();
 	}
 
 	const char *name() const override
@@ -414,6 +376,10 @@ public:
 	bool is_ready() const override
 	{
 		return ready_;
+	}
+	size_t memory_bytes() const override
+	{
+		return dev_bytes_;
 	}
 	const SnacConfig &config() const override
 	{
@@ -430,7 +396,7 @@ public:
 
 	int init(const std::string &model_path, std::string *err) override
 	{
-		cleanup();
+		unload();
 		SnacConfig cfg;
 		SnacHostWeights hw;
 		int rc = load_host_weights(model_path, cfg, hw, err);
@@ -441,7 +407,7 @@ public:
 		if (rc == 0)
 			rc = upload_weights(hw, err);
 		if (rc != 0) {
-			cleanup();
+			unload();
 			return rc;
 		}
 
@@ -500,38 +466,14 @@ public:
 	}
 
 private:
-	struct Api {
-		void *dl;
-		hipError_t (*hipInit)(unsigned int);
-		hipError_t (*hipGetDeviceCount)(int *);
-		hipError_t (*hipSetDevice)(int);
-		hipError_t (*hipDeviceGetName)(char *, int, int);
-		hipError_t (*hipMalloc)(void **, size_t);
-		hipError_t (*hipFree)(void *);
-		hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t);
-		hipError_t (*hipModuleLoadData)(hipModule_t *, const void *);
-		hipError_t (*hipModuleUnload)(hipModule_t);
-		hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t, const char *);
-		hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, hipStream_t,
-		                                    void **, void **);
-		hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int);
-		hipError_t (*hipStreamDestroy)(hipStream_t);
-		hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int);
-		hipError_t (*hipEventDestroy)(hipEvent_t);
-		hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t);
-		hipError_t (*hipEventSynchronize)(hipEvent_t);
-	};
-
 	struct Fns {
-		hipFunction_t vq_embed;
-		hipFunction_t conv1d;
-		hipFunction_t conv_t1d;
-		hipFunction_t repeat_add;
-		hipFunction_t snake1d;
-		hipFunction_t noise_add;
-		hipFunction_t tanh;
+		hipFunction_t vq_embed = nullptr;
+		hipFunction_t conv1d = nullptr;
+		hipFunction_t conv_t1d = nullptr;
+		hipFunction_t repeat_add = nullptr;
+		hipFunction_t snake1d = nullptr;
+		hipFunction_t noise_add = nullptr;
+		hipFunction_t tanh = nullptr;
 	};
 
 	struct Alloc {
@@ -718,117 +660,29 @@ private:
 		                        err);
 	}
 
-	std::string resolve_lib_path() const
-	{
-		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(
-			    engine::hip_lib_candidates(engine::executable_dir()));
-		    !rel.empty()) {
-			return rel;
-		}
-		const char *macrdna_home = std::getenv("MACRDNA_HOME");
-		const char *home = std::getenv("HOME");
-		return engine::first_readable(engine::macrdna_hip_lib_candidates(
-			macrdna_home ? macrdna_home : "", home ? home : ""));
-	}
-
-	std::string resolve_code_path() const
-	{
-		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-			return std::string(env);
-		return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	}
-
 	int init_runtime(std::string *err)
 	{
-		const std::string lib = resolve_lib_path();
-		if (lib.empty()) {
-			set_err(err, "HipSnacDecoderBackend: could not locate libamdhip64.dylib "
-			             "(set CINDER_HIP_LIB)");
-			return -ENODEV;
-		}
-		void *dl = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-		if (!dl) {
-			set_err(err,
-			        std::string("HipSnacDecoderBackend: dlopen failed: ") + dlerror());
-			return -ENODEV;
-		}
-		Api a;
-		std::memset(&a, 0, sizeof(a));
-		a.dl = dl;
-		bool ok = true;
-		ok &= load_sym(dl, "hipInit", a.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount", a.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice", a.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName", a.hipDeviceGetName);
-		ok &= load_sym(dl, "hipMalloc", a.hipMalloc);
-		ok &= load_sym(dl, "hipFree", a.hipFree);
-		ok &= load_sym(dl, "hipMemcpyAsync", a.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipModuleLoadData", a.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload", a.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction", a.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel", a.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", a.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy", a.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags", a.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy", a.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord", a.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize", a.hipEventSynchronize);
-		if (!ok) {
-			dlclose(dl);
-			set_err(err, "HipSnacDecoderBackend: HIP runtime missing required symbols");
-			return -ENOSYS;
-		}
-		api_ = a;
-
-		int count = 0;
-		if (api_.hipInit(0u) != kHipSuccess ||
-		    api_.hipGetDeviceCount(&count) != kHipSuccess || count < 1) {
-			set_err(err, "HipSnacDecoderBackend: no HIP device available");
-			return -ENODEV;
-		}
-		if (api_.hipSetDevice(0) != kHipSuccess) {
-			set_err(err, "HipSnacDecoderBackend: hipSetDevice(0) failed");
-			return -EIO;
-		}
-		char dev_name[128];
-		std::memset(dev_name, 0, sizeof(dev_name));
-		(void)api_.hipDeviceGetName(dev_name, static_cast<int>(sizeof(dev_name)), 0);
-		if (api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking) != kHipSuccess ||
-		    !stream_ ||
-		    api_.hipEventCreateWithFlags(&event_, kHipEventDisableTiming) != kHipSuccess ||
-		    !event_) {
-			set_err(err, "HipSnacDecoderBackend: stream / event creation failed");
-			return -EIO;
-		}
-
-		const std::string code = resolve_code_path();
-		if (code.empty()) {
-			set_err(err, "HipSnacDecoderBackend: could not locate r9700_ops.hsaco (set "
-			             "CINDER_HSACO)");
-			return -ENOENT;
-		}
-		std::vector<uint8_t> bytes;
-		if (!read_binary_file(code, bytes)) {
-			set_err(err,
-			        "HipSnacDecoderBackend: failed reading code object '" + code + "'");
-			return -ENOENT;
-		}
-		const bool is_elf = bytes.size() >= 64u && bytes[0] == 0x7Fu && bytes[1] == 'E' &&
-		                    bytes[2] == 'L' && bytes[3] == 'F';
-		const bool is_bundle =
-			bytes.size() >= 64u &&
-			std::memcmp(bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		if (!is_elf && !is_bundle) {
-			set_err(err, "HipSnacDecoderBackend: invalid code-object header in '" +
-			                     code + "'");
-			return -EINVAL;
-		}
-		if (api_.hipModuleLoadData(&module_, bytes.data()) != kHipSuccess || !module_) {
-			set_err(err,
-			        "HipSnacDecoderBackend: module load failed for '" + code + "'");
-			return -EINVAL;
+		if (shared_rt_) {
+			if (!shared_rt_->ready()) {
+				set_err(err,
+				        "HipSnacDecoderBackend: borrowed HipRuntime not ready");
+				return -ENODEV;
+			}
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<HipRuntime>();
+			HipRuntimeConfig cfg;
+			if (has_cfg_) {
+				cfg = cfg_rt_;
+			} else {
+				cfg.require_memset = false;
+			}
+			const int rc = owned_rt_->init(cfg, err);
+			if (rc != 0) {
+				owned_rt_.reset();
+				return rc;
+			}
+			rt_ = owned_rt_.get();
 		}
 
 		struct Spec {
@@ -846,36 +700,27 @@ private:
 		};
 		for (const auto &spec : kSpecs) {
 			hipFunction_t &fn = fn_.*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess ||
-			    !fn) {
-				set_err(err, std::string("HipSnacDecoderBackend: code object "
-				                         "missing kernel '") +
-				                     spec.name + "'");
-				return -EINVAL;
-			}
+			const int rc = rt_->get_function(spec.name, &fn, err);
+			if (rc != 0)
+				return rc;
 		}
 		return 0;
 	}
 
 	int sync() const
 	{
-		if (!stream_ || !event_)
-			return -ENODEV;
-		if (api_.hipEventRecord(event_, stream_) != kHipSuccess ||
-		    api_.hipEventSynchronize(event_) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_ ? rt_->sync_stream(nullptr, nullptr) : -ENODEV;
 	}
 
 	void *alloc_dev(size_t bytes)
 	{
-		if (bytes == 0u)
+		if (bytes == 0u || !rt_)
 			return nullptr;
 		void *p = nullptr;
-		if (api_.hipMalloc(&p, bytes) != kHipSuccess || !p)
+		if (rt_->malloc_device(&p, bytes, nullptr) != 0 || !p)
 			return nullptr;
 		allocs_.push_back({p, bytes});
+		dev_bytes_ += bytes;
 		return p;
 	}
 
@@ -885,19 +730,27 @@ private:
 			return;
 		for (size_t i = 0u; i < allocs_.size(); ++i) {
 			if (allocs_[i].p == p) {
+				dev_bytes_ -= allocs_[i].bytes;
 				allocs_.erase(allocs_.begin() + static_cast<ptrdiff_t>(i));
 				break;
 			}
 		}
-		(void)api_.hipFree(p);
-		p = nullptr;
+		if (rt_ && rt_->ready())
+			rt_->free_device(p);
+		else
+			p = nullptr;
 	}
 
 	void free_all_device()
 	{
-		for (const auto &a : allocs_)
-			(void)api_.hipFree(a.p);
+		if (rt_ && rt_->ready()) {
+			for (const auto &a : allocs_) {
+				void *p = a.p;
+				rt_->free_device(p);
+			}
+		}
 		allocs_.clear();
+		dev_bytes_ = 0u;
 	}
 
 	void reset_scratch(ScratchBuf &b)
@@ -906,25 +759,15 @@ private:
 		b.cap = 0u;
 	}
 
-	void cleanup()
+public:
+	void unload() override
 	{
-		if (api_.dl) {
-			if (stream_ && event_)
-				(void)sync();
-			free_all_device();
-			if (module_)
-				(void)api_.hipModuleUnload(module_);
-			if (event_)
-				(void)api_.hipEventDestroy(event_);
-			if (stream_)
-				(void)api_.hipStreamDestroy(stream_);
-			dlclose(api_.dl);
-		}
-		std::memset(&api_, 0, sizeof(api_));
-		std::memset(&fn_, 0, sizeof(fn_));
-		module_ = nullptr;
-		event_ = nullptr;
-		stream_ = nullptr;
+		if (rt_ && rt_->ready())
+			(void)sync();
+		free_all_device();
+		rt_ = nullptr;
+		owned_rt_.reset();
+		fn_ = Fns{};
 		cfg_ = SnacConfig{};
 		ready_ = false;
 
@@ -946,17 +789,13 @@ private:
 		reset_scratch(d_noise_);
 		reset_scratch(d_pcm_);
 		host_noise_scratch_.clear();
+		dev_bytes_ = 0u;
 	}
 
+private:
 	int upload(void *dst, const void *src, size_t bytes)
 	{
-		if (bytes == 0u)
-			return 0;
-		if (api_.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream_) !=
-		    kHipSuccess) {
-			return -EIO;
-		}
-		return sync();
+		return rt_ ? rt_->copy_h2d_chunked(dst, src, bytes, nullptr, nullptr) : -ENODEV;
 	}
 
 	int upload_vec_f32(const std::vector<float> &v, DevVec &out, std::string *err,
@@ -1085,12 +924,10 @@ private:
 	int launch(hipFunction_t fn, unsigned int gx, unsigned int gy, unsigned int bx,
 	           Args... args)
 	{
+		if (!rt_)
+			return -ENODEV;
 		void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
-		if (api_.hipModuleLaunchKernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, stream_, params,
-		                               nullptr) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_->launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, params, nullptr, nullptr);
 	}
 
 	static unsigned int blocks_for(uint64_t n)
@@ -1180,9 +1017,8 @@ private:
 			return rc;
 		}
 
-		if (api_.hipMemcpyAsync(d_frames_.p, frames_7,
-		                        static_cast<size_t>(n_frames) * 7u * sizeof(int32_t),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
+		if (upload(d_frames_.p, frames_7,
+		           static_cast<size_t>(n_frames) * 7u * sizeof(int32_t)) != 0) {
 			set_err(err, "HipSnacDecoderBackend: frame upload failed");
 			return -EIO;
 		}
@@ -1195,9 +1031,8 @@ private:
 			std::normal_distribution<float> norm_dist(0.0f, 1.0f);
 			for (size_t i = 0u; i < total_noise_elems; ++i)
 				host_noise_scratch_[i] = norm_dist(rng);
-			if (api_.hipMemcpyAsync(d_noise_.p, host_noise_scratch_.data(),
-			                        total_noise_elems * sizeof(float),
-			                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
+			if (upload(d_noise_.p, host_noise_scratch_.data(),
+			           total_noise_elems * sizeof(float)) != 0) {
 				set_err(err, "HipSnacDecoderBackend: noise upload failed");
 				return -EIO;
 			}
@@ -1291,24 +1126,26 @@ private:
 		}
 
 		out_pcm_24k.resize(t_next);
-		if (api_.hipMemcpyAsync(out_pcm_24k.data(), d_pcm_.p,
-		                        static_cast<size_t>(t_next) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_pcm_24k.data(), d_pcm_.p,
+		                  static_cast<size_t>(t_next) * sizeof(float), nullptr,
+		                  nullptr) != 0) {
 			set_err(err, "HipSnacDecoderBackend: PCM D2H copy failed");
 			return -EIO;
 		}
 		return 0;
 	}
 
-	Api api_;
-	hipModule_t module_ = nullptr;
-	hipStream_t stream_ = nullptr;
-	hipEvent_t event_ = nullptr;
+	HipRuntime *shared_rt_ = nullptr;
+	bool has_cfg_ = false;
+	HipRuntimeConfig cfg_rt_{};
+	std::unique_ptr<HipRuntime> owned_rt_;
+	HipRuntime *rt_ = nullptr;
 	Fns fn_;
 
 	SnacConfig cfg_;
 	bool ready_ = false;
 	std::vector<Alloc> allocs_;
+	size_t dev_bytes_ = 0u;
 
 	std::array<DevVec, 3> codebooks_;
 	std::array<DevConv1dF32, 3> out_proj_;
@@ -1331,9 +1168,10 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<SnacDecoderBackend> create_hip_snac_decoder_backend()
+std::unique_ptr<SnacDecoderBackend> create_hip_snac_decoder_backend(HipRuntime *shared_rt,
+                                                                    const HipRuntimeConfig *rt_cfg)
 {
-	return std::make_unique<HipSnacDecoderBackend>();
+	return std::make_unique<HipSnacDecoderBackend>(shared_rt, rt_cfg);
 }
 
 } /* namespace cinder */

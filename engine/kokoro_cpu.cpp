@@ -16,6 +16,7 @@
 #include "quant_format.h"
 #include "safetensors_hf.h"
 #include "tts_backend.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -201,35 +202,8 @@ int load_single_voicepack_pt(const std::string &path, uint32_t expected_cols, Ko
 int materialize_rows(const ModelStore &store, const TensorView &tv, uint64_t rows, uint64_t cols,
                      std::vector<float> &dst, std::string *err)
 {
-	uint64_t total = 0u;
-	if (rows == 0u || cols == 0u || __builtin_mul_overflow(rows, cols, &total) ||
-	    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-		set_err(err, "Kokoro tensor element count overflow: " + tv.name);
-		return -EINVAL;
-	}
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle;
-	std::string lerr;
-	const int rc = store.materialize_bundle(tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + tv.name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	const int vrc = validate_materialized_weight_bundle(bundle, cols, rows);
-	if (vrc != 0) {
-		set_err(err, "invalid weight bundle on " + tv.name);
-		return vrc;
-	}
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; ++r)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			set_err(err, "non-finite weight in " + tv.name);
-			return -EINVAL;
-		}
-	}
-	return 0;
+	return materialize_f32_rows(store, tv, static_cast<size_t>(rows), static_cast<size_t>(cols),
+	                            dst, err);
 }
 
 int load_1d(const ModelStore &store, const std::string &name, uint64_t expected_len, bool optional,
@@ -249,31 +223,28 @@ int load_1d(const ModelStore &store, const std::string &name, uint64_t expected_
 	}
 	/* Handle [1, C, 1] or [C] uniformly */
 	if (tv->ndims == 1u)
-		return materialize_rows(store, *tv, 1u, expected_len, dst, err);
+		return materialize_f32_rows(store, *tv, 1u, static_cast<size_t>(expected_len), dst,
+		                            err);
 	if (tv->ndims == 3u && tv->dims[0] == 1u && tv->dims[2] == 1u &&
 	    tv->dims[1] == expected_len)
-		return materialize_rows(store, *tv, expected_len, 1u, dst, err);
+		return materialize_f32_rows(store, *tv, static_cast<size_t>(expected_len), 1u, dst,
+		                            err);
 	if (tv->ndims == 2u && tv->dims[0] == expected_len && tv->dims[1] == 1u)
-		return materialize_rows(store, *tv, 1u, expected_len, dst, err);
-	return materialize_rows(store, *tv, tv->nelements() / tv->dims[0], tv->dims[0], dst, err);
+		return materialize_f32_rows(store, *tv, 1u, static_cast<size_t>(expected_len), dst,
+		                            err);
+	return materialize_f32_rows(store, *tv, static_cast<size_t>(tv->nelements() / tv->dims[0]),
+	                            static_cast<size_t>(tv->dims[0]), dst, err);
 }
 
 int load_2d(const ModelStore &store, const std::string &name, uint64_t rows, uint64_t cols,
             bool optional, std::vector<float> &dst, std::string *err)
 {
-	dst.clear();
-	const TensorView *tv = store.find_tensor(name);
-	if (!tv) {
-		if (optional)
-			return 0;
-		set_err(err, "missing Kokoro tensor: " + name);
-		return -ENOENT;
+	if (optional && !store.find_tensor(name)) {
+		dst.clear();
+		return 0;
 	}
-	if (tv->ndims != 2u || tv->dims[1] != rows || tv->dims[0] != cols) {
-		set_err(err, "Kokoro 2D tensor " + name + " shape mismatch");
-		return -EINVAL;
-	}
-	return materialize_rows(store, *tv, rows, cols, dst, err);
+	return load_f32_2d(store, name, static_cast<size_t>(rows), static_cast<size_t>(cols), dst,
+	                   err);
 }
 
 int load_linear(const ModelStore &store, const std::string &prefix, uint32_t out_dim,
@@ -1074,6 +1045,143 @@ public:
 	bool is_ready() const override
 	{
 		return ready_;
+	}
+
+	size_t memory_bytes() const override
+	{
+		if (!ready_)
+			return 0u;
+		size_t n = bert_word_emb_.size() + bert_pos_emb_.size() + bert_toktype_emb_.size() +
+		           bert_emb_ln_w_.size() + bert_emb_ln_b_.size() + bert_attn_ln_w_.size() +
+		           bert_attn_ln_b_.size() + bert_full_ln_w_.size() +
+		           bert_full_ln_b_.size() + te_emb_.size() + gen_conv_post_.weight.size() +
+		           gen_conv_post_.bias.size();
+		auto add_lin = [&n](const TtsLinearF32 &l) {
+			n += l.weight.size() + l.bias.size();
+		};
+		auto add_c1d = [&n](const TtsConv1dF32 &c) {
+			n += c.weight.size() + c.bias.size();
+		};
+		auto add_ct1d = [&n](const TtsConvTranspose1dF32 &c) {
+			n += c.weight.size() + c.bias.size();
+		};
+		auto add_lstm = [&n](const BiLstmWeights &l) {
+			n += l.fwd.w_ih.size() + l.fwd.w_hh.size() + l.fwd.bias.size() +
+			     l.bwd.w_ih.size() + l.bwd.w_hh.size() + l.bwd.bias.size();
+		};
+		auto add_adain = [&](const AdaLayerNormWeights &a) { add_lin(a.fc); };
+		auto add_res = [&](const AdainResBlkWeights &r) {
+			add_c1d(r.conv1);
+			add_c1d(r.conv2);
+			add_c1d(r.conv1x1);
+			add_adain(r.norm1);
+			add_adain(r.norm2);
+			n += r.pool.weight.size() + r.pool.bias.size();
+		};
+		auto add_res1 = [&](const AdaINResBlock1Weights &r) {
+			for (int i = 0; i < 3; ++i) {
+				add_c1d(r.convs1[i]);
+				add_c1d(r.convs2[i]);
+				add_adain(r.adain1[i]);
+				add_adain(r.adain2[i]);
+				n += r.alpha1[i].size() + r.alpha2[i].size();
+			}
+		};
+		add_lin(bert_map_in_);
+		add_lin(bert_q_);
+		add_lin(bert_k_);
+		add_lin(bert_v_);
+		add_lin(bert_dense_);
+		add_lin(bert_ffn_);
+		add_lin(bert_ffn_out_);
+		add_lin(bert_encoder_);
+		for (const auto &c : te_cnn_)
+			add_c1d(c);
+		for (const auto &v : te_ln_w_)
+			n += v.size();
+		for (const auto &v : te_ln_b_)
+			n += v.size();
+		add_lstm(te_lstm_);
+		for (int i = 0; i < 3; ++i) {
+			add_lstm(dur_lstms_[i]);
+			add_adain(dur_adaln_[i]);
+		}
+		add_lstm(pred_lstm_);
+		add_lin(dur_proj_);
+		add_lstm(pred_shared_);
+		for (int i = 0; i < 3; ++i) {
+			add_res(f0_blks_[i]);
+			add_res(n_blks_[i]);
+		}
+		add_c1d(f0_proj_);
+		add_c1d(n_proj_);
+		add_c1d(dec_f0_conv_);
+		add_c1d(dec_n_conv_);
+		add_c1d(dec_asr_res_);
+		add_res(dec_encode_);
+		for (int i = 0; i < 4; ++i)
+			add_res(dec_decode_[i]);
+		add_lin(gen_source_linear_);
+		for (const auto &u : gen_ups_)
+			add_ct1d(u);
+		for (const auto &c : gen_noise_convs_)
+			add_c1d(c);
+		for (const auto &r : gen_noise_res_)
+			add_res1(r);
+		for (const auto &r : gen_resblocks_)
+			add_res1(r);
+		return n * sizeof(float);
+	}
+
+	void unload() override
+	{
+		ready_ = false;
+		cfg_ = KokoroConfig{};
+		bert_word_emb_.clear();
+		bert_pos_emb_.clear();
+		bert_toktype_emb_.clear();
+		bert_emb_ln_w_.clear();
+		bert_emb_ln_b_.clear();
+		bert_map_in_ = TtsLinearF32{};
+		bert_q_ = TtsLinearF32{};
+		bert_k_ = TtsLinearF32{};
+		bert_v_ = TtsLinearF32{};
+		bert_dense_ = TtsLinearF32{};
+		bert_attn_ln_w_.clear();
+		bert_attn_ln_b_.clear();
+		bert_ffn_ = TtsLinearF32{};
+		bert_ffn_out_ = TtsLinearF32{};
+		bert_full_ln_w_.clear();
+		bert_full_ln_b_.clear();
+		bert_encoder_ = TtsLinearF32{};
+		te_emb_.clear();
+		te_cnn_.clear();
+		te_ln_w_.clear();
+		te_ln_b_.clear();
+		te_lstm_ = BiLstmWeights{};
+		for (int i = 0; i < 3; ++i) {
+			dur_lstms_[i] = BiLstmWeights{};
+			dur_adaln_[i] = AdaLayerNormWeights{};
+			f0_blks_[i] = AdainResBlkWeights{};
+			n_blks_[i] = AdainResBlkWeights{};
+		}
+		pred_lstm_ = BiLstmWeights{};
+		dur_proj_ = TtsLinearF32{};
+		pred_shared_ = BiLstmWeights{};
+		f0_proj_ = TtsConv1dF32{};
+		n_proj_ = TtsConv1dF32{};
+		dec_f0_conv_ = TtsConv1dF32{};
+		dec_n_conv_ = TtsConv1dF32{};
+		dec_asr_res_ = TtsConv1dF32{};
+		dec_encode_ = AdainResBlkWeights{};
+		for (int i = 0; i < 4; ++i)
+			dec_decode_[i] = AdainResBlkWeights{};
+		gen_source_linear_ = TtsLinearF32{};
+		gen_ups_.clear();
+		gen_noise_convs_.clear();
+		gen_noise_res_.clear();
+		gen_resblocks_.clear();
+		gen_conv_post_ = TtsConv1dF32{};
 	}
 
 	int init(const ModelStore &store, const KokoroConfig &cfg, std::string *err) override

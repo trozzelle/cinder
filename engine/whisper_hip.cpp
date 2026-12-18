@@ -13,20 +13,18 @@
 
 #include "whisper_backend.h"
 
-#include "artifact_paths.h"
+#include "hip_runtime.h"
 
 #include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <cstdint>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cinder
@@ -34,17 +32,8 @@ namespace cinder
 namespace
 {
 
-using hipError_t = int;
-using hipModule_t = void *;
 using hipFunction_t = void *;
-using hipStream_t = void *;
-using hipEvent_t = void *;
 
-constexpr hipError_t kHipSuccess = 0;
-constexpr int kHipMemcpyHostToDevice = 1;
-constexpr int kHipMemcpyDeviceToHost = 2;
-constexpr unsigned int kHipStreamNonBlocking = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
 constexpr uint32_t kWhisperMaxHeadDim = 256u; /* WH_ATTN_MAX_HEAD_DIM of whisper_ops.hip */
 
 void set_err(std::string *err, const std::string &msg)
@@ -56,32 +45,6 @@ void set_err(std::string *err, const std::string &msg)
 uint16_t f32_to_f16_bits(float v)
 {
 	return std::bit_cast<uint16_t>(static_cast<_Float16>(v));
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
-}
-
-template <typename FnPtr> bool load_sym(void *dl, const char *name, FnPtr &out)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		std::fprintf(stderr, "HipWhisperBackend: missing symbol '%s'\n", name);
-		out = nullptr;
-		return false;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
 }
 
 struct DevMat {
@@ -140,9 +103,17 @@ struct ScratchBuf {
 class HipWhisperBackend final : public WhisperBackend
 {
 public:
+	explicit HipWhisperBackend(HipRuntime *shared_rt = nullptr,
+	                           const HipRuntimeConfig *rt_cfg = nullptr)
+	    : shared_rt_(shared_rt), has_cfg_(rt_cfg != nullptr)
+	{
+		if (rt_cfg)
+			cfg_rt_ = *rt_cfg;
+	}
+
 	~HipWhisperBackend() override
 	{
-		cleanup();
+		unload();
 	}
 
 	const char *name() const override
@@ -150,9 +121,14 @@ public:
 		return "hip";
 	}
 
+	size_t memory_bytes() const override
+	{
+		return dev_bytes_;
+	}
+
 	int init(const ModelStore &store, const WhisperConfig &cfg, std::string *err) override
 	{
-		cleanup();
+		unload();
 		if (!cfg.valid()) {
 			set_err(err, "HipWhisperBackend: invalid WhisperConfig");
 			return -EINVAL;
@@ -175,7 +151,7 @@ public:
 		if (rc == 0)
 			rc = allocate_persistent_buffers(cfg, err);
 		if (rc != 0) {
-			cleanup();
+			unload();
 			return rc;
 		}
 
@@ -261,276 +237,19 @@ public:
 		return 0;
 	}
 
-	int debug_copy_encoder_hidden(std::vector<float> &out, std::string *err) const override
+	void unload() override
 	{
-		if (!initialized_ || enc_frames_ == 0u || !enc_hidden_.p) {
-			set_err(err, "HipWhisperBackend: no encoded mel window");
-			return -EINVAL;
-		}
-		const size_t total = static_cast<size_t>(enc_frames_) * cfg_.d_model;
-		out.resize(total);
-		if (api_.hipMemcpyAsync(out.data(), enc_hidden_.p, total * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess ||
-		    sync() != 0) {
-			out.clear();
-			set_err(err, "HipWhisperBackend: failed copying encoder hidden states");
-			return -EIO;
-		}
-		return 0;
-	}
-
-private:
-	struct Api {
-		void *dl = nullptr;
-		hipError_t (*hipInit)(unsigned int) = nullptr;
-		hipError_t (*hipGetDeviceCount)(int *) = nullptr;
-		hipError_t (*hipSetDevice)(int) = nullptr;
-		hipError_t (*hipDeviceGetName)(char *, int, int) = nullptr;
-		hipError_t (*hipMalloc)(void **, size_t) = nullptr;
-		hipError_t (*hipFree)(void *) = nullptr;
-		hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int,
-		                             hipStream_t) = nullptr;
-		hipError_t (*hipMemsetAsync)(void *, int, size_t, hipStream_t) = nullptr;
-		hipError_t (*hipModuleLoadData)(hipModule_t *, const void *) = nullptr;
-		hipError_t (*hipModuleUnload)(hipModule_t) = nullptr;
-		hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t,
-		                                   const char *) = nullptr;
-		hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, hipStream_t,
-		                                    void **, void **) = nullptr;
-		hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int) = nullptr;
-		hipError_t (*hipStreamDestroy)(hipStream_t) = nullptr;
-		hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int) = nullptr;
-		hipError_t (*hipEventDestroy)(hipEvent_t) = nullptr;
-		hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
-		hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
-	};
-
-	struct Fns {
-		hipFunction_t conv1d_gelu = nullptr;
-		hipFunction_t add_pos = nullptr;
-		hipFunction_t embed_tokens = nullptr;
-		hipFunction_t layernorm = nullptr;
-		hipFunction_t gemm_bias = nullptr;
-		hipFunction_t gemv_bias = nullptr;
-		hipFunction_t mha_encoder = nullptr;
-		hipFunction_t mha_self_causal = nullptr;
-		hipFunction_t mha_cross = nullptr;
-		hipFunction_t lm_head = nullptr;
-	};
-
-	struct Alloc {
-		void *p = nullptr;
-		size_t bytes = 0u;
-	};
-
-	std::string resolve_lib_path() const
-	{
-		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(
-			    engine::hip_lib_candidates(engine::executable_dir()));
-		    !rel.empty()) {
-			return rel;
-		}
-		const char *macrdna_home = std::getenv("MACRDNA_HOME");
-		const char *home = std::getenv("HOME");
-		return engine::first_readable(engine::macrdna_hip_lib_candidates(
-			macrdna_home ? macrdna_home : "", home ? home : ""));
-	}
-
-	std::string resolve_code_path() const
-	{
-		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-			return std::string(env);
-		return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	}
-
-	int init_runtime(std::string *err)
-	{
-		const std::string lib = resolve_lib_path();
-		if (lib.empty()) {
-			set_err(err, "HipWhisperBackend: could not locate libamdhip64.dylib (set "
-			             "CINDER_HIP_LIB)");
-			return -ENODEV;
-		}
-		void *dl = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-		if (!dl) {
-			set_err(err, std::string("HipWhisperBackend: dlopen failed: ") + dlerror());
-			return -ENODEV;
-		}
-		Api a{};
-		a.dl = dl;
-		bool ok = true;
-		ok &= load_sym(dl, "hipInit", a.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount", a.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice", a.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName", a.hipDeviceGetName);
-		ok &= load_sym(dl, "hipMalloc", a.hipMalloc);
-		ok &= load_sym(dl, "hipFree", a.hipFree);
-		ok &= load_sym(dl, "hipMemcpyAsync", a.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipMemsetAsync", a.hipMemsetAsync);
-		ok &= load_sym(dl, "hipModuleLoadData", a.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload", a.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction", a.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel", a.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", a.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy", a.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags", a.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy", a.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord", a.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize", a.hipEventSynchronize);
-		if (!ok) {
-			dlclose(dl);
-			set_err(err, "HipWhisperBackend: HIP runtime is missing required symbols");
-			return -ENOSYS;
-		}
-		api_ = a;
-
-		int count = 0;
-		if (api_.hipInit(0u) != kHipSuccess ||
-		    api_.hipGetDeviceCount(&count) != kHipSuccess || count < 1) {
-			set_err(err, "HipWhisperBackend: no HIP device available");
-			return -ENODEV;
-		}
-		if (api_.hipSetDevice(0) != kHipSuccess) {
-			set_err(err, "HipWhisperBackend: hipSetDevice(0) failed");
-			return -EIO;
-		}
-		char name[128] = {};
-		(void)api_.hipDeviceGetName(name, static_cast<int>(sizeof(name)), 0);
-		if (api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking) != kHipSuccess ||
-		    !stream_ ||
-		    api_.hipEventCreateWithFlags(&event_, kHipEventDisableTiming) != kHipSuccess ||
-		    !event_) {
-			set_err(err, "HipWhisperBackend: stream / event creation failed");
-			return -EIO;
-		}
-
-		const std::string code = resolve_code_path();
-		if (code.empty()) {
-			set_err(err, "HipWhisperBackend: could not locate r9700_ops.hsaco (set "
-			             "CINDER_HSACO)");
-			return -ENOENT;
-		}
-		std::vector<uint8_t> bytes;
-		if (!read_binary_file(code, bytes)) {
-			set_err(err,
-			        "HipWhisperBackend: failed reading code object '" + code + "'");
-			return -ENOENT;
-		}
-		const bool is_elf = bytes.size() >= 64u && bytes[0] == 0x7Fu && bytes[1] == 'E' &&
-		                    bytes[2] == 'L' && bytes[3] == 'F';
-		const bool is_bundle =
-			bytes.size() >= 64u &&
-			std::memcmp(bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		if (!is_elf && !is_bundle) {
-			set_err(err,
-			        "HipWhisperBackend: invalid code-object header in '" + code + "'");
-			return -EINVAL;
-		}
-		if (api_.hipModuleLoadData(&module_, bytes.data()) != kHipSuccess || !module_) {
-			set_err(err, "HipWhisperBackend: module load failed for '" + code + "'");
-			return -EINVAL;
-		}
-
-		struct Spec {
-			const char *name;
-			hipFunction_t Fns::*slot;
-		};
-		static const Spec kSpecs[] = {
-			{"whisper_conv1d_gelu_f16", &Fns::conv1d_gelu},
-			{"whisper_add_pos_f16", &Fns::add_pos},
-			{"whisper_embed_tokens_f16", &Fns::embed_tokens},
-			{"whisper_layernorm_f16", &Fns::layernorm},
-			{"whisper_gemm_bias_f16", &Fns::gemm_bias},
-			{"whisper_gemv_bias_f16", &Fns::gemv_bias},
-			{"whisper_mha_encoder_f16", &Fns::mha_encoder},
-			{"whisper_mha_self_causal_f16", &Fns::mha_self_causal},
-			{"whisper_mha_cross_f16", &Fns::mha_cross},
-			{"whisper_lm_head_f16", &Fns::lm_head},
-		};
-		for (const auto &spec : kSpecs) {
-			hipFunction_t &fn = fn_.*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess ||
-			    !fn) {
-				set_err(err,
-				        std::string(
-						"HipWhisperBackend: code object missing kernel '") +
-				                spec.name + "'");
-				return -EINVAL;
-			}
-		}
-		return 0;
-	}
-
-	int sync() const
-	{
-		if (!stream_ || !event_)
-			return -ENODEV;
-		if (api_.hipEventRecord(event_, stream_) != kHipSuccess ||
-		    api_.hipEventSynchronize(event_) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
-	}
-
-	void *alloc_dev(size_t bytes)
-	{
-		if (bytes == 0u)
-			return nullptr;
-		void *p = nullptr;
-		if (api_.hipMalloc(&p, bytes) != kHipSuccess || !p)
-			return nullptr;
-		allocs_.push_back({p, bytes});
-		return p;
-	}
-
-	void free_dev(void *&p)
-	{
-		if (!p)
-			return;
-		for (size_t i = 0u; i < allocs_.size(); ++i) {
-			if (allocs_[i].p == p) {
-				allocs_.erase(allocs_.begin() + static_cast<ptrdiff_t>(i));
-				break;
-			}
-		}
-		(void)api_.hipFree(p);
-		p = nullptr;
-	}
-
-	void free_all_device()
-	{
-		for (const auto &a : allocs_)
-			(void)api_.hipFree(a.p);
-		allocs_.clear();
-	}
-
-	void cleanup()
-	{
-		if (api_.dl) {
-			if (stream_ && event_)
-				(void)sync();
-			free_all_device();
-			if (module_)
-				(void)api_.hipModuleUnload(module_);
-			if (event_)
-				(void)api_.hipEventDestroy(event_);
-			if (stream_)
-				(void)api_.hipStreamDestroy(stream_);
-			dlclose(api_.dl);
-		}
-		api_ = Api{};
-		module_ = nullptr;
-		event_ = nullptr;
-		stream_ = nullptr;
+		if (rt_ && rt_->ready())
+			(void)sync();
+		free_all_device();
+		rt_ = nullptr;
+		owned_rt_.reset();
 		fn_ = Fns{};
 		cfg_ = WhisperConfig{};
 		initialized_ = false;
 		enc_frames_ = 0u;
 		lm_head_tied_ = true;
+		dev_bytes_ = 0u;
 		conv1_w_ = DevMat{};
 		conv1_b_ = DevVec{};
 		conv2_w_ = DevMat{};
@@ -568,14 +287,135 @@ private:
 		dec_logits_ = ScratchBuf{};
 	}
 
+	int debug_copy_encoder_hidden(std::vector<float> &out, std::string *err) const override
+	{
+		if (!initialized_ || enc_frames_ == 0u || !enc_hidden_.p) {
+			set_err(err, "HipWhisperBackend: no encoded mel window");
+			return -EINVAL;
+		}
+		const size_t total = static_cast<size_t>(enc_frames_) * cfg_.d_model;
+		out.resize(total);
+		if (!rt_ || rt_->copy_d2h(out.data(), enc_hidden_.p, total * sizeof(float), nullptr,
+		                          err) != 0) {
+			out.clear();
+			set_err(err, "HipWhisperBackend: failed copying encoder hidden states");
+			return -EIO;
+		}
+		return 0;
+	}
+
+private:
+	struct Fns {
+		hipFunction_t conv1d_gelu = nullptr;
+		hipFunction_t add_pos = nullptr;
+		hipFunction_t embed_tokens = nullptr;
+		hipFunction_t layernorm = nullptr;
+		hipFunction_t gemm_bias = nullptr;
+		hipFunction_t gemv_bias = nullptr;
+		hipFunction_t mha_encoder = nullptr;
+		hipFunction_t mha_self_causal = nullptr;
+		hipFunction_t mha_cross = nullptr;
+		hipFunction_t lm_head = nullptr;
+	};
+
+	struct Alloc {
+		void *p = nullptr;
+		size_t bytes = 0u;
+	};
+
+	int init_runtime(std::string *err)
+	{
+		if (shared_rt_) {
+			if (!shared_rt_->ready()) {
+				set_err(err, "HipWhisperBackend: borrowed HipRuntime not ready");
+				return -ENODEV;
+			}
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<HipRuntime>();
+			const int rc =
+				owned_rt_->init(has_cfg_ ? cfg_rt_ : HipRuntimeConfig{}, err);
+			if (rc != 0) {
+				owned_rt_.reset();
+				return rc;
+			}
+			rt_ = owned_rt_.get();
+		}
+
+		struct Spec {
+			const char *name;
+			hipFunction_t Fns::*slot;
+		};
+		static const Spec kSpecs[] = {
+			{"whisper_conv1d_gelu_f16", &Fns::conv1d_gelu},
+			{"whisper_add_pos_f16", &Fns::add_pos},
+			{"whisper_embed_tokens_f16", &Fns::embed_tokens},
+			{"whisper_layernorm_f16", &Fns::layernorm},
+			{"whisper_gemm_bias_f16", &Fns::gemm_bias},
+			{"whisper_gemv_bias_f16", &Fns::gemv_bias},
+			{"whisper_mha_encoder_f16", &Fns::mha_encoder},
+			{"whisper_mha_self_causal_f16", &Fns::mha_self_causal},
+			{"whisper_mha_cross_f16", &Fns::mha_cross},
+			{"whisper_lm_head_f16", &Fns::lm_head},
+		};
+		for (const auto &spec : kSpecs) {
+			hipFunction_t &fn = fn_.*(spec.slot);
+			const int rc = rt_->get_function(spec.name, &fn, err);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	int sync() const
+	{
+		return rt_ ? rt_->sync_stream(nullptr, nullptr) : -ENODEV;
+	}
+
+	void *alloc_dev(size_t bytes)
+	{
+		if (bytes == 0u || !rt_)
+			return nullptr;
+		void *p = nullptr;
+		if (rt_->malloc_device(&p, bytes, nullptr) != 0 || !p)
+			return nullptr;
+		allocs_.push_back({p, bytes});
+		dev_bytes_ += bytes;
+		return p;
+	}
+
+	void free_dev(void *&p)
+	{
+		if (!p)
+			return;
+		for (size_t i = 0u; i < allocs_.size(); ++i) {
+			if (allocs_[i].p == p) {
+				dev_bytes_ -= allocs_[i].bytes;
+				allocs_.erase(allocs_.begin() + static_cast<ptrdiff_t>(i));
+				break;
+			}
+		}
+		if (rt_ && rt_->ready())
+			rt_->free_device(p);
+		else
+			p = nullptr;
+	}
+
+	void free_all_device()
+	{
+		if (rt_ && rt_->ready()) {
+			for (const auto &a : allocs_) {
+				void *p = a.p;
+				rt_->free_device(p);
+			}
+		}
+		allocs_.clear();
+		dev_bytes_ = 0u;
+	}
+
 	int upload(void *dst, const void *src, size_t bytes)
 	{
-		if (bytes == 0u)
-			return 0;
-		if (api_.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream_) !=
-		    kHipSuccess)
-			return -EIO;
-		return sync();
+		return rt_ ? rt_->copy_h2d_chunked(dst, src, bytes, nullptr, nullptr) : -ENODEV;
 	}
 
 	int upload_vec(const std::vector<float> &v, DevVec &out, std::string *err, const char *what)
@@ -789,11 +629,13 @@ private:
 
 	int reset_decoder_kv_locked()
 	{
+		if (!rt_)
+			return -ENODEV;
 		const size_t bytes = static_cast<size_t>(cfg_.max_target_positions) * cfg_.d_model *
 		                     sizeof(float);
 		for (uint32_t l = 0u; l < cfg_.decoder_layers; ++l) {
-			if (api_.hipMemsetAsync(self_k_[l].p, 0, bytes, stream_) != kHipSuccess ||
-			    api_.hipMemsetAsync(self_v_[l].p, 0, bytes, stream_) != kHipSuccess) {
+			if (rt_->memset_async(self_k_[l].p, 0, bytes, nullptr, nullptr) != 0 ||
+			    rt_->memset_async(self_v_[l].p, 0, bytes, nullptr, nullptr) != 0) {
 				return -EIO;
 			}
 		}
@@ -805,11 +647,7 @@ private:
 	           Args... args)
 	{
 		void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
-		if (api_.hipModuleLaunchKernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, stream_, params,
-		                               nullptr) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_->launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, params, nullptr, nullptr);
 	}
 
 	static unsigned int blocks_for(uint64_t n)
@@ -1074,25 +912,27 @@ private:
 		}
 
 		out_logits.resize(cfg_.vocab_size);
-		if (api_.hipMemcpyAsync(out_logits.data(), dec_logits_.p,
-		                        static_cast<size_t>(cfg_.vocab_size) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (!rt_ || rt_->copy_d2h(out_logits.data(), dec_logits_.p,
+		                          static_cast<size_t>(cfg_.vocab_size) * sizeof(float),
+		                          nullptr, err) != 0) {
 			set_err(err, "HipWhisperBackend: logits D2H copy failed");
 			return -EIO;
 		}
 		return 0;
 	}
 
-	Api api_{};
-	hipModule_t module_ = nullptr;
-	hipStream_t stream_ = nullptr;
-	hipEvent_t event_ = nullptr;
+	HipRuntime *shared_rt_ = nullptr;
+	bool has_cfg_ = false;
+	HipRuntimeConfig cfg_rt_{};
+	std::unique_ptr<HipRuntime> owned_rt_;
+	HipRuntime *rt_ = nullptr;
 	Fns fn_{};
 
 	WhisperConfig cfg_{};
 	bool initialized_ = false;
 	uint32_t enc_frames_ = 0u;
 	bool lm_head_tied_ = true;
+	size_t dev_bytes_ = 0u;
 	std::vector<Alloc> allocs_;
 
 	DevMat conv1_w_;
@@ -1138,9 +978,10 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<WhisperBackend> create_hip_whisper_backend()
+std::unique_ptr<WhisperBackend> create_hip_whisper_backend(HipRuntime *shared_rt,
+                                                           const HipRuntimeConfig *rt_cfg)
 {
-	return std::make_unique<HipWhisperBackend>();
+	return std::make_unique<HipWhisperBackend>(shared_rt, rt_cfg);
 }
 
 } /* namespace cinder */

@@ -8,6 +8,7 @@
 #define CINDER_ENGINE_SNAC_DECODER_BACKEND_H
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -15,6 +16,10 @@
 
 namespace cinder
 {
+
+class MetalRuntime;
+class HipRuntime;
+struct HipRuntimeConfig;
 
 struct SnacConfig {
 	uint32_t sampling_rate = 24000u;
@@ -65,12 +70,14 @@ public:
 
 	virtual const char *name() const = 0;
 	virtual bool is_ready() const = 0;
+	virtual size_t memory_bytes() const = 0;
 	virtual const SnacConfig &config() const = 0;
 	virtual uint32_t output_sample_rate() const = 0;
 	virtual uint32_t samples_per_frame() const = 0;
 
 	/* Load SNAC 24 kHz weights from `model_path` (directory containing model.safetensors or .safetensors file). */
 	virtual int init(const std::string &model_path, std::string *err = nullptr) = 0;
+	virtual void unload() = 0;
 
 	/*
 	 * Decode `n_frames * 7` raw SNAC codebook indices (each in `[0, codebook_size)`)
@@ -92,8 +99,11 @@ int snac_resolve_model_path(const std::string &explicit_path, const std::string 
                             std::string &out_path, std::string *err = nullptr);
 
 std::unique_ptr<SnacDecoderBackend> create_cpu_snac_decoder_backend();
-std::unique_ptr<SnacDecoderBackend> create_metal_snac_decoder_backend();
-std::unique_ptr<SnacDecoderBackend> create_hip_snac_decoder_backend();
+std::unique_ptr<SnacDecoderBackend>
+create_metal_snac_decoder_backend(MetalRuntime *shared_rt = nullptr);
+std::unique_ptr<SnacDecoderBackend>
+create_hip_snac_decoder_backend(HipRuntime *shared_rt = nullptr,
+                                const HipRuntimeConfig *rt_cfg = nullptr);
 
 } /* namespace cinder */
 

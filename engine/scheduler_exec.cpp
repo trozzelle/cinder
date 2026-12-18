@@ -9,6 +9,8 @@
  */
 
 #include "scheduler.h"
+#include "hip_runtime.h"
+#include "metal_runtime.h"
 #include "prediction_cursor.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
@@ -8388,11 +8390,17 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 			PreprocessedImage pre;
 			auto fresh = std::make_shared<VisionOutput>();
 			int rc;
+			std::function<void()> on_heartbeat;
+			if (item.on_prefill_progress) {
+				const auto &cb = item.on_prefill_progress;
+				on_heartbeat = [&cb]() { cb(0u, 0u, 0u); };
+			}
 			{
 				std::lock_guard<std::mutex> lk(vision_encode_mu_);
 				rc = preprocess_fn(pre, &verr);
 				if (rc == 0)
-					rc = vision_backend_->encode(pre, *fresh, &verr);
+					rc = vision_backend_->encode(pre, *fresh, &verr,
+					                             on_heartbeat);
 			}
 			if (rc != 0) {
 				set_err(err, "vision encode failed: " + verr);
@@ -8723,10 +8731,16 @@ int DualGpuEngine::prepare_audio_vlm_request(BatchSubmitItem &item, std::string 
 				std::string aerr;
 				auto fresh = std::make_shared<AudioVlmOutput>();
 				int rc = 0;
+				std::function<void()> on_heartbeat;
+				if (item.on_prefill_progress) {
+					const auto &cb = item.on_prefill_progress;
+					on_heartbeat = [&cb]() { cb(0u, 0u, 0u); };
+				}
 				{
 					std::lock_guard<std::mutex> lk(audio_encode_mu_);
-					rc = audio_vlm_backend_->encode(
-						au.pcm.data(), au.pcm.size(), *fresh, &aerr);
+					rc = audio_vlm_backend_->encode(au.pcm.data(),
+					                                au.pcm.size(), *fresh,
+					                                &aerr, on_heartbeat);
 				}
 				if (rc != 0) {
 					set_err(err, "audio_vlm encode failed: " + aerr);

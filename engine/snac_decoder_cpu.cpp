@@ -458,6 +458,43 @@ public:
 	{
 		return ready_;
 	}
+	size_t memory_bytes() const override
+	{
+		if (!ready_)
+			return 0u;
+		size_t n = stem_conv0_.weight.size() + stem_conv0_.bias.size() +
+		           stem_conv1_.weight.size() + stem_conv1_.bias.size() +
+		           head_alpha_.size() + head_conv_.weight.size() + head_conv_.bias.size();
+		for (size_t q = 0u; q < 3u; ++q) {
+			n += codebooks_[q].size() + out_proj_[q].weight.size() +
+			     out_proj_[q].bias.size();
+		}
+		for (const auto &b : blocks_) {
+			n += b.snake_alpha.size() + b.conv_t.weight.size() + b.conv_t.bias.size() +
+			     b.noise_linear.weight.size() + b.noise_linear.bias.size();
+			for (int u = 0; u < 3; ++u) {
+				n += b.res[u].act1_alpha.size() + b.res[u].conv1.weight.size() +
+				     b.res[u].conv1.bias.size() + b.res[u].act2_alpha.size() +
+				     b.res[u].conv2.weight.size() + b.res[u].conv2.bias.size();
+			}
+		}
+		return n * sizeof(float);
+	}
+	void unload() override
+	{
+		ready_ = false;
+		cfg_ = SnacConfig{};
+		for (size_t q = 0u; q < 3u; ++q) {
+			codebooks_[q].clear();
+			out_proj_[q] = TtsConv1dF32{};
+		}
+		stem_conv0_ = TtsConv1dF32{};
+		stem_conv1_ = TtsConv1dF32{};
+		for (auto &b : blocks_)
+			b = SnacDecoderBlockWeights{};
+		head_alpha_.clear();
+		head_conv_ = TtsConv1dF32{};
+	}
 	const SnacConfig &config() const override
 	{
 		return cfg_;

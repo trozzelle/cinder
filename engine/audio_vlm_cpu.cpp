@@ -11,6 +11,7 @@
 
 #include "audio_mel.h"
 #include "quant_format.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -89,41 +90,6 @@ inline float gelu_exact_f32(float x)
 
 /* ---- ADR 0002 ModelStore materialization helpers ---- */
 
-int materialize_rows(const ModelStore &store, const TensorView &tv, uint64_t rows, uint64_t cols,
-                     std::vector<float> &dst, std::string *err)
-{
-	uint64_t total = 0u;
-	if (rows == 0u || cols == 0u || __builtin_mul_overflow(rows, cols, &total) ||
-	    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-		set_err(err, "audio_vlm tensor " + tv.name + " element count overflow");
-		return -EINVAL;
-	}
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle;
-	std::string lerr;
-	const int rc = store.materialize_bundle(tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + tv.name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	const int vrc = validate_materialized_weight_bundle(bundle, cols, rows);
-	if (vrc != 0) {
-		set_err(err, "invalid weight bundle layout on " + tv.name);
-		return vrc;
-	}
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; ++r)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			set_err(err, "audio_vlm tensor " + tv.name + " contains non-finite values");
-			dst.clear();
-			return -EINVAL;
-		}
-	}
-	return 0;
-}
-
 int load_scalar_opt(const ModelStore &store, const std::string &name, bool &present, float &val,
                     std::string *err)
 {
@@ -136,7 +102,7 @@ int load_scalar_opt(const ModelStore &store, const std::string &name, bool &pres
 		return -EINVAL;
 	}
 	std::vector<float> tmp;
-	int rc = materialize_rows(store, *tv, 1u, 1u, tmp, err);
+	int rc = materialize_f32_rows(store, *tv, 1u, 1u, tmp, err);
 	if (rc != 0)
 		return rc;
 	val = tmp[0];
@@ -147,19 +113,7 @@ int load_scalar_opt(const ModelStore &store, const std::string &name, bool &pres
 int load_1d(const ModelStore &store, const std::string &name, uint64_t expected_len, bool optional,
             std::vector<float> &dst, std::string *err)
 {
-	dst.clear();
-	const TensorView *tv = store.find_tensor(name);
-	if (!tv) {
-		if (optional)
-			return 0;
-		set_err(err, "missing audio_vlm tensor: " + name);
-		return -ENOENT;
-	}
-	if (tv->ndims != 1u || tv->dims[0] != expected_len) {
-		set_err(err, "audio_vlm 1D tensor " + name + " has unexpected shape");
-		return -EINVAL;
-	}
-	return materialize_rows(store, *tv, 1u, expected_len, dst, err);
+	return load_f32_1d(store, name, static_cast<size_t>(expected_len), dst, optional, err);
 }
 
 int load_clipped_linear(const ModelStore &store, const std::string &prefix, uint32_t out_dim,
@@ -184,7 +138,7 @@ int load_clipped_linear(const ModelStore &store, const std::string &prefix, uint
 		set_err(err, "audio_vlm linear tensor " + wname + " has unexpected shape");
 		return -EINVAL;
 	}
-	int rc = materialize_rows(store, *tv, out_dim, in_dim, dst.weight, err);
+	int rc = materialize_f32_rows(store, *tv, out_dim, in_dim, dst.weight, err);
 	if (rc != 0)
 		return rc;
 
@@ -246,13 +200,13 @@ int load_conv2d(const ModelStore &store, const std::string &prefix, uint32_t out
 	}
 	if (is_oihw) {
 		const uint64_t rows = static_cast<uint64_t>(out_ch) * in_ch * kh;
-		int rc = materialize_rows(store, *tv, rows, kw, dst.weight, err);
+		int rc = materialize_f32_rows(store, *tv, rows, kw, dst.weight, err);
 		if (rc != 0)
 			return rc;
 	} else {
 		std::vector<float> tmp;
 		const uint64_t rows = static_cast<uint64_t>(out_ch) * kh * kw;
-		int rc = materialize_rows(store, *tv, rows, in_ch, tmp, err);
+		int rc = materialize_f32_rows(store, *tv, rows, in_ch, tmp, err);
 		if (rc != 0)
 			return rc;
 		dst.weight.resize(static_cast<size_t>(out_ch) * in_ch * kh * kw);
@@ -290,7 +244,7 @@ int load_dw_conv1d(const ModelStore &store, const std::string &name, uint32_t ch
 		if ((tv->dims[1] == 1u && tv->dims[0] == k) ||
 		    (tv->dims[1] == k && tv->dims[0] == 1u)) {
 			const uint64_t rows = tv->dims[2] * tv->dims[1];
-			return materialize_rows(store, *tv, rows, tv->dims[0], dst, err);
+			return materialize_f32_rows(store, *tv, rows, tv->dims[0], dst, err);
 		}
 	} else if (tv->ndims == 4u && tv->dims[3] == channels) {
 		/* Also accept 4D depthwise exports [C, 1, K, 1] or [C, K, 1, 1] */
@@ -298,7 +252,7 @@ int load_dw_conv1d(const ModelStore &store, const std::string &name, uint32_t ch
 		    (tv->dims[2] == k && tv->dims[1] == 1u && tv->dims[0] == 1u) ||
 		    (tv->dims[2] == 1u && tv->dims[1] == 1u && tv->dims[0] == k)) {
 			const uint64_t rows = static_cast<uint64_t>(channels);
-			return materialize_rows(store, *tv, rows, k, dst, err);
+			return materialize_f32_rows(store, *tv, rows, k, dst, err);
 		}
 	}
 	set_err(err, "audio_vlm depthwise conv1d tensor " + name + " has unexpected shape");
@@ -324,14 +278,15 @@ int load_conv1d_oik(const ModelStore &store, const std::string &prefix, uint32_t
 		return -EINVAL;
 	}
 	if (is_oik) {
-		int rc = materialize_rows(store, *tv, static_cast<uint64_t>(out_c) * in_c, k, w_dst,
-		                          err);
+		int rc = materialize_f32_rows(store, *tv, static_cast<uint64_t>(out_c) * in_c, k,
+		                              w_dst, err);
 		if (rc != 0)
 			return rc;
 	} else {
 		std::vector<float> tmp;
-		int rc = materialize_rows(store, *tv, static_cast<uint64_t>(out_c) * k, in_c, tmp,
-		                          err);
+		int rc = materialize_f32_rows(store, *tv, static_cast<uint64_t>(out_c) * k, in_c,
+		                              tmp, err);
+
 		if (rc != 0)
 			return rc;
 		w_dst.resize(static_cast<size_t>(out_c) * in_c * k);
@@ -576,7 +531,7 @@ public:
 	}
 
 	int encode(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	           std::string *err = nullptr) override
+	           std::string *err = nullptr, std::function<void()> on_heartbeat = {}) override
 	{
 		out = AudioVlmOutput();
 		if (!ready_) {
@@ -594,9 +549,9 @@ public:
 			}
 		}
 		if (cfg_.arch == AudioVlmArch::Gemma4Conformer)
-			return encode_gemma4(pcm_16k, n_samples, out, err);
+			return encode_gemma4(pcm_16k, n_samples, out, err, on_heartbeat);
 		if (cfg_.arch == AudioVlmArch::Qwen25Omni)
-			return encode_qwen25_omni(pcm_16k, n_samples, out, err);
+			return encode_qwen25_omni(pcm_16k, n_samples, out, err, on_heartbeat);
 		set_err(err, "unsupported AudioVlmArch");
 		return -ENOTSUP;
 	}
@@ -626,7 +581,7 @@ private:
 	}
 
 	int encode_gemma4(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	                  std::string *err)
+	                  std::string *err, const std::function<void()> &on_heartbeat)
 	{
 		std::vector<float> mel_tf;
 		uint32_t n_frames = 0u;
@@ -694,6 +649,8 @@ private:
 			1.0f / (std::sqrt(static_cast<float>(hd)) * std::log(2.0f));
 
 		for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+			if (on_heartbeat)
+				on_heartbeat();
 			const auto &lw = w_.gemma4_layers[l];
 
 			/* 2a. FFN1 (Macaron half-step) */
@@ -862,7 +819,7 @@ private:
 	}
 
 	int encode_qwen25_omni(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	                       std::string *err)
+	                       std::string *err, const std::function<void()> &on_heartbeat)
 	{
 		const uint32_t target_frames = std::max<uint32_t>(
 			4u, static_cast<uint32_t>((n_samples + cfg_.hop_length - 1u) /
@@ -937,6 +894,8 @@ private:
 			mid(static_cast<size_t>(T2) * cfg_.intermediate_size);
 
 		for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+			if (on_heartbeat)
+				on_heartbeat();
 			const auto &lw = w_.omni_layers[l];
 			layernorm_rows(x.data(), T2, H, lw.ln1_w, lw.ln1_b, 1e-5f, norm.data());
 			clipped_linear_rows(norm.data(), T2, lw.q_proj, q.data());

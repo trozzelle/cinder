@@ -13,8 +13,8 @@
  */
 #include "audio_vlm_backend.h"
 
-#include "artifact_paths.h"
 #include "audio_mel.h"
+#include "hip_runtime.h"
 
 #include <algorithm>
 #include <bit>
@@ -22,14 +22,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cinder
@@ -37,17 +34,8 @@ namespace cinder
 namespace
 {
 
-using hipError_t = int;
-using hipModule_t = void *;
 using hipFunction_t = void *;
-using hipStream_t = void *;
-using hipEvent_t = void *;
 
-constexpr hipError_t kHipSuccess = 0;
-constexpr int kHipMemcpyHostToDevice = 1;
-constexpr int kHipMemcpyDeviceToHost = 2;
-constexpr unsigned int kHipStreamNonBlocking = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
 constexpr uint32_t kMaxAudioVlmHeadDim = 256u;
 
 void set_err(std::string *err, const std::string &msg)
@@ -86,32 +74,6 @@ void build_sinusoidal_pos(int32_t min_rel, int32_t max_rel, uint32_t d_model,
 			row[half + i] = static_cast<float>(std::cos(ang));
 		}
 	}
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
-}
-
-template <typename FnPtr> bool load_sym(void *dl, const char *name, FnPtr &out)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		std::fprintf(stderr, "HipAudioVlmBackend: missing symbol '%s'\n", name);
-		out = nullptr;
-		return false;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
 }
 
 struct DevLinear {
@@ -187,6 +149,14 @@ struct ScratchSlot {
 class HipAudioVlmBackend final : public AudioVlmBackend
 {
 public:
+	explicit HipAudioVlmBackend(HipRuntime *shared_rt = nullptr,
+	                            const HipRuntimeConfig *rt_cfg = nullptr)
+	    : shared_rt_(shared_rt), has_cfg_(rt_cfg != nullptr)
+	{
+		if (rt_cfg)
+			cfg_rt_ = *rt_cfg;
+	}
+
 	~HipAudioVlmBackend() override
 	{
 		unload();
@@ -235,31 +205,17 @@ public:
 
 	void unload() override
 	{
-		if (api_.dl && api_.hipFree) {
-			if (stream_ && event_)
-				(void)sync();
+		if (rt_ && rt_->ready()) {
+			(void)sync();
 			for (void *p : weight_allocs_)
-				(void)api_.hipFree(p);
-			free_scratch();
-			if (dummy_) {
-				(void)api_.hipFree(dummy_);
-				dummy_ = nullptr;
-			}
+				rt_->free_device(p);
+			rt_->free_device(dummy_);
 		}
+		free_scratch();
 		weight_allocs_.clear();
-		if (api_.dl) {
-			if (module_)
-				(void)api_.hipModuleUnload(module_);
-			if (event_)
-				(void)api_.hipEventDestroy(event_);
-			if (stream_)
-				(void)api_.hipStreamDestroy(stream_);
-			dlclose(api_.dl);
-		}
-		api_ = Api{};
-		module_ = nullptr;
-		stream_ = nullptr;
-		event_ = nullptr;
+		dummy_ = nullptr;
+		rt_ = nullptr;
+		owned_rt_.reset();
 		fn_ = Fns{};
 		cfg_ = AudioVlmConfig{};
 		ready_ = false;
@@ -286,7 +242,7 @@ public:
 	}
 
 	int encode(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	           std::string *err = nullptr) override
+	           std::string *err = nullptr, std::function<void()> on_heartbeat = {}) override
 	{
 		out = AudioVlmOutput();
 		if (!ready_) {
@@ -304,41 +260,14 @@ public:
 			}
 		}
 		if (cfg_.arch == AudioVlmArch::Gemma4Conformer)
-			return encode_gemma4(pcm_16k, n_samples, out, err);
+			return encode_gemma4(pcm_16k, n_samples, out, err, on_heartbeat);
 		if (cfg_.arch == AudioVlmArch::Qwen25Omni)
-			return encode_qwen25_omni(pcm_16k, n_samples, out, err);
+			return encode_qwen25_omni(pcm_16k, n_samples, out, err, on_heartbeat);
 		set_err(err, "HipAudioVlmBackend: unsupported AudioVlmArch");
 		return -ENOTSUP;
 	}
 
 private:
-	struct Api {
-		void *dl = nullptr;
-		hipError_t (*hipInit)(unsigned int) = nullptr;
-		hipError_t (*hipGetDeviceCount)(int *) = nullptr;
-		hipError_t (*hipSetDevice)(int) = nullptr;
-		hipError_t (*hipDeviceGetName)(char *, int, int) = nullptr;
-		hipError_t (*hipMalloc)(void **, size_t) = nullptr;
-		hipError_t (*hipFree)(void *) = nullptr;
-		hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int,
-		                             hipStream_t) = nullptr;
-		hipError_t (*hipMemsetAsync)(void *, int, size_t, hipStream_t) = nullptr;
-		hipError_t (*hipModuleLoadData)(hipModule_t *, const void *) = nullptr;
-		hipError_t (*hipModuleUnload)(hipModule_t) = nullptr;
-		hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t,
-		                                   const char *) = nullptr;
-		hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, hipStream_t,
-		                                    void **, void **) = nullptr;
-		hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int) = nullptr;
-		hipError_t (*hipStreamDestroy)(hipStream_t) = nullptr;
-		hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int) = nullptr;
-		hipError_t (*hipEventDestroy)(hipEvent_t) = nullptr;
-		hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
-		hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
-	};
-
 	struct Fns {
 		hipFunction_t conv2d = nullptr;
 		hipFunction_t flatten = nullptr;
@@ -353,115 +282,23 @@ private:
 		hipFunction_t avgpool = nullptr;
 	};
 
-	std::string resolve_lib_path() const
-	{
-		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(
-			    engine::hip_lib_candidates(engine::executable_dir()));
-		    !rel.empty()) {
-			return rel;
-		}
-		const char *macrdna_home = std::getenv("MACRDNA_HOME");
-		const char *home = std::getenv("HOME");
-		return engine::first_readable(engine::macrdna_hip_lib_candidates(
-			macrdna_home ? macrdna_home : "", home ? home : ""));
-	}
-
-	std::string resolve_code_path() const
-	{
-		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-			return std::string(env);
-		return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	}
-
 	int init_runtime(std::string *err)
 	{
-		const std::string lib = resolve_lib_path();
-		if (lib.empty()) {
-			set_err(err, "HipAudioVlmBackend: could not locate libamdhip64.dylib (set "
-			             "CINDER_HIP_LIB)");
-			return -ENODEV;
-		}
-		void *dl = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-		if (!dl) {
-			set_err(err,
-			        std::string("HipAudioVlmBackend: dlopen failed: ") + dlerror());
-			return -ENODEV;
-		}
-		Api a{};
-		a.dl = dl;
-		bool ok = true;
-		ok &= load_sym(dl, "hipInit", a.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount", a.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice", a.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName", a.hipDeviceGetName);
-		ok &= load_sym(dl, "hipMalloc", a.hipMalloc);
-		ok &= load_sym(dl, "hipFree", a.hipFree);
-		ok &= load_sym(dl, "hipMemcpyAsync", a.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipMemsetAsync", a.hipMemsetAsync);
-		ok &= load_sym(dl, "hipModuleLoadData", a.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload", a.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction", a.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel", a.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", a.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy", a.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags", a.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy", a.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord", a.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize", a.hipEventSynchronize);
-		if (!ok) {
-			dlclose(dl);
-			set_err(err, "HipAudioVlmBackend: HIP runtime missing required symbols");
-			return -ENOSYS;
-		}
-		api_ = a;
-
-		int count = 0;
-		if (api_.hipInit(0u) != kHipSuccess ||
-		    api_.hipGetDeviceCount(&count) != kHipSuccess || count < 1) {
-			set_err(err, "HipAudioVlmBackend: no HIP device available");
-			return -ENODEV;
-		}
-		if (api_.hipSetDevice(0) != kHipSuccess) {
-			set_err(err, "HipAudioVlmBackend: hipSetDevice(0) failed");
-			return -EIO;
-		}
-		char name[128] = {};
-		(void)api_.hipDeviceGetName(name, static_cast<int>(sizeof(name)), 0);
-		if (api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking) != kHipSuccess ||
-		    !stream_ ||
-		    api_.hipEventCreateWithFlags(&event_, kHipEventDisableTiming) != kHipSuccess ||
-		    !event_) {
-			set_err(err, "HipAudioVlmBackend: stream / event creation failed");
-			return -EIO;
-		}
-
-		const std::string code = resolve_code_path();
-		if (code.empty()) {
-			set_err(err, "HipAudioVlmBackend: could not locate r9700_ops.hsaco (set "
-			             "CINDER_HSACO)");
-			return -ENOENT;
-		}
-		std::vector<uint8_t> bytes;
-		if (!read_binary_file(code, bytes)) {
-			set_err(err,
-			        "HipAudioVlmBackend: failed reading code object '" + code + "'");
-			return -ENOENT;
-		}
-		const bool is_elf = bytes.size() >= 64u && bytes[0] == 0x7Fu && bytes[1] == 'E' &&
-		                    bytes[2] == 'L' && bytes[3] == 'F';
-		const bool is_bundle =
-			bytes.size() >= 64u &&
-			std::memcmp(bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		if (!is_elf && !is_bundle) {
-			set_err(err,
-			        "HipAudioVlmBackend: invalid code-object header in '" + code + "'");
-			return -EINVAL;
-		}
-		if (api_.hipModuleLoadData(&module_, bytes.data()) != kHipSuccess || !module_) {
-			set_err(err, "HipAudioVlmBackend: module load failed for '" + code + "'");
-			return -EINVAL;
+		if (shared_rt_) {
+			if (!shared_rt_->ready()) {
+				set_err(err, "HipAudioVlmBackend: borrowed HipRuntime not ready");
+				return -ENODEV;
+			}
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<HipRuntime>();
+			const int rc =
+				owned_rt_->init(has_cfg_ ? cfg_rt_ : HipRuntimeConfig{}, err);
+			if (rc != 0) {
+				owned_rt_.reset();
+				return rc;
+			}
+			rt_ = owned_rt_.get();
 		}
 
 		struct Spec {
@@ -483,40 +320,28 @@ private:
 		};
 		for (const auto &spec : kSpecs) {
 			hipFunction_t &fn = fn_.*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess ||
-			    !fn) {
-				set_err(err, std::string("HipAudioVlmBackend: code object missing "
-				                         "kernel '") +
-				                     spec.name + "'");
-				return -EINVAL;
-			}
+			const int rc = rt_->get_function(spec.name, &fn, err);
+			if (rc != 0)
+				return rc;
 		}
 
-		if (api_.hipMalloc(&dummy_, 64u) != kHipSuccess || !dummy_) {
-			set_err(err, "HipAudioVlmBackend: dummy buffer allocation failed");
+		if (rt_->malloc_device(&dummy_, 64u, err) != 0 || !dummy_)
 			return -ENOMEM;
-		}
-		if (api_.hipMemsetAsync(dummy_, 0, 64u, stream_) != kHipSuccess || sync() != 0) {
-			set_err(err, "HipAudioVlmBackend: dummy buffer zero failed");
+		if (rt_->memset_async(dummy_, 0, 64u, nullptr, err) != 0 || sync() != 0)
 			return -EIO;
-		}
 		return 0;
 	}
 
 	int sync() const
 	{
-		if (api_.hipEventRecord(event_, stream_) != kHipSuccess)
-			return -EIO;
-		if (api_.hipEventSynchronize(event_) != kHipSuccess)
-			return -EIO;
-		return 0;
+		return rt_ ? rt_->sync_stream(nullptr, nullptr) : -ENODEV;
 	}
 
 	void *alloc_weight(size_t bytes)
 	{
 		void *p = nullptr;
 		const size_t sz = std::max<size_t>(bytes, 16u);
-		if (api_.hipMalloc(&p, sz) != kHipSuccess || !p)
+		if (!rt_ || rt_->malloc_device(&p, sz, nullptr) != 0 || !p)
 			return nullptr;
 		weight_allocs_.push_back(p);
 		weight_bytes_ += sz;
@@ -525,13 +350,7 @@ private:
 
 	int upload_bytes(void *dst, const void *src, size_t bytes)
 	{
-		if (bytes == 0u)
-			return 0;
-		if (api_.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream_) !=
-		    kHipSuccess) {
-			return -EIO;
-		}
-		return sync();
+		return rt_ ? rt_->copy_h2d_chunked(dst, src, bytes, nullptr, nullptr) : -ENODEV;
 	}
 
 	int upload_f32(const std::vector<float> &v, void *&out, std::string *err, const char *what)
@@ -736,14 +555,15 @@ private:
 		if (s.p != nullptr && s.cap >= bytes)
 			return s.p;
 		if (s.p != nullptr) {
-			(void)api_.hipFree(s.p);
+			if (rt_ && rt_->ready())
+				rt_->free_device(s.p);
 			scratch_bytes_ -= s.cap;
 			s.p = nullptr;
 			s.cap = 0u;
 		}
 		const size_t sz = std::max<size_t>(bytes, 16u);
 		void *p = nullptr;
-		if (api_.hipMalloc(&p, sz) != kHipSuccess || !p)
+		if (!rt_ || rt_->malloc_device(&p, sz, nullptr) != 0 || !p)
 			return nullptr;
 		s.p = p;
 		s.cap = sz;
@@ -754,7 +574,8 @@ private:
 	void free_slot(ScratchSlot &s)
 	{
 		if (s.p != nullptr) {
-			(void)api_.hipFree(s.p);
+			if (rt_ && rt_->ready())
+				rt_->free_device(s.p);
 			s.p = nullptr;
 			s.cap = 0u;
 		}
@@ -787,11 +608,7 @@ private:
 	int launch(hipFunction_t fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
 	           unsigned by, unsigned bz, void **params)
 	{
-		if (api_.hipModuleLaunchKernel(fn, gx, gy, gz, bx, by, bz, 0u, stream_, params,
-		                               nullptr) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_->launch_kernel(fn, gx, gy, gz, bx, by, bz, 0u, params, nullptr, nullptr);
 	}
 
 	int run_gemm(void *X, uint32_t M, const DevLinear &lin, void *res, void *Y, uint32_t act,
@@ -844,7 +661,7 @@ private:
 	}
 
 	int encode_gemma4(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	                  std::string *err)
+	                  std::string *err, const std::function<void()> &on_heartbeat)
 	{
 		std::vector<float> mel_tf;
 		uint32_t n_frames = 0u;
@@ -909,9 +726,8 @@ private:
 			return -ENOMEM;
 		}
 
-		if (api_.hipMemcpyAsync(d_mel, mel_tf.data(), mel_tf.size() * sizeof(float),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
-			set_err(err, "HipAudioVlmBackend: mel H2D failed");
+		if (rt_->copy_h2d_chunked(d_mel, mel_tf.data(), mel_tf.size() * sizeof(float),
+		                          nullptr, err) != 0) {
 			return -EIO;
 		}
 
@@ -1018,6 +834,12 @@ private:
 				rc = run_rmsnorm(d_x, t2, H, lw.norm_out, nullptr, d_norm, 0.0f,
 				                 0u);
 			std::swap(d_x, d_norm);
+			if (rc == 0 && on_heartbeat) {
+				if ((l & 7u) == 7u)
+					rc = sync();
+				if (rc == 0)
+					on_heartbeat();
+			}
 		}
 
 		/* 3. output_proj -> embed_projection */
@@ -1035,19 +857,15 @@ private:
 		out.n_tokens = t2;
 		out.d_model = cfg_.out_hidden_size;
 		out.embeddings.resize(static_cast<size_t>(t2) * cfg_.out_hidden_size);
-		const hipError_t d2h_rc = api_.hipMemcpyAsync(
-			out.embeddings.data(), d_out, out_bytes, kHipMemcpyDeviceToHost, stream_);
-		const int sync_rc = sync();
-		if (d2h_rc != kHipSuccess || sync_rc != 0) {
+		if (rt_->copy_d2h(out.embeddings.data(), d_out, out_bytes, nullptr, err) != 0) {
 			out = AudioVlmOutput();
-			set_err(err, "HipAudioVlmBackend: Gemma 4 D2H / sync failed");
 			return -EIO;
 		}
 		return 0;
 	}
 
 	int encode_qwen25_omni(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	                       std::string *err)
+	                       std::string *err, const std::function<void()> &on_heartbeat)
 	{
 		const uint32_t target_frames = std::max<uint32_t>(
 			4u, static_cast<uint32_t>((n_samples + cfg_.hop_length - 1u) /
@@ -1096,12 +914,10 @@ private:
 			return -ENOMEM;
 		}
 
-		if (api_.hipMemcpyAsync(d_mel, mel_ct.data(), mel_ct.size() * sizeof(float),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess ||
-		    api_.hipMemcpyAsync(d_pos, pos_emb.data(), pos_emb.size() * sizeof(float),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
-			(void)sync();
-			set_err(err, "HipAudioVlmBackend: Omni H2D failed");
+		if (rt_->copy_h2d_chunked(d_mel, mel_ct.data(), mel_ct.size() * sizeof(float),
+		                          nullptr, err) != 0 ||
+		    rt_->copy_h2d_chunked(d_pos, pos_emb.data(), pos_emb.size() * sizeof(float),
+		                          nullptr, err) != 0) {
 			return -EIO;
 		}
 
@@ -1155,6 +971,12 @@ private:
 				rc = run_gemm(d_norm, T2, lw.fc1, nullptr, d_ff_mid, 2u, false);
 			if (rc == 0)
 				rc = run_gemm(d_ff_mid, T2, lw.fc2, d_x, d_x, 0u, true);
+			if (rc == 0 && on_heartbeat) {
+				if ((l & 7u) == 7u)
+					rc = sync();
+				if (rc == 0)
+					on_heartbeat();
+			}
 		}
 
 		if (rc == 0)
@@ -1179,21 +1001,18 @@ private:
 		out.n_tokens = T3;
 		out.d_model = cfg_.out_hidden_size;
 		out.embeddings.resize(static_cast<size_t>(T3) * cfg_.out_hidden_size);
-		const hipError_t d2h_rc = api_.hipMemcpyAsync(
-			out.embeddings.data(), d_out, out_bytes, kHipMemcpyDeviceToHost, stream_);
-		const int sync_rc = sync();
-		if (d2h_rc != kHipSuccess || sync_rc != 0) {
+		if (rt_->copy_d2h(out.embeddings.data(), d_out, out_bytes, nullptr, err) != 0) {
 			out = AudioVlmOutput();
-			set_err(err, "HipAudioVlmBackend: Omni D2H / sync failed");
 			return -EIO;
 		}
 		return 0;
 	}
 
-	Api api_{};
-	hipModule_t module_ = nullptr;
-	hipStream_t stream_ = nullptr;
-	hipEvent_t event_ = nullptr;
+	HipRuntime *shared_rt_ = nullptr;
+	bool has_cfg_ = false;
+	HipRuntimeConfig cfg_rt_{};
+	std::unique_ptr<HipRuntime> owned_rt_;
+	HipRuntime *rt_ = nullptr;
 	Fns fn_{};
 	void *dummy_ = nullptr;
 
@@ -1236,9 +1055,10 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<AudioVlmBackend> create_hip_audio_vlm_backend()
+std::unique_ptr<AudioVlmBackend> create_hip_audio_vlm_backend(HipRuntime *shared_rt,
+                                                              const HipRuntimeConfig *rt_cfg)
 {
-	return std::make_unique<HipAudioVlmBackend>();
+	return std::make_unique<HipAudioVlmBackend>(shared_rt, rt_cfg);
 }
 
 } /* namespace cinder */

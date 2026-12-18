@@ -204,6 +204,11 @@ public:
 	{
 		return "scripted-parakeet";
 	}
+	size_t memory_bytes() const override
+	{
+		return 0u;
+	}
+	void unload() override {}
 
 	int init(const ModelStore &, const ParakeetConfig &cfg, std::string *) override
 	{
@@ -270,6 +275,11 @@ public:
 	{
 		return "minimal-whisper";
 	}
+	size_t memory_bytes() const override
+	{
+		return 0u;
+	}
+	void unload() override {}
 	int init(const ModelStore &, const WhisperConfig &cfg, std::string *) override
 	{
 		vocab_size_ = cfg.vocab_size;
@@ -1591,6 +1601,30 @@ void test_parakeet_review_remediation()
 	CHECK(store->find_tensor("encoder.layers.0.self_attn.linear_pos.bias") == nullptr);
 	ParakeetHostWeights hw;
 	CHECK(parakeet_load_host_weights(*store, mcu.parakeet, hw, &err) == 0);
+
+	/* CpuParakeetBackend rejects execution and skips decoder reset when unloaded. */
+	{
+		auto cpu_be = create_cpu_parakeet_backend();
+		CHECK(cpu_be != nullptr);
+		std::vector<float> mel(16u * 8u, 0.0f);
+		uint32_t enc_frames = 99u;
+		std::vector<float> pred, logits;
+		cpu_be->reset_decoder_state();
+		CHECK(cpu_be->encode_mel(mel.data(), 16u, 8u, enc_frames, &err) == -EINVAL);
+		CHECK(enc_frames == 0u);
+		CHECK(cpu_be->predict_step(0, pred, &err) == -EINVAL);
+		CHECK(pred.empty());
+		std::vector<float> dummy_pred(4u, 0.0f);
+		CHECK(cpu_be->joint_step(0u, dummy_pred.data(), 4u, logits, &err) == -EINVAL);
+		CHECK(logits.empty());
+
+		CHECK(cpu_be->init(*store, mcu.parakeet, &err) == 0);
+		cpu_be->unload();
+		cpu_be->reset_decoder_state();
+		CHECK(cpu_be->encode_mel(mel.data(), 16u, 8u, enc_frames, &err) == -EINVAL);
+		CHECK(cpu_be->predict_step(0, pred, &err) == -EINVAL);
+		CHECK(cpu_be->joint_step(0u, dummy_pred.data(), 4u, logits, &err) == -EINVAL);
+	}
 }
 
 int main()

@@ -36,17 +36,6 @@ METAL_OWNERS = frozenset({"engine/metal_runtime.h", "engine/metal_runtime.mm"})
 METAL_TRANSITIONAL_ALLOWLIST = frozenset(
     {
         "engine/backend_metal.mm",
-        "engine/scheduler.cpp",
-        "engine/calibrate_probe_hip.cpp",
-        "engine/inkling2_metal.mm",
-        "engine/calibrate_probe_metal.mm",
-        "engine/vision_metal.mm",
-        "engine/audio_vlm_metal.mm",
-        "engine/whisper_metal.mm",
-        "engine/parakeet_metal.mm",
-        "engine/tts_metal.mm",
-        "engine/kokoro_metal.mm",
-        "engine/snac_decoder_metal.mm",
     }
 )
 METAL_CREATE_PAT = re.compile(r"\b(?:macrdna_metal_ctx_create|MTLCreateSystemDefaultDevice)\b")
@@ -61,15 +50,6 @@ NON_GPU_DLOPEN_ALLOWLIST = frozenset(
 HIP_TRANSITIONAL_ALLOWLIST = frozenset(
     {
         "engine/backend_hip.cpp",
-        "engine/inkling2_hip.cpp",
-        "engine/calibrate_probe_hip.cpp",
-        "engine/vision_hip.cpp",
-        "engine/audio_vlm_hip.cpp",
-        "engine/whisper_hip.cpp",
-        "engine/parakeet_hip.cpp",
-        "engine/tts_hip.cpp",
-        "engine/kokoro_hip.cpp",
-        "engine/snac_decoder_hip.cpp",
     }
 )
 HIP_DLOPEN_PAT = re.compile(r"\bdlopen\s*\(")

@@ -479,29 +479,29 @@ $(ASAN_DIR)/test_engine_tts_cloning_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tt
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
 
-$(ASAN_DIR)/test_engine_whisper_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_hip.o | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_whisper_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_hip.o $(ASAN_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_hip.o $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_whisper_hip.o $(ASAN_HIP_RUNTIME_OBJ) $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_parakeet_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_parakeet_hip.o | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_parakeet_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_parakeet_hip.o $(ASAN_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_parakeet_hip.o $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_parakeet_hip.o $(ASAN_HIP_RUNTIME_OBJ) $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_tts_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_tts_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o $(ASAN_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o $(ASAN_HIP_RUNTIME_OBJ) $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_tts_extra_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_snac_decoder_hip.o $(ASAN_OBJ_DIR)/engine_kokoro_hip.o | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_tts_extra_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_snac_decoder_hip.o $(ASAN_OBJ_DIR)/engine_kokoro_hip.o $(ASAN_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_snac_decoder_hip.o $(ASAN_OBJ_DIR)/engine_kokoro_hip.o $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_snac_decoder_hip.o $(ASAN_OBJ_DIR)/engine_kokoro_hip.o $(ASAN_HIP_RUNTIME_OBJ) $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_audio_vlm_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_audio_vlm_hip.o | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_audio_vlm_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_audio_vlm_hip.o $(ASAN_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_audio_vlm_hip.o $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_audio_vlm_hip.o $(ASAN_HIP_RUNTIME_OBJ) $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_tts_cloning_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_tts_cloning_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o $(ASAN_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_hip.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_tts_hip.o $(ASAN_HIP_RUNTIME_OBJ) $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_video_core: $(ASAN_OBJ_DIR)/test_cpp_test_engine_video_core.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_cpu.o $(ASAN_OBJ_DIR)/engine_vision_embed_cache.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -624,9 +624,23 @@ $(ASAN_DIR)/test_engine_kv_pool: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o 
 $(ASAN_DIR)/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	@mkdir -p $(ASAN_DIR)
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib $(ASAN_SAN_FLAGS) tests/mock_hip.c -o $@
-$(ASAN_DIR)/test_device_runtimes: $(ASAN_OBJ_DIR)/test_cpp_test_device_runtimes.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+ASAN_DEVICE_RUNTIME_MODALITY_OBJS := \
+	$(ASAN_OBJ_DIR)/engine_vision_cpu.o \
+	$(ASAN_OBJ_DIR)/engine_vision_hip.o \
+	$(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_audio_vlm_hip.o \
+	$(ASAN_ENGINE_WHISPER_CPU_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_whisper_hip.o \
+	$(ASAN_ENGINE_PARAKEET_CPU_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_parakeet_hip.o \
+	$(ASAN_ENGINE_TTS_CPU_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_tts_hip.o \
+	$(ASAN_OBJ_DIR)/engine_kokoro_hip.o \
+	$(ASAN_OBJ_DIR)/engine_snac_decoder_hip.o
+
+$(ASAN_DIR)/test_device_runtimes: $(ASAN_OBJ_DIR)/test_cpp_test_device_runtimes.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_HIP_RUNTIME_OBJ) $(ASAN_DEVICE_RUNTIME_MODALITY_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_device_runtimes.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_HIP_RUNTIME_OBJ) $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_device_runtimes.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_HIP_RUNTIME_OBJ) $(ASAN_DEVICE_RUNTIME_MODALITY_OBJS) $(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_metal_runtime: $(ASAN_OBJ_DIR)/test_mm_test_metal_runtime.o $(ASAN_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -860,29 +874,29 @@ $(ASAN_DIR)/test_engine_vision_ws1e_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_ws1e_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_whisper_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_whisper_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_parakeet_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_parakeet_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parakeet_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_PARAKEET_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_parakeet_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_tts_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_tts_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_tts_extra_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_snac_decoder_metal.o $(ASAN_OBJ_DIR)/engine_mm_kokoro_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_tts_extra_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_snac_decoder_metal.o $(ASAN_OBJ_DIR)/engine_mm_kokoro_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_snac_decoder_metal.o $(ASAN_OBJ_DIR)/engine_mm_kokoro_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_extra_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_snac_decoder_metal.o $(ASAN_OBJ_DIR)/engine_mm_kokoro_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_audio_vlm_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_audio_vlm_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_audio_vlm_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_AUDIO_VLM_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_audio_vlm_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_tts_cloning_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_tts_cloning_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_tts_cloning_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_TTS_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_tts_metal.o $(ASAN_METAL_RUNTIME_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_gemma_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_gemma_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1897,25 +1911,25 @@ build/test_engine_tts_cloning_cpu: tests/test_engine_tts_cloning_cpu.cpp $(ENGIN
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
-build/test_engine_whisper_metal: tests/test_engine_whisper_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+build/test_engine_whisper_metal: tests/test_engine_whisper_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_metal.o $(ENGINE_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_parakeet_metal: tests/test_engine_parakeet_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+build/test_engine_parakeet_metal: tests/test_engine_parakeet_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_metal.o $(ENGINE_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_metal: tests/test_engine_tts_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+build/test_engine_tts_metal: tests/test_engine_tts_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_metal.o $(ENGINE_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_extra_metal: tests/test_engine_tts_extra_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/snac_decoder_metal.o $(ENGINE_OBJ_DIR)/kokoro_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+build/test_engine_tts_extra_metal: tests/test_engine_tts_extra_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/snac_decoder_metal.o $(ENGINE_OBJ_DIR)/kokoro_metal.o $(ENGINE_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_extra_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
@@ -1930,7 +1944,7 @@ build/test_engine_tts_extra_server: tests/test_engine_tts_extra_server.mm $(ENGI
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_audio_vlm_metal: tests/test_engine_audio_vlm_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_AUDIO_VLM_CPU_OBJS) $(ENGINE_OBJ_DIR)/audio_vlm_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+build/test_engine_audio_vlm_metal: tests/test_engine_audio_vlm_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_AUDIO_VLM_CPU_OBJS) $(ENGINE_OBJ_DIR)/audio_vlm_metal.o $(ENGINE_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_audio_vlm_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
@@ -1942,43 +1956,43 @@ build/test_engine_audio_vlm_server: tests/test_engine_audio_vlm_server.mm $(ENGI
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_cloning_metal: tests/test_engine_tts_cloning_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+build/test_engine_tts_cloning_metal: tests/test_engine_tts_cloning_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_metal.o $(ENGINE_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_cloning_metal.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.h engine/whisper_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_hip.o | check-macrdna-sdk
+build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.h engine/whisper_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_parakeet_hip: tests/test_engine_parakeet_hip.cpp tests/mock_hip.h engine/parakeet_backend.h engine/parakeet_config.h $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_hip.o | check-macrdna-sdk
+build/test_engine_parakeet_hip: tests/test_engine_parakeet_hip.cpp tests/mock_hip.h engine/parakeet_backend.h engine/parakeet_config.h $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_hip: tests/test_engine_tts_hip.cpp tests/mock_hip.h engine/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o | check-macrdna-sdk
+build/test_engine_tts_hip: tests/test_engine_tts_hip.cpp tests/mock_hip.h engine/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_extra_hip: tests/test_engine_tts_extra_hip.cpp tests/mock_hip.h engine/snac_decoder_backend.h engine/kokoro_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/snac_decoder_hip.o $(ENGINE_OBJ_DIR)/kokoro_hip.o | check-macrdna-sdk
+build/test_engine_tts_extra_hip: tests/test_engine_tts_extra_hip.cpp tests/mock_hip.h engine/snac_decoder_backend.h engine/kokoro_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/snac_decoder_hip.o $(ENGINE_OBJ_DIR)/kokoro_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_extra_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_audio_vlm_hip: tests/test_engine_audio_vlm_hip.cpp tests/mock_hip.h engine/audio_vlm_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_AUDIO_VLM_CPU_OBJS) $(ENGINE_OBJ_DIR)/audio_vlm_hip.o | check-macrdna-sdk
+build/test_engine_audio_vlm_hip: tests/test_engine_audio_vlm_hip.cpp tests/mock_hip.h engine/audio_vlm_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_AUDIO_VLM_CPU_OBJS) $(ENGINE_OBJ_DIR)/audio_vlm_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_audio_vlm_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_cloning_hip: tests/test_engine_tts_cloning_hip.cpp tests/mock_hip.h engine/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o | check-macrdna-sdk
+build/test_engine_tts_cloning_hip: tests/test_engine_tts_cloning_hip.cpp tests/mock_hip.h engine/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_cloning_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
@@ -2708,10 +2722,24 @@ build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
 	@echo "Built $@"
 
-build/test_device_runtimes: tests/test_device_runtimes.cpp tests/mini_gguf.h tests/mock_hip.h engine/hip_runtime.h engine/weight_materializer.h engine/quant_format.h $(ENGINE_STORE_OBJS) $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+ENGINE_DEVICE_RUNTIME_MODALITY_OBJS := \
+	$(ENGINE_OBJ_DIR)/vision_cpu.o \
+	$(ENGINE_OBJ_DIR)/vision_hip.o \
+	$(ENGINE_AUDIO_VLM_CPU_OBJS) \
+	$(ENGINE_OBJ_DIR)/audio_vlm_hip.o \
+	$(ENGINE_WHISPER_CPU_OBJS) \
+	$(ENGINE_OBJ_DIR)/whisper_hip.o \
+	$(ENGINE_PARAKEET_CPU_OBJS) \
+	$(ENGINE_OBJ_DIR)/parakeet_hip.o \
+	$(ENGINE_TTS_CPU_OBJS) \
+	$(ENGINE_OBJ_DIR)/tts_hip.o \
+	$(ENGINE_OBJ_DIR)/kokoro_hip.o \
+	$(ENGINE_OBJ_DIR)/snac_decoder_hip.o
+
+build/test_device_runtimes: tests/test_device_runtimes.cpp tests/mini_gguf.h tests/mock_hip.h engine/hip_runtime.h engine/weight_materializer.h engine/quant_format.h $(ENGINE_STORE_OBJS) $(ENGINE_HIP_RUNTIME_OBJ) $(ENGINE_DEVICE_RUNTIME_MODALITY_OBJS) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_device_runtimes.cpp $(filter %.o,$^) \
-		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/test_metal_runtime: tests/test_metal_runtime.mm engine/metal_runtime.h engine/metal_residency.h $(ENGINE_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk

@@ -17,19 +17,15 @@
 
 #include "tts_backend.h"
 
-#include "artifact_paths.h"
 #include "audio_mel.h"
+#include "hip_runtime.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -41,18 +37,7 @@ namespace cinder
 namespace
 {
 
-using hipError_t = int;
-using hipModule_t = void *;
 using hipFunction_t = void *;
-using hipStream_t = void *;
-using hipEvent_t = void *;
-
-constexpr hipError_t kHipSuccess = 0;
-constexpr int kHipMemcpyHostToDevice = 1;
-constexpr int kHipMemcpyDeviceToHost = 2;
-constexpr int kHipMemcpyDeviceToDevice = 3;
-constexpr unsigned int kHipStreamNonBlocking = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
 constexpr uint32_t kTtsMaxHeadDim = 256u; /* TTS_ATTN_MAX_HEAD_DIM of tts_ops.hip */
 constexpr uint32_t kCodePredictorMaxTokens = 64u;
 constexpr uint32_t kInitialTalkerKvCap = 1024u;
@@ -89,32 +74,6 @@ bool checked_elem_bytes(uint32_t a, uint32_t b, size_t elem_size, size_t &out_by
 uint16_t f32_to_f16_bits(float v)
 {
 	return std::bit_cast<uint16_t>(static_cast<_Float16>(v));
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
-}
-
-template <typename FnPtr> bool load_sym(void *dl, const char *name, FnPtr &out)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		std::fprintf(stderr, "HipTtsBackend: missing symbol '%s'\n", name);
-		out = nullptr;
-		return false;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
 }
 
 struct DevVec {
@@ -299,15 +258,17 @@ struct ScratchBuf {
 class HipTtsBackend final : public TtsBackend
 {
 public:
-	HipTtsBackend()
+	explicit HipTtsBackend(HipRuntime *shared_rt = nullptr,
+	                       const HipRuntimeConfig *rt_cfg = nullptr)
+	    : shared_rt_(shared_rt), has_cfg_(rt_cfg != nullptr)
 	{
-		std::memset(&api_, 0, sizeof(api_));
-		std::memset(&fn_, 0, sizeof(fn_));
+		if (rt_cfg)
+			cfg_rt_ = *rt_cfg;
 	}
 
 	~HipTtsBackend() override
 	{
-		cleanup();
+		unload();
 	}
 
 	const char *name() const override
@@ -315,9 +276,14 @@ public:
 		return "hip";
 	}
 
+	size_t memory_bytes() const override
+	{
+		return dev_bytes_;
+	}
+
 	int init(const ModelStore &store, const Qwen3TtsConfig &cfg, std::string *err) override
 	{
-		cleanup();
+		unload();
 		if (!cfg.valid()) {
 			set_err(err, "HipTtsBackend: invalid Qwen3TtsConfig");
 			return -EINVAL;
@@ -345,7 +311,7 @@ public:
 		if (rc == 0)
 			rc = allocate_persistent_buffers(cfg, err);
 		if (rc != 0) {
-			cleanup();
+			unload();
 			return rc;
 		}
 
@@ -600,59 +566,34 @@ public:
 	}
 
 private:
-	struct Api {
-		void *dl;
-		hipError_t (*hipInit)(unsigned int);
-		hipError_t (*hipGetDeviceCount)(int *);
-		hipError_t (*hipSetDevice)(int);
-		hipError_t (*hipDeviceGetName)(char *, int, int);
-		hipError_t (*hipMalloc)(void **, size_t);
-		hipError_t (*hipFree)(void *);
-		hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t);
-		hipError_t (*hipMemsetAsync)(void *, int, size_t, hipStream_t);
-		hipError_t (*hipModuleLoadData)(hipModule_t *, const void *);
-		hipError_t (*hipModuleUnload)(hipModule_t);
-		hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t, const char *);
-		hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, hipStream_t,
-		                                    void **, void **);
-		hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int);
-		hipError_t (*hipStreamDestroy)(hipStream_t);
-		hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int);
-		hipError_t (*hipEventDestroy)(hipEvent_t);
-		hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t);
-		hipError_t (*hipEventSynchronize)(hipEvent_t);
-	};
-
 	struct Fns {
-		hipFunction_t rmsnorm;
-		hipFunction_t qk_norm_rope;
-		hipFunction_t gemm_f16;
-		hipFunction_t gemv_f16;
-		hipFunction_t gemm_f32;
-		hipFunction_t swiglu;
-		hipFunction_t gqa_attn;
-		hipFunction_t layer_scale_add;
-		hipFunction_t rvq_lookup;
-		hipFunction_t transpose;
-		hipFunction_t causal_conv1d;
-		hipFunction_t causal_conv_transpose1d;
-		hipFunction_t snake_beta;
-		hipFunction_t layernorm;
-		hipFunction_t gelu_exact;
-		hipFunction_t gamma_res_add;
-		hipFunction_t clamp;
-		hipFunction_t conv1d_reflect;
-		hipFunction_t vec_add;
-		hipFunction_t se_mean;
-		hipFunction_t se_gate_res;
-		hipFunction_t asp_cat;
-		hipFunction_t asp_pool;
-		hipFunction_t mimi_causal_conv1d;
-		hipFunction_t elu;
-		hipFunction_t layernorm_rows;
-		hipFunction_t rvq_nearest_l2;
+		hipFunction_t rmsnorm = nullptr;
+		hipFunction_t qk_norm_rope = nullptr;
+		hipFunction_t gemm_f16 = nullptr;
+		hipFunction_t gemv_f16 = nullptr;
+		hipFunction_t gemm_f32 = nullptr;
+		hipFunction_t swiglu = nullptr;
+		hipFunction_t gqa_attn = nullptr;
+		hipFunction_t layer_scale_add = nullptr;
+		hipFunction_t rvq_lookup = nullptr;
+		hipFunction_t transpose = nullptr;
+		hipFunction_t causal_conv1d = nullptr;
+		hipFunction_t causal_conv_transpose1d = nullptr;
+		hipFunction_t snake_beta = nullptr;
+		hipFunction_t layernorm = nullptr;
+		hipFunction_t gelu_exact = nullptr;
+		hipFunction_t gamma_res_add = nullptr;
+		hipFunction_t clamp = nullptr;
+		hipFunction_t conv1d_reflect = nullptr;
+		hipFunction_t vec_add = nullptr;
+		hipFunction_t se_mean = nullptr;
+		hipFunction_t se_gate_res = nullptr;
+		hipFunction_t asp_cat = nullptr;
+		hipFunction_t asp_pool = nullptr;
+		hipFunction_t mimi_causal_conv1d = nullptr;
+		hipFunction_t elu = nullptr;
+		hipFunction_t layernorm_rows = nullptr;
+		hipFunction_t rvq_nearest_l2 = nullptr;
 	};
 
 	struct Alloc {
@@ -660,114 +601,23 @@ private:
 		size_t bytes = 0u;
 	};
 
-	std::string resolve_lib_path() const
-	{
-		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(
-			    engine::hip_lib_candidates(engine::executable_dir()));
-		    !rel.empty()) {
-			return rel;
-		}
-		const char *macrdna_home = std::getenv("MACRDNA_HOME");
-		const char *home = std::getenv("HOME");
-		return engine::first_readable(engine::macrdna_hip_lib_candidates(
-			macrdna_home ? macrdna_home : "", home ? home : ""));
-	}
-
-	std::string resolve_code_path() const
-	{
-		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-			return std::string(env);
-		return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	}
-
 	int init_runtime(std::string *err)
 	{
-		const std::string lib = resolve_lib_path();
-		if (lib.empty()) {
-			set_err(err, "HipTtsBackend: could not locate libamdhip64.dylib (set "
-			             "CINDER_HIP_LIB)");
-			return -ENODEV;
-		}
-		void *dl = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-		if (!dl) {
-			set_err(err, std::string("HipTtsBackend: dlopen failed: ") + dlerror());
-			return -ENODEV;
-		}
-		Api a;
-		std::memset(&a, 0, sizeof(a));
-		a.dl = dl;
-		bool ok = true;
-		ok &= load_sym(dl, "hipInit", a.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount", a.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice", a.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName", a.hipDeviceGetName);
-		ok &= load_sym(dl, "hipMalloc", a.hipMalloc);
-		ok &= load_sym(dl, "hipFree", a.hipFree);
-		ok &= load_sym(dl, "hipMemcpyAsync", a.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipMemsetAsync", a.hipMemsetAsync);
-		ok &= load_sym(dl, "hipModuleLoadData", a.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload", a.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction", a.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel", a.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", a.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy", a.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags", a.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy", a.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord", a.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize", a.hipEventSynchronize);
-		if (!ok) {
-			dlclose(dl);
-			set_err(err, "HipTtsBackend: HIP runtime is missing required symbols");
-			return -ENOSYS;
-		}
-		api_ = a;
-
-		int count = 0;
-		if (api_.hipInit(0u) != kHipSuccess ||
-		    api_.hipGetDeviceCount(&count) != kHipSuccess || count < 1) {
-			set_err(err, "HipTtsBackend: no HIP device available");
-			return -ENODEV;
-		}
-		if (api_.hipSetDevice(0) != kHipSuccess) {
-			set_err(err, "HipTtsBackend: hipSetDevice(0) failed");
-			return -EIO;
-		}
-		char name[128];
-		std::memset(name, 0, sizeof(name));
-		(void)api_.hipDeviceGetName(name, static_cast<int>(sizeof(name)), 0);
-		if (api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking) != kHipSuccess ||
-		    !stream_ ||
-		    api_.hipEventCreateWithFlags(&event_, kHipEventDisableTiming) != kHipSuccess ||
-		    !event_) {
-			set_err(err, "HipTtsBackend: stream / event creation failed");
-			return -EIO;
-		}
-
-		const std::string code = resolve_code_path();
-		if (code.empty()) {
-			set_err(err, "HipTtsBackend: could not locate r9700_ops.hsaco (set "
-			             "CINDER_HSACO)");
-			return -ENOENT;
-		}
-		std::vector<uint8_t> bytes;
-		if (!read_binary_file(code, bytes)) {
-			set_err(err, "HipTtsBackend: failed reading code object '" + code + "'");
-			return -ENOENT;
-		}
-		const bool is_elf = bytes.size() >= 64u && bytes[0] == 0x7Fu && bytes[1] == 'E' &&
-		                    bytes[2] == 'L' && bytes[3] == 'F';
-		const bool is_bundle =
-			bytes.size() >= 64u &&
-			std::memcmp(bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		if (!is_elf && !is_bundle) {
-			set_err(err, "HipTtsBackend: invalid code-object header in '" + code + "'");
-			return -EINVAL;
-		}
-		if (api_.hipModuleLoadData(&module_, bytes.data()) != kHipSuccess || !module_) {
-			set_err(err, "HipTtsBackend: module load failed for '" + code + "'");
-			return -EINVAL;
+		if (shared_rt_) {
+			if (!shared_rt_->ready()) {
+				set_err(err, "HipTtsBackend: borrowed HipRuntime not ready");
+				return -ENODEV;
+			}
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<HipRuntime>();
+			const int rc =
+				owned_rt_->init(has_cfg_ ? cfg_rt_ : HipRuntimeConfig{}, err);
+			if (rc != 0) {
+				owned_rt_.reset();
+				return rc;
+			}
+			rt_ = owned_rt_.get();
 		}
 
 		struct Spec {
@@ -805,36 +655,27 @@ private:
 		};
 		for (const auto &spec : kSpecs) {
 			hipFunction_t &fn = fn_.*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess ||
-			    !fn) {
-				set_err(err,
-				        std::string("HipTtsBackend: code object missing kernel '") +
-				                spec.name + "'");
-				return -EINVAL;
-			}
+			const int rc = rt_->get_function(spec.name, &fn, err);
+			if (rc != 0)
+				return rc;
 		}
 		return 0;
 	}
 
 	int sync() const
 	{
-		if (!stream_ || !event_)
-			return -ENODEV;
-		if (api_.hipEventRecord(event_, stream_) != kHipSuccess ||
-		    api_.hipEventSynchronize(event_) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_ ? rt_->sync_stream(nullptr, nullptr) : -ENODEV;
 	}
 
 	void *alloc_dev(size_t bytes)
 	{
-		if (bytes == 0u)
+		if (bytes == 0u || !rt_)
 			return nullptr;
 		void *p = nullptr;
-		if (api_.hipMalloc(&p, bytes) != kHipSuccess || !p)
+		if (rt_->malloc_device(&p, bytes, nullptr) != 0 || !p)
 			return nullptr;
 		allocs_.push_back({p, bytes});
+		dev_bytes_ += bytes;
 		return p;
 	}
 
@@ -844,19 +685,27 @@ private:
 			return;
 		for (size_t i = 0u; i < allocs_.size(); ++i) {
 			if (allocs_[i].p == p) {
+				dev_bytes_ -= allocs_[i].bytes;
 				allocs_.erase(allocs_.begin() + static_cast<ptrdiff_t>(i));
 				break;
 			}
 		}
-		(void)api_.hipFree(p);
-		p = nullptr;
+		if (rt_ && rt_->ready())
+			rt_->free_device(p);
+		else
+			p = nullptr;
 	}
 
 	void free_all_device()
 	{
-		for (const auto &a : allocs_)
-			(void)api_.hipFree(a.p);
+		if (rt_ && rt_->ready()) {
+			for (const auto &a : allocs_) {
+				void *p = a.p;
+				rt_->free_device(p);
+			}
+		}
 		allocs_.clear();
+		dev_bytes_ = 0u;
 	}
 
 	void reset_scratch_buf(ScratchBuf &b)
@@ -865,25 +714,15 @@ private:
 		b.cap = 0u;
 	}
 
-	void cleanup()
+public:
+	void unload() override
 	{
-		if (api_.dl) {
-			if (stream_ && event_)
-				(void)sync();
-			free_all_device();
-			if (module_)
-				(void)api_.hipModuleUnload(module_);
-			if (event_)
-				(void)api_.hipEventDestroy(event_);
-			if (stream_)
-				(void)api_.hipStreamDestroy(stream_);
-			dlclose(api_.dl);
-		}
-		std::memset(&api_, 0, sizeof(api_));
-		std::memset(&fn_, 0, sizeof(fn_));
-		module_ = nullptr;
-		event_ = nullptr;
-		stream_ = nullptr;
+		if (rt_ && rt_->ready())
+			(void)sync();
+		free_all_device();
+		rt_ = nullptr;
+		owned_rt_.reset();
+		fn_ = Fns{};
 		cfg_ = Qwen3TtsConfig();
 		initialized_ = false;
 		has_small_to_mtp_ = false;
@@ -986,17 +825,13 @@ private:
 		reset_scratch_buf(enc_sem_z_);
 		reset_scratch_buf(enc_ac_z_);
 		reset_scratch_buf(enc_codes_);
+		dev_bytes_ = 0u;
 	}
 
+private:
 	int upload(void *dst, const void *src, size_t bytes)
 	{
-		if (bytes == 0u)
-			return 0;
-		if (api_.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream_) !=
-		    kHipSuccess) {
-			return -EIO;
-		}
-		return sync();
+		return rt_ ? rt_->copy_h2d_chunked(dst, src, bytes, nullptr, nullptr) : -ENODEV;
 	}
 
 	int upload_vec_f32(const std::vector<float> &v, DevVec &out, std::string *err,
@@ -1558,10 +1393,11 @@ private:
 		for (uint32_t l = 0u; l < talker_k_.size(); ++l) {
 			if (!talker_k_[l].p || !talker_v_[l].p)
 				continue;
-			if (api_.hipMemsetAsync(talker_k_[l].p, 0, talker_k_[l].cap, stream_) !=
-			            kHipSuccess ||
-			    api_.hipMemsetAsync(talker_v_[l].p, 0, talker_v_[l].cap, stream_) !=
-			            kHipSuccess) {
+			if (!rt_ ||
+			    rt_->memset_async(talker_k_[l].p, 0, talker_k_[l].cap, nullptr,
+			                      nullptr) != 0 ||
+			    rt_->memset_async(talker_v_[l].p, 0, talker_v_[l].cap, nullptr,
+			                      nullptr) != 0) {
 				return -EIO;
 			}
 		}
@@ -1573,10 +1409,9 @@ private:
 		for (uint32_t l = 0u; l < cp_k_.size(); ++l) {
 			if (!cp_k_[l].p || !cp_v_[l].p)
 				continue;
-			if (api_.hipMemsetAsync(cp_k_[l].p, 0, cp_k_[l].cap, stream_) !=
-			            kHipSuccess ||
-			    api_.hipMemsetAsync(cp_v_[l].p, 0, cp_v_[l].cap, stream_) !=
-			            kHipSuccess) {
+			if (!rt_ ||
+			    rt_->memset_async(cp_k_[l].p, 0, cp_k_[l].cap, nullptr, nullptr) != 0 ||
+			    rt_->memset_async(cp_v_[l].p, 0, cp_v_[l].cap, nullptr, nullptr) != 0) {
 				return -EIO;
 			}
 		}
@@ -1627,8 +1462,8 @@ private:
 					set_err(err, "HipTtsBackend: Talker KV cache grow failed");
 					return -ENOMEM;
 				}
-				if (api_.hipMemsetAsync(nk, 0, new_bytes, stream_) != kHipSuccess ||
-				    api_.hipMemsetAsync(nv, 0, new_bytes, stream_) != kHipSuccess) {
+				if (rt_->memset_async(nk, 0, new_bytes, nullptr, nullptr) != 0 ||
+				    rt_->memset_async(nv, 0, new_bytes, nullptr, nullptr) != 0) {
 					(void)sync();
 					free_dev(nk);
 					free_dev(nv);
@@ -1637,12 +1472,10 @@ private:
 					return -EIO;
 				}
 				if (copy_bytes > 0u) {
-					if (api_.hipMemcpyAsync(nk, talker_k_[l].p, copy_bytes,
-					                        kHipMemcpyDeviceToDevice,
-					                        stream_) != kHipSuccess ||
-					    api_.hipMemcpyAsync(nv, talker_v_[l].p, copy_bytes,
-					                        kHipMemcpyDeviceToDevice,
-					                        stream_) != kHipSuccess) {
+					if (rt_->copy_d2d(nk, talker_k_[l].p, copy_bytes, nullptr,
+					                  nullptr) != 0 ||
+					    rt_->copy_d2d(nv, talker_v_[l].p, copy_bytes, nullptr,
+					                  nullptr) != 0) {
 						(void)sync();
 						free_dev(nk);
 						free_dev(nv);
@@ -1676,12 +1509,10 @@ private:
 	int launch(hipFunction_t fn, unsigned int gx, unsigned int gy, unsigned int bx,
 	           Args... args)
 	{
+		if (!rt_)
+			return -ENODEV;
 		void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
-		if (api_.hipModuleLaunchKernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, stream_, params,
-		                               nullptr) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_->launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, params, nullptr, nullptr);
 	}
 
 	static unsigned int blocks_for(uint64_t n)
@@ -1909,12 +1740,12 @@ private:
 			const size_t gap_bytes = static_cast<size_t>(start_pos - talker_kv_len_) *
 			                         kv_dim * sizeof(float);
 			for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
-				if (api_.hipMemsetAsync(static_cast<uint8_t *>(talker_k_[l].p) +
-				                                gap_off,
-				                        0, gap_bytes, stream_) != kHipSuccess ||
-				    api_.hipMemsetAsync(static_cast<uint8_t *>(talker_v_[l].p) +
-				                                gap_off,
-				                        0, gap_bytes, stream_) != kHipSuccess) {
+				if (rt_->memset_async(static_cast<uint8_t *>(talker_k_[l].p) +
+				                              gap_off,
+				                      0, gap_bytes, nullptr, nullptr) != 0 ||
+				    rt_->memset_async(static_cast<uint8_t *>(talker_v_[l].p) +
+				                              gap_off,
+				                      0, gap_bytes, nullptr, nullptr) != 0) {
 					set_err(err, "HipTtsBackend: Talker KV gap zeroing failed");
 					return -EIO;
 				}
@@ -1957,12 +1788,12 @@ private:
 
 		out_last_hidden.resize(cfg_.hidden_size);
 		out_logits.resize(cfg_.vocab_size);
-		if (api_.hipMemcpyAsync(out_last_hidden.data(), tk_last_norm_.p,
-		                        static_cast<size_t>(cfg_.hidden_size) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess ||
-		    api_.hipMemcpyAsync(out_logits.data(), tk_logits_.p,
-		                        static_cast<size_t>(cfg_.vocab_size) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_last_hidden.data(), tk_last_norm_.p,
+		                  static_cast<size_t>(cfg_.hidden_size) * sizeof(float), nullptr,
+		                  nullptr) != 0 ||
+		    rt_->copy_d2h(out_logits.data(), tk_logits_.p,
+		                  static_cast<size_t>(cfg_.vocab_size) * sizeof(float), nullptr,
+		                  nullptr) != 0) {
 			set_err(err, "HipTtsBackend: Talker D2H copy failed");
 			return -EIO;
 		}
@@ -2055,9 +1886,9 @@ private:
 		}
 
 		out_logits.resize(cfg_.cp_vocab_size);
-		if (api_.hipMemcpyAsync(out_logits.data(), cp_logits_.p,
-		                        static_cast<size_t>(cfg_.cp_vocab_size) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_logits.data(), cp_logits_.p,
+		                  static_cast<size_t>(cfg_.cp_vocab_size) * sizeof(float), nullptr,
+		                  nullptr) != 0) {
 			set_err(err, "HipTtsBackend: CodePredictor logits D2H copy failed");
 			return -EIO;
 		}
@@ -2364,9 +2195,9 @@ private:
 		}
 
 		out_pcm_24k.resize(cur_T);
-		if (api_.hipMemcpyAsync(out_pcm_24k.data(), dec_pcm_.p,
-		                        static_cast<size_t>(cur_T) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_pcm_24k.data(), dec_pcm_.p,
+		                  static_cast<size_t>(cur_T) * sizeof(float), nullptr,
+		                  nullptr) != 0) {
 			set_err(err, "HipTtsBackend: PCM D2H copy failed");
 			return -EIO;
 		}
@@ -2508,9 +2339,8 @@ private:
 
 			rc = conv1d_reflect(in_ptr, blk.tdnn1, spk_y_.p, T, 1u);
 			if (rc == 0) {
-				if (api_.hipMemcpyAsync(spk_r2_.p, spk_y_.p, chunk_bytes,
-				                        kHipMemcpyDeviceToDevice,
-				                        stream_) != kHipSuccess) {
+				if (rt_->copy_d2d(spk_r2_.p, spk_y_.p, chunk_bytes, nullptr,
+				                  nullptr) != 0) {
 					set_err(err, "HipTtsBackend: Res2Net D2D copy failed");
 					return -EIO;
 				}
@@ -2585,9 +2415,9 @@ private:
 		}
 
 		out_embedding.resize(edim);
-		if (api_.hipMemcpyAsync(out_embedding.data(), spk_out_.p,
-		                        static_cast<size_t>(edim) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_embedding.data(), spk_out_.p,
+		                  static_cast<size_t>(edim) * sizeof(float), nullptr,
+		                  nullptr) != 0) {
 			set_err(err, "HipTtsBackend: speaker_embedding D2H copy failed");
 			return -EIO;
 		}
@@ -2892,19 +2722,19 @@ private:
 		const size_t total_codes = static_cast<size_t>(T_out) * G;
 		out_codes.resize(total_codes);
 		out_n_frames = T_out;
-		if (api_.hipMemcpyAsync(out_codes.data(), enc_codes_.p,
-		                        total_codes * sizeof(int32_t), kHipMemcpyDeviceToHost,
-		                        stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_codes.data(), enc_codes_.p, total_codes * sizeof(int32_t),
+		                  nullptr, nullptr) != 0) {
 			set_err(err, "HipTtsBackend: speech_encoder codes D2H copy failed");
 			return -EIO;
 		}
 		return 0;
 	}
 
-	Api api_;
-	hipModule_t module_ = nullptr;
-	hipStream_t stream_ = nullptr;
-	hipEvent_t event_ = nullptr;
+	HipRuntime *shared_rt_ = nullptr;
+	bool has_cfg_ = false;
+	HipRuntimeConfig cfg_rt_{};
+	std::unique_ptr<HipRuntime> owned_rt_;
+	HipRuntime *rt_ = nullptr;
 	Fns fn_;
 
 	Qwen3TtsConfig cfg_;
@@ -2915,6 +2745,7 @@ private:
 	uint32_t talker_kv_cap_ = 0u;
 	uint32_t talker_kv_len_ = 0u;
 	std::vector<Alloc> allocs_;
+	size_t dev_bytes_ = 0u;
 
 	DevVec talker_inv_freq_;
 	DevVec cp_inv_freq_;
@@ -3014,9 +2845,10 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<TtsBackend> create_hip_tts_backend()
+std::unique_ptr<TtsBackend> create_hip_tts_backend(HipRuntime *shared_rt,
+                                                   const HipRuntimeConfig *rt_cfg)
 {
-	return std::make_unique<HipTtsBackend>();
+	return std::make_unique<HipTtsBackend>(shared_rt, rt_cfg);
 }
 
 } /* namespace cinder */

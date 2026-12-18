@@ -13,13 +13,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include <macrdna/metal.h>
-
-#include "artifact_paths.h"
 #include "ggml_dequant.h"
 #include "kokoro_backend.h"
-#include "metal_ops_embedded.inc"
+#include "metal_runtime.h"
 #include "quant_format.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -250,14 +248,6 @@ void set_err(std::string *err, const std::string &msg)
 		*err = msg;
 }
 
-inline void release_buf(id<MTLBuffer> &b)
-{
-	if (b != nil) {
-		[b release];
-		b = nil;
-	}
-}
-
 inline void release_pso(id<MTLComputePipelineState> &p)
 {
 	if (p != nil) {
@@ -339,35 +329,8 @@ struct HostAdaINResBlock1 {
 int materialize_rows(const ModelStore &store, const TensorView &tv, uint64_t rows, uint64_t cols,
                      std::vector<float> &dst, std::string *err)
 {
-	uint64_t total = 0u;
-	if (rows == 0u || cols == 0u || __builtin_mul_overflow(rows, cols, &total) ||
-	    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-		set_err(err, "Kokoro tensor element count overflow: " + tv.name);
-		return -EINVAL;
-	}
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle;
-	std::string lerr;
-	const int rc = store.materialize_bundle(tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + tv.name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	const int vrc = validate_materialized_weight_bundle(bundle, cols, rows);
-	if (vrc != 0) {
-		set_err(err, "invalid weight bundle on " + tv.name);
-		return vrc;
-	}
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; ++r)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			set_err(err, "non-finite weight in " + tv.name);
-			return -EINVAL;
-		}
-	}
-	return 0;
+	return materialize_f32_rows(store, tv, static_cast<size_t>(rows), static_cast<size_t>(cols),
+	                            dst, err);
 }
 
 int load_1d(const ModelStore &store, const std::string &name, uint64_t expected_len, bool optional,
@@ -386,31 +349,28 @@ int load_1d(const ModelStore &store, const std::string &name, uint64_t expected_
 		return -EINVAL;
 	}
 	if (tv->ndims == 1u)
-		return materialize_rows(store, *tv, 1u, expected_len, dst, err);
+		return materialize_f32_rows(store, *tv, 1u, static_cast<size_t>(expected_len), dst,
+		                            err);
 	if (tv->ndims == 3u && tv->dims[0] == 1u && tv->dims[2] == 1u &&
 	    tv->dims[1] == expected_len)
-		return materialize_rows(store, *tv, expected_len, 1u, dst, err);
+		return materialize_f32_rows(store, *tv, static_cast<size_t>(expected_len), 1u, dst,
+		                            err);
 	if (tv->ndims == 2u && tv->dims[0] == expected_len && tv->dims[1] == 1u)
-		return materialize_rows(store, *tv, 1u, expected_len, dst, err);
-	return materialize_rows(store, *tv, tv->nelements() / tv->dims[0], tv->dims[0], dst, err);
+		return materialize_f32_rows(store, *tv, 1u, static_cast<size_t>(expected_len), dst,
+		                            err);
+	return materialize_f32_rows(store, *tv, static_cast<size_t>(tv->nelements() / tv->dims[0]),
+	                            static_cast<size_t>(tv->dims[0]), dst, err);
 }
 
 int load_2d(const ModelStore &store, const std::string &name, uint64_t rows, uint64_t cols,
             bool optional, std::vector<float> &dst, std::string *err)
 {
-	dst.clear();
-	const TensorView *tv = store.find_tensor(name);
-	if (!tv) {
-		if (optional)
-			return 0;
-		set_err(err, "missing Kokoro tensor: " + name);
-		return -ENOENT;
+	if (optional && !store.find_tensor(name)) {
+		dst.clear();
+		return 0;
 	}
-	if (tv->ndims != 2u || tv->dims[1] != rows || tv->dims[0] != cols) {
-		set_err(err, "Kokoro 2D tensor " + name + " shape mismatch");
-		return -EINVAL;
-	}
-	return materialize_rows(store, *tv, rows, cols, dst, err);
+	return load_f32_2d(store, name, static_cast<size_t>(rows), static_cast<size_t>(cols), dst,
+	                   err);
 }
 
 int load_linear(const ModelStore &store, const std::string &prefix, uint32_t out_dim,
@@ -781,54 +741,6 @@ struct DevAdaINResBlock1 {
 	id<MTLBuffer> alpha2[3] = {nil, nil, nil};
 };
 
-void release_linear(DevLinear &l)
-{
-	release_buf(l.w);
-	release_buf(l.b);
-}
-
-void release_conv1d(DevConv1d &c)
-{
-	release_buf(c.w);
-	release_buf(c.b);
-}
-
-void release_conv_t1d(DevConvT1d &c)
-{
-	release_buf(c.w);
-	release_buf(c.b);
-}
-
-void release_bilstm(DevBiLstm &b)
-{
-	release_linear(b.fwd.ih);
-	release_buf(b.fwd.w_hh);
-	release_linear(b.bwd.ih);
-	release_buf(b.bwd.w_hh);
-}
-
-void release_adain_res_blk(DevAdainResBlk &b)
-{
-	release_linear(b.norm1.fc);
-	release_linear(b.norm2.fc);
-	release_conv1d(b.conv1);
-	release_conv1d(b.conv2);
-	release_conv1d(b.conv1x1);
-	release_conv_t1d(b.pool);
-}
-
-void release_adain_resblock1(DevAdaINResBlock1 &rb)
-{
-	for (uint32_t m = 0u; m < 3u; ++m) {
-		release_conv1d(rb.convs1[m]);
-		release_conv1d(rb.convs2[m]);
-		release_linear(rb.adain1[m].fc);
-		release_linear(rb.adain2[m].fc);
-		release_buf(rb.alpha1[m]);
-		release_buf(rb.alpha2[m]);
-	}
-}
-
 struct KokoroPsos {
 	id<MTLComputePipelineState> gemm_f32 = nil;
 	id<MTLComputePipelineState> gemv_f32 = nil;
@@ -860,72 +772,6 @@ struct KokoroPsos {
 	id<MTLComputePipelineState> istft_ola = nil;
 };
 
-class Cmd
-{
-public:
-	explicit Cmd(id<MTLCommandQueue> q) : queue_(q) {}
-	~Cmd()
-	{
-		if (enc_ != nil)
-			[enc_ endEncoding];
-		enc_ = nil;
-		if (!cbs_.empty())
-			[cbs_.back() waitUntilCompleted];
-	}
-
-	id<MTLComputeCommandEncoder> begin()
-	{
-		if (enc_ != nil)
-			return enc_;
-		id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-		if (cb == nil)
-			return nil;
-		enc_ = [cb computeCommandEncoder];
-		if (enc_ == nil)
-			return nil;
-		cur_ = cb;
-		return enc_;
-	}
-
-	void flush()
-	{
-		if (enc_ == nil)
-			return;
-		[enc_ endEncoding];
-		enc_ = nil;
-		[cur_ commit];
-		cbs_.push_back(cur_);
-		cur_ = nil;
-	}
-
-	int finish()
-	{
-		flush();
-		int rc = 0;
-		for (id<MTLCommandBuffer> cb : cbs_) {
-			[cb waitUntilCompleted];
-			if ([cb status] != MTLCommandBufferStatusCompleted) {
-				NSError *e = [cb error];
-				std::fprintf(stderr,
-				             "MetalKokoroBackend: command buffer failed "
-				             "(status=%lu): %s\n",
-				             static_cast<unsigned long>([cb status]),
-				             e != nil ? [[e localizedDescription] UTF8String]
-				                      : "unknown error");
-				rc = -EIO;
-			}
-		}
-		cbs_.clear();
-		return rc;
-	}
-
-private:
-	id<MTLCommandQueue> queue_ = nil;
-	id<MTLCommandBuffer> cur_ = nil;
-	id<MTLComputeCommandEncoder> enc_ = nil;
-	std::vector<id<MTLCommandBuffer>> cbs_;
-};
-
 bool checked_buf_bytes(uint64_t elems, size_t elem_sz, NSUInteger max_buf_len, size_t &out_bytes)
 {
 	if (elems > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 255u))
@@ -944,11 +790,10 @@ bool checked_buf_bytes(uint64_t elems, size_t elem_sz, NSUInteger max_buf_len, s
 class MetalKokoroBackend final : public KokoroBackend
 {
 public:
-	MetalKokoroBackend() = default;
+	explicit MetalKokoroBackend(MetalRuntime *shared_rt = nullptr) : shared_rt_(shared_rt) {}
 
 	~MetalKokoroBackend() override
 	{
-		unload();
 		shutdown();
 	}
 
@@ -957,30 +802,32 @@ public:
 
 	int init_device()
 	{
-		if (mctx_ != nullptr)
+		if (rt_ != nullptr)
 			return 0;
-		int rc = macrdna_metal_ctx_create(&mctx_);
-		if (rc != 0 || mctx_ == nullptr)
-			return rc != 0 ? rc : -ENODEV;
-		void *raw_dev = macrdna_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
-		if (raw_dev == nullptr || raw_queue == nullptr) {
-			shutdown();
-			return -ENODEV;
+		if (shared_rt_ != nullptr) {
+			if (!shared_rt_->ready())
+				return -ENODEV;
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<MetalRuntime>();
+			MetalRuntimeConfig rcfg;
+			rcfg.residency_label = "cinder-kokoro";
+			const int crc = owned_rt_->init(rcfg);
+			if (crc != 0) {
+				owned_rt_.reset();
+				return crc;
+			}
+			rt_ = owned_rt_.get();
 		}
 
+		int rc = 0;
 		@autoreleasepool {
-			device_ = [static_cast<id<MTLDevice>>(raw_dev) retain];
-			queue_ = [static_cast<id<MTLCommandQueue>>(raw_queue) retain];
-			dummy_ = [device_ newBufferWithLength:64u
-						      options:MTLResourceStorageModeShared];
+			dummy_ = rt_->alloc_shared_buffer(64u);
 			if (dummy_ == nil) {
 				rc = -ENOMEM;
 			} else {
 				std::memset([dummy_ contents], 0, 64u);
-				rc = load_library();
-				if (rc == 0)
-					rc = build_pipelines();
+				rc = build_pipelines();
 			}
 		}
 		if (rc != 0)
@@ -995,6 +842,10 @@ public:
 	bool is_ready() const override
 	{
 		return ready_;
+	}
+	size_t memory_bytes() const override
+	{
+		return ready_ ? mem_bytes_ : 0u;
 	}
 
 	int init(const ModelStore &store, const KokoroConfig &cfg, std::string *err) override
@@ -1435,12 +1286,11 @@ public:
 							tw[base + 3u] = s_lo;
 						}
 					}
-					stft_tw_ = [device_
-						newBufferWithBytes:tw.data()
-							    length:static_cast<NSUInteger>(
-									   tw.size() *
-									   sizeof(int32_t))
-							   options:MTLResourceStorageModeShared];
+					stft_tw_ = rt_->alloc_shared_buffer(
+						tw.size() * sizeof(int32_t), tw.data());
+					if (stft_tw_ != nil)
+						mem_bytes_ +=
+							static_cast<size_t>([stft_tw_ length]);
 					rc = (stft_tw_ == nil) ? -ENOMEM : 0;
 				}
 			}
@@ -1506,8 +1356,8 @@ public:
 			std::memcpy([p1_s_pred_ contents], ref_style + S,
 			            static_cast<size_t>(S) * sizeof(float));
 
-			Cmd cmd(queue_);
-			id<MTLComputeCommandEncoder> enc = cmd.begin();
+			MetalCmdBatch cmd(*rt_);
+			id<MTLComputeCommandEncoder> enc = cmd.encoder();
 			if (enc == nil) {
 				set_err(err, "failed to create Metal command encoder");
 				return -EIO;
@@ -1523,8 +1373,8 @@ public:
 			const float bert_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 			for (uint32_t l = 0u; l < cfg_.plbert.num_hidden_layers; ++l) {
 				if (l > 0u && (l % 4u) == 0u) {
-					cmd.flush();
-					enc = cmd.begin();
+					cmd.commit_step();
+					enc = cmd.encoder();
 					if (enc == nil) {
 						set_err(err,
 						        "failed to create Metal command encoder "
@@ -1586,7 +1436,7 @@ public:
 			dispatch_transpose(enc, p1_tmp_, p1_t_cur_, H, T);
 			dispatch_linear(enc, p1_t_cur_, dur_proj_, p1_dur_logits_, T, false);
 
-			rc = cmd.finish();
+			rc = cmd.flush(err);
 			if (rc != 0) {
 				set_err(err, "Metal Kokoro phase 1 command buffer failed");
 				return rc;
@@ -1644,7 +1494,7 @@ public:
 			}
 
 			/* ---- Phase 2: Alignment -> Curves -> Decoder -> Generator -> iSTFT ---- */
-			enc = cmd.begin();
+			enc = cmd.encoder();
 			if (enc == nil) {
 				set_err(err, "failed to create Metal command encoder for Kokoro "
 				             "phase 2");
@@ -1724,8 +1574,8 @@ public:
 			const size_t n_res_k = cfg_.istftnet.resblock_kernel_sizes.size();
 
 			for (size_t i = 0u; i < n_ups; ++i) {
-				cmd.flush();
-				enc = cmd.begin();
+				cmd.commit_step();
+				enc = cmd.encoder();
 				if (enc == nil) {
 					set_err(err, "failed to create Metal command encoder for "
 					             "Kokoro generator stage");
@@ -1788,19 +1638,19 @@ public:
 			const uint32_t pad = n_fft / 2u;
 			const uint32_t l_pad = (t_post > 0u) ? ((t_post - 1u) * hop + n_fft) : 0u;
 			if (t_post == 0u || l_pad <= 2u * pad) {
-				rc = cmd.finish();
+				rc = cmd.flush(err);
 				out_pcm_24k.clear();
 				return rc;
 			}
 			const uint32_t out_len = l_pad - 2u * pad;
 			if ([p2_pcm_ length] < static_cast<uint64_t>(out_len) * sizeof(float)) {
 				set_err(err, "Kokoro iSTFT output exceeds PCM scratch buffer");
-				cmd.finish();
+				cmd.flush(err);
 				return -EINVAL;
 			}
 			dispatch_istft_ola(enc, p2_cur_, p2_pcm_, t_post, n_fft, hop, out_len);
 
-			rc = cmd.finish();
+			rc = cmd.flush(err);
 			if (rc != 0) {
 				set_err(err, "Metal Kokoro phase 2 command buffer failed");
 				return rc;
@@ -1813,63 +1663,79 @@ public:
 		}
 	}
 
-private:
-	int load_metallib_file(const std::string &path)
+	void unload() override
 	{
-		NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
-		if (ns_path == nil)
-			return -EINVAL;
-		NSURL *url = [NSURL fileURLWithPath:ns_path];
-		if (url == nil)
-			return -EINVAL;
-		NSError *nserr = nil;
-		library_ = [device_ newLibraryWithURL:url error:&nserr];
-		return library_ == nil ? -EINVAL : 0;
+		unload_impl();
 	}
 
-	int load_library()
+private:
+	void release_buf(id<MTLBuffer> &b)
 	{
-		for (const auto &p :
-		     engine::metallib_candidates(engine::executable_dir(), "metal_ops.metallib")) {
-			if (::access(p.c_str(), R_OK) == 0 && load_metallib_file(p) == 0)
-				return 0;
+		if (b == nil)
+			return;
+		mem_bytes_ -= std::min(mem_bytes_, static_cast<size_t>([b length]));
+		if (rt_ != nullptr) {
+			rt_->release_buffer(b);
+		} else {
+			[b release];
+			b = nil;
 		}
-		NSString *src = [NSString stringWithUTF8String:reinterpret_cast<const char *>(
-								       kEmbeddedMetalOpsSource)];
-		if (src == nil)
-			return -EINVAL;
-		NSError *nserr = nil;
-		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-		opts.languageVersion = MTLLanguageVersion3_1;
-		library_ = [device_ newLibraryWithSource:src options:opts error:&nserr];
-		[opts release];
-		if (library_ == nil) {
-			std::fprintf(stderr,
-			             "MetalKokoroBackend: compiling embedded kernels failed: %s\n",
-			             nserr != nil ? [[nserr localizedDescription] UTF8String]
-			                          : "unknown error");
-			return -EINVAL;
+	}
+
+	void release_linear(DevLinear &l)
+	{
+		release_buf(l.w);
+		release_buf(l.b);
+	}
+
+	void release_conv1d(DevConv1d &c)
+	{
+		release_buf(c.w);
+		release_buf(c.b);
+	}
+
+	void release_conv_t1d(DevConvT1d &c)
+	{
+		release_buf(c.w);
+		release_buf(c.b);
+	}
+
+	void release_bilstm(DevBiLstm &b)
+	{
+		release_linear(b.fwd.ih);
+		release_buf(b.fwd.w_hh);
+		release_linear(b.bwd.ih);
+		release_buf(b.bwd.w_hh);
+	}
+
+	void release_adain_res_blk(DevAdainResBlk &b)
+	{
+		release_linear(b.norm1.fc);
+		release_linear(b.norm2.fc);
+		release_conv1d(b.conv1);
+		release_conv1d(b.conv2);
+		release_conv1d(b.conv1x1);
+		release_conv_t1d(b.pool);
+	}
+
+	void release_adain_resblock1(DevAdaINResBlock1 &rb)
+	{
+		for (uint32_t m = 0u; m < 3u; ++m) {
+			release_conv1d(rb.convs1[m]);
+			release_conv1d(rb.convs2[m]);
+			release_linear(rb.adain1[m].fc);
+			release_linear(rb.adain2[m].fc);
+			release_buf(rb.alpha1[m]);
+			release_buf(rb.alpha2[m]);
 		}
-		return 0;
 	}
 
 	id<MTLComputePipelineState> make_pso(const char *name)
 	{
-		NSString *ns_name = [NSString stringWithUTF8String:name];
-		id<MTLFunction> fn = [library_ newFunctionWithName:ns_name];
-		if (fn == nil) {
-			std::fprintf(stderr, "MetalKokoroBackend: kernel '%s' not found\n", name);
-			return nil;
-		}
-		NSError *nserr = nil;
-		id<MTLComputePipelineState> pso =
-			[device_ newComputePipelineStateWithFunction:fn error:&nserr];
-		[fn release];
-		if (pso == nil) {
-			std::fprintf(stderr, "MetalKokoroBackend: PSO '%s' failed: %s\n", name,
-			             nserr != nil ? [[nserr localizedDescription] UTF8String]
-			                          : "unknown error");
-		}
+		std::string pso_err;
+		id<MTLComputePipelineState> pso = rt_->new_pso(name, &pso_err);
+		if (pso == nil)
+			std::fprintf(stderr, "MetalKokoroBackend: %s\n", pso_err.c_str());
 		return pso;
 	}
 
@@ -1919,19 +1785,21 @@ private:
 
 	id<MTLBuffer> new_shared(size_t bytes)
 	{
-		return [device_
-			newBufferWithLength:static_cast<NSUInteger>(std::max<size_t>(bytes, 16u))
-				    options:MTLResourceStorageModeShared];
+		id<MTLBuffer> b = rt_->alloc_shared_buffer(std::max<size_t>(bytes, 16u));
+		if (b != nil)
+			mem_bytes_ += static_cast<size_t>([b length]);
+		return b;
 	}
 
 	int upload_f32(const std::vector<float> &v, id<MTLBuffer> &out)
 	{
 		if (v.empty())
 			return 0;
-		out = [device_ newBufferWithBytes:v.data()
-					   length:static_cast<NSUInteger>(v.size() * sizeof(float))
-					  options:MTLResourceStorageModeShared];
-		return out == nil ? -ENOMEM : 0;
+		out = rt_->alloc_shared_buffer(v.size() * sizeof(float), v.data());
+		if (out == nil)
+			return -ENOMEM;
+		mem_bytes_ += static_cast<size_t>([out length]);
+		return 0;
 	}
 
 	int upload_linear(const HostLinear &src, DevLinear &dst)
@@ -2050,7 +1918,7 @@ private:
 		const uint64_t S = cfg_.style_dim;
 		const uint64_t g4 = 2u * H; /* 4 * (H / 2) */
 
-		const NSUInteger max_buf_len = [device_ maxBufferLength];
+		const NSUInteger max_buf_len = static_cast<NSUInteger>(rt_->max_buffer_length());
 		size_t ids_b = 0u, s_b = 0u, bh_b = 0u, hb_b = 0u, ffn_b = 0u;
 		size_t ht_b = 0u, xs_b = 0u, xg_b = 0u, gb_b = 0u, dur_b = 0u;
 		const uint64_t tmp_elems = std::max(t * H, t * (H + S));
@@ -2160,7 +2028,7 @@ private:
 		}
 		max_stage = std::max(max_stage, har_ch * (t_gx + 1u));
 
-		const NSUInteger max_buf_len = [device_ maxBufferLength];
+		const NSUInteger max_buf_len = static_cast<NSUInteger>(rt_->max_buffer_length());
 		size_t map_b = 0u, h_aln_b = 0u, sin_b = 0u, xg_b = 0u, f0_b = 0u;
 		size_t f0_d_b = 0u, asr_r_b = 0u, dec_x_b = 0u, stg_b = 0u, gb_b = 0u;
 		size_t noise_b = 0u, ph_b = 0u, sm_b = 0u, har_b = 0u, pcm_b = 0u;
@@ -2257,7 +2125,7 @@ private:
 		cap_p2_aln_ = 0u;
 	}
 
-	void unload()
+	void unload_impl()
 	{
 		@autoreleasepool {
 			release_phase1_scratch();
@@ -2331,11 +2199,13 @@ private:
 			release_buf(stft_win_);
 			release_buf(stft_tw_);
 		}
+		mem_bytes_ = 0u;
 		ready_ = false;
 	}
 
 	void shutdown()
 	{
+		unload_impl();
 		@autoreleasepool {
 			id<MTLComputePipelineState> *all[] = {
 				&psos_.gemm_f32,     &psos_.gemv_f32,      &psos_.transpose,
@@ -2351,24 +2221,15 @@ private:
 			};
 			for (auto *p : all)
 				release_pso(*p);
-			release_buf(dummy_);
-			if (library_ != nil) {
-				[library_ release];
-				library_ = nil;
-			}
-			if (queue_ != nil) {
-				[queue_ release];
-				queue_ = nil;
-			}
-			if (device_ != nil) {
-				[device_ release];
-				device_ = nil;
+			if (rt_ != nullptr)
+				rt_->release_buffer(dummy_);
+			else if (dummy_ != nil) {
+				[dummy_ release];
+				dummy_ = nil;
 			}
 		}
-		if (mctx_ != nullptr) {
-			macrdna_metal_ctx_destroy(mctx_);
-			mctx_ = nullptr;
-		}
+		rt_ = nullptr;
+		owned_rt_.reset();
 	}
 
 	/* ---- Dispatch helpers ---- */
@@ -2828,14 +2689,14 @@ private:
 			threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
-	macrdna_metal_ctx_t *mctx_ = nullptr;
-	id<MTLDevice> device_ = nil;
-	id<MTLCommandQueue> queue_ = nil;
-	id<MTLLibrary> library_ = nil;
+	MetalRuntime *shared_rt_ = nullptr;
+	std::unique_ptr<MetalRuntime> owned_rt_;
+	MetalRuntime *rt_ = nullptr;
 	id<MTLBuffer> dummy_ = nil;
 	KokoroPsos psos_;
 
 	bool ready_ = false;
+	size_t mem_bytes_ = 0u;
 	KokoroConfig cfg_;
 
 	/* ALBERT */
@@ -2945,9 +2806,9 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<KokoroBackend> create_metal_kokoro_backend()
+std::unique_ptr<KokoroBackend> create_metal_kokoro_backend(MetalRuntime *shared_rt)
 {
-	auto backend = std::make_unique<MetalKokoroBackend>();
+	auto backend = std::make_unique<MetalKokoroBackend>(shared_rt);
 	if (backend->init_device() != 0)
 		return nullptr;
 	return backend;

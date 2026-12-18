@@ -11,6 +11,8 @@
 #include "dflash2_model.h"
 #include "eagle3_model.h"
 #include "glm5_model.h"
+#include "hip_runtime.h"
+#include "metal_runtime.h"
 #include "mla_model.h"
 #include "model_memory_geometry.h"
 #include "moe_grouping.h"
@@ -1650,14 +1652,20 @@ void DualGpuEngine::shutdown()
 	vision_embed_cache_.reset();
 	vision_cfg_ = VisionConfig{};
 	vision_model_fp_.fill(0u);
+	vision_metal_rt_.reset();
+	vision_hip_rt_.reset();
 	if (audio_vlm_backend_) {
 		audio_vlm_backend_->unload();
 		audio_vlm_backend_.reset();
 	}
 	audio_embed_cache_.reset();
+	audio_vlm_metal_rt_.reset();
+	audio_vlm_hip_rt_.reset();
 	if (mctx_) {
-		macrdna_metal_ctx_destroy(mctx_);
+		if (mctx_owned_)
+			macrdna_metal_ctx_destroy(mctx_);
 		mctx_ = nullptr;
+		mctx_owned_ = false;
 	}
 	draft_store_.reset();
 	store_.reset();
@@ -1881,13 +1889,8 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 		break;
 
 	case GpuChoice::Metal:
-		if (!mctx_) {
-			int rc = macrdna_metal_ctx_create(&mctx_);
-			if (rc != 0 || !mctx_) {
-				set_err(err, "macrdna_metal_ctx_create failed (" + std::to_string(rc) + ")");
-				return nullptr;
-			}
-		}
+		if (ensure_metal_ctx(err) != 0)
+			return nullptr;
 		b = cfg_.is_inkling2() ? create_inkling2_metal_backend(mctx_) : create_metal_backend(mctx_);
 		if (!b)
 			set_err(err, "create_metal_backend returned null");
@@ -1948,6 +1951,52 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 	return b;
 }
 
+int DualGpuEngine::ensure_metal_ctx(std::string *err)
+{
+	if (mctx_)
+		return 0;
+	int rc = create_or_borrow_metal_ctx(nullptr, &mctx_, &mctx_owned_, err);
+	if (rc != 0 || !mctx_) {
+		if (err && err->empty())
+			set_err(err,
+			        "create_or_borrow_metal_ctx failed (" + std::to_string(rc) + ")");
+		return rc != 0 ? rc : -ENODEV;
+	}
+	return 0;
+}
+
+MetalRuntime *DualGpuEngine::ensure_metal_rt_for(std::unique_ptr<MetalRuntime> &slot,
+                                                 const char *residency_label, std::string *err)
+{
+	if (slot && slot->ready())
+		return slot.get();
+	if (ensure_metal_ctx(err) != 0)
+		return nullptr;
+	auto rt = std::make_unique<MetalRuntime>();
+	MetalRuntimeConfig rcfg;
+	rcfg.borrowed_mctx = mctx_;
+	rcfg.residency_label = residency_label;
+	if (rt->init(rcfg, err) != 0)
+		return nullptr;
+	slot = std::move(rt);
+	return slot.get();
+}
+
+HipRuntime *DualGpuEngine::ensure_hip_rt_for(std::unique_ptr<HipRuntime> &slot, std::string *err)
+{
+	if (slot && slot->ready())
+		return slot.get();
+	auto rt = std::make_unique<HipRuntime>();
+	HipRuntimeConfig rcfg;
+	rcfg.lib_path = opts_.hip_lib_path;
+	rcfg.module_path = opts_.hsaco_path;
+	rcfg.require_memset = false;
+	if (rt->init(rcfg, err) != 0)
+		return nullptr;
+	slot = std::move(rt);
+	return slot.get();
+}
+
 int DualGpuEngine::alloc_shared_arena(size_t arena_bytes,
 				      uint32_t slot_count,
 				      size_t slot_stride,
@@ -1963,14 +2012,8 @@ int DualGpuEngine::alloc_shared_arena(size_t arena_bytes,
 	const size_t min_arena = slot_stride * static_cast<size_t>(slot_count);
 	arena_bytes = align_up(std::max(arena_bytes, min_arena), MACRDNA_METAL_PAGE_SIZE);
 
-	if (!mctx_) {
-		int rc = macrdna_metal_ctx_create(&mctx_);
-		if (rc != 0 || !mctx_) {
-			set_err(err, "macrdna_metal_ctx_create failed for shared arena (" +
-					     std::to_string(rc) + ")");
-			return rc != 0 ? rc : -ENODEV;
-		}
-	}
+	if (int rc = ensure_metal_ctx(err); rc != 0)
+		return rc;
 
 	const struct macrdna_metal_hip_fns *hip_fns = nullptr;
 	if (primary_ && primary_->hip_alloc_fns())
@@ -2171,15 +2214,25 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			}
 
 			VisionGpuChoice vchoice = resolve_vision_gpu(opts_.mode, opts_.vision_gpu);
-			if (vchoice == VisionGpuChoice::Metal) {
-				vision_backend_ = create_metal_vision_backend();
-				if (!vision_backend_ && opts_.vision_gpu == VisionGpuChoice::Auto)
+			if (vchoice == VisionGpuChoice::Metal &&
+			    opts_.vision_gpu == VisionGpuChoice::Auto) {
+				if (MetalRuntime *mrt = ensure_vision_metal_rt())
+					vision_backend_ = create_metal_vision_backend(mrt);
+				if (!vision_backend_) {
+					vision_metal_rt_.reset();
 					vchoice = VisionGpuChoice::Cpu;
+				}
 			}
 			if (!vision_backend_) {
 				switch (vchoice) {
-				case VisionGpuChoice::Metal: vision_backend_ = create_metal_vision_backend(); break;
-				case VisionGpuChoice::Hip:   vision_backend_ = create_hip_vision_backend(); break;
+				case VisionGpuChoice::Metal:
+					if (MetalRuntime *mrt = ensure_vision_metal_rt(&verr))
+						vision_backend_ = create_metal_vision_backend(mrt);
+					break;
+				case VisionGpuChoice::Hip:
+					if (HipRuntime *hrt = ensure_vision_hip_rt(&verr))
+						vision_backend_ = create_hip_vision_backend(hrt);
+					break;
 				case VisionGpuChoice::Cpu:   vision_backend_ = create_cpu_vision_backend(); break;
 				default: break;
 				}
@@ -2260,10 +2313,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			std::unique_ptr<AudioVlmBackend> cand;
 			switch (ch) {
 			case VisionGpuChoice::Metal:
-				cand = create_metal_audio_vlm_backend();
+				if (MetalRuntime *mrt = ensure_audio_vlm_metal_rt(&aerr))
+					cand = create_metal_audio_vlm_backend(mrt);
 				break;
 			case VisionGpuChoice::Hip:
-				cand = create_hip_audio_vlm_backend();
+				if (HipRuntime *hrt = ensure_audio_vlm_hip_rt(&aerr))
+					cand = create_hip_audio_vlm_backend(hrt);
 				break;
 			case VisionGpuChoice::Cpu:
 				cand = create_cpu_audio_vlm_backend();
@@ -2282,6 +2337,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		int arc = try_audio_choice(achoice);
 		if (arc != 0 && opts_.vision_gpu == VisionGpuChoice::Auto &&
 		    achoice != VisionGpuChoice::Cpu) {
+			audio_vlm_metal_rt_.reset();
+			audio_vlm_hip_rt_.reset();
 			aerr.clear();
 			arc = try_audio_choice(VisionGpuChoice::Cpu);
 		}

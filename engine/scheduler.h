@@ -630,13 +630,20 @@ private:
 	std::unique_ptr<KvSwapStore> kv_swap_store_;
 	std::unique_ptr<ExecState>   exec_;
 
+	macrdna_metal_ctx_t *mctx_ = nullptr;
+	bool mctx_owned_ = false;
+
 	VisionConfig                      vision_cfg_;
+	std::unique_ptr<MetalRuntime> vision_metal_rt_;
+	std::unique_ptr<HipRuntime> vision_hip_rt_;
 	std::unique_ptr<VisionBackend>    vision_backend_;
 	std::array<uint8_t, 16>           vision_model_fp_{};
 	std::unique_ptr<VisionEmbedCache> vision_embed_cache_;
 	std::mutex                        vision_encode_mu_; /* serializes ViT encodes across submitting threads */
 	int prepare_vision_request(BatchSubmitItem &item, std::string *err);
 
+	std::unique_ptr<MetalRuntime> audio_vlm_metal_rt_;
+	std::unique_ptr<HipRuntime> audio_vlm_hip_rt_;
 	std::unique_ptr<AudioVlmBackend> audio_vlm_backend_;
 	std::unique_ptr<AudioEmbedCache> audio_embed_cache_;
 	std::mutex audio_encode_mu_; /* serializes AudioVlm encodes across submitting threads */
@@ -644,7 +651,6 @@ private:
 	bool                        shared_zero_copy_ = false;
 	uint32_t                    effective_slots_  = 1u;
 
-	macrdna_metal_ctx_t  *mctx_      = nullptr;
 	macrdna_metal_buf_t  *shared_    = nullptr;
 	macrdna_metal_ring_t *ring_      = nullptr;
 
@@ -706,6 +712,27 @@ private:
 	size_t   expert_out_offset_           = 0;
 	size_t   prefill_decode_slot_stride_  = 0;
 
+	int ensure_metal_ctx(std::string *err);
+	MetalRuntime *ensure_metal_rt_for(std::unique_ptr<MetalRuntime> &slot,
+	                                  const char *residency_label, std::string *err = nullptr);
+	HipRuntime *ensure_hip_rt_for(std::unique_ptr<HipRuntime> &slot,
+	                              std::string *err = nullptr);
+	MetalRuntime *ensure_vision_metal_rt(std::string *err = nullptr)
+	{
+		return ensure_metal_rt_for(vision_metal_rt_, "cinder-vision", err);
+	}
+	HipRuntime *ensure_vision_hip_rt(std::string *err = nullptr)
+	{
+		return ensure_hip_rt_for(vision_hip_rt_, err);
+	}
+	MetalRuntime *ensure_audio_vlm_metal_rt(std::string *err = nullptr)
+	{
+		return ensure_metal_rt_for(audio_vlm_metal_rt_, "cinder-audio-vlm", err);
+	}
+	HipRuntime *ensure_audio_vlm_hip_rt(std::string *err = nullptr)
+	{
+		return ensure_hip_rt_for(audio_vlm_hip_rt_, err);
+	}
 	std::unique_ptr<ComputeBackend> make_backend(GpuChoice choice, std::string *err);
 	ComputeBackend *draft_backend() const { return secondary_ ? secondary_.get() : primary_.get(); }
 	void sync_backends();

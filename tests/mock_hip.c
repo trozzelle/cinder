@@ -30,7 +30,7 @@ static struct mock_hip_state g_st = {
 	.fail_memset_after = -1,
 };
 
-#define MOCK_MAX_FNS 512
+#define MOCK_MAX_FNS 4096
 static char g_fn_names[MOCK_MAX_FNS][64];
 
 #define MOCK_MAX_SIGS 128

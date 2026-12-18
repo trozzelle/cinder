@@ -10,6 +10,7 @@
 
 #include "model_config.h"
 #include "quant_format.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -114,24 +115,10 @@ int load_matrix_f32(const ModelStore &store,
 		return -EINVAL;
 	}
 
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle                      bundle{};
-	std::string                       lerr;
-	const int rc = store.materialize_bundle(*tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; r++)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			dst.clear();
-			set_err(err, "vision tensor " + name + " contains non-finite values");
-			return -EINVAL;
-		}
-	}
+	const int rc = materialize_f32_rows(store, *tv, static_cast<size_t>(rows),
+	                                    static_cast<size_t>(cols), dst, err);
+	if (rc != 0)
+		return rc;
 	if (shape) {
 		shape->rows = rows;
 		shape->cols = cols;
@@ -1244,7 +1231,8 @@ public:
 		loaded_ = false;
 	}
 
-	int encode(const PreprocessedImage &img, VisionOutput &out, std::string *err) override
+	int encode(const PreprocessedImage &img, VisionOutput &out, std::string *err,
+	           std::function<void()> on_heartbeat) override
 	{
 		out = VisionOutput{};
 		if (!loaded_) {
@@ -1344,6 +1332,8 @@ public:
 			effective_depth = std::min<uint32_t>(cfg.depth, static_cast<uint32_t>(cfg.vision_feature_layer));
 		}
 		for (uint32_t L = 0u; L < effective_depth; L++) {
+			if (on_heartbeat)
+				on_heartbeat();
 			const VisionBlockWeights &b = w_.blocks[L];
 			apply_norm(cfg, x.data(), N_enc, D, b.ln1_w, b.ln1_b, tmp.data());
 			if (use_clip &&

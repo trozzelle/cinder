@@ -4173,7 +4173,7 @@ void CinderServer::worker_loop()
 			                                        uint32_t cached) {
 				gpu_watchdog_
 					.heartbeat(); /* every prefill chunk proves the GPU is still making progress */
-				if (!job->on_prefill)
+				if (total == 0u || !job->on_prefill)
 					return;
 				{
 					std::lock_guard<std::mutex> jlk(job->mu);
@@ -4203,7 +4203,11 @@ void CinderServer::worker_loop()
 				}
 				job->notify_waiters();
 			};
-			int src = engine_.submit_batch_request(std::move(bitem));
+			int src = 0;
+			{
+				GpuWatchdog::DispatchScope wd(&gpu_watchdog_, "submit_batch");
+				src = engine_.submit_batch_request(std::move(bitem));
+			}
 			if (src != 0) {
 				{
 					std::lock_guard<std::mutex> jlk(job->mu);
