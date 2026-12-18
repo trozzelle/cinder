@@ -313,6 +313,10 @@ bool parse_mode_name(const std::string &s, bool &is_auto, FitExecMode &m)
 	if (s == "single-cpu" || s == "cpu")     { m = FitExecMode::SingleCpu;     return true; }
 	if (s == "single-metal" || s == "metal") { m = FitExecMode::SingleMetal;   return true; }
 	if (s == "single-hip" || s == "hip")     { m = FitExecMode::SingleHip;     return true; }
+	if (s == "single-cuda" || s == "cuda") {
+		m = FitExecMode::SingleCuda;
+		return true;
+	}
 	if (s == "layer-split")                  { m = FitExecMode::LayerSplit;    return true; }
 	if (s == "expert-split")                 { m = FitExecMode::ExpertSplit;   return true; }
 	if (s == "speculative")                  { m = FitExecMode::Speculative;   return true; }
@@ -341,6 +345,10 @@ bool parse_gpu_name(const std::string &s, FitGpuChoice &out)
 	if (s == "cpu")                 { out = FitGpuChoice::Cpu;   return true; }
 	if (s == "metal")               { out = FitGpuChoice::Metal; return true; }
 	if (s == "hip" || s == "r9700") { out = FitGpuChoice::Hip;   return true; }
+	if (s == "cuda") {
+		out = FitGpuChoice::Cuda;
+		return true;
+	}
 	return false;
 }
 
@@ -401,7 +409,7 @@ bool parse_reasoning_name(const std::string &s, std::string &out)
 }
 
 constexpr const char *kAutoPolicyExpect =
-	"one of hip-first, metal-first, unified-first, metal-only, prefill-first";
+	"one of hip-first, metal-first, unified-first, metal-only, prefill-first, cuda-first";
 
 /* ---- model reference resolution ------------------------------------------------------------- */
 
@@ -927,9 +935,10 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	if (const TomlValue *mv = t.find("mode")) {
 		bool is_auto = false;
 		if (!mv->is_string() || !parse_mode_name(mv->str, is_auto, m.mode)) {
-			return d.fail(mv->line, "'mode' must be auto, single-cpu, single-metal, "
-			                        "single-hip, layer-split, expert-split, "
-			                        "speculative, prefill-decode or prefill-accel");
+			return d.fail(mv->line,
+			              "'mode' must be auto, single-cpu, single-metal, "
+			              "single-hip, single-cuda, layer-split, expert-split, "
+			              "speculative, prefill-decode or prefill-accel");
 		}
 		m.mode_auto = is_auto;
 	}

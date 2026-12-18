@@ -845,6 +845,8 @@ McpToolResult tool_model_info(const CtxPtr &c, const JsonValue &args)
 			freq.explicit_mode = FitExecMode::SingleMetal;
 		else if (mode == "single-hip")
 			freq.explicit_mode = FitExecMode::SingleHip;
+		else if (mode == "single-cuda")
+			freq.explicit_mode = FitExecMode::SingleCuda;
 		else if (mode == "layer-split")
 			freq.explicit_mode = FitExecMode::LayerSplit;
 		else if (mode == "expert-split")

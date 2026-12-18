@@ -34,21 +34,25 @@ enum class FitExecMode : uint32_t {
 	Speculative = 4,
 	PrefillDecode = 5,
 	ExpertSplit = 6,
-	PrefillAccel = 8, /* reserve 7 for SingleCuda to preserve ExecMode ABI */
+	SingleCuda = 7, /* matches ExecMode::SingleCuda = 7 */
+	PrefillAccel = 8,
 };
 
 enum class FitGpuChoice : uint32_t {
-	Cpu   = 0,
+	Cpu = 0,
 	Metal = 1,
-	Hip   = 2,
+	Hip = 2,
+	Cuda = 3, /* matches GpuChoice::Cuda = 3 */
 };
 
 enum class AutoPolicy : uint8_t {
-	HipFirst = 0,     /* single-hip -> expert/layer-split -> single-metal */
-	MetalFirst = 1,   /* single-metal -> single-hip -> expert/layer-split */
+	HipFirst =
+		0, /* single-hip (or single-cuda) -> expert/layer-split -> single-metal; alias: egpu-first */
+	MetalFirst = 1,   /* single-metal -> single-hip / single-cuda -> expert/layer-split */
 	UnifiedFirst = 2, /* expert/layer-split (>= 8 GiB weights) -> hip-first */
-	MetalOnly = 3,    /* single-metal only; never probes or uses HIP */
+	MetalOnly = 3,    /* single-metal only; never probes or uses HIP or CUDA */
 	PrefillFirst = 4, /* prefill-decode -> prefill-accel -> hip-first fallback */
+	CudaFirst = 5,    /* single-cuda -> single-hip / splits -> single-metal */
 };
 
 bool        parse_auto_policy(std::string_view s, AutoPolicy &out);
@@ -60,13 +64,28 @@ const char *fit_arch_name(ArchKind a);
 /*
  * Shared VRAM budget helpers (used by both DualGpuEngine and the zero-GPU fit planner):
  *  - HIP: requested_gb when finite & > 0, else 87.5% of hip_total_vram_bytes (GiB), fallback 28.0.
+ *  - CUDA: requested_gb when finite & > 0, else 87.5% of cuda_total_vram_bytes (GiB), fallback 21.0.
  *  - Metal: requested_gb * 1e9 when finite & > 0, else 90% of recommended_ws_bytes (0 when unknown).
  */
 float    fit_resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes);
+float fit_resolve_auto_cuda_budget_gb(float requested_gb, uint64_t cuda_total_vram_bytes);
 uint64_t fit_resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes);
 
-/* Usable HIP bytes corresponding to DualGpuEngine's 0.90 safety factor on top of budget_gb * 1e9. */
+/* Usable discrete GPU bytes corresponding to DualGpuEngine's 0.90 safety factor on top of budget_gb * 1e9. */
 uint64_t fit_resolve_hip_usable_bytes(float requested_gb, uint64_t hip_total_vram_bytes);
+uint64_t fit_resolve_cuda_usable_bytes(float requested_gb, uint64_t cuda_total_vram_bytes);
+
+struct ExternalGpuInfo {
+	std::string id;                        /* canonical: "hip:0", "hip:1", "cuda:0", ... */
+	FitGpuChoice kind = FitGpuChoice::Hip; /* Hip or Cuda */
+	uint32_t device_index = 0u;
+	bool online = false;
+	std::string name;
+	std::string socket_path; /* macrdnad socket for Hip; empty for direct CUDA */
+	uint64_t vram_total_bytes = 0u;
+	uint64_t vram_free_bytes = 0u;
+	uint64_t dart_pool_bytes = 0u;
+};
 
 struct HardwareProfile {
 	uint64_t host_ram_bytes          = 0u;
@@ -75,7 +94,33 @@ struct HardwareProfile {
 	uint64_t hip_vram_total_bytes    = 0u;
 	uint64_t hip_vram_free_bytes     = 0u;
 	uint64_t hip_dart_pool_bytes     = 0u;
+	bool cuda_available = false;
+	uint64_t cuda_vram_total_bytes = 0u;
+	uint64_t cuda_vram_free_bytes = 0u;
+	std::vector<ExternalGpuInfo> external_gpus;
 };
+
+/*
+ * Reconciles HardwareProfile's legacy scalar fields (hip_*, cuda_*) with external_gpus in both
+ * directions: synthesizes hip:0 / cuda:0 when only scalars are populated, or syncs the first
+ * online Hip / Cuda entry back into scalars when external_gpus is populated.
+ */
+void normalize_hardware_profile(HardwareProfile &hw);
+
+/*
+ * Enforces the single-active-eGPU gate when allow_multi_egpu is false: keeps at most one online
+ * external GPU (preferring Cuda for AutoPolicy::CudaFirst, else Hip, then lowest device_index),
+ * marks excess entries offline, and calls normalize_hardware_profile().
+ */
+void enforce_single_egpu_gate(HardwareProfile &hw, AutoPolicy policy, bool allow_multi_egpu);
+
+/*
+ * Zero-link runtime probe for NVIDIA CUDA / macnv devices via dlopen("libcuda.dylib").
+ * Returns 0 and appends cuda:0..cuda:N-1 entries to `out`, or negated errno (-ENOENT / -ENOTSUP /
+ * -ENODEV) when libcuda.dylib or devices are unavailable.
+ */
+int probe_cuda_devices(std::vector<ExternalGpuInfo> &out,
+                       const std::string &cuda_lib_override = {});
 
 struct FitRequest {
 	AutoPolicy  policy                = AutoPolicy::HipFirst;
@@ -86,9 +131,13 @@ struct FitRequest {
 	KvCacheType kv_type_k             = KvCacheType::F16;
 	KvCacheType kv_type_v             = KvCacheType::F16;
 	float       hip_vram_budget_gb    = 0.0f;  /* 0 = auto */
+	float cuda_vram_budget_gb = 0.0f;          /* 0 = auto */
 	float       metal_vram_budget_gb  = 0.0f;  /* 0 = auto */
 	uint64_t    metal_locked_bytes    = 0u;    /* bytes already locked by pinned models on Metal */
 	uint64_t    hip_locked_bytes      = 0u;    /* bytes already locked by pinned models on HIP */
+	uint64_t cuda_locked_bytes = 0u; /* bytes already locked by pinned models on CUDA */
+	std::string
+		preferred_device_id; /* optional canonical device ID ("metal", "hip:0", "cuda:0", ...) */
 	bool         has_first_gpu         = false;
 	FitGpuChoice first_gpu             = FitGpuChoice::Metal;
 	bool         has_second_gpu        = false;
@@ -156,8 +205,12 @@ struct FitPlan {
 	uint32_t     resolved_context_len = 4096u;
 	uint64_t     metal_bytes          = 0u;
 	uint64_t     hip_bytes            = 0u;
+	uint64_t cuda_bytes = 0u;
 	uint64_t     metal_budget_bytes   = 0u;
 	uint64_t     hip_budget_bytes     = 0u;
+	uint64_t cuda_budget_bytes = 0u;
+	std::string first_device_id;
+	std::string second_device_id;
 	bool moe_cache_enabled = false;
 	uint32_t moe_cache_slots = 0u;
 	uint64_t moe_cache_vram_bytes = 0u;
@@ -208,6 +261,9 @@ int build_engine_fit_request(const EngineOptions &opts,
 
 /* Planning `req` needs the R9700's VRAM size: probe it before plan_model_fit. */
 bool fit_request_needs_hip(const FitRequest &req);
+
+/* Planning `req` may select CUDA: probe macnv / libcuda.dylib before plan_model_fit. */
+bool fit_request_needs_cuda(const FitRequest &req);
 
 /*
  * Device bytes of a DFlash2 sidecar drafter next to its target: F16 projections, convs, fc, optional own

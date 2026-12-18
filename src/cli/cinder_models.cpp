@@ -944,7 +944,7 @@ void print_models_usage()
 	            "  --fit                  Inspect each model and show hardware fit & "
 	            "recommended mode\n"
 	            "  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only "
-	            "| prefill-first\n"
+	            "| prefill-first | cuda-first\n"
 	            "  --dir <path>           Override local model cache directory\n"
 	            "  -h, --help             Show this help\n");
 }
@@ -958,7 +958,7 @@ void print_info_usage()
 		"\n"
 		"Options:\n"
 		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only | "
-		"prefill-first\n"
+		"prefill-first | cuda-first\n"
 		"  --mode <mode>          Evaluate an explicit mode instead of auto placement\n"
 		"  --context-len <N|auto> Context length (default: auto)\n"
 		"  --weights <mode>       Load-time ISQ: none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4 "
@@ -2098,7 +2098,7 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 				std::fprintf(stderr,
 				             "cinder models: invalid --auto-policy (expected "
 				             "hip-first|metal-first|unified-first|metal-only|"
-				             "prefill-first)\n");
+				             "prefill-first|cuda-first)\n");
 				return 2;
 			}
 			++i;
@@ -2286,6 +2286,10 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		if (s == "single-cpu" || s == "cpu")     { out = cinder::FitExecMode::SingleCpu; return true; }
 		if (s == "single-metal" || s == "metal") { out = cinder::FitExecMode::SingleMetal; return true; }
 		if (s == "single-hip" || s == "hip")     { out = cinder::FitExecMode::SingleHip; return true; }
+		if (s == "single-cuda" || s == "cuda") {
+			out = cinder::FitExecMode::SingleCuda;
+			return true;
+		}
 		if (s == "layer-split")                  { out = cinder::FitExecMode::LayerSplit; return true; }
 		if (s == "expert-split")                 { out = cinder::FitExecMode::ExpertSplit; return true; }
 		if (s == "speculative")                  { out = cinder::FitExecMode::Speculative; return true; }
