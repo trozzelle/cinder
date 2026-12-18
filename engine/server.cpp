@@ -8,7 +8,6 @@
 #include "audio_decode.h"
 #include "audio_encode.h"
 #include "grammar_gbnf.h"
-#include "http_multipart.h"
 #include "json.h"
 #include "keep_awake.h"
 #include "media_ingest.h"
@@ -22,7 +21,9 @@
 #include "sampling.h"
 #include "scope_server.h"
 #include "server_anthropic.h"
+#include "server_audio.h"
 #include "server_ollama.h"
+#include "server_openai.h"
 #include "server_responses.h"
 #include "thinking_budget.h"
 #include "tool_call.h"
@@ -80,19 +81,6 @@ OllamaModelDetails ollama_details(const std::string &model_path, const std::stri
 	d.format = gguf ? "gguf" : "safetensors";
 	d.family = arch_name;
 	return d;
-}
-
-std::string format_supported_voices_suffix(const std::vector<std::string> &voices)
-{
-	if (voices.empty())
-		return {};
-	std::string out = "; supported voices: ";
-	for (size_t i = 0u; i < voices.size(); ++i) {
-		if (i > 0u)
-			out += ", ";
-		out += voices[i];
-	}
-	return out;
 }
 
 void set_err(std::string *err, const std::string &msg)
@@ -281,28 +269,19 @@ struct SseStream {
 	}
 };
 
-JsonValue build_usage_json(const RunStats &st, bool include_prediction_details = false,
-                           uint64_t override_completion_tokens = UINT64_MAX)
+OpenAiUsage to_openai_usage(const RunStats &st, bool include_prediction_details,
+                            uint64_t override_completion_tokens)
 {
-	const uint64_t comp_toks = (override_completion_tokens != UINT64_MAX)
-	                                   ? override_completion_tokens
-	                                   : static_cast<uint64_t>(st.generated_tokens);
-	JsonValue usage = JsonValue::make_object();
-	usage["prompt_tokens"]     = static_cast<int64_t>(st.prompt_tokens);
-	usage["completion_tokens"] = static_cast<int64_t>(comp_toks);
-	usage["total_tokens"]      = static_cast<int64_t>(st.prompt_tokens + comp_toks);
-	if (st.cached_prompt_tokens > 0u) {
-		JsonValue ptd = JsonValue::make_object();
-		ptd["cached_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
-		usage["prompt_tokens_details"] = std::move(ptd);
-	}
-	if (include_prediction_details) {
-		JsonValue ctd = JsonValue::make_object();
-		ctd["accepted_prediction_tokens"] = static_cast<int64_t>(st.accepted_prediction_tokens);
-		ctd["rejected_prediction_tokens"] = static_cast<int64_t>(st.rejected_prediction_tokens);
-		usage["completion_tokens_details"] = std::move(ctd);
-	}
-	return usage;
+	OpenAiUsage u;
+	u.prompt_tokens = st.prompt_tokens;
+	u.cached_prompt_tokens = st.cached_prompt_tokens;
+	u.accepted_prediction_tokens = st.accepted_prediction_tokens;
+	u.rejected_prediction_tokens = st.rejected_prediction_tokens;
+	u.completion_tokens = (override_completion_tokens != UINT64_MAX)
+	                              ? override_completion_tokens
+	                              : static_cast<uint64_t>(st.generated_tokens);
+	u.include_prediction_details = include_prediction_details;
+	return u;
 }
 
 bool find_query_param(std::string_view query, std::string_view key, std::string &out_val)
@@ -325,106 +304,6 @@ bool find_query_param(std::string_view query, std::string_view key, std::string 
 		pos = amp + 1u;
 	}
 	return false;
-}
-
-struct Ws6aRequestExtras {
-	uint32_t    n = 1u;
-	std::string prompt_cache_key;
-	int32_t     id_slot = -1;
-	std::string grammar;
-	bool        has_prediction = false;
-	std::string prediction_text;
-};
-
-int parse_ws6a_request_extras(const JsonValue &j, uint32_t max_slots, bool allow_prediction,
-                              Ws6aRequestExtras &out, std::string &err)
-{
-	out = Ws6aRequestExtras{};
-	if (const JsonValue *nv = j.find("n"); nv && !nv->is_null()) {
-		if (!nv->is_int()) {
-			err = "'n' must be an integer between 1 and 16";
-			return -EINVAL;
-		}
-		const int64_t nval = nv->as_int(0);
-		if (nval < 1 || nval > 16) {
-			err = "'n' must be between 1 and 16";
-			return -EINVAL;
-		}
-		out.n = static_cast<uint32_t>(nval);
-	}
-	if (const JsonValue *pck = j.find("prompt_cache_key"); pck && !pck->is_null()) {
-		if (!pck->is_string()) {
-			err = "'prompt_cache_key' must be a string";
-			return -EINVAL;
-		}
-		if (pck->as_string().size() > 256u) {
-			err = "'prompt_cache_key' exceeds 256 byte limit";
-			return -EINVAL;
-		}
-		out.prompt_cache_key = pck->as_string();
-	}
-	if (const JsonValue *sv = j.find("id_slot"); sv && !sv->is_null()) {
-		if (!sv->is_int()) {
-			err = "'id_slot' must be an integer (-1 or 0.." +
-			      std::to_string(max_slots > 0u ? max_slots - 1u : 0u) + ")";
-			return -EINVAL;
-		}
-		const int64_t sid = sv->as_int(-1);
-		if (sid < -1 || (sid >= 0 && static_cast<uint64_t>(sid) >= max_slots)) {
-			err = "'id_slot' out of range (expected -1 or 0.." +
-			      std::to_string(max_slots > 0u ? max_slots - 1u : 0u) + ")";
-			return -EINVAL;
-		}
-		out.id_slot = static_cast<int32_t>(sid);
-	}
-	if (const JsonValue *gv = j.find("grammar"); gv && !gv->is_null()) {
-		if (!gv->is_string() || gv->as_string().empty()) {
-			err = "'grammar' must be a non-empty GBNF string";
-			return -EINVAL;
-		}
-		out.grammar = gv->as_string();
-	}
-	if (allow_prediction) {
-		if (const JsonValue *pv = j.find("prediction"); pv && !pv->is_null()) {
-			if (!pv->is_object()) {
-				err = "'prediction' must be an object";
-				return -EINVAL;
-			}
-			const JsonValue *tv = pv->find("type");
-			if (!tv || !tv->is_string() || tv->as_string() != "content") {
-				err = "'prediction.type' must be \"content\"";
-				return -EINVAL;
-			}
-			const JsonValue *cv = pv->find("content");
-			if (!cv) {
-				err = "'prediction.content' is required";
-				return -EINVAL;
-			}
-			out.has_prediction = true;
-			if (cv->is_string()) {
-				out.prediction_text = cv->as_string();
-			} else if (cv->is_array()) {
-				for (const JsonValue &part : cv->as_array()) {
-					if (!part.is_object()) {
-						err = "'prediction.content' items must be objects";
-						return -EINVAL;
-					}
-					const JsonValue *pt = part.find("type");
-					const JsonValue *tx = part.find("text");
-					if (!pt || !pt->is_string() || pt->as_string() != "text" ||
-					    !tx || !tx->is_string()) {
-						err = "'prediction.content' items must have type \"text\" and string \"text\"";
-						return -EINVAL;
-					}
-					out.prediction_text += tx->as_string();
-				}
-			} else {
-				err = "'prediction.content' must be a string or an array of text parts";
-				return -EINVAL;
-			}
-		}
-	}
-	return 0;
 }
 
 std::string strip_slot_dir_slashes(std::string p)
@@ -536,295 +415,10 @@ const char *compute_finish_reason(const GenerateRequest &req,
 	return hit_len ? "length" : "stop";
 }
 
-void parse_common_sampling(const JsonValue &j, GenerateRequest &req, uint32_t default_max_tokens)
-{
-	constexpr int64_t kMaxInt32 = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-	req.max_tokens = default_max_tokens;
-	if (const JsonValue *mt = j.find("max_completion_tokens"); mt && mt->is_number()) {
-		int64_t v = std::clamp<int64_t>(mt->as_int(default_max_tokens), 0, kMaxInt32);
-		req.max_tokens = static_cast<uint32_t>(v);
-	} else if (const JsonValue *mt2 = j.find("max_tokens"); mt2 && mt2->is_number()) {
-		int64_t v = std::clamp<int64_t>(mt2->as_int(default_max_tokens), 0, kMaxInt32);
-		req.max_tokens = static_cast<uint32_t>(v);
-	}
-
-	if (const JsonValue *t = j.find("temperature"); t && t->is_number()) {
-		double tv = t->as_double(0.0);
-		if (std::isfinite(tv))
-			req.temperature = static_cast<float>(std::clamp(tv, 0.0, 100.0));
-	}
-	if (const JsonValue *tp = j.find("top_p"); tp && tp->is_number()) {
-		double pv = tp->as_double(0.95);
-		if (std::isfinite(pv))
-			req.top_p = static_cast<float>(std::clamp(pv, 0.01, 1.0));
-	}
-	if (const JsonValue *tk = j.find("top_k"); tk && tk->is_number()) {
-		int64_t kv = std::clamp<int64_t>(tk->as_int(40), 0, kMaxInt32);
-		req.top_k = static_cast<int32_t>(kv);
-	}
-	if (const JsonValue *sd = j.find("seed"); sd && sd->is_number()) {
-		req.seed = static_cast<uint64_t>(sd->as_int(42));
-		req.has_seed = true;
-	}
-	if (const JsonValue *st = j.find("stop")) {
-		if (st->is_string() && !st->as_string().empty()) {
-			req.stop_strings.push_back(st->as_string());
-		} else if (st->is_array()) {
-			for (const JsonValue &el : st->as_array()) {
-				if (el.is_string() && !el.as_string().empty()) {
-					req.stop_strings.push_back(el.as_string());
-					if (req.stop_strings.size() >= 8u)
-						break;
-				}
-			}
-		}
-	}
-}
-
-std::string extract_message_text(const JsonValue &content_val)
-{
-	if (content_val.is_string())
-		return content_val.as_string();
-	if (content_val.is_array()) {
-		std::string out;
-		for (const JsonValue &part : content_val.as_array()) {
-			if (!part.is_object())
-				continue;
-			const JsonValue *t = part.find("text");
-			if (t && t->is_string()) {
-				if (!out.empty())
-					out.push_back('\n');
-				out.append(t->as_string());
-			}
-		}
-		return out;
-	}
-	return {};
-}
-
-/* MediaIngest, ingest_media, ingest_video, expand_media_prompt, attach_media, attach_vlm_audio,
- * and image_placeholder_id live in engine/media_ingest.{h,cpp}. */
-
-/* Parse OpenAI chat messages, including assistant tool_calls history and tool results. */
-int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::string &err,
-                        const MediaLoadOptions *media, MediaIngest &ing,
-                        const VideoLoadOptions *video_opt = nullptr, bool native_video = false,
-                        const AudioDecodeOptions *audio_opt = nullptr)
-{
-	out.clear();
-	out.reserve(msgs.as_array().size());
-	for (const JsonValue &mv : msgs.as_array()) {
-		if (!mv.is_object()) {
-			err = "each message must be an object";
-			return -EINVAL;
-		}
-		ChatMessage cm;
-		if (const JsonValue *rv = mv.find("role"); rv && rv->is_string())
-			cm.role = rv->as_string();
-		if (cm.role == "developer")
-			cm.role = "system";
-		else if (cm.role == "function")
-			cm.role = "tool";
-		if (const JsonValue *cv = mv.find("content")) {
-			cm.content = extract_message_text(*cv);
-			if (cv->is_array()) {
-				const std::string where = "messages[" + std::to_string(out.size()) + "].content";
-				for (size_t pi = 0u; pi < cv->as_array().size(); pi++) {
-					const JsonValue &part = cv->as_array()[pi];
-					if (!part.is_object())
-						continue;
-					const std::string at = where + "[" + std::to_string(pi) + "]";
-					const JsonValue  *ty = part.find("type");
-					const std::string kind = ty && ty->is_string() ? ty->as_string() : std::string();
-					if (kind == "image_url") {
-						if (!media) {
-							err = at + ": " + kNoVisionMessage;
-							return -EINVAL;
-						}
-						const JsonValue *iu  = part.find("image_url");
-						const JsonValue *url = iu;
-						const JsonValue *det = nullptr;
-						if (iu && iu->is_object()) {
-							url = iu->find("url");
-							det = iu->find("detail");
-						}
-						if (!url || !url->is_string()) {
-							err = at + ".image_url.url: must be a string";
-							return -EINVAL;
-						}
-						if (ingest_media(url->as_string(), false, parse_detail_level(det), *media, ing, cm,
-								 at + ".image_url", err) != 0)
-							return -EINVAL;
-					} else if (kind == "video_url") {
-						if (!video_opt) {
-							err = at + ": " + kNoVisionMessage;
-							return -EINVAL;
-						}
-						const JsonValue *vu = part.find("video_url");
-						const JsonValue *url = vu;
-						const JsonValue *det = part.find("detail");
-						const JsonValue *fps = part.find("fps");
-						const JsonValue *mf = part.find("max_frames");
-						if (vu && vu->is_object()) {
-							url = vu->find("url");
-							if (!det)
-								det = vu->find("detail");
-							if (!fps)
-								fps = vu->find("fps");
-							if (!mf)
-								mf = vu->find("max_frames");
-						}
-						if (!url || !url->is_string()) {
-							err = at +
-							      ".video_url.url: must be a string";
-							return -EINVAL;
-						}
-						if (ingest_video(url->as_string(),
-						                 parse_detail_level(det), fps, mf,
-						                 *video_opt, native_video, ing, cm,
-						                 at + ".video_url", err) != 0)
-							return -EINVAL;
-					} else if (kind == "input_audio") {
-						if (!audio_opt) {
-							err = at + ": " + kNoAudioVlmMessage;
-							return -EINVAL;
-						}
-						if (cm.role != "user") {
-							err = at + ": only user messages can "
-							           "contain audio";
-							return -EINVAL;
-						}
-						if (ing.audios.size() >=
-						    kDefaultMaxVlmAudiosPerReq) {
-							err = "too many audio clips in one request "
-							      "(at most " +
-							      std::to_string(
-								      kDefaultMaxVlmAudiosPerReq) +
-							      ")";
-							return -EINVAL;
-						}
-						DecodedAudio decoded;
-						if (decode_openai_input_audio_part(
-							    part, at, *audio_opt, decoded, err) !=
-						    0)
-							return -EINVAL;
-						ChatContentPart ap;
-						ap.kind = ChatContentPart::Kind::Audio;
-						ap.audio_index = ing.audios.size();
-						cm.parts.push_back(std::move(ap));
-						ing.audios.push_back(std::move(decoded));
-					} else if (kind == "file") {
-						if (!media) {
-							err = at + ": " + kNoVisionMessage;
-							return -EINVAL;
-						}
-						const JsonValue *fo   = part.find("file");
-						const JsonValue *data = fo && fo->is_object() ? fo->find("file_data") : nullptr;
-						if (!data || !data->is_string()) {
-							err = at + ".file.file_data: must be a data URI or base64 string (file_id is not supported)";
-							return -EINVAL;
-						}
-						if (ingest_media(data->as_string(), true, VisionDetailLevel::Auto, *media, ing, cm,
-								 at + ".file.file_data", err) != 0)
-							return -EINVAL;
-					} else if (const JsonValue *t = part.find("text");
-					           t && t->is_string()) {
-						ChatContentPart tp;
-						tp.text = t->as_string();
-						cm.parts.push_back(std::move(tp));
-					}
-				}
-				const bool has_media = std::any_of(
-					cm.parts.begin(), cm.parts.end(),
-					[](const ChatContentPart &p) {
-						return p.kind == ChatContentPart::Kind::Image ||
-					               p.kind == ChatContentPart::Kind::Video ||
-					               p.kind == ChatContentPart::Kind::Audio;
-					});
-				if (!has_media)
-					cm.parts.clear();
-			}
-		}
-		if (cm.role == "assistant") {
-			if (const JsonValue *rc = mv.find("reasoning_content"); rc && rc->is_string())
-				cm.reasoning_content = rc->as_string();
-			if (const JsonValue *tc = mv.find("tool_calls")) {
-				if (parse_message_tool_calls(*tc, cm.tool_calls, &err) != 0)
-					return -EINVAL;
-			}
-		} else if (cm.role == "tool") {
-			if (const JsonValue *id = mv.find("tool_call_id"); id && id->is_string())
-				cm.tool_call_id = id->as_string();
-		}
-		if (cm.role == "assistant" || cm.role == "tool") {
-			if (const JsonValue *nm = mv.find("name"); nm && nm->is_string())
-				cm.name = nm->as_string();
-		}
-		out.push_back(std::move(cm));
-	}
-	return 0;
-}
-
 struct ResponseFormat {
-	enum class Kind : uint8_t {
-		Text,
-		JsonObject,
-		JsonSchema,
-	};
-	Kind             kind   = Kind::Text;
-	const JsonValue *schema = nullptr; /* JsonSchema */
+	OpenAiResponseFormat::Kind kind = OpenAiResponseFormat::Kind::Text;
+	const JsonValue *schema = nullptr;
 };
-
-int parse_response_format(const JsonValue *rf, ResponseFormat &out, std::string &err)
-{
-	out = ResponseFormat{};
-	if (!rf || rf->is_null())
-		return 0;
-	const JsonValue *type = rf->is_object() ? rf->find("type") : nullptr;
-	if (!type || !type->is_string()) {
-		err = "'response_format' must be an object with a string 'type'";
-		return -EINVAL;
-	}
-	const std::string &t = type->as_string();
-	if (t == "text")
-		return 0;
-	if (t == "json_object") {
-		out.kind = ResponseFormat::Kind::JsonObject;
-		return 0;
-	}
-	if (t == "json_schema") {
-		const JsonValue *js = rf->find("json_schema");
-		if (!js || !js->is_object()) {
-			err = "response_format.json_schema must be an object";
-			return -EINVAL;
-		}
-		const JsonValue *schema = js->find("schema");
-		if (!schema || !(schema->is_object() || schema->is_bool())) {
-			err = "response_format.json_schema.schema must be a JSON schema object";
-			return -EINVAL;
-		}
-		out.kind   = ResponseFormat::Kind::JsonSchema;
-		out.schema = schema;
-		return 0;
-	}
-	err = "unsupported response_format type '" + t + "' (expected text, json_object or json_schema)";
-	return -EINVAL;
-}
-
-/* OpenAI tool_calls entry; index >= 0 adds the streaming delta index. */
-JsonValue tool_call_json(const ParsedToolCall &c, const std::string &id, int64_t index)
-{
-	JsonValue fn = JsonValue::make_object();
-	fn["name"]      = c.name;
-	fn["arguments"] = c.arguments;
-	JsonValue tc = JsonValue::make_object();
-	if (index >= 0)
-		tc["index"] = index;
-	tc["id"]       = id;
-	tc["type"]     = "function";
-	tc["function"] = std::move(fn);
-	return tc;
-}
 
 /*
  * Grammar for a chat request: forced tool calls (tool_choice "required" / named
@@ -840,7 +434,7 @@ int build_request_grammar(bool tools_active, ToolCallFormat fmt, ToolFormatVaria
 	out.reset();
 	const bool forced = tools_active && (choice.mode == ToolChoiceMode::Required ||
 					     choice.mode == ToolChoiceMode::Function);
-	const bool wants_json = rf.kind != ResponseFormat::Kind::Text;
+	const bool wants_json = rf.kind != OpenAiResponseFormat::Kind::Text;
 	if (!forced && !wants_json)
 		return 0;
 	auto g = std::make_shared<Grammar>();
@@ -853,10 +447,11 @@ int build_request_grammar(bool tools_active, ToolCallFormat fmt, ToolFormatVaria
 		spec.choice             = choice;
 		spec.parallel           = parallel;
 		spec.allow_json_content = !forced;
-		spec.content_schema     = rf.kind == ResponseFormat::Kind::JsonSchema ? rf.schema : nullptr;
+		spec.content_schema =
+			rf.kind == OpenAiResponseFormat::Kind::JsonSchema ? rf.schema : nullptr;
 		spec.root               = root;
 		rc = build_tool_call_grammar(spec, *g, &err);
-	} else if (rf.kind == ResponseFormat::Kind::JsonObject) {
+	} else if (rf.kind == OpenAiResponseFormat::Kind::JsonObject) {
 		rc = build_json_object_grammar(*g, &err, root);
 	} else {
 		rc = build_json_schema_grammar(*rf.schema, *g, &err, root);
@@ -870,185 +465,9 @@ int build_request_grammar(bool tools_active, ToolCallFormat fmt, ToolFormatVaria
 	return 0;
 }
 
-/* A JSON number that is an integer (7 or 7.0); false for fractions, NaN and out-of-range values. */
 bool json_integer(const JsonValue &v, int64_t &out)
 {
-	if (v.is_int()) {
-		out = v.as_int();
-		return true;
-	}
-	if (!v.is_number())
-		return false;
-	const double d = v.as_double();
-	if (!std::isfinite(d) || d != std::floor(d) || std::fabs(d) >= 9.0e18)
-		return false;
-	out = static_cast<int64_t>(d);
-	return true;
-}
-
-/*
- * OpenAI sampling controls shared by /v1/chat/completions and /v1/completions: frequency_penalty,
- * presence_penalty, logit_bias and logprobs (plus top_logprobs on chat; the legacy endpoint takes an
- * integer `logprobs`). JSON nulls count as absent. Anything beyond the engine's hard caps is a 400.
- */
-int parse_sampling_controls(const JsonValue &j, uint32_t vocab_size, bool legacy_logprobs,
-			    GenerateRequest &req, std::string &err)
-{
-	SamplingPenalties pen;
-	auto penalty = [&](const char *key, float &dst) -> int {
-		const JsonValue *v = j.find(key);
-		if (!v || v->is_null())
-			return 0;
-		if (!v->is_number()) {
-			err = std::string("'") + key + "' must be a number between -2 and 2";
-			return -EINVAL;
-		}
-		dst = static_cast<float>(std::clamp(v->as_double(), -1.0e30, 1.0e30));
-		return 0;
-	};
-	if (penalty("frequency_penalty", pen.frequency_penalty) != 0 ||
-	    penalty("presence_penalty", pen.presence_penalty) != 0)
-		return -EINVAL;
-
-	if (const JsonValue *lb = j.find("logit_bias"); lb && !lb->is_null()) {
-		if (!lb->is_object()) {
-			err = "'logit_bias' must be an object mapping token ids to bias values";
-			return -EINVAL;
-		}
-		if (lb->as_object().size() > kMaxLogitBiasEntries) {
-			err = "'logit_bias' accepts at most " + std::to_string(kMaxLogitBiasEntries) + " entries (got " +
-			      std::to_string(lb->as_object().size()) + ")";
-			return -EINVAL;
-		}
-		for (const auto &[key, val] : lb->as_object()) {
-			int64_t id = 0;
-			bool ok    = !key.empty() && key.size() <= 10u;
-			for (char c : key) {
-				if (c < '0' || c > '9') {
-					ok = false;
-					break;
-				}
-				id = id * 10 + (c - '0');
-			}
-			if (!ok || std::to_string(id) != key) {
-				err = "'logit_bias' key '" + key.substr(0u, 32u) + "' is not a token id (a plain non-negative integer)";
-				return -EINVAL;
-			}
-			if (id >= static_cast<int64_t>(vocab_size)) {
-				err = "'logit_bias' token id " + key + " is outside the vocabulary [0, " +
-				      std::to_string(vocab_size) + ")";
-				return -EINVAL;
-			}
-			if (!val.is_number()) {
-				err = "'logit_bias' value for token " + key + " must be a number between -100 and 100";
-				return -EINVAL;
-			}
-			pen.logit_bias.emplace_back(static_cast<int32_t>(id),
-						    static_cast<float>(std::clamp(val.as_double(), -1.0e30, 1.0e30)));
-		}
-	}
-	if (validate_sampling_penalties(pen, vocab_size, &err) != 0)
-		return -EINVAL;
-
-	bool include_logprobs = false;
-	uint32_t top_logprobs = 0u;
-	if (legacy_logprobs) {
-		if (const JsonValue *lp = j.find("logprobs"); lp && !lp->is_null()) {
-			int64_t n = 0;
-			if (lp->is_bool() || !json_integer(*lp, n) || n < 0 || n > static_cast<int64_t>(kMaxTopLogprobs)) {
-				err = "'logprobs' must be an integer between 0 and " + std::to_string(kMaxTopLogprobs);
-				return -EINVAL;
-			}
-			include_logprobs = true;
-			top_logprobs     = static_cast<uint32_t>(n);
-		}
-	} else {
-		if (const JsonValue *lp = j.find("logprobs"); lp && !lp->is_null()) {
-			if (!lp->is_bool()) {
-				err = "'logprobs' must be a boolean";
-				return -EINVAL;
-			}
-			include_logprobs = lp->as_bool(false);
-		}
-		if (const JsonValue *tl = j.find("top_logprobs"); tl && !tl->is_null()) {
-			int64_t n = 0;
-			if (!json_integer(*tl, n) || n < 0 || n > static_cast<int64_t>(kMaxTopLogprobs)) {
-				err = "'top_logprobs' must be an integer between 0 and " + std::to_string(kMaxTopLogprobs);
-				return -EINVAL;
-			}
-			if (!include_logprobs) {
-				err = "'top_logprobs' requires 'logprobs' to be true";
-				return -EINVAL;
-			}
-			top_logprobs = static_cast<uint32_t>(n);
-		}
-	}
-	if (validate_logprobs_request(include_logprobs, top_logprobs, &err) != 0)
-		return -EINVAL;
-
-	req.frequency_penalty = pen.frequency_penalty;
-	req.presence_penalty  = pen.presence_penalty;
-	req.logit_bias        = std::move(pen.logit_bias);
-	req.include_logprobs  = include_logprobs;
-	req.top_logprobs      = top_logprobs;
-	return 0;
-}
-
-/* Chat-completions thinking controls: reasoning_effort (a string) and thinking_token_budget (an integer >= -1). */
-struct ChatThinkingControls {
-	std::string effort;
-	int32_t budget_tokens = -1;
-};
-
-int parse_chat_thinking_controls(const JsonValue &j, ChatThinkingControls &out, std::string &err)
-{
-	if (const JsonValue *e = j.find("reasoning_effort"); e && !e->is_null()) {
-		if (!e->is_string()) {
-			err = "'reasoning_effort' must be a string";
-			return -EINVAL;
-		}
-		out.effort = e->as_string();
-		if (!resolve_reasoning_effort(out.effort).valid) {
-			err = "'reasoning_effort' must be one of none, minimal, low, medium, high";
-			return -EINVAL;
-		}
-	}
-	if (const JsonValue *b = j.find("thinking_token_budget"); b && !b->is_null()) {
-		int64_t v = 0;
-		if (!json_integer(*b, v) || v < -1) {
-			err = "'thinking_token_budget' must be an integer >= -1 (-1 uses the "
-			      "server default)";
-			return -EINVAL;
-		}
-		out.budget_tokens = static_cast<int32_t>(
-			std::min<int64_t>(v, std::numeric_limits<int32_t>::max()));
-	}
-	return 0;
-}
-
-/* llama.cpp's prompt_progress object: total prompt tokens, cached ones, processed so far (cache included), age. */
-JsonValue prompt_progress_value(uint32_t total, uint32_t cached, uint32_t processed, double time_ms)
-{
-	JsonValue o = JsonValue::make_object();
-	o["total"] = static_cast<int64_t>(total);
-	o["cache"] = static_cast<int64_t>(cached);
-	o["processed"] = static_cast<int64_t>(processed);
-	o["time_ms"] = time_ms;
-	return o;
-}
-
-/* `return_progress` (llama.cpp): a boolean; only streamed requests act on it. */
-int parse_return_progress(const JsonValue &j, bool &out, std::string &err)
-{
-	out = false;
-	if (const JsonValue *v = j.find("return_progress"); v && !v->is_null()) {
-		if (!v->is_bool()) {
-			err = "'return_progress' must be a boolean";
-			return -EINVAL;
-		}
-		out = v->as_bool(false);
-	}
-	return 0;
+	return openai_json_integer(v, out);
 }
 
 /*
@@ -1104,224 +523,9 @@ int apply_sampler_fields(const OpenAiSamplerFields &f, const EngineOptions &defa
 	return validate_sampling_filters(filt, &err);
 }
 
-/*
- * JSON strings must be valid UTF-8, but a byte-level token can be one half of a multi-byte character: keep
- * the valid bytes and replace every invalid one with U+FFFD (the exact bytes still travel in "bytes").
- */
 std::string utf8_lossy(std::string_view s)
 {
-	std::string out;
-	out.reserve(s.size());
-	size_t i = 0u;
-	while (i < s.size()) {
-		const auto c = static_cast<unsigned char>(s[i]);
-		size_t len   = 0u;
-		if (c < 0x80u)
-			len = 1u;
-		else if (c >= 0xC2u && c <= 0xDFu)
-			len = 2u;
-		else if (c >= 0xE0u && c <= 0xEFu)
-			len = 3u;
-		else if (c >= 0xF0u && c <= 0xF4u)
-			len = 4u;
-		bool ok = len != 0u && i + len <= s.size();
-		for (size_t k = 1u; ok && k < len; k++)
-			ok = (static_cast<unsigned char>(s[i + k]) & 0xC0u) == 0x80u;
-		if (ok && len >= 3u) {
-			const auto c1 = static_cast<unsigned char>(s[i + 1u]);
-			if ((c == 0xE0u && c1 < 0xA0u) || (c == 0xEDu && c1 >= 0xA0u) || (c == 0xF0u && c1 < 0x90u) ||
-			    (c == 0xF4u && c1 >= 0x90u))
-				ok = false; /* overlong form, UTF-16 surrogate or beyond U+10FFFF */
-		}
-		if (ok) {
-			out.append(s.substr(i, len));
-			i += len;
-		} else {
-			out.append("\xEF\xBF\xBD");
-			i += 1u;
-		}
-	}
-	return out;
-}
-
-JsonValue token_bytes_json(std::string_view piece)
-{
-	JsonValue arr = JsonValue::make_array();
-	for (unsigned char c : piece)
-		arr.push_back(static_cast<int64_t>(c));
-	return arr;
-}
-
-/* JSON has no -inf: report a token the sampler could not choose like OpenAI does, as -9999. */
-double json_logprob(float lp)
-{
-	return std::isfinite(lp) ? static_cast<double>(lp) : -9999.0;
-}
-
-/* One OpenAI chat `logprobs.content` entry: the sampled token and its sorted top alternatives. */
-JsonValue chat_logprob_entry(const Tokenizer &tok, const TokenLogprob &lp)
-{
-	auto token_obj = [&](int32_t id, float logprob) {
-		const std::string piece = tok.decode_token(id);
-		JsonValue t = JsonValue::make_object();
-		t["token"]   = utf8_lossy(piece);
-		t["logprob"] = json_logprob(logprob);
-		t["bytes"]   = token_bytes_json(piece);
-		return t;
-	};
-	JsonValue e   = token_obj(lp.token_id, lp.logprob);
-	JsonValue top = JsonValue::make_array();
-	for (const auto &[id, v] : lp.top)
-		top.push_back(token_obj(id, v));
-	e["top_logprobs"] = std::move(top);
-	return e;
-}
-
-JsonValue chat_logprobs_json(const Tokenizer &tok, const std::vector<TokenLogprob> &lps)
-{
-	JsonValue content = JsonValue::make_array();
-	for (const TokenLogprob &lp : lps)
-		content.push_back(chat_logprob_entry(tok, lp));
-	JsonValue o  = JsonValue::make_object();
-	o["content"] = std::move(content);
-	o["refusal"] = JsonValue(nullptr);
-	return o;
-}
-
-/*
- * Legacy /v1/completions logprobs: parallel tokens / token_logprobs / top_logprobs / text_offset arrays.
- * Each top_logprobs object holds the top alternatives plus the sampled token itself. `text_offset` is the
- * running character offset of each token in the completion text and is advanced across calls.
- */
-JsonValue completion_logprobs_json(const Tokenizer &tok, const std::vector<TokenLogprob> &lps, size_t &text_offset)
-{
-	JsonValue tokens = JsonValue::make_array(), token_lps = JsonValue::make_array(),
-		  tops = JsonValue::make_array(), offsets = JsonValue::make_array();
-	for (const TokenLogprob &lp : lps) {
-		const std::string piece = tok.decode_token(lp.token_id);
-		const std::string text  = utf8_lossy(piece);
-		tokens.push_back(text);
-		token_lps.push_back(json_logprob(lp.logprob));
-		JsonValue top = JsonValue::make_object();
-		for (const auto &[id, v] : lp.top)
-			top[utf8_lossy(tok.decode_token(id))] = json_logprob(v);
-		top[text] = json_logprob(lp.logprob);
-		tops.push_back(std::move(top));
-		offsets.push_back(static_cast<int64_t>(text_offset));
-		for (unsigned char c : piece) {
-			if ((c & 0xC0u) != 0x80u)
-				text_offset++;
-		}
-	}
-	JsonValue o          = JsonValue::make_object();
-	o["tokens"]          = std::move(tokens);
-	o["token_logprobs"]  = std::move(token_lps);
-	o["top_logprobs"]    = std::move(tops);
-	o["text_offset"]     = std::move(offsets);
-	return o;
-}
-
-constexpr size_t kMaxEmbeddingInputs = 64u;
-constexpr size_t kMaxRerankDocs = 1024u;
-
-/*
- * POST /v1/embeddings `input`: a string, an array of strings, an array of token ids (one input) or an array
- * of token-id arrays; at most 64 inputs, none empty, every token id inside the vocabulary.
- * String inputs are framed via encode_embedding_sequence() (preserving model special tokens and segment IDs);
- * pre-tokenized integer-array inputs are passed through verbatim.
- */
-int parse_embedding_input(const JsonValue &in, const Tokenizer &tok, const ModelConfig &cfg,
-                          uint32_t max_len, uint32_t vocab, std::vector<std::vector<int32_t>> &out,
-                          std::vector<std::vector<int32_t>> &out_type_ids, std::string &err)
-{
-	out.clear();
-	out_type_ids.clear();
-	auto add_text = [&](const std::string &s) -> bool {
-		if (s.empty()) {
-			err = "'input' must not contain an empty string";
-			return false;
-		}
-		std::vector<int32_t> ids;
-		std::vector<int32_t> tids;
-		if (encode_embedding_sequence(tok, cfg, s, max_len, ids, tids,
-		                              /*truncate=*/false) != 0 ||
-		    ids.empty()) {
-			err = "'input' text tokenized to an empty sequence";
-			return false;
-		}
-		out.push_back(std::move(ids));
-		out_type_ids.push_back(std::move(tids));
-		return true;
-	};
-	auto add_ids = [&](const JsonValue::Array &arr) -> bool {
-		if (arr.empty()) {
-			err = "'input' must not contain an empty token array";
-			return false;
-		}
-		std::vector<int32_t> ids;
-		ids.reserve(arr.size());
-		for (const JsonValue &e : arr) {
-			int64_t v = 0;
-			if (!json_integer(e, v)) {
-				err = "'input' token arrays must contain only integers";
-				return false;
-			}
-			if (v < 0 || v >= static_cast<int64_t>(vocab)) {
-				err = "'input' token id " + std::to_string(v) + " is outside the vocabulary [0, " +
-				      std::to_string(vocab) + ")";
-				return false;
-			}
-			ids.push_back(static_cast<int32_t>(v));
-		}
-		out.push_back(std::move(ids));
-		out_type_ids.emplace_back();
-		return true;
-	};
-	const char *kShape = "'input' must be a string, an array of strings, an array of token ids or an array of token id arrays";
-
-	if (in.is_string())
-		return add_text(in.as_string()) ? 0 : -EINVAL;
-	if (!in.is_array() || in.as_array().empty()) {
-		err = in.is_array() ? "'input' must not be empty" : kShape;
-		return -EINVAL;
-	}
-	const JsonValue::Array &arr = in.as_array();
-	const bool all_numbers = std::all_of(arr.begin(), arr.end(), [](const JsonValue &v) { return v.is_number(); });
-	const bool all_strings = std::all_of(arr.begin(), arr.end(), [](const JsonValue &v) { return v.is_string(); });
-	const bool all_arrays  = std::all_of(arr.begin(), arr.end(), [](const JsonValue &v) { return v.is_array(); });
-	if (all_numbers)
-		return add_ids(arr) ? 0 : -EINVAL;
-	if (!all_strings && !all_arrays) {
-		err = kShape;
-		return -EINVAL;
-	}
-	if (arr.size() > kMaxEmbeddingInputs) {
-		err = "'input' accepts at most " + std::to_string(kMaxEmbeddingInputs) + " inputs (got " +
-		      std::to_string(arr.size()) + ")";
-		return -EINVAL;
-	}
-	for (const JsonValue &e : arr) {
-		if (all_strings ? !add_text(e.as_string()) : !add_ids(e.as_array()))
-			return -EINVAL;
-	}
-	return 0;
-}
-
-std::string base64_encode(const uint8_t *data, size_t n)
-{
-	static const char *kTable = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-	std::string out;
-	out.reserve(((n + 2u) / 3u) * 4u);
-	for (size_t i = 0u; i < n; i += 3u) {
-		const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
-				   (i + 1u < n ? static_cast<uint32_t>(data[i + 1u]) << 8 : 0u) |
-				   (i + 2u < n ? static_cast<uint32_t>(data[i + 2u]) : 0u);
-		out.push_back(kTable[(v >> 18) & 63u]);
-		out.push_back(kTable[(v >> 12) & 63u]);
-		out.push_back(i + 1u < n ? kTable[(v >> 6) & 63u] : '=');
-		out.push_back(i + 2u < n ? kTable[v & 63u] : '=');
-	}
-	return out;
+	return openai_utf8_lossy(s);
 }
 
 /* ---- Protocol adapters (/v1/messages, /v1/responses) ---- */
@@ -4215,60 +3419,144 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 	return true;
 }
 
-/* A protocol request in engine terms: what prepare_adapter_job turns into a PendingJob. */
-struct CinderServer::AdapterJobSpec {
-	const std::vector<ChatMessage>  *messages            = nullptr;
-	const std::vector<ToolFunction> *tools               = nullptr;
-	const JsonValue                 *chat_tools          = nullptr; /* OpenAI `tools` array, rendered by the chat template */
+struct CinderServer::GenerationIntakeSpec {
+	const std::vector<ChatMessage> *messages = nullptr;
+	const std::vector<ToolFunction> *tools = nullptr;
+	const JsonValue *chat_tools = nullptr;
+	const JsonValue *chat_template_kwargs = nullptr;
 	ToolChoice                       tool_choice;
-	bool                             parallel_tool_calls = true;
+	bool parallel_tool_calls = true;
 	ResponseFormat                   format;
-	bool                             enable_thinking     = false;
-	uint32_t                         max_tokens          = 0u; /* 0: the server default */
-	float                            temperature         = -1.0f;
-	float                            top_p               = -1.0f;
-	int32_t                          top_k               = -1;
-	const std::vector<std::string>  *stop_sequences      = nullptr;
-	const OpenAiSamplerFields *samplers = nullptr; /* null: the server defaults */
-	int32_t thinking_budget_tokens = -1; /* explicit cap on reasoning tokens; negative: none */
-	std::string_view reasoning_effort;   /* symbolic effort ("" when absent) */
-	const std::string *raw_prompt =
-		nullptr; /* non-null: tokenized verbatim, no chat template */
-	/* Decoded images/videos in marker order (moved into the request); raw prompts get placeholders prepended if absent. */
-	std::vector<DecodedImage>      *images        = nullptr;
+	bool enable_thinking = false;
+	bool apply_thinking_budget = true;
+	uint32_t max_tokens = 0u; /* 0: the server default */
+	float temperature = -1.0f;
+	float top_p = -1.0f;
+	int32_t top_k = -1;
+	const std::vector<std::string> *stop_sequences = nullptr;
+	const OpenAiSamplerFields *samplers = nullptr;
+	const OpenAiSamplingControls *openai_sampling = nullptr;
+	const OllamaOptions *ollama_options = nullptr;
+	int32_t thinking_budget_tokens = -1;
+	bool has_thinking_override = false;
+	bool strict_thinking_override = false;
+	std::string_view reasoning_effort;
+	const std::string *raw_prompt = nullptr;
+	bool raw_add_bos = true;
+	std::vector<DecodedImage> *images = nullptr;
 	std::vector<VisionDetailLevel> *image_details = nullptr;
 	std::vector<DecodedVideo> *videos = nullptr;
 	std::vector<VisionDetailLevel> *video_details = nullptr;
 	std::vector<DecodedAudio> *audios = nullptr;
-	std::string                prompt_cache_key;
-	std::string                gbnf_grammar;
+	std::string prompt_cache_key;
+	int32_t preferred_slot = -1;
+	std::string gbnf_grammar;
+	uint32_t n = 1u;
+	uint64_t request_seq = 0u;
+	bool has_prediction = false;
+	std::string_view prediction_text;
+	const JsonValue *lora_json = nullptr;
+	const std::vector<LoraRequestItem> *preparsed_loras = nullptr;
+	bool preparsed_has_explicit_loras = false;
+	int client_fd = -1;
+	const std::unordered_map<std::string, std::string> *headers = nullptr;
 };
 
-struct CinderServer::PreparedAdapterJob {
-	std::shared_ptr<PendingJob>        job;
-	std::shared_ptr<GrammarConstraint> constraint; /* null when the request is unconstrained */
-	ToolCallFormat                     tool_format     = ToolCallFormat::None;
-	bool                               tools_active    = false;
-	bool                               split_reasoning = false;
+struct CinderServer::PreparedGenerationIntake {
+	std::vector<std::shared_ptr<PendingJob>> jobs;
+	std::vector<std::shared_ptr<GrammarConstraint>> constraints;
+	std::shared_ptr<const Grammar> grammar;
+	ToolCallFormat tool_format = ToolCallFormat::None;
+	bool tools_active = false;
+	bool split_reasoning = false;
+	scope::ScopeHookError scope_err;
+	scope::ScopeServer::RequestHookGuard scope_guard;
+
+	const std::shared_ptr<PendingJob> &job() const
+	{
+		return jobs[0];
+	}
+	const std::shared_ptr<GrammarConstraint> &constraint() const
+	{
+		return constraints[0];
+	}
 };
 
-int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err)
+namespace
 {
+
+/* The sampler options of an Ollama request, applied over the engine defaults (every unset one stays the sentinel). */
+void apply_ollama_options(const OllamaOptions &o, GenerateRequest &req)
+{
+	req.min_p = o.min_p;
+	req.typical_p = o.typical_p;
+	req.repeat_penalty = o.repeat_penalty;
+	req.repeat_last_n = o.repeat_last_n;
+	req.xtc_probability = o.xtc_probability;
+	req.xtc_threshold = o.xtc_threshold;
+	req.dry_multiplier = o.dry_multiplier;
+	req.dry_base = o.dry_base;
+	req.dry_allowed_length = o.dry_allowed_length;
+	req.dry_penalty_last_n = o.dry_penalty_last_n;
+	req.dry_sequence_breakers = o.dry_sequence_breakers;
+	req.has_dry_sequence_breakers = o.has_dry_sequence_breakers;
+	req.presence_penalty = o.presence_penalty;
+	req.frequency_penalty = o.frequency_penalty;
+	req.seed = o.seed;
+	req.has_seed = o.has_seed;
+}
+
+/* True when the rendered prompt ends inside an open <think> block (the template prefilled it). */
+bool prompt_ends_in_open_think(const Tokenizer &tok, const std::vector<int32_t> &ids)
+{
+	constexpr std::string_view kOpen = "<think>";
+	std::string tail;
+	for (size_t i = ids.size() > 4u ? ids.size() - 4u : 0u; i < ids.size(); i++)
+		tail += tok.decode_token(ids[i]);
+	while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.back())))
+		tail.pop_back();
+	return tail.size() >= kOpen.size() &&
+	       tail.compare(tail.size() - kOpen.size(), kOpen.size(), kOpen) == 0;
+}
+
+} /* namespace */
+
+int CinderServer::prepare_generation_intake(const GenerationIntakeSpec &spec,
+                                            PreparedGenerationIntake &out, std::string &err)
+{
+	out.jobs.clear();
+	out.constraints.clear();
+	out.grammar.reset();
+	out.scope_err = scope::ScopeHookError{};
+	out.scope_guard = scope::ScopeServer::RequestHookGuard{};
 	out.split_reasoning = reasoning_enabled_for_model() && spec.enable_thinking;
+
+	const std::vector<ToolFunction> no_tools;
+	const std::vector<ToolFunction> &tools = spec.tools ? *spec.tools : no_tools;
 	const ResolvedToolFormat resolved_tool = resolve_tool_call_format(
-		opts_.tool_call_parser, engine_.tokenizer().chat_template(),
-		engine_.tokenizer(), engine_.config().arch);
-	out.tool_format  = resolved_tool.format;
-	out.tools_active = !spec.tools->empty() && spec.tool_choice.mode != ToolChoiceMode::None;
+		opts_.tool_call_parser, engine_.tokenizer().chat_template(), engine_.tokenizer(),
+		engine_.config().arch);
+	out.tool_format = resolved_tool.format;
+	out.tools_active = !tools.empty() && spec.tool_choice.mode != ToolChoiceMode::None;
 	if (out.tools_active && out.tool_format == ToolCallFormat::None) {
 		err = "tool calling is not supported for this model's chat template";
 		return 400;
+	}
+	if (!spec.gbnf_grammar.empty()) {
+		if (spec.format.kind != OpenAiResponseFormat::Kind::Text) {
+			err = "'grammar' cannot be combined with non-text 'response_format'";
+			return 400;
+		}
+		if (out.tools_active) {
+			err = "'grammar' cannot be combined with active 'tools'";
+			return 400;
+		}
 	}
 
 	/* With reasoning enabled the answer may follow one <think>...</think> block, which the grammar admits. */
 	GrammarRootOptions root_opts;
 	if (out.split_reasoning) {
-		root_opts.optional_block_open  = "<think>";
+		root_opts.optional_block_open = "<think>";
 		root_opts.optional_block_close = "</think>";
 	}
 	std::shared_ptr<const Grammar> grammar;
@@ -4280,31 +3568,65 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 			return 400;
 		grammar = std::move(g);
 	} else if (build_request_grammar(out.tools_active, out.tool_format, resolved_tool.variant,
-				  *spec.tools, spec.tool_choice, spec.parallel_tool_calls,
-				  spec.format, root_opts, grammar, err) != 0) {
+	                                 tools, spec.tool_choice, spec.parallel_tool_calls,
+	                                 spec.format, root_opts, grammar, err) != 0) {
 		return 400;
 	}
-	if (grammar)
-		out.constraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
+	out.grammar = grammar;
 
-	auto job             = std::make_shared<PendingJob>();
-	job->req.prompt_cache_key = spec.prompt_cache_key;
-	job->req.max_tokens  = spec.max_tokens != 0u ? spec.max_tokens
-						     : (opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
-	job->req.temperature = spec.temperature;
-	job->req.top_p       = spec.top_p;
-	job->req.top_k       = spec.top_k;
-	if (spec.stop_sequences)
-		job->req.stop_strings = *spec.stop_sequences;
-	if (spec.samplers && apply_sampler_fields(*spec.samplers, opts_.engine,
-	                                          engine_.config().vocab_size, job->req, err) != 0)
-		return 400;
+	GenerateRequest base_req;
+	base_req.prompt_cache_key = spec.prompt_cache_key;
+	base_req.preferred_slot = spec.preferred_slot;
+	if (spec.openai_sampling) {
+		const OpenAiSamplingControls &sc = *spec.openai_sampling;
+		base_req.max_tokens = sc.max_tokens;
+		base_req.temperature = sc.temperature;
+		base_req.top_p = sc.top_p;
+		base_req.top_k = sc.top_k;
+		base_req.seed = sc.seed;
+		base_req.has_seed = sc.has_seed;
+		base_req.stop_strings = sc.stop_strings;
+		base_req.frequency_penalty = sc.frequency_penalty;
+		base_req.presence_penalty = sc.presence_penalty;
+		base_req.logit_bias = sc.logit_bias;
+		base_req.include_logprobs = sc.include_logprobs;
+		base_req.top_logprobs = sc.top_logprobs;
+		if (validate_logprobs_request(base_req.include_logprobs, base_req.top_logprobs,
+		                              &err) != 0)
+			return 400;
+		if (apply_sampler_fields(sc.samplers, opts_.engine, engine_.config().vocab_size,
+		                         base_req, err) != 0)
+			return 400;
+	} else {
+		base_req.max_tokens =
+			spec.max_tokens != 0u
+				? spec.max_tokens
+				: (opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
+		base_req.temperature = spec.temperature;
+		base_req.top_p = spec.top_p;
+		base_req.top_k = spec.top_k;
+		if (spec.stop_sequences)
+			base_req.stop_strings = *spec.stop_sequences;
+		if (spec.samplers &&
+		    apply_sampler_fields(*spec.samplers, opts_.engine, engine_.config().vocab_size,
+		                         base_req, err) != 0)
+			return 400;
+	}
+	if (spec.ollama_options)
+		apply_ollama_options(*spec.ollama_options, base_req);
+
 	ThinkingPlan thinking;
-	if (const int code =
-	            resolve_thinking_plan(spec.thinking_budget_tokens, spec.reasoning_effort,
-	                                  spec.enable_thinking, thinking, err);
-	    code != 0)
-		return code;
+	if (spec.apply_thinking_budget) {
+		if (spec.has_thinking_override) {
+			thinking.max_thinking_tokens = spec.thinking_budget_tokens;
+			thinking.strict_thinking = spec.strict_thinking_override;
+		} else if (const int code = resolve_thinking_plan(
+				   spec.thinking_budget_tokens, spec.reasoning_effort,
+				   spec.enable_thinking, thinking, err);
+		           code != 0) {
+			return code;
+		}
+	}
 
 	const bool has_images = spec.images && !spec.images->empty();
 	const bool has_videos = spec.videos && !spec.videos->empty();
@@ -4319,29 +3641,36 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 	}
 	uint32_t sys_prefix_len = 0u;
 	if (spec.raw_prompt) {
-		job->req.prompt_ids = engine_.tokenizer().encode(
-			*spec.raw_prompt, engine_.tokenizer().should_add_bos(*spec.raw_prompt));
+		const bool add_bos =
+			spec.raw_add_bos && engine_.tokenizer().should_add_bos(*spec.raw_prompt);
+		base_req.prompt_ids = engine_.tokenizer().encode(*spec.raw_prompt, add_bos);
 		if (has_images) {
-			const int32_t img_tok = image_placeholder_id(engine_.tokenizer(), engine_.vision_config());
+			const int32_t img_tok =
+				image_placeholder_id(engine_.tokenizer(), engine_.vision_config());
 			if (img_tok < 0) {
 				err = "image placeholder token not found in vocabulary";
 				return 400;
 			}
-			auto &ids = job->req.prompt_ids;
+			auto &ids = base_req.prompt_ids;
 			if (std::find(ids.begin(), ids.end(), img_tok) == ids.end()) {
-				const size_t at = !ids.empty() && ids[0] == engine_.tokenizer().bos_id() ? 1u : 0u;
-				ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(at), spec.images->size(), img_tok);
+				const size_t at =
+					!ids.empty() && ids[0] == engine_.tokenizer().bos_id() ? 1u
+											       : 0u;
+				ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(at),
+				           spec.images->size(), img_tok);
 			}
 		}
-	} else if (engine_.tokenizer().format_messages(
-			   engine_.config().arch, *spec.messages, true, spec.enable_thinking,
-			   job->req.prompt_ids, &sys_prefix_len,
-			   out.tools_active ? spec.chat_tools : nullptr, nullptr, &err) != 0) {
+	} else if (!spec.messages ||
+	           engine_.tokenizer().format_messages(engine_.config().arch, *spec.messages, true,
+	                                               spec.enable_thinking, base_req.prompt_ids,
+	                                               &sys_prefix_len,
+	                                               out.tools_active ? spec.chat_tools : nullptr,
+	                                               spec.chat_template_kwargs, &err) != 0) {
 		if (err.empty())
 			err = "failed to render chat template";
 		return 400;
 	}
-	job->req.prefix_checkpoint_pos = sys_prefix_len;
+	base_req.prefix_checkpoint_pos = sys_prefix_len;
 	if (has_images || has_videos) {
 		std::vector<DecodedImage> empty_imgs;
 		std::vector<VisionDetailLevel> empty_img_d;
@@ -4352,32 +3681,127 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 		auto &vids = spec.videos ? *spec.videos : empty_vids;
 		auto &vid_d = spec.video_details ? *spec.video_details : empty_vid_d;
 		if (attach_media(engine_.tokenizer(), engine_.vision_config(), imgs, img_d, vids,
-		                 vid_d, job->req, err) != 0)
+		                 vid_d, base_req, err) != 0)
 			return 400;
 	}
 	if (has_audios) {
 		if (attach_vlm_audio(engine_.tokenizer(), engine_.audio_vlm_config(), *spec.audios,
-		                     job->req, err) != 0)
+		                     base_req, err) != 0)
 			return 400;
 	}
-	if (job->req.prompt_ids.empty()) {
+	if (base_req.prompt_ids.empty()) {
 		err = "formatted prompt is empty";
 		return 400;
 	}
-	if (job->req.prompt_ids.size() > engine_.options().context_len) {
-		err = "prompt is too long: " + std::to_string(job->req.prompt_ids.size()) +
-		      " tokens exceed the server context_len (" + std::to_string(engine_.options().context_len) + ")";
+	if (base_req.prompt_ids.size() > engine_.options().context_len) {
+		err = "prompt is too long: " + std::to_string(base_req.prompt_ids.size()) +
+		      " tokens exceed the server context_len (" +
+		      std::to_string(engine_.options().context_len) + ")";
 		return 400;
 	}
-	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
-		err = "prompt is too long: " + std::to_string(job->req.prompt_ids.size()) +
-		      " tokens exceed the --kv-pool-tokens capacity (" + std::to_string(engine_.effective_kv_seq_limit()) + ")";
+	if (base_req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+		err = "prompt is too long: " + std::to_string(base_req.prompt_ids.size()) +
+		      " tokens exceed the --kv-pool-tokens capacity (" +
+		      std::to_string(engine_.effective_kv_seq_limit()) + ")";
 		return 400;
 	}
-	job->req.cancel_flag = &job->cancel_flag;
-	job->req.constraint = compose_thinking_constraint(thinking, spec.enable_thinking,
-	                                                  job->req.prompt_ids, out.constraint);
-	out.job              = std::move(job);
+	if (spec.lora_json) {
+		if (const int lcode = parse_request_lora_selection(*spec.lora_json, base_req, err);
+		    lcode != 0)
+			return lcode;
+	} else if (spec.preparsed_loras) {
+		base_req.loras = *spec.preparsed_loras;
+		base_req.has_explicit_loras = spec.preparsed_has_explicit_loras;
+	}
+
+	const uint32_t n_choices = std::max<uint32_t>(1u, spec.n);
+	if (spec.has_prediction && n_choices == 1u && !spec.prediction_text.empty()) {
+		auto pred_ids =
+			engine_.tokenizer().encode(std::string(spec.prediction_text), false);
+		if (pred_ids.size() > engine_.options().context_len)
+			pred_ids.resize(engine_.options().context_len);
+		base_req.prediction_ids = std::move(pred_ids);
+		if (out.split_reasoning) {
+			auto close_ids = engine_.tokenizer().encode("</think>", false);
+			if (close_ids.size() == 1u && close_ids[0] >= 0)
+				base_req.prediction_think_close_id = close_ids[0];
+		}
+	}
+
+	out.jobs.reserve(n_choices);
+	out.constraints.reserve(n_choices);
+	for (uint32_t ci = 0u; ci < n_choices; ci++) {
+		auto jptr = std::make_shared<PendingJob>();
+		jptr->req = base_req;
+		if (n_choices > 1u) {
+			jptr->req.has_seed = true;
+			const uint64_t seed_base =
+				base_req.has_seed ? base_req.seed
+						  : (opts_.engine.seed ^
+			                             (spec.request_seq * 0x9E3779B97F4A7C15ULL));
+			jptr->req.seed = seed_base + static_cast<uint64_t>(ci);
+			if (ci > 0u)
+				jptr->req.preferred_slot = -1;
+		}
+		jptr->req.cancel_flag = &jptr->cancel_flag;
+		std::shared_ptr<GrammarConstraint> gc;
+		if (grammar)
+			gc = std::make_shared<GrammarConstraint>(grammar, token_trie());
+		if (spec.apply_thinking_budget) {
+			if (spec.has_thinking_override) {
+				if (reasoning_enabled_for_model() &&
+				    (thinking.max_thinking_tokens >= 0 ||
+				     (thinking.strict_thinking && !spec.enable_thinking))) {
+					const std::shared_ptr<const ThinkingTokenIds> ids =
+						thinking_ids();
+					ThinkingBudgetConfig cfg;
+					cfg.max_thinking_tokens =
+						(thinking.strict_thinking && !spec.enable_thinking)
+							? 0
+							: thinking.max_thinking_tokens;
+					cfg.strict_thinking =
+						thinking.strict_thinking && !spec.enable_thinking;
+					cfg.prompt_prefilled_think = prompt_ends_in_open_think(
+						engine_.tokenizer(), jptr->req.prompt_ids);
+					cfg.open_think_ids = ids->open_ids;
+					cfg.close_think_ids = ids->close_ids;
+					cfg.leading_whitespace = ids->leading_whitespace;
+					auto wrapped = std::make_shared<ThinkingBudgetConstraint>(
+						std::move(cfg), gc);
+					if (wrapped->active())
+						jptr->req.constraint = std::move(wrapped);
+					else
+						jptr->req.constraint = gc;
+				} else {
+					jptr->req.constraint = gc;
+				}
+			} else {
+				jptr->req.constraint = compose_thinking_constraint(
+					thinking, spec.enable_thinking, jptr->req.prompt_ids, gc);
+			}
+		} else {
+			jptr->req.constraint = gc;
+		}
+		out.constraints.push_back(std::move(gc));
+		out.jobs.push_back(std::move(jptr));
+	}
+
+	if (scope_server_ && spec.headers) {
+		if (n_choices == 1u) {
+			out.scope_guard = scope_server_->attach_request_hooks(
+				*spec.headers, model_alias_, engine_.tokenizer(), out.jobs[0]->req,
+				out.jobs[0]->on_scope_prefill, out.jobs[0]->on_scope_token,
+				http::is_loopback_peer(spec.client_fd), &out.scope_err);
+		} else {
+			check_scope_headers_for_multi_choice(*spec.headers,
+			                                     http::is_loopback_peer(spec.client_fd),
+			                                     out.scope_err);
+		}
+		if (out.scope_err.http_status != 0) {
+			err = out.scope_err.detail;
+			return out.scope_err.http_status;
+		}
+	}
 	return 0;
 }
 
@@ -5359,88 +4783,21 @@ void CinderServer::handle_embeddings(int fd, const std::string &body,
 		return;
 
 	const uint32_t embed_dim = engine_.embedding_dim();
-	const uint32_t vocab = engine_.config().vocab_size;
-	const uint32_t max_len =
-		std::min(engine_.options().context_len, engine_.effective_kv_seq_limit());
-
-	const JsonValue *in = j.find("input");
-	if (!in || in->is_null()) {
-		send_json_error(fd, 400,
-		                "missing 'input': a string, an array of strings, an array of token "
-		                "ids or an array of token id arrays",
-		                reply_ctx);
-		return;
-	}
-	auto job = std::make_shared<EmbedJob>();
-	job->pool = EmbedPoolMode::Auto;
-	job->l2_normalize = engine_.config().encoder.normalize_embeddings;
+	OpenAiEmbeddingRequest parsed;
 	std::string perr;
-	if (parse_embedding_input(*in, engine_.tokenizer(), engine_.config(), max_len, vocab,
-	                          job->inputs, job->token_type_ids, perr) != 0) {
+	if (parse_openai_embeddings_request(j, engine_.tokenizer(), engine_.config(),
+	                                    engine_.options().context_len,
+	                                    engine_.effective_kv_seq_limit(), embed_dim,
+	                                    engine_.config().vocab_size, parsed, perr) != 0) {
 		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
-	uint64_t prompt_tokens = 0u;
-	for (const std::vector<int32_t> &ids : job->inputs) {
-		if (ids.size() > engine_.options().context_len) {
-			send_json_error(fd, 400,
-			                "an input exceeds the model context (context_len=" +
-			                        std::to_string(engine_.options().context_len) +
-			                        " tokens)",
-			                reply_ctx);
-			return;
-		}
-		if (ids.size() > engine_.effective_kv_seq_limit()) {
-			send_json_error(fd, 400,
-			                engine_.config().is_bidirectional()
-			                        ? "an input exceeds the model max sequence length"
-			                        : "an input exceeds --kv-pool-tokens capacity",
-			                reply_ctx);
-			return;
-		}
-		prompt_tokens += ids.size();
-	}
 
-	bool base64 = false;
-	if (const JsonValue *ef = j.find("encoding_format"); ef && !ef->is_null()) {
-		if (!ef->is_string() || (ef->as_string() != "float" && ef->as_string() != "base64")) {
-			send_json_error(fd, 400,
-			                "'encoding_format' must be \"float\" or \"base64\"",
-			                reply_ctx);
-			return;
-		}
-		base64 = (ef->as_string() == "base64");
-	}
-	uint32_t dims = embed_dim;
-	if (const JsonValue *dv = j.find("dimensions"); dv && !dv->is_null()) {
-		int64_t v = 0;
-		if (!json_integer(*dv, v) || v < 1 || v > static_cast<int64_t>(embed_dim)) {
-			send_json_error(fd, 400,
-			                "'dimensions' must be an integer between 1 and " +
-			                        std::to_string(embed_dim),
-			                reply_ctx);
-			return;
-		}
-		dims = static_cast<uint32_t>(v);
-	}
-	if (const JsonValue *pv = j.find("pooling"); pv && !pv->is_null()) {
-		if (!pv->is_string() || (pv->as_string() != "auto" && pv->as_string() != "mean" &&
-		                         pv->as_string() != "last" && pv->as_string() != "cls")) {
-			send_json_error(fd, 400,
-			                "'pooling' must be \"auto\", \"mean\", \"last\" or \"cls\"",
-			                reply_ctx);
-			return;
-		}
-		const std::string &ps = pv->as_string();
-		if (ps == "auto")
-			job->pool = EmbedPoolMode::Auto;
-		else if (ps == "last")
-			job->pool = EmbedPoolMode::LastToken;
-		else if (ps == "cls")
-			job->pool = EmbedPoolMode::Cls;
-		else
-			job->pool = EmbedPoolMode::Mean;
-	}
+	auto job = std::make_shared<EmbedJob>();
+	job->inputs = std::move(parsed.inputs);
+	job->token_type_ids = std::move(parsed.token_type_ids);
+	job->pool = parsed.pool;
+	job->l2_normalize = engine_.config().encoder.normalize_embeddings;
 
 	std::string reject_msg;
 	if (int rej = enqueue_embed_and_wait(fd, job, reject_msg); rej != 0) {
@@ -5449,82 +4806,22 @@ void CinderServer::handle_embeddings(int fd, const std::string &body,
 		return;
 	}
 	if (job->rc != 0) {
-		if (job->rc == -ECANCELED) {
-			if (!job->cancel_flag.load(std::memory_order_relaxed))
-				send_json_error(fd, 503,
-				                job->err.empty() ? "request cancelled" : job->err,
-				                reply_ctx, "service_unavailable");
-		} else if (job->rc == -ENOTSUP) {
-			send_json_error(fd, 501,
-			                "embeddings are not supported by this model or backend",
-			                reply_ctx, "server_error");
-		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
-			send_json_error(fd, 400,
-			                job->err.empty() ? "invalid embedding input" : job->err,
-			                reply_ctx);
-		} else {
-			send_json_error(fd, 500, job->err.empty() ? "embedding failed" : job->err,
-			                reply_ctx, "server_error");
-		}
+		if (job->rc == -ECANCELED && job->cancel_flag.load(std::memory_order_relaxed))
+			return;
+		const HttpErrorResult er =
+			map_engine_rc_to_http(job->rc, ErrorRouteKind::Embeddings, job->err);
+		send_json_error(fd, er.status, er.message, reply_ctx, er.type);
 		return;
 	}
 
-	std::string out = R"({"object":"list","data":[)";
-	char num[32];
-	for (size_t i = 0u; i < job->out.size(); i++) {
-		std::vector<float> &v = job->out[i];
-		if (v.size() != embed_dim) {
-			send_json_error(fd, 500, "embedding has an unexpected size", reply_ctx,
-			                "server_error");
-			return;
-		}
-		if (dims < embed_dim) {
-			/* Matryoshka: keep the leading `dims` values and re-normalize when normalization is enabled. */
-			v.resize(dims);
-			if (job->l2_normalize)
-				encoder_l2_normalize(v);
-		}
-		for (float x : v) {
-			if (!std::isfinite(x)) {
-				send_json_error(fd, 500,
-				                "the model produced a non-finite embedding",
-				                reply_ctx, "server_error");
-				return;
-			}
-		}
-		if (i != 0u)
-			out.push_back(',');
-		out += R"({"object":"embedding","index":)" + std::to_string(i) + R"(,"embedding":)";
-		if (base64) {
-			std::vector<uint8_t> bytes(v.size() * 4u);
-			for (size_t k = 0u; k < v.size(); k++) {
-				uint32_t u = 0u;
-				std::memcpy(&u, &v[k], sizeof(u));
-				bytes[4u * k + 0u] = static_cast<uint8_t>(u & 0xFFu);
-				bytes[4u * k + 1u] = static_cast<uint8_t>((u >> 8) & 0xFFu);
-				bytes[4u * k + 2u] = static_cast<uint8_t>((u >> 16) & 0xFFu);
-				bytes[4u * k + 3u] = static_cast<uint8_t>((u >> 24) & 0xFFu);
-			}
-			out.push_back('"');
-			out += base64_encode(bytes.data(), bytes.size());
-			out.push_back('"');
-		} else {
-			out.push_back('[');
-			for (size_t k = 0u; k < v.size(); k++) {
-				if (k != 0u)
-					out.push_back(',');
-				const int n = std::snprintf(num, sizeof(num), "%.9g", static_cast<double>(v[k]));
-				out.append(num, static_cast<size_t>(n > 0 ? n : 0));
-			}
-			out.push_back(']');
-		}
-		out.push_back('}');
+	std::string out_json;
+	if (format_openai_embeddings_response(model_alias_, job->out, embed_dim, parsed.dimensions,
+	                                      job->l2_normalize, parsed.base64,
+	                                      parsed.prompt_tokens, out_json, perr) != 0) {
+		send_json_error(fd, 500, perr, reply_ctx, "server_error");
+		return;
 	}
-	out += R"(],"model":)";
-	json_append_escaped(out, model_alias_);
-	out += R"(,"usage":{"prompt_tokens":)" + std::to_string(prompt_tokens) + R"(,"total_tokens":)" +
-	       std::to_string(prompt_tokens) + "}}";
-	send_http_response(fd, 200, "application/json", out, reply_ctx);
+	send_http_response(fd, 200, "application/json", out_json, reply_ctx);
 }
 
 void CinderServer::handle_rerank(int fd, const std::string &body,
@@ -5542,91 +4839,27 @@ void CinderServer::handle_rerank(int fd, const std::string &body,
 		return;
 	}
 
-	const JsonValue *qv = j.find("query");
-	if (!qv || !qv->is_string() || qv->as_string().empty()) {
-		send_json_error(fd, 400, "missing non-empty string 'query'", reply_ctx);
+	OpenAiRerankRequest parsed;
+	std::string perr;
+	if (parse_openai_rerank_request(j, parsed, perr) != 0) {
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
-	const JsonValue *dv = j.find("documents");
-	if (!dv || !dv->is_array()) {
-		send_json_error(fd, 400, "missing array 'documents'", reply_ctx);
-		return;
-	}
-	const JsonValue::Array &docs_arr = dv->as_array();
-	if (docs_arr.size() > kMaxRerankDocs) {
-		send_json_error(fd, 400,
-		                "'documents' accepts at most " + std::to_string(kMaxRerankDocs) +
-		                        " entries (got " + std::to_string(docs_arr.size()) + ")",
-		                reply_ctx);
+
+	if (parsed.documents.empty()) {
+		rerank_requests_total_.fetch_add(1u, std::memory_order_relaxed);
+		std::string out_json;
+		(void)format_openai_rerank_response(model_alias_, {}, {}, 0u, 0u, false, out_json,
+		                                    perr);
+		send_http_response(fd, 200, "application/json", out_json, reply_ctx);
 		return;
 	}
 
 	auto job = std::make_shared<RerankJob>();
-	job->query = qv->as_string();
-	job->documents.reserve(docs_arr.size());
-	for (const JsonValue &d : docs_arr) {
-		if (d.is_string()) {
-			job->documents.push_back(d.as_string());
-		} else if (d.is_object()) {
-			const JsonValue *tv = d.find("text");
-			if (!tv || !tv->is_string()) {
-				send_json_error(fd, 400,
-				                "each object in 'documents' must have a string "
-				                "'text' field",
-				                reply_ctx);
-				return;
-			}
-			job->documents.push_back(tv->as_string());
-		} else {
-			send_json_error(fd, 400,
-			                "each entry in 'documents' must be a string or an object "
-			                "with 'text'",
-			                reply_ctx);
-			return;
-		}
-	}
-
-	size_t top_n = job->documents.size();
-	if (const JsonValue *tn = j.find("top_n"); tn && !tn->is_null()) {
-		int64_t v = 0;
-		if (!json_integer(*tn, v) || v < 1) {
-			send_json_error(fd, 400, "'top_n' must be an integer >= 1", reply_ctx);
-			return;
-		}
-		top_n = std::min<size_t>(static_cast<size_t>(v), job->documents.size());
-	}
-
-	bool return_documents = false;
-	if (const JsonValue *rd = j.find("return_documents"); rd && !rd->is_null()) {
-		if (!rd->is_bool()) {
-			send_json_error(fd, 400, "'return_documents' must be a boolean", reply_ctx);
-			return;
-		}
-		return_documents = rd->as_bool(false);
-	}
-	if (const JsonValue *iv = j.find("instruction"); iv && !iv->is_null()) {
-		if (!iv->is_string()) {
-			send_json_error(fd, 400, "'instruction' must be a string", reply_ctx);
-			return;
-		}
-		job->opts.instruction = iv->as_string();
-	}
-	if (const JsonValue *rs = j.find("raw_scores"); rs && !rs->is_null()) {
-		if (!rs->is_bool()) {
-			send_json_error(fd, 400, "'raw_scores' must be a boolean", reply_ctx);
-			return;
-		}
-		job->opts.raw_scores = rs->as_bool(false);
-	}
-
-	if (job->documents.empty()) {
-		rerank_requests_total_.fetch_add(1u, std::memory_order_relaxed);
-		std::string out = R"({"model":)";
-		json_append_escaped(out, model_alias_);
-		out += R"(,"results":[],"usage":{"prompt_tokens":0,"total_tokens":0}})";
-		send_http_response(fd, 200, "application/json", out, reply_ctx);
-		return;
-	}
+	job->query = std::move(parsed.query);
+	job->documents = std::move(parsed.documents);
+	job->opts.instruction = std::move(parsed.instruction);
+	job->opts.raw_scores = parsed.raw_scores;
 
 	std::string reject_msg;
 	if (int rej = enqueue_rerank_and_wait(fd, job, reject_msg); rej != 0) {
@@ -5635,71 +4868,22 @@ void CinderServer::handle_rerank(int fd, const std::string &body,
 		return;
 	}
 	if (job->rc != 0) {
-		if (job->rc == -ECANCELED) {
-			if (!job->cancel_flag.load(std::memory_order_relaxed))
-				send_json_error(fd, 503,
-				                job->err.empty() ? "request cancelled" : job->err,
-				                reply_ctx, "service_unavailable");
-		} else if (job->rc == -ENOTSUP) {
-			send_json_error(fd, 400,
-			                job->err.empty() ? "model does not support reranking"
-			                                 : job->err,
-			                reply_ctx);
-		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
-			send_json_error(fd, 400,
-			                job->err.empty() ? "invalid rerank request" : job->err,
-			                reply_ctx);
-		} else {
-			send_json_error(fd, 500, job->err.empty() ? "rerank failed" : job->err,
-			                reply_ctx, "server_error");
-		}
-		return;
-	}
-
-	if (job->out.scores.size() != job->documents.size()) {
-		send_json_error(fd, 500, "rerank produced an unexpected score count", reply_ctx,
-		                "server_error");
-		return;
-	}
-	std::vector<size_t> order(job->documents.size());
-	for (size_t i = 0u; i < order.size(); i++) {
-		if (!std::isfinite(job->out.scores[i])) {
-			send_json_error(fd, 500, "the model produced a non-finite rerank score",
-			                reply_ctx, "server_error");
+		if (job->rc == -ECANCELED && job->cancel_flag.load(std::memory_order_relaxed))
 			return;
-		}
-		order[i] = i;
+		const HttpErrorResult er =
+			map_engine_rc_to_http(job->rc, ErrorRouteKind::Rerank, job->err);
+		send_json_error(fd, er.status, er.message, reply_ctx, er.type);
+		return;
 	}
-	std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-		if (job->out.scores[a] != job->out.scores[b])
-			return job->out.scores[a] > job->out.scores[b];
-		return a < b;
-	});
-	if (top_n < order.size())
-		order.resize(top_n);
 
-	std::string out = R"({"model":)";
-	json_append_escaped(out, model_alias_);
-	out += R"(,"results":[)";
-	char num[32];
-	for (size_t k = 0u; k < order.size(); k++) {
-		const size_t idx = order[k];
-		if (k != 0u)
-			out.push_back(',');
-		out += R"({"index":)" + std::to_string(idx) + R"(,"relevance_score":)";
-		const int n = std::snprintf(num, sizeof(num), "%.9g",
-		                            static_cast<double>(job->out.scores[idx]));
-		out.append(num, static_cast<size_t>(n > 0 ? n : 0));
-		if (return_documents) {
-			out += R"(,"document":{"text":)";
-			json_append_escaped(out, job->documents[idx]);
-			out.push_back('}');
-		}
-		out.push_back('}');
+	std::string out_json;
+	if (format_openai_rerank_response(model_alias_, job->documents, job->out.scores,
+	                                  job->out.prompt_tokens, parsed.top_n,
+	                                  parsed.return_documents, out_json, perr) != 0) {
+		send_json_error(fd, 500, perr, reply_ctx, "server_error");
+		return;
 	}
-	out += R"(],"usage":{"prompt_tokens":)" + std::to_string(job->out.prompt_tokens) +
-	       R"(,"total_tokens":)" + std::to_string(job->out.prompt_tokens) + "}}";
-	send_http_response(fd, 200, "application/json", out, reply_ctx);
+	send_http_response(fd, 200, "application/json", out_json, reply_ctx);
 }
 
 void CinderServer::handle_audio_transcription(
@@ -5734,129 +4918,18 @@ void CinderServer::handle_audio_transcription(
 		return;
 	}
 
-	auto ct_it = headers.find("content-type");
-	if (ct_it == headers.end()) {
-		send_json_error(fd, 400, "missing Content-Type: multipart/form-data header",
-		                reply_ctx);
-		return;
-	}
-	std::string boundary;
+	AudioTranscriptionRequest parsed;
 	std::string perr;
-	if (parse_multipart_content_type(ct_it->second, boundary, &perr) != 0) {
-		send_json_error(fd, 400, perr.empty() ? "invalid multipart Content-Type" : perr,
-		                reply_ctx);
+	const bool is_whisper_arch = (std::strcmp(stt_engine_->arch_name(), "whisper") == 0);
+	if (const int prc = parse_audio_transcription_request(body, headers, translate,
+	                                                      opts_.engine.max_audio_bytes,
+	                                                      is_whisper_arch, parsed, perr);
+	    prc != 0) {
+		if (prc == -EFBIG)
+			send_json_error(fd, 413, perr, reply_ctx, "payload_too_large");
+		else
+			send_json_error(fd, 400, perr, reply_ctx);
 		return;
-	}
-	std::vector<MultipartPart> parts;
-	if (parse_multipart_form_data(body, boundary, parts, &perr) != 0) {
-		send_json_error(fd, 400, perr.empty() ? "invalid multipart/form-data body" : perr,
-		                reply_ctx);
-		return;
-	}
-
-	const MultipartPart *file_part = nullptr;
-	std::string language;
-	std::string prompt;
-	std::string response_format = "json";
-	float temperature = 0.0f;
-	bool stream = false;
-
-	for (const MultipartPart &p : parts) {
-		if (p.name == "file") {
-			file_part = &p;
-		} else if (p.name == "language") {
-			language.assign(p.data.data(), p.data.size());
-		} else if (p.name == "prompt") {
-			prompt.assign(p.data.data(), p.data.size());
-		} else if (p.name == "response_format") {
-			response_format.assign(p.data.data(), p.data.size());
-		} else if (p.name == "temperature") {
-			const std::string ts(p.data.data(), p.data.size());
-			char *endp = nullptr;
-			errno = 0;
-			const float v = std::strtof(ts.c_str(), &endp);
-			if (ts.empty() || errno != 0 || !endp || *endp != '\0' ||
-			    !std::isfinite(v) || v < 0.0f || v > 1.0f) {
-				send_json_error(fd, 400,
-				                "temperature must be a finite number in [0.0, 1.0]",
-				                reply_ctx);
-				return;
-			}
-			temperature = v;
-		} else if (p.name == "stream") {
-			const std::string sv = lower_ascii(trim_ws(p.data));
-			if (sv == "true" || sv == "1") {
-				stream = true;
-			} else if (sv == "false" || sv == "0" || sv.empty()) {
-				stream = false;
-			} else {
-				send_json_error(fd, 400, "stream must be 'true' or 'false'",
-				                reply_ctx);
-				return;
-			}
-		} else if (p.name == "timestamp_granularities[]" ||
-		           p.name == "timestamp_granularities") {
-			const std::string g = lower_ascii(trim_ws(p.data));
-			if (g == "word") {
-				send_json_error(
-					fd, 400,
-					"timestamp_granularities[]=word is not supported (only "
-					"'segment' is supported)",
-					reply_ctx);
-				return;
-			}
-			if (g != "segment") {
-				send_json_error(fd, 400,
-				                "unsupported timestamp granularity '" + g +
-				                        "' (only 'segment' is supported)",
-				                reply_ctx);
-				return;
-			}
-		}
-	}
-
-	if (!file_part || file_part->data.empty()) {
-		send_json_error(fd, 400, "missing non-empty 'file' part in multipart/form-data",
-		                reply_ctx);
-		return;
-	}
-	if (file_part->data.size() > opts_.engine.max_audio_bytes) {
-		send_json_error(fd, 413,
-		                "audio file exceeds max_audio_bytes (" +
-		                        std::to_string(opts_.engine.max_audio_bytes) + " bytes)",
-		                reply_ctx, "payload_too_large");
-		return;
-	}
-	if (response_format != "json" && response_format != "text" && response_format != "srt" &&
-	    response_format != "vtt" && response_format != "verbose_json") {
-		send_json_error(fd, 400,
-		                "unsupported response_format '" + response_format +
-		                        "' (expected json, text, srt, vtt, or verbose_json)",
-		                reply_ctx);
-		return;
-	}
-	if (stream && (response_format == "srt" || response_format == "vtt" ||
-	               response_format == "verbose_json")) {
-		send_json_error(fd, 400,
-		                "stream=true is not supported with response_format='" +
-		                        response_format +
-		                        "' (streaming only supports 'json' or 'text')",
-		                reply_ctx);
-		return;
-	}
-
-	std::string norm_lang;
-	if (!translate && !language.empty()) {
-		norm_lang = whisper_normalize_language(language);
-		if (norm_lang.empty()) {
-			if (std::strcmp(stt_engine_->arch_name(), "whisper") == 0) {
-				send_json_error(fd, 400,
-				                "unsupported Whisper language '" + language + "'",
-				                reply_ctx);
-				return;
-			}
-			norm_lang = language;
-		}
 	}
 
 	auto job = std::make_shared<AudioJob>();
@@ -5866,8 +4939,8 @@ void CinderServer::handle_audio_transcription(
 	dopt.max_duration_sec = opts_.engine.max_audio_seconds;
 	std::string derr;
 	const int drc = audio_decode_bytes(
-		reinterpret_cast<const uint8_t *>(file_part->data.data()), file_part->data.size(),
-		file_part->filename, dopt, job->audio, &derr);
+		reinterpret_cast<const uint8_t *>(parsed.raw_audio_bytes.data()),
+		parsed.raw_audio_bytes.size(), parsed.filename, dopt, job->audio, &derr);
 	if (drc != 0) {
 		if (drc == -EFBIG) {
 			send_json_error(fd, 413,
@@ -5882,23 +4955,17 @@ void CinderServer::handle_audio_transcription(
 		return;
 	}
 
-	job->req.language = std::move(norm_lang);
-	job->req.prompt = std::move(prompt);
+	job->req.language = std::move(parsed.language);
+	job->req.prompt = std::move(parsed.prompt);
 	job->req.translate = translate;
-	job->req.temperature = temperature;
+	job->req.temperature = parsed.temperature;
 
 	SseStream sse{fd, job->cancel_flag, reply_ctx};
 	std::function<bool(const std::string &)> on_delta;
 	std::function<bool()> on_keepalive;
-	if (stream) {
+	if (parsed.stream) {
 		on_delta = [&](const std::string &d) -> bool {
-			JsonValue ev = JsonValue::make_object();
-			ev["type"] = "transcript.text.delta";
-			ev["delta"] = d;
-			const std::string frame =
-				"event: transcript.text.delta\ndata: " + json_stringify(ev) +
-				"\n\n";
-			return sse.send_raw(frame);
+			return sse.send_raw(format_audio_transcription_delta_sse(d));
 		};
 		on_keepalive = [&]() -> bool { return sse.send_keepalive_comment(); };
 	}
@@ -5912,85 +4979,32 @@ void CinderServer::handle_audio_transcription(
 	}
 
 	if (job->rc != 0) {
-		if (job->cancel_flag.load(std::memory_order_relaxed) || (stream && !sse.ok)) {
-			if (stream)
+		if (job->cancel_flag.load(std::memory_order_relaxed) ||
+		    (parsed.stream && !sse.ok)) {
+			if (parsed.stream)
 				sse.finish_eof();
 			return;
 		}
-		int status = 500;
-		const char *etype = "server_error";
-		std::string msg = job->err;
-		if (job->rc == -ECANCELED || job->rc == -ENODEV) {
-			status = 503;
-			etype = "service_unavailable";
-			if (msg.empty())
-				msg = "request cancelled";
-		} else if (job->rc == -EINVAL) {
-			status = 400;
-			etype = "invalid_request_error";
-			if (msg.empty())
-				msg = "invalid transcription request";
-		} else {
-			if (msg.empty())
-				msg = "transcription failed";
-		}
-		if (stream && sse.started)
-			sse.send_error_and_finish(msg, etype);
+		const HttpErrorResult er =
+			map_engine_rc_to_http(job->rc, ErrorRouteKind::AudioStt, job->err);
+		if (parsed.stream && sse.started)
+			sse.send_error_and_finish(er.message, er.type);
 		else
-			send_json_error(fd, status, msg, reply_ctx, etype);
+			send_json_error(fd, er.status, er.message, reply_ctx, er.type);
 		return;
 	}
 
-	if (stream) {
-		if (!job->cancel_flag.load(std::memory_order_relaxed) && sse.ok) {
-			JsonValue done = JsonValue::make_object();
-			done["type"] = "transcript.text.done";
-			done["text"] = job->result.text;
-			const std::string frame =
-				"event: transcript.text.done\ndata: " + json_stringify(done) +
-				"\n\n";
-			(void)sse.send_raw(frame);
-		}
+	if (parsed.stream) {
+		if (!job->cancel_flag.load(std::memory_order_relaxed) && sse.ok)
+			(void)sse.send_raw(format_audio_transcription_done_sse(job->result.text));
 		sse.finish_eof();
 		return;
 	}
 
-	if (response_format == "json") {
-		send_http_response(fd, 200, "application/json", whisper_format_json(job->result),
-		                   reply_ctx);
-	} else if (response_format == "verbose_json") {
-		send_http_response(fd, 200, "application/json",
-		                   whisper_format_verbose_json(job->result), reply_ctx);
-	} else if (response_format == "srt") {
-		send_http_response(fd, 200, "text/plain; charset=utf-8",
-		                   whisper_format_srt(job->result), reply_ctx);
-	} else if (response_format == "vtt") {
-		send_http_response(fd, 200, "text/vtt; charset=utf-8",
-		                   whisper_format_vtt(job->result), reply_ctx);
-	} else {
-		send_http_response(fd, 200, "text/plain; charset=utf-8",
-		                   whisper_format_text(job->result), reply_ctx);
-	}
+	const AudioTranscriptionFormatted out =
+		format_audio_transcription_response(job->result, parsed.response_format);
+	send_http_response(fd, 200, out.content_type, out.body, reply_ctx);
 }
-
-namespace
-{
-
-bool parse_bool_field(std::string_view raw, bool &out)
-{
-	const std::string lc = tts_ascii_lower(tts_trim_sv(raw));
-	if (lc == "1" || lc == "true" || lc == "yes") {
-		out = true;
-		return true;
-	}
-	if (lc == "0" || lc == "false" || lc == "no" || lc.empty()) {
-		out = false;
-		return true;
-	}
-	return false;
-}
-
-} /* namespace */
 
 void CinderServer::handle_audio_voices_list(int fd, const http::HttpReplyContext &reply_ctx)
 {
@@ -6018,43 +5032,13 @@ void CinderServer::handle_audio_voices_list(int fd, const http::HttpReplyContext
 			return;
 		}
 	}
-	std::vector<std::string> voices = tts_engine_->supported_voices();
-	std::sort(voices.begin(), voices.end());
-
-	JsonValue resp = JsonValue::make_object();
-	resp["object"] = "list";
-	resp["model"] = model_alias_;
-	resp["architecture"] = tts_engine_->arch_name();
-	resp["mode"] = tts_engine_->mode_name();
-	resp["backend"] = tts_engine_->backend_name();
-	resp["voice_cloning"] = tts_engine_->supports_voice_cloning();
-	JsonValue varr = JsonValue::make_array();
-	JsonValue data = JsonValue::make_array();
-	for (const std::string &v : voices) {
-		varr.push_back(v);
-		JsonValue item = JsonValue::make_object();
-		item["id"] = v;
-		item["name"] = v;
-		item["object"] = "voice";
-		item["type"] = "builtin";
-		data.push_back(std::move(item));
-	}
-	for (const auto &prof : tts_engine_->list_voice_profiles()) {
-		varr.push_back(prof->name);
-		JsonValue item = JsonValue::make_object();
-		item["id"] = prof->name;
-		item["name"] = prof->name;
-		item["object"] = "voice";
-		item["type"] = "cloned";
-		item["x_vector_only"] = prof->x_vector_only;
-		item["ref_duration_sec"] = prof->ref_duration_sec;
-		if (!prof->ref_text.empty())
-			item["ref_text"] = prof->ref_text;
-		data.push_back(std::move(item));
-	}
-	resp["voices"] = std::move(varr);
-	resp["data"] = std::move(data);
-	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
+	send_http_response(
+		fd, 200, "application/json",
+		format_audio_voices_list_response(
+			model_alias_, tts_engine_->arch_name(), tts_engine_->mode_name(),
+			tts_engine_->backend_name(), tts_engine_->supports_voice_cloning(),
+			tts_engine_->supported_voices(), tts_engine_->list_voice_profiles()),
+		reply_ctx);
 }
 
 void CinderServer::handle_audio_voices_create(
@@ -6079,95 +5063,11 @@ void CinderServer::handle_audio_voices_create(
 		return;
 	}
 
-	std::string name;
-	std::string ref_text;
-	bool x_vector_only = false;
-	std::vector<uint8_t> ref_bytes;
-	std::string ref_filename = "ref.wav";
-
-	auto ct_it = headers.find("content-type");
-	std::string boundary;
-	const bool is_multipart =
-		(ct_it != headers.end() &&
-	         parse_multipart_content_type(ct_it->second, boundary, nullptr) == 0);
-	if (is_multipart) {
-		std::vector<MultipartPart> parts;
-		std::string merr;
-		if (parse_multipart_form_data(body, boundary, parts, &merr) != 0) {
-			send_json_error(fd, 400,
-			                merr.empty() ? "invalid multipart/form-data body" : merr,
-			                reply_ctx);
-			return;
-		}
-		for (const MultipartPart &p : parts) {
-			if (p.name == "name") {
-				name = p.data;
-			} else if (p.name == "ref_text") {
-				ref_text = p.data;
-			} else if (p.name == "x_vector_only") {
-				if (!parse_bool_field(p.data, x_vector_only)) {
-					send_json_error(fd, 400,
-					                "'x_vector_only' must be a boolean",
-					                reply_ctx);
-					return;
-				}
-			} else if (p.name == "ref_audio" || p.name == "file") {
-				if (p.data.size() > kDefaultMaxRefAudioBytes) {
-					send_json_error(fd, 413, "'ref_audio' exceeds 16 MiB limit",
-					                reply_ctx);
-					return;
-				}
-				ref_bytes.assign(reinterpret_cast<const uint8_t *>(p.data.data()),
-				                 reinterpret_cast<const uint8_t *>(p.data.data()) +
-				                         p.data.size());
-				if (!p.filename.empty())
-					ref_filename = p.filename;
-			}
-		}
-	} else {
-		JsonValue j;
-		std::string perr;
-		if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
-			send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr,
-			                reply_ctx);
-			return;
-		}
-		if (const JsonValue *nv = j.find("name"); nv && nv->is_string())
-			name = nv->as_string();
-		if (const JsonValue *rtv = j.find("ref_text"); rtv && !rtv->is_null()) {
-			if (!rtv->is_string()) {
-				send_json_error(fd, 400, "'ref_text' must be a string", reply_ctx);
-				return;
-			}
-			ref_text = rtv->as_string();
-		}
-		if (const JsonValue *xv = j.find("x_vector_only"); xv && !xv->is_null()) {
-			if (!xv->is_bool()) {
-				send_json_error(fd, 400, "'x_vector_only' must be a boolean",
-				                reply_ctx);
-				return;
-			}
-			x_vector_only = xv->as_bool();
-		}
-		if (const JsonValue *rv = j.find("ref_audio"); rv && rv->is_string()) {
-			std::string derr;
-			if (const int brc = decode_ref_audio_b64_or_data_uri(
-				    rv->as_string(), ref_bytes, ref_filename, &derr);
-			    brc != 0) {
-				send_json_error(fd, brc == -EFBIG ? 413 : 400, derr, reply_ctx);
-				return;
-			}
-		}
-	}
-
-	const std::string norm_name = tts_ascii_lower(tts_trim_sv(name));
-	if (!tts_valid_voice_profile_name(norm_name)) {
-		send_json_error(fd, 400, "'name' must be 1..64 ASCII characters in [a-zA-Z0-9_-]",
-		                reply_ctx);
-		return;
-	}
-	if (ref_bytes.empty()) {
-		send_json_error(fd, 400, "'ref_audio' is required", reply_ctx);
+	AudioVoiceCreateRequest parsed;
+	std::string perr;
+	if (const int prc = parse_audio_voice_create_request(body, headers, parsed, perr);
+	    prc != 0) {
+		send_json_error(fd, prc == -EFBIG ? 413 : 400, perr, reply_ctx);
 		return;
 	}
 
@@ -6178,8 +5078,8 @@ void CinderServer::handle_audio_voices_create(
 	dec_opt.max_duration_sec = kDefaultMaxRefAudioSec;
 	DecodedAudio dec_audio;
 	std::string aerr;
-	if (const int arc = audio_decode_bytes(ref_bytes.data(), ref_bytes.size(), ref_filename,
-	                                       dec_opt, dec_audio, &aerr);
+	if (const int arc = audio_decode_bytes(parsed.ref_bytes.data(), parsed.ref_bytes.size(),
+	                                       parsed.ref_filename, dec_opt, dec_audio, &aerr);
 	    arc != 0) {
 		send_json_error(fd, arc == -EFBIG ? 413 : 400,
 		                aerr.empty() ? "failed to decode ref_audio" : aerr, reply_ctx);
@@ -6188,10 +5088,10 @@ void CinderServer::handle_audio_voices_create(
 
 	auto job = std::make_shared<TtsJob>();
 	job->register_voice = true;
-	job->register_voice_name = norm_name;
+	job->register_voice_name = parsed.name;
 	job->req.ref_audio_pcm_24k = std::move(dec_audio.pcm);
-	job->req.ref_text = std::move(ref_text);
-	job->req.x_vector_only = x_vector_only;
+	job->req.ref_text = std::move(parsed.ref_text);
+	job->req.x_vector_only = parsed.x_vector_only;
 
 	std::string reject_msg;
 	if (int rej = enqueue_tts_and_wait(fd, job, nullptr, reject_msg); rej != 0) {
@@ -6200,23 +5100,17 @@ void CinderServer::handle_audio_voices_create(
 		return;
 	}
 	if (job->rc != 0) {
-		const int status = (job->rc == -EINVAL || job->rc == -ENOTSUP) ? 400
-		                   : (job->rc == -ENOSPC)                      ? 429
-		                                                               : 500;
-		send_json_error(fd, status,
-		                job->err.empty() ? "failed to register voice profile" : job->err,
-		                reply_ctx);
+		const HttpErrorResult er =
+			map_engine_rc_to_http(job->rc, ErrorRouteKind::AudioVoices, job->err);
+		send_json_error(fd, er.status, er.message, reply_ctx, er.type);
 		return;
 	}
 
-	JsonValue resp = JsonValue::make_object();
-	resp["name"] = norm_name;
-	resp["type"] = "cloned";
-	resp["x_vector_only"] = x_vector_only || tts_trim_sv(job->req.ref_text).empty();
-	resp["ref_duration_sec"] = dec_audio.duration_sec;
-	if (!job->req.ref_text.empty())
-		resp["ref_text"] = job->req.ref_text;
-	send_http_response(fd, 201, "application/json", json_stringify(resp), reply_ctx);
+	send_http_response(fd, 201, "application/json",
+	                   format_audio_voice_created_response(parsed.name, parsed.x_vector_only,
+	                                                       dec_audio.duration_sec,
+	                                                       job->req.ref_text),
+	                   reply_ctx);
 }
 
 void CinderServer::handle_audio_voices_delete(int fd, const std::string &voice_name,
@@ -6240,10 +5134,8 @@ void CinderServer::handle_audio_voices_delete(int fd, const std::string &voice_n
 		send_json_error(fd, 404, "voice profile '" + norm + "' not found", reply_ctx);
 		return;
 	}
-	JsonValue resp = JsonValue::make_object();
-	resp["deleted"] = true;
-	resp["name"] = norm;
-	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
+	send_http_response(fd, 200, "application/json", format_audio_voice_deleted_response(norm),
+	                   reply_ctx);
 }
 
 void CinderServer::handle_audio_speech(int fd, const std::string &body,
@@ -6274,274 +5166,18 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		}
 	}
 
-	std::string input_text;
-	std::string voice;
-	bool voice_explicit = false;
-	std::string instructions;
-	std::string language = "auto";
-	std::string fmt_str = "wav";
-	float speed = 1.0f;
-	bool stream = false;
-	uint64_t seed = 0u;
-	bool has_seed = false;
-	std::vector<uint8_t> ref_bytes;
-	std::string ref_filename = "ref.wav";
-	std::string ref_text;
-	bool x_vector_only = false;
-
-	auto ct_it = headers.find("content-type");
-	std::string boundary;
-	const bool is_multipart =
-		(ct_it != headers.end() &&
-	         parse_multipart_content_type(ct_it->second, boundary, nullptr) == 0);
-
-	if (is_multipart) {
-		std::vector<MultipartPart> parts;
-		std::string merr;
-		if (parse_multipart_form_data(body, boundary, parts, &merr) != 0) {
-			send_json_error(fd, 400,
-			                merr.empty() ? "invalid multipart/form-data body" : merr,
-			                reply_ctx);
-			return;
-		}
-		for (const MultipartPart &p : parts) {
-			if (p.name == "input") {
-				input_text = p.data;
-			} else if (p.name == "voice") {
-				voice = p.data;
-				voice_explicit = true;
-			} else if (p.name == "instructions") {
-				instructions = p.data;
-			} else if (p.name == "language") {
-				language = p.data;
-			} else if (p.name == "response_format") {
-				fmt_str = p.data;
-			} else if (p.name == "speed") {
-				const std::string sp_str(p.data);
-				char *endp = nullptr;
-				errno = 0;
-				const double sd = std::strtod(sp_str.c_str(), &endp);
-				if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(sd) ||
-				    sd < 0.25 || sd > 4.0) {
-					send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]",
-					                reply_ctx);
-					return;
-				}
-				speed = static_cast<float>(sd);
-			} else if (p.name == "stream") {
-				if (!parse_bool_field(p.data, stream)) {
-					send_json_error(fd, 400, "'stream' must be a boolean",
-					                reply_ctx);
-					return;
-				}
-			} else if (p.name == "stream_format") {
-				if (p.data == "audio") {
-					stream = true;
-				} else {
-					send_json_error(fd, 400,
-					                "unsupported stream_format '" +
-					                        std::string(p.data) +
-					                        "' (supported: 'audio')",
-					                reply_ctx);
-					return;
-				}
-			} else if (p.name == "seed") {
-				const std::string sd_str(p.data);
-				char *endp = nullptr;
-				errno = 0;
-				const unsigned long long sv =
-					std::strtoull(sd_str.c_str(), &endp, 10);
-				if (errno != 0 || !endp || *endp != '\0' || sd_str.empty() ||
-				    sd_str[0] == '-') {
-					send_json_error(fd, 400,
-					                "'seed' must be a non-negative integer",
-					                reply_ctx);
-					return;
-				}
-				seed = static_cast<uint64_t>(sv);
-				has_seed = true;
-			} else if (p.name == "ref_text") {
-				ref_text = p.data;
-			} else if (p.name == "x_vector_only") {
-				if (!parse_bool_field(p.data, x_vector_only)) {
-					send_json_error(fd, 400,
-					                "'x_vector_only' must be a boolean",
-					                reply_ctx);
-					return;
-				}
-			} else if (p.name == "ref_audio" || p.name == "file") {
-				if (p.data.size() > kDefaultMaxRefAudioBytes) {
-					send_json_error(fd, 413, "'ref_audio' exceeds 16 MiB limit",
-					                reply_ctx);
-					return;
-				}
-				ref_bytes.assign(reinterpret_cast<const uint8_t *>(p.data.data()),
-				                 reinterpret_cast<const uint8_t *>(p.data.data()) +
-				                         p.data.size());
-				if (!p.filename.empty())
-					ref_filename = p.filename;
-			}
-		}
-	} else {
-		JsonValue j;
-		std::string perr;
-		if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
-			send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr,
-			                reply_ctx);
-			return;
-		}
-		const JsonValue *input_v = j.find("input");
-		if (!input_v || !input_v->is_string() || input_v->as_string().empty()) {
-			send_json_error(fd, 400, "'input' must be a non-empty string", reply_ctx);
-			return;
-		}
-		input_text = input_v->as_string();
-
-		if (const JsonValue *vv = j.find("voice"); vv && !vv->is_null()) {
-			if (!vv->is_string()) {
-				send_json_error(fd, 400, "'voice' must be a string", reply_ctx);
-				return;
-			}
-			voice = vv->as_string();
-			voice_explicit = true;
-		}
-		if (const JsonValue *iv = j.find("instructions"); iv && !iv->is_null()) {
-			if (!iv->is_string()) {
-				send_json_error(fd, 400, "'instructions' must be a string",
-				                reply_ctx);
-				return;
-			}
-			instructions = iv->as_string();
-		}
-		if (const JsonValue *lv = j.find("language"); lv && !lv->is_null()) {
-			if (!lv->is_string()) {
-				send_json_error(fd, 400, "'language' must be a string", reply_ctx);
-				return;
-			}
-			language = lv->as_string();
-		}
-		if (const JsonValue *fv = j.find("response_format"); fv && !fv->is_null()) {
-			if (!fv->is_string()) {
-				send_json_error(fd, 400, "'response_format' must be a string",
-				                reply_ctx);
-				return;
-			}
-			fmt_str = fv->as_string();
-		}
-		if (const JsonValue *sv = j.find("speed"); sv && !sv->is_null()) {
-			if (!sv->is_number()) {
-				send_json_error(fd, 400, "'speed' must be a number in [0.25, 4.0]",
-				                reply_ctx);
-				return;
-			}
-			const double sd = sv->as_double();
-			if (!std::isfinite(sd) || sd < 0.25 || sd > 4.0) {
-				send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]",
-				                reply_ctx);
-				return;
-			}
-			speed = static_cast<float>(sd);
-		}
-		if (const JsonValue *stv = j.find("stream"); stv && !stv->is_null()) {
-			if (!stv->is_bool()) {
-				send_json_error(fd, 400, "'stream' must be a boolean", reply_ctx);
-				return;
-			}
-			stream = stv->as_bool();
-		}
-		if (const JsonValue *sfv = j.find("stream_format"); sfv && !sfv->is_null()) {
-			if (!sfv->is_string()) {
-				send_json_error(fd, 400, "'stream_format' must be 'audio'",
-				                reply_ctx);
-				return;
-			}
-			const std::string &sf = sfv->as_string();
-			if (sf == "audio") {
-				stream = true;
-			} else {
-				send_json_error(fd, 400,
-				                "unsupported stream_format '" + sf +
-				                        "' (supported: 'audio')",
-				                reply_ctx);
-				return;
-			}
-		}
-		if (const JsonValue *sdv = j.find("seed"); sdv && !sdv->is_null()) {
-			if (!sdv->is_int() || sdv->as_int() < 0) {
-				send_json_error(fd, 400, "'seed' must be a non-negative integer",
-				                reply_ctx);
-				return;
-			}
-			seed = static_cast<uint64_t>(sdv->as_int());
-			has_seed = true;
-		}
-		if (const JsonValue *rtv = j.find("ref_text"); rtv && !rtv->is_null()) {
-			if (!rtv->is_string()) {
-				send_json_error(fd, 400, "'ref_text' must be a string", reply_ctx);
-				return;
-			}
-			ref_text = rtv->as_string();
-		}
-		if (const JsonValue *xv = j.find("x_vector_only"); xv && !xv->is_null()) {
-			if (!xv->is_bool()) {
-				send_json_error(fd, 400, "'x_vector_only' must be a boolean",
-				                reply_ctx);
-				return;
-			}
-			x_vector_only = xv->as_bool();
-		}
-		if (const JsonValue *rv = j.find("ref_audio"); rv && !rv->is_null()) {
-			if (!rv->is_string()) {
-				send_json_error(fd, 400,
-				                "'ref_audio' must be a base64 string or data URI",
-				                reply_ctx);
-				return;
-			}
-			std::string derr;
-			if (const int brc = decode_ref_audio_b64_or_data_uri(
-				    rv->as_string(), ref_bytes, ref_filename, &derr);
-			    brc != 0) {
-				send_json_error(fd, brc == -EFBIG ? 413 : 400, derr, reply_ctx);
-				return;
-			}
-		}
-	}
-
-	if (input_text.empty()) {
-		send_json_error(fd, 400, "'input' must be a non-empty string", reply_ctx);
+	AudioSpeechRequest parsed;
+	std::string perr;
+	if (const int prc = parse_audio_speech_request(
+		    body, headers, opts_.engine.max_tts_chars,
+		    tts_engine_ && tts_engine_->requires_explicit_voice(), parsed, perr);
+	    prc != 0) {
+		send_json_error(fd, prc == -EFBIG ? 413 : 400, perr, reply_ctx);
 		return;
 	}
-	if (input_text.size() > opts_.engine.max_tts_chars) {
-		send_json_error(fd, 400,
-		                "'input' length (" + std::to_string(input_text.size()) +
-		                        ") exceeds max_tts_chars (" +
-		                        std::to_string(opts_.engine.max_tts_chars) + ")",
-		                reply_ctx);
-		return;
-	}
-	TtsAudioFormat fmt = TtsAudioFormat::Wav;
-	if (!parse_tts_audio_format(fmt_str, fmt)) {
-		send_json_error(fd, 400,
-		                "unsupported response_format '" + fmt_str +
-		                        "' (supported: wav, pcm, flac, aac)",
-		                reply_ctx);
-		return;
-	}
-	if (stream && fmt != TtsAudioFormat::Pcm && fmt != TtsAudioFormat::Wav) {
-		send_json_error(fd, 400,
-		                "streaming audio is only supported for response_format 'pcm' or "
-		                "'wav' (got '" +
-		                        fmt_str + "')",
-		                reply_ctx);
-		return;
-	}
-
-	/* Default to "alloy" when caller omitted `voice` unless the model requires an explicit voice. */
-	if (!voice_explicit && (!tts_engine_ || !tts_engine_->requires_explicit_voice()))
-		voice = "alloy";
 
 	std::vector<float> ref_pcm_24k;
-	if (!ref_bytes.empty()) {
+	if (!parsed.ref_bytes.empty()) {
 		AudioDecodeOptions dec_opt;
 		const uint32_t ref_sr = tts_engine_ ? tts_engine_->ref_sample_rate() : 0u;
 		dec_opt.target_sample_rate = ref_sr > 0u ? ref_sr : 24000u;
@@ -6549,8 +5185,9 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		dec_opt.max_duration_sec = kDefaultMaxRefAudioSec;
 		DecodedAudio dec_audio;
 		std::string aerr;
-		if (const int arc = audio_decode_bytes(ref_bytes.data(), ref_bytes.size(),
-		                                       ref_filename, dec_opt, dec_audio, &aerr);
+		if (const int arc =
+		            audio_decode_bytes(parsed.ref_bytes.data(), parsed.ref_bytes.size(),
+		                               parsed.ref_filename, dec_opt, dec_audio, &aerr);
 		    arc != 0) {
 			send_json_error(fd, arc == -EFBIG ? 413 : 400,
 			                aerr.empty() ? "failed to decode ref_audio" : aerr,
@@ -6561,19 +5198,21 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 	}
 
 	auto job = std::make_shared<TtsJob>();
-	job->streaming = stream;
-	job->req.input = input_text;
-	job->req.voice = std::move(voice);
-	job->req.instructions = std::move(instructions);
-	job->req.language = std::move(language);
-	job->req.speed = speed;
+	job->streaming = parsed.stream;
+	job->req.input = std::move(parsed.input);
+	job->req.voice = std::move(parsed.voice);
+	job->req.instructions = std::move(parsed.instructions);
+	job->req.language = std::move(parsed.language);
+	job->req.speed = parsed.speed;
 	job->req.max_audio_seconds = opts_.engine.max_tts_seconds;
-	job->req.seed = seed;
-	job->req.has_seed = has_seed;
+	job->req.seed = parsed.seed;
+	job->req.has_seed = parsed.has_seed;
 	job->req.ref_audio_pcm_24k = std::move(ref_pcm_24k);
-	job->req.ref_text = std::move(ref_text);
-	job->req.x_vector_only = x_vector_only;
+	job->req.ref_text = std::move(parsed.ref_text);
+	job->req.x_vector_only = parsed.x_vector_only;
 
+	const TtsAudioFormat fmt = parsed.format;
+	const bool stream = parsed.stream;
 	const uint32_t out_sample_rate = (tts_engine_ && tts_engine_->output_sample_rate() > 0u)
 	                                         ? tts_engine_->output_sample_rate()
 	                                         : 24000u;
@@ -6633,34 +5272,14 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 			return;
 		if (stream && stream_started)
 			return;
-		int status = 500;
-		const char *etype = "server_error";
-		std::string msg = job->err;
-		if (job->rc == -EINVAL || job->rc == -ENOENT) {
-			status = 400;
-			etype = "invalid_request_error";
-			if (msg.empty())
-				msg = "invalid speech synthesis request";
-			if (tts_engine_ && msg.find("voice") != std::string::npos) {
-				std::vector<std::string> supported =
-					tts_engine_->supported_voices();
-				std::sort(supported.begin(), supported.end());
-				msg += format_supported_voices_suffix(supported);
-			}
-		} else if (job->rc == -ENOTSUP) {
-			status = 400;
-			etype = "invalid_request_error";
-			if (msg.empty())
-				msg = "unsupported speech synthesis mode";
-		} else if (job->rc == -ECANCELED || job->rc == -ENODEV) {
-			status = 503;
-			etype = "service_unavailable";
-			if (msg.empty())
-				msg = "server not ready";
-		} else if (msg.empty()) {
-			msg = "speech synthesis failed";
+		HttpErrorResult er =
+			map_engine_rc_to_http(job->rc, ErrorRouteKind::AudioTts, job->err);
+		if ((job->rc == -EINVAL || job->rc == -ENOENT) && tts_engine_ &&
+		    er.message.find("voice") != std::string::npos) {
+			er.message +=
+				format_supported_voices_suffix(tts_engine_->supported_voices());
 		}
-		send_json_error(fd, status, msg, reply_ctx, etype);
+		send_json_error(fd, er.status, er.message, reply_ctx, er.type);
 		return;
 	}
 
@@ -6710,13 +5329,7 @@ void CinderServer::handle_chat_completions(
 		return;
 	}
 
-	const JsonValue *msgs_v = j.find("messages");
-	if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
-		send_json_error(fd, 400, "missing non-empty 'messages' array", reply_ctx);
-		return;
-	}
-
-	std::vector<ChatMessage> messages;
+	OpenAiChatRequest parsed;
 	std::string perr;
 	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
 	const VideoLoadOptions video_opts = make_video_options(opts_.engine);
@@ -6724,295 +5337,79 @@ void CinderServer::handle_chat_completions(
 		engine_.has_vision() && vision_uses_native_video(engine_.vision_config());
 	const AudioDecodeOptions audio_vlm_opts =
 		make_vlm_audio_options(engine_.audio_vlm_config());
-	MediaIngest            ingest;
-	if (parse_chat_messages(*msgs_v, messages, perr,
-	                        engine_.has_vision() ? &media_opts : nullptr, ingest,
-	                        engine_.has_vision() ? &video_opts : nullptr, native_vid,
-	                        engine_.has_audio_vlm() ? &audio_vlm_opts : nullptr) != 0) {
+	const uint32_t default_max_tokens =
+		opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u;
+	if (parse_openai_chat_request(
+		    j, engine_.max_batch_slots(), engine_.config().vocab_size, default_max_tokens,
+		    opts_.default_enable_thinking, engine_.has_vision() ? &media_opts : nullptr,
+		    engine_.has_vision() ? &video_opts : nullptr, native_vid,
+		    engine_.has_audio_vlm() ? &audio_vlm_opts : nullptr, parsed, perr) != 0) {
 		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
-	bool stream = false;
-	if (const JsonValue *sv = j.find("stream"); sv && sv->is_bool())
-		stream = sv->as_bool(false);
-
-	bool include_usage = false;
-	if (const JsonValue *so = j.find("stream_options"); so && so->is_object()) {
-		if (const JsonValue *iu = so->find("include_usage"); iu && iu->is_bool())
-			include_usage = iu->as_bool(false);
-	}
-
-	ChatThinkingControls thinking_in;
-	if (parse_chat_thinking_controls(j, thinking_in, perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-	bool return_progress = false;
-	if (parse_return_progress(j, return_progress, perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-	OpenAiSamplerFields sampler_in;
-	if (parse_openai_sampler_fields(j, sampler_in, perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-
-	bool             enable_thinking = opts_.default_enable_thinking;
-	if (!thinking_in.effort.empty())
-		enable_thinking = resolve_reasoning_effort(thinking_in.effort)
-		                          .enable_thinking; /* chat_template_kwargs wins below */
-	JsonValue        ctk_norm;
-	const JsonValue *ctk = j.find("chat_template_kwargs");
-	if (ctk && !ctk->is_null()) {
-		if (!ctk->is_object()) {
-			send_json_error(fd, 400, "'chat_template_kwargs' must be an object",
-			                reply_ctx);
-			return;
-		}
-		if (const JsonValue *et = ctk->find("enable_thinking")) {
-			if (et->is_bool()) {
-				enable_thinking = et->as_bool(enable_thinking);
-			} else if (et->is_null()) {
-				ctk_norm                    = *ctk;
-				ctk_norm["enable_thinking"] = enable_thinking;
-				ctk                         = &ctk_norm;
-			} else {
-				send_json_error(
-					fd, 400,
-					"'chat_template_kwargs.enable_thinking' must be a boolean",
-					reply_ctx);
-				return;
-			}
-		}
-	} else {
-		ctk = nullptr;
-	}
-	const bool split_reason = reasoning_enabled_for_model() && enable_thinking;
-
-	/* OpenAI tool calling: tools / tool_choice / parallel_tool_calls. */
-	std::vector<ToolFunction> tools;
-	const JsonValue *tools_v = j.find("tools");
-	if (tools_v && !tools_v->is_null() && parse_tools(*tools_v, tools, &perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-	ToolChoice choice;
-	if (parse_tool_choice(j.find("tool_choice"), tools, choice, &perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-	bool parallel_calls = true;
-	if (const JsonValue *pv = j.find("parallel_tool_calls"); pv && !pv->is_null()) {
-		if (!pv->is_bool()) {
-			send_json_error(fd, 400, "'parallel_tool_calls' must be a boolean",
-			                reply_ctx);
-			return;
-		}
-		parallel_calls = pv->as_bool(true);
-	}
-	const ResolvedToolFormat resolved_tool = resolve_tool_call_format(
-		opts_.tool_call_parser, engine_.tokenizer().chat_template(),
-		engine_.tokenizer(), engine_.config().arch);
-	const ToolCallFormat tool_fmt = resolved_tool.format;
-	const bool tools_active = !tools.empty() && choice.mode != ToolChoiceMode::None;
-	if (tools_active && tool_fmt == ToolCallFormat::None) {
-		send_json_error(fd, 400,
-		                "tool calling is not supported for this model's chat template",
-		                reply_ctx);
-		return;
-	}
-
-	Ws6aRequestExtras extras;
-	if (parse_ws6a_request_extras(j, engine_.max_batch_slots(), /*allow_prediction=*/true,
-	                              extras, perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-
-	/* Structured outputs: response_format json_object / json_schema, or raw GBNF grammar. */
-	ResponseFormat rfmt;
-	if (parse_response_format(j.find("response_format"), rfmt, perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-	if (!extras.grammar.empty()) {
-		if (rfmt.kind != ResponseFormat::Kind::Text) {
-			send_json_error(
-				fd, 400,
-				"'grammar' cannot be combined with non-text 'response_format'",
-				reply_ctx);
-			return;
-		}
-		if (tools_active) {
-			send_json_error(fd, 400, "'grammar' cannot be combined with active 'tools'",
-			                reply_ctx);
-			return;
-		}
-	}
-	/*
-	 * With reasoning enabled the answer may follow one <think>...</think> block;
-	 * the grammar admits it optionally, so the answer is constrained whether or
-	 * not the model opens the block.
-	 */
-	GrammarRootOptions root_opts;
-	if (split_reason) {
-		root_opts.optional_block_open  = "<think>";
-		root_opts.optional_block_close = "</think>";
-	}
-	std::shared_ptr<const Grammar> grammar;
-	if (!extras.grammar.empty()) {
-		auto g = std::make_shared<Grammar>();
-		GbnfCompileOptions gopts;
-		gopts.root = root_opts;
-		if (build_gbnf_grammar(extras.grammar, *g, &perr, gopts) != 0) {
-			send_json_error(fd, 400, perr, reply_ctx);
-			return;
-		}
-		grammar = std::move(g);
-	} else if (build_request_grammar(tools_active, tool_fmt, resolved_tool.variant,
-				  tools, choice, parallel_calls, rfmt, root_opts, grammar, perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-
-	GenerateRequest base_req;
-	parse_common_sampling(j, base_req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
-	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/false,
-	                            base_req, perr) != 0 ||
-	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, base_req,
-	                         perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-	ThinkingPlan thinking_plan;
-	if (const int code = resolve_thinking_plan(thinking_in.budget_tokens, thinking_in.effort,
-	                                           enable_thinking, thinking_plan, perr);
-	    code != 0) {
-		send_json_error(fd, code, perr, reply_ctx);
-		return;
-	}
-
-	uint32_t sys_prefix_len = 0u;
-	if (engine_.tokenizer().format_messages(
-		    engine_.config().arch, messages, true, enable_thinking,
-		    base_req.prompt_ids, &sys_prefix_len, tools_active ? tools_v : nullptr, ctk, &perr) != 0) {
-		send_json_error(fd, 400, perr.empty() ? "failed to render chat template" : perr,
-		                reply_ctx);
-		return;
-	}
-	base_req.prefix_checkpoint_pos = sys_prefix_len;
-	base_req.prompt_cache_key      = extras.prompt_cache_key;
-	base_req.preferred_slot        = extras.id_slot;
-	if ((!ingest.images.empty() || !ingest.videos.empty()) &&
-	    attach_media(engine_.tokenizer(), engine_.vision_config(), ingest.images,
-	                 ingest.details, ingest.videos, ingest.video_details, base_req,
-	                 perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-	if (!ingest.audios.empty() &&
-	    attach_vlm_audio(engine_.tokenizer(), engine_.audio_vlm_config(), ingest.audios,
-	                     base_req, perr) != 0) {
-		send_json_error(fd, 400, perr, reply_ctx);
-		return;
-	}
-
-	if (base_req.prompt_ids.empty()) {
-		send_json_error(fd, 400, "formatted prompt is empty", reply_ctx);
-		return;
-	}
-	if (base_req.prompt_ids.size() > engine_.options().context_len) {
-		send_json_error(fd, 400, "prompt exceeds server context_len", reply_ctx);
-		return;
-	}
-	if (base_req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
-		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", reply_ctx,
-		                "invalid_request_error");
-		return;
-	}
-	if (const int lcode = parse_request_lora_selection(j, base_req, perr); lcode != 0) {
-		send_json_error(fd, lcode, perr, reply_ctx,
-		                lcode == 404 ? "not_found_error" : "invalid_request_error");
-		return;
-	}
-
-	/* Tokenize OpenAI prediction content for n == 1 (n > 1 transparently falls back to normal decode). */
-	if (extras.has_prediction && extras.n == 1u && !extras.prediction_text.empty()) {
-		auto pred_ids = engine_.tokenizer().encode(extras.prediction_text, false);
-		if (pred_ids.size() > engine_.options().context_len)
-			pred_ids.resize(engine_.options().context_len);
-		base_req.prediction_ids = std::move(pred_ids);
-		if (split_reason) {
-			auto close_ids = engine_.tokenizer().encode("</think>", false);
-			if (close_ids.size() == 1u && close_ids[0] >= 0)
-				base_req.prediction_think_close_id = close_ids[0];
-		}
-	}
-
-	const uint64_t comp_seq   = ++req_id_counter_;
+	const uint64_t comp_seq = ++req_id_counter_;
 	const std::string comp_id = "chatcmpl-" + std::to_string(comp_seq);
-	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
+	const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
 
-	const uint32_t n_choices = extras.n;
-	std::vector<std::shared_ptr<PendingJob>> jobs;
-	std::vector<std::shared_ptr<GrammarConstraint>> gconstraints;
-	jobs.reserve(n_choices);
-	gconstraints.reserve(n_choices);
-	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		auto jptr = std::make_shared<PendingJob>();
-		jptr->req = base_req;
-		if (n_choices > 1u) {
-			jptr->req.has_seed = true;
-			const uint64_t seed_base =
-				base_req.has_seed
-					? base_req.seed
-					: (opts_.engine.seed ^ (comp_seq * 0x9E3779B97F4A7C15ULL));
-			jptr->req.seed = seed_base + static_cast<uint64_t>(ci);
-			if (ci > 0u)
-				jptr->req.preferred_slot = -1;
-		}
-		jptr->req.cancel_flag = &jptr->cancel_flag;
-		std::shared_ptr<GrammarConstraint> gc;
-		if (grammar)
-			gc = std::make_shared<GrammarConstraint>(grammar, token_trie());
-		jptr->req.constraint = compose_thinking_constraint(
-			thinking_plan, enable_thinking, jptr->req.prompt_ids, gc);
-		gconstraints.push_back(std::move(gc));
-		jobs.push_back(std::move(jptr));
-	}
+	GenerationIntakeSpec spec;
+	spec.messages = &parsed.messages;
+	spec.tools = &parsed.tools;
+	if (!parsed.chat_tools.is_null())
+		spec.chat_tools = &parsed.chat_tools;
+	if (parsed.has_chat_template_kwargs)
+		spec.chat_template_kwargs = &parsed.chat_template_kwargs;
+	spec.tool_choice = parsed.tool_choice;
+	spec.parallel_tool_calls = parsed.parallel_tool_calls;
+	spec.format.kind = parsed.response_format.kind;
+	if (parsed.response_format.kind == OpenAiResponseFormat::Kind::JsonSchema)
+		spec.format.schema = &parsed.response_format.schema;
+	spec.enable_thinking = parsed.enable_thinking;
+	spec.openai_sampling = &parsed.sampling;
+	spec.thinking_budget_tokens = parsed.thinking.budget_tokens;
+	spec.reasoning_effort = parsed.thinking.effort;
+	spec.images = &parsed.media.images;
+	spec.image_details = &parsed.media.details;
+	spec.videos = &parsed.media.videos;
+	spec.video_details = &parsed.media.video_details;
+	spec.audios = &parsed.media.audios;
+	spec.prompt_cache_key = parsed.extras.prompt_cache_key;
+	spec.preferred_slot = parsed.extras.id_slot;
+	spec.gbnf_grammar = parsed.extras.grammar;
+	spec.n = parsed.extras.n;
+	spec.request_seq = comp_seq;
+	spec.has_prediction = parsed.extras.has_prediction;
+	spec.prediction_text = parsed.extras.prediction_text;
+	spec.lora_json = &j;
+	spec.client_fd = fd;
+	spec.headers = &headers;
 
-	scope::ScopeHookError scope_err;
-	scope::ScopeServer::RequestHookGuard scope_guard;
-	if (scope_server_) {
-		if (n_choices == 1u) {
-			scope_guard = scope_server_->attach_request_hooks(
-				headers, model_alias_, engine_.tokenizer(), jobs[0]->req,
-				jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
-				http::is_loopback_peer(fd), &scope_err);
-		} else {
-			check_scope_headers_for_multi_choice(headers, http::is_loopback_peer(fd),
-			                                     scope_err);
-		}
-	}
-	if (scope_err.http_status != 0) {
-		send_json_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
+	PreparedGenerationIntake intake;
+	if (const int code = prepare_generation_intake(spec, intake, perr); code != 0) {
+		send_json_error(fd, code, perr, reply_ctx,
+		                code == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
+
+	const uint32_t n_choices = static_cast<uint32_t>(intake.jobs.size());
+	const bool stream = parsed.stream;
+	const bool include_usage = parsed.include_usage;
+	const bool tools_active = intake.tools_active;
+	const bool parallel_calls = parsed.parallel_tool_calls;
+	const bool split_reason = intake.split_reasoning;
 
 	struct ChatChoiceState {
-		ToolCallStreamParser        tparser;
-		ReasoningStreamParser       rparser;
-		Utf8StreamBuffer            utf8_buf;
+		ToolCallStreamParser tparser;
+		ReasoningStreamParser rparser;
+		Utf8StreamBuffer utf8_buf;
 		std::vector<ParsedToolCall> calls;
-		std::vector<std::string>    call_ids;
-		size_t                      calls_sent = 0u;
-		std::string                 full_reasoning;
-		std::string                 full_content;
-		bool                        sent_role = false;
-		std::vector<TokenLogprob>   lp_all;
-		std::vector<TokenLogprob>   lp_pending;
+		std::vector<std::string> call_ids;
+		size_t calls_sent = 0u;
+		std::string full_reasoning;
+		std::string full_content;
+		bool sent_role = false;
+		std::vector<OpenAiLogprobItem> lp_all;
+		std::vector<OpenAiLogprobItem> lp_pending;
 
 		ChatChoiceState(ToolCallFormat fmt, const std::vector<ToolFunction> *tools_ptr,
 		                bool well_formed, bool split)
@@ -7025,20 +5422,22 @@ void CinderServer::handle_chat_completions(
 	std::vector<std::unique_ptr<ChatChoiceState>> states;
 	states.reserve(n_choices);
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		states.push_back(std::make_unique<ChatChoiceState>(
-			tool_fmt, &tools, grammar != nullptr, split_reason));
+		states.push_back(
+			std::make_unique<ChatChoiceState>(intake.tool_format, &parsed.tools,
+		                                          intake.grammar != nullptr, split_reason));
 	}
-	if (!scope_err.edit_reply_prefix.empty()) {
+	if (!intake.scope_err.edit_reply_prefix.empty()) {
 		auto &st0 = *states[0];
-		for (int32_t tid : scope_err.edit_reply_prefix) {
+		for (int32_t tid : intake.scope_err.edit_reply_prefix) {
 			if (tid >= 0 && engine_.tokenizer().is_eos(tid))
 				continue;
-			const std::string whole = st0.utf8_buf.feed(engine_.tokenizer().decode_token(tid));
+			const std::string whole =
+				st0.utf8_buf.feed(engine_.tokenizer().decode_token(tid));
 			if (whole.empty())
 				continue;
 			const ReasoningDelta d = st0.rparser.feed(whole);
 			if (tools_active && !d.content.empty()) {
-				std::string                 discard_text;
+				std::string discard_text;
 				std::vector<ParsedToolCall> discard_calls;
 				st0.tparser.feed(d.content, discard_text, discard_calls);
 			}
@@ -7049,7 +5448,7 @@ void CinderServer::handle_chat_completions(
 	SseStream sse{fd, sse_cancel, reply_ctx};
 	auto cancel_all_jobs = [&]() {
 		sse_cancel.store(true, std::memory_order_relaxed);
-		for (auto &jp : jobs)
+		for (auto &jp : intake.jobs)
 			jp->cancel_flag.store(true, std::memory_order_relaxed);
 	};
 
@@ -7066,48 +5465,22 @@ void CinderServer::handle_chat_completions(
 			st.call_ids.push_back(make_tool_call_id());
 	};
 
-	auto send_sse_delta = [&](uint32_t ci,
-				  const std::string &reasoning,
-				  const std::string &content,
-				  const char *finish_reason,
-				  const JsonValue *usage_obj,
-				  const JsonValue *tool_calls = nullptr) {
+	auto send_sse_delta = [&](uint32_t ci, const std::string &reasoning,
+	                          const std::string &content, const char *finish_reason,
+	                          const JsonValue *usage_obj,
+	                          const JsonValue *tool_calls = nullptr) {
 		if (!sse.ok)
 			return;
-		JsonValue chunk = JsonValue::make_object();
-		chunk["id"]      = comp_id;
-		chunk["object"]  = "chat.completion.chunk";
-		chunk["created"] = created_ts;
-		chunk["model"]   = model_alias_;
-
-		JsonValue choices = JsonValue::make_array();
-		if (usage_obj == nullptr) {
-			auto &st = *states[ci];
-			JsonValue delta = JsonValue::make_object();
-			if (!st.sent_role) {
-				delta["role"] = "assistant";
-				st.sent_role = true;
-			}
-			if (!reasoning.empty())
-				delta["reasoning_content"] = reasoning;
-			if (!content.empty())
-				delta["content"] = content;
-			if (tool_calls)
-				delta["tool_calls"] = *tool_calls;
-
-			JsonValue ch = JsonValue::make_object();
-			ch["index"]         = static_cast<int64_t>(ci);
-			ch["delta"]         = std::move(delta);
-			ch["finish_reason"] = finish_reason ? JsonValue(finish_reason) : JsonValue(nullptr);
-			if (!st.lp_pending.empty()) {
-				ch["logprobs"] = chat_logprobs_json(engine_.tokenizer(), st.lp_pending);
-				st.lp_pending.clear();
-			}
-			choices.push_back(std::move(ch));
-		}
-		chunk["choices"] = std::move(choices);
-		if (usage_obj != nullptr)
-			chunk["usage"] = *usage_obj;
+		auto &st = *states[ci];
+		const bool send_role = (usage_obj == nullptr) && !st.sent_role;
+		if (send_role)
+			st.sent_role = true;
+		const JsonValue chunk = make_openai_chat_chunk(
+			comp_id, created_ts, model_alias_, ci, send_role, reasoning, content,
+			finish_reason, usage_obj, tool_calls, &engine_.tokenizer(),
+			usage_obj == nullptr ? &st.lp_pending : nullptr);
+		if (usage_obj == nullptr)
+			st.lp_pending.clear();
 		(void)sse.send_json(chunk);
 		if (!sse.ok)
 			cancel_all_jobs();
@@ -7118,20 +5491,22 @@ void CinderServer::handle_chat_completions(
 		assign_call_ids(st);
 		for (; st.calls_sent < st.calls.size(); st.calls_sent++) {
 			JsonValue arr = JsonValue::make_array();
-			arr.push_back(tool_call_json(st.calls[st.calls_sent], st.call_ids[st.calls_sent],
-						     static_cast<int64_t>(st.calls_sent)));
+			arr.push_back(format_openai_tool_call(st.calls[st.calls_sent],
+			                                      st.call_ids[st.calls_sent],
+			                                      static_cast<int64_t>(st.calls_sent)));
 			send_sse_delta(ci, "", "", nullptr, nullptr, &arr);
 		}
 	};
 
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		jobs[ci]->on_logprob = [&, ci](int32_t, const TokenLogprob &lp) {
+		intake.jobs[ci]->on_logprob = [&, ci](int32_t, const TokenLogprob &lp) {
+			OpenAiLogprobItem item{lp.token_id, lp.logprob, lp.top};
 			if (stream)
-				states[ci]->lp_pending.push_back(lp);
+				states[ci]->lp_pending.push_back(std::move(item));
 			else
-				states[ci]->lp_all.push_back(lp);
+				states[ci]->lp_all.push_back(std::move(item));
 		};
-		jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
+		intake.jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
 			if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 				return;
 			if (http::peer_disconnected(fd)) {
@@ -7165,65 +5540,51 @@ void CinderServer::handle_chat_completions(
 				cancel_all_jobs();
 			return ok;
 		};
-		if (return_progress) {
-			jobs[0]->on_prefill = [&](const PrefillEvent &ev,
-			                          std::chrono::steady_clock::time_point queued_at) {
-				JsonValue chunk = JsonValue::make_object();
-				chunk["id"] = comp_id;
-				chunk["object"] = "chat.completion.chunk";
-				chunk["created"] = created_ts;
-				chunk["model"] = model_alias_;
-				JsonValue ch = JsonValue::make_object();
-				ch["index"] = 0;
-				ch["delta"] = JsonValue::make_object();
-				ch["finish_reason"] = JsonValue(nullptr);
-				JsonValue choices = JsonValue::make_array();
-				choices.push_back(std::move(ch));
-				chunk["choices"] = std::move(choices);
-				chunk["prompt_progress"] = prompt_progress_value(
-					ev.total, ev.cached, ev.processed,
-					std::chrono::duration<double, std::milli>(ev.at - queued_at)
-						.count());
-				if (!sse.send_json(chunk))
-					cancel_all_jobs();
-			};
+		if (parsed.return_progress) {
+			intake.jobs[0]->on_prefill =
+				[&](const PrefillEvent &ev,
+			            std::chrono::steady_clock::time_point queued_at) {
+					JsonValue chunk = make_openai_chat_chunk(
+						comp_id, created_ts, model_alias_, 0u, false, "",
+						"", nullptr, nullptr, nullptr, nullptr, nullptr);
+					chunk["prompt_progress"] = format_openai_prompt_progress(
+						ev.total, ev.cached, ev.processed,
+						std::chrono::duration<double, std::milli>(ev.at -
+				                                                          queued_at)
+							.count());
+					if (!sse.send_json(chunk))
+						cancel_all_jobs();
+				};
 		}
 	}
 
 	std::string reject_msg;
-	if (int rej = enqueue_and_wait_many(fd, jobs, reject_msg, ka_fn); rej != 0) {
+	if (int rej = enqueue_and_wait_many(fd, intake.jobs, reject_msg, ka_fn); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
 		                reply_ctx, "service_unavailable");
 		return;
 	}
 
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		const auto &jp = jobs[ci];
-		if (jp->stats.cancelled || jp->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
+		const auto &jp = intake.jobs[ci];
+		if (jp->stats.cancelled || jp->cancel_flag.load(std::memory_order_relaxed) ||
+		    !sse.ok) {
 			sse.finish_eof();
 			return;
 		}
 		if (jp->rc != 0) {
-			const int code = (jp->rc == -ENOENT)
-			                         ? 404
-			                         : ((jp->rc == -ENOSPC || jp->rc == -EINVAL) ? 400 : 500);
-			const char *type =
-				(code == 404) ? "not_found_error"
-					      : ((code == 400) ? "invalid_request_error" : "server_error");
-			std::string msg = jp->err;
-			if (msg.empty())
-				msg = (jp->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
-				                          : "generation failed";
+			const HttpErrorResult er =
+				map_engine_rc_to_http(jp->rc, ErrorRouteKind::Generation, jp->err);
 			if (!sse.started)
-				send_json_error(fd, code, msg, reply_ctx, type);
+				send_json_error(fd, er.status, er.message, reply_ctx, er.type);
 			else
-				sse.send_error_and_finish(msg, type);
+				sse.send_error_and_finish(er.message, er.type);
 			return;
 		}
-		if (gconstraints[ci] && gconstraints[ci]->overflowed()) {
+		if (intake.constraints[ci] && intake.constraints[ci]->overflowed()) {
 			const std::string msg =
-				"the response_format / tool / GBNF grammar exceeded the decoder's parse-state "
-				"limit; simplify the grammar or schema";
+				"the response_format / tool / GBNF grammar exceeded the decoder's "
+				"parse-state limit; simplify the grammar or schema";
 			if (!sse.started)
 				send_json_error(fd, 500, msg, reply_ctx, "server_error");
 			else
@@ -7238,7 +5599,7 @@ void CinderServer::handle_chat_completions(
 	std::vector<std::string> tail_contents(n_choices);
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
 		auto &st = *states[ci];
-		total_comp_tokens += jobs[ci]->stats.generated_tokens;
+		total_comp_tokens += intake.jobs[ci]->stats.generated_tokens;
 		{
 			std::string u8_rem = st.utf8_buf.finish();
 			if (!u8_rem.empty()) {
@@ -7256,64 +5617,52 @@ void CinderServer::handle_chat_completions(
 		assign_call_ids(st);
 		if (!st.calls.empty())
 			tool_calls_total_.fetch_add(st.calls.size(), std::memory_order_relaxed);
-		const char *fr = compute_finish_reason(jobs[ci]->req, jobs[ci]->stats, engine_.tokenizer());
+		const char *fr = compute_finish_reason(intake.jobs[ci]->req, intake.jobs[ci]->stats,
+		                                       engine_.tokenizer());
 		if (!st.calls.empty() && std::strcmp(fr, "stop") == 0)
 			fr = "tool_calls";
 		finish_reasons[ci] = fr;
 	}
-	JsonValue usage = build_usage_json(jobs[0]->stats, extras.has_prediction, total_comp_tokens);
+	const OpenAiUsage usage_stats = to_openai_usage(
+		intake.jobs[0]->stats, parsed.extras.has_prediction, total_comp_tokens);
 
 	if (stream) {
 		for (uint32_t ci = 0u; ci < n_choices; ci++) {
 			if (!tails[ci].reasoning.empty() || !tail_contents[ci].empty())
-				send_sse_delta(ci, tails[ci].reasoning, tail_contents[ci], nullptr, nullptr);
+				send_sse_delta(ci, tails[ci].reasoning, tail_contents[ci], nullptr,
+				               nullptr);
 			flush_tool_calls(ci);
 			send_sse_delta(ci, "", "", finish_reasons[ci], nullptr);
 		}
-		if (include_usage)
-			send_sse_delta(0u, "", "", nullptr, &usage);
+		if (include_usage) {
+			const JsonValue usage_json = format_openai_usage(usage_stats);
+			send_sse_delta(0u, "", "", nullptr, &usage_json);
+		}
 		sse.finish_done();
 		return;
 	}
 
-	JsonValue choices = JsonValue::make_array();
+	std::vector<OpenAiChatChoice> out_choices;
+	out_choices.reserve(n_choices);
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
 		auto &st = *states[ci];
-		st.full_reasoning.append(tails[ci].reasoning);
-		st.full_content.append(tail_contents[ci]);
-
-		JsonValue msg = JsonValue::make_object();
-		msg["role"]    = "assistant";
-		msg["content"] = (st.full_content.empty() && !st.calls.empty())
-		                         ? JsonValue(nullptr)
-		                         : JsonValue(st.full_content);
-		if (!st.full_reasoning.empty())
-			msg["reasoning_content"] = st.full_reasoning;
-		if (!st.calls.empty()) {
-			JsonValue arr = JsonValue::make_array();
-			for (size_t k = 0; k < st.calls.size(); k++)
-				arr.push_back(tool_call_json(st.calls[k], st.call_ids[k], -1));
-			msg["tool_calls"] = std::move(arr);
-		}
-
-		JsonValue ch = JsonValue::make_object();
-		ch["index"]         = static_cast<int64_t>(ci);
-		ch["message"]       = std::move(msg);
-		ch["finish_reason"] = finish_reasons[ci];
-		if (jobs[ci]->req.include_logprobs)
-			ch["logprobs"] = chat_logprobs_json(engine_.tokenizer(), st.lp_all);
-		choices.push_back(std::move(ch));
+		OpenAiChatChoice c;
+		c.index = ci;
+		c.reasoning_content = st.full_reasoning + tails[ci].reasoning;
+		c.content = st.full_content + tail_contents[ci];
+		c.tool_calls = std::move(st.calls);
+		c.tool_call_ids = std::move(st.call_ids);
+		c.finish_reason = finish_reasons[ci];
+		c.include_logprobs = intake.jobs[ci]->req.include_logprobs;
+		c.logprobs = std::move(st.lp_all);
+		out_choices.push_back(std::move(c));
 	}
 
-	JsonValue resp = JsonValue::make_object();
-	resp["id"]      = comp_id;
-	resp["object"]  = "chat.completion";
-	resp["created"] = created_ts;
-	resp["model"]   = model_alias_;
-	resp["choices"] = std::move(choices);
-	resp["usage"]   = std::move(usage);
-
-	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
+	send_http_response(fd, 200, "application/json",
+	                   format_openai_chat_completion_response(comp_id, created_ts, model_alias_,
+	                                                          out_choices, usage_stats,
+	                                                          engine_.tokenizer()),
+	                   reply_ctx);
 }
 
 void CinderServer::handle_completions(int fd, const std::string &body,
@@ -7329,142 +5678,59 @@ void CinderServer::handle_completions(int fd, const std::string &body,
 		return;
 	}
 
-	const JsonValue *pv = j.find("prompt");
-	if (!pv || !pv->is_string() || pv->as_string().empty()) {
-		send_json_error(fd, 400, "missing non-empty string 'prompt'", reply_ctx);
-		return;
-	}
-	const std::string &prompt_text = pv->as_string();
-
-	bool stream = false;
-	if (const JsonValue *sv = j.find("stream"); sv && sv->is_bool())
-		stream = sv->as_bool(false);
-	bool echo = false;
-	if (const JsonValue *ev = j.find("echo"); ev && ev->is_bool())
-		echo = ev->as_bool(false);
-	bool include_usage = false;
-	if (const JsonValue *so = j.find("stream_options"); so && so->is_object()) {
-		if (const JsonValue *iu = so->find("include_usage"); iu && iu->is_bool())
-			include_usage = iu->as_bool(false);
-	}
-
-	std::string sampling_err;
-	Ws6aRequestExtras extras;
-	if (parse_ws6a_request_extras(j, engine_.max_batch_slots(), /*allow_prediction=*/false,
-	                              extras, sampling_err) != 0) {
-		send_json_error(fd, 400, sampling_err, reply_ctx);
-		return;
-	}
-	std::shared_ptr<const Grammar> grammar;
-	if (!extras.grammar.empty()) {
-		auto g = std::make_shared<Grammar>();
-		GbnfCompileOptions gopts;
-		if (build_gbnf_grammar(extras.grammar, *g, &sampling_err, gopts) != 0) {
-			send_json_error(fd, 400, sampling_err, reply_ctx);
-			return;
-		}
-		grammar = std::move(g);
-	}
-
-	GenerateRequest base_req;
-	parse_common_sampling(j, base_req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
-	OpenAiSamplerFields sampler_in;
-	bool return_progress = false;
-	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/true,
-	                            base_req, sampling_err) != 0 ||
-	    parse_openai_sampler_fields(j, sampler_in, sampling_err) != 0 ||
-	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, base_req,
-	                         sampling_err) != 0 ||
-	    parse_return_progress(j, return_progress, sampling_err) != 0) {
-		send_json_error(fd, 400, sampling_err, reply_ctx);
-		return;
-	}
-	if (base_req.include_logprobs && echo) {
-		send_json_error(fd, 400,
-		                "'logprobs' cannot be combined with 'echo' (prompt logprobs are "
-		                "not available)",
-		                reply_ctx);
-		return;
-	}
-	base_req.prompt_ids       = engine_.tokenizer().encode(prompt_text, false);
-	base_req.prompt_cache_key = extras.prompt_cache_key;
-	base_req.preferred_slot   = extras.id_slot;
-	if (base_req.prompt_ids.empty()) {
-		send_json_error(fd, 400, "prompt tokenized to empty sequence", reply_ctx);
-		return;
-	}
-	if (base_req.prompt_ids.size() > engine_.options().context_len) {
-		send_json_error(fd, 400, "prompt exceeds server context_len", reply_ctx);
-		return;
-	}
-	if (base_req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
-		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", reply_ctx,
-		                "invalid_request_error");
-		return;
-	}
-	if (const int lcode = parse_request_lora_selection(j, base_req, sampling_err); lcode != 0) {
-		send_json_error(fd, lcode, sampling_err, reply_ctx,
-		                lcode == 404 ? "not_found_error" : "invalid_request_error");
+	OpenAiCompletionRequest parsed;
+	std::string perr;
+	const uint32_t default_max_tokens =
+		opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u;
+	if (parse_openai_completion_request(j, engine_.max_batch_slots(),
+	                                    engine_.config().vocab_size, default_max_tokens, parsed,
+	                                    perr) != 0) {
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
-	const uint64_t comp_seq   = ++req_id_counter_;
+	const uint64_t comp_seq = ++req_id_counter_;
 	const std::string comp_id = "cmpl-" + std::to_string(comp_seq);
-	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
+	const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
 
-	const uint32_t n_choices = extras.n;
-	std::vector<std::shared_ptr<PendingJob>> jobs;
-	std::vector<std::shared_ptr<GrammarConstraint>> gconstraints;
-	jobs.reserve(n_choices);
-	gconstraints.reserve(n_choices);
-	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		auto jptr = std::make_shared<PendingJob>();
-		jptr->req = base_req;
-		if (n_choices > 1u) {
-			jptr->req.has_seed = true;
-			const uint64_t seed_base =
-				base_req.has_seed
-					? base_req.seed
-					: (opts_.engine.seed ^ (comp_seq * 0x9E3779B97F4A7C15ULL));
-			jptr->req.seed = seed_base + static_cast<uint64_t>(ci);
-			if (ci > 0u)
-				jptr->req.preferred_slot = -1;
-		}
-		jptr->req.cancel_flag = &jptr->cancel_flag;
-		std::shared_ptr<GrammarConstraint> gc;
-		if (grammar)
-			gc = std::make_shared<GrammarConstraint>(grammar, token_trie());
-		jptr->req.constraint = gc;
-		gconstraints.push_back(std::move(gc));
-		jobs.push_back(std::move(jptr));
-	}
+	GenerationIntakeSpec spec;
+	spec.raw_prompt = &parsed.prompt;
+	spec.raw_add_bos = false;
+	spec.apply_thinking_budget = false;
+	spec.openai_sampling = &parsed.sampling;
+	spec.prompt_cache_key = parsed.extras.prompt_cache_key;
+	spec.preferred_slot = parsed.extras.id_slot;
+	spec.gbnf_grammar = parsed.extras.grammar;
+	spec.n = parsed.extras.n;
+	spec.request_seq = comp_seq;
+	spec.lora_json = &j;
+	spec.client_fd = fd;
+	spec.headers = &headers;
 
-	scope::ScopeHookError scope_err;
-	scope::ScopeServer::RequestHookGuard scope_guard;
-	if (scope_server_) {
-		if (n_choices == 1u) {
-			scope_guard = scope_server_->attach_request_hooks(
-				headers, model_alias_, engine_.tokenizer(), jobs[0]->req,
-				jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
-				http::is_loopback_peer(fd), &scope_err);
-		} else {
-			check_scope_headers_for_multi_choice(headers, http::is_loopback_peer(fd),
-			                                     scope_err);
-		}
-	}
-	if (scope_err.http_status != 0) {
-		send_json_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
+	PreparedGenerationIntake intake;
+	if (const int code = prepare_generation_intake(spec, intake, perr); code != 0) {
+		send_json_error(fd, code, perr, reply_ctx,
+		                code == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
 
-	const std::string echo_prompt = echo ? (scope_err.edited ? engine_.tokenizer().decode(jobs[0]->req.prompt_ids) : prompt_text) : "";
+	const uint32_t n_choices = static_cast<uint32_t>(intake.jobs.size());
+	const bool stream = parsed.stream;
+	const bool echo = parsed.echo;
+	const bool include_usage = parsed.include_usage;
+	const std::string echo_prompt =
+		echo ? (intake.scope_err.edited
+	                        ? engine_.tokenizer().decode(intake.jobs[0]->req.prompt_ids)
+	                        : parsed.prompt)
+		     : "";
+
 	struct CompletionChoiceState {
-		Utf8StreamBuffer          utf8_buf;
-		std::string               full_text;
-		bool                      echo_sent = false;
-		std::vector<TokenLogprob> lp_all;
-		std::vector<TokenLogprob> lp_pending;
-		size_t                    lp_text_offset = 0u;
+		Utf8StreamBuffer utf8_buf;
+		std::string full_text;
+		bool echo_sent = false;
+		std::vector<OpenAiLogprobItem> lp_all;
+		std::vector<OpenAiLogprobItem> lp_pending;
+		size_t lp_text_offset = 0u;
 	};
 	std::vector<CompletionChoiceState> states(n_choices);
 	for (auto &st : states)
@@ -7474,51 +5740,35 @@ void CinderServer::handle_completions(int fd, const std::string &body,
 	SseStream sse{fd, sse_cancel, reply_ctx};
 	auto cancel_all_jobs = [&]() {
 		sse_cancel.store(true, std::memory_order_relaxed);
-		for (auto &jp : jobs)
+		for (auto &jp : intake.jobs)
 			jp->cancel_flag.store(true, std::memory_order_relaxed);
 	};
 
-	auto send_sse_text = [&](uint32_t ci,
-				 const std::string &txt,
-				 const char *finish_reason,
-				 const JsonValue *usage_obj) {
+	auto send_sse_text = [&](uint32_t ci, const std::string &txt, const char *finish_reason,
+	                         const JsonValue *usage_obj) {
 		if (!sse.ok)
 			return;
-		JsonValue chunk = JsonValue::make_object();
-		chunk["id"]      = comp_id;
-		chunk["object"]  = "text_completion";
-		chunk["created"] = created_ts;
-		chunk["model"]   = model_alias_;
-
-		JsonValue choices = JsonValue::make_array();
-		if (usage_obj == nullptr) {
-			auto &st = states[ci];
-			JsonValue ch = JsonValue::make_object();
-			ch["index"]         = static_cast<int64_t>(ci);
-			ch["text"]          = txt;
-			ch["finish_reason"] = finish_reason ? JsonValue(finish_reason) : JsonValue(nullptr);
-			if (!st.lp_pending.empty()) {
-				ch["logprobs"] = completion_logprobs_json(engine_.tokenizer(), st.lp_pending, st.lp_text_offset);
-				st.lp_pending.clear();
-			}
-			choices.push_back(std::move(ch));
-		}
-		chunk["choices"] = std::move(choices);
-		if (usage_obj != nullptr)
-			chunk["usage"] = *usage_obj;
+		auto &st = states[ci];
+		const JsonValue chunk = make_openai_completion_chunk(
+			comp_id, created_ts, model_alias_, ci, txt, finish_reason, usage_obj,
+			&engine_.tokenizer(), usage_obj == nullptr ? &st.lp_pending : nullptr,
+			&st.lp_text_offset);
+		if (usage_obj == nullptr)
+			st.lp_pending.clear();
 		(void)sse.send_json(chunk);
 		if (!sse.ok)
 			cancel_all_jobs();
 	};
 
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		jobs[ci]->on_logprob = [&, ci](int32_t, const TokenLogprob &lp) {
+		intake.jobs[ci]->on_logprob = [&, ci](int32_t, const TokenLogprob &lp) {
+			OpenAiLogprobItem item{lp.token_id, lp.logprob, lp.top};
 			if (stream)
-				states[ci].lp_pending.push_back(lp);
+				states[ci].lp_pending.push_back(std::move(item));
 			else
-				states[ci].lp_all.push_back(lp);
+				states[ci].lp_all.push_back(std::move(item));
 		};
-		jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
+		intake.jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
 			if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 				return;
 			if (http::peer_disconnected(fd)) {
@@ -7549,64 +5799,51 @@ void CinderServer::handle_completions(int fd, const std::string &body,
 				cancel_all_jobs();
 			return ok;
 		};
-		if (return_progress) {
-			jobs[0]->on_prefill = [&](const PrefillEvent &ev,
-			                          std::chrono::steady_clock::time_point queued_at) {
-				JsonValue chunk = JsonValue::make_object();
-				chunk["id"] = comp_id;
-				chunk["object"] = "text_completion";
-				chunk["created"] = created_ts;
-				chunk["model"] = model_alias_;
-				JsonValue ch = JsonValue::make_object();
-				ch["index"] = 0;
-				ch["text"] = "";
-				ch["finish_reason"] = JsonValue(nullptr);
-				JsonValue choices = JsonValue::make_array();
-				choices.push_back(std::move(ch));
-				chunk["choices"] = std::move(choices);
-				chunk["prompt_progress"] = prompt_progress_value(
-					ev.total, ev.cached, ev.processed,
-					std::chrono::duration<double, std::milli>(ev.at - queued_at)
-						.count());
-				if (!sse.send_json(chunk))
-					cancel_all_jobs();
-			};
+		if (parsed.return_progress) {
+			intake.jobs[0]->on_prefill =
+				[&](const PrefillEvent &ev,
+			            std::chrono::steady_clock::time_point queued_at) {
+					JsonValue chunk = make_openai_completion_chunk(
+						comp_id, created_ts, model_alias_, 0u, "", nullptr,
+						nullptr, nullptr, nullptr, nullptr);
+					chunk["prompt_progress"] = format_openai_prompt_progress(
+						ev.total, ev.cached, ev.processed,
+						std::chrono::duration<double, std::milli>(ev.at -
+				                                                          queued_at)
+							.count());
+					if (!sse.send_json(chunk))
+						cancel_all_jobs();
+				};
 		}
 	}
 
 	std::string reject_msg;
-	if (int rej = enqueue_and_wait_many(fd, jobs, reject_msg, ka_fn); rej != 0) {
+	if (int rej = enqueue_and_wait_many(fd, intake.jobs, reject_msg, ka_fn); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
 		                reply_ctx, "service_unavailable");
 		return;
 	}
 
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		const auto &jp = jobs[ci];
-		if (jp->stats.cancelled || jp->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
+		const auto &jp = intake.jobs[ci];
+		if (jp->stats.cancelled || jp->cancel_flag.load(std::memory_order_relaxed) ||
+		    !sse.ok) {
 			sse.finish_eof();
 			return;
 		}
 		if (jp->rc != 0) {
-			const int code = (jp->rc == -ENOENT)
-			                         ? 404
-			                         : ((jp->rc == -ENOSPC || jp->rc == -EINVAL) ? 400 : 500);
-			const char *type =
-				(code == 404) ? "not_found_error"
-					      : ((code == 400) ? "invalid_request_error" : "server_error");
-			std::string msg = jp->err;
-			if (msg.empty())
-				msg = (jp->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
-				                          : "generation failed";
+			const HttpErrorResult er =
+				map_engine_rc_to_http(jp->rc, ErrorRouteKind::Generation, jp->err);
 			if (!sse.started)
-				send_json_error(fd, code, msg, reply_ctx, type);
+				send_json_error(fd, er.status, er.message, reply_ctx, er.type);
 			else
-				sse.send_error_and_finish(msg, type);
+				sse.send_error_and_finish(er.message, er.type);
 			return;
 		}
-		if (gconstraints[ci] && gconstraints[ci]->overflowed()) {
+		if (intake.constraints[ci] && intake.constraints[ci]->overflowed()) {
 			const std::string msg =
-				"the GBNF grammar exceeded the decoder's parse-state limit; simplify the grammar";
+				"the GBNF grammar exceeded the decoder's parse-state limit; "
+				"simplify the grammar";
 			if (!sse.started)
 				send_json_error(fd, 500, msg, reply_ctx, "server_error");
 			else
@@ -7618,11 +5855,12 @@ void CinderServer::handle_completions(int fd, const std::string &body,
 	uint64_t total_comp_tokens = 0u;
 	std::vector<const char *> finish_reasons(n_choices, "stop");
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		total_comp_tokens += jobs[ci]->stats.generated_tokens;
-		finish_reasons[ci] = compute_finish_reason(jobs[ci]->req, jobs[ci]->stats, engine_.tokenizer());
+		total_comp_tokens += intake.jobs[ci]->stats.generated_tokens;
+		finish_reasons[ci] = compute_finish_reason(
+			intake.jobs[ci]->req, intake.jobs[ci]->stats, engine_.tokenizer());
 	}
-	JsonValue usage = build_usage_json(jobs[0]->stats, /*include_prediction_details=*/false,
-	                                   total_comp_tokens);
+	const OpenAiUsage usage_stats =
+		to_openai_usage(intake.jobs[0]->stats, false, total_comp_tokens);
 
 	if (stream) {
 		for (uint32_t ci = 0u; ci < n_choices; ci++) {
@@ -7636,33 +5874,33 @@ void CinderServer::handle_completions(int fd, const std::string &body,
 				send_sse_text(ci, u8_rem, nullptr, nullptr);
 			send_sse_text(ci, "", finish_reasons[ci], nullptr);
 		}
-		if (include_usage)
-			send_sse_text(0u, "", nullptr, &usage);
+		if (include_usage) {
+			const JsonValue usage_json = format_openai_usage(usage_stats);
+			send_sse_text(0u, "", nullptr, &usage_json);
+		}
 		sse.finish_done();
 		return;
 	}
 
-	JsonValue choices = JsonValue::make_array();
+	std::vector<OpenAiCompletionChoice> out_choices;
+	out_choices.reserve(n_choices);
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
 		auto &st = states[ci];
-		JsonValue ch = JsonValue::make_object();
-		ch["index"]         = static_cast<int64_t>(ci);
-		ch["text"]          = st.full_text;
-		ch["finish_reason"] = finish_reasons[ci];
-		if (jobs[ci]->req.include_logprobs)
-			ch["logprobs"] = completion_logprobs_json(engine_.tokenizer(), st.lp_all, st.lp_text_offset);
-		choices.push_back(std::move(ch));
+		OpenAiCompletionChoice c;
+		c.index = ci;
+		c.text = std::move(st.full_text);
+		c.finish_reason = finish_reasons[ci];
+		c.include_logprobs = intake.jobs[ci]->req.include_logprobs;
+		c.logprobs = std::move(st.lp_all);
+		c.text_offset = st.lp_text_offset;
+		out_choices.push_back(std::move(c));
 	}
 
-	JsonValue resp = JsonValue::make_object();
-	resp["id"]      = comp_id;
-	resp["object"]  = "text_completion";
-	resp["created"] = created_ts;
-	resp["model"]   = model_alias_;
-	resp["choices"] = std::move(choices);
-	resp["usage"]   = std::move(usage);
-
-	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
+	send_http_response(fd, 200, "application/json",
+	                   format_openai_completion_response(comp_id, created_ts, model_alias_,
+	                                                     out_choices, usage_stats,
+	                                                     engine_.tokenizer()),
+	                   reply_ctx);
 }
 
 void CinderServer::handle_anthropic_messages(
@@ -7687,7 +5925,7 @@ void CinderServer::handle_anthropic_messages(
 		return;
 	}
 
-	AdapterJobSpec spec;
+	GenerationIntakeSpec spec;
 	spec.messages            = &p.messages;
 	spec.tools               = &p.tools;
 	spec.chat_tools          = &p.chat_tools;
@@ -7706,27 +5944,15 @@ void CinderServer::handle_anthropic_messages(
 	samplers.repeat_penalty = p.repeat_penalty;
 	spec.samplers = &samplers;
 	spec.thinking_budget_tokens = p.thinking_budget_tokens;
-	PreparedAdapterJob prep;
-	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
+	spec.lora_json = &j;
+	spec.client_fd = fd;
+	spec.headers = &headers;
+	PreparedGenerationIntake prep;
+	if (const int code = prepare_generation_intake(spec, prep, perr); code != 0) {
 		send_anthropic_error(fd, code, perr, reply_ctx);
 		return;
 	}
-	const std::shared_ptr<PendingJob> job = prep.job;
-	if (const int lcode = parse_request_lora_selection(j, job->req, perr); lcode != 0) {
-		send_anthropic_error(fd, lcode, perr, reply_ctx);
-		return;
-	}
-	scope::ScopeHookError scope_err;
-	auto scope_guard = scope_server_
-	                           ? scope_server_->attach_request_hooks(
-					     headers, model_alias_, engine_.tokenizer(), job->req,
-					     job->on_scope_prefill, job->on_scope_token,
-					     http::is_loopback_peer(fd), &scope_err)
-	                           : scope::ScopeServer::RequestHookGuard{};
-	if (scope_err.http_status != 0) {
-		send_anthropic_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
-		return;
-	}
+	const std::shared_ptr<PendingJob> job = prep.job();
 
 	AnthropicMessageBuilder builder(make_anthropic_message_id(), model_alias_, p.stream,
 					static_cast<uint32_t>(job->req.prompt_ids.size()));
@@ -7744,15 +5970,15 @@ void CinderServer::handle_anthropic_messages(
 			sse.finish_eof();
 		}
 	};
-	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools, prep.constraint != nullptr,
-			    p.parallel_tool_calls,
-			    {[&](const std::string &t) { emit(builder.add_thinking(t)); },
-			     [&](const std::string &t) { emit(builder.add_text(t)); },
-			     [&](const ParsedToolCall &c) {
+	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools,
+	                    prep.constraint() != nullptr, p.parallel_tool_calls,
+	                    {[&](const std::string &t) { emit(builder.add_thinking(t)); },
+	                     [&](const std::string &t) { emit(builder.add_text(t)); },
+	                     [&](const ParsedToolCall &c) {
 				     emit(builder.add_tool_use(make_anthropic_tool_use_id(), c.name, c.arguments));
 			     }});
-	if (!scope_err.edit_reply_prefix.empty())
-		router.prime(engine_.tokenizer(), scope_err.edit_reply_prefix);
+	if (!prep.scope_err.edit_reply_prefix.empty())
+		router.prime(engine_.tokenizer(), prep.scope_err.edit_reply_prefix);
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
@@ -7781,23 +6007,15 @@ void CinderServer::handle_anthropic_messages(
 		sse.finish_eof(); /* the client went away (or stopped reading) */
 		return;
 	}
-	if (job->stats.cancelled || job->rc == -ECANCELED) {
-		fail(503, job->err.empty() ? "request cancelled" : job->err);
-		return;
-	}
-	if (job->rc != 0) {
-		if (job->rc == -ENOENT)
-			fail(404, job->err.empty() ? "LoRA adapter not found" : job->err);
-		else if (job->rc == -ENOSPC)
-			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
-		else if (job->rc == -EINVAL)
-			fail(400, job->err.empty() ? "invalid generation options" : job->err);
-		else
-			fail(500, job->err.empty() ? "generation failed" : job->err);
+	if (job->stats.cancelled || job->rc != 0) {
+		const int err_rc = (job->rc != 0) ? job->rc : -ECANCELED;
+		const HttpErrorResult er =
+			map_engine_rc_to_http(err_rc, ErrorRouteKind::Generation, job->err);
+		fail(er.status, er.message);
 		return;
 	}
 	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty end_turn. */
-	if (prep.constraint && prep.constraint->overflowed()) {
+	if (prep.constraint() && prep.constraint()->overflowed()) {
 		fail(500, "the tool grammar exceeded the decoder's parse-state limit; simplify the tool input_schema "
 			  "(fewer anyOf branches or optional properties)");
 		return;
@@ -8057,7 +6275,7 @@ void CinderServer::handle_responses(int fd, const std::string &body,
 		effective_messages = &chained_messages;
 	}
 
-	AdapterJobSpec spec;
+	GenerationIntakeSpec spec;
 	spec.messages            = effective_messages;
 	spec.tools               = &p.tools;
 	spec.chat_tools          = &p.chat_tools;
@@ -8071,9 +6289,9 @@ void CinderServer::handle_responses(int fd, const std::string &body,
 	spec.prompt_cache_key = p.prompt_cache_key;
 	spec.gbnf_grammar     = p.grammar;
 	if (p.text_format.kind == ResponsesTextFormat::Kind::JsonObject) {
-		spec.format.kind = ResponseFormat::Kind::JsonObject;
+		spec.format.kind = OpenAiResponseFormat::Kind::JsonObject;
 	} else if (p.text_format.kind == ResponsesTextFormat::Kind::JsonSchema) {
-		spec.format.kind   = ResponseFormat::Kind::JsonSchema;
+		spec.format.kind = OpenAiResponseFormat::Kind::JsonSchema;
 		spec.format.schema = &p.text_format.schema;
 	}
 	spec.enable_thinking = p.enable_thinking.value_or(opts_.default_enable_thinking);
@@ -8082,28 +6300,16 @@ void CinderServer::handle_responses(int fd, const std::string &body,
 	spec.top_p           = p.top_p;
 	spec.samplers = &p.samplers;
 	spec.reasoning_effort = p.reasoning_effort;
-	PreparedAdapterJob prep;
-	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
-		send_json_error(fd, code, perr, reply_ctx);
+	spec.lora_json = &j;
+	spec.client_fd = fd;
+	spec.headers = &headers;
+	PreparedGenerationIntake prep;
+	if (const int code = prepare_generation_intake(spec, prep, perr); code != 0) {
+		send_json_error(fd, code, perr, reply_ctx,
+		                code == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
-	if (const int lcode = parse_request_lora_selection(j, prep.job->req, perr); lcode != 0) {
-		send_json_error(fd, lcode, perr, reply_ctx,
-		                lcode == 404 ? "not_found_error" : "invalid_request_error");
-		return;
-	}
-	scope::ScopeHookError scope_err;
-	auto scope_guard =
-		scope_server_ ? scope_server_->attach_request_hooks(
-					headers, model_alias_, engine_.tokenizer(), prep.job->req,
-					prep.job->on_scope_prefill, prep.job->on_scope_token,
-					http::is_loopback_peer(fd), &scope_err)
-			      : scope::ScopeServer::RequestHookGuard{};
-	if (scope_err.http_status != 0) {
-		send_json_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
-		return;
-	}
-	const std::shared_ptr<PendingJob> job = prep.job;
+	const std::shared_ptr<PendingJob> job = prep.job();
 
 	ResponsesBuilder builder(make_responses_id("resp_"), model_alias_, static_cast<int64_t>(std::time(nullptr)), p.echo,
 				 p.stream);
@@ -8113,12 +6319,7 @@ void CinderServer::handle_responses(int fd, const std::string &body,
 			(void)sse.send_raw(frames);
 	};
 	/* A failure is an HTTP error until the first event has gone out, a response.failed event after. */
-	auto fail = [&](int code, const std::string &msg) {
-		const char *err_type =
-			(code == 404) ? "not_found_error"
-				      : ((code == 400) ? "invalid_request_error"
-		                                       : (code == 503 ? "service_unavailable"
-		                                                      : "server_error"));
+	auto fail = [&](int code, const char *err_type, const std::string &msg) {
 		if (!sse.started) {
 			send_json_error(fd, code, msg, reply_ctx, err_type);
 		} else {
@@ -8129,13 +6330,16 @@ void CinderServer::handle_responses(int fd, const std::string &body,
 			sse.finish_eof();
 		}
 	};
-	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools, prep.constraint != nullptr,
-			    p.parallel_tool_calls,
-			    {[&](const std::string &t) { emit(builder.add_reasoning(t)); },
-			     [&](const std::string &t) { emit(builder.add_text(t)); },
-			     [&](const ParsedToolCall &c) { emit(builder.add_function_call(make_tool_call_id(), c.name, c.arguments)); }});
-	if (!scope_err.edit_reply_prefix.empty())
-		router.prime(engine_.tokenizer(), scope_err.edit_reply_prefix);
+	OutputRouter router(
+		prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools,
+		prep.constraint() != nullptr, p.parallel_tool_calls,
+		{[&](const std::string &t) { emit(builder.add_reasoning(t)); },
+	         [&](const std::string &t) { emit(builder.add_text(t)); },
+	         [&](const ParsedToolCall &c) {
+			 emit(builder.add_function_call(make_tool_call_id(), c.name, c.arguments));
+		 }});
+	if (!prep.scope_err.edit_reply_prefix.empty())
+		router.prime(engine_.tokenizer(), prep.scope_err.edit_reply_prefix);
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
@@ -8161,25 +6365,19 @@ void CinderServer::handle_responses(int fd, const std::string &body,
 		sse.finish_eof(); /* the client went away (or stopped reading) */
 		return;
 	}
-	if (job->stats.cancelled || job->rc == -ECANCELED) {
-		fail(503, job->err.empty() ? "request cancelled" : job->err);
-		return;
-	}
-	if (job->rc != 0) {
-		if (job->rc == -ENOENT)
-			fail(404, job->err.empty() ? "LoRA adapter not found" : job->err);
-		else if (job->rc == -ENOSPC)
-			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
-		else if (job->rc == -EINVAL)
-			fail(400, job->err.empty() ? "invalid generation options" : job->err);
-		else
-			fail(500, job->err.empty() ? "generation failed" : job->err);
+	if (job->stats.cancelled || job->rc != 0) {
+		const int err_rc = (job->rc != 0) ? job->rc : -ECANCELED;
+		const HttpErrorResult er =
+			map_engine_rc_to_http(err_rc, ErrorRouteKind::Generation, job->err);
+		fail(er.status, er.type, er.message);
 		return;
 	}
 	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty "completed". */
-	if (prep.constraint && prep.constraint->overflowed()) {
-		fail(500, "the text.format / tool grammar exceeded the decoder's parse-state limit; simplify the schema "
-			  "(fewer anyOf branches or optional properties)");
+	if (prep.constraint() && prep.constraint()->overflowed()) {
+		fail(500, "server_error",
+		     "the text.format / tool grammar exceeded the decoder's parse-state limit; "
+		     "simplify the schema "
+		     "(fewer anyOf branches or optional properties)");
 		return;
 	}
 
@@ -8658,45 +6856,11 @@ int64_t model_disk_bytes(const std::string &path)
 	return total;
 }
 
-/* The sampler options of an Ollama request, applied over the engine defaults (every unset one stays the sentinel). */
-void apply_ollama_options(const OllamaOptions &o, GenerateRequest &req)
-{
-	req.min_p = o.min_p;
-	req.typical_p = o.typical_p;
-	req.repeat_penalty = o.repeat_penalty;
-	req.repeat_last_n = o.repeat_last_n;
-	req.xtc_probability = o.xtc_probability;
-	req.xtc_threshold = o.xtc_threshold;
-	req.dry_multiplier = o.dry_multiplier;
-	req.dry_base = o.dry_base;
-	req.dry_allowed_length = o.dry_allowed_length;
-	req.dry_penalty_last_n = o.dry_penalty_last_n;
-	req.dry_sequence_breakers = o.dry_sequence_breakers;
-	req.has_dry_sequence_breakers = o.has_dry_sequence_breakers;
-	req.presence_penalty = o.presence_penalty;
-	req.frequency_penalty = o.frequency_penalty;
-	req.seed = o.seed;
-	req.has_seed = o.has_seed;
-}
-
-/* True when the rendered prompt ends inside an open <think> block (the template prefilled it). */
-bool prompt_ends_in_open_think(const Tokenizer &tok, const std::vector<int32_t> &ids)
-{
-	constexpr std::string_view kOpen = "<think>";
-	std::string tail;
-	for (size_t i = ids.size() > 4u ? ids.size() - 4u : 0u; i < ids.size(); i++)
-		tail += tok.decode_token(ids[i]);
-	while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.back())))
-		tail.pop_back();
-	return tail.size() >= kOpen.size() &&
-	       tail.compare(tail.size() - kOpen.size(), kOpen.size(), kOpen) == 0;
-}
-
 } /* namespace */
 
 /* An /api/chat or /api/generate request in engine terms; run_ollama_generation prepares, runs and answers it. */
 struct CinderServer::OllamaGeneration {
-	AdapterJobSpec spec;
+	GenerationIntakeSpec spec;
 	const OllamaOptions *options = nullptr;
 	OllamaThink think;
 	const std::unordered_map<std::string, std::string> *headers = nullptr;
@@ -8886,14 +7050,8 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 	const std::string model = p.model.empty() ? model_alias_ : p.model;
 	if (p.inputs.empty() && p.keep_alive.present && p.keep_alive.unload_now) {
 		const Phase ph = phase_.load(std::memory_order_acquire);
-		if (ph == Phase::Failed) {
-			std::string why = "server not ready";
-			{
-				std::lock_guard<std::mutex> lk(phase_mu_);
-				if (!init_error_.empty())
-					why += ": " + init_error_;
-			}
-			send_ollama_error(fd, 503, why, reply_ctx);
+		if (ph == Phase::Failed || ph == Phase::Degraded) {
+			send_ollama_error(fd, 503, lease_failure_reason(), reply_ctx);
 			return;
 		}
 		if (ph == Phase::Ready || ph == Phase::Loading)
@@ -8964,23 +7122,11 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 		return;
 	}
 	if (job->rc != 0) {
-		if (job->rc == -ECANCELED) {
-			if (!job->cancel_flag.load(std::memory_order_relaxed))
-				send_ollama_error(fd, 503,
-				                  job->err.empty() ? "request cancelled" : job->err,
-				                  reply_ctx);
-		} else if (job->rc == -ENOTSUP) {
-			send_ollama_error(fd, 501,
-			                  "embeddings are not supported by this model or backend",
-			                  reply_ctx);
-		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
-			send_ollama_error(fd, 400,
-			                  job->err.empty() ? "invalid embedding input" : job->err,
-			                  reply_ctx);
-		} else {
-			send_ollama_error(fd, 500, job->err.empty() ? "embedding failed" : job->err,
-			                  reply_ctx);
-		}
+		if (job->rc == -ECANCELED && job->cancel_flag.load(std::memory_order_relaxed))
+			return;
+		const HttpErrorResult er =
+			map_engine_rc_to_http(job->rc, ErrorRouteKind::Embeddings, job->err);
+		send_ollama_error(fd, er.status, er.message, reply_ctx);
 		return;
 	}
 	for (std::vector<float> &v : job->out) {
@@ -9033,52 +7179,27 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g,
 	}
 	const OllamaOptions &o = *g.options;
 	g.spec.enable_thinking = enable;
+	g.spec.has_thinking_override = true;
+	g.spec.thinking_budget_tokens = budget;
+	g.spec.strict_thinking_override = strict;
 	g.spec.max_tokens = o.num_predict > 0 ? static_cast<uint32_t>(o.num_predict) : 0u;
 	g.spec.temperature = o.temperature;
 	g.spec.top_p = o.top_p;
 	g.spec.top_k = o.top_k;
 	g.spec.stop_sequences = &o.stop;
+	g.spec.ollama_options = g.options;
+	g.spec.preparsed_loras = &g.loras;
+	g.spec.preparsed_has_explicit_loras = g.has_explicit_loras;
+	g.spec.client_fd = fd;
+	g.spec.headers = g.headers;
 
-	PreparedAdapterJob prep;
+	PreparedGenerationIntake prep;
 	std::string perr;
-	if (const int code = prepare_adapter_job(g.spec, prep, perr); code != 0) {
+	if (const int code = prepare_generation_intake(g.spec, prep, perr); code != 0) {
 		send_ollama_error(fd, code, perr, reply_ctx);
 		return;
 	}
-	const std::shared_ptr<PendingJob> job = prep.job;
-	job->req.loras = std::move(g.loras);
-	job->req.has_explicit_loras = g.has_explicit_loras;
-	apply_ollama_options(o, job->req);
-	if (reasoning_enabled_for_model() && (budget >= 0 || (strict && !enable))) {
-		const std::shared_ptr<const ThinkingTokenIds> ids = thinking_ids();
-		ThinkingBudgetConfig cfg;
-		if (strict && !enable)
-			cfg.max_thinking_tokens = 0;
-		else
-			cfg.max_thinking_tokens = budget;
-		cfg.strict_thinking = strict && !enable;
-		cfg.prompt_prefilled_think =
-			prompt_ends_in_open_think(engine_.tokenizer(), job->req.prompt_ids);
-		cfg.open_think_ids = ids->open_ids;
-		cfg.close_think_ids = ids->close_ids;
-		cfg.leading_whitespace = ids->leading_whitespace;
-		auto wrapped =
-			std::make_shared<ThinkingBudgetConstraint>(std::move(cfg), prep.constraint);
-		if (wrapped->active())
-			job->req.constraint = std::move(wrapped);
-	}
-
-	scope::ScopeHookError scope_err;
-	auto scope_guard = scope_server_
-	                           ? scope_server_->attach_request_hooks(
-					     *g.headers, model_alias_, engine_.tokenizer(),
-					     job->req, job->on_scope_prefill, job->on_scope_token,
-					     http::is_loopback_peer(fd), &scope_err)
-	                           : scope::ScopeServer::RequestHookGuard{};
-	if (scope_err.http_status != 0) {
-		send_ollama_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
-		return;
-	}
+	const std::shared_ptr<PendingJob> job = prep.job();
 
 	SseStream nd{fd, job->cancel_flag, reply_ctx};
 	nd.content_type = "application/x-ndjson";
@@ -9100,7 +7221,7 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g,
 		}
 	};
 	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, g.spec.tools,
-	                    prep.constraint != nullptr,
+	                    prep.constraint() != nullptr,
 	                    /*parallel_calls=*/true,
 	                    {[&](const std::string &t) {
 				     if (g.stream) {
@@ -9129,8 +7250,8 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g,
 					     whole.tool_calls.push_back(tc);
 				     }
 			     }});
-	if (!scope_err.edit_reply_prefix.empty())
-		router.prime(engine_.tokenizer(), scope_err.edit_reply_prefix);
+	if (!prep.scope_err.edit_reply_prefix.empty())
+		router.prime(engine_.tokenizer(), prep.scope_err.edit_reply_prefix);
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
@@ -9155,22 +7276,14 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g,
 		nd.finish_eof(); /* the client went away (or stopped reading) */
 		return;
 	}
-	if (job->stats.cancelled || job->rc == -ECANCELED) {
-		fail(503, job->err.empty() ? "request cancelled" : job->err);
+	if (job->stats.cancelled || job->rc != 0) {
+		const int err_rc = (job->rc != 0) ? job->rc : -ECANCELED;
+		const HttpErrorResult er =
+			map_engine_rc_to_http(err_rc, ErrorRouteKind::Generation, job->err);
+		fail(er.status, er.message);
 		return;
 	}
-	if (job->rc != 0) {
-		if (job->rc == -ENOENT)
-			fail(404, job->err.empty() ? "LoRA adapter not found" : job->err);
-		else if (job->rc == -ENOSPC)
-			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
-		else if (job->rc == -EINVAL)
-			fail(400, job->err.empty() ? "invalid generation options" : job->err);
-		else
-			fail(500, job->err.empty() ? "generation failed" : job->err);
-		return;
-	}
-	if (prep.constraint && prep.constraint->overflowed()) {
+	if (prep.constraint() && prep.constraint()->overflowed()) {
 		fail(500, "the format / tool grammar exceeded the decoder's parse-state limit; "
 		          "simplify the schema "
 		          "(fewer anyOf branches or optional properties)");
@@ -9339,9 +7452,9 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 	g.spec.images = &p.images;
 	g.spec.image_details = &p.image_details;
 	if (p.format.kind == OllamaFormat::Kind::JsonObject) {
-		g.spec.format.kind = ResponseFormat::Kind::JsonObject;
+		g.spec.format.kind = OpenAiResponseFormat::Kind::JsonObject;
 	} else if (p.format.kind == OllamaFormat::Kind::JsonSchema) {
-		g.spec.format.kind = ResponseFormat::Kind::JsonSchema;
+		g.spec.format.kind = OpenAiResponseFormat::Kind::JsonSchema;
 		g.spec.format.schema = &p.format.schema;
 	}
 	run_ollama_generation(fd, g, reply_ctx);
@@ -9430,9 +7543,9 @@ void CinderServer::handle_ollama_generate(
 	g.spec.images = &p.images;
 	g.spec.image_details = &p.image_details;
 	if (p.format.kind == OllamaFormat::Kind::JsonObject) {
-		g.spec.format.kind = ResponseFormat::Kind::JsonObject;
+		g.spec.format.kind = OpenAiResponseFormat::Kind::JsonObject;
 	} else if (p.format.kind == OllamaFormat::Kind::JsonSchema) {
-		g.spec.format.kind = ResponseFormat::Kind::JsonSchema;
+		g.spec.format.kind = OpenAiResponseFormat::Kind::JsonSchema;
 		g.spec.format.schema = &p.format.schema;
 	}
 	run_ollama_generation(fd, g, reply_ctx);

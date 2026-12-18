@@ -3598,12 +3598,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 		send_response_not_found(client_fd, cors);
 		return;
 	}
-	if (keep_alive.present)
-		pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive));
-
 	forward_http_to_child(client_fd, cors, canonical_id, acq, req.path, req.method, req.target,
 	                      req.headers, outbound_content_type, outbound_body, need_model_rewrite,
 	                      requested_model, record_responses_route, prev_resp_id);
+	if (keep_alive.present)
+		pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive));
 }
 
 void CinderRouterServer::forward_http_to_child(

@@ -135,6 +135,8 @@ ENGINE_SERVER_NAMES := \
 	scope_fit \
 	scope_jobs \
 	scope_server \
+	server_openai \
+	server_audio \
 	server_anthropic \
 	server_ollama \
 	responses_store \
