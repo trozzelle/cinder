@@ -1333,6 +1333,241 @@ struct ModelConfig {
 			return attn_scale_override;
 		return (head_dim > 0u) ? (1.0f / std::sqrt(static_cast<float>(head_dim))) : 1.0f;
 	}
+
+	/*
+	 * Append all forward-pass-relevant configuration fields to `buf` for content-addressed
+	 * store fingerprinting and prefix-cache namespace isolation. Self-contained and zero-GPU.
+	 */
+	void append_forward_identity(std::vector<uint8_t> &buf) const
+	{
+		auto append_pod = [&](const void *ptr, size_t nbytes) {
+			const auto *p = static_cast<const uint8_t *>(ptr);
+			buf.insert(buf.end(), p, p + nbytes);
+		};
+		auto append_val = [&](const auto &v) { append_pod(&v, sizeof(v)); };
+		auto append_str = [&](const std::string &s) {
+			const uint32_t len = static_cast<uint32_t>(s.size());
+			append_val(len);
+			if (!s.empty())
+				append_pod(s.data(), s.size());
+		};
+		auto append_vec = [&](const auto &vec) {
+			const uint32_t n = static_cast<uint32_t>(vec.size());
+			append_val(n);
+			if (!vec.empty())
+				append_pod(vec.data(), vec.size() * sizeof(vec[0]));
+		};
+
+		append_str("cinder:cfg-id:v3");
+
+		const uint32_t arch_u32 = static_cast<uint32_t>(arch);
+		append_val(arch_u32);
+		append_val(vocab_size);
+		append_val(n_layers);
+		append_val(n_mtp_layers);
+		append_val(d_model);
+		append_val(d_ff);
+		append_val(n_heads);
+		append_val(n_kv_heads);
+		append_val(head_dim);
+		append_val(rotary_dim);
+		append_val(rms_eps);
+		append_val(rope_theta);
+		const uint32_t flags =
+			(rope_neox ? (1u << 0) : 0u) | (has_qkv_bias ? (1u << 1) : 0u) |
+			(has_qk_norm ? (1u << 2) : 0u) | (has_attn_output_gate ? (1u << 3) : 0u) |
+			(tied_embeddings ? (1u << 4) : 0u) | (ssm_gate_sigmoid ? (1u << 5) : 0u) |
+			(ssm_v_head_interleaved ? (1u << 6) : 0u) |
+			(has_shared_expert ? (1u << 7) : 0u) |
+			(expert_weights_norm ? (1u << 8) : 0u) |
+			(mla.mla_use_nope ? (1u << 9) : 0u) |
+			(mla.rope_interleave ? (1u << 10) : 0u) |
+			(norm_topk_prob ? (1u << 11) : 0u) |
+			(moe_router_sigmoid ? (1u << 12) : 0u) |
+			(has_router_bias ? (1u << 13) : 0u) |
+			(glm5.dsa.always_select_tail ? (1u << 14) : 0u) |
+			(glm5.dsa.compress ? (1u << 15) : 0u) |
+			(glm5.dsa.rope_interleave ? (1u << 16) : 0u) |
+			(glm5.dsa.share_for_mtp ? (1u << 17) : 0u) |
+			(has_attn_sinks ? (1u << 18) : 0u) |
+			(moe_softmax_after_topk ? (1u << 19) : 0u) |
+			(moe_router_bias_pre_gate ? (1u << 20) : 0u) |
+			(moe_gate_up_interleaved ? (1u << 21) : 0u) |
+			(swa_is_chunked ? (1u << 22) : 0u) |
+			(qk_norm_weightless ? (1u << 23) : 0u) |
+			(attn_temp_nope_only ? (1u << 24) : 0u) |
+			(moe_scale_input ? (1u << 25) : 0u) |
+			(has_v_norm_weightless ? (1u << 26) : 0u) |
+			(attention_k_eq_v ? (1u << 27) : 0u) |
+			(has_layer_scalar ? (1u << 28) : 0u) |
+			(moe_parallel_dense ? (1u << 29) : 0u) |
+			(moe_router_rms_scale ? (1u << 30) : 0u);
+		append_val(flags);
+		const uint32_t flags2 = (qk_norm_full_dim ? (1u << 0) : 0u) |
+		                        (use_layer_norm ? (1u << 1) : 0u) |
+		                        (qk_norm_per_head_layernorm ? (1u << 2) : 0u) |
+		                        (parallel_attn_ffn ? (1u << 3) : 0u) |
+		                        (single_sublayer_blocks ? (1u << 4) : 0u);
+		append_val(flags2);
+		append_val(logit_scale);
+		append_val(residual_scale);
+		append_val(ssm_norm_groups);
+		append_val(ssm_norm_eps);
+		append_val(ssm_dt_min);
+		append_val(ssm_dt_max);
+		append_val(shortconv_l_cache);
+		append_val(moe_latent_size);
+		const uint8_t dfa = static_cast<uint8_t>(ffn_act);
+		append_val(dfa);
+		append_val(attn_temp_scale);
+		append_val(attn_temp_floor_scale);
+		append_val(attn_temp_pos_offset);
+		const uint8_t mfa = static_cast<uint8_t>(moe_ffn_act);
+		append_val(mfa);
+		append_val(gemma4_ple_dim);
+		append_val(gemma4_ple_vocab_size);
+		append_val(altup_num_inputs);
+		append_val(altup_active_idx);
+		const uint8_t acs_flag = altup_correct_scale ? 1u : 0u;
+		append_val(acs_flag);
+		append_val(laurel_rank);
+		append_vec(layer_activation_sparsity_std_mul);
+		append_val(rope_scaling.partial_rotary_factor);
+		append_vec(rope_scaling.rope_freqs_factors);
+		append_vec(layer_head_dims);
+		append_vec(layer_n_kv_heads);
+		append_vec(layer_d_ff);
+		append_vec(layer_kv_source);
+		append_vec(layer_use_rope);
+		append_vec(layer_is_moe);
+		append_val(full_attention_interval);
+		const uint32_t nlk = static_cast<uint32_t>(layer_kinds.size());
+		append_val(nlk);
+		for (LayerKind lk : layer_kinds) {
+			const uint8_t lkb = static_cast<uint8_t>(lk);
+			append_val(lkb);
+		}
+		/* SSM / DeltaNet */
+		append_val(ssm_conv_kernel);
+		append_val(ssm_key_heads);
+		append_val(ssm_val_heads);
+		append_val(ssm_key_dim);
+		append_val(ssm_val_dim);
+		/* MoE */
+		append_val(n_experts);
+		append_val(n_experts_used);
+		append_val(d_ff_expert);
+		append_val(d_ff_shared);
+		append_val(expert_weights_scale);
+		append_val(first_k_dense_replace);
+		append_val(n_group);
+		append_val(topk_group);
+		append_val(routed_scaling_factor);
+		append_val(swiglu_limit);
+		append_val(swiglu_alpha);
+		append_val(swiglu_up_bias);
+		/* mHC / QSA / PLE */
+		append_val(hc_mult);
+		append_val(hc_low_rank);
+		const uint8_t mhc_v = static_cast<uint8_t>(mhc_variant);
+		append_val(mhc_v);
+		append_val(indexer_n_heads);
+		append_val(indexer_head_dim);
+		append_val(indexer_top_k);
+		append_val(indexer_kpool);
+		append_vec(compress_ratios);
+		append_val(ple_ngram_size);
+		append_val(ple_heads_per_ngram);
+		append_val(ple_n_heads);
+		append_val(ple_head_dim);
+		append_val(ple_conv_kernel);
+		append_val(ple_eos_token_id);
+		append_val(ple_image_token_id);
+		append_vec(ple_layers);
+		append_vec(ple_layer_multipliers);
+		append_vec(ple_head_offsets);
+		append_vec(ple_head_vocab_sizes);
+		/* MLA + YaRN */
+		append_val(mla.q_lora_rank);
+		append_val(mla.kv_lora_rank);
+		append_val(mla.qk_nope_head_dim);
+		append_val(mla.qk_rope_head_dim);
+		append_val(mla.v_head_dim);
+		append_val(mla.attn_scale);
+		append_val(mla.rope_yarn_factor);
+		append_val(mla.rope_yarn_orig_ctx);
+		append_val(mla.rope_yarn_beta_fast);
+		append_val(mla.rope_yarn_beta_slow);
+		append_val(mla.rope_yarn_mscale);
+		/* GLM-5 KDA / DSA */
+		append_val(glm5.kda.num_heads);
+		append_val(glm5.kda.head_dim);
+		append_val(glm5.kda.conv_kernel);
+		append_val(glm5.kda.gate_lower_bound);
+		append_val(glm5.dsa.n_heads);
+		append_val(glm5.dsa.head_dim);
+		append_val(glm5.dsa.kpool);
+		append_val(glm5.dsa.topk);
+		append_val(glm5.sinkhorn_iters);
+		append_val(glm5.hc_eps);
+		/* Inkling 2 */
+		append_val(inkling2.vocab_padded);
+		append_val(inkling2.loop_start);
+		append_val(inkling2.loop_end);
+		append_val(inkling2.loop_passes);
+		append_val(inkling2.loop_gate_rank);
+		append_val(inkling2.attn_res_block);
+		append_val(inkling2.sliding_window);
+		append_vec(inkling2.swa_layers);
+		append_val(inkling2.rel_dim);
+		append_val(inkling2.rel_extent);
+		append_val(inkling2.shortconv_kernel);
+		append_val(inkling2.log_scale_floor);
+		append_val(inkling2.log_scale_alpha);
+		append_val(inkling2.qk_clip);
+		append_val(inkling2.rel_clip);
+		append_val(inkling2.situ_beta);
+		append_val(inkling2.situ_linear_beta);
+		append_val(inkling2.final_logit_softcap);
+		/* Generalized SWA + RoPE scaling */
+		append_val(sliding_window);
+		append_vec(layer_sliding_windows);
+		append_val(rope_theta_local);
+		const uint8_t rst = static_cast<uint8_t>(rope_scaling.type);
+		append_val(rst);
+		append_val(rope_scaling.factor);
+		append_val(rope_scaling.orig_ctx);
+		append_val(rope_scaling.low_freq_factor);
+		append_val(rope_scaling.high_freq_factor);
+		append_val(rope_scaling.beta_fast);
+		append_val(rope_scaling.beta_slow);
+		append_val(rope_scaling.mscale);
+		append_val(rope_scaling.mscale_all_dim);
+		append_val(rope_scaling.attention_factor);
+		if (rope_scaling.type == RopeScalingType::LongRope) {
+			append_val(rope_scaling.longrope_max_pos);
+			append_vec(rope_scaling.short_factors);
+			append_vec(rope_scaling.long_factors);
+		}
+		/* Gemma / reusable forward-pass capabilities */
+		append_val(embed_scale);
+		const uint8_t hpn = has_post_norms ? 1u : 0u;
+		append_val(hpn);
+		append_val(attn_scale_override);
+		append_val(attn_logit_softcap);
+		append_val(final_logit_softcap);
+		/* M-RoPE & vision token IDs */
+		const uint8_t mrope_en = mrope.enabled ? 1u : 0u;
+		const uint8_t mrope_il = mrope.interleaved ? 1u : 0u;
+		append_val(mrope_en);
+		append_val(mrope_il);
+		append_val(mrope.section[0]);
+		append_val(mrope.section[1]);
+		append_val(mrope.section[2]);
+		append_val(image_token_id);
+		append_val(vision_start_token_id);
+		append_val(vision_end_token_id);
+	}
 };
 
 /*
