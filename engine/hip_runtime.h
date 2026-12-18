@@ -83,6 +83,7 @@ struct HipRuntimeApi {
 	/* CUDA Driver API entry points (used when flavor == GpuRuntimeFlavor::Cuda) */
 	int (*cuDeviceGet)(int *, int) = nullptr;
 	int (*cuDevicePrimaryCtxRetain)(void **, int) = nullptr;
+	int (*cuDevicePrimaryCtxRelease)(int) = nullptr;
 	int (*cuCtxSetCurrent)(void *) = nullptr;
 	int (*cuDeviceGetAttribute)(int *, int, int) = nullptr;
 	int (*cuGetErrorName)(int, const char **) = nullptr;
@@ -116,7 +117,8 @@ public:
 	void shutdown();
 
 	static int probe_device_vram(const HipRuntimeConfig &cfg, uint64_t &free_bytes,
-	                             uint64_t &total_bytes, std::string *err = nullptr);
+	                             uint64_t &total_bytes, std::string *err = nullptr,
+	                             bool *out_vram_known = nullptr);
 
 	bool ready() const
 	{
@@ -204,6 +206,7 @@ public:
 
 private:
 	bool ready_ = false;
+	bool cuda_ctx_retained_ = false;
 	HipRuntimeApi api_{};
 	int device_id_ = 0;
 	void *module_ = nullptr;

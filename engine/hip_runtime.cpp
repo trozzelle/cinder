@@ -220,6 +220,12 @@ int load_or_get_runtime_api(GpuRuntimeFlavor flavor, const std::string &resolved
 		(void)load_sym(dl, "cuMemGetInfo_v2", api.hipMemGetInfo, false);
 		ok &= load_sym(dl, "cuDeviceGet", api.cuDeviceGet);
 		ok &= load_sym(dl, "cuDevicePrimaryCtxRetain", api.cuDevicePrimaryCtxRetain);
+		(void)load_sym(dl, "cuDevicePrimaryCtxRelease_v2", api.cuDevicePrimaryCtxRelease,
+		               false);
+		if (!api.cuDevicePrimaryCtxRelease) {
+			(void)load_sym(dl, "cuDevicePrimaryCtxRelease",
+			               api.cuDevicePrimaryCtxRelease, false);
+		}
 		ok &= load_sym(dl, "cuCtxSetCurrent", api.cuCtxSetCurrent);
 		(void)load_sym(dl, "cuDeviceGetAttribute", api.cuDeviceGetAttribute, false);
 		(void)load_sym(dl, "cuGetErrorName", api.cuGetErrorName, false);
@@ -483,8 +489,28 @@ int resolve_and_load_runtime_api(const HipRuntimeConfig &cfg, std::string &resol
 	return load_or_get_runtime_api(cfg.flavor, resolved_lib, api, err);
 }
 
-int init_and_select_device(const HipRuntimeConfig &cfg, HipRuntimeApi &api, std::string *err)
+struct CachedCudaPrimaryCtx {
+	int cuda_dev = 0;
+	void *cuda_ctx = nullptr;
+};
+
+struct CudaPrimaryCtxCache {
+	std::mutex mu;
+	std::unordered_map<std::string, CachedCudaPrimaryCtx> entries;
+};
+
+CudaPrimaryCtxCache &cuda_primary_ctx_cache()
 {
+	static CudaPrimaryCtxCache cache;
+	return cache;
+}
+
+int init_and_select_device(const HipRuntimeConfig &cfg, const std::string &resolved_lib,
+                           HipRuntimeApi &api, std::string *err, bool *out_cuda_ctx_retained)
+{
+	if (out_cuda_ctx_retained)
+		*out_cuda_ctx_retained = false;
+
 	int hrc = api.hipInit(0u);
 	if (hrc != kHipSuccess) {
 		set_err(err, "HipRuntime: init(0) failed: " + format_hip_error(api, hrc));
@@ -506,17 +532,48 @@ int init_and_select_device(const HipRuntimeConfig &cfg, HipRuntimeApi &api, std:
 			        "HipRuntime: cuDeviceGet failed: " + format_hip_error(api, hrc));
 			return -ENODEV;
 		}
-		hrc = api.cuDevicePrimaryCtxRetain(&api.cuda_ctx, api.cuda_dev);
-		if (hrc != kHipSuccess || api.cuda_ctx == nullptr) {
-			set_err(err, "HipRuntime: cuDevicePrimaryCtxRetain failed: " +
-			                     format_hip_error(api, hrc));
-			return -ENODEV;
-		}
-		hrc = api.cuCtxSetCurrent(api.cuda_ctx);
-		if (hrc != kHipSuccess) {
-			set_err(err, "HipRuntime: cuCtxSetCurrent failed: " +
-			                     format_hip_error(api, hrc));
-			return -ENODEV;
+		if (api.cuDevicePrimaryCtxRelease != nullptr) {
+			hrc = api.cuDevicePrimaryCtxRetain(&api.cuda_ctx, api.cuda_dev);
+			if (hrc != kHipSuccess || api.cuda_ctx == nullptr) {
+				set_err(err, "HipRuntime: cuDevicePrimaryCtxRetain failed: " +
+				                     format_hip_error(api, hrc));
+				return -ENODEV;
+			}
+			hrc = api.cuCtxSetCurrent(api.cuda_ctx);
+			if (hrc != kHipSuccess) {
+				(void)api.cuDevicePrimaryCtxRelease(api.cuda_dev);
+				api.cuda_ctx = nullptr;
+				set_err(err, "HipRuntime: cuCtxSetCurrent failed: " +
+				                     format_hip_error(api, hrc));
+				return -ENODEV;
+			}
+			if (out_cuda_ctx_retained)
+				*out_cuda_ctx_retained = true;
+		} else {
+			const std::string key = canonical_path_or_raw(resolved_lib) + "#" +
+			                        std::to_string(cfg.device_id);
+			CudaPrimaryCtxCache &cache = cuda_primary_ctx_cache();
+			std::lock_guard<std::mutex> lk(cache.mu);
+			if (auto it = cache.entries.find(key); it != cache.entries.end()) {
+				api.cuda_dev = it->second.cuda_dev;
+				api.cuda_ctx = it->second.cuda_ctx;
+			} else {
+				hrc = api.cuDevicePrimaryCtxRetain(&api.cuda_ctx, api.cuda_dev);
+				if (hrc != kHipSuccess || api.cuda_ctx == nullptr) {
+					set_err(err,
+					        "HipRuntime: cuDevicePrimaryCtxRetain failed: " +
+					                format_hip_error(api, hrc));
+					return -ENODEV;
+				}
+				cache.entries.emplace(
+					key, CachedCudaPrimaryCtx{api.cuda_dev, api.cuda_ctx});
+			}
+			hrc = api.cuCtxSetCurrent(api.cuda_ctx);
+			if (hrc != kHipSuccess) {
+				set_err(err, "HipRuntime: cuCtxSetCurrent failed: " +
+				                     format_hip_error(api, hrc));
+				return -ENODEV;
+			}
 		}
 	} else {
 		hrc = api.hipSetDevice(cfg.device_id);
@@ -555,10 +612,12 @@ HipRuntime::~HipRuntime()
 }
 
 int HipRuntime::probe_device_vram(const HipRuntimeConfig &cfg, uint64_t &free_bytes,
-                                  uint64_t &total_bytes, std::string *err)
+                                  uint64_t &total_bytes, std::string *err, bool *out_vram_known)
 {
 	free_bytes = 0u;
 	total_bytes = 0u;
+	if (out_vram_known)
+		*out_vram_known = false;
 
 	std::string resolved_lib;
 	HipRuntimeApi api{};
@@ -566,23 +625,23 @@ int HipRuntime::probe_device_vram(const HipRuntimeConfig &cfg, uint64_t &free_by
 	if (rc != 0)
 		return rc;
 
-	rc = init_and_select_device(cfg, api, err);
+	bool retained_cuda_ctx = false;
+	rc = init_and_select_device(cfg, resolved_lib, api, err, &retained_cuda_ctx);
 	if (rc != 0)
 		return rc;
 
-	if (!api.hipMemGetInfo) {
-		set_err(err, "HipRuntime: hipMemGetInfo unavailable in '" + resolved_lib + "'");
-		return -ENOSYS;
+	if (api.hipMemGetInfo) {
+		size_t free_b = 0u, total_b = 0u;
+		if (api.hipMemGetInfo(&free_b, &total_b) == kHipSuccess) {
+			free_bytes = static_cast<uint64_t>(free_b);
+			total_bytes = static_cast<uint64_t>(total_b);
+			if (out_vram_known)
+				*out_vram_known = true;
+		}
 	}
 
-	size_t free_b = 0u, total_b = 0u;
-	const int hrc = api.hipMemGetInfo(&free_b, &total_b);
-	if (hrc != kHipSuccess) {
-		set_err(err, "HipRuntime: hipMemGetInfo failed: " + format_hip_error(api, hrc));
-		return -EIO;
-	}
-	free_bytes = static_cast<uint64_t>(free_b);
-	total_bytes = static_cast<uint64_t>(total_b);
+	if (retained_cuda_ctx && api.cuDevicePrimaryCtxRelease)
+		(void)api.cuDevicePrimaryCtxRelease(api.cuda_dev);
 	return 0;
 }
 
@@ -607,7 +666,7 @@ int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)
 		}
 	}
 
-	if (cfg.require_host_alloc && cfg.flavor == GpuRuntimeFlavor::Hip) {
+	if (cfg.require_host_alloc) {
 		if (!api.hipHostMalloc || !api.hipHostGetDevicePointer || !api.hipHostFree) {
 			set_err(err, "HipRuntime: host-alloc symbols unavailable in '" +
 			                     resolved_lib + "'");
@@ -615,11 +674,13 @@ int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)
 		}
 	}
 
-	rc = init_and_select_device(cfg, api, err);
+	bool retained_cuda_ctx = false;
+	rc = init_and_select_device(cfg, resolved_lib, api, err, &retained_cuda_ctx);
 	if (rc != 0)
 		return rc;
 
 	api_ = api;
+	cuda_ctx_retained_ = retained_cuda_ctx;
 	device_id_ = cfg.device_id;
 	h2d_chunk_bytes_ = sanitize_h2d_chunk_bytes(cfg.h2d_chunk_bytes);
 
@@ -701,6 +762,10 @@ void HipRuntime::shutdown()
 		(void)api_.hipStreamDestroy(stream_);
 		stream_ = nullptr;
 	}
+	if (cuda_ctx_retained_ && api_.cuDevicePrimaryCtxRelease != nullptr) {
+		(void)api_.cuDevicePrimaryCtxRelease(api_.cuda_dev);
+	}
+	cuda_ctx_retained_ = false;
 	ready_ = false;
 	api_ = HipRuntimeApi{};
 	device_id_ = 0;
