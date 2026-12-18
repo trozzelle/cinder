@@ -150,13 +150,18 @@ public:
 	bool rec_rolled_back = false;
 	uint32_t truncated_keep_blks = 999u;
 	std::vector<int32_t> replayed_tokens;
+	std::vector<size_t> mtp_h_offsets;
+	uint32_t layer_calls = 0u;
+	uint32_t last_layer_pos = 0u;
+	uint32_t last_layer_n_tokens = 0u;
 
 	int run_mtp_step(const int32_t *, uint32_t pos, uint32_t n_tokens, macrdna_metal_buf_t *,
-	                 size_t, bool, float *logits_out) override
+	                 size_t h_offset, bool, float *logits_out) override
 	{
 		mtp_calls++;
 		last_mtp_pos = pos;
 		last_mtp_tokens = n_tokens;
+		mtp_h_offsets.push_back(h_offset);
 		if (logits_out) {
 			std::fill(logits_out,
 			          logits_out + static_cast<size_t>(n_tokens) * vocab_size, -10.0f);
@@ -174,6 +179,15 @@ public:
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
 	{
 		replayed_tokens.assign(token_ids, token_ids + n_tokens);
+		return 0;
+	}
+
+	int run_layer_range_slot(uint32_t, uint32_t, uint32_t, uint32_t pos,
+	                         uint32_t n_tokens) override
+	{
+		layer_calls++;
+		last_layer_pos = pos;
+		last_layer_n_tokens = n_tokens;
 		return 0;
 	}
 
@@ -542,6 +556,47 @@ void test_mtp_external_and_adaptive()
 	              mcout.handoff_count == 1u,
 	      "Mtp commit_slot0_round exports hidden and updates boundary offset");
 
+	/* MtpSpecDrafter propose_slot0 -> commit_slot0 -> next propose_slot0 propagation. */
+	CHECK(mtp->reset_slot0() == 0, "Mtp reset_slot0 resets offset tracking");
+	draft.scripted_tokens = {3, 4, 5, 6, 7, 8, 9, 10};
+	draft.step_idx = 0u;
+	draft.mtp_h_offsets.clear();
+	std::vector<int32_t> mtp_solo_out;
+	CHECK(mtp->propose_slot0(1, 4u, 3u, mtp_solo_out) == 0 &&
+	              mtp_solo_out == std::vector<int32_t>({3, 4, 5}),
+	      "Mtp solo propose_slot0 generates K=3 greedy drafts");
+	CHECK(draft.mtp_h_offsets == std::vector<size_t>({0u, 0u, 0u}),
+	      "Mtp propose_slot0 uses h_offset=0 initially");
+
+	/* Partial acceptance: accepted_len=1 (< K+1=4), so K=3 exports K+1=4 hidden rows, h_offset=0. */
+	const int32_t mtp_partial1[] = {1, 9};
+	primary.exported_mtp_tokens = 0u;
+	CHECK(mtp->commit_slot0(mtp_partial1, 1u, 5u) == 0 && primary.exported_mtp_tokens == 4u,
+	      "Mtp partial commit_slot0 exports K+1 hidden rows even when accepted_len=1");
+
+	/* Partial multi-token acceptance: propose K=3, accept accepted_len=2 (< K+1), check h_offset propagation. */
+	CHECK(mtp->propose_slot0(9, 5u, 3u, mtp_solo_out) == 0 && mtp_solo_out.size() == 3u,
+	      "Mtp propose_slot0 after partial accept");
+	const int32_t mtp_multi2[] = {9, 6, 11};
+	primary.exported_mtp_tokens = 0u;
+	const uint32_t calls_before_refresh = draft.mtp_calls;
+	CHECK(mtp->commit_slot0(mtp_multi2, 2u, 7u) == 0 && primary.exported_mtp_tokens == 4u &&
+	              draft.mtp_calls == calls_before_refresh + 1u && draft.last_mtp_pos == 5u &&
+	              draft.last_mtp_tokens == 1u,
+	      "Mtp multi-token commit_slot0 exports K+1 rows and refreshes KV");
+
+	draft.mtp_h_offsets.clear();
+	CHECK(mtp->propose_slot0(11, 7u, 2u, mtp_solo_out) == 0 && mtp_solo_out.size() == 2u,
+	      "Mtp next propose_slot0 after multi-token commit_slot0");
+	CHECK(draft.mtp_h_offsets == std::vector<size_t>({1u * 32u * sizeof(uint16_t), 0u}),
+	      "Mtp next propose_slot0 propagates last_mtp_h_offset_ on i==0 only");
+
+	CHECK(mtp->reset_slot0() == 0, "Mtp reset_slot0 clears saved h_offset");
+	draft.mtp_h_offsets.clear();
+	CHECK(mtp->propose_slot0(11, 7u, 1u, mtp_solo_out) == 0 &&
+	              draft.mtp_h_offsets == std::vector<size_t>({0u}),
+	      "Mtp propose_slot0 after reset_slot0 restarts at h_offset=0");
+
 	cinder::ModelConfig dcfg{};
 	dcfg.n_layers = 2u;
 	dcfg.vocab_size = 16u;
@@ -554,6 +609,47 @@ void test_mtp_external_and_adaptive()
 	      "External prepare_round_state snapshots recurrent state");
 	ext->truncate_kv_on_reject(5u);
 	CHECK(draft.truncated_keep_blks == 5u, "External truncate_kv_on_reject forwards");
+
+	/* Pure-attention External propose_slot0 -> all-accepted commit_slot0 advances pos + K. */
+	draft.scripted_tokens = {2, 3, 4};
+	draft.step_idx = 0u;
+	draft.rec_snapshotted = false;
+	draft.rec_rolled_back = false;
+	draft.replayed_tokens.clear();
+	draft.layer_calls = 0u;
+	std::vector<int32_t> ext_out;
+	CHECK(ext->propose_slot0(1, 10u, 3u, ext_out) == 0 &&
+	              ext_out == std::vector<int32_t>({2, 3, 4}) && !draft.rec_snapshotted &&
+	              draft.layer_calls == 3u,
+	      "Pure-attention External propose_slot0 generates K=3 drafts without recurrent "
+	      "snapshot");
+	const int32_t ext_all_acc[] = {2, 3, 4, 9};
+	draft.replayed_tokens.clear();
+	CHECK(ext->commit_slot0(ext_all_acc, 4u, 14u) == 0 && !draft.rec_rolled_back &&
+	              draft.replayed_tokens == std::vector<int32_t>({9}) &&
+	              draft.last_layer_pos == 13u && draft.last_layer_n_tokens == 1u,
+	      "Pure-attention External all-accepted commit_slot0 forwards final token at pos + K");
+
+	/* Recurrent External propose_slot0 -> partial commit_slot0 snapshots and rolls back cleanly. */
+	cinder::ModelConfig rec_cfg{};
+	rec_cfg.n_layers = 2u;
+	rec_cfg.vocab_size = 16u;
+	rec_cfg.layer_kinds = {cinder::LayerKind::LinearAttention,
+	                       cinder::LayerKind::FullAttention};
+	auto ext_rec = cinder::make_external_spec_drafter(&draft, &rec_cfg);
+	draft.scripted_tokens = {5, 6, 7};
+	draft.step_idx = 0u;
+	draft.rec_snapshotted = false;
+	draft.rec_rolled_back = false;
+	draft.replayed_tokens.clear();
+	CHECK(ext_rec->propose_slot0(1, 20u, 3u, ext_out) == 0 && draft.rec_snapshotted &&
+	              ext_out == std::vector<int32_t>({5, 6, 7}),
+	      "Recurrent External propose_slot0 snapshots pre-draft recurrent state");
+	const int32_t ext_partial[] = {5, 12};
+	CHECK(ext_rec->commit_slot0(ext_partial, 2u, 22u) == 0 && draft.rec_rolled_back &&
+	              draft.replayed_tokens == std::vector<int32_t>({5, 12}) &&
+	              draft.last_layer_pos == 20u && draft.last_layer_n_tokens == 2u,
+	      "Recurrent External partial commit_slot0 rolls back and replays accepted_len tokens");
 
 	/* Adaptive draft depth resolution. */
 	cinder::EngineOptions aopts{};
