@@ -4,6 +4,7 @@
  * Ollama-compatible API translation for cinder-serve (see server_ollama.h).
  */
 #include "server_ollama.h"
+#include "media_ingest.h"
 
 #include <algorithm>
 #include <cctype>
@@ -161,15 +162,10 @@ int decode_images(const JsonValue &arr, const std::string &where, MediaSink &med
 		std::string e;
 		if (vision_load_media_uri(iv.as_string(), *media.opt, decoded, &e, true) != 0)
 			return reject(err, at + ": " + (e.empty() ? std::string("cannot decode image") : e));
-		if (media.images.size() + decoded.size() > media.max_images)
-			return reject(err, "too many images/pages in one request (at most " +
-			                           std::to_string(media.max_images) + ")");
-		if (!vision_decoded_pixels_within_budget(media.images, decoded))
-			return reject(err, "total decoded image pixels in request exceed 64 MP limit");
-		for (DecodedImage &im : decoded) {
-			media.images.push_back(std::move(im));
-			media.details.push_back(VisionDetailLevel::Auto);
-		}
+		if (media_append_images(decoded, VisionDetailLevel::Auto, media.max_images,
+		                        kMaxRequestDecodedPixels, media.images, media.details, {},
+		                        nullptr, err) != 0)
+			return -EINVAL;
 	}
 	return 0;
 }

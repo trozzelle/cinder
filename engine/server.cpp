@@ -11,10 +11,12 @@
 #include "http_multipart.h"
 #include "json.h"
 #include "keep_awake.h"
+#include "media_ingest.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
 #include "model_alias.h"
 #include "model_fit.h"
+#include "model_session_bootstrap.h"
 #include "model_store.h"
 #include "reasoning_parser.h"
 #include "sampling.h"
@@ -69,10 +71,6 @@ size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision, bool
 
 namespace
 {
-constexpr uint64_t kMaxRequestDecodedPixels =
-	64ull * 1024ull * 1024ull;          /* summed over a request's images/video frames */
-constexpr size_t kMaxRequestImages   = 32u; /* decoded images + PDF pages per request, all adapters */
-constexpr size_t kMaxRequestVideos = 4u;    /* native video clips per request */
 
 OllamaModelDetails ollama_details(const std::string &model_path, const std::string &arch_name)
 {
@@ -95,46 +93,6 @@ std::string format_supported_voices_suffix(const std::vector<std::string> &voice
 		out += voices[i];
 	}
 	return out;
-}
-
-int resolve_single_device_tts_mode(const ModelStore &store, const ModelConfig &cfg,
-                                   const EngineOptions &eopts, const char *label, ExecMode &chosen,
-                                   std::string &fit_reason, std::string *err)
-{
-	chosen = eopts.mode;
-	fit_reason.clear();
-	if (!eopts.auto_mode)
-		return 0;
-	ModelFootprint fp{};
-	const int frc =
-		inspect_model_footprint_store(store, cfg, eopts.kv_type_k, eopts.kv_type_v, fp);
-	if (frc != 0) {
-		if (err)
-			*err = std::string("failed to inspect ") + label + " model footprint";
-		return frc;
-	}
-	FitRequest freq{};
-	freq.policy = eopts.auto_policy;
-	freq.hip_vram_budget_gb = eopts.hip_vram_budget_gb;
-	freq.metal_vram_budget_gb = eopts.metal_vram_budget_gb;
-	bool hip_avail = false;
-	uint64_t hip_total = 0u;
-	uint64_t hip_free = 0u;
-	if (fit_request_needs_hip(freq))
-		hip_avail = probe_hip_device_vram(eopts.hip_lib_path, hip_total, hip_free);
-	const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
-	const FitPlan plan = plan_model_fit(fp, hw, freq);
-	if (!plan.fits) {
-		if (err) {
-			*err = plan.reason.empty() ? (std::string(label) +
-			                              " model does not fit available device memory")
-			                           : plan.reason;
-		}
-		return -ENOMEM;
-	}
-	chosen = plan.chosen_mode;
-	fit_reason = plan.reason;
-	return 0;
 }
 
 void set_err(std::string *err, const std::string &msg)
@@ -644,359 +602,8 @@ std::string extract_message_text(const JsonValue &content_val)
 	return {};
 }
 
-/* Decoded images, videos, and audio clips of one request, in prompt marker order. */
-struct MediaIngest {
-	std::vector<DecodedImage>      images;
-	std::vector<VisionDetailLevel> details;
-	std::vector<DecodedVideo> videos;
-	std::vector<VisionDetailLevel> video_details;
-	std::vector<DecodedAudio> audios;
-};
-
-const char *const kNoVisionMessage = "image/video input requires a vision-capable model (one "
-				     "loaded with an mmproj or embedded vision tensors)";
-const char *const kNoAudioVlmMessage =
-	"input_audio requires an audio-capable VLM (e.g. Gemma 4 E2B/E4B or Qwen2.5-Omni)";
-
-AudioDecodeOptions make_vlm_audio_options(const AudioVlmConfig &acfg)
-{
-	AudioDecodeOptions opt;
-	opt.target_sample_rate = acfg.sample_rate > 0u ? acfg.sample_rate : 16000u;
-	opt.max_raw_bytes = kDefaultMaxVlmAudioBytes;
-	opt.max_duration_sec = kDefaultMaxVlmAudioSec;
-	return opt;
-}
-
-/* HTTP clients never read server files; remote URLs only behind --allow-image-urls. */
-MediaLoadOptions make_media_options(const EngineOptions &e)
-{
-	MediaLoadOptions m;
-	m.allow_local_files = false;
-	m.allow_remote_urls = e.allow_image_urls;
-	m.max_pdf_pages     = e.max_pdf_pages;
-	m.pdf_dpi           = e.pdf_dpi;
-	return m;
-}
-
-VideoLoadOptions make_video_options(const EngineOptions &e)
-{
-	VideoLoadOptions v;
-	v.allow_local_files = false;
-	v.allow_remote_urls = e.allow_image_urls;
-	v.fps = e.video_fps;
-	v.min_frames = 2u;
-	v.max_frames = e.max_video_frames;
-	v.max_raw_bytes = e.max_video_bytes;
-	return v;
-}
-
-VisionDetailLevel parse_detail_level(const JsonValue *d)
-{
-	if (d && d->is_string()) {
-		if (d->as_string() == "low")
-			return VisionDetailLevel::Low;
-		if (d->as_string() == "high")
-			return VisionDetailLevel::High;
-	}
-	return VisionDetailLevel::Auto;
-}
-
-/* Rejects a request whose decoded images/pages exceed kMaxRequestDecodedPixels in total. */
-int check_request_pixels(uint64_t already, const std::vector<DecodedImage> &more, std::string &err)
-{
-	uint64_t px = already;
-	for (const DecodedImage &im : more) {
-		px += static_cast<uint64_t>(im.width) * im.height;
-		if (px > kMaxRequestDecodedPixels) {
-			err = "images in one request exceed the decoded pixel limit (at most " +
-			      std::to_string(kMaxRequestDecodedPixels / (1024ull * 1024ull)) + " megapixels in total)";
-			return -EINVAL;
-		}
-	}
-	return 0;
-}
-
-uint64_t decoded_pixels(const std::vector<DecodedImage> &imgs,
-                        const std::vector<DecodedVideo> &vids = {})
-{
-	uint64_t px = 0u;
-	for (const DecodedImage &im : imgs)
-		px += static_cast<uint64_t>(im.width) * im.height;
-	for (const DecodedVideo &v : vids)
-		for (const DecodedImage &im : v.frames)
-			px += static_cast<uint64_t>(im.width) * im.height;
-	return px;
-}
-
-/* Loads one media URI (data URI, URL or bare base64) and appends its images / PDF pages to the request and message. */
-int ingest_media(std::string_view uri, bool allow_raw_base64, VisionDetailLevel detail,
-		 const MediaLoadOptions &opt, MediaIngest &ing, ChatMessage &cm, const std::string &at,
-		 std::string &err)
-{
-	std::vector<DecodedImage> decoded;
-	std::string               e;
-	if (vision_load_media_uri(uri, opt, decoded, &e, allow_raw_base64) != 0) {
-		err = at + ": " + (e.empty() ? std::string("cannot load media") : e);
-		return -EINVAL;
-	}
-	if (ing.images.size() + decoded.size() > kMaxRequestImages) {
-		err = "too many images/pages in one request (at most " + std::to_string(kMaxRequestImages) + ")";
-		return -EINVAL;
-	}
-	if (check_request_pixels(decoded_pixels(ing.images, ing.videos), decoded, err) != 0)
-		return -EINVAL;
-	for (DecodedImage &im : decoded) {
-		ChatContentPart part;
-		part.kind        = ChatContentPart::Kind::Image;
-		part.image_index = ing.images.size();
-		cm.parts.push_back(std::move(part));
-		ing.images.push_back(std::move(im));
-		ing.details.push_back(detail);
-	}
-	return 0;
-}
-
-/* Loads one video URI and appends either a native DecodedVideo (Qwen3-VL) or sequential frames (Pixtral/SigLIP). */
-int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue *fps_v,
-                 const JsonValue *max_frames_v, const VideoLoadOptions &base_opt, bool native_video,
-                 MediaIngest &ing, ChatMessage &cm, const std::string &at, std::string &err)
-{
-	if (cm.role == "system") {
-		err = at + ": system messages cannot contain videos";
-		return -EINVAL;
-	}
-	if (cm.role != "user") {
-		err = at + ": only user messages can contain videos";
-		return -EINVAL;
-	}
-	VideoLoadOptions vopt = base_opt;
-	if (fps_v && !fps_v->is_null()) {
-		if (!fps_v->is_number()) {
-			err = at + ".fps: must be a number in [0.1, 30.0]";
-			return -EINVAL;
-		}
-		const double fv = fps_v->as_double(0.0);
-		if (!std::isfinite(fv) || fv < 0.1 || fv > 30.0) {
-			err = at + ".fps: must be in [0.1, 30.0]";
-			return -EINVAL;
-		}
-		vopt.fps = fv;
-	}
-	const bool explicit_max_frames = (max_frames_v && !max_frames_v->is_null());
-	if (explicit_max_frames) {
-		if (!max_frames_v->is_int()) {
-			err = at + ".max_frames: must be an integer";
-			return -EINVAL;
-		}
-		const int64_t mv = max_frames_v->as_int(0);
-		if (mv < 1 || static_cast<uint64_t>(mv) > vopt.max_frames) {
-			err = at + ".max_frames: must be in [1, " +
-			      std::to_string(vopt.max_frames) + "]";
-			return -EINVAL;
-		}
-		vopt.max_frames = static_cast<uint32_t>(mv);
-	}
-	if (native_video) {
-		if (ing.videos.size() >= kMaxRequestVideos) {
-			err = "too many videos in one request (at most " +
-			      std::to_string(kMaxRequestVideos) + ")";
-			return -EINVAL;
-		}
-	} else {
-		if (ing.images.size() >= kMaxRequestImages) {
-			err = "too many images/frames in one request (at most " +
-			      std::to_string(kMaxRequestImages) + ")";
-			return -EINVAL;
-		}
-		const uint32_t remaining =
-			static_cast<uint32_t>(kMaxRequestImages - ing.images.size());
-		if (explicit_max_frames && vopt.max_frames > remaining) {
-			err = "too many images/frames in one request (at most " +
-			      std::to_string(kMaxRequestImages) + ")";
-			return -EINVAL;
-		}
-		vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
-		vopt.min_frames = std::min<uint32_t>(vopt.min_frames, vopt.max_frames);
-	}
-
-	DecodedVideo vid;
-	std::string ve;
-	if (vision_load_video_uri(uri, vopt, vid, &ve) != 0) {
-		err = at + ": " + (ve.empty() ? std::string("cannot load video") : ve);
-		return -EINVAL;
-	}
-	if (!vision_decoded_video_pixels_within_budget(ing.images, ing.videos, vid)) {
-		err = "total decoded pixels in request exceed " +
-		      std::to_string(kMaxRequestDecodedPixels / (1024ull * 1024ull)) + " MP limit";
-		return -EINVAL;
-	}
-	if (native_video) {
-		ChatContentPart part;
-		part.kind = ChatContentPart::Kind::Video;
-		part.video_index = ing.videos.size();
-		cm.parts.push_back(std::move(part));
-		ing.videos.push_back(std::move(vid));
-		ing.video_details.push_back(detail);
-	} else {
-		if (ing.images.size() + vid.frames.size() > kMaxRequestImages) {
-			err = "too many images/frames in one request (at most " +
-			      std::to_string(kMaxRequestImages) + ")";
-			return -EINVAL;
-		}
-		for (DecodedImage &im : vid.frames) {
-			ChatContentPart part;
-			part.kind = ChatContentPart::Kind::Image;
-			part.image_index = ing.images.size();
-			cm.parts.push_back(std::move(part));
-			ing.images.push_back(std::move(im));
-			ing.details.push_back(detail);
-		}
-	}
-	return 0;
-}
-
-/*
- * Expands the one-marker-per-image/video prompt `ids` into the visual placeholder runs the vision towers fill,
- * from pure grid geometry (no pixel work, no ViT), and returns the spans.
- */
-int expand_media_prompt(const Tokenizer &tok, const VisionConfig &cfg,
-                        const std::vector<DecodedImage> &images,
-                        const std::vector<VisionDetailLevel> &image_details,
-                        const std::vector<DecodedVideo> &videos,
-                        const std::vector<VisionDetailLevel> &video_details,
-                        std::vector<int32_t> &ids, std::vector<VisionImageSpan> &spans,
-                        std::string &err)
-{
-	std::vector<VisionGridGeometry> geoms(images.size());
-	for (size_t i = 0u; i < images.size(); i++) {
-		err.clear();
-		const VisionDetailLevel d =
-			(i < image_details.size()) ? image_details[i] : VisionDetailLevel::Auto;
-		if (vision_compute_grid(cfg, images[i].width, images[i].height, d, geoms[i],
-		                        &err) != 0) {
-			if (err.empty())
-				err = "cannot compute the image grid";
-			return -EINVAL;
-		}
-	}
-	std::vector<VideoPromptSpec> vspecs(videos.size());
-	for (size_t i = 0u; i < videos.size(); i++) {
-		err.clear();
-		if (videos[i].frames.empty()) {
-			err = "empty video";
-			return -EINVAL;
-		}
-		const VisionDetailLevel d =
-			(i < video_details.size()) ? video_details[i] : VisionDetailLevel::Auto;
-		if (vision_compute_video_grid(cfg, static_cast<uint32_t>(videos[i].frames.size()),
-		                              videos[i].frames[0].width, videos[i].frames[0].height,
-		                              d, vspecs[i].geom, &err) != 0) {
-			if (err.empty())
-				err = "cannot compute the video grid";
-			return -EINVAL;
-		}
-		vspecs[i].slice_timestamps_sec = vision_video_slice_timestamps(
-			videos[i].timestamps_sec, cfg.temporal_patch_size);
-		if (vspecs[i].slice_timestamps_sec.size() != vspecs[i].geom.grid_t)
-			vspecs[i].slice_timestamps_sec.assign(vspecs[i].geom.grid_t, 0.0);
-	}
-	std::vector<int32_t> expanded;
-	err.clear();
-	if (tok.expand_multimodal_prompt(cfg, geoms, vspecs, ids, expanded, spans, &err) != 0) {
-		if (err.empty())
-			err = "cannot expand multimodal placeholders";
-		return -EINVAL;
-	}
-	ids = std::move(expanded);
-	return 0;
-}
-
-int expand_image_prompt(const Tokenizer &tok, const VisionConfig &cfg,
-                        const std::vector<DecodedImage> &images,
-                        const std::vector<VisionDetailLevel> &details, std::vector<int32_t> &ids,
-                        std::vector<VisionImageSpan> &spans, std::string &err)
-{
-	return expand_media_prompt(tok, cfg, images, details, {}, {}, ids, spans, err);
-}
-
-/* Expands req.prompt_ids and hands decoded images and videos to the engine request. */
-int attach_media(const Tokenizer &tok, const VisionConfig &cfg, std::vector<DecodedImage> &images,
-                 std::vector<VisionDetailLevel> &image_details, std::vector<DecodedVideo> &videos,
-                 std::vector<VisionDetailLevel> &video_details, GenerateRequest &req,
-                 std::string &err)
-{
-	DecodedVideo empty_vid;
-	if (!vision_decoded_video_pixels_within_budget(images, videos, empty_vid)) {
-		err = "total decoded pixels in request exceed " +
-		      std::to_string(kMaxRequestDecodedPixels / (1024ull * 1024ull)) + " MP limit";
-		return -EINVAL;
-	}
-	if (expand_media_prompt(tok, cfg, images, image_details, videos, video_details,
-	                        req.prompt_ids, req.image_spans, err) != 0)
-		return -EINVAL;
-	/* The system prefix checkpoint is only valid ahead of the first visual span. */
-	if (!req.image_spans.empty() && req.prefix_checkpoint_pos > req.image_spans.front().token_offset)
-		req.prefix_checkpoint_pos = 0u;
-	req.images        = std::move(images);
-	req.image_details = std::move(image_details);
-	req.videos = std::move(videos);
-	req.video_details = std::move(video_details);
-	return 0;
-}
-
-/* Expands audio placeholders in req.prompt_ids (shifting any vision spans) and attaches audio clips. */
-int attach_vlm_audio(const Tokenizer &tok, const AudioVlmConfig &acfg,
-                     std::vector<DecodedAudio> &audios, GenerateRequest &req, std::string &err)
-{
-	std::vector<uint32_t> counts(audios.size(), 0u);
-	for (size_t i = 0u; i < audios.size(); ++i) {
-		counts[i] = acfg.compute_soft_token_count_for_samples(audios[i].pcm.size());
-		if (counts[i] == 0u) {
-			err = "decoded audio clip is too short to produce audio tokens";
-			return -EINVAL;
-		}
-	}
-	std::vector<int32_t> expanded;
-	err.clear();
-	if (tok.expand_audio_prompt(acfg, counts, req.prompt_ids, expanded, req.audio_spans,
-	                            req.image_spans.empty() ? nullptr : &req.image_spans,
-	                            &err) != 0) {
-		if (err.empty())
-			err = "cannot expand audio placeholders";
-		return -EINVAL;
-	}
-	req.prompt_ids = std::move(expanded);
-	if (!req.audio_spans.empty() &&
-	    req.prefix_checkpoint_pos > req.audio_spans.front().prompt_offset) {
-		req.prefix_checkpoint_pos = 0u;
-	}
-	req.audios = std::move(audios);
-	return 0;
-}
-
-/* The family's single-image placeholder token (what a raw prompt holds one of per image), or -1. */
-int32_t image_placeholder_id(const Tokenizer &tok, const VisionConfig &cfg)
-{
-	if (cfg.image_token_id >= 0)
-		return cfg.image_token_id;
-	std::initializer_list<const char *> names;
-	switch (cfg.arch) {
-	case VisionArch::Qwen3Vl: names = {"<|image_pad|>", "<|vision_pad|>"}; break;
-	case VisionArch::Pixtral: names = {"[IMG]"}; break;
-	case VisionArch::SigLip:  names = {"<image_soft_token>", "<start_of_image>"}; break;
-	case VisionArch::Gemma4:
-		names = {"<|image|>", "<image_soft_token>", "<start_of_image>"};
-		break;
-	case VisionArch::Llama4:
-		names = {"<|image|>"};
-		break;
-	default:                  names = {}; break;
-	}
-	for (const char *n : names)
-		if (const int32_t id = tok.find_special_token_id(n); id >= 0)
-			return id;
-	return tok.find_special_token_id("<image>");
-}
+/* MediaIngest, ingest_media, ingest_video, expand_media_prompt, attach_media, attach_vlm_audio,
+ * and image_placeholder_id live in engine/media_ingest.{h,cpp}. */
 
 /* Parse OpenAI chat messages, including assistant tool_calls history and tool results. */
 int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::string &err,
@@ -2616,188 +2223,169 @@ void CinderServer::apply_keep_alive(const OllamaKeepAlive &ka)
 /* Loads the engine and binds Cinder Scope to it. Worker thread only: the first load and every reload after a release. */
 int CinderServer::init_engine_and_scope(std::string *err)
 {
-	/* Probe for dedicated STT checkpoints (Whisper / Parakeet) before DualGpuEngine::init(). */
+	/* Probe modality and validate --tts-arch before dispatching STT, TTS, or LLM init. */
 	{
-		std::unique_ptr<ModelStore> probe_store;
-		std::string perr;
-		if (open_model_store(opts_.engine.model_path, probe_store, &perr,
-		                     ModelStoreOpenMode::Metadata) == 0 &&
-		    probe_store) {
-			ModelConfig probe_cfg{};
-			if (probe_store->parse_model_config(probe_cfg, &perr) == 0 &&
-			    probe_cfg.is_stt()) {
-				std::unique_ptr<ModelStore> sstore;
-				int src = open_model_store(opts_.engine.model_path, sstore, err);
-				if (src != 0 || !sstore)
-					return src != 0 ? src : -EIO;
-				ModelConfig scfg{};
-				src = sstore->parse_model_config(scfg, err);
+		ProbedModelSession probed;
+		const int prc = probe_model_session(opts_.engine, probed, err);
+		if (prc != 0)
+			return prc;
+		const ModelConfig &probe_cfg = probed.cfg;
+
+		if (probed.modality == SessionModality::Whisper ||
+		    probed.modality == SessionModality::Parakeet) {
+			std::unique_ptr<ModelStore> sstore;
+			int src = open_model_store(opts_.engine.model_path, sstore, err);
+			if (src != 0 || !sstore)
+				return src != 0 ? src : -EIO;
+			ModelConfig scfg{};
+			src = sstore->parse_model_config(scfg, err);
+			if (src != 0)
+				return src;
+			if (!scfg.is_stt()) {
+				set_err(err, "unexpected non-STT model config");
+				return -EINVAL;
+			}
+			const bool is_parakeet = scfg.is_parakeet();
+
+			Tokenizer wtok;
+			if (scfg.is_whisper()) {
+				src = sstore->load_tokenizer(wtok, err);
 				if (src != 0)
 					return src;
-				if (!scfg.is_stt()) {
-					set_err(err, "unexpected non-STT model config");
-					return -EINVAL;
-				}
-				const bool is_parakeet = scfg.is_parakeet();
-				const char *stt_label = is_parakeet ? "Parakeet" : "Whisper";
+			}
 
-				Tokenizer wtok;
-				if (scfg.is_whisper()) {
-					src = sstore->load_tokenizer(wtok, err);
-					if (src != 0)
-						return src;
-				}
+			ExecMode chosen = opts_.engine.mode;
+			std::string fit_reason;
+			src = resolve_single_device_modality_mode(opts_.engine, *sstore, scfg, 0u,
+			                                          chosen, err, &fit_reason);
+			if (src != 0)
+				return src;
 
-				ExecMode chosen = opts_.engine.mode;
-				std::string fit_reason;
-				if (opts_.engine.auto_mode) {
-					ModelFootprint fp{};
-					src = inspect_model_footprint_store(
-						*sstore, scfg, opts_.engine.kv_type_k,
-						opts_.engine.kv_type_v, fp);
-					if (src != 0) {
-						set_err(err, std::string("failed to inspect ") +
-						                     stt_label +
-						                     " model footprint");
-						return src;
-					}
-					FitRequest freq{};
-					freq.policy = opts_.engine.auto_policy;
-					freq.hip_vram_budget_gb = opts_.engine.hip_vram_budget_gb;
-					freq.metal_vram_budget_gb =
-						opts_.engine.metal_vram_budget_gb;
-					bool hip_avail = false;
-					uint64_t hip_total = 0u;
-					uint64_t hip_free = 0u;
-					if (fit_request_needs_hip(freq)) {
-						hip_avail = probe_hip_device_vram(
-							opts_.engine.hip_lib_path, hip_total,
-							hip_free);
-					}
-					const HardwareProfile hw = detect_host_hardware_profile(
-						hip_avail, hip_total, hip_free, 0u);
-					const FitPlan plan = plan_model_fit(fp, hw, freq);
-					if (!plan.fits) {
-						std::string fit_err = plan.reason;
-						if (fit_err.empty()) {
-							fit_err = std::string(stt_label) +
-							          " model does not fit available "
-							          "device memory";
-						}
-						set_err(err, fit_err);
-						return -ENOMEM;
-					}
-					chosen = plan.chosen_mode;
-					fit_reason = plan.reason;
-				}
+			auto ollama_show = std::make_shared<OllamaShowInfo>();
+			ollama_show->modelfile =
+				"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
+			ollama_show->capabilities.push_back("audio_transcription");
+			ModelMetadata meta;
+			meta.valid = true;
+			meta.task = model_task_name(ModelTask::SpeechToText);
+			meta.reasoning = false;
 
+			if (is_parakeet) {
+				std::unique_ptr<ParakeetBackend> pb;
+				src = create_parakeet_session_backend(chosen, pb, err);
+				if (src != 0)
+					return src;
+				src = pb->init(*sstore, scfg.parakeet, err);
+				if (src != 0)
+					return src;
+				auto peng = std::make_unique<ParakeetEngine>();
+				src = peng->init(std::move(pb), scfg.parakeet, err);
+				if (src != 0)
+					return src;
+				stt_engine_ = std::move(peng);
+
+				ollama_show->details =
+					ollama_details(opts_.engine.model_path, "parakeet");
+				ollama_show->model_info["general.architecture"] = "parakeet";
+				ollama_show->model_info["parakeet.context_length"] =
+					static_cast<int64_t>(scfg.parakeet.pos_emb_max_len);
+				ollama_show->model_info["parakeet.embedding_length"] =
+					static_cast<int64_t>(scfg.parakeet.d_model);
+				ollama_show->model_info["parakeet.block_count"] =
+					static_cast<int64_t>(scfg.parakeet.n_layers);
+				ollama_show->model_info["parakeet.attention.head_count"] =
+					static_cast<int64_t>(scfg.parakeet.n_heads);
+				meta.context_length = scfg.parakeet.pos_emb_max_len;
+				meta.max_model_len = scfg.parakeet.pos_emb_max_len;
+				meta.architecture = "parakeet";
+			} else {
+				std::unique_ptr<WhisperBackend> wb;
+				src = create_whisper_session_backend(chosen, wb, err);
+				if (src != 0)
+					return src;
+				src = wb->init(*sstore, scfg.whisper, err);
+				if (src != 0)
+					return src;
+				auto weng = std::make_unique<WhisperEngine>();
+				src = weng->init(std::move(wb), scfg.whisper, std::move(wtok), err);
+				if (src != 0)
+					return src;
+				stt_engine_ = std::move(weng);
+
+				ollama_show->details =
+					ollama_details(opts_.engine.model_path, "whisper");
+				ollama_show->model_info["general.architecture"] = "whisper";
+				ollama_show->model_info["whisper.context_length"] =
+					static_cast<int64_t>(scfg.whisper.max_target_positions);
+				ollama_show->model_info["whisper.embedding_length"] =
+					static_cast<int64_t>(scfg.whisper.d_model);
+				const uint32_t total_layers =
+					scfg.whisper.encoder_layers + scfg.whisper.decoder_layers;
+				ollama_show->model_info["whisper.block_count"] =
+					static_cast<int64_t>(total_layers);
+				ollama_show->model_info["whisper.attention.head_count"] =
+					static_cast<int64_t>(scfg.whisper.decoder_attention_heads);
+				meta.context_length = scfg.whisper.max_target_positions;
+				meta.max_model_len = scfg.whisper.max_target_positions;
+				meta.architecture = "whisper";
+			}
+
+			resolved_mode_.store(chosen, std::memory_order_release);
+			{
+				std::lock_guard<std::mutex> lk(phase_mu_);
+				resolved_fit_reason_ = std::move(fit_reason);
+				resolved_chat_template_source_.clear();
+				resolved_tool_call_parser_.clear();
+				cached_ollama_show_ = std::move(ollama_show);
+			}
+			{
+				std::lock_guard<std::mutex> mlk(meta_mu_);
+				model_meta_ = std::move(meta);
+			}
+			zero_copy_.store(false, std::memory_order_release);
+			vision_capable_.store(false, std::memory_order_release);
+			audio_vlm_capable_.store(false, std::memory_order_release);
+			audio_capable_.store(true, std::memory_order_release);
+			tts_capable_.store(false, std::memory_order_release);
+			return 0;
+		}
+
+		if (probed.modality == SessionModality::OrpheusTts ||
+		    probed.modality == SessionModality::KokoroTts ||
+		    probed.modality == SessionModality::Qwen3Tts) {
+			auto publish_tts_meta = [&](const std::string &arch_str, uint32_t ctx_len,
+			                            uint32_t embed_len, uint32_t block_count,
+			                            uint32_t head_count, uint32_t kv_head_count,
+			                            std::vector<std::string> voices,
+			                            std::string fit_reason, bool zero_copy) {
+				std::sort(voices.begin(), voices.end());
 				auto ollama_show = std::make_shared<OllamaShowInfo>();
 				ollama_show->modelfile =
 					"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
-				ollama_show->capabilities.push_back("audio_transcription");
-				ModelMetadata meta;
-				meta.valid = true;
-				meta.task = model_task_name(ModelTask::SpeechToText);
-				meta.reasoning = false;
-
-				if (is_parakeet) {
-					std::unique_ptr<ParakeetBackend> pb;
-					if (chosen == ExecMode::SingleCpu) {
-						pb = create_cpu_parakeet_backend();
-					} else if (chosen == ExecMode::SingleMetal) {
-						pb = create_metal_parakeet_backend();
-					} else if (chosen == ExecMode::SingleHip) {
-						pb = create_hip_parakeet_backend();
-					} else {
-						set_err(err,
-						        std::string(
-								"Parakeet speech-to-text models "
-								"support only single-cpu, "
-								"single-metal, and single-hip "
-								"(got ") +
-						                exec_mode_name(chosen) + ")");
-						return -EINVAL;
-					}
-					if (!pb) {
-						set_err(err, "failed to create Parakeet backend");
-						return -ENOMEM;
-					}
-					src = pb->init(*sstore, scfg.parakeet, err);
-					if (src != 0)
-						return src;
-					auto peng = std::make_unique<ParakeetEngine>();
-					src = peng->init(std::move(pb), scfg.parakeet, err);
-					if (src != 0)
-						return src;
-					stt_engine_ = std::move(peng);
-
-					ollama_show->details =
-						ollama_details(opts_.engine.model_path, "parakeet");
-					ollama_show->model_info["general.architecture"] =
-						"parakeet";
-					ollama_show->model_info["parakeet.context_length"] =
-						static_cast<int64_t>(scfg.parakeet.pos_emb_max_len);
-					ollama_show->model_info["parakeet.embedding_length"] =
-						static_cast<int64_t>(scfg.parakeet.d_model);
-					ollama_show->model_info["parakeet.block_count"] =
-						static_cast<int64_t>(scfg.parakeet.n_layers);
-					ollama_show->model_info["parakeet.attention.head_count"] =
-						static_cast<int64_t>(scfg.parakeet.n_heads);
-					meta.context_length = scfg.parakeet.pos_emb_max_len;
-					meta.max_model_len = scfg.parakeet.pos_emb_max_len;
-					meta.architecture = "parakeet";
-				} else {
-					std::unique_ptr<WhisperBackend> wb;
-					if (chosen == ExecMode::SingleCpu) {
-						wb = create_cpu_whisper_backend();
-					} else if (chosen == ExecMode::SingleMetal) {
-						wb = create_metal_whisper_backend();
-					} else if (chosen == ExecMode::SingleHip) {
-						wb = create_hip_whisper_backend();
-					} else {
-						set_err(err,
-						        std::string("Whisper speech-to-text models "
-						                    "support only single-cpu, "
-						                    "single-metal, and single-hip "
-						                    "(got ") +
-						                exec_mode_name(chosen) + ")");
-						return -EINVAL;
-					}
-					if (!wb) {
-						set_err(err, "failed to create Whisper backend");
-						return -ENOMEM;
-					}
-					src = wb->init(*sstore, scfg.whisper, err);
-					if (src != 0)
-						return src;
-					auto weng = std::make_unique<WhisperEngine>();
-					src = weng->init(std::move(wb), scfg.whisper,
-					                 std::move(wtok), err);
-					if (src != 0)
-						return src;
-					stt_engine_ = std::move(weng);
-
-					ollama_show->details =
-						ollama_details(opts_.engine.model_path, "whisper");
-					ollama_show->model_info["general.architecture"] = "whisper";
-					ollama_show->model_info["whisper.context_length"] =
-						static_cast<int64_t>(
-							scfg.whisper.max_target_positions);
-					ollama_show->model_info["whisper.embedding_length"] =
-						static_cast<int64_t>(scfg.whisper.d_model);
-					const uint32_t total_layers = scfg.whisper.encoder_layers +
-					                              scfg.whisper.decoder_layers;
-					ollama_show->model_info["whisper.block_count"] =
-						static_cast<int64_t>(total_layers);
-					ollama_show->model_info["whisper.attention.head_count"] =
-						static_cast<int64_t>(
-							scfg.whisper.decoder_attention_heads);
-					meta.context_length = scfg.whisper.max_target_positions;
-					meta.max_model_len = scfg.whisper.max_target_positions;
-					meta.architecture = "whisper";
+				ollama_show->details =
+					ollama_details(opts_.engine.model_path, arch_str);
+				ollama_show->model_info["general.architecture"] = arch_str;
+				ollama_show->model_info[arch_str + ".context_length"] =
+					static_cast<int64_t>(ctx_len);
+				ollama_show->model_info[arch_str + ".embedding_length"] =
+					static_cast<int64_t>(embed_len);
+				ollama_show->model_info[arch_str + ".block_count"] =
+					static_cast<int64_t>(block_count);
+				ollama_show->model_info[arch_str + ".attention.head_count"] =
+					static_cast<int64_t>(head_count);
+				if (kv_head_count > 0u) {
+					ollama_show->model_info[arch_str +
+					                        ".attention.head_count_kv"] =
+						static_cast<int64_t>(kv_head_count);
 				}
-
-				resolved_mode_.store(chosen, std::memory_order_release);
+				ollama_show->capabilities.push_back("audio_speech");
+				ollama_show->capabilities.push_back("tts");
+				ollama_show->capabilities.push_back("voices");
+				JsonValue varr = JsonValue::make_array();
+				for (const std::string &v : voices)
+					varr.push_back(v);
+				ollama_show->model_info[arch_str + ".voices"] = varr;
+				ollama_show->model_info["tts.voices"] = std::move(varr);
 				{
 					std::lock_guard<std::mutex> lk(phase_mu_);
 					resolved_fit_reason_ = std::move(fit_reason);
@@ -2806,242 +2394,135 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					cached_ollama_show_ = std::move(ollama_show);
 				}
 				{
+					ModelMetadata meta;
+					meta.valid = true;
+					meta.context_length = ctx_len;
+					meta.max_model_len = ctx_len;
+					meta.architecture = arch_str;
+					meta.task = model_task_name(ModelTask::TextToSpeech);
+					meta.reasoning = false;
+					meta.voices = std::move(voices);
 					std::lock_guard<std::mutex> mlk(meta_mu_);
 					model_meta_ = std::move(meta);
 				}
-				zero_copy_.store(false, std::memory_order_release);
+				zero_copy_.store(zero_copy, std::memory_order_release);
 				vision_capable_.store(false, std::memory_order_release);
 				audio_vlm_capable_.store(false, std::memory_order_release);
-				audio_capable_.store(true, std::memory_order_release);
-				tts_capable_.store(false, std::memory_order_release);
+				audio_capable_.store(false, std::memory_order_release);
+				tts_capable_.store(true, std::memory_order_release);
+			};
+
+			if (probed.modality == SessionModality::OrpheusTts) {
+				std::string snac_path;
+				int src = snac_resolve_model_path(opts_.engine.snac_model_path,
+				                                  probe_cfg.orpheus.model_dir,
+				                                  snac_path, err);
+				if (src != 0)
+					return src;
+				int rc = engine_.init(opts_.engine, err);
+				if (rc != 0)
+					return rc;
+				const ExecMode chosen = engine_.options().mode;
+				const ExecMode snac_mode = (chosen == ExecMode::SingleCpu ||
+				                            chosen == ExecMode::SingleHip)
+				                                   ? chosen
+				                                   : ExecMode::SingleMetal;
+				std::unique_ptr<SnacDecoderBackend> snac;
+				src = create_snac_session_backend(snac_mode, snac, err);
+				if (src != 0) {
+					engine_.shutdown();
+					return src;
+				}
+				src = snac->init(snac_path, err);
+				if (src != 0) {
+					engine_.shutdown();
+					return src;
+				}
+				OrpheusTtsConfig ocfg = probe_cfg.orpheus;
+				ocfg.snac_model_path = snac_path;
+				auto oeng = std::make_unique<OrpheusTtsEngine>();
+				const int orc = oeng->init(&engine_, ocfg, std::move(snac), err);
+				if (orc != 0) {
+					engine_.shutdown();
+					return orc;
+				}
+				tts_engine_ = std::move(oeng);
+				resolved_mode_.store(chosen, std::memory_order_release);
+				publish_tts_meta(
+					"orpheus_tts", engine_.options().context_len,
+					engine_.config().d_model, engine_.config().n_layers,
+					engine_.config().n_heads, engine_.config().n_kv_heads,
+					tts_engine_->supported_voices(), engine_.fit_reason(),
+					engine_.is_zero_copy());
 				return 0;
 			}
-			if (probe_store->parse_model_config(probe_cfg, &perr) == 0) {
-				if (tts_apply_arch_override(opts_.engine.tts_arch, probe_cfg,
-				                            opts_.engine.model_path,
-				                            opts_.engine.snac_model_path, err) != 0)
-					return -EINVAL;
-			}
-			if (probe_cfg.is_tts()) {
-				auto publish_tts_meta = [&](const std::string &arch_str,
-				                            uint32_t ctx_len, uint32_t embed_len,
-				                            uint32_t block_count,
-				                            uint32_t head_count,
-				                            uint32_t kv_head_count,
-				                            std::vector<std::string> voices,
-				                            std::string fit_reason,
-				                            bool zero_copy) {
-					std::sort(voices.begin(), voices.end());
-					auto ollama_show = std::make_shared<OllamaShowInfo>();
-					ollama_show->modelfile =
-						"# Modelfile served by cinder\nFROM " +
-						model_alias_ + "\n";
-					ollama_show->details =
-						ollama_details(opts_.engine.model_path, arch_str);
-					ollama_show->model_info["general.architecture"] = arch_str;
-					ollama_show->model_info[arch_str + ".context_length"] =
-						static_cast<int64_t>(ctx_len);
-					ollama_show->model_info[arch_str + ".embedding_length"] =
-						static_cast<int64_t>(embed_len);
-					ollama_show->model_info[arch_str + ".block_count"] =
-						static_cast<int64_t>(block_count);
-					ollama_show
-						->model_info[arch_str + ".attention.head_count"] =
-						static_cast<int64_t>(head_count);
-					if (kv_head_count > 0u) {
-						ollama_show
-							->model_info[arch_str +
-						                     ".attention.head_count_kv"] =
-							static_cast<int64_t>(kv_head_count);
-					}
-					ollama_show->capabilities.push_back("audio_speech");
-					ollama_show->capabilities.push_back("tts");
-					ollama_show->capabilities.push_back("voices");
-					JsonValue varr = JsonValue::make_array();
-					for (const std::string &v : voices)
-						varr.push_back(v);
-					ollama_show->model_info[arch_str + ".voices"] = varr;
-					ollama_show->model_info["tts.voices"] = std::move(varr);
-					{
-						std::lock_guard<std::mutex> lk(phase_mu_);
-						resolved_fit_reason_ = std::move(fit_reason);
-						resolved_chat_template_source_.clear();
-						resolved_tool_call_parser_.clear();
-						cached_ollama_show_ = std::move(ollama_show);
-					}
-					{
-						ModelMetadata meta;
-						meta.valid = true;
-						meta.context_length = ctx_len;
-						meta.max_model_len = ctx_len;
-						meta.architecture = arch_str;
-						meta.task =
-							model_task_name(ModelTask::TextToSpeech);
-						meta.reasoning = false;
-						meta.voices = std::move(voices);
-						std::lock_guard<std::mutex> mlk(meta_mu_);
-						model_meta_ = std::move(meta);
-					}
-					zero_copy_.store(zero_copy, std::memory_order_release);
-					vision_capable_.store(false, std::memory_order_release);
-					audio_vlm_capable_.store(false, std::memory_order_release);
-					audio_capable_.store(false, std::memory_order_release);
-					tts_capable_.store(true, std::memory_order_release);
-				};
 
-				if (probe_cfg.arch == ArchKind::OrpheusTts) {
-					std::string snac_path;
-					int src = snac_resolve_model_path(
-						opts_.engine.snac_model_path,
-						probe_cfg.orpheus.model_dir, snac_path, err);
-					if (src != 0)
-						return src;
-					int rc = engine_.init(opts_.engine, err);
-					if (rc != 0)
-						return rc;
-					const ExecMode chosen = engine_.options().mode;
-					std::unique_ptr<SnacDecoderBackend> snac;
-					if (chosen == ExecMode::SingleCpu) {
-						snac = create_cpu_snac_decoder_backend();
-					} else if (chosen == ExecMode::SingleHip) {
-						snac = create_hip_snac_decoder_backend();
-					} else {
-						snac = create_metal_snac_decoder_backend();
-					}
-					if (!snac) {
-						engine_.shutdown();
-						set_err(err, "failed to create SNAC 24 kHz decoder "
-						             "backend");
-						return -ENOMEM;
-					}
-					src = snac->init(snac_path, err);
-					if (src != 0) {
-						engine_.shutdown();
-						return src;
-					}
-					OrpheusTtsConfig ocfg = probe_cfg.orpheus;
-					ocfg.snac_model_path = snac_path;
-					auto oeng = std::make_unique<OrpheusTtsEngine>();
-					const int orc =
-						oeng->init(&engine_, ocfg, std::move(snac), err);
-					if (orc != 0) {
-						engine_.shutdown();
-						return orc;
-					}
-					tts_engine_ = std::move(oeng);
-					resolved_mode_.store(chosen, std::memory_order_release);
-					publish_tts_meta(
-						"orpheus_tts", engine_.options().context_len,
-						engine_.config().d_model, engine_.config().n_layers,
-						engine_.config().n_heads,
-						engine_.config().n_kv_heads,
-						tts_engine_->supported_voices(),
-						engine_.fit_reason(), engine_.is_zero_copy());
-					return 0;
-				}
+			std::unique_ptr<ModelStore> tstore;
+			int trc = open_model_store(opts_.engine.model_path, tstore, err);
+			if (trc != 0 || !tstore)
+				return trc != 0 ? trc : -EIO;
+			ModelConfig tcfg{};
+			trc = tstore->parse_model_config(tcfg, err);
+			if (trc != 0)
+				return trc;
 
-				std::unique_ptr<ModelStore> tstore;
-				int trc = open_model_store(opts_.engine.model_path, tstore, err);
-				if (trc != 0 || !tstore)
-					return trc != 0 ? trc : -EIO;
-				ModelConfig tcfg{};
-				trc = tstore->parse_model_config(tcfg, err);
-				if (trc != 0)
-					return trc;
-
-				if (probe_cfg.arch == ArchKind::Kokoro) {
-					if (tcfg.kokoro.model_dir.empty())
-						tcfg.kokoro.model_dir = opts_.engine.model_path;
-					ExecMode chosen = opts_.engine.mode;
-					std::string fit_reason;
-					trc = resolve_single_device_tts_mode(
-						*tstore, tcfg, opts_.engine, "Kokoro-82M", chosen,
-						fit_reason, err);
-					if (trc != 0)
-						return trc;
-					std::unique_ptr<KokoroBackend> kb;
-					if (chosen == ExecMode::SingleCpu) {
-						kb = create_cpu_kokoro_backend();
-					} else if (chosen == ExecMode::SingleMetal) {
-						kb = create_metal_kokoro_backend();
-					} else if (chosen == ExecMode::SingleHip) {
-						kb = create_hip_kokoro_backend();
-					} else {
-						set_err(err,
-						        std::string("Kokoro-82M text-to-speech "
-						                    "models support only "
-						                    "single-cpu, single-metal, and "
-						                    "single-hip (got ") +
-						                exec_mode_name(chosen) + ")");
-						return -EINVAL;
-					}
-					if (!kb) {
-						set_err(err, "failed to create Kokoro-82M backend");
-						return -ENOMEM;
-					}
-					auto keng = std::make_unique<KokoroTtsEngine>();
-					trc = keng->init(*tstore, tcfg.kokoro, std::move(kb), err);
-					if (trc != 0)
-						return trc;
-					tts_engine_ = std::move(keng);
-					resolved_mode_.store(chosen, std::memory_order_release);
-					publish_tts_meta("kokoro",
-					                 tcfg.kokoro.plbert.max_position_embeddings,
-					                 tcfg.kokoro.hidden_dim,
-					                 tcfg.kokoro.plbert.num_hidden_layers,
-					                 tcfg.kokoro.plbert.num_attention_heads, 0u,
-					                 tts_engine_->supported_voices(),
-					                 std::move(fit_reason), false);
-					return 0;
-				}
-
-				/* ArchKind::Qwen3Tts */
-				Tokenizer ttok;
-				trc = tstore->load_tokenizer(ttok, err);
-				if (trc != 0)
-					return trc;
+			if (probed.modality == SessionModality::KokoroTts) {
+				if (tcfg.kokoro.model_dir.empty())
+					tcfg.kokoro.model_dir = opts_.engine.model_path;
 				ExecMode chosen = opts_.engine.mode;
 				std::string fit_reason;
-				trc = resolve_single_device_tts_mode(*tstore, tcfg, opts_.engine,
-				                                     "Qwen3-TTS", chosen,
-				                                     fit_reason, err);
+				trc = resolve_single_device_modality_mode(
+					opts_.engine, *tstore, tcfg, 0u, chosen, err, &fit_reason);
 				if (trc != 0)
 					return trc;
-				std::unique_ptr<TtsBackend> tb;
-				if (chosen == ExecMode::SingleCpu) {
-					tb = create_cpu_tts_backend();
-				} else if (chosen == ExecMode::SingleMetal) {
-					tb = create_metal_tts_backend();
-				} else if (chosen == ExecMode::SingleHip) {
-					tb = create_hip_tts_backend();
-				} else {
-					set_err(err, std::string("Qwen3-TTS text-to-speech models "
-					                         "support only "
-					                         "single-cpu, single-metal, and "
-					                         "single-hip (got ") +
-					                     exec_mode_name(chosen) + ")");
-					return -EINVAL;
-				}
-				if (!tb) {
-					set_err(err, "failed to create Qwen3-TTS backend");
-					return -ENOMEM;
-				}
-				auto teng = std::make_unique<Qwen3TtsEngine>();
-				trc = teng->init(*tstore, tcfg.tts, std::move(ttok), std::move(tb),
-				                 err);
+				std::unique_ptr<KokoroBackend> kb;
+				trc = create_kokoro_session_backend(chosen, kb, err);
 				if (trc != 0)
 					return trc;
-				tts_engine_ = std::move(teng);
+				auto keng = std::make_unique<KokoroTtsEngine>();
+				trc = keng->init(*tstore, tcfg.kokoro, std::move(kb), err);
+				if (trc != 0)
+					return trc;
+				tts_engine_ = std::move(keng);
 				resolved_mode_.store(chosen, std::memory_order_release);
-				const uint32_t total_layers =
-					tcfg.tts.num_hidden_layers + tcfg.tts.cp_num_hidden_layers;
-				publish_tts_meta("qwen3_tts", tcfg.tts.max_position_embeddings,
-				                 tcfg.tts.hidden_size, total_layers,
-				                 tcfg.tts.num_attention_heads, 0u,
+				publish_tts_meta("kokoro",
+				                 tcfg.kokoro.plbert.max_position_embeddings,
+				                 tcfg.kokoro.hidden_dim,
+				                 tcfg.kokoro.plbert.num_hidden_layers,
+				                 tcfg.kokoro.plbert.num_attention_heads, 0u,
 				                 tts_engine_->supported_voices(),
 				                 std::move(fit_reason), false);
 				return 0;
 			}
+
+			/* SessionModality::Qwen3Tts */
+			Tokenizer ttok;
+			trc = tstore->load_tokenizer(ttok, err);
+			if (trc != 0)
+				return trc;
+			ExecMode chosen = opts_.engine.mode;
+			std::string fit_reason;
+			trc = resolve_single_device_modality_mode(opts_.engine, *tstore, tcfg, 0u,
+			                                          chosen, err, &fit_reason);
+			if (trc != 0)
+				return trc;
+			std::unique_ptr<TtsBackend> tb;
+			trc = create_qwen3_tts_session_backend(chosen, tb, err);
+			if (trc != 0)
+				return trc;
+			auto teng = std::make_unique<Qwen3TtsEngine>();
+			trc = teng->init(*tstore, tcfg.tts, std::move(ttok), std::move(tb), err);
+			if (trc != 0)
+				return trc;
+			tts_engine_ = std::move(teng);
+			resolved_mode_.store(chosen, std::memory_order_release);
+			const uint32_t total_layers =
+				tcfg.tts.num_hidden_layers + tcfg.tts.cp_num_hidden_layers;
+			publish_tts_meta(
+				"qwen3_tts", tcfg.tts.max_position_embeddings, tcfg.tts.hidden_size,
+				total_layers, tcfg.tts.num_attention_heads, 0u,
+				tts_engine_->supported_voices(), std::move(fit_reason), false);
+			return 0;
 		}
 	}
 
@@ -6494,46 +5975,6 @@ void CinderServer::handle_audio_transcription(
 
 namespace
 {
-
-int decode_ref_audio_b64_or_data_uri(std::string_view raw, std::vector<uint8_t> &out_bytes,
-                                     std::string &out_hint, std::string *err)
-{
-	out_bytes.clear();
-	out_hint = "ref.wav";
-	std::string_view b64 = tts_trim_sv(raw);
-	if (b64.size() > 5u && b64.substr(0u, 5u) == "data:") {
-		const size_t comma = b64.find(',');
-		if (comma == std::string_view::npos) {
-			if (err)
-				*err = "'ref_audio' data URI is missing ',' separator";
-			return -EINVAL;
-		}
-		const std::string_view meta = b64.substr(5u, comma - 5u);
-		if (meta.find(";base64") == std::string_view::npos) {
-			if (err)
-				*err = "'ref_audio' data URI must be base64-encoded";
-			return -EINVAL;
-		}
-		if (meta.find("audio/mpeg") != std::string_view::npos ||
-		    meta.find("audio/mp3") != std::string_view::npos)
-			out_hint = "ref.mp3";
-		else if (meta.find("audio/flac") != std::string_view::npos)
-			out_hint = "ref.flac";
-		else if (meta.find("audio/mp4") != std::string_view::npos ||
-		         meta.find("audio/m4a") != std::string_view::npos ||
-		         meta.find("audio/aac") != std::string_view::npos)
-			out_hint = "ref.m4a";
-		else if (meta.find("audio/ogg") != std::string_view::npos)
-			out_hint = "ref.ogg";
-		b64 = b64.substr(comma + 1u);
-	}
-	if (b64.empty()) {
-		if (err)
-			*err = "'ref_audio' must be non-empty base64 audio bytes";
-		return -EINVAL;
-	}
-	return vision_decode_base64(b64, out_bytes, kDefaultMaxRefAudioBytes, err);
-}
 
 bool parse_bool_field(std::string_view raw, bool &out)
 {

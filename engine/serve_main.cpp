@@ -7,6 +7,7 @@
 #include "cli_options.h"
 #include "server.h"
 #include "model_fit.h"
+#include "model_session_bootstrap.h"
 #include "backend.h"
 #include "tool_call.h"
 
@@ -493,80 +494,19 @@ int main(int argc, char **argv)
 	if (sopts.engine.max_batch_size == 0u)
 		sopts.engine.max_batch_size = 4u;
 	if (estimate_only) {
-		std::unique_ptr<ModelStore> store;
-		ModelConfig                 cfg;
-		std::string                 ferr;
-		int frc = open_model_store(sopts.engine.model_path, store, &ferr, ModelStoreOpenMode::Metadata);
-		if (frc == 0 && !store)
-			frc = -EIO;
+		ProbedModelSession probed;
+		HardwareProfile hw{};
+		ModelFootprint fp{};
+		FitPlan plan{};
+		std::string ferr;
+		int frc = probe_model_session(sopts.engine, probed, &ferr);
 		if (frc == 0)
-			frc = store->parse_model_config(cfg, &ferr);
-		if (frc == 0)
-			frc = tts_apply_arch_override(sopts.engine.tts_arch, cfg,
-			                              sopts.engine.model_path,
-			                              sopts.engine.snac_model_path, &ferr);
-		uint64_t extra_vision_bytes = 0u;
-		if (frc == 0 && !sopts.engine.mmproj_path.empty() &&
-		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
-			frc = inspect_mmproj_vision_bytes(sopts.engine.mmproj_path,
-			                                  extra_vision_bytes, &ferr);
-		if (frc == 0)
-			maybe_load_engine_calibration(*store, cfg, sopts.engine);
-		FitRequest freq;
-		if (frc == 0)
-			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
-		if (frc == 0 && sopts.engine.isq.is_auto && !sopts.engine.auto_mode &&
-		    sopts.engine.mode == ExecMode::SingleCuda) {
-			ferr = "--weights auto is not supported for single-cuda; "
-			       "specify an explicit scheme (e.g. --weights q8_0 or --weights mlx4)";
-			frc = -ENOTSUP;
-		}
+			frc = evaluate_model_fit_plan(sopts.engine, probed, hw, fp, plan, &ferr);
 		if (frc != 0) {
-			std::fprintf(stderr, "Error: %s\n", ferr.empty() ? std::strerror(-frc) : ferr.c_str());
+			std::fprintf(stderr, "Error: %s\n",
+			             ferr.empty() ? std::strerror(-frc) : ferr.c_str());
 			return 1;
 		}
-		bool     hip_online = false;
-		uint64_t hip_total  = 0u;
-		uint64_t hip_free   = 0u;
-		if (fit_request_needs_hip(freq))
-			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
-		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
-		if (sopts.engine.isq.is_auto) {
-			IsqScheme resolved = IsqScheme::None;
-			frc = resolve_auto_isq_scheme(*store, cfg, hw, freq, sopts.engine.isq,
-			                              resolved, nullptr, sopts.engine.state_format,
-			                              extra_vision_bytes);
-			if (frc != 0) {
-				std::fprintf(stderr, "Error: auto ISQ resolution failed\n");
-				return 1;
-			}
-			sopts.engine.isq.is_auto = false;
-			sopts.engine.isq.scheme = resolved;
-		}
-		if (sopts.engine.isq.scheme != IsqScheme::None) {
-			store = wrap_model_store_isq(std::move(store), sopts.engine.isq);
-			/* Rebuild FitRequest against the wrapped store so cross-GPU embedded MTP drafters
-			 * budget post-ISQ weights identically to DualGpuEngine::init(). */
-			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
-			if (frc != 0) {
-				std::fprintf(stderr, "Error: %s\n",
-				             ferr.empty() ? std::strerror(-frc) : ferr.c_str());
-				return 1;
-			}
-		}
-		ModelFootprint fp;
-		frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k,
-		                                    sopts.engine.kv_type_v, fp,
-		                                    sopts.engine.state_format);
-		if (frc != 0) {
-			std::fprintf(stderr, "Error: %s\n", std::strerror(-frc));
-			return 1;
-		}
-		if (extra_vision_bytes > 0u) {
-			fp.vision_bytes = extra_vision_bytes;
-			fp.has_vision = true;
-		}
-		const FitPlan plan = plan_model_fit(fp, hw, freq);
 		const std::string out = json_output
 						? (format_fit_plan_json(fp, hw, plan) + "\n")
 						: format_fit_plan_text(sopts.engine.model_path, fp, hw, plan);

@@ -75,54 +75,11 @@ bool present(const JsonValue &body, const char *key)
 struct MediaSink {
 	const MediaLoadOptions *opt = nullptr;
 	size_t max_images = 0u;
-	std::vector<DecodedImage>      &images;
-	std::vector<VisionDetailLevel> &details;
 	const VideoLoadOptions *video_opt = nullptr;
 	bool native_video = false;
-	std::vector<DecodedVideo> &videos;
-	std::vector<VisionDetailLevel> &video_details;
 	const AudioDecodeOptions *audio_opt = nullptr;
-	std::vector<DecodedAudio> &audios;
+	MediaIngest ingest;
 };
-
-constexpr size_t kMaxResponsesVideos = 4u;
-
-VisionDetailLevel parse_detail(const JsonValue *d)
-{
-	if (d && d->is_string()) {
-		if (d->as_string() == "low")
-			return VisionDetailLevel::Low;
-		if (d->as_string() == "high")
-			return VisionDetailLevel::High;
-	}
-	return VisionDetailLevel::Auto;
-}
-
-int add_media(std::string_view uri, bool allow_raw_base64, VisionDetailLevel detail, MediaSink &media,
-	      ChatMessage &m, const std::string &at, std::string &err)
-{
-	std::vector<DecodedImage> decoded;
-	std::string               e;
-	if (vision_load_media_uri(uri, *media.opt, decoded, &e, allow_raw_base64) != 0)
-		return reject(err, at + ": " + (e.empty() ? std::string("cannot load media") : e));
-	if (media.images.size() + decoded.size() > media.max_images)
-		return reject(err, "too many images/pages in one request (at most " + std::to_string(media.max_images) + ")");
-	{
-		DecodedVideo probe;
-		probe.frames = decoded;
-		if (!vision_decoded_video_pixels_within_budget(media.images, media.videos, probe))
-			return reject(err, "total decoded pixels in request exceed 64 MP limit");
-	}
-	for (DecodedImage &im : decoded) {
-		ChatContentPart part;
-		part.kind        = ChatContentPart::Kind::Image;
-		part.image_index = media.images.size();
-		m.parts.push_back(std::move(part));
-		media.images.push_back(std::move(im));
-		media.details.push_back(detail);
-	}
-	return 0;
-}
 
 /* A user / system content array with text, input_image and input_file parts: fills m.content and m.parts. */
 int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage &m, MediaSink &media, std::string &err)
@@ -160,7 +117,9 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 			}
 			if (!url || !url->is_string())
 				return reject(err, pat + ".image_url: must be a string (file_id is not supported)");
-			if (add_media(url->as_string(), false, parse_detail(det), media, m, pat + ".image_url", err) != 0)
+			if (ingest_media(url->as_string(), false, parse_detail_level(det),
+			                 *media.opt, media.ingest, m, pat + ".image_url", err,
+			                 media.max_images) != 0)
 				return -EINVAL;
 		} else if (t == "input_video") {
 			if (!media.video_opt)
@@ -168,10 +127,6 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 					err,
 					pat + ": input_video requires a vision-capable model (one "
 					      "loaded with an mmproj or embedded vision tensors)");
-			if (m.role == "system")
-				return reject(err, pat + ": system messages cannot contain videos");
-			if (m.role != "user")
-				return reject(err, pat + ": only user messages can contain videos");
 			const JsonValue *vu = p.find("video_url");
 			const JsonValue *url = vu;
 			const JsonValue *det = p.find("detail");
@@ -189,84 +144,11 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 			if (!url || !url->is_string())
 				return reject(err, pat + ".video_url: must be a string (file_id is "
 				                         "not supported)");
-			VideoLoadOptions vopt = *media.video_opt;
-			if (fps && !fps->is_null()) {
-				if (!fps->is_number())
-					return reject(
-						err, pat + ".fps: must be a number in [0.1, 30.0]");
-				const double fv = fps->as_double(0.0);
-				if (!std::isfinite(fv) || fv < 0.1 || fv > 30.0)
-					return reject(err, pat + ".fps: must be in [0.1, 30.0]");
-				vopt.fps = fv;
-			}
-			const bool explicit_max_frames = (mf && !mf->is_null());
-			if (explicit_max_frames) {
-				if (!mf->is_int())
-					return reject(err, pat + ".max_frames: must be an integer");
-				const int64_t mv = mf->as_int(0);
-				if (mv < 1 || static_cast<uint64_t>(mv) > vopt.max_frames)
-					return reject(err, pat + ".max_frames: must be in [1, " +
-					                           std::to_string(vopt.max_frames) +
-					                           "]");
-				vopt.max_frames = static_cast<uint32_t>(mv);
-			}
-			if (media.native_video) {
-				if (media.videos.size() >= kMaxResponsesVideos)
-					return reject(err,
-					              "too many videos in one request (at most " +
-					                      std::to_string(kMaxResponsesVideos) +
-					                      ")");
-			} else {
-				if (media.images.size() >= media.max_images)
-					return reject(
-						err,
-						"too many images/frames in one request (at most " +
-							std::to_string(media.max_images) + ")");
-				const uint32_t remaining = static_cast<uint32_t>(
-					media.max_images - media.images.size());
-				if (explicit_max_frames && vopt.max_frames > remaining)
-					return reject(
-						err,
-						"too many images/frames in one request (at most " +
-							std::to_string(media.max_images) + ")");
-				vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
-				vopt.min_frames =
-					std::min<uint32_t>(vopt.min_frames, vopt.max_frames);
-			}
-			DecodedVideo vid;
-			std::string ve;
-			if (vision_load_video_uri(url->as_string(), vopt, vid, &ve) != 0)
-				return reject(err,
-				              pat + ".video_url: " +
-				                      (ve.empty() ? std::string("cannot load video")
-				                                  : ve));
-			if (!vision_decoded_video_pixels_within_budget(media.images, media.videos,
-			                                               vid))
-				return reject(err,
-				              "total decoded pixels in request exceed 64 MP limit");
-			const VisionDetailLevel detail = parse_detail(det);
-			if (media.native_video) {
-				ChatContentPart part;
-				part.kind = ChatContentPart::Kind::Video;
-				part.video_index = media.videos.size();
-				m.parts.push_back(std::move(part));
-				media.videos.push_back(std::move(vid));
-				media.video_details.push_back(detail);
-			} else {
-				if (media.images.size() + vid.frames.size() > media.max_images)
-					return reject(
-						err,
-						"too many images/frames in one request (at most " +
-							std::to_string(media.max_images) + ")");
-				for (DecodedImage &im : vid.frames) {
-					ChatContentPart part;
-					part.kind = ChatContentPart::Kind::Image;
-					part.image_index = media.images.size();
-					m.parts.push_back(std::move(part));
-					media.images.push_back(std::move(im));
-					media.details.push_back(detail);
-				}
-			}
+			if (ingest_video(url->as_string(), parse_detail_level(det), fps, mf,
+			                 *media.video_opt, media.native_video, media.ingest, m,
+			                 pat + ".video_url", err, media.max_images,
+			                 kMaxRequestVideos) != 0)
+				return -EINVAL;
 		} else if (t == "input_audio") {
 			if (!media.audio_opt) {
 				return reject(err,
@@ -275,7 +157,7 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 			}
 			if (m.role != "user")
 				return reject(err, pat + ": only user messages can contain audio");
-			if (media.audios.size() >= kDefaultMaxVlmAudiosPerReq) {
+			if (media.ingest.audios.size() >= kDefaultMaxVlmAudiosPerReq) {
 				return reject(err,
 				              "too many audio clips in one request (at most " +
 				                      std::to_string(kDefaultMaxVlmAudiosPerReq) +
@@ -287,9 +169,9 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 				return -EINVAL;
 			ChatContentPart part;
 			part.kind = ChatContentPart::Kind::Audio;
-			part.audio_index = media.audios.size();
+			part.audio_index = media.ingest.audios.size();
 			m.parts.push_back(std::move(part));
-			media.audios.push_back(std::move(decoded));
+			media.ingest.audios.push_back(std::move(decoded));
 		} else if (t == "input_file") {
 			if (!media.opt)
 				return reject(
@@ -299,10 +181,14 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 			const JsonValue *data = p.find("file_data");
 			const JsonValue *url  = p.find("file_url");
 			if (data && data->is_string()) {
-				if (add_media(data->as_string(), true, VisionDetailLevel::Auto, media, m, pat + ".file_data", err) != 0)
+				if (ingest_media(data->as_string(), true, VisionDetailLevel::Auto,
+				                 *media.opt, media.ingest, m, pat + ".file_data",
+				                 err, media.max_images) != 0)
 					return -EINVAL;
 			} else if (url && url->is_string()) {
-				if (add_media(url->as_string(), false, VisionDetailLevel::Auto, media, m, pat + ".file_url", err) != 0)
+				if (ingest_media(url->as_string(), false, VisionDetailLevel::Auto,
+				                 *media.opt, media.ingest, m, pat + ".file_url",
+				                 err, media.max_images) != 0)
 					return -EINVAL;
 			} else {
 				return reject(err, pat + ": input_file needs a string file_data or file_url (file_id is not supported)");
@@ -884,10 +770,14 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 			out.messages.push_back(std::move(sm));
 		}
 	}
-	MediaSink media{media_opt,    max_images, out.images,        out.image_details, video_opt,
-	                native_video, out.videos, out.video_details, audio_opt,         out.audios};
+	MediaSink media{media_opt, max_images, video_opt, native_video, audio_opt, {}};
 	if (parse_input(body, out.turn_messages, media, err) != 0)
 		return -EINVAL;
+	out.images = std::move(media.ingest.images);
+	out.image_details = std::move(media.ingest.details);
+	out.videos = std::move(media.ingest.videos);
+	out.video_details = std::move(media.ingest.video_details);
+	out.audios = std::move(media.ingest.audios);
 	out.messages.insert(out.messages.end(), out.turn_messages.begin(), out.turn_messages.end());
 
 	/* Record normalized OpenAI input_items for GET /v1/responses/{id}/input_items. */
@@ -993,120 +883,6 @@ ChatMessage responses_items_to_assistant_message(const std::vector<ResponsesItem
 		}
 	}
 	return msg;
-}
-
-int decode_openai_input_audio_part(const JsonValue &part, const std::string &path,
-                                   const AudioDecodeOptions &audio_opt, DecodedAudio &out,
-                                   std::string &err)
-{
-	const JsonValue *ia = part.find("input_audio");
-	if (ia && !ia->is_null() && !ia->is_object())
-		return reject(err, path + ".input_audio: must be an object");
-	const JsonValue *src = (ia && ia->is_object()) ? ia : &part;
-	const JsonValue *data = src->find("data");
-	const JsonValue *fmt = src->find("format");
-	if (!data || !data->is_string() || data->as_string().empty())
-		return reject(err, path + ".input_audio.data: must be a non-empty base64 string");
-
-	std::string hint = "input.wav";
-	bool has_explicit_fmt = false;
-	if (fmt && !fmt->is_null()) {
-		if (!fmt->is_string())
-			return reject(err, path + ".input_audio.format: must be a string");
-		const std::string &fs = fmt->as_string();
-		if (fs.empty() || fs.size() > 16u) {
-			return reject(
-				err,
-				path + ".input_audio.format: must be 1-16 alphanumeric characters");
-		}
-		std::string lower_fmt;
-		lower_fmt.reserve(fs.size());
-		for (unsigned char c : fs) {
-			const bool is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			                      (c >= '0' && c <= '9');
-			if (!is_alnum) {
-				return reject(
-					err,
-					path + ".input_audio.format: must contain only ASCII "
-					       "alphanumeric characters (e.g. wav, mp3, flac)");
-			}
-			lower_fmt.push_back(
-				static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
-		}
-		hint = "input." + lower_fmt;
-		has_explicit_fmt = true;
-	}
-
-	std::string_view payload(data->as_string());
-	auto starts_with_ci = [](std::string_view s, std::string_view prefix) {
-		if (s.size() < prefix.size())
-			return false;
-		for (size_t i = 0u; i < prefix.size(); ++i) {
-			unsigned char a = static_cast<unsigned char>(s[i]);
-			unsigned char b = static_cast<unsigned char>(prefix[i]);
-			if (a >= 'A' && a <= 'Z')
-				a = static_cast<unsigned char>(a - 'A' + 'a');
-			if (b >= 'A' && b <= 'Z')
-				b = static_cast<unsigned char>(b - 'A' + 'a');
-			if (a != b)
-				return false;
-		}
-		return true;
-	};
-	if (starts_with_ci(payload, "data:")) {
-		const size_t comma = payload.find(',');
-		if (comma == std::string_view::npos) {
-			return reject(err,
-			              path + ".input_audio.data: malformed data URI (missing ',')");
-		}
-		std::string hdr;
-		hdr.reserve(comma - 5u);
-		for (size_t i = 5u; i < comma; ++i) {
-			unsigned char c = static_cast<unsigned char>(payload[i]);
-			hdr.push_back(
-				static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
-		}
-		if (hdr.rfind("audio/", 0u) != 0u) {
-			return reject(err, path + ".input_audio.data: data URI must have an "
-			                          "audio/* MIME type");
-		}
-		if (hdr.size() < 7u || hdr.compare(hdr.size() - 7u, 7u, ";base64") != 0) {
-			return reject(err, path + ".input_audio.data: data URI must be base64 "
-			                          "encoded (;base64)");
-		}
-		if (!has_explicit_fmt) {
-			const size_t semi = hdr.find(';');
-			const std::string subtype = hdr.substr(
-				6u, semi == std::string::npos ? std::string::npos : semi - 6u);
-			if (subtype == "wav" || subtype == "x-wav" || subtype == "wave")
-				hint = "input.wav";
-			else if (subtype == "mpeg" || subtype == "mp3")
-				hint = "input.mp3";
-			else if (subtype == "flac" || subtype == "x-flac")
-				hint = "input.flac";
-			else if (subtype == "mp4" || subtype == "m4a" || subtype == "x-m4a")
-				hint = "input.m4a";
-			else if (subtype == "ogg")
-				hint = "input.ogg";
-		}
-		payload = payload.substr(comma + 1u);
-		if (payload.empty()) {
-			return reject(
-				err, path + ".input_audio.data: must be a non-empty base64 string");
-		}
-	}
-
-	std::vector<uint8_t> raw;
-	std::string ae;
-	if (vision_decode_base64(payload, raw, audio_opt.max_raw_bytes, &ae) != 0) {
-		return reject(err, path + ".input_audio.data: " +
-		                           (ae.empty() ? std::string("invalid base64") : ae));
-	}
-	if (audio_decode_bytes(raw.data(), raw.size(), hint, audio_opt, out, &ae) != 0) {
-		return reject(err, path + ".input_audio: " +
-		                           (ae.empty() ? std::string("cannot decode audio") : ae));
-	}
-	return 0;
 }
 
 int parse_openai_sampler_fields(const JsonValue &body, OpenAiSamplerFields &out, std::string &err)
