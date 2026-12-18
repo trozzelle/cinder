@@ -281,9 +281,9 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: ccache --zero-stats
 
-      - name: Check weight format encapsulation seams
+      - name: Check architecture seam contracts (ADRs 0002–0005)
         if: steps.changes.outputs.code == 'true'
-        run: make check-format-seams
+        run: make check-format-seams check-runtime-seams check-serving-seams
 
       - name: Build cinder CLI and inference engine
         if: steps.changes.outputs.code == 'true'
