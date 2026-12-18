@@ -33,6 +33,8 @@ struct ScopePlan;
 struct ScopeStepCapture;
 } /* namespace scope */
 
+class SidecarDrafterHost;
+
 /*
  * Per-token descriptor for Stage 2b.3b continuous-batching decode forward passes.
  * Each item selects an independent state slot [0, max_slots) and sequence position.
@@ -981,129 +983,26 @@ public:
 	}
 
 	/*
-	 * Native parallel block-diffusion DFlash2 drafter (slot-0-only, solo speculative decoding).
-	 *
-	 *   - load_dflash2_drafter(dir): loads a DFlash2DraftModel checkpoint directory next to the target model
-	 *     this backend already owns and registers the checkpoint's target_layer_ids as the active tap layers.
-	 *     Fails with -ENOTSUP when the backend has no DFlash2 path or the target's taps are unsupported (see
-	 *     set_hidden_tap_layers) and with -EINVAL for a checkpoint that does not fit the loaded target.
-	 *   - set_hidden_tap_layers(ids): selects the target layers whose hidden state every following
-	 *     slot-0 run_layer_range_slot() call captures into a per-call staging area ([n_tokens, n_taps * d_model],
-	 *     tap t of a row at columns [t * d_model, (t + 1) * d_model)). For a plain trunk, tap L is the residual
-	 *     after layer L. For an MhcVariant::Qwen4Exp trunk (cfg.has_mhc() && !cfg.is_glm5()), tap L is the d_model-wide
-	 *     attention-stage hyper-connection readout (`mixed_out` of hc_attn) at the entry of layer L + 1, as upstream
-	 *     SGLang captures it, so L + 1 < layer_end is required: L == n_layers - 1, a layer whose successor this
-	 *     backend does not own, and other mHC variants (GLM-5) return -ENOTSUP. The staging area replaces the previous
-	 *     call's. An empty list switches capture off (a loaded drafter stays loaded); a non-empty list must name
-	 *     owned layers and, when a drafter is loaded, equal its target_layer_ids.
-	 *   - commit_dflash2_taps(n): promotes the first n staged rows to drafter context and drops the rest (the
-	 *     rows of rejected drafts), so the next draft consumes exactly the accepted taps. Row i of the staging
-	 *     area sits at the absolute position pos + i of the run_layer_range_slot() call that produced it; a
-	 *     commit that does not continue the previous one restarts the drafter context at that position.
-	 *   - run_dflash2_draft_block(anchor, pos, max_drafts, ...): one parallel block-diffusion pass over
-	 *     [anchor, MASK x (B - 1)] with the anchor at absolute position pos (every earlier position's taps are
-	 *     committed). Returns min(max_drafts, B - 1) drafted token IDs; out_logits (optional) receives the
-	 *     [B - 1, vocab] draft logits. A failed call leaves the drafter state unchanged.
-	 *   - rollback_dflash2_kv(len): rewinds the drafter context to the absolute positions [0, len): rows at or
-	 *     beyond len are dropped and the next commit continues at len. A draft whose pos is not the end of the
-	 *     committed context starts from an empty one.
-	 *   - reset_dflash2_state(): forgets all context and staged rows (slot start / end); weights stay loaded.
-	 *   - dflash2_block_size(): B of the loaded drafter, 0 when none is loaded.
-	 *
-	 * Without a DFlash2 path the defaults below keep every call inert: load fails with -ENOTSUP, the
-	 * state-only calls (commit, rollback, reset) succeed as no-ops.
+	 * Trunk hidden-state tap staging hook and zero-copy sidecar drafter capability
+	 * (DFlash2, EAGLE-3; slot-0-only, solo speculative decoding).
+	 *   - set_hidden_tap_layers(ids): selects the target layers whose hidden state every
+	 *     following slot-0 run_layer_range_slot() call captures into a per-call staging area
+	 *     ([n_tokens, n_taps * d_model], tap t at columns [t * d_model, (t + 1) * d_model)).
+	 *     For a plain trunk, tap L is the residual after layer L; for an MhcVariant::Qwen4Exp
+	 *     trunk, tap L is the hc_attn mixed_out readout at layer L + 1 entry. An empty list
+	 *     switches capture off while keeping any loaded sidecar drafter intact.
+	 *   - sidecar_drafter_host(): returns the backend-owned SidecarDrafterHost capability
+	 *     when supported, or nullptr otherwise.
 	 */
-	virtual int load_dflash2_drafter(const std::string &dir, std::string *err = nullptr)
-	{
-		(void)dir;
-		if (err)
-			*err = "this backend has no DFlash2 drafter path";
-		return -ENOTSUP;
-	}
 	virtual int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids)
 	{
 		(void)layer_ids;
 		return -ENOTSUP;
 	}
-	virtual int run_dflash2_draft_block(int32_t anchor_token,
-					    uint32_t pos,
-					    uint32_t max_drafts,
-					    std::vector<int32_t> &out_tokens,
-					    std::vector<float> *out_logits = nullptr,
-					    std::string *err = nullptr)
+	virtual SidecarDrafterHost *sidecar_drafter_host()
 	{
-		(void)anchor_token;
-		(void)pos;
-		(void)max_drafts;
-		(void)out_logits;
-		out_tokens.clear();
-		if (err)
-			*err = "this backend has no DFlash2 drafter path";
-		return -ENOTSUP;
+		return nullptr;
 	}
-	virtual int commit_dflash2_taps(uint32_t n_accepted_tokens)
-	{
-		(void)n_accepted_tokens;
-		return 0;
-	}
-	virtual int rollback_dflash2_kv(size_t new_kv_len, std::string *err = nullptr)
-	{
-		(void)new_kv_len;
-		(void)err;
-		return 0;
-	}
-	virtual int reset_dflash2_state() { return 0; }
-	virtual uint32_t dflash2_block_size() const { return 0u; }
-
-	/*
-	 * Native EAGLE-3 multi-layer feature-fusion speculative drafter (slot-0-only, solo speculative decoding).
-	 * Shares set_hidden_tap_layers() with DFlash2; loading both simultaneously returns -EBUSY.
-	 *   - load_eagle3_drafter(dir): loads an EAGLE-3 checkpoint next to the target trunk and registers its
-	 *     resolved target tap layers.
-	 *   - commit_eagle3_taps(accepted_tokens, n_accepted): promotes the first n_accepted staged tap rows +
-	 *     their accepted token IDs into EAGLE-3's KV cache and updates the seed hidden state.
-	 *   - run_eagle3_draft_chain(anchor, pos, n_steps, ...): runs n_steps autoregressive EAGLE-3 chain steps
-	 *     without mutating committed KV length (temporary draft KV rows are discarded before returning).
-	 *   - rollback_eagle3_kv(new_kv_len): rewinds EAGLE-3 committed KV length.
-	 *   - reset_eagle3_state(): clears KV context and staged rows; weights stay loaded.
-	 */
-	virtual int load_eagle3_drafter(const std::string &dir, std::string *err = nullptr)
-	{
-		(void)dir;
-		if (err)
-			*err = "this backend has no EAGLE-3 drafter path";
-		return -ENOTSUP;
-	}
-	virtual int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens)
-	{
-		(void)accepted_tokens;
-		(void)n_accepted_tokens;
-		return 0;
-	}
-	virtual int run_eagle3_draft_chain(int32_t anchor_token,
-					   uint32_t pos,
-					   uint32_t n_steps,
-					   std::vector<int32_t> &out_tokens,
-					   std::vector<float> *out_logits = nullptr,
-					   std::string *err = nullptr)
-	{
-		(void)anchor_token;
-		(void)pos;
-		(void)n_steps;
-		(void)out_logits;
-		out_tokens.clear();
-		if (err)
-			*err = "this backend has no EAGLE-3 drafter path";
-		return -ENOTSUP;
-	}
-	virtual int rollback_eagle3_kv(size_t new_kv_len, std::string *err = nullptr)
-	{
-		(void)new_kv_len;
-		(void)err;
-		return 0;
-	}
-	virtual int reset_eagle3_state() { return 0; }
-	virtual bool has_eagle3_drafter() const { return false; }
 
 	/*
 	 * Runtime LoRA adapter lifecycle (format-agnostic over any quantized or unquantized base

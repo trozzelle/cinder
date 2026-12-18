@@ -120,6 +120,7 @@ ENGINE_FULL_EXTRA_NAMES := \
 	sampling \
 	thinking_budget \
 	scope_lens \
+	spec_drafter \
 	scheduler \
 	scheduler_exec \
 	model_session_bootstrap \

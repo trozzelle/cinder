@@ -27,6 +27,7 @@
 #include "rope_math.h"
 #include "scope_capture.h"
 #include "scope_types.h"
+#include "spec_drafter.h"
 #include "vision_preprocess.h"
 
 #include <algorithm>
@@ -1512,11 +1513,45 @@ public:
 		return 0;
 	}
 
+	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
+	{
+		tap_stage_rows_ = 0u;
+		if (layer_ids.empty()) {
+			tap_layer_ids_.clear();
+			return 0;
+		}
+		if (experts_only_ || layers_.empty())
+			return -ENOTSUP;
+		for (size_t i = 0u; i < layer_ids.size(); i++) {
+			if (layer_ids[i] < layer_start_ || layer_ids[i] >= layer_end_)
+				return -EINVAL;
+			for (size_t j = 0u; j < i; j++) {
+				if (layer_ids[j] == layer_ids[i])
+					return -EINVAL;
+			}
+		}
+		if (int src = tap_layers_supported(layer_ids); src != 0)
+			return src;
+		if (dflash2_runner_.is_initialized() &&
+		    layer_ids != dflash2_runner_.config().target_layer_ids)
+			return -EINVAL;
+		if (eagle3_runner_.is_initialized() &&
+		    layer_ids != eagle3_runner_.config().target_layer_ids)
+			return -EINVAL;
+		tap_layer_ids_ = layer_ids;
+		return 0;
+	}
+
+	SidecarDrafterHost *sidecar_drafter_host() override
+	{
+		return &sidecar_host_;
+	}
+
 	/* ------------------------------------------------------------------ */
-	/* DFlash2 block-diffusion drafter (slot 0): target taps + CPU runner   */
+	/* DFlash2 & EAGLE-3 sidecar drafter helpers (exposed via SidecarHost) */
 	/* ------------------------------------------------------------------ */
 
-	int load_dflash2_drafter(const std::string &dir, std::string *err) override
+	int load_dflash2_drafter(const std::string &dir, std::string *err)
 	{
 		auto fail = [&](int rc, const std::string &msg) {
 			if (err)
@@ -1576,34 +1611,7 @@ public:
 		return 0;
 	}
 
-	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
-	{
-		tap_stage_rows_ = 0u;
-		if (layer_ids.empty()) {
-			tap_layer_ids_.clear();
-			return 0;
-		}
-		if (experts_only_ || layers_.empty())
-			return -ENOTSUP;
-		for (size_t i = 0u; i < layer_ids.size(); i++) {
-			if (layer_ids[i] < layer_start_ || layer_ids[i] >= layer_end_)
-				return -EINVAL;
-			for (size_t j = 0u; j < i; j++) {
-				if (layer_ids[j] == layer_ids[i])
-					return -EINVAL;
-			}
-		}
-		if (int src = tap_layers_supported(layer_ids); src != 0)
-			return src;
-		if (dflash2_runner_.is_initialized() && layer_ids != dflash2_runner_.config().target_layer_ids)
-			return -EINVAL;
-		if (eagle3_runner_.is_initialized() && layer_ids != eagle3_runner_.config().target_layer_ids)
-			return -EINVAL;
-		tap_layer_ids_ = layer_ids;
-		return 0;
-	}
-
-	int commit_dflash2_taps(uint32_t n_accepted_tokens) override
+	int commit_dflash2_taps(uint32_t n_accepted_tokens)
 	{
 		if (n_accepted_tokens > tap_stage_rows_)
 			return -EINVAL;
@@ -1639,12 +1647,9 @@ public:
 		return 0;
 	}
 
-	int run_dflash2_draft_block(int32_t anchor_token,
-				    uint32_t pos,
-				    uint32_t max_drafts,
-				    std::vector<int32_t> &out_tokens,
-				    std::vector<float> *out_logits,
-				    std::string *err) override
+	int run_dflash2_draft_block(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
+	                            std::vector<int32_t> &out_tokens,
+	                            std::vector<float> *out_logits, std::string *err)
 	{
 		out_tokens.clear();
 		if (out_logits)
@@ -1701,7 +1706,7 @@ public:
 		return 0;
 	}
 
-	int rollback_dflash2_kv(size_t new_kv_len, std::string *err) override
+	int rollback_dflash2_kv(size_t new_kv_len, std::string *err)
 	{
 		if (!dflash2_runner_.is_initialized())
 			return 0;
@@ -1734,14 +1739,14 @@ public:
 		return 0;
 	}
 
-	int reset_dflash2_state() override
+	int reset_dflash2_state()
 	{
 		dflash2_restart(0u);
 		tap_stage_rows_ = 0u;
 		return 0;
 	}
 
-	uint32_t dflash2_block_size() const override
+	uint32_t dflash2_block_size() const
 	{
 		return dflash2_runner_.is_initialized() ? dflash2_runner_.config().block_size : 0u;
 	}
@@ -1750,7 +1755,7 @@ public:
 	/* EAGLE-3 multi-layer feature-fusion drafter (slot 0)                */
 	/* ------------------------------------------------------------------ */
 
-	int load_eagle3_drafter(const std::string &dir, std::string *err) override
+	int load_eagle3_drafter(const std::string &dir, std::string *err)
 	{
 		auto fail = [&](int rc, const std::string &msg) {
 			if (err)
@@ -1820,7 +1825,7 @@ public:
 		return 0;
 	}
 
-	int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens) override
+	int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens)
 	{
 		if (n_accepted_tokens > tap_stage_rows_)
 			return -EINVAL;
@@ -1870,12 +1875,9 @@ public:
 		return rc;
 	}
 
-	int run_eagle3_draft_chain(int32_t anchor_token,
-				   uint32_t pos,
-				   uint32_t n_steps,
-				   std::vector<int32_t> &out_tokens,
-				   std::vector<float> *out_logits,
-				   std::string *err) override
+	int run_eagle3_draft_chain(int32_t anchor_token, uint32_t pos, uint32_t n_steps,
+	                           std::vector<int32_t> &out_tokens, std::vector<float> *out_logits,
+	                           std::string *err)
 	{
 		out_tokens.clear();
 		if (out_logits)
@@ -1922,7 +1924,7 @@ public:
 						  out_tokens, out_logits, err);
 	}
 
-	int rollback_eagle3_kv(size_t new_kv_len, std::string *err) override
+	int rollback_eagle3_kv(size_t new_kv_len, std::string *err)
 	{
 		tap_stage_rows_ = 0u;
 		if (!eagle3_runner_.is_initialized())
@@ -1940,7 +1942,7 @@ public:
 		return rc;
 	}
 
-	int reset_eagle3_state() override
+	int reset_eagle3_state()
 	{
 		tap_stage_rows_ = 0u;
 		eagle3_origin_   = 0u;
@@ -1949,7 +1951,7 @@ public:
 		return 0;
 	}
 
-	bool has_eagle3_drafter() const override
+	bool has_eagle3_drafter() const
 	{
 		return eagle3_runner_.is_initialized();
 	}
@@ -8563,6 +8565,98 @@ private:
 	bool                  eagle3_target_head_  = false;
 	uint64_t              eagle3_origin_       = 0u;
 	uint64_t              eagle3_next_pos_     = 0u;
+
+	class SidecarHost final : public SidecarDrafterHost
+	{
+	public:
+		explicit SidecarHost(CpuRefBackend &owner) : owner_(owner) {}
+
+		int load(SidecarDrafterKind kind, const std::string &dir,
+		         std::string *err = nullptr) override
+		{
+			return (kind == SidecarDrafterKind::DFlash2)
+			               ? owner_.load_dflash2_drafter(dir, err)
+			               : owner_.load_eagle3_drafter(dir, err);
+		}
+
+		bool has_loaded(SidecarDrafterKind kind) const override
+		{
+			return (kind == SidecarDrafterKind::DFlash2)
+			               ? owner_.dflash2_runner_.is_initialized()
+			               : owner_.eagle3_runner_.is_initialized();
+		}
+
+		uint32_t max_draft_tokens() const override
+		{
+			const uint32_t b = owner_.dflash2_block_size();
+			return (b > 1u) ? (b - 1u) : 0u;
+		}
+
+		uint32_t block_size() const override
+		{
+			return owner_.dflash2_block_size();
+		}
+
+		int propose(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
+		            SidecarDraftResult &out, bool want_logits = false,
+		            std::string *err = nullptr) override
+		{
+			out.tokens.clear();
+			out.logits.clear();
+			if (owner_.dflash2_runner_.is_initialized()) {
+				return owner_.run_dflash2_draft_block(
+					anchor_token, pos, max_drafts, out.tokens,
+					want_logits ? &out.logits : nullptr, err);
+			}
+			if (owner_.eagle3_runner_.is_initialized()) {
+				return owner_.run_eagle3_draft_chain(
+					anchor_token, pos, max_drafts, out.tokens,
+					want_logits ? &out.logits : nullptr, err);
+			}
+			if (err)
+				*err = "no sidecar drafter is loaded";
+			return -ENOTSUP;
+		}
+
+		int commit_taps(const int32_t *accepted_tokens, uint32_t n_accepted) override
+		{
+			if (n_accepted > owner_.tap_stage_rows_)
+				return -EINVAL;
+			if (n_accepted == 0u) {
+				owner_.tap_stage_rows_ = 0u;
+				return 0;
+			}
+			if (owner_.dflash2_runner_.is_initialized())
+				return owner_.commit_dflash2_taps(n_accepted);
+			if (owner_.eagle3_runner_.is_initialized())
+				return owner_.commit_eagle3_taps(accepted_tokens, n_accepted);
+			return -ENOTSUP;
+		}
+
+		int rollback_kv(size_t new_kv_len, std::string *err = nullptr) override
+		{
+			if (owner_.dflash2_runner_.is_initialized())
+				return owner_.rollback_dflash2_kv(new_kv_len, err);
+			if (owner_.eagle3_runner_.is_initialized())
+				return owner_.rollback_eagle3_kv(new_kv_len, err);
+			owner_.tap_stage_rows_ = 0u;
+			return 0;
+		}
+
+		int reset_state() override
+		{
+			if (owner_.dflash2_runner_.is_initialized())
+				return owner_.reset_dflash2_state();
+			if (owner_.eagle3_runner_.is_initialized())
+				return owner_.reset_eagle3_state();
+			owner_.tap_stage_rows_ = 0u;
+			return 0;
+		}
+
+	private:
+		CpuRefBackend &owner_;
+	};
+	SidecarHost sidecar_host_{*this};
 
 	std::unique_ptr<SimplePool> pool_;
 
