@@ -10,6 +10,7 @@
 #include "kokoro_config.h"
 #include "model_store.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -18,6 +19,10 @@
 
 namespace cinder
 {
+
+class MetalRuntime;
+class HipRuntime;
+struct HipRuntimeConfig;
 
 struct KokoroVoicePack {
 	uint32_t rows = 0u;
@@ -49,10 +54,12 @@ public:
 
 	virtual const char *name() const = 0;
 	virtual bool is_ready() const = 0;
+	virtual size_t memory_bytes() const = 0;
 
 	/* Load weights from `store` via ModelStore::materialize_bundle() + dequant_weight_row(). */
 	virtual int init(const ModelStore &store, const KokoroConfig &cfg,
 	                 std::string *err = nullptr) = 0;
+	virtual void unload() = 0;
 
 	/*
 	 * Synthesize one Kokoro chunk (`input_ids`: `[0, *phonemes, 0]` of length `n_tokens`,
@@ -67,8 +74,9 @@ public:
 };
 
 std::unique_ptr<KokoroBackend> create_cpu_kokoro_backend();
-std::unique_ptr<KokoroBackend> create_metal_kokoro_backend();
-std::unique_ptr<KokoroBackend> create_hip_kokoro_backend();
+std::unique_ptr<KokoroBackend> create_metal_kokoro_backend(MetalRuntime *shared_rt = nullptr);
+std::unique_ptr<KokoroBackend> create_hip_kokoro_backend(HipRuntime *shared_rt = nullptr,
+                                                         const HipRuntimeConfig *rt_cfg = nullptr);
 
 } /* namespace cinder */
 

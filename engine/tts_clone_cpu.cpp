@@ -14,6 +14,7 @@
 #include "hf_config.h"
 #include "quant_format.h"
 #include "safetensors_hf.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <array>
@@ -83,58 +84,10 @@ inline float elu_f32(float x)
 
 /* ---- ModelStore (speaker_encoder.*) dequantization helpers ---- */
 
-int materialize_and_dequant_rows(const ModelStore &store, const TensorView &tv, uint64_t rows,
-                                 uint64_t cols, std::vector<float> &dst, std::string *err)
-{
-	uint64_t total = 0u;
-	if (rows == 0u || cols == 0u || __builtin_mul_overflow(rows, cols, &total) ||
-	    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-		set_err(err, "speaker_encoder tensor " + tv.name + " element count overflow");
-		return -EINVAL;
-	}
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle;
-	std::string lerr;
-	const int rc = store.materialize_bundle(tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + tv.name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	const int vrc = validate_materialized_weight_bundle(bundle, cols, rows);
-	if (vrc != 0) {
-		set_err(err, "invalid weight bundle layout on " + tv.name);
-		return vrc;
-	}
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; ++r)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			set_err(err, "speaker_encoder tensor " + tv.name +
-			                     " contains non-finite values");
-			dst.clear();
-			return -EINVAL;
-		}
-	}
-	return 0;
-}
-
 int load_store_1d(const ModelStore &store, const std::string &name, uint64_t expected_len,
                   bool optional, std::vector<float> &dst, std::string *err)
 {
-	dst.clear();
-	const TensorView *tv = store.find_tensor(name);
-	if (!tv) {
-		if (optional)
-			return 0;
-		set_err(err, "missing speaker_encoder tensor: " + name);
-		return -ENOENT;
-	}
-	if (tv->ndims != 1u || tv->dims[0] != expected_len) {
-		set_err(err, "speaker_encoder 1D tensor " + name + " has unexpected shape");
-		return -EINVAL;
-	}
-	return materialize_and_dequant_rows(store, *tv, 1u, expected_len, dst, err);
+	return load_f32_1d(store, name, static_cast<size_t>(expected_len), dst, optional, err);
 }
 
 /*
@@ -163,7 +116,7 @@ int load_store_conv1d(const ModelStore &store, const std::string &prefix, uint32
 	}
 
 	if (tv->ndims == 2u && k == 1u && tv->dims[1] == out_c && tv->dims[0] == in_c) {
-		int rc = materialize_and_dequant_rows(store, *tv, out_c, in_c, dst.weight, err);
+		int rc = materialize_f32_rows(store, *tv, out_c, in_c, dst.weight, err);
 		if (rc != 0)
 			return rc;
 	} else if (tv->ndims == 3u && tv->dims[2] == out_c) {
@@ -176,14 +129,16 @@ int load_store_conv1d(const ModelStore &store, const std::string &prefix, uint32
 		}
 		if (is_oik) {
 			const uint64_t rows = static_cast<uint64_t>(out_c) * in_c;
-			int rc = materialize_and_dequant_rows(store, *tv, rows, k, dst.weight, err);
+			int rc = materialize_f32_rows(store, *tv, static_cast<size_t>(rows), k,
+			                              dst.weight, err);
 			if (rc != 0)
 				return rc;
 		} else {
 			/* MLX layout: [out_c, k, in_c] -> transpose to canonical [out_c, in_c, k] */
 			std::vector<float> tmp;
 			const uint64_t rows = static_cast<uint64_t>(out_c) * k;
-			int rc = materialize_and_dequant_rows(store, *tv, rows, in_c, tmp, err);
+			int rc = materialize_f32_rows(store, *tv, static_cast<size_t>(rows), in_c,
+			                              tmp, err);
 			if (rc != 0)
 				return rc;
 			dst.weight.resize(static_cast<size_t>(out_c) * in_c * k);

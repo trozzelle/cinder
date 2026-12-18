@@ -12,9 +12,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "artifact_paths.h"
 #include "kernels/metal_params.h"
-#include "metal_ops_embedded.inc"
+#include "metal_runtime.h"
 #include "vision_backend.h"
 
 #include <algorithm>
@@ -48,14 +47,6 @@ uint32_t isqrt_u32(uint32_t v)
 	while (static_cast<uint64_t>(s + 1u) * (s + 1u) <= v)
 		s++;
 	return s;
-}
-
-inline void release_buf(id<MTLBuffer> &b)
-{
-	if (b != nil) {
-		[b release];
-		b = nil;
-	}
 }
 
 inline void release_pso(id<MTLComputePipelineState> &p)
@@ -134,11 +125,10 @@ struct Scratch {
 
 class MetalVisionBackend final : public VisionBackend {
 public:
-	MetalVisionBackend() = default;
+	explicit MetalVisionBackend(MetalRuntime *shared_rt = nullptr) : shared_rt_(shared_rt) {}
 
 	~MetalVisionBackend() override
 	{
-		unload();
 		shutdown();
 	}
 
@@ -147,27 +137,36 @@ public:
 
 	int init()
 	{
-		int rc = macrdna_metal_ctx_create(&mctx_);
-		if (rc != 0 || mctx_ == nullptr)
-			return rc != 0 ? rc : -ENODEV;
-		void *raw_dev   = macrdna_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
-		if (raw_dev == nullptr || raw_queue == nullptr)
-			return -ENODEV;
-
-		@autoreleasepool {
-			device_ = [static_cast<id<MTLDevice>>(raw_dev) retain];
-			queue_  = [static_cast<id<MTLCommandQueue>>(raw_queue) retain];
-			const char *nm = [[device_ name] UTF8String];
-			device_name_   = (nm != nullptr && nm[0] != '\0') ? nm : "Apple Silicon Metal";
-			dummy_ = [device_ newBufferWithLength:64u options:MTLResourceStorageModeShared];
-			if (dummy_ == nil)
-				return -ENOMEM;
-			std::memset([dummy_ contents], 0, 64u);
-			rc = load_library();
-			if (rc == 0)
-				rc = build_pipelines();
+		if (rt_ != nullptr)
+			return 0;
+		if (shared_rt_ != nullptr) {
+			if (!shared_rt_->ready())
+				return -ENODEV;
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<MetalRuntime>();
+			MetalRuntimeConfig rcfg;
+			rcfg.residency_label = "cinder-vision";
+			const int crc = owned_rt_->init(rcfg);
+			if (crc != 0) {
+				owned_rt_.reset();
+				return crc;
+			}
+			rt_ = owned_rt_.get();
 		}
+		device_name_ = rt_->device_name();
+		int rc = 0;
+		@autoreleasepool {
+			dummy_ = rt_->alloc_shared_buffer(64u);
+			if (dummy_ == nil) {
+				rc = -ENOMEM;
+			} else {
+				std::memset([dummy_ contents], 0, 64u);
+				rc = build_pipelines();
+			}
+		}
+		if (rc != 0)
+			shutdown();
 		return rc;
 	}
 
@@ -220,7 +219,8 @@ public:
 		loaded_       = false;
 	}
 
-	int encode(const PreprocessedImage &img, VisionOutput &out, std::string *err) override
+	int encode(const PreprocessedImage &img, VisionOutput &out, std::string *err,
+	           std::function<void()> on_heartbeat) override
 	{
 		out = VisionOutput{};
 		if (!loaded_) {
@@ -229,7 +229,7 @@ public:
 		}
 		int rc = 0;
 		@autoreleasepool {
-			rc = encode_impl(img, out, err);
+			rc = encode_impl(img, out, err, on_heartbeat);
 		}
 		if (rc != 0)
 			out = VisionOutput{};
@@ -241,61 +241,12 @@ private:
 	/* Device / library setup                                            */
 	/* ---------------------------------------------------------------- */
 
-	int load_metallib_file(const std::string &path)
-	{
-		NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
-		if (ns_path == nil)
-			return -EINVAL;
-		NSURL *url = [NSURL fileURLWithPath:ns_path];
-		if (url == nil)
-			return -EINVAL;
-		NSError *nserr = nil;
-		library_ = [device_ newLibraryWithURL:url error:&nserr];
-		return library_ == nil ? -EINVAL : 0;
-	}
-
-	int load_library()
-	{
-		int rc = -ENOENT;
-		for (const auto &p : engine::metallib_candidates(engine::executable_dir(), "metal_ops.metallib")) {
-			if (access(p.c_str(), R_OK) == 0 && load_metallib_file(p) == 0) {
-				rc = 0;
-				break;
-			}
-		}
-		if (rc == 0)
-			return 0;
-
-		NSString *src = [NSString stringWithUTF8String:reinterpret_cast<const char *>(kEmbeddedMetalOpsSource)];
-		if (src == nil)
-			return -EINVAL;
-		NSError *nserr = nil;
-		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-		opts.languageVersion = MTLLanguageVersion3_1;
-		library_ = [device_ newLibraryWithSource:src options:opts error:&nserr];
-		[opts release];
-		if (library_ == nil) {
-			std::fprintf(stderr, "MetalVisionBackend: compiling embedded kernels failed: %s\n",
-				     nserr != nil ? [[nserr localizedDescription] UTF8String] : "unknown error");
-			return -EINVAL;
-		}
-		return 0;
-	}
-
 	id<MTLComputePipelineState> make_pso(const char *name)
 	{
-		NSString *ns_name = [NSString stringWithUTF8String:name];
-		id<MTLFunction> fn = [library_ newFunctionWithName:ns_name];
-		if (fn == nil) {
-			std::fprintf(stderr, "MetalVisionBackend: kernel '%s' not found\n", name);
-			return nil;
-		}
-		NSError *nserr = nil;
-		id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithFunction:fn error:&nserr];
-		[fn release];
+		std::string pso_err;
+		id<MTLComputePipelineState> pso = rt_->new_pso(name, &pso_err);
 		if (pso == nil)
-			std::fprintf(stderr, "MetalVisionBackend: PSO '%s' failed: %s\n", name,
-				     nserr != nil ? [[nserr localizedDescription] UTF8String] : "unknown error");
+			std::fprintf(stderr, "MetalVisionBackend: %s\n", pso_err.c_str());
 		return pso;
 	}
 
@@ -333,8 +284,21 @@ private:
 		return 0;
 	}
 
+	void release_buf(id<MTLBuffer> &b)
+	{
+		if (b == nil)
+			return;
+		if (rt_ != nullptr) {
+			rt_->release_buffer(b);
+		} else {
+			[b release];
+			b = nil;
+		}
+	}
+
 	void shutdown()
 	{
+		unload();
 		@autoreleasepool {
 			id<MTLComputePipelineState> *all[] = {
 				&psos_.gemm,        &psos_.layernorm,  &psos_.rmsnorm,
@@ -346,23 +310,9 @@ private:
 			for (auto *p : all)
 				release_pso(*p);
 			release_buf(dummy_);
-			if (library_ != nil) {
-				[library_ release];
-				library_ = nil;
-			}
-			if (queue_ != nil) {
-				[queue_ release];
-				queue_ = nil;
-			}
-			if (device_ != nil) {
-				[device_ release];
-				device_ = nil;
-			}
 		}
-		if (mctx_ != nullptr) {
-			macrdna_metal_ctx_destroy(mctx_);
-			mctx_ = nullptr;
-		}
+		rt_ = nullptr;
+		owned_rt_.reset();
 	}
 
 	/* ---------------------------------------------------------------- */
@@ -371,17 +321,14 @@ private:
 
 	id<MTLBuffer> new_shared(size_t bytes)
 	{
-		return [device_ newBufferWithLength:static_cast<NSUInteger>(std::max<size_t>(bytes, 16u))
-					    options:MTLResourceStorageModeShared];
+		return rt_->alloc_shared_buffer(std::max<size_t>(bytes, 16u));
 	}
 
 	int up_vec(const std::vector<float> &v, DevVec &out)
 	{
 		if (v.empty())
 			return 0;
-		out.buf = [device_ newBufferWithBytes:v.data()
-					       length:static_cast<NSUInteger>(v.size() * sizeof(float))
-					      options:MTLResourceStorageModeShared];
+		out.buf = rt_->alloc_shared_buffer(v.size() * sizeof(float), v.data());
 		if (out.buf == nil)
 			return -ENOMEM;
 		weight_bytes_ += v.size() * sizeof(float);
@@ -505,14 +452,17 @@ private:
 		return rc;
 	}
 
-	static void release_vec(DevVec &v) { release_buf(v.buf); }
-	static void release_mat(DevMat &m)
+	void release_vec(DevVec &v)
+	{
+		release_buf(v.buf);
+	}
+	void release_mat(DevMat &m)
 	{
 		release_buf(m.buf);
 		m.rows = 0u;
 		m.cols = 0u;
 	}
-	static void release_merger(DevMerger &m)
+	void release_merger(DevMerger &m)
 	{
 		release_vec(m.norm_w);
 		release_vec(m.norm_b);
@@ -601,9 +551,8 @@ private:
 			}
 		}
 		@autoreleasepool {
-			rope_inv_buf_ = [device_ newBufferWithBytes:inv.data()
-							     length:static_cast<NSUInteger>(inv.size() * sizeof(float))
-							    options:MTLResourceStorageModeShared];
+			rope_inv_buf_ =
+				rt_->alloc_shared_buffer(inv.size() * sizeof(float), inv.data());
 		}
 		if (rope_inv_buf_ == nil)
 			return -ENOMEM;
@@ -612,80 +561,16 @@ private:
 	}
 
 	/* ---------------------------------------------------------------- */
-	/* Command-buffer chunking                                           */
+	/* Transient per-encode buffers (projector stage, DeepStack outputs) */
 	/* ---------------------------------------------------------------- */
 
-	class Cmd {
-	public:
-		explicit Cmd(id<MTLCommandQueue> q) : queue_(q) {}
-		~Cmd()
-		{
-			if (enc_ != nil)
-				[enc_ endEncoding];
-			enc_ = nil;
-			if (!cbs_.empty())
-				[cbs_.back() waitUntilCompleted];
-		}
-
-		id<MTLComputeCommandEncoder> begin()
-		{
-			if (enc_ != nil)
-				return enc_;
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-			if (cb == nil)
-				return nil;
-			enc_ = [cb computeCommandEncoder];
-			if (enc_ == nil)
-				return nil;
-			cur_ = cb;
-			return enc_;
-		}
-
-		/* Submit the work encoded so far; the next begin() opens a fresh command buffer. */
-		void flush()
-		{
-			if (enc_ == nil)
-				return;
-			[enc_ endEncoding];
-			enc_ = nil;
-			[cur_ commit];
-			cbs_.push_back(cur_);
-			cur_ = nil;
-		}
-
-		int finish()
-		{
-			flush();
-			int rc = 0;
-			for (id<MTLCommandBuffer> cb : cbs_) {
-				[cb waitUntilCompleted];
-				if ([cb status] != MTLCommandBufferStatusCompleted) {
-					NSError *e = [cb error];
-					std::fprintf(stderr, "MetalVisionBackend: command buffer failed (status=%lu): %s\n",
-						     static_cast<unsigned long>([cb status]),
-						     e != nil ? [[e localizedDescription] UTF8String] : "unknown error");
-					rc = -EIO;
-				}
-			}
-			cbs_.clear();
-			return rc;
-		}
-
-	private:
-		id<MTLCommandQueue>              queue_ = nil;
-		id<MTLCommandBuffer>             cur_   = nil;
-		id<MTLComputeCommandEncoder>     enc_   = nil;
-		std::vector<id<MTLCommandBuffer>> cbs_;
-	};
-
-	/* Transient per-encode buffers (projector stage, DeepStack outputs). */
 	class Frame {
 	public:
 		explicit Frame(MetalVisionBackend *b) : b_(b) {}
 		~Frame()
 		{
 			for (id<MTLBuffer> &x : bufs_)
-				release_buf(x);
+				b_->release_buf(x);
 		}
 		Frame(const Frame &)            = delete;
 		Frame &operator=(const Frame &) = delete;
@@ -936,7 +821,8 @@ private:
 	/* Forward pass                                                      */
 	/* ---------------------------------------------------------------- */
 
-	int encode_impl(const PreprocessedImage &img, VisionOutput &out, std::string *err)
+	int encode_impl(const PreprocessedImage &img, VisionOutput &out, std::string *err,
+	                const std::function<void()> &on_heartbeat)
 	{
 		const VisionConfig       &cfg = cfg_;
 		const VisionGridGeometry &g   = img.geom;
@@ -1064,8 +950,8 @@ private:
 		const bool use_clip = cfg.use_clipped_linears;
 
 		Frame frame(this);
-		Cmd   cmd(queue_);
-		id<MTLComputeCommandEncoder> enc = cmd.begin();
+		MetalCmdBatch cmd(*rt_);
+		id<MTLComputeCommandEncoder> enc = cmd.encoder();
 		if (enc == nil)
 			return -ENOMEM;
 
@@ -1112,8 +998,10 @@ private:
 		                                 : (1.0f / std::sqrt(static_cast<float>(hd)));
 
 		for (uint32_t L = 0u; L < effective_depth; L++) {
+			if (on_heartbeat)
+				on_heartbeat();
 			const DevBlock &b = blocks_[L];
-			enc = cmd.begin();
+			enc = cmd.encoder();
 			if (enc == nil)
 				return -ENOMEM;
 
@@ -1241,11 +1129,19 @@ private:
 				}
 			}
 
-			if ((L + 1u) % kBlocksPerCommandBuffer == 0u && L + 1u < effective_depth)
-				cmd.flush();
+			if ((L + 1u) % kBlocksPerCommandBuffer == 0u && L + 1u < effective_depth) {
+				if (on_heartbeat) {
+					const int frc = cmd.flush(err);
+					if (frc != 0)
+						return frc;
+					on_heartbeat();
+				} else {
+					cmd.commit_step();
+				}
+			}
 		}
 
-		enc = cmd.begin();
+		enc = cmd.encoder();
 		if (enc == nil)
 			return -ENOMEM;
 		if (cfg.has_post_norm) {
@@ -1411,9 +1307,10 @@ private:
 		if (result == nil)
 			return -ENOMEM;
 
-		rc = cmd.finish();
+		rc = cmd.flush(err);
 		if (rc != 0) {
-			set_err(err, "Metal vision command buffer failed");
+			if (err && err->empty())
+				set_err(err, "Metal vision command buffer failed");
 			return rc;
 		}
 
@@ -1438,11 +1335,10 @@ private:
 	static bool norm_present(const DevMerger &m) { return m.norm_w.buf != nil; }
 
 	/* Members */
-	macrdna_metal_ctx_t        *mctx_    = nullptr;
-	id<MTLDevice>               device_  = nil;
-	id<MTLCommandQueue>         queue_   = nil;
-	id<MTLLibrary>              library_ = nil;
-	id<MTLBuffer>               dummy_   = nil;
+	MetalRuntime *shared_rt_ = nullptr;
+	std::unique_ptr<MetalRuntime> owned_rt_;
+	MetalRuntime *rt_ = nullptr;
+	id<MTLBuffer> dummy_ = nil;
 	Psos                        psos_{};
 	std::string                 device_name_ = "Apple Silicon Metal";
 
@@ -1465,9 +1361,9 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<VisionBackend> create_metal_vision_backend()
+std::unique_ptr<VisionBackend> create_metal_vision_backend(MetalRuntime *shared_rt)
 {
-	auto backend = std::make_unique<MetalVisionBackend>();
+	auto backend = std::make_unique<MetalVisionBackend>(shared_rt);
 	if (backend->init() != 0)
 		return nullptr;
 	return backend;

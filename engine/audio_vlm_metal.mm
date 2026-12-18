@@ -15,12 +15,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include <macrdna/metal.h>
-
-#include "artifact_paths.h"
 #include "audio_mel.h"
 #include "audio_vlm_backend.h"
-#include "metal_ops_embedded.inc"
+#include "metal_runtime.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -184,14 +181,6 @@ void build_sinusoidal_pos(int32_t min_rel, int32_t max_rel, uint32_t d_model,
 	}
 }
 
-inline void release_buf(id<MTLBuffer> &b)
-{
-	if (b != nil) {
-		[b release];
-		b = nil;
-	}
-}
-
 inline void release_pso(id<MTLComputePipelineState> &p)
 {
 	if (p != nil) {
@@ -282,11 +271,10 @@ struct AudioVlmPsos {
 class MetalAudioVlmBackend final : public AudioVlmBackend
 {
 public:
-	MetalAudioVlmBackend() = default;
+	explicit MetalAudioVlmBackend(MetalRuntime *shared_rt = nullptr) : shared_rt_(shared_rt) {}
 
 	~MetalAudioVlmBackend() override
 	{
-		unload();
 		shutdown();
 	}
 
@@ -352,7 +340,7 @@ public:
 	}
 
 	int encode(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	           std::string *err = nullptr) override
+	           std::string *err = nullptr, std::function<void()> on_heartbeat = {}) override
 	{
 		out = AudioVlmOutput();
 		if (!ready_) {
@@ -370,39 +358,53 @@ public:
 			}
 		}
 		if (cfg_.arch == AudioVlmArch::Gemma4Conformer)
-			return encode_gemma4(pcm_16k, n_samples, out, err);
+			return encode_gemma4(pcm_16k, n_samples, out, err, on_heartbeat);
 		if (cfg_.arch == AudioVlmArch::Qwen25Omni)
-			return encode_qwen25_omni(pcm_16k, n_samples, out, err);
+			return encode_qwen25_omni(pcm_16k, n_samples, out, err, on_heartbeat);
 		set_err(err, "unsupported AudioVlmArch");
 		return -ENOTSUP;
 	}
 
 private:
+	void release_buf(id<MTLBuffer> &b)
+	{
+		if (b == nil)
+			return;
+		if (rt_ != nullptr) {
+			rt_->release_buffer(b);
+		} else {
+			[b release];
+			b = nil;
+		}
+	}
+
 	int init_device()
 	{
-		if (mctx_ != nullptr)
+		if (rt_ != nullptr)
 			return 0;
-		int rc = macrdna_metal_ctx_create(&mctx_);
-		if (rc != 0 || mctx_ == nullptr)
-			return rc != 0 ? rc : -ENODEV;
-		void *raw_dev = macrdna_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
-		if (raw_dev == nullptr || raw_queue == nullptr) {
-			shutdown();
-			return -ENODEV;
+		if (shared_rt_ != nullptr) {
+			if (!shared_rt_->ready())
+				return -ENODEV;
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<MetalRuntime>();
+			MetalRuntimeConfig rcfg;
+			rcfg.residency_label = "cinder-audio-vlm";
+			const int crc = owned_rt_->init(rcfg);
+			if (crc != 0) {
+				owned_rt_.reset();
+				return crc;
+			}
+			rt_ = owned_rt_.get();
 		}
+		int rc = 0;
 		@autoreleasepool {
-			device_ = [static_cast<id<MTLDevice>>(raw_dev) retain];
-			queue_ = [static_cast<id<MTLCommandQueue>>(raw_queue) retain];
-			dummy_ = [device_ newBufferWithLength:64u
-						      options:MTLResourceStorageModeShared];
+			dummy_ = rt_->alloc_shared_buffer(64u);
 			if (dummy_ == nil) {
 				rc = -ENOMEM;
 			} else {
 				std::memset([dummy_ contents], 0, 64u);
-				rc = load_library();
-				if (rc == 0)
-					rc = build_pipelines();
+				rc = build_pipelines();
 			}
 		}
 		if (rc != 0)
@@ -412,6 +414,7 @@ private:
 
 	void shutdown()
 	{
+		unload();
 		@autoreleasepool {
 			release_pso(psos_.conv2d);
 			release_pso(psos_.flatten);
@@ -425,82 +428,17 @@ private:
 			release_pso(psos_.full_mha);
 			release_pso(psos_.avgpool);
 			release_buf(dummy_);
-			if (library_ != nil) {
-				[library_ release];
-				library_ = nil;
-			}
-			if (queue_ != nil) {
-				[queue_ release];
-				queue_ = nil;
-			}
-			if (device_ != nil) {
-				[device_ release];
-				device_ = nil;
-			}
 		}
-		if (mctx_ != nullptr) {
-			macrdna_metal_ctx_destroy(mctx_);
-			mctx_ = nullptr;
-		}
-	}
-
-	int load_metallib_file(const std::string &path)
-	{
-		NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
-		if (ns_path == nil)
-			return -EINVAL;
-		NSURL *url = [NSURL fileURLWithPath:ns_path];
-		if (url == nil)
-			return -EINVAL;
-		NSError *nserr = nil;
-		library_ = [device_ newLibraryWithURL:url error:&nserr];
-		return library_ == nil ? -EINVAL : 0;
-	}
-
-	int load_library()
-	{
-		for (const auto &p :
-		     engine::metallib_candidates(engine::executable_dir(), "metal_ops.metallib")) {
-			if (::access(p.c_str(), R_OK) == 0 && load_metallib_file(p) == 0)
-				return 0;
-		}
-		NSString *src = [NSString stringWithUTF8String:reinterpret_cast<const char *>(
-								       kEmbeddedMetalOpsSource)];
-		if (src == nil)
-			return -EINVAL;
-		NSError *nserr = nil;
-		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-		opts.languageVersion = MTLLanguageVersion3_1;
-		library_ = [device_ newLibraryWithSource:src options:opts error:&nserr];
-		[opts release];
-		if (library_ == nil) {
-			std::fprintf(stderr,
-			             "MetalAudioVlmBackend: compiling embedded kernels failed: "
-			             "%s\n",
-			             nserr != nil ? [[nserr localizedDescription] UTF8String]
-			                          : "unknown error");
-			return -EINVAL;
-		}
-		return 0;
+		rt_ = nullptr;
+		owned_rt_.reset();
 	}
 
 	id<MTLComputePipelineState> make_pso(const char *name)
 	{
-		NSString *ns_name = [NSString stringWithUTF8String:name];
-		id<MTLFunction> fn = [library_ newFunctionWithName:ns_name];
-		if (fn == nil) {
-			std::fprintf(stderr, "MetalAudioVlmBackend: kernel '%s' not found\n", name);
-			return nil;
-		}
-		NSError *nserr = nil;
-		id<MTLComputePipelineState> pso =
-			[device_ newComputePipelineStateWithFunction:fn error:&nserr];
-		[fn release];
-		if (pso == nil) {
-			std::fprintf(stderr, "MetalAudioVlmBackend: PSO '%s' failed: %s\n", name,
-			             nserr != nil ? [[nserr localizedDescription] UTF8String]
-			                          : "unknown error");
-		}
+		std::string pso_err;
+		id<MTLComputePipelineState> pso = rt_->new_pso(name, &pso_err);
+		if (pso == nil)
+			std::fprintf(stderr, "MetalAudioVlmBackend: %s\n", pso_err.c_str());
 		return pso;
 	}
 
@@ -533,9 +471,7 @@ private:
 
 	id<MTLBuffer> new_shared(size_t bytes)
 	{
-		return [device_
-			newBufferWithLength:static_cast<NSUInteger>(std::max<size_t>(bytes, 16u))
-				    options:MTLResourceStorageModeShared];
+		return rt_->alloc_shared_buffer(std::max<size_t>(bytes, 16u));
 	}
 
 	int upload_f32(const std::vector<float> &v, id<MTLBuffer> &out, bool count_weight = true)
@@ -899,7 +835,7 @@ private:
 	}
 
 	int encode_gemma4(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	                  std::string *err)
+	                  std::string *err, const std::function<void()> &on_heartbeat)
 	{
 		std::vector<float> mel_tf;
 		uint32_t n_frames = 0u;
@@ -970,12 +906,12 @@ private:
 
 			std::memcpy([b_mel contents], mel_tf.data(), mel_tf.size() * sizeof(float));
 
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-			if (cb == nil) {
-				set_err(err, "MetalAudioVlmBackend: commandBuffer failed");
+			MetalCmdBatch cmd(*rt_);
+			id<MTLComputeCommandEncoder> enc = cmd.encoder();
+			if (enc == nil) {
+				set_err(err, "MetalAudioVlmBackend: encoder failed");
 				return -EIO;
 			}
-			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
 			/* 1. Subsampling Conv2d stem */
 			{
@@ -1038,6 +974,24 @@ private:
 
 			/* 2. Conformer blocks */
 			for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+				if (on_heartbeat)
+					on_heartbeat();
+				if (l > 0u && (l % 8u) == 0u) {
+					if (on_heartbeat) {
+						const int frc = cmd.flush(err);
+						if (frc != 0)
+							return frc;
+						on_heartbeat();
+					} else {
+						cmd.commit_step();
+					}
+					enc = cmd.encoder();
+					if (enc == nil) {
+						set_err(err,
+						        "MetalAudioVlmBackend: encoder failed");
+						return -EIO;
+					}
+				}
 				const auto &lw = gemma4_layers_[l];
 
 				/* 2a. FFN1 (Macaron half-step) */
@@ -1121,12 +1075,12 @@ private:
 			enc_gemm(enc, b_x, t2, gemma4_out_proj_, nil, b_mid_proj, 0u, false);
 			enc_gemm(enc, b_mid_proj, t2, gemma4_embed_proj_, nil, b_out, 0u, false);
 
-			[enc endEncoding];
-			[cb commit];
-			[cb waitUntilCompleted];
-			if ([cb status] != MTLCommandBufferStatusCompleted) {
-				set_err(err, "MetalAudioVlmBackend: Gemma 4 command buffer failed");
-				return -EIO;
+			const int frc = cmd.flush(err);
+			if (frc != 0) {
+				if (err && err->empty())
+					set_err(err, "MetalAudioVlmBackend: Gemma 4 command buffer "
+					             "failed");
+				return frc;
 			}
 
 			out.n_tokens = t2;
@@ -1138,7 +1092,7 @@ private:
 	}
 
 	int encode_qwen25_omni(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	                       std::string *err)
+	                       std::string *err, const std::function<void()> &on_heartbeat)
 	{
 		const uint32_t target_frames = std::max<uint32_t>(
 			4u, static_cast<uint32_t>((n_samples + cfg_.hop_length - 1u) /
@@ -1196,12 +1150,12 @@ private:
 			std::memcpy([b_pos contents], pos_emb.data(),
 			            pos_emb.size() * sizeof(float));
 
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-			if (cb == nil) {
-				set_err(err, "MetalAudioVlmBackend: commandBuffer failed");
+			MetalCmdBatch cmd(*rt_);
+			id<MTLComputeCommandEncoder> enc = cmd.encoder();
+			if (enc == nil) {
+				set_err(err, "MetalAudioVlmBackend: encoder failed");
 				return -EIO;
 			}
-			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
 			/* conv1 -> conv2 (+ transpose + sinusoidal pos) */
 			{
@@ -1244,6 +1198,24 @@ private:
 			const float attn_scale =
 				1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
 			for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+				if (on_heartbeat)
+					on_heartbeat();
+				if (l > 0u && (l % 8u) == 0u) {
+					if (on_heartbeat) {
+						const int frc = cmd.flush(err);
+						if (frc != 0)
+							return frc;
+						on_heartbeat();
+					} else {
+						cmd.commit_step();
+					}
+					enc = cmd.encoder();
+					if (enc == nil) {
+						set_err(err,
+						        "MetalAudioVlmBackend: encoder failed");
+						return -EIO;
+					}
+				}
 				const auto &lw = omni_layers_[l];
 				enc_layernorm(enc, b_x, T2, H, lw.ln1_w, lw.ln1_b, b_norm, 1e-5f);
 				enc_gemm(enc, b_norm, T2, lw.q_proj, nil, b_q, 0u, false);
@@ -1282,12 +1254,12 @@ private:
 			enc_gemm(enc, b_pooled, T3, omni_proj1_, nil, b_pm, 2u, false);
 			enc_gemm(enc, b_pm, T3, omni_proj2_, nil, b_out, 0u, false);
 
-			[enc endEncoding];
-			[cb commit];
-			[cb waitUntilCompleted];
-			if ([cb status] != MTLCommandBufferStatusCompleted) {
-				set_err(err, "MetalAudioVlmBackend: Omni command buffer failed");
-				return -EIO;
+			const int frc = cmd.flush(err);
+			if (frc != 0) {
+				if (err && err->empty())
+					set_err(err,
+					        "MetalAudioVlmBackend: Omni command buffer failed");
+				return frc;
 			}
 
 			out.n_tokens = T3;
@@ -1298,10 +1270,9 @@ private:
 		return 0;
 	}
 
-	macrdna_metal_ctx_t *mctx_ = nullptr;
-	id<MTLDevice> device_ = nil;
-	id<MTLCommandQueue> queue_ = nil;
-	id<MTLLibrary> library_ = nil;
+	MetalRuntime *shared_rt_ = nullptr;
+	std::unique_ptr<MetalRuntime> owned_rt_;
+	MetalRuntime *rt_ = nullptr;
 	id<MTLBuffer> dummy_ = nil;
 	AudioVlmPsos psos_{};
 
@@ -1343,9 +1314,9 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<AudioVlmBackend> create_metal_audio_vlm_backend()
+std::unique_ptr<AudioVlmBackend> create_metal_audio_vlm_backend(MetalRuntime *shared_rt)
 {
-	return std::make_unique<MetalAudioVlmBackend>();
+	return std::make_unique<MetalAudioVlmBackend>(shared_rt);
 }
 
 } /* namespace cinder */

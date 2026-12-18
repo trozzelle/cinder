@@ -13,11 +13,10 @@
  */
 #include "kokoro_backend.h"
 
-#include "artifact_paths.h"
-#include "ggml_dequant.h"
 #include "hf_config.h"
-#include "quant_format.h"
+#include "hip_runtime.h"
 #include "tts_backend.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <array>
@@ -25,11 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <random>
@@ -42,18 +37,7 @@ namespace cinder
 namespace
 {
 
-using hipError_t = int;
-using hipModule_t = void *;
 using hipFunction_t = void *;
-using hipStream_t = void *;
-using hipEvent_t = void *;
-
-constexpr hipError_t kHipSuccess = 0;
-constexpr int kHipMemcpyHostToDevice = 1;
-constexpr int kHipMemcpyDeviceToHost = 2;
-constexpr int kHipMemcpyDeviceToDevice = 3;
-constexpr unsigned int kHipStreamNonBlocking = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
 constexpr uint32_t kKokoroMaxLstmHidden = 1024u;
 constexpr uint32_t kKokoroMaxBertHeadDim = 256u;
 constexpr uint32_t kMaxKernelElems = std::numeric_limits<uint32_t>::max() - 255u;
@@ -64,67 +48,13 @@ void set_err(std::string *err, const std::string &msg)
 		*err = msg;
 }
 
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
-}
-
-template <typename FnPtr> bool load_sym(void *dl, const char *name, FnPtr &out)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		std::fprintf(stderr, "HipKokoroBackend: missing symbol '%s'\n", name);
-		out = nullptr;
-		return false;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
-}
-
 /* ---- Host weight materialization (ADR 0002 compliant) ---- */
 
 int materialize_rows(const ModelStore &store, const TensorView &tv, uint64_t rows, uint64_t cols,
                      std::vector<float> &dst, std::string *err)
 {
-	uint64_t total = 0u;
-	if (rows == 0u || cols == 0u || __builtin_mul_overflow(rows, cols, &total) ||
-	    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-	    tv.nelements() != total) {
-		set_err(err, "Kokoro tensor shape mismatch on " + tv.name);
-		return -EINVAL;
-	}
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle;
-	std::string lerr;
-	const int rc = store.materialize_bundle(tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + tv.name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	const int vrc = validate_materialized_weight_bundle(bundle, cols, rows);
-	if (vrc != 0) {
-		set_err(err, "invalid weight bundle on " + tv.name);
-		return vrc;
-	}
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; ++r)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			set_err(err, "non-finite weight in " + tv.name);
-			return -EINVAL;
-		}
-	}
-	return 0;
+	return materialize_f32_rows(store, tv, static_cast<size_t>(rows), static_cast<size_t>(cols),
+	                            dst, err);
 }
 
 int load_1d(const ModelStore &store, const std::string &name, uint64_t expected_len, bool optional,
@@ -143,31 +73,28 @@ int load_1d(const ModelStore &store, const std::string &name, uint64_t expected_
 		return -EINVAL;
 	}
 	if (tv->ndims == 1u)
-		return materialize_rows(store, *tv, 1u, expected_len, dst, err);
+		return materialize_f32_rows(store, *tv, 1u, static_cast<size_t>(expected_len), dst,
+		                            err);
 	if (tv->ndims == 3u && tv->dims[0] == 1u && tv->dims[2] == 1u &&
 	    tv->dims[1] == expected_len)
-		return materialize_rows(store, *tv, expected_len, 1u, dst, err);
+		return materialize_f32_rows(store, *tv, static_cast<size_t>(expected_len), 1u, dst,
+		                            err);
 	if (tv->ndims == 2u && tv->dims[0] == expected_len && tv->dims[1] == 1u)
-		return materialize_rows(store, *tv, 1u, expected_len, dst, err);
-	return materialize_rows(store, *tv, tv->nelements() / tv->dims[0], tv->dims[0], dst, err);
+		return materialize_f32_rows(store, *tv, 1u, static_cast<size_t>(expected_len), dst,
+		                            err);
+	return materialize_f32_rows(store, *tv, static_cast<size_t>(tv->nelements() / tv->dims[0]),
+	                            static_cast<size_t>(tv->dims[0]), dst, err);
 }
 
 int load_2d(const ModelStore &store, const std::string &name, uint64_t rows, uint64_t cols,
             bool optional, std::vector<float> &dst, std::string *err)
 {
-	dst.clear();
-	const TensorView *tv = store.find_tensor(name);
-	if (!tv) {
-		if (optional)
-			return 0;
-		set_err(err, "missing Kokoro tensor: " + name);
-		return -ENOENT;
+	if (optional && !store.find_tensor(name)) {
+		dst.clear();
+		return 0;
 	}
-	if (tv->ndims != 2u || tv->dims[1] != rows || tv->dims[0] != cols) {
-		set_err(err, "Kokoro 2D tensor " + name + " shape mismatch");
-		return -EINVAL;
-	}
-	return materialize_rows(store, *tv, rows, cols, dst, err);
+	return load_f32_2d(store, name, static_cast<size_t>(rows), static_cast<size_t>(cols), dst,
+	                   err);
 }
 
 int load_linear(const ModelStore &store, const std::string &prefix, uint32_t out_dim,
@@ -646,15 +573,17 @@ struct ScratchBuf {
 class HipKokoroBackend final : public KokoroBackend
 {
 public:
-	HipKokoroBackend()
+	explicit HipKokoroBackend(HipRuntime *shared_rt = nullptr,
+	                          const HipRuntimeConfig *rt_cfg = nullptr)
+	    : shared_rt_(shared_rt), has_cfg_(rt_cfg != nullptr)
 	{
-		std::memset(&api_, 0, sizeof(api_));
-		std::memset(&fn_, 0, sizeof(fn_));
+		if (rt_cfg)
+			cfg_rt_ = *rt_cfg;
 	}
 
 	~HipKokoroBackend() override
 	{
-		cleanup();
+		unload();
 	}
 
 	const char *name() const override
@@ -667,9 +596,14 @@ public:
 		return ready_;
 	}
 
+	size_t memory_bytes() const override
+	{
+		return dev_bytes_;
+	}
+
 	int init(const ModelStore &store, const KokoroConfig &cfg, std::string *err) override
 	{
-		cleanup();
+		unload();
 		if (!store.is_open()) {
 			set_err(err, "Kokoro ModelStore is not open");
 			return -EINVAL;
@@ -703,7 +637,7 @@ public:
 		if (rc == 0)
 			rc = upload_weights(hw, cfg, err);
 		if (rc != 0) {
-			cleanup();
+			unload();
 			return rc;
 		}
 
@@ -755,57 +689,33 @@ public:
 	}
 
 private:
-	struct Api {
-		void *dl;
-		hipError_t (*hipInit)(unsigned int);
-		hipError_t (*hipGetDeviceCount)(int *);
-		hipError_t (*hipSetDevice)(int);
-		hipError_t (*hipDeviceGetName)(char *, int, int);
-		hipError_t (*hipMalloc)(void **, size_t);
-		hipError_t (*hipFree)(void *);
-		hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t);
-		hipError_t (*hipModuleLoadData)(hipModule_t *, const void *);
-		hipError_t (*hipModuleUnload)(hipModule_t);
-		hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t, const char *);
-		hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, hipStream_t,
-		                                    void **, void **);
-		hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int);
-		hipError_t (*hipStreamDestroy)(hipStream_t);
-		hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int);
-		hipError_t (*hipEventDestroy)(hipEvent_t);
-		hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t);
-		hipError_t (*hipEventSynchronize)(hipEvent_t);
-	};
-
 	struct Fns {
-		hipFunction_t layernorm_rows;
-		hipFunction_t bidir_attn;
-		hipFunction_t gemm_f32;
-		hipFunction_t transpose;
-		hipFunction_t gelu_new;
-		hipFunction_t layernorm_ct;
-		hipFunction_t conv1d;
-		hipFunction_t conv_t1d;
-		hipFunction_t snake1d;
-		hipFunction_t leaky_relu;
-		hipFunction_t bert_embed;
-		hipFunction_t embed_ct;
-		hipFunction_t bilstm;
-		hipFunction_t adaln_ct;
-		hipFunction_t adain1d_ct;
-		hipFunction_t concat_style;
-		hipFunction_t align_gather;
-		hipFunction_t upsample_2x;
-		hipFunction_t add_scale;
-		hipFunction_t reflect_pad_left1;
-		hipFunction_t add_ct_prefix;
-		hipFunction_t accum_scale;
-		hipFunction_t sine_phase;
-		hipFunction_t sinegen;
-		hipFunction_t stft;
-		hipFunction_t istft_ola;
+		hipFunction_t layernorm_rows = nullptr;
+		hipFunction_t bidir_attn = nullptr;
+		hipFunction_t gemm_f32 = nullptr;
+		hipFunction_t transpose = nullptr;
+		hipFunction_t gelu_new = nullptr;
+		hipFunction_t layernorm_ct = nullptr;
+		hipFunction_t conv1d = nullptr;
+		hipFunction_t conv_t1d = nullptr;
+		hipFunction_t snake1d = nullptr;
+		hipFunction_t leaky_relu = nullptr;
+		hipFunction_t bert_embed = nullptr;
+		hipFunction_t embed_ct = nullptr;
+		hipFunction_t bilstm = nullptr;
+		hipFunction_t adaln_ct = nullptr;
+		hipFunction_t adain1d_ct = nullptr;
+		hipFunction_t concat_style = nullptr;
+		hipFunction_t align_gather = nullptr;
+		hipFunction_t upsample_2x = nullptr;
+		hipFunction_t add_scale = nullptr;
+		hipFunction_t reflect_pad_left1 = nullptr;
+		hipFunction_t add_ct_prefix = nullptr;
+		hipFunction_t accum_scale = nullptr;
+		hipFunction_t sine_phase = nullptr;
+		hipFunction_t sinegen = nullptr;
+		hipFunction_t stft = nullptr;
+		hipFunction_t istft_ola = nullptr;
 	};
 
 	struct Alloc {
@@ -1022,114 +932,28 @@ private:
 		                   1u, 1u, true, is_mlx_conv, hw.gen_conv_post, err);
 	}
 
-	std::string resolve_lib_path() const
-	{
-		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(
-			    engine::hip_lib_candidates(engine::executable_dir()));
-		    !rel.empty()) {
-			return rel;
-		}
-		const char *macrdna_home = std::getenv("MACRDNA_HOME");
-		const char *home = std::getenv("HOME");
-		return engine::first_readable(engine::macrdna_hip_lib_candidates(
-			macrdna_home ? macrdna_home : "", home ? home : ""));
-	}
-
-	std::string resolve_code_path() const
-	{
-		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-			return std::string(env);
-		return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	}
-
 	int init_runtime(std::string *err)
 	{
-		const std::string lib = resolve_lib_path();
-		if (lib.empty()) {
-			set_err(err, "HipKokoroBackend: could not locate libamdhip64.dylib (set "
-			             "CINDER_HIP_LIB)");
-			return -ENODEV;
-		}
-		void *dl = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-		if (!dl) {
-			set_err(err, std::string("HipKokoroBackend: dlopen failed: ") + dlerror());
-			return -ENODEV;
-		}
-		Api a;
-		std::memset(&a, 0, sizeof(a));
-		a.dl = dl;
-		bool ok = true;
-		ok &= load_sym(dl, "hipInit", a.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount", a.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice", a.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName", a.hipDeviceGetName);
-		ok &= load_sym(dl, "hipMalloc", a.hipMalloc);
-		ok &= load_sym(dl, "hipFree", a.hipFree);
-		ok &= load_sym(dl, "hipMemcpyAsync", a.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipModuleLoadData", a.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload", a.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction", a.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel", a.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", a.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy", a.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags", a.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy", a.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord", a.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize", a.hipEventSynchronize);
-		if (!ok) {
-			dlclose(dl);
-			set_err(err, "HipKokoroBackend: HIP runtime missing required symbols");
-			return -ENOSYS;
-		}
-		api_ = a;
-
-		int count = 0;
-		if (api_.hipInit(0u) != kHipSuccess ||
-		    api_.hipGetDeviceCount(&count) != kHipSuccess || count < 1) {
-			set_err(err, "HipKokoroBackend: no HIP device available");
-			return -ENODEV;
-		}
-		if (api_.hipSetDevice(0) != kHipSuccess) {
-			set_err(err, "HipKokoroBackend: hipSetDevice(0) failed");
-			return -EIO;
-		}
-		char dev_name[128];
-		std::memset(dev_name, 0, sizeof(dev_name));
-		(void)api_.hipDeviceGetName(dev_name, static_cast<int>(sizeof(dev_name)), 0);
-		if (api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking) != kHipSuccess ||
-		    !stream_ ||
-		    api_.hipEventCreateWithFlags(&event_, kHipEventDisableTiming) != kHipSuccess ||
-		    !event_) {
-			set_err(err, "HipKokoroBackend: stream / event creation failed");
-			return -EIO;
-		}
-
-		const std::string code = resolve_code_path();
-		if (code.empty()) {
-			set_err(err, "HipKokoroBackend: could not locate r9700_ops.hsaco (set "
-			             "CINDER_HSACO)");
-			return -ENOENT;
-		}
-		std::vector<uint8_t> bytes;
-		if (!read_binary_file(code, bytes)) {
-			set_err(err, "HipKokoroBackend: failed reading code object '" + code + "'");
-			return -ENOENT;
-		}
-		const bool is_elf = bytes.size() >= 64u && bytes[0] == 0x7Fu && bytes[1] == 'E' &&
-		                    bytes[2] == 'L' && bytes[3] == 'F';
-		const bool is_bundle =
-			bytes.size() >= 64u &&
-			std::memcmp(bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		if (!is_elf && !is_bundle) {
-			set_err(err,
-			        "HipKokoroBackend: invalid code-object header in '" + code + "'");
-			return -EINVAL;
-		}
-		if (api_.hipModuleLoadData(&module_, bytes.data()) != kHipSuccess || !module_) {
-			set_err(err, "HipKokoroBackend: module load failed for '" + code + "'");
-			return -EINVAL;
+		if (shared_rt_) {
+			if (!shared_rt_->ready()) {
+				set_err(err, "HipKokoroBackend: borrowed HipRuntime not ready");
+				return -ENODEV;
+			}
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<HipRuntime>();
+			HipRuntimeConfig cfg;
+			if (has_cfg_) {
+				cfg = cfg_rt_;
+			} else {
+				cfg.require_memset = false;
+			}
+			const int rc = owned_rt_->init(cfg, err);
+			if (rc != 0) {
+				owned_rt_.reset();
+				return rc;
+			}
+			rt_ = owned_rt_.get();
 		}
 
 		struct Spec {
@@ -1166,37 +990,27 @@ private:
 		};
 		for (const auto &spec : kSpecs) {
 			hipFunction_t &fn = fn_.*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess ||
-			    !fn) {
-				set_err(err,
-				        std::string(
-						"HipKokoroBackend: code object missing kernel '") +
-				                spec.name + "'");
-				return -EINVAL;
-			}
+			const int rc = rt_->get_function(spec.name, &fn, err);
+			if (rc != 0)
+				return rc;
 		}
 		return 0;
 	}
 
 	int sync() const
 	{
-		if (!stream_ || !event_)
-			return -ENODEV;
-		if (api_.hipEventRecord(event_, stream_) != kHipSuccess ||
-		    api_.hipEventSynchronize(event_) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_ ? rt_->sync_stream(nullptr, nullptr) : -ENODEV;
 	}
 
 	void *alloc_dev(size_t bytes)
 	{
-		if (bytes == 0u)
+		if (bytes == 0u || !rt_)
 			return nullptr;
 		void *p = nullptr;
-		if (api_.hipMalloc(&p, bytes) != kHipSuccess || !p)
+		if (rt_->malloc_device(&p, bytes, nullptr) != 0 || !p)
 			return nullptr;
 		allocs_.push_back({p, bytes});
+		dev_bytes_ += bytes;
 		return p;
 	}
 
@@ -1206,19 +1020,27 @@ private:
 			return;
 		for (size_t i = 0u; i < allocs_.size(); ++i) {
 			if (allocs_[i].p == p) {
+				dev_bytes_ -= allocs_[i].bytes;
 				allocs_.erase(allocs_.begin() + static_cast<ptrdiff_t>(i));
 				break;
 			}
 		}
-		(void)api_.hipFree(p);
-		p = nullptr;
+		if (rt_ && rt_->ready())
+			rt_->free_device(p);
+		else
+			p = nullptr;
 	}
 
 	void free_all_device()
 	{
-		for (const auto &a : allocs_)
-			(void)api_.hipFree(a.p);
+		if (rt_ && rt_->ready()) {
+			for (const auto &a : allocs_) {
+				void *p = a.p;
+				rt_->free_device(p);
+			}
+		}
 		allocs_.clear();
+		dev_bytes_ = 0u;
 	}
 
 	void reset_scratch(ScratchBuf &b)
@@ -1227,25 +1049,15 @@ private:
 		b.cap = 0u;
 	}
 
-	void cleanup()
+public:
+	void unload() override
 	{
-		if (api_.dl) {
-			if (stream_ && event_)
-				(void)sync();
-			free_all_device();
-			if (module_)
-				(void)api_.hipModuleUnload(module_);
-			if (event_)
-				(void)api_.hipEventDestroy(event_);
-			if (stream_)
-				(void)api_.hipStreamDestroy(stream_);
-			dlclose(api_.dl);
-		}
-		std::memset(&api_, 0, sizeof(api_));
-		std::memset(&fn_, 0, sizeof(fn_));
-		module_ = nullptr;
-		event_ = nullptr;
-		stream_ = nullptr;
+		if (rt_ && rt_->ready())
+			(void)sync();
+		free_all_device();
+		rt_ = nullptr;
+		owned_rt_.reset();
+		fn_ = Fns{};
 		cfg_ = KokoroConfig{};
 		ready_ = false;
 
@@ -1356,17 +1168,13 @@ private:
 		reset_scratch(d_pcm_);
 		host_align_scratch_.clear();
 		host_noise_scratch_.clear();
+		dev_bytes_ = 0u;
 	}
 
+private:
 	int upload(void *dst, const void *src, size_t bytes)
 	{
-		if (bytes == 0u)
-			return 0;
-		if (api_.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream_) !=
-		    kHipSuccess) {
-			return -EIO;
-		}
-		return sync();
+		return rt_ ? rt_->copy_h2d_chunked(dst, src, bytes, nullptr, nullptr) : -ENODEV;
 	}
 
 	int upload_vec_f32(const std::vector<float> &v, DevVec &out, std::string *err,
@@ -1691,12 +1499,10 @@ private:
 	int launch(hipFunction_t fn, unsigned int gx, unsigned int gy, unsigned int bx,
 	           Args... args)
 	{
+		if (!rt_)
+			return -ENODEV;
 		void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
-		if (api_.hipModuleLaunchKernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, stream_, params,
-		                               nullptr) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_->launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, params, nullptr, nullptr);
 	}
 
 	static unsigned int blocks_for(uint64_t n)
@@ -1962,12 +1768,9 @@ private:
 			return rc;
 		}
 
-		if (api_.hipMemcpyAsync(d_ids_.p, input_ids,
-		                        static_cast<size_t>(T) * sizeof(int32_t),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess ||
-		    api_.hipMemcpyAsync(d_style_.p, ref_style,
-		                        static_cast<size_t>(2u * S) * sizeof(float),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
+		if (upload(d_ids_.p, input_ids, static_cast<size_t>(T) * sizeof(int32_t)) != 0 ||
+		    upload(d_style_.p, ref_style, static_cast<size_t>(2u * S) * sizeof(float)) !=
+		            0) {
 			set_err(err, "HipKokoroBackend: input/style upload failed");
 			return -EIO;
 		}
@@ -2070,9 +1873,8 @@ private:
 
 		/* ---- 3. ProsodyPredictor (Duration) ---- */
 		if (rc == 0 &&
-		    api_.hipMemcpyAsync(d_d_enc_.p, d_d_en_.p,
-		                        static_cast<size_t>(H) * T * sizeof(float),
-		                        kHipMemcpyDeviceToDevice, stream_) != kHipSuccess) {
+		    rt_->copy_d2d(d_d_enc_.p, d_d_en_.p, static_cast<size_t>(H) * T * sizeof(float),
+		                  nullptr, nullptr) != 0) {
 			rc = -EIO;
 		}
 		for (uint32_t i = 0u; rc == 0 && i < 3u; ++i) {
@@ -2098,16 +1900,10 @@ private:
 		}
 
 		std::vector<float> host_dur_logits(static_cast<size_t>(T) * cfg_.max_dur);
-		if (api_.hipMemcpyAsync(host_dur_logits.data(), d_dur_logits_.p,
-		                        host_dur_logits.size() * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(host_dur_logits.data(), d_dur_logits_.p,
+		                  host_dur_logits.size() * sizeof(float), nullptr, nullptr) != 0) {
 			set_err(err, "HipKokoroBackend: duration logits D2H failed");
 			return -EIO;
-		}
-		rc = sync();
-		if (rc != 0) {
-			set_err(err, "HipKokoroBackend: duration sync failed");
-			return rc;
 		}
 
 		std::vector<uint32_t> pred_dur(T, 1u);
@@ -2260,9 +2056,8 @@ private:
 			return rc;
 		}
 
-		if (api_.hipMemcpyAsync(d_align_src_.p, host_align_scratch_.data(),
-		                        static_cast<size_t>(t_aln) * sizeof(uint32_t),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
+		if (upload(d_align_src_.p, host_align_scratch_.data(),
+		           static_cast<size_t>(t_aln) * sizeof(uint32_t)) != 0) {
 			set_err(err, "HipKokoroBackend: align map upload failed");
 			return -EIO;
 		}
@@ -2282,9 +2077,9 @@ private:
 		                            uint32_t &t_curve) -> int {
 			ScratchBuf *cur = &d_curve_a_;
 			ScratchBuf *nxt = &d_curve_b_;
-			if (api_.hipMemcpyAsync(cur->p, d_shared_out_.p,
-			                        static_cast<size_t>(H) * t_aln * sizeof(float),
-			                        kHipMemcpyDeviceToDevice, stream_) != kHipSuccess) {
+			if (rt_->copy_d2d(cur->p, d_shared_out_.p,
+			                  static_cast<size_t>(H) * t_aln * sizeof(float), nullptr,
+			                  nullptr) != 0) {
 				return -EIO;
 			}
 			uint32_t t_c = t_aln;
@@ -2325,12 +2120,9 @@ private:
 			const size_t ba = static_cast<size_t>(ca) * t_len * sizeof(float);
 			const size_t bb = static_cast<size_t>(cb) * t_len * sizeof(float);
 			const size_t bc = static_cast<size_t>(cc) * t_len * sizeof(float);
-			if (api_.hipMemcpyAsync(p, a, ba, kHipMemcpyDeviceToDevice, stream_) !=
-			            kHipSuccess ||
-			    api_.hipMemcpyAsync(p + ba, b, bb, kHipMemcpyDeviceToDevice, stream_) !=
-			            kHipSuccess ||
-			    api_.hipMemcpyAsync(p + ba + bb, c, bc, kHipMemcpyDeviceToDevice,
-			                        stream_) != kHipSuccess) {
+			if (rt_->copy_d2d(p, a, ba, nullptr, nullptr) != 0 ||
+			    rt_->copy_d2d(p + ba, b, bb, nullptr, nullptr) != 0 ||
+			    rt_->copy_d2d(p + ba + bb, c, bc, nullptr, nullptr) != 0) {
 				return -EIO;
 			}
 			return 0;
@@ -2344,14 +2136,10 @@ private:
 			const size_t bb = static_cast<size_t>(cb) * t_len * sizeof(float);
 			const size_t bc = static_cast<size_t>(cc) * t_len * sizeof(float);
 			const size_t bd = static_cast<size_t>(cd) * t_len * sizeof(float);
-			if (api_.hipMemcpyAsync(p, a, ba, kHipMemcpyDeviceToDevice, stream_) !=
-			            kHipSuccess ||
-			    api_.hipMemcpyAsync(p + ba, b, bb, kHipMemcpyDeviceToDevice, stream_) !=
-			            kHipSuccess ||
-			    api_.hipMemcpyAsync(p + ba + bb, c, bc, kHipMemcpyDeviceToDevice,
-			                        stream_) != kHipSuccess ||
-			    api_.hipMemcpyAsync(p + ba + bb + bc, d, bd, kHipMemcpyDeviceToDevice,
-			                        stream_) != kHipSuccess) {
+			if (rt_->copy_d2d(p, a, ba, nullptr, nullptr) != 0 ||
+			    rt_->copy_d2d(p + ba, b, bb, nullptr, nullptr) != 0 ||
+			    rt_->copy_d2d(p + ba + bb, c, bc, nullptr, nullptr) != 0 ||
+			    rt_->copy_d2d(p + ba + bb + bc, d, bd, nullptr, nullptr) != 0) {
 				return -EIO;
 			}
 			return 0;
@@ -2389,9 +2177,8 @@ private:
 			std::normal_distribution<float> norm_dist(0.0f, 1.0f);
 			for (size_t i = 0u; i < n_noise; ++i)
 				host_noise_scratch_[i] = norm_dist(rng);
-			if (api_.hipMemcpyAsync(d_noise_9_.p, host_noise_scratch_.data(),
-			                        n_noise * sizeof(float), kHipMemcpyHostToDevice,
-			                        stream_) != kHipSuccess) {
+			if (upload(d_noise_9_.p, host_noise_scratch_.data(),
+			           n_noise * sizeof(float)) != 0) {
 				rc = -EIO;
 			}
 			noise_ptr = d_noise_9_.p;
@@ -2422,10 +2209,9 @@ private:
 		ScratchBuf *cur_gx = &d_gen_a_;
 		ScratchBuf *nxt_gx = &d_gen_b_;
 		ScratchBuf *gx_sum = &d_gen_xs_sum_;
-		if (rc == 0 &&
-		    api_.hipMemcpyAsync(cur_gx->p, cur_dec->p,
-		                        static_cast<size_t>(up_init) * t_dec * sizeof(float),
-		                        kHipMemcpyDeviceToDevice, stream_) != kHipSuccess) {
+		if (rc == 0 && rt_->copy_d2d(cur_gx->p, cur_dec->p,
+		                             static_cast<size_t>(up_init) * t_dec * sizeof(float),
+		                             nullptr, nullptr) != 0) {
 			rc = -EIO;
 		}
 
@@ -2474,9 +2260,9 @@ private:
 			const float inv_r = 1.0f / static_cast<float>(n_res_k);
 			const uint64_t rb_elems = static_cast<uint64_t>(ch_cur) * t_gx;
 			for (size_t j = 0u; rc == 0 && j < n_res_k; ++j) {
-				if (api_.hipMemcpyAsync(
-					    d_gen_rb_x_.p, cur_gx->p, rb_elems * sizeof(float),
-					    kHipMemcpyDeviceToDevice, stream_) != kHipSuccess) {
+				if (rt_->copy_d2d(d_gen_rb_x_.p, cur_gx->p,
+				                  rb_elems * sizeof(float), nullptr,
+				                  nullptr) != 0) {
 					rc = -EIO;
 					break;
 				}
@@ -2519,24 +2305,26 @@ private:
 		}
 
 		out_pcm_24k.resize(out_len);
-		if (api_.hipMemcpyAsync(out_pcm_24k.data(), d_pcm_.p,
-		                        static_cast<size_t>(out_len) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_pcm_24k.data(), d_pcm_.p,
+		                  static_cast<size_t>(out_len) * sizeof(float), nullptr,
+		                  nullptr) != 0) {
 			set_err(err, "HipKokoroBackend: PCM D2H copy failed");
 			return -EIO;
 		}
 		return 0;
 	}
 
-	Api api_;
-	hipModule_t module_ = nullptr;
-	hipStream_t stream_ = nullptr;
-	hipEvent_t event_ = nullptr;
+	HipRuntime *shared_rt_ = nullptr;
+	bool has_cfg_ = false;
+	HipRuntimeConfig cfg_rt_{};
+	std::unique_ptr<HipRuntime> owned_rt_;
+	HipRuntime *rt_ = nullptr;
 	Fns fn_;
 
 	KokoroConfig cfg_;
 	bool ready_ = false;
 	std::vector<Alloc> allocs_;
+	size_t dev_bytes_ = 0u;
 
 	DevVec bert_word_emb_;
 	DevVec bert_pos_emb_;
@@ -2646,9 +2434,10 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<KokoroBackend> create_hip_kokoro_backend()
+std::unique_ptr<KokoroBackend> create_hip_kokoro_backend(HipRuntime *shared_rt,
+                                                         const HipRuntimeConfig *rt_cfg)
 {
-	return std::make_unique<HipKokoroBackend>();
+	return std::make_unique<HipKokoroBackend>(shared_rt, rt_cfg);
 }
 
 } /* namespace cinder */

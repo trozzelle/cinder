@@ -12,10 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include <macrdna/metal.h>
-
-#include "artifact_paths.h"
-#include "metal_ops_embedded.inc"
+#include "metal_runtime.h"
 #include "whisper_backend.h"
 
 #include <algorithm>
@@ -110,14 +107,6 @@ void set_err(std::string *err, const std::string &msg)
 		*err = msg;
 }
 
-inline void release_buf(id<MTLBuffer> &b)
-{
-	if (b != nil) {
-		[b release];
-		b = nil;
-	}
-}
-
 inline void release_pso(id<MTLComputePipelineState> &p)
 {
 	if (p != nil) {
@@ -175,80 +164,13 @@ struct WhisperPsos {
 	id<MTLComputePipelineState> mha = nil;
 };
 
-class Cmd
-{
-public:
-	explicit Cmd(id<MTLCommandQueue> q) : queue_(q) {}
-	~Cmd()
-	{
-		if (enc_ != nil)
-			[enc_ endEncoding];
-		enc_ = nil;
-		if (!cbs_.empty())
-			[cbs_.back() waitUntilCompleted];
-	}
-
-	id<MTLComputeCommandEncoder> begin()
-	{
-		if (enc_ != nil)
-			return enc_;
-		id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-		if (cb == nil)
-			return nil;
-		enc_ = [cb computeCommandEncoder];
-		if (enc_ == nil)
-			return nil;
-		cur_ = cb;
-		return enc_;
-	}
-
-	void flush()
-	{
-		if (enc_ == nil)
-			return;
-		[enc_ endEncoding];
-		enc_ = nil;
-		[cur_ commit];
-		cbs_.push_back(cur_);
-		cur_ = nil;
-	}
-
-	int finish()
-	{
-		flush();
-		int rc = 0;
-		for (id<MTLCommandBuffer> cb : cbs_) {
-			[cb waitUntilCompleted];
-			if ([cb status] != MTLCommandBufferStatusCompleted) {
-				NSError *e = [cb error];
-				std::fprintf(stderr,
-				             "MetalWhisperBackend: command buffer failed "
-				             "(status=%lu): %s\n",
-				             static_cast<unsigned long>([cb status]),
-				             e != nil ? [[e localizedDescription] UTF8String]
-				                      : "unknown error");
-				rc = -EIO;
-			}
-		}
-		cbs_.clear();
-		return rc;
-	}
-
-private:
-	id<MTLCommandQueue> queue_ = nil;
-	id<MTLCommandBuffer> cur_ = nil;
-	id<MTLComputeCommandEncoder> enc_ = nil;
-	std::vector<id<MTLCommandBuffer>> cbs_;
-};
-
 class MetalWhisperBackend final : public WhisperBackend
 {
 public:
-	MetalWhisperBackend() = default;
+	explicit MetalWhisperBackend(MetalRuntime *shared_rt = nullptr) : shared_rt_(shared_rt) {}
 
 	~MetalWhisperBackend() override
 	{
-		unload();
 		shutdown();
 	}
 
@@ -257,30 +179,32 @@ public:
 
 	int init_device()
 	{
-		if (mctx_ != nullptr)
+		if (rt_ != nullptr)
 			return 0;
-		int rc = macrdna_metal_ctx_create(&mctx_);
-		if (rc != 0 || mctx_ == nullptr)
-			return rc != 0 ? rc : -ENODEV;
-		void *raw_dev = macrdna_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
-		if (raw_dev == nullptr || raw_queue == nullptr) {
-			shutdown();
-			return -ENODEV;
+		if (shared_rt_ != nullptr) {
+			if (!shared_rt_->ready())
+				return -ENODEV;
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<MetalRuntime>();
+			MetalRuntimeConfig rcfg;
+			rcfg.residency_label = "cinder-whisper";
+			const int crc = owned_rt_->init(rcfg);
+			if (crc != 0) {
+				owned_rt_.reset();
+				return crc;
+			}
+			rt_ = owned_rt_.get();
 		}
 
+		int rc = 0;
 		@autoreleasepool {
-			device_ = [static_cast<id<MTLDevice>>(raw_dev) retain];
-			queue_ = [static_cast<id<MTLCommandQueue>>(raw_queue) retain];
-			dummy_ = [device_ newBufferWithLength:64u
-						      options:MTLResourceStorageModeShared];
+			dummy_ = rt_->alloc_shared_buffer(64u);
 			if (dummy_ == nil) {
 				rc = -ENOMEM;
 			} else {
 				std::memset([dummy_ contents], 0, 64u);
-				rc = load_library();
-				if (rc == 0)
-					rc = build_pipelines();
+				rc = build_pipelines();
 			}
 		}
 		if (rc != 0)
@@ -291,6 +215,11 @@ public:
 	const char *name() const override
 	{
 		return "metal";
+	}
+
+	size_t memory_bytes() const override
+	{
+		return initialized_ ? mem_bytes_ : 0u;
 	}
 
 	int init(const ModelStore &store, const WhisperConfig &cfg, std::string *err) override
@@ -361,8 +290,8 @@ public:
 			std::memcpy([mel_buf_ contents], mel,
 			            static_cast<size_t>(n_mels) * n_frames * sizeof(float));
 
-			Cmd cmd(queue_);
-			id<MTLComputeCommandEncoder> enc = cmd.begin();
+			MetalCmdBatch cmd(*rt_);
+			id<MTLComputeCommandEncoder> enc = cmd.encoder();
 			if (enc == nil)
 				return -EIO;
 
@@ -376,8 +305,8 @@ public:
 			const uint32_t hdim = cfg_.encoder_head_dim();
 			for (uint32_t l = 0u; l < cfg_.encoder_layers; ++l) {
 				if (l > 0u && (l % kLayersPerCommandBuffer) == 0u) {
-					cmd.flush();
-					enc = cmd.begin();
+					cmd.commit_step();
+					enc = cmd.encoder();
 					if (enc == nil)
 						return -EIO;
 				}
@@ -406,8 +335,8 @@ public:
 
 			for (uint32_t l = 0u; l < cfg_.decoder_layers; ++l) {
 				if (l > 0u && (l % kLayersPerCommandBuffer) == 0u) {
-					cmd.flush();
-					enc = cmd.begin();
+					cmd.commit_step();
+					enc = cmd.encoder();
 					if (enc == nil)
 						return -EIO;
 				}
@@ -417,9 +346,11 @@ public:
 				                cross_v_[l], c2_len, false, false);
 			}
 
-			rc = cmd.finish();
+			rc = cmd.flush(err);
 			if (rc != 0) {
-				set_err(err, "Metal Whisper encode_mel command buffer failed");
+				if (err && err->empty())
+					set_err(err,
+					        "Metal Whisper encode_mel command buffer failed");
 				return rc;
 			}
 			enc_frames_ = c2_len;
@@ -477,8 +408,8 @@ public:
 			const NSUInteger kv_byte_off =
 				static_cast<NSUInteger>(start_pos) * d * sizeof(float);
 
-			Cmd cmd(queue_);
-			id<MTLComputeCommandEncoder> enc = cmd.begin();
+			MetalCmdBatch cmd(*rt_);
+			id<MTLComputeCommandEncoder> enc = cmd.encoder();
 			if (enc == nil)
 				return -EIO;
 
@@ -487,8 +418,8 @@ public:
 
 			for (uint32_t l = 0u; l < cfg_.decoder_layers; ++l) {
 				if (l > 0u && (l % kLayersPerCommandBuffer) == 0u) {
-					cmd.flush();
-					enc = cmd.begin();
+					cmd.commit_step();
+					enc = cmd.encoder();
 					if (enc == nil)
 						return -EIO;
 				}
@@ -533,9 +464,11 @@ public:
 			dispatch_linear(enc, dec_last_norm_, lm_head_, dec_logits_, 1u, false,
 			                false);
 
-			const int rc = cmd.finish();
+			const int rc = cmd.flush(err);
 			if (rc != 0) {
-				set_err(err, "Metal Whisper decode_tokens command buffer failed");
+				if (err && err->empty())
+					set_err(err, "Metal Whisper decode_tokens command buffer "
+					             "failed");
 				return rc;
 			}
 
@@ -558,63 +491,31 @@ public:
 		return 0;
 	}
 
-private:
-	int load_metallib_file(const std::string &path)
+	void unload() override
 	{
-		NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
-		if (ns_path == nil)
-			return -EINVAL;
-		NSURL *url = [NSURL fileURLWithPath:ns_path];
-		if (url == nil)
-			return -EINVAL;
-		NSError *nserr = nil;
-		library_ = [device_ newLibraryWithURL:url error:&nserr];
-		return library_ == nil ? -EINVAL : 0;
+		unload_impl();
 	}
 
-	int load_library()
+private:
+	void release_buf(id<MTLBuffer> &b)
 	{
-		for (const auto &p :
-		     engine::metallib_candidates(engine::executable_dir(), "metal_ops.metallib")) {
-			if (::access(p.c_str(), R_OK) == 0 && load_metallib_file(p) == 0)
-				return 0;
+		if (b == nil)
+			return;
+		mem_bytes_ -= std::min(mem_bytes_, static_cast<size_t>([b length]));
+		if (rt_ != nullptr) {
+			rt_->release_buffer(b);
+		} else {
+			[b release];
+			b = nil;
 		}
-		NSString *src = [NSString stringWithUTF8String:reinterpret_cast<const char *>(
-								       kEmbeddedMetalOpsSource)];
-		if (src == nil)
-			return -EINVAL;
-		NSError *nserr = nil;
-		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-		opts.languageVersion = MTLLanguageVersion3_1;
-		library_ = [device_ newLibraryWithSource:src options:opts error:&nserr];
-		[opts release];
-		if (library_ == nil) {
-			std::fprintf(stderr,
-			             "MetalWhisperBackend: compiling embedded kernels failed: %s\n",
-			             nserr != nil ? [[nserr localizedDescription] UTF8String]
-			                          : "unknown error");
-			return -EINVAL;
-		}
-		return 0;
 	}
 
 	id<MTLComputePipelineState> make_pso(const char *name)
 	{
-		NSString *ns_name = [NSString stringWithUTF8String:name];
-		id<MTLFunction> fn = [library_ newFunctionWithName:ns_name];
-		if (fn == nil) {
-			std::fprintf(stderr, "MetalWhisperBackend: kernel '%s' not found\n", name);
-			return nil;
-		}
-		NSError *nserr = nil;
-		id<MTLComputePipelineState> pso =
-			[device_ newComputePipelineStateWithFunction:fn error:&nserr];
-		[fn release];
-		if (pso == nil) {
-			std::fprintf(stderr, "MetalWhisperBackend: PSO '%s' failed: %s\n", name,
-			             nserr != nil ? [[nserr localizedDescription] UTF8String]
-			                          : "unknown error");
-		}
+		std::string pso_err;
+		id<MTLComputePipelineState> pso = rt_->new_pso(name, &pso_err);
+		if (pso == nil)
+			std::fprintf(stderr, "MetalWhisperBackend: %s\n", pso_err.c_str());
 		return pso;
 	}
 
@@ -643,19 +544,21 @@ private:
 
 	id<MTLBuffer> new_shared(size_t bytes)
 	{
-		return [device_
-			newBufferWithLength:static_cast<NSUInteger>(std::max<size_t>(bytes, 16u))
-				    options:MTLResourceStorageModeShared];
+		id<MTLBuffer> b = rt_->alloc_shared_buffer(std::max<size_t>(bytes, 16u));
+		if (b != nil)
+			mem_bytes_ += static_cast<size_t>([b length]);
+		return b;
 	}
 
 	int upload_f32(const std::vector<float> &v, id<MTLBuffer> &out)
 	{
 		if (v.empty())
 			return 0;
-		out = [device_ newBufferWithBytes:v.data()
-					   length:static_cast<NSUInteger>(v.size() * sizeof(float))
-					  options:MTLResourceStorageModeShared];
-		return out == nil ? -ENOMEM : 0;
+		out = rt_->alloc_shared_buffer(v.size() * sizeof(float), v.data());
+		if (out == nil)
+			return -ENOMEM;
+		mem_bytes_ += static_cast<size_t>([out length]);
+		return 0;
 	}
 
 	int upload_f16(const std::vector<float> &v, id<MTLBuffer> &out)
@@ -874,7 +777,7 @@ private:
 		cap_enc_frames_ = 0u;
 	}
 
-	void unload()
+	void unload_impl()
 	{
 		@autoreleasepool {
 			release_enc_scratch();
@@ -938,11 +841,13 @@ private:
 			lm_head_ = DevLinear{};
 		}
 		enc_frames_ = 0u;
+		mem_bytes_ = 0u;
 		initialized_ = false;
 	}
 
 	void shutdown()
 	{
+		unload_impl();
 		@autoreleasepool {
 			id<MTLComputePipelineState> *all[] = {
 				&psos_.conv1d,       &psos_.transpose_add_pos,
@@ -952,24 +857,15 @@ private:
 			};
 			for (auto *p : all)
 				release_pso(*p);
-			release_buf(dummy_);
-			if (library_ != nil) {
-				[library_ release];
-				library_ = nil;
-			}
-			if (queue_ != nil) {
-				[queue_ release];
-				queue_ = nil;
-			}
-			if (device_ != nil) {
-				[device_ release];
-				device_ = nil;
+			if (rt_ != nullptr)
+				rt_->release_buffer(dummy_);
+			else if (dummy_ != nil) {
+				[dummy_ release];
+				dummy_ = nil;
 			}
 		}
-		if (mctx_ != nullptr) {
-			macrdna_metal_ctx_destroy(mctx_);
-			mctx_ = nullptr;
-		}
+		rt_ = nullptr;
+		owned_rt_.reset();
 	}
 
 	/* ---------------------------------------------------------------- */
@@ -1113,15 +1009,15 @@ private:
 			threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
 
-	macrdna_metal_ctx_t *mctx_ = nullptr;
-	id<MTLDevice> device_ = nil;
-	id<MTLCommandQueue> queue_ = nil;
-	id<MTLLibrary> library_ = nil;
+	MetalRuntime *shared_rt_ = nullptr;
+	std::unique_ptr<MetalRuntime> owned_rt_;
+	MetalRuntime *rt_ = nullptr;
 	id<MTLBuffer> dummy_ = nil;
 	WhisperPsos psos_{};
 
 	WhisperConfig cfg_{};
 	bool initialized_ = false;
+	size_t mem_bytes_ = 0u;
 	uint32_t enc_frames_ = 0u;
 
 	id<MTLBuffer> conv1_w_ = nil;
@@ -1169,9 +1065,9 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<WhisperBackend> create_metal_whisper_backend()
+std::unique_ptr<WhisperBackend> create_metal_whisper_backend(MetalRuntime *shared_rt)
 {
-	auto backend = std::make_unique<MetalWhisperBackend>();
+	auto backend = std::make_unique<MetalWhisperBackend>(shared_rt);
 	if (backend->init_device() != 0)
 		return nullptr;
 	return backend;

@@ -11,6 +11,7 @@
 #include "hf_config.h"
 #include "quant_format.h"
 #include "safetensors_hf.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <array>
@@ -83,85 +84,21 @@ inline float silu_f32(float x)
 
 /* ---- ModelStore (talker.*) dequantization helpers ---- */
 
-int materialize_and_dequant_rows(const ModelStore &store, const TensorView &tv, uint64_t rows,
-                                 uint64_t cols, std::vector<float> &dst, std::string *err)
-{
-	uint64_t total = 0u;
-	if (rows == 0u || cols == 0u || __builtin_mul_overflow(rows, cols, &total) ||
-	    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-		set_err(err, "qwen3-tts tensor " + tv.name + " element count overflow");
-		return -EINVAL;
-	}
-
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle;
-	std::string lerr;
-	const int rc = store.materialize_bundle(tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + tv.name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	const int vrc = validate_materialized_weight_bundle(bundle, cols, rows);
-	if (vrc != 0) {
-		set_err(err, "invalid weight bundle layout on " + tv.name);
-		return vrc;
-	}
-
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; ++r)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			set_err(err, "qwen3-tts tensor " + tv.name + " contains non-finite values");
-			dst.clear();
-			return -EINVAL;
-		}
-	}
-	return 0;
-}
-
 int load_store_1d(const ModelStore &store, const std::string &name, uint64_t expected_len,
                   bool optional, std::vector<float> &dst, std::string *err)
 {
-	dst.clear();
-	const TensorView *tv = store.find_tensor(name);
-	if (!tv) {
-		if (optional)
-			return 0;
-		set_err(err, "missing qwen3-tts tensor: " + name);
-		return -ENOENT;
-	}
-	if (tv->ndims != 1u || tv->dims[0] != expected_len) {
-		set_err(err, "qwen3-tts 1D tensor " + name +
-		                     " has unexpected shape (ndims=" + std::to_string(tv->ndims) +
-		                     ", dim0=" + std::to_string(tv->dims[0]) +
-		                     ", expected=" + std::to_string(expected_len) + ")");
-		return -EINVAL;
-	}
-	return materialize_and_dequant_rows(store, *tv, 1u, expected_len, dst, err);
+	return load_f32_1d(store, name, static_cast<size_t>(expected_len), dst, optional, err);
 }
 
 int load_store_2d(const ModelStore &store, const std::string &name, uint64_t expected_rows,
                   uint64_t expected_cols, bool optional, std::vector<float> &dst, std::string *err)
 {
-	dst.clear();
-	const TensorView *tv = store.find_tensor(name);
-	if (!tv) {
-		if (optional)
-			return 0;
-		set_err(err, "missing qwen3-tts tensor: " + name);
-		return -ENOENT;
+	if (optional && !store.find_tensor(name)) {
+		dst.clear();
+		return 0;
 	}
-	if (tv->ndims != 2u || tv->dims[1] != expected_rows || tv->dims[0] != expected_cols) {
-		set_err(err, "qwen3-tts 2D tensor " + name +
-		                     " has unexpected shape (ndims=" + std::to_string(tv->ndims) +
-		                     ", dims=[" + std::to_string(tv->dims[1]) + ", " +
-		                     std::to_string(tv->dims[0]) + "], expected=[" +
-		                     std::to_string(expected_rows) + ", " +
-		                     std::to_string(expected_cols) + "])");
-		return -EINVAL;
-	}
-	return materialize_and_dequant_rows(store, *tv, expected_rows, expected_cols, dst, err);
+	return load_f32_2d(store, name, static_cast<size_t>(expected_rows),
+	                   static_cast<size_t>(expected_cols), dst, err);
 }
 
 [[maybe_unused]] int load_store_3d(const ModelStore &store, const std::string &name, uint64_t d0,
@@ -185,7 +122,8 @@ int load_store_2d(const ModelStore &store, const std::string &name, uint64_t exp
 		set_err(err, "qwen3-tts 3D tensor " + name + " row count overflow");
 		return -EINVAL;
 	}
-	return materialize_and_dequant_rows(store, *tv, rows, d2, dst, err);
+	return materialize_f32_rows(store, *tv, static_cast<size_t>(rows), static_cast<size_t>(d2),
+	                            dst, err);
 }
 
 int load_store_linear(const ModelStore &store, const std::string &prefix, uint32_t out_dim,
@@ -1064,6 +1002,93 @@ public:
 	const char *name() const override
 	{
 		return "cpu";
+	}
+
+	size_t memory_bytes() const override
+	{
+		if (!initialized_)
+			return 0u;
+		size_t n = w_.text_embedding.size() + w_.text_proj_fc1.weight.size() +
+		           w_.text_proj_fc1.bias.size() + w_.text_proj_fc2.weight.size() +
+		           w_.text_proj_fc2.bias.size() + w_.talker_codec_embedding.size() +
+		           w_.talker_norm.size() + w_.talker_codec_head.weight.size() +
+		           w_.talker_codec_head.bias.size() + w_.small_to_mtp_proj.weight.size() +
+		           w_.small_to_mtp_proj.bias.size() + w_.cp_norm.size();
+		auto add_lin = [&n](const TtsLinearF32 &l) {
+			n += l.weight.size() + l.bias.size();
+		};
+		auto add_q3 = [&](const std::vector<TtsQwen3LayerWeights> &layers) {
+			for (const auto &l : layers) {
+				n += l.input_ln.size() + l.post_attn_ln.size() + l.q_norm.size() +
+				     l.k_norm.size() + l.attn_scale.size() + l.mlp_scale.size();
+				add_lin(l.q_proj);
+				add_lin(l.k_proj);
+				add_lin(l.v_proj);
+				add_lin(l.o_proj);
+				add_lin(l.gate_proj);
+				add_lin(l.up_proj);
+				add_lin(l.down_proj);
+			}
+		};
+		for (const auto &v : w_.cp_codec_embeddings)
+			n += v.size();
+		add_q3(w_.talker_layers);
+		add_q3(w_.cp_layers);
+		for (const auto &h : w_.cp_lm_heads)
+			add_lin(h);
+		const auto &dec = w_.decoder;
+		n += dec.rvq_first_codebook.size() + dec.pre_conv.weight.size() +
+		     dec.pre_conv.bias.size() + dec.pre_tf_norm.size() +
+		     dec.dec_in_conv.weight.size() + dec.dec_in_conv.bias.size() +
+		     dec.dec_out_snake.alpha.size() + dec.dec_out_snake.beta.size() +
+		     dec.dec_out_conv.weight.size() + dec.dec_out_conv.bias.size();
+		add_lin(dec.rvq_first_out_proj);
+		for (const auto &v : dec.rvq_rest_codebooks)
+			n += v.size();
+		add_lin(dec.rvq_rest_out_proj);
+		add_lin(dec.pre_tf_in_proj);
+		add_q3(dec.pre_tf_layers);
+		add_lin(dec.pre_tf_out_proj);
+		for (const auto &u : dec.upsample) {
+			n += u.conv_t.weight.size() + u.conv_t.bias.size() +
+			     u.convnext.dwconv.weight.size() + u.convnext.dwconv.bias.size() +
+			     u.convnext.norm_w.size() + u.convnext.norm_b.size() +
+			     u.convnext.gamma.size();
+			add_lin(u.convnext.pwconv1);
+			add_lin(u.convnext.pwconv2);
+		}
+		for (const auto &b : dec.dec_blocks) {
+			n += b.snake.alpha.size() + b.snake.beta.size() + b.conv_t.weight.size() +
+			     b.conv_t.bias.size();
+			for (const auto &r : b.res_units) {
+				n += r.act1.alpha.size() + r.act1.beta.size() +
+				     r.conv1.weight.size() + r.conv1.bias.size() +
+				     r.act2.alpha.size() + r.act2.beta.size() +
+				     r.conv2.weight.size() + r.conv2.bias.size();
+			}
+		}
+		for (const auto &v : talker_k_)
+			n += v.size();
+		for (const auto &v : talker_v_)
+			n += v.size();
+		for (const auto &v : cp_k_)
+			n += v.size();
+		for (const auto &v : cp_v_)
+			n += v.size();
+		return n * sizeof(float);
+	}
+
+	void unload() override
+	{
+		initialized_ = false;
+		cfg_ = Qwen3TtsConfig();
+		w_ = TtsHostWeights();
+		talker_k_.clear();
+		talker_v_.clear();
+		talker_kv_cap_ = 0u;
+		talker_kv_len_ = 0u;
+		cp_k_.clear();
+		cp_v_.clear();
 	}
 
 	int init(const ModelStore &store, const Qwen3TtsConfig &cfg, std::string *err) override
