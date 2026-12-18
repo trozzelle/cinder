@@ -6714,6 +6714,578 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 	            cpu_only ? "cpu" : "metal");
 }
 
+class FaultInjectBackend final : public ComputeBackend
+{
+public:
+	explicit FaultInjectBackend(std::unique_ptr<ComputeBackend> inner)
+	    : inner_(std::move(inner))
+	{
+	}
+
+	std::atomic<bool> fail_next_rollback{false};
+	std::atomic<int> rollback_calls{0};
+
+	BackendKind kind() const override
+	{
+		return inner_->kind();
+	}
+	std::string device_name() const override
+	{
+		return inner_->device_name();
+	}
+	uint64_t total_vram_bytes() const override
+	{
+		return inner_->total_vram_bytes();
+	}
+	uint64_t recommended_working_set_bytes() const override
+	{
+		return inner_->recommended_working_set_bytes();
+	}
+	uint64_t max_buffer_length() const override
+	{
+		return inner_->max_buffer_length();
+	}
+	uint32_t max_grouped_moe_prefill_tokens() const override
+	{
+		return inner_->max_grouped_moe_prefill_tokens();
+	}
+	int load_model(const ModelStore &store, const ModelConfig &cfg, uint32_t layer_start,
+	               uint32_t layer_end, bool load_embed, bool load_head,
+	               const ExpertSlice &slice) override
+	{
+		return inner_->load_model(store, cfg, layer_start, layer_end, load_embed, load_head,
+		                          slice);
+	}
+	int alloc_state_paged(const KvPoolConfig &cfg) override
+	{
+		return inner_->alloc_state_paged(cfg);
+	}
+	int grow_kv_pool(uint32_t new_num_blocks) override
+	{
+		return inner_->grow_kv_pool(new_num_blocks);
+	}
+	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
+	{
+		return inner_->can_reserve_batch_kv_blocks(items, n_items);
+	}
+	int reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) override
+	{
+		return inner_->reserve_batch_kv_blocks(items, n_items);
+	}
+	uint32_t count_matching_prefix_blocks(const int32_t *token_ids,
+	                                      uint32_t n_tokens) const override
+	{
+		return inner_->count_matching_prefix_blocks(token_ids, n_tokens);
+	}
+	int match_and_pin_prefix_blocks(uint32_t slot_id, const int32_t *token_ids,
+	                                uint32_t n_tokens, uint32_t &matched_tokens_out) override
+	{
+		return inner_->match_and_pin_prefix_blocks(slot_id, token_ids, n_tokens,
+		                                           matched_tokens_out);
+	}
+	int commit_full_kv_blocks(uint32_t slot_id, const int32_t *all_token_ids,
+	                          uint32_t pos_start, uint32_t n_tokens) override
+	{
+		return inner_->commit_full_kv_blocks(slot_id, all_token_ids, pos_start, n_tokens);
+	}
+	void truncate_slot_kv_blocks(uint32_t slot_id, uint32_t keep_blocks) override
+	{
+		inner_->truncate_slot_kv_blocks(slot_id, keep_blocks);
+	}
+	KvPoolStats kv_pool_stats() const override
+	{
+		return inner_->kv_pool_stats();
+	}
+	MoeCacheStats moe_cache_stats() const override
+	{
+		return inner_->moe_cache_stats();
+	}
+	bool is_portable_pure_kv() const override
+	{
+		return inner_->is_portable_pure_kv();
+	}
+	uint32_t max_slots() const override
+	{
+		return inner_->max_slots();
+	}
+	void reset_state() override
+	{
+		inner_->reset_state();
+	}
+	void reset_slot(uint32_t slot_id) override
+	{
+		inner_->reset_slot(slot_id);
+	}
+	int capture_state_snapshot_slot(uint32_t slot_id, uint32_t seq_len, uint32_t mtp_seq_len,
+	                                StateSnapshot &out) override
+	{
+		return inner_->capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out);
+	}
+	int restore_state_snapshot_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                uint32_t restore_seq_len, uint32_t skip_kv_blocks) override
+	{
+		return inner_->restore_state_snapshot_slot(slot_id, snap, restore_seq_len,
+		                                           skip_kv_blocks);
+	}
+	int restore_state_snapshot_prefix_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                       uint32_t restore_seq_len,
+	                                       uint32_t skip_kv_blocks) override
+	{
+		return inner_->restore_state_snapshot_prefix_slot(slot_id, snap, restore_seq_len,
+		                                                  skip_kv_blocks);
+	}
+	int snapshot_recurrent_state() override
+	{
+		return inner_->snapshot_recurrent_state();
+	}
+	int rollback_recurrent_state() override
+	{
+		rollback_calls.fetch_add(1, std::memory_order_relaxed);
+		if (fail_next_rollback.exchange(false, std::memory_order_acq_rel))
+			return -EIO;
+		return inner_->rollback_recurrent_state();
+	}
+	int set_recurrent_history_mode(bool enabled, uint32_t max_slots) override
+	{
+		return inner_->set_recurrent_history_mode(enabled, max_slots);
+	}
+	int commit_recurrent_slot(uint32_t slot_idx) override
+	{
+		return inner_->commit_recurrent_slot(slot_idx);
+	}
+	int set_ple_tokens_slot(uint32_t slot_id, const int32_t *token_ids, uint32_t pos,
+	                        uint32_t n_tokens) override
+	{
+		return inner_->set_ple_tokens_slot(slot_id, token_ids, pos, n_tokens);
+	}
+	int set_ple_tokens_batched(const BatchItem *items, const int32_t *token_ids,
+	                           uint32_t n_items) override
+	{
+		return inner_->set_ple_tokens_batched(items, token_ids, n_items);
+	}
+	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
+	{
+		return inner_->embed_tokens(token_ids, n_tokens);
+	}
+	int embed_tokens_with_types(const int32_t *token_ids, const int32_t *token_type_ids,
+	                            uint32_t n_tokens) override
+	{
+		return inner_->embed_tokens_with_types(token_ids, token_type_ids, n_tokens);
+	}
+	int inject_token_embeddings(uint32_t n_tokens, const uint32_t *row_indices,
+	                            const float *embeddings, uint32_t n_rows) override
+	{
+		return inner_->inject_token_embeddings(n_tokens, row_indices, embeddings, n_rows);
+	}
+	int set_deepstack_embeddings(uint32_t layer, uint32_t n_tokens, const uint32_t *row_indices,
+	                             const float *embeddings, uint32_t n_rows) override
+	{
+		return inner_->set_deepstack_embeddings(layer, n_tokens, row_indices, embeddings,
+		                                        n_rows);
+	}
+	int set_mrope_positions(const int32_t *pos_3d, uint32_t n_tokens) override
+	{
+		return inner_->set_mrope_positions(pos_3d, n_tokens);
+	}
+	int set_bidir_attention_spans(const uint32_t *max_k_pos, uint32_t n_tokens) override
+	{
+		return inner_->set_bidir_attention_spans(max_k_pos, n_tokens);
+	}
+	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
+	{
+		inner_->set_slot_mrope_delta(slot_id, delta);
+	}
+	int32_t slot_mrope_delta(uint32_t slot_id) const override
+	{
+		return inner_->slot_mrope_delta(slot_id);
+	}
+	int run_layer_range_slot(uint32_t layer_start, uint32_t layer_end, uint32_t slot_id,
+	                         uint32_t pos, uint32_t n_tokens) override
+	{
+		return inner_->run_layer_range_slot(layer_start, layer_end, slot_id, pos, n_tokens);
+	}
+	int run_layer_range_batched(uint32_t layer_start, uint32_t layer_end,
+	                            const BatchItem *items, uint32_t n_items) override
+	{
+		return inner_->run_layer_range_batched(layer_start, layer_end, items, n_items);
+	}
+	int run_layer_range_verify_batched(uint32_t layer_start, uint32_t layer_end,
+	                                   const BatchItem *items, uint32_t n_items) override
+	{
+		return inner_->run_layer_range_verify_batched(layer_start, layer_end, items,
+		                                              n_items);
+	}
+	int final_norm_and_lm_head(uint32_t n_tokens, bool last_token_only,
+	                           float *logits_out) override
+	{
+		return inner_->final_norm_and_lm_head(n_tokens, last_token_only, logits_out);
+	}
+	int final_norm_and_lm_head_topk(uint32_t n_tokens, bool last_token_only, uint32_t top_k,
+	                                CompactLogitRow *out_rows) override
+	{
+		return inner_->final_norm_and_lm_head_topk(n_tokens, last_token_only, top_k,
+		                                           out_rows);
+	}
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		return inner_->extract_last_hidden(n_tokens, out_hidden);
+	}
+	int write_hidden_to_shared(macrdna_metal_buf_t *shared, size_t byte_offset,
+	                           uint32_t n_tokens, bool wire_f32) override
+	{
+		return inner_->write_hidden_to_shared(shared, byte_offset, n_tokens, wire_f32);
+	}
+	int read_hidden_from_shared(macrdna_metal_buf_t *shared, size_t byte_offset,
+	                            uint32_t n_tokens, bool wire_f32) override
+	{
+		return inner_->read_hidden_from_shared(shared, byte_offset, n_tokens, wire_f32);
+	}
+	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const override
+	{
+		return inner_->layer_state_bytes(layer, n_tokens);
+	}
+	int export_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
+	{
+		return inner_->export_layer_state_slot(slot_id, layer, pos_start, n_tokens, shared,
+		                                       byte_offset);
+	}
+	int import_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
+	{
+		return inner_->import_layer_state_slot(slot_id, layer, pos_start, n_tokens, shared,
+		                                       byte_offset);
+	}
+	int run_layer_split_moe_begin_slot(uint32_t layer, uint32_t slot_id, uint32_t pos,
+	                                   uint32_t n_tokens, uint32_t remote_exp_start,
+	                                   uint32_t remote_exp_end, macrdna_metal_buf_t *shared,
+	                                   size_t in_offset, size_t route_offset, bool wire_f32,
+	                                   uint32_t *out_remote_active) override
+	{
+		return inner_->run_layer_split_moe_begin_slot(
+			layer, slot_id, pos, n_tokens, remote_exp_start, remote_exp_end, shared,
+			in_offset, route_offset, wire_f32, out_remote_active);
+	}
+	int run_layer_split_moe_begin_batched(uint32_t layer, const BatchItem *items,
+	                                      uint32_t n_items, uint32_t remote_exp_start,
+	                                      uint32_t remote_exp_end, macrdna_metal_buf_t *shared,
+	                                      size_t in_offset, size_t route_offset, bool wire_f32,
+	                                      uint32_t *out_remote_active) override
+	{
+		return inner_->run_layer_split_moe_begin_batched(
+			layer, items, n_items, remote_exp_start, remote_exp_end, shared, in_offset,
+			route_offset, wire_f32, out_remote_active);
+	}
+	int run_layer_split_moe_local(uint32_t layer, uint32_t n_tokens) override
+	{
+		return inner_->run_layer_split_moe_local(layer, n_tokens);
+	}
+	int run_layer_split_moe_finish(uint32_t layer, uint32_t n_tokens,
+	                               macrdna_metal_buf_t *shared, size_t out_offset,
+	                               bool has_remote, bool wire_f32) override
+	{
+		return inner_->run_layer_split_moe_finish(layer, n_tokens, shared, out_offset,
+		                                          has_remote, wire_f32);
+	}
+	int run_moe_experts_from_shared(uint32_t layer, uint32_t n_tokens,
+	                                macrdna_metal_buf_t *shared, size_t in_offset,
+	                                size_t route_offset, size_t out_offset,
+	                                bool wire_f32) override
+	{
+		return inner_->run_moe_experts_from_shared(layer, n_tokens, shared, in_offset,
+		                                           route_offset, out_offset, wire_f32);
+	}
+	int export_mtp_hidden(macrdna_metal_buf_t *shared, size_t byte_offset, uint32_t n_tokens,
+	                      bool wire_f32) override
+	{
+		return inner_->export_mtp_hidden(shared, byte_offset, n_tokens, wire_f32);
+	}
+	int run_mtp_step(const int32_t *token_ids, uint32_t pos, uint32_t n_tokens,
+	                 macrdna_metal_buf_t *h_shared, size_t h_offset, bool wire_f32,
+	                 float *logits_out) override
+	{
+		return inner_->run_mtp_step(token_ids, pos, n_tokens, h_shared, h_offset, wire_f32,
+		                            logits_out);
+	}
+	int bind_thread() override
+	{
+		return inner_->bind_thread();
+	}
+	int sync() override
+	{
+		return inner_->sync();
+	}
+	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
+	{
+		return inner_->hip_alloc_fns();
+	}
+	int set_matmul_path(MatmulPath path) override
+	{
+		return inner_->set_matmul_path(path);
+	}
+	MatmulPath active_matmul_path() const override
+	{
+		return inner_->active_matmul_path();
+	}
+	void set_hip_graph_enabled(bool enabled) override
+	{
+		inner_->set_hip_graph_enabled(enabled);
+	}
+	void set_head_screen_mode(HeadScreenMode mode) override
+	{
+		inner_->set_head_screen_mode(mode);
+	}
+	void set_fast_prefill(uint32_t min_tokens) override
+	{
+		inner_->set_fast_prefill(min_tokens);
+	}
+	void prepare_head_screen(uint64_t reserve_bytes) override
+	{
+		inner_->prepare_head_screen(reserve_bytes);
+	}
+	void set_scope_context(const scope::ScopePlan *plan,
+	                       scope::ScopeStepCapture *capture) override
+	{
+		inner_->set_scope_context(plan, capture);
+	}
+	void set_scope_context_batched(const scope::ScopePlan *const *plans,
+	                               scope::ScopeStepCapture *const *captures,
+	                               uint32_t n_items) override
+	{
+		inner_->set_scope_context_batched(plans, captures, n_items);
+	}
+	int collapse_hc_hidden(const float *res_rows, uint32_t n_rows, float *d_model_out) override
+	{
+		return inner_->collapse_hc_hidden(res_rows, n_rows, d_model_out);
+	}
+	int project_hidden_to_logits(const float *d_model_rows, uint32_t n_rows,
+	                             float *logits_out) override
+	{
+		return inner_->project_hidden_to_logits(d_model_rows, n_rows, logits_out);
+	}
+	int load_dflash2_drafter(const std::string &dir, std::string *err) override
+	{
+		return inner_->load_dflash2_drafter(dir, err);
+	}
+	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
+	{
+		return inner_->set_hidden_tap_layers(layer_ids);
+	}
+	int run_dflash2_draft_block(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
+	                            std::vector<int32_t> &out_tokens,
+	                            std::vector<float> *out_logits, std::string *err) override
+	{
+		return inner_->run_dflash2_draft_block(anchor_token, pos, max_drafts, out_tokens,
+		                                       out_logits, err);
+	}
+	int commit_dflash2_taps(uint32_t n_accepted_tokens) override
+	{
+		return inner_->commit_dflash2_taps(n_accepted_tokens);
+	}
+	int rollback_dflash2_kv(size_t new_kv_len, std::string *err) override
+	{
+		return inner_->rollback_dflash2_kv(new_kv_len, err);
+	}
+	int reset_dflash2_state() override
+	{
+		return inner_->reset_dflash2_state();
+	}
+	uint32_t dflash2_block_size() const override
+	{
+		return inner_->dflash2_block_size();
+	}
+	int load_eagle3_drafter(const std::string &dir, std::string *err) override
+	{
+		return inner_->load_eagle3_drafter(dir, err);
+	}
+	int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens) override
+	{
+		return inner_->commit_eagle3_taps(accepted_tokens, n_accepted_tokens);
+	}
+	int run_eagle3_draft_chain(int32_t anchor_token, uint32_t pos, uint32_t n_steps,
+	                           std::vector<int32_t> &out_tokens, std::vector<float> *out_logits,
+	                           std::string *err) override
+	{
+		return inner_->run_eagle3_draft_chain(anchor_token, pos, n_steps, out_tokens,
+		                                      out_logits, err);
+	}
+	int rollback_eagle3_kv(size_t new_kv_len, std::string *err) override
+	{
+		return inner_->rollback_eagle3_kv(new_kv_len, err);
+	}
+	int reset_eagle3_state() override
+	{
+		return inner_->reset_eagle3_state();
+	}
+	bool has_eagle3_drafter() const override
+	{
+		return inner_->has_eagle3_drafter();
+	}
+	int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
+	                      std::string *err) override
+	{
+		return inner_->load_lora_adapter(adapter_id, adapter, err);
+	}
+	void unload_lora_adapter(uint32_t adapter_id) override
+	{
+		inner_->unload_lora_adapter(adapter_id);
+	}
+	int set_active_loras(const ActiveLoraBinding *bindings, size_t count) override
+	{
+		return inner_->set_active_loras(bindings, count);
+	}
+
+private:
+	std::unique_ptr<ComputeBackend> inner_;
+};
+
+void test_layer_split_solo_spec_rollback_failure()
+{
+	const std::string path =
+		write_tiny_model(ArchKind::Qwen35, 7250u,
+	                         /*idx_topk=*/2u, /*idx_kpool=*/2u, /*with_mtp=*/false,
+	                         /*conv_k=*/4u, /*head_dim=*/16u, GgmlType::F32, /*n_trunk=*/4u);
+	ScopedTempFile cleanup(path);
+
+	const std::vector<int32_t> prompt = {2, 5, 9, 13, 17, 21};
+
+	auto make_opts = [&](bool pipeline_on, uint32_t prefix_slots) {
+		EngineOptions o{};
+		o.mode = ExecMode::LayerSplit;
+		o.first_gpu = GpuChoice::Cpu;
+		o.second_gpu = GpuChoice::Cpu;
+		o.split_layer = 2u;
+		o.model_path = path;
+		o.context_len = 128u;
+		o.max_batch_size = 4u;
+		o.prefix_cache_slots = prefix_slots;
+		o.layer_split_pipeline = pipeline_on;
+		return o;
+	};
+
+	auto install_fault = [](DualGpuEngine &eng) -> FaultInjectBackend * {
+		auto orig = eng.debug_swap_primary_backend(nullptr);
+		auto wrapped = std::make_unique<FaultInjectBackend>(std::move(orig));
+		auto *raw = wrapped.get();
+		eng.debug_swap_primary_backend(std::move(wrapped));
+		return raw;
+	};
+
+	/* 0. Capture greedy serial baseline tokens for lookahead prediction_ids. */
+	std::vector<int32_t> ref_toks;
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_opts(/*pipeline_on=*/false, /*prefix_slots=*/0u), &err) == 0,
+		      "rollback failure test serial baseline init succeeds");
+		GenerateRequest req{};
+		req.prompt_ids = prompt;
+		req.max_tokens = 8u;
+		req.temperature = 0.0f;
+		RunStats st{};
+		CHECK(eng.generate(
+			      req, st,
+			      [&](int32_t tid, const std::string &) { ref_toks.push_back(tid); },
+			      &err) == 0,
+		      "rollback failure test serial baseline generate succeeds");
+		CHECK(ref_toks.size() >= 4u, "rollback failure test baseline produced >= 4 tokens");
+	}
+
+	/* 1. Lookahead miss with rollback_recurrent_state() returning -EIO -> must fail with -EIO. */
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_opts(/*pipeline_on=*/true, /*prefix_slots=*/2u), &err) == 0,
+		      "rollback miss test init succeeds");
+		FaultInjectBackend *fault = install_fault(eng);
+		fault->fail_next_rollback.store(true, std::memory_order_release);
+
+		std::vector<int32_t> bad_pred = ref_toks;
+		bad_pred[1] = (bad_pred[1] + 1) % 32;
+
+		GenerateRequest req{};
+		req.prompt_ids = prompt;
+		req.max_tokens = 8u;
+		req.temperature = 0.0f;
+		req.prediction_ids = bad_pred;
+		RunStats st{};
+		std::string gerr;
+		const int rc = eng.generate(req, st, nullptr, &gerr);
+		CHECK(fault->rollback_calls.load(std::memory_order_relaxed) >= 1,
+		      "lookahead miss invoked rollback_recurrent_state()");
+		CHECK(rc == -EIO,
+		      "lookahead miss rollback failure propagates -EIO instead of continuing");
+		CHECK(!gerr.empty(), "lookahead miss rollback failure populates error string");
+		CHECK(eng.prefix_cache_stats().entries == 0u,
+		      "lookahead miss rollback failure saves no prefix cache entry");
+	}
+
+	/* 2. Stop (EOS) while solo lookahead is buffered -> rollback -EIO must fail & skip checkpoint. */
+	uint64_t eos_seed = 0u;
+	std::vector<int32_t> eos_toks;
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_opts(/*pipeline_on=*/true, /*prefix_slots=*/2u), &err) == 0,
+		      "rollback stop baseline init succeeds");
+		for (uint64_t seed = 1u; seed <= 512u; ++seed) {
+			eng.clear_prefix_cache();
+			eos_toks.clear();
+			GenerateRequest req{};
+			req.prompt_ids = prompt;
+			req.max_tokens = 16u;
+			req.temperature = 1.0f;
+			req.has_seed = true;
+			req.seed = seed;
+			RunStats st{};
+			if (eng.generate(
+				    req, st,
+				    [&](int32_t tid, const std::string &) {
+					    eos_toks.push_back(tid);
+				    },
+				    &err) == 0 &&
+			    eos_toks.size() >= 2u && eos_toks.size() < 16u &&
+			    eng.prefix_cache_stats().entries == 1u) {
+				eos_seed = seed;
+				break;
+			}
+		}
+		CHECK(eos_seed != 0u,
+		      "found deterministic seed that stops on EOS in [2, 15] tokens");
+	}
+
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_opts(/*pipeline_on=*/true, /*prefix_slots=*/2u), &err) == 0,
+		      "rollback stop fault test init succeeds");
+		FaultInjectBackend *fault = install_fault(eng);
+		fault->fail_next_rollback.store(true, std::memory_order_release);
+
+		GenerateRequest req{};
+		req.prompt_ids = prompt;
+		req.max_tokens = 16u;
+		req.temperature = 1.0f;
+		req.has_seed = true;
+		req.seed = eos_seed;
+		req.prediction_ids = eos_toks;
+		RunStats st{};
+		std::string gerr;
+		const int rc = eng.generate(req, st, nullptr, &gerr);
+		CHECK(fault->rollback_calls.load(std::memory_order_relaxed) == 1,
+		      "EOS stop with buffered lookahead invoked rollback_recurrent_state() once");
+		CHECK(rc == -EIO,
+		      "EOS stop rollback failure propagates -EIO instead of silently succeeding");
+		CHECK(!gerr.empty(), "EOS stop rollback failure populates error string");
+		CHECK(eng.prefix_cache_stats().entries == 0u,
+		      "EOS stop rollback failure does NOT save a corrupted prefix cache entry");
+	}
+
+	std::printf("[PASS] test_layer_split_solo_spec_rollback_failure\n");
+}
+
 } /* namespace */
 
 int main()
@@ -6760,6 +7332,7 @@ int main()
 	test_batch_moe_expert_cache(/*cpu_only=*/true);
 	test_layer_split_microbatch_pipeline(/*cpu_only=*/true);
 	test_layer_split_solo_spec_pipeline(/*cpu_only=*/true);
+	test_layer_split_solo_spec_rollback_failure();
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
 	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {

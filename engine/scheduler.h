@@ -855,10 +855,12 @@ public:
 	KvSwapStats kv_swap_stats() const;
 	MoeCacheStats moe_cache_stats() const;
 	LayerSplitPipeStats layer_split_pipe_stats() const;
-	/* Unit-testing hooks for multi-slot speculative verification & hold-cost curves. */
+	/* Unit-testing hooks for multi-slot speculative verification, hold-cost curves & fault injection. */
 	void debug_set_force_verify_batched_enotsup(bool enable);
 	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
 	                           uint32_t *out_current_k = nullptr) const;
+	std::unique_ptr<ComputeBackend>
+	debug_swap_primary_backend(std::unique_ptr<ComputeBackend> be);
 
 private:
 	struct ExecState;
