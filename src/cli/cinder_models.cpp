@@ -2407,9 +2407,10 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 
 	const cinder::AutoPolicy probe_policy =
-		(freq.mode_explicit && freq.explicit_mode == cinder::FitExecMode::SingleCuda)
-			? cinder::AutoPolicy::CudaFirst
-			: freq.policy;
+		!freq.mode_explicit
+			? freq.policy
+			: (cinder::fit_request_needs_cuda(freq) ? cinder::AutoPolicy::CudaFirst
+	                                                        : cinder::AutoPolicy::HipFirst);
 	const cinder::HardwareProfile hw = probe_cli_hardware(
 		!freq.mode_explicit && freq.policy == cinder::AutoPolicy::MetalOnly, probe_policy);
 	cinder::ModelFootprint fp;

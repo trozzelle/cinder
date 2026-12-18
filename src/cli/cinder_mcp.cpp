@@ -878,9 +878,9 @@ McpToolResult tool_model_info(const CtxPtr &c, const JsonValue &args)
 	HardwareProfile hw =
 		c->ops.probe_hardware(!freq.mode_explicit && freq.policy == AutoPolicy::MetalOnly);
 	const AutoPolicy gate_policy =
-		(freq.mode_explicit && freq.explicit_mode == FitExecMode::SingleCuda)
-			? AutoPolicy::CudaFirst
-			: freq.policy;
+		!freq.mode_explicit ? freq.policy
+				    : (fit_request_needs_cuda(freq) ? AutoPolicy::CudaFirst
+	                                                            : AutoPolicy::HipFirst);
 	enforce_single_egpu_gate(hw, gate_policy, false);
 	ModelFootprint fp;
 	std::string ferr;

@@ -741,6 +741,21 @@ void test_model_info_tool()
 		                  R"({"model":"tiny","auto_policy":"cuda-first"})");
 		assert(!rp.is_error && at(rp.structured, "fits").as_bool());
 		assert(at(rp.structured, "mode").as_string() == "single-cuda");
+
+		/* Explicit single-hip with auto_policy=cuda-first on dual HIP+CUDA keeps HIP. */
+		ExternalGpuInfo hip0;
+		hip0.id = "hip:0";
+		hip0.kind = FitGpuChoice::Hip;
+		hip0.device_index = 0u;
+		hip0.online = true;
+		hip0.vram_total_bytes = 32ull * kGiB;
+		hip0.vram_free_bytes = 31ull * kGiB;
+		fc.hw.external_gpus = {hip0, cuda0};
+		auto rh = fc.call(
+			"cinder_model_info",
+			R"({"model":"tiny","mode":"single-hip","auto_policy":"cuda-first"})");
+		assert(!rh.is_error && at(rh.structured, "fits").as_bool());
+		assert(at(rh.structured, "mode").as_string() == "single-hip");
 	}
 
 	/* Domain errors. */
