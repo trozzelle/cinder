@@ -1312,7 +1312,10 @@ int BackendStateCoordinator::restore_state_snapshot_slot_impl(
 			return erc;
 	}
 
-	adapter.reset_slot_non_kv(slot_id, /*do_sync=*/false);
+	auto rollback_kv = [&]() {
+		if (has_paged_kv_)
+			kv_pool_.truncate_slot(slot_id, skip_kv_blocks);
+	};
 
 	StateTransferBatch batch{};
 	batch.is_read     = false;
@@ -1324,14 +1327,20 @@ int BackendStateCoordinator::restore_state_snapshot_slot_impl(
 	if (has_paged_kv_ && copy_seq > start_tok) {
 		batch.phys_blocks.reserve(b_end - skip_kv_blocks);
 		for (uint32_t b = skip_kv_blocks; b < b_end; b++) {
-			if (!kv_pool_.is_block_writable(slot_id, b))
+			if (!kv_pool_.is_block_writable(slot_id, b)) {
+				rollback_kv();
 				return -EINVAL;
+			}
 			const uint32_t phys = kv_pool_.lookup_block(slot_id, b);
-			if (phys == kInvalidKvBlock)
+			if (phys == kInvalidKvBlock) {
+				rollback_kv();
 				return -EINVAL;
+			}
 			batch.phys_blocks.push_back(phys);
 		}
 	}
+
+	adapter.reset_slot_non_kv(slot_id, /*do_sync=*/false);
 
 	std::vector<uint8_t> stage_s_buf(stage_s_total);
 	size_t               stage_s_off = 0u;
@@ -1545,8 +1554,11 @@ int BackendStateCoordinator::restore_state_snapshot_slot_impl(
 	}
 
 	int rc = adapter.transfer_batch(batch);
-	if (rc != 0)
+	if (rc != 0) {
+		rollback_kv();
+		adapter.reset_slot_non_kv(slot_id, /*do_sync=*/true);
 		return rc;
+	}
 
 	if (geom_.has_ple && !snap.ple_tail_tokens.empty())
 		adapter.restore_ple_history(slot_id, copy_seq, snap.ple_tail_tokens);

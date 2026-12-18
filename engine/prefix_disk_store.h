@@ -10,6 +10,7 @@
 #define CINDER_ENGINE_PREFIX_DISK_STORE_H
 
 #include "backend.h"
+#include "snapshot_disk_codec.h"
 
 #include <array>
 #include <atomic>
@@ -61,9 +62,6 @@ struct alignas(8) CpxFileHeaderV2Ext {
 	uint32_t reserved[2]     = {};
 };
 static_assert(sizeof(CpxFileHeaderV2Ext) == 16u, "CpxFileHeaderV2Ext must be 16 bytes");
-
-/* Incremental Castagnoli CRC32C (pass crc=0 for initial call). */
-uint32_t crc32c_update(uint32_t crc, const void *data, size_t nbytes);
 
 /* SHA-256 helpers backed by macOS CommonCrypto (zero external dependencies). */
 Digest32    sha256_bytes(const void *data, size_t nbytes);

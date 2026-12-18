@@ -423,6 +423,156 @@ void test_symlink_disk_cap_wear_cap_and_orphan_sweep()
 	std::printf("[PASS] test_symlink_disk_cap_wear_cap_and_orphan_sweep\n");
 }
 
+void test_swap_peek_abort_then_commit()
+{
+	ScopedTempDir tmp;
+
+	/* 1. RAM-resident entry: peek -> abort_take -> peek -> commit_take. */
+	{
+		KvSwapStore store;
+		KvSwapConfig cfg{};
+		cfg.max_disk_bytes = 0u;
+		cfg.max_ram_bytes = 1024u * 1024u;
+		CHECK(store.open(cfg) == 0, "open ram store for peek/abort/commit");
+
+		const StateSnapshot p0 = make_snap(201u, 8192u, true);
+		const StateSnapshot s0 = make_snap(202u, 4096u, true);
+		const uint64_t h0 = store.put(p0, s0, 1u);
+		CHECK(h0 != 0u, "put ram entry");
+
+		StateSnapshot gp, gs;
+		CHECK(store.peek(h0, gp, gs) == 0 && snaps_equal(gp, p0) && snaps_equal(gs, s0),
+		      "first RAM peek returns bit-exact snapshots");
+		CHECK(store.stats().ram_entries == 1u &&
+		              store.stats().ram_bytes == p0.byte_size() + s0.byte_size(),
+		      "RAM entry stays intact after peek");
+
+		store.abort_take(h0);
+		CHECK(store.stats().ram_entries == 1u, "abort_take leaves RAM entry intact");
+
+		gp = StateSnapshot{};
+		gs = StateSnapshot{};
+		CHECK(store.peek(h0, gp, gs) == 0 && snaps_equal(gp, p0) && snaps_equal(gs, s0),
+		      "second RAM peek succeeds after abort_take");
+
+		store.commit_take(h0);
+		CHECK(store.stats().ram_entries == 0u && store.stats().ram_bytes == 0u,
+		      "commit_take clears RAM entry");
+		CHECK(store.peek(h0, gp, gs) == -ENOENT && store.take(h0, gp, gs) == -ENOENT,
+		      "committed RAM entry returns -ENOENT on subsequent peek/take");
+		store.close();
+	}
+
+	/* 2. OnDisk entry: peek keeps .cswp alive -> abort_take keeps .cswp -> commit_take unlinks. */
+	{
+		KvSwapStore store;
+		KvSwapConfig cfg{};
+		cfg.dir = tmp.path() + "/swap_tx";
+		cfg.max_ram_bytes = 0u;
+		cfg.max_disk_bytes = 8u * 1024u * 1024u;
+		cfg.max_daily_write_bytes = 0u;
+		CHECK(store.open(cfg) == 0, "open disk store for peek/abort/commit");
+
+		const StateSnapshot p1 = make_snap(301u, 32u * 1024u, true);
+		const StateSnapshot s1 = make_snap(302u, 16u * 1024u, true);
+		const uint64_t h1 = store.put(p1, s1, 1u);
+		CHECK(wait_until([&]() {
+			      return store.stats().disk_spills == 1u &&
+			             !store.entry_file_path_for_test(h1).empty();
+		      }),
+		      "h1 spilled to .cswp");
+		const std::string cswp_path = store.entry_file_path_for_test(h1);
+
+		StateSnapshot gp, gs;
+		CHECK(store.peek(h1, gp, gs) == 0 && snaps_equal(gp, p1) && snaps_equal(gs, s1),
+		      "first OnDisk peek returns bit-exact snapshots");
+		struct stat st = {};
+		CHECK(::lstat(cswp_path.c_str(), &st) == 0 && S_ISREG(st.st_mode),
+		      ".cswp file remains on disk after peek");
+		CHECK(store.stats().disk_entries == 1u && store.stats().disk_bytes > 0u,
+		      "disk stats remain intact after peek");
+
+		store.abort_take(h1);
+		CHECK(::lstat(cswp_path.c_str(), &st) == 0 && store.stats().disk_entries == 1u,
+		      "abort_take preserves .cswp file and disk_entries");
+
+		gp = StateSnapshot{};
+		gs = StateSnapshot{};
+		CHECK(store.peek(h1, gp, gs) == 0 && snaps_equal(gp, p1) && snaps_equal(gs, s1),
+		      "second OnDisk peek succeeds after abort_take");
+		CHECK(::lstat(cswp_path.c_str(), &st) == 0,
+		      ".cswp file still alive before commit_take");
+
+		store.commit_take(h1);
+		CHECK(::lstat(cswp_path.c_str(), &st) != 0 && errno == ENOENT,
+		      "commit_take unlinks .cswp file");
+		CHECK(store.stats().disk_entries == 0u && store.stats().disk_bytes == 0u,
+		      "commit_take decrements disk stats");
+		CHECK(store.peek(h1, gp, gs) == -ENOENT && store.take(h1, gp, gs) == -ENOENT,
+		      "committed OnDisk entry returns -ENOENT");
+
+		/* 3. Corrupt .cswp on peek returns -EIO and cleans up the corrupt file. */
+		const StateSnapshot p2 = make_snap(401u, 16u * 1024u, false);
+		const uint64_t h2 = store.put(p2, StateSnapshot{}, 2u);
+		CHECK(wait_until([&]() { return !store.entry_file_path_for_test(h2).empty(); }),
+		      "h2 spilled to .cswp");
+		const std::string p2_path = store.entry_file_path_for_test(h2);
+		{
+			int fd = ::open(p2_path.c_str(), O_RDWR);
+			CHECK(fd >= 0, "open h2 for peek corruption");
+			uint8_t b = 0u;
+			CHECK(::pread(fd, &b, 1,
+			              static_cast<off_t>(sizeof(CswpFileHeader) + 64u)) == 1,
+			      "read h2 byte");
+			b ^= 0xFFu;
+			CHECK(::pwrite(fd, &b, 1,
+			               static_cast<off_t>(sizeof(CswpFileHeader) + 64u)) == 1,
+			      "flip h2 byte");
+			::close(fd);
+		}
+		CHECK(store.peek(h2, gp, gs) == -EIO, "corrupt .cswp peek returns -EIO");
+		CHECK(::lstat(p2_path.c_str(), &st) != 0 && errno == ENOENT,
+		      "corrupt .cswp unlinked after failed peek");
+		CHECK(store.stats().disk_entries == 0u && store.peek(h2, gp, gs) == -ENOENT,
+		      "corrupt entry erased after failed peek");
+		store.close();
+
+		/* 4. Prefetched entry counts prefetch_hit once on commit_take (not on peek/abort). */
+
+		KvSwapStore pstore;
+		KvSwapConfig pcfg{};
+		pcfg.dir = tmp.path() + "/swap_tx_prefetch";
+		pcfg.max_ram_bytes = 32u * 1024u;
+		pcfg.max_disk_bytes = 8u * 1024u * 1024u;
+		pcfg.max_daily_write_bytes = 0u;
+		CHECK(pstore.open(pcfg) == 0, "open prefetch tx store");
+
+		const StateSnapshot p3 = make_snap(501u, 24u * 1024u, false);
+		const StateSnapshot p4 = make_snap(502u, 24u * 1024u, false);
+		const uint64_t h3 = pstore.put(p3, StateSnapshot{}, 1u);
+		const uint64_t h4 = pstore.put(p4, StateSnapshot{}, 2u);
+		CHECK(wait_until([&]() { return !pstore.entry_file_path_for_test(h3).empty(); }),
+		      "coldest h3 spilled");
+		CHECK(pstore.take(h4, gp, gs) == 0, "take h4 to free RAM for prefetch");
+		pstore.prefetch(h3);
+		CHECK(wait_until([&]() { return pstore.entry_file_path_for_test(h3).empty(); }),
+		      "h3 prefetched back to RAM");
+
+		CHECK(pstore.peek(h3, gp, gs) == 0 && snaps_equal(gp, p3),
+		      "peek prefetched h3 succeeds");
+		pstore.abort_take(h3);
+		CHECK(pstore.stats().prefetch_hits == 0u, "abort_take does not count prefetch_hit");
+		CHECK(pstore.peek(h3, gp, gs) == 0 && snaps_equal(gp, p3),
+		      "second peek prefetched h3 succeeds");
+		pstore.commit_take(h3);
+		CHECK(pstore.stats().prefetch_hits == 1u && pstore.stats().ram_entries == 0u,
+		      "commit_take counts prefetch_hit once and removes entry");
+		pstore.close();
+	}
+
+	std::printf("[PASS] test_swap_peek_abort_then_commit\n");
+}
+
 } /* anonymous namespace */
 
 int main()
@@ -432,6 +582,7 @@ int main()
 	test_crc_corruption_and_truncation();
 	test_cancel_during_active_spill_and_prefetch();
 	test_symlink_disk_cap_wear_cap_and_orphan_sweep();
+	test_swap_peek_abort_then_commit();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_kv_swap: %d failure(s)\n", g_fails);

@@ -810,13 +810,17 @@ $(ASAN_DIR)/test_engine_sampling: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sampling.
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 
-$(ASAN_DIR)/test_prefix_disk_store: $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o | check-macrdna-sdk
+$(ASAN_DIR)/test_snapshot_disk_codec: $(ASAN_OBJ_DIR)/test_cpp_test_snapshot_disk_codec.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_snapshot_disk_codec.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_snapshot_disk_codec.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_snapshot_disk_codec.o $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
 
-$(ASAN_DIR)/test_engine_kv_swap: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o | check-macrdna-sdk
+$(ASAN_DIR)/test_prefix_disk_store: $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_snapshot_disk_codec.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o -lpthread -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_snapshot_disk_codec.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_kv_swap: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_snapshot_disk_codec.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_swap.o $(ASAN_OBJ_DIR)/engine_snapshot_disk_codec.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_kv_swap_store.o -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_moe_cache: $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_cache.o $(ASAN_ENGINE_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1117,6 +1121,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_kv_pool \
 	$(ASAN_DIR)/test_engine_kv_swap \
 	$(ASAN_DIR)/test_engine_moe_cache \
+	$(ASAN_DIR)/test_snapshot_disk_codec \
 	$(ASAN_DIR)/test_prefix_disk_store \
 	$(ASAN_DIR)/test_mock_hip.dylib \
 	$(ASAN_DIR)/test_device_runtimes \
@@ -1879,18 +1884,18 @@ build/cinder-serve: $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/
 		-framework Metal $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_vision_cpu: tests/test_engine_vision_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/scope_capture.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_cpu.o $(ENGINE_OBJ_DIR)/vision_embed_cache.o | check-macrdna-sdk
+build/test_engine_vision_cpu: tests/test_engine_vision_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/scope_capture.o $(ENGINE_OBJ_DIR)/snapshot_disk_codec.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_cpu.o $(ENGINE_OBJ_DIR)/vision_embed_cache.o | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_vision_cpu.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
 
-build/test_engine_vision_ws1e: tests/test_engine_vision_ws1e.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/scope_capture.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_cpu.o $(ENGINE_OBJ_DIR)/vision_embed_cache.o | check-macrdna-sdk
+build/test_engine_vision_ws1e: tests/test_engine_vision_ws1e.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/scope_capture.o $(ENGINE_OBJ_DIR)/snapshot_disk_codec.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_cpu.o $(ENGINE_OBJ_DIR)/vision_embed_cache.o | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_vision_ws1e.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
-build/test_engine_video_core: tests/test_engine_video_core.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/scope_capture.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_cpu.o $(ENGINE_OBJ_DIR)/vision_embed_cache.o | check-macrdna-sdk
+build/test_engine_video_core: tests/test_engine_video_core.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/scope_capture.o $(ENGINE_OBJ_DIR)/snapshot_disk_codec.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_cpu.o $(ENGINE_OBJ_DIR)/vision_embed_cache.o | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_video_core.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
@@ -2604,6 +2609,31 @@ build/test_scope_capture: tests/test_scope_capture.cpp engine/scope_capture.h $(
 	@echo "Built $@"
 test-scope-capture: build/test_scope_capture
 	./build/test_scope_capture
+
+build/test_snapshot_disk_codec: tests/test_snapshot_disk_codec.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/snapshot_disk_codec.o | check-macrdna-sdk
+	@mkdir -p build $(TEST_DEP_DIR)
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_snapshot_disk_codec.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+	@echo "Built $@"
+.PHONY: test-snapshot-disk-codec test-prefix-disk-store test-engine-kv-swap
+test-snapshot-disk-codec: build/test_snapshot_disk_codec
+	./build/test_snapshot_disk_codec
+
+build/test_prefix_disk_store: tests/test_prefix_disk_store.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/snapshot_disk_codec.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_OBJ_DIR)/prefix_cache.o | check-macrdna-sdk
+	@mkdir -p build $(TEST_DEP_DIR)
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_prefix_disk_store.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+	@echo "Built $@"
+test-prefix-disk-store: build/test_prefix_disk_store
+	./build/test_prefix_disk_store
+
+build/test_engine_kv_swap: tests/test_engine_kv_swap.cpp $(ENGINE_OBJ_DIR)/snapshot_disk_codec.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_OBJ_DIR)/kv_swap_store.o | check-macrdna-sdk
+	@mkdir -p build $(TEST_DEP_DIR)
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_kv_swap.cpp $(filter %.o,$^) \
+		-lpthread -o $@
+	@echo "Built $@"
+test-engine-kv-swap: build/test_engine_kv_swap
+	./build/test_engine_kv_swap
 
 build/test_scope_store: tests/test_scope_store.cpp $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)

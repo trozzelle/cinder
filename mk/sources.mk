@@ -51,6 +51,7 @@ ENGINE_CPU_EXTRA_NAMES := \
 	backend_state_coordinator \
 	model_weight_manifest \
 	scope_capture \
+	snapshot_disk_codec \
 	backend_cpu \
 	inkling2_model \
 	inkling2_cpu \
