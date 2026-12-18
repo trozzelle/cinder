@@ -14,6 +14,7 @@
  */
 #include "backend.h"
 #include "backend_state_coordinator.h"
+#include "model_config.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
 
@@ -969,6 +970,96 @@ void test_standalone_cpx_file_helpers()
 			     got_tokens, got_pri, got_sec, &bytes_read, &err) == -EINVAL);
 }
 
+void test_model_config_forward_identity()
+{
+	auto hash_cfg = [](const cinder::ModelConfig &c) {
+		std::vector<uint8_t> buf;
+		c.append_forward_identity(buf);
+		return cinder::sha256_bytes(buf.data(), buf.size());
+	};
+
+	cinder::ModelConfig base{};
+	base.arch = cinder::ArchKind::Qwen35;
+	base.vocab_size = 151936u;
+	base.n_layers = 4u;
+	base.d_model = 256u;
+	const auto h0 = hash_cfg(base);
+
+	/* Determinism check */
+	assert(hash_cfg(base) == h0);
+
+	/* M-RoPE & vision token ID fields MUST perturb the digest */
+	{
+		auto c = base;
+		c.mrope.enabled = true;
+		const auto h1 = hash_cfg(c);
+		assert(h1 != h0);
+
+		auto ci = c;
+		ci.mrope.interleaved = true;
+		assert(hash_cfg(ci) != h1);
+
+		auto cs0 = c;
+		cs0.mrope.section[0] = 16u;
+		assert(hash_cfg(cs0) != h1);
+
+		auto cs1 = c;
+		cs1.mrope.section[1] = 24u;
+		assert(hash_cfg(cs1) != h1);
+
+		auto cs2 = c;
+		cs2.mrope.section[2] = 24u;
+		assert(hash_cfg(cs2) != h1);
+	}
+	{
+		auto c = base;
+		c.image_token_id = 151655;
+		assert(hash_cfg(c) != h0);
+	}
+	{
+		auto c = base;
+		c.vision_start_token_id = 151652;
+		assert(hash_cfg(c) != h0);
+	}
+	{
+		auto c = base;
+		c.vision_end_token_id = 151653;
+		assert(hash_cfg(c) != h0);
+	}
+	{
+		auto c = base;
+		c.ffn_act = cinder::FfnActivation::GeluTanh;
+		assert(hash_cfg(c) != h0);
+	}
+	/* Audio-VLM config & framing token IDs MUST perturb the digest */
+	{
+		auto c = base;
+		c.audio_vlm.arch = cinder::AudioVlmArch::Gemma4Conformer;
+		const auto ha = hash_cfg(c);
+		assert(ha != h0);
+
+		auto cf = c;
+		cf.audio_vlm.f_max_hz = 8000.0f;
+		assert(hash_cfg(cf) != ha);
+
+		auto cc = c;
+		cc.audio_vlm.use_clipped_linears = false;
+		assert(hash_cfg(cc) != ha);
+
+		auto ca = c;
+		ca.audio_vlm.audio_token_id = 258881;
+		assert(hash_cfg(ca) != ha);
+
+		auto cb = c;
+		cb.audio_vlm.boa_token_id = 256000;
+		assert(hash_cfg(cb) != ha);
+
+		auto ce = c;
+		ce.audio_vlm.eoa_token_id = 256001;
+		assert(hash_cfg(ce) != ha);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -984,6 +1075,7 @@ int main()
 	test_v3_recurrent_state_cpx_round_trip();
 	test_slot_filename_validation();
 	test_standalone_cpx_file_helpers();
+	test_model_config_forward_identity();
 	std::printf("PASS: test_prefix_disk_store\n");
 	return 0;
 }
