@@ -43,6 +43,10 @@ int http_post_json(const std::string &url,
 		   HttpResponse &out,
 		   std::string *err = nullptr);
 
+int http_post_raw(const std::string &url, const std::string &content_type,
+                  const std::string &raw_body, const HttpRequestOptions &opts, HttpResponse &out,
+                  std::string *err = nullptr);
+
 /*
  * Streams Server-Sent Events from POST `url`. Invokes `on_event` once per
  * complete SSE `data:` payload. Stops cleanly on `[DONE]` or when `on_event`

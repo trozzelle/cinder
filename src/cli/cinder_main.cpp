@@ -12,6 +12,7 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
 #include "cli/cinder_launch.h"
+#include "cli/cinder_mcp.h"
 #include "cli/cinder_merge.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_quantize.h"
@@ -57,6 +58,8 @@ void print_usage()
 	            "OMP against Cinder\n"
 	            "  scope   <subcmd> [...]        Cinder Scope: status, switch, traces, "
 	            "experts, import, concept, jlens, jobs\n"
+	            "  mcp     [--url U] [--read-only] Run an MCP stdio server exposing Cinder "
+	            "models, status & inference\n"
 	            "\n"
 	            "Models:\n"
 	            "  pull    <repo[@rev]> [...]    Download GGUF/MLX/FP8/NVFP4/EXL3 model from "
@@ -357,6 +360,8 @@ int main(int argc, char **argv)
 		return cmd_launch(paths, sub_args);
 	if (cmd == "scope")
 		return cmd_scope(paths, sub_args);
+	if (cmd == "mcp")
+		return cmd_mcp(paths, sub_args);
 	if (cmd == "pull")
 		return cmd_pull(paths, sub_args);
 	if (cmd == "models")
