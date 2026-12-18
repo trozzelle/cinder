@@ -9,7 +9,7 @@
 #   3. Single canonical ggml_type_index definition in engine/quant_format.h
 #   4. Zero-GPU transitive include isolation on engine/model_fit.{h,cpp},
 #      engine/engine_{options,config}.h, engine/model_memory_geometry.{h,cpp},
-#      and engine/scope_capture.{h,cpp}
+#      engine/scope_capture.{h,cpp}, and engine/snapshot_disk_codec.{h,cpp}
 #   5. Zero dflash2 or eagle3 method declarations in engine/backend.h
 #
 # Pass --self-test to run built-in positive/negative self-checks.
@@ -299,6 +299,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/model_memory_geometry.cpp",
         "engine/scope_capture.h",
         "engine/scope_capture.cpp",
+        "engine/snapshot_disk_codec.h",
+        "engine/snapshot_disk_codec.cpp",
     ):
         if (root / rel).is_file():
             errors.extend(walk_zero_gpu_includes(root, rel))

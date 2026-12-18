@@ -1,6 +1,6 @@
 # ADR 0003: Shared Device Runtimes & Backend Decomposition Seams
 
-Status: proposed
+Status: accepted
 
 ## Context
 
@@ -27,13 +27,13 @@ This ADR defines the binding contract for shared GPU runtime plumbing and for sh
 ### 3. Keep Transformer Trunk Forward Loops Backend-Native (Explicit Anti-Pattern Guardrail)
 - **Do NOT unify `engine/backend_metal.mm` and `engine/backend_hip.cpp` behind a per-operator virtual kernel-launch seam** (e.g., per-op virtual `rmsnorm`, `rope`, `attn`, `mlp` dispatch).
 - `MetalBackend` relies on encoding entire transformer layer ranges into a single `MTLComputeCommandEncoder` to amortize Metal command-encoding overhead; `HipBackend` over Thunderbolt 5 relies on whole-trunk `HipGraphDecodeCache` indirect capture and cross-layer `next_layer_fused_norm_w` fusion to eliminate host dispatch bubbles. A per-op virtual seam fights both hardware execution models and fails the deletion test.
-- Within `engine/backend_hip.cpp`, consolidate remaining split single-slot vs. batched forward loops onto a unified batch descriptor (`SlotBatchSpec`) matching `MetalBackend`, without merging Metal and HIP trunk loops.
+- Within `engine/backend_hip.cpp`, consolidate remaining split single-slot vs. batched forward loops onto a unified batch descriptor (`HipSlotBatchSpec`, matching `MetalBackend`'s `SlotBatchSpec`), without merging Metal and HIP trunk loops.
 
 ### 4. Extract Non-Trunk Capabilities Behind Focused Seams
-- **Speculative Drafters (`engine/spec_drafter.h`):** Unify speculative scheduling (`External`, `Mtp`, `DFlash2`, `Eagle3`, `Ngram`, `PredictionCursor`) behind `SpecDrafter` so `DualGpuEngine::ExecState` stops branching across six drafter protocols inline. Extract sidecar drafter models (`DFlash2`, `EAGLE-3`) out of `backend_{cpu,metal,hip}` and `ComputeBackend`, exposing only the minimal target-trunk hooks sidecars genuinely require: selected layer hidden-state capture (`[n_tokens, n_taps * d_model]`) plus target `token_embd` / `lm_head`-only projection (or borrowed weight handle) for checkpoints with `!own_embed` / `!own_head`. Retain native embedded `MTP` (`ExpertSlice::load_mtp` `nextn` draft blocks with zero-copy `macrdna_metal_buf_t` export) on the backend behind an explicit `MtpCapability` query rather than forcing it through `DFlash2`/`EAGLE-3` hidden taps.
+- **Speculative Drafters (`engine/spec_drafter.{h,cpp}`):** Unify speculative scheduling (`External`, `Mtp`, `DFlash2`, `Eagle3`, `Ngram`, `PredictionCursor`) behind `SpecDrafter` so `DualGpuEngine::ExecState` stops branching across six drafter protocols inline. Remove all `dflash2` and `eagle3` virtuals from `ComputeBackend`, exposing sidecar lifecycle and tap staging through a single `SidecarDrafterHost *sidecar_drafter_host()` capability query plus `set_hidden_tap_layers()` while unifying Metal's target hidden-tap staging across sidecar kinds. Retain native embedded `MTP` (`ExpertSlice::load_mtp` `nextn` draft blocks with zero-copy `macrdna_metal_buf_t` export) on the backend (driven through `MtpSpecDrafter`) rather than forcing it through `DFlash2`/`EAGLE-3` hidden taps.
 - **Shared Host Materializer & Scope Capture:** Extract ADR-0002-compliant host tensor dequantization/upload helpers (`materialize_rows`, `load_1d`, `load_2d`) into `engine/weight_materializer.{h,cpp}` and Scope step-capture host math into `engine/scope_capture.{h,cpp}`.
-- **Single GGML Kernel Index & Typed HIP Launches:** Define one canonical `ggml_type_index(GgmlType)` mapping in `engine/quant_format.h` shared by `metal_quant_ops.mm` and `hip_quant_ops.cpp` (eliminating divergent per-backend index tables). Replace untyped `void *params[]` arrays in core HIP launches with typed parameter structs or type-checked launch helpers so ABI mismatches fail at compile time.
-- **Explicit Capability Queries Over Optional Stubs:** Optional backend capabilities (Scope instrumentation, runtime LoRA, MoE expert cache, paged KV pool) MUST be exposed via explicit capability interfaces (returning `nullptr` when unsupported) rather than accumulating `-ENOTSUP` virtual stubs on `ComputeBackend`.
+- **Single GGML Kernel Index & Typed HIP Launches:** Define one canonical `ggml_type_index(GgmlType)` mapping in `engine/quant_format.h` shared by `metal_quant_ops.mm` and `hip_quant_ops.cpp` (eliminating divergent per-backend index tables). Replace untyped `void *params[]` arrays in core HIP launches with compile-time type-checked `launch()` / `launch3d()` helpers (`HipRuntime`, `HipQuantLaunchCtx`, `HipBackend`) so ABI mismatches fail at compile time.
+- **Explicit Capability Queries Over Optional Stubs (`engine/backend_capabilities.h`):** Optional backend capabilities (`ScopeCapability`, `LoraCapability`, `MoeCacheCapability`) MUST be exposed via explicit capability interfaces (`scope_capability()`, `lora_capability()`, `moe_cache_capability()` returning `nullptr` when unsupported) rather than accumulating `-ENOTSUP` virtual stubs on `ComputeBackend`.
 
 ### 5. Preserve Device-Specific `MoeExpertCache` Synchronization
 - Concentrate wave upload completion, torn-upload invalidation, and slot remapping ownership rules in `engine/moe_expert_cache.{h,cpp}` so Metal and HIP adapters cannot diverge on failure/reuse semantics, while preserving each device's intentional synchronization model (Metal wave waits vs. HIP asynchronous stream copies).
@@ -56,7 +56,8 @@ This ADR defines the binding contract for shared GPU runtime plumbing and for sh
 | HIP/CUDA `dlopen`, `hsaco`, streams, BAR0 chunked H2D, mock seam | `engine/hip_runtime.{h,cpp}` | `backend_hip.cpp`, `inkling2_hip.cpp`, `calibrate_probe_hip.cpp`, all 7 modality `*_hip.cpp` |
 | ADR-0002 host weight materialization helpers | `engine/weight_materializer.{h,cpp}` | All modality and backend weight loaders |
 | Scope step-capture host math | `engine/scope_capture.{h,cpp}` | `backend_{cpu,metal,hip}`, `inkling2_{cpu,metal,hip}` |
-| Speculative drafter orchestration & sidecar execution | `engine/spec_drafter.{h,cpp}`, `engine/{dflash2,eagle3,draft_hybrid,prediction_cursor,spec_adaptive}_*` | `ComputeBackend`, `backend_{cpu,metal,hip}`, `scheduler_exec.cpp` |
+| Optional backend capabilities (Scope, LoRA, MoE cache) | `engine/backend_capabilities.h` | `ComputeBackend` (no `-ENOTSUP` stubs), `scheduler*.cpp`, `scope_lens.{h,cpp}` |
+| Speculative drafter orchestration & sidecar execution | `engine/spec_drafter.{h,cpp}`, `engine/{dflash2,eagle3,draft_hybrid,prediction_cursor,spec_adaptive}_*` | `ComputeBackend` (`sidecar_drafter_host()` only), `backend_{cpu,metal,hip}`, `scheduler_exec.cpp` |
 | Canonical GGML variant index | `engine/quant_format.h` | `engine/metal_quant_ops.mm`, `engine/hip_quant_ops.cpp` |
 | Whole-trunk transformer forward execution | `engine/backend_metal.mm`, `engine/backend_hip.cpp`, `engine/backend_cpu.cpp` | Never abstracted into per-op virtual dispatch |
 
@@ -65,9 +66,10 @@ This ADR defines the binding contract for shared GPU runtime plumbing and for sh
 ## Automated Enforcement
 
 `scripts/check-runtime-seams.sh` (`make check-runtime-seams`, invoked automatically by `make test-asan`) mechanically verifies:
-1. **Single Metal bring-up owner:** Zero calls to `macrdna_metal_ctx_create` or `MTLCreateSystemDefaultDevice` anywhere in `engine/` outside `engine/metal_runtime.mm` (plus `engine/scheduler.cpp` if owning the top-level shared `MetalRuntime` bootstrap).
-2. **Single HIP/CUDA bring-up owner:** Zero `dlopen(` for HIP/CUDA libraries and zero `hipModuleLoadData` / `hipModuleLoad` / `cuModuleLoadData` / `cuModuleLoad` calls anywhere in `engine/` outside `engine/hip_runtime.cpp`.
-3. **No divergent GGML variant index tables:** Single `ggml_type_index` definition in `engine/quant_format.h`; zero duplicate `ggml_variant(` / `ggml_type_index(` switches in `engine/metal_quant_ops.mm` or `engine/hip_quant_ops.cpp`.
-4. **No new drafter virtuals on `ComputeBackend`:** Zero `dflash2` or `eagle3` method declarations in `engine/backend.h` once `SpecDrafter` extraction completes.
+1. **Single Metal bring-up owner:** Zero calls to `macrdna_metal_ctx_create` or `MTLCreateSystemDefaultDevice` anywhere in `engine/` outside `engine/metal_runtime.{h,mm}` (`METAL_TRANSITIONAL_ALLOWLIST` is empty).
+2. **Single HIP/CUDA bring-up owner:** Zero `dlopen(` for GPU libraries (only non-GPU `libespeak-ng` in `engine/kokoro_g2p.cpp` is allowlisted) and zero `hipModuleLoadData` / `hipModuleLoad` / `cuModuleLoadData` / `cuModuleLoad` calls anywhere in `engine/` outside `engine/hip_runtime.{h,cpp}` (`HIP_TRANSITIONAL_ALLOWLIST` is empty).
+3. **No divergent GGML variant index tables:** Single `kGgmlTypeCount` / `ggml_type_index` definition in `engine/quant_format.h`; zero duplicate `ggml_type_index(` definitions or legacy `ggml_variant(` references elsewhere in `engine/`.
+4. **Zero-GPU transitive include isolation:** `engine/model_fit.{h,cpp}`, `engine/engine_{options,config}.h`, `engine/model_memory_geometry.{h,cpp}`, `engine/scope_capture.{h,cpp}`, and `engine/snapshot_disk_codec.{h,cpp}` never transitively include GPU runtime, backend, or scheduler headers.
+5. **No drafter-specific virtuals on `ComputeBackend`:** Zero `dflash2` or `eagle3` method declarations in `engine/backend.h`.
 
-During incremental migration, `scripts/check-runtime-seams.sh` may carry an explicit, shrinking transitional allowlist (for example allowing `backend_metal.mm` and `backend_hip.cpp` while modality migration lands first), which MUST be emptied before this ADR transitions from `proposed` to `accepted`. Any intentional change to these seams MUST update this ADR and `scripts/check-runtime-seams.sh` in the same PR.
+Any intentional change to these seams MUST update this ADR and `scripts/check-runtime-seams.sh` in the same PR.
