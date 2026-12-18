@@ -25,6 +25,7 @@ ENGINE_STORE_NAMES := \
 	compressed_tensors_safetensors \
 	awq_gptq_safetensors \
 	model_store \
+	weight_materializer \
 	mla_model \
 	rope_math \
 	glm5_model \
@@ -104,6 +105,7 @@ ENGINE_FULL_EXTRA_NAMES := \
 	prediction_cursor \
 	tool_call \
 	tool_call_grammar \
+	hip_runtime \
 	hip_quant_ops \
 	hip_quant_exl3 \
 	hip_quant_fp4 \
@@ -141,6 +143,7 @@ ENGINE_METAL_CORE_NAMES := \
 	metal_quant_fp4 \
 	metal_quant_fitq \
 	metal_quant_awq_gptq \
+	metal_runtime \
 	metal_residency \
 	backend_metal \
 	inkling2_metal
@@ -154,6 +157,11 @@ ENGINE_METAL_MODALITY_NAMES := \
 	kokoro_metal \
 	audio_vlm_metal \
 	parakeet_metal
+
+ENGINE_HIP_RUNTIME_OBJ := $(ENGINE_OBJ_DIR)/hip_runtime.o
+ASAN_HIP_RUNTIME_OBJ := $(ASAN_OBJ_DIR)/engine_hip_runtime.o
+ENGINE_METAL_RUNTIME_OBJS := $(ENGINE_OBJ_DIR)/metal_runtime.o $(ENGINE_OBJ_DIR)/metal_residency.o
+ASAN_METAL_RUNTIME_OBJS := $(ASAN_OBJ_DIR)/engine_mm_metal_runtime.o $(ASAN_OBJ_DIR)/engine_mm_metal_residency.o
 
 # Release engine object lists
 ENGINE_STORE_OBJS := $(addprefix $(ENGINE_OBJ_DIR)/,$(addsuffix .o,$(ENGINE_STORE_NAMES)))

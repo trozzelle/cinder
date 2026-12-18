@@ -216,6 +216,69 @@ int slice_weight_expert_2d(const TensorView &t3d,
 			   uint64_t n_rows,
 			   TensorView &out);
 
+inline constexpr size_t kGgmlTypeCount = 26u;
+
+/* Canonical dense index [0, kGgmlTypeCount) for pure GgmlType variants, or -1 otherwise. */
+inline int ggml_type_index(GgmlType t)
+{
+	switch (t) {
+	case GgmlType::F32:
+		return 0;
+	case GgmlType::F16:
+		return 1;
+	case GgmlType::BF16:
+		return 2;
+	case GgmlType::Q4_0:
+		return 3;
+	case GgmlType::Q4_1:
+		return 4;
+	case GgmlType::Q5_0:
+		return 5;
+	case GgmlType::Q5_1:
+		return 6;
+	case GgmlType::Q8_0:
+		return 7;
+	case GgmlType::Q4_K:
+		return 8;
+	case GgmlType::Q5_K:
+		return 9;
+	case GgmlType::Q6_K:
+		return 10;
+	case GgmlType::IQ4_NL:
+		return 11;
+	case GgmlType::MXFP4:
+		return 12;
+	case GgmlType::NVFP4:
+		return 13;
+	case GgmlType::Q2_K:
+		return 14;
+	case GgmlType::Q3_K:
+		return 15;
+	case GgmlType::IQ2_XXS:
+		return 16;
+	case GgmlType::IQ2_XS:
+		return 17;
+	case GgmlType::IQ3_XXS:
+		return 18;
+	case GgmlType::IQ1_S:
+		return 19;
+	case GgmlType::IQ3_S:
+		return 20;
+	case GgmlType::IQ2_S:
+		return 21;
+	case GgmlType::IQ4_XS:
+		return 22;
+	case GgmlType::IQ1_M:
+		return 23;
+	case GgmlType::TQ1_0:
+		return 24;
+	case GgmlType::TQ2_0:
+		return 25;
+	default:
+		return -1;
+	}
+}
+
 /* Format-dispatched CPU row dequantization and dot product. */
 void dequant_weight_row(const WeightBundle &b,
 			uint64_t row_idx,
