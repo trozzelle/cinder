@@ -292,6 +292,7 @@ struct MockChildServer {
 	std::string        last_method;
 	std::string        last_path;
 	std::string        last_body;
+	std::string raw_response_override;
 	std::map<std::string, std::string> stored_responses;
 	std::atomic<int>   resp_seq{1};
 	std::atomic<int>   requests_seen{0};
@@ -474,6 +475,19 @@ struct MockChildServer {
 			send_all(cfd, s.data(), s.size());
 			::close(cfd);
 			return;
+		}
+
+		{
+			std::string override_resp;
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				override_resp = raw_response_override;
+			}
+			if (!override_resp.empty()) {
+				(void)send_all(cfd, override_resp.data(), override_resp.size());
+				::close(cfd);
+				return;
+			}
 		}
 
 		if (method == "GET" || method == "DELETE") {
@@ -4866,6 +4880,157 @@ bool test_auto_disagg_router_config()
 	return true;
 }
 
+bool test_rfc9112_smuggling_rejection()
+{
+	MockCluster cluster;
+	RouterServerOptions sopts;
+	sopts.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	sopts.api_key = "secret";
+	sopts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, sopts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::string host = "127.0.0.1:" + std::to_string(port);
+
+	/* 1. Colon-less header line -> 400 */
+	{
+		const std::string req = "GET /health HTTP/1.1\r\n"
+		                        "Host: " +
+		                        host +
+		                        "\r\n"
+		                        "BadHeaderLine\r\n"
+		                        "Connection: close\r\n\r\n";
+		CHECK(raw_http_status(port, req) == 400, "colon-less header line must return 400");
+	}
+
+	/* 2. Combined Transfer-Encoding: chunked + Content-Length -> 400 */
+	{
+		const std::string req = "POST /v1/chat/completions HTTP/1.1\r\n"
+		                        "Host: " +
+		                        host +
+		                        "\r\n"
+		                        "Authorization: Bearer secret\r\n"
+		                        "Transfer-Encoding: chunked\r\n"
+		                        "Content-Length: 4\r\n"
+		                        "Connection: close\r\n\r\n"
+		                        "0\r\n\r\n";
+		CHECK(raw_http_status(port, req) == 400,
+		      "combined Transfer-Encoding + Content-Length must return 400");
+	}
+
+	/* 3. Non-chunked Transfer-Encoding: x-chunked -> 400 or 501 */
+	{
+		const std::string req = "POST /v1/chat/completions HTTP/1.1\r\n"
+		                        "Host: " +
+		                        host +
+		                        "\r\n"
+		                        "Authorization: Bearer secret\r\n"
+		                        "Transfer-Encoding: x-chunked\r\n"
+		                        "Connection: close\r\n\r\n"
+		                        "0\r\n\r\n";
+		const int st = raw_http_status(port, req);
+		CHECK(st == 400 || st == 501,
+		      "non-chunked Transfer-Encoding: x-chunked must return 400 or 501");
+	}
+
+	/* 4. Bare LF line endings -> 400 */
+	{
+		const std::string req = "GET /health HTTP/1.1\n"
+		                        "Host: " +
+		                        host +
+		                        "\n"
+		                        "Connection: close\n\n";
+		CHECK(raw_http_status(port, req) == 400, "bare LF request headers must return 400");
+	}
+
+	srv.stop();
+	std::printf("[PASS] test_rfc9112_smuggling_rejection\n");
+	return true;
+}
+
+bool test_upstream_malformed_response_headers_return_502()
+{
+	MockCluster cluster;
+	RouterServerOptions sopts;
+	sopts.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	sopts.api_key = "secret";
+	sopts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, sopts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {
+		{"Authorization", "Bearer secret"},
+	};
+
+	CHECK(http_request(port, "POST", "/v1/chat/completions",
+	                   "{\"model\":\"coder\",\"messages\":[]}", auth)
+	                      .status == 200,
+	      "initial coder request succeeds");
+	auto child = cluster.child_for("coder");
+	CHECK(child != nullptr, "coder child running");
+
+	/* 1. Colon-less header line from upstream child -> 502 model_server_failed */
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 200 OK\r\n"
+					       "MalformedHeaderWithoutColon\r\n"
+					       "Content-Type: application/json\r\n"
+					       "Content-Length: 2\r\n\r\n{}";
+	}
+	{
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+		                      "{\"model\":\"coder\",\"messages\":[]}", auth);
+		CHECK(r.status == 502, "colon-less upstream header must return 502");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_server_failed",
+		      "colon-less upstream header must yield model_server_failed");
+	}
+
+	/* 2. Combined Transfer-Encoding + Content-Length from upstream child -> 502 */
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 200 OK\r\n"
+					       "Content-Type: application/json\r\n"
+					       "Transfer-Encoding: chunked\r\n"
+					       "Content-Length: 2\r\n\r\n0\r\n\r\n";
+	}
+	{
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+		                      "{\"model\":\"coder\",\"messages\":[]}", auth);
+		CHECK(r.status == 502, "combined upstream TE+CL headers must return 502");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_server_failed",
+		      "combined upstream TE+CL headers must yield model_server_failed");
+	}
+
+	/* 3. Oversized upstream response headers (> kMaxHttpHeaderBytes) -> 502 */
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 200 OK\r\nX-Pad: " +
+		                               std::string(http::kMaxHttpHeaderBytes + 64u, 'a') +
+		                               "\r\nContent-Length: 2\r\n\r\n{}";
+	}
+	{
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+		                      "{\"model\":\"coder\",\"messages\":[]}", auth);
+		CHECK(r.status == 502, "oversized upstream response headers must return 502");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_server_failed",
+		      "oversized upstream response headers must yield model_server_failed");
+	}
+
+	srv.stop();
+	std::printf("[PASS] test_upstream_malformed_response_headers_return_502\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -4891,6 +5056,8 @@ int main()
 	(void)test_ollama_lifecycle_routes();
 	(void)test_router_keep_awake_lifecycle();
 	(void)test_auto_disagg_router_config();
+	(void)test_rfc9112_smuggling_rejection();
+	(void)test_upstream_malformed_response_headers_return_502();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

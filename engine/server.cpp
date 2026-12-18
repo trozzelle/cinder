@@ -63,22 +63,12 @@ namespace cinder {
 
 size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision, bool has_audio)
 {
-	constexpr size_t kFloorBytes = 64u * 1024u * 1024u; /* floor for base64 images / PDFs */
-	size_t cap = kFloorBytes;
-	if (has_vision) {
-		const size_t b64 = (e.max_video_bytes / 3u + 1u) * 4u + 4u * 1024u * 1024u;
-		cap = std::max<size_t>(cap, b64);
-	}
-	if (has_audio) {
-		const size_t audio_cap = e.max_audio_bytes + 8u * 1024u * 1024u;
-		cap = std::max<size_t>(cap, audio_cap);
-	}
-	return cap;
+	return http::compute_max_media_http_body_bytes(http::kMinHttpBodyBytes, e.max_video_bytes,
+	                                               e.max_audio_bytes, has_vision, has_audio);
 }
 
-namespace {
-
-constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
+namespace
+{
 constexpr uint64_t kMaxRequestDecodedPixels =
 	64ull * 1024ull * 1024ull;          /* summed over a request's images/video frames */
 constexpr size_t kMaxRequestImages   = 32u; /* decoded images + PDF pages per request, all adapters */
@@ -226,320 +216,35 @@ int write_port_file_atomic(const std::string &path, uint16_t port, dev_t &dev_ou
 	return rc;
 }
 
-bool send_all(int fd, const void *data, size_t len)
+void send_http_response(int fd, int code, const char *content_type, const std::string &body,
+                        const http::HttpReplyContext &reply_ctx)
 {
-	const auto *p = static_cast<const uint8_t *>(data);
-	size_t off = 0u;
-	while (off < len) {
-		ssize_t n = ::send(fd, p + off, len - off, 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return false;
-		}
-		if (n == 0)
-			return false;
-		off += static_cast<size_t>(n);
-	}
-	return true;
+	(void)http::send_http_response(fd, code, content_type ? content_type : "", body, reply_ctx);
 }
 
-bool send_chunk(int fd, std::string_view payload)
-{
-	if (payload.empty())
-		return true;
-	char hdr[32];
-	int hlen = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", payload.size());
-	if (hlen <= 0)
-		return false;
-	return send_all(fd, hdr, static_cast<size_t>(hlen)) &&
-	       send_all(fd, payload.data(), payload.size()) &&
-	       send_all(fd, "\r\n", 2u);
-}
-
-bool send_chunk_eof(int fd)
-{
-	return send_all(fd, "0\r\n\r\n", 5u);
-}
-
-bool peer_disconnected(int fd)
-{
-	struct pollfd pfd{};
-	pfd.fd     = fd;
-	pfd.events = POLLIN | POLLERR | POLLHUP;
-	int rc = ::poll(&pfd, 1, 0);
-	if (rc <= 0)
-		return false;
-	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
-		return true;
-	if (pfd.revents & POLLIN) {
-		char peek = 0;
-		ssize_t n = ::recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-		if (n == 0)
-			return true;
-	}
-	return false;
-}
-
-struct CorsReplyPolicy {
-	std::string allow_origin;
-	bool        vary            = false;
-	bool        allow_scope_hdr = false;
-	bool        is_preflight    = false;
-};
-
-thread_local CorsReplyPolicy g_cors_reply_policy;
-
-struct ScopedCorsReplyPolicy {
-	CorsReplyPolicy prev;
-	explicit ScopedCorsReplyPolicy(CorsReplyPolicy next) : prev(std::move(g_cors_reply_policy))
-	{
-		g_cors_reply_policy = std::move(next);
-	}
-	~ScopedCorsReplyPolicy() { g_cors_reply_policy = std::move(prev); }
-	ScopedCorsReplyPolicy(const ScopedCorsReplyPolicy &)            = delete;
-	ScopedCorsReplyPolicy &operator=(const ScopedCorsReplyPolicy &) = delete;
-};
-
-bool is_valid_http_origin_literal(std::string_view origin)
-{
-	if (origin.empty())
-		return false;
-	for (unsigned char c : origin) {
-		if (c <= 0x20u || c >= 0x7Fu)
-			return false;
-	}
-	const size_t sep = origin.find("://");
-	if (sep == std::string_view::npos)
-		return false;
-	const std::string scheme = lower_ascii(origin.substr(0u, sep));
-	if (scheme != "http" && scheme != "https")
-		return false;
-	const std::string_view auth = origin.substr(sep + 3u);
-	if (auth.empty() ||
-	    auth.find('/') != std::string_view::npos ||
-	    auth.find('?') != std::string_view::npos ||
-	    auth.find('#') != std::string_view::npos ||
-	    auth.find('@') != std::string_view::npos)
-		return false;
-	return true;
-}
-
-int parse_cors_origin_config(const std::string &raw,
-			     bool &wildcard_out,
-			     std::vector<std::string> &allowed_out,
-			     std::string *err)
-{
-	wildcard_out = false;
-	allowed_out.clear();
-	std::string trimmed = trim_ws(raw);
-	if (trimmed.empty())
-		return 0;
-	if (trimmed == "*") {
-		wildcard_out = true;
-		return 0;
-	}
-	size_t pos = 0u;
-	while (pos <= trimmed.size()) {
-		size_t comma = trimmed.find(',', pos);
-		std::string tok = trim_ws(comma == std::string::npos
-						  ? std::string_view(trimmed).substr(pos)
-						  : std::string_view(trimmed).substr(pos, comma - pos));
-		if (!is_valid_http_origin_literal(tok)) {
-			set_err(err, "invalid --cors-origin entry '" + tok +
-				     "' (expected '*' or comma-separated http(s)://<host>[:port] origins)");
-			return -EINVAL;
-		}
-		allowed_out.push_back(std::move(tok));
-		if (comma == std::string::npos)
-			break;
-		pos = comma + 1u;
-	}
-	return 0;
-}
-
-void evaluate_cors_policy(const std::unordered_map<std::string, std::string> &headers,
-			  bool cors_wildcard,
-			  const std::vector<std::string> &cors_allowed,
-			  CorsReplyPolicy &policy_out,
-			  bool &origin_rejected_out)
-{
-	policy_out          = CorsReplyPolicy{};
-	origin_rejected_out = false;
-
-	auto oit = headers.find("origin");
-	if (oit == headers.end()) {
-		if (cors_wildcard)
-			policy_out.allow_origin = "*";
-		return;
-	}
-
-	const std::string &req_origin = oit->second;
-	if (req_origin.find('\r') != std::string::npos || req_origin.find('\n') != std::string::npos) {
-		origin_rejected_out = true;
-		return;
-	}
-	const bool loopback_origin = scope::is_loopback_origin(req_origin);
-	if (cors_wildcard) {
-		policy_out.allow_origin    = "*";
-		policy_out.allow_scope_hdr = loopback_origin;
-		return;
-	}
-	if (!cors_allowed.empty()) {
-		for (const auto &allowed : cors_allowed) {
-			if (allowed == req_origin) {
-				policy_out.allow_origin    = req_origin;
-				policy_out.vary            = true;
-				policy_out.allow_scope_hdr = loopback_origin;
-				return;
-			}
-		}
-		origin_rejected_out = true;
-		return;
-	}
-	/* Default policy: allow loopback browser origins only, never external origins. */
-	if (loopback_origin) {
-		policy_out.allow_origin    = req_origin;
-		policy_out.vary            = true;
-		policy_out.allow_scope_hdr = true;
-		return;
-	}
-	origin_rejected_out = true;
-}
-
-bool is_valid_api_key(std::string_view key)
-{
-	if (key.empty())
-		return true;
-	for (unsigned char c : key) {
-		/* Require printable non-whitespace ASCII so header values stay unambiguous. */
-		if (c <= 0x20u || c >= 0x7Fu)
-			return false;
-	}
-	return true;
-}
-
-bool constant_time_equals(std::string_view input, std::string_view expected)
-{
-	volatile uint8_t diff = (input.size() == expected.size()) ? 0u : 1u;
-	for (size_t i = 0u; i < expected.size(); i++) {
-		const uint8_t ca = (i < input.size()) ? static_cast<uint8_t>(input[i]) : 0u;
-		const uint8_t cb = static_cast<uint8_t>(expected[i]);
-		diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(ca ^ cb));
-	}
-	return diff == 0u;
-}
-
-bool verify_request_api_key(const std::unordered_map<std::string, std::string> &headers,
-			    std::string_view expected_key)
-{
-	if (expected_key.empty())
-		return true;
-
-	bool saw_credential = false;
-	if (auto ait = headers.find("authorization"); ait != headers.end()) {
-		saw_credential = true;
-		std::string_view v(ait->second);
-		size_t sp = v.find_first_of(" \t");
-		if (sp == std::string_view::npos)
-			return false;
-		if (lower_ascii(v.substr(0u, sp)) != "bearer")
-			return false;
-		size_t tok_start = v.find_first_not_of(" \t", sp);
-		if (tok_start == std::string_view::npos)
-			return false;
-		std::string_view token = v.substr(tok_start);
-		if (!constant_time_equals(token, expected_key))
-			return false;
-	}
-	if (auto xit = headers.find("x-api-key"); xit != headers.end()) {
-		saw_credential = true;
-		if (!constant_time_equals(xit->second, expected_key))
-			return false;
-	}
-	return saw_credential;
-}
-
-const char *http_status_text(int code)
-{
-	switch (code) {
-	case 200: return "OK";
-	case 204: return "No Content";
-	case 400: return "Bad Request";
-	case 401: return "Unauthorized";
-	case 403: return "Forbidden";
-	case 404: return "Not Found";
-	case 405: return "Method Not Allowed";
-	case 409: return "Conflict";
-	case 413: return "Payload Too Large";
-	case 500: return "Internal Server Error";
-	case 501: return "Not Implemented";
-	case 503: return "Service Unavailable";
-	default:  return "Error";
-	}
-}
-
-void send_http_response(int fd,
-			int code,
-			const char *content_type,
-			const std::string &body)
-{
-	std::ostringstream ss;
-	ss << "HTTP/1.1 " << code << " " << http_status_text(code) << "\r\n"
-	   << "Content-Type: " << content_type << "\r\n"
-	   << "Content-Length: " << body.size() << "\r\n";
-	if (code == 401)
-		ss << "WWW-Authenticate: Bearer\r\n";
-	if (!g_cors_reply_policy.allow_origin.empty()) {
-		ss << "Access-Control-Allow-Origin: " << g_cors_reply_policy.allow_origin << "\r\n";
-		if (g_cors_reply_policy.vary)
-			ss << "Vary: Origin\r\n";
-		if (g_cors_reply_policy.is_preflight) {
-			ss << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Anthropic-Version, "
-			      "Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access";
-			if (g_cors_reply_policy.allow_scope_hdr)
-				ss << ", X-Scope-Trace, X-Scope-Trace-Client, X-Scope-Steer, X-Scope-Edit";
-			ss << "\r\n";
-			ss << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
-		}
-	}
-	ss << "Connection: close\r\n\r\n";
-	std::string hdr = ss.str();
-	(void)send_all(fd, hdr.data(), hdr.size());
-	if (!body.empty())
-		(void)send_all(fd, body.data(), body.size());
-}
-
-void send_json_error(int fd, int code, const std::string &msg, const char *err_type = "invalid_request_error")
+void send_json_error(int fd, int code, const std::string &msg,
+                     const http::HttpReplyContext &reply_ctx,
+                     const char *err_type = "invalid_request_error")
 {
 	JsonValue root = JsonValue::make_object();
 	JsonValue err  = JsonValue::make_object();
 	err["message"] = msg;
 	err["type"]    = err_type;
 	root["error"]  = std::move(err);
-	send_http_response(fd, code, "application/json", json_stringify(root));
+	send_http_response(fd, code, "application/json", json_stringify(root), reply_ctx);
 }
 
-bool start_sse_response(int fd, const char *content_type = "text/event-stream; charset=utf-8")
+bool start_sse_response(int fd, const http::HttpReplyContext &reply_ctx,
+                        const char *content_type = "text/event-stream; charset=utf-8")
 {
-	std::ostringstream ss;
-	ss << "HTTP/1.1 200 OK\r\n"
-	   << "Content-Type: " << content_type << "\r\n"
-	   << "Cache-Control: no-cache\r\n"
-	   << "Transfer-Encoding: chunked\r\n";
-	if (!g_cors_reply_policy.allow_origin.empty()) {
-		ss << "Access-Control-Allow-Origin: " << g_cors_reply_policy.allow_origin << "\r\n";
-		if (g_cors_reply_policy.vary)
-			ss << "Vary: Origin\r\n";
-	}
-	ss << "Connection: close\r\n\r\n";
-	std::string hdr = ss.str();
-	return send_all(fd, hdr.data(), hdr.size());
+	return http::send_sse_headers(
+		fd, reply_ctx, content_type ? content_type : "text/event-stream; charset=utf-8");
 }
 
 struct SseStream {
 	int fd;
 	std::atomic<bool> &cancel_flag;
+	const http::HttpReplyContext &reply_ctx;
 	bool started = false;
 	bool ok      = true;
 	const char *content_type =
@@ -551,7 +256,7 @@ struct SseStream {
 			return false;
 		if (!started) {
 			started = true;
-			if (!start_sse_response(fd, content_type)) {
+			if (!start_sse_response(fd, reply_ctx, content_type)) {
 				ok = false;
 				cancel_flag.store(true, std::memory_order_relaxed);
 				return false;
@@ -565,7 +270,7 @@ struct SseStream {
 		if (!ensure_started())
 			return false;
 		std::string line = "data: " + json_stringify(chunk) + "\n\n";
-		if (!send_chunk(fd, line)) {
+		if (!http::send_chunked_frame(fd, line)) {
 			ok = false;
 			cancel_flag.store(true, std::memory_order_relaxed);
 			return false;
@@ -589,7 +294,7 @@ struct SseStream {
 	{
 		if (!ensure_started())
 			return false;
-		if (!send_chunk(fd, frames)) {
+		if (!http::send_chunked_frame(fd, frames)) {
 			ok = false;
 			cancel_flag.store(true, std::memory_order_relaxed);
 			return false;
@@ -606,15 +311,15 @@ struct SseStream {
 	void finish_done()
 	{
 		if (ok) {
-			(void)send_chunk(fd, "data: [DONE]\n\n");
-			(void)send_chunk_eof(fd);
+			(void)http::send_chunked_frame(fd, "data: [DONE]\n\n");
+			(void)http::send_chunked_eof(fd);
 		}
 	}
 
 	void finish_eof()
 	{
 		if (started && ok)
-			(void)send_chunk_eof(fd);
+			(void)http::send_chunked_eof(fd);
 	}
 };
 
@@ -871,314 +576,6 @@ const char *compute_finish_reason(const GenerateRequest &req,
 	const bool hit_eos = (!st.generated_ids.empty() && tok.is_eos(st.generated_ids.back()));
 	const bool hit_len = (!st.stopped_by_sequence && !hit_eos);
 	return hit_len ? "length" : "stop";
-}
-
-struct HttpRequest {
-	std::string method;
-	std::string path;
-	std::string query;
-	std::unordered_map<std::string, std::string> headers;
-	std::string body;
-};
-
-ssize_t recv_some(int fd, char *dst, size_t cap)
-{
-	for (;;) {
-		ssize_t n = ::recv(fd, dst, cap, 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		return n;
-	}
-}
-
-bool has_bare_cr_or_lf(std::string_view s)
-{
-	return s.find('\r') != std::string_view::npos ||
-	       s.find('\n') != std::string_view::npos;
-}
-
-bool is_valid_http_header_name(std::string_view name)
-{
-	if (name.empty())
-		return false;
-	for (unsigned char c : name) {
-		/* RFC 9110 §5.6.2 token characters (rejects whitespace, ':', and CTLs). */
-		if (c <= 0x20u || c >= 0x7Fu || c == ':')
-			return false;
-	}
-	return true;
-}
-
-int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out_body,
-                      size_t max_body_bytes)
-{
-	char tmp[4096];
-	auto ensure_bytes = [&](size_t need) -> int {
-		while (buf.size() - cursor < need) {
-			if (cursor > 0u && cursor >= 4096u) {
-				buf.erase(0u, cursor);
-				cursor = 0u;
-			}
-			ssize_t n = recv_some(fd, tmp, sizeof(tmp));
-			if (n <= 0)
-				return -1;
-			buf.append(tmp, static_cast<size_t>(n));
-		}
-		return 0;
-	};
-
-	auto read_crlf_line = [&](std::string &line, size_t max_len) -> int {
-		size_t scan = cursor;
-		for (;;) {
-			size_t pos = buf.find("\r\n", scan);
-			if (pos != std::string::npos) {
-				if (pos - cursor > max_len)
-					return 400;
-				std::string_view sv(buf.data() + cursor, pos - cursor);
-				if (has_bare_cr_or_lf(sv))
-					return 400;
-				line.assign(sv.data(), sv.size());
-				cursor = pos + 2u;
-				return 0;
-			}
-			if (buf.size() - cursor > max_len + 2u)
-				return 400;
-			if (cursor > 0u && cursor >= 4096u) {
-				buf.erase(0u, cursor);
-				cursor = 0u;
-			}
-			scan = (buf.size() > cursor) ? (buf.size() - 1u) : cursor;
-			ssize_t n = recv_some(fd, tmp, sizeof(tmp));
-			if (n <= 0)
-				return -1;
-			buf.append(tmp, static_cast<size_t>(n));
-		}
-	};
-
-	out_body.clear();
-	for (;;) {
-		std::string size_line;
-		int lrc = read_crlf_line(size_line, 1024u);
-		if (lrc != 0)
-			return lrc;
-		size_t semi = size_line.find(';');
-		std::string hex_s = trim_ws(semi == std::string::npos
-						    ? std::string_view(size_line)
-						    : std::string_view(size_line).substr(0u, semi));
-		if (hex_s.empty())
-			return 400;
-		uint64_t chunk_len = 0u;
-		for (char c : hex_s) {
-			uint64_t d = 0u;
-			if (c >= '0' && c <= '9')      d = static_cast<uint64_t>(c - '0');
-			else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + (c - 'a'));
-			else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + (c - 'A'));
-			else return 400;
-			if (chunk_len > (max_body_bytes - d) / 16u)
-				return 413;
-			chunk_len = (chunk_len << 4) | d;
-		}
-
-		if (chunk_len == 0u) {
-			/* Consume optional trailer headers up to empty line. */
-			size_t trailer_bytes = 0u;
-			for (;;) {
-				std::string tline;
-				int trc = read_crlf_line(tline, kMaxHttpHeaderBytes);
-				if (trc != 0)
-					return trc;
-				if (tline.empty())
-					return 0;
-				size_t tcolon = tline.find(':');
-				if (tcolon == std::string::npos ||
-				    !is_valid_http_header_name(std::string_view(tline).substr(0u, tcolon)))
-					return 400;
-				trailer_bytes += tline.size() + 2u;
-				if (trailer_bytes > kMaxHttpHeaderBytes)
-					return 413;
-			}
-		}
-
-		if (chunk_len > max_body_bytes - out_body.size())
-			return 413;
-
-		size_t rem = static_cast<size_t>(chunk_len);
-		while (rem > 0u) {
-			if (cursor == buf.size()) {
-				buf.clear();
-				cursor = 0u;
-				size_t want = std::min(sizeof(tmp), rem);
-				ssize_t n = recv_some(fd, tmp, want);
-				if (n <= 0)
-					return -1;
-				out_body.append(tmp, static_cast<size_t>(n));
-				rem -= static_cast<size_t>(n);
-			} else {
-				size_t take = std::min(rem, buf.size() - cursor);
-				out_body.append(buf.data() + cursor, take);
-				cursor += take;
-				rem -= take;
-			}
-		}
-
-		int crc = ensure_bytes(2u);
-		if (crc != 0)
-			return crc;
-		if (buf[cursor] != '\r' || buf[cursor + 1u] != '\n')
-			return 400;
-		cursor += 2u;
-	}
-}
-
-/*
- * The path of the request target on the first line of the bytes received so far; "" while the line, or the end of its
- * target, has not arrived. A request that is turned away before its headers are complete can still be answered in the
- * error envelope of the endpoint it was addressed to.
- */
-std::string peek_request_path(std::string_view received)
-{
-	const std::string_view line = received.substr(0u, received.find("\r\n"));
-	const size_t           sp   = line.find(' ');
-	if (sp == std::string_view::npos)
-		return {};
-	const std::string_view target = line.substr(sp + 1u);
-	const size_t           end    = target.find_first_of(" ?");
-	return end == std::string_view::npos ? std::string() : std::string(target.substr(0u, end));
-}
-
-/* Returns 0 on valid request, >0 HTTP error code on client error, -1 on EOF/IO error. */
-int read_http_request(int fd, HttpRequest &out, size_t max_body_bytes)
-{
-	std::string buf;
-	buf.reserve(4096);
-	char tmp[4096];
-	size_t hdr_end = std::string::npos;
-
-	while (hdr_end == std::string::npos) {
-		size_t search_from = (buf.size() >= 3u) ? (buf.size() - 3u) : 0u;
-		ssize_t n = recv_some(fd, tmp, sizeof(tmp));
-		if (n <= 0)
-			return -1;
-		buf.append(tmp, static_cast<size_t>(n));
-		hdr_end = buf.find("\r\n\r\n", search_from);
-		const size_t hdr_bytes = (hdr_end == std::string::npos) ? buf.size() : hdr_end;
-		if (hdr_bytes > kMaxHttpHeaderBytes) {
-			out.path = peek_request_path(buf);
-			return 413;
-		}
-	}
-
-	std::string_view hdr_block(buf.data(), hdr_end);
-	size_t line_end = hdr_block.find("\r\n");
-	std::string_view req_line = (line_end == std::string::npos) ? hdr_block : hdr_block.substr(0, line_end);
-	if (has_bare_cr_or_lf(req_line))
-		return 400;
-
-	size_t sp1 = req_line.find(' ');
-	if (sp1 == std::string::npos || sp1 == 0u)
-		return 400;
-	size_t sp2 = req_line.find(' ', sp1 + 1u);
-	if (sp2 == std::string::npos || sp2 == sp1 + 1u || sp2 + 1u >= req_line.size())
-		return 400;
-	if (req_line.find(' ', sp2 + 1u) != std::string_view::npos)
-		return 400;
-
-	out.method = std::string(req_line.substr(0, sp1));
-	std::string raw_path(req_line.substr(sp1 + 1u, sp2 - sp1 - 1u));
-	size_t qmark = raw_path.find('?');
-	out.path = (qmark == std::string::npos) ? raw_path : raw_path.substr(0, qmark);
-	out.query = (qmark == std::string::npos) ? std::string() : raw_path.substr(qmark + 1u);
-
-	bool has_content_len = false;
-	bool is_chunked = false;
-	bool expect_continue = false;
-	size_t content_len = 0u;
-	if (line_end != std::string::npos) {
-		size_t pos = line_end + 2u;
-		while (pos < hdr_block.size()) {
-			size_t next = hdr_block.find("\r\n", pos);
-			std::string_view line = (next == std::string::npos)
-						? hdr_block.substr(pos)
-						: hdr_block.substr(pos, next - pos);
-			if (has_bare_cr_or_lf(line))
-				return 400;
-			size_t colon = line.find(':');
-			if (colon == std::string::npos)
-				return 400;
-			std::string_view raw_name = line.substr(0u, colon);
-			if (!is_valid_http_header_name(raw_name))
-				return 400;
-			std::string k = lower_ascii(raw_name);
-			std::string v = trim_ws(line.substr(colon + 1u));
-			if ((k == "host" || k == "origin" || k == "sec-fetch-site" ||
-			     k == "authorization" || k == "x-api-key") &&
-			    out.headers.find(k) != out.headers.end())
-				return 400;
-			out.headers[k] = v;
-			if (k == "content-length") {
-				if (has_content_len || v.empty())
-					return 400;
-				for (char c : v) {
-					if (c < '0' || c > '9')
-						return 400;
-				}
-				char *ep = nullptr;
-				errno = 0;
-				unsigned long long cl = std::strtoull(v.c_str(), &ep, 10);
-				if (errno != 0 || !ep || *ep != '\0')
-					return 413;
-				if (cl > max_body_bytes)
-					return 413;
-				content_len = static_cast<size_t>(cl);
-				has_content_len = true;
-			} else if (k == "transfer-encoding") {
-				if (is_chunked)
-					return 400;
-				std::string te = lower_ascii(v);
-				if (te == "chunked")
-					is_chunked = true;
-				else
-					return 400;
-			} else if (k == "expect") {
-				if (lower_ascii(v) == "100-continue")
-					expect_continue = true;
-			}
-			if (next == std::string::npos)
-				break;
-			pos = next + 2u;
-		}
-	}
-
-	if (is_chunked && has_content_len)
-		return 400;
-
-	if (expect_continue) {
-		static constexpr const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
-		if (!send_all(fd, kContinue, sizeof(kContinue) - 1u))
-			return -1;
-	}
-
-	size_t body_start = hdr_end + 4u;
-	if (is_chunked)
-		return read_chunked_body(fd, buf, body_start, out.body, max_body_bytes);
-
-	out.body.clear();
-	out.body.reserve(content_len);
-	if (buf.size() > body_start) {
-		size_t avail = std::min(content_len, buf.size() - body_start);
-		out.body.append(buf.data() + body_start, avail);
-	}
-	while (out.body.size() < content_len) {
-		size_t want = std::min(sizeof(tmp), content_len - out.body.size());
-		ssize_t n = recv_some(fd, tmp, want);
-		if (n <= 0)
-			return -1;
-		out.body.append(tmp, static_cast<size_t>(n));
-	}
-	return 0;
 }
 
 void parse_common_sampling(const JsonValue &j, GenerateRequest &req, uint32_t default_max_tokens)
@@ -2328,10 +1725,12 @@ bool is_anthropic_path(std::string_view path)
 	return path == "/v1/messages" || path == "/v1/messages/count_tokens";
 }
 
-void send_anthropic_error(int fd, int code, const std::string &msg)
+void send_anthropic_error(int fd, int code, const std::string &msg,
+                          const http::HttpReplyContext &reply_ctx)
 {
 	send_http_response(fd, code, "application/json",
-			   format_anthropic_error(anthropic_error_type_for_status(code), msg));
+	                   format_anthropic_error(anthropic_error_type_for_status(code), msg),
+	                   reply_ctx);
 }
 
 /* ---- Ollama compatibility (/api routes) ---- */
@@ -2341,9 +1740,10 @@ bool is_ollama_path(const std::string &path)
 	return path.rfind("/api/", 0u) == 0u;
 }
 
-void send_ollama_error(int fd, int code, const std::string &msg)
+void send_ollama_error(int fd, int code, const std::string &msg,
+                       const http::HttpReplyContext &reply_ctx)
 {
-	send_http_response(fd, code, "application/json", format_ollama_error(msg));
+	send_http_response(fd, code, "application/json", format_ollama_error(msg), reply_ctx);
 }
 
 /*
@@ -2522,9 +1922,9 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		set_err(err, "--port-file cannot be combined with a unix: listen address");
 		return -EINVAL;
 	}
-	if (int crc = parse_cors_origin_config(opts_.cors_origin, cors_wildcard_, cors_allowed_origins_, err); crc != 0)
+	if (int crc = http::parse_cors_origin_config(opts_.cors_origin, cors_cfg_, err); crc != 0)
 		return crc;
-	if (!is_valid_api_key(opts_.api_key)) {
+	if (!http::is_valid_api_key(opts_.api_key)) {
 		set_err(err, "invalid --api-key / $CINDER_API_KEY (must contain printable non-whitespace ASCII characters)");
 		return -EINVAL;
 	}
@@ -4288,7 +3688,8 @@ void CinderServer::accept_loop()
 				}
 			}
 			if (!admitted) {
-				send_json_error(cfd, 503, "too many concurrent connections", "service_unavailable");
+				send_json_error(cfd, 503, "too many concurrent connections",
+				                http::HttpReplyContext{}, "service_unavailable");
 				::close(cfd);
 				continue;
 			}
@@ -4322,7 +3723,8 @@ void CinderServer::accept_loop()
 					active_conns_--;
 				}
 				conn_cv_.notify_all();
-				send_json_error(cfd, 503, "unable to spawn connection handler", "service_unavailable");
+				send_json_error(cfd, 503, "unable to spawn connection handler",
+				                http::HttpReplyContext{}, "service_unavailable");
 				::close(cfd);
 			}
 		}
@@ -4858,24 +4260,24 @@ CinderServer::compose_thinking_constraint(const ThinkingPlan &plan, bool enable_
 
 void CinderServer::handle_connection(int fd)
 {
-	ScopedCorsReplyPolicy cors_guard{CorsReplyPolicy{}};
-	HttpRequest req;
+	http::HttpRequest req;
 	const bool vision_capable = (opts_.engine.vision_gpu != VisionGpuChoice::Disabled) &&
 	                            vision_capable_.load(std::memory_order_acquire);
 	const bool audio_capable = audio_capable_.load(std::memory_order_acquire) ||
 	                           audio_vlm_capable_.load(std::memory_order_acquire);
-	int rrc = read_http_request(
+	int rrc = http::read_http_request(
 		fd, req, compute_max_http_body_bytes(opts_.engine, vision_capable, audio_capable));
 	if (rrc < 0)
 		return;
 	if (rrc > 0) {
 		/* The request line may have named the endpoint already: its clients expect its own error envelope. */
+		const http::HttpReplyContext empty_ctx{};
 		if (is_anthropic_path(req.path))
-			send_anthropic_error(fd, rrc, http_status_text(rrc));
+			send_anthropic_error(fd, rrc, http::http_status_text(rrc), empty_ctx);
 		else if (is_ollama_path(req.path))
-			send_ollama_error(fd, rrc, http_status_text(rrc));
+			send_ollama_error(fd, rrc, http::http_status_text(rrc), empty_ctx);
 		else
-			send_json_error(fd, rrc, http_status_text(rrc));
+			send_json_error(fd, rrc, http::http_status_text(rrc), empty_ctx);
 		return;
 	}
 
@@ -4902,24 +4304,25 @@ void CinderServer::handle_connection(int fd)
 		return;
 	}
 
-	CorsReplyPolicy cors_pol{};
-	bool            origin_rejected = false;
-	evaluate_cors_policy(req.headers, cors_wildcard_, cors_allowed_origins_, cors_pol, origin_rejected);
-	g_cors_reply_policy = cors_pol;
+	http::HttpReplyContext reply_ctx{};
+	bool origin_rejected = false;
+	http::evaluate_cors_policy(req.headers, cors_cfg_, /*allow_scope_hdr=*/true,
+	                           /*is_preflight=*/(req.method == "OPTIONS"), reply_ctx,
+	                           origin_rejected);
 
 	auto send_forbidden = [&](const std::string &msg) {
-		g_cors_reply_policy = CorsReplyPolicy{};
+		const http::HttpReplyContext empty_ctx{};
 		if (is_anthropic_path(req.path))
-			send_anthropic_error(fd, 403, msg);
+			send_anthropic_error(fd, 403, msg, empty_ctx);
 		else if (is_ollama_path(req.path))
-			send_ollama_error(fd, 403, msg);
+			send_ollama_error(fd, 403, msg, empty_ctx);
 		else
-			send_json_error(fd, 403, msg, "forbidden");
+			send_json_error(fd, 403, msg, empty_ctx, "forbidden");
 	};
 	/* Block DNS rebinding on loopback listeners (when a non-loopback Host header is sent). */
 	if (bound_loopback_) {
-		if (auto hit = req.headers.find("host"); hit != req.headers.end() &&
-		    !scope::is_loopback_host_header(hit->second)) {
+		if (auto hit = req.headers.find("host");
+		    hit != req.headers.end() && !http::is_loopback_host_header(hit->second)) {
 			send_forbidden("non-loopback Host header rejected on loopback listener");
 			return;
 		}
@@ -4930,8 +4333,8 @@ void CinderServer::handle_connection(int fd)
 			send_forbidden("origin not allowed by CORS policy");
 			return;
 		}
-		g_cors_reply_policy.is_preflight = true;
-		send_http_response(fd, 204, "text/plain", "");
+		reply_ctx.is_preflight = true;
+		send_http_response(fd, 204, "text/plain", "", reply_ctx);
 		return;
 	}
 
@@ -4941,7 +4344,8 @@ void CinderServer::handle_connection(int fd)
 			send_forbidden("origin not allowed by CORS policy");
 			return;
 		}
-		if (!cors_wildcard_ && cors_allowed_origins_.empty() && scope::is_cross_site_fetch(req.headers)) {
+		if (!cors_cfg_.wildcard && cors_cfg_.allowed.empty() &&
+		    http::is_cross_site_fetch(req.headers)) {
 			send_forbidden("cross-site browser " + req.method + " rejected");
 			return;
 		}
@@ -4950,9 +4354,9 @@ void CinderServer::handle_connection(int fd)
 	auto require_method = [&](const char *expected) -> bool {
 		if (req.method != expected) {
 			if (is_ollama_path(req.path))
-				send_ollama_error(fd, 405, "method not allowed");
+				send_ollama_error(fd, 405, "method not allowed", reply_ctx);
 			else
-				send_json_error(fd, 405, "method not allowed");
+				send_json_error(fd, 405, "method not allowed", reply_ctx);
 			return false;
 		}
 		return true;
@@ -4963,16 +4367,17 @@ void CinderServer::handle_connection(int fd)
 			return;
 		int code = 200;
 		std::string body = format_health_json(code);
-		send_http_response(fd, code, "application/json", body);
+		send_http_response(fd, code, "application/json", body, reply_ctx);
 		return;
 	}
-	if (!opts_.api_key.empty() && !verify_request_api_key(req.headers, opts_.api_key)) {
+	if (!opts_.api_key.empty() && !http::verify_request_api_key(req.headers, opts_.api_key)) {
 		if (is_anthropic_path(req.path))
-			send_anthropic_error(fd, 401, "invalid or missing API key");
+			send_anthropic_error(fd, 401, "invalid or missing API key", reply_ctx);
 		else if (is_ollama_path(req.path))
-			send_ollama_error(fd, 401, "invalid or missing API key");
+			send_ollama_error(fd, 401, "invalid or missing API key", reply_ctx);
 		else
-			send_json_error(fd, 401, "invalid or missing API key", "authentication_error");
+			send_json_error(fd, 401, "invalid or missing API key", reply_ctx,
+			                "authentication_error");
 		return;
 	}
 	if (req.path == "/v1/models") {
@@ -4983,7 +4388,8 @@ void CinderServer::handle_connection(int fd)
 		JsonParseOptions mo;
 		mo.preserve_key_order = true;
 		if (json_parse(format_models_json(), root, nullptr, mo) != 0 || !root.is_object()) {
-			send_json_error(fd, 500, "internal error building the model list");
+			send_json_error(fd, 500, "internal error building the model list",
+			                reply_ctx);
 			return;
 		}
 		{
@@ -5019,25 +4425,25 @@ void CinderServer::handle_connection(int fd)
 				}
 			}
 		}
-		send_http_response(fd, 200, "application/json", json_stringify(root));
+		send_http_response(fd, 200, "application/json", json_stringify(root), reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/loras") {
 		if (req.method == "GET") {
-			handle_loras_list(fd);
+			handle_loras_list(fd, reply_ctx);
 			return;
 		}
 		if (req.method == "POST") {
-			handle_loras_load(fd, req.body, req.headers);
+			handle_loras_load(fd, req.body, req.headers, reply_ctx);
 			return;
 		}
-		send_json_error(fd, 405, "method not allowed", "invalid_request_error");
+		send_json_error(fd, 405, "method not allowed", reply_ctx, "invalid_request_error");
 		return;
 	}
 	if (req.path.size() > 10u && req.path.compare(0u, 10u, "/v1/loras/") == 0) {
 		if (!require_method("DELETE"))
 			return;
-		handle_loras_delete(fd, req.path.substr(10u), req.headers);
+		handle_loras_delete(fd, req.path.substr(10u), req.headers, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/status") {
@@ -5048,7 +4454,7 @@ void CinderServer::handle_connection(int fd)
 			EngineLease lease;
 			json = format_status_json(acquire_engine_lease(lease, /*wake=*/false));
 		}
-		send_http_response(fd, 200, "application/json", json);
+		send_http_response(fd, 200, "application/json", json, reply_ctx);
 		return;
 	}
 	if (req.path == "/metrics") {
@@ -5059,7 +4465,8 @@ void CinderServer::handle_connection(int fd)
 			EngineLease lease;
 			text = format_metrics(acquire_engine_lease(lease, /*wake=*/false));
 		}
-		send_http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", text);
+		send_http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", text,
+		                   reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/memory/release") {
@@ -5070,114 +4477,118 @@ void CinderServer::handle_connection(int fd)
 		if (code == 0) {
 			JsonValue root = JsonValue::make_object();
 			root["status"] = "released";
-			send_http_response(fd, 200, "application/json", json_stringify(root));
+			send_http_response(fd, 200, "application/json", json_stringify(root),
+			                   reply_ctx);
 		} else {
-			send_json_error(fd, code, msg, code == 409 ? "conflict" : "service_unavailable");
+			send_json_error(fd, code, msg, reply_ctx,
+			                code == 409 ? "conflict" : "service_unavailable");
 		}
 		return;
 	}
 	if (req.path == "/v1/chat/completions") {
 		if (!require_method("POST"))
 			return;
-		handle_chat_completions(fd, req.body, req.headers);
+		handle_chat_completions(fd, req.body, req.headers, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/completions") {
 		if (!require_method("POST"))
 			return;
-		handle_completions(fd, req.body, req.headers);
+		handle_completions(fd, req.body, req.headers, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/embeddings") {
 		if (!require_method("POST"))
 			return;
-		handle_embeddings(fd, req.body);
+		handle_embeddings(fd, req.body, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/rerank" || req.path == "/rerank") {
 		if (!require_method("POST"))
 			return;
-		handle_rerank(fd, req.body);
+		handle_rerank(fd, req.body, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/audio/transcriptions" || req.path == "/v1/audio/translations") {
 		if (!require_method("POST"))
 			return;
 		handle_audio_transcription(fd, req.body, req.headers,
-		                           req.path == "/v1/audio/translations");
+		                           req.path == "/v1/audio/translations", reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/audio/speech") {
 		if (!require_method("POST"))
 			return;
-		handle_audio_speech(fd, req.body, req.headers);
+		handle_audio_speech(fd, req.body, req.headers, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/audio/voices") {
 		if (req.method == "GET") {
-			handle_audio_voices_list(fd);
+			handle_audio_voices_list(fd, reply_ctx);
 			return;
 		}
 		if (req.method == "POST") {
-			handle_audio_voices_create(fd, req.body, req.headers);
+			handle_audio_voices_create(fd, req.body, req.headers, reply_ctx);
 			return;
 		}
-		send_json_error(fd, 405, "method not allowed", "invalid_request_error");
+		send_json_error(fd, 405, "method not allowed", reply_ctx, "invalid_request_error");
 		return;
 	}
 	if (req.path.size() > std::strlen("/v1/audio/voices/") &&
 	    req.path.compare(0u, std::strlen("/v1/audio/voices/"), "/v1/audio/voices/") == 0) {
 		if (req.method != "DELETE") {
-			send_json_error(fd, 405, "method not allowed", "invalid_request_error");
+			send_json_error(fd, 405, "method not allowed", reply_ctx,
+			                "invalid_request_error");
 			return;
 		}
-		handle_audio_voices_delete(fd, req.path.substr(std::strlen("/v1/audio/voices/")));
+		handle_audio_voices_delete(fd, req.path.substr(std::strlen("/v1/audio/voices/")),
+		                           reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/messages") {
 		if (req.method != "POST") {
-			send_anthropic_error(fd, 405, "method not allowed");
+			send_anthropic_error(fd, 405, "method not allowed", reply_ctx);
 			return;
 		}
-		handle_anthropic_messages(fd, req.body, req.headers);
+		handle_anthropic_messages(fd, req.body, req.headers, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/messages/count_tokens") {
 		if (req.method != "POST") {
-			send_anthropic_error(fd, 405, "method not allowed");
+			send_anthropic_error(fd, 405, "method not allowed", reply_ctx);
 			return;
 		}
-		handle_anthropic_count_tokens(fd, req.body);
+		handle_anthropic_count_tokens(fd, req.body, reply_ctx);
 		return;
 	}
 	if (req.path == "/tokenize") {
 		if (!require_method("POST"))
 			return;
-		handle_tokenize(fd, req.body);
+		handle_tokenize(fd, req.body, reply_ctx);
 		return;
 	}
 	if (req.path == "/detokenize") {
 		if (!require_method("POST"))
 			return;
-		handle_detokenize(fd, req.body);
+		handle_detokenize(fd, req.body, reply_ctx);
 		return;
 	}
 	if (req.path == "/slots") {
 		if (!require_method("GET"))
 			return;
-		handle_slots_list(fd);
+		handle_slots_list(fd, reply_ctx);
 		return;
 	}
 	if (req.path.size() > 7u && req.path.compare(0u, 7u, "/slots/") == 0) {
 		if (!require_method("POST"))
 			return;
-		handle_slot_action(fd, req.path.substr(7u), req.query, req.body);
+		handle_slot_action(fd, req.path.substr(7u), req.query, req.body, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/responses") {
 		if (!require_method("POST"))
 			return;
-		handle_responses(fd, req.body, req.headers);
+		handle_responses(fd, req.body, req.headers, reply_ctx);
 		return;
 	}
 	if (req.path.size() > 14u && req.path.compare(0u, 14u, "/v1/responses/") == 0) {
@@ -5185,20 +4596,22 @@ void CinderServer::handle_connection(int fd)
 		const size_t slash = rest.find('/');
 		if (slash == std::string::npos) {
 			if (req.method == "GET") {
-				handle_responses_get(fd, rest);
+				handle_responses_get(fd, rest, reply_ctx);
 				return;
 			}
 			if (req.method == "DELETE") {
-				handle_responses_delete(fd, rest);
+				handle_responses_delete(fd, rest, reply_ctx);
 				return;
 			}
-			send_json_error(fd, 405, "method not allowed", "invalid_request_error");
+			send_json_error(fd, 405, "method not allowed", reply_ctx,
+			                "invalid_request_error");
 			return;
 		}
 		if (rest.substr(slash) == "/input_items" && slash > 0u) {
 			if (!require_method("GET"))
 				return;
-			handle_responses_input_items(fd, rest.substr(0u, slash), req.query);
+			handle_responses_input_items(fd, rest.substr(0u, slash), req.query,
+			                             reply_ctx);
 			return;
 		}
 	}
@@ -5213,46 +4626,51 @@ void CinderServer::handle_connection(int fd)
 			req.path == "/api/pull" || req.path == "/api/copy" || req.path == "/api/create";
 		const bool router_only_delete = (req.path == "/api/delete");
 		if (!get_route && !post_route && !router_only_post && !router_only_delete) {
-			send_ollama_error(fd, 404, "unknown endpoint: " + req.path);
+			send_ollama_error(fd, 404, "unknown endpoint: " + req.path, reply_ctx);
 			return;
 		}
 		if (!require_method(get_route ? "GET" : (router_only_delete ? "DELETE" : "POST")))
 			return;
 		if (router_only_post || router_only_delete) {
-			send_ollama_error(fd, 501,
-			                  req.path + " requires router mode (cinder serve --router)");
+			send_ollama_error(
+				fd, 501, req.path + " requires router mode (cinder serve --router)",
+				reply_ctx);
 			return;
 		}
 		if (req.path == "/api/version")
 			send_http_response(fd, 200, "application/json",
-			                   format_ollama_version(ollama_default_version()));
+			                   format_ollama_version(ollama_default_version()),
+			                   reply_ctx);
 		else if (req.path == "/api/tags")
-			handle_ollama_tags(fd);
+			handle_ollama_tags(fd, reply_ctx);
 		else if (req.path == "/api/ps")
-			handle_ollama_ps(fd);
+			handle_ollama_ps(fd, reply_ctx);
 		else if (req.path == "/api/show")
-			handle_ollama_show(fd, req.body);
+			handle_ollama_show(fd, req.body, reply_ctx);
 		else if (req.path == "/api/chat")
-			handle_ollama_chat(fd, req.body, req.headers);
+			handle_ollama_chat(fd, req.body, req.headers, reply_ctx);
 		else if (req.path == "/api/generate")
-			handle_ollama_generate(fd, req.body, req.headers);
+			handle_ollama_generate(fd, req.body, req.headers, reply_ctx);
 		else
-			handle_ollama_embed(fd, req.body, /*legacy=*/req.path == "/api/embeddings");
+			handle_ollama_embed(fd, req.body, /*legacy=*/req.path == "/api/embeddings",
+			                    reply_ctx);
 		return;
 	}
 
-	send_json_error(fd, 404, "unknown endpoint: " + req.path);
+	send_json_error(fd, 404, "unknown endpoint: " + req.path, reply_ctx);
 }
 
-bool CinderServer::acquire_ready_inference_lease(int fd, EngineLease &lease, ApiErrorStyle style)
+bool CinderServer::acquire_ready_inference_lease(int fd, EngineLease &lease,
+                                                 const http::HttpReplyContext &reply_ctx,
+                                                 ApiErrorStyle style)
 {
 	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
 		if (style == ApiErrorStyle::Anthropic)
-			send_anthropic_error(fd, code, msg);
+			send_anthropic_error(fd, code, msg, reply_ctx);
 		else if (style == ApiErrorStyle::Ollama)
-			send_ollama_error(fd, code, msg);
+			send_ollama_error(fd, code, msg, reply_ctx);
 		else
-			send_json_error(fd, code, msg, openai_type);
+			send_json_error(fd, code, msg, reply_ctx, openai_type);
 	};
 	/* The lease keeps the engine resident until the caller's handler returns: handlers read its tokenizer and
 	 * config throughout, and the idle release never unloads an engine that is leased. A dormant engine is woken
@@ -5287,18 +4705,20 @@ bool CinderServer::acquire_ready_inference_lease(int fd, EngineLease &lease, Api
 	return true;
 }
 
-bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
-					    ApiErrorStyle style)
+bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out,
+                                            EngineLease &lease,
+                                            const http::HttpReplyContext &reply_ctx,
+                                            ApiErrorStyle style)
 {
 	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
 		if (style == ApiErrorStyle::Anthropic)
-			send_anthropic_error(fd, code, msg);
+			send_anthropic_error(fd, code, msg, reply_ctx);
 		else if (style == ApiErrorStyle::Ollama)
-			send_ollama_error(fd, code, msg);
+			send_ollama_error(fd, code, msg, reply_ctx);
 		else
-			send_json_error(fd, code, msg, openai_type);
+			send_json_error(fd, code, msg, reply_ctx, openai_type);
 	};
-	if (!acquire_ready_inference_lease(fd, lease, style))
+	if (!acquire_ready_inference_lease(fd, lease, reply_ctx, style))
 		return false;
 	std::string perr;
 	JsonParseOptions po;
@@ -5599,7 +5019,8 @@ int CinderServer::enqueue_and_wait(int fd,
 			}
 		}
 
-		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
+		    http::peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			queue_cv_.notify_one();
 		}
@@ -5738,7 +5159,7 @@ int CinderServer::enqueue_and_wait_many(int fd,
 				cancel_all();
 		}
 
-		if (!cancelled_all && peer_disconnected(fd))
+		if (!cancelled_all && http::peer_disconnected(fd))
 			cancel_all();
 
 		if (!any_work) {
@@ -5787,7 +5208,8 @@ int CinderServer::enqueue_embed_and_wait(int fd,
 			if (job->done)
 				break;
 		}
-		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
+		    http::peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			queue_cv_.notify_one();
 		}
@@ -5875,7 +5297,8 @@ int CinderServer::enqueue_rerank_and_wait(int fd, const std::shared_ptr<RerankJo
 			if (job->done)
 				break;
 		}
-		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
+		    http::peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			queue_cv_.notify_one();
 		}
@@ -5982,7 +5405,8 @@ int CinderServer::enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob>
 		}
 		if (is_done)
 			break;
-		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
+		    http::peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			queue_cv_.notify_one();
 		}
@@ -6094,7 +5518,8 @@ int CinderServer::enqueue_tts_and_wait(
 		}
 		if (is_done)
 			break;
-		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
+		    http::peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			queue_cv_.notify_one();
 		}
@@ -6437,13 +5862,15 @@ void CinderServer::execute_exclusive_task(const std::shared_ptr<ExclusiveTask> &
 	task->cv.notify_all();
 }
 
-void CinderServer::handle_embeddings(int fd, const std::string &body)
+void CinderServer::handle_embeddings(int fd, const std::string &body,
+                                     const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx))
 		return;
-	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::OpenAi, "/v1/embeddings"))
+	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::OpenAi, "/v1/embeddings",
+	                                   reply_ctx))
 		return;
 
 	const uint32_t embed_dim = engine_.embedding_dim();
@@ -6454,7 +5881,9 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	const JsonValue *in = j.find("input");
 	if (!in || in->is_null()) {
 		send_json_error(fd, 400,
-				"missing 'input': a string, an array of strings, an array of token ids or an array of token id arrays");
+		                "missing 'input': a string, an array of strings, an array of token "
+		                "ids or an array of token id arrays",
+		                reply_ctx);
 		return;
 	}
 	auto job = std::make_shared<EmbedJob>();
@@ -6463,21 +5892,25 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	std::string perr;
 	if (parse_embedding_input(*in, engine_.tokenizer(), engine_.config(), max_len, vocab,
 	                          job->inputs, job->token_type_ids, perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	uint64_t prompt_tokens = 0u;
 	for (const std::vector<int32_t> &ids : job->inputs) {
 		if (ids.size() > engine_.options().context_len) {
-			send_json_error(fd, 400, "an input exceeds the model context (context_len=" +
-						 std::to_string(engine_.options().context_len) + " tokens)");
+			send_json_error(fd, 400,
+			                "an input exceeds the model context (context_len=" +
+			                        std::to_string(engine_.options().context_len) +
+			                        " tokens)",
+			                reply_ctx);
 			return;
 		}
 		if (ids.size() > engine_.effective_kv_seq_limit()) {
 			send_json_error(fd, 400,
 			                engine_.config().is_bidirectional()
 			                        ? "an input exceeds the model max sequence length"
-			                        : "an input exceeds --kv-pool-tokens capacity");
+			                        : "an input exceeds --kv-pool-tokens capacity",
+			                reply_ctx);
 			return;
 		}
 		prompt_tokens += ids.size();
@@ -6486,7 +5919,9 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	bool base64 = false;
 	if (const JsonValue *ef = j.find("encoding_format"); ef && !ef->is_null()) {
 		if (!ef->is_string() || (ef->as_string() != "float" && ef->as_string() != "base64")) {
-			send_json_error(fd, 400, "'encoding_format' must be \"float\" or \"base64\"");
+			send_json_error(fd, 400,
+			                "'encoding_format' must be \"float\" or \"base64\"",
+			                reply_ctx);
 			return;
 		}
 		base64 = (ef->as_string() == "base64");
@@ -6497,7 +5932,8 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 		if (!json_integer(*dv, v) || v < 1 || v > static_cast<int64_t>(embed_dim)) {
 			send_json_error(fd, 400,
 			                "'dimensions' must be an integer between 1 and " +
-			                        std::to_string(embed_dim));
+			                        std::to_string(embed_dim),
+			                reply_ctx);
 			return;
 		}
 		dims = static_cast<uint32_t>(v);
@@ -6505,9 +5941,9 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	if (const JsonValue *pv = j.find("pooling"); pv && !pv->is_null()) {
 		if (!pv->is_string() || (pv->as_string() != "auto" && pv->as_string() != "mean" &&
 		                         pv->as_string() != "last" && pv->as_string() != "cls")) {
-			send_json_error(
-				fd, 400,
-				"'pooling' must be \"auto\", \"mean\", \"last\" or \"cls\"");
+			send_json_error(fd, 400,
+			                "'pooling' must be \"auto\", \"mean\", \"last\" or \"cls\"",
+			                reply_ctx);
 			return;
 		}
 		const std::string &ps = pv->as_string();
@@ -6523,19 +5959,27 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 
 	std::string reject_msg;
 	if (int rej = enqueue_embed_and_wait(fd, job, reject_msg); rej != 0) {
-		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
+		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                reply_ctx, "service_unavailable");
 		return;
 	}
 	if (job->rc != 0) {
 		if (job->rc == -ECANCELED) {
 			if (!job->cancel_flag.load(std::memory_order_relaxed))
-				send_json_error(fd, 503, job->err.empty() ? "request cancelled" : job->err, "service_unavailable");
+				send_json_error(fd, 503,
+				                job->err.empty() ? "request cancelled" : job->err,
+				                reply_ctx, "service_unavailable");
 		} else if (job->rc == -ENOTSUP) {
-			send_json_error(fd, 501, "embeddings are not supported by this model or backend", "server_error");
+			send_json_error(fd, 501,
+			                "embeddings are not supported by this model or backend",
+			                reply_ctx, "server_error");
 		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
-			send_json_error(fd, 400, job->err.empty() ? "invalid embedding input" : job->err);
+			send_json_error(fd, 400,
+			                job->err.empty() ? "invalid embedding input" : job->err,
+			                reply_ctx);
 		} else {
-			send_json_error(fd, 500, job->err.empty() ? "embedding failed" : job->err, "server_error");
+			send_json_error(fd, 500, job->err.empty() ? "embedding failed" : job->err,
+			                reply_ctx, "server_error");
 		}
 		return;
 	}
@@ -6545,7 +5989,8 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	for (size_t i = 0u; i < job->out.size(); i++) {
 		std::vector<float> &v = job->out[i];
 		if (v.size() != embed_dim) {
-			send_json_error(fd, 500, "embedding has an unexpected size", "server_error");
+			send_json_error(fd, 500, "embedding has an unexpected size", reply_ctx,
+			                "server_error");
 			return;
 		}
 		if (dims < embed_dim) {
@@ -6556,7 +6001,9 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 		}
 		for (float x : v) {
 			if (!std::isfinite(x)) {
-				send_json_error(fd, 500, "the model produced a non-finite embedding", "server_error");
+				send_json_error(fd, 500,
+				                "the model produced a non-finite embedding",
+				                reply_ctx, "server_error");
 				return;
 			}
 		}
@@ -6592,38 +6039,40 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	json_append_escaped(out, model_alias_);
 	out += R"(,"usage":{"prompt_tokens":)" + std::to_string(prompt_tokens) + R"(,"total_tokens":)" +
 	       std::to_string(prompt_tokens) + "}}";
-	send_http_response(fd, 200, "application/json", out);
+	send_http_response(fd, 200, "application/json", out, reply_ctx);
 }
 
-void CinderServer::handle_rerank(int fd, const std::string &body)
+void CinderServer::handle_rerank(int fd, const std::string &body,
+                                 const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx))
 		return;
-	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::OpenAi, "/v1/rerank"))
+	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::OpenAi, "/v1/rerank", reply_ctx))
 		return;
 
 	if (engine_.model_task() == ModelTask::Embedding) {
-		send_json_error(fd, 400, "model does not support reranking");
+		send_json_error(fd, 400, "model does not support reranking", reply_ctx);
 		return;
 	}
 
 	const JsonValue *qv = j.find("query");
 	if (!qv || !qv->is_string() || qv->as_string().empty()) {
-		send_json_error(fd, 400, "missing non-empty string 'query'");
+		send_json_error(fd, 400, "missing non-empty string 'query'", reply_ctx);
 		return;
 	}
 	const JsonValue *dv = j.find("documents");
 	if (!dv || !dv->is_array()) {
-		send_json_error(fd, 400, "missing array 'documents'");
+		send_json_error(fd, 400, "missing array 'documents'", reply_ctx);
 		return;
 	}
 	const JsonValue::Array &docs_arr = dv->as_array();
 	if (docs_arr.size() > kMaxRerankDocs) {
 		send_json_error(fd, 400,
 		                "'documents' accepts at most " + std::to_string(kMaxRerankDocs) +
-		                        " entries (got " + std::to_string(docs_arr.size()) + ")");
+		                        " entries (got " + std::to_string(docs_arr.size()) + ")",
+		                reply_ctx);
 		return;
 	}
 
@@ -6638,14 +6087,16 @@ void CinderServer::handle_rerank(int fd, const std::string &body)
 			if (!tv || !tv->is_string()) {
 				send_json_error(fd, 400,
 				                "each object in 'documents' must have a string "
-				                "'text' field");
+				                "'text' field",
+				                reply_ctx);
 				return;
 			}
 			job->documents.push_back(tv->as_string());
 		} else {
 			send_json_error(fd, 400,
 			                "each entry in 'documents' must be a string or an object "
-			                "with 'text'");
+			                "with 'text'",
+			                reply_ctx);
 			return;
 		}
 	}
@@ -6654,7 +6105,7 @@ void CinderServer::handle_rerank(int fd, const std::string &body)
 	if (const JsonValue *tn = j.find("top_n"); tn && !tn->is_null()) {
 		int64_t v = 0;
 		if (!json_integer(*tn, v) || v < 1) {
-			send_json_error(fd, 400, "'top_n' must be an integer >= 1");
+			send_json_error(fd, 400, "'top_n' must be an integer >= 1", reply_ctx);
 			return;
 		}
 		top_n = std::min<size_t>(static_cast<size_t>(v), job->documents.size());
@@ -6663,21 +6114,21 @@ void CinderServer::handle_rerank(int fd, const std::string &body)
 	bool return_documents = false;
 	if (const JsonValue *rd = j.find("return_documents"); rd && !rd->is_null()) {
 		if (!rd->is_bool()) {
-			send_json_error(fd, 400, "'return_documents' must be a boolean");
+			send_json_error(fd, 400, "'return_documents' must be a boolean", reply_ctx);
 			return;
 		}
 		return_documents = rd->as_bool(false);
 	}
 	if (const JsonValue *iv = j.find("instruction"); iv && !iv->is_null()) {
 		if (!iv->is_string()) {
-			send_json_error(fd, 400, "'instruction' must be a string");
+			send_json_error(fd, 400, "'instruction' must be a string", reply_ctx);
 			return;
 		}
 		job->opts.instruction = iv->as_string();
 	}
 	if (const JsonValue *rs = j.find("raw_scores"); rs && !rs->is_null()) {
 		if (!rs->is_bool()) {
-			send_json_error(fd, 400, "'raw_scores' must be a boolean");
+			send_json_error(fd, 400, "'raw_scores' must be a boolean", reply_ctx);
 			return;
 		}
 		job->opts.raw_scores = rs->as_bool(false);
@@ -6688,14 +6139,14 @@ void CinderServer::handle_rerank(int fd, const std::string &body)
 		std::string out = R"({"model":)";
 		json_append_escaped(out, model_alias_);
 		out += R"(,"results":[],"usage":{"prompt_tokens":0,"total_tokens":0}})";
-		send_http_response(fd, 200, "application/json", out);
+		send_http_response(fd, 200, "application/json", out, reply_ctx);
 		return;
 	}
 
 	std::string reject_msg;
 	if (int rej = enqueue_rerank_and_wait(fd, job, reject_msg); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
-		                "service_unavailable");
+		                reply_ctx, "service_unavailable");
 		return;
 	}
 	if (job->rc != 0) {
@@ -6703,23 +6154,25 @@ void CinderServer::handle_rerank(int fd, const std::string &body)
 			if (!job->cancel_flag.load(std::memory_order_relaxed))
 				send_json_error(fd, 503,
 				                job->err.empty() ? "request cancelled" : job->err,
-				                "service_unavailable");
+				                reply_ctx, "service_unavailable");
 		} else if (job->rc == -ENOTSUP) {
 			send_json_error(fd, 400,
 			                job->err.empty() ? "model does not support reranking"
-			                                 : job->err);
+			                                 : job->err,
+			                reply_ctx);
 		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
 			send_json_error(fd, 400,
-			                job->err.empty() ? "invalid rerank request" : job->err);
+			                job->err.empty() ? "invalid rerank request" : job->err,
+			                reply_ctx);
 		} else {
 			send_json_error(fd, 500, job->err.empty() ? "rerank failed" : job->err,
-			                "server_error");
+			                reply_ctx, "server_error");
 		}
 		return;
 	}
 
 	if (job->out.scores.size() != job->documents.size()) {
-		send_json_error(fd, 500, "rerank produced an unexpected score count",
+		send_json_error(fd, 500, "rerank produced an unexpected score count", reply_ctx,
 		                "server_error");
 		return;
 	}
@@ -6727,7 +6180,7 @@ void CinderServer::handle_rerank(int fd, const std::string &body)
 	for (size_t i = 0u; i < order.size(); i++) {
 		if (!std::isfinite(job->out.scores[i])) {
 			send_json_error(fd, 500, "the model produced a non-finite rerank score",
-			                "server_error");
+			                reply_ctx, "server_error");
 			return;
 		}
 		order[i] = i;
@@ -6761,51 +6214,58 @@ void CinderServer::handle_rerank(int fd, const std::string &body)
 	}
 	out += R"(],"usage":{"prompt_tokens":)" + std::to_string(job->out.prompt_tokens) +
 	       R"(,"total_tokens":)" + std::to_string(job->out.prompt_tokens) + "}}";
-	send_http_response(fd, 200, "application/json", out);
+	send_http_response(fd, 200, "application/json", out, reply_ctx);
 }
 
 void CinderServer::handle_audio_transcription(
 	int fd, const std::string &body,
-	const std::unordered_map<std::string, std::string> &headers, bool translate)
+	const std::unordered_map<std::string, std::string> &headers, bool translate,
+	const http::HttpReplyContext &reply_ctx)
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), reply_ctx, "service_unavailable");
 		return;
 	}
 	if (!audio_capable_.load(std::memory_order_acquire)) {
 		send_json_error(
 			fd, 400,
 			"loaded model is not a speech-to-text model (load a Whisper or Parakeet "
-			"checkpoint to use /v1/audio/transcriptions or /v1/audio/translations)");
+			"checkpoint to use /v1/audio/transcriptions or /v1/audio/translations)",
+			reply_ctx);
 		return;
 	}
 	if (!stt_engine_) {
-		send_json_error(fd, 503, "speech-to-text engine not ready", "service_unavailable");
+		send_json_error(fd, 503, "speech-to-text engine not ready", reply_ctx,
+		                "service_unavailable");
 		return;
 	}
 	if (translate && !stt_engine_->supports_translation()) {
 		send_json_error(fd, 400,
 		                "loaded model does not support speech translation (Parakeet TDT "
 		                "checkpoints "
-		                "only support /v1/audio/transcriptions)");
+		                "only support /v1/audio/transcriptions)",
+		                reply_ctx);
 		return;
 	}
 
 	auto ct_it = headers.find("content-type");
 	if (ct_it == headers.end()) {
-		send_json_error(fd, 400, "missing Content-Type: multipart/form-data header");
+		send_json_error(fd, 400, "missing Content-Type: multipart/form-data header",
+		                reply_ctx);
 		return;
 	}
 	std::string boundary;
 	std::string perr;
 	if (parse_multipart_content_type(ct_it->second, boundary, &perr) != 0) {
-		send_json_error(fd, 400, perr.empty() ? "invalid multipart Content-Type" : perr);
+		send_json_error(fd, 400, perr.empty() ? "invalid multipart Content-Type" : perr,
+		                reply_ctx);
 		return;
 	}
 	std::vector<MultipartPart> parts;
 	if (parse_multipart_form_data(body, boundary, parts, &perr) != 0) {
-		send_json_error(fd, 400, perr.empty() ? "invalid multipart/form-data body" : perr);
+		send_json_error(fd, 400, perr.empty() ? "invalid multipart/form-data body" : perr,
+		                reply_ctx);
 		return;
 	}
 
@@ -6832,9 +6292,9 @@ void CinderServer::handle_audio_transcription(
 			const float v = std::strtof(ts.c_str(), &endp);
 			if (ts.empty() || errno != 0 || !endp || *endp != '\0' ||
 			    !std::isfinite(v) || v < 0.0f || v > 1.0f) {
-				send_json_error(
-					fd, 400,
-					"temperature must be a finite number in [0.0, 1.0]");
+				send_json_error(fd, 400,
+				                "temperature must be a finite number in [0.0, 1.0]",
+				                reply_ctx);
 				return;
 			}
 			temperature = v;
@@ -6845,7 +6305,8 @@ void CinderServer::handle_audio_transcription(
 			} else if (sv == "false" || sv == "0" || sv.empty()) {
 				stream = false;
 			} else {
-				send_json_error(fd, 400, "stream must be 'true' or 'false'");
+				send_json_error(fd, 400, "stream must be 'true' or 'false'",
+				                reply_ctx);
 				return;
 			}
 		} else if (p.name == "timestamp_granularities[]" ||
@@ -6855,34 +6316,38 @@ void CinderServer::handle_audio_transcription(
 				send_json_error(
 					fd, 400,
 					"timestamp_granularities[]=word is not supported (only "
-					"'segment' is supported)");
+					"'segment' is supported)",
+					reply_ctx);
 				return;
 			}
 			if (g != "segment") {
 				send_json_error(fd, 400,
 				                "unsupported timestamp granularity '" + g +
-				                        "' (only 'segment' is supported)");
+				                        "' (only 'segment' is supported)",
+				                reply_ctx);
 				return;
 			}
 		}
 	}
 
 	if (!file_part || file_part->data.empty()) {
-		send_json_error(fd, 400, "missing non-empty 'file' part in multipart/form-data");
+		send_json_error(fd, 400, "missing non-empty 'file' part in multipart/form-data",
+		                reply_ctx);
 		return;
 	}
 	if (file_part->data.size() > opts_.engine.max_audio_bytes) {
 		send_json_error(fd, 413,
 		                "audio file exceeds max_audio_bytes (" +
 		                        std::to_string(opts_.engine.max_audio_bytes) + " bytes)",
-		                "payload_too_large");
+		                reply_ctx, "payload_too_large");
 		return;
 	}
 	if (response_format != "json" && response_format != "text" && response_format != "srt" &&
 	    response_format != "vtt" && response_format != "verbose_json") {
 		send_json_error(fd, 400,
 		                "unsupported response_format '" + response_format +
-		                        "' (expected json, text, srt, vtt, or verbose_json)");
+		                        "' (expected json, text, srt, vtt, or verbose_json)",
+		                reply_ctx);
 		return;
 	}
 	if (stream && (response_format == "srt" || response_format == "vtt" ||
@@ -6890,7 +6355,8 @@ void CinderServer::handle_audio_transcription(
 		send_json_error(fd, 400,
 		                "stream=true is not supported with response_format='" +
 		                        response_format +
-		                        "' (streaming only supports 'json' or 'text')");
+		                        "' (streaming only supports 'json' or 'text')",
+		                reply_ctx);
 		return;
 	}
 
@@ -6900,7 +6366,8 @@ void CinderServer::handle_audio_transcription(
 		if (norm_lang.empty()) {
 			if (std::strcmp(stt_engine_->arch_name(), "whisper") == 0) {
 				send_json_error(fd, 400,
-				                "unsupported Whisper language '" + language + "'");
+				                "unsupported Whisper language '" + language + "'",
+				                reply_ctx);
 				return;
 			}
 			norm_lang = language;
@@ -6921,10 +6388,11 @@ void CinderServer::handle_audio_transcription(
 			send_json_error(fd, 413,
 			                derr.empty() ? "audio exceeds configured size/duration cap"
 			                             : derr,
-			                "payload_too_large");
+			                reply_ctx, "payload_too_large");
 		} else {
 			send_json_error(fd, 400,
-			                derr.empty() ? "failed to decode audio payload" : derr);
+			                derr.empty() ? "failed to decode audio payload" : derr,
+			                reply_ctx);
 		}
 		return;
 	}
@@ -6934,7 +6402,7 @@ void CinderServer::handle_audio_transcription(
 	job->req.translate = translate;
 	job->req.temperature = temperature;
 
-	SseStream sse{fd, job->cancel_flag};
+	SseStream sse{fd, job->cancel_flag, reply_ctx};
 	std::function<bool(const std::string &)> on_delta;
 	std::function<bool()> on_keepalive;
 	if (stream) {
@@ -6954,7 +6422,7 @@ void CinderServer::handle_audio_transcription(
 	if (int rej = enqueue_audio_and_wait(fd, job, on_delta, on_keepalive, reject_msg);
 	    rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
-		                "service_unavailable");
+		                reply_ctx, "service_unavailable");
 		return;
 	}
 
@@ -6984,7 +6452,7 @@ void CinderServer::handle_audio_transcription(
 		if (stream && sse.started)
 			sse.send_error_and_finish(msg, etype);
 		else
-			send_json_error(fd, status, msg, etype);
+			send_json_error(fd, status, msg, reply_ctx, etype);
 		return;
 	}
 
@@ -7003,19 +6471,20 @@ void CinderServer::handle_audio_transcription(
 	}
 
 	if (response_format == "json") {
-		send_http_response(fd, 200, "application/json", whisper_format_json(job->result));
+		send_http_response(fd, 200, "application/json", whisper_format_json(job->result),
+		                   reply_ctx);
 	} else if (response_format == "verbose_json") {
 		send_http_response(fd, 200, "application/json",
-		                   whisper_format_verbose_json(job->result));
+		                   whisper_format_verbose_json(job->result), reply_ctx);
 	} else if (response_format == "srt") {
 		send_http_response(fd, 200, "text/plain; charset=utf-8",
-		                   whisper_format_srt(job->result));
+		                   whisper_format_srt(job->result), reply_ctx);
 	} else if (response_format == "vtt") {
 		send_http_response(fd, 200, "text/vtt; charset=utf-8",
-		                   whisper_format_vtt(job->result));
+		                   whisper_format_vtt(job->result), reply_ctx);
 	} else {
 		send_http_response(fd, 200, "text/plain; charset=utf-8",
-		                   whisper_format_text(job->result));
+		                   whisper_format_text(job->result), reply_ctx);
 	}
 }
 
@@ -7078,18 +6547,19 @@ bool parse_bool_field(std::string_view raw, bool &out)
 
 } /* namespace */
 
-void CinderServer::handle_audio_voices_list(int fd)
+void CinderServer::handle_audio_voices_list(int fd, const http::HttpReplyContext &reply_ctx)
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), reply_ctx, "service_unavailable");
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_ ||
 	    !tts_engine_->is_ready()) {
 		send_json_error(fd, 400,
 		                "loaded model is not a text-to-speech model (load a Qwen3-TTS, "
-		                "Orpheus-3B, or Kokoro-82M checkpoint to use /v1/audio/voices)");
+		                "Orpheus-3B, or Kokoro-82M checkpoint to use /v1/audio/voices)",
+		                reply_ctx);
 		return;
 	}
 	{
@@ -7099,7 +6569,7 @@ void CinderServer::handle_audio_voices_list(int fd)
 			                exclusive_pause_reason_.empty()
 			                        ? "server is paused for an exclusive scope job"
 			                        : exclusive_pause_reason_,
-			                "service_unavailable");
+			                reply_ctx, "service_unavailable");
 			return;
 		}
 	}
@@ -7139,26 +6609,28 @@ void CinderServer::handle_audio_voices_list(int fd)
 	}
 	resp["voices"] = std::move(varr);
 	resp["data"] = std::move(data);
-	send_http_response(fd, 200, "application/json", json_stringify(resp));
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
 void CinderServer::handle_audio_voices_create(
 	int fd, const std::string &body,
-	const std::unordered_map<std::string, std::string> &headers)
+	const std::unordered_map<std::string, std::string> &headers,
+	const http::HttpReplyContext &reply_ctx)
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), reply_ctx, "service_unavailable");
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_) {
-		send_json_error(fd, 400, "loaded model is not a text-to-speech model");
+		send_json_error(fd, 400, "loaded model is not a text-to-speech model", reply_ctx);
 		return;
 	}
 	if (!tts_engine_->supports_voice_cloning()) {
 		send_json_error(fd, 400,
 		                "loaded TTS model does not support voice cloning (load a "
-		                "Qwen3-TTS Base checkpoint)");
+		                "Qwen3-TTS Base checkpoint)",
+		                reply_ctx);
 		return;
 	}
 
@@ -7178,7 +6650,8 @@ void CinderServer::handle_audio_voices_create(
 		std::string merr;
 		if (parse_multipart_form_data(body, boundary, parts, &merr) != 0) {
 			send_json_error(fd, 400,
-			                merr.empty() ? "invalid multipart/form-data body" : merr);
+			                merr.empty() ? "invalid multipart/form-data body" : merr,
+			                reply_ctx);
 			return;
 		}
 		for (const MultipartPart &p : parts) {
@@ -7189,13 +6662,14 @@ void CinderServer::handle_audio_voices_create(
 			} else if (p.name == "x_vector_only") {
 				if (!parse_bool_field(p.data, x_vector_only)) {
 					send_json_error(fd, 400,
-					                "'x_vector_only' must be a boolean");
+					                "'x_vector_only' must be a boolean",
+					                reply_ctx);
 					return;
 				}
 			} else if (p.name == "ref_audio" || p.name == "file") {
 				if (p.data.size() > kDefaultMaxRefAudioBytes) {
-					send_json_error(fd, 413,
-					                "'ref_audio' exceeds 16 MiB limit");
+					send_json_error(fd, 413, "'ref_audio' exceeds 16 MiB limit",
+					                reply_ctx);
 					return;
 				}
 				ref_bytes.assign(reinterpret_cast<const uint8_t *>(p.data.data()),
@@ -7209,21 +6683,23 @@ void CinderServer::handle_audio_voices_create(
 		JsonValue j;
 		std::string perr;
 		if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
-			send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+			send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr,
+			                reply_ctx);
 			return;
 		}
 		if (const JsonValue *nv = j.find("name"); nv && nv->is_string())
 			name = nv->as_string();
 		if (const JsonValue *rtv = j.find("ref_text"); rtv && !rtv->is_null()) {
 			if (!rtv->is_string()) {
-				send_json_error(fd, 400, "'ref_text' must be a string");
+				send_json_error(fd, 400, "'ref_text' must be a string", reply_ctx);
 				return;
 			}
 			ref_text = rtv->as_string();
 		}
 		if (const JsonValue *xv = j.find("x_vector_only"); xv && !xv->is_null()) {
 			if (!xv->is_bool()) {
-				send_json_error(fd, 400, "'x_vector_only' must be a boolean");
+				send_json_error(fd, 400, "'x_vector_only' must be a boolean",
+				                reply_ctx);
 				return;
 			}
 			x_vector_only = xv->as_bool();
@@ -7233,7 +6709,7 @@ void CinderServer::handle_audio_voices_create(
 			if (const int brc = decode_ref_audio_b64_or_data_uri(
 				    rv->as_string(), ref_bytes, ref_filename, &derr);
 			    brc != 0) {
-				send_json_error(fd, brc == -EFBIG ? 413 : 400, derr);
+				send_json_error(fd, brc == -EFBIG ? 413 : 400, derr, reply_ctx);
 				return;
 			}
 		}
@@ -7241,11 +6717,12 @@ void CinderServer::handle_audio_voices_create(
 
 	const std::string norm_name = tts_ascii_lower(tts_trim_sv(name));
 	if (!tts_valid_voice_profile_name(norm_name)) {
-		send_json_error(fd, 400, "'name' must be 1..64 ASCII characters in [a-zA-Z0-9_-]");
+		send_json_error(fd, 400, "'name' must be 1..64 ASCII characters in [a-zA-Z0-9_-]",
+		                reply_ctx);
 		return;
 	}
 	if (ref_bytes.empty()) {
-		send_json_error(fd, 400, "'ref_audio' is required");
+		send_json_error(fd, 400, "'ref_audio' is required", reply_ctx);
 		return;
 	}
 
@@ -7260,7 +6737,7 @@ void CinderServer::handle_audio_voices_create(
 	                                       dec_opt, dec_audio, &aerr);
 	    arc != 0) {
 		send_json_error(fd, arc == -EFBIG ? 413 : 400,
-		                aerr.empty() ? "failed to decode ref_audio" : aerr);
+		                aerr.empty() ? "failed to decode ref_audio" : aerr, reply_ctx);
 		return;
 	}
 
@@ -7274,7 +6751,7 @@ void CinderServer::handle_audio_voices_create(
 	std::string reject_msg;
 	if (int rej = enqueue_tts_and_wait(fd, job, nullptr, reject_msg); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
-		                "service_unavailable");
+		                reply_ctx, "service_unavailable");
 		return;
 	}
 	if (job->rc != 0) {
@@ -7282,7 +6759,8 @@ void CinderServer::handle_audio_voices_create(
 		                   : (job->rc == -ENOSPC)                      ? 429
 		                                                               : 500;
 		send_json_error(fd, status,
-		                job->err.empty() ? "failed to register voice profile" : job->err);
+		                job->err.empty() ? "failed to register voice profile" : job->err,
+		                reply_ctx);
 		return;
 	}
 
@@ -7293,47 +6771,50 @@ void CinderServer::handle_audio_voices_create(
 	resp["ref_duration_sec"] = dec_audio.duration_sec;
 	if (!job->req.ref_text.empty())
 		resp["ref_text"] = job->req.ref_text;
-	send_http_response(fd, 201, "application/json", json_stringify(resp));
+	send_http_response(fd, 201, "application/json", json_stringify(resp), reply_ctx);
 }
 
-void CinderServer::handle_audio_voices_delete(int fd, const std::string &voice_name)
+void CinderServer::handle_audio_voices_delete(int fd, const std::string &voice_name,
+                                              const http::HttpReplyContext &reply_ctx)
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), reply_ctx, "service_unavailable");
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire) || !tts_engine_) {
-		send_json_error(fd, 400, "loaded model is not a text-to-speech model");
+		send_json_error(fd, 400, "loaded model is not a text-to-speech model", reply_ctx);
 		return;
 	}
 	const std::string norm = tts_ascii_lower(tts_trim_sv(voice_name));
 	if (!tts_valid_voice_profile_name(norm)) {
-		send_json_error(fd, 400, "invalid voice profile name");
+		send_json_error(fd, 400, "invalid voice profile name", reply_ctx);
 		return;
 	}
 	if (!tts_engine_->remove_voice_profile(norm)) {
-		send_json_error(fd, 404, "voice profile '" + norm + "' not found");
+		send_json_error(fd, 404, "voice profile '" + norm + "' not found", reply_ctx);
 		return;
 	}
 	JsonValue resp = JsonValue::make_object();
 	resp["deleted"] = true;
 	resp["name"] = norm;
-	send_http_response(fd, 200, "application/json", json_stringify(resp));
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
 void CinderServer::handle_audio_speech(int fd, const std::string &body,
-                                       const std::unordered_map<std::string, std::string> &headers)
+                                       const std::unordered_map<std::string, std::string> &headers,
+                                       const http::HttpReplyContext &reply_ctx)
 {
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), reply_ctx, "service_unavailable");
 		return;
 	}
 	if (!tts_capable_.load(std::memory_order_acquire)) {
 		send_json_error(fd, 400,
 		                "loaded model is not a text-to-speech model (load a Qwen3-TTS, "
-		                "Orpheus-3B, or Kokoro-82M checkpoint to use /v1/audio/speech)");
+		                "Orpheus-3B, or Kokoro-82M checkpoint to use /v1/audio/speech)",
+		                reply_ctx);
 		return;
 	}
 	{
@@ -7343,7 +6824,7 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 			                exclusive_pause_reason_.empty()
 			                        ? "server is paused for an exclusive scope job"
 			                        : exclusive_pause_reason_,
-			                "service_unavailable");
+			                reply_ctx, "service_unavailable");
 			return;
 		}
 	}
@@ -7374,7 +6855,8 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		std::string merr;
 		if (parse_multipart_form_data(body, boundary, parts, &merr) != 0) {
 			send_json_error(fd, 400,
-			                merr.empty() ? "invalid multipart/form-data body" : merr);
+			                merr.empty() ? "invalid multipart/form-data body" : merr,
+			                reply_ctx);
 			return;
 		}
 		for (const MultipartPart &p : parts) {
@@ -7396,13 +6878,15 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 				const double sd = std::strtod(sp_str.c_str(), &endp);
 				if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(sd) ||
 				    sd < 0.25 || sd > 4.0) {
-					send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]");
+					send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]",
+					                reply_ctx);
 					return;
 				}
 				speed = static_cast<float>(sd);
 			} else if (p.name == "stream") {
 				if (!parse_bool_field(p.data, stream)) {
-					send_json_error(fd, 400, "'stream' must be a boolean");
+					send_json_error(fd, 400, "'stream' must be a boolean",
+					                reply_ctx);
 					return;
 				}
 			} else if (p.name == "stream_format") {
@@ -7412,7 +6896,8 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 					send_json_error(fd, 400,
 					                "unsupported stream_format '" +
 					                        std::string(p.data) +
-					                        "' (supported: 'audio')");
+					                        "' (supported: 'audio')",
+					                reply_ctx);
 					return;
 				}
 			} else if (p.name == "seed") {
@@ -7424,7 +6909,8 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 				if (errno != 0 || !endp || *endp != '\0' || sd_str.empty() ||
 				    sd_str[0] == '-') {
 					send_json_error(fd, 400,
-					                "'seed' must be a non-negative integer");
+					                "'seed' must be a non-negative integer",
+					                reply_ctx);
 					return;
 				}
 				seed = static_cast<uint64_t>(sv);
@@ -7434,13 +6920,14 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 			} else if (p.name == "x_vector_only") {
 				if (!parse_bool_field(p.data, x_vector_only)) {
 					send_json_error(fd, 400,
-					                "'x_vector_only' must be a boolean");
+					                "'x_vector_only' must be a boolean",
+					                reply_ctx);
 					return;
 				}
 			} else if (p.name == "ref_audio" || p.name == "file") {
 				if (p.data.size() > kDefaultMaxRefAudioBytes) {
-					send_json_error(fd, 413,
-					                "'ref_audio' exceeds 16 MiB limit");
+					send_json_error(fd, 413, "'ref_audio' exceeds 16 MiB limit",
+					                reply_ctx);
 					return;
 				}
 				ref_bytes.assign(reinterpret_cast<const uint8_t *>(p.data.data()),
@@ -7454,19 +6941,20 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		JsonValue j;
 		std::string perr;
 		if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
-			send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+			send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr,
+			                reply_ctx);
 			return;
 		}
 		const JsonValue *input_v = j.find("input");
 		if (!input_v || !input_v->is_string() || input_v->as_string().empty()) {
-			send_json_error(fd, 400, "'input' must be a non-empty string");
+			send_json_error(fd, 400, "'input' must be a non-empty string", reply_ctx);
 			return;
 		}
 		input_text = input_v->as_string();
 
 		if (const JsonValue *vv = j.find("voice"); vv && !vv->is_null()) {
 			if (!vv->is_string()) {
-				send_json_error(fd, 400, "'voice' must be a string");
+				send_json_error(fd, 400, "'voice' must be a string", reply_ctx);
 				return;
 			}
 			voice = vv->as_string();
@@ -7474,47 +6962,52 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		}
 		if (const JsonValue *iv = j.find("instructions"); iv && !iv->is_null()) {
 			if (!iv->is_string()) {
-				send_json_error(fd, 400, "'instructions' must be a string");
+				send_json_error(fd, 400, "'instructions' must be a string",
+				                reply_ctx);
 				return;
 			}
 			instructions = iv->as_string();
 		}
 		if (const JsonValue *lv = j.find("language"); lv && !lv->is_null()) {
 			if (!lv->is_string()) {
-				send_json_error(fd, 400, "'language' must be a string");
+				send_json_error(fd, 400, "'language' must be a string", reply_ctx);
 				return;
 			}
 			language = lv->as_string();
 		}
 		if (const JsonValue *fv = j.find("response_format"); fv && !fv->is_null()) {
 			if (!fv->is_string()) {
-				send_json_error(fd, 400, "'response_format' must be a string");
+				send_json_error(fd, 400, "'response_format' must be a string",
+				                reply_ctx);
 				return;
 			}
 			fmt_str = fv->as_string();
 		}
 		if (const JsonValue *sv = j.find("speed"); sv && !sv->is_null()) {
 			if (!sv->is_number()) {
-				send_json_error(fd, 400, "'speed' must be a number in [0.25, 4.0]");
+				send_json_error(fd, 400, "'speed' must be a number in [0.25, 4.0]",
+				                reply_ctx);
 				return;
 			}
 			const double sd = sv->as_double();
 			if (!std::isfinite(sd) || sd < 0.25 || sd > 4.0) {
-				send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]");
+				send_json_error(fd, 400, "'speed' must be in [0.25, 4.0]",
+				                reply_ctx);
 				return;
 			}
 			speed = static_cast<float>(sd);
 		}
 		if (const JsonValue *stv = j.find("stream"); stv && !stv->is_null()) {
 			if (!stv->is_bool()) {
-				send_json_error(fd, 400, "'stream' must be a boolean");
+				send_json_error(fd, 400, "'stream' must be a boolean", reply_ctx);
 				return;
 			}
 			stream = stv->as_bool();
 		}
 		if (const JsonValue *sfv = j.find("stream_format"); sfv && !sfv->is_null()) {
 			if (!sfv->is_string()) {
-				send_json_error(fd, 400, "'stream_format' must be 'audio'");
+				send_json_error(fd, 400, "'stream_format' must be 'audio'",
+				                reply_ctx);
 				return;
 			}
 			const std::string &sf = sfv->as_string();
@@ -7523,13 +7016,15 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 			} else {
 				send_json_error(fd, 400,
 				                "unsupported stream_format '" + sf +
-				                        "' (supported: 'audio')");
+				                        "' (supported: 'audio')",
+				                reply_ctx);
 				return;
 			}
 		}
 		if (const JsonValue *sdv = j.find("seed"); sdv && !sdv->is_null()) {
 			if (!sdv->is_int() || sdv->as_int() < 0) {
-				send_json_error(fd, 400, "'seed' must be a non-negative integer");
+				send_json_error(fd, 400, "'seed' must be a non-negative integer",
+				                reply_ctx);
 				return;
 			}
 			seed = static_cast<uint64_t>(sdv->as_int());
@@ -7537,14 +7032,15 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		}
 		if (const JsonValue *rtv = j.find("ref_text"); rtv && !rtv->is_null()) {
 			if (!rtv->is_string()) {
-				send_json_error(fd, 400, "'ref_text' must be a string");
+				send_json_error(fd, 400, "'ref_text' must be a string", reply_ctx);
 				return;
 			}
 			ref_text = rtv->as_string();
 		}
 		if (const JsonValue *xv = j.find("x_vector_only"); xv && !xv->is_null()) {
 			if (!xv->is_bool()) {
-				send_json_error(fd, 400, "'x_vector_only' must be a boolean");
+				send_json_error(fd, 400, "'x_vector_only' must be a boolean",
+				                reply_ctx);
 				return;
 			}
 			x_vector_only = xv->as_bool();
@@ -7552,42 +7048,46 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		if (const JsonValue *rv = j.find("ref_audio"); rv && !rv->is_null()) {
 			if (!rv->is_string()) {
 				send_json_error(fd, 400,
-				                "'ref_audio' must be a base64 string or data URI");
+				                "'ref_audio' must be a base64 string or data URI",
+				                reply_ctx);
 				return;
 			}
 			std::string derr;
 			if (const int brc = decode_ref_audio_b64_or_data_uri(
 				    rv->as_string(), ref_bytes, ref_filename, &derr);
 			    brc != 0) {
-				send_json_error(fd, brc == -EFBIG ? 413 : 400, derr);
+				send_json_error(fd, brc == -EFBIG ? 413 : 400, derr, reply_ctx);
 				return;
 			}
 		}
 	}
 
 	if (input_text.empty()) {
-		send_json_error(fd, 400, "'input' must be a non-empty string");
+		send_json_error(fd, 400, "'input' must be a non-empty string", reply_ctx);
 		return;
 	}
 	if (input_text.size() > opts_.engine.max_tts_chars) {
 		send_json_error(fd, 400,
 		                "'input' length (" + std::to_string(input_text.size()) +
 		                        ") exceeds max_tts_chars (" +
-		                        std::to_string(opts_.engine.max_tts_chars) + ")");
+		                        std::to_string(opts_.engine.max_tts_chars) + ")",
+		                reply_ctx);
 		return;
 	}
 	TtsAudioFormat fmt = TtsAudioFormat::Wav;
 	if (!parse_tts_audio_format(fmt_str, fmt)) {
 		send_json_error(fd, 400,
 		                "unsupported response_format '" + fmt_str +
-		                        "' (supported: wav, pcm, flac, aac)");
+		                        "' (supported: wav, pcm, flac, aac)",
+		                reply_ctx);
 		return;
 	}
 	if (stream && fmt != TtsAudioFormat::Pcm && fmt != TtsAudioFormat::Wav) {
 		send_json_error(fd, 400,
 		                "streaming audio is only supported for response_format 'pcm' or "
 		                "'wav' (got '" +
-		                        fmt_str + "')");
+		                        fmt_str + "')",
+		                reply_ctx);
 		return;
 	}
 
@@ -7608,7 +7108,8 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		                                       ref_filename, dec_opt, dec_audio, &aerr);
 		    arc != 0) {
 			send_json_error(fd, arc == -EFBIG ? 413 : 400,
-			                aerr.empty() ? "failed to decode ref_audio" : aerr);
+			                aerr.empty() ? "failed to decode ref_audio" : aerr,
+			                reply_ctx);
 			return;
 		}
 		ref_pcm_24k = std::move(dec_audio.pcm);
@@ -7644,7 +7145,7 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 				return true;
 			if (!stream_started) {
 				stream_started = true;
-				if (!start_sse_response(fd, tts_audio_mime_type(fmt))) {
+				if (!start_sse_response(fd, reply_ctx, tts_audio_mime_type(fmt))) {
 					stream_ok = false;
 					return false;
 				}
@@ -7652,10 +7153,11 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 					std::vector<uint8_t> wav_hdr;
 					audio_write_wav_header(out_sample_rate, 1u, 0u,
 					                       /*streaming=*/true, wav_hdr);
-					if (!send_chunk(fd, std::string_view(
-								    reinterpret_cast<const char *>(
-									    wav_hdr.data()),
-								    wav_hdr.size()))) {
+					if (!http::send_chunked_frame(
+						    fd,
+						    std::string_view(reinterpret_cast<const char *>(
+									     wav_hdr.data()),
+					                             wav_hdr.size()))) {
 						stream_ok = false;
 						return false;
 					}
@@ -7663,9 +7165,10 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 			}
 			pcm_wire.clear();
 			audio_pcm_f32_to_s16le(pcm.data(), pcm.size(), pcm_wire);
-			if (!send_chunk(fd, std::string_view(
-						    reinterpret_cast<const char *>(pcm_wire.data()),
-						    pcm_wire.size()))) {
+			if (!http::send_chunked_frame(
+				    fd, std::string_view(
+						reinterpret_cast<const char *>(pcm_wire.data()),
+						pcm_wire.size()))) {
 				stream_ok = false;
 				return false;
 			}
@@ -7676,7 +7179,7 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 	std::string reject_msg;
 	if (int rej = enqueue_tts_and_wait(fd, job, on_chunk, reject_msg); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
-		                "service_unavailable");
+		                reply_ctx, "service_unavailable");
 		return;
 	}
 
@@ -7712,26 +7215,27 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		} else if (msg.empty()) {
 			msg = "speech synthesis failed";
 		}
-		send_json_error(fd, status, msg, etype);
+		send_json_error(fd, status, msg, reply_ctx, etype);
 		return;
 	}
 
 	if (stream) {
 		if (!stream_started) {
-			if (!start_sse_response(fd, tts_audio_mime_type(fmt)))
+			if (!start_sse_response(fd, reply_ctx, tts_audio_mime_type(fmt)))
 				return;
 			if (fmt == TtsAudioFormat::Wav) {
 				std::vector<uint8_t> wav_hdr;
 				audio_write_wav_header(out_sample_rate, 1u, 0u, /*streaming=*/true,
 				                       wav_hdr);
-				if (!send_chunk(fd, std::string_view(reinterpret_cast<const char *>(
-									     wav_hdr.data()),
-				                                     wav_hdr.size())))
+				if (!http::send_chunked_frame(
+					    fd, std::string_view(reinterpret_cast<const char *>(
+									 wav_hdr.data()),
+				                                 wav_hdr.size())))
 					return;
 			}
 		}
 		if (stream_ok)
-			(void)send_chunk_eof(fd);
+			(void)http::send_chunked_eof(fd);
 		return;
 	}
 
@@ -7740,29 +7244,30 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 	if (audio_encode_bytes(job->result.pcm_24k.data(), job->result.pcm_24k.size(),
 	                       job->result.sample_rate, fmt, encoded, &eerr) != 0) {
 		send_json_error(fd, 500, eerr.empty() ? "failed to encode TTS audio" : eerr,
-		                "server_error");
+		                reply_ctx, "server_error");
 		return;
 	}
 	std::string resp_body(reinterpret_cast<const char *>(encoded.data()), encoded.size());
-	send_http_response(fd, 200, tts_audio_mime_type(fmt), resp_body);
+	send_http_response(fd, 200, tts_audio_mime_type(fmt), resp_body, reply_ctx);
 }
 
-void CinderServer::handle_chat_completions(int fd,
-					   const std::string &body,
-					   const std::unordered_map<std::string, std::string> &headers)
+void CinderServer::handle_chat_completions(
+	int fd, const std::string &body,
+	const std::unordered_map<std::string, std::string> &headers,
+	const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx))
 		return;
 	if (engine_.config().is_encoder_only()) {
-		send_json_error(fd, 400, "model does not support text generation");
+		send_json_error(fd, 400, "model does not support text generation", reply_ctx);
 		return;
 	}
 
 	const JsonValue *msgs_v = j.find("messages");
 	if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
-		send_json_error(fd, 400, "missing non-empty 'messages' array");
+		send_json_error(fd, 400, "missing non-empty 'messages' array", reply_ctx);
 		return;
 	}
 
@@ -7779,7 +7284,7 @@ void CinderServer::handle_chat_completions(int fd,
 	                        engine_.has_vision() ? &media_opts : nullptr, ingest,
 	                        engine_.has_vision() ? &video_opts : nullptr, native_vid,
 	                        engine_.has_audio_vlm() ? &audio_vlm_opts : nullptr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
@@ -7795,17 +7300,17 @@ void CinderServer::handle_chat_completions(int fd,
 
 	ChatThinkingControls thinking_in;
 	if (parse_chat_thinking_controls(j, thinking_in, perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	bool return_progress = false;
 	if (parse_return_progress(j, return_progress, perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	OpenAiSamplerFields sampler_in;
 	if (parse_openai_sampler_fields(j, sampler_in, perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
@@ -7817,7 +7322,8 @@ void CinderServer::handle_chat_completions(int fd,
 	const JsonValue *ctk = j.find("chat_template_kwargs");
 	if (ctk && !ctk->is_null()) {
 		if (!ctk->is_object()) {
-			send_json_error(fd, 400, "'chat_template_kwargs' must be an object");
+			send_json_error(fd, 400, "'chat_template_kwargs' must be an object",
+			                reply_ctx);
 			return;
 		}
 		if (const JsonValue *et = ctk->find("enable_thinking")) {
@@ -7828,7 +7334,10 @@ void CinderServer::handle_chat_completions(int fd,
 				ctk_norm["enable_thinking"] = enable_thinking;
 				ctk                         = &ctk_norm;
 			} else {
-				send_json_error(fd, 400, "'chat_template_kwargs.enable_thinking' must be a boolean");
+				send_json_error(
+					fd, 400,
+					"'chat_template_kwargs.enable_thinking' must be a boolean",
+					reply_ctx);
 				return;
 			}
 		}
@@ -7841,18 +7350,19 @@ void CinderServer::handle_chat_completions(int fd,
 	std::vector<ToolFunction> tools;
 	const JsonValue *tools_v = j.find("tools");
 	if (tools_v && !tools_v->is_null() && parse_tools(*tools_v, tools, &perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	ToolChoice choice;
 	if (parse_tool_choice(j.find("tool_choice"), tools, choice, &perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	bool parallel_calls = true;
 	if (const JsonValue *pv = j.find("parallel_tool_calls"); pv && !pv->is_null()) {
 		if (!pv->is_bool()) {
-			send_json_error(fd, 400, "'parallel_tool_calls' must be a boolean");
+			send_json_error(fd, 400, "'parallel_tool_calls' must be a boolean",
+			                reply_ctx);
 			return;
 		}
 		parallel_calls = pv->as_bool(true);
@@ -7863,30 +7373,36 @@ void CinderServer::handle_chat_completions(int fd,
 	const ToolCallFormat tool_fmt = resolved_tool.format;
 	const bool tools_active = !tools.empty() && choice.mode != ToolChoiceMode::None;
 	if (tools_active && tool_fmt == ToolCallFormat::None) {
-		send_json_error(fd, 400, "tool calling is not supported for this model's chat template");
+		send_json_error(fd, 400,
+		                "tool calling is not supported for this model's chat template",
+		                reply_ctx);
 		return;
 	}
 
 	Ws6aRequestExtras extras;
 	if (parse_ws6a_request_extras(j, engine_.max_batch_slots(), /*allow_prediction=*/true,
 	                              extras, perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
 	/* Structured outputs: response_format json_object / json_schema, or raw GBNF grammar. */
 	ResponseFormat rfmt;
 	if (parse_response_format(j.find("response_format"), rfmt, perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	if (!extras.grammar.empty()) {
 		if (rfmt.kind != ResponseFormat::Kind::Text) {
-			send_json_error(fd, 400, "'grammar' cannot be combined with non-text 'response_format'");
+			send_json_error(
+				fd, 400,
+				"'grammar' cannot be combined with non-text 'response_format'",
+				reply_ctx);
 			return;
 		}
 		if (tools_active) {
-			send_json_error(fd, 400, "'grammar' cannot be combined with active 'tools'");
+			send_json_error(fd, 400, "'grammar' cannot be combined with active 'tools'",
+			                reply_ctx);
 			return;
 		}
 	}
@@ -7906,13 +7422,13 @@ void CinderServer::handle_chat_completions(int fd,
 		GbnfCompileOptions gopts;
 		gopts.root = root_opts;
 		if (build_gbnf_grammar(extras.grammar, *g, &perr, gopts) != 0) {
-			send_json_error(fd, 400, perr);
+			send_json_error(fd, 400, perr, reply_ctx);
 			return;
 		}
 		grammar = std::move(g);
 	} else if (build_request_grammar(tools_active, tool_fmt, resolved_tool.variant,
 				  tools, choice, parallel_calls, rfmt, root_opts, grammar, perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
@@ -7922,14 +7438,14 @@ void CinderServer::handle_chat_completions(int fd,
 	                            base_req, perr) != 0 ||
 	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, base_req,
 	                         perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	ThinkingPlan thinking_plan;
 	if (const int code = resolve_thinking_plan(thinking_in.budget_tokens, thinking_in.effort,
 	                                           enable_thinking, thinking_plan, perr);
 	    code != 0) {
-		send_json_error(fd, code, perr);
+		send_json_error(fd, code, perr, reply_ctx);
 		return;
 	}
 
@@ -7937,7 +7453,8 @@ void CinderServer::handle_chat_completions(int fd,
 	if (engine_.tokenizer().format_messages(
 		    engine_.config().arch, messages, true, enable_thinking,
 		    base_req.prompt_ids, &sys_prefix_len, tools_active ? tools_v : nullptr, ctk, &perr) != 0) {
-		send_json_error(fd, 400, perr.empty() ? "failed to render chat template" : perr);
+		send_json_error(fd, 400, perr.empty() ? "failed to render chat template" : perr,
+		                reply_ctx);
 		return;
 	}
 	base_req.prefix_checkpoint_pos = sys_prefix_len;
@@ -7947,30 +7464,31 @@ void CinderServer::handle_chat_completions(int fd,
 	    attach_media(engine_.tokenizer(), engine_.vision_config(), ingest.images,
 	                 ingest.details, ingest.videos, ingest.video_details, base_req,
 	                 perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	if (!ingest.audios.empty() &&
 	    attach_vlm_audio(engine_.tokenizer(), engine_.audio_vlm_config(), ingest.audios,
 	                     base_req, perr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
 	if (base_req.prompt_ids.empty()) {
-		send_json_error(fd, 400, "formatted prompt is empty");
+		send_json_error(fd, 400, "formatted prompt is empty", reply_ctx);
 		return;
 	}
 	if (base_req.prompt_ids.size() > engine_.options().context_len) {
-		send_json_error(fd, 400, "prompt exceeds server context_len");
+		send_json_error(fd, 400, "prompt exceeds server context_len", reply_ctx);
 		return;
 	}
 	if (base_req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
-		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
+		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", reply_ctx,
+		                "invalid_request_error");
 		return;
 	}
 	if (const int lcode = parse_request_lora_selection(j, base_req, perr); lcode != 0) {
-		send_json_error(fd, lcode, perr,
+		send_json_error(fd, lcode, perr, reply_ctx,
 		                lcode == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
@@ -8025,15 +7543,16 @@ void CinderServer::handle_chat_completions(int fd,
 	if (scope_server_) {
 		if (n_choices == 1u) {
 			scope_guard = scope_server_->attach_request_hooks(
-				headers, model_alias_, engine_.tokenizer(),
-				jobs[0]->req, jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
-				scope::is_loopback_peer(fd), &scope_err);
+				headers, model_alias_, engine_.tokenizer(), jobs[0]->req,
+				jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
+				http::is_loopback_peer(fd), &scope_err);
 		} else {
-			check_scope_headers_for_multi_choice(headers, scope::is_loopback_peer(fd), scope_err);
+			check_scope_headers_for_multi_choice(headers, http::is_loopback_peer(fd),
+			                                     scope_err);
 		}
 	}
 	if (scope_err.http_status != 0) {
-		send_json_error(fd, scope_err.http_status, scope_err.detail);
+		send_json_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
 		return;
 	}
 
@@ -8082,7 +7601,7 @@ void CinderServer::handle_chat_completions(int fd,
 	}
 
 	std::atomic<bool> sse_cancel{false};
-	SseStream sse{fd, sse_cancel};
+	SseStream sse{fd, sse_cancel, reply_ctx};
 	auto cancel_all_jobs = [&]() {
 		sse_cancel.store(true, std::memory_order_relaxed);
 		for (auto &jp : jobs)
@@ -8170,7 +7689,7 @@ void CinderServer::handle_chat_completions(int fd,
 		jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
 			if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 				return;
-			if (peer_disconnected(fd)) {
+			if (http::peer_disconnected(fd)) {
 				sse.ok = false;
 				cancel_all_jobs();
 				return;
@@ -8228,7 +7747,8 @@ void CinderServer::handle_chat_completions(int fd,
 
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait_many(fd, jobs, reject_msg, ka_fn); rej != 0) {
-		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
+		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                reply_ctx, "service_unavailable");
 		return;
 	}
 
@@ -8250,7 +7770,7 @@ void CinderServer::handle_chat_completions(int fd,
 				msg = (jp->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
 				                          : "generation failed";
 			if (!sse.started)
-				send_json_error(fd, code, msg, type);
+				send_json_error(fd, code, msg, reply_ctx, type);
 			else
 				sse.send_error_and_finish(msg, type);
 			return;
@@ -8260,7 +7780,7 @@ void CinderServer::handle_chat_completions(int fd,
 				"the response_format / tool / GBNF grammar exceeded the decoder's parse-state "
 				"limit; simplify the grammar or schema";
 			if (!sse.started)
-				send_json_error(fd, 500, msg, "server_error");
+				send_json_error(fd, 500, msg, reply_ctx, "server_error");
 			else
 				sse.send_error_and_finish(msg, "server_error");
 			return;
@@ -8348,25 +7868,25 @@ void CinderServer::handle_chat_completions(int fd,
 	resp["choices"] = std::move(choices);
 	resp["usage"]   = std::move(usage);
 
-	send_http_response(fd, 200, "application/json", json_stringify(resp));
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
-void CinderServer::handle_completions(int fd,
-				      const std::string &body,
-				      const std::unordered_map<std::string, std::string> &headers)
+void CinderServer::handle_completions(int fd, const std::string &body,
+                                      const std::unordered_map<std::string, std::string> &headers,
+                                      const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx))
 		return;
 	if (engine_.config().is_encoder_only()) {
-		send_json_error(fd, 400, "model does not support text generation");
+		send_json_error(fd, 400, "model does not support text generation", reply_ctx);
 		return;
 	}
 
 	const JsonValue *pv = j.find("prompt");
 	if (!pv || !pv->is_string() || pv->as_string().empty()) {
-		send_json_error(fd, 400, "missing non-empty string 'prompt'");
+		send_json_error(fd, 400, "missing non-empty string 'prompt'", reply_ctx);
 		return;
 	}
 	const std::string &prompt_text = pv->as_string();
@@ -8387,7 +7907,7 @@ void CinderServer::handle_completions(int fd,
 	Ws6aRequestExtras extras;
 	if (parse_ws6a_request_extras(j, engine_.max_batch_slots(), /*allow_prediction=*/false,
 	                              extras, sampling_err) != 0) {
-		send_json_error(fd, 400, sampling_err);
+		send_json_error(fd, 400, sampling_err, reply_ctx);
 		return;
 	}
 	std::shared_ptr<const Grammar> grammar;
@@ -8395,7 +7915,7 @@ void CinderServer::handle_completions(int fd,
 		auto g = std::make_shared<Grammar>();
 		GbnfCompileOptions gopts;
 		if (build_gbnf_grammar(extras.grammar, *g, &sampling_err, gopts) != 0) {
-			send_json_error(fd, 400, sampling_err);
+			send_json_error(fd, 400, sampling_err, reply_ctx);
 			return;
 		}
 		grammar = std::move(g);
@@ -8411,30 +7931,34 @@ void CinderServer::handle_completions(int fd,
 	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, base_req,
 	                         sampling_err) != 0 ||
 	    parse_return_progress(j, return_progress, sampling_err) != 0) {
-		send_json_error(fd, 400, sampling_err);
+		send_json_error(fd, 400, sampling_err, reply_ctx);
 		return;
 	}
 	if (base_req.include_logprobs && echo) {
-		send_json_error(fd, 400, "'logprobs' cannot be combined with 'echo' (prompt logprobs are not available)");
+		send_json_error(fd, 400,
+		                "'logprobs' cannot be combined with 'echo' (prompt logprobs are "
+		                "not available)",
+		                reply_ctx);
 		return;
 	}
 	base_req.prompt_ids       = engine_.tokenizer().encode(prompt_text, false);
 	base_req.prompt_cache_key = extras.prompt_cache_key;
 	base_req.preferred_slot   = extras.id_slot;
 	if (base_req.prompt_ids.empty()) {
-		send_json_error(fd, 400, "prompt tokenized to empty sequence");
+		send_json_error(fd, 400, "prompt tokenized to empty sequence", reply_ctx);
 		return;
 	}
 	if (base_req.prompt_ids.size() > engine_.options().context_len) {
-		send_json_error(fd, 400, "prompt exceeds server context_len");
+		send_json_error(fd, 400, "prompt exceeds server context_len", reply_ctx);
 		return;
 	}
 	if (base_req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
-		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
+		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", reply_ctx,
+		                "invalid_request_error");
 		return;
 	}
 	if (const int lcode = parse_request_lora_selection(j, base_req, sampling_err); lcode != 0) {
-		send_json_error(fd, lcode, sampling_err,
+		send_json_error(fd, lcode, sampling_err, reply_ctx,
 		                lcode == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
@@ -8475,15 +7999,16 @@ void CinderServer::handle_completions(int fd,
 	if (scope_server_) {
 		if (n_choices == 1u) {
 			scope_guard = scope_server_->attach_request_hooks(
-				headers, model_alias_, engine_.tokenizer(),
-				jobs[0]->req, jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
-				scope::is_loopback_peer(fd), &scope_err);
+				headers, model_alias_, engine_.tokenizer(), jobs[0]->req,
+				jobs[0]->on_scope_prefill, jobs[0]->on_scope_token,
+				http::is_loopback_peer(fd), &scope_err);
 		} else {
-			check_scope_headers_for_multi_choice(headers, scope::is_loopback_peer(fd), scope_err);
+			check_scope_headers_for_multi_choice(headers, http::is_loopback_peer(fd),
+			                                     scope_err);
 		}
 	}
 	if (scope_err.http_status != 0) {
-		send_json_error(fd, scope_err.http_status, scope_err.detail);
+		send_json_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
 		return;
 	}
 
@@ -8501,7 +8026,7 @@ void CinderServer::handle_completions(int fd,
 		st.full_text = echo_prompt;
 
 	std::atomic<bool> sse_cancel{false};
-	SseStream sse{fd, sse_cancel};
+	SseStream sse{fd, sse_cancel, reply_ctx};
 	auto cancel_all_jobs = [&]() {
 		sse_cancel.store(true, std::memory_order_relaxed);
 		for (auto &jp : jobs)
@@ -8551,7 +8076,7 @@ void CinderServer::handle_completions(int fd,
 		jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
 			if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 				return;
-			if (peer_disconnected(fd)) {
+			if (http::peer_disconnected(fd)) {
 				sse.ok = false;
 				cancel_all_jobs();
 				return;
@@ -8606,7 +8131,8 @@ void CinderServer::handle_completions(int fd,
 
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait_many(fd, jobs, reject_msg, ka_fn); rej != 0) {
-		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
+		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                reply_ctx, "service_unavailable");
 		return;
 	}
 
@@ -8628,7 +8154,7 @@ void CinderServer::handle_completions(int fd,
 				msg = (jp->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
 				                          : "generation failed";
 			if (!sse.started)
-				send_json_error(fd, code, msg, type);
+				send_json_error(fd, code, msg, reply_ctx, type);
 			else
 				sse.send_error_and_finish(msg, type);
 			return;
@@ -8637,7 +8163,7 @@ void CinderServer::handle_completions(int fd,
 			const std::string msg =
 				"the GBNF grammar exceeded the decoder's parse-state limit; simplify the grammar";
 			if (!sse.started)
-				send_json_error(fd, 500, msg, "server_error");
+				send_json_error(fd, 500, msg, reply_ctx, "server_error");
 			else
 				sse.send_error_and_finish(msg, "server_error");
 			return;
@@ -8691,19 +8217,20 @@ void CinderServer::handle_completions(int fd,
 	resp["choices"] = std::move(choices);
 	resp["usage"]   = std::move(usage);
 
-	send_http_response(fd, 200, "application/json", json_stringify(resp));
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
-void CinderServer::handle_anthropic_messages(int fd,
-					     const std::string &body,
-					     const std::unordered_map<std::string, std::string> &headers)
+void CinderServer::handle_anthropic_messages(
+	int fd, const std::string &body,
+	const std::unordered_map<std::string, std::string> &headers,
+	const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Anthropic))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx, ApiErrorStyle::Anthropic))
 		return;
 	if (engine_.config().is_encoder_only()) {
-		send_anthropic_error(fd, 400, "model does not support text generation");
+		send_anthropic_error(fd, 400, "model does not support text generation", reply_ctx);
 		return;
 	}
 	AnthropicParseResult p;
@@ -8711,7 +8238,7 @@ void CinderServer::handle_anthropic_messages(int fd,
 	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
 	if (parse_anthropic_messages_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
 					     kMaxRequestImages) != 0) {
-		send_anthropic_error(fd, 400, perr);
+		send_anthropic_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
@@ -8736,28 +8263,29 @@ void CinderServer::handle_anthropic_messages(int fd,
 	spec.thinking_budget_tokens = p.thinking_budget_tokens;
 	PreparedAdapterJob prep;
 	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
-		send_anthropic_error(fd, code, perr);
+		send_anthropic_error(fd, code, perr, reply_ctx);
 		return;
 	}
 	const std::shared_ptr<PendingJob> job = prep.job;
 	if (const int lcode = parse_request_lora_selection(j, job->req, perr); lcode != 0) {
-		send_anthropic_error(fd, lcode, perr);
+		send_anthropic_error(fd, lcode, perr, reply_ctx);
 		return;
 	}
 	scope::ScopeHookError scope_err;
 	auto scope_guard = scope_server_
-	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  job->req, job->on_scope_prefill, job->on_scope_token,
-						  scope::is_loopback_peer(fd), &scope_err)
-	    : scope::ScopeServer::RequestHookGuard{};
+	                           ? scope_server_->attach_request_hooks(
+					     headers, model_alias_, engine_.tokenizer(), job->req,
+					     job->on_scope_prefill, job->on_scope_token,
+					     http::is_loopback_peer(fd), &scope_err)
+	                           : scope::ScopeServer::RequestHookGuard{};
 	if (scope_err.http_status != 0) {
-		send_anthropic_error(fd, scope_err.http_status, scope_err.detail);
+		send_anthropic_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
 		return;
 	}
 
 	AnthropicMessageBuilder builder(make_anthropic_message_id(), model_alias_, p.stream,
 					static_cast<uint32_t>(job->req.prompt_ids.size()));
-	SseStream sse{fd, job->cancel_flag};
+	SseStream sse{fd, job->cancel_flag, reply_ctx};
 	auto emit = [&](const std::string &frames) {
 		if (!frames.empty())
 			(void)sse.send_raw(frames);
@@ -8765,7 +8293,7 @@ void CinderServer::handle_anthropic_messages(int fd,
 	/* A failure is an HTTP error until the first event has gone out, an in-band error event after. */
 	auto fail = [&](int code, const std::string &msg) {
 		if (!sse.started) {
-			send_anthropic_error(fd, code, msg);
+			send_anthropic_error(fd, code, msg, reply_ctx);
 		} else {
 			emit(builder.error(anthropic_error_type_for_status(code), msg));
 			sse.finish_eof();
@@ -8784,7 +8312,7 @@ void CinderServer::handle_anthropic_messages(int fd,
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 			return;
-		if (peer_disconnected(fd)) {
+		if (http::peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			sse.ok = false;
 			return;
@@ -8799,7 +8327,9 @@ void CinderServer::handle_anthropic_messages(int fd,
 
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
-		send_anthropic_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable");
+		send_anthropic_error(fd, rej,
+		                     !reject_msg.empty() ? reject_msg : "service unavailable",
+		                     reply_ctx);
 		return;
 	}
 	if (job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
@@ -8845,22 +8375,25 @@ void CinderServer::handle_anthropic_messages(int fd,
 		return;
 	}
 	send_http_response(fd, 200, "application/json",
-			   format_anthropic_message_response(builder.id(), model_alias_, builder.blocks(), stop_reason,
-							     stop_sequence, usage));
+	                   format_anthropic_message_response(builder.id(), model_alias_,
+	                                                     builder.blocks(), stop_reason,
+	                                                     stop_sequence, usage),
+	                   reply_ctx);
 }
 
-void CinderServer::handle_anthropic_count_tokens(int fd, const std::string &body)
+void CinderServer::handle_anthropic_count_tokens(int fd, const std::string &body,
+                                                 const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Anthropic))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx, ApiErrorStyle::Anthropic))
 		return;
 	AnthropicParseResult p;
 	std::string perr;
 	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
 	if (parse_anthropic_count_tokens_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
 						 kMaxRequestImages) != 0) {
-		send_anthropic_error(fd, 400, perr);
+		send_anthropic_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	/* The prompt /v1/messages would feed the engine: the same template, tools and thinking flag. */
@@ -8872,7 +8405,8 @@ void CinderServer::handle_anthropic_count_tokens(int fd, const std::string &body
 		if (resolved.format == ToolCallFormat::None) {
 			send_anthropic_error(
 				fd, 400,
-				"tool calling is not supported for this model's chat template");
+				"tool calling is not supported for this model's chat template",
+				reply_ctx);
 			return;
 		}
 	}
@@ -8881,8 +8415,8 @@ void CinderServer::handle_anthropic_count_tokens(int fd, const std::string &body
 	if (engine_.tokenizer().format_messages(
 		    engine_.config().arch, p.messages, true, p.enable_thinking, ids,
 		    &sys_prefix_len, tools_active ? &p.chat_tools : nullptr, nullptr, &perr) != 0) {
-		send_anthropic_error(fd, 400,
-		                     perr.empty() ? "failed to render chat template" : perr);
+		send_anthropic_error(
+			fd, 400, perr.empty() ? "failed to render chat template" : perr, reply_ctx);
 		return;
 	}
 	if (!p.images.empty()) {
@@ -8890,26 +8424,27 @@ void CinderServer::handle_anthropic_count_tokens(int fd, const std::string &body
 		std::vector<VisionImageSpan> spans;
 		if (expand_image_prompt(engine_.tokenizer(), engine_.vision_config(), p.images, p.image_details, ids,
 					spans, perr) != 0) {
-			send_anthropic_error(fd, 400, perr);
+			send_anthropic_error(fd, 400, perr, reply_ctx);
 			return;
 		}
 	}
 	JsonValue root = JsonValue::make_object();
 	root["input_tokens"] = static_cast<int64_t>(ids.size());
-	send_http_response(fd, 200, "application/json", json_stringify(root));
+	send_http_response(fd, 200, "application/json", json_stringify(root), reply_ctx);
 }
 
-void CinderServer::handle_tokenize(int fd, const std::string &body)
+void CinderServer::handle_tokenize(int fd, const std::string &body,
+                                   const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx))
 		return;
 	const JsonValue *content = j.find("content");
 	if (!content || content->is_null())
 		content = j.find("prompt");
 	if (!content || !content->is_string()) {
-		send_json_error(fd, 400, "'content' must be a string");
+		send_json_error(fd, 400, "'content' must be a string", reply_ctx);
 		return;
 	}
 	bool add_special = false, with_pieces = false;
@@ -8919,7 +8454,8 @@ void CinderServer::handle_tokenize(int fd, const std::string &body)
 		if (const JsonValue *v = j.find(key); v && !v->is_null()) {
 			if (!v->is_bool()) {
 				send_json_error(fd, 400,
-				                std::string("'") + key + "' must be a boolean");
+				                std::string("'") + key + "' must be a boolean",
+				                reply_ctx);
 				return;
 			}
 			*dst = v->as_bool(false);
@@ -8932,7 +8468,8 @@ void CinderServer::handle_tokenize(int fd, const std::string &body)
 	if (ids.size() > cap) {
 		send_json_error(fd, 400,
 		                "'content' tokenizes to more than " + std::to_string(cap) +
-		                        " tokens");
+		                        " tokens",
+		                reply_ctx);
 		return;
 	}
 	JsonValue tokens = JsonValue::make_array();
@@ -8951,18 +8488,19 @@ void CinderServer::handle_tokenize(int fd, const std::string &body)
 	root["count"] = static_cast<int64_t>(ids.size());
 	if (with_pieces)
 		root["pieces"] = std::move(pieces);
-	send_http_response(fd, 200, "application/json", json_stringify(root));
+	send_http_response(fd, 200, "application/json", json_stringify(root), reply_ctx);
 }
 
-void CinderServer::handle_detokenize(int fd, const std::string &body)
+void CinderServer::handle_detokenize(int fd, const std::string &body,
+                                     const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx))
 		return;
 	const JsonValue *tv = j.find("tokens");
 	if (!tv || !tv->is_array()) {
-		send_json_error(fd, 400, "'tokens' must be an array of token ids");
+		send_json_error(fd, 400, "'tokens' must be an array of token ids", reply_ctx);
 		return;
 	}
 	const uint32_t vocab = engine_.config().vocab_size;
@@ -8970,7 +8508,8 @@ void CinderServer::handle_detokenize(int fd, const std::string &body)
 		static_cast<size_t>(std::max<uint32_t>(engine_.options().context_len, 1u)) * 2u;
 	if (tv->as_array().size() > cap) {
 		send_json_error(fd, 400,
-		                "'tokens' accepts at most " + std::to_string(cap) + " entries");
+		                "'tokens' accepts at most " + std::to_string(cap) + " entries",
+		                reply_ctx);
 		return;
 	}
 	std::string text;
@@ -8981,26 +8520,27 @@ void CinderServer::handle_detokenize(int fd, const std::string &body)
 			send_json_error(fd, 400,
 			                "'tokens[" + std::to_string(i) +
 			                        "]' must be an integer in [0, " +
-			                        std::to_string(vocab) + ")");
+			                        std::to_string(vocab) + ")",
+			                reply_ctx);
 			return;
 		}
 		text += engine_.tokenizer().decode_token(static_cast<int32_t>(id));
 	}
 	JsonValue root = JsonValue::make_object();
 	root["content"] = utf8_lossy(text);
-	send_http_response(fd, 200, "application/json", json_stringify(root));
+	send_http_response(fd, 200, "application/json", json_stringify(root), reply_ctx);
 }
 
-void CinderServer::handle_responses(int fd,
-				    const std::string &body,
-				    const std::unordered_map<std::string, std::string> &headers)
+void CinderServer::handle_responses(int fd, const std::string &body,
+                                    const std::unordered_map<std::string, std::string> &headers,
+                                    const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx))
 		return;
 	if (engine_.config().is_encoder_only()) {
-		send_json_error(fd, 400, "model does not support text generation");
+		send_json_error(fd, 400, "model does not support text generation", reply_ctx);
 		return;
 	}
 	ResponsesParseResult p;
@@ -9015,7 +8555,7 @@ void CinderServer::handle_responses(int fd,
 		    j, p, perr, engine_.has_vision() ? &media_opts : nullptr, kMaxRequestImages,
 		    engine_.has_vision() ? &video_opts : nullptr, native_vid,
 		    engine_.has_audio_vlm() ? &audio_vlm_opts : nullptr) != 0) {
-		send_json_error(fd, 400, perr);
+		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
@@ -9033,7 +8573,8 @@ void CinderServer::handle_responses(int fd,
 			eo["code"]    = "response_not_found";
 			JsonValue root = JsonValue::make_object();
 			root["error"] = std::move(eo);
-			send_http_response(fd, 404, "application/json", json_stringify(root));
+			send_http_response(fd, 404, "application/json", json_stringify(root),
+			                   reply_ctx);
 			return;
 		}
 		bool prev_has_media = false;
@@ -9048,9 +8589,12 @@ void CinderServer::handle_responses(int fd,
 				break;
 		}
 		if (prev_has_media) {
-			send_json_error(fd, 400,
-			                "previous_response_id chaining is not supported for responses "
-			                "containing image, video, or audio inputs; resend media items in 'input'");
+			send_json_error(
+				fd, 400,
+				"previous_response_id chaining is not supported for responses "
+				"containing image, video, or audio inputs; resend media items in "
+				"'input'",
+				reply_ctx);
 			return;
 		}
 		if (!p.instructions.empty()) {
@@ -9095,29 +8639,30 @@ void CinderServer::handle_responses(int fd,
 	spec.reasoning_effort = p.reasoning_effort;
 	PreparedAdapterJob prep;
 	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
-		send_json_error(fd, code, perr);
+		send_json_error(fd, code, perr, reply_ctx);
 		return;
 	}
 	if (const int lcode = parse_request_lora_selection(j, prep.job->req, perr); lcode != 0) {
-		send_json_error(fd, lcode, perr,
+		send_json_error(fd, lcode, perr, reply_ctx,
 		                lcode == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
 	scope::ScopeHookError scope_err;
-	auto scope_guard = scope_server_
-	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  prep.job->req, prep.job->on_scope_prefill, prep.job->on_scope_token,
-						  scope::is_loopback_peer(fd), &scope_err)
-	    : scope::ScopeServer::RequestHookGuard{};
+	auto scope_guard =
+		scope_server_ ? scope_server_->attach_request_hooks(
+					headers, model_alias_, engine_.tokenizer(), prep.job->req,
+					prep.job->on_scope_prefill, prep.job->on_scope_token,
+					http::is_loopback_peer(fd), &scope_err)
+			      : scope::ScopeServer::RequestHookGuard{};
 	if (scope_err.http_status != 0) {
-		send_json_error(fd, scope_err.http_status, scope_err.detail);
+		send_json_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
 		return;
 	}
 	const std::shared_ptr<PendingJob> job = prep.job;
 
 	ResponsesBuilder builder(make_responses_id("resp_"), model_alias_, static_cast<int64_t>(std::time(nullptr)), p.echo,
 				 p.stream);
-	SseStream sse{fd, job->cancel_flag};
+	SseStream sse{fd, job->cancel_flag, reply_ctx};
 	auto emit = [&](const std::string &frames) {
 		if (!frames.empty())
 			(void)sse.send_raw(frames);
@@ -9130,7 +8675,7 @@ void CinderServer::handle_responses(int fd,
 		                                       : (code == 503 ? "service_unavailable"
 		                                                      : "server_error"));
 		if (!sse.started) {
-			send_json_error(fd, code, msg, err_type);
+			send_json_error(fd, code, msg, reply_ctx, err_type);
 		} else {
 			emit(builder.fail(code == 404 ? "not_found_error"
 			                              : (code == 400 ? "invalid_request_error"
@@ -9150,7 +8695,7 @@ void CinderServer::handle_responses(int fd,
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 			return;
-		if (peer_disconnected(fd)) {
+		if (http::peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			sse.ok = false;
 			return;
@@ -9163,7 +8708,8 @@ void CinderServer::handle_responses(int fd,
 
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
-		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
+		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                reply_ctx, "service_unavailable");
 		return;
 	}
 	if (job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
@@ -9225,10 +8771,11 @@ void CinderServer::handle_responses(int fd,
 		sse.finish_eof();
 		return;
 	}
-	send_http_response(fd, 200, "application/json", final_json);
+	send_http_response(fd, 200, "application/json", final_json, reply_ctx);
 }
 
-void CinderServer::handle_responses_get(int fd, const std::string &id)
+void CinderServer::handle_responses_get(int fd, const std::string &id,
+                                        const http::HttpReplyContext &reply_ctx)
 {
 	auto send_not_found = [&]() {
 		JsonValue eo = JsonValue::make_object();
@@ -9237,7 +8784,7 @@ void CinderServer::handle_responses_get(int fd, const std::string &id)
 		eo["code"]    = "response_not_found";
 		JsonValue root = JsonValue::make_object();
 		root["error"] = std::move(eo);
-		send_http_response(fd, 404, "application/json", json_stringify(root));
+		send_http_response(fd, 404, "application/json", json_stringify(root), reply_ctx);
 	};
 	if (!responses_store_ || id.empty()) {
 		send_not_found();
@@ -9248,10 +8795,11 @@ void CinderServer::handle_responses_get(int fd, const std::string &id)
 		send_not_found();
 		return;
 	}
-	send_http_response(fd, 200, "application/json", rec->response_json);
+	send_http_response(fd, 200, "application/json", rec->response_json, reply_ctx);
 }
 
-void CinderServer::handle_responses_delete(int fd, const std::string &id)
+void CinderServer::handle_responses_delete(int fd, const std::string &id,
+                                           const http::HttpReplyContext &reply_ctx)
 {
 	if (!responses_store_ || id.empty() || !responses_store_->erase(id)) {
 		JsonValue eo = JsonValue::make_object();
@@ -9260,18 +8808,19 @@ void CinderServer::handle_responses_delete(int fd, const std::string &id)
 		eo["code"]    = "response_not_found";
 		JsonValue root = JsonValue::make_object();
 		root["error"] = std::move(eo);
-		send_http_response(fd, 404, "application/json", json_stringify(root));
+		send_http_response(fd, 404, "application/json", json_stringify(root), reply_ctx);
 		return;
 	}
 	JsonValue resp = JsonValue::make_object();
 	resp["id"]      = id;
 	resp["object"]  = "response.deleted";
 	resp["deleted"] = true;
-	send_http_response(fd, 200, "application/json", json_stringify(resp));
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
 void CinderServer::handle_responses_input_items(int fd, const std::string &id,
-                                                const std::string &query)
+                                                const std::string &query,
+                                                const http::HttpReplyContext &reply_ctx)
 {
 	auto send_not_found = [&]() {
 		JsonValue eo = JsonValue::make_object();
@@ -9280,7 +8829,7 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 		eo["code"]    = "response_not_found";
 		JsonValue root = JsonValue::make_object();
 		root["error"] = std::move(eo);
-		send_http_response(fd, 404, "application/json", json_stringify(root));
+		send_http_response(fd, 404, "application/json", json_stringify(root), reply_ctx);
 	};
 	if (!responses_store_ || id.empty()) {
 		send_not_found();
@@ -9311,7 +8860,8 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 				digits_ok = false;
 		}
 		if (!digits_ok) {
-			send_json_error(fd, 400, "'limit' must be an integer between 1 and 100");
+			send_json_error(fd, 400, "'limit' must be an integer between 1 and 100",
+			                reply_ctx);
 			return;
 		}
 		limit = static_cast<size_t>(v);
@@ -9324,20 +8874,20 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 		} else if (order_s == "desc") {
 			asc = false;
 		} else {
-			send_json_error(fd, 400, "'order' must be \"asc\" or \"desc\"");
+			send_json_error(fd, 400, "'order' must be \"asc\" or \"desc\"", reply_ctx);
 			return;
 		}
 	}
 	std::string after_s;
 	const bool has_after = find_query_param(query, "after", after_s);
 	if (has_after && after_s.empty()) {
-		send_json_error(fd, 400, "'after' must not be empty");
+		send_json_error(fd, 400, "'after' must not be empty", reply_ctx);
 		return;
 	}
 	std::string before_s;
 	const bool has_before = find_query_param(query, "before", before_s);
 	if (has_before && before_s.empty()) {
-		send_json_error(fd, 400, "'before' must not be empty");
+		send_json_error(fd, 400, "'before' must not be empty", reply_ctx);
 		return;
 	}
 
@@ -9356,7 +8906,7 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 			}
 		}
 		if (found == ordered.size()) {
-			send_json_error(fd, 400, "unknown 'after' cursor: " + after_s);
+			send_json_error(fd, 400, "unknown 'after' cursor: " + after_s, reply_ctx);
 			return;
 		}
 		start_idx = found + 1u;
@@ -9371,7 +8921,7 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 			}
 		}
 		if (found == ordered.size()) {
-			send_json_error(fd, 400, "unknown 'before' cursor: " + before_s);
+			send_json_error(fd, 400, "unknown 'before' cursor: " + before_s, reply_ctx);
 			return;
 		}
 		end_idx = found;
@@ -9407,19 +8957,19 @@ void CinderServer::handle_responses_input_items(int fd, const std::string &id,
 	resp["first_id"] = first_id.empty() ? JsonValue(nullptr) : JsonValue(first_id);
 	resp["last_id"]  = last_id.empty() ? JsonValue(nullptr) : JsonValue(last_id);
 	resp["has_more"] = has_more;
-	send_http_response(fd, 200, "application/json", json_stringify(resp));
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
-void CinderServer::handle_slots_list(int fd)
+void CinderServer::handle_slots_list(int fd, const http::HttpReplyContext &reply_ctx)
 {
 	const Phase ph = phase_.load(std::memory_order_acquire);
 	if (ph == Phase::Dormant) {
-		send_http_response(fd, 200, "application/json", "[]");
+		send_http_response(fd, 200, "application/json", "[]", reply_ctx);
 		return;
 	}
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/false)) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		send_json_error(fd, 503, "server not ready", reply_ctx, "service_unavailable");
 		return;
 	}
 	const auto slots = engine_.list_slot_statuses();
@@ -9436,19 +8986,21 @@ void CinderServer::handle_slots_list(int fd)
 		o["snapshot_tokens"] = static_cast<int64_t>(st.snapshot_tokens);
 		arr.push_back(std::move(o));
 	}
-	send_http_response(fd, 200, "application/json", json_stringify(arr));
+	send_http_response(fd, 200, "application/json", json_stringify(arr), reply_ctx);
 }
 
 void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
-                                      const std::string &query, const std::string &body)
+                                      const std::string &query, const std::string &body,
+                                      const http::HttpReplyContext &reply_ctx)
 {
 	if (slot_id_str.empty()) {
-		send_json_error(fd, 400, "invalid slot id");
+		send_json_error(fd, 400, "invalid slot id", reply_ctx);
 		return;
 	}
 	for (unsigned char c : slot_id_str) {
 		if (c < '0' || c > '9') {
-			send_json_error(fd, 400, "slot id must be a non-negative integer");
+			send_json_error(fd, 400, "slot id must be a non-negative integer",
+			                reply_ctx);
 			return;
 		}
 	}
@@ -9456,7 +9008,7 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 	errno = 0;
 	const unsigned long raw_id = std::strtoul(slot_id_str.c_str(), &endp, 10);
 	if (errno != 0 || !endp || *endp != '\0' || raw_id > UINT32_MAX) {
-		send_json_error(fd, 400, "invalid slot id");
+		send_json_error(fd, 400, "invalid slot id", reply_ctx);
 		return;
 	}
 	const uint32_t slot_id = static_cast<uint32_t>(raw_id);
@@ -9464,17 +9016,18 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 	std::string action;
 	if (!find_query_param(query, "action", action) ||
 	    (action != "save" && action != "restore" && action != "erase")) {
-		send_json_error(fd, 400, "query parameter 'action' must be save, restore, or erase");
+		send_json_error(fd, 400, "query parameter 'action' must be save, restore, or erase",
+		                reply_ctx);
 		return;
 	}
 
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/false)) {
-		send_json_error(fd, 503, "engine not resident", "service_unavailable");
+		send_json_error(fd, 503, "engine not resident", reply_ctx, "service_unavailable");
 		return;
 	}
 	if (slot_id >= engine_.max_batch_slots()) {
-		send_json_error(fd, 400, "slot id out of range");
+		send_json_error(fd, 400, "slot id out of range", reply_ctx);
 		return;
 	}
 
@@ -9482,35 +9035,40 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 		uint32_t erased = 0u;
 		const int rc = engine_.erase_slot_snapshot(slot_id, erased);
 		if (rc == -EBUSY) {
-			send_json_error(fd, 409, "slot is currently processing", "conflict");
+			send_json_error(fd, 409, "slot is currently processing", reply_ctx,
+			                "conflict");
 			return;
 		}
 		if (rc != 0) {
-			send_json_error(fd, 400, "failed to erase slot");
+			send_json_error(fd, 400, "failed to erase slot", reply_ctx);
 			return;
 		}
 		JsonValue resp = JsonValue::make_object();
 		resp["id_slot"]  = static_cast<int64_t>(slot_id);
 		resp["n_erased"] = static_cast<int64_t>(erased);
-		send_http_response(fd, 200, "application/json", json_stringify(resp));
+		send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 		return;
 	}
 
 	if (opts_.slot_save_path.empty()) {
-		send_json_error(fd, 501, "slot save/restore requires --slot-save-path", "not_implemented");
+		send_json_error(fd, 501, "slot save/restore requires --slot-save-path", reply_ctx,
+		                "not_implemented");
 		return;
 	}
 
 	JsonValue j;
 	std::string jerr;
 	if (json_parse(body, j, &jerr) != 0 || !j.is_object()) {
-		send_json_error(fd, 400, jerr.empty() ? "request body must be a JSON object" : jerr);
+		send_json_error(fd, 400, jerr.empty() ? "request body must be a JSON object" : jerr,
+		                reply_ctx);
 		return;
 	}
 	const JsonValue *fv = j.find("filename");
 	if (!fv || !fv->is_string() || !is_valid_slot_filename(fv->as_string())) {
 		send_json_error(fd, 400,
-		                "'filename' must be a safe basename (1..128 chars, [A-Za-z0-9._-], no '..' or '/')");
+		                "'filename' must be a safe basename (1..128 chars, [A-Za-z0-9._-], "
+		                "no '..' or '/')",
+		                reply_ctx);
 		return;
 	}
 	std::string dir_err;
@@ -9519,6 +9077,7 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 		const int http_code = (drc == -ELOOP || drc == -ENOTDIR) ? 400 : 500;
 		send_json_error(fd, http_code,
 		                dir_err.empty() ? "slot save directory validation failed" : dir_err,
+		                reply_ctx,
 		                http_code == 400 ? "invalid_request_error" : "server_error");
 		return;
 	}
@@ -9530,11 +9089,13 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 		std::shared_ptr<const PrefixCacheEntry> snap;
 		const int grc = engine_.get_slot_snapshot(slot_id, snap);
 		if (grc == -EBUSY) {
-			send_json_error(fd, 409, "slot is currently processing", "conflict");
+			send_json_error(fd, 409, "slot is currently processing", reply_ctx,
+			                "conflict");
 			return;
 		}
 		if (grc == -ENOENT || !snap) {
-			send_json_error(fd, 404, "slot has no snapshot to save", "not_found_error");
+			send_json_error(fd, 404, "slot has no snapshot to save", reply_ctx,
+			                "not_found_error");
 			return;
 		}
 		uint64_t n_written = 0u;
@@ -9545,9 +9106,10 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 		                               &io_err);
 		if (wrc != 0) {
 			const int http_code = (wrc == -EINVAL || wrc == -ELOOP) ? 400 : 500;
-			send_json_error(fd, http_code,
-			                io_err.empty() ? "failed to save slot snapshot" : io_err,
-			                http_code == 400 ? "invalid_request_error" : "server_error");
+			send_json_error(
+				fd, http_code,
+				io_err.empty() ? "failed to save slot snapshot" : io_err, reply_ctx,
+				http_code == 400 ? "invalid_request_error" : "server_error");
 			return;
 		}
 		const double ms = std::chrono::duration<double, std::milli>(
@@ -9560,7 +9122,7 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 		resp["n_saved"]   = static_cast<int64_t>(snap->tokens.size());
 		resp["n_written"] = static_cast<int64_t>(n_written);
 		resp["timings"]   = std::move(timings);
-		send_http_response(fd, 200, "application/json", json_stringify(resp));
+		send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 		return;
 	}
 
@@ -9572,28 +9134,32 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 	const int rrc = read_cpx_file(full_path, engine_.prefix_namespace_hash(), tokens, pri, sec,
 	                              &n_read, &io_err);
 	if (rrc == -ENOENT) {
-		send_json_error(fd, 404, "slot snapshot file not found: " + filename, "not_found_error");
+		send_json_error(fd, 404, "slot snapshot file not found: " + filename, reply_ctx,
+		                "not_found_error");
 		return;
 	}
 	if (rrc == -EINVAL || rrc == -ELOOP) {
 		send_json_error(fd, 400,
-		                io_err.empty() ? "incompatible or invalid slot snapshot file" : io_err);
+		                io_err.empty() ? "incompatible or invalid slot snapshot file"
+		                               : io_err,
+		                reply_ctx);
 		return;
 	}
 	if (rrc != 0) {
 		send_json_error(fd, 500, io_err.empty() ? "failed to read slot snapshot" : io_err,
-		                "server_error");
+		                reply_ctx, "server_error");
 		return;
 	}
 	uint32_t n_restored = 0u;
 	const int irc = engine_.install_slot_snapshot(slot_id, std::move(tokens), std::move(pri),
 	                                              std::move(sec), n_restored);
 	if (irc == -EBUSY) {
-		send_json_error(fd, 409, "slot is currently processing", "conflict");
+		send_json_error(fd, 409, "slot is currently processing", reply_ctx, "conflict");
 		return;
 	}
 	if (irc != 0) {
-		send_json_error(fd, 500, "failed to install slot snapshot", "server_error");
+		send_json_error(fd, 500, "failed to install slot snapshot", reply_ctx,
+		                "server_error");
 		return;
 	}
 	const double ms = std::chrono::duration<double, std::milli>(
@@ -9606,7 +9172,7 @@ void CinderServer::handle_slot_action(int fd, const std::string &slot_id_str,
 	resp["n_restored"] = static_cast<int64_t>(n_restored);
 	resp["n_read"]     = static_cast<int64_t>(n_read);
 	resp["timings"]    = std::move(timings);
-	send_http_response(fd, 200, "application/json", json_stringify(resp));
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
 /* ---- Ollama-compatible API (/api routes, engine/server_ollama.h) ---- */
@@ -9779,18 +9345,18 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 	}
 }
 
-void CinderServer::handle_ollama_tags(int fd)
+void CinderServer::handle_ollama_tags(int fd, const http::HttpReplyContext &reply_ctx)
 {
 	std::vector<OllamaModelEntry> models;
 	list_ollama_models(models, /*resident_only=*/false);
-	send_http_response(fd, 200, "application/json", format_ollama_tags(models));
+	send_http_response(fd, 200, "application/json", format_ollama_tags(models), reply_ctx);
 }
 
-void CinderServer::handle_ollama_ps(int fd)
+void CinderServer::handle_ollama_ps(int fd, const http::HttpReplyContext &reply_ctx)
 {
 	std::vector<OllamaModelEntry> models;
 	list_ollama_models(models, /*resident_only=*/true);
-	send_http_response(fd, 200, "application/json", format_ollama_ps(models));
+	send_http_response(fd, 200, "application/json", format_ollama_ps(models), reply_ctx);
 }
 
 std::shared_ptr<const OllamaShowInfo> CinderServer::build_ollama_show_info(bool has_tools) const
@@ -9820,17 +9386,18 @@ std::shared_ptr<const OllamaShowInfo> CinderServer::build_ollama_show_info(bool 
 	return info;
 }
 
-void CinderServer::handle_ollama_show(int fd, const std::string &body)
+void CinderServer::handle_ollama_show(int fd, const std::string &body,
+                                      const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue j;
 	std::string perr;
 	if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
-		send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+		send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr, reply_ctx);
 		return;
 	}
 	std::string model, err;
 	if (!parse_ollama_show_request(j, model, err)) {
-		send_ollama_error(fd, 400, err);
+		send_ollama_error(fd, 400, err, reply_ctx);
 		return;
 	}
 	std::shared_ptr<const OllamaShowInfo> info;
@@ -9845,13 +9412,14 @@ void CinderServer::handle_ollama_show(int fd, const std::string &body)
 			if (!init_error_.empty())
 				why += ": " + init_error_;
 		}
-		send_ollama_error(fd, 503, why);
+		send_ollama_error(fd, 503, why, reply_ctx);
 		return;
 	}
-	send_http_response(fd, 200, "application/json", format_ollama_show(*info));
+	send_http_response(fd, 200, "application/json", format_ollama_show(*info), reply_ctx);
 }
 
-void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool legacy)
+void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool legacy,
+                                       const http::HttpReplyContext &reply_ctx)
 {
 	const auto t0 = std::chrono::steady_clock::now();
 	JsonValue j;
@@ -9860,13 +9428,14 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 		JsonParseOptions po;
 		po.preserve_key_order = true;
 		if (json_parse(body, j, &perr, po) != 0 || !j.is_object()) {
-			send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+			send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr,
+			                  reply_ctx);
 			return;
 		}
 	}
 	OllamaEmbedRequest p;
 	if (parse_ollama_embed_request(j, legacy, p, perr) != 0) {
-		send_ollama_error(fd, 400, perr);
+		send_ollama_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	const std::string model = p.model.empty() ? model_alias_ : p.model;
@@ -9879,28 +9448,30 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 				if (!init_error_.empty())
 					why += ": " + init_error_;
 			}
-			send_ollama_error(fd, 503, why);
+			send_ollama_error(fd, 503, why, reply_ctx);
 			return;
 		}
 		if (ph == Phase::Ready || ph == Phase::Loading)
 			apply_keep_alive(p.keep_alive);
 		send_http_response(
 			fd, 200, "application/json",
-			format_ollama_embed_response(model, {}, ns_since(t0), 0, 0, legacy));
+			format_ollama_embed_response(model, {}, ns_since(t0), 0, 0, legacy),
+			reply_ctx);
 		return;
 	}
 	EngineLease lease;
-	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
+	if (!acquire_ready_inference_lease(fd, lease, reply_ctx, ApiErrorStyle::Ollama))
 		return;
 	if (reject_explicit_lora_selection(fd, j, ApiErrorStyle::Ollama,
-	                                   legacy ? "/api/embeddings" : "/api/embed"))
+	                                   legacy ? "/api/embeddings" : "/api/embed", reply_ctx))
 		return;
 	const int64_t load_ns = ns_since(t0);
 	if (p.inputs.empty()) {
 		apply_keep_alive(p.keep_alive);
 		send_http_response(
 			fd, 200, "application/json",
-			format_ollama_embed_response(model, {}, ns_since(t0), load_ns, 0, legacy));
+			format_ollama_embed_response(model, {}, ns_since(t0), load_ns, 0, legacy),
+			reply_ctx);
 		return;
 	}
 
@@ -9908,8 +9479,9 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 	const size_t max_len =
 		std::min<size_t>(engine_.options().context_len, engine_.effective_kv_seq_limit());
 	if (p.dimensions > static_cast<int64_t>(embed_dim)) {
-		send_ollama_error(
-			fd, 400, "'dimensions' must be between 1 and " + std::to_string(embed_dim));
+		send_ollama_error(fd, 400,
+		                  "'dimensions' must be between 1 and " + std::to_string(embed_dim),
+		                  reply_ctx);
 		return;
 	}
 	const uint32_t dims = p.dimensions > 0 ? static_cast<uint32_t>(p.dimensions) : embed_dim;
@@ -9925,14 +9497,15 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 		                              static_cast<uint32_t>(max_len), ids, tids,
 		                              /*truncate=*/p.truncate) != 0 ||
 		    ids.empty()) {
-			send_ollama_error(fd, 400, "an input produced no tokens");
+			send_ollama_error(fd, 400, "an input produced no tokens", reply_ctx);
 			return;
 		}
 		if (ids.size() > max_len) {
 			send_ollama_error(fd, 400,
 			                  "an input exceeds the model context (" +
 			                          std::to_string(max_len) +
-			                          " tokens); set truncate to true to cut it");
+			                          " tokens); set truncate to true to cut it",
+			                  reply_ctx);
 			return;
 		}
 		prompt_tokens += ids.size();
@@ -9941,30 +9514,33 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 	}
 	std::string reject_msg;
 	if (int rej = enqueue_embed_and_wait(fd, job, reject_msg); rej != 0) {
-		send_ollama_error(fd, rej,
-		                  !reject_msg.empty() ? reject_msg : "service unavailable");
+		send_ollama_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                  reply_ctx);
 		return;
 	}
 	if (job->rc != 0) {
 		if (job->rc == -ECANCELED) {
 			if (!job->cancel_flag.load(std::memory_order_relaxed))
-				send_ollama_error(
-					fd, 503, job->err.empty() ? "request cancelled" : job->err);
+				send_ollama_error(fd, 503,
+				                  job->err.empty() ? "request cancelled" : job->err,
+				                  reply_ctx);
 		} else if (job->rc == -ENOTSUP) {
 			send_ollama_error(fd, 501,
-			                  "embeddings are not supported by this model or backend");
+			                  "embeddings are not supported by this model or backend",
+			                  reply_ctx);
 		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
 			send_ollama_error(fd, 400,
-			                  job->err.empty() ? "invalid embedding input" : job->err);
+			                  job->err.empty() ? "invalid embedding input" : job->err,
+			                  reply_ctx);
 		} else {
-			send_ollama_error(fd, 500,
-			                  job->err.empty() ? "embedding failed" : job->err);
+			send_ollama_error(fd, 500, job->err.empty() ? "embedding failed" : job->err,
+			                  reply_ctx);
 		}
 		return;
 	}
 	for (std::vector<float> &v : job->out) {
 		if (v.size() != embed_dim) {
-			send_ollama_error(fd, 500, "embedding has an unexpected size");
+			send_ollama_error(fd, 500, "embedding has an unexpected size", reply_ctx);
 			return;
 		}
 		if (dims < embed_dim) {
@@ -9976,7 +9552,8 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 		for (float x : v) {
 			if (!std::isfinite(x)) {
 				send_ollama_error(fd, 500,
-				                  "the model produced a non-finite embedding");
+				                  "the model produced a non-finite embedding",
+				                  reply_ctx);
 				return;
 			}
 		}
@@ -9985,10 +9562,12 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 	send_http_response(fd, 200, "application/json",
 	                   format_ollama_embed_response(model, job->out, ns_since(t0), load_ns,
 	                                                static_cast<int64_t>(prompt_tokens),
-	                                                legacy));
+	                                                legacy),
+	                   reply_ctx);
 }
 
-void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
+void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g,
+                                         const http::HttpReplyContext &reply_ctx)
 {
 	/* think: true / false / an effort tier over the server's own --thinking-token-budget / --strict-thinking. */
 	bool enable = opts_.default_enable_thinking;
@@ -10018,7 +9597,7 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	PreparedAdapterJob prep;
 	std::string perr;
 	if (const int code = prepare_adapter_job(g.spec, prep, perr); code != 0) {
-		send_ollama_error(fd, code, perr);
+		send_ollama_error(fd, code, perr, reply_ctx);
 		return;
 	}
 	const std::shared_ptr<PendingJob> job = prep.job;
@@ -10049,14 +9628,14 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	                           ? scope_server_->attach_request_hooks(
 					     *g.headers, model_alias_, engine_.tokenizer(),
 					     job->req, job->on_scope_prefill, job->on_scope_token,
-					     scope::is_loopback_peer(fd), &scope_err)
+					     http::is_loopback_peer(fd), &scope_err)
 	                           : scope::ScopeServer::RequestHookGuard{};
 	if (scope_err.http_status != 0) {
-		send_ollama_error(fd, scope_err.http_status, scope_err.detail);
+		send_ollama_error(fd, scope_err.http_status, scope_err.detail, reply_ctx);
 		return;
 	}
 
-	SseStream nd{fd, job->cancel_flag};
+	SseStream nd{fd, job->cancel_flag, reply_ctx};
 	nd.content_type = "application/x-ndjson";
 	OllamaChunk whole; /* what a non-streamed reply carries */
 	auto emit = [&](OllamaChunk c) {
@@ -10069,7 +9648,7 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	/* A failure is an HTTP error until the first line has gone out, an in-band {"error"} line after. */
 	auto fail = [&](int code, const std::string &msg) {
 		if (!nd.started) {
-			send_ollama_error(fd, code, msg);
+			send_ollama_error(fd, code, msg, reply_ctx);
 		} else {
 			(void)nd.send_raw(format_ollama_error(msg) + "\n");
 			nd.finish_eof();
@@ -10111,7 +9690,7 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 			return;
-		if (peer_disconnected(fd)) {
+		if (http::peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			nd.ok = false;
 			return;
@@ -10123,8 +9702,8 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	 * cancels the job on hang-up. */
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
-		send_ollama_error(fd, rej,
-		                  !reject_msg.empty() ? reject_msg : "service unavailable");
+		send_ollama_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                  reply_ctx);
 		return;
 	}
 	if (job->cancel_flag.load(std::memory_order_relaxed) || !nd.ok) {
@@ -10177,7 +9756,8 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	done.created_at = format_ollama_timestamp(wall_clock_ns());
 	send_http_response(fd, 200, "application/json",
 	                   g.chat ? format_ollama_chat_chunk(done)
-	                          : format_ollama_generate_chunk(done));
+	                          : format_ollama_generate_chunk(done),
+	                   reply_ctx);
 }
 
 /*
@@ -10185,7 +9765,8 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
  * waking a dormant engine. Returns true when the request was fully handled (reply sent), false when it is an ordinary
  * request the caller must continue serving.
  */
-bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bool chat)
+bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bool chat,
+                                                  const http::HttpReplyContext &reply_ctx)
 {
 	const JsonValue *kav = j.find("keep_alive");
 	if (!kav)
@@ -10193,7 +9774,7 @@ bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bo
 	OllamaKeepAlive ka;
 	std::string     kerr;
 	if (parse_ollama_keep_alive(*kav, ka, kerr) != 0) {
-		send_ollama_error(fd, 400, kerr);
+		send_ollama_error(fd, 400, kerr, reply_ctx);
 		return true;
 	}
 	bool empty;
@@ -10216,7 +9797,7 @@ bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bo
 			if (!init_error_.empty())
 				why += ": " + init_error_;
 		}
-		send_ollama_error(fd, 503, why);
+		send_ollama_error(fd, 503, why, reply_ctx);
 		return true;
 	}
 	if (ph == Phase::Ready || ph == Phase::Loading)
@@ -10233,37 +9814,40 @@ bool CinderServer::handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bo
 	c.done_reason = "unload";
 	send_http_response(fd, 200, stream ? "application/x-ndjson" : "application/json",
 	                   (chat ? format_ollama_chat_chunk(c) : format_ollama_generate_chunk(c)) +
-	                           (stream ? "\n" : ""));
+	                           (stream ? "\n" : ""),
+	                   reply_ctx);
 	return true;
 }
 
-static bool parse_ollama_probe_body(int fd, const std::string &body, JsonValue &j)
+static bool parse_ollama_probe_body(int fd, const std::string &body, JsonValue &j,
+                                    const http::HttpReplyContext &reply_ctx)
 {
 	std::string      perr;
 	JsonParseOptions po;
 	po.preserve_key_order = true;
 	if (json_parse(body, j, &perr, po) != 0 || !j.is_object()) {
-		send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+		send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr, reply_ctx);
 		return false;
 	}
 	return true;
 }
 
 void CinderServer::handle_ollama_chat(int fd, const std::string &body,
-                                      const std::unordered_map<std::string, std::string> &headers)
+                                      const std::unordered_map<std::string, std::string> &headers,
+                                      const http::HttpReplyContext &reply_ctx)
 {
 	OllamaGeneration g;
 	g.t_start = std::chrono::steady_clock::now();
 	JsonValue j;
-	if (!parse_ollama_probe_body(fd, body, j))
+	if (!parse_ollama_probe_body(fd, body, j, reply_ctx))
 		return;
-	if (handle_ollama_lifecycle_unload(fd, j, /*chat=*/true))
+	if (handle_ollama_lifecycle_unload(fd, j, /*chat=*/true, reply_ctx))
 		return;
 	EngineLease lease;
-	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
+	if (!acquire_ready_inference_lease(fd, lease, reply_ctx, ApiErrorStyle::Ollama))
 		return;
 	if (engine_.config().is_encoder_only()) {
-		send_ollama_error(fd, 400, "model does not support text generation");
+		send_ollama_error(fd, 400, "model does not support text generation", reply_ctx);
 		return;
 	}
 	g.load_ns = ns_since(g.t_start);
@@ -10272,13 +9856,13 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
 	if (parse_ollama_chat_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
 				      kMaxRequestImages) != 0) {
-		send_ollama_error(fd, 400, perr);
+		send_ollama_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	{
 		GenerateRequest lora_req;
 		if (const int lcode = parse_request_lora_selection(j, lora_req, perr); lcode != 0) {
-			send_ollama_error(fd, lcode, perr);
+			send_ollama_error(fd, lcode, perr, reply_ctx);
 			return;
 		}
 		g.loras = std::move(lora_req.loras);
@@ -10296,7 +9880,7 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 		c.timings.total_duration = ns_since(g.t_start);
 		apply_keep_alive(p.keep_alive);
 		send_http_response(fd, 200, p.stream ? "application/x-ndjson" : "application/json",
-		                   format_ollama_chat_chunk(c) + (p.stream ? "\n" : ""));
+		                   format_ollama_chat_chunk(c) + (p.stream ? "\n" : ""), reply_ctx);
 		return;
 	}
 	g.chat = true;
@@ -10315,26 +9899,27 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 		g.spec.format.kind = ResponseFormat::Kind::JsonSchema;
 		g.spec.format.schema = &p.format.schema;
 	}
-	run_ollama_generation(fd, g);
+	run_ollama_generation(fd, g, reply_ctx);
 	apply_keep_alive(p.keep_alive); /* the lease is still held: a keep_alive of 0 unloads once it drops */
 }
 
 void CinderServer::handle_ollama_generate(
 	int fd, const std::string &body,
-	const std::unordered_map<std::string, std::string> &headers)
+	const std::unordered_map<std::string, std::string> &headers,
+	const http::HttpReplyContext &reply_ctx)
 {
 	OllamaGeneration g;
 	g.t_start = std::chrono::steady_clock::now();
 	JsonValue j;
-	if (!parse_ollama_probe_body(fd, body, j))
+	if (!parse_ollama_probe_body(fd, body, j, reply_ctx))
 		return;
-	if (handle_ollama_lifecycle_unload(fd, j, /*chat=*/false))
+	if (handle_ollama_lifecycle_unload(fd, j, /*chat=*/false, reply_ctx))
 		return;
 	EngineLease lease;
-	if (!acquire_ready_inference_lease(fd, lease, ApiErrorStyle::Ollama))
+	if (!acquire_ready_inference_lease(fd, lease, reply_ctx, ApiErrorStyle::Ollama))
 		return;
 	if (engine_.config().is_encoder_only()) {
-		send_ollama_error(fd, 400, "model does not support text generation");
+		send_ollama_error(fd, 400, "model does not support text generation", reply_ctx);
 		return;
 	}
 	g.load_ns = ns_since(g.t_start);
@@ -10343,13 +9928,13 @@ void CinderServer::handle_ollama_generate(
 	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
 	if (parse_ollama_generate_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
 					  kMaxRequestImages) != 0) {
-		send_ollama_error(fd, 400, perr);
+		send_ollama_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 	{
 		GenerateRequest lora_req;
 		if (const int lcode = parse_request_lora_selection(j, lora_req, perr); lcode != 0) {
-			send_ollama_error(fd, lcode, perr);
+			send_ollama_error(fd, lcode, perr, reply_ctx);
 			return;
 		}
 		g.loras = std::move(lora_req.loras);
@@ -10366,7 +9951,8 @@ void CinderServer::handle_ollama_generate(
 		c.timings.total_duration = ns_since(g.t_start);
 		apply_keep_alive(p.keep_alive);
 		send_http_response(fd, 200, p.stream ? "application/x-ndjson" : "application/json",
-		                   format_ollama_generate_chunk(c) + (p.stream ? "\n" : ""));
+		                   format_ollama_generate_chunk(c) + (p.stream ? "\n" : ""),
+		                   reply_ctx);
 		return;
 	}
 	std::vector<ChatMessage> messages;
@@ -10404,7 +9990,7 @@ void CinderServer::handle_ollama_generate(
 		g.spec.format.kind = ResponseFormat::Kind::JsonSchema;
 		g.spec.format.schema = &p.format.schema;
 	}
-	run_ollama_generation(fd, g);
+	run_ollama_generation(fd, g, reply_ctx);
 	apply_keep_alive(p.keep_alive);
 }
 
@@ -10543,7 +10129,8 @@ int CinderServer::parse_request_lora_selection(const JsonValue &j, GenerateReque
 }
 
 bool CinderServer::reject_explicit_lora_selection(int fd, const JsonValue &j, ApiErrorStyle style,
-                                                  const char *route_label) const
+                                                  const char *route_label,
+                                                  const http::HttpReplyContext &reply_ctx) const
 {
 	bool explicit_lora = false;
 	if (j.find("lora") != nullptr || j.find("adapters") != nullptr) {
@@ -10559,15 +10146,15 @@ bool CinderServer::reject_explicit_lora_selection(int fd, const JsonValue &j, Ap
 	const std::string msg =
 		std::string("per-request LoRA selection is not supported on ") + route_label;
 	if (style == ApiErrorStyle::Ollama)
-		send_ollama_error(fd, 400, msg);
+		send_ollama_error(fd, 400, msg, reply_ctx);
 	else if (style == ApiErrorStyle::Anthropic)
-		send_anthropic_error(fd, 400, msg);
+		send_anthropic_error(fd, 400, msg, reply_ctx);
 	else
-		send_json_error(fd, 400, msg, "invalid_request_error");
+		send_json_error(fd, 400, msg, reply_ctx, "invalid_request_error");
 	return true;
 }
 
-void CinderServer::handle_loras_list(int fd)
+void CinderServer::handle_loras_list(int fd, const http::HttpReplyContext &reply_ctx)
 {
 	JsonValue root = JsonValue::make_object();
 	root["object"] = "list";
@@ -10585,68 +10172,68 @@ void CinderServer::handle_loras_list(int fd)
 			data.push_back(lora_info_to_json(li));
 	}
 	root["data"] = std::move(data);
-	send_http_response(fd, 200, "application/json", json_stringify(root));
+	send_http_response(fd, 200, "application/json", json_stringify(root), reply_ctx);
 }
 
 void CinderServer::handle_loras_load(int fd, const std::string &body,
-                                     const std::unordered_map<std::string, std::string> &headers)
+                                     const std::unordered_map<std::string, std::string> &headers,
+                                     const http::HttpReplyContext &reply_ctx)
 {
 	if (opts_.api_key.empty()) {
-		if (!scope::is_loopback_peer(fd)) {
-			g_cors_reply_policy = CorsReplyPolicy{};
+		const http::HttpReplyContext empty_ctx{};
+		if (!http::is_loopback_peer(fd)) {
 			send_json_error(fd, 403,
 			                "POST /v1/loras requires loopback access or --api-key "
 			                "authentication",
-			                "permission_error");
+			                empty_ctx, "permission_error");
 			return;
 		}
 		std::string hdr_err;
-		if (!scope::validate_scope_request_headers(headers, &hdr_err)) {
-			g_cors_reply_policy = CorsReplyPolicy{};
+		if (!http::validate_loopback_request_headers(headers, &hdr_err)) {
 			send_json_error(fd, 403,
 			                hdr_err.empty() ? "cross-origin LoRA mutation rejected"
 			                                : hdr_err,
-			                "permission_error");
+			                empty_ctx, "permission_error");
 			return;
 		}
 	}
 	JsonValue j;
 	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease))
+	if (!parse_ready_json_request(fd, body, j, lease, reply_ctx))
 		return;
 
 	const JsonValue *nv = j.find("name");
 	const JsonValue *pv = j.find("path");
 	if (!nv || !nv->is_string() || nv->as_string().empty()) {
-		send_json_error(fd, 400, "missing or invalid string field 'name'");
+		send_json_error(fd, 400, "missing or invalid string field 'name'", reply_ctx);
 		return;
 	}
 	if (!pv || !pv->is_string() || pv->as_string().empty()) {
-		send_json_error(fd, 400, "missing or invalid string field 'path'");
+		send_json_error(fd, 400, "missing or invalid string field 'path'", reply_ctx);
 		return;
 	}
 	const std::string name = nv->as_string();
 	const std::string path = pv->as_string();
 	if (name == "." || name == ".." || name.find('/') != std::string::npos ||
 	    name.find('%') != std::string::npos) {
-		send_json_error(fd, 400, "invalid LoRA adapter name");
+		send_json_error(fd, 400, "invalid LoRA adapter name", reply_ctx);
 		return;
 	}
 	if (name.rfind("__default_", 0u) == 0u) {
-		send_json_error(fd, 400, "adapter name prefix '__default_' is reserved");
+		send_json_error(fd, 400, "adapter name prefix '__default_' is reserved", reply_ctx);
 		return;
 	}
 
 	float scale = 1.0f;
 	if (const JsonValue *sv = j.find("scale"); sv && !sv->is_null()) {
 		if (!sv->is_number()) {
-			send_json_error(fd, 400, "'scale' must be a finite number");
+			send_json_error(fd, 400, "'scale' must be a finite number", reply_ctx);
 			return;
 		}
 		const double d = sv->as_double();
 		if (!std::isfinite(d) ||
 		    std::fabs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
-			send_json_error(fd, 400, "'scale' must be a finite float");
+			send_json_error(fd, 400, "'scale' must be a finite float", reply_ctx);
 			return;
 		}
 		scale = static_cast<float>(d);
@@ -10654,7 +10241,7 @@ void CinderServer::handle_loras_load(int fd, const std::string &body,
 	bool default_active = false;
 	if (const JsonValue *dv = j.find("default_active"); dv && !dv->is_null()) {
 		if (!dv->is_bool()) {
-			send_json_error(fd, 400, "'default_active' must be a boolean");
+			send_json_error(fd, 400, "'default_active' must be a boolean", reply_ctx);
 			return;
 		}
 		default_active = dv->as_bool(false);
@@ -10699,43 +10286,43 @@ void CinderServer::handle_loras_load(int fd, const std::string &body,
 			etype = "service_unavailable";
 		}
 		send_json_error(fd, http_code, lerr.empty() ? "failed to load LoRA adapter" : lerr,
-		                etype);
+		                reply_ctx, etype);
 		return;
 	}
 	send_http_response(fd, 200, "application/json",
-	                   json_stringify(lora_info_to_json(loaded_info)));
+	                   json_stringify(lora_info_to_json(loaded_info)), reply_ctx);
 }
 
 void CinderServer::handle_loras_delete(int fd, const std::string &name,
-                                       const std::unordered_map<std::string, std::string> &headers)
+                                       const std::unordered_map<std::string, std::string> &headers,
+                                       const http::HttpReplyContext &reply_ctx)
 {
 	if (opts_.api_key.empty()) {
-		if (!scope::is_loopback_peer(fd)) {
-			g_cors_reply_policy = CorsReplyPolicy{};
+		const http::HttpReplyContext empty_ctx{};
+		if (!http::is_loopback_peer(fd)) {
 			send_json_error(fd, 403,
 			                "DELETE /v1/loras requires loopback access or --api-key "
 			                "authentication",
-			                "permission_error");
+			                empty_ctx, "permission_error");
 			return;
 		}
 		std::string hdr_err;
-		if (!scope::validate_scope_request_headers(headers, &hdr_err)) {
-			g_cors_reply_policy = CorsReplyPolicy{};
+		if (!http::validate_loopback_request_headers(headers, &hdr_err)) {
 			send_json_error(fd, 403,
 			                hdr_err.empty() ? "cross-origin LoRA mutation rejected"
 			                                : hdr_err,
-			                "permission_error");
+			                empty_ctx, "permission_error");
 			return;
 		}
 	}
 	if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
 	    name.find('%') != std::string::npos) {
-		send_json_error(fd, 400, "invalid LoRA adapter name");
+		send_json_error(fd, 400, "invalid LoRA adapter name", reply_ctx);
 		return;
 	}
 	EngineLease lease;
 	if (!acquire_engine_lease(lease, /*wake=*/true)) {
-		send_json_error(fd, 503, lease_failure_reason(), "service_unavailable");
+		send_json_error(fd, 503, lease_failure_reason(), reply_ctx, "service_unavailable");
 		return;
 	}
 	std::string lerr;
@@ -10774,13 +10361,14 @@ void CinderServer::handle_loras_delete(int fd, const std::string &name,
 			etype = "service_unavailable";
 		}
 		send_json_error(fd, http_code,
-		                lerr.empty() ? "failed to unload LoRA adapter" : lerr, etype);
+		                lerr.empty() ? "failed to unload LoRA adapter" : lerr, reply_ctx,
+		                etype);
 		return;
 	}
 	JsonValue resp = JsonValue::make_object();
 	resp["deleted"] = true;
 	resp["name"] = name;
-	send_http_response(fd, 200, "application/json", json_stringify(resp));
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
 } /* namespace cinder */

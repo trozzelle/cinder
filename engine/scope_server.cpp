@@ -6,6 +6,7 @@
  */
 #include "scope_server.h"
 
+#include "http_transport.h"
 #include "json.h"
 #include "scheduler.h"
 #include "scope_store.h"
@@ -13,17 +14,14 @@
 #include "tokenizer.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <cmath>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -78,70 +76,17 @@ std::string to_lower_ascii(std::string_view sv)
 	return out;
 }
 
-bool write_all_fd(int fd, const char *data, size_t len)
+void send_scope_response(int fd, int status, const char *content_type, const std::string &body,
+                         const http::HttpReplyContext &reply_ctx)
 {
-	size_t off = 0u;
-	while (off < len) {
-		ssize_t n = ::send(fd, data + off, len - off, 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return false;
-		}
-		if (n == 0)
-			return false;
-		off += static_cast<size_t>(n);
-	}
-	return true;
+	(void)http::send_http_response(fd, status, content_type ? content_type : "", body,
+	                               reply_ctx);
 }
 
-thread_local std::string g_scope_reply_origin;
-
-struct ScopedScopeReplyOrigin {
-	std::string prev;
-	explicit ScopedScopeReplyOrigin(std::string next) : prev(std::move(g_scope_reply_origin))
-	{
-		g_scope_reply_origin = std::move(next);
-	}
-	~ScopedScopeReplyOrigin() { g_scope_reply_origin = std::move(prev); }
-	ScopedScopeReplyOrigin(const ScopedScopeReplyOrigin &)            = delete;
-	ScopedScopeReplyOrigin &operator=(const ScopedScopeReplyOrigin &) = delete;
-};
-
-void send_scope_response(int                fd,
-                         int                status,
-                         const char        *reason,
-                         const char        *content_type,
-                         const std::string &body,
-                         bool               is_preflight = false)
+void send_json_response(int fd, int status, const std::string &body,
+                        const http::HttpReplyContext &reply_ctx)
 {
-	std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n";
-	if (content_type && content_type[0] != '\0') {
-		hdr += "Content-Type: ";
-		hdr += content_type;
-		hdr += "\r\n";
-	}
-	hdr += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-	if (!g_scope_reply_origin.empty() &&
-	    g_scope_reply_origin.find('\r') == std::string::npos &&
-	    g_scope_reply_origin.find('\n') == std::string::npos) {
-		hdr += "Access-Control-Allow-Origin: " + g_scope_reply_origin + "\r\n";
-		hdr += "Vary: Origin\r\n";
-		if (is_preflight) {
-			hdr += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
-			hdr += "Access-Control-Allow-Headers: Content-Type, X-Scope-Trace, X-Scope-Trace-Client, "
-			       "X-Scope-Steer, X-Scope-Edit\r\n";
-		}
-	}
-	hdr += "Connection: close\r\n\r\n";
-	(void)write_all_fd(fd, hdr.data(), hdr.size());
-	if (!body.empty())
-		(void)write_all_fd(fd, body.data(), body.size());
-}
-
-void send_json_response(int fd, int status, const char *reason, const std::string &body)
-{
-	send_scope_response(fd, status, reason, "application/json", body, false);
+	send_scope_response(fd, status, "application/json", body, reply_ctx);
 }
 
 std::string make_detail_json(const std::string &detail)
@@ -241,19 +186,20 @@ bool match_job_action_path(const std::string &path,
 	return true;
 }
 
-void send_job_errno(int fd, int rc, const std::string &err, const char *fallback)
+void send_job_errno(int fd, int rc, const std::string &err, const char *fallback,
+                    const http::HttpReplyContext &reply_ctx)
 {
 	const std::string msg = err.empty() ? std::string(fallback ? fallback : "scope job error") : err;
 	if (rc == -EINVAL)
-		send_json_response(fd, 400, "Bad Request", make_detail_json(msg));
+		send_json_response(fd, 400, make_detail_json(msg), reply_ctx);
 	else if (rc == -ENOENT)
-		send_json_response(fd, 404, "Not Found", make_detail_json(msg));
+		send_json_response(fd, 404, make_detail_json(msg), reply_ctx);
 	else if (rc == -EEXIST)
-		send_json_response(fd, 409, "Conflict", make_detail_json(msg));
+		send_json_response(fd, 409, make_detail_json(msg), reply_ctx);
 	else if (rc == -ENODEV)
-		send_json_response(fd, 503, "Service Unavailable", make_detail_json(msg));
+		send_json_response(fd, 503, make_detail_json(msg), reply_ctx);
 	else
-		send_json_response(fd, 500, "Internal Server Error", make_detail_json(msg));
+		send_json_response(fd, 500, make_detail_json(msg), reply_ctx);
 }
 
 bool parse_opt_string_field(const JsonValue &obj, const char *key, std::string &out, std::string &err_out)
@@ -371,168 +317,34 @@ std::unordered_map<std::string, std::string> parse_query_params(std::string_view
 
 bool is_loopback_peer_addr(const struct sockaddr *sa, socklen_t len)
 {
-	if (!sa)
-		return false;
-	if (sa->sa_family == AF_UNIX)
-		return true;
-	if (sa->sa_family == AF_INET) {
-		if (len < sizeof(struct sockaddr_in))
-			return false;
-		const auto *sin  = reinterpret_cast<const struct sockaddr_in *>(sa);
-		uint32_t    addr = ntohl(sin->sin_addr.s_addr);
-		return (addr >> 24) == 127u;
-	}
-	if (sa->sa_family == AF_INET6) {
-		if (len < sizeof(struct sockaddr_in6))
-			return false;
-		const auto *sin6 = reinterpret_cast<const struct sockaddr_in6 *>(sa);
-		if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr))
-			return true;
-		if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
-			uint32_t v4 = 0u;
-			std::memcpy(&v4, &sin6->sin6_addr.s6_addr[12], sizeof(v4));
-			return (ntohl(v4) >> 24) == 127u;
-		}
-		return false;
-	}
-	return false;
+	return http::is_loopback_peer_addr(sa, len);
 }
 
 bool is_loopback_peer(int fd)
 {
-	struct sockaddr_storage ss {};
-	socklen_t               slen = sizeof(ss);
-	if (::getpeername(fd, reinterpret_cast<struct sockaddr *>(&ss), &slen) != 0)
-		return false;
-	return is_loopback_peer_addr(reinterpret_cast<const struct sockaddr *>(&ss), slen);
-}
-
-static bool has_ctl_or_ws(std::string_view sv)
-{
-	for (unsigned char c : sv) {
-		if (c <= 0x20u || c >= 0x7Fu)
-			return true;
-	}
-	return false;
-}
-
-static bool is_valid_port_str(std::string_view port_sv)
-{
-	if (port_sv.empty() || port_sv.size() > 5u)
-		return false;
-	uint32_t port = 0u;
-	for (unsigned char c : port_sv) {
-		if (c < '0' || c > '9')
-			return false;
-		port = port * 10u + static_cast<uint32_t>(c - '0');
-	}
-	return port >= 1u && port <= 65535u;
+	return http::is_loopback_peer(fd);
 }
 
 bool is_loopback_host_header(std::string_view host)
 {
-	if (host.empty() || has_ctl_or_ws(host))
-		return false;
-	if (host.find('@') != std::string_view::npos ||
-	    host.find('/') != std::string_view::npos ||
-	    host.find('?') != std::string_view::npos ||
-	    host.find('#') != std::string_view::npos)
-		return false;
-
-	if (host.front() == '[') {
-		const size_t rb = host.find(']');
-		if (rb == std::string_view::npos || rb <= 1u)
-			return false;
-		const std::string ip6(host.substr(1u, rb - 1u));
-		if (rb + 1u < host.size()) {
-			if (host[rb + 1u] != ':' || !is_valid_port_str(host.substr(rb + 2u)))
-				return false;
-		}
-		struct in6_addr addr6 {};
-		if (::inet_pton(AF_INET6, ip6.c_str(), &addr6) != 1)
-			return false;
-		if (IN6_IS_ADDR_LOOPBACK(&addr6))
-			return true;
-		if (IN6_IS_ADDR_V4MAPPED(&addr6)) {
-			uint32_t v4 = 0u;
-			std::memcpy(&v4, &addr6.s6_addr[12], sizeof(v4));
-			return (ntohl(v4) >> 24) == 127u;
-		}
-		return false;
-	}
-
-	std::string_view hpart = host;
-	const size_t     colon = host.find(':');
-	if (colon != std::string_view::npos) {
-		if (host.find(':', colon + 1u) != std::string_view::npos)
-			return false;
-		hpart = host.substr(0u, colon);
-		if (!is_valid_port_str(host.substr(colon + 1u)))
-			return false;
-	}
-	if (hpart.empty())
-		return false;
-
-	const std::string hlower = to_lower_ascii(hpart);
-	if (hlower == "localhost")
-		return true;
-
-	struct in_addr addr4 {};
-	if (::inet_pton(AF_INET, hlower.c_str(), &addr4) == 1)
-		return (ntohl(addr4.s_addr) >> 24) == 127u;
-	return false;
+	return http::is_loopback_host_header(host);
 }
 
 bool is_loopback_origin(std::string_view origin)
 {
-	if (origin.empty() || has_ctl_or_ws(origin))
-		return false;
-	const size_t sep = origin.find("://");
-	if (sep == std::string_view::npos)
-		return false;
-	const std::string scheme = to_lower_ascii(origin.substr(0u, sep));
-	if (scheme != "http" && scheme != "https")
-		return false;
-	const std::string_view authority = origin.substr(sep + 3u);
-	return is_loopback_host_header(authority);
+	return http::is_loopback_origin(origin);
 }
 
 bool is_cross_site_fetch(const std::unordered_map<std::string, std::string> &headers)
 {
-	auto it = headers.find("sec-fetch-site");
-	if (it == headers.end())
-		return false;
-	return to_lower_ascii(it->second) == "cross-site";
+	return http::is_cross_site_fetch(headers);
 }
 
 bool validate_scope_request_headers(const std::unordered_map<std::string, std::string> &headers,
                                     std::string *err_out,
                                     std::string *allowed_origin_out)
 {
-	if (allowed_origin_out)
-		allowed_origin_out->clear();
-	if (auto hit = headers.find("host"); hit != headers.end()) {
-		if (!is_loopback_host_header(hit->second)) {
-			if (err_out)
-				*err_out = "scope API requires a loopback Host header";
-			return false;
-		}
-	}
-	if (is_cross_site_fetch(headers)) {
-		if (err_out)
-			*err_out = "scope API rejects cross-site browser requests";
-		return false;
-	}
-	if (auto oit = headers.find("origin"); oit != headers.end()) {
-		if (!is_loopback_origin(oit->second)) {
-			if (err_out)
-				*err_out = "scope API rejects non-loopback Origin";
-			return false;
-		}
-		if (allowed_origin_out)
-			*allowed_origin_out = oit->second;
-	}
-	return true;
+	return http::validate_loopback_request_headers(headers, err_out, allowed_origin_out);
 }
 
 ScopeRequestHeaders parse_scope_headers(const std::unordered_map<std::string, std::string> &headers)
@@ -990,32 +802,38 @@ void ScopeServer::handle_http(int                        fd,
                               std::atomic<bool>         &stop_requested,
                               const std::unordered_map<std::string, std::string> &headers)
 {
-	ScopedScopeReplyOrigin cors_guard("");
-	if (!is_loopback_peer(fd)) {
-		send_json_response(fd, 403, "Forbidden", make_detail_json("scope API is loopback-only"));
+	const http::HttpReplyContext empty_ctx{};
+	if (!http::is_loopback_peer(fd)) {
+		send_json_response(fd, 403, make_detail_json("scope API is loopback-only"),
+		                   empty_ctx);
 		return;
 	}
 	std::string hdr_err;
 	std::string allowed_origin;
-	if (!validate_scope_request_headers(headers, &hdr_err, &allowed_origin)) {
-		send_json_response(fd, 403, "Forbidden", make_detail_json(hdr_err));
+	if (!http::validate_loopback_request_headers(headers, &hdr_err, &allowed_origin)) {
+		send_json_response(fd, 403, make_detail_json(hdr_err), empty_ctx);
 		return;
 	}
-	g_scope_reply_origin = allowed_origin;
+	http::HttpReplyContext reply_ctx;
+	reply_ctx.allow_origin = allowed_origin;
+	reply_ctx.vary = !allowed_origin.empty();
+	reply_ctx.allow_scope_hdr = true;
 
 	if (method == "OPTIONS") {
-		send_scope_response(fd, 204, "No Content", "text/plain", "", true);
+		reply_ctx.is_preflight = true;
+		send_scope_response(fd, 204, "text/plain", "", reply_ctx);
 		return;
 	}
 
 	if (!snap.ready || shutdown_requested_.load(std::memory_order_acquire)) {
-		send_json_response(fd, 503, "Service Unavailable", make_detail_json("server not ready"));
+		send_json_response(fd, 503, make_detail_json("server not ready"), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/status") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		const BoundSnapshot b = snapshot_bound();
@@ -1051,13 +869,14 @@ void ScopeServer::handle_http(int                        fd,
 		root["models"] = std::move(models);
 		root["chat"]   = std::move(chat);
 
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/live") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		auto        params       = parse_query_params(query);
@@ -1067,7 +886,9 @@ void ScopeServer::handle_http(int                        fd,
 		bool        want_writes  = is_truthy_param(params, "writes");
 		uint64_t    sub_id       = hub_.subscribe(client_id, want_experts, want_lens, want_writes, fd);
 		if (sub_id == 0u) {
-			send_json_response(fd, 503, "Service Unavailable", make_detail_json("too many live scope subscribers"));
+			send_json_response(fd, 503,
+			                   make_detail_json("too many live scope subscribers"),
+			                   reply_ctx);
 			return;
 		}
 		hub_.serve_sse_loop(sub_id, stop_requested, allowed_origin);
@@ -1078,15 +899,18 @@ void ScopeServer::handle_http(int                        fd,
 	auto resolve_model = [&](const std::string &req_model, std::string &target_out, ScopeModelRecord &mrec_out) -> bool {
 		target_out = req_model.empty() ? (!bound.model_name.empty() ? bound.model_name : snap.model_name) : req_model;
 		if (target_out.empty()) {
-			send_json_response(fd, 404, "Not Found", make_detail_json("no model bound"));
+			send_json_response(fd, 404, make_detail_json("no model bound"), reply_ctx);
 			return false;
 		}
 		if (!bound.store || !bound.store->is_open()) {
-			send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+			send_json_response(fd, 503, make_detail_json("scope store unavailable"),
+			                   reply_ctx);
 			return false;
 		}
 		if (bound.store->get_model(target_out, mrec_out) != 0) {
-			send_json_response(fd, 404, "Not Found", make_detail_json("unknown model: " + target_out));
+			send_json_response(fd, 404,
+			                   make_detail_json("unknown model: " + target_out),
+			                   reply_ctx);
 			return false;
 		}
 		return true;
@@ -1094,7 +918,8 @@ void ScopeServer::handle_http(int                        fd,
 
 	if (path == "/scope/api/lens") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		const auto       params = parse_query_params(query);
@@ -1161,13 +986,14 @@ void ScopeServer::handle_http(int                        fd,
 		                                 : JsonValue(static_cast<int64_t>(0));
 		root["candidates"] = std::move(cand_arr);
 
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/lens/layers") {
 		if (method != "GET" && method != "POST") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		std::string req_model;
@@ -1177,24 +1003,31 @@ void ScopeServer::handle_http(int                        fd,
 		if (is_post) {
 			JsonValue jbody;
 			if (json_parse(body, jbody) != 0 || !jbody.is_object()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+				send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+				                   reply_ctx);
 				return;
 			}
 			if (const JsonValue *mv = jbody.find("model")) {
 				if (!mv->is_string()) {
-					send_json_response(fd, 400, "Bad Request", make_detail_json("'model' must be a string"));
+					send_json_response(
+						fd, 400,
+						make_detail_json("'model' must be a string"),
+						reply_ctx);
 					return;
 				}
 				req_model = mv->as_string();
 			}
 			const JsonValue *sv = jbody.find("step");
 			if (!sv || !sv->is_int()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("'step' must be an integer"));
+				send_json_response(fd, 400,
+				                   make_detail_json("'step' must be an integer"),
+				                   reply_ctx);
 				return;
 			}
 			const int64_t step64 = sv->as_int();
 			if (step64 < -1 || step64 > 1000000) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("'step' out of range"));
+				send_json_response(fd, 400, make_detail_json("'step' out of range"),
+				                   reply_ctx);
 				return;
 			}
 			requested_step = static_cast<int32_t>(step64);
@@ -1209,7 +1042,9 @@ void ScopeServer::handle_http(int                        fd,
 			op_lk.lock();
 			bound = snapshot_bound();
 			if (!bound.store || !bound.store->is_open()) {
-				send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+				send_json_response(fd, 503,
+				                   make_detail_json("scope store unavailable"),
+				                   reply_ctx);
 				return;
 			}
 		}
@@ -1231,12 +1066,15 @@ void ScopeServer::handle_http(int                        fd,
 		int32_t at_step = 0;
 		if (is_post) {
 			if (requested_step < -1 || requested_step > max_step) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("'step' out of range"));
+				send_json_response(fd, 400, make_detail_json("'step' out of range"),
+				                   reply_ctx);
 				return;
 			}
 			int src = bound.store->set_active_lens(target_model, active_lens, requested_step);
 			if (src != 0) {
-				send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to persist lens step"));
+				send_json_response(fd, 500,
+				                   make_detail_json("failed to persist lens step"),
+				                   reply_ctx);
 				return;
 			}
 			if (is_served) {
@@ -1314,31 +1152,36 @@ void ScopeServer::handle_http(int                        fd,
 			root["edit_band"] = std::move(eb);
 		}
 
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/lens/use") {
 		if (method != "POST") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		JsonValue jbody;
 		if (json_parse(body, jbody) != 0 || !jbody.is_object()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+			                   reply_ctx);
 			return;
 		}
 		std::string req_model;
 		if (const JsonValue *mv = jbody.find("model")) {
 			if (!mv->is_string()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("'model' must be a string"));
+				send_json_response(fd, 400,
+				                   make_detail_json("'model' must be a string"),
+				                   reply_ctx);
 				return;
 			}
 			req_model = mv->as_string();
 		}
 		const JsonValue *nv = jbody.find("name");
 		if (!nv || !nv->is_string() || nv->as_string().empty()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("missing lens 'name'"));
+			send_json_response(fd, 400, make_detail_json("missing lens 'name'"),
+			                   reply_ctx);
 			return;
 		}
 		const std::string lens_req = nv->as_string();
@@ -1346,7 +1189,8 @@ void ScopeServer::handle_http(int                        fd,
 		std::lock_guard<std::mutex> op_lk(config_op_mu_);
 		bound = snapshot_bound();
 		if (!bound.store || !bound.store->is_open()) {
-			send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+			send_json_response(fd, 503, make_detail_json("scope store unavailable"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1371,20 +1215,26 @@ void ScopeServer::handle_http(int                        fd,
 		} else if (lens_req == "jlens") {
 			const auto cands = bound.store->list_lenses(target_model, m_n_layers, m_d_model);
 			if (cands.empty()) {
-				send_json_response(fd, 404, "Not Found", make_detail_json("no valid J-lens installed"));
+				send_json_response(fd, 404,
+				                   make_detail_json("no valid J-lens installed"),
+				                   reply_ctx);
 				return;
 			}
 			auto        jl = std::make_shared<LoadedJlens>();
 			std::string jerr;
 			if (jl->load_from_dir(cands.front().dir, m_n_layers, m_d_model, &jerr) != 0) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json(jerr.empty() ? "invalid J-lens" : jerr));
+				send_json_response(
+					fd, 400,
+					make_detail_json(jerr.empty() ? "invalid J-lens" : jerr),
+					reply_ctx);
 				return;
 			}
 			chosen_name = jl->name.empty() ? cands.front().name : jl->name;
 			new_jlens   = std::move(jl);
 		} else {
 			if (!is_safe_lens_name(lens_req)) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid lens name"));
+				send_json_response(fd, 400, make_detail_json("invalid lens name"),
+				                   reply_ctx);
 				return;
 			}
 			const std::string lenses_dir = bound.store->lenses_dir_for_model(target_model);
@@ -1404,13 +1254,18 @@ void ScopeServer::handle_http(int                        fd,
 					cand_dir = direct.string();
 			}
 			if (cand_dir.empty()) {
-				send_json_response(fd, 404, "Not Found", make_detail_json("unknown lens: " + lens_req));
+				send_json_response(fd, 404,
+				                   make_detail_json("unknown lens: " + lens_req),
+				                   reply_ctx);
 				return;
 			}
 			auto        jl = std::make_shared<LoadedJlens>();
 			std::string jerr;
 			if (jl->load_from_dir(cand_dir, m_n_layers, m_d_model, &jerr) != 0) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json(jerr.empty() ? "invalid J-lens" : jerr));
+				send_json_response(
+					fd, 400,
+					make_detail_json(jerr.empty() ? "invalid J-lens" : jerr),
+					reply_ctx);
 				return;
 			}
 			chosen_name = jl->name.empty() ? lens_req : jl->name;
@@ -1418,7 +1273,9 @@ void ScopeServer::handle_http(int                        fd,
 		}
 
 		if (bound.store->set_active_lens(target_model, chosen_name, cur_step) != 0) {
-			send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to persist active lens"));
+			send_json_response(fd, 500,
+			                   make_detail_json("failed to persist active lens"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1434,18 +1291,20 @@ void ScopeServer::handle_http(int                        fd,
 		root["lens"]   = JsonValue(chosen_name);
 		root["was"]    = JsonValue(was_lens);
 		root["live"]   = is_served ? JsonValue(chosen_name) : JsonValue(nullptr);
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	std::string raw_trace_id;
 	if (parse_trace_routing_id(path, raw_trace_id)) {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		if (!bound.store || !bound.store->is_open()) {
-			send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+			send_json_response(fd, 503, make_detail_json("scope store unavailable"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1455,7 +1314,9 @@ void ScopeServer::handle_http(int                        fd,
 		if (auto it = params.find("last"); it != params.end()) {
 			int64_t parsed = 0;
 			if (!parse_clamped_i64(it->second, 1, 16384, parsed)) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid 'last' parameter"));
+				send_json_response(fd, 400,
+				                   make_detail_json("invalid 'last' parameter"),
+				                   reply_ctx);
 				return;
 			}
 			last_n = static_cast<uint32_t>(parsed);
@@ -1465,11 +1326,12 @@ void ScopeServer::handle_http(int                        fd,
 		ScopeTraceRecord rec;
 		const int        grc = bound.store->get_trace(trace_id, rec);
 		if (grc == -ENOENT) {
-			send_json_response(fd, 404, "Not Found", make_detail_json("trace not found"));
+			send_json_response(fd, 404, make_detail_json("trace not found"), reply_ctx);
 			return;
 		}
 		if (grc != 0) {
-			send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to load trace"));
+			send_json_response(fd, 500, make_detail_json("failed to load trace"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1481,18 +1343,21 @@ void ScopeServer::handle_http(int                        fd,
 			root["k"]      = JsonValue(static_cast<int64_t>(0));
 			root["ids"]    = JsonValue(std::string());
 			root["w"]      = JsonValue(std::string());
-			send_json_response(fd, 200, "OK", json_stringify(root));
+			send_json_response(fd, 200, json_stringify(root), reply_ctx);
 			return;
 		}
 
 		TraceRoutingSlice slice;
 		const int         rrc = bound.store->read_trace_routing(trace_id, last_n, slice);
 		if (rrc == -ENOENT) {
-			send_json_response(fd, 404, "Not Found", make_detail_json("trace routing not found"));
+			send_json_response(fd, 404, make_detail_json("trace routing not found"),
+			                   reply_ctx);
 			return;
 		}
 		if (rrc != 0) {
-			send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to read trace routing"));
+			send_json_response(fd, 500,
+			                   make_detail_json("failed to read trace routing"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1508,19 +1373,22 @@ void ScopeServer::handle_http(int                        fd,
 		root["k"]      = JsonValue(static_cast<int64_t>(slice.k));
 		root["ids"]    = JsonValue(base64_encode(le_ids.data(), le_ids.size()));
 		root["w"]      = JsonValue(base64_encode(slice.shares.data(), slice.shares.size()));
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/experts/grid") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		const auto params = parse_query_params(query);
 		uint32_t   layer  = 0u;
 		if (auto it = params.find("layer"); it == params.end() || !parse_nonneg_u32(it->second, layer)) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'layer' must be a non-negative integer"));
+			send_json_response(
+				fd, 400, make_detail_json("'layer' must be a non-negative integer"),
+				reply_ctx);
 			return;
 		}
 		const std::string req_model = params.count("model") ? params.at("model") : "";
@@ -1541,19 +1409,21 @@ void ScopeServer::handle_http(int                        fd,
 			root["num_experts"]   = JsonValue(nullptr);
 			root["n_layers"]      = JsonValue(nullptr);
 			root["sample_tokens"] = JsonValue(static_cast<int64_t>(0));
-			send_json_response(fd, 200, "OK", json_stringify(root));
+			send_json_response(fd, 200, json_stringify(root), reply_ctx);
 			return;
 		}
 
 		if (n_layers > 0u && layer >= n_layers) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'layer' out of range"));
+			send_json_response(fd, 400, make_detail_json("'layer' out of range"),
+			                   reply_ctx);
 			return;
 		}
 
 		bound.store->flush();
 		ExpertGridResult grid;
 		if (bound.store->get_expert_grid(target_model, layer, n_experts, n_layers, grid) != 0) {
-			send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to query expert grid"));
+			send_json_response(fd, 500, make_detail_json("failed to query expert grid"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1573,19 +1443,22 @@ void ScopeServer::handle_http(int                        fd,
 		root["num_experts"]   = JsonValue(static_cast<int64_t>(grid.num_experts));
 		root["n_layers"]      = JsonValue(static_cast<int64_t>(grid.n_layers));
 		root["sample_tokens"] = JsonValue(static_cast<int64_t>(grid.sample_tokens));
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/experts/specialists") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		const auto params = parse_query_params(query);
 		uint32_t   layer  = 0u;
 		if (auto it = params.find("layer"); it == params.end() || !parse_nonneg_u32(it->second, layer)) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'layer' must be a non-negative integer"));
+			send_json_response(
+				fd, 400, make_detail_json("'layer' must be a non-negative integer"),
+				reply_ctx);
 			return;
 		}
 		const std::string req_model = params.count("model") ? params.at("model") : "";
@@ -1598,7 +1471,8 @@ void ScopeServer::handle_http(int                        fd,
 		const bool     is_served = (target_model == bound.model_name && bound.engine != nullptr);
 		const uint32_t n_layers  = (is_served && bound.n_moe_layers > 0u) ? bound.n_moe_layers : mrec.n_layers;
 		if (n_layers > 0u && layer >= n_layers) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'layer' out of range"));
+			send_json_response(fd, 400, make_detail_json("'layer' out of range"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1613,7 +1487,8 @@ void ScopeServer::handle_http(int                        fd,
 		bound.store->flush();
 		ExpertSpecialistsResult res;
 		if (bound.store->query_expert_specialists(target_model, client_id, layer, decode_fn, res) != 0) {
-			send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to query specialists"));
+			send_json_response(fd, 500, make_detail_json("failed to query specialists"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1631,19 +1506,22 @@ void ScopeServer::handle_http(int                        fd,
 		JsonValue root  = JsonValue::make_object();
 		root["against"] = res.against.empty() ? JsonValue(nullptr) : JsonValue(res.against);
 		root["experts"] = std::move(exps_arr);
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/experts/expert") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		const auto params = parse_query_params(query);
 		uint32_t   layer  = 0u;
 		if (auto it = params.find("layer"); it == params.end() || !parse_nonneg_u32(it->second, layer)) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'layer' must be a non-negative integer"));
+			send_json_response(
+				fd, 400, make_detail_json("'layer' must be a non-negative integer"),
+				reply_ctx);
 			return;
 		}
 		uint32_t expert_id = 0u;
@@ -1651,7 +1529,9 @@ void ScopeServer::handle_http(int                        fd,
 		if (eit == params.end())
 			eit = params.find("expert");
 		if (eit == params.end() || !parse_nonneg_u32(eit->second, expert_id)) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'e' must be a non-negative integer"));
+			send_json_response(fd, 400,
+			                   make_detail_json("'e' must be a non-negative integer"),
+			                   reply_ctx);
 			return;
 		}
 		const std::string req_model = params.count("model") ? params.at("model") : "";
@@ -1665,11 +1545,13 @@ void ScopeServer::handle_http(int                        fd,
 		const uint32_t n_experts = is_served ? bound.n_experts : mrec.n_experts;
 		const uint32_t n_layers  = (is_served && bound.n_moe_layers > 0u) ? bound.n_moe_layers : mrec.n_layers;
 		if (n_layers > 0u && layer >= n_layers) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'layer' out of range"));
+			send_json_response(fd, 400, make_detail_json("'layer' out of range"),
+			                   reply_ctx);
 			return;
 		}
 		if (n_experts > 0u && expert_id >= n_experts) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'e' out of range"));
+			send_json_response(fd, 400, make_detail_json("'e' out of range"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1684,7 +1566,9 @@ void ScopeServer::handle_http(int                        fd,
 		bound.store->flush();
 		ExpertDetailResult res;
 		if (bound.store->query_expert_detail(target_model, client_id, layer, expert_id, decode_fn, res) != 0) {
-			send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to query expert detail"));
+			send_json_response(fd, 500,
+			                   make_detail_json("failed to query expert detail"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -1720,7 +1604,7 @@ void ScopeServer::handle_http(int                        fd,
 		root["rank"]     = (res.rank >= 1) ? JsonValue(static_cast<int64_t>(res.rank)) : JsonValue(nullptr);
 		root["top"]      = std::move(top_arr);
 		root["overlaps"] = std::move(ov_arr);
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
@@ -1787,27 +1671,33 @@ void ScopeServer::handle_http(int                        fd,
 			root["own"]        = JsonValue(has_own);
 			root["shape"]      = std::move(shape);
 			root["candidates"] = std::move(cand_arr);
-			send_json_response(fd, 200, "OK", json_stringify(root));
+			send_json_response(fd, 200, json_stringify(root), reply_ctx);
 			return;
 		}
 
 		if (method == "POST") {
 			JsonValue jbody;
 			if (json_parse(body, jbody) != 0 || !jbody.is_object()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+				send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+				                   reply_ctx);
 				return;
 			}
 			std::string req_model;
 			if (const JsonValue *mv = jbody.find("model")) {
 				if (!mv->is_string()) {
-					send_json_response(fd, 400, "Bad Request", make_detail_json("'model' must be a string"));
+					send_json_response(
+						fd, 400,
+						make_detail_json("'model' must be a string"),
+						reply_ctx);
 					return;
 				}
 				req_model = mv->as_string();
 			}
 			const JsonValue *cv = jbody.find("checkpoint");
 			if (!cv || !cv->is_string()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("missing 'checkpoint' string"));
+				send_json_response(fd, 400,
+				                   make_detail_json("missing 'checkpoint' string"),
+				                   reply_ctx);
 				return;
 			}
 			const std::string target_ckpt = cv->as_string();
@@ -1815,7 +1705,9 @@ void ScopeServer::handle_http(int                        fd,
 			std::lock_guard<std::mutex> op_lk(config_op_mu_);
 			bound = snapshot_bound();
 			if (!bound.store || !bound.store->is_open()) {
-				send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+				send_json_response(fd, 503,
+				                   make_detail_json("scope store unavailable"),
+				                   reply_ctx);
 				return;
 			}
 
@@ -1826,20 +1718,22 @@ void ScopeServer::handle_http(int                        fd,
 
 			if (!target_ckpt.empty()) {
 				if (!self.linked_to.empty()) {
-					send_json_response(fd,
-					                   409,
-					                   "Conflict",
-					                   make_detail_json("model is already linked to " + self.linked_to));
+					send_json_response(
+						fd, 409,
+						make_detail_json("model is already linked to " +
+					                         self.linked_to),
+						reply_ctx);
 					return;
 				}
 				const uint32_t self_concepts = bound.store->count_concepts(target_model);
 				const uint32_t self_lenses   = static_cast<uint32_t>(
 				    bound.store->list_lenses(target_model, self.n_layers, self.d_model).size());
 				if (self_concepts > 0u || self_lenses > 0u) {
-					send_json_response(fd,
-					                   409,
-					                   "Conflict",
-					                   make_detail_json("model already has its own concepts or lenses"));
+					send_json_response(
+						fd, 409,
+						make_detail_json("model already has its own "
+					                         "concepts or lenses"),
+						reply_ctx);
 					return;
 				}
 			}
@@ -1847,15 +1741,28 @@ void ScopeServer::handle_http(int                        fd,
 			std::string link_err;
 			const int   lrc = bound.store->set_model_link(target_model, target_ckpt, &link_err);
 			if (lrc == -ENOENT) {
-				send_json_response(fd, 404, "Not Found", make_detail_json(link_err.empty() ? "link target not found" : link_err));
+				send_json_response(
+					fd, 404,
+					make_detail_json(link_err.empty() ? "link target not found"
+				                                          : link_err),
+					reply_ctx);
 				return;
 			}
 			if (lrc == -EINVAL) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json(link_err.empty() ? "invalid link target" : link_err));
+				send_json_response(fd, 400,
+				                   make_detail_json(link_err.empty()
+				                                            ? "invalid link target"
+				                                            : link_err),
+				                   reply_ctx);
 				return;
 			}
 			if (lrc != 0) {
-				send_json_response(fd, 500, "Internal Server Error", make_detail_json(link_err.empty() ? "failed to set model link" : link_err));
+				send_json_response(
+					fd, 500,
+					make_detail_json(link_err.empty()
+				                                 ? "failed to set model link"
+				                                 : link_err),
+					reply_ctx);
 				return;
 			}
 
@@ -1877,17 +1784,18 @@ void ScopeServer::handle_http(int                        fd,
 			root["lenses"]     = JsonValue(static_cast<int64_t>(n_lenses));
 			if (!reload_note.empty())
 				root["note"] = JsonValue(reload_note);
-			send_json_response(fd, 200, "OK", json_stringify(root));
+			send_json_response(fd, 200, json_stringify(root), reply_ctx);
 			return;
 		}
 
-		send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+		send_json_response(fd, 405, make_detail_json("method not allowed"), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/concepts") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		const auto        params    = parse_query_params(query);
@@ -1939,13 +1847,14 @@ void ScopeServer::handle_http(int                        fd,
 					        : JsonValue(nullptr);
 		root["concepts"]      = std::move(arr);
 		root["library"]       = JsonValue::make_array();
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/steering") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		const auto        params    = parse_query_params(query);
@@ -2014,7 +1923,7 @@ void ScopeServer::handle_http(int                        fd,
 		JsonValue root     = JsonValue::make_object();
 		root["checkpoint"] = JsonValue(canon);
 		root["concepts"]   = std::move(arr);
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
@@ -2022,7 +1931,8 @@ void ScopeServer::handle_http(int                        fd,
 	    path.size() > std::strlen("/scope/api/steering/") + std::strlen("/chats") &&
 	    path.compare(path.size() - 6u, 6u, "/chats") == 0) {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		const std::string raw_name =
@@ -2030,7 +1940,8 @@ void ScopeServer::handle_http(int                        fd,
 				path.size() - std::strlen("/scope/api/steering/") - 6u);
 		const std::string cname = url_decode(raw_name, false);
 		if (!is_valid_steer_name(cname)) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid concept name"));
+			send_json_response(fd, 400, make_detail_json("invalid concept name"),
+			                   reply_ctx);
 			return;
 		}
 		const auto        params    = parse_query_params(query);
@@ -2044,40 +1955,48 @@ void ScopeServer::handle_http(int                        fd,
 		std::string cerr;
 		int         rc = bound.store->get_concept_chats_json(target_model, cname, chats_json, &cerr);
 		if (rc != 0) {
-			send_json_response(fd, 404, "Not Found", make_detail_json(cerr.empty() ? "chats not found" : cerr));
+			send_json_response(
+				fd, 404, make_detail_json(cerr.empty() ? "chats not found" : cerr),
+				reply_ctx);
 			return;
 		}
 		JsonValue parsed;
 		if (json_parse(chats_json, parsed) != 0 || !parsed.is_object()) {
-			send_json_response(fd, 500, "Internal Server Error", make_detail_json("corrupt chats.json"));
+			send_json_response(fd, 500, make_detail_json("corrupt chats.json"),
+			                   reply_ctx);
 			return;
 		}
 		if (params.count("dose")) {
 			if (const JsonValue *by_dose = parsed.find("by_dose"); by_dose && by_dose->is_object()) {
 				if (const JsonValue *entry = by_dose->find(params.at("dose")); entry && entry->is_object()) {
-					send_json_response(fd, 200, "OK", json_stringify(*entry));
+					send_json_response(fd, 200, json_stringify(*entry),
+					                   reply_ctx);
 					return;
 				}
 			}
 		}
-		send_json_response(fd, 200, "OK", json_stringify(parsed));
+		send_json_response(fd, 200, json_stringify(parsed), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/steer") {
 		if (method != "POST") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		JsonValue   jbody;
 		std::string jerr;
 		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+			                   reply_ctx);
 			return;
 		}
 		const JsonValue *en = jbody.find("enabled");
 		if (!en || !en->is_bool()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("boolean 'enabled' field is required"));
+			send_json_response(fd, 400,
+			                   make_detail_json("boolean 'enabled' field is required"),
+			                   reply_ctx);
 			return;
 		}
 		const JsonValue  *mj        = jbody.find("model");
@@ -2091,25 +2010,29 @@ void ScopeServer::handle_http(int                        fd,
 		if (!resolve_model(req_model, target_model, mrec))
 			return;
 		if (bound.store->set_steer_enabled(target_model, enabled) != 0) {
-			send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to persist steer_enabled"));
+			send_json_response(fd, 500,
+			                   make_detail_json("failed to persist steer_enabled"),
+			                   reply_ctx);
 			return;
 		}
 		JsonValue root        = JsonValue::make_object();
 		root["model"]         = JsonValue(target_model);
 		root["steer_enabled"] = JsonValue(enabled);
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/steer/words") {
 		if (method != "POST") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		JsonValue   jbody;
 		std::string jerr;
 		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+			                   reply_ctx);
 			return;
 		}
 		const JsonValue *name_v  = jbody.find("name");
@@ -2117,24 +2040,33 @@ void ScopeServer::handle_http(int                        fd,
 		const JsonValue *ids_v   = jbody.find("ids");
 		const JsonValue *model_v = jbody.find("model");
 		if (!name_v || !name_v->is_string() || !is_valid_steer_name(name_v->as_string())) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("valid 'name' is required"));
+			send_json_response(fd, 400, make_detail_json("valid 'name' is required"),
+			                   reply_ctx);
 			return;
 		}
 		if (!words_v || !words_v->is_array()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("non-empty 'words' string array is required"));
+			send_json_response(
+				fd, 400,
+				make_detail_json("non-empty 'words' string array is required"),
+				reply_ctx);
 			return;
 		}
 		const auto &words_arr = words_v->as_array();
 		if (words_arr.empty()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("non-empty 'words' string array is required"));
+			send_json_response(
+				fd, 400,
+				make_detail_json("non-empty 'words' string array is required"),
+				reply_ctx);
 			return;
 		}
 		std::vector<std::string> word_list;
 		word_list.reserve(words_arr.size());
 		for (const auto &wv : words_arr) {
 			if (!wv.is_string() || wv.as_string().empty()) {
-				send_json_response(fd, 400, "Bad Request",
-						   make_detail_json("every entry in 'words' must be a non-empty string"));
+				send_json_response(fd, 400,
+				                   make_detail_json("every entry in 'words' must "
+				                                    "be a non-empty string"),
+				                   reply_ctx);
 				return;
 			}
 			word_list.push_back(wv.as_string());
@@ -2155,14 +2087,19 @@ void ScopeServer::handle_http(int                        fd,
 		if (!resolve_model(req_model, target_model, mrec))
 			return;
 		if (!bound.engine || target_model != bound.model_name) {
-			send_json_response(fd, 503, "Service Unavailable",
-					   make_detail_json("word vector synthesis requires the active served model"));
+			send_json_response(
+				fd, 503,
+				make_detail_json(
+					"word vector synthesis requires the active served model"),
+				reply_ctx);
 			return;
 		}
 		std::shared_ptr<const LoadedJlens> jlens = bound.engine->active_jlens();
 		if (!jlens || !jlens->loaded() || !jlens->has_edit_band) {
-			send_json_response(fd, 400, "Bad Request",
-					   make_detail_json("an active J-lens with an edit band is required for word edits"));
+			send_json_response(fd, 400,
+			                   make_detail_json("an active J-lens with an edit band is "
+			                                    "required for word edits"),
+			                   reply_ctx);
 			return;
 		}
 
@@ -2171,20 +2108,29 @@ void ScopeServer::handle_http(int                        fd,
 		std::vector<std::string> cut_words;
 		if (ids_v && !ids_v->is_null()) {
 			if (!ids_v->is_array() || ids_v->as_array().empty()) {
-				send_json_response(fd, 400, "Bad Request",
-						   make_detail_json("'ids' must be a non-empty array of integer token IDs"));
+				send_json_response(fd, 400,
+				                   make_detail_json("'ids' must be a non-empty "
+				                                    "array of integer token IDs"),
+				                   reply_ctx);
 				return;
 			}
 			const auto &ids_arr = ids_v->as_array();
 			tok_ids.reserve(ids_arr.size());
 			for (const auto &iv : ids_arr) {
 				if (!iv.is_int()) {
-					send_json_response(fd, 400, "Bad Request", make_detail_json("invalid token id in 'ids'"));
+					send_json_response(
+						fd, 400,
+						make_detail_json("invalid token id in 'ids'"),
+						reply_ctx);
 					return;
 				}
 				const int64_t raw_id = iv.as_int();
 				if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= vocab_size) {
-					send_json_response(fd, 400, "Bad Request", make_detail_json("token id out of vocabulary range"));
+					send_json_response(
+						fd, 400,
+						make_detail_json(
+							"token id out of vocabulary range"),
+						reply_ctx);
 					return;
 				}
 				tok_ids.push_back(static_cast<int32_t>(raw_id));
@@ -2194,7 +2140,10 @@ void ScopeServer::handle_http(int                        fd,
 			for (const auto &wt : word_list) {
 				std::vector<int32_t> enc = bound.engine->tokenizer().encode(wt, false);
 				if (enc.empty()) {
-					send_json_response(fd, 400, "Bad Request", make_detail_json("word tokenized to zero tokens"));
+					send_json_response(
+						fd, 400,
+						make_detail_json("word tokenized to zero tokens"),
+						reply_ctx);
 					return;
 				}
 				if (enc.size() > 1u) {
@@ -2217,8 +2166,12 @@ void ScopeServer::handle_http(int                        fd,
 			std::vector<float> cur_onorm;
 			int                erc = bound.engine->extract_lm_head_row(tok_ids[i], cur_row, cur_onorm, &serr);
 			if (erc != 0) {
-				send_json_response(fd, 500, "Internal Server Error",
-						   make_detail_json(serr.empty() ? "failed to extract lm_head row" : serr));
+				send_json_response(
+					fd, 500,
+					make_detail_json(serr.empty()
+				                                 ? "failed to extract lm_head row"
+				                                 : serr),
+					reply_ctx);
 				return;
 			}
 			if (i == 0u) {
@@ -2226,8 +2179,11 @@ void ScopeServer::handle_http(int                        fd,
 				onorm_w = std::move(cur_onorm);
 			} else {
 				if (cur_row.size() != lm_row.size()) {
-					send_json_response(fd, 500, "Internal Server Error",
-							   make_detail_json("inconsistent lm_head row dimension"));
+					send_json_response(
+						fd, 500,
+						make_detail_json(
+							"inconsistent lm_head row dimension"),
+						reply_ctx);
 					return;
 				}
 				for (size_t j = 0u; j < lm_row.size(); ++j)
@@ -2246,21 +2202,31 @@ void ScopeServer::handle_http(int                        fd,
 						 onorm_w.empty() ? nullptr : onorm_w.data(),
 						 bound.d_model, tensors, band, &serr);
 		if (rc != 0) {
-			send_json_response(fd, 400, "Bad Request",
-					   make_detail_json(serr.empty() ? "word vector synthesis failed" : serr));
+			send_json_response(fd, 400,
+			                   make_detail_json(serr.empty()
+			                                            ? "word vector synthesis failed"
+			                                            : serr),
+			                   reply_ctx);
 			return;
 		}
 
 		rc = bound.store->save_word_vectors(target_model, wname, joined_words, tok_ids[0],
 						    band.first, band.second, tensors, &serr);
 		if (rc == -EEXIST) {
-			send_json_response(fd, 409, "Conflict",
-					   make_detail_json(serr.empty() ? "concept already exists with that name" : serr));
+			send_json_response(
+				fd, 409,
+				make_detail_json(serr.empty()
+			                                 ? "concept already exists with that name"
+			                                 : serr),
+				reply_ctx);
 			return;
 		}
 		if (rc != 0) {
-			send_json_response(fd, 500, "Internal Server Error",
-					   make_detail_json(serr.empty() ? "failed to save word vectors" : serr));
+			send_json_response(fd, 500,
+			                   make_detail_json(serr.empty()
+			                                            ? "failed to save word vectors"
+			                                            : serr),
+			                   reply_ctx);
 			return;
 		}
 
@@ -2275,25 +2241,29 @@ void ScopeServer::handle_http(int                        fd,
 		for (const auto &cw : cut_words)
 			jcut.push_back(JsonValue(cw));
 		root["cut"] = std::move(jcut);
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/concept/delete") {
 		if (method != "POST") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		JsonValue   jbody;
 		std::string jerr;
 		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+			                   reply_ctx);
 			return;
 		}
 		const JsonValue *name_v  = jbody.find("name");
 		const JsonValue *model_v = jbody.find("model");
 		if (!name_v || !name_v->is_string() || !is_valid_steer_name(name_v->as_string())) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("valid concept 'name' is required"));
+			send_json_response(fd, 400,
+			                   make_detail_json("valid concept 'name' is required"),
+			                   reply_ctx);
 			return;
 		}
 		const std::string cname     = name_v->as_string();
@@ -2310,38 +2280,45 @@ void ScopeServer::handle_http(int                        fd,
 		std::string derr;
 		int         rc = bound.store->delete_concept(target_model, cname, &canon, &derr);
 		if (rc == -ENOENT) {
-			send_json_response(fd, 404, "Not Found", make_detail_json(derr.empty() ? "concept not found" : derr));
+			send_json_response(
+				fd, 404,
+				make_detail_json(derr.empty() ? "concept not found" : derr),
+				reply_ctx);
 			return;
 		}
 		if (rc == -EINVAL) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json(derr));
+			send_json_response(fd, 400, make_detail_json(derr), reply_ctx);
 			return;
 		}
 		if (rc == -EPERM) {
-			send_json_response(fd, 403, "Forbidden", make_detail_json(derr));
+			send_json_response(fd, 403, make_detail_json(derr), reply_ctx);
 			return;
 		}
 		if (rc != 0) {
-			send_json_response(fd, 500, "Internal Server Error",
-					   make_detail_json(derr.empty() ? "failed to delete concept" : derr));
+			send_json_response(
+				fd, 500,
+				make_detail_json(derr.empty() ? "failed to delete concept" : derr),
+				reply_ctx);
 			return;
 		}
 		JsonValue root     = JsonValue::make_object();
 		root["definition"] = JsonValue(false);
 		root["checkpoint"] = JsonValue(canon);
-		send_json_response(fd, 200, "OK", json_stringify(root));
+		send_json_response(fd, 200, json_stringify(root), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/lookup") {
 		if (method != "POST") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		JsonValue   jbody;
 		std::string jerr;
 		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+			                   reply_ctx);
 			return;
 		}
 		const JsonValue  *trace_v  = jbody.find("trace");
@@ -2367,37 +2344,48 @@ void ScopeServer::handle_http(int                        fd,
 			}
 			JsonValue resp  = JsonValue::make_object();
 			resp["stopped"] = JsonValue(stopped);
-			send_json_response(fd, 200, "OK", json_stringify(resp));
+			send_json_response(fd, 200, json_stringify(resp), reply_ctx);
 			return;
 		}
 
 		if (trace_id.empty()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'trace' id is required"));
+			send_json_response(fd, 400, make_detail_json("'trace' id is required"),
+			                   reply_ctx);
 			return;
 		}
 		if (!bound.store || !bound.store->is_open()) {
-			send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+			send_json_response(fd, 503, make_detail_json("scope store unavailable"),
+			                   reply_ctx);
 			return;
 		}
 		if (!bound.has_ple) {
-			send_json_response(fd, 400, "Bad Request",
-					   make_detail_json("active model does not have PLE/Engram lookup layers"));
+			send_json_response(
+				fd, 400,
+				make_detail_json(
+					"active model does not have PLE/Engram lookup layers"),
+				reply_ctx);
 			return;
 		}
 		bound.store->flush();
 		ScopeTraceRecord trec;
 		if (bound.store->get_trace(trace_id, trec) != 0) {
-			send_json_response(fd, 404, "Not Found", make_detail_json("trace not found: " + trace_id));
+			send_json_response(fd, 404,
+			                   make_detail_json("trace not found: " + trace_id),
+			                   reply_ctx);
 			return;
 		}
 		if (!trec.model_id.empty() && trec.model_id != bound.model_name) {
-			send_json_response(fd, 400, "Bad Request",
-					   make_detail_json("trace belongs to a different model: " + trec.model_id));
+			send_json_response(fd, 400,
+			                   make_detail_json("trace belongs to a different model: " +
+			                                    trec.model_id),
+			                   reply_ctx);
 			return;
 		}
 		if (trec.prompt_tokens.empty() || trec.reply_tokens.empty()) {
-			send_json_response(fd, 400, "Bad Request",
-					   make_detail_json("trace has no prompt/reply tokens to score"));
+			send_json_response(
+				fd, 400,
+				make_detail_json("trace has no prompt/reply tokens to score"),
+				reply_ctx);
 			return;
 		}
 		const std::string canon_trace_id = trec.trace_id.empty() ? trace_id : trec.trace_id;
@@ -2405,7 +2393,7 @@ void ScopeServer::handle_http(int                        fd,
 		uint32_t    cached_ng = 0u;
 		std::string cached_payload;
 		if (bound.store->get_lookup_cache(canon_trace_id, cached_ng, cached_payload) == 0 && !cached_payload.empty()) {
-			send_json_response(fd, 200, "OK", cached_payload);
+			send_json_response(fd, 200, cached_payload, reply_ctx);
 			return;
 		}
 
@@ -2427,7 +2415,10 @@ void ScopeServer::handle_http(int                        fd,
 		}
 
 		if (!run) {
-			send_json_response(fd, 404, "Not Found", make_detail_json("no active lookup for trace: " + canon_trace_id));
+			send_json_response(
+				fd, 404,
+				make_detail_json("no active lookup for trace: " + canon_trace_id),
+				reply_ctx);
 			return;
 		}
 
@@ -2438,16 +2429,12 @@ void ScopeServer::handle_http(int                        fd,
 				run->cv.wait_for(rlk, std::chrono::milliseconds(100));
 			if (!run->done) {
 				if (!is_fd_disconnected(fd))
-					send_json_response(fd, 503, "Service Unavailable", make_detail_json("server stopping"));
+					send_json_response(fd, 503,
+					                   make_detail_json("server stopping"),
+					                   reply_ctx);
 				return;
 			}
-			const char *reason = (run->http_status == 200) ? "OK"
-							       : (run->http_status == 400 ? "Bad Request"
-											  : (run->http_status == 404 ? "Not Found"
-														     : (run->http_status == 409 ? "Conflict"
-																		: (run->http_status == 503 ? "Service Unavailable"
-																					   : "Internal Server Error"))));
-			send_json_response(fd, run->http_status, reason, run->body);
+			send_json_response(fd, run->http_status, run->body, reply_ctx);
 			return;
 		}
 
@@ -2465,13 +2452,7 @@ void ScopeServer::handle_http(int                        fd,
 				if (it != active_lookups_.end() && it->second == run)
 					active_lookups_.erase(it);
 			}
-			const char *reason = (status == 200) ? "OK"
-							     : (status == 400 ? "Bad Request"
-									      : (status == 404 ? "Not Found"
-											       : (status == 409 ? "Conflict"
-														: (status == 503 ? "Service Unavailable"
-																 : "Internal Server Error"))));
-			send_json_response(fd, status, reason, payload);
+			send_json_response(fd, status, payload, reply_ctx);
 		};
 
 		if (!bound.engine || !bound.exclusive_runner) {
@@ -2611,10 +2592,12 @@ void ScopeServer::handle_http(int                        fd,
 
 	if (path == "/scope/api/jobs") {
 		if (method != "GET") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
-		send_json_response(fd, 200, "OK", json_stringify(job_manager_.get_jobs_json()));
+		send_json_response(fd, 200, json_stringify(job_manager_.get_jobs_json()),
+		                   reply_ctx);
 		return;
 	}
 
@@ -2623,54 +2606,62 @@ void ScopeServer::handle_http(int                        fd,
 		bool        bad_id = false;
 		if (match_job_action_path(path, "/cancel", job_id, bad_id)) {
 			if (method != "POST") {
-				send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+				send_json_response(fd, 405, make_detail_json("method not allowed"),
+				                   reply_ctx);
 				return;
 			}
 			if (bad_id) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid job id"));
+				send_json_response(fd, 400, make_detail_json("invalid job id"),
+				                   reply_ctx);
 				return;
 			}
 			if (!bound.store || !bound.store->is_open()) {
-				send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+				send_json_response(fd, 503,
+				                   make_detail_json("scope store unavailable"),
+				                   reply_ctx);
 				return;
 			}
 			bool        cancelled = false;
 			std::string jerr;
 			const int   rc = job_manager_.cancel_job(job_id, cancelled, &jerr);
 			if (rc != 0) {
-				send_job_errno(fd, rc, jerr, "failed to cancel job");
+				send_job_errno(fd, rc, jerr, "failed to cancel job", reply_ctx);
 				return;
 			}
 			JsonValue resp    = JsonValue::make_object();
 			resp["ok"]        = JsonValue(true);
 			resp["job"]       = JsonValue(job_id);
 			resp["cancelled"] = JsonValue(cancelled);
-			send_json_response(fd, 200, "OK", json_stringify(resp));
+			send_json_response(fd, 200, json_stringify(resp), reply_ctx);
 			return;
 		}
 		if (match_job_action_path(path, "/seen", job_id, bad_id)) {
 			if (method != "POST") {
-				send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+				send_json_response(fd, 405, make_detail_json("method not allowed"),
+				                   reply_ctx);
 				return;
 			}
 			if (bad_id) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid job id"));
+				send_json_response(fd, 400, make_detail_json("invalid job id"),
+				                   reply_ctx);
 				return;
 			}
 			if (!bound.store || !bound.store->is_open()) {
-				send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+				send_json_response(fd, 503,
+				                   make_detail_json("scope store unavailable"),
+				                   reply_ctx);
 				return;
 			}
 			std::string jerr;
 			const int   rc = job_manager_.mark_seen(job_id, &jerr);
 			if (rc != 0) {
-				send_job_errno(fd, rc, jerr, "failed to mark job seen");
+				send_job_errno(fd, rc, jerr, "failed to mark job seen", reply_ctx);
 				return;
 			}
 			JsonValue resp = JsonValue::make_object();
 			resp["ok"]     = JsonValue(true);
 			resp["job"]    = JsonValue(job_id);
-			send_json_response(fd, 200, "OK", json_stringify(resp));
+			send_json_response(fd, 200, json_stringify(resp), reply_ctx);
 			return;
 		}
 	}
@@ -2685,22 +2676,26 @@ void ScopeServer::handle_http(int                        fd,
 			std::string       jerr;
 			const int         rc = job_manager_.plan_concept_learn(name, model, corpus, plan, &jerr);
 			if (rc != 0) {
-				send_job_errno(fd, rc, jerr, "failed to plan concept learn");
+				send_job_errno(fd, rc, jerr, "failed to plan concept learn",
+				               reply_ctx);
 				return;
 			}
-			send_json_response(fd, 200, "OK", json_stringify(plan));
+			send_json_response(fd, 200, json_stringify(plan), reply_ctx);
 			return;
 		}
 		if (method == "POST") {
 			JsonValue   jbody;
 			std::string jerr;
 			if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+				send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+				                   reply_ctx);
 				return;
 			}
 			const JsonValue *nv = jbody.find("name");
 			if (!nv || !nv->is_string() || nv->as_string().empty()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("'name' string is required"));
+				send_json_response(fd, 400,
+				                   make_detail_json("'name' string is required"),
+				                   reply_ctx);
 				return;
 			}
 			ConceptLearnRequest req;
@@ -2710,40 +2705,44 @@ void ScopeServer::handle_http(int                        fd,
 			    !parse_opt_string_field(jbody, "corpus", req.corpus_path, ferr) ||
 			    !parse_opt_string_field(jbody, "model", req.model, ferr) ||
 			    !parse_opt_origin_field(jbody, req.origin, ferr)) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json(ferr));
+				send_json_response(fd, 400, make_detail_json(ferr), reply_ctx);
 				return;
 			}
 			std::string job_id;
 			const int   rc = job_manager_.start_concept_learn(req, job_id, &jerr);
 			if (rc != 0) {
-				send_job_errno(fd, rc, jerr, "failed to start concept learn");
+				send_job_errno(fd, rc, jerr, "failed to start concept learn",
+				               reply_ctx);
 				return;
 			}
 			JsonValue resp = JsonValue::make_object();
 			resp["job"]    = JsonValue(job_id);
 			resp["kind"]   = JsonValue(std::string("learn"));
 			resp["name"]   = JsonValue(req.name);
-			send_json_response(fd, 202, "Accepted", json_stringify(resp));
+			send_json_response(fd, 202, json_stringify(resp), reply_ctx);
 			return;
 		}
-		send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+		send_json_response(fd, 405, make_detail_json("method not allowed"), reply_ctx);
 		return;
 	}
 
 	if (path == "/scope/api/concept/calibrate") {
 		if (method != "POST") {
-			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			send_json_response(fd, 405, make_detail_json("method not allowed"),
+			                   reply_ctx);
 			return;
 		}
 		JsonValue   jbody;
 		std::string jerr;
 		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+			                   reply_ctx);
 			return;
 		}
 		const JsonValue *nv = jbody.find("name");
 		if (!nv || !nv->is_string() || nv->as_string().empty()) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json("'name' string is required"));
+			send_json_response(fd, 400, make_detail_json("'name' string is required"),
+			                   reply_ctx);
 			return;
 		}
 		ConceptCalibrateRequest req;
@@ -2751,20 +2750,21 @@ void ScopeServer::handle_http(int                        fd,
 		std::string ferr;
 		if (!parse_opt_string_field(jbody, "model", req.model, ferr) ||
 		    !parse_opt_origin_field(jbody, req.origin, ferr)) {
-			send_json_response(fd, 400, "Bad Request", make_detail_json(ferr));
+			send_json_response(fd, 400, make_detail_json(ferr), reply_ctx);
 			return;
 		}
 		std::string job_id;
 		const int   rc = job_manager_.start_concept_calibrate(req, job_id, &jerr);
 		if (rc != 0) {
-			send_job_errno(fd, rc, jerr, "failed to start concept calibration");
+			send_job_errno(fd, rc, jerr, "failed to start concept calibration",
+			               reply_ctx);
 			return;
 		}
 		JsonValue resp = JsonValue::make_object();
 		resp["job"]    = JsonValue(job_id);
 		resp["kind"]   = JsonValue(std::string("calibrate"));
 		resp["name"]   = JsonValue(req.name);
-		send_json_response(fd, 202, "Accepted", json_stringify(resp));
+		send_json_response(fd, 202, json_stringify(resp), reply_ctx);
 		return;
 	}
 
@@ -2778,15 +2778,21 @@ void ScopeServer::handle_http(int                        fd,
 			uint32_t          window_tokens = 2048u;
 			if (auto it = params.find("windows"); it != params.end() && !it->second.empty()) {
 				if (!parse_nonneg_u32(it->second, windows)) {
-					send_json_response(fd, 400, "Bad Request",
-							   make_detail_json("'windows' must be a non-negative integer"));
+					send_json_response(
+						fd, 400,
+						make_detail_json(
+							"'windows' must be a non-negative integer"),
+						reply_ctx);
 					return;
 				}
 			}
 			if (auto it = params.find("window_tokens"); it != params.end() && !it->second.empty()) {
 				if (!parse_nonneg_u32(it->second, window_tokens) || window_tokens == 0u) {
-					send_json_response(fd, 400, "Bad Request",
-							   make_detail_json("'window_tokens' must be a positive integer"));
+					send_json_response(
+						fd, 400,
+						make_detail_json("'window_tokens' must be a "
+					                         "positive integer"),
+						reply_ctx);
 					return;
 				}
 			}
@@ -2795,17 +2801,19 @@ void ScopeServer::handle_http(int                        fd,
 			const int   rc = job_manager_.plan_lens_learn(model, source, until, windows, window_tokens,
 								      plan, &jerr);
 			if (rc != 0) {
-				send_job_errno(fd, rc, jerr, "failed to plan lens learn");
+				send_job_errno(fd, rc, jerr, "failed to plan lens learn",
+				               reply_ctx);
 				return;
 			}
-			send_json_response(fd, 200, "OK", json_stringify(plan));
+			send_json_response(fd, 200, json_stringify(plan), reply_ctx);
 			return;
 		}
 		if (method == "POST") {
 			JsonValue   jbody;
 			std::string jerr;
 			if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+				send_json_response(fd, 400, make_detail_json("invalid JSON body"),
+				                   reply_ctx);
 				return;
 			}
 			LensLearnRequest req;
@@ -2817,12 +2825,15 @@ void ScopeServer::handle_http(int                        fd,
 			    !parse_opt_u32_field(jbody, "window_tokens", true, req.window_tokens, ferr) ||
 			    !parse_opt_u32_field(jbody, "stride", true, req.stride, ferr) ||
 			    !parse_opt_origin_field(jbody, req.origin, ferr)) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json(ferr));
+				send_json_response(fd, 400, make_detail_json(ferr), reply_ctx);
 				return;
 			}
 			if (const JsonValue *fv = jbody.find("fresh"); fv && !fv->is_null()) {
 				if (!fv->is_bool()) {
-					send_json_response(fd, 400, "Bad Request", make_detail_json("'fresh' must be a boolean"));
+					send_json_response(
+						fd, 400,
+						make_detail_json("'fresh' must be a boolean"),
+						reply_ctx);
 					return;
 				}
 				req.fresh = fv->as_bool();
@@ -2830,25 +2841,27 @@ void ScopeServer::handle_http(int                        fd,
 			std::string job_id;
 			const int   rc = job_manager_.start_lens_learn(req, job_id, &jerr);
 			if (rc != 0) {
-				send_job_errno(fd, rc, jerr, "failed to start lens learn");
+				send_job_errno(fd, rc, jerr, "failed to start lens learn",
+				               reply_ctx);
 				return;
 			}
 			JsonValue resp = JsonValue::make_object();
 			resp["job"]    = JsonValue(job_id);
 			resp["kind"]   = JsonValue(std::string("lens-learn"));
-			send_json_response(fd, 202, "Accepted", json_stringify(resp));
+			send_json_response(fd, 202, json_stringify(resp), reply_ctx);
 			return;
 		}
-		send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+		send_json_response(fd, 405, make_detail_json("method not allowed"), reply_ctx);
 		return;
 	}
 
 	if (path.rfind("/scope/api/traces/", 0u) == 0u) {
-		send_json_response(fd, 501, "Not Implemented", make_detail_json("not available in this build"));
+		send_json_response(fd, 501, make_detail_json("not available in this build"),
+		                   reply_ctx);
 		return;
 	}
 
-	send_json_response(fd, 404, "Not Found", make_detail_json("unknown scope endpoint"));
+	send_json_response(fd, 404, make_detail_json("unknown scope endpoint"), reply_ctx);
 }
 
 ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(

@@ -20,6 +20,7 @@
 
 #include "gpu_watchdog.h"
 #include "grammar.h"
+#include "http_transport.h"
 #include "keep_awake.h"
 #include "net_socket.h"
 #include "responses_store.h"
@@ -290,8 +291,7 @@ private:
 
 	ServerOptions            opts_;
 	bool                     bound_loopback_ = true;
-	bool                     cors_wildcard_  = false;
-	std::vector<std::string> cors_allowed_origins_;
+	http::CorsOriginConfig cors_cfg_;
 	std::string              model_alias_;
 	BoundListenSocket listen_sock_;
 	int                      wake_pipe_[2] = {-1, -1};
@@ -380,7 +380,8 @@ private:
 	IdleOverrideMode        idle_override_mode_ = IdleOverrideMode::Default;
 	uint32_t                idle_override_sec_  = 0u;
 	void apply_keep_alive(const OllamaKeepAlive &ka);
-	bool handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bool chat);
+	bool handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bool chat,
+	                                    const http::HttpReplyContext &reply_ctx);
 	uint64_t                release_declined_  = 0u;    /* release requests the worker refused because work arrived meanwhile */
 	uint64_t                unloads_completed_ = 0u;
 	uint64_t                phase_epoch_       = 0u;    /* bumped on every phase change, so a waiter never misses an A-B-A change */
@@ -535,9 +536,11 @@ private:
 	};
 
 	bool acquire_ready_inference_lease(int fd, EngineLease &lease,
-					   ApiErrorStyle style = ApiErrorStyle::OpenAi);
-	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
-				      ApiErrorStyle style = ApiErrorStyle::OpenAi);
+	                                   const http::HttpReplyContext &reply_ctx,
+	                                   ApiErrorStyle style = ApiErrorStyle::OpenAi);
+	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out,
+	                              EngineLease &lease, const http::HttpReplyContext &reply_ctx,
+	                              ApiErrorStyle style = ApiErrorStyle::OpenAi);
 	/*
 	 * Per-request thinking budget: the effective cap on <think> tokens (-1: unlimited) and whether <think> is
 	 * forbidden outright. resolve_thinking_plan applies the precedence explicit budget (budget_tokens /
@@ -559,56 +562,78 @@ private:
 	int  prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err);
 
 	void handle_chat_completions(int fd, const std::string &body,
-				     const std::unordered_map<std::string, std::string> &headers);
+	                             const std::unordered_map<std::string, std::string> &headers,
+	                             const http::HttpReplyContext &reply_ctx);
 	void handle_completions(int fd, const std::string &body,
-				const std::unordered_map<std::string, std::string> &headers);
-	void handle_embeddings(int fd, const std::string &body);
-	void handle_rerank(int fd, const std::string &body);
+	                        const std::unordered_map<std::string, std::string> &headers,
+	                        const http::HttpReplyContext &reply_ctx);
+	void handle_embeddings(int fd, const std::string &body,
+	                       const http::HttpReplyContext &reply_ctx);
+	void handle_rerank(int fd, const std::string &body,
+	                   const http::HttpReplyContext &reply_ctx);
 	void handle_audio_transcription(int fd, const std::string &body,
 	                                const std::unordered_map<std::string, std::string> &headers,
-	                                bool translate);
+	                                bool translate, const http::HttpReplyContext &reply_ctx);
 	void handle_audio_speech(int fd, const std::string &body,
-	                         const std::unordered_map<std::string, std::string> &headers);
-	void handle_audio_voices_list(int fd);
-	void
-	handle_audio_voices_create(int fd, const std::string &body,
-	                           const std::unordered_map<std::string, std::string> &headers);
-	void handle_audio_voices_delete(int fd, const std::string &voice_name);
+	                         const std::unordered_map<std::string, std::string> &headers,
+	                         const http::HttpReplyContext &reply_ctx);
+	void handle_audio_voices_list(int fd, const http::HttpReplyContext &reply_ctx);
+	void handle_audio_voices_create(int fd, const std::string &body,
+	                                const std::unordered_map<std::string, std::string> &headers,
+	                                const http::HttpReplyContext &reply_ctx);
+	void handle_audio_voices_delete(int fd, const std::string &voice_name,
+	                                const http::HttpReplyContext &reply_ctx);
 	void handle_anthropic_messages(int fd, const std::string &body,
-				       const std::unordered_map<std::string, std::string> &headers);
-	void handle_anthropic_count_tokens(int fd, const std::string &body);
-	void handle_tokenize(int fd, const std::string &body);
-	void handle_detokenize(int fd, const std::string &body);
+	                               const std::unordered_map<std::string, std::string> &headers,
+	                               const http::HttpReplyContext &reply_ctx);
+	void handle_anthropic_count_tokens(int fd, const std::string &body,
+	                                   const http::HttpReplyContext &reply_ctx);
+	void handle_tokenize(int fd, const std::string &body,
+	                     const http::HttpReplyContext &reply_ctx);
+	void handle_detokenize(int fd, const std::string &body,
+	                       const http::HttpReplyContext &reply_ctx);
 	void handle_responses(int fd, const std::string &body,
-			      const std::unordered_map<std::string, std::string> &headers);
-	void handle_responses_get(int fd, const std::string &id);
-	void handle_responses_delete(int fd, const std::string &id);
-	void handle_responses_input_items(int fd, const std::string &id, const std::string &query);
-	void handle_slots_list(int fd);
-	void handle_slot_action(int fd, const std::string &slot_id_str,
-	                        const std::string &query, const std::string &body);
-	void handle_loras_list(int fd);
+	                      const std::unordered_map<std::string, std::string> &headers,
+	                      const http::HttpReplyContext &reply_ctx);
+	void handle_responses_get(int fd, const std::string &id,
+	                          const http::HttpReplyContext &reply_ctx);
+	void handle_responses_delete(int fd, const std::string &id,
+	                             const http::HttpReplyContext &reply_ctx);
+	void handle_responses_input_items(int fd, const std::string &id, const std::string &query,
+	                                  const http::HttpReplyContext &reply_ctx);
+	void handle_slots_list(int fd, const http::HttpReplyContext &reply_ctx);
+	void handle_slot_action(int fd, const std::string &slot_id_str, const std::string &query,
+	                        const std::string &body, const http::HttpReplyContext &reply_ctx);
+	void handle_loras_list(int fd, const http::HttpReplyContext &reply_ctx);
 	void handle_loras_load(int fd, const std::string &body,
-	                       const std::unordered_map<std::string, std::string> &headers);
+	                       const std::unordered_map<std::string, std::string> &headers,
+	                       const http::HttpReplyContext &reply_ctx);
 	void handle_loras_delete(int fd, const std::string &name,
-	                         const std::unordered_map<std::string, std::string> &headers);
+	                         const std::unordered_map<std::string, std::string> &headers,
+	                         const http::HttpReplyContext &reply_ctx);
 	int parse_request_lora_selection(const JsonValue &j, GenerateRequest &req,
 	                                 std::string &err) const;
 	bool reject_explicit_lora_selection(int fd, const JsonValue &j, ApiErrorStyle style,
-	                                    const char *route_label) const;
+	                                    const char *route_label,
+	                                    const http::HttpReplyContext &reply_ctx) const;
 
 	/* Ollama-compatible /api routes (engine/server_ollama.h); defined at the end of server.cpp. */
-	void handle_ollama_tags(int fd);
-	void handle_ollama_ps(int fd);
-	void handle_ollama_show(int fd, const std::string &body);
+	void handle_ollama_tags(int fd, const http::HttpReplyContext &reply_ctx);
+	void handle_ollama_ps(int fd, const http::HttpReplyContext &reply_ctx);
+	void handle_ollama_show(int fd, const std::string &body,
+	                        const http::HttpReplyContext &reply_ctx);
 	void handle_ollama_chat(int fd, const std::string &body,
-	                        const std::unordered_map<std::string, std::string> &headers);
+	                        const std::unordered_map<std::string, std::string> &headers,
+	                        const http::HttpReplyContext &reply_ctx);
 	void handle_ollama_generate(int fd, const std::string &body,
-	                            const std::unordered_map<std::string, std::string> &headers);
-	void handle_ollama_embed(int fd, const std::string &body, bool legacy);
+	                            const std::unordered_map<std::string, std::string> &headers,
+	                            const http::HttpReplyContext &reply_ctx);
+	void handle_ollama_embed(int fd, const std::string &body, bool legacy,
+	                         const http::HttpReplyContext &reply_ctx);
 	/* Shared by /api/chat and /api/generate: runs prepared and streams / collects the reply. */
 	struct OllamaGeneration;
-	void run_ollama_generation(int fd, OllamaGeneration &g);
+	void run_ollama_generation(int fd, OllamaGeneration &g,
+	                           const http::HttpReplyContext &reply_ctx);
 	void list_ollama_models(std::vector<OllamaModelEntry> &out, bool resident_only);
 	std::shared_ptr<const OllamaShowInfo> build_ollama_show_info(bool has_tools) const;
 };

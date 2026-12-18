@@ -171,12 +171,11 @@ void test_http_get_loopback()
 			char buf[1024];
 			ssize_t rn = ::recv(cfd, buf, sizeof(buf), 0);
 			(void)rn;
-			const char *resp =
-				"HTTP/1.1 200 OK\r\n"
-				"Content-Type: application/json\r\n"
-				"Content-Length: 15\r\n"
-				"Connection: close\r\n\r\n"
-				"{\"ok\":true,\"n\":1}";
+			const char *resp = "HTTP/1.1 200 OK\r\n"
+					   "Content-Type: application/json\r\n"
+					   "Content-Length: 17\r\n"
+					   "Connection: close\r\n\r\n"
+					   "{\"ok\":true,\"n\":1}";
 			ssize_t wn = ::send(cfd, resp, std::strlen(resp), 0);
 			(void)wn;
 			::close(cfd);

@@ -5,6 +5,7 @@
 #include "cli/cinder_chat.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_models.h"
+#include "http_transport.h"
 #include "json.h"
 #include "net_socket.h"
 
@@ -31,8 +32,7 @@
 namespace cinder::cli {
 namespace {
 
-constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
-constexpr size_t kMaxHttpBodyBytes   = 16u * 1024u * 1024u;
+constexpr size_t kMaxHttpBodyBytes = 16u * 1024u * 1024u;
 
 volatile sig_atomic_t g_chat_cancel = 0;
 
@@ -125,282 +125,17 @@ int connect_endpoint(const cinder::HttpEndpoint &ep, int timeout_ms,
 	return 0;
 }
 
-int send_all_poll(int fd,
-		  const char *data,
-		  size_t len,
-		  const volatile sig_atomic_t *cancel_flag,
-		  std::string *err)
+int send_all_poll_fd(int fd, const char *data, size_t len, const volatile sig_atomic_t *cancel_flag,
+                     std::string *err)
 {
-	size_t off = 0u;
-	while (off < len) {
-		if (cancel_flag && *cancel_flag) {
-			set_err(err, "request cancelled");
-			return -ECANCELED;
-		}
-		struct pollfd pfd{};
-		pfd.fd     = fd;
-		pfd.events = POLLOUT;
-		int prc = ::poll(&pfd, 1, 50);
-		if (prc < 0) {
-			if (errno == EINTR)
-				continue;
-			set_err(err, std::string("poll() failed during send: ") + std::strerror(errno));
-			return -errno;
-		}
-		if (prc == 0)
-			continue;
-
-		ssize_t n = ::send(fd, data + off, len - off, 0);
-		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-				continue;
-			set_err(err, std::string("send() failed: ") + std::strerror(errno));
-			return -errno;
-		}
-		if (n == 0) {
-			set_err(err, "connection closed during send");
-			return -EPIPE;
-		}
-		off += static_cast<size_t>(n);
-	}
-	return 0;
-}
-
-struct HttpResponseHeaders {
-	int    status_code       = 0;
-	bool   chunked           = false;
-	bool   has_content_len   = false;
-	size_t content_length    = 0u;
-};
-
-int parse_http_headers(std::string_view hdr_block, HttpResponseHeaders &out, std::string *err)
-{
-	out = HttpResponseHeaders{};
-	size_t eol = hdr_block.find('\n');
-	std::string_view status_line = (eol == std::string_view::npos) ? hdr_block : hdr_block.substr(0u, eol);
-	if (!status_line.empty() && status_line.back() == '\r')
-		status_line.remove_suffix(1u);
-
-	/* Expect "HTTP/1.x NNN ..." */
-	size_t sp1 = status_line.find(' ');
-	if (sp1 == std::string_view::npos || status_line.substr(0u, 5u) != "HTTP/") {
-		set_err(err, "malformed HTTP response status line");
-		return -EPROTO;
-	}
-	size_t code_start = sp1 + 1u;
-	while (code_start < status_line.size() && status_line[code_start] == ' ')
-		++code_start;
-	size_t sp2 = status_line.find(' ', code_start);
-	std::string code_str(sp2 == std::string_view::npos
-				     ? status_line.substr(code_start)
-				     : status_line.substr(code_start, sp2 - code_start));
-	uint32_t code = 0u;
-	if (!parse_u32_strict(code_str, code) || code < 100u || code > 599u) {
-		set_err(err, "invalid HTTP status code: " + code_str);
-		return -EPROTO;
-	}
-	out.status_code = static_cast<int>(code);
-
-	if (eol == std::string_view::npos)
+	if (http::send_all_fd(fd, data, len, -1, cancel_flag))
 		return 0;
-
-	size_t pos = eol + 1u;
-	while (pos < hdr_block.size()) {
-		size_t next = hdr_block.find('\n', pos);
-		std::string_view line = (next == std::string_view::npos)
-						? hdr_block.substr(pos)
-						: hdr_block.substr(pos, next - pos);
-		if (!line.empty() && line.back() == '\r')
-			line.remove_suffix(1u);
-		if (!line.empty()) {
-			size_t colon = line.find(':');
-			if (colon != std::string_view::npos) {
-				std::string k = lower_ascii(trim_ws(line.substr(0u, colon)));
-				std::string v = lower_ascii(trim_ws(line.substr(colon + 1u)));
-				if (k == "transfer-encoding" && v.find("chunked") != std::string::npos) {
-					out.chunked = true;
-				} else if (k == "content-length") {
-					errno = 0;
-					char *end = nullptr;
-					unsigned long long cl = std::strtoull(v.c_str(), &end, 10);
-					if (errno == 0 && end && *end == '\0') {
-						out.has_content_len = true;
-						out.content_length  = static_cast<size_t>(cl);
-					}
-				}
-			}
-		}
-		if (next == std::string_view::npos)
-			break;
-		pos = next + 1u;
+	if (cancel_flag && *cancel_flag) {
+		set_err(err, "request cancelled");
+		return -ECANCELED;
 	}
-	return 0;
-}
-
-/* Incremental HTTP/1.1 chunked transfer-encoding decoder. */
-struct ChunkedDecoder {
-	enum class State : uint8_t {
-		ReadSize = 0,
-		ReadData = 1,
-		ReadCrlf = 2,
-		Done     = 3,
-		Error    = 4,
-	};
-
-	State       state     = State::ReadSize;
-	size_t      remaining = 0u;
-	std::string buf;
-
-	template <typename EmitFn>
-	bool feed(std::string_view in, EmitFn &&emit)
-	{
-		if (state == State::Done || state == State::Error)
-			return state == State::Done;
-		buf.append(in.data(), in.size());
-
-		while (true) {
-			if (state == State::ReadSize) {
-				size_t nl = buf.find('\n');
-				if (nl == std::string::npos) {
-					if (buf.size() > 4096u) {
-						state = State::Error;
-						return false;
-					}
-					return true;
-				}
-				std::string line = buf.substr(0u, nl);
-				buf.erase(0u, nl + 1u);
-				if (!line.empty() && line.back() == '\r')
-					line.pop_back();
-				/* Strip optional chunk extensions (;ext=val). */
-				size_t semi = line.find(';');
-				if (semi != std::string::npos)
-					line.resize(semi);
-				line = trim_ws(line);
-				if (line.empty()) {
-					state = State::Error;
-					return false;
-				}
-				for (char c : line) {
-					if (!std::isxdigit(static_cast<unsigned char>(c))) {
-						state = State::Error;
-						return false;
-					}
-				}
-				errno = 0;
-				char *end = nullptr;
-				unsigned long long sz = std::strtoull(line.c_str(), &end, 16);
-				if (errno != 0 || !end || *end != '\0') {
-					state = State::Error;
-					return false;
-				}
-				if (sz == 0ull) {
-					state = State::Done;
-					return true;
-				}
-				remaining = static_cast<size_t>(sz);
-				state     = State::ReadData;
-			} else if (state == State::ReadData) {
-				if (buf.empty())
-					return true;
-				size_t take = std::min(remaining, buf.size());
-				emit(std::string_view(buf.data(), take));
-				buf.erase(0u, take);
-				remaining -= take;
-				if (remaining == 0u)
-					state = State::ReadCrlf;
-			} else if (state == State::ReadCrlf) {
-				if (buf.empty())
-					return true;
-				if (buf[0] == '\r') {
-					if (buf.size() < 2u)
-						return true;
-					if (buf[1] != '\n') {
-						state = State::Error;
-						return false;
-					}
-					buf.erase(0u, 2u);
-					state = State::ReadSize;
-				} else if (buf[0] == '\n') {
-					buf.erase(0u, 1u);
-					state = State::ReadSize;
-				} else {
-					state = State::Error;
-					return false;
-				}
-			} else {
-				return state == State::Done;
-			}
-		}
-	}
-};
-
-int read_headers_poll(int fd,
-		      int timeout_ms,
-		      const volatile sig_atomic_t *cancel_flag,
-		      HttpResponseHeaders &hdrs,
-		      std::string &leftover_body,
-		      std::string *err)
-{
-	std::string raw;
-	leftover_body.clear();
-	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-
-	while (true) {
-		if (cancel_flag && *cancel_flag) {
-			set_err(err, "request cancelled");
-			return -ECANCELED;
-		}
-		if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
-			set_err(err, "timed out waiting for HTTP response headers");
-			return -ETIMEDOUT;
-		}
-
-		struct pollfd pfd{};
-		pfd.fd     = fd;
-		pfd.events = POLLIN;
-		int prc = ::poll(&pfd, 1, 50);
-		if (prc < 0) {
-			if (errno == EINTR)
-				continue;
-			set_err(err, std::string("poll() failed reading headers: ") + std::strerror(errno));
-			return -errno;
-		}
-		if (prc == 0)
-			continue;
-
-		char buf[4096];
-		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-				continue;
-			set_err(err, std::string("recv() failed reading headers: ") + std::strerror(errno));
-			return -errno;
-		}
-		if (n == 0) {
-			set_err(err, "connection closed before HTTP headers completed");
-			return -ECONNRESET;
-		}
-		raw.append(buf, static_cast<size_t>(n));
-
-		size_t sep = raw.find("\r\n\r\n");
-		size_t sep_len = 4u;
-		if (sep == std::string::npos) {
-			sep = raw.find("\n\n");
-			sep_len = 2u;
-		}
-		if (sep != std::string::npos) {
-			int pr = parse_http_headers(std::string_view(raw.data(), sep), hdrs, err);
-			if (pr != 0)
-				return pr;
-			leftover_body = raw.substr(sep + sep_len);
-			return 0;
-		}
-		if (raw.size() > kMaxHttpHeaderBytes) {
-			set_err(err, "HTTP response headers exceed limit");
-			return -EPROTO;
-		}
-	}
+	set_err(err, "send() failed during HTTP request");
+	return -EPIPE;
 }
 
 int pick_ephemeral_loopback_port(uint16_t &out_port, std::string &err)
@@ -1297,13 +1032,13 @@ int http_get_json(const std::string &url,
 	    << "Accept: application/json\r\n"
 	    << "Connection: close\r\n\r\n";
 	const std::string req_str = req.str();
-	rc = send_all_poll(sock.fd, req_str.data(), req_str.size(), nullptr, err);
+	rc = send_all_poll_fd(sock.fd, req_str.data(), req_str.size(), nullptr, err);
 	if (rc != 0)
 		return rc;
 
-	HttpResponseHeaders hdrs;
+	http::HttpResponseHead hdrs;
 	std::string leftover;
-	rc = read_headers_poll(sock.fd, 10000, nullptr, hdrs, leftover, err);
+	rc = http::read_http_response_head(sock.fd, leftover, hdrs, 10000, nullptr, err);
 	if (rc != 0)
 		return rc;
 	http_status = hdrs.status_code;
@@ -1318,20 +1053,19 @@ int http_get_json(const std::string &url,
 	};
 
 	if (hdrs.chunked) {
-		ChunkedDecoder dec;
-		bool overflow = false;
-		auto emit = [&](std::string_view sv) {
-			if (!overflow && !append_body(sv))
-				overflow = true;
-		};
-		if (!leftover.empty() && !dec.feed(leftover, emit)) {
-			set_err(err, "malformed chunked HTTP response");
-			return -EPROTO;
+		http::IncrementalChunkDecoder dec;
+		if (!leftover.empty()) {
+			const auto st = dec.feed(leftover, body, kMaxHttpBodyBytes, err);
+			if (st == http::IncrementalChunkDecoder::Status::Error) {
+				if (dec.overflowed()) {
+					set_err(err, "HTTP response body exceeds size limit");
+					return -E2BIG;
+				}
+				return -EPROTO;
+			}
 		}
-		if (overflow)
-			return -E2BIG;
 		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-		while (dec.state != ChunkedDecoder::State::Done) {
+		while (!dec.finished()) {
 			if (std::chrono::steady_clock::now() >= deadline) {
 				set_err(err, "timed out reading chunked HTTP body");
 				return -ETIMEDOUT;
@@ -1358,12 +1092,15 @@ int http_get_json(const std::string &url,
 			}
 			if (n == 0)
 				break;
-			if (!dec.feed(std::string_view(buf, static_cast<size_t>(n)), emit)) {
-				set_err(err, "malformed chunked HTTP response");
+			const auto st = dec.feed(std::string_view(buf, static_cast<size_t>(n)),
+			                         body, kMaxHttpBodyBytes, err);
+			if (st == http::IncrementalChunkDecoder::Status::Error) {
+				if (dec.overflowed()) {
+					set_err(err, "HTTP response body exceeds size limit");
+					return -E2BIG;
+				}
 				return -EPROTO;
 			}
-			if (overflow)
-				return -E2BIG;
 		}
 		return 0;
 	}
@@ -1372,7 +1109,7 @@ int http_get_json(const std::string &url,
 		return -E2BIG;
 
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-	while (!hdrs.has_content_len || body.size() < hdrs.content_length) {
+	while (!hdrs.has_content_length || body.size() < hdrs.content_length) {
 		if (std::chrono::steady_clock::now() >= deadline) {
 			set_err(err, "timed out reading HTTP response body");
 			return -ETIMEDOUT;
@@ -1402,7 +1139,7 @@ int http_get_json(const std::string &url,
 		if (!append_body(std::string_view(buf, static_cast<size_t>(n))))
 			return -E2BIG;
 	}
-	if (hdrs.has_content_len && body.size() > hdrs.content_length)
+	if (hdrs.has_content_length && body.size() > hdrs.content_length)
 		body.resize(hdrs.content_length);
 	return 0;
 }
@@ -1433,14 +1170,14 @@ int http_post_chat_stream(const std::string &url,
 	std::string req_str = req.str();
 	req_str.append(json_body);
 
-	rc = send_all_poll(sock.fd, req_str.data(), req_str.size(), cancel_flag, err);
+	rc = send_all_poll_fd(sock.fd, req_str.data(), req_str.size(), cancel_flag, err);
 	if (rc != 0)
 		return rc;
 
-	HttpResponseHeaders hdrs;
+	http::HttpResponseHead hdrs;
 	std::string leftover;
-	/* Wait indefinitely (0 = no header timeout, polling cancel_flag) since prompt prefill may take seconds. */
-	rc = read_headers_poll(sock.fd, 0, cancel_flag, hdrs, leftover, err);
+	/* Wait indefinitely (-1 = no header timeout, polling cancel_flag) since prompt prefill may take seconds. */
+	rc = http::read_http_response_head(sock.fd, leftover, hdrs, -1, cancel_flag, err);
 	if (rc != 0)
 		return rc;
 
@@ -1467,18 +1204,22 @@ int http_post_chat_stream(const std::string &url,
 		return -EPROTO;
 	}
 
-	ChunkedDecoder dec;
+	http::IncrementalChunkDecoder dec;
 	size_t raw_received = 0u;
 
 	auto handle_bytes = [&](std::string_view sv) -> bool {
 		if (hdrs.chunked) {
-			if (!dec.feed(sv, [&](std::string_view decoded) { parser.feed(decoded); })) {
+			std::string decoded;
+			const auto st = dec.feed(sv, decoded, SIZE_MAX, err);
+			if (!decoded.empty())
+				parser.feed(decoded);
+			if (st == http::IncrementalChunkDecoder::Status::Error) {
 				set_err(err, "malformed chunked SSE stream");
 				return false;
 			}
 			return true;
 		}
-		if (hdrs.has_content_len) {
+		if (hdrs.has_content_length) {
 			if (raw_received >= hdrs.content_length)
 				return true;
 			size_t take = std::min(sv.size(), hdrs.content_length - raw_received);
@@ -1494,9 +1235,9 @@ int http_post_chat_stream(const std::string &url,
 		return -EPROTO;
 
 	while (!parser.done) {
-		if (hdrs.chunked && dec.state == ChunkedDecoder::State::Done)
+		if (hdrs.chunked && dec.finished())
 			break;
-		if (!hdrs.chunked && hdrs.has_content_len && raw_received >= hdrs.content_length)
+		if (!hdrs.chunked && hdrs.has_content_length && raw_received >= hdrs.content_length)
 			break;
 		if (cancel_flag && *cancel_flag) {
 			set_err(err, "stream cancelled");

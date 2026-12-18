@@ -58,21 +58,10 @@ TRANSPARENT_SCOPE_RE = re.compile(
 
 FN_TRAILING_QUAL_RE = re.compile(r"(?:const|volatile|final|override|noexcept|__attribute__)\b")
 
-# ADR 0004/0005 transitional allowlist until serving, CLI option schema, and router drafter sizing migrate to shared owners (including model_memory_geometry).
-THREAD_LOCAL_REPLY_ALLOWLIST = frozenset(
-    {
-        "engine/server.cpp",
-        "engine/scope_server.cpp",
-    }
-)
+# ADR 0004/0005 transitional allowlist until CLI option schema and router drafter sizing migrate to shared owners (including model_memory_geometry).
+THREAD_LOCAL_REPLY_ALLOWLIST: frozenset[str] = frozenset()
 
-HTTP_DUP_ALLOWLIST = frozenset(
-    {
-        "engine/server.cpp",
-        "engine/scope_server.cpp",
-        "src/cli/cinder_router.cpp",
-    }
-)
+HTTP_DUP_ALLOWLIST: frozenset[str] = frozenset()
 
 OPTION_SCHEMA_DUP_ALLOWLIST = frozenset(
     {
