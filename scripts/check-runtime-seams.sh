@@ -4,11 +4,12 @@
 # (docs/adr/0003-device-runtime-and-backend-seams.md).
 #
 # Verifies:
-#   1. Single Metal bring-up owner (engine/metal_runtime.mm + explicit transitional allowlist)
-#   2. Single HIP/CUDA bring-up owner (engine/hip_runtime.cpp + explicit transitional allowlist)
+#   1. Single Metal bring-up owner (engine/metal_runtime.{h,mm})
+#   2. Single HIP/CUDA bring-up owner (engine/hip_runtime.{h,cpp})
 #   3. Single canonical ggml_type_index definition in engine/quant_format.h
-#   4. Zero-GPU transitive include isolation on engine/model_fit.h
-#      (and engine/model_memory_geometry.{h,cpp} + engine/model_fit.cpp when present)
+#   4. Zero-GPU transitive include isolation on engine/model_fit.{h,cpp},
+#      engine/engine_{options,config}.h, engine/model_memory_geometry.{h,cpp},
+#      and engine/scope_capture.{h,cpp}
 #
 # Pass --self-test to run built-in positive/negative self-checks.
 
@@ -31,27 +32,19 @@ SELF_TEST = "--self-test" in ARGS
 
 RAW_STR_START_RE = re.compile(r'(?:u8|u|U|L)?R"([^\s()\\]{0,16})\(')
 
-# Check 1: Metal bring-up owner + shrinking transitional allowlist
+# Check 1: Metal bring-up owner
 METAL_OWNERS = frozenset({"engine/metal_runtime.h", "engine/metal_runtime.mm"})
-METAL_TRANSITIONAL_ALLOWLIST = frozenset(
-    {
-        "engine/backend_metal.mm",
-    }
-)
+METAL_TRANSITIONAL_ALLOWLIST = frozenset()
 METAL_CREATE_PAT = re.compile(r"\b(?:macrdna_metal_ctx_create|MTLCreateSystemDefaultDevice)\b")
 
-# Check 2: HIP/CUDA bring-up owner + shrinking transitional allowlist
+# Check 2: HIP/CUDA bring-up owner
 HIP_OWNERS = frozenset({"engine/hip_runtime.h", "engine/hip_runtime.cpp"})
 NON_GPU_DLOPEN_ALLOWLIST = frozenset(
     {
         "engine/kokoro_g2p.cpp",  # dynamic lookup of libespeak-ng C API (non-GPU)
     }
 )
-HIP_TRANSITIONAL_ALLOWLIST = frozenset(
-    {
-        "engine/backend_hip.cpp",
-    }
-)
+HIP_TRANSITIONAL_ALLOWLIST = frozenset()
 HIP_DLOPEN_PAT = re.compile(r"\bdlopen\s*\(")
 HIP_MODLOAD_PAT = re.compile(r"\b(?:hipModuleLoadData|hipModuleLoad|cuModuleLoadData|cuModuleLoad)\b")
 
@@ -299,6 +292,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/engine_config.h",
         "engine/model_memory_geometry.h",
         "engine/model_memory_geometry.cpp",
+        "engine/scope_capture.h",
+        "engine/scope_capture.cpp",
     ):
         if (root / rel).is_file():
             errors.extend(walk_zero_gpu_includes(root, rel))

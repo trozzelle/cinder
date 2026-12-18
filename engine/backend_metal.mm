@@ -16,7 +16,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "artifact_paths.h"
 #include "backend.h"
 #include "backend_state_coordinator.h"
 #include "dflash2_model.h"
@@ -27,6 +26,7 @@
 #include "head_screen.h"
 #include "metal_quant_ops.h"
 #include "metal_residency.h"
+#include "metal_runtime.h"
 #include "model_memory_geometry.h"
 #include "model_weight_manifest.h"
 #include "mla_model.h"
@@ -36,11 +36,11 @@
 #include "rope_math.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
+#include "scope_capture.h"
 #include "scope_types.h"
 #include "kernels/metal_params.h"
 #include "vision_preprocess.h"
 #include <unordered_map>
-#include "metal_ops_embedded.inc"
 
 #include <algorithm>
 #include <cerrno>
@@ -49,14 +49,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <memory>
-#include <sstream>
 #include <string>
-#include <unistd.h>
-#include <unordered_set>
 #include <vector>
 
 namespace cinder {
@@ -151,163 +147,6 @@ struct SlotBatchSpec {
 		return SlotBatchSpec{0u, 0u, n_items, slot_ids, positions};
 	}
 };
-
-bool read_file_to_string(const std::string &path, std::string &out)
-{
-	std::ifstream ifs(path, std::ios::in | std::ios::binary);
-	if (!ifs.is_open())
-		return false;
-	std::ostringstream oss;
-	oss << ifs.rdbuf();
-	out = oss.str();
-	return !out.empty();
-}
-
-bool canonical_path_within_dir(const std::string &canonical_path,
-			       const std::string &canonical_root)
-{
-	if (canonical_root.empty() || canonical_path.empty())
-		return false;
-	if (canonical_root == "/")
-		return canonical_path[0] == '/';
-	return canonical_path.size() > canonical_root.size() &&
-	       canonical_path.compare(0u, canonical_root.size(), canonical_root) == 0 &&
-	       canonical_path[canonical_root.size()] == '/';
-}
-
-int inline_local_metal_includes_impl(const std::string &src,
-				     const std::string &canonical_file,
-				     const std::string &canonical_root,
-				     std::unordered_set<std::string> &active,
-				     std::string &out,
-				     uint32_t depth)
-{
-	if (depth >= 16u) {
-		std::fprintf(stderr,
-			     "MetalBackend: local #include nesting depth exceeded in '%s'\n",
-			     canonical_file.c_str());
-		return -ELOOP;
-	}
-	const size_t slash = canonical_file.find_last_of('/');
-	const std::string dir = (slash != std::string::npos)
-				? canonical_file.substr(0u, slash + 1u)
-				: std::string{};
-	out.clear();
-	out.reserve(src.size());
-
-	size_t pos = 0u;
-	while (pos < src.size()) {
-		const size_t nl = src.find('\n', pos);
-		const size_t line_end = (nl == std::string::npos) ? src.size() : nl;
-		const std::string line = src.substr(pos, line_end - pos);
-
-		size_t i = 0u;
-		while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
-			i++;
-		bool inlined = false;
-		static constexpr const char kInc[] = "#include";
-		if (line.compare(i, sizeof(kInc) - 1u, kInc) == 0) {
-			size_t j = i + sizeof(kInc) - 1u;
-			while (j < line.size() && (line[j] == ' ' || line[j] == '\t'))
-				j++;
-			if (j < line.size() && line[j] == '"') {
-				const size_t q_end = line.find('"', j + 1u);
-				if (q_end == std::string::npos) {
-					std::fprintf(stderr,
-						     "MetalBackend: malformed #include directive in '%s'\n",
-						     canonical_file.c_str());
-					return -EINVAL;
-				}
-				const std::string rel = line.substr(j + 1u, q_end - j - 1u);
-				if (rel.empty() || rel[0] == '/') {
-					std::fprintf(stderr,
-						     "MetalBackend: rejected empty or absolute #include \"%s\" in '%s'\n",
-						     rel.c_str(), canonical_file.c_str());
-					return -EACCES;
-				}
-				const std::string candidate = dir + rel;
-				char resolved[PATH_MAX];
-				if (::realpath(candidate.c_str(), resolved) == nullptr) {
-					std::fprintf(stderr,
-						     "MetalBackend: cannot resolve local #include \"%s\" from '%s'\n",
-						     rel.c_str(), canonical_file.c_str());
-					return -ENOENT;
-				}
-				const std::string canonical_inc(resolved);
-				if (!canonical_path_within_dir(canonical_inc, canonical_root)) {
-					std::fprintf(stderr,
-						     "MetalBackend: local #include \"%s\" escapes kernel root '%s'\n",
-						     rel.c_str(), canonical_root.c_str());
-					return -EACCES;
-				}
-				if (active.find(canonical_inc) != active.end()) {
-					std::fprintf(stderr,
-						     "MetalBackend: cyclic local #include \"%s\" in '%s'\n",
-						     rel.c_str(), canonical_file.c_str());
-					return -ELOOP;
-				}
-				std::string inc_src;
-				if (!read_file_to_string(canonical_inc, inc_src)) {
-					std::fprintf(stderr,
-						     "MetalBackend: failed reading local #include '%s'\n",
-						     canonical_inc.c_str());
-					return -ENOENT;
-				}
-				active.insert(canonical_inc);
-				std::string inc_expanded;
-				int rc = inline_local_metal_includes_impl(inc_src, canonical_inc,
-									  canonical_root, active,
-									  inc_expanded, depth + 1u);
-				active.erase(canonical_inc);
-				if (rc != 0)
-					return rc;
-				out.append(inc_expanded);
-				if (!out.empty() && out.back() != '\n')
-					out.push_back('\n');
-				inlined = true;
-			}
-		}
-		if (!inlined) {
-			out.append(line);
-			if (nl != std::string::npos)
-				out.push_back('\n');
-		}
-		if (nl == std::string::npos)
-			break;
-		pos = nl + 1u;
-	}
-	return 0;
-}
-
-int inline_local_metal_includes(const std::string &src,
-				const std::string &source_path,
-				std::string &out)
-{
-	char resolved[PATH_MAX];
-	if (::realpath(source_path.c_str(), resolved) == nullptr) {
-		std::fprintf(stderr,
-			     "MetalBackend: cannot resolve kernel source path '%s'\n",
-			     source_path.c_str());
-		return -ENOENT;
-	}
-	const std::string canonical_src(resolved);
-	const size_t slash = canonical_src.find_last_of('/');
-	const std::string canonical_root =
-		(slash == std::string::npos) ? std::string{}
-		: (slash == 0u) ? std::string("/")
-		: canonical_src.substr(0u, slash);
-	if (canonical_root.empty())
-		return -EINVAL;
-	std::unordered_set<std::string> active;
-	active.insert(canonical_src);
-	return inline_local_metal_includes_impl(src, canonical_src, canonical_root, active, out, 0u);
-}
-
-bool ends_with(const std::string &s, const char *suffix)
-{
-	const size_t n = std::strlen(suffix);
-	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
-}
 
 /* -------------------------------------------------------------------------- */
 /* Metal weight & state structs                                               */
@@ -854,70 +693,42 @@ public:
 
 	~MetalBackend() override
 	{
-		(void)sync();
+		if (rt_.ready())
+			(void)sync();
 		@autoreleasepool {
 			clear_state();
 			clear_scratch();
 			clear_weights();
 			free_buf(dummy_buf_);
-			residency_.shutdown();
 			release_pipelines();
-			if (library_ != nil) {
-				[library_ release];
-				library_ = nil;
-			}
-			if (metal4_library_ != nil) {
-				[metal4_library_ release];
-				metal4_library_ = nil;
-			}
-			if (queue_ != nil) {
-				[queue_ release];
-				queue_ = nil;
-			}
-			if (device_ != nil) {
-				[device_ release];
-				device_ = nil;
-			}
+			device_ = nil;
+			queue_ = nil;
+			library_ = nil;
+			metal4_library_ = nil;
 		}
-		if (owns_mctx_ && mctx_) {
-			macrdna_metal_ctx_destroy(mctx_);
-			mctx_ = nullptr;
-		}
+		rt_.shutdown();
 	}
 
 	int init(macrdna_metal_ctx_t *mctx)
 	{
-		if (mctx) {
-			mctx_      = mctx;
-			owns_mctx_ = false;
-		} else {
-			int rc = macrdna_metal_ctx_create(&mctx_);
-			if (rc != 0 || !mctx_)
-				return rc != 0 ? rc : -ENODEV;
-			owns_mctx_ = true;
+		MetalRuntimeConfig rcfg{};
+		rcfg.borrowed_mctx = mctx;
+		rcfg.residency_label = "cinder.metal";
+		rcfg.load_metal4_library = true;
+		std::string rerr;
+		int rc = rt_.init(rcfg, &rerr);
+		if (rc != 0) {
+			if (!rerr.empty())
+				std::fprintf(stderr, "MetalBackend: %s\n", rerr.c_str());
+			return rc;
 		}
 
-		struct macrdna_metal_device_info dinfo;
-		std::memset(&dinfo, 0, sizeof(dinfo));
-		if (macrdna_metal_get_device_info(mctx_, &dinfo) == 0) {
-			recommended_working_set_bytes_ = dinfo.recommended_max_working_set_bytes;
-			max_buffer_length_             = dinfo.max_buffer_length;
-		}
-		if (dinfo.name[0] != '\0')
-			device_name_ = dinfo.name;
-		else
-			device_name_ = "Apple Silicon Metal";
-
-		void *raw_dev   = macrdna_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
-		if (!raw_dev || !raw_queue)
-			return -ENODEV;
-
-		int rc = 0;
 		@autoreleasepool {
-			device_ = [static_cast<id<MTLDevice>>(raw_dev) retain];
-			queue_  = [static_cast<id<MTLCommandQueue>>(raw_queue) retain];
-			residency_.init(device_, queue_, "cinder.metal");
+			device_ = rt_.device();
+			queue_ = rt_.queue();
+			library_ = rt_.library();
+			metal4_library_ = rt_.metal4_library();
+			metal4_status_ = rt_.metal4_status();
 
 			dummy_buf_ = alloc_zero_buf(64u);
 			if (dummy_buf_ == nil)
@@ -934,9 +745,18 @@ public:
 	}
 
 	BackendKind kind() const override { return BackendKind::Metal; }
-	std::string device_name() const override { return device_name_; }
-	uint64_t recommended_working_set_bytes() const override { return recommended_working_set_bytes_; }
-	uint64_t max_buffer_length() const override { return max_buffer_length_; }
+	std::string device_name() const override
+	{
+		return rt_.device_name();
+	}
+	uint64_t recommended_working_set_bytes() const override
+	{
+		return rt_.recommended_max_working_set_bytes();
+	}
+	uint64_t max_buffer_length() const override
+	{
+		return rt_.max_buffer_length();
+	}
 	MoeCacheStats moe_cache_stats() const override
 	{
 		return moe_cache_.stats();
@@ -1222,7 +1042,7 @@ public:
 				if (manifest.tied_lm_head && token_embd_.valid()) {
 					lm_head_ = token_embd_;
 					lm_head_.retain_buffers();
-					residency_.track_weight(lm_head_);
+					rt_.residency().track_weight(lm_head_);
 				} else if (manifest.has_lm_head && manifest.lm_head) {
 					rc = upload_matrix_weight(*manifest.lm_head, lm_head_);
 					if (rc != 0)
@@ -1444,7 +1264,7 @@ public:
 			}
 
 			stage_head_screen(manifest, gguf);
-			residency_.commit_if_dirty();
+			rt_.residency().commit_if_dirty();
 			return 0;
 
 		fail:
@@ -1491,7 +1311,7 @@ public:
 			if (sync_rc != 0)
 				return sync_rc;
 		}
-		residency_.commit_if_dirty();
+		rt_.residency().commit_if_dirty();
 		return 0;
 	}
 
@@ -3420,7 +3240,7 @@ public:
 		e3_tap_layers_.clear();
 		e3_stage_rows_ = 0u;
 		d2_restart(0u);
-		residency_.commit_if_dirty();
+		rt_.residency().commit_if_dirty();
 		return 0;
 	}
 
@@ -3656,7 +3476,7 @@ public:
 						mt.rank = t.rank;
 						mt.base_scale = t.base_scale;
 						mt.a_buf = [shared_a retain];
-						residency_.track(mt.a_buf);
+						rt_.residency().track(mt.a_buf);
 						mt.b_buf = upload_raw_buf(
 							t.b_f16.data() +
 								static_cast<size_t>(sl.row_off) *
@@ -3740,7 +3560,7 @@ public:
 			if (rc != 0)
 				return rc;
 		}
-		residency_.commit_if_dirty();
+		rt_.residency().commit_if_dirty();
 		return 0;
 	}
 
@@ -5419,24 +5239,10 @@ private:
 	{
 		if (lib == nil)
 			return nil;
-		NSString *name = [NSString stringWithUTF8String:fn_name];
-		id<MTLFunction> fn = [lib newFunctionWithName:name];
-		if (fn == nil) {
-			if (!quiet)
-				std::fprintf(stderr,
-				             "MetalBackend: kernel function '%s' not found\n",
-				             fn_name);
-			return nil;
-		}
-		NSError *err = nil;
-		id<MTLComputePipelineState> pso =
-			[device_ newComputePipelineStateWithFunction:fn error:&err];
-		[fn release];
-		if (pso == nil && !quiet) {
-			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
-						      : "unknown error";
-			std::fprintf(stderr, "MetalBackend: PSO '%s' failed: %s\n", fn_name, desc);
-		}
+		std::string err;
+		id<MTLComputePipelineState> pso = rt_.new_pso(lib, fn_name, quiet ? nullptr : &err);
+		if (pso == nil && !quiet && !err.empty())
+			std::fprintf(stderr, "MetalBackend: %s\n", err.c_str());
 		return pso;
 	}
 
@@ -5493,89 +5299,8 @@ private:
 		return true;
 	}
 
-	int load_metallib_file(const std::string &path)
-	{
-		NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
-		if (ns_path == nil)
-			return -EINVAL;
-		NSURL *url = [NSURL fileURLWithPath:ns_path];
-		if (url == nil)
-			return -EINVAL;
-		NSError *err = nil;
-		library_ = [device_ newLibraryWithURL:url error:&err];
-		if (library_ == nil) {
-			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
-						      : "metallib load failed";
-			std::fprintf(stderr, "MetalBackend: loading %s failed: %s\n",
-				     path.c_str(), desc);
-			return -EINVAL;
-		}
-		return 0;
-	}
-
-	int compile_msl_source(const std::string &src, const std::string &label)
-	{
-		NSString *ns_src = [NSString stringWithUTF8String:src.c_str()];
-		if (ns_src == nil)
-			return -EINVAL;
-		NSError *err = nil;
-		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-		opts.languageVersion = MTLLanguageVersion3_1;
-		library_ = [device_ newLibraryWithSource:ns_src options:opts error:&err];
-		[opts release];
-		if (library_ == nil) {
-			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
-						      : "Metal library compile failed";
-			std::fprintf(stderr, "MetalBackend: compiling %s failed:\n%s\n",
-				     label.c_str(), desc);
-			return -EINVAL;
-		}
-		return 0;
-	}
-
 	int compile_pipelines()
 	{
-		int rc = -ENOENT;
-		const char *env_path = std::getenv("CINDER_METAL_KERNELS_PATH");
-		if (env_path && env_path[0] != '\0') {
-			std::string p(env_path);
-			if (ends_with(p, ".metallib")) {
-				rc = load_metallib_file(p);
-			} else {
-				std::string src;
-				if (!read_file_to_string(p, src)) {
-					std::fprintf(stderr,
-						     "MetalBackend: failed reading CINDER_METAL_KERNELS_PATH '%s'\n",
-						     p.c_str());
-					return -ENOENT;
-				}
-				std::string expanded;
-				rc = inline_local_metal_includes(src, p, expanded);
-				if (rc == 0)
-					rc = compile_msl_source(expanded, p);
-			}
-			if (rc != 0)
-				return rc;
-		} else {
-			/* 1. Try precompiled .metallib relative to executable */
-			for (const auto &p : engine::metallib_candidates(engine::executable_dir(),
-									"metal_ops.metallib")) {
-				if (access(p.c_str(), R_OK) == 0 && load_metallib_file(p) == 0) {
-					rc = 0;
-					break;
-				}
-			}
-			/* 2. Fallback to compiled-in MSL source (CWD-independent) */
-			if (rc != 0) {
-				std::string embedded(
-					reinterpret_cast<const char *>(kEmbeddedMetalOpsSource),
-					sizeof(kEmbeddedMetalOpsSource) - 1u);
-				rc = compile_msl_source(embedded, "<embedded metal_ops.metal>");
-				if (rc != 0)
-					return rc;
-			}
-		}
-
 		for (const auto &spec : pso_table()) {
 			this->*(spec.slot) = make_pso(spec.name);
 			if (this->*(spec.slot) == nil) {
@@ -5584,15 +5309,14 @@ private:
 			}
 		}
 
-		load_metal4_library();
-		rc = quant_reg_.init_pipelines(device_, library_, metal4_library_);
+		int rc = quant_reg_.init_pipelines(device_, library_, metal4_library_);
 		if (rc == 0 && metal4_library_ != nil && !load_metal4_flash_pipelines())
 			rc = -EINVAL;
 		if (rc != 0 && metal4_library_ != nil) {
 			/* A companion library that does not match this build must not disable the backend. */
 			release_metal4_flash_pipelines();
-			metal4_status_ = "companion library rejected (incomplete or mismatched kernels)";
-			[metal4_library_ release];
+			metal4_status_ =
+				"companion library rejected (incomplete or mismatched kernels)";
 			metal4_library_ = nil;
 			rc = quant_reg_.init_pipelines(device_, library_, nil);
 		}
@@ -5602,68 +5326,6 @@ private:
 		}
 
 		return 0;
-	}
-
-	/*
-	 * Optional Metal 4 companion library (metal4_ops.metallib, -std=metal4.0) with the
-	 * MetalPerformancePrimitives matmul2d kernels. Only attempted on macOS 26+ with an
-	 * Apple10-class GPU; uses CINDER_METAL4_METALLIB exclusively when set, otherwise
-	 * probes locations derived from the executable directory (never the working
-	 * directory). A missing or unloadable library is not an error: the registry falls
-	 * back to Metal 3.1 simdgroup_matrix kernels and set_matmul_path(Mpp) reports
-	 * -ENOTSUP with metal4_status_.
-	 */
-	void load_metal4_library()
-	{
-		metal4_library_ = nil;
-		metal4_status_.clear();
-#if defined(__MAC_26_0)
-		if (@available(macOS 26.0, *)) {
-			if (![device_ supportsFamily:MTLGPUFamilyApple10]) {
-				metal4_status_ = "GPU does not support MTLGPUFamilyApple10";
-				return;
-			}
-		} else {
-			metal4_status_ = "requires macOS 26 or newer";
-			return;
-		}
-#else
-		metal4_status_ = "built with macOS SDK older than 26.0";
-		return;
-#endif
-
-		/* An explicit CINDER_METAL4_METALLIB is the only candidate: a bad path is reported, never
-		 * silently replaced by a library found elsewhere. */
-		std::vector<std::string> candidates;
-		const char *env_path = std::getenv("CINDER_METAL4_METALLIB");
-		const bool explicit_path = env_path && env_path[0] != '\0';
-		if (explicit_path)
-			candidates.emplace_back(env_path);
-		else
-			candidates = engine::metallib_candidates(engine::executable_dir(),
-								 "metal4_ops.metallib");
-
-		for (const std::string &path : candidates) {
-			if (access(path.c_str(), R_OK) != 0) {
-				if (explicit_path)
-					metal4_status_ = "CINDER_METAL4_METALLIB '" + path + "' is not readable";
-				continue;
-			}
-			NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
-			NSURL *url = (ns_path != nil) ? [NSURL fileURLWithPath:ns_path] : nil;
-			if (url == nil)
-				continue;
-			NSError *err = nil;
-			id<MTLLibrary> lib = [device_ newLibraryWithURL:url error:&err];
-			if (lib != nil) {
-				metal4_library_ = lib;
-				return;
-			}
-			metal4_status_ = "loading " + path + " failed: " +
-					 (err != nil ? [[err localizedDescription] UTF8String] : "unknown error");
-		}
-		if (metal4_status_.empty())
-			metal4_status_ = "metal4_ops.metallib not found";
 	}
 
 	void release_pipelines()
@@ -5687,7 +5349,7 @@ private:
 		id<MTLBuffer> buf = [device_ newBufferWithLength:static_cast<NSUInteger>(bytes)
 							options:MTLResourceStorageModeShared];
 		if (buf != nil)
-			residency_.track(buf);
+			rt_.residency().track(buf);
 		return buf;
 	}
 
@@ -5713,7 +5375,7 @@ private:
 	{
 		id<MTLBuffer> buf = upload_transient_buf(data, bytes);
 		if (buf != nil)
-			residency_.track(buf);
+			rt_.residency().track(buf);
 		return buf;
 	}
 
@@ -5853,7 +5515,7 @@ private:
 				    off == shared_off && bytes == shared_bytes) {
 					/* Share auxiliary input vector (e.g., EXL3 suh [K]) with balanced retain. */
 					buf = [shared_in retain];
-					residency_.track(buf);
+					rt_.residency().track(buf);
 				} else {
 					buf = upload_raw_buf(pl.data + off, bytes);
 					if (buf == nil) {
@@ -6103,19 +5765,19 @@ private:
 
 	void free_buf(id<MTLBuffer> &buf)
 	{
-		residency_.untrack(buf);
+		rt_.residency().untrack(buf);
 		cinder::release_buf(buf);
 	}
 
 	void free_weight(MetalWeight &w)
 	{
-		residency_.untrack_weight(w);
+		rt_.residency().untrack_weight(w);
 		w.release();
 	}
 
 	void free_expert_weight(MetalExpertWeight &w)
 	{
-		residency_.untrack_expert_weight(w);
+		rt_.residency().untrack_expert_weight(w);
 		w.release();
 	}
 
@@ -7813,8 +7475,8 @@ private:
 	void free_lora_adapter(MetalLoraAdapter &ad)
 	{
 		for (MetalLoraTarget &mt : ad.targets) {
-			residency_.untrack(mt.a_buf);
-			residency_.untrack(mt.b_buf);
+			rt_.residency().untrack(mt.a_buf);
+			rt_.residency().untrack(mt.b_buf);
 			mt.release();
 		}
 		ad.targets.clear();
@@ -9295,7 +8957,7 @@ private:
 
 	void commit_cb(id<MTLCommandBuffer> cb)
 	{
-		residency_.commit_if_dirty();
+		rt_.residency().commit_if_dirty();
 		[cb commit];
 		track_cb(cb);
 	}
@@ -13948,7 +13610,7 @@ private:
 				    (new_v_pool_bytes == 0u
 				             ? (st.v_pool != nil)
 				             : (new_v_pool_bytes < st.v_pool_bytes))) {
-					residency_.commit_if_dirty();
+					rt_.residency().commit_if_dirty();
 					return -EINVAL;
 				}
 
@@ -13959,7 +13621,7 @@ private:
 				if (new_k == nil || (new_v_pool_bytes > 0u && new_v == nil)) {
 					free_buf(new_k);
 					free_buf(new_v);
-					residency_.commit_if_dirty();
+					rt_.residency().commit_if_dirty();
 					return -ENOMEM;
 				}
 
@@ -13995,7 +13657,7 @@ private:
 				}
 				st.kv_cap_blocks = new_num_blocks;
 			}
-			residency_.commit_if_dirty();
+			rt_.residency().commit_if_dirty();
 		}
 		return 0;
 	}
@@ -14458,42 +14120,7 @@ private:
 
 	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
 	{
-		const uint32_t L = cfg_.n_layers;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
-			const uint32_t wk = std::max<uint32_t>(1u, cfg_.hc_mult);
-			cap.write_k = wk;
-			if (cap.writes.size() != static_cast<size_t>(L) * wk)
-				cap.writes.assign(static_cast<size_t>(L) * wk, 0.0f);
-			if (cap.shares.size() != L)
-				cap.shares.assign(L, 0.0f);
-			if (cfg_.has_mhc()) {
-				cap.read_k = cfg_.hc_mult;
-				if (cap.reads.size() != static_cast<size_t>(L) * cfg_.hc_mult)
-					cap.reads.assign(static_cast<size_t>(L) * cfg_.hc_mult, 0.0f);
-			} else {
-				cap.read_k = 0u;
-				cap.reads.clear();
-			}
-		}
-		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
-			const uint32_t l_moe = cfg_.moe_layer_count(L);
-			const uint32_t k     = cfg_.n_experts_used;
-			cap.n_moe_layers     = l_moe;
-			cap.expert_k         = k;
-			const size_t tot     = static_cast<size_t>(l_moe) * k;
-			if (cap.expert_ids.size() != tot)
-				cap.expert_ids.assign(tot, 0u);
-			if (cap.expert_shares.size() != tot)
-				cap.expert_shares.assign(tot, 0u);
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			const size_t n_lens = plan.lens_layers.size();
-			const size_t rdim   = cfg_.residual_dim();
-			if (cap.lens_hidden.size() != n_lens * rdim)
-				cap.lens_hidden.assign(n_lens * rdim, 0.0f);
-			if (cap.lens_captured.size() != n_lens)
-				cap.lens_captured.assign(n_lens, 0u);
-		}
+		scope::prepare_capture(scope::transformer_capture_geometry(cfg_), plan, cap);
 	}
 
 	void scope_prepare_step(uint32_t n_tokens, bool batched) const
@@ -14614,34 +14241,17 @@ private:
 		const uint32_t moe_idx = cfg_.moe_layer_index(layer);
 		if (moe_idx == 0xFFFFFFFFu)
 			return;
-		const uint32_t top_k   = cfg_.n_experts_used;
+		const uint32_t top_k = cfg_.n_experts_used;
 		for_each_scope_token(n_tokens, batched,
-				     [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
-			if ((plan.flags & scope::kScopeCaptureRouting) == 0u ||
-			    moe_idx >= cap.n_moe_layers || cap.expert_k != top_k)
-				return;
-			const size_t src_off = static_cast<size_t>(t) * top_k;
-			const size_t dst_off = static_cast<size_t>(moe_idx) * top_k;
-			if (dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
-				return;
-			double sum_w = 0.0;
-			for (uint32_t k = 0u; k < top_k; k++) {
-				const float w = exp_weights[src_off + k];
-				if (std::isfinite(w) && w > 0.0f)
-					sum_w += static_cast<double>(w);
-			}
-			for (uint32_t k = 0u; k < top_k; k++) {
-				const int32_t eid = exp_ids[src_off + k];
-				cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
-				const float w = exp_weights[src_off + k];
-				if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
-					const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
-					cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
-				} else {
-					cap.expert_shares[dst_off + k] = 0u;
-				}
-			}
-		});
+		                     [&](uint32_t t, const scope::ScopePlan &plan,
+		                         scope::ScopeStepCapture &cap) {
+					     if ((plan.flags & scope::kScopeCaptureRouting) == 0u)
+						     return;
+					     const size_t src_off = static_cast<size_t>(t) * top_k;
+					     scope::record_routing(moe_idx, top_k,
+			                                           exp_ids + src_off,
+			                                           exp_weights + src_off, cap);
+				     });
 	}
 
 	void scope_record_writes_and_lens(uint32_t layer,
@@ -14655,65 +14265,32 @@ private:
 		const uint32_t d       = cfg_.d_model;
 		const uint32_t mult    = std::max<uint32_t>(1u, cfg_.hc_mult);
 		const uint32_t res_dim = cfg_.residual_dim();
-		for_each_scope_token(n_tokens, batched,
-				     [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
-			const float *after = h_after_all + static_cast<size_t>(t) * res_dim;
-			if ((plan.flags & scope::kScopeCaptureWrites) != 0u &&
-			    h_before.size() >= static_cast<size_t>(t + 1u) * res_dim &&
-			    cap.write_k == mult &&
-			    static_cast<size_t>(layer + 1u) * mult <= cap.writes.size() &&
-			    layer < cap.shares.size()) {
-				const float *before = h_before.data() + static_cast<size_t>(t) * res_dim;
-				double total_delta_sq = 0.0;
-				double total_base_sq  = 0.0;
-				for (uint32_t s = 0u; s < mult; s++) {
-					double s_delta_sq = 0.0;
-					const size_t s_off = static_cast<size_t>(s) * d;
-					for (uint32_t i = 0u; i < d; i++) {
-						const double b = static_cast<double>(before[s_off + i]);
-						const double diff = static_cast<double>(after[s_off + i]) - b;
-						s_delta_sq    += diff * diff;
-						total_base_sq += b * b;
-					}
-					total_delta_sq += s_delta_sq;
-					cap.writes[static_cast<size_t>(layer) * mult + s] =
-						static_cast<float>(std::sqrt(s_delta_sq));
-				}
-				if (layer == 0u) {
-					cap.shares[layer] = 0.0f;
-				} else {
-					const double denom = std::max(std::sqrt(total_base_sq), 1e-12);
-					cap.shares[layer]  = static_cast<float>(std::sqrt(total_delta_sq) / denom);
-				}
-			}
-			if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-				auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), layer);
-				if (it != plan.lens_layers.end() && *it == layer) {
-					const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
-					if (slot_idx < cap.lens_captured.size() &&
-					    (slot_idx + 1u) * res_dim <= cap.lens_hidden.size()) {
-						std::memcpy(cap.lens_hidden.data() + slot_idx * res_dim,
-							    after, static_cast<size_t>(res_dim) * sizeof(float));
-						cap.lens_captured[slot_idx] = 1u;
-					}
-				}
-			}
-		});
+		for_each_scope_token(
+			n_tokens, batched,
+			[&](uint32_t t, const scope::ScopePlan &plan,
+		            scope::ScopeStepCapture &cap) {
+				const float *after = h_after_all + static_cast<size_t>(t) * res_dim;
+				const float *before =
+					(h_before.size() >= static_cast<size_t>(t + 1u) * res_dim)
+						? (h_before.data() +
+			                           static_cast<size_t>(t) * res_dim)
+						: nullptr;
+				scope::record_writes_and_lens_row(layer, d, mult,
+			                                          /*reset_delta_from_zero=*/false,
+			                                          before, after, plan, cap);
+			});
 	}
 
 	/* ------------------------------------------------------------------ */
 	/* Member fields                                                      */
 	/* ------------------------------------------------------------------ */
 
-	macrdna_metal_ctx_t               *mctx_         = nullptr;
-	bool                              owns_mctx_    = false;
-	std::string                       device_name_;
-	uint64_t                          recommended_working_set_bytes_ = 0u;
-	uint64_t                          max_buffer_length_             = 0u;
+	MetalRuntime rt_;
 	const ModelStore                 *active_store_ = nullptr;
 	std::vector<uint8_t>              upload_scratch_;
 	std::vector<std::vector<uint8_t>> plane_scratch_;
 
+	/* Non-owning cached Metal handles owned by rt_. */
 	id<MTLDevice>                     device_        = nil;
 	id<MTLCommandQueue>               queue_         = nil;
 	id<MTLLibrary>                    library_       = nil;
@@ -15211,7 +14788,7 @@ private:
 		size_t bytes = 0u;
 		if (__builtin_mul_overflow(v.size(), sizeof(float), &bytes))
 			return -EINVAL;
-		if (max_buffer_length_ > 0u && bytes > max_buffer_length_)
+		if (max_buffer_length() > 0u && bytes > max_buffer_length())
 			return -ENOMEM;
 		id<MTLBuffer> buf = upload_raw_buf(v.data(), bytes);
 		if (buf == nil)
@@ -15228,7 +14805,7 @@ private:
 		if (__builtin_mul_overflow(rows, cols, &elems) ||
 		    __builtin_mul_overflow(elems, sizeof(uint16_t), &bytes))
 			return -EINVAL;
-		if (max_buffer_length_ > 0u && bytes > max_buffer_length_)
+		if (max_buffer_length() > 0u && bytes > max_buffer_length())
 			return -ENOMEM;
 		id<MTLBuffer> buf = alloc_shared_buf(bytes);
 		if (buf == nil)
@@ -15346,7 +14923,7 @@ private:
 			return -ERANGE;
 
 		const size_t new_bytes = static_cast<size_t>(new_cap) * e3_.kv_dim * sizeof(float);
-		if (max_buffer_length_ > 0u && new_bytes > max_buffer_length_)
+		if (max_buffer_length() > 0u && new_bytes > max_buffer_length())
 			return -ENOMEM;
 		const size_t L = e3_.layers.size();
 		std::vector<id<MTLBuffer>> new_k(L, nil);
@@ -15404,8 +14981,8 @@ private:
 		}
 		const size_t tok_bytes = static_cast<size_t>(new_cap) * sizeof(int32_t);
 		const size_t lg_bytes = static_cast<size_t>(new_cap) * e3_.DV * sizeof(float);
-		if (max_buffer_length_ > 0u &&
-		    (tok_bytes > max_buffer_length_ || lg_bytes > max_buffer_length_))
+		if (max_buffer_length() > 0u &&
+		    (tok_bytes > max_buffer_length() || lg_bytes > max_buffer_length()))
 			return -ENOMEM;
 		id<MTLBuffer> new_out_tok = alloc_shared_buf(tok_bytes);
 		id<MTLBuffer> new_logits = alloc_shared_buf(lg_bytes);
@@ -15429,7 +15006,7 @@ private:
 		                    cfg_.d_model * sizeof(float);
 		if (e3_stage_buf_ != nil && need <= e3_stage_cap_bytes_)
 			return 0;
-		if (max_buffer_length_ > 0u && need > max_buffer_length_)
+		if (max_buffer_length() > 0u && need > max_buffer_length())
 			return -ENOMEM;
 		int rc = sync();
 		if (rc != 0)
@@ -15911,7 +15488,7 @@ private:
 			rc = e3_upload_f32(w.norm_w, H, m.norm_w);
 		if (rc == 0 && !w.d2t_target_ids.empty()) {
 			const size_t d2t_bytes = w.d2t_target_ids.size() * sizeof(int32_t);
-			if (max_buffer_length_ > 0u && d2t_bytes > max_buffer_length_)
+			if (max_buffer_length() > 0u && d2t_bytes > max_buffer_length())
 				rc = -ENOMEM;
 			else {
 				m.d2t_dev = upload_raw_buf(w.d2t_target_ids.data(), d2t_bytes);
@@ -15923,7 +15500,7 @@ private:
 			return fail(rc, "EAGLE-3: uploading fc / norm / d2t weights failed");
 
 		const size_t kv_bytes = static_cast<size_t>(m.kv_cap) * m.kv_dim * sizeof(float);
-		if (max_buffer_length_ > 0u && kv_bytes > max_buffer_length_)
+		if (max_buffer_length() > 0u && kv_bytes > max_buffer_length())
 			return fail(-ENOMEM, "EAGLE-3 KV cache exceeds max_buffer_length");
 
 		m.layers.resize(c.num_hidden_layers);
@@ -16014,7 +15591,7 @@ private:
 			{&m.logits_steps, static_cast<size_t>(m.draft_cap) * DV * fsz},
 		};
 		for (const Scratch &s : scratch) {
-			if (max_buffer_length_ > 0u && s.bytes > max_buffer_length_)
+			if (max_buffer_length() > 0u && s.bytes > max_buffer_length())
 				return fail(-ENOMEM, "EAGLE-3 scratch exceeds max_buffer_length");
 			*s.slot = alloc_shared_buf(s.bytes);
 			if (*s.slot == nil)
@@ -16025,8 +15602,7 @@ private:
 		return 0;
 	}
 
-	/* MTLResidencySet tracker and exact HeadScreen state & scratch */
-	MetalResidencyTracker residency_;
+	/* Exact HeadScreen state & scratch */
 	static constexpr uint32_t kHeadScreenHotBlocks = 16u;
 	static constexpr uint32_t kHeadScreenMinVocab  = 65536u;
 	HeadScreenMode head_screen_mode_  = HeadScreenMode::Auto;
@@ -16168,7 +15744,7 @@ private:
 			return;
 
 		const uint64_t est_bytes = static_cast<uint64_t>(hs.total_device_bytes());
-		const uint64_t total_b   = recommended_working_set_bytes_;
+		const uint64_t total_b = recommended_working_set_bytes();
 		const bool     have_info = (total_b > 0u);
 		if (!have_info && head_screen_mode_ != HeadScreenMode::On)
 			return;
@@ -16202,7 +15778,7 @@ private:
 				return;
 			}
 			head_screen_ready_ = true;
-			residency_.commit_if_dirty();
+			rt_.residency().commit_if_dirty();
 		}
 	}
 
@@ -16239,7 +15815,7 @@ private:
 		if (__builtin_mul_overflow(rows, cols, &elems) ||
 		    __builtin_mul_overflow(elems, sizeof(uint16_t), &bytes))
 			return -EINVAL;
-		if (max_buffer_length_ > 0u && bytes > max_buffer_length_)
+		if (max_buffer_length() > 0u && bytes > max_buffer_length())
 			return -ENOMEM;
 		id<MTLBuffer> buf = alloc_shared_buf(bytes);
 		if (buf == nil)
@@ -16320,7 +15896,7 @@ private:
 		for (id<MTLBuffer> *p : scratch_ptrs)
 			free_buf(*p);
 		m = MetalDflash2{};
-		residency_.commit_if_dirty();
+		rt_.residency().commit_if_dirty();
 	}
 
 	void clear_dflash2()
@@ -16332,7 +15908,7 @@ private:
 		d2_stage_pos_ = 0u;
 		d2_tap_layers_.clear();
 		d2_restart(0u);
-		residency_.commit_if_dirty();
+		rt_.residency().commit_if_dirty();
 	}
 
 	int build_dflash2_head(const std::vector<float> &lm_head, uint32_t V, uint32_t H,
@@ -16663,7 +16239,7 @@ private:
 		if (d2_stage_buf_ == nil)
 			return -ENOMEM;
 		d2_stage_cap_bytes_ = need;
-		residency_.commit_if_dirty();
+		rt_.residency().commit_if_dirty();
 		return 0;
 	}
 

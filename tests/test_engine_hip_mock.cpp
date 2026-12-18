@@ -15661,6 +15661,7 @@ void test_hip_same_gpu_mtp_engine(const std::string &mock_lib_path,
 	std::string err;
 	size_t      one_backend_h2d     = 0u;
 	int         one_backend_mallocs = 0;
+	int one_backend_get_fn = 0;
 	reset_state();
 	{
 		DualGpuEngine eng;
@@ -15670,6 +15671,7 @@ void test_hip_same_gpu_mtp_engine(const std::string &mock_lib_path,
 		CHECK(st->active_allocs > 0);
 		one_backend_h2d     = st->h2d_memcpy_bytes;
 		one_backend_mallocs = st->malloc_count;
+		one_backend_get_fn = st->get_fn_calls;
 
 		std::vector<int32_t> prompt;
 		for (int32_t t = 5; t < 13; t++)
@@ -15690,11 +15692,13 @@ void test_hip_same_gpu_mtp_engine(const std::string &mock_lib_path,
 		DualGpuEngine eng;
 		CHECK(eng.init(sep, &err) == 0);
 		mock_hip_state *st = get_state();
-		CHECK_EQ(st->module_load_count, 2);
+		CHECK_EQ(st->module_load_count, 1);
+		CHECK(st->get_fn_calls > one_backend_get_fn);
 		CHECK(st->h2d_memcpy_bytes > one_backend_h2d);
 		CHECK(st->malloc_count > one_backend_mallocs);
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->module_unload_count, 1);
 }
 
 /*
@@ -21623,6 +21627,43 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(eng_tight.init(tight, &err) == -ENOMEM);
 		CHECK(!err.empty());
 		CHECK(err.find("shared HIP VRAM budget") != std::string::npos);
+	}
+
+	/* 23. probe_hip_device_vram online/offline & upload_raw_dev_rc drain on failed H2D sync */
+	{
+		reset_state();
+		uint64_t total_b = 123u;
+		uint64_t free_b = 456u;
+		CHECK(probe_hip_device_vram(mock_lib_path, total_b, free_b));
+		CHECK_EQ(total_b, 0u);
+		CHECK_EQ(free_b, 0u);
+
+		constexpr uint64_t kTestVramBytes = 8ull * 1024ull * 1024ull * 1024ull;
+		get_state()->total_vram_bytes = kTestVramBytes;
+		CHECK(probe_hip_device_vram(mock_lib_path, total_b, free_b));
+		CHECK_EQ(total_b, kTestVramBytes);
+
+		get_state()->device_count = 0;
+		CHECK(!probe_hip_device_vram(mock_lib_path, total_b, free_b));
+		CHECK_EQ(total_b, 0u);
+		CHECK_EQ(free_b, 0u);
+
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+		CHECK(hip != nullptr);
+		mock_hip_state *st = get_state();
+		CHECK(hip->sync() == 0); /* stream_dirty_ is false on entry */
+		const int allocs_before = st->active_allocs;
+		const int syncs_before = st->event_sync_count;
+		st->free_while_async_pending = 0;
+		st->fail_event_sync_after = 0; /* fail copy_h2d_chunked's sync once */
+		CHECK(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) != 0);
+		CHECK_EQ(st->event_sync_count, syncs_before + 2);
+		CHECK_EQ(st->free_while_async_pending, 0);
+		CHECK_EQ(st->pending_async_ops, 0);
+		CHECK_EQ(st->active_allocs, allocs_before);
+		hip.reset();
+		CHECK_EQ(st->active_allocs, 0);
 	}
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
