@@ -49,14 +49,16 @@ enum class SlotState : uint8_t {
 };
 
 /* HTTP mapping used by the router: NotFound 404, ModelTooLarge 503, Busy 503, LoadFailed 502,
- * ShuttingDown 503. acquire_error_name() gives the stable error code for each. */
+ * ShuttingDown 503, DeviceOffline 503 (+ Retry-After: 5). acquire_error_name() gives the stable
+ * error code for each. */
 enum class AcquireError : uint8_t {
-	Ok            = 0,
-	NotFound      = 1, /* "model_not_found" */
+	Ok = 0,
+	NotFound = 1,      /* "model_not_found" */
 	ModelTooLarge = 2, /* "model_too_large": does not fit the hardware / pinned reservations */
-	Busy          = 3, /* "models_busy": capacity or a load did not free up before the deadline */
-	LoadFailed    = 4, /* "model_server_failed": the child could not be started */
-	ShuttingDown  = 5, /* "shutting_down" */
+	Busy = 3,       /* "models_busy": capacity or a load did not free up before the deadline */
+	LoadFailed = 4, /* "model_server_failed": the child could not be started */
+	ShuttingDown = 5,  /* "shutting_down" */
+	DeviceOffline = 6, /* "device_offline": explicit eGPU device disconnected / offline */
 };
 
 const char *slot_state_name(SlotState s);
@@ -271,6 +273,9 @@ struct PoolStatusSnapshot {
 	uint64_t cold_loads_total     = 0u;
 	uint64_t load_failures_total  = 0u;
 	uint64_t crashes_total        = 0u;
+	uint64_t egpu_disconnects_total = 0u;
+	uint64_t egpu_reconnects_total = 0u;
+	uint64_t egpu_failovers_total = 0u;
 	double   cold_load_seconds_sum = 0.0;
 	std::vector<SlotStatus> slots; /* config order */
 };
@@ -324,9 +329,19 @@ public:
 	int set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec);
 
 	/*
-	 * Run reap_idle_now() on a background thread every `interval_ms` (the design calls for 5 s).
-	 * No-op when already running or when the pool is not initialized; shutdown_all() wakes,
-	 * stops and joins the thread.
+	 * Probe external GPU availability outside mu_, reconcile online/offline transitions
+	 * (2-probe debounce on periodic checks, 1-probe when `reactive_device_id` matches a
+	 * crashed child's device), reap children holding bytes on a disconnected eGPU, and
+	 * best-effort respawn affected pinned `auto` models onto Metal. Hot-plug reconnects
+	 * refresh budgets without evicting running Metal children.
+	 */
+	void probe_devices_now(const std::string &reactive_device_id = {},
+	                       const std::string &reactive_crashed_slot_id = {});
+
+	/*
+	 * Run reap_idle_now() (and periodic eGPU health probing when egpu_health_interval_sec > 0)
+	 * on a background thread every `interval_ms`. No-op when already running or when the pool
+	 * is not initialized; shutdown_all() wakes, stops and joins the thread.
 	 */
 	void start_idle_reaper(uint32_t interval_ms = 5000u);
 
@@ -369,6 +384,7 @@ private:
 	bool experimental_multi_egpu_ = false;
 	uint32_t max_loaded_ = 0u;
 	uint32_t default_idle_ttl_sec_ = 0u;
+	uint32_t egpu_health_interval_sec_ = 5u;
 	float calibrated_hip_split_ratio_ = 0.0f;
 	FitCalibrationHint calibrated_fit_hint_{};
 	std::vector<std::unique_ptr<Slot>> slots_;
@@ -377,6 +393,9 @@ private:
 	uint64_t                cold_loads_total_      = 0u;
 	uint64_t                load_failures_total_   = 0u;
 	uint64_t                crashes_total_         = 0u;
+	uint64_t egpu_disconnects_total_ = 0u;
+	uint64_t egpu_reconnects_total_ = 0u;
+	uint64_t egpu_failovers_total_ = 0u;
 	double                  cold_load_seconds_sum_ = 0.0;
 	uint64_t                next_lease_gen_        = 0u; /* pool-wide, so a generation is never reused */
 
@@ -388,6 +407,7 @@ private:
 	std::vector<PinReservation> live_pins_locked(const RouterConfig &cfg) const;
 	int   inspect_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err);
 	void rebuild_device_ledger_locked(const HardwareProfile &hw);
+	bool explicit_required_offline_device_locked(const Slot &slot, std::string &out_dev) const;
 	FitRequest make_fit_request_locked(const Slot &slot,
 	                                   const std::string &target_dev_override = {}) const;
 	FitPlan plan_slot_locked(const Slot &slot) const;

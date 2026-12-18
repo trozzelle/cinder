@@ -180,6 +180,39 @@ gpu_watchdog_sec = 300            # per-model override; 0 disables the watchdog 
 
 `cinder serve --router` accepts `--no-keep-awake` (and `--keep-awake`, the default) as the command-line form of `[router] keep_awake`. The router holds the single power assertion and starts every child with `--no-keep-awake`, and it starts every child with `--gpu-watchdog-exit` (unless that model's `gpu_watchdog_sec` resolves to `0`) so a stalled child exits with status `75` and is replaced on the next request. `--gpu-watchdog-sec`, `--gpu-watchdog-exit`, and `--no-gpu-watchdog-exit` cannot appear in a model's `extra_args`; use `gpu_watchdog_sec`. A changed `keep_awake` or `host` needs a router restart; `POST /v1/router/reload` does not apply them.
 
+### Multi-Device Placement, CUDA & eGPU Hot-Plug Failover (`router.toml`)
+
+`cinder serve --router` generalizes its device pool beyond Metal + a single R9700 to support first-class `single-cuda` placement (via `macnv`), canonical device IDs (`metal`, `hip:<idx>`, `cuda:<idx>`), optional `[[devices]]` overrides, and automatic eGPU disconnect/reconnect handling:
+
+```toml
+[router]
+auto_policy = "cuda-first"        # hip-first | metal-first | unified-first | metal-only | prefill-first | cuda-first (alias: egpu-first)
+egpu_health_interval = "5s"       # periodic eGPU hot-plug / disconnect probe interval ("off" or 0 disables)
+experimental_multi_egpu = false   # gate >1 concurrent external GPU (macrdna/macnv currently support one active eGPU)
+
+[[devices]]
+id = "hip:0"                      # canonical external GPU ID: "hip:<0..15>" or "cuda:<0..15>"
+kind = "hip"                      # optional when inferable from id ("hip" or "cuda")
+socket = "/tmp/macrdnad.sock"     # HIP only: macrdnad Unix socket override
+vram_budget_gb = 28.0             # optional usable VRAM cap in GiB
+enabled = true
+
+[[models]]
+id = "coder"
+model = "mlx-community/Qwen3-8B-4bit"
+mode = "auto"                     # auto | single-metal | single-hip | single-cuda | layer-split | expert-split | ...
+device = "hip:0"                  # optional explicit device target: "metal" | "hip:<idx>" | "cuda:<idx>"
+cuda_vram_budget_gb = 20.0        # optional per-model CUDA VRAM budget forwarded as --cuda-vram-budget-gb
+```
+
+- **Single-eGPU safety gate:** Because `macrdna` and `macnv` currently support one active external GPU at a time, declaring more than one enabled external GPU in `[[devices]]` (or exposing more than one concurrently at runtime) requires `[router] experimental_multi_egpu = true`, `--experimental-multi-egpu`, or `$CINDER_EXPERIMENTAL_MULTI_EGPU=1` (override off with `--no-experimental-multi-egpu`).
+- **Auto-placement with CUDA:** `cuda-first` (alias `egpu-first`) prefers `single-cuda` when a CUDA eGPU is attached and fits, falling back cleanly to `single-metal` (never planning unsupported Metal + CUDA splits). `hip-first`, `metal-first`, `unified-first`, and `prefill-first` also recognize attached CUDA eGPUs automatically when no HIP device is present; `metal-only` remains strictly Metal-only.
+- **Hot-plug disconnect & Metal failover:** The router probes external GPU health outside its pool lock every `egpu_health_interval` (`--egpu-health-interval <dur>`, default `5s`) and immediately after an eGPU child crashes. A single transient probe failure is debounced; two consecutive failures (or one crash-reactive failure) mark the device offline, reap children holding bytes on it, and:
+  - return HTTP `503` with `Retry-After: 5` and error code `"device_offline"` for models with an explicit eGPU `mode` or `device`,
+  - fail over unpinned `mode = "auto"` models lazily to `single-metal` on the next request, and
+  - best-effort eagerly respawn pinned `mode = "auto"` models onto `single-metal` if Metal headroom allows (never evicting other pinned models).
+- **Hot-plug reconnect:** When an external GPU comes back online, the router refreshes its VRAM budget and re-enables eGPU placement for subsequent cold loads and reloads without evicting already-running Metal models.
+
 ### Router Prefix Cache Settings (`router.toml`)
 
 ```toml

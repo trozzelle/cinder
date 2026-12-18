@@ -23,7 +23,7 @@ Common server flags:
 | `--host <addr>` | `127.0.0.1` | Listen address, or `unix:/path/to/cinder.sock` for an owner-only Unix-domain socket (see [Unix-Domain Socket Transport](#unix-domain-socket-transport)). Logs a startup warning if a TCP address is non-loopback without an API key. |
 | `--port <port>` | `18080` | Listen port (ignored with a `unix:` `--host`). |
 | `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `single-cuda`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `prefill-accel`, `single-cpu`). |
-| `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`, `prefill-first`). |
+| `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`, `prefill-first`, `cuda-first` / `egpu-first`). |
 | `--auto-disagg` | off | Allow `hip-first`, `metal-first`, and `unified-first` auto-fit to upgrade to calibration-gated `prefill-decode` / `prefill-accel` (`$CINDER_AUTO_DISAGG=1`). |
 | `--no-layer-split-pipeline` | off (pipeline on) | Disable 2-micro-batch and solo speculative lookahead decode pipelining in `--mode layer-split` (`$CINDER_NO_LAYER_SPLIT_PIPELINE=1`). |
 | `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |
@@ -154,12 +154,12 @@ A wedged GPU dispatch can otherwise leave a server accepting requests it can nev
 | `POST /api/embed`, `/api/embeddings` | Native Ollama-compatible single/batch (`input`) and legacy single (`prompt`) embedding endpoints. |
 | `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show` | Native Ollama-compatible model catalog, resident VRAM/context status (with `expires_at`), server version, and model template/metadata inspection. |
 | `POST /api/pull`, `DELETE /api/delete`, `POST /api/copy`, `POST /api/create` | Ollama model lifecycle routes, available in router mode only (`cinder serve --router`); single-model `cinder-serve` answers them with HTTP `501`. See [Ollama Model Lifecycle](#ollama-model-lifecycle-router-mode). |
-| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.moe_cache`, `cinder.chat_template_source`, and `cinder.tool_call_parser`, plus prefix cache hit/miss and SSD write counters, `keep_awake_active`, and the `watchdog_*` fields. |
+| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.moe_cache`, `cinder.chat_template_source`, and `cinder.tool_call_parser`, plus prefix cache hit/miss and SSD write counters, `keep_awake_active`, and the `watchdog_*` fields. In router mode, also reports `hardware.devices[]`, `hardware.cuda_*`, per-model `reserved_by_device`, and `egpu_events` (`disconnects`, `reconnects`, `failovers`). |
 | `GET /v1/loras` | List loaded runtime LoRA adapters (`id`, `name`, `path`, `format`, `default_scale`, `default_active`, `rank_max`, `target_count`, `memory_bytes`, `draining`). |
 | `POST /v1/loras` | Hot-load a named LoRA adapter (`{"name":"coder","path":"/path/to/adapter","scale":1.0,"default_active":false}`) without restarting (loopback or `--api-key`). |
 | `DELETE /v1/loras/<name>` | Drain and unload a named LoRA adapter once in-flight slots finish (loopback or `--api-key`). |
-| `POST /v1/memory/release` | Immediately unload weights into `dormant` state when idle (returns `409` if requests are active). |
-| `GET /metrics` | Prometheus text exposition metrics (queue depth, batch utilization, KV pool usage, prefix cache RAM/SSD counters, `cinder_serve_keep_awake_active`, and `cinder_serve_watchdog_*`). |
+| `POST /v1/memory/release` | Immediately unload weights into `dormant` state when idle (returns `409` if requests are active). In router mode, accepts `{"device": "all\|metal\|hip\|cuda\|<hip\|cuda>:<idx>", "include_pinned": false}`. |
+| `GET /metrics` | Prometheus text exposition metrics (queue depth, batch utilization, KV pool usage, prefix cache RAM/SSD counters, `cinder_serve_keep_awake_active`, and `cinder_serve_watchdog_*`). Router mode also exports `cinder_router_reserved_bytes{device="cuda"}`, `cinder_router_device_{online,budget_bytes,reserved_bytes}{device="..."}`, and `cinder_router_egpu_{disconnects,reconnects,failovers}_total`. |
 | `GET /scope/*` | Cinder Scope interpretability UI and `/scope/api/*` endpoints (loopback only, never cross-origin). |
 
 ## Dedicated Embeddings, Bidirectional Encoders & Reranking (`/v1/rerank`)

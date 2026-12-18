@@ -2969,6 +2969,282 @@ void test_cuda_and_multi_egpu_pool()
 	            "and scoped release_memory\n");
 }
 
+void test_egpu_hotplug_disconnect_and_metal_failover()
+{
+	/* Scenarios 1-4: 1-probe transient glitch debounce, 2-probe disconnect, crash-reactive
+	 * 1-probe disconnect, AcquireError::DeviceOffline on explicit eGPU, and lazy Metal
+	 * failover for unpinned auto models. */
+	{
+		FakeCluster fc;
+		fc.hw = make_mac64_r9700();
+		fc.footprints["/m/auto.gguf"] = make_footprint(8ull * kGiB);
+		fc.footprints["/m/hiponly.gguf"] = make_footprint(8ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst;
+		cfg.max_loaded = 8u;
+		cfg.egpu_health_interval_sec = 0u;
+
+		RouterModelConfig m_auto;
+		m_auto.id = "auto-m";
+		m_auto.model = "/m/auto.gguf";
+		m_auto.model_path = "/m/auto.gguf";
+		m_auto.context_len = 4096u;
+		cfg.models.push_back(m_auto);
+
+		RouterModelConfig m_hip;
+		m_hip.id = "hip-only";
+		m_hip.model = "/m/hiponly.gguf";
+		m_hip.model_path = "/m/hiponly.gguf";
+		m_hip.mode_auto = false;
+		m_hip.mode = FitExecMode::SingleHip;
+		m_hip.context_len = 4096u;
+		cfg.models.push_back(m_hip);
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+
+		/* Load both onto hip:0. */
+		AcquireResult ra = pool.acquire("auto-m", 1000u);
+		CHECK(ra.ok() && ra.plan.chosen_mode == FitExecMode::SingleHip);
+		const pid_t auto_hip_pid = ra.lease.pid();
+		ra.lease.release();
+
+		AcquireResult rh = pool.acquire("hip-only", 1000u);
+		CHECK(rh.ok() && rh.plan.chosen_mode == FitExecMode::SingleHip);
+		rh.lease.release();
+
+		/* Scenario 1: single transient probe glitch must be debounced (no disconnect,
+		 * children remain Ready). */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw.hip_available = false;
+			fc.hw.hip_vram_total_bytes = 0u;
+			fc.hw.hip_vram_free_bytes = 0u;
+			fc.hw.external_gpus.clear();
+		}
+		pool.probe_devices_now();
+		PoolStatusSnapshot st = pool.snapshot();
+		CHECK(st.egpu_disconnects_total == 0u);
+		CHECK(st.loaded_count == 2u);
+		CHECK(fc.live_count() == 2);
+
+		/* Healthy probe resets consecutive failure count; another single glitch still
+		 * does not trip offline. */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw = make_mac64_r9700();
+		}
+		pool.probe_devices_now();
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw.hip_available = false;
+			fc.hw.hip_vram_total_bytes = 0u;
+			fc.hw.hip_vram_free_bytes = 0u;
+			fc.hw.external_gpus.clear();
+		}
+		pool.probe_devices_now();
+		CHECK(pool.snapshot().egpu_disconnects_total == 0u);
+		CHECK(fc.live_count() == 2);
+
+		/* Scenario 2: 2nd consecutive failed probe trips hip:0 offline & reaps both HIP
+		 * children. */
+		pool.probe_devices_now();
+		st = pool.snapshot();
+		CHECK(st.egpu_disconnects_total == 1u);
+		CHECK(st.loaded_count == 0u);
+		CHECK(fc.live_count() == 0);
+		CHECK(st.hip_budget_bytes == 0u);
+
+		/* Scenario 3: explicit single-hip model returns AcquireError::DeviceOffline. */
+		const int spawns_before = fc.spawns();
+		AcquireResult rh_off = pool.acquire("hip-only", 1000u);
+		CHECK(rh_off.error == AcquireError::DeviceOffline);
+		CHECK_STR(acquire_error_name(rh_off.error), "device_offline");
+		CHECK(fc.spawns() == spawns_before);
+
+		/* Scenario 4: unpinned auto model lazily fails over to SingleMetal on next
+		 * acquire and increments egpu_failovers_total. */
+		AcquireResult ra_metal = pool.acquire("auto-m", 1000u);
+		CHECK(ra_metal.ok());
+		CHECK(ra_metal.plan.chosen_mode == FitExecMode::SingleMetal);
+		CHECK(ra_metal.lease.pid() != auto_hip_pid);
+		ra_metal.lease.release();
+		st = pool.snapshot();
+		CHECK(st.egpu_failovers_total == 1u);
+
+		/* Reconnect hip:0 -> increments egpu_reconnects_total, keeps running Metal child
+		 * intact, and lets hip-only load again. */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw = make_mac64_r9700();
+		}
+		pool.probe_devices_now();
+		st = pool.snapshot();
+		CHECK(st.egpu_reconnects_total == 1u);
+		CHECK(st.loaded_count == 1u); /* auto-m stayed on Metal without eviction */
+		AcquireResult rh_back = pool.acquire("hip-only", 1000u);
+		CHECK(rh_back.ok() && rh_back.plan.chosen_mode == FitExecMode::SingleHip);
+		const pid_t hip_pid2 = rh_back.lease.pid();
+		rh_back.lease.release();
+
+		/* Crash-reactive 1-probe disconnect: unplug + mark_child_crashed trips hip:0
+		 * offline on a single probe! */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw.hip_available = false;
+			fc.hw.hip_vram_total_bytes = 0u;
+			fc.hw.hip_vram_free_bytes = 0u;
+			fc.hw.external_gpus.clear();
+		}
+		fc.crash(hip_pid2);
+		pool.mark_child_crashed("hip-only", hip_pid2);
+		st = pool.snapshot();
+		CHECK(st.egpu_disconnects_total == 2u);
+		CHECK(st.hip_budget_bytes == 0u);
+
+		pool.shutdown_all();
+	}
+
+	/* Scenario 5: Pinned auto models eagerly respawn onto Metal on disconnect while
+	 * oversized pinned auto models degrade gracefully without evicting existing Metal pins. */
+	{
+		FakeCluster fc;
+		fc.hw = make_mac64_r9700(); /* Metal budget 43.2 GiB, HIP budget ~23.5 GiB */
+		fc.footprints["/m/pin_metal.gguf"] = make_footprint(34ull * kGiB);
+		fc.footprints["/m/pin_small.gguf"] = make_footprint(6ull * kGiB);
+		fc.footprints["/m/pin_big.gguf"] = make_footprint(12ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst;
+		cfg.max_loaded = 8u;
+		cfg.egpu_health_interval_sec = 0u;
+
+		RouterModelConfig pm;
+		pm.id = "pin-metal";
+		pm.model = "/m/pin_metal.gguf";
+		pm.model_path = "/m/pin_metal.gguf";
+		pm.mode_auto = false;
+		pm.mode = FitExecMode::SingleMetal;
+		pm.pin = true;
+		pm.context_len = 4096u;
+
+		RouterModelConfig ps;
+		ps.id = "pin-small";
+		ps.model = "/m/pin_small.gguf";
+		ps.model_path = "/m/pin_small.gguf";
+		ps.pin = true;
+		ps.context_len = 4096u;
+
+		RouterModelConfig pb;
+		pb.id = "pin-big";
+		pb.model = "/m/pin_big.gguf";
+		pb.model_path = "/m/pin_big.gguf";
+		pb.pin = true;
+		pb.context_len = 4096u;
+
+		cfg.models = {pm, ps, pb};
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		PoolStatusSnapshot st = pool.snapshot();
+		CHECK(st.loaded_count == 3u);
+		CHECK(st.metal_reserved_bytes == 34ull * kGiB);
+		CHECK(st.hip_reserved_bytes == 18ull * kGiB);
+
+		/* Unplug hip:0 (2 probes). pin-small (6 GiB) fits beside pin-metal (34 GiB) in
+		 * 43.2 GiB Metal budget and eagerly respawns; pin-big (12 GiB) does not fit and
+		 * degrades cleanly to Unloaded without evicting pin-metal! */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw.hip_available = false;
+			fc.hw.hip_vram_total_bytes = 0u;
+			fc.hw.hip_vram_free_bytes = 0u;
+			fc.hw.external_gpus.clear();
+		}
+		pool.probe_devices_now();
+		pool.probe_devices_now();
+		st = pool.snapshot();
+		CHECK(st.egpu_disconnects_total == 1u);
+		CHECK(st.egpu_failovers_total == 1u);
+		CHECK(st.loaded_count == 2u);
+		CHECK(st.metal_reserved_bytes == 40ull * kGiB);
+		bool pm_ready = false, ps_metal = false, pb_unloaded = false;
+		for (const auto &s : st.slots) {
+			if (s.id == "pin-metal")
+				pm_ready = (s.state == SlotState::Ready);
+			if (s.id == "pin-small")
+				ps_metal = (s.state == SlotState::Ready &&
+				            s.plan.chosen_mode == FitExecMode::SingleMetal);
+			if (s.id == "pin-big")
+				pb_unloaded = (s.state == SlotState::Unloaded);
+		}
+		CHECK(pm_ready && ps_metal && pb_unloaded);
+		pool.shutdown_all();
+	}
+
+	/* Scenario 6: Cold-start with eGPU unplugged -> hot-plug reconnect preserves running
+	 * Metal child and makes hip:0 available to subsequent cold loads. */
+	{
+		FakeCluster fc;
+		fc.hw = HardwareProfile{};
+		fc.hw.host_ram_bytes = 64ull * kGiB;
+		fc.hw.metal_working_set_bytes = 48ull * kGiB;
+		fc.hw.hip_available = false;
+		fc.footprints["/m/a.gguf"] = make_footprint(6ull * kGiB);
+		fc.footprints["/m/b.gguf"] = make_footprint(6ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst;
+		cfg.max_loaded = 8u;
+		cfg.egpu_health_interval_sec = 0u;
+		RouterModelConfig ma;
+		ma.id = "a";
+		ma.model = "/m/a.gguf";
+		ma.model_path = "/m/a.gguf";
+		ma.context_len = 4096u;
+		RouterModelConfig mb = ma;
+		mb.id = "b";
+		mb.model = "/m/b.gguf";
+		mb.model_path = "/m/b.gguf";
+		cfg.models = {ma, mb};
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+
+		AcquireResult ra = pool.acquire("a", 1000u);
+		CHECK(ra.ok() && ra.plan.chosen_mode == FitExecMode::SingleMetal);
+		const pid_t a_pid = ra.lease.pid();
+		ra.lease.release();
+
+		/* Hot-plug R9700. */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw = make_mac64_r9700();
+		}
+		pool.probe_devices_now();
+		PoolStatusSnapshot st = pool.snapshot();
+		CHECK(st.egpu_reconnects_total == 1u);
+		CHECK(st.loaded_count == 1u);
+		CHECK(st.slots[0].pid == a_pid); /* running Metal child NOT evicted */
+
+		/* Subsequent cold load uses the newly hot-plugged hip:0. */
+		AcquireResult rb = pool.acquire("b", 1000u);
+		CHECK(rb.ok() && rb.plan.chosen_mode == FitExecMode::SingleHip &&
+		      rb.plan.first_device_id == "hip:0");
+		rb.lease.release();
+
+		pool.shutdown_all();
+	}
+
+	std::printf(
+		"  [PASS] eGPU hot-plug disconnect debounce, crash-reactive probe, DeviceOffline, "
+		"Metal failover, and lazy reconnect\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -3010,6 +3286,7 @@ int main(int argc, char **argv)
 	test_posix_child_ops();
 	test_lora_per_layer_footprint_and_auto_isq();
 	test_cuda_and_multi_egpu_pool();
+	test_egpu_hotplug_disconnect_and_metal_failover();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }

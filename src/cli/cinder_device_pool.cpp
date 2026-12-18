@@ -835,6 +835,8 @@ const char *acquire_error_name(AcquireError e)
 	case AcquireError::Busy:          return "models_busy";
 	case AcquireError::LoadFailed:    return "model_server_failed";
 	case AcquireError::ShuttingDown:  return "shutting_down";
+	case AcquireError::DeviceOffline:
+		return "device_offline";
 	}
 	return "model_server_failed";
 }
@@ -889,6 +891,7 @@ struct DevicePoolManager::DeviceState {
 	std::string socket_path;
 	bool online = true;
 	bool enabled = true;
+	uint32_t consecutive_failures = 0u;
 	uint64_t budget_bytes = 0u;
 	std::optional<double> vram_budget_gb;
 };
@@ -924,6 +927,7 @@ struct DevicePoolManager::Slot {
 	bool              has_load_failure = false;
 	uint64_t          load_failed_gen  = 0u;
 	std::string       last_error;
+	std::string failed_over_from_device;
 
 	void set_reservations(const FitPlan &p)
 	{
@@ -1189,6 +1193,7 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 	device_configs_ = cfg.devices;
 	max_loaded_ = cfg.max_loaded;
 	default_idle_ttl_sec_ = cfg.idle_ttl_sec;
+	egpu_health_interval_sec_ = cfg.egpu_health_interval_sec;
 	rebuild_device_ledger_locked(hw);
 	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw_);
 	calibrated_hip_split_ratio_ = cal_hints.hip_split_ratio;
@@ -1716,6 +1721,14 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			continue; /* the mutex was released while inspecting: re-evaluate everything */
 		}
 
+		std::string offline_dev;
+		if (explicit_required_offline_device_locked(*s, offline_dev)) {
+			const std::string why = "device '" + offline_dev +
+			                        "' is offline (eGPU disconnected or unavailable)";
+			s->last_error = why;
+			return fail(AcquireError::DeviceOffline, why);
+		}
+
 		const FitPlan plan = plan_slot_locked(*s);
 		s->plan            = plan;
 		s->plan_valid      = true;
@@ -1917,6 +1930,11 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		s->pid          = pid;
 		s->token        = token;
 		s->last_used_ms = ops_.now_ms();
+		if (!s->failed_over_from_device.empty()) {
+			if (plan.chosen_mode == FitExecMode::SingleMetal)
+				++egpu_failovers_total_;
+			s->failed_over_from_device.clear();
+		}
 		++cold_loads_total_;
 		if (t1 > t0)
 			cold_load_seconds_sum_ += static_cast<double>(t1 - t0) / 1000.0;
@@ -2041,14 +2059,25 @@ ReleaseReport DevicePoolManager::release_memory(std::string_view device_scope, b
 
 void DevicePoolManager::mark_child_crashed(const std::string &model_id, pid_t failed_pid)
 {
-	std::unique_lock<std::mutex> lk(mu_);
-	Slot *s = find_locked(model_id);
-	if (!s || s->state != SlotState::Ready || (failed_pid > 0 && s->pid != failed_pid))
-		return; /* unknown model, already handled, or a report about an earlier child */
-	++crashes_total_;
-	s->keep_alive_override_ms.reset();
-	reap_locked(lk, {begin_unload_locked(*s)});
-	erase_drained_locked();
+	std::string crashed_egpu_id;
+	{
+		std::unique_lock<std::mutex> lk(mu_);
+		Slot *s = find_locked(model_id);
+		if (!s || s->state != SlotState::Ready || (failed_pid > 0 && s->pid != failed_pid))
+			return; /* unknown model, already handled, or a report about an earlier child */
+		for (const auto &kv : s->reserved_bytes) {
+			if (kv.first != "metal" && kv.second > 0u) {
+				crashed_egpu_id = kv.first;
+				break;
+			}
+		}
+		++crashes_total_;
+		s->keep_alive_override_ms.reset();
+		reap_locked(lk, {begin_unload_locked(*s)});
+		erase_drained_locked();
+	}
+	if (!crashed_egpu_id.empty())
+		probe_devices_now(crashed_egpu_id, model_id);
 }
 
 void DevicePoolManager::reap_idle_now()
@@ -2112,9 +2141,297 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 		apply_config_locked(cfg, hw);
 		erase_drained_locked();
 		cv_.notify_all(); /* waiters re-evaluate: dropped models, new limits and pins */
+		reaper_cv_.notify_all();
 	}
 	reap_idle_now(); /* stops models that were dropped and are idle */
 	return 0;
+}
+
+bool DevicePoolManager::explicit_required_offline_device_locked(const Slot &slot,
+                                                                std::string &out_dev) const
+{
+	auto is_online_id = [&](const std::string &id) -> bool {
+		if (id == "metal")
+			return true;
+		auto it = devices_.find(id);
+		return it != devices_.end() && it->second.online;
+	};
+	auto has_online_kind = [&](FitGpuChoice kind) -> bool {
+		if (kind == FitGpuChoice::Metal || kind == FitGpuChoice::Cpu)
+			return true;
+		for (const auto &kv : devices_) {
+			if (kv.second.kind == kind && kv.second.online)
+				return true;
+		}
+		return false;
+	};
+	auto default_id_for_kind = [](FitGpuChoice kind) -> std::string {
+		return kind == FitGpuChoice::Cuda ? "cuda:0" : "hip:0";
+	};
+
+	const RouterModelConfig &m = slot.cfg;
+	if (!m.device.empty() && m.device != "metal") {
+		if (!is_online_id(m.device)) {
+			out_dev = m.device;
+			return true;
+		}
+		return false;
+	}
+	if (m.mode_auto)
+		return false;
+
+	switch (m.mode) {
+	case FitExecMode::SingleCpu:
+	case FitExecMode::SingleMetal:
+		return false;
+	case FitExecMode::SingleHip:
+		if (!has_online_kind(FitGpuChoice::Hip)) {
+			out_dev = "hip:0";
+			return true;
+		}
+		return false;
+	case FitExecMode::SingleCuda:
+		if (!has_online_kind(FitGpuChoice::Cuda)) {
+			out_dev = "cuda:0";
+			return true;
+		}
+		return false;
+	case FitExecMode::LayerSplit:
+	case FitExecMode::ExpertSplit: {
+		const FitGpuChoice g1 = m.first_gpu.value_or(FitGpuChoice::Metal);
+		const FitGpuChoice g2 = m.second_gpu.value_or(FitGpuChoice::Hip);
+		if (!has_online_kind(g1)) {
+			out_dev = default_id_for_kind(g1);
+			return true;
+		}
+		if (!has_online_kind(g2)) {
+			out_dev = default_id_for_kind(g2);
+			return true;
+		}
+		return false;
+	}
+	case FitExecMode::PrefillDecode:
+	case FitExecMode::PrefillAccel: {
+		const FitGpuChoice g1 = m.prefill_gpu.value_or(FitGpuChoice::Metal);
+		const FitGpuChoice g2 = m.decode_gpu.value_or(FitGpuChoice::Hip);
+		if (!has_online_kind(g1)) {
+			out_dev = default_id_for_kind(g1);
+			return true;
+		}
+		if (!has_online_kind(g2)) {
+			out_dev = default_id_for_kind(g2);
+			return true;
+		}
+		return false;
+	}
+	case FitExecMode::Speculative: {
+		const FitRequest req = make_fit_request_locked(slot);
+		if (req.has_first_gpu && !has_online_kind(req.first_gpu)) {
+			out_dev = default_id_for_kind(req.first_gpu);
+			return true;
+		}
+		if (req.has_second_gpu && !has_online_kind(req.second_gpu)) {
+			out_dev = default_id_for_kind(req.second_gpu);
+			return true;
+		}
+		return false;
+	}
+	}
+	return false;
+}
+
+void DevicePoolManager::probe_devices_now(const std::string &reactive_device_id,
+                                          const std::string &reactive_crashed_slot_id)
+{
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		if (!initialized_ || shutting_down_ || !ops_.probe_hardware)
+			return;
+	}
+
+	/* Probe hardware strictly outside mu_ so slow/wedged sockets never stall hot leases. */
+	HardwareProfile probed = ops_.probe_hardware();
+
+	std::vector<std::string> pinned_respawn_ids;
+	{
+		std::unique_lock<std::mutex> lk(mu_);
+		if (!initialized_ || shutting_down_)
+			return;
+
+		normalize_hardware_profile(probed);
+		enforce_single_egpu_gate(probed, policy_, experimental_multi_egpu_);
+
+		std::map<std::string, ExternalGpuInfo> probed_by_id;
+		for (const auto &g : probed.external_gpus)
+			probed_by_id[g.id] = g;
+
+		std::vector<std::string> tripped_offline;
+		bool any_reconnected = false;
+
+		/* Reconcile already-known external devices. */
+		for (auto &kv : devices_) {
+			DeviceState &ds = kv.second;
+			if (ds.id == "metal") {
+				ds.budget_bytes = fit_resolve_metal_budget_bytes(
+					0.0f, probed.metal_working_set_bytes);
+				continue;
+			}
+			auto pit = probed_by_id.find(ds.id);
+			const bool probed_online =
+				ds.enabled && pit != probed_by_id.end() && pit->second.online;
+			if (ds.online && !probed_online) {
+				++ds.consecutive_failures;
+				const bool reactive =
+					!reactive_device_id.empty() && ds.id == reactive_device_id;
+				if (ds.consecutive_failures >= 2u || reactive) {
+					ds.online = false;
+					ds.budget_bytes = 0u;
+					ds.consecutive_failures = 0u;
+					tripped_offline.push_back(ds.id);
+					++egpu_disconnects_total_;
+				}
+			} else if (ds.online && probed_online) {
+				ds.consecutive_failures = 0u;
+				const auto &g = pit->second;
+				if (!g.name.empty())
+					ds.name = g.name;
+				if (ds.socket_path.empty())
+					ds.socket_path = g.socket_path;
+				const float req_gb =
+					static_cast<float>(ds.vram_budget_gb.value_or(0.0));
+				ds.budget_bytes = (ds.kind == FitGpuChoice::Cuda)
+				                          ? fit_resolve_cuda_usable_bytes(
+								    req_gb, g.vram_total_bytes)
+				                          : fit_resolve_hip_usable_bytes(
+								    req_gb, g.vram_total_bytes);
+			} else if (!ds.online && probed_online) {
+				const auto &g = pit->second;
+				ds.online = true;
+				ds.consecutive_failures = 0u;
+				if (!g.name.empty())
+					ds.name = g.name;
+				if (ds.socket_path.empty())
+					ds.socket_path = g.socket_path;
+				const float req_gb =
+					static_cast<float>(ds.vram_budget_gb.value_or(0.0));
+				ds.budget_bytes = (ds.kind == FitGpuChoice::Cuda)
+				                          ? fit_resolve_cuda_usable_bytes(
+								    req_gb, g.vram_total_bytes)
+				                          : fit_resolve_hip_usable_bytes(
+								    req_gb, g.vram_total_bytes);
+				any_reconnected = true;
+				++egpu_reconnects_total_;
+			}
+		}
+
+		/* Handle newly hot-plugged external GPUs not previously in devices_. */
+		for (const auto &kv : probed_by_id) {
+			if (devices_.count(kv.first) != 0u)
+				continue;
+			const auto &g = kv.second;
+			DeviceState ds;
+			ds.id = g.id;
+			ds.kind = g.kind;
+			ds.device_index = g.device_index;
+			ds.name = !g.name.empty() ? g.name
+			                          : (g.kind == FitGpuChoice::Cuda ? "CUDA GPU"
+			                                                          : "AMD R9700");
+			ds.socket_path = g.socket_path;
+			ds.enabled = true;
+			ds.online = g.online;
+			if (ds.online) {
+				ds.budget_bytes = (ds.kind == FitGpuChoice::Cuda)
+				                          ? fit_resolve_cuda_usable_bytes(
+								    0.0f, g.vram_total_bytes)
+				                          : fit_resolve_hip_usable_bytes(
+								    0.0f, g.vram_total_bytes);
+				any_reconnected = true;
+				++egpu_reconnects_total_;
+			}
+			devices_[ds.id] = std::move(ds);
+		}
+
+		/* Sync hw_ from reconciled devices_ (preserving debounced-online devices during a
+		 * single transient glitch). */
+		std::map<std::string, ExternalGpuInfo> prev_ext;
+		for (const auto &g : hw_.external_gpus)
+			prev_ext[g.id] = g;
+		HardwareProfile next_hw = probed;
+		next_hw.external_gpus.clear();
+		for (const auto &kv : devices_) {
+			const DeviceState &ds = kv.second;
+			if (ds.id == "metal")
+				continue;
+			ExternalGpuInfo info;
+			auto pit = probed_by_id.find(ds.id);
+			if (pit != probed_by_id.end() && ds.online && pit->second.online) {
+				info = pit->second;
+			} else if (auto oit = prev_ext.find(ds.id); oit != prev_ext.end()) {
+				info = oit->second;
+			} else {
+				info.id = ds.id;
+				info.kind = ds.kind;
+				info.device_index = ds.device_index;
+				info.name = ds.name;
+				info.socket_path = ds.socket_path;
+			}
+			info.online = ds.online;
+			if (!ds.online) {
+				info.vram_total_bytes = 0u;
+				info.vram_free_bytes = 0u;
+			}
+			next_hw.external_gpus.push_back(std::move(info));
+		}
+		normalize_hardware_profile(next_hw);
+		hw_ = std::move(next_hw);
+
+		/* Reap children on tripped-offline devices and schedule Metal failover for
+		 * affected auto models. */
+		std::vector<Victim> victims;
+		for (const std::string &off_id : tripped_offline) {
+			for (auto &s : slots_) {
+				const bool held_on_dev =
+					map_get_u64(s->reserved_bytes, off_id) > 0u;
+				const bool is_reactive_crashed =
+					!reactive_crashed_slot_id.empty() &&
+					s->cfg.id == reactive_crashed_slot_id &&
+					s->state == SlotState::Unloaded;
+				if (!held_on_dev && !is_reactive_crashed)
+					continue;
+				if (held_on_dev && s->state == SlotState::Ready)
+					victims.push_back(begin_unload_locked(*s));
+				const bool auto_eligible =
+					s->cfg.mode_auto &&
+					(s->cfg.device.empty() || s->cfg.device == "metal");
+				if (auto_eligible && (held_on_dev || is_reactive_crashed)) {
+					s->failed_over_from_device = off_id;
+					if (s->cfg.pin && !s->removed)
+						pinned_respawn_ids.push_back(s->cfg.id);
+				}
+			}
+		}
+
+		if (!victims.empty()) {
+			reap_locked(lk, victims);
+			erase_drained_locked();
+		}
+		if (!tripped_offline.empty() || any_reconnected)
+			cv_.notify_all();
+	}
+
+	/* Best-effort eager Metal respawn for affected pinned auto models (strictly outside mu_;
+	 * never evicts other pinned models because acquire() protects all pins). */
+	for (const std::string &id : pinned_respawn_ids) {
+		AcquireResult r = acquire(id, 0u);
+		if (r.ok()) {
+			r.lease.release();
+		} else {
+			std::fprintf(stderr,
+			             "[cinder-router] pinned model '%s' could not fail over to "
+			             "Metal after eGPU disconnect: %s\n",
+			             id.c_str(), r.message.c_str());
+		}
+	}
 }
 
 PoolStatusSnapshot DevicePoolManager::snapshot() const
@@ -2158,6 +2475,9 @@ PoolStatusSnapshot DevicePoolManager::snapshot() const
 	snap.cold_loads_total      = cold_loads_total_;
 	snap.load_failures_total   = load_failures_total_;
 	snap.crashes_total         = crashes_total_;
+	snap.egpu_disconnects_total = egpu_disconnects_total_;
+	snap.egpu_reconnects_total = egpu_reconnects_total_;
+	snap.egpu_failovers_total = egpu_failovers_total_;
 	snap.cold_load_seconds_sum = cold_load_seconds_sum_;
 	const int64_t now_ms = ops_.now_ms();
 	for (const auto &s : slots_) {
@@ -2205,13 +2525,30 @@ void DevicePoolManager::start_idle_reaper(uint32_t interval_ms)
 
 void DevicePoolManager::reaper_loop(uint32_t interval_ms)
 {
+	int64_t last_probe_ms = ops_.now_ms();
 	std::unique_lock<std::mutex> lk(mu_);
 	while (!shutting_down_) {
-		reaper_cv_.wait_for(lk, std::chrono::milliseconds(interval_ms), [&] { return shutting_down_; });
+		uint32_t wait_ms = interval_ms;
+		if (egpu_health_interval_sec_ > 0u) {
+			const uint64_t hms =
+				static_cast<uint64_t>(egpu_health_interval_sec_) * 1000ull;
+			if (hms < wait_ms)
+				wait_ms = static_cast<uint32_t>(hms);
+		}
+		reaper_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms),
+		                    [&] { return shutting_down_; });
 		if (shutting_down_)
 			break;
+		const uint32_t health_sec = egpu_health_interval_sec_;
 		lk.unlock();
 		reap_idle_now();
+		if (health_sec > 0u) {
+			const int64_t now = ops_.now_ms();
+			if ((now - last_probe_ms) >= static_cast<int64_t>(health_sec) * 1000) {
+				last_probe_ms = now;
+				probe_devices_now();
+			}
+		}
 		lk.lock();
 	}
 }
