@@ -932,6 +932,7 @@ void print_pull_usage()
 
 void print_models_usage()
 {
+	const std::string policy_list = join_canonical_names(canonical_auto_policy_names(), " | ");
 	std::printf("Usage: cinder models [list [--fit] [--auto-policy <p>] [--json] | path <id> | "
 	            "rm <id>] [--dir <path>]\n"
 	            "\n"
@@ -944,32 +945,35 @@ void print_models_usage()
 	            "Options:\n"
 	            "  --fit                  Inspect each model and show hardware fit & "
 	            "recommended mode\n"
-	            "  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only "
-	            "| prefill-first\n"
+	            "  --auto-policy <p>      %s\n"
 	            "  --dir <path>           Override local model cache directory\n"
-	            "  -h, --help             Show this help\n");
+	            "  -h, --help             Show this help\n",
+	            policy_list.c_str());
 }
 
 void print_info_usage()
 {
+	const std::string policy_list = join_canonical_names(canonical_auto_policy_names(), " | ");
+	const std::string mode_list =
+		join_canonical_names(canonical_exec_mode_names_with_auto(), "|");
+	const std::string kv_list = join_canonical_names(canonical_kv_type_names());
 	std::printf(
 		"Usage: cinder info <MODEL> [options]\n"
 		"\n"
 		"Inspect a local or cached model checkpoint and compute its hardware fit plan.\n"
 		"\n"
 		"Options:\n"
-		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only | "
-		"prefill-first\n"
-		"  --mode <mode>          Evaluate an explicit mode instead of auto placement\n"
+		"  --auto-policy <p>      %s\n"
+		"  --mode <mode>          Evaluate an explicit mode (%s)\n"
 		"  --context-len <N|auto> Context length (default: auto)\n"
 		"  --weights <mode>       Load-time ISQ: none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4 "
 		"(default: none)\n"
-		"  --kv-type <type>       KV cache format: f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3 "
-		"(default: f16)\n"
+		"  --kv-type <type>       KV cache format: %s (default: f16)\n"
 		"  --max-batch-size <N>   Concurrent batch slots (default: 4)\n"
 		"  --dir <path>           Override local model cache directory\n"
 		"  --json                 Output machine-readable JSON\n"
-		"  -h, --help             Show this help\n");
+		"  -h, --help             Show this help\n",
+		policy_list.c_str(), mode_list.c_str(), kv_list.c_str());
 }
 
 cinder::HardwareProfile probe_cli_hardware(bool skip_hip)
@@ -2096,10 +2100,11 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 			show_fit = true;
 		} else if (a == "--auto-policy") {
 			if (i + 1u >= args.size() || !cinder::parse_auto_policy(args[i + 1u], policy)) {
+				const std::string policy_list =
+					join_canonical_names(canonical_auto_policy_names());
 				std::fprintf(stderr,
-				             "cinder models: invalid --auto-policy (expected "
-				             "hip-first|metal-first|unified-first|metal-only|"
-				             "prefill-first)\n");
+				             "cinder models: invalid --auto-policy (expected %s)\n",
+				             policy_list.c_str());
 				return 2;
 			}
 			++i;
@@ -2304,7 +2309,11 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 			} else if (cinder::parse_exec_mode(m, freq.explicit_mode)) {
 				freq.mode_explicit = true;
 			} else {
-				std::fprintf(stderr, "cinder info: invalid --mode '%s'\n", m.c_str());
+				const std::string mode_list =
+					join_canonical_names(canonical_exec_mode_names_with_auto());
+				std::fprintf(stderr,
+				             "cinder info: invalid --mode '%s' (expected %s)\n",
+				             m.c_str(), mode_list.c_str());
 				return 2;
 			}
 		} else if (a == "--context-len" && i + 1u < args.size()) {
@@ -2333,7 +2342,11 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 			const std::string &v = args[++i];
 			cinder::KvCacheType kv{};
 			if (!cinder::parse_kv_cache_type(v, kv)) {
-				std::fprintf(stderr, "cinder info: invalid --kv-type '%s'\n", v.c_str());
+				const std::string kv_list =
+					join_canonical_names(canonical_kv_type_names());
+				std::fprintf(stderr,
+				             "cinder info: invalid --kv-type '%s' (expected %s)\n",
+				             v.c_str(), kv_list.c_str());
 				return 2;
 			}
 			freq.kv_type_k = kv;

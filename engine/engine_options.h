@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace cinder
@@ -355,6 +356,41 @@ inline const char *matmul_path_name(MatmulPath p)
 		return "mpp";
 	}
 	return "unknown";
+}
+
+enum class OptionValueKind : uint8_t {
+	Flag = 0,
+	String = 1,
+	Int = 2,
+	Float = 3,
+	Enum = 4,
+};
+
+struct EngineOptionSpec {
+	std::string_view flag;
+	OptionValueKind value_kind = OptionValueKind::Flag;
+	bool router_reserved = false;
+	std::string_view router_toml_key;
+	bool two_arg_extra = false;
+};
+
+std::span<const EngineOptionSpec> canonical_engine_option_specs();
+const EngineOptionSpec *find_engine_option_spec(std::string_view flag);
+std::string join_canonical_names(std::span<const std::string_view> names,
+                                 std::string_view sep = "|");
+
+inline bool is_canonical_exec_mode(std::string_view s, bool allow_auto = true)
+{
+	if (allow_auto && s == "auto")
+		return true;
+	ExecMode unused{};
+	return parse_exec_mode(s, unused);
+}
+
+inline bool is_canonical_kv_type(std::string_view s)
+{
+	KvCacheType unused{};
+	return parse_kv_cache_type(s, unused);
 }
 
 } /* namespace cinder */

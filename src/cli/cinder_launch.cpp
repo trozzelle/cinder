@@ -152,18 +152,6 @@ bool validate_http_base_url(std::string_view url, std::string &err)
 	return true;
 }
 
-bool is_valid_mode(std::string_view m)
-{
-	ExecMode unused{};
-	return m == "auto" || parse_exec_mode(m, unused);
-}
-
-bool is_valid_kv_type(std::string_view k)
-{
-	KvCacheType unused{};
-	return parse_kv_cache_type(k, unused);
-}
-
 bool parse_target(std::string_view s, LaunchTarget &out)
 {
 	if (s == "claude") {
@@ -943,6 +931,9 @@ int execute_launch_plan_supervised_impl(const LaunchPlan &plan,
 
 void print_launch_usage()
 {
+	const std::string mode_list =
+		join_canonical_names(canonical_exec_mode_names_with_auto(), " | ");
+	const std::string kv_list = join_canonical_names(canonical_kv_type_names(), " | ");
 	std::printf(
 		"Usage:\n"
 		"  cinder launch <agent> [MODEL] [options] [-- <agent args...>]\n"
@@ -975,10 +966,8 @@ void print_launch_usage()
 		"  --no-pull                    Never auto-pull an uncached HF model reference\n"
 		"\n"
 		"Managed Server Options (when spawning cinder-serve):\n"
-		"  --mode <mode>                Engine execution mode (auto, single-metal, "
-		"single-hip, ...)\n"
-		"  --kv-type <type>             KV cache format (f16 | bf16 | f8_e4m3 | fp8 | q8_0 "
-		"| q4_0 | tq4 | tq3)\n"
+		"  --mode <mode>                Engine execution mode (%s)\n"
+		"  --kv-type <type>             KV cache format (%s)\n"
 		"  --context-len <N|auto>       Context / KV cache length (default: auto for "
 		"managed)\n"
 		"  --serve-arg <arg>            Extra flag forwarded to cinder-serve (repeatable)\n"
@@ -989,7 +978,8 @@ void print_launch_usage()
 		"(unsupported with pi/omp)\n"
 		"  --dry-run                    Print resolved endpoint, env, and command without "
 		"running\n"
-		"  -h, --help                   Show this help message\n");
+		"  -h, --help                   Show this help message\n",
+		mode_list.c_str(), kv_list.c_str());
 }
 
 } /* namespace */
@@ -1126,18 +1116,24 @@ int parse_launch_args(const std::vector<std::string> &args, LaunchOptions &out, 
 				return -EINVAL;
 			out.api_key = val;
 		} else if (match_flag(arg, "--mode")) {
-			if (!take_value(i, arg, "--mode", val) || !is_valid_mode(val)) {
-				if (err.empty())
-					err = "invalid --mode '" + val + "'";
+			if (!take_value(i, arg, "--mode", val) || !is_canonical_exec_mode(val)) {
+				if (err.empty()) {
+					err = "invalid --mode '" + val + "' (expected " +
+					      join_canonical_names(
+						      canonical_exec_mode_names_with_auto(),
+						      " | ") +
+					      ")";
+				}
 				return -EINVAL;
 			}
 			out.mode = val;
 		} else if (match_flag(arg, "--kv-type")) {
-			if (!take_value(i, arg, "--kv-type", val) || !is_valid_kv_type(val)) {
+			if (!take_value(i, arg, "--kv-type", val) || !is_canonical_kv_type(val)) {
 				if (err.empty()) {
-					err = "invalid --kv-type '" + val +
-					      "' (expected f16 | bf16 | f8_e4m3 | fp8 | q8_0 | "
-					      "q4_0 | tq4 | tq3)";
+					err = "invalid --kv-type '" + val + "' (expected " +
+					      join_canonical_names(canonical_kv_type_names(),
+					                           " | ") +
+					      ")";
 				}
 				return -EINVAL;
 			}

@@ -104,18 +104,6 @@ bool parse_double_strict(const std::string &s, double &out)
 	return true;
 }
 
-bool is_valid_mode(std::string_view m)
-{
-	ExecMode unused{};
-	return m == "auto" || parse_exec_mode(m, unused);
-}
-
-bool is_valid_kv_type(std::string_view k)
-{
-	KvCacheType unused{};
-	return parse_kv_cache_type(k, unused);
-}
-
 std::vector<std::string> split_csv_dedup(std::string_view raw)
 {
 	std::vector<std::string> out;
@@ -435,8 +423,12 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 				return -EINVAL;
 			}
 			for (const auto &m : parsed) {
-				if (!is_valid_mode(m)) {
-					err = "invalid --mode '" + m + "'";
+				if (!is_canonical_exec_mode(m)) {
+					err = "invalid --mode '" + m + "' (expected " +
+					      join_canonical_names(
+						      canonical_exec_mode_names_with_auto(),
+						      " | ") +
+					      ")";
 					return -EINVAL;
 				}
 			}
@@ -451,10 +443,11 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 				return -EINVAL;
 			}
 			for (const auto &k : parsed) {
-				if (!is_valid_kv_type(k)) {
-					err = "invalid --kv-type '" + k +
-					      "' (expected f16 | bf16 | f8_e4m3 | fp8 | q8_0 | "
-					      "q4_0 | tq4 | tq3)";
+				if (!is_canonical_kv_type(k)) {
+					err = "invalid --kv-type '" + k + "' (expected " +
+					      join_canonical_names(canonical_kv_type_names(),
+					                           " | ") +
+					      ")";
 					return -EINVAL;
 				}
 			}
@@ -2433,6 +2426,9 @@ std::string format_utc_now()
 
 void print_bench_usage()
 {
+	const std::string mode_list =
+		join_canonical_names(canonical_exec_mode_names_with_auto(), ", ");
+	const std::string kv_list = join_canonical_names(canonical_kv_type_names(), ", ");
 	std::printf(
 		"Usage:\n"
 		"  cinder bench <MODEL> [options] [-- <extra cinder-serve / cinder-infer flags>]\n"
@@ -2449,9 +2445,9 @@ void print_bench_usage()
 		"  --no-pull                    Never auto-pull an uncached HF model reference\n"
 		"\n"
 		"Sweep Matrix (comma-separated lists):\n"
-		"  --mode <list>                Engine modes (default: auto; managed mode only)\n"
-		"  --kv-type <list>             KV cache formats: f16, bf16, f8_e4m3, fp8, q8_0, "
-		"q4_0, tq4, tq3 (default: f16)\n"
+		"  --mode <list>                Engine modes: %s (default: auto; managed mode "
+		"only)\n"
+		"  --kv-type <list>             KV cache formats: %s (default: f16)\n"
 		"  -p, --prompt-tokens <list>   Prompt token lengths (default: 512)\n"
 		"  -n, --gen-tokens <list>      Generated token lengths (default: 128)\n"
 		"  -c, --concurrency <list>     Parallel request counts 1..64 (default: 1; serve "
@@ -2473,7 +2469,8 @@ void print_bench_usage()
 		"stdout\n"
 		"  --baseline <prev.json>       Compare against a prior cinder.bench/v1 JSON file\n"
 		"  -q, --quiet                  Suppress progress output on stderr\n"
-		"  -h, --help                   Show this help message\n");
+		"  -h, --help                   Show this help message\n",
+		mode_list.c_str(), kv_list.c_str());
 }
 
 } /* namespace */

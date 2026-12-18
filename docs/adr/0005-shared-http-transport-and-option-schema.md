@@ -1,6 +1,6 @@
 # ADR 0005: Shared HTTP/1.1 Transport, Serving Intake & Zero-GPU Option Schema
 
-Status: proposed
+Status: accepted
 
 ## Context
 
@@ -33,7 +33,7 @@ This ADR locks the serving transport, request-intake, option-schema, and config-
 ### 4. One Zero-GPU `EngineOptionSchema` (`engine/engine_options.{h,cpp}`)
 - `engine/engine_options.{h,cpp}` MUST remain strictly zero-GPU (no Metal, HIP, CUDA, or `macrdna` runtime headers) and own:
   - Canonical `ExecMode`, `KvCacheType`, `AutoPolicy`, `RecurrentStateFormat`, and `VisionGpuChoice` enums (eliminating duplicate `FitExecMode` enums and `static_cast<ExecMode>` bridges).
-  - Declarative flag metadata, string parsers/formatters, `kReservedFlags` derivation for `router.toml`, router-to-child `cinder-serve` `argv` serialization, and canonical enum value lists for `cinder mcp` tool schemas.
+  - Declarative flag metadata (`EngineOptionSpec` / `canonical_engine_option_specs()`), string parsers/formatters (`is_canonical_exec_mode`, `is_canonical_kv_type`, `join_canonical_names`), router-reserved flag enforcement for `router.toml` (`find_engine_option_spec()`), router-to-child `cinder-serve` `argv` coverage, and canonical enum value lists for `cinder mcp` tool schemas and CLI usage/validation messages.
 - Adding a new engine option or enum value MUST require editing `engine/engine_options.{h,cpp}` rather than maintaining parallel allowlists in `cinder_launch.cpp`, `cinder_bench.cpp`, `cinder_calibrate.cpp`, `cinder_models.cpp`, `cinder_router_config.cpp`, `cinder_device_pool.cpp`, and `cinder_mcp.cpp`.
 
 ### 5. `ModelConfig` Owns Its Forward-Identity Hash
@@ -65,11 +65,11 @@ This ADR locks the serving transport, request-intake, option-schema, and config-
 
 ## Automated Enforcement
 
-`scripts/check-serving-seams.sh` (`make check-serving-seams`, invoked automatically by `make test-asan`) mechanically verifies:
+`scripts/check-serving-seams.sh` (`make check-serving-seams`, invoked automatically by `make test-asan`) mechanically verifies with empty transitional allowlists (`THREAD_LOCAL_REPLY_ALLOWLIST`, `HTTP_DUP_ALLOWLIST`, `OPTION_SCHEMA_DUP_ALLOWLIST`, `ROUTER_DRAFTER_ALLOWLIST`):
 1. **No `thread_local` CORS/reply globals:** Zero `thread_local` CORS or reply-origin state in `engine/server.cpp` or `engine/scope_server.cpp`.
-2. **Single HTTP/auth/CORS owner:** Zero duplicate `constant_time_equals`, `verify_request_api_key`, `is_loopback_origin`, `parse_cors_origin_config`, or `read_http_request` definitions outside `engine/http_transport.{h,cpp}`.
-3. **Transitive zero-GPU option schema isolation:** Walk transitive local `"..."` includes from `engine/engine_options.{h,cpp}` to verify zero direct or transitive Metal, HIP, CUDA, `<macrdna/...>`, `scheduler.h`, or `backend.h` includes; zero duplicate `is_valid_kv_type`, `is_valid_mode`, `FitExecMode`, or `static_cast<ExecMode>` bridges in `engine/` or `src/cli/`.
+2. **Single HTTP/auth/CORS owner:** Zero duplicate `constant_time_equals`, `verify_request_api_key`, `is_loopback_origin`, `parse_cors_origin_config`, `read_http_request`, or `IncrementalChunkDecoder` definitions outside `engine/http_transport.{h,cpp}` (with `scope_server.{h,cpp}` permitted only as thin forwarding wrappers to `cinder::http::is_loopback_origin`).
+3. **Transitive zero-GPU isolation & option schema deduplication:** Walk transitive local `"..."` includes from `engine/engine_options.{h,cpp}` and `engine/http_transport.{h,cpp}` to verify zero direct or transitive Metal, HIP, CUDA, `<macrdna/...>`, `scheduler.h`, or `backend.h` includes; zero duplicate `is_valid_kv_type`, `is_valid_mode`, `FitExecMode`, or `static_cast<ExecMode>` bridges anywhere in `engine/` or `src/cli/`.
 4. **No mirrored router drafter sizing:** Zero `estimate_router_dflash2_bytes` / `estimate_router_eagle3_bytes` duplicates in `src/cli/cinder_device_pool.cpp` (cross-enforcing ADR 0004).
-5. **Round-trip & wire test coverage (`make test-asan`):** In-memory RFC 9112 smuggling/framing tests for `HttpTransport`, table-driven router-to-child `argv` round-trip tests for `EngineOptionSchema`, and `ModelConfig::hash_forward_identity()` field-mutation tests.
+5. **Round-trip & wire test coverage (`make test-asan`):** In-memory RFC 9112 smuggling/framing tests in `tests/test_http_transport.cpp`, table-driven router-to-child `argv` & schema round-trip tests in `tests/test_engine_options_roundtrip.cpp`, and `ModelConfig::append_forward_identity()` coverage in `engine/model_config.h` / `engine/scheduler.cpp`.
 
-During incremental migration, `scripts/check-serving-seams.sh` may scope checks to already-migrated seams via an explicit transitional allowlist, which MUST be emptied before this ADR transitions from `proposed` to `accepted`. Any intentional change to these seams MUST update this ADR and `scripts/check-serving-seams.sh` in the same PR.
+Any intentional change to these seams MUST update this ADR and `scripts/check-serving-seams.sh` in the same PR.
