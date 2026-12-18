@@ -14,6 +14,7 @@
 #include "json.h"
 #include "kokoro_backend.h"
 #include "mini_gguf.h"
+#include "mock_cuda.h"
 #include "mock_hip.h"
 #include "model_store.h"
 #include "parakeet_backend.h"
@@ -1792,11 +1793,273 @@ void test_modality_hip_injected_runtime_lifecycle(const std::string &mock_lib_pa
 	}
 }
 
+void test_hip_runtime_probe_and_extensions(const std::string &mock_lib_path)
+{
+	static_assert(is_hip_kernel_arg_v<void *>);
+	static_assert(is_hip_kernel_arg_v<const float *>);
+	static_assert(is_hip_kernel_arg_v<uint32_t>);
+	static_assert(is_hip_kernel_arg_v<float>);
+	static_assert(!is_hip_kernel_arg_v<std::string>);
+	static_assert(!is_hip_kernel_arg_v<std::vector<float>>);
+	static_assert(!is_hip_kernel_arg_v<std::nullptr_t>);
+
+	void *dl = ::dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+	CHECK(dl != nullptr);
+	auto get_state =
+		reinterpret_cast<struct mock_hip_state *(*)()>(::dlsym(dl, "mock_hip_get_state"));
+	auto reset_state = reinterpret_cast<void (*)()>(::dlsym(dl, "mock_hip_reset_state"));
+	auto set_sig = reinterpret_cast<int (*)(const char *, const char *)>(
+		::dlsym(dl, "mock_hip_set_signature"));
+	CHECK(get_state != nullptr && reset_state != nullptr && set_sig != nullptr);
+
+	/* 1. probe_device_vram reports online status even when hipMemGetInfo is unavailable/fails */
+	reset_state();
+	{
+		HipRuntimeConfig cfg{};
+		cfg.lib_path = mock_lib_path;
+		cfg.device_id = 0;
+
+		uint64_t free_b = 123u;
+		uint64_t total_b = 456u;
+		bool vram_known = true;
+		std::string err;
+
+		get_state()->device_count = 0;
+		CHECK(HipRuntime::probe_device_vram(cfg, free_b, total_b, &err, &vram_known) != 0);
+		CHECK_EQ(free_b, 0u);
+		CHECK_EQ(total_b, 0u);
+		CHECK(!vram_known);
+
+		reset_state();
+		free_b = 123u;
+		total_b = 456u;
+		vram_known = true;
+		err.clear();
+		CHECK_EQ(HipRuntime::probe_device_vram(cfg, free_b, total_b, &err, &vram_known), 0);
+		CHECK_EQ(free_b, 0u);
+		CHECK_EQ(total_b, 0u);
+		CHECK(!vram_known);
+
+		get_state()->total_vram_bytes = 32ULL << 30;
+		err.clear();
+		CHECK_EQ(HipRuntime::probe_device_vram(cfg, free_b, total_b, &err, &vram_known), 0);
+		CHECK(vram_known);
+		CHECK_EQ(free_b, 32ULL << 30);
+		CHECK_EQ(total_b, 32ULL << 30);
+		CHECK_EQ(get_state()->module_load_count, 0);
+		CHECK_EQ(get_state()->malloc_count, 0);
+		CHECK_EQ(get_state()->last_stream_flags, 0u);
+		CHECK_EQ(get_state()->last_event_flags, 0u);
+		CHECK_EQ(get_state()->event_record_count, 0);
+	}
+
+	/* 2. require_host_alloc + require_memset + graph API + format_error + typed launch */
+	reset_state();
+	TempFile elf_hsaco("cinder_rt_ext");
+	std::vector<uint8_t> elf_bytes(128u, 0u);
+	elf_bytes[0] = 0x7Fu;
+	elf_bytes[1] = 'E';
+	elf_bytes[2] = 'L';
+	elf_bytes[3] = 'F';
+	CHECK(elf_hsaco.write_bytes(elf_bytes.data(), elf_bytes.size()));
+
+	CHECK_EQ(set_sig("unit_test_typed_kernel", "puf"), 0);
+
+	HipRuntimeConfig cfg{};
+	cfg.lib_path = mock_lib_path;
+	cfg.module_path = elf_hsaco.path;
+	cfg.require_memset = true;
+	cfg.require_host_alloc = true;
+
+	HipRuntime rt;
+	std::string err;
+	CHECK_EQ(rt.init(cfg, &err), 0);
+	CHECK(rt.ready());
+	CHECK(rt.api().graph.available());
+	CHECK(rt.format_error(0).find("hipSuccess") != std::string::npos);
+	CHECK(format_hip_error(rt.api(), 1).find("hipErrorMock") != std::string::npos);
+
+	void *fn = nullptr;
+	CHECK_EQ(rt.get_function("unit_test_typed_kernel", &fn, &err), 0);
+	void *fn0 = nullptr;
+	CHECK_EQ(rt.get_function("unit_test_zero_arg_kernel", &fn0, &err), 0);
+
+	int sentinel = 42;
+	void *ptr_arg = &sentinel;
+	get_state()->launch_log_count = 0;
+
+	CHECK_EQ(rt.launch(fn, 4u, 2u, 64u, 128u, ptr_arg, uint32_t(16u), float(1.5f)), 0);
+	CHECK_EQ(get_state()->launch_log_count, 1);
+	{
+		const mock_hip_launch_record &rec = get_state()->launch_log[0];
+		CHECK_EQ(rec.gx, 4u);
+		CHECK_EQ(rec.gy, 2u);
+		CHECK_EQ(rec.gz, 1u);
+		CHECK_EQ(rec.bx, 64u);
+		CHECK_EQ(rec.shared, 128u);
+		CHECK_EQ(rec.n_args, 3);
+		CHECK_EQ(rec.args[0],
+		         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr_arg)));
+		CHECK_EQ(rec.args[1], 16ULL);
+		uint32_t fbits = 0u;
+		const float fval = 1.5f;
+		std::memcpy(&fbits, &fval, sizeof(fbits));
+		CHECK_EQ(rec.args[2], static_cast<unsigned long long>(fbits));
+	}
+
+	CHECK_EQ(rt.launch3d(fn, 2u, 3u, 5u, 32u, 64u, ptr_arg, uint32_t(7u), float(-2.0f)), 0);
+	CHECK_EQ(get_state()->launch_log_count, 2);
+	{
+		const mock_hip_launch_record &rec = get_state()->launch_log[1];
+		CHECK_EQ(rec.gx, 2u);
+		CHECK_EQ(rec.gy, 3u);
+		CHECK_EQ(rec.gz, 5u);
+		CHECK_EQ(rec.bx, 32u);
+		CHECK_EQ(rec.shared, 64u);
+		CHECK_EQ(rec.n_args, 3);
+		CHECK_EQ(rec.args[1], 7ULL);
+		uint32_t fbits = 0u;
+		const float fval = -2.0f;
+		std::memcpy(&fbits, &fval, sizeof(fbits));
+		CHECK_EQ(rec.args[2], static_cast<unsigned long long>(fbits));
+	}
+
+	CHECK_EQ(rt.launch(fn0, 1u, 1u, 32u, 0u), 0);
+	CHECK_EQ(rt.launch3d(fn0, 1u, 1u, 2u, 32u, 0u), 0);
+	CHECK_EQ(get_state()->launch_log_count, 4);
+
+	rt.shutdown();
+}
+
+void test_hip_runtime_cuda_flavor_and_ctx_balance(const std::string &mock_cuda_path)
+{
+	void *dl = ::dlopen(mock_cuda_path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+	CHECK(dl != nullptr);
+	auto get_state =
+		reinterpret_cast<struct mock_cuda_state *(*)()>(::dlsym(dl, "mock_cuda_get_state"));
+	auto reset_state = reinterpret_cast<void (*)()>(::dlsym(dl, "mock_cuda_reset_state"));
+	CHECK(get_state != nullptr && reset_state != nullptr);
+
+	/* 1. require_host_alloc is enforced for CUDA too and returns -ENOSYS */
+	reset_state();
+	{
+		HipRuntimeConfig cfg{};
+		cfg.flavor = GpuRuntimeFlavor::Cuda;
+		cfg.lib_path = mock_cuda_path;
+		cfg.require_host_alloc = true;
+		cfg.load_module = false;
+		HipRuntime rt;
+		std::string err;
+		CHECK_EQ(rt.init(cfg, &err), -ENOSYS);
+		CHECK(!err.empty());
+		CHECK(!rt.ready());
+		CHECK_EQ(get_state()->primary_ctx_retain_count, 0);
+		CHECK_EQ(get_state()->primary_ctx_release_count, 0);
+	}
+
+	/* 2. probe_device_vram under CUDA: offline vs online-without-VRAM vs online-with-VRAM */
+	reset_state();
+	{
+		HipRuntimeConfig cfg{};
+		cfg.flavor = GpuRuntimeFlavor::Cuda;
+		cfg.lib_path = mock_cuda_path;
+		uint64_t free_b = 99u;
+		uint64_t total_b = 99u;
+		bool vram_known = true;
+		std::string err;
+
+		get_state()->device_count = 0;
+		CHECK(HipRuntime::probe_device_vram(cfg, free_b, total_b, &err, &vram_known) != 0);
+		CHECK_EQ(free_b, 0u);
+		CHECK_EQ(total_b, 0u);
+		CHECK(!vram_known);
+		CHECK_EQ(get_state()->primary_ctx_retain_count, 0);
+		CHECK_EQ(get_state()->primary_ctx_release_count, 0);
+
+		/* cuCtxSetCurrent failure releases the retained primary context */
+		reset_state();
+		get_state()->fail_ctx_set_current = 1;
+		CHECK(HipRuntime::probe_device_vram(cfg, free_b, total_b, &err, &vram_known) != 0);
+		CHECK_EQ(get_state()->primary_ctx_retain_count, 1);
+		CHECK_EQ(get_state()->primary_ctx_release_count, 1);
+
+		/* Online device with cuMemGetInfo failing -> returns 0 with vram_known == false */
+		reset_state();
+		free_b = 99u;
+		total_b = 99u;
+		vram_known = true;
+		CHECK_EQ(HipRuntime::probe_device_vram(cfg, free_b, total_b, &err, &vram_known), 0);
+		CHECK(!vram_known);
+		CHECK_EQ(free_b, 0u);
+		CHECK_EQ(total_b, 0u);
+		CHECK_EQ(get_state()->primary_ctx_retain_count, 1);
+		CHECK_EQ(get_state()->primary_ctx_release_count, 1);
+
+		/* Online device with VRAM -> returns 0 with vram_known == true */
+		get_state()->total_vram_bytes = 24ULL << 30;
+		CHECK_EQ(HipRuntime::probe_device_vram(cfg, free_b, total_b, &err, &vram_known), 0);
+		CHECK(vram_known);
+		CHECK_EQ(free_b, 24ULL << 30);
+		CHECK_EQ(total_b, 24ULL << 30);
+		CHECK_EQ(get_state()->primary_ctx_retain_count, 2);
+		CHECK_EQ(get_state()->primary_ctx_release_count, 2);
+	}
+
+	/* 3. CUDA HipRuntime init/graph/format_error/shutdown and module-failure rollback balance */
+	reset_state();
+	{
+		TempFile elf_cubin("cinder_rt_cubin");
+		std::vector<uint8_t> elf_bytes(128u, 0u);
+		elf_bytes[0] = 0x7Fu;
+		elf_bytes[1] = 'E';
+		elf_bytes[2] = 'L';
+		elf_bytes[3] = 'F';
+		CHECK(elf_cubin.write_bytes(elf_bytes.data(), elf_bytes.size()));
+
+		HipRuntimeConfig cfg{};
+		cfg.flavor = GpuRuntimeFlavor::Cuda;
+		cfg.lib_path = mock_cuda_path;
+		cfg.module_path = elf_cubin.path;
+		cfg.require_memset = true;
+		cfg.require_host_alloc = false;
+		cfg.load_module = true;
+
+		HipRuntime rt;
+		std::string err;
+		CHECK_EQ(rt.init(cfg, &err), 0);
+		CHECK(rt.ready());
+		CHECK(rt.api().cuDevicePrimaryCtxRelease != nullptr);
+		CHECK(rt.api().graph.available());
+		CHECK(rt.format_error(0).find("CUDA_SUCCESS") != std::string::npos);
+		CHECK(format_hip_error(rt.api(), 1).find("CUDA_ERROR_MOCK") != std::string::npos);
+		CHECK_EQ(get_state()->primary_ctx_retain_count, 1);
+		CHECK_EQ(get_state()->primary_ctx_release_count, 0);
+
+		rt.shutdown();
+		CHECK_EQ(get_state()->primary_ctx_retain_count, 1);
+		CHECK_EQ(get_state()->primary_ctx_release_count, 1);
+
+		/* Failure after primary ctx retain (bad cubin path) still releases on rollback */
+		cfg.module_path = "/tmp/cinder_nonexistent_cuda_module.cubin";
+		CHECK(rt.init(cfg, &err) != 0);
+		CHECK(!rt.ready());
+		CHECK_EQ(get_state()->primary_ctx_retain_count, 2);
+		CHECK_EQ(get_state()->primary_ctx_release_count, 2);
+	}
+}
+
 std::string resolve_default_mock_hip_path()
 {
 	if (::access("./build/asan/test_mock_hip.dylib", R_OK) == 0)
 		return "./build/asan/test_mock_hip.dylib";
 	return "./build/test_mock_hip.dylib";
+}
+
+std::string resolve_default_mock_cuda_path()
+{
+	if (::access("./build/asan/test_mock_cuda.dylib", R_OK) == 0)
+		return "./build/asan/test_mock_cuda.dylib";
+	return "./build/test_mock_cuda.dylib";
 }
 
 } /* namespace */
@@ -1805,6 +2068,8 @@ int main(int argc, char **argv)
 {
 	const std::string mock_path =
 		(argc > 1) ? std::string(argv[1]) : resolve_default_mock_hip_path();
+	const std::string mock_cuda_path =
+		(argc > 2) ? std::string(argv[2]) : resolve_default_mock_cuda_path();
 	test_hip_runtime_injected_mock_and_bar0_chunking(mock_path);
 	test_hip_runtime_concurrent_sync_stream(mock_path);
 	test_weight_materializer_roundtrip_and_nan_reject();
@@ -1812,6 +2077,8 @@ int main(int argc, char **argv)
 	test_modality_memory_bytes_and_unload(mock_path);
 	test_cpu_vision_and_audio_vlm_on_heartbeat();
 	test_modality_hip_injected_runtime_lifecycle(mock_path);
+	test_hip_runtime_probe_and_extensions(mock_path);
+	test_hip_runtime_cuda_flavor_and_ctx_balance(mock_cuda_path);
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_device_runtimes: %d FAILED\n", g_failures);

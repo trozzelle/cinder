@@ -10,10 +10,13 @@
 #ifndef CINDER_ENGINE_HIP_RUNTIME_H
 #define CINDER_ENGINE_HIP_RUNTIME_H
 
+#include "hip_graph_cache.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <type_traits>
 
 namespace cinder
 {
@@ -29,6 +32,7 @@ struct HipRuntimeConfig {
 	std::string module_path; /* .hsaco or .cubin; falls back to env/artifact_paths */
 	int device_id = 0;
 	bool require_memset = true;
+	bool require_host_alloc = false;
 	bool load_module = true;
 	size_t h2d_chunk_bytes = kHipBar0H2dChunkBytes;
 };
@@ -79,6 +83,7 @@ struct HipRuntimeApi {
 	/* CUDA Driver API entry points (used when flavor == GpuRuntimeFlavor::Cuda) */
 	int (*cuDeviceGet)(int *, int) = nullptr;
 	int (*cuDevicePrimaryCtxRetain)(void **, int) = nullptr;
+	int (*cuDevicePrimaryCtxRelease)(int) = nullptr;
 	int (*cuCtxSetCurrent)(void *) = nullptr;
 	int (*cuDeviceGetAttribute)(int *, int, int) = nullptr;
 	int (*cuGetErrorName)(int, const char **) = nullptr;
@@ -89,7 +94,15 @@ struct HipRuntimeApi {
 	int (*cuMemcpyDtoDAsync)(uint64_t, uint64_t, size_t, void *) = nullptr;
 	int (*cuMemsetD8Async)(uint64_t, unsigned char, size_t, void *) = nullptr;
 	int (*cuModuleLoad)(void **, const char *) = nullptr;
+
+	HipGraphApi graph{};
 };
+
+std::string format_hip_error(const HipRuntimeApi &api, int rc);
+
+template <typename T>
+inline constexpr bool is_hip_kernel_arg_v = std::is_trivially_copyable_v<std::remove_cv_t<T>> &&
+                                            !std::is_null_pointer_v<std::remove_cv_t<T>>;
 
 class HipRuntime
 {
@@ -102,6 +115,10 @@ public:
 
 	int init(const HipRuntimeConfig &cfg = {}, std::string *err = nullptr);
 	void shutdown();
+
+	static int probe_device_vram(const HipRuntimeConfig &cfg, uint64_t &free_bytes,
+	                             uint64_t &total_bytes, std::string *err = nullptr,
+	                             bool *out_vram_known = nullptr);
 
 	bool ready() const
 	{
@@ -151,12 +168,45 @@ public:
 	int memset_async(void *dst_dev, int value, size_t nbytes, void *stream_override = nullptr,
 	                 std::string *err = nullptr) const;
 	int sync_stream(void *stream_override = nullptr, std::string *err = nullptr) const;
+	std::string format_error(int rc) const;
+
 	int launch_kernel(void *fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by,
 	                  uint32_t bz, uint32_t shared_mem, void **params,
 	                  void *stream_override = nullptr, std::string *err = nullptr) const;
 
+	int launch3d(void *fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx,
+	             uint32_t shared_mem) const
+	{
+		return launch_kernel(fn, gx, gy, gz, bx, 1u, 1u, shared_mem, nullptr);
+	}
+
+	template <typename... Args>
+		requires(sizeof...(Args) > 0)
+	int launch3d(void *fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx,
+	             uint32_t shared_mem, Args... args) const
+	{
+		static_assert((is_hip_kernel_arg_v<Args> && ...),
+		              "HIP kernel arguments must be trivially copyable");
+		void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
+		return launch_kernel(fn, gx, gy, gz, bx, 1u, 1u, shared_mem, params);
+	}
+
+	int launch(void *fn, uint32_t gx, uint32_t gy, uint32_t bx, uint32_t shared_mem) const
+	{
+		return launch3d(fn, gx, gy, 1u, bx, shared_mem);
+	}
+
+	template <typename... Args>
+		requires(sizeof...(Args) > 0)
+	int launch(void *fn, uint32_t gx, uint32_t gy, uint32_t bx, uint32_t shared_mem,
+	           Args... args) const
+	{
+		return launch3d(fn, gx, gy, 1u, bx, shared_mem, args...);
+	}
+
 private:
 	bool ready_ = false;
+	bool cuda_ctx_retained_ = false;
 	HipRuntimeApi api_{};
 	int device_id_ = 0;
 	void *module_ = nullptr;

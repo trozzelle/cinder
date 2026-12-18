@@ -66,24 +66,6 @@ std::string canonical_path_or_raw(const std::string &p)
 	return p;
 }
 
-std::string format_hip_err(const HipRuntimeApi &api, int rc)
-{
-	if (api.flavor == GpuRuntimeFlavor::Cuda) {
-		if (api.cuGetErrorName) {
-			const char *s = nullptr;
-			if (api.cuGetErrorName(rc, &s) == kHipSuccess && s != nullptr)
-				return std::string(s) + " (" + std::to_string(rc) + ")";
-		}
-		return "cudaError (" + std::to_string(rc) + ")";
-	}
-	if (api.hipGetErrorName) {
-		const char *s = api.hipGetErrorName(rc);
-		if (s != nullptr)
-			return std::string(s) + " (" + std::to_string(rc) + ")";
-	}
-	return "hipError (" + std::to_string(rc) + ")";
-}
-
 size_t sanitize_h2d_chunk_bytes(size_t requested)
 {
 	if (requested == 0u || requested > kHipBar0H2dChunkBytes)
@@ -238,6 +220,12 @@ int load_or_get_runtime_api(GpuRuntimeFlavor flavor, const std::string &resolved
 		(void)load_sym(dl, "cuMemGetInfo_v2", api.hipMemGetInfo, false);
 		ok &= load_sym(dl, "cuDeviceGet", api.cuDeviceGet);
 		ok &= load_sym(dl, "cuDevicePrimaryCtxRetain", api.cuDevicePrimaryCtxRetain);
+		(void)load_sym(dl, "cuDevicePrimaryCtxRelease_v2", api.cuDevicePrimaryCtxRelease,
+		               false);
+		if (!api.cuDevicePrimaryCtxRelease) {
+			(void)load_sym(dl, "cuDevicePrimaryCtxRelease",
+			               api.cuDevicePrimaryCtxRelease, false);
+		}
 		ok &= load_sym(dl, "cuCtxSetCurrent", api.cuCtxSetCurrent);
 		(void)load_sym(dl, "cuDeviceGetAttribute", api.cuDeviceGetAttribute, false);
 		(void)load_sym(dl, "cuGetErrorName", api.cuGetErrorName, false);
@@ -259,6 +247,7 @@ int load_or_get_runtime_api(GpuRuntimeFlavor flavor, const std::string &resolved
 		ok &= load_sym(dl, "cuEventRecord", api.hipEventRecord);
 		ok &= load_sym(dl, "cuEventSynchronize", api.hipEventSynchronize);
 		ok &= (api.cuModuleLoad != nullptr || api.hipModuleLoadData != nullptr);
+		api.graph = load_cuda_graph_api(dl);
 	} else {
 		ok &= load_sym(dl, "hipInit", api.hipInit);
 		ok &= load_sym(dl, "hipGetDeviceCount", api.hipGetDeviceCount);
@@ -303,6 +292,7 @@ int load_or_get_runtime_api(GpuRuntimeFlavor flavor, const std::string &resolved
 		const bool has_mod =
 			api.hipModuleLoadData != nullptr || api.hipModuleLoad != nullptr;
 		ok &= has_memcpy && has_stream && has_sync && has_mod;
+		api.graph = load_hip_graph_api(dl);
 	}
 
 	if (!ok) {
@@ -399,7 +389,7 @@ int acquire_cached_module(const HipRuntimeApi &api, const std::string &resolved_
 	}
 	if (hrc != kHipSuccess || mod == nullptr) {
 		set_err(err, "HipRuntime: module load('" + resolved_mod +
-		                     "') failed: " + format_hip_err(api, hrc));
+		                     "') failed: " + format_hip_error(api, hrc));
 		return -EINVAL;
 	}
 
@@ -468,34 +458,26 @@ int record_and_sync_event(const HipRuntimeApi &api, void *ev, void *stream, std:
 {
 	int hrc = api.hipEventRecord(ev, stream);
 	if (hrc != kHipSuccess) {
-		set_err(err, "HipRuntime: event record failed: " + format_hip_err(api, hrc));
+		set_err(err, "HipRuntime: event record failed: " + format_hip_error(api, hrc));
 		return -EIO;
 	}
 	hrc = api.hipEventSynchronize(ev);
 	if (hrc != kHipSuccess) {
-		set_err(err, "HipRuntime: event synchronize failed: " + format_hip_err(api, hrc));
+		set_err(err, "HipRuntime: event synchronize failed: " + format_hip_error(api, hrc));
 		return -EIO;
 	}
 	return 0;
 }
 
-} /* namespace */
-
-HipRuntime::~HipRuntime()
+int resolve_and_load_runtime_api(const HipRuntimeConfig &cfg, std::string &resolved_lib,
+                                 HipRuntimeApi &api, std::string *err)
 {
-	shutdown();
-}
-
-int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)
-{
-	shutdown();
-
 	if (cfg.device_id < 0) {
 		set_err(err, "HipRuntime: invalid negative device_id");
 		return -EINVAL;
 	}
 
-	const std::string resolved_lib = resolve_lib_path(cfg.flavor, cfg.lib_path);
+	resolved_lib = resolve_lib_path(cfg.flavor, cfg.lib_path);
 	if (resolved_lib.empty()) {
 		set_err(err,
 		        std::string("HipRuntime: could not locate ") +
@@ -504,25 +486,34 @@ int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)
 		return -ENODEV;
 	}
 
-	HipRuntimeApi api{};
-	int rc = load_or_get_runtime_api(cfg.flavor, resolved_lib, api, err);
-	if (rc != 0)
-		return rc;
+	return load_or_get_runtime_api(cfg.flavor, resolved_lib, api, err);
+}
 
-	if (cfg.require_memset) {
-		const bool has_memset = (cfg.flavor == GpuRuntimeFlavor::Cuda)
-		                                ? (api.cuMemsetD8Async != nullptr)
-		                                : (api.hipMemsetAsync != nullptr);
-		if (!has_memset) {
-			set_err(err,
-			        "HipRuntime: memset symbol unavailable in '" + resolved_lib + "'");
-			return -ENOSYS;
-		}
-	}
+struct CachedCudaPrimaryCtx {
+	int cuda_dev = 0;
+	void *cuda_ctx = nullptr;
+};
+
+struct CudaPrimaryCtxCache {
+	std::mutex mu;
+	std::unordered_map<std::string, CachedCudaPrimaryCtx> entries;
+};
+
+CudaPrimaryCtxCache &cuda_primary_ctx_cache()
+{
+	static CudaPrimaryCtxCache cache;
+	return cache;
+}
+
+int init_and_select_device(const HipRuntimeConfig &cfg, const std::string &resolved_lib,
+                           HipRuntimeApi &api, std::string *err, bool *out_cuda_ctx_retained)
+{
+	if (out_cuda_ctx_retained)
+		*out_cuda_ctx_retained = false;
 
 	int hrc = api.hipInit(0u);
 	if (hrc != kHipSuccess) {
-		set_err(err, "HipRuntime: init(0) failed: " + format_hip_err(api, hrc));
+		set_err(err, "HipRuntime: init(0) failed: " + format_hip_error(api, hrc));
 		return -ENODEV;
 	}
 
@@ -537,31 +528,159 @@ int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)
 	if (cfg.flavor == GpuRuntimeFlavor::Cuda) {
 		hrc = api.cuDeviceGet(&api.cuda_dev, cfg.device_id);
 		if (hrc != kHipSuccess) {
-			set_err(err, "HipRuntime: cuDeviceGet failed: " + format_hip_err(api, hrc));
-			return -ENODEV;
-		}
-		hrc = api.cuDevicePrimaryCtxRetain(&api.cuda_ctx, api.cuda_dev);
-		if (hrc != kHipSuccess || api.cuda_ctx == nullptr) {
-			set_err(err, "HipRuntime: cuDevicePrimaryCtxRetain failed: " +
-			                     format_hip_err(api, hrc));
-			return -ENODEV;
-		}
-		hrc = api.cuCtxSetCurrent(api.cuda_ctx);
-		if (hrc != kHipSuccess) {
 			set_err(err,
-			        "HipRuntime: cuCtxSetCurrent failed: " + format_hip_err(api, hrc));
+			        "HipRuntime: cuDeviceGet failed: " + format_hip_error(api, hrc));
 			return -ENODEV;
+		}
+		if (api.cuDevicePrimaryCtxRelease != nullptr) {
+			hrc = api.cuDevicePrimaryCtxRetain(&api.cuda_ctx, api.cuda_dev);
+			if (hrc != kHipSuccess || api.cuda_ctx == nullptr) {
+				set_err(err, "HipRuntime: cuDevicePrimaryCtxRetain failed: " +
+				                     format_hip_error(api, hrc));
+				return -ENODEV;
+			}
+			hrc = api.cuCtxSetCurrent(api.cuda_ctx);
+			if (hrc != kHipSuccess) {
+				(void)api.cuDevicePrimaryCtxRelease(api.cuda_dev);
+				api.cuda_ctx = nullptr;
+				set_err(err, "HipRuntime: cuCtxSetCurrent failed: " +
+				                     format_hip_error(api, hrc));
+				return -ENODEV;
+			}
+			if (out_cuda_ctx_retained)
+				*out_cuda_ctx_retained = true;
+		} else {
+			const std::string key = canonical_path_or_raw(resolved_lib) + "#" +
+			                        std::to_string(cfg.device_id);
+			CudaPrimaryCtxCache &cache = cuda_primary_ctx_cache();
+			std::lock_guard<std::mutex> lk(cache.mu);
+			if (auto it = cache.entries.find(key); it != cache.entries.end()) {
+				api.cuda_dev = it->second.cuda_dev;
+				api.cuda_ctx = it->second.cuda_ctx;
+			} else {
+				hrc = api.cuDevicePrimaryCtxRetain(&api.cuda_ctx, api.cuda_dev);
+				if (hrc != kHipSuccess || api.cuda_ctx == nullptr) {
+					set_err(err,
+					        "HipRuntime: cuDevicePrimaryCtxRetain failed: " +
+					                format_hip_error(api, hrc));
+					return -ENODEV;
+				}
+				cache.entries.emplace(
+					key, CachedCudaPrimaryCtx{api.cuda_dev, api.cuda_ctx});
+			}
+			hrc = api.cuCtxSetCurrent(api.cuda_ctx);
+			if (hrc != kHipSuccess) {
+				set_err(err, "HipRuntime: cuCtxSetCurrent failed: " +
+				                     format_hip_error(api, hrc));
+				return -ENODEV;
+			}
 		}
 	} else {
 		hrc = api.hipSetDevice(cfg.device_id);
 		if (hrc != kHipSuccess) {
 			set_err(err,
-			        "HipRuntime: hipSetDevice failed: " + format_hip_err(api, hrc));
+			        "HipRuntime: hipSetDevice failed: " + format_hip_error(api, hrc));
 			return -ENODEV;
 		}
 	}
+	return 0;
+}
+
+} /* namespace */
+
+std::string format_hip_error(const HipRuntimeApi &api, int rc)
+{
+	if (api.flavor == GpuRuntimeFlavor::Cuda) {
+		if (api.cuGetErrorName) {
+			const char *s = nullptr;
+			if (api.cuGetErrorName(rc, &s) == kHipSuccess && s != nullptr)
+				return std::string(s) + " (" + std::to_string(rc) + ")";
+		}
+		return "cudaError (" + std::to_string(rc) + ")";
+	}
+	if (api.hipGetErrorName) {
+		const char *s = api.hipGetErrorName(rc);
+		if (s != nullptr)
+			return std::string(s) + " (" + std::to_string(rc) + ")";
+	}
+	return "hipError (" + std::to_string(rc) + ")";
+}
+
+HipRuntime::~HipRuntime()
+{
+	shutdown();
+}
+
+int HipRuntime::probe_device_vram(const HipRuntimeConfig &cfg, uint64_t &free_bytes,
+                                  uint64_t &total_bytes, std::string *err, bool *out_vram_known)
+{
+	free_bytes = 0u;
+	total_bytes = 0u;
+	if (out_vram_known)
+		*out_vram_known = false;
+
+	std::string resolved_lib;
+	HipRuntimeApi api{};
+	int rc = resolve_and_load_runtime_api(cfg, resolved_lib, api, err);
+	if (rc != 0)
+		return rc;
+
+	bool retained_cuda_ctx = false;
+	rc = init_and_select_device(cfg, resolved_lib, api, err, &retained_cuda_ctx);
+	if (rc != 0)
+		return rc;
+
+	if (api.hipMemGetInfo) {
+		size_t free_b = 0u, total_b = 0u;
+		if (api.hipMemGetInfo(&free_b, &total_b) == kHipSuccess) {
+			free_bytes = static_cast<uint64_t>(free_b);
+			total_bytes = static_cast<uint64_t>(total_b);
+			if (out_vram_known)
+				*out_vram_known = true;
+		}
+	}
+
+	if (retained_cuda_ctx && api.cuDevicePrimaryCtxRelease)
+		(void)api.cuDevicePrimaryCtxRelease(api.cuda_dev);
+	return 0;
+}
+
+int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)
+{
+	shutdown();
+
+	std::string resolved_lib;
+	HipRuntimeApi api{};
+	int rc = resolve_and_load_runtime_api(cfg, resolved_lib, api, err);
+	if (rc != 0)
+		return rc;
+
+	if (cfg.require_memset) {
+		const bool has_memset = (cfg.flavor == GpuRuntimeFlavor::Cuda)
+		                                ? (api.cuMemsetD8Async != nullptr)
+		                                : (api.hipMemsetAsync != nullptr);
+		if (!has_memset) {
+			set_err(err,
+			        "HipRuntime: memset symbol unavailable in '" + resolved_lib + "'");
+			return -ENOSYS;
+		}
+	}
+
+	if (cfg.require_host_alloc) {
+		if (!api.hipHostMalloc || !api.hipHostGetDevicePointer || !api.hipHostFree) {
+			set_err(err, "HipRuntime: host-alloc symbols unavailable in '" +
+			                     resolved_lib + "'");
+			return -ENOSYS;
+		}
+	}
+
+	bool retained_cuda_ctx = false;
+	rc = init_and_select_device(cfg, resolved_lib, api, err, &retained_cuda_ctx);
+	if (rc != 0)
+		return rc;
 
 	api_ = api;
+	cuda_ctx_retained_ = retained_cuda_ctx;
 	device_id_ = cfg.device_id;
 	h2d_chunk_bytes_ = sanitize_h2d_chunk_bytes(cfg.h2d_chunk_bytes);
 
@@ -584,12 +703,13 @@ int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)
 			total_vram_bytes_ = static_cast<uint64_t>(total_b);
 	}
 
+	int hrc = kHipSuccess;
 	if (api_.hipStreamCreateWithFlags)
 		hrc = api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking);
 	else
 		hrc = api_.hipStreamCreate(&stream_);
 	if (hrc != kHipSuccess || stream_ == nullptr) {
-		set_err(err, "HipRuntime: stream creation failed: " + format_hip_err(api_, hrc));
+		set_err(err, "HipRuntime: stream creation failed: " + format_hip_error(api_, hrc));
 		shutdown();
 		return -EIO;
 	}
@@ -598,8 +718,8 @@ int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)
 	    api_.hipEventSynchronize) {
 		hrc = api_.hipEventCreateWithFlags(&sync_ev_, kHipEventDisableTiming);
 		if (hrc != kHipSuccess || sync_ev_ == nullptr) {
-			set_err(err,
-			        "HipRuntime: event creation failed: " + format_hip_err(api_, hrc));
+			set_err(err, "HipRuntime: event creation failed: " +
+			                     format_hip_error(api_, hrc));
 			shutdown();
 			return -EIO;
 		}
@@ -642,6 +762,10 @@ void HipRuntime::shutdown()
 		(void)api_.hipStreamDestroy(stream_);
 		stream_ = nullptr;
 	}
+	if (cuda_ctx_retained_ && api_.cuDevicePrimaryCtxRelease != nullptr) {
+		(void)api_.cuDevicePrimaryCtxRelease(api_.cuda_dev);
+	}
+	cuda_ctx_retained_ = false;
 	ready_ = false;
 	api_ = HipRuntimeApi{};
 	device_id_ = 0;
@@ -665,7 +789,7 @@ int HipRuntime::bind_current_thread(std::string *err) const
 	}
 	if (hrc != kHipSuccess) {
 		set_err(err,
-		        "HipRuntime: bind_current_thread failed: " + format_hip_err(api_, hrc));
+		        "HipRuntime: bind_current_thread failed: " + format_hip_error(api_, hrc));
 		return -ENODEV;
 	}
 	return 0;
@@ -686,7 +810,7 @@ int HipRuntime::get_function(const char *name, void **out_fn, std::string *err) 
 	const int hrc = api_.hipModuleGetFunction(out_fn, module_, name);
 	if (hrc != kHipSuccess || *out_fn == nullptr) {
 		set_err(err, std::string("HipRuntime: kernel '") + name +
-		                     "' resolution failed: " + format_hip_err(api_, hrc));
+		                     "' resolution failed: " + format_hip_error(api_, hrc));
 		*out_fn = nullptr;
 		return -EINVAL;
 	}
@@ -717,7 +841,7 @@ int HipRuntime::malloc_device(void **out_ptr, size_t nbytes, std::string *err) c
 	}
 	if (hrc != kHipSuccess || *out_ptr == nullptr) {
 		set_err(err, "HipRuntime: device allocation (" + std::to_string(nbytes) +
-		                     " bytes) failed: " + format_hip_err(api_, hrc));
+		                     " bytes) failed: " + format_hip_error(api_, hrc));
 		*out_ptr = nullptr;
 		return -ENOMEM;
 	}
@@ -761,7 +885,7 @@ int HipRuntime::copy_h2d_chunked(void *dst_dev, const void *src_host, size_t nby
 		if (hrc != kHipSuccess) {
 			(void)sync_stream(s, nullptr);
 			set_err(err,
-			        "HipRuntime: H2D transfer failed: " + format_hip_err(api_, hrc));
+			        "HipRuntime: H2D transfer failed: " + format_hip_error(api_, hrc));
 			return -EIO;
 		}
 		const int src_rc = sync_stream(s, err);
@@ -792,7 +916,7 @@ int HipRuntime::copy_d2h(void *dst_host, const void *src_dev, size_t nbytes, voi
 		if (hrc != kHipSuccess) {
 			(void)sync_stream(s, nullptr);
 			set_err(err,
-			        "HipRuntime: D2H transfer failed: " + format_hip_err(api_, hrc));
+			        "HipRuntime: D2H transfer failed: " + format_hip_error(api_, hrc));
 			return -EIO;
 		}
 		const int src_rc = sync_stream(s, err);
@@ -816,7 +940,7 @@ int HipRuntime::copy_d2d(void *dst_dev, const void *src_dev, size_t nbytes, void
 	const int hrc =
 		issue_memcpy_async(api_, dst_dev, src_dev, nbytes, kHipMemcpyDeviceToDevice, s);
 	if (hrc != kHipSuccess) {
-		set_err(err, "HipRuntime: D2D transfer failed: " + format_hip_err(api_, hrc));
+		set_err(err, "HipRuntime: D2D transfer failed: " + format_hip_error(api_, hrc));
 		return -EIO;
 	}
 	return 0;
@@ -849,7 +973,7 @@ int HipRuntime::memset_async(void *dst_dev, int value, size_t nbytes, void *stre
 		hrc = api_.hipMemsetAsync(dst_dev, value, nbytes, s);
 	}
 	if (hrc != kHipSuccess) {
-		set_err(err, "HipRuntime: memset failed: " + format_hip_err(api_, hrc));
+		set_err(err, "HipRuntime: memset failed: " + format_hip_error(api_, hrc));
 		return -EIO;
 	}
 	return 0;
@@ -872,8 +996,8 @@ int HipRuntime::sync_stream(void *stream_override, std::string *err) const
 		void *local_ev = nullptr;
 		const int hrc = api_.hipEventCreateWithFlags(&local_ev, kHipEventDisableTiming);
 		if (hrc != kHipSuccess || local_ev == nullptr) {
-			set_err(err,
-			        "HipRuntime: event creation failed: " + format_hip_err(api_, hrc));
+			set_err(err, "HipRuntime: event creation failed: " +
+			                     format_hip_error(api_, hrc));
 			return -EIO;
 		}
 		const int rc = record_and_sync_event(api_, local_ev, s, err);
@@ -884,13 +1008,18 @@ int HipRuntime::sync_stream(void *stream_override, std::string *err) const
 		const int hrc = api_.hipStreamSynchronize(s);
 		if (hrc != kHipSuccess) {
 			set_err(err, "HipRuntime: stream synchronize failed: " +
-			                     format_hip_err(api_, hrc));
+			                     format_hip_error(api_, hrc));
 			return -EIO;
 		}
 		return 0;
 	}
 	set_err(err, "HipRuntime: no stream synchronization primitive available");
 	return -ENODEV;
+}
+
+std::string HipRuntime::format_error(int rc) const
+{
+	return format_hip_error(api_, rc);
 }
 
 int HipRuntime::launch_kernel(void *fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx,
@@ -905,7 +1034,7 @@ int HipRuntime::launch_kernel(void *fn, uint32_t gx, uint32_t gy, uint32_t gz, u
 	const int hrc = api_.hipModuleLaunchKernel(fn, gx, gy, gz, bx, by, bz, shared_mem, s,
 	                                           params, nullptr);
 	if (hrc != kHipSuccess) {
-		set_err(err, "HipRuntime: kernel launch failed: " + format_hip_err(api_, hrc));
+		set_err(err, "HipRuntime: kernel launch failed: " + format_hip_error(api_, hrc));
 		return -EIO;
 	}
 	return 0;

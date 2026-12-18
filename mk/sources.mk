@@ -50,6 +50,7 @@ ENGINE_CPU_EXTRA_NAMES := \
 	moe_cold_cpu \
 	backend_state_coordinator \
 	model_weight_manifest \
+	scope_capture \
 	backend_cpu \
 	inkling2_model \
 	inkling2_cpu \
@@ -160,8 +161,8 @@ ENGINE_METAL_MODALITY_NAMES := \
 	audio_vlm_metal \
 	parakeet_metal
 
-ENGINE_HIP_RUNTIME_OBJ := $(ENGINE_OBJ_DIR)/hip_runtime.o
-ASAN_HIP_RUNTIME_OBJ := $(ASAN_OBJ_DIR)/engine_hip_runtime.o
+ENGINE_HIP_RUNTIME_OBJ := $(ENGINE_OBJ_DIR)/hip_runtime.o $(ENGINE_OBJ_DIR)/hip_graph_cache.o
+ASAN_HIP_RUNTIME_OBJ := $(ASAN_OBJ_DIR)/engine_hip_runtime.o $(ASAN_OBJ_DIR)/engine_hip_graph_cache.o
 ENGINE_METAL_RUNTIME_OBJS := $(ENGINE_OBJ_DIR)/metal_runtime.o $(ENGINE_OBJ_DIR)/metal_residency.o
 ASAN_METAL_RUNTIME_OBJS := $(ASAN_OBJ_DIR)/engine_mm_metal_runtime.o $(ASAN_OBJ_DIR)/engine_mm_metal_residency.o
 
