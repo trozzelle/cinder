@@ -13,8 +13,10 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli_options.h"
 #include "dflash2_model.h"
+#include "engine_config.h"
 #include "gguf.h"
 #include "model_fit.h"
+#include "model_memory_geometry.h"
 #include "model_store.h"
 
 #include <cassert>
@@ -93,6 +95,16 @@ public:
 	{
 		TensorView tv;
 		tv.name   = name;
+		tv.nbytes = static_cast<size_t>(nbytes);
+		tensors_[name] = tv;
+	}
+	void add_2d(const std::string &name, uint64_t d0, uint64_t d1, uint64_t nbytes)
+	{
+		TensorView tv;
+		tv.name = name;
+		tv.ndims = 2u;
+		tv.dims[0] = d0;
+		tv.dims[1] = d1;
 		tv.nbytes = static_cast<size_t>(nbytes);
 		tensors_[name] = tv;
 	}
@@ -1442,6 +1454,180 @@ void test_auto_disagg_and_prefill_first()
 	            "policy\n");
 }
 
+void test_layer_split_asymmetric_swa_full_pricing()
+{
+	ModelConfig cfg{};
+	cfg.arch = ArchKind::Gemma3;
+	cfg.n_layers = 12u;
+	cfg.d_model = 2048u;
+	cfg.n_heads = 16u;
+	cfg.n_kv_heads = 4u;
+	cfg.head_dim = 128u;
+	cfg.max_seq_len = 32768u;
+	cfg.sliding_window = 1024u;
+	cfg.layer_kinds.assign(12u, LayerKind::FullAttention);
+	cfg.layer_sliding_windows.assign(12u, 1024u);
+	cfg.layer_sliding_windows[5] = 0u;
+	cfg.layer_sliding_windows[11] = 0u;
+
+	FakeStore store;
+	const uint64_t layer_w = 512ull * kMiB;
+	const uint64_t embed_w = 512ull * kMiB;
+	const uint64_t head_w = 512ull * kMiB;
+	store.add("token_embd.weight", embed_w);
+	store.add("output.weight", head_w);
+	for (uint32_t l = 0u; l < cfg.n_layers; ++l)
+		store.add("blk." + std::to_string(l) + ".attn_q.weight", layer_w);
+
+	ModelFootprint fp{};
+	assert(inspect_model_footprint_store(store, cfg, KvCacheType::F16, KvCacheType::F16, fp) ==
+	       0);
+
+	const HardwareProfile hw = make_mac64_r9700(/*hip_online=*/true);
+	for (uint32_t req_chunk : {0u, 256u}) {
+		const uint32_t eff_chunk = (req_chunk > 0u) ? req_chunk : kDefaultPrefillChunk;
+		FitRequest req;
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::LayerSplit;
+		req.has_first_gpu = true;
+		req.first_gpu = FitGpuChoice::Hip;
+		req.has_second_gpu = true;
+		req.second_gpu = FitGpuChoice::Metal;
+		req.split_layer = 5u;
+		req.requested_context_len = 32768u;
+		req.max_batch_size = 2u;
+		req.prefill_chunk = req_chunk;
+
+		const FitPlan p = plan_model_fit(fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::LayerSplit);
+		assert(p.split_layer == 5u);
+
+		const PartitionStateEstimate s1 = estimate_partition_state_bytes(
+			cfg, 0u, 5u, 32768u, eff_chunk, 2u, 2u, 1u, KvCacheType::F16,
+			KvCacheType::F16, RecurrentStateFormat::Fp32);
+		const PartitionStateEstimate s2 = estimate_partition_state_bytes(
+			cfg, 5u, 12u, 32768u, eff_chunk, 2u, 2u, 1u, KvCacheType::F16,
+			KvCacheType::F16, RecurrentStateFormat::Fp32);
+		assert(s1.kv_bytes_per_token == 0u);
+
+		const uint64_t embed_est = (embed_w + head_w) / 2u;
+		const uint64_t head_est = (embed_w + head_w) - embed_est;
+		const uint64_t expected_hip = embed_est + 5ull * layer_w +
+		                              s1.total_bytes(32768u, 2u) +
+		                              fp.runtime_overhead_bytes;
+		const uint64_t expected_metal = head_est + 7ull * layer_w +
+		                                s2.total_bytes(32768u, 2u) +
+		                                fp.runtime_overhead_bytes;
+		assert(p.hip_bytes == expected_hip);
+		assert(p.metal_bytes == expected_metal);
+	}
+
+	std::printf("  [PASS] LayerSplit asymmetric 5:1 SWA/Full ownership pricing\n");
+}
+
+void test_audio_vlm_single_hip_charges_hip()
+{
+	HardwareProfile hw = make_mac64_r9700(/*hip_online=*/true);
+
+	/* 1. Direct footprint construction with separate audio_vlm_bytes. */
+	{
+		ModelFootprint fp = make_dense(/*weight_gib=*/8u, /*layers=*/32u);
+		fp.has_audio_vlm = true;
+		fp.audio_vlm_bytes = 512ull * kMiB;
+
+		FitRequest req;
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::SingleHip;
+		req.requested_context_len = 4096u;
+		req.vision_gpu = VisionGpuChoice::Auto;
+
+		const FitPlan p_hip = plan_model_fit(fp, hw, req);
+		assert(p_hip.fits);
+		assert(p_hip.chosen_mode == FitExecMode::SingleHip);
+		assert(p_hip.metal_bytes == 0u);
+
+		ModelFootprint text_only = fp;
+		text_only.has_audio_vlm = false;
+		text_only.audio_vlm_bytes = 0u;
+		const FitPlan p_text = plan_model_fit(text_only, hw, req);
+		assert(p_text.fits);
+		assert(p_hip.hip_bytes == p_text.hip_bytes + fp.audio_vlm_bytes);
+	}
+
+	/* 2. inspect_model_footprint_store keeps audio_vlm_bytes separate from vision_bytes. */
+	{
+		ModelConfig cfg{};
+		cfg.arch = ArchKind::Gemma4;
+		cfg.n_layers = 4u;
+		cfg.d_model = 1024u;
+		cfg.n_heads = 8u;
+		cfg.n_kv_heads = 4u;
+		cfg.head_dim = 128u;
+		cfg.max_seq_len = 8192u;
+		cfg.audio_vlm.arch = AudioVlmArch::Gemma4Conformer;
+		cfg.audio_vlm.out_hidden_size = 1024u;
+
+		FakeStore store;
+		store.add("token_embd.weight", 64ull * kMiB);
+		for (uint32_t l = 0u; l < 4u; ++l)
+			store.add("blk." + std::to_string(l) + ".attn_q.weight", 64ull * kMiB);
+		store.add_2d("audio_vlm.enc.0.wq.weight", 1024u, 1024u, 2ull * 1024u * 1024u);
+
+		ModelFootprint fp{};
+		assert(inspect_model_footprint_store(store, cfg, KvCacheType::F16, KvCacheType::F16,
+		                                     fp) == 0);
+		assert(!fp.has_vision);
+		assert(fp.vision_bytes == 0u);
+		assert(fp.has_audio_vlm);
+		assert(fp.audio_vlm_bytes == 2ull * 1024u * 1024u + 64ull * kMiB);
+	}
+
+	/* 3. Auto disagg solo-HIP short-circuit deducts audio_vlm_auto_bytes (boundary case). */
+	{
+		ModelFootprint fp = make_dense(/*weight_gib=*/20u, /*layers=*/32u);
+		fp.has_audio_vlm = true;
+		fp.audio_vlm_bytes = 4ull * kGiB;
+
+		FitRequest req;
+		req.policy = AutoPolicy::HipFirst;
+		req.allow_auto_disagg = true;
+		req.requested_context_len = 4096u;
+		req.max_batch_size = 1u;
+		req.vision_gpu = VisionGpuChoice::Auto;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 800.0;
+		req.calibration.metal_mem_bw_gbps = 600.0;
+
+		/*
+		 * Text footprint (~20.8 GiB) fits R9700 budget (~23.5 GiB), while text + 4 GiB
+		 * audio-VLM (~24.8 GiB) does not fit SingleHip. Solo short-circuit must check
+		 * avail_hip_single so PrefillDecode (text prefill on HIP, decode + audio-VLM on
+		 * Metal) is selected instead of falling through to LayerSplit/SingleMetal.
+		 */
+		const FitPlan p = plan_model_fit(fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::PrefillDecode);
+		assert(p.first_gpu == FitGpuChoice::Hip);
+		assert(p.second_gpu == FitGpuChoice::Metal);
+
+		/* Failure diagnostic includes audio_vlm_auto_bytes when no placement fits. */
+		HardwareProfile small_hw = hw;
+		small_hw.metal_working_set_bytes = 20ull * kGiB;
+		small_hw.hip_vram_total_bytes = 20ull * kGiB;
+		ModelFootprint too_big = make_dense(/*weight_gib=*/32u, /*layers=*/32u);
+		too_big.has_audio_vlm = true;
+		too_big.audio_vlm_bytes = 4ull * kGiB;
+		const FitPlan fail_p = plan_model_fit(too_big, small_hw, req);
+		assert(!fail_p.fits);
+		assert(fail_p.reason.find("audio-VLM") != std::string::npos);
+	}
+
+	std::printf("  [PASS] SingleHip Audio-VLM placement charges HIP (not Metal)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1457,6 +1643,8 @@ int main()
 	test_kv_and_recurrent_state_compression_cli_and_fit();
 	test_moe_expert_cache_fit_and_cli();
 	test_auto_disagg_and_prefill_first();
+	test_layer_split_asymmetric_swa_full_pricing();
+	test_audio_vlm_single_hip_charges_hip();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

@@ -228,7 +228,7 @@ void write_tiny_gguf(const std::string &path)
 		push_pod(static_cast<uint32_t>(GgufValType::Uint32));
 		push_pod(v);
 	};
-	const uint64_t d = 64u, d_ff = 128u, hd = 16u, nh = 4u, nkv = 2u, vocab = 32u;
+	const uint64_t d = 64u, d_ff = 128u, hd = 32u, nh = 2u, nkv = 2u, vocab = 32u;
 	std::vector<std::pair<std::string, std::vector<uint64_t>>> tensors = {
 		{"token_embd.weight", {d, vocab}},
 		{"output_norm.weight", {d}},

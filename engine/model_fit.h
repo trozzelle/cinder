@@ -66,6 +66,7 @@ struct FitRequest {
 	bool        mode_explicit         = false;
 	FitExecMode explicit_mode         = FitExecMode::SingleMetal;
 	uint32_t    requested_context_len = 0u;    /* 0 = auto (clamped to [2048, min(native, 32768)]) */
+	uint32_t prefill_chunk = 0u;               /* 0 = kDefaultPrefillChunk */
 	uint32_t    max_batch_size        = 4u;
 	KvCacheType kv_type_k             = KvCacheType::F16;
 	KvCacheType kv_type_v             = KvCacheType::F16;
@@ -128,6 +129,15 @@ struct ModelFootprint {
 	uint64_t              runtime_overhead_bytes   = 0u;
 	uint64_t              vision_bytes             = 0u; /* vision.* weights (FP16) + scratch; excluded from total_weight_bytes */
 	bool                  has_vision               = false;
+	uint64_t audio_vlm_bytes =
+		0u; /* audio_vlm.* weights (FP16) + scratch; excluded from total_weight_bytes */
+	bool has_audio_vlm = false;
+	/* Exact per-layer state sizing metadata (populated by inspect_model_footprint_store). */
+	bool has_state_cfg = false;
+	ModelConfig state_cfg{};
+	KvCacheType state_kv_type_k = KvCacheType::F16;
+	KvCacheType state_kv_type_v = KvCacheType::F16;
+	RecurrentStateFormat state_live_format = RecurrentStateFormat::Fp32;
 };
 
 struct FitPlan {

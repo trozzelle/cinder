@@ -926,7 +926,8 @@ void test_phi4_model_fit_and_dual_gpu_integration()
 		                                    KvCacheType::F16, fp) == 0,
 		      "model_fit Phi-3 SWA footprint succeeds");
 		const uint64_t row_bytes = 8ull * (192ull + 192ull);
-		const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(2048u, 131072u, 512u);
+		const uint64_t exp_rblks =
+			KvBlockPool::swa_ring_blocks_for(2048u, 131072u, kDefaultPrefillChunk);
 		CHECK(fp.kv_bytes_per_token == 0u,
 		      "Phi-3 pure SWA charges zero full-attention kv_bytes_per_token");
 		CHECK(fp.recurrent_state_per_slot == 32ull * exp_rblks * kKvBlockSize * row_bytes,

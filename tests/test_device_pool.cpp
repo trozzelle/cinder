@@ -13,9 +13,12 @@
  */
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router_config.h"
+#include "dflash2_model.h"
+#include "eagle3_model.h"
 #include "json.h"
 #include "lora.h"
 #include "model_fit.h"
+#include "model_memory_geometry.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -2495,6 +2498,197 @@ void test_lora_per_layer_footprint_and_auto_isq()
 		"  [PASS] per-layer LoRA footprint attribution and weights=auto LoRA accounting\n");
 }
 
+void test_router_drafter_sizing_matches_geometry()
+{
+	char tmpl[] = "/tmp/cinder_pool_drafter_XXXXXX";
+	const char *p = ::mkdtemp(tmpl);
+	CHECK(p != nullptr);
+	const std::string root(p);
+	const std::string d2_dir = root + "/dflash2";
+	const std::string e3_dir = root + "/eagle3";
+	CHECK(::mkdir(d2_dir.c_str(), 0755) == 0);
+	CHECK(::mkdir(e3_dir.c_str(), 0755) == 0);
+
+	{
+		std::ofstream f(d2_dir + "/config.json", std::ios::binary | std::ios::trunc);
+		f << R"({
+  "architectures": ["DFlash2DraftModel"],
+  "vocab_size": 151936,
+  "hidden_size": 2048,
+  "intermediate_size": 6144,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "sliding_window": 2048,
+  "block_size": 8,
+  "dflash_config": {
+    "target_layer_ids": [19, 23, 27, 31, 35],
+    "mask_token_id": 151000,
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16
+  }
+})";
+		CHECK(f.good());
+	}
+	{
+		std::ofstream f(e3_dir + "/config.json", std::ios::binary | std::ios::trunc);
+		f << R"({
+  "vocab_size": 151936,
+  "draft_vocab_size": 32000,
+  "hidden_size": 2048,
+  "intermediate_size": 6144,
+  "num_hidden_layers": 1,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "target_hidden_size": 2048,
+  "max_position_embeddings": 32768
+})";
+		CHECK(f.good());
+	}
+
+	DFlash2Config d2_cfg;
+	Eagle3Config e3_cfg;
+	std::string err;
+	CHECK(parse_dflash2_config(d2_dir, d2_cfg, &err) == 0);
+	CHECK(parse_eagle3_config(e3_dir, e3_cfg, &err) == 0);
+	ModelConfig target_cfg{};
+	const uint32_t prefill_chunk = 256u;
+	const uint32_t draft_tokens = 6u;
+	const uint32_t max_verify_rows = std::max<uint32_t>(draft_tokens, 16u) + 1u;
+
+	{
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m;
+		m.id = "spec-d2";
+		m.model = "spec-d2";
+		m.model_path = "mem://spec-d2";
+		m.mode_auto = false;
+		m.mode = FitExecMode::Speculative;
+		m.first_gpu = FitGpuChoice::Metal;
+		m.second_gpu = FitGpuChoice::Hip;
+		m.context_len = 2048u;
+		m.dflash2_model_path = d2_dir;
+		m.draft_tokens = draft_tokens;
+		m.extra_args = {"--prefill-chunk", std::to_string(prefill_chunk)};
+		c.footprints[m.model_path] = make_footprint(4ull * kGiB);
+
+		init_ok(pool, make_config({m}));
+		AcquireResult r = pool.acquire("spec-d2", 1000u);
+		CHECK(r.ok());
+		const uint64_t expected_d2 = estimate_dflash2_drafter_memory_bytes(
+			d2_cfg, target_cfg, d2_dir, prefill_chunk, max_verify_rows);
+		CHECK(r.plan.hip_bytes == expected_d2);
+		CHECK(r.plan.metal_bytes == 4ull * kGiB);
+	}
+
+	{
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m;
+		m.id = "spec-e3";
+		m.model = "spec-e3";
+		m.model_path = "mem://spec-e3";
+		m.mode_auto = false;
+		m.mode = FitExecMode::Speculative;
+		m.first_gpu = FitGpuChoice::Metal;
+		m.second_gpu = FitGpuChoice::Hip;
+		m.context_len = 2048u;
+		m.eagle3_model_path = e3_dir;
+		m.draft_tokens = draft_tokens;
+		m.extra_args = {"--prefill-chunk", std::to_string(prefill_chunk)};
+		c.footprints[m.model_path] = make_footprint(4ull * kGiB);
+
+		init_ok(pool, make_config({m}));
+		AcquireResult r = pool.acquire("spec-e3", 1000u);
+		CHECK(r.ok());
+		const uint64_t expected_e3 = estimate_eagle3_drafter_memory_bytes(
+			e3_cfg, target_cfg, e3_dir, 2048u, prefill_chunk, draft_tokens,
+			max_verify_rows);
+		CHECK(r.plan.hip_bytes == expected_e3);
+		CHECK(r.plan.metal_bytes == 4ull * kGiB);
+	}
+
+	const std::string cmd = "rm -rf '" + root + "'";
+	int rc = std::system(cmd.c_str());
+	(void)rc;
+	std::printf("  [PASS] router DFlash2 & EAGLE-3 sizing matches model_memory_geometry\n");
+}
+
+void test_router_prefill_chunk_swa_sizing()
+{
+	ModelConfig swa_cfg{};
+	swa_cfg.arch = ArchKind::Gemma3;
+	swa_cfg.n_layers = 8u;
+	swa_cfg.d_model = 2048u;
+	swa_cfg.n_heads = 16u;
+	swa_cfg.n_kv_heads = 4u;
+	swa_cfg.head_dim = 128u;
+	swa_cfg.max_seq_len = 32768u;
+	swa_cfg.sliding_window = 512u;
+	swa_cfg.layer_kinds.assign(8u, LayerKind::FullAttention);
+	swa_cfg.layer_sliding_windows.assign(8u, 512u);
+
+	ModelFootprint fp = make_footprint(4ull * kGiB, 8u);
+	fp.has_state_cfg = true;
+	fp.state_cfg = swa_cfg;
+	fp.state_kv_type_k = KvCacheType::F16;
+	fp.state_kv_type_v = KvCacheType::F16;
+	fp.state_live_format = RecurrentStateFormat::Fp32;
+
+	const uint32_t ctx_len = 8192u;
+	const uint32_t slots = 2u;
+	const PartitionStateEstimate s128 = estimate_partition_state_bytes(
+		swa_cfg, 0u, 8u, ctx_len, 128u, slots, slots, /*hist_slots=*/1u, KvCacheType::F16,
+		KvCacheType::F16, RecurrentStateFormat::Fp32);
+	const PartitionStateEstimate s2048 = estimate_partition_state_bytes(
+		swa_cfg, 0u, 8u, ctx_len, 2048u, slots, slots, /*hist_slots=*/1u, KvCacheType::F16,
+		KvCacheType::F16, RecurrentStateFormat::Fp32);
+	CHECK(s2048.fixed_swa_ring_bytes > s128.fixed_swa_ring_bytes);
+
+	for (bool mode_auto : {false, true}) {
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+
+		RouterModelConfig m_def;
+		m_def.id = "swa-def";
+		m_def.model = "swa-def";
+		m_def.model_path = "mem://swa";
+		m_def.mode_auto = mode_auto;
+		if (!mode_auto)
+			m_def.mode = FitExecMode::SingleMetal;
+		else
+			m_def.auto_policy = AutoPolicy::MetalOnly;
+		m_def.context_len = ctx_len;
+		m_def.max_batch_size = slots;
+
+		RouterModelConfig m_2048 = m_def;
+		m_2048.id = "swa-2048";
+		m_2048.model = "swa-2048";
+		m_2048.extra_args = {"--prefill-chunk", "2048"};
+
+		c.footprints["mem://swa"] = fp;
+		init_ok(pool, make_config({m_def, m_2048}));
+
+		AcquireResult r_def = pool.acquire("swa-def", 1000u);
+		CHECK(r_def.ok());
+		CHECK(r_def.plan.chosen_mode == FitExecMode::SingleMetal);
+		CHECK(r_def.plan.metal_bytes == 4ull * kGiB + s128.total_bytes(ctx_len, slots));
+
+		AcquireResult r_2048 = pool.acquire("swa-2048", 2000u);
+		CHECK(r_2048.ok());
+		CHECK(r_2048.plan.chosen_mode == FitExecMode::SingleMetal);
+		CHECK(r_2048.plan.metal_bytes == 4ull * kGiB + s2048.total_bytes(ctx_len, slots));
+		CHECK(r_2048.plan.metal_bytes > r_def.plan.metal_bytes);
+	}
+
+	std::printf("  [PASS] router extra_args --prefill-chunk 2048 sizes SWA ring\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -2535,6 +2729,8 @@ int main(int argc, char **argv)
 	test_runtime_files();
 	test_posix_child_ops();
 	test_lora_per_layer_footprint_and_auto_isq();
+	test_router_drafter_sizing_matches_geometry();
+	test_router_prefill_chunk_swa_sizing();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }

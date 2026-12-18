@@ -880,6 +880,61 @@ void test_drafter_sizing_parity_and_monotonic()
 	std::printf("[PASS] test_drafter_sizing_parity_and_monotonic\n");
 }
 
+void test_ffn_only_ple_conv_state_bytes()
+{
+	ModelConfig cfg{};
+	cfg.arch = ArchKind::Qwen4Exp;
+	cfg.n_layers = 4u;
+	cfg.d_model = 512u;
+	cfg.hc_mult = 2u;
+	cfg.n_heads = 8u;
+	cfg.n_kv_heads = 2u;
+	cfg.head_dim = 64u;
+	cfg.ple_n_heads = 4u;
+	cfg.ple_head_dim = 16u;
+	cfg.ple_ngram_size = 2u;
+	cfg.ple_conv_kernel = 3u;
+	cfg.ple_layers = {0u, 1u, 2u};
+	cfg.layer_kinds = {
+		LayerKind::FullAttention,
+		LayerKind::MlpOnly,
+		LayerKind::MoeOnly,
+		LayerKind::MlpOnly,
+	};
+
+	BackendStateGeometryOptions opts{};
+	opts.magic = kSnapMagicCpu;
+	opts.has_any_ple = true;
+	opts.supports_swa_ring = true;
+
+	const BackendStateGeometry geom = build_backend_state_geometry(cfg, 0u, cfg.n_layers, opts);
+	const size_t expected_ple_bytes = static_cast<size_t>(cfg.residual_dim()) *
+	                                  static_cast<size_t>(cfg.ple_conv_kernel - 1u) *
+	                                  static_cast<size_t>(cfg.ple_ngram_size) * sizeof(float);
+	assert(expected_ple_bytes > 0u);
+	assert(geom.layers[1].ple_conv_bytes == expected_ple_bytes);
+	assert(geom.layers[2].ple_conv_bytes == expected_ple_bytes);
+	assert(geom.layers[3].ple_conv_bytes == 0u);
+
+	BackendStateCoordinator coord;
+	coord.configure(geom);
+	KvPoolConfig pool_cfg{};
+	pool_cfg.max_seq_len = 256u;
+	pool_cfg.max_slots = 1u;
+	pool_cfg.kv_type_k = KvCacheType::F16;
+	pool_cfg.kv_type_v = KvCacheType::F16;
+	pool_cfg.live_state_format = RecurrentStateFormat::Fp32;
+	pool_cfg.cached_state_format = RecurrentStateFormat::Fp32;
+	CapturingStateAdapter adapter;
+	assert(coord.alloc_state_paged(pool_cfg, adapter) == 0);
+
+	assert(coord.layer_state_bytes(cfg, 1u, /*n_tokens=*/16u) == expected_ple_bytes);
+	assert(coord.layer_state_bytes(cfg, 2u, /*n_tokens=*/16u) == expected_ple_bytes);
+	assert(coord.layer_state_bytes(cfg, 3u, /*n_tokens=*/16u) == 0u);
+
+	std::printf("[PASS] test_ffn_only_ple_conv_state_bytes\n");
+}
+
 } /* namespace */
 
 int main()
@@ -890,5 +945,6 @@ int main()
 	test_build_backend_state_geometry_all_families();
 	test_qsa_dsa_exact_and_hist_slots_scoping();
 	test_drafter_sizing_parity_and_monotonic();
+	test_ffn_only_ple_conv_state_bytes();
 	return 0;
 }
