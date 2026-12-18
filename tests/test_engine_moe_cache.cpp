@@ -681,6 +681,86 @@ void test_moe_cache_execute_torn_upload_and_run_failure()
 	CHECK(cache.local_resident_slot(0u, 4u) >= 0 && cache.local_resident_slot(0u, 5u) >= 0,
 	      "committed slots remain intact after run_wave failure");
 
+	/* Pre-flight validation rejects out-of-range or cross-layer upload descriptors before wave 0
+	 * runs so resident GPU slots are never overwritten by malformed plans. */
+	{
+		MoeExpertCache shifted;
+		shifted.init(1u, MoeColdTier::GpuStream);
+		CHECK(shifted.configure_layer(0u, 4u, 10u, 2u) == 0, "configure shifted layer");
+		CHECK(shifted.commit_slot(0u, 0u, 1u, 128u) == 0, "seed resident slot 0");
+
+		auto check_rejected = [&](const MoeSlotUpload &bad_up, const char *label) {
+			MoeWavePlan bad_plan;
+			MoeGpuWave w{};
+			w.uploads.push_back(bad_up);
+			w.remapped_ids = {0};
+			bad_plan.gpu_waves.push_back(std::move(w));
+			uint32_t calls = 0u;
+			MoeWaveExecOps bad_ops{};
+			bad_ops.ctx = &calls;
+			bad_ops.upload_slot = [](void *vctx, uint32_t, uint32_t, uint32_t,
+			                         uint64_t *out_copied) -> int {
+				(*static_cast<uint32_t *>(vctx))++;
+				*out_copied = 64u;
+				return 0;
+			};
+			bad_ops.run_wave = [](void *vctx, uint32_t, const int32_t *, size_t,
+			                      bool) -> int {
+				(*static_cast<uint32_t *>(vctx))++;
+				return 0;
+			};
+			CHECK(shifted.execute_layer_waves(0u, bad_plan, bad_ops) == -EINVAL, label);
+			CHECK(calls == 0u, "rejected plan invokes zero upload or run callbacks");
+			CHECK(shifted.slot_resident_local(0u, 0u) == 1,
+			      "rejected plan leaves resident slot untouched");
+		};
+		check_rejected(MoeSlotUpload{/*global=*/4u, /*local=*/0u, /*slot=*/2u, false, -1},
+		               "reject out-of-range slot_id");
+		check_rejected(MoeSlotUpload{/*global=*/10u, /*local=*/6u, /*slot=*/0u, false, -1},
+		               "reject out-of-range local_expert");
+		check_rejected(MoeSlotUpload{/*global=*/0u, /*local=*/0u, /*slot=*/0u, false, -1},
+		               "reject cross-layer global_expert mismatch");
+	}
+
+	/* Defensive commit_slot failure path: if commit_slot() returns non-zero after upload_slot()
+	 * succeeded (e.g. cache reset during upload), drain_after_upload_error runs strictly before
+	 * invalidate_slot(). */
+	{
+		MoeExpertCache dc;
+		dc.init(1u, MoeColdTier::GpuStream);
+		CHECK(dc.configure_layer(0u, 0u, 6u, 2u) == 0, "configure commit-fail cache");
+		MoeWavePlan dc_plan;
+		MoeGpuWave w{};
+		w.uploads.push_back(MoeSlotUpload{0u, 0u, 0u, false, -1});
+		w.remapped_ids = {0};
+		dc_plan.gpu_waves.push_back(std::move(w));
+		struct CommitFailCtx {
+			MoeExpertCache *cache = nullptr;
+			uint32_t drain_calls = 0u;
+			uint32_t run_calls = 0u;
+		} cfctx{&dc, 0u, 0u};
+		MoeWaveExecOps cf_ops{};
+		cf_ops.ctx = &cfctx;
+		cf_ops.upload_slot = [](void *vctx, uint32_t, uint32_t, uint32_t,
+		                        uint64_t *out_copied) -> int {
+			auto *c = static_cast<CommitFailCtx *>(vctx);
+			*out_copied = 128u;
+			c->cache->reset(); /* forces commit_slot() to return -EINVAL */
+			return 0;
+		};
+		cf_ops.drain_after_upload_error = [](void *vctx) {
+			static_cast<CommitFailCtx *>(vctx)->drain_calls++;
+		};
+		cf_ops.run_wave = [](void *vctx, uint32_t, const int32_t *, size_t, bool) -> int {
+			static_cast<CommitFailCtx *>(vctx)->run_calls++;
+			return 0;
+		};
+		CHECK(dc.execute_layer_waves(0u, dc_plan, cf_ops) == -EINVAL,
+		      "commit_slot failure propagates -EINVAL");
+		CHECK(cfctx.drain_calls == 1u && cfctx.run_calls == 0u,
+		      "commit_slot failure invokes drain_after_upload_error and skips run_wave");
+	}
+
 	std::printf("[PASS] test_moe_cache_execute_torn_upload_and_run_failure\n");
 }
 
