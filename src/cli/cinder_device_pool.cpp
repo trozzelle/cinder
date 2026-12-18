@@ -2172,34 +2172,40 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 			*err = msg;
 		return rc;
 	};
-	std::vector<PinReservation> live;
-	{
-		std::lock_guard<std::mutex> lk(mu_);
-		if (!initialized_ || shutting_down_)
-			return fail(-EINVAL, "pool is not running");
-		live = live_pins_locked(cfg); /* retained pins keep running with what they hold now */
-	}
 	std::set<std::string> ids;
 	for (const auto &m : cfg.models) {
 		if (!ids.insert(m.id).second)
 			return fail(-EINVAL, "duplicate model id '" + m.id + "'");
 	}
-	HardwareProfile hw = ops_.probe_hardware_for_config
-	                             ? ops_.probe_hardware_for_config(cfg.devices, cfg.auto_policy,
-	                                                              cfg.experimental_multi_egpu)
-	                             : ops_.probe_hardware();
-	filter_hardware_for_device_configs(hw, cfg.devices);
-	enforce_single_egpu_gate(hw, cfg.auto_policy, cfg.experimental_multi_egpu);
-	if (int rc = validate_pins(cfg, hw, live, err))
-		return rc; /* keep the old configuration */
 	{
-		std::lock_guard<std::mutex> lk(mu_);
-		if (!initialized_ || shutting_down_)
-			return fail(-EINVAL, "pool is not running");
-		apply_config_locked(cfg, hw);
-		erase_drained_locked();
-		cv_.notify_all(); /* waiters re-evaluate: dropped models, new limits and pins */
-		reaper_cv_.notify_all();
+		/* Serialize against probe_devices_now() (probe_mu_ strictly outside mu_) so a
+		 * reload cannot overwrite a concurrent disconnect probe with a stale snapshot. */
+		std::lock_guard<std::mutex> probe_lk(probe_mu_);
+		std::vector<PinReservation> live;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			if (!initialized_ || shutting_down_)
+				return fail(-EINVAL, "pool is not running");
+			live = live_pins_locked(cfg);
+		}
+		HardwareProfile hw =
+			ops_.probe_hardware_for_config
+				? ops_.probe_hardware_for_config(cfg.devices, cfg.auto_policy,
+		                                                 cfg.experimental_multi_egpu)
+				: ops_.probe_hardware();
+		filter_hardware_for_device_configs(hw, cfg.devices);
+		enforce_single_egpu_gate(hw, cfg.auto_policy, cfg.experimental_multi_egpu);
+		if (int rc = validate_pins(cfg, hw, live, err))
+			return rc; /* keep the old configuration */
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			if (!initialized_ || shutting_down_)
+				return fail(-EINVAL, "pool is not running");
+			apply_config_locked(cfg, hw);
+			erase_drained_locked();
+			cv_.notify_all();
+			reaper_cv_.notify_all();
+		}
 	}
 	reap_idle_now(); /* stops models that were dropped and are idle */
 	return 0;
@@ -2333,8 +2339,9 @@ void DevicePoolManager::probe_devices_now(const std::string &reactive_device_id,
 		if (!initialized_ || shutting_down_ || config_gen_ != start_gen)
 			return;
 
+		/* Filter against [[devices]] without applying the single-eGPU gate before Phase A:
+		 * attaching a second eGPU must never evict or disconnect an already-active eGPU. */
 		filter_hardware_for_device_configs(probed, device_configs_);
-		enforce_single_egpu_gate(probed, policy_, experimental_multi_egpu_);
 
 		std::map<std::string, ExternalGpuInfo> probed_by_id;
 		for (const auto &g : probed.external_gpus)
@@ -2393,6 +2400,15 @@ void DevicePoolManager::probe_devices_now(const std::string &reactive_device_id,
 				any_egpu_online = true;
 				break;
 			}
+		}
+
+		/* When no eGPU is currently online and multi-eGPU is disabled, apply the
+		 * policy-preferred single-eGPU gate to choose at most one newly online device. */
+		if (!experimental_multi_egpu_ && !any_egpu_online) {
+			enforce_single_egpu_gate(probed, policy_, false);
+			probed_by_id.clear();
+			for (const auto &g : probed.external_gpus)
+				probed_by_id[g.id] = g;
 		}
 
 		/* Phase B: promote reconnected or newly hot-plugged external GPUs. */
@@ -2541,11 +2557,29 @@ void DevicePoolManager::probe_devices_now(const std::string &reactive_device_id,
 			}
 			cv_.notify_all();
 		}
+		if (!pinned_respawn_ids.empty() && reaper_.joinable()) {
+			/* Offload pinned failover cold loads to the reaper thread so crash-reactive
+			 * HTTP handlers return immediately instead of stalling on Metal reload. */
+			for (const std::string &id : pinned_respawn_ids) {
+				if (std::find(pending_pinned_respawns_.begin(),
+				              pending_pinned_respawns_.end(),
+				              id) == pending_pinned_respawns_.end()) {
+					pending_pinned_respawns_.push_back(id);
+				}
+			}
+			pinned_respawn_ids.clear();
+			reaper_cv_.notify_all();
+		}
 	}
 
-	/* Best-effort eager Metal respawn for affected pinned auto models (strictly outside both
-	 * probe_mu_ and mu_; never evicts other pinned models because acquire() protects all pins). */
-	for (const std::string &id : pinned_respawn_ids) {
+	/* When no background reaper thread is running, execute pinned failovers inline outside
+	 * both probe_mu_ and mu_. */
+	run_pinned_respawns(pinned_respawn_ids);
+}
+
+void DevicePoolManager::run_pinned_respawns(const std::vector<std::string> &ids)
+{
+	for (const std::string &id : ids) {
 		AcquireResult r = acquire(id, 0u);
 		if (r.ok()) {
 			r.lease.release();
@@ -2662,9 +2696,10 @@ void DevicePoolManager::reaper_loop(uint32_t interval_ms)
 			if (rem < wait_ms)
 				wait_ms = rem;
 		}
-		if (wait_ms > 0) {
+		if (wait_ms > 0 && pending_pinned_respawns_.empty()) {
 			reaper_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] {
-				return shutting_down_ || config_gen_ != reaper_config_gen;
+				return shutting_down_ || config_gen_ != reaper_config_gen ||
+				       !pending_pinned_respawns_.empty();
 			});
 		}
 		if (shutting_down_)
@@ -2672,8 +2707,12 @@ void DevicePoolManager::reaper_loop(uint32_t interval_ms)
 		const bool config_changed = (config_gen_ != reaper_config_gen);
 		reaper_config_gen = config_gen_;
 		const uint32_t health_sec = egpu_health_interval_sec_;
+		std::vector<std::string> respawns;
+		respawns.swap(pending_pinned_respawns_);
 		lk.unlock();
-		if (!config_changed)
+		if (!respawns.empty())
+			run_pinned_respawns(respawns);
+		if (!config_changed && respawns.empty())
 			reap_idle_now();
 		if (health_sec > 0u) {
 			const int64_t now = ops_.now_ms();
@@ -3351,7 +3390,8 @@ bool posix_is_alive(pid_t pid)
 }
 
 HardwareProfile probe_host_hardware_with_config(const std::vector<RouterDeviceConfig> &devices,
-                                                AutoPolicy policy, bool allow_multi_egpu)
+                                                AutoPolicy policy, bool allow_multi_egpu,
+                                                bool apply_gate = true)
 {
 	HardwareProfile hw = detect_host_hardware_profile(false, 0u, 0u, 0u);
 	auto probe_hip_entry = [&](const std::string &id, uint32_t idx, const std::string &sock) {
@@ -3430,7 +3470,10 @@ HardwareProfile probe_host_hardware_with_config(const std::vector<RouterDeviceCo
 			}
 		}
 	}
-	enforce_single_egpu_gate(hw, policy, allow_multi_egpu);
+	if (apply_gate)
+		enforce_single_egpu_gate(hw, policy, allow_multi_egpu);
+	else
+		normalize_hardware_profile(hw);
 	return hw;
 }
 
@@ -3462,11 +3505,14 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 			pol = st->policy;
 			multi = st->experimental_multi_egpu;
 		}
-		return probe_host_hardware_with_config(devs, pol, multi);
+		/* Return raw probed device states so probe_devices_now() can preserve an
+		 * already-active eGPU when a second eGPU attaches under !experimental_multi_egpu. */
+		return probe_host_hardware_with_config(devs, pol, multi, /*apply_gate=*/false);
 	};
 	ops.probe_hardware_for_config = [](const std::vector<RouterDeviceConfig> &devices,
 	                                   AutoPolicy policy, bool experimental_multi_egpu) {
-		return probe_host_hardware_with_config(devices, policy, experimental_multi_egpu);
+		return probe_host_hardware_with_config(devices, policy, experimental_multi_egpu,
+		                                       /*apply_gate=*/true);
 	};
 	ops.update_device_config = [st](const std::vector<RouterDeviceConfig> &devices,
 	                                AutoPolicy policy, bool experimental_multi_egpu) {

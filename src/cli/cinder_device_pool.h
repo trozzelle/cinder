@@ -377,7 +377,8 @@ private:
 	std::thread             reaper_;
 	bool                    initialized_   = false;
 	bool                    shutting_down_ = false;
-	uint64_t config_gen_ = 0u; /* bumped in apply_config_locked() */
+	uint64_t config_gen_ = 0u;                         /* bumped in apply_config_locked() */
+	std::vector<std::string> pending_pinned_respawns_; /* drained by reaper_loop() */
 	HardwareProfile         hw_;
 	std::vector<RouterDeviceConfig> device_configs_;
 	std::map<std::string, DeviceState> devices_;
@@ -419,6 +420,7 @@ private:
 	void  reap_locked(std::unique_lock<std::mutex> &lk, const std::vector<Victim> &victims);
 	void  erase_drained_locked();
 	uint32_t idle_ttl_locked(const Slot &slot) const;
+	void run_pinned_respawns(const std::vector<std::string> &ids);
 	void reaper_loop(uint32_t interval_ms);
 };
 

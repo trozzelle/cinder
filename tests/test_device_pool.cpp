@@ -3582,6 +3582,100 @@ void test_egpu_hotplug_disconnect_and_metal_failover()
 		pool.shutdown_all();
 	}
 
+	/* Scenario 11: Attaching a second eGPU while an eGPU is already active under
+	 * !experimental_multi_egpu preserves the active eGPU (zero disconnects/reaps), AND
+	 * when the reaper thread is running, crash-reactive pinned failover is offloaded to
+	 * the reaper instead of blocking mark_child_crashed(). */
+	{
+		FakeCluster fc;
+		fc.hw = HardwareProfile{};
+		fc.hw.host_ram_bytes = 64ull * kGiB;
+		fc.hw.metal_working_set_bytes = 48ull * kGiB;
+		ExternalGpuInfo cuda0;
+		cuda0.id = "cuda:0";
+		cuda0.kind = FitGpuChoice::Cuda;
+		cuda0.device_index = 0u;
+		cuda0.online = true;
+		cuda0.vram_total_bytes = 24ull * kGiB;
+		cuda0.vram_free_bytes = 23ull * kGiB;
+		fc.hw.external_gpus = {cuda0};
+		fc.footprints["/m/c.gguf"] = make_footprint(6ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst; /* prefers HIP, but cuda:0 starts active */
+		cfg.experimental_multi_egpu = false;
+		cfg.max_loaded = 4u;
+		cfg.egpu_health_interval_sec = 0u;
+		RouterModelConfig mc;
+		mc.id = "c";
+		mc.model = "/m/c.gguf";
+		mc.model_path = "/m/c.gguf";
+		mc.context_len = 4096u;
+		mc.pin = true;
+		cfg.models = {mc};
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		PoolStatusSnapshot st = pool.snapshot();
+		CHECK(st.slots[0].state == SlotState::Ready &&
+		      st.slots[0].plan.chosen_mode == FitExecMode::SingleCuda);
+		const pid_t cuda_pid = st.slots[0].pid;
+
+		/* Attach hip:0 while cuda:0 is active under HipFirst + !experimental_multi_egpu.
+		 * Multiple health probes must keep cuda:0 online and NOT disconnect or reap it! */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			ExternalGpuInfo hip0;
+			hip0.id = "hip:0";
+			hip0.kind = FitGpuChoice::Hip;
+			hip0.device_index = 0u;
+			hip0.online = true;
+			hip0.vram_total_bytes = 32ull * kGiB;
+			hip0.vram_free_bytes = 31ull * kGiB;
+			fc.hw.external_gpus = {hip0, cuda0};
+		}
+		pool.probe_devices_now();
+		pool.probe_devices_now();
+		pool.probe_devices_now();
+		st = pool.snapshot();
+		CHECK(st.egpu_disconnects_total == 0u);
+		CHECK(st.slots[0].state == SlotState::Ready && st.slots[0].pid == cuda_pid);
+		bool hip_online = false, cuda_online = false;
+		for (const auto &d : st.devices) {
+			if (d.id == "hip:0")
+				hip_online = d.online;
+			if (d.id == "cuda:0")
+				cuda_online = d.online;
+		}
+		CHECK(cuda_online && !hip_online);
+
+		/* Start reaper thread, unplug both eGPUs, crash cuda child -> mark_child_crashed
+		 * offloads pinned failover to reaper thread which respawns onto SingleMetal. */
+		pool.start_idle_reaper(60000u);
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw.external_gpus.clear();
+			fc.hw.hip_available = false;
+			fc.hw.cuda_available = false;
+			fc.dead.insert(cuda_pid);
+		}
+		pool.mark_child_crashed("c", cuda_pid);
+		bool failed_over = false;
+		for (int i = 0; i < 40; ++i) {
+			st = pool.snapshot();
+			if (st.egpu_failovers_total == 1u &&
+			    st.slots[0].state == SlotState::Ready &&
+			    st.slots[0].plan.chosen_mode == FitExecMode::SingleMetal) {
+				failed_over = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+		}
+		CHECK(failed_over);
+		pool.shutdown_all();
+	}
+
 	std::printf(
 		"  [PASS] eGPU hot-plug disconnect debounce, crash-reactive probe, DeviceOffline, "
 		"Metal failover, and lazy reconnect\n");
