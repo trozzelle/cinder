@@ -440,14 +440,15 @@ extern "C" __global__ __launch_bounds__(256) void tts_extra_adain1d_ct_f32(
 	const float *xr = in_ct + static_cast<uint64_t>(c) * T;
 	float *yr = out_ct + static_cast<uint64_t>(c) * T;
 
+	const float x0 = xr[0];
 	float s = 0.0f;
 	for (uint32_t t = threadIdx.x; t < T; t += 256u)
-		s += xr[t];
-	const float mean = tts_extra_block_sum256(s, sh) / static_cast<float>(T);
+		s += (xr[t] - x0);
+	const float mean_diff = tts_extra_block_sum256(s, sh) / static_cast<float>(T);
 
 	float ss = 0.0f;
 	for (uint32_t t = threadIdx.x; t < T; t += 256u) {
-		const float d = xr[t] - mean;
+		const float d = (xr[t] - x0) - mean_diff;
 		ss = fmaf(d, d, ss);
 	}
 	const float inv = rsqrtf(tts_extra_block_sum256(ss, sh) / static_cast<float>(T) + eps);
@@ -455,8 +456,8 @@ extern "C" __global__ __launch_bounds__(256) void tts_extra_adain1d_ct_f32(
 	const float b = gb[C + c];
 
 	for (uint32_t t = threadIdx.x; t < T; t += 256u) {
-		const float n = (xr[t] - mean) * inv;
-		yr[t] = g * n + b;
+		const float n = ((xr[t] - x0) - mean_diff) * inv;
+		yr[t] = fmaf(g, n, b);
 	}
 }
 
@@ -663,8 +664,8 @@ extern "C" __global__ __launch_bounds__(256) void tts_extra_kokoro_sinegen_f32(
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(256) void tts_extra_kokoro_stft_f32(
-	const float *in_y, float *har_out, uint32_t n_samples, uint32_t out_frames, uint32_t n_fft,
-	uint32_t hop)
+	const float *in_y, const float *win, const double *tw_re_im, float *har_out,
+	uint32_t n_samples, uint32_t out_frames, uint32_t n_fft, uint32_t hop)
 {
 	const uint32_t f = blockIdx.x * blockDim.x + threadIdx.x;
 	const uint32_t k = blockIdx.y;
@@ -673,11 +674,10 @@ extern "C" __global__ __launch_bounds__(256) void tts_extra_kokoro_stft_f32(
 		return;
 
 	const uint32_t pad = n_fft >> 1;
-	const float w0 = 2.0f * TTS_EXTRA_PI * static_cast<float>(k) / static_cast<float>(n_fft);
-	const float w_win = 2.0f * TTS_EXTRA_PI / static_cast<float>(n_fft);
+	const uint64_t tw_row = static_cast<uint64_t>(k) * n_fft * 2u;
 
-	float re = 0.0f;
-	float im = 0.0f;
+	double re = 0.0;
+	double im = 0.0;
 	for (uint32_t n = 0u; n < n_fft; n++) {
 		const uint32_t idx = f * hop + n;
 		uint32_t src_idx = 0u;
@@ -695,17 +695,15 @@ extern "C" __global__ __launch_bounds__(256) void tts_extra_kokoro_stft_f32(
 				                 : 0u;
 			src_idx = (n_samples > 1u) ? (n_samples - 1u - clamp_d) : 0u;
 		}
-		const float win = 0.5f * (1.0f - cosf(w_win * static_cast<float>(n)));
-		const float xw = in_y[src_idx] * win;
-		const float ang = w0 * static_cast<float>(n);
-		re = fmaf(xw, cosf(ang), re);
-		im = fmaf(-xw, sinf(ang), im);
+		const double xw = static_cast<double>(in_y[src_idx] * win[n]);
+		re += xw * tw_re_im[tw_row + 2u * n + 0u];
+		im += xw * tw_re_im[tw_row + 2u * n + 1u];
 	}
 
-	const float mag = sqrtf(re * re + im * im + 1e-9f);
-	const float ph = atan2f(im, re);
-	har_out[static_cast<uint64_t>(k) * out_frames + f] = mag;
-	har_out[static_cast<uint64_t>(n_freqs + k) * out_frames + f] = ph;
+	const double mag = sqrt(re * re + im * im + 1e-9);
+	const double ph = atan2(im, re);
+	har_out[static_cast<uint64_t>(k) * out_frames + f] = static_cast<float>(mag);
+	har_out[static_cast<uint64_t>(n_freqs + k) * out_frames + f] = static_cast<float>(ph);
 }
 
 /* -------------------------------------------------------------------------- */

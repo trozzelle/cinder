@@ -788,7 +788,7 @@ void register_extra_tts_signatures(const MockCtx &mc)
 		{"tts_extra_accum_scale_f32", "ppQfu"},
 		{"tts_extra_kokoro_sine_phase_f32", "ppuuu"},
 		{"tts_extra_kokoro_sinegen_f32", "ppppppuuuu"},
-		{"tts_extra_kokoro_stft_f32", "ppuuuu"},
+		{"tts_extra_kokoro_stft_f32", "ppppuuuu"},
 		{"tts_extra_kokoro_istft_ola_f32", "ppuuuu"},
 	};
 	for (const auto &s : kSigs)

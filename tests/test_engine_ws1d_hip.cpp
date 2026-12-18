@@ -188,6 +188,15 @@ public:
 		push_f32(kv.payload, v);
 		kvs_.push_back(std::move(kv));
 	}
+	void add_str_array(const std::string &k, const std::vector<std::string> &vals)
+	{
+		Kv kv{k, 9u, {}};
+		push_u32(kv.payload, 8u);
+		push_u64(kv.payload, vals.size());
+		for (const auto &s : vals)
+			push_str(kv.payload, s);
+		kvs_.push_back(std::move(kv));
+	}
 	void add_f32_tensor(const std::string &name, const std::vector<uint64_t> &dims,
 	                    const std::vector<float> &vals)
 	{
@@ -259,11 +268,20 @@ private:
 
 void add_basic_gguf_vocab(MiniGgufWriter &g, uint32_t vocab_size)
 {
-	/* Tokens/scores/types are optional for raw-ID DualGpuEngine tests, but adding tokenizer
-	 * JSON alongside or minimal metadata ensures any tokenizer probe stays clean. */
+	std::vector<std::string> toks;
+	toks.reserve(vocab_size);
+	for (uint32_t i = 0u; i < vocab_size; ++i) {
+		if (i == 0u)
+			toks.push_back("<bos>");
+		else if (i == 1u)
+			toks.push_back("<eos>");
+		else
+			toks.push_back("t" + std::to_string(i));
+	}
+	g.add_string("tokenizer.ggml.model", "gpt2");
+	g.add_str_array("tokenizer.ggml.tokens", toks);
 	g.add_u32("tokenizer.ggml.bos_token_id", 0u);
 	g.add_u32("tokenizer.ggml.eos_token_id", 1u);
-	(void)vocab_size;
 }
 
 int load_and_alloc(ComputeBackend &b, const ModelStore &store, const ModelConfig &cfg,
