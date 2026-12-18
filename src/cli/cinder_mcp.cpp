@@ -1413,13 +1413,16 @@ McpToolResult tool_pull_model(const CtxPtr &c, const JsonValue &args)
 
 void add_tool(McpServer &server, const CtxPtr &c, const char *name, const char *desc,
               JsonValue schema, bool mutating,
-              McpToolResult (*fn)(const CtxPtr &, const JsonValue &))
+              McpToolResult (*fn)(const CtxPtr &, const JsonValue &), bool destructive = false,
+              bool open_world = false)
 {
 	McpToolDef def;
 	def.name = name;
 	def.description = desc;
 	def.input_schema = std::move(schema);
 	def.mutating = mutating;
+	def.destructive = destructive;
+	def.open_world = open_world;
 	def.handler = [c, fn](const JsonValue &args) { return fn(c, args); };
 	server.register_tool(std::move(def));
 }
@@ -1823,9 +1826,9 @@ void register_cinder_mcp_server(McpServer &server, const InstallPaths &paths,
 	add_tool(server, c, "cinder_load_model", kDescLoad, schema_load_model(), true,
 	         tool_load_model);
 	add_tool(server, c, "cinder_unload_model", kDescUnload, schema_unload_model(), true,
-	         tool_unload_model);
+	         tool_unload_model, /*destructive=*/true, /*open_world=*/false);
 	add_tool(server, c, "cinder_pull_model", kDescPull, schema_pull_model(), true,
-	         tool_pull_model);
+	         tool_pull_model, /*destructive=*/false, /*open_world=*/true);
 
 	add_resource(server, c, "cinder://models", "models", kDescResModels,
 	             models_resource_payload);
