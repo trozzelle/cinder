@@ -137,12 +137,6 @@ int inkling2_plan_layer_split_segments(const ModelConfig &cfg,
 				       uint32_t split_layer,
 				       std::vector<Inkling2VisitSegment> &out);
 
-/* Per-visit convolution history channels: K, V, attention output, FFN output. */
-inline uint32_t inkling2_conv_channels(const ModelConfig &cfg)
-{
-	return 2u * cfg.n_kv_heads * cfg.head_dim + 2u * cfg.d_model;
-}
-
 /* ------------------------------------------------------------------------ */
 /* Paged per-visit KV cache and copy-on-write prefix snapshots               */
 /* ------------------------------------------------------------------------ */
@@ -161,18 +155,6 @@ inline uint32_t inkling2_conv_channels(const ModelConfig &cfg)
 
 /* Ring blocks of a sliding window: it spans at most ceil(window / 16) + 1 blocks; capped by the context. */
 uint32_t inkling2_swa_ring_blocks(uint32_t sliding_window, uint32_t max_seq_len);
-
-/* A sliding layer with a window keeps its K / V in a private ring; every other layer is table-addressed. */
-inline bool inkling2_layer_uses_ring(const Inkling2Params &ik, uint32_t layer)
-{
-	return ik.is_swa(layer) && ik.sliding_window > 0u;
-}
-
-/* Visits of physical layer `layer` per token: loop_passes inside the core, one outside it. */
-inline uint32_t inkling2_layer_visits(const Inkling2Params &ik, uint32_t layer)
-{
-	return (layer >= ik.loop_start && layer < ik.loop_end && ik.loop_passes > 1u) ? ik.loop_passes : 1u;
-}
 
 struct Inkling2VisitKv {
 	bool     owned       = false; /* the backend's layer range owns this visit */

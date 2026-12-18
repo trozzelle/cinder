@@ -35,6 +35,7 @@ ENGINE_STORE_NAMES := \
 	tokenizer \
 	head_screen \
 	calibration \
+	model_memory_geometry \
 	model_fit \
 	vision_preprocess \
 	audio_mel \
