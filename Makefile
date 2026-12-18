@@ -717,6 +717,10 @@ $(ASAN_DIR)/test_media_ingest: $(ASAN_OBJ_DIR)/test_cpp_test_media_ingest.o $(AS
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_media_ingest.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_video.o $(ASAN_OBJ_DIR)/engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_media_ingest.o $(ENGINE_VISION_LDFLAGS) $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
 
+$(ASAN_DIR)/test_server_openai_audio: $(ASAN_OBJ_DIR)/test_cpp_test_server_openai_audio.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_video.o $(ASAN_OBJ_DIR)/engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_audio_encode_pcm.o $(ASAN_OBJ_DIR)/engine_media_ingest.o $(ASAN_OBJ_DIR)/engine_grammar.o $(ASAN_OBJ_DIR)/engine_tool_call.o $(ASAN_OBJ_DIR)/engine_thinking_budget.o $(ASAN_OBJ_DIR)/engine_tts_voice_cache.o $(ASAN_OBJ_DIR)/engine_whisper_model.o $(ASAN_OBJ_DIR)/engine_server_responses.o $(ASAN_OBJ_DIR)/engine_server_openai.o $(ASAN_OBJ_DIR)/engine_server_audio.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_server_openai_audio.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_video.o $(ASAN_OBJ_DIR)/engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_audio_encode_pcm.o $(ASAN_OBJ_DIR)/engine_media_ingest.o $(ASAN_OBJ_DIR)/engine_grammar.o $(ASAN_OBJ_DIR)/engine_tool_call.o $(ASAN_OBJ_DIR)/engine_thinking_budget.o $(ASAN_OBJ_DIR)/engine_tts_voice_cache.o $(ASAN_OBJ_DIR)/engine_whisper_model.o $(ASAN_OBJ_DIR)/engine_server_responses.o $(ASAN_OBJ_DIR)/engine_server_openai.o $(ASAN_OBJ_DIR)/engine_server_audio.o $(ENGINE_VISION_LDFLAGS) $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
+
 $(ASAN_DIR)/test_engine_serve: $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
@@ -1134,6 +1138,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_parity \
 	$(ASAN_DIR)/test_model_session_bootstrap \
 	$(ASAN_DIR)/test_media_ingest \
+	$(ASAN_DIR)/test_server_openai_audio \
 	$(ASAN_DIR)/test_engine_serve \
 	$(ASAN_DIR)/test_engine_server_ws6a \
 	$(ASAN_DIR)/test_engine_lora_serve \
@@ -1541,6 +1546,10 @@ test-model-session-bootstrap: build/test_model_session_bootstrap
 .PHONY: test-media-ingest
 test-media-ingest: build/test_media_ingest
 	./build/test_media_ingest
+
+.PHONY: test-server-openai-audio
+test-server-openai-audio: build/test_server_openai_audio
+	./build/test_server_openai_audio
 
 .PHONY: test-engine-whisper-metal
 test-engine-whisper-metal: build/test_engine_whisper_metal
@@ -2641,6 +2650,11 @@ build/test_model_session_bootstrap: tests/test_model_session_bootstrap.cpp $(ENG
 build/test_media_ingest: tests/test_media_ingest.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_video.o $(ENGINE_OBJ_DIR)/audio_decode.o $(ENGINE_OBJ_DIR)/media_ingest.o | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_media_ingest.cpp $(filter %.o,$^) \
+		$(ENGINE_VISION_LDFLAGS) $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
+
+build/test_server_openai_audio: tests/test_server_openai_audio.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_video.o $(ENGINE_OBJ_DIR)/audio_decode.o $(ENGINE_OBJ_DIR)/audio_encode_pcm.o $(ENGINE_OBJ_DIR)/media_ingest.o $(ENGINE_OBJ_DIR)/grammar.o $(ENGINE_OBJ_DIR)/tool_call.o $(ENGINE_OBJ_DIR)/thinking_budget.o $(ENGINE_OBJ_DIR)/tts_voice_cache.o $(ENGINE_OBJ_DIR)/whisper_model.o $(ENGINE_OBJ_DIR)/server_responses.o $(ENGINE_OBJ_DIR)/server_openai.o $(ENGINE_OBJ_DIR)/server_audio.o | check-macrdna-sdk
+	@mkdir -p build $(TEST_DEP_DIR)
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_server_openai_audio.cpp $(filter %.o,$^) \
 		$(ENGINE_VISION_LDFLAGS) $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
 
 build/test_engine_serve: tests/test_engine_serve.cpp tests/inkling2_synth.h engine/model_alias.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) | check-macrdna-sdk

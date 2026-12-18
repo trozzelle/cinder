@@ -153,15 +153,16 @@ private:
 	bool is_slot_ready_with_pid(const std::string &model_id, pid_t expected_pid) const;
 	/* One active-request lease (inert when keep-awake is disabled or the router is not started). */
 	ActiveKeepAwake::Lease keep_awake_lease();
-	void forward_http_to_child(int client_fd, const http::HttpReplyContext &cors,
-	                           const std::string &canonical_id, AcquireResult &acq,
-	                           std::string_view req_path, std::string_view method,
-	                           std::string_view target,
-	                           const std::unordered_map<std::string, std::string> &req_headers,
-	                           std::string_view outbound_content_type,
-	                           std::string_view outbound_body, bool need_model_rewrite,
-	                           const std::string &requested_model, bool record_responses_route,
-	                           const std::string &prune_resp_id);
+	/* Returns upstream HTTP status code, or 0 on transport / 502 / aborted forward. */
+	int forward_http_to_child(int client_fd, const http::HttpReplyContext &cors,
+	                          const std::string &canonical_id, AcquireResult &acq,
+	                          std::string_view req_path, std::string_view method,
+	                          std::string_view target,
+	                          const std::unordered_map<std::string, std::string> &req_headers,
+	                          std::string_view outbound_content_type,
+	                          std::string_view outbound_body, bool need_model_rewrite,
+	                          const std::string &requested_model, bool record_responses_route,
+	                          const std::string &prune_resp_id);
 
 	RouterConfig copy_config() const;
 	int refresh_discovered_catalog_locked(std::string *err = nullptr); /* caller holds reload_mu_ */

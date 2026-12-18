@@ -521,12 +521,12 @@ private:
 	/* One active-request lease (inert when keep-awake is disabled or the server is not started). */
 	ActiveKeepAwake::Lease keep_awake_lease();
 	/*
-	 * Shared by /v1/messages and /v1/responses: a protocol request translated into engine terms (AdapterJobSpec),
-	 * and the engine job built from it (PreparedAdapterJob: prompt tokens, sampling, grammar constraint).
-	 * Defined in server.cpp.
+	 * Shared across OpenAI chat/completions, Anthropic /v1/messages, OpenAI /v1/responses, and Ollama
+	 * /api/chat + /api/generate: unified request intake, sampling/grammar/tool/thinking/media resolution,
+	 * LoRA parsing, multi-choice PendingJob construction, and Scope hook attachment.
 	 */
-	struct AdapterJobSpec;
-	struct PreparedAdapterJob;
+	struct GenerationIntakeSpec;
+	struct PreparedGenerationIntake;
 
 	/* Error envelope of a rejected request: {"error":{...}} (OpenAI) or {"type":"error","error":{...}} (Anthropic). */
 	enum class ApiErrorStyle : uint8_t {
@@ -559,7 +559,8 @@ private:
 	                            const std::vector<int32_t> &prompt_ids,
 	                            std::shared_ptr<TokenConstraint> inner);
 	/* Returns 0, or the HTTP status of a rejected request with the reason in err. */
-	int  prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err);
+	int prepare_generation_intake(const GenerationIntakeSpec &spec,
+	                              PreparedGenerationIntake &out, std::string &err);
 
 	void handle_chat_completions(int fd, const std::string &body,
 	                             const std::unordered_map<std::string, std::string> &headers,

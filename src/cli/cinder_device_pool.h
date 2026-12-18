@@ -164,6 +164,10 @@ public:
 	const std::string &model_id() const { return model_id_; }
 	uint16_t port() const { return port_; }
 	pid_t pid() const { return pid_; }
+	uint64_t generation() const
+	{
+		return generation_;
+	}
 	/* Bearer token the child expects (never expose it to clients). */
 	const std::string &child_token() const { return child_token_; }
 
@@ -279,10 +283,13 @@ public:
 
 	/*
 	 * Per-request keep_alive override for a loaded slot: < 0 stay loaded indefinitely, 0 unload as soon as
-	 * idle (immediately when already idle), > 0 idle TTL in seconds counted from now. No-op (0) for pinned,
-	 * Unloaded and Unloading slots. -ENOENT for an unknown model.
+	 * idle (immediately when already idle), > 0 idle TTL in seconds counted from now. No-op (0) for pinned
+	 * or non-Ready slots (Unloaded, Loading, Unloading). When `expected_generation != 0`, also requires
+	 * `slot.gen == expected_generation` so stale leases cannot overwrite or reap a replacement child.
+	 * Returns -ENOENT for an unknown model.
 	 */
-	int set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec);
+	int set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec,
+	                        uint64_t expected_generation = 0u);
 
 	/*
 	 * Run reap_idle_now() on a background thread every `interval_ms` (the design calls for 5 s).

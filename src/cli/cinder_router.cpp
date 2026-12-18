@@ -3523,8 +3523,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 			                    cors);
 			return;
 		}
-		if (keep_alive.present)
-			pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive));
+		if (keep_alive.present) {
+			pool_->set_slot_keep_alive(canonical_id,
+			                           router_keep_alive_pool_sec(keep_alive),
+			                           pre.lease.generation());
+		}
 		const JsonValue *sv = req_json.find("stream");
 		const bool       streaming = !(sv && sv->is_bool() && !sv->as_bool());
 		const std::string ts = format_rfc3339_utc(std::time(nullptr));
@@ -3598,15 +3601,17 @@ void CinderRouterServer::handle_connection(int client_fd)
 		send_response_not_found(client_fd, cors);
 		return;
 	}
-	if (keep_alive.present)
-		pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive));
-
-	forward_http_to_child(client_fd, cors, canonical_id, acq, req.path, req.method, req.target,
-	                      req.headers, outbound_content_type, outbound_body, need_model_rewrite,
-	                      requested_model, record_responses_route, prev_resp_id);
+	const int upstream_status = forward_http_to_child(
+		client_fd, cors, canonical_id, acq, req.path, req.method, req.target, req.headers,
+		outbound_content_type, outbound_body, need_model_rewrite, requested_model,
+		record_responses_route, prev_resp_id);
+	if (keep_alive.present && upstream_status >= 200 && upstream_status < 300) {
+		pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive),
+		                           acq.lease.generation());
+	}
 }
 
-void CinderRouterServer::forward_http_to_child(
+int CinderRouterServer::forward_http_to_child(
 	int client_fd, const http::HttpReplyContext &cors, const std::string &canonical_id,
 	AcquireResult &acq, std::string_view req_path, std::string_view method,
 	std::string_view target, const std::unordered_map<std::string, std::string> &req_headers,
@@ -3645,7 +3650,7 @@ void CinderRouterServer::forward_http_to_child(
 		const bool child_dead = (cerr == ECONNREFUSED || cerr == ECONNRESET);
 		fail_child_pre_headers("failed to connect to model child for '" + canonical_id + "': " +
 				       std::strerror(cerr), child_dead);
-		return;
+		return 0;
 	}
 	register_upstream_fd(upstream_fd);
 
@@ -3688,14 +3693,14 @@ void CinderRouterServer::forward_http_to_child(
 			if (errno == EINTR)
 				continue;
 			fail_child_pre_headers("poll error waiting for model child", false);
-			return;
+			return 0;
 		}
 		if (pr == 0)
 			continue;
 		if (client_disconnected(client_fd, pfds[1].revents)) {
 			unregister_upstream_fd(upstream_fd);
 			::close(upstream_fd);
-			return;
+			return 0;
 		}
 		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
 			ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
@@ -3703,21 +3708,21 @@ void CinderRouterServer::forward_http_to_child(
 				continue;
 			if (n <= 0) {
 				fail_child_pre_headers("model child closed connection before response headers", true);
-				return;
+				return 0;
 			}
 			up_raw.append(buf, static_cast<size_t>(n));
 			hdr_end = up_raw.find("\r\n\r\n");
 			if (hdr_end == std::string::npos &&
 			    up_raw.size() > http::kMaxHttpHeaderBytes) {
 				fail_child_pre_headers("model child sent oversized headers", false);
-				return;
+				return 0;
 			}
 		}
 	}
 
 	if (hdr_end > http::kMaxHttpHeaderBytes) {
 		fail_child_pre_headers("model child sent oversized headers", false);
-		return;
+		return 0;
 	}
 	const std::string initial_body = up_raw.substr(hdr_end + 4u);
 
@@ -3727,7 +3732,7 @@ void CinderRouterServer::forward_http_to_child(
 	                                   &head_err) != 0) {
 		fail_child_pre_headers("model child sent malformed response headers: " + head_err,
 		                       false);
-		return;
+		return 0;
 	}
 
 	const int up_status = up_head.status_code;
@@ -3777,7 +3782,7 @@ void CinderRouterServer::forward_http_to_child(
 		if (!http::send_all_fd(client_fd, hdr_str.data(), hdr_str.size())) {
 			unregister_upstream_fd(upstream_fd);
 			::close(upstream_fd);
-			return;
+			return 0;
 		}
 
 		const bool rewrite_lines    = need_model_rewrite && (is_sse || is_ndjson);
@@ -3889,7 +3894,7 @@ void CinderRouterServer::forward_http_to_child(
 
 		unregister_upstream_fd(upstream_fd);
 		::close(upstream_fd);
-		return;
+		return (ok && (!up_chunked || decoder.finished())) ? up_status : 0;
 	}
 
 	/* Path A2: Fixed-Content-Length binary audio relay (stream without buffering) */
@@ -3950,7 +3955,7 @@ void CinderRouterServer::forward_http_to_child(
 		}
 		unregister_upstream_fd(upstream_fd);
 		::close(upstream_fd);
-		return;
+		return (ok && sent_bytes >= total_len) ? up_status : 0;
 	}
 
 	/* Path B: Non-streaming response */
@@ -3991,7 +3996,7 @@ void CinderRouterServer::forward_http_to_child(
 		if (client_disconnected(client_fd, pfds[1].revents)) {
 			unregister_upstream_fd(upstream_fd);
 			::close(upstream_fd);
-			return;
+			return 0;
 		}
 		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
 			ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
@@ -4057,9 +4062,12 @@ void CinderRouterServer::forward_http_to_child(
 	append_cors_headers(resp_hdr, cors);
 	resp_hdr << "Connection: close\r\n\r\n";
 	const std::string hdr_str = resp_hdr.str();
-	(void)http::send_all_fd(client_fd, hdr_str.data(), hdr_str.size());
-	if (!decoded_body.empty())
-		(void)http::send_all_fd(client_fd, decoded_body.data(), decoded_body.size());
+	bool client_ok = http::send_all_fd(client_fd, hdr_str.data(), hdr_str.size());
+	if (client_ok && !decoded_body.empty())
+		client_ok = http::send_all_fd(client_fd, decoded_body.data(), decoded_body.size());
+	const bool body_ok = !chunk_err && (!up_chunked || decoder.finished()) &&
+	                     (!up_content_len.has_value() || raw_body_seen >= *up_content_len);
+	return (client_ok && body_ok) ? up_status : 0;
 }
 
 int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &args)

@@ -1009,7 +1009,61 @@ void test_keep_alive_overrides()
 		CHECK(ns.effective_idle_ttl_ms < 0 && ns.idle_remaining_ms == -1);
 	}
 
-	std::printf("  [PASS] keep_alive overrides: finite / indefinite / immediate unload, pinned exempt, reset on unload\n");
+	/* Stale generation does not overwrite or reap a replacement child. */
+	CHECK(pool.unload_model("a", false) == 0);
+	CHECK(pool.unload_model("b", false) == 0);
+	{
+		auto l1 = pool.acquire("a", 0u);
+		CHECK(l1.ok());
+		const uint64_t old_gen = l1.lease.generation();
+		const pid_t old_pid = l1.lease.pid();
+		l1.lease.release();
+
+		pool.mark_child_crashed("a", old_pid);
+		CHECK(state_of("a") == SlotState::Unloaded);
+
+		auto l2 = pool.acquire("a", 0u);
+		CHECK(l2.ok());
+		const uint64_t new_gen = l2.lease.generation();
+		CHECK(new_gen != old_gen);
+
+		CHECK(pool.set_slot_keep_alive("a", 0, old_gen) == 0);
+		CHECK(slot_of(pool.snapshot(), "a").effective_idle_ttl_ms == 60'000);
+		l2.lease.release();
+		CHECK(state_of("a") == SlotState::Ready);
+
+		/* Matching generation works as expected. */
+		CHECK(pool.set_slot_keep_alive("a", 0, new_gen) == 0);
+		CHECK(state_of("a") == SlotState::Unloaded);
+	}
+
+	/* Unleased keep_alive update skips a Loading slot without corrupting the cold load. */
+	{
+		std::atomic<bool> in_spawn{false};
+		std::atomic<bool> release_spawn{false};
+		c.spawn_gate = [&](const std::string &id) {
+			if (id == "a") {
+				in_spawn.store(true);
+				while (!release_spawn.load())
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		};
+		std::thread loader([&]() {
+			auto l = pool.acquire("a", 5000u);
+			CHECK(l.ok());
+		});
+		CHECK(wait_for([&]() { return in_spawn.load(); }));
+		CHECK(state_of("a") == SlotState::Loading);
+		CHECK(pool.set_slot_keep_alive("a", 0) == 0);
+		release_spawn.store(true);
+		loader.join();
+		c.spawn_gate = nullptr;
+		CHECK(state_of("a") == SlotState::Ready);
+		CHECK(slot_of(pool.snapshot(), "a").effective_idle_ttl_ms == 60'000);
+	}
+
+	std::printf("  [PASS] keep_alive overrides: finite / indefinite / immediate unload, pinned "
+	            "exempt, generation-guarded, reset on unload\n");
 }
 
 void test_idle_reaper_ttl()
