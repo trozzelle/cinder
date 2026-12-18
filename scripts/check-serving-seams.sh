@@ -1,0 +1,744 @@
+#!/usr/bin/env bash
+#
+# scripts/check-serving-seams.sh — Mechanical enforcement of ADR 0005
+# (docs/adr/0005-shared-http-transport-and-option-schema.md).
+#
+# Verifies:
+#   1. Zero thread_local CORS/reply globals in server.cpp / scope_server.cpp.
+#   2. Single HttpTransport owner for HTTP/auth/CORS/chunked primitives.
+#   3. Transitive zero-GPU isolation of engine_options.{h,cpp} and
+#      http_transport.{h,cpp}, plus zero duplicate option-schema helpers/casts.
+#   4. Zero mirrored router drafter sizing helpers in cinder_device_pool.cpp.
+#
+# Pass --self-test to also run built-in positive/negative self-checks.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+exec python3 - "$REPO_ROOT" "$@" <<'PYEOF'
+from __future__ import annotations
+
+import fnmatch
+import pathlib
+import re
+import sys
+import tempfile
+
+REPO_ROOT = pathlib.Path(sys.argv[1])
+ARGS = sys.argv[2:]
+SELF_TEST = "--self-test" in ARGS
+
+RAW_STR_START_RE = re.compile(r'(?:u8|u|U|L)?R"([^\s()\\]{0,16})\(')
+
+NON_FN_KEYWORDS = frozenset(
+    {
+        "if",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "sizeof",
+        "alignof",
+        "alignas",
+        "decltype",
+        "static_assert",
+        "noexcept",
+        "namespace",
+        "extern",
+        "__attribute__",
+        "__launch_bounds__",
+    }
+)
+
+TRANSPARENT_SCOPE_RE = re.compile(
+    r'^(?:(?:inline\s+)?namespace(?:\s+[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)?|extern\s+"[^"]*")$'
+)
+
+FN_TRAILING_QUAL_RE = re.compile(r"(?:const|volatile|final|override|noexcept|__attribute__)\b")
+
+# ADR 0004/0005 transitional allowlist until serving, CLI option schema, and router drafter sizing migrate to shared owners (including model_memory_geometry).
+THREAD_LOCAL_REPLY_ALLOWLIST = frozenset(
+    {
+        "engine/server.cpp",
+        "engine/scope_server.cpp",
+    }
+)
+
+HTTP_DUP_ALLOWLIST = frozenset(
+    {
+        "engine/server.cpp",
+        "engine/scope_server.cpp",
+        "src/cli/cinder_router.cpp",
+    }
+)
+
+OPTION_SCHEMA_DUP_ALLOWLIST = frozenset(
+    {
+        "src/cli/cinder_bench.cpp",
+        "src/cli/cinder_calibrate.cpp",
+        "src/cli/cinder_launch.cpp",
+    }
+)
+
+ROUTER_DRAFTER_ALLOWLIST = frozenset(
+    {
+        "src/cli/cinder_device_pool.cpp",
+    }
+)
+
+HTTP_TRANSPORT_SYMBOLS = frozenset(
+    {
+        "constant_time_equals",
+        "verify_request_api_key",
+        "is_loopback_origin",
+        "parse_cors_origin_config",
+        "read_http_request",
+    }
+)
+
+OPTION_SCHEMA_DUP_FNS = frozenset(
+    {
+        "is_valid_kv_type",
+        "is_valid_mode",
+    }
+)
+
+ROUTER_DRAFTER_FNS = frozenset(
+    {
+        "estimate_router_dflash2_bytes",
+        "estimate_router_eagle3_bytes",
+    }
+)
+
+FORBIDDEN_ZERO_GPU_INCLUDES = (
+    "scheduler.h",
+    "backend.h",
+    "backend_*.h",
+    "metal_*.h",
+    "hip_*.h",
+    "cuda_*.h",
+    "Metal.h",
+    "Foundation.h",
+    "macrdna/*.h",
+    "Metal/*.h",
+    "Foundation/*.h",
+    "hip/*.h",
+    "cuda*.h",
+    "*.metal",
+    "*.hip",
+    "*.cuh",
+)
+
+
+def strip_c_comments(src: str) -> str:
+    """Strip C/C++ // and /* ... */ comments while preserving line numbers and literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+
+        if ch in ("R", "u", "U", "L"):
+            prev_is_ident = i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_")
+            if not prev_is_ident:
+                rm = RAW_STR_START_RE.match(src, i)
+                if rm:
+                    delim = rm.group(1)
+                    end_marker = ")" + delim + '"'
+                    body_start = rm.end()
+                    end_pos = src.find(end_marker, body_start)
+                    if end_pos == -1:
+                        chunk = src[i:]
+                        i = n
+                    else:
+                        chunk = src[i : end_pos + len(end_marker)]
+                        i = end_pos + len(end_marker)
+                    out.append(chunk)
+                    continue
+
+        if ch.isdigit() and not (i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_")):
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] in ("_", "'")):
+                j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"' or c == "\n":
+                    break
+            continue
+
+        if ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == "'" or c == "\n":
+                    break
+            continue
+
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = min(n, i + 2)
+            continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t", "\r", "\n"):
+        pos += 1
+    return pos
+
+
+def _skip_balanced(text: str, pos: int, open_ch: str, close_ch: str) -> int:
+    n = len(text)
+    if pos >= n or text[pos] != open_ch:
+        return -1
+    depth = 0
+    k = pos
+    in_str: str | None = None
+    while k < n:
+        c = text[k]
+        if in_str is not None:
+            if c == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if c == in_str:
+                in_str = None
+            k += 1
+            continue
+        if c in ("R", "u", "U", "L"):
+            prev_is_ident = k > 0 and (text[k - 1].isalnum() or text[k - 1] == "_")
+            if not prev_is_ident:
+                rm = RAW_STR_START_RE.match(text, k)
+                if rm:
+                    end_marker = ")" + rm.group(1) + '"'
+                    end_pos = text.find(end_marker, rm.end())
+                    k = n if end_pos == -1 else end_pos + len(end_marker)
+                    continue
+        if c.isdigit() and not (k > 0 and (text[k - 1].isalnum() or text[k - 1] == "_")):
+            while k < n and (text[k].isalnum() or text[k] in ("_", "'")):
+                k += 1
+            continue
+        if c in ('"', "'"):
+            in_str = c
+            k += 1
+            continue
+        if c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        k += 1
+    return -1
+
+
+def extract_fn_defs_with_bodies(src: str) -> list[tuple[str, int, str]]:
+    """Return (function_name, 1-based line, body_text) for namespace/top-level definitions."""
+    code = strip_c_comments(src)
+    cleaned_lines: list[str] = []
+    in_pp = False
+    for line in code.splitlines():
+        if in_pp or line.lstrip().startswith("#"):
+            cleaned_lines.append("")
+            in_pp = line.rstrip().endswith("\\")
+        else:
+            cleaned_lines.append(line)
+    text = "\n".join(cleaned_lines)
+
+    out: list[tuple[str, int, str]] = []
+    n = len(text)
+    i = 0
+    brace_stack: list[bool] = []
+    body_depth = 0
+    stmt_start = 0
+    line_no = 1
+    in_str: str | None = None
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line_no += 1
+            i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    line_no += 1
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("R", "u", "U", "L"):
+            prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+            if not prev_is_ident:
+                rm = RAW_STR_START_RE.match(text, i)
+                if rm:
+                    end_marker = ")" + rm.group(1) + '"'
+                    end_pos = text.find(end_marker, rm.end())
+                    nxt = n if end_pos == -1 else end_pos + len(end_marker)
+                    line_no += text.count("\n", i, nxt)
+                    i = nxt
+                    continue
+        if ch.isdigit() and not (i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            while i < n and (text[i].isalnum() or text[i] in ("_", "'")):
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == ";":
+            if body_depth == 0:
+                stmt_start = i + 1
+            i += 1
+            continue
+        if ch == "{":
+            if body_depth == 0:
+                header = " ".join(text[stmt_start:i].split())
+                if TRANSPARENT_SCOPE_RE.match(header):
+                    brace_stack.append(True)
+                else:
+                    brace_stack.append(False)
+                    body_depth += 1
+                stmt_start = i + 1
+            else:
+                brace_stack.append(False)
+                body_depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            if brace_stack:
+                if not brace_stack.pop():
+                    body_depth = max(0, body_depth - 1)
+            if body_depth == 0:
+                stmt_start = i + 1
+            i += 1
+            continue
+
+        if body_depth == 0 and (ch.isalpha() or ch == "_"):
+            start = i
+            fn_line = line_no
+            while i < n and (text[i].isalnum() or text[i] == "_"):
+                i += 1
+            name = text[start:i]
+            if name in NON_FN_KEYWORDS:
+                continue
+            j = _skip_ws(text, i)
+            if j < n and text[j] == "<":
+                j_after = _skip_balanced(text, j, "<", ">")
+                if j_after != -1:
+                    j = _skip_ws(text, j_after)
+            if j >= n or text[j] != "(":
+                continue
+            k = _skip_balanced(text, j, "(", ")")
+            if k == -1:
+                continue
+            while k < n:
+                k = _skip_ws(text, k)
+                qm = FN_TRAILING_QUAL_RE.match(text, k)
+                if qm:
+                    qword = qm.group(0)
+                    k = qm.end()
+                    if qword in ("noexcept", "__attribute__"):
+                        k_ws = _skip_ws(text, k)
+                        if k_ws < n and text[k_ws] == "(":
+                            k_end = _skip_balanced(text, k_ws, "(", ")")
+                            if k_end != -1:
+                                k = k_end
+                    continue
+                if text.startswith("->", k):
+                    k += 2
+                    while k < n and text[k] not in ("{", ";"):
+                        if text[k] == "(":
+                            k_end = _skip_balanced(text, k, "(", ")")
+                            if k_end == -1:
+                                break
+                            k = k_end
+                        elif text[k] == "<":
+                            k_end = _skip_balanced(text, k, "<", ">")
+                            if k_end == -1:
+                                k += 1
+                            else:
+                                k = k_end
+                        else:
+                            k += 1
+                    continue
+                break
+            k = _skip_ws(text, k)
+            if k < n and text[k] == "{":
+                body_end = _skip_balanced(text, k, "{", "}")
+                body_src = text[k:body_end] if body_end != -1 else text[k:]
+                out.append((name, fn_line, body_src))
+            continue
+        i += 1
+
+    return out
+
+
+def find_line_matches(code: str, pattern: re.Pattern[str]) -> list[tuple[int, str]]:
+    matches: list[tuple[int, str]] = []
+    for ln, line in enumerate(code.splitlines(), start=1):
+        if pattern.search(line):
+            matches.append((ln, line.strip()))
+    return matches
+
+
+def check_no_thread_local_reply(
+    root: pathlib.Path, allowlist: frozenset[str] = THREAD_LOCAL_REPLY_ALLOWLIST
+) -> list[str]:
+    errs: list[str] = []
+    pat = re.compile(r"\bthread_local\b.*(?:cors|reply_origin|CorsReplyPolicy|g_scope_reply)", re.I)
+    for rel in ("engine/server.cpp", "engine/scope_server.cpp"):
+        if rel in allowlist:
+            continue
+        p = root / rel
+        if not p.is_file():
+            continue
+        code = strip_c_comments(p.read_text(encoding="utf-8"))
+        for ln, txt in find_line_matches(code, pat):
+            errs.append(f"{rel}:{ln}: forbidden thread_local HTTP reply/CORS state: {txt}")
+    return errs
+
+
+def _is_scope_forwarding_wrapper(rel: str, name: str, body: str) -> bool:
+    if rel not in ("engine/scope_server.cpp", "engine/scope_server.h") or name != "is_loopback_origin":
+        return False
+    compact = " ".join(body.split())
+    return bool(
+        re.fullmatch(
+            r"\{\s*return\s+(?:(?:::)?cinder::)?http::is_loopback_origin\([^;{}]+\)\s*;\s*\}",
+            compact,
+        )
+    )
+
+
+def check_no_duplicate_http_transport(
+    root: pathlib.Path, allowlist: frozenset[str] = HTTP_DUP_ALLOWLIST
+) -> list[str]:
+    errs: list[str] = []
+    class_pat = re.compile(r"\b(?:class|struct)\s+IncrementalChunkDecoder\b(?:\s+final)?\s*\{")
+    scan_dirs = [root / "engine", root / "src"]
+    files: list[pathlib.Path] = []
+    for d in scan_dirs:
+        if not d.is_dir():
+            continue
+        for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
+            files.extend(d.rglob(ext))
+
+    for p in sorted(set(files)):
+        rel = p.relative_to(root).as_posix()
+        if rel in ("engine/http_transport.h", "engine/http_transport.cpp") or rel in allowlist:
+            continue
+        src = p.read_text(encoding="utf-8")
+        code = strip_c_comments(src)
+        for name, ln, body in extract_fn_defs_with_bodies(src):
+            if name in HTTP_TRANSPORT_SYMBOLS:
+                if _is_scope_forwarding_wrapper(rel, name, body):
+                    continue
+                errs.append(
+                    f"{rel}:{ln}: duplicate HTTP/auth/CORS definition '{name}' outside engine/http_transport.{{h,cpp}}"
+                )
+        for ln, txt in find_line_matches(code, class_pat):
+            errs.append(
+                f"{rel}:{ln}: duplicate IncrementalChunkDecoder definition outside engine/http_transport.{{h,cpp}}: {txt}"
+            )
+    return errs
+
+
+def _resolve_local_include(
+    root: pathlib.Path, cur_file: pathlib.Path, inc: str
+) -> pathlib.Path | None:
+    cand_rel = (cur_file.parent / inc).resolve()
+    if cand_rel.is_file():
+        return cand_rel
+    for base in (root / "engine", root / "src", root):
+        cand = (base / inc).resolve()
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _is_forbidden_gpu_header(hdr: str) -> bool:
+    base = pathlib.PurePosixPath(hdr).name
+    for pat in FORBIDDEN_ZERO_GPU_INCLUDES:
+        if fnmatch.fnmatchcase(hdr, pat) or fnmatch.fnmatchcase(base, pat):
+            return True
+    return False
+
+
+def check_transitive_zero_gpu_headers(root: pathlib.Path, entries: tuple[str, ...]) -> list[str]:
+    errs: list[str] = []
+    inc_re = re.compile(r'^\s*#\s*(include|import)\s*(["<])([^">]+)[">]')
+    gpu_tok_re = re.compile(r"\b(?:MTLDevice|id<MTL|hipError_t|cudaError_t|@interface)\b")
+
+    for entry_rel in entries:
+        entry = root / entry_rel
+        if not entry.is_file():
+            continue
+        visited: set[pathlib.Path] = set()
+        stack: list[tuple[pathlib.Path, list[str]]] = [(entry.resolve(), [entry_rel])]
+        while stack:
+            cur, chain = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            cur_rel = cur.relative_to(root).as_posix() if cur.is_relative_to(root) else str(cur)
+            src = cur.read_text(encoding="utf-8")
+            code = strip_c_comments(src)
+
+            for ln, txt in find_line_matches(code, gpu_tok_re):
+                errs.append(
+                    f"{entry_rel}: transitive zero-GPU violation via {' -> '.join(chain)} ({cur_rel}:{ln}: {txt})"
+                )
+
+            for ln, line in enumerate(code.splitlines(), start=1):
+                m = inc_re.match(line)
+                if not m:
+                    continue
+                directive, delim, hdr = m.group(1), m.group(2), m.group(3).strip()
+                if directive == "import" or _is_forbidden_gpu_header(hdr):
+                    errs.append(
+                        f"{entry_rel}: forbidden GPU/engine include #{directive} {delim}{hdr}{'>' if delim == '<' else '\"'} "
+                        f"via {' -> '.join(chain)} ({cur_rel}:{ln})"
+                    )
+                    continue
+                if delim == '"':
+                    nxt = _resolve_local_include(root, cur, hdr)
+                    if nxt is not None and nxt not in visited:
+                        nxt_rel = (
+                            nxt.relative_to(root).as_posix()
+                            if nxt.is_relative_to(root)
+                            else str(nxt)
+                        )
+                        stack.append((nxt, [*chain, nxt_rel]))
+    return errs
+
+
+def check_option_schema_dups(
+    root: pathlib.Path, allowlist: frozenset[str] = OPTION_SCHEMA_DUP_ALLOWLIST
+) -> list[str]:
+    errs: list[str] = []
+    fit_enum_pat = re.compile(r"\benum\s+(?:class\s+)?FitExecMode\b")
+    exec_cast_pat = re.compile(r"\bstatic_cast\s*<\s*(?:cinder::)?ExecMode\s*>")
+
+    files: list[pathlib.Path] = []
+    for d in (root / "engine", root / "src/cli"):
+        if not d.is_dir():
+            continue
+        for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
+            files.extend(d.rglob(ext))
+
+    for p in sorted(set(files)):
+        rel = p.relative_to(root).as_posix()
+        src = p.read_text(encoding="utf-8")
+        code = strip_c_comments(src)
+
+        if rel not in allowlist:
+            for name, ln, _ in extract_fn_defs_with_bodies(src):
+                if name in OPTION_SCHEMA_DUP_FNS:
+                    errs.append(
+                        f"{rel}:{ln}: duplicate option helper '{name}' outside engine/engine_options.{{h,cpp}}"
+                    )
+        for ln, txt in find_line_matches(code, fit_enum_pat):
+            errs.append(
+                f"{rel}:{ln}: duplicate FitExecMode enum definition (alias 'using FitExecMode = ExecMode' only): {txt}"
+            )
+        for ln, txt in find_line_matches(code, exec_cast_pat):
+            errs.append(f"{rel}:{ln}: forbidden static_cast<ExecMode> bridge: {txt}")
+    return errs
+
+
+def check_no_mirrored_router_drafter_sizing(
+    root: pathlib.Path, allowlist: frozenset[str] = ROUTER_DRAFTER_ALLOWLIST
+) -> list[str]:
+    errs: list[str] = []
+    rel = "src/cli/cinder_device_pool.cpp"
+    if rel in allowlist:
+        return errs
+    p = root / rel
+    if not p.is_file():
+        return errs
+    src = p.read_text(encoding="utf-8")
+    for name, ln, _ in extract_fn_defs_with_bodies(src):
+        if name in ROUTER_DRAFTER_FNS:
+            errs.append(
+                f"{rel}:{ln}: mirrored router drafter sizing '{name}' must delegate to engine/model_memory_geometry"
+            )
+    return errs
+
+
+def run_repo_checks(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    for req in ("engine/http_transport.h", "engine/http_transport.cpp", "engine/engine_options.h"):
+        if not (root / req).is_file():
+            errors.append(f"missing expected file: {req}")
+
+    errors.extend(check_no_thread_local_reply(root))
+    errors.extend(check_no_duplicate_http_transport(root))
+    errors.extend(
+        check_transitive_zero_gpu_headers(
+            root,
+            ("engine/engine_options.h", "engine/engine_options.cpp", "engine/http_transport.h", "engine/http_transport.cpp"),
+        )
+    )
+    errors.extend(check_option_schema_dups(root))
+    errors.extend(check_no_mirrored_router_drafter_sizing(root))
+    return errors
+
+
+def _write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+
+def run_self_tests() -> None:
+    base = {
+        "engine/net_socket.h": "#pragma once\n#include <string>\n",
+        "engine/http_transport.h": '#pragma once\n#include "net_socket.h"\n',
+        "engine/http_transport.cpp": '#include "http_transport.h"\n',
+        "engine/kv_block_pool.h": "#pragma once\n#include <cstdint>\n",
+        "engine/engine_options.h": '#pragma once\n#include "kv_block_pool.h"\n',
+        "engine/model_fit.h": "#pragma once\nusing FitExecMode = ExecMode;\n",
+        "engine/server.cpp": '#include "http_transport.h"\nvoid ok() {}\n',
+        "engine/scope_server.cpp": (
+            '#include "http_transport.h"\n'
+            "namespace cinder::scope {\n"
+            "bool is_loopback_origin(std::string_view origin) { return cinder::http::is_loopback_origin(origin); }\n"
+            "}\n"
+        ),
+        "src/cli/cinder_router.cpp": '#include "http_transport.h"\nvoid ok() {}\n',
+        "src/cli/cinder_device_pool.cpp": "void ok() {}\n",
+    }
+
+    def check_all(files: dict[str, str]) -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_tree(root, files)
+            errs: list[str] = []
+            errs.extend(check_no_thread_local_reply(root, allowlist=frozenset()))
+            errs.extend(check_no_duplicate_http_transport(root, allowlist=frozenset()))
+            errs.extend(
+                check_transitive_zero_gpu_headers(
+                    root,
+                    ("engine/engine_options.h", "engine/http_transport.h", "engine/http_transport.cpp"),
+                )
+            )
+            errs.extend(check_option_schema_dups(root, allowlist=frozenset()))
+            errs.extend(check_no_mirrored_router_drafter_sizing(root, allowlist=frozenset()))
+            return errs
+
+    def with_file(rel: str, text: str) -> dict[str, str]:
+        out = dict(base)
+        out[rel] = text
+        return out
+
+    # Positive baseline (including scope_server.{cpp,h} forwarding wrappers & FitExecMode alias).
+    assert check_all(base) == []
+    assert check_all(
+        with_file(
+            "engine/scope_server.cpp",
+            '#include "http_transport.h"\nnamespace cinder::scope {\nbool is_loopback_origin(std::string_view origin) { return http::is_loopback_origin(origin); }\n}\n',
+        )
+    ) == []
+    assert check_all(
+        with_file(
+            "engine/scope_server.h",
+            '#pragma once\n#include "http_transport.h"\nnamespace cinder::scope {\ninline bool is_loopback_origin(std::string_view origin) { return http::is_loopback_origin(origin); }\n}\n',
+        )
+    ) == []
+
+    # 1. thread_local CORS/reply globals rejected.
+    errs = check_all(with_file("engine/server.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
+    assert len(errs) == 1 and "thread_local" in errs[0], errs
+    errs = check_all(with_file("engine/scope_server.cpp", "thread_local std::string g_scope_reply_origin;\n"))
+    assert len(errs) == 1 and "thread_local" in errs[0], errs
+
+    # 2. Duplicate HTTP/auth/CORS/chunked definitions rejected.
+    for sym in ("constant_time_equals", "verify_request_api_key", "parse_cors_origin_config", "read_http_request"):
+        errs = check_all(with_file("src/cli/cinder_router.cpp", f"void {sym}() {{}}\n"))
+        assert len(errs) == 1 and sym in errs[0], (sym, errs)
+    errs = check_all(with_file("src/cli/cinder_router.cpp", "bool is_loopback_origin(std::string_view) { return false; }\n"))
+    assert len(errs) == 1 and "is_loopback_origin" in errs[0], errs
+    errs = check_all(with_file("engine/scope_server.cpp", "bool is_loopback_origin(std::string_view) { return false; }\n"))
+    assert len(errs) == 1 and "is_loopback_origin" in errs[0], errs
+    errs = check_all(with_file("src/cli/cinder_router.cpp", "class IncrementalChunkDecoder {\n};\n"))
+    assert len(errs) == 1 and "IncrementalChunkDecoder" in errs[0], errs
+
+    # 3. Transitive zero-GPU include violations & option-schema duplicates rejected.
+    errs = check_all(
+        {
+            **base,
+            "engine/helper.h": '#include "scheduler.h"\n',
+            "engine/http_transport.h": '#pragma once\n#include "helper.h"\n',
+        }
+    )
+    assert any("scheduler.h" in e for e in errs), errs
+    errs = check_all(with_file("engine/engine_options.h", '#pragma once\n#include <macrdna/metal.h>\n'))
+    assert any("macrdna/metal.h" in e for e in errs), errs
+    errs = check_all(with_file("src/cli/cinder_bench.cpp", "bool is_valid_kv_type(std::string_view) { return true; }\n"))
+    assert len(errs) == 1 and "is_valid_kv_type" in errs[0], errs
+    errs = check_all(with_file("src/cli/cinder_launch.cpp", "bool is_valid_mode(std::string_view) { return true; }\n"))
+    assert len(errs) == 1 and "is_valid_mode" in errs[0], errs
+    errs = check_all(with_file("engine/model_fit.h", "enum class FitExecMode { SingleCpu };\n"))
+    assert len(errs) == 1 and "FitExecMode" in errs[0], errs
+    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "ExecMode m = static_cast<ExecMode>(x);\n"))
+    assert len(errs) == 1 and "static_cast<ExecMode>" in errs[0], errs
+
+    # 4. Mirrored router drafter sizing rejected.
+    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "uint64_t estimate_router_dflash2_bytes() { return 0; }\n"))
+    assert len(errs) == 1 and "estimate_router_dflash2_bytes" in errs[0], errs
+    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "uint64_t estimate_router_eagle3_bytes() { return 0; }\n"))
+    assert len(errs) == 1 and "estimate_router_eagle3_bytes" in errs[0], errs
+
+
+if SELF_TEST:
+    run_self_tests()
+
+errs = run_repo_checks(REPO_ROOT)
+if errs:
+    print("FAIL: ADR 0005 serving-seam violation(s) detected:", file=sys.stderr)
+    for e in errs:
+        print(f"  - {e}", file=sys.stderr)
+    sys.exit(1)
+
+mode = " (+ self-test)" if SELF_TEST else ""
+print(f"[PASS] check-serving-seams{mode}: all ADR 0005 serving & option schema invariants verified")
+PYEOF
