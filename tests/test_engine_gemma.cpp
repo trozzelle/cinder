@@ -1687,9 +1687,10 @@ void test_gemma_model_fit_and_tool_call()
 		const uint64_t row_bytes = 16ull * (256ull + 256ull);
 		CHECK(fp.kv_bytes_per_token == 23ull * row_bytes,
 		      "Gemma 2 27B charges kv_bytes_per_token only for 23 full-attention layers");
-		const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(4096u, 8192u, 512u);
-		CHECK(exp_rblks == 289u && exp_rblks < KvBlockPool::blocks_for_tokens(8192u),
-		      "Gemma 2 27B SWA ring bounded at 289 blocks (< 512 full-context blocks)");
+		const uint64_t exp_rblks =
+			KvBlockPool::swa_ring_blocks_for(4096u, 8192u, kDefaultPrefillChunk);
+		CHECK(exp_rblks == 265u && exp_rblks < KvBlockPool::blocks_for_tokens(8192u),
+		      "Gemma 2 27B SWA ring bounded at 265 blocks (< 512 full-context blocks)");
 		CHECK(fp.recurrent_state_per_slot == 23ull * exp_rblks * kKvBlockSize * row_bytes,
 		      "Gemma 2 27B bounds 23 SWA layers in recurrent_state_per_slot");
 	}
@@ -1726,9 +1727,10 @@ void test_gemma_model_fit_and_tool_call()
 		const uint64_t row_bytes = 16ull * (256ull + 256ull);
 		CHECK(fp.kv_bytes_per_token == n_full * row_bytes,
 		      "Gemma 3 27B charges kv_bytes_per_token only for 10 full-attention layers");
-		const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(1024u, 131072u, 512u);
-		CHECK(exp_rblks == 97u && exp_rblks < KvBlockPool::blocks_for_tokens(131072u),
-		      "Gemma 3 27B SWA ring bounded at 97 blocks (< 8192 full-context blocks)");
+		const uint64_t exp_rblks =
+			KvBlockPool::swa_ring_blocks_for(1024u, 131072u, kDefaultPrefillChunk);
+		CHECK(exp_rblks == 73u && exp_rblks < KvBlockPool::blocks_for_tokens(131072u),
+		      "Gemma 3 27B SWA ring bounded at 73 blocks (< 8192 full-context blocks)");
 		CHECK(fp.recurrent_state_per_slot == n_swa * exp_rblks * kKvBlockSize * row_bytes,
 		      "Gemma 3 27B bounds 52 SWA layers in recurrent_state_per_slot");
 	}

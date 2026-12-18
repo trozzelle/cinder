@@ -628,11 +628,11 @@ void test_engine_prefix_isolation(const fs::path &model_dir)
 	CHECK(hit2 <= 2u);
 	CHECK(std::fabs(lp1[0] - lp2[0]) > 1e-6f);
 
-	/* Also verify model_fit accounts for audio_vlm weights */
+	/* Also verify model_fit accounts for audio_vlm weights separately from vision */
 	ModelFootprint fp;
 	REQUIRE(inspect_model_footprint(model_dir.string(), KvCacheType::F16, KvCacheType::F16, fp,
 	                                &err) == 0);
-	CHECK(fp.has_vision && fp.vision_bytes > 64ull * 1024ull * 1024ull);
+	CHECK(fp.has_audio_vlm && fp.audio_vlm_bytes > 64ull * 1024ull * 1024ull);
 
 	eng.shutdown();
 }

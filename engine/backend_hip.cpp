@@ -31,6 +31,7 @@
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "mla_model.h"
+#include "model_memory_geometry.h"
 #include "model_weight_manifest.h"
 #include "moe_cold_cpu.h"
 #include "moe_expert_cache.h"
@@ -573,10 +574,11 @@ inline void *slot_ptr(void *base, uint32_t slot_id, size_t stride)
 /* Mamba-2 SSM kernels: (head, row) waves per 256-thread block (kMamba2RowsPerBlock in mamba2_ops.hip) */
 constexpr uint32_t kMamba2RowsPerBlock = 8u;
 
-constexpr uint32_t kMaxSplitK         = 32u;
-constexpr uint32_t kMaxGqaSplitK      = 64u;
+constexpr uint32_t kMaxSplitK = static_cast<uint32_t>(kGeomMlaMaxSplitK);
+constexpr uint32_t kMaxGqaSplitK = static_cast<uint32_t>(kGeomMaxGqaSplitK);
 constexpr uint32_t kSplitKMinSeq      = 512u;
-constexpr uint32_t kHipSplitKTargetWg = 128u; /* 2x 64 R9700 CUs */
+constexpr uint32_t kHipSplitKTargetWg =
+	static_cast<uint32_t>(kGeomMlaSplitKTargetWg); /* 2x 64 R9700 CUs */
 constexpr uint32_t kGqaSplitKTargetWg = 384u; /* ~4.7x 82 Ampere SMs / 6x 64 RDNA4 CUs */
 constexpr uint32_t kHipFlashAttnTileQ = 64u; /* query rows per gqa_paged_flash_* workgroup */
 
@@ -596,8 +598,8 @@ constexpr uint32_t kEagle3DefaultDraftSteps = 16u;
 
 /* Token-grouped MoE prefill: tile_m matches the 64x64 WMMA block, and moe_group_tokens (one 256-thread
  * workgroup, LDS counters) handles at most this many local experts. */
-constexpr uint32_t kMoeGroupTileM           = 64u;
-constexpr uint32_t kMoeGroupMaxLocalExperts = 512u;
+constexpr uint32_t kMoeGroupTileM = kGeomGroupedMoeTileRows;
+constexpr uint32_t kMoeGroupMaxLocalExperts = kGeomGroupedMoeMaxExperts;
 
 /*
  * DeepSeek-family MLA (mla_ops.hip). The kernels stage one latent row, one head's no-RoPE query slice and the
@@ -629,11 +631,13 @@ constexpr uint32_t kDsaMaxQRow      = 8192u;  /* DSA_MAX_QROW: heads * head_dim 
 constexpr uint32_t kDsaMaxKpool     = 16u;    /* DSA_MAX_KPOOL */
 constexpr uint32_t kDsaMaxBlocks    = 65536u; /* DSA_MAX_BLOCKS: pooled blocks one sequence's top-k select holds */
 constexpr uint32_t kDsaScoreBlocks  = 64u;    /* DSA_SCORE_BLOCKS: blocks one dsa_index_score workgroup scores */
-constexpr uint32_t kGlm5SparseItems = 64u;    /* queries per sparse DSA launch group */
-constexpr uint32_t kKdaSubBatch     = 512u;   /* tokens per KDA scratch pass (a multiple of the 32-token WY chunk) */
+constexpr uint32_t kGlm5SparseItems =
+	static_cast<uint32_t>(kGeomGlm5SparseItems); /* queries per sparse DSA launch group */
+constexpr uint32_t kKdaSubBatch = static_cast<uint32_t>(
+	kGeomKdaSubBatch); /* tokens per KDA scratch pass (a multiple of the 32-token WY chunk) */
 
 /* Decompressed prefill keeps at most this many bytes of per-head k_nope | v (and latent rows) resident per key chunk. */
-constexpr size_t kMlaPrefillScratchBytes = size_t{192} << 20;
+constexpr size_t kMlaPrefillScratchBytes = static_cast<size_t>(kGeomMlaPrefillScratchBytes);
 
 /*
  * 0, or -ENOTSUP when the Mamba-2 / ShortConv / non-gated FFN kernels cannot serve the model: Mamba-2 keeps one SSM
@@ -1867,70 +1871,25 @@ public:
 		}
 
 		{
-			BackendStateGeometry geom{};
-			geom.magic            = spec_.snap_magic;
-			geom.layer_start      = layer_start_;
-			geom.layer_end        = layer_end_;
-			geom.n_kv_heads       = cfg_.n_kv_heads;
-			/* An MLA cache row is the compressed [c_kv | k_pe] latent: one "KV head", no V. */
-			geom.head_dim         = cfg_.uses_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
-			geom.latent_kv        = cfg_.uses_mla();
-			geom.indexer_head_dim = cfg_.indexer_head_dim;
-			geom.experts_only     = experts_only_;
-			geom.has_mtp          = mtp_.loaded;
-			geom.mtp_dsa_idx_dim  = (mtp_.loaded && cfg_.is_glm5() && mtp_.layer.has_dsa) ? cfg_.glm5.dsa.head_dim : 0u;
-			geom.has_ple          = cfg_.has_ple() && has_any_ple_;
-			geom.supports_swa_ring = true;
-			geom.bidirectional = cfg_.is_bidirectional();
-			if (!experts_only_) {
-				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-								 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-								 : 0u;
-				const size_t conv_b = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
-				const size_t s_b    = static_cast<size_t>(cfg_.ssm_val_heads) *
-						      cfg_.ssm_key_dim * cfg_.ssm_val_dim * sizeof(float);
-				const size_t dil    = std::max<uint32_t>(1u, cfg_.ple_ngram_size);
-				const size_t ple_h  = (cfg_.ple_conv_kernel > 1u)
-								      ? static_cast<size_t>(cfg_.ple_conv_kernel - 1u) * dil
-								      : 0u;
-				const size_t ple_b  = static_cast<size_t>(cfg_.residual_dim()) * ple_h * sizeof(float);
-				geom.layers.reserve(layers_.size());
-				for (const auto &lw : layers_) {
-					const uint32_t gl =
-						layer_start_ +
-						static_cast<uint32_t>(geom.layers.size());
-					StateLayerDesc ld{};
-					ld.kind      = lw.kind;
-					ld.has_qsa   = (lw.has_qsa && lw.qsa_kpool > 0u);
-					ld.qsa_kpool = lw.qsa_kpool;
-					if (!cfg_.uses_mla() && layer_kind_has_kv(lw.kind))
-						ld.sliding_window = cfg_.layer_sliding_window(gl);
-					ld.n_kv_heads = cfg_.n_kv_heads_for_layer(gl);
-					ld.head_dim = cfg_.uses_mla() ? cfg_.mla.kv_row_elems()
-					                              : cfg_.head_dim_for_layer(gl);
-					ld.kv_source_layer = cfg_.kv_source_layer(gl);
-					if (lw.kind == LayerKind::LinearAttention ||
-					    lw.kind == LayerKind::Mamba2) {
-						ld.conv_bytes = conv_b;
-						ld.s_elems    = s_b / sizeof(float);
-					} else if (lw.kind == LayerKind::ShortConv) {
-						ld.conv_bytes =
-							static_cast<size_t>(cfg_.d_model) *
-							(cfg_.shortconv_l_cache > 1u
-						                 ? cfg_.shortconv_l_cache - 1u
-						                 : 0u) *
-							sizeof(float);
-						ld.s_elems = 0u;
-					} else if (lw.kind == LayerKind::KdaLinearAttention) {
-						ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
-						ld.s_elems    = cfg_.glm5.kda.delta_state_elems();
-					} else if (lw.kind == LayerKind::DsaMla) {
-						ld.dsa_idx_dim = cfg_.glm5.dsa.head_dim;
-					}
-					if (lw.has_ple)
-						ld.ple_conv_bytes = ple_b;
-					geom.layers.push_back(ld);
+			BackendStateGeometryOptions opts{};
+			opts.magic = spec_.snap_magic;
+			opts.experts_only = experts_only_;
+			opts.has_mtp = mtp_.loaded;
+			opts.mtp_has_dsa = mtp_.loaded && cfg_.is_glm5() && mtp_.layer.has_dsa;
+			opts.has_any_ple = has_any_ple_;
+			opts.latent_kv = cfg_.uses_mla();
+			opts.supports_swa_ring = true;
+			opts.bidirectional = cfg_.is_bidirectional();
+			opts.guard_swa_by_kv = true;
+			BackendStateGeometry geom =
+				build_backend_state_geometry(cfg_, layer_start_, layer_end_, opts);
+			for (size_t i = 0u; i < geom.layers.size() && i < layers_.size(); ++i) {
+				if (!layers_[i].has_qsa || layers_[i].qsa_kpool == 0u) {
+					geom.layers[i].has_qsa = false;
+					geom.layers[i].qsa_kpool = 0u;
 				}
+				if (!layers_[i].has_ple || !layers_[i].ple_conv1d_w)
+					geom.layers[i].ple_conv_bytes = 0u;
 			}
 			state_coord_.configure(std::move(geom));
 		}

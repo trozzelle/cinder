@@ -11,6 +11,7 @@
 #include "dflash2_model.h"
 #include "eagle3_model.h"
 #include "lora.h"
+#include "model_memory_geometry.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -163,6 +164,32 @@ bool match_arg_value(const std::vector<std::string> &args, size_t &idx, const ch
 	return false;
 }
 
+bool parse_positive_u32_token(std::string_view val, uint32_t &out)
+{
+	if (val.empty())
+		return false;
+	std::string s(val);
+	char *end = nullptr;
+	const unsigned long parsed = std::strtoul(s.c_str(), &end, 10);
+	if (end && *end == '\0' && parsed > 0ul && parsed <= UINT32_MAX) {
+		out = static_cast<uint32_t>(parsed);
+		return true;
+	}
+	return false;
+}
+
+uint32_t parse_extra_prefill_chunk(const std::vector<std::string> &extra_args,
+                                   uint32_t default_chunk)
+{
+	uint32_t prefill_chunk = default_chunk;
+	for (size_t i = 0u; i < extra_args.size(); ++i) {
+		std::string_view val;
+		if (match_arg_value(extra_args, i, "--prefill-chunk", val))
+			(void)parse_positive_u32_token(val, prefill_chunk);
+	}
+	return prefill_chunk;
+}
+
 void parse_speculative_extra_args(const std::vector<std::string> &extra_args, bool &has_target,
                                   FitGpuChoice &target_gpu, bool &has_draft,
                                   FitGpuChoice &draft_gpu, uint32_t &prefill_chunk,
@@ -181,64 +208,11 @@ void parse_speculative_extra_args(const std::vector<std::string> &extra_args, bo
 			if (parse_fit_gpu_token(val, draft_gpu))
 				has_draft = true;
 		} else if (match_arg_value(extra_args, i, "--prefill-chunk", val)) {
-			unsigned long parsed = 0ul;
-			if (!val.empty()) {
-				std::string s(val);
-				char *end = nullptr;
-				parsed = std::strtoul(s.c_str(), &end, 10);
-				if (end && *end == '\0' && parsed > 0ul && parsed <= UINT32_MAX)
-					prefill_chunk = static_cast<uint32_t>(parsed);
-			}
+			(void)parse_positive_u32_token(val, prefill_chunk);
 		} else if (extra_args[i] == "--no-prompt-copy") {
 			prompt_copy = false;
 		}
 	}
-}
-
-/* Mirrors engine/model_fit.cpp estimate_dflash2_drafter_bytes() without pulling GPU headers into CLI. */
-uint64_t estimate_router_dflash2_bytes(const DFlash2Config &d2_cfg, const ModelConfig &target_cfg,
-                                       uint32_t prefill_chunk, uint32_t max_verify_rows,
-                                       const std::string &dflash2_dir)
-{
-	const uint64_t H = d2_cfg.hidden_size;
-	const uint64_t I = d2_cfg.intermediate_size;
-	const uint64_t L = d2_cfg.num_hidden_layers;
-	const uint64_t qd = static_cast<uint64_t>(d2_cfg.num_attn_heads) * d2_cfg.head_dim;
-	const uint64_t kvd = static_cast<uint64_t>(d2_cfg.num_kv_heads) * d2_cfg.head_dim;
-	const uint64_t th =
-		(d2_cfg.target_hidden_size != 0u) ? d2_cfg.target_hidden_size : target_cfg.d_model;
-	const uint64_t nt = d2_cfg.target_layer_ids.size();
-	const uint64_t B = d2_cfg.block_size;
-	const uint64_t sw = d2_cfg.sliding_window;
-	const uint64_t V = (d2_cfg.vocab_size != 0u) ? d2_cfg.vocab_size : target_cfg.vocab_size;
-	const uint64_t kv_cap = sw + std::max<uint64_t>(B, 32ull);
-	const uint64_t chunk = std::max<uint64_t>(prefill_chunk, max_verify_rows);
-
-	uint64_t bytes = 0u;
-	bytes += H * (nt * th) * 2ull;
-	bytes += L * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull;
-	const uint64_t cg = d2_cfg.conv_groups();
-	if (d2_cfg.conv_kernel_size > 0u && cg > 0u) {
-		const uint64_t conv_per_sublayer = (2ull * d2_cfg.conv_kernel_size * cg * H +
-		                                    2ull * d2_cfg.conv_kernel_size * H) *
-		                                   2ull;
-		bytes += L * 2ull * conv_per_sublayer;
-	}
-	bool has_embed = false, has_head = false;
-	dflash2_probe_own_tables(dflash2_dir, has_embed, has_head);
-	if (has_embed)
-		bytes += V * H * 2ull;
-	if (has_head)
-		bytes += V * H * 2ull;
-	if (d2_cfg.selector_rank > 0u)
-		bytes += (static_cast<uint64_t>(d2_cfg.selector_rank) * H +
-		          2ull * V * d2_cfg.selector_rank) *
-		         2ull;
-	bytes += L * 2ull * kv_cap * kvd * 4ull;
-	bytes += chunk * nt * th * 4ull;
-	bytes += (B > 1u ? (B - 1u) : 1ull) * V * 4ull;
-	bytes += 128ull * (H + 2ull * kvd) * 4ull;
-	return bytes;
 }
 
 int inspect_dflash2_drafter(const RouterModelConfig &m, bool require_on_disk, bool &out_sized,
@@ -293,60 +267,9 @@ int inspect_dflash2_drafter(const RouterModelConfig &m, bool require_on_disk, bo
 		std::max<uint32_t>(draft_tokens, prompt_copy ? kRouterMaxVerifyWindow : 0u) + 1u;
 
 	out_sized = true;
-	out_bytes = estimate_router_dflash2_bytes(d2_cfg, target_cfg, prefill_chunk,
-	                                          max_verify_rows, m.dflash2_model_path);
+	out_bytes = estimate_dflash2_drafter_memory_bytes(d2_cfg, target_cfg, m.dflash2_model_path,
+	                                                  prefill_chunk, max_verify_rows);
 	return 0;
-}
-
-/* Mirrors engine/model_fit.cpp estimate_eagle3_drafter_bytes() without pulling GPU headers into CLI. */
-uint64_t estimate_router_eagle3_bytes(const Eagle3Config &e3_cfg, const ModelConfig &target_cfg,
-                                      uint32_t context_len, uint32_t draft_tokens,
-                                      uint32_t prefill_chunk, uint32_t max_verify_rows,
-                                      const std::string &eagle3_dir,
-                                      uint64_t &out_kv_bytes_per_token)
-{
-	const uint64_t H = e3_cfg.hidden_size;
-	const uint64_t I = e3_cfg.intermediate_size;
-	const uint64_t L = std::max<uint64_t>(e3_cfg.num_hidden_layers, 1ull);
-	const uint64_t qd = static_cast<uint64_t>(e3_cfg.num_attn_heads) * e3_cfg.head_dim;
-	const uint64_t kvd = static_cast<uint64_t>(e3_cfg.num_kv_heads) * e3_cfg.head_dim;
-	const uint64_t th =
-		(e3_cfg.target_hidden_size != 0u) ? e3_cfg.target_hidden_size : target_cfg.d_model;
-	const std::vector<uint32_t> taps = resolve_eagle3_tap_layers(e3_cfg, target_cfg.n_layers);
-	const uint64_t nt = std::max<uint64_t>(taps.size(), 1ull);
-	const uint64_t V = (e3_cfg.vocab_size != 0u) ? e3_cfg.vocab_size : target_cfg.vocab_size;
-	const uint64_t DV =
-		(e3_cfg.effective_draft_vocab() != 0u) ? e3_cfg.effective_draft_vocab() : V;
-	const uint64_t max_pos =
-		(e3_cfg.max_position_embeddings != 0u) ? e3_cfg.max_position_embeddings : 32768ull;
-	const uint64_t draft_cap = std::max<uint64_t>(draft_tokens, 16ull);
-	const uint64_t kv_per_tok = L * 2ull * kvd * 4ull;
-	const uint64_t kv_tokens =
-		(context_len != 0u)
-			? std::min<uint64_t>(static_cast<uint64_t>(context_len) + draft_cap,
-	                                     max_pos)
-			: std::min<uint64_t>(draft_cap, max_pos);
-	const uint64_t chunk = std::max<uint64_t>(prefill_chunk, max_verify_rows);
-
-	uint64_t bytes = 0u;
-	bytes += H * (nt * th) * 2ull;
-	bytes += (qd * (2ull * H) + 2ull * kvd * (2ull * H) + qd * H + 3ull * I * H) * 2ull;
-	if (L > 1ull)
-		bytes += (L - 1ull) * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull;
-	bool has_embed = false, has_head = false;
-	eagle3_probe_own_tables(eagle3_dir, has_embed, has_head);
-	if (has_embed)
-		bytes += V * H * 2ull;
-	if (has_head)
-		bytes += DV * H * 2ull;
-	if (DV < V)
-		bytes += DV * 4ull;
-	bytes += kv_tokens * kv_per_tok;
-	bytes += chunk * nt * th * 4ull;
-	bytes += (draft_cap + 1ull) * DV * 4ull;
-	bytes += 128ull * (8ull * H + 2ull * qd + 2ull * kvd + 2ull * I) * 4ull + 2ull * H * 4ull;
-	out_kv_bytes_per_token = (context_len == 0u) ? kv_per_tok : 0u;
-	return bytes;
 }
 
 int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, bool &out_sized,
@@ -397,9 +320,11 @@ int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, boo
 	const uint32_t max_verify_rows =
 		std::max<uint32_t>(draft_tokens, prompt_copy ? kRouterMaxVerifyWindow : 0u) + 1u;
 	out_sized = true;
-	out_bytes = estimate_router_eagle3_bytes(e3_cfg, target_cfg, m.context_len, draft_tokens,
-	                                         prefill_chunk, max_verify_rows,
-	                                         m.eagle3_model_path, out_kv_bytes_per_token);
+	out_bytes = estimate_eagle3_drafter_memory_bytes(e3_cfg, target_cfg, m.eagle3_model_path,
+	                                                 m.context_len, prefill_chunk, draft_tokens,
+	                                                 max_verify_rows);
+	out_kv_bytes_per_token =
+		(m.context_len == 0u) ? estimate_eagle3_kv_bytes_per_token_geom(e3_cfg) : 0u;
 	return 0;
 }
 
@@ -470,6 +395,7 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	r.mode_explicit         = !m.mode_auto;
 	r.explicit_mode         = m.mode;
 	r.requested_context_len = m.context_len;
+	r.prefill_chunk = parse_extra_prefill_chunk(m.extra_args, 0u);
 	r.max_batch_size        = m.max_batch_size.value_or(4u);
 	r.kv_type_k             = m.kv_type_k.value_or(KvCacheType::F16);
 	r.kv_type_v             = m.kv_type_v.value_or(KvCacheType::F16);

@@ -27,6 +27,7 @@
 #include "head_screen.h"
 #include "metal_quant_ops.h"
 #include "metal_residency.h"
+#include "model_memory_geometry.h"
 #include "model_weight_manifest.h"
 #include "mla_model.h"
 #include "moe_cold_cpu.h"
@@ -1416,77 +1417,28 @@ public:
 			rebuild_weight_slot_keys();
 
 			{
-				BackendStateGeometry geom{};
-				geom.magic              = kSnapMagicMetal;
-				geom.layer_start        = layer_start_;
-				geom.layer_end          = layer_end_;
-				geom.n_kv_heads         = cfg_.uses_mla() ? 1u : cfg_.n_kv_heads;
-				/* An MLA cache row is the compressed [c_kv | k_pe] latent: one "KV head", no V. */
-				geom.head_dim           = cfg_.uses_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
-				geom.latent_kv          = cfg_.uses_mla();
-				geom.indexer_head_dim   = cfg_.indexer_head_dim;
-				geom.experts_only       = experts_only_;
-				geom.has_mtp            = mtp_.loaded;
-				geom.mtp_dsa_idx_dim    = (mtp_.loaded && cfg_.is_glm5()) ? cfg_.glm5.dsa.head_dim : 0u;
-				geom.has_ple            = cfg_.has_ple();
-				geom.require_4b_align   = true;
-				geom.require_mtl_buffer = true;
-				geom.supports_swa_ring = true;
-				geom.bidirectional = cfg_.is_bidirectional();
-				if (!experts_only_) {
-					const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-									 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-									 : 0u;
-					const size_t conv_b = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
-					const size_t s_b    = static_cast<size_t>(cfg_.ssm_val_heads) *
-							      cfg_.ssm_key_dim * cfg_.ssm_val_dim * sizeof(float);
-					const size_t dil    = std::max<uint32_t>(1u, cfg_.ple_ngram_size);
-					const size_t ple_h  = (cfg_.ple_conv_kernel > 1u)
-									      ? static_cast<size_t>(cfg_.ple_conv_kernel - 1u) * dil
-									      : 0u;
-					const size_t ple_b  = static_cast<size_t>(cfg_.residual_dim()) * ple_h * sizeof(float);
-					geom.layers.reserve(layers_.size());
-					for (const auto &lw : layers_) {
-						const uint32_t gl =
-							layer_start_ +
-							static_cast<uint32_t>(&lw - layers_.data());
-						StateLayerDesc ld{};
-						ld.kind = lw.kind;
-						ld.has_qsa = (lw.has_qsa && lw.qsa_kpool > 0u);
-						ld.sliding_window = cfg_.layer_sliding_window(gl);
-						ld.qsa_kpool = lw.qsa_kpool;
-						ld.n_kv_heads = cfg_.n_kv_heads_for_layer(gl);
-						ld.head_dim = cfg_.uses_mla()
-						                      ? cfg_.mla.kv_row_elems()
-						                      : cfg_.head_dim_for_layer(gl);
-						ld.kv_source_layer = cfg_.kv_source_layer(gl);
-						if (lw.kind == LayerKind::LinearAttention ||
-						    lw.kind == LayerKind::Mamba2) {
-							ld.conv_bytes = conv_b;
-							ld.s_elems    = s_b / sizeof(float);
-						}
-						if (lw.kind == LayerKind::ShortConv) {
-							const size_t sc_hist =
-								(cfg_.shortconv_l_cache > 1u)
-									? static_cast<size_t>(
-										  cfg_.shortconv_l_cache -
-										  1u)
-									: 0u;
-							ld.conv_bytes =
-								static_cast<size_t>(cfg_.d_model) *
-								sc_hist * sizeof(float);
-							ld.s_elems = 0u;
-						}
-						if (lw.kind == LayerKind::KdaLinearAttention) {
-							ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
-							ld.s_elems    = cfg_.glm5.kda.delta_state_elems();
-						}
-						if (lw.kind == LayerKind::DsaMla)
-							ld.dsa_idx_dim = cfg_.glm5.dsa.head_dim;
-						if (lw.has_ple)
-							ld.ple_conv_bytes = ple_b;
-						geom.layers.push_back(ld);
+				BackendStateGeometryOptions opts{};
+				opts.magic = kSnapMagicMetal;
+				opts.experts_only = experts_only_;
+				opts.has_mtp = mtp_.loaded;
+				opts.mtp_has_dsa = mtp_.loaded && cfg_.is_glm5();
+				opts.has_any_ple = has_any_ple_;
+				opts.require_4b_align = true;
+				opts.latent_kv = cfg_.uses_mla();
+				opts.require_mtl_buffer = true;
+				opts.supports_swa_ring = true;
+				opts.bidirectional = cfg_.is_bidirectional();
+				opts.mla_single_kv_head = true;
+				BackendStateGeometry geom = build_backend_state_geometry(
+					cfg_, layer_start_, layer_end_, opts);
+				for (size_t i = 0u; i < geom.layers.size() && i < layers_.size();
+				     ++i) {
+					if (!layers_[i].has_qsa || layers_[i].qsa_kpool == 0u) {
+						geom.layers[i].has_qsa = false;
+						geom.layers[i].qsa_kpool = 0u;
 					}
+					if (!layers_[i].has_ple)
+						geom.layers[i].ple_conv_bytes = 0u;
 				}
 				state_coord_.configure(std::move(geom));
 			}
@@ -14954,7 +14906,7 @@ private:
 	uint64_t d2_next_pos_ = 0u;
 
 	/* Stage 2b.4 paged KV pool & Split-K FlashDecoding state */
-	static constexpr uint32_t kMaxSplitK     = 32u;
+	static constexpr uint32_t kMaxSplitK = static_cast<uint32_t>(kGeomMlaMaxSplitK);
 	static constexpr uint32_t kSplitKMinSeq  = 512u;
 	static constexpr uint32_t kMetalTargetWg = 160u;
 
@@ -14964,7 +14916,7 @@ private:
 
 	/* GLM-5.3 KDA: single-sequence calls of >= kKdaChunkMinTokens tokens take the chunked WY form, in windows of kKdaChunkWindow */
 	static constexpr uint32_t kKdaChunkMinTokens = 8u;
-	static constexpr uint32_t kKdaChunkWindow    = 512u;
+	static constexpr uint32_t kKdaChunkWindow = static_cast<uint32_t>(kGeomKdaSubBatch);
 	static_assert(kKdaChunkWindow % kKdaChunkSize == 0u, "a chunk window holds whole WY chunks");
 	static_assert(kKdaChunkSize == 32u, "the kda_chunk_wy kernels process 32-token chunks (one token per simdgroup lane)");
 

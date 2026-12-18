@@ -12,6 +12,7 @@
 #include "eagle3_model.h"
 #include "glm5_model.h"
 #include "mla_model.h"
+#include "model_memory_geometry.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
 #include "prefix_cache.h"
@@ -289,42 +290,6 @@ void munmap_backing_free(void *backing_ctx, void *cpu_ptr, size_t size)
 		(void)munmap(cpu_ptr, size);
 }
 
-bool has_linear_layers(const ModelConfig &cfg)
-{
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::LinearAttention)
-			return true;
-	}
-	return false;
-}
-
-bool has_full_attention_layers(const ModelConfig &cfg)
-{
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::FullAttention)
-			return true;
-	}
-	return false;
-}
-
-bool has_kda_layers(const ModelConfig &cfg)
-{
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::KdaLinearAttention)
-			return true;
-	}
-	return false;
-}
-
-bool has_dsa_layers(const ModelConfig &cfg)
-{
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::DsaMla)
-			return true;
-	}
-	return false;
-}
-
 /* Stored bytes of every tensor under each "blk.<n>." prefix, as the checkpoint ships them. */
 std::vector<uint64_t> estimate_raw_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
 {
@@ -572,153 +537,12 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					 const EngineOptions &opts,
 					 bool include_paged_kv = true)
 {
-	uint64_t bytes = 0u;
-	const uint64_t seq   = static_cast<uint64_t>(ctx_len);
-	const uint64_t slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(n_slots));
-
-	if (cfg.is_inkling2()) {
-		const Inkling2Params &ik = cfg.inkling2;
-		const uint64_t visits = inkling2_layer_visits(ik, layer);
-		const uint64_t conv_ch = 2ull * cfg.n_kv_heads * cfg.head_dim + 2ull * cfg.d_model;
-		const uint64_t conv_hist = (ik.shortconv_kernel > 1u) ? (ik.shortconv_kernel - 1u) : 0ull;
-		const uint64_t conv_bytes = conv_ch * conv_hist * sizeof(float);
-
-		/*
-		 * Full-attention visits share the paged K / V block pool (in the configured K / V types, left out
-		 * when the caller sizes the pool from the remaining budget); sliding visits keep a private ring
-		 * per slot.
-		 */
-		uint32_t pool_blocks = 0u;
-		if (include_paged_kv) {
-			pool_blocks = KvBlockPool::default_pool_blocks(static_cast<uint32_t>(slots), ctx_len,
-								       opts.kv_pool_tokens);
-			if (pool_blocks == 0u) {
-				pool_blocks = static_cast<uint32_t>(std::min<uint64_t>(
-					0xFFFFFFFFull,
-					std::max<uint64_t>(1ull, slots * KvBlockPool::blocks_for_tokens(ctx_len))));
-			}
-		}
-		return inkling2_layer_kv_bytes(cfg, layer, static_cast<uint32_t>(slots), ctx_len, pool_blocks,
-					       opts.kv_type_k, opts.kv_type_v) +
-		       slots * visits * conv_bytes;
-	}
-
-	const LayerKind kind = cfg.layer_kind(layer);
-	if (layer_kind_has_kv(kind)) {
-		if (cfg.layer_owns_kv(layer)) {
-			/* Fixed bounded SWA ring is always resident; paged global KV pool is gated on include_paged_kv. */
-			const uint64_t tok_b = kv_pool_token_bytes_for_layer(cfg, layer, opts);
-			const uint32_t sw = cfg.layer_sliding_window(layer);
-			if (sw > 0u) {
-				const uint64_t rblks = KvBlockPool::swa_ring_blocks_for(
-					sw, ctx_len,
-					(opts.prefill_chunk > 0u) ? opts.prefill_chunk : 512u);
-				bytes +=
-					slots * rblks * static_cast<uint64_t>(kKvBlockSize) * tok_b;
-			} else if (include_paged_kv) {
-				uint64_t num_blocks = KvBlockPool::default_pool_blocks(
-					static_cast<uint32_t>(slots), ctx_len, opts.kv_pool_tokens);
-				if (num_blocks == 0u) {
-					const uint64_t per_slot_blks =
-						KvBlockPool::blocks_for_tokens(ctx_len);
-					num_blocks =
-						std::max<uint64_t>(1ull, slots * per_slot_blks);
-				}
-				bytes += num_blocks * static_cast<uint64_t>(kKvBlockSize) * tok_b;
-			}
-		}
-		const uint32_t kpool = cfg.qsa_compress_ratio(layer);
-		if (kpool > 0u && cfg.indexer_head_dim > 0u) {
-			/* Per-slot QSA raw + pooled indexer keys (FP32) */
-			uint64_t qsa_bytes = seq * cfg.indexer_head_dim * sizeof(float);
-			const uint64_t max_blk = (seq / kpool) + 1ull;
-			qsa_bytes += max_blk * cfg.indexer_head_dim * sizeof(float);
-			bytes += slots * qsa_bytes;
-		}
-		if (kind == LayerKind::DsaMla && cfg.glm5.dsa.head_dim > 0u) {
-			/* Per-slot DSA indexer [key | pool gate] rows + pooled block keys (FP32) */
-			const DsaIndexerParams &dp = cfg.glm5.dsa;
-			uint64_t dsa_bytes = seq * 2ull * dp.head_dim * sizeof(float);
-			if (dp.kpool > 0u)
-				dsa_bytes += ((seq / dp.kpool) + 2ull) * dp.head_dim * sizeof(float);
-			bytes += slots * dsa_bytes;
-		}
-	} else if (kind == LayerKind::KdaLinearAttention) {
-		/* KDA conv + delta-rule S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
-		const uint64_t conv_bytes = static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) * sizeof(float);
-		const uint64_t s_bytes    = static_cast<uint64_t>(
-			recurrent_state_bytes(opts.state_format, cfg.glm5.kda.delta_state_elems()));
-		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
-	} else if (kind == LayerKind::ShortConv) {
-		/* ShortConv rolling conv state only (no S matrix) */
-		const uint64_t sc_hist = (cfg.shortconv_l_cache > 1u)
-		                                 ? static_cast<uint64_t>(cfg.shortconv_l_cache - 1u)
-		                                 : 0ull;
-		const uint64_t conv_bytes =
-			static_cast<uint64_t>(cfg.d_model) * sc_hist * sizeof(float);
-		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * conv_bytes;
-	} else if (kind == LayerKind::LinearAttention || kind == LayerKind::Mamba2) {
-		/* DeltaNet / Mamba-2 conv + S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
-		const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
-					   ? static_cast<uint64_t>(cfg.ssm_conv_kernel - 1u)
-					   : 0ull;
-		const uint64_t conv_bytes = static_cast<uint64_t>(cfg.ssm_qkv_dim) *
-					    conv_hist * sizeof(float);
-		const size_t   s_elems    = static_cast<size_t>(cfg.ssm_val_heads) *
-					    static_cast<size_t>(cfg.ssm_key_dim) *
-					    static_cast<size_t>(cfg.ssm_val_dim);
-		const uint64_t s_bytes    = static_cast<uint64_t>(recurrent_state_bytes(opts.state_format, s_elems));
-		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
-	}
-
-	if (cfg.is_ple_layer(layer) && cfg.ple_conv_kernel > 1u) {
-		/* PLE dilated conv state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
-		const uint64_t dil = std::max<uint32_t>(1u, cfg.ple_ngram_size);
-		const uint64_t hist_len = static_cast<uint64_t>(cfg.ple_conv_kernel - 1u) * dil;
-		const uint64_t ple_bytes = static_cast<uint64_t>(cfg.residual_dim()) *
-					   hist_len * sizeof(float);
-		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * ple_bytes;
-	}
-
-	return bytes;
-}
-
-/*
- * R9700 MLA attention scratch (FP32, engine/backend_hip.cpp): the projected query and per-head output rows of
- * one prefill chunk, the q_a / kv_a intermediates, the absorbed query and latent output of an absorbed
- * attention launch, kv_lora_rank-wide Split-K partials, and on the matrix-core paths the bounded per-head
- * k_nope | v working set of decompressed prefill.
- */
-uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, const EngineOptions &opts, uint64_t cap)
-{
-	/* Tokens one absorbed launch covers: a decode batch, a short call, or one GLM-5.3 sparse DSA group. */
-	constexpr uint64_t kAbsMaxItems     = std::max<uint64_t>(kMlaDecompressMinTokens - 1u, kMaxBatchSlots);
-	constexpr uint64_t kGlm5SparseItems = 64ull;        /* HipBackend::kGlm5SparseItems */
-	constexpr uint64_t kPrefillScratch  = 192ull << 20; /* HipBackend::kMlaPrefillScratchBytes */
-	constexpr uint64_t kSplitKTargetWg  = 128ull;       /* HipBackend::kHipSplitKTargetWg */
-	constexpr uint64_t kMaxSplitK       = 32ull;
-
-	const MlaParams &mp   = cfg.mla;
-	const uint64_t H      = cfg.n_heads;
-	const uint64_t dq     = mp.qk_head_dim();
-	const uint64_t dv     = mp.v_head_dim;
-	const uint64_t kvl    = mp.kv_lora_rank;
-	const uint64_t abs_it = cfg.is_glm5() ? std::max(kAbsMaxItems, kGlm5SparseItems) : kAbsMaxItems;
-	/* Largest Split-K count a decode launch can pick: none once one item fills the grid. */
-	const uint64_t splits = (H == 0u || H >= kSplitKTargetWg)
-					? 1ull
-					: std::clamp<uint64_t>((kSplitKTargetWg + H - 1ull) / H, 2ull, kMaxSplitK);
-
-	uint64_t floats = cap * H * (dq + dv);                       /* q, per-head attention output */
-	floats += cap * mp.kv_row_elems();                           /* raw kv_a projection */
-	floats += 2ull * abs_it * H * kvl;                           /* absorbed queries, latent outputs */
-	floats += abs_it * H * splits * (kvl + 2ull);                /* Split-K partials: row + (m, l) */
-	if (mp.q_lora_rank > 0u)
-		floats += 2ull * cap * mp.q_lora_rank;               /* q_a and its RMS-normed copy */
-	uint64_t bytes = floats * sizeof(float);
-	if (opts.matmul_path != MatmulPath::Scalar)
-		bytes += kPrefillScratch + cap * H * 2ull * sizeof(float);
-	return bytes;
+	const uint32_t eff_slots = std::max<uint32_t>(1u, n_slots);
+	const uint32_t rec_hist = cfg.is_inkling2() ? 0u : (hist_slots + 1u);
+	const PartitionStateEstimate est = estimate_partition_state_bytes(
+		cfg, layer, layer + 1u, ctx_len, opts.prefill_chunk, eff_slots, eff_slots, rec_hist,
+		opts.kv_type_k, opts.kv_type_v, opts.state_format, include_paged_kv);
+	return est.total_bytes(ctx_len, eff_slots, opts.kv_pool_tokens);
 }
 
 } /* namespace */
@@ -729,172 +553,7 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 				     bool has_head,
 				     uint32_t ctx_len)
 {
-	const uint64_t cap = std::max<uint64_t>(128ull, std::max<uint32_t>(1u, opts.prefill_chunk));
-	const uint64_t d = cfg.d_model;
-	const uint64_t res_d = cfg.residual_dim();
-	uint64_t bytes = 2ull * cap * d * sizeof(float); /* x_norm + proj */
-
-	if (cfg.is_moe()) {
-		const uint64_t top_k = std::max<uint32_t>(1u, cfg.n_experts_used);
-		bytes += cap * top_k * (sizeof(int32_t) + sizeof(float) +
-					static_cast<uint64_t>(cfg.d_ff_expert) * sizeof(float));
-		if (!experts_only) {
-			bytes += cap * cfg.n_experts * sizeof(float);
-			const uint64_t d_sh = (cfg.d_ff_shared > 0u) ? cfg.d_ff_shared : cfg.d_ff_expert;
-			bytes += cap * (2ull * d_sh + d) * sizeof(float);
-		}
-		/* Nemotron-H latent MoE bottleneck: moe_lat_in_buf_ + moe_lat_acc_buf_ (the expert worker runs it too). */
-		if (cfg.moe_latent_size > 0u)
-			bytes += 2ull * cap * cfg.moe_latent_size * sizeof(float);
-
-		if (cfg.swiglu_limit > 0.0f || cfg.moe_latent_size > 0u ||
-		    cfg.moe_ffn_act == FfnActivation::ReLU2) {
-			/* Clamped-SwiGLU, non-gated ReLU^2, and latent MoE experts take the per-expert
-			 * path on every matmul_path (HipBackend::moe_limit_scratch_wanted); Metal non-gated
-			 * ReLU^2 experts additionally allocate cap * top_k * (2 * d_ff_expert + 1) floats. */
-			const uint64_t exp_in_d = std::max<uint64_t>(d, cfg.moe_latent_size);
-			bytes += cap * (exp_in_d + 3ull * cfg.d_ff_expert) * sizeof(float);
-			bytes += cap * top_k * (sizeof(uint32_t) + sizeof(float));
-			if (cfg.moe_ffn_act == FfnActivation::ReLU2)
-				bytes += cap * top_k * (2ull * cfg.d_ff_expert + 1ull) *
-				         sizeof(float);
-		} else if (opts.matmul_path != MatmulPath::Scalar) {
-			/* Token-grouped MoE prefill scratch: sorted activations + index maps, the worst-case
-			 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
-			constexpr uint32_t kGroupedMoeMaxExperts = 512u;
-			constexpr uint32_t kGroupedMoeTileRows   = 64u;
-			const uint32_t n_local = std::min(cfg.n_experts, kGroupedMoeMaxExperts);
-			const uint32_t cap32   = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
-			bytes += cap * top_k * (4ull * d + 8ull);
-			bytes += static_cast<uint64_t>(moe_max_group_tiles(cap32, static_cast<uint32_t>(top_k),
-									   n_local, kGroupedMoeTileRows)) *
-				 sizeof(MoeGroupTileDesc);
-			bytes += (static_cast<uint64_t>(n_local) + 2ull) * sizeof(uint32_t);
-		}
-	}
-
-	if (!experts_only) {
-		/* token_ids, hidden, optional h_nextn */
-		bytes += cap * (sizeof(int32_t) + 2ull * res_d * sizeof(float));
-
-		if (cfg.has_any_mamba2() || cfg.has_any_shortconv()) {
-			/* hy_proj_buf_ (in_proj rows) + hy_conv_buf_ (convolved xBC) + hy_y_buf_ (mixer output) */
-			const bool m2 = cfg.has_any_mamba2();
-			const bool sc = cfg.has_any_shortconv();
-			const uint64_t in_w = std::max<uint64_t>(
-				m2 ? static_cast<uint64_t>(cfg.ssm_inner_dim) + cfg.ssm_qkv_dim +
-						cfg.ssm_val_heads
-				   : 0ull,
-				sc ? 3ull * d : 0ull);
-			const uint64_t conv_w =
-				std::max<uint64_t>(m2 ? cfg.ssm_qkv_dim : 0ull, sc ? d : 0ull);
-			const uint64_t y_w =
-				std::max<uint64_t>(m2 ? cfg.ssm_inner_dim : 0ull, sc ? d : 0ull);
-			bytes += cap * (in_w + conv_w + y_w) * sizeof(float);
-		}
-
-		if (cfg.uses_mla()) {
-			if (has_dsa_layers(cfg) || has_full_attention_layers(cfg) || cfg.has_mtp())
-				bytes += estimate_mla_attention_scratch_bytes(cfg, opts, cap);
-		} else {
-			const uint64_t q_dim = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
-			const uint64_t kv_dim = static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim;
-			bytes += cap * (4ull * q_dim + 2ull * kv_dim) * sizeof(float);
-
-			if (has_full_attention_layers(cfg)) {
-				/* Split-K FlashDecoding scratch (splitk_o_buf_ + splitk_ml_buf_) */
-				const uint64_t n_slots = static_cast<uint64_t>(effective_batch_slots(opts));
-				constexpr uint64_t kMaxGqaSplitK = 64ull;
-				bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxGqaSplitK *
-					 (static_cast<uint64_t>(cfg.head_dim) + 2ull) * sizeof(float);
-			}
-		}
-
-		if (has_linear_layers(cfg)) {
-			bytes += cap * (2ull * cfg.ssm_qkv_dim + 2ull * cfg.ssm_inner_dim +
-					2ull * cfg.ssm_val_heads) * sizeof(float);
-			/* Shared Chunked WY DeltaNet prefill scratch (dn_q_norm/k_norm/w/u/g_cum/y_raw). */
-			if (opts.matmul_path != MatmulPath::Scalar && cfg.ssm_val_heads > 0u &&
-			    deltanet_chunk_dims_eligible(cfg.ssm_key_dim, cfg.ssm_val_dim)) {
-				const uint32_t cap32 = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
-				bytes += deltanet_chunk_scratch_bytes(cap32, cfg.ssm_val_heads,
-								      cfg.ssm_key_dim, cfg.ssm_val_dim);
-			}
-		}
-		if (has_kda_layers(cfg)) {
-			constexpr uint64_t kKdaSubBatch = 512ull; /* HipBackend::kKdaSubBatch */
-			const KdaParams &kp = cfg.glm5.kda;
-			const uint64_t W    = kp.width();
-			const uint64_t H    = kp.num_heads;
-			const uint64_t hd   = kp.head_dim;
-			const uint64_t rows = (std::min<uint64_t>(cap, kKdaSubBatch) / kKdaChunkSize) * kKdaChunkSize;
-			const uint64_t chunks = rows / kKdaChunkSize;
-			const uint64_t kda_floats = 9ull * rows * W + rows * (H + hd) +
-						    4ull * H * rows * hd + H * rows * kKdaChunkSize +
-						    H * chunks * hd;
-			bytes += kda_floats * sizeof(float);
-		}
-		if (has_dsa_layers(cfg) && cfg.glm5.dsa.head_dim > 0u && cfg.glm5.dsa.kpool > 0u) {
-			constexpr uint64_t kGlm5SparseItems = 64ull; /* HipBackend::kGlm5SparseItems */
-			const DsaIndexerParams &dp = cfg.glm5.dsa;
-			const uint64_t id      = dp.head_dim;
-			const uint64_t ih      = dp.n_heads;
-			const uint64_t keep    = std::max<uint64_t>(1ull, dp.topk / dp.kpool);
-			const uint64_t max_blk = std::max<uint64_t>(16ull, static_cast<uint64_t>(ctx_len) / dp.kpool + 2ull);
-			bytes += (cap * (2ull * id + ih) + kGlm5SparseItems * (ih * id + max_blk)) * sizeof(float);
-			bytes += kGlm5SparseItems * (keep + 1ull) * sizeof(uint32_t);
-		}
-		/* Dense FFN scratch: dense models plus any dense layers of an MoE model (leading, interleaved, or parallel). */
-		if (cfg.has_any_dense_ffn_layer() && cfg.max_d_ff() > 0u)
-			bytes += 2ull * cap * cfg.max_d_ff() * sizeof(float);
-		if (cfg.has_mhc()) {
-			if (cfg.is_glm5()) {
-				const uint64_t hc = cfg.hc_mult;
-				const uint64_t rows = (2ull + hc) * hc;
-				bytes += cap * (static_cast<uint64_t>(glm5_mhc_inject_width(cfg.hc_mult)) +
-						rows + 1ull) * sizeof(float);
-			} else {
-				const uint64_t lr = std::max<uint32_t>(1u, cfg.hc_low_rank);
-				bytes += cap * (res_d + 2ull * lr + 3ull * cfg.hc_mult) * sizeof(float);
-			}
-		}
-		if (cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u && cfg.indexer_kpool > 0u) {
-			const uint64_t max_blk = static_cast<uint64_t>(ctx_len) / cfg.indexer_kpool + 2ull;
-			const uint64_t sel_blk = std::max<uint64_t>(1ull, cfg.indexer_top_k / cfg.indexer_kpool);
-			bytes += cap * (static_cast<uint64_t>(cfg.indexer_n_heads) * cfg.indexer_head_dim +
-					cfg.indexer_head_dim + max_blk) * sizeof(float);
-			bytes += cap * (sel_blk + 1ull) * sizeof(uint32_t);
-		}
-		if (cfg.has_ple()) {
-			const uint64_t emb_dim = static_cast<uint64_t>(cfg.ple_n_heads) * cfg.ple_head_dim;
-			const uint64_t n_ple = std::max<size_t>(1u, cfg.ple_layers.size());
-			bytes += n_ple * cap * emb_dim * sizeof(float);
-			bytes += cap * 4ull * res_d * sizeof(float);
-		}
-		if (cfg.has_gemma4_ple()) {
-			/* Upper bound of Metal gemma4_ple_{inp,cur,gate}_buf_ and HIP gemma4_ple_{,gate_}buf_. */
-			bytes += cap *
-			         (d + (std::max<uint64_t>(1ull, cfg.n_layers) + 1ull) *
-			                      cfg.gemma4_ple_dim) *
-			         sizeof(float);
-		}
-		if (cfg.has_altup()) {
-			/* Upper bound of Metal altup_* + laurel_* and HIP g3n_* buffers. */
-			bytes += cap *
-			         (res_d + 4ull * d + cfg.altup_num_inputs +
-			          std::max<uint64_t>(1ull, cfg.laurel_rank)) *
-			         sizeof(float);
-		}
-		if (has_head) {
-			const uint64_t logit_rows = std::max<uint64_t>(
-				{1ull,
-				 static_cast<uint64_t>(spec_max_verify_rows(opts)),
-				 static_cast<uint64_t>(effective_batch_slots(opts))});
-			bytes += logit_rows * cfg.vocab_size * sizeof(float);
-		}
-	}
-
-	return bytes;
+	return estimate_partition_scratch_bytes(cfg, opts, experts_only, has_head, ctx_len);
 }
 
 namespace
@@ -2511,15 +2170,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EINVAL;
 			}
 
-			VisionGpuChoice vchoice = opts_.vision_gpu;
-			if (vchoice == VisionGpuChoice::Auto) {
-				/* Metal-pinned default for every GPU mode (keeps R9700 VRAM free); Cpu when metal is unavailable. */
-				if (opts_.mode == ExecMode::SingleCpu) {
+			VisionGpuChoice vchoice = resolve_vision_gpu(opts_.mode, opts_.vision_gpu);
+			if (vchoice == VisionGpuChoice::Metal) {
+				vision_backend_ = create_metal_vision_backend();
+				if (!vision_backend_ && opts_.vision_gpu == VisionGpuChoice::Auto)
 					vchoice = VisionGpuChoice::Cpu;
-				} else {
-					vision_backend_ = create_metal_vision_backend();
-					vchoice = vision_backend_ ? VisionGpuChoice::Metal : VisionGpuChoice::Cpu;
-				}
 			}
 			if (!vision_backend_) {
 				switch (vchoice) {
@@ -2599,15 +2254,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
-		VisionGpuChoice achoice = opts_.vision_gpu;
-		if (achoice == VisionGpuChoice::Auto) {
-			if (opts_.mode == ExecMode::SingleCpu)
-				achoice = VisionGpuChoice::Cpu;
-			else if (opts_.mode == ExecMode::SingleHip)
-				achoice = VisionGpuChoice::Hip;
-			else
-				achoice = VisionGpuChoice::Metal;
-		}
+		const VisionGpuChoice achoice = resolve_audio_vlm_gpu(opts_.mode, opts_.vision_gpu);
 		std::string aerr;
 		auto try_audio_choice = [&](VisionGpuChoice ch) -> int {
 			std::unique_ptr<AudioVlmBackend> cand;
