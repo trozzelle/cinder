@@ -1293,6 +1293,7 @@ struct DualGpuEngine::ExecState {
 		std::vector<int32_t> toks;
 		uint32_t seq_tag = 0u;
 		bool snapshot_recurrent_first = false;
+		bool snapshot_taken = false;
 		std::atomic<bool> cancel{false};
 		int rc = 0;
 		double handoff_us = 0.0;
@@ -1323,6 +1324,7 @@ struct DualGpuEngine::ExecState {
 		bool has_rec_snap = false;
 		double pri_handoff_us = 0.0;
 		uint64_t lora_sig = 0u;
+		uint64_t last_task_id = 0u;
 		uint32_t miss_streak = 0u;
 		uint32_t cooldown_steps = 0u;
 	};
@@ -1903,12 +1905,16 @@ void DualGpuEngine::ExecState::ls_worker_run_job()
 	                             : MACRDNA_METAL_DIR_R9700_TO_METAL;
 
 	ls_job_.rc = 0;
+	ls_job_.snapshot_taken = false;
 	ls_job_.handoff_us = 0.0;
 	ls_job_.handoff_count = 0u;
 
 	int rc = eng_.primary_->bind_thread();
-	if (rc == 0 && ls_job_.snapshot_recurrent_first)
+	if (rc == 0 && ls_job_.snapshot_recurrent_first) {
 		rc = eng_.primary_->snapshot_recurrent_state();
+		if (rc == 0)
+			ls_job_.snapshot_taken = true;
+	}
 	if (rc == 0 && eng_.cfg_.needs_ple_tokens())
 		rc = eng_.primary_->set_ple_tokens_batched(ls_job_.items.data(),
 		                                           ls_job_.toks.data(), n);
@@ -1955,6 +1961,7 @@ void DualGpuEngine::ExecState::dispatch_ls_primary(const BatchItem *items, const
 	ls_job_.toks.assign(toks, toks + n_tokens);
 	ls_job_.seq_tag = seq_tag;
 	ls_job_.snapshot_recurrent_first = snapshot_recurrent_first;
+	ls_job_.snapshot_taken = false;
 	ls_job_.cancel.store(false, std::memory_order_relaxed);
 	ls_job_.rc = 0;
 	ls_job_.handoff_us = 0.0;
@@ -2040,6 +2047,11 @@ int DualGpuEngine::ExecState::run_layer_split_decode_solo(uint32_t sid, const Ba
 {
 	launched_lookahead = false;
 	auto &slot = *slots_[sid];
+	if (solo_spec_.last_task_id != slot.id_task) {
+		solo_spec_.miss_streak = 0u;
+		solo_spec_.cooldown_steps = 0u;
+		solo_spec_.last_task_id = slot.id_task;
+	}
 	const uint32_t V = eng_.cfg_.vocab_size;
 	double h_us_pri = 0.0;
 	uint64_t h_cnt_pri = 0u;
@@ -2152,7 +2164,7 @@ int DualGpuEngine::ExecState::run_layer_split_decode_solo(uint32_t sid, const Ba
 			solo_spec_.draft_pos = next_pos;
 			solo_spec_.draft_tok = draft_tok;
 			solo_spec_.prev_kv_blocks = keep_blocks;
-			solo_spec_.has_rec_snap = primary_has_rec_ple;
+			solo_spec_.has_rec_snap = ls_job_.snapshot_taken;
 			solo_spec_.pri_handoff_us = ls_job_.handoff_us;
 			solo_spec_.lora_sig = slot.item.lora_sig;
 			launched_lookahead = true;
@@ -2162,10 +2174,15 @@ int DualGpuEngine::ExecState::run_layer_split_decode_solo(uint32_t sid, const Ba
 				if (macrdna_metal_ring_acquire_read(eng_.ring_, 0ULL, &dslot) == 0)
 					(void)macrdna_metal_ring_release_read(eng_.ring_,
 					                                      dslot.slot_index);
+			} else if (spec_rc != 0) {
+				if (eng_.primary_ && eng_.primary_->bind_thread() == 0)
+					(void)eng_.primary_->sync();
+				if (eng_.ring_)
+					(void)macrdna_metal_ring_reset(eng_.ring_);
 			}
 			if (eng_.primary_ && eng_.primary_->bind_thread() == 0) {
 				eng_.primary_->truncate_slot_kv_blocks(sid, keep_blocks);
-				if (primary_has_rec_ple)
+				if (ls_job_.snapshot_taken)
 					(void)eng_.primary_->rollback_recurrent_state();
 			}
 			ls_pipe_stats_.solo_rollbacks++;
@@ -4128,6 +4145,10 @@ void DualGpuEngine::ExecState::maybe_prefetch_preempted()
 int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::string *err)
 {
 	discard_solo_spec_pipe();
+	if (victim_id == solo_spec_.slot_id) {
+		solo_spec_.miss_streak = 0u;
+		solo_spec_.cooldown_steps = 0u;
+	}
 	auto &v = *slots_[victim_id];
 	if (v.state == SlotState::Empty)
 		return 0;
@@ -7724,6 +7745,7 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids, Em
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (ids.empty()) {
 		set_err(err, "embedding input is empty");
 		return -EINVAL;
@@ -7876,6 +7898,7 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (eng_.cfg_.encoder.task == ModelTask::Embedding) {
 		set_err(err, "model does not support reranking");
 		return -ENOTSUP;
@@ -9039,12 +9062,12 @@ int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tok
 					     ScoreSequenceResult &out,
 					     std::string *err)
 {
-	discard_solo_spec_pipe();
 	out = ScoreSequenceResult{};
 	if (has_work()) {
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (all_tokens.size() < 2u) {
 		set_err(err, "score_sequence requires at least 2 tokens");
 		return -EINVAL;
@@ -9230,6 +9253,7 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (tokens.empty() || chunk_size == 0u || timed_runs == 0u) {
 		set_err(err, "invalid benchmark_prefill_chunk parameters");
 		return -EINVAL;
@@ -9349,6 +9373,7 @@ int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t>
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (m_rows == 0u || m_rows > eng_.opts_.prefill_chunk || timed_runs == 0u) {
 		set_err(err, "invalid benchmark_verify_window parameters");
 		return -EINVAL;
@@ -9473,6 +9498,7 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (all_tokens.empty()) {
 		set_err(err, "harvest_hidden_sequence requires at least 1 token");
 		return -EINVAL;

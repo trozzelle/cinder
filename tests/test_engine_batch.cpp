@@ -6628,6 +6628,77 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 			      "interruption exercised solo hit, prefill-interrupt rollback, and "
 			      "microbatch");
 		}
+
+		/* 5. Prompt-copy n-gram solo lookahead (empty prediction_ids) + consecutive-miss cooldown backoff. */
+		{
+			/* Include all 32 vocab tokens in the prompt with ngram_min_match = 1 so
+			 * PromptCopyMatcher proposes continuations on every decode step without
+			 * prediction_ids, exercising both the prompt-copy drafter path and
+			 * consecutive-miss exponential cooldown backoff. */
+			std::vector<int32_t> ng_prompt;
+			ng_prompt.reserve(32u);
+			for (int32_t v = 0; v < 32; ++v)
+				ng_prompt.push_back(v);
+
+			auto run_ngram = [&](bool pipeline_on, std::vector<int32_t> &out_toks,
+			                     LayerSplitPipeStats &out_st) -> bool {
+				EngineOptions o{};
+				o.mode = ExecMode::LayerSplit;
+				o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+				o.second_gpu = GpuChoice::Cpu;
+				o.split_layer = 2u;
+				o.model_path = path;
+				o.context_len = 128u;
+				o.max_batch_size = 4u;
+				o.prefix_cache_slots = 0u;
+				o.layer_split_pipeline = pipeline_on;
+				o.ngram_min_match = 1u;
+
+				DualGpuEngine eng;
+				std::string err;
+				if (eng.init(o, &err) != 0)
+					return false;
+				out_toks.clear();
+				bool finished = false;
+				int done_rc = -1;
+				BatchSubmitItem it;
+				it.req.prompt_ids = ng_prompt;
+				it.req.max_tokens = 20u;
+				it.req.temperature = 0.0f;
+				it.on_token = [&](int32_t tid, const std::string &) {
+					out_toks.push_back(tid);
+				};
+				it.on_done = [&](int rc, const RunStats &, const std::string &) {
+					done_rc = rc;
+					finished = true;
+				};
+				if (eng.submit_batch_request(std::move(it)) != 0)
+					return false;
+				for (uint32_t step = 0u; step < 256u && !finished; ++step) {
+					std::string serr;
+					const bool did = eng.step_batch(&serr);
+					if (!serr.empty() || !did)
+						break;
+				}
+				out_st = eng.layer_split_pipe_stats();
+				return finished && done_rc == 0;
+			};
+
+			std::vector<int32_t> ng_ref, ng_pipe;
+			LayerSplitPipeStats ng_ref_st{}, ng_pipe_st{};
+			CHECK(run_ngram(false, ng_ref, ng_ref_st),
+			      "ngram solo serial baseline succeeds");
+			CHECK(run_ngram(true, ng_pipe, ng_pipe_st), "ngram solo pipeline succeeds");
+			CHECK(ng_pipe == ng_ref,
+			      "ngram solo lookahead matches serial baseline exactly");
+			CHECK(ng_pipe_st.solo_attempts > 0u,
+			      "ngram solo lookahead proposed drafts without prediction_ids");
+			CHECK(ng_pipe_st.solo_misses >= 2u &&
+			              ng_pipe_st.solo_rollbacks >= ng_pipe_st.solo_misses,
+			      "ngram solo misses always matched by rollbacks");
+			CHECK(ng_pipe_st.solo_attempts < 18u,
+			      "consecutive ngram misses triggered cooldown backoff");
+		}
 	}
 
 	std::printf("[PASS] test_layer_split_solo_spec_pipeline (%s)\n",
