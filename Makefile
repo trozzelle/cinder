@@ -357,8 +357,9 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_quantize_gguf.o \
 	$(CLI_OBJ_DIR)/cinder_quantize.o \
 	$(CLI_OBJ_DIR)/cinder_calibrate.o \
-	$(CLI_OBJ_DIR)/cinder_mcp_protocol.o
-.PHONY: all cli engine-metallib check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-cinder-mcp-protocol test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-moe-cache-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1c test-engine-ws1d test-engine-ws1f test-engine-swa-metal test-engine-kv-grow-metal test-engine-moe-cache-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-ws1c-metal test-engine-ws1f-metal test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-swa-hip test-engine-encoder-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar exact-gate perf-gate clean test-server-idle-release test-engine-audio-server test-engine-parakeet-server
+	$(CLI_OBJ_DIR)/cinder_mcp_protocol.o \
+	$(CLI_OBJ_DIR)/cinder_mcp.o
+.PHONY: all cli engine-metallib check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-cinder-mcp-protocol test-cinder-mcp test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-moe-cache-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1c test-engine-ws1d test-engine-ws1f test-engine-swa-metal test-engine-kv-grow-metal test-engine-moe-cache-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-ws1c-metal test-engine-ws1f-metal test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-swa-hip test-engine-encoder-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar exact-gate perf-gate clean test-server-idle-release test-engine-audio-server test-engine-parakeet-server
 
 all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-cinder-mcp-protocol test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-moe-cache-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1c test-engine-ws1d test-engine-ws1f test-engine-swa-metal test-engine-kv-grow-metal test-engine-moe-cache-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-ws1c-metal test-engine-ws1f-metal test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar
 
@@ -380,6 +381,8 @@ test-cinder-calibrate: build/test_cinder_calibrate
 	./build/test_cinder_calibrate
 test-cinder-mcp-protocol: build/test_cinder_mcp_protocol
 	./build/test_cinder_mcp_protocol
+test-cinder-mcp: build/test_cinder_mcp
+	./build/test_cinder_mcp
 test-cinder-install:
 	bash tests/test_cinder_install.sh
 install:
@@ -1283,6 +1286,10 @@ $(ASAN_DIR)/test_cinder_mcp_protocol: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_mcp_p
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
+$(ASAN_DIR)/test_cinder_mcp: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_mcp.o $(ASAN_OBJ_DIR)/cli_cinder_mcp.o $(ASAN_OBJ_DIR)/cli_cinder_mcp_protocol.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_doctor.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_transcribe.o $(ASAN_OBJ_DIR)/cli_cinder_speak.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_audio_encode_pcm.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
+
 $(ASAN_DIR)/test_cinder_bench: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_bench.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_bench.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
@@ -1423,7 +1430,8 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_cinder_bench \
 	$(ASAN_DIR)/test_cinder_launch \
 	$(ASAN_DIR)/test_keep_awake \
-	$(ASAN_DIR)/test_cinder_mcp_protocol
+	$(ASAN_DIR)/test_cinder_mcp_protocol \
+	$(ASAN_DIR)/test_cinder_mcp
 
 ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_metal_quant \
@@ -3668,6 +3676,11 @@ build/test_cinder_http_client: tests/test_cinder_http_client.cpp $(CLI_OBJ_DIR)/
 build/test_cinder_mcp_protocol: tests/test_cinder_mcp_protocol.cpp $(CLI_OBJ_DIR)/cinder_mcp_protocol.o $(ENGINE_OBJ_DIR)/json.o
 	@mkdir -p build
 	$(CXX) $(CLI_CXXFLAGS) $^ -lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_mcp: tests/test_cinder_mcp.cpp $(CLI_OBJ_DIR)/cinder_mcp.o $(CLI_OBJ_DIR)/cinder_mcp_protocol.o $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_doctor.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(CLI_OBJ_DIR)/cinder_transcribe.o $(CLI_OBJ_DIR)/cinder_speak.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/audio_encode_pcm.o
+	@mkdir -p build
+	$(CXX) $(CLI_CXXFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_bench: tests/test_cinder_bench.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(CLI_OBJ_DIR)/cinder_bench.o $(ENGINE_STORE_OBJS)
