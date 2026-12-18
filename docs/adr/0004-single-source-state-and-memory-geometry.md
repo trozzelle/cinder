@@ -1,6 +1,6 @@
 # ADR 0004: Single-Source State, Scratch & Partition Memory Geometry
 
-Status: proposed
+Status: accepted
 
 ## Context
 

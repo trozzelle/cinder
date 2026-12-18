@@ -58,7 +58,7 @@ TRANSPARENT_SCOPE_RE = re.compile(
 
 FN_TRAILING_QUAL_RE = re.compile(r"(?:const|volatile|final|override|noexcept|__attribute__)\b")
 
-# ADR 0004/0005 transitional allowlist until CLI option schema and router drafter sizing migrate to shared owners (including model_memory_geometry).
+# ADR 0004/0005 transitional allowlists (only local CLI option-validator wrappers remain until the declarative option schema lands).
 THREAD_LOCAL_REPLY_ALLOWLIST: frozenset[str] = frozenset()
 
 HTTP_DUP_ALLOWLIST: frozenset[str] = frozenset()
@@ -71,11 +71,7 @@ OPTION_SCHEMA_DUP_ALLOWLIST = frozenset(
     }
 )
 
-ROUTER_DRAFTER_ALLOWLIST = frozenset(
-    {
-        "src/cli/cinder_device_pool.cpp",
-    }
-)
+ROUTER_DRAFTER_ALLOWLIST: frozenset[str] = frozenset()
 
 HTTP_TRANSPORT_SYMBOLS = frozenset(
     {

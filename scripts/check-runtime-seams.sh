@@ -291,19 +291,17 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                 "engine/quant_format.h: missing canonical kGgmlTypeCount / ggml_type_index()"
             )
 
-    # Check 4: Zero-GPU transitive include isolation
-    if (root / "engine/model_fit.h").is_file():
-        errors.extend(walk_zero_gpu_includes(root, "engine/model_fit.h"))
-    if (root / "engine/engine_options.h").is_file():
-        errors.extend(walk_zero_gpu_includes(root, "engine/engine_options.h"))
-    if (root / "engine/engine_config.h").is_file():
-        errors.extend(walk_zero_gpu_includes(root, "engine/engine_config.h"))
-    if (root / "engine/model_memory_geometry.h").is_file():
-        errors.extend(walk_zero_gpu_includes(root, "engine/model_memory_geometry.h"))
-        if (root / "engine/model_memory_geometry.cpp").is_file():
-            errors.extend(walk_zero_gpu_includes(root, "engine/model_memory_geometry.cpp"))
-        if (root / "engine/model_fit.cpp").is_file():
-            errors.extend(walk_zero_gpu_includes(root, "engine/model_fit.cpp"))
+    # Check 4: Zero-GPU transitive include isolation (ADR 0004 & ADR 0005)
+    for rel in (
+        "engine/model_fit.h",
+        "engine/model_fit.cpp",
+        "engine/engine_options.h",
+        "engine/engine_config.h",
+        "engine/model_memory_geometry.h",
+        "engine/model_memory_geometry.cpp",
+    ):
+        if (root / rel).is_file():
+            errors.extend(walk_zero_gpu_includes(root, rel))
 
     return errors
 
