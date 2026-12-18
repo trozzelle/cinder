@@ -30,7 +30,8 @@
 #include <utility>
 #include <vector>
 
-namespace cinder {
+namespace cinder
+{
 
 struct PreparedVision;
 class SpecDrafter;
@@ -38,8 +39,13 @@ class SpecDrafter;
 struct KvHolderSet {
 	ComputeBackend *holders[2] = {nullptr, nullptr};
 	uint32_t count = 0u;
-	ComputeBackend *decode_owner = nullptr; /* primary_ except PrefillDecode/PrefillAccel -> secondary_ */
-	bool dual_layer_split = false;          /* true iff LayerSplit with secondary_ != nullptr */
+	ComputeBackend *decode_owner =
+		nullptr; /* primary_ except PrefillDecode/PrefillAccel -> secondary_ */
+	bool dual_layer_split = false; /* true iff LayerSplit with secondary_ != nullptr */
+
+	/* Backends that hold paged KV blocks across multi-slot batch execution
+	 * (excludes solo-only DraftMode::External secondary_). */
+	KvHolderSet batch_kv_holders() const;
 };
 
 /*
@@ -171,7 +177,8 @@ struct DisaggDrainResult {
  * Host seam provided by DualGpuEngine::ExecState to TopologyRunner implementations.
  * Keeps slot state, LoRA caches, and engine resources decoupled from topology mechanics.
  */
-class TopologyHost {
+class TopologyHost
+{
 public:
 	virtual ~TopologyHost() = default;
 
@@ -210,7 +217,8 @@ public:
 	virtual bool slot_req_cancelled(uint32_t slot_id) const = 0;
 };
 
-namespace topology_detail {
+namespace topology_detail
+{
 
 int sync_shared_direction(macrdna_metal_buf_t *shared, BackendKind src, BackendKind dst,
                           size_t offset, size_t bytes);
@@ -222,10 +230,11 @@ int call_lm_head(ComputeBackend *be, uint32_t n_tokens, bool last_token_only, ui
 uint32_t align_chunk_for_bidir_spans(const PreparedVision *pv, uint32_t p, uint32_t n,
                                      uint32_t target_end, uint32_t max_scratch_chunk);
 
-size_t inkling2_boundary_payload_bytes(const ModelConfig &cfg, uint32_t visit_idx, uint32_t n_tokens,
-                                       bool wire_f32);
+size_t inkling2_boundary_payload_bytes(const ModelConfig &cfg, uint32_t visit_idx,
+                                       uint32_t n_tokens, bool wire_f32);
 
-class ScopedBackendScope {
+class ScopedBackendScope
+{
 public:
 	ScopedBackendScope() = default;
 	ScopedBackendScope(ComputeBackend *backend, const scope::ScopePlan *plan,
@@ -250,7 +259,8 @@ int vision_stage_chunk(ComputeBackend *be, const PreparedVision &pv, uint32_t p,
 
 } /* namespace topology_detail */
 
-class TopologyRunner {
+class TopologyRunner
+{
 public:
 	explicit TopologyRunner(TopologyHost &host) : host_(host) {}
 	virtual ~TopologyRunner() = default;
@@ -260,8 +270,14 @@ public:
 
 	virtual KvHolderSet kv_holders() const = 0;
 	virtual ComputeBackend *head_backend_for_step(bool is_prefill) const = 0;
-	virtual bool is_disagg() const { return false; }
-	virtual bool supports_prediction_verify() const { return false; }
+	virtual bool is_disagg() const
+	{
+		return false;
+	}
+	virtual bool supports_prediction_verify() const
+	{
+		return false;
+	}
 	virtual void lora_targets(bool is_eval_utility, bool use_decode_backend,
 	                          bool &include_primary, bool &include_secondary) const = 0;
 
@@ -305,7 +321,10 @@ public:
 		(void)err;
 		return 0;
 	}
-	virtual void on_slot_reset(uint32_t slot_id) { (void)slot_id; }
+	virtual void on_slot_reset(uint32_t slot_id)
+	{
+		(void)slot_id;
+	}
 	virtual int discard_lookahead_for_finish(uint32_t slot_id, std::string *err)
 	{
 		(void)slot_id;
@@ -319,8 +338,14 @@ public:
 	}
 
 	/* Disagg (PrefillDecode / PrefillAccel) async ring worker hooks. */
-	virtual bool pd_job_active() const { return false; }
-	virtual uint32_t pd_job_slot_id() const { return UINT32_MAX; }
+	virtual bool pd_job_active() const
+	{
+		return false;
+	}
+	virtual uint32_t pd_job_slot_id() const
+	{
+		return UINT32_MAX;
+	}
 	virtual void cancel_pd_job() {}
 	virtual int launch_disagg_prefill(const DisaggJobLaunchSpec &spec, std::string *err)
 	{
@@ -338,7 +363,8 @@ protected:
 	TopologyHost &host_;
 };
 
-class SingleTopologyRunner final : public TopologyRunner {
+class SingleTopologyRunner final : public TopologyRunner
+{
 public:
 	SingleTopologyRunner(ExecMode mode, TopologyHost &host);
 
@@ -361,7 +387,8 @@ private:
 	ExecMode mode_;
 };
 
-class LayerSplitTopologyRunner final : public TopologyRunner {
+class LayerSplitTopologyRunner final : public TopologyRunner
+{
 public:
 	explicit LayerSplitTopologyRunner(TopologyHost &host);
 	~LayerSplitTopologyRunner() override;
@@ -463,7 +490,8 @@ private:
 	SoloSpecPipeState solo_spec_{};
 };
 
-class ExpertSplitTopologyRunner final : public TopologyRunner {
+class ExpertSplitTopologyRunner final : public TopologyRunner
+{
 public:
 	explicit ExpertSplitTopologyRunner(TopologyHost &host);
 	~ExpertSplitTopologyRunner() override;
@@ -499,14 +527,18 @@ private:
 	std::thread ew_thread_;
 };
 
-class DisaggTopologyRunner final : public TopologyRunner {
+class DisaggTopologyRunner final : public TopologyRunner
+{
 public:
 	DisaggTopologyRunner(ExecMode mode, TopologyHost &host);
 	~DisaggTopologyRunner() override;
 
 	KvHolderSet kv_holders() const override;
 	ComputeBackend *head_backend_for_step(bool is_prefill) const override;
-	bool is_disagg() const override { return true; }
+	bool is_disagg() const override
+	{
+		return true;
+	}
 	void lora_targets(bool is_eval_utility, bool use_decode_backend, bool &include_primary,
 	                  bool &include_secondary) const override;
 

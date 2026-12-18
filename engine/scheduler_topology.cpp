@@ -15,8 +15,10 @@
 #include <chrono>
 #include <cstring>
 
-namespace cinder {
-namespace {
+namespace cinder
+{
+namespace
+{
 
 using SteadyClock = std::chrono::steady_clock;
 using TimeInterval = std::pair<SteadyClock::time_point, SteadyClock::time_point>;
@@ -43,10 +45,10 @@ double merged_intervals_us(std::vector<TimeInterval> intervals)
 		return 0.0;
 	std::sort(intervals.begin(), intervals.end(),
 	          [](const TimeInterval &a, const TimeInterval &b) {
-		          if (a.first != b.first)
-			          return a.first < b.first;
-		          return a.second < b.second;
-	          });
+			  if (a.first != b.first)
+				  return a.first < b.first;
+			  return a.second < b.second;
+		  });
 	double total_us = 0.0;
 	auto cur_start = intervals[0].first;
 	auto cur_end = std::max(intervals[0].first, intervals[0].second);
@@ -164,6 +166,23 @@ bool layer_kind_is_recurrent_topo(LayerKind k)
 
 } /* anonymous namespace */
 
+KvHolderSet KvHolderSet::batch_kv_holders() const
+{
+	KvHolderSet out{};
+	out.decode_owner = decode_owner;
+	out.dual_layer_split = dual_layer_split;
+	ComputeBackend *lead = decode_owner ? decode_owner : holders[0];
+	if (lead)
+		out.holders[out.count++] = lead;
+	if (dual_layer_split) {
+		for (uint32_t i = 0u; i < count; ++i) {
+			if (holders[i] && holders[i] != lead)
+				out.holders[out.count++] = holders[i];
+		}
+	}
+	return out;
+}
+
 KvHolderSet resolve_kv_holders(ExecMode mode, DraftMode draft_mode, ComputeBackend *primary,
                                ComputeBackend *secondary)
 {
@@ -208,7 +227,8 @@ KvHolderSet resolve_kv_holders(ExecMode mode, DraftMode draft_mode, ComputeBacke
 	return out;
 }
 
-namespace topology_detail {
+namespace topology_detail
+{
 
 int sync_shared_direction(macrdna_metal_buf_t *shared, BackendKind src, BackendKind dst,
                           size_t offset, size_t bytes)
@@ -265,8 +285,8 @@ uint32_t align_chunk_for_bidir_spans(const PreparedVision *pv, uint32_t p, uint3
 	return n;
 }
 
-size_t inkling2_boundary_payload_bytes(const ModelConfig &cfg, uint32_t visit_idx, uint32_t n_tokens,
-                                       bool wire_f32)
+size_t inkling2_boundary_payload_bytes(const ModelConfig &cfg, uint32_t visit_idx,
+                                       uint32_t n_tokens, bool wire_f32)
 {
 	uint32_t nb = 0u, n_bank = 0u;
 	bool has_pre = false, has_bank = false;
@@ -579,9 +599,9 @@ int SingleTopologyRunner::run_mtp_prefill_chunk(const PrefillStepContext &ctx)
 	if (rc == 0)
 		rc = pri->sync();
 	if (rc == 0)
-		rc = topology_detail::sync_shared_direction(shared, pri->kind(), draft->kind(),
-		                                            dst_off,
-		                                            static_cast<size_t>(ctx.n_tokens) * h_row_bytes);
+		rc = topology_detail::sync_shared_direction(
+			shared, pri->kind(), draft->kind(), dst_off,
+			static_cast<size_t>(ctx.n_tokens) * h_row_bytes);
 	if (rc == 0) {
 		const uint32_t mtp_n =
 			prev_h ? ctx.n_tokens : (ctx.n_tokens > 1u ? (ctx.n_tokens - 1u) : 0u);
@@ -610,8 +630,8 @@ int SingleTopologyRunner::run_mtp_prefill_chunk(const PrefillStepContext &ctx)
 			std::memmove(pf_info.cpu_ptr,
 			             static_cast<const uint8_t *>(pf_info.cpu_ptr) + last_row_off,
 			             h_row_bytes);
-			rc = topology_detail::sync_shared_direction(
-				shared, BackendKind::Cpu, draft->kind(), 0u, h_row_bytes);
+			rc = topology_detail::sync_shared_direction(shared, BackendKind::Cpu,
+			                                            draft->kind(), 0u, h_row_bytes);
 		}
 	}
 	if (rc == 0) {
@@ -680,9 +700,8 @@ int SingleTopologyRunner::run_spec_ext_solo_prefill(const PrefillStepContext &ct
 	t_target.join();
 	t_draft.join();
 
-	const bool req_canc =
-		(ctx.req_cancel && ctx.req_cancel->load(std::memory_order_relaxed)) ||
-		g_cancel.load(std::memory_order_acquire);
+	const bool req_canc = (ctx.req_cancel && ctx.req_cancel->load(std::memory_order_relaxed)) ||
+	                      g_cancel.load(std::memory_order_acquire);
 	if (req_canc || target_rc == -ECANCELED || draft_rc == -ECANCELED) {
 		if (ctx.cancelled_out)
 			*ctx.cancelled_out = true;
@@ -690,7 +709,8 @@ int SingleTopologyRunner::run_spec_ext_solo_prefill(const PrefillStepContext &ct
 	}
 	if (target_rc != 0 || draft_rc != 0) {
 		int rc = (target_rc != 0) ? target_rc : draft_rc;
-		set_err(ctx.err, "speculative parallel prefill failed (" + std::to_string(rc) + ")");
+		set_err(ctx.err,
+		        "speculative parallel prefill failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
 	return 0;
@@ -1261,13 +1281,9 @@ void LayerSplitTopologyRunner::shutdown_workers_and_rings()
 	stop_ls_worker();
 }
 
-int LayerSplitTopologyRunner::run_layer_split_handoff_between(ComputeBackend *src,
-                                                              ComputeBackend *dst,
-                                                              uint32_t n_tokens,
-                                                              size_t payload_bytes,
-                                                              uint32_t seq_tag, double &handoff_us,
-                                                              uint64_t &handoff_count,
-                                                              std::string *err)
+int LayerSplitTopologyRunner::run_layer_split_handoff_between(
+	ComputeBackend *src, ComputeBackend *dst, uint32_t n_tokens, size_t payload_bytes,
+	uint32_t seq_tag, double &handoff_us, uint64_t &handoff_count, std::string *err)
 {
 	const uint32_t dir = (src->kind() == BackendKind::Metal) ? MACRDNA_METAL_DIR_METAL_TO_R9700
 	                                                         : MACRDNA_METAL_DIR_R9700_TO_METAL;
@@ -1302,7 +1318,8 @@ int LayerSplitTopologyRunner::run_layer_split_handoff_between(ComputeBackend *sr
 	if (rc != 0) {
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
-		set_err(err, "batched layer-split ring handoff failed (" + std::to_string(rc) + ")");
+		set_err(err,
+		        "batched layer-split ring handoff failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
 	handoff_us += elapsed_us(th0, th1);
@@ -1318,8 +1335,8 @@ int LayerSplitTopologyRunner::run_layer_split_handoff(uint32_t n_tokens, uint32_
 	const ModelConfig &cfg = host_.config();
 	const size_t elem_bytes = opts.wire_f32 ? sizeof(float) : sizeof(uint16_t);
 	const size_t n_bytes = static_cast<size_t>(n_tokens) * cfg.residual_dim() * elem_bytes;
-	return run_layer_split_handoff_between(host_.primary(), host_.secondary(), n_tokens, n_bytes,
-	                                       seq_tag, handoff_us, handoff_count, err);
+	return run_layer_split_handoff_between(host_.primary(), host_.secondary(), n_tokens,
+	                                       n_bytes, seq_tag, handoff_us, handoff_count, err);
 }
 
 int LayerSplitTopologyRunner::run_inkling2_layer_split_step(
@@ -1360,14 +1377,13 @@ int LayerSplitTopologyRunner::run_inkling2_layer_split_step(
 			return rc;
 
 		if (s + 1u < segs.size()) {
-			ComputeBackend *next_owner =
-				(segs[s + 1u].owner_gpu == 0u) ? pri : sec;
-			const size_t payload_bytes = topology_detail::inkling2_boundary_payload_bytes(
-				cfg, seg.visit_end, n_tokens, wire_f32);
-			rc = run_layer_split_handoff_between(owner, next_owner, n_tokens,
-			                                     payload_bytes,
-			                                     seq_tag + static_cast<uint32_t>(s),
-			                                     h_us, h_cnt, err);
+			ComputeBackend *next_owner = (segs[s + 1u].owner_gpu == 0u) ? pri : sec;
+			const size_t payload_bytes =
+				topology_detail::inkling2_boundary_payload_bytes(
+					cfg, seg.visit_end, n_tokens, wire_f32);
+			rc = run_layer_split_handoff_between(
+				owner, next_owner, n_tokens, payload_bytes,
+				seq_tag + static_cast<uint32_t>(s), h_us, h_cnt, err);
 			if (rc != 0)
 				return rc;
 		}
@@ -1502,13 +1518,13 @@ int LayerSplitTopologyRunner::run_layer_split_solo_prefill(const PrefillStepCont
 			if (payload > rslot.capacity)
 				rc = -EINVAL;
 			if (rc == 0)
-				rc = pri->write_hidden_to_shared(host_.shared_buf(),
-				                                 rslot.byte_offset, n, opts.wire_f32);
+				rc = pri->write_hidden_to_shared(
+					host_.shared_buf(), rslot.byte_offset, n, opts.wire_f32);
 			if (rc == 0)
 				rc = pri->sync();
 			if (rc == 0) {
-				const uint64_t tag = (static_cast<uint64_t>(p) << 32) |
-				                     static_cast<uint64_t>(n);
+				const uint64_t tag =
+					(static_cast<uint64_t>(p) << 32) | static_cast<uint64_t>(n);
 				const size_t sync_bytes = is_ink2 ? 0u : payload;
 				rc = macrdna_metal_ring_publish(host_.ring(), rslot.slot_index,
 				                                sync_bytes, dir, tag);
@@ -1553,7 +1569,8 @@ int LayerSplitTopologyRunner::run_layer_split_solo_prefill(const PrefillStepCont
 			const auto th1 = SteadyClock::now();
 			cons_intervals.emplace_back(th0, th1);
 
-			int rel_rc = macrdna_metal_ring_release_read(host_.ring(), rslot.slot_index);
+			int rel_rc =
+				macrdna_metal_ring_release_read(host_.ring(), rslot.slot_index);
 			if (rc == 0 && rel_rc != 0)
 				rc = rel_rc;
 
@@ -1601,7 +1618,8 @@ int LayerSplitTopologyRunner::run_layer_split_solo_prefill(const PrefillStepCont
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
 		int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
-		set_err(ctx.err, "layer-split pipelined prefill failed (" + std::to_string(rc) + ")");
+		set_err(ctx.err,
+		        "layer-split pipelined prefill failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
 
@@ -1754,8 +1772,7 @@ int LayerSplitTopologyRunner::run_layer_split_decode_solo(uint32_t sid, const Ba
 
 int LayerSplitTopologyRunner::run_layer_split_decode_microbatch(const DecodeStepContext &ctx)
 {
-	if (const int rb_rc =
-	            discard_lookahead_or_abort_owner(ctx.slot_ids, ctx.n_items, ctx.err);
+	if (const int rb_rc = discard_lookahead_or_abort_owner(ctx.slot_ids, ctx.n_items, ctx.err);
 	    rb_rc != 0)
 		return rb_rc;
 	const ModelConfig &cfg = host_.config();
@@ -1828,8 +1845,8 @@ int LayerSplitTopologyRunner::run_layer_split_decode_microbatch(const DecodeStep
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
 		const int fail_rc = (rc_a != 0) ? rc_a : rc_b_pri;
-		set_err(ctx.err, "layer-split microbatch overlap failed (" +
-		                         std::to_string(fail_rc) + ")");
+		set_err(ctx.err,
+		        "layer-split microbatch overlap failed (" + std::to_string(fail_rc) + ")");
 		return fail_rc;
 	}
 	const double h_us_b = ls_job_.handoff_us;
@@ -1895,11 +1912,11 @@ int LayerSplitTopologyRunner::run_prefill_chunk(const PrefillStepContext &ctx)
 	topology_detail::ScopedBackendScope p_scope(pri, ctx.scope_plan, ctx.scope_cap);
 	topology_detail::ScopedBackendScope s_scope(sec, ctx.scope_plan, ctx.scope_cap);
 	if (cfg.is_inkling2()) {
-		return run_inkling2_layer_split_step(
-			nullptr, ctx.slot_id, ctx.pos, ctx.n_tokens, ctx.prompt_ids + ctx.pos,
-			ctx.is_last_chunk, true, ctx.pos, {ctx.slot_id}, ctx.err, nullptr,
-			ctx.compact_topk, ctx.used_compact_out, ctx.logits_out,
-			ctx.compact_rows_out);
+		return run_inkling2_layer_split_step(nullptr, ctx.slot_id, ctx.pos, ctx.n_tokens,
+		                                     ctx.prompt_ids + ctx.pos, ctx.is_last_chunk,
+		                                     true, ctx.pos, {ctx.slot_id}, ctx.err, nullptr,
+		                                     ctx.compact_topk, ctx.used_compact_out,
+		                                     ctx.logits_out, ctx.compact_rows_out);
 	}
 	if (cfg.needs_ple_tokens() && !ctx.skip_ple)
 		rc = pri->set_ple_tokens_slot(ctx.slot_id, ctx.prompt_ids + ctx.pos, ctx.pos,
@@ -1924,10 +1941,9 @@ int LayerSplitTopologyRunner::run_prefill_chunk(const PrefillStepContext &ctx)
 		rc = sec->set_ple_tokens_slot(ctx.slot_id, ctx.prompt_ids + ctx.pos, ctx.pos,
 		                              ctx.n_tokens);
 	if (rc == 0 && ctx.vision)
-		rc = topology_detail::vision_stage_chunk(sec, *ctx.vision, ctx.pos, ctx.n_tokens,
-		                                         /*inject=*/false,
-		                                         host_.resolved_split_layer(),
-		                                         cfg.n_layers);
+		rc = topology_detail::vision_stage_chunk(
+			sec, *ctx.vision, ctx.pos, ctx.n_tokens,
+			/*inject=*/false, host_.resolved_split_layer(), cfg.n_layers);
 	if (rc == 0)
 		rc = sec->run_layer_range_slot(host_.resolved_split_layer(), cfg.n_layers,
 		                               ctx.slot_id, ctx.pos, ctx.n_tokens);
@@ -1949,7 +1965,8 @@ int LayerSplitTopologyRunner::run_decode_batch(const DecodeStepContext &ctx)
 	ComputeBackend *sec = host_.secondary();
 
 	if (solo_spec_.buffered && (ctx.n_items != 1u || ctx.any_scope || opts.dump_logits)) {
-		const int rb_rc = discard_lookahead_or_abort_owner(ctx.slot_ids, ctx.n_items, ctx.err);
+		const int rb_rc =
+			discard_lookahead_or_abort_owner(ctx.slot_ids, ctx.n_items, ctx.err);
 		if (rb_rc != 0)
 			return rb_rc;
 	}
@@ -1983,7 +2000,8 @@ int LayerSplitTopologyRunner::run_decode_batch(const DecodeStepContext &ctx)
 		return rc;
 	}
 	if (solo_spec_.buffered) {
-		const int rb_rc = discard_lookahead_or_abort_owner(ctx.slot_ids, ctx.n_items, ctx.err);
+		const int rb_rc =
+			discard_lookahead_or_abort_owner(ctx.slot_ids, ctx.n_items, ctx.err);
 		if (rb_rc != 0)
 			return rb_rc;
 	}
@@ -2038,7 +2056,7 @@ int LayerSplitTopologyRunner::run_embed_chunk(const EmbedStepContext &ctx)
 	auto embed_on = [&](ComputeBackend *be) -> int {
 		if (ctx.token_type_ids != nullptr || cfg.is_bidirectional())
 			return be->embed_tokens_with_types(ctx.ids, ctx.token_type_ids,
-			                                 ctx.n_tokens);
+			                                   ctx.n_tokens);
 		return be->embed_tokens(ctx.ids, ctx.n_tokens);
 	};
 
@@ -2095,10 +2113,10 @@ int LayerSplitTopologyRunner::run_teacher_forced_step(const TeacherForcedStepCon
 		std::vector<CompactLogitRow> tmp_compact;
 		if (ctx.logits_out)
 			tmp_logits.resize(static_cast<size_t>(out_rows) * cfg.vocab_size);
-		rc = run_inkling2_layer_split_step(
-			nullptr, kSlot, ctx.pos, ctx.n_tokens, ctx.ids, ctx.logits_out != nullptr,
-			ctx.last_token_only, ctx.pos, {kSlot}, ctx.err, nullptr, 0u, nullptr,
-			&tmp_logits, &tmp_compact);
+		rc = run_inkling2_layer_split_step(nullptr, kSlot, ctx.pos, ctx.n_tokens, ctx.ids,
+		                                   ctx.logits_out != nullptr, ctx.last_token_only,
+		                                   ctx.pos, {kSlot}, ctx.err, nullptr, 0u, nullptr,
+		                                   &tmp_logits, &tmp_compact);
 		if (rc == 0 && ctx.logits_out) {
 			std::memcpy(ctx.logits_out, tmp_logits.data(),
 			            static_cast<size_t>(out_rows) * cfg.vocab_size * sizeof(float));
@@ -2173,8 +2191,8 @@ ExpertSplitTopologyRunner::~ExpertSplitTopologyRunner()
 
 KvHolderSet ExpertSplitTopologyRunner::kv_holders() const
 {
-	return resolve_kv_holders(ExecMode::ExpertSplit, host_.options().draft_mode, host_.primary(),
-	                          host_.secondary());
+	return resolve_kv_holders(ExecMode::ExpertSplit, host_.options().draft_mode,
+	                          host_.primary(), host_.secondary());
 }
 
 ComputeBackend *ExpertSplitTopologyRunner::head_backend_for_step(bool /*is_prefill*/) const
@@ -2197,8 +2215,8 @@ void ExpertSplitTopologyRunner::ensure_expert_worker()
 	ew_req_gen_ = 0u;
 	ew_done_gen_ = 0u;
 	ew_thread_ = std::thread([this]() {
-		ComputeBackend *sec = host_.secondary();
-		int brc = sec->bind_thread();
+		ComputeBackend *bound_sec = nullptr;
+		int brc = 0;
 		uint64_t seen = 0u;
 		for (;;) {
 			uint32_t l = 0u;
@@ -2213,7 +2231,17 @@ void ExpertSplitTopologyRunner::ensure_expert_worker()
 				l = ew_layer_;
 				n = ew_n_tokens_;
 			}
-			int jrc = brc;
+			ComputeBackend *sec = host_.secondary();
+			int jrc = 0;
+			if (!sec) {
+				jrc = -EINVAL;
+			} else {
+				if (sec != bound_sec) {
+					brc = sec->bind_thread();
+					bound_sec = (brc == 0) ? sec : nullptr;
+				}
+				jrc = brc;
+			}
 			if (jrc == 0) {
 				jrc = sec->run_moe_experts_from_shared(
 					l, n, host_.shared_buf(), host_.expert_in_offset(),
@@ -2272,16 +2300,15 @@ int ExpertSplitTopologyRunner::run_expert_split_layers(const BatchItem *items, u
 		cfg.is_inkling2() ? cfg.inkling2.n_visits(cfg.n_layers) : cfg.n_layers;
 	for (uint32_t l = 0u; l < n_iters; l++) {
 		uint32_t remote_active = 0u;
-		int lrc = items ? pri->run_layer_split_moe_begin_batched(
-					  l, items, n_tokens, 0u, host_.resolved_hip_experts(),
-					  shared, host_.expert_in_offset(),
-					  host_.expert_route_offset(), opts.wire_f32,
-					  &remote_active)
-		                : pri->run_layer_split_moe_begin_slot(
-					  l, slot_id, pos, n_tokens, 0u,
-					  host_.resolved_hip_experts(), shared,
-					  host_.expert_in_offset(), host_.expert_route_offset(),
-					  opts.wire_f32, &remote_active);
+		int lrc =
+			items ? pri->run_layer_split_moe_begin_batched(
+					l, items, n_tokens, 0u, host_.resolved_hip_experts(),
+					shared, host_.expert_in_offset(),
+					host_.expert_route_offset(), opts.wire_f32, &remote_active)
+			      : pri->run_layer_split_moe_begin_slot(
+					l, slot_id, pos, n_tokens, 0u, host_.resolved_hip_experts(),
+					shared, host_.expert_in_offset(),
+					host_.expert_route_offset(), opts.wire_f32, &remote_active);
 		if (lrc != 0) {
 			set_err(err, items ? "batched expert-split decode begin failed"
 			                   : "batched expert-split prefill begin failed");
@@ -2337,8 +2364,8 @@ int ExpertSplitTopologyRunner::run_expert_split_layers(const BatchItem *items, u
 				return lrc;
 		}
 		lrc = pri->run_layer_split_moe_finish(l, n_tokens, shared,
-		                                      host_.expert_out_offset(),
-		                                      remote_active > 0u, opts.wire_f32);
+		                                      host_.expert_out_offset(), remote_active > 0u,
+		                                      opts.wire_f32);
 		if (lrc != 0)
 			return lrc;
 	}
@@ -2473,7 +2500,8 @@ int ExpertSplitTopologyRunner::run_teacher_forced_step(const TeacherForcedStepCo
 
 /* ---------------- DisaggTopologyRunner (PrefillDecode / PrefillAccel) ---------------- */
 
-namespace {
+namespace
+{
 
 enum class PdPacketKind : uint8_t {
 	LayerState = 0,
@@ -2603,10 +2631,9 @@ void DisaggTopologyRunner::lora_targets(bool is_eval_utility, bool use_decode_ba
                                         bool &include_primary, bool &include_secondary) const
 {
 	if (is_eval_utility) {
-		const bool on_secondary =
-			(mode_ == ExecMode::PrefillAccel) ||
-			(use_decode_backend && mode_ == ExecMode::PrefillDecode &&
-		         host_.secondary() != nullptr);
+		const bool on_secondary = (mode_ == ExecMode::PrefillAccel) ||
+		                          (use_decode_backend && mode_ == ExecMode::PrefillDecode &&
+		                           host_.secondary() != nullptr);
 		include_primary = !on_secondary;
 		include_secondary = on_secondary;
 		return;
@@ -2679,9 +2706,15 @@ void DisaggTopologyRunner::stop_pd_worker()
 
 void DisaggTopologyRunner::shutdown_workers_and_rings()
 {
+	const bool was_active = (pd_job_ && pd_job_->active);
 	if (pd_job_)
 		pd_job_->cancel.store(true, std::memory_order_release);
 	stop_pd_worker();
+	if (was_active) {
+		host_.sync_backends();
+		if (host_.ring())
+			(void)macrdna_metal_ring_reset(host_.ring());
+	}
 	if (pd_job_)
 		pd_job_->active = false;
 }
@@ -2749,9 +2782,9 @@ void DisaggTopologyRunner::pd_worker_run_job()
 	const uint32_t suffix_len = job.target_end - job.start_pos;
 
 	if (job.single_chunk_pipe) {
-		scope::ScopeStepCapture *cap_ptr =
-			(job.want_scope_cap && job.is_last_segment) ? &job.primary_scope_cap
-			                                            : nullptr;
+		scope::ScopeStepCapture *cap_ptr = (job.want_scope_cap && job.is_last_segment)
+		                                           ? &job.primary_scope_cap
+		                                           : nullptr;
 		topology_detail::ScopedBackendScope pd_scope(pri, job.scope_plan, cap_ptr);
 		if (rc == 0 && cfg.needs_ple_tokens() && !job.skip_ple)
 			rc = pri->set_ple_tokens_slot(0u, job.prompt_ids.data() + job.start_pos,
@@ -2803,9 +2836,9 @@ void DisaggTopologyRunner::pd_worker_run_job()
 					: nullptr;
 			topology_detail::ScopedBackendScope pd_scope(pri, job.scope_plan, cap_ptr);
 			if (cfg.needs_ple_tokens() && !job.skip_ple)
-				rc = pri->set_ple_tokens_slot(
-					0u, job.prompt_ids.data() + cp.pos_start, cp.pos_start,
-					cp.n_tokens);
+				rc = pri->set_ple_tokens_slot(0u,
+				                              job.prompt_ids.data() + cp.pos_start,
+				                              cp.pos_start, cp.n_tokens);
 			if (rc == 0)
 				rc = pri->embed_tokens(job.prompt_ids.data() + cp.pos_start,
 				                       cp.n_tokens);
@@ -2884,8 +2917,8 @@ int DisaggTopologyRunner::launch_disagg_prefill(const DisaggJobLaunchSpec &spec,
 	auto append_kv_layer_packets = [&](uint32_t l, uint32_t pos0, uint32_t ntoks) -> int {
 		const size_t per_tok = pri->layer_state_bytes(l, 1u);
 		const uint32_t toks_per_slot =
-			(per_tok > 0u) ? std::max<uint32_t>(
-						 1u, static_cast<uint32_t>(spec.slot_stride / per_tok))
+			(per_tok > 0u) ? std::max<uint32_t>(1u, static_cast<uint32_t>(
+									spec.slot_stride / per_tok))
 				       : ntoks;
 		uint32_t cur = pos0;
 		const uint32_t end = pos0 + ntoks;
@@ -2915,7 +2948,8 @@ int DisaggTopologyRunner::launch_disagg_prefill(const DisaggJobLaunchSpec &spec,
 					return -EINVAL;
 				}
 				job.packets.push_back(PdTransferPacket{PdPacketKind::LayerState, l,
-				                                       0u, spec.target_end, b, false});
+				                                       0u, spec.target_end, b,
+				                                       false});
 				job.total_state_bytes += b;
 			} else {
 				int arc = append_kv_layer_packets(l, spec.start_pos, suffix_len);
@@ -2926,8 +2960,7 @@ int DisaggTopologyRunner::launch_disagg_prefill(const DisaggJobLaunchSpec &spec,
 		}
 	} else {
 		const size_t h_elem_bytes = opts.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-		const size_t h_tok_bytes =
-			static_cast<size_t>(cfg.residual_dim()) * h_elem_bytes;
+		const size_t h_tok_bytes = static_cast<size_t>(cfg.residual_dim()) * h_elem_bytes;
 		uint32_t cp = spec.start_pos;
 		while (cp < spec.target_end) {
 			const uint32_t cn = topology_detail::align_chunk_for_bidir_spans(
@@ -2939,8 +2972,7 @@ int DisaggTopologyRunner::launch_disagg_prefill(const DisaggJobLaunchSpec &spec,
 				if (layer_kind_is_recurrent_topo(cfg.layer_kind(l))) {
 					if (!is_last_c)
 						continue;
-					const size_t b =
-						pri->layer_state_bytes(l, spec.target_end);
+					const size_t b = pri->layer_state_bytes(l, spec.target_end);
 					if (b > spec.slot_stride) {
 						set_err(err, "linear layer state exceeds ring "
 						             "slot_stride");
@@ -3042,10 +3074,10 @@ DisaggDrainResult DisaggTopologyRunner::drain_disagg_prefill(bool has_decoding_s
 
 	if (job.worker_done.load(std::memory_order_acquire) && job.worker_rc != 0 &&
 	    job.worker_rc != -ECANCELED) {
-		return abort_and_cleanup(
-			job.worker_rc,
-			"disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")",
-			false);
+		return abort_and_cleanup(job.worker_rc,
+		                         "disagg primary prefill failed (" +
+		                                 std::to_string(job.worker_rc) + ")",
+		                         false);
 	}
 	if (cancelled_now())
 		return abort_and_cleanup(0, "", /*cancelled=*/true);
@@ -3125,9 +3157,9 @@ DisaggDrainResult DisaggTopologyRunner::drain_disagg_prefill(bool has_decoding_s
 				if (irc == 0)
 					irc = host_.apply_backend_loras(sec, job.resolved_loras);
 				if (irc == 0)
-					irc = sec->run_layer_range_slot(
-						job.k_layers, cfg.n_layers, job.slot_id,
-						pkt.pos_start, pkt.n_tokens);
+					irc = sec->run_layer_range_slot(job.k_layers, cfg.n_layers,
+					                                job.slot_id, pkt.pos_start,
+					                                pkt.n_tokens);
 				if (irc == 0 && pkt.is_last_chunk && job.is_last_segment) {
 					irc = topology_detail::call_lm_head(
 						sec, pkt.n_tokens, true, job.compact_topk,
@@ -3152,10 +3184,10 @@ DisaggDrainResult DisaggTopologyRunner::drain_disagg_prefill(bool has_decoding_s
 		return res;
 
 	if (job.worker_rc != 0 && job.worker_rc != -ECANCELED)
-		return abort_and_cleanup(
-			job.worker_rc,
-			"disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")",
-			false);
+		return abort_and_cleanup(job.worker_rc,
+		                         "disagg primary prefill failed (" +
+		                                 std::to_string(job.worker_rc) + ")",
+		                         false);
 	if (job.worker_rc == -ECANCELED || cancelled_now())
 		return abort_and_cleanup(0, "", /*cancelled=*/true);
 	if (job.drained_packets < job.packets.size())
@@ -3280,10 +3312,9 @@ int DisaggTopologyRunner::run_teacher_forced_step(const TeacherForcedStepContext
 {
 	constexpr uint32_t kSlot = 0u;
 	const ModelConfig &cfg = host_.config();
-	const bool on_secondary =
-		(mode_ == ExecMode::PrefillAccel) ||
-		(ctx.use_decode_backend && mode_ == ExecMode::PrefillDecode &&
-	         host_.secondary() != nullptr);
+	const bool on_secondary = (mode_ == ExecMode::PrefillAccel) ||
+	                          (ctx.use_decode_backend && mode_ == ExecMode::PrefillDecode &&
+	                           host_.secondary() != nullptr);
 	ComputeBackend *util_be = on_secondary ? host_.secondary() : host_.primary();
 	const bool skip_ple = (ctx.scope_plan != nullptr && ctx.scope_plan->disable_lookup);
 	int rc = util_be->bind_thread();

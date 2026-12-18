@@ -23,7 +23,8 @@
 #include <unistd.h>
 #include <vector>
 
-namespace {
+namespace
+{
 
 int g_fails = 0;
 
@@ -37,9 +38,7 @@ int g_fails = 0;
 
 struct ScopedTempFile {
 	std::string path;
-	explicit ScopedTempFile(std::string p) : path(std::move(p))
-	{
-	}
+	explicit ScopedTempFile(std::string p) : path(std::move(p)) {}
 	~ScopedTempFile()
 	{
 		if (!path.empty())
@@ -57,9 +56,9 @@ void test_resolve_kv_holders_matrix()
 	ComputeBackend *const sec = reinterpret_cast<ComputeBackend *>(uintptr_t{0x2000u});
 
 	constexpr ExecMode kModes[] = {
-		ExecMode::SingleCpu,     ExecMode::SingleMetal,  ExecMode::SingleHip,
-		ExecMode::LayerSplit,    ExecMode::Speculative,  ExecMode::PrefillDecode,
-		ExecMode::ExpertSplit,   ExecMode::SingleCuda,   ExecMode::PrefillAccel,
+		ExecMode::SingleCpu,   ExecMode::SingleMetal, ExecMode::SingleHip,
+		ExecMode::LayerSplit,  ExecMode::Speculative, ExecMode::PrefillDecode,
+		ExecMode::ExpertSplit, ExecMode::SingleCuda,  ExecMode::PrefillAccel,
 	};
 	constexpr DraftMode kDrafts[] = {
 		DraftMode::External, DraftMode::Mtp,    DraftMode::DFlash2,
@@ -81,6 +80,11 @@ void test_resolve_kv_holders_matrix()
 				      "Single/ExpertSplit holds primary only");
 				CHECK(both.decode_owner == pri && !both.dual_layer_split,
 				      "Single/ExpertSplit decode_owner is primary");
+				{
+					const KvHolderSet batch = both.batch_kv_holders();
+					CHECK(batch.count == 1u && batch.holders[0] == pri,
+					      "Single/ExpertSplit batch holders == {primary}");
+				}
 				break;
 
 			case ExecMode::LayerSplit:
@@ -89,6 +93,12 @@ void test_resolve_kv_holders_matrix()
 				      "LayerSplit holds primary and secondary");
 				CHECK(both.decode_owner == pri && both.dual_layer_split,
 				      "LayerSplit decode_owner is primary and dual_layer_split");
+				{
+					const KvHolderSet batch = both.batch_kv_holders();
+					CHECK(batch.count == 2u && batch.holders[0] == pri &&
+					              batch.holders[1] == sec,
+					      "LayerSplit batch holders == {primary, secondary}");
+				}
 				break;
 
 			case ExecMode::PrefillDecode:
@@ -98,6 +108,11 @@ void test_resolve_kv_holders_matrix()
 				      "Disagg holds secondary KV only");
 				CHECK(both.decode_owner == sec && !both.dual_layer_split,
 				      "Disagg decode_owner is secondary");
+				{
+					const KvHolderSet batch = both.batch_kv_holders();
+					CHECK(batch.count == 1u && batch.holders[0] == sec,
+					      "Disagg batch holders == {secondary}");
+				}
 				break;
 
 			case ExecMode::Speculative:
@@ -112,6 +127,13 @@ void test_resolve_kv_holders_matrix()
 				}
 				CHECK(both.decode_owner == pri && !both.dual_layer_split,
 				      "Speculative decode_owner is primary");
+				{
+					const KvHolderSet batch = both.batch_kv_holders();
+					CHECK(batch.count == 1u && batch.holders[0] == pri &&
+					              batch.holders[1] == nullptr,
+					      "Speculative batch holders exclude solo-only "
+					      "secondary");
+				}
 				break;
 			}
 
@@ -138,8 +160,8 @@ void test_resolve_kv_holders_matrix()
 			/* Null pointers yield empty holder set cleanly. */
 			const KvHolderSet empty = resolve_kv_holders(m, d, nullptr, nullptr);
 			CHECK(empty.count == 0u && empty.holders[0] == nullptr &&
-			              empty.holders[1] == nullptr && empty.decode_owner == nullptr &&
-			              !empty.dual_layer_split,
+			              empty.holders[1] == nullptr &&
+			              empty.decode_owner == nullptr && !empty.dual_layer_split,
 			      "Null backends yield empty KvHolderSet");
 		}
 	}
@@ -305,8 +327,7 @@ void test_topology_cpu_parity_matrix()
 			finished = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it)) == 0, "LayerSplit solo submit");
-		while (!finished && eng.step_batch(&err)) {
-		}
+		while (!finished && eng.step_batch(&err)) {}
 		CHECK(finished && done_rc == 0 && got_solo == ref_toks[0],
 		      "LayerSplit solo lookahead == SingleCpu");
 		eng.shutdown();
@@ -343,6 +364,321 @@ void test_topology_cpu_parity_matrix()
 	std::printf("[PASS] test_topology_cpu_parity_matrix\n");
 }
 
+std::string write_qwen3_tiny(uint32_t seed, const char *tag)
+{
+	std::mt19937 rng(seed);
+	constexpr uint32_t V = 48u, D = 32u, NH = 2u, NKV = 1u, HD = 16u, FF = 32u;
+	constexpr uint32_t n_layers = 2u;
+
+	test_synth::MiniGgufWriter w;
+	w.add_str("general.architecture", "qwen3");
+	w.add_str("tokenizer.ggml.model", "gpt2");
+	w.add_u32("qwen3.vocab_size", V);
+	w.add_u32("qwen3.context_length", 64u);
+	w.add_u32("qwen3.embedding_length", D);
+	w.add_u32("qwen3.block_count", n_layers);
+	w.add_u32("qwen3.attention.head_count", NH);
+	w.add_u32("qwen3.attention.head_count_kv", NKV);
+	w.add_u32("qwen3.attention.key_length", HD);
+	w.add_u32("qwen3.feed_forward_length", FF);
+	w.add_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32("qwen3.rope.freq_base", 10000.0f);
+	w.add_u32("qwen3.rope.dimension_count", HD);
+
+	std::vector<std::string> vocab(V);
+	for (uint32_t i = 0u; i < V; i++)
+		vocab[i] = "t" + std::to_string(i);
+	vocab[1] = "<|im_end|>";
+	w.add_str_arr("tokenizer.ggml.tokens", vocab);
+	w.add_u32("tokenizer.ggml.eos_token_id", 1u);
+
+	const float s = 0.08f;
+	w.add_f32_tensor("token_embd.weight", {D, V}, test_synth::rvec(rng, V * D, 0.25f));
+	w.add_f32_tensor("output_norm.weight", {D}, test_synth::nvec(rng, D));
+	w.add_f32_tensor("output.weight", {D, V}, test_synth::rvec(rng, V * D, s));
+
+	for (uint32_t l = 0u; l < n_layers; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		w.add_f32_tensor(p + "attn_norm.weight", {D}, test_synth::nvec(rng, D));
+		w.add_f32_tensor(p + "ffn_norm.weight", {D}, test_synth::nvec(rng, D));
+		w.add_f32_tensor(p + "attn_q_norm.weight", {HD}, test_synth::nvec(rng, HD));
+		w.add_f32_tensor(p + "attn_k_norm.weight", {HD}, test_synth::nvec(rng, HD));
+		w.add_f32_tensor(p + "attn_q.weight", {D, NH * HD},
+		                 test_synth::rvec(rng, D * NH * HD, s));
+		w.add_f32_tensor(p + "attn_k.weight", {D, NKV * HD},
+		                 test_synth::rvec(rng, D * NKV * HD, s));
+		w.add_f32_tensor(p + "attn_v.weight", {D, NKV * HD},
+		                 test_synth::rvec(rng, D * NKV * HD, s));
+		w.add_f32_tensor(p + "attn_output.weight", {NH * HD, D},
+		                 test_synth::rvec(rng, NH * HD * D, s));
+		w.add_f32_tensor(p + "ffn_gate.weight", {D, FF}, test_synth::rvec(rng, D * FF, s));
+		w.add_f32_tensor(p + "ffn_up.weight", {D, FF}, test_synth::rvec(rng, D * FF, s));
+		w.add_f32_tensor(p + "ffn_down.weight", {FF, D}, test_synth::rvec(rng, FF * D, s));
+	}
+
+	const std::string path = std::string("/tmp/cinder_") + tag + "_" + std::to_string(seed) +
+	                         "_" + std::to_string(getpid()) + ".gguf";
+	if (!w.write(path))
+		std::abort();
+	return path;
+}
+
+void test_speculative_external_multislot_batch_and_prefix()
+{
+	ScopedTempFile target_tmp(write_qwen3_tiny(20271u, "topo_spec_batch_t"));
+	ScopedTempFile draft_tmp(write_qwen3_tiny(20272u, "topo_spec_batch_d"));
+
+	std::vector<std::vector<int32_t>> prompts(3u, std::vector<int32_t>(40u));
+	for (uint32_t i = 0u; i < 32u; i++) {
+		const int32_t tok = static_cast<int32_t>(3u + (i % 35u));
+		for (uint32_t r = 0u; r < 3u; r++)
+			prompts[r][i] = tok;
+	}
+	for (uint32_t r = 0u; r < 3u; r++) {
+		for (uint32_t i = 32u; i < 40u; i++)
+			prompts[r][i] = static_cast<int32_t>(4u + ((i + r * 7u) % 35u));
+	}
+	constexpr uint32_t kGen = 6u;
+
+	/* Reference SingleCpu outputs */
+	std::vector<std::vector<int32_t>> ref_ids(3u);
+	{
+		EngineOptions ro{};
+		ro.mode = ExecMode::SingleCpu;
+		ro.model_path = target_tmp.path;
+		ro.first_gpu = GpuChoice::Cpu;
+		ro.context_len = 64u;
+		ro.prefill_chunk = 32u;
+		ro.temperature = 0.0f;
+		ro.max_batch_size = 1u;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine ref_eng;
+		std::string err;
+		CHECK(ref_eng.init(ro, &err) == 0, err.c_str());
+		for (uint32_t r = 0u; r < 3u; r++) {
+			RunStats st{};
+			CHECK(ref_eng.generate(prompts[r], kGen, st, nullptr, &err) == 0,
+			      err.c_str());
+			ref_ids[r] = std::move(st.generated_ids);
+		}
+		ref_eng.shutdown();
+	}
+
+	/*
+	 * Multi-slot Speculative + External: secondary_ is a 1-slot 64-token (4-block)
+	 * non-growable pool, while primary_ is 128-token (8-block) growable. Request 0 fills
+	 * 3 of 4 blocks on secondary_ (leaving 1 free block on secondary_); requests 1 & 2
+	 * arrive while request 0 is decoding and share 32 tokens (2 blocks) on primary_.
+	 * Batch admission & prefix sharing must ignore solo-only secondary_ so primary_
+	 * neither loop-grows nor starves, and slot_id >= 1 cleanly reclaims on finish.
+	 */
+	EngineOptions so{};
+	so.mode = ExecMode::Speculative;
+	so.draft_mode = DraftMode::External;
+	so.model_path = target_tmp.path;
+	so.draft_model_path = draft_tmp.path;
+	so.target_gpu = GpuChoice::Cpu;
+	so.draft_gpu = GpuChoice::Cpu;
+	so.context_len = 64u;
+	so.kv_pool_tokens = 128u;
+	so.kv_pool_grow = true;
+	so.prefill_chunk = 64u;
+	so.draft_tokens = 2u;
+	so.temperature = 0.0f;
+	so.max_batch_size = 3u;
+	so.prefix_cache_slots = 4u;
+	so.prefix_cache_mb = 8u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(so, &err) == 0, err.c_str());
+	const uint32_t init_pri_blocks = eng.kv_pool_stats().pool.total_blocks;
+	CHECK(init_pri_blocks == 8u, "Speculative+External primary starts at 8 blocks");
+
+	std::vector<std::vector<int32_t>> got_ids(3u);
+	std::vector<uint32_t> cached_toks(3u, 0u);
+	std::vector<int> rcs(3u, -1);
+	uint32_t done = 0u;
+
+	auto submit_req = [&](uint32_t idx) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompts[idx];
+		item.req.max_tokens = kGen;
+		item.on_done = [&, idx](int rc, const RunStats &st, const std::string &) {
+			rcs[idx] = rc;
+			got_ids[idx] = st.generated_ids;
+			cached_toks[idx] = st.cached_prompt_tokens;
+			done++;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit spec-ext req");
+	};
+
+	submit_req(0u);
+	/* Step until request 0 completes prefill (now Decoding in solo spec, holding 3/4 draft blocks). */
+	for (int step = 0; step < 8 && eng.batch_status().decoding_slots == 0u; step++)
+		CHECK(eng.step_batch(&err), err.c_str());
+	CHECK(eng.batch_status().decoding_slots == 1u, "slot 0 entered decoding");
+
+	submit_req(1u);
+	submit_req(2u);
+	/* First step_batch admits slots 1 and 2 via batch_kv_holders() without stalling or growing primary_. */
+	CHECK(eng.step_batch(&err), err.c_str());
+	CHECK(eng.batch_status().active_slots == 3u, "requests 1 & 2 admitted concurrently without "
+	                                             "clamping to 1-slot External draft pool");
+	CHECK(eng.kv_pool_stats().pool.total_blocks == init_pri_blocks,
+	      "primary KV pool did not spuriously grow during multi-slot Speculative+External "
+	      "admission");
+
+	while (done < 3u) {
+		if (!eng.step_batch(&err))
+			break;
+	}
+	CHECK(done == 3u, "all 3 Speculative+External batch requests completed");
+	for (uint32_t r = 0u; r < 3u; r++) {
+		CHECK(rcs[r] == 0, "Speculative+External req rc == 0");
+		CHECK(got_ids[r] == ref_ids[r], "Speculative+External batch greedy parity");
+	}
+	CHECK(cached_toks[1] >= 32u && cached_toks[2] >= 32u,
+	      "batched Speculative+External requests hit primary CoW/prefix cache");
+	CHECK(eng.kv_pool_stats().pool.total_blocks == init_pri_blocks,
+	      "primary KV pool stayed at initial 8 blocks with zero runaway grow");
+
+	uint32_t tot = 0u, mx = 0u, av = 0u;
+	CHECK(eng.debug_kv_block_bounds(tot, mx, av) && av == tot,
+	      "Speculative+External KV bounds return clean after multi-slot batch");
+
+	eng.shutdown();
+	std::printf("[PASS] test_speculative_external_multislot_batch_and_prefix\n");
+}
+
+void test_shutdown_reclaims_active_kv_blocks()
+{
+	ScopedTempFile model_tmp(write_qwen3_tiny(20273u, "topo_shutdown_reclaim"));
+
+	/* 1. SingleCpu active slot shutdown reclaims KV blocks before on_done / ~ExecState finishes. */
+	{
+		EngineOptions o{};
+		o.mode = ExecMode::SingleCpu;
+		o.model_path = model_tmp.path;
+		o.first_gpu = GpuChoice::Cpu;
+		o.context_len = 64u;
+		o.prefill_chunk = 32u;
+		o.temperature = 0.0f;
+		o.max_batch_size = 2u;
+		o.prefix_cache_slots = 0u;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(o, &err) == 0, err.c_str());
+
+		bool cb_called = false;
+		uint32_t used_in_cb = UINT32_MAX;
+		BatchSubmitItem item{};
+		item.req.prompt_ids.assign(24u, 7);
+		item.req.max_tokens = 16u;
+		item.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			cb_called = true;
+			used_in_cb = eng.kv_pool_stats().pool.used_blocks;
+			CHECK(rc == 0 && st.cancelled, "active slot cancelled cleanly on shutdown");
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit active shutdown req");
+		CHECK(eng.step_batch(&err), "step active slot before shutdown");
+		CHECK(eng.kv_pool_stats().pool.used_blocks > 0u,
+		      "active slot holds KV blocks prior to shutdown");
+
+		eng.shutdown();
+		CHECK(cb_called, "on_done fired during shutdown sweep_cancelled()");
+		CHECK(used_in_cb == 0u,
+		      "shutdown reclaimed active KV blocks BEFORE on_done and topology_.reset()");
+	}
+
+	/* 2. PrefillDecode mid-RemotePrefilling shutdown drains worker, resets ring, and reclaims KV. */
+	{
+		EngineOptions o{};
+		o.mode = ExecMode::PrefillDecode;
+		o.model_path = model_tmp.path;
+		o.prefill_gpu = GpuChoice::Cpu;
+		o.decode_gpu = GpuChoice::Cpu;
+		o.wire_f32 = true;
+		o.context_len = 64u;
+		o.prefill_chunk = 4u;
+		o.pd_min_prompt_tokens = 4u;
+		o.temperature = 0.0f;
+		o.max_batch_size = 2u;
+		o.prefix_cache_slots = 0u;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(o, &err) == 0, err.c_str());
+
+		bool cb_called = false;
+		uint32_t used_in_cb = UINT32_MAX;
+		BatchSubmitItem item{};
+		item.req.prompt_ids.assign(24u, 9);
+		item.req.max_tokens = 8u;
+		item.on_done = [&](int, const RunStats &st, const std::string &) {
+			cb_called = true;
+			used_in_cb = eng.kv_pool_stats().pool.used_blocks;
+			CHECK(st.cancelled,
+			      "PrefillDecode active slot marked cancelled on shutdown");
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit PD shutdown req");
+		CHECK(eng.step_batch(&err), "step PD slot into RemotePrefilling");
+
+		eng.shutdown();
+		CHECK(cb_called, "PrefillDecode on_done fired on shutdown");
+		CHECK(used_in_cb == 0u,
+		      "PrefillDecode shutdown reclaimed secondary KV blocks cleanly");
+	}
+
+	std::printf("[PASS] test_shutdown_reclaims_active_kv_blocks\n");
+}
+
+void test_debug_swap_backend_after_expert_split()
+{
+	ScopedTempFile model_tmp(test_synth::write_cycle_model(20274u, 8u, false, "topo_swap_es"));
+	EngineOptions o{};
+	o.mode = ExecMode::ExpertSplit;
+	o.model_path = model_tmp.path;
+	o.first_gpu = GpuChoice::Cpu;
+	o.second_gpu = GpuChoice::Cpu;
+	o.expert_ratio = 0.5f;
+	o.wire_f32 = true;
+	o.context_len = 64u;
+	o.prefill_chunk = 8u;
+	o.temperature = 0.0f;
+	o.max_batch_size = 2u;
+	o.prefix_cache_slots = 0u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(o, &err) == 0, err.c_str());
+
+	const std::vector<int32_t> prompt = {5, 6, 7, 8, 9, 10};
+	RunStats st1{};
+	CHECK(eng.generate(prompt, 8u, st1, nullptr, &err) == 0, err.c_str());
+
+	/* Swap secondary_ and primary_ out and back after ew_thread_ was active: must join worker
+	 * and refresh TopologyRunner + LoRA caches without UAF under ASan. */
+	auto old_sec = eng.debug_swap_secondary_backend(nullptr);
+	CHECK(old_sec != nullptr, "swapped out secondary backend after ExpertSplit run");
+	CHECK(eng.debug_swap_secondary_backend(std::move(old_sec)) == nullptr,
+	      "restored secondary backend");
+
+	auto old_pri = eng.debug_swap_primary_backend(nullptr);
+	CHECK(old_pri != nullptr, "swapped out primary backend after ExpertSplit run");
+	CHECK(eng.debug_swap_primary_backend(std::move(old_pri)) == nullptr,
+	      "restored primary backend");
+
+	RunStats st2{};
+	CHECK(eng.generate(prompt, 8u, st2, nullptr, &err) == 0, err.c_str());
+	CHECK(st2.generated_ids == st1.generated_ids,
+	      "ExpertSplit post-swap generation matches pre-swap greedy tokens");
+
+	eng.shutdown();
+	std::printf("[PASS] test_debug_swap_backend_after_expert_split\n");
+}
+
 } /* namespace */
 
 int main()
@@ -350,6 +686,9 @@ int main()
 	test_resolve_kv_holders_matrix();
 	test_speculative_external_kv_bounds_consistency();
 	test_topology_cpu_parity_matrix();
+	test_speculative_external_multislot_batch_and_prefix();
+	test_shutdown_reclaims_active_kv_blocks();
+	test_debug_swap_backend_after_expert_split();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_scheduler_topology: %d FAILURES\n", g_fails);

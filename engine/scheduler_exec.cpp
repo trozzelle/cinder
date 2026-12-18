@@ -865,6 +865,11 @@ struct DualGpuEngine::ExecState : public TopologyHost {
 	uint32_t min_avail_kv_blocks() const;
 	uint32_t min_total_kv_blocks() const;
 	uint32_t min_max_kv_blocks() const;
+	uint32_t min_avail_kv_blocks_for_batch() const;
+	uint32_t min_total_kv_blocks_for_batch() const;
+	uint32_t min_max_kv_blocks_for_batch() const;
+	void prepare_backend_swap();
+	void finish_backend_swap();
 	bool pending_empty() const;
 	bool is_solo_spec_ready(bool has_external_waiters, bool require_decoding = true) const;
 	bool should_stop_slot(const SlotCtx &slot, int32_t tok_id, bool check_context) const;
@@ -1169,11 +1174,25 @@ DualGpuEngine::ExecState::ExecState(DualGpuEngine &engine, uint32_t max_slots)
 DualGpuEngine::ExecState::~ExecState()
 {
 	cancel_all();
-	if (topology_) {
+	if (topology_)
 		topology_->shutdown_workers_and_rings();
-		topology_.reset();
-	}
 	sweep_cancelled();
+	topology_.reset();
+}
+
+void DualGpuEngine::ExecState::prepare_backend_swap()
+{
+	if (topology_)
+		topology_->shutdown_workers_and_rings();
+}
+
+void DualGpuEngine::ExecState::finish_backend_swap()
+{
+	topology_ = create_topology_runner(eng_.opts_.mode, *this);
+	primary_lora_valid_ = false;
+	secondary_lora_valid_ = false;
+	applied_primary_loras_.clear();
+	applied_secondary_loras_.clear();
 }
 
 void DualGpuEngine::ExecState::add_slot_handoff_stats(uint32_t slot_id, double us, uint64_t count)
@@ -1535,7 +1554,7 @@ uint32_t DualGpuEngine::ExecState::count_shared_prefix_blocks(const int32_t *tok
 {
 	if (!token_ids || max_tokens < kKvBlockSize || !topology_)
 		return 0u;
-	const KvHolderSet kvh = topology_->kv_holders();
+	const KvHolderSet kvh = topology_->kv_holders().batch_kv_holders();
 	bool have = false;
 	uint32_t min_active_shared = 0u;
 
@@ -1563,11 +1582,11 @@ uint32_t DualGpuEngine::ExecState::count_shared_prefix_blocks(const int32_t *tok
 	return have ? min_active_shared : 0u;
 }
 
-uint32_t DualGpuEngine::ExecState::min_total_kv_blocks() const
+namespace
 {
-	if (!topology_)
-		return 0u;
-	const KvHolderSet kvh = topology_->kv_holders();
+
+uint32_t min_total_kv_blocks_in(const KvHolderSet &kvh)
+{
 	uint32_t min_tot = 0u;
 	for (uint32_t i = 0u; i < kvh.count; ++i) {
 		if (!kvh.holders[i])
@@ -1580,11 +1599,8 @@ uint32_t DualGpuEngine::ExecState::min_total_kv_blocks() const
 	return min_tot;
 }
 
-uint32_t DualGpuEngine::ExecState::min_max_kv_blocks() const
+uint32_t min_max_kv_blocks_in(const KvHolderSet &kvh)
 {
-	if (!topology_)
-		return 0u;
-	const KvHolderSet kvh = topology_->kv_holders();
 	uint32_t min_cap = 0u;
 	for (uint32_t i = 0u; i < kvh.count; ++i) {
 		if (!kvh.holders[i])
@@ -1598,11 +1614,8 @@ uint32_t DualGpuEngine::ExecState::min_max_kv_blocks() const
 	return min_cap;
 }
 
-uint32_t DualGpuEngine::ExecState::min_avail_kv_blocks() const
+uint32_t min_avail_kv_blocks_in(const KvHolderSet &kvh)
 {
-	if (!topology_)
-		return 0u;
-	const KvHolderSet kvh = topology_->kv_holders();
 	bool have = false;
 	uint32_t min_av = 0u;
 	for (uint32_t i = 0u; i < kvh.count; ++i) {
@@ -1616,6 +1629,38 @@ uint32_t DualGpuEngine::ExecState::min_avail_kv_blocks() const
 		}
 	}
 	return have ? min_av : 0u;
+}
+
+} /* namespace */
+
+uint32_t DualGpuEngine::ExecState::min_total_kv_blocks() const
+{
+	return topology_ ? min_total_kv_blocks_in(topology_->kv_holders()) : 0u;
+}
+
+uint32_t DualGpuEngine::ExecState::min_max_kv_blocks() const
+{
+	return topology_ ? min_max_kv_blocks_in(topology_->kv_holders()) : 0u;
+}
+
+uint32_t DualGpuEngine::ExecState::min_avail_kv_blocks() const
+{
+	return topology_ ? min_avail_kv_blocks_in(topology_->kv_holders()) : 0u;
+}
+
+uint32_t DualGpuEngine::ExecState::min_total_kv_blocks_for_batch() const
+{
+	return topology_ ? min_total_kv_blocks_in(topology_->kv_holders().batch_kv_holders()) : 0u;
+}
+
+uint32_t DualGpuEngine::ExecState::min_max_kv_blocks_for_batch() const
+{
+	return topology_ ? min_max_kv_blocks_in(topology_->kv_holders().batch_kv_holders()) : 0u;
+}
+
+uint32_t DualGpuEngine::ExecState::min_avail_kv_blocks_for_batch() const
+{
+	return topology_ ? min_avail_kv_blocks_in(topology_->kv_holders().batch_kv_holders()) : 0u;
 }
 
 bool DualGpuEngine::ExecState::has_work() const
@@ -1762,6 +1807,11 @@ void DualGpuEngine::ExecState::transition_slot0_from_spec(SlotCtx &slot)
 	if (!slot.speculative_eligible)
 		return;
 	disable_spec_history_mode(slot);
+	if (eng_.opts_.mode == ExecMode::Speculative &&
+	    eng_.opts_.draft_mode == DraftMode::External && eng_.secondary_ &&
+	    eng_.secondary_->bind_thread() == 0) {
+		eng_.secondary_->reset_slot(0u);
+	}
 	slot.speculative_eligible = false;
 	spec_mode_active_.store(false, std::memory_order_relaxed);
 }
@@ -2004,7 +2054,7 @@ void DualGpuEngine::ExecState::finish_slot(uint32_t slot_id, int rc, const std::
 
 	/* Immediately reclaim paged KV blocks so they return to Free/Warm without delay */
 	if (topology_) {
-		const KvHolderSet kvh = topology_->kv_holders();
+		const KvHolderSet kvh = topology_->kv_holders().batch_kv_holders();
 		for (uint32_t i = 0u; i < kvh.count; ++i) {
 			if (kvh.holders[i] && kvh.holders[i]->bind_thread() == 0)
 				kvh.holders[i]->reset_slot(slot_id);
@@ -2375,7 +2425,8 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 				: (pri_has_kv ? (pinned_pri >> kKvBlockShift)
 		                              : (sec_has_kv ? (pinned_sec >> kKvBlockShift) : 0u));
 		const uint32_t unpinned = (need_blks > pinned_min) ? (need_blks - pinned_min) : 1u;
-		const uint32_t avail_blks = min_avail_kv_blocks();
+		const uint32_t avail_blks =
+			solo_spec ? min_avail_kv_blocks() : min_avail_kv_blocks_for_batch();
 		const uint32_t deficit = (unpinned > avail_blks) ? (unpinned - avail_blks) : 1u;
 		if (try_grow_kv_pool(deficit) == 0)
 			rrc = restore_once();
@@ -2710,7 +2761,7 @@ int DualGpuEngine::ExecState::reserve_or_preempt(const BatchItem *items,
 			if (req_blks > cur_blks)
 				need_extra += (req_blks - cur_blks);
 		}
-		const uint32_t avail = min_avail_kv_blocks();
+		const uint32_t avail = min_avail_kv_blocks_for_batch();
 		const uint32_t deficit = (need_extra > avail) ? (need_extra - avail) : 1u;
 		if (try_grow_kv_pool(deficit) == 0) {
 			if (pd_decode) {
@@ -2799,7 +2850,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 		return false;
 
 	auto &pre = *preempted_.front();
-	const uint32_t total_blks   = min_total_kv_blocks();
+	const uint32_t total_blks = min_total_kv_blocks_for_batch();
 	const uint32_t active_now   = count_active_slots();
 	const uint32_t restore_blks = KvBlockPool::blocks_for_tokens(pre.pos);
 	const uint32_t prompt_blks  = KvBlockPool::blocks_for_tokens(
@@ -2815,7 +2866,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 		shared_blks = count_shared_prefix_blocks(pre.processed.data(), full_limit);
 	const uint32_t unshared_target = (target_blks > shared_blks) ? (target_blks - shared_blks) : 0u;
 	const uint32_t need_blks       = unshared_target + kDecodeHeadroomBlocks;
-	const uint32_t avail_blks      = min_avail_kv_blocks();
+	const uint32_t avail_blks = min_avail_kv_blocks_for_batch();
 	const uint32_t uncommitted     = count_uncommitted_prefill_blocks();
 	const uint32_t eff_avail       = (avail_blks > uncommitted) ? (avail_blks - uncommitted) : 0u;
 
@@ -2829,7 +2880,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 			maybe_prefetch_preempted();
 			return false;
 		}
-		const uint32_t new_avail = min_avail_kv_blocks();
+		const uint32_t new_avail = min_avail_kv_blocks_for_batch();
 		const uint32_t new_eff = (new_avail > uncommitted) ? (new_avail - uncommitted) : 0u;
 		if (new_eff < need_blks) {
 			maybe_prefetch_preempted();
@@ -2944,7 +2995,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 			                                            : 0u));
 			const uint32_t unpinned =
 				(restore_blks > pinned_min) ? (restore_blks - pinned_min) : 1u;
-			const uint32_t cur_avail = min_avail_kv_blocks();
+			const uint32_t cur_avail = min_avail_kv_blocks_for_batch();
 			const uint32_t deficit =
 				(unpinned > cur_avail) ? (unpinned - cur_avail) : 1u;
 			if (try_grow_kv_pool(deficit) == 0)
@@ -3072,9 +3123,12 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 			continue;
 		}
 
-		const uint32_t max_blks = min_max_kv_blocks();
 		const uint32_t prior_active = count_active_slots();
-		const uint32_t avail_blks   = min_avail_kv_blocks();
+		const bool use_batch_bounds = (max_slots_ >= 2u || prior_active > 0u);
+		const uint32_t max_blks =
+			use_batch_bounds ? min_max_kv_blocks_for_batch() : min_max_kv_blocks();
+		const uint32_t avail_blks = (prior_active > 0u) ? min_avail_kv_blocks_for_batch()
+		                                                : min_avail_kv_blocks();
 		const uint32_t uncommitted  = count_uncommitted_prefill_blocks();
 		const uint32_t eff_avail    = (avail_blks > uncommitted) ? (avail_blks - uncommitted) : 0u;
 		const bool is_hybrid        = is_slot_hybrid(/*solo_spec=*/false);
@@ -6247,9 +6301,14 @@ DualGpuEngine::debug_swap_primary_backend(std::unique_ptr<ComputeBackend> be)
 {
 	if (exec_has_work())
 		return be;
+	if (exec_)
+		exec_->prepare_backend_swap();
 	std::unique_ptr<ComputeBackend> prev = std::move(primary_);
 	primary_ = std::move(be);
 	rebuild_spec_drafter();
+	if (exec_)
+		exec_->finish_backend_swap();
+	refresh_kv_pool_stats();
 	return prev;
 }
 
@@ -6258,9 +6317,14 @@ DualGpuEngine::debug_swap_secondary_backend(std::unique_ptr<ComputeBackend> be)
 {
 	if (exec_has_work())
 		return be;
+	if (exec_)
+		exec_->prepare_backend_swap();
 	std::unique_ptr<ComputeBackend> prev = std::move(secondary_);
 	secondary_ = std::move(be);
 	rebuild_spec_drafter();
+	if (exec_)
+		exec_->finish_backend_swap();
+	refresh_kv_pool_stats();
 	return prev;
 }
 
