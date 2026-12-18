@@ -4,6 +4,7 @@
 ENGINE_STORE_NAMES := \
 	json \
 	net_socket \
+	http_transport \
 	gguf \
 	gguf_writer \
 	ggml_dequant \
