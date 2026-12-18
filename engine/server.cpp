@@ -4190,6 +4190,10 @@ void CinderServer::worker_loop()
 				const uint64_t dur_us = static_cast<uint64_t>(
 					std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
 				record_job_metrics(st, dur_us);
+				/* Refresh active_requests_ before releasing the client so an
+				 * immediate /v1/status or /metrics poll does not see a stale count. */
+				active_requests_.store(engine_.batch_status().active_slots,
+				                       std::memory_order_release);
 				{
 					std::lock_guard<std::mutex> jlk(job->mu);
 					job->stats = st;
@@ -4445,7 +4449,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	const char *reg = (p == Phase::Ready || p == Phase::Dormant || p == Phase::Unloading) ? "ready" :
 			  (p == Phase::Loading) ? "loading" :
 			  (p == Phase::Stopping) ? "stopping" : "failed";
-	uint64_t active = active_requests_.load(std::memory_order_relaxed);
+	uint64_t active = active_requests_.load(std::memory_order_acquire);
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
@@ -4620,7 +4624,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 
 std::string CinderServer::format_metrics(bool engine_resident) const
 {
-	uint64_t active = active_requests_.load(std::memory_order_relaxed);
+	uint64_t active = active_requests_.load(std::memory_order_acquire);
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);

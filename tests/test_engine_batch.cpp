@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +51,16 @@ int g_fails = 0;
 		return;                                                   \
 	}                                                                 \
 } while (0)
+
+template <typename Pred>
+void step_batch_until(DualGpuEngine &eng, std::string &err, Pred &&pred,
+                      uint32_t timeout_ms = 30000u)
+{
+	const auto deadline =
+		std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (!pred() && std::chrono::steady_clock::now() < deadline)
+		(void)eng.step_batch(&err);
+}
 
 class ScopedTempFile {
 public:
@@ -4163,38 +4174,38 @@ void test_unified_prefill_decode_step_and_busy_guard(bool cpu_only)
 			4u; /* enabled in PrefillDecode; pd_min_prompt_tokens == 0 forces offload */
 		opts.max_batch_size = 4u;
 
+		/* Declare callback-captured state before eng so eng unwinds first on early return. */
+		RunStats pd_short{}, pd_long{};
+		bool done = false;
+		int done_rc = -1;
 		DualGpuEngine eng;
 		CHECK(eng.init(opts, &err) == 0, err.c_str());
 		CHECK(eng.max_batch_slots() == 4u, "PrefillDecode must honor max_batch_size");
 		auto run_via_step = [&](const std::vector<int32_t> &prompt, RunStats &out_st) {
-			bool done = false;
-			int done_rc = -1;
+			done = false;
+			done_rc = -1;
 			BatchSubmitItem item{};
 			item.req.prompt_ids = prompt;
 			item.req.max_tokens = 5u;
 			item.on_done = [&](int rc, const RunStats &st, const std::string &e) {
 				done_rc = rc;
-				out_st  = st;
+				out_st = st;
 				if (rc != 0)
 					err = e;
 				done = true;
 			};
-			CHECK(eng.submit_batch_request(std::move(item)) == 0, "PrefillDecode submit");
+			CHECK(eng.submit_batch_request(std::move(item)) == 0,
+			      "PrefillDecode submit");
 			/* generate() must reject with -EBUSY while batch work is queued/active */
 			RunStats busy_st{};
 			CHECK(eng.generate(prompt, 1u, busy_st, nullptr, &err) == -EBUSY,
 			      "generate() must return -EBUSY while batch work is active");
-			uint32_t steps = 0u;
-			while (!done && steps < 64u) {
-				(void)eng.step_batch(&err);
-				steps++;
-			}
+			step_batch_until(eng, err, [&]() { return done; });
 			CHECK(done && done_rc == 0, err.c_str());
 			CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
 			      "PrefillDecode step_batch must release all KV blocks on completion");
 		};
 
-		RunStats pd_short{}, pd_long{};
 		run_via_step(short_prompt, pd_short);
 		run_via_step(long_prompt, pd_long);
 		CHECK(pd_short.generated_ids == ref_short.generated_ids,
@@ -5127,15 +5138,15 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		opts.prefix_cache_slots = 0u;
 		opts.pd_min_prompt_tokens = 0u;
 
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
-
 		RunStats st_dec{}, st_long{};
 		bool done_dec = false, done_long = false;
 		int rc_dec = -1, rc_long = -1;
 		uint32_t dec_toks = 0u, long_toks = 0u;
 		uint32_t dec_advanced_during_remote_pf = 0u;
 		bool submitted_long = false;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
 
 		BatchSubmitItem item_dec{};
 		item_dec.req.prompt_ids = p_dec;
@@ -5150,7 +5161,8 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		};
 		CHECK(eng.submit_batch_request(std::move(item_dec)) == 0, "submit dec");
 
-		for (uint32_t step = 0u; step < 512u && !(done_dec && done_long); step++) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (!(done_dec && done_long) && std::chrono::steady_clock::now() < deadline) {
 			if (!submitted_long && dec_toks >= 1u) {
 				BatchSubmitItem item_long{};
 				item_long.req.prompt_ids = p_long;
@@ -5210,14 +5222,14 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		opts.prefix_cache_slots = 0u;
 		opts.pd_min_prompt_tokens = 0u;
 
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
-
 		std::atomic<bool> cancel_p1{false};
 		RunStats st0{}, st1{}, st2{};
 		bool d0 = false, d1 = false, d2 = false;
 		int rc0 = -1, rc1 = -1, rc2 = -1;
 		uint32_t toks0 = 0u;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
 
 		BatchSubmitItem it0{};
 		it0.req.prompt_ids = p0;
@@ -5232,8 +5244,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		};
 		CHECK(eng.submit_batch_request(std::move(it0)) == 0, "submit p0");
 		/* Advance p0 into Decoding */
-		for (uint32_t i = 0; i < 64u && toks0 == 0u; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return toks0 >= 1u; });
 		CHECK(toks0 >= 1u, "p0 entered Decoding");
 
 		BatchSubmitItem it1{};
@@ -5252,8 +5263,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		(void)eng.step_batch(&err);
 		cancel_p1.store(true, std::memory_order_release);
 
-		for (uint32_t i = 0; i < 512u && !(d0 && d1); i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return d0 && d1; });
 		CHECK(d0 && rc0 == 0 && st0.generated_ids == ref0.generated_ids,
 		      "slot 0 unaffected by slot 1 mid-prefill cancel");
 		CHECK(d1 && rc1 == 0 && st1.cancelled, "slot 1 finished cleanly as cancelled");
@@ -5270,8 +5280,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 			d2 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it2)) == 0, "submit p2");
-		for (uint32_t i = 0; i < 256u && !d2; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return d2; });
 		CHECK(d2 && rc2 == 0 && st2.generated_ids == ref2.generated_ids,
 		      "follow-up request after mid-prefill cancel matches SingleCpu");
 		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
@@ -5316,11 +5325,11 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		opts.prefix_cache_slots = 0u;
 		opts.pd_min_prompt_tokens = 0u;
 
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
 		std::vector<RunStats> got(4u);
 		std::vector<bool> done(4u, false);
 		std::vector<int> rcs(4u, -1);
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
 		for (uint32_t r = 0u; r < 4u; r++) {
 			BatchSubmitItem it{};
 			it.req.prompt_ids = prompts[r];
@@ -5334,11 +5343,8 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 			};
 			CHECK(eng.submit_batch_request(std::move(it)) == 0, "submit tight-pool PD");
 		}
-		for (uint32_t step = 0u; step < 2048u; step++) {
-			if (done[0] && done[1] && done[2] && done[3])
-				break;
-			(void)eng.step_batch(&err);
-		}
+		step_batch_until(eng, err,
+		                 [&]() { return done[0] && done[1] && done[2] && done[3]; });
 		for (uint32_t r = 0u; r < 4u; r++) {
 			CHECK(done[r] && rcs[r] == 0, err.c_str());
 			CHECK(got[r].generated_ids == refs[r].generated_ids,
@@ -5395,13 +5401,13 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		opts.prefix_cache_mb = 32u;
 		opts.pd_min_prompt_tokens =
 			24u; /* p_dec (16 < 24) takes local bypass; p_rem (48 >= 24) remote */
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
-
 		bool d0 = false, d1 = false;
 		int rc0 = -1, rc1 = -1;
 		uint32_t t0 = 0u;
 		RunStats st0{}, st1{};
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
 		BatchSubmitItem it0{};
 		it0.req.prompt_ids = p_dec;
 		it0.req.max_tokens = 48u;
@@ -5415,8 +5421,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 			d0 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it0)) == 0, "submit p_dec");
-		for (uint32_t i = 0; i < 32u && t0 == 0u; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return t0 >= 1u; });
 		CHECK(t0 >= 1u, "p_dec entered Decoding via local bypass");
 		CHECK(eng.prefix_cache_stats().misses == 1u,
 		      "short-prompt local bypass must record exactly 1 prefix-cache miss");
@@ -5432,8 +5437,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 			d1 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it1)) == 0, "submit p_rem");
-		for (uint32_t step = 0; step < 1024u && !(d0 && d1); step++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return d0 && d1; });
 		CHECK(d0 && rc0 == 0 && st0.generated_ids == ref_dec.generated_ids,
 		      "decoding slot alongside cold RemotePrefilling slot must preempt+resume "
 		      "without truncation");
@@ -5597,14 +5601,20 @@ void test_prefill_accel_bypass_prefix_cancel()
 		opts.prefix_cache_slots = 0u;
 		opts.pd_min_prompt_tokens = 0u;
 
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
-
-		/* First: true overlap proof (dec_p decoding while ext_p remote prefilling) */
 		bool d0 = false, d1 = false;
 		int rc0 = -1, rc1 = -1;
 		uint32_t toks0 = 0u, toks1 = 0u, overlap_toks0 = 0u;
 		RunStats st0{}, st1{};
+		std::atomic<bool> cancel_flag{false};
+		bool dc0 = false, dc1 = false, dc2 = false;
+		int rcc0 = -1, rcc1 = -1, rcc2 = -1;
+		uint32_t tc0 = 0u;
+		RunStats stc0{}, stc1{}, stc2{};
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		/* First: true overlap proof (dec_p decoding while ext_p remote prefilling) */
 		BatchSubmitItem it0{};
 		it0.req.prompt_ids = dec_p;
 		it0.req.max_tokens = 12u;
@@ -5621,8 +5631,7 @@ void test_prefill_accel_bypass_prefix_cancel()
 			d0 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it0)) == 0, "PA submit dec_p");
-		for (uint32_t i = 0; i < 64u && toks0 == 0u; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return toks0 >= 1u; });
 		CHECK(toks0 >= 1u, "PA dec_p entered Decoding");
 		overlap_toks0 = 0u;
 
@@ -5638,8 +5647,7 @@ void test_prefill_accel_bypass_prefix_cancel()
 			d1 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it1)) == 0, "PA submit ext_p");
-		for (uint32_t i = 0; i < 512u && !(d0 && d1); i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return d0 && d1; });
 		CHECK(d0 && rc0 == 0 && st0.generated_ids == ref_dec.generated_ids,
 		      "PA overlapped dec_p parity");
 		CHECK(d1 && rc1 == 0 && st1.generated_ids == ref_ext.generated_ids,
@@ -5648,11 +5656,6 @@ void test_prefill_accel_bypass_prefix_cancel()
 		      "PA active decode must advance while slot 1 is RemotePrefilling");
 
 		/* Second: mid-prefill cancellation isolation + follow-up recovery */
-		std::atomic<bool> cancel_flag{false};
-		bool dc0 = false, dc1 = false, dc2 = false;
-		int rcc0 = -1, rcc1 = -1, rcc2 = -1;
-		uint32_t tc0 = 0u;
-		RunStats stc0{}, stc1{}, stc2{};
 		BatchSubmitItem ci0{};
 		ci0.req.prompt_ids = dec_p;
 		ci0.req.max_tokens = 12u;
@@ -5666,8 +5669,8 @@ void test_prefill_accel_bypass_prefix_cancel()
 		};
 		CHECK(eng.submit_batch_request(std::move(ci0)) == 0,
 		      "PA cancel test submit slot 0");
-		for (uint32_t i = 0; i < 64u && tc0 == 0u; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return tc0 >= 1u; });
+		CHECK(tc0 >= 1u, "PA cancel test slot 0 entered Decoding");
 		BatchSubmitItem ci1{};
 		ci1.req.prompt_ids = cancel_p;
 		ci1.req.max_tokens = 4u;
@@ -5683,8 +5686,7 @@ void test_prefill_accel_bypass_prefix_cancel()
 		      "PA cancel test submit slot 1");
 		(void)eng.step_batch(&err);
 		cancel_flag.store(true, std::memory_order_release);
-		for (uint32_t i = 0; i < 512u && !(dc0 && dc1); i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return dc0 && dc1; });
 		CHECK(dc0 && rcc0 == 0 && stc0.generated_ids == ref_dec.generated_ids,
 		      "PA slot 0 unaffected by mid-prefill cancel");
 		CHECK(dc1 && rcc1 == 0 && stc1.cancelled, "PA slot 1 cancelled cleanly");
@@ -5700,8 +5702,7 @@ void test_prefill_accel_bypass_prefix_cancel()
 			dc2 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(ci2)) == 0, "PA post-cancel submit");
-		for (uint32_t i = 0; i < 512u && !dc2; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return dc2; });
 		CHECK(dc2 && rcc2 == 0 && stc2.generated_ids == ref_cold.generated_ids,
 		      "PA post-cancel follow-up matches SingleCpu");
 		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "PA released all KV blocks");
