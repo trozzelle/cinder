@@ -117,10 +117,11 @@ void print_usage(const char *prog)
 		"                              layer-split | expert-split | speculative | "
 		"prefill-decode | prefill-accel\n"
 		"  --auto-policy <policy>      hip-first | metal-first | unified-first | "
-		"metal-only | prefill-first\n"
-		"  --auto-disagg                 allow auto-fit to upgrade to calibration-gated "
-		"prefill-decode / prefill-accel\n"
+		"metal-only | prefill-first | cuda-first\n"
 		"                              (default: $CINDER_AUTO_POLICY or hip-first)\n"
+		"  --auto-disagg / --no-auto-disagg\n"
+		"                              allow auto-fit to upgrade to calibration-gated "
+		"prefill-decode / prefill-accel\n"
 		"  --estimate-only             Print preflight memory/placement plan and exit (0 "
 		"fits, 3 no fit)\n"
 		"  --json                      Format --estimate-only output as JSON\n"
@@ -515,12 +516,6 @@ int main(int argc, char **argv)
 		FitRequest freq;
 		if (frc == 0)
 			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
-		if (frc == 0 && sopts.engine.isq.is_auto && !sopts.engine.auto_mode &&
-		    sopts.engine.mode == ExecMode::SingleCuda) {
-			ferr = "--weights auto is not supported for single-cuda; "
-			       "specify an explicit scheme (e.g. --weights q8_0 or --weights mlx4)";
-			frc = -ENOTSUP;
-		}
 		if (frc != 0) {
 			std::fprintf(stderr, "Error: %s\n", ferr.empty() ? std::strerror(-frc) : ferr.c_str());
 			return 1;
@@ -530,7 +525,16 @@ int main(int argc, char **argv)
 		uint64_t hip_free   = 0u;
 		if (fit_request_needs_hip(freq))
 			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
-		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
+		HardwareProfile hw =
+			detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
+		if (fit_request_needs_cuda(freq)) {
+			std::vector<ExternalGpuInfo> cuda_devs;
+			if (probe_cuda_devices(cuda_devs, sopts.engine.cuda_lib_path) == 0) {
+				for (auto &d : cuda_devs)
+					hw.external_gpus.push_back(std::move(d));
+			}
+		}
+		enforce_single_egpu_gate(hw, freq.policy, /*allow_multi_egpu=*/false);
 		if (sopts.engine.isq.is_auto) {
 			IsqScheme resolved = IsqScheme::None;
 			frc = resolve_auto_isq_scheme(*store, cfg, hw, freq, sopts.engine.isq,

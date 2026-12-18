@@ -398,11 +398,11 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	if (arg == "--auto-policy") {
 		const char *v = require_arg("--auto-policy");
 		if (!v || !parse_auto_policy(v, opts.auto_policy)) {
-			std::fprintf(
-				stderr,
-				"Error: invalid --auto-policy '%s' (expected "
-				"hip-first|metal-first|unified-first|metal-only|prefill-first)\n",
-				v ? v : "");
+			std::fprintf(stderr,
+			             "Error: invalid --auto-policy '%s' (expected "
+			             "hip-first|metal-first|unified-first|metal-only|prefill-first|"
+			             "cuda-first)\n",
+			             v ? v : "");
 			return -1;
 		}
 		return 1;

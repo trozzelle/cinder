@@ -1160,7 +1160,6 @@ namespace
 /* Two-stage scaling: 0.875 * GiB gives 28.0 for 32 GiB; resolve_hip_budget_bytes then applies its 0.90 * 1e9
  * usable share, preserving the exact legacy 32 GiB split. */
 /* Share of the reported HIP VRAM an auto budget claims, and the budget used when the runtime reports none. */
-constexpr double kHipAutoBudgetShare   = 0.875;
 constexpr float  kHipFallbackBudgetGb  = 28.0f;
 constexpr float  kCudaFallbackBudgetGb = 21.0f;
 
@@ -1744,23 +1743,14 @@ static_assert(static_cast<uint32_t>(FitExecMode::LayerSplit)    == static_cast<u
 static_assert(static_cast<uint32_t>(FitExecMode::Speculative)   == static_cast<uint32_t>(ExecMode::Speculative));
 static_assert(static_cast<uint32_t>(FitExecMode::PrefillDecode) == static_cast<uint32_t>(ExecMode::PrefillDecode));
 static_assert(static_cast<uint32_t>(FitExecMode::ExpertSplit)   == static_cast<uint32_t>(ExecMode::ExpertSplit));
+static_assert(static_cast<uint32_t>(FitExecMode::SingleCuda) ==
+              static_cast<uint32_t>(ExecMode::SingleCuda));
 static_assert(static_cast<uint32_t>(FitExecMode::PrefillAccel) ==
               static_cast<uint32_t>(ExecMode::PrefillAccel));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<uint32_t>(GpuChoice::Cpu));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
-
-float resolve_auto_discrete_budget_gb(float requested_gb,
-				      uint64_t total_vram_bytes,
-				      float fallback_gb)
-{
-	if (requested_gb > 0.0f)
-		return requested_gb;
-	if (total_vram_bytes == 0u)
-		return fallback_gb;
-	return static_cast<float>(static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0) *
-				  kHipAutoBudgetShare);
-}
+static_assert(static_cast<uint32_t>(FitGpuChoice::Cuda) == static_cast<uint32_t>(GpuChoice::Cuda));
 
 float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
 {
@@ -1768,7 +1758,7 @@ float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_byt
 }
 float resolve_auto_cuda_budget_gb(float requested_gb, uint64_t cuda_total_vram_bytes)
 {
-	return resolve_auto_discrete_budget_gb(requested_gb, cuda_total_vram_bytes, kCudaFallbackBudgetGb);
+	return fit_resolve_auto_cuda_budget_gb(requested_gb, cuda_total_vram_bytes);
 }
 
 uint64_t resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes)
@@ -2916,13 +2906,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	/* Load-time in-situ quantization (--weights auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4). */
 	if (opts_.isq.active()) {
 		if (opts_.isq.is_auto) {
-			if (!opts_.auto_mode && opts_.mode == ExecMode::SingleCuda) {
-				set_err(err, "--weights auto is not supported for single-cuda; "
-				             "specify an explicit scheme (e.g. --weights q8_0 or "
-				             "--weights mlx4)");
-				shutdown();
-				return -ENOTSUP;
-			}
 			FitRequest freq;
 			rc = build_engine_fit_request(opts_, *store_, cfg_, freq, err);
 			if (rc != 0) {
@@ -2948,8 +2931,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (fit_request_needs_hip(freq))
 				hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total,
 				                                  hip_free);
-			const HardwareProfile hw =
+			HardwareProfile hw =
 				detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
+			if (fit_request_needs_cuda(freq)) {
+				std::vector<ExternalGpuInfo> cuda_devs;
+				if (probe_cuda_devices(cuda_devs, opts_.cuda_lib_path) == 0) {
+					for (auto &d : cuda_devs)
+						hw.external_gpus.push_back(std::move(d));
+				}
+			}
+			enforce_single_egpu_gate(hw, freq.policy, /*allow_multi_egpu=*/false);
 			IsqScheme resolved = IsqScheme::None;
 			rc = resolve_auto_isq_scheme(*store_, cfg_, hw, freq, opts_.isq, resolved,
 			                             nullptr, opts_.state_format,
@@ -3028,7 +3019,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		uint64_t hip_free  = 0u;
 		if (fit_request_needs_hip(freq))
 			hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total, hip_free);
-		const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
+		HardwareProfile hw =
+			detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
+		if (fit_request_needs_cuda(freq)) {
+			std::vector<ExternalGpuInfo> cuda_devs;
+			if (probe_cuda_devices(cuda_devs, opts_.cuda_lib_path) == 0) {
+				for (auto &d : cuda_devs)
+					hw.external_gpus.push_back(std::move(d));
+			}
+		}
+		enforce_single_egpu_gate(hw, freq.policy, /*allow_multi_egpu=*/false);
 		const FitPlan plan = plan_model_fit(fp, hw, freq);
 		if (opts_.auto_mode || plan.fits)
 			fit_reason_ = plan.reason;

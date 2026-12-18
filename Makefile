@@ -1548,6 +1548,7 @@ ASAN_CPU_ARGS_test_engine_eagle3_hip        := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_kv_grow_hip       := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib
 ASAN_CPU_ARGS_test_engine_moe_cache_hip     := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib
 ASAN_CPU_ARGS_test_engine_cuda_mock         := ./$(ASAN_DIR)/test_mock_cuda.dylib
+ASAN_CPU_ARGS_test_model_fit                := ./$(ASAN_DIR)/test_mock_cuda.dylib
 
 asan-cpu-run-test_engine_parity-spec-ext:      $(ASAN_DIR)/test_engine_parity
 asan-cpu-run-test_engine_parity-spec-mtp:      $(ASAN_DIR)/test_engine_parity
@@ -1573,6 +1574,7 @@ asan-cpu-run-test_engine_eagle3_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)
 asan-cpu-run-test_engine_kv_grow_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_cuda.dylib
 asan-cpu-run-test_engine_moe_cache_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_cuda.dylib
 asan-cpu-run-test_engine_cuda_mock: $(ASAN_DIR)/test_mock_cuda.dylib
+asan-cpu-run-test_model_fit: $(ASAN_DIR)/test_mock_cuda.dylib
 
 $(addprefix asan-cpu-run-,$(ASAN_CPU_UNSHARDED_NAMES)): asan-cpu-run-%: $(ASAN_DIR)/%
 
@@ -3665,8 +3667,8 @@ build/test_model_fit: tests/test_model_fit.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(C
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) $^ -lpthread -o $@
 	@echo "Built $@"
-test-model-fit: build/test_model_fit
-	./build/test_model_fit
+test-model-fit: build/test_model_fit build/test_mock_cuda.dylib
+	./build/test_model_fit ./build/test_mock_cuda.dylib
 
 build/test_cinder_http_client: tests/test_cinder_http_client.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/net_socket.o
 	@mkdir -p build

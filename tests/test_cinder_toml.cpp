@@ -732,7 +732,7 @@ void test_router_config_syntax_and_types()
 			    "2: 'load_wait_timeout' must be a duration string (off, 90s, 10m, 1.5h) or an integer number of seconds");
 	expect_config_error(fx, "[router]\nauto_policy = \"sideways\"\n", -EINVAL,
 	                    "2: 'auto_policy' must be one of hip-first, metal-first, "
-	                    "unified-first, metal-only, prefill-first");
+	                    "unified-first, metal-only, prefill-first, cuda-first");
 	expect_config_error(fx, "[router]\nidle_tll = \"10m\"\n", -EINVAL, "2: unknown key 'idle_tll' in [router]");
 	expect_config_error(fx, "\n\nextra = 1\n", -EINVAL,
 			    "3: unknown top-level key 'extra' (expected [router] and [[models]])");
@@ -751,8 +751,8 @@ void test_router_config_syntax_and_types()
 	expect_config_error(fx, one_model + "aliases = [1]\n", -EINVAL, "4: 'aliases' must be an array of strings");
 	expect_config_error(
 		fx, one_model + "mode = \"turbo\"\n", -EINVAL,
-		"4: 'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, "
-		"expert-split, speculative, prefill-decode or prefill-accel");
+		"4: 'mode' must be auto, single-cpu, single-metal, single-hip, single-cuda, "
+		"layer-split, expert-split, speculative, prefill-decode or prefill-accel");
 	{
 		RouterConfig pa_cfg;
 		std::string pa_err;
@@ -765,7 +765,8 @@ void test_router_config_syntax_and_types()
 	}
 	expect_config_error(fx, one_model + "kv_type = \"f32\"\n", -EINVAL,
 			    "4: 'kv_type' must be f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3");
-	expect_config_error(fx, one_model + "first_gpu = \"tpu\"\n", -EINVAL, "4: 'first_gpu' must be cpu, metal or hip");
+	expect_config_error(fx, one_model + "first_gpu = \"tpu\"\n", -EINVAL,
+	                    "4: 'first_gpu' must be cpu, metal, hip or cuda");
 	expect_config_error(fx, one_model + "draft_mode = \"x\"\n", -EINVAL,
 	                    "4: 'draft_mode' must be external, mtp, dflash2 or eagle3");
 	expect_config_error(fx, one_model + "draft_mode = \"dflash2\"\n", -EINVAL,
@@ -778,7 +779,7 @@ void test_router_config_syntax_and_types()
 			    "4: 'reasoning_format' must be auto, deepseek or none");
 	expect_config_error(fx, one_model + "auto_policy = \"x\"\n", -EINVAL,
 	                    "4: 'auto_policy' must be one of hip-first, metal-first, "
-	                    "unified-first, metal-only, prefill-first");
+	                    "unified-first, metal-only, prefill-first, cuda-first");
 	expect_config_error(fx, one_model + "context_len = -1\n", -EINVAL,
 			    "4: 'context_len' must be \"auto\" or an integer between 1 and 4294967295");
 	expect_config_error(fx, one_model + "max_batch_size = 17\n", -EINVAL,
