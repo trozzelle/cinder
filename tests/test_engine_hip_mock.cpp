@@ -15970,8 +15970,12 @@ void test_hip_kv_recurrent_compression(const std::string &mock_lib_path,
 			auto hip_bad = create_hip_backend(mock_lib_path, hsaco_path);
 			CHECK(hip_bad != nullptr);
 			CHECK(hip_bad->load_model(g_bad, c_bad, 0u, c_bad.n_layers, true, true) == 0);
-			CHECK(hip_bad->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, KvCacheType::TQ4, KvCacheType::TQ4}) == -EINVAL);
-			CHECK(hip_bad->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, KvCacheType::TQ3, KvCacheType::TQ3}) == -EINVAL);
+			CHECK(hip_bad->alloc_state_paged(KvPoolConfig{
+				      64u, 2u, 64u, KvCacheType::TQ4, KvCacheType::TQ4}) ==
+			      -ENOTSUP);
+			CHECK(hip_bad->alloc_state_paged(KvPoolConfig{
+				      64u, 2u, 64u, KvCacheType::TQ3, KvCacheType::TQ3}) ==
+			      -ENOTSUP);
 		}
 
 		MlaGgufSpec spec;
