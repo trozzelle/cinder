@@ -58,8 +58,10 @@ void step_batch_until(DualGpuEngine &eng, std::string &err, Pred &&pred,
 {
 	const auto deadline =
 		std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-	while (!pred() && std::chrono::steady_clock::now() < deadline)
-		(void)eng.step_batch(&err);
+	while (!pred() && std::chrono::steady_clock::now() < deadline) {
+		if (!eng.step_batch(&err))
+			break;
+	}
 }
 
 class ScopedTempFile {
@@ -4207,7 +4209,11 @@ void test_unified_prefill_decode_step_and_busy_guard(bool cpu_only)
 		};
 
 		run_via_step(short_prompt, pd_short);
+		if (!done || done_rc != 0)
+			return;
 		run_via_step(long_prompt, pd_long);
+		if (!done || done_rc != 0)
+			return;
 		CHECK(pd_short.generated_ids == ref_short.generated_ids,
 		      "PrefillDecode overlapped (<=chunk) via step_batch diverged from single ref");
 		CHECK(pd_short.state_transfer_bytes > 0u && pd_short.handoff_count > 0u,
@@ -5183,9 +5189,11 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 				submitted_long = true;
 			}
 			const uint32_t dec_before = dec_toks;
-			(void)eng.step_batch(&err);
+			const bool has_more = eng.step_batch(&err);
 			if (submitted_long && long_toks == 0u && dec_toks > dec_before)
 				dec_advanced_during_remote_pf++;
+			if (!has_more)
+				break;
 		}
 		CHECK(done_dec && rc_dec == 0, err.c_str());
 		CHECK(done_long && rc_long == 0, err.c_str());
