@@ -1273,8 +1273,15 @@ McpToolResult tool_speak(const CtxPtr &c, const JsonValue &args)
 		                          " byte inline limit; pass 'output_path' to save it to a "
 		                          "file instead");
 	}
+	/* Redact metadata before attaching locally base64-encoded binary audio so short
+	 * base64-alphabet API keys cannot corrupt the audio payload while server replies
+	 * remain fully scrubbed everywhere. */
+	redact_json(*c, out);
 	out["audio_base64"] = base64_encode(audio);
-	return tool_json(*c, std::move(out));
+	McpToolResult res;
+	res.text = json_stringify(out);
+	res.structured = std::move(out);
+	return res;
 }
 
 McpToolResult tool_load_model(const CtxPtr &c, const JsonValue &args)
@@ -1290,13 +1297,23 @@ McpToolResult tool_load_model(const CtxPtr &c, const JsonValue &args)
 	HttpResult r = do_post_json(*c, "/v1/models/load", body, c->opts.timeout_ms);
 	std::string endpoint = "/v1/models/load";
 	if (is_route_missing(r)) {
-		/* Single-model cinder-serve: an empty generate with keep_alive -1 wakes the model. */
+		/* Single-model cinder-serve: an empty generate with keep_alive -1 wakes a causal
+		 * model; encoder-only (embedding/rerank) servers reject /api/generate with 400,
+		 * so fall back to /api/embed with empty input and keep_alive -1. */
 		JsonValue gen = JsonValue::make_object();
 		gen["model"] = model;
 		gen["prompt"] = "";
 		gen["keep_alive"] = static_cast<int64_t>(-1);
 		endpoint = "/api/generate";
 		r = do_post_json(*c, endpoint, gen, c->opts.timeout_ms);
+		if (r.rc == 0 && r.resp.status == 400) {
+			JsonValue emb = JsonValue::make_object();
+			emb["model"] = model;
+			emb["input"] = JsonValue::make_array();
+			emb["keep_alive"] = static_cast<int64_t>(-1);
+			endpoint = "/api/embed";
+			r = do_post_json(*c, endpoint, emb, c->opts.timeout_ms);
+		}
 	}
 	if (!r.ok())
 		return tool_error(*c, call_error(*c, endpoint, r));
@@ -1822,7 +1839,11 @@ void register_cinder_mcp_server(McpServer &server, const InstallPaths &paths,
 	add_tool(server, c, "cinder_rerank", kDescRerank, schema_rerank(), false, tool_rerank);
 	add_tool(server, c, "cinder_transcribe", kDescTranscribe, schema_transcribe(), false,
 	         tool_transcribe);
-	add_tool(server, c, "cinder_speak", kDescSpeak, schema_speak(), false, tool_speak);
+	/* Outside --read-only, cinder_speak can overwrite regular files via output_path, so
+	 * advertise accurate mutating/destructive hints; under --read-only, output_path is
+	 * refused and the tool stays listed as strictly read-only. */
+	add_tool(server, c, "cinder_speak", kDescSpeak, schema_speak(), !c->read_only, tool_speak,
+	         /*destructive=*/!c->read_only, /*open_world=*/false);
 	add_tool(server, c, "cinder_load_model", kDescLoad, schema_load_model(), true,
 	         tool_load_model);
 	add_tool(server, c, "cinder_unload_model", kDescUnload, schema_unload_model(), true,

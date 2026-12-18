@@ -582,6 +582,36 @@ void test_registration_surface()
 	};
 	assert(names == expect);
 
+	/* Verify speak/unload/pull annotations reflect read-write vs --read-only accurately. */
+	for (const JsonValue &t : at(at(tl, "result"), "tools").as_array()) {
+		const std::string &n = at(t, "name").as_string();
+		const JsonValue &a = at(t, "annotations");
+		if (n == "cinder_speak") {
+			assert(!at(a, "readOnlyHint").as_bool(true));
+			assert(at(a, "destructiveHint").as_bool(false));
+		} else if (n == "cinder_unload_model") {
+			assert(!at(a, "readOnlyHint").as_bool(true));
+			assert(at(a, "destructiveHint").as_bool(false));
+		} else if (n == "cinder_pull_model") {
+			assert(!at(a, "readOnlyHint").as_bool(true));
+			assert(at(a, "openWorldHint").as_bool(false));
+		}
+	}
+	{
+		Fixture ro(/*read_only=*/true);
+		const JsonValue rtl = ro.rpc("tools/list");
+		bool saw_speak = false;
+		for (const JsonValue &t : at(at(rtl, "result"), "tools").as_array()) {
+			if (at(t, "name").as_string() == "cinder_speak") {
+				saw_speak = true;
+				const JsonValue &a = at(t, "annotations");
+				assert(at(a, "readOnlyHint").as_bool(false));
+				assert(!at(a, "destructiveHint").as_bool(true));
+			}
+		}
+		assert(saw_speak);
+	}
+
 	const JsonValue rl = f.rpc("resources/list");
 	std::set<std::string> uris;
 	for (const JsonValue &r : at(at(rl, "result"), "resources").as_array())
@@ -1412,6 +1442,35 @@ void test_load_and_unload_tools()
 	assert(at(gb, "keep_alive").as_int() == -1);
 	assert(at(r.structured, "endpoint").as_string() == "/api/generate");
 
+	/* Single-model encoder-only server: /api/generate returns 400 -> fallback to /api/embed. */
+	f.route = make_route([](const Call &c, HttpResponse &out) {
+		if (c.path == "/api/generate")
+			reply(out, 400, R"({"error":"model does not support text generation"})");
+		else if (c.path == "/api/embed")
+			reply(out, 200, R"({"model":"bge","embeddings":[]})");
+		else
+			reply(out, 404, R"({"error":"not found"})");
+		return 0;
+	});
+	f.calls.clear();
+	r = f.call("cinder_load_model", R"({"model":"bge"})");
+	assert(!r.is_error && f.calls.size() == 3u);
+	assert(f.calls[0].path == "/v1/models/load" && f.calls[1].path == "/api/generate" &&
+	       f.calls[2].path == "/api/embed");
+	const JsonValue eb = must_parse(f.calls[2].body);
+	assert(at(eb, "model").as_string() == "bge" && at(eb, "input").is_array() &&
+	       at(eb, "input").as_array().empty() && at(eb, "keep_alive").as_int() == -1);
+	assert(at(r.structured, "endpoint").as_string() == "/api/embed");
+
+	/* Restore single-model route for unload checks. */
+	f.route = make_route([](const Call &c, HttpResponse &out) {
+		if (c.path == "/v1/memory/release")
+			reply(out, 200, R"({"status":"released"})");
+		else
+			reply(out, 404, R"({"error":"not found"})");
+		return 0;
+	});
+
 	f.calls.clear();
 	r = f.call("cinder_unload_model", R"({"model":"solo"})");
 	assert(!r.is_error && f.calls.size() == 2u);
@@ -1733,6 +1792,23 @@ void test_api_key_never_echoed()
 		const JsonValue rd =
 			f.rpc("resources/read", std::string("{\"uri\":\"") + uri + "\"}");
 		assert(!contains_anywhere(rd, key));
+	}
+
+	/* Short base64-alphabet API keys must NOT corrupt locally base64-encoded audio_base64. */
+	{
+		const std::string short_key = "UklG"; /* base64 prefix of "RIFF" */
+		Fixture sf(false, short_key);
+		const std::string wav("RIFF\x24\x00\x00\x00WAVE", 12u);
+		sf.route = make_route([&](const Call &c, HttpResponse &out) {
+			assert(c.bearer == short_key);
+			reply(out, 200, wav);
+			return 0;
+		});
+		const ToolOut sr = sf.call("cinder_speak", R"({"text":"hello"})");
+		assert(!sr.is_error);
+		const std::string b64 = at(sr.structured, "audio_base64").as_string();
+		assert(b64.rfind("UklG", 0u) == 0u);
+		assert(b64.find("[redacted]") == std::string::npos);
 	}
 
 	/* Transport errors that mention the key are scrubbed too. */
