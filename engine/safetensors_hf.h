@@ -111,10 +111,10 @@ int sf_materialize_direct(const SafetensorsHfArchive &archive, const Safetensors
                           const TensorView &tv, std::vector<uint8_t> &out,
                           std::string *err = nullptr);
 
-bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::string &canon,
-                                           const SafetensorsTensorEntry &entry,
-                                           SfCommonTransform &out_kind, TensorView &out_tv,
-                                           std::string *err = nullptr);
+int sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::string &canon,
+                                          const SafetensorsTensorEntry &entry,
+                                          SfCommonTransform &out_kind, TensorView &out_tv,
+                                          std::string *err = nullptr);
 
 int sf_concat_stacked_experts_bytes(const std::vector<std::vector<uint8_t>> &slices,
                                     std::vector<uint8_t> &out, std::string *err = nullptr);

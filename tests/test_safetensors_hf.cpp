@@ -252,7 +252,7 @@ void test_classify_common_unquantized()
 		const auto e =
 			make_entry("model.layers.0.linear_attn.A_log", PlaneDtype::F32, {8u});
 		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.ssm_a", e, kind, tv,
-		                                             &err));
+		                                             &err) == 0);
 		assert(kind == SfCommonTransform::NegExpF32);
 		assert(tv.type == GgmlType::F32 && tv.ndims == 1u && tv.dims[0] == 8u);
 		assert(tv.nbytes == 32u && tv.bundle.n_planes == 0u);
@@ -262,33 +262,33 @@ void test_classify_common_unquantized()
 	{
 		const auto e1 = make_entry("conv", PlaneDtype::BF16, {4u, 1u, 3u});
 		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.ssm_conv1d.weight", e1,
-		                                             kind, tv, &err));
+		                                             kind, tv, &err) == 0);
 		assert(kind == SfCommonTransform::CastF32);
 		assert(tv.type == GgmlType::F32 && tv.ndims == 2u);
 		assert(tv.dims[0] == 3u && tv.dims[1] == 4u && tv.nbytes == 48u);
 
 		const auto e2 = make_entry("shortconv", PlaneDtype::F16, {4u, 3u, 1u});
 		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.shortconv.conv.weight", e2,
-		                                             kind, tv, &err));
+		                                             kind, tv, &err) == 0);
 		assert(kind == SfCommonTransform::CastF32);
 		assert(tv.dims[0] == 3u && tv.dims[1] == 4u && tv.nbytes == 48u);
 
 		const auto e2d = make_entry("conv2d", PlaneDtype::F32, {4u, 3u});
 		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.ssm_conv1d.weight", e2d,
-		                                             kind, tv, &err));
+		                                             kind, tv, &err) == 0);
 		assert(kind == SfCommonTransform::CastF32);
 		assert(tv.dims[0] == 3u && tv.dims[1] == 4u && tv.nbytes == 48u);
 
 		const auto bad3d = make_entry("bad_conv", PlaneDtype::F32, {4u, 2u, 3u});
-		assert(!sf_classify_common_unquantized_tensor(cfg, "blk.0.ssm_conv1d.weight", bad3d,
-		                                              kind, tv, &err));
+		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.ssm_conv1d.weight", bad3d,
+		                                             kind, tv, &err) == -EINVAL);
 	}
 
 	/* 3. Zero-centered norms vs standard norms */
 	{
 		const auto e = make_entry("norm", PlaneDtype::BF16, {16u});
 		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.attn_norm.weight", e, kind,
-		                                             tv, &err));
+		                                             tv, &err) == 0);
 		assert(kind == SfCommonTransform::NormAddOneF32);
 		assert(tv.type == GgmlType::F32 && tv.ndims == 1u && tv.dims[0] == 16u &&
 		       tv.nbytes == 64u);
@@ -296,7 +296,7 @@ void test_classify_common_unquantized()
 		ModelConfig llama_cfg{};
 		llama_cfg.arch = ArchKind::Llama;
 		assert(sf_classify_common_unquantized_tensor(llama_cfg, "blk.0.attn_norm.weight", e,
-		                                             kind, tv, &err));
+		                                             kind, tv, &err) == 0);
 		assert(kind == SfCommonTransform::Direct);
 		assert(tv.type == GgmlType::BF16 && tv.nbytes == 32u && tv.bundle.n_planes == 1u);
 	}
@@ -305,7 +305,7 @@ void test_classify_common_unquantized()
 	for (const char *cname : {"blk.0.ssm_dt.bias", "blk.0.ssm_norm.weight", "blk.0.ssm_d",
 	                          "blk.0.ssm_conv1d.bias", "blk.0.shortconv.conv.bias"}) {
 		const auto e = make_entry(cname, PlaneDtype::BF16, {8u});
-		assert(sf_classify_common_unquantized_tensor(cfg, cname, e, kind, tv, &err));
+		assert(sf_classify_common_unquantized_tensor(cfg, cname, e, kind, tv, &err) == 0);
 		assert(kind == SfCommonTransform::CastF32);
 		assert(tv.type == GgmlType::F32 && tv.ndims == 1u && tv.dims[0] == 8u &&
 		       tv.nbytes == 32u);
@@ -316,7 +316,7 @@ void test_classify_common_unquantized()
 		const auto pe =
 			make_entry("v.patch_embed.weight", PlaneDtype::F16, {4u, 3u, 2u, 2u});
 		assert(sf_classify_common_unquantized_tensor(cfg, "vision.patch_embed.weight", pe,
-		                                             kind, tv, &err));
+		                                             kind, tv, &err) == 0);
 		assert(kind == SfCommonTransform::Direct);
 		assert(tv.type == GgmlType::F16 && tv.ndims == 2u);
 		assert(tv.dims[0] == 12u && tv.dims[1] == 4u);
@@ -324,7 +324,7 @@ void test_classify_common_unquantized()
 
 		const auto pos = make_entry("v.pos_embed.weight", PlaneDtype::BF16, {2u, 4u, 8u});
 		assert(sf_classify_common_unquantized_tensor(cfg, "vision.pos_embed.weight", pos,
-		                                             kind, tv, &err));
+		                                             kind, tv, &err) == 0);
 		assert(kind == SfCommonTransform::Direct);
 		assert(tv.type == GgmlType::BF16 && tv.ndims == 2u);
 		assert(tv.dims[0] == 8u && tv.dims[1] == 8u);
@@ -339,24 +339,32 @@ void test_classify_common_unquantized()
 		scalar.data = dummy.data();
 		scalar.nbytes = 4u;
 		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.layer_scalar", scalar,
-		                                             kind, tv, &err));
+		                                             kind, tv, &err) == 0);
 		assert(kind == SfCommonTransform::Direct);
 		assert(tv.ndims == 1u && tv.dims[0] == 1u && tv.nbytes == 4u);
 
 		const auto mat = make_entry("w", PlaneDtype::F16, {6u, 10u});
 		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.attn_q.weight", mat, kind,
-		                                             tv, &err));
+		                                             tv, &err) == 0);
 		assert(kind == SfCommonTransform::Direct);
 		assert(tv.type == GgmlType::F16 && tv.ndims == 2u);
 		assert(tv.dims[0] == 10u && tv.dims[1] == 6u);
 		assert(tv.bundle.n_planes == 1u && tv.bundle.planes[0].nbytes == mat.nbytes);
 	}
 
-	/* 7. Unsupported dtype returns false */
+	/* 7. Distinct -EINVAL vs -ENOTSUP error contracts */
 	{
+		const auto bad_ssm = make_entry("bad_ssm_a", PlaneDtype::U8, {8u});
+		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.ssm_a", bad_ssm, kind, tv,
+		                                             &err) == -EINVAL);
+
+		const auto bad_rank = make_entry("bad_norm_rank", PlaneDtype::F32, {4u, 4u});
+		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.attn_norm.weight",
+		                                             bad_rank, kind, tv, &err) == -EINVAL);
+
 		const auto u8 = make_entry("qweight", PlaneDtype::U8, {4u, 4u});
-		assert(!sf_classify_common_unquantized_tensor(cfg, "blk.0.attn_q.weight", u8, kind,
-		                                              tv, &err));
+		assert(sf_classify_common_unquantized_tensor(cfg, "blk.0.attn_q.weight", u8, kind,
+		                                             tv, &err) == -ENOTSUP);
 	}
 
 	std::printf("  [PASS] sf_classify_common_unquantized_tensor\n");
@@ -433,7 +441,7 @@ void test_mmap_archive_roundtrip()
 	SfCommonTransform kind{};
 	TensorView tv{};
 	assert(sf_classify_common_unquantized_tensor(archive.config(), "output_norm.weight",
-	                                             it_norm->second, kind, tv, &err));
+	                                             it_norm->second, kind, tv, &err) == 0);
 	assert(kind == SfCommonTransform::NormAddOneF32);
 	std::vector<uint8_t> norm_out;
 	assert(sf_apply_f32_transform(archive, it_norm->second, kind, norm_out, &err) == 0);
@@ -445,7 +453,7 @@ void test_mmap_archive_roundtrip()
 
 	TensorView emb_tv{};
 	assert(sf_classify_common_unquantized_tensor(archive.config(), "token_embd.weight",
-	                                             it_emb->second, kind, emb_tv, &err));
+	                                             it_emb->second, kind, emb_tv, &err) == 0);
 	assert(kind == SfCommonTransform::Direct);
 	std::vector<uint8_t> emb_out;
 	assert(sf_materialize_direct(archive, it_emb->second, emb_tv, emb_out, &err) == 0);

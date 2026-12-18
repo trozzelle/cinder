@@ -81,21 +81,21 @@ bool is_1d_ssm_cast_tensor(const std::string &canon)
 	       ends_with(canon, ".shortconv.conv.bias");
 }
 
-bool set_f32_1d_view(const SafetensorsTensorEntry &entry, const std::string &canon,
-                     SfCommonTransform kind, const char *label, SfCommonTransform &out_kind,
-                     TensorView &out_tv, std::string *err)
+int set_f32_1d_view(const SafetensorsTensorEntry &entry, const std::string &canon,
+                    SfCommonTransform kind, const char *label, SfCommonTransform &out_kind,
+                    TensorView &out_tv, std::string *err)
 {
 	if (entry.shape.size() != 1u) {
 		set_err(err,
 		        std::string("unexpected ") + label + " rank on '" + entry.raw_name + "'");
-		return false;
+		return -EINVAL;
 	}
 	uint64_t nb = 0u;
 	if (!checked_mul_u64(entry.shape[0], 4u, nb) ||
 	    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
 		set_err(err,
 		        std::string(label) + " byte size overflow on '" + entry.raw_name + "'");
-		return false;
+		return -EINVAL;
 	}
 	out_kind = kind;
 	out_tv = TensorView{};
@@ -105,7 +105,7 @@ bool set_f32_1d_view(const SafetensorsTensorEntry &entry, const std::string &can
 	out_tv.dims[0] = entry.shape[0];
 	out_tv.nbytes = static_cast<size_t>(nb);
 	out_tv.data = entry.data;
-	return true;
+	return 0;
 }
 
 } /* namespace */
@@ -515,10 +515,10 @@ int sf_materialize_direct(const SafetensorsHfArchive &archive, const Safetensors
 	return 0;
 }
 
-bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::string &canon,
-                                           const SafetensorsTensorEntry &entry,
-                                           SfCommonTransform &out_kind, TensorView &out_tv,
-                                           std::string *err)
+int sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::string &canon,
+                                          const SafetensorsTensorEntry &entry,
+                                          SfCommonTransform &out_kind, TensorView &out_tv,
+                                          std::string *err)
 {
 	const bool is_ssm_a = ends_with(canon, ".ssm_a");
 	const bool is_conv1d = ends_with(canon, ".ssm_conv1d.weight") ||
@@ -530,7 +530,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 	    !plane_dtype_is_float(entry.dtype)) {
 		set_err(err, "unsupported non-float dtype on transformed tensor '" +
 		                     entry.raw_name + "'");
-		return false;
+		return -EINVAL;
 	}
 
 	if (is_ssm_a) {
@@ -540,7 +540,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 	if (is_conv1d) {
 		if (entry.shape.size() < 2u || entry.shape.size() > 3u) {
 			set_err(err, "unexpected conv1d shape on '" + entry.raw_name + "'");
-			return false;
+			return -EINVAL;
 		}
 		const uint64_t C = entry.shape[0];
 		uint64_t K = 0u;
@@ -552,7 +552,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 			} else {
 				set_err(err, "3D conv1d weight must have a singleton dim on '" +
 				                     entry.raw_name + "'");
-				return false;
+				return -EINVAL;
 			}
 		} else {
 			K = entry.shape[1];
@@ -561,7 +561,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 		if (!checked_mul_u64(K, C, kc) || !checked_mul_u64(kc, 4u, nb) ||
 		    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
 			set_err(err, "conv1d byte size overflow on '" + entry.raw_name + "'");
-			return false;
+			return -EINVAL;
 		}
 		out_kind = SfCommonTransform::CastF32;
 		out_tv = TensorView{};
@@ -572,7 +572,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 		out_tv.dims[1] = C;
 		out_tv.nbytes = static_cast<size_t>(nb);
 		out_tv.data = entry.data;
-		return true;
+		return 0;
 	}
 	if (is_zero_norm) {
 		return set_f32_1d_view(entry, canon, SfCommonTransform::NormAddOneF32, "RMSNorm",
@@ -592,7 +592,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 		gt = GgmlType::BF16;
 	else {
 		set_err(err, "unsupported unquantized dtype on '" + entry.raw_name + "'");
-		return false;
+		return -ENOTSUP;
 	}
 
 	out_kind = SfCommonTransform::Direct;
@@ -606,7 +606,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 			if (!checked_mul_u64(in_flat, entry.shape[i], in_flat)) {
 				set_err(err, "vision.patch_embed.weight dim overflow on '" +
 				                     entry.raw_name + "'");
-				return false;
+				return -EINVAL;
 			}
 		}
 		out_tv.ndims = 2u;
@@ -617,7 +617,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 		if (!checked_mul_u64(entry.shape[0], entry.shape[1], rows)) {
 			set_err(err,
 			        "vision.pos_embed.weight dim overflow on '" + entry.raw_name + "'");
-			return false;
+			return -EINVAL;
 		}
 		out_tv.ndims = 2u;
 		out_tv.dims[0] = entry.shape[2];
@@ -633,7 +633,7 @@ bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::st
 	out_tv.data = entry.data;
 	out_tv.nbytes = entry.nbytes;
 	out_tv.bundle = weight_bundle_from_tensor_view(out_tv);
-	return true;
+	return 0;
 }
 
 int sf_concat_stacked_experts_bytes(const std::vector<std::vector<uint8_t>> &slices,
