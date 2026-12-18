@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace cinder::http
@@ -54,6 +55,12 @@ std::string_view trim_ows(std::string_view s)
 {
 	while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
 		s.remove_prefix(1u);
+	while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+		s.remove_suffix(1u);
+	return s;
+}
+std::string_view trim_trailing_ows(std::string_view s)
+{
 	while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
 		s.remove_suffix(1u);
 	return s;
@@ -790,8 +797,9 @@ IncrementalChunkDecoder::Status IncrementalChunkDecoder::feed(std::string_view d
 				return Status::Error;
 			}
 			const size_t semi = line.find(';');
-			const std::string_view hex_sv = trim_ows(
-				semi == std::string_view::npos ? line : line.substr(0u, semi));
+			const std::string_view raw_size =
+				semi == std::string_view::npos ? line : line.substr(0u, semi);
+			const std::string_view hex_sv = trim_trailing_ows(raw_size);
 			size_t chunk_len = 0u;
 			bool overflow = false;
 			if (!parse_strict_size_t_hex(hex_sv, chunk_len, overflow)) {
@@ -1040,6 +1048,11 @@ void SseFrameParser::flush(const std::function<bool(const SseEvent &)> &on_event
 		dispatch_event(on_event);
 }
 
+size_t SseFrameParser::pending_bytes() const
+{
+	return line_buf_.size() + cur_.event.size() + cur_.data.size() + cur_.id.size();
+}
+
 bool send_all_fd(int fd, const void *data, size_t len, int timeout_ms,
                  const volatile sig_atomic_t *cancel_flag)
 {
@@ -1084,11 +1097,40 @@ bool send_all_fd(int fd, const void *data, size_t len, int timeout_ms,
 	send_flags |= MSG_NOSIGNAL;
 #endif
 
+	int stall_timeout_ms = -1;
+	if (timeout_ms < 0) {
+		struct timeval tv{};
+		socklen_t tvlen = sizeof(tv);
+		if (::getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &tvlen) == 0 && tv.tv_sec >= 0 &&
+		    tv.tv_usec >= 0 && (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+			constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+			constexpr int64_t kMaxSec = kMaxInt / 1000;
+			int64_t ms = 0;
+			if (tv.tv_sec >= kMaxSec) {
+				ms = kMaxInt;
+			} else {
+				ms = static_cast<int64_t>(tv.tv_sec) * 1000 +
+				     static_cast<int64_t>(tv.tv_usec) / 1000 +
+				     ((tv.tv_usec % 1000) != 0 ? 1 : 0);
+				if (ms > kMaxInt)
+					ms = kMaxInt;
+			}
+			if (ms < 1)
+				ms = 1;
+			stall_timeout_ms = static_cast<int>(ms);
+		}
+	}
+
 	const auto *p = static_cast<const uint8_t *>(data);
-	const bool has_deadline = (timeout_ms >= 0);
-	const Clock::time_point deadline =
-		has_deadline ? (Clock::now() + std::chrono::milliseconds(timeout_ms))
-			     : Clock::time_point{};
+	const bool has_total_deadline = (timeout_ms >= 0);
+	const bool has_stall_deadline = (!has_total_deadline && stall_timeout_ms >= 0);
+	const bool has_deadline = has_total_deadline || has_stall_deadline;
+	Clock::time_point deadline =
+		has_total_deadline
+			? (Clock::now() + std::chrono::milliseconds(timeout_ms))
+			: (has_stall_deadline
+	                           ? (Clock::now() + std::chrono::milliseconds(stall_timeout_ms))
+	                           : Clock::time_point{});
 	size_t off = 0u;
 	while (off < len) {
 		if (cancel_flag && *cancel_flag)
@@ -1108,6 +1150,8 @@ bool send_all_fd(int fd, const void *data, size_t len, int timeout_ms,
 		if (n == 0)
 			return false;
 		off += static_cast<size_t>(n);
+		if (has_stall_deadline)
+			deadline = Clock::now() + std::chrono::milliseconds(stall_timeout_ms);
 	}
 	return true;
 }

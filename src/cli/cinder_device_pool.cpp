@@ -10,6 +10,7 @@
 #include "cli/cinder_paths.h"
 #include "dflash2_model.h"
 #include "eagle3_model.h"
+#include "http_transport.h"
 #include "lora.h"
 #include "model_memory_geometry.h"
 
@@ -1852,35 +1853,12 @@ int http_get_status(uint16_t port, const char *path, const std::string &token, i
 	if (!token.empty())
 		req += "Authorization: Bearer " + token + "\r\n";
 	req += "Connection: close\r\n\r\n";
-	size_t sent = 0u;
-	while (sent < req.size()) {
-		const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
-		if (n > 0) {
-			sent += static_cast<size_t>(n);
-		} else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-			pollfd pfd{fd, POLLOUT, 0};
-			if (::poll(&pfd, 1, remaining()) <= 0)
-				return done(-ETIMEDOUT);
-		} else {
-			return done(-EPIPE);
-		}
-	}
-	std::string head;
-	while (head.find("\r\n") == std::string::npos && head.size() < 1024u) {
-		pollfd pfd{fd, POLLIN, 0};
-		if (::poll(&pfd, 1, remaining()) <= 0)
-			return done(-ETIMEDOUT);
-		char          buf[256];
-		const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-		if (n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EINTR)))
-			break;
-		if (n > 0)
-			head.append(buf, static_cast<size_t>(n));
-	}
-	if (head.size() < 12u || head.compare(0u, 5u, "HTTP/") != 0)
-		return done(-EPROTO);
-	const size_t sp = head.find(' ');
-	return done(sp == std::string::npos ? -EPROTO : std::atoi(head.c_str() + sp + 1u));
+	if (!http::send_all_fd(fd, req.data(), req.size(), remaining()))
+		return done(remaining() <= 0 ? -ETIMEDOUT : -EPIPE);
+	std::string io_buf;
+	http::HttpResponseHead head;
+	const int rc = http::read_http_response_head(fd, io_buf, head, remaining(), nullptr);
+	return done(rc == 0 ? head.status_code : rc);
 }
 
 /*

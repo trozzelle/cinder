@@ -115,6 +115,7 @@ class SseFrameParser
 public:
 	void feed(std::string_view chunk, const std::function<bool(const SseEvent &)> &on_event);
 	void flush(const std::function<bool(const SseEvent &)> &on_event);
+	size_t pending_bytes() const;
 
 private:
 	void process_line(std::string_view line,

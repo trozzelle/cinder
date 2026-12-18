@@ -6,93 +6,20 @@
  */
 #include "scope_live.h"
 
+#include "http_transport.h"
 #include "json.h"
 #include "scope_lens.h"
 #include "tokenizer.h"
 
-#include <cerrno>
 #include <chrono>
-#include <cstdio>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace cinder::scope {
 
-namespace {
-
-bool write_all_fd(int fd, const char *data, size_t len)
-{
-	size_t off = 0u;
-	while (off < len) {
-		ssize_t n = ::send(fd, data + off, len - off, 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return false;
-		}
-		if (n == 0)
-			return false;
-		off += static_cast<size_t>(n);
-	}
-	return true;
-}
-
-bool send_sse_chunk(int fd, const std::string &payload)
-{
-	char hdr[32];
-	int  hlen = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", payload.size());
-	if (hlen <= 0)
-		return false;
-	if (!write_all_fd(fd, hdr, static_cast<size_t>(hlen)))
-		return false;
-	if (!payload.empty() && !write_all_fd(fd, payload.data(), payload.size()))
-		return false;
-	return write_all_fd(fd, "\r\n", 2u);
-}
-
-bool send_sse_headers(int fd, const std::string &cors_origin)
-{
-	std::string hdr =
-	    "HTTP/1.1 200 OK\r\n"
-	    "Content-Type: text/event-stream; charset=utf-8\r\n"
-	    "Cache-Control: no-cache\r\n"
-	    "Connection: close\r\n"
-	    "Transfer-Encoding: chunked\r\n";
-	if (!cors_origin.empty() &&
-	    cors_origin.find('\r') == std::string::npos &&
-	    cors_origin.find('\n') == std::string::npos) {
-		hdr += "Access-Control-Allow-Origin: " + cors_origin + "\r\n";
-		hdr += "Vary: Origin\r\n";
-	}
-	hdr += "\r\n";
-	return write_all_fd(fd, hdr.data(), hdr.size());
-}
-} /* namespace */
-
 bool is_fd_disconnected(int fd)
 {
-	struct pollfd pfd {};
-	pfd.fd     = fd;
-	pfd.events = POLLIN | POLLERR | POLLHUP;
-	int prc    = ::poll(&pfd, 1, 0);
-	if (prc < 0)
-		return errno != EINTR;
-	if (prc == 0)
-		return false;
-	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
-		return true;
-	if (pfd.revents & POLLIN) {
-		char    buf[1];
-		ssize_t n = ::recv(fd, buf, 1u, MSG_PEEK | MSG_DONTWAIT);
-		if (n == 0)
-			return true;
-		if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-			return true;
-	}
-	return false;
+	return http::peer_disconnected(fd);
 }
 
 std::string format_start_event(const std::string &rid,
@@ -300,7 +227,10 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 		sub = it->second;
 	}
 
-	if (!send_sse_headers(sub->fd, cors_origin)) {
+	http::HttpReplyContext reply_ctx;
+	reply_ctx.allow_origin = cors_origin;
+	reply_ctx.vary = !cors_origin.empty();
+	if (!http::send_sse_headers(sub->fd, reply_ctx)) {
 		unsubscribe(sub_id);
 		return;
 	}
@@ -337,7 +267,7 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 		if (timed_out) {
 			const auto now = std::chrono::steady_clock::now();
 			if (now - last_activity >= hb_dur) {
-				if (!send_sse_chunk(sub->fd, ": ping\n\n"))
+				if (!http::send_chunked_frame(sub->fd, ": ping\n\n"))
 					break;
 				last_activity = now;
 			}
@@ -347,7 +277,7 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 		bool send_ok = true;
 		for (const auto &frame : batch) {
 			std::string line = "data: " + frame.json + "\n\n";
-			if (!send_sse_chunk(sub->fd, line)) {
+			if (!http::send_chunked_frame(sub->fd, line)) {
 				send_ok = false;
 				break;
 			}
@@ -358,7 +288,7 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 	}
 
 	/* Best-effort terminal chunk if socket is still writable. */
-	(void)write_all_fd(sub->fd, "0\r\n\r\n", 5u);
+	(void)http::send_chunked_eof(sub->fd);
 	unsubscribe(sub_id);
 }
 

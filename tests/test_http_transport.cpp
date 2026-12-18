@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
@@ -406,6 +407,14 @@ void test_incremental_chunk_decoder()
 		         IncrementalChunkDecoder::Status::Error);
 	}
 
+	/* Leading whitespace before chunk-size hex must be rejected (RFC 9112 §7.1) */
+	{
+		IncrementalChunkDecoder dec;
+		std::string out;
+		CHECK_EQ(dec.feed(" 5\r\nhello\r\n0\r\n\r\n", out),
+		         IncrementalChunkDecoder::Status::Error);
+	}
+
 	/* Enforces max_decoded_bytes cap cleanly */
 	{
 		IncrementalChunkDecoder dec;
@@ -490,6 +499,32 @@ void test_sse_frame_parser()
 		CHECK_EQ(events.size(), 1u);
 		CHECK_STR(events[0].event, "");
 		CHECK_STR(events[0].data, "payload");
+	}
+
+	/* pending_bytes() tracks unterminated lines and buffered event fields until dispatched/cleared */
+	{
+		SseFrameParser parser;
+		std::vector<SseEvent> events;
+		auto cb = [&](const SseEvent &ev) {
+			events.push_back(ev);
+			return true;
+		};
+		CHECK_EQ(parser.pending_bytes(), 0u);
+		parser.feed("data: abc", cb); /* 9 bytes in line_buf_ */
+		CHECK_EQ(parser.pending_bytes(), 9u);
+		parser.feed("\n", cb); /* cur_.data == "abc" */
+		CHECK_EQ(parser.pending_bytes(), 3u);
+		parser.feed("event: delta\nid: 42\n", cb); /* +5 + 2 = 10 */
+		CHECK_EQ(parser.pending_bytes(), 10u);
+		parser.feed("\n", cb); /* dispatches event and resets pending_bytes() */
+		CHECK_EQ(events.size(), 1u);
+		CHECK_EQ(parser.pending_bytes(), 0u);
+
+		parser.feed("event: orphan\n", cb);
+		CHECK_EQ(parser.pending_bytes(), 6u);
+		parser.feed("\n", cb); /* blank line without data clears cur_ */
+		CHECK_EQ(events.size(), 1u);
+		CHECK_EQ(parser.pending_bytes(), 0u);
 	}
 }
 
@@ -670,6 +705,25 @@ void test_auth_cors_loopback_and_writers()
 		                                .count();
 		canceller.join();
 		CHECK(elapsed_ms < 2000);
+	}
+
+	/* Saturated send buffer preserves socket SO_SNDTIMEO stall timeout when timeout_ms < 0 */
+	{
+		SocketPair sp;
+		int buf_sz = 4096;
+		::setsockopt(sp.fds[0], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+		::setsockopt(sp.fds[1], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+		struct timeval tv{};
+		tv.tv_sec = 0;
+		tv.tv_usec = 100000; /* 100 ms */
+		CHECK_EQ(::setsockopt(sp.fds[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)), 0);
+		const std::string big(2u << 20, 'z');
+		const auto t0 = std::chrono::steady_clock::now();
+		CHECK(!send_all_fd(sp.fds[0], big.data(), big.size(), /*timeout_ms=*/-1));
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now() - t0)
+		                                .count();
+		CHECK(elapsed_ms >= 80 && elapsed_ms < 500);
 	}
 
 	/* send_sse_headers + send_chunked_frame + send_chunked_eof round-trip */
