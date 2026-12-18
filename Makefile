@@ -212,7 +212,7 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_calibrate.o \
 	$(CLI_OBJ_DIR)/cinder_mcp_protocol.o \
 	$(CLI_OBJ_DIR)/cinder_mcp.o
-.PHONY: all cli engine-metallib check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-cinder-mcp-protocol test-cinder-mcp test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-moe-cache-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1c test-engine-ws1d test-engine-ws1f test-engine-swa-metal test-engine-kv-grow-metal test-engine-moe-cache-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-ws1c-metal test-engine-ws1f-metal test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-swa-hip test-engine-encoder-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar exact-gate perf-gate clean test-server-idle-release test-engine-audio-server test-engine-parakeet-server
+.PHONY: all cli engine-metallib check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-cinder-mcp-protocol test-cinder-mcp test-cinder-install install dist check-format-seams check-runtime-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-moe-cache-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1c test-engine-ws1d test-engine-ws1f test-engine-swa-metal test-engine-kv-grow-metal test-engine-moe-cache-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-ws1c-metal test-engine-ws1f-metal test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-swa-hip test-engine-encoder-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar exact-gate perf-gate clean test-server-idle-release test-engine-audio-server test-engine-parakeet-server
 
 all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-merge test-cinder-quantize-safetensors test-cinder-quantize-gguf test-cinder-quantize-cli test-cinder-calibrate test-cinder-mcp-protocol test-cinder-mcp test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-awq-gptq test-engine-awq-gptq-metal test-engine-isq test-engine-quant-encode test-engine-isq-metal test-engine-lora test-engine-lora-metal test-engine-lora-hip test-engine-eagle3-hip test-engine-moe-cache-hip test-engine-lora-serve test-engine-head-screen test-engine-head-screen-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-dflash2-metal test-engine-eagle3 test-engine-eagle3-metal test-engine-eagle3-e2e test-engine-encoder test-engine-rerank test-engine-swa-rope test-engine-gemma test-engine-phi4 test-engine-gptoss test-engine-llama4 test-engine-gemma4 test-engine-ws1c test-engine-ws1d test-engine-ws1f test-engine-swa-metal test-engine-kv-grow-metal test-engine-moe-cache-metal test-engine-encoder-metal test-engine-gemma-metal test-engine-phi4-metal test-engine-gptoss-metal test-engine-llama4-metal test-engine-gemma4-metal test-engine-ws1d-metal test-engine-ws1c-metal test-engine-ws1f-metal test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-calibration test-engine-calibrate-probe test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar
 
@@ -250,6 +250,9 @@ pkg: dist
 		--output "$(if $(DIST_DIR),$(DIST_DIR),dist)/cinder-$(CINDER_VERSION)-macos-arm64.pkg"
 check-format-seams:
 	bash scripts/check-format-seams.sh --self-test
+
+check-runtime-seams:
+	bash scripts/check-runtime-seams.sh --self-test
 ASAN_SAN_FLAGS   ?= -O1 $(ASAN_DEBUG_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_SAN_LDFLAGS ?= -fsanitize=address,undefined
 ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror $(ASAN_SAN_FLAGS) -Isrc -Iengine -MMD -MP $(MACRDNA_METAL_CFLAGS)
@@ -618,6 +621,14 @@ $(ASAN_DIR)/test_engine_kv_pool: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o 
 $(ASAN_DIR)/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	@mkdir -p $(ASAN_DIR)
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib $(ASAN_SAN_FLAGS) tests/mock_hip.c -o $@
+$(ASAN_DIR)/test_device_runtimes: $(ASAN_OBJ_DIR)/test_cpp_test_device_runtimes.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_device_runtimes.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_HIP_RUNTIME_OBJ) $(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_metal_runtime: $(ASAN_OBJ_DIR)/test_mm_test_metal_runtime.o $(ASAN_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_metal_runtime.o $(ASAN_METAL_RUNTIME_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -o $@
+
 $(ASAN_DIR)/test_engine_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -1072,6 +1083,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_moe_cache \
 	$(ASAN_DIR)/test_prefix_disk_store \
 	$(ASAN_DIR)/test_mock_hip.dylib \
+	$(ASAN_DIR)/test_device_runtimes \
 	$(ASAN_DIR)/test_engine_hip_mock \
 	$(ASAN_DIR)/test_engine_inkling2_hip_mock \
 	$(ASAN_DIR)/test_engine_scope_hip_mock \
@@ -1120,6 +1132,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_cinder_mcp
 
 ASAN_METAL_TEST_BINS := \
+	$(ASAN_DIR)/test_metal_runtime \
 	$(ASAN_DIR)/test_engine_metal_quant \
 	$(ASAN_DIR)/test_engine_head_screen_metal \
 	$(ASAN_DIR)/test_engine_fp8_metal \
@@ -1218,6 +1231,7 @@ ASAN_CPU_ARGS_test_engine_multislot_spec    := --cpu-only
 ASAN_CPU_ARGS_test_engine_ws6a              := --cpu-only
 ASAN_CPU_ARGS_test_engine_server_ws6a       := --cpu-only
 ASAN_CPU_ARGS_test_engine_eagle3_e2e        := --cpu-only
+ASAN_CPU_ARGS_test_device_runtimes           := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_vision_ws1e_hip   := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -1243,6 +1257,7 @@ asan-cpu-run-test_engine_parity-core:          $(ASAN_DIR)/test_engine_parity
 asan-cpu-run-test_engine_serve-inkling-embed:  $(ASAN_DIR)/test_engine_serve
 asan-cpu-run-test_engine_serve-adapters:       $(ASAN_DIR)/test_engine_serve
 asan-cpu-run-test_engine_serve-core:           $(ASAN_DIR)/test_engine_serve
+asan-cpu-run-test_device_runtimes: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_ws1e_hip: $(ASAN_DIR)/test_mock_hip.dylib
@@ -1270,7 +1285,7 @@ test-asan-metal-bins: $(ASAN_METAL_TEST_BINS)
 
 # Two-phase build-then-run guarantees all binaries exist before LPT test scheduling starts,
 # preventing slow binaries from being deferred behind shorter tests.
-test-asan-cpu: check-format-seams
+test-asan-cpu: check-format-seams check-runtime-seams
 	@$(MAKE) --no-print-directory test-asan-cpu-bins
 	@$(MAKE) --no-print-directory run-asan-cpu-tests
 
@@ -1292,7 +1307,7 @@ $(ASAN_CPU_RUN_TARGETS): asan-cpu-run-%:
 		exit "$$rc"; \
 	fi
 
-test-asan: check-format-seams
+test-asan: check-format-seams check-runtime-seams
 	@$(MAKE) --no-print-directory test-asan-cpu-bins test-asan-metal-bins
 	@$(MAKE) --no-print-directory run-asan-cpu-tests
 	@set -e; for bin in $(ASAN_METAL_TEST_BINS); do \
@@ -2675,6 +2690,18 @@ build/test_engine_sampling: tests/test_engine_sampling.cpp $(ENGINE_STORE_OBJS) 
 build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
+	@echo "Built $@"
+
+build/test_device_runtimes: tests/test_device_runtimes.cpp tests/mini_gguf.h tests/mock_hip.h engine/hip_runtime.h engine/weight_materializer.h engine/quant_format.h $(ENGINE_STORE_OBJS) $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+	@mkdir -p build $(TEST_DEP_DIR)
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_device_runtimes.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_metal_runtime: tests/test_metal_runtime.mm engine/metal_runtime.h engine/metal_residency.h $(ENGINE_METAL_RUNTIME_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p build $(TEST_DEP_DIR)
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_OBJCXXFLAGS) tests/test_metal_runtime.mm $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -o $@
 	@echo "Built $@"
 
 build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h tests/mini_gguf.h engine/artifact_paths.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk

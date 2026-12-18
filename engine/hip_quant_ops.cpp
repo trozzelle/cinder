@@ -32,7 +32,7 @@ namespace {
 
 /* Output tile edge of every *_wmma kernel (WMMA_BM / WMMA_BN in hip_wmma.hip). */
 constexpr uint32_t kWmmaTile        = 64u;
-constexpr uint32_t kGgmlWmmaTypes   = 26u;
+constexpr uint32_t kGgmlWmmaTypes = static_cast<uint32_t>(kGgmlTypeCount);
 constexpr uint32_t kMlxWmmaVariants = kMlxAffineBitVariants;
 
 enum class MatmulRoute { Scalar, Wmma, Unsupported };
@@ -94,40 +94,6 @@ struct GgmlHipState {
 	hipFunction_t fn_matmul_blocks                    = nullptr;
 };
 
-/* Compact index of the 26 pure GGML types in the kernel tables (-1 otherwise). */
-int ggml_type_index(GgmlType t)
-{
-	switch (t) {
-	case GgmlType::F32:     return 0;
-	case GgmlType::F16:     return 1;
-	case GgmlType::BF16:    return 2;
-	case GgmlType::Q4_0:    return 3;
-	case GgmlType::Q5_0:    return 4;
-	case GgmlType::Q5_1:    return 5;
-	case GgmlType::Q8_0:    return 6;
-	case GgmlType::Q4_K:    return 7;
-	case GgmlType::Q5_K:    return 8;
-	case GgmlType::Q6_K:    return 9;
-	case GgmlType::IQ4_NL:  return 10;
-	case GgmlType::NVFP4:   return 11;
-	case GgmlType::Q2_K:    return 12;
-	case GgmlType::Q3_K:    return 13;
-	case GgmlType::IQ3_XXS: return 14;
-	case GgmlType::IQ3_S:   return 15;
-	case GgmlType::IQ4_XS:  return 16;
-	case GgmlType::Q4_1:    return 17;
-	case GgmlType::MXFP4:   return 18;
-	case GgmlType::IQ2_XXS: return 19;
-	case GgmlType::IQ2_XS:  return 20;
-	case GgmlType::IQ1_S:   return 21;
-	case GgmlType::IQ2_S:   return 22;
-	case GgmlType::IQ1_M:   return 23;
-	case GgmlType::TQ1_0:   return 24;
-	case GgmlType::TQ2_0:   return 25;
-	default:                return -1;
-	}
-}
-
 bool ggml_type_is_pure(GgmlType t)
 {
 	return ggml_type_index(t) >= 0;
@@ -170,13 +136,13 @@ struct GgmlKernelNames {
 
 const GgmlKernelNames kGgmlKernelNames[kGgmlWmmaTypes] = {
 	GGML_HIP_KENTRY(f32),     GGML_HIP_KENTRY(f16),     GGML_HIP_KENTRY(bf16),
-	GGML_HIP_KENTRY(q4_0),    GGML_HIP_KENTRY(q5_0),    GGML_HIP_KENTRY(q5_1),
-	GGML_HIP_KENTRY(q8_0),    GGML_HIP_KENTRY(q4_k),    GGML_HIP_KENTRY(q5_k),
-	GGML_HIP_KENTRY(q6_k),    GGML_HIP_KENTRY(iq4_nl),  GGML_HIP_KENTRY(nvfp4),
-	GGML_HIP_KENTRY(q2_k),    GGML_HIP_KENTRY(q3_k),    GGML_HIP_KENTRY(iq3_xxs),
-	GGML_HIP_KENTRY(iq3_s),   GGML_HIP_KENTRY(iq4_xs),  GGML_HIP_KENTRY(q4_1),
-	GGML_HIP_KENTRY(mxfp4),   GGML_HIP_KENTRY(iq2_xxs), GGML_HIP_KENTRY(iq2_xs),
-	GGML_HIP_KENTRY(iq1_s),   GGML_HIP_KENTRY(iq2_s),   GGML_HIP_KENTRY(iq1_m),
+	GGML_HIP_KENTRY(q4_0),    GGML_HIP_KENTRY(q4_1),    GGML_HIP_KENTRY(q5_0),
+	GGML_HIP_KENTRY(q5_1),    GGML_HIP_KENTRY(q8_0),    GGML_HIP_KENTRY(q4_k),
+	GGML_HIP_KENTRY(q5_k),    GGML_HIP_KENTRY(q6_k),    GGML_HIP_KENTRY(iq4_nl),
+	GGML_HIP_KENTRY(mxfp4),   GGML_HIP_KENTRY(nvfp4),   GGML_HIP_KENTRY(q2_k),
+	GGML_HIP_KENTRY(q3_k),    GGML_HIP_KENTRY(iq2_xxs), GGML_HIP_KENTRY(iq2_xs),
+	GGML_HIP_KENTRY(iq3_xxs), GGML_HIP_KENTRY(iq1_s),   GGML_HIP_KENTRY(iq3_s),
+	GGML_HIP_KENTRY(iq2_s),   GGML_HIP_KENTRY(iq4_xs),  GGML_HIP_KENTRY(iq1_m),
 	GGML_HIP_KENTRY(tq1_0),   GGML_HIP_KENTRY(tq2_0),
 };
 

@@ -1248,14 +1248,14 @@ void test_hip_quant_registry()
 	CHECK(loader.names.size() == kSymTotal);
 	CHECK(loader.names[0] == "embed_lookup");
 	CHECK(loader.names[4] == "matmul_q4_0");
-	CHECK(loader.names[12] == "matmul_nvfp4");
+	CHECK(loader.names[14] == "matmul_nvfp4");
 	/* GGML scalar block: embed, 26 matmul, 26 SwiGLU gate+up, generic, 26 down; followed by WMMA, SiTU, grouped SiTU, blocks. */
 	{
 		static const char *const kGgmlTags[26] = {
-			"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1", "q8_0", "q4_k", "q5_k",
-			"q6_k", "iq4_nl", "nvfp4", "q2_k", "q3_k", "iq3_xxs", "iq3_s", "iq4_xs",
-			"q4_1", "mxfp4", "iq2_xxs", "iq2_xs", "iq1_s", "iq2_s", "iq1_m", "tq1_0", "tq2_0"
-		};
+			"f32",   "f16",    "bf16",    "q4_0",   "q4_1",    "q5_0",  "q5_1",
+			"q8_0",  "q4_k",   "q5_k",    "q6_k",   "iq4_nl",  "mxfp4", "nvfp4",
+			"q2_k",  "q3_k",   "iq2_xxs", "iq2_xs", "iq3_xxs", "iq1_s", "iq3_s",
+			"iq2_s", "iq4_xs", "iq1_m",   "tq1_0",  "tq2_0"};
 		for (size_t i = 0u; i < 26u; i++) {
 			CHECK_EQ_STR(loader.names[1u + i], std::string("matmul_") + kGgmlTags[i]);
 			CHECK_EQ_STR(loader.names[27u + i], std::string("moe_gate_up_swiglu_") + kGgmlTags[i]);
@@ -3870,15 +3870,19 @@ struct WmmaGgmlCase {
 	const char *tag;
 };
 constexpr WmmaGgmlCase kWmmaGgmlCases[26] = {
-	{GgmlType::F32,     "f32"},     {GgmlType::F16,     "f16"},     {GgmlType::BF16,    "bf16"},
-	{GgmlType::Q4_0,    "q4_0"},    {GgmlType::Q5_0,    "q5_0"},    {GgmlType::Q5_1,    "q5_1"},
-	{GgmlType::Q8_0,    "q8_0"},    {GgmlType::Q4_K,    "q4_k"},    {GgmlType::Q5_K,    "q5_k"},
-	{GgmlType::Q6_K,    "q6_k"},    {GgmlType::IQ4_NL,  "iq4_nl"},  {GgmlType::NVFP4,   "nvfp4"},
-	{GgmlType::Q2_K,    "q2_k"},    {GgmlType::Q3_K,    "q3_k"},    {GgmlType::IQ3_XXS, "iq3_xxs"},
-	{GgmlType::IQ3_S,   "iq3_s"},   {GgmlType::IQ4_XS,  "iq4_xs"},  {GgmlType::Q4_1,    "q4_1"},
-	{GgmlType::MXFP4,   "mxfp4"},   {GgmlType::IQ2_XXS, "iq2_xxs"}, {GgmlType::IQ2_XS,  "iq2_xs"},
-	{GgmlType::IQ1_S,   "iq1_s"},   {GgmlType::IQ2_S,   "iq2_s"},   {GgmlType::IQ1_M,   "iq1_m"},
-	{GgmlType::TQ1_0,   "tq1_0"},   {GgmlType::TQ2_0,   "tq2_0"},
+	{GgmlType::F32, "f32"},         {GgmlType::F16, "f16"},
+	{GgmlType::BF16, "bf16"},       {GgmlType::Q4_0, "q4_0"},
+	{GgmlType::Q4_1, "q4_1"},       {GgmlType::Q5_0, "q5_0"},
+	{GgmlType::Q5_1, "q5_1"},       {GgmlType::Q8_0, "q8_0"},
+	{GgmlType::Q4_K, "q4_k"},       {GgmlType::Q5_K, "q5_k"},
+	{GgmlType::Q6_K, "q6_k"},       {GgmlType::IQ4_NL, "iq4_nl"},
+	{GgmlType::MXFP4, "mxfp4"},     {GgmlType::NVFP4, "nvfp4"},
+	{GgmlType::Q2_K, "q2_k"},       {GgmlType::Q3_K, "q3_k"},
+	{GgmlType::IQ2_XXS, "iq2_xxs"}, {GgmlType::IQ2_XS, "iq2_xs"},
+	{GgmlType::IQ3_XXS, "iq3_xxs"}, {GgmlType::IQ1_S, "iq1_s"},
+	{GgmlType::IQ3_S, "iq3_s"},     {GgmlType::IQ2_S, "iq2_s"},
+	{GgmlType::IQ4_XS, "iq4_xs"},   {GgmlType::IQ1_M, "iq1_m"},
+	{GgmlType::TQ1_0, "tq1_0"},     {GgmlType::TQ2_0, "tq2_0"},
 };
 
 struct WmmaMlxCase {
