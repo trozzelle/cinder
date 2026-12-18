@@ -25,6 +25,7 @@
 #include "model_weight_manifest.h"
 #include "quant_format.h"
 #include "rope_math.h"
+#include "scope_capture.h"
 #include "scope_types.h"
 #include "vision_preprocess.h"
 
@@ -8314,42 +8315,7 @@ private:
 
 	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
 	{
-		const uint32_t L = cfg_.n_layers;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
-			const uint32_t wk = std::max<uint32_t>(1u, cfg_.hc_mult);
-			cap.write_k = wk;
-			if (cap.writes.size() != static_cast<size_t>(L) * wk)
-				cap.writes.assign(static_cast<size_t>(L) * wk, 0.0f);
-			if (cap.shares.size() != L)
-				cap.shares.assign(L, 0.0f);
-			if (cfg_.has_mhc()) {
-				cap.read_k = cfg_.hc_mult;
-				if (cap.reads.size() != static_cast<size_t>(L) * cfg_.hc_mult)
-					cap.reads.assign(static_cast<size_t>(L) * cfg_.hc_mult, 0.0f);
-			} else {
-				cap.read_k = 0u;
-				cap.reads.clear();
-			}
-		}
-		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
-			const uint32_t l_moe = cfg_.moe_layer_count(L);
-			const uint32_t k     = cfg_.n_experts_used;
-			cap.n_moe_layers     = l_moe;
-			cap.expert_k         = k;
-			const size_t tot     = static_cast<size_t>(l_moe) * k;
-			if (cap.expert_ids.size() != tot)
-				cap.expert_ids.assign(tot, 0u);
-			if (cap.expert_shares.size() != tot)
-				cap.expert_shares.assign(tot, 0u);
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			const size_t n_lens = plan.lens_layers.size();
-			const size_t rdim   = cfg_.residual_dim();
-			if (cap.lens_hidden.size() != n_lens * rdim)
-				cap.lens_hidden.assign(n_lens * rdim, 0.0f);
-			if (cap.lens_captured.size() != n_lens)
-				cap.lens_captured.assign(n_lens, 0u);
-		}
+		scope::prepare_capture(scope::transformer_capture_geometry(cfg_), plan, cap);
 	}
 
 	void scope_prepare_step(uint32_t n_tokens, bool batched) const
@@ -8410,33 +8376,20 @@ private:
 		if (moe_idx == 0xFFFFFFFFu)
 			return;
 
-		const uint32_t top_k   = cfg_.n_experts_used;
-		for_each_scope_token(n_tokens, batched, [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
-			if ((plan.flags & scope::kScopeCaptureRouting) == 0u || moe_idx >= cap.n_moe_layers || cap.expert_k != top_k)
-				return;
-			const size_t src_off = static_cast<size_t>(t) * top_k;
-			const size_t dst_off = static_cast<size_t>(moe_idx) * top_k;
-			if (src_off + top_k > exp_ids.size() || src_off + top_k > exp_weights.size() ||
-			    dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
-				return;
-			double sum_w = 0.0;
-			for (uint32_t k = 0u; k < top_k; k++) {
-				const float w = exp_weights[src_off + k];
-				if (std::isfinite(w) && w > 0.0f)
-					sum_w += static_cast<double>(w);
-			}
-			for (uint32_t k = 0u; k < top_k; k++) {
-				const int32_t eid = exp_ids[src_off + k];
-				cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
-				const float w = exp_weights[src_off + k];
-				if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
-					const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
-					cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
-				} else {
-					cap.expert_shares[dst_off + k] = 0u;
-				}
-			}
-		});
+		const uint32_t top_k = cfg_.n_experts_used;
+		for_each_scope_token(n_tokens, batched,
+		                     [&](uint32_t t, const scope::ScopePlan &plan,
+		                         scope::ScopeStepCapture &cap) {
+					     if ((plan.flags & scope::kScopeCaptureRouting) == 0u)
+						     return;
+					     const size_t src_off = static_cast<size_t>(t) * top_k;
+					     if (src_off + top_k > exp_ids.size() ||
+			                         src_off + top_k > exp_weights.size())
+						     return;
+					     scope::record_routing(
+						     moe_idx, top_k, exp_ids.data() + src_off,
+						     exp_weights.data() + src_off, cap);
+				     });
 	}
 
 	void scope_record_writes_and_lens(uint32_t layer,
@@ -8449,49 +8402,21 @@ private:
 		const uint32_t d       = cfg_.d_model;
 		const uint32_t mult    = std::max<uint32_t>(1u, cfg_.hc_mult);
 		const uint32_t res_dim = cfg_.residual_dim();
-		for_each_scope_token(n_tokens, batched, [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
-			const float *after = hidden_.data() + static_cast<size_t>(t) * res_dim;
-			if ((plan.flags & scope::kScopeCaptureWrites) != 0u &&
-			    h_before.size() >= static_cast<size_t>(t + 1u) * res_dim &&
-			    cap.write_k == mult &&
-			    static_cast<size_t>(layer + 1u) * mult <= cap.writes.size() &&
-			    layer < cap.shares.size()) {
-				const float *before = h_before.data() + static_cast<size_t>(t) * res_dim;
-				double total_delta_sq = 0.0;
-				double total_base_sq  = 0.0;
-				for (uint32_t s = 0u; s < mult; s++) {
-					double s_delta_sq = 0.0;
-					const size_t s_off = static_cast<size_t>(s) * d;
-					for (uint32_t i = 0u; i < d; i++) {
-						const double b = static_cast<double>(before[s_off + i]);
-						const double diff = static_cast<double>(after[s_off + i]) - b;
-						s_delta_sq    += diff * diff;
-						total_base_sq += b * b;
-					}
-					total_delta_sq += s_delta_sq;
-					cap.writes[static_cast<size_t>(layer) * mult + s] =
-						static_cast<float>(std::sqrt(s_delta_sq));
-				}
-				if (layer == 0u) {
-					cap.shares[layer] = 0.0f;
-				} else {
-					const double denom = std::max(std::sqrt(total_base_sq), 1e-12);
-					cap.shares[layer]  = static_cast<float>(std::sqrt(total_delta_sq) / denom);
-				}
-			}
-			if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-				auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), layer);
-				if (it != plan.lens_layers.end() && *it == layer) {
-					const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
-					if (slot_idx < cap.lens_captured.size() &&
-					    (slot_idx + 1u) * res_dim <= cap.lens_hidden.size()) {
-						std::memcpy(cap.lens_hidden.data() + slot_idx * res_dim,
-							    after, static_cast<size_t>(res_dim) * sizeof(float));
-						cap.lens_captured[slot_idx] = 1u;
-					}
-				}
-			}
-		});
+		for_each_scope_token(
+			n_tokens, batched,
+			[&](uint32_t t, const scope::ScopePlan &plan,
+		            scope::ScopeStepCapture &cap) {
+				const float *after =
+					hidden_.data() + static_cast<size_t>(t) * res_dim;
+				const float *before =
+					(h_before.size() >= static_cast<size_t>(t + 1u) * res_dim)
+						? (h_before.data() +
+			                           static_cast<size_t>(t) * res_dim)
+						: nullptr;
+				scope::record_writes_and_lens_row(layer, d, mult,
+			                                          /*reset_delta_from_zero=*/false,
+			                                          before, after, plan, cap);
+			});
 	}
 
 	ModelConfig cfg_;
