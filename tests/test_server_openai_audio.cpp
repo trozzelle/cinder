@@ -22,6 +22,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -63,12 +64,13 @@ JsonValue must_parse_json(const std::string &text)
 
 bool make_tiny_tokenizer(Tokenizer &tok, std::string &tmp_dir)
 {
-	tmp_dir = "/tmp/cinder_test_server_openai_" + std::to_string(std::rand());
-	std::error_code ec;
-	std::filesystem::remove_all(tmp_dir, ec);
-	std::filesystem::create_directories(tmp_dir, ec);
-	if (ec)
+	std::string tmpl = "/tmp/cinder_test_server_openai_XXXXXX";
+	std::vector<char> buf(tmpl.begin(), tmpl.end());
+	buf.push_back('\0');
+	char *res = ::mkdtemp(buf.data());
+	if (!res)
 		return false;
+	tmp_dir = res;
 
 	{
 		std::ofstream f(tmp_dir + "/tokenizer.json");
@@ -247,6 +249,28 @@ void test_openai_chat_and_completions(const Tokenizer &tok)
 		CHECK(parse_openai_chat_request(body, 4u, 32u, 256u, true, nullptr, nullptr, false,
 		                                nullptr, req, err) == -EINVAL);
 		CHECK(err.find("frequency_penalty") != std::string::npos);
+	}
+
+	/* logit_bias bounds: reject > INT32_MAX (10-digit key) and vocab_size == 0 */
+	{
+		const JsonValue big_key_body = must_parse_json(R"({
+  "messages": [{"role": "user", "content": "hi"}],
+  "logit_bias": {"3000000000": 1.0}
+})");
+		OpenAiChatRequest req;
+		std::string err;
+		CHECK(parse_openai_chat_request(big_key_body, 4u, UINT32_MAX, 256u, true, nullptr,
+		                                nullptr, false, nullptr, req, err) == -EINVAL);
+		CHECK(err.find("outside the vocabulary") != std::string::npos);
+
+		const JsonValue zero_vocab_body = must_parse_json(R"({
+  "messages": [{"role": "user", "content": "hi"}],
+  "logit_bias": {"0": 1.0}
+})");
+		err.clear();
+		CHECK(parse_openai_chat_request(zero_vocab_body, 4u, 0u, 256u, true, nullptr,
+		                                nullptr, false, nullptr, req, err) == -EINVAL);
+		CHECK(err.find("outside the vocabulary") != std::string::npos);
 	}
 
 	/* Completion logprobs text_offset tracks UTF-8 codepoint counts across chunks */
@@ -444,7 +468,6 @@ void test_server_audio()
 
 int main()
 {
-	std::srand(42u);
 	Tokenizer tok;
 	std::string tmp_dir;
 	CHECK(make_tiny_tokenizer(tok, tmp_dir));

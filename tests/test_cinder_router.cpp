@@ -3663,6 +3663,98 @@ bool test_ollama_keep_alive_and_ps_expires_at()
 	return true;
 }
 
+bool test_keep_alive_guards_failed_forwards()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.api_key = "k123";
+	opts.enable_daemon_telemetry = false;
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"] = 14ull * kGiB;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {
+		{"Authorization", "Bearer k123"}};
+
+	auto is_resident = [&](const char *name) -> bool {
+		auto ps = http_request(port, "GET", "/api/ps", "", auth);
+		JsonValue pj;
+		if (json_parse(ps.body, pj) == 0 && pj["models"].is_array()) {
+			for (auto &m : pj["models"].as_array()) {
+				if (m["name"].as_string() == name)
+					return true;
+			}
+		}
+		return false;
+	};
+
+	/* Cold load coder with a healthy child. */
+	auto ok_chat = http_request(
+		port, "POST", "/api/chat",
+		R"({"model":"coder","stream":false,"messages":[{"role":"user","content":"hi"}]})",
+		auth);
+	CHECK(ok_chat.status == 200, "initial coder chat returns 200");
+	CHECK(is_resident("coder"), "coder is resident");
+	auto child = cluster.child_for("coder");
+	CHECK(child != nullptr, "coder child exists");
+	const int spawns_before = cluster.spawn_count.load();
+
+	/* 1. Upstream 4xx with keep_alive: 0 must NOT unload the healthy resident child. */
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		const std::string body400 = R"({"error":"bad request"})";
+		child->raw_response_override = "HTTP/1.1 400 Bad Request\r\n"
+		                               "Content-Type: application/json\r\n"
+		                               "Content-Length: " +
+		                               std::to_string(body400.size()) +
+		                               "\r\nConnection: close\r\n\r\n" + body400;
+	}
+	auto r400 = http_request(
+		port, "POST", "/api/chat",
+		R"({"model":"coder","stream":false,"keep_alive":0,"messages":[{"role":"user","content":"hi"}]})",
+		auth);
+	CHECK(r400.status == 400, "upstream 400 forwarded cleanly");
+	CHECK(is_resident("coder"),
+	      "upstream 400 with keep_alive: 0 must not unload healthy child");
+
+	/* 2. Router-synthesized 502 from malformed upstream headers with keep_alive: 0 must NOT unload. */
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 200 OK\r\n"
+					       "MalformedHeaderWithoutColon\r\n"
+					       "Content-Type: application/json\r\n"
+					       "Content-Length: 2\r\n\r\n{}";
+	}
+	auto r502 = http_request(
+		port, "POST", "/api/chat",
+		R"({"model":"coder","stream":false,"keep_alive":0,"messages":[{"role":"user","content":"hi"}]})",
+		auth);
+	CHECK(r502.status == 502, "malformed upstream header yields 502");
+	CHECK(is_resident("coder"),
+	      "upstream 502 with keep_alive: 0 must not unload healthy child");
+
+	/* Clear override and confirm the same child handles the next request without respawning. */
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override.clear();
+	}
+	auto ok_after = http_request(
+		port, "POST", "/api/chat",
+		R"({"model":"coder","stream":false,"messages":[{"role":"user","content":"hi"}]})",
+		auth);
+	CHECK(ok_after.status == 200, "same resident child serves subsequent request");
+	CHECK(cluster.spawn_count.load() == spawns_before,
+	      "no respawn occurred after failed forwards with keep_alive: 0");
+
+	srv.stop();
+	std::printf("[PASS] test_keep_alive_guards_failed_forwards\n");
+	return true;
+}
+
 /* One NDJSON line per element; an unparsable line becomes a null value. */
 std::vector<JsonValue> parse_ndjson_lines(const std::string &body)
 {
@@ -5053,6 +5145,7 @@ int main()
 	(void)test_moe_cache_router_config();
 	(void)test_tts_voices_router_forwarding();
 	(void)test_ollama_keep_alive_and_ps_expires_at();
+	(void)test_keep_alive_guards_failed_forwards();
 	(void)test_ollama_lifecycle_routes();
 	(void)test_router_keep_awake_lifecycle();
 	(void)test_auto_disagg_router_config();

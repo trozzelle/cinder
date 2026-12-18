@@ -1547,6 +1547,10 @@ test-model-session-bootstrap: build/test_model_session_bootstrap
 test-media-ingest: build/test_media_ingest
 	./build/test_media_ingest
 
+.PHONY: test-server-openai-audio
+test-server-openai-audio: build/test_server_openai_audio
+	./build/test_server_openai_audio
+
 .PHONY: test-engine-whisper-metal
 test-engine-whisper-metal: build/test_engine_whisper_metal
 	./build/test_engine_whisper_metal
@@ -2646,6 +2650,11 @@ build/test_model_session_bootstrap: tests/test_model_session_bootstrap.cpp $(ENG
 build/test_media_ingest: tests/test_media_ingest.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_video.o $(ENGINE_OBJ_DIR)/audio_decode.o $(ENGINE_OBJ_DIR)/media_ingest.o | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_media_ingest.cpp $(filter %.o,$^) \
+		$(ENGINE_VISION_LDFLAGS) $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
+
+build/test_server_openai_audio: tests/test_server_openai_audio.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/vision_image.o $(ENGINE_OBJ_DIR)/vision_video.o $(ENGINE_OBJ_DIR)/audio_decode.o $(ENGINE_OBJ_DIR)/audio_encode_pcm.o $(ENGINE_OBJ_DIR)/media_ingest.o $(ENGINE_OBJ_DIR)/grammar.o $(ENGINE_OBJ_DIR)/tool_call.o $(ENGINE_OBJ_DIR)/thinking_budget.o $(ENGINE_OBJ_DIR)/tts_voice_cache.o $(ENGINE_OBJ_DIR)/whisper_model.o $(ENGINE_OBJ_DIR)/server_responses.o $(ENGINE_OBJ_DIR)/server_openai.o $(ENGINE_OBJ_DIR)/server_audio.o | check-macrdna-sdk
+	@mkdir -p build $(TEST_DEP_DIR)
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_server_openai_audio.cpp $(filter %.o,$^) \
 		$(ENGINE_VISION_LDFLAGS) $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
 
 build/test_engine_serve: tests/test_engine_serve.cpp tests/inkling2_synth.h engine/model_alias.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) | check-macrdna-sdk

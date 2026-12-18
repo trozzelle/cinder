@@ -173,7 +173,8 @@ int parse_sampling_controls(const JsonValue &j, uint32_t vocab_size, bool legacy
 				      "' is not a token id (a plain non-negative integer)";
 				return -EINVAL;
 			}
-			if (vocab_size > 0u && id >= static_cast<int64_t>(vocab_size)) {
+			if (id > static_cast<int64_t>(INT32_MAX) ||
+			    id >= static_cast<int64_t>(vocab_size)) {
 				err = "'logit_bias' token id " + key +
 				      " is outside the vocabulary [0, " +
 				      std::to_string(vocab_size) + ")";

@@ -1296,13 +1296,16 @@ void DevicePoolManager::release_lease(const std::string &model_id, uint64_t gene
 	}
 }
 
-int DevicePoolManager::set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec)
+int DevicePoolManager::set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec,
+                                           uint64_t expected_generation)
 {
 	std::unique_lock<std::mutex> lk(mu_);
 	Slot *s = find_locked(model_id);
 	if (!s)
 		return -ENOENT;
-	if (s->cfg.pin || s->state == SlotState::Unloaded || s->state == SlotState::Unloading)
+	if (s->cfg.pin || s->state != SlotState::Ready)
+		return 0;
+	if (expected_generation != 0u && s->gen != expected_generation)
 		return 0;
 	if (keep_alive_sec < 0) {
 		s->keep_alive_override_ms = -1;
