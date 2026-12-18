@@ -437,7 +437,6 @@ RouterCalibratedFitHints resolve_router_calibrated_hints(const RouterConfig &cfg
 	return out;
 }
 
-/* The planner input for one model: pinned reservations are locked so placement works around them. */
 std::map<std::string, uint64_t> plan_reserved_by_device(const FitPlan &plan)
 {
 	std::map<std::string, uint64_t> out;
@@ -694,6 +693,7 @@ collect_sorted_egpu_candidates(const RouterModelConfig &m, AutoPolicy router_pol
 	return cands;
 }
 
+/* The planner input for one model: pinned reservations are locked so placement works around them. */
 FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp,
                             AutoPolicy router_policy, uint64_t locked_metal, uint64_t locked_hip,
                             bool spec_draft_sized = false, uint64_t spec_draft_fixed_bytes = 0u,

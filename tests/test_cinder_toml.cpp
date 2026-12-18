@@ -2066,6 +2066,30 @@ void test_router_config_devices_and_cuda()
 			::unsetenv("HOME");
 	}
 
+	/* Multiple enabled HIP [[devices]] require explicit, distinct sockets. */
+	expect_config_error(fx,
+	                    "[router]\nexperimental_multi_egpu = true\n"
+	                    "[[devices]]\nid = \"hip:0\"\n"
+	                    "[[devices]]\nid = \"hip:1\"\n",
+	                    -EINVAL,
+	                    "3: [[devices]] entry 'hip:0' must set an explicit 'socket' when "
+	                    "multiple HIP devices are enabled");
+	expect_config_error(fx,
+	                    "[router]\nexperimental_multi_egpu = true\n"
+	                    "[[devices]]\nid = \"hip:0\"\nsocket = \"/tmp/r9700.sock\"\n"
+	                    "[[devices]]\nid = \"hip:1\"\nsocket = \"/tmp/r9700.sock\"\n",
+	                    -EINVAL,
+	                    "6: duplicate [[devices]] HIP 'socket' '/tmp/r9700.sock' on 'hip:1'");
+	{
+		RouterConfig cfg;
+		std::string err;
+		CHECK(fx.load("[router]\nexperimental_multi_egpu = true\n"
+		              "[[devices]]\nid = \"hip:0\"\nsocket = \"/tmp/r9700-0.sock\"\n"
+		              "[[devices]]\nid = \"hip:1\"\nsocket = \"/tmp/r9700-1.sock\"\n",
+		              cfg, err) == 0);
+		CHECK(cfg.devices.size() == 2u);
+	}
+
 	/* Contradictory (mode, device) combinations are rejected at config load. */
 	expect_config_error(fx,
 	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"

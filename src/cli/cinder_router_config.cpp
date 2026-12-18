@@ -2271,6 +2271,30 @@ int load_router_config(const std::string &toml_path, const std::string &models_d
 			              "[router] experimental_multi_egpu = true (macrdna/macnv "
 			              "currently support one active eGPU)");
 		}
+		uint32_t enabled_hip_egpus = 0u;
+		for (const auto &dev : cfg.devices) {
+			if (dev.enabled && dev.kind == FitGpuChoice::Hip)
+				++enabled_hip_egpus;
+		}
+		if (enabled_hip_egpus > 1u) {
+			std::set<std::string> seen_sockets;
+			for (const auto &dev : cfg.devices) {
+				if (!dev.enabled || dev.kind != FitGpuChoice::Hip)
+					continue;
+				if (dev.socket.empty()) {
+					return d.fail(
+						dev.line,
+						"[[devices]] entry '" + dev.id +
+							"' must set an explicit 'socket' when "
+							"multiple HIP devices are enabled");
+				}
+				if (!seen_sockets.insert(dev.socket).second) {
+					return d.fail(dev.line,
+					              "duplicate [[devices]] HIP 'socket' '" +
+					                      dev.socket + "' on '" + dev.id + "'");
+				}
+			}
+		}
 	}
 	RouteLines routes;
 	if (const TomlValue *mv = root.find("models")) {
