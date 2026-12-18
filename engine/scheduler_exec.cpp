@@ -1931,7 +1931,7 @@ void DualGpuEngine::ExecState::ls_worker_run_job()
 	}
 
 	const auto th0 = SteadyClock::now();
-	struct macrdna_metal_ring_slot wslot{};
+	macrdna_metal_ring_slot wslot{};
 	rc = ring_acquire_write_cancelable(eng_.ring_, ls_job_.cancel, &wslot);
 	if (rc == 0 && payload > wslot.capacity)
 		rc = -EINVAL;
@@ -2020,7 +2020,7 @@ void DualGpuEngine::ExecState::discard_solo_spec_pipe()
 		return;
 	(void)wait_ls_worker();
 	if (eng_.ring_) {
-		struct macrdna_metal_ring_slot rslot{};
+		macrdna_metal_ring_slot rslot{};
 		if (macrdna_metal_ring_acquire_read(eng_.ring_, 0ULL, &rslot) == 0)
 			(void)macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
 		else
@@ -2128,7 +2128,7 @@ int DualGpuEngine::ExecState::run_layer_split_decode_solo(uint32_t sid, const Ba
 
 	/* Stage 3: concurrently consume step t's hidden state from eng_.ring_ and run secondary_. */
 	const auto tr0 = SteadyClock::now();
-	struct macrdna_metal_ring_slot rslot{};
+	macrdna_metal_ring_slot rslot{};
 	int rc = ring_acquire_read_cancelable(eng_.ring_, ls_job_.cancel, &rslot);
 	if (rc == 0)
 		rc = eng_.secondary_->bind_thread();
@@ -2170,7 +2170,7 @@ int DualGpuEngine::ExecState::run_layer_split_decode_solo(uint32_t sid, const Ba
 			launched_lookahead = true;
 		} else {
 			if (spec_rc == 0 && eng_.ring_) {
-				struct macrdna_metal_ring_slot dslot{};
+				macrdna_metal_ring_slot dslot{};
 				if (macrdna_metal_ring_acquire_read(eng_.ring_, 0ULL, &dslot) == 0)
 					(void)macrdna_metal_ring_release_read(eng_.ring_,
 					                                      dslot.slot_index);
@@ -2233,7 +2233,7 @@ int DualGpuEngine::ExecState::run_layer_split_decode_microbatch(
 	                               std::vector<CompactLogitRow> &compact_dst,
 	                               bool &used_compact, double &read_us) -> int {
 		const auto tr0 = SteadyClock::now();
-		struct macrdna_metal_ring_slot rslot{};
+		macrdna_metal_ring_slot rslot{};
 		int s_rc = ring_acquire_read_cancelable(eng_.ring_, ls_job_.cancel, &rslot);
 		if (s_rc == 0)
 			s_rc = eng_.secondary_->bind_thread();
