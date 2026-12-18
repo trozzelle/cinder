@@ -277,61 +277,7 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 {
 	if (!cfg.arch_name.empty())
 		return cfg.arch_name.c_str();
-	switch (cfg.arch) {
-	case ArchKind::Llama:     return "llama";
-	case ArchKind::Qwen2:     return "qwen2";
-	case ArchKind::Qwen3:     return "qwen3";
-	case ArchKind::Qwen35:    return "qwen35";
-	case ArchKind::Qwen35Moe: return "qwen35moe";
-	case ArchKind::Qwen4Exp:  return "qwen4exp";
-	case ArchKind::Inkling2Loop: return "inkling2_loop";
-	case ArchKind::DeepSeekMla: return "deepseek2";
-	case ArchKind::Glm5Next: return "glm5_next";
-	case ArchKind::Mistral:
-		return "mistral";
-	case ArchKind::Gemma:
-		return "gemma";
-	case ArchKind::Bert:
-		return "bert";
-	case ArchKind::ModernBert:
-		return "modernbert";
-	case ArchKind::Gemma3:
-		return "gemma3";
-	case ArchKind::Phi3:
-		return "phi3";
-	case ArchKind::GptOss:
-		return "gpt-oss";
-	case ArchKind::Whisper:
-		return "whisper";
-	case ArchKind::Llama4:
-		return "llama4";
-	case ArchKind::Gemma4:
-		return "gemma4";
-	case ArchKind::Qwen3Tts:
-		return "qwen3_tts";
-	case ArchKind::MiniMaxM2:
-		return "minimax_m2";
-	case ArchKind::Cohere:
-		return "cohere";
-	case ArchKind::Kokoro:
-		return "kokoro";
-	case ArchKind::OrpheusTts:
-		return "orpheus_tts";
-	case ArchKind::Parakeet:
-		return "parakeet";
-	case ArchKind::NemotronH:
-		return "nemotron_h";
-	case ArchKind::Lfm2:
-		return "lfm2";
-	case ArchKind::GraniteHybrid:
-		return "granitehybrid";
-	case ArchKind::Bamba:
-		return "bamba";
-	case ArchKind::Gemma3n:
-		return "gemma3n";
-	}
-
-	return "unknown";
+	return arch_descriptor(cfg.arch).canonical_name.data();
 }
 
 constexpr size_t kMaxCliImages = 32u;

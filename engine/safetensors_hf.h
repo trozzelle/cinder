@@ -31,6 +31,26 @@ struct SafetensorsRawTensor {
 	size_t                nbytes  = 0u;
 };
 
+using SafetensorsTensorEntry = SafetensorsRawTensor;
+
+enum class SfCommonTransform : uint8_t {
+	Direct = 0,
+	NormAddOneF32 = 1,
+	NegExpF32 = 2,
+	CastF32 = 3,
+	StackedExperts = 4,
+};
+
+struct SfExpertKey {
+	uint32_t layer = 0u;
+	std::string base_name;
+
+	bool operator<(const SfExpertKey &o) const
+	{
+		return (layer != o.layer) ? (layer < o.layer) : (base_name < o.base_name);
+	}
+};
+
 class SafetensorsHfArchive {
 public:
 	SafetensorsHfArchive() = default;
@@ -82,6 +102,22 @@ private:
 	               const std::string &name_prefix = "");
 	int build_config_from_json(std::string *err);
 };
+
+int sf_apply_f32_transform(const SafetensorsHfArchive &archive, const SafetensorsTensorEntry &entry,
+                           SfCommonTransform kind, std::vector<uint8_t> &out,
+                           std::string *err = nullptr);
+
+int sf_materialize_direct(const SafetensorsHfArchive &archive, const SafetensorsTensorEntry &entry,
+                          const TensorView &tv, std::vector<uint8_t> &out,
+                          std::string *err = nullptr);
+
+bool sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::string &canon,
+                                           const SafetensorsTensorEntry &entry,
+                                           SfCommonTransform &out_kind, TensorView &out_tv,
+                                           std::string *err = nullptr);
+
+int sf_concat_stacked_experts_bytes(const std::vector<std::vector<uint8_t>> &slices,
+                                    std::vector<uint8_t> &out, std::string *err = nullptr);
 
 } /* namespace cinder */
 

@@ -18,11 +18,13 @@
 #include "parakeet_config.h"
 #include "tts_config.h"
 
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cinder {
@@ -68,6 +70,82 @@ enum class ArchKind : uint32_t {
 	Gemma3n =
 		29, /* Google Gemma 3n text (AltUp, Laurel, MatFormer, Gaussian Top-K, KV sharing, PLE) */
 };
+
+/*
+ * Declarative per-architecture metadata and capability flags shared across
+ * placement planning, CLI diagnostics, and serving endpoints.
+ */
+struct ArchDescriptor {
+	ArchKind arch;
+	std::string_view canonical_name;
+	bool is_modality;
+	bool is_bidirectional_arch;
+	bool supports_dual_gpu;
+	bool supports_disagg;
+	bool supports_prefill_accel;
+	bool supports_moe_cache;
+};
+
+inline constexpr std::array<ArchDescriptor, 30> kArchDescriptors = {{
+	{ArchKind::Llama, "llama", false, false, true, true, true, true},
+	{ArchKind::Qwen2, "qwen2", false, false, true, true, true, true},
+	{ArchKind::Qwen3, "qwen3", false, false, true, true, true, true},
+	{ArchKind::Qwen35, "qwen35", false, false, true, true, true, true},
+	{ArchKind::Qwen35Moe, "qwen35moe", false, false, true, true, true, true},
+	{ArchKind::Qwen4Exp, "qwen4exp", false, false, true, true, true, false},
+	{ArchKind::Inkling2Loop, "inkling2_loop", false, false, true, false, false, false},
+	{ArchKind::DeepSeekMla, "deepseek2", false, false, true, true, true, true},
+	{ArchKind::Glm5Next, "glm5_next", false, false, true, true, true, false},
+	{ArchKind::Mistral, "mistral", false, false, true, true, true, true},
+	{ArchKind::Gemma, "gemma", false, false, true, true, true, true},
+	{ArchKind::Bert, "bert", false, true, false, false, false, false},
+	{ArchKind::ModernBert, "modernbert", false, true, false, false, false, false},
+	{ArchKind::Gemma3, "gemma3", false, true, false, false, false, false},
+	{ArchKind::Phi3, "phi3", false, false, true, true, true, true},
+	{ArchKind::GptOss, "gpt-oss", false, false, true, true, true, true},
+	{ArchKind::Whisper, "whisper", true, false, false, false, false, false},
+	{ArchKind::Llama4, "llama4", false, false, true, true, true, true},
+	{ArchKind::Gemma4, "gemma4", false, false, true, true, true, true},
+	{ArchKind::Qwen3Tts, "qwen3_tts", true, false, false, false, false, false},
+	{ArchKind::MiniMaxM2, "minimax_m2", false, false, true, true, true, true},
+	{ArchKind::Cohere, "cohere", false, false, true, true, true, true},
+	{ArchKind::Parakeet, "parakeet", true, false, false, false, false, false},
+	{ArchKind::Kokoro, "kokoro", true, false, false, false, false, false},
+	{ArchKind::OrpheusTts, "orpheus_tts", false, false, true, false, true, false},
+	{ArchKind::NemotronH, "nemotron_h", false, false, true, true, true, false},
+	{ArchKind::Lfm2, "lfm2", false, false, true, true, true, true},
+	{ArchKind::GraniteHybrid, "granitehybrid", false, false, true, true, true, true},
+	{ArchKind::Bamba, "bamba", false, false, true, true, true, true},
+	{ArchKind::Gemma3n, "gemma3n", false, false, true, true, true, true},
+}};
+
+inline constexpr ArchDescriptor kUnknownArchDescriptor{
+	static_cast<ArchKind>(0xFFFFFFFFu), "unknown", false, false, false, false, false, false,
+};
+
+static_assert(kArchDescriptors.size() == static_cast<size_t>(ArchKind::Gemma3n) + 1u,
+              "kArchDescriptors must cover every ArchKind enumerator");
+
+constexpr bool arch_descriptors_are_valid()
+{
+	for (size_t i = 0u; i < kArchDescriptors.size(); ++i) {
+		const ArchDescriptor &d = kArchDescriptors[i];
+		if (static_cast<size_t>(d.arch) != i || d.canonical_name.empty())
+			return false;
+		if (d.supports_dual_gpu != (!d.is_modality && !d.is_bidirectional_arch))
+			return false;
+	}
+	return true;
+}
+
+static_assert(arch_descriptors_are_valid(),
+              "kArchDescriptors entries must be indexed by ArchKind value");
+
+inline constexpr const ArchDescriptor &arch_descriptor(ArchKind arch)
+{
+	const size_t idx = static_cast<size_t>(arch);
+	return (idx < kArchDescriptors.size()) ? kArchDescriptors[idx] : kUnknownArchDescriptor;
+}
 
 enum class FfnActivation : uint8_t {
 	SwiGlu = 0,     /* silu(gate) * up (default for decoders) */
