@@ -735,7 +735,8 @@ void test_router_config_syntax_and_types()
 	                    "unified-first, metal-only, prefill-first, cuda-first");
 	expect_config_error(fx, "[router]\nidle_tll = \"10m\"\n", -EINVAL, "2: unknown key 'idle_tll' in [router]");
 	expect_config_error(fx, "\n\nextra = 1\n", -EINVAL,
-			    "3: unknown top-level key 'extra' (expected [router] and [[models]])");
+	                    "3: unknown top-level key 'extra' (expected [router], [[devices]], and "
+	                    "[[models]])");
 	expect_config_error(fx, "router = 3\n", -EINVAL, "1: 'router' must be a table ([router])");
 	expect_config_error(fx, "models = 3\n", -EINVAL, "1: 'models' must be an array of tables ([[models]])");
 	expect_config_error(fx, "[models]\nid = \"a\"\n", -EINVAL, "1: 'models' must be an array of tables ([[models]])");
@@ -1855,6 +1856,276 @@ void test_router_config_gpu_watchdog()
 	            "validation\n");
 }
 
+void test_router_config_devices_and_cuda()
+{
+	/* Canonical device ID parser */
+	{
+		FitGpuChoice kind{};
+		uint32_t idx = 99u;
+		CHECK(parse_canonical_device_id("metal", kind, idx) &&
+		      kind == FitGpuChoice::Metal && idx == 0u);
+		CHECK(parse_canonical_device_id("hip:0", kind, idx) && kind == FitGpuChoice::Hip &&
+		      idx == 0u);
+		CHECK(parse_canonical_device_id("hip:15", kind, idx) && kind == FitGpuChoice::Hip &&
+		      idx == 15u);
+		CHECK(parse_canonical_device_id("cuda:0", kind, idx) &&
+		      kind == FitGpuChoice::Cuda && idx == 0u);
+		CHECK(parse_canonical_device_id("cuda:7", kind, idx) &&
+		      kind == FitGpuChoice::Cuda && idx == 7u);
+
+		CHECK(!parse_canonical_device_id("", kind, idx));
+		CHECK(!parse_canonical_device_id("metal:0", kind, idx));
+		CHECK(!parse_canonical_device_id("hip", kind, idx));
+		CHECK(!parse_canonical_device_id("cuda", kind, idx));
+		CHECK(!parse_canonical_device_id("hip:16", kind, idx));
+		CHECK(!parse_canonical_device_id("cuda:01", kind, idx));
+		CHECK(!parse_canonical_device_id("hip:-1", kind, idx));
+		CHECK(!parse_canonical_device_id("cpu:0", kind, idx));
+	}
+
+	ConfigFixture fx;
+	write_file(fx.td.at("conf/m.gguf"), "gguf");
+
+	/* Valid single CUDA device + single-cuda model + cuda_vram_budget_gb + cuda-first policy */
+	{
+		RouterConfig cfg;
+		std::string err;
+		const std::string toml = "[router]\n"
+					 "auto_policy = \"cuda-first\"\n"
+					 "\n"
+					 "[[devices]]\n"
+					 "id = \"cuda:0\"\n"
+					 "vram_budget_gb = 20.5\n"
+					 "\n"
+					 "[[models]]\n"
+					 "id = \"c\"\n"
+					 "model = \"./m.gguf\"\n"
+					 "mode = \"single-cuda\"\n"
+					 "device = \"cuda:0\"\n"
+					 "cuda_vram_budget_gb = 18.0\n";
+		CHECK(fx.load(toml, cfg, err) == 0);
+		CHECK(cfg.auto_policy == AutoPolicy::CudaFirst);
+		CHECK(!cfg.experimental_multi_egpu);
+		CHECK(cfg.devices.size() == 1u);
+		CHECK_STR(cfg.devices[0].id, "cuda:0");
+		CHECK(cfg.devices[0].kind == FitGpuChoice::Cuda);
+		CHECK(cfg.devices[0].enabled);
+		CHECK(cfg.devices[0].vram_budget_gb.has_value() &&
+		      *cfg.devices[0].vram_budget_gb == 20.5);
+		CHECK(cfg.models.size() == 1u);
+		CHECK(!cfg.models[0].mode_auto);
+		CHECK(cfg.models[0].mode == FitExecMode::SingleCuda);
+		CHECK_STR(cfg.models[0].device, "cuda:0");
+		CHECK(cfg.models[0].cuda_vram_budget_gb.has_value() &&
+		      *cfg.models[0].cuda_vram_budget_gb == 18.0);
+	}
+
+	/* Single-eGPU gate: >1 enabled external GPU fails by default, passes with opt-in or 2nd
+	 * device disabled, and respects CLI override + $CINDER_EXPERIMENTAL_MULTI_EGPU. */
+	const std::string two_egpu_toml = "[[devices]]\n"
+					  "id = \"hip:0\"\n"
+					  "kind = \"hip\"\n"
+					  "socket = \"/tmp/macrdnad-0.sock\"\n"
+					  "\n"
+					  "[[devices]]\n"
+					  "id = \"cuda:0\"\n"
+					  "kind = \"cuda\"\n"
+					  "\n"
+					  "[[models]]\n"
+					  "id = \"a\"\n"
+					  "model = \"./m.gguf\"\n"
+					  "device = \"cuda:0\"\n";
+	expect_config_error(fx, two_egpu_toml, -EINVAL,
+	                    "1: more than one enabled external GPU in [[devices]] requires "
+	                    "[router] experimental_multi_egpu = true (macrdna/macnv currently "
+	                    "support one active eGPU)");
+
+	{
+		/* CLI --experimental-multi-egpu unlocks 2+ [[devices]] even when TOML omits it. */
+		const std::string p = fx.td.at("conf/multi_ov.toml");
+		write_file(p, two_egpu_toml);
+		RouterConfig cfg;
+		std::string err;
+		CHECK(load_router_config(p, fx.models_dir, false, cfg, &err, true) == 0);
+		CHECK(cfg.experimental_multi_egpu);
+		CHECK(cfg.devices.size() == 2u);
+		CHECK_STR(cfg.devices[0].socket, "/tmp/macrdnad-0.sock");
+
+		/* CLI --no-experimental-multi-egpu rejects even when TOML enables it. */
+		const std::string p2 = fx.td.at("conf/multi_toml.toml");
+		write_file(p2, "[router]\nexperimental_multi_egpu = true\n" + two_egpu_toml);
+		CHECK(load_router_config(p2, fx.models_dir, false, cfg, &err) == 0);
+		CHECK(cfg.experimental_multi_egpu);
+		CHECK(load_router_config(p2, fx.models_dir, false, cfg, &err, false) == -EINVAL);
+		CHECK_CONTAINS(err, "experimental_multi_egpu = true");
+	}
+
+	/* Second device disabled does not trip the single-eGPU gate. */
+	{
+		RouterConfig cfg;
+		std::string err;
+		const std::string one_enabled = "[[devices]]\n"
+						"id = \"hip:0\"\n"
+						"[[devices]]\n"
+						"id = \"cuda:0\"\n"
+						"enabled = false\n"
+						"[[models]]\n"
+						"id = \"a\"\n"
+						"model = \"./m.gguf\"\n"
+						"device = \"hip:0\"\n";
+		CHECK(fx.load(one_enabled, cfg, err) == 0);
+		CHECK(cfg.devices.size() == 2u);
+		CHECK(!cfg.devices[1].enabled);
+	}
+
+	/* $CINDER_EXPERIMENTAL_MULTI_EGPU=1 enables multi-eGPU unless overridden to false by TOML
+	 * or CLI --no-experimental-multi-egpu. */
+	{
+		::setenv("CINDER_EXPERIMENTAL_MULTI_EGPU", "1", 1);
+		RouterConfig cfg;
+		std::string err;
+		CHECK(fx.load(two_egpu_toml, cfg, err) == 0);
+		CHECK(cfg.experimental_multi_egpu);
+		CHECK(fx.load("[router]\nexperimental_multi_egpu = false\n" + two_egpu_toml, cfg,
+		              err) == -EINVAL);
+		CHECK_CONTAINS(err, "experimental_multi_egpu = true");
+		const std::string p = fx.td.at("conf/env_ov_false.toml");
+		write_file(p, two_egpu_toml);
+		CHECK(load_router_config(p, fx.models_dir, false, cfg, &err, false) == -EINVAL);
+		CHECK_CONTAINS(err, "experimental_multi_egpu = true");
+		::unsetenv("CINDER_EXPERIMENTAL_MULTI_EGPU");
+	}
+
+	/* Validation errors on [[devices]], model device, and reserved flags. */
+	expect_config_error(fx, "devices = 3\n", -EINVAL,
+	                    "1: 'devices' must be an array of tables ([[devices]])");
+	expect_config_error(fx, "[[devices]]\nkind = \"hip\"\n", -EINVAL,
+	                    "1: [[devices]] entry is missing required key 'id'");
+	expect_config_error(fx, "[[devices]]\nid = \"metal\"\n", -EINVAL,
+	                    "2: [[devices]] 'id' must be \"hip:<0..15>\" or \"cuda:<0..15>\"");
+	expect_config_error(fx, "[[devices]]\nid = \"hip:0\"\nkind = \"cuda\"\n", -EINVAL,
+	                    "3: [[devices]] 'kind' does not match device id 'hip:0'");
+	expect_config_error(fx, "[[devices]]\nid = \"cuda:0\"\nsocket = \"/tmp/x.sock\"\n", -EINVAL,
+	                    "3: [[devices]] 'socket' is valid only for kind = \"hip\"");
+	expect_config_error(fx,
+	                    "[router]\nexperimental_multi_egpu = true\n"
+	                    "[[devices]]\nid = \"hip:0\"\n[[devices]]\nid = \"hip:0\"\n",
+	                    -EINVAL, "6: duplicate device id 'hip:0' in [[devices]]");
+	expect_config_error(fx,
+	                    "[[devices]]\nid = \"hip:0\"\n"
+	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\ndevice = \"cuda:0\"\n",
+	                    -EINVAL,
+	                    "6: model 'a' targets device 'cuda:0' which is not enabled in "
+	                    "[[devices]]");
+	expect_config_error(fx, "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\ndevice = \"hip\"\n",
+	                    -EINVAL,
+	                    "4: 'device' must be \"metal\", \"hip:<0..15>\", or \"cuda:<0..15>\"");
+	expect_config_error(fx,
+	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+	                    "extra_args = [\"--cuda-vram-budget-gb\", \"20\"]\n",
+	                    -EINVAL,
+	                    "4: extra_args must not contain '--cuda-vram-budget-gb': set it with "
+	                    "the 'cuda_vram_budget_gb' key instead");
+	expect_config_error(fx,
+	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+	                    "extra_args = [\"--experimental-multi-egpu\"]\n",
+	                    -EINVAL,
+	                    "4: extra_args must not contain '--experimental-multi-egpu': set it "
+	                    "with the '[router] experimental_multi_egpu' key instead");
+
+	/* [[devices]] socket validation: reject control chars, relative/flag paths, and overlong paths. */
+	expect_config_error(
+		fx, "[[devices]]\nid = \"hip:0\"\nsocket = \"relative.sock\"\n", -EINVAL,
+		"3: [[devices]] 'socket' must be an absolute path starting with '/' or '~/'");
+	expect_config_error(
+		fx, "[[devices]]\nid = \"hip:0\"\nsocket = \"--bad-flag\"\n", -EINVAL,
+		"3: [[devices]] 'socket' must be an absolute path starting with '/' or '~/'");
+	expect_config_error(fx, "[[devices]]\nid = \"hip:0\"\nsocket = \"/tmp/bad\\n.sock\"\n",
+	                    -EINVAL, "3: [[devices]] 'socket' must not contain control characters");
+	{
+		const std::string long_sock = "/tmp/" + std::string(140u, 'a') + ".sock";
+		expect_config_error(
+			fx, "[[devices]]\nid = \"hip:0\"\nsocket = \"" + long_sock + "\"\n",
+			-EINVAL,
+			"3: [[devices]] 'socket' path exceeds Unix socket limit (103 bytes)");
+	}
+	/* ~/ expansion for [[devices]] socket succeeds and yields an absolute path. */
+	{
+		RouterConfig cfg;
+		std::string err;
+		const char *orig_home = std::getenv("HOME");
+		const std::string saved_home = orig_home ? orig_home : "";
+		::setenv("HOME", "/tmp", 1);
+		CHECK(fx.load("[[devices]]\nid = \"hip:0\"\nsocket = \"~/macrdnad.sock\"\n", cfg,
+		              err) == 0);
+		CHECK(cfg.devices.size() == 1u);
+		CHECK_STR(cfg.devices[0].socket, "/tmp/macrdnad.sock");
+		if (orig_home)
+			::setenv("HOME", saved_home.c_str(), 1);
+		else
+			::unsetenv("HOME");
+	}
+
+	/* Multiple enabled HIP [[devices]] require explicit, distinct sockets. */
+	expect_config_error(fx,
+	                    "[router]\nexperimental_multi_egpu = true\n"
+	                    "[[devices]]\nid = \"hip:0\"\n"
+	                    "[[devices]]\nid = \"hip:1\"\n",
+	                    -EINVAL,
+	                    "3: [[devices]] entry 'hip:0' must set an explicit 'socket' when "
+	                    "multiple HIP devices are enabled");
+	expect_config_error(fx,
+	                    "[router]\nexperimental_multi_egpu = true\n"
+	                    "[[devices]]\nid = \"hip:0\"\nsocket = \"/tmp/r9700.sock\"\n"
+	                    "[[devices]]\nid = \"hip:1\"\nsocket = \"/tmp/r9700.sock\"\n",
+	                    -EINVAL,
+	                    "6: duplicate [[devices]] HIP 'socket' '/tmp/r9700.sock' on 'hip:1'");
+	{
+		RouterConfig cfg;
+		std::string err;
+		CHECK(fx.load("[router]\nexperimental_multi_egpu = true\n"
+		              "[[devices]]\nid = \"hip:0\"\nsocket = \"/tmp/r9700-0.sock\"\n"
+		              "[[devices]]\nid = \"hip:1\"\nsocket = \"/tmp/r9700-1.sock\"\n",
+		              cfg, err) == 0);
+		CHECK(cfg.devices.size() == 2u);
+	}
+
+	/* Contradictory (mode, device) combinations are rejected at config load. */
+	expect_config_error(fx,
+	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+	                    "mode = \"single-metal\"\ndevice = \"cuda:0\"\n",
+	                    -EINVAL,
+	                    "5: model 'a' sets mode = \"single-metal\" which conflicts with device "
+	                    "= \"cuda:0\"");
+	expect_config_error(
+		fx,
+		"[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+		"mode = \"single-cuda\"\ndevice = \"hip:0\"\n",
+		-EINVAL,
+		"5: model 'a' sets mode = \"single-cuda\" which conflicts with device = \"hip:0\"");
+	expect_config_error(
+		fx,
+		"[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+		"mode = \"single-hip\"\ndevice = \"metal\"\n",
+		-EINVAL,
+		"5: model 'a' sets mode = \"single-hip\" which conflicts with device = \"metal\"");
+	expect_config_error(
+		fx,
+		"[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+		"mode = \"single-cpu\"\ndevice = \"metal\"\n",
+		-EINVAL,
+		"5: model 'a' sets mode = \"single-cpu\" which conflicts with device = \"metal\"");
+	expect_config_error(fx,
+	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+	                    "mode = \"layer-split\"\nfirst_gpu = \"hip\"\nsecond_gpu = \"metal\"\n"
+	                    "device = \"cuda:0\"\n",
+	                    -EINVAL,
+	                    "7: model 'a' sets mode = \"layer-split\" which conflicts with device "
+	                    "= \"cuda:0\"");
+
+	std::printf("  [PASS] router config [[devices]], CUDA fields, and single-eGPU gate\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1880,6 +2151,7 @@ int main()
 	test_router_config_weights_isq();
 	test_router_config_loras();
 	test_router_config_gpu_watchdog();
+	test_router_config_devices_and_cuda();
 	std::printf("[PASS] test_cinder_toml: TOML subset parser, router config loader, routes and profile overlays\n");
 	return 0;
 }
