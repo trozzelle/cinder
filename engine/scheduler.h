@@ -612,8 +612,12 @@ public:
 	void debug_set_force_verify_batched_enotsup(bool enable);
 	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
 	                           uint32_t *out_current_k = nullptr) const;
+	bool debug_kv_block_bounds(uint32_t &out_total, uint32_t &out_max,
+	                           uint32_t &out_avail) const;
 	std::unique_ptr<ComputeBackend>
 	debug_swap_primary_backend(std::unique_ptr<ComputeBackend> be);
+	std::unique_ptr<ComputeBackend>
+	debug_swap_secondary_backend(std::unique_ptr<ComputeBackend> be);
 
 private:
 	struct ExecState;

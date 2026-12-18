@@ -123,6 +123,7 @@ ENGINE_FULL_EXTRA_NAMES := \
 	scope_lens \
 	spec_drafter \
 	scheduler \
+	scheduler_topology \
 	scheduler_exec \
 	model_session_bootstrap \
 	calibrate_probe \
