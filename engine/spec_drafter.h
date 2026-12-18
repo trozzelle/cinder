@@ -1,0 +1,249 @@
+/*
+ * Cinder: engine/spec_drafter.h
+ *
+ * Unified speculative drafter interfaces:
+ *   - SidecarDrafterHost: zero-copy device-resident sidecar capability (DFlash2, EAGLE-3)
+ *     owned by CpuRefBackend, MetalBackend, and HipBackend.
+ *   - SpecDrafter: scheduler-facing drafter abstraction covering External, Mtp, DFlash2,
+ *     Eagle3, Ngram, and PredictionCursor, including hybrid prompt-copy extension and
+ *     adaptive draft-length resolution.
+ */
+#ifndef CINDER_ENGINE_SPEC_DRAFTER_H
+#define CINDER_ENGINE_SPEC_DRAFTER_H
+
+#include "draft_hybrid.h"
+#include "engine_options.h"
+#include "prediction_cursor.h"
+#include "spec_adaptive.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+struct macrdna_metal_buf;
+
+namespace cinder
+{
+
+class ComputeBackend;
+struct EngineOptions;
+struct ModelConfig;
+class TokenConstraint;
+class Tokenizer;
+
+enum class SidecarDrafterKind : uint8_t {
+	DFlash2 = 0,
+	Eagle3 = 1,
+};
+
+struct SidecarDraftResult {
+	std::vector<int32_t> tokens;
+	std::vector<float> logits; /* populated only when want_logits == true */
+};
+
+/* Zero-copy device-resident sidecar drafter capability owned by Cpu/Metal/Hip backends. */
+class SidecarDrafterHost
+{
+public:
+	virtual ~SidecarDrafterHost() = default;
+
+	virtual int load(SidecarDrafterKind kind, const std::string &dir,
+	                 std::string *err = nullptr) = 0;
+	virtual bool has_loaded(SidecarDrafterKind kind) const = 0;
+	virtual uint32_t max_draft_tokens() const = 0; /* block_size - 1 for DFlash2, 0 if none */
+	virtual uint32_t block_size() const
+	{
+		return 0u;
+	}
+	virtual int propose(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
+	                    SidecarDraftResult &out, bool want_logits = false,
+	                    std::string *err = nullptr) = 0;
+	virtual int commit_taps(const int32_t *accepted_tokens, uint32_t n_accepted) = 0;
+	virtual int rollback_kv(size_t new_kv_len, std::string *err = nullptr) = 0;
+	virtual int reset_state() = 0;
+};
+
+enum class SpecDrafterKind : uint8_t {
+	External = 0,
+	Mtp = 1,
+	DFlash2 = 2,
+	Eagle3 = 3,
+	Ngram = 4,
+	PredictionCursor = 5,
+};
+
+struct SpecProposeContext {
+	int32_t anchor_token = 0;
+	uint32_t pos = 0u;
+	uint32_t max_drafts = 0u;
+	uint32_t vocab_size = 0u;
+	bool stochastic = false;
+	const EngineOptions *eff_opts = nullptr;
+	std::mt19937_64 *rng = nullptr;
+	TokenConstraint *constraint = nullptr;
+	const Tokenizer *tokenizer = nullptr;
+	PromptCopyMatcher *copy_matcher = nullptr;
+	const HybridDraftConfig *hybrid_cfg = nullptr;
+	bool hybrid_copy_allowed = false;
+	uint32_t hybrid_max_k = 0u;
+	uint32_t active_slots = 1u;
+	uint32_t ngram_min_match = 2u;
+	PredictionCursor *pred_cursor = nullptr;
+	size_t cur_mtp_h_offset = 0u;
+	bool mtp_has_prev_h = false;
+	std::vector<float> *scratch_logits = nullptr;
+};
+
+struct SpecProposeOutcome {
+	std::vector<int32_t> tokens;
+	std::vector<std::vector<float>> draft_probs;
+	bool counts_draft_time = true;
+	bool ngram_miss = false;
+};
+
+struct SpecCommitContext {
+	const int32_t *verify_tokens = nullptr;
+	uint32_t K = 0u;
+	uint32_t commit_idx = 0u;
+	uint32_t slot_pos = 0u;
+	bool done = false;
+	bool taps_armed = false;
+	bool draft_zero_replay = false;
+	bool draft_has_recurrent = false;
+	size_t cur_mtp_h_offset = 0u;
+	bool mtp_has_prev_h = false;
+};
+
+struct SpecCommitOutcome {
+	bool tap_commit_failed = false;
+	int tap_commit_rc = 0;
+	size_t next_mtp_h_offset = 0u;
+	bool next_mtp_has_prev_h = false;
+	double handoff_us = 0.0;
+	uint64_t handoff_count = 0u;
+};
+
+/* Unified scheduler-facing drafter contract covering External, Mtp, DFlash2, Eagle3, Ngram, PredictionCursor. */
+class SpecDrafter
+{
+public:
+	virtual ~SpecDrafter() = default;
+
+	virtual SpecDrafterKind kind() const = 0;
+	virtual DraftMode mode() const = 0;
+	virtual bool supports_batched() const = 0;
+	virtual bool supports_hybrid_copy() const
+	{
+		return false;
+	}
+	virtual bool fallback_to_plain_on_propose_error() const
+	{
+		return false;
+	}
+	virtual bool uses_target_taps() const
+	{
+		return false;
+	}
+	virtual bool owns_secondary_kv_blocks() const
+	{
+		return false;
+	}
+	virtual uint32_t max_round_drafts(uint32_t requested_max_drafts) const
+	{
+		return requested_max_drafts;
+	}
+
+	virtual int arm_slot0_taps(ComputeBackend &target, const std::vector<uint32_t> &tap_layers)
+	{
+		(void)target;
+		(void)tap_layers;
+		return 0;
+	}
+	virtual int disarm_slot0_taps(ComputeBackend &target)
+	{
+		(void)target;
+		return 0;
+	}
+	virtual int prepare_round_state(bool draft_zero_replay, bool draft_has_recurrent,
+	                                std::string *err = nullptr)
+	{
+		(void)draft_zero_replay;
+		(void)draft_has_recurrent;
+		(void)err;
+		return 0;
+	}
+
+	virtual int propose_slot0(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
+	                          std::vector<int32_t> &out_tokens, std::string *err = nullptr) = 0;
+
+	virtual int propose_slot0_round(const SpecProposeContext &ctx, SpecProposeOutcome &out,
+	                                std::string *err = nullptr);
+
+	virtual int maintain_on_zero_draft(const SpecProposeContext &ctx,
+	                                   std::string *err = nullptr)
+	{
+		(void)ctx;
+		(void)err;
+		return 0;
+	}
+
+	virtual int commit_prefill_taps(ComputeBackend &target, const int32_t *tokens,
+	                                uint32_t n_tokens)
+	{
+		(void)target;
+		(void)tokens;
+		(void)n_tokens;
+		return 0;
+	}
+
+	virtual int commit_slot0(const int32_t *verify_tokens, uint32_t accepted_len,
+	                         uint32_t pos_after_accept, std::string *err = nullptr) = 0;
+
+	virtual int commit_slot0_round(const SpecCommitContext &ctx, SpecCommitOutcome &out,
+	                               std::string *err = nullptr);
+
+	virtual void truncate_kv_on_reject(uint32_t keep_blks)
+	{
+		(void)keep_blks;
+	}
+
+	virtual int rollback_slot0(size_t new_kv_len, std::string *err = nullptr)
+	{
+		(void)new_kv_len;
+		(void)err;
+		return 0;
+	}
+	virtual int reset_slot0()
+	{
+		return 0;
+	}
+};
+
+uint32_t resolve_adaptive_draft_k(const EngineOptions &opts, const AdaptiveDraftController &ctrl,
+                                  uint32_t hard_max_k, uint32_t active_slots,
+                                  bool &adaptive_backed_off);
+
+std::unique_ptr<SpecDrafter> make_sidecar_spec_drafter(SidecarDrafterHost &host,
+                                                       SidecarDrafterKind kind,
+                                                       ComputeBackend *primary);
+
+std::unique_ptr<SpecDrafter> make_ngram_spec_drafter(PromptCopyMatcher *matcher = nullptr,
+                                                     uint32_t min_match = 2u);
+
+std::unique_ptr<SpecDrafter>
+make_prediction_cursor_spec_drafter(PredictionCursor *cursor = nullptr);
+
+std::unique_ptr<SpecDrafter> make_mtp_spec_drafter(ComputeBackend *primary, ComputeBackend *draft,
+                                                   macrdna_metal_buf *shared,
+                                                   uint32_t mtp_hidden_dim, uint32_t vocab_size,
+                                                   bool wire_f32);
+
+std::unique_ptr<SpecDrafter> make_external_spec_drafter(ComputeBackend *draft,
+                                                        const ModelConfig *draft_cfg);
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_SPEC_DRAFTER_H */

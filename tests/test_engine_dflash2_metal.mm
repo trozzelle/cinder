@@ -749,11 +749,14 @@ void test_cpu_metal_parity_plain_trunk()
 		      (std::string(tc.name) + " cpu target: " + err).c_str());
 		CHECK(open_target(gguf.path, true, HeadScreenMode::Off, mtl, err),
 		      (std::string(tc.name) + " metal target: " + err).c_str());
-		CHECK(cpu.be->load_dflash2_drafter(ckpt.path, &err) == 0,
+		SidecarDrafterHost *c_host = cpu.be->sidecar_drafter_host();
+		SidecarDrafterHost *m_host = mtl.be->sidecar_drafter_host();
+		CHECK(c_host != nullptr && m_host != nullptr, "hosts present");
+		CHECK(c_host->load(SidecarDrafterKind::DFlash2, ckpt.path, &err) == 0,
 		      (std::string(tc.name) + " cpu load d2: " + err).c_str());
-		CHECK(mtl.be->load_dflash2_drafter(ckpt.path, &err) == 0,
+		CHECK(m_host->load(SidecarDrafterKind::DFlash2, ckpt.path, &err) == 0,
 		      (std::string(tc.name) + " metal load d2: " + err).c_str());
-		CHECK(mtl.be->dflash2_block_size() == sc.block_size, "dflash2_block_size matches");
+		CHECK(m_host->block_size() == sc.block_size, "block_size matches");
 
 		auto fwd = [](BackendBundle &b, uint32_t pos, const std::vector<int32_t> &toks) {
 			int rc =
@@ -768,63 +771,58 @@ void test_cpu_metal_parity_plain_trunk()
 
 		const std::vector<int32_t> p0 = {5, 6, 7, 8, 9, 10};
 		const std::vector<int32_t> v1 = {11, 12, 13, 14, 15};
-		CHECK(fwd(cpu, 0u, p0) == 0 && cpu.be->commit_dflash2_taps(6u) == 0,
+		CHECK(fwd(cpu, 0u, p0) == 0 && c_host->commit_taps(nullptr, 6u) == 0,
 		      "cpu commit 6");
-		CHECK(fwd(mtl, 0u, p0) == 0 && mtl.be->commit_dflash2_taps(6u) == 0,
+		CHECK(fwd(mtl, 0u, p0) == 0 && m_host->commit_taps(nullptr, 6u) == 0,
 		      "metal commit 6");
-		CHECK(fwd(cpu, 6u, v1) == 0 && cpu.be->commit_dflash2_taps(3u) == 0,
+		CHECK(fwd(cpu, 6u, v1) == 0 && c_host->commit_taps(nullptr, 3u) == 0,
 		      "cpu partial commit 3");
-		CHECK(fwd(mtl, 6u, v1) == 0 && mtl.be->commit_dflash2_taps(3u) == 0,
+		CHECK(fwd(mtl, 6u, v1) == 0 && m_host->commit_taps(nullptr, 3u) == 0,
 		      "metal partial commit 3");
 
-		std::vector<int32_t> c_tok, m_tok;
-		std::vector<float> c_lg, m_lg;
-		CHECK(cpu.be->run_dflash2_draft_block(14, 9u, 7u, c_tok, &c_lg, &err) == 0,
+		SidecarDraftResult c_res, m_res;
+		CHECK(c_host->propose(14, 9u, 7u, c_res, true, &err) == 0,
 		      (std::string(tc.name) + " cpu draft: " + err).c_str());
-		CHECK(mtl.be->run_dflash2_draft_block(14, 9u, 7u, m_tok, &m_lg, &err) == 0,
+		CHECK(m_host->propose(14, 9u, 7u, m_res, true, &err) == 0,
 		      (std::string(tc.name) + " metal draft: " + err).c_str());
-		CHECK(m_tok == c_tok, (std::string(tc.name) + ": tokens match CPU").c_str());
-		const float diff = max_abs_diff(m_lg, c_lg);
+		CHECK(m_res.tokens == c_res.tokens,
+		      (std::string(tc.name) + ": tokens match CPU").c_str());
+		const float diff = max_abs_diff(m_res.logits, c_res.logits);
 		CHECK(diff < 5e-3f, (std::string(tc.name) + ": logit max diff < 5e-3").c_str());
 
 		/* Rollback + forward rollback refusal + reset + gap restart + backlog trim */
-		CHECK(mtl.be->rollback_dflash2_kv(12u, &err) == -ERANGE,
-		      "forward rollback -> -ERANGE");
-		CHECK(cpu.be->rollback_dflash2_kv(6u, &err) == 0 &&
-		              mtl.be->rollback_dflash2_kv(6u, &err) == 0,
+		CHECK(m_host->rollback_kv(12u, &err) == -ERANGE, "forward rollback -> -ERANGE");
+		CHECK(c_host->rollback_kv(6u, &err) == 0 && m_host->rollback_kv(6u, &err) == 0,
 		      "rollback to 6");
-		std::vector<int32_t> c_rb, m_rb;
-		std::vector<float> c_rb_lg, m_rb_lg;
-		CHECK(cpu.be->run_dflash2_draft_block(11, 6u, 7u, c_rb, &c_rb_lg, &err) == 0 &&
-		              mtl.be->run_dflash2_draft_block(11, 6u, 7u, m_rb, &m_rb_lg, &err) ==
-		                      0,
+		SidecarDraftResult c_rb, m_rb;
+		CHECK(c_host->propose(11, 6u, 7u, c_rb, true, &err) == 0 &&
+		              m_host->propose(11, 6u, 7u, m_rb, true, &err) == 0,
 		      "draft after rollback");
-		CHECK(m_rb == c_rb && max_abs_diff(m_rb_lg, c_rb_lg) < 5e-3f,
+		CHECK(m_rb.tokens == c_rb.tokens && max_abs_diff(m_rb.logits, c_rb.logits) < 5e-3f,
 		      (std::string(tc.name) + ": post-rollback parity").c_str());
 
-		CHECK(cpu.be->run_dflash2_draft_block(11, 20u, 7u, c_rb, &c_rb_lg, &err) == 0 &&
-		              mtl.be->run_dflash2_draft_block(11, 20u, 7u, m_rb, &m_rb_lg, &err) ==
-		                      0,
+		CHECK(c_host->propose(11, 20u, 7u, c_rb, true, &err) == 0 &&
+		              m_host->propose(11, 20u, 7u, m_rb, true, &err) == 0,
 		      "draft after position-gap restart");
-		CHECK(m_rb == c_rb && max_abs_diff(m_rb_lg, c_rb_lg) < 5e-3f,
+		CHECK(m_rb.tokens == c_rb.tokens && max_abs_diff(m_rb.logits, c_rb.logits) < 5e-3f,
 		      (std::string(tc.name) + ": position-gap restart parity").c_str());
 
 		cpu.be->reset_slot(0u);
 		mtl.be->reset_slot(0u);
-		CHECK(cpu.be->reset_dflash2_state() == 0 && mtl.be->reset_dflash2_state() == 0,
-		      "reset state");
+		CHECK(c_host->reset_state() == 0 && m_host->reset_state() == 0, "reset state");
 		const std::vector<int32_t> chunk8 = {5, 6, 7, 8, 9, 10, 11, 12};
 		for (uint32_t k = 0u; k < 3u; k++) {
-			CHECK(fwd(cpu, k * 8u, chunk8) == 0 && cpu.be->commit_dflash2_taps(8u) == 0,
+			CHECK(fwd(cpu, k * 8u, chunk8) == 0 &&
+			              c_host->commit_taps(nullptr, 8u) == 0,
 			      "cpu backlog");
-			CHECK(fwd(mtl, k * 8u, chunk8) == 0 && mtl.be->commit_dflash2_taps(8u) == 0,
+			CHECK(fwd(mtl, k * 8u, chunk8) == 0 &&
+			              m_host->commit_taps(nullptr, 8u) == 0,
 			      "metal backlog");
 		}
-		CHECK(cpu.be->run_dflash2_draft_block(13, 24u, 7u, c_rb, &c_rb_lg, &err) == 0 &&
-		              mtl.be->run_dflash2_draft_block(13, 24u, 7u, m_rb, &m_rb_lg, &err) ==
-		                      0,
+		CHECK(c_host->propose(13, 24u, 7u, c_rb, true, &err) == 0 &&
+		              m_host->propose(13, 24u, 7u, m_rb, true, &err) == 0,
 		      "draft after backlog trim");
-		CHECK(m_rb == c_rb && max_abs_diff(m_rb_lg, c_rb_lg) < 5e-3f,
+		CHECK(m_rb.tokens == c_rb.tokens && max_abs_diff(m_rb.logits, c_rb.logits) < 5e-3f,
 		      (std::string(tc.name) + ": backlog trim parity").c_str());
 	}
 }
@@ -847,29 +845,30 @@ void test_cpu_metal_parity_mhc_trunk()
 	      ("cpu mhc: " + err).c_str());
 	CHECK(open_target(gguf.path, true, HeadScreenMode::Off, mtl, err),
 	      ("metal mhc: " + err).c_str());
-	CHECK(cpu.be->load_dflash2_drafter(ckpt.path, &err) == 0,
+	SidecarDrafterHost *c_host = cpu.be->sidecar_drafter_host();
+	SidecarDrafterHost *m_host = mtl.be->sidecar_drafter_host();
+	CHECK(c_host != nullptr && m_host != nullptr, "mhc hosts present");
+	CHECK(c_host->load(SidecarDrafterKind::DFlash2, ckpt.path, &err) == 0,
 	      ("cpu load mhc d2: " + err).c_str());
-	CHECK(mtl.be->load_dflash2_drafter(ckpt.path, &err) == 0,
+	CHECK(m_host->load(SidecarDrafterKind::DFlash2, ckpt.path, &err) == 0,
 	      ("metal load mhc d2: " + err).c_str());
 
 	const std::vector<int32_t> p0 = {5, 6, 7, 8, 9, 10, 11};
 	CHECK(cpu.be->embed_tokens(p0.data(), 7u) == 0 &&
 	              cpu.be->run_layer_range_slot(0u, cpu.cfg.n_layers, 0u, 0u, 7u) == 0 &&
-	              cpu.be->sync() == 0 && cpu.be->commit_dflash2_taps(7u) == 0,
+	              cpu.be->sync() == 0 && c_host->commit_taps(nullptr, 7u) == 0,
 	      "cpu mhc forward + commit");
 	CHECK(mtl.be->embed_tokens(p0.data(), 7u) == 0 &&
 	              mtl.be->run_layer_range_slot(0u, mtl.cfg.n_layers, 0u, 0u, 7u) == 0 &&
-	              mtl.be->sync() == 0 && mtl.be->commit_dflash2_taps(7u) == 0,
+	              mtl.be->sync() == 0 && m_host->commit_taps(nullptr, 7u) == 0,
 	      "metal mhc forward + commit");
 
-	std::vector<int32_t> c_tok, m_tok;
-	std::vector<float> c_lg, m_lg;
-	CHECK(cpu.be->run_dflash2_draft_block(12, 7u, 7u, c_tok, &c_lg, &err) == 0,
-	      "cpu mhc draft");
-	CHECK(mtl.be->run_dflash2_draft_block(12, 7u, 7u, m_tok, &m_lg, &err) == 0,
-	      "metal mhc draft");
-	CHECK(m_tok == c_tok, "mHC trunk: Metal drafted tokens match CPU");
-	CHECK(max_abs_diff(m_lg, c_lg) < 5e-3f, "mHC trunk: Metal logit parity < 5e-3");
+	SidecarDraftResult c_res, m_res;
+	CHECK(c_host->propose(12, 7u, 7u, c_res, true, &err) == 0, "cpu mhc draft");
+	CHECK(m_host->propose(12, 7u, 7u, m_res, true, &err) == 0, "metal mhc draft");
+	CHECK(m_res.tokens == c_res.tokens, "mHC trunk: Metal drafted tokens match CPU");
+	CHECK(max_abs_diff(m_res.logits, c_res.logits) < 5e-3f,
+	      "mHC trunk: Metal logit parity < 5e-3");
 
 	/* Tapping the last mHC layer (no successor hc_attn) must fail with -ENOTSUP. */
 	TempDir bad_mhc("mhc_last_layer");
@@ -877,7 +876,7 @@ void test_cpu_metal_parity_mhc_trunk()
 	bad_sc.layer_ids = "[2]";
 	bad_sc.n_taps = 1u;
 	build_synthetic_dflash2_dir(bad_mhc.path, bad_sc);
-	CHECK(mtl.be->load_dflash2_drafter(bad_mhc.path, &err) == -ENOTSUP,
+	CHECK(m_host->load(SidecarDrafterKind::DFlash2, bad_mhc.path, &err) == -ENOTSUP,
 	      "tapping final mHC layer refused with -ENOTSUP");
 }
 
@@ -907,22 +906,22 @@ void test_head_screen_draft_2b_on()
 	std::string err;
 	CHECK(open_target(gguf.path, true, HeadScreenMode::On, mtl, err),
 	      ("metal hs2b target: " + err).c_str());
-	CHECK(mtl.be->load_dflash2_drafter(ckpt.path, &err) == 0,
+	SidecarDrafterHost *m_host = mtl.be->sidecar_drafter_host();
+	CHECK(m_host != nullptr && m_host->load(SidecarDrafterKind::DFlash2, ckpt.path, &err) == 0,
 	      ("metal hs2b load: " + err).c_str());
 
 	const std::vector<int32_t> p0 = {3, 4, 5, 6};
 	CHECK(mtl.be->embed_tokens(p0.data(), 4u) == 0 &&
 	              mtl.be->run_layer_range_slot(0u, mtl.cfg.n_layers, 0u, 0u, 4u) == 0 &&
-	              mtl.be->sync() == 0 && mtl.be->commit_dflash2_taps(4u) == 0,
+	              mtl.be->sync() == 0 && m_host->commit_taps(nullptr, 4u) == 0,
 	      "metal hs2b forward + commit");
-	std::vector<int32_t> toks;
-	std::vector<float> logits;
-	CHECK(mtl.be->run_dflash2_draft_block(7, 4u, 7u, toks, &logits, &err) == 0,
+	SidecarDraftResult res;
+	CHECK(m_host->propose(7, 4u, 7u, res, true, &err) == 0,
 	      ("metal hs2b draft: " + err).c_str());
-	CHECK(toks.size() == 7u && logits.size() == 7u * V, "hs2b draft output sizes");
-	for (int32_t t : toks)
+	CHECK(res.tokens.size() == 7u && res.logits.size() == 7u * V, "hs2b draft output sizes");
+	for (int32_t t : res.tokens)
 		CHECK(t >= 0 && t < static_cast<int32_t>(V), "hs2b token in vocab");
-	for (float v : logits)
+	for (float v : res.logits)
 		CHECK(std::isfinite(v), "hs2b logit finite");
 }
 
@@ -997,27 +996,26 @@ void test_strong_error_safety_and_preflight()
 	std::string err;
 	CHECK(open_target(gguf.path, true, HeadScreenMode::Off, mtl, err),
 	      ("target: " + err).c_str());
-	CHECK(mtl.be->load_dflash2_drafter(good.path, &err) == 0, ("load good: " + err).c_str());
+	SidecarDrafterHost *m_host = mtl.be->sidecar_drafter_host();
+	CHECK(m_host != nullptr && m_host->load(SidecarDrafterKind::DFlash2, good.path, &err) == 0,
+	      ("load good: " + err).c_str());
 
 	const std::vector<int32_t> p0 = {5, 6, 7, 8};
 	CHECK(mtl.be->embed_tokens(p0.data(), 4u) == 0 &&
 	              mtl.be->run_layer_range_slot(0u, mtl.cfg.n_layers, 0u, 0u, 4u) == 0 &&
-	              mtl.be->sync() == 0 && mtl.be->commit_dflash2_taps(4u) == 0,
+	              mtl.be->sync() == 0 && m_host->commit_taps(nullptr, 4u) == 0,
 	      "good commit");
-	std::vector<int32_t> tok_before, tok_after;
-	std::vector<float> lg_before, lg_after;
-	CHECK(mtl.be->run_dflash2_draft_block(9, 4u, 7u, tok_before, &lg_before, &err) == 0,
-	      "draft before");
+	SidecarDraftResult res_before, res_after;
+	CHECK(m_host->propose(9, 4u, 7u, res_before, true, &err) == 0, "draft before");
 
 	/* Failed reloads must leave the previously loaded drafter intact. */
-	CHECK(mtl.be->load_dflash2_drafter("/nonexistent/dflash2_ckpt", &err) != 0,
+	CHECK(m_host->load(SidecarDrafterKind::DFlash2, "/nonexistent/dflash2_ckpt", &err) != 0,
 	      "missing path fails");
-	CHECK(mtl.be->load_dflash2_drafter(bad_width.path, &err) == -EINVAL,
+	CHECK(m_host->load(SidecarDrafterKind::DFlash2, bad_width.path, &err) == -EINVAL,
 	      "wrong target_hidden_size fails");
-	CHECK(mtl.be->rollback_dflash2_kv(4u, &err) == 0, "state intact after failed reload");
-	CHECK(mtl.be->run_dflash2_draft_block(9, 4u, 7u, tok_after, &lg_after, &err) == 0,
-	      "draft after");
-	CHECK(tok_after == tok_before && lg_after == lg_before,
+	CHECK(m_host->rollback_kv(4u, &err) == 0, "state intact after failed reload");
+	CHECK(m_host->propose(9, 4u, 7u, res_after, true, &err) == 0, "draft after");
+	CHECK(res_after.tokens == res_before.tokens && res_after.logits == res_before.logits,
 	      "failed reload leaves drafter bit-identical");
 
 	/* Metal working-set preflight rejects tiny budget before loading target weights. */

@@ -1623,6 +1623,40 @@ void DualGpuEngine::sync_backends()
 	}
 }
 
+void DualGpuEngine::rebuild_spec_drafter()
+{
+	spec_drafter_.reset();
+	if (opts_.mode != ExecMode::Speculative)
+		return;
+	switch (opts_.draft_mode) {
+	case DraftMode::Ngram:
+		spec_drafter_ = make_ngram_spec_drafter(nullptr, opts_.ngram_min_match);
+		break;
+	case DraftMode::DFlash2:
+		if (primary_ && primary_->sidecar_drafter_host()) {
+			spec_drafter_ = make_sidecar_spec_drafter(*primary_->sidecar_drafter_host(),
+			                                          SidecarDrafterKind::DFlash2,
+			                                          primary_.get());
+		}
+		break;
+	case DraftMode::Eagle3:
+		if (primary_ && primary_->sidecar_drafter_host()) {
+			spec_drafter_ = make_sidecar_spec_drafter(*primary_->sidecar_drafter_host(),
+			                                          SidecarDrafterKind::Eagle3,
+			                                          primary_.get());
+		}
+		break;
+	case DraftMode::Mtp:
+		spec_drafter_ = make_mtp_spec_drafter(primary_.get(), draft_backend(), shared_,
+		                                      cfg_.mtp_hidden_dim(), cfg_.vocab_size,
+		                                      opts_.wire_f32);
+		break;
+	case DraftMode::External:
+		spec_drafter_ = make_external_spec_drafter(secondary_.get(), &draft_cfg_);
+		break;
+	}
+}
+
 void DualGpuEngine::shutdown()
 {
 	/* Stop execution worker before draining GPU queues and tearing down shared arena / backends */
@@ -1643,6 +1677,7 @@ void DualGpuEngine::shutdown()
 		(void)macrdna_metal_buf_destroy(shared_);
 		shared_ = nullptr;
 	}
+	spec_drafter_.reset();
 	secondary_.reset();
 	primary_.reset();
 	if (vision_backend_) {
@@ -1692,8 +1727,7 @@ void DualGpuEngine::shutdown()
 	expert_out_offset_          = 0u;
 	prefill_decode_slot_stride_ = 0u;
 	same_gpu_spec_              = false;
-	dflash2_tap_layers_.clear();
-	eagle3_tap_layers_.clear();
+	sidecar_tap_layers_.clear();
 	spec_hold_cost_curve_.reset();
 	effective_kv_seq_limit_     = 0u;
 	{
@@ -3031,142 +3065,58 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			}
 			break;
 		}
-		if (opts_.draft_mode == DraftMode::DFlash2) {
-			if (opts_.dflash2_model_path.empty()) {
-				set_err(err, "--draft-mode dflash2 requires --dflash2-model <checkpoint dir>");
+		if (opts_.draft_mode == DraftMode::DFlash2 ||
+		    opts_.draft_mode == DraftMode::Eagle3) {
+			const bool is_d2 = (opts_.draft_mode == DraftMode::DFlash2);
+			const char *label = is_d2 ? "DFlash2" : "EAGLE-3";
+			const std::string &model_path =
+				is_d2 ? opts_.dflash2_model_path : opts_.eagle3_model_path;
+			if (model_path.empty()) {
+				set_err(err, std::string(is_d2 ? "--draft-mode dflash2 requires "
+				                                 "--dflash2-model"
+				                               : "--draft-mode eagle3 requires "
+				                                 "--eagle3-model") +
+				                     " <checkpoint dir>");
 				shutdown();
 				return -EINVAL;
 			}
 			/* The drafter taps the target's own layers and drafts on the same device. */
 			if (opts_.draft_gpu != opts_.target_gpu) {
-				set_err(err, "--draft-mode dflash2 runs the drafter on the target GPU: --draft-gpu must equal "
-					     "--target-gpu");
+				set_err(err, std::string("--draft-mode ") +
+				                     (is_d2 ? "dflash2" : "eagle3") +
+				                     " runs the drafter on the target GPU: "
+				                     "--draft-gpu must "
+				                     "equal --target-gpu");
 				shutdown();
 				return -ENOTSUP;
 			}
-			DFlash2Config d2_cfg;
-			std::string   d2_err;
-			rc = parse_dflash2_config(opts_.dflash2_model_path, d2_cfg, &d2_err);
-			if (rc != 0) {
-				set_err(err, "DFlash2 checkpoint '" + opts_.dflash2_model_path + "': " + d2_err);
-				shutdown();
-				return rc;
-			}
-			dflash2_tap_layers_ = d2_cfg.target_layer_ids;
-			same_gpu_spec_      = true;
-			/* Without an explicit --draft-tokens a round drafts the whole block (block_size - 1 rows). */
-			if (!opts_.draft_tokens_explicit && d2_cfg.block_size > 1u)
-				opts_.draft_tokens = d2_cfg.block_size - 1u;
 
-			primary_ = make_backend(opts_.target_gpu, err);
-			if (!primary_) {
-				shutdown();
-				return -EIO;
-			}
-			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
-			const uint64_t d2_bytes =
-				(opts_.target_gpu == GpuChoice::Hip ||
-			         opts_.target_gpu == GpuChoice::Metal)
-					? estimate_dflash2_drafter_bytes(d2_cfg, cfg_, opts_,
-			                                                 opts_.dflash2_model_path)
-					: 0u;
-			const uint64_t d2_hip_bytes =
-				(opts_.target_gpu == GpuChoice::Hip) ? d2_bytes : 0u;
-			const uint32_t d2_cache_slots =
-				(opts_.target_gpu == GpuChoice::Cpu)
-					? 0u
-					: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
-			                                                    0u, cfg_.n_layers,
-			                                                    cfg_.n_experts);
-			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
-				cfg_, opts_,
-				resolve_auto_kv_pool_tokens(
-					*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-					opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true,
-					true, 0u, d2_hip_bytes, d2_cache_slots),
-				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
-								     : 0u);
-			if (opts_.target_gpu == GpuChoice::Metal) {
-				const uint64_t metal_estimate =
-					estimate_metal_side_bytes(
-						opts_,
-						full_model_side(*store_, cfg_, effective_slots_,
-				                                spec_max_verify_rows(opts_),
-				                                pool_tokens, d2_cache_slots)) +
-					d2_bytes;
-				const uint64_t metal_budget = metal_budget_bytes_for(
-					opts_, opts_.target_gpu, primary_.get());
-				rc = check_metal_working_set_preflight(
-					metal_estimate, metal_budget, opts_.mode, opts_.split_layer,
-					opts_.expert_ratio, err);
+			DFlash2Config d2_cfg{};
+			Eagle3Config e3_cfg{};
+			std::string sc_err;
+			if (is_d2) {
+				rc = parse_dflash2_config(model_path, d2_cfg, &sc_err);
 				if (rc != 0) {
+					set_err(err, "DFlash2 checkpoint '" + model_path +
+					                     "': " + sc_err);
 					shutdown();
 					return rc;
 				}
+				sidecar_tap_layers_ = d2_cfg.target_layer_ids;
+				/* Without an explicit --draft-tokens a round drafts the whole block (block_size - 1 rows). */
+				if (!opts_.draft_tokens_explicit && d2_cfg.block_size > 1u)
+					opts_.draft_tokens = d2_cfg.block_size - 1u;
+			} else {
+				rc = parse_eagle3_config(model_path, e3_cfg, &sc_err);
+				if (rc != 0) {
+					set_err(err, "EAGLE-3 checkpoint '" + model_path +
+					                     "': " + sc_err);
+					shutdown();
+					return rc;
+				}
+				sidecar_tap_layers_ =
+					resolve_eagle3_tap_layers(e3_cfg, cfg_.n_layers);
 			}
-
-			const ExpertSlice d2_slice = make_moe_cache_slice(
-				0u, 0xFFFFFFFFu, false, false, d2_cache_slots, opts_.moe_cold_tier);
-			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
-			                          d2_slice);
-			if (rc != 0) {
-				set_err(err, "speculative DFlash2 target load_model failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk
-			                                                   : kDefaultPrefillChunk;
-			const KvPoolConfig d2_kv_cfg =
-				build_paged_kv_config(opts_, cfg_, opts_.context_len,
-			                              effective_slots_, pool_tokens, pchunk,
-			                              /*allow_grow=*/true);
-			rc = primary_->alloc_state_paged(d2_kv_cfg);
-			if (rc != 0) {
-				set_err(err, "speculative DFlash2 alloc_state_paged failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-			rc = primary_->load_dflash2_drafter(opts_.dflash2_model_path, &d2_err);
-			if (rc != 0) {
-				set_err(err, !d2_err.empty() ? d2_err
-							     : "DFlash2 drafter load failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-			/* Tap capture stays off until a solo request arms it: batched decode never pays for taps. */
-			rc = primary_->set_hidden_tap_layers({});
-			if (rc != 0) {
-				set_err(err, "DFlash2 tap capture reset failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-			break;
-		}
-		if (opts_.draft_mode == DraftMode::Eagle3) {
-			if (opts_.eagle3_model_path.empty()) {
-				set_err(err, "--draft-mode eagle3 requires --eagle3-model "
-				             "<checkpoint dir>");
-				shutdown();
-				return -EINVAL;
-			}
-			/* The drafter taps the target's own layers and drafts on the same device. */
-			if (opts_.draft_gpu != opts_.target_gpu) {
-				set_err(err, "--draft-mode eagle3 runs the drafter on the target "
-				             "GPU: --draft-gpu must "
-				             "equal --target-gpu");
-				shutdown();
-				return -ENOTSUP;
-			}
-			Eagle3Config e3_cfg;
-			std::string e3_err;
-			rc = parse_eagle3_config(opts_.eagle3_model_path, e3_cfg, &e3_err);
-			if (rc != 0) {
-				set_err(err, "EAGLE-3 checkpoint '" + opts_.eagle3_model_path +
-				                     "': " + e3_err);
-				shutdown();
-				return rc;
-			}
-			eagle3_tap_layers_ = resolve_eagle3_tap_layers(e3_cfg, cfg_.n_layers);
 			same_gpu_spec_ = true;
 
 			primary_ = make_backend(opts_.target_gpu, err);
@@ -3174,7 +3124,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return -EIO;
 			}
-			if (opts_.target_gpu == GpuChoice::Cuda) {
+			if (!is_d2 && opts_.target_gpu == GpuChoice::Cuda) {
 				opts_.cuda_vram_budget_gb = resolve_auto_cuda_budget_gb(
 					opts_.cuda_vram_budget_gb,
 					discrete_total_vram_bytes(opts_.target_gpu,
@@ -3184,15 +3134,18 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					opts_,
 					hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
 			}
-			const bool target_discrete = (opts_.target_gpu == GpuChoice::Hip ||
-			                              opts_.target_gpu == GpuChoice::Cuda);
-			const uint64_t e3_bytes =
+			const bool target_discrete =
+				(opts_.target_gpu == GpuChoice::Hip ||
+			         (!is_d2 && opts_.target_gpu == GpuChoice::Cuda));
+			const uint64_t sc_bytes =
 				(target_discrete || opts_.target_gpu == GpuChoice::Metal)
-					? estimate_eagle3_drafter_bytes(e3_cfg, cfg_, opts_,
-			                                                opts_.eagle3_model_path)
+					? (is_d2 ? estimate_dflash2_drafter_bytes(d2_cfg, cfg_,
+			                                                          opts_, model_path)
+			                         : estimate_eagle3_drafter_bytes(e3_cfg, cfg_,
+			                                                         opts_, model_path))
 					: 0u;
-			const uint64_t e3_discrete_bytes = target_discrete ? e3_bytes : 0u;
-			const uint32_t e3_cache_slots =
+			const uint64_t sc_discrete_bytes = target_discrete ? sc_bytes : 0u;
+			const uint32_t sc_cache_slots =
 				(opts_.target_gpu == GpuChoice::Cpu)
 					? 0u
 					: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
@@ -3203,7 +3156,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len,
 			                                    effective_slots_, target_discrete, 0u,
 			                                    cfg_.n_layers, true, true, 0u,
-			                                    e3_discrete_bytes, e3_cache_slots),
+			                                    sc_discrete_bytes, sc_cache_slots),
 				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
 								     : 0u);
 			if (opts_.target_gpu == GpuChoice::Metal) {
@@ -3212,8 +3165,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 						opts_,
 						full_model_side(*store_, cfg_, effective_slots_,
 				                                spec_max_verify_rows(opts_),
-				                                pool_tokens, e3_cache_slots)) +
-					e3_bytes;
+				                                pool_tokens, sc_cache_slots)) +
+					sc_bytes;
 				const uint64_t metal_budget = metal_budget_bytes_for(
 					opts_, opts_.target_gpu, primary_.get());
 				rc = check_metal_working_set_preflight(
@@ -3225,32 +3178,45 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				}
 			}
 
-			const ExpertSlice e3_slice = make_moe_cache_slice(
-				0u, 0xFFFFFFFFu, false, false, e3_cache_slots, opts_.moe_cold_tier);
+			const ExpertSlice sc_slice = make_moe_cache_slice(
+				0u, 0xFFFFFFFFu, false, false, sc_cache_slots, opts_.moe_cold_tier);
 			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
-			                          e3_slice);
+			                          sc_slice);
 			if (rc != 0) {
-				set_err(err, "speculative EAGLE-3 target load_model failed (" +
+				set_err(err, std::string("speculative ") + label +
+				                     " target load_model failed (" +
 				                     std::to_string(rc) + ")");
 				shutdown();
 				return rc;
 			}
 			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk
 			                                                   : kDefaultPrefillChunk;
-			const KvPoolConfig e3_kv_cfg = build_paged_kv_config(
+			const KvPoolConfig sc_kv_cfg = build_paged_kv_config(
 				opts_, cfg_, opts_.context_len, effective_slots_, pool_tokens,
-				std::max(pchunk, spec_max_verify_rows(opts_)), /*allow_grow=*/true);
-			rc = primary_->alloc_state_paged(e3_kv_cfg);
+				is_d2 ? pchunk : std::max(pchunk, spec_max_verify_rows(opts_)),
+				/*allow_grow=*/true);
+			rc = primary_->alloc_state_paged(sc_kv_cfg);
 			if (rc != 0) {
-				set_err(err, "speculative EAGLE-3 alloc_state_paged failed (" +
+				set_err(err, std::string("speculative ") + label +
+				                     " alloc_state_paged failed (" +
 				                     std::to_string(rc) + ")");
 				shutdown();
 				return rc;
 			}
-			rc = primary_->load_eagle3_drafter(opts_.eagle3_model_path, &e3_err);
+			SidecarDrafterHost *host = primary_->sidecar_drafter_host();
+			if (!host) {
+				set_err(err, std::string("this backend has no ") + label +
+				                     " drafter path");
+				shutdown();
+				return -ENOTSUP;
+			}
+			rc = host->load(is_d2 ? SidecarDrafterKind::DFlash2
+			                      : SidecarDrafterKind::Eagle3,
+			                model_path, &sc_err);
 			if (rc != 0) {
-				set_err(err, !e3_err.empty() ? e3_err
-				                             : "EAGLE-3 drafter load failed (" +
+				set_err(err, !sc_err.empty() ? sc_err
+				                             : std::string(label) +
+				                                       " drafter load failed (" +
 				                                       std::to_string(rc) + ")");
 				shutdown();
 				return rc;
@@ -3258,7 +3224,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			/* Tap capture stays off until a solo request arms it: batched decode never pays for taps. */
 			rc = primary_->set_hidden_tap_layers({});
 			if (rc != 0) {
-				set_err(err, "EAGLE-3 tap capture reset failed (" +
+				set_err(err, std::string(label) + " tap capture reset failed (" +
 				                     std::to_string(rc) + ")");
 				shutdown();
 				return rc;
@@ -3937,6 +3903,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		                           : 0.12);
 		spec_hold_cost_curve_.draft_cost_parallel =
 			(opts_.draft_mode == DraftMode::DFlash2 || opts_.draft_mode == DraftMode::Ngram);
+		rebuild_spec_drafter();
 	}
 
 	if (!cfg_.is_bidirectional()) {

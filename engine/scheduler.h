@@ -22,6 +22,7 @@
 #include "inkling2_model.h"
 #include "draft_hybrid.h"
 #include "spec_adaptive.h"
+#include "spec_drafter.h"
 #include "model_store.h"
 #include "model_fit.h"
 #include "token_constraint.h"
@@ -661,9 +662,9 @@ private:
 	 * MTP block (or the DFlash2 / EAGLE-3 sidecar), secondary_ stays null and the draft side runs through draft_backend().
 	 */
 	bool                            same_gpu_spec_ = false;
-	std::vector<uint32_t>           dflash2_tap_layers_; /* target_layer_ids of the DFlash2 checkpoint (tap capture) */
-	std::vector<uint32_t>
-		eagle3_tap_layers_; /* resolved target tap layer IDs for EAGLE-3 (tap capture) */
+	std::vector<uint32_t> sidecar_tap_layers_; /* target tap layer IDs for DFlash2 / EAGLE-3 */
+	std::unique_ptr<SpecDrafter>
+		spec_drafter_; /* unified speculative drafter (ExecMode::Speculative) */
 	SpecHoldCostCurve               spec_hold_cost_curve_{}; /* shared empirical verify/draft cost curve */
 
 	mutable std::mutex              kv_stats_mu_;
@@ -736,6 +737,7 @@ private:
 	std::unique_ptr<ComputeBackend> make_backend(GpuChoice choice, std::string *err);
 	ComputeBackend *draft_backend() const { return secondary_ ? secondary_.get() : primary_.get(); }
 	void sync_backends();
+	void rebuild_spec_drafter();
 	int alloc_shared_arena(size_t arena_bytes,
 			       uint32_t slot_count,
 			       size_t slot_stride,

@@ -36,6 +36,7 @@
 #include "quant_format.h"
 #include "quant_fp4.h"
 #include "rope_math.h"
+#include "spec_drafter.h"
 #include "scope_types.h"
 
 #include <algorithm>
@@ -10595,7 +10596,10 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 			auto be_no_d2 = create_hip_backend(mock_lib_path, hsaco_path);
 			CHECK(be_no_d2 != nullptr);
 			std::string d2_err;
-			CHECK_EQ(be_no_d2->load_dflash2_drafter("/nonexistent", &d2_err), -ENOTSUP);
+			CHECK(be_no_d2->sidecar_drafter_host() != nullptr);
+			CHECK_EQ(be_no_d2->sidecar_drafter_host()->load(SidecarDrafterKind::DFlash2,
+			                                                "/nonexistent", &d2_err),
+			         -ENOTSUP);
 			CHECK_EQ(be_no_d2->set_hidden_tap_layers({0u}), -ENOTSUP);
 			be_no_d2.reset();
 			CHECK(get_state()->active_allocs == 0);
@@ -15165,33 +15169,41 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 		CHECK(hip->alloc_state(32u) == 0);
 		mock_hip_state *st = get_state();
 
-		std::string          err;
-		std::vector<int32_t> toks;
-		CHECK_EQ(hip->dflash2_block_size(), 0);
-		CHECK(hip->run_dflash2_draft_block(1, 0u, 3u, toks, nullptr, &err) == -ENOTSUP);
+		SidecarDrafterHost *host = hip->sidecar_drafter_host();
+		CHECK(host != nullptr);
+		std::string err;
+		SidecarDraftResult res;
+		CHECK_EQ(host->block_size(), 0);
+		CHECK(host->propose(1, 0u, 3u, res, false, &err) == -ENOTSUP);
 
 		/* A checkpoint that does not fit the target, or ships half a conv or selector, is refused before any device allocation. */
 		const int base_allocs  = st->active_allocs;
 		const int base_mallocs = st->malloc_count;
-		CHECK(hip->load_dflash2_drafter(wide.path.string(), &err) == -EINVAL &&
+		CHECK(host->load(SidecarDrafterKind::DFlash2, wide.path.string(), &err) ==
+		              -EINVAL &&
 		      err.find("target_hidden_size") != std::string::npos);
-		CHECK(hip->load_dflash2_drafter(bad_layer.path.string(), &err) == -EINVAL &&
+		CHECK(host->load(SidecarDrafterKind::DFlash2, bad_layer.path.string(), &err) ==
+		              -EINVAL &&
 		      err.find("layer") != std::string::npos);
-		CHECK(hip->load_dflash2_drafter(big_vocab.path.string(), &err) == -EINVAL &&
+		CHECK(host->load(SidecarDrafterKind::DFlash2, big_vocab.path.string(), &err) ==
+		              -EINVAL &&
 		      err.find("vocab_size") != std::string::npos);
-		CHECK(hip->load_dflash2_drafter(half_conv.path.string(), &err) == -EINVAL &&
+		CHECK(host->load(SidecarDrafterKind::DFlash2, half_conv.path.string(), &err) ==
+		              -EINVAL &&
 		      err.find("conv") != std::string::npos);
-		CHECK(hip->load_dflash2_drafter(half_selector.path.string(), &err) == -EINVAL &&
+		CHECK(host->load(SidecarDrafterKind::DFlash2, half_selector.path.string(), &err) ==
+		              -EINVAL &&
 		      err.find("selector") != std::string::npos);
-		CHECK(hip->load_dflash2_drafter("/nonexistent/dflash2", &err) != 0);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, "/nonexistent/dflash2", &err) != 0);
 		CHECK_EQ(st->malloc_count, base_mallocs);
-		CHECK_EQ(hip->dflash2_block_size(), 0);
+		CHECK_EQ(host->block_size(), 0);
 
 		/* Device memory runs out after n successful allocations: every n rolls back to the pre-load state. */
 		int ok_after = -1;
 		for (int n = 0; n < 2048; n++) {
 			st->fail_malloc_after = n;
-			const int rc = hip->load_dflash2_drafter(ckpt.path.string(), &err);
+			const int rc =
+				host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err);
 			st->fail_malloc_after = -1;
 			if (rc == 0) {
 				ok_after = n;
@@ -15199,21 +15211,21 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 			}
 			CHECK_EQ(rc, -ENOMEM);
 			CHECK_EQ(st->active_allocs, base_allocs);
-			CHECK_EQ(hip->dflash2_block_size(), 0);
+			CHECK_EQ(host->block_size(), 0);
 		}
 		CHECK(ok_after > 40); /* weights, rings and scratch of both layers, convs, selector, embedding and head */
-		CHECK_EQ(hip->dflash2_block_size(), 8);
+		CHECK_EQ(host->block_size(), 8);
 		const int with_drafter = st->active_allocs;
 		CHECK(with_drafter > base_allocs);
 
 		/* Reloading replaces the drafter; a reload that runs out of memory keeps the loaded one. */
-		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err) == 0);
 		CHECK_EQ(st->active_allocs, with_drafter);
 		st->fail_malloc_after = 3;
-		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == -ENOMEM);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err) == -ENOMEM);
 		st->fail_malloc_after = -1;
 		CHECK_EQ(st->active_allocs, with_drafter);
-		CHECK_EQ(hip->dflash2_block_size(), 8);
+		CHECK_EQ(host->block_size(), 8);
 
 		CHECK(hip->set_hidden_tap_layers({0u, 7u}) == -EINVAL);
 		CHECK(hip->set_hidden_tap_layers({1u, 1u}) == -EINVAL);
@@ -15254,10 +15266,10 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 		CHECK(dflash2_launches_decode(st));
 
 		/* Commit ingests the staged rows on the device: one ring store per layer, no host transfer. */
-		CHECK(hip->commit_dflash2_taps(7u) == -EINVAL);
+		CHECK(host->commit_taps(nullptr, 7u) == -EINVAL);
 		st->launch_log_count = 0;
 		st->copy_log_count   = 0;
-		CHECK(hip->commit_dflash2_taps(6u) == 0);
+		CHECK(host->commit_taps(nullptr, 6u) == 0);
 		CHECK_EQ(count_launches("dflash2_ring_store"), 2);
 		CHECK_EQ(st->copy_log_count, 0);
 		CHECK(dflash2_launches_decode(st));
@@ -15280,13 +15292,14 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 			CHECK_EQ(r.args[5], 0);              /* absolute position of the first context row */
 			CHECK_EQ(r.args[6], f32_arg_bits(10000.0f));
 		}
-		CHECK(hip->commit_dflash2_taps(1u) == -EINVAL); /* a commit consumes the staging area */
+		CHECK(host->commit_taps(nullptr, 1u) ==
+		      -EINVAL); /* a commit consumes the staging area */
 
 		/* The draft pass: only the (B - 1) token IDs travel back (plus the logits when asked for). */
 		st->launch_log_count = 0;
 		st->copy_log_count   = 0;
-		CHECK(hip->run_dflash2_draft_block(3, 6u, 5u, toks, nullptr, &err) == 0);
-		CHECK_EQ(toks.size(), 5);
+		CHECK(host->propose(3, 6u, 5u, res, false, &err) == 0);
+		CHECK_EQ(res.tokens.size(), 5);
 		int    d2h_copies = 0;
 		size_t d2h_bytes  = 0u;
 		for (int i = 0; i < st->copy_log_count; i++) {
@@ -15370,10 +15383,9 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 		CHECK_EQ(greedy[0].args[8], 4);          /* K */
 		CHECK_EQ(greedy[0].args[9], 16);         /* selector_rank */
 
-		std::vector<float> logits;
 		st->copy_log_count = 0;
-		CHECK(hip->run_dflash2_draft_block(3, 6u, 5u, toks, &logits, &err) == 0);
-		CHECK_EQ(logits.size(), 5u * 16u);
+		CHECK(host->propose(3, 6u, 5u, res, true, &err) == 0);
+		CHECK_EQ(res.logits.size(), 5u * 16u);
 		d2h_copies = 0;
 		d2h_bytes  = 0u;
 		for (int i = 0; i < st->copy_log_count; i++) {
@@ -15384,19 +15396,20 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 		}
 		CHECK_EQ(d2h_copies, 2);
 		CHECK_EQ(d2h_bytes, 7u * sizeof(int32_t) + 7u * 16u * sizeof(float));
-		CHECK(hip->run_dflash2_draft_block(16, 6u, 5u, toks, nullptr, &err) == -EINVAL); /* anchor outside the vocabulary */
+		CHECK(host->propose(16, 6u, 5u, res, false, &err) ==
+		      -EINVAL); /* anchor outside the vocabulary */
 
 		/* Rewinding past the committed end is refused, rewinding inside it is not. */
-		CHECK(hip->rollback_dflash2_kv(10u, &err) == -ERANGE);
-		CHECK(hip->rollback_dflash2_kv(4u, &err) == 0);
-		CHECK(hip->reset_dflash2_state() == 0);
+		CHECK(host->rollback_kv(10u, &err) == -ERANGE);
+		CHECK(host->rollback_kv(4u, &err) == 0);
+		CHECK(host->reset_state() == 0);
 
 		/* A forward that does not span every tap layer stages nothing. */
 		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
 		st->launch_log_count = 0;
 		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 6u) == 0);
 		CHECK_EQ(count_launches("dflash2_capture_tap"), 0);
-		CHECK(hip->commit_dflash2_taps(1u) == -EINVAL);
+		CHECK(host->commit_taps(nullptr, 1u) == -EINVAL);
 
 		/* Out of device memory while growing the staging area fails the forward and leaves the backend usable. */
 		const std::vector<int32_t> longer = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -15412,7 +15425,7 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 		 * when 15 rows would send a projection to the FP16 matrix cores (the K / V projections of the same rows do).
 		 */
 		st->launch_log_count = 0;
-		CHECK(hip->commit_dflash2_taps(15u) == 0);
+		CHECK(host->commit_taps(nullptr, 15u) == 0);
 		std::string first_matmul;
 		bool        wmma_projection = false;
 		for (int i = 0; i < st->launch_log_count; i++) {
@@ -15432,17 +15445,17 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
 		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
 		CHECK_EQ(count_launches("dflash2_capture_tap"), 0);
-		CHECK(hip->commit_dflash2_taps(1u) == -EINVAL);
-		CHECK_EQ(hip->dflash2_block_size(), 8);
+		CHECK(host->commit_taps(nullptr, 1u) == -EINVAL);
+		CHECK_EQ(host->block_size(), 8);
 
 		/* A causal checkpoint (is_causal in config.json) reaches the attention kernel as is_causal = 1. */
-		CHECK(hip->load_dflash2_drafter(causal.path.string(), &err) == 0);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, causal.path.string(), &err) == 0);
 		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
 		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
 		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
-		CHECK(hip->commit_dflash2_taps(6u) == 0);
+		CHECK(host->commit_taps(nullptr, 6u) == 0);
 		st->launch_log_count = 0;
-		CHECK(hip->run_dflash2_draft_block(3, 6u, 5u, toks, nullptr, &err) == 0);
+		CHECK(host->propose(3, 6u, 5u, res, false, &err) == 0);
 		const std::vector<mock_hip_launch_record> causal_attn = launches_of(st, "dflash2_sw_gqa_attn");
 		CHECK_EQ(causal_attn.size(), 2);
 		for (const mock_hip_launch_record &r : causal_attn) {
@@ -15547,11 +15560,14 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 		CHECK(hip->alloc_state(32u) == 0);
 		mock_hip_state *st = get_state();
 
-		std::string          err;
-		std::vector<int32_t> toks;
-		CHECK(hip->load_dflash2_drafter(stream_wide.path.string(), &err) == -EINVAL &&
+		SidecarDrafterHost *host = hip->sidecar_drafter_host();
+		CHECK(host != nullptr);
+		std::string err;
+		SidecarDraftResult res;
+		CHECK(host->load(SidecarDrafterKind::DFlash2, stream_wide.path.string(), &err) ==
+		              -EINVAL &&
 		      err.find("target_hidden_size") != std::string::npos);
-		CHECK_EQ(hip->dflash2_block_size(), 0);
+		CHECK_EQ(host->block_size(), 0);
 
 		auto count_launches = [&](const char *name) {
 			int n = 0;
@@ -15564,21 +15580,21 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 
 		const std::string          dirs[] = {ckpt.path.string(), sidecar.path.string()};
 		for (int variant = 0; variant < 2; variant++) {
-			CHECK(hip->load_dflash2_drafter(dirs[variant], &err) == 0);
-			CHECK_EQ(hip->dflash2_block_size(), 8);
+			CHECK(host->load(SidecarDrafterKind::DFlash2, dirs[variant], &err) == 0);
+			CHECK_EQ(host->block_size(), 8);
 			CHECK(hip->set_hidden_tap_layers({0u, 2u}) == -ENOTSUP); /* layer 2 is the last: no layer 3 readout */
 			CHECK(hip->set_hidden_tap_layers({0u, 7u}) == -EINVAL);
 			CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
 
 			/* The slot-0 forward over the four-stream target: one capture per tap layer, of the hc_attn readout. */
 			check_tapped_forward(*hip, st, 6u);
-			CHECK(hip->commit_dflash2_taps(6u) == 0);
+			CHECK(host->commit_taps(nullptr, 6u) == 0);
 
 			/* The draft pass runs the drafter's own plain-residual layers: no hyper-connection kernel, one D2H copy of tokens. */
 			st->launch_log_count = 0;
 			st->copy_log_count   = 0;
-			CHECK(hip->run_dflash2_draft_block(3, 6u, 5u, toks, nullptr, &err) == 0);
-			CHECK_EQ(toks.size(), 5);
+			CHECK(host->propose(3, 6u, 5u, res, false, &err) == 0);
+			CHECK_EQ(res.tokens.size(), 5);
 			CHECK(dflash2_launches_decode(st));
 			for (int i = 0; i < st->launch_log_count; i++) {
 				const std::string nm = st->launch_log[i].name;
@@ -15618,8 +15634,10 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		CHECK(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state(32u) == 0);
+		SidecarDrafterHost *host = hip->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		std::string err;
-		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err) == 0);
 		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
 		check_tapped_forward(*hip, get_state(), 20u);
 	}
@@ -15735,14 +15753,16 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state(256u) == 0);
 		mock_hip_state *st = get_state();
+		auto *host = hip->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		st->fail_memcpy_after = 2;
 		std::string err;
-		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) != 0);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err) != 0);
 		st->fail_memcpy_after = -1;
-		CHECK_EQ(hip->dflash2_block_size(), 0u);
+		CHECK_EQ(host->block_size(), 0u);
 		/* Subsequent clean load succeeds on the same backend. */
-		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
-		CHECK_EQ(hip->dflash2_block_size(), 8u);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err) == 0);
+		CHECK_EQ(host->block_size(), 8u);
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
 	CHECK_EQ(get_state()->free_while_async_pending, 0);
@@ -15756,7 +15776,9 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state(256u) == 0);
 		std::string err;
-		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		auto *host = hip->sidecar_drafter_host();
+		CHECK(host != nullptr);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err) == 0);
 		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
 		mock_hip_state *st = get_state();
 
@@ -15765,12 +15787,12 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 		CHECK(hip->embed_tokens(long_prompt.data(), 140u) == 0);
 		CHECK(hip->run_layer_range_slot(0u, q3_cfg.n_layers, 0u, 0u, 140u) == 0);
 		CHECK(hip->sync() == 0);
-		CHECK(hip->commit_dflash2_taps(140u) == 0);
+		CHECK(host->commit_taps(nullptr, 140u) == 0);
 
-		std::vector<int32_t> toks;
+		SidecarDraftResult res;
 		st->launch_log_count = 0;
-		CHECK(hip->run_dflash2_draft_block(2, 140u, 4u, toks, nullptr, &err) == 0);
-		CHECK_EQ(toks.size(), 4u);
+		CHECK(host->propose(2, 140u, 4u, res, false, &err) == 0);
+		CHECK_EQ(res.tokens.size(), 4u);
 		const auto attn = launches_of(st, "dflash2_sw_gqa_attn");
 		CHECK_EQ(attn.size(), 2u);
 		for (const auto &r : attn) {
@@ -15780,9 +15802,9 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 		}
 
 		/* Rollback below ring_lo (100) restarts context cleanly; next draft sees win_len = 0. */
-		CHECK(hip->rollback_dflash2_kv(50u, &err) == 0);
+		CHECK(host->rollback_kv(50u, &err) == 0);
 		st->launch_log_count = 0;
-		CHECK(hip->run_dflash2_draft_block(2, 50u, 4u, toks, nullptr, &err) == 0);
+		CHECK(host->propose(2, 50u, 4u, res, false, &err) == 0);
 		const auto attn_rb = launches_of(st, "dflash2_sw_gqa_attn");
 		CHECK_EQ(attn_rb.size(), 2u);
 		CHECK_EQ(attn_rb[0].args[10], 50);
@@ -15791,7 +15813,7 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 
 		/* Position-gap restart: draft at pos=90 after committed pos=50 restarts context to win_len = 0. */
 		st->launch_log_count = 0;
-		CHECK(hip->run_dflash2_draft_block(2, 90u, 4u, toks, nullptr, &err) == 0);
+		CHECK(host->propose(2, 90u, 4u, res, false, &err) == 0);
 		const auto attn_gap = launches_of(st, "dflash2_sw_gqa_attn");
 		CHECK_EQ(attn_gap.size(), 2u);
 		CHECK_EQ(attn_gap[0].args[10], 90);
@@ -15803,18 +15825,18 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 		CHECK(hip->run_layer_range_slot(0u, q3_cfg.n_layers, 0u, 90u, 4u) == 0);
 		CHECK(hip->sync() == 0);
 		st->fail_launch_after = 1;
-		CHECK(hip->commit_dflash2_taps(4u) != 0);
+		CHECK(host->commit_taps(nullptr, 4u) != 0);
 		st->fail_launch_after = -1;
 		CHECK_EQ(st->pending_async_ops, 0);
 
-		/* Fault injection: mid-queue draft failure drains stream, leaves toks empty, and next draft succeeds. */
+		/* Fault injection: mid-queue draft failure drains stream, leaves res.tokens empty, and next draft succeeds. */
 		st->fail_launch_after = 3;
-		CHECK(hip->run_dflash2_draft_block(2, 94u, 4u, toks, nullptr, &err) != 0);
-		CHECK(toks.empty());
+		CHECK(host->propose(2, 94u, 4u, res, false, &err) != 0);
+		CHECK(res.tokens.empty());
 		CHECK_EQ(st->pending_async_ops, 0);
 		st->fail_launch_after = -1;
-		CHECK(hip->run_dflash2_draft_block(2, 94u, 4u, toks, nullptr, &err) == 0);
-		CHECK_EQ(toks.size(), 4u);
+		CHECK(host->propose(2, 94u, 4u, res, false, &err) == 0);
+		CHECK_EQ(res.tokens.size(), 4u);
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
 	CHECK_EQ(get_state()->free_while_async_pending, 0);
@@ -15829,7 +15851,9 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state(32u) == 0);
 		std::string err;
-		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		auto *host = hip->sidecar_drafter_host();
+		CHECK(host != nullptr);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err) == 0);
 		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
 		const int32_t tok = 3;
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
@@ -15837,7 +15861,7 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 		CHECK(hip->sync() == 0);
 		CHECK_EQ(get_state()->captures, 0);
 		CHECK_EQ(get_state()->illegal_capture_ops, 0);
-		CHECK(hip->commit_dflash2_taps(1u) == 0);
+		CHECK(host->commit_taps(nullptr, 1u) == 0);
 	}
 	::setenv(kHipGraphDisableEnv, "1", 1);
 	CHECK_EQ(get_state()->active_allocs, 0);

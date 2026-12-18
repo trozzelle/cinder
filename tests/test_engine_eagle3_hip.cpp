@@ -20,6 +20,7 @@
 #include "mock_hip.h"
 #include "model_config.h"
 #include "model_store.h"
+#include "spec_drafter.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -525,14 +526,18 @@ void test_missing_kernels_enotsup(const std::string &code_path)
 			"eagle3_causal_gqa",
 			"eagle3_argmax_d2t",
 		};
+		SidecarDrafterHost *host = be->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		if (g_mock.is_cuda) {
 			for (const char *sym : kSyms) {
 				std::strncpy(g_mock.cst()->fail_get_fn_name, sym, MOCK_CUDA_LAUNCH_NAME_MAX - 1);
 				g_mock.cst()->fail_get_fn_err = 500;
 				err.clear();
-				CHECK_EQ(be->load_eagle3_drafter(ckpt.path.string(), &err), -ENOTSUP);
+				CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ckpt.path.string(),
+				                    &err),
+				         -ENOTSUP);
 				CHECK(err.find(sym) != std::string::npos);
-				CHECK(!be->has_eagle3_drafter());
+				CHECK(!host->has_loaded(SidecarDrafterKind::Eagle3));
 				CHECK_EQ(g_mock.active_allocs(), allocs_before);
 			}
 			g_mock.cst()->fail_get_fn_name[0] = '\0';
@@ -544,17 +549,19 @@ void test_missing_kernels_enotsup(const std::string &code_path)
 				const int base_idx = g_mock.hst()->get_fn_calls;
 				g_mock.hst()->fail_get_fn_index = base_idx + k;
 				err.clear();
-				CHECK_EQ(be->load_eagle3_drafter(ckpt.path.string(), &err), -ENOTSUP);
+				CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ckpt.path.string(),
+				                    &err),
+				         -ENOTSUP);
 				CHECK(err.find(kSyms[k]) != std::string::npos);
-				CHECK(!be->has_eagle3_drafter());
+				CHECK(!host->has_loaded(SidecarDrafterKind::Eagle3));
 				CHECK_EQ(g_mock.active_allocs(), allocs_before);
 			}
 			g_mock.hst()->fail_get_fn_index = -1;
 		}
 
 		/* Now all symbols resolve -> succeeds */
-		CHECK_EQ(be->load_eagle3_drafter(ckpt.path.string(), &err), 0);
-		CHECK(be->has_eagle3_drafter());
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ckpt.path.string(), &err), 0);
+		CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
 	}
 	CHECK_EQ(g_mock.active_allocs(), 0);
 	CHECK_EQ(g_mock.malloc_count(), g_mock.free_count());
@@ -571,8 +578,11 @@ void test_missing_kernels_enotsup(const std::string &code_path)
 			auto be = g_mock.create_backend(code_path);
 			CHECK(be != nullptr);
 			CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
+			SidecarDrafterHost *host = be->sidecar_drafter_host();
+			CHECK(host != nullptr);
 			std::string err;
-			CHECK_EQ(be->load_eagle3_drafter(ckpt.path.string(), &err), -ENOTSUP);
+			CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ckpt.path.string(), &err),
+			         -ENOTSUP);
 			CHECK_EQ(be->set_hidden_tap_layers({0u}), -ENOTSUP);
 		}
 		CHECK_EQ(g_mock.active_allocs(), 0);
@@ -605,26 +615,32 @@ void test_validation_oom_and_mutual_exclusion(const std::string &code_path)
 		CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
 		CHECK_EQ(be->alloc_state(64u), 0);
 
+		SidecarDrafterHost *host = be->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		std::string err;
-		std::vector<int32_t> toks;
-		CHECK(!be->has_eagle3_drafter());
-		CHECK_EQ(be->run_eagle3_draft_chain(1, 0u, 2u, toks, nullptr, &err), -ENOTSUP);
+		SidecarDraftResult res;
+		CHECK(!host->has_loaded(SidecarDrafterKind::Eagle3));
+		CHECK_EQ(host->propose(1, 0u, 2u, res, false, &err), -ENOTSUP);
 
 		const int base_allocs  = g_mock.active_allocs();
 		const int base_mallocs = g_mock.malloc_count();
-		CHECK_EQ(be->load_eagle3_drafter(bad_h.path.string(), &err), -EINVAL);
-		CHECK_EQ(be->load_eagle3_drafter(bad_layer.path.string(), &err), -EINVAL);
-		CHECK_EQ(be->load_eagle3_drafter(bad_comp_head.path.string(), &err), -EINVAL);
-		CHECK(be->load_eagle3_drafter("/nonexistent/eagle3", &err) != 0);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, bad_h.path.string(), &err),
+		         -EINVAL);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, bad_layer.path.string(), &err),
+		         -EINVAL);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, bad_comp_head.path.string(), &err),
+		         -EINVAL);
+		CHECK(host->load(SidecarDrafterKind::Eagle3, "/nonexistent/eagle3", &err) != 0);
 		CHECK_EQ(g_mock.malloc_count(), base_mallocs);
-		CHECK(!be->has_eagle3_drafter());
+		CHECK(!host->has_loaded(SidecarDrafterKind::Eagle3));
 
 		if (!g_mock.is_cuda) {
 			/* Mid-load OOM rollback across every allocation index */
 			int ok_after = -1;
 			for (int n = 0; n < 512; n++) {
 				g_mock.hst()->fail_malloc_after = n;
-				const int rc = be->load_eagle3_drafter(ok_ckpt.path.string(), &err);
+				const int rc = host->load(SidecarDrafterKind::Eagle3,
+				                          ok_ckpt.path.string(), &err);
 				g_mock.hst()->fail_malloc_after = -1;
 				if (rc == 0) {
 					ok_after = n;
@@ -632,31 +648,36 @@ void test_validation_oom_and_mutual_exclusion(const std::string &code_path)
 				}
 				CHECK_EQ(rc, -ENOMEM);
 				CHECK_EQ(g_mock.active_allocs(), base_allocs);
-				CHECK(!be->has_eagle3_drafter());
+				CHECK(!host->has_loaded(SidecarDrafterKind::Eagle3));
 			}
 			CHECK(ok_after > 25);
 		} else {
-			CHECK_EQ(be->load_eagle3_drafter(ok_ckpt.path.string(), &err), 0);
+			CHECK_EQ(
+				host->load(SidecarDrafterKind::Eagle3, ok_ckpt.path.string(), &err),
+				0);
 		}
-		CHECK(be->has_eagle3_drafter());
+		CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
 		const int with_e3 = g_mock.active_allocs();
 		CHECK(with_e3 > base_allocs);
 
 		/* Reload replaces cleanly; mid-reload OOM keeps old drafter */
-		CHECK_EQ(be->load_eagle3_drafter(ok_ckpt.path.string(), &err), 0);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ok_ckpt.path.string(), &err), 0);
 		CHECK_EQ(g_mock.active_allocs(), with_e3);
 		if (!g_mock.is_cuda) {
 			g_mock.hst()->fail_malloc_after = 3;
-			CHECK_EQ(be->load_eagle3_drafter(ok_ckpt.path.string(), &err), -ENOMEM);
+			CHECK_EQ(
+				host->load(SidecarDrafterKind::Eagle3, ok_ckpt.path.string(), &err),
+				-ENOMEM);
 			g_mock.hst()->fail_malloc_after = -1;
 			CHECK_EQ(g_mock.active_allocs(), with_e3);
-			CHECK(be->has_eagle3_drafter());
+			CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
 		}
 
 		/* Mutual exclusion with DFlash2 */
-		CHECK_EQ(be->load_dflash2_drafter(d2_ckpt.path.string(), &err), -EBUSY);
-		CHECK(be->has_eagle3_drafter());
-		CHECK_EQ(be->dflash2_block_size(), 0u);
+		CHECK_EQ(host->load(SidecarDrafterKind::DFlash2, d2_ckpt.path.string(), &err),
+		         -EBUSY);
+		CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
+		CHECK_EQ(host->block_size(), 0u);
 
 		/* Tap layer validation against loaded EAGLE-3 */
 		CHECK_EQ(be->set_hidden_tap_layers({0u, 7u}), -EINVAL);
@@ -669,18 +690,21 @@ void test_validation_oom_and_mutual_exclusion(const std::string &code_path)
 	CHECK_EQ(g_mock.malloc_count(), g_mock.free_count());
 	CHECK_EQ(g_mock.free_while_async_pending(), 0);
 
-	/* Also verify DFlash2 loaded first blocks load_eagle3_drafter with -EBUSY */
+	/* Also verify DFlash2 loaded first blocks load(Eagle3) with -EBUSY */
 	g_mock.reset();
 	{
 		auto be = g_mock.create_backend(code_path);
 		CHECK(be != nullptr);
 		CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
 		CHECK_EQ(be->alloc_state(64u), 0);
+		SidecarDrafterHost *host = be->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		std::string err;
-		CHECK_EQ(be->load_dflash2_drafter(d2_ckpt.path.string(), &err), 0);
-		CHECK_EQ(be->load_eagle3_drafter(ok_ckpt.path.string(), &err), -EBUSY);
-		CHECK(!be->has_eagle3_drafter());
-		CHECK_EQ(be->dflash2_block_size(), 4u);
+		CHECK_EQ(host->load(SidecarDrafterKind::DFlash2, d2_ckpt.path.string(), &err), 0);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ok_ckpt.path.string(), &err),
+		         -EBUSY);
+		CHECK(!host->has_loaded(SidecarDrafterKind::Eagle3));
+		CHECK_EQ(host->block_size(), 4u);
 	}
 	CHECK_EQ(g_mock.active_allocs(), 0);
 	CHECK_EQ(g_mock.malloc_count(), g_mock.free_count());
@@ -711,8 +735,10 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 		CHECK(be != nullptr);
 		CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
 		CHECK_EQ(be->alloc_state(256u), 0);
+		SidecarDrafterHost *host = be->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		std::string err;
-		CHECK_EQ(be->load_eagle3_drafter(ckpt.path.string(), &err), 0);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ckpt.path.string(), &err), 0);
 
 		/* 1. Tap capture during slot-0 target forward */
 		const std::vector<int32_t> prompt = {1, 2, 3, 4};
@@ -723,16 +749,15 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 		CHECK_EQ(g_mock.count_launches("dflash2_capture_tap"), 2);
 
 		/* Draft before commit fails with -EINVAL (no seed_hidden) */
-		std::vector<int32_t> toks;
-		std::vector<float>   logits;
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 3u, toks, nullptr, &err), -EINVAL);
+		SidecarDraftResult res;
+		CHECK_EQ(host->propose(5, 4u, 3u, res, false, &err), -EINVAL);
 
 		/* Exceeding staged rows fails */
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 5u), -EINVAL);
+		CHECK_EQ(host->commit_taps(prompt.data(), 5u), -EINVAL);
 
 		/* Commit 4 accepted tokens at pos=0 -> advances KV by 3, sets seed_hidden */
 		g_mock.clear_logs();
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+		CHECK_EQ(host->commit_taps(prompt.data(), 4u), 0);
 		CHECK_EQ(g_mock.count_launches("eagle3_concat_norm"), 1);
 		CHECK_EQ(g_mock.count_launches("dflash2_head_norm_rope"), 2);
 		CHECK_EQ(g_mock.count_launches("eagle3_kv_append"), 1);
@@ -749,26 +774,26 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 			CHECK_EQ(h2d, 1);
 			CHECK_EQ(d2h, 0);
 		}
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 1u), -EINVAL);
+		CHECK_EQ(host->commit_taps(prompt.data(), 1u), -EINVAL);
 
 		/* 2. Run 4-step draft chain with SINGLE sync() at the end */
 		g_mock.clear_logs();
 		const int sync_before = g_mock.event_sync_count();
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 4u, toks, &logits, &err), 0);
+		CHECK_EQ(host->propose(5, 4u, 4u, res, true, &err), 0);
 		CHECK_EQ(g_mock.event_sync_count() - sync_before, 1);
-		CHECK_EQ(toks.size(), 4u);
-		CHECK_EQ(logits.size(), 4u * 48u);
+		CHECK_EQ(res.tokens.size(), 4u);
+		CHECK_EQ(res.logits.size(), 4u * 48u);
 		CHECK_EQ(g_mock.count_launches("eagle3_concat_norm"), 4);
 		CHECK_EQ(g_mock.count_launches("eagle3_kv_append"), 4);
 		CHECK_EQ(g_mock.count_launches("eagle3_causal_gqa"), 4);
 		CHECK_EQ(g_mock.count_launches("eagle3_argmax_d2t"), 4);
 		/* Verify unmapped target token IDs in compressed vocab logits are -INFINITY */
-		CHECK(std::isinf(logits[0]) && logits[0] < 0.0f);
+		CHECK(std::isinf(res.logits[0]) && res.logits[0] < 0.0f);
 
 		/* 3. Verify temporary draft KV was not committed (subsequent draft chain uses kv_start=3) */
 		if (!g_mock.is_cuda) {
 			g_mock.clear_logs();
-			CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), 0);
+			CHECK_EQ(host->propose(5, 4u, 2u, res, false, &err), 0);
 			int kv_starts[2] = {-1, -1};
 			int ki           = 0;
 			for (int i = 0; i < g_mock.hst()->launch_log_count && ki < 2; i++) {
@@ -794,16 +819,16 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 
 		/* 4. Rollback beyond kv_len (3) fails with -ERANGE; partial rollback invalidates stale seed_hidden
 		 * without wiping retained KV slot 0 when draft_chain rejects for missing seed_hidden. */
-		CHECK_EQ(be->rollback_eagle3_kv(4u, &err), -ERANGE);
-		CHECK_EQ(be->rollback_eagle3_kv(1u, &err), 0);
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 1u, toks, nullptr, &err), -EINVAL);
+		CHECK_EQ(host->rollback_kv(4u, &err), -ERANGE);
+		CHECK_EQ(host->rollback_kv(1u, &err), 0);
+		CHECK_EQ(host->propose(5, 4u, 1u, res, false, &err), -EINVAL);
 
 		/* Resuming commit at rewound pos=1 retains KV slot 0 (kv_start=1, no wipe). */
 		const std::vector<int32_t> tail = {2, 3, 4};
 		CHECK_EQ(be->embed_tokens(tail.data(), 3u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 1u, 3u), 0);
 		g_mock.clear_logs();
-		CHECK_EQ(be->commit_eagle3_taps(tail.data(), 3u), 0);
+		CHECK_EQ(host->commit_taps(tail.data(), 3u), 0);
 		CHECK_EQ(g_mock.count_launches("eagle3_kv_append"), 1);
 		if (!g_mock.is_cuda) {
 			int commit_kv_rows  = -1;
@@ -820,7 +845,7 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 			CHECK_EQ(commit_kv_start, 1);
 		}
 		g_mock.clear_logs();
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), 0);
+		CHECK_EQ(host->propose(5, 4u, 2u, res, false, &err), 0);
 		if (!g_mock.is_cuda) {
 			int kv_starts[2] = {-1, -1};
 			int ki           = 0;
@@ -838,12 +863,12 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 		 * so resumed commit at pos=11 preserves KV slot 0 (kv_start=1). */
 		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 4u), 0);
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
-		CHECK_EQ(be->rollback_eagle3_kv(1u, &err), 0);
+		CHECK_EQ(host->commit_taps(prompt.data(), 4u), 0);
+		CHECK_EQ(host->rollback_kv(1u, &err), 0);
 		CHECK_EQ(be->embed_tokens(tail.data(), 3u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 11u, 3u), 0);
 		g_mock.clear_logs();
-		CHECK_EQ(be->commit_eagle3_taps(tail.data(), 3u), 0);
+		CHECK_EQ(host->commit_taps(tail.data(), 3u), 0);
 		if (!g_mock.is_cuda) {
 			int commit_kv_start = -1;
 			for (int i = 0; i < g_mock.hst()->launch_log_count; i++) {
@@ -855,35 +880,35 @@ void test_commit_draft_rollback_and_reset(const std::string &code_path)
 			}
 			CHECK_EQ(commit_kv_start, 1);
 		}
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 14u, 2u, toks, nullptr, &err), 0);
+		CHECK_EQ(host->propose(5, 14u, 2u, res, false, &err), 0);
 
 		/* Rollback to 0 clears seed_hidden and resets continuity */
-		CHECK_EQ(be->rollback_eagle3_kv(0u, &err), 0);
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 0u, 1u, toks, nullptr, &err), -EINVAL);
+		CHECK_EQ(host->rollback_kv(0u, &err), 0);
+		CHECK_EQ(host->propose(5, 0u, 1u, res, false, &err), -EINVAL);
 
 		/* 5. Commit 130 tokens (> kEagle3IngestChunk=128) tests chunking + KV growth */
 		std::vector<int32_t> long_prompt(130u, 2);
 		CHECK_EQ(be->embed_tokens(long_prompt.data(), 130u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 130u), 0);
-		CHECK_EQ(be->commit_eagle3_taps(long_prompt.data(), 130u), 0);
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 130u, 2u, toks, nullptr, &err), 0);
-		CHECK_EQ(toks.size(), 2u);
+		CHECK_EQ(host->commit_taps(long_prompt.data(), 130u), 0);
+		CHECK_EQ(host->propose(5, 130u, 2u, res, false, &err), 0);
+		CHECK_EQ(res.tokens.size(), 2u);
 
 		/* 6. Reset keeps drafter loaded but clears state */
-		CHECK_EQ(be->reset_eagle3_state(), 0);
-		CHECK(be->has_eagle3_drafter());
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 0u, 1u, toks, nullptr, &err), -EINVAL);
+		CHECK_EQ(host->reset_state(), 0);
+		CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
+		CHECK_EQ(host->propose(5, 0u, 1u, res, false, &err), -EINVAL);
 
 		/* 7. Reload 2-layer EAGLE-3 with shared target embed + shared lm_head */
-		CHECK_EQ(be->load_eagle3_drafter(multi_ckpt.path.string(), &err), 0);
-		CHECK(be->has_eagle3_drafter());
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, multi_ckpt.path.string(), &err), 0);
+		CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
 		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+		CHECK_EQ(host->commit_taps(prompt.data(), 4u), 0);
 		g_mock.clear_logs();
-		CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, &logits, &err), 0);
-		CHECK_EQ(toks.size(), 2u);
-		CHECK_EQ(logits.size(), 2u * 48u);
+		CHECK_EQ(host->propose(5, 4u, 2u, res, true, &err), 0);
+		CHECK_EQ(res.tokens.size(), 2u);
+		CHECK_EQ(res.logits.size(), 2u * 48u);
 		/* Layer 0 uses eagle3_concat_norm; layer 1 uses rmsnorm; 2 layers => 4 kv_append/causal_gqa */
 		CHECK_EQ(g_mock.count_launches("eagle3_concat_norm"), 2);
 		CHECK_EQ(g_mock.count_launches("eagle3_kv_append"), 4);
@@ -918,19 +943,21 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		CHECK(be != nullptr);
 		CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
 		CHECK_EQ(be->alloc_state(512u), 0);
+		SidecarDrafterHost *host = be->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		std::string err;
-		CHECK_EQ(be->load_eagle3_drafter(small_ckpt.path.string(), &err), 0);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, small_ckpt.path.string(), &err), 0);
 
 		const std::vector<int32_t> prompt = {1, 2, 3, 4};
 		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+		CHECK_EQ(host->commit_taps(prompt.data(), 4u), 0);
 
 		auto verify_prior_state_intact = [&]() {
-			std::vector<int32_t> toks;
+			SidecarDraftResult res;
 			g_mock.clear_logs();
-			CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), 0);
-			CHECK_EQ(toks.size(), 2u);
+			CHECK_EQ(host->propose(5, 4u, 2u, res, false, &err), 0);
+			CHECK_EQ(res.tokens.size(), 2u);
 			if (!g_mock.is_cuda) {
 				int kv_starts[2] = {-1, -1};
 				int ki           = 0;
@@ -949,14 +976,14 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		const std::vector<int32_t> bad_toks = {48, 2};
 		CHECK_EQ(be->embed_tokens(prompt.data(), 2u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 2u), 0);
-		CHECK_EQ(be->commit_eagle3_taps(bad_toks.data(), 2u), -EINVAL);
+		CHECK_EQ(host->commit_taps(bad_toks.data(), 2u), -EINVAL);
 		verify_prior_state_intact();
 
 		/* 2. max_position_embeddings (-ERANGE) on discontinuous commit preserves prior state */
 		const std::vector<int32_t> too_many(10u, 2);
 		CHECK_EQ(be->embed_tokens(too_many.data(), 10u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 20u, 10u), 0);
-		CHECK_EQ(be->commit_eagle3_taps(too_many.data(), 10u), -ERANGE);
+		CHECK_EQ(host->commit_taps(too_many.data(), 10u), -ERANGE);
 		verify_prior_state_intact();
 
 	}
@@ -965,16 +992,18 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		auto be = g_mock.create_backend(code_path);
 		CHECK(be != nullptr);
 		CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
+		SidecarDrafterHost *host = be->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		std::string err;
 		/* Load drafter before alloc_state(512u) so initial kv_cap is 256u while target supports 512 */
-		CHECK_EQ(be->load_eagle3_drafter(cap_ckpt.path.string(), &err), 0);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, cap_ckpt.path.string(), &err), 0);
 		CHECK_EQ(be->alloc_state(512u), 0);
 
 		const std::vector<int32_t> prompt = {1, 2, 3, 4};
 		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
 		g_mock.clear_logs();
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+		CHECK_EQ(host->commit_taps(prompt.data(), 4u), 0);
 		int kv_append_idx = -1;
 		for (int i = 0; i < g_mock.hst()->launch_log_count; i++) {
 			if (std::strcmp(g_mock.hst()->launch_log[i].name, "eagle3_kv_append") == 0) {
@@ -985,10 +1014,10 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		CHECK(kv_append_idx >= 0);
 
 		auto verify_prior_state_intact = [&]() {
-			std::vector<int32_t> toks;
+			SidecarDraftResult res;
 			g_mock.clear_logs();
-			CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), 0);
-			CHECK_EQ(toks.size(), 2u);
+			CHECK_EQ(host->propose(5, 4u, 2u, res, false, &err), 0);
+			CHECK_EQ(res.tokens.size(), 2u);
 			int kv_starts[2] = {-1, -1};
 			int ki           = 0;
 			for (int i = 0; i < g_mock.hst()->launch_log_count && ki < 2; i++) {
@@ -1006,7 +1035,7 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		CHECK_EQ(be->embed_tokens(grow_toks.data(), 260u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 260u), 0);
 		g_mock.hst()->fail_malloc_after = 0;
-		CHECK_EQ(be->commit_eagle3_taps(grow_toks.data(), 260u), -ENOMEM);
+		CHECK_EQ(host->commit_taps(grow_toks.data(), 260u), -ENOMEM);
 		g_mock.hst()->fail_malloc_after = -1;
 		verify_prior_state_intact();
 
@@ -1014,7 +1043,7 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		CHECK_EQ(be->embed_tokens(prompt.data(), 2u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 2u), 0);
 		g_mock.hst()->fail_launch_after = 0;
-		CHECK(be->commit_eagle3_taps(prompt.data(), 2u) != 0);
+		CHECK(host->commit_taps(prompt.data(), 2u) != 0);
 		g_mock.hst()->fail_launch_after = -1;
 		verify_prior_state_intact();
 
@@ -1023,22 +1052,22 @@ void test_commit_strong_error_safety(const std::string &code_path)
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 10u, 2u), 0);
 		g_mock.clear_logs();
 		g_mock.hst()->fail_launch_after = kv_append_idx + 1;
-		CHECK(be->commit_eagle3_taps(prompt.data(), 2u) != 0);
+		CHECK(host->commit_taps(prompt.data(), 2u) != 0);
 		g_mock.hst()->fail_launch_after = -1;
 		CHECK(g_mock.count_launches("eagle3_kv_append") >= 1);
 
-		/* Prior KV was overwritten, so drafter is unseeded and must reject draft_chain */
+		/* Prior KV was overwritten, so drafter is unseeded and must reject propose */
 		{
-			std::vector<int32_t> toks;
-			CHECK_EQ(be->run_eagle3_draft_chain(5, 4u, 2u, toks, nullptr, &err), -EINVAL);
-			CHECK_EQ(be->run_eagle3_draft_chain(5, 1u, 2u, toks, nullptr, &err), -EINVAL);
+			SidecarDraftResult res;
+			CHECK_EQ(host->propose(5, 4u, 2u, res, false, &err), -EINVAL);
+			CHECK_EQ(host->propose(5, 1u, 2u, res, false, &err), -EINVAL);
 		}
 
 		/* A fresh commit at pos = 0 starts from kv_start = 0 */
 		CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
 		g_mock.clear_logs();
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 4u), 0);
+		CHECK_EQ(host->commit_taps(prompt.data(), 4u), 0);
 		int fresh_kv_start = -1;
 		for (int i = 0; i < g_mock.hst()->launch_log_count; i++) {
 			const mock_hip_launch_record &r = g_mock.hst()->launch_log[i];
@@ -1080,18 +1109,20 @@ void test_head_screen_2b_own_head(const std::string &code_path)
 		CHECK_EQ(be->alloc_state(64u), 0);
 		be->set_head_screen_mode(HeadScreenMode::On);
 
+		SidecarDrafterHost *host = be->sidecar_drafter_host();
+		CHECK(host != nullptr);
 		std::string err;
-		CHECK_EQ(be->load_eagle3_drafter(ckpt.path.string(), &err), 0);
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ckpt.path.string(), &err), 0);
 
 		const std::vector<int32_t> prompt = {1, 2};
 		CHECK_EQ(be->embed_tokens(prompt.data(), 2u), 0);
 		CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 2u), 0);
-		CHECK_EQ(be->commit_eagle3_taps(prompt.data(), 2u), 0);
+		CHECK_EQ(host->commit_taps(prompt.data(), 2u), 0);
 
 		g_mock.clear_logs();
-		std::vector<int32_t> toks;
-		CHECK_EQ(be->run_eagle3_draft_chain(3, 2u, 3u, toks, nullptr, &err), 0);
-		CHECK_EQ(toks.size(), 3u);
+		SidecarDraftResult res;
+		CHECK_EQ(host->propose(3, 2u, 3u, res, false, &err), 0);
+		CHECK_EQ(res.tokens.size(), 3u);
 		CHECK_EQ(g_mock.count_launches("head_screen_draft_2b"), 3);
 	}
 	CHECK_EQ(g_mock.active_allocs(), 0);

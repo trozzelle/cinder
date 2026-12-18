@@ -7065,63 +7065,13 @@ public:
 	{
 		return inner_->project_hidden_to_logits(d_model_rows, n_rows, logits_out);
 	}
-	int load_dflash2_drafter(const std::string &dir, std::string *err) override
-	{
-		return inner_->load_dflash2_drafter(dir, err);
-	}
 	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
 	{
 		return inner_->set_hidden_tap_layers(layer_ids);
 	}
-	int run_dflash2_draft_block(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
-	                            std::vector<int32_t> &out_tokens,
-	                            std::vector<float> *out_logits, std::string *err) override
+	SidecarDrafterHost *sidecar_drafter_host() override
 	{
-		return inner_->run_dflash2_draft_block(anchor_token, pos, max_drafts, out_tokens,
-		                                       out_logits, err);
-	}
-	int commit_dflash2_taps(uint32_t n_accepted_tokens) override
-	{
-		return inner_->commit_dflash2_taps(n_accepted_tokens);
-	}
-	int rollback_dflash2_kv(size_t new_kv_len, std::string *err) override
-	{
-		return inner_->rollback_dflash2_kv(new_kv_len, err);
-	}
-	int reset_dflash2_state() override
-	{
-		return inner_->reset_dflash2_state();
-	}
-	uint32_t dflash2_block_size() const override
-	{
-		return inner_->dflash2_block_size();
-	}
-	int load_eagle3_drafter(const std::string &dir, std::string *err) override
-	{
-		return inner_->load_eagle3_drafter(dir, err);
-	}
-	int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens) override
-	{
-		return inner_->commit_eagle3_taps(accepted_tokens, n_accepted_tokens);
-	}
-	int run_eagle3_draft_chain(int32_t anchor_token, uint32_t pos, uint32_t n_steps,
-	                           std::vector<int32_t> &out_tokens, std::vector<float> *out_logits,
-	                           std::string *err) override
-	{
-		return inner_->run_eagle3_draft_chain(anchor_token, pos, n_steps, out_tokens,
-		                                      out_logits, err);
-	}
-	int rollback_eagle3_kv(size_t new_kv_len, std::string *err) override
-	{
-		return inner_->rollback_eagle3_kv(new_kv_len, err);
-	}
-	int reset_eagle3_state() override
-	{
-		return inner_->reset_eagle3_state();
-	}
-	bool has_eagle3_drafter() const override
-	{
-		return inner_->has_eagle3_drafter();
+		return inner_->sidecar_drafter_host();
 	}
 	int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
 	                      std::string *err) override
