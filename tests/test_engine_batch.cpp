@@ -6345,20 +6345,21 @@ void test_layer_split_microbatch_pipeline(bool cpu_only)
 		                          std::vector<std::vector<int32_t>> &out_toks,
 		                          LayerSplitPipeStats &out_stats) -> bool {
 			EngineOptions o{};
-			o.mode                 = ExecMode::LayerSplit;
-			o.first_gpu            = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
-			o.second_gpu           = GpuChoice::Cpu;
-			o.split_layer          = 2u;
-			o.model_path           = path;
-			o.context_len          = 128u;
-			o.max_batch_size       = 4u;
-			o.prefix_cache_slots   = 0u;
+			o.mode = ExecMode::LayerSplit;
+			o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+			o.second_gpu = GpuChoice::Cpu;
+			o.split_layer = 2u;
+			o.model_path = path;
+			o.context_len = 128u;
+			o.max_batch_size = 4u;
+			o.prefix_cache_slots = 0u;
 			o.layer_split_pipeline = pipeline_on;
 
 			DualGpuEngine eng;
 			std::string err;
 			if (eng.init(o, &err) != 0) {
-				std::fprintf(stderr, "init failed (%s): %s\n", arch_names[ai], err.c_str());
+				std::fprintf(stderr, "init failed (%s): %s\n", arch_names[ai],
+				             err.c_str());
 				return false;
 			}
 			out_toks.assign(n_reqs, {});
@@ -6383,7 +6384,7 @@ void test_layer_split_microbatch_pipeline(bool cpu_only)
 				};
 				it.on_done = [&, r](int rc, const RunStats &, const std::string &) {
 					std::lock_guard<std::mutex> lk(mus[r]);
-					rcs[r]  = rc;
+					rcs[r] = rc;
 					done[r] = true;
 					cvs[r].notify_one();
 				};
@@ -6394,8 +6395,8 @@ void test_layer_split_microbatch_pipeline(bool cpu_only)
 				std::string serr;
 				const bool did_work = eng.step_batch(&serr);
 				if (!serr.empty()) {
-					std::fprintf(stderr, "step_batch failed (%s): %s\n", arch_names[ai],
-					             serr.c_str());
+					std::fprintf(stderr, "step_batch failed (%s): %s\n",
+					             arch_names[ai], serr.c_str());
 					return false;
 				}
 				bool all_done = true;
@@ -6432,12 +6433,13 @@ void test_layer_split_microbatch_pipeline(bool cpu_only)
 		}
 	}
 
-	std::printf("[PASS] test_layer_split_microbatch_pipeline (%s)\n", cpu_only ? "cpu" : "metal");
+	std::printf("[PASS] test_layer_split_microbatch_pipeline (%s)\n",
+	            cpu_only ? "cpu" : "metal");
 }
 
 void test_layer_split_solo_spec_pipeline(bool cpu_only)
 {
-	const ArchKind arches[]  = {ArchKind::Qwen3, ArchKind::Qwen35};
+	const ArchKind arches[] = {ArchKind::Qwen3, ArchKind::Qwen35};
 	const char *arch_names[] = {"qwen3", "qwen35"};
 
 	for (size_t ai = 0; ai < 2u; ++ai) {
@@ -6454,20 +6456,21 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 		                    std::vector<int32_t> &out_toks,
 		                    LayerSplitPipeStats &out_stats) -> bool {
 			EngineOptions o{};
-			o.mode                 = ExecMode::LayerSplit;
-			o.first_gpu            = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
-			o.second_gpu           = GpuChoice::Cpu;
-			o.split_layer          = 2u;
-			o.model_path           = path;
-			o.context_len          = 128u;
-			o.max_batch_size       = 4u;
-			o.prefix_cache_slots   = 2u;
+			o.mode = ExecMode::LayerSplit;
+			o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+			o.second_gpu = GpuChoice::Cpu;
+			o.split_layer = 2u;
+			o.model_path = path;
+			o.context_len = 128u;
+			o.max_batch_size = 4u;
+			o.prefix_cache_slots = 2u;
 			o.layer_split_pipeline = pipeline_on;
 
 			DualGpuEngine eng;
 			std::string err;
 			if (eng.init(o, &err) != 0) {
-				std::fprintf(stderr, "solo init failed (%s): %s\n", arch_names[ai], err.c_str());
+				std::fprintf(stderr, "solo init failed (%s): %s\n", arch_names[ai],
+				             err.c_str());
 				return false;
 			}
 			out_toks.clear();
@@ -6475,9 +6478,9 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 			int done_rc = -1;
 			bool finished = false;
 			BatchSubmitItem it;
-			it.req.prompt_ids     = prompt;
-			it.req.max_tokens     = max_tokens;
-			it.req.temperature    = 0.0f;
+			it.req.prompt_ids = prompt;
+			it.req.max_tokens = max_tokens;
+			it.req.temperature = 0.0f;
 			it.req.prediction_ids = pred_ids;
 			if (cancel_after > 0u)
 				it.req.cancel_flag = &cancel_flag;
@@ -6487,7 +6490,7 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 					cancel_flag.store(true, std::memory_order_release);
 			};
 			it.on_done = [&](int rc, const RunStats &, const std::string &) {
-				done_rc  = rc;
+				done_rc = rc;
 				finished = true;
 			};
 			if (eng.submit_batch_request(std::move(it)) != 0)
@@ -6496,8 +6499,8 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 				std::string serr;
 				const bool did = eng.step_batch(&serr);
 				if (!serr.empty()) {
-					std::fprintf(stderr, "solo step failed (%s): %s\n", arch_names[ai],
-					             serr.c_str());
+					std::fprintf(stderr, "solo step failed (%s): %s\n",
+					             arch_names[ai], serr.c_str());
 					return false;
 				}
 				if (!did)
@@ -6524,8 +6527,8 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 			      "solo high-hit lookahead succeeds");
 			CHECK(hit_toks == ref_toks,
 			      "solo high-hit lookahead tokens match serial baseline exactly");
-			CHECK(hit_st.enabled && hit_st.solo_attempts > 0u && hit_st.solo_hits > 0u &&
-			              hit_st.solo_misses == 0u,
+			CHECK(hit_st.enabled && hit_st.solo_attempts > 0u &&
+			              hit_st.solo_hits > 0u && hit_st.solo_misses == 0u,
 			      "solo high-hit lookahead records hits > 0 and misses == 0");
 		}
 
@@ -6545,7 +6548,8 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 			      "solo forced-miss lookahead succeeds");
 			CHECK(miss_toks == ref_toks,
 			      "solo forced-miss rollback preserves exact token parity");
-			CHECK(miss_st.solo_misses >= 2u && miss_st.solo_rollbacks >= miss_st.solo_misses,
+			CHECK(miss_st.solo_misses >= 2u &&
+			              miss_st.solo_rollbacks >= miss_st.solo_misses,
 			      "solo forced-miss records misses and KV/recurrent rollbacks");
 		}
 
@@ -6553,8 +6557,8 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 		{
 			std::vector<int32_t> canc_toks;
 			LayerSplitPipeStats canc_st{};
-			CHECK(run_solo(/*pipeline_on=*/true, ref_toks, 20u, /*cancel_after=*/4u, canc_toks,
-			               canc_st),
+			CHECK(run_solo(/*pipeline_on=*/true, ref_toks, 20u, /*cancel_after=*/4u,
+			               canc_toks, canc_st),
 			      "solo mid-stream cancel succeeds cleanly");
 			CHECK(canc_toks.size() >= 4u && canc_toks.size() < 20u,
 			      "solo mid-stream cancel stopped early");
@@ -6563,14 +6567,14 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 			 * lookahead is live, then submit req1 to trigger discard_solo_spec_pipe() on prefill
 			 * and transition into 2-micro-batch decode, then back to solo. */
 			EngineOptions o{};
-			o.mode                 = ExecMode::LayerSplit;
-			o.first_gpu            = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
-			o.second_gpu           = GpuChoice::Cpu;
-			o.split_layer          = 2u;
-			o.model_path           = path;
-			o.context_len          = 128u;
-			o.max_batch_size       = 4u;
-			o.prefix_cache_slots   = 0u;
+			o.mode = ExecMode::LayerSplit;
+			o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+			o.second_gpu = GpuChoice::Cpu;
+			o.split_layer = 2u;
+			o.model_path = path;
+			o.context_len = 128u;
+			o.max_batch_size = 4u;
+			o.prefix_cache_slots = 0u;
 			o.layer_split_pipeline = true;
 
 			DualGpuEngine eng;
@@ -6581,14 +6585,14 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 			bool d0 = false, d1 = false;
 			int rc0 = -1, rc1 = -1;
 			BatchSubmitItem it0;
-			it0.req.prompt_ids     = prompt;
-			it0.req.max_tokens     = 12u;
-			it0.req.temperature    = 0.0f;
+			it0.req.prompt_ids = prompt;
+			it0.req.max_tokens = 12u;
+			it0.req.temperature = 0.0f;
 			it0.req.prediction_ids = ref_toks;
-			it0.on_token           = [&](int32_t tid, const std::string &) { t0.push_back(tid); };
-			it0.on_done            = [&](int rc, const RunStats &, const std::string &) {
+			it0.on_token = [&](int32_t tid, const std::string &) { t0.push_back(tid); };
+			it0.on_done = [&](int rc, const RunStats &, const std::string &) {
 				rc0 = rc;
-				d0  = true;
+				d0 = true;
 			};
 			CHECK(eng.submit_batch_request(std::move(it0)) == 0, "submit req0");
 			for (int s = 0; s < 4 && !d0; ++s) {
@@ -6597,15 +6601,16 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 				CHECK(serr.empty(), "early solo steps clean");
 			}
 			BatchSubmitItem it1;
-			it1.req.prompt_ids  = {3, 6, 9, 12};
-			it1.req.max_tokens  = 6u;
+			it1.req.prompt_ids = {3, 6, 9, 12};
+			it1.req.max_tokens = 6u;
 			it1.req.temperature = 0.0f;
-			it1.on_token        = [&](int32_t tid, const std::string &) { t1.push_back(tid); };
-			it1.on_done         = [&](int rc, const RunStats &, const std::string &) {
+			it1.on_token = [&](int32_t tid, const std::string &) { t1.push_back(tid); };
+			it1.on_done = [&](int rc, const RunStats &, const std::string &) {
 				rc1 = rc;
-				d1  = true;
+				d1 = true;
 			};
-			CHECK(eng.submit_batch_request(std::move(it1)) == 0, "submit req1 mid-solo");
+			CHECK(eng.submit_batch_request(std::move(it1)) == 0,
+			      "submit req1 mid-solo");
 			for (int s = 0; s < 128 && (!d0 || !d1); ++s) {
 				std::string serr;
 				const bool did = eng.step_batch(&serr);
@@ -6613,16 +6618,20 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 				if (!did)
 					break;
 			}
-			CHECK(d0 && rc0 == 0 && d1 && rc1 == 0, "both interrupted requests finished cleanly");
+			CHECK(d0 && rc0 == 0 && d1 && rc1 == 0,
+			      "both interrupted requests finished cleanly");
 			std::vector<int32_t> ref12(ref_toks.begin(), ref_toks.begin() + 12);
 			CHECK(t0 == ref12, "interrupted solo request preserves exact token parity");
 			const LayerSplitPipeStats ist = eng.layer_split_pipe_stats();
-			CHECK(ist.solo_hits > 0u && ist.solo_rollbacks > 0u && ist.microbatch_steps > 0u,
-			      "interruption exercised solo hit, prefill-interrupt rollback, and microbatch");
+			CHECK(ist.solo_hits > 0u && ist.solo_rollbacks > 0u &&
+			              ist.microbatch_steps > 0u,
+			      "interruption exercised solo hit, prefill-interrupt rollback, and "
+			      "microbatch");
 		}
 	}
 
-	std::printf("[PASS] test_layer_split_solo_spec_pipeline (%s)\n", cpu_only ? "cpu" : "metal");
+	std::printf("[PASS] test_layer_split_solo_spec_pipeline (%s)\n",
+	            cpu_only ? "cpu" : "metal");
 }
 
 } /* namespace */

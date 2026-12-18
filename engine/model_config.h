@@ -448,7 +448,8 @@ struct LayerSplitPipeStats {
 	uint64_t solo_attempts = 0u;    /* Solo speculative primary lookaheads launched */
 	uint64_t solo_hits = 0u;        /* Lookahead matched secondary sample -> primary skipped */
 	uint64_t solo_misses = 0u;      /* Lookahead mismatched secondary sample */
-	uint64_t solo_rollbacks = 0u;   /* Primary KV/recurrent rollbacks (miss, EOS, cancel, interrupt) */
+	uint64_t solo_rollbacks =
+		0u; /* Primary KV/recurrent rollbacks (miss, EOS, cancel, interrupt) */
 };
 
 struct MoeCacheStats {

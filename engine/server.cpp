@@ -4462,6 +4462,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	KvPoolRuntimeStats kvs{};
 	KvSwapStats sws{};
 	MoeCacheStats mcs{};
+	LayerSplitPipeStats lsp{};
 	mcs.cold_tier = opts_.engine.moe_cold_tier;
 	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	kvs.pool.kv_type_k = opts_.engine.kv_type_k;
@@ -4472,6 +4473,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 		kvs = engine_.kv_pool_stats();
 		sws = engine_.kv_swap_stats();
 		mcs = engine_.moe_cache_stats();
+		lsp = engine_.layer_split_pipe_stats();
 		if (bs.max_slots <= 1u) {
 			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
 			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
@@ -4592,6 +4594,17 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	mc["waves_total"] = static_cast<int64_t>(mcs.waves_total);
 	cobj["moe_cache"] = std::move(mc);
 
+	if (resolved_mode_.load(std::memory_order_acquire) == ExecMode::LayerSplit) {
+		JsonValue lp = JsonValue::make_object();
+		lp["enabled"] = lsp.enabled;
+		lp["microbatch_steps"] = static_cast<int64_t>(lsp.microbatch_steps);
+		lp["solo_attempts"] = static_cast<int64_t>(lsp.solo_attempts);
+		lp["solo_hits"] = static_cast<int64_t>(lsp.solo_hits);
+		lp["solo_misses"] = static_cast<int64_t>(lsp.solo_misses);
+		lp["solo_rollbacks"] = static_cast<int64_t>(lsp.solo_rollbacks);
+		cobj["layer_split_pipeline"] = std::move(lp);
+	}
+
 	JsonValue item = JsonValue::make_object();
 	item["id"]     = model_alias_;
 	item["cinder"] = std::move(cobj);
@@ -4623,6 +4636,7 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	KvPoolRuntimeStats kvs{};
 	KvSwapStats sws{};
 	MoeCacheStats mcs{};
+	LayerSplitPipeStats lsp{};
 	bs.max_slots = is_dedicated ? 1u : opts_.engine.max_batch_size;
 	if (engine_resident && !is_dedicated) {
 		pcs = engine_.prefix_cache_stats();
@@ -4630,6 +4644,7 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 		kvs = engine_.kv_pool_stats();
 		sws = engine_.kv_swap_stats();
 		mcs = engine_.moe_cache_stats();
+		lsp = engine_.layer_split_pipe_stats();
 		if (bs.max_slots <= 1u) {
 			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
 			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
@@ -4728,6 +4743,17 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "cinder_serve_moe_cache_stream_bytes_total " << mcs.stream_bytes << "\n"
 	   << "# TYPE cinder_serve_moe_cache_waves_total counter\n"
 	   << "cinder_serve_moe_cache_waves_total " << mcs.waves_total << "\n"
+	   << "# TYPE cinder_serve_layer_split_pipe_microbatch_steps_total counter\n"
+	   << "cinder_serve_layer_split_pipe_microbatch_steps_total " << lsp.microbatch_steps
+	   << "\n"
+	   << "# TYPE cinder_serve_layer_split_pipe_solo_attempts_total counter\n"
+	   << "cinder_serve_layer_split_pipe_solo_attempts_total " << lsp.solo_attempts << "\n"
+	   << "# TYPE cinder_serve_layer_split_pipe_solo_hits_total counter\n"
+	   << "cinder_serve_layer_split_pipe_solo_hits_total " << lsp.solo_hits << "\n"
+	   << "# TYPE cinder_serve_layer_split_pipe_solo_misses_total counter\n"
+	   << "cinder_serve_layer_split_pipe_solo_misses_total " << lsp.solo_misses << "\n"
+	   << "# TYPE cinder_serve_layer_split_pipe_solo_rollbacks_total counter\n"
+	   << "cinder_serve_layer_split_pipe_solo_rollbacks_total " << lsp.solo_rollbacks << "\n"
 	   << "# TYPE cinder_serve_constrained_requests_total counter\n"
 	   << "cinder_serve_constrained_requests_total "
 	   << constrained_requests_total_.load(std::memory_order_relaxed) << "\n"

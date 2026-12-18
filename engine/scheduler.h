@@ -123,8 +123,8 @@ struct EngineOptions {
 	ExecMode mode = ExecMode::SingleMetal;
 	bool auto_mode = false;
 	AutoPolicy auto_policy = AutoPolicy::HipFirst;
-	bool        allow_auto_disagg    = false;
-	bool        layer_split_pipeline = true; /* overlap primary/secondary during LayerSplit decode */
+	bool allow_auto_disagg = false;
+	bool layer_split_pipeline = true; /* overlap primary/secondary during LayerSplit decode */
 	std::string model_path;
 	std::string draft_model_path;
 	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */

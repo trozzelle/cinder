@@ -9589,6 +9589,66 @@ int main(int argc, char **argv)
 		srv.stop();
 		std::printf("[PASS] serve_api_key_auth\n");
 	}();
+	if (run_core)
+		[&]() {
+			ServerOptions sopts = constrained_server_opts(q35_dir, "ls-pipe");
+			sopts.engine.mode = ExecMode::LayerSplit;
+			sopts.engine.first_gpu = GpuChoice::Cpu;
+			sopts.engine.second_gpu = GpuChoice::Cpu;
+			sopts.engine.split_layer = 1u;
+			sopts.engine.context_len = 128u;
+			sopts.engine.max_batch_size = 4u;
+			sopts.engine.prefix_cache_slots = 0u;
+			sopts.engine.layer_split_pipeline = true;
+
+			CinderServer srv;
+			std::string err;
+			CHECK(srv.start(sopts, &err) == 0 && srv.wait_ready(15000u, &err) == 0,
+			      "layer-split telemetry server start: " + err);
+			const uint16_t port = srv.bound_port();
+
+			const std::string body =
+				R"({"messages":[{"role":"user","content":"hello world"}],"max_tokens":6,"temperature":0})";
+			const std::string req =
+				"POST /v1/chat/completions HTTP/1.1\r\nHost: "
+				"localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+				std::to_string(body.size()) + "\r\n\r\n" + body;
+			std::string r1, r2;
+			std::thread t1([&]() { r1 = http_request(port, req); });
+			std::thread t2([&]() { r2 = http_request(port, req); });
+			t1.join();
+			t2.join();
+			CHECK(r1.rfind("HTTP/1.1 200 ", 0u) == 0u &&
+			              r2.rfind("HTTP/1.1 200 ", 0u) == 0u,
+			      "concurrent layer-split chat requests succeed");
+
+			const std::string st = http_request(
+				port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			CHECK(st.rfind("HTTP/1.1 200 ", 0u) == 0u &&
+			              st.find("\"layer_split_pipeline\"") != std::string::npos &&
+			              st.find("\"enabled\":true") != std::string::npos &&
+			              st.find("\"microbatch_steps\":") != std::string::npos,
+			      "/v1/status exposes layer_split_pipeline telemetry: " + st);
+
+			const std::string met = http_request(
+				port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			CHECK(met.rfind("HTTP/1.1 200 ", 0u) == 0u &&
+			              met.find("cinder_serve_layer_split_pipe_microbatch_steps_"
+			                       "total ") != std::string::npos &&
+			              met.find("cinder_serve_layer_split_pipe_solo_attempts_"
+			                       "total ") != std::string::npos &&
+			              met.find("cinder_serve_layer_split_pipe_solo_hits_total ") !=
+			                      std::string::npos &&
+			              met.find(
+					      "cinder_serve_layer_split_pipe_solo_misses_total ") !=
+			                      std::string::npos &&
+			              met.find("cinder_serve_layer_split_pipe_solo_rollbacks_"
+			                       "total ") != std::string::npos,
+			      "/metrics exposes layer_split_pipe counters");
+
+			srv.stop();
+			std::printf("[PASS] serve_layer_split_pipeline_telemetry\n");
+		}();
 	if (run_adapters)
 		test_serve_chat_template_and_tool_parser(tmp_dir, q3_json_dir);
 	if (run_core && !cpu_only) {

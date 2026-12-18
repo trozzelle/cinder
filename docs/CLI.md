@@ -136,7 +136,8 @@ eval "$(cinder launch env --url unix:/tmp/cinder.sock)"
 
 ### Tuning Options (`infer` and `serve`)
 
-- **Zero-GPU auto-fit & placement:** `--mode auto` (paired with `--auto-policy <hip-first|metal-first|unified-first|metal-only>`) inspects checkpoint metadata and live Metal / R9700 free memory before allocating GPU buffers to pick `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu`. Pass `--estimate-only` (or run `cinder info <model>`) to print the resolved mode, layer split, and estimated Metal/R9700 footprint without loading weights.
+- **Zero-GPU auto-fit & placement:** `--mode auto` (paired with `--auto-policy <hip-first|metal-first|unified-first|metal-only|prefill-first>`) inspects checkpoint metadata, live Metal / R9700 free memory, and matched host calibration measurements before allocating GPU buffers to pick `prefill-decode`, `prefill-accel`, `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu`. `prefill-first` (or `--auto-disagg` / `$CINDER_AUTO_DISAGG=1` under non-`metal-only` policies) uses calibration-directed prefill/decode role selection with a `1.15×` compute asymmetry gate and propagates calibrated `--pd-min-prompt-tokens`. Pass `--estimate-only` (or run `cinder info <model>`) to print the resolved mode, layer split, and estimated Metal/R9700 footprint without loading weights.
+- **Layer-split decode pipelining:** In `--mode layer-split`, Cinder overlaps GPU1 and GPU2 during decode via a persistent primary worker over the 4-slot ring: 2-micro-batch concurrent decode when 2+ slots are decoding and depth-1 solo speculative lookahead (using OpenAI `prediction` or prompt-copy n-gram drafts with exact KV/recurrent rollback and miss-streak backoff) when 1 slot is decoding. Pass `--no-layer-split-pipeline` (or `$CINDER_NO_LAYER_SPLIT_PIPELINE=1`) to force serial decode.
 - **Idle VRAM release (`serve`):** `--idle-release <dur>` (e.g. `5m`, `10m`, `off`) unloads model weights into a dormant state after inactivity and transparently reloads on the next inference request; `POST /v1/memory/release` triggers immediate release on demand.
 - **Active-request keep-awake (`serve`, macOS):** `cinder-serve` and `cinder serve --router` hold an `IOPMAssertion` (`kIOPMAssertionTypePreventUserIdleSystemSleep`) only while requests, jobs, or model reloads are active, plus a 5-second release grace window, so idle or `dormant` servers never prevent system sleep. It is on by default; `--no-keep-awake` (or `keep_awake = false` in `[router]` of `router.toml`) opts out. `GET /v1/status` reports `keep_awake_active`, and `GET /metrics` exports `cinder_serve_keep_awake_active` (single server) and `cinder_router_keep_awake_active` (router). See [docs/SERVER.md](SERVER.md#active-request-keep-awake-macos).
 - **Hung-GPU watchdog (`serve`):** `--gpu-watchdog-sec <N>` (default `120`; `0` disables; `gpu_watchdog_sec` in `[router]` or `[[models]]`) trips when an active inference dispatch (`step_batch`, `embed`, `rerank`, `audio`, `tts`, or a short `exclusive` task) goes silent for `N` seconds; prefill chunks and generated tokens count as progress, and model loading, dormant reloads, idle waiting, and background Scope lease jobs are never armed. A trip makes the server sticky `degraded`: `GET /health` returns `503` with `"status": "degraded"`, inference endpoints return `503`, and `GET /v1/status` and `GET /metrics` expose `watchdog_*` fields and `cinder_serve_watchdog_trips_total` / `cinder_serve_watchdog_tripped`. With `--gpu-watchdog-exit` (`--no-gpu-watchdog-exit` is the single-server default) the process instead exits with status `75` (`EX_TEMPFAIL`) so its supervisor restarts it; the router and `cinder service install` enable that automatically, and the watchdog never touches the DriverKit `.dext` or `macrdnad`. See [docs/SERVER.md](SERVER.md#hung-gpu-watchdog).
@@ -190,6 +191,7 @@ kv_swap_ram_mb = 2048              # bounded host-RAM swap cap in MiB when kv_sw
 kv_swap_disk_mb = 0                # opt-in ephemeral NVMe swap cap in MiB for preempted slots (0 = off)
 kv_swap_dir = "~/.cache/cinder/kv-swap"
 kv_swap_disk_writes_gb = 40        # rolling 24h SSD write cap in GiB (0 = unlimited)
+auto_disagg = false                # opt-in PrefillDecode / PrefillAccel auto upgrade (non-metal-only policies)
 moe_cache_gb = 0                   # default MoE hot expert cache cap in GB (0 = auto fallback if oversized)
 moe_cache_slots = 0                # default resident expert slots per MoE layer (0 = auto from budget)
 moe_cold_tier = "auto"             # cold MoE policy: "auto" | "gpu-stream" | "cpu"
@@ -207,6 +209,7 @@ model = "mlx-community/Qwen3-8B-4bit"
 prefix_cache_disk = false          # opt this model out of the persistent cache
 kv_pool_grow = true                # enable/disable dynamic layer-by-layer KV pool growth
 kv_swap_disk = false               # opt this model out of ephemeral NVMe KV swap
+auto_disagg = true                 # per-model override for auto PrefillDecode / PrefillAccel upgrade
 moe_cache_slots = 16               # per-model MoE cache slot override
 moe_cold_tier = "gpu-stream"       # per-model cold MoE execution policy
 ```
