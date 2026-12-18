@@ -550,22 +550,28 @@ int media_decode_ref_audio_uri(const std::string &b64_or_uri, std::vector<uint8_
 				*err = "'ref_audio' data URI is missing ',' separator";
 			return -EINVAL;
 		}
-		const std::string_view meta = b64.substr(5u, comma - 5u);
-		if (meta.find(";base64") == std::string_view::npos) {
+		std::string meta_lc;
+		meta_lc.reserve(comma - 5u);
+		for (size_t i = 5u; i < comma; ++i) {
+			unsigned char c = static_cast<unsigned char>(b64[i]);
+			meta_lc.push_back(
+				static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+		}
+		if (meta_lc.find(";base64") == std::string::npos) {
 			if (err)
 				*err = "'ref_audio' data URI must be base64-encoded";
 			return -EINVAL;
 		}
-		if (meta.find("audio/mpeg") != std::string_view::npos ||
-		    meta.find("audio/mp3") != std::string_view::npos)
+		if (meta_lc.find("audio/mpeg") != std::string::npos ||
+		    meta_lc.find("audio/mp3") != std::string::npos)
 			ext_hint_out = "mp3";
-		else if (meta.find("audio/flac") != std::string_view::npos)
+		else if (meta_lc.find("audio/flac") != std::string::npos)
 			ext_hint_out = "flac";
-		else if (meta.find("audio/mp4") != std::string_view::npos ||
-		         meta.find("audio/m4a") != std::string_view::npos ||
-		         meta.find("audio/aac") != std::string_view::npos)
+		else if (meta_lc.find("audio/mp4") != std::string::npos ||
+		         meta_lc.find("audio/m4a") != std::string::npos ||
+		         meta_lc.find("audio/aac") != std::string::npos)
 			ext_hint_out = "m4a";
-		else if (meta.find("audio/ogg") != std::string_view::npos)
+		else if (meta_lc.find("audio/ogg") != std::string::npos)
 			ext_hint_out = "ogg";
 		b64 = b64.substr(comma + 1u);
 	}

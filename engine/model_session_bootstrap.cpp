@@ -95,6 +95,7 @@ int probe_model_session(const EngineOptions &opts, ProbedModelSession &out, std:
 	out.cfg = ModelConfig{};
 	out.modality = SessionModality::Llm;
 	out.isq_wrapped = false;
+	out.usage_error = false;
 
 	int rc = open_model_store(opts.model_path, out.store, err, ModelStoreOpenMode::Metadata);
 	if (rc == 0 && !out.store) {
@@ -110,8 +111,10 @@ int probe_model_session(const EngineOptions &opts, ProbedModelSession &out, std:
 
 	rc = tts_apply_arch_override(opts.tts_arch, out.cfg, opts.model_path, opts.snac_model_path,
 	                             err);
-	if (rc != 0)
+	if (rc != 0) {
+		out.usage_error = true;
 		return rc;
+	}
 
 	out.modality = classify_modality(out.cfg);
 	return 0;
@@ -120,15 +123,19 @@ int probe_model_session(const EngineOptions &opts, ProbedModelSession &out, std:
 int resolve_single_device_modality_mode(const EngineOptions &opts, const ModelStore &store,
                                         const ModelConfig &cfg, uint64_t extra_bytes,
                                         ExecMode &out_mode, std::string *err,
-                                        std::string *out_fit_reason)
+                                        std::string *out_fit_reason, bool *out_usage_error)
 {
 	out_mode = opts.mode;
 	if (out_fit_reason)
 		out_fit_reason->clear();
+	if (out_usage_error)
+		*out_usage_error = false;
 
 	const char *label = modality_label(cfg);
 	if (!opts.auto_mode) {
 		if (!is_single_device_modality_mode(opts.mode)) {
+			if (out_usage_error)
+				*out_usage_error = true;
 			set_err(err, std::string(label) +
 			                     " models support only single-cpu, single-metal, and "
 			                     "single-hip (got " +
@@ -167,6 +174,8 @@ int resolve_single_device_modality_mode(const EngineOptions &opts, const ModelSt
 		return -ENOMEM;
 	}
 	if (!is_single_device_modality_mode(plan.chosen_mode)) {
+		if (out_usage_error)
+			*out_usage_error = true;
 		set_err(err, std::string(label) +
 		                     " models support only single-cpu, single-metal, and "
 		                     "single-hip (got " +

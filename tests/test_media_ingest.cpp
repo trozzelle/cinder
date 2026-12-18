@@ -417,6 +417,14 @@ void test_ref_audio_and_openai_audio_decoding()
 		                                           legacy_bytes, legacy_hint, &err) == 0,
 		          err);
 		CHECK(legacy_hint == "ref.flac");
+
+		std::vector<uint8_t> uc_bytes;
+		std::string uc_hint;
+		CHECK_MSG(media_decode_ref_audio_uri("DATA:AUDIO/MP3;BASE64," + b64_wav, uc_bytes,
+		                                     uc_hint, &err) == 0,
+		          err);
+		CHECK(uc_hint == "mp3");
+		CHECK(uc_bytes.size() == wav.size());
 	}
 
 	/* Missing comma or non-base64 rejected */

@@ -813,7 +813,7 @@ int main(int argc, char **argv)
 		if (prc != 0) {
 			std::fprintf(stderr, "Error: %s\n",
 			             perr.empty() ? std::strerror(-prc) : perr.c_str());
-			return prc == -EINVAL ? 2 : 1;
+			return probed.usage_error ? 2 : 1;
 		}
 		const ModelConfig &probe_cfg = probed.cfg;
 		if (probed.modality == SessionModality::Whisper ||
@@ -868,11 +868,12 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			ExecMode chosen = opts.mode;
-			const int mrc = resolve_single_device_modality_mode(opts, *sstore, scfg, 0u,
-			                                                    chosen, &serr);
+			bool usage_err = false;
+			const int mrc = resolve_single_device_modality_mode(
+				opts, *sstore, scfg, 0u, chosen, &serr, nullptr, &usage_err);
 			if (mrc != 0) {
 				std::fprintf(stderr, "Error: %s\n", serr.c_str());
-				return mrc == -EINVAL ? 2 : 1;
+				return usage_err ? 2 : 1;
 			}
 			std::unique_ptr<SttEngine> stt_eng;
 			if (scfg.is_parakeet()) {
@@ -1176,11 +1177,13 @@ int main(int argc, char **argv)
 					if (tcfg.kokoro.model_dir.empty())
 						tcfg.kokoro.model_dir = opts.model_path;
 					ExecMode chosen = opts.mode;
+					bool usage_err = false;
 					const int mrc = resolve_single_device_modality_mode(
-						opts, *tstore, tcfg, 0u, chosen, &terr);
+						opts, *tstore, tcfg, 0u, chosen, &terr, nullptr,
+						&usage_err);
 					if (mrc != 0) {
 						std::fprintf(stderr, "Error: %s\n", terr.c_str());
-						return mrc == -EINVAL ? 2 : 1;
+						return usage_err ? 2 : 1;
 					}
 					std::unique_ptr<KokoroBackend> kb;
 					const int brc =
@@ -1210,11 +1213,13 @@ int main(int argc, char **argv)
 						return 1;
 					}
 					ExecMode chosen = opts.mode;
+					bool usage_err = false;
 					const int mrc = resolve_single_device_modality_mode(
-						opts, *tstore, tcfg, 0u, chosen, &terr);
+						opts, *tstore, tcfg, 0u, chosen, &terr, nullptr,
+						&usage_err);
 					if (mrc != 0) {
 						std::fprintf(stderr, "Error: %s\n", terr.c_str());
-						return mrc == -EINVAL ? 2 : 1;
+						return usage_err ? 2 : 1;
 					}
 					std::unique_ptr<TtsBackend> tb;
 					const int brc =

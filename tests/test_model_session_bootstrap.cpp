@@ -158,8 +158,10 @@ void test_probe_stt_and_early_tts_override_rejection()
 	CHECK(probed.cfg.is_stt());
 	CHECK(!probed.cfg.is_tts());
 
+	CHECK(!probed.usage_error);
+
 	/* Invalid --tts-arch against STT checkpoint must fail immediately with -EINVAL
-	 * before STT branching. */
+	 * and usage_error == true before STT branching. */
 	for (TtsArchOverride ov :
 	     {TtsArchOverride::Qwen3, TtsArchOverride::Kokoro, TtsArchOverride::Orpheus}) {
 		EngineOptions bad_opts = opts;
@@ -168,15 +170,46 @@ void test_probe_stt_and_early_tts_override_rejection()
 		std::string berr;
 		const int rc = probe_model_session(bad_opts, bad_probed, &berr);
 		CHECK(rc == -EINVAL);
+		CHECK(bad_probed.usage_error);
 		CHECK_MSG(berr.find("--tts-arch") != std::string::npos, berr);
 	}
 
-	/* Missing model path fails cleanly. */
+	/* Corrupt/non-model checkpoint open/parse -EINVAL must keep usage_error == false. */
+	{
+		TempDir bad_dir("corrupt");
+		CHECK(!bad_dir.path.empty());
+		const fs::path bad_gguf = bad_dir.path / "corrupt.gguf";
+		write_text_file(bad_gguf, "NOT_A_GGUF_HEADER");
+		EngineOptions corrupt_opts;
+		corrupt_opts.model_path = bad_gguf.string();
+		ProbedModelSession corrupt_probed;
+		std::string cerr;
+		const int crc = probe_model_session(corrupt_opts, corrupt_probed, &cerr);
+		CHECK(crc == -EINVAL);
+		CHECK(!corrupt_probed.usage_error);
+		CHECK(!cerr.empty());
+
+		const fs::path bad_st_dir = bad_dir.path / "non_model_dir";
+		fs::create_directories(bad_st_dir);
+		write_minimal_safetensors(bad_st_dir / "model.safetensors");
+		write_text_file(bad_st_dir / "config.json", "{}");
+		EngineOptions non_model_opts;
+		non_model_opts.model_path = bad_st_dir.string();
+		ProbedModelSession non_model_probed;
+		std::string nerr;
+		const int nrc = probe_model_session(non_model_opts, non_model_probed, &nerr);
+		CHECK(nrc != 0);
+		CHECK(!non_model_probed.usage_error);
+		CHECK(!nerr.empty());
+	}
+
+	/* Missing model path fails cleanly with usage_error == false. */
 	EngineOptions missing;
 	missing.model_path = (tmp.path / "nonexistent_dir").string();
 	ProbedModelSession missing_probed;
 	std::string merr;
 	CHECK(probe_model_session(missing, missing_probed, &merr) != 0);
+	CHECK(!missing_probed.usage_error);
 	CHECK(!merr.empty());
 }
 
@@ -193,20 +226,23 @@ void test_resolve_single_device_modality_mode()
 	std::string err;
 	CHECK_MSG(probe_model_session(opts, probed, &err) == 0, err);
 
-	/* Explicit single-device modes succeed. */
+	/* Explicit single-device modes succeed with usage_error == false. */
 	for (ExecMode m : {ExecMode::SingleCpu, ExecMode::SingleMetal, ExecMode::SingleHip}) {
 		EngineOptions eo = opts;
 		eo.auto_mode = false;
 		eo.mode = m;
 		ExecMode out_mode = ExecMode::LayerSplit;
 		std::string merr;
+		bool usage_err = true;
 		CHECK_MSG(resolve_single_device_modality_mode(eo, *probed.store, probed.cfg, 0u,
-		                                              out_mode, &merr) == 0,
+		                                              out_mode, &merr, nullptr,
+		                                              &usage_err) == 0,
 		          merr);
 		CHECK(out_mode == m);
+		CHECK(!usage_err);
 	}
 
-	/* Dual-GPU and unsupported modes are rejected cleanly with -EINVAL. */
+	/* Dual-GPU and unsupported modes are rejected cleanly with -EINVAL and usage_error == true. */
 	for (ExecMode bad : {ExecMode::LayerSplit, ExecMode::ExpertSplit, ExecMode::Speculative,
 	                     ExecMode::PrefillDecode}) {
 		EngineOptions eo = opts;
@@ -214,24 +250,40 @@ void test_resolve_single_device_modality_mode()
 		eo.mode = bad;
 		ExecMode out_mode = ExecMode::SingleCpu;
 		std::string merr;
-		const int rc = resolve_single_device_modality_mode(eo, *probed.store, probed.cfg,
-		                                                   0u, out_mode, &merr);
+		bool usage_err = false;
+		const int rc = resolve_single_device_modality_mode(
+			eo, *probed.store, probed.cfg, 0u, out_mode, &merr, nullptr, &usage_err);
 		CHECK(rc == -EINVAL);
+		CHECK(usage_err);
 		CHECK(!merr.empty());
 	}
 
-	/* Auto mode resolves to a valid single-device mode. */
+	/* Auto mode resolves to a valid single-device mode; budget failure keeps usage_error == false. */
 	{
 		EngineOptions eo = opts;
 		eo.auto_mode = true;
 		eo.auto_policy = AutoPolicy::MetalOnly;
 		ExecMode out_mode = ExecMode::LayerSplit;
 		std::string merr;
+		bool usage_err = true;
 		CHECK_MSG(resolve_single_device_modality_mode(eo, *probed.store, probed.cfg, 4096u,
-		                                              out_mode, &merr) == 0,
+		                                              out_mode, &merr, nullptr,
+		                                              &usage_err) == 0,
 		          merr);
 		CHECK(out_mode == ExecMode::SingleMetal || out_mode == ExecMode::SingleCpu ||
 		      out_mode == ExecMode::SingleHip);
+		CHECK(!usage_err);
+
+		EngineOptions tiny_budget = eo;
+		tiny_budget.metal_vram_budget_gb = 1e-6f;
+		bool fit_usage_err = true;
+		std::string ferr;
+		const int frc = resolve_single_device_modality_mode(tiny_budget, *probed.store,
+		                                                    probed.cfg, 0u, out_mode, &ferr,
+		                                                    nullptr, &fit_usage_err);
+		CHECK(frc == -ENOMEM);
+		CHECK(!fit_usage_err);
+		CHECK(!ferr.empty());
 	}
 }
 

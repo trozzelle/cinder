@@ -41,6 +41,7 @@ struct ProbedModelSession {
 	ModelConfig cfg;
 	SessionModality modality = SessionModality::Llm;
 	bool isq_wrapped = false;
+	bool usage_error = false;
 };
 
 /*
@@ -57,7 +58,8 @@ int probe_model_session(const EngineOptions &opts, ProbedModelSession &out,
 int resolve_single_device_modality_mode(const EngineOptions &opts, const ModelStore &store,
                                         const ModelConfig &cfg, uint64_t extra_bytes,
                                         ExecMode &out_mode, std::string *err = nullptr,
-                                        std::string *out_fit_reason = nullptr);
+                                        std::string *out_fit_reason = nullptr,
+                                        bool *out_usage_error = nullptr);
 
 /* Unified --estimate-only fit evaluation shared by cinder-serve and CLI diagnostics. */
 int evaluate_model_fit_plan(const EngineOptions &opts, ProbedModelSession &probed,
