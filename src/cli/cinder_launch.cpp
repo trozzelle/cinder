@@ -6,6 +6,7 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
+#include "engine_options.h"
 #include "json.h"
 #include "model_alias.h"
 #include "net_socket.h"
@@ -153,14 +154,14 @@ bool validate_http_base_url(std::string_view url, std::string &err)
 
 bool is_valid_mode(std::string_view m)
 {
-	return m == "auto" || m == "single-cpu" || m == "single-metal" || m == "single-hip" ||
-	       m == "single-cuda" || m == "layer-split" || m == "expert-split" ||
-	       m == "speculative" || m == "prefill-decode" || m == "prefill-accel";
+	ExecMode unused{};
+	return m == "auto" || parse_exec_mode(m, unused);
 }
 
 bool is_valid_kv_type(std::string_view k)
 {
-	return k == "f16" || k == "q8_0" || k == "q4_0";
+	KvCacheType unused{};
+	return parse_kv_cache_type(k, unused);
 }
 
 bool parse_target(std::string_view s, LaunchTarget &out)
@@ -976,7 +977,8 @@ void print_launch_usage()
 		"Managed Server Options (when spawning cinder-serve):\n"
 		"  --mode <mode>                Engine execution mode (auto, single-metal, "
 		"single-hip, ...)\n"
-		"  --kv-type <type>             KV cache format (f16 | q8_0 | q4_0)\n"
+		"  --kv-type <type>             KV cache format (f16 | bf16 | f8_e4m3 | fp8 | q8_0 "
+		"| q4_0 | tq4 | tq3)\n"
 		"  --context-len <N|auto>       Context / KV cache length (default: auto for "
 		"managed)\n"
 		"  --serve-arg <arg>            Extra flag forwarded to cinder-serve (repeatable)\n"
@@ -1132,8 +1134,11 @@ int parse_launch_args(const std::vector<std::string> &args, LaunchOptions &out, 
 			out.mode = val;
 		} else if (match_flag(arg, "--kv-type")) {
 			if (!take_value(i, arg, "--kv-type", val) || !is_valid_kv_type(val)) {
-				if (err.empty())
-					err = "invalid --kv-type '" + val + "' (expected f16 | q8_0 | q4_0)";
+				if (err.empty()) {
+					err = "invalid --kv-type '" + val +
+					      "' (expected f16 | bf16 | f8_e4m3 | fp8 | q8_0 | "
+					      "q4_0 | tq4 | tq3)";
+				}
 				return -EINVAL;
 			}
 			out.kv_type = val;

@@ -6,6 +6,7 @@
 #include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_power.h"
+#include "engine_options.h"
 #include "json.h"
 #include "model_store.h"
 #include "net_socket.h"
@@ -105,14 +106,14 @@ bool parse_double_strict(const std::string &s, double &out)
 
 bool is_valid_mode(std::string_view m)
 {
-	return m == "auto" || m == "single-cpu" || m == "single-metal" || m == "single-hip" ||
-	       m == "single-cuda" || m == "layer-split" || m == "expert-split" ||
-	       m == "speculative" || m == "prefill-decode" || m == "prefill-accel";
+	ExecMode unused{};
+	return m == "auto" || parse_exec_mode(m, unused);
 }
 
 bool is_valid_kv_type(std::string_view k)
 {
-	return k == "f16" || k == "q8_0" || k == "q4_0";
+	KvCacheType unused{};
+	return parse_kv_cache_type(k, unused);
 }
 
 std::vector<std::string> split_csv_dedup(std::string_view raw)
@@ -451,7 +452,9 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 			}
 			for (const auto &k : parsed) {
 				if (!is_valid_kv_type(k)) {
-					err = "invalid --kv-type '" + k + "' (expected f16 | q8_0 | q4_0)";
+					err = "invalid --kv-type '" + k +
+					      "' (expected f16 | bf16 | f8_e4m3 | fp8 | q8_0 | "
+					      "q4_0 | tq4 | tq3)";
 					return -EINVAL;
 				}
 			}
@@ -2447,7 +2450,8 @@ void print_bench_usage()
 		"\n"
 		"Sweep Matrix (comma-separated lists):\n"
 		"  --mode <list>                Engine modes (default: auto; managed mode only)\n"
-		"  --kv-type <list>             KV cache formats: f16, q8_0, q4_0 (default: f16)\n"
+		"  --kv-type <list>             KV cache formats: f16, bf16, f8_e4m3, fp8, q8_0, "
+		"q4_0, tq4, tq3 (default: f16)\n"
 		"  -p, --prompt-tokens <list>   Prompt token lengths (default: 512)\n"
 		"  -n, --gen-tokens <list>      Generated token lengths (default: 128)\n"
 		"  -c, --concurrency <list>     Parallel request counts 1..64 (default: 1; serve "

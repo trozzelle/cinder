@@ -26,6 +26,7 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <unistd.h>
 
@@ -265,17 +266,32 @@ FitPlan plan_for(const FitRequest &req, const ModelFootprint &fp)
 
 void test_policy_parse()
 {
+	static_assert(std::is_same_v<FitExecMode, ExecMode>);
+
 	AutoPolicy p = AutoPolicy::MetalOnly;
 	assert(parse_auto_policy("hip-first", p) && p == AutoPolicy::HipFirst);
 	assert(parse_auto_policy("egpu-first", p) && p == AutoPolicy::HipFirst);
 	assert(parse_auto_policy("metal-first", p) && p == AutoPolicy::MetalFirst);
 	assert(parse_auto_policy("unified-first", p) && p == AutoPolicy::UnifiedFirst);
 	assert(parse_auto_policy("metal-only", p) && p == AutoPolicy::MetalOnly);
+	assert(parse_auto_policy("prefill-first", p) && p == AutoPolicy::PrefillFirst);
 	assert(!parse_auto_policy("invalid", p));
 	assert(std::string(auto_policy_name(AutoPolicy::HipFirst)) == "hip-first");
 	assert(std::string(auto_policy_name(AutoPolicy::MetalFirst)) == "metal-first");
 	assert(std::string(auto_policy_name(AutoPolicy::UnifiedFirst)) == "unified-first");
 	assert(std::string(auto_policy_name(AutoPolicy::MetalOnly)) == "metal-only");
+	assert(std::string(auto_policy_name(AutoPolicy::PrefillFirst)) == "prefill-first");
+
+	ExecMode m = ExecMode::SingleCpu;
+	assert(parse_exec_mode("single-cuda", m) && m == ExecMode::SingleCuda);
+	assert(std::string(exec_mode_name(ExecMode::SingleCuda)) == "single-cuda");
+	assert(std::string(fit_exec_mode_name(FitExecMode::SingleCuda)) == "single-cuda");
+	assert(parse_exec_mode("prefill-accel", m) && m == ExecMode::PrefillAccel);
+
+	KvCacheType kv = KvCacheType::F16;
+	assert(parse_kv_cache_type("fp8", kv) && kv == KvCacheType::F8_E4M3);
+	assert(parse_kv_cache_type("tq4", kv) && kv == KvCacheType::TQ4);
+	assert(parse_kv_cache_type("tq3", kv) && kv == KvCacheType::TQ3);
 }
 
 void test_hip_first_selection()

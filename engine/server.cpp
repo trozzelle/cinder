@@ -142,7 +142,7 @@ int resolve_single_device_tts_mode(const ModelStore &store, const ModelConfig &c
 		}
 		return -ENOMEM;
 	}
-	chosen = static_cast<ExecMode>(plan.chosen_mode);
+	chosen = plan.chosen_mode;
 	fit_reason = plan.reason;
 	return 0;
 }
@@ -3287,7 +3287,7 @@ int CinderServer::init_engine_and_scope(std::string *err)
 						set_err(err, fit_err);
 						return -ENOMEM;
 					}
-					chosen = static_cast<ExecMode>(plan.chosen_mode);
+					chosen = plan.chosen_mode;
 					fit_reason = plan.reason;
 				}
 

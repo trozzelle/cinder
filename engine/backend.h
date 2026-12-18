@@ -11,6 +11,7 @@
 
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
+#include "engine_options.h"
 #include "kv_block_pool.h"
 #include "lora.h"
 #include "model_config.h"
@@ -31,13 +32,6 @@ namespace scope {
 struct ScopePlan;
 struct ScopeStepCapture;
 } /* namespace scope */
-
-enum class BackendKind : uint32_t {
-	Cpu   = 0,
-	Metal = 1,
-	Hip   = 2,
-	Cuda  = 3,
-};
 
 inline constexpr uint32_t kMaxBatchSlots = 16u;
 static_assert(kMaxBatchSlots <= 32u, "slot bitmask fits in uint32_t");

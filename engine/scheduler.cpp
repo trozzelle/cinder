@@ -1737,15 +1737,6 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg, const ComputeB
 
 } /* anonymous namespace */
 
-static_assert(static_cast<uint32_t>(FitExecMode::SingleCpu)     == static_cast<uint32_t>(ExecMode::SingleCpu));
-static_assert(static_cast<uint32_t>(FitExecMode::SingleMetal)   == static_cast<uint32_t>(ExecMode::SingleMetal));
-static_assert(static_cast<uint32_t>(FitExecMode::SingleHip)     == static_cast<uint32_t>(ExecMode::SingleHip));
-static_assert(static_cast<uint32_t>(FitExecMode::LayerSplit)    == static_cast<uint32_t>(ExecMode::LayerSplit));
-static_assert(static_cast<uint32_t>(FitExecMode::Speculative)   == static_cast<uint32_t>(ExecMode::Speculative));
-static_assert(static_cast<uint32_t>(FitExecMode::PrefillDecode) == static_cast<uint32_t>(ExecMode::PrefillDecode));
-static_assert(static_cast<uint32_t>(FitExecMode::ExpertSplit)   == static_cast<uint32_t>(ExecMode::ExpertSplit));
-static_assert(static_cast<uint32_t>(FitExecMode::PrefillAccel) ==
-              static_cast<uint32_t>(ExecMode::PrefillAccel));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<uint32_t>(GpuChoice::Cpu));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
@@ -3038,7 +3029,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return -ENOMEM;
 			}
-			opts_.mode        = static_cast<ExecMode>(plan.chosen_mode);
+			opts_.mode = plan.chosen_mode;
 			opts_.first_gpu   = static_cast<GpuChoice>(plan.first_gpu);
 			opts_.second_gpu  = static_cast<GpuChoice>(plan.second_gpu);
 			if (opts_.mode == ExecMode::PrefillDecode ||

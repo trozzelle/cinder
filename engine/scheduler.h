@@ -11,6 +11,7 @@
 
 #include "backend.h"
 #include "calibration.h"
+#include "engine_options.h"
 #include "kv_swap_store.h"
 #include "lora.h"
 #include <macrdna/metal.h>
@@ -73,46 +74,7 @@ struct PrefixCacheStats {
 	uint64_t disk_corrupt_purges     = 0u;
 };
 
-enum class ExecMode : uint32_t {
-	SingleCpu = 0,
-	SingleMetal = 1,
-	SingleHip = 2,
-	LayerSplit = 3,
-	Speculative = 4,
-	PrefillDecode = 5,
-	ExpertSplit = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
-	SingleCuda = 7,
-	PrefillAccel = 8, /* Partial-layer disaggregated prefill accelerator */
-};
-
-inline const char *exec_mode_name(ExecMode m)
-{
-	switch (m) {
-	case ExecMode::SingleCpu:     return "single-cpu";
-	case ExecMode::SingleMetal:   return "single-metal";
-	case ExecMode::SingleHip:     return "single-hip";
-	case ExecMode::LayerSplit:    return "layer-split";
-	case ExecMode::ExpertSplit:   return "expert-split";
-	case ExecMode::Speculative:   return "speculative";
-	case ExecMode::PrefillDecode: return "prefill-decode";
-	case ExecMode::SingleCuda:    return "single-cuda";
-	case ExecMode::PrefillAccel:
-		return "prefill-accel";
-	}
-	return "unknown";
-}
-
 using GpuChoice = BackendKind;
-
-enum class DraftMode : uint32_t {
-	External = 0, /* Separate draft GGUF (e.g. Qwen3.5-0.8B -> 9B/27B) */
-	Mtp = 1,      /* Native nextn MTP block (embedded or separate mtp GGUF) */
-	DFlash2 =
-		2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
-	Ngram = 3, /* Zero-weight standalone prompt-copy n-gram drafter (single-GPU, all backends) */
-	Eagle3 =
-		4, /* Native EAGLE-3 autoregressive hidden-state drafter (single-GPU, --eagle3-model) */
-};
 
 /* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
 inline constexpr uint32_t kDefaultPrefillChunk = 128u;

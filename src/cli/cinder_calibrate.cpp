@@ -14,6 +14,7 @@
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
 #include "calibration.h"
+#include "engine_options.h"
 #include "json.h"
 #include "quant_isq.h"
 
@@ -101,16 +102,14 @@ bool normalize_device_target(const std::string &raw, std::string &out)
 
 bool is_valid_mode(std::string_view m)
 {
-	return m == "auto" || m == "single-cpu" || m == "cpu" || m == "single-metal" ||
-	       m == "metal" || m == "single-hip" || m == "hip" || m == "single-cuda" ||
-	       m == "cuda" || m == "layer-split" || m == "expert-split" || m == "speculative" ||
-	       m == "prefill-decode" || m == "prefill-accel";
+	ExecMode unused{};
+	return m == "auto" || parse_exec_mode(m, unused);
 }
 
 bool is_valid_kv_type(std::string_view k)
 {
-	return k == "f16" || k == "bf16" || k == "f8_e4m3" || k == "fp8" || k == "q8_0" ||
-	       k == "q4_0" || k == "tq4" || k == "tq3";
+	KvCacheType unused{};
+	return parse_kv_cache_type(k, unused);
 }
 
 bool match_value_flag(const std::vector<std::string> &args, size_t &i, const char *flag,
