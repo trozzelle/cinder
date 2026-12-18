@@ -611,6 +611,8 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--auto-policy", "auto_policy"},
 	{"--auto-disagg", "auto_disagg"},
 	{"--no-auto-disagg", "auto_disagg"},
+	{"--experimental-multi-egpu", "experimental_multi_egpu"},
+	{"--no-experimental-multi-egpu", "experimental_multi_egpu"},
 	{"--context-len", "context_len"},
 	{"--context", "context_len"},
 	{"--weights", "weights"},
@@ -627,6 +629,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--first-gpu", "first_gpu"},
 	{"--second-gpu", "second_gpu"},
 	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
+	{"--cuda-vram-budget-gb", "cuda_vram_budget_gb"},
 	{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
 	{"--pd-min-prompt-tokens", "pd_min_prompt_tokens"},
 	{"--draft-mode", "draft_mode"},
@@ -894,7 +897,9 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "reasoning_format",
 	                                  "default_enable_thinking",
 	                                  "hip_vram_budget_gb",
+	                                  "cuda_vram_budget_gb",
 	                                  "metal_vram_budget_gb",
+	                                  "device",
 	                                  "extra_args",
 	                                  "profiles"},
 	                                 "[[models]]"))
@@ -1066,10 +1071,27 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.hip_vram_budget_gb = x;
+		if (int rc = get_double(d, t, "cuda_vram_budget_gb", 0.0, 1048576.0, x, present))
+			return rc;
+		if (present)
+			m.cuda_vram_budget_gb = x;
 		if (int rc = get_double(d, t, "metal_vram_budget_gb", 0.0, 1048576.0, x, present))
 			return rc;
 		if (present)
 			m.metal_vram_budget_gb = x;
+		std::string dev_id;
+		if (int rc = get_string(d, t, "device", dev_id, present))
+			return rc;
+		if (present) {
+			FitGpuChoice dk{};
+			uint32_t didx = 0u;
+			if (!parse_canonical_device_id(dev_id, dk, didx)) {
+				return d.fail(t.find("device")->line,
+				              "'device' must be \"metal\", \"hip:<0..15>\", or "
+				              "\"cuda:<0..15>\"");
+			}
+			m.device = std::move(dev_id);
+		}
 		if (int rc = get_double(d, t, "moe_cache_gb", 0.0, 1048576.0, x, present))
 			return rc;
 		if (present)
@@ -1429,6 +1451,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                  "port",
 	                                  "auto_policy",
 	                                  "auto_disagg",
+	                                  "experimental_multi_egpu",
 	                                  "discover_cache",
 	                                  "keep_awake",
 	                                  "max_loaded",
@@ -1483,6 +1506,9 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 			cfg.auto_policy = pol;
 	}
 	if (int rc = get_bool(d, t, "auto_disagg", cfg.auto_disagg, present))
+		return rc;
+	if (int rc =
+	            get_bool(d, t, "experimental_multi_egpu", cfg.experimental_multi_egpu, present))
 		return rc;
 	if (int rc = get_bool(d, t, "discover_cache", cfg.discover_cache, present))
 		return rc;
@@ -1882,6 +1908,39 @@ void apply_ollama_overlay(const RouterProfile &profile, bool is_generate, JsonVa
 
 /* ---- public API ------------------------------------------------------------------------------ */
 
+bool parse_canonical_device_id(std::string_view id, FitGpuChoice &out_kind, uint32_t &out_index)
+{
+	if (id == "metal") {
+		out_kind = FitGpuChoice::Metal;
+		out_index = 0u;
+		return true;
+	}
+	FitGpuChoice kind = FitGpuChoice::Hip;
+	std::string_view rest;
+	if (id.size() > 4u && id.substr(0u, 4u) == "hip:") {
+		kind = FitGpuChoice::Hip;
+		rest = id.substr(4u);
+	} else if (id.size() > 5u && id.substr(0u, 5u) == "cuda:") {
+		kind = FitGpuChoice::Cuda;
+		rest = id.substr(5u);
+	} else {
+		return false;
+	}
+	if (rest.empty() || rest.size() > 2u || (rest.size() > 1u && rest[0] == '0'))
+		return false;
+	uint32_t idx = 0u;
+	for (char c : rest) {
+		if (c < '0' || c > '9')
+			return false;
+		idx = idx * 10u + static_cast<uint32_t>(c - '0');
+	}
+	if (idx > 15u)
+		return false;
+	out_kind = kind;
+	out_index = idx;
+	return true;
+}
+
 bool parse_router_role(std::string_view s, RouterModelRole &out_role)
 {
 	if (s == "auto") {
@@ -1998,11 +2057,9 @@ bool parse_duration_sec(std::string_view s, uint32_t &out_sec)
 	return true;
 }
 
-int load_router_config(const std::string &toml_path,
-		       const std::string &models_dir,
-		       bool allow_auto_pull,
-		       RouterConfig &out,
-		       std::string *err)
+int load_router_config(const std::string &toml_path, const std::string &models_dir,
+                       bool allow_auto_pull, RouterConfig &out, std::string *err,
+                       std::optional<bool> experimental_multi_egpu_override)
 {
 	RouterConfig cfg;
 	cfg.models_dir  = models_dir;
@@ -2017,6 +2074,11 @@ int load_router_config(const std::string &toml_path,
 	    (std::strcmp(env_disagg, "1") == 0 || std::strcmp(env_disagg, "true") == 0)) {
 		cfg.auto_disagg = true;
 	}
+	if (const char *env_multi = std::getenv("CINDER_EXPERIMENTAL_MULTI_EGPU");
+	    env_multi &&
+	    (std::strcmp(env_multi, "1") == 0 || std::strcmp(env_multi, "true") == 0)) {
+		cfg.experimental_multi_egpu = true;
+	}
 
 	TomlTable root;
 	if (!toml_path.empty()) {
@@ -2025,9 +2087,10 @@ int load_router_config(const std::string &toml_path,
 	}
 	const Diag d{toml_path.empty() ? std::string("router config") : toml_path, err};
 
-	if (const auto *bad = find_unknown_key(root, {"router", "models"})) {
-		return d.fail(bad->second.line, "unknown top-level key '" + bad->first +
-							   "' (expected [router] and [[models]])");
+	if (const auto *bad = find_unknown_key(root, {"router", "devices", "models"})) {
+		return d.fail(bad->second.line,
+		              "unknown top-level key '" + bad->first +
+		                      "' (expected [router], [[devices]], and [[models]])");
 	}
 	LoadCtx ctx;
 	ctx.config_dir      = config_directory(toml_path);
@@ -2039,6 +2102,94 @@ int load_router_config(const std::string &toml_path,
 			return d.fail(rv->line, "'router' must be a table ([router])");
 		if (int rc = parse_router_table(d, rv->table, ctx.config_dir, cfg))
 			return rc;
+	}
+	if (experimental_multi_egpu_override.has_value())
+		cfg.experimental_multi_egpu = *experimental_multi_egpu_override;
+	if (const TomlValue *dv = root.find("devices")) {
+		const bool empty_array = dv->is_array() && dv->items.empty();
+		if (!dv->is_array_of_tables() && !empty_array)
+			return d.fail(dv->line,
+			              "'devices' must be an array of tables ([[devices]])");
+		std::set<std::string> seen_devs;
+		uint32_t enabled_egpus = 0u;
+		for (const TomlTable &entry : dv->tables) {
+			if (int rc = reject_unknown_keys(
+				    d, entry, {"id", "kind", "socket", "vram_budget_gb", "enabled"},
+				    "[[devices]]"))
+				return rc;
+			RouterDeviceConfig dev;
+			dev.line = entry.line;
+			bool present = false;
+			if (int rc = get_string(d, entry, "id", dev.id, present))
+				return rc;
+			if (!present)
+				return d.fail(entry.line,
+				              "[[devices]] entry is missing required key 'id'");
+			FitGpuChoice id_kind{};
+			uint32_t id_index = 0u;
+			if (!parse_canonical_device_id(dev.id, id_kind, id_index) ||
+			    (id_kind != FitGpuChoice::Hip && id_kind != FitGpuChoice::Cuda)) {
+				return d.fail(entry.find("id")->line,
+				              "[[devices]] 'id' must be \"hip:<0..15>\" or "
+				              "\"cuda:<0..15>\"");
+			}
+			if (!seen_devs.insert(dev.id).second) {
+				return d.fail(entry.find("id")->line, "duplicate device id '" +
+				                                              dev.id +
+				                                              "' in [[devices]]");
+			}
+			std::string kind_str;
+			if (int rc = get_string(d, entry, "kind", kind_str, present))
+				return rc;
+			if (!present) {
+				dev.kind = id_kind;
+			} else {
+				if (kind_str == "hip")
+					dev.kind = FitGpuChoice::Hip;
+				else if (kind_str == "cuda")
+					dev.kind = FitGpuChoice::Cuda;
+				else
+					return d.fail(
+						entry.find("kind")->line,
+						"[[devices]] 'kind' must be \"hip\" or \"cuda\"");
+				if (dev.kind != id_kind) {
+					return d.fail(
+						entry.find("kind")->line,
+						"[[devices]] 'kind' does not match device id '" +
+							dev.id + "'");
+				}
+			}
+			if (int rc = get_string(d, entry, "socket", dev.socket, present))
+				return rc;
+			if (present) {
+				if (dev.kind != FitGpuChoice::Hip) {
+					return d.fail(entry.find("socket")->line,
+					              "[[devices]] 'socket' is valid only for kind "
+					              "= \"hip\"");
+				}
+				if (dev.socket.empty()) {
+					return d.fail(entry.find("socket")->line,
+					              "[[devices]] 'socket' must be non-empty");
+				}
+			}
+			double vgb = 0.0;
+			if (int rc = get_double(d, entry, "vram_budget_gb", 0.0, 1048576.0, vgb,
+			                        present))
+				return rc;
+			if (present)
+				dev.vram_budget_gb = vgb;
+			if (int rc = get_bool(d, entry, "enabled", dev.enabled, present))
+				return rc;
+			if (dev.enabled)
+				++enabled_egpus;
+			cfg.devices.push_back(std::move(dev));
+		}
+		if (!cfg.experimental_multi_egpu && enabled_egpus > 1u) {
+			return d.fail(dv->line,
+			              "more than one enabled external GPU in [[devices]] requires "
+			              "[router] experimental_multi_egpu = true (macrdna/macnv "
+			              "currently support one active eGPU)");
+		}
 	}
 	RouteLines routes;
 	if (const TomlValue *mv = root.find("models")) {
@@ -2059,6 +2210,21 @@ int load_router_config(const std::string &toml_path,
 				return d.fail(entry.find("kv_swap_disk")->line,
 				              "'kv_swap_disk = true' requires [router] "
 				              "kv_swap_disk_mb > 0");
+			}
+			if (!m.device.empty() && m.device != "metal" && !cfg.devices.empty()) {
+				bool matched = false;
+				for (const auto &dev : cfg.devices) {
+					if (dev.id == m.device && dev.enabled) {
+						matched = true;
+						break;
+					}
+				}
+				if (!matched) {
+					return d.fail(
+						entry.find("device")->line,
+						"model '" + m.id + "' targets device '" + m.device +
+							"' which is not enabled in [[devices]]");
+				}
 			}
 			cfg.models.push_back(std::move(m));
 		}

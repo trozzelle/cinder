@@ -2495,6 +2495,228 @@ void test_lora_per_layer_footprint_and_auto_isq()
 		"  [PASS] per-layer LoRA footprint attribution and weights=auto LoRA accounting\n");
 }
 
+void test_cuda_and_multi_egpu_pool()
+{
+	/* 1. CUDA-only eGPU host: hip-first and cuda-first both place onto cuda:0 and forward
+	 *    --mode single-cuda + --cuda-vram-budget-gb. */
+	{
+		FakeCluster fc;
+		fc.hw = HardwareProfile{};
+		fc.hw.host_ram_bytes = 64ull * kGiB;
+		fc.hw.metal_working_set_bytes = 48ull * kGiB;
+		fc.hw.cuda_available = true;
+		fc.hw.cuda_vram_total_bytes = 24ull * kGiB;
+		fc.hw.cuda_vram_free_bytes = 23ull * kGiB;
+		fc.footprints["/m/a.gguf"] = make_footprint(8ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::CudaFirst;
+		RouterModelConfig m;
+		m.id = "a";
+		m.model = "/m/a.gguf";
+		m.model_path = "/m/a.gguf";
+		m.context_len = 4096u;
+		m.cuda_vram_budget_gb = 20.0;
+		cfg.models.push_back(m);
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		AcquireResult r = pool.acquire("a", 1000u);
+		CHECK(r.ok());
+		CHECK(r.plan.chosen_mode == FitExecMode::SingleCuda);
+		CHECK_STR(r.plan.first_device_id, "cuda:0");
+
+		const PoolStatusSnapshot st = pool.snapshot();
+		CHECK(st.cuda_budget_bytes > 0u);
+		CHECK(st.cuda_reserved_bytes == 8ull * kGiB);
+		CHECK(st.hip_reserved_bytes == 0u);
+		CHECK(st.metal_reserved_bytes == 0u);
+		CHECK(st.devices.size() == 2u); /* metal + cuda:0 */
+
+		/* Check forwarded child args */
+		const std::vector<std::string> argv = fc.args_of(r.lease.pid());
+		bool saw_mode = false, saw_budget = false;
+		for (size_t i = 0; i + 1 < argv.size(); ++i) {
+			if (argv[i] == "--mode" && argv[i + 1] == "single-cuda")
+				saw_mode = true;
+			if (argv[i] == "--cuda-vram-budget-gb" && argv[i + 1] == "20")
+				saw_budget = true;
+		}
+		CHECK(saw_mode && saw_budget);
+		r.lease.release();
+		pool.shutdown_all();
+	}
+
+	/* 2. Single-eGPU gate: with experimental_multi_egpu = false on a 2-eGPU host (hip:0 +
+	 *    cuda:0), only the first active eGPU is exposed and scheduled. */
+	{
+		FakeCluster fc;
+		fc.hw = HardwareProfile{};
+		fc.hw.host_ram_bytes = 64ull * kGiB;
+		fc.hw.metal_working_set_bytes = 48ull * kGiB;
+		fc.hw.hip_available = true;
+		fc.hw.hip_vram_total_bytes = 32ull * kGiB;
+		fc.hw.hip_vram_free_bytes = 31ull * kGiB;
+		fc.hw.cuda_available = true;
+		fc.hw.cuda_vram_total_bytes = 24ull * kGiB;
+		fc.hw.cuda_vram_free_bytes = 23ull * kGiB;
+		ExternalGpuInfo hip0;
+		hip0.id = "hip:0";
+		hip0.kind = FitGpuChoice::Hip;
+		hip0.device_index = 0u;
+		hip0.online = true;
+		hip0.vram_total_bytes = 32ull * kGiB;
+		hip0.vram_free_bytes = 31ull * kGiB;
+		ExternalGpuInfo cuda0;
+		cuda0.id = "cuda:0";
+		cuda0.kind = FitGpuChoice::Cuda;
+		cuda0.device_index = 0u;
+		cuda0.online = true;
+		cuda0.vram_total_bytes = 24ull * kGiB;
+		cuda0.vram_free_bytes = 23ull * kGiB;
+		fc.hw.external_gpus = {hip0, cuda0};
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst;
+		cfg.experimental_multi_egpu = false;
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		const PoolStatusSnapshot st = pool.snapshot();
+		uint32_t online_egpus = 0u;
+		bool hip0_online = false;
+		bool cuda0_offline = false;
+		for (const auto &d : st.devices) {
+			if (d.id == "hip:0")
+				hip0_online = d.online && d.budget_bytes > 0u;
+			if (d.id == "cuda:0")
+				cuda0_offline = !d.online && d.budget_bytes == 0u;
+			if (d.id != "metal" && d.online)
+				++online_egpus;
+		}
+		CHECK(online_egpus == 1u);
+		CHECK(hip0_online && cuda0_offline);
+		CHECK(st.cuda_budget_bytes == 0u);
+		pool.shutdown_all();
+	}
+
+	/* 3. Multi-eGPU concurrent residency & device-scoped LRU eviction + targeted release
+	 *    under experimental_multi_egpu = true (metal + hip:0 + hip:1 + cuda:0). */
+	{
+		FakeCluster fc;
+		fc.hw = HardwareProfile{};
+		fc.hw.host_ram_bytes = 64ull * kGiB;
+		fc.hw.metal_working_set_bytes = 48ull * kGiB;
+		ExternalGpuInfo hip0;
+		hip0.id = "hip:0";
+		hip0.kind = FitGpuChoice::Hip;
+		hip0.device_index = 0u;
+		hip0.online = true;
+		hip0.vram_total_bytes = 32ull * kGiB;
+		hip0.vram_free_bytes = 31ull * kGiB;
+		ExternalGpuInfo hip1;
+		hip1.id = "hip:1";
+		hip1.kind = FitGpuChoice::Hip;
+		hip1.device_index = 1u;
+		hip1.online = true;
+		hip1.vram_total_bytes = 16ull * kGiB; /* ~12.6 GiB usable */
+		hip1.vram_free_bytes = 15ull * kGiB;
+		ExternalGpuInfo cuda0;
+		cuda0.id = "cuda:0";
+		cuda0.kind = FitGpuChoice::Cuda;
+		cuda0.device_index = 0u;
+		cuda0.online = true;
+		cuda0.vram_total_bytes = 24ull * kGiB;
+		cuda0.vram_free_bytes = 23ull * kGiB;
+		fc.hw.external_gpus = {hip0, hip1, cuda0};
+
+		fc.footprints["/m/h0.gguf"] = make_footprint(8ull * kGiB);
+		fc.footprints["/m/h1a.gguf"] = make_footprint(8ull * kGiB);
+		fc.footprints["/m/h1b.gguf"] = make_footprint(8ull * kGiB);
+		fc.footprints["/m/c0.gguf"] = make_footprint(8ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst;
+		cfg.experimental_multi_egpu = true;
+		cfg.max_loaded = 8u;
+		auto add_m = [&](const char *id, const char *path, const char *dev) {
+			RouterModelConfig m;
+			m.id = id;
+			m.model = path;
+			m.model_path = path;
+			m.context_len = 4096u;
+			m.device = dev;
+			cfg.models.push_back(m);
+		};
+		add_m("h0", "/m/h0.gguf", "hip:0");
+		add_m("h1a", "/m/h1a.gguf", "hip:1");
+		add_m("h1b", "/m/h1b.gguf", "hip:1");
+		add_m("c0", "/m/c0.gguf", "cuda:0");
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+
+		AcquireResult r0 = pool.acquire("h0", 1000u);
+		CHECK(r0.ok() && r0.plan.first_device_id == "hip:0");
+		r0.lease.release();
+
+		AcquireResult r1 = pool.acquire("h1a", 1000u);
+		CHECK(r1.ok() && r1.plan.first_device_id == "hip:1");
+		r1.lease.release();
+
+		AcquireResult r2 = pool.acquire("c0", 1000u);
+		CHECK(r2.ok() && r2.plan.chosen_mode == FitExecMode::SingleCuda &&
+		      r2.plan.first_device_id == "cuda:0");
+		r2.lease.release();
+
+		/* Loading h1b onto hip:1 (~12.6 GiB budget) evicts ONLY h1a on hip:1; h0 on hip:0
+		 * and c0 on cuda:0 stay resident. */
+		AcquireResult r3 = pool.acquire("h1b", 1000u);
+		CHECK(r3.ok() && r3.plan.first_device_id == "hip:1");
+		r3.lease.release();
+
+		const PoolStatusSnapshot st = pool.snapshot();
+		CHECK(st.loaded_count == 3u);
+		CHECK(st.hip_reserved_bytes == 16ull * kGiB);
+		CHECK(st.cuda_reserved_bytes == 8ull * kGiB);
+		bool h0_ready = false, h1a_unloaded = false, h1b_ready = false, c0_ready = false;
+		for (const auto &s : st.slots) {
+			if (s.id == "h0")
+				h0_ready = (s.state == SlotState::Ready);
+			if (s.id == "h1a")
+				h1a_unloaded = (s.state == SlotState::Unloaded);
+			if (s.id == "h1b")
+				h1b_ready = (s.state == SlotState::Ready);
+			if (s.id == "c0")
+				c0_ready = (s.state == SlotState::Ready);
+		}
+		CHECK(h0_ready && h1a_unloaded && h1b_ready && c0_ready);
+
+		/* Targeted release_memory("cuda") releases only c0. */
+		const ReleaseReport rep_cuda = pool.release_memory("cuda", false);
+		CHECK(rep_cuda.error.empty());
+		CHECK(rep_cuda.released.size() == 1u && rep_cuda.released[0] == "c0");
+
+		/* Targeted release_memory("hip:1") releases only h1b, keeping h0 on hip:0. */
+		const ReleaseReport rep_h1 = pool.release_memory("hip:1", false);
+		CHECK(rep_h1.error.empty());
+		CHECK(rep_h1.released.size() == 1u && rep_h1.released[0] == "h1b");
+		CHECK(pool.snapshot().loaded_count == 1u);
+
+		/* Invalid scope rejected with non-empty error. */
+		const ReleaseReport rep_bad = pool.release_memory("gpu:0", false);
+		CHECK(!rep_bad.error.empty());
+
+		pool.shutdown_all();
+	}
+
+	std::printf("  [PASS] CUDA single-GPU placement, multi-eGPU gate, per-device LRU eviction, "
+	            "and scoped release_memory\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -2535,6 +2757,7 @@ int main(int argc, char **argv)
 	test_runtime_files();
 	test_posix_child_ops();
 	test_lora_per_layer_footprint_and_auto_isq();
+	test_cuda_and_multi_egpu_pool();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }

@@ -105,6 +105,13 @@ struct ChildProcessOps {
 	 */
 	std::function<void(const std::string &calibration_path, bool no_calibration)>
 		update_calibration_options;
+	/*
+	 * Optional: keeps production PosixChildOps device table & multi-eGPU gate synchronized across
+	 * init() and reload_config() before hardware probes and child spawns.
+	 */
+	std::function<void(const std::vector<RouterDeviceConfig> &devices, AutoPolicy policy,
+	                   bool experimental_multi_egpu)>
+		update_device_config;
 };
 
 struct PosixChildOptions {
@@ -197,7 +204,8 @@ struct ReleaseReport {
 	std::vector<std::string> released;
 	std::vector<std::string> skipped_busy;
 	std::vector<std::string> skipped_pinned;
-	std::string              error; /* non-empty when device_scope was not all | metal | hip */
+	std::string
+		error; /* non-empty when device_scope was not all | metal | hip | cuda | <hip|cuda>:<idx> */
 };
 
 struct SlotStatus {
@@ -213,19 +221,38 @@ struct SlotStatus {
 	int64_t     idle_remaining_ms     = -1; /* -1 when pinned or no finite deadline, else remaining ms */
 	uint64_t    metal_reserved_bytes = 0u;
 	uint64_t    hip_reserved_bytes   = 0u;
+	uint64_t cuda_reserved_bytes = 0u;
+	std::map<std::string, uint64_t> reserved_by_device;
 	bool        plan_valid     = false; /* plan = live placement, or the latest estimate when Unloaded */
 	FitPlan     plan;
 	std::string last_error;
+};
+
+struct DeviceStatusSnapshot {
+	std::string id;
+	FitGpuChoice kind = FitGpuChoice::Metal;
+	uint32_t device_index = 0u;
+	std::string name;
+	std::string socket_path;
+	bool online = true;
+	bool enabled = true;
+	uint64_t budget_bytes = 0u;
+	uint64_t reserved_bytes = 0u;
+	uint64_t pinned_bytes = 0u;
 };
 
 struct PoolStatusSnapshot {
 	HardwareProfile hardware;
 	uint64_t metal_budget_bytes   = 0u;
 	uint64_t hip_budget_bytes     = 0u;
+	uint64_t cuda_budget_bytes = 0u;
 	uint64_t metal_reserved_bytes = 0u;
 	uint64_t hip_reserved_bytes   = 0u;
+	uint64_t cuda_reserved_bytes = 0u;
 	uint64_t pinned_metal_bytes   = 0u;
 	uint64_t pinned_hip_bytes     = 0u;
+	uint64_t pinned_cuda_bytes = 0u;
+	std::vector<DeviceStatusSnapshot> devices;
 	uint32_t loaded_count         = 0u; /* Loading + Ready + Unloading */
 	uint32_t max_loaded           = 0u;
 	uint64_t evictions_total      = 0u; /* pressure evictions only (not idle reaps / unloads) */
@@ -310,6 +337,7 @@ private:
 	struct Slot;
 	struct Victim;
 	struct PinReservation;
+	struct DeviceState;
 
 	void release_lease(const std::string &model_id, uint64_t generation);
 
@@ -322,8 +350,11 @@ private:
 	bool                    initialized_   = false;
 	bool                    shutting_down_ = false;
 	HardwareProfile         hw_;
+	std::vector<RouterDeviceConfig> device_configs_;
+	std::map<std::string, DeviceState> devices_;
 	AutoPolicy policy_ = AutoPolicy::HipFirst;
 	bool auto_disagg_ = false;
+	bool experimental_multi_egpu_ = false;
 	uint32_t max_loaded_ = 0u;
 	uint32_t default_idle_ttl_sec_ = 0u;
 	float calibrated_hip_split_ratio_ = 0.0f;
@@ -344,9 +375,14 @@ private:
 			    const std::vector<PinReservation> &live, std::string *err) const;
 	std::vector<PinReservation> live_pins_locked(const RouterConfig &cfg) const;
 	int   inspect_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err);
-	FitRequest make_fit_request_locked(const Slot &slot) const;
+	void rebuild_device_ledger_locked(const HardwareProfile &hw);
+	FitRequest make_fit_request_locked(const Slot &slot,
+	                                   const std::string &target_dev_override = {}) const;
+	FitPlan plan_slot_locked(const Slot &slot) const;
 	void  used_locked(uint64_t &metal, uint64_t &hip, uint32_t &loaded) const;
+	void used_by_device_locked(std::map<std::string, uint64_t> &by_dev, uint32_t &loaded) const;
 	void  pinned_locked(uint64_t &metal, uint64_t &hip) const;
+	void pinned_by_device_locked(std::map<std::string, uint64_t> &by_dev) const;
 	Victim begin_unload_locked(Slot &slot);
 	void  reap_locked(std::unique_lock<std::mutex> &lk, const std::vector<Victim> &victims);
 	void  erase_drained_locked();

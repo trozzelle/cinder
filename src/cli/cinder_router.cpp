@@ -1200,6 +1200,9 @@ void print_router_usage()
 		"  --auto-disagg / --no-auto-disagg\n"
 		"                               enable or disable calibration-gated auto "
 		"PrefillDecode / PrefillAccel\n"
+		"  --experimental-multi-egpu / --no-experimental-multi-egpu\n"
+		"                               enable or disable >1 concurrent external GPU "
+		"(default: off)\n"
 		"  --max-loaded N               Max concurrently loaded models (0 = unlimited, "
 		"default: 4)\n"
 		"  --idle-ttl DUR               Default per-model idle unload TTL (e.g. 10m, 300s, "
@@ -1335,6 +1338,10 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			out.auto_disagg = true;
 		} else if (a == "--no-auto-disagg") {
 			out.auto_disagg = false;
+		} else if (a == "--experimental-multi-egpu") {
+			out.experimental_multi_egpu = true;
+		} else if (a == "--no-experimental-multi-egpu") {
+			out.experimental_multi_egpu = false;
 		} else if (a == "--max-loaded" || split_eq("--max-loaded", v)) {
 			if (!need_val("--max-loaded", v)) return -EINVAL;
 			uint32_t n = 0u;
@@ -2625,6 +2632,8 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 	if (ov.auto_policy.has_value())           cfg.auto_policy           = *ov.auto_policy;
 	if (ov.auto_disagg.has_value())
 		cfg.auto_disagg = *ov.auto_disagg;
+	if (ov.experimental_multi_egpu.has_value())
+		cfg.experimental_multi_egpu = *ov.experimental_multi_egpu;
 	if (ov.max_loaded.has_value())            cfg.max_loaded            = *ov.max_loaded;
 	if (ov.idle_ttl_sec.has_value())          cfg.idle_ttl_sec          = *ov.idle_ttl_sec;
 	if (ov.load_wait_timeout_sec.has_value()) cfg.load_wait_timeout_sec = *ov.load_wait_timeout_sec;
@@ -2660,7 +2669,11 @@ int CinderRouterServer::reload_config(std::string *err)
 	RouterConfig cur = copy_config();
 	RouterConfig next;
 	const std::string models_dir = cur.models_dir.empty() ? default_models_dir() : cur.models_dir;
-	int rc = load_router_config(cur.config_path, models_dir, opts_.allow_auto_pull, next, err);
+	const std::optional<bool> multi_egpu_ov =
+		opts_.cli_overrides.has_value() ? opts_.cli_overrides->experimental_multi_egpu
+						: std::nullopt;
+	int rc = load_router_config(cur.config_path, models_dir, opts_.allow_auto_pull, next, err,
+	                            multi_egpu_ov);
 	if (rc != 0)
 		return rc;
 	if (opts_.cli_overrides.has_value()) {
@@ -3282,8 +3295,27 @@ void CinderRouterServer::handle_connection(int client_fd)
 		hw["hip_budget_bytes"]     = static_cast<int64_t>(snap.hip_budget_bytes);
 		hw["hip_reserved_bytes"]   = static_cast<int64_t>(snap.hip_reserved_bytes);
 		hw["pinned_hip_bytes"]     = static_cast<int64_t>(snap.pinned_hip_bytes);
+		hw["cuda_available"] = snap.hardware.cuda_available;
+		hw["cuda_budget_bytes"] = static_cast<int64_t>(snap.cuda_budget_bytes);
+		hw["cuda_reserved_bytes"] = static_cast<int64_t>(snap.cuda_reserved_bytes);
+		hw["pinned_cuda_bytes"] = static_cast<int64_t>(snap.pinned_cuda_bytes);
 		hw["loaded_count"]         = static_cast<int64_t>(snap.loaded_count);
 		hw["max_loaded"]           = static_cast<int64_t>(snap.max_loaded);
+		JsonValue devs = JsonValue::make_array();
+		for (const auto &d : snap.devices) {
+			JsonValue dobj = JsonValue::make_object();
+			dobj["id"] = d.id;
+			dobj["kind"] = fit_gpu_choice_name(d.kind);
+			dobj["device_index"] = static_cast<int64_t>(d.device_index);
+			dobj["name"] = d.name;
+			dobj["online"] = d.online;
+			dobj["enabled"] = d.enabled;
+			dobj["budget_bytes"] = static_cast<int64_t>(d.budget_bytes);
+			dobj["reserved_bytes"] = static_cast<int64_t>(d.reserved_bytes);
+			dobj["pinned_bytes"] = static_cast<int64_t>(d.pinned_bytes);
+			devs.push_back(std::move(dobj));
+		}
+		hw["devices"] = std::move(devs);
 
 		if (opts_.enable_daemon_telemetry) {
 			DaemonTelemetry tel;
@@ -3318,6 +3350,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			m["pid"]                  = static_cast<int64_t>(sl.pid);
 			m["metal_reserved_bytes"] = static_cast<int64_t>(sl.metal_reserved_bytes);
 			m["hip_reserved_bytes"]   = static_cast<int64_t>(sl.hip_reserved_bytes);
+			m["cuda_reserved_bytes"] = static_cast<int64_t>(sl.cuda_reserved_bytes);
 			if (sl.plan_valid) {
 				m["mode"]           = fit_exec_mode_name(sl.plan.chosen_mode);
 				m["context_length"] = static_cast<int64_t>(sl.plan.resolved_context_len);
@@ -3360,7 +3393,28 @@ void CinderRouterServer::handle_connection(int client_fd)
 		    << snap.metal_reserved_bytes << "\n"
 		    << "cinder_router_reserved_bytes{device=\"hip\"} " << snap.hip_reserved_bytes
 		    << "\n"
-		    << "# HELP cinder_router_evictions_total Pressure LRU evictions performed.\n"
+		    << "cinder_router_reserved_bytes{device=\"cuda\"} " << snap.cuda_reserved_bytes
+		    << "\n"
+		    << "# HELP cinder_router_device_online 1 when a router device is online.\n"
+		    << "# TYPE cinder_router_device_online gauge\n";
+		for (const auto &d : snap.devices) {
+			out << "cinder_router_device_online{device=\"" << d.id << "\"} "
+			    << (d.online ? 1 : 0) << "\n";
+		}
+		out << "# HELP cinder_router_device_budget_bytes Usable budget bytes per device.\n"
+		    << "# TYPE cinder_router_device_budget_bytes gauge\n";
+		for (const auto &d : snap.devices) {
+			out << "cinder_router_device_budget_bytes{device=\"" << d.id << "\"} "
+			    << d.budget_bytes << "\n";
+		}
+		out << "# HELP cinder_router_device_reserved_bytes Reserved memory bytes per "
+		       "device.\n"
+		    << "# TYPE cinder_router_device_reserved_bytes gauge\n";
+		for (const auto &d : snap.devices) {
+			out << "cinder_router_device_reserved_bytes{device=\"" << d.id << "\"} "
+			    << d.reserved_bytes << "\n";
+		}
+		out << "# HELP cinder_router_evictions_total Pressure LRU evictions performed.\n"
 		    << "# TYPE cinder_router_evictions_total counter\n"
 		    << "cinder_router_evictions_total " << snap.evictions_total << "\n"
 		    << "# HELP cinder_router_cold_loads_total Successful child cold loads.\n"
@@ -4723,7 +4777,9 @@ int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &
 	const std::string models_dir = ov.models_dir.has_value() ? *ov.models_dir : default_models_dir();
 
 	RouterConfig cfg;
-	if (int rc = load_router_config(config_path, models_dir, ov.allow_auto_pull, cfg, &err); rc != 0) {
+	if (int rc = load_router_config(config_path, models_dir, ov.allow_auto_pull, cfg, &err,
+	                                ov.experimental_multi_egpu);
+	    rc != 0) {
 		std::fprintf(stderr, "cinder serve --router: %s\n", err.c_str());
 		return 1;
 	}
