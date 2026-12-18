@@ -20,6 +20,7 @@
 #include "prefix_cache.h"
 #include "quant_format.h"
 #include "rope_math.h"
+#include "scheduler_topology.h"
 #include "scope_lens.h"
 
 #include <algorithm>
@@ -1837,13 +1838,12 @@ uint32_t DualGpuEngine::compute_effective_kv_seq_limit() const
 
 void DualGpuEngine::refresh_kv_pool_stats()
 {
+	const KvHolderSet kvh =
+		resolve_kv_holders(opts_.mode, opts_.draft_mode, primary_.get(), secondary_.get());
 	KvPoolStats st{};
-	if (opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::PrefillAccel) {
-		if (secondary_)
-			st = secondary_->kv_pool_stats();
-	} else if (primary_) {
-		st = primary_->kv_pool_stats();
-		if (st.total_blocks == 0u && opts_.mode == ExecMode::LayerSplit && secondary_) {
+	if (kvh.decode_owner) {
+		st = kvh.decode_owner->kv_pool_stats();
+		if (st.total_blocks == 0u && kvh.dual_layer_split && secondary_) {
 			KvPoolStats sec = secondary_->kv_pool_stats();
 			if (sec.total_blocks > 0u)
 				st = sec;

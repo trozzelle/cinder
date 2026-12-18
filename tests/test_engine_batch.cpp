@@ -6724,6 +6724,8 @@ public:
 
 	std::atomic<bool> fail_next_rollback{false};
 	std::atomic<int> rollback_calls{0};
+	std::atomic<int> fail_next_restore_rc{0};
+	std::atomic<int> restore_calls{0};
 
 	BackendKind kind() const override
 	{
@@ -6816,6 +6818,10 @@ public:
 	int restore_state_snapshot_slot(uint32_t slot_id, const StateSnapshot &snap,
 	                                uint32_t restore_seq_len, uint32_t skip_kv_blocks) override
 	{
+		restore_calls.fetch_add(1, std::memory_order_relaxed);
+		const int inj_rc = fail_next_restore_rc.exchange(0, std::memory_order_acq_rel);
+		if (inj_rc != 0)
+			return inj_rc;
 		return inner_->restore_state_snapshot_slot(slot_id, snap, restore_seq_len,
 		                                           skip_kv_blocks);
 	}
@@ -7211,6 +7217,253 @@ void test_layer_split_solo_spec_rollback_failure()
 	std::printf("[PASS] test_layer_split_solo_spec_rollback_failure\n");
 }
 
+void test_transactional_preempt_resume_secondary_failure()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1951u, 2u, 2u, false, 4u, 32u));
+
+	std::vector<std::vector<int32_t>> prompts(3u);
+	for (uint32_t r = 0u; r < 3u; r++) {
+		prompts[r].resize(16u);
+		for (uint32_t i = 0u; i < 16u; i++)
+			prompts[r][i] = static_cast<int32_t>(3u + ((i * 5u + r * 11u + 1u) % 40u));
+	}
+	const uint32_t gen_lens[3] = {22u, 40u, 20u};
+
+	std::vector<std::vector<int32_t>> ref_ids(3u);
+	{
+		EngineOptions ro{};
+		ro.mode = ExecMode::LayerSplit;
+		ro.first_gpu = GpuChoice::Cpu;
+		ro.second_gpu = GpuChoice::Cpu;
+		ro.split_layer = 1u;
+		ro.wire_f32 = true;
+		ro.model_path = tmp.path();
+		ro.context_len = 128u;
+		ro.prefill_chunk = 32u;
+		ro.temperature = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		ro.kv_pool_grow = false;
+
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		for (uint32_t r = 0u; r < 3u; r++) {
+			RunStats st{};
+			CHECK(reng.generate(prompts[r], gen_lens[r], st, nullptr, &err) == 0,
+			      err.c_str());
+			ref_ids[r] = st.generated_ids;
+		}
+	}
+
+	/* 1. Retryable -ENOSPC on secondary_ restore: primary rolls back, zero re-spill, parity recovers. */
+	{
+		char tmpl[] = "/tmp/cinder_tx_swap_XXXXXX";
+		char *d = ::mkdtemp(tmpl);
+		CHECK(d != nullptr, "mkdtemp for transactional swap retry");
+		std::string swap_dir = d ? d : "";
+
+		EngineOptions bo{};
+		bo.mode = ExecMode::LayerSplit;
+		bo.first_gpu = GpuChoice::Cpu;
+		bo.second_gpu = GpuChoice::Cpu;
+		bo.split_layer = 1u;
+		bo.layer_split_pipeline = false;
+		bo.wire_f32 = true;
+		bo.model_path = tmp.path();
+		bo.context_len = 128u;
+		bo.prefill_chunk = 32u;
+		bo.temperature = 0.0f;
+		bo.max_batch_size = 3u;
+		bo.kv_pool_tokens =
+			112u; /* 7 blocks: preempts 2-blk victim cleanly and leaves >= 4 free on finish */
+		bo.kv_pool_grow = false;
+		bo.prefix_cache_slots = 0u;
+		bo.kv_swap_ram_mb = 0u;
+		bo.kv_swap_disk_mb = 64u;
+		bo.kv_swap_dir = swap_dir;
+		bo.kv_swap_disk_writes_gb = 10u;
+
+		{
+			std::vector<std::vector<int32_t>> got(3u);
+			std::vector<int> rcs(3u, -1);
+			uint32_t done = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(bo, &err) == 0, err.c_str());
+
+			auto orig_sec = eng.debug_swap_secondary_backend(nullptr);
+			CHECK(orig_sec != nullptr,
+			      "acquired secondary backend for fault injection");
+			auto fi_ptr = std::make_unique<FaultInjectBackend>(std::move(orig_sec));
+			FaultInjectBackend *fault = fi_ptr.get();
+			CHECK(eng.debug_swap_secondary_backend(std::move(fi_ptr)) == nullptr,
+			      "installed FaultInjectBackend on secondary");
+			for (uint32_t r = 0u; r < 3u; r++) {
+				BatchSubmitItem item{};
+				item.req.prompt_ids = prompts[r];
+				item.req.max_tokens = gen_lens[r];
+				item.on_done = [&, r](int rc, const RunStats &st,
+				                      const std::string &) {
+					rcs[r] = rc;
+					got[r] = st.generated_ids;
+					done++;
+				};
+				CHECK(eng.submit_batch_request(std::move(item)) == 0,
+				      "submit transactional swap req");
+			}
+
+			bool armed_enospc = false;
+			bool observed_enospc_deferral = false;
+			int restores_before = 0;
+			uint64_t spills_at_arm = 0u;
+			uint64_t disk_restores_at_arm = 0u;
+
+			while (done < 3u) {
+				if (!eng.step_batch(&err))
+					break;
+				if (!armed_enospc && eng.kv_pool_stats().preemptions >= 1u) {
+					for (int w = 0;
+					     w < 500 && eng.kv_swap_stats().disk_entries == 0u;
+					     w++) {
+						std::this_thread::sleep_for(
+							std::chrono::milliseconds(1));
+					}
+					const auto sw = eng.kv_swap_stats();
+					if (sw.disk_entries >= 1u) {
+						armed_enospc = true;
+						restores_before = fault->restore_calls.load(
+							std::memory_order_acquire);
+						spills_at_arm = sw.disk_spills;
+						disk_restores_at_arm = sw.disk_restores;
+						fault->fail_next_restore_rc.store(
+							-ENOSPC, std::memory_order_release);
+					}
+				} else if (armed_enospc && !observed_enospc_deferral &&
+				           fault->restore_calls.load(std::memory_order_acquire) >
+				                   restores_before) {
+					const auto sw = eng.kv_swap_stats();
+					observed_enospc_deferral = true;
+					CHECK((sw.disk_entries + sw.ram_entries) >= 1u,
+					      "deferred -ENOSPC retains swap entry intact");
+					CHECK(sw.disk_spills == spills_at_arm,
+					      "deferred -ENOSPC avoids re-spilling to disk");
+					CHECK(sw.disk_restores <= disk_restores_at_arm + 1u,
+					      "deferred -ENOSPC leaves swap entry for retry");
+				}
+			}
+
+			CHECK(armed_enospc && observed_enospc_deferral,
+			      "secondary -ENOSPC injection triggered during preempt resume");
+			CHECK(done == 3u, "all 3 transactional-swap requests completed");
+			for (uint32_t r = 0u; r < 3u; r++) {
+				CHECK(rcs[r] == 0 && got[r] == ref_ids[r],
+				      "resumed request matches greedy reference after rollback");
+			}
+			uint32_t tot = 0u, mx = 0u, av = 0u;
+			CHECK(eng.debug_kv_block_bounds(tot, mx, av) && av == tot,
+			      "zero leaked KV blocks on primary/secondary after recovery");
+			const auto sw_end = eng.kv_swap_stats();
+			CHECK(sw_end.errors == 0u && sw_end.ram_entries == 0u &&
+			              sw_end.disk_entries == 0u,
+			      "swap store drained cleanly after fault cleared");
+		}
+		if (!swap_dir.empty()) {
+			(void)::unlink((swap_dir + "/.sweep.lock").c_str());
+			(void)::rmdir(swap_dir.c_str());
+		}
+	}
+
+	/* 2. Terminal -EIO when active_now == 0 drops preempted req and releases .cswp entry. */
+	{
+		char tmpl[] = "/tmp/cinder_tx_eio_XXXXXX";
+		char *d = ::mkdtemp(tmpl);
+		CHECK(d != nullptr, "mkdtemp for transactional swap EIO");
+		std::string swap_dir = d ? d : "";
+
+		EngineOptions bo{};
+		bo.mode = ExecMode::LayerSplit;
+		bo.first_gpu = GpuChoice::Cpu;
+		bo.second_gpu = GpuChoice::Cpu;
+		bo.split_layer = 1u;
+		bo.layer_split_pipeline = false;
+		bo.wire_f32 = true;
+		bo.model_path = tmp.path();
+		bo.context_len = 128u;
+		bo.prefill_chunk = 32u;
+		bo.temperature = 0.0f;
+		bo.max_batch_size = 2u;
+		bo.kv_pool_tokens = 64u; /* 4 blocks: req0 + req1 (2 blks each) preempt at tok 33 */
+		bo.kv_pool_grow = false;
+		bo.prefix_cache_slots = 0u;
+		bo.kv_swap_ram_mb = 0u;
+		bo.kv_swap_disk_mb = 64u;
+		bo.kv_swap_dir = swap_dir;
+		bo.kv_swap_disk_writes_gb = 10u;
+
+		{
+			std::vector<int> rcs(2u, 0);
+			uint32_t done = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(bo, &err) == 0, err.c_str());
+
+			auto orig_sec = eng.debug_swap_secondary_backend(nullptr);
+			auto fi_ptr = std::make_unique<FaultInjectBackend>(std::move(orig_sec));
+			FaultInjectBackend *fault = fi_ptr.get();
+			(void)eng.debug_swap_secondary_backend(std::move(fi_ptr));
+			for (uint32_t r = 0u; r < 2u; r++) {
+				BatchSubmitItem item{};
+				item.req.prompt_ids = prompts[r];
+				item.req.max_tokens = 20u;
+				item.on_done = [&, r](int rc, const RunStats &,
+				                      const std::string &) {
+					rcs[r] = rc;
+					done++;
+				};
+				CHECK(eng.submit_batch_request(std::move(item)) == 0,
+				      "submit EIO terminal swap req");
+			}
+
+			bool armed_eio = false;
+			while (done < 2u) {
+				if (!eng.step_batch(&err))
+					break;
+				if (!armed_eio && eng.kv_pool_stats().preemptions >= 1u) {
+					for (int w = 0;
+					     w < 500 && eng.kv_swap_stats().disk_entries == 0u;
+					     w++) {
+						std::this_thread::sleep_for(
+							std::chrono::milliseconds(1));
+					}
+					if (eng.kv_swap_stats().disk_entries >= 1u) {
+						armed_eio = true;
+						fault->fail_next_restore_rc.store(
+							-EIO, std::memory_order_release);
+					}
+				}
+			}
+
+			CHECK(armed_eio && done == 2u, "terminal EIO resume test completed");
+			CHECK((rcs[0] == 0 && rcs[1] == -EIO) || (rcs[1] == 0 && rcs[0] == -EIO),
+			      "survivor finishes ok while preempted req fails with -EIO");
+			uint32_t tot = 0u, mx = 0u, av = 0u;
+			CHECK(eng.debug_kv_block_bounds(tot, mx, av) && av == tot,
+			      "terminal EIO rollback leaks zero primary/secondary KV blocks");
+			const auto sw_end = eng.kv_swap_stats();
+			CHECK(sw_end.ram_entries == 0u && sw_end.disk_entries == 0u,
+			      "terminal failure unlinks orphaned .cswp entry");
+		}
+		if (!swap_dir.empty()) {
+			(void)::unlink((swap_dir + "/.sweep.lock").c_str());
+			(void)::rmdir(swap_dir.c_str());
+		}
+	}
+
+	std::printf("[PASS] test_transactional_preempt_resume_secondary_failure\n");
+}
+
 } /* namespace */
 
 int main()
@@ -7258,6 +7511,7 @@ int main()
 	test_layer_split_microbatch_pipeline(/*cpu_only=*/true);
 	test_layer_split_solo_spec_pipeline(/*cpu_only=*/true);
 	test_layer_split_solo_spec_rollback_failure();
+	test_transactional_preempt_resume_secondary_failure();
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
 	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
