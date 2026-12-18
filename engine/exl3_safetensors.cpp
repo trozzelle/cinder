@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -28,34 +27,9 @@ void set_err(std::string *err, const std::string &msg)
 		*err = msg;
 }
 
-bool ends_with(const std::string &s, const std::string &suf)
-{
-	return s.size() >= suf.size() &&
-	       s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
-}
-
 bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
 {
 	return !__builtin_mul_overflow(a, b, &out);
-}
-
-bool checked_mul_size(size_t a, size_t b, size_t &out)
-{
-	return !__builtin_mul_overflow(a, b, &out);
-}
-
-float read_scalar_f32(const uint8_t *p, PlaneDtype dt, size_t idx)
-{
-	if (dt == PlaneDtype::F32) {
-		float v = 0.0f;
-		std::memcpy(&v, p + idx * 4u, 4u);
-		return v;
-	}
-	if (dt == PlaneDtype::F16)
-		return f16_to_f32(read_u16_le(p + idx * 2u));
-	if (dt == PlaneDtype::BF16)
-		return bf16_to_f32(read_u16_le(p + idx * 2u));
-	return 0.0f;
 }
 
 bool exl3_split_suffix(const std::string &name, std::string &stem, std::string &suffix)
@@ -363,15 +337,7 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 		return 0;
 	};
 
-	struct ExpertKey {
-		uint32_t    layer;
-		std::string kind;
-		bool operator<(const ExpertKey &o) const
-		{
-			return layer != o.layer ? layer < o.layer : kind < o.kind;
-		}
-	};
-	std::map<ExpertKey, std::map<uint32_t, Exl3Source>> per_expert_map;
+	std::map<SfExpertKey, std::map<uint32_t, Exl3Source>> per_expert_map;
 
 	/* ---- EXL3 stems ---- */
 	for (const auto &gk : groups) {
@@ -430,7 +396,7 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 					     "' must not carry a pre-stacked 4D trellis");
 				return -EINVAL;
 			}
-			auto &emap = per_expert_map[ExpertKey{exp_layer, exp_kind}];
+			auto &emap = per_expert_map[SfExpertKey{exp_layer, exp_kind}];
 			const uint32_t eidx = static_cast<uint32_t>(exp_idx);
 			if (emap.count(eidx) != 0u) {
 				set_err(err, "duplicate expert index " + std::to_string(eidx) +
@@ -475,12 +441,12 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 
 	/* ---- Stack per-expert 2D EXL3 stems into 3D [K, R, E] ---- */
 	for (auto &ekv : per_expert_map) {
-		const ExpertKey &ek   = ekv.first;
-		auto            &emap = ekv.second;
+		const SfExpertKey &ek = ekv.first;
+		auto &emap = ekv.second;
 		if (emap.empty())
 			continue;
 		const std::string canon =
-			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.kind + "_exps.weight";
+			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.base_name + "_exps.weight";
 		const uint32_t E = (cfg.n_experts > 0u) ? cfg.n_experts
 							: static_cast<uint32_t>(emap.size());
 		if (emap.size() != E) {
@@ -571,124 +537,16 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 
 		TensorRecipe rec;
-		rec.view.name = canon;
-		rec.primary   = rt;
-
-		const bool transformed =
-			ends_with(canon, ".ssm_a") || ends_with(canon, ".ssm_conv1d.weight") ||
-			ends_with(canon, ".shortconv.conv.weight") ||
-			hf_is_zero_centered_norm(cfg.arch, canon) ||
-			ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight") ||
-			ends_with(canon, ".ssm_d") || ends_with(canon, ".ssm_conv1d.bias") ||
-			ends_with(canon, ".shortconv.conv.bias");
-		if (transformed && !plane_dtype_is_float(rt.dtype)) {
-			set_err(err, "unsupported non-float dtype on transformed tensor '" + raw_name + "'");
-			return -EINVAL;
-		}
-
-		auto set_f32_1d = [&](TransformKind kind, const char *what) -> int {
-			if (rt.shape.size() != 1u) {
-				set_err(err, std::string("unexpected ") + what + " rank on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			uint64_t nb = 0u;
-			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, std::string(what) + " byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform    = kind;
-			rec.view.format  = WeightFormat::GgmlBlock;
-			rec.view.type    = GgmlType::F32;
-			rec.view.ndims   = 1u;
-			rec.view.dims[0] = rt.shape[0];
-			rec.view.nbytes  = static_cast<size_t>(nb);
-			rec.view.data    = rt.data;
-			return 0;
-		};
-
-		int rc = 0;
-		if (ends_with(canon, ".ssm_a")) {
-			rc = set_f32_1d(TransformKind::NegExpF32, "ssm_a");
-		} else if (ends_with(canon, ".ssm_conv1d.weight") ||
-		           ends_with(canon, ".shortconv.conv.weight")) {
-			if (rt.shape.size() < 2u || rt.shape.size() > 3u) {
-				set_err(err, "unexpected conv1d shape on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			const uint64_t C = rt.shape[0];
-			uint64_t       K = 0u;
-			if (rt.shape.size() == 3u) {
-				if (rt.shape[1] == 1u)
-					K = rt.shape[2];
-				else if (rt.shape[2] == 1u)
-					K = rt.shape[1];
-				else {
-					set_err(err, "3D conv1d weight must have a singleton dim on '" + raw_name + "'");
-					return -EINVAL;
-				}
-			} else {
-				K = rt.shape[1];
-			}
-			uint64_t kc = 0u, nb = 0u;
-			if (!checked_mul_u64(K, C, kc) || !checked_mul_u64(kc, 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, "conv1d byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform    = TransformKind::CastF32;
-			rec.view.format  = WeightFormat::GgmlBlock;
-			rec.view.type    = GgmlType::F32;
-			rec.view.ndims   = 2u;
-			rec.view.dims[0] = K;
-			rec.view.dims[1] = C;
-			rec.view.nbytes  = static_cast<size_t>(nb);
-			rec.view.data    = rt.data;
-		} else if (hf_is_zero_centered_norm(cfg.arch, canon)) {
-			rc = set_f32_1d(TransformKind::NormAddOneF32, "RMSNorm");
-		} else if (ends_with(canon, ".ssm_dt.bias") ||
-		           ends_with(canon, ".ssm_norm.weight") || ends_with(canon, ".ssm_d") ||
-		           ends_with(canon, ".ssm_conv1d.bias") ||
-		           ends_with(canon, ".shortconv.conv.bias")) {
-			rc = set_f32_1d(TransformKind::CastF32, "1D SSM tensor");
-		} else {
-			GgmlType gt = GgmlType::Unknown;
-			if (rt.dtype == PlaneDtype::F32)       gt = GgmlType::F32;
-			else if (rt.dtype == PlaneDtype::F16)  gt = GgmlType::F16;
-			else if (rt.dtype == PlaneDtype::BF16) gt = GgmlType::BF16;
-			else {
-				set_err(err, "unsupported unquantized dtype on '" + raw_name + "'");
-				return -ENOTSUP;
-			}
-			rec.transform   = TransformKind::Direct;
-			rec.view.format = WeightFormat::GgmlBlock;
-			rec.view.type   = gt;
-			if (canon == "vision.patch_embed.weight" && rt.shape.size() > 2u) {
-				/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. */
-				uint64_t in_flat = 1u;
-				for (size_t i = 1u; i < rt.shape.size(); i++)
-					in_flat *= rt.shape[i];
-				rec.view.ndims   = 2u;
-				rec.view.dims[0] = in_flat;
-				rec.view.dims[1] = rt.shape[0];
-			} else if (canon == "vision.pos_embed.weight" && rt.shape.size() == 3u) {
-				rec.view.ndims = 2u;
-				rec.view.dims[0] = rt.shape[2];
-				rec.view.dims[1] = rt.shape[0] * rt.shape[1];
-			} else if (rt.shape.empty() && rt.nbytes > 0u) {
-				rec.view.ndims = 1u;
-				rec.view.dims[0] = 1u;
-			} else {
-				rec.view.ndims = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
-				for (uint32_t i = 0u; i < rec.view.ndims; i++)
-					rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
-			}
-			rec.view.data   = rt.data;
-			rec.view.nbytes = rt.nbytes;
-			rec.view.bundle = weight_bundle_from_tensor_view(rec.view);
-		}
-		if (rc != 0)
-			return rc;
+		rec.primary = rt;
+		SfCommonTransform common_kind = SfCommonTransform::Direct;
+		TensorView tv{};
+		const int crc =
+			sf_classify_common_unquantized_tensor(cfg, canon, rt, common_kind, tv, err);
+		if (crc != 0)
+			return crc;
+		rec.transform = TransformKind::Common;
+		rec.common = common_kind;
+		rec.view = std::move(tv);
 
 		if (recipe_index_.count(canon) != 0u) {
 			set_err(err, "duplicate canonical tensor '" + canon + "' (raw '" + raw_name + "')");
@@ -770,46 +628,41 @@ int Exl3SafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 					     size_t *out_nbytes,
 					     std::string *err) const
 {
-	switch (rec.transform) {
-	case TransformKind::Direct:
-		*out_ptr    = rec.primary.data;
-		*out_nbytes = rec.primary.nbytes;
-		return 0;
-
-	case TransformKind::Exl3Matrix:
-	case TransformKind::Exl3Experts:
+	if (rec.transform == TransformKind::Exl3Matrix ||
+	    rec.transform == TransformKind::Exl3Experts) {
 		set_err(err, "Exl3 tensor '" + rec.view.name +
 			     "' requires materialize_bundle() (no 1D repacking)");
 		return -ENOTSUP;
+	}
+	switch (rec.common) {
+	case SfCommonTransform::Direct:
+		if (rec.primary.nbytes > 0u && !rec.primary.data) {
+			set_err(err, "null tensor data pointer for direct materialization on '" +
+			                     rec.primary.raw_name + "'");
+			return -EINVAL;
+		}
+		if (rec.view.nbytes != rec.primary.nbytes) {
+			set_err(err, "byte size mismatch for direct materialization on '" +
+			                     rec.primary.raw_name + "'");
+			return -EINVAL;
+		}
+		*out_ptr = rec.primary.data;
+		*out_nbytes = rec.primary.nbytes;
+		return 0;
 
-	case TransformKind::NormAddOneF32:
-	case TransformKind::NegExpF32:
-	case TransformKind::CastF32: {
-		if (!plane_dtype_is_float(rec.primary.dtype)) {
-			set_err(err, "unsupported non-float dtype for transform on " + rec.view.name);
-			return -EINVAL;
-		}
-		const size_t eb = plane_dtype_bytes(rec.primary.dtype);
-		if (eb == 0u || (rec.primary.nbytes % eb) != 0u)
-			return -EINVAL;
-		const size_t n = rec.primary.nbytes / eb;
-		size_t out_bytes = 0u;
-		if (!checked_mul_size(n, sizeof(float), out_bytes))
-			return -EINVAL;
-		scratch.resize(out_bytes);
-		auto *dst = reinterpret_cast<float *>(scratch.data());
-		for (size_t i = 0u; i < n; i++) {
-			float v = read_scalar_f32(rec.primary.data, rec.primary.dtype, i);
-			if (rec.transform == TransformKind::NormAddOneF32)
-				v += 1.0f;
-			else if (rec.transform == TransformKind::NegExpF32)
-				v = -std::exp(v);
-			dst[i] = v;
-		}
+	case SfCommonTransform::NormAddOneF32:
+	case SfCommonTransform::NegExpF32:
+	case SfCommonTransform::CastF32: {
+		int rc = sf_apply_f32_transform(archive_, rec.primary, rec.common, scratch, err);
+		if (rc != 0)
+			return rc;
 		*out_ptr    = scratch.data();
-		*out_nbytes = out_bytes;
+		*out_nbytes = scratch.size();
 		return 0;
 	}
+
+	case SfCommonTransform::StackedExperts:
+		return -EINVAL;
 	}
 	return -EINVAL;
 }

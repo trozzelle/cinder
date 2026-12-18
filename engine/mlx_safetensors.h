@@ -65,25 +65,22 @@ public:
 
 private:
 	enum class TransformKind : uint8_t {
-		Direct = 0,         /* zero-copy mmap view */
-		MlxAffine = 1,      /* native 3-plane (U32 weight, scales, biases) */
-		NormAddOneF32 = 2,  /* F32(x) + 1.0f for zero-centered Qwen3.5+ RMSNorm */
-		NegExpF32 = 3,      /* -expf(F32(x)) for linear_attn.A_log -> ssm_a */
-		CastF32 = 4,        /* F16/BF16 -> F32 (e.g. dt_bias, ssm_norm, conv1d) */
-		StackedExperts = 5, /* per-expert experts.{e}.* stacked into 3D [in, out, E] */
-		MlxFp4 = 6,         /* native 2-plane WeightFormat::Fp4 (mxfp4 / nvfp4) */
-		MlxFp8 = 7,         /* native 2-plane WeightFormat::Fp8Block2D (mxfp8 E8M0) */
+		Common = 0,    /* SfCommonTransform (Direct, F32 transforms, StackedExperts) */
+		MlxAffine = 1, /* native 3-plane (U32 weight, scales, biases) */
+		MlxFp4 = 2,    /* native 2-plane WeightFormat::Fp4 (mxfp4 / nvfp4) */
+		MlxFp8 = 3,    /* native 2-plane WeightFormat::Fp8Block2D (mxfp8 E8M0) */
 	};
 
 	struct TensorRecipe {
 		TensorView                view;
-		TransformKind             transform = TransformKind::Direct;
-		SafetensorsRawTensor      primary;
-		SafetensorsRawTensor      scales;
-		SafetensorsRawTensor      biases;
+		TransformKind transform = TransformKind::Common;
+		SfCommonTransform common = SfCommonTransform::Direct;
+		SafetensorsTensorEntry primary;
+		SafetensorsTensorEntry scales;
+		SafetensorsTensorEntry biases;
 		uint32_t                  bits       = 0u;
 		uint32_t                  group_size = 0u;
-		std::vector<TensorRecipe> expert_recipes; /* when transform == StackedExperts */
+		std::vector<TensorRecipe> expert_recipes; /* when Common + StackedExperts */
 	};
 
 	SafetensorsHfArchive                    archive_;

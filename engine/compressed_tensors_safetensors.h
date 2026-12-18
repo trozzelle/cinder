@@ -100,20 +100,17 @@ public:
 
 private:
 	enum class TransformKind : uint8_t {
-		Direct         = 0, /* zero-copy mmap view (1-plane GGML/float) */
-		Fp8Block2D     = 1, /* native 2-plane FP8 (F8E4M3 weights, float scales) */
-		Fp4            = 2, /* native 3-4 plane NVFP4 (U8 E2M1, F8E4M3 scales, reciprocal global scale) */
-		NormAddOneF32  = 3, /* F32(x) + 1.0f for zero-centered Qwen3.5+ RMSNorm */
-		NegExpF32      = 4, /* -expf(F32(x)) for linear_attn.A_log -> ssm_a */
-		CastF32        = 5, /* F16/BF16 -> F32 (e.g. dt_bias, ssm_norm, conv1d) */
-		StackedExperts = 6, /* per-expert experts.{e}.* stacked into 3D [in, out, E] */
+		Common = 0,     /* SfCommonTransform (Direct, F32 transforms, StackedExperts) */
+		Fp8Block2D = 1, /* native 2-plane FP8 (F8E4M3 weights, float scales) */
+		Fp4 = 2, /* native 3-4 plane NVFP4 (U8 E2M1, F8E4M3 scales, reciprocal global scale) */
 	};
 
 	struct TensorRecipe {
 		TensorView                view;
-		TransformKind             transform = TransformKind::Direct;
-		SafetensorsRawTensor      primary;
-		std::vector<TensorRecipe> expert_recipes; /* when transform == StackedExperts */
+		TransformKind transform = TransformKind::Common;
+		SfCommonTransform common = SfCommonTransform::Direct;
+		SafetensorsTensorEntry primary;
+		std::vector<TensorRecipe> expert_recipes; /* when Common + StackedExperts */
 	};
 
 	/* 16-byte unit so every owned scale block starts on a 16-byte boundary. */

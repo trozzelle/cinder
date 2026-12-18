@@ -73,21 +73,18 @@ public:
 
 private:
 	enum class TransformKind : uint8_t {
-		Direct = 0,         /* raw F32 / F16 / BF16 passthrough */
-		AwqGptq = 1,        /* native zero-copy 2-4 plane WeightFormat::AwqGptq */
-		NormAddOneF32 = 2,  /* Qwen3.5+ RMSNorm: (1.0f + w) -> F32 */
-		NegExpF32 = 3,      /* Qwen3.5+ A_log: -exp(w) -> F32 */
-		CastF32 = 4,        /* cast F16/BF16/F32 -> F32 (conv1d / 1D SSM / bias) */
-		StackedExperts = 5, /* per-expert experts.{e}.* stacked into 3D [E, ...] */
+		Common = 0,  /* SfCommonTransform (Direct, F32 transforms, StackedExperts) */
+		AwqGptq = 1, /* native zero-copy 2-4 plane WeightFormat::AwqGptq */
 	};
 
 	struct TensorRecipe {
 		TensorView view;
-		TransformKind transform = TransformKind::Direct;
-		SafetensorsRawTensor primary;
-		SafetensorsRawTensor scales;
-		SafetensorsRawTensor qzeros;
-		SafetensorsRawTensor g_idx;
+		TransformKind transform = TransformKind::Common;
+		SfCommonTransform common = SfCommonTransform::Direct;
+		SafetensorsTensorEntry primary;
+		SafetensorsTensorEntry scales;
+		SafetensorsTensorEntry qzeros;
+		SafetensorsTensorEntry g_idx;
 		std::vector<TensorRecipe> expert_recipes;
 	};
 
