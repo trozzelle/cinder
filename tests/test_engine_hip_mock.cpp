@@ -15661,6 +15661,7 @@ void test_hip_same_gpu_mtp_engine(const std::string &mock_lib_path,
 	std::string err;
 	size_t      one_backend_h2d     = 0u;
 	int         one_backend_mallocs = 0;
+	int one_backend_get_fn = 0;
 	reset_state();
 	{
 		DualGpuEngine eng;
@@ -15670,6 +15671,7 @@ void test_hip_same_gpu_mtp_engine(const std::string &mock_lib_path,
 		CHECK(st->active_allocs > 0);
 		one_backend_h2d     = st->h2d_memcpy_bytes;
 		one_backend_mallocs = st->malloc_count;
+		one_backend_get_fn = st->get_fn_calls;
 
 		std::vector<int32_t> prompt;
 		for (int32_t t = 5; t < 13; t++)
@@ -15690,11 +15692,13 @@ void test_hip_same_gpu_mtp_engine(const std::string &mock_lib_path,
 		DualGpuEngine eng;
 		CHECK(eng.init(sep, &err) == 0);
 		mock_hip_state *st = get_state();
-		CHECK_EQ(st->module_load_count, 2);
+		CHECK_EQ(st->module_load_count, 1);
+		CHECK(st->get_fn_calls > one_backend_get_fn);
 		CHECK(st->h2d_memcpy_bytes > one_backend_h2d);
 		CHECK(st->malloc_count > one_backend_mallocs);
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->module_unload_count, 1);
 }
 
 /*

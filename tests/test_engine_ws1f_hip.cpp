@@ -1564,6 +1564,7 @@ void mock_engine_modes(MockCtx &mc, const fs::path &hf_dir)
 	base.matmul_path = MatmulPath::Scalar;
 	std::string err;
 
+	int single_get_fn = 0;
 	mc.reset_state();
 	{
 		EngineOptions so = base;
@@ -1575,6 +1576,7 @@ void mock_engine_modes(MockCtx &mc, const fs::path &hf_dir)
 		CHECK(rs.generated_tokens == 4u, tag + "SingleHip generated 4 tokens");
 		CHECK(count_launches(mc.get_state(), "altup_predict_mix_f32") > 0,
 		      tag + "SingleHip ran AltUp on the device");
+		single_get_fn = mc.get_state()->get_fn_calls;
 	}
 	CHECK(mc.get_state()->active_allocs == 0, tag + "SingleHip teardown");
 
@@ -1603,10 +1605,14 @@ void mock_engine_modes(MockCtx &mc, const fs::path &hf_dir)
 		CHECK(eng.init(ls, &err) == 0 && eng.generate(prompt, 4u, rs, nullptr, &err) == 0,
 		      tag + "LayerSplit split_layer=2: " + err);
 		CHECK(rs.generated_tokens == 4u, tag + "LayerSplit generated 4 tokens");
-		CHECK(mc.get_state()->module_load_count == 2,
+		CHECK(mc.get_state()->module_load_count == 1,
+		      tag + "two backends shared the cached HSACO module");
+		CHECK(mc.get_state()->get_fn_calls > single_get_fn,
 		      tag + "two backends served the split");
 	}
 	CHECK(mc.get_state()->active_allocs == 0, tag + "LayerSplit teardown");
+	CHECK(mc.get_state()->module_unload_count == 1,
+	      tag + "LayerSplit unloaded cached module once on teardown");
 
 	mc.reset_state();
 	{
