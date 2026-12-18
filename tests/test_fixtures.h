@@ -519,11 +519,14 @@ struct MockTcpServer {
 				const int prc = ::poll(&pfd, 1, 20);
 				if (prc < 0 && errno == EINTR)
 					continue;
-				if (prc <= 0)
+				if (prc <= 0 || (pfd.revents & POLLIN) == 0)
 					continue;
 				const int cfd = ::accept(listen_fd, nullptr, nullptr);
-				if (cfd < 0)
+				if (cfd < 0) {
+					if (errno == EINTR)
+						continue;
 					break;
+				}
 				const std::string req = detail::recv_http_request(cfd);
 				handler(cfd, req);
 				::close(cfd);
@@ -535,12 +538,13 @@ struct MockTcpServer {
 	~MockTcpServer()
 	{
 		stop.store(true, std::memory_order_release);
+		if (worker.joinable())
+			worker.join();
 		if (listen_fd >= 0) {
 			::shutdown(listen_fd, SHUT_RDWR);
 			::close(listen_fd);
+			listen_fd = -1;
 		}
-		if (worker.joinable())
-			worker.join();
 		if (!sock_path.empty()) {
 			(void)::unlink(sock_path.c_str());
 			(void)::rmdir(sock_dir.c_str());
@@ -606,11 +610,14 @@ struct MultiConnMockServer {
 				const int prc = ::poll(&pfd, 1, 20);
 				if (prc < 0 && errno == EINTR)
 					continue;
-				if (prc <= 0)
+				if (prc <= 0 || (pfd.revents & POLLIN) == 0)
 					continue;
 				const int cfd = ::accept(listen_fd, nullptr, nullptr);
-				if (cfd < 0)
+				if (cfd < 0) {
+					if (errno == EINTR)
+						continue;
 					break;
+				}
 				conns.emplace_back([this, cfd]() {
 					const std::string req = detail::recv_http_request(cfd);
 					handler(cfd, req);
@@ -630,12 +637,13 @@ struct MultiConnMockServer {
 	~MultiConnMockServer()
 	{
 		stop.store(true, std::memory_order_release);
+		if (accept_thread.joinable())
+			accept_thread.join();
 		if (listen_fd >= 0) {
 			::shutdown(listen_fd, SHUT_RDWR);
 			::close(listen_fd);
+			listen_fd = -1;
 		}
-		if (accept_thread.joinable())
-			accept_thread.join();
 	}
 
 	std::string base_url() const
