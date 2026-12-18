@@ -343,6 +343,64 @@ void MoeExpertCache::invalidate_slot(uint32_t layer, uint32_t slot_id)
 	}
 }
 
+int MoeExpertCache::execute_layer_waves(uint32_t layer, const MoeWavePlan &plan,
+                                        const MoeWaveExecOps &ops)
+{
+	if (!layer_cached(layer) || ops.run_wave == nullptr)
+		return -EINVAL;
+	for (const MoeGpuWave &wave : plan.gpu_waves) {
+		if (!wave.uploads.empty() && ops.upload_slot == nullptr)
+			return -EINVAL;
+	}
+
+	for (size_t w = 0u; w < plan.gpu_waves.size(); w++) {
+		const MoeGpuWave &wave = plan.gpu_waves[w];
+		const uint32_t wave_idx = static_cast<uint32_t>(w);
+
+		if (w > 0u && wave.needs_pre_sync && ops.pre_wave_sync != nullptr) {
+			const int rc = ops.pre_wave_sync(ops.ctx, wave_idx);
+			if (rc != 0)
+				return rc;
+		}
+
+		for (const MoeSlotUpload &up : wave.uploads) {
+			uint64_t copied = 0u;
+			const int rc = ops.upload_slot(ops.ctx, layer, up.slot_id, up.global_expert,
+			                               &copied);
+			if (rc != 0) {
+				if (ops.drain_after_upload_error != nullptr)
+					ops.drain_after_upload_error(ops.ctx);
+				invalidate_slot(layer, up.slot_id);
+				return rc;
+			}
+			const int crc = commit_slot(layer, up.slot_id, up.local_expert, copied);
+			if (crc != 0) {
+				invalidate_slot(layer, up.slot_id);
+				return crc;
+			}
+		}
+
+		int rc = ops.run_wave(ops.ctx, wave_idx, wave.remapped_ids.data(),
+		                      wave.remapped_ids.size(), /*accumulate=*/w > 0u);
+		if (rc != 0) {
+			if (ops.drain_after_run_error != nullptr)
+				ops.drain_after_run_error(ops.ctx);
+			return rc;
+		}
+
+		if (ops.post_wave_sync != nullptr) {
+			rc = ops.post_wave_sync(ops.ctx, wave_idx);
+			if (rc != 0) {
+				if (ops.drain_after_run_error != nullptr)
+					ops.drain_after_run_error(ops.ctx);
+				return rc;
+			}
+		}
+	}
+
+	return 0;
+}
+
 int32_t MoeExpertCache::slot_resident_local(uint32_t layer, uint32_t slot_id) const
 {
 	if (!layer_cached(layer) || slot_id >= layers_[layer].n_slots)

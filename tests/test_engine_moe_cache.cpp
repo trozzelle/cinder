@@ -288,6 +288,402 @@ void test_moe_cache_tentative_and_invalidate_slot()
 	std::printf("[PASS] test_moe_cache_tentative_and_invalidate_slot\n");
 }
 
+void test_moe_cache_execute_wave_sync_policies()
+{
+	struct TraceCtx {
+		std::vector<std::string> events;
+		std::vector<uint32_t> pre_sync_waves;
+		std::vector<uint32_t> post_sync_waves;
+		int fail_pre_sync_wave = -1;
+		int fail_post_sync_wave = -1;
+		uint32_t drain_run_calls = 0u;
+	};
+
+	auto make_ops = [](TraceCtx &tctx, bool use_pre_sync, bool use_post_sync) {
+		MoeWaveExecOps ops{};
+		ops.ctx = &tctx;
+		if (use_pre_sync) {
+			ops.pre_wave_sync = [](void *vctx, uint32_t wave_idx) -> int {
+				auto *c = static_cast<TraceCtx *>(vctx);
+				c->pre_sync_waves.push_back(wave_idx);
+				c->events.push_back("pre:" + std::to_string(wave_idx));
+				if (c->fail_pre_sync_wave == static_cast<int>(wave_idx))
+					return -EBUSY;
+				return 0;
+			};
+		}
+		ops.upload_slot = [](void *vctx, uint32_t, uint32_t slot_id, uint32_t global_expert,
+		                     uint64_t *out_copied_bytes) -> int {
+			auto *c = static_cast<TraceCtx *>(vctx);
+			c->events.push_back("up:" + std::to_string(slot_id) + ":" +
+			                    std::to_string(global_expert));
+			*out_copied_bytes = 256u;
+			return 0;
+		};
+		ops.run_wave = [](void *vctx, uint32_t wave_idx, const int32_t *remapped_ids,
+		                  size_t remapped_count, bool accumulate) -> int {
+			auto *c = static_cast<TraceCtx *>(vctx);
+			(void)remapped_ids;
+			(void)remapped_count;
+			c->events.push_back("run:" + std::to_string(wave_idx) + ":" +
+			                    (accumulate ? "1" : "0"));
+			return 0;
+		};
+		if (use_post_sync) {
+			ops.post_wave_sync = [](void *vctx, uint32_t wave_idx) -> int {
+				auto *c = static_cast<TraceCtx *>(vctx);
+				c->post_sync_waves.push_back(wave_idx);
+				c->events.push_back("post:" + std::to_string(wave_idx));
+				if (c->fail_post_sync_wave == static_cast<int>(wave_idx))
+					return -EIO;
+				return 0;
+			};
+		}
+		ops.drain_after_run_error = [](void *vctx) {
+			auto *c = static_cast<TraceCtx *>(vctx);
+			c->drain_run_calls++;
+			c->events.push_back("drain_run");
+		};
+		return ops;
+	};
+
+	auto build_no_presync_plan = [&](MoeExpertCache &cache, MoeWavePlan &plan) {
+		cache.init(1u, MoeColdTier::GpuStream);
+		CHECK(cache.configure_layer(0u, 0u, 6u, 3u) == 0, "configure S=3 E=6");
+
+		/* Pre-load only slot 0 with expert 0 so slots 1 and 2 remain empty. */
+		int32_t init_id = 0;
+		float init_w = 1.0f;
+		CHECK(cache.plan_layer_waves(0u, &init_id, &init_w, 1u, 1u, false, plan) == 0,
+		      "plan init");
+		TraceCtx init_ctx;
+		CHECK(cache.execute_layer_waves(0u, plan, make_ops(init_ctx, false, true)) == 0,
+		      "execute init");
+
+		/* Route {0, 1, 2}: Wave 0 hits slot 0; Wave 1 uploads 1, 2 into empty slots 1, 2. */
+		const int32_t ids[3] = {0, 1, 2};
+		const float wts[3] = {1.0f, 1.0f, 1.0f};
+		CHECK(cache.plan_layer_waves(0u, ids, wts, 3u, 1u, false, plan) == 0,
+		      "plan no-presync waves");
+		CHECK(plan.gpu_waves.size() == 2u, "2 waves planned");
+		CHECK(plan.gpu_waves[0].uploads.empty(), "wave 0 has no uploads");
+		CHECK(!plan.gpu_waves[1].needs_pre_sync && plan.gpu_waves[1].uploads.size() == 2u,
+		      "wave 1 needs_pre_sync == false");
+	};
+
+	auto build_three_wave_plan = [&](MoeExpertCache &cache, MoeWavePlan &plan) {
+		cache.init(1u, MoeColdTier::GpuStream);
+		CHECK(cache.configure_layer(0u, 0u, 6u, 2u) == 0, "configure S=2 E=6");
+
+		/* Pre-load slots 0 and 1 with experts 0 and 1. */
+		const int32_t init_ids[2] = {0, 1};
+		const float init_wts[2] = {1.0f, 1.0f};
+		CHECK(cache.plan_layer_waves(0u, init_ids, init_wts, 2u, 1u, false, plan) == 0,
+		      "plan init S=2");
+		TraceCtx init_ctx;
+		CHECK(cache.execute_layer_waves(0u, plan, make_ops(init_ctx, false, true)) == 0,
+		      "execute init S=2");
+
+		/*
+		 * Route {0, 2, 3, 4}:
+		 *   Wave 0: hit expert 0 (no uploads)
+		 *   Wave 1: upload experts 2, 3 (needs_pre_sync == true)
+		 *   Wave 2: upload expert 4 (needs_pre_sync == true)
+		 */
+		const int32_t ids[4] = {0, 2, 3, 4};
+		const float wts[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+		CHECK(cache.plan_layer_waves(0u, ids, wts, 4u, 1u, false, plan) == 0,
+		      "plan 3 waves");
+		CHECK(plan.gpu_waves.size() == 3u, "3 waves planned");
+		CHECK(plan.gpu_waves[0].uploads.empty(), "wave 0 has no uploads");
+		CHECK(plan.gpu_waves[1].needs_pre_sync && plan.gpu_waves[1].uploads.size() == 2u,
+		      "wave 1 needs_pre_sync == true");
+		CHECK(plan.gpu_waves[2].needs_pre_sync && plan.gpu_waves[2].uploads.size() == 1u,
+		      "wave 2 needs_pre_sync == true");
+	};
+
+	/* Validation checks: uncached layer, missing run_wave, missing upload_slot. */
+	{
+		MoeExpertCache cache;
+		MoeWavePlan plan;
+		build_three_wave_plan(cache, plan);
+		TraceCtx ctx;
+		MoeWaveExecOps bad_ops = make_ops(ctx, false, true);
+		CHECK(cache.execute_layer_waves(1u, plan, bad_ops) == -EINVAL,
+		      "uncached layer rejected");
+		bad_ops.run_wave = nullptr;
+		CHECK(cache.execute_layer_waves(0u, plan, bad_ops) == -EINVAL,
+		      "null run_wave rejected");
+		bad_ops = make_ops(ctx, false, true);
+		bad_ops.upload_slot = nullptr;
+		CHECK(cache.execute_layer_waves(0u, plan, bad_ops) == -EINVAL,
+		      "null upload_slot rejected before wave 0");
+		CHECK(ctx.events.empty(), "validation rejects before running wave 0");
+	}
+
+	/* Metal-style sync pattern: post_wave_sync per wave, zero pre_wave_sync. */
+	{
+		MoeExpertCache cache;
+		MoeWavePlan plan;
+		build_three_wave_plan(cache, plan);
+		TraceCtx ctx;
+		CHECK(cache.execute_layer_waves(0u, plan, make_ops(ctx, false, true)) == 0,
+		      "metal-style execute");
+		CHECK(ctx.pre_sync_waves.empty(), "metal-style has zero pre_wave_sync");
+		CHECK(ctx.post_sync_waves == (std::vector<uint32_t>{0u, 1u, 2u}),
+		      "metal-style calls post_wave_sync on every wave");
+		CHECK(ctx.events.size() == 9u && ctx.events[0] == "run:0:0" &&
+		              ctx.events[1] == "post:0" && ctx.events[4] == "run:1:1" &&
+		              ctx.events[5] == "post:1" && ctx.events[7] == "run:2:1" &&
+		              ctx.events[8] == "post:2",
+		      "metal-style per-wave commit/sync ordering");
+	}
+
+	/* HIP-style sync pattern: skips pre_wave_sync when needs_pre_sync == false. */
+	{
+		MoeExpertCache cache;
+		MoeWavePlan plan;
+		build_no_presync_plan(cache, plan);
+		TraceCtx ctx;
+		CHECK(cache.execute_layer_waves(0u, plan, make_ops(ctx, true, false)) == 0,
+		      "hip-style execute without pre-sync");
+		CHECK(ctx.post_sync_waves.empty(), "hip-style has zero post_wave_sync");
+		CHECK(ctx.pre_sync_waves.empty(),
+		      "hip-style skips pre_wave_sync when wave 1 uses empty slots");
+		CHECK(ctx.events.size() == 4u && ctx.events[0] == "run:0:0" &&
+		              ctx.events[3] == "run:1:1",
+		      "hip-style zero-sync ordering");
+	}
+
+	/* HIP-style sync pattern: pre_wave_sync only on w > 0 && needs_pre_sync, zero post_wave_sync. */
+	{
+		MoeExpertCache cache;
+		MoeWavePlan plan;
+		build_three_wave_plan(cache, plan);
+		TraceCtx ctx;
+		CHECK(cache.execute_layer_waves(0u, plan, make_ops(ctx, true, false)) == 0,
+		      "hip-style execute with pre-sync");
+		CHECK(ctx.post_sync_waves.empty(), "hip-style has zero post_wave_sync");
+		CHECK(ctx.pre_sync_waves == (std::vector<uint32_t>{1u, 2u}),
+		      "hip-style calls pre_wave_sync only on waves 1 and 2");
+		CHECK(ctx.events.size() == 8u && ctx.events[0] == "run:0:0" &&
+		              ctx.events[1] == "pre:1" && ctx.events[4] == "run:1:1" &&
+		              ctx.events[5] == "pre:2" && ctx.events[7] == "run:2:1",
+		      "hip-style async pre-sync ordering");
+	}
+
+	/* pre_wave_sync and post_wave_sync failure paths. */
+	{
+		MoeExpertCache cache;
+		MoeWavePlan plan;
+		build_three_wave_plan(cache, plan);
+		TraceCtx ctx;
+		ctx.fail_pre_sync_wave = 2;
+		CHECK(cache.execute_layer_waves(0u, plan, make_ops(ctx, true, false)) == -EBUSY,
+		      "pre_wave_sync error propagates");
+		CHECK(ctx.drain_run_calls == 0u && ctx.events.back() == "pre:2",
+		      "pre_wave_sync failure aborts before wave 2 uploads");
+	}
+	{
+		MoeExpertCache cache;
+		MoeWavePlan plan;
+		build_three_wave_plan(cache, plan);
+		TraceCtx ctx;
+		ctx.fail_post_sync_wave = 1;
+		CHECK(cache.execute_layer_waves(0u, plan, make_ops(ctx, false, true)) == -EIO,
+		      "post_wave_sync error propagates");
+		CHECK(ctx.drain_run_calls == 1u && ctx.events.back() == "drain_run" &&
+		              ctx.post_sync_waves == (std::vector<uint32_t>{0u, 1u}),
+		      "post_wave_sync failure invokes drain_after_run_error and halts");
+	}
+
+	std::printf("[PASS] test_moe_cache_execute_wave_sync_policies\n");
+}
+
+void test_moe_cache_execute_torn_upload_and_run_failure()
+{
+	MoeExpertCache cache;
+	cache.init(1u, MoeColdTier::GpuStream);
+	CHECK(cache.configure_layer(0u, 0u, 6u, 2u) == 0, "configure S=2 E=6");
+
+	auto ok_ops = [](void *vctx) {
+		MoeWaveExecOps ops{};
+		ops.ctx = vctx;
+		ops.upload_slot = [](void *, uint32_t, uint32_t, uint32_t,
+		                     uint64_t *out_copied_bytes) -> int {
+			*out_copied_bytes = 128u;
+			return 0;
+		};
+		ops.run_wave = [](void *, uint32_t, const int32_t *, size_t, bool) -> int {
+			return 0;
+		};
+		return ops;
+	};
+
+	/* Pre-fill slots 0 and 1 with experts 0 and 1. */
+	MoeWavePlan plan;
+	const int32_t warm_ids[2] = {0, 1};
+	const float warm_wts[2] = {1.0f, 1.0f};
+	CHECK(cache.plan_layer_waves(0u, warm_ids, warm_wts, 2u, 1u, false, plan) == 0,
+	      "plan warm");
+	CHECK(cache.execute_layer_waves(0u, plan, ok_ops(nullptr)) == 0, "execute warm");
+	CHECK(cache.local_resident_slot(0u, 0u) >= 0 && cache.local_resident_slot(0u, 1u) >= 0,
+	      "experts 0 and 1 resident");
+
+	/* Plan cold pair {2, 3} -> 1 wave with 2 uploads (upload #1 and upload #2). */
+	const int32_t cold_ids[2] = {2, 3};
+	CHECK(cache.plan_layer_waves(0u, cold_ids, warm_wts, 2u, 1u, false, plan) == 0,
+	      "plan cold pair");
+	CHECK(plan.gpu_waves.size() == 1u && plan.gpu_waves[0].uploads.size() == 2u,
+	      "single wave with 2 uploads");
+	const MoeSlotUpload u1 = plan.gpu_waves[0].uploads[0];
+	const MoeSlotUpload u2 = plan.gpu_waves[0].uploads[1];
+	CHECK(u1.slot_id != u2.slot_id && u2.prev_local >= 0, "distinct target slots");
+
+	struct TornCtx {
+		MoeExpertCache *cache = nullptr;
+		uint32_t fail_slot = 0u;
+		uint32_t upload_calls = 0u;
+		uint32_t drain_upload_calls = 0u;
+		uint32_t run_calls = 0u;
+		uint32_t drain_run_calls = 0u;
+		uint32_t post_sync_calls = 0u;
+		int32_t resident_during_drain = -2;
+		std::vector<std::string> events;
+	} tctx;
+	tctx.cache = &cache;
+	tctx.fail_slot = u2.slot_id;
+
+	MoeWaveExecOps torn_ops{};
+	torn_ops.ctx = &tctx;
+	torn_ops.upload_slot = [](void *vctx, uint32_t, uint32_t slot_id, uint32_t global_expert,
+	                          uint64_t *out_copied_bytes) -> int {
+		auto *c = static_cast<TornCtx *>(vctx);
+		c->upload_calls++;
+		c->events.push_back("upload:" + std::to_string(slot_id) + ":" +
+		                    std::to_string(global_expert));
+		if (c->upload_calls == 2u)
+			return -EIO;
+		*out_copied_bytes = 512u;
+		return 0;
+	};
+	torn_ops.drain_after_upload_error = [](void *vctx) {
+		auto *c = static_cast<TornCtx *>(vctx);
+		c->drain_upload_calls++;
+		/* Must fire strictly before invalidate_slot() clears slot_to_expert. */
+		c->resident_during_drain = c->cache->slot_resident_local(0u, c->fail_slot);
+		c->events.push_back("drain_upload");
+	};
+	torn_ops.run_wave = [](void *vctx, uint32_t, const int32_t *, size_t, bool) -> int {
+		auto *c = static_cast<TornCtx *>(vctx);
+		c->run_calls++;
+		return 0;
+	};
+	torn_ops.post_wave_sync = [](void *vctx, uint32_t) -> int {
+		auto *c = static_cast<TornCtx *>(vctx);
+		c->post_sync_calls++;
+		return 0;
+	};
+	torn_ops.drain_after_run_error = [](void *vctx) {
+		auto *c = static_cast<TornCtx *>(vctx);
+		c->drain_run_calls++;
+	};
+
+	const uint64_t bytes_before = cache.stats().stream_bytes;
+	CHECK(cache.execute_layer_waves(0u, plan, torn_ops) == -EIO,
+	      "torn upload #2 returns error");
+	CHECK(tctx.upload_calls == 2u && tctx.drain_upload_calls == 1u && tctx.run_calls == 0u &&
+	              tctx.post_sync_calls == 0u && tctx.drain_run_calls == 0u,
+	      "torn upload drains and skips run_wave/post_wave_sync");
+	CHECK(tctx.resident_during_drain == u2.prev_local,
+	      "drain_after_upload_error runs strictly before invalidate_slot");
+	CHECK(cache.slot_resident_local(0u, u1.slot_id) == static_cast<int32_t>(u1.local_expert),
+	      "upload #1 stays committed");
+	CHECK(cache.slot_resident_local(0u, u2.slot_id) == -1 &&
+	              cache.local_resident_slot(0u, static_cast<uint32_t>(u2.prev_local)) == -1 &&
+	              cache.local_resident_slot(0u, u2.local_expert) == -1,
+	      "torn slot #2 invalidated");
+	CHECK(cache.stats().stream_bytes == bytes_before + 512u,
+	      "stream_bytes reflects only upload #1");
+
+	/* Follow-up plan + execute hits upload #1 and cleanly reuses invalidated slot #2. */
+	CHECK(cache.plan_layer_waves(0u, cold_ids, warm_wts, 2u, 1u, false, plan) == 0,
+	      "plan follow-up recovery");
+	CHECK(plan.gpu_waves.size() == 2u && plan.gpu_waves[0].uploads.empty() &&
+	              plan.gpu_waves[1].uploads.size() == 1u &&
+	              plan.gpu_waves[1].uploads[0].slot_id == u2.slot_id &&
+	              plan.gpu_waves[1].uploads[0].local_expert == u2.local_expert,
+	      "recovery hits upload #1 in wave 0 and reuses slot #2 in wave 1");
+
+	struct RecovCtx {
+		std::vector<bool> accum;
+		uint32_t uploads = 0u;
+	} rctx;
+	MoeWaveExecOps recov_ops{};
+	recov_ops.ctx = &rctx;
+	recov_ops.upload_slot = [](void *vctx, uint32_t, uint32_t, uint32_t,
+	                           uint64_t *out_copied_bytes) -> int {
+		static_cast<RecovCtx *>(vctx)->uploads++;
+		*out_copied_bytes = 512u;
+		return 0;
+	};
+	recov_ops.run_wave = [](void *vctx, uint32_t, const int32_t *, size_t,
+	                        bool accumulate) -> int {
+		static_cast<RecovCtx *>(vctx)->accum.push_back(accumulate);
+		return 0;
+	};
+	CHECK(cache.execute_layer_waves(0u, plan, recov_ops) == 0, "execute recovery");
+	CHECK(rctx.uploads == 1u && rctx.accum == (std::vector<bool>{false, true}),
+	      "recovery uploads only expert 3 and sets accumulate on wave 1");
+	CHECK(cache.slot_resident_local(0u, u1.slot_id) == static_cast<int32_t>(u1.local_expert) &&
+	              cache.slot_resident_local(0u, u2.slot_id) ==
+	                      static_cast<int32_t>(u2.local_expert),
+	      "both experts resident after recovery");
+
+	/* run_wave failure invokes drain_after_run_error while keeping committed slots intact. */
+	const int32_t next_ids[2] = {4, 5};
+	CHECK(cache.plan_layer_waves(0u, next_ids, warm_wts, 2u, 1u, false, plan) == 0,
+	      "plan run_wave failure");
+	CHECK(plan.gpu_waves.size() == 1u && plan.gpu_waves[0].uploads.size() == 2u,
+	      "single wave with 2 uploads for run_wave failure");
+	struct RunFailCtx {
+		uint32_t uploads = 0u;
+		uint32_t drain_upload = 0u;
+		uint32_t drain_run = 0u;
+		uint32_t post_sync = 0u;
+	} rfctx;
+	MoeWaveExecOps rf_ops{};
+	rf_ops.ctx = &rfctx;
+	rf_ops.upload_slot = [](void *vctx, uint32_t, uint32_t, uint32_t,
+	                        uint64_t *out_copied_bytes) -> int {
+		static_cast<RunFailCtx *>(vctx)->uploads++;
+		*out_copied_bytes = 256u;
+		return 0;
+	};
+	rf_ops.drain_after_upload_error = [](void *vctx) {
+		static_cast<RunFailCtx *>(vctx)->drain_upload++;
+	};
+	rf_ops.run_wave = [](void *, uint32_t, const int32_t *, size_t, bool) -> int {
+		return -EFAULT;
+	};
+	rf_ops.post_wave_sync = [](void *vctx, uint32_t) -> int {
+		static_cast<RunFailCtx *>(vctx)->post_sync++;
+		return 0;
+	};
+	rf_ops.drain_after_run_error = [](void *vctx) {
+		static_cast<RunFailCtx *>(vctx)->drain_run++;
+	};
+	CHECK(cache.execute_layer_waves(0u, plan, rf_ops) == -EFAULT,
+	      "run_wave failure propagates");
+	CHECK(rfctx.uploads == 2u && rfctx.drain_upload == 0u && rfctx.drain_run == 1u &&
+	              rfctx.post_sync == 0u,
+	      "run_wave failure triggers drain_after_run_error and skips post_wave_sync");
+	CHECK(cache.local_resident_slot(0u, 4u) >= 0 && cache.local_resident_slot(0u, 5u) >= 0,
+	      "committed slots remain intact after run_wave failure");
+
+	std::printf("[PASS] test_moe_cache_execute_torn_upload_and_run_failure\n");
+}
+
 void test_materialize_expert_slice_and_cpu_cold_parity()
 {
 	const uint32_t D = 32u;
@@ -612,6 +1008,8 @@ int main()
 	test_moe_cache_wave_chunking_oversubscription();
 	test_moe_cache_auto_cpu_cold_promotion();
 	test_moe_cache_tentative_and_invalidate_slot();
+	test_moe_cache_execute_wave_sync_policies();
+	test_moe_cache_execute_torn_upload_and_run_failure();
 	test_materialize_expert_slice_and_cpu_cold_parity();
 
 	if (g_fails != 0) {

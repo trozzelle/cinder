@@ -8241,38 +8241,63 @@ private:
 			return rc;
 		}
 
-		for (size_t w = 0u; w < plan.gpu_waves.size(); w++) {
-			const MoeGpuWave &wave = plan.gpu_waves[w];
-			/* Every wave is waited on below, so slots and the ids buffer are idle here. */
-			for (const MoeSlotUpload &up : wave.uploads) {
-				uint64_t copied = 0u;
-				rc = stream_moe_cached_slot(lw, up, copied);
-				if (rc != 0) {
-					moe_cache_.invalidate_slot(layer, up.slot_id);
-					return rc;
-				}
-				moe_cache_.commit_slot(layer, up.slot_id, up.local_expert, copied);
-			}
-			std::memcpy([moe_exp_ids_buf_ contents], wave.remapped_ids.data(),
-			            total_tk * sizeof(int32_t));
+		struct MetalWaveCtx {
+			MetalBackend *self = nullptr;
+			const MetalLayerWeights *lw = nullptr;
+			uint32_t n_tokens = 0u;
+			id<MTLBuffer> out_buf = nil;
+			size_t total_tk = 0u;
+			size_t elems = 0u;
+		} wctx{this, &lw, n_tokens, out_buf, total_tk, elems};
+
+		MoeWaveExecOps ops{};
+		ops.ctx = &wctx;
+		/* Every wave waits via post_wave_sync, so slots and the ids buffer are idle on entry. */
+		ops.upload_slot = [](void *vctx, uint32_t, uint32_t slot_id, uint32_t global_expert,
+		                     uint64_t *out_copied_bytes) -> int {
+			auto *c = static_cast<MetalWaveCtx *>(vctx);
+			MoeSlotUpload up{};
+			up.global_expert = global_expert;
+			up.slot_id = slot_id;
+			uint64_t copied = 0u;
+			const int u_rc = c->self->stream_moe_cached_slot(*c->lw, up, copied);
+			if (out_copied_bytes != nullptr)
+				*out_copied_bytes = copied;
+			return u_rc;
+		};
+		ops.run_wave = [](void *vctx, uint32_t, const int32_t *remapped_ids,
+		                  size_t remapped_count, bool accumulate) -> int {
+			auto *c = static_cast<MetalWaveCtx *>(vctx);
+			if (remapped_count != c->total_tk)
+				return -EINVAL;
+			std::memcpy([c->self->moe_exp_ids_buf_ contents], remapped_ids,
+			            remapped_count * sizeof(int32_t));
 
 			@autoreleasepool {
-				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLCommandBuffer> cb = [c->self->queue_ commandBuffer];
 				id<MTLComputeCommandEncoder> enc =
 					(cb != nil) ? [cb computeCommandEncoder] : nil;
 				if (enc == nil)
 					return -ENOMEM;
-				encode_moe_local_experts(enc, lw, n_tokens,
-				                         w == 0u ? out_buf : moe_wave_tmp_buf_);
-				if (w > 0u)
-					encode_add_residual(enc, out_buf, moe_wave_tmp_buf_,
-					                    static_cast<uint32_t>(elems));
+				c->self->encode_moe_local_experts(
+					enc, *c->lw, c->n_tokens,
+					accumulate ? c->self->moe_wave_tmp_buf_ : c->out_buf);
+				if (accumulate)
+					c->self->encode_add_residual(
+						enc, c->out_buf, c->self->moe_wave_tmp_buf_,
+						static_cast<uint32_t>(c->elems));
 				[enc endEncoding];
-				rc = commit_and_wait(cb);
+				c->self->commit_cb(cb);
 			}
-			if (rc != 0)
-				return rc;
-		}
+			return 0;
+		};
+		ops.post_wave_sync = [](void *vctx, uint32_t) -> int {
+			return static_cast<MetalWaveCtx *>(vctx)->self->sync();
+		};
+
+		rc = moe_cache_.execute_layer_waves(layer, plan, ops);
+		if (rc != 0)
+			return rc;
 
 		if (!plan.cpu_cold_entries.empty()) {
 			const MoeColdLayerViews views = make_moe_cold_views(lw);

@@ -710,6 +710,56 @@ void test_partial_upload_error_rollback(const std::string &code_path)
 	}
 	check_no_leaks();
 
+	/* Torn upload #2 in a 2-upload wave: upload #1 stays committed while slot #2 is invalidated. */
+	g_mock.reset();
+	{
+		auto be = g_mock.create_backend(code_path);
+		CHECK(be != nullptr);
+		CHECK_EQ(be->load_model(m.gguf, m.cfg, 0u, m.cfg.n_layers, true, true,
+		                        make_slice(2u, MoeColdTier::GpuStream)),
+		         0);
+		CHECK_EQ(be->alloc_state_paged(kv_config()), 0);
+		Routing routing{};
+		CHECK_EQ(warm_up(*be, m.cfg, routing), 0);
+		CHECK_EQ(forward(*be, m.cfg, 1u, 1u, routing, warm_pair), 0);
+
+		int second_upload_idx = -1;
+		uint32_t pos = 2u;
+		const auto *mc = be->moe_cache_capability();
+		CHECK(mc != nullptr);
+		for (int fail_idx = 0; fail_idx < 64 && second_upload_idx < 0; fail_idx++) {
+			g_mock.hst()->fail_memcpy_after = fail_idx;
+			const MoeCacheStats b = mc->moe_cache_stats();
+			const int rc = forward(*be, m.cfg, 1u, pos, routing, cold_pair);
+			g_mock.hst()->fail_memcpy_after = -1;
+			CHECK_EQ(g_mock.free_while_async_pending(), 0);
+			if (rc == 0)
+				break;
+			const MoeCacheStats a = mc->moe_cache_stats();
+			if (a.stream_bytes == b.stream_bytes + kExpertBytes) {
+				second_upload_idx = fail_idx;
+				break;
+			}
+			/* Upload #1 failed and invalidated its slot; restore {0, 1} before trying next fail_idx. */
+			CHECK_EQ(forward(*be, m.cfg, 1u, pos + 1u, routing, warm_pair), 0);
+			pos += 2u;
+		}
+		CHECK(second_upload_idx >= 0);
+
+		const MoeCacheStats failed = mc->moe_cache_stats();
+		const Pick two_zero = [](uint32_t, uint32_t k) {
+			return static_cast<int32_t>(k == 0u ? 2 : 0);
+		};
+		CHECK_EQ(forward(*be, m.cfg, 1u, pos + 1u, routing, two_zero), 0);
+		const MoeCacheStats after = mc->moe_cache_stats();
+		CHECK_EQ(after.hits - failed.hits, 1u); /* upload #1 (expert 2) stayed committed */
+		CHECK_EQ(after.misses - failed.misses,
+		         1u); /* torn slot (expert 0) was invalidated */
+		CHECK_EQ(after.stream_bytes - failed.stream_bytes, kExpertBytes);
+		CHECK_EQ(g_mock.free_while_async_pending(), 0);
+	}
+	check_no_leaks();
+
 	std::printf("  [PASS] mock-HIP failed expert upload invalidates its slot, drains, and "
 	            "recovers\n");
 }

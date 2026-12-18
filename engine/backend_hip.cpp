@@ -13033,50 +13033,64 @@ private:
 		}
 
 		const size_t n_waves = plan.gpu_waves.size();
-		for (size_t w = 0u; w < n_waves; w++) {
-			const MoeGpuWave &wave = plan.gpu_waves[w];
-			if (wave.remapped_ids.size() != total) {
-				rc = -EINVAL;
-				break;
-			}
-			if (w > 0u && wave.needs_pre_sync) {
-				rc = sync_impl();
-				if (rc != 0)
-					break;
-			}
-			for (const MoeSlotUpload &up : wave.uploads) {
-				uint64_t copied = 0u;
-				rc = stream_moe_expert_to_slot(lw, up, copied);
-				if (rc != 0) {
-					/* The slot may hold a torn expert: drain the copies, then forget it. */
-					(void)sync_impl();
-					moe_cache_.invalidate_slot(layer, up.slot_id);
-					break;
-				}
-				rc = moe_cache_.commit_slot(layer, up.slot_id, up.local_expert,
-				                            copied);
-				if (rc != 0)
-					break;
-			}
-			if (rc != 0)
-				break;
+		struct HipWaveCtx {
+			const HipBackend *self = nullptr;
+			const HipLayerWeights *lw = nullptr;
+			uint32_t n_tokens = 0u;
+			void *out_buf = nullptr;
+			void *moe_in = nullptr;
+			size_t total = 0u;
+			uint32_t d = 0u;
+		} wctx{this, &lw, n_tokens, out_buf, moe_in, total, d};
 
+		MoeWaveExecOps ops{};
+		ops.ctx = &wctx;
+		ops.pre_wave_sync = [](void *vctx, uint32_t) -> int {
+			return static_cast<HipWaveCtx *>(vctx)->self->sync_impl();
+		};
+		ops.upload_slot = [](void *vctx, uint32_t, uint32_t slot_id, uint32_t global_expert,
+		                     uint64_t *out_copied_bytes) -> int {
+			auto *c = static_cast<HipWaveCtx *>(vctx);
+			MoeSlotUpload up{};
+			up.global_expert = global_expert;
+			up.slot_id = slot_id;
+			uint64_t copied = 0u;
+			const int u_rc = c->self->stream_moe_expert_to_slot(*c->lw, up, copied);
+			if (out_copied_bytes != nullptr)
+				*out_copied_bytes = copied;
+			return u_rc;
+		};
+		ops.drain_after_upload_error = [](void *vctx) {
+			/* The slot may hold a torn expert: drain the copies, then forget it. */
+			(void)static_cast<HipWaveCtx *>(vctx)->self->sync_impl();
+		};
+		ops.run_wave = [](void *vctx, uint32_t, const int32_t *remapped_ids,
+		                  size_t remapped_count, bool accumulate) -> int {
+			auto *c = static_cast<HipWaveCtx *>(vctx);
+			if (remapped_count != c->total)
+				return -EINVAL;
 			/* Same stream as the previous wave's kernels: the ids buffer is not rewritten before they have read it. */
-			rc = memcpy_async(moe_exp_ids_buf_, wave.remapped_ids.data(),
-			                  total * sizeof(int32_t), kHipMemcpyHostToDevice);
-			if (rc != 0)
-				break;
-			rc = run_moe_local_experts_core(
-				lw, n_tokens, (w == 0u) ? out_buf : moe_wave_tmp_buf_, moe_in);
-			if (rc == 0 && w > 0u)
-				rc = launch_add_residual(out_buf, moe_wave_tmp_buf_, n_tokens * d);
-			if (rc != 0)
-				break;
-		}
-		if (rc != 0) {
-			(void)sync_impl(); /* the plan and scratch vectors must outlive every queued copy */
+			int w_rc = c->self->memcpy_async(c->self->moe_exp_ids_buf_, remapped_ids,
+			                                 c->total * sizeof(int32_t),
+			                                 kHipMemcpyHostToDevice);
+			if (w_rc != 0)
+				return w_rc;
+			w_rc = c->self->run_moe_local_experts_core(
+				*c->lw, c->n_tokens,
+				accumulate ? c->self->moe_wave_tmp_buf_ : c->out_buf, c->moe_in);
+			if (w_rc == 0 && accumulate)
+				w_rc = c->self->launch_add_residual(
+					c->out_buf, c->self->moe_wave_tmp_buf_, c->n_tokens * c->d);
+			return w_rc;
+		};
+		ops.drain_after_run_error = [](void *vctx) {
+			/* The plan and scratch vectors must outlive every queued copy. */
+			(void)static_cast<HipWaveCtx *>(vctx)->self->sync_impl();
+		};
+
+		rc = moe_cache_.execute_layer_waves(layer, plan, ops);
+		if (rc != 0)
 			return rc;
-		}
 
 		if (has_cold) {
 			MoeColdLayerViews views{};
