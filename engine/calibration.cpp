@@ -760,6 +760,67 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 	return e;
 }
 
+FitCalibrationHint build_fit_calibration_hint(const CalibrationProfile &prof,
+                                              const CalibrationMatchResult &match,
+                                              const std::string &model_key)
+{
+	FitCalibrationHint h;
+	if (!match.metal_matches || !match.hip_matches || !prof.measurements.has_hip)
+		return h;
+
+	double metal_peak = 0.0;
+	for (const auto &pt : prof.measurements.metal.wmma_gflops) {
+		if (std::isfinite(pt.gflops) && pt.gflops > metal_peak)
+			metal_peak = pt.gflops;
+	}
+	for (const auto &pt : prof.measurements.metal.mpp_gflops) {
+		if (std::isfinite(pt.gflops) && pt.gflops > metal_peak)
+			metal_peak = pt.gflops;
+	}
+	double hip_peak = 0.0;
+	for (const auto &pt : prof.measurements.hip.gemm_gflops) {
+		if (std::isfinite(pt.gflops) && pt.gflops > hip_peak)
+			hip_peak = pt.gflops;
+	}
+	if (metal_peak <= 0.0 || hip_peak <= 0.0)
+		return h;
+
+	h.valid = true;
+	h.metal_peak_gflops = metal_peak;
+	h.hip_peak_gflops = hip_peak;
+	if (std::isfinite(prof.measurements.metal.mem_bw_gbps) &&
+	    prof.measurements.metal.mem_bw_gbps > 0.0)
+		h.metal_mem_bw_gbps = prof.measurements.metal.mem_bw_gbps;
+	if (std::isfinite(prof.measurements.hip.vram_bw_gbps) &&
+	    prof.measurements.hip.vram_bw_gbps > 0.0)
+		h.hip_vram_bw_gbps = prof.measurements.hip.vram_bw_gbps;
+	if (prof.measurements.tb5.measured) {
+		const bool use_zc = prof.measurements.tb5.zero_copy_supported &&
+		                    !prof.defaults.prefer_staged_tb5 &&
+		                    std::isfinite(prof.measurements.tb5.zero_copy_rtt_us) &&
+		                    prof.measurements.tb5.zero_copy_rtt_us > 0.0;
+		const double rtt = use_zc ? prof.measurements.tb5.zero_copy_rtt_us
+		                          : prof.measurements.tb5.staged_rtt_us;
+		if (std::isfinite(rtt) && rtt > 0.0)
+			h.tb5_rtt_us = rtt;
+	}
+
+	uint32_t pd_min = 0u;
+	if (prof.defaults.pd_min_prompt_tokens > 0u) {
+		pd_min = clamp_u32_nonzero(prof.defaults.pd_min_prompt_tokens,
+		                           kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
+	}
+	if (!model_key.empty()) {
+		auto it = prof.models.find(model_key);
+		if (it != prof.models.end() && it->second.pd_min_prompt_tokens > 0u) {
+			pd_min = clamp_u32_nonzero(it->second.pd_min_prompt_tokens,
+			                           kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
+		}
+	}
+	h.pd_min_prompt_tokens = pd_min;
+	return h;
+}
+
 CalibratedEngineOverrides
 resolve_calibrated_overrides(const CalibrationProfile &prof, const CalibrationMatchResult &match,
                              const std::string &model_key,
@@ -861,6 +922,7 @@ resolve_calibrated_overrides(const CalibrationProfile &prof, const CalibrationMa
 		}
 	}
 
+	ov.fit_hint = build_fit_calibration_hint(prof, match, model_key);
 	return ov;
 }
 

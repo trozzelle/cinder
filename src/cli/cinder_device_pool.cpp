@@ -403,30 +403,39 @@ int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, boo
 	return 0;
 }
 
-float resolve_router_calibrated_split_ratio(const RouterConfig &cfg, const HardwareProfile &hw)
+struct RouterCalibratedFitHints {
+	float hip_split_ratio = 0.0f;
+	FitCalibrationHint fit_hint{};
+};
+
+RouterCalibratedFitHints resolve_router_calibrated_hints(const RouterConfig &cfg,
+                                                         const HardwareProfile &hw)
 {
+	RouterCalibratedFitHints out;
 	if (!hw.hip_available || cfg.no_calibration)
-		return 0.0f;
+		return out;
 	if (cfg.calibration_path.empty()) {
 		if (const char *env_nc = std::getenv("CINDER_NO_CALIBRATION");
 		    env_nc && (std::strcmp(env_nc, "1") == 0 || std::strcmp(env_nc, "true") == 0)) {
-			return 0.0f;
+			return out;
 		}
 	}
 	const std::string cal_path =
 		cfg.calibration_path.empty() ? default_calibration_path() : cfg.calibration_path;
 	if (cal_path.empty())
-		return 0.0f;
+		return out;
 	CalibrationProfile prof;
 	if (load_calibration_profile(cal_path, prof, nullptr) != 0)
-		return 0.0f;
+		return out;
 	CalibrationHostFingerprint live_fp = detect_local_host_fingerprint(
 		hw.hip_available, "", hw.hip_vram_total_bytes, hw.hip_dart_pool_bytes);
 	live_fp.host_ram_bytes = hw.host_ram_bytes;
 	const CalibrationMatchResult match = match_calibration_hardware(prof.host, live_fp);
 	if (!match.hip_matches)
-		return 0.0f;
-	return prof.defaults.hip_split_ratio;
+		return out;
+	out.hip_split_ratio = prof.defaults.hip_split_ratio;
+	out.fit_hint = build_fit_calibration_hint(prof, match);
+	return out;
 }
 
 /* The planner input for one model: pinned reservations are locked so placement works around them. */
@@ -434,24 +443,30 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
                             AutoPolicy router_policy, uint64_t locked_metal, uint64_t locked_hip,
                             bool spec_draft_sized = false, uint64_t spec_draft_fixed_bytes = 0u,
                             uint64_t spec_draft_kv_bytes = 0u,
-                            float calibrated_hip_split_ratio = 0.0f)
+                            float calibrated_hip_split_ratio = 0.0f,
+                            const FitCalibrationHint &cal_hint = FitCalibrationHint{},
+                            bool router_auto_disagg = false)
 {
 	FitRequest r;
 	r.calibrated_hip_split_ratio = calibrated_hip_split_ratio;
+	r.calibration = cal_hint;
+	bool is_aux_role = m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation;
+	if (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank)
+		is_aux_role = true;
+	if (m.role == RouterModelRole::Stt || m.role == RouterModelRole::Tts)
+		is_aux_role = true;
 	AutoPolicy eff_policy = router_policy;
 	if (m.auto_policy.has_value()) {
 		eff_policy = *m.auto_policy;
-	} else if (m.mode_auto && router_policy == AutoPolicy::HipFirst) {
-		bool is_aux_role =
-			m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation;
-		if (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank)
-			is_aux_role = true;
-		if (m.role == RouterModelRole::Stt || m.role == RouterModelRole::Tts)
-			is_aux_role = true;
+	} else if (m.mode_auto && (router_policy == AutoPolicy::HipFirst ||
+	                           router_policy == AutoPolicy::PrefillFirst)) {
 		if (is_aux_role)
 			eff_policy = AutoPolicy::MetalFirst;
 	}
 	r.policy = eff_policy;
+	r.allow_auto_disagg = m.auto_disagg.has_value()
+	                              ? *m.auto_disagg
+	                              : (is_aux_role ? false : router_auto_disagg);
 	r.mode_explicit         = !m.mode_auto;
 	r.explicit_mode         = m.mode;
 	r.requested_context_len = m.context_len;
@@ -690,7 +705,8 @@ FitRequest DevicePoolManager::make_fit_request_locked(const Slot &slot) const
 	pinned_locked(pinned_metal, pinned_hip);
 	return make_fit_request(slot.cfg, slot.footprint, policy_, pinned_metal, pinned_hip,
 	                        slot.spec_draft_sized, slot.spec_draft_fixed_bytes,
-	                        slot.spec_draft_kv_bytes, calibrated_hip_split_ratio_);
+	                        slot.spec_draft_kv_bytes, calibrated_hip_split_ratio_,
+	                        calibrated_fit_hint_, auto_disagg_);
 }
 
 uint32_t DevicePoolManager::idle_ttl_locked(const Slot &slot) const
@@ -752,9 +768,12 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 {
 	hw_ = hw;
 	policy_ = cfg.auto_policy;
+	auto_disagg_ = cfg.auto_disagg;
 	max_loaded_ = cfg.max_loaded;
 	default_idle_ttl_sec_ = cfg.idle_ttl_sec;
-	calibrated_hip_split_ratio_ = resolve_router_calibrated_split_ratio(cfg, hw);
+	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw);
+	calibrated_hip_split_ratio_ = cal_hints.hip_split_ratio;
+	calibrated_fit_hint_ = cal_hints.fit_hint;
 	if (ops_.update_calibration_options)
 		ops_.update_calibration_options(cfg.calibration_path, cfg.no_calibration);
 
@@ -857,7 +876,8 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		locked_metal += p.metal;
 		locked_hip += p.hip;
 	}
-	const float cal_split = resolve_router_calibrated_split_ratio(cfg, hw);
+	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw);
+	const float cal_split = cal_hints.hip_split_ratio;
 	for (const RouterModelConfig *m : pinned) {
 		if (std::any_of(live.begin(), live.end(), [&](const PinReservation &p) { return p.id == m->id; }))
 			continue;
@@ -906,9 +926,9 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 				                         "': " + ierr);
 		}
 
-		const FitRequest req =
-			make_fit_request(*m, fp, cfg.auto_policy, locked_metal, locked_hip,
-		                         d2_sized, d2_bytes, d2_kv_bytes, cal_split);
+		const FitRequest req = make_fit_request(
+			*m, fp, cfg.auto_policy, locked_metal, locked_hip, d2_sized, d2_bytes,
+			d2_kv_bytes, cal_split, cal_hints.fit_hint, cfg.auto_disagg);
 		const FitPlan    plan = plan_model_fit(fp, hw, req);
 		if (plan.fits) {
 			locked_metal += plan.metal_bytes;
@@ -921,7 +941,8 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		const FitPlan alone =
 			plan_model_fit(fp, hw,
 		                       make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized,
-		                                        d2_bytes, d2_kv_bytes, cal_split));
+		                                        d2_bytes, d2_kv_bytes, cal_split,
+		                                        cal_hints.fit_hint, cfg.auto_disagg));
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
@@ -1632,11 +1653,17 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 	add("--mode", fit_exec_mode_name(plan.chosen_mode));
 	const bool layer_split = plan.chosen_mode == FitExecMode::LayerSplit;
 	const bool expert_split = plan.chosen_mode == FitExecMode::ExpertSplit;
+	const bool prefill_decode = plan.chosen_mode == FitExecMode::PrefillDecode;
 	const bool prefill_accel = plan.chosen_mode == FitExecMode::PrefillAccel;
+	const bool disagg = prefill_decode || prefill_accel;
 	const bool speculative = plan.chosen_mode == FitExecMode::Speculative;
 	if (layer_split || expert_split) {
 		add("--first-gpu", fit_gpu_choice_name(plan.first_gpu));
 		add("--second-gpu", fit_gpu_choice_name(plan.second_gpu));
+	}
+	if (disagg) {
+		add("--prefill-gpu", fit_gpu_choice_name(plan.first_gpu));
+		add("--decode-gpu", fit_gpu_choice_name(plan.second_gpu));
 	}
 	if (speculative) {
 		add("--target-gpu", fit_gpu_choice_name(plan.first_gpu));
@@ -1691,10 +1718,12 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 		if (m.kv_swap_disk_writes_gb)
 			add("--kv-swap-disk-writes-gb", std::to_string(*m.kv_swap_disk_writes_gb));
 	}
-	if (m.prefill_gpu)
+	if (!disagg && m.prefill_gpu)
 		add("--prefill-gpu", fit_gpu_choice_name(*m.prefill_gpu));
-	if (m.decode_gpu)
+	if (!disagg && m.decode_gpu)
 		add("--decode-gpu", fit_gpu_choice_name(*m.decode_gpu));
+	/* Only forward explicit per-model pd_min_prompt_tokens; when unset, let the child resolve
+	 * both per-model and host-default calibration entries without shadowing them. */
 	if (m.pd_min_prompt_tokens)
 		add("--pd-min-prompt-tokens", std::to_string(*m.pd_min_prompt_tokens));
 	if (!m.draft_model_path.empty())

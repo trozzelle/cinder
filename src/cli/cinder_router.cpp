@@ -1196,7 +1196,10 @@ void print_router_usage()
 		"  --host ADDR                  Bind address (default: 127.0.0.1)\n"
 		"  --port PORT                  Listen port (default: 18080)\n"
 		"  --auto-policy POLICY         Placement policy: hip-first | metal-first | "
-		"unified-first | metal-only\n"
+		"unified-first | metal-only | prefill-first\n"
+		"  --auto-disagg / --no-auto-disagg\n"
+		"                               enable or disable calibration-gated auto "
+		"PrefillDecode / PrefillAccel\n"
 		"  --max-loaded N               Max concurrently loaded models (0 = unlimited, "
 		"default: 4)\n"
 		"  --idle-ttl DUR               Default per-model idle unload TTL (e.g. 10m, 300s, "
@@ -1323,10 +1326,15 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			AutoPolicy p = AutoPolicy::HipFirst;
 			if (!parse_auto_policy(v, p)) {
 				err = "invalid --auto-policy value '" + v +
-				      "' (expected hip-first, metal-first, unified-first, or metal-only)";
+				      "' (expected hip-first, metal-first, unified-first, "
+				      "metal-only, or prefill-first)";
 				return -EINVAL;
 			}
 			out.auto_policy = p;
+		} else if (a == "--auto-disagg") {
+			out.auto_disagg = true;
+		} else if (a == "--no-auto-disagg") {
+			out.auto_disagg = false;
 		} else if (a == "--max-loaded" || split_eq("--max-loaded", v)) {
 			if (!need_val("--max-loaded", v)) return -EINVAL;
 			uint32_t n = 0u;
@@ -2615,6 +2623,8 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 	if (ov.host.has_value())                  cfg.host                  = *ov.host;
 	if (ov.port.has_value())                  cfg.port                  = *ov.port;
 	if (ov.auto_policy.has_value())           cfg.auto_policy           = *ov.auto_policy;
+	if (ov.auto_disagg.has_value())
+		cfg.auto_disagg = *ov.auto_disagg;
 	if (ov.max_loaded.has_value())            cfg.max_loaded            = *ov.max_loaded;
 	if (ov.idle_ttl_sec.has_value())          cfg.idle_ttl_sec          = *ov.idle_ttl_sec;
 	if (ov.load_wait_timeout_sec.has_value()) cfg.load_wait_timeout_sec = *ov.load_wait_timeout_sec;

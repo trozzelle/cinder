@@ -931,19 +931,22 @@ void print_pull_usage()
 
 void print_models_usage()
 {
-	std::printf(
-		"Usage: cinder models [list [--fit] [--auto-policy <p>] [--json] | path <id> | rm <id>] [--dir <path>]\n"
-		"\n"
-		"Subcommands:\n"
-		"  list [--fit] [--json]  List cached models (default); --fit adds auto-placement & memory fit\n"
-		"  path <id>              Print resolved local entry path for a cached model\n"
-		"  rm <id>                Remove a cached model from the local store\n"
-		"\n"
-		"Options:\n"
-		"  --fit                  Inspect each model and show hardware fit & recommended mode\n"
-		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only\n"
-		"  --dir <path>           Override local model cache directory\n"
-		"  -h, --help             Show this help\n");
+	std::printf("Usage: cinder models [list [--fit] [--auto-policy <p>] [--json] | path <id> | "
+	            "rm <id>] [--dir <path>]\n"
+	            "\n"
+	            "Subcommands:\n"
+	            "  list [--fit] [--json]  List cached models (default); --fit adds "
+	            "auto-placement & memory fit\n"
+	            "  path <id>              Print resolved local entry path for a cached model\n"
+	            "  rm <id>                Remove a cached model from the local store\n"
+	            "\n"
+	            "Options:\n"
+	            "  --fit                  Inspect each model and show hardware fit & "
+	            "recommended mode\n"
+	            "  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only "
+	            "| prefill-first\n"
+	            "  --dir <path>           Override local model cache directory\n"
+	            "  -h, --help             Show this help\n");
 }
 
 void print_info_usage()
@@ -954,7 +957,8 @@ void print_info_usage()
 		"Inspect a local or cached model checkpoint and compute its hardware fit plan.\n"
 		"\n"
 		"Options:\n"
-		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only\n"
+		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only | "
+		"prefill-first\n"
 		"  --mode <mode>          Evaluate an explicit mode instead of auto placement\n"
 		"  --context-len <N|auto> Context length (default: auto)\n"
 		"  --weights <mode>       Load-time ISQ: none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4 "
@@ -2092,7 +2096,9 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 		} else if (a == "--auto-policy") {
 			if (i + 1u >= args.size() || !cinder::parse_auto_policy(args[i + 1u], policy)) {
 				std::fprintf(stderr,
-					     "cinder models: invalid --auto-policy (expected hip-first|metal-first|unified-first|metal-only)\n");
+				             "cinder models: invalid --auto-policy (expected "
+				             "hip-first|metal-first|unified-first|metal-only|"
+				             "prefill-first)\n");
 				return 2;
 			}
 			++i;

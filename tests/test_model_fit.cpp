@@ -1128,6 +1128,304 @@ void test_moe_expert_cache_fit_and_cli()
 	std::printf("  [PASS] MoE expert cache model_fit placement and CLI flag parsing\n");
 }
 
+void test_auto_disagg_and_prefill_first()
+{
+	AutoPolicy parsed = AutoPolicy::HipFirst;
+	assert(parse_auto_policy("prefill-first", parsed));
+	assert(parsed == AutoPolicy::PrefillFirst);
+	assert(std::string(auto_policy_name(AutoPolicy::PrefillFirst)) == "prefill-first");
+
+	HardwareProfile hw = make_mac64_r9700(/*hip_online=*/true);
+	hw.host_ram_bytes = 128ull * kGiB;
+	hw.metal_working_set_bytes = 96ull * kGiB;
+	const ModelFootprint small_fp = make_dense(/*weight_gib=*/14u, /*layers=*/32u);
+	const ModelFootprint big_fp = make_dense(/*weight_gib=*/48u, /*layers=*/64u);
+
+	/* 1. Default HipFirst without allow_auto_disagg stays SingleHip (backward compatibility). */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::HipFirst;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 600.0;
+		req.calibration.metal_mem_bw_gbps = 800.0;
+		req.calibration.pd_min_prompt_tokens = 384u;
+		const FitPlan p = plan_model_fit(small_fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::SingleHip);
+		assert(p.resolved_pd_min_prompt_tokens == 0u);
+	}
+
+	/* 2. HipFirst + allow_auto_disagg with asymmetric GPUs upgrades small model to PrefillDecode(Hip -> Metal). */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::HipFirst;
+		req.allow_auto_disagg = true;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 600.0;
+		req.calibration.metal_mem_bw_gbps = 800.0;
+		req.calibration.pd_min_prompt_tokens = 384u;
+		const FitPlan p = plan_model_fit(small_fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::PrefillDecode);
+		assert(p.first_gpu == FitGpuChoice::Hip);
+		assert(p.second_gpu == FitGpuChoice::Metal);
+		assert(p.resolved_pd_min_prompt_tokens == 384u);
+	}
+
+	/* 3. Reversed asymmetry (Metal compute > 1.15x HIP, HIP BW > Metal BW) flips roles to Metal -> Hip. */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::PrefillFirst;
+		req.calibration.valid = true;
+		req.calibration.metal_peak_gflops = 50000.0;
+		req.calibration.hip_peak_gflops = 25000.0;
+		req.calibration.metal_mem_bw_gbps = 400.0;
+		req.calibration.hip_vram_bw_gbps = 640.0;
+		req.calibration.pd_min_prompt_tokens = 512u;
+		const FitPlan p = plan_model_fit(small_fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::PrefillDecode);
+		assert(p.first_gpu == FitGpuChoice::Metal);
+		assert(p.second_gpu == FitGpuChoice::Hip);
+		assert(p.resolved_pd_min_prompt_tokens == 512u);
+	}
+
+	/* 4. < 1.15x compute ratio declines calibrated disaggregation -> falls back to SingleHip. */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::PrefillFirst;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 22000.0;
+		req.calibration.metal_peak_gflops = 20000.0; /* 1.10x < 1.15x */
+		req.calibration.hip_vram_bw_gbps = 600.0;
+		req.calibration.metal_mem_bw_gbps = 800.0;
+		const FitPlan p = plan_model_fit(small_fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::SingleHip);
+	}
+
+	/* 5. Same GPU wins both compute & BW:
+	 *    - allow_auto_disagg under HipFirst stays SingleHip when small model fits HIP.
+	 *    - PrefillFirst with max_batch_size > 1 still picks PrefillDecode for concurrency.
+	 *    - PrefillFirst with max_batch_size == 1 stays SingleHip when small model fits HIP.
+	 *    - Big model (48 GiB, fits Metal 96 GiB but not HIP 32 GiB) picks PrefillAccel(Hip -> Metal). */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::HipFirst;
+		req.allow_auto_disagg = true;
+		req.max_batch_size = 4u;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 640.0;
+		req.calibration.metal_mem_bw_gbps = 273.0;
+		req.calibration.pd_min_prompt_tokens = 256u;
+
+		const FitPlan p_small_disagg = plan_model_fit(small_fp, hw, req);
+		assert(p_small_disagg.fits);
+		assert(p_small_disagg.chosen_mode == FitExecMode::SingleHip);
+
+		req.policy = AutoPolicy::PrefillFirst;
+		const FitPlan p_small_pf = plan_model_fit(small_fp, hw, req);
+		assert(p_small_pf.fits);
+		assert(p_small_pf.chosen_mode == FitExecMode::PrefillDecode);
+
+		req.max_batch_size = 1u;
+		const FitPlan p_small_pf1 = plan_model_fit(small_fp, hw, req);
+		assert(p_small_pf1.fits);
+		assert(p_small_pf1.chosen_mode == FitExecMode::SingleHip);
+
+		req.max_batch_size = 4u;
+		const FitPlan p_big_pa = plan_model_fit(big_fp, hw, req);
+		assert(p_big_pa.fits);
+		assert(p_big_pa.chosen_mode == FitExecMode::PrefillAccel);
+		assert(p_big_pa.first_gpu == FitGpuChoice::Hip);
+		assert(p_big_pa.second_gpu == FitGpuChoice::Metal);
+		assert(p_big_pa.split_layer > 0u && p_big_pa.split_layer < big_fp.n_layers);
+		assert(p_big_pa.resolved_pd_min_prompt_tokens == 256u);
+	}
+
+	/* 6. Uncalibrated PrefillFirst defaults to Hip prefill + Metal decode. */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::PrefillFirst;
+		const FitPlan p_small = plan_model_fit(small_fp, hw, req);
+		assert(p_small.fits);
+		assert(p_small.chosen_mode == FitExecMode::PrefillDecode);
+		assert(p_small.first_gpu == FitGpuChoice::Hip);
+		assert(p_small.second_gpu == FitGpuChoice::Metal);
+
+		const FitPlan p_big = plan_model_fit(big_fp, hw, req);
+		assert(p_big.fits);
+		assert(p_big.chosen_mode == FitExecMode::PrefillAccel);
+		assert(p_big.first_gpu == FitGpuChoice::Hip);
+		assert(p_big.second_gpu == FitGpuChoice::Metal);
+	}
+
+	/* 7. MetalOnly never disaggregates even with allow_auto_disagg = true. */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::MetalOnly;
+		req.allow_auto_disagg = true;
+		const FitPlan p = plan_model_fit(small_fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::SingleMetal);
+	}
+
+	/* 8. Offline HIP falls back cleanly to SingleMetal under PrefillFirst. */
+	{
+		HardwareProfile hw_no_hip = make_mac64_r9700(/*hip_online=*/false);
+		FitRequest req;
+		req.policy = AutoPolicy::PrefillFirst;
+		const FitPlan p = plan_model_fit(small_fp, hw_no_hip, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::SingleMetal);
+	}
+
+	/* 9. Same-GPU-wins-both with multi-slot KV exceeding HIP still picks 1-slot PrefillDecode
+	 *    before falling back to PrefillAccel. */
+	{
+		ModelFootprint tight_kv_fp =
+			make_dense(/*weight_gib=*/18u, /*layers=*/32u, /*max_ctx=*/8192u);
+		tight_kv_fp.kv_bytes_per_token = 512ull * 1024ull; /* 4 GiB per 8k slot */
+
+		FitRequest req;
+		req.policy = AutoPolicy::PrefillFirst;
+		req.requested_context_len = 8192u;
+		req.max_batch_size =
+			4u; /* 4-slot = 34.5 GiB > ~25.2 GiB HIP budget; 1-slot = 22.5 GiB fits */
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 640.0;
+		req.calibration.metal_mem_bw_gbps = 273.0;
+		req.calibration.pd_min_prompt_tokens = 384u;
+
+		const FitPlan p = plan_model_fit(tight_kv_fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode == FitExecMode::PrefillDecode);
+		assert(p.first_gpu == FitGpuChoice::Hip);
+		assert(p.second_gpu == FitGpuChoice::Metal);
+		assert(p.resolved_pd_min_prompt_tokens == 384u);
+	}
+
+	/* 10. Trivial < 25% PrefillAccel sliver under locked prefill_gpu VRAM is rejected. */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::PrefillFirst;
+		req.hip_locked_bytes =
+			20ull *
+			kGiB; /* leaves ~5.2 GiB on ~25.2 GiB usable HIP for 48 GiB model (< 25% of 64 layers) */
+		const FitPlan p = plan_model_fit(big_fp, hw, req);
+		assert(p.fits);
+		assert(p.chosen_mode != FitExecMode::PrefillAccel);
+	}
+
+	/* 11. Exact BW tie treats neither GPU as winning both roles symmetrically. */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::HipFirst;
+		req.allow_auto_disagg = true;
+		req.max_batch_size = 1u;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 500.0;
+		req.calibration.metal_mem_bw_gbps = 500.0;
+		const FitPlan p_hip_win = plan_model_fit(small_fp, hw, req);
+		assert(p_hip_win.fits && p_hip_win.chosen_mode == FitExecMode::PrefillDecode);
+		assert(p_hip_win.first_gpu == FitGpuChoice::Hip &&
+		       p_hip_win.second_gpu == FitGpuChoice::Metal);
+
+		req.calibration.hip_peak_gflops = 20000.0;
+		req.calibration.metal_peak_gflops = 45000.0;
+		const FitPlan p_metal_win = plan_model_fit(small_fp, hw, req);
+		assert(p_metal_win.fits && p_metal_win.chosen_mode == FitExecMode::PrefillDecode);
+		assert(p_metal_win.first_gpu == FitGpuChoice::Metal &&
+		       p_metal_win.second_gpu == FitGpuChoice::Hip);
+	}
+
+	/* 12. disagg_eligible excludes bidirectional, 1-layer, and audio/loop architectures. */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::PrefillFirst;
+
+		ModelFootprint bidir_fp = small_fp;
+		bidir_fp.bidirectional = true;
+		assert(plan_model_fit(bidir_fp, hw, req).chosen_mode != FitExecMode::PrefillDecode);
+
+		ModelFootprint one_layer_fp = small_fp;
+		one_layer_fp.n_layers = 1u;
+		assert(plan_model_fit(one_layer_fp, hw, req).chosen_mode !=
+		       FitExecMode::PrefillDecode);
+
+		ModelFootprint whisper_fp = small_fp;
+		whisper_fp.arch = ArchKind::Whisper;
+		assert(plan_model_fit(whisper_fp, hw, req).chosen_mode !=
+		       FitExecMode::PrefillDecode);
+	}
+
+	/* 13. format_fit_plan_json emits resolved_pd_min_prompt_tokens. */
+	{
+		FitRequest req;
+		req.policy = AutoPolicy::PrefillFirst;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 600.0;
+		req.calibration.metal_mem_bw_gbps = 800.0;
+		req.calibration.pd_min_prompt_tokens = 384u;
+		const FitPlan p = plan_model_fit(small_fp, hw, req);
+		const std::string json = format_fit_plan_json(small_fp, hw, p);
+		JsonValue j;
+		std::string jerr;
+		assert(json_parse(json, j, &jerr) == 0 && j.is_object());
+		assert(j.find("resolved_pd_min_prompt_tokens") &&
+		       j.find("resolved_pd_min_prompt_tokens")->as_int(0) == 384);
+	}
+
+	/* 14. CLI flag parsing, CINDER_AUTO_DISAGG env var, --no-auto-disagg, and
+	 *     build_engine_fit_request forwarding. */
+	{
+		EngineOptions opts;
+		setenv("CINDER_AUTO_DISAGG", "1", 1);
+		cli::apply_engine_env_defaults(opts);
+		unsetenv("CINDER_AUTO_DISAGG");
+		assert(opts.allow_auto_disagg);
+
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve";
+		char a1[] = "--auto-policy", a2[] = "prefill-first";
+		char a3[] = "--no-auto-disagg";
+		char a4[] = "--auto-disagg";
+		char *argv[] = {a0, a1, a2, a3, a4};
+		int idx = 1;
+		assert(cli::try_parse_engine_flag(5, argv, idx, opts, st) == 1);
+		assert(opts.auto_policy == AutoPolicy::PrefillFirst);
+		idx = 3;
+		assert(cli::try_parse_engine_flag(5, argv, idx, opts, st) == 1);
+		assert(!opts.allow_auto_disagg);
+		idx = 4;
+		assert(cli::try_parse_engine_flag(5, argv, idx, opts, st) == 1);
+		assert(opts.allow_auto_disagg);
+
+		const FakeStore store = make_target_store();
+		const ModelConfig cfg = make_target_cfg();
+		FitRequest built;
+		std::string berr;
+		assert(build_engine_fit_request(opts, store, cfg, built, &berr) == 0);
+		assert(built.policy == AutoPolicy::PrefillFirst);
+		assert(built.allow_auto_disagg);
+	}
+
+	std::printf("  [PASS] Calibration-aware auto PrefillDecode/PrefillAccel and PrefillFirst "
+	            "policy\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1142,6 +1440,7 @@ int main()
 	test_speculative_drafter_sizing();
 	test_kv_and_recurrent_state_compression_cli_and_fit();
 	test_moe_expert_cache_fit_and_cli();
+	test_auto_disagg_and_prefill_first();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

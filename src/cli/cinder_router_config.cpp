@@ -400,7 +400,8 @@ bool parse_reasoning_name(const std::string &s, std::string &out)
 	return true;
 }
 
-constexpr const char *kAutoPolicyExpect = "one of hip-first, metal-first, unified-first, metal-only";
+constexpr const char *kAutoPolicyExpect =
+	"one of hip-first, metal-first, unified-first, metal-only, prefill-first";
 
 /* ---- model reference resolution ------------------------------------------------------------- */
 
@@ -600,6 +601,8 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--cache-history-spacing", "cache_history_spacing"},
 	{"--mode", "mode"},
 	{"--auto-policy", "auto_policy"},
+	{"--auto-disagg", "auto_disagg"},
+	{"--no-auto-disagg", "auto_disagg"},
 	{"--context-len", "context_len"},
 	{"--context", "context_len"},
 	{"--weights", "weights"},
@@ -833,6 +836,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "aliases",
 	                                  "mode",
 	                                  "auto_policy",
+	                                  "auto_disagg",
 	                                  "role",
 	                                  "pin",
 	                                  "idle_ttl",
@@ -936,6 +940,14 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (has)
 			m.auto_policy = pol;
+	}
+	{
+		bool ad = false;
+		bool has_ad = false;
+		if (int rc = get_bool(d, t, "auto_disagg", ad, has_ad))
+			return rc;
+		if (has_ad)
+			m.auto_disagg = ad;
 	}
 	{
 		RouterModelRole role = RouterModelRole::Auto;
@@ -1403,6 +1415,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                 {"host",
 	                                  "port",
 	                                  "auto_policy",
+	                                  "auto_disagg",
 	                                  "discover_cache",
 	                                  "keep_awake",
 	                                  "max_loaded",
@@ -1456,6 +1469,8 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		if (present)
 			cfg.auto_policy = pol;
 	}
+	if (int rc = get_bool(d, t, "auto_disagg", cfg.auto_disagg, present))
+		return rc;
 	if (int rc = get_bool(d, t, "discover_cache", cfg.discover_cache, present))
 		return rc;
 	if (int rc = get_bool(d, t, "keep_awake", cfg.keep_awake, present))
@@ -1983,6 +1998,11 @@ int load_router_config(const std::string &toml_path,
 		AutoPolicy pol{};
 		if (parse_auto_policy(env, pol))
 			cfg.auto_policy = pol;
+	}
+	if (const char *env_disagg = std::getenv("CINDER_AUTO_DISAGG");
+	    env_disagg &&
+	    (std::strcmp(env_disagg, "1") == 0 || std::strcmp(env_disagg, "true") == 0)) {
+		cfg.auto_disagg = true;
 	}
 
 	TomlTable root;

@@ -249,6 +249,11 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 		if (parse_auto_policy(env_pol, p))
 			opts.auto_policy = p;
 	}
+	if (const char *env_disagg = std::getenv("CINDER_AUTO_DISAGG");
+	    env_disagg &&
+	    (std::strcmp(env_disagg, "1") == 0 || std::strcmp(env_disagg, "true") == 0)) {
+		opts.allow_auto_disagg = true;
+	}
 	if (const char *env_pcdir = std::getenv("CINDER_PREFIX_CACHE_DIR"); env_pcdir && env_pcdir[0] != '\0')
 		opts.prefix_cache_dir = env_pcdir;
 	if (const char *env_swdir = std::getenv("CINDER_KV_SWAP_DIR");
@@ -388,11 +393,21 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	if (arg == "--auto-policy") {
 		const char *v = require_arg("--auto-policy");
 		if (!v || !parse_auto_policy(v, opts.auto_policy)) {
-			std::fprintf(stderr,
-				     "Error: invalid --auto-policy '%s' (expected hip-first|metal-first|unified-first|metal-only)\n",
-				     v ? v : "");
+			std::fprintf(
+				stderr,
+				"Error: invalid --auto-policy '%s' (expected "
+				"hip-first|metal-first|unified-first|metal-only|prefill-first)\n",
+				v ? v : "");
 			return -1;
 		}
+		return 1;
+	}
+	if (arg == "--auto-disagg") {
+		opts.allow_auto_disagg = true;
+		return 1;
+	}
+	if (arg == "--no-auto-disagg") {
+		opts.allow_auto_disagg = false;
 		return 1;
 	}
 	if (arg == "--split-layer") {

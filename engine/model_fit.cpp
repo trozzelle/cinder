@@ -614,6 +614,170 @@ bool try_prefill_accel(const ModelFootprint &fp, const FitRequest &req, uint64_t
 	return true;
 }
 
+constexpr double kAutoDisaggMinComputeRatio = 1.15;
+
+bool disagg_eligible(const ModelFootprint &fp)
+{
+	return fp.n_layers >= 2u && !fp.bidirectional && fp.arch != ArchKind::Inkling2Loop &&
+	       fp.arch != ArchKind::Whisper && fp.arch != ArchKind::Parakeet &&
+	       fp.arch != ArchKind::Qwen3Tts && fp.arch != ArchKind::Kokoro &&
+	       fp.arch != ArchKind::OrpheusTts;
+}
+
+void resolve_disagg_roles(const FitRequest &req, FitGpuChoice &prefill_gpu,
+                          FitGpuChoice &decode_gpu, bool &same_gpu_wins_both, bool &asymmetry_ok)
+{
+	if (req.calibration.valid && std::isfinite(req.calibration.metal_peak_gflops) &&
+	    std::isfinite(req.calibration.hip_peak_gflops) &&
+	    req.calibration.metal_peak_gflops > 0.0 && req.calibration.hip_peak_gflops > 0.0) {
+		prefill_gpu = (req.calibration.hip_peak_gflops >= req.calibration.metal_peak_gflops)
+		                      ? FitGpuChoice::Hip
+		                      : FitGpuChoice::Metal;
+		decode_gpu = (prefill_gpu == FitGpuChoice::Hip) ? FitGpuChoice::Metal
+		                                                : FitGpuChoice::Hip;
+		const double hi = std::max(req.calibration.hip_peak_gflops,
+		                           req.calibration.metal_peak_gflops);
+		const double lo = std::min(req.calibration.hip_peak_gflops,
+		                           req.calibration.metal_peak_gflops);
+		asymmetry_ok = (lo > 0.0) && ((hi / lo) >= kAutoDisaggMinComputeRatio);
+
+		if (std::isfinite(req.calibration.metal_mem_bw_gbps) &&
+		    std::isfinite(req.calibration.hip_vram_bw_gbps) &&
+		    req.calibration.metal_mem_bw_gbps > 0.0 &&
+		    req.calibration.hip_vram_bw_gbps > 0.0 &&
+		    req.calibration.hip_vram_bw_gbps != req.calibration.metal_mem_bw_gbps) {
+			const FitGpuChoice bw_winner = (req.calibration.hip_vram_bw_gbps >
+			                                req.calibration.metal_mem_bw_gbps)
+			                                       ? FitGpuChoice::Hip
+			                                       : FitGpuChoice::Metal;
+			same_gpu_wins_both = (bw_winner == prefill_gpu);
+		} else {
+			same_gpu_wins_both = false;
+		}
+		return;
+	}
+	prefill_gpu = FitGpuChoice::Hip;
+	decode_gpu = FitGpuChoice::Metal;
+	same_gpu_wins_both = false;
+	asymmetry_ok = true;
+}
+
+bool try_prefill_decode(const ModelFootprint &fp, const FitRequest &req, uint64_t avail_first,
+                        uint64_t avail_second, FitGpuChoice first_gpu, FitGpuChoice second_gpu,
+                        uint64_t metal_budget, uint64_t hip_budget, FitPlan &out)
+{
+	if (!disagg_eligible(fp) || first_gpu == second_gpu || avail_first == 0u ||
+	    avail_second == 0u)
+		return false;
+	const auto mode_for = [](FitGpuChoice g) {
+		return (g == FitGpuChoice::Hip)
+		               ? FitExecMode::SingleHip
+		               : (g == FitGpuChoice::Metal ? FitExecMode::SingleMetal
+		                                           : FitExecMode::SingleCpu);
+	};
+	FitRequest req_first = req;
+	req_first.max_batch_size = 1u;
+	FitPlan p1, p2;
+	if (!try_single_device(fp, req_first, mode_for(first_gpu), avail_first, metal_budget,
+	                       hip_budget, p1) ||
+	    !try_single_device(fp, req, mode_for(second_gpu), avail_second, metal_budget,
+	                       hip_budget, p2))
+		return false;
+
+	const uint32_t shared_ctx = std::min(p1.resolved_context_len, p2.resolved_context_len);
+	if (shared_ctx < p1.resolved_context_len) {
+		req_first.requested_context_len = shared_ctx;
+		if (!try_single_device(fp, req_first, mode_for(first_gpu), avail_first,
+		                       metal_budget, hip_budget, p1))
+			return false;
+	}
+	if (shared_ctx < p2.resolved_context_len) {
+		FitRequest req_second = req;
+		req_second.requested_context_len = shared_ctx;
+		if (!try_single_device(fp, req_second, mode_for(second_gpu), avail_second,
+		                       metal_budget, hip_budget, p2))
+			return false;
+	}
+
+	out = FitPlan{};
+	out.fits = true;
+	out.chosen_mode = FitExecMode::PrefillDecode;
+	out.first_gpu = first_gpu;
+	out.second_gpu = second_gpu;
+	out.resolved_context_len = shared_ctx;
+	out.metal_bytes = p1.metal_bytes + p2.metal_bytes;
+	out.hip_bytes = p1.hip_bytes + p2.hip_bytes;
+	out.metal_budget_bytes = metal_budget;
+	out.hip_budget_bytes = hip_budget;
+	return true;
+}
+
+bool try_auto_disagg(const ModelFootprint &fp, const HardwareProfile &hw, const FitRequest &req,
+                     uint64_t avail_metal, uint64_t avail_hip, uint64_t metal_budget,
+                     uint64_t hip_budget, FitPlan &out)
+{
+	if (!hw.hip_available || !disagg_eligible(fp) || req.policy == AutoPolicy::MetalOnly)
+		return false;
+
+	FitGpuChoice prefill_gpu = FitGpuChoice::Hip;
+	FitGpuChoice decode_gpu = FitGpuChoice::Metal;
+	bool same_gpu_wins_both = false;
+	bool asymmetry_ok = true;
+	resolve_disagg_roles(req, prefill_gpu, decode_gpu, same_gpu_wins_both, asymmetry_ok);
+	if (!asymmetry_ok)
+		return false;
+
+	auto dev_avail = [&](FitGpuChoice g) -> uint64_t {
+		return (g == FitGpuChoice::Metal) ? avail_metal : avail_hip;
+	};
+	auto dev_mode = [](FitGpuChoice g) -> FitExecMode {
+		return (g == FitGpuChoice::Metal) ? FitExecMode::SingleMetal
+		                                  : FitExecMode::SingleHip;
+	};
+	const uint64_t avail_pre = dev_avail(prefill_gpu);
+	const uint64_t avail_dec = dev_avail(decode_gpu);
+
+	if (same_gpu_wins_both) {
+		FitPlan single_check;
+		const bool fits_prefill_solo =
+			try_single_device(fp, req, dev_mode(prefill_gpu), avail_pre, metal_budget,
+		                          hip_budget, single_check);
+		if (fits_prefill_solo &&
+		    (req.policy != AutoPolicy::PrefillFirst || req.max_batch_size <= 1u)) {
+			return false;
+		}
+	}
+
+	/*
+	 * Always test PrefillDecode before PrefillAccel even when multi-slot fits_prefill_solo
+	 * failed: PrefillDecode sizes prefill_gpu for 1 slot while decode_gpu holds max_batch_size.
+	 */
+	if (try_prefill_decode(fp, req, avail_pre, avail_dec, prefill_gpu, decode_gpu, metal_budget,
+	                       hip_budget, out)) {
+		if (req.calibration.valid && req.calibration.pd_min_prompt_tokens > 0u)
+			out.resolved_pd_min_prompt_tokens = req.calibration.pd_min_prompt_tokens;
+		return true;
+	}
+	FitPlan accel_plan;
+	if (try_prefill_accel(fp, req, avail_pre, avail_dec, prefill_gpu, decode_gpu, metal_budget,
+	                      hip_budget, accel_plan)) {
+		/*
+		 * Avoid paying TB5 boundary-hidden + KV transfer overhead for a trivial layer sliver
+		 * when pinned reservations already occupy most of prefill_gpu.
+		 */
+		const uint64_t pre_locked = (prefill_gpu == FitGpuChoice::Hip)
+		                                    ? req.hip_locked_bytes
+		                                    : req.metal_locked_bytes;
+		if (pre_locked > 0u && accel_plan.split_layer * 4u < fp.n_layers)
+			return false;
+		out = std::move(accel_plan);
+		if (req.calibration.valid && req.calibration.pd_min_prompt_tokens > 0u)
+			out.resolved_pd_min_prompt_tokens = req.calibration.pd_min_prompt_tokens;
+		return true;
+	}
+	return false;
+}
+
 bool moe_cache_eligible(const ModelFootprint &fp)
 {
 	if (!fp.is_moe || !fp.moe_cache_supported || fp.n_experts <= 1u ||
@@ -1124,11 +1288,21 @@ std::string build_success_reason(AutoPolicy policy, bool explicit_mode, const Mo
 		   << (p.split_layer > 0u ? p.split_layer - 1u : 0u) << " " << dev_bytes_str(p.first_gpu)
 		   << ", " << fit_gpu_display_name(p.second_gpu) << " layers " << p.split_layer << ".."
 		   << (fp.n_layers > 0u ? fp.n_layers - 1u : 0u) << " " << dev_bytes_str(p.second_gpu) << ")";
+	} else if (p.chosen_mode == FitExecMode::PrefillDecode) {
+		os << " (" << fit_gpu_display_name(p.first_gpu) << " prefill "
+		   << dev_bytes_str(p.first_gpu) << ", " << fit_gpu_display_name(p.second_gpu)
+		   << " decode " << dev_bytes_str(p.second_gpu);
+		if (p.resolved_pd_min_prompt_tokens > 0u)
+			os << ", pd_min=" << p.resolved_pd_min_prompt_tokens;
+		os << ")";
 	} else if (p.chosen_mode == FitExecMode::PrefillAccel) {
 		os << " (" << fit_gpu_display_name(p.first_gpu) << " prefill 0.."
 		   << (p.split_layer > 0u ? p.split_layer - 1u : 0u) << " "
 		   << dev_bytes_str(p.first_gpu) << ", " << fit_gpu_display_name(p.second_gpu)
-		   << " full " << dev_bytes_str(p.second_gpu) << ")";
+		   << " full " << dev_bytes_str(p.second_gpu);
+		if (p.resolved_pd_min_prompt_tokens > 0u)
+			os << ", pd_min=" << p.resolved_pd_min_prompt_tokens;
+		os << ")";
 	}
 	if (p.moe_cache_enabled) {
 		os << " [moe-cache=" << p.moe_cache_slots << "/" << fp.n_experts << " slots, "
@@ -1400,6 +1574,10 @@ bool parse_auto_policy(std::string_view s, AutoPolicy &out)
 		out = AutoPolicy::MetalOnly;
 		return true;
 	}
+	if (s == "prefill-first") {
+		out = AutoPolicy::PrefillFirst;
+		return true;
+	}
 	return false;
 }
 
@@ -1410,6 +1588,8 @@ const char *auto_policy_name(AutoPolicy p)
 	case AutoPolicy::MetalFirst:   return "metal-first";
 	case AutoPolicy::UnifiedFirst: return "unified-first";
 	case AutoPolicy::MetalOnly:    return "metal-only";
+	case AutoPolicy::PrefillFirst:
+		return "prefill-first";
 	}
 	return "hip-first";
 }
@@ -2193,48 +2373,63 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 	};
 	bool ok = false;
 	if (!want_cached_first) {
-		switch (req.policy) {
-		case AutoPolicy::MetalOnly:
-			ok = try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal,
-					       metal_budget, hip_budget, plan);
-			break;
-		case AutoPolicy::HipFirst:
-			if (hw.hip_available)
-				ok = try_single_device(fp, req, FitExecMode::SingleHip, avail_hip,
-				                       metal_budget, hip_budget, plan);
-			/*
-			 * When another pinned model already occupies R9700 (hip_locked_bytes > 0), prefer a clean
-			 * SingleMetal placement if the model fits Metal wholly rather than splitting a few layers
-			 * onto the leftover R9700 sliver over TB5.
-			 */
-			if (!ok && req.hip_locked_bytes > 0u)
+		if (req.policy == AutoPolicy::PrefillFirst ||
+		    (req.allow_auto_disagg && req.policy != AutoPolicy::MetalOnly)) {
+			ok = try_auto_disagg(fp, hw, req, avail_metal, avail_hip, metal_budget,
+			                     hip_budget, plan);
+		}
+		if (!ok) {
+			switch (req.policy) {
+			case AutoPolicy::MetalOnly:
 				ok = try_single_device(fp, req, FitExecMode::SingleMetal,
 				                       avail_metal, metal_budget, hip_budget, plan);
-			if (!ok && hw.hip_available)
-				ok = try_dual();
-			if (!ok)
+				break;
+			case AutoPolicy::PrefillFirst:
+			case AutoPolicy::HipFirst:
+				if (hw.hip_available)
+					ok = try_single_device(fp, req, FitExecMode::SingleHip,
+					                       avail_hip, metal_budget, hip_budget,
+					                       plan);
+				/*
+				 * When another pinned model already occupies R9700 (hip_locked_bytes > 0), prefer a clean
+				 * SingleMetal placement if the model fits Metal wholly rather than splitting a few layers
+				 * onto the leftover R9700 sliver over TB5.
+				 */
+				if (!ok && req.hip_locked_bytes > 0u)
+					ok = try_single_device(fp, req, FitExecMode::SingleMetal,
+					                       avail_metal, metal_budget,
+					                       hip_budget, plan);
+				if (!ok && hw.hip_available)
+					ok = try_dual();
+				if (!ok)
+					ok = try_single_device(fp, req, FitExecMode::SingleMetal,
+					                       avail_metal, metal_budget,
+					                       hip_budget, plan);
+				break;
+			case AutoPolicy::MetalFirst:
 				ok = try_single_device(fp, req, FitExecMode::SingleMetal,
 				                       avail_metal, metal_budget, hip_budget, plan);
-			break;
-		case AutoPolicy::MetalFirst:
-			ok = try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal,
-					       metal_budget, hip_budget, plan);
-			if (!ok && hw.hip_available)
-				ok = try_single_device(fp, req, FitExecMode::SingleHip, avail_hip,
-				                       metal_budget, hip_budget, plan);
-			if (!ok && hw.hip_available)
-				ok = try_dual();
-			break;
-		case AutoPolicy::UnifiedFirst:
-			if (hw.hip_available && fp.total_weight_bytes >= kUnifiedFirstMinWeights)
-				ok = try_dual();
-			if (!ok && hw.hip_available)
-				ok = try_single_device(fp, req, FitExecMode::SingleHip, avail_hip,
-				                       metal_budget, hip_budget, plan);
-			if (!ok)
-				ok = try_single_device(fp, req, FitExecMode::SingleMetal,
-				                       avail_metal, metal_budget, hip_budget, plan);
-			break;
+				if (!ok && hw.hip_available)
+					ok = try_single_device(fp, req, FitExecMode::SingleHip,
+					                       avail_hip, metal_budget, hip_budget,
+					                       plan);
+				if (!ok && hw.hip_available)
+					ok = try_dual();
+				break;
+			case AutoPolicy::UnifiedFirst:
+				if (hw.hip_available &&
+				    fp.total_weight_bytes >= kUnifiedFirstMinWeights)
+					ok = try_dual();
+				if (!ok && hw.hip_available)
+					ok = try_single_device(fp, req, FitExecMode::SingleHip,
+					                       avail_hip, metal_budget, hip_budget,
+					                       plan);
+				if (!ok)
+					ok = try_single_device(fp, req, FitExecMode::SingleMetal,
+					                       avail_metal, metal_budget,
+					                       hip_budget, plan);
+				break;
+			}
 		}
 	}
 
@@ -2255,6 +2450,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 			ok = try_single_device_cached(fp, req, FitExecMode::SingleMetal,
 			                              avail_metal, metal_budget, hip_budget, plan);
 			break;
+		case AutoPolicy::PrefillFirst:
 		case AutoPolicy::HipFirst:
 			if (hw.hip_available)
 				ok = try_single_device_cached(fp, req, FitExecMode::SingleHip,
@@ -2377,6 +2573,8 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.metal_vram_budget_gb = o.metal_vram_budget_gb;
 	out.vision_gpu = o.vision_gpu;
 	out.calibrated_hip_split_ratio = o.calibrated.hip_split_ratio;
+	out.allow_auto_disagg = o.allow_auto_disagg;
+	out.calibration = o.calibrated.fit_hint;
 	out.moe_cache_gb = o.moe_cache_gb;
 	out.moe_cache_slots = o.moe_cache_slots;
 	out.moe_cold_tier = o.moe_cold_tier;
@@ -2541,7 +2739,9 @@ std::string format_fit_plan_json(const ModelFootprint &fp,
 	root["moe_cache_slots"] = static_cast<int64_t>(plan.moe_cache_slots);
 	root["moe_cache_vram_bytes"] = static_cast<int64_t>(plan.moe_cache_vram_bytes);
 	root["moe_cold_tier"] = moe_cold_tier_name(plan.moe_cold_tier);
-	root["reason"]               = plan.reason;
+	root["resolved_pd_min_prompt_tokens"] =
+		static_cast<int64_t>(plan.resolved_pd_min_prompt_tokens);
+	root["reason"] = plan.reason;
 
 	JsonValue model = JsonValue::make_object();
 	model["arch"]                     = fit_arch_name(fp.arch);

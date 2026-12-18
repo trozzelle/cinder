@@ -158,6 +158,7 @@ struct CalibratedEngineOverrides {
 	std::string matmul_path; /* "auto" | "wmma" | "mpp" */
 	uint32_t max_spec_concurrency = 0u;
 	std::array<float, kCalHoldCostsLen> hold_costs_ms{};
+	FitCalibrationHint fit_hint{};
 };
 
 /* Raw inputs collected by a model-targeted probe (`cinder-infer --calibrate-probe --model ...`). */
@@ -220,6 +221,11 @@ CalibrationHostDefaults derive_host_calibration(const CalibrationHostMeasurement
 CalibrationModelEntry
 derive_model_calibration(const CalibrationModelProbeRaw &raw,
                          const CalibrationHostMeasurements *host_meas = nullptr);
+
+/* Summarize matched host/model calibration measurements for zero-GPU model_fit placement. */
+FitCalibrationHint build_fit_calibration_hint(const CalibrationProfile &prof,
+                                              const CalibrationMatchResult &match,
+                                              const std::string &model_key = {});
 
 /* Resolve active overrides for a startup run respecting explicit CLI/router flags. */
 CalibratedEngineOverrides
