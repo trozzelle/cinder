@@ -1567,6 +1567,38 @@ struct ModelConfig {
 		append_val(image_token_id);
 		append_val(vision_start_token_id);
 		append_val(vision_end_token_id);
+		/* Audio-in-VLM frontend, encoder geometry, and framing token IDs */
+		const uint32_t avlm_arch = static_cast<uint32_t>(audio_vlm.arch);
+		append_val(avlm_arch);
+		append_val(audio_vlm.sample_rate);
+		append_val(audio_vlm.n_mels);
+		append_val(audio_vlm.n_fft);
+		append_val(audio_vlm.win_length);
+		append_val(audio_vlm.hop_length);
+		append_val(audio_vlm.f_min_hz);
+		append_val(audio_vlm.f_max_hz);
+		append_val(audio_vlm.max_soft_tokens);
+		append_val(audio_vlm.hidden_size);
+		append_val(audio_vlm.intermediate_size);
+		append_val(audio_vlm.num_hidden_layers);
+		append_val(audio_vlm.num_attention_heads);
+		append_val(audio_vlm.head_dim);
+		append_val(audio_vlm.conv_kernel_size);
+		append_val(audio_vlm.output_proj_dims);
+		append_val(audio_vlm.out_hidden_size);
+		append_val(audio_vlm.subsampling_conv_channels[0]);
+		append_val(audio_vlm.subsampling_conv_channels[1]);
+		append_val(audio_vlm.attention_chunk_size);
+		append_val(audio_vlm.attention_context_left);
+		append_val(audio_vlm.attention_context_right);
+		append_val(audio_vlm.attention_logit_cap);
+		append_val(audio_vlm.residual_weight);
+		append_val(audio_vlm.rms_norm_eps);
+		const uint8_t avlm_clipped = audio_vlm.use_clipped_linears ? 1u : 0u;
+		append_val(avlm_clipped);
+		append_val(audio_vlm.audio_token_id);
+		append_val(audio_vlm.boa_token_id);
+		append_val(audio_vlm.eoa_token_id);
 	}
 };
 

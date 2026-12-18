@@ -1031,6 +1031,33 @@ void test_model_config_forward_identity()
 		c.ffn_act = cinder::FfnActivation::GeluTanh;
 		assert(hash_cfg(c) != h0);
 	}
+	/* Audio-VLM config & framing token IDs MUST perturb the digest */
+	{
+		auto c = base;
+		c.audio_vlm.arch = cinder::AudioVlmArch::Gemma4Conformer;
+		const auto ha = hash_cfg(c);
+		assert(ha != h0);
+
+		auto cf = c;
+		cf.audio_vlm.f_max_hz = 8000.0f;
+		assert(hash_cfg(cf) != ha);
+
+		auto cc = c;
+		cc.audio_vlm.use_clipped_linears = false;
+		assert(hash_cfg(cc) != ha);
+
+		auto ca = c;
+		ca.audio_vlm.audio_token_id = 258881;
+		assert(hash_cfg(ca) != ha);
+
+		auto cb = c;
+		cb.audio_vlm.boa_token_id = 256000;
+		assert(hash_cfg(cb) != ha);
+
+		auto ce = c;
+		ce.audio_vlm.eoa_token_id = 256001;
+		assert(hash_cfg(ce) != ha);
+	}
 }
 
 } /* namespace */
