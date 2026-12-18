@@ -9,6 +9,7 @@
 #include "quant_encode.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
+#include "test_fixtures.h"
 
 #include <cerrno>
 #include <cmath>
@@ -18,6 +19,7 @@
 #include <vector>
 
 using namespace cinder;
+using namespace cinder::test_fixtures;
 
 namespace
 {
@@ -34,39 +36,6 @@ int g_fail = 0;
 			g_fail++;                                                                  \
 		}                                                                                  \
 	} while (0)
-
-double compute_rmse(const std::vector<float> &a, const std::vector<float> &b)
-{
-	double sum = 0.0;
-	for (size_t i = 0; i < a.size(); i++) {
-		const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-		sum += d * d;
-	}
-	return std::sqrt(sum / static_cast<double>(a.size()));
-}
-
-double compute_max_abs(const std::vector<float> &a, const std::vector<float> &b)
-{
-	double m = 0.0;
-	for (size_t i = 0; i < a.size(); i++) {
-		const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
-		if (d > m)
-			m = d;
-	}
-	return m;
-}
-
-std::vector<float> make_signal(size_t n, uint32_t seed)
-{
-	std::vector<float> v(n);
-	uint32_t s = seed;
-	for (size_t i = 0; i < n; i++) {
-		s = s * 1664525u + 1013904223u;
-		const float u = static_cast<float>(static_cast<int32_t>(s)) / 2147483648.0f;
-		v[i] = 0.85f * u + 0.15f * std::sin(static_cast<float>(i) * 0.13f);
-	}
-	return v;
-}
 
 void test_mlx_affine_all_configs()
 {

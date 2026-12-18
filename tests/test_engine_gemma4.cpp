@@ -36,6 +36,7 @@
 #include "scheduler.h"
 #include "scope_types.h"
 #include "tokenizer.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -51,6 +52,7 @@
 #include <vector>
 
 using namespace cinder;
+using namespace cinder::test_fixtures;
 namespace fs = std::filesystem;
 
 namespace
@@ -67,66 +69,6 @@ void check_impl(bool cond, const std::string &msg, const char *file, int line)
 }
 
 #define CHECK(cond, msg) check_impl((cond), (msg), __FILE__, __LINE__)
-
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const char *tag)
-	{
-		static uint64_t seq = 0u;
-		path = fs::temp_directory_path() /
-		       ("cinder_gemma4_" + std::string(tag) + "_" + std::to_string(::getpid()) +
-		        "_" + std::to_string(seq++));
-		fs::remove_all(path);
-		fs::create_directories(path);
-	}
-	~TempDir()
-	{
-		std::error_code ec;
-		fs::remove_all(path, ec);
-	}
-};
-
-std::vector<float> det_weights(size_t n, uint32_t seed, float scale = 0.14f)
-{
-	std::vector<float> out(n);
-	uint64_t st = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(seed) << 17);
-	for (size_t i = 0u; i < n; i++) {
-		st ^= st >> 12;
-		st ^= st << 25;
-		st ^= st >> 27;
-		const uint64_t r = st * 2685821657736338717ULL;
-		const float u = static_cast<float>((r >> 40) & 0xFFFFFFu) / 16777216.0f;
-		out[i] = (u * 2.0f - 1.0f) * scale;
-	}
-	return out;
-}
-
-std::vector<float> det_pos_weights(size_t n, uint32_t seed, float lo = 0.7f, float hi = 1.3f)
-{
-	std::vector<float> v = det_weights(n, seed, 1.0f);
-	for (float &x : v)
-		x = lo + (x * 0.5f + 0.5f) * (hi - lo);
-	return v;
-}
-
-float max_abs_diff(const std::vector<float> &a, const std::vector<float> &b)
-{
-	if (a.size() != b.size())
-		return 1e9f;
-	float m = 0.0f;
-	for (size_t i = 0u; i < a.size(); i++)
-		m = std::max(m, std::fabs(a[i] - b[i]));
-	return m;
-}
-
-bool write_text_file(const fs::path &p, const std::string &text)
-{
-	std::ofstream f(p, std::ios::binary);
-	if (!f)
-		return false;
-	f.write(text.data(), static_cast<std::streamsize>(text.size()));
-	return static_cast<bool>(f);
-}
 
 /* Minimal GGUF v3 writer (F32 tensors). */
 class MiniGgufWriter
@@ -290,56 +232,21 @@ private:
 class MiniSafetensorsWriter
 {
 public:
-	struct Entry {
-		std::string name;
-		std::vector<uint64_t> shape;
-		std::vector<float> data;
-	};
-
 	void add_f32(const std::string &name, const std::vector<uint64_t> &shape,
 	             const std::vector<float> &vals)
 	{
-		entries_.push_back(Entry{name, shape, vals});
+		add_f32_st(entries_, name, shape, vals);
 	}
 
 	bool write(const fs::path &path) const
 	{
-		JsonValue hdr = JsonValue::make_object();
-		uint64_t off = 0u;
-		for (const auto &e : entries_) {
-			const uint64_t nb = e.data.size() * sizeof(float);
-			JsonValue obj = JsonValue::make_object();
-			obj["dtype"] = std::string("F32");
-			JsonValue sh = JsonValue::make_array();
-			for (uint64_t d : e.shape)
-				sh.push_back(static_cast<int64_t>(d));
-			obj["shape"] = std::move(sh);
-			JsonValue offs = JsonValue::make_array();
-			offs.push_back(static_cast<int64_t>(off));
-			offs.push_back(static_cast<int64_t>(off + nb));
-			obj["data_offsets"] = std::move(offs);
-			hdr[e.name] = std::move(obj);
-			off += nb;
-		}
-		std::string hdr_str = json_stringify(hdr);
-		while ((hdr_str.size() % 8u) != 0u)
-			hdr_str.push_back(' ');
-		uint64_t hdr_len = hdr_str.size();
-
-		std::ofstream f(path, std::ios::binary);
-		if (!f)
-			return false;
-		f.write(reinterpret_cast<const char *>(&hdr_len), 8);
-		f.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
-		for (const auto &e : entries_) {
-			f.write(reinterpret_cast<const char *>(e.data.data()),
-			        static_cast<std::streamsize>(e.data.size() * sizeof(float)));
-		}
-		return static_cast<bool>(f);
+		bool ok = false;
+		(void)write_safetensors_file(path, entries_, &ok);
+		return ok;
 	}
 
 private:
-	std::vector<Entry> entries_;
+	std::vector<SfTensor> entries_;
 };
 
 std::string make_gemma4_tokenizer_json(uint32_t vocab_size)

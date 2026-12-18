@@ -9,6 +9,7 @@
 #include "cli/cinder_http_client.h"
 #include "cli/cinder_power.h"
 #include "net_socket.h"
+#include "test_fixtures.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -29,151 +30,19 @@
 #include <vector>
 
 using namespace cinder::cli;
+using namespace cinder::test_fixtures;
 
 namespace {
 
-struct UnixTag {
-};
-
-struct MockTcpServer {
-	int                                         listen_fd = -1;
-	uint16_t                                    port      = 0u;
-	std::string sock_dir;  /* AF_UNIX only */
-	std::string sock_path; /* AF_UNIX only */
-	std::thread                                 worker;
-	std::function<void(int, const std::string &)> handler;
-
-	/* AF_UNIX variant listening on <tmpdir>/s.sock. */
-	MockTcpServer(UnixTag, std::function<void(int, const std::string &)> h)
-	    : handler(std::move(h))
-	{
-		char tmpl[] = "/tmp/cndr_hc_XXXXXX";
-		const char *dir = ::mkdtemp(tmpl);
-		assert(dir != nullptr);
-		sock_dir = dir;
-		sock_path = sock_dir + "/s.sock";
-		listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-		assert(listen_fd >= 0);
-		struct sockaddr_un addr = {};
-		addr.sun_family = AF_UNIX;
-		assert(sock_path.size() < sizeof(addr.sun_path));
-		std::strcpy(addr.sun_path, sock_path.c_str());
-		assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr),
-		              sizeof(addr)) == 0);
-		assert(::listen(listen_fd, 4) == 0);
-		start_worker();
-	}
-
-	MockTcpServer(std::function<void(int, const std::string &)> h) : handler(std::move(h))
-	{
-		listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-		assert(listen_fd >= 0);
-		int one = 1;
-		(void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		struct sockaddr_in addr{};
-		addr.sin_family      = AF_INET;
-		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		addr.sin_port        = htons(0);
-		assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
-		socklen_t len = sizeof(addr);
-		assert(::getsockname(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), &len) == 0);
-		port = ntohs(addr.sin_port);
-		assert(::listen(listen_fd, 4) == 0);
-		start_worker();
-	}
-
-	void start_worker()
-	{
-		worker = std::thread([this]() {
-			const int cfd = ::accept(listen_fd, nullptr, nullptr);
-			if (cfd < 0)
-				return;
-			std::string req;
-			char buf[4096];
-			size_t header_end = std::string::npos;
-			size_t content_len = 0u;
-			while (true) {
-				const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-				if (n <= 0)
-					break;
-				req.append(buf, static_cast<size_t>(n));
-				if (header_end == std::string::npos) {
-					header_end = req.find("\r\n\r\n");
-					if (header_end != std::string::npos) {
-						const std::string hdrs = req.substr(0u, header_end);
-						const size_t cl = hdrs.find("Content-Length:");
-						if (cl != std::string::npos)
-							content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
-					}
-				}
-				if (header_end != std::string::npos && req.size() >= header_end + 4u + content_len)
-					break;
-			}
-			handler(cfd, req);
-			::close(cfd);
-		});
-	}
-
-	~MockTcpServer()
-	{
-		if (listen_fd >= 0) {
-			::shutdown(listen_fd, SHUT_RDWR);
-			::close(listen_fd);
-		}
-		if (worker.joinable())
-			worker.join();
-		if (!sock_path.empty()) {
-			(void)::unlink(sock_path.c_str());
-			(void)::rmdir(sock_dir.c_str());
-		}
-	}
-
-	std::string url(const std::string &path) const
-	{
-		return "http://127.0.0.1:" + std::to_string(port) + path;
-	}
-
-	/* "unix:<path>" form, normalized into the base URL CLI commands use. */
-	std::string normalized_unix_base() const
-	{
-		std::string out;
-		std::string err;
-		const int rc = cinder::normalize_http_base_url("unix:" + sock_path, out, &err);
-		assert(rc == 0);
-		(void)rc;
-		return out;
-	}
-
-	/* Raw "http+unix://<pct-encoded-path>" form (as users can type it). */
-	std::string encoded_unix_base() const
-	{
-		std::string enc;
-		static const char kHex[] = "0123456789ABCDEF";
-		for (unsigned char c : sock_path) {
-			const bool unreserved = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-			                        (c >= 'a' && c <= 'z') || c == '-' || c == '.' ||
-			                        c == '_' || c == '~';
-			if (unreserved) {
-				enc.push_back(static_cast<char>(c));
-			} else {
-				enc.push_back('%');
-				enc.push_back(kHex[c >> 4]);
-				enc.push_back(kHex[c & 0xf]);
-			}
-		}
-		return "http+unix://" + enc;
-	}
-};
-
-void write_all(int fd, const std::string &s)
+/* "unix:<path>" form, normalized into the base URL CLI commands use. */
+std::string normalized_unix_base(const MockTcpServer &s)
 {
-	size_t off = 0u;
-	while (off < s.size()) {
-		const ssize_t n = ::send(fd, s.data() + off, s.size() - off, 0);
-		if (n <= 0)
-			break;
-		off += static_cast<size_t>(n);
-	}
+	std::string out;
+	std::string err;
+	const int rc = cinder::normalize_http_base_url("unix:" + s.sock_path, out, &err);
+	assert(rc == 0);
+	(void)rc;
+	return out;
 }
 
 void test_http_get_with_bearer()
@@ -185,7 +54,7 @@ void test_http_get_with_bearer()
 		const std::string resp =
 			"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
 			std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-		write_all(cfd, resp);
+		send_all(cfd, resp);
 	});
 
 	HttpRequestOptions opts;
@@ -210,7 +79,7 @@ void test_http_post_json_chunked()
 			"7\r\n{\"res\":\r\n"
 			"4\r\n123}\r\n"
 			"0\r\n\r\n";
-		write_all(cfd, resp);
+		send_all(cfd, resp);
 	});
 
 	HttpRequestOptions opts;
@@ -235,7 +104,7 @@ void test_http_post_sse_content_length_and_done()
 		const std::string resp =
 			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
 			std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
-		write_all(cfd, resp);
+		send_all(cfd, resp);
 	});
 
 	std::vector<std::string> events;
@@ -266,16 +135,16 @@ void test_unix_socket_get_post_sse()
 	for (const bool encoded : {false, true}) {
 		/* One accepted connection per request: spin up a fresh server per call. */
 		auto base_of = [&](const MockTcpServer &s) {
-			return encoded ? s.encoded_unix_base() : s.normalized_unix_base();
+			return encoded ? s.encoded_unix_base() : normalized_unix_base(s);
 		};
 
 		{
 			std::string captured;
 			MockTcpServer srv(UnixTag{}, [&](int cfd, const std::string &req) {
 				captured = req;
-				write_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: " +
-				                       std::to_string(body_json.size()) +
-				                       "\r\nConnection: close\r\n\r\n" + body_json);
+				send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: " +
+				                      std::to_string(body_json.size()) +
+				                      "\r\nConnection: close\r\n\r\n" + body_json);
 			});
 			HttpRequestOptions opts;
 			opts.bearer_token = "tok";
@@ -292,9 +161,9 @@ void test_unix_socket_get_post_sse()
 			std::string captured;
 			MockTcpServer srv(UnixTag{}, [&](int cfd, const std::string &req) {
 				captured = req;
-				write_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: " +
-				                       std::to_string(body_json.size()) +
-				                       "\r\nConnection: close\r\n\r\n" + body_json);
+				send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Length: " +
+				                      std::to_string(body_json.size()) +
+				                      "\r\nConnection: close\r\n\r\n" + body_json);
 			});
 			HttpResponse resp;
 			std::string err;
@@ -307,11 +176,11 @@ void test_unix_socket_get_post_sse()
 		}
 		{
 			MockTcpServer srv(UnixTag{}, [&](int cfd, const std::string & /*req*/) {
-				write_all(cfd,
-				          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-				          "Content-Length: " +
-				                  std::to_string(sse.size()) +
-				                  "\r\nConnection: close\r\n\r\n" + sse);
+				send_all(cfd,
+				         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				         "Content-Length: " +
+				                 std::to_string(sse.size()) +
+				                 "\r\nConnection: close\r\n\r\n" + sse);
 			});
 			std::vector<std::string> events;
 			int status = 0;
@@ -355,7 +224,7 @@ void test_http_post_sse_chunked_and_early_stop()
 			hex(c1.size()) + "\r\n" + c1 + "\r\n" +
 			hex(c2.size()) + "\r\n" + c2 + "\r\n" +
 			"0\r\n\r\n";
-		write_all(cfd, resp);
+		send_all(cfd, resp);
 	});
 
 	std::vector<std::string> events;
@@ -385,7 +254,7 @@ void test_http_post_sse_non_2xx_status()
 		const std::string resp =
 			"HTTP/1.1 404 Not Found\r\nContent-Length: " + std::to_string(body.size()) +
 			"\r\nConnection: close\r\n\r\n" + body;
-		write_all(cfd, resp);
+		send_all(cfd, resp);
 	});
 
 	int status = 0;
@@ -481,7 +350,7 @@ void test_http_post_sse_truncated_chunked_and_missing_done()
 			const std::string resp =
 				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" +
 				std::string(hex) + "\r\n" + c1 + "\r\n"; /* missing 0\r\n\r\n */
-			write_all(cfd, resp);
+			send_all(cfd, resp);
 		});
 		int status = 0;
 		std::string err;
@@ -498,7 +367,7 @@ void test_http_post_sse_truncated_chunked_and_missing_done()
 			const std::string resp =
 				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
 				std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
-			write_all(cfd, resp);
+			send_all(cfd, resp);
 		});
 		int status = 0;
 		std::string err;
@@ -514,7 +383,7 @@ void test_http_post_sse_truncated_chunked_and_missing_done()
 			const std::string hdr =
 				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
 				"data: {\"n\":1}\n\n";
-			write_all(cfd, hdr);
+			send_all(cfd, hdr);
 			while (!release_srv.load())
 				::usleep(10000);
 		});
@@ -548,7 +417,7 @@ void test_http_post_raw_multipart_and_validation()
 			"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
 			std::to_string(binary_reply.size()) + "\r\nConnection: close\r\n\r\n" +
 			binary_reply;
-		write_all(cfd, resp);
+		send_all(cfd, resp);
 	});
 
 	HttpRequestOptions opts;
