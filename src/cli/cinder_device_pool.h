@@ -370,12 +370,14 @@ private:
 
 	ChildProcessOps ops_;
 
+	std::mutex probe_mu_; /* serializes probe_devices_now(); strictly outside mu_ */
 	mutable std::mutex      mu_;
 	std::condition_variable cv_;
 	std::condition_variable reaper_cv_;
 	std::thread             reaper_;
 	bool                    initialized_   = false;
 	bool                    shutting_down_ = false;
+	uint64_t config_gen_ = 0u; /* bumped in apply_config_locked() */
 	HardwareProfile         hw_;
 	std::vector<RouterDeviceConfig> device_configs_;
 	std::map<std::string, DeviceState> devices_;

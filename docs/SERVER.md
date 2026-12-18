@@ -23,7 +23,7 @@ Common server flags:
 | `--host <addr>` | `127.0.0.1` | Listen address, or `unix:/path/to/cinder.sock` for an owner-only Unix-domain socket (see [Unix-Domain Socket Transport](#unix-domain-socket-transport)). Logs a startup warning if a TCP address is non-loopback without an API key. |
 | `--port <port>` | `18080` | Listen port (ignored with a `unix:` `--host`). |
 | `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `single-cuda`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `prefill-accel`, `single-cpu`). |
-| `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`, `prefill-first`, `cuda-first` / `egpu-first`). |
+| `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first` / `egpu-first`, `metal-first`, `unified-first`, `metal-only`, `prefill-first`, `cuda-first`). |
 | `--auto-disagg` | off | Allow `hip-first`, `metal-first`, and `unified-first` auto-fit to upgrade to calibration-gated `prefill-decode` / `prefill-accel` (`$CINDER_AUTO_DISAGG=1`). |
 | `--no-layer-split-pipeline` | off (pipeline on) | Disable 2-micro-batch and solo speculative lookahead decode pipelining in `--mode layer-split` (`$CINDER_NO_LAYER_SPLIT_PIPELINE=1`). |
 | `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |

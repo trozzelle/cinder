@@ -186,7 +186,7 @@ gpu_watchdog_sec = 300            # per-model override; 0 disables the watchdog 
 
 ```toml
 [router]
-auto_policy = "cuda-first"        # hip-first | metal-first | unified-first | metal-only | prefill-first | cuda-first (alias: egpu-first)
+auto_policy = "cuda-first"        # hip-first (alias: egpu-first) | metal-first | unified-first | metal-only | prefill-first | cuda-first
 egpu_health_interval = "5s"       # periodic eGPU hot-plug / disconnect probe interval ("off" or 0 disables)
 experimental_multi_egpu = false   # gate >1 concurrent external GPU (macrdna/macnv currently support one active eGPU)
 
@@ -206,7 +206,7 @@ cuda_vram_budget_gb = 20.0        # optional per-model CUDA VRAM budget forwarde
 ```
 
 - **Single-eGPU safety gate:** Because `macrdna` and `macnv` currently support one active external GPU at a time, declaring more than one enabled external GPU in `[[devices]]` (or exposing more than one concurrently at runtime) requires `[router] experimental_multi_egpu = true`, `--experimental-multi-egpu`, or `$CINDER_EXPERIMENTAL_MULTI_EGPU=1` (override off with `--no-experimental-multi-egpu`).
-- **Auto-placement with CUDA:** `cuda-first` (alias `egpu-first`) prefers `single-cuda` when a CUDA eGPU is attached and fits, falling back cleanly to `single-metal` (never planning unsupported Metal + CUDA splits). `hip-first`, `metal-first`, `unified-first`, and `prefill-first` also recognize attached CUDA eGPUs automatically when no HIP device is present; `metal-only` remains strictly Metal-only.
+- **Auto-placement with CUDA:** `cuda-first` prefers `single-cuda` when a CUDA eGPU is attached and fits, falling back cleanly to `single-metal` (never planning unsupported Metal + CUDA splits). `hip-first` (alias `egpu-first`), `metal-first`, `unified-first`, and `prefill-first` also recognize attached CUDA eGPUs automatically when no HIP device is present; `metal-only` remains strictly Metal-only.
 - **Hot-plug disconnect & Metal failover:** The router probes external GPU health outside its pool lock every `egpu_health_interval` (`--egpu-health-interval <dur>`, default `5s`) and immediately after an eGPU child crashes. A single transient probe failure is debounced; two consecutive failures (or one crash-reactive failure) mark the device offline, reap children holding bytes on it, and:
   - return HTTP `503` with `Retry-After: 5` and error code `"device_offline"` for models with an explicit eGPU `mode` or `device`,
   - fail over unpinned `mode = "auto"` models lazily to `single-metal` on the next request, and

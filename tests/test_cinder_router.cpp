@@ -5191,6 +5191,23 @@ bool test_egpu_hotplug_failover_http_routes()
 	CHECK(off_load.status == 503 && off_load.headers["retry-after"] == "5",
 	      "/v1/models/load offline returns 503 + Retry-After: 5");
 
+	/* Anthropic (/v1/messages) and Ollama (/api/chat) also return 503 + Retry-After: 5. */
+	auto off_anth = http_request(
+		port, "POST", "/v1/messages",
+		"{\"model\":\"coder\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\","
+		"\"content\":\"hi\"}]}",
+		auth);
+	CHECK(off_anth.status == 503 && off_anth.headers["retry-after"] == "5",
+	      "/v1/messages offline returns 503 + Retry-After: 5");
+
+	auto off_oll = http_request(
+		port, "POST", "/api/chat",
+		"{\"model\":\"coder\",\"stream\":false,\"messages\":[{\"role\":\"user\","
+		"\"content\":\"hi\"}]}",
+		auth);
+	CHECK(off_oll.status == 503 && off_oll.headers["retry-after"] == "5",
+	      "/api/chat offline returns 503 + Retry-After: 5");
+
 	/* Unpinned auto model fails over lazily to SingleMetal on next chat request. */
 	auto ok_auto = http_request(
 		port, "POST", "/v1/chat/completions",
@@ -5229,6 +5246,11 @@ bool test_egpu_hotplug_failover_http_routes()
 	CHECK(json_parse(st_back.body, stb_j) == 0 &&
 	              stb_j["egpu_events"]["reconnects"].as_int() == 1,
 	      "/v1/status egpu_events.reconnects == 1");
+	auto met_back = http_request(port, "GET", "/metrics", "", auth);
+	CHECK(met_back.status == 200 &&
+	              met_back.body.find("cinder_router_egpu_reconnects_total 1") !=
+	                      std::string::npos,
+	      "metrics reconnects_total 1");
 	auto load_back =
 		http_request(port, "POST", "/v1/models/load", "{\"model\":\"coder\"}", auth);
 	CHECK(load_back.status == 200, "coder reloads cleanly on hip:0 after hot-plug reconnect");
