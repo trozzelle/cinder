@@ -695,13 +695,15 @@ void test_cpu_steering_and_disable_lookup_qwen4exp()
 		cpu->reset_slot(0u);
 		const BatchItem bi{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 		assert(cpu->reserve_batch_kv_blocks(&bi, 1u) == 0);
-		cpu->set_scope_context(plan, cap);
+		auto *sc = cpu->scope_capability();
+		assert(sc != nullptr);
+		sc->set_scope_context(plan, cap);
 		assert(cpu->set_ple_tokens_slot(0u, prompt.data(), 0u, static_cast<uint32_t>(prompt.size())) == 0);
 		assert(cpu->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0);
 		assert(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, static_cast<uint32_t>(prompt.size())) == 0);
 		logits_out.resize(V);
 		assert(cpu->final_norm_and_lm_head(static_cast<uint32_t>(prompt.size()), true, logits_out.data()) == 0);
-		cpu->set_scope_context(nullptr, nullptr);
+		sc->set_scope_context(nullptr, nullptr);
 	};
 
 	std::vector<float> logits_base, logits_nolookup, logits_steered, logits_edit_miss, logits_edit_hit;
@@ -759,13 +761,15 @@ void test_cpu_steering_and_disable_lookup_qwen4exp()
 	CHECK(cpu->reserve_batch_kv_blocks(items, 2u) == 0, "batched reserve failed");
 	const scope::ScopePlan  *bplans[2] = {nullptr, &steer_plan};
 	scope::ScopeStepCapture *bcaps[2]  = {nullptr, nullptr};
-	cpu->set_scope_context_batched(bplans, bcaps, 2u);
+	auto *cpu_sc = cpu->scope_capability();
+	CHECK(cpu_sc != nullptr, "ScopeCapability expected");
+	cpu_sc->set_scope_context_batched(bplans, bcaps, 2u);
 	CHECK(cpu->set_ple_tokens_batched(items, toks, 2u) == 0, "batched ple failed");
 	CHECK(cpu->embed_tokens(toks, 2u) == 0, "batched embed failed");
 	CHECK(cpu->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0, "batched run failed");
 	std::vector<float> batch_logits(2u * V);
 	CHECK(cpu->final_norm_and_lm_head(2u, false, batch_logits.data()) == 0, "batched head failed");
-	cpu->set_scope_context(nullptr, nullptr);
+	cpu_sc->set_scope_context(nullptr, nullptr);
 
 	std::vector<float> row0(batch_logits.begin(), batch_logits.begin() + V);
 	std::vector<float> row1(batch_logits.begin() + V, batch_logits.end());
@@ -798,12 +802,14 @@ void test_inkling2_cpu_steering()
 		cpu->reset_slot(0u);
 		const BatchItem bi{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 		assert(cpu->reserve_batch_kv_blocks(&bi, 1u) == 0);
-		cpu->set_scope_context(plan, nullptr);
+		auto *sc = cpu->scope_capability();
+		assert(sc != nullptr);
+		sc->set_scope_context(plan, nullptr);
 		assert(cpu->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0);
 		assert(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, static_cast<uint32_t>(prompt.size())) == 0);
 		logits_out.resize(V);
 		assert(cpu->final_norm_and_lm_head(static_cast<uint32_t>(prompt.size()), true, logits_out.data()) == 0);
-		cpu->set_scope_context(nullptr, nullptr);
+		sc->set_scope_context(nullptr, nullptr);
 	};
 
 	std::vector<float> base_l, steer_l, miss_l;
@@ -1063,13 +1069,15 @@ void test_round1_regressions()
 	steer_plan.steer_ops.push_back(sop);
 	const scope::ScopePlan *bplans_nullcap[2] = {&steer_plan, &dl_plan};
 	/* Explicitly pass nullptr for captures to test Major #2 */
-	cpu->set_scope_context_batched(bplans_nullcap, nullptr, 2u);
+	auto *cpu_scope = cpu->scope_capability();
+	CHECK(cpu_scope != nullptr, "ScopeCapability expected");
+	cpu_scope->set_scope_context_batched(bplans_nullcap, nullptr, 2u);
 	CHECK(cpu->set_ple_tokens_batched(items0, toks0, 2u) == 0, "set_ple_tokens_batched failed");
 	CHECK(cpu->embed_tokens(toks0, 2u) == 0, "embed 0 failed");
 	CHECK(cpu->run_layer_range_batched(0u, cfg.n_layers, items0, 2u) == 0, "run batched nullcap failed");
 	std::vector<float> logits_nullcap(2u * cfg.vocab_size);
 	CHECK(cpu->final_norm_and_lm_head(2u, false, logits_nullcap.data()) == 0, "head 0 failed");
-	cpu->set_scope_context(nullptr, nullptr);
+	cpu_scope->set_scope_context(nullptr, nullptr);
 
 	/* Compare slot 0 against unsteered baseline on slot 0 */
 	cpu->reset_slot(0u);

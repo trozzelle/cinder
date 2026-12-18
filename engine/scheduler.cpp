@@ -1873,10 +1873,14 @@ void DualGpuEngine::refresh_kv_pool_stats()
 			mcs.slots_per_layer = std::min(mcs.slots_per_layer, s.slots_per_layer);
 		}
 	};
-	if (primary_)
-		merge_moe(primary_->moe_cache_stats());
-	if (secondary_)
-		merge_moe(secondary_->moe_cache_stats());
+	if (primary_) {
+		if (const auto *mc = primary_->moe_cache_capability())
+			merge_moe(mc->moe_cache_stats());
+	}
+	if (secondary_) {
+		if (const auto *mc = secondary_->moe_cache_capability())
+			merge_moe(mc->moe_cache_stats());
+	}
 
 	std::lock_guard<std::mutex> lk(kv_stats_mu_);
 	cached_kv_stats_ = st;
@@ -2658,8 +2662,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 		if (auto_chunk) {
-			opts_.prefill_chunk =
-				clamp_auto_prefill_chunk(opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+			const auto *mc = primary_->moe_cache_capability();
+			opts_.prefill_chunk = clamp_auto_prefill_chunk(
+				opts_.prefill_chunk,
+				mc ? mc->max_grouped_moe_prefill_tokens() : 0u);
 		}
 		const uint32_t pchunk =
 			(opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
@@ -3601,8 +3607,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 		if (auto_chunk) {
-			opts_.prefill_chunk =
-				clamp_auto_prefill_chunk(opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+			const auto *mc = primary_->moe_cache_capability();
+			opts_.prefill_chunk = clamp_auto_prefill_chunk(
+				opts_.prefill_chunk,
+				mc ? mc->max_grouped_moe_prefill_tokens() : 0u);
 		}
 		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
@@ -3829,8 +3837,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 		if (auto_chunk) {
+			const auto *mc = primary_->moe_cache_capability();
 			opts_.prefill_chunk = clamp_auto_prefill_chunk(
-				opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+				opts_.prefill_chunk,
+				mc ? mc->max_grouped_moe_prefill_tokens() : 0u);
 			clamp_boundary_hidden_chunk();
 		}
 		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers,
@@ -4126,22 +4136,32 @@ int DualGpuEngine::load_lora(const std::string &name, const std::string &path, f
 		return rc;
 
 	const bool load_secondary = (secondary_ != nullptr && opts_.mode != ExecMode::Speculative);
+	LoraCapability *pri_lora = primary_->lora_capability();
+	if (!pri_lora) {
+		set_err(err, "runtime LoRA adapters are not supported on primary backend");
+		return -ENOTSUP;
+	}
+	LoraCapability *sec_lora = load_secondary ? secondary_->lora_capability() : nullptr;
+	if (load_secondary && !sec_lora) {
+		set_err(err, "runtime LoRA adapters are not supported on secondary backend");
+		return -ENOTSUP;
+	}
 	if (primary_->bind_thread() != 0) {
 		set_err(err, "primary backend bind_thread failed while loading LoRA");
 		return -EIO;
 	}
-	rc = primary_->load_lora_adapter(new_id, adapter, err);
+	rc = pri_lora->load_lora_adapter(new_id, adapter, err);
 	if (rc != 0)
 		return rc;
 	if (load_secondary) {
 		if (secondary_->bind_thread() != 0) {
-			primary_->unload_lora_adapter(new_id);
+			pri_lora->unload_lora_adapter(new_id);
 			set_err(err, "secondary backend bind_thread failed while loading LoRA");
 			return -EIO;
 		}
-		rc = secondary_->load_lora_adapter(new_id, adapter, err);
+		rc = sec_lora->load_lora_adapter(new_id, adapter, err);
 		if (rc != 0) {
-			primary_->unload_lora_adapter(new_id);
+			pri_lora->unload_lora_adapter(new_id);
 			return rc;
 		}
 	}
@@ -4168,9 +4188,9 @@ int DualGpuEngine::load_lora(const std::string &name, const std::string &path, f
 		std::lock_guard<std::mutex> lk(lora_mu_);
 		for (const RegisteredLora &r : lora_registry_) {
 			if (r.name == name) {
-				primary_->unload_lora_adapter(new_id);
-				if (load_secondary)
-					secondary_->unload_lora_adapter(new_id);
+				pri_lora->unload_lora_adapter(new_id);
+				if (sec_lora)
+					sec_lora->unload_lora_adapter(new_id);
 				set_err(err, "LoRA adapter '" + name + "' is already loaded");
 				return -EEXIST;
 			}
@@ -4207,11 +4227,15 @@ int DualGpuEngine::unload_lora(const std::string &name, std::string *err)
 		lora_generation_.fetch_add(1u, std::memory_order_acq_rel);
 	}
 	if (unload_now) {
-		if (primary_ && primary_->bind_thread() == 0)
-			primary_->unload_lora_adapter(unload_id);
+		if (primary_ && primary_->bind_thread() == 0) {
+			if (auto *pri_lora = primary_->lora_capability())
+				pri_lora->unload_lora_adapter(unload_id);
+		}
 		if (secondary_ && opts_.mode != ExecMode::Speculative &&
-		    secondary_->bind_thread() == 0)
-			secondary_->unload_lora_adapter(unload_id);
+		    secondary_->bind_thread() == 0) {
+			if (auto *sec_lora = secondary_->lora_capability())
+				sec_lora->unload_lora_adapter(unload_id);
+		}
 	}
 	return 0;
 }
@@ -4381,11 +4405,15 @@ void DualGpuEngine::sweep_draining_loras()
 			lora_generation_.fetch_add(1u, std::memory_order_acq_rel);
 	}
 	for (uint32_t id : to_unload) {
-		if (primary_ && primary_->bind_thread() == 0)
-			primary_->unload_lora_adapter(id);
+		if (primary_ && primary_->bind_thread() == 0) {
+			if (auto *pri_lora = primary_->lora_capability())
+				pri_lora->unload_lora_adapter(id);
+		}
 		if (secondary_ && opts_.mode != ExecMode::Speculative &&
-		    secondary_->bind_thread() == 0)
-			secondary_->unload_lora_adapter(id);
+		    secondary_->bind_thread() == 0) {
+			if (auto *sec_lora = secondary_->lora_capability())
+				sec_lora->unload_lora_adapter(id);
+		}
 	}
 }
 

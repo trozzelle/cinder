@@ -6745,10 +6745,6 @@ public:
 	{
 		return inner_->max_buffer_length();
 	}
-	uint32_t max_grouped_moe_prefill_tokens() const override
-	{
-		return inner_->max_grouped_moe_prefill_tokens();
-	}
 	int load_model(const ModelStore &store, const ModelConfig &cfg, uint32_t layer_start,
 	               uint32_t layer_end, bool load_embed, bool load_head,
 	               const ExpertSlice &slice) override
@@ -6795,10 +6791,6 @@ public:
 	KvPoolStats kv_pool_stats() const override
 	{
 		return inner_->kv_pool_stats();
-	}
-	MoeCacheStats moe_cache_stats() const override
-	{
-		return inner_->moe_cache_stats();
 	}
 	bool is_portable_pure_kv() const override
 	{
@@ -7045,26 +7037,6 @@ public:
 	{
 		inner_->prepare_head_screen(reserve_bytes);
 	}
-	void set_scope_context(const scope::ScopePlan *plan,
-	                       scope::ScopeStepCapture *capture) override
-	{
-		inner_->set_scope_context(plan, capture);
-	}
-	void set_scope_context_batched(const scope::ScopePlan *const *plans,
-	                               scope::ScopeStepCapture *const *captures,
-	                               uint32_t n_items) override
-	{
-		inner_->set_scope_context_batched(plans, captures, n_items);
-	}
-	int collapse_hc_hidden(const float *res_rows, uint32_t n_rows, float *d_model_out) override
-	{
-		return inner_->collapse_hc_hidden(res_rows, n_rows, d_model_out);
-	}
-	int project_hidden_to_logits(const float *d_model_rows, uint32_t n_rows,
-	                             float *logits_out) override
-	{
-		return inner_->project_hidden_to_logits(d_model_rows, n_rows, logits_out);
-	}
 	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
 	{
 		return inner_->set_hidden_tap_layers(layer_ids);
@@ -7073,18 +7045,21 @@ public:
 	{
 		return inner_->sidecar_drafter_host();
 	}
-	int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
-	                      std::string *err) override
+	ScopeCapability *scope_capability() override
 	{
-		return inner_->load_lora_adapter(adapter_id, adapter, err);
+		return inner_->scope_capability();
 	}
-	void unload_lora_adapter(uint32_t adapter_id) override
+	LoraCapability *lora_capability() override
 	{
-		inner_->unload_lora_adapter(adapter_id);
+		return inner_->lora_capability();
 	}
-	int set_active_loras(const ActiveLoraBinding *bindings, size_t count) override
+	MoeCacheCapability *moe_cache_capability() override
 	{
-		return inner_->set_active_loras(bindings, count);
+		return inner_->moe_cache_capability();
+	}
+	const MoeCacheCapability *moe_cache_capability() const override
+	{
+		return inner_->moe_cache_capability();
 	}
 
 private:

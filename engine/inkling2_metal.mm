@@ -289,7 +289,8 @@ struct Pass {
 	uint32_t row0 = 0u; /* first row of the hidden / final-block buffers this pass owns */
 };
 
-class Inkling2MetalBackend final : public ComputeBackend {
+class Inkling2MetalBackend final : public ComputeBackend, private ScopeCapability
+{
 public:
 	Inkling2MetalBackend() = default;
 
@@ -334,6 +335,11 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Metal; }
 	std::string device_name() const override { return device_name_; }
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
 	uint64_t recommended_working_set_bytes() const override
 	{
 		return rt_.recommended_max_working_set_bytes();

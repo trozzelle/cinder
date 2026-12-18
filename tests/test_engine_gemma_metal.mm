@@ -377,8 +377,9 @@ void expect_projection_parity(const char *label, const ModelStore &store, const 
 	auto project = [&](auto make, const ModelConfig &c, std::vector<float> &out) {
 		auto be = make();
 		out.assign(static_cast<size_t>(kRows) * V, 0.0f);
-		return be->load_model(store, c, 0u, c.n_layers, true, true) == 0 &&
-		       be->project_hidden_to_logits(rows.data(), kRows, out.data()) == 0;
+		auto *sc = be->scope_capability();
+		return sc != nullptr && be->load_model(store, c, 0u, c.n_layers, true, true) == 0 &&
+		       sc->project_hidden_to_logits(rows.data(), kRows, out.data()) == 0;
 	};
 	std::vector<float> pc, pm;
 	CHECK(project([] { return create_cpu_backend(); }, cfg, pc) &&

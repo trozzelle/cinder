@@ -742,7 +742,12 @@ struct HipLayerState {
 /* HipBackend implementation                                                  */
 /* -------------------------------------------------------------------------- */
 
-class HipBackend final : public ComputeBackend, private DeviceStateAdapter {
+class HipBackend final : public ComputeBackend,
+			 private DeviceStateAdapter,
+			 private ScopeCapability,
+			 private LoraCapability,
+			 private MoeCacheCapability
+{
 	struct HipScopeLayerCtx {
 		bool                 want_reads   = false;
 		bool                 want_routing = false;
@@ -844,6 +849,23 @@ public:
 	std::string device_name() const override
 	{
 		return rt_.device_name();
+	}
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
+	LoraCapability *lora_capability() override
+	{
+		return this;
+	}
+	MoeCacheCapability *moe_cache_capability() override
+	{
+		return this;
+	}
+	const MoeCacheCapability *moe_cache_capability() const override
+	{
+		return this;
 	}
 	uint64_t total_vram_bytes() const override
 	{
@@ -2383,6 +2405,67 @@ public:
 		return slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[slot_id] : 0;
 	}
 
+	struct HipSlotBatchSpec {
+		uint32_t slot_id = 0u;
+		uint32_t pos = 0u;
+		uint32_t n_tokens = 0u;
+		const uint32_t *batch_slots = nullptr;
+		const uint32_t *batch_positions = nullptr;
+		uint32_t n_items = 0u;
+		bool verify_batched = false;
+
+		bool is_batched() const
+		{
+			return batch_slots != nullptr;
+		}
+
+		static HipSlotBatchSpec single(uint32_t slot_id, uint32_t pos, uint32_t n_tokens)
+		{
+			return HipSlotBatchSpec{slot_id, pos, n_tokens, nullptr,
+			                        nullptr, 0u,  false};
+		}
+
+		static HipSlotBatchSpec batched(const uint32_t *slots, const uint32_t *positions,
+		                                uint32_t n_items, bool verify_batched)
+		{
+			return HipSlotBatchSpec{0u,        0u,      n_items,       slots,
+			                        positions, n_items, verify_batched};
+		}
+	};
+
+	static uint32_t batched_n_tokens_for_guard(const HipSlotBatchSpec &spec)
+	{
+		if (!spec.is_batched())
+			return spec.n_tokens;
+		if (spec.n_items == 0u)
+			return 0u;
+		uint32_t max_run = 1u;
+		uint32_t cur_run = 1u;
+		for (uint32_t i = 1u; i < spec.n_items; i++) {
+			if (spec.batch_slots[i] == spec.batch_slots[i - 1u]) {
+				cur_run++;
+				if (cur_run > max_run)
+					max_run = cur_run;
+			} else {
+				cur_run = 1u;
+			}
+		}
+		return max_run;
+	}
+
+	int ensure_writable_spec_kv_blocks(const HipSlotBatchSpec &spec)
+	{
+		if (!spec.is_batched())
+			return state_coord_.ensure_writable_slot_blocks(spec.slot_id, spec.pos,
+			                                                spec.n_tokens);
+		std::vector<BatchItem> items(spec.n_items);
+		for (uint32_t i = 0u; i < spec.n_items; i++) {
+			items[i].slot_id = spec.batch_slots[i];
+			items[i].pos = spec.batch_positions[i];
+		}
+		return state_coord_.ensure_writable_batch_blocks(items.data(), spec.n_items);
+	}
+
 	int run_layer_range_slot(uint32_t layer_start,
 				 uint32_t layer_end,
 				 uint32_t slot_id,
@@ -2402,14 +2485,9 @@ public:
 			if (ds.second.n_tokens > n_tokens)
 				return -EINVAL;
 		}
-		if (experts_only_ || layer_start < layer_start_ || layer_end > layer_end_ ||
-		    layer_start > layer_end || n_tokens == 0u || slot_id >= max_slots_)
-			return -EINVAL;
-		if (states_.size() != layers_.size())
+		if (experts_only_ || slot_id >= max_slots_ || n_tokens == 0u)
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
-			return -EINVAL;
-		if (scratch_tokens_ < n_tokens || !hidden_buf_)
 			return -EINVAL;
 		const uint32_t max_hd = cfg_.uses_mla() ? cfg_.head_dim : cfg_.max_head_dim();
 		const uint32_t max_dff = (max_d_ff_ > 0u) ? max_d_ff_ : cfg_.max_d_ff();
@@ -2420,48 +2498,22 @@ public:
 		    static_cast<uint64_t>(n_tokens) * cfg_.n_heads * max_hd >
 		            std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
-		if (has_gemma4_ple_ && !scope_disable_lookup_slot() &&
-		    gemma4_ple_tokens_ != n_tokens)
-			return -EINVAL;
-		if (layer_start == layer_end)
-			return 0;
 
 		if (cfg_.is_bidirectional()) {
+			if (layer_start < layer_start_ || layer_end > layer_end_ ||
+			    layer_start > layer_end || states_.size() != layers_.size() ||
+			    scratch_tokens_ < n_tokens || !hidden_buf_)
+				return -EINVAL;
+			if (layer_start == layer_end)
+				return 0;
 			if (pos != 0u)
 				return -EINVAL;
 			h_nextn_tokens_ = 0u;
 			return run_bidir_layers_hip(layer_start, layer_end, n_tokens);
 		}
 
-		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, n_tokens);
-		    swa_rc != 0)
-			return swa_rc;
-
-		if (state_coord_.has_paged_kv() && range_has_full_attn(layer_start, layer_end)) {
-			int erc = state_coord_.ensure_writable_slot_blocks(slot_id, pos, n_tokens);
-			if (erc != 0)
-				return erc;
-			erc = sync_block_tables();
-			if (erc != 0)
-				return erc;
-		}
-
-		const bool want_scope = scope_active_for_step(n_tokens, /*batched=*/false);
-		if (want_scope)
-			scope_prepare_step(n_tokens, /*batched=*/false);
-		h_nextn_tokens_ = 0u;
-		bool tap_capture = false;
-		int  trc         = d2_tap_begin(layer_start, layer_end, slot_id, pos, n_tokens, tap_capture);
-		if (trc != 0)
-			return trc;
-		if (!want_scope && !tap_capture && pending_mrope_tokens_ == 0u &&
-		    pending_bidir_tokens_ == 0u && pending_deepstack_.empty() &&
-		    graph_decode_eligible(layer_start, layer_end, n_tokens))
-			return run_layers_graphed(layer_start, layer_end, slot_id, pos);
-		trc = run_layer_loop(layer_start, layer_end, pos, n_tokens, slot_id, nullptr, want_scope, tap_capture);
-		if (trc == 0 && tap_capture)
-			d2_stage_rows_ = n_tokens;
-		return trc;
+		return run_layer_range_impl(layer_start, layer_end,
+		                            HipSlotBatchSpec::single(slot_id, pos, n_tokens));
 	}
 
 	int run_layer_range_batched(uint32_t layer_start,
@@ -2469,8 +2521,8 @@ public:
 				    const BatchItem *items,
 				    uint32_t n_items) override
 	{
-		return run_layer_range_batched_impl(layer_start, layer_end, items, n_items,
-						    /*allow_verify_runs=*/false);
+		return run_layer_range_batched_entry(layer_start, layer_end, items, n_items,
+		                                     /*allow_verify_runs=*/false);
 	}
 
 	int run_layer_range_verify_batched(uint32_t layer_start,
@@ -2478,23 +2530,18 @@ public:
 					   const BatchItem *items,
 					   uint32_t n_items) override
 	{
-		return run_layer_range_batched_impl(layer_start, layer_end, items, n_items,
-						    /*allow_verify_runs=*/true);
+		return run_layer_range_batched_entry(layer_start, layer_end, items, n_items,
+		                                     /*allow_verify_runs=*/true);
 	}
 
-	int run_layer_range_batched_impl(uint32_t layer_start,
-					 uint32_t layer_end,
-					 const BatchItem *items,
-					 uint32_t n_items,
-					 bool allow_verify_runs)
+	int run_layer_range_batched_entry(uint32_t layer_start, uint32_t layer_end,
+	                                  const BatchItem *items, uint32_t n_items,
+	                                  bool allow_verify_runs)
 	{
 		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
-		if (experts_only_ || layer_start < layer_start_ || layer_end > layer_end_ ||
-		    layer_start > layer_end)
-			return -EINVAL;
-		if (states_.size() != layers_.size() || max_slots_ == 0u || max_seq_len_ == 0u)
+		if (experts_only_ || max_slots_ == 0u || max_seq_len_ == 0u)
 			return -EINVAL;
 		bool has_repeated = false;
 		int vrc = allow_verify_runs
@@ -2505,77 +2552,108 @@ public:
 			return vrc;
 		if (has_repeated && !model_supports_verify_batched(cfg_))
 			return -ENOTSUP;
-		if (scratch_tokens_ < n_items || !hidden_buf_)
-			return -EINVAL;
-		if (has_gemma4_ple_ && !scope_gemma4_ple_all_disabled(n_items, true) &&
-		    gemma4_ple_tokens_ != n_items)
-			return -EINVAL;
-		if (layer_start == layer_end)
-			return 0;
-
-		const uint32_t max_slot_run = verify_batch_max_slot_run(items, n_items);
-		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, max_slot_run);
-		    swa_rc != 0)
-			return swa_rc;
-
-		const bool need_paged = state_coord_.has_paged_kv() && range_has_full_attn(layer_start, layer_end);
-		if (need_paged) {
-			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
-			if (erc != 0)
-				return erc;
-		}
-
-		const bool want_scope = scope_active_for_step(n_items, /*batched=*/true);
-		if (want_scope)
-			scope_prepare_step(n_items, /*batched=*/true);
-
-		/* A single item is a single-token decode: it replays as a graph like run_layer_range_slot does. */
-		if (!want_scope && n_items == 1u && graph_decode_eligible(layer_start, layer_end, 1u, /*batched=*/true)) {
-			if (need_paged) {
-				int src = sync_block_tables();
-				if (src != 0)
-					return src;
-			}
-			h_nextn_tokens_ = 0u;
-			return run_layers_graphed(layer_start, layer_end, items[0].slot_id, items[0].pos);
-		}
 
 		std::vector<uint32_t> slot_ids(n_items);
 		std::vector<uint32_t> positions(n_items);
 		for (uint32_t i = 0u; i < n_items; i++) {
-			slot_ids[i]  = items[i].slot_id;
+			slot_ids[i] = items[i].slot_id;
 			positions[i] = items[i].pos;
 		}
+		return run_layer_range_impl(layer_start, layer_end,
+		                            HipSlotBatchSpec::batched(slot_ids.data(),
+		                                                      positions.data(), n_items,
+		                                                      allow_verify_runs));
+	}
 
-		int rc = upload_batch_meta(slot_ids.data(), positions.data(), n_items);
-		if (rc != 0)
-			return rc;
+	int run_layer_range_impl(uint32_t layer_start, uint32_t layer_end,
+	                         const HipSlotBatchSpec &spec)
+	{
+		const bool batched = spec.is_batched();
+		const uint32_t n_tokens = batched ? spec.n_items : spec.n_tokens;
+		if (experts_only_ || layer_start < layer_start_ || layer_end > layer_end_ ||
+		    layer_start > layer_end || n_tokens == 0u)
+			return -EINVAL;
+		if (states_.size() != layers_.size() || max_slots_ == 0u || max_seq_len_ == 0u)
+			return -EINVAL;
+		if (scratch_tokens_ < n_tokens || !hidden_buf_)
+			return -EINVAL;
+		if (has_gemma4_ple_ &&
+		    !(batched ? scope_gemma4_ple_all_disabled(n_tokens, true)
+		              : scope_disable_lookup_slot()) &&
+		    gemma4_ple_tokens_ != n_tokens)
+			return -EINVAL;
+		if (layer_start == layer_end)
+			return 0;
+
+		const uint32_t swa_tokens = batched ? batched_n_tokens_for_guard(spec) : n_tokens;
+		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, swa_tokens);
+		    swa_rc != 0)
+			return swa_rc;
+
+		const bool need_paged =
+			state_coord_.has_paged_kv() && range_has_full_attn(layer_start, layer_end);
 		if (need_paged) {
-			rc = sync_block_tables();
-			if (rc != 0)
-				return rc;
-		}
-
-		h_nextn_tokens_ = 0u;
-		bool pre_attn_norm_done = false;
-		for (uint32_t l = layer_start; l < layer_end; l++) {
-			const size_t idx = l - layer_start_;
-			const auto &lw   = layers_[idx];
-			auto &st         = states_[idx];
-
-			if (want_scope) {
-				rc = run_instrumented_layer(l, lw, st, 0u, n_items, 0u, slot_ids.data(),
-							    positions.data(), nullptr, true, /*batched=*/true);
-			} else {
-				void *next_norm_w = next_layer_fused_norm_w(l, layer_end, lw);
-				rc = run_full_layer_impl(lw, st, 0u, n_items, 0u, slot_ids.data(), positions.data(),
-							 false, nullptr, nullptr, pre_attn_norm_done, next_norm_w);
-				pre_attn_norm_done = (next_norm_w != nullptr);
+			int erc = ensure_writable_spec_kv_blocks(spec);
+			if (erc != 0)
+				return erc;
+			if (!batched) {
+				erc = sync_block_tables();
+				if (erc != 0)
+					return erc;
 			}
+		}
+
+		const bool want_scope = scope_active_for_step(n_tokens, batched);
+		if (want_scope)
+			scope_prepare_step(n_tokens, batched);
+		h_nextn_tokens_ = 0u;
+
+		bool tap_capture = false;
+		if (!batched) {
+			int trc = d2_tap_begin(layer_start, layer_end, spec.slot_id, spec.pos,
+			                       n_tokens, tap_capture);
+			if (trc != 0)
+				return trc;
+		}
+
+		const bool can_graph =
+			!want_scope &&
+			(batched ? (n_tokens == 1u &&
+		                    graph_decode_eligible(layer_start, layer_end, 1u,
+		                                          /*batched=*/true))
+		                 : (!tap_capture && pending_mrope_tokens_ == 0u &&
+		                    pending_bidir_tokens_ == 0u && pending_deepstack_.empty() &&
+		                    graph_decode_eligible(layer_start, layer_end, n_tokens)));
+		if (can_graph) {
+			if (batched && need_paged) {
+				int src = sync_block_tables();
+				if (src != 0)
+					return src;
+			}
+			const uint32_t g_slot = batched ? spec.batch_slots[0] : spec.slot_id;
+			const uint32_t g_pos = batched ? spec.batch_positions[0] : spec.pos;
+			return run_layers_graphed(layer_start, layer_end, g_slot, g_pos);
+		}
+
+		if (batched) {
+			int rc =
+				upload_batch_meta(spec.batch_slots, spec.batch_positions, n_tokens);
 			if (rc != 0)
 				return rc;
+			if (need_paged) {
+				rc = sync_block_tables();
+				if (rc != 0)
+					return rc;
+			}
 		}
-		return 0;
+
+		const int trc = run_layer_loop(layer_start, layer_end, batched ? 0u : spec.pos,
+		                               n_tokens, batched ? 0u : spec.slot_id, nullptr,
+		                               want_scope, tap_capture, spec.batch_slots,
+		                               spec.batch_positions, batched);
+		if (trc == 0 && tap_capture)
+			d2_stage_rows_ = n_tokens;
+		return trc;
 	}
 
 	int prepare_lm_head_input(uint32_t n_tokens,
@@ -6994,8 +7072,7 @@ private:
 		   unsigned int shared_bytes,
 		   Args... args) const
 	{
-		void *params[] = { const_cast<void *>(static_cast<const void *>(&args))... };
-		return launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, shared_bytes, params);
+		return launch3d(fn, gx, gy, 1u, bx, shared_bytes, args...);
 	}
 
 	template <typename... Args>
@@ -7004,8 +7081,14 @@ private:
 		     unsigned int shared_bytes,
 		     Args... args) const
 	{
-		void *params[] = { const_cast<void *>(static_cast<const void *>(&args))... };
-		return launch_kernel(fn, gx, gy, gz, bx, 1u, 1u, shared_bytes, params);
+		if constexpr (sizeof...(Args) == 0) {
+			return launch_kernel(fn, gx, gy, gz, bx, 1u, 1u, shared_bytes, nullptr);
+		} else {
+			static_assert((is_hip_kernel_arg_v<Args> && ...),
+			              "HIP kernel arguments must be trivially copyable");
+			void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
+			return launch_kernel(fn, gx, gy, gz, bx, 1u, 1u, shared_bytes, params);
+		}
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -7113,14 +7196,11 @@ private:
 		return fn_add_res_rmsnorm_ ? nlw.attn_norm_w : nullptr;
 	}
 
-	int run_layer_loop(uint32_t layer_start,
-			   uint32_t layer_end,
-			   uint32_t pos,
-			   uint32_t n_tokens,
-			   uint32_t slot_id,
-			   const GraphDecodeStep *ind,
-			   bool capture_scope = false,
-			   bool capture_taps = false)
+	int run_layer_loop(uint32_t layer_start, uint32_t layer_end, uint32_t pos,
+	                   uint32_t n_tokens, uint32_t slot_id, const GraphDecodeStep *ind,
+	                   bool capture_scope = false, bool capture_taps = false,
+	                   const uint32_t *batch_slots = nullptr,
+	                   const uint32_t *batch_positions = nullptr, bool batched = false)
 	{
 		int rc = 0;
 		bool pre_attn_norm_done = false;
@@ -7129,23 +7209,26 @@ private:
 			d2_tap_mixed_live_ = capture_taps && cfg_.has_mhc();
 			d2_tap_run_layer_  = l;
 			if (capture_scope) {
-				rc = run_instrumented_layer(l, layers_[idx], states_[idx], pos, n_tokens, slot_id,
-							    nullptr, nullptr, ind, /*capture_scope=*/true,
-							    /*batched=*/false);
+				rc = run_instrumented_layer(l, layers_[idx], states_[idx], pos,
+				                            n_tokens, slot_id, batch_slots,
+				                            batch_positions, ind,
+				                            /*capture_scope=*/true, batched);
 				pre_attn_norm_done = false;
 			} else {
 				/* A DeepStack residual lands after the layer, so the next layer's fused norm cannot be reused. */
-				void *next_norm_w = pending_deepstack_.count(l) != 0u
-							    ? nullptr
-							    : next_layer_fused_norm_w(l, layer_end, layers_[idx]);
-				rc = run_full_layer_impl(layers_[idx], states_[idx], pos, n_tokens, slot_id,
-							 nullptr, nullptr, false, ind, nullptr,
-							 pre_attn_norm_done, next_norm_w);
+				void *next_norm_w = (!batched && pending_deepstack_.count(l) != 0u)
+				                            ? nullptr
+				                            : next_layer_fused_norm_w(l, layer_end,
+				                                                      layers_[idx]);
+				rc = run_full_layer_impl(layers_[idx], states_[idx], pos, n_tokens,
+				                         slot_id, batch_slots, batch_positions,
+				                         false, ind, nullptr, pre_attn_norm_done,
+				                         next_norm_w);
 				pre_attn_norm_done = (next_norm_w != nullptr);
 			}
 			if (rc != 0)
 				break;
-			if (!capture_scope && !pending_deepstack_.empty()) {
+			if (!batched && !capture_scope && !pending_deepstack_.empty()) {
 				rc = apply_deepstack(l, n_tokens);
 				if (rc != 0)
 					break;
@@ -10301,8 +10384,7 @@ private:
 		if (count == 0u)
 			return 0;
 		const unsigned int blocks = (count + 255u) / 256u;
-		void *params[] = { &dst, &count };
-		return launch_kernel(fn_zero_f32_, blocks, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		return launch(fn_zero_f32_, blocks, 1u, 256u, 0u, dst, count);
 	}
 
 	int launch_concat_2d(void *a, void *b, void *out,
@@ -10311,9 +10393,8 @@ private:
 		const uint32_t total = n_rows * (dim_a + dim_b);
 		if (total == 0u)
 			return 0;
-		void *params[] = { &a, &b, &out, &n_rows, &dim_a, &dim_b };
-		return launch_kernel(fn_concat_2d_, (total + 255u) / 256u, 1u, 1u,
-				     256u, 1u, 1u, 0u, params);
+		return launch(fn_concat_2d_, (total + 255u) / 256u, 1u, 256u, 0u, a, b, out, n_rows,
+		              dim_a, dim_b);
 	}
 
 	int launch_pack_f16(void *src_f32, void *dst_f16_base, uint64_t half_offset, uint32_t count) const
@@ -10337,8 +10418,8 @@ private:
 		if (count == 0u)
 			return 0;
 		const unsigned int blocks = (count + 255u) / 256u;
-		void *params[] = { &src_f16_base, &dst_f32, &half_offset, &count };
-		return launch_kernel(fn_add_f16_, blocks, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		return launch(fn_add_f16_, blocks, 1u, 256u, 0u, src_f16_base, dst_f32, half_offset,
+		              count);
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -10352,9 +10433,8 @@ private:
 		const uint32_t total = n_tokens * hc * d;
 		if (total == 0u)
 			return 0;
-		void *params[] = { &emb, &res_hc, &n_tokens, &hc, &d };
-		return launch_kernel(fn_mhc_broadcast_, (total + 255u) / 256u, 1u, 1u,
-				     256u, 1u, 1u, 0u, params);
+		return launch(fn_mhc_broadcast_, (total + 255u) / 256u, 1u, 256u, 0u, emb, res_hc,
+		              n_tokens, hc, d);
 	}
 
 	int launch_mhc_rmsnorm(void *res_hc, uint32_t x_elem_offset,
@@ -10364,9 +10444,8 @@ private:
 		uint32_t d   = cfg_.d_model;
 		float    eps = cfg_.rms_eps;
 		const unsigned int block = (d <= 128u) ? 128u : 256u;
-		void *params[] = { &res_hc, &w_norm, &xn, &n_tokens, &hc, &d, &eps, &x_elem_offset };
-		return launch_kernel(fn_mhc_rmsnorm_, n_tokens * hc, 1u, 1u,
-				     block, 1u, 1u, 0u, params);
+		return launch(fn_mhc_rmsnorm_, n_tokens * hc, 1u, block, 0u, res_hc, w_norm, xn,
+		              n_tokens, hc, d, eps, x_elem_offset);
 	}
 
 	int launch_mhc_mean_collapse(void *res_hc, void *out, uint32_t n_tokens) const
@@ -10376,9 +10455,8 @@ private:
 		const uint32_t total = n_tokens * d;
 		if (total == 0u)
 			return 0;
-		void *params[] = { &res_hc, &out, &n_tokens, &hc, &d };
-		return launch_kernel(fn_mhc_mean_collapse_, (total + 255u) / 256u, 1u, 1u,
-				     256u, 1u, 1u, 0u, params);
+		return launch(fn_mhc_mean_collapse_, (total + 255u) / 256u, 1u, 256u, 0u, res_hc,
+		              out, n_tokens, hc, d);
 	}
 
 	int run_mhc_pre_mix(void *res_hc,
@@ -10405,9 +10483,8 @@ private:
 			void *lo_p     = mhc_lo_buf_;
 			void *inj_p    = inject_out ? inject_out : dummy_buf_;
 			const uint32_t total = n_tokens * (lr + hc_mult);
-			void *params[] = { &fused_p, &lo_p, &inj_p, &n_tokens, &lr, &hc_mult, &is_fused, &has_inj };
-			rc = launch_kernel(fn_mhc_scale_silu_, (total + 255u) / 256u, 1u, 1u,
-					   256u, 1u, 1u, 0u, params);
+			rc = launch(fn_mhc_scale_silu_, (total + 255u) / 256u, 1u, 256u, 0u,
+			            fused_p, lo_p, inj_p, n_tokens, lr, hc_mult, is_fused, has_inj);
 			if (rc != 0)
 				return rc;
 		} else {
@@ -10423,9 +10500,8 @@ private:
 			void *lo_p    = mhc_lo_buf_;
 			void *inj_p   = (has_inj != 0u) ? inject_out : dummy_buf_;
 			const uint32_t total = n_tokens * (lr + (has_inj != 0u ? hc_mult : 0u));
-			void *params[] = { &fused_p, &lo_p, &inj_p, &n_tokens, &lr, &hc_mult, &is_fused, &has_inj };
-			rc = launch_kernel(fn_mhc_scale_silu_, (total + 255u) / 256u, 1u, 1u,
-					   256u, 1u, 1u, 0u, params);
+			rc = launch(fn_mhc_scale_silu_, (total + 255u) / 256u, 1u, 256u, 0u,
+			            fused_p, lo_p, inj_p, n_tokens, lr, hc_mult, is_fused, has_inj);
 			if (rc != 0)
 				return rc;
 		}
@@ -10438,9 +10514,8 @@ private:
 		void    *gate_p = mhc_gate_buf_;
 		uint32_t d      = cfg_.d_model;
 		const uint32_t total = n_tokens * d;
-		void *params[] = { &xn_p, &gate_p, &mixed_out, &n_tokens, &hc_mult, &d };
-		return launch_kernel(fn_mhc_mix_gated_, (total + 255u) / 256u, 1u, 1u,
-				     256u, 1u, 1u, 0u, params);
+		return launch(fn_mhc_mix_gated_, (total + 255u) / 256u, 1u, 256u, 0u, xn_p, gate_p,
+		              mixed_out, n_tokens, hc_mult, d);
 	}
 
 	int run_mhc_post_combine(void *res_hc, void *block_out, void *inject, uint32_t n_tokens) const
@@ -10450,9 +10525,8 @@ private:
 		const uint32_t total = n_tokens * hc * d;
 		if (total == 0u)
 			return 0;
-		void *params[] = { &res_hc, &block_out, &inject, &n_tokens, &hc, &d };
-		return launch_kernel(fn_mhc_post_combine_, (total + 255u) / 256u, 1u, 1u,
-				     256u, 1u, 1u, 0u, params);
+		return launch(fn_mhc_post_combine_, (total + 255u) / 256u, 1u, 256u, 0u, res_hc,
+		              block_out, inject, n_tokens, hc, d);
 	}
 
 	int run_ple_block_range(const HipLayerWeights &lw, HipLayerState &st,
@@ -12749,11 +12823,10 @@ private:
 		uint32_t sigmoid = cfg_.moe_router_sigmoid ? 1u : 0u;
 
 		void *per_exp_scale = lw.moe_per_expert_scale;
-		void *params[] = {&logits,       &ids,    &wts,    &n_tokens,           &n_exp,
-		                  &top_k,        &norm_w, &wscale, &softmax_after_topk, &sigmoid,
-		                  &per_exp_scale};
 		const unsigned int sh = align16_u32(static_cast<size_t>(n_exp) * sizeof(float));
-		return launch_kernel(fn_moe_router_, n_tokens, 1u, 1u, 128u, 1u, 1u, sh, params);
+		return launch(fn_moe_router_, n_tokens, 1u, 128u, sh, logits, ids, wts, n_tokens,
+		              n_exp, top_k, norm_w, wscale, softmax_after_topk, sigmoid,
+		              per_exp_scale);
 	}
 
 	int run_moe_router_logits_and_topk(const HipLayerWeights &lw, void *router_in,
@@ -13346,8 +13419,8 @@ private:
 					rc = launch(fn_moe_scale_rows_,
 					            static_cast<unsigned int>((sc_tot + 255ull) /
 					                                      256ull),
-					            1u, 256u, 0u, moe_lim_x_buf_, wts, nullptr, 0u,
-					            cc, d);
+					            1u, 256u, 0u, moe_lim_x_buf_, wts,
+					            static_cast<void *>(nullptr), 0u, cc, d);
 				}
 				if (non_gated) {
 					/* 2-matrix ReLU^2 expert: down(relu2(up(x) + bias)) */
@@ -13548,11 +13621,8 @@ private:
 			void *slot    = moe_tok_slot_map_buf_;
 			void *tiles   = moe_tile_map_buf_;
 			void *count   = moe_tile_count_buf_;
-			void *params[] = {
-				&ids, &offsets, &sorted, &slot, &tiles, &count,
-				&n_tokens, &top_k, &exp_start, &exp_end
-			};
-			int rc = launch_kernel(fn_moe_group_, 1u, 1u, 1u, 256u, 1u, 1u, 0u, params);
+			int rc = launch(fn_moe_group_, 1u, 1u, 256u, 0u, ids, offsets, sorted, slot,
+			                tiles, count, n_tokens, top_k, exp_start, exp_end);
 			if (rc != 0)
 				return rc;
 		}
@@ -13563,8 +13633,8 @@ private:
 			void *sorted  = moe_sorted_tok_idx_buf_;
 			void *offsets = moe_expert_offsets_buf_;
 			void *sorted_x = moe_sorted_x_buf_;
-			void *params[] = { &x, &sorted, &offsets, &sorted_x, &n_local, &d_model };
-			int rc = launch_kernel(fn_moe_gather_, n_slots, 1u, 1u, 256u, 1u, 1u, 0u, params);
+			int rc = launch(fn_moe_gather_, n_slots, 1u, 256u, 0u, x, sorted, offsets,
+			                sorted_x, n_local, d_model);
 			if (rc != 0)
 				return rc;
 		}
@@ -13576,9 +13646,8 @@ private:
 			void *weights = moe_exp_weights_buf_;
 			void *sw = moe_sorted_weights_buf_;
 			uint32_t ns = n_slots;
-			void *sp[] = {&slot_map, &weights, &sw, &ns};
-			int rc = launch_kernel(fn_moe_scatter_weights_, (n_slots + 255u) / 256u, 1u,
-			                       1u, 256u, 1u, 1u, 0u, sp);
+			int rc = launch(fn_moe_scatter_weights_, (n_slots + 255u) / 256u, 1u, 256u,
+			                0u, slot_map, weights, sw, ns);
 			if (rc != 0)
 				return rc;
 			const uint64_t sc_tot =
@@ -13632,9 +13701,8 @@ private:
 				cfg_.moe_scale_input ? moe_ones_weights_buf_ : moe_exp_weights_buf_;
 			void    *sw       = moe_sorted_weights_buf_;
 			uint32_t ns       = n_slots;
-			void    *sp[]     = { &slot_map, &weights, &sw, &ns };
-			rc = launch_kernel(fn_moe_scatter_weights_, (n_slots + 255u) / 256u, 1u, 1u,
-					   256u, 1u, 1u, 0u, sp);
+			rc = launch(fn_moe_scatter_weights_, (n_slots + 255u) / 256u, 1u, 256u, 0u,
+			            slot_map, weights, sw, ns);
 			if (rc != 0)
 				return rc;
 			l3_ctx.acc_i32              = moe_acc_i32_slab_.ptr;
@@ -13663,13 +13731,11 @@ private:
 			void *ovf = moe_ovf_log_slab_.ptr;
 			void *cnt = moe_ovf_count_slab_.ptr;
 			void *out = out_buf;
-			void *cp[] = { &acc, &ovf, &cnt, &out, &n_tokens, &d_model };
-			rc = launch_kernel(fn_moe_combine_i32_, (d_model + 255u) / 256u, n_tokens, 1u,
-					   256u, 1u, 1u, 0u, cp);
+			rc = launch(fn_moe_combine_i32_, (d_model + 255u) / 256u, n_tokens, 256u,
+			            0u, acc, ovf, cnt, out, n_tokens, d_model);
 			if (rc != 0)
 				return rc;
-			void *rp[] = { &cnt };
-			rc = launch_kernel(fn_moe_reset_ovf_, 1u, 1u, 1u, 32u, 1u, 1u, 0u, rp);
+			rc = launch(fn_moe_reset_ovf_, 1u, 1u, 32u, 0u, cnt);
 			if (rc != 0)
 				return rc;
 			/* Clean again only now: combine zeroed acc_i32 and the reset zeroed ovf_count. */
@@ -13682,9 +13748,8 @@ private:
 		void *slot       = moe_tok_slot_map_buf_;
 		void *weights = cfg_.moe_scale_input ? moe_ones_weights_buf_ : moe_exp_weights_buf_;
 		void *out        = out_buf;
-		void *params[]   = { &sorted_out, &slot, &weights, &out, &n_tokens, &d_model, &top_k };
-		return launch_kernel(fn_moe_ungroup_, (d_model + 255u) / 256u, n_tokens, 1u,
-				     256u, 1u, 1u, 0u, params);
+		return launch(fn_moe_ungroup_, (d_model + 255u) / 256u, n_tokens, 256u, 0u,
+		              sorted_out, slot, weights, out, n_tokens, d_model, top_k);
 	}
 
 	int run_shared_expert_add(const HipLayerWeights &lw, uint32_t n_tokens, void *moe_out,
@@ -13726,11 +13791,11 @@ private:
 				if (cfg_.swiglu_limit > 0.0f) {
 					/* DeepSeek-family activation limit: silu(min(gate, L)) * clamp(up, -L, L) */
 					float limit = cfg_.swiglu_limit;
-					void *limit_params[] = { &gp, &up, &op, &c, &limit };
-					rc = launch_kernel(fn_mla_swiglu_limit_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, limit_params);
+					rc = launch(fn_mla_swiglu_limit_, (c + 255u) / 256u, 1u,
+					            256u, 0u, gp, up, op, c, limit);
 				} else {
-					void *params[] = { &gp, &up, &op, &c };
-					rc = launch_kernel(fn_swiglu_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, params);
+					rc = launch(fn_swiglu_, (c + 255u) / 256u, 1u, 256u, 0u, gp,
+					            up, op, c);
 				}
 				if (rc != 0)
 					return rc;
@@ -13750,16 +13815,16 @@ private:
 		if (fuse_hidden_residual && next_norm_w && fn_shexp_gate_add_res_rmsnorm_) {
 			void *hid = hidden_buf_;
 			float eps = cfg_.rms_eps;
-			void *params[] = { &xn, &gw, &so, &moe_out, &hid, &next_norm_w, &n_tokens, &dm, &hgat, &eps };
-			return launch_kernel(fn_shexp_gate_add_res_rmsnorm_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+			return launch(fn_shexp_gate_add_res_rmsnorm_, n_tokens, 1u, 256u, 0u, xn,
+			              gw, so, moe_out, hid, next_norm_w, n_tokens, dm, hgat, eps);
 		}
 		if (fuse_hidden_residual && fn_shexp_gate_add_res_) {
 			void *hid = hidden_buf_;
-			void *params[] = { &xn, &gw, &so, &moe_out, &hid, &n_tokens, &dm, &hgat };
-			return launch_kernel(fn_shexp_gate_add_res_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+			return launch(fn_shexp_gate_add_res_, n_tokens, 1u, 256u, 0u, xn, gw, so,
+			              moe_out, hid, n_tokens, dm, hgat);
 		}
-		void *params[] = { &xn, &gw, &so, &moe_out, &n_tokens, &dm, &hgat };
-		return launch_kernel(fn_shexp_gate_add_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		return launch(fn_shexp_gate_add_, n_tokens, 1u, 256u, 0u, xn, gw, so, moe_out,
+		              n_tokens, dm, hgat);
 	}
 
 	int run_full_layer_impl(const HipLayerWeights &lw,

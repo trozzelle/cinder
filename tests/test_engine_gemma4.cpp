@@ -1199,10 +1199,13 @@ void test_e2b_end_to_end()
 		scope::ScopePlan off_plan{};
 		off_plan.disable_lookup = true;
 
+		auto *b_scope = b->scope_capability();
+		CHECK(b_scope != nullptr, "CpuRefBackend must provide ScopeCapability");
+
 		/* Fresh solo run with disable_lookup=true and NO set_ple_tokens_slot call. */
 		BatchItem bi0{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_off reserve");
-		b->set_scope_context(&off_plan, nullptr);
+		b_scope->set_scope_context(&off_plan, nullptr);
 		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
 		      "E2B opt_off embed");
 		CHECK(b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u,
@@ -1216,7 +1219,7 @@ void test_e2b_end_to_end()
 		      "E2B disable_lookup meaningfully ablates PLE");
 
 		/* Run opt_on (populates gemma4_ple_cur_), then run opt_off again without set_ple_tokens_slot. */
-		b->set_scope_context(nullptr, nullptr);
+		b_scope->set_scope_context(nullptr, nullptr);
 		b->reset_slot(0u);
 		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_on reserve");
 		CHECK(b->set_ple_tokens_slot(0u, prompt.data(), 0u,
@@ -1229,7 +1232,7 @@ void test_e2b_end_to_end()
 		      "E2B opt_on run");
 		b->reset_slot(0u);
 		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_off2 reserve");
-		b->set_scope_context(&off_plan, nullptr);
+		b_scope->set_scope_context(&off_plan, nullptr);
 		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
 		      "E2B opt_off2 embed");
 		CHECK(b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u,
@@ -1243,18 +1246,18 @@ void test_e2b_end_to_end()
 		      "E2B opt_off after opt_on does not reuse stale PLE buffer");
 
 		/* Mixed decode batch: item 0 disable_lookup=true, item 1 disable_lookup=false. */
-		b->set_scope_context(nullptr, nullptr);
+		b_scope->set_scope_context(nullptr, nullptr);
 		b->reset_slot(0u);
 		b->reset_slot(1u);
 		BatchItem p0{0u, 4u}, p1{1u, 4u};
 		CHECK(b->reserve_batch_kv_blocks(&p0, 1u) == 0 &&
 		              b->reserve_batch_kv_blocks(&p1, 1u) == 0,
 		      "E2B mixed reserve");
-		b->set_scope_context(&off_plan, nullptr);
+		b_scope->set_scope_context(&off_plan, nullptr);
 		CHECK(b->embed_tokens(prompt.data(), 5u) == 0 &&
 		              b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u, 5u) == 0,
 		      "E2B mixed slot0 prefill off");
-		b->set_scope_context(nullptr, nullptr);
+		b_scope->set_scope_context(nullptr, nullptr);
 		CHECK(b->set_ple_tokens_slot(1u, prompt.data(), 0u, 5u) == 0 &&
 		              b->embed_tokens(prompt.data(), 5u) == 0 &&
 		              b->run_layer_range_slot(0u, g_cfg.n_layers, 1u, 0u, 5u) == 0,
@@ -1263,7 +1266,7 @@ void test_e2b_end_to_end()
 		const int32_t mtoks[2] = {prompt[5], prompt[5]};
 		const scope::ScopePlan *mplans[2] = {&off_plan, nullptr};
 		CHECK(b->reserve_batch_kv_blocks(mitems, 2u) == 0, "E2B mixed step reserve");
-		b->set_scope_context_batched(mplans, nullptr, 2u);
+		b_scope->set_scope_context_batched(mplans, nullptr, 2u);
 		CHECK(b->set_ple_tokens_batched(mitems, mtoks, 2u) == 0,
 		      "E2B mixed set_ple_tokens_batched");
 		CHECK(b->embed_tokens(mtoks, 2u) == 0, "E2B mixed embed");
@@ -1277,7 +1280,7 @@ void test_e2b_end_to_end()
 		      "E2B mixed batch item0 (disable_lookup=true) matches solo opt_off");
 		CHECK(max_abs_diff(g_logits, m1) < 1e-4f,
 		      "E2B mixed batch item1 (disable_lookup=false) matches solo opt_on");
-		b->set_scope_context_batched(nullptr, nullptr, 0u);
+		b_scope->set_scope_context_batched(nullptr, nullptr, 0u);
 	}
 
 	/* Token-by-token decode + batched 2-slot decode parity. */
@@ -1498,7 +1501,8 @@ void test_26b_moe_end_to_end()
 		scope::ScopeStepCapture scap{};
 		if (capture_scope) {
 			splan.flags = scope::kScopeCaptureRouting;
-			b->set_scope_context(&splan, &scap);
+			CHECK(b->scope_capability() != nullptr, "ScopeCapability expected");
+			b->scope_capability()->set_scope_context(&splan, &scap);
 		}
 		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
 		      "26B embed");
@@ -1506,7 +1510,7 @@ void test_26b_moe_end_to_end()
 		                              static_cast<uint32_t>(prompt.size())) == 0,
 		      "26B forward");
 		if (capture_scope) {
-			b->set_scope_context(nullptr, nullptr);
+			b->scope_capability()->set_scope_context(nullptr, nullptr);
 			CHECK(scap.n_moe_layers == cfg.n_layers &&
 			              scap.expert_k == cfg.n_experts_used,
 			      "26B Scope captures all 4 parallel MoE layers with top_k=2");

@@ -11,6 +11,7 @@
 
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
+#include "backend_capabilities.h"
 #include "engine_options.h"
 #include "kv_block_pool.h"
 #include "lora.h"
@@ -27,11 +28,6 @@
 #include <vector>
 
 namespace cinder {
-
-namespace scope {
-struct ScopePlan;
-struct ScopeStepCapture;
-} /* namespace scope */
 
 class SidecarDrafterHost;
 
@@ -389,14 +385,6 @@ public:
 	virtual uint64_t max_buffer_length() const { return 0u; }
 
 	/*
-	 * Largest prefill chunk (tokens per forward pass) whose token-grouped MoE launches stay inside this
-	 * backend's fixed quantized-format scratch for the loaded model; 0 when unbounded or no grouped MoE
-	 * path applies. Valid after load_model(). A larger chunk makes the grouped kernels return -ENOTSUP, so
-	 * the layer runs token by token; auto chunk sizing clamps to this.
-	 */
-	virtual uint32_t max_grouped_moe_prefill_tokens() const { return 0u; }
-
-	/*
 	 * Upload weights for layers [layer_start, layer_end), plus token_embd if
 	 * load_embed == true and output_norm/hc_head + lm_head if load_head == true.
 	 * ExpertSlice optionally restricts MoE routed experts to [exp_start, exp_end)
@@ -503,10 +491,9 @@ public:
 		return 0;
 	}
 	virtual void     truncate_slot_kv_blocks(uint32_t /*slot_id*/, uint32_t /*keep_blocks*/) {}
-	virtual KvPoolStats kv_pool_stats() const { return KvPoolStats{}; }
-	virtual MoeCacheStats moe_cache_stats() const
+	virtual KvPoolStats kv_pool_stats() const
 	{
-		return MoeCacheStats{};
+		return KvPoolStats{};
 	}
 	virtual bool     is_portable_pure_kv() const { return false; }
 	virtual uint32_t max_slots() const { return 1u; }
@@ -960,29 +947,6 @@ public:
 	virtual void prepare_head_screen(uint64_t /*reserve_bytes*/) {}
 
 	/*
-	 * Optional mechanistic interpretability capture & intervention seams (cinder::scope).
-	 * Default implementations are zero-overhead no-ops / -ENOTSUP so backends without
-	 * scope instrumentation stay untouched.
-	 */
-	virtual void set_scope_context(const scope::ScopePlan * /*plan*/,
-				       scope::ScopeStepCapture * /*capture*/) {}
-	virtual void set_scope_context_batched(const scope::ScopePlan *const * /*plans*/,
-					       scope::ScopeStepCapture *const * /*captures*/,
-					       uint32_t /*n_items*/) {}
-	virtual int collapse_hc_hidden(const float * /*res_rows*/,
-				       uint32_t /*n_rows*/,
-				       float * /*d_model_out*/)
-	{
-		return -ENOTSUP;
-	}
-	virtual int project_hidden_to_logits(const float * /*d_model_rows*/,
-					     uint32_t /*n_rows*/,
-					     float * /*logits_out*/)
-	{
-		return -ENOTSUP;
-	}
-
-	/*
 	 * Trunk hidden-state tap staging hook and zero-copy sidecar drafter capability
 	 * (DFlash2, EAGLE-3; slot-0-only, solo speculative decoding).
 	 *   - set_hidden_tap_layers(ids): selects the target layers whose hidden state every
@@ -1005,28 +969,26 @@ public:
 	}
 
 	/*
-	 * Runtime LoRA adapter lifecycle (format-agnostic over any quantized or unquantized base
-	 * weights). Adapters are uploaded once via load_lora_adapter(), toggled/scaled per forward
-	 * batch via set_active_loras() (empty = zero-overhead fast path), and freed via
-	 * unload_lora_adapter().
+	 * Explicit optional capability interfaces (nullptr when unsupported):
+	 *   - scope_capability(): mechanistic interpretability capture/steering & logit projection
+	 *   - lora_capability(): runtime LoRA adapter management
+	 *   - moe_cache_capability(): MoE expert-cache stats & grouped prefill chunk limits
 	 */
-	virtual int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
-	                              std::string *err = nullptr)
+	virtual ScopeCapability *scope_capability()
 	{
-		(void)adapter_id;
-		(void)adapter;
-		if (err)
-			*err = "runtime LoRA adapters are not supported on this backend";
-		return -ENOTSUP;
+		return nullptr;
 	}
-	virtual void unload_lora_adapter(uint32_t adapter_id)
+	virtual LoraCapability *lora_capability()
 	{
-		(void)adapter_id;
+		return nullptr;
 	}
-	virtual int set_active_loras(const ActiveLoraBinding *bindings, size_t count)
+	virtual MoeCacheCapability *moe_cache_capability()
 	{
-		(void)bindings;
-		return count == 0u ? 0 : -ENOTSUP;
+		return nullptr;
+	}
+	virtual const MoeCacheCapability *moe_cache_capability() const
+	{
+		return nullptr;
 	}
 };
 

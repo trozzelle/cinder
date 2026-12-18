@@ -291,7 +291,7 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
  *   2. auto_prefill_chunk_ceiling(): the largest chunk worth trying on it for the model;
  *   3. fit_auto_prefill_chunk(): the largest power of two up to the ceiling whose activation scratch beyond the
  *      default chunk's fits a quarter of the device's free memory (`headroom_bytes`);
- *   4. once the model is loaded, clamp_auto_prefill_chunk() to ComputeBackend::max_grouped_moe_prefill_tokens().
+ *   4. once the model is loaded, clamp_auto_prefill_chunk() to MoeCacheCapability::max_grouped_moe_prefill_tokens().
  */
 enum class AutoChunkDevice : uint32_t { None = 0, Hip, Metal };
 

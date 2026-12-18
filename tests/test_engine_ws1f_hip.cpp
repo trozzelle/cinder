@@ -1182,7 +1182,9 @@ void mock_variant(MockCtx &mc, const Variant &v)
 			det_weights(static_cast<size_t>(2u) * p * d, 31u, 0.5f);
 		std::vector<float> collapsed(static_cast<size_t>(2u) * d, 0.0f);
 		st->launch_log_count = 0;
-		CHECK(hip->collapse_hc_hidden(res.data(), 2u, collapsed.data()) == 0,
+		CHECK(hip->scope_capability() != nullptr &&
+		              hip->scope_capability()->collapse_hc_hidden(res.data(), 2u,
+		                                                          collapsed.data()) == 0,
 		      tag + "collapse_hc_hidden");
 		check_unembed_launches(st, cfg, tag + "collapse: ");
 		CHECK(count_launches(st, "rmsnorm") == 0,
@@ -1275,10 +1277,12 @@ void mock_altup_steering(MockCtx &mc, const Variant &v)
 		              hip->set_ple_tokens_slot(0u, toks.data(), 0u, n) == 0 &&
 		              hip->embed_tokens(toks.data(), n) == 0,
 		      tag + "prefill setup");
+		auto *hip_scope = hip->scope_capability();
+		CHECK(hip_scope != nullptr, tag + "ScopeCapability");
 		st->launch_log_count = 0;
-		hip->set_scope_context(&plan, nullptr);
+		hip_scope->set_scope_context(&plan, nullptr);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, n) == 0, tag + "prefill");
-		hip->set_scope_context(nullptr, nullptr);
+		hip_scope->set_scope_context(nullptr, nullptr);
 		check_steer_rows(st, p, n, tag + "prefill: ");
 
 		/* three single-token slots in one batched decode: rows 0, 1, 2 */
@@ -1292,10 +1296,10 @@ void mock_altup_steering(MockCtx &mc, const Variant &v)
 		              hip->embed_tokens(btoks, 3u) == 0,
 		      tag + "batched setup");
 		st->launch_log_count = 0;
-		hip->set_scope_context_batched(plans, nullptr, 3u);
+		hip_scope->set_scope_context_batched(plans, nullptr, 3u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, items, 3u) == 0,
 		      tag + "batched decode");
-		hip->set_scope_context(nullptr, nullptr);
+		hip_scope->set_scope_context(nullptr, nullptr);
 		check_steer_rows(st, p, 3u, tag + "batched: ");
 		CHECK(hip->sync() == 0, tag + "sync");
 	}

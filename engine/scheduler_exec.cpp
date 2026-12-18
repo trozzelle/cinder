@@ -240,37 +240,34 @@ uint32_t scope_depth_count(const ModelConfig &cfg)
 class ScopedBackendScope {
 public:
 	ScopedBackendScope() = default;
-	ScopedBackendScope(ComputeBackend *backend,
-			   const scope::ScopePlan *plan,
-			   scope::ScopeStepCapture *cap)
-	    : backend_(backend)
+	ScopedBackendScope(ComputeBackend *backend, const scope::ScopePlan *plan,
+	                   scope::ScopeStepCapture *cap)
+	    : scope_(backend ? backend->scope_capability() : nullptr)
 	{
-		if (backend_ && plan)
-			backend_->set_scope_context(plan, cap);
+		if (scope_ && plan)
+			scope_->set_scope_context(plan, cap);
 		else
-			backend_ = nullptr;
+			scope_ = nullptr;
 	}
-	ScopedBackendScope(ComputeBackend *backend,
-			   const scope::ScopePlan *const *plans,
-			   scope::ScopeStepCapture *const *caps,
-			   uint32_t n_items)
-	    : backend_(backend)
+	ScopedBackendScope(ComputeBackend *backend, const scope::ScopePlan *const *plans,
+	                   scope::ScopeStepCapture *const *caps, uint32_t n_items)
+	    : scope_(backend ? backend->scope_capability() : nullptr)
 	{
-		if (backend_ && plans && n_items > 0u)
-			backend_->set_scope_context_batched(plans, caps, n_items);
+		if (scope_ && plans && n_items > 0u)
+			scope_->set_scope_context_batched(plans, caps, n_items);
 		else
-			backend_ = nullptr;
+			scope_ = nullptr;
 	}
 	~ScopedBackendScope()
 	{
-		if (backend_)
-			backend_->set_scope_context(nullptr, nullptr);
+		if (scope_)
+			scope_->set_scope_context(nullptr, nullptr);
 	}
 	ScopedBackendScope(const ScopedBackendScope &)            = delete;
 	ScopedBackendScope &operator=(const ScopedBackendScope &) = delete;
 
 private:
-	ComputeBackend *backend_ = nullptr;
+	ScopeCapability *scope_ = nullptr;
 };
 
 void merge_split_step_captures(const scope::ScopeStepCapture &primary_cap,
@@ -1585,10 +1582,20 @@ struct DualGpuEngine::ExecState {
 		}
 		if (valid && *valid && lora_bindings_equal(*cache, bindings))
 			return 0;
+		LoraCapability *lora = be->lora_capability();
+		if (!lora) {
+			if (!bindings.empty())
+				return -ENOTSUP;
+			if (valid && cache) {
+				*cache = bindings;
+				*valid = true;
+			}
+			return 0;
+		}
 		int rc = be->bind_thread();
 		if (rc == 0)
-			rc = be->set_active_loras(bindings.empty() ? nullptr : bindings.data(),
-			                          bindings.size());
+			rc = lora->set_active_loras(bindings.empty() ? nullptr : bindings.data(),
+			                            bindings.size());
 		if (rc == 0 && valid && cache) {
 			*cache = bindings;
 			*valid = true;
@@ -2397,11 +2404,17 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 {
 	auto &job = pd_job_;
 	const uint32_t V = eng_.cfg_.vocab_size;
-	int rc = eng_.primary_->bind_thread();
-	if (rc == 0) {
-		rc = eng_.primary_->set_active_loras(
-			job.resolved_loras.empty() ? nullptr : job.resolved_loras.data(),
-			job.resolved_loras.size());
+	LoraCapability *pri_lora = eng_.primary_->lora_capability();
+	int rc = 0;
+	if (!pri_lora) {
+		rc = job.resolved_loras.empty() ? 0 : -ENOTSUP;
+	} else {
+		rc = eng_.primary_->bind_thread();
+		if (rc == 0) {
+			rc = pri_lora->set_active_loras(
+				job.resolved_loras.empty() ? nullptr : job.resolved_loras.data(),
+				job.resolved_loras.size());
+		}
 	}
 	if (rc != 0) {
 		job.worker_rc = rc;
@@ -9547,11 +9560,17 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 		}
 		const float *row_ptr = cap.lens_hidden.data();
 		if (rdim != d_model) {
-			rc = head->bind_thread();
-			if (rc == 0)
-				rc = head->collapse_hc_hidden(cap.lens_hidden.data(),
-							      static_cast<uint32_t>(layers.size()),
-							      collapsed.data());
+			ScopeCapability *head_scope = head->scope_capability();
+			if (!head_scope) {
+				rc = -ENOTSUP;
+			} else {
+				rc = head->bind_thread();
+				if (rc == 0)
+					rc = head_scope->collapse_hc_hidden(
+						cap.lens_hidden.data(),
+						static_cast<uint32_t>(layers.size()),
+						collapsed.data());
+			}
 			if (rc != 0) {
 				set_err(err, "collapse_hc_hidden failed during harvest");
 				break;
@@ -9596,9 +9615,14 @@ int DualGpuEngine::ExecState::project_hidden_to_logits(const float *d_model_rows
 		set_err(err, "project_hidden_to_logits set_active_loras failed");
 		return rc;
 	}
-	rc = head->bind_thread();
-	if (rc == 0)
-		rc = head->project_hidden_to_logits(d_model_rows, n_rows, logits_out);
+	ScopeCapability *head_scope = head->scope_capability();
+	if (!head_scope) {
+		rc = -ENOTSUP;
+	} else {
+		rc = head->bind_thread();
+		if (rc == 0)
+			rc = head_scope->project_hidden_to_logits(d_model_rows, n_rows, logits_out);
+	}
 	if (rc != 0)
 		set_err(err, "project_hidden_to_logits failed (" + std::to_string(rc) + ")");
 	return rc;

@@ -829,14 +829,14 @@ void test_dense_standard_metal_vs_cpu()
 
 	/* 1. Multi-token prefill (n_tokens = 4) */
 	scope::ScopeStepCapture cap_cpu, cap_mtl;
-	cpu->set_scope_context(&plan, &cap_cpu);
-	mtl->set_scope_context(&plan, &cap_mtl);
+	cpu->scope_capability()->set_scope_context(&plan, &cap_cpu);
+	mtl->scope_capability()->set_scope_context(&plan, &cap_mtl);
 	const int32_t prompt[4] = {1, 5, 9, 13};
 	CHECK(cpu->embed_tokens(prompt, 4u) == 0 && mtl->embed_tokens(prompt, 4u) == 0, "embed prefill failed");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0, "cpu prefill failed");
 	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0, "mtl prefill failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("dense_prefill", cap_mtl, cap_cpu);
 
 	/* 2. Verify compute_step_lens_rows + non-mutation of hidden_buf_/KV state */
@@ -872,24 +872,24 @@ void test_dense_standard_metal_vs_cpu()
 
 	/* 3. Single-token decode + untraced zero-overhead check (TokenStats-only) */
 	scope::ScopeStepCapture dec_cpu, dec_mtl;
-	cpu->set_scope_context(&plan, &dec_cpu);
-	mtl->set_scope_context(&plan, &dec_mtl);
+	cpu->scope_capability()->set_scope_context(&plan, &dec_cpu);
+	mtl->scope_capability()->set_scope_context(&plan, &dec_mtl);
 	const int32_t dtok = 7;
 	CHECK(cpu->embed_tokens(&dtok, 1u) == 0 && mtl->embed_tokens(&dtok, 1u) == 0, "embed decode failed");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0, "cpu decode failed");
 	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0, "mtl decode failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("dense_decode", dec_mtl, dec_cpu);
 
 	scope::ScopePlan stats_only;
 	stats_only.flags = scope::kScopeCaptureTokenStats;
 	scope::ScopeStepCapture stats_cap;
-	mtl->set_scope_context(&stats_only, &stats_cap);
+	mtl->scope_capability()->set_scope_context(&stats_only, &stats_cap);
 	const int32_t utok = 3;
 	CHECK(mtl->embed_tokens(&utok, 1u) == 0 && mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 5u, 1u) == 0,
 	      "untraced stats-only run failed");
-	mtl->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	CHECK(stats_cap.writes.empty() && stats_cap.shares.empty() && stats_cap.lens_hidden.empty(),
 	      "TokenStats-only plan must not allocate or populate layer telemetry");
 
@@ -917,15 +917,15 @@ void test_dense_standard_metal_vs_cpu()
 	const scope::ScopePlan *plans[2] = {&plan0, &plan1};
 	scope::ScopeStepCapture *caps_cpu[2] = {&bcap_cpu0, &bcap_cpu1};
 	scope::ScopeStepCapture *caps_mtl[2] = {&bcap_mtl0, &bcap_mtl1};
-	cpu->set_scope_context_batched(plans, caps_cpu, 2u);
-	mtl->set_scope_context_batched(plans, caps_mtl, 2u);
+	cpu->scope_capability()->set_scope_context_batched(plans, caps_cpu, 2u);
+	mtl->scope_capability()->set_scope_context_batched(plans, caps_mtl, 2u);
 	const int32_t btoks[2] = {11, 15};
 	const BatchItem items[2] = {{0u, 2u}, {1u, 3u}};
 	CHECK(cpu->embed_tokens(btoks, 2u) == 0 && mtl->embed_tokens(btoks, 2u) == 0, "embed batch failed");
 	CHECK(cpu->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0, "cpu batched failed");
 	CHECK(mtl->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0, "mtl batched failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("dense_batch_0", bcap_mtl0, bcap_cpu0);
 	check_captures_match("dense_batch_1", bcap_mtl1, bcap_cpu1);
 
@@ -962,14 +962,14 @@ void test_moe_standard_metal_vs_cpu()
 
 	/* 1. Multi-token prefill (n_tokens = 8 -> exercises grouped MoE path when enabled) */
 	scope::ScopeStepCapture cap_cpu, cap_mtl;
-	cpu->set_scope_context(&plan, &cap_cpu);
-	mtl->set_scope_context(&plan, &cap_mtl);
+	cpu->scope_capability()->set_scope_context(&plan, &cap_cpu);
+	mtl->scope_capability()->set_scope_context(&plan, &cap_mtl);
 	const int32_t toks[8] = {1, 3, 5, 7, 9, 11, 13, 15};
 	CHECK(cpu->embed_tokens(toks, 8u) == 0 && mtl->embed_tokens(toks, 8u) == 0, "embed failed");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 8u) == 0, "cpu prefill failed");
 	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 8u) == 0, "mtl prefill failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("moe_prefill_8", cap_mtl, cap_cpu);
 
 	/* 2. Split-MoE slot (layer 0 direct + layer 1 split-MoE begin/local/finish) */
@@ -979,8 +979,8 @@ void test_moe_standard_metal_vs_cpu()
 	CHECK(shared_cpu.init(64u * 1024u) && shared_mtl.init(64u * 1024u), "shared buf init failed");
 
 	scope::ScopeStepCapture scap_cpu, scap_mtl;
-	cpu->set_scope_context(&plan, &scap_cpu);
-	mtl->set_scope_context(&plan, &scap_mtl);
+	cpu->scope_capability()->set_scope_context(&plan, &scap_cpu);
+	mtl->scope_capability()->set_scope_context(&plan, &scap_mtl);
 	const int32_t dtoks[2] = {2, 6};
 	CHECK(cpu->embed_tokens(dtoks, 2u) == 0 && mtl->embed_tokens(dtoks, 2u) == 0, "embed failed");
 	CHECK(cpu->run_layer_range_slot(0u, 1u, 0u, 0u, 2u) == 0, "cpu layer 0 failed");
@@ -999,8 +999,8 @@ void test_moe_standard_metal_vs_cpu()
 	      "cpu split finish failed");
 	CHECK(mtl->run_layer_split_moe_finish(1u, 2u, shared_mtl.buf(), 8192u, false, true) == 0,
 	      "mtl split finish failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("moe_split_slot", scap_mtl, scap_cpu);
 
 	/* 3. Split-MoE batched (2 slots) */
@@ -1012,8 +1012,8 @@ void test_moe_standard_metal_vs_cpu()
 	const scope::ScopePlan *bplans[2] = {&plan, &plan};
 	scope::ScopeStepCapture *bcaps_cpu[2] = {&bcpu0, &bcpu1};
 	scope::ScopeStepCapture *bcaps_mtl[2] = {&bmtl0, &bmtl1};
-	cpu->set_scope_context_batched(bplans, bcaps_cpu, 2u);
-	mtl->set_scope_context_batched(bplans, bcaps_mtl, 2u);
+	cpu->scope_capability()->set_scope_context_batched(bplans, bcaps_cpu, 2u);
+	mtl->scope_capability()->set_scope_context_batched(bplans, bcaps_mtl, 2u);
 	const BatchItem items[2] = {{0u, 0u}, {1u, 0u}};
 	CHECK(cpu->embed_tokens(dtoks, 2u) == 0 && mtl->embed_tokens(dtoks, 2u) == 0, "embed failed");
 	CHECK(cpu->run_layer_range_batched(0u, 1u, items, 2u) == 0 &&
@@ -1029,8 +1029,8 @@ void test_moe_standard_metal_vs_cpu()
 	CHECK(cpu->run_layer_split_moe_finish(1u, 2u, shared_cpu.buf(), 8192u, false, true) == 0 &&
 		      mtl->run_layer_split_moe_finish(1u, 2u, shared_mtl.buf(), 8192u, false, true) == 0,
 	      "batched split finish failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("moe_split_batch_0", bmtl0, bcpu0);
 	check_captures_match("moe_split_batch_1", bmtl1, bcpu1);
 
@@ -1066,16 +1066,16 @@ void test_mhc_qwen4exp_metal_vs_cpu()
 	plan.lens_layers = {0u, 1u};
 
 	scope::ScopeStepCapture cap_cpu, cap_mtl;
-	cpu->set_scope_context(&plan, &cap_cpu);
-	mtl->set_scope_context(&plan, &cap_mtl);
+	cpu->scope_capability()->set_scope_context(&plan, &cap_cpu);
+	mtl->scope_capability()->set_scope_context(&plan, &cap_mtl);
 	const int32_t toks[3] = {1, 4, 9};
 	CHECK(cpu->embed_tokens(toks, 3u) == 0 && mtl->embed_tokens(toks, 3u) == 0, "embed failed");
 	CHECK(cpu->set_ple_tokens_slot(0u, toks, 0u, 3u) == 0 && mtl->set_ple_tokens_slot(0u, toks, 0u, 3u) == 0,
 	      "set_ple_tokens_slot failed");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0, "cpu forward failed");
 	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0, "mtl forward failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 
 	CHECK(cap_mtl.write_k == 2u && cap_mtl.read_k == 2u, "mHC write_k/read_k must be 2");
 	check_captures_match("mhc_qwen4exp", cap_mtl, cap_cpu);
@@ -1088,12 +1088,16 @@ void test_mhc_qwen4exp_metal_vs_cpu()
 
 	const float *h_last = cap_mtl.lens_hidden.data() + cfg.residual_dim();
 	std::vector<float> col_cpu(cfg.d_model, 0.0f), col_mtl(cfg.d_model, 0.0f);
-	CHECK(cpu->collapse_hc_hidden(h_last, 1u, col_cpu.data()) == 0, "cpu collapse failed");
-	CHECK(mtl->collapse_hc_hidden(h_last, 1u, col_mtl.data()) == 0, "mtl collapse failed");
+	CHECK(cpu->scope_capability()->collapse_hc_hidden(h_last, 1u, col_cpu.data()) == 0,
+	      "cpu collapse failed");
+	CHECK(mtl->scope_capability()->collapse_hc_hidden(h_last, 1u, col_mtl.data()) == 0,
+	      "mtl collapse failed");
 	CHECK(max_rel_diff(col_mtl, col_cpu) < 1e-3, "mHC collapse_hc_hidden mismatch");
 
 	std::vector<float> proj_mtl(cfg.vocab_size, 0.0f);
-	CHECK(mtl->project_hidden_to_logits(col_mtl.data(), 1u, proj_mtl.data()) == 0, "mtl project failed");
+	CHECK(mtl->scope_capability()->project_hidden_to_logits(col_mtl.data(), 1u,
+	                                                        proj_mtl.data()) == 0,
+	      "mtl project failed");
 	CHECK(max_rel_diff(proj_mtl, final_mtl) < 1e-4,
 	      "mHC project_hidden_to_logits(collapse_hc_hidden(last)) must match final_norm_and_lm_head");
 
@@ -1128,14 +1132,14 @@ void test_glm5_metal_vs_cpu()
 	plan.lens_layers = {0u, 1u};
 
 	scope::ScopeStepCapture cap_cpu, cap_mtl;
-	cpu->set_scope_context(&plan, &cap_cpu);
-	mtl->set_scope_context(&plan, &cap_mtl);
+	cpu->scope_capability()->set_scope_context(&plan, &cap_cpu);
+	mtl->scope_capability()->set_scope_context(&plan, &cap_mtl);
 	const int32_t toks[2] = {1, 5};
 	CHECK(cpu->embed_tokens(toks, 2u) == 0 && mtl->embed_tokens(toks, 2u) == 0, "embed glm5 failed");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 2u) == 0, "cpu forward glm5 failed");
 	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 2u) == 0, "mtl forward glm5 failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 
 	CHECK(cap_mtl.write_k == 2u && cap_mtl.read_k == 2u && cap_mtl.n_moe_layers == 1u,
 	      "glm5 write_k/read_k/n_moe_layers mismatch");
@@ -1146,13 +1150,15 @@ void test_glm5_metal_vs_cpu()
 
 	const float *h_last = cap_mtl.lens_hidden.data() + cfg.residual_dim();
 	std::vector<float> col_cpu(cfg.d_model, 0.0f), col_mtl(cfg.d_model, 0.0f);
-	CHECK(cpu->collapse_hc_hidden(h_last, 1u, col_cpu.data()) == 0 &&
-		      mtl->collapse_hc_hidden(h_last, 1u, col_mtl.data()) == 0,
+	CHECK(cpu->scope_capability()->collapse_hc_hidden(h_last, 1u, col_cpu.data()) == 0 &&
+	              mtl->scope_capability()->collapse_hc_hidden(h_last, 1u, col_mtl.data()) == 0,
 	      "glm5 collapse failed");
 	CHECK(max_abs_diff(col_mtl, col_cpu) < 1e-4, "glm5 collapse_hc_hidden mismatch");
 
 	std::vector<float> proj_mtl(cfg.vocab_size, 0.0f);
-	CHECK(mtl->project_hidden_to_logits(col_mtl.data(), 1u, proj_mtl.data()) == 0, "glm5 project failed");
+	CHECK(mtl->scope_capability()->project_hidden_to_logits(col_mtl.data(), 1u,
+	                                                        proj_mtl.data()) == 0,
+	      "glm5 project failed");
 	CHECK(max_rel_diff(proj_mtl, final_mtl) < 1e-4,
 	      "glm5 project_hidden_to_logits(collapse_hc_hidden(last)) must match final_norm_and_lm_head");
 
@@ -1189,37 +1195,45 @@ void test_inkling2_metal_vs_cpu()
 
 	/* 1. Multi-token prefill (n_tokens = 4) */
 	scope::ScopeStepCapture cap_cpu, cap_mtl;
-	cpu->set_scope_context(&plan, &cap_cpu);
-	mtl->set_scope_context(&plan, &cap_mtl);
+	cpu->scope_capability()->set_scope_context(&plan, &cap_cpu);
+	mtl->scope_capability()->set_scope_context(&plan, &cap_mtl);
 	const int32_t prompt[4] = {1, 3, 5, 7};
 	CHECK(cpu->embed_tokens(prompt, 4u) == 0 && mtl->embed_tokens(prompt, 4u) == 0, "embed ink2 failed");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0, "cpu ink2 prefill failed");
 	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0, "mtl ink2 prefill failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("ink2_prefill", cap_mtl, cap_cpu);
 
 	/* 2. Batched collapse_hc_hidden + project_hidden_to_logits (including final_logit_softcap) */
 	std::vector<float> col_cpu(3u * cfg.d_model, 0.0f), col_mtl(3u * cfg.d_model, 0.0f);
-	CHECK(cpu->collapse_hc_hidden(cap_cpu.lens_hidden.data(), 3u, col_cpu.data()) == 0, "cpu ink2 collapse failed");
-	CHECK(mtl->collapse_hc_hidden(cap_mtl.lens_hidden.data(), 3u, col_mtl.data()) == 0, "mtl ink2 collapse failed");
+	CHECK(cpu->scope_capability()->collapse_hc_hidden(cap_cpu.lens_hidden.data(), 3u,
+	                                                  col_cpu.data()) == 0,
+	      "cpu ink2 collapse failed");
+	CHECK(mtl->scope_capability()->collapse_hc_hidden(cap_mtl.lens_hidden.data(), 3u,
+	                                                  col_mtl.data()) == 0,
+	      "mtl ink2 collapse failed");
 	CHECK(max_rel_diff(col_mtl, col_cpu) < 1e-3, "ink2 collapse_hc_hidden mismatch");
 
 	std::vector<float> proj_cpu(3u * cfg.vocab_size, 0.0f), proj_mtl(3u * cfg.vocab_size, 0.0f);
-	CHECK(cpu->project_hidden_to_logits(col_cpu.data(), 3u, proj_cpu.data()) == 0, "cpu ink2 project failed");
-	CHECK(mtl->project_hidden_to_logits(col_mtl.data(), 3u, proj_mtl.data()) == 0, "mtl ink2 project failed");
+	CHECK(cpu->scope_capability()->project_hidden_to_logits(col_cpu.data(), 3u,
+	                                                        proj_cpu.data()) == 0,
+	      "cpu ink2 project failed");
+	CHECK(mtl->scope_capability()->project_hidden_to_logits(col_mtl.data(), 3u,
+	                                                        proj_mtl.data()) == 0,
+	      "mtl ink2 project failed");
 	CHECK(max_rel_diff(proj_mtl, proj_cpu) < 1e-3, "ink2 project_hidden_to_logits mismatch");
 
 	/* 3. Single-token decode */
 	scope::ScopeStepCapture dec_cpu, dec_mtl;
-	cpu->set_scope_context(&plan, &dec_cpu);
-	mtl->set_scope_context(&plan, &dec_mtl);
+	cpu->scope_capability()->set_scope_context(&plan, &dec_cpu);
+	mtl->scope_capability()->set_scope_context(&plan, &dec_mtl);
 	const int32_t dtok = 9;
 	CHECK(cpu->embed_tokens(&dtok, 1u) == 0 && mtl->embed_tokens(&dtok, 1u) == 0, "embed ink2 decode failed");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0, "cpu ink2 decode failed");
 	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0, "mtl ink2 decode failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("ink2_decode", dec_mtl, dec_cpu);
 
 	/* 4. Batched 2-slot decode + split-MoE across all visits */
@@ -1241,15 +1255,15 @@ void test_inkling2_metal_vs_cpu()
 	const scope::ScopePlan *bplans[2] = {&plan, &plan};
 	scope::ScopeStepCapture *bcaps_cpu[2] = {&bcpu0, &bcpu1};
 	scope::ScopeStepCapture *bcaps_mtl[2] = {&bmtl0, &bmtl1};
-	cpu->set_scope_context_batched(bplans, bcaps_cpu, 2u);
-	mtl->set_scope_context_batched(bplans, bcaps_mtl, 2u);
+	cpu->scope_capability()->set_scope_context_batched(bplans, bcaps_cpu, 2u);
+	mtl->scope_capability()->set_scope_context_batched(bplans, bcaps_mtl, 2u);
 	const int32_t btoks[2] = {8, 10};
 	const BatchItem items[2] = {{0u, 2u}, {1u, 3u}};
 	CHECK(cpu->embed_tokens(btoks, 2u) == 0 && mtl->embed_tokens(btoks, 2u) == 0, "embed batch failed");
 	CHECK(cpu->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0, "cpu ink2 batched failed");
 	CHECK(mtl->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0, "mtl ink2 batched failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("ink2_batch_0", bmtl0, bcpu0);
 	check_captures_match("ink2_batch_1", bmtl1, bcpu1);
 
@@ -1260,8 +1274,8 @@ void test_inkling2_metal_vs_cpu()
 	CHECK(shared_cpu.init(64u * 1024u) && shared_mtl.init(64u * 1024u), "shared init failed");
 
 	scope::ScopeStepCapture scpu, smtl;
-	cpu->set_scope_context(&plan, &scpu);
-	mtl->set_scope_context(&plan, &smtl);
+	cpu->scope_capability()->set_scope_context(&plan, &scpu);
+	mtl->scope_capability()->set_scope_context(&plan, &smtl);
 	const int32_t stoks[2] = {3, 7};
 	CHECK(cpu->embed_tokens(stoks, 2u) == 0 && mtl->embed_tokens(stoks, 2u) == 0, "embed split failed");
 	for (uint32_t v = 0u; v < V; v++) {
@@ -1278,8 +1292,8 @@ void test_inkling2_metal_vs_cpu()
 			      mtl->run_layer_split_moe_finish(v, 2u, shared_mtl.buf(), 8192u, false, true) == 0,
 		      "ink2 split finish failed");
 	}
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("ink2_split_slot", smtl, scpu);
 
 	cpu->reset_slot(0u);
@@ -1289,8 +1303,8 @@ void test_inkling2_metal_vs_cpu()
 	scope::ScopeStepCapture sbcpu0, sbcpu1, sbmtl0, sbmtl1;
 	scope::ScopeStepCapture *sbcaps_cpu[2] = {&sbcpu0, &sbcpu1};
 	scope::ScopeStepCapture *sbcaps_mtl[2] = {&sbmtl0, &sbmtl1};
-	cpu->set_scope_context_batched(bplans, sbcaps_cpu, 2u);
-	mtl->set_scope_context_batched(bplans, sbcaps_mtl, 2u);
+	cpu->scope_capability()->set_scope_context_batched(bplans, sbcaps_cpu, 2u);
+	mtl->scope_capability()->set_scope_context_batched(bplans, sbcaps_mtl, 2u);
 	const BatchItem bitems[2] = {{0u, 0u}, {1u, 0u}};
 	CHECK(cpu->embed_tokens(stoks, 2u) == 0 && mtl->embed_tokens(stoks, 2u) == 0, "embed split batch failed");
 	for (uint32_t v = 0u; v < V; v++) {
@@ -1306,8 +1320,8 @@ void test_inkling2_metal_vs_cpu()
 			      mtl->run_layer_split_moe_finish(v, 2u, shared_mtl.buf(), 8192u, false, true) == 0,
 		      "ink2 split finish batched failed");
 	}
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	check_captures_match("ink2_split_batch_0", sbmtl0, sbcpu0);
 	check_captures_match("ink2_split_batch_1", sbmtl1, sbcpu1);
 
@@ -1718,16 +1732,18 @@ void test_error_paths_and_batched_lens()
 	{
 		auto mtl = create_metal_backend(nullptr);
 		CHECK(mtl->load_model(*s_llama, c_llama, 0u, 1u, false, false) == 0, "nohead load failed");
-		CHECK(mtl->collapse_hc_hidden(buf_in, 1u, buf_out) == -ENOTSUP,
+		CHECK(mtl->scope_capability()->collapse_hc_hidden(buf_in, 1u, buf_out) == -ENOTSUP,
 		      "MetalBackend !has_head_ collapse must return -ENOTSUP");
-		CHECK(mtl->project_hidden_to_logits(buf_in, 1u, buf_out) == -ENOTSUP,
+		CHECK(mtl->scope_capability()->project_hidden_to_logits(buf_in, 1u, buf_out) ==
+		              -ENOTSUP,
 		      "MetalBackend !has_head_ project must return -ENOTSUP");
 
 		auto ink = create_inkling2_metal_backend(nullptr);
 		CHECK(ink->load_model(*s_ink2, c_ink2, 0u, 1u, false, false) == 0, "ink2 nohead load failed");
-		CHECK(ink->collapse_hc_hidden(buf_in, 1u, buf_out) == -ENOTSUP,
+		CHECK(ink->scope_capability()->collapse_hc_hidden(buf_in, 1u, buf_out) == -ENOTSUP,
 		      "Inkling2MetalBackend !has_head_ collapse must return -ENOTSUP");
-		CHECK(ink->project_hidden_to_logits(buf_in, 1u, buf_out) == -ENOTSUP,
+		CHECK(ink->scope_capability()->project_hidden_to_logits(buf_in, 1u, buf_out) ==
+		              -ENOTSUP,
 		      "Inkling2MetalBackend !has_head_ project must return -ENOTSUP");
 	}
 
@@ -1736,17 +1752,19 @@ void test_error_paths_and_batched_lens()
 		auto mtl = create_metal_backend(nullptr);
 		CHECK(mtl->load_model(*s_moe, c_moe, 0u, 1u, false, false, ExpertSlice{0u, 2u}) == 0,
 		      "experts_only load failed");
-		CHECK(mtl->collapse_hc_hidden(buf_in, 1u, buf_out) == -ENOTSUP,
+		CHECK(mtl->scope_capability()->collapse_hc_hidden(buf_in, 1u, buf_out) == -ENOTSUP,
 		      "MetalBackend experts_only collapse must return -ENOTSUP");
-		CHECK(mtl->project_hidden_to_logits(buf_in, 1u, buf_out) == -ENOTSUP,
+		CHECK(mtl->scope_capability()->project_hidden_to_logits(buf_in, 1u, buf_out) ==
+		              -ENOTSUP,
 		      "MetalBackend experts_only project must return -ENOTSUP");
 
 		auto ink = create_inkling2_metal_backend(nullptr);
 		CHECK(ink->load_model(*s_ink2, c_ink2, 0u, 1u, false, false, ExpertSlice{0u, 2u}) == 0,
 		      "ink2 experts_only load failed");
-		CHECK(ink->collapse_hc_hidden(buf_in, 1u, buf_out) == -ENOTSUP,
+		CHECK(ink->scope_capability()->collapse_hc_hidden(buf_in, 1u, buf_out) == -ENOTSUP,
 		      "Inkling2MetalBackend experts_only collapse must return -ENOTSUP");
-		CHECK(ink->project_hidden_to_logits(buf_in, 1u, buf_out) == -ENOTSUP,
+		CHECK(ink->scope_capability()->project_hidden_to_logits(buf_in, 1u, buf_out) ==
+		              -ENOTSUP,
 		      "Inkling2MetalBackend experts_only project must return -ENOTSUP");
 	}
 
@@ -1757,28 +1775,45 @@ void test_error_paths_and_batched_lens()
 		CHECK(cpu->load_model(*s_llama, c_llama, 0u, c_llama.n_layers, true, true) == 0 &&
 			      mtl->load_model(*s_llama, c_llama, 0u, c_llama.n_layers, true, true) == 0,
 		      "llama full load failed");
-		CHECK(mtl->collapse_hc_hidden(nullptr, 1u, buf_out) == -EINVAL, "null res_rows -> -EINVAL");
-		CHECK(mtl->collapse_hc_hidden(buf_in, 1u, nullptr) == -EINVAL, "null d_model_out -> -EINVAL");
-		CHECK(mtl->collapse_hc_hidden(buf_in, 0u, buf_out) == -EINVAL, "0 rows collapse -> -EINVAL");
-		CHECK(mtl->project_hidden_to_logits(nullptr, 1u, buf_out) == -EINVAL, "null d_model_rows -> -EINVAL");
-		CHECK(mtl->project_hidden_to_logits(buf_in, 1u, nullptr) == -EINVAL, "null logits_out -> -EINVAL");
-		CHECK(mtl->project_hidden_to_logits(buf_in, 0u, buf_out) == -EINVAL, "0 rows project -> -EINVAL");
+		CHECK(mtl->scope_capability()->collapse_hc_hidden(nullptr, 1u, buf_out) == -EINVAL,
+		      "null res_rows -> -EINVAL");
+		CHECK(mtl->scope_capability()->collapse_hc_hidden(buf_in, 1u, nullptr) == -EINVAL,
+		      "null d_model_out -> -EINVAL");
+		CHECK(mtl->scope_capability()->collapse_hc_hidden(buf_in, 0u, buf_out) == -EINVAL,
+		      "0 rows collapse -> -EINVAL");
+		CHECK(mtl->scope_capability()->project_hidden_to_logits(nullptr, 1u, buf_out) ==
+		              -EINVAL,
+		      "null d_model_rows -> -EINVAL");
+		CHECK(mtl->scope_capability()->project_hidden_to_logits(buf_in, 1u, nullptr) ==
+		              -EINVAL,
+		      "null logits_out -> -EINVAL");
+		CHECK(mtl->scope_capability()->project_hidden_to_logits(buf_in, 0u, buf_out) ==
+		              -EINVAL,
+		      "0 rows project -> -EINVAL");
 
 		auto ink = create_inkling2_metal_backend(nullptr);
 		CHECK(ink->load_model(*s_ink2, c_ink2, 0u, c_ink2.n_layers, true, true) == 0, "ink2 full load failed");
-		CHECK(ink->collapse_hc_hidden(nullptr, 1u, buf_out) == -EINVAL, "ink2 null res_rows -> -EINVAL");
-		CHECK(ink->collapse_hc_hidden(buf_in, 0u, buf_out) == -EINVAL, "ink2 0 rows collapse -> -EINVAL");
-		CHECK(ink->project_hidden_to_logits(nullptr, 1u, buf_out) == -EINVAL, "ink2 null d_model -> -EINVAL");
-		CHECK(ink->project_hidden_to_logits(buf_in, 0u, buf_out) == -EINVAL, "ink2 0 rows project -> -EINVAL");
+		CHECK(ink->scope_capability()->collapse_hc_hidden(nullptr, 1u, buf_out) == -EINVAL,
+		      "ink2 null res_rows -> -EINVAL");
+		CHECK(ink->scope_capability()->collapse_hc_hidden(buf_in, 0u, buf_out) == -EINVAL,
+		      "ink2 0 rows collapse -> -EINVAL");
+		CHECK(ink->scope_capability()->project_hidden_to_logits(nullptr, 1u, buf_out) ==
+		              -EINVAL,
+		      "ink2 null d_model -> -EINVAL");
+		CHECK(ink->scope_capability()->project_hidden_to_logits(buf_in, 0u, buf_out) ==
+		              -EINVAL,
+		      "ink2 0 rows project -> -EINVAL");
 
 		std::mt19937 rng(91u);
 		const uint32_t n_rows = 5u;
 		const std::vector<float> rows = rand_f32(rng, static_cast<size_t>(n_rows) * c_llama.d_model, 0.5f);
 		std::vector<float> logits_cpu(static_cast<size_t>(n_rows) * c_llama.vocab_size, 0.0f);
 		std::vector<float> logits_mtl(static_cast<size_t>(n_rows) * c_llama.vocab_size, 0.0f);
-		CHECK(cpu->project_hidden_to_logits(rows.data(), n_rows, logits_cpu.data()) == 0,
+		CHECK(cpu->scope_capability()->project_hidden_to_logits(rows.data(), n_rows,
+		                                                        logits_cpu.data()) == 0,
 		      "cpu batched project failed");
-		CHECK(mtl->project_hidden_to_logits(rows.data(), n_rows, logits_mtl.data()) == 0,
+		CHECK(mtl->scope_capability()->project_hidden_to_logits(rows.data(), n_rows,
+		                                                        logits_mtl.data()) == 0,
 		      "mtl batched project failed");
 		CHECK(max_rel_diff(logits_mtl, logits_cpu) < 1e-4, "batched project_hidden_to_logits mismatch");
 	}

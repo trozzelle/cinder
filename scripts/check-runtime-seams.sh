@@ -10,6 +10,7 @@
 #   4. Zero-GPU transitive include isolation on engine/model_fit.{h,cpp},
 #      engine/engine_{options,config}.h, engine/model_memory_geometry.{h,cpp},
 #      and engine/scope_capture.{h,cpp}
+#   5. Zero dflash2 or eagle3 method declarations in engine/backend.h
 #
 # Pass --self-test to run built-in positive/negative self-checks.
 
@@ -76,6 +77,9 @@ FORBIDDEN_ZERO_GPU_PREFIXES = (
     "cuda",
     "objc/",
 )
+
+# Check 5: Zero dflash2 / eagle3 drafter method declarations in engine/backend.h (ADR 0003)
+BACKEND_DRAFTER_DECL_PAT = re.compile(r"\b\w*(?:dflash2|eagle3)\w*\s*\(", re.IGNORECASE)
 
 
 def strip_c_comments_and_strings(src: str, *, keep_strings: bool = False) -> str:
@@ -234,6 +238,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/metal_quant_ops.mm",
         "engine/hip_quant_ops.cpp",
         "engine/model_fit.h",
+        "engine/backend.h",
     ):
         if not (root / req).is_file():
             errors.append(f"missing expected file: {req}")
@@ -298,6 +303,16 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         if (root / rel).is_file():
             errors.extend(walk_zero_gpu_includes(root, rel))
 
+    # Check 5: Zero dflash2 or eagle3 method declarations in engine/backend.h
+    backend_src = read_rel("engine/backend.h")
+    if backend_src:
+        backend_code = strip_c_comments_and_strings(backend_src, keep_strings=False)
+        for m in BACKEND_DRAFTER_DECL_PAT.finditer(backend_code):
+            errors.append(
+                f"engine/backend.h: drafter-specific declaration '{m.group(0).rstrip('(').strip()}' "
+                "forbidden; use SidecarDrafterHost (ADR 0003)"
+            )
+
     return errors
 
 
@@ -325,6 +340,10 @@ def run_self_tests() -> None:
         "engine/kokoro_g2p.cpp": "void *h = ::dlopen(\"libespeak-ng.dylib\", 0);\n",
         "engine/engine_options.h": "#pragma once\n",
         "engine/model_fit.h": '#include "engine_options.h"\n',
+        "engine/backend.h": (
+            "// (DFlash2, EAGLE-3 sidecar capability)\n"
+            "class ComputeBackend { public: virtual SidecarDrafterHost *sidecar_drafter_host(); };\n"
+        ),
     }
 
     def run_tree(overrides: dict[str, str | None]) -> list[str]:
@@ -446,6 +465,38 @@ def run_self_tests() -> None:
         }
     )
     assert len(errs) == 1 and "forbidden GPU/scheduler include 'backend.h'" in errs[0], errs
+
+    # Positive 5: comments/strings mentioning DFlash2/EAGLE3 in backend.h are allowed
+    assert (
+        run_tree(
+            {
+                "engine/backend.h": (
+                    "/* DFlash2 / EAGLE-3 */\n"
+                    'const char *note = "dflash2_step() eagle3_step()";\n'
+                    "class ComputeBackend { virtual SidecarDrafterHost *sidecar_drafter_host(); };\n"
+                )
+            }
+        )
+        == []
+    )
+
+    # Negative 5: dflash2 or eagle3 method declarations in engine/backend.h
+    errs = run_tree(
+        {
+            "engine/backend.h": (
+                "class ComputeBackend { virtual int load_dflash2_drafter(const char *p); };\n"
+            )
+        }
+    )
+    assert len(errs) == 1 and "drafter-specific declaration" in errs[0], errs
+    errs = run_tree(
+        {
+            "engine/backend.h": (
+                "class ComputeBackend { virtual int eagle3_forward(int tok); };\n"
+            )
+        }
+    )
+    assert len(errs) == 1 and "drafter-specific declaration" in errs[0], errs
 
 
 if SELF_TEST:
