@@ -705,6 +705,14 @@ $(ASAN_DIR)/test_engine_parity: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parity.o $(
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parity.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_model_session_bootstrap: $(ASAN_OBJ_DIR)/test_cpp_test_model_session_bootstrap.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_model_session_bootstrap.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_media_ingest: $(ASAN_OBJ_DIR)/test_cpp_test_media_ingest.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_video.o $(ASAN_OBJ_DIR)/engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_media_ingest.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_media_ingest.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_video.o $(ASAN_OBJ_DIR)/engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_media_ingest.o $(ENGINE_VISION_LDFLAGS) $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
+
 $(ASAN_DIR)/test_engine_serve: $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
@@ -1119,6 +1127,8 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_scope_steer \
 	$(ASAN_DIR)/test_scope_jobs \
 	$(ASAN_DIR)/test_engine_parity \
+	$(ASAN_DIR)/test_model_session_bootstrap \
+	$(ASAN_DIR)/test_media_ingest \
 	$(ASAN_DIR)/test_engine_serve \
 	$(ASAN_DIR)/test_engine_server_ws6a \
 	$(ASAN_DIR)/test_engine_lora_serve \

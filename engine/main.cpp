@@ -12,6 +12,7 @@
 #include "cli_options.h"
 #include "model_alias.h"
 #include "model_fit.h"
+#include "model_session_bootstrap.h"
 #include "model_store.h"
 #include "kokoro_backend.h"
 #include "kokoro_tts_model.h"
@@ -804,196 +805,120 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* Detect dedicated Whisper / Parakeet STT checkpoints (or explicit --audio). */
+	/* Detect dedicated Whisper / Parakeet STT or TTS checkpoints via canonical session probe. */
 	{
-		std::unique_ptr<ModelStore> probe_store;
+		ProbedModelSession probed;
 		std::string perr;
-		if (open_model_store(opts.model_path, probe_store, &perr,
-		                     ModelStoreOpenMode::Metadata) == 0 &&
-		    probe_store) {
-			ModelConfig probe_cfg{};
-			if (probe_store->parse_model_config(probe_cfg, &perr) == 0) {
-				if (tts_apply_arch_override(opts.tts_arch, probe_cfg,
-				                            opts.model_path, opts.snac_model_path,
-				                            &perr) != 0) {
-					std::fprintf(stderr, "Error: %s\n", perr.c_str());
-					return 2;
+		const int prc = probe_model_session(opts, probed, &perr);
+		if (prc != 0) {
+			std::fprintf(stderr, "Error: %s\n",
+			             perr.empty() ? std::strerror(-prc) : perr.c_str());
+			return prc == -EINVAL ? 2 : 1;
+		}
+		const ModelConfig &probe_cfg = probed.cfg;
+		if (probed.modality == SessionModality::Whisper ||
+		    probed.modality == SessionModality::Parakeet) {
+			const char *stt_label = probed.modality == SessionModality::Parakeet
+			                                ? "Parakeet"
+			                                : "Whisper";
+			if (audio_path.empty()) {
+				std::fprintf(
+					stderr,
+					"Error: %s speech-to-text models require --audio <path>\n",
+					stt_label);
+				return 2;
+			}
+			if (probed.modality == SessionModality::Parakeet && audio_translate) {
+				std::fprintf(stderr,
+				             "Error: Parakeet speech-to-text models do not support "
+				             "--translate (use transcription only)\n");
+				return 2;
+			}
+			std::string norm_lang;
+			if (!audio_language.empty()) {
+				norm_lang = whisper_normalize_language(audio_language);
+				if (norm_lang.empty()) {
+					if (probed.modality == SessionModality::Whisper) {
+						std::fprintf(stderr,
+						             "Error: unsupported Whisper language "
+						             "'%s'\n",
+						             audio_language.c_str());
+						return 2;
+					}
+					norm_lang = audio_language;
 				}
-				if (probe_cfg.is_stt()) {
-					const char *stt_label =
-						probe_cfg.is_parakeet() ? "Parakeet" : "Whisper";
-					if (audio_path.empty()) {
-						std::fprintf(stderr,
-						             "Error: %s speech-to-text models "
-						             "require --audio <path>\n",
-						             stt_label);
-						return 2;
-					}
-					if (probe_cfg.is_parakeet() && audio_translate) {
-						std::fprintf(
-							stderr,
-							"Error: Parakeet speech-to-text models "
-							"do not support --translate (use "
-							"transcription only)\n");
-						return 2;
-					}
-					std::string norm_lang;
-					if (!audio_language.empty()) {
-						norm_lang =
-							whisper_normalize_language(audio_language);
-						if (norm_lang.empty()) {
-							if (probe_cfg.is_whisper()) {
-								std::fprintf(
-									stderr,
-									"Error: unsupported "
-									"Whisper language "
-									"'%s'\n",
-									audio_language.c_str());
-								return 2;
-							}
-							norm_lang = audio_language;
-						}
-					}
-					std::unique_ptr<ModelStore> sstore;
-					std::string serr;
-					if (open_model_store(opts.model_path, sstore, &serr) != 0 ||
-					    !sstore) {
-						std::fprintf(stderr, "Error opening %s model: %s\n",
-						             stt_label, serr.c_str());
-						return 1;
-					}
-					ModelConfig scfg{};
-					if (sstore->parse_model_config(scfg, &serr) != 0 ||
-					    !scfg.is_stt()) {
-						std::fprintf(stderr,
-						             "Error parsing %s config: %s\n",
-						             stt_label, serr.c_str());
-						return 1;
-					}
-					Tokenizer wtok;
-					if (scfg.is_whisper() &&
-					    sstore->load_tokenizer(wtok, &serr) != 0) {
-						std::fprintf(
-							stderr,
-							"Error loading Whisper tokenizer: %s\n",
-							serr.c_str());
-						return 1;
-					}
-					ExecMode chosen = opts.mode;
-					if (opts.auto_mode) {
-						ModelFootprint fp{};
-						const int frc = inspect_model_footprint_store(
-							*sstore, scfg, opts.kv_type_k,
-							opts.kv_type_v, fp);
-						if (frc != 0) {
-							std::fprintf(stderr,
-							             "Error inspecting %s model "
-							             "footprint (%d)\n",
-							             stt_label, frc);
-							return 1;
-						}
-						FitRequest freq{};
-						freq.policy = opts.auto_policy;
-						freq.hip_vram_budget_gb = opts.hip_vram_budget_gb;
-						freq.metal_vram_budget_gb =
-							opts.metal_vram_budget_gb;
-						bool hip_avail = false;
-						uint64_t hip_total = 0u;
-						uint64_t hip_free = 0u;
-						if (fit_request_needs_hip(freq)) {
-							hip_avail = probe_hip_device_vram(
-								opts.hip_lib_path, hip_total,
-								hip_free);
-						}
-						const HardwareProfile hw =
-							detect_host_hardware_profile(
-								hip_avail, hip_total, hip_free, 0u);
-						const FitPlan plan = plan_model_fit(fp, hw, freq);
-						if (!plan.fits) {
-							std::string reason = plan.reason;
-							if (reason.empty()) {
-								reason = std::string(stt_label) +
-								         " model does not fit "
-								         "available device memory";
-							}
-							std::fprintf(stderr, "Error: %s\n",
-							             reason.c_str());
-							return 1;
-						}
-						chosen = plan.chosen_mode;
-					}
-					std::unique_ptr<SttEngine> stt_eng;
-					if (scfg.is_parakeet()) {
-						std::unique_ptr<ParakeetBackend> pb;
-						if (chosen == ExecMode::SingleCpu) {
-							pb = create_cpu_parakeet_backend();
-						} else if (chosen == ExecMode::SingleMetal) {
-							pb = create_metal_parakeet_backend();
-						} else if (chosen == ExecMode::SingleHip) {
-							pb = create_hip_parakeet_backend();
-						} else {
-							std::fprintf(
-								stderr,
-								"Error: Parakeet models support "
-								"only single-cpu, single-metal, "
-								"and single-hip (got %s)\n",
-								exec_mode_name(chosen));
-							return 2;
-						}
-						if (!pb ||
-						    pb->init(*sstore, scfg.parakeet, &serr) != 0) {
-							std::fprintf(stderr,
-							             "Error initializing Parakeet "
-							             "backend: %s\n",
-							             serr.c_str());
-							return 1;
-						}
-						auto peng = std::make_unique<ParakeetEngine>();
-						if (peng->init(std::move(pb), scfg.parakeet,
-						               &serr) != 0) {
-							std::fprintf(stderr,
-							             "Error initializing Parakeet "
-							             "engine: %s\n",
-							             serr.c_str());
-							return 1;
-						}
-						stt_eng = std::move(peng);
-					} else {
-						std::unique_ptr<WhisperBackend> wb;
-						if (chosen == ExecMode::SingleCpu) {
-							wb = create_cpu_whisper_backend();
-						} else if (chosen == ExecMode::SingleMetal) {
-							wb = create_metal_whisper_backend();
-						} else if (chosen == ExecMode::SingleHip) {
-							wb = create_hip_whisper_backend();
-						} else {
-							std::fprintf(
-								stderr,
-								"Error: Whisper models support "
-								"only single-cpu, single-metal, "
-								"and single-hip (got %s)\n",
-								exec_mode_name(chosen));
-							return 2;
-						}
-						if (!wb ||
-						    wb->init(*sstore, scfg.whisper, &serr) != 0) {
-							std::fprintf(stderr,
-							             "Error initializing Whisper "
-							             "backend: %s\n",
-							             serr.c_str());
-							return 1;
-						}
-						auto weng = std::make_unique<WhisperEngine>();
-						if (weng->init(std::move(wb), scfg.whisper,
-						               std::move(wtok), &serr) != 0) {
-							std::fprintf(stderr,
-							             "Error initializing Whisper "
-							             "engine: %s\n",
-							             serr.c_str());
-							return 1;
-						}
-						stt_eng = std::move(weng);
-					}
+			}
+			std::unique_ptr<ModelStore> sstore;
+			std::string serr;
+			if (open_model_store(opts.model_path, sstore, &serr) != 0 || !sstore) {
+				std::fprintf(stderr, "Error opening %s model: %s\n", stt_label,
+				             serr.c_str());
+				return 1;
+			}
+			ModelConfig scfg{};
+			if (sstore->parse_model_config(scfg, &serr) != 0 || !scfg.is_stt()) {
+				std::fprintf(stderr, "Error parsing %s config: %s\n", stt_label,
+				             serr.c_str());
+				return 1;
+			}
+			Tokenizer wtok;
+			if (scfg.is_whisper() && sstore->load_tokenizer(wtok, &serr) != 0) {
+				std::fprintf(stderr, "Error loading Whisper tokenizer: %s\n",
+				             serr.c_str());
+				return 1;
+			}
+			ExecMode chosen = opts.mode;
+			const int mrc = resolve_single_device_modality_mode(opts, *sstore, scfg, 0u,
+			                                                    chosen, &serr);
+			if (mrc != 0) {
+				std::fprintf(stderr, "Error: %s\n", serr.c_str());
+				return mrc == -EINVAL ? 2 : 1;
+			}
+			std::unique_ptr<SttEngine> stt_eng;
+			if (scfg.is_parakeet()) {
+				std::unique_ptr<ParakeetBackend> pb;
+				const int brc = create_parakeet_session_backend(chosen, pb, &serr);
+				if (brc != 0) {
+					std::fprintf(stderr, "Error: %s\n", serr.c_str());
+					return brc == -EINVAL ? 2 : 1;
+				}
+				if (pb->init(*sstore, scfg.parakeet, &serr) != 0) {
+					std::fprintf(stderr,
+					             "Error initializing Parakeet backend: %s\n",
+					             serr.c_str());
+					return 1;
+				}
+				auto peng = std::make_unique<ParakeetEngine>();
+				if (peng->init(std::move(pb), scfg.parakeet, &serr) != 0) {
+					std::fprintf(stderr,
+					             "Error initializing Parakeet engine: %s\n",
+					             serr.c_str());
+					return 1;
+				}
+				stt_eng = std::move(peng);
+			} else {
+				std::unique_ptr<WhisperBackend> wb;
+				const int brc = create_whisper_session_backend(chosen, wb, &serr);
+				if (brc != 0) {
+					std::fprintf(stderr, "Error: %s\n", serr.c_str());
+					return brc == -EINVAL ? 2 : 1;
+				}
+				if (wb->init(*sstore, scfg.whisper, &serr) != 0) {
+					std::fprintf(stderr,
+					             "Error initializing Whisper backend: %s\n",
+					             serr.c_str());
+					return 1;
+				}
+				auto weng = std::make_unique<WhisperEngine>();
+				if (weng->init(std::move(wb), scfg.whisper, std::move(wtok),
+				               &serr) != 0) {
+					std::fprintf(stderr,
+					             "Error initializing Whisper engine: %s\n",
+					             serr.c_str());
+					return 1;
+				}
+				stt_eng = std::move(weng);
+			}
 					AudioDecodeOptions dopt{};
 					dopt.target_sample_rate = stt_eng->sample_rate();
 					dopt.max_raw_bytes = opts.max_audio_bytes;
@@ -1076,459 +1001,320 @@ int main(int argc, char **argv)
 						std::fflush(stdout);
 					}
 					return 0;
-				} else if (probe_cfg.is_tts()) {
-					if (!audio_path.empty()) {
+		} else if (probe_cfg.is_tts()) {
+			if (!audio_path.empty()) {
+				std::fprintf(stderr, "Error: --audio requires a Whisper or "
+				                     "Parakeet speech-to-text model\n");
+				return 2;
+			}
+			if (!tts_text.empty() && !tts_file.empty()) {
+				std::fprintf(stderr, "Error: --tts and --tts-file are mutually "
+				                     "exclusive\n");
+				return 2;
+			}
+			std::string input_text = tts_text;
+			if (!tts_file.empty()) {
+				if (tts_file == "-") {
+					char buf[4096];
+					while (true) {
+						const size_t n =
+							std::fread(buf, 1u, sizeof(buf), stdin);
+						if (n > 0u)
+							input_text.append(buf, n);
+						if (input_text.size() > opts.max_tts_chars + 1u)
+							break;
+						if (n < sizeof(buf))
+							break;
+					}
+				} else {
+					const int tfd = ::open(tts_file.c_str(),
+					                       O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+					if (tfd < 0) {
 						std::fprintf(stderr,
-						             "Error: --audio requires a Whisper or "
-						             "Parakeet speech-to-text model\n");
+						             "Error opening TTS input "
+						             "file '%s': %s\n",
+						             tts_file.c_str(),
+						             std::strerror(errno));
+						return 1;
+					}
+					struct stat tst;
+					std::memset(&tst, 0, sizeof(tst));
+					if (::fstat(tfd, &tst) != 0) {
+						const int e = errno;
+						::close(tfd);
+						std::fprintf(stderr,
+						             "Error stating TTS input "
+						             "file '%s': %s\n",
+						             tts_file.c_str(), std::strerror(e));
+						return 1;
+					}
+					if (S_ISDIR(tst.st_mode) || !S_ISREG(tst.st_mode)) {
+						::close(tfd);
+						std::fprintf(stderr,
+						             "Error: TTS input path "
+						             "'%s' must be a regular "
+						             "file\n",
+						             tts_file.c_str());
 						return 2;
 					}
-					if (!tts_text.empty() && !tts_file.empty()) {
-						std::fprintf(
-							stderr,
-							"Error: --tts and --tts-file are mutually "
-							"exclusive\n");
-						return 2;
-					}
-					std::string input_text = tts_text;
-					if (!tts_file.empty()) {
-						if (tts_file == "-") {
-							char buf[4096];
-							while (true) {
-								const size_t n = std::fread(
-									buf, 1u, sizeof(buf),
-									stdin);
-								if (n > 0u)
-									input_text.append(buf, n);
-								if (input_text.size() >
-								    opts.max_tts_chars + 1u)
-									break;
-								if (n < sizeof(buf))
-									break;
-							}
-						} else {
-							const int tfd = ::open(
-								tts_file.c_str(),
-								O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-							if (tfd < 0) {
-								std::fprintf(
-									stderr,
-									"Error opening TTS input "
-									"file '%s': %s\n",
-									tts_file.c_str(),
-									std::strerror(errno));
-								return 1;
-							}
-							struct stat tst;
-							std::memset(&tst, 0, sizeof(tst));
-							if (::fstat(tfd, &tst) != 0) {
-								const int e = errno;
-								::close(tfd);
-								std::fprintf(
-									stderr,
-									"Error stating TTS input "
-									"file '%s': %s\n",
-									tts_file.c_str(),
-									std::strerror(e));
-								return 1;
-							}
-							if (S_ISDIR(tst.st_mode) ||
-							    !S_ISREG(tst.st_mode)) {
-								::close(tfd);
-								std::fprintf(
-									stderr,
-									"Error: TTS input path "
-									"'%s' must be a regular "
-									"file\n",
-									tts_file.c_str());
-								return 2;
-							}
-							char buf[4096];
-							for (;;) {
-								const ssize_t got = ::read(
-									tfd, buf, sizeof(buf));
-								if (got < 0) {
-									if (errno == EINTR)
-										continue;
-									const int e = errno;
-									::close(tfd);
-									std::fprintf(
-										stderr,
-										"Error reading TTS "
-										"input file '%s': "
-										"%s\n",
-										tts_file.c_str(),
-										std::strerror(e));
-									return 1;
-								}
-								if (got == 0)
-									break;
-								input_text.append(
-									buf,
-									static_cast<size_t>(got));
-								if (input_text.size() >
-								    opts.max_tts_chars + 1u)
-									break;
-							}
+					char buf[4096];
+					for (;;) {
+						const ssize_t got = ::read(tfd, buf, sizeof(buf));
+						if (got < 0) {
+							if (errno == EINTR)
+								continue;
+							const int e = errno;
 							::close(tfd);
-						}
-					}
-					if (input_text.empty()) {
-						std::fprintf(
-							stderr,
-							"Error: TTS models require --tts <text> "
-							"or --tts-file <path>\n");
-						return 2;
-					}
-					if (input_text.size() > opts.max_tts_chars) {
-						std::fprintf(
-							stderr,
-							"Error: TTS input exceeds --max-tts-chars "
-							"(%zu > %u)\n",
-							input_text.size(), opts.max_tts_chars);
-						return 2;
-					}
-					if (audio_output_path.empty() && !tts_to_stdout &&
-					    ::isatty(STDOUT_FILENO) != 0) {
-						std::fprintf(
-							stderr,
-							"Error: refusing to write binary audio to "
-							"a terminal; pass --output <path> or "
-							"--stdout\n");
-						return 2;
-					}
-					TtsAudioFormat tts_fmt = TtsAudioFormat::Wav;
-					if (!parse_tts_audio_format(tts_format_str, tts_fmt)) {
-						std::fprintf(stderr,
-						             "Error: invalid --tts-format '%s'\n",
-						             tts_format_str.c_str());
-						return 2;
-					}
-
-					auto resolve_single_device_mode =
-						[&](const ModelStore &st, const ModelConfig &mcfg,
-					            const char *label, ExecMode &chosen) -> int {
-						chosen = opts.mode;
-						if (!opts.auto_mode)
-							return 0;
-						ModelFootprint fp{};
-						const int frc = inspect_model_footprint_store(
-							st, mcfg, opts.kv_type_k, opts.kv_type_v,
-							fp);
-						if (frc != 0) {
 							std::fprintf(stderr,
-							             "Error inspecting %s model "
-							             "footprint (%d)\n",
-							             label, frc);
+							             "Error reading TTS "
+							             "input file '%s': "
+							             "%s\n",
+							             tts_file.c_str(),
+							             std::strerror(e));
 							return 1;
 						}
-						FitRequest freq{};
-						freq.policy = opts.auto_policy;
-						freq.hip_vram_budget_gb = opts.hip_vram_budget_gb;
-						freq.metal_vram_budget_gb =
-							opts.metal_vram_budget_gb;
-						bool hip_avail = false;
-						uint64_t hip_total = 0u;
-						uint64_t hip_free = 0u;
-						if (fit_request_needs_hip(freq)) {
-							hip_avail = probe_hip_device_vram(
-								opts.hip_lib_path, hip_total,
-								hip_free);
-						}
-						const HardwareProfile hw =
-							detect_host_hardware_profile(
-								hip_avail, hip_total, hip_free, 0u);
-						const FitPlan plan = plan_model_fit(fp, hw, freq);
-						if (!plan.fits) {
-							std::string reason = plan.reason;
-							if (reason.empty()) {
-								reason = std::string(label) +
-								         " model does not fit "
-								         "available device memory";
-							}
-							std::fprintf(stderr, "Error: %s\n",
-							             reason.c_str());
-							return 1;
-						}
-						chosen = plan.chosen_mode;
-						return 0;
-					};
-
-					DualGpuEngine orpheus_llm;
-					std::unique_ptr<TtsEngine> tts_engine;
-					std::string terr;
-
-					if (probe_cfg.arch == ArchKind::OrpheusTts) {
-						std::string snac_path;
-						if (snac_resolve_model_path(
-							    opts.snac_model_path,
-							    probe_cfg.orpheus.model_dir, snac_path,
-							    &terr) != 0) {
-							std::fprintf(stderr,
-							             "Error resolving SNAC 24 kHz "
-							             "model: %s\n",
-							             terr.c_str());
-							return 1;
-						}
-						if (orpheus_llm.init(opts, &terr) != 0) {
-							std::fprintf(
-								stderr,
-								"Error initializing Orpheus-3B "
-								"backbone: %s\n",
-								terr.c_str());
-							return 1;
-						}
-						const ExecMode chosen = orpheus_llm.options().mode;
-						std::unique_ptr<SnacDecoderBackend> snac;
-						if (chosen == ExecMode::SingleCpu) {
-							snac = create_cpu_snac_decoder_backend();
-						} else if (chosen == ExecMode::SingleHip) {
-							snac = create_hip_snac_decoder_backend();
-						} else {
-							snac = create_metal_snac_decoder_backend();
-						}
-						if (!snac || snac->init(snac_path, &terr) != 0) {
-							orpheus_llm.shutdown();
-							std::fprintf(
-								stderr,
-								"Error initializing SNAC 24 kHz "
-								"decoder: %s\n",
-								terr.empty() ? "backend error"
-									     : terr.c_str());
-							return 1;
-						}
-						OrpheusTtsConfig ocfg = probe_cfg.orpheus;
-						ocfg.snac_model_path = snac_path;
-						auto oeng = std::make_unique<OrpheusTtsEngine>();
-						if (oeng->init(&orpheus_llm, ocfg, std::move(snac),
-						               &terr) != 0) {
-							orpheus_llm.shutdown();
-							std::fprintf(
-								stderr,
-								"Error initializing Orpheus-3B "
-								"engine: %s\n",
-								terr.c_str());
-							return 1;
-						}
-						tts_engine = std::move(oeng);
-					} else {
-						std::unique_ptr<ModelStore> tstore;
-						if (open_model_store(opts.model_path, tstore,
-						                     &terr) != 0 ||
-						    !tstore) {
-							std::fprintf(
-								stderr,
-								"Error opening TTS model: %s\n",
-								terr.c_str());
-							return 1;
-						}
-						ModelConfig tcfg{};
-						if (tstore->parse_model_config(tcfg, &terr) != 0 ||
-						    !tcfg.is_tts()) {
-							std::fprintf(
-								stderr,
-								"Error parsing TTS config: %s\n",
-								terr.c_str());
-							return 1;
-						}
-						if (probe_cfg.arch == ArchKind::Kokoro) {
-							if (tcfg.kokoro.model_dir.empty())
-								tcfg.kokoro.model_dir =
-									opts.model_path;
-							ExecMode chosen = opts.mode;
-							if (resolve_single_device_mode(
-								    *tstore, tcfg, "Kokoro-82M",
-								    chosen) != 0)
-								return 1;
-							std::unique_ptr<KokoroBackend> kb;
-							if (chosen == ExecMode::SingleCpu) {
-								kb = create_cpu_kokoro_backend();
-							} else if (chosen ==
-							           ExecMode::SingleMetal) {
-								kb = create_metal_kokoro_backend();
-							} else if (chosen == ExecMode::SingleHip) {
-								kb = create_hip_kokoro_backend();
-							} else {
-								std::fprintf(
-									stderr,
-									"Error: Kokoro-82M models "
-									"support only single-cpu, "
-									"single-metal, and "
-									"single-hip (got %s)\n",
-									exec_mode_name(chosen));
-								return 2;
-							}
-							auto keng =
-								std::make_unique<KokoroTtsEngine>();
-							if (!kb ||
-							    keng->init(*tstore, tcfg.kokoro,
-							               std::move(kb), &terr) != 0) {
-								std::fprintf(
-									stderr,
-									"Error initializing "
-									"Kokoro-82M engine: %s\n",
-									terr.empty()
-										? "backend error"
-										: terr.c_str());
-								return 1;
-							}
-							tts_engine = std::move(keng);
-						} else {
-							Tokenizer ttok;
-							if (tstore->load_tokenizer(ttok, &terr) !=
-							    0) {
-								std::fprintf(
-									stderr,
-									"Error loading Qwen3-TTS "
-									"tokenizer: %s\n",
-									terr.c_str());
-								return 1;
-							}
-							ExecMode chosen = opts.mode;
-							if (resolve_single_device_mode(
-								    *tstore, tcfg, "Qwen3-TTS",
-								    chosen) != 0)
-								return 1;
-							std::unique_ptr<TtsBackend> tb;
-							if (chosen == ExecMode::SingleCpu) {
-								tb = create_cpu_tts_backend();
-							} else if (chosen ==
-							           ExecMode::SingleMetal) {
-								tb = create_metal_tts_backend();
-							} else if (chosen == ExecMode::SingleHip) {
-								tb = create_hip_tts_backend();
-							} else {
-								std::fprintf(
-									stderr,
-									"Error: Qwen3-TTS models "
-									"support only single-cpu, "
-									"single-metal, and "
-									"single-hip (got %s)\n",
-									exec_mode_name(chosen));
-								return 2;
-							}
-							auto teng =
-								std::make_unique<Qwen3TtsEngine>();
-							if (!tb ||
-							    teng->init(*tstore, tcfg.tts,
-							               std::move(ttok),
-							               std::move(tb), &terr) != 0) {
-								std::fprintf(
-									stderr,
-									"Error initializing "
-									"Qwen3-TTS engine: %s\n",
-									terr.empty()
-										? "backend error"
-										: terr.c_str());
-								return 1;
-							}
-							tts_engine = std::move(teng);
-						}
+						if (got == 0)
+							break;
+						input_text.append(buf, static_cast<size_t>(got));
+						if (input_text.size() > opts.max_tts_chars + 1u)
+							break;
 					}
-
-					TtsRequest treq;
-					treq.input = input_text;
-					treq.voice = (tts_engine->requires_explicit_voice() &&
-					              !tts_voice_explicit)
-					                     ? std::string()
-					                     : tts_voice;
-					treq.instructions = tts_instructions;
-					treq.language =
-						audio_language.empty() ? "auto" : audio_language;
-					treq.speed = tts_speed;
-					treq.max_audio_seconds = opts.max_tts_seconds;
-					treq.seed = opts.seed;
-					treq.has_seed = seed_explicit;
-					treq.ref_text = tts_ref_text;
-					treq.x_vector_only = tts_x_vector_only;
-					if (!tts_ref_audio.empty()) {
-						AudioDecodeOptions ropt;
-						const uint32_t ref_sr =
-							tts_engine->ref_sample_rate();
-						ropt.target_sample_rate =
-							ref_sr > 0u ? ref_sr : 24000u;
-						ropt.max_raw_bytes = kDefaultMaxRefAudioBytes;
-						ropt.max_duration_sec = kDefaultMaxRefAudioSec;
-						DecodedAudio rdec;
-						if (audio_decode_file(tts_ref_audio, ropt, rdec,
-						                      &terr) != 0) {
-							tts_engine.reset();
-							orpheus_llm.shutdown();
-							std::fprintf(
-								stderr,
-								"Error decoding --ref-audio '%s': "
-								"%s\n",
-								tts_ref_audio.c_str(),
-								terr.c_str());
-							return 1;
-						}
-						treq.ref_audio_pcm_24k = std::move(rdec.pcm);
-					}
-					TtsResult tres;
-					if (tts_engine->synthesize(treq, tres, &terr) != 0) {
-						tts_engine.reset();
-						orpheus_llm.shutdown();
-						std::fprintf(stderr,
-						             "Error synthesizing speech: %s\n",
-						             terr.c_str());
-						return 1;
-					}
-					tts_engine.reset();
-					orpheus_llm.shutdown();
-					std::vector<uint8_t> encoded;
-					if (audio_encode_bytes(tres.pcm_24k.data(),
-					                       tres.pcm_24k.size(),
-					                       tres.sample_rate, tts_fmt, encoded,
-					                       &terr) != 0) {
-						std::fprintf(stderr,
-						             "Error encoding TTS audio: %s\n",
-						             terr.c_str());
-						return 1;
-					}
-					if (!audio_output_path.empty()) {
-						std::ofstream outf(audio_output_path,
-						                   std::ios::binary |
-						                           std::ios::trunc);
-						if (!outf) {
-							std::fprintf(
-								stderr,
-								"Error opening output file '%s'\n",
-								audio_output_path.c_str());
-							return 1;
-						}
-						outf.write(reinterpret_cast<const char *>(
-								   encoded.data()),
-						           static_cast<std::streamsize>(
-								   encoded.size()));
-						if (!outf.good()) {
-							std::fprintf(
-								stderr,
-								"Error writing output file '%s'\n",
-								audio_output_path.c_str());
-							return 1;
-						}
-					} else {
-						if (!encoded.empty()) {
-							std::fwrite(encoded.data(), 1u,
-							            encoded.size(), stdout);
-						}
-						std::fflush(stdout);
-					}
-					return 0;
-				} else if (!audio_path.empty()) {
-					std::fprintf(
-						stderr,
-						"Error: --audio requires a Whisper or Parakeet "
-						"speech-to-text model\n");
-					return 2;
-				} else if (!tts_text.empty() || !tts_file.empty()) {
-					std::fprintf(
-						stderr,
-						"Error: --tts requires a TTS text-to-speech model "
-						"(Qwen3-TTS, Orpheus-3B, or Kokoro-82M)\n");
-					return 2;
+					::close(tfd);
 				}
 			}
+			if (input_text.empty()) {
+				std::fprintf(stderr, "Error: TTS models require --tts <text> "
+				                     "or --tts-file <path>\n");
+				return 2;
+			}
+			if (input_text.size() > opts.max_tts_chars) {
+				std::fprintf(stderr,
+				             "Error: TTS input exceeds --max-tts-chars "
+				             "(%zu > %u)\n",
+				             input_text.size(), opts.max_tts_chars);
+				return 2;
+			}
+			if (audio_output_path.empty() && !tts_to_stdout &&
+			    ::isatty(STDOUT_FILENO) != 0) {
+				std::fprintf(stderr, "Error: refusing to write binary audio to "
+				                     "a terminal; pass --output <path> or "
+				                     "--stdout\n");
+				return 2;
+			}
+			TtsAudioFormat tts_fmt = TtsAudioFormat::Wav;
+			if (!parse_tts_audio_format(tts_format_str, tts_fmt)) {
+				std::fprintf(stderr, "Error: invalid --tts-format '%s'\n",
+				             tts_format_str.c_str());
+				return 2;
+			}
+
+			DualGpuEngine orpheus_llm;
+			std::unique_ptr<TtsEngine> tts_engine;
+			std::string terr;
+
+			if (probed.modality == SessionModality::OrpheusTts) {
+				std::string snac_path;
+				if (snac_resolve_model_path(opts.snac_model_path,
+				                            probe_cfg.orpheus.model_dir, snac_path,
+				                            &terr) != 0) {
+					std::fprintf(stderr,
+					             "Error resolving SNAC 24 kHz "
+					             "model: %s\n",
+					             terr.c_str());
+					return 1;
+				}
+				if (orpheus_llm.init(opts, &terr) != 0) {
+					std::fprintf(stderr,
+					             "Error initializing Orpheus-3B "
+					             "backbone: %s\n",
+					             terr.c_str());
+					return 1;
+				}
+				const ExecMode chosen = orpheus_llm.options().mode;
+				const ExecMode snac_mode = (chosen == ExecMode::SingleCpu ||
+				                            chosen == ExecMode::SingleHip)
+				                                   ? chosen
+				                                   : ExecMode::SingleMetal;
+				std::unique_ptr<SnacDecoderBackend> snac;
+				if (create_snac_session_backend(snac_mode, snac, &terr) != 0 ||
+				    !snac || snac->init(snac_path, &terr) != 0) {
+					orpheus_llm.shutdown();
+					std::fprintf(stderr,
+					             "Error initializing SNAC 24 kHz "
+					             "decoder: %s\n",
+					             terr.empty() ? "backend error" : terr.c_str());
+					return 1;
+				}
+				OrpheusTtsConfig ocfg = probe_cfg.orpheus;
+				ocfg.snac_model_path = snac_path;
+				auto oeng = std::make_unique<OrpheusTtsEngine>();
+				if (oeng->init(&orpheus_llm, ocfg, std::move(snac), &terr) != 0) {
+					orpheus_llm.shutdown();
+					std::fprintf(stderr,
+					             "Error initializing Orpheus-3B "
+					             "engine: %s\n",
+					             terr.c_str());
+					return 1;
+				}
+				tts_engine = std::move(oeng);
+			} else {
+				std::unique_ptr<ModelStore> tstore;
+				if (open_model_store(opts.model_path, tstore, &terr) != 0 ||
+				    !tstore) {
+					std::fprintf(stderr, "Error opening TTS model: %s\n",
+					             terr.c_str());
+					return 1;
+				}
+				ModelConfig tcfg{};
+				if (tstore->parse_model_config(tcfg, &terr) != 0 ||
+				    !tcfg.is_tts()) {
+					std::fprintf(stderr, "Error parsing TTS config: %s\n",
+					             terr.c_str());
+					return 1;
+				}
+				if (probed.modality == SessionModality::KokoroTts) {
+					if (tcfg.kokoro.model_dir.empty())
+						tcfg.kokoro.model_dir = opts.model_path;
+					ExecMode chosen = opts.mode;
+					const int mrc = resolve_single_device_modality_mode(
+						opts, *tstore, tcfg, 0u, chosen, &terr);
+					if (mrc != 0) {
+						std::fprintf(stderr, "Error: %s\n", terr.c_str());
+						return mrc == -EINVAL ? 2 : 1;
+					}
+					std::unique_ptr<KokoroBackend> kb;
+					const int brc =
+						create_kokoro_session_backend(chosen, kb, &terr);
+					if (brc != 0) {
+						std::fprintf(stderr, "Error: %s\n", terr.c_str());
+						return brc == -EINVAL ? 2 : 1;
+					}
+					auto keng = std::make_unique<KokoroTtsEngine>();
+					if (keng->init(*tstore, tcfg.kokoro, std::move(kb),
+					               &terr) != 0) {
+						std::fprintf(stderr,
+						             "Error initializing "
+						             "Kokoro-82M engine: %s\n",
+						             terr.empty() ? "backend error"
+						                          : terr.c_str());
+						return 1;
+					}
+					tts_engine = std::move(keng);
+				} else {
+					Tokenizer ttok;
+					if (tstore->load_tokenizer(ttok, &terr) != 0) {
+						std::fprintf(stderr,
+						             "Error loading Qwen3-TTS "
+						             "tokenizer: %s\n",
+						             terr.c_str());
+						return 1;
+					}
+					ExecMode chosen = opts.mode;
+					const int mrc = resolve_single_device_modality_mode(
+						opts, *tstore, tcfg, 0u, chosen, &terr);
+					if (mrc != 0) {
+						std::fprintf(stderr, "Error: %s\n", terr.c_str());
+						return mrc == -EINVAL ? 2 : 1;
+					}
+					std::unique_ptr<TtsBackend> tb;
+					const int brc =
+						create_qwen3_tts_session_backend(chosen, tb, &terr);
+					if (brc != 0) {
+						std::fprintf(stderr, "Error: %s\n", terr.c_str());
+						return brc == -EINVAL ? 2 : 1;
+					}
+					auto teng = std::make_unique<Qwen3TtsEngine>();
+					if (teng->init(*tstore, tcfg.tts, std::move(ttok),
+					               std::move(tb), &terr) != 0) {
+						std::fprintf(stderr,
+						             "Error initializing "
+						             "Qwen3-TTS engine: %s\n",
+						             terr.empty() ? "backend error"
+						                          : terr.c_str());
+						return 1;
+					}
+					tts_engine = std::move(teng);
+				}
+			}
+
+			TtsRequest treq;
+			treq.input = input_text;
+			treq.voice = (tts_engine->requires_explicit_voice() && !tts_voice_explicit)
+			                     ? std::string()
+			                     : tts_voice;
+			treq.instructions = tts_instructions;
+			treq.language = audio_language.empty() ? "auto" : audio_language;
+			treq.speed = tts_speed;
+			treq.max_audio_seconds = opts.max_tts_seconds;
+			treq.seed = opts.seed;
+			treq.has_seed = seed_explicit;
+			treq.ref_text = tts_ref_text;
+			treq.x_vector_only = tts_x_vector_only;
+			if (!tts_ref_audio.empty()) {
+				AudioDecodeOptions ropt;
+				const uint32_t ref_sr = tts_engine->ref_sample_rate();
+				ropt.target_sample_rate = ref_sr > 0u ? ref_sr : 24000u;
+				ropt.max_raw_bytes = kDefaultMaxRefAudioBytes;
+				ropt.max_duration_sec = kDefaultMaxRefAudioSec;
+				DecodedAudio rdec;
+				if (audio_decode_file(tts_ref_audio, ropt, rdec, &terr) != 0) {
+					tts_engine.reset();
+					orpheus_llm.shutdown();
+					std::fprintf(stderr,
+					             "Error decoding --ref-audio '%s': "
+					             "%s\n",
+					             tts_ref_audio.c_str(), terr.c_str());
+					return 1;
+				}
+				treq.ref_audio_pcm_24k = std::move(rdec.pcm);
+			}
+			TtsResult tres;
+			if (tts_engine->synthesize(treq, tres, &terr) != 0) {
+				tts_engine.reset();
+				orpheus_llm.shutdown();
+				std::fprintf(stderr, "Error synthesizing speech: %s\n",
+				             terr.c_str());
+				return 1;
+			}
+			tts_engine.reset();
+			orpheus_llm.shutdown();
+			std::vector<uint8_t> encoded;
+			if (audio_encode_bytes(tres.pcm_24k.data(), tres.pcm_24k.size(),
+			                       tres.sample_rate, tts_fmt, encoded, &terr) != 0) {
+				std::fprintf(stderr, "Error encoding TTS audio: %s\n",
+				             terr.c_str());
+				return 1;
+			}
+			if (!audio_output_path.empty()) {
+				std::ofstream outf(audio_output_path,
+				                   std::ios::binary | std::ios::trunc);
+				if (!outf) {
+					std::fprintf(stderr, "Error opening output file '%s'\n",
+					             audio_output_path.c_str());
+					return 1;
+				}
+				outf.write(reinterpret_cast<const char *>(encoded.data()),
+				           static_cast<std::streamsize>(encoded.size()));
+				if (!outf.good()) {
+					std::fprintf(stderr, "Error writing output file '%s'\n",
+					             audio_output_path.c_str());
+					return 1;
+				}
+			} else {
+				if (!encoded.empty()) {
+					std::fwrite(encoded.data(), 1u, encoded.size(), stdout);
+				}
+				std::fflush(stdout);
+			}
+			return 0;
+		} else if (!audio_path.empty()) {
+			std::fprintf(stderr, "Error: --audio requires a Whisper or Parakeet "
+			                     "speech-to-text model\n");
+			return 2;
+		} else if (!tts_text.empty() || !tts_file.empty()) {
+			std::fprintf(stderr, "Error: --tts requires a TTS text-to-speech model "
+			                     "(Qwen3-TTS, Orpheus-3B, or Kokoro-82M)\n");
+			return 2;
 		}
 	}
 

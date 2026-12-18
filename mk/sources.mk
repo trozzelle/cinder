@@ -121,10 +121,12 @@ ENGINE_FULL_EXTRA_NAMES := \
 	scope_lens \
 	scheduler \
 	scheduler_exec \
+	model_session_bootstrap \
 	calibrate_probe \
 	calibrate_probe_hip
 
 ENGINE_SERVER_NAMES := \
+	media_ingest \
 	server \
 	scope_live \
 	scope_store \
