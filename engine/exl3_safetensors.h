@@ -68,12 +68,9 @@ public:
 
 private:
 	enum class TransformKind : uint8_t {
-		Direct         = 0, /* zero-copy mmap view (1-plane GGML/float) */
-		Exl3Matrix     = 1, /* native 3-plane EXL3 (dense 2D or pre-stacked 3D) */
-		Exl3Experts    = 2, /* per-expert 2D EXL3 stems stacked into 3D [K, R, E] */
-		NormAddOneF32  = 3, /* F32(x) + 1.0f for zero-centered Qwen3.5+ RMSNorm */
-		NegExpF32      = 4, /* -expf(F32(x)) for linear_attn.A_log -> ssm_a */
-		CastF32        = 5, /* F16/BF16 -> F32 (e.g. dt_bias, ssm_norm, conv1d) */
+		Common = 0,      /* SfCommonTransform (Direct, F32 transforms) */
+		Exl3Matrix = 1,  /* native 3-plane EXL3 (dense 2D or pre-stacked 3D) */
+		Exl3Experts = 2, /* per-expert 2D EXL3 stems stacked into 3D [K, R, E] */
 	};
 
 	/* Validated geometry of one EXL3 stem (one trellis tensor + its vectors). */
@@ -101,8 +98,9 @@ private:
 
 	struct TensorRecipe {
 		TensorView              view;
-		TransformKind           transform = TransformKind::Direct;
-		SafetensorsRawTensor    primary;
+		TransformKind transform = TransformKind::Common;
+		SfCommonTransform common = SfCommonTransform::Direct;
+		SafetensorsTensorEntry primary;
 		Exl3Source              exl3;       /* Exl3Matrix */
 		std::vector<Exl3Source> experts;    /* Exl3Experts */
 	};

@@ -8,7 +8,6 @@
  */
 
 #include "fp4_safetensors.h"
-#include "ggml_dequant.h"
 #include "json.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
@@ -51,20 +50,6 @@ bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
 bool checked_mul_size(size_t a, size_t b, size_t &out)
 {
 	return !__builtin_mul_overflow(a, b, &out);
-}
-
-float read_scalar_f32(const uint8_t *p, PlaneDtype dt, size_t idx)
-{
-	if (dt == PlaneDtype::F32) {
-		float v = 0.0f;
-		std::memcpy(&v, p + idx * 4u, 4u);
-		return v;
-	}
-	if (dt == PlaneDtype::F16)
-		return f16_to_f32(read_u16_le(p + idx * 2u));
-	if (dt == PlaneDtype::BF16)
-		return bf16_to_f32(read_u16_le(p + idx * 2u));
-	return 0.0f;
 }
 
 bool fp4_split_suffix(const std::string &name, std::string &stem, std::string &suffix)
@@ -451,15 +436,7 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 	}
 
-	struct ExpertKey {
-		uint32_t    layer;
-		std::string kind;
-		bool operator<(const ExpertKey &o) const
-		{
-			return layer != o.layer ? layer < o.layer : kind < o.kind;
-		}
-	};
-	std::map<ExpertKey, std::map<uint32_t, TensorRecipe>> per_expert_map;
+	std::map<SfExpertKey, std::map<uint32_t, TensorRecipe>> per_expert_map;
 
 	auto build_single_recipe = [&](const std::string &raw_name,
 				       const std::string &raw_stem,
@@ -795,156 +772,16 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 			return 0;
 		}
 
-		/* Case 2: Special numerical transforms for Qwen3.5+ / Mamba-2 / ShortConv */
-		if (ends_with(canon, ".ssm_a") || ends_with(canon, ".ssm_conv1d.weight") ||
-		    ends_with(canon, ".shortconv.conv.weight") ||
-		    hf_is_zero_centered_norm(cfg.arch, canon) || ends_with(canon, ".ssm_dt.bias") ||
-		    ends_with(canon, ".ssm_norm.weight") || ends_with(canon, ".ssm_d") ||
-		    ends_with(canon, ".ssm_conv1d.bias") ||
-		    ends_with(canon, ".shortconv.conv.bias")) {
-			if (!plane_dtype_is_float(rt.dtype)) {
-				set_err(err, "unsupported non-float dtype on transformed tensor '" +
-					     raw_name + "'");
-				return -EINVAL;
-			}
-		}
-
-		if (ends_with(canon, ".ssm_a")) {
-			if (rt.shape.size() != 1u) {
-				set_err(err, "unexpected ssm_a rank on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			uint64_t nb = 0u;
-			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, "ssm_a byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform    = TransformKind::NegExpF32;
-			rec.view.format  = WeightFormat::GgmlBlock;
-			rec.view.type    = GgmlType::F32;
-			rec.view.ndims   = 1u;
-			rec.view.dims[0] = rt.shape[0];
-			rec.view.nbytes  = static_cast<size_t>(nb);
-			rec.view.data    = rt.data;
-			return 0;
-		}
-		if (ends_with(canon, ".ssm_conv1d.weight") ||
-		    ends_with(canon, ".shortconv.conv.weight")) {
-			if (rt.shape.size() < 2u || rt.shape.size() > 3u) {
-				set_err(err, "unexpected conv1d shape on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			const uint64_t C = rt.shape[0];
-			uint64_t K = 0u;
-			if (rt.shape.size() == 3u) {
-				if (rt.shape[1] == 1u)
-					K = rt.shape[2];
-				else if (rt.shape[2] == 1u)
-					K = rt.shape[1];
-				else {
-					set_err(err, "3D conv1d weight must have a singleton dim on '" +
-						     raw_name + "'");
-					return -EINVAL;
-				}
-			} else {
-				K = rt.shape[1];
-			}
-			uint64_t kc = 0u, nb = 0u;
-			if (!checked_mul_u64(K, C, kc) || !checked_mul_u64(kc, 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, "conv1d byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform    = TransformKind::CastF32;
-			rec.view.format  = WeightFormat::GgmlBlock;
-			rec.view.type    = GgmlType::F32;
-			rec.view.ndims   = 2u;
-			rec.view.dims[0] = K;
-			rec.view.dims[1] = C;
-			rec.view.nbytes  = static_cast<size_t>(nb);
-			rec.view.data    = rt.data;
-			return 0;
-		}
-		if (hf_is_zero_centered_norm(cfg.arch, canon)) {
-			if (rt.shape.size() != 1u) {
-				set_err(err, "unexpected RMSNorm rank on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			uint64_t nb = 0u;
-			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, "RMSNorm byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform    = TransformKind::NormAddOneF32;
-			rec.view.format  = WeightFormat::GgmlBlock;
-			rec.view.type    = GgmlType::F32;
-			rec.view.ndims   = 1u;
-			rec.view.dims[0] = rt.shape[0];
-			rec.view.nbytes  = static_cast<size_t>(nb);
-			rec.view.data    = rt.data;
-			return 0;
-		}
-		if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight") ||
-		    ends_with(canon, ".ssm_d") || ends_with(canon, ".ssm_conv1d.bias") ||
-		    ends_with(canon, ".shortconv.conv.bias")) {
-			if (rt.shape.size() != 1u) {
-				set_err(err, "unexpected 1D SSM tensor rank on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			uint64_t nb = 0u;
-			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, "1D SSM tensor byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform    = TransformKind::CastF32;
-			rec.view.format  = WeightFormat::GgmlBlock;
-			rec.view.type    = GgmlType::F32;
-			rec.view.ndims   = 1u;
-			rec.view.dims[0] = rt.shape[0];
-			rec.view.nbytes  = static_cast<size_t>(nb);
-			rec.view.data    = rt.data;
-			return 0;
-		}
-
-		/* Case 3: Direct unquantized tensor (F32 / F16 / BF16) */
-		GgmlType gt = GgmlType::Unknown;
-		if (rt.dtype == PlaneDtype::F32)       gt = GgmlType::F32;
-		else if (rt.dtype == PlaneDtype::F16)  gt = GgmlType::F16;
-		else if (rt.dtype == PlaneDtype::BF16) gt = GgmlType::BF16;
-		else {
-			set_err(err, "unsupported unquantized dtype on '" + raw_name + "'");
-			return -ENOTSUP;
-		}
-
-		rec.transform   = TransformKind::Direct;
-		rec.view.format = WeightFormat::GgmlBlock;
-		rec.view.type   = gt;
-		if (canon == "vision.patch_embed.weight" && rt.shape.size() > 2u) {
-			/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. */
-			uint64_t in_flat = 1u;
-			for (size_t i = 1u; i < rt.shape.size(); i++)
-				in_flat *= rt.shape[i];
-			rec.view.ndims   = 2u;
-			rec.view.dims[0] = in_flat;
-			rec.view.dims[1] = rt.shape[0];
-		} else if (canon == "vision.pos_embed.weight" && rt.shape.size() == 3u) {
-			rec.view.ndims = 2u;
-			rec.view.dims[0] = rt.shape[2];
-			rec.view.dims[1] = rt.shape[0] * rt.shape[1];
-		} else if (rt.shape.empty() && rt.nbytes > 0u) {
-			rec.view.ndims = 1u;
-			rec.view.dims[0] = 1u;
-		} else {
-			rec.view.ndims = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
-			for (uint32_t i = 0u; i < rec.view.ndims; i++)
-				rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
-		}
-		rec.view.data   = rt.data;
-		rec.view.nbytes = rt.nbytes;
-		rec.view.bundle = weight_bundle_from_tensor_view(rec.view);
+		/* Case 2 & 3: Common transforms (Qwen3.5+ / Mamba-2 / ShortConv) and Direct unquantized tensors */
+		SfCommonTransform common_kind = SfCommonTransform::Direct;
+		TensorView tv{};
+		const int crc =
+			sf_classify_common_unquantized_tensor(cfg, canon, rt, common_kind, tv, err);
+		if (crc != 0)
+			return crc;
+		rec.transform = TransformKind::Common;
+		rec.common = common_kind;
+		rec.view = std::move(tv);
 		return 0;
 	};
 
@@ -982,7 +819,7 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 			return rc;
 
 		if (exp_idx >= 0) {
-			auto &emap = per_expert_map[ExpertKey{exp_layer, exp_kind}];
+			auto &emap = per_expert_map[SfExpertKey{exp_layer, exp_kind}];
 			const uint32_t eidx = static_cast<uint32_t>(exp_idx);
 			if (emap.count(eidx) != 0u) {
 				set_err(err, "duplicate expert index " + std::to_string(eidx) +
@@ -1004,14 +841,14 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 
 	/* Assemble stacked 3D MoE tensors for checkpoints storing experts.{e}.* separately */
 	for (auto &ekv : per_expert_map) {
-		const ExpertKey &ek = ekv.first;
-		const auto &emap    = ekv.second;
+		const SfExpertKey &ek = ekv.first;
+		const auto &emap = ekv.second;
 		if (emap.empty())
 			continue;
 		const uint32_t E = static_cast<uint32_t>(emap.size());
 		const TensorRecipe &first = emap.begin()->second;
 		const std::string canon =
-			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.kind + "_exps.weight";
+			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.base_name + "_exps.weight";
 
 		if (first.view.ndims != 2u || first.view.dims[0] == 0u || first.view.dims[1] == 0u) {
 			set_err(err, "invalid 2D expert shape for " + canon);
@@ -1025,7 +862,8 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 
 		TensorRecipe stacked;
-		stacked.transform                = TransformKind::StackedExperts;
+		stacked.transform = TransformKind::Common;
+		stacked.common = SfCommonTransform::StackedExperts;
 		stacked.view.name                = canon;
 		stacked.view.format              = first.view.format;
 		stacked.view.type                = first.view.type;
@@ -1166,63 +1004,66 @@ int Fp4SafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 					    size_t *out_nbytes,
 					    std::string *err) const
 {
-	switch (rec.transform) {
-	case TransformKind::Direct:
-		*out_ptr    = rec.primary.data;
-		*out_nbytes = rec.primary.nbytes;
-		return 0;
-
-	case TransformKind::Fp4:
+	if (rec.transform == TransformKind::Fp4) {
 		set_err(err, "Fp4 tensor '" + rec.view.name +
 			     "' requires materialize_bundle() (no 1D repacking)");
 		return -ENOTSUP;
+	}
+	switch (rec.common) {
+	case SfCommonTransform::Direct:
+		if (rec.primary.nbytes > 0u && !rec.primary.data) {
+			set_err(err, "null tensor data pointer for direct materialization on '" +
+			                     rec.primary.raw_name + "'");
+			return -EINVAL;
+		}
+		if (rec.view.nbytes != rec.primary.nbytes) {
+			set_err(err, "byte size mismatch for direct materialization on '" +
+			                     rec.primary.raw_name + "'");
+			return -EINVAL;
+		}
+		*out_ptr = rec.primary.data;
+		*out_nbytes = rec.primary.nbytes;
+		return 0;
 
-	case TransformKind::NormAddOneF32:
-	case TransformKind::NegExpF32:
-	case TransformKind::CastF32: {
-		if (!plane_dtype_is_float(rec.primary.dtype)) {
-			set_err(err, "unsupported non-float dtype for transform on " + rec.view.name);
-			return -EINVAL;
-		}
-		const size_t eb = plane_dtype_bytes(rec.primary.dtype);
-		if (eb == 0u || (rec.primary.nbytes % eb) != 0u)
-			return -EINVAL;
-		const size_t n = rec.primary.nbytes / eb;
-		size_t out_bytes = 0u;
-		if (!checked_mul_size(n, sizeof(float), out_bytes))
-			return -EINVAL;
-		scratch.resize(out_bytes);
-		auto *dst = reinterpret_cast<float *>(scratch.data());
-		for (size_t i = 0u; i < n; i++) {
-			float v = read_scalar_f32(rec.primary.data, rec.primary.dtype, i);
-			if (rec.transform == TransformKind::NormAddOneF32)
-				v += 1.0f;
-			else if (rec.transform == TransformKind::NegExpF32)
-				v = -std::exp(v);
-			dst[i] = v;
-		}
+	case SfCommonTransform::NormAddOneF32:
+	case SfCommonTransform::NegExpF32:
+	case SfCommonTransform::CastF32: {
+		int rc = sf_apply_f32_transform(archive_, rec.primary, rec.common, scratch, err);
+		if (rc != 0)
+			return rc;
 		*out_ptr    = scratch.data();
-		*out_nbytes = out_bytes;
+		*out_nbytes = scratch.size();
 		return 0;
 	}
 
-	case TransformKind::StackedExperts: {
+	case SfCommonTransform::StackedExperts: {
 		if (rec.view.format == WeightFormat::Fp4 || rec.view.bundle.n_planes > 1u) {
 			set_err(err, "Fp4 tensor '" + rec.view.name +
 				     "' requires materialize_bundle() (no 1D repacking)");
 			return -ENOTSUP;
 		}
-		scratch.clear();
-		scratch.reserve(rec.view.nbytes);
-		std::vector<uint8_t> one_scratch;
+		std::vector<std::vector<uint8_t>> slices;
+		slices.reserve(rec.expert_recipes.size());
 		for (const TensorRecipe &er : rec.expert_recipes) {
-			const uint8_t *ep = nullptr;
-			size_t en = 0u;
-			int rc = materialize_recipe(er, one_scratch, &ep, &en, err);
+			if (er.transform != TransformKind::Common) {
+				set_err(err, "Fp4 tensor '" + rec.view.name +
+				                     "' requires materialize_bundle() (no 1D "
+				                     "repacking)");
+				return -ENOTSUP;
+			}
+			std::vector<uint8_t> slice;
+			int rc = (er.common == SfCommonTransform::Direct)
+			                 ? sf_materialize_direct(archive_, er.primary, er.view,
+			                                         slice, err)
+			                 : sf_apply_f32_transform(archive_, er.primary, er.common,
+			                                          slice, err);
 			if (rc != 0)
 				return rc;
-			scratch.insert(scratch.end(), ep, ep + en);
+			slices.push_back(std::move(slice));
 		}
+		int rc = sf_concat_stacked_experts_bytes(slices, scratch, err);
+		if (rc != 0)
+			return rc;
 		*out_ptr    = scratch.data();
 		*out_nbytes = scratch.size();
 		return 0;
@@ -1237,21 +1078,21 @@ int Fp4SafetensorsStore::materialize_recipe_bundle(const TensorRecipe &rec,
 						   std::string *err) const
 {
 	plane_scratch.clear();
-	switch (rec.transform) {
-	case TransformKind::Direct:
+	if (rec.transform == TransformKind::Fp4) {
+		/* Zero-copy: all 2-4 planes point directly into mmap'd safetensors shards. */
+		out = rec.view.bundle;
+		return (out.n_planes >= 2u && out.n_planes <= kMaxWeightPlanes) ? 0 : -EINVAL;
+	}
+	switch (rec.common) {
+	case SfCommonTransform::Direct:
 		out = rec.view.bundle;
 		if (out.n_planes == 0u)
 			out = weight_bundle_from_tensor_view(rec.view);
 		return 0;
 
-	case TransformKind::Fp4:
-		/* Zero-copy: all 2-4 planes point directly into mmap'd safetensors shards. */
-		out = rec.view.bundle;
-		return (out.n_planes >= 2u && out.n_planes <= kMaxWeightPlanes) ? 0 : -EINVAL;
-
-	case TransformKind::NormAddOneF32:
-	case TransformKind::NegExpF32:
-	case TransformKind::CastF32: {
+	case SfCommonTransform::NormAddOneF32:
+	case SfCommonTransform::NegExpF32:
+	case SfCommonTransform::CastF32: {
 		std::vector<uint8_t> sc;
 		const uint8_t *ptr = nullptr;
 		size_t nbytes = 0u;
@@ -1276,15 +1117,16 @@ int Fp4SafetensorsStore::materialize_recipe_bundle(const TensorRecipe &rec,
 		return 0;
 	}
 
-	case TransformKind::StackedExperts: {
+	case SfCommonTransform::StackedExperts: {
 		if (rec.expert_recipes.empty())
 			return -EINVAL;
 		const uint32_t np = rec.view.bundle.n_planes;
 		if (np == 0u || np > kMaxWeightPlanes)
 			return -EINVAL;
 		plane_scratch.resize(np);
+		std::vector<std::vector<std::vector<uint8_t>>> plane_slices(np);
 		for (uint32_t p = 0u; p < np; p++)
-			plane_scratch[p].reserve(rec.view.bundle.planes[p].nbytes);
+			plane_slices[p].reserve(rec.expert_recipes.size());
 
 		std::vector<std::vector<uint8_t>> one_scratch;
 		for (const TensorRecipe &er : rec.expert_recipes) {
@@ -1298,9 +1140,11 @@ int Fp4SafetensorsStore::materialize_recipe_bundle(const TensorRecipe &rec,
 				if (!eb.planes[p].data && eb.planes[p].nbytes > 0u)
 					return -EINVAL;
 				if (eb.planes[p].nbytes > 0u) {
-					plane_scratch[p].insert(plane_scratch[p].end(),
-								eb.planes[p].data,
-								eb.planes[p].data + eb.planes[p].nbytes);
+					plane_slices[p].emplace_back(eb.planes[p].data,
+					                             eb.planes[p].data +
+					                                     eb.planes[p].nbytes);
+				} else {
+					plane_slices[p].emplace_back();
 				}
 			}
 		}
@@ -1308,6 +1152,11 @@ int Fp4SafetensorsStore::materialize_recipe_bundle(const TensorRecipe &rec,
 		out = rec.view.bundle;
 		out.materialized = true;
 		for (uint32_t p = 0u; p < np; p++) {
+			int rc = sf_concat_stacked_experts_bytes(plane_slices[p], plane_scratch[p],
+			                                         err);
+			if (rc != 0)
+				return rc;
+			std::vector<std::vector<uint8_t>>{}.swap(plane_slices[p]);
 			out.planes[p].data   = plane_scratch[p].data();
 			out.planes[p].nbytes = plane_scratch[p].size();
 		}
@@ -1357,7 +1206,8 @@ int Fp4SafetensorsStore::materialize_bundle(const TensorView &tv,
 	}
 	const TensorRecipe &rec = recipes_[it->second];
 	if (rec.transform == TransformKind::Fp4 ||
-	    rec.transform == TransformKind::StackedExperts) {
+	    (rec.transform == TransformKind::Common &&
+	     rec.common == SfCommonTransform::StackedExperts)) {
 		return materialize_recipe_bundle(rec, plane_scratch, out, err);
 	}
 	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
@@ -1375,7 +1225,8 @@ int Fp4SafetensorsStore::materialize_expert_slice(const TensorView &tv, uint32_t
 		return -ENOENT;
 	}
 	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.transform == TransformKind::StackedExperts) {
+	if (rec.transform == TransformKind::Common &&
+	    rec.common == SfCommonTransform::StackedExperts) {
 		if (expert_id >= rec.expert_recipes.size()) {
 			set_err(err, "expert_id out of range in Fp4SafetensorsStore: " + tv.name);
 			return -EINVAL;
