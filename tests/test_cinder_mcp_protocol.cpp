@@ -104,12 +104,12 @@ void test_handshake_and_version_negotiation()
 		must_parse(R"({"jsonrpc":"2.0","method":"notifications/initialized"})"));
 	assert(!notif.has_value());
 
-	/* Unknown future version falls back to 2025-03-26. */
+	/* Unknown future version falls back to 2025-06-18. */
 	McpServer srv2(cfg);
 	auto fallback_init = srv2.handle_message(must_parse(
 		R"({"jsonrpc":"2.0","id":"init-fb","method":"initialize","params":{"protocolVersion":"2099-01-01"}})"));
 	assert(fallback_init.has_value());
-	assert((*fallback_init)["result"]["protocolVersion"].as_string() == "2025-03-26");
+	assert((*fallback_init)["result"]["protocolVersion"].as_string() == "2025-06-18");
 
 	std::printf("[PASS] test_handshake_and_version_negotiation\n");
 }
@@ -118,14 +118,34 @@ void test_jsonrpc_validation()
 {
 	McpServer srv;
 	(void)srv.handle_message(must_parse(
-		R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})"));
+		R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})"));
 
-	/* Non-object / batch array rejected with -32600. */
+	/* Batch array rejected on 2025-06-18 with -32600. */
 	auto batch =
 		srv.handle_message(must_parse(R"([{"jsonrpc":"2.0","id":1,"method":"ping"}])"));
 	assert(batch.has_value());
 	assert((*batch)["error"]["code"].as_int() == kMcpErrInvalidRequest);
 	assert((*batch)["id"].is_null());
+
+	/* Batch array supported on negotiated 2025-03-26 (notifications omitted, initialize rejected). */
+	McpServer srv_batch;
+	(void)srv_batch.handle_message(must_parse(
+		R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})"));
+	auto b_ok = srv_batch.handle_message(must_parse(
+		R"([{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}])"));
+	assert(b_ok.has_value() && b_ok->is_array() && b_ok->as_array().size() == 2u);
+	assert((*b_ok).as_array()[0]["id"].as_int() == 1 &&
+	       (*b_ok).as_array()[0]["result"].is_object());
+	assert((*b_ok).as_array()[1]["id"].as_int() == 2 &&
+	       (*b_ok).as_array()[1]["error"]["code"].as_int() == kMcpErrInvalidRequest);
+	/* Notification-only batch returns nullopt; empty batch returns -32600. */
+	assert(!srv_batch
+	                .handle_message(must_parse(
+				R"([{"jsonrpc":"2.0","method":"notifications/cancelled"}])"))
+	                .has_value());
+	auto b_empty = srv_batch.handle_message(must_parse("[]"));
+	assert(b_empty.has_value() &&
+	       (*b_empty)["error"]["code"].as_int() == kMcpErrInvalidRequest);
 
 	/* Wrong jsonrpc version -> -32600. */
 	auto bad_ver =
@@ -190,6 +210,8 @@ void test_tools_and_read_only()
 		mut.name = "mutate";
 		mut.description = "Mutates state";
 		mut.mutating = true;
+		mut.destructive = true;
+		mut.open_world = true;
 		mut.handler = [](const JsonValue &) -> McpToolResult {
 			McpToolResult r;
 			r.text = "mutated";
@@ -216,6 +238,10 @@ void test_tools_and_read_only()
 		rw.handle_message(must_parse(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})"));
 	assert(list.has_value());
 	assert((*list)["result"]["tools"].as_array().size() == 3u);
+	assert((*list)["result"]["tools"].as_array()[1]["annotations"]["destructiveHint"].as_bool(
+		       false) == true);
+	assert((*list)["result"]["tools"].as_array()[1]["annotations"]["openWorldHint"].as_bool(
+		       false) == true);
 
 	auto call_ok = rw.handle_message(must_parse(
 		R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}})"));
@@ -437,6 +463,66 @@ void test_stdio_framing_ndjson_and_content_length()
 		assert(reader.read_frame(err_payload, mode) == 1);
 		assert(must_parse(err_payload)["error"]["code"].as_int() == kMcpErrParse);
 		::close(out_pipe[0]);
+	}
+
+	/* 4. write_mcp_frame rejects raw CR/LF in NDJSON mode */
+	{
+		int p[2] = {-1, -1};
+		assert(::pipe(p) == 0);
+		std::string werr;
+		assert(write_mcp_frame(p[1], "{\"a\":1}\n{\"b\":2}", McpFramingMode::Ndjson,
+		                       &werr) == -EINVAL);
+		assert(write_mcp_frame(p[1], "{\"a\":1}\r", McpFramingMode::Ndjson, &werr) ==
+		       -EINVAL);
+		::close(p[0]);
+		::close(p[1]);
+	}
+
+	/* 5. Oversized NDJSON line, duplicate/invalid Content-Length, premature EOF, and stop_flag */
+	{
+		int p[2] = {-1, -1};
+		assert(::pipe(p) == 0);
+		write_all(p[1], "{" + std::string(200u, 'x') + "}\n");
+		::close(p[1]);
+		McpFrameReader reader(p[0], 64u);
+		std::string payload, err;
+		McpFramingMode mode = McpFramingMode::Auto;
+		assert(reader.read_frame(payload, mode, nullptr, &err) == -E2BIG);
+		::close(p[0]);
+	}
+	{
+		int p[2] = {-1, -1};
+		assert(::pipe(p) == 0);
+		write_all(p[1], "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}");
+		::close(p[1]);
+		McpFrameReader reader(p[0]);
+		std::string payload, err;
+		McpFramingMode mode = McpFramingMode::Auto;
+		assert(reader.read_frame(payload, mode, nullptr, &err) == -EINVAL);
+		::close(p[0]);
+	}
+	{
+		int p[2] = {-1, -1};
+		assert(::pipe(p) == 0);
+		write_all(p[1], "Content-Length: 20\r\n\r\n{\"short\":1}");
+		::close(p[1]);
+		McpFrameReader reader(p[0]);
+		std::string payload, err;
+		McpFramingMode mode = McpFramingMode::Auto;
+		assert(reader.read_frame(payload, mode, nullptr, &err) == -EIO);
+		::close(p[0]);
+	}
+	{
+		int in_pipe[2] = {-1, -1};
+		int out_pipe[2] = {-1, -1};
+		assert(::pipe(in_pipe) == 0 && ::pipe(out_pipe) == 0);
+		volatile sig_atomic_t stop = 1;
+		McpServer srv;
+		assert(run_mcp_stdio_loop(srv, in_pipe[0], out_pipe[1], &stop) == 0);
+		::close(in_pipe[0]);
+		::close(in_pipe[1]);
+		::close(out_pipe[0]);
+		::close(out_pipe[1]);
 	}
 
 	std::printf("[PASS] test_stdio_framing_ndjson_and_content_length\n");

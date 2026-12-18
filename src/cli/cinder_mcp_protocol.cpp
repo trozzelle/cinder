@@ -20,7 +20,7 @@ namespace cinder::cli
 namespace
 {
 
-constexpr const char *kDefaultProtocolVersion = "2025-03-26";
+constexpr const char *kDefaultProtocolVersion = "2025-06-18";
 constexpr const char *kSupportedVersions[] = {
 	"2025-06-18",
 	"2025-03-26",
@@ -149,7 +149,7 @@ JsonValue McpServer::make_parse_error(const std::string &detail) const
 	return make_error_envelope(JsonValue(nullptr), kMcpErrParse, msg);
 }
 
-std::optional<JsonValue> McpServer::handle_message(const JsonValue &msg)
+std::optional<JsonValue> McpServer::handle_single_message(const JsonValue &msg, bool in_batch)
 {
 	if (!msg.is_object()) {
 		return make_error_envelope(JsonValue(nullptr), kMcpErrInvalidRequest,
@@ -187,6 +187,10 @@ std::optional<JsonValue> McpServer::handle_message(const JsonValue &msg)
 		return make_result_envelope(reply_id, JsonValue::make_object());
 	}
 	if (method == "initialize") {
+		if (in_batch) {
+			return make_error_envelope(reply_id, kMcpErrInvalidRequest,
+			                           "initialize cannot be sent inside a batch");
+		}
 		return handle_initialize(reply_id, params);
 	}
 	if (!initialized_) {
@@ -207,6 +211,32 @@ std::optional<JsonValue> McpServer::handle_message(const JsonValue &msg)
 	}
 
 	return make_error_envelope(reply_id, kMcpErrMethodNotFound, "method not found: " + method);
+}
+
+std::optional<JsonValue> McpServer::handle_message(const JsonValue &msg)
+{
+	if (msg.is_array()) {
+		if (!initialized_ || negotiated_version_ != "2025-03-26") {
+			return make_error_envelope(JsonValue(nullptr), kMcpErrInvalidRequest,
+			                           "JSON-RPC batches are only supported on "
+			                           "negotiated protocol 2025-03-26");
+		}
+		const auto &items = msg.as_array();
+		if (items.empty()) {
+			return make_error_envelope(JsonValue(nullptr), kMcpErrInvalidRequest,
+			                           "empty JSON-RPC batch");
+		}
+		JsonValue replies = JsonValue::make_array();
+		for (const auto &item : items) {
+			std::optional<JsonValue> r = handle_single_message(item, /*in_batch=*/true);
+			if (r.has_value())
+				replies.push_back(std::move(*r));
+		}
+		if (replies.as_array().empty())
+			return std::nullopt;
+		return replies;
+	}
+	return handle_single_message(msg, /*in_batch=*/false);
 }
 
 JsonValue McpServer::handle_initialize(const JsonValue &id, const JsonValue *params)
@@ -230,6 +260,7 @@ JsonValue McpServer::handle_initialize(const JsonValue &id, const JsonValue *par
 	}
 
 	initialized_ = true;
+	negotiated_version_ = negotiated;
 
 	JsonValue tools_cap = JsonValue::make_object();
 	tools_cap["listChanged"] = false;
@@ -272,8 +303,8 @@ JsonValue McpServer::handle_tools_list(const JsonValue &id) const
 		}
 		JsonValue ann = JsonValue::make_object();
 		ann["readOnlyHint"] = !tool.mutating;
-		ann["destructiveHint"] = false;
-		ann["openWorldHint"] = false;
+		ann["destructiveHint"] = tool.destructive;
+		ann["openWorldHint"] = tool.open_world;
 		entry["annotations"] = std::move(ann);
 		arr.push_back(std::move(entry));
 	}
@@ -496,8 +527,9 @@ int McpFrameReader::fill_some(const volatile sig_atomic_t *stop_flag, std::strin
 int McpFrameReader::read_ndjson_line(std::string &out_payload,
                                      const volatile sig_atomic_t *stop_flag, std::string *err)
 {
+	size_t scanned = 0u;
 	for (;;) {
-		const size_t nl = buf_.find('\n', pos_);
+		const size_t nl = buf_.find('\n', pos_ + scanned);
 		if (nl != std::string::npos) {
 			size_t line_len = nl - pos_;
 			if (line_len > 0u && buf_[pos_ + line_len - 1u] == '\r')
@@ -513,7 +545,8 @@ int McpFrameReader::read_ndjson_line(std::string &out_payload,
 			compact();
 			return 1;
 		}
-		if (available() > max_frame_bytes_ + 1u) {
+		scanned = available();
+		if (scanned > max_frame_bytes_ + 1u) {
 			set_err(err, "NDJSON frame exceeds maximum allowed size");
 			return -E2BIG;
 		}
@@ -687,6 +720,11 @@ int write_mcp_frame(int fd, std::string_view payload, McpFramingMode mode, std::
 		framed += "\r\n\r\n";
 		framed.append(payload.data(), payload.size());
 		return write_all_fd(fd, framed.data(), framed.size(), err);
+	}
+	if (payload.find('\n') != std::string_view::npos ||
+	    payload.find('\r') != std::string_view::npos) {
+		set_err(err, "NDJSON payload must not contain raw CR/LF characters");
+		return -EINVAL;
 	}
 	std::string framed;
 	framed.reserve(payload.size() + 1u);

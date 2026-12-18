@@ -50,6 +50,8 @@ struct McpToolDef {
 	std::string description;
 	JsonValue input_schema;
 	bool mutating = false;
+	bool destructive = false;
+	bool open_world = false;
 	McpToolHandler handler;
 };
 
@@ -107,9 +109,11 @@ public:
 private:
 	McpServerConfig cfg_;
 	bool initialized_ = false;
+	std::string negotiated_version_;
 	std::vector<McpToolDef> tools_;
 	std::vector<McpResourceDef> resources_;
 
+	std::optional<JsonValue> handle_single_message(const JsonValue &msg, bool in_batch);
 	JsonValue handle_initialize(const JsonValue &id, const JsonValue *params);
 	JsonValue handle_tools_list(const JsonValue &id) const;
 	JsonValue handle_tools_call(const JsonValue &id, const JsonValue *params);
