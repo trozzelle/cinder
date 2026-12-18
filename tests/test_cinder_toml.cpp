@@ -765,7 +765,8 @@ void test_router_config_syntax_and_types()
 	}
 	expect_config_error(fx, one_model + "kv_type = \"f32\"\n", -EINVAL,
 			    "4: 'kv_type' must be f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3");
-	expect_config_error(fx, one_model + "first_gpu = \"tpu\"\n", -EINVAL, "4: 'first_gpu' must be cpu, metal or hip");
+	expect_config_error(fx, one_model + "first_gpu = \"tpu\"\n", -EINVAL,
+	                    "4: 'first_gpu' must be cpu, metal, hip or cuda");
 	expect_config_error(fx, one_model + "draft_mode = \"x\"\n", -EINVAL,
 	                    "4: 'draft_mode' must be external, mtp, dflash2 or eagle3");
 	expect_config_error(fx, one_model + "draft_mode = \"dflash2\"\n", -EINVAL,

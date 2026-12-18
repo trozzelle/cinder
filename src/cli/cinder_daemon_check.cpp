@@ -19,7 +19,7 @@
 namespace cinder::cli {
 namespace {
 
-enum class ParsedGpu : uint8_t { Cpu = 0, Metal = 1, Hip = 2 };
+enum class ParsedGpu : uint8_t { Cpu = 0, Metal = 1, Hip = 2, Cuda = 3 };
 
 bool parse_gpu_val(const std::string &s, ParsedGpu &out)
 {
@@ -33,6 +33,10 @@ bool parse_gpu_val(const std::string &s, ParsedGpu &out)
 	}
 	if (s == "hip" || s == "r9700" || s == "amd") {
 		out = ParsedGpu::Hip;
+		return true;
+	}
+	if (s == "cuda" || s == "nvidia") {
+		out = ParsedGpu::Cuda;
 		return true;
 	}
 	return false;

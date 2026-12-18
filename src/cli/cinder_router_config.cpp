@@ -1084,19 +1084,23 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	{
 		FitGpuChoice g{};
 		bool         has = false;
-		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
+		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal, hip or cuda", parse_gpu_name,
+		                      g, has))
 			return rc;
 		if (has)
 			m.first_gpu = g;
-		if (int rc = get_enum(d, t, "second_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
+		if (int rc = get_enum(d, t, "second_gpu", "cpu, metal, hip or cuda", parse_gpu_name,
+		                      g, has))
 			return rc;
 		if (has)
 			m.second_gpu = g;
-		if (int rc = get_enum(d, t, "prefill_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
+		if (int rc = get_enum(d, t, "prefill_gpu", "cpu, metal, hip or cuda",
+		                      parse_gpu_name, g, has))
 			return rc;
 		if (has)
 			m.prefill_gpu = g;
-		if (int rc = get_enum(d, t, "decode_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
+		if (int rc = get_enum(d, t, "decode_gpu", "cpu, metal, hip or cuda", parse_gpu_name,
+		                      g, has))
 			return rc;
 		if (has)
 			m.decode_gpu = g;

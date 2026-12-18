@@ -1160,7 +1160,6 @@ namespace
 /* Two-stage scaling: 0.875 * GiB gives 28.0 for 32 GiB; resolve_hip_budget_bytes then applies its 0.90 * 1e9
  * usable share, preserving the exact legacy 32 GiB split. */
 /* Share of the reported HIP VRAM an auto budget claims, and the budget used when the runtime reports none. */
-constexpr double kHipAutoBudgetShare   = 0.875;
 constexpr float  kHipFallbackBudgetGb  = 28.0f;
 constexpr float  kCudaFallbackBudgetGb = 21.0f;
 
@@ -1752,18 +1751,6 @@ static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<u
 static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Cuda) == static_cast<uint32_t>(GpuChoice::Cuda));
-
-float resolve_auto_discrete_budget_gb(float requested_gb,
-				      uint64_t total_vram_bytes,
-				      float fallback_gb)
-{
-	if (requested_gb > 0.0f)
-		return requested_gb;
-	if (total_vram_bytes == 0u)
-		return fallback_gb;
-	return static_cast<float>(static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0) *
-				  kHipAutoBudgetShare);
-}
 
 float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
 {

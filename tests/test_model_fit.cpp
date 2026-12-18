@@ -1428,7 +1428,7 @@ void test_auto_disagg_and_prefill_first()
 	            "policy\n");
 }
 
-void test_cuda_and_multidev_fit()
+void test_cuda_and_multidev_fit(const std::string &mock_cuda_path)
 {
 	/* 1. Enum names, policy parsing (cuda-first & egpu-first alias), and ABI match. */
 	{
@@ -1621,38 +1621,159 @@ void test_cuda_and_multidev_fit()
 		assert(probe_cuda_devices(missing, "/nonexistent/libcuda.dylib") == -ENOENT);
 		assert(missing.empty());
 
-		const std::string mock_candidates[] = {
-			"./build/asan/test_mock_cuda.dylib",
-			"./build/test_mock_cuda.dylib",
-		};
-		for (const auto &mp : mock_candidates) {
-			if (std::filesystem::exists(mp)) {
-				void *dl = ::dlopen(mp.c_str(), RTLD_LAZY | RTLD_LOCAL);
-				assert(dl != nullptr);
-				auto reset_fn = reinterpret_cast<void (*)()>(
-					::dlsym(dl, "mock_cuda_reset_state"));
-				auto state_fn = reinterpret_cast<mock_cuda_state *(*)()>(
-					::dlsym(dl, "mock_cuda_get_state"));
-				assert(reset_fn && state_fn);
-				reset_fn();
-				mock_cuda_state *st = state_fn();
-				st->device_count = 2;
-				st->total_vram_bytes = 24ull * kGiB;
-
-				std::vector<ExternalGpuInfo> probed;
-				const int rc = probe_cuda_devices(probed, mp);
-				assert(rc == 0 && probed.size() == 2u);
-				assert(probed[0].id == "cuda:0" &&
-				       probed[0].kind == FitGpuChoice::Cuda && probed[0].online &&
-				       probed[0].vram_total_bytes == 24ull * kGiB &&
-				       probed[0].name == "Mock NVIDIA GeForce RTX 3090");
-				assert(probed[1].id == "cuda:1" && probed[1].device_index == 1u &&
-				       probed[1].online);
-				reset_fn();
-				::dlclose(dl);
-				break;
-			}
+		std::string mp = mock_cuda_path;
+		if (mp.empty()) {
+#if defined(__SANITIZE_ADDRESS__)
+			mp = "./build/asan/test_mock_cuda.dylib";
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+			mp = "./build/asan/test_mock_cuda.dylib";
+#else
+			mp = "./build/test_mock_cuda.dylib";
+#endif
+#else
+			mp = "./build/test_mock_cuda.dylib";
+#endif
 		}
+		assert(std::filesystem::exists(mp));
+		void *dl = ::dlopen(mp.c_str(), RTLD_LAZY | RTLD_LOCAL);
+		assert(dl != nullptr);
+		auto reset_fn = reinterpret_cast<void (*)()>(::dlsym(dl, "mock_cuda_reset_state"));
+		auto state_fn = reinterpret_cast<mock_cuda_state *(*)()>(
+			::dlsym(dl, "mock_cuda_get_state"));
+		assert(reset_fn && state_fn);
+		reset_fn();
+		mock_cuda_state *st = state_fn();
+		st->device_count = 2;
+		st->total_vram_bytes = 24ull * kGiB;
+
+		std::vector<ExternalGpuInfo> probed;
+		const int rc = probe_cuda_devices(probed, mp);
+		assert(rc == 0 && probed.size() == 2u);
+		assert(probed[0].id == "cuda:0" && probed[0].kind == FitGpuChoice::Cuda &&
+		       probed[0].online && probed[0].vram_total_bytes == 24ull * kGiB &&
+		       probed[0].name == "Mock NVIDIA GeForce RTX 3090");
+		assert(probed[1].id == "cuda:1" && probed[1].device_index == 1u &&
+		       probed[1].online);
+		/* Calling probe_cuda_devices() a second time uses cached API without teardown races. */
+		std::vector<ExternalGpuInfo> probed2;
+		assert(probe_cuda_devices(probed2, mp) == 0 && probed2.size() == 2u);
+		reset_fn();
+	}
+
+	/* 8. Multi-GPU default device ID stays hip:0 / cuda:0 (never overwritten by device 1). */
+	{
+		HardwareProfile hw;
+		hw.host_ram_bytes = 64ull * kGiB;
+		hw.metal_working_set_bytes = 48ull * kGiB;
+		ExternalGpuInfo h0, h1;
+		h0.id = "hip:0";
+		h0.kind = FitGpuChoice::Hip;
+		h0.device_index = 0u;
+		h0.online = true;
+		h0.vram_total_bytes = 32ull * kGiB;
+		h0.vram_free_bytes = 31ull * kGiB;
+		h1.id = "hip:1";
+		h1.kind = FitGpuChoice::Hip;
+		h1.device_index = 1u;
+		h1.online = true;
+		h1.vram_total_bytes = 16ull * kGiB;
+		h1.vram_free_bytes = 15ull * kGiB;
+		hw.external_gpus = {h0, h1};
+		FitRequest req;
+		req.policy = AutoPolicy::HipFirst;
+		const FitPlan p = plan_model_fit(make_dense(8u), hw, req);
+		assert(p.fits && p.chosen_mode == FitExecMode::SingleHip &&
+		       p.first_device_id == "hip:0");
+	}
+
+	/* 9. Audio/TTS architectures reject explicit SingleCuda and skip CUDA in auto mode;
+	 *    bidirectional encoders still allow SingleCuda. */
+	{
+		HardwareProfile hw;
+		hw.host_ram_bytes = 64ull * kGiB;
+		hw.metal_working_set_bytes = 48ull * kGiB;
+		hw.cuda_available = true;
+		hw.cuda_vram_total_bytes = 24ull * kGiB;
+		hw.cuda_vram_free_bytes = 23ull * kGiB;
+
+		for (ArchKind arch : {ArchKind::Whisper, ArchKind::Parakeet, ArchKind::Qwen3Tts,
+		                      ArchKind::Kokoro}) {
+			ModelFootprint afp = make_dense(2u);
+			afp.arch = arch;
+			FitRequest exp_req;
+			exp_req.mode_explicit = true;
+			exp_req.explicit_mode = FitExecMode::SingleCuda;
+			assert(!plan_model_fit(afp, hw, exp_req).fits);
+
+			FitRequest auto_req;
+			auto_req.policy = AutoPolicy::CudaFirst;
+			const FitPlan ap = plan_model_fit(afp, hw, auto_req);
+			assert(ap.fits && ap.chosen_mode == FitExecMode::SingleMetal);
+		}
+
+		ModelFootprint bfp = make_dense(1u);
+		bfp.bidirectional = true;
+		FitRequest breq;
+		breq.mode_explicit = true;
+		breq.explicit_mode = FitExecMode::SingleCuda;
+		assert(plan_model_fit(bfp, hw, breq).fits);
+	}
+
+	/* 10. normalize_hardware_profile() preserves legacy scalar override for missing kind;
+	 *     CudaFirst tries SingleCuda ahead of allow_auto_disagg; speculative-on-CUDA gates
+	 *     on spec_cuda_supported; preferred_device_id edge cases. */
+	{
+		HardwareProfile hw = make_mac64_r9700();
+		normalize_hardware_profile(hw); /* populates external_gpus with hip:0 */
+		hw.cuda_available = true;
+		hw.cuda_vram_total_bytes = 24ull * kGiB;
+		hw.cuda_vram_free_bytes = 23ull * kGiB;
+		normalize_hardware_profile(hw);
+		assert(hw.hip_available && hw.cuda_available && hw.external_gpus.size() == 2u);
+
+		/* CudaFirst with allow_auto_disagg still picks SingleCuda when it fits. */
+		FitRequest cf_req;
+		cf_req.policy = AutoPolicy::CudaFirst;
+		cf_req.allow_auto_disagg = true;
+		const FitPlan cfp = plan_model_fit(make_dense(6u), hw, cf_req);
+		assert(cfp.fits && cfp.chosen_mode == FitExecMode::SingleCuda);
+
+		/* Speculative on CUDA: unsupported when spec_cuda_supported == false, fits when true. */
+		FitRequest sp_req;
+		sp_req.mode_explicit = true;
+		sp_req.explicit_mode = FitExecMode::Speculative;
+		sp_req.has_first_gpu = true;
+		sp_req.first_gpu = FitGpuChoice::Cuda;
+		sp_req.has_second_gpu = true;
+		sp_req.second_gpu = FitGpuChoice::Cuda;
+		sp_req.spec_draft_sized = true;
+		sp_req.spec_cuda_supported = false;
+		assert(!plan_model_fit(make_dense(6u), hw, sp_req).fits);
+		sp_req.spec_cuda_supported = true;
+		assert(plan_model_fit(make_dense(6u), hw, sp_req).fits);
+
+		/* preferred_device_id edge cases: metal (no false offline tag), cpu, and unknown. */
+		FitRequest pm_req;
+		pm_req.policy = AutoPolicy::HipFirst;
+		pm_req.preferred_device_id = "metal";
+		const FitPlan pmp = plan_model_fit(make_dense(4u), hw, pm_req);
+		assert(pmp.fits && pmp.chosen_mode == FitExecMode::SingleMetal &&
+		       pmp.reason.find("offline") == std::string::npos);
+
+		FitRequest pc_req;
+		pc_req.preferred_device_id = "cpu";
+		const FitPlan pcp = plan_model_fit(make_dense(4u), hw, pc_req);
+		assert(pcp.fits && pcp.chosen_mode == FitExecMode::SingleCpu);
+
+		FitRequest pbad_req;
+		pbad_req.preferred_device_id = "gpu:0";
+		assert(!plan_model_fit(make_dense(4u), hw, pbad_req).fits);
+
+		/* Speculative eagle3 on CUDA does not require macrdnad. */
+		assert(!cinder::cli::engine_args_require_hip(
+			{"--mode", "speculative", "--draft-mode", "eagle3", "--draft-gpu", "cuda",
+		         "--target-gpu", "cuda"}));
 	}
 
 	std::printf("  [PASS] SingleCuda, ExternalGpuInfo, single-eGPU gate, and CUDA probe\n");
@@ -1660,8 +1781,9 @@ void test_cuda_and_multidev_fit()
 
 } /* namespace */
 
-int main()
+int main(int argc, char **argv)
 {
+	const std::string mock_cuda_path = (argc > 1 && argv[1]) ? argv[1] : "";
 	test_policy_parse();
 	test_hip_first_selection();
 	test_metal_first_and_unified_first_and_metal_only();
@@ -1673,7 +1795,7 @@ int main()
 	test_kv_and_recurrent_state_compression_cli_and_fit();
 	test_moe_expert_cache_fit_and_cli();
 	test_auto_disagg_and_prefill_first();
-	test_cuda_and_multidev_fit();
+	test_cuda_and_multidev_fit(mock_cuda_path);
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

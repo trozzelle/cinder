@@ -27,7 +27,9 @@
 #include <dlfcn.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 
@@ -1242,7 +1244,8 @@ bool try_layer_split_cached(const ModelFootprint &fp, const FitRequest &req, uin
 
 std::string build_moe_cache_floor_diagnostic(const ModelFootprint &fp, const FitRequest &req,
                                              uint64_t avail_metal, uint64_t avail_hip,
-                                             bool hip_online)
+                                             bool hip_online, uint64_t avail_cuda = 0u,
+                                             bool cuda_online = false)
 {
 	const uint32_t min_slots = resolve_moe_cache_floor(fp, req, fp.n_experts);
 	const uint64_t per_slot = per_slot_expert_bytes(fp.routed_expert_bytes, fp.n_experts);
@@ -1258,6 +1261,8 @@ std::string build_moe_cache_floor_diagnostic(const ModelFootprint &fp, const Fit
 	   << fmt_gib(avail_metal) << ")";
 	if (hip_online && req.policy != AutoPolicy::MetalOnly)
 		os << " and R9700 (" << fmt_gib(avail_hip) << ")";
+	if (cuda_online && req.policy != AutoPolicy::MetalOnly)
+		os << " and CUDA (" << fmt_gib(avail_cuda) << ")";
 	return os.str();
 }
 
@@ -1510,6 +1515,7 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 		if (!o.draft_tokens_explicit)
 			o.draft_tokens = 8u;
 		req.spec_draft_sized       = true;
+		req.spec_cuda_supported = true;
 		req.spec_draft_fixed_bytes = 0u;
 		return 0;
 	}
@@ -1539,6 +1545,7 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 			return rc;
 		}
 		req.spec_draft_sized = true;
+		req.spec_cuda_supported = true;
 		req.spec_draft_fixed_bytes =
 			estimate_eagle3_drafter_bytes(e3_cfg, cfg, o, o.eagle3_model_path);
 		if (o.context_len == 0u)
@@ -1801,6 +1808,8 @@ void normalize_hardware_profile(HardwareProfile &hw)
 		return;
 	}
 
+	bool has_hip_entry = false;
+	bool has_cuda_entry = false;
 	bool found_hip = false;
 	bool found_cuda = false;
 	for (auto &g : hw.external_gpus) {
@@ -1808,6 +1817,10 @@ void normalize_hardware_profile(HardwareProfile &hw)
 			g.id = std::string(g.kind == FitGpuChoice::Cuda ? "cuda:" : "hip:") +
 			       std::to_string(g.device_index);
 		}
+		if (g.kind == FitGpuChoice::Hip)
+			has_hip_entry = true;
+		else if (g.kind == FitGpuChoice::Cuda)
+			has_cuda_entry = true;
 		if (!g.online)
 			continue;
 		if (g.kind == FitGpuChoice::Hip && !found_hip) {
@@ -1822,6 +1835,31 @@ void normalize_hardware_profile(HardwareProfile &hw)
 			hw.cuda_vram_total_bytes = g.vram_total_bytes;
 			hw.cuda_vram_free_bytes = g.vram_free_bytes;
 		}
+	}
+	/* Preserve legacy scalar overrides when a caller mutated cuda_available / hip_available on
+	 * a profile that only had entries of the other kind. */
+	if (!has_hip_entry && hw.hip_available) {
+		ExternalGpuInfo g;
+		g.id = "hip:0";
+		g.kind = FitGpuChoice::Hip;
+		g.device_index = 0u;
+		g.online = true;
+		g.vram_total_bytes = hw.hip_vram_total_bytes;
+		g.vram_free_bytes = hw.hip_vram_free_bytes;
+		g.dart_pool_bytes = hw.hip_dart_pool_bytes;
+		hw.external_gpus.push_back(std::move(g));
+		found_hip = true;
+	}
+	if (!has_cuda_entry && hw.cuda_available) {
+		ExternalGpuInfo g;
+		g.id = "cuda:0";
+		g.kind = FitGpuChoice::Cuda;
+		g.device_index = 0u;
+		g.online = true;
+		g.vram_total_bytes = hw.cuda_vram_total_bytes;
+		g.vram_free_bytes = hw.cuda_vram_free_bytes;
+		hw.external_gpus.push_back(std::move(g));
+		found_cuda = true;
 	}
 	if (!found_hip) {
 		hw.hip_available = false;
@@ -1876,6 +1914,10 @@ int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cud
 	if (lib_path.empty())
 		lib_path = engine::resolve_env_cuda_lib();
 	if (lib_path.empty()) {
+		lib_path = engine::first_readable(
+			engine::cuda_lib_candidates(engine::executable_dir()));
+	}
+	if (lib_path.empty()) {
 		const char *macnv_home = std::getenv("MACNV_HOME");
 		const char *home = std::getenv("HOME");
 		lib_path = engine::first_readable(engine::macnv_cuda_lib_candidates(
@@ -1884,17 +1926,6 @@ int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cud
 	if (lib_path.empty())
 		return -ENOENT;
 
-	void *dl = ::dlopen(lib_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
-	if (!dl)
-		return -ENOENT;
-
-	auto close_dl = [&]() {
-		if (dl) {
-			::dlclose(dl);
-			dl = nullptr;
-		}
-	};
-
 	using CuInitFn = int (*)(unsigned int);
 	using CuDeviceGetCountFn = int (*)(int *);
 	using CuDeviceGetFn = int (*)(int *, int);
@@ -1902,47 +1933,88 @@ int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cud
 	using CuDeviceTotalMemFn = int (*)(size_t *, int);
 	using CuPrimaryCtxRetainFn = int (*)(void **, int);
 	using CuPrimaryCtxReleaseFn = int (*)(int);
+	using CuCtxGetCurrentFn = int (*)(void **);
 	using CuCtxSetCurrentFn = int (*)(void *);
 	using CuMemGetInfoFn = int (*)(size_t *, size_t *);
 
-	auto cu_init = reinterpret_cast<CuInitFn>(::dlsym(dl, "cuInit"));
-	auto cu_count = reinterpret_cast<CuDeviceGetCountFn>(::dlsym(dl, "cuDeviceGetCount"));
-	auto cu_get = reinterpret_cast<CuDeviceGetFn>(::dlsym(dl, "cuDeviceGet"));
-	if (!cu_init || !cu_count || !cu_get) {
-		close_dl();
-		return -ENOTSUP;
-	}
-	if (cu_init(0u) != 0) {
-		close_dl();
-		return -ENODEV;
-	}
-	int count = 0;
-	if (cu_count(&count) != 0 || count <= 0) {
-		close_dl();
-		return -ENODEV;
+	struct CachedCudaApi {
+		void *dl = nullptr;
+		CuInitFn cu_init = nullptr;
+		CuDeviceGetCountFn cu_count = nullptr;
+		CuDeviceGetFn cu_get = nullptr;
+		CuDeviceGetNameFn cu_name = nullptr;
+		CuDeviceTotalMemFn cu_total = nullptr;
+		CuPrimaryCtxRetainFn cu_retain = nullptr;
+		CuPrimaryCtxReleaseFn cu_release = nullptr;
+		CuCtxGetCurrentFn cu_get_ctx = nullptr;
+		CuCtxSetCurrentFn cu_set_ctx = nullptr;
+		CuMemGetInfoFn cu_mem_info = nullptr;
+	};
+
+	static std::mutex probe_mu;
+	static std::unordered_map<std::string, CachedCudaApi> api_cache;
+	std::lock_guard<std::mutex> lk(probe_mu);
+
+	CachedCudaApi api;
+	auto it = api_cache.find(lib_path);
+	if (it != api_cache.end()) {
+		api = it->second;
+	} else {
+		void *dl = ::dlopen(lib_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+		if (!dl)
+			return -ENOENT;
+		api.dl = dl;
+		api.cu_init = reinterpret_cast<CuInitFn>(::dlsym(dl, "cuInit"));
+		api.cu_count =
+			reinterpret_cast<CuDeviceGetCountFn>(::dlsym(dl, "cuDeviceGetCount"));
+		api.cu_get = reinterpret_cast<CuDeviceGetFn>(::dlsym(dl, "cuDeviceGet"));
+		if (!api.cu_init || !api.cu_count || !api.cu_get) {
+			::dlclose(dl);
+			return -ENOTSUP;
+		}
+		if (api.cu_init(0u) != 0) {
+			::dlclose(dl);
+			return -ENODEV;
+		}
+		/* Avoid dlclose() after cuInit(0) succeeded to prevent driver teardown races. */
+		api.cu_name = reinterpret_cast<CuDeviceGetNameFn>(::dlsym(dl, "cuDeviceGetName"));
+		api.cu_total =
+			reinterpret_cast<CuDeviceTotalMemFn>(::dlsym(dl, "cuDeviceTotalMem_v2"));
+		if (!api.cu_total)
+			api.cu_total = reinterpret_cast<CuDeviceTotalMemFn>(
+				::dlsym(dl, "cuDeviceTotalMem"));
+		api.cu_retain = reinterpret_cast<CuPrimaryCtxRetainFn>(
+			::dlsym(dl, "cuDevicePrimaryCtxRetain"));
+		api.cu_release = reinterpret_cast<CuPrimaryCtxReleaseFn>(
+			::dlsym(dl, "cuDevicePrimaryCtxRelease_v2"));
+		if (!api.cu_release)
+			api.cu_release = reinterpret_cast<CuPrimaryCtxReleaseFn>(
+				::dlsym(dl, "cuDevicePrimaryCtxRelease"));
+		api.cu_get_ctx =
+			reinterpret_cast<CuCtxGetCurrentFn>(::dlsym(dl, "cuCtxGetCurrent"));
+		api.cu_set_ctx =
+			reinterpret_cast<CuCtxSetCurrentFn>(::dlsym(dl, "cuCtxSetCurrent"));
+		api.cu_mem_info = reinterpret_cast<CuMemGetInfoFn>(::dlsym(dl, "cuMemGetInfo_v2"));
+		if (!api.cu_mem_info)
+			api.cu_mem_info =
+				reinterpret_cast<CuMemGetInfoFn>(::dlsym(dl, "cuMemGetInfo"));
+		api_cache.emplace(lib_path, api);
 	}
 
-	auto cu_name = reinterpret_cast<CuDeviceGetNameFn>(::dlsym(dl, "cuDeviceGetName"));
-	auto cu_total = reinterpret_cast<CuDeviceTotalMemFn>(::dlsym(dl, "cuDeviceTotalMem_v2"));
-	if (!cu_total)
-		cu_total = reinterpret_cast<CuDeviceTotalMemFn>(::dlsym(dl, "cuDeviceTotalMem"));
-	auto cu_retain =
-		reinterpret_cast<CuPrimaryCtxRetainFn>(::dlsym(dl, "cuDevicePrimaryCtxRetain"));
-	auto cu_release = reinterpret_cast<CuPrimaryCtxReleaseFn>(
-		::dlsym(dl, "cuDevicePrimaryCtxRelease_v2"));
-	if (!cu_release)
-		cu_release = reinterpret_cast<CuPrimaryCtxReleaseFn>(
-			::dlsym(dl, "cuDevicePrimaryCtxRelease"));
-	auto cu_set_ctx = reinterpret_cast<CuCtxSetCurrentFn>(::dlsym(dl, "cuCtxSetCurrent"));
-	auto cu_mem_info = reinterpret_cast<CuMemGetInfoFn>(::dlsym(dl, "cuMemGetInfo_v2"));
-	if (!cu_mem_info)
-		cu_mem_info = reinterpret_cast<CuMemGetInfoFn>(::dlsym(dl, "cuMemGetInfo"));
+	if (api.cu_init(0u) != 0)
+		return -ENODEV;
+	int count = 0;
+	if (api.cu_count(&count) != 0 || count <= 0)
+		return -ENODEV;
+
+	void *prev_ctx = nullptr;
+	const bool have_prev_ctx = api.cu_get_ctx && api.cu_get_ctx(&prev_ctx) == 0;
 
 	const int capped = std::min(count, 16);
 	int added = 0;
 	for (int i = 0; i < capped; ++i) {
 		int dev = 0;
-		if (cu_get(&dev, i) != 0)
+		if (api.cu_get(&dev, i) != 0)
 			continue;
 		ExternalGpuInfo info;
 		info.id = "cuda:" + std::to_string(i);
@@ -1950,7 +2022,8 @@ int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cud
 		info.device_index = static_cast<uint32_t>(i);
 		info.online = true;
 		char name_buf[256] = {};
-		if (cu_name && cu_name(name_buf, static_cast<int>(sizeof(name_buf)), dev) == 0 &&
+		if (api.cu_name &&
+		    api.cu_name(name_buf, static_cast<int>(sizeof(name_buf)), dev) == 0 &&
 		    name_buf[0] != '\0') {
 			info.name = name_buf;
 		} else {
@@ -1959,33 +2032,34 @@ int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cud
 
 		size_t free_b = 0u;
 		size_t total_b = 0u;
-		bool got_info = false;
-		if (cu_mem_info) {
-			if (cu_retain && cu_set_ctx) {
+		bool got_mem_info = false;
+		if (api.cu_mem_info) {
+			if (api.cu_retain && api.cu_set_ctx) {
 				void *ctx = nullptr;
-				if (cu_retain(&ctx, dev) == 0 && ctx) {
-					if (cu_set_ctx(ctx) == 0 &&
-					    cu_mem_info(&free_b, &total_b) == 0 && total_b > 0u) {
-						got_info = true;
+				if (api.cu_retain(&ctx, dev) == 0 && ctx) {
+					if (api.cu_set_ctx(ctx) == 0 &&
+					    api.cu_mem_info(&free_b, &total_b) == 0 &&
+					    total_b > 0u) {
+						got_mem_info = true;
 					}
-					(void)cu_set_ctx(nullptr);
-					if (cu_release)
-						(void)cu_release(dev);
+					(void)api.cu_set_ctx(have_prev_ctx ? prev_ctx : nullptr);
+					if (api.cu_release)
+						(void)api.cu_release(dev);
 				}
 			}
-			if (!got_info && cu_mem_info(&free_b, &total_b) == 0 && total_b > 0u)
-				got_info = true;
+			if (!got_mem_info && api.cu_mem_info(&free_b, &total_b) == 0 &&
+			    total_b > 0u)
+				got_mem_info = true;
 		}
-		if (!got_info && cu_total && cu_total(&total_b, dev) == 0 && total_b > 0u) {
+		if (!got_mem_info && api.cu_total && api.cu_total(&total_b, dev) == 0 &&
+		    total_b > 0u) {
 			free_b = total_b;
-			got_info = true;
 		}
 		info.vram_total_bytes = static_cast<uint64_t>(total_b);
-		info.vram_free_bytes = static_cast<uint64_t>(free_b > 0u ? free_b : total_b);
+		info.vram_free_bytes = static_cast<uint64_t>(free_b);
 		out.push_back(std::move(info));
 		++added;
 	}
-	close_dl();
 	return added > 0 ? 0 : -ENODEV;
 }
 
@@ -2348,23 +2422,30 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 
 	std::string resolved_hip_id = "hip:0";
 	std::string resolved_cuda_id = "cuda:0";
+	bool seen_hip_id = false;
+	bool seen_cuda_id = false;
 	for (const auto &g : hw.external_gpus) {
 		if (!g.online)
 			continue;
-		if (g.kind == FitGpuChoice::Hip && resolved_hip_id == "hip:0")
+		if (g.kind == FitGpuChoice::Hip && !seen_hip_id) {
 			resolved_hip_id = g.id;
-		else if (g.kind == FitGpuChoice::Cuda && resolved_cuda_id == "cuda:0")
+			seen_hip_id = true;
+		} else if (g.kind == FitGpuChoice::Cuda && !seen_cuda_id) {
 			resolved_cuda_id = g.id;
+			seen_cuda_id = true;
+		}
 	}
 
+	const bool preferred_metal = (req.preferred_device_id == "metal");
+	const bool preferred_cpu = (req.preferred_device_id == "cpu");
 	bool preferred_missing = false;
 	if (!req.preferred_device_id.empty()) {
-		if (req.preferred_device_id == "metal") {
+		if (preferred_metal) {
 			if (!req.mode_explicit) {
 				hw.hip_available = false;
 				hw.cuda_available = false;
 			}
-		} else if (req.preferred_device_id != "cpu") {
+		} else if (!preferred_cpu) {
 			const ExternalGpuInfo *found = nullptr;
 			for (const auto &g : hw.external_gpus) {
 				if (g.id == req.preferred_device_id && g.online) {
@@ -2443,12 +2524,23 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 		plan.reason = msg;
 		return plan;
 	};
-	if (preferred_missing &&
-	    (req.mode_explicit || req.preferred_device_id.rfind("hip:", 0u) == 0u ||
-	     req.preferred_device_id.rfind("cuda:", 0u) == 0u)) {
+	if (preferred_missing) {
 		return fail("preferred device '" + req.preferred_device_id +
 		            "' is offline or unavailable");
 	}
+	if (!req.mode_explicit && preferred_cpu) {
+		plan.fits = true;
+		plan.chosen_mode = FitExecMode::SingleCpu;
+		plan.first_gpu = FitGpuChoice::Cpu;
+		plan.resolved_context_len = req.requested_context_len > 0u
+		                                    ? req.requested_context_len
+		                                    : effective_auto_cap(fp);
+		plan.reason = "preferred device cpu: single-cpu";
+		return finish_plan(plan, false);
+	}
+	const bool audio_or_tts_no_cuda =
+		(fp.arch == ArchKind::Whisper || fp.arch == ArchKind::Parakeet ||
+	         fp.arch == ArchKind::Qwen3Tts || fp.arch == ArchKind::Kokoro);
 
 	const bool cache_ok = moe_cache_eligible(fp);
 	const bool want_cached_first = cache_ok && moe_cache_explicit_request(req);
@@ -2505,6 +2597,20 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
 		if (req.explicit_mode == FitExecMode::SingleCuda) {
+			if (audio_or_tts_no_cuda) {
+				const char *kind = "audio/TTS models";
+				if (fp.arch == ArchKind::Whisper)
+					kind = "Whisper speech-to-text models";
+				else if (fp.arch == ArchKind::Parakeet)
+					kind = "Parakeet speech-to-text models";
+				else if (fp.arch == ArchKind::Qwen3Tts)
+					kind = "Qwen3-TTS text-to-speech models";
+				else if (fp.arch == ArchKind::Kokoro)
+					kind = "Kokoro-82M text-to-speech models";
+				return fail(std::string("explicit single-cuda: ") + kind +
+				            " support only single-cpu, single-metal, and "
+				            "single-hip");
+			}
 			if (!hw.cuda_available)
 				return fail("explicit single-cuda: CUDA / macnv unavailable");
 			if (!want_cached_first &&
@@ -2517,26 +2623,36 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 			                             metal_budget, hip_budget, plan)) {
 				return finish_plan(plan, true);
 			}
+			if (cache_ok) {
+				return fail("explicit single-cuda: " +
+				            build_moe_cache_floor_diagnostic(fp, req, 0u, 0u, false,
+				                                             avail_cuda, true));
+			}
 			return fail("explicit single-cuda: model (" +
 			            fmt_gib(fp.total_weight_bytes) +
 			            " weights + state) exceeds available CUDA budget (" +
 			            fmt_gib(avail_cuda) + ")");
 		}
-		if (fp.bidirectional || fp.arch == ArchKind::Whisper ||
-		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
-		    fp.arch == ArchKind::Kokoro) {
+		if (fp.bidirectional || audio_or_tts_no_cuda) {
 			const char *kind = "bidirectional encoder models";
-			if (fp.arch == ArchKind::Whisper)
+			const char *supported =
+				"single-cpu, single-metal, single-hip, and single-cuda";
+			if (fp.arch == ArchKind::Whisper) {
 				kind = "Whisper speech-to-text models";
-			else if (fp.arch == ArchKind::Parakeet)
+				supported = "single-cpu, single-metal, and single-hip";
+			} else if (fp.arch == ArchKind::Parakeet) {
 				kind = "Parakeet speech-to-text models";
-			else if (fp.arch == ArchKind::Qwen3Tts)
+				supported = "single-cpu, single-metal, and single-hip";
+			} else if (fp.arch == ArchKind::Qwen3Tts) {
 				kind = "Qwen3-TTS text-to-speech models";
-			else if (fp.arch == ArchKind::Kokoro)
+				supported = "single-cpu, single-metal, and single-hip";
+			} else if (fp.arch == ArchKind::Kokoro) {
 				kind = "Kokoro-82M text-to-speech models";
+				supported = "single-cpu, single-metal, and single-hip";
+			}
 			return fail(std::string("explicit ") +
 			            fit_exec_mode_name(req.explicit_mode) + ": " + kind +
-			            " support only single-cpu, single-metal, and single-hip");
+			            " support only " + supported);
 		}
 		auto dev_avail = [&](FitGpuChoice g) -> uint64_t {
 			if (g == FitGpuChoice::Metal)
@@ -2633,8 +2749,9 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 		const FitGpuChoice sg = req.has_second_gpu ? req.second_gpu : FitGpuChoice::Metal;
 		if ((fg == FitGpuChoice::Cuda || sg == FitGpuChoice::Cuda) &&
 		    !(req.explicit_mode == FitExecMode::Speculative && fg == FitGpuChoice::Cuda &&
-		      sg == FitGpuChoice::Cuda)) {
-			return fail(std::string("CUDA backend supports single-cuda mode only; ") +
+		      sg == FitGpuChoice::Cuda && req.spec_cuda_supported)) {
+			return fail(std::string("CUDA backend supports single-cuda (and same-GPU "
+			                        "ngram/eagle3 speculative) only; ") +
 			            fit_exec_mode_name(req.explicit_mode) + " is unsupported");
 		}
 		if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
@@ -2768,10 +2885,12 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 		return try_layer_split(fp, req, avail_hip, avail_metal, FitGpuChoice::Hip, FitGpuChoice::Metal,
 				       metal_budget, hip_budget, plan);
 	};
+	const bool cuda_auto_ok = hw.cuda_available && !audio_or_tts_no_cuda;
 	bool ok = false;
 	if (!want_cached_first) {
 		if (req.policy == AutoPolicy::PrefillFirst ||
-		    (req.allow_auto_disagg && req.policy != AutoPolicy::MetalOnly)) {
+		    (req.allow_auto_disagg && req.policy != AutoPolicy::MetalOnly &&
+		     req.policy != AutoPolicy::CudaFirst)) {
 			ok = try_auto_disagg(fp, hw, req, avail_metal, avail_hip, metal_budget,
 			                     hip_budget, plan);
 		}
@@ -2782,10 +2901,13 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 				                       avail_metal, metal_budget, hip_budget, plan);
 				break;
 			case AutoPolicy::CudaFirst:
-				if (hw.cuda_available)
+				if (cuda_auto_ok)
 					ok = try_single_device(fp, req, FitExecMode::SingleCuda,
 					                       avail_cuda, metal_budget, hip_budget,
 					                       plan);
+				if (!ok && req.allow_auto_disagg && hw.hip_available)
+					ok = try_auto_disagg(fp, hw, req, avail_metal, avail_hip,
+					                     metal_budget, hip_budget, plan);
 				if (!ok && hw.hip_available)
 					ok = try_single_device(fp, req, FitExecMode::SingleHip,
 					                       avail_hip, metal_budget, hip_budget,
@@ -2803,7 +2925,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 					ok = try_single_device(fp, req, FitExecMode::SingleHip,
 					                       avail_hip, metal_budget, hip_budget,
 					                       plan);
-				if (!ok && !hw.hip_available && hw.cuda_available)
+				if (!ok && !hw.hip_available && cuda_auto_ok)
 					ok = try_single_device(fp, req, FitExecMode::SingleCuda,
 					                       avail_cuda, metal_budget, hip_budget,
 					                       plan);
@@ -2830,7 +2952,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 					ok = try_single_device(fp, req, FitExecMode::SingleHip,
 					                       avail_hip, metal_budget, hip_budget,
 					                       plan);
-				if (!ok && hw.cuda_available)
+				if (!ok && cuda_auto_ok)
 					ok = try_single_device(fp, req, FitExecMode::SingleCuda,
 					                       avail_cuda, metal_budget, hip_budget,
 					                       plan);
@@ -2845,7 +2967,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 					ok = try_single_device(fp, req, FitExecMode::SingleHip,
 					                       avail_hip, metal_budget, hip_budget,
 					                       plan);
-				if (!ok && !hw.hip_available && hw.cuda_available)
+				if (!ok && !hw.hip_available && cuda_auto_ok)
 					ok = try_single_device(fp, req, FitExecMode::SingleCuda,
 					                       avail_cuda, metal_budget, hip_budget,
 					                       plan);
@@ -2876,7 +2998,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 			                              avail_metal, metal_budget, hip_budget, plan);
 			break;
 		case AutoPolicy::CudaFirst:
-			if (hw.cuda_available)
+			if (cuda_auto_ok)
 				ok = try_single_device_cached(fp, req, FitExecMode::SingleCuda,
 				                              avail_cuda, metal_budget, hip_budget,
 				                              plan);
@@ -2897,7 +3019,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 				ok = try_single_device_cached(fp, req, FitExecMode::SingleHip,
 				                              avail_hip, metal_budget, hip_budget,
 				                              plan);
-			if (!ok && !hw.hip_available && hw.cuda_available)
+			if (!ok && !hw.hip_available && cuda_auto_ok)
 				ok = try_single_device_cached(fp, req, FitExecMode::SingleCuda,
 				                              avail_cuda, metal_budget, hip_budget,
 				                              plan);
@@ -2919,7 +3041,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 				ok = try_single_device_cached(fp, req, FitExecMode::SingleHip,
 				                              avail_hip, metal_budget, hip_budget,
 				                              plan);
-			if (!ok && hw.cuda_available)
+			if (!ok && cuda_auto_ok)
 				ok = try_single_device_cached(fp, req, FitExecMode::SingleCuda,
 				                              avail_cuda, metal_budget, hip_budget,
 				                              plan);
@@ -2933,7 +3055,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 				ok = try_single_device_cached(fp, req, FitExecMode::SingleHip,
 				                              avail_hip, metal_budget, hip_budget,
 				                              plan);
-			if (!ok && !hw.hip_available && hw.cuda_available)
+			if (!ok && !hw.hip_available && cuda_auto_ok)
 				ok = try_single_device_cached(fp, req, FitExecMode::SingleCuda,
 				                              avail_cuda, metal_budget, hip_budget,
 				                              plan);
@@ -2947,10 +3069,12 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 
 	if (ok) {
 		finish_plan(plan, false);
-		if (!hw.hip_available && !hw.cuda_available &&
+		if (!preferred_metal && !hw.hip_available && !hw.cuda_available &&
 		    req.policy != AutoPolicy::MetalOnly &&
 		    plan.chosen_mode == FitExecMode::SingleMetal) {
-			plan.reason += " [macrdnad offline]";
+			plan.reason += (req.policy == AutoPolicy::CudaFirst)
+			                       ? " [no eGPU online]"
+			                       : " [macrdnad offline]";
 		}
 		return plan;
 	}
@@ -2958,7 +3082,8 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 	if (cache_ok) {
 		return fail(std::string(auto_policy_name(req.policy)) + ": " +
 		            build_moe_cache_floor_diagnostic(fp, req, avail_metal, avail_hip,
-		                                             hw.hip_available));
+		                                             hw.hip_available, avail_cuda,
+		                                             cuda_auto_ok));
 	}
 
 	const uint32_t req_ctx = req.requested_context_len > 0u ? req.requested_context_len : kMinAutoContext;
@@ -3264,11 +3389,11 @@ std::string format_fit_plan_json(const ModelFootprint &fp,
 	return json_stringify(root);
 }
 
-std::string format_fit_plan_text(const std::string &label,
-				 const ModelFootprint &fp,
-				 const HardwareProfile &hw,
-				 const FitPlan &plan)
+std::string format_fit_plan_text(const std::string &label, const ModelFootprint &fp,
+                                 const HardwareProfile &hw_in, const FitPlan &plan)
 {
+	HardwareProfile hw = hw_in;
+	normalize_hardware_profile(hw);
 	std::ostringstream os;
 	os << "Model:     " << label << "\n"
 	   << "Arch:      " << fit_arch_name(fp.arch)

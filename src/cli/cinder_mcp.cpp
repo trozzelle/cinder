@@ -142,9 +142,11 @@ std::string errno_text(int rc)
  * ------------------------------------------------------------------------------------------- */
 
 /* Enumerated argument values (shared by validation and the advertised JSON schemas). */
-const char *const kModeValues[] = {"auto",         "single-metal",   "single-hip",    "layer-split",
-                                   "expert-split", "prefill-decode", "prefill-accel", "single-cpu"};
-const char *const kPolicyValues[] = {"hip-first", "metal-first", "unified-first", "metal-only"};
+const char *const kModeValues[] = {"auto",           "single-metal",  "single-hip",
+                                   "single-cuda",    "layer-split",   "expert-split",
+                                   "prefill-decode", "prefill-accel", "single-cpu"};
+const char *const kPolicyValues[] = {"hip-first",  "metal-first",   "unified-first",
+                                     "metal-only", "prefill-first", "cuda-first"};
 const char *const kKvTypeValues[] = {"f16", "q8_0", "q4_0", "bf16"};
 const char *const kEffortValues[] = {"none", "low", "medium", "high"};
 const char *const kRoleValues[] = {"system", "user", "assistant", "tool"};
