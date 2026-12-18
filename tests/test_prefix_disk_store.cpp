@@ -1060,6 +1060,327 @@ void test_model_config_forward_identity()
 	}
 }
 
+void corrupt_all_cpx_payloads(const fs::path &ns_dir)
+{
+	for (const auto &ent : fs::directory_iterator(ns_dir)) {
+		if (!ent.is_regular_file() || ent.path().extension() != ".cpx")
+			continue;
+		int fd = ::open(ent.path().c_str(), O_RDWR);
+		assert(fd >= 0);
+		struct stat st{};
+		assert(::fstat(fd, &st) == 0 && st.st_size > 1);
+		uint8_t b = 0u;
+		const off_t off = st.st_size - 1;
+		assert(::pread(fd, &b, 1u, off) == 1);
+		b ^= 0xFFu;
+		assert(::pwrite(fd, &b, 1u, off) == 1);
+		::close(fd);
+	}
+}
+
+void test_prefix_cache_select_best_candidate()
+{
+	const auto make_entry = [](const std::vector<int32_t> &toks, uint8_t seed) {
+		auto e = std::make_shared<PrefixCacheEntry>();
+		e->tokens = toks;
+		e->primary_snap = make_synth_snap(static_cast<uint32_t>(toks.size()), 2048u, seed);
+		return e;
+	};
+
+	const auto base_cfg = [](const fs::path &dir, const char *ns_label) {
+		PrefixCacheConfig cfg;
+		cfg.max_slots = 1u;
+		cfg.max_bytes = 64ull * 1024ull * 1024ull;
+		cfg.history_spacing = 0u;
+		cfg.min_cold_match_tokens = 16u;
+		cfg.disk.dir = dir.string();
+		cfg.disk.namespace_hash = sha256_prefix16(ns_label, std::strlen(ns_label));
+		cfg.disk.max_disk_bytes = 64ull * 1024ull * 1024ull;
+		cfg.disk.max_daily_write_bytes = 0u;
+		return cfg;
+	};
+
+	/* 1. Equal or longer retained_entry suppresses SSD read, RAM promotion, and RAM eviction. */
+	{
+		ScopedTempDir td;
+		PrefixCacheConfig cfg = base_cfg(td.path / "ret_eq", "ns-ret-eq");
+		const std::string ns_hex =
+			hex_encode(cfg.disk.namespace_hash.data(), cfg.disk.namespace_hash.size());
+		const fs::path ns_dir = fs::path(cfg.disk.dir) / ns_hex;
+
+		const auto kCold = make_seq(32u, 100);
+		const auto kHot = make_seq(16u, 5000);
+		{
+			PrefixCache pc(cfg);
+			pc.insert(kCold, make_synth_snap(32u, 2048u, 1u), StateSnapshot{});
+			assert(pc.flush_to_disk(5000u) == 1u);
+		}
+		/* Corrupt the cold .cpx file on disk: any disk_->get() call would purge it. */
+		corrupt_all_cpx_payloads(ns_dir);
+
+		PrefixCache pc(cfg);
+		assert(pc.stats().disk_entries == 1u);
+		pc.insert(kHot, make_synth_snap(16u, 2048u, 2u), StateSnapshot{});
+
+		auto prompt = kCold;
+		prompt.push_back(9999);
+		const auto retained_eq = make_entry(kCold, 3u);
+		PrefixSelectionInputs in_eq{};
+		in_eq.retained_entry = retained_eq;
+		in_eq.retained_match_len = 32u;
+
+		const auto res_eq = pc.select_best_candidate(prompt, /*is_hybrid=*/false,
+		                                             PrefixEntryNeeds::Primary, in_eq);
+		assert(res_eq.source == PrefixCandidateSource::Retained);
+		assert(res_eq.entry.get() == retained_eq.get());
+		assert(res_eq.match_len == 32u);
+		assert(pc.stats().disk_hits == 0u);
+		assert(pc.stats().disk_corrupt_purges == 0u);
+		assert(pc.stats().disk_entries == 1u);
+
+		/* Longer retained entry also suppresses SSD read and leaves hot RAM intact. */
+		auto kLonger = kCold;
+		kLonger.push_back(132);
+		kLonger.push_back(133);
+		auto prompt_longer = kLonger;
+		prompt_longer.push_back(9999);
+		const auto retained_long = make_entry(kLonger, 4u);
+		PrefixSelectionInputs in_long{};
+		in_long.retained_entry = retained_long;
+		in_long.retained_match_len = 34u;
+
+		const auto res_long = pc.select_best_candidate(prompt_longer, /*is_hybrid=*/true,
+		                                               PrefixEntryNeeds::Primary, in_long);
+		assert(res_long.source == PrefixCandidateSource::Retained);
+		assert(res_long.entry.get() == retained_long.get());
+		assert(res_long.match_len == 34u);
+		assert(pc.stats().disk_hits == 0u);
+		assert(pc.stats().disk_corrupt_purges == 0u);
+
+		auto qHot = kHot;
+		qHot.push_back(8888);
+		const auto hot_res = pc.select_best_candidate(qHot, /*is_hybrid=*/true,
+		                                              PrefixEntryNeeds::Primary,
+		                                              PrefixSelectionInputs{});
+		assert(hot_res.source == PrefixCandidateSource::Ram);
+		assert(hot_res.match_len == 16u);
+		assert(hot_res.entry->tokens == kHot);
+	}
+
+	/* 2. Equal or longer vram_matched_len suppresses SSD read and returns VramCow,
+	 *    and tie-breaking between VramCow, Retained, and Ram is exact. */
+	{
+		ScopedTempDir td;
+		PrefixCacheConfig cfg = base_cfg(td.path / "vram", "ns-vram");
+		const std::string ns_hex =
+			hex_encode(cfg.disk.namespace_hash.data(), cfg.disk.namespace_hash.size());
+		const fs::path ns_dir = fs::path(cfg.disk.dir) / ns_hex;
+
+		const auto kCold = make_seq(32u, 200);
+		{
+			PrefixCache pc(cfg);
+			pc.insert(kCold, make_synth_snap(32u, 2048u, 1u), StateSnapshot{});
+			assert(pc.flush_to_disk(5000u) == 1u);
+		}
+		corrupt_all_cpx_payloads(ns_dir);
+
+		PrefixCache pc(cfg);
+		auto prompt = kCold;
+		prompt.push_back(9999);
+
+		PrefixSelectionInputs in_vram{};
+		in_vram.vram_matched_len = 32u;
+		const auto res_vram = pc.select_best_candidate(prompt, /*is_hybrid=*/false,
+		                                               PrefixEntryNeeds::Primary, in_vram);
+		assert(res_vram.source == PrefixCandidateSource::VramCow);
+		assert(res_vram.entry == nullptr);
+		assert(res_vram.match_len == 32u);
+		assert(pc.stats().disk_corrupt_purges == 0u);
+		assert(pc.stats().disk_entries == 1u);
+
+		/* VRAM CoW beats equal Retained; RAM beats equal Retained; Retained beats shorter RAM. */
+		const auto kRam24 = make_seq(24u, 200);
+		pc.insert(kRam24, make_synth_snap(24u, 2048u, 5u), StateSnapshot{});
+
+		PrefixSelectionInputs in_tie_vram{};
+		in_tie_vram.vram_matched_len = 24u;
+		in_tie_vram.retained_entry = make_entry(kRam24, 6u);
+		in_tie_vram.retained_match_len = 24u;
+		const auto r_tie_vram = pc.select_best_candidate(
+			prompt, /*is_hybrid=*/false, PrefixEntryNeeds::Primary, in_tie_vram);
+		assert(r_tie_vram.source == PrefixCandidateSource::VramCow);
+		assert(r_tie_vram.match_len == 24u);
+
+		PrefixSelectionInputs in_tie_ram{};
+		in_tie_ram.retained_entry = make_entry(kRam24, 6u);
+		in_tie_ram.retained_match_len = 24u;
+		const auto r_tie_ram = pc.select_best_candidate(
+			prompt, /*is_hybrid=*/false, PrefixEntryNeeds::Primary, in_tie_ram);
+		assert(r_tie_ram.source == PrefixCandidateSource::Ram);
+		assert(r_tie_ram.match_len == 24u);
+
+		const auto kRet28 = make_seq(28u, 200);
+		const auto ret28 = make_entry(kRet28, 7u);
+		PrefixSelectionInputs in_ret_wins{};
+		in_ret_wins.retained_entry = ret28;
+		in_ret_wins.retained_match_len = 28u;
+		const auto r_ret_wins = pc.select_best_candidate(
+			prompt, /*is_hybrid=*/false, PrefixEntryNeeds::Primary, in_ret_wins);
+		assert(r_ret_wins.source == PrefixCandidateSource::Retained);
+		assert(r_ret_wins.entry.get() == ret28.get());
+		assert(r_ret_wins.match_len == 28u);
+		assert(pc.stats().disk_corrupt_purges == 0u);
+	}
+
+	/* 3. Strictly longer cold SSD entry beating retained_match_len + min_cold_match_tokens loads from SSD. */
+	{
+		ScopedTempDir td;
+		PrefixCacheConfig cfg = base_cfg(td.path / "promote", "ns-promote");
+		const auto kCold64 = make_seq(64u, 300);
+		const auto kRet32 = make_seq(32u, 300);
+		const auto ret32 = make_entry(kRet32, 8u);
+
+		PrefixCache pc(cfg);
+		pc.insert(kCold64, make_synth_snap(64u, 2048u, 9u), StateSnapshot{});
+		assert(pc.flush_to_disk(5000u) == 1u);
+		pc.clear(/*include_disk=*/false);
+
+		/* Gain of only 8 tokens (40 - 32 < 16) suppresses SSD load and returns Retained. */
+		auto prompt40 = make_seq(40u, 300);
+		prompt40.push_back(9999);
+		PrefixSelectionInputs in{};
+		in.retained_entry = ret32;
+		in.retained_match_len = 32u;
+		const auto r_small_gain = pc.select_best_candidate(prompt40, /*is_hybrid=*/false,
+		                                                   PrefixEntryNeeds::Primary, in);
+		assert(r_small_gain.source == PrefixCandidateSource::Retained);
+		assert(r_small_gain.entry.get() == ret32.get());
+		assert(r_small_gain.match_len == 32u);
+		assert(pc.stats().entries == 0u);
+
+		/* Gain of 32 tokens (64 - 32 >= 16) promotes cold SSD entry and returns Disk. */
+		auto prompt64 = kCold64;
+		prompt64.push_back(9999);
+		const auto r_disk = pc.select_best_candidate(prompt64, /*is_hybrid=*/false,
+		                                             PrefixEntryNeeds::Primary, in);
+		assert(r_disk.source == PrefixCandidateSource::Disk);
+		assert(r_disk.entry != nullptr && r_disk.entry->promoted_from_disk);
+		assert(r_disk.match_len == 64u);
+		pc.record_hit(r_disk.entry, r_disk.match_len);
+		assert(pc.stats().disk_hits == 1u);
+	}
+
+	/* 4. Corrupt longer cold SSD entry falls back cleanly to Retained (not None). */
+	{
+		ScopedTempDir td;
+		PrefixCacheConfig cfg = base_cfg(td.path / "corrupt_fb", "ns-corrupt-fb");
+		const std::string ns_hex =
+			hex_encode(cfg.disk.namespace_hash.data(), cfg.disk.namespace_hash.size());
+		const fs::path ns_dir = fs::path(cfg.disk.dir) / ns_hex;
+
+		const auto kCold64 = make_seq(64u, 400);
+		const auto kRet32 = make_seq(32u, 400);
+		const auto ret32 = make_entry(kRet32, 10u);
+		{
+			PrefixCache pc(cfg);
+			pc.insert(kCold64, make_synth_snap(64u, 2048u, 11u), StateSnapshot{});
+			assert(pc.flush_to_disk(5000u) == 1u);
+		}
+		corrupt_all_cpx_payloads(ns_dir);
+
+		PrefixCache pc(cfg);
+		assert(pc.stats().disk_entries == 1u);
+		auto prompt64 = kCold64;
+		prompt64.push_back(9999);
+
+		PrefixSelectionInputs in{};
+		in.retained_entry = ret32;
+		in.retained_match_len = 32u;
+		const auto r_fb = pc.select_best_candidate(prompt64, /*is_hybrid=*/false,
+		                                           PrefixEntryNeeds::Primary, in);
+		assert(r_fb.source == PrefixCandidateSource::Retained);
+		assert(r_fb.entry.get() == ret32.get());
+		assert(r_fb.match_len == 32u);
+		assert(pc.stats().disk_corrupt_purges == 1u);
+		assert(pc.stats().disk_entries == 0u);
+	}
+
+	/* 5. snap_match_len reducing a cold SSD candidate below retained_match_len
+	 *    (and hybrid snapping reducing a candidate to 0) suppresses SSD read. */
+	{
+		ScopedTempDir td;
+		PrefixCacheConfig cfg = base_cfg(td.path / "snap", "ns-snap");
+		const std::string ns_hex =
+			hex_encode(cfg.disk.namespace_hash.data(), cfg.disk.namespace_hash.size());
+		const fs::path ns_dir = fs::path(cfg.disk.dir) / ns_hex;
+
+		const auto kCold48 = make_seq(48u, 500);
+		const auto kRet24 = make_seq(24u, 500);
+		const auto ret24 = make_entry(kRet24, 12u);
+		{
+			PrefixCache pc(cfg);
+			pc.insert(kCold48, make_synth_snap(48u, 2048u, 13u), StateSnapshot{});
+			assert(pc.flush_to_disk(5000u) == 1u);
+		}
+		corrupt_all_cpx_payloads(ns_dir);
+
+		struct SnapSpan {
+			uint32_t start;
+			uint32_t end;
+		};
+		const SnapSpan span{24u, 52u};
+		const auto snap_cb = [](const void *ctx, uint32_t raw_len,
+		                        bool /*is_hybrid*/) -> uint32_t {
+			const auto *sp = static_cast<const SnapSpan *>(ctx);
+			if (sp->start < raw_len && raw_len < sp->end)
+				return sp->start;
+			return raw_len;
+		};
+
+		PrefixCache pc(cfg);
+		auto prompt48 = kCold48;
+		prompt48.push_back(9999);
+
+		/* Non-hybrid: cold_48 snaps to 24 == retained_24 -> suppresses SSD read. */
+		PrefixSelectionInputs in_non_hyb{};
+		in_non_hyb.retained_entry = ret24;
+		in_non_hyb.retained_match_len = 24u;
+		in_non_hyb.snap_match_len = snap_cb;
+		in_non_hyb.snap_ctx = &span;
+		const auto r_nh = pc.select_best_candidate(prompt48, /*is_hybrid=*/false,
+		                                           PrefixEntryNeeds::Primary, in_non_hyb);
+		assert(r_nh.source == PrefixCandidateSource::Retained);
+		assert(r_nh.entry.get() == ret24.get());
+		assert(r_nh.match_len == 24u);
+		assert(pc.stats().disk_corrupt_purges == 0u);
+
+		/* Hybrid: cold_48 snaps to 24 < 48 -> effective len becomes 0 -> suppresses SSD read! */
+		PrefixSelectionInputs in_hyb{};
+		in_hyb.snap_match_len = snap_cb;
+		in_hyb.snap_ctx = &span;
+		const auto r_hyb = pc.select_best_candidate(prompt48, /*is_hybrid=*/true,
+		                                            PrefixEntryNeeds::Primary, in_hyb);
+		assert(r_hyb.source == PrefixCandidateSource::None);
+		assert(r_hyb.entry == nullptr);
+		assert(r_hyb.match_len == 0u);
+		assert(pc.stats().disk_corrupt_purges == 0u);
+
+		/* Hybrid: retained candidate inside span also snaps to 0. */
+		const auto ret30 = make_entry(make_seq(30u, 500), 14u);
+		PrefixSelectionInputs in_hyb_ret{};
+		in_hyb_ret.retained_entry = ret30;
+		in_hyb_ret.retained_match_len = 30u;
+		in_hyb_ret.snap_match_len = snap_cb;
+		in_hyb_ret.snap_ctx = &span;
+		const auto r_hyb_ret = pc.select_best_candidate(
+			prompt48, /*is_hybrid=*/true, PrefixEntryNeeds::Primary, in_hyb_ret);
+		assert(r_hyb_ret.source == PrefixCandidateSource::None);
+		assert(r_hyb_ret.entry == nullptr);
+		assert(r_hyb_ret.match_len == 0u);
+		assert(pc.stats().disk_corrupt_purges == 0u);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -1076,6 +1397,7 @@ int main()
 	test_slot_filename_validation();
 	test_standalone_cpx_file_helpers();
 	test_model_config_forward_identity();
+	test_prefix_cache_select_best_candidate();
 	std::printf("PASS: test_prefix_disk_store\n");
 	return 0;
 }

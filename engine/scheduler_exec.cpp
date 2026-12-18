@@ -680,6 +680,13 @@ uint32_t snap_prefix_to_bidir_boundary(const PreparedVision *pv, uint32_t len, b
 	return len;
 }
 
+uint32_t bidir_snap_fn(const void *ctx, uint32_t raw_len, bool is_hybrid)
+{
+	const uint32_t snapped = snap_prefix_to_bidir_boundary(
+		static_cast<const PreparedVision *>(ctx), raw_len, /*block_align=*/false);
+	return (snapped < raw_len && is_hybrid) ? 0u : snapped;
+}
+
 } /* anonymous namespace */
 
 enum class SlotState : uint8_t {
@@ -2323,38 +2330,42 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 
 	/* 2. Host-RAM / Persistent SSD PrefixCache lookup (plus optional retained slot snapshot) */
 	const bool pc_enabled = (eng_.prefix_cache_ && eng_.prefix_cache_->enabled());
-	uint32_t cached_len = 0u;
-	std::shared_ptr<const PrefixCacheEntry> hit;
+	PrefixSelectionResult sel{};
 	if (pc_enabled) {
-		hit = eng_.prefix_cache_->find_best_match(
-			prompt_ids, is_hybrid, cached_len, needs);
-		if (hit && cached_len > 0u) {
-			const uint32_t snapped_cached = snap_prefix_to_bidir_boundary(
-				slot.item.vision.get(), cached_len, /*block_align=*/false);
-			if (snapped_cached < cached_len)
-				cached_len = is_hybrid ? 0u : snapped_cached;
+		const PrefixSelectionInputs sel_in{
+			vram_matched_kv, retained_snap,          retained_match_len,
+			&bidir_snap_fn,  slot.item.vision.get(),
+		};
+		sel = eng_.prefix_cache_->select_best_candidate(prompt_ids, is_hybrid, needs,
+		                                                sel_in);
+	} else {
+		uint32_t eff_retained = 0u;
+		if (retained_snap && retained_match_len > 0u && prompt_ids.size() > 1u)
+			eff_retained = bidir_snap_fn(slot.item.vision.get(), retained_match_len,
+			                             is_hybrid);
+		if (eff_retained > vram_matched_kv) {
+			sel.source = PrefixCandidateSource::Retained;
+			sel.entry = std::move(retained_snap);
+			sel.match_len = eff_retained;
+		} else if (vram_matched_kv > 0u) {
+			sel.source = PrefixCandidateSource::VramCow;
+			sel.match_len = vram_matched_kv;
 		}
 	}
-	if (retained_snap && retained_match_len > 0u) {
-		uint32_t eff_retained = snap_prefix_to_bidir_boundary(
-			slot.item.vision.get(), retained_match_len, /*block_align=*/false);
-		if (eff_retained < retained_match_len && is_hybrid)
-			eff_retained = 0u;
-		if (eff_retained > cached_len) {
-			hit = std::move(retained_snap);
-			cached_len = eff_retained;
-		}
+
+	if (sel.source == PrefixCandidateSource::VramCow) {
+		slot.stats.prefix_cache_hit = true;
+		slot.stats.cached_prompt_tokens = sel.match_len;
+		return sel.match_len;
 	}
-	if (!hit || cached_len == 0u || cached_len <= vram_matched_kv) {
-		if (vram_matched_kv > 0u) {
-			slot.stats.prefix_cache_hit     = true;
-			slot.stats.cached_prompt_tokens = vram_matched_kv;
-			return vram_matched_kv;
-		}
+	if (sel.source == PrefixCandidateSource::None || !sel.entry || sel.match_len == 0u) {
 		if (record_miss && pc_enabled)
 			eng_.prefix_cache_->record_miss();
 		return 0u;
 	}
+
+	std::shared_ptr<const PrefixCacheEntry> hit = std::move(sel.entry);
+	const uint32_t cached_len = sel.match_len;
 
 	const StateSnapshot &boundary_snap = mtp_on_target ? hit->primary_snap : hit->secondary_snap;
 	if ((require_sec && hit->secondary_snap.empty()) ||
