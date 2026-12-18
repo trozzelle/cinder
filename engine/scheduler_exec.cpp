@@ -1287,6 +1287,49 @@ struct DualGpuEngine::ExecState {
 	std::thread pd_thread_;
 	PdInflightJob pd_job_;
 
+	/* Persistent LayerSplit primary decode worker (overlaps primary_ with secondary_ over eng_.ring_). */
+	struct LsPrimaryJob {
+		std::vector<BatchItem> items;
+		std::vector<int32_t> toks;
+		uint32_t seq_tag = 0u;
+		bool snapshot_recurrent_first = false;
+		bool snapshot_taken = false;
+		std::atomic<bool> cancel{false};
+		int rc = 0;
+		double handoff_us = 0.0;
+		uint64_t handoff_count = 0u;
+	};
+	std::mutex ls_mu_;
+	std::condition_variable ls_cv_req_;
+	std::condition_variable ls_cv_done_;
+	bool ls_started_ = false;
+	bool ls_stop_ = false;
+	uint64_t ls_req_gen_ = 0u;
+	uint64_t ls_done_gen_ = 0u;
+	std::thread ls_thread_;
+	LsPrimaryJob ls_job_;
+	LayerSplitPipeStats ls_pipe_stats_{};
+	std::vector<float> ls_mb_logits_a_;
+	std::vector<float> ls_mb_logits_b_;
+	std::vector<CompactLogitRow> ls_mb_compact_a_;
+	std::vector<CompactLogitRow> ls_mb_compact_b_;
+
+	/* Depth-1 solo speculative lookahead state for ExecMode::LayerSplit (B == 1). */
+	struct SoloSpecPipeState {
+		bool buffered = false; /* unread primary output sitting in eng_.ring_ */
+		uint32_t slot_id = 0u;
+		uint32_t draft_pos = 0u;
+		int32_t draft_tok = -1;
+		uint32_t prev_kv_blocks = 0u;
+		bool has_rec_snap = false;
+		double pri_handoff_us = 0.0;
+		uint64_t lora_sig = 0u;
+		uint64_t last_task_id = 0u;
+		uint32_t miss_streak = 0u;
+		uint32_t cooldown_steps = 0u;
+	};
+	SoloSpecPipeState solo_spec_{};
+
 	ExecState(DualGpuEngine &engine, uint32_t max_slots);
 	~ExecState();
 
@@ -1309,6 +1352,23 @@ struct DualGpuEngine::ExecState {
 	void ensure_pd_worker();
 	void stop_pd_worker();
 	void pd_worker_run_job();
+	void ensure_ls_worker();
+	void stop_ls_worker();
+	void ls_worker_run_job();
+	void dispatch_ls_primary(const BatchItem *items, const int32_t *toks, uint32_t n_tokens,
+	                         uint32_t seq_tag, bool snapshot_recurrent_first);
+	int wait_ls_worker();
+	void publish_ls_pipe_stats();
+	bool can_layer_split_microbatch(uint32_t B, bool any_dec_scope) const;
+	int run_layer_split_decode_microbatch(const std::vector<uint32_t> &dec_slots,
+	                                      const BatchItem *items, const int32_t *toks,
+	                                      uint32_t B, uint32_t dec_compact_topk,
+	                                      bool &dec_used_compact, std::string *err);
+	bool layer_split_solo_spec_arch_ok(uint32_t slot_id, bool &primary_has_rec_or_ple) const;
+	void discard_solo_spec_pipe();
+	int run_layer_split_decode_solo(uint32_t sid, const BatchItem &item, int32_t tok,
+	                                uint32_t dec_compact_topk, bool &dec_used_compact,
+	                                bool &launched_lookahead, std::string *err);
 	int launch_pd_remote_prefill(SlotCtx &slot, uint32_t k_layers, bool is_accel,
 	                             std::string *err);
 	int drain_pd_ring(bool has_decoding_slots, std::string *err);
@@ -1665,6 +1725,10 @@ DualGpuEngine::ExecState::ExecState(DualGpuEngine &engine, uint32_t max_slots)
 		slot_statuses_[s].id    = s;
 		slot_statuses_[s].n_ctx = eff_ctx;
 	}
+	ls_pipe_stats_.enabled =
+		(eng_.opts_.mode == ExecMode::LayerSplit && eng_.opts_.layer_split_pipeline &&
+	         !eng_.cfg_.is_inkling2() && eng_.ring_ != nullptr && eng_.shared_ != nullptr);
+	publish_ls_pipe_stats();
 }
 
 DualGpuEngine::ExecState::~ExecState()
@@ -1673,6 +1737,9 @@ DualGpuEngine::ExecState::~ExecState()
 	pd_job_.cancel.store(true, std::memory_order_release);
 	stop_pd_worker();
 	pd_job_.active = false;
+	discard_solo_spec_pipe();
+	ls_job_.cancel.store(true, std::memory_order_release);
+	stop_ls_worker();
 	sweep_cancelled();
 	stop_expert_worker();
 }
@@ -1776,6 +1843,490 @@ void DualGpuEngine::ExecState::stop_pd_worker()
 	if (pd_thread_.joinable())
 		pd_thread_.join();
 	pd_started_ = false;
+}
+
+void DualGpuEngine::ExecState::publish_ls_pipe_stats()
+{
+	std::lock_guard<std::mutex> lk(eng_.kv_stats_mu_);
+	eng_.cached_ls_pipe_stats_ = ls_pipe_stats_;
+}
+
+void DualGpuEngine::ExecState::ensure_ls_worker()
+{
+	if (ls_started_ || eng_.opts_.mode != ExecMode::LayerSplit || !eng_.primary_)
+		return;
+	ls_stop_ = false;
+	ls_req_gen_ = 0u;
+	ls_done_gen_ = 0u;
+	ls_thread_ = std::thread([this]() {
+		uint64_t seen = 0u;
+		for (;;) {
+			{
+				std::unique_lock<std::mutex> lk(ls_mu_);
+				ls_cv_req_.wait(lk,
+				                [&]() { return ls_stop_ || ls_req_gen_ != seen; });
+				if (ls_stop_)
+					return;
+				seen = ls_req_gen_;
+			}
+			ls_worker_run_job();
+			{
+				std::lock_guard<std::mutex> lk(ls_mu_);
+				ls_done_gen_ = seen;
+			}
+			ls_cv_done_.notify_all();
+		}
+	});
+	ls_started_ = true;
+}
+
+void DualGpuEngine::ExecState::stop_ls_worker()
+{
+	if (!ls_started_)
+		return;
+	ls_job_.cancel.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lk(ls_mu_);
+		ls_stop_ = true;
+	}
+	ls_cv_req_.notify_all();
+	if (ls_thread_.joinable())
+		ls_thread_.join();
+	ls_started_ = false;
+}
+
+void DualGpuEngine::ExecState::ls_worker_run_job()
+{
+	const uint32_t n = static_cast<uint32_t>(ls_job_.items.size());
+	const size_t elem_bytes = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t payload = static_cast<size_t>(n) * eng_.cfg_.residual_dim() * elem_bytes;
+	const uint32_t dir = (eng_.primary_->kind() == BackendKind::Metal)
+	                             ? MACRDNA_METAL_DIR_METAL_TO_R9700
+	                             : MACRDNA_METAL_DIR_R9700_TO_METAL;
+
+	ls_job_.rc = 0;
+	ls_job_.snapshot_taken = false;
+	ls_job_.handoff_us = 0.0;
+	ls_job_.handoff_count = 0u;
+
+	int rc = eng_.primary_->bind_thread();
+	if (rc == 0 && ls_job_.snapshot_recurrent_first) {
+		rc = eng_.primary_->snapshot_recurrent_state();
+		if (rc == 0)
+			ls_job_.snapshot_taken = true;
+	}
+	if (rc == 0 && eng_.cfg_.needs_ple_tokens())
+		rc = eng_.primary_->set_ple_tokens_batched(ls_job_.items.data(),
+		                                           ls_job_.toks.data(), n);
+	if (rc == 0)
+		rc = eng_.primary_->embed_tokens(ls_job_.toks.data(), n);
+	if (rc == 0)
+		rc = eng_.primary_->run_layer_range_batched(0u, eng_.resolved_split_layer_,
+		                                            ls_job_.items.data(), n);
+	if (rc == 0)
+		rc = eng_.primary_->sync();
+	if (rc != 0) {
+		ls_job_.rc = rc;
+		return;
+	}
+
+	const auto th0 = SteadyClock::now();
+	macrdna_metal_ring_slot wslot{};
+	rc = ring_acquire_write_cancelable(eng_.ring_, ls_job_.cancel, &wslot);
+	if (rc == 0 && payload > wslot.capacity)
+		rc = -EINVAL;
+	if (rc == 0)
+		rc = eng_.primary_->write_hidden_to_shared(eng_.shared_, wslot.byte_offset, n,
+		                                           eng_.opts_.wire_f32);
+	if (rc == 0)
+		rc = eng_.primary_->sync();
+	if (rc == 0)
+		rc = macrdna_metal_ring_publish(eng_.ring_, wslot.slot_index, payload, dir,
+		                                ls_job_.seq_tag);
+	const auto th1 = SteadyClock::now();
+
+	ls_job_.rc = rc;
+	if (rc == 0) {
+		ls_job_.handoff_us = elapsed_us(th0, th1);
+		ls_job_.handoff_count = 1u;
+	}
+}
+
+void DualGpuEngine::ExecState::dispatch_ls_primary(const BatchItem *items, const int32_t *toks,
+                                                   uint32_t n_tokens, uint32_t seq_tag,
+                                                   bool snapshot_recurrent_first)
+{
+	ensure_ls_worker();
+	ls_job_.items.assign(items, items + n_tokens);
+	ls_job_.toks.assign(toks, toks + n_tokens);
+	ls_job_.seq_tag = seq_tag;
+	ls_job_.snapshot_recurrent_first = snapshot_recurrent_first;
+	ls_job_.snapshot_taken = false;
+	ls_job_.cancel.store(false, std::memory_order_relaxed);
+	ls_job_.rc = 0;
+	ls_job_.handoff_us = 0.0;
+	ls_job_.handoff_count = 0u;
+	{
+		std::lock_guard<std::mutex> lk(ls_mu_);
+		ls_req_gen_++;
+	}
+	ls_cv_req_.notify_one();
+}
+
+int DualGpuEngine::ExecState::wait_ls_worker()
+{
+	if (!ls_started_)
+		return 0;
+	std::unique_lock<std::mutex> lk(ls_mu_);
+	ls_cv_done_.wait(lk, [&]() { return ls_done_gen_ == ls_req_gen_; });
+	return ls_job_.rc;
+}
+
+bool DualGpuEngine::ExecState::can_layer_split_microbatch(uint32_t B, bool any_dec_scope) const
+{
+	return eng_.opts_.mode == ExecMode::LayerSplit && eng_.opts_.layer_split_pipeline &&
+	       B >= 2u && !eng_.cfg_.is_inkling2() && !any_dec_scope && !eng_.opts_.dump_logits &&
+	       eng_.ring_ != nullptr && eng_.shared_ != nullptr;
+}
+
+bool DualGpuEngine::ExecState::layer_split_solo_spec_arch_ok(uint32_t slot_id,
+                                                             bool &primary_has_rec_or_ple) const
+{
+	primary_has_rec_or_ple = false;
+	if (eng_.opts_.mode != ExecMode::LayerSplit || !eng_.opts_.layer_split_pipeline ||
+	    eng_.cfg_.is_inkling2() || eng_.cfg_.has_kv_sharing() || !eng_.ring_ || !eng_.shared_)
+		return false;
+
+	const uint32_t split = std::min(eng_.resolved_split_layer_, eng_.cfg_.n_layers);
+	for (uint32_t l = 0u; l < split; ++l) {
+		if (eng_.cfg_.is_swa_layer(l))
+			return false;
+		const LayerKind k = eng_.cfg_.layer_kind(l);
+		if (k == LayerKind::DsaMla)
+			return false;
+		if (layer_kind_is_recurrent(k))
+			primary_has_rec_or_ple = true;
+	}
+	if (eng_.cfg_.has_ple())
+		primary_has_rec_or_ple = true;
+	if (primary_has_rec_or_ple && slot_id != 0u)
+		return false;
+	return true;
+}
+
+void DualGpuEngine::ExecState::discard_solo_spec_pipe()
+{
+	if (!solo_spec_.buffered)
+		return;
+	(void)wait_ls_worker();
+	if (eng_.ring_) {
+		macrdna_metal_ring_slot rslot{};
+		if (macrdna_metal_ring_acquire_read(eng_.ring_, 0ULL, &rslot) == 0)
+			(void)macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+		else
+			(void)macrdna_metal_ring_reset(eng_.ring_);
+	}
+	if (eng_.primary_ && eng_.primary_->bind_thread() == 0) {
+		eng_.primary_->truncate_slot_kv_blocks(solo_spec_.slot_id,
+		                                       solo_spec_.prev_kv_blocks);
+		if (solo_spec_.has_rec_snap)
+			(void)eng_.primary_->rollback_recurrent_state();
+	}
+	solo_spec_.buffered = false;
+	solo_spec_.has_rec_snap = false;
+	solo_spec_.draft_tok = -1;
+	ls_pipe_stats_.solo_rollbacks++;
+	publish_ls_pipe_stats();
+}
+
+int DualGpuEngine::ExecState::run_layer_split_decode_solo(uint32_t sid, const BatchItem &item,
+                                                          int32_t tok, uint32_t dec_compact_topk,
+                                                          bool &dec_used_compact,
+                                                          bool &launched_lookahead,
+                                                          std::string *err)
+{
+	launched_lookahead = false;
+	auto &slot = *slots_[sid];
+	if (solo_spec_.last_task_id != slot.id_task) {
+		solo_spec_.miss_streak = 0u;
+		solo_spec_.cooldown_steps = 0u;
+		solo_spec_.last_task_id = slot.id_task;
+	}
+	const uint32_t V = eng_.cfg_.vocab_size;
+	double h_us_pri = 0.0;
+	uint64_t h_cnt_pri = 0u;
+
+	/* Stage 1: either consume the buffered lookahead in eng_.ring_, or run primary_ for step t. */
+	const bool hit_buffered = solo_spec_.buffered && solo_spec_.slot_id == sid &&
+	                          solo_spec_.draft_pos == item.pos && solo_spec_.draft_tok == tok &&
+	                          solo_spec_.lora_sig == slot.item.lora_sig;
+	if (hit_buffered) {
+		solo_spec_.buffered = false;
+		solo_spec_.has_rec_snap = false;
+		h_us_pri = solo_spec_.pri_handoff_us;
+		h_cnt_pri = 1u;
+	} else {
+		if (solo_spec_.buffered)
+			discard_solo_spec_pipe();
+		dispatch_ls_primary(&item, &tok, 1u, item.pos, /*snapshot_recurrent_first=*/false);
+		const int prc = wait_ls_worker();
+		if (prc != 0) {
+			eng_.sync_backends();
+			(void)macrdna_metal_ring_reset(eng_.ring_);
+			set_err(err,
+			        "layer-split solo primary failed (" + std::to_string(prc) + ")");
+			return prc;
+		}
+		h_us_pri = ls_job_.handoff_us;
+		h_cnt_pri = ls_job_.handoff_count;
+	}
+
+	/* Stage 2: propose a zero-extra-VRAM draft for pos + 1 and launch primary_(t+1) concurrently. */
+	bool launched = false;
+	bool primary_has_rec_ple = false;
+	int32_t draft_tok = -1;
+	const uint32_t next_pos = item.pos + 1u;
+	const uint32_t eff_ctx = eng_.effective_kv_seq_limit();
+	const uint32_t remaining =
+		(slot.item.req.max_tokens > slot.stats.generated_tokens)
+			? (slot.item.req.max_tokens - slot.stats.generated_tokens)
+			: 0u;
+	const bool can_spec = layer_split_solo_spec_arch_ok(sid, primary_has_rec_ple) &&
+	                      remaining > 1u && next_pos < eff_ctx;
+	if (can_spec) {
+		if (solo_spec_.cooldown_steps > 0u) {
+			solo_spec_.cooldown_steps--;
+		} else {
+			bool have_draft = false;
+			if (slot.pred_cursor.active()) {
+				const size_t n_pr = slot.pred_cursor.propose(1u, hybrid_drafts_);
+				if (n_pr >= 1u) {
+					draft_tok = hybrid_drafts_[0];
+					have_draft = true;
+				}
+			}
+			if (!have_draft) {
+				int32_t ng = -1;
+				if (slot.copy_matcher.propose_continuation(
+					    eng_.opts_.ngram_min_match, &ng, 1u) >= 1u) {
+					draft_tok = ng;
+					have_draft = true;
+				}
+			}
+			if (have_draft && draft_tok >= 0 && static_cast<uint32_t>(draft_tok) < V) {
+				const BatchItem next_item{sid, next_pos};
+				if (eng_.primary_->bind_thread() == 0 &&
+				    eng_.primary_->reserve_batch_kv_blocks(&next_item, 1u) == 0) {
+					dispatch_ls_primary(&next_item, &draft_tok, 1u, next_pos,
+					                    primary_has_rec_ple);
+					launched = true;
+					ls_pipe_stats_.solo_attempts++;
+				}
+			}
+		}
+	}
+
+	/* Stage 3: concurrently consume step t's hidden state from eng_.ring_ and run secondary_. */
+	const auto tr0 = SteadyClock::now();
+	macrdna_metal_ring_slot rslot{};
+	int rc = ring_acquire_read_cancelable(eng_.ring_, ls_job_.cancel, &rslot);
+	if (rc == 0)
+		rc = eng_.secondary_->bind_thread();
+	if (rc == 0)
+		rc = eng_.secondary_->read_hidden_from_shared(eng_.shared_, rslot.byte_offset, 1u,
+		                                              eng_.opts_.wire_f32);
+	if (rc == 0)
+		rc = eng_.secondary_->sync();
+	if (rc == 0)
+		rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+	const auto tr1 = SteadyClock::now();
+
+	if (rc == 0 && eng_.cfg_.needs_ple_tokens())
+		rc = eng_.secondary_->set_ple_tokens_batched(&item, &tok, 1u);
+	if (rc == 0)
+		rc = eng_.secondary_->run_layer_range_batched(eng_.resolved_split_layer_,
+		                                              eng_.cfg_.n_layers, &item, 1u);
+	if (rc == 0)
+		rc = call_lm_head(eng_.secondary_.get(), 1u, false, dec_compact_topk, batch_logits_,
+		                  static_cast<size_t>(V), batch_compact_rows_, dec_used_compact);
+	if (rc == 0)
+		rc = eng_.secondary_->sync();
+	if (rc != 0 && launched)
+		ls_job_.cancel.store(true, std::memory_order_release);
+
+	/* Stage 4: wait for overlapped primary_(t+1) before returning to post-LM-head primary_ calls. */
+	if (launched) {
+		const int spec_rc = wait_ls_worker();
+		const uint32_t keep_blocks = KvBlockPool::blocks_for_tokens(next_pos);
+		if (rc == 0 && spec_rc == 0) {
+			solo_spec_.buffered = true;
+			solo_spec_.slot_id = sid;
+			solo_spec_.draft_pos = next_pos;
+			solo_spec_.draft_tok = draft_tok;
+			solo_spec_.prev_kv_blocks = keep_blocks;
+			solo_spec_.has_rec_snap = ls_job_.snapshot_taken;
+			solo_spec_.pri_handoff_us = ls_job_.handoff_us;
+			solo_spec_.lora_sig = slot.item.lora_sig;
+			launched_lookahead = true;
+		} else {
+			if (spec_rc == 0 && eng_.ring_) {
+				macrdna_metal_ring_slot dslot{};
+				if (macrdna_metal_ring_acquire_read(eng_.ring_, 0ULL, &dslot) == 0)
+					(void)macrdna_metal_ring_release_read(eng_.ring_,
+					                                      dslot.slot_index);
+			} else if (spec_rc != 0) {
+				if (eng_.primary_ && eng_.primary_->bind_thread() == 0)
+					(void)eng_.primary_->sync();
+				if (eng_.ring_)
+					(void)macrdna_metal_ring_reset(eng_.ring_);
+			}
+			if (eng_.primary_ && eng_.primary_->bind_thread() == 0) {
+				eng_.primary_->truncate_slot_kv_blocks(sid, keep_blocks);
+				if (ls_job_.snapshot_taken)
+					(void)eng_.primary_->rollback_recurrent_state();
+			}
+			ls_pipe_stats_.solo_rollbacks++;
+		}
+		publish_ls_pipe_stats();
+	}
+
+	if (rc != 0) {
+		eng_.sync_backends();
+		(void)macrdna_metal_ring_reset(eng_.ring_);
+		set_err(err, "layer-split solo secondary failed (" + std::to_string(rc) + ")");
+		return rc;
+	}
+	slot.stats.handoff_total_us += h_us_pri + elapsed_us(tr0, tr1);
+	slot.stats.handoff_count += h_cnt_pri;
+	return 0;
+}
+
+int DualGpuEngine::ExecState::run_layer_split_decode_microbatch(
+	const std::vector<uint32_t> &dec_slots, const BatchItem *items, const int32_t *toks,
+	uint32_t B, uint32_t dec_compact_topk, bool &dec_used_compact, std::string *err)
+{
+	discard_solo_spec_pipe();
+	const uint32_t V = eng_.cfg_.vocab_size;
+	const uint32_t B_a = (B + 1u) / 2u;
+	const uint32_t B_b = B - B_a;
+
+	/* Stage 1: run primary_(A) on ls_worker_ and publish hidden(A) into eng_.ring_. */
+	dispatch_ls_primary(items, toks, B_a, items[0].pos, /*snapshot_recurrent_first=*/false);
+	int rc = wait_ls_worker();
+	if (rc != 0) {
+		eng_.sync_backends();
+		(void)macrdna_metal_ring_reset(eng_.ring_);
+		set_err(err,
+		        "layer-split microbatch primary(A) failed (" + std::to_string(rc) + ")");
+		return rc;
+	}
+	const double h_us_a = ls_job_.handoff_us;
+	const uint64_t h_cnt_a = ls_job_.handoff_count;
+
+	/* Stage 2: launch primary_(B) concurrently while engine thread runs secondary_(A) + LM head. */
+	dispatch_ls_primary(items + B_a, toks + B_a, B_b, items[B_a].pos,
+	                    /*snapshot_recurrent_first=*/false);
+
+	auto run_secondary_micro = [&](const BatchItem *sub_items, const int32_t *sub_toks,
+	                               uint32_t sub_n, uint32_t topk,
+	                               std::vector<float> &logits_dst,
+	                               std::vector<CompactLogitRow> &compact_dst,
+	                               bool &used_compact, double &read_us) -> int {
+		const auto tr0 = SteadyClock::now();
+		macrdna_metal_ring_slot rslot{};
+		int s_rc = ring_acquire_read_cancelable(eng_.ring_, ls_job_.cancel, &rslot);
+		if (s_rc == 0)
+			s_rc = eng_.secondary_->bind_thread();
+		if (s_rc == 0)
+			s_rc = eng_.secondary_->read_hidden_from_shared(
+				eng_.shared_, rslot.byte_offset, sub_n, eng_.opts_.wire_f32);
+		if (s_rc == 0)
+			s_rc = eng_.secondary_->sync();
+		if (s_rc == 0)
+			s_rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+		const auto tr1 = SteadyClock::now();
+		read_us = elapsed_us(tr0, tr1);
+
+		if (s_rc == 0 && eng_.cfg_.needs_ple_tokens())
+			s_rc = eng_.secondary_->set_ple_tokens_batched(sub_items, sub_toks, sub_n);
+		if (s_rc == 0)
+			s_rc = eng_.secondary_->run_layer_range_batched(
+				eng_.resolved_split_layer_, eng_.cfg_.n_layers, sub_items, sub_n);
+		if (s_rc == 0)
+			s_rc = call_lm_head(eng_.secondary_.get(), sub_n, false, topk, logits_dst,
+			                    static_cast<size_t>(sub_n) * V, compact_dst,
+			                    used_compact);
+		if (s_rc == 0)
+			s_rc = eng_.secondary_->sync();
+		return s_rc;
+	};
+
+	bool used_a = false;
+	double read_ua = 0.0;
+	const int rc_a = run_secondary_micro(items, toks, B_a, dec_compact_topk, ls_mb_logits_a_,
+	                                     ls_mb_compact_a_, used_a, read_ua);
+	if (rc_a != 0)
+		ls_job_.cancel.store(true, std::memory_order_release);
+
+	/* Wait for overlapped primary_(B) to publish hidden(B). */
+	const int rc_b_pri = wait_ls_worker();
+	if (rc_a != 0 || rc_b_pri != 0) {
+		eng_.sync_backends();
+		(void)macrdna_metal_ring_reset(eng_.ring_);
+		const int fail_rc = (rc_a != 0) ? rc_a : rc_b_pri;
+		set_err(err,
+		        "layer-split microbatch overlap failed (" + std::to_string(fail_rc) + ")");
+		return fail_rc;
+	}
+	const double h_us_b = ls_job_.handoff_us;
+	const uint64_t h_cnt_b = ls_job_.handoff_count;
+
+	/* Stage 3: engine thread finishes secondary_(B) + LM head. */
+	bool used_b = false;
+	double read_ub = 0.0;
+	const int rc_b =
+		run_secondary_micro(items + B_a, toks + B_a, B_b, used_a ? dec_compact_topk : 0u,
+	                            ls_mb_logits_b_, ls_mb_compact_b_, used_b, read_ub);
+	if (rc_b != 0) {
+		eng_.sync_backends();
+		(void)macrdna_metal_ring_reset(eng_.ring_);
+		set_err(err, "layer-split microbatch secondary(B) failed (" + std::to_string(rc_b) +
+		                     ")");
+		return rc_b;
+	}
+
+	if (used_a && used_b) {
+		dec_used_compact = true;
+		batch_compact_rows_.resize(B);
+		for (uint32_t i = 0u; i < B_a; ++i)
+			batch_compact_rows_[i] = ls_mb_compact_a_[i];
+		for (uint32_t i = 0u; i < B_b; ++i)
+			batch_compact_rows_[B_a + i] = ls_mb_compact_b_[i];
+	} else if (used_a != used_b) {
+		set_err(err, "layer-split microbatch compact logit mode mismatch");
+		return -EIO;
+	} else {
+		dec_used_compact = false;
+		const size_t need = static_cast<size_t>(B) * V;
+		if (batch_logits_.size() < need)
+			batch_logits_.resize(need);
+		std::memcpy(batch_logits_.data(), ls_mb_logits_a_.data(),
+		            static_cast<size_t>(B_a) * V * sizeof(float));
+		std::memcpy(batch_logits_.data() + static_cast<size_t>(B_a) * V,
+		            ls_mb_logits_b_.data(), static_cast<size_t>(B_b) * V * sizeof(float));
+	}
+
+	for (uint32_t i = 0u; i < B_a; ++i) {
+		slots_[dec_slots[i]]->stats.handoff_total_us += h_us_a + read_ua;
+		slots_[dec_slots[i]]->stats.handoff_count += h_cnt_a;
+	}
+	for (uint32_t i = 0u; i < B_b; ++i) {
+		slots_[dec_slots[B_a + i]]->stats.handoff_total_us += h_us_b + read_ub;
+		slots_[dec_slots[B_a + i]]->stats.handoff_count += h_cnt_b;
+	}
+	ls_pipe_stats_.microbatch_steps++;
+	publish_ls_pipe_stats();
+	return 0;
 }
 
 void DualGpuEngine::ExecState::pd_worker_run_job()
@@ -2724,7 +3275,9 @@ bool DualGpuEngine::ExecState::hybrid_copy_enabled(const SlotCtx &slot) const
 
 void DualGpuEngine::ExecState::feed_copy_history(SlotCtx &slot, const int32_t *tokens, size_t count)
 {
-	if (hybrid_copy_enabled(slot))
+	if (hybrid_copy_enabled(slot) ||
+	    (eng_.opts_.mode == ExecMode::LayerSplit && eng_.opts_.layer_split_pipeline &&
+	     !eng_.cfg_.is_inkling2()))
 		slot.copy_matcher.append_tokens(tokens, count);
 }
 
@@ -2897,6 +3450,7 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 					     bool include_secondary,
 					     size_t mtp_h_offset)
 {
+	discard_solo_spec_pipe();
 	if (!eng_.prefix_cache_ || !eng_.prefix_cache_->enabled() ||
 	    (slot.item.req.scope_plan && slot.item.req.scope_plan->isolates_prefix_cache()) ||
 	    seq_n == 0u || seq_n >= eng_.opts_.context_len || slot.processed.size() < seq_n)
@@ -2972,6 +3526,12 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 
 void DualGpuEngine::ExecState::finish_slot(uint32_t slot_id, int rc, const std::string &err_msg)
 {
+	if (solo_spec_.buffered && solo_spec_.slot_id == slot_id)
+		discard_solo_spec_pipe();
+	if (solo_spec_.slot_id == slot_id) {
+		solo_spec_.miss_streak = 0u;
+		solo_spec_.cooldown_steps = 0u;
+	}
 	auto &slot = *slots_[slot_id];
 	if (slot.state == SlotState::Empty)
 		return;
@@ -3584,6 +4144,11 @@ void DualGpuEngine::ExecState::maybe_prefetch_preempted()
 
 int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::string *err)
 {
+	discard_solo_spec_pipe();
+	if (victim_id == solo_spec_.slot_id) {
+		solo_spec_.miss_streak = 0u;
+		solo_spec_.cooldown_steps = 0u;
+	}
 	auto &v = *slots_[victim_id];
 	if (v.state == SlotState::Empty)
 		return 0;
@@ -4795,6 +5360,7 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 							   const scope::ScopePlan *scope_plan,
 							   scope::ScopeStepCapture *scope_cap)
 {
+	discard_solo_spec_pipe();
 	cancelled_out = false;
 	scope::ScopeStepCapture cap_primary;
 	scope::ScopeStepCapture cap_secondary;
@@ -5066,6 +5632,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 						bool has_external_waiters,
 						std::string *err)
 {
+	discard_solo_spec_pipe();
 	const auto &prompt_ids = slot.item.req.prompt_ids;
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 
@@ -6584,6 +7151,17 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	int32_t   toks[kMaxBatchSlots];
 	uint32_t  B = 0u;
 
+	if (solo_spec_.buffered) {
+		const bool exact_hit = dec_slots.size() == 1u &&
+		                       dec_slots[0] == solo_spec_.slot_id &&
+		                       slots_[dec_slots[0]]->state == SlotState::Decoding &&
+		                       slots_[dec_slots[0]]->pos == solo_spec_.draft_pos &&
+		                       slots_[dec_slots[0]]->cur_tok == solo_spec_.draft_tok &&
+		                       slots_[dec_slots[0]]->item.lora_sig == solo_spec_.lora_sig;
+		if (!exact_hit)
+			discard_solo_spec_pipe();
+	}
+
 	/* Atomically reserve KV blocks across primary (+ secondary in LayerSplit), preempting on -ENOSPC */
 	for (;;) {
 		dec_slots.erase(
@@ -6692,6 +7270,10 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		return be->set_ple_tokens_batched(ple_items, ple_toks, n_ple);
 	};
 
+	bool solo_spec_launched = false;
+	if (solo_spec_.buffered && (B != 1u || any_dec_scope || eng_.opts_.dump_logits))
+		discard_solo_spec_pipe();
+
 	switch (eng_.opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
@@ -6726,6 +7308,20 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 				nullptr, dec_compact_topk, &dec_used_compact);
 			break;
 		}
+		if (can_layer_split_microbatch(B, any_dec_scope)) {
+			rc = run_layer_split_decode_microbatch(
+				dec_slots, items, toks, B, dec_compact_topk, dec_used_compact, err);
+			break;
+		}
+		if (B == 1u && eng_.opts_.layer_split_pipeline && !any_dec_scope &&
+		    !eng_.opts_.dump_logits && eng_.ring_ != nullptr && eng_.shared_ != nullptr) {
+			rc = run_layer_split_decode_solo(dec_slots[0], items[0], toks[0],
+			                                 dec_compact_topk, dec_used_compact,
+			                                 solo_spec_launched, err);
+			break;
+		}
+		if (solo_spec_.buffered)
+			discard_solo_spec_pipe();
 		rc = set_batched_ple(eng_.primary_.get());
 		if (rc == 0)
 			rc = eng_.primary_->embed_tokens(toks, B);
@@ -6842,7 +7438,28 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		if (slot.pred_cursor.initialized())
 			slot.pred_cursor.on_standard_token(next_tok, slot.stats.generated_ids);
 
-		if (should_stop_slot(slot, next_tok, /*check_context=*/true)) {
+		const bool will_stop = should_stop_slot(slot, next_tok, /*check_context=*/true);
+		if (solo_spec_launched && solo_spec_.buffered) {
+			if (!will_stop && next_tok == solo_spec_.draft_tok) {
+				solo_spec_.miss_streak = 0u;
+				ls_pipe_stats_.solo_hits++;
+				publish_ls_pipe_stats();
+			} else {
+				discard_solo_spec_pipe();
+				if (!will_stop) {
+					ls_pipe_stats_.solo_misses++;
+					solo_spec_.miss_streak++;
+					if (solo_spec_.miss_streak >= 2u) {
+						const uint32_t shift = std::min<uint32_t>(
+							3u, solo_spec_.miss_streak - 1u);
+						solo_spec_.cooldown_steps =
+							std::min<uint32_t>(8u, 1u << shift);
+					}
+					publish_ls_pipe_stats();
+				}
+			}
+		}
+		if (will_stop) {
 			if (is_req_cancelled(slot.item.req))
 				slot.stats.cancelled = true;
 			else if (!slot.stats.stopped_by_sequence)
@@ -7128,6 +7745,7 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids, Em
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (ids.empty()) {
 		set_err(err, "embedding input is empty");
 		return -EINVAL;
@@ -7280,6 +7898,7 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (eng_.cfg_.encoder.task == ModelTask::Embedding) {
 		set_err(err, "model does not support reranking");
 		return -ENOTSUP;
@@ -8448,6 +9067,7 @@ int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tok
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (all_tokens.size() < 2u) {
 		set_err(err, "score_sequence requires at least 2 tokens");
 		return -EINVAL;
@@ -8633,6 +9253,7 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (tokens.empty() || chunk_size == 0u || timed_runs == 0u) {
 		set_err(err, "invalid benchmark_prefill_chunk parameters");
 		return -EINVAL;
@@ -8752,6 +9373,7 @@ int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t>
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (m_rows == 0u || m_rows > eng_.opts_.prefill_chunk || timed_runs == 0u) {
 		set_err(err, "invalid benchmark_verify_window parameters");
 		return -EINVAL;
@@ -8876,6 +9498,7 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
+	discard_solo_spec_pipe();
 	if (all_tokens.empty()) {
 		set_err(err, "harvest_hidden_sequence requires at least 1 token");
 		return -EINVAL;

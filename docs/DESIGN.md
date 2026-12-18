@@ -93,7 +93,7 @@ Weight loading and quantized dispatch follow the binding contract in [docs/adr/0
 
 - **`DualGpuEngine` (`engine/scheduler.{h,cpp}`, `engine/scheduler_exec.cpp`):** Drives both synchronous CLI generation and `1..16`-slot iteration-level continuous batching through one loop across all execution modes:
   - `single-cpu`, `single-metal`, `single-hip`, `single-cuda`
-  - `layer-split` (VRAM-aware asymmetric split with 4-slot ring pipelined prefill and zero-copy decode handoff)
+  - `layer-split` (VRAM-aware asymmetric split with 4-slot ring pipelined prefill, 2-micro-batch concurrent decode overlap, and depth-1 solo speculative lookahead with exact KV/recurrent rollback)
   - `expert-split` (heterogeneous trunk + routed-expert split across Apple Silicon and R9700)
   - `prefill-decode` (single-slot prefill producer on `--prefill-gpu` + multi-slot `1..16` decode pool on `--decode-gpu`, persistent async prefill worker overlapped with batched decode via non-blocking 4-slot ring drain, full RAM/SSD prefix caching with prefix-slice restore, and `--pd-min-prompt-tokens` short-suffix local bypass)
   - `prefill-accel` (partial-layer `[0, K)` single-slot prefill accelerator on `--prefill-gpu` + full-model multi-slot `[0, L)` decode on `--decode-gpu`, streaming `[0, K)` KV/recurrent state and `BoundaryHidden` chunks over the 4-slot ring for models that fit Apple Silicon UMA but exceed R9700 VRAM)

@@ -6315,6 +6315,396 @@ void test_batch_moe_expert_cache(bool cpu_only)
 	std::printf("[PASS] test_batch_moe_expert_cache (%s)\n", cpu_only ? "cpu" : "metal");
 }
 
+void test_layer_split_microbatch_pipeline(bool cpu_only)
+{
+	/* Verify CLI flag parsing for --no-layer-split-pipeline (CPU pass only). */
+	if (cpu_only) {
+		EngineOptions o;
+		CHECK(o.layer_split_pipeline, "layer_split_pipeline defaults to true");
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve";
+		char a1[] = "--no-layer-split-pipeline";
+		char *argv[] = {a0, a1};
+		int idx = 1;
+		CHECK(cli::try_parse_engine_flag(2, argv, idx, o, st) == 1,
+		      "--no-layer-split-pipeline parsed");
+		CHECK(!o.layer_split_pipeline, "--no-layer-split-pipeline disables pipeline");
+	}
+
+	const ArchKind arches[] = {ArchKind::Qwen3, ArchKind::Qwen35, ArchKind::Qwen35Moe};
+	const char *arch_names[] = {"qwen3", "qwen35", "qwen35moe"};
+
+	for (size_t ai = 0; ai < 3u; ++ai) {
+		const std::string path = write_tiny_model(
+			arches[ai], static_cast<uint32_t>(7100u + ai),
+			/*idx_topk=*/2u, /*idx_kpool=*/2u, /*with_mtp=*/false,
+			/*conv_k=*/4u, /*head_dim=*/16u, GgmlType::F32, /*n_trunk=*/4u);
+		ScopedTempFile cleanup(path);
+
+		auto run_concurrent = [&](bool pipeline_on, uint32_t n_reqs,
+		                          std::vector<std::vector<int32_t>> &out_toks,
+		                          LayerSplitPipeStats &out_stats) -> bool {
+			EngineOptions o{};
+			o.mode = ExecMode::LayerSplit;
+			o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+			o.second_gpu = GpuChoice::Cpu;
+			o.split_layer = 2u;
+			o.model_path = path;
+			o.context_len = 128u;
+			o.max_batch_size = 4u;
+			o.prefix_cache_slots = 0u;
+			o.layer_split_pipeline = pipeline_on;
+
+			DualGpuEngine eng;
+			std::string err;
+			if (eng.init(o, &err) != 0) {
+				std::fprintf(stderr, "init failed (%s): %s\n", arch_names[ai],
+				             err.c_str());
+				return false;
+			}
+			out_toks.assign(n_reqs, {});
+			std::vector<int> rcs(n_reqs, -1);
+			std::vector<std::mutex> mus(n_reqs);
+			std::vector<std::condition_variable> cvs(n_reqs);
+			std::vector<bool> done(n_reqs, false);
+
+			for (uint32_t r = 0; r < n_reqs; ++r) {
+				BatchSubmitItem it;
+				it.req.prompt_ids = {
+					static_cast<int32_t>(1 + (r * 3u) % 20u),
+					static_cast<int32_t>(4 + (r * 5u) % 20u),
+					static_cast<int32_t>(7 + (r * 7u) % 20u),
+					static_cast<int32_t>(11 + r),
+				};
+				it.req.max_tokens = 8u;
+				it.req.temperature = (r % 2u == 0u) ? 0.0f : 0.7f;
+				it.req.seed = 42u + r;
+				it.on_token = [&, r](int32_t tid, const std::string &) {
+					out_toks[r].push_back(tid);
+				};
+				it.on_done = [&, r](int rc, const RunStats &, const std::string &) {
+					std::lock_guard<std::mutex> lk(mus[r]);
+					rcs[r] = rc;
+					done[r] = true;
+					cvs[r].notify_one();
+				};
+				if (eng.submit_batch_request(std::move(it)) != 0)
+					return false;
+			}
+			for (uint32_t step = 0; step < 256u; ++step) {
+				std::string serr;
+				const bool did_work = eng.step_batch(&serr);
+				if (!serr.empty()) {
+					std::fprintf(stderr, "step_batch failed (%s): %s\n",
+					             arch_names[ai], serr.c_str());
+					return false;
+				}
+				bool all_done = true;
+				for (uint32_t r = 0; r < n_reqs; ++r) {
+					std::lock_guard<std::mutex> lk(mus[r]);
+					if (!done[r])
+						all_done = false;
+				}
+				if (all_done || !did_work)
+					break;
+			}
+			out_stats = eng.layer_split_pipe_stats();
+			for (uint32_t r = 0; r < n_reqs; ++r) {
+				if (!done[r] || rcs[r] != 0 || out_toks[r].size() != 8u)
+					return false;
+			}
+			return true;
+		};
+
+		/* Test both odd (B=3: A=2, B=1) and even (B=4: A=2, B=2) micro-batch splits. */
+		for (uint32_t n_reqs : {3u, 4u}) {
+			std::vector<std::vector<int32_t>> ref_toks, pipe_toks;
+			LayerSplitPipeStats ref_st{}, pipe_st{};
+			CHECK(run_concurrent(/*pipeline_on=*/false, n_reqs, ref_toks, ref_st),
+			      "layer-split serial baseline succeeds");
+			CHECK(!ref_st.enabled && ref_st.microbatch_steps == 0u,
+			      "serial baseline reports pipeline disabled and 0 microbatch steps");
+			CHECK(run_concurrent(/*pipeline_on=*/true, n_reqs, pipe_toks, pipe_st),
+			      "layer-split microbatch pipeline succeeds");
+			CHECK(pipe_st.enabled && pipe_st.microbatch_steps > 0u,
+			      "microbatch pipeline enabled and records microbatch_steps > 0");
+			CHECK(pipe_toks == ref_toks,
+			      "layer-split 2-micro-batch tokens match serial baseline exactly");
+		}
+	}
+
+	std::printf("[PASS] test_layer_split_microbatch_pipeline (%s)\n",
+	            cpu_only ? "cpu" : "metal");
+}
+
+void test_layer_split_solo_spec_pipeline(bool cpu_only)
+{
+	const ArchKind arches[] = {ArchKind::Qwen3, ArchKind::Qwen35};
+	const char *arch_names[] = {"qwen3", "qwen35"};
+
+	for (size_t ai = 0; ai < 2u; ++ai) {
+		const std::string path = write_tiny_model(
+			arches[ai], static_cast<uint32_t>(7200u + ai),
+			/*idx_topk=*/2u, /*idx_kpool=*/2u, /*with_mtp=*/false,
+			/*conv_k=*/4u, /*head_dim=*/16u, GgmlType::F32, /*n_trunk=*/4u);
+		ScopedTempFile cleanup(path);
+
+		const std::vector<int32_t> prompt = {2, 5, 9, 13, 17, 21};
+
+		auto run_solo = [&](bool pipeline_on, const std::vector<int32_t> &pred_ids,
+		                    uint32_t max_tokens, uint32_t cancel_after,
+		                    std::vector<int32_t> &out_toks,
+		                    LayerSplitPipeStats &out_stats) -> bool {
+			EngineOptions o{};
+			o.mode = ExecMode::LayerSplit;
+			o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+			o.second_gpu = GpuChoice::Cpu;
+			o.split_layer = 2u;
+			o.model_path = path;
+			o.context_len = 128u;
+			o.max_batch_size = 4u;
+			o.prefix_cache_slots = 2u;
+			o.layer_split_pipeline = pipeline_on;
+
+			DualGpuEngine eng;
+			std::string err;
+			if (eng.init(o, &err) != 0) {
+				std::fprintf(stderr, "solo init failed (%s): %s\n", arch_names[ai],
+				             err.c_str());
+				return false;
+			}
+			out_toks.clear();
+			std::atomic<bool> cancel_flag{false};
+			int done_rc = -1;
+			bool finished = false;
+			BatchSubmitItem it;
+			it.req.prompt_ids = prompt;
+			it.req.max_tokens = max_tokens;
+			it.req.temperature = 0.0f;
+			it.req.prediction_ids = pred_ids;
+			if (cancel_after > 0u)
+				it.req.cancel_flag = &cancel_flag;
+			it.on_token = [&](int32_t tid, const std::string &) {
+				out_toks.push_back(tid);
+				if (cancel_after > 0u && out_toks.size() >= cancel_after)
+					cancel_flag.store(true, std::memory_order_release);
+			};
+			it.on_done = [&](int rc, const RunStats &, const std::string &) {
+				done_rc = rc;
+				finished = true;
+			};
+			if (eng.submit_batch_request(std::move(it)) != 0)
+				return false;
+			for (uint32_t step = 0; step < 256u && !finished; ++step) {
+				std::string serr;
+				const bool did = eng.step_batch(&serr);
+				if (!serr.empty()) {
+					std::fprintf(stderr, "solo step failed (%s): %s\n",
+					             arch_names[ai], serr.c_str());
+					return false;
+				}
+				if (!did)
+					break;
+			}
+			out_stats = eng.layer_split_pipe_stats();
+			if (!finished || (cancel_after == 0u && done_rc != 0))
+				return false;
+			return true;
+		};
+
+		/* 1. Serial baseline (20 tokens -> crosses 16-token KV block boundary). */
+		std::vector<int32_t> ref_toks;
+		LayerSplitPipeStats ref_st{};
+		CHECK(run_solo(/*pipeline_on=*/false, {}, 20u, 0u, ref_toks, ref_st),
+		      "solo serial baseline succeeds");
+		CHECK(ref_toks.size() == 20u, "solo serial baseline emitted 20 tokens");
+
+		/* 2. High-hit lookahead via exact prediction_ids. */
+		{
+			std::vector<int32_t> hit_toks;
+			LayerSplitPipeStats hit_st{};
+			CHECK(run_solo(/*pipeline_on=*/true, ref_toks, 20u, 0u, hit_toks, hit_st),
+			      "solo high-hit lookahead succeeds");
+			CHECK(hit_toks == ref_toks,
+			      "solo high-hit lookahead tokens match serial baseline exactly");
+			CHECK(hit_st.enabled && hit_st.solo_attempts > 0u &&
+			              hit_st.solo_hits > 0u && hit_st.solo_misses == 0u,
+			      "solo high-hit lookahead records hits > 0 and misses == 0");
+		}
+
+		/* 3. Forced-miss + KV block-boundary (pos=16) & DeltaNet rollback + cooldown backoff. */
+		{
+			/* Corrupt specific tokens (including pos=16 block boundary at index 10, since
+			 * prompt.size()==6) while keeping surrounding anchors intact so PredictionCursor
+			 * stays synced and forces real lookahead misses + rollbacks across the run. */
+			std::vector<int32_t> bad_pred = ref_toks;
+			for (size_t idx : {1u, 6u, 10u, 15u}) {
+				if (idx < bad_pred.size())
+					bad_pred[idx] = (bad_pred[idx] + 1) % 32;
+			}
+			std::vector<int32_t> miss_toks;
+			LayerSplitPipeStats miss_st{};
+			CHECK(run_solo(/*pipeline_on=*/true, bad_pred, 20u, 0u, miss_toks, miss_st),
+			      "solo forced-miss lookahead succeeds");
+			CHECK(miss_toks == ref_toks,
+			      "solo forced-miss rollback preserves exact token parity");
+			CHECK(miss_st.solo_misses >= 2u &&
+			              miss_st.solo_rollbacks >= miss_st.solo_misses,
+			      "solo forced-miss records misses and KV/recurrent rollbacks");
+		}
+
+		/* 4. Mid-stream cancel safety + interruption by a 2nd arriving prompt (prefill + microbatch). */
+		{
+			std::vector<int32_t> canc_toks;
+			LayerSplitPipeStats canc_st{};
+			CHECK(run_solo(/*pipeline_on=*/true, ref_toks, 20u, /*cancel_after=*/4u,
+			               canc_toks, canc_st),
+			      "solo mid-stream cancel succeeds cleanly");
+			CHECK(canc_toks.size() >= 4u && canc_toks.size() < 20u,
+			      "solo mid-stream cancel stopped early");
+
+			/* Submit req0 (solo with prediction_ids), advance 3 decode steps so a buffered
+			 * lookahead is live, then submit req1 to trigger discard_solo_spec_pipe() on prefill
+			 * and transition into 2-micro-batch decode, then back to solo. */
+			EngineOptions o{};
+			o.mode = ExecMode::LayerSplit;
+			o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+			o.second_gpu = GpuChoice::Cpu;
+			o.split_layer = 2u;
+			o.model_path = path;
+			o.context_len = 128u;
+			o.max_batch_size = 4u;
+			o.prefix_cache_slots = 0u;
+			o.layer_split_pipeline = true;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(o, &err) == 0, "interruption test init succeeds");
+
+			std::vector<int32_t> t0, t1;
+			bool d0 = false, d1 = false;
+			int rc0 = -1, rc1 = -1;
+			BatchSubmitItem it0;
+			it0.req.prompt_ids = prompt;
+			it0.req.max_tokens = 12u;
+			it0.req.temperature = 0.0f;
+			it0.req.prediction_ids = ref_toks;
+			it0.on_token = [&](int32_t tid, const std::string &) { t0.push_back(tid); };
+			it0.on_done = [&](int rc, const RunStats &, const std::string &) {
+				rc0 = rc;
+				d0 = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(it0)) == 0, "submit req0");
+			for (int s = 0; s < 4 && !d0; ++s) {
+				std::string serr;
+				(void)eng.step_batch(&serr);
+				CHECK(serr.empty(), "early solo steps clean");
+			}
+			BatchSubmitItem it1;
+			it1.req.prompt_ids = {3, 6, 9, 12};
+			it1.req.max_tokens = 6u;
+			it1.req.temperature = 0.0f;
+			it1.on_token = [&](int32_t tid, const std::string &) { t1.push_back(tid); };
+			it1.on_done = [&](int rc, const RunStats &, const std::string &) {
+				rc1 = rc;
+				d1 = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(it1)) == 0,
+			      "submit req1 mid-solo");
+			for (int s = 0; s < 128 && (!d0 || !d1); ++s) {
+				std::string serr;
+				const bool did = eng.step_batch(&serr);
+				CHECK(serr.empty(), "interleaved steps clean");
+				if (!did)
+					break;
+			}
+			CHECK(d0 && rc0 == 0 && d1 && rc1 == 0,
+			      "both interrupted requests finished cleanly");
+			std::vector<int32_t> ref12(ref_toks.begin(), ref_toks.begin() + 12);
+			CHECK(t0 == ref12, "interrupted solo request preserves exact token parity");
+			const LayerSplitPipeStats ist = eng.layer_split_pipe_stats();
+			CHECK(ist.solo_hits > 0u && ist.solo_rollbacks > 0u &&
+			              ist.microbatch_steps > 0u,
+			      "interruption exercised solo hit, prefill-interrupt rollback, and "
+			      "microbatch");
+		}
+
+		/* 5. Prompt-copy n-gram solo lookahead (empty prediction_ids) + consecutive-miss cooldown backoff. */
+		{
+			/* Include all 32 vocab tokens in the prompt with ngram_min_match = 1 so
+			 * PromptCopyMatcher proposes continuations on every decode step without
+			 * prediction_ids, exercising both the prompt-copy drafter path and
+			 * consecutive-miss exponential cooldown backoff. */
+			std::vector<int32_t> ng_prompt;
+			ng_prompt.reserve(32u);
+			for (int32_t v = 0; v < 32; ++v)
+				ng_prompt.push_back(v);
+
+			auto run_ngram = [&](bool pipeline_on, std::vector<int32_t> &out_toks,
+			                     LayerSplitPipeStats &out_st) -> bool {
+				EngineOptions o{};
+				o.mode = ExecMode::LayerSplit;
+				o.first_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+				o.second_gpu = GpuChoice::Cpu;
+				o.split_layer = 2u;
+				o.model_path = path;
+				o.context_len = 128u;
+				o.max_batch_size = 4u;
+				o.prefix_cache_slots = 0u;
+				o.layer_split_pipeline = pipeline_on;
+				o.ngram_min_match = 1u;
+
+				DualGpuEngine eng;
+				std::string err;
+				if (eng.init(o, &err) != 0)
+					return false;
+				out_toks.clear();
+				bool finished = false;
+				int done_rc = -1;
+				BatchSubmitItem it;
+				it.req.prompt_ids = ng_prompt;
+				it.req.max_tokens = 20u;
+				it.req.temperature = 0.0f;
+				it.on_token = [&](int32_t tid, const std::string &) {
+					out_toks.push_back(tid);
+				};
+				it.on_done = [&](int rc, const RunStats &, const std::string &) {
+					done_rc = rc;
+					finished = true;
+				};
+				if (eng.submit_batch_request(std::move(it)) != 0)
+					return false;
+				for (uint32_t step = 0u; step < 256u && !finished; ++step) {
+					std::string serr;
+					const bool did = eng.step_batch(&serr);
+					if (!serr.empty() || !did)
+						break;
+				}
+				out_st = eng.layer_split_pipe_stats();
+				return finished && done_rc == 0;
+			};
+
+			std::vector<int32_t> ng_ref, ng_pipe;
+			LayerSplitPipeStats ng_ref_st{}, ng_pipe_st{};
+			CHECK(run_ngram(false, ng_ref, ng_ref_st),
+			      "ngram solo serial baseline succeeds");
+			CHECK(run_ngram(true, ng_pipe, ng_pipe_st), "ngram solo pipeline succeeds");
+			CHECK(ng_pipe == ng_ref,
+			      "ngram solo lookahead matches serial baseline exactly");
+			CHECK(ng_pipe_st.solo_attempts > 0u,
+			      "ngram solo lookahead proposed drafts without prediction_ids");
+			CHECK(ng_pipe_st.solo_misses >= 2u &&
+			              ng_pipe_st.solo_rollbacks >= ng_pipe_st.solo_misses,
+			      "ngram solo misses always matched by rollbacks");
+			CHECK(ng_pipe_st.solo_attempts < 18u,
+			      "consecutive ngram misses triggered cooldown backoff");
+		}
+	}
+
+	std::printf("[PASS] test_layer_split_solo_spec_pipeline (%s)\n",
+	            cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
@@ -6359,6 +6749,8 @@ int main()
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/true);
 	test_batch_dynamic_kv_grow_and_nvme_swap(/*cpu_only=*/true);
 	test_batch_moe_expert_cache(/*cpu_only=*/true);
+	test_layer_split_microbatch_pipeline(/*cpu_only=*/true);
+	test_layer_split_solo_spec_pipeline(/*cpu_only=*/true);
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
 	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
@@ -6397,6 +6789,8 @@ int main()
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/false);
 	test_batch_dynamic_kv_grow_and_nvme_swap(/*cpu_only=*/false);
 	test_batch_moe_expert_cache(/*cpu_only=*/false);
+	test_layer_split_microbatch_pipeline(/*cpu_only=*/false);
+	test_layer_split_solo_spec_pipeline(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

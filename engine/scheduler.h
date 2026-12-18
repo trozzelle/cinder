@@ -124,6 +124,7 @@ struct EngineOptions {
 	bool auto_mode = false;
 	AutoPolicy auto_policy = AutoPolicy::HipFirst;
 	bool allow_auto_disagg = false;
+	bool layer_split_pipeline = true; /* overlap primary/secondary during LayerSplit decode */
 	std::string model_path;
 	std::string draft_model_path;
 	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */
@@ -853,6 +854,7 @@ public:
 	KvPoolRuntimeStats kv_pool_stats() const;
 	KvSwapStats kv_swap_stats() const;
 	MoeCacheStats moe_cache_stats() const;
+	LayerSplitPipeStats layer_split_pipe_stats() const;
 	/* Unit-testing hooks for multi-slot speculative verification & hold-cost curves. */
 	void debug_set_force_verify_batched_enotsup(bool enable);
 	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
@@ -907,6 +909,7 @@ private:
 	mutable std::mutex              kv_stats_mu_;
 	KvPoolStats                     cached_kv_stats_{};
 	MoeCacheStats cached_moe_cache_stats_{};
+	LayerSplitPipeStats cached_ls_pipe_stats_{};
 	mutable std::mutex                        jlens_mu_;
 	std::shared_ptr<const scope::LoadedJlens> active_jlens_;
 

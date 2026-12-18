@@ -2299,6 +2299,7 @@ void DualGpuEngine::shutdown()
 		std::lock_guard<std::mutex> lk(kv_stats_mu_);
 		cached_kv_stats_ = KvPoolStats{};
 		cached_moe_cache_stats_ = MoeCacheStats{};
+		cached_ls_pipe_stats_ = LayerSplitPipeStats{};
 	}
 	{
 		std::lock_guard<std::mutex> lk(jlens_mu_);
@@ -2467,6 +2468,12 @@ MoeCacheStats DualGpuEngine::moe_cache_stats() const
 {
 	std::lock_guard<std::mutex> lk(kv_stats_mu_);
 	return cached_moe_cache_stats_;
+}
+
+LayerSplitPipeStats DualGpuEngine::layer_split_pipe_stats() const
+{
+	std::lock_guard<std::mutex> lk(kv_stats_mu_);
+	return cached_ls_pipe_stats_;
 }
 
 std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, std::string *err)
