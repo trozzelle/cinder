@@ -875,8 +875,13 @@ McpToolResult tool_model_info(const CtxPtr &c, const JsonValue &args)
 	if (resolved.empty())
 		return tool_error(*c, "model not found locally or in cache: " + model);
 
-	const HardwareProfile hw =
+	HardwareProfile hw =
 		c->ops.probe_hardware(!freq.mode_explicit && freq.policy == AutoPolicy::MetalOnly);
+	const AutoPolicy gate_policy =
+		(freq.mode_explicit && freq.explicit_mode == FitExecMode::SingleCuda)
+			? AutoPolicy::CudaFirst
+			: freq.policy;
+	enforce_single_egpu_gate(hw, gate_policy, false);
 	ModelFootprint fp;
 	std::string ferr;
 	if (inspect_model_footprint(resolved, freq.kv_type_k, freq.kv_type_v, fp, &ferr) != 0)
@@ -1605,14 +1610,14 @@ int parse_mcp_cli_args(const std::vector<std::string> &args, McpCliOptions &out,
 namespace
 {
 
-HardwareProfile default_probe_hardware(bool skip_hip)
+HardwareProfile default_probe_hardware(bool skip_egpu)
 {
 	bool hip_avail = false;
 	uint64_t hip_total = 0u;
 	uint64_t hip_free = 0u;
 	uint64_t hip_dart = 0u;
 	DaemonTelemetry tel;
-	if (!skip_hip && probe_macrdnad(default_socket_path(), &tel, 1000) == 0) {
+	if (!skip_egpu && probe_macrdnad(default_socket_path(), &tel, 1000) == 0) {
 		hip_avail = true;
 		hip_dart = tel.dart_pool_bytes;
 		if (tel.has_mem && tel.vram_total_bytes > 0u) {
@@ -1624,7 +1629,17 @@ HardwareProfile default_probe_hardware(bool skip_hip)
 			hip_free = hip_total;
 		}
 	}
-	return detect_host_hardware_profile(hip_avail, hip_total, hip_free, hip_dart);
+	HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, hip_dart);
+	if (!skip_egpu) {
+		normalize_hardware_profile(hw);
+		std::vector<ExternalGpuInfo> cuda_devs;
+		if (probe_cuda_devices(cuda_devs) == 0) {
+			for (auto &cd : cuda_devs)
+				hw.external_gpus.push_back(std::move(cd));
+		}
+		normalize_hardware_profile(hw);
+	}
+	return hw;
 }
 
 } /* namespace */

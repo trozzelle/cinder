@@ -719,6 +719,30 @@ void test_model_info_tool()
 	r = f.call("cinder_model_info", R"({"model":"tiny","auto_policy":"metal-only"})");
 	assert(!r.is_error && f.last_skip_hip);
 
+	/* CUDA-capable hardware profile: single-cuda and cuda-first resolve cleanly. */
+	{
+		Fixture fc;
+		fc.model_path = gguf;
+		fc.hw.hip_available = false;
+		ExternalGpuInfo cuda0;
+		cuda0.id = "cuda:0";
+		cuda0.kind = FitGpuChoice::Cuda;
+		cuda0.device_index = 0u;
+		cuda0.online = true;
+		cuda0.vram_total_bytes = 24ull * kGiB;
+		cuda0.vram_free_bytes = 23ull * kGiB;
+		fc.hw.external_gpus = {cuda0};
+
+		auto rc = fc.call("cinder_model_info", R"({"model":"tiny","mode":"single-cuda"})");
+		assert(!rc.is_error && at(rc.structured, "fits").as_bool());
+		assert(at(rc.structured, "mode").as_string() == "single-cuda");
+
+		auto rp = fc.call("cinder_model_info",
+		                  R"({"model":"tiny","auto_policy":"cuda-first"})");
+		assert(!rp.is_error && at(rp.structured, "fits").as_bool());
+		assert(at(rp.structured, "mode").as_string() == "single-cuda");
+	}
+
 	/* Domain errors. */
 	r = f.call("cinder_model_info", R"({"model":"nope"})");
 	assert(r.is_error && r.text.find("not found") != std::string::npos);

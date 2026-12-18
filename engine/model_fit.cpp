@@ -3096,7 +3096,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 	    << fmt_gib(avail_metal) << ")";
 	if (hw.hip_available && req.policy != AutoPolicy::MetalOnly)
 		msg << " and R9700 (" << fmt_gib(avail_hip) << ")";
-	if (hw.cuda_available && req.policy != AutoPolicy::MetalOnly)
+	if (cuda_auto_ok && req.policy != AutoPolicy::MetalOnly)
 		msg << " and CUDA (" << fmt_gib(avail_cuda) << ")";
 	return fail(msg.str());
 }

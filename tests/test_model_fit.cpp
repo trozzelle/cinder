@@ -1710,6 +1710,13 @@ void test_cuda_and_multidev_fit(const std::string &mock_cuda_path)
 			auto_req.policy = AutoPolicy::CudaFirst;
 			const FitPlan ap = plan_model_fit(afp, hw, auto_req);
 			assert(ap.fits && ap.chosen_mode == FitExecMode::SingleMetal);
+
+			/* When too large for Metal, auto diagnostic must NOT cite untried CUDA. */
+			ModelFootprint big_afp = make_dense(60u);
+			big_afp.arch = arch;
+			const FitPlan big_ap = plan_model_fit(big_afp, hw, auto_req);
+			assert(!big_ap.fits);
+			assert(big_ap.reason.find("CUDA") == std::string::npos);
 		}
 
 		ModelFootprint bfp = make_dense(1u);

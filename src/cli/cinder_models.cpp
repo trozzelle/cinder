@@ -971,13 +971,13 @@ void print_info_usage()
 		"  -h, --help             Show this help\n");
 }
 
-cinder::HardwareProfile probe_cli_hardware(bool skip_hip)
+cinder::HardwareProfile probe_cli_hardware(bool skip_egpu, cinder::AutoPolicy policy)
 {
 	bool hip_avail = false;
 	uint64_t hip_total = 0u;
 	uint64_t hip_free = 0u;
 	uint64_t hip_dart = 0u;
-	if (!skip_hip) {
+	if (!skip_egpu) {
 		DaemonTelemetry tel;
 		if (probe_macrdnad(default_socket_path(), &tel, 1000) == 0) {
 			hip_avail = true;
@@ -993,7 +993,18 @@ cinder::HardwareProfile probe_cli_hardware(bool skip_hip)
 			hip_dart = tel.dart_pool_bytes;
 		}
 	}
-	return cinder::detect_host_hardware_profile(hip_avail, hip_total, hip_free, hip_dart);
+	cinder::HardwareProfile hw =
+		cinder::detect_host_hardware_profile(hip_avail, hip_total, hip_free, hip_dart);
+	if (!skip_egpu) {
+		cinder::normalize_hardware_profile(hw);
+		std::vector<cinder::ExternalGpuInfo> cuda_devs;
+		if (cinder::probe_cuda_devices(cuda_devs) == 0) {
+			for (auto &cd : cuda_devs)
+				hw.external_gpus.push_back(std::move(cd));
+		}
+		cinder::enforce_single_egpu_gate(hw, policy, false);
+	}
+	return hw;
 }
 
 } /* namespace */
@@ -2137,7 +2148,7 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 		const auto models = list_cached_models(models_dir);
 		cinder::HardwareProfile hw;
 		if (show_fit)
-			hw = probe_cli_hardware(policy == cinder::AutoPolicy::MetalOnly);
+			hw = probe_cli_hardware(policy == cinder::AutoPolicy::MetalOnly, policy);
 		if (json_out) {
 			JsonValue root = JsonValue::make_object();
 			root["models_dir"] = models_dir;
@@ -2395,8 +2406,12 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 1;
 	}
 
+	const cinder::AutoPolicy probe_policy =
+		(freq.mode_explicit && freq.explicit_mode == cinder::FitExecMode::SingleCuda)
+			? cinder::AutoPolicy::CudaFirst
+			: freq.policy;
 	const cinder::HardwareProfile hw = probe_cli_hardware(
-		!freq.mode_explicit && freq.policy == cinder::AutoPolicy::MetalOnly);
+		!freq.mode_explicit && freq.policy == cinder::AutoPolicy::MetalOnly, probe_policy);
 	cinder::ModelFootprint fp;
 	std::string ferr;
 	if (isq.is_auto) {
