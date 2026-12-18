@@ -13,6 +13,7 @@
 #include "quant_format.h"
 #include "quant_fp4.h"
 #include "quant_isq.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -30,6 +31,7 @@
 
 namespace fs = std::filesystem;
 using namespace cinder;
+using namespace cinder::test_fixtures;
 
 namespace
 {
@@ -43,99 +45,6 @@ int g_fails = 0;
 			g_fails++;                                                                 \
 		}                                                                                  \
 	} while (0)
-
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const std::string &tag)
-	{
-		static uint64_t seq = 0u;
-		path = fs::temp_directory_path() /
-		       ("cinder_test_isq_" + tag + "_" + std::to_string(getpid()) + "_" +
-		        std::to_string(seq++));
-		fs::remove_all(path);
-		fs::create_directories(path);
-	}
-	~TempDir()
-	{
-		std::error_code ec;
-		fs::remove_all(path, ec);
-	}
-};
-
-struct SfTensor {
-	std::string name;
-	std::string dtype;
-	std::vector<uint64_t> shape;
-	std::vector<uint8_t> bytes;
-};
-
-void write_text(const fs::path &p, const std::string &s)
-{
-	std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-	ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
-
-void write_safetensors_file(const fs::path &p, const std::vector<SfTensor> &tensors)
-{
-	JsonValue hdr = JsonValue::make_object();
-	uint64_t off = 0u;
-	for (const SfTensor &t : tensors) {
-		JsonValue entry = JsonValue::make_object();
-		entry["dtype"] = t.dtype;
-		JsonValue sh = JsonValue::make_array();
-		for (uint64_t d : t.shape)
-			sh.push_back(static_cast<int64_t>(d));
-		entry["shape"] = std::move(sh);
-		JsonValue offs = JsonValue::make_array();
-		offs.push_back(static_cast<int64_t>(off));
-		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
-		entry["data_offsets"] = std::move(offs);
-		hdr[t.name] = std::move(entry);
-		off += t.bytes.size();
-	}
-	std::string hstr = json_stringify(hdr);
-	while ((hstr.size() % 8u) != 0u)
-		hstr.push_back(' ');
-
-	uint64_t hlen = static_cast<uint64_t>(hstr.size());
-	std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-	ofs.write(reinterpret_cast<const char *>(&hlen), 8);
-	ofs.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
-	for (const SfTensor &t : tensors) {
-		if (!t.bytes.empty())
-			ofs.write(reinterpret_cast<const char *>(t.bytes.data()),
-			          static_cast<std::streamsize>(t.bytes.size()));
-	}
-}
-
-void add_bf16_tensor(std::vector<SfTensor> &list, const std::string &name,
-                     const std::vector<uint64_t> &shape, const std::vector<float> &vals)
-{
-	SfTensor t;
-	t.name = name;
-	t.dtype = "BF16";
-	t.shape = shape;
-	t.bytes.resize(vals.size() * 2u);
-	for (size_t i = 0u; i < vals.size(); i++) {
-		const uint16_t b = f32_to_bf16(vals[i]);
-		t.bytes[2u * i] = static_cast<uint8_t>(b & 0xFFu);
-		t.bytes[2u * i + 1u] = static_cast<uint8_t>((b >> 8) & 0xFFu);
-	}
-	list.push_back(std::move(t));
-}
-
-float cosine_similarity(const std::vector<float> &a, const std::vector<float> &b)
-{
-	double dot = 0.0, na = 0.0, nb = 0.0;
-	for (size_t i = 0u; i < a.size(); i++) {
-		dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
-		na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
-		nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
-	}
-	if (na == 0.0 || nb == 0.0)
-		return 0.0f;
-	return static_cast<float>(dot / (std::sqrt(na) * std::sqrt(nb)));
-}
 
 void test_option_parsing_and_eligibility()
 {
@@ -361,7 +270,7 @@ void write_dense_bf16_qwen3(const fs::path &dir, uint32_t V, uint32_t D, uint32_
 	cfg["rms_norm_eps"] = 1e-6;
 	cfg["rope_theta"] = 10000.0;
 	cfg["tie_word_embeddings"] = false;
-	write_text(dir / "config.json", json_stringify(cfg));
+	write_text_file(dir / "config.json", json_stringify(cfg));
 
 	std::normal_distribution<float> wdist(0.0f, 0.08f);
 	auto rand_vec = [&](size_t n) {
@@ -372,29 +281,25 @@ void write_dense_bf16_qwen3(const fs::path &dir, uint32_t V, uint32_t D, uint32_
 	};
 
 	std::vector<SfTensor> ts;
-	add_bf16_tensor(ts, "model.embed_tokens.weight", {V, D}, rand_vec(V * D));
-	add_bf16_tensor(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f));
-	add_bf16_tensor(ts, "lm_head.weight", {V, D}, rand_vec(V * D));
+	add_bf16_st(ts, "model.embed_tokens.weight", {V, D}, rand_vec(V * D));
+	add_bf16_st(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f));
+	add_bf16_st(ts, "lm_head.weight", {V, D}, rand_vec(V * D));
 	for (uint32_t l = 0u; l < L; l++) {
 		std::string p = "model.layers." + std::to_string(l) + ".";
-		add_bf16_tensor(ts, p + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
-		add_bf16_tensor(ts, p + "post_attention_layernorm.weight", {D},
-		                std::vector<float>(D, 1.0f));
-		add_bf16_tensor(ts, p + "self_attn.q_norm.weight", {HD},
-		                std::vector<float>(HD, 1.0f));
-		add_bf16_tensor(ts, p + "self_attn.k_norm.weight", {HD},
-		                std::vector<float>(HD, 1.0f));
-		add_bf16_tensor(ts, p + "self_attn.q_proj.weight", {NH * HD, D},
-		                rand_vec(NH * HD * D));
-		add_bf16_tensor(ts, p + "self_attn.k_proj.weight", {NKV * HD, D},
-		                rand_vec(NKV * HD * D));
-		add_bf16_tensor(ts, p + "self_attn.v_proj.weight", {NKV * HD, D},
-		                rand_vec(NKV * HD * D));
-		add_bf16_tensor(ts, p + "self_attn.o_proj.weight", {D, NH * HD},
-		                rand_vec(D * NH * HD));
-		add_bf16_tensor(ts, p + "mlp.gate_proj.weight", {FF, D}, rand_vec(FF * D));
-		add_bf16_tensor(ts, p + "mlp.up_proj.weight", {FF, D}, rand_vec(FF * D));
-		add_bf16_tensor(ts, p + "mlp.down_proj.weight", {D, FF}, rand_vec(D * FF));
+		add_bf16_st(ts, p + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_bf16_st(ts, p + "post_attention_layernorm.weight", {D},
+		            std::vector<float>(D, 1.0f));
+		add_bf16_st(ts, p + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		add_bf16_st(ts, p + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		add_bf16_st(ts, p + "self_attn.q_proj.weight", {NH * HD, D}, rand_vec(NH * HD * D));
+		add_bf16_st(ts, p + "self_attn.k_proj.weight", {NKV * HD, D},
+		            rand_vec(NKV * HD * D));
+		add_bf16_st(ts, p + "self_attn.v_proj.weight", {NKV * HD, D},
+		            rand_vec(NKV * HD * D));
+		add_bf16_st(ts, p + "self_attn.o_proj.weight", {D, NH * HD}, rand_vec(D * NH * HD));
+		add_bf16_st(ts, p + "mlp.gate_proj.weight", {FF, D}, rand_vec(FF * D));
+		add_bf16_st(ts, p + "mlp.up_proj.weight", {FF, D}, rand_vec(FF * D));
+		add_bf16_st(ts, p + "mlp.down_proj.weight", {D, FF}, rand_vec(D * FF));
 	}
 	write_safetensors_file(dir / "model.safetensors", ts);
 }
@@ -569,7 +474,7 @@ void test_moe_3d_isq_and_auto_fit_ladder()
 	cfg["rms_norm_eps"] = 1e-6;
 	cfg["rope_theta"] = 10000.0;
 	cfg["tie_word_embeddings"] = false;
-	write_text(td.path / "config.json", json_stringify(cfg));
+	write_text_file(td.path / "config.json", json_stringify(cfg));
 
 	std::normal_distribution<float> wdist(0.0f, 0.08f);
 	auto rand_vec = [&](size_t n) {
@@ -580,31 +485,30 @@ void test_moe_3d_isq_and_auto_fit_ladder()
 	};
 
 	std::vector<SfTensor> ts;
-	add_bf16_tensor(ts, "model.embed_tokens.weight", {V, D}, rand_vec(V * D));
-	add_bf16_tensor(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f));
-	add_bf16_tensor(ts, "lm_head.weight", {V, D}, rand_vec(V * D));
-	add_bf16_tensor(ts, "model.layers.0.input_layernorm.weight", {D},
-	                std::vector<float>(D, 1.0f));
-	add_bf16_tensor(ts, "model.layers.0.post_attention_layernorm.weight", {D},
-	                std::vector<float>(D, 1.0f));
-	add_bf16_tensor(ts, "model.layers.0.self_attn.q_norm.weight", {HD},
-	                std::vector<float>(HD, 1.0f));
-	add_bf16_tensor(ts, "model.layers.0.self_attn.k_norm.weight", {HD},
-	                std::vector<float>(HD, 1.0f));
-	add_bf16_tensor(ts, "model.layers.0.self_attn.q_proj.weight", {NH * HD, D},
-	                rand_vec(NH * HD * D));
-	add_bf16_tensor(ts, "model.layers.0.self_attn.k_proj.weight", {NKV * HD, D},
-	                rand_vec(NKV * HD * D));
-	add_bf16_tensor(ts, "model.layers.0.self_attn.v_proj.weight", {NKV * HD, D},
-	                rand_vec(NKV * HD * D));
-	add_bf16_tensor(ts, "model.layers.0.self_attn.o_proj.weight", {D, NH * HD},
-	                rand_vec(D * NH * HD));
-	add_bf16_tensor(ts, "model.layers.0.mlp.gate.weight", {E, D}, rand_vec(E * D));
+	add_bf16_st(ts, "model.embed_tokens.weight", {V, D}, rand_vec(V * D));
+	add_bf16_st(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f));
+	add_bf16_st(ts, "lm_head.weight", {V, D}, rand_vec(V * D));
+	add_bf16_st(ts, "model.layers.0.input_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+	add_bf16_st(ts, "model.layers.0.post_attention_layernorm.weight", {D},
+	            std::vector<float>(D, 1.0f));
+	add_bf16_st(ts, "model.layers.0.self_attn.q_norm.weight", {HD},
+	            std::vector<float>(HD, 1.0f));
+	add_bf16_st(ts, "model.layers.0.self_attn.k_norm.weight", {HD},
+	            std::vector<float>(HD, 1.0f));
+	add_bf16_st(ts, "model.layers.0.self_attn.q_proj.weight", {NH * HD, D},
+	            rand_vec(NH * HD * D));
+	add_bf16_st(ts, "model.layers.0.self_attn.k_proj.weight", {NKV * HD, D},
+	            rand_vec(NKV * HD * D));
+	add_bf16_st(ts, "model.layers.0.self_attn.v_proj.weight", {NKV * HD, D},
+	            rand_vec(NKV * HD * D));
+	add_bf16_st(ts, "model.layers.0.self_attn.o_proj.weight", {D, NH * HD},
+	            rand_vec(D * NH * HD));
+	add_bf16_st(ts, "model.layers.0.mlp.gate.weight", {E, D}, rand_vec(E * D));
 	for (uint32_t e = 0u; e < E; e++) {
 		std::string ep = "model.layers.0.mlp.experts." + std::to_string(e) + ".";
-		add_bf16_tensor(ts, ep + "gate_proj.weight", {FF, D}, rand_vec(FF * D));
-		add_bf16_tensor(ts, ep + "up_proj.weight", {FF, D}, rand_vec(FF * D));
-		add_bf16_tensor(ts, ep + "down_proj.weight", {D, FF}, rand_vec(D * FF));
+		add_bf16_st(ts, ep + "gate_proj.weight", {FF, D}, rand_vec(FF * D));
+		add_bf16_st(ts, ep + "up_proj.weight", {FF, D}, rand_vec(FF * D));
+		add_bf16_st(ts, ep + "down_proj.weight", {D, FF}, rand_vec(D * FF));
 	}
 	write_safetensors_file(td.path / "model.safetensors", ts);
 

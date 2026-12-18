@@ -19,6 +19,7 @@
 #include "model_store.h"
 #include "scheduler.h"
 #include "server.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -46,6 +47,7 @@
 namespace fs = std::filesystem;
 using namespace cinder;
 using namespace cinder::cli;
+using namespace cinder::test_fixtures;
 
 namespace
 {
@@ -62,43 +64,8 @@ int g_failures = 0;
 		}                                                                                  \
 	} while (0)
 
-struct ScopedTempDir {
-	fs::path path;
-	explicit ScopedTempDir(const char *tag)
-	{
-		char tmpl[128];
-		std::snprintf(tmpl, sizeof(tmpl), "/tmp/cinder_rerank_%s_XXXXXX", tag);
-		char *d = ::mkdtemp(tmpl);
-		if (d)
-			path = d;
-	}
-	~ScopedTempDir()
-	{
-		if (!path.empty()) {
-			std::error_code ec;
-			fs::remove_all(path, ec);
-		}
-	}
-};
-
-bool write_text(const fs::path &p, const std::string &s)
-{
-	std::error_code ec;
-	fs::create_directories(p.parent_path(), ec);
-	std::ofstream f(p, std::ios::binary);
-	if (!f)
-		return false;
-	f.write(s.data(), static_cast<std::streamsize>(s.size()));
-	return static_cast<bool>(f);
-}
-
 struct MiniSafetensorsWriter {
-	struct Entry {
-		std::string name;
-		std::vector<uint64_t> shape;
-		std::vector<float> vals;
-	};
-	std::vector<Entry> entries;
+	std::vector<SfTensor> entries;
 
 	static std::vector<float> det_vals(size_t n, uint32_t seed, float scale = 0.08f)
 	{
@@ -118,7 +85,7 @@ struct MiniSafetensorsWriter {
 		size_t n = 1u;
 		for (uint64_t d : shape)
 			n *= static_cast<size_t>(d);
-		entries.push_back({name, std::move(shape), det_vals(n, seed, scale)});
+		add_f32_st(entries, name, std::move(shape), det_vals(n, seed, scale));
 	}
 
 	void add_const(const std::string &name, std::vector<uint64_t> shape, float val)
@@ -126,43 +93,14 @@ struct MiniSafetensorsWriter {
 		size_t n = 1u;
 		for (uint64_t d : shape)
 			n *= static_cast<size_t>(d);
-		entries.push_back({name, std::move(shape), std::vector<float>(n, val)});
+		add_f32_st(entries, name, std::move(shape), std::vector<float>(n, val));
 	}
 
 	bool write_file(const fs::path &path) const
 	{
-		std::error_code ec;
-		fs::create_directories(path.parent_path(), ec);
-		JsonValue hdr = JsonValue::make_object();
-		size_t off = 0u;
-		for (const Entry &e : entries) {
-			JsonValue obj = JsonValue::make_object();
-			obj["dtype"] = "F32";
-			JsonValue sh = JsonValue::make_array();
-			for (uint64_t d : e.shape)
-				sh.push_back(static_cast<int64_t>(d));
-			obj["shape"] = std::move(sh);
-			JsonValue offs = JsonValue::make_array();
-			offs.push_back(static_cast<int64_t>(off));
-			offs.push_back(static_cast<int64_t>(off + e.vals.size() * sizeof(float)));
-			obj["data_offsets"] = std::move(offs);
-			hdr[e.name] = std::move(obj);
-			off += e.vals.size() * sizeof(float);
-		}
-		std::string hs = json_stringify(hdr);
-		while ((hs.size() % 8u) != 0u)
-			hs.push_back(' ');
-		std::ofstream f(path, std::ios::binary);
-		if (!f)
-			return false;
-		const uint64_t hlen = hs.size();
-		f.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
-		f.write(hs.data(), static_cast<std::streamsize>(hs.size()));
-		for (const Entry &e : entries) {
-			f.write(reinterpret_cast<const char *>(e.vals.data()),
-			        static_cast<std::streamsize>(e.vals.size() * sizeof(float)));
-		}
-		return static_cast<bool>(f);
+		bool ok = false;
+		(void)write_safetensors_file(path, entries, &ok);
+		return ok;
 	}
 };
 
@@ -219,8 +157,8 @@ void write_wordpiece_tokenizer(const fs::path &dir, bool roberta_specials = fals
 	tc["bos_token"] = cls_tok;
 	tc["eos_token"] = sep_tok;
 
-	(void)write_text(dir / "tokenizer.json", json_stringify(root));
-	(void)write_text(dir / "tokenizer_config.json", json_stringify(tc));
+	(void)write_text_file(dir / "tokenizer.json", json_stringify(root));
+	(void)write_text_file(dir / "tokenizer_config.json", json_stringify(tc));
 }
 
 /* Byte-level BPE tokenizer with Qwen3 special tokens + "yes"/"no" tokens for causal reranking. */
@@ -337,8 +275,8 @@ void write_qwen_bpe_tokenizer(const fs::path &dir)
 	tc["eos_token"] = "<|im_end|>";
 	tc["pad_token"] = "<|endoftext|>";
 
-	(void)write_text(dir / "tokenizer.json", json_stringify(root));
-	(void)write_text(dir / "tokenizer_config.json", json_stringify(tc));
+	(void)write_text_file(dir / "tokenizer.json", json_stringify(root));
+	(void)write_text_file(dir / "tokenizer_config.json", json_stringify(tc));
 }
 
 void write_bert_reranker_dir(const fs::path &dir, bool is_roberta, uint32_t num_labels = 1u)
@@ -360,7 +298,7 @@ void write_bert_reranker_dir(const fs::path &dir, bool is_roberta, uint32_t num_
 	if (is_roberta)
 		cfg += "\"pad_token_id\":1,";
 	cfg += "\"layer_norm_eps\":1e-5,\"hidden_act\":\"gelu\"}";
-	(void)write_text(dir / "config.json", cfg);
+	(void)write_text_file(dir / "config.json", cfg);
 	write_wordpiece_tokenizer(dir, is_roberta);
 
 	MiniSafetensorsWriter w;
@@ -423,7 +361,7 @@ void write_modernbert_reranker_dir(const fs::path &dir)
 		"classifier_pooling": "mean",
 		"num_labels": 1
 	})";
-	(void)write_text(dir / "config.json", cfg);
+	(void)write_text_file(dir / "config.json", cfg);
 	write_wordpiece_tokenizer(dir, false);
 
 	MiniSafetensorsWriter w;
@@ -470,21 +408,22 @@ void write_embeddinggemma_dir(const fs::path &dir)
 		"sliding_window_pattern": 2,
 		"query_pre_attn_scalar": 16.0
 	})";
-	(void)write_text(dir / "config.json", cfg);
+	(void)write_text_file(dir / "config.json", cfg);
 	write_wordpiece_tokenizer(dir, false);
-	(void)write_text(dir / "modules.json", R"([
+	(void)write_text_file(dir / "modules.json", R"([
 		{"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
 		{"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"},
 		{"idx": 2, "name": "2", "path": "2_Dense", "type": "sentence_transformers.models.Dense"},
 		{"idx": 3, "name": "3", "path": "3_Dense", "type": "sentence_transformers.models.Dense"},
 		{"idx": 4, "name": "4", "path": "4_Normalize", "type": "sentence_transformers.models.Normalize"}
 	])");
-	(void)write_text(dir / "1_Pooling/config.json",
-	                 R"({"pooling_mode_mean_tokens": true, "pooling_mode_cls_token": false})");
-	(void)write_text(
+	(void)write_text_file(
+		dir / "1_Pooling/config.json",
+		R"({"pooling_mode_mean_tokens": true, "pooling_mode_cls_token": false})");
+	(void)write_text_file(
 		dir / "2_Dense/config.json",
 		R"({"in_features": 64, "out_features": 48, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})");
-	(void)write_text(
+	(void)write_text_file(
 		dir / "3_Dense/config.json",
 		R"({"in_features": 48, "out_features": 32, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})");
 	MiniSafetensorsWriter d2, d3;
@@ -531,7 +470,7 @@ void write_qwen3_dir(const fs::path &dir, bool headless_embed, bool tag_reranker
 	cfg += "\"head_dim\":8,\"intermediate_size\":64,\"vocab_size\":64,\"max_position_"
 	       "embeddings\":256,";
 	cfg += "\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0}";
-	(void)write_text(dir / "config.json", cfg);
+	(void)write_text_file(dir / "config.json", cfg);
 	write_qwen_bpe_tokenizer(dir);
 
 	MiniSafetensorsWriter w;
@@ -555,74 +494,6 @@ void write_qwen3_dir(const fs::path &dir, bool headless_embed, bool tag_reranker
 	if (!headless_embed)
 		w.add_det("lm_head.weight", {kVocab, D}, 699u, 0.25f);
 	(void)w.write_file(dir / "model.safetensors");
-}
-
-/* ---- HTTP loopback helper ---- */
-
-struct HttpReply {
-	int status = 0;
-	std::string body;
-	std::string raw;
-};
-
-HttpReply http_request(uint16_t port, const std::string &method, const std::string &path,
-                       const std::string &body = "")
-{
-	HttpReply rep;
-	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0)
-		return rep;
-	sockaddr_in addr{};
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons(port);
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-		::close(fd);
-		return rep;
-	}
-	std::string req =
-		method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
-	if (!body.empty()) {
-		req += "Content-Type: application/json\r\nContent-Length: " +
-		       std::to_string(body.size()) + "\r\n";
-	}
-	req += "\r\n" + body;
-	size_t sent = 0u;
-	while (sent < req.size()) {
-		ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
-		if (n <= 0)
-			break;
-		sent += static_cast<size_t>(n);
-	}
-	char buf[4096];
-	for (;;) {
-		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-		if (n > 0)
-			rep.raw.append(buf, static_cast<size_t>(n));
-		else if (n < 0 && errno == EINTR)
-			continue;
-		else
-			break;
-	}
-	::close(fd);
-	const size_t sp1 = rep.raw.find(' ');
-	if (sp1 != std::string::npos)
-		rep.status = std::atoi(rep.raw.c_str() + sp1 + 1u);
-	const size_t hdr_end = rep.raw.find("\r\n\r\n");
-	if (hdr_end != std::string::npos)
-		rep.body = rep.raw.substr(hdr_end + 4u);
-	return rep;
-}
-
-bool wait_server_ready(uint16_t port)
-{
-	for (int i = 0; i < 200; i++) {
-		HttpReply r = http_request(port, "GET", "/health");
-		if (r.status == 200)
-			return true;
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
-	}
-	return false;
 }
 
 /* ---- Task 9 tests: DualGpuEngine embed_sequence & rerank_documents ---- */
@@ -1114,7 +985,7 @@ void test_footprint_and_router_config(const fs::path &root)
 	                           "\"\nrole = \"chat\"\n"
 	                           "[[models]]\nid = \"a\"\nmodel = \"" +
 	                           bert_dir.string() + "\"\nrole = \"auto\"\n";
-	CHECK(write_text(ok_toml, ok_cfg), "write router_ok.toml");
+	CHECK(write_text_file(ok_toml, ok_cfg), "write router_ok.toml");
 	RouterConfig rc_ok;
 	CHECK(load_router_config(ok_toml.string(), "", false, rc_ok, &err) == 0,
 	      "load_router_config valid roles: " + err);
@@ -1126,9 +997,9 @@ void test_footprint_and_router_config(const fs::path &root)
 
 	/* Invalid role value rejected with <path>:<line>: */
 	const fs::path bad_toml = root / "router_bad.toml";
-	CHECK(write_text(bad_toml, "[router]\ndiscover_cache = false\n"
-	                           "[[models]]\nid = \"e\"\nmodel = \"" +
-	                                   gemma_dir.string() + "\"\nrole = \"bogus\"\n"),
+	CHECK(write_text_file(bad_toml, "[router]\ndiscover_cache = false\n"
+	                                "[[models]]\nid = \"e\"\nmodel = \"" +
+	                                        gemma_dir.string() + "\"\nrole = \"bogus\"\n"),
 	      "write router_bad.toml");
 	RouterConfig rc_bad;
 	err.clear();
@@ -1309,77 +1180,24 @@ void test_device_pool_auto_metal_placement()
 void test_router_proxy_rerank()
 {
 	/* Start a lightweight in-process loopback fake child that echoes /v1/rerank and /rerank. */
-	int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-	CHECK(listen_fd >= 0, "fake child socket");
-	int one = 1;
-	(void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	sockaddr_in addr{};
-	addr.sin_family = AF_INET;
-	addr.sin_port = 0;
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	CHECK(::bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0,
-	      "fake child bind");
-	CHECK(::listen(listen_fd, 8) == 0, "fake child listen");
-	socklen_t alen = sizeof(addr);
-	CHECK(::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0,
-	      "fake child getsockname");
-	const uint16_t child_port = ntohs(addr.sin_port);
-
-	std::atomic<bool> child_stop{false};
 	std::mutex seen_mu;
 	std::vector<std::string> seen_paths;
-	std::thread child_thr([&]() {
-		while (!child_stop.load(std::memory_order_acquire)) {
-			pollfd pfd{listen_fd, POLLIN, 0};
-			if (::poll(&pfd, 1, 20) <= 0)
-				continue;
-			int cfd = ::accept(listen_fd, nullptr, nullptr);
-			if (cfd < 0)
-				continue;
-			std::string req;
-			char buf[4096];
-			size_t content_len = 0u;
-			size_t hdr_end = std::string::npos;
-			for (;;) {
-				ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-				if (n <= 0)
-					break;
-				req.append(buf, static_cast<size_t>(n));
-				if (hdr_end == std::string::npos) {
-					hdr_end = req.find("\r\n\r\n");
-					if (hdr_end != std::string::npos) {
-						const size_t cl = req.find("Content-Length:");
-						if (cl != std::string::npos && cl < hdr_end)
-							content_len = static_cast<size_t>(
-								std::strtoull(req.c_str() + cl + 15,
-							                      nullptr, 10));
-					}
-				}
-				if (hdr_end != std::string::npos &&
-				    req.size() >= hdr_end + 4u + content_len)
-					break;
-			}
-			const size_t sp1 = req.find(' ');
-			const size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1u)
-			                                              : std::string::npos;
-			const std::string path =
-				(sp1 != std::string::npos && sp2 != std::string::npos)
-					? req.substr(sp1 + 1u, sp2 - sp1 - 1u)
-					: "";
-			{
-				std::lock_guard<std::mutex> lk(seen_mu);
-				seen_paths.push_back(path);
-			}
-			const std::string resp_body =
-				R"({"model":"reranker","results":[{"index":0,"relevance_score":0.95}],"usage":{"prompt_tokens":12,"total_tokens":12}})";
-			const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: "
-			                         "application/json\r\nContent-Length: " +
-			                         std::to_string(resp_body.size()) +
-			                         "\r\nConnection: close\r\n\r\n" + resp_body;
-			(void)::send(cfd, resp.data(), resp.size(), 0);
-			::close(cfd);
+	MultiConnMockServer child_srv([&](int cfd, const std::string &req) {
+		const size_t sp1 = req.find(' ');
+		const size_t sp2 =
+			(sp1 != std::string::npos) ? req.find(' ', sp1 + 1u) : std::string::npos;
+		const std::string path = (sp1 != std::string::npos && sp2 != std::string::npos)
+		                                 ? req.substr(sp1 + 1u, sp2 - sp1 - 1u)
+		                                 : "";
+		{
+			std::lock_guard<std::mutex> lk(seen_mu);
+			seen_paths.push_back(path);
 		}
+		send_http(
+			cfd, 200, "application/json",
+			R"({"model":"reranker","results":[{"index":0,"relevance_score":0.95}],"usage":{"prompt_tokens":12,"total_tokens":12}})");
 	});
+	const uint16_t child_port = child_srv.port;
 
 	constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
 	ChildProcessOps ops{};
@@ -1443,9 +1261,6 @@ void test_router_proxy_rerank()
 	CHECK(r2.status == 200, "router POST /rerank 200: " + r2.body);
 
 	router.stop();
-	child_stop.store(true, std::memory_order_release);
-	child_thr.join();
-	::close(listen_fd);
 
 	{
 		std::lock_guard<std::mutex> lk(seen_mu);
@@ -1460,7 +1275,7 @@ void test_router_proxy_rerank()
 
 int main()
 {
-	ScopedTempDir td("ws3c");
+	TempDir td("ws3c");
 	if (td.path.empty()) {
 		std::fprintf(stderr, "[FAIL] failed to create temp dir\n");
 		return 1;

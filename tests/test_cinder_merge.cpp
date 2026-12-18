@@ -19,6 +19,7 @@
 #include "model_store.h"
 #include "quant_isq.h"
 #include "safetensors_hf.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -38,6 +39,7 @@
 namespace fs = std::filesystem;
 using namespace cinder;
 using namespace cinder::cli;
+using namespace cinder::test_fixtures;
 
 namespace
 {
@@ -52,81 +54,6 @@ int g_fails = 0;
 			return;                                                                    \
 		}                                                                                  \
 	} while (0)
-
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const char *tag)
-	{
-		char tmpl[128];
-		std::snprintf(tmpl, sizeof(tmpl), "/tmp/cinder_merge_%s_%d_XXXXXX", tag,
-		              static_cast<int>(::getpid()));
-		char *d = ::mkdtemp(tmpl);
-		if (d)
-			path = d;
-	}
-	~TempDir()
-	{
-		if (!path.empty()) {
-			std::error_code ec;
-			fs::remove_all(path, ec);
-		}
-	}
-};
-
-void write_text(const fs::path &p, const std::string &s)
-{
-	std::ofstream f(p, std::ios::binary | std::ios::trunc);
-	f.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
-
-struct SfTensor {
-	std::string name;
-	std::string dtype;
-	std::vector<uint64_t> shape;
-	std::vector<uint8_t> bytes;
-};
-
-void add_f32_st(std::vector<SfTensor> &list, const std::string &name, std::vector<uint64_t> shape,
-                const std::vector<float> &vals)
-{
-	SfTensor t;
-	t.name = name;
-	t.dtype = "F32";
-	t.shape = std::move(shape);
-	t.bytes.resize(vals.size() * 4u);
-	std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
-	list.push_back(std::move(t));
-}
-
-void write_safetensors_file(const fs::path &p, const std::vector<SfTensor> &tensors)
-{
-	JsonValue hdr = JsonValue::make_object();
-	uint64_t off = 0u;
-	for (const SfTensor &t : tensors) {
-		JsonValue entry = JsonValue::make_object();
-		entry["dtype"] = t.dtype;
-		JsonValue sh = JsonValue::make_array();
-		for (uint64_t d : t.shape)
-			sh.push_back(JsonValue(static_cast<int64_t>(d)));
-		entry["shape"] = std::move(sh);
-		JsonValue offs = JsonValue::make_array();
-		offs.push_back(JsonValue(static_cast<int64_t>(off)));
-		offs.push_back(JsonValue(static_cast<int64_t>(off + t.bytes.size())));
-		entry["data_offsets"] = std::move(offs);
-		hdr[t.name] = std::move(entry);
-		off += t.bytes.size();
-	}
-	std::string hdr_str = json_stringify(hdr);
-	while ((hdr_str.size() % 8u) != 0u)
-		hdr_str.push_back(' ');
-	const uint64_t hdr_len = hdr_str.size();
-	std::ofstream f(p, std::ios::binary | std::ios::trunc);
-	f.write(reinterpret_cast<const char *>(&hdr_len), 8);
-	f.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
-	for (const SfTensor &t : tensors)
-		f.write(reinterpret_cast<const char *>(t.bytes.data()),
-		        static_cast<std::streamsize>(t.bytes.size()));
-}
 
 void write_gguf_lora(const fs::path &p, float alpha, const std::string &stem, uint32_t in_d,
                      uint32_t out_d, uint32_t rank, const std::vector<float> &A,
@@ -224,8 +151,8 @@ void test_streaming_merge_and_multi_shard_equivalence()
 	cfg["rms_norm_eps"] = 1e-6;
 	cfg["rope_theta"] = 10000.0;
 	cfg["tie_word_embeddings"] = false;
-	write_text(base_dir.path / "config.json", json_stringify(cfg));
-	write_text(base_dir.path / "tokenizer.json", R"({"version":"1.0"})");
+	write_text_file(base_dir.path / "config.json", json_stringify(cfg));
+	write_text_file(base_dir.path / "tokenizer.json", R"({"version":"1.0"})");
 
 	std::vector<SfTensor> bts;
 	add_f32_st(bts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
@@ -250,8 +177,8 @@ void test_streaming_merge_and_multi_shard_equivalence()
 	write_safetensors_file(base_dir.path / "model.safetensors", bts);
 
 	/* Three distinct format adapters: HF PEFT (q_proj), MLX-LM (gate_proj), GGUF LoRA (o_proj) */
-	write_text(peft_dir.path / "adapter_config.json",
-	           R"({"peft_type":"LORA","r":4,"lora_alpha":8})");
+	write_text_file(peft_dir.path / "adapter_config.json",
+	                R"({"peft_type":"LORA","r":4,"lora_alpha":8})");
 	{
 		std::vector<SfTensor> pt;
 		add_f32_st(pt, "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",
@@ -261,8 +188,8 @@ void test_streaming_merge_and_multi_shard_equivalence()
 		write_safetensors_file(peft_dir.path / "adapter_model.safetensors", pt);
 	}
 
-	write_text(mlx_dir.path / "adapter_config.json",
-	           R"({"lora_parameters":{"rank":2,"scale":1.5}})");
+	write_text_file(mlx_dir.path / "adapter_config.json",
+	                R"({"lora_parameters":{"rank":2,"scale":1.5}})");
 	{
 		auto A = rvec(2u * D);
 		auto B = rvec(FF * 2u);
@@ -410,7 +337,7 @@ void test_dequantize_mlx4_merge()
 	qcfg["group_size"] = 64;
 	qcfg["bits"] = 4;
 	cfg["quantization"] = std::move(qcfg);
-	write_text(qdir.path / "config.json", json_stringify(cfg));
+	write_text_file(qdir.path / "config.json", json_stringify(cfg));
 
 	std::vector<SfTensor> ts;
 	add_f32_st(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
@@ -461,8 +388,8 @@ void test_dequantize_mlx4_merge()
 	add_f32_st(ts, "model.layers.0.self_attn.q_proj.bias", {NH * HD}, rvec(NH * HD));
 	write_safetensors_file(qdir.path / "model.safetensors", ts);
 
-	write_text(ldir.path / "adapter_config.json",
-	           R"({"peft_type":"LORA","r":4,"lora_alpha":4})");
+	write_text_file(ldir.path / "adapter_config.json",
+	                R"({"peft_type":"LORA","r":4,"lora_alpha":4})");
 	{
 		std::vector<SfTensor> lt;
 		add_f32_st(lt, "model.layers.0.self_attn.q_proj.lora_A.weight", {4, D},
@@ -606,7 +533,7 @@ void test_dequantize_per_expert_moe_and_qwen35_norm()
 		qcfg["group_size"] = 64;
 		qcfg["bits"] = 4;
 		cfg["quantization"] = std::move(qcfg);
-		write_text(qdir.path / "config.json", json_stringify(cfg));
+		write_text_file(qdir.path / "config.json", json_stringify(cfg));
 
 		std::vector<SfTensor> ts;
 		add_f32_st(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
@@ -634,8 +561,8 @@ void test_dequantize_per_expert_moe_and_qwen35_norm()
 		}
 		write_safetensors_file(qdir.path / "model.safetensors", ts);
 
-		write_text(ldir.path / "adapter_config.json",
-		           R"({"peft_type":"LORA","r":4,"lora_alpha":4})");
+		write_text_file(ldir.path / "adapter_config.json",
+		                R"({"peft_type":"LORA","r":4,"lora_alpha":4})");
 		std::vector<SfTensor> lt;
 		add_f32_st(lt, "model.layers.0.self_attn.q_proj.lora_A.weight", {4, D},
 		           rvec(4u * D));
@@ -724,7 +651,7 @@ void test_dequantize_per_expert_moe_and_qwen35_norm()
 		qcfg["group_size"] = 64;
 		qcfg["bits"] = 4;
 		cfg["quantization"] = std::move(qcfg);
-		write_text(qdir.path / "config.json", json_stringify(cfg));
+		write_text_file(qdir.path / "config.json", json_stringify(cfg));
 
 		std::vector<SfTensor> ts;
 		add_f32_st(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
@@ -747,8 +674,8 @@ void test_dequantize_per_expert_moe_and_qwen35_norm()
 		add_mlx4(ts, "model.layers.0.mlp.down_proj", D, FF);
 		write_safetensors_file(qdir.path / "model.safetensors", ts);
 
-		write_text(ldir.path / "adapter_config.json",
-		           R"({"peft_type":"LORA","r":4,"lora_alpha":4})");
+		write_text_file(ldir.path / "adapter_config.json",
+		                R"({"peft_type":"LORA","r":4,"lora_alpha":4})");
 		std::vector<SfTensor> lt;
 		add_f32_st(lt, "model.layers.0.mlp.gate_proj.lora_A.weight", {4, D}, rvec(4u * D));
 		add_f32_st(lt, "model.layers.0.mlp.gate_proj.lora_B.weight", {FF, 4},
