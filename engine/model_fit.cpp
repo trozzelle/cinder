@@ -10,12 +10,11 @@
 #include "dflash2_model.h"
 #include "eagle3_model.h"
 #include "encoder_model.h"
+#include "engine_config.h"
 #include "json.h"
-#include "inkling2_model.h"
 #include "mla_model.h"
 #include "quant_format.h"
 #include "safetensors_hf.h"
-#include "scheduler.h" /* EngineOptions and its inline helpers only */
 
 #include <algorithm>
 #include <cerrno>

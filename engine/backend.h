@@ -33,9 +33,6 @@ struct ScopePlan;
 struct ScopeStepCapture;
 } /* namespace scope */
 
-inline constexpr uint32_t kMaxBatchSlots = 16u;
-static_assert(kMaxBatchSlots <= 32u, "slot bitmask fits in uint32_t");
-
 /*
  * Per-token descriptor for Stage 2b.3b continuous-batching decode forward passes.
  * Each item selects an independent state slot [0, max_slots) and sequence position.
@@ -347,43 +344,6 @@ inline int materialize_tensor_view(const ModelStore *store,
 	if (store)
 		return store->materialize_tensor(tv, scratch, out_ptr, out_bytes, nullptr);
 	return 0;
-}
-
-/*
- * Hardware GEMM path selection for token-batched matmuls.
- *   Auto   - backend picks the fastest supported path per shape.
- *   Scalar - existing vectorized GEMV / scalar kernels only.
- *   Wmma   - tiled matrix-core path (simdgroup_matrix / v_wmma).
- *   Mpp    - Metal 4 MetalPerformancePrimitives matmul2d (Neural Accelerators).
- */
-enum class MatmulPath : uint32_t {
-	Auto   = 0,
-	Scalar = 1,
-	Wmma   = 2,
-	Mpp    = 3,
-};
-
-/*
- * HeadScreen (exact 2-stage LM-head pruning) policy:
- *   Auto - build the index only for large vocabularies (>= 64k rows).
- *   On   - build it for any vocabulary the structural checks admit.
- *   Off  - never build it.
- */
-enum class HeadScreenMode : uint32_t {
-	Auto = 0,
-	On   = 1,
-	Off  = 2,
-};
-
-inline const char *matmul_path_name(MatmulPath p)
-{
-	switch (p) {
-	case MatmulPath::Auto:   return "auto";
-	case MatmulPath::Scalar: return "scalar";
-	case MatmulPath::Wmma:   return "wmma";
-	case MatmulPath::Mpp:    return "mpp";
-	}
-	return "unknown";
 }
 
 /* Below this many tokens, decode-shaped batches stay on the GEMV / scalar paths. */

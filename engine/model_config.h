@@ -1773,6 +1773,26 @@ inline int tts_apply_arch_override(TtsArchOverride ov, ModelConfig &cfg,
 	return 0;
 }
 
+/* Per-visit Inkling 2 convolution history channels: K, V, attention output, FFN output. */
+inline uint32_t inkling2_conv_channels(const ModelConfig &cfg)
+{
+	return 2u * cfg.n_kv_heads * cfg.head_dim + 2u * cfg.d_model;
+}
+
+/* A sliding Inkling 2 layer with a window keeps its K / V in a private ring; every other layer is table-addressed. */
+inline bool inkling2_layer_uses_ring(const Inkling2Params &ik, uint32_t layer)
+{
+	return ik.is_swa(layer) && ik.sliding_window > 0u;
+}
+
+/* Visits of physical Inkling 2 layer `layer` per token: loop_passes inside the core, one outside it. */
+inline uint32_t inkling2_layer_visits(const Inkling2Params &ik, uint32_t layer)
+{
+	return (layer >= ik.loop_start && layer < ik.loop_end && ik.loop_passes > 1u)
+	               ? ik.loop_passes
+	               : 1u;
+}
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_MODEL_CONFIG_H */
