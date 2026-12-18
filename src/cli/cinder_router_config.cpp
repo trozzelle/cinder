@@ -551,83 +551,6 @@ int resolve_model_ref(const Diag &d, int line, const char *what, const std::stri
 
 /* ---- extra_args ----------------------------------------------------------------------------- */
 
-struct ReservedFlag {
-	const char *flag;
-	const char *key; /* dedicated config key, or nullptr when the router itself owns the flag */
-};
-
-/*
- * Flags the router must control: the ones that wire the child into the router, and the ones the
- * device pool derives its memory reservation from (a second `--mode` would let a child ignore
- * the placement the pool budgeted for).
- */
-constexpr ReservedFlag kReservedFlags[] = {
-	{"--host", nullptr},
-	{"--port", nullptr},
-	{"--port-file", nullptr},
-	{"--api-key", nullptr},
-	{"--cors-origin", nullptr},
-	{"--model", nullptr},
-	{"-m", nullptr},
-	{"--model-alias", nullptr},
-	{"--idle-release", nullptr},
-	{"--keep-awake", "[router] keep_awake"},
-	{"--no-keep-awake", "[router] keep_awake"},
-	{"--gpu-watchdog-sec", "gpu_watchdog_sec"},
-	{"--gpu-watchdog-exit", nullptr},
-	{"--no-gpu-watchdog-exit", nullptr},
-	{"--prefix-cache-disk-mb", "[router] prefix_cache_disk_mb"},
-	{"--prefix-cache-dir", "[router] prefix_cache_dir"},
-	{"--prefix-cache-disk-writes-gb", "[router] prefix_cache_disk_writes_gb"},
-	{"--kv-pool-grow", "kv_pool_grow"},
-	{"--no-kv-pool-grow", "kv_pool_grow"},
-	{"--kv-swap-ram-mb", "[router] kv_swap_ram_mb"},
-	{"--kv-swap-disk-mb", "[router] kv_swap_disk_mb"},
-	{"--kv-swap-dir", "[router] kv_swap_dir"},
-	{"--kv-swap-disk-writes-gb", "[router] kv_swap_disk_writes_gb"},
-	{"--cache-history-spacing", "cache_history_spacing"},
-	{"--mode", "mode"},
-	{"--auto-policy", "auto_policy"},
-	{"--auto-disagg", "auto_disagg"},
-	{"--no-auto-disagg", "auto_disagg"},
-	{"--context-len", "context_len"},
-	{"--context", "context_len"},
-	{"--weights", "weights"},
-	{"--lora", "loras"},
-	{"--kv-type", "kv_type"},
-	{"--kv-type-k", "kv_type_k"},
-	{"--kv-type-v", "kv_type_v"},
-	{"--max-batch-size", "max_batch_size"},
-	{"--split-layer", "split_layer"},
-	{"--expert-ratio", "expert_ratio"},
-	{"--moe-cache-gb", "moe_cache_gb"},
-	{"--moe-cache-slots", "moe_cache_slots"},
-	{"--moe-cold-tier", "moe_cold_tier"},
-	{"--first-gpu", "first_gpu"},
-	{"--second-gpu", "second_gpu"},
-	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
-	{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
-	{"--pd-min-prompt-tokens", "pd_min_prompt_tokens"},
-	{"--draft-mode", "draft_mode"},
-	{"--draft-model", "draft_model"},
-	{"--mtp-model", "mtp_model"},
-	{"--dflash2-model", "dflash2_model"},
-	{"--eagle3-model", "eagle3_model"},
-	{"--mmproj", "mmproj"},
-	{"--vision-gpu", "vision_gpu"},
-	{"--no-vision", "vision_gpu"},
-	{"--allow-image-urls", "allow_image_urls"},
-	{"--max-pdf-pages", "max_pdf_pages"},
-	{"--pdf-dpi", "pdf_dpi"},
-	{"--video-fps", "video_fps"},
-	{"--max-video-frames", "max_video_frames"},
-	{"--max-video-bytes", "max_video_bytes"},
-	{"--max-audio-bytes", "max_audio_bytes"},
-	{"--max-audio-seconds", "max_audio_seconds"},
-	{"--max-tts-chars", "max_tts_chars"},
-	{"--max-tts-seconds", "max_tts_seconds"},
-};
-
 int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out)
 {
 	const TomlValue *v = t.find("extra_args");
@@ -651,14 +574,20 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 		if (flag.rfind("-", 0u) == 0u) {
 			if (const size_t eq = flag.find('='); eq != std::string::npos)
 				flag.resize(eq);
-			for (const auto &r : kReservedFlags) {
-				if (flag != r.flag)
-					continue;
-				if (r.key) {
-					return d.fail(v->line, "extra_args must not contain '" + flag + "': set it with the '" +
-								       r.key + "' key instead");
+			const std::string_view lookup_flag = (flag == "-m")
+			                                             ? std::string_view("--model")
+			                                             : std::string_view(flag);
+			if (const EngineOptionSpec *spec = find_engine_option_spec(lookup_flag);
+			    spec && spec->router_reserved) {
+				if (!spec->router_toml_key.empty()) {
+					return d.fail(v->line,
+					              "extra_args must not contain '" + flag +
+					                      "': set it with the '" +
+					                      std::string(spec->router_toml_key) +
+					                      "' key instead");
 				}
-				return d.fail(v->line, "extra_args must not contain '" + flag + "': the router owns this flag");
+				return d.fail(v->line, "extra_args must not contain '" + flag +
+				                               "': the router owns this flag");
 			}
 		}
 		out.push_back(item.str);
@@ -666,20 +595,24 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 	/* cinder-serve only accepts two-token `--flag <value>` spellings for these options. */
 	for (size_t i = 0u; i < out.size(); ++i) {
 		const std::string &a = out[i];
-		for (const char *flag : {"--target-gpu", "--draft-gpu", "--prefill-chunk"}) {
-			const size_t n = std::strlen(flag);
-			if (a.size() > n && a.compare(0u, n, flag) == 0 && a[n] == '=') {
-				return d.fail(v->line,
-				              std::string("extra_args must use two-token '") +
-				                      flag + " <value>' form instead of '" + flag +
-				                      "=...'");
-			}
+		const size_t eq = a.find('=');
+		const std::string_view prefix = (eq != std::string::npos)
+		                                        ? std::string_view(a).substr(0u, eq)
+		                                        : std::string_view(a);
+		const EngineOptionSpec *spec = find_engine_option_spec(prefix);
+		if (!spec || !spec->two_arg_extra)
+			continue;
+		if (a.size() > spec->flag.size() && a[spec->flag.size()] == '=') {
+			return d.fail(v->line, "extra_args must use two-token '" +
+			                               std::string(spec->flag) +
+			                               " <value>' form instead of '" +
+			                               std::string(spec->flag) + "=...'");
+		}
+		if (i + 1u >= out.size()) {
+			return d.fail(v->line,
+			              "'" + a + "' in extra_args requires a following value");
 		}
 		if (a == "--target-gpu" || a == "--draft-gpu") {
-			if (i + 1u >= out.size())
-				return d.fail(v->line,
-				              "'" + a +
-				                      "' in extra_args requires a following value");
 			FitGpuChoice gpu{};
 			if (!parse_gpu_name(out[i + 1u], gpu)) {
 				return d.fail(
@@ -689,9 +622,6 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 			}
 			++i;
 		} else if (a == "--prefill-chunk") {
-			if (i + 1u >= out.size())
-				return d.fail(v->line, "'--prefill-chunk' in extra_args requires a "
-				                       "following value");
 			uint32_t chunk = 0u;
 			if (!parse_u32_str(out[i + 1u], chunk)) {
 				return d.fail(

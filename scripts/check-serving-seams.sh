@@ -58,18 +58,12 @@ TRANSPARENT_SCOPE_RE = re.compile(
 
 FN_TRAILING_QUAL_RE = re.compile(r"(?:const|volatile|final|override|noexcept|__attribute__)\b")
 
-# ADR 0004/0005 transitional allowlists (only local CLI option-validator wrappers remain until the declarative option schema lands).
+# ADR 0004/0005 transitional allowlists (all emptied upon ADR 0005 acceptance).
 THREAD_LOCAL_REPLY_ALLOWLIST: frozenset[str] = frozenset()
 
 HTTP_DUP_ALLOWLIST: frozenset[str] = frozenset()
 
-OPTION_SCHEMA_DUP_ALLOWLIST = frozenset(
-    {
-        "src/cli/cinder_bench.cpp",
-        "src/cli/cinder_calibrate.cpp",
-        "src/cli/cinder_launch.cpp",
-    }
-)
+OPTION_SCHEMA_DUP_ALLOWLIST: frozenset[str] = frozenset()
 
 ROUTER_DRAFTER_ALLOWLIST: frozenset[str] = frozenset()
 
