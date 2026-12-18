@@ -579,10 +579,8 @@ bool try_prefill_accel(const ModelFootprint &fp, const FitRequest &req, uint64_t
                        uint64_t avail_second, FitGpuChoice first_gpu, FitGpuChoice second_gpu,
                        uint64_t metal_budget, uint64_t hip_budget, FitPlan &out)
 {
-	if (fp.n_layers < 2u || fp.arch == ArchKind::Inkling2Loop || fp.arch == ArchKind::Whisper ||
-	    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
-	    fp.arch == ArchKind::Kokoro || fp.bidirectional || avail_first == 0u ||
-	    avail_second == 0u)
+	if (fp.n_layers < 2u || !arch_descriptor(fp.arch).supports_prefill_accel ||
+	    fp.bidirectional || avail_first == 0u || avail_second == 0u)
 		return false;
 	const uint32_t fixed_split =
 		(req.mode_explicit && req.split_layer > 0u) ? req.split_layer : 0u;
@@ -698,10 +696,7 @@ constexpr double kAutoDisaggMinComputeRatio = 1.15;
 
 bool disagg_eligible(const ModelFootprint &fp)
 {
-	return fp.n_layers >= 2u && !fp.bidirectional && fp.arch != ArchKind::Inkling2Loop &&
-	       fp.arch != ArchKind::Whisper && fp.arch != ArchKind::Parakeet &&
-	       fp.arch != ArchKind::Qwen3Tts && fp.arch != ArchKind::Kokoro &&
-	       fp.arch != ArchKind::OrpheusTts;
+	return fp.n_layers >= 2u && !fp.bidirectional && arch_descriptor(fp.arch).supports_disagg;
 }
 
 void resolve_disagg_roles(const FitRequest &req, FitGpuChoice &prefill_gpu,
@@ -864,11 +859,8 @@ bool try_auto_disagg(const ModelFootprint &fp, const HardwareProfile &hw, const 
 bool moe_cache_eligible(const ModelFootprint &fp)
 {
 	if (!fp.is_moe || !fp.moe_cache_supported || fp.n_experts <= 1u ||
-	    fp.routed_expert_bytes == 0u || fp.bidirectional || fp.arch == ArchKind::Inkling2Loop ||
-	    fp.arch == ArchKind::Glm5Next || fp.arch == ArchKind::Qwen4Exp ||
-	    fp.arch == ArchKind::NemotronH || fp.arch == ArchKind::Whisper ||
-	    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
-	    fp.arch == ArchKind::Kokoro || fp.arch == ArchKind::OrpheusTts)
+	    fp.routed_expert_bytes == 0u || fp.bidirectional ||
+	    !arch_descriptor(fp.arch).supports_moe_cache)
 		return false;
 	if (!fp.per_layer_routed_expert_bytes.empty() && fp.moe_layer_count == 0u)
 		return false;
@@ -1678,61 +1670,7 @@ const char *fit_gpu_choice_name(FitGpuChoice g)
 
 const char *fit_arch_name(ArchKind a)
 {
-	switch (a) {
-	case ArchKind::Llama:        return "llama";
-	case ArchKind::Qwen2:        return "qwen2";
-	case ArchKind::Qwen3:        return "qwen3";
-	case ArchKind::Qwen35:       return "qwen35";
-	case ArchKind::Qwen35Moe:    return "qwen35moe";
-	case ArchKind::Qwen4Exp:     return "qwen4exp";
-	case ArchKind::Inkling2Loop: return "inkling2_loop";
-	case ArchKind::DeepSeekMla:  return "deepseek2";
-	case ArchKind::Glm5Next:     return "glm5_next";
-	case ArchKind::Mistral:
-		return "mistral";
-	case ArchKind::Gemma:
-		return "gemma";
-	case ArchKind::Bert:
-		return "bert";
-	case ArchKind::ModernBert:
-		return "modernbert";
-	case ArchKind::Gemma3:
-		return "gemma3";
-	case ArchKind::Phi3:
-		return "phi3";
-	case ArchKind::GptOss:
-		return "gpt-oss";
-	case ArchKind::Whisper:
-		return "whisper";
-	case ArchKind::Llama4:
-		return "llama4";
-	case ArchKind::Gemma4:
-		return "gemma4";
-	case ArchKind::Qwen3Tts:
-		return "qwen3_tts";
-	case ArchKind::MiniMaxM2:
-		return "minimax_m2";
-	case ArchKind::Cohere:
-		return "cohere";
-	case ArchKind::Kokoro:
-		return "kokoro";
-	case ArchKind::OrpheusTts:
-		return "orpheus_tts";
-	case ArchKind::Parakeet:
-		return "parakeet";
-	case ArchKind::NemotronH:
-		return "nemotron_h";
-	case ArchKind::Lfm2:
-		return "lfm2";
-	case ArchKind::GraniteHybrid:
-		return "granitehybrid";
-	case ArchKind::Bamba:
-		return "bamba";
-	case ArchKind::Gemma3n:
-		return "gemma3n";
-	}
-
-	return "unknown";
+	return arch_descriptor(a).canonical_name.data();
 }
 
 float fit_resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
@@ -2133,9 +2071,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 			return fail(
 				"explicit single-cuda: CUDA fit planning is unsupported on macOS");
 		}
-		if (fp.bidirectional || fp.arch == ArchKind::Whisper ||
-		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
-		    fp.arch == ArchKind::Kokoro) {
+		if (fp.bidirectional || !arch_descriptor(fp.arch).supports_dual_gpu) {
 			const char *kind = "bidirectional encoder models";
 			if (fp.arch == ArchKind::Whisper)
 				kind = "Whisper speech-to-text models";
@@ -2347,9 +2283,8 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 	}
 
 	auto try_dual = [&]() -> bool {
-		if (!hw.hip_available || fp.bidirectional || fp.arch == ArchKind::Whisper ||
-		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
-		    fp.arch == ArchKind::Kokoro)
+		if (!hw.hip_available || fp.bidirectional ||
+		    !arch_descriptor(fp.arch).supports_dual_gpu)
 			return false;
 
 		if (fp.is_moe && fp.routed_expert_bytes > 0u &&

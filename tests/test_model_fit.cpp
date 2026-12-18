@@ -1457,7 +1457,7 @@ void test_auto_disagg_and_prefill_first()
 void test_layer_split_asymmetric_swa_full_pricing()
 {
 	ModelConfig cfg{};
-	cfg.arch = ArchKind::Gemma3;
+	cfg.arch = ArchKind::Gemma;
 	cfg.n_layers = 12u;
 	cfg.d_model = 2048u;
 	cfg.n_heads = 16u;
@@ -1628,6 +1628,150 @@ void test_audio_vlm_single_hip_charges_hip()
 	std::printf("  [PASS] SingleHip Audio-VLM placement charges HIP (not Metal)\n");
 }
 
+void test_arch_descriptors()
+{
+	static_assert(kArchDescriptors.size() == 30u);
+
+	struct ExpectedArch {
+		ArchKind arch;
+		const char *name;
+	};
+	const ExpectedArch kExpectedNames[] = {
+		{ArchKind::Llama, "llama"},
+		{ArchKind::Qwen2, "qwen2"},
+		{ArchKind::Qwen3, "qwen3"},
+		{ArchKind::Qwen35, "qwen35"},
+		{ArchKind::Qwen35Moe, "qwen35moe"},
+		{ArchKind::Qwen4Exp, "qwen4exp"},
+		{ArchKind::Inkling2Loop, "inkling2_loop"},
+		{ArchKind::DeepSeekMla, "deepseek2"},
+		{ArchKind::Glm5Next, "glm5_next"},
+		{ArchKind::Mistral, "mistral"},
+		{ArchKind::Gemma, "gemma"},
+		{ArchKind::Bert, "bert"},
+		{ArchKind::ModernBert, "modernbert"},
+		{ArchKind::Gemma3, "gemma3"},
+		{ArchKind::Phi3, "phi3"},
+		{ArchKind::GptOss, "gpt-oss"},
+		{ArchKind::Whisper, "whisper"},
+		{ArchKind::Llama4, "llama4"},
+		{ArchKind::Gemma4, "gemma4"},
+		{ArchKind::Qwen3Tts, "qwen3_tts"},
+		{ArchKind::MiniMaxM2, "minimax_m2"},
+		{ArchKind::Cohere, "cohere"},
+		{ArchKind::Parakeet, "parakeet"},
+		{ArchKind::Kokoro, "kokoro"},
+		{ArchKind::OrpheusTts, "orpheus_tts"},
+		{ArchKind::NemotronH, "nemotron_h"},
+		{ArchKind::Lfm2, "lfm2"},
+		{ArchKind::GraniteHybrid, "granitehybrid"},
+		{ArchKind::Bamba, "bamba"},
+		{ArchKind::Gemma3n, "gemma3n"},
+	};
+	assert(sizeof(kExpectedNames) / sizeof(kExpectedNames[0]) == kArchDescriptors.size());
+
+	for (size_t i = 0u; i < kArchDescriptors.size(); ++i) {
+		const ArchKind a = static_cast<ArchKind>(i);
+		const ArchDescriptor &d = arch_descriptor(a);
+		assert(d.arch == a);
+		assert(kExpectedNames[i].arch == a);
+		assert(d.canonical_name == kExpectedNames[i].name);
+		assert(std::strcmp(fit_arch_name(a), kExpectedNames[i].name) == 0);
+
+		const bool exp_modality = (a == ArchKind::Whisper || a == ArchKind::Parakeet ||
+		                           a == ArchKind::Qwen3Tts || a == ArchKind::Kokoro);
+		const bool exp_bidir =
+			(a == ArchKind::Bert || a == ArchKind::ModernBert || a == ArchKind::Gemma3);
+		const bool exp_dual = !exp_modality && !exp_bidir;
+		const bool exp_prefill_accel = exp_dual && a != ArchKind::Inkling2Loop;
+		const bool exp_disagg = exp_prefill_accel && a != ArchKind::OrpheusTts;
+		const bool exp_moe_cache = exp_disagg && a != ArchKind::Glm5Next &&
+		                           a != ArchKind::Qwen4Exp && a != ArchKind::NemotronH;
+
+		assert(d.is_modality == exp_modality);
+		assert(d.is_bidirectional_arch == exp_bidir);
+		assert(d.supports_dual_gpu == exp_dual);
+		assert(d.supports_prefill_accel == exp_prefill_accel);
+		assert(d.supports_disagg == exp_disagg);
+		assert(d.supports_moe_cache == exp_moe_cache);
+	}
+
+	const ArchDescriptor &unk = arch_descriptor(static_cast<ArchKind>(999u));
+	assert(unk.canonical_name == "unknown");
+	assert(!unk.is_modality && !unk.is_bidirectional_arch && !unk.supports_dual_gpu &&
+	       !unk.supports_disagg && !unk.supports_prefill_accel && !unk.supports_moe_cache);
+	assert(std::strcmp(fit_arch_name(static_cast<ArchKind>(999u)), "unknown") == 0);
+
+	/* End-to-end fit gating matches descriptor flags. */
+	const HardwareProfile hw = make_mac64_r9700(/*hip_online=*/true);
+	for (ArchKind a :
+	     {ArchKind::Bert, ArchKind::ModernBert, ArchKind::Gemma3, ArchKind::Whisper,
+	      ArchKind::Parakeet, ArchKind::Qwen3Tts, ArchKind::Kokoro}) {
+		ModelFootprint fp = make_dense(/*weight_gib=*/4u, /*layers=*/12u);
+		fp.arch = a;
+		fp.bidirectional = false;
+		FitRequest req;
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::LayerSplit;
+		const FitPlan p = plan_model_fit(fp, hw, req);
+		assert(!p.fits);
+		assert(p.reason.find("support only single-cpu, single-metal, and single-hip") !=
+		       std::string::npos);
+	}
+
+	{
+		ModelFootprint fp = make_dense(/*weight_gib=*/28u, /*layers=*/32u);
+		fp.arch = ArchKind::Inkling2Loop;
+		FitRequest req;
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::PrefillAccel;
+		assert(!plan_model_fit(fp, hw, req).fits);
+
+		req.explicit_mode = FitExecMode::LayerSplit;
+		assert(plan_model_fit(fp, hw, req).fits);
+	}
+
+	{
+		ModelFootprint fp = make_dense(/*weight_gib=*/8u, /*layers=*/32u);
+		fp.arch = ArchKind::OrpheusTts;
+		FitRequest req;
+		req.policy = AutoPolicy::HipFirst;
+		req.allow_auto_disagg = true;
+		req.max_batch_size = 4u;
+		req.calibration.valid = true;
+		req.calibration.hip_peak_gflops = 45000.0;
+		req.calibration.metal_peak_gflops = 20000.0;
+		req.calibration.hip_vram_bw_gbps = 800.0;
+		req.calibration.metal_mem_bw_gbps = 600.0;
+		const FitPlan auto_p = plan_model_fit(fp, hw, req);
+		assert(auto_p.fits);
+		assert(auto_p.chosen_mode != FitExecMode::PrefillDecode &&
+		       auto_p.chosen_mode != FitExecMode::PrefillAccel);
+
+		ModelFootprint small_fp = make_dense(/*weight_gib=*/4u, /*layers=*/16u);
+		small_fp.arch = ArchKind::OrpheusTts;
+		FitRequest pa_req;
+		pa_req.mode_explicit = true;
+		pa_req.explicit_mode = FitExecMode::PrefillAccel;
+		pa_req.requested_context_len = 2048u;
+		assert(plan_model_fit(small_fp, hw, pa_req).fits);
+	}
+
+	for (ArchKind a : {ArchKind::Glm5Next, ArchKind::Qwen4Exp, ArchKind::NemotronH,
+	                   ArchKind::OrpheusTts, ArchKind::Inkling2Loop}) {
+		ModelFootprint fp = make_moe(/*trunk_gib=*/10u, /*exp_gib=*/60u, /*layers=*/32u);
+		fp.arch = a;
+		fp.moe_cache_supported = true;
+		FitRequest req;
+		req.moe_cache_gb = 16.0f;
+		req.requested_context_len = 2048u;
+		const FitPlan p = plan_model_fit(fp, hw, req);
+		assert(!p.fits);
+	}
+
+	std::printf("  [PASS] Declarative ArchDescriptor table and capability gating\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1645,6 +1789,7 @@ int main()
 	test_auto_disagg_and_prefill_first();
 	test_layer_split_asymmetric_swa_full_pricing();
 	test_audio_vlm_single_hip_charges_hip();
+	test_arch_descriptors();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

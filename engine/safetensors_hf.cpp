@@ -8,12 +8,16 @@
 
 #include "safetensors_hf.h"
 #include "encoder_model.h"
+#include "ggml_dequant.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits>
 #include <set>
 #include <string_view>
 #include <sys/mman.h>
@@ -49,6 +53,59 @@ bool is_safe_relative_filename(const std::string &name)
 bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
 {
 	return !__builtin_mul_overflow(a, b, &out);
+}
+
+bool checked_mul_size(size_t a, size_t b, size_t &out)
+{
+	return !__builtin_mul_overflow(a, b, &out);
+}
+
+float read_scalar_f32(const uint8_t *p, PlaneDtype dt, size_t idx)
+{
+	if (dt == PlaneDtype::F32) {
+		float v = 0.0f;
+		std::memcpy(&v, p + idx * 4u, 4u);
+		return v;
+	}
+	if (dt == PlaneDtype::F16)
+		return f16_to_f32(read_u16_le(p + idx * 2u));
+	if (dt == PlaneDtype::BF16)
+		return bf16_to_f32(read_u16_le(p + idx * 2u));
+	return 0.0f;
+}
+
+bool is_1d_ssm_cast_tensor(const std::string &canon)
+{
+	return ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight") ||
+	       ends_with(canon, ".ssm_d") || ends_with(canon, ".ssm_conv1d.bias") ||
+	       ends_with(canon, ".shortconv.conv.bias");
+}
+
+int set_f32_1d_view(const SafetensorsTensorEntry &entry, const std::string &canon,
+                    SfCommonTransform kind, const char *label, SfCommonTransform &out_kind,
+                    TensorView &out_tv, std::string *err)
+{
+	if (entry.shape.size() != 1u) {
+		set_err(err,
+		        std::string("unexpected ") + label + " rank on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	uint64_t nb = 0u;
+	if (!checked_mul_u64(entry.shape[0], 4u, nb) ||
+	    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+		set_err(err,
+		        std::string(label) + " byte size overflow on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	out_kind = kind;
+	out_tv = TensorView{};
+	out_tv.name = canon;
+	out_tv.type = GgmlType::F32;
+	out_tv.ndims = 1u;
+	out_tv.dims[0] = entry.shape[0];
+	out_tv.nbytes = static_cast<size_t>(nb);
+	out_tv.data = entry.data;
+	return 0;
 }
 
 } /* namespace */
@@ -383,6 +440,237 @@ int SafetensorsHfArchive::load_tokenizer(Tokenizer &tok, std::string *err) const
 		return -EINVAL;
 	}
 	return hf_load_tokenizer_from_dir(dir_path_, tok, err);
+}
+
+int sf_apply_f32_transform(const SafetensorsHfArchive &archive, const SafetensorsTensorEntry &entry,
+                           SfCommonTransform kind, std::vector<uint8_t> &out, std::string *err)
+{
+	(void)archive;
+	if (kind != SfCommonTransform::NormAddOneF32 && kind != SfCommonTransform::NegExpF32 &&
+	    kind != SfCommonTransform::CastF32) {
+		set_err(err, "invalid F32 transform kind on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	if (!plane_dtype_is_float(entry.dtype)) {
+		set_err(err,
+		        "unsupported non-float dtype for transform on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	const size_t eb = plane_dtype_bytes(entry.dtype);
+	if (eb == 0u || (entry.nbytes % eb) != 0u) {
+		set_err(err,
+		        "misaligned tensor byte size for transform on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	if (entry.nbytes > 0u && !entry.data) {
+		set_err(err, "null tensor data pointer for transform on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	const size_t n = entry.nbytes / eb;
+	size_t out_bytes = 0u;
+	if (!checked_mul_size(n, sizeof(float), out_bytes)) {
+		set_err(err, "transformed byte size overflow on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	out.resize(out_bytes);
+	for (size_t i = 0u; i < n; i++) {
+		float v = read_scalar_f32(entry.data, entry.dtype, i);
+		if (kind == SfCommonTransform::NormAddOneF32)
+			v += 1.0f;
+		else if (kind == SfCommonTransform::NegExpF32)
+			v = -std::exp(v);
+		std::memcpy(out.data() + i * sizeof(float), &v, sizeof(float));
+	}
+	return 0;
+}
+
+int sf_materialize_direct(const SafetensorsHfArchive &archive, const SafetensorsTensorEntry &entry,
+                          const TensorView &tv, std::vector<uint8_t> &out, std::string *err)
+{
+	(void)archive;
+	if (entry.nbytes > 0u && !entry.data) {
+		set_err(err, "null tensor data pointer for direct materialization on '" +
+		                     entry.raw_name + "'");
+		return -EINVAL;
+	}
+	if (tv.nbytes != entry.nbytes) {
+		set_err(err, "byte size mismatch for direct materialization on '" + entry.raw_name +
+		                     "'");
+		return -EINVAL;
+	}
+	if (tv.type != GgmlType::Unknown) {
+		const bool dtype_match =
+			(tv.type == GgmlType::F32 && entry.dtype == PlaneDtype::F32) ||
+			(tv.type == GgmlType::F16 && entry.dtype == PlaneDtype::F16) ||
+			(tv.type == GgmlType::BF16 && entry.dtype == PlaneDtype::BF16);
+		if (!dtype_match) {
+			set_err(err, "dtype mismatch for direct materialization on '" +
+			                     entry.raw_name + "'");
+			return -EINVAL;
+		}
+	}
+	out.resize(entry.nbytes);
+	if (entry.nbytes > 0u)
+		std::memcpy(out.data(), entry.data, entry.nbytes);
+	return 0;
+}
+
+int sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::string &canon,
+                                          const SafetensorsTensorEntry &entry,
+                                          SfCommonTransform &out_kind, TensorView &out_tv,
+                                          std::string *err)
+{
+	const bool is_ssm_a = ends_with(canon, ".ssm_a");
+	const bool is_conv1d = ends_with(canon, ".ssm_conv1d.weight") ||
+	                       ends_with(canon, ".shortconv.conv.weight");
+	const bool is_zero_norm = hf_is_zero_centered_norm(cfg.arch, canon);
+	const bool is_ssm_1d = is_1d_ssm_cast_tensor(canon);
+
+	if ((is_ssm_a || is_conv1d || is_zero_norm || is_ssm_1d) &&
+	    !plane_dtype_is_float(entry.dtype)) {
+		set_err(err, "unsupported non-float dtype on transformed tensor '" +
+		                     entry.raw_name + "'");
+		return -EINVAL;
+	}
+
+	if (is_ssm_a) {
+		return set_f32_1d_view(entry, canon, SfCommonTransform::NegExpF32, "ssm_a",
+		                       out_kind, out_tv, err);
+	}
+	if (is_conv1d) {
+		if (entry.shape.size() < 2u || entry.shape.size() > 3u) {
+			set_err(err, "unexpected conv1d shape on '" + entry.raw_name + "'");
+			return -EINVAL;
+		}
+		const uint64_t C = entry.shape[0];
+		uint64_t K = 0u;
+		if (entry.shape.size() == 3u) {
+			if (entry.shape[1] == 1u) {
+				K = entry.shape[2];
+			} else if (entry.shape[2] == 1u) {
+				K = entry.shape[1];
+			} else {
+				set_err(err, "3D conv1d weight must have a singleton dim on '" +
+				                     entry.raw_name + "'");
+				return -EINVAL;
+			}
+		} else {
+			K = entry.shape[1];
+		}
+		uint64_t kc = 0u, nb = 0u;
+		if (!checked_mul_u64(K, C, kc) || !checked_mul_u64(kc, 4u, nb) ||
+		    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+			set_err(err, "conv1d byte size overflow on '" + entry.raw_name + "'");
+			return -EINVAL;
+		}
+		out_kind = SfCommonTransform::CastF32;
+		out_tv = TensorView{};
+		out_tv.name = canon;
+		out_tv.type = GgmlType::F32;
+		out_tv.ndims = 2u;
+		out_tv.dims[0] = K;
+		out_tv.dims[1] = C;
+		out_tv.nbytes = static_cast<size_t>(nb);
+		out_tv.data = entry.data;
+		return 0;
+	}
+	if (is_zero_norm) {
+		return set_f32_1d_view(entry, canon, SfCommonTransform::NormAddOneF32, "RMSNorm",
+		                       out_kind, out_tv, err);
+	}
+	if (is_ssm_1d) {
+		return set_f32_1d_view(entry, canon, SfCommonTransform::CastF32, "1D SSM tensor",
+		                       out_kind, out_tv, err);
+	}
+
+	GgmlType gt = GgmlType::Unknown;
+	if (entry.dtype == PlaneDtype::F32)
+		gt = GgmlType::F32;
+	else if (entry.dtype == PlaneDtype::F16)
+		gt = GgmlType::F16;
+	else if (entry.dtype == PlaneDtype::BF16)
+		gt = GgmlType::BF16;
+	else {
+		set_err(err, "unsupported unquantized dtype on '" + entry.raw_name + "'");
+		return -ENOTSUP;
+	}
+
+	out_kind = SfCommonTransform::Direct;
+	out_tv = TensorView{};
+	out_tv.name = canon;
+	out_tv.type = gt;
+	if (canon == "vision.patch_embed.weight" && entry.shape.size() > 2u) {
+		/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. */
+		uint64_t in_flat = 1u;
+		for (size_t i = 1u; i < entry.shape.size(); i++) {
+			if (!checked_mul_u64(in_flat, entry.shape[i], in_flat)) {
+				set_err(err, "vision.patch_embed.weight dim overflow on '" +
+				                     entry.raw_name + "'");
+				return -EINVAL;
+			}
+		}
+		out_tv.ndims = 2u;
+		out_tv.dims[0] = in_flat;
+		out_tv.dims[1] = entry.shape[0];
+	} else if (canon == "vision.pos_embed.weight" && entry.shape.size() == 3u) {
+		uint64_t rows = 0u;
+		if (!checked_mul_u64(entry.shape[0], entry.shape[1], rows)) {
+			set_err(err,
+			        "vision.pos_embed.weight dim overflow on '" + entry.raw_name + "'");
+			return -EINVAL;
+		}
+		out_tv.ndims = 2u;
+		out_tv.dims[0] = entry.shape[2];
+		out_tv.dims[1] = rows;
+	} else if (entry.shape.empty() && entry.nbytes > 0u) {
+		out_tv.ndims = 1u;
+		out_tv.dims[0] = 1u;
+	} else {
+		out_tv.ndims = static_cast<uint32_t>(std::min<size_t>(entry.shape.size(), 4u));
+		for (uint32_t i = 0u; i < out_tv.ndims; i++)
+			out_tv.dims[i] = entry.shape[out_tv.ndims - 1u - i];
+	}
+	out_tv.data = entry.data;
+	out_tv.nbytes = entry.nbytes;
+	out_tv.bundle = weight_bundle_from_tensor_view(out_tv);
+	return 0;
+}
+
+int sf_concat_stacked_experts_bytes(const std::vector<std::vector<uint8_t>> &slices,
+                                    std::vector<uint8_t> &out, std::string *err)
+{
+	if (slices.empty()) {
+		out.clear();
+		set_err(err, "empty stacked expert slice list");
+		return -EINVAL;
+	}
+	size_t total = 0u;
+	bool aliased = false;
+	for (const auto &s : slices) {
+		if (&s == &out)
+			aliased = true;
+		if (__builtin_add_overflow(total, s.size(), &total)) {
+			set_err(err, "stacked expert byte size overflow");
+			return -EINVAL;
+		}
+	}
+	if (aliased) {
+		std::vector<uint8_t> buf;
+		buf.reserve(total);
+		for (const auto &s : slices) {
+			if (!s.empty())
+				buf.insert(buf.end(), s.begin(), s.end());
+		}
+		out = std::move(buf);
+		return 0;
+	}
+	out.clear();
+	out.reserve(total);
+	for (const auto &s : slices) {
+		if (!s.empty())
+			out.insert(out.end(), s.begin(), s.end());
+	}
+	return 0;
 }
 
 } /* namespace cinder */
