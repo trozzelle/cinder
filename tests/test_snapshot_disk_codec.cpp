@@ -166,6 +166,18 @@ void test_codec_helpers_and_6buf_roundtrip_and_cancel()
 	CHECK(ensure_private_dir(sym_dir, &err, "test dir") == -ELOOP,
 	      "ensure_private_dir rejects symlink");
 
+	/* Trailing-slash symlink must also return -ELOOP without chmodding target dir. */
+	const std::string wide_target = tmp.path() + "/wide_target";
+	CHECK(::mkdir(wide_target.c_str(), 0755) == 0, "mkdir wide_target");
+	CHECK(::chmod(wide_target.c_str(), 0755) == 0, "chmod 0755 wide_target");
+	const std::string wide_sym = tmp.path() + "/wide_symlink";
+	CHECK(::symlink(wide_target.c_str(), wide_sym.c_str()) == 0, "create wide_symlink");
+	CHECK(ensure_private_dir(wide_sym + "/", &err, "test dir") == -ELOOP,
+	      "ensure_private_dir rejects trailing-slash symlink");
+	struct stat wst = {};
+	CHECK(::lstat(wide_target.c_str(), &wst) == 0 && (wst.st_mode & 0777) == 0755,
+	      "trailing-slash symlink target dir mode untouched");
+
 	const OwnedSnapBuffers pri = make_buffers(11u, 19u * 1024u + 13u, 257u, 777u);
 	const OwnedSnapBuffers sec = make_buffers(29u, 13u * 1024u + 7u, 91u, 333u);
 	const SnapshotPayloadView pri_view = pri.view();

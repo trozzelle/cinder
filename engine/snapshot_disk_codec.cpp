@@ -167,13 +167,14 @@ int mkdir_parents(const std::string &path, mode_t mode, std::string *err)
 		set_err(err, "directory path is empty");
 		return -EINVAL;
 	}
-	size_t pos = (path[0] == '/') ? 1u : 0u;
-	while ((pos = path.find('/', pos)) != std::string::npos) {
-		const std::string sub = path.substr(0u, pos);
+	const std::string clean = strip_trailing_slashes(path);
+	size_t pos = (clean[0] == '/') ? 1u : 0u;
+	while ((pos = clean.find('/', pos)) != std::string::npos) {
+		const std::string sub = clean.substr(0u, pos);
 		if (!sub.empty()) {
 			if (::mkdir(sub.c_str(), mode) != 0 && errno != EEXIST) {
 				const int e = errno;
-				set_err(err, "failed to create parent directory for '" + path +
+				set_err(err, "failed to create parent directory for '" + clean +
 				                     "': " + std::strerror(e));
 				return -e;
 			}
@@ -190,36 +191,37 @@ int ensure_private_dir(const std::string &path, std::string *err, const char *la
 		set_err(err, dir_label + " path is empty");
 		return -EINVAL;
 	}
-	if (int rc = mkdir_parents(path, 0700, err); rc != 0)
+	const std::string clean = strip_trailing_slashes(path);
+	if (int rc = mkdir_parents(clean, 0700, err); rc != 0)
 		return rc;
-	if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
+	if (::mkdir(clean.c_str(), 0700) != 0 && errno != EEXIST) {
 		const int e = errno;
 		set_err(err,
-		        "failed to create " + dir_label + " '" + path + "': " + std::strerror(e));
+		        "failed to create " + dir_label + " '" + clean + "': " + std::strerror(e));
 		return -e;
 	}
 	struct stat st{};
-	if (::lstat(path.c_str(), &st) != 0) {
+	if (::lstat(clean.c_str(), &st) != 0) {
 		const int e = errno;
-		set_err(err, "lstat failed on '" + path + "': " + std::strerror(e));
+		set_err(err, "lstat failed on '" + clean + "': " + std::strerror(e));
 		return -e;
 	}
 	if (S_ISLNK(st.st_mode)) {
-		set_err(err, dir_label + " '" + path + "' must not be a symlink");
+		set_err(err, dir_label + " '" + clean + "' must not be a symlink");
 		return -ELOOP;
 	}
 	if (!S_ISDIR(st.st_mode)) {
-		set_err(err, dir_label + " path '" + path + "' is not a directory");
+		set_err(err, dir_label + " path '" + clean + "' is not a directory");
 		return -ENOTDIR;
 	}
 	if (st.st_uid != ::geteuid()) {
-		set_err(err, dir_label + " '" + path + "' is not owned by the current user");
+		set_err(err, dir_label + " '" + clean + "' is not owned by the current user");
 		return -EACCES;
 	}
 	if ((st.st_mode & 0777) != 0700) {
-		if (::chmod(path.c_str(), 0700) != 0) {
+		if (::chmod(clean.c_str(), 0700) != 0) {
 			const int e = errno;
-			set_err(err, "chmod 0700 failed on '" + path + "': " + std::strerror(e));
+			set_err(err, "chmod 0700 failed on '" + clean + "': " + std::strerror(e));
 			return -e;
 		}
 	}
