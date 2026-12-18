@@ -10,6 +10,7 @@
 
 #include "cli/cinder_models.h"
 #include "cli/cinder_toml.h"
+#include "engine_options.h"
 #include "net_socket.h"
 #include "lora.h"
 #include "tts_config.h"
@@ -310,30 +311,12 @@ bool parse_mode_name(const std::string &s, bool &is_auto, FitExecMode &m)
 		is_auto = true;
 		return true;
 	}
-	if (s == "single-cpu" || s == "cpu")     { m = FitExecMode::SingleCpu;     return true; }
-	if (s == "single-metal" || s == "metal") { m = FitExecMode::SingleMetal;   return true; }
-	if (s == "single-hip" || s == "hip")     { m = FitExecMode::SingleHip;     return true; }
-	if (s == "layer-split")                  { m = FitExecMode::LayerSplit;    return true; }
-	if (s == "expert-split")                 { m = FitExecMode::ExpertSplit;   return true; }
-	if (s == "speculative")                  { m = FitExecMode::Speculative;   return true; }
-	if (s == "prefill-decode")               { m = FitExecMode::PrefillDecode; return true; }
-	if (s == "prefill-accel") {
-		m = FitExecMode::PrefillAccel;
-		return true;
-	}
-	return false;
+	return cinder::parse_exec_mode(s, m) && m != ExecMode::SingleCuda;
 }
 
 bool parse_kv_name(const std::string &s, KvCacheType &out)
 {
-	if (s == "f16")                   { out = KvCacheType::F16;     return true; }
-	if (s == "bf16")                  { out = KvCacheType::BF16;    return true; }
-	if (s == "f8_e4m3" || s == "fp8") { out = KvCacheType::F8_E4M3; return true; }
-	if (s == "q8_0")                  { out = KvCacheType::Q8_0;    return true; }
-	if (s == "q4_0")                  { out = KvCacheType::Q4_0;    return true; }
-	if (s == "tq4")                   { out = KvCacheType::TQ4;     return true; }
-	if (s == "tq3")                   { out = KvCacheType::TQ3;     return true; }
-	return false;
+	return cinder::parse_kv_cache_type(s, out);
 }
 
 bool parse_gpu_name(const std::string &s, FitGpuChoice &out)
@@ -357,11 +340,15 @@ bool parse_u32_str(const std::string &s, uint32_t &out)
 	return true;
 }
 
-bool parse_auto_policy_name(const std::string &s, AutoPolicy &out) { return parse_auto_policy(s, out); }
+bool parse_auto_policy_name(const std::string &s, AutoPolicy &out)
+{
+	return cinder::parse_auto_policy_name(s, out);
+}
 
 bool parse_draft_mode_name(const std::string &s, std::string &out)
 {
-	if (s != "external" && s != "mtp" && s != "dflash2" && s != "eagle3")
+	DraftMode dm{};
+	if (!cinder::parse_draft_mode_name(s, dm) || dm == DraftMode::Ngram)
 		return false;
 	out = s;
 	return true;

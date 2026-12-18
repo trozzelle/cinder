@@ -920,7 +920,7 @@ int main(int argc, char **argv)
 							             reason.c_str());
 							return 1;
 						}
-						chosen = static_cast<ExecMode>(plan.chosen_mode);
+						chosen = plan.chosen_mode;
 					}
 					std::unique_ptr<SttEngine> stt_eng;
 					if (scfg.is_parakeet()) {
@@ -1250,7 +1250,7 @@ int main(int argc, char **argv)
 							             reason.c_str());
 							return 1;
 						}
-						chosen = static_cast<ExecMode>(plan.chosen_mode);
+						chosen = plan.chosen_mode;
 						return 0;
 					};
 

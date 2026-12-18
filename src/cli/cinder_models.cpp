@@ -5,6 +5,7 @@
 #include "cli/cinder_models.h"
 #include "json.h"
 #include "cli/cinder_daemon_check.h"
+#include "engine_options.h"
 #include "model_fit.h"
 
 #include <algorithm>
@@ -2282,21 +2283,6 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 	if (const char *ep = std::getenv("CINDER_AUTO_POLICY"); ep && ep[0] != '\0')
 		(void)cinder::parse_auto_policy(ep, freq.policy);
 
-	auto parse_fit_mode = [](std::string_view s, cinder::FitExecMode &out) -> bool {
-		if (s == "single-cpu" || s == "cpu")     { out = cinder::FitExecMode::SingleCpu; return true; }
-		if (s == "single-metal" || s == "metal") { out = cinder::FitExecMode::SingleMetal; return true; }
-		if (s == "single-hip" || s == "hip")     { out = cinder::FitExecMode::SingleHip; return true; }
-		if (s == "layer-split")                  { out = cinder::FitExecMode::LayerSplit; return true; }
-		if (s == "expert-split")                 { out = cinder::FitExecMode::ExpertSplit; return true; }
-		if (s == "speculative")                  { out = cinder::FitExecMode::Speculative; return true; }
-		if (s == "prefill-decode")               { out = cinder::FitExecMode::PrefillDecode; return true; }
-		if (s == "prefill-accel") {
-			out = cinder::FitExecMode::PrefillAccel;
-			return true;
-		}
-		return false;
-	};
-
 	for (size_t i = 0u; i < args.size(); ++i) {
 		const std::string &a = args[i];
 		if (a == "-h" || a == "--help") {
@@ -2315,7 +2301,7 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 			const std::string &m = args[++i];
 			if (m == "auto") {
 				freq.mode_explicit = false;
-			} else if (parse_fit_mode(m, freq.explicit_mode)) {
+			} else if (cinder::parse_exec_mode(m, freq.explicit_mode)) {
 				freq.mode_explicit = true;
 			} else {
 				std::fprintf(stderr, "cinder info: invalid --mode '%s'\n", m.c_str());
@@ -2346,14 +2332,7 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		} else if (a == "--kv-type" && i + 1u < args.size()) {
 			const std::string &v = args[++i];
 			cinder::KvCacheType kv{};
-			if (v == "f16")                          kv = cinder::KvCacheType::F16;
-			else if (v == "bf16")                    kv = cinder::KvCacheType::BF16;
-			else if (v == "f8_e4m3" || v == "fp8")   kv = cinder::KvCacheType::F8_E4M3;
-			else if (v == "q8_0")                    kv = cinder::KvCacheType::Q8_0;
-			else if (v == "q4_0")                    kv = cinder::KvCacheType::Q4_0;
-			else if (v == "tq4")                     kv = cinder::KvCacheType::TQ4;
-			else if (v == "tq3")                     kv = cinder::KvCacheType::TQ3;
-			else {
+			if (!cinder::parse_kv_cache_type(v, kv)) {
 				std::fprintf(stderr, "cinder info: invalid --kv-type '%s'\n", v.c_str());
 				return 2;
 			}

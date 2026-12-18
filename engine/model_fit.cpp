@@ -1558,56 +1558,17 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 
 bool parse_auto_policy(std::string_view s, AutoPolicy &out)
 {
-	if (s == "hip-first" || s == "egpu-first") {
-		out = AutoPolicy::HipFirst;
-		return true;
-	}
-	if (s == "metal-first") {
-		out = AutoPolicy::MetalFirst;
-		return true;
-	}
-	if (s == "unified-first") {
-		out = AutoPolicy::UnifiedFirst;
-		return true;
-	}
-	if (s == "metal-only") {
-		out = AutoPolicy::MetalOnly;
-		return true;
-	}
-	if (s == "prefill-first") {
-		out = AutoPolicy::PrefillFirst;
-		return true;
-	}
-	return false;
+	return parse_auto_policy_name(s, out);
 }
 
 const char *auto_policy_name(AutoPolicy p)
 {
-	switch (p) {
-	case AutoPolicy::HipFirst:     return "hip-first";
-	case AutoPolicy::MetalFirst:   return "metal-first";
-	case AutoPolicy::UnifiedFirst: return "unified-first";
-	case AutoPolicy::MetalOnly:    return "metal-only";
-	case AutoPolicy::PrefillFirst:
-		return "prefill-first";
-	}
-	return "hip-first";
+	return auto_policy_name_str(p);
 }
 
 const char *fit_exec_mode_name(FitExecMode m)
 {
-	switch (m) {
-	case FitExecMode::SingleCpu:     return "single-cpu";
-	case FitExecMode::SingleMetal:   return "single-metal";
-	case FitExecMode::SingleHip:     return "single-hip";
-	case FitExecMode::LayerSplit:    return "layer-split";
-	case FitExecMode::Speculative:   return "speculative";
-	case FitExecMode::PrefillDecode: return "prefill-decode";
-	case FitExecMode::ExpertSplit:   return "expert-split";
-	case FitExecMode::PrefillAccel:
-		return "prefill-accel";
-	}
-	return "unknown";
+	return exec_mode_name(m);
 }
 
 const char *fit_gpu_choice_name(FitGpuChoice g)
@@ -2145,6 +2106,10 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 			return fail("explicit single-hip: model (" + fmt_gib(fp.total_weight_bytes) +
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
+		if (req.explicit_mode == FitExecMode::SingleCuda) {
+			return fail(
+				"explicit single-cuda: CUDA fit planning is unsupported on macOS");
+		}
 		if (fp.bidirectional || fp.arch == ArchKind::Whisper ||
 		    fp.arch == ArchKind::Parakeet || fp.arch == ArchKind::Qwen3Tts ||
 		    fp.arch == ArchKind::Kokoro) {
@@ -2564,7 +2529,7 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out = FitRequest{};
 	out.policy                = o.auto_policy;
 	out.mode_explicit         = !o.auto_mode;
-	out.explicit_mode         = static_cast<FitExecMode>(o.mode);
+	out.explicit_mode = o.mode;
 	out.requested_context_len = o.context_len;
 	out.max_batch_size = std::clamp(o.max_batch_size, 1u, kMaxBatchSlots);
 	out.kv_type_k             = o.kv_type_k;
@@ -2610,6 +2575,7 @@ bool fit_request_needs_hip(const FitRequest &req)
 	switch (req.explicit_mode) {
 	case FitExecMode::SingleCpu:
 	case FitExecMode::SingleMetal:
+	case FitExecMode::SingleCuda:
 		return false;
 	case FitExecMode::SingleHip:
 		return true;

@@ -22,76 +22,31 @@ namespace cinder::cli {
 
 inline bool parse_mode(const std::string &s, ExecMode &out)
 {
-	if (s == "single-cpu" || s == "cpu")     { out = ExecMode::SingleCpu;     return true; }
-	if (s == "single-metal" || s == "metal") { out = ExecMode::SingleMetal;   return true; }
-	if (s == "single-hip" || s == "hip")     { out = ExecMode::SingleHip;     return true; }
-	if (s == "single-cuda" || s == "cuda")   { out = ExecMode::SingleCuda;    return true; }
-	if (s == "layer-split")                  { out = ExecMode::LayerSplit;    return true; }
-	if (s == "expert-split")                 { out = ExecMode::ExpertSplit;   return true; }
-	if (s == "speculative")                  { out = ExecMode::Speculative;   return true; }
-	if (s == "prefill-decode")               { out = ExecMode::PrefillDecode; return true; }
-	if (s == "prefill-accel") {
-		out = ExecMode::PrefillAccel;
-		return true;
-	}
-	return false;
+	return cinder::parse_exec_mode(s, out);
 }
 
 inline const char *mode_name(ExecMode m)
 {
-	return exec_mode_name(m);
+	return cinder::exec_mode_name(m);
 }
 
 inline bool parse_draft_mode(const std::string &s, DraftMode &out)
 {
-	if (s == "external") { out = DraftMode::External; return true; }
-	if (s == "mtp")      { out = DraftMode::Mtp;      return true; }
-	if (s == "dflash2")  { out = DraftMode::DFlash2;  return true; }
-	if (s == "ngram")    { out = DraftMode::Ngram;    return true; }
-	if (s == "eagle3") {
-		out = DraftMode::Eagle3;
-		return true;
-	}
-	return false;
+	return cinder::parse_draft_mode_name(s, out);
 }
 
 inline bool parse_gpu(const std::string &s, GpuChoice &out)
 {
-	if (s == "cpu")                  { out = GpuChoice::Cpu;   return true; }
-	if (s == "metal")                { out = GpuChoice::Metal; return true; }
-	if (s == "hip" || s == "r9700")  { out = GpuChoice::Hip;   return true; }
-	if (s == "cuda")                 { out = GpuChoice::Cuda;  return true; }
-	return false;
+	return cinder::parse_backend_kind(s, out);
 }
 
 inline bool parse_kv_type(const std::string &s, KvCacheType &out)
 {
-	if (s == "f16")                     { out = KvCacheType::F16;     return true; }
-	if (s == "bf16")                    { out = KvCacheType::BF16;    return true; }
-	if (s == "f8_e4m3" || s == "fp8")   { out = KvCacheType::F8_E4M3; return true; }
-	if (s == "q8_0")                    { out = KvCacheType::Q8_0;    return true; }
-	if (s == "q4_0")                    { out = KvCacheType::Q4_0;    return true; }
-	if (s == "tq4")                     { out = KvCacheType::TQ4;     return true; }
-	if (s == "tq3")                     { out = KvCacheType::TQ3;     return true; }
-	return false;
+	return cinder::parse_kv_cache_type(s, out);
 }
 
-inline bool parse_live_state_format(const std::string &s, RecurrentStateFormat &out)
-{
-	if (s == "fp32") { out = RecurrentStateFormat::Fp32; return true; }
-	if (s == "bf16") { out = RecurrentStateFormat::Bf16; return true; }
-	return false;
-}
-
-inline bool parse_cached_state_format(const std::string &s, RecurrentStateFormat &out, bool &is_auto)
-{
-	is_auto = false;
-	if (s == "auto") { is_auto = true; return true; }
-	if (s == "fp32") { out = RecurrentStateFormat::Fp32; return true; }
-	if (s == "bf16") { out = RecurrentStateFormat::Bf16; return true; }
-	if (s == "q8_0") { out = RecurrentStateFormat::Q8_0; return true; }
-	return false;
-}
+using cinder::parse_cached_state_format;
+using cinder::parse_live_state_format;
 
 inline bool parse_matmul_path(const std::string &s, MatmulPath &out)
 {

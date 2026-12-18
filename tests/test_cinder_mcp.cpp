@@ -582,6 +582,34 @@ void test_registration_surface()
 	};
 	assert(names == expect);
 
+	/* Verify cinder_model_info schema exposes all canonical mode/policy/kv_type enum values. */
+	{
+		bool checked_model_info_schema = false;
+		auto enum_set = [](const JsonValue &prop) {
+			std::set<std::string> out;
+			for (const JsonValue &v : at(prop, "enum").as_array())
+				out.insert(v.as_string());
+			return out;
+		};
+		for (const JsonValue &t : at(at(tl, "result"), "tools").as_array()) {
+			if (at(t, "name").as_string() != "cinder_model_info")
+				continue;
+			checked_model_info_schema = true;
+			const JsonValue &props = at(at(t, "inputSchema"), "properties");
+			const auto modes = enum_set(at(props, "mode"));
+			const auto policies = enum_set(at(props, "auto_policy"));
+			const auto kv_types = enum_set(at(props, "kv_type"));
+			assert(modes.count("auto") == 1u);
+			assert(modes.count("single-cuda") == 1u);
+			assert(modes.count("speculative") == 1u);
+			assert(policies.count("prefill-first") == 1u);
+			assert(kv_types.count("tq4") == 1u);
+			assert(kv_types.count("tq3") == 1u);
+			assert(kv_types.count("f8_e4m3") == 1u);
+		}
+		assert(checked_model_info_schema);
+	}
+
 	/* Verify speak/unload/pull annotations reflect read-write vs --read-only accurately. */
 	for (const JsonValue &t : at(at(tl, "result"), "tools").as_array()) {
 		const std::string &n = at(t, "name").as_string();
@@ -718,6 +746,21 @@ void test_model_info_tool()
 
 	r = f.call("cinder_model_info", R"({"model":"tiny","auto_policy":"metal-only"})");
 	assert(!r.is_error && f.last_skip_hip);
+
+	r = f.call("cinder_model_info", R"({"model":"tiny","auto_policy":"prefill-first"})");
+	assert(!r.is_error);
+
+	for (const char *kv : {"f8_e4m3", "tq4", "tq3"}) {
+		r = f.call("cinder_model_info",
+		           std::string(R"({"model":"tiny","mode":"single-metal","kv_type":")") +
+		                   kv + R"("})");
+		assert(!r.is_error);
+		assert(at(at(r.structured, "model"), "kv_bytes_per_token").as_int() < kv_f16);
+	}
+
+	r = f.call("cinder_model_info", R"({"model":"tiny","mode":"single-cuda"})");
+	assert(!r.is_error && !at(r.structured, "fits").as_bool());
+	assert(at(r.structured, "reason").as_string().find("single-cuda") != std::string::npos);
 
 	/* Domain errors. */
 	r = f.call("cinder_model_info", R"({"model":"nope"})");

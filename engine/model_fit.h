@@ -8,6 +8,7 @@
 #ifndef CINDER_ENGINE_MODEL_FIT_H
 #define CINDER_ENGINE_MODEL_FIT_H
 
+#include "engine_options.h"
 #include "kv_block_pool.h"
 #include "model_config.h"
 #include "model_store.h"
@@ -25,30 +26,13 @@ struct DFlash2Config; /* engine/dflash2_model.h */
 struct Eagle3Config;  /* engine/eagle3_model.h */
 struct EngineOptions; /* engine/scheduler.h */
 
-/* Mirror of ExecMode / GpuChoice without pulling GPU runtime headers into zero-GPU CLI binaries. */
-enum class FitExecMode : uint32_t {
-	SingleCpu = 0,
-	SingleMetal = 1,
-	SingleHip = 2,
-	LayerSplit = 3,
-	Speculative = 4,
-	PrefillDecode = 5,
-	ExpertSplit = 6,
-	PrefillAccel = 8, /* reserve 7 for SingleCuda to preserve ExecMode ABI */
-};
+/* Compatibility alias for zero-GPU callers; backed by canonical ExecMode in engine_options.h. */
+using FitExecMode = ExecMode;
 
 enum class FitGpuChoice : uint32_t {
 	Cpu   = 0,
 	Metal = 1,
 	Hip   = 2,
-};
-
-enum class AutoPolicy : uint8_t {
-	HipFirst = 0,     /* single-hip -> expert/layer-split -> single-metal */
-	MetalFirst = 1,   /* single-metal -> single-hip -> expert/layer-split */
-	UnifiedFirst = 2, /* expert/layer-split (>= 8 GiB weights) -> hip-first */
-	MetalOnly = 3,    /* single-metal only; never probes or uses HIP */
-	PrefillFirst = 4, /* prefill-decode -> prefill-accel -> hip-first fallback */
 };
 
 bool        parse_auto_policy(std::string_view s, AutoPolicy &out);
