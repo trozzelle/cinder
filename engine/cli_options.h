@@ -406,6 +406,10 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.allow_auto_disagg = true;
 		return 1;
 	}
+	if (arg == "--no-auto-disagg") {
+		opts.allow_auto_disagg = false;
+		return 1;
+	}
 	if (arg == "--split-layer") {
 		const char *v = require_arg("--split-layer");
 		if (!v || !parse_u32(v, opts.split_layer)) {

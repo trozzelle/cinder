@@ -4735,15 +4735,89 @@ bool test_auto_disagg_router_config()
 	CHECK(cfg.auto_policy == AutoPolicy::PrefillFirst, "router auto_policy=prefill-first");
 	CHECK(cfg.auto_disagg, "router auto_disagg=true");
 	CHECK(cfg.models.size() == 2u, "2 models loaded");
-	CHECK(cfg.models[0].auto_disagg.has_value() && *cfg.models[0].auto_disagg,
-	      "inherited model gets auto_disagg=true");
+	CHECK(!cfg.models[0].auto_disagg.has_value(),
+	      "unset per-model auto_disagg remains nullopt so router CLI/reload overrides apply");
 	CHECK(cfg.models[1].auto_disagg.has_value() && !*cfg.models[1].auto_disagg,
 	      "overridden model gets auto_disagg=false");
 	CHECK(cfg.models[1].auto_policy.has_value() &&
 	              *cfg.models[1].auto_policy == AutoPolicy::MetalFirst,
 	      "overridden model gets auto_policy=metal-first");
 
-	/* Child serve args forward planned prefill/decode GPUs, split_layer, and resolved pd_min. */
+	/* Router CLI parsing for --auto-disagg / --no-auto-disagg and CINDER_AUTO_DISAGG env. */
+	{
+		RouterCliOverrides ov_on, ov_off;
+		std::string perr;
+		CHECK(parse_router_cli_args({"--router", "--auto-disagg"}, ov_on, perr) == 0 &&
+		              ov_on.auto_disagg.has_value() && *ov_on.auto_disagg,
+		      "router CLI parses --auto-disagg");
+		CHECK(parse_router_cli_args({"--router", "--auto-disagg", "--no-auto-disagg"},
+		                            ov_off, perr) == 0 &&
+		              ov_off.auto_disagg.has_value() && !*ov_off.auto_disagg,
+		      "router CLI parses --no-auto-disagg");
+
+		RouterConfig env_cfg;
+		setenv("CINDER_AUTO_DISAGG", "1", 1);
+		const int rc_env = load_router_config("", root, false, env_cfg, &perr);
+		unsetenv("CINDER_AUTO_DISAGG");
+		CHECK(rc_env == 0 && env_cfg.auto_disagg,
+		      "CINDER_AUTO_DISAGG=1 enables router auto_disagg");
+
+		write_file_str(
+			root + "/bad_extra.toml",
+			"[router]\ndiscover_cache = false\n[[models]]\nid = \"bad\"\nmodel = \"" +
+				m_a + "\"\nextra_args = [\"--no-auto-disagg\"]\n");
+		RouterConfig bad_cfg;
+		CHECK(load_router_config(root + "/bad_extra.toml", root, false, bad_cfg, &perr) !=
+		              0,
+		      "reserved --no-auto-disagg in extra_args rejected");
+	}
+
+	/* DevicePoolManager inherits router auto_disagg for generation models and keeps aux roles
+	 * (Embed) Metal-first without disaggregation under prefill-first. */
+	{
+		MockCluster cluster;
+		cluster.weight_bytes_by_path[m_a] = 8ull * kGiB;
+		cluster.weight_bytes_by_path[m_b] = 2ull * kGiB;
+
+		RouterConfig pcfg;
+		pcfg.models_dir = root;
+		pcfg.auto_policy = AutoPolicy::PrefillFirst;
+		pcfg.auto_disagg = true;
+
+		RouterModelConfig gen;
+		gen.id = "gen";
+		gen.model = m_a;
+		gen.model_path = m_a;
+		gen.mode_auto = true;
+		gen.context_len = 4096u;
+		pcfg.models.push_back(gen);
+
+		RouterModelConfig emb;
+		emb.id = "emb";
+		emb.model = m_b;
+		emb.model_path = m_b;
+		emb.mode_auto = true;
+		emb.role = RouterModelRole::Embed;
+		emb.context_len = 2048u;
+		pcfg.models.push_back(emb);
+
+		std::string perr;
+		DevicePoolManager pool(cluster.make_ops());
+		CHECK(pool.init(pcfg, &perr) == 0, perr.c_str());
+
+		AcquireResult r_gen = pool.acquire("gen", 1000u);
+		CHECK(r_gen.ok() && r_gen.plan.chosen_mode == FitExecMode::PrefillDecode,
+		      "generation model under prefill-first acquires PrefillDecode");
+		r_gen.lease.release();
+
+		AcquireResult r_emb = pool.acquire("emb", 1000u);
+		CHECK(r_emb.ok() && r_emb.plan.chosen_mode == FitExecMode::SingleMetal,
+		      "embed aux role under prefill-first stays SingleMetal");
+		r_emb.lease.release();
+	}
+
+	/* Child serve args forward planned prefill/decode GPUs and split_layer, while omitting
+	 * host-default resolved_pd_min_prompt_tokens so the child resolves per-model calibration. */
 	{
 		FitPlan plan;
 		plan.fits = true;
@@ -4767,10 +4841,11 @@ bool test_auto_disagg_router_config()
 		CHECK(has_pair("--prefill-gpu", "metal"), "child --prefill-gpu metal");
 		CHECK(has_pair("--decode-gpu", "hip"), "child --decode-gpu hip");
 		CHECK(has_pair("--split-layer", "12"), "child --split-layer 12");
-		CHECK(has_pair("--pd-min-prompt-tokens", "384"),
-		      "child --pd-min-prompt-tokens 384");
+		CHECK(std::find(argv.begin(), argv.end(), "--pd-min-prompt-tokens") == argv.end(),
+		      "unset model pd_min_prompt_tokens is not shadowed by host-default plan "
+		      "value");
 
-		/* Explicit model pd_min_prompt_tokens takes precedence over plan.resolved_pd_min_prompt_tokens. */
+		/* Explicit model pd_min_prompt_tokens IS forwarded to child serve. */
 		RouterModelConfig m_exp = cfg.models[0];
 		m_exp.pd_min_prompt_tokens = 1024u;
 		const std::vector<std::string> argv2 =
@@ -4783,7 +4858,7 @@ bool test_auto_disagg_router_config()
 			return false;
 		};
 		CHECK(has_pair2("--pd-min-prompt-tokens", "1024"),
-		      "explicit pd_min_prompt_tokens overrides calibrated plan value");
+		      "explicit pd_min_prompt_tokens forwarded to child serve");
 	}
 
 	std::filesystem::remove_all(root);

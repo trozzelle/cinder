@@ -797,6 +797,7 @@ FitCalibrationHint build_fit_calibration_hint(const CalibrationProfile &prof,
 	if (prof.measurements.tb5.measured) {
 		const bool use_zc = prof.measurements.tb5.zero_copy_supported &&
 		                    !prof.defaults.prefer_staged_tb5 &&
+		                    std::isfinite(prof.measurements.tb5.zero_copy_rtt_us) &&
 		                    prof.measurements.tb5.zero_copy_rtt_us > 0.0;
 		const double rtt = use_zc ? prof.measurements.tb5.zero_copy_rtt_us
 		                          : prof.measurements.tb5.staged_rtt_us;

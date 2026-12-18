@@ -678,6 +678,28 @@ void test_build_fit_calibration_hint()
 	CalibrationMatchResult hip_mismatch{true, false, "hip mismatch"};
 	const FitCalibrationHint h_bad = build_fit_calibration_hint(prof, hip_mismatch);
 	CHECK(!h_bad.valid);
+
+	/* +Inf zero-copy RTT must fall back to finite staged RTT instead of propagating +Inf. */
+	prof.defaults.prefer_staged_tb5 = false;
+	prof.measurements.tb5.zero_copy_rtt_us = std::numeric_limits<double>::infinity();
+	const FitCalibrationHint h_inf = build_fit_calibration_hint(prof, both_ok);
+	CHECK(h_inf.valid);
+	CHECK(std::isfinite(h_inf.tb5_rtt_us) && std::fabs(h_inf.tb5_rtt_us - 110.0) < 1e-6);
+
+	/* pd_min_prompt_tokens clamps to [64, 4096]. */
+	prof.defaults.pd_min_prompt_tokens = 12u;
+	CHECK(build_fit_calibration_hint(prof, both_ok).pd_min_prompt_tokens == 64u);
+	prof.defaults.pd_min_prompt_tokens = 16384u;
+	CHECK(build_fit_calibration_hint(prof, both_ok).pd_min_prompt_tokens == 4096u);
+
+	/* Missing HIP or missing GEMM measurements invalidate the calibration hint. */
+	CalibrationProfile no_hip = prof;
+	no_hip.measurements.has_hip = false;
+	CHECK(!build_fit_calibration_hint(no_hip, both_ok).valid);
+
+	CalibrationProfile zero_gemm = prof;
+	zero_gemm.measurements.hip.gemm_gflops.clear();
+	CHECK(!build_fit_calibration_hint(zero_gemm, both_ok).valid);
 }
 
 } /* namespace */

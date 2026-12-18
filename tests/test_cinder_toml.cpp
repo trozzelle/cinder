@@ -731,7 +731,8 @@ void test_router_config_syntax_and_types()
 	expect_config_error(fx, "[router]\nload_wait_timeout = 1.5\n", -EINVAL,
 			    "2: 'load_wait_timeout' must be a duration string (off, 90s, 10m, 1.5h) or an integer number of seconds");
 	expect_config_error(fx, "[router]\nauto_policy = \"sideways\"\n", -EINVAL,
-			    "2: 'auto_policy' must be one of hip-first, metal-first, unified-first, metal-only");
+	                    "2: 'auto_policy' must be one of hip-first, metal-first, "
+	                    "unified-first, metal-only, prefill-first");
 	expect_config_error(fx, "[router]\nidle_tll = \"10m\"\n", -EINVAL, "2: unknown key 'idle_tll' in [router]");
 	expect_config_error(fx, "\n\nextra = 1\n", -EINVAL,
 			    "3: unknown top-level key 'extra' (expected [router] and [[models]])");
@@ -776,7 +777,8 @@ void test_router_config_syntax_and_types()
 	expect_config_error(fx, one_model + "reasoning_format = \"x\"\n", -EINVAL,
 			    "4: 'reasoning_format' must be auto, deepseek or none");
 	expect_config_error(fx, one_model + "auto_policy = \"x\"\n", -EINVAL,
-			    "4: 'auto_policy' must be one of hip-first, metal-first, unified-first, metal-only");
+	                    "4: 'auto_policy' must be one of hip-first, metal-first, "
+	                    "unified-first, metal-only, prefill-first");
 	expect_config_error(fx, one_model + "context_len = -1\n", -EINVAL,
 			    "4: 'context_len' must be \"auto\" or an integer between 1 and 4294967295");
 	expect_config_error(fx, one_model + "max_batch_size = 17\n", -EINVAL,

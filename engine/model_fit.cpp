@@ -644,7 +644,8 @@ void resolve_disagg_roles(const FitRequest &req, FitGpuChoice &prefill_gpu,
 		if (std::isfinite(req.calibration.metal_mem_bw_gbps) &&
 		    std::isfinite(req.calibration.hip_vram_bw_gbps) &&
 		    req.calibration.metal_mem_bw_gbps > 0.0 &&
-		    req.calibration.hip_vram_bw_gbps > 0.0) {
+		    req.calibration.hip_vram_bw_gbps > 0.0 &&
+		    req.calibration.hip_vram_bw_gbps != req.calibration.metal_mem_bw_gbps) {
 			const FitGpuChoice bw_winner = (req.calibration.hip_vram_bw_gbps >
 			                                req.calibration.metal_mem_bw_gbps)
 			                                       ? FitGpuChoice::Hip
@@ -736,29 +737,40 @@ bool try_auto_disagg(const ModelFootprint &fp, const HardwareProfile &hw, const 
 	const uint64_t avail_pre = dev_avail(prefill_gpu);
 	const uint64_t avail_dec = dev_avail(decode_gpu);
 
-	bool try_pd = true;
 	if (same_gpu_wins_both) {
 		FitPlan single_check;
 		const bool fits_prefill_solo =
 			try_single_device(fp, req, dev_mode(prefill_gpu), avail_pre, metal_budget,
 		                          hip_budget, single_check);
-		if (fits_prefill_solo) {
-			if (req.policy != AutoPolicy::PrefillFirst || req.max_batch_size <= 1u)
-				return false;
-		} else {
-			/* Doesn't fit prefill_gpu wholly anyway -> skip PrefillDecode, try PrefillAccel. */
-			try_pd = false;
+		if (fits_prefill_solo &&
+		    (req.policy != AutoPolicy::PrefillFirst || req.max_batch_size <= 1u)) {
+			return false;
 		}
 	}
 
-	if (try_pd && try_prefill_decode(fp, req, avail_pre, avail_dec, prefill_gpu, decode_gpu,
-	                                 metal_budget, hip_budget, out)) {
+	/*
+	 * Always test PrefillDecode before PrefillAccel even when multi-slot fits_prefill_solo
+	 * failed: PrefillDecode sizes prefill_gpu for 1 slot while decode_gpu holds max_batch_size.
+	 */
+	if (try_prefill_decode(fp, req, avail_pre, avail_dec, prefill_gpu, decode_gpu, metal_budget,
+	                       hip_budget, out)) {
 		if (req.calibration.valid && req.calibration.pd_min_prompt_tokens > 0u)
 			out.resolved_pd_min_prompt_tokens = req.calibration.pd_min_prompt_tokens;
 		return true;
 	}
+	FitPlan accel_plan;
 	if (try_prefill_accel(fp, req, avail_pre, avail_dec, prefill_gpu, decode_gpu, metal_budget,
-	                      hip_budget, out)) {
+	                      hip_budget, accel_plan)) {
+		/*
+		 * Avoid paying TB5 boundary-hidden + KV transfer overhead for a trivial layer sliver
+		 * when pinned reservations already occupy most of prefill_gpu.
+		 */
+		const uint64_t pre_locked = (prefill_gpu == FitGpuChoice::Hip)
+		                                    ? req.hip_locked_bytes
+		                                    : req.metal_locked_bytes;
+		if (pre_locked > 0u && accel_plan.split_layer * 4u < fp.n_layers)
+			return false;
+		out = std::move(accel_plan);
 		if (req.calibration.valid && req.calibration.pd_min_prompt_tokens > 0u)
 			out.resolved_pd_min_prompt_tokens = req.calibration.pd_min_prompt_tokens;
 		return true;
@@ -2727,7 +2739,9 @@ std::string format_fit_plan_json(const ModelFootprint &fp,
 	root["moe_cache_slots"] = static_cast<int64_t>(plan.moe_cache_slots);
 	root["moe_cache_vram_bytes"] = static_cast<int64_t>(plan.moe_cache_vram_bytes);
 	root["moe_cold_tier"] = moe_cold_tier_name(plan.moe_cold_tier);
-	root["reason"]               = plan.reason;
+	root["resolved_pd_min_prompt_tokens"] =
+		static_cast<int64_t>(plan.resolved_pd_min_prompt_tokens);
+	root["reason"] = plan.reason;
 
 	JsonValue model = JsonValue::make_object();
 	model["arch"]                     = fit_arch_name(fp.arch);

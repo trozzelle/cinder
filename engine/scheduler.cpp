@@ -3039,6 +3039,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				opts_.prefill_gpu = static_cast<GpuChoice>(plan.first_gpu);
 				opts_.decode_gpu = static_cast<GpuChoice>(plan.second_gpu);
 				if (plan.resolved_pd_min_prompt_tokens > 0u &&
+				    opts_.explicit_flags.cli_parsed &&
 				    !opts_.explicit_flags.pd_min_prompt_tokens_set) {
 					opts_.pd_min_prompt_tokens =
 						plan.resolved_pd_min_prompt_tokens;

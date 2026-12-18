@@ -444,26 +444,29 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
                             bool spec_draft_sized = false, uint64_t spec_draft_fixed_bytes = 0u,
                             uint64_t spec_draft_kv_bytes = 0u,
                             float calibrated_hip_split_ratio = 0.0f,
-                            const FitCalibrationHint &cal_hint = FitCalibrationHint{})
+                            const FitCalibrationHint &cal_hint = FitCalibrationHint{},
+                            bool router_auto_disagg = false)
 {
 	FitRequest r;
 	r.calibrated_hip_split_ratio = calibrated_hip_split_ratio;
-	r.allow_auto_disagg = m.auto_disagg.value_or(false);
 	r.calibration = cal_hint;
+	bool is_aux_role = m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation;
+	if (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank)
+		is_aux_role = true;
+	if (m.role == RouterModelRole::Stt || m.role == RouterModelRole::Tts)
+		is_aux_role = true;
 	AutoPolicy eff_policy = router_policy;
 	if (m.auto_policy.has_value()) {
 		eff_policy = *m.auto_policy;
-	} else if (m.mode_auto && router_policy == AutoPolicy::HipFirst) {
-		bool is_aux_role =
-			m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation;
-		if (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank)
-			is_aux_role = true;
-		if (m.role == RouterModelRole::Stt || m.role == RouterModelRole::Tts)
-			is_aux_role = true;
+	} else if (m.mode_auto && (router_policy == AutoPolicy::HipFirst ||
+	                           router_policy == AutoPolicy::PrefillFirst)) {
 		if (is_aux_role)
 			eff_policy = AutoPolicy::MetalFirst;
 	}
 	r.policy = eff_policy;
+	r.allow_auto_disagg = m.auto_disagg.has_value()
+	                              ? *m.auto_disagg
+	                              : (is_aux_role ? false : router_auto_disagg);
 	r.mode_explicit         = !m.mode_auto;
 	r.explicit_mode         = m.mode;
 	r.requested_context_len = m.context_len;
@@ -703,7 +706,7 @@ FitRequest DevicePoolManager::make_fit_request_locked(const Slot &slot) const
 	return make_fit_request(slot.cfg, slot.footprint, policy_, pinned_metal, pinned_hip,
 	                        slot.spec_draft_sized, slot.spec_draft_fixed_bytes,
 	                        slot.spec_draft_kv_bytes, calibrated_hip_split_ratio_,
-	                        calibrated_fit_hint_);
+	                        calibrated_fit_hint_, auto_disagg_);
 }
 
 uint32_t DevicePoolManager::idle_ttl_locked(const Slot &slot) const
@@ -765,6 +768,7 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 {
 	hw_ = hw;
 	policy_ = cfg.auto_policy;
+	auto_disagg_ = cfg.auto_disagg;
 	max_loaded_ = cfg.max_loaded;
 	default_idle_ttl_sec_ = cfg.idle_ttl_sec;
 	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw);
@@ -922,9 +926,9 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 				                         "': " + ierr);
 		}
 
-		const FitRequest req = make_fit_request(*m, fp, cfg.auto_policy, locked_metal,
-		                                        locked_hip, d2_sized, d2_bytes, d2_kv_bytes,
-		                                        cal_split, cal_hints.fit_hint);
+		const FitRequest req = make_fit_request(
+			*m, fp, cfg.auto_policy, locked_metal, locked_hip, d2_sized, d2_bytes,
+			d2_kv_bytes, cal_split, cal_hints.fit_hint, cfg.auto_disagg);
 		const FitPlan    plan = plan_model_fit(fp, hw, req);
 		if (plan.fits) {
 			locked_metal += plan.metal_bytes;
@@ -934,10 +938,11 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		}
 
 		/* Would it fit alone? That separates "too big for this machine" from "pins collide". */
-		const FitPlan alone = plan_model_fit(
-			fp, hw,
-			make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized, d2_bytes,
-		                         d2_kv_bytes, cal_split, cal_hints.fit_hint));
+		const FitPlan alone =
+			plan_model_fit(fp, hw,
+		                       make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized,
+		                                        d2_bytes, d2_kv_bytes, cal_split,
+		                                        cal_hints.fit_hint, cfg.auto_disagg));
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
@@ -1717,10 +1722,10 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 		add("--prefill-gpu", fit_gpu_choice_name(*m.prefill_gpu));
 	if (!disagg && m.decode_gpu)
 		add("--decode-gpu", fit_gpu_choice_name(*m.decode_gpu));
+	/* Only forward explicit per-model pd_min_prompt_tokens; when unset, let the child resolve
+	 * both per-model and host-default calibration entries without shadowing them. */
 	if (m.pd_min_prompt_tokens)
 		add("--pd-min-prompt-tokens", std::to_string(*m.pd_min_prompt_tokens));
-	else if (disagg && plan.resolved_pd_min_prompt_tokens > 0u)
-		add("--pd-min-prompt-tokens", std::to_string(plan.resolved_pd_min_prompt_tokens));
 	if (!m.draft_model_path.empty())
 		add("--draft-model", m.draft_model_path);
 	if (!m.mtp_model_path.empty())

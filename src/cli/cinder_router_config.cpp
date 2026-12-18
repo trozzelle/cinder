@@ -602,6 +602,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--mode", "mode"},
 	{"--auto-policy", "auto_policy"},
 	{"--auto-disagg", "auto_disagg"},
+	{"--no-auto-disagg", "auto_disagg"},
 	{"--context-len", "context_len"},
 	{"--context", "context_len"},
 	{"--weights", "weights"},
@@ -1633,8 +1634,6 @@ void apply_router_model_defaults(RouterConfig &cfg)
 	/* [router] SSD prefix-cache cap is global across the shared directory so no single model can
 	 * shrink another model's quota; individual models opt out via `prefix_cache_disk = false`. */
 	for (RouterModelConfig &m : cfg.models) {
-		if (!m.auto_disagg.has_value() && cfg.auto_disagg)
-			m.auto_disagg = true;
 		if (m.weights.empty() && !cfg.weights.empty())
 			m.weights = cfg.weights;
 		if (!m.moe_cache_gb.has_value() && cfg.moe_cache_gb.has_value())
@@ -1999,6 +1998,11 @@ int load_router_config(const std::string &toml_path,
 		AutoPolicy pol{};
 		if (parse_auto_policy(env, pol))
 			cfg.auto_policy = pol;
+	}
+	if (const char *env_disagg = std::getenv("CINDER_AUTO_DISAGG");
+	    env_disagg &&
+	    (std::strcmp(env_disagg, "1") == 0 || std::strcmp(env_disagg, "true") == 0)) {
+		cfg.auto_disagg = true;
 	}
 
 	TomlTable root;
