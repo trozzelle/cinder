@@ -1756,7 +1756,7 @@ void test_auto_isq_cache_invalidation()
 	int isq_inspect_calls = 0;
 	ChildProcessOps ops = fc.ops();
 	ops.inspect_model_isq = [&](const RouterModelConfig &m, const HardwareProfile &hw,
-	                            AutoPolicy, uint64_t locked_metal, uint64_t,
+	                            AutoPolicy, uint64_t locked_metal, uint64_t, uint64_t,
 	                            ModelFootprint &out, std::string &out_resolved,
 	                            std::string *) -> int {
 		++isq_inspect_calls;
@@ -2464,14 +2464,14 @@ void test_lora_per_layer_footprint_and_auto_isq()
 
 		ModelFootprint fp_no_lora;
 		std::string resolved_no_lora;
-		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u, fp_no_lora,
-		                             resolved_no_lora, &err) == 0);
+		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u, 0u,
+		                             fp_no_lora, resolved_no_lora, &err) == 0);
 		CHECK_STR(resolved_no_lora, "none");
 
 		m.loras = {"big=" + big_lora_dir + ":1"};
 		ModelFootprint fp_with_lora;
 		std::string resolved_with_lora;
-		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u,
+		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u, 0u,
 		                             fp_with_lora, resolved_with_lora, &err) == 0);
 		CHECK(resolved_with_lora != "none");
 		/* After adding LoRA footprint, plan_model_fit MUST fit cleanly. */
@@ -2712,6 +2712,258 @@ void test_cuda_and_multi_egpu_pool()
 
 		pool.shutdown_all();
 	}
+
+	auto make_egpu = [](const char *id, FitGpuChoice kind, uint32_t idx, uint64_t vram) {
+		ExternalGpuInfo g;
+		g.id = id;
+		g.kind = kind;
+		g.device_index = idx;
+		g.online = true;
+		g.vram_total_bytes = vram;
+		g.vram_free_bytes = vram > kGiB ? (vram - kGiB) : vram;
+		return g;
+	};
+
+	/* 4. Multi-eGPU headroom spreading + policy preference: CudaFirst prefers cuda:0 over
+	 * hip:0 even when hip:0 has larger free headroom, while spreading across cuda:0 & cuda:1. */
+	{
+		FakeCluster fc;
+		fc.hw.metal_working_set_bytes = 4ull * kGiB;
+		fc.hw.hip_available = false;
+		fc.hw.cuda_available = false;
+		fc.hw.external_gpus = {
+			make_egpu("hip:0", FitGpuChoice::Hip, 0u, 32ull * kGiB),
+			make_egpu("cuda:0", FitGpuChoice::Cuda, 0u, 16ull * kGiB),
+			make_egpu("cuda:1", FitGpuChoice::Cuda, 1u, 16ull * kGiB),
+		};
+		fc.footprints["/m/a.gguf"] = make_footprint(10ull * kGiB);
+		fc.footprints["/m/b.gguf"] = make_footprint(10ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::CudaFirst;
+		cfg.experimental_multi_egpu = true;
+		cfg.max_loaded = 4u;
+		RouterModelConfig ma;
+		ma.id = "a";
+		ma.model = "/m/a.gguf";
+		ma.model_path = "/m/a.gguf";
+		ma.context_len = 4096u;
+		RouterModelConfig mb = ma;
+		mb.id = "b";
+		mb.model = "/m/b.gguf";
+		mb.model_path = "/m/b.gguf";
+		cfg.models = {ma, mb};
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		AcquireResult ra = pool.acquire("a", 1000u);
+		CHECK(ra.ok() && ra.plan.chosen_mode == FitExecMode::SingleCuda &&
+		      ra.plan.first_device_id == "cuda:0");
+		AcquireResult rb = pool.acquire("b", 1000u);
+		CHECK(rb.ok() && rb.plan.chosen_mode == FitExecMode::SingleCuda &&
+		      rb.plan.first_device_id == "cuda:1");
+		ra.lease.release();
+		rb.lease.release();
+		pool.shutdown_all();
+	}
+
+	/* 5. [[devices]] filtering before single-eGPU gate + vram_budget_gb clamping in auto
+	 * placement, validate_pins(), and child launch args. */
+	{
+		FakeCluster fc;
+		fc.hw.metal_working_set_bytes = 4ull * kGiB;
+		fc.hw.hip_available = false;
+		fc.hw.cuda_available = false;
+		fc.hw.external_gpus = {
+			make_egpu("hip:0", FitGpuChoice::Hip, 0u, 32ull * kGiB),
+			make_egpu("cuda:1", FitGpuChoice::Cuda, 1u, 32ull * kGiB),
+		};
+		fc.footprints["/m/med.gguf"] = make_footprint(8ull * kGiB);
+		fc.footprints["/m/big.gguf"] = make_footprint(16ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst; /* hip:0 disabled -> cuda:1 survives gate */
+		cfg.experimental_multi_egpu = false;
+		cfg.max_loaded = 4u;
+		RouterDeviceConfig d_hip;
+		d_hip.id = "hip:0";
+		d_hip.kind = FitGpuChoice::Hip;
+		d_hip.enabled = false;
+		RouterDeviceConfig d_cuda;
+		d_cuda.id = "cuda:1";
+		d_cuda.kind = FitGpuChoice::Cuda;
+		d_cuda.enabled = true;
+		d_cuda.vram_budget_gb = 12.0;
+		cfg.devices = {d_hip, d_cuda};
+
+		RouterModelConfig m_ok;
+		m_ok.id = "med";
+		m_ok.model = "/m/med.gguf";
+		m_ok.model_path = "/m/med.gguf";
+		m_ok.context_len = 4096u;
+		m_ok.cuda_vram_budget_gb = 20.0; /* clamped to min(20, 12) = 12 */
+		m_ok.pin = true;
+		cfg.models = {m_ok};
+
+		std::optional<double> spawned_cuda_cap;
+		ChildProcessOps ops = fc.ops();
+		auto base_spawn = ops.spawn_and_wait_ready;
+		ops.spawn_and_wait_ready = [&](const RouterModelConfig &m, const FitPlan &plan,
+		                               const std::string &tok, uint16_t &port, pid_t &pid,
+		                               std::string &serr) {
+			spawned_cuda_cap = m.cuda_vram_budget_gb;
+			return base_spawn(m, plan, tok, port, pid, serr);
+		};
+
+		DevicePoolManager pool(ops);
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		CHECK(spawned_cuda_cap.has_value() && *spawned_cuda_cap == 12.0);
+
+		/* Adding a 16 GiB pinned model fails validate_pins() against the 12 GiB device cap. */
+		RouterConfig bad_cfg = cfg;
+		RouterModelConfig m_big = m_ok;
+		m_big.id = "big";
+		m_big.model = "/m/big.gguf";
+		m_big.model_path = "/m/big.gguf";
+		bad_cfg.models = {m_big};
+		CHECK(pool.reload_config(bad_cfg, &err) == -ENOMEM);
+
+		pool.shutdown_all();
+	}
+
+	/* 6. validate_pins() multi-eGPU spreading & non-zero index + failed reload_config() does
+	 * not mutate update_device_config(). */
+	{
+		FakeCluster fc;
+		fc.hw.metal_working_set_bytes = 4ull * kGiB;
+		fc.hw.hip_available = false;
+		fc.hw.cuda_available = false;
+		fc.hw.external_gpus = {
+			make_egpu("cuda:0", FitGpuChoice::Cuda, 0u, 16ull * kGiB),
+			make_egpu("cuda:1", FitGpuChoice::Cuda, 1u, 16ull * kGiB),
+		};
+		fc.footprints["/m/p1.gguf"] = make_footprint(10ull * kGiB);
+		fc.footprints["/m/p2.gguf"] = make_footprint(10ull * kGiB);
+		fc.footprints["/m/p3.gguf"] = make_footprint(10ull * kGiB);
+
+		std::vector<RouterDeviceConfig> committed_devs;
+		ChildProcessOps ops = fc.ops();
+		ops.update_device_config = [&](const std::vector<RouterDeviceConfig> &devs,
+		                               AutoPolicy, bool) { committed_devs = devs; };
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::CudaFirst;
+		cfg.experimental_multi_egpu = true;
+		cfg.max_loaded = 4u;
+		RouterDeviceConfig d0;
+		d0.id = "cuda:0";
+		d0.kind = FitGpuChoice::Cuda;
+		RouterDeviceConfig d1;
+		d1.id = "cuda:1";
+		d1.kind = FitGpuChoice::Cuda;
+		cfg.devices = {d0, d1};
+		auto mk_pin = [](const char *id, const char *p) {
+			RouterModelConfig m;
+			m.id = id;
+			m.model = p;
+			m.model_path = p;
+			m.context_len = 4096u;
+			m.pin = true;
+			return m;
+		};
+		cfg.models = {mk_pin("p1", "/m/p1.gguf"), mk_pin("p2", "/m/p2.gguf")};
+
+		DevicePoolManager pool(ops);
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		CHECK(committed_devs.size() == 2u);
+
+		/* Failed reload (3 x 10 GiB pins do not fit 2 x 16 GiB) must NOT mutate committed_devs. */
+		RouterConfig bad = cfg;
+		bad.devices.push_back(RouterDeviceConfig{"hip:0", FitGpuChoice::Hip,
+		                                         "/tmp/unvalidated.sock", std::nullopt,
+		                                         true, 0});
+		bad.models.push_back(mk_pin("p3", "/m/p3.gguf"));
+		CHECK(pool.reload_config(bad, &err) == -ENOMEM);
+		CHECK(committed_devs.size() == 2u);
+
+		pool.shutdown_all();
+	}
+
+	/* 7. Auto-ISQ invalidates cached weights="auto" footprint when pinned CUDA bytes change. */
+	{
+		FakeCluster fc;
+		fc.hw.metal_working_set_bytes = 4ull * kGiB;
+		fc.hw.hip_available = false;
+		fc.hw.cuda_available = false;
+		fc.hw.external_gpus = {make_egpu("cuda:0", FitGpuChoice::Cuda, 0u, 24ull * kGiB)};
+		fc.footprints["/m/pin_c.gguf"] = make_footprint(10ull * kGiB);
+		fc.footprints["/m/auto_c.gguf"] = make_footprint(8ull * kGiB);
+
+		std::vector<uint64_t> seen_locked_cuda;
+		ChildProcessOps ops = fc.ops();
+		ops.inspect_model_isq = [&](const RouterModelConfig &, const HardwareProfile &,
+		                            AutoPolicy, uint64_t, uint64_t, uint64_t locked_cuda,
+		                            ModelFootprint &out, std::string &out_resolved,
+		                            std::string *) -> int {
+			seen_locked_cuda.push_back(locked_cuda);
+			out = make_footprint(locked_cuda > 0u ? 4ull * kGiB : 8ull * kGiB);
+			out_resolved = (locked_cuda > 0u) ? "q4_0" : "none";
+			return 0;
+		};
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::CudaFirst;
+		cfg.max_loaded = 4u;
+		RouterModelConfig pin_m;
+		pin_m.id = "pin-c";
+		pin_m.model = "/m/pin_c.gguf";
+		pin_m.model_path = "/m/pin_c.gguf";
+		pin_m.context_len = 4096u;
+		pin_m.pin = false;
+		RouterModelConfig auto_m;
+		auto_m.id = "auto-c";
+		auto_m.model = "/m/auto_c.gguf";
+		auto_m.model_path = "/m/auto_c.gguf";
+		auto_m.context_len = 4096u;
+		auto_m.weights = "auto";
+		cfg.models = {pin_m, auto_m};
+
+		DevicePoolManager pool(ops);
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		{
+			AcquireResult r = pool.acquire("auto-c", 1000u);
+			CHECK(r.ok());
+		}
+		CHECK(seen_locked_cuda.size() == 1u && seen_locked_cuda[0] == 0u);
+		CHECK(pool.unload_model("auto-c", true) == 0);
+
+		/* Pin pin-c on cuda:0 and load it; next acquire of auto-c must re-inspect with
+		 * locked_cuda > 0. */
+		RouterConfig cfg2 = cfg;
+		cfg2.models[0].pin = true;
+		CHECK(pool.reload_config(cfg2, &err) == 0);
+		{
+			AcquireResult rp = pool.acquire("pin-c", 1000u);
+			CHECK(rp.ok());
+		}
+		{
+			AcquireResult r2 = pool.acquire("auto-c", 1000u);
+			CHECK(r2.ok());
+		}
+		CHECK(seen_locked_cuda.size() == 2u && seen_locked_cuda[1] > 0u);
+		pool.shutdown_all();
+	}
+
+	/* 8. resolve_child_cuda_visible_devices maps logical index through parent list. */
+	CHECK_STR(resolve_child_cuda_visible_devices(0u, nullptr), "0");
+	CHECK_STR(resolve_child_cuda_visible_devices(1u, ""), "1");
+	CHECK_STR(resolve_child_cuda_visible_devices(1u, "2,5,7"), "5");
+	CHECK_STR(resolve_child_cuda_visible_devices(0u, " GPU-aaa , GPU-bbb "), "GPU-aaa");
+	CHECK_STR(resolve_child_cuda_visible_devices(1u, " GPU-aaa , GPU-bbb "), "GPU-bbb");
 
 	std::printf("  [PASS] CUDA single-GPU placement, multi-eGPU gate, per-device LRU eviction, "
 	            "and scoped release_memory\n");

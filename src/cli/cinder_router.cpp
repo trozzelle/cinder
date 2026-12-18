@@ -1243,6 +1243,23 @@ void on_router_signal(int sig)
 	}
 }
 
+std::string escape_prom_label(std::string_view s)
+{
+	std::string out;
+	out.reserve(s.size());
+	for (char c : s) {
+		if (c == '\\')
+			out += "\\\\";
+		else if (c == '"')
+			out += "\\\"";
+		else if (c == '\n')
+			out += "\\n";
+		else
+			out.push_back(c);
+	}
+	return out;
+}
+
 JsonValue fit_plan_to_json(const FitPlan &plan)
 {
 	JsonValue obj = JsonValue::make_object();
@@ -1251,6 +1268,11 @@ JsonValue fit_plan_to_json(const FitPlan &plan)
 	obj["context_len"]      = static_cast<int64_t>(plan.resolved_context_len);
 	obj["metal_bytes"]      = static_cast<int64_t>(plan.metal_bytes);
 	obj["hip_bytes"]        = static_cast<int64_t>(plan.hip_bytes);
+	obj["cuda_bytes"] = static_cast<int64_t>(plan.cuda_bytes);
+	if (!plan.first_device_id.empty())
+		obj["first_device_id"] = plan.first_device_id;
+	if (!plan.second_device_id.empty())
+		obj["second_device_id"] = plan.second_device_id;
 	obj["split_layer"]      = static_cast<int64_t>(plan.split_layer);
 	obj["expert_hip_ratio"] = static_cast<double>(plan.expert_ratio);
 	obj["reason"]           = plan.reason;
@@ -2987,6 +3009,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 				item["max_model_len"] = ctx_len;
 				item["estimated_metal_bytes"] = static_cast<int64_t>(sl->plan.metal_bytes);
 				item["estimated_hip_bytes"]   = static_cast<int64_t>(sl->plan.hip_bytes);
+				item["estimated_cuda_bytes"] =
+					static_cast<int64_t>(sl->plan.cuda_bytes);
 			} else {
 				ctx_len = static_cast<int64_t>(m.context_len);
 				item["mode"]                  = m.mode_auto ? "auto" : fit_exec_mode_name(m.mode);
@@ -2994,6 +3018,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 				item["max_model_len"] = ctx_len;
 				item["estimated_metal_bytes"] = static_cast<int64_t>(sl ? sl->metal_reserved_bytes : 0u);
 				item["estimated_hip_bytes"]   = static_cast<int64_t>(sl ? sl->hip_reserved_bytes : 0u);
+				item["estimated_cuda_bytes"] =
+					static_cast<int64_t>(sl ? sl->cuda_reserved_bytes : 0u);
 			}
 			if (!profile_of.empty())
 				item["profile_of"] = profile_of;
@@ -3214,7 +3240,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 			std::string modified_at, fmt;
 			if (m)
 				inspect_model_disk_meta(m->model_path, disk_size, modified_at, fmt);
-			const uint64_t vram_bytes = sl.metal_reserved_bytes + sl.hip_reserved_bytes;
+			const uint64_t vram_bytes = sl.metal_reserved_bytes +
+			                            sl.hip_reserved_bytes + sl.cuda_reserved_bytes;
 			int64_t ctx_len = static_cast<int64_t>(m ? m->context_len : 0u);
 			if (sl.plan_valid)
 				ctx_len = static_cast<int64_t>(sl.plan.resolved_context_len);
@@ -3229,6 +3256,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			item["size_vram"] = static_cast<int64_t>(vram_bytes);
 			item["metal_vram_bytes"] = static_cast<int64_t>(sl.metal_reserved_bytes);
 			item["hip_vram_bytes"] = static_cast<int64_t>(sl.hip_reserved_bytes);
+			item["cuda_vram_bytes"] = static_cast<int64_t>(sl.cuda_reserved_bytes);
 			if (sl.plan_valid)
 				item["mode"] = fit_exec_mode_name(sl.plan.chosen_mode);
 			if (ctx_len > 0)
@@ -3351,6 +3379,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 			m["metal_reserved_bytes"] = static_cast<int64_t>(sl.metal_reserved_bytes);
 			m["hip_reserved_bytes"]   = static_cast<int64_t>(sl.hip_reserved_bytes);
 			m["cuda_reserved_bytes"] = static_cast<int64_t>(sl.cuda_reserved_bytes);
+			JsonValue rbd = JsonValue::make_object();
+			for (const auto &kv : sl.reserved_by_device)
+				rbd[kv.first] = static_cast<int64_t>(kv.second);
+			m["reserved_by_device"] = std::move(rbd);
 			if (sl.plan_valid) {
 				m["mode"]           = fit_exec_mode_name(sl.plan.chosen_mode);
 				m["context_length"] = static_cast<int64_t>(sl.plan.resolved_context_len);
@@ -3398,21 +3430,21 @@ void CinderRouterServer::handle_connection(int client_fd)
 		    << "# HELP cinder_router_device_online 1 when a router device is online.\n"
 		    << "# TYPE cinder_router_device_online gauge\n";
 		for (const auto &d : snap.devices) {
-			out << "cinder_router_device_online{device=\"" << d.id << "\"} "
-			    << (d.online ? 1 : 0) << "\n";
+			out << "cinder_router_device_online{device=\"" << escape_prom_label(d.id)
+			    << "\"} " << (d.online ? 1 : 0) << "\n";
 		}
 		out << "# HELP cinder_router_device_budget_bytes Usable budget bytes per device.\n"
 		    << "# TYPE cinder_router_device_budget_bytes gauge\n";
 		for (const auto &d : snap.devices) {
-			out << "cinder_router_device_budget_bytes{device=\"" << d.id << "\"} "
-			    << d.budget_bytes << "\n";
+			out << "cinder_router_device_budget_bytes{device=\""
+			    << escape_prom_label(d.id) << "\"} " << d.budget_bytes << "\n";
 		}
 		out << "# HELP cinder_router_device_reserved_bytes Reserved memory bytes per "
 		       "device.\n"
 		    << "# TYPE cinder_router_device_reserved_bytes gauge\n";
 		for (const auto &d : snap.devices) {
-			out << "cinder_router_device_reserved_bytes{device=\"" << d.id << "\"} "
-			    << d.reserved_bytes << "\n";
+			out << "cinder_router_device_reserved_bytes{device=\""
+			    << escape_prom_label(d.id) << "\"} " << d.reserved_bytes << "\n";
 		}
 		out << "# HELP cinder_router_evictions_total Pressure LRU evictions performed.\n"
 		    << "# TYPE cinder_router_evictions_total counter\n"
@@ -3552,9 +3584,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 			}
 			if (const JsonValue *dv = body.find("device")) {
 				if (!dv->is_string()) {
-					send_error_json(client_fd, 400, false, "invalid_request_error", "invalid_device",
-							"invalid_request_error", "device must be 'all', 'metal', or 'hip'",
-							cors.allow_origin, cors.vary);
+					send_error_json(
+						client_fd, 400, false, "invalid_request_error",
+						"invalid_device", "invalid_request_error",
+						"device must be 'all', 'metal', 'hip', 'cuda', or "
+						"'<hip|cuda>:<0..15>'",
+						cors.allow_origin, cors.vary);
 					return;
 				}
 				device_scope = dv->as_string();

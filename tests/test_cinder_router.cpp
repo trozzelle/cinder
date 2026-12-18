@@ -4948,8 +4948,42 @@ bool test_cuda_and_multidev_router_status_and_metrics()
 	CHECK(load_c.status == 200, "load cuda-m on cuda:0");
 	JsonValue lc_j;
 	CHECK(json_parse(load_c.body, lc_j) == 0 &&
-	              lc_j["plan"]["mode"].as_string() == "single-cuda",
-	      "cuda-m plan mode must be single-cuda");
+	              lc_j["plan"]["mode"].as_string() == "single-cuda" &&
+	              lc_j["plan"]["cuda_bytes"].as_int() > static_cast<int64_t>(6ull * kGiB) &&
+	              lc_j["plan"]["first_device_id"].as_string() == "cuda:0",
+	      "cuda-m plan includes cuda_bytes and first_device_id");
+
+	/* GET /v1/models reports estimated_cuda_bytes */
+	auto mod_r = http_request(port, "GET", "/v1/models", "", auth);
+	CHECK(mod_r.status == 200, "GET /v1/models");
+	JsonValue mod_j;
+	CHECK(json_parse(mod_r.body, mod_j) == 0 && mod_j["data"].is_array(), "parse /v1/models");
+	bool saw_cuda_est = false;
+	for (const auto &it : mod_j["data"].as_array()) {
+		const JsonValue *idv = it.find("id");
+		const JsonValue *cev = it.find("estimated_cuda_bytes");
+		if (idv && cev && idv->as_string() == "cuda-m" &&
+		    cev->as_int() > static_cast<int64_t>(6ull * kGiB))
+			saw_cuda_est = true;
+	}
+	CHECK(saw_cuda_est, "/v1/models exposes estimated_cuda_bytes for cuda-m");
+
+	/* GET /api/ps includes CUDA VRAM in size_vram and cuda_vram_bytes */
+	auto ps_r = http_request(port, "GET", "/api/ps", "", auth);
+	CHECK(ps_r.status == 200, "GET /api/ps");
+	JsonValue ps_j;
+	CHECK(json_parse(ps_r.body, ps_j) == 0 && ps_j["models"].is_array(), "parse /api/ps");
+	bool saw_cuda_ps = false;
+	for (const auto &it : ps_j["models"].as_array()) {
+		const JsonValue *nv = it.find("name");
+		const JsonValue *cv = it.find("cuda_vram_bytes");
+		const JsonValue *sv = it.find("size_vram");
+		if (nv && cv && sv && nv->as_string() == "cuda-m" &&
+		    cv->as_int() > static_cast<int64_t>(6ull * kGiB) &&
+		    sv->as_int() == cv->as_int())
+			saw_cuda_ps = true;
+	}
+	CHECK(saw_cuda_ps, "/api/ps exposes cuda_vram_bytes and includes it in size_vram");
 
 	/* GET /v1/status reports hardware.devices[], cuda_* totals, and reserved_by_device */
 	auto st_r = http_request(port, "GET", "/v1/status", "", auth);
@@ -4962,6 +4996,21 @@ bool test_cuda_and_multidev_router_status_and_metrics()
 	CHECK(st_j["hardware"]["devices"].is_array() &&
 	              st_j["hardware"]["devices"].as_array().size() == 3u,
 	      "hardware.devices has metal + hip:0 + cuda:0");
+	bool saw_rbd = false;
+	for (const auto &m : st_j["models"].as_array()) {
+		const JsonValue *idv = m.find("id");
+		const JsonValue *rbdv = m.find("reserved_by_device");
+		const JsonValue *c0v = rbdv ? rbdv->find("cuda:0") : nullptr;
+		if (idv && c0v && idv->as_string() == "cuda-m" &&
+		    c0v->as_int() > static_cast<int64_t>(6ull * kGiB))
+			saw_rbd = true;
+	}
+	CHECK(saw_rbd, "/v1/status exposes per-model reserved_by_device");
+
+	/* Non-string device on /v1/memory/release lists cuda and canonical device syntax */
+	auto bad_rel = http_request(port, "POST", "/v1/memory/release", "{\"device\":123}", auth);
+	CHECK(bad_rel.status == 400 && bad_rel.body.find("cuda") != std::string::npos,
+	      "non-string release device error mentions cuda");
 
 	/* GET /metrics exposes CUDA aggregate + per-device gauges */
 	auto met_r = http_request(port, "GET", "/metrics", "", auth);
@@ -4996,6 +5045,57 @@ bool test_cuda_and_multidev_router_status_and_metrics()
 	      "release hip:0 releases coder only");
 
 	srv.stop();
+
+	/* CLI --experimental-multi-egpu override persists across POST /v1/router/reload. */
+	{
+		const std::string tmp_dir =
+			"/tmp/cinder_router_cli_ov_" + std::to_string(::getpid());
+		::mkdir(tmp_dir.c_str(), 0700);
+		const std::string m_path = tmp_dir + "/m.gguf";
+		{
+			std::FILE *f = std::fopen(m_path.c_str(), "wb");
+			if (f) {
+				std::fputs("GGUF", f);
+				std::fclose(f);
+			}
+		}
+		const std::string toml_path = tmp_dir + "/router.toml";
+		{
+			std::FILE *f = std::fopen(toml_path.c_str(), "wb");
+			CHECK(f != nullptr, "create router.toml");
+			std::fprintf(
+				f,
+				"[[devices]]\nid = \"hip:0\"\n"
+				"[[devices]]\nid = \"cuda:0\"\n"
+				"[[models]]\nid = \"m\"\nmodel = \"%s\"\ndevice = \"cuda:0\"\n",
+				m_path.c_str());
+			std::fclose(f);
+		}
+		MockCluster rcluster;
+		rcluster.custom_hw = hw;
+		rcluster.weight_bytes_by_path[m_path] = 4ull * kGiB;
+
+		RouterServerOptions ropts;
+		std::string rerr;
+		CHECK(load_router_config(toml_path, tmp_dir, false, ropts.config, &rerr, true) == 0,
+		      "initial load with CLI override");
+		RouterCliOverrides cli_ov;
+		cli_ov.experimental_multi_egpu = true;
+		ropts.cli_overrides = cli_ov;
+		ropts.api_key = "k123";
+		ropts.enable_daemon_telemetry = false;
+
+		CinderRouterServer rsrv(InstallPaths{}, ropts, rcluster.make_ops());
+		CHECK(rsrv.start(&rerr) == 0, ("start reload test failed: " + rerr).c_str());
+		auto rel_r = http_request(rsrv.bound_port(), "POST", "/v1/router/reload", "", auth);
+		CHECK(rel_r.status == 200,
+		      "reload keeps CLI --experimental-multi-egpu override for 2 [[devices]]");
+		rsrv.stop();
+		::unlink(toml_path.c_str());
+		::unlink(m_path.c_str());
+		::rmdir(tmp_dir.c_str());
+	}
+
 	std::printf("[PASS] test_cuda_and_multidev_router_status_and_metrics\n");
 	return true;
 }

@@ -27,6 +27,7 @@
 #include <map>
 #include <set>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -611,8 +612,8 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--auto-policy", "auto_policy"},
 	{"--auto-disagg", "auto_disagg"},
 	{"--no-auto-disagg", "auto_disagg"},
-	{"--experimental-multi-egpu", "experimental_multi_egpu"},
-	{"--no-experimental-multi-egpu", "experimental_multi_egpu"},
+	{"--experimental-multi-egpu", "[router] experimental_multi_egpu"},
+	{"--no-experimental-multi-egpu", "[router] experimental_multi_egpu"},
 	{"--context-len", "context_len"},
 	{"--context", "context_len"},
 	{"--weights", "weights"},
@@ -1126,6 +1127,47 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (has)
 			m.decode_gpu = g;
+	}
+	if (!m.device.empty() && !m.mode_auto) {
+		FitGpuChoice dk{};
+		uint32_t didx = 0u;
+		(void)parse_canonical_device_id(m.device, dk, didx);
+		const int dev_line = t.find("device")->line;
+		bool conflict = false;
+		if (m.mode == FitExecMode::SingleCpu) {
+			conflict = true;
+		} else if (m.mode == FitExecMode::SingleMetal) {
+			conflict = (dk != FitGpuChoice::Metal);
+		} else if (m.mode == FitExecMode::SingleHip) {
+			conflict = (dk != FitGpuChoice::Hip);
+		} else if (m.mode == FitExecMode::SingleCuda) {
+			conflict = (dk != FitGpuChoice::Cuda);
+		} else if (m.mode == FitExecMode::LayerSplit ||
+		           m.mode == FitExecMode::ExpertSplit) {
+			const FitGpuChoice g1 = m.first_gpu.value_or(
+				m.mode == FitExecMode::ExpertSplit ? FitGpuChoice::Metal
+								   : FitGpuChoice::Hip);
+			const FitGpuChoice g2 = m.second_gpu.value_or(
+				m.mode == FitExecMode::ExpertSplit ? FitGpuChoice::Hip
+								   : FitGpuChoice::Metal);
+			conflict = (dk != g1 && dk != g2);
+		} else if (m.mode == FitExecMode::PrefillDecode ||
+		           m.mode == FitExecMode::PrefillAccel) {
+			const FitGpuChoice g1 = m.prefill_gpu.value_or(FitGpuChoice::Hip);
+			const FitGpuChoice g2 = m.decode_gpu.value_or(FitGpuChoice::Metal);
+			conflict = (dk != g1 && dk != g2);
+		} else if (m.mode == FitExecMode::Speculative &&
+		           (m.first_gpu.has_value() || m.second_gpu.has_value())) {
+			const FitGpuChoice g1 = m.first_gpu.value_or(FitGpuChoice::Metal);
+			const FitGpuChoice g2 = m.second_gpu.value_or(FitGpuChoice::Hip);
+			conflict = (dk != g1 && dk != g2);
+		}
+		if (conflict) {
+			return d.fail(dev_line, "model '" + m.id + "' sets mode = \"" +
+			                                std::string(fit_exec_mode_name(m.mode)) +
+			                                "\" which conflicts with device = \"" +
+			                                m.device + "\"");
+		}
 	}
 	if (int rc = get_enum(d, t, "draft_mode", "external, mtp, dflash2 or eagle3",
 	                      parse_draft_mode_name, m.draft_mode, present))
@@ -2162,14 +2204,53 @@ int load_router_config(const std::string &toml_path, const std::string &models_d
 			if (int rc = get_string(d, entry, "socket", dev.socket, present))
 				return rc;
 			if (present) {
+				const int sline = entry.find("socket")->line;
 				if (dev.kind != FitGpuChoice::Hip) {
-					return d.fail(entry.find("socket")->line,
+					return d.fail(sline,
 					              "[[devices]] 'socket' is valid only for kind "
 					              "= \"hip\"");
 				}
 				if (dev.socket.empty()) {
-					return d.fail(entry.find("socket")->line,
+					return d.fail(sline,
 					              "[[devices]] 'socket' must be non-empty");
+				}
+				for (unsigned char c : dev.socket) {
+					if (c < 0x20u || c == 0x7Fu) {
+						return d.fail(sline,
+						              "[[devices]] 'socket' must not "
+						              "contain control characters");
+					}
+				}
+				if (dev.socket.rfind("~/", 0u) == 0u) {
+					const char *home = std::getenv("HOME");
+					if (!home || home[0] == '\0') {
+						return d.fail(sline,
+						              "[[devices]] 'socket' cannot expand "
+						              "'~' because $HOME is not set");
+					}
+					dev.socket = std::string(home) + dev.socket.substr(1u);
+					for (unsigned char c : dev.socket) {
+						if (c < 0x20u || c == 0x7Fu) {
+							return d.fail(sline,
+							              "[[devices]] 'socket' must "
+							              "not contain control "
+							              "characters");
+						}
+					}
+				} else if (dev.socket[0] != '/') {
+					return d.fail(sline,
+					              "[[devices]] 'socket' must be an absolute "
+					              "path starting with '/' or '~/'");
+				}
+				if (dev.socket.size() >= sizeof(sockaddr_un::sun_path)) {
+					return d.fail(
+						sline,
+						"[[devices]] 'socket' path exceeds Unix socket "
+						"limit (" +
+							std::to_string(
+								sizeof(sockaddr_un::sun_path) -
+								1u) +
+							" bytes)");
 				}
 			}
 			double vgb = 0.0;

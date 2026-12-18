@@ -1978,13 +1978,21 @@ void test_router_config_devices_and_cuda()
 		CHECK(!cfg.devices[1].enabled);
 	}
 
-	/* $CINDER_EXPERIMENTAL_MULTI_EGPU=1 enables multi-eGPU unless overridden to false. */
+	/* $CINDER_EXPERIMENTAL_MULTI_EGPU=1 enables multi-eGPU unless overridden to false by TOML
+	 * or CLI --no-experimental-multi-egpu. */
 	{
 		::setenv("CINDER_EXPERIMENTAL_MULTI_EGPU", "1", 1);
 		RouterConfig cfg;
 		std::string err;
 		CHECK(fx.load(two_egpu_toml, cfg, err) == 0);
 		CHECK(cfg.experimental_multi_egpu);
+		CHECK(fx.load("[router]\nexperimental_multi_egpu = false\n" + two_egpu_toml, cfg,
+		              err) == -EINVAL);
+		CHECK_CONTAINS(err, "experimental_multi_egpu = true");
+		const std::string p = fx.td.at("conf/env_ov_false.toml");
+		write_file(p, two_egpu_toml);
+		CHECK(load_router_config(p, fx.models_dir, false, cfg, &err, false) == -EINVAL);
+		CHECK_CONTAINS(err, "experimental_multi_egpu = true");
 		::unsetenv("CINDER_EXPERIMENTAL_MULTI_EGPU");
 	}
 
@@ -2023,7 +2031,73 @@ void test_router_config_devices_and_cuda()
 	                    "extra_args = [\"--experimental-multi-egpu\"]\n",
 	                    -EINVAL,
 	                    "4: extra_args must not contain '--experimental-multi-egpu': set it "
-	                    "with the 'experimental_multi_egpu' key instead");
+	                    "with the '[router] experimental_multi_egpu' key instead");
+
+	/* [[devices]] socket validation: reject control chars, relative/flag paths, and overlong paths. */
+	expect_config_error(
+		fx, "[[devices]]\nid = \"hip:0\"\nsocket = \"relative.sock\"\n", -EINVAL,
+		"3: [[devices]] 'socket' must be an absolute path starting with '/' or '~/'");
+	expect_config_error(
+		fx, "[[devices]]\nid = \"hip:0\"\nsocket = \"--bad-flag\"\n", -EINVAL,
+		"3: [[devices]] 'socket' must be an absolute path starting with '/' or '~/'");
+	expect_config_error(fx, "[[devices]]\nid = \"hip:0\"\nsocket = \"/tmp/bad\\n.sock\"\n",
+	                    -EINVAL, "3: [[devices]] 'socket' must not contain control characters");
+	{
+		const std::string long_sock = "/tmp/" + std::string(140u, 'a') + ".sock";
+		expect_config_error(
+			fx, "[[devices]]\nid = \"hip:0\"\nsocket = \"" + long_sock + "\"\n",
+			-EINVAL,
+			"3: [[devices]] 'socket' path exceeds Unix socket limit (103 bytes)");
+	}
+	/* ~/ expansion for [[devices]] socket succeeds and yields an absolute path. */
+	{
+		RouterConfig cfg;
+		std::string err;
+		const char *orig_home = std::getenv("HOME");
+		const std::string saved_home = orig_home ? orig_home : "";
+		::setenv("HOME", "/tmp", 1);
+		CHECK(fx.load("[[devices]]\nid = \"hip:0\"\nsocket = \"~/macrdnad.sock\"\n", cfg,
+		              err) == 0);
+		CHECK(cfg.devices.size() == 1u);
+		CHECK_STR(cfg.devices[0].socket, "/tmp/macrdnad.sock");
+		if (orig_home)
+			::setenv("HOME", saved_home.c_str(), 1);
+		else
+			::unsetenv("HOME");
+	}
+
+	/* Contradictory (mode, device) combinations are rejected at config load. */
+	expect_config_error(fx,
+	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+	                    "mode = \"single-metal\"\ndevice = \"cuda:0\"\n",
+	                    -EINVAL,
+	                    "5: model 'a' sets mode = \"single-metal\" which conflicts with device "
+	                    "= \"cuda:0\"");
+	expect_config_error(
+		fx,
+		"[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+		"mode = \"single-cuda\"\ndevice = \"hip:0\"\n",
+		-EINVAL,
+		"5: model 'a' sets mode = \"single-cuda\" which conflicts with device = \"hip:0\"");
+	expect_config_error(
+		fx,
+		"[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+		"mode = \"single-hip\"\ndevice = \"metal\"\n",
+		-EINVAL,
+		"5: model 'a' sets mode = \"single-hip\" which conflicts with device = \"metal\"");
+	expect_config_error(
+		fx,
+		"[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+		"mode = \"single-cpu\"\ndevice = \"metal\"\n",
+		-EINVAL,
+		"5: model 'a' sets mode = \"single-cpu\" which conflicts with device = \"metal\"");
+	expect_config_error(fx,
+	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+	                    "mode = \"layer-split\"\nfirst_gpu = \"hip\"\nsecond_gpu = \"metal\"\n"
+	                    "device = \"cuda:0\"\n",
+	                    -EINVAL,
+	                    "7: model 'a' sets mode = \"layer-split\" which conflicts with device "
+	                    "= \"cuda:0\"");
 
 	std::printf("  [PASS] router config [[devices]], CUDA fields, and single-eGPU gate\n");
 }

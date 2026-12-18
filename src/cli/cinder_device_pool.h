@@ -80,6 +80,13 @@ struct ChildProcessOps {
 	/* True while the child process exists (an exited but unreaped child counts as dead). */
 	std::function<bool(pid_t pid)> is_alive;
 	std::function<HardwareProfile()> probe_hardware;
+	/*
+	 * Optional side-effect-free hardware probe for a candidate config (used during init() and
+	 * reload_config() before validate_pins() so failed reloads never mutate live spawn state).
+	 */
+	std::function<HardwareProfile(const std::vector<RouterDeviceConfig> &devices,
+	                              AutoPolicy policy, bool experimental_multi_egpu)>
+		probe_hardware_for_config;
 	std::function<int(const std::string &model_path, KvCacheType k, KvCacheType v, ModelFootprint &out,
 			  std::string *err)>
 		inspect_model;
@@ -90,7 +97,8 @@ struct ChildProcessOps {
 	 */
 	std::function<int(const RouterModelConfig &model, const HardwareProfile &hw,
 	                  AutoPolicy policy, uint64_t locked_metal, uint64_t locked_hip,
-	                  ModelFootprint &out, std::string &out_resolved_weights, std::string *err)>
+	                  uint64_t locked_cuda, ModelFootprint &out,
+	                  std::string &out_resolved_weights, std::string *err)>
 		inspect_model_isq;
 	/* Monotonic milliseconds; drives LRU order and idle TTLs (defaults to steady_clock). */
 	std::function<int64_t()> now_ms;
@@ -150,6 +158,10 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &model, 
                                                 const std::string &port_file,
                                                 const std::string &calibration_path = {},
                                                 bool no_calibration = false);
+
+/* Map a logical CUDA device index through an optional pre-existing parent CUDA_VISIBLE_DEVICES
+ * list so a child process pinned to logical index `logical_idx` targets the right physical GPU. */
+std::string resolve_child_cuda_visible_devices(uint32_t logical_idx, const char *parent_cvd);
 
 class DevicePoolManager;
 
@@ -379,9 +391,7 @@ private:
 	FitRequest make_fit_request_locked(const Slot &slot,
 	                                   const std::string &target_dev_override = {}) const;
 	FitPlan plan_slot_locked(const Slot &slot) const;
-	void  used_locked(uint64_t &metal, uint64_t &hip, uint32_t &loaded) const;
 	void used_by_device_locked(std::map<std::string, uint64_t> &by_dev, uint32_t &loaded) const;
-	void  pinned_locked(uint64_t &metal, uint64_t &hip) const;
 	void pinned_by_device_locked(std::map<std::string, uint64_t> &by_dev) const;
 	Victim begin_unload_locked(Slot &slot);
 	void  reap_locked(std::unique_lock<std::mutex> &lk, const std::vector<Victim> &victims);
