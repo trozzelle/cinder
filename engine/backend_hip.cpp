@@ -6954,6 +6954,7 @@ private:
 			if (!err.empty())
 				std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
 			/* Drain the stream before the allocation an in-flight chunk may target is released. */
+			stream_dirty_ = true;
 			(void)sync();
 			free_dev(ptr);
 			return rc;
@@ -16325,7 +16326,13 @@ bool probe_hip_device_vram(const std::string &hip_lib_path,
 	rcfg.flavor = GpuRuntimeFlavor::Hip;
 	rcfg.lib_path = hip_lib_path;
 	rcfg.load_module = false;
-	return HipRuntime::probe_device_vram(rcfg, out_free_bytes, out_total_bytes) == 0;
+	if (HipRuntime::probe_device_vram(rcfg, out_free_bytes, out_total_bytes, nullptr,
+	                                  nullptr) != 0) {
+		out_total_bytes = 0u;
+		out_free_bytes = 0u;
+		return false;
+	}
+	return true;
 }
 
 } /* namespace cinder */
