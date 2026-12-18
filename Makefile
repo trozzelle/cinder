@@ -3884,8 +3884,8 @@ SHELLCHECK ?= shellcheck
 ACTIONLINT ?= actionlint
 RUFF ?= ruff
 LYCHEE ?= lychee
-CLANG_FORMAT ?= $(or $(shell command -v clang-format 2>/dev/null),$(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/clang-format /opt/homebrew/opt/llvm/bin/clang-format /usr/local/opt/llvm@22/bin/clang-format /usr/local/opt/llvm/bin/clang-format)),clang-format)
-GIT_CLANG_FORMAT ?= $(or $(shell command -v git-clang-format 2>/dev/null),$(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/git-clang-format /opt/homebrew/opt/llvm/bin/git-clang-format /usr/local/opt/llvm@22/bin/git-clang-format /usr/local/opt/llvm/bin/git-clang-format)),git-clang-format)
+CLANG_FORMAT ?= $(or $(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/clang-format /usr/local/opt/llvm@22/bin/clang-format)),$(shell command -v clang-format 2>/dev/null),$(firstword $(wildcard /opt/homebrew/opt/llvm/bin/clang-format /usr/local/opt/llvm/bin/clang-format)),clang-format)
+GIT_CLANG_FORMAT ?= $(or $(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/git-clang-format /usr/local/opt/llvm@22/bin/git-clang-format)),$(shell command -v git-clang-format 2>/dev/null),$(firstword $(wildcard /opt/homebrew/opt/llvm/bin/git-clang-format /usr/local/opt/llvm/bin/git-clang-format)),git-clang-format)
 FORMAT_BASE ?=
 FORMAT_ALL ?= 0
 
