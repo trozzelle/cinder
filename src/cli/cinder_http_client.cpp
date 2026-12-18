@@ -528,10 +528,11 @@ bool valid_header_token(std::string_view s)
 
 std::string build_http_request(const char *method, const cinder::HttpEndpoint &u,
                                const std::string &bearer_token, const char *accept,
-                               const std::string *json_body)
+                               const std::string *body,
+                               const char *content_type = "application/json")
 {
 	std::string req;
-	req.reserve(256u + (json_body ? json_body->size() : 0u));
+	req.reserve(256u + (body ? body->size() : 0u));
 	req += method;
 	req += " ";
 	req += u.path;
@@ -543,13 +544,16 @@ std::string build_http_request(const char *method, const cinder::HttpEndpoint &u
 		req += "\r\nAuthorization: Bearer ";
 		req += bearer_token;
 	}
-	if (json_body != nullptr) {
-		req += "\r\nContent-Type: application/json\r\nContent-Length: ";
-		req += std::to_string(json_body->size());
+	if (body != nullptr) {
+		req += "\r\nContent-Type: ";
+		req += (content_type && content_type[0] != '\0') ? content_type
+		                                                 : "application/json";
+		req += "\r\nContent-Length: ";
+		req += std::to_string(body->size());
 	}
 	req += "\r\nConnection: close\r\n\r\n";
-	if (json_body != nullptr)
-		req += *json_body;
+	if (body != nullptr)
+		req += *body;
 	return req;
 }
 
@@ -672,16 +676,17 @@ int read_buffered_body(int fd,
 	}
 }
 
-int http_roundtrip_buffered(const char *method,
-			    const std::string &url,
-			    const std::string *json_body,
-			    const HttpRequestOptions &opts,
-			    HttpResponse &out,
-			    std::string *err)
+int http_roundtrip_buffered(const char *method, const std::string &url, const char *accept,
+                            const std::string &content_type, const std::string *body,
+                            const HttpRequestOptions &opts, HttpResponse &out, std::string *err)
 {
 	out = HttpResponse{};
 	if (!valid_header_token(opts.bearer_token)) {
 		set_err(err, "bearer token contains CR/LF characters");
+		return -EINVAL;
+	}
+	if (content_type.empty() || !valid_header_token(content_type)) {
+		set_err(err, "invalid Content-Type header");
 		return -EINVAL;
 	}
 	cinder::HttpEndpoint u;
@@ -697,7 +702,8 @@ int http_roundtrip_buffered(const char *method,
 	if (rc != 0)
 		return rc;
 
-	const std::string req = build_http_request(method, u, opts.bearer_token, "application/json", json_body);
+	const std::string req = build_http_request(method, u, opts.bearer_token, accept, body,
+	                                           content_type.c_str());
 	rc = send_all(sock.fd, req, deadline, opts.cancel_flag, err);
 	if (rc != 0)
 		return rc;
@@ -743,21 +749,25 @@ int pick_ephemeral_loopback_port(uint16_t &out_port, std::string *err)
 
 } /* namespace */
 
-int http_get(const std::string &url,
-	     const HttpRequestOptions &opts,
-	     HttpResponse &out,
-	     std::string *err)
+int http_get(const std::string &url, const HttpRequestOptions &opts, HttpResponse &out,
+             std::string *err)
 {
-	return http_roundtrip_buffered("GET", url, nullptr, opts, out, err);
+	return http_roundtrip_buffered("GET", url, "application/json", "application/json", nullptr,
+	                               opts, out, err);
 }
 
-int http_post_json(const std::string &url,
-		   const std::string &json_body,
-		   const HttpRequestOptions &opts,
-		   HttpResponse &out,
-		   std::string *err)
+int http_post_json(const std::string &url, const std::string &json_body,
+                   const HttpRequestOptions &opts, HttpResponse &out, std::string *err)
 {
-	return http_roundtrip_buffered("POST", url, &json_body, opts, out, err);
+	return http_roundtrip_buffered("POST", url, "application/json", "application/json",
+	                               &json_body, opts, out, err);
+}
+
+int http_post_raw(const std::string &url, const std::string &content_type,
+                  const std::string &raw_body, const HttpRequestOptions &opts, HttpResponse &out,
+                  std::string *err)
+{
+	return http_roundtrip_buffered("POST", url, "*/*", content_type, &raw_body, opts, out, err);
 }
 
 int http_post_sse(const std::string &url,

@@ -536,11 +536,48 @@ void test_http_post_sse_truncated_chunked_and_missing_done()
 	}
 }
 
+void test_http_post_raw_multipart_and_validation()
+{
+	std::string seen_req;
+	const std::string binary_payload("abc\0def\x01\x7f", 9u);
+	const std::string binary_reply("RIFF\0\0\0\0WAVE", 12u);
+
+	MockTcpServer srv([&](int cfd, const std::string &req) {
+		seen_req = req;
+		const std::string resp =
+			"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+			std::to_string(binary_reply.size()) + "\r\nConnection: close\r\n\r\n" +
+			binary_reply;
+		write_all(cfd, resp);
+	});
+
+	HttpRequestOptions opts;
+	opts.bearer_token = "tok123";
+	HttpResponse out;
+	std::string err;
+	const int rc = http_post_raw(srv.url("/v1/audio/transcriptions"),
+	                             "multipart/form-data; boundary=testbound", binary_payload,
+	                             opts, out, &err);
+	assert(rc == 0);
+	assert(out.status == 200);
+	assert(out.body == binary_reply);
+	assert(seen_req.find("Content-Type: multipart/form-data; boundary=testbound\r\n") !=
+	       std::string::npos);
+	assert(seen_req.find("Authorization: Bearer tok123\r\n") != std::string::npos);
+	assert(seen_req.find(binary_payload) != std::string::npos);
+
+	/* Reject empty or CR/LF-injected Content-Type. */
+	assert(http_post_raw(srv.url("/v1/x"), "", "body", opts, out, &err) == -EINVAL);
+	assert(http_post_raw(srv.url("/v1/x"), "text/plain\r\nX-Injected: 1", "body", opts, out,
+	                     &err) == -EINVAL);
+}
+
 } /* namespace */
 
 int main()
 {
 	test_http_get_with_bearer();
+	test_http_post_raw_multipart_and_validation();
 	test_http_post_json_chunked();
 	test_http_post_sse_content_length_and_done();
 	test_unix_socket_get_post_sse();
