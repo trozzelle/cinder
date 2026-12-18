@@ -147,12 +147,33 @@ public:
 				add_f32(p + "ffn_gate_inp.weight", {d, ne}, 0.1f);
 				add_norm(p + "ffn_gate_inp.scale", {d});
 				add_norm(p + "ffn_down_exps.scale", {ne});
+				/* Draw in identical [e][gate | up] logical order so fused and split
+				 * stores represent the exact same expert weights. */
+				const size_t half = static_cast<size_t>(d) * edff;
+				std::vector<float> fused(static_cast<size_t>(ne) * 2u * half);
+				for (float &x : fused)
+					x = next_f(0.05f);
 				if (fused_exps) {
-					add_f32(p + "ffn_gate_up_exps.weight", {d, 2u * edff, ne},
-					        0.05f);
+					add_vec(p + "ffn_gate_up_exps.weight", {d, 2u * edff, ne},
+					        std::move(fused));
 				} else {
-					add_f32(p + "ffn_gate_exps.weight", {d, edff, ne}, 0.05f);
-					add_f32(p + "ffn_up_exps.weight", {d, edff, ne}, 0.05f);
+					std::vector<float> gate(static_cast<size_t>(ne) * half);
+					std::vector<float> up(static_cast<size_t>(ne) * half);
+					for (uint32_t e = 0u; e < ne; ++e) {
+						const float *src =
+							fused.data() +
+							static_cast<size_t>(e) * 2u * half;
+						std::memcpy(gate.data() +
+						                    static_cast<size_t>(e) * half,
+						            src, half * sizeof(float));
+						std::memcpy(up.data() +
+						                    static_cast<size_t>(e) * half,
+						            src + half, half * sizeof(float));
+					}
+					add_vec(p + "ffn_gate_exps.weight", {d, edff, ne},
+					        std::move(gate));
+					add_vec(p + "ffn_up_exps.weight", {d, edff, ne},
+					        std::move(up));
 				}
 				add_f32(p + "ffn_down_exps.weight", {edff, d, ne}, 0.05f);
 			}

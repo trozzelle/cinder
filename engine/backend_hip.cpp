@@ -14741,9 +14741,9 @@ private:
 	{
 		if (!kv_type_is_valid(plan.kv_type_k) || !kv_type_is_valid(plan.kv_type_v))
 			return -EINVAL;
-		if (cfg_.uses_mla() && kv_type_is_rotated(plan.kv_type_k) &&
+		if (cfg_.uses_mla() && !experts_only_ && kv_type_is_rotated(plan.kv_type_k) &&
 		    ((cfg_.mla.kv_lora_rank % 32u) != 0u || (cfg_.mla.rope_dim() % 32u) != 0u))
-			return -EINVAL;
+			return -ENOTSUP;
 		if (!recurrent_state_format_is_valid_live(plan.live_state_format))
 			return -EINVAL;
 		/* A standalone MLA MTP block has no trunk layers, hence no paged KV, yet still decodes through the Split-K scratch. */

@@ -1298,6 +1298,8 @@ private:
 		gen_noise_res_.clear();
 		gen_resblocks_.clear();
 		gen_conv_post_ = DevConv1dF32{};
+		stft_win_ = DevVec{};
+		stft_tw_ = nullptr;
 
 		reset_scratch(d_ids_);
 		reset_scratch(d_style_);
@@ -1623,6 +1625,45 @@ private:
 			                            "gen.resblock");
 		if (rc == 0)
 			rc = upload_conv1d(hw.gen_conv_post, gen_conv_post_, err, "gen.conv_post");
+		if (rc == 0) {
+			constexpr float kPi = 3.14159265358979323846f;
+			const uint32_t n_fft = cfg.istftnet.gen_istft_n_fft;
+			const uint32_t n_freqs = n_fft / 2u + 1u;
+			std::vector<float> win(n_fft, 0.0f);
+			for (uint32_t n = 0u; n < n_fft; ++n) {
+				win[n] =
+					0.5f * (1.0f - std::cos(2.0f * kPi * static_cast<float>(n) /
+				                                static_cast<float>(n_fft)));
+			}
+			rc = upload_vec_f32(win, stft_win_, err, "gen.stft_win");
+			if (rc == 0) {
+				std::vector<double> tw(static_cast<size_t>(n_freqs) * n_fft * 2u,
+				                       0.0);
+				for (uint32_t k = 0u; k < n_freqs; ++k) {
+					const double w0 = 2.0 * static_cast<double>(kPi) *
+					                  static_cast<double>(k) /
+					                  static_cast<double>(n_fft);
+					for (uint32_t n = 0u; n < n_fft; ++n) {
+						const double ang = w0 * static_cast<double>(n);
+						const size_t base =
+							(static_cast<size_t>(k) * n_fft + n) * 2u;
+						tw[base + 0u] = std::cos(ang);
+						tw[base + 1u] = -std::sin(ang);
+					}
+				}
+				const size_t tw_bytes = tw.size() * sizeof(double);
+				stft_tw_ = alloc_dev(tw_bytes);
+				if (!stft_tw_) {
+					set_err(err,
+					        "HipKokoroBackend: STFT twiddle allocation failed");
+					return -ENOMEM;
+				}
+				rc = upload(stft_tw_, tw.data(), tw_bytes);
+				if (rc != 0)
+					set_err(err,
+					        "HipKokoroBackend: STFT twiddle upload failed");
+			}
+		}
 		return rc;
 	}
 
@@ -2371,7 +2412,9 @@ private:
 		const uint32_t n_freqs = n_fft / 2u + 1u;
 		if (rc == 0) {
 			rc = launch(fn_.stft, blocks_for(t_har_est), n_freqs, 256u,
-			            static_cast<const void *>(d_sine_.p), d_har_.p, l_audio,
+			            static_cast<const void *>(d_sine_.p),
+			            static_cast<const void *>(stft_win_.p),
+			            static_cast<const void *>(stft_tw_), d_har_.p, l_audio,
 			            t_har_est, n_fft, hop);
 		}
 
@@ -2541,6 +2584,8 @@ private:
 	std::vector<DevAdaINResBlock1F32> gen_noise_res_;
 	std::vector<DevAdaINResBlock1F32> gen_resblocks_;
 	DevConv1dF32 gen_conv_post_;
+	DevVec stft_win_;
+	void *stft_tw_ = nullptr;
 
 	ScratchBuf d_ids_;
 	ScratchBuf d_style_;
