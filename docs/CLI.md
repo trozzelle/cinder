@@ -340,6 +340,72 @@ cinder launch codex --url http://127.0.0.1:18080 --model coder --dry-run
 - **Flags:** `--url`, `-m/--model`, `--api-key` (default `$CINDER_API_KEY`), `--managed`, `--mode`, `--kv-type`, `--context-len`, `--serve-arg`, `--startup-timeout`, `--print-env` (unsupported with `pi`/`omp`, which require an ephemeral `-e` extension file), `--dry-run` (redacts non-placeholder API keys), `--no-pull`, and `-- <agent args...>`.
 - **Exit codes:** `0` on success, `1` on runtime/probe/server failure, `2` on invalid arguments or unsupported `--print-env` combinations, `127` when the target binary is not found or fails to exec, and `128 + signal` when terminated by a signal.
 
+## Native MCP Server (`cinder mcp`)
+
+`cinder mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdin`/`stdout` (auto-detecting newline-delimited JSON-RPC and `Content-Length` framing, with all diagnostics isolated to `stderr`). Local catalog, hardware, model-fit, and diagnostic tools work even when no server is running; inference, media, and load/unload tools connect to an existing `cinder-serve` or `cinder serve --router` endpoint over TCP or a `unix:` socket without spawning hidden background GPU processes.
+
+```sh
+# Connect to a local server or router (default: $CINDER_URL or http://127.0.0.1:18080)
+cinder mcp
+cinder mcp --url unix:/tmp/cinder.sock
+cinder mcp --url http://127.0.0.1:18080 --read-only
+```
+
+- **Flags:**
+  - `--url <URL>` — Cinder server or router URL (default: `$CINDER_URL` or `http://127.0.0.1:18080`; accepts `http://`, `unix:/path`, and `http+unix://<percent-encoded-path>`).
+  - `--api-key <KEY>` — Bearer token forwarded to the server (default: `$CINDER_API_KEY`; never echoed in tool outputs or errors).
+  - `--models-dir <DIR>` — Local model cache directory (default: `$CINDER_MODELS_DIR` or `~/.cache/cinder/models`).
+  - `--read-only` — Omits mutating tools (`cinder_load_model`, `cinder_unload_model`, `cinder_pull_model`) from `tools/list`, rejects direct calls to them with `isError: true`, and disables file writes via `output_path` in `cinder_speak`.
+  - `--timeout-ms <MS>` — HTTP timeout for inference and media requests in milliseconds (default: `300000`, range `1000..3600000`).
+
+### MCP Tools & Resources
+
+| Tool / Resource | Category | Notes |
+|---|---|---|
+| `cinder_list_models` | Catalog | Lists locally cached models and (when reachable) live `/v1/models` entries. |
+| `cinder_model_info` | Catalog | Zero-GPU checkpoint footprint and auto-fit placement plan against host RAM, Metal, and attached R9700. |
+| `cinder_status` | Diagnostics | Host hardware, `macrdnad` telemetry, and live server `/health` + `/v1/status` (degrades gracefully if offline). |
+| `cinder_doctor` | Diagnostics | Runs `cinder doctor` host, prefix, `macrdna` SDK, and daemon checks as structured JSON. |
+| `cinder_chat` | Inference | Calls `/v1/chat/completions` (`messages` or `prompt`, optional `system`, `temperature`, `top_p`, `max_tokens`, `reasoning_effort`, `json_schema`). |
+| `cinder_embed` | Inference | Calls `/v1/embeddings` for a string or string array (optional `dimensions`). |
+| `cinder_rerank` | Inference | Calls `/v1/rerank` for a `query` and candidate `documents` (optional `top_n`). |
+| `cinder_transcribe` | Media | Uploads a local regular audio file (`audio_path`) to `/v1/audio/transcriptions` (or `/v1/audio/translations`). |
+| `cinder_speak` | Media | Calls `/v1/audio/speech`; returns inline base64 audio (up to 10 MiB) or atomically writes `0600` to `output_path` (disabled under `--read-only`). |
+| `cinder_load_model` | Lifecycle | Calls `POST /v1/models/load` on a router (falls back to empty `/api/generate` with `keep_alive: -1` on single-model `cinder-serve`). Disabled under `--read-only`. |
+| `cinder_unload_model` | Lifecycle | Calls `POST /v1/models/unload` on a router (falls back to `POST /v1/memory/release` on single-model `cinder-serve`). Disabled under `--read-only`. |
+| `cinder_pull_model` | Lifecycle | Downloads a Hugging Face model (`repo`, optional `file` GGUF selector) into `models_dir` with progress strictly on `stderr`. Disabled under `--read-only`. |
+| `cinder://models` | Resource | Read-only JSON snapshot of local cached models and live `/v1/models`. |
+| `cinder://status` | Resource | Read-only JSON snapshot of hardware, `macrdnad`, and live server status. |
+
+### MCP Host Configuration Examples
+
+**Claude Desktop / Cursor (`mcpServers` JSON):**
+
+```json
+{
+  "mcpServers": {
+    "cinder": {
+      "command": "cinder",
+      "args": ["mcp", "--url", "http://127.0.0.1:18080"]
+    }
+  }
+}
+```
+
+**Claude Code CLI:**
+
+```sh
+claude mcp add cinder -- cinder mcp --url http://127.0.0.1:18080
+```
+
+**Codex (`~/.codex/config.toml`):**
+
+```toml
+[mcp_servers.cinder]
+command = "cinder"
+args = ["mcp", "--url", "http://127.0.0.1:18080", "--read-only"]
+```
+
 ## Per-Host & Per-Model Calibration (`cinder calibrate`)
 
 `cinder calibrate` measures host GPU/interconnect performance and optional per-model kernel behavior, writing a hardware-fingerprinted profile that `cinder infer`, `cinder serve`, and `cinder serve --router` load automatically at startup.

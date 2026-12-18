@@ -104,7 +104,7 @@ cinder chat --url unix:/tmp/cinder.sock --prompt "Hello"
 - **Shutdown:** A clean shutdown closes the listener and unlinks the socket, but only if the path still refers to the socket this process created, so a successor's socket is never removed.
 - **Trust model:** A `unix:` listener is treated as loopback. The loopback `Host`, `Origin`, and CORS rules in [Authentication & Browser-Origin Security](#authentication--browser-origin-security) still apply, and the non-loopback-without-API-key startup warning does not fire. Because only the owning user can reach the socket, there is no network or browser exposure; `--api-key` remains available for defense in depth.
 - **Limits:** `--port` is ignored, `--port-file` is rejected (the socket path is the address), and the path must be non-empty, contain no whitespace or control characters, not end in `/`, and fit in `sockaddr_un.sun_path`.
-- **Clients:** CLI commands accept `unix:/path/to/cinder.sock` or `http+unix://<percent-encoded-path>` (for example `http+unix://%2Ftmp%2Fcinder.sock`); see [docs/CLI.md](CLI.md#unix-domain-socket-clients). Generic HTTP clients connect to the socket with any `Host` such as `localhost` (for example `curl --unix-socket`).
+- **Clients:** CLI commands — including `cinder mcp --url unix:/path/to/cinder.sock` ([docs/CLI.md](CLI.md#native-mcp-server-cinder-mcp)) — accept `unix:/path/to/cinder.sock` or `http+unix://<percent-encoded-path>` (for example `http+unix://%2Ftmp%2Fcinder.sock`); see [docs/CLI.md](CLI.md#unix-domain-socket-clients). Generic HTTP clients connect to the socket with any `Host` such as `localhost` (for example `curl --unix-socket`).
 
 ### Active-Request Keep-Awake (macOS)
 
