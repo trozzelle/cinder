@@ -5100,6 +5100,166 @@ bool test_cuda_and_multidev_router_status_and_metrics()
 	return true;
 }
 
+bool test_egpu_hotplug_failover_http_routes()
+{
+	/* CLI flag --egpu-health-interval */
+	{
+		RouterCliOverrides ov;
+		std::string err;
+		CHECK(parse_router_cli_args({"--egpu-health-interval", "12s"}, ov, err) == 0,
+		      err.c_str());
+		CHECK(ov.egpu_health_interval_sec.has_value() &&
+		              *ov.egpu_health_interval_sec == 12u,
+		      "--egpu-health-interval 12s");
+
+		RouterCliOverrides ov_off;
+		CHECK(parse_router_cli_args({"--egpu-health-interval", "off"}, ov_off, err) == 0,
+		      err.c_str());
+		CHECK(ov_off.egpu_health_interval_sec.has_value() &&
+		              *ov_off.egpu_health_interval_sec == 0u,
+		      "--egpu-health-interval off");
+	}
+
+	MockCluster cluster;
+	HardwareProfile hw_on;
+	hw_on.host_ram_bytes = 64ull * kGiB;
+	hw_on.metal_working_set_bytes = 44ull * kGiB;
+	hw_on.hip_available = true;
+	hw_on.hip_vram_total_bytes = 32ull * kGiB;
+	hw_on.hip_vram_free_bytes = 31ull * kGiB;
+	hw_on.hip_dart_pool_bytes = 2ull * kGiB;
+	cluster.custom_hw = hw_on;
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 4ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"] = 6ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/auto.gguf"] = 6ull * kGiB;
+
+	RouterServerOptions opts;
+	opts.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.config.egpu_health_interval_sec = 0u; /* drive probes deterministically */
+	opts.config.models[1].mode_auto = false;
+	opts.config.models[1].mode = FitExecMode::SingleHip;
+	RouterModelConfig auto_m;
+	auto_m.id = "auto-m";
+	auto_m.model = "/mock/auto.gguf";
+	auto_m.model_path = "/mock/auto.gguf";
+	auto_m.context_len = 4096u;
+	opts.config.models.push_back(auto_m);
+	opts.api_key = "k123";
+	opts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {
+		{"Authorization", "Bearer k123"}};
+
+	/* Load both coder (single-hip) and auto-m (auto -> hip:0). */
+	CHECK(http_request(port, "POST", "/v1/models/load", "{\"model\":\"coder\"}", auth).status ==
+	              200,
+	      "load coder on hip:0");
+	auto la = http_request(port, "POST", "/v1/models/load", "{\"model\":\"auto-m\"}", auth);
+	CHECK(la.status == 200, "load auto-m on hip:0");
+
+	/* Simulate eGPU unplug (2 probes). */
+	{
+		std::lock_guard<std::mutex> lk(cluster.mu);
+		HardwareProfile hw_off = hw_on;
+		hw_off.hip_available = false;
+		hw_off.hip_vram_total_bytes = 0u;
+		hw_off.hip_vram_free_bytes = 0u;
+		hw_off.external_gpus.clear();
+		cluster.custom_hw = hw_off;
+	}
+	srv.probe_devices_now();
+	srv.probe_devices_now();
+
+	/* Explicit single-hip model returns 503 + Retry-After: 5 + device_offline. */
+	auto off_chat = http_request(
+		port, "POST", "/v1/chat/completions",
+		"{\"model\":\"coder\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+		auth);
+	CHECK(off_chat.status == 503, "explicit single-hip while offline returns 503");
+	CHECK(off_chat.headers["retry-after"] == "5", "503 device_offline includes Retry-After: 5");
+	JsonValue off_j;
+	CHECK(json_parse(off_chat.body, off_j) == 0 &&
+	              off_j["error"]["code"].as_string() == "device_offline",
+	      "503 error code is device_offline");
+
+	auto off_load =
+		http_request(port, "POST", "/v1/models/load", "{\"model\":\"coder\"}", auth);
+	CHECK(off_load.status == 503 && off_load.headers["retry-after"] == "5",
+	      "/v1/models/load offline returns 503 + Retry-After: 5");
+
+	/* Anthropic (/v1/messages) and Ollama (/api/chat) also return 503 + Retry-After: 5. */
+	auto off_anth = http_request(
+		port, "POST", "/v1/messages",
+		"{\"model\":\"coder\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\","
+		"\"content\":\"hi\"}]}",
+		auth);
+	CHECK(off_anth.status == 503 && off_anth.headers["retry-after"] == "5",
+	      "/v1/messages offline returns 503 + Retry-After: 5");
+
+	auto off_oll = http_request(
+		port, "POST", "/api/chat",
+		"{\"model\":\"coder\",\"stream\":false,\"messages\":[{\"role\":\"user\","
+		"\"content\":\"hi\"}]}",
+		auth);
+	CHECK(off_oll.status == 503 && off_oll.headers["retry-after"] == "5",
+	      "/api/chat offline returns 503 + Retry-After: 5");
+
+	/* Unpinned auto model fails over lazily to SingleMetal on next chat request. */
+	auto ok_auto = http_request(
+		port, "POST", "/v1/chat/completions",
+		"{\"model\":\"auto-m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+		auth);
+	CHECK(ok_auto.status == 200, "auto-m fails over to Metal and returns 200");
+
+	/* Verify /v1/status egpu_events and /metrics counters. */
+	auto st_r = http_request(port, "GET", "/v1/status", "", auth);
+	CHECK(st_r.status == 200, "GET /v1/status");
+	JsonValue st_j;
+	CHECK(json_parse(st_r.body, st_j) == 0 &&
+	              st_j["egpu_events"]["disconnects"].as_int() == 1 &&
+	              st_j["egpu_events"]["failovers"].as_int() == 1 &&
+	              st_j["egpu_events"]["reconnects"].as_int() == 0,
+	      "/v1/status egpu_events reports disconnect=1 failover=1 reconnect=0");
+
+	auto met_r = http_request(port, "GET", "/metrics", "", auth);
+	CHECK(met_r.status == 200, "GET /metrics");
+	CHECK(met_r.body.find("cinder_router_egpu_disconnects_total 1") != std::string::npos,
+	      "metrics disconnects_total 1");
+	CHECK(met_r.body.find("cinder_router_egpu_failovers_total 1") != std::string::npos,
+	      "metrics failovers_total 1");
+	CHECK(met_r.body.find("cinder_router_device_online{device=\"hip:0\"} 0") !=
+	              std::string::npos,
+	      "metrics hip:0 online 0");
+
+	/* Simulate hot-plug reconnect -> coder recovers on hip:0 without evicting auto-m. */
+	{
+		std::lock_guard<std::mutex> lk(cluster.mu);
+		cluster.custom_hw = hw_on;
+	}
+	srv.probe_devices_now();
+	auto st_back = http_request(port, "GET", "/v1/status", "", auth);
+	JsonValue stb_j;
+	CHECK(json_parse(st_back.body, stb_j) == 0 &&
+	              stb_j["egpu_events"]["reconnects"].as_int() == 1,
+	      "/v1/status egpu_events.reconnects == 1");
+	auto met_back = http_request(port, "GET", "/metrics", "", auth);
+	CHECK(met_back.status == 200 &&
+	              met_back.body.find("cinder_router_egpu_reconnects_total 1") !=
+	                      std::string::npos,
+	      "metrics reconnects_total 1");
+	auto load_back =
+		http_request(port, "POST", "/v1/models/load", "{\"model\":\"coder\"}", auth);
+	CHECK(load_back.status == 200, "coder reloads cleanly on hip:0 after hot-plug reconnect");
+
+	srv.stop();
+	std::printf("[PASS] test_egpu_hotplug_failover_http_routes\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -5126,6 +5286,7 @@ int main()
 	(void)test_router_keep_awake_lifecycle();
 	(void)test_auto_disagg_router_config();
 	(void)test_cuda_and_multidev_router_status_and_metrics();
+	(void)test_egpu_hotplug_failover_http_routes();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

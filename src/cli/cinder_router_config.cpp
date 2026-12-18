@@ -614,6 +614,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--no-auto-disagg", "auto_disagg"},
 	{"--experimental-multi-egpu", "[router] experimental_multi_egpu"},
 	{"--no-experimental-multi-egpu", "[router] experimental_multi_egpu"},
+	{"--egpu-health-interval", "[router] egpu_health_interval"},
 	{"--context-len", "context_len"},
 	{"--context", "context_len"},
 	{"--weights", "weights"},
@@ -1500,6 +1501,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                  "idle_ttl",
 	                                  "load_wait_timeout",
 	                                  "shutdown_timeout",
+	                                  "egpu_health_interval",
 	                                  "gpu_watchdog_sec",
 	                                  "prefix_cache_disk_mb",
 	                                  "prefix_cache_dir",
@@ -1572,6 +1574,10 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		return rc;
 	if (present)
 		cfg.shutdown_timeout_sec = u;
+	if (int rc = get_duration(d, t, "egpu_health_interval", u, present))
+		return rc;
+	if (present)
+		cfg.egpu_health_interval_sec = u;
 	if (int rc = get_uint(d, t, "gpu_watchdog_sec", 0, static_cast<int64_t>(UINT32_MAX), u,
 	                      present))
 		return rc;
