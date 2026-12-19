@@ -1471,9 +1471,6 @@ void test_session_backend_factories()
 void test_speech_factory_propagates_hip_lib_and_hsaco(const std::string &mock_hip_path,
                                                       const std::string &mock_nomemset_path)
 {
-	::unsetenv("CINDER_HIP_LIB");
-	::unsetenv("CINDER_HSACO");
-
 	TempDir tmp("hip_sentinel");
 	REQUIRE(!tmp.path.empty());
 	const fs::path whisper_dir = tmp.path / "whisper";
@@ -1851,11 +1848,9 @@ void test_bootstrap_speech_session_modality_mismatch()
 }
 
 void test_session_runtime_owner_and_kokoro_hip_bootstrap(const std::string &mock_hip_path,
-                                                         const std::string &mock_nomemset_path)
+                                                         const std::string &mock_nomemset_path,
+                                                         bool run_metal_tests)
 {
-	::unsetenv("CINDER_HIP_LIB");
-	::unsetenv("CINDER_HSACO");
-
 	TempDir tmp("rt_owner");
 	REQUIRE(!tmp.path.empty());
 	const fs::path whisper_dir = tmp.path / "whisper";
@@ -2069,50 +2064,52 @@ void test_session_runtime_owner_and_kokoro_hip_bootstrap(const std::string &mock
 		k_sess.tts.reset();
 	}
 
-	/* 5. SessionRuntimeOwner::flush_residency() is safe when null and preserves MetalRuntime
-	 *    across SingleMetal dormant unload and reload. */
+	/* 5. SessionRuntimeOwner::flush_residency() is safe when null and (under --metal)
+	 *    preserves MetalRuntime across SingleMetal dormant unload and reload. */
 	{
 		SessionRuntimeOwner owner;
 		owner.flush_residency();
 		CHECK(owner.metal_rt() == nullptr);
 
-		EngineOptions m_opts;
-		m_opts.model_path = whisper_dir.string();
-		m_opts.auto_mode = false;
-		m_opts.mode = ExecMode::SingleMetal;
+		if (run_metal_tests) {
+			EngineOptions m_opts;
+			m_opts.model_path = whisper_dir.string();
+			m_opts.auto_mode = false;
+			m_opts.mode = ExecMode::SingleMetal;
 
-		ProbedModelSession w_probed;
-		std::string err;
-		REQUIRE_MSG(probe_model_session(m_opts, w_probed, &err) == 0, err);
+			ProbedModelSession w_probed;
+			std::string err;
+			REQUIRE_MSG(probe_model_session(m_opts, w_probed, &err) == 0, err);
 
-		MetalRuntime *first_mrt = nullptr;
-		{
-			BootstrappedSpeechSession sess1;
-			REQUIRE_MSG(
-				bootstrap_speech_session(m_opts, w_probed, owner, sess1, &err) == 0,
-				err);
-			REQUIRE(sess1.stt != nullptr);
-			first_mrt = owner.metal_rt();
-			REQUIRE(first_mrt != nullptr);
-			CHECK(first_mrt->ready());
+			MetalRuntime *first_mrt = nullptr;
+			{
+				BootstrappedSpeechSession sess1;
+				REQUIRE_MSG(bootstrap_speech_session(m_opts, w_probed, owner, sess1,
+				                                     &err) == 0,
+				            err);
+				REQUIRE(sess1.stt != nullptr);
+				first_mrt = owner.metal_rt();
+				REQUIRE(first_mrt != nullptr);
+				CHECK(first_mrt->ready());
+			}
+
+			/* Simulate CinderServer::unload_engine_to_dormant() residency flush. */
+			owner.flush_residency();
+			REQUIRE(owner.metal_rt() == first_mrt);
+			CHECK(owner.metal_rt()->ready());
+
+			{
+				BootstrappedSpeechSession sess2;
+				REQUIRE_MSG(bootstrap_speech_session(m_opts, w_probed, owner, sess2,
+				                                     &err) == 0,
+				            err);
+				REQUIRE(sess2.stt != nullptr);
+				CHECK(owner.metal_rt() == first_mrt);
+			}
+			owner.flush_residency();
+			owner.reset();
+			CHECK(owner.metal_rt() == nullptr);
 		}
-
-		/* Simulate CinderServer::unload_engine_to_dormant() residency flush. */
-		owner.flush_residency();
-		REQUIRE(owner.metal_rt() == first_mrt);
-		CHECK(owner.metal_rt()->ready());
-
-		{
-			BootstrappedSpeechSession sess2;
-			REQUIRE_MSG(
-				bootstrap_speech_session(m_opts, w_probed, owner, sess2, &err) == 0,
-				err);
-			REQUIRE(sess2.stt != nullptr);
-			CHECK(owner.metal_rt() == first_mrt);
-		}
-		owner.flush_residency();
-		owner.reset();
-		CHECK(owner.metal_rt() == nullptr);
 	}
 }
 
@@ -2174,8 +2171,6 @@ void test_bootstrap_speech_session_full_store_and_mode_rejection()
 	/* Single-HIP propagates SessionRuntimeHandles.hip_lib_path end-to-end through
 	 * bootstrap_speech_session() without env vars. */
 	{
-		::unsetenv("CINDER_HIP_LIB");
-		::unsetenv("CINDER_HSACO");
 		EngineOptions hip_opts = base_opts;
 		hip_opts.mode = ExecMode::SingleHip;
 		SessionRuntimeHandles hip_rt{};
@@ -2232,10 +2227,18 @@ std::string resolve_default_mock_nomemset_path()
 
 int main(int argc, char **argv)
 {
+	bool run_metal_tests = false;
+	std::vector<std::string> pos_args;
+	for (int i = 1; i < argc; ++i) {
+		if (std::string(argv[i]) == "--metal")
+			run_metal_tests = true;
+		else
+			pos_args.emplace_back(argv[i]);
+	}
 	const std::string mock_hip_path =
-		(argc > 1) ? std::string(argv[1]) : resolve_default_mock_hip_path();
+		(!pos_args.empty()) ? pos_args[0] : resolve_default_mock_hip_path();
 	const std::string mock_nomemset_path =
-		(argc > 2) ? std::string(argv[2]) : resolve_default_mock_nomemset_path();
+		(pos_args.size() > 1u) ? pos_args[1] : resolve_default_mock_nomemset_path();
 
 	test_probe_stt_and_early_tts_override_rejection();
 	test_resolve_single_device_modality_mode();
@@ -2243,7 +2246,8 @@ int main(int argc, char **argv)
 	test_session_backend_factories();
 	test_speech_factory_propagates_hip_lib_and_hsaco(mock_hip_path, mock_nomemset_path);
 	test_bootstrap_speech_session_modality_mismatch();
-	test_session_runtime_owner_and_kokoro_hip_bootstrap(mock_hip_path, mock_nomemset_path);
+	test_session_runtime_owner_and_kokoro_hip_bootstrap(mock_hip_path, mock_nomemset_path,
+	                                                    run_metal_tests);
 	test_bootstrap_speech_session_full_store_and_mode_rejection();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "[FAIL] test_model_session_bootstrap: %d failure(s)\n",

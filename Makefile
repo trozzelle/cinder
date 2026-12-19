@@ -1386,6 +1386,7 @@ test-asan: check-format-seams check-runtime-seams check-serving-seams
 	@set -e; for bin in $(ASAN_METAL_TEST_BINS); do \
 		./$$bin; \
 	done
+	./$(ASAN_DIR)/test_model_session_bootstrap $(ASAN_CPU_ARGS_test_model_session_bootstrap) --metal
 
 engine-metallib: $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 
