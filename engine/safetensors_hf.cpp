@@ -679,7 +679,8 @@ int sf_materialize_stacked_experts_direct(uint32_t n_experts, uint32_t n_planes,
                                           const size_t *expert_plane_bytes,
                                           const SfExpertPlaneWriter &writer,
                                           std::vector<std::vector<uint8_t>> &out_planes,
-                                          std::string *err)
+                                          std::string *err,
+                                          const SfExpertPlaneAllocator &plane_allocator)
 {
 	out_planes.clear();
 	if (n_experts == 0u || n_planes == 0u || n_planes > kMaxWeightPlanes ||
@@ -702,8 +703,12 @@ int sf_materialize_stacked_experts_direct(uint32_t n_experts, uint32_t n_planes,
 	try {
 		out_planes.resize(n_planes);
 		for (uint32_t p = 0u; p < n_planes; ++p) {
-			if (total_bytes[p] > 0u)
-				out_planes[p].resize(total_bytes[p]);
+			if (total_bytes[p] > 0u) {
+				if (plane_allocator)
+					plane_allocator(out_planes[p], total_bytes[p]);
+				else
+					out_planes[p].resize(total_bytes[p]);
+			}
 		}
 	} catch (const std::length_error &) {
 		out_planes.clear();
@@ -711,7 +716,12 @@ int sf_materialize_stacked_experts_direct(uint32_t n_experts, uint32_t n_planes,
 		return -EOVERFLOW;
 	} catch (const std::bad_alloc &) {
 		out_planes.clear();
-		set_err(err, "out of memory allocating stacked expert planes");
+		if (err) {
+			try {
+				err->assign("out of memory");
+			} catch (...) {
+			}
+		}
 		return -ENOMEM;
 	}
 

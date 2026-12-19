@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -538,7 +539,45 @@ void test_materialize_stacked_experts_direct()
 		assert(err == "injected expert 1 failure");
 	}
 
-	/* 5. Invalid arguments return -EINVAL and clear out_planes. */
+	/* 5. Allocation failure (std::bad_alloc) clears partial planes and reports -ENOMEM. */
+	{
+		const size_t plane_bytes[2] = {8u, 16u};
+		std::vector<std::vector<uint8_t>> out_planes = {{0x55u}};
+		bool writer_called = false;
+		uint32_t alloc_calls = 0u;
+		std::string err = "stale error";
+		SfExpertPlaneWriter guard_writer = [&](uint32_t, uint32_t, uint8_t *, size_t,
+		                                       std::string *) -> int {
+			writer_called = true;
+			return 0;
+		};
+		SfExpertPlaneAllocator oom_on_second_plane = [&](std::vector<uint8_t> &plane,
+		                                                 size_t nbytes) {
+			++alloc_calls;
+			if (alloc_calls == 2u)
+				throw std::bad_alloc();
+			plane.resize(nbytes);
+		};
+		assert(sf_materialize_stacked_experts_direct(2u, 2u, plane_bytes, guard_writer,
+		                                             out_planes, &err,
+		                                             oom_on_second_plane) == -ENOMEM);
+		assert(alloc_calls == 2u);
+		assert(!writer_called);
+		assert(out_planes.empty());
+		assert(err == "out of memory");
+
+		/* Same path with err == nullptr must succeed cleanly without touching err. */
+		alloc_calls = 0u;
+		out_planes = {{0x77u}};
+		assert(sf_materialize_stacked_experts_direct(2u, 2u, plane_bytes, guard_writer,
+		                                             out_planes, nullptr,
+		                                             oom_on_second_plane) == -ENOMEM);
+		assert(alloc_calls == 2u);
+		assert(!writer_called);
+		assert(out_planes.empty());
+	}
+
+	/* 6. Invalid arguments return -EINVAL and clear out_planes. */
 	{
 		const size_t plane_bytes[2] = {4u, 4u};
 		std::vector<std::vector<uint8_t>> out_planes = {{0x99u}};

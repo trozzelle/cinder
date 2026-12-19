@@ -122,6 +122,8 @@ int sf_concat_stacked_experts_bytes(const std::vector<std::vector<uint8_t>> &sli
 using SfExpertPlaneWriter = std::function<int(uint32_t expert_idx, uint32_t plane_idx, uint8_t *dst,
                                               size_t expected_bytes, std::string *err)>;
 
+using SfExpertPlaneAllocator = std::function<void(std::vector<uint8_t> &plane, size_t nbytes)>;
+
 /* Allocates each plane's final contiguous storage ONCE (`n_experts * expert_plane_bytes[p]`),
  * checks overflow and size bounds, invokes `writer` directly into `&out_planes[p][e * stride]`,
  * eliminating the intermediate `plane_slices` copy. */
@@ -129,7 +131,8 @@ int sf_materialize_stacked_experts_direct(uint32_t n_experts, uint32_t n_planes,
                                           const size_t *expert_plane_bytes,
                                           const SfExpertPlaneWriter &writer,
                                           std::vector<std::vector<uint8_t>> &out_planes,
-                                          std::string *err = nullptr);
+                                          std::string *err = nullptr,
+                                          const SfExpertPlaneAllocator &plane_allocator = {});
 
 using SfExpertBundleMaterializer =
 	std::function<int(uint32_t expert_idx, std::vector<std::vector<uint8_t>> &scratch,
