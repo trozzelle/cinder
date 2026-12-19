@@ -5385,6 +5385,27 @@ bool test_multiline_sse_model_rewrite_and_response_id_capture()
 		                          "standalone/empty id, and omit absent fields");
 	}
 
+	/* 7. JSON response carrying a text/event-stream parameter is NOT misclassified as SSE. */
+	{
+		const std::string body =
+			"{\"id\":\"cmpl-json\",\"model\":\"internal\",\"choices\":[]}";
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override =
+			"HTTP/1.1 200 OK\r\n"
+			"Content-Type: application/json; profile=\"text/event-stream\"\r\n"
+			"Content-Length: " +
+			std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+	}
+	{
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+		                      "{\"model\":\"coder:fast\",\"stream\":false,\"messages\":[]}",
+		                      auth);
+		CHECK(r.status == 200, "JSON with text/event-stream parameter must return 200");
+		CHECK(r.body.find("\"cmpl-json\"") != std::string::npos &&
+		              r.body.find("\"model\":\"coder:fast\"") != std::string::npos,
+		      "JSON with text/event-stream parameter must preserve body and rewrite model");
+	}
+
 	srv.stop();
 	std::printf("[PASS] test_multiline_sse_model_rewrite_and_response_id_capture\n");
 	return true;

@@ -3793,7 +3793,7 @@ int CinderRouterServer::forward_http_to_child(
 	          [](const auto &a, const auto &b) { return a.first < b.first; });
 
 	const std::string ct_low = lower_ascii(content_type);
-	const bool is_sse        = ct_low.find("text/event-stream") != std::string::npos;
+	const bool is_sse = http::is_sse_content_type(content_type);
 	const bool is_ndjson = ct_low.find("application/x-ndjson") != std::string::npos;
 	const bool is_json       = ct_low.find("application/json") != std::string::npos;
 	const bool is_audio = ct_low.rfind("audio/", 0u) == 0u;

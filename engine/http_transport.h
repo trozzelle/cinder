@@ -103,6 +103,9 @@ private:
 int read_chunked_body(int fd, std::string &io_buf, size_t &cursor, std::string &out_body,
                       size_t max_body_bytes, int timeout_ms = 30000);
 
+/* True iff the normalized media type (parameters stripped, trimmed, ASCII-lowercased) is text/event-stream. */
+bool is_sse_content_type(std::string_view content_type);
+
 /* Single SSE parser & response writer */
 struct SseEvent {
 	std::string event;

@@ -950,6 +950,32 @@ int read_chunked_body(int fd, std::string &io_buf, size_t &cursor, std::string &
 	}
 }
 
+bool is_sse_content_type(std::string_view content_type)
+{
+	const size_t semi = content_type.find(';');
+	std::string_view media =
+		(semi == std::string_view::npos) ? content_type : content_type.substr(0u, semi);
+	while (!media.empty() && (media.front() == ' ' || media.front() == '\t' ||
+	                          media.front() == '\r' || media.front() == '\n')) {
+		media.remove_prefix(1u);
+	}
+	while (!media.empty() && (media.back() == ' ' || media.back() == '\t' ||
+	                          media.back() == '\r' || media.back() == '\n')) {
+		media.remove_suffix(1u);
+	}
+	if (media.size() != 17u)
+		return false;
+	static constexpr std::string_view kSse = "text/event-stream";
+	for (size_t i = 0u; i < kSse.size(); ++i) {
+		unsigned char c = static_cast<unsigned char>(media[i]);
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<unsigned char>(c - 'A' + 'a');
+		if (static_cast<char>(c) != kSse[i])
+			return false;
+	}
+	return true;
+}
+
 void SseFrameParser::process_line(std::string_view line, const EventCallback &on_event,
                                   const CommentCallback &on_comment,
                                   const ControlCallback &on_control)

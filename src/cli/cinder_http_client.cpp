@@ -51,14 +51,6 @@ std::string trim_ws(std::string_view s)
 	return std::string(s.substr(lo, hi - lo));
 }
 
-std::string lower_ascii(std::string_view s)
-{
-	std::string out(s);
-	for (char &c : out)
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	return out;
-}
-
 struct ScopedFd {
 	int fd = -1;
 	~ScopedFd()
@@ -410,18 +402,7 @@ int http_post_raw(const std::string &url, const std::string &content_type,
 
 bool is_sse_content_type(std::string_view content_type)
 {
-	const size_t semi = content_type.find(';');
-	std::string_view media =
-		(semi == std::string_view::npos) ? content_type : content_type.substr(0u, semi);
-	while (!media.empty() && (media.front() == ' ' || media.front() == '\t' ||
-	                          media.front() == '\r' || media.front() == '\n')) {
-		media.remove_prefix(1u);
-	}
-	while (!media.empty() && (media.back() == ' ' || media.back() == '\t' ||
-	                          media.back() == '\r' || media.back() == '\n')) {
-		media.remove_suffix(1u);
-	}
-	return lower_ascii(media) == "text/event-stream";
+	return http::is_sse_content_type(content_type);
 }
 
 int http_post_stream(const std::string &url, const std::string &content_type,
