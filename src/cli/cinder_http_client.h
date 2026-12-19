@@ -22,9 +22,11 @@
 namespace cinder::cli {
 
 struct HttpRequestOptions {
-	int                          timeout_ms   = 30000;
+	int timeout_ms = 30000;
 	std::string                  bearer_token;
-	const volatile sig_atomic_t *cancel_flag  = nullptr;
+	const volatile sig_atomic_t *cancel_flag = nullptr;
+	size_t max_response_bytes = 0u; /* 0 = unlimited for streaming */
+	bool require_sse_done = true;
 };
 
 struct HttpResponse {
@@ -36,6 +38,7 @@ struct HttpStreamResult {
 	int status = 0;
 	std::string content_type;
 	std::string error_body; /* populated on non-2xx */
+	bool sse_saw_done = false;
 };
 
 int http_get(const std::string &url,

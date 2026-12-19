@@ -1948,6 +1948,247 @@ void test_chat_bearer_auth_premature_eof_and_multiline_sse()
 	            "-ECONNRESET\n");
 }
 
+void test_chat_sse_error_envelope_and_auth_isolation()
+{
+	/* 1. SseStreamParser::feed_event surfaces {"error":...} envelopes and allows {"error":null}. */
+	{
+		SseStreamParser p;
+		assert(!p.feed_event(
+			R"({"error":{"message":"context length exceeded","type":"invalid_request_error"}})"));
+		assert(p.error_message == "context length exceeded");
+
+		SseStreamParser p_ok;
+		std::string got;
+		p_ok.on_delta = [&](const std::string &c, const std::string &) { got.append(c); };
+		assert(p_ok.feed_event(R"({"error":null,"choices":[{"delta":{"content":"ok"}}]})"));
+		assert(p_ok.error_message.empty());
+		assert(got == "ok");
+	}
+
+	/* 2. http_post_chat_stream propagates SSE {"error":...} instead of missing-[DONE]. */
+	{
+		int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(lfd >= 0);
+		int one = 1;
+		(void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		assert(::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+		assert(::listen(lfd, 4) == 0);
+		socklen_t alen = sizeof(addr);
+		assert(::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0);
+		const uint16_t port = ntohs(addr.sin_port);
+		const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+		std::thread srv([&]() {
+			for (int i = 0; i < 2; ++i) {
+				const int cfd = ::accept(lfd, nullptr, nullptr);
+				if (cfd < 0)
+					break;
+				char rbuf[2048];
+				(void)::recv(cfd, rbuf, sizeof(rbuf), 0);
+				const std::string sse =
+					(i == 0) ? "data: {\"error\":{\"message\":\"context "
+						   "overflow\"}}\n\n"
+						 : "data: {\"error\":{\"message\":\"context "
+						   "overflow\"}}\n\ndata: [DONE]\n\n";
+				(void)send_all_raw(
+					cfd,
+					"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+					"Content-Length: " +
+						std::to_string(sse.size()) +
+						"\r\nConnection: close\r\n\r\n" + sse);
+				::close(cfd);
+			}
+		});
+
+		for (int i = 0; i < 2; ++i) {
+			SseStreamParser p;
+			std::string err;
+			volatile sig_atomic_t cancel = 0;
+			const int rc = http_post_chat_stream(base + "/v1/chat/completions", "{}", p,
+			                                     &cancel, &err, std::string{});
+			assert(rc == -EPROTO);
+			assert(err.find("context overflow") != std::string::npos);
+		}
+		srv.join();
+		::close(lfd);
+	}
+
+	/* 3. Managed chat must NOT leak $CINDER_API_KEY, attach mode resolves it once, and missing cinder-serve returns 127. */
+	{
+		const std::string tmp = make_temp_dir("chatauth");
+		const std::string fake_gguf = tmp + "/fake.gguf";
+		write_file_str(fake_gguf, "GGUF");
+
+		/* Missing cinder-serve -> exit code 127. */
+		{
+			InstallPaths empty_paths;
+			empty_paths.libexec_dir = tmp + "/missing_libexec";
+			std::string out, errs;
+			const int rc = run_captured(
+				[&]() {
+					return cmd_chat(empty_paths,
+				                        {fake_gguf, "-p", "hi", "--no-pull"});
+				},
+				out, errs);
+			assert(rc == 127);
+		}
+
+		/* Managed vs attach requests with CINDER_API_KEY set in environment. */
+		int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(lfd >= 0);
+		int one = 1;
+		(void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		assert(::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+		assert(::listen(lfd, 8) == 0);
+		socklen_t alen = sizeof(addr);
+		assert(::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0);
+		const uint16_t port = ntohs(addr.sin_port);
+
+		std::vector<std::string> seen_reqs;
+		std::mutex mu;
+		std::atomic<bool> stop_srv{false};
+		std::thread srv([&]() {
+			while (!stop_srv.load()) {
+				pollfd pfd{lfd, POLLIN, 0};
+				if (::poll(&pfd, 1, 50) <= 0)
+					continue;
+				const int cfd = ::accept(lfd, nullptr, nullptr);
+				if (cfd < 0)
+					continue;
+				std::string req;
+				char buf[4096];
+				size_t header_end = std::string::npos;
+				size_t content_len = 0u;
+				while (true) {
+					const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+					if (n <= 0)
+						break;
+					req.append(buf, static_cast<size_t>(n));
+					if (header_end == std::string::npos) {
+						header_end = req.find("\r\n\r\n");
+						if (header_end != std::string::npos) {
+							const size_t cl =
+								req.find("Content-Length:");
+							if (cl != std::string::npos &&
+							    cl < header_end) {
+								content_len = static_cast<size_t>(
+									std::strtoull(req.c_str() +
+								                              cl +
+								                              15u,
+								                      nullptr, 10));
+							}
+						}
+					}
+					if (header_end != std::string::npos &&
+					    req.size() >= header_end + 4u + content_len)
+						break;
+				}
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					seen_reqs.push_back(req);
+				}
+				if (req.rfind("GET /health ", 0u) == 0u) {
+					const std::string b = R"({"status":"ok"})";
+					(void)send_all_raw(
+						cfd, "HTTP/1.1 200 OK\r\nContent-Length: " +
+							     std::to_string(b.size()) +
+							     "\r\nConnection: close\r\n\r\n" + b);
+				} else {
+					const std::string sse = "data: "
+								"{\"choices\":[{\"delta\":{"
+								"\"content\":\"ok\"}}]}\n\n"
+								"data: [DONE]\n\n";
+					(void)send_all_raw(
+						cfd, "HTTP/1.1 200 OK\r\nContent-Type: "
+						     "text/event-stream\r\nContent-Length: " +
+							     std::to_string(sse.size()) +
+							     "\r\nConnection: close\r\n\r\n" + sse);
+				}
+				::close(cfd);
+			}
+		});
+
+		const std::string fake_srv_bin = tmp + "/cinder-serve";
+		{
+			std::ostringstream sh;
+			sh << "#!/bin/sh\n"
+			   << "PORT_FILE=''\n"
+			   << "while [ $# -gt 0 ]; do\n"
+			   << "  case \"$1\" in\n"
+			   << "    --port-file) PORT_FILE=\"$2\"; shift 2 ;;\n"
+			   << "    *) shift ;;\n"
+			   << "  esac\n"
+			   << "done\n"
+			   << "printf '%s\\n' '" << port << "' > \"$PORT_FILE.tmp\"\n"
+			   << "mv \"$PORT_FILE.tmp\" \"$PORT_FILE\"\n"
+			   << "exec sleep 30\n";
+			write_file_str(fake_srv_bin, sh.str());
+			assert(::chmod(fake_srv_bin.c_str(), 0755) == 0);
+		}
+
+		InstallPaths paths;
+		paths.libexec_dir = tmp;
+		ScopedEnv env_key("CINDER_API_KEY", "top-secret-remote-key");
+
+		/* Managed mode: must NOT send Authorization: Bearer even with CINDER_API_KEY set. */
+		{
+			std::string out, errs;
+			const int rc = run_captured(
+				[&]() {
+					return cmd_chat(paths,
+				                        {fake_gguf, "-p", "hello", "--no-pull"});
+				},
+				out, errs);
+			assert(rc == 0);
+			assert(out.find("ok") != std::string::npos);
+		}
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			assert(seen_reqs.size() >= 2u);
+			for (const auto &r : seen_reqs) {
+				assert(r.find("Authorization:") == std::string::npos);
+				assert(r.find("top-secret-remote-key") == std::string::npos);
+			}
+			seen_reqs.clear();
+		}
+
+		/* Attach mode: MUST send $CINDER_API_KEY resolved from environment. */
+		{
+			std::string out, errs;
+			const std::string url = "http://127.0.0.1:" + std::to_string(port);
+			const int rc = run_captured(
+				[&]() {
+					return cmd_chat(paths, {"--url", url, "--model", "m", "-p",
+				                                "hello"});
+				},
+				out, errs);
+			assert(rc == 0);
+			assert(out.find("ok") != std::string::npos);
+		}
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			assert(seen_reqs.size() == 1u);
+			assert(seen_reqs[0].find(
+				       "Authorization: Bearer top-secret-remote-key\r\n") !=
+			       std::string::npos);
+		}
+
+		stop_srv.store(true);
+		srv.join();
+		::close(lfd);
+		rm_rf(tmp);
+	}
+
+	std::printf("  [PASS] chat SSE error envelope, managed/attach API key isolation, and exit "
+	            "127\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1972,6 +2213,7 @@ int main()
 	test_chat_auto_pull_managed_mode();
 	test_pull_hf_model_validation_and_cancel();
 	test_chat_bearer_auth_premature_eof_and_multiline_sse();
+	test_chat_sse_error_envelope_and_auth_isolation();
 	std::printf("All Cinder CLI models & chat tests PASSED.\n");
 	return 0;
 }

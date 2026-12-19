@@ -33,16 +33,6 @@ void on_chat_sigint(int /*sig*/)
 	g_chat_cancel = 1;
 }
 
-bool has_unsafe_header_bytes(std::string_view s)
-{
-	for (char c : s) {
-		const unsigned char uc = static_cast<unsigned char>(c);
-		if (uc <= 0x20u || uc == 0x7fu)
-			return true;
-	}
-	return false;
-}
-
 std::string resolve_chat_api_key(const std::string &explicit_key)
 {
 	if (!explicit_key.empty())
@@ -622,13 +612,13 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 		} else if (a == "--api-key") {
 			if (!need_val(i, "--api-key", out.api_key))
 				return -EINVAL;
-			if (out.api_key.empty() || has_unsafe_header_bytes(out.api_key)) {
+			if (out.api_key.empty() || !http::is_valid_api_key(out.api_key)) {
 				err = "--api-key contains invalid control or whitespace character";
 				return -EINVAL;
 			}
 		} else if (a.rfind("--api-key=", 0u) == 0u) {
 			out.api_key = a.substr(10u);
-			if (out.api_key.empty() || has_unsafe_header_bytes(out.api_key)) {
+			if (out.api_key.empty() || !http::is_valid_api_key(out.api_key)) {
 				err = "--api-key contains invalid control or whitespace character";
 				return -EINVAL;
 			}
@@ -811,6 +801,21 @@ bool SseStreamParser::feed_event(std::string_view payload)
 	JsonValue root;
 	if (json_parse(payload, root) != 0 || !root.is_object())
 		return true;
+	if (const JsonValue *err_v = root.find("error"); err_v && !err_v->is_null()) {
+		if (err_v->is_object()) {
+			const JsonValue *m = err_v->find("message");
+			error_message = (m && m->is_string() && !m->as_string().empty())
+			                        ? m->as_string()
+			                        : json_stringify(*err_v);
+		} else if (err_v->is_string()) {
+			error_message = err_v->as_string();
+		} else {
+			error_message = json_stringify(*err_v);
+		}
+		if (error_message.empty())
+			error_message = "server reported error inside SSE stream";
+		return false;
+	}
 	if (const JsonValue *u = root.find("usage"); u && u->is_object()) {
 		const JsonValue *pt = u->find("prompt_tokens");
 		const JsonValue *ct = u->find("completion_tokens");
@@ -884,13 +889,14 @@ void SseStreamParser::feed(std::string_view chunk)
 }
 
 int http_get_json(const std::string &url, int &http_status, std::string &body, std::string *err,
-                  const std::string &bearer_token)
+                  const std::optional<std::string> &bearer_token)
 {
 	http_status = 0;
 	body.clear();
 	HttpRequestOptions hopts;
 	hopts.timeout_ms = 15000;
-	hopts.bearer_token = resolve_chat_api_key(bearer_token);
+	hopts.bearer_token =
+		bearer_token.has_value() ? *bearer_token : resolve_chat_api_key(std::string{});
 	HttpResponse resp;
 	const int rc = http_get(url, hopts, resp, err);
 	http_status = resp.status;
@@ -901,18 +907,24 @@ int http_get_json(const std::string &url, int &http_status, std::string &body, s
 
 int http_post_chat_stream(const std::string &url, const std::string &json_body,
                           SseStreamParser &parser, const volatile sig_atomic_t *cancel_flag,
-                          std::string *err, const std::string &bearer_token)
+                          std::string *err, const std::optional<std::string> &bearer_token)
 {
 	HttpRequestOptions hopts;
 	/* Wait indefinitely (-1 = no header timeout, polling cancel_flag) since prompt prefill may take seconds. */
 	hopts.timeout_ms = -1;
-	hopts.bearer_token = resolve_chat_api_key(bearer_token);
+	hopts.bearer_token =
+		bearer_token.has_value() ? *bearer_token : resolve_chat_api_key(std::string{});
 	hopts.cancel_flag = cancel_flag;
 
 	int status = 0;
 	const int rc = http_post_sse(
 		url, json_body, hopts, status,
 		[&](std::string_view ev_data) -> bool { return parser.feed_event(ev_data); }, err);
+	if (!parser.error_message.empty()) {
+		if (err)
+			*err = parser.error_message;
+		return -EPROTO;
+	}
 	if (rc == 0) {
 		parser.done = true;
 		return 0;
@@ -1052,7 +1064,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 				return 130;
 			}
 			std::fprintf(stderr, "cinder chat: %s\n", serr.c_str());
-			return 1;
+			return (src == -ENOENT) ? 127 : 1;
 		}
 		base_url = managed_srv.base_url();
 	} else {
@@ -1063,7 +1075,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 1;
 		}
 		api_key = resolve_chat_api_key(opts.api_key);
-		if (!api_key.empty() && has_unsafe_header_bytes(api_key)) {
+		if (!http::is_valid_api_key(api_key)) {
 			std::fprintf(stderr, "cinder chat: API key contains invalid control or "
 			                     "whitespace character\n");
 			return 2;

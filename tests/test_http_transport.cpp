@@ -526,6 +526,61 @@ void test_sse_frame_parser()
 		CHECK_EQ(events.size(), 1u);
 		CHECK_EQ(parser.pending_bytes(), 0u);
 	}
+
+	/* Optional on_comment callback preserves keep-alive and arbitrary SSE comments */
+	{
+		SseFrameParser parser;
+		std::vector<SseEvent> events;
+		std::vector<std::string> comments;
+		const std::string stream = ": keep-alive\n\n"
+					   ":\n"
+					   "data: hello\n\n"
+					   ": trailing-no-nl";
+		parser.feed(
+			stream,
+			[&](const SseEvent &ev) {
+				events.push_back(ev);
+				return true;
+			},
+			[&](std::string_view comment) {
+				comments.emplace_back(comment);
+				return true;
+			});
+		parser.flush(
+			[&](const SseEvent &ev) {
+				events.push_back(ev);
+				return true;
+			},
+			[&](std::string_view comment) {
+				comments.emplace_back(comment);
+				return true;
+			});
+		CHECK_EQ(events.size(), 1u);
+		CHECK_STR(events[0].data, "hello");
+		CHECK_EQ(comments.size(), 3u);
+		CHECK_STR(comments[0], " keep-alive");
+		CHECK_STR(comments[1], "");
+		CHECK_STR(comments[2], " trailing-no-nl");
+	}
+
+	/* Returning false from on_comment stops further SSE parsing */
+	{
+		SseFrameParser parser;
+		std::vector<SseEvent> events;
+		std::vector<std::string> comments;
+		parser.feed(
+			": stop-here\ndata: should-not-deliver\n\n",
+			[&](const SseEvent &ev) {
+				events.push_back(ev);
+				return true;
+			},
+			[&](std::string_view comment) {
+				comments.emplace_back(comment);
+				return false;
+			});
+		CHECK_EQ(comments.size(), 1u);
+		CHECK_EQ(events.size(), 0u);
+	}
 }
 
 void test_auth_cors_loopback_and_writers()

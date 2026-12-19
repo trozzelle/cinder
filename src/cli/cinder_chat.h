@@ -15,6 +15,7 @@
 #include <csignal>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -108,17 +109,22 @@ struct SseStreamParser {
 	std::vector<ChatToolCall> tool_calls;
 	bool                      first_output_seen = false;
 	std::chrono::steady_clock::time_point first_output_at;
+	std::string error_message;
 	bool feed_event(std::string_view payload);
 	void feed(std::string_view chunk);
 };
 
-/* HTTP/1.1 client helpers backed by cinder_http_client. */
+/* HTTP/1.1 client helpers backed by cinder_http_client.
+ * Passing std::nullopt resolves $CINDER_API_KEY; passing an explicit string
+ * (including "") uses that exact token without consulting the environment. */
 int http_get_json(const std::string &url, int &http_status, std::string &body,
-                  std::string *err = nullptr, const std::string &bearer_token = {});
+                  std::string *err = nullptr,
+                  const std::optional<std::string> &bearer_token = std::nullopt);
 
 int http_post_chat_stream(const std::string &url, const std::string &json_body,
                           SseStreamParser &parser, const volatile sig_atomic_t *cancel_flag,
-                          std::string *err = nullptr, const std::string &bearer_token = {});
+                          std::string *err = nullptr,
+                          const std::optional<std::string> &bearer_token = std::nullopt);
 
 int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args);
 

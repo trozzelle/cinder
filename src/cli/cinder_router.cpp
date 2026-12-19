@@ -255,13 +255,20 @@ bool client_disconnected(int client_fd, short revents)
 	return false;
 }
 
+std::string_view skip_json_ws(std::string_view sv)
+{
+	while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+	                       sv.front() == '\n')) {
+		sv.remove_prefix(1u);
+	}
+	return sv;
+}
+
 /* Rewrite top-level "model", Anthropic "message.model", and Responses "response.model"
  * in one parsed SSE event and serialize it back into SSE wire framing. */
 std::string rewrite_sse_event_model(const http::SseEvent &ev, const std::string &requested_model)
 {
-	std::string_view payload = ev.data;
-	while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t'))
-		payload.remove_prefix(1u);
+	std::string_view payload = skip_json_ws(ev.data);
 
 	std::string rewritten_data;
 	bool changed = false;
@@ -330,8 +337,7 @@ std::string rewrite_sse_event_model(const http::SseEvent &ev, const std::string 
 
 bool try_extract_sse_response_id_payload(std::string_view payload, std::string &out_id)
 {
-	while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t'))
-		payload.remove_prefix(1u);
+	payload = skip_json_ws(payload);
 	if (payload.empty() || payload == "[DONE]" || payload.front() != '{')
 		return false;
 
@@ -3807,7 +3813,7 @@ int CinderRouterServer::forward_http_to_child(
 		const bool rewrite_sse = need_model_rewrite && is_sse;
 		const bool rewrite_ndjson = need_model_rewrite && is_ndjson && !is_sse;
 		const bool inspect_sse_resp = record_responses_route && is_sse && up_status == 200;
-		bool sse_resp_recorded      = false;
+		std::string pending_resp_id;
 		constexpr size_t kMaxRouterSsePendingBytes = 16u * 1024u * 1024u;
 
 		http::IncrementalChunkDecoder decoder;
@@ -3815,15 +3821,22 @@ int CinderRouterServer::forward_http_to_child(
 		std::string ndjson_pending;
 		auto handle_sse_event = [&](const http::SseEvent &ev,
 		                            std::string *out_chunk) -> bool {
-			if (inspect_sse_resp && !sse_resp_recorded) {
+			if (inspect_sse_resp && pending_resp_id.empty()) {
 				std::string resp_id;
-				if (try_extract_sse_response_id_payload(ev.data, resp_id)) {
-					record_response_route(resp_id, canonical_id, child_pid);
-					sse_resp_recorded = true;
-				}
+				if (try_extract_sse_response_id_payload(ev.data, resp_id))
+					pending_resp_id = std::move(resp_id);
 			}
 			if (out_chunk != nullptr)
 				*out_chunk += rewrite_sse_event_model(ev, requested_model);
+			return true;
+		};
+		auto handle_sse_comment = [&](std::string_view comment,
+		                              std::string *out_chunk) -> bool {
+			if (out_chunk != nullptr) {
+				out_chunk->push_back(':');
+				out_chunk->append(comment.data(), comment.size());
+				out_chunk->append("\n\n");
+			}
 			return true;
 		};
 		auto emit_payload = [&](std::string_view decoded) -> bool {
@@ -3831,16 +3844,21 @@ int CinderRouterServer::forward_http_to_child(
 				return true;
 			if (rewrite_sse) {
 				std::string out_chunk;
-				sse_parser.feed(decoded, [&](const http::SseEvent &ev) {
-					return handle_sse_event(ev, &out_chunk);
-				});
+				sse_parser.feed(
+					decoded,
+					[&](const http::SseEvent &ev) {
+						return handle_sse_event(ev, &out_chunk);
+					},
+					[&](std::string_view comment) {
+						return handle_sse_comment(comment, &out_chunk);
+					});
 				if (sse_parser.pending_bytes() > kMaxRouterSsePendingBytes)
 					return false;
 				return out_chunk.empty()
 				               ? true
 				               : http::send_chunked_frame(client_fd, out_chunk);
 			}
-			if (inspect_sse_resp && !sse_resp_recorded) {
+			if (inspect_sse_resp && pending_resp_id.empty()) {
 				sse_parser.feed(decoded, [&](const http::SseEvent &ev) {
 					return handle_sse_event(ev, nullptr);
 				});
@@ -3868,9 +3886,21 @@ int CinderRouterServer::forward_http_to_child(
 			return out_chunk.empty() ? true
 			                         : http::send_chunked_frame(client_fd, out_chunk);
 		};
+		size_t raw_body_seen = 0u;
 		auto process_bytes = [&](std::string_view raw_bytes) -> bool {
-			if (!up_chunked)
-				return emit_payload(raw_bytes);
+			if (!up_chunked) {
+				std::string_view slice = raw_bytes;
+				if (up_content_len.has_value()) {
+					const size_t rem =
+						(*up_content_len > raw_body_seen)
+							? (*up_content_len - raw_body_seen)
+							: 0u;
+					if (slice.size() > rem)
+						slice = slice.substr(0u, rem);
+					raw_body_seen += slice.size();
+				}
+				return emit_payload(slice);
+			}
 			std::string decoded;
 			if (decoder.feed(raw_bytes, decoded) ==
 			    http::IncrementalChunkDecoder::Status::Error) {
@@ -3879,8 +3909,18 @@ int CinderRouterServer::forward_http_to_child(
 			return emit_payload(decoded);
 		};
 
-		bool ok = process_bytes(initial_body);
-		while (ok && !(up_chunked && decoder.finished())) {
+		auto upstream_body_done = [&]() -> bool {
+			if (up_chunked)
+				return decoder.finished();
+			if (up_content_len.has_value())
+				return raw_body_seen >= *up_content_len;
+			return false;
+		};
+
+		bool ok = true;
+		if (!initial_body.empty())
+			ok = process_bytes(initial_body);
+		while (ok && !upstream_body_done()) {
 			struct pollfd pfds[2];
 			std::memset(pfds, 0, sizeof(pfds));
 			pfds[0].fd     = upstream_fd;
@@ -3892,6 +3932,7 @@ int CinderRouterServer::forward_http_to_child(
 			if (pr < 0) {
 				if (errno == EINTR)
 					continue;
+				ok = false;
 				break;
 			}
 			if (pr == 0)
@@ -3902,35 +3943,57 @@ int CinderRouterServer::forward_http_to_child(
 			}
 			if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
 				ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
-				if (n < 0 && errno == EINTR)
-					continue;
-				if (n <= 0)
+				if (n < 0) {
+					if (errno == EINTR || errno == EAGAIN ||
+					    errno == EWOULDBLOCK)
+						continue;
+					ok = false;
 					break;
+				}
+				if (n == 0) {
+					if (up_chunked && !decoder.finished())
+						ok = false;
+					else if (up_content_len.has_value() &&
+					         raw_body_seen < *up_content_len)
+						ok = false;
+					break;
+				}
 				ok = process_bytes(std::string_view(buf, static_cast<size_t>(n)));
 			}
 		}
-		if (ok && rewrite_sse) {
+
+		const bool upstream_complete =
+			ok && (!up_chunked || decoder.finished()) &&
+			(!up_content_len.has_value() || raw_body_seen >= *up_content_len);
+		if (upstream_complete && rewrite_sse) {
 			std::string out_chunk;
-			sse_parser.flush([&](const http::SseEvent &ev) {
-				return handle_sse_event(ev, &out_chunk);
-			});
+			sse_parser.flush(
+				[&](const http::SseEvent &ev) {
+					return handle_sse_event(ev, &out_chunk);
+				},
+				[&](std::string_view comment) {
+					return handle_sse_comment(comment, &out_chunk);
+				});
 			if (!out_chunk.empty())
 				ok = http::send_chunked_frame(client_fd, out_chunk);
-		} else if (ok && inspect_sse_resp && !sse_resp_recorded) {
+		} else if (upstream_complete && inspect_sse_resp && pending_resp_id.empty()) {
 			sse_parser.flush([&](const http::SseEvent &ev) {
 				return handle_sse_event(ev, nullptr);
 			});
-		} else if (ok && rewrite_ndjson && !ndjson_pending.empty()) {
+		} else if (upstream_complete && rewrite_ndjson && !ndjson_pending.empty()) {
 			const std::string tail =
 				rewrite_ndjson_line_model(ndjson_pending, requested_model);
 			ok = http::send_chunked_frame(client_fd, tail);
 		}
-		if (ok && (!up_chunked || decoder.finished()))
+		const bool final_ok = ok && upstream_complete;
+		if (final_ok && inspect_sse_resp && !pending_resp_id.empty())
+			record_response_route(pending_resp_id, canonical_id, child_pid);
+		if (final_ok)
 			(void)http::send_chunked_eof(client_fd);
 
 		unregister_upstream_fd(upstream_fd);
 		::close(upstream_fd);
-		return (ok && (!up_chunked || decoder.finished())) ? up_status : 0;
+		return final_ok ? up_status : 0;
 	}
 
 	/* Path A2: Fixed-Content-Length binary audio relay (stream without buffering) */

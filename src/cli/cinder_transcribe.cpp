@@ -270,6 +270,7 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 	std::string full_body;
 	bool sse_saw_error = false;
 	std::string sse_error_msg;
+	bool sse_saw_done = false;
 	bool body_err = false;
 	std::string body_err_msg;
 
@@ -284,11 +285,11 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 	};
 
 	auto on_sse_event = [&](std::string_view ev_data) -> bool {
-		if (ev_data.empty() || ev_data == "[DONE]")
+		if (ev_data.empty() || ev_data == "[DONE]" || sse_saw_done)
 			return true;
 		JsonValue j;
 		if (json_parse(ev_data, j) == 0 && j.is_object()) {
-			if (const JsonValue *err_v = j.find("error")) {
+			if (const JsonValue *err_v = j.find("error"); err_v && !err_v->is_null()) {
 				sse_saw_error = true;
 				if (err_v->is_object()) {
 					const JsonValue *m = err_v->find("message");
@@ -323,7 +324,7 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 				out_stream->flush();
 			} else if (tp && tp->is_string() &&
 			           tp->as_string() == "transcript.text.done") {
-				return false;
+				sse_saw_done = true;
 			}
 		}
 		return true;
@@ -333,6 +334,8 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 	hopts.timeout_ms = 600000;
 	hopts.bearer_token = api_key;
 	hopts.cancel_flag = &g_transcribe_cancel;
+	hopts.max_response_bytes = opts.stream ? 0u : kMaxResponseBodyBytes;
+	hopts.require_sse_done = false;
 
 	HttpStreamResult res;
 	const std::string request_url =
@@ -366,6 +369,11 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 
 	const bool is_sse =
 		lower_ascii(res.content_type).find("text/event-stream") != std::string::npos;
+	if (is_sse && !sse_saw_done && !res.sse_saw_done) {
+		std::fprintf(stderr,
+		             "cinder transcribe: SSE stream ended without completion marker\n");
+		return 1;
+	}
 	if (!ensure_out_stream()) {
 		std::fprintf(stderr, "cinder transcribe: cannot open output file '%s'\n",
 		             opts.output_path.c_str());

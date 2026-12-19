@@ -387,6 +387,7 @@ int run_remote_speak(const SpeakCliOptions &opts)
 	hopts.timeout_ms = 600000;
 	hopts.bearer_token = api_key;
 	hopts.cancel_flag = &g_speak_cancel;
+	hopts.max_response_bytes = kMaxAudioResponseBytes;
 
 	HttpStreamResult res;
 	const std::string request_url = normalized_url + "/v1/audio/speech";
@@ -401,6 +402,11 @@ int run_remote_speak(const SpeakCliOptions &opts)
 	if (!write_err.empty()) {
 		close_and_unlink();
 		std::fprintf(stderr, "cinder speak: %s\n", write_err.c_str());
+		return 1;
+	}
+	if (rc == -EOVERFLOW) {
+		close_and_unlink();
+		std::fprintf(stderr, "cinder speak: audio response exceeds 256 MiB limit\n");
 		return 1;
 	}
 	if (rc == -EIO) {

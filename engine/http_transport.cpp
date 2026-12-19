@@ -950,8 +950,8 @@ int read_chunked_body(int fd, std::string &io_buf, size_t &cursor, std::string &
 	}
 }
 
-void SseFrameParser::process_line(std::string_view line,
-                                  const std::function<bool(const SseEvent &)> &on_event)
+void SseFrameParser::process_line(std::string_view line, const EventCallback &on_event,
+                                  const CommentCallback &on_comment)
 {
 	if (stopped_)
 		return;
@@ -962,8 +962,11 @@ void SseFrameParser::process_line(std::string_view line,
 			cur_ = SseEvent{};
 		return;
 	}
-	if (line.front() == ':')
+	if (line.front() == ':') {
+		if (on_comment && !on_comment(line.substr(1u)))
+			stopped_ = true;
 		return;
+	}
 
 	const size_t colon = line.find(':');
 	const std::string_view field =
@@ -986,7 +989,7 @@ void SseFrameParser::process_line(std::string_view line,
 	}
 }
 
-void SseFrameParser::dispatch_event(const std::function<bool(const SseEvent &)> &on_event)
+void SseFrameParser::dispatch_event(const EventCallback &on_event)
 {
 	SseEvent ev = std::move(cur_);
 	cur_ = SseEvent{};
@@ -995,8 +998,8 @@ void SseFrameParser::dispatch_event(const std::function<bool(const SseEvent &)> 
 		stopped_ = true;
 }
 
-void SseFrameParser::feed(std::string_view chunk,
-                          const std::function<bool(const SseEvent &)> &on_event)
+void SseFrameParser::feed(std::string_view chunk, const EventCallback &on_event,
+                          const CommentCallback &on_comment)
 {
 	if (stopped_ || chunk.empty())
 		return;
@@ -1015,10 +1018,10 @@ void SseFrameParser::feed(std::string_view chunk,
 			break;
 		}
 		if (line_buf_.empty()) {
-			process_line(chunk.substr(i, sep - i), on_event);
+			process_line(chunk.substr(i, sep - i), on_event, on_comment);
 		} else {
 			line_buf_.append(chunk.data() + i, sep - i);
-			process_line(line_buf_, on_event);
+			process_line(line_buf_, on_event, on_comment);
 			line_buf_.clear();
 		}
 		if (chunk[sep] == '\r') {
@@ -1034,7 +1037,7 @@ void SseFrameParser::feed(std::string_view chunk,
 	}
 }
 
-void SseFrameParser::flush(const std::function<bool(const SseEvent &)> &on_event)
+void SseFrameParser::flush(const EventCallback &on_event, const CommentCallback &on_comment)
 {
 	pending_cr_ = false;
 	if (stopped_)
@@ -1042,7 +1045,7 @@ void SseFrameParser::flush(const std::function<bool(const SseEvent &)> &on_event
 	if (!line_buf_.empty()) {
 		const std::string line = std::move(line_buf_);
 		line_buf_.clear();
-		process_line(line, on_event);
+		process_line(line, on_event, on_comment);
 	}
 	if (!stopped_ && has_data_)
 		dispatch_event(on_event);

@@ -21,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -33,6 +34,31 @@ using namespace cinder::cli;
 using namespace cinder::test_fixtures;
 
 namespace {
+
+volatile sig_atomic_t g_test_sig_cancel = 0;
+
+void on_test_sigusr1(int /*sig*/)
+{
+	g_test_sig_cancel = 1;
+}
+
+struct ScopedSigusr1Cancel {
+	struct sigaction prev{};
+	ScopedSigusr1Cancel()
+	{
+		g_test_sig_cancel = 0;
+		struct sigaction sa{};
+		sa.sa_handler = on_test_sigusr1;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = 0;
+		assert(::sigaction(SIGUSR1, &sa, &prev) == 0);
+	}
+	~ScopedSigusr1Cancel()
+	{
+		(void)::sigaction(SIGUSR1, &prev, nullptr);
+		g_test_sig_cancel = 0;
+	}
+};
 
 /* "unix:<path>" form, normalized into the base URL CLI commands use. */
 std::string normalized_unix_base(const MockTcpServer &s)
@@ -376,9 +402,10 @@ void test_http_post_sse_truncated_chunked_and_missing_done()
 		assert(rc == -ECONNRESET);
 	}
 
-	/* Mid-stream SSE cancellation -> -ECANCELED. */
+	/* Mid-stream SSE cancellation -> -ECANCELED (signal-safe pthread_kill). */
 	{
 		std::atomic<bool> release_srv{false};
+		std::atomic<bool> got_first_event{false};
 		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
 			const std::string hdr =
 				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
@@ -387,18 +414,26 @@ void test_http_post_sse_truncated_chunked_and_missing_done()
 			while (!release_srv.load())
 				::usleep(10000);
 		});
-		volatile sig_atomic_t cancel = 0;
+		ScopedSigusr1Cancel sig_guard;
 		HttpRequestOptions opts;
 		opts.timeout_ms  = 5000;
-		opts.cancel_flag = &cancel;
+		opts.cancel_flag = &g_test_sig_cancel;
+		const pthread_t reader_tid = ::pthread_self();
 		std::thread killer([&]() {
-			::usleep(80000);
-			cancel = 1;
+			for (int i = 0; i < 200 && !got_first_event.load(); ++i)
+				::usleep(5000);
+			::usleep(20000);
+			(void)::pthread_kill(reader_tid, SIGUSR1);
 		});
 		int status = 0;
 		std::string err;
-		const int rc = http_post_sse(srv.url("/sse"), "{}", opts, status,
-					     [](std::string_view) { return true; }, &err);
+		const int rc = http_post_sse(
+			srv.url("/sse"), "{}", opts, status,
+			[&](std::string_view) {
+				got_first_event.store(true);
+				return true;
+			},
+			&err);
 		release_srv.store(true);
 		killer.join();
 		assert(rc == -ECANCELED);
@@ -563,9 +598,10 @@ void test_http_post_stream_premature_eof_and_sse_multiline_and_cancel()
 		assert(events[0] == "part-one\npart-two");
 	}
 
-	/* 3. Stalling server aborted via cancel_flag in < 300 ms. */
+	/* 3. Stalling server aborted via signal-safe pthread_kill in < 300 ms. */
 	{
 		std::atomic<bool> release_srv{false};
+		std::atomic<bool> got_first_chunk{false};
 		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
 			const std::string hdr =
 				"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
@@ -574,20 +610,27 @@ void test_http_post_stream_premature_eof_and_sse_multiline_and_cancel()
 			while (!release_srv.load())
 				::usleep(10000);
 		});
-		volatile sig_atomic_t cancel = 0;
+		ScopedSigusr1Cancel sig_guard;
 		HttpRequestOptions opts;
 		opts.timeout_ms = 5000;
-		opts.cancel_flag = &cancel;
+		opts.cancel_flag = &g_test_sig_cancel;
+		const pthread_t reader_tid = ::pthread_self();
 		std::thread killer([&]() {
-			::usleep(80000);
-			cancel = 1;
+			for (int i = 0; i < 200 && !got_first_chunk.load(); ++i)
+				::usleep(5000);
+			::usleep(20000);
+			(void)::pthread_kill(reader_tid, SIGUSR1);
 		});
 		const auto t0 = std::chrono::steady_clock::now();
 		HttpStreamResult res;
 		std::string err;
 		const int rc = http_post_stream(
 			srv.url("/stall"), "application/json", "{}", opts, res,
-			[](std::string_view) { return true; }, nullptr, &err);
+			[&](std::string_view) {
+				got_first_chunk.store(true);
+				return true;
+			},
+			nullptr, &err);
 		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 						std::chrono::steady_clock::now() - t0)
 		                                .count();
@@ -595,6 +638,321 @@ void test_http_post_stream_premature_eof_and_sse_multiline_and_cancel()
 		killer.join();
 		assert(rc == -ECANCELED);
 		assert(elapsed_ms < 300);
+	}
+}
+
+void test_done_with_truncated_http_framing()
+{
+	/* 1. [DONE] followed by truncated chunked framing (missing 0\r\n\r\n) -> -ECONNRESET. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string c1 = "data: {\"n\":1}\n\ndata: [DONE]\n\n";
+			char hex[32];
+			std::snprintf(hex, sizeof(hex), "%zx", c1.size());
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				"Transfer-Encoding: chunked\r\n\r\n" +
+				std::string(hex) + "\r\n" + c1 + "\r\n"; /* missing 0\r\n\r\n */
+			send_all(cfd, resp);
+		});
+		int status = 0;
+		std::vector<std::string> events;
+		std::string err;
+		const int rc = http_post_sse(
+			srv.url("/sse"), "{}", HttpRequestOptions{}, status,
+			[&](std::string_view ev) {
+				events.emplace_back(ev);
+				return true;
+			},
+			&err);
+		assert(rc == -ECONNRESET);
+		assert(status == 200);
+		assert(events.size() == 1u);
+	}
+
+	/* 2. [DONE] followed by truncated Content-Length -> -ECONNRESET. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string sse = "data: {\"n\":1}\n\ndata: [DONE]\n\n";
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				"Content-Length: " +
+				std::to_string(sse.size() + 32u) + "\r\nConnection: close\r\n\r\n" +
+				sse;
+			send_all(cfd, resp);
+		});
+		int status = 0;
+		std::string err;
+		const int rc = http_post_sse(
+			srv.url("/sse"), "{}", HttpRequestOptions{}, status,
+			[](std::string_view) { return true; }, &err);
+		assert(rc == -ECONNRESET);
+		assert(status == 200);
+	}
+
+	/* 3. Unterminated final `data: [DONE]` on truncated chunked -> -ECONNRESET (flush must not succeed). */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string c1 = "data: [DONE]"; /* no \n\n */
+			char hex[32];
+			std::snprintf(hex, sizeof(hex), "%zx", c1.size());
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				"Transfer-Encoding: chunked\r\n\r\n" +
+				std::string(hex) + "\r\n" + c1 + "\r\n"; /* missing 0\r\n\r\n */
+			send_all(cfd, resp);
+		});
+		int status = 0;
+		std::string err;
+		const int rc = http_post_sse(
+			srv.url("/sse"), "{}", HttpRequestOptions{}, status,
+			[](std::string_view) { return true; }, &err);
+		assert(rc == -ECONNRESET);
+	}
+
+	/* 4. Unterminated final `data: [DONE]` on truncated Content-Length -> -ECONNRESET. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string sse = "data: [DONE]";
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				"Content-Length: " +
+				std::to_string(sse.size() + 10u) + "\r\nConnection: close\r\n\r\n" +
+				sse;
+			send_all(cfd, resp);
+		});
+		int status = 0;
+		std::string err;
+		const int rc = http_post_sse(
+			srv.url("/sse"), "{}", HttpRequestOptions{}, status,
+			[](std::string_view) { return true; }, &err);
+		assert(rc == -ECONNRESET);
+	}
+
+	/* 5. [DONE] stops event delivery while draining remaining valid Content-Length. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string sse =
+				"data: {\"n\":1}\n\ndata: [DONE]\n\ndata: {\"after\":2}\n\n";
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				"Content-Length: " +
+				std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+			send_all(cfd, resp);
+		});
+		int status = 0;
+		std::vector<std::string> events;
+		std::string err;
+		const int rc = http_post_sse(
+			srv.url("/sse"), "{}", HttpRequestOptions{}, status,
+			[&](std::string_view ev) {
+				events.emplace_back(ev);
+				return true;
+			},
+			&err);
+		assert(rc == 0);
+		assert(events.size() == 1u);
+		assert(events[0] == R"({"n":1})");
+	}
+}
+
+void test_stream_response_caps_and_error_ordering()
+{
+	/* 1. Oversized declared Content-Length rejected before invoking on_body_chunk. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+				"Content-Length: 100\r\nConnection: close\r\n\r\n" +
+				std::string(100u, 'a');
+			send_all(cfd, resp);
+		});
+		HttpRequestOptions opts;
+		opts.max_response_bytes = 50u;
+		HttpStreamResult res;
+		std::string err;
+		size_t chunk_calls = 0u;
+		const int rc = http_post_stream(
+			srv.url("/big"), "application/json", "{}", opts, res,
+			[&](std::string_view) {
+				++chunk_calls;
+				return true;
+			},
+			nullptr, &err);
+		assert(rc == -EOVERFLOW);
+		assert(chunk_calls == 0u);
+	}
+
+	/* 2. Chunked stream exceeding max_response_bytes -> -EOVERFLOW, overflowing chunk not dispatched. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+				"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+				"4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n";
+			send_all(cfd, resp);
+		});
+		HttpRequestOptions opts;
+		opts.max_response_bytes = 6u;
+		HttpStreamResult res;
+		std::string err;
+		std::string got;
+		const int rc = http_post_stream(
+			srv.url("/chunk-big"), "application/json", "{}", opts, res,
+			[&](std::string_view c) {
+				got.append(c.data(), c.size());
+				return true;
+			},
+			nullptr, &err);
+		assert(rc == -EOVERFLOW);
+		assert(got.empty());
+	}
+
+	/* 3. Malformed chunked stream with decoded prefix in same buffer -> -EPROTO before on_body_chunk. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+				"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+				"4\r\nabcd\r\nZZZZ\r\n";
+			send_all(cfd, resp);
+		});
+		HttpStreamResult res;
+		std::string err;
+		size_t chunk_calls = 0u;
+		const int rc = http_post_stream(
+			srv.url("/chunk-bad"), "application/json", "{}", HttpRequestOptions{}, res,
+			[&](std::string_view) {
+				++chunk_calls;
+				return true;
+			},
+			nullptr, &err);
+		assert(rc == -EPROTO);
+		assert(chunk_calls == 0u);
+	}
+
+	/* 4. EOF-delimited stream exceeding max_response_bytes -> -EOVERFLOW. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+				"Connection: close\r\n\r\n0123456789";
+			send_all(cfd, resp);
+		});
+		HttpRequestOptions opts;
+		opts.max_response_bytes = 5u;
+		HttpStreamResult res;
+		std::string err;
+		size_t chunk_calls = 0u;
+		const int rc = http_post_stream(
+			srv.url("/eof-big"), "application/json", "{}", opts, res,
+			[&](std::string_view) {
+				++chunk_calls;
+				return true;
+			},
+			nullptr, &err);
+		assert(rc == -EOVERFLOW);
+		assert(chunk_calls == 0u);
+	}
+}
+
+void test_content_length_zero_and_stalled_error_cancel()
+{
+	/* 1. 2xx Content-Length: 0 completes immediately even while peer keeps socket open. */
+	{
+		std::atomic<bool> release_srv{false};
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+				"Content-Length: 0\r\n\r\n";
+			send_all(cfd, resp);
+			while (!release_srv.load())
+				::usleep(10000);
+		});
+		HttpRequestOptions opts;
+		opts.timeout_ms = 5000;
+		HttpStreamResult res;
+		std::string err;
+		size_t calls = 0u;
+		const auto t0 = std::chrono::steady_clock::now();
+		const int rc = http_post_stream(
+			srv.url("/empty"), "application/json", "{}", opts, res,
+			[&](std::string_view) {
+				++calls;
+				return true;
+			},
+			nullptr, &err);
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+						std::chrono::steady_clock::now() - t0)
+		                                .count();
+		release_srv.store(true);
+		assert(rc == 0);
+		assert(res.status == 200);
+		assert(calls == 0u);
+		assert(elapsed_ms < 500);
+	}
+
+	/* 2. Stalled non-2xx error body cancelled via signal propagates -ECANCELED (not -EIO). */
+	for (const bool use_chunked : {false, true}) {
+		std::atomic<bool> release_srv{false};
+		std::atomic<bool> sent_head{false};
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp =
+				use_chunked ? "HTTP/1.1 500 Internal Server Error\r\n"
+					      "Content-Type: application/json\r\n"
+					      "Transfer-Encoding: chunked\r\n\r\n5\r\n{\"e\":\r\n"
+					    : "HTTP/1.1 500 Internal Server Error\r\n"
+					      "Content-Type: application/json\r\n"
+					      "Content-Length: 1024\r\n\r\n{\"e\":";
+			send_all(cfd, resp);
+			sent_head.store(true);
+			while (!release_srv.load())
+				::usleep(10000);
+		});
+		ScopedSigusr1Cancel sig_guard;
+		HttpRequestOptions opts;
+		opts.timeout_ms = 5000;
+		opts.cancel_flag = &g_test_sig_cancel;
+		const pthread_t reader_tid = ::pthread_self();
+		std::thread killer([&]() {
+			for (int i = 0; i < 200 && !sent_head.load(); ++i)
+				::usleep(5000);
+			::usleep(20000);
+			(void)::pthread_kill(reader_tid, SIGUSR1);
+		});
+		HttpStreamResult res;
+		std::string err;
+		const int rc = http_post_stream(
+			srv.url("/err-stall"), "application/json", "{}", opts, res,
+			[](std::string_view) { return true; }, nullptr, &err);
+		release_srv.store(true);
+		killer.join();
+		assert(rc == -ECANCELED);
+		assert(res.status == 500);
+	}
+}
+
+void test_managed_serve_rejects_owned_extra_args()
+{
+	InstallPaths paths;
+	for (const std::vector<std::string> &bad_args : {
+		     std::vector<std::string>{"--host", "0.0.0.0"},
+		     std::vector<std::string>{"--host=0.0.0.0"},
+		     std::vector<std::string>{"--port", "8080"},
+		     std::vector<std::string>{"--port=8080"},
+		     std::vector<std::string>{"--port-file", "/tmp/p"},
+		     std::vector<std::string>{"--port-file=/tmp/p"},
+	     }) {
+		ManagedServeConfig cfg;
+		cfg.model_path = "/tmp/fake.gguf";
+		cfg.extra_args = bad_args;
+		cfg.server_bin_override = "/nonexistent/cinder-serve";
+		ManagedServeProcess proc;
+		std::string err;
+		const int rc = proc.start(paths, cfg, &err);
+		assert(rc == -EINVAL);
+		assert(err.find("supervisor-owned") != std::string::npos);
+		assert(!proc.running());
 	}
 }
 
@@ -630,7 +988,7 @@ void test_managed_serve_atomic_port_file_discovery()
 		   << "if [ \"$PORT_VAL\" != \"0\" ] || [ -z \"$PORT_FILE\" ]; then exit 9; fi\n"
 		   << "printf '%s\\n' '" << health_srv.port << "' > \"$PORT_FILE.tmp\"\n"
 		   << "mv \"$PORT_FILE.tmp\" \"$PORT_FILE\"\n"
-		   << "sleep 30\n";
+		   << "exec sleep 30\n";
 		assert(write_text_file(script_path, sh.str()));
 		assert(::chmod(script_path.c_str(), 0755) == 0);
 	}
@@ -664,11 +1022,65 @@ void test_managed_serve_atomic_port_file_discovery()
 	}
 	assert(saw_port_0);
 	assert(!captured_port_file.empty());
+	const std::filesystem::path port_dir =
+		std::filesystem::path(captured_port_file).parent_path();
 	assert(::access(captured_port_file.c_str(), F_OK) == 0);
+	assert(std::filesystem::exists(port_dir));
 
 	proc.stop();
 	assert(!proc.running());
 	assert(::access(captured_port_file.c_str(), F_OK) != 0);
+	assert(!std::filesystem::exists(port_dir));
+
+	/* Cancellation/failure before rename must also remove .tmp file and private port_dir. */
+	{
+		const std::filesystem::path tmp_port_file_log = td.path / "tmp_port_file.txt";
+		const std::filesystem::path cancel_script = td.path / "fake_serve_tmp.sh";
+		std::ostringstream csh;
+		csh << "#!/bin/sh\n"
+		    << "PORT_FILE=''\n"
+		    << "while [ $# -gt 0 ]; do\n"
+		    << "  case \"$1\" in\n"
+		    << "    --port-file) PORT_FILE=\"$2\"; shift 2 ;;\n"
+		    << "    *) shift ;;\n"
+		    << "  esac\n"
+		    << "done\n"
+		    << "printf '%s\\n' '12345' > \"$PORT_FILE.tmp\"\n"
+		    << "printf '%s' \"$PORT_FILE\" > '" << tmp_port_file_log.string() << "'\n"
+		    << "exec sleep 30\n";
+		assert(write_text_file(cancel_script, csh.str()));
+		assert(::chmod(cancel_script.c_str(), 0755) == 0);
+
+		ScopedSigusr1Cancel sig_guard;
+		ManagedServeConfig ccfg;
+		ccfg.model_path = "/tmp/fake.gguf";
+		ccfg.startup_timeout_sec = 5u;
+		ccfg.cancel_flag = &g_test_sig_cancel;
+		ccfg.server_bin_override = cancel_script.string();
+		const pthread_t starter_tid = ::pthread_self();
+		std::thread killer([&]() {
+			for (int i = 0; i < 200 && !std::filesystem::exists(tmp_port_file_log); ++i)
+				::usleep(5000);
+			::usleep(20000);
+			(void)::pthread_kill(starter_tid, SIGUSR1);
+		});
+
+		ManagedServeProcess cproc;
+		std::string cerr;
+		const int crc = cproc.start(paths, ccfg, &cerr);
+		killer.join();
+		assert(crc == -ECANCELED);
+		assert(!cproc.running());
+
+		std::ifstream pifs(tmp_port_file_log);
+		std::string pfile;
+		std::getline(pifs, pfile);
+		assert(!pfile.empty());
+		const std::filesystem::path cport_dir = std::filesystem::path(pfile).parent_path();
+		assert(::access((pfile + ".tmp").c_str(), F_OK) != 0);
+		assert(::access(pfile.c_str(), F_OK) != 0);
+		assert(!std::filesystem::exists(cport_dir));
+	}
 }
 
 } /* namespace */
@@ -688,6 +1100,10 @@ int main()
 	test_http_post_sse_truncated_chunked_and_missing_done();
 	test_http_post_stream_bearer_and_binary();
 	test_http_post_stream_premature_eof_and_sse_multiline_and_cancel();
+	test_done_with_truncated_http_framing();
+	test_stream_response_caps_and_error_ordering();
+	test_content_length_zero_and_stalled_error_cancel();
+	test_managed_serve_rejects_owned_extra_args();
 	test_managed_serve_atomic_port_file_discovery();
 	std::printf("test_cinder_http_client: ALL PASSED\n");
 	return 0;

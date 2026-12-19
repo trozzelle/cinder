@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -167,13 +168,13 @@ bool valid_header_token(std::string_view s)
 	return !http::has_bare_cr_or_lf(s) && s.find('\0') == std::string_view::npos;
 }
 
-std::string build_http_request(const char *method, const cinder::HttpEndpoint &u,
-                               const std::string &bearer_token, const char *accept,
-                               const std::string *body,
-                               const char *content_type = "application/json")
+std::string build_http_request_head(const char *method, const cinder::HttpEndpoint &u,
+                                    const std::string &bearer_token, const char *accept,
+                                    const std::string *body,
+                                    const char *content_type = "application/json")
 {
 	std::string req;
-	req.reserve(256u + (body ? body->size() : 0u));
+	req.reserve(256u);
 	req += method;
 	req += " ";
 	req += u.path;
@@ -193,9 +194,16 @@ std::string build_http_request(const char *method, const cinder::HttpEndpoint &u
 		req += std::to_string(body->size());
 	}
 	req += "\r\nConnection: close\r\n\r\n";
-	if (body != nullptr)
-		req += *body;
 	return req;
+}
+
+int send_http_request(int fd, std::string_view head, const std::string *body, DeadlineSpec dl,
+                      const volatile sig_atomic_t *cancel_flag, std::string *err)
+{
+	int rc = send_all_with_deadline(fd, head, dl, cancel_flag, err);
+	if (rc == 0 && body != nullptr && !body->empty())
+		rc = send_all_with_deadline(fd, *body, dl, cancel_flag, err);
+	return rc;
 }
 
 int read_buffered_body(int fd, const http::HttpResponseHead &hdrs, const std::string &leftover,
@@ -321,9 +329,9 @@ int http_roundtrip_buffered(const char *method, const std::string &url, const ch
 	if (rc != 0)
 		return rc;
 
-	const std::string req = build_http_request(method, u, opts.bearer_token, accept, body,
-	                                           content_type.c_str());
-	rc = send_all_with_deadline(sock.fd, req, dl, opts.cancel_flag, err);
+	const std::string req_head = build_http_request_head(method, u, opts.bearer_token, accept,
+	                                                     body, content_type.c_str());
+	rc = send_http_request(sock.fd, req_head, body, dl, opts.cancel_flag, err);
 	if (rc != 0)
 		return rc;
 
@@ -433,9 +441,10 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		return rc;
 
 	const char *accept = (on_sse_event && !on_body_chunk) ? "text/event-stream" : "*/*";
-	const std::string req = build_http_request("POST", u, opts.bearer_token, accept,
-	                                           &request_body, content_type.c_str());
-	const int send_rc = send_all_with_deadline(sock.fd, req, dl, opts.cancel_flag, err);
+	const std::string req_head = build_http_request_head("POST", u, opts.bearer_token, accept,
+	                                                     &request_body, content_type.c_str());
+	const int send_rc =
+		send_http_request(sock.fd, req_head, &request_body, dl, opts.cancel_flag, err);
 	if (send_rc == -ECANCELED || send_rc == -ETIMEDOUT)
 		return send_rc;
 	const std::string send_err_msg = (send_rc != 0 && err) ? *err : std::string{};
@@ -473,8 +482,13 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 			while (!err_dec.finished() && out.error_body.size() < kMaxErrorCap &&
 			       !err_dec.overflowed()) {
 				std::string ignore;
-				if (poll_fd_until(sock.fd, POLLIN, err_dl, opts.cancel_flag,
-				                  &ignore) != 0)
+				const int pr = poll_fd_until(sock.fd, POLLIN, err_dl,
+				                             opts.cancel_flag, &ignore);
+				if (pr == -ECANCELED) {
+					set_err(err, "request cancelled");
+					return -ECANCELED;
+				}
+				if (pr != 0)
 					break;
 				const ssize_t n = ::recv(sock.fd, ebuf, sizeof(ebuf), 0);
 				if (n < 0 &&
@@ -495,8 +509,13 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 			char ebuf[2048];
 			while (out.error_body.size() < cap) {
 				std::string ignore;
-				if (poll_fd_until(sock.fd, POLLIN, err_dl, opts.cancel_flag,
-				                  &ignore) != 0)
+				const int pr = poll_fd_until(sock.fd, POLLIN, err_dl,
+				                             opts.cancel_flag, &ignore);
+				if (pr == -ECANCELED) {
+					set_err(err, "request cancelled");
+					return -ECANCELED;
+				}
+				if (pr != 0)
 					break;
 				const ssize_t n = ::recv(
 					sock.fd, ebuf,
@@ -510,12 +529,25 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 			}
 		}
 
+		if (opts.cancel_flag && *opts.cancel_flag) {
+			set_err(err, "request cancelled");
+			return -ECANCELED;
+		}
+
 		std::string msg = "HTTP " + std::to_string(hdrs.status_code);
 		const std::string trimmed = trim_ws(out.error_body);
 		if (!trimmed.empty())
 			msg += ": " + trimmed.substr(0u, 256u);
 		set_err(err, msg);
 		return -EIO;
+	}
+
+	const size_t max_bytes = (opts.max_response_bytes > 0u)
+	                                 ? opts.max_response_bytes
+	                                 : std::numeric_limits<size_t>::max();
+	if (!hdrs.chunked && hdrs.has_content_length && hdrs.content_length > max_bytes) {
+		set_err(err, "HTTP response body exceeds limit");
+		return -EOVERFLOW;
 	}
 
 	const bool is_sse_ct =
@@ -559,7 +591,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 	};
 	auto dispatch_payload = [&](std::string_view decoded) -> int {
 		if (sse_mode) {
-			if (!decoded.empty()) {
+			if (!decoded.empty() && !saw_done && !stopped_by_callback) {
 				if (!check_line_budget(decoded)) {
 					set_err(err, "SSE event line exceeds 1 MiB limit");
 					return -EPROTO;
@@ -570,7 +602,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 					return -EPROTO;
 				}
 			}
-		} else if (!decoded.empty()) {
+		} else if (!decoded.empty() && !stopped_by_callback) {
 			if (!on_body_chunk(decoded))
 				stopped_by_callback = true;
 		}
@@ -584,16 +616,15 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 	auto feed_raw = [&](std::string_view raw_bytes) -> int {
 		if (hdrs.chunked) {
 			std::string decoded;
-			const auto cst = chunked.feed(raw_bytes, decoded, SIZE_MAX, err);
+			const auto cst = chunked.feed(raw_bytes, decoded, max_bytes, err);
+			if (cst == http::IncrementalChunkDecoder::Status::Error)
+				return chunked.overflowed() ? -EOVERFLOW : -EPROTO;
 			const int drc = dispatch_payload(decoded);
 			if (drc != 0)
 				return drc;
-			if (cst == http::IncrementalChunkDecoder::Status::Error)
-				return chunked.overflowed() ? -EOVERFLOW : -EPROTO;
-			return (saw_done || stopped_by_callback ||
-			        cst == http::IncrementalChunkDecoder::Status::Done)
-			               ? 1
-			               : 0;
+			if (stopped_by_callback)
+				return 1;
+			return (cst == http::IncrementalChunkDecoder::Status::Done) ? 1 : 0;
 		}
 		std::string_view slice = raw_bytes;
 		if (hdrs.has_content_length) {
@@ -602,20 +633,26 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 			                           : 0u;
 			if (slice.size() > rem)
 				slice = slice.substr(0u, rem);
-			content_read += slice.size();
 		}
+		if (max_bytes != std::numeric_limits<size_t>::max() &&
+		    (content_read > max_bytes || slice.size() > max_bytes - content_read)) {
+			set_err(err, "HTTP response body exceeds limit");
+			return -EOVERFLOW;
+		}
+		content_read += slice.size();
 		const int drc = dispatch_payload(slice);
 		if (drc != 0)
 			return drc;
-		if (saw_done || stopped_by_callback)
+		if (stopped_by_callback)
 			return 1;
-		if (hdrs.has_content_length && content_read >= hdrs.content_length)
-			return 1;
-		return 0;
+		if (hdrs.has_content_length)
+			return (content_read >= hdrs.content_length) ? 1 : 0;
+		return (sse_mode && saw_done) ? 1 : 0;
 	};
 
-	bool stream_complete = false;
-	if (!leftover.empty()) {
+	bool stream_complete =
+		(!hdrs.chunked && hdrs.has_content_length && hdrs.content_length == 0u);
+	if (!stream_complete && !leftover.empty()) {
 		const int fr = feed_raw(leftover);
 		if (fr < 0)
 			return fr;
@@ -624,7 +661,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 	}
 
 	char buf[16384];
-	while (!stream_complete && !saw_done && !stopped_by_callback) {
+	while (!stream_complete && !stopped_by_callback) {
 		const int pr = poll_fd_until(sock.fd, POLLIN, dl, opts.cancel_flag, err);
 		if (pr != 0)
 			return pr;
@@ -653,17 +690,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 	}
 
 	if (sse_mode) {
-		if (!saw_done && !stopped_by_callback)
-			sse.flush(dispatch_sse);
-		if (opts.cancel_flag && *opts.cancel_flag) {
-			set_err(err, "request cancelled");
-			return -ECANCELED;
-		}
-		if (overflowed) {
-			set_err(err, "SSE event line exceeds 1 MiB limit");
-			return -EPROTO;
-		}
-		if (stopped_by_callback || saw_done)
+		if (stopped_by_callback)
 			return 0;
 		if (hdrs.chunked && !chunked.finished()) {
 			set_err(err, "SSE stream closed before chunked terminator");
@@ -673,6 +700,19 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 			set_err(err, "SSE stream closed before Content-Length satisfied");
 			return -ECONNRESET;
 		}
+		if (!saw_done)
+			sse.flush(dispatch_sse);
+		if (opts.cancel_flag && *opts.cancel_flag) {
+			set_err(err, "request cancelled");
+			return -ECANCELED;
+		}
+		if (overflowed) {
+			set_err(err, "SSE event line exceeds 1 MiB limit");
+			return -EPROTO;
+		}
+		out.sse_saw_done = saw_done;
+		if (stopped_by_callback || saw_done || !opts.require_sse_done)
+			return 0;
 		set_err(err, "SSE stream ended without [DONE] marker");
 		return -ECONNRESET;
 	}
@@ -717,6 +757,18 @@ int ManagedServeProcess::start(const InstallPaths &paths,
 			       std::string *err)
 {
 	stop();
+
+	for (const auto &a : cfg.extra_args) {
+		for (const std::string_view owned : {"--host", "--port", "--port-file"}) {
+			if (a == owned ||
+			    (a.size() > owned.size() && a.compare(0u, owned.size(), owned) == 0 &&
+			     a[owned.size()] == '=')) {
+				set_err(err, "extra_args cannot override supervisor-owned flag '" +
+				                     std::string(owned) + "'");
+				return -EINVAL;
+			}
+		}
+	}
 
 	const std::string bin = cfg.server_bin_override.empty()
 					? find_libexec_binary(paths, "cinder-serve")
