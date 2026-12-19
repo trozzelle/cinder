@@ -619,6 +619,15 @@ public:
 	std::unique_ptr<ComputeBackend>
 	debug_swap_secondary_backend(std::unique_ptr<ComputeBackend> be);
 
+	MetalRuntime *ensure_snac_metal_rt(std::string *err = nullptr)
+	{
+		return ensure_metal_rt_for(snac_metal_rt_, "cinder-snac", err);
+	}
+	HipRuntime *ensure_snac_hip_rt(std::string *err = nullptr)
+	{
+		return ensure_hip_rt_for(snac_hip_rt_, err);
+	}
+
 private:
 	struct ExecState;
 
@@ -650,6 +659,8 @@ private:
 	std::unique_ptr<MetalRuntime> audio_vlm_metal_rt_;
 	std::unique_ptr<HipRuntime> audio_vlm_hip_rt_;
 	std::unique_ptr<AudioVlmBackend> audio_vlm_backend_;
+	std::unique_ptr<MetalRuntime> snac_metal_rt_;
+	std::unique_ptr<HipRuntime> snac_hip_rt_;
 	std::unique_ptr<AudioEmbedCache> audio_embed_cache_;
 	std::mutex audio_encode_mu_; /* serializes AudioVlm encodes across submitting threads */
 	int prepare_audio_vlm_request(BatchSubmitItem &item, std::string *err);

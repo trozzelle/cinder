@@ -785,12 +785,11 @@ int main(int argc, char **argv)
 					norm_lang = audio_language;
 				}
 			}
-			SessionRuntimeHandles rt{};
-			rt.hip_lib_path = opts.hip_lib_path;
-			rt.hsaco_path = opts.hsaco_path;
+			SessionRuntimeOwner speech_rt;
 			BootstrappedSpeechSession session;
 			std::string serr;
-			const int brc = bootstrap_speech_session(opts, probed, rt, session, &serr);
+			const int brc =
+				bootstrap_speech_session(opts, probed, speech_rt, session, &serr);
 			if (brc != 0) {
 				std::fprintf(stderr, "Error: %s\n",
 				             serr.empty() ? std::strerror(-brc) : serr.c_str());
@@ -984,12 +983,10 @@ int main(int argc, char **argv)
 				return 2;
 			}
 
+			SessionRuntimeOwner speech_rt;
 			DualGpuEngine orpheus_llm;
 			std::unique_ptr<TtsEngine> tts_engine;
 			std::string terr;
-			SessionRuntimeHandles rt{};
-			rt.hip_lib_path = opts.hip_lib_path;
-			rt.hsaco_path = opts.hsaco_path;
 			BootstrappedSpeechSession session;
 
 			if (probed.modality == SessionModality::OrpheusTts) {
@@ -1009,8 +1006,14 @@ int main(int argc, char **argv)
 					             terr.c_str());
 					return 1;
 				}
-				const int orc = bootstrap_orpheus_tts_session(
-					opts, probed, orpheus_llm, rt, session, &terr);
+				SessionRuntimeHandles snac_rt{};
+				int orc = prepare_orpheus_snac_runtime(opts, orpheus_llm, snac_rt,
+				                                       &terr);
+				if (orc == 0) {
+					orc = bootstrap_orpheus_tts_session(opts, probed, snac_path,
+					                                    orpheus_llm, snac_rt,
+					                                    session, &terr);
+				}
 				if (orc != 0) {
 					orpheus_llm.shutdown();
 					std::fprintf(stderr, "Error: %s\n",
@@ -1020,8 +1023,8 @@ int main(int argc, char **argv)
 				}
 				tts_engine = std::move(session.tts);
 			} else {
-				const int trc =
-					bootstrap_speech_session(opts, probed, rt, session, &terr);
+				const int trc = bootstrap_speech_session(opts, probed, speech_rt,
+				                                         session, &terr);
 				if (trc != 0) {
 					std::fprintf(stderr, "Error: %s\n",
 					             terr.empty() ? std::strerror(-trc)

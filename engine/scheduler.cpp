@@ -1697,6 +1697,8 @@ void DualGpuEngine::shutdown()
 	audio_embed_cache_.reset();
 	audio_vlm_metal_rt_.reset();
 	audio_vlm_hip_rt_.reset();
+	snac_metal_rt_.reset();
+	snac_hip_rt_.reset();
 	if (mctx_) {
 		if (mctx_owned_)
 			macrdna_metal_ctx_destroy(mctx_);

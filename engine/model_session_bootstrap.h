@@ -39,7 +39,44 @@ struct SessionRuntimeHandles {
 	std::string hsaco_path;
 };
 
-HipRuntimeConfig make_session_hip_runtime_config(const EngineOptions &opts);
+/*
+ * Lazy owner for standalone speech-session GPU runtimes (MetalRuntime / HipRuntime).
+ * Initialized on demand only for SingleMetal / SingleHip and kept alive across
+ * dormant/reload cycles so model weights/buffers can be freed without recompiling
+ * or reloading device modules. Destroyed after SttEngine / TtsEngine.
+ */
+class SessionRuntimeOwner
+{
+public:
+	SessionRuntimeOwner();
+	~SessionRuntimeOwner();
+
+	SessionRuntimeOwner(const SessionRuntimeOwner &) = delete;
+	SessionRuntimeOwner &operator=(const SessionRuntimeOwner &) = delete;
+	SessionRuntimeOwner(SessionRuntimeOwner &&) noexcept;
+	SessionRuntimeOwner &operator=(SessionRuntimeOwner &&) noexcept;
+
+	MetalRuntime *ensure_metal_rt(std::string *err = nullptr, int *out_rc = nullptr);
+	HipRuntime *ensure_hip_rt(const std::string &hip_lib_path, const std::string &hsaco_path,
+	                          bool require_memset, std::string *err = nullptr,
+	                          int *out_rc = nullptr);
+	void reset();
+
+	MetalRuntime *metal_rt() const
+	{
+		return metal_rt_.get();
+	}
+	HipRuntime *hip_rt() const
+	{
+		return hip_rt_.get();
+	}
+
+private:
+	std::unique_ptr<MetalRuntime> metal_rt_;
+	std::unique_ptr<HipRuntime> hip_rt_;
+	std::string hip_lib_path_;
+	std::string hsaco_path_;
+};
 
 enum class SessionModality : uint8_t {
 	Llm,
@@ -114,23 +151,41 @@ struct BootstrappedSpeechSession {
 int resolve_orpheus_snac_path(const EngineOptions &opts, const ProbedModelSession &probed,
                               std::string &out_snac_path, std::string *err = nullptr);
 
+/* Resolve SNAC 24 kHz decoder device mode from an initialized Orpheus LLM ExecMode. */
+ExecMode resolve_orpheus_snac_mode(ExecMode llm_mode);
+
+/*
+ * Populate SessionRuntimeHandles for Orpheus-3B SNAC 24 kHz decoding by borrowing
+ * the matching runtime from `llm_engine` (Metal or HIP only; CPU leaves both null).
+ */
+int prepare_orpheus_snac_runtime(const EngineOptions &opts, DualGpuEngine &llm_engine,
+                                 SessionRuntimeHandles &out_rt, std::string *err = nullptr);
+
 /*
  * Opens ModelStore in ModelStoreOpenMode::Full (preserving probe_model_session()'s
  * ModelStoreOpenMode::Metadata contract for --estimate-only), applies TTS overrides,
- * resolves single-device modality mode, wires shared SessionRuntimeHandles, and returns
- * a ready SttEngine or TtsEngine.
+ * resolves single-device modality mode, lazily initializes/reuses the matching
+ * MetalRuntime or HipRuntime in `rt_owner` (never on CPU), and returns a ready
+ * SttEngine or TtsEngine.
  */
+int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession &probed,
+                             SessionRuntimeOwner &rt_owner, BootstrappedSpeechSession &out,
+                             std::string *err = nullptr);
+
+/* Overload accepting explicit caller-supplied SessionRuntimeHandles. */
 int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession &probed,
                              const SessionRuntimeHandles &rt, BootstrappedSpeechSession &out,
                              std::string *err = nullptr);
 
 /*
- * Mounts SNAC 24 kHz decoder using the caller's already-initialized DualGpuEngine and
- * SessionRuntimeHandles and returns a ready Orpheus-3B TtsEngine.
+ * Mounts SNAC 24 kHz decoder using `resolved_snac_path` (or resolving on demand if empty),
+ * the caller's already-initialized DualGpuEngine, and SessionRuntimeHandles, returning a
+ * ready Orpheus-3B TtsEngine.
  */
 int bootstrap_orpheus_tts_session(const EngineOptions &opts, const ProbedModelSession &probed,
-                                  DualGpuEngine &llm_engine, const SessionRuntimeHandles &rt,
-                                  BootstrappedSpeechSession &out, std::string *err = nullptr);
+                                  const std::string &resolved_snac_path, DualGpuEngine &llm_engine,
+                                  const SessionRuntimeHandles &rt, BootstrappedSpeechSession &out,
+                                  std::string *err = nullptr);
 
 } /* namespace cinder */
 

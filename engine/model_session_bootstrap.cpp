@@ -7,6 +7,7 @@
  */
 #include "model_session_bootstrap.h"
 #include "kokoro_tts_model.h"
+#include "metal_runtime.h"
 #include "orpheus_tts_model.h"
 #include "parakeet_model.h"
 #include "qwen3_tts_model.h"
@@ -64,9 +65,44 @@ SessionModality classify_modality(const ModelConfig &cfg)
 	return SessionModality::Llm;
 }
 
+const char *session_modality_name(SessionModality mod)
+{
+	switch (mod) {
+	case SessionModality::Llm:
+		return "llm";
+	case SessionModality::Whisper:
+		return "whisper";
+	case SessionModality::Parakeet:
+		return "parakeet";
+	case SessionModality::OrpheusTts:
+		return "orpheus_tts";
+	case SessionModality::KokoroTts:
+		return "kokoro";
+	case SessionModality::Qwen3Tts:
+		return "qwen3_tts";
+	}
+	return "unknown";
+}
+
+bool modality_requires_hip_memset(SessionModality mod)
+{
+	return mod != SessionModality::KokoroTts && mod != SessionModality::OrpheusTts;
+}
+
+HipRuntimeConfig build_session_hip_runtime_config(const std::string &hip_lib_path,
+                                                  const std::string &hsaco_path,
+                                                  bool require_memset)
+{
+	HipRuntimeConfig cfg{};
+	cfg.lib_path = hip_lib_path;
+	cfg.module_path = hsaco_path;
+	cfg.require_memset = require_memset;
+	return cfg;
+}
+
 template <typename Backend, typename CpuFn, typename MetalFn, typename HipFn>
-int create_single_device_backend(ExecMode mode, const char *label, CpuFn create_cpu,
-                                 MetalFn create_metal, HipFn create_hip,
+int create_single_device_backend(ExecMode mode, const char *label, bool require_memset,
+                                 CpuFn create_cpu, MetalFn create_metal, HipFn create_hip,
                                  const SessionRuntimeHandles *rt, std::unique_ptr<Backend> &out,
                                  std::string *err)
 {
@@ -77,14 +113,15 @@ int create_single_device_backend(ExecMode mode, const char *label, CpuFn create_
 	} else if (mode == ExecMode::SingleMetal) {
 		be = create_metal(rt ? rt->metal_rt : nullptr);
 	} else if (mode == ExecMode::SingleHip) {
-		HipRuntimeConfig cfg{};
-		const HipRuntimeConfig *cfg_ptr = nullptr;
-		if (rt && (!rt->hip_lib_path.empty() || !rt->hsaco_path.empty())) {
-			cfg.lib_path = rt->hip_lib_path;
-			cfg.module_path = rt->hsaco_path;
-			cfg_ptr = &cfg;
-		}
-		be = create_hip(rt ? rt->hip_rt : nullptr, cfg_ptr);
+		HipRuntime *shared_rt = rt ? rt->hip_rt : nullptr;
+		const HipRuntimeConfig cfg = build_session_hip_runtime_config(
+			rt ? rt->hip_lib_path : std::string(), rt ? rt->hsaco_path : std::string(),
+			require_memset);
+		const HipRuntimeConfig *cfg_ptr =
+			(!shared_rt && (!cfg.lib_path.empty() || !cfg.module_path.empty()))
+				? &cfg
+				: nullptr;
+		be = create_hip(shared_rt, cfg_ptr);
 	} else if (mode == ExecMode::SingleCuda) {
 		set_err(err, std::string(label) + " models do not support single-cuda");
 		return -ENOTSUP;
@@ -105,12 +142,66 @@ int create_single_device_backend(ExecMode mode, const char *label, CpuFn create_
 
 } /* namespace */
 
-HipRuntimeConfig make_session_hip_runtime_config(const EngineOptions &opts)
+SessionRuntimeOwner::SessionRuntimeOwner() = default;
+SessionRuntimeOwner::~SessionRuntimeOwner() = default;
+SessionRuntimeOwner::SessionRuntimeOwner(SessionRuntimeOwner &&) noexcept = default;
+SessionRuntimeOwner &SessionRuntimeOwner::operator=(SessionRuntimeOwner &&) noexcept = default;
+
+void SessionRuntimeOwner::reset()
 {
-	HipRuntimeConfig cfg{};
-	cfg.lib_path = opts.hip_lib_path;
-	cfg.module_path = opts.hsaco_path;
-	return cfg;
+	metal_rt_.reset();
+	hip_rt_.reset();
+	hip_lib_path_.clear();
+	hsaco_path_.clear();
+}
+
+MetalRuntime *SessionRuntimeOwner::ensure_metal_rt(std::string *err, int *out_rc)
+{
+	if (out_rc)
+		*out_rc = 0;
+	if (metal_rt_ && metal_rt_->ready())
+		return metal_rt_.get();
+	auto rt = std::make_unique<MetalRuntime>();
+	MetalRuntimeConfig rcfg{};
+	rcfg.residency_label = "cinder-speech";
+	const int rc = rt->init(rcfg, err);
+	if (rc != 0) {
+		if (out_rc)
+			*out_rc = rc;
+		return nullptr;
+	}
+	metal_rt_ = std::move(rt);
+	return metal_rt_.get();
+}
+
+HipRuntime *SessionRuntimeOwner::ensure_hip_rt(const std::string &hip_lib_path,
+                                               const std::string &hsaco_path, bool require_memset,
+                                               std::string *err, int *out_rc)
+{
+	if (out_rc)
+		*out_rc = 0;
+	if (hip_rt_ && hip_rt_->ready() && hip_lib_path_ == hip_lib_path &&
+	    hsaco_path_ == hsaco_path) {
+		const bool has_memset = (hip_rt_->flavor() == GpuRuntimeFlavor::Cuda)
+		                                ? (hip_rt_->api().cuMemsetD8Async != nullptr)
+		                                : (hip_rt_->api().hipMemsetAsync != nullptr);
+		if (!require_memset || has_memset)
+			return hip_rt_.get();
+		hip_rt_.reset();
+	}
+	auto rt = std::make_unique<HipRuntime>();
+	const HipRuntimeConfig rcfg =
+		build_session_hip_runtime_config(hip_lib_path, hsaco_path, require_memset);
+	const int rc = rt->init(rcfg, err);
+	if (rc != 0) {
+		if (out_rc)
+			*out_rc = rc;
+		return nullptr;
+	}
+	hip_rt_ = std::move(rt);
+	hip_lib_path_ = hip_lib_path;
+	hsaco_path_ = hsaco_path;
+	return hip_rt_.get();
 }
 
 int probe_model_session(const EngineOptions &opts, ProbedModelSession &out, std::string *err)
@@ -299,7 +390,8 @@ int create_whisper_session_backend(ExecMode mode, std::unique_ptr<WhisperBackend
                                    std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
-		mode, "Whisper speech-to-text", []() { return create_cpu_whisper_backend(); },
+		mode, "Whisper speech-to-text", /*require_memset=*/true,
+		[]() { return create_cpu_whisper_backend(); },
 		[](MetalRuntime *mrt) { return create_metal_whisper_backend(mrt); },
 		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
 			return create_hip_whisper_backend(hrt, rcfg);
@@ -311,7 +403,8 @@ int create_parakeet_session_backend(ExecMode mode, std::unique_ptr<ParakeetBacke
                                     std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
-		mode, "Parakeet speech-to-text", []() { return create_cpu_parakeet_backend(); },
+		mode, "Parakeet speech-to-text", /*require_memset=*/true,
+		[]() { return create_cpu_parakeet_backend(); },
 		[](MetalRuntime *mrt) { return create_metal_parakeet_backend(mrt); },
 		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
 			return create_hip_parakeet_backend(hrt, rcfg);
@@ -323,7 +416,8 @@ int create_kokoro_session_backend(ExecMode mode, std::unique_ptr<KokoroBackend> 
                                   std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
-		mode, "Kokoro-82M text-to-speech", []() { return create_cpu_kokoro_backend(); },
+		mode, "Kokoro-82M text-to-speech", /*require_memset=*/false,
+		[]() { return create_cpu_kokoro_backend(); },
 		[](MetalRuntime *mrt) { return create_metal_kokoro_backend(mrt); },
 		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
 			return create_hip_kokoro_backend(hrt, rcfg);
@@ -335,7 +429,8 @@ int create_qwen3_tts_session_backend(ExecMode mode, std::unique_ptr<TtsBackend> 
                                      std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
-		mode, "Qwen3-TTS text-to-speech", []() { return create_cpu_tts_backend(); },
+		mode, "Qwen3-TTS text-to-speech", /*require_memset=*/true,
+		[]() { return create_cpu_tts_backend(); },
 		[](MetalRuntime *mrt) { return create_metal_tts_backend(mrt); },
 		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
 			return create_hip_tts_backend(hrt, rcfg);
@@ -347,7 +442,8 @@ int create_snac_session_backend(ExecMode mode, std::unique_ptr<SnacDecoderBacken
                                 std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
-		mode, "SNAC 24 kHz decoder", []() { return create_cpu_snac_decoder_backend(); },
+		mode, "SNAC 24 kHz decoder", /*require_memset=*/false,
+		[]() { return create_cpu_snac_decoder_backend(); },
 		[](MetalRuntime *mrt) { return create_metal_snac_decoder_backend(mrt); },
 		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
 			return create_hip_snac_decoder_backend(hrt, rcfg);
@@ -367,9 +463,39 @@ int resolve_orpheus_snac_path(const EngineOptions &opts, const ProbedModelSessio
 	                               out_snac_path, err);
 }
 
-int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession &probed,
-                             const SessionRuntimeHandles &rt, BootstrappedSpeechSession &out,
-                             std::string *err)
+ExecMode resolve_orpheus_snac_mode(ExecMode llm_mode)
+{
+	return (llm_mode == ExecMode::SingleCpu || llm_mode == ExecMode::SingleHip)
+	               ? llm_mode
+	               : ExecMode::SingleMetal;
+}
+
+int prepare_orpheus_snac_runtime(const EngineOptions &opts, DualGpuEngine &llm_engine,
+                                 SessionRuntimeHandles &out_rt, std::string *err)
+{
+	out_rt = SessionRuntimeHandles{};
+	out_rt.hip_lib_path = opts.hip_lib_path;
+	out_rt.hsaco_path = opts.hsaco_path;
+	const ExecMode snac_mode = resolve_orpheus_snac_mode(llm_engine.options().mode);
+	if (snac_mode == ExecMode::SingleMetal) {
+		out_rt.metal_rt = llm_engine.ensure_snac_metal_rt(err);
+		if (!out_rt.metal_rt)
+			return -ENODEV;
+	} else if (snac_mode == ExecMode::SingleHip) {
+		out_rt.hip_rt = llm_engine.ensure_snac_hip_rt(err);
+		if (!out_rt.hip_rt)
+			return -ENODEV;
+	}
+	return 0;
+}
+
+namespace
+{
+
+int bootstrap_speech_session_impl(const EngineOptions &opts, const ProbedModelSession &probed,
+                                  SessionRuntimeOwner *rt_owner,
+                                  const SessionRuntimeHandles *explicit_rt,
+                                  BootstrappedSpeechSession &out, std::string *err)
 {
 	out = BootstrappedSpeechSession{};
 	out.modality = probed.modality;
@@ -408,9 +534,20 @@ int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession
 	}
 
 	const SessionModality mod = classify_modality(cfg);
+	if (mod != probed.modality) {
+		out.stt.reset();
+		out.tts.reset();
+		set_err(err,
+		        std::string("model modality changed between probe and load (expected ") +
+		                session_modality_name(probed.modality) + ", got " +
+		                session_modality_name(mod) + ")");
+		return -EINVAL;
+	}
 	out.modality = mod;
 	if (mod != SessionModality::Whisper && mod != SessionModality::Parakeet &&
 	    mod != SessionModality::KokoroTts && mod != SessionModality::Qwen3Tts) {
+		out.stt.reset();
+		out.tts.reset();
 		set_err(err, "unexpected non-speech model config");
 		return -EINVAL;
 	}
@@ -424,6 +561,27 @@ int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession
 	if (rc != 0)
 		return rc;
 	out.resolved_mode = chosen;
+
+	SessionRuntimeHandles rt{};
+	if (rt_owner) {
+		rt.hip_lib_path = opts.hip_lib_path;
+		rt.hsaco_path = opts.hsaco_path;
+		if (chosen == ExecMode::SingleMetal) {
+			int mrc = 0;
+			rt.metal_rt = rt_owner->ensure_metal_rt(err, &mrc);
+			if (!rt.metal_rt)
+				return (mrc != 0) ? mrc : -ENODEV;
+		} else if (chosen == ExecMode::SingleHip) {
+			int hrc = 0;
+			rt.hip_rt = rt_owner->ensure_hip_rt(opts.hip_lib_path, opts.hsaco_path,
+			                                    modality_requires_hip_memset(mod), err,
+			                                    &hrc);
+			if (!rt.hip_rt)
+				return (hrc != 0) ? hrc : -ENODEV;
+		}
+	} else if (explicit_rt) {
+		rt = *explicit_rt;
+	}
 
 	if (mod == SessionModality::Parakeet) {
 		std::unique_ptr<ParakeetBackend> pb;
@@ -503,24 +661,44 @@ int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession
 	return 0;
 }
 
+} /* namespace */
+
+int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession &probed,
+                             SessionRuntimeOwner &rt_owner, BootstrappedSpeechSession &out,
+                             std::string *err)
+{
+	return bootstrap_speech_session_impl(opts, probed, &rt_owner, nullptr, out, err);
+}
+
+int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession &probed,
+                             const SessionRuntimeHandles &rt, BootstrappedSpeechSession &out,
+                             std::string *err)
+{
+	return bootstrap_speech_session_impl(opts, probed, nullptr, &rt, out, err);
+}
+
 int bootstrap_orpheus_tts_session(const EngineOptions &opts, const ProbedModelSession &probed,
-                                  DualGpuEngine &llm_engine, const SessionRuntimeHandles &rt,
-                                  BootstrappedSpeechSession &out, std::string *err)
+                                  const std::string &resolved_snac_path, DualGpuEngine &llm_engine,
+                                  const SessionRuntimeHandles &rt, BootstrappedSpeechSession &out,
+                                  std::string *err)
 {
 	out = BootstrappedSpeechSession{};
 	out.modality = probed.modality;
 
-	std::string snac_path;
-	int rc = resolve_orpheus_snac_path(opts, probed, snac_path, err);
-	if (rc != 0)
-		return rc;
+	std::string snac_path = resolved_snac_path;
+	if (snac_path.empty()) {
+		const int rc = resolve_orpheus_snac_path(opts, probed, snac_path, err);
+		if (rc != 0)
+			return rc;
+	} else if (probed.modality != SessionModality::OrpheusTts) {
+		set_err(err, "model is not an Orpheus-3B TTS checkpoint");
+		return -EINVAL;
+	}
 
 	const ExecMode chosen = llm_engine.options().mode;
-	const ExecMode snac_mode = (chosen == ExecMode::SingleCpu || chosen == ExecMode::SingleHip)
-	                                   ? chosen
-	                                   : ExecMode::SingleMetal;
+	const ExecMode snac_mode = resolve_orpheus_snac_mode(chosen);
 	std::unique_ptr<SnacDecoderBackend> snac;
-	rc = create_snac_session_backend(snac_mode, snac, err, &rt);
+	int rc = create_snac_session_backend(snac_mode, snac, err, &rt);
 	if (rc != 0)
 		return rc;
 	rc = snac->init(snac_path, err);

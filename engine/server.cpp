@@ -1057,6 +1057,7 @@ void CinderServer::stop()
 	stt_engine_.reset();
 	tts_engine_.reset();
 	engine_.shutdown();
+	speech_rt_owner_.reset();
 	{
 		/* The trie and thinking IDs belong to this model's tokenizer; a restart may load another model. */
 		std::lock_guard<std::mutex> lk(trie_mu_);
@@ -1423,15 +1424,18 @@ int CinderServer::init_engine_and_scope(std::string *err)
 		const int prc = probe_model_session(opts_.engine, probed, err);
 		if (prc != 0)
 			return prc;
-		SessionRuntimeHandles rt{};
-		rt.hip_lib_path = opts_.engine.hip_lib_path;
-		rt.hsaco_path = opts_.engine.hsaco_path;
+
+		auto ensure_speech_rt_owner = [&]() -> SessionRuntimeOwner & {
+			if (!speech_rt_owner_)
+				speech_rt_owner_ = std::make_unique<SessionRuntimeOwner>();
+			return *speech_rt_owner_;
+		};
 
 		if (probed.modality == SessionModality::Whisper ||
 		    probed.modality == SessionModality::Parakeet) {
 			BootstrappedSpeechSession session;
-			const int src =
-				bootstrap_speech_session(opts_.engine, probed, rt, session, err);
+			const int src = bootstrap_speech_session(
+				opts_.engine, probed, ensure_speech_rt_owner(), session, err);
 			if (src != 0)
 				return src;
 
@@ -1572,8 +1576,14 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				int rc = engine_.init(opts_.engine, err);
 				if (rc != 0)
 					return rc;
-				src = bootstrap_orpheus_tts_session(opts_.engine, probed, engine_,
-				                                    rt, session, err);
+				SessionRuntimeHandles snac_rt{};
+				src = prepare_orpheus_snac_runtime(opts_.engine, engine_, snac_rt,
+				                                   err);
+				if (src == 0) {
+					src = bootstrap_orpheus_tts_session(opts_.engine, probed,
+					                                    snac_path, engine_,
+					                                    snac_rt, session, err);
+				}
 				if (src != 0) {
 					engine_.shutdown();
 					return src;
@@ -1590,8 +1600,8 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				return 0;
 			}
 
-			const int trc =
-				bootstrap_speech_session(opts_.engine, probed, rt, session, err);
+			const int trc = bootstrap_speech_session(
+				opts_.engine, probed, ensure_speech_rt_owner(), session, err);
 			if (trc != 0)
 				return trc;
 

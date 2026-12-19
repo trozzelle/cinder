@@ -47,6 +47,7 @@
 namespace cinder {
 
 class JsonValue;
+class SessionRuntimeOwner;
 class SttEngine;
 class TtsEngine;
 struct OllamaKeepAlive;
@@ -315,6 +316,7 @@ private:
 
 	struct AudioJob;
 	struct TtsJob;
+	std::unique_ptr<SessionRuntimeOwner> speech_rt_owner_;
 	DualGpuEngine            engine_;
 	std::unique_ptr<SttEngine> stt_engine_;
 	std::unique_ptr<TtsEngine> tts_engine_;
