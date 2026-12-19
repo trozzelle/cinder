@@ -584,6 +584,27 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 	return bytes;
 }
 
+MtpStateGeometry estimate_mtp_state_geometry(const ModelConfig &cfg)
+{
+	MtpStateGeometry out{};
+	out.kv_bytes_per_token =
+		cfg.uses_mla() ? static_cast<uint64_t>(mla_compressed_kv_row_elems(cfg.mla)) *
+					 sizeof(uint16_t)
+			       : 2ull * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
+	if (cfg.is_glm5() && cfg.glm5.dsa.head_dim > 0u) {
+		const DsaIndexerParams &dp = cfg.glm5.dsa;
+		const uint64_t idx_row = static_cast<uint64_t>(dp.head_dim) * sizeof(float);
+		out.kv_bytes_per_token += 2ull * idx_row;
+		if (dp.kpool > 0u) {
+			out.kv_bytes_per_token += (idx_row + dp.kpool - 1ull) / dp.kpool;
+			/* HIP allocates (max_seq / kpool + 2) pooled rows (Metal allocates + 1);
+			 * charge the 2-row tail upper bound as fixed state. */
+			out.fixed_tail_bytes += 2ull * idx_row;
+		}
+	}
+	return out;
+}
+
 uint64_t estimate_dflash2_drafter_memory_bytes(const DFlash2Config &d2_cfg,
                                                const ModelConfig &target_cfg,
                                                const std::string &dflash2_dir,

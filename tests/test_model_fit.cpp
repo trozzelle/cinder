@@ -690,12 +690,39 @@ void test_speculative_drafter_sizing()
 		assert(!plan_for(unsized, fp).fits);
 
 		/* An embedded MTP block on the target GPU shares the target's weights (0 fixed
-		 * bytes) but still allocates its dedicated one-slot FP16 MTP KV cache. */
+		 * bytes on non-DSA models) but still allocates its dedicated one-slot FP16 MTP KV
+		 * cache (contiguous, not block-rounded). */
 		FitRequest same;
 		assert(build_engine_fit_request(make_spec_opts(DraftMode::Mtp, GpuChoice::Hip, GpuChoice::Hip), store,
 						cfg, same, &err) == 0);
-		assert(same.spec_draft_sized && same.spec_draft_fixed_bytes == 0u &&
+		assert(same.spec_draft_sized && !same.spec_draft_kv_paged &&
+		       same.spec_draft_fixed_bytes == 0u &&
 		       same.spec_draft_kv_bytes_per_token == 2ull * 8u * 128u * sizeof(uint16_t));
+
+		/* GLM-5 DSA MTP geometry includes the 2-row pooled tail upper bound. */
+		ModelConfig dsa_cfg = cfg;
+		dsa_cfg.arch = ArchKind::Glm5Next;
+		dsa_cfg.mla.kv_lora_rank = 512u;
+		dsa_cfg.mla.qk_rope_head_dim = 64u;
+		dsa_cfg.glm5.dsa.head_dim = 64u;
+		dsa_cfg.glm5.dsa.kpool = 16u;
+		const MtpStateGeometry dsa_geom = estimate_mtp_state_geometry(dsa_cfg);
+		assert(dsa_geom.fixed_tail_bytes == 2ull * 64u * sizeof(float));
+		assert(dsa_geom.kv_bytes_per_token >
+		       static_cast<uint64_t>(dsa_cfg.mla.kv_row_elems()) * sizeof(uint16_t));
+
+		/* Unaligned context length: contiguous MTP charges exact ctx tokens, whereas paged
+		 * External draft KV rounds up to physical kKvBlockSize (16-token) blocks. */
+		FitRequest mtp_unaligned = same;
+		mtp_unaligned.requested_context_len = 2050u;
+		FitRequest ext_unaligned = same;
+		ext_unaligned.spec_draft_kv_paged = true;
+		ext_unaligned.requested_context_len = 2050u;
+		const FitPlan p_mtp = plan_for(mtp_unaligned, fp);
+		const FitPlan p_ext = plan_for(ext_unaligned, fp);
+		assert(p_mtp.fits && p_ext.fits);
+		assert(p_ext.hip_bytes - p_mtp.hip_bytes ==
+		       (2064ull - 2050ull) * same.spec_draft_kv_bytes_per_token);
 	}
 
 	/* Same-GPU external draft model: the draft checkpoint's footprint and KV add to the target GPU. */

@@ -109,6 +109,8 @@ struct FitRequest {
 	 * plan then requires the full target on both GPUs.
 	 */
 	bool         spec_draft_sized              = false;
+	bool spec_draft_kv_paged =
+		false; /* true for paged External draft KV; false for contiguous MTP/EAGLE-3 */
 	uint64_t     spec_draft_fixed_bytes        = 0u;
 	uint64_t     spec_draft_kv_bytes_per_token = 0u;
 	/* Where the vision tower runs; Auto resolves to Metal. Disabled/Cpu charge no GPU memory. */

@@ -2694,8 +2694,7 @@ void test_router_drafter_sizing_matches_geometry()
 	/* Same-GPU External draft model: router must size the draft checkpoint through
 	 * inspect_standalone_spec_drafter_fit() and charge its weights + KV on the shared GPU. */
 	{
-		const std::string draft_path = root + "/draft.gguf";
-		{
+		auto write_tiny_draft_gguf = [](const std::string &path, uint32_t n_layers) {
 			std::vector<uint8_t> out;
 			auto push_pod = [&](auto v) {
 				uint8_t b[sizeof(v)];
@@ -2722,7 +2721,7 @@ void test_router_drafter_sizing_matches_geometry()
 				{"token_embd.weight", {d, vocab}},
 				{"output_norm.weight", {d}},
 			};
-			for (uint32_t l = 0u; l < 2u; ++l) {
+			for (uint32_t l = 0u; l < n_layers; ++l) {
 				const std::string p = "blk." + std::to_string(l) + ".";
 				tensors.push_back({p + "attn_norm.weight", {d}});
 				tensors.push_back({p + "ffn_norm.weight", {d}});
@@ -2739,7 +2738,7 @@ void test_router_drafter_sizing_matches_geometry()
 			push_pod(static_cast<uint64_t>(tensors.size()));
 			push_pod(static_cast<uint64_t>(7u));
 			add_kv_str("general.architecture", "qwen3");
-			add_kv_u32("qwen3.block_count", 2u);
+			add_kv_u32("qwen3.block_count", n_layers);
 			add_kv_u32("qwen3.embedding_length", static_cast<uint32_t>(d));
 			add_kv_u32("qwen3.feed_forward_length", static_cast<uint32_t>(d_ff));
 			add_kv_u32("qwen3.attention.head_count", static_cast<uint32_t>(nh));
@@ -2762,11 +2761,15 @@ void test_router_drafter_sizing_matches_geometry()
 			while ((out.size() % 32u) != 0u)
 				out.push_back(0u);
 			out.resize(out.size() + rel, 0u);
-			std::ofstream f(draft_path, std::ios::binary | std::ios::trunc);
+			std::ofstream f(path, std::ios::binary | std::ios::trunc);
 			f.write(reinterpret_cast<const char *>(out.data()),
 			        static_cast<std::streamsize>(out.size()));
 			CHECK(f.good());
-		}
+		};
+		const std::string draft_path = root + "/draft.gguf";
+		const std::string draft_big_path = root + "/draft_big.gguf";
+		write_tiny_draft_gguf(draft_path, 2u);
+		write_tiny_draft_gguf(draft_big_path, 6u);
 
 		EngineOptions eo{};
 		eo.draft_mode = DraftMode::External;
@@ -2810,18 +2813,26 @@ void test_router_drafter_sizing_matches_geometry()
 		CHECK(r.plan.hip_bytes == 4ull * kGiB + expected_draft);
 		CHECK(r.plan.metal_bytes == 0u);
 
-		/* Reloading with draft_model_path cleared must invalidate the cached drafter
-		 * reservation so the next load drops back to base target bytes. */
+		/* Reloading in Speculative mode with a larger draft_model_path must invalidate
+		 * the cached drafter reservation and charge the replacement checkpoint. */
+		EngineOptions eo_big = eo;
+		eo_big.draft_model_path = draft_big_path;
+		FitRequest expected_big{};
+		CHECK(inspect_standalone_spec_drafter_fit(eo_big, "", expected_big, &serr) == 0);
+		const uint64_t expected_big_draft =
+			expected_big.spec_draft_fixed_bytes +
+			2048ull * expected_big.spec_draft_kv_bytes_per_token;
+		CHECK(expected_big_draft > expected_draft);
+
 		r.lease.release();
 		std::string rerr;
 		CHECK(pool.unload_model("spec-ext-same-gpu", false, &rerr) == 0);
-		RouterModelConfig m_cleared = m;
-		m_cleared.draft_model_path.clear();
-		m_cleared.mode = FitExecMode::SingleHip;
-		CHECK(pool.reload_config(make_config({m_cleared}), &rerr) == 0);
+		RouterModelConfig m_big = m;
+		m_big.draft_model_path = draft_big_path;
+		CHECK(pool.reload_config(make_config({m_big}), &rerr) == 0);
 		AcquireResult r_after = pool.acquire("spec-ext-same-gpu", 2000u);
 		CHECK(r_after.ok());
-		CHECK(r_after.plan.hip_bytes == 4ull * kGiB);
+		CHECK(r_after.plan.hip_bytes == 4ull * kGiB + expected_big_draft);
 
 		/* Pinned validation must also inspect standalone External drafters: a pinned
 		 * model whose target alone fits HIP but target + external draft exceeds budget
@@ -3505,9 +3516,68 @@ void test_router_auto_chunk_reservation_and_forwarding()
 		const AcquireResult r_cap = pool.acquire("hip-moe-cap256", 1000u);
 		CHECK(r_cap.ok());
 		CHECK(r_cap.plan.resolved_prefill_chunk == 256u);
-		/* User supplied auto:256 in extra_args, so build_child_serve_args passes it once. */
 		const auto a_cap = build_child_serve_args(m_cap, r_cap.plan, "/tmp/cap.port");
 		CHECK_STR(flag_value(a_cap, "--prefill-chunk"), "auto:256");
+
+		/* When a user passes a higher auto cap (auto:1024) than pool headroom permits,
+		 * build_child_serve_args must strip the user's cap and emit ONLY the pool's
+		 * resolved cap so the child cannot exceed its reservation. */
+		RouterModelConfig m_over = m_cap;
+		m_over.id = "hip-moe-overcap";
+		m_over.extra_args = {"--prefill-chunk", "auto:1024"};
+		FitPlan tight_plan = r_cap.plan;
+		tight_plan.resolved_prefill_chunk = 128u;
+		const auto a_over = build_child_serve_args(m_over, tight_plan, "/tmp/over.port");
+		CHECK_STR(flag_value(a_over, "--prefill-chunk"), "auto:128");
+		int pc_flags = 0;
+		for (const std::string &arg : a_over) {
+			if (arg == "--prefill-chunk")
+				++pc_flags;
+		}
+		CHECK(pc_flags == 1);
+
+		/* Target --state-format bf16 reduces recurrent state reservation relative to fp32. */
+		ModelConfig rec_cfg{};
+		rec_cfg.arch = ArchKind::Qwen35;
+		rec_cfg.n_layers = 4u;
+		rec_cfg.d_model = 2048u;
+		rec_cfg.d_ff = 4096u;
+		rec_cfg.n_heads = 16u;
+		rec_cfg.n_kv_heads = 4u;
+		rec_cfg.head_dim = 128u;
+		rec_cfg.ssm_conv_kernel = 4u;
+		rec_cfg.ssm_qkv_dim = 4096u;
+		rec_cfg.ssm_val_heads = 32u;
+		rec_cfg.ssm_key_dim = 128u;
+		rec_cfg.ssm_val_dim = 128u;
+		rec_cfg.max_seq_len = 8192u;
+		rec_cfg.layer_kinds.assign(4u, LayerKind::LinearAttention);
+		ModelFootprint fp_rec = make_footprint(4ull * kGiB, 4u);
+		fp_rec.has_state_cfg = true;
+		fp_rec.state_cfg = rec_cfg;
+		fp_rec.state_kv_type_k = KvCacheType::F16;
+		fp_rec.state_kv_type_v = KvCacheType::F16;
+		fp_rec.state_live_format = RecurrentStateFormat::Fp32;
+
+		FakeCluster c_sf;
+		DevicePoolManager sf_pool(c_sf.ops());
+		RouterModelConfig m_fp32;
+		m_fp32.id = "rec-fp32";
+		m_fp32.model = "rec-fp32";
+		m_fp32.model_path = "mem://rec";
+		m_fp32.mode_auto = false;
+		m_fp32.mode = FitExecMode::SingleHip;
+		m_fp32.context_len = 2048u;
+		m_fp32.max_batch_size = 2u;
+		RouterModelConfig m_bf16 = m_fp32;
+		m_bf16.id = "rec-bf16";
+		m_bf16.extra_args = {"--state-format", "bf16"};
+		c_sf.footprints["mem://rec"] = fp_rec;
+		init_ok(sf_pool, make_config({m_fp32, m_bf16}));
+		const AcquireResult r_fp32 = sf_pool.acquire("rec-fp32", 1000u);
+		const AcquireResult r_bf16 = sf_pool.acquire("rec-bf16", 1000u);
+		CHECK(r_fp32.ok() && r_bf16.ok());
+		CHECK(r_bf16.plan.hip_bytes < r_fp32.plan.hip_bytes);
 	}
 
 	std::printf("  [PASS] router auto-chunk reservation and --prefill-chunk forwarding\n");

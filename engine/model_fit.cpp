@@ -202,31 +202,32 @@ void split_kv_fixed_and_per_ctx(uint32_t slots, const PartitionStateTerms &terms
 }
 
 uint64_t total_kv_bytes_for_ctx(uint32_t ctx_len, uint32_t slots, const PartitionStateTerms &terms,
-                                uint32_t kv_pool_tokens, uint64_t extra_kv_per_ctx = 0u)
+                                uint32_t kv_pool_tokens, uint64_t extra_kv_per_ctx = 0u,
+                                bool extra_kv_paged = false)
 {
 	const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
 	const uint64_t paged_kv =
 		fit_physical_kv_token_rows(ctx_len, slots, kv_pool_tokens) * terms.paged_kv_per_tok;
 	const uint64_t indexer_var =
 		static_cast<uint64_t>(ctx_len) * eff_slots * terms.indexer_per_tok_per_slot;
-	const uint64_t draft_kv =
-		(extra_kv_per_ctx > 0u)
-			? fit_physical_kv_token_rows(ctx_len, 1u, 0u) * extra_kv_per_ctx
-			: 0u;
+	const uint64_t draft_rows = extra_kv_paged ? fit_physical_kv_token_rows(ctx_len, 1u, 0u)
+	                                           : static_cast<uint64_t>(ctx_len);
+	const uint64_t draft_kv = (extra_kv_per_ctx > 0u) ? (draft_rows * extra_kv_per_ctx) : 0u;
 	return paged_kv + indexer_var + draft_kv;
 }
 
 /*
  * Resolve context length against remaining `headroom` for KV bytes given per-token KV cost:
  * physical paged KV (fixed when `kv_pool_tokens > 0`, logical block-rounded otherwise),
- * logical-context indexer bytes, and `extra_kv_bytes_per_ctx_token` (a 1-slot drafter).
+ * logical-context indexer bytes, and `extra_kv_bytes_per_ctx_token` (a 1-slot drafter, paged
+ * when `extra_kv_paged` is true for External checkpoints or contiguous for MTP/EAGLE-3).
  */
 bool size_context_for_headroom(const ModelFootprint &fp, uint32_t requested_ctx, uint32_t slots,
                                uint64_t total_budget, uint64_t fixed_non_kv_bytes,
                                const PartitionStateTerms &terms, uint32_t &out_ctx,
                                uint64_t &out_total_bytes,
                                uint64_t extra_kv_bytes_per_ctx_token = 0u,
-                               uint32_t kv_pool_tokens = 0u)
+                               uint32_t kv_pool_tokens = 0u, bool extra_kv_paged = false)
 {
 	if (fixed_non_kv_bytes > total_budget)
 		return false;
@@ -240,8 +241,9 @@ bool size_context_for_headroom(const ModelFootprint &fp, uint32_t requested_ctx,
 			(fp.max_model_context > 0u && requested_ctx > fp.max_model_context)
 				? fp.max_model_context
 				: requested_ctx;
-		const uint64_t need_kv = total_kv_bytes_for_ctx(
-			clamped, slots, terms, kv_pool_tokens, extra_kv_bytes_per_ctx_token);
+		const uint64_t need_kv =
+			total_kv_bytes_for_ctx(clamped, slots, terms, kv_pool_tokens,
+		                               extra_kv_bytes_per_ctx_token, extra_kv_paged);
 		if (need_kv > avail_for_kv)
 			return false;
 		out_ctx         = clamped;
@@ -266,14 +268,14 @@ bool size_context_for_headroom(const ModelFootprint &fp, uint32_t requested_ctx,
 	chosen = align_down_block(chosen);
 	if (chosen < min_ctx)
 		chosen = min_ctx;
-	const uint64_t need_kv = total_kv_bytes_for_ctx(chosen, slots, terms, kv_pool_tokens,
-	                                                extra_kv_bytes_per_ctx_token);
+	const uint64_t need_kv = total_kv_bytes_for_ctx(
+		chosen, slots, terms, kv_pool_tokens, extra_kv_bytes_per_ctx_token, extra_kv_paged);
 	if (need_kv > avail_for_kv) {
 		const uint32_t aligned_min = align_down_block(min_ctx);
 		if (aligned_min > 0u && aligned_min < chosen) {
-			const uint64_t aligned_kv =
-				total_kv_bytes_for_ctx(aligned_min, slots, terms, kv_pool_tokens,
-			                               extra_kv_bytes_per_ctx_token);
+			const uint64_t aligned_kv = total_kv_bytes_for_ctx(
+				aligned_min, slots, terms, kv_pool_tokens,
+				extra_kv_bytes_per_ctx_token, extra_kv_paged);
 			if (aligned_kv <= avail_for_kv) {
 				out_ctx = aligned_min;
 				out_total_bytes = fixed_non_kv_bytes + aligned_kv;
@@ -359,8 +361,8 @@ uint64_t compute_exact_partition_bytes(const ModelFootprint &fp, const FitReques
 		fp, req, layer_start, layer_end, ctx, slots, experts_only, has_head,
 		/*exact_ctx=*/true);
 	return weight_plus_extra_bytes + exact_terms.fixed_state_bytes + exact_terms.scratch_bytes +
-	       total_kv_bytes_for_ctx(ctx, slots, exact_terms, req.kv_pool_tokens,
-	                              extra_kv_per_ctx);
+	       total_kv_bytes_for_ctx(ctx, slots, exact_terms, req.kv_pool_tokens, extra_kv_per_ctx,
+	                              req.spec_draft_kv_paged);
 }
 
 bool fit_partition_context(const ModelFootprint &fp, const FitRequest &req, uint32_t layer_start,
@@ -376,7 +378,8 @@ bool fit_partition_context(const ModelFootprint &fp, const FitRequest &req, uint
 	const uint64_t fixed =
 		weight_plus_extra_bytes + terms.fixed_state_bytes + terms.scratch_bytes;
 	if (size_context_for_headroom(fp, req.requested_context_len, slots, budget, fixed, terms,
-	                              out_ctx, out_total, extra_kv_per_ctx, req.kv_pool_tokens)) {
+	                              out_ctx, out_total, extra_kv_per_ctx, req.kv_pool_tokens,
+	                              req.spec_draft_kv_paged)) {
 		if (exact_ctx || !fp.has_state_cfg)
 			return true;
 		out_total = compute_exact_partition_bytes(fp, req, layer_start, layer_end, out_ctx,
@@ -1789,23 +1792,6 @@ int open_drafter_store(const std::string &path,
 	return rc;
 }
 
-/* One-slot FP16 MTP KV cache (+ GLM-5 DSA indexer rows when present), shared by embedded and
- * standalone MTP drafters. */
-uint64_t compute_mtp_kv_bytes_per_token(const ModelConfig &c)
-{
-	uint64_t kv = c.uses_mla() ? static_cast<uint64_t>(mla_compressed_kv_row_elems(c.mla)) *
-	                                     sizeof(uint16_t)
-	                           : 2ull * c.n_kv_heads * c.head_dim * sizeof(uint16_t);
-	if (c.is_glm5() && c.glm5.dsa.head_dim > 0u) {
-		const DsaIndexerParams &dp = c.glm5.dsa;
-		const uint64_t idx_row = static_cast<uint64_t>(dp.head_dim) * sizeof(float);
-		kv += 2ull * idx_row;
-		if (dp.kpool > 0u)
-			kv += (idx_row + dp.kpool - 1ull) / dp.kpool;
-	}
-	return kv;
-}
-
 /*
  * A standalone MTP drafter backend (separate --mtp-model, or draft GPU != target GPU): the MTP block weights,
  * selected like the engine loader (blk.<n_layers>.*, or blk.0.* in an MTP-only checkpoint, plus nextn.* / mtp.*),
@@ -1835,7 +1821,7 @@ void describe_mtp_drafter(const EngineOptions &o, const ModelStore &store, const
 		}
 	});
 
-	const uint64_t kv_per_tok = compute_mtp_kv_bytes_per_token(cfg);
+	const MtpStateGeometry mtp_geom = estimate_mtp_state_geometry(cfg);
 	EngineOptions draft_opts{};
 	draft_opts.prefill_chunk = (o.prefill_chunk > 0u) ? o.prefill_chunk : kDefaultPrefillChunk;
 	draft_opts.max_batch_size = 1u;
@@ -1846,10 +1832,12 @@ void describe_mtp_drafter(const EngineOptions &o, const ModelStore &store, const
 			: (cfg.max_seq_len > 0u ? std::min(cfg.max_seq_len, kDefaultAutoContextCap)
 	                                        : 4096u);
 	req.spec_draft_sized = true;
+	req.spec_draft_kv_paged = false;
 	req.spec_draft_fixed_bytes =
-		weights + estimate_partition_scratch_bytes(cfg, draft_opts, /*experts_only=*/false,
-	                                                   /*has_head=*/true, draft_ctx);
-	req.spec_draft_kv_bytes_per_token = kv_per_tok;
+		weights + mtp_geom.fixed_tail_bytes +
+		estimate_partition_scratch_bytes(cfg, draft_opts, /*experts_only=*/false,
+	                                         /*has_head=*/true, draft_ctx);
+	req.spec_draft_kv_bytes_per_token = mtp_geom.kv_bytes_per_token;
 }
 
 /* Size the drafter of an explicit Speculative launch `o` (already carrying init's defaults) into `req`. */
@@ -1905,10 +1893,11 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 			 * (already in its footprint), but still allocates a dedicated one-slot
 			 * FP16 MTP KV cache (+ GLM-5 DSA indexer rows when present). */
 			if (o.draft_gpu == o.target_gpu) {
+				const MtpStateGeometry mtp_geom = estimate_mtp_state_geometry(cfg);
 				req.spec_draft_sized = true;
-				req.spec_draft_fixed_bytes = 0u;
-				req.spec_draft_kv_bytes_per_token =
-					compute_mtp_kv_bytes_per_token(cfg);
+				req.spec_draft_kv_paged = false;
+				req.spec_draft_fixed_bytes = mtp_geom.fixed_tail_bytes;
+				req.spec_draft_kv_bytes_per_token = mtp_geom.kv_bytes_per_token;
 			} else if (store != nullptr) {
 				describe_mtp_drafter(o, *store, cfg, req);
 			}
@@ -1961,6 +1950,7 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 		 * token so auto-context sizing scales them with ctx; do not double-count
 		 * draft_state.indexer_bytes inside spec_draft_fixed_bytes. */
 		req.spec_draft_sized = true;
+		req.spec_draft_kv_paged = true;
 		req.spec_draft_fixed_bytes = dfp.total_weight_bytes +
 		                             draft_state.fixed_swa_ring_bytes +
 		                             draft_state.recurrent_bytes + draft_scratch;
@@ -2634,7 +2624,8 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 			if (!size_context_for_headroom(
 				    fp, req.requested_context_len, 1u, dev_avail(sg),
 				    req.spec_draft_fixed_bytes, PartitionStateTerms{}, draft_ctx,
-				    draft_bytes, req.spec_draft_kv_bytes_per_token))
+				    draft_bytes, req.spec_draft_kv_bytes_per_token, 0u,
+				    req.spec_draft_kv_paged))
 				return fail(std::string("explicit speculative: drafter does not fit ") +
 					    fit_gpu_choice_name(sg));
 			if (draft_ctx < p.resolved_context_len) {
@@ -2653,8 +2644,13 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 					return fail(std::string("explicit speculative: target does not fit ") +
 						    fit_gpu_choice_name(fg));
 			} else if (p.resolved_context_len < draft_ctx) {
+				const uint64_t draft_rows =
+					req.spec_draft_kv_paged
+						? fit_physical_kv_token_rows(p.resolved_context_len,
+				                                             1u, 0u)
+						: static_cast<uint64_t>(p.resolved_context_len);
 				draft_bytes = req.spec_draft_fixed_bytes +
-					      static_cast<uint64_t>(p.resolved_context_len) * req.spec_draft_kv_bytes_per_token;
+				              draft_rows * req.spec_draft_kv_bytes_per_token;
 			}
 			plan             = p;
 			plan.chosen_mode = req.explicit_mode;
