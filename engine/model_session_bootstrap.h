@@ -9,6 +9,7 @@
 #define CINDER_ENGINE_MODEL_SESSION_BOOTSTRAP_H
 
 #include "engine_options.h"
+#include "hip_runtime.h"
 #include "kokoro_backend.h"
 #include "model_config.h"
 #include "model_fit.h"
@@ -26,6 +27,16 @@ namespace cinder
 {
 
 struct EngineOptions;
+class MetalRuntime;
+
+struct SessionRuntimeHandles {
+	MetalRuntime *metal_rt = nullptr;
+	HipRuntime *hip_rt = nullptr;
+	std::string hip_lib_path;
+	std::string hsaco_path;
+};
+
+HipRuntimeConfig make_session_hip_runtime_config(const EngineOptions &opts);
 
 enum class SessionModality : uint8_t {
 	Llm,
@@ -68,15 +79,20 @@ int evaluate_model_fit_plan(const EngineOptions &opts, ProbedModelSession &probe
 
 /* Factory helpers for STT & TTS modality backends with uniform CPU/Metal/HIP validation. */
 int create_whisper_session_backend(ExecMode mode, std::unique_ptr<WhisperBackend> &out,
-                                   std::string *err = nullptr);
+                                   std::string *err = nullptr,
+                                   const SessionRuntimeHandles *rt = nullptr);
 int create_parakeet_session_backend(ExecMode mode, std::unique_ptr<ParakeetBackend> &out,
-                                    std::string *err = nullptr);
+                                    std::string *err = nullptr,
+                                    const SessionRuntimeHandles *rt = nullptr);
 int create_kokoro_session_backend(ExecMode mode, std::unique_ptr<KokoroBackend> &out,
-                                  std::string *err = nullptr);
+                                  std::string *err = nullptr,
+                                  const SessionRuntimeHandles *rt = nullptr);
 int create_qwen3_tts_session_backend(ExecMode mode, std::unique_ptr<TtsBackend> &out,
-                                     std::string *err = nullptr);
+                                     std::string *err = nullptr,
+                                     const SessionRuntimeHandles *rt = nullptr);
 int create_snac_session_backend(ExecMode mode, std::unique_ptr<SnacDecoderBackend> &out,
-                                std::string *err = nullptr);
+                                std::string *err = nullptr,
+                                const SessionRuntimeHandles *rt = nullptr);
 
 } /* namespace cinder */
 

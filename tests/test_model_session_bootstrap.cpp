@@ -140,6 +140,256 @@ void write_minimal_whisper_fixture(const fs::path &dir)
 	write_minimal_safetensors(dir / "model.safetensors");
 }
 
+struct SafetensorsEntry {
+	std::string name;
+	std::string dtype;
+	std::vector<uint64_t> shape;
+	std::vector<uint8_t> bytes;
+};
+
+std::vector<uint8_t> f32_zero_bytes(size_t count)
+{
+	return std::vector<uint8_t>(count * sizeof(float), 0u);
+}
+
+std::vector<uint8_t> f32_const_bytes(size_t count, float val)
+{
+	std::vector<float> tmp(count, val);
+	std::vector<uint8_t> out(count * sizeof(float));
+	if (!tmp.empty())
+		std::memcpy(out.data(), tmp.data(), out.size());
+	return out;
+}
+
+void write_safetensors_entries(const fs::path &p, const std::vector<SafetensorsEntry> &entries)
+{
+	JsonValue header = JsonValue::make_object();
+	uint64_t offset = 0u;
+	for (const auto &e : entries) {
+		JsonValue info = JsonValue::make_object();
+		info["dtype"] = e.dtype;
+		JsonValue shape = JsonValue::make_array();
+		for (uint64_t d : e.shape)
+			shape.push_back(JsonValue(static_cast<int64_t>(d)));
+		info["shape"] = std::move(shape);
+		JsonValue offs = JsonValue::make_array();
+		offs.push_back(JsonValue(static_cast<int64_t>(offset)));
+		offset += e.bytes.size();
+		offs.push_back(JsonValue(static_cast<int64_t>(offset)));
+		info["data_offsets"] = std::move(offs);
+		header[e.name] = std::move(info);
+	}
+	std::string hdr = json_stringify(header);
+	while ((hdr.size() % 8u) != 0u)
+		hdr.push_back(' ');
+	const uint64_t hlen = hdr.size();
+
+	std::ofstream f(p, std::ios::binary | std::ios::trunc);
+	f.write(reinterpret_cast<const char *>(&hlen), 8);
+	f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+	for (const auto &e : entries) {
+		if (!e.bytes.empty()) {
+			f.write(reinterpret_cast<const char *>(e.bytes.data()),
+			        static_cast<std::streamsize>(e.bytes.size()));
+		}
+	}
+}
+
+void write_full_whisper_fixture(const fs::path &dir)
+{
+	const uint32_t d_model = 16u;
+	const uint32_t ffn = 32u;
+	const uint32_t n_mels = 80u;
+	const uint32_t vocab_sz = 6u;
+	const uint32_t max_src = 1500u;
+	const uint32_t max_tgt = 32u;
+
+	JsonValue vocab = JsonValue::make_object();
+	vocab["a"] = static_cast<int64_t>(0);
+	vocab["b"] = static_cast<int64_t>(1);
+	write_text_file(dir / "vocab.json", json_stringify(vocab));
+	write_text_file(dir / "merges.txt", "#version: 0.2\na b\n");
+
+	JsonValue added = JsonValue::make_object();
+	added["<|endoftext|>"] = static_cast<int64_t>(2);
+	added["<|startoftranscript|>"] = static_cast<int64_t>(3);
+	added["<|transcribe|>"] = static_cast<int64_t>(4);
+	added["<|notimestamps|>"] = static_cast<int64_t>(5);
+	write_text_file(dir / "added_tokens.json", json_stringify(added));
+
+	JsonValue cfg = JsonValue::make_object();
+	cfg["model_type"] = "whisper";
+	cfg["num_mel_bins"] = static_cast<int64_t>(n_mels);
+	cfg["d_model"] = static_cast<int64_t>(d_model);
+	cfg["encoder_layers"] = static_cast<int64_t>(1);
+	cfg["decoder_layers"] = static_cast<int64_t>(1);
+	cfg["encoder_attention_heads"] = static_cast<int64_t>(2);
+	cfg["decoder_attention_heads"] = static_cast<int64_t>(2);
+	cfg["encoder_ffn_dim"] = static_cast<int64_t>(ffn);
+	cfg["decoder_ffn_dim"] = static_cast<int64_t>(ffn);
+	cfg["vocab_size"] = static_cast<int64_t>(vocab_sz);
+	cfg["max_source_positions"] = static_cast<int64_t>(max_src);
+	cfg["max_target_positions"] = static_cast<int64_t>(max_tgt);
+	write_text_file(dir / "config.json", json_stringify(cfg));
+
+	JsonValue prep = JsonValue::make_object();
+	prep["feature_size"] = static_cast<int64_t>(n_mels);
+	prep["n_fft"] = static_cast<int64_t>(400);
+	prep["hop_length"] = static_cast<int64_t>(160);
+	prep["chunk_length"] = static_cast<int64_t>(30);
+	prep["sampling_rate"] = static_cast<int64_t>(16000);
+	write_text_file(dir / "preprocessor_config.json", json_stringify(prep));
+
+	std::vector<SafetensorsEntry> entries;
+	auto add_lin = [&](const std::string &p, uint32_t out_d, uint32_t in_d, bool omit_bias) {
+		entries.push_back(
+			{p + ".weight", "F32", {out_d, in_d}, f32_const_bytes(out_d * in_d, 0.01f)});
+		if (!omit_bias)
+			entries.push_back({p + ".bias", "F32", {out_d}, f32_zero_bytes(out_d)});
+	};
+	auto add_ln = [&](const std::string &p) {
+		entries.push_back({p + ".weight", "F32", {d_model}, f32_const_bytes(d_model, 1.0f)});
+		entries.push_back({p + ".bias", "F32", {d_model}, f32_zero_bytes(d_model)});
+	};
+
+	entries.push_back({"model.encoder.conv1.weight",
+	                   "F32",
+	                   {d_model, n_mels, 3u},
+	                   f32_const_bytes(static_cast<size_t>(d_model) * n_mels * 3u, 0.01f)});
+	entries.push_back(
+		{"model.encoder.conv1.bias", "F32", {d_model}, f32_zero_bytes(d_model)});
+	entries.push_back({"model.encoder.conv2.weight",
+	                   "F32",
+	                   {d_model, d_model, 3u},
+	                   f32_const_bytes(static_cast<size_t>(d_model) * d_model * 3u, 0.01f)});
+	entries.push_back(
+		{"model.encoder.conv2.bias", "F32", {d_model}, f32_zero_bytes(d_model)});
+	entries.push_back({"model.encoder.embed_positions.weight",
+	                   "F32",
+	                   {max_src, d_model},
+	                   f32_zero_bytes(static_cast<size_t>(max_src) * d_model)});
+
+	const std::string ep = "model.encoder.layers.0.";
+	add_ln(ep + "self_attn_layer_norm");
+	add_lin(ep + "self_attn.q_proj", d_model, d_model, false);
+	add_lin(ep + "self_attn.k_proj", d_model, d_model, true);
+	add_lin(ep + "self_attn.v_proj", d_model, d_model, false);
+	add_lin(ep + "self_attn.out_proj", d_model, d_model, false);
+	add_ln(ep + "final_layer_norm");
+	add_lin(ep + "fc1", ffn, d_model, false);
+	add_lin(ep + "fc2", d_model, ffn, false);
+	add_ln("model.encoder.layer_norm");
+
+	entries.push_back({"model.decoder.embed_tokens.weight",
+	                   "F32",
+	                   {vocab_sz, d_model},
+	                   f32_const_bytes(static_cast<size_t>(vocab_sz) * d_model, 0.01f)});
+	entries.push_back({"model.decoder.embed_positions.weight",
+	                   "F32",
+	                   {max_tgt, d_model},
+	                   f32_zero_bytes(static_cast<size_t>(max_tgt) * d_model)});
+
+	const std::string dp = "model.decoder.layers.0.";
+	add_ln(dp + "self_attn_layer_norm");
+	add_lin(dp + "self_attn.q_proj", d_model, d_model, false);
+	add_lin(dp + "self_attn.k_proj", d_model, d_model, true);
+	add_lin(dp + "self_attn.v_proj", d_model, d_model, false);
+	add_lin(dp + "self_attn.out_proj", d_model, d_model, false);
+	add_ln(dp + "encoder_attn_layer_norm");
+	add_lin(dp + "encoder_attn.q_proj", d_model, d_model, false);
+	add_lin(dp + "encoder_attn.k_proj", d_model, d_model, true);
+	add_lin(dp + "encoder_attn.v_proj", d_model, d_model, false);
+	add_lin(dp + "encoder_attn.out_proj", d_model, d_model, false);
+	add_ln(dp + "final_layer_norm");
+	add_lin(dp + "fc1", ffn, d_model, false);
+	add_lin(dp + "fc2", d_model, ffn, false);
+	add_ln("model.decoder.layer_norm");
+
+	write_safetensors_entries(dir / "model.safetensors", entries);
+}
+
+void write_full_snac_fixture(const fs::path &dir)
+{
+	JsonValue cfg = JsonValue::make_object();
+	cfg["sampling_rate"] = 24000;
+	cfg["encoder_dim"] = 1;
+	cfg["decoder_dim"] = 16;
+	cfg["codebook_size"] = 8;
+	cfg["codebook_dim"] = 4;
+	JsonValue dr = JsonValue::make_array();
+	dr.push_back(2);
+	dr.push_back(2);
+	dr.push_back(2);
+	dr.push_back(2);
+	cfg["decoder_rates"] = std::move(dr);
+	JsonValue vq = JsonValue::make_array();
+	vq.push_back(4);
+	vq.push_back(2);
+	vq.push_back(1);
+	cfg["vq_strides"] = std::move(vq);
+	cfg["noise"] = true;
+	cfg["depthwise"] = true;
+	write_text_file(dir / "config.json", json_stringify(cfg));
+
+	std::vector<SafetensorsEntry> entries;
+	auto add_wn_conv = [&](const std::string &pfx, uint32_t d0, uint32_t chan, uint32_t k,
+	                       uint32_t bias_len) {
+		entries.push_back({pfx + ".parametrizations.weight.original0",
+		                   "F32",
+		                   {d0, 1u, 1u},
+		                   f32_const_bytes(d0, 1.0f)});
+		entries.push_back({pfx + ".parametrizations.weight.original1",
+		                   "F32",
+		                   {d0, chan, k},
+		                   f32_const_bytes(static_cast<size_t>(d0) * chan * k, 0.01f)});
+		if (bias_len > 0u)
+			entries.push_back(
+				{pfx + ".bias", "F32", {bias_len}, f32_zero_bytes(bias_len)});
+	};
+
+	const uint32_t L = 16u;
+	const uint32_t D = 16u;
+	for (uint32_t q = 0u; q < 3u; ++q) {
+		const std::string qp = "quantizer.quantizers." + std::to_string(q);
+		entries.push_back(
+			{qp + ".codebook.weight", "F32", {8u, 4u}, f32_const_bytes(32u, 0.01f)});
+		add_wn_conv(qp + ".out_proj", L, 4u, 1u, L);
+	}
+	add_wn_conv("decoder.model.0", L, 1u, 7u, L);
+	add_wn_conv("decoder.model.1", D, L, 1u, D);
+
+	for (uint32_t b = 0u; b < 4u; ++b) {
+		const uint32_t c_in = D >> b;
+		const uint32_t c_out = c_in >> 1u;
+		const std::string bp = "decoder.model." + std::to_string(2u + b) + ".block.";
+		entries.push_back(
+			{bp + "0.alpha", "F32", {1u, c_in, 1u}, f32_const_bytes(c_in, 1.0f)});
+		add_wn_conv(bp + "1", c_in, c_out, 4u, c_out);
+		add_wn_conv(bp + "2.linear", c_out, c_out, 1u, 0u);
+		for (uint32_t r = 0u; r < 3u; ++r) {
+			const std::string rp = bp + std::to_string(3u + r) + ".block.";
+			entries.push_back({rp + "0.alpha",
+			                   "F32",
+			                   {1u, c_out, 1u},
+			                   f32_const_bytes(c_out, 1.0f)});
+			add_wn_conv(rp + "1", c_out, 1u, 7u, c_out);
+			entries.push_back({rp + "2.alpha",
+			                   "F32",
+			                   {1u, c_out, 1u},
+			                   f32_const_bytes(c_out, 1.0f)});
+			add_wn_conv(rp + "3", c_out, c_out, 1u, c_out);
+		}
+	}
+	const uint32_t c_final = D >> 4u;
+	entries.push_back({"decoder.model.6.alpha",
+	                   "F32",
+	                   {1u, c_final, 1u},
+	                   f32_const_bytes(c_final, 1.0f)});
+	add_wn_conv("decoder.model.7", 1u, c_final, 7u, 1u);
+
+	write_safetensors_entries(dir / "model.safetensors", entries);
+}
+
 void test_probe_stt_and_early_tts_override_rejection()
 {
 	TempDir tmp("whisper");
@@ -389,6 +639,55 @@ void test_session_backend_factories()
 	}
 }
 
+void test_speech_factory_propagates_hip_lib_and_hsaco()
+{
+	::unsetenv("CINDER_HIP_LIB");
+	::unsetenv("CINDER_HSACO");
+
+	TempDir tmp("hip_sentinel");
+	CHECK(!tmp.path.empty());
+	const fs::path whisper_dir = tmp.path / "whisper";
+	const fs::path snac_dir = tmp.path / "snac";
+	fs::create_directories(whisper_dir);
+	fs::create_directories(snac_dir);
+	write_full_whisper_fixture(whisper_dir);
+	write_full_snac_fixture(snac_dir);
+
+	SessionRuntimeHandles rt{};
+	rt.hip_lib_path = "/nonexistent/cinder_bootstrap_sentinel_hip.dylib";
+	rt.hsaco_path = "/nonexistent/cinder_bootstrap_sentinel.hsaco";
+
+	std::unique_ptr<WhisperBackend> w;
+	std::string err;
+	CHECK_MSG(create_whisper_session_backend(ExecMode::SingleHip, w, &err, &rt) == 0 &&
+	                  w != nullptr,
+	          err);
+
+	std::unique_ptr<SnacDecoderBackend> snac;
+	CHECK_MSG(create_snac_session_backend(ExecMode::SingleHip, snac, &err, &rt) == 0 &&
+	                  snac != nullptr,
+	          err);
+
+	std::string init_err;
+	int rc = snac->init(snac_dir.string(), &init_err);
+	CHECK_MSG(rc != 0 &&
+	                  init_err.find("cinder_bootstrap_sentinel_hip.dylib") != std::string::npos,
+	          init_err);
+
+	std::unique_ptr<ModelStore> store;
+	CHECK_MSG(open_model_store(whisper_dir.string(), store, &err, ModelStoreOpenMode::Full) ==
+	                  0 &&
+	                  store != nullptr,
+	          err);
+	ModelConfig cfg{};
+	CHECK_MSG(store->parse_model_config(cfg, &err) == 0, err);
+	init_err.clear();
+	rc = w->init(*store, cfg.whisper, &init_err);
+	CHECK_MSG(rc != 0 &&
+	                  init_err.find("cinder_bootstrap_sentinel_hip.dylib") != std::string::npos,
+	          init_err);
+}
+
 } /* namespace */
 
 int main()
@@ -397,6 +696,7 @@ int main()
 	test_resolve_single_device_modality_mode();
 	test_evaluate_model_fit_plan_llm();
 	test_session_backend_factories();
+	test_speech_factory_propagates_hip_lib_and_hsaco();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "[FAIL] test_model_session_bootstrap: %d failure(s)\n",
 		             g_fails);

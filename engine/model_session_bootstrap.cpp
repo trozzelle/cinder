@@ -62,16 +62,27 @@ SessionModality classify_modality(const ModelConfig &cfg)
 template <typename Backend, typename CpuFn, typename MetalFn, typename HipFn>
 int create_single_device_backend(ExecMode mode, const char *label, CpuFn create_cpu,
                                  MetalFn create_metal, HipFn create_hip,
-                                 std::unique_ptr<Backend> &out, std::string *err)
+                                 const SessionRuntimeHandles *rt, std::unique_ptr<Backend> &out,
+                                 std::string *err)
 {
 	out.reset();
 	std::unique_ptr<Backend> be;
 	if (mode == ExecMode::SingleCpu) {
 		be = create_cpu();
 	} else if (mode == ExecMode::SingleMetal) {
-		be = create_metal();
+		be = create_metal(rt ? rt->metal_rt : nullptr);
 	} else if (mode == ExecMode::SingleHip) {
-		be = create_hip();
+		HipRuntimeConfig cfg{};
+		const HipRuntimeConfig *cfg_ptr = nullptr;
+		if (rt && (!rt->hip_lib_path.empty() || !rt->hsaco_path.empty())) {
+			cfg.lib_path = rt->hip_lib_path;
+			cfg.module_path = rt->hsaco_path;
+			cfg_ptr = &cfg;
+		}
+		be = create_hip(rt ? rt->hip_rt : nullptr, cfg_ptr);
+	} else if (mode == ExecMode::SingleCuda) {
+		set_err(err, std::string(label) + " models do not support single-cuda");
+		return -ENOTSUP;
 	} else {
 		set_err(err, std::string(label) +
 		                     " models support only single-cpu, single-metal, and "
@@ -88,6 +99,14 @@ int create_single_device_backend(ExecMode mode, const char *label, CpuFn create_
 }
 
 } /* namespace */
+
+HipRuntimeConfig make_session_hip_runtime_config(const EngineOptions &opts)
+{
+	HipRuntimeConfig cfg{};
+	cfg.lib_path = opts.hip_lib_path;
+	cfg.module_path = opts.hsaco_path;
+	return cfg;
+}
 
 int probe_model_session(const EngineOptions &opts, ProbedModelSession &out, std::string *err)
 {
@@ -272,48 +291,63 @@ int evaluate_model_fit_plan(const EngineOptions &opts, ProbedModelSession &probe
 }
 
 int create_whisper_session_backend(ExecMode mode, std::unique_ptr<WhisperBackend> &out,
-                                   std::string *err)
+                                   std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
 		mode, "Whisper speech-to-text", []() { return create_cpu_whisper_backend(); },
-		[]() { return create_metal_whisper_backend(); },
-		[]() { return create_hip_whisper_backend(); }, out, err);
+		[](MetalRuntime *mrt) { return create_metal_whisper_backend(mrt); },
+		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
+			return create_hip_whisper_backend(hrt, rcfg);
+		},
+		rt, out, err);
 }
 
 int create_parakeet_session_backend(ExecMode mode, std::unique_ptr<ParakeetBackend> &out,
-                                    std::string *err)
+                                    std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
 		mode, "Parakeet speech-to-text", []() { return create_cpu_parakeet_backend(); },
-		[]() { return create_metal_parakeet_backend(); },
-		[]() { return create_hip_parakeet_backend(); }, out, err);
+		[](MetalRuntime *mrt) { return create_metal_parakeet_backend(mrt); },
+		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
+			return create_hip_parakeet_backend(hrt, rcfg);
+		},
+		rt, out, err);
 }
 
 int create_kokoro_session_backend(ExecMode mode, std::unique_ptr<KokoroBackend> &out,
-                                  std::string *err)
+                                  std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
 		mode, "Kokoro-82M text-to-speech", []() { return create_cpu_kokoro_backend(); },
-		[]() { return create_metal_kokoro_backend(); },
-		[]() { return create_hip_kokoro_backend(); }, out, err);
+		[](MetalRuntime *mrt) { return create_metal_kokoro_backend(mrt); },
+		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
+			return create_hip_kokoro_backend(hrt, rcfg);
+		},
+		rt, out, err);
 }
 
 int create_qwen3_tts_session_backend(ExecMode mode, std::unique_ptr<TtsBackend> &out,
-                                     std::string *err)
+                                     std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
 		mode, "Qwen3-TTS text-to-speech", []() { return create_cpu_tts_backend(); },
-		[]() { return create_metal_tts_backend(); },
-		[]() { return create_hip_tts_backend(); }, out, err);
+		[](MetalRuntime *mrt) { return create_metal_tts_backend(mrt); },
+		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
+			return create_hip_tts_backend(hrt, rcfg);
+		},
+		rt, out, err);
 }
 
 int create_snac_session_backend(ExecMode mode, std::unique_ptr<SnacDecoderBackend> &out,
-                                std::string *err)
+                                std::string *err, const SessionRuntimeHandles *rt)
 {
 	return create_single_device_backend(
 		mode, "SNAC 24 kHz decoder", []() { return create_cpu_snac_decoder_backend(); },
-		[]() { return create_metal_snac_decoder_backend(); },
-		[]() { return create_hip_snac_decoder_backend(); }, out, err);
+		[](MetalRuntime *mrt) { return create_metal_snac_decoder_backend(mrt); },
+		[](HipRuntime *hrt, const HipRuntimeConfig *rcfg) {
+			return create_hip_snac_decoder_backend(hrt, rcfg);
+		},
+		rt, out, err);
 }
 
 } /* namespace cinder */
