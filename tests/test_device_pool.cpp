@@ -3066,6 +3066,146 @@ void test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq()
 		"  [PASS] router --kv-pool-tokens / --no-kv-pool-grow reservations and auto-ISQ\n");
 }
 
+void test_router_auto_chunk_reservation_and_forwarding()
+{
+	ModelConfig dense_cfg{};
+	dense_cfg.arch = ArchKind::Llama;
+	dense_cfg.n_layers = 8u;
+	dense_cfg.d_model = 4096u;
+	dense_cfg.d_ff = 14336u;
+	dense_cfg.vocab_size = 32000u;
+	dense_cfg.n_heads = 32u;
+	dense_cfg.n_kv_heads = 8u;
+	dense_cfg.head_dim = 128u;
+	dense_cfg.max_seq_len = 8192u;
+	dense_cfg.layer_kinds.assign(8u, LayerKind::FullAttention);
+
+	ModelFootprint fp_dense = make_footprint(4ull * kGiB, 8u);
+	fp_dense.has_state_cfg = true;
+	fp_dense.state_cfg = dense_cfg;
+	fp_dense.state_kv_type_k = KvCacheType::F16;
+	fp_dense.state_kv_type_v = KvCacheType::F16;
+	fp_dense.state_live_format = RecurrentStateFormat::Fp32;
+
+	ModelConfig moe_cfg = dense_cfg;
+	moe_cfg.n_experts = 64u;
+	moe_cfg.n_experts_used = 4u;
+	moe_cfg.d_ff_expert = 2048u;
+	ModelFootprint fp_moe = fp_dense;
+	fp_moe.is_moe = true;
+	fp_moe.n_experts = 64u;
+	fp_moe.n_experts_used = 4u;
+	fp_moe.state_cfg = moe_cfg;
+
+	/* 1. Ample HIP headroom: router promotes dense to 512 and MoE to 2048, prices the promoted
+	 *    scratch in hip_bytes, and forwards --prefill-chunk to the child. */
+	{
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m_dense;
+		m_dense.id = "hip-dense";
+		m_dense.model = "hip-dense";
+		m_dense.model_path = "mem://hip-dense";
+		m_dense.mode_auto = false;
+		m_dense.mode = FitExecMode::SingleHip;
+		m_dense.context_len = 2048u;
+		m_dense.max_batch_size = 1u;
+
+		RouterModelConfig m_moe = m_dense;
+		m_moe.id = "hip-moe";
+		m_moe.model = "hip-moe";
+		m_moe.model_path = "mem://hip-moe";
+
+		c.footprints["mem://hip-dense"] = fp_dense;
+		c.footprints["mem://hip-moe"] = fp_moe;
+		init_ok(pool, make_config({m_dense, m_moe}));
+
+		const AcquireResult r_dense = pool.acquire("hip-dense", 1000u);
+		CHECK(r_dense.ok());
+		CHECK(r_dense.plan.resolved_prefill_chunk == 512u);
+		const auto a_dense = build_child_serve_args(m_dense, r_dense.plan, "/tmp/d.port");
+		CHECK_STR(flag_value(a_dense, "--prefill-chunk"), "512");
+
+		EngineOptions eo128{};
+		eo128.prefill_chunk = 128u;
+		eo128.max_batch_size = 1u;
+		EngineOptions eo512 = eo128;
+		eo512.prefill_chunk = 512u;
+		const uint64_t sc128 = estimate_partition_scratch_bytes(
+			dense_cfg, eo128, /*experts_only=*/false, /*has_head=*/true, 2048u);
+		const uint64_t sc512 = estimate_partition_scratch_bytes(
+			dense_cfg, eo512, /*experts_only=*/false, /*has_head=*/true, 2048u);
+		const PartitionStateEstimate st_dense = estimate_partition_state_bytes(
+			dense_cfg, 0u, 8u, 2048u, 512u, 1u, 1u, 1u, KvCacheType::F16,
+			KvCacheType::F16, RecurrentStateFormat::Fp32);
+		CHECK(sc512 > sc128);
+		CHECK(r_dense.plan.hip_bytes ==
+		      4ull * kGiB + st_dense.total_bytes(2048u, 1u) + sc512);
+
+		const AcquireResult r_moe = pool.acquire("hip-moe", 2000u);
+		CHECK(r_moe.ok());
+		CHECK(r_moe.plan.resolved_prefill_chunk == 2048u);
+		const auto a_moe = build_child_serve_args(m_moe, r_moe.plan, "/tmp/m.port");
+		CHECK_STR(flag_value(a_moe, "--prefill-chunk"), "2048");
+	}
+
+	/* 2. Tight HIP headroom (pinned neighbor consumes almost all VRAM): router clamps
+	 *    resolved_prefill_chunk to 128 and forwards --prefill-chunk 128 so the child
+	 *    cannot auto-promote into the pinned model's VRAM. */
+	{
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+
+		RouterModelConfig m_pin;
+		m_pin.id = "pin";
+		m_pin.model = "pin";
+		m_pin.model_path = "mem://pin";
+		m_pin.mode_auto = false;
+		m_pin.mode = FitExecMode::SingleHip;
+		m_pin.context_len = 2048u;
+		m_pin.max_batch_size = 1u;
+		m_pin.pin = true;
+
+		RouterModelConfig m_moe;
+		m_moe.id = "tight-moe";
+		m_moe.model = "tight-moe";
+		m_moe.model_path = "mem://hip-moe";
+		m_moe.mode_auto = false;
+		m_moe.mode = FitExecMode::SingleHip;
+		m_moe.context_len = 2048u;
+		m_moe.max_batch_size = 1u;
+
+		/* Compute exact tight-moe chunk=128 footprint and pin a neighbor leaving only
+		 * 128 MiB of HIP headroom (headroom/4 = 32 MiB < chunk=256 extra scratch). */
+		const uint64_t hip_usable =
+			fit_resolve_hip_usable_bytes(0.0f, c.hw.hip_vram_total_bytes);
+		EngineOptions eo128{};
+		eo128.prefill_chunk = 128u;
+		eo128.max_batch_size = 1u;
+		const PartitionStateEstimate st_moe = estimate_partition_state_bytes(
+			moe_cfg, 0u, 8u, 2048u, 128u, 1u, 1u, 1u, KvCacheType::F16,
+			KvCacheType::F16, RecurrentStateFormat::Fp32);
+		const uint64_t moe_128_bytes =
+			4ull * kGiB + st_moe.total_bytes(2048u, 1u) +
+			estimate_partition_scratch_bytes(moe_cfg, eo128, false, true, 2048u);
+		c.footprints["mem://pin"] =
+			make_footprint(hip_usable - moe_128_bytes - 128ull * kMiB, 8u);
+		c.footprints["mem://hip-moe"] = fp_moe;
+		init_ok(pool, make_config({m_pin, m_moe}));
+
+		const AcquireResult r_pin = pool.acquire("pin", 1000u);
+		CHECK(r_pin.ok());
+
+		const AcquireResult r_tight = pool.acquire("tight-moe", 1000u);
+		CHECK(r_tight.ok());
+		CHECK(r_tight.plan.resolved_prefill_chunk == 128u);
+		const auto a_tight = build_child_serve_args(m_moe, r_tight.plan, "/tmp/t.port");
+		CHECK_STR(flag_value(a_tight, "--prefill-chunk"), "128");
+	}
+
+	std::printf("  [PASS] router auto-chunk reservation and --prefill-chunk forwarding\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -3109,6 +3249,7 @@ int main(int argc, char **argv)
 	test_router_drafter_sizing_matches_geometry();
 	test_router_prefill_chunk_swa_sizing();
 	test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq();
+	test_router_auto_chunk_reservation_and_forwarding();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }

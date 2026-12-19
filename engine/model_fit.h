@@ -68,6 +68,9 @@ struct FitRequest {
 	uint32_t    requested_context_len = 0u;    /* 0 = auto (clamped to [2048, min(native, 32768)]) */
 	uint32_t prefill_chunk = 0u;               /* 0 = kDefaultPrefillChunk */
 	uint32_t    max_batch_size        = 4u;
+	MatmulPath matmul_path = MatmulPath::Auto;
+	/* Effective speculative verification rows (anchor + drafts; 0 = non-speculative default). */
+	uint32_t spec_verify_rows = 0u;
 	KvCacheType kv_type_k             = KvCacheType::F16;
 	KvCacheType kv_type_v             = KvCacheType::F16;
 	uint32_t kv_pool_tokens = 0u; /* 0 = logical slots * ctx upper bound; > 0 = physical pool */
@@ -159,6 +162,7 @@ struct FitPlan {
 	uint64_t moe_cache_vram_bytes = 0u;
 	MoeColdTier moe_cold_tier = MoeColdTier::Auto;
 	uint32_t resolved_pd_min_prompt_tokens = 0u;
+	uint32_t resolved_prefill_chunk = 0u; /* > 0 when router resolved & priced an auto chunk */
 	std::string  reason;
 };
 

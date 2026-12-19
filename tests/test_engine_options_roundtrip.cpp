@@ -253,7 +253,30 @@ void test_canonical_enum_roundtrips()
 		CHECK_STR(auto_policy_name_str(pol), std::string(name));
 	}
 
-	std::printf("  [PASS] canonical enum round-trips (kv_type, exec_mode, auto_policy)\n");
+	for (MatmulPath p :
+	     {MatmulPath::Auto, MatmulPath::Scalar, MatmulPath::Wmma, MatmulPath::Mpp}) {
+		MatmulPath parsed{};
+		CHECK(parse_matmul_path_name(matmul_path_name(p), parsed));
+		CHECK(parsed == p);
+	}
+	{
+		MatmulPath parsed{};
+		CHECK(!parse_matmul_path_name("", parsed));
+		CHECK(!parse_matmul_path_name("bogus", parsed));
+	}
+
+	uint32_t u = 99u;
+	CHECK(parse_option_u32("0", u) && u == 0u);
+	CHECK(parse_option_u32("4294967295", u) && u == 4294967295u);
+	CHECK(!parse_option_u32("", u));
+	CHECK(!parse_option_u32("-1", u));
+	CHECK(!parse_option_u32("+1", u));
+	CHECK(!parse_option_u32(" 1", u));
+	CHECK(!parse_option_u32("4294967296", u));
+	CHECK(!parse_option_u32("12abc", u));
+
+	std::printf("  [PASS] canonical enum round-trips (kv_type, exec_mode, auto_policy, "
+	            "matmul_path, u32)\n");
 }
 
 struct ParsedChildServe {

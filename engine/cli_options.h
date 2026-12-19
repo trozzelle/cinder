@@ -84,15 +84,7 @@ inline bool parse_moe_cold_tier(const std::string &s, MoeColdTier &out)
 
 inline bool parse_u32(const char *s, uint32_t &out)
 {
-	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
-		return false;
-	char *end = nullptr;
-	errno = 0;
-	unsigned long v = std::strtoul(s, &end, 10);
-	if (errno != 0 || end == s || *end != '\0' || v > 0xFFFFFFFFul)
-		return false;
-	out = static_cast<uint32_t>(v);
-	return true;
+	return s != nullptr && cinder::parse_option_u32(s, out);
 }
 
 inline bool parse_u64(const char *s, uint64_t &out)

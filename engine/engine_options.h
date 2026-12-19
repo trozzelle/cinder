@@ -361,6 +361,27 @@ inline const char *matmul_path_name(MatmulPath p)
 	return "unknown";
 }
 
+inline bool parse_matmul_path_name(std::string_view s, MatmulPath &out)
+{
+	if (s == "auto") {
+		out = MatmulPath::Auto;
+		return true;
+	}
+	if (s == "scalar") {
+		out = MatmulPath::Scalar;
+		return true;
+	}
+	if (s == "wmma") {
+		out = MatmulPath::Wmma;
+		return true;
+	}
+	if (s == "mpp") {
+		out = MatmulPath::Mpp;
+		return true;
+	}
+	return false;
+}
+
 enum class OptionValueKind : uint8_t {
 	Flag = 0,
 	String = 1,
@@ -398,14 +419,16 @@ inline bool is_canonical_kv_type(std::string_view s)
 
 inline bool parse_option_u32(std::string_view s, uint32_t &out)
 {
-	if (s.empty() || !std::isdigit(static_cast<unsigned char>(s.front())))
+	if (s.empty())
 		return false;
-	std::string buf(s);
-	char *end = nullptr;
-	errno = 0;
-	const unsigned long v = std::strtoul(buf.c_str(), &end, 10);
-	if (errno != 0 || end == buf.c_str() || *end != '\0' || v > 0xFFFFFFFFul)
-		return false;
+	uint64_t v = 0u;
+	for (unsigned char c : s) {
+		if (c < '0' || c > '9')
+			return false;
+		v = v * 10u + static_cast<uint64_t>(c - '0');
+		if (v > 0xFFFFFFFFull)
+			return false;
+	}
 	out = static_cast<uint32_t>(v);
 	return true;
 }
