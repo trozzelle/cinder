@@ -18,7 +18,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <new>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -686,19 +688,31 @@ int sf_materialize_stacked_experts_direct(uint32_t n_experts, uint32_t n_planes,
 		return -EINVAL;
 	}
 
+	const size_t max_vec_bytes = std::vector<uint8_t>{}.max_size();
 	size_t total_bytes[kMaxWeightPlanes]{};
 	for (uint32_t p = 0u; p < n_planes; ++p) {
 		if (!checked_mul_size(static_cast<size_t>(n_experts), expert_plane_bytes[p],
-		                      total_bytes[p])) {
+		                      total_bytes[p]) ||
+		    total_bytes[p] > max_vec_bytes) {
 			set_err(err, "stacked expert plane byte size overflow");
 			return -EOVERFLOW;
 		}
 	}
 
-	out_planes.resize(n_planes);
-	for (uint32_t p = 0u; p < n_planes; ++p) {
-		if (total_bytes[p] > 0u)
-			out_planes[p].resize(total_bytes[p]);
+	try {
+		out_planes.resize(n_planes);
+		for (uint32_t p = 0u; p < n_planes; ++p) {
+			if (total_bytes[p] > 0u)
+				out_planes[p].resize(total_bytes[p]);
+		}
+	} catch (const std::length_error &) {
+		out_planes.clear();
+		set_err(err, "stacked expert plane byte size overflow");
+		return -EOVERFLOW;
+	} catch (const std::bad_alloc &) {
+		out_planes.clear();
+		set_err(err, "out of memory allocating stacked expert planes");
+		return -ENOMEM;
 	}
 
 	for (uint32_t e = 0u; e < n_experts; ++e) {
@@ -728,14 +742,17 @@ int sf_materialize_stacked_expert_bundle(const WeightBundle &stacked_bundle, siz
                                          std::vector<std::vector<uint8_t>> &plane_scratch,
                                          WeightBundle &out, std::string *err)
 {
+	const WeightBundle stacked_meta = stacked_bundle;
 	plane_scratch.clear();
+	out = WeightBundle{};
+	out.materialized = false;
 	if (n_experts == 0u ||
 	    n_experts > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
 	    !materialize_expert) {
 		set_err(err, "invalid stacked expert bundle arguments");
 		return -EINVAL;
 	}
-	const uint32_t np = stacked_bundle.n_planes;
+	const uint32_t np = stacked_meta.n_planes;
 	if (np == 0u || np > kMaxWeightPlanes) {
 		set_err(err, "invalid stacked expert plane count");
 		return -EINVAL;
@@ -743,7 +760,7 @@ int sf_materialize_stacked_expert_bundle(const WeightBundle &stacked_bundle, siz
 
 	size_t expert_plane_bytes[kMaxWeightPlanes]{};
 	for (uint32_t p = 0u; p < np; ++p) {
-		const uint64_t stride = stacked_bundle.planes[p].expert_stride;
+		const uint64_t stride = stacked_meta.planes[p].expert_stride;
 		if (stride > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
 			set_err(err, "stacked expert plane stride overflow");
 			return -EOVERFLOW;
@@ -787,7 +804,7 @@ int sf_materialize_stacked_expert_bundle(const WeightBundle &stacked_bundle, siz
 	if (rc != 0)
 		return rc;
 
-	out = stacked_bundle;
+	out = stacked_meta;
 	out.materialized = true;
 	for (uint32_t p = 0u; p < np; ++p) {
 		out.planes[p].data = plane_scratch[p].data();

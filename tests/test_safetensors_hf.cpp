@@ -478,7 +478,7 @@ void test_materialize_stacked_experts_direct()
 		assert(out_planes[1].empty());
 	}
 
-	/* 3. Overflow in n_experts * expert_plane_bytes[p] returns -EOVERFLOW without partial allocation. */
+	/* 3. Overflow in n_experts * expert_plane_bytes[p] or vector::max_size() returns -EOVERFLOW without partial allocation. */
 	{
 		const size_t plane_bytes[2] = {8u, (std::numeric_limits<size_t>::max() / 4u) + 1u};
 		std::vector<std::vector<uint8_t>> out_planes = {{0x42u}};
@@ -486,6 +486,22 @@ void test_materialize_stacked_experts_direct()
 		std::string err;
 		int rc = sf_materialize_stacked_experts_direct(
 			4u, 2u, plane_bytes,
+			[&](uint32_t, uint32_t, uint8_t *, size_t, std::string *) -> int {
+				writer_called = true;
+				return 0;
+			},
+			out_planes, &err);
+		assert(rc == -EOVERFLOW);
+		assert(!writer_called);
+		assert(out_planes.empty());
+	}
+	{
+		const size_t plane_bytes[2] = {8u, SIZE_MAX};
+		std::vector<std::vector<uint8_t>> out_planes = {{0x42u}};
+		bool writer_called = false;
+		std::string err;
+		int rc = sf_materialize_stacked_experts_direct(
+			1u, 2u, plane_bytes,
 			[&](uint32_t, uint32_t, uint8_t *, size_t, std::string *) -> int {
 				writer_called = true;
 				return 0;
@@ -595,7 +611,7 @@ void test_materialize_stacked_expert_bundle()
 	assert(plane_scratch[0] == (std::vector<uint8_t>{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}));
 	assert(plane_scratch[1] == (std::vector<uint8_t>{0x10u, 0x20u, 0x30u, 0x40u}));
 
-	/* Mismatched expert plane byte size clears plane_scratch and fails cleanly. */
+	/* Mismatched expert plane byte size clears plane_scratch and invalidates stale out bundle. */
 	rc = sf_materialize_stacked_expert_bundle(
 		stacked, 2u,
 		[&](uint32_t expert_idx, std::vector<std::vector<uint8_t>> &scratch,
@@ -612,6 +628,12 @@ void test_materialize_stacked_expert_bundle()
 		plane_scratch, out, &err);
 	assert(rc == -EINVAL);
 	assert(plane_scratch.empty());
+	assert(!out.materialized);
+	assert(out.n_planes == 0u);
+	for (uint32_t p = 0u; p < kMaxWeightPlanes; ++p) {
+		assert(out.planes[p].data == nullptr);
+		assert(out.planes[p].nbytes == 0u);
+	}
 
 	std::printf("  [PASS] sf_materialize_stacked_expert_bundle\n");
 }
