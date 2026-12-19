@@ -1733,6 +1733,221 @@ void run_mock(const std::string &lib, const std::string &hsaco_in)
 	std::printf("--- mock %s ---\n", v6.name);
 	mock_layer_split(mc, v6);
 	mock_engine_modes(mc, v6.path);
+
+	/* Empty & reversed ExpertSlice regression checks for upload_expert_slice */
+	{
+		class SynthMoeStore final : public ModelStore
+		{
+		public:
+			ModelConfig cfg;
+			std::vector<std::pair<std::string, TensorView>> tensors;
+			std::vector<uint8_t> router_bytes;
+			std::vector<uint8_t> exp_gate_bytes;
+			std::vector<uint8_t> exp_up_bytes;
+			std::vector<uint8_t> exp_down_bytes;
+			std::vector<uint8_t> fp8_gu_scales;
+			std::vector<uint8_t> fp8_dn_scales;
+
+			void rebuild_ggml(uint32_t d, uint32_t d_ff, uint32_t n_exp)
+			{
+				cfg = ModelConfig{};
+				cfg.arch = ArchKind::Mistral;
+				cfg.n_layers = 1u;
+				cfg.d_model = d;
+				cfg.n_heads = 2u;
+				cfg.n_kv_heads = 2u;
+				cfg.head_dim = d / 2u;
+				cfg.d_ff = d_ff;
+				cfg.d_ff_expert = d_ff;
+				cfg.n_experts = n_exp;
+				cfg.n_experts_used = 2u;
+				cfg.vocab_size = 32u;
+				cfg.max_seq_len = 64u;
+				cfg.rms_eps = 1e-6f;
+				cfg.rope_theta = 10000.0f;
+
+				router_bytes.assign(
+					static_cast<size_t>(n_exp) * d * sizeof(uint16_t), 0u);
+				const size_t gu_rb = static_cast<size_t>(d) * sizeof(uint16_t);
+				const size_t dn_rb = static_cast<size_t>(d_ff) * sizeof(uint16_t);
+				exp_gate_bytes.assign(static_cast<size_t>(n_exp) * d_ff * gu_rb,
+				                      0u);
+				exp_up_bytes.assign(static_cast<size_t>(n_exp) * d_ff * gu_rb, 0u);
+				exp_down_bytes.assign(static_cast<size_t>(n_exp) * d * dn_rb, 0u);
+
+				tensors.clear();
+				auto add = [&](const std::string &name,
+				               std::initializer_list<uint64_t> dims,
+				               const std::vector<uint8_t> &buf) {
+					TensorView tv{};
+					tv.name = name;
+					tv.type = GgmlType::F16;
+					tv.format = WeightFormat::GgmlBlock;
+					tv.ndims = static_cast<uint32_t>(dims.size());
+					uint32_t idx = 0u;
+					for (uint64_t v : dims)
+						tv.dims[idx++] = v;
+					tv.data = buf.data();
+					tv.nbytes = buf.size();
+					tensors.emplace_back(name, tv);
+				};
+				add("blk.0.ffn_gate_inp.weight", {d, n_exp}, router_bytes);
+				add("blk.0.ffn_gate_exps.weight", {d, d_ff, n_exp}, exp_gate_bytes);
+				add("blk.0.ffn_up_exps.weight", {d, d_ff, n_exp}, exp_up_bytes);
+				add("blk.0.ffn_down_exps.weight", {d_ff, d, n_exp}, exp_down_bytes);
+			}
+
+			void rebuild_fp8_unstrided(uint32_t d, uint32_t d_ff, uint32_t n_exp)
+			{
+				rebuild_ggml(d, d_ff, n_exp);
+				exp_gate_bytes.assign(static_cast<size_t>(n_exp) * d_ff * d, 0u);
+				exp_up_bytes.assign(static_cast<size_t>(n_exp) * d_ff * d, 0u);
+				exp_down_bytes.assign(static_cast<size_t>(n_exp) * d * d_ff, 0u);
+				/* 128x128 block scales (1x1 per expert for d=128, d_ff=128). */
+				const size_t sr_gu = (d_ff + 127u) / 128u;
+				const size_t sk_gu = (d + 127u) / 128u;
+				const size_t sr_dn = (d + 127u) / 128u;
+				const size_t sk_dn = (d_ff + 127u) / 128u;
+				fp8_gu_scales.assign(static_cast<size_t>(n_exp) * sr_gu * sk_gu *
+				                             sizeof(float),
+				                     0u);
+				fp8_dn_scales.assign(static_cast<size_t>(n_exp) * sr_dn * sk_dn *
+				                             sizeof(float),
+				                     0u);
+
+				tensors.erase(tensors.begin() + 1, tensors.end());
+				auto add_fp8 = [&](const std::string &name, uint64_t K, uint64_t R,
+				                   const std::vector<uint8_t> &wbuf,
+				                   const std::vector<uint8_t> &sbuf, size_t sk) {
+					TensorView tv{};
+					tv.name = name;
+					tv.type = GgmlType::Unknown;
+					tv.format = WeightFormat::Fp8Block2D;
+					tv.ndims = 3u;
+					tv.dims[0] = K;
+					tv.dims[1] = R;
+					tv.dims[2] = n_exp;
+					tv.data = wbuf.data();
+					tv.nbytes = wbuf.size();
+					tv.bundle.format = WeightFormat::Fp8Block2D;
+					tv.bundle.ggml_type = GgmlType::Unknown;
+					tv.bundle.bits = 8u;
+					tv.bundle.materialized = true;
+					tv.bundle.n_planes = 2u;
+					tv.bundle.planes[0].data = wbuf.data();
+					tv.bundle.planes[0].nbytes = wbuf.size();
+					tv.bundle.planes[0].dtype = PlaneDtype::F8E4M3;
+					tv.bundle.planes[0].layout = PlaneLayout::RowMajor;
+					tv.bundle.planes[0].row_bytes = static_cast<uint32_t>(K);
+					tv.bundle.planes[0].expert_stride =
+						0u; /* derived by upload_expert_slice */
+					tv.bundle.planes[1].data = sbuf.data();
+					tv.bundle.planes[1].nbytes = sbuf.size();
+					tv.bundle.planes[1].dtype = PlaneDtype::F32;
+					tv.bundle.planes[1].layout = PlaneLayout::Tiled2D;
+					tv.bundle.planes[1].row_bytes =
+						static_cast<uint32_t>(sk * sizeof(float));
+					tv.bundle.planes[1].tile_r = 128u;
+					tv.bundle.planes[1].tile_k = 128u;
+					tv.bundle.planes[1].expert_stride =
+						0u; /* derived by upload_expert_slice */
+					tensors.emplace_back(name, tv);
+				};
+				add_fp8("blk.0.ffn_gate_exps.weight", d, d_ff, exp_gate_bytes,
+				        fp8_gu_scales, sk_gu);
+				add_fp8("blk.0.ffn_up_exps.weight", d, d_ff, exp_up_bytes,
+				        fp8_gu_scales, sk_gu);
+				add_fp8("blk.0.ffn_down_exps.weight", d_ff, d, exp_down_bytes,
+				        fp8_dn_scales, sk_dn);
+			}
+
+			bool is_open() const override
+			{
+				return true;
+			}
+			size_t file_size() const override
+			{
+				return 4096u;
+			}
+			size_t shard_count() const override
+			{
+				return 1u;
+			}
+			const TensorView *find_tensor(const std::string &name) const override
+			{
+				for (const auto &kv : tensors) {
+					if (kv.first == name)
+						return &kv.second;
+				}
+				return nullptr;
+			}
+			void for_each_tensor(
+				const std::function<void(const std::string &, const TensorView &)>
+					&fn) const override
+			{
+				for (const auto &kv : tensors)
+					fn(kv.first, kv.second);
+			}
+			int parse_model_config(ModelConfig &out, std::string *) const override
+			{
+				out = cfg;
+				return 0;
+			}
+			int load_tokenizer(Tokenizer &, std::string *) const override
+			{
+				return 0;
+			}
+			int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
+			                       const uint8_t **out_ptr, size_t *out_nbytes,
+			                       std::string *) const override
+			{
+				*out_ptr = tv.data;
+				*out_nbytes = tv.nbytes;
+				return 0;
+			}
+		};
+
+		mc.reset_state();
+		SynthMoeStore moe_store;
+		moe_store.rebuild_ggml(/*d=*/16u, /*d_ff=*/32u, /*n_exp=*/4u);
+		auto hip = create_hip_backend(mc.lib, mc.hsaco);
+		CHECK(hip != nullptr, "empty-slice regression: create_hip_backend");
+		if (hip) {
+			/* Valid empty slice exp_start == exp_end == 4 on GGML: succeeds with zero allocations. */
+			ExpertSlice empty_es{};
+			empty_es.exp_start = 4u;
+			empty_es.exp_end = 4u;
+			empty_es.experts_only = true;
+			const int base_allocs = mc.get_state()->active_allocs;
+			CHECK(hip->load_model(moe_store, moe_store.cfg, 0u, 1u, false, false,
+			                      empty_es) == 0,
+			      "empty-slice exp_start=4,exp_end=4 succeeds on GGML");
+			CHECK(mc.get_state()->active_allocs == base_allocs,
+			      "empty-slice performs zero device allocations on GGML");
+
+			/* Reversed interval exp_start=3, exp_end=1 -> -EINVAL. */
+			ExpertSlice rev_es{};
+			rev_es.exp_start = 3u;
+			rev_es.exp_end = 1u;
+			rev_es.experts_only = true;
+			CHECK(hip->load_model(moe_store, moe_store.cfg, 0u, 1u, false, false,
+			                      rev_es) == -EINVAL,
+			      "reversed expert interval returns -EINVAL");
+
+			/* Valid empty slice exp_start == exp_end == 2 on 2-plane FP8 with unstrided planes (expert_stride==0). */
+			moe_store.rebuild_fp8_unstrided(/*d=*/128u, /*d_ff=*/128u, /*n_exp=*/4u);
+			ExpertSlice mid_empty{};
+			mid_empty.exp_start = 2u;
+			mid_empty.exp_end = 2u;
+			mid_empty.experts_only = true;
+			const int fp8_base_allocs = mc.get_state()->active_allocs;
+			CHECK(hip->load_model(moe_store, moe_store.cfg, 0u, 1u, false, false,
+			                      mid_empty) == 0,
+			      "empty-slice exp_start=2,exp_end=2 succeeds on unstrided FP8");
+			CHECK(mc.get_state()->active_allocs == fp8_base_allocs,
+			      "empty-slice performs zero device allocations on FP8");
+		}
+	}
 }
 
 /* -------------------------------------------------------------------------- */

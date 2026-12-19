@@ -36,6 +36,7 @@
 #include "quant_format.h"
 #include "quant_fp4.h"
 #include "rope_math.h"
+#include "scheduler.h"
 #include "spec_drafter.h"
 #include "scope_types.h"
 

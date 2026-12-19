@@ -4,6 +4,7 @@
 
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
+#include "engine_config.h"
 #include "json.h"
 
 #include <cerrno>
@@ -18,25 +19,6 @@
 
 namespace cinder::cli {
 namespace {
-
-enum class ParsedGpu : uint8_t { Cpu = 0, Metal = 1, Hip = 2 };
-
-bool parse_gpu_val(const std::string &s, ParsedGpu &out)
-{
-	if (s == "cpu") {
-		out = ParsedGpu::Cpu;
-		return true;
-	}
-	if (s == "metal") {
-		out = ParsedGpu::Metal;
-		return true;
-	}
-	if (s == "hip" || s == "r9700" || s == "amd") {
-		out = ParsedGpu::Hip;
-		return true;
-	}
-	return false;
-}
 
 bool match_flag_value(const std::vector<std::string> &args, size_t &i,
 		      const char *flag, std::string &val)
@@ -80,14 +62,14 @@ uint64_t json_u64(const cinder::JsonValue &obj, const char *key, bool *present =
 
 bool engine_args_require_hip(const std::vector<std::string> &args)
 {
-	/* Match EngineOptions defaults in engine/scheduler.h & finalize_engine_options() */
+	/* Match EngineOptions defaults in engine/engine_config.h & finalize_engine_options() */
 	std::string mode = "single-metal";
-	ParsedGpu first_gpu   = ParsedGpu::Hip;
-	ParsedGpu second_gpu  = ParsedGpu::Metal;
-	ParsedGpu prefill_gpu = ParsedGpu::Hip;
-	ParsedGpu decode_gpu  = ParsedGpu::Metal;
-	ParsedGpu draft_gpu   = ParsedGpu::Hip;
-	ParsedGpu target_gpu  = ParsedGpu::Metal;
+	GpuChoice first_gpu = GpuChoice::Hip;
+	GpuChoice second_gpu = GpuChoice::Metal;
+	GpuChoice prefill_gpu = GpuChoice::Hip;
+	GpuChoice decode_gpu = GpuChoice::Metal;
+	GpuChoice draft_gpu = GpuChoice::Hip;
+	GpuChoice target_gpu = GpuChoice::Metal;
 	bool first_set  = false;
 	bool second_set = false;
 
@@ -98,29 +80,29 @@ bool engine_args_require_hip(const std::vector<std::string> &args)
 			continue;
 		}
 		if (match_flag_value(args, i, "--first-gpu", val)) {
-			if (parse_gpu_val(val, first_gpu))
+			if (parse_backend_kind(val, first_gpu))
 				first_set = true;
 			continue;
 		}
 		if (match_flag_value(args, i, "--second-gpu", val)) {
-			if (parse_gpu_val(val, second_gpu))
+			if (parse_backend_kind(val, second_gpu))
 				second_set = true;
 			continue;
 		}
 		if (match_flag_value(args, i, "--prefill-gpu", val)) {
-			(void)parse_gpu_val(val, prefill_gpu);
+			(void)parse_backend_kind(val, prefill_gpu);
 			continue;
 		}
 		if (match_flag_value(args, i, "--decode-gpu", val)) {
-			(void)parse_gpu_val(val, decode_gpu);
+			(void)parse_backend_kind(val, decode_gpu);
 			continue;
 		}
 		if (match_flag_value(args, i, "--draft-gpu", val)) {
-			(void)parse_gpu_val(val, draft_gpu);
+			(void)parse_backend_kind(val, draft_gpu);
 			continue;
 		}
 		if (match_flag_value(args, i, "--target-gpu", val)) {
-			(void)parse_gpu_val(val, target_gpu);
+			(void)parse_backend_kind(val, target_gpu);
 			continue;
 		}
 	}
@@ -135,19 +117,19 @@ bool engine_args_require_hip(const std::vector<std::string> &args)
 	}
 	if (mode == "expert-split") {
 		if (!first_set)
-			first_gpu = ParsedGpu::Metal;
+			first_gpu = GpuChoice::Metal;
 		if (!second_set)
-			second_gpu = ParsedGpu::Hip;
-		return first_gpu == ParsedGpu::Hip || second_gpu == ParsedGpu::Hip;
+			second_gpu = GpuChoice::Hip;
+		return first_gpu == GpuChoice::Hip || second_gpu == GpuChoice::Hip;
 	}
 	if (mode == "layer-split") {
-		return first_gpu == ParsedGpu::Hip || second_gpu == ParsedGpu::Hip;
+		return first_gpu == GpuChoice::Hip || second_gpu == GpuChoice::Hip;
 	}
 	if (mode == "prefill-decode" || mode == "prefill-accel") {
-		return prefill_gpu == ParsedGpu::Hip || decode_gpu == ParsedGpu::Hip;
+		return prefill_gpu == GpuChoice::Hip || decode_gpu == GpuChoice::Hip;
 	}
 	if (mode == "speculative") {
-		return draft_gpu == ParsedGpu::Hip || target_gpu == ParsedGpu::Hip;
+		return draft_gpu == GpuChoice::Hip || target_gpu == GpuChoice::Hip;
 	}
 	return false;
 }
