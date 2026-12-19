@@ -1123,8 +1123,7 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 	opts.explicit_flags.pd_min_prompt_tokens_set = state.pd_min_prompt_tokens_set;
 	opts.explicit_flags.split_layer_set = state.split_layer_set;
 	opts.explicit_flags.expert_ratio_set = state.expert_ratio_set;
-	opts.explicit_flags.prefill_chunk_set =
-		opts.prefill_chunk_explicit || (opts.prefill_chunk_auto_cap > 0u);
+	opts.explicit_flags.prefill_chunk_set = opts.prefill_chunk_explicit;
 }
 
 } /* namespace cinder::cli */

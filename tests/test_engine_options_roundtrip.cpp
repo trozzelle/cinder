@@ -299,7 +299,8 @@ void test_canonical_enum_roundtrips()
 		CHECK(!eo.prefill_chunk_explicit);
 		CHECK(eo.prefill_chunk == kDefaultPrefillChunk);
 		CHECK(eo.prefill_chunk_auto_cap == 512u);
-		CHECK(eo.explicit_flags.prefill_chunk_set);
+		/* Capped auto mode keeps calibration active so device ceilings are never raised. */
+		CHECK(!eo.explicit_flags.prefill_chunk_set);
 
 		EngineOptions eo_small{};
 		cli::EngineCliState st_small{};
@@ -311,6 +312,19 @@ void test_canonical_enum_roundtrips()
 		CHECK(!eo_small.prefill_chunk_explicit);
 		CHECK(eo_small.prefill_chunk == 64u);
 		CHECK(eo_small.prefill_chunk_auto_cap == 64u);
+		CHECK(!eo_small.explicit_flags.prefill_chunk_set);
+
+		EngineOptions eo_exp{};
+		cli::EngineCliState st_exp{};
+		const char *argv_exp[] = {"cinder-serve", "--prefill-chunk", "256"};
+		int k = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_exp), k, eo_exp,
+		                                 st_exp) == 1);
+		cli::finalize_engine_options(eo_exp, st_exp);
+		CHECK(eo_exp.prefill_chunk_explicit);
+		CHECK(eo_exp.prefill_chunk == 256u);
+		CHECK(eo_exp.prefill_chunk_auto_cap == 0u);
+		CHECK(eo_exp.explicit_flags.prefill_chunk_set);
 	}
 
 	std::printf("  [PASS] canonical enum round-trips (kv_type, exec_mode, auto_policy, "

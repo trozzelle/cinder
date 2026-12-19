@@ -209,7 +209,11 @@ uint64_t total_kv_bytes_for_ctx(uint32_t ctx_len, uint32_t slots, const Partitio
 		fit_physical_kv_token_rows(ctx_len, slots, kv_pool_tokens) * terms.paged_kv_per_tok;
 	const uint64_t indexer_var =
 		static_cast<uint64_t>(ctx_len) * eff_slots * terms.indexer_per_tok_per_slot;
-	return paged_kv + indexer_var + static_cast<uint64_t>(ctx_len) * extra_kv_per_ctx;
+	const uint64_t draft_kv =
+		(extra_kv_per_ctx > 0u)
+			? fit_physical_kv_token_rows(ctx_len, 1u, 0u) * extra_kv_per_ctx
+			: 0u;
+	return paged_kv + indexer_var + draft_kv;
 }
 
 /*
@@ -1785,6 +1789,23 @@ int open_drafter_store(const std::string &path,
 	return rc;
 }
 
+/* One-slot FP16 MTP KV cache (+ GLM-5 DSA indexer rows when present), shared by embedded and
+ * standalone MTP drafters. */
+uint64_t compute_mtp_kv_bytes_per_token(const ModelConfig &c)
+{
+	uint64_t kv = c.uses_mla() ? static_cast<uint64_t>(mla_compressed_kv_row_elems(c.mla)) *
+	                                     sizeof(uint16_t)
+	                           : 2ull * c.n_kv_heads * c.head_dim * sizeof(uint16_t);
+	if (c.is_glm5() && c.glm5.dsa.head_dim > 0u) {
+		const DsaIndexerParams &dp = c.glm5.dsa;
+		const uint64_t idx_row = static_cast<uint64_t>(dp.head_dim) * sizeof(float);
+		kv += 2ull * idx_row;
+		if (dp.kpool > 0u)
+			kv += (idx_row + dp.kpool - 1ull) / dp.kpool;
+	}
+	return kv;
+}
+
 /*
  * A standalone MTP drafter backend (separate --mtp-model, or draft GPU != target GPU): the MTP block weights,
  * selected like the engine loader (blk.<n_layers>.*, or blk.0.* in an MTP-only checkpoint, plus nextn.* / mtp.*),
@@ -1814,16 +1835,7 @@ void describe_mtp_drafter(const EngineOptions &o, const ModelStore &store, const
 		}
 	});
 
-	uint64_t kv_per_tok = cfg.uses_mla()
-				      ? static_cast<uint64_t>(mla_compressed_kv_row_elems(cfg.mla)) * sizeof(uint16_t)
-				      : 2ull * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
-	if (cfg.is_glm5() && cfg.glm5.dsa.head_dim > 0u) {
-		const DsaIndexerParams &dp = cfg.glm5.dsa;
-		const uint64_t idx_row = static_cast<uint64_t>(dp.head_dim) * sizeof(float);
-		kv_per_tok += 2ull * idx_row;
-		if (dp.kpool > 0u)
-			kv_per_tok += (idx_row + dp.kpool - 1ull) / dp.kpool;
-	}
+	const uint64_t kv_per_tok = compute_mtp_kv_bytes_per_token(cfg);
 	EngineOptions draft_opts{};
 	draft_opts.prefill_chunk = (o.prefill_chunk > 0u) ? o.prefill_chunk : kDefaultPrefillChunk;
 	draft_opts.max_batch_size = 1u;
@@ -1889,11 +1901,17 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 	}
 	case DraftMode::Mtp:
 		if (o.mtp_model_path.empty()) {
-			/* An embedded MTP block on the target GPU shares the target's weights (already in its footprint). */
-			if (o.draft_gpu == o.target_gpu)
+			/* An embedded MTP block on the target GPU shares the target's weights
+			 * (already in its footprint), but still allocates a dedicated one-slot
+			 * FP16 MTP KV cache (+ GLM-5 DSA indexer rows when present). */
+			if (o.draft_gpu == o.target_gpu) {
 				req.spec_draft_sized = true;
-			else if (store != nullptr)
+				req.spec_draft_fixed_bytes = 0u;
+				req.spec_draft_kv_bytes_per_token =
+					compute_mtp_kv_bytes_per_token(cfg);
+			} else if (store != nullptr) {
 				describe_mtp_drafter(o, *store, cfg, req);
+			}
 			return 0;
 		}
 		if (int rc = open_drafter_store(o.mtp_model_path, "MTP model", draft_store, draft_cfg, err); rc != 0)
@@ -1939,10 +1957,13 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 				: estimate_partition_scratch_bytes(draft_cfg, draft_opts,
 		                                                   /*experts_only=*/false,
 		                                                   /*has_head=*/true, draft_ctx);
+		/* dfp.kv_bytes_per_token already carries amortized QSA/DSA indexer bytes per
+		 * token so auto-context sizing scales them with ctx; do not double-count
+		 * draft_state.indexer_bytes inside spec_draft_fixed_bytes. */
 		req.spec_draft_sized = true;
-		req.spec_draft_fixed_bytes =
-			dfp.total_weight_bytes + draft_state.fixed_swa_ring_bytes +
-			draft_state.indexer_bytes + draft_state.recurrent_bytes + draft_scratch;
+		req.spec_draft_fixed_bytes = dfp.total_weight_bytes +
+		                             draft_state.fixed_swa_ring_bytes +
+		                             draft_state.recurrent_bytes + draft_scratch;
 		req.spec_draft_kv_bytes_per_token = dfp.kv_bytes_per_token;
 		return 0;
 	}
@@ -1970,20 +1991,18 @@ int inspect_standalone_spec_drafter_fit(const EngineOptions &opts,
 			ModelConfig unused_cfg{};
 			return describe_spec_drafter(o, nullptr, unused_cfg, req, err);
 		}
-		if (o.draft_gpu == o.target_gpu) {
-			req.spec_draft_sized = true;
+		if (target_model_path.empty()) {
+			if (o.draft_gpu == o.target_gpu)
+				req.spec_draft_sized = true;
 			return 0;
 		}
-		if (target_model_path.empty())
-			return 0;
 		std::unique_ptr<ModelStore> target_store;
 		ModelConfig target_cfg;
 		if (int rc = open_drafter_store(target_model_path, "MTP target model", target_store,
 		                                target_cfg, err);
 		    rc != 0)
 			return rc;
-		describe_mtp_drafter(o, *target_store, target_cfg, req);
-		return 0;
+		return describe_spec_drafter(o, target_store.get(), target_cfg, req, err);
 	}
 	return 0;
 }

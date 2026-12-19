@@ -219,7 +219,8 @@ struct RouterEffectiveExtraOverrides {
 	FitGpuChoice target_gpu = FitGpuChoice::Metal;
 	bool has_draft = false;
 	FitGpuChoice draft_gpu = FitGpuChoice::Hip;
-	uint32_t prefill_chunk = 0u; /* 0 = auto/default */
+	uint32_t prefill_chunk = 0u;          /* 0 = auto/default; >0 = explicit fixed chunk */
+	uint32_t prefill_chunk_auto_cap = 0u; /* >0 = upper-bound cap on auto chunk (auto:<N>) */
 	bool has_draft_tokens = false;
 	uint32_t draft_tokens = 4u;
 	MatmulPath matmul_path = MatmulPath::Auto;
@@ -262,8 +263,10 @@ RouterEffectiveExtraOverrides resolve_router_extra_overrides(const RouterModelCo
 			uint32_t parsed = 0u;
 			bool is_explicit = false;
 			uint32_t auto_cap = 0u;
-			if (parse_prefill_chunk_arg(val, parsed, is_explicit, auto_cap))
-				out.prefill_chunk = is_explicit ? parsed : auto_cap;
+			if (parse_prefill_chunk_arg(val, parsed, is_explicit, auto_cap)) {
+				out.prefill_chunk = is_explicit ? parsed : 0u;
+				out.prefill_chunk_auto_cap = is_explicit ? 0u : auto_cap;
+			}
 		} else if (match_arg_value(m.extra_args, i, "--draft-tokens", val)) {
 			uint32_t parsed = 0u;
 			if (parse_positive_u32_token(val, parsed)) {
@@ -482,7 +485,15 @@ int inspect_standalone_drafter(const RouterModelConfig &m, KvCacheType kv_k, KvC
 	o.kv_type_v = kv_v;
 	o.state_format = eff.state_format;
 	auto to_gpu = [](FitGpuChoice g) -> GpuChoice {
-		return (g == FitGpuChoice::Hip) ? GpuChoice::Hip : GpuChoice::Metal;
+		switch (g) {
+		case FitGpuChoice::Cpu:
+			return GpuChoice::Cpu;
+		case FitGpuChoice::Hip:
+			return GpuChoice::Hip;
+		case FitGpuChoice::Metal:
+			return GpuChoice::Metal;
+		}
+		return GpuChoice::Metal;
 	};
 	o.target_gpu = to_gpu(eff.has_target ? eff.target_gpu : FitGpuChoice::Metal);
 	o.draft_gpu = to_gpu(eff.has_draft ? eff.draft_gpu : FitGpuChoice::Hip);
@@ -500,6 +511,31 @@ int inspect_standalone_drafter(const RouterModelConfig &m, KvCacheType kv_k, KvC
 				? std::max<uint32_t>(o.draft_tokens, kRouterMaxVerifyWindow)
 				: o.draft_tokens;
 		*out_verify_rows = verify_window + 1u;
+	}
+	return 0;
+}
+
+int inspect_router_drafter(const RouterModelConfig &m, KvCacheType kv_k, KvCacheType kv_v,
+                           bool require_on_disk, bool &out_sized, uint64_t &out_bytes,
+                           uint64_t &out_kv_bytes, std::string *err,
+                           uint32_t *out_verify_rows = nullptr)
+{
+	out_sized = false;
+	out_bytes = 0u;
+	out_kv_bytes = 0u;
+	if (out_verify_rows)
+		*out_verify_rows = 0u;
+	if (!m.dflash2_model_path.empty()) {
+		return inspect_dflash2_drafter(m, require_on_disk, out_sized, out_bytes, err,
+		                               out_verify_rows);
+	}
+	if (!m.eagle3_model_path.empty()) {
+		return inspect_eagle3_drafter(m, require_on_disk, out_sized, out_bytes,
+		                              out_kv_bytes, err, out_verify_rows);
+	}
+	if (!m.draft_model_path.empty() || !m.mtp_model_path.empty() || m.draft_mode == "mtp") {
+		return inspect_standalone_drafter(m, kv_k, kv_v, require_on_disk, out_sized,
+		                                  out_bytes, out_kv_bytes, err, out_verify_rows);
 	}
 	return 0;
 }
@@ -556,7 +592,8 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
                               const FitRequest &req, const std::string &model_path,
                               uint64_t base_model_weight_bytes,
                               const CalibrationProfile *cal_profile,
-                              const CalibrationMatchResult *cal_match)
+                              const CalibrationMatchResult *cal_match,
+                              uint32_t prefill_chunk_auto_cap = 0u)
 {
 	FitPlan plan = plan_model_fit(fp, hw, req);
 	if (!plan.fits || req.prefill_chunk > 0u)
@@ -577,7 +614,12 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
 		model_cal = resolve_calibrated_overrides(*cal_profile, *cal_match, mkey,
 		                                         CalibrationExplicitFlags{});
 	}
-	const uint32_t ceiling = fit_auto_prefill_chunk_ceiling(dev, fp.n_experts, model_cal);
+	const uint32_t device_ceiling =
+		fit_auto_prefill_chunk_ceiling(dev, fp.n_experts, model_cal);
+	const uint32_t ceiling =
+		(prefill_chunk_auto_cap > 0u)
+			? std::min<uint32_t>(device_ceiling, prefill_chunk_auto_cap)
+			: device_ceiling;
 	if (ceiling <= kDefaultPrefillChunk || !fp.has_state_cfg) {
 		/* Pin the priced default so child-side per-model calibration or heuristics cannot
 		 * promote past the pool's reservation. */
@@ -663,7 +705,12 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	r.explicit_mode         = m.mode;
 	r.requested_context_len = m.context_len;
 	const RouterEffectiveExtraOverrides eff = resolve_router_extra_overrides(m);
-	r.prefill_chunk = eff.prefill_chunk;
+	r.prefill_chunk = (eff.prefill_chunk > 0u)
+	                          ? eff.prefill_chunk
+	                          : ((eff.prefill_chunk_auto_cap > 0u &&
+	                              eff.prefill_chunk_auto_cap < kDefaultPrefillChunk)
+	                                     ? eff.prefill_chunk_auto_cap
+	                                     : 0u);
 	r.max_batch_size        = m.max_batch_size.value_or(4u);
 	r.matmul_path = eff.matmul_path;
 	r.kv_type_k             = m.kv_type_k.value_or(KvCacheType::F16);
@@ -1000,7 +1047,11 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 			    old.vision_gpu != m.vision_gpu ||
 			    old.dflash2_model_path != m.dflash2_model_path ||
 			    old.eagle3_model_path != m.eagle3_model_path ||
-			    old.draft_mode != m.draft_mode || old.draft_tokens != m.draft_tokens ||
+			    old.draft_model_path != m.draft_model_path ||
+			    old.mtp_model_path != m.mtp_model_path ||
+			    old.first_gpu != m.first_gpu || old.second_gpu != m.second_gpu ||
+			    old.matmul_path != m.matmul_path || old.draft_mode != m.draft_mode ||
+			    old.draft_tokens != m.draft_tokens ||
 			    old.context_len != m.context_len || old.extra_args != m.extra_args ||
 			    m.weights == "auto") {
 				slot->footprint_valid = false;
@@ -1121,22 +1172,15 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		uint64_t d2_bytes = 0u;
 		uint64_t d2_kv_bytes = 0u;
 		uint32_t d2_verify_rows = 0u;
-		if (!m->dflash2_model_path.empty()) {
-			const int drc =
-				inspect_dflash2_drafter(*m, ops_.inspect_model_isq != nullptr,
-			                                d2_sized, d2_bytes, &ierr, &d2_verify_rows);
-			if (drc != 0)
-				return fail(drc, "cannot inspect dflash2 of pinned model '" +
-				                         m->id + "': " + ierr);
-		} else if (!m->eagle3_model_path.empty()) {
-			const int erc = inspect_eagle3_drafter(
-				*m, ops_.inspect_model_isq != nullptr, d2_sized, d2_bytes,
-				d2_kv_bytes, &ierr, &d2_verify_rows);
-			if (erc != 0)
-				return fail(erc, "cannot inspect eagle3 of pinned model '" + m->id +
-				                         "': " + ierr);
-		}
+		const int drc = inspect_router_drafter(
+			*m, m->kv_type_k.value_or(KvCacheType::F16),
+			m->kv_type_v.value_or(KvCacheType::F16), ops_.inspect_model_isq != nullptr,
+			d2_sized, d2_bytes, d2_kv_bytes, &ierr, &d2_verify_rows);
+		if (drc != 0)
+			return fail(drc, "cannot inspect drafter of pinned model '" + m->id +
+			                         "': " + ierr);
 
+		const uint32_t auto_cap = resolve_router_extra_overrides(*m).prefill_chunk_auto_cap;
 		const FitRequest req =
 			make_fit_request(*m, fp, cfg.auto_policy, locked_metal, locked_hip,
 		                         d2_sized, d2_bytes, d2_kv_bytes, cal_split,
@@ -1145,8 +1189,8 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			cal_hints.has_profile ? &cal_hints.profile : nullptr;
 		const CalibrationMatchResult *cmatch =
 			cal_hints.has_profile ? &cal_hints.match : nullptr;
-		const FitPlan plan = plan_router_model_fit(fp, hw, req, m->model_path,
-		                                           base_weight_bytes, cprof, cmatch);
+		const FitPlan plan = plan_router_model_fit(
+			fp, hw, req, m->model_path, base_weight_bytes, cprof, cmatch, auto_cap);
 		if (plan.fits) {
 			locked_metal += plan.metal_bytes;
 			locked_hip += plan.hip_bytes;
@@ -1160,7 +1204,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized, d2_bytes,
 		                         d2_kv_bytes, cal_split, cal_hints.fit_hint,
 		                         cfg.auto_disagg, d2_verify_rows),
-			m->model_path, base_weight_bytes, cprof, cmatch);
+			m->model_path, base_weight_bytes, cprof, cmatch, auto_cap);
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
@@ -1284,17 +1328,10 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	uint64_t d2_bytes = 0u;
 	uint64_t d2_kv_bytes = 0u;
 	uint32_t d2_verify_rows = 0u;
-	if (rc == 0 && !m.dflash2_model_path.empty()) {
-		rc = inspect_dflash2_drafter(m, ops_.inspect_model_isq != nullptr, d2_sized,
-		                             d2_bytes, &ierr, &d2_verify_rows);
-	} else if (rc == 0 && !m.eagle3_model_path.empty()) {
-		rc = inspect_eagle3_drafter(m, ops_.inspect_model_isq != nullptr, d2_sized,
-		                            d2_bytes, d2_kv_bytes, &ierr, &d2_verify_rows);
-	} else if (rc == 0 && (!m.draft_model_path.empty() || !m.mtp_model_path.empty() ||
-	                       m.draft_mode == "mtp")) {
-		rc = inspect_standalone_drafter(m, kv_k, kv_v, ops_.inspect_model_isq != nullptr,
-		                                d2_sized, d2_bytes, d2_kv_bytes, &ierr,
-		                                &d2_verify_rows);
+	if (rc == 0) {
+		rc = inspect_router_drafter(m, kv_k, kv_v, ops_.inspect_model_isq != nullptr,
+		                            d2_sized, d2_bytes, d2_kv_bytes, &ierr,
+		                            &d2_verify_rows);
 	}
 	lk.lock();
 	slot.inspecting = false;
@@ -1407,9 +1444,11 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			has_calibration_profile_ ? &calibration_profile_ : nullptr;
 		const CalibrationMatchResult *cmatch =
 			has_calibration_profile_ ? &calibration_match_ : nullptr;
+		const uint32_t auto_cap =
+			resolve_router_extra_overrides(s->cfg).prefill_chunk_auto_cap;
 		const FitPlan plan = plan_router_model_fit(
 			s->footprint, hw_, make_fit_request_locked(*s), s->cfg.model_path,
-			s->base_model_weight_bytes, cprof, cmatch);
+			s->base_model_weight_bytes, cprof, cmatch, auto_cap);
 		s->plan            = plan;
 		s->plan_valid      = true;
 		res.plan           = plan;
@@ -2489,17 +2528,10 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 		uint64_t d2_bytes = 0u;
 		uint64_t d2_kv_bytes = 0u;
 		uint32_t d2_verify_rows = 0u;
-		if (!m.dflash2_model_path.empty()) {
-			rc = inspect_dflash2_drafter(m, true, d2_sized, d2_bytes, err,
-			                             &d2_verify_rows);
-			if (rc != 0)
-				return rc;
-		} else if (!m.eagle3_model_path.empty()) {
-			rc = inspect_eagle3_drafter(m, true, d2_sized, d2_bytes, d2_kv_bytes, err,
-			                            &d2_verify_rows);
-			if (rc != 0)
-				return rc;
-		}
+		rc = inspect_router_drafter(m, kv_k, kv_v, /*require_on_disk=*/true, d2_sized,
+		                            d2_bytes, d2_kv_bytes, err, &d2_verify_rows);
+		if (rc != 0)
+			return rc;
 
 		ModelFootprint lora_delta;
 		if (!m.loras.empty()) {

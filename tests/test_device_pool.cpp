@@ -2809,6 +2809,34 @@ void test_router_drafter_sizing_matches_geometry()
 			2048ull * expected_req.spec_draft_kv_bytes_per_token;
 		CHECK(r.plan.hip_bytes == 4ull * kGiB + expected_draft);
 		CHECK(r.plan.metal_bytes == 0u);
+
+		/* Reloading with draft_model_path cleared must invalidate the cached drafter
+		 * reservation so the next load drops back to base target bytes. */
+		r.lease.release();
+		std::string rerr;
+		CHECK(pool.unload_model("spec-ext-same-gpu", false, &rerr) == 0);
+		RouterModelConfig m_cleared = m;
+		m_cleared.draft_model_path.clear();
+		m_cleared.mode = FitExecMode::SingleHip;
+		CHECK(pool.reload_config(make_config({m_cleared}), &rerr) == 0);
+		AcquireResult r_after = pool.acquire("spec-ext-same-gpu", 2000u);
+		CHECK(r_after.ok());
+		CHECK(r_after.plan.hip_bytes == 4ull * kGiB);
+
+		/* Pinned validation must also inspect standalone External drafters: a pinned
+		 * model whose target alone fits HIP but target + external draft exceeds budget
+		 * must be rejected. */
+		FakeCluster c_pin;
+		DevicePoolManager pin_pool(c_pin.ops());
+		RouterModelConfig m_pin = m;
+		m_pin.id = "spec-ext-pin";
+		m_pin.pin = true;
+		/* Pick target bytes that fit the HIP budget alone, while target + draft overflows. */
+		const uint64_t hip_budget = r.plan.hip_budget_bytes;
+		const uint64_t target_bytes = hip_budget - expected_draft / 2u;
+		c_pin.footprints[m_pin.model_path] = make_footprint(target_bytes);
+		std::string perr;
+		CHECK(pin_pool.init(make_config({m_pin}), &perr) == -ENOMEM);
 	}
 
 	const std::string cmd = "rm -rf '" + root + "'";
@@ -3429,6 +3457,57 @@ void test_router_auto_chunk_reservation_and_forwarding()
 		CHECK(r_res.ok());
 		CHECK(!r_res.plan.moe_cache_enabled);
 		CHECK(r_res.plan.resolved_prefill_chunk == 128u);
+	}
+
+	/* 4. TOML validation accepts --prefill-chunk auto:<N> and capped-auto respects the cap
+	 *    while preserving auto step-down semantics (never treating auto:512 as fixed 512). */
+	{
+		char tmpl[] = "/tmp/cinder_pool_autochunk_XXXXXX";
+		const char *p = ::mkdtemp(tmpl);
+		CHECK(p != nullptr);
+		const std::string root(p);
+		const std::string model_dir = root + "/m";
+		CHECK(::mkdir(model_dir.c_str(), 0755) == 0);
+		const std::string toml_path = root + "/router.toml";
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_dir << "\"\nextra_args = [\"--prefill-chunk\", \"auto:64\"]\n";
+		}
+		RouterConfig rcfg{};
+		std::string err;
+		CHECK(load_router_config(toml_path, root, false, rcfg, &err) == 0);
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_dir << "\"\nextra_args = [\"--prefill-chunk\", \"auto:0\"]\n";
+		}
+		CHECK(load_router_config(toml_path, root, false, rcfg, &err) == -EINVAL);
+		const std::string cmd = "rm -rf '" + root + "'";
+		int rc = std::system(cmd.c_str());
+		(void)rc;
+
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m_cap;
+		m_cap.id = "hip-moe-cap256";
+		m_cap.model = "hip-moe-cap256";
+		m_cap.model_path = "mem://hip-moe";
+		m_cap.mode_auto = false;
+		m_cap.mode = FitExecMode::SingleHip;
+		m_cap.context_len = 2048u;
+		m_cap.max_batch_size = 1u;
+		m_cap.extra_args = {"--prefill-chunk", "auto:256"};
+		c.footprints["mem://hip-moe"] = fp_moe;
+		init_ok(pool, make_config({m_cap}));
+		const AcquireResult r_cap = pool.acquire("hip-moe-cap256", 1000u);
+		CHECK(r_cap.ok());
+		CHECK(r_cap.plan.resolved_prefill_chunk == 256u);
+		/* User supplied auto:256 in extra_args, so build_child_serve_args passes it once. */
+		const auto a_cap = build_child_serve_args(m_cap, r_cap.plan, "/tmp/cap.port");
+		CHECK_STR(flag_value(a_cap, "--prefill-chunk"), "auto:256");
 	}
 
 	std::printf("  [PASS] router auto-chunk reservation and --prefill-chunk forwarding\n");

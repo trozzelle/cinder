@@ -689,12 +689,13 @@ void test_speculative_drafter_sizing()
 		unsized.spec_draft_sized = false;
 		assert(!plan_for(unsized, fp).fits);
 
-		/* An embedded MTP block on the target GPU adds nothing beyond the target. */
+		/* An embedded MTP block on the target GPU shares the target's weights (0 fixed
+		 * bytes) but still allocates its dedicated one-slot FP16 MTP KV cache. */
 		FitRequest same;
 		assert(build_engine_fit_request(make_spec_opts(DraftMode::Mtp, GpuChoice::Hip, GpuChoice::Hip), store,
 						cfg, same, &err) == 0);
 		assert(same.spec_draft_sized && same.spec_draft_fixed_bytes == 0u &&
-		       same.spec_draft_kv_bytes_per_token == 0u);
+		       same.spec_draft_kv_bytes_per_token == 2ull * 8u * 128u * sizeof(uint16_t));
 	}
 
 	/* Same-GPU external draft model: the draft checkpoint's footprint and KV add to the target GPU. */
