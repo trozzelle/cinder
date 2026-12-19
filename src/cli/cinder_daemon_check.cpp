@@ -20,9 +20,11 @@
 namespace cinder::cli {
 namespace {
 
-bool match_flag_value(const std::vector<std::string> &args, size_t &i,
-		      const char *flag, std::string &val)
+bool match_flag_value(const std::vector<std::string> &args, size_t &i, const char *flag,
+                      std::string &val, bool *missing_value = nullptr)
 {
+	if (missing_value)
+		*missing_value = false;
 	const std::string &a = args[i];
 	const size_t flen = std::strlen(flag);
 	if (a == flag) {
@@ -30,9 +32,11 @@ bool match_flag_value(const std::vector<std::string> &args, size_t &i,
 			val = args[++i];
 			return true;
 		}
+		if (missing_value)
+			*missing_value = true;
 		return false;
 	}
-	if (a.size() > flen + 1u && a.compare(0u, flen, flag) == 0 && a[flen] == '=') {
+	if (a.size() >= flen + 1u && a.compare(0u, flen, flag) == 0 && a[flen] == '=') {
 		val = a.substr(flen + 1u);
 		return true;
 	}
@@ -73,37 +77,39 @@ bool engine_args_require_hip(const std::vector<std::string> &args)
 	bool first_set  = false;
 	bool second_set = false;
 
+	struct GpuFlagTarget {
+		const char *flag;
+		GpuChoice *choice;
+		bool *was_set;
+	};
+	const GpuFlagTarget gpu_flags[] = {
+		{"--first-gpu", &first_gpu, &first_set},
+		{"--second-gpu", &second_gpu, &second_set},
+		{"--prefill-gpu", &prefill_gpu, nullptr},
+		{"--decode-gpu", &decode_gpu, nullptr},
+		{"--draft-gpu", &draft_gpu, nullptr},
+		{"--target-gpu", &target_gpu, nullptr},
+	};
+
 	for (size_t i = 0u; i < args.size(); ++i) {
 		std::string val;
-		if (match_flag_value(args, i, "--mode", val)) {
+		bool missing_val = false;
+		if (match_flag_value(args, i, "--mode", val, &missing_val)) {
 			mode = val;
 			continue;
 		}
-		if (match_flag_value(args, i, "--first-gpu", val)) {
-			if (parse_backend_kind(val, first_gpu))
-				first_set = true;
-			continue;
-		}
-		if (match_flag_value(args, i, "--second-gpu", val)) {
-			if (parse_backend_kind(val, second_gpu))
-				second_set = true;
-			continue;
-		}
-		if (match_flag_value(args, i, "--prefill-gpu", val)) {
-			(void)parse_backend_kind(val, prefill_gpu);
-			continue;
-		}
-		if (match_flag_value(args, i, "--decode-gpu", val)) {
-			(void)parse_backend_kind(val, decode_gpu);
-			continue;
-		}
-		if (match_flag_value(args, i, "--draft-gpu", val)) {
-			(void)parse_backend_kind(val, draft_gpu);
-			continue;
-		}
-		if (match_flag_value(args, i, "--target-gpu", val)) {
-			(void)parse_backend_kind(val, target_gpu);
-			continue;
+		if (missing_val)
+			return false;
+		for (const auto &gf : gpu_flags) {
+			if (match_flag_value(args, i, gf.flag, val, &missing_val)) {
+				if (!parse_backend_kind(val, *gf.choice))
+					return false;
+				if (gf.was_set)
+					*gf.was_set = true;
+				break;
+			}
+			if (missing_val)
+				return false;
 		}
 	}
 

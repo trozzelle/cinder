@@ -788,13 +788,40 @@ void test_cinder_daemon_check_canonical_gpu_parsing()
 	CHECK(!engine_args_require_hip({"--mode", "auto"}));
 	CHECK(engine_args_require_hip({"--mode", "single-hip"}));
 
-	/* Non-canonical "amd" must be rejected just like parse_backend_kind(), not parsed as Hip. */
+	/*
+	 * Non-canonical / invalid GPU values (e.g., "amd") at ANY of the 6 GPU flag positions
+	 * must return false (deferring to engine option validation), even when the other GPU
+	 * slot defaults to or is explicitly set to "hip".
+	 */
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "amd", "--second-gpu", "metal"}));
+	CHECK(!engine_args_require_hip({"--mode", "layer-split", "--first-gpu", "amd"}));
 	CHECK(!engine_args_require_hip(
 		{"--mode", "layer-split", "--first-gpu", "cpu", "--second-gpu", "amd"}));
 	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "hip", "--second-gpu", "amd"}));
+	CHECK(!engine_args_require_hip({"--mode", "expert-split", "--first-gpu", "amd"}));
+	CHECK(!engine_args_require_hip({"--mode", "expert-split", "--second-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "expert-split", "--first-gpu", "metal", "--second-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "prefill-decode", "--prefill-gpu", "amd", "--decode-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
 		{"--mode", "prefill-decode", "--prefill-gpu", "cpu", "--decode-gpu", "amd"}));
 	CHECK(!engine_args_require_hip(
+		{"--mode", "prefill-decode", "--prefill-gpu", "hip", "--decode-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "speculative", "--draft-gpu", "amd", "--target-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
 		{"--mode", "speculative", "--draft-gpu", "cpu", "--target-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "speculative", "--draft-gpu", "hip", "--target-gpu", "amd"}));
+	CHECK(!engine_args_require_hip({"--mode", "single-hip", "--first-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu=amd", "--second-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu=", "--second-gpu", "metal"}));
+	CHECK(!engine_args_require_hip({"--mode", "layer-split", "--first-gpu"}));
 
 	/* Canonical "cuda" must be recognized as Cuda (not ignored & left at Hip default). */
 	CHECK(!engine_args_require_hip(
