@@ -979,7 +979,7 @@ $(ASAN_DIR)/test_engine_scope_steer_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_s
 $(ASAN_DIR)/test_prefix_cache_metal: $(ASAN_OBJ_DIR)/test_mm_test_prefix_cache_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(ASAN_METAL_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_prefix_cache_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(ASAN_METAL_CORE_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
-$(ASAN_DIR)/test_cinder_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_cli.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_doctor.o $(ASAN_OBJ_DIR)/engine_json.o
+$(ASAN_DIR)/test_cinder_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_cli.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_doctor.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_engine_options.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
@@ -990,7 +990,7 @@ $(ASAN_DIR)/test_cinder_scope_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_scope_cl
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -framework Accelerate -lsqlite3 -lpthread -o $@
 
-$(ASAN_DIR)/test_cinder_service_runtime: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_service_runtime.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/engine_json.o
+$(ASAN_DIR)/test_cinder_service_runtime: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_service_runtime.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_engine_options.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
@@ -2968,9 +2968,9 @@ build/cinder: $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) 
 	$(CXX) $(CLI_CXXFLAGS) $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/audio_encode_pcm.o $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o $(MACOS_HEADERPAD_FLAG) -framework Accelerate $(MACOS_IOKIT_LDFLAGS) -lsqlite3 -lpthread -o $@
 	@echo "Built $@"
 
-build/test_cinder_cli: tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o
+build/test_cinder_cli: tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/engine_options.o
 	@mkdir -p build $(TEST_DEP_DIR)
-	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(CLI_CXXFLAGS) tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o -lpthread -o $@
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(CLI_CXXFLAGS) tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/engine_options.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_models_chat: tests/test_cinder_models_chat.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_chat.o $(ENGINE_STORE_OBJS)
@@ -2985,9 +2985,9 @@ build/test_cinder_scope_cli: tests/test_cinder_scope_cli.cpp $(CLI_OBJ_DIR)/cind
 test-cinder-scope-cli: build/test_cinder_scope_cli
 	./build/test_cinder_scope_cli
 
-build/test_cinder_service_runtime: tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(ENGINE_OBJ_DIR)/json.o
+build/test_cinder_service_runtime: tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/engine_options.o
 	@mkdir -p build $(TEST_DEP_DIR)
-	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(CLI_CXXFLAGS) tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(ENGINE_OBJ_DIR)/json.o -lpthread -o $@
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(CLI_CXXFLAGS) tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/engine_options.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_toml: tests/test_cinder_toml.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_toml.o $(CLI_OBJ_DIR)/cinder_router_config.o $(ENGINE_STORE_OBJS)

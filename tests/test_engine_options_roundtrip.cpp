@@ -841,6 +841,27 @@ void test_cinder_daemon_check_canonical_gpu_parsing()
 	CHECK(!engine_args_require_hip(
 		{"--mode", "expert-split", "--first-gpu", "metal", "--second-gpu", "cpu"}));
 
+	/* Option-value boundaries: values belonging to other flags must never be parsed as flags. */
+	CHECK(!engine_args_require_hip(
+		{"--prompt", "--mode", "--first-gpu", "amd", "--mode", "layer-split"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "--prompt", "--first-gpu"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "-p", "--first-gpu"}));
+	CHECK(!engine_args_require_hip({"-p", "--mode", "single-hip"}));
+	CHECK(!engine_args_require_hip({"--model", "--mode", "single-hip"}));
+	CHECK(!engine_args_require_hip({"-m", "--mode", "single-hip"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "-m", "--first-gpu"}));
+	CHECK(!engine_args_require_hip({"--config", "--mode", "single-hip"}));
+	CHECK(!engine_args_require_hip({"-c", "--mode", "single-hip"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "--system", "--first-gpu"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "--scope-dir", "--first-gpu"}));
+	CHECK(engine_args_require_hip(
+		{"--mode", "single-hip", "--tool-call-parser", "--first-gpu"}));
+	CHECK(engine_args_require_hip({"--prompt=--mode", "--mode", "single-hip"}));
+	CHECK(engine_args_require_hip({"--no-hip-graph", "--mode", "single-hip"}));
+	CHECK(!engine_args_require_hip({"--", "--mode", "single-hip"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "--", "--first-gpu"}));
+	CHECK(engine_args_require_hip({"--prompt", "--", "--mode", "single-hip"}));
+
 	std::printf(
 		"  [PASS] cinder_daemon_check canonical GPU parsing matches parse_backend_kind\n");
 }

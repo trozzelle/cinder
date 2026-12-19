@@ -5,6 +5,7 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
 #include "engine_config.h"
+#include "engine_options.h"
 #include "json.h"
 
 #include <cerrno>
@@ -14,6 +15,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sstream>
+#include <string_view>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -39,6 +41,62 @@ bool match_flag_value(const std::vector<std::string> &args, size_t &i, const cha
 	if (a.size() >= flen + 1u && a.compare(0u, flen, flag) == 0 && a[flen] == '=') {
 		val = a.substr(flen + 1u);
 		return true;
+	}
+	return false;
+}
+
+bool option_takes_value(std::string_view flag)
+{
+	if (const cinder::EngineOptionSpec *spec = cinder::find_engine_option_spec(flag))
+		return spec->value_kind != cinder::OptionValueKind::Flag;
+
+	/*
+	 * Non-schema engine frontend and CLI options (engine/main.cpp, engine/serve_main.cpp,
+	 * engine/cli_options.h, and src/cli/ subcommands) that consume a separate following
+	 * argument.
+	 */
+	static constexpr std::string_view kExtraValueFlags[] = {
+		"-m",
+		"-p",
+		"-c",
+		"--config",
+		"--prompt",
+		"--system",
+		"--image",
+		"--video",
+		"--audio-input",
+		"--audio",
+		"--language",
+		"--audio-format",
+		"--output",
+		"--tts",
+		"--tts-file",
+		"--voice",
+		"--instructions",
+		"--ref-audio",
+		"--ref-text",
+		"--tts-format",
+		"--speed",
+		"--temp",
+		"--top-k",
+		"--top-p",
+		"--seed",
+		"--steer",
+		"--scope-dir",
+		"--scope-model",
+		"--calibrate-device",
+		"--max-queue",
+		"--slot-save-path",
+		"--responses-store-max",
+		"--responses-store-mb",
+		"--responses-store-ttl",
+		"--thinking-token-budget",
+		"--tool-call-parser",
+		"--router-config",
+	};
+	for (const std::string_view f : kExtraValueFlags) {
+		if (flag == f)
+			return true;
 	}
 	return false;
 }
@@ -92,6 +150,10 @@ bool engine_args_require_hip(const std::vector<std::string> &args)
 	};
 
 	for (size_t i = 0u; i < args.size(); ++i) {
+		const std::string &a = args[i];
+		if (a == "--")
+			break;
+
 		std::string val;
 		bool missing_val = false;
 		if (match_flag_value(args, i, "--mode", val, &missing_val)) {
@@ -100,16 +162,27 @@ bool engine_args_require_hip(const std::vector<std::string> &args)
 		}
 		if (missing_val)
 			return false;
+
+		bool matched_gpu = false;
 		for (const auto &gf : gpu_flags) {
 			if (match_flag_value(args, i, gf.flag, val, &missing_val)) {
 				if (!parse_backend_kind(val, *gf.choice))
 					return false;
 				if (gf.was_set)
 					*gf.was_set = true;
+				matched_gpu = true;
 				break;
 			}
 			if (missing_val)
 				return false;
+		}
+		if (matched_gpu)
+			continue;
+
+		if (!a.empty() && a[0] == '-' && a.find('=') == std::string::npos &&
+		    option_takes_value(a)) {
+			if (i + 1u < args.size())
+				++i;
 		}
 	}
 
