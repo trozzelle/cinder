@@ -110,7 +110,7 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
 	{"--max-tokens", OptionValueKind::Int, false, "", false},
 	{"--state-format", OptionValueKind::Enum, false, "", false},
 	{"--cached-state-format", OptionValueKind::Enum, false, "", false},
-	{"--kv-pool-tokens", OptionValueKind::Int, false, "", false},
+	{"--kv-pool-tokens", OptionValueKind::Int, false, "", true},
 	{"--wire-f32", OptionValueKind::Flag, false, "", false},
 	{"--force-staged", OptionValueKind::Flag, false, "", false},
 	{"--hip-lib", OptionValueKind::String, false, "", false},

@@ -155,7 +155,7 @@ bool parse_fit_gpu_token(std::string_view val, FitGpuChoice &out)
 	return false;
 }
 
-bool match_arg_value(const std::vector<std::string> &args, size_t &idx, const char *flag,
+bool match_arg_value(const std::vector<std::string> &args, size_t &idx, std::string_view flag,
                      std::string_view &val)
 {
 	if (args[idx] == flag && idx + 1u < args.size()) {
@@ -183,12 +183,33 @@ uint32_t parse_extra_prefill_chunk(const std::vector<std::string> &extra_args,
                                    uint32_t default_chunk)
 {
 	uint32_t prefill_chunk = default_chunk;
+	const EngineOptionSpec *chunk_spec = find_engine_option_spec("--prefill-chunk");
 	for (size_t i = 0u; i < extra_args.size(); ++i) {
 		std::string_view val;
-		if (match_arg_value(extra_args, i, "--prefill-chunk", val))
+		if (chunk_spec && match_arg_value(extra_args, i, chunk_spec->flag, val))
 			(void)parse_positive_u32_token(val, prefill_chunk);
 	}
 	return prefill_chunk;
+}
+
+void parse_router_kv_pool_options(const RouterModelConfig &m, uint32_t &out_kv_pool_tokens,
+                                  bool &out_kv_pool_grow)
+{
+	out_kv_pool_tokens = 0u;
+	out_kv_pool_grow = m.kv_pool_grow.value_or(true);
+	const EngineOptionSpec *tok_spec = find_engine_option_spec("--kv-pool-tokens");
+	const EngineOptionSpec *grow_spec = find_engine_option_spec("--kv-pool-grow");
+	const EngineOptionSpec *no_grow_spec = find_engine_option_spec("--no-kv-pool-grow");
+	for (size_t i = 0u; i < m.extra_args.size(); ++i) {
+		std::string_view val;
+		if (tok_spec && match_arg_value(m.extra_args, i, tok_spec->flag, val)) {
+			(void)parse_option_u32(val, out_kv_pool_tokens);
+		} else if (grow_spec && m.extra_args[i] == grow_spec->flag) {
+			out_kv_pool_grow = true;
+		} else if (no_grow_spec && m.extra_args[i] == no_grow_spec->flag) {
+			out_kv_pool_grow = false;
+		}
+	}
 }
 
 void parse_speculative_extra_args(const std::vector<std::string> &extra_args, bool &has_target,
@@ -400,6 +421,7 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	r.max_batch_size        = m.max_batch_size.value_or(4u);
 	r.kv_type_k             = m.kv_type_k.value_or(KvCacheType::F16);
 	r.kv_type_v             = m.kv_type_v.value_or(KvCacheType::F16);
+	parse_router_kv_pool_options(m, r.kv_pool_tokens, r.kv_pool_grow);
 	r.hip_vram_budget_gb    = static_cast<float>(m.hip_vram_budget_gb.value_or(0.0));
 	r.metal_vram_budget_gb  = static_cast<float>(m.metal_vram_budget_gb.value_or(0.0));
 	r.moe_cache_gb = static_cast<float>(m.moe_cache_gb.value_or(0.0));
@@ -2189,9 +2211,8 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 				return rc;
 		}
 
-		FitRequest base_req{};
-		base_req.kv_type_k = kv_k;
-		base_req.kv_type_v = kv_v;
+		FitRequest base_req = make_fit_request(m, ModelFootprint{}, policy, locked_metal,
+		                                       locked_hip, d2_sized, d2_bytes, d2_kv_bytes);
 		AutoIsqExtraFootprint extras{};
 		extras.external_mmproj_bytes = extra_vision_bytes;
 		extras.lora_delta = m.loras.empty() ? nullptr : &lora_delta;

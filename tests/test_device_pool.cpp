@@ -2752,19 +2752,318 @@ void test_router_prefill_chunk_swa_sizing()
 		c.footprints["mem://swa"] = fp;
 		init_ok(pool, make_config({m_def, m_2048}));
 
+		EngineOptions eo128{};
+		eo128.prefill_chunk = 128u;
+		eo128.max_batch_size = slots;
+		EngineOptions eo2048{};
+		eo2048.prefill_chunk = 2048u;
+		eo2048.max_batch_size = slots;
+		const uint64_t sc128 = estimate_partition_scratch_bytes(
+			swa_cfg, eo128, /*experts_only=*/false, /*has_head=*/true, ctx_len);
+		const uint64_t sc2048 = estimate_partition_scratch_bytes(
+			swa_cfg, eo2048, /*experts_only=*/false, /*has_head=*/true, ctx_len);
+
 		AcquireResult r_def = pool.acquire("swa-def", 1000u);
 		CHECK(r_def.ok());
 		CHECK(r_def.plan.chosen_mode == FitExecMode::SingleMetal);
-		CHECK(r_def.plan.metal_bytes == 4ull * kGiB + s128.total_bytes(ctx_len, slots));
+		CHECK(r_def.plan.metal_bytes ==
+		      4ull * kGiB + s128.total_bytes(ctx_len, slots) + sc128);
 
 		AcquireResult r_2048 = pool.acquire("swa-2048", 2000u);
 		CHECK(r_2048.ok());
 		CHECK(r_2048.plan.chosen_mode == FitExecMode::SingleMetal);
-		CHECK(r_2048.plan.metal_bytes == 4ull * kGiB + s2048.total_bytes(ctx_len, slots));
+		CHECK(r_2048.plan.metal_bytes ==
+		      4ull * kGiB + s2048.total_bytes(ctx_len, slots) + sc2048);
 		CHECK(r_2048.plan.metal_bytes > r_def.plan.metal_bytes);
 	}
 
 	std::printf("  [PASS] router extra_args --prefill-chunk 2048 sizes SWA ring\n");
+}
+
+void test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq()
+{
+	/* 1. Reservation bytes and child-equivalent FitRequest for small/large --kv-pool-tokens and kv_pool_grow. */
+	{
+		ModelFootprint fp = make_footprint(1ull * kGiB, 16u);
+		fp.kv_bytes_per_token = 65536u; /* 64 KiB/tok */
+		fp.runtime_overhead_bytes = 128ull * kMiB;
+
+		FakeCluster c;
+		c.footprints["mem://kv"] = fp;
+		c.hw.hip_available = false;
+		/* Budget: 90% of 1400 MiB = 1260 MiB.
+		 * Weights (1024 MiB) + overhead (128 MiB) = 1152 MiB, leaving 108 MiB for KV.
+		 *  - --kv-pool-tokens 500  -> 512 rows = 32 MiB -> 1184 MiB (fits)
+		 *  - --kv-pool-tokens 2048 -> 2048 rows = 128 MiB -> 1280 MiB (rejects)
+		 *  - omitted (auto, ctx=2048, slots=4) -> 8192 rows = 512 MiB (rejects) */
+		c.hw.metal_working_set_bytes = 1400ull * kMiB;
+
+		auto make_m = [&](const std::string &id, std::vector<std::string> extra,
+		                  std::optional<bool> grow) {
+			RouterModelConfig m;
+			m.id = id;
+			m.model = id;
+			m.model_path = "mem://kv";
+			m.mode_auto = false;
+			m.mode = FitExecMode::SingleMetal;
+			m.context_len = 2048u;
+			m.max_batch_size = 4u;
+			m.kv_pool_grow = grow;
+			m.extra_args = std::move(extra);
+			return m;
+		};
+
+		const RouterModelConfig m_small =
+			make_m("kv-small", {"--kv-pool-tokens", "500"}, false);
+		const RouterModelConfig m_large =
+			make_m("kv-large", {"--kv-pool-tokens", "2048"}, false);
+		const RouterModelConfig m_grow_override = make_m(
+			"kv-override", {"--kv-pool-tokens", "500", "--no-kv-pool-grow"}, true);
+
+		DevicePoolManager pool(c.ops());
+		init_ok(pool, make_config({m_small, m_large, m_grow_override}));
+
+		AcquireResult r_small = pool.acquire("kv-small", 1000u);
+		CHECK(r_small.ok());
+		CHECK(r_small.plan.chosen_mode == FitExecMode::SingleMetal);
+
+		/* Verify exact parity with child-equivalent FitRequest. */
+		FitRequest child_eq{};
+		child_eq.mode_explicit = true;
+		child_eq.explicit_mode = FitExecMode::SingleMetal;
+		child_eq.requested_context_len = 2048u;
+		child_eq.max_batch_size = 4u;
+		child_eq.kv_pool_tokens = 500u;
+		child_eq.kv_pool_grow = false;
+		const FitPlan expected_small = plan_model_fit(fp, c.hw, child_eq);
+		CHECK(expected_small.fits);
+		CHECK(r_small.plan.metal_bytes == expected_small.metal_bytes);
+		CHECK(r_small.plan.metal_bytes ==
+		      fp.total_weight_bytes + fp.runtime_overhead_bytes + 512ull * 65536ull);
+		r_small.lease.release();
+
+		const std::vector<std::string> child_args =
+			build_child_serve_args(m_small, r_small.plan, "/tmp/p.port", "", true);
+		auto has_pair = [&](const std::string &flag, const std::string &val) {
+			for (size_t i = 0u; i + 1u < child_args.size(); ++i) {
+				if (child_args[i] == flag && child_args[i + 1u] == val)
+					return true;
+			}
+			return false;
+		};
+		CHECK(has_pair("--kv-pool-tokens", "500"));
+		CHECK(std::find(child_args.begin(), child_args.end(), "--no-kv-pool-grow") !=
+		      child_args.end());
+
+		AcquireResult r_over = pool.acquire("kv-override", 1500u);
+		CHECK(r_over.ok());
+		CHECK(r_over.plan.metal_bytes == expected_small.metal_bytes);
+		r_over.lease.release();
+
+		AcquireResult r_large = pool.acquire("kv-large", 2000u);
+		CHECK(!r_large.ok());
+	}
+
+	/* 2. Auto-ISQ precision selection respects --kv-pool-tokens and --no-kv-pool-grow. */
+	{
+		char tmpl[] = "/tmp/cinder_pool_kv_isq_XXXXXX";
+		const char *p = ::mkdtemp(tmpl);
+		CHECK(p != nullptr);
+		const std::string root(p);
+		const std::string model_dir = root + "/model";
+		CHECK(::mkdir(model_dir.c_str(), 0755) == 0);
+
+		{
+			std::ofstream cfg_f(model_dir + "/config.json",
+			                    std::ios::binary | std::ios::trunc);
+			cfg_f << R"({"model_type":"qwen3","vocab_size":512,"num_hidden_layers":2,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":8,"num_key_value_heads":8,"head_dim":128,"tie_word_embeddings":false})";
+		}
+		auto write_sf =
+			[](const std::string &path,
+		           const std::vector<std::tuple<std::string, std::string,
+		                                        std::vector<uint64_t>, uint64_t>> &specs) {
+				std::string hdr = "{";
+				uint64_t off = 0u;
+				for (size_t i = 0u; i < specs.size(); ++i) {
+					if (i > 0u)
+						hdr += ",";
+					const auto &[name, dtype, shape, nb] = specs[i];
+					hdr += "\"" + name + "\":{\"dtype\":\"" + dtype +
+				               "\",\"shape\":[";
+					for (size_t j = 0u; j < shape.size(); ++j) {
+						if (j > 0u)
+							hdr += ",";
+						hdr += std::to_string(shape[j]);
+					}
+					hdr += "],\"data_offsets\":[" + std::to_string(off) + "," +
+				               std::to_string(off + nb) + "]}";
+					off += nb;
+				}
+				hdr += "}";
+				while ((hdr.size() % 8u) != 0u)
+					hdr.push_back(' ');
+				const uint64_t hlen = hdr.size();
+				std::ofstream f(path, std::ios::binary | std::ios::trunc);
+				f.write(reinterpret_cast<const char *>(&hlen), 8);
+				f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+				std::vector<uint8_t> zeros(off, 0u);
+				f.write(reinterpret_cast<const char *>(zeros.data()),
+			                static_cast<std::streamsize>(zeros.size()));
+				CHECK(f.good());
+			};
+
+		/* 8 KV heads * 128 head_dim -> 8 KiB/tok across 2 layers.
+		 * Note: k_proj / v_proj = 1024x512, q_proj / o_proj = 1024x512. */
+		std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, uint64_t>>
+			bts = {
+				{"model.embed_tokens.weight",
+		                 "F32",
+		                 {512, 512},
+		                 512ull * 512ull * 4ull},
+				{"model.norm.weight", "F32", {512}, 512ull * 4ull},
+				{"lm_head.weight", "F32", {512, 512}, 512ull * 512ull * 4ull},
+			};
+		for (int l = 0; l < 2; ++l) {
+			const std::string pfx = "model.layers." + std::to_string(l) + ".";
+			bts.push_back(
+				{pfx + "input_layernorm.weight", "F32", {512}, 512ull * 4ull});
+			bts.push_back({pfx + "post_attention_layernorm.weight",
+			               "F32",
+			               {512},
+			               512ull * 4ull});
+			bts.push_back(
+				{pfx + "self_attn.q_norm.weight", "F32", {128}, 128ull * 4ull});
+			bts.push_back(
+				{pfx + "self_attn.k_norm.weight", "F32", {128}, 128ull * 4ull});
+			bts.push_back({pfx + "self_attn.q_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "self_attn.k_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "self_attn.v_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "self_attn.o_proj.weight",
+			               "F32",
+			               {512, 1024},
+			               512ull * 1024ull * 4ull});
+			bts.push_back({pfx + "mlp.gate_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "mlp.up_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "mlp.down_proj.weight",
+			               "F32",
+			               {512, 1024},
+			               512ull * 1024ull * 4ull});
+		}
+		write_sf(model_dir + "/model.safetensors", bts);
+
+		const ChildProcessOps pops = make_posix_child_ops(InstallPaths{}, root);
+		ModelFootprint base_fp;
+		std::string err;
+		CHECK(pops.inspect_model(model_dir, KvCacheType::F16, KvCacheType::F16, base_fp,
+		                         &err) == 0);
+
+		/* Budget fits native weights + small 64-token KV pool (+4 MiB slack),
+		 * but overflows native with 1024-token KV pool (8 MiB) so auto-ISQ picks quantized. */
+		FitRequest base_fit_64{};
+		base_fit_64.mode_explicit = true;
+		base_fit_64.explicit_mode = FitExecMode::SingleMetal;
+		base_fit_64.policy = AutoPolicy::MetalOnly;
+		base_fit_64.requested_context_len = 2048u;
+		base_fit_64.max_batch_size = 4u;
+		base_fit_64.kv_pool_tokens = 64u;
+		base_fit_64.kv_pool_grow = false;
+
+		HardwareProfile wide_hw{};
+		wide_hw.metal_working_set_bytes = 64ull * kGiB;
+		const uint64_t need_64 = plan_model_fit(base_fp, wide_hw, base_fit_64).metal_bytes;
+		const uint64_t target_budget = need_64 + 4ull * kMiB;
+
+		HardwareProfile tight_hw{};
+		tight_hw.hip_available = false;
+		tight_hw.metal_working_set_bytes = (target_budget * 10ull + 8ull) / 9ull;
+
+		RouterModelConfig m;
+		m.id = "kv-isq";
+		m.model = model_dir;
+		m.model_path = model_dir;
+		m.mode_auto = false;
+		m.mode = FitExecMode::SingleMetal;
+		m.context_len = 2048u;
+		m.max_batch_size = 4u;
+		m.kv_pool_grow = false;
+		m.weights = "auto";
+		m.extra_args = {"--kv-pool-tokens", "64"};
+
+		ModelFootprint fp_small{};
+		std::string scheme_small;
+		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u, fp_small,
+		                             scheme_small, &err) == 0);
+		CHECK_STR(scheme_small, "none");
+
+		m.extra_args = {"--kv-pool-tokens", "1024"};
+		ModelFootprint fp_large{};
+		std::string scheme_large;
+		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u, fp_large,
+		                             scheme_large, &err) == 0);
+		CHECK(scheme_large != "none");
+
+		/* Direct resolve_auto_isq_scheme parity check on the larger pool request. */
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(model_dir, st, &err, ModelStoreOpenMode::Metadata) == 0 &&
+		      st);
+		ModelConfig scfg;
+		CHECK(st->parse_model_config(scfg, &err) == 0);
+		FitRequest large_req = base_fit_64;
+		large_req.kv_pool_tokens = 1024u;
+		IsqOptions isq_opts{};
+		isq_opts.is_auto = true;
+		IsqScheme direct_scheme = IsqScheme::None;
+		CHECK(resolve_auto_isq_scheme(*st, scfg, tight_hw, large_req, isq_opts,
+		                              direct_scheme) == 0);
+		CHECK_STR(scheme_large, isq_scheme_name(direct_scheme));
+
+		/* Verify router TOML validation accepts two-token --kv-pool-tokens and rejects invalid/=-form. */
+		const std::string models_dir = root + "/models";
+		CHECK(::mkdir(models_dir.c_str(), 0755) == 0);
+		const std::string toml_path = root + "/router.toml";
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_dir
+			   << "\"\nkv_pool_grow = false\nextra_args = [\"--kv-pool-tokens\", "
+			      "\"64\"]\n";
+		}
+		RouterConfig rcfg;
+		CHECK(load_router_config(toml_path, models_dir, false, rcfg, &err) == 0);
+		CHECK(rcfg.models.size() == 1u);
+		CHECK(rcfg.models[0].kv_pool_grow.has_value() && !*rcfg.models[0].kv_pool_grow);
+
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_dir << "\"\nextra_args = [\"--kv-pool-tokens=64\"]\n";
+		}
+		CHECK(load_router_config(toml_path, models_dir, false, rcfg, &err) == -EINVAL);
+
+		const std::string cmd = "rm -rf '" + root + "'";
+		int rc = std::system(cmd.c_str());
+		(void)rc;
+	}
+
+	std::printf(
+		"  [PASS] router --kv-pool-tokens / --no-kv-pool-grow reservations and auto-ISQ\n");
 }
 
 } /* namespace */
@@ -2809,6 +3108,7 @@ int main(int argc, char **argv)
 	test_lora_per_layer_footprint_and_auto_isq();
 	test_router_drafter_sizing_matches_geometry();
 	test_router_prefill_chunk_swa_sizing();
+	test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }

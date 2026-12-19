@@ -630,6 +630,15 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 						"' in 'extra_args' (expected an integer >= 0)");
 			}
 			++i;
+		} else if (a == "--kv-pool-tokens") {
+			uint32_t tokens = 0u;
+			if (!parse_option_u32(out[i + 1u], tokens)) {
+				return d.fail(
+					v->line,
+					"invalid --kv-pool-tokens value '" + out[i + 1u] +
+						"' in 'extra_args' (expected an integer >= 0)");
+			}
+			++i;
 		}
 	}
 	return 0;

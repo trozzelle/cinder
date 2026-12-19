@@ -960,8 +960,21 @@ int resolve_auto_isq_scheme(const ModelStore &raw_store, const ModelConfig &cfg,
 	                                    ? extras->external_mmproj_bytes
 	                                    : extra_vision_bytes;
 	const ModelFootprint *lora_delta = extras ? extras->lora_delta : nullptr;
+	const bool has_extras = (ext_vision > 0u) || (lora_delta != nullptr);
+	const bool preserve_base_fp = (out_fp != nullptr) && has_extras;
 	auto make_req = [&](const ModelFootprint &fp) -> FitRequest {
 		return (extras && extras->build_request) ? extras->build_request(fp) : base_req;
+	};
+	auto eval_footprint = [&](ModelFootprint &base_fp) -> FitPlan {
+		if (!has_extras)
+			return plan_model_fit(base_fp, hw, make_req(base_fp));
+		if (preserve_base_fp) {
+			ModelFootprint test_fp = base_fp;
+			apply_auto_isq_extras(test_fp, ext_vision, lora_delta);
+			return plan_model_fit(test_fp, hw, make_req(test_fp));
+		}
+		apply_auto_isq_extras(base_fp, ext_vision, lora_delta);
+		return plan_model_fit(base_fp, hw, make_req(base_fp));
 	};
 
 	/* Evaluate native precision first: if it already fits, zero quantization needed. */
@@ -970,9 +983,7 @@ int resolve_auto_isq_scheme(const ModelStore &raw_store, const ModelConfig &cfg,
 	                                       base_req.kv_type_v, fp_none, live_state_format);
 	if (rc != 0)
 		return rc;
-	ModelFootprint test_none = fp_none;
-	apply_auto_isq_extras(test_none, ext_vision, lora_delta);
-	FitPlan plan_none = plan_model_fit(test_none, hw, make_req(test_none));
+	FitPlan plan_none = eval_footprint(fp_none);
 	if (plan_none.fits) {
 		if (out_plan)
 			*out_plan = std::move(plan_none);
@@ -1007,10 +1018,7 @@ int resolve_auto_isq_scheme(const ModelStore &raw_store, const ModelConfig &cfg,
 		                                   base_req.kv_type_v, fp, live_state_format);
 		if (rc != 0)
 			return rc;
-		ModelFootprint test_fp = fp;
-		apply_auto_isq_extras(test_fp, ext_vision, lora_delta);
-		FitPlan plan = plan_model_fit(test_fp, hw, make_req(test_fp));
-		last_plan = plan;
+		FitPlan plan = eval_footprint(fp);
 		last_scheme = cand;
 		if (plan.fits) {
 			out_scheme = cand;
@@ -1020,7 +1028,9 @@ int resolve_auto_isq_scheme(const ModelStore &raw_store, const ModelConfig &cfg,
 				*out_fp = std::move(fp);
 			return 0;
 		}
-		last_fp = std::move(fp);
+		last_plan = std::move(plan);
+		if (out_fp)
+			last_fp = std::move(fp);
 	}
 
 	/* Nothing fit; return the lowest-footprint eligible scheme (or None if already quantized). */

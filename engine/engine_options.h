@@ -9,7 +9,10 @@
 
 #include "kv_block_pool.h"
 
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
@@ -391,6 +394,20 @@ inline bool is_canonical_kv_type(std::string_view s)
 {
 	KvCacheType unused{};
 	return parse_kv_cache_type(s, unused);
+}
+
+inline bool parse_option_u32(std::string_view s, uint32_t &out)
+{
+	if (s.empty() || !std::isdigit(static_cast<unsigned char>(s.front())))
+		return false;
+	std::string buf(s);
+	char *end = nullptr;
+	errno = 0;
+	const unsigned long v = std::strtoul(buf.c_str(), &end, 10);
+	if (errno != 0 || end == buf.c_str() || *end != '\0' || v > 0xFFFFFFFFul)
+		return false;
+	out = static_cast<uint32_t>(v);
+	return true;
 }
 
 } /* namespace cinder */
