@@ -1797,6 +1797,49 @@ int open_drafter_store(const std::string &path,
  * selected like the engine loader (blk.<n_layers>.*, or blk.0.* in an MTP-only checkpoint, plus nextn.* / mtp.*),
  * its own embedding, head and runtime overhead, and a one-slot FP16 MTP KV cache (+ GLM-5 DSA indexer rows).
  */
+/* Extra resident bytes beyond stored tensor size when an MLA MTP layer materializes dense kv_b. */
+uint64_t mtp_mla_kvb_resident_delta(const ModelStore &store, const ModelConfig &cfg,
+                                    bool fp32_resident, uint64_t *out_stored = nullptr,
+                                    uint64_t *out_dense = nullptr)
+{
+	if (out_stored)
+		*out_stored = 0u;
+	if (out_dense)
+		*out_dense = 0u;
+	if (!cfg.uses_mla())
+		return 0u;
+	uint32_t mtp_l = cfg.mtp_layer_idx();
+	if (!store.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight") &&
+	    store.find_tensor("blk.0.nextn.eh_proj.weight")) {
+		mtp_l = 0u;
+	}
+	const std::string blk_pfx = "blk." + std::to_string(mtp_l) + ".";
+	const bool blk_has_attn = store.find_tensor(blk_pfx + "attn_q.weight") != nullptr ||
+	                          store.find_tensor(blk_pfx + "attn_kv_a_mqa.weight") != nullptr;
+	const std::string layer_pfx = blk_has_attn ? blk_pfx : std::string("nextn.");
+	uint64_t stored = 0u;
+	bool has_kvb = false;
+	if (const TensorView *kvb = store.find_tensor(layer_pfx + "attn_kv_b.weight")) {
+		stored = kvb->total_nbytes();
+		has_kvb = true;
+	} else {
+		const TensorView *kb = store.find_tensor(layer_pfx + "attn_k_b.weight");
+		const TensorView *vb = store.find_tensor(layer_pfx + "attn_v_b.weight");
+		if (kb && vb) {
+			stored = kb->total_nbytes() + vb->total_nbytes();
+			has_kvb = true;
+		}
+	}
+	if (!has_kvb)
+		return 0u;
+	const uint64_t dense = estimate_mtp_mla_dense_kvb_bytes(cfg, fp32_resident);
+	if (out_stored)
+		*out_stored = stored;
+	if (out_dense)
+		*out_dense = dense;
+	return (dense > stored) ? (dense - stored) : 0u;
+}
+
 void describe_mtp_drafter(const EngineOptions &o, const ModelStore &store, const ModelConfig &cfg,
                           FitRequest &req)
 {
@@ -1820,27 +1863,12 @@ void describe_mtp_drafter(const EngineOptions &o, const ModelStore &store, const
 			weights += tv.total_nbytes();
 		}
 	});
-	if (cfg.uses_mla()) {
-		const std::string layer_pfx = blk_has_attn ? blk_pfx : std::string("nextn.");
-		uint64_t stored = 0u;
-		bool has_kvb = false;
-		if (const TensorView *kvb = store.find_tensor(layer_pfx + "attn_kv_b.weight")) {
-			stored = kvb->total_nbytes();
-			has_kvb = true;
-		} else {
-			const TensorView *kb = store.find_tensor(layer_pfx + "attn_k_b.weight");
-			const TensorView *vb = store.find_tensor(layer_pfx + "attn_v_b.weight");
-			if (kb && vb) {
-				stored = kb->total_nbytes() + vb->total_nbytes();
-				has_kvb = true;
-			}
-		}
-		if (has_kvb) {
-			const uint64_t dense = estimate_mtp_mla_dense_kvb_bytes(
-				cfg, /*fp32_resident=*/o.draft_gpu == GpuChoice::Hip);
-			weights = weights - std::min(weights, stored) + dense;
-		}
-	}
+	uint64_t stored_kvb = 0u, dense_kvb = 0u;
+	(void)mtp_mla_kvb_resident_delta(store, cfg,
+	                                 /*fp32_resident=*/o.draft_gpu == GpuChoice::Hip,
+	                                 &stored_kvb, &dense_kvb);
+	if (dense_kvb > 0u)
+		weights = weights - std::min(weights, stored_kvb) + dense_kvb;
 
 	const MtpStateGeometry mtp_geom = estimate_mtp_state_geometry(cfg);
 	EngineOptions draft_opts{};
@@ -1915,9 +1943,16 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 			 * FP16 MTP KV cache (+ GLM-5 DSA indexer rows when present). */
 			if (o.draft_gpu == o.target_gpu) {
 				const MtpStateGeometry mtp_geom = estimate_mtp_state_geometry(cfg);
+				const uint64_t kvb_delta =
+					(store != nullptr)
+						? mtp_mla_kvb_resident_delta(
+							  *store, cfg,
+							  /*fp32_resident=*/o.draft_gpu ==
+								  GpuChoice::Hip)
+						: 0u;
 				req.spec_draft_sized = true;
 				req.spec_draft_kv_paged = false;
-				req.spec_draft_fixed_bytes = mtp_geom.fixed_tail_bytes;
+				req.spec_draft_fixed_bytes = mtp_geom.fixed_tail_bytes + kvb_delta;
 				req.spec_draft_kv_bytes_per_token = mtp_geom.kv_bytes_per_token;
 			} else if (store != nullptr) {
 				describe_mtp_drafter(o, *store, cfg, req);
@@ -1951,7 +1986,9 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 		draft_opts.matmul_path = o.matmul_path;
 		const uint32_t draft_ctx =
 			(o.context_len > 0u)
-				? o.context_len
+				? (draft_cfg.max_seq_len > 0u
+		                           ? std::min(o.context_len, draft_cfg.max_seq_len)
+		                           : o.context_len)
 				: (draft_cfg.max_seq_len > 0u
 		                           ? std::min(draft_cfg.max_seq_len, kDefaultAutoContextCap)
 		                           : 4096u);
