@@ -14,6 +14,7 @@
  *   - Canonical enum string table round-trips for KV types, execution modes, and auto policies.
  */
 
+#include "cli/cinder_daemon_check.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router_config.h"
 #include "cli_options.h"
@@ -778,6 +779,93 @@ void test_router_to_child_argv_roundtrip()
 	            cases.size());
 }
 
+void test_cinder_daemon_check_canonical_gpu_parsing()
+{
+	/* Default is single-metal (does not require macrdnad). */
+	CHECK(!engine_args_require_hip({}));
+	CHECK(!engine_args_require_hip({"--mode", "single-metal"}));
+	CHECK(!engine_args_require_hip({"--mode", "single-cpu"}));
+	CHECK(!engine_args_require_hip({"--mode", "auto"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip"}));
+
+	/*
+	 * Non-canonical / invalid GPU values (e.g., "amd") at ANY of the 6 GPU flag positions
+	 * must return false (deferring to engine option validation), even when the other GPU
+	 * slot defaults to or is explicitly set to "hip".
+	 */
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "amd", "--second-gpu", "metal"}));
+	CHECK(!engine_args_require_hip({"--mode", "layer-split", "--first-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "cpu", "--second-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "hip", "--second-gpu", "amd"}));
+	CHECK(!engine_args_require_hip({"--mode", "expert-split", "--first-gpu", "amd"}));
+	CHECK(!engine_args_require_hip({"--mode", "expert-split", "--second-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "expert-split", "--first-gpu", "metal", "--second-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "prefill-decode", "--prefill-gpu", "amd", "--decode-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "prefill-decode", "--prefill-gpu", "cpu", "--decode-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "prefill-decode", "--prefill-gpu", "hip", "--decode-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "speculative", "--draft-gpu", "amd", "--target-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "speculative", "--draft-gpu", "cpu", "--target-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "speculative", "--draft-gpu", "hip", "--target-gpu", "amd"}));
+	CHECK(!engine_args_require_hip({"--mode", "single-hip", "--first-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu=amd", "--second-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu=", "--second-gpu", "metal"}));
+	CHECK(!engine_args_require_hip({"--mode", "layer-split", "--first-gpu"}));
+
+	/* Canonical "cuda" must be recognized as Cuda (not ignored & left at Hip default). */
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "cuda", "--second-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "prefill-decode", "--prefill-gpu", "cuda", "--decode-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "speculative", "--draft-gpu", "cuda", "--target-gpu", "metal"}));
+
+	/* Canonical "hip" and "r9700" require macrdnad across multi-GPU modes. */
+	CHECK(engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "r9700", "--second-gpu", "metal"}));
+	CHECK(engine_args_require_hip(
+		{"--mode", "expert-split", "--first-gpu", "metal", "--second-gpu", "hip"}));
+	CHECK(engine_args_require_hip(
+		{"--mode", "expert-split"})); /* default: Metal primary + Hip secondary */
+	CHECK(!engine_args_require_hip(
+		{"--mode", "expert-split", "--first-gpu", "metal", "--second-gpu", "cpu"}));
+
+	/* Option-value boundaries: values belonging to other flags must never be parsed as flags. */
+	CHECK(!engine_args_require_hip(
+		{"--prompt", "--mode", "--first-gpu", "amd", "--mode", "layer-split"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "--prompt", "--first-gpu"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "-p", "--first-gpu"}));
+	CHECK(!engine_args_require_hip({"-p", "--mode", "single-hip"}));
+	CHECK(!engine_args_require_hip({"--model", "--mode", "single-hip"}));
+	CHECK(!engine_args_require_hip({"-m", "--mode", "single-hip"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "-m", "--first-gpu"}));
+	CHECK(!engine_args_require_hip({"--config", "--mode", "single-hip"}));
+	CHECK(!engine_args_require_hip({"-c", "--mode", "single-hip"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "--system", "--first-gpu"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "--scope-dir", "--first-gpu"}));
+	CHECK(engine_args_require_hip(
+		{"--mode", "single-hip", "--tool-call-parser", "--first-gpu"}));
+	CHECK(engine_args_require_hip({"--prompt=--mode", "--mode", "single-hip"}));
+	CHECK(engine_args_require_hip({"--no-hip-graph", "--mode", "single-hip"}));
+	CHECK(!engine_args_require_hip({"--", "--mode", "single-hip"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip", "--", "--first-gpu"}));
+	CHECK(engine_args_require_hip({"--prompt", "--", "--mode", "single-hip"}));
+
+	std::printf(
+		"  [PASS] cinder_daemon_check canonical GPU parsing matches parse_backend_kind\n");
+}
+
 } /* namespace */
 
 int main()
@@ -787,6 +875,7 @@ int main()
 	test_router_reserved_extra_args_rejected();
 	test_canonical_enum_roundtrips();
 	test_router_to_child_argv_roundtrip();
+	test_cinder_daemon_check_canonical_gpu_parsing();
 	std::printf("All engine_options round-trip tests passed.\n");
 	return 0;
 }

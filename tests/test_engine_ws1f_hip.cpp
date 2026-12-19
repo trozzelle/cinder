@@ -16,14 +16,18 @@
  */
 
 #include "backend.h"
+#include "backend_hip.h"
 #include "gguf.h"
 #include "hf_config.h"
 #include "json.h"
 #include "mock_hip.h"
 #include "model_config.h"
 #include "model_store.h"
+#include "model_weight_manifest.h"
 #include "quant_encode.h"
+#include "quant_exl3.h"
 #include "quant_format.h"
+#include "quant_fp4.h"
 #include "scope_types.h"
 #include "scheduler.h"
 
@@ -1733,6 +1737,531 @@ void run_mock(const std::string &lib, const std::string &hsaco_in)
 	std::printf("--- mock %s ---\n", v6.name);
 	mock_layer_split(mc, v6);
 	mock_engine_modes(mc, v6.path);
+
+	/* Empty & reversed ExpertSlice regression checks for upload_expert_slice */
+	{
+		class SynthMoeStore final : public ModelStore
+		{
+		public:
+			ModelConfig cfg;
+			std::vector<std::pair<std::string, TensorView>> tensors;
+			std::vector<uint8_t> router_bytes;
+			std::vector<uint8_t> exp_gate_bytes;
+			std::vector<uint8_t> exp_up_bytes;
+			std::vector<uint8_t> exp_down_bytes;
+			std::vector<uint8_t> fp8_gu_scales;
+			std::vector<uint8_t> fp8_dn_scales;
+
+			void rebuild_ggml(uint32_t d, uint32_t d_ff, uint32_t n_exp)
+			{
+				cfg = ModelConfig{};
+				cfg.arch = ArchKind::Mistral;
+				cfg.n_layers = 1u;
+				cfg.d_model = d;
+				cfg.n_heads = 2u;
+				cfg.n_kv_heads = 2u;
+				cfg.head_dim = d / 2u;
+				cfg.d_ff = d_ff;
+				cfg.d_ff_expert = d_ff;
+				cfg.n_experts = n_exp;
+				cfg.n_experts_used = 2u;
+				cfg.vocab_size = 32u;
+				cfg.max_seq_len = 64u;
+				cfg.rms_eps = 1e-6f;
+				cfg.rope_theta = 10000.0f;
+
+				router_bytes.assign(
+					static_cast<size_t>(n_exp) * d * sizeof(uint16_t), 0u);
+				const size_t gu_rb = static_cast<size_t>(d) * sizeof(uint16_t);
+				const size_t dn_rb = static_cast<size_t>(d_ff) * sizeof(uint16_t);
+				exp_gate_bytes.assign(static_cast<size_t>(n_exp) * d_ff * gu_rb,
+				                      0u);
+				exp_up_bytes.assign(static_cast<size_t>(n_exp) * d_ff * gu_rb, 0u);
+				exp_down_bytes.assign(static_cast<size_t>(n_exp) * d * dn_rb, 0u);
+
+				tensors.clear();
+				auto add = [&](const std::string &name,
+				               std::initializer_list<uint64_t> dims,
+				               const std::vector<uint8_t> &buf) {
+					TensorView tv{};
+					tv.name = name;
+					tv.type = GgmlType::F16;
+					tv.format = WeightFormat::GgmlBlock;
+					tv.ndims = static_cast<uint32_t>(dims.size());
+					uint32_t idx = 0u;
+					for (uint64_t v : dims)
+						tv.dims[idx++] = v;
+					tv.data = buf.data();
+					tv.nbytes = buf.size();
+					tensors.emplace_back(name, tv);
+				};
+				add("blk.0.ffn_gate_inp.weight", {d, n_exp}, router_bytes);
+				add("blk.0.ffn_gate_exps.weight", {d, d_ff, n_exp}, exp_gate_bytes);
+				add("blk.0.ffn_up_exps.weight", {d, d_ff, n_exp}, exp_up_bytes);
+				add("blk.0.ffn_down_exps.weight", {d_ff, d, n_exp}, exp_down_bytes);
+			}
+
+			void rebuild_fp8_unstrided(uint32_t d, uint32_t d_ff, uint32_t n_exp)
+			{
+				rebuild_ggml(d, d_ff, n_exp);
+				exp_gate_bytes.assign(static_cast<size_t>(n_exp) * d_ff * d, 0u);
+				exp_up_bytes.assign(static_cast<size_t>(n_exp) * d_ff * d, 0u);
+				exp_down_bytes.assign(static_cast<size_t>(n_exp) * d * d_ff, 0u);
+				/* 128x128 block scales (1x1 per expert for d=128, d_ff=128). */
+				const size_t sr_gu = (d_ff + 127u) / 128u;
+				const size_t sk_gu = (d + 127u) / 128u;
+				const size_t sr_dn = (d + 127u) / 128u;
+				const size_t sk_dn = (d_ff + 127u) / 128u;
+				fp8_gu_scales.assign(static_cast<size_t>(n_exp) * sr_gu * sk_gu *
+				                             sizeof(float),
+				                     0u);
+				fp8_dn_scales.assign(static_cast<size_t>(n_exp) * sr_dn * sk_dn *
+				                             sizeof(float),
+				                     0u);
+
+				tensors.erase(tensors.begin() + 1, tensors.end());
+				auto add_fp8 = [&](const std::string &name, uint64_t K, uint64_t R,
+				                   const std::vector<uint8_t> &wbuf,
+				                   const std::vector<uint8_t> &sbuf, size_t sk) {
+					TensorView tv{};
+					tv.name = name;
+					tv.type = GgmlType::Unknown;
+					tv.format = WeightFormat::Fp8Block2D;
+					tv.ndims = 3u;
+					tv.dims[0] = K;
+					tv.dims[1] = R;
+					tv.dims[2] = n_exp;
+					tv.data = wbuf.data();
+					tv.nbytes = wbuf.size();
+					tv.bundle.format = WeightFormat::Fp8Block2D;
+					tv.bundle.ggml_type = GgmlType::Unknown;
+					tv.bundle.bits = 8u;
+					tv.bundle.materialized = true;
+					tv.bundle.n_planes = 2u;
+					tv.bundle.planes[0].data = wbuf.data();
+					tv.bundle.planes[0].nbytes = wbuf.size();
+					tv.bundle.planes[0].dtype = PlaneDtype::F8E4M3;
+					tv.bundle.planes[0].layout = PlaneLayout::RowMajor;
+					tv.bundle.planes[0].row_bytes = static_cast<uint32_t>(K);
+					tv.bundle.planes[0].expert_stride =
+						0u; /* derived by upload_expert_slice */
+					tv.bundle.planes[1].data = sbuf.data();
+					tv.bundle.planes[1].nbytes = sbuf.size();
+					tv.bundle.planes[1].dtype = PlaneDtype::F32;
+					tv.bundle.planes[1].layout = PlaneLayout::Tiled2D;
+					tv.bundle.planes[1].row_bytes =
+						static_cast<uint32_t>(sk * sizeof(float));
+					tv.bundle.planes[1].tile_r = 128u;
+					tv.bundle.planes[1].tile_k = 128u;
+					tv.bundle.planes[1].expert_stride =
+						0u; /* derived by upload_expert_slice */
+					tensors.emplace_back(name, tv);
+				};
+				add_fp8("blk.0.ffn_gate_exps.weight", d, d_ff, exp_gate_bytes,
+				        fp8_gu_scales, sk_gu);
+				add_fp8("blk.0.ffn_up_exps.weight", d, d_ff, exp_up_bytes,
+				        fp8_gu_scales, sk_gu);
+				add_fp8("blk.0.ffn_down_exps.weight", d_ff, d, exp_down_bytes,
+				        fp8_dn_scales, sk_dn);
+			}
+
+			bool is_open() const override
+			{
+				return true;
+			}
+			size_t file_size() const override
+			{
+				return 4096u;
+			}
+			size_t shard_count() const override
+			{
+				return 1u;
+			}
+			const TensorView *find_tensor(const std::string &name) const override
+			{
+				for (const auto &kv : tensors) {
+					if (kv.first == name)
+						return &kv.second;
+				}
+				return nullptr;
+			}
+			void for_each_tensor(
+				const std::function<void(const std::string &, const TensorView &)>
+					&fn) const override
+			{
+				for (const auto &kv : tensors)
+					fn(kv.first, kv.second);
+			}
+			int parse_model_config(ModelConfig &out, std::string *) const override
+			{
+				out = cfg;
+				return 0;
+			}
+			int load_tokenizer(Tokenizer &, std::string *) const override
+			{
+				return 0;
+			}
+			int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
+			                       const uint8_t **out_ptr, size_t *out_nbytes,
+			                       std::string *) const override
+			{
+				*out_ptr = tv.data;
+				*out_nbytes = tv.nbytes;
+				return 0;
+			}
+		};
+
+		mc.reset_state();
+		SynthMoeStore moe_store;
+		moe_store.rebuild_ggml(/*d=*/16u, /*d_ff=*/32u, /*n_exp=*/4u);
+		auto hip = create_hip_backend(mc.lib, mc.hsaco);
+		CHECK(hip != nullptr, "empty-slice regression: create_hip_backend");
+		if (hip) {
+			/* Valid empty slice exp_start == exp_end == 4 on GGML: succeeds with zero allocations or H2D copies. */
+			ExpertSlice empty_es{};
+			empty_es.exp_start = 4u;
+			empty_es.exp_end = 4u;
+			empty_es.experts_only = true;
+			const mock_hip_state *mst = mc.get_state();
+			const int base_allocs = mst->active_allocs;
+			const int base_mallocs = mst->malloc_count;
+			const int base_h2d_cnt = mst->h2d_memcpy_count;
+			const size_t base_h2d_bytes = mst->h2d_memcpy_bytes;
+			CHECK(hip->load_model(moe_store, moe_store.cfg, 0u, 1u, false, false,
+			                      empty_es) == 0,
+			      "empty-slice exp_start=4,exp_end=4 succeeds on GGML");
+			CHECK(mst->active_allocs == base_allocs &&
+			              mst->malloc_count == base_mallocs &&
+			              mst->h2d_memcpy_count == base_h2d_cnt &&
+			              mst->h2d_memcpy_bytes == base_h2d_bytes,
+			      "empty-slice performs zero device allocations or H2D copies on GGML");
+
+			/* Reversed intervals [3, 1) and out-of-range [5, 4) -> -EINVAL (manifest & backend). */
+			ExpertSlice rev_es{};
+			rev_es.exp_start = 3u;
+			rev_es.exp_end = 1u;
+			rev_es.experts_only = true;
+			CHECK(hip->load_model(moe_store, moe_store.cfg, 0u, 1u, false, false,
+			                      rev_es) == -EINVAL,
+			      "reversed expert interval [3, 1) returns -EINVAL");
+
+			ExpertSlice rev_oob_es{};
+			rev_oob_es.exp_start = 5u;
+			rev_oob_es.exp_end = 4u;
+			rev_oob_es.experts_only = true;
+			ModelWeightManifest rev_mf{};
+			CHECK(resolve_model_weights(
+				      moe_store, moe_store.cfg,
+				      WeightLoadPlan{0u, 1u, false, false, rev_oob_es},
+				      rev_mf) == -EINVAL,
+			      "out-of-range reversed expert interval [5, 4) fails before clamping");
+			CHECK(hip->load_model(moe_store, moe_store.cfg, 0u, 1u, false, false,
+			                      rev_oob_es) == -EINVAL,
+			      "out-of-range reversed expert interval [5, 4) returns -EINVAL");
+
+			/* Valid empty slice exp_start == exp_end == 2 on 2-plane FP8 with unstrided planes (expert_stride==0). */
+			moe_store.rebuild_fp8_unstrided(/*d=*/128u, /*d_ff=*/128u, /*n_exp=*/4u);
+			ExpertSlice mid_empty{};
+			mid_empty.exp_start = 2u;
+			mid_empty.exp_end = 2u;
+			mid_empty.experts_only = true;
+			const int fp8_base_allocs = mst->active_allocs;
+			const int fp8_base_mallocs = mst->malloc_count;
+			const int fp8_base_h2d_cnt = mst->h2d_memcpy_count;
+			const size_t fp8_base_h2d_bytes = mst->h2d_memcpy_bytes;
+			CHECK(hip->load_model(moe_store, moe_store.cfg, 0u, 1u, false, false,
+			                      mid_empty) == 0,
+			      "empty-slice exp_start=2,exp_end=2 succeeds on unstrided FP8");
+			CHECK(mst->active_allocs == fp8_base_allocs &&
+			              mst->malloc_count == fp8_base_mallocs &&
+			              mst->h2d_memcpy_count == fp8_base_h2d_cnt &&
+			              mst->h2d_memcpy_bytes == fp8_base_h2d_bytes,
+			      "empty-slice performs zero device allocations or H2D copies on FP8");
+
+			/* Direct HIP-layer empty-slice metadata derivation & interval checks (backend_hip.h). */
+			const TensorView *fp8_gate =
+				moe_store.find_tensor("blk.0.ffn_gate_exps.weight");
+			CHECK(fp8_gate != nullptr, "FP8 gate_exps fixture present");
+			if (fp8_gate) {
+				HipExpertWeight ew{};
+				CHECK(derive_hip_empty_expert_slice(*fp8_gate, 2u, 2u, ew) == 0,
+				      "derive_hip_empty_expert_slice succeeds for FP8 [2, 2)");
+				CHECK(ew.n_local == 0u && ew.n_planes == 2u &&
+				              ew.bufs[0] == nullptr && ew.bufs[1] == nullptr &&
+				              ew.expert_stride[0] == 16384u &&
+				              ew.expert_stride[1] == 4u,
+				      "FP8 empty slice derives expert_stride = {16384, 4}");
+
+				CHECK(derive_hip_empty_expert_slice(*fp8_gate, 3u, 1u, ew) ==
+				              -EINVAL,
+				      "HIP layer rejects reversed [3, 1) with -EINVAL");
+				CHECK(derive_hip_empty_expert_slice(*fp8_gate, 5u, 4u, ew) ==
+				              -EINVAL,
+				      "HIP layer rejects out-of-range reversed [5, 4) with "
+				      "-EINVAL");
+				CHECK(derive_hip_empty_expert_slice(*fp8_gate, 5u, 5u, ew) ==
+				              -EINVAL,
+				      "HIP layer rejects out-of-range empty [5, 5) with -EINVAL");
+				CHECK(derive_hip_empty_expert_slice(*fp8_gate, 1u, 2u, ew) ==
+				              -EINVAL,
+				      "HIP layer empty helper rejects non-empty [1, 2) with "
+				      "-EINVAL");
+			}
+
+			auto make_plane = [](const uint8_t *data, size_t nbytes, uint32_t row_bytes,
+			                     PlaneDtype dtype, PlaneLayout layout,
+			                     uint16_t tile_r = 1u, uint16_t tile_k = 1u,
+			                     uint64_t expert_stride = 0u) {
+				WeightPlane wp{};
+				wp.data = data;
+				wp.nbytes = nbytes;
+				wp.row_bytes = row_bytes;
+				wp.expert_stride = expert_stride;
+				wp.dtype = dtype;
+				wp.layout = layout;
+				wp.tile_r = tile_r;
+				wp.tile_k = tile_k;
+				wp.tile_row_phase = 0u;
+				return wp;
+			};
+
+			/* FP8 with shared InputVec scale (expert_stride == 0 stays 0) & OutputVec scale. */
+			{
+				const uint32_t d = 128u, r = 128u, n_exp = 4u;
+				std::vector<uint8_t> wbuf(static_cast<size_t>(n_exp) * r * d, 0u);
+				std::vector<uint8_t> s_in(sizeof(float), 0u);
+				TensorView tv_in{};
+				tv_in.name = "fp8.inputvec";
+				tv_in.type = GgmlType::Unknown;
+				tv_in.format = WeightFormat::Fp8Block2D;
+				tv_in.ndims = 3u;
+				tv_in.dims[0] = d;
+				tv_in.dims[1] = r;
+				tv_in.dims[2] = n_exp;
+				tv_in.data = wbuf.data();
+				tv_in.nbytes = wbuf.size();
+				tv_in.bundle.format = WeightFormat::Fp8Block2D;
+				tv_in.bundle.ggml_type = GgmlType::Unknown;
+				tv_in.bundle.bits = 8u;
+				tv_in.bundle.materialized = true;
+				tv_in.bundle.n_planes = 2u;
+				tv_in.bundle.planes[0] =
+					make_plane(wbuf.data(), wbuf.size(), d, PlaneDtype::F8E4M3,
+				                   PlaneLayout::RowMajor);
+				tv_in.bundle.planes[1] =
+					make_plane(s_in.data(), s_in.size(), 0u, PlaneDtype::F32,
+				                   PlaneLayout::InputVec);
+				HipExpertWeight ew_in{};
+				CHECK(derive_hip_empty_expert_slice(tv_in, 4u, 4u, ew_in) == 0,
+				      "FP8 InputVec empty slice succeeds");
+				CHECK(ew_in.expert_stride[0] == 16384u &&
+				              ew_in.expert_stride[1] == 0u,
+				      "FP8 shared InputVec auxiliary stride remains 0");
+
+				std::vector<uint8_t> s_out(
+					static_cast<size_t>(n_exp) * r * sizeof(float), 0u);
+				TensorView tv_out = tv_in;
+				tv_out.bundle.planes[1] =
+					make_plane(s_out.data(), s_out.size(), sizeof(float),
+				                   PlaneDtype::F32, PlaneLayout::OutputVec);
+				HipExpertWeight ew_out{};
+				CHECK(derive_hip_empty_expert_slice(tv_out, 2u, 2u, ew_out) == 0,
+				      "FP8 OutputVec empty slice succeeds");
+				CHECK(ew_out.expert_stride[0] == 16384u &&
+				              ew_out.expert_stride[1] == 512u,
+				      "FP8 per-expert OutputVec derives stride 512");
+			}
+
+			/* GGUF Q4_0 (1-plane and 2-plane with shared InputVec global scale). */
+			{
+				const uint32_t d = 128u, r = 128u, n_exp = 4u;
+				const size_t rb = ggml_row_nbytes(GgmlType::Q4_0, d); /* 72 */
+				std::vector<uint8_t> qbuf(static_cast<size_t>(n_exp) * r * rb, 0u);
+				TensorView tv_q4{};
+				tv_q4.name = "ggml.q4_0";
+				tv_q4.type = GgmlType::Q4_0;
+				tv_q4.format = WeightFormat::GgmlBlock;
+				tv_q4.ndims = 3u;
+				tv_q4.dims[0] = d;
+				tv_q4.dims[1] = r;
+				tv_q4.dims[2] = n_exp;
+				tv_q4.data = qbuf.data();
+				tv_q4.nbytes = qbuf.size();
+				HipExpertWeight ew_q4{};
+				CHECK(derive_hip_empty_expert_slice(tv_q4, 1u, 1u, ew_q4) == 0,
+				      "GGUF Q4_0 empty slice succeeds");
+				CHECK(ew_q4.type == GgmlType::Q4_0 && ew_q4.n_planes == 1u &&
+				              ew_q4.expert_stride[0] == 9216u,
+				      "GGUF Q4_0 empty slice derives expert_stride = 9216");
+
+				float gs = 1.0f;
+				TensorView tv_q4_gs = tv_q4;
+				tv_q4_gs.bundle.format = WeightFormat::GgmlBlock;
+				tv_q4_gs.bundle.ggml_type = GgmlType::Q4_0;
+				tv_q4_gs.bundle.format_flags = kGgmlFlagHasGlobalScale;
+				tv_q4_gs.bundle.materialized = true;
+				tv_q4_gs.bundle.n_planes = 2u;
+				tv_q4_gs.bundle.planes[0] = make_plane(
+					qbuf.data(), qbuf.size(), static_cast<uint32_t>(rb),
+					PlaneDtype::U8, PlaneLayout::RowMajor);
+				tv_q4_gs.bundle.planes[1] = make_plane(
+					reinterpret_cast<const uint8_t *>(&gs), sizeof(gs), 0u,
+					PlaneDtype::F32, PlaneLayout::InputVec);
+				HipExpertWeight ew_q4_gs{};
+				CHECK(derive_hip_empty_expert_slice(tv_q4_gs, 4u, 4u, ew_q4_gs) ==
+				              0,
+				      "GGUF Q4_0 + shared global scale empty slice succeeds");
+				CHECK(ew_q4_gs.expert_stride[0] == 9216u &&
+				              ew_q4_gs.expert_stride[1] == 0u,
+				      "GGUF Q4_0 shared InputVec scale stride remains 0");
+			}
+
+			/* MLX Affine (4-bit, group_size=64, 3-plane unstrided). */
+			{
+				const uint32_t d = 128u, r = 128u, n_exp = 4u, bits = 4u, gs = 64u;
+				const uint32_t w_rb = (d / 32u) * bits * 4u; /* 64 */
+				const uint32_t s_rb = (d / gs) * 2u;         /* 4 */
+				const uint32_t b_rb = (d / gs) * 2u;         /* 4 */
+				std::vector<uint8_t> wbuf(static_cast<size_t>(n_exp) * r * w_rb,
+				                          0u);
+				std::vector<uint8_t> sbuf(static_cast<size_t>(n_exp) * r * s_rb,
+				                          0u);
+				std::vector<uint8_t> bbuf(static_cast<size_t>(n_exp) * r * b_rb,
+				                          0u);
+				TensorView tv_mlx{};
+				tv_mlx.name = "mlx.q4";
+				tv_mlx.type = GgmlType::Unknown;
+				tv_mlx.format = WeightFormat::MlxAffine;
+				tv_mlx.ndims = 3u;
+				tv_mlx.dims[0] = d;
+				tv_mlx.dims[1] = r;
+				tv_mlx.dims[2] = n_exp;
+				tv_mlx.data = wbuf.data();
+				tv_mlx.nbytes = wbuf.size();
+				tv_mlx.bundle.format = WeightFormat::MlxAffine;
+				tv_mlx.bundle.ggml_type = GgmlType::Unknown;
+				tv_mlx.bundle.bits = bits;
+				tv_mlx.bundle.group_size = gs;
+				tv_mlx.bundle.materialized = true;
+				tv_mlx.bundle.n_planes = 3u;
+				tv_mlx.bundle.planes[0] =
+					make_plane(wbuf.data(), wbuf.size(), w_rb, PlaneDtype::U32,
+				                   PlaneLayout::RowMajor);
+				tv_mlx.bundle.planes[1] =
+					make_plane(sbuf.data(), sbuf.size(), s_rb, PlaneDtype::F16,
+				                   PlaneLayout::RowMajor);
+				tv_mlx.bundle.planes[2] =
+					make_plane(bbuf.data(), bbuf.size(), b_rb, PlaneDtype::F16,
+				                   PlaneLayout::RowMajor);
+				HipExpertWeight ew_mlx{};
+				CHECK(derive_hip_empty_expert_slice(tv_mlx, 0u, 0u, ew_mlx) == 0,
+				      "MlxAffine empty slice succeeds");
+				CHECK(ew_mlx.expert_stride[0] == 8192u &&
+				              ew_mlx.expert_stride[1] == 512u &&
+				              ew_mlx.expert_stride[2] == 512u,
+				      "MlxAffine empty slice derives strides {8192, 512, 512}");
+			}
+
+			/* NVFP4 with shared InputVec global_scale and shared OpaqueBlob input_scale. */
+			{
+				const uint32_t d = 128u, r = 128u, n_exp = 4u;
+				const uint32_t w_rb = d / 2u;                           /* 64 */
+				const uint32_t s_rb = d / 16u;                          /* 8 */
+				const uint64_t w_str = static_cast<uint64_t>(r) * w_rb; /* 8192 */
+				const uint64_t s_str = static_cast<uint64_t>(r) * s_rb; /* 1024 */
+				std::vector<uint8_t> wbuf(static_cast<size_t>(n_exp) * w_str, 0u);
+				std::vector<uint8_t> sbuf(static_cast<size_t>(n_exp) * s_str, 0u);
+				float gs = 1.0f;
+				float is = 1.0f;
+				TensorView tv_fp4{};
+				tv_fp4.name = "fp4.nvfp4";
+				tv_fp4.type = GgmlType::Unknown;
+				tv_fp4.format = WeightFormat::Fp4;
+				tv_fp4.ndims = 3u;
+				tv_fp4.dims[0] = d;
+				tv_fp4.dims[1] = r;
+				tv_fp4.dims[2] = n_exp;
+				tv_fp4.data = wbuf.data();
+				tv_fp4.nbytes = wbuf.size();
+				tv_fp4.bundle.format = WeightFormat::Fp4;
+				tv_fp4.bundle.ggml_type = GgmlType::Unknown;
+				tv_fp4.bundle.bits = 4u;
+				tv_fp4.bundle.group_size = 16u;
+				tv_fp4.bundle.format_flags =
+					kFp4FlagHasGlobalScale | kFp4FlagHasInputScale;
+				tv_fp4.bundle.materialized = true;
+				tv_fp4.bundle.n_planes = 4u;
+				tv_fp4.bundle.planes[0] =
+					make_plane(wbuf.data(), wbuf.size(), w_rb, PlaneDtype::U8,
+				                   PlaneLayout::RowMajor, 1u, 1u, w_str);
+				tv_fp4.bundle.planes[1] = make_plane(
+					sbuf.data(), sbuf.size(), s_rb, PlaneDtype::F8E4M3,
+					PlaneLayout::Tiled2D, 1u, 16u, s_str);
+				tv_fp4.bundle.planes[2] = make_plane(
+					reinterpret_cast<const uint8_t *>(&gs), sizeof(gs), 0u,
+					PlaneDtype::F32, PlaneLayout::InputVec);
+				tv_fp4.bundle.planes[3] = make_plane(
+					reinterpret_cast<const uint8_t *>(&is), sizeof(is), 0u,
+					PlaneDtype::F32, PlaneLayout::OpaqueBlob);
+				HipExpertWeight ew_fp4{};
+				CHECK(derive_hip_empty_expert_slice(tv_fp4, 2u, 2u, ew_fp4) == 0,
+				      "FP4 empty slice with shared auxiliary planes succeeds");
+				CHECK(ew_fp4.expert_stride[0] == 8192u &&
+				              ew_fp4.expert_stride[1] == 1024u &&
+				              ew_fp4.expert_stride[2] == 0u &&
+				              ew_fp4.expert_stride[3] == 0u,
+				      "FP4 shared InputVec and OpaqueBlob strides remain 0");
+			}
+
+			/* EXL3 with shared InputVec suh (expert_stride == 0) and OutputVec svh. */
+			{
+				const uint32_t d = 128u, r = 128u, n_exp = 4u, halves = 8u;
+				const uint64_t tb = exl3_trellis_nbytes(d, r, halves);
+				const uint64_t svh_str = static_cast<uint64_t>(r) * sizeof(float);
+				std::vector<uint8_t> tbuf(static_cast<size_t>(n_exp) * tb, 0u);
+				std::vector<uint8_t> suh(static_cast<size_t>(d) * sizeof(float),
+				                         0u);
+				std::vector<uint8_t> svh(static_cast<size_t>(n_exp) * svh_str, 0u);
+				TensorView tv_exl3{};
+				tv_exl3.name = "exl3.h8";
+				tv_exl3.type = GgmlType::Unknown;
+				tv_exl3.format = WeightFormat::Exl3;
+				tv_exl3.ndims = 3u;
+				tv_exl3.dims[0] = d;
+				tv_exl3.dims[1] = r;
+				tv_exl3.dims[2] = n_exp;
+				tv_exl3.data = tbuf.data();
+				tv_exl3.nbytes = tbuf.size();
+				tv_exl3.bundle.format = WeightFormat::Exl3;
+				tv_exl3.bundle.ggml_type = GgmlType::Unknown;
+				tv_exl3.bundle.bits = halves / 2u;
+				tv_exl3.bundle.group_size = kExl3HadamardDim;
+				tv_exl3.bundle.format_flags =
+					static_cast<uint32_t>(Exl3Codebook::Mcg);
+				tv_exl3.bundle.format_meta[0] = halves;
+				tv_exl3.bundle.format_meta[1] = r;
+				tv_exl3.bundle.materialized = true;
+				tv_exl3.bundle.n_planes = 3u;
+				tv_exl3.bundle.planes[0] = make_plane(
+					tbuf.data(), tbuf.size(), 0u, PlaneDtype::I16,
+					PlaneLayout::OpaqueBlob, kExl3TileDim, kExl3TileDim, tb);
+				tv_exl3.bundle.planes[1] =
+					make_plane(suh.data(), suh.size(), 0u, PlaneDtype::F32,
+				                   PlaneLayout::InputVec);
+				tv_exl3.bundle.planes[2] = make_plane(
+					svh.data(), svh.size(), sizeof(float), PlaneDtype::F32,
+					PlaneLayout::OutputVec, 1u, 1u, svh_str);
+				HipExpertWeight ew_exl3{};
+				CHECK(derive_hip_empty_expert_slice(tv_exl3, 3u, 3u, ew_exl3) == 0,
+				      "EXL3 empty slice succeeds");
+				CHECK(ew_exl3.expert_stride[0] == tb &&
+				              ew_exl3.expert_stride[1] == 0u &&
+				              ew_exl3.expert_stride[2] == svh_str,
+				      "EXL3 derives trellis/svh strides and keeps shared suh "
+				      "stride 0");
+			}
+		}
+	}
 }
 
 /* -------------------------------------------------------------------------- */

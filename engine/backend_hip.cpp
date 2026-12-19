@@ -20,6 +20,7 @@
  */
 
 #include "backend.h"
+#include "backend_hip.h"
 #include "backend_state_coordinator.h"
 #include "dflash2_model.h"
 #include "eagle3_model.h"
@@ -7550,36 +7551,19 @@ private:
 		if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
 		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[2] > std::numeric_limits<uint32_t>::max() || exp_start > exp_end ||
 		    exp_end > tv.dims[2])
 			return -EINVAL;
 
-		const uint32_t n_local = (exp_end > exp_start) ? (exp_end - exp_start) : 0u;
+		const uint32_t n_local = exp_end - exp_start;
 		if (n_local == 0u) {
-			const WeightBundle meta = weight_bundle_from_tensor_view(tv);
-			int rc = quant_registry_.validate_bundle(meta, static_cast<uint32_t>(tv.dims[0]),
-								 static_cast<uint32_t>(tv.dims[1]), true);
+			HipExpertWeight tmp{};
+			const int rc = derive_hip_empty_expert_slice(quant_registry_, tv, exp_start,
+			                                             exp_end, tmp);
 			if (rc != 0)
 				return rc;
 			release_expert_weight(out);
-			out.format         = meta.format;
-			out.type           = meta.ggml_type;
-			out.n_planes       = meta.n_planes;
-			out.bits           = meta.bits;
-			out.group_size     = meta.group_size;
-			out.format_flags   = meta.format_flags;
-			out.format_meta[0] = meta.format_meta[0];
-			out.format_meta[1] = meta.format_meta[1];
-			out.K              = static_cast<uint32_t>(tv.dims[0]);
-			out.R              = static_cast<uint32_t>(tv.dims[1]);
-			out.n_local        = 0u;
-			for (uint32_t p = 0u; p < meta.n_planes && p < kMaxWeightPlanes; p++) {
-				out.plane_dtypes[p]  = meta.planes[p].dtype;
-				out.plane_layouts[p] = meta.planes[p].layout;
-				out.row_bytes[p]     = meta.planes[p].row_bytes;
-				out.tile_r[p]        = meta.planes[p].tile_r;
-				out.tile_k[p]        = meta.planes[p].tile_k;
-				out.expert_stride[p] = meta.planes[p].expert_stride;
-			}
+			out = tmp;
 			return 0;
 		}
 
@@ -16468,6 +16452,60 @@ private:
 };
 
 } /* anonymous namespace */
+
+int derive_hip_empty_expert_slice(const HipQuantRegistry &quant_registry, const TensorView &tv,
+                                  uint32_t exp_start, uint32_t exp_end, HipExpertWeight &out)
+{
+	if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+	    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
+	    tv.dims[2] > std::numeric_limits<uint32_t>::max() || exp_start > exp_end ||
+	    exp_end > tv.dims[2] || exp_start != exp_end)
+		return -EINVAL;
+
+	const WeightBundle meta = weight_bundle_from_tensor_view(tv);
+	const int rc = quant_registry.validate_bundle(meta, static_cast<uint32_t>(tv.dims[0]),
+	                                              static_cast<uint32_t>(tv.dims[1]), true);
+	if (rc != 0)
+		return rc;
+	if (meta.n_planes == 0u || meta.n_planes > kMaxWeightPlanes)
+		return -EINVAL;
+
+	HipExpertWeight tmp{};
+	tmp.format = meta.format;
+	tmp.type = (meta.ggml_type != GgmlType::Unknown) ? meta.ggml_type : tv.type;
+	tmp.n_planes = meta.n_planes;
+	tmp.bits = meta.bits;
+	tmp.group_size = meta.group_size;
+	tmp.format_flags = meta.format_flags;
+	tmp.format_meta[0] = meta.format_meta[0];
+	tmp.format_meta[1] = meta.format_meta[1];
+	tmp.K = static_cast<uint32_t>(tv.dims[0]);
+	tmp.R = static_cast<uint32_t>(tv.dims[1]);
+	tmp.n_local = 0u;
+	for (uint32_t p = 0u; p < meta.n_planes; p++) {
+		uint64_t derived_stride = meta.planes[p].expert_stride;
+		size_t dummy_off = 0u, dummy_len = 0u;
+		if (weight_plane_expert_slice_span(meta.planes[p], tv.dims[1], exp_start, 0u,
+		                                   derived_stride, dummy_off, dummy_len) != 0)
+			return -EINVAL;
+		tmp.plane_dtypes[p] = meta.planes[p].dtype;
+		tmp.plane_layouts[p] = meta.planes[p].layout;
+		tmp.row_bytes[p] = meta.planes[p].row_bytes;
+		tmp.tile_r[p] = meta.planes[p].tile_r;
+		tmp.tile_k[p] = meta.planes[p].tile_k;
+		tmp.expert_stride[p] = derived_stride;
+	}
+	out = tmp;
+	return 0;
+}
+
+int derive_hip_empty_expert_slice(const TensorView &tv, uint32_t exp_start, uint32_t exp_end,
+                                  HipExpertWeight &out)
+{
+	HipQuantRegistry quant_registry;
+	return derive_hip_empty_expert_slice(quant_registry, tv, exp_start, exp_end, out);
+}
 
 std::unique_ptr<ComputeBackend> create_hip_backend(const std::string &hip_lib_path,
 						   const std::string &hsaco_path,
