@@ -605,6 +605,17 @@ MtpStateGeometry estimate_mtp_state_geometry(const ModelConfig &cfg)
 	return out;
 }
 
+uint64_t estimate_mtp_mla_dense_kvb_bytes(const ModelConfig &cfg, bool fp32_resident)
+{
+	if (!cfg.uses_mla())
+		return 0u;
+	const MlaParams &mp = cfg.mla;
+	const uint64_t elem_bytes = fp32_resident ? sizeof(float) : sizeof(uint16_t);
+	return static_cast<uint64_t>(cfg.n_heads) *
+	       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) * mp.kv_lora_rank *
+	       elem_bytes;
+}
+
 uint64_t estimate_dflash2_drafter_memory_bytes(const DFlash2Config &d2_cfg,
                                                const ModelConfig &target_cfg,
                                                const std::string &dflash2_dir,

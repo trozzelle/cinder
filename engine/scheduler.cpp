@@ -936,28 +936,15 @@ uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 			}
 		}
 		if (has_kvb) {
-			const MlaParams &mp = cfg.mla;
-			const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
-					       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
-					       mp.kv_lora_rank * sizeof(uint16_t);
+			const uint64_t dense =
+				estimate_mtp_mla_dense_kvb_bytes(cfg, /*fp32_resident=*/false);
 			mtp_w = mtp_w - std::min(mtp_w, stored) + dense;
 		}
 	}
 	bytes += mtp_w;
 
-	/* Contiguous 1-slot FP16 MTP KV cache (+ DSA indexer state for GLM-5.3). */
-	const uint64_t seq = static_cast<uint64_t>(ctx_len);
-	if (cfg.uses_mla()) {
-		bytes += seq * static_cast<uint64_t>(mla_compressed_kv_row_elems(cfg.mla)) * sizeof(uint16_t);
-	} else {
-		bytes += 2ull * seq * static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim * sizeof(uint16_t);
-	}
-	if (cfg.is_glm5() && cfg.glm5.dsa.head_dim > 0u) {
-		const DsaIndexerParams &dp = cfg.glm5.dsa;
-		bytes += seq * 2ull * dp.head_dim * sizeof(float);
-		if (dp.kpool > 0u)
-			bytes += ((seq / dp.kpool) + 2ull) * dp.head_dim * sizeof(float);
-	}
+	/* Contiguous 1-slot FP16 MTP KV cache (+ DSA indexer state for GLM-5.3) via shared geometry. */
+	bytes += estimate_mtp_state_geometry(cfg).total_bytes(ctx_len);
 
 	if (standalone)
 		bytes += estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);

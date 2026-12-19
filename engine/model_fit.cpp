@@ -1820,6 +1820,27 @@ void describe_mtp_drafter(const EngineOptions &o, const ModelStore &store, const
 			weights += tv.total_nbytes();
 		}
 	});
+	if (cfg.uses_mla()) {
+		const std::string layer_pfx = blk_has_attn ? blk_pfx : std::string("nextn.");
+		uint64_t stored = 0u;
+		bool has_kvb = false;
+		if (const TensorView *kvb = store.find_tensor(layer_pfx + "attn_kv_b.weight")) {
+			stored = kvb->total_nbytes();
+			has_kvb = true;
+		} else {
+			const TensorView *kb = store.find_tensor(layer_pfx + "attn_k_b.weight");
+			const TensorView *vb = store.find_tensor(layer_pfx + "attn_v_b.weight");
+			if (kb && vb) {
+				stored = kb->total_nbytes() + vb->total_nbytes();
+				has_kvb = true;
+			}
+		}
+		if (has_kvb) {
+			const uint64_t dense = estimate_mtp_mla_dense_kvb_bytes(
+				cfg, /*fp32_resident=*/o.draft_gpu == GpuChoice::Hip);
+			weights = weights - std::min(weights, stored) + dense;
+		}
+	}
 
 	const MtpStateGeometry mtp_geom = estimate_mtp_state_geometry(cfg);
 	EngineOptions draft_opts{};
@@ -1939,22 +1960,26 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 		const PartitionStateEstimate draft_state = estimate_partition_state_bytes(
 			draft_cfg, 0u, draft_cfg.n_layers, draft_ctx, draft_swa_chunk,
 			/*n_slots=*/1u, /*recurrent_slots=*/1u, /*hist_slots=*/1u, draft_kv_k,
-			draft_kv_v, o.state_format, /*include_paged_kv=*/false);
+			draft_kv_v, o.state_format, /*include_paged_kv=*/true);
 		const uint64_t draft_scratch =
 			uses_specialized_modality_overhead(draft_cfg)
 				? dfp.runtime_overhead_bytes
 				: estimate_partition_scratch_bytes(draft_cfg, draft_opts,
 		                                                   /*experts_only=*/false,
 		                                                   /*has_head=*/true, draft_ctx);
-		/* dfp.kv_bytes_per_token already carries amortized QSA/DSA indexer bytes per
-		 * token so auto-context sizing scales them with ctx; do not double-count
-		 * draft_state.indexer_bytes inside spec_draft_fixed_bytes. */
+		/* When context_len is explicit, separate exact logical indexer_bytes into fixed
+		 * state and keep spec_draft_kv_bytes_per_token pure paged KV so indexer rows do
+		 * not inherit physical KV block rounding. In auto-context mode (block-aligned),
+		 * scale amortized indexer bytes with ctx via dfp.kv_bytes_per_token. */
+		const bool exact_draft_ctx = (o.context_len > 0u);
 		req.spec_draft_sized = true;
 		req.spec_draft_kv_paged = true;
 		req.spec_draft_fixed_bytes = dfp.total_weight_bytes +
 		                             draft_state.fixed_swa_ring_bytes +
+		                             (exact_draft_ctx ? draft_state.indexer_bytes : 0u) +
 		                             draft_state.recurrent_bytes + draft_scratch;
-		req.spec_draft_kv_bytes_per_token = dfp.kv_bytes_per_token;
+		req.spec_draft_kv_bytes_per_token =
+			exact_draft_ctx ? draft_state.kv_bytes_per_token : dfp.kv_bytes_per_token;
 		return 0;
 	}
 	}

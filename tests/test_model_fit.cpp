@@ -707,9 +707,16 @@ void test_speculative_drafter_sizing()
 		dsa_cfg.glm5.dsa.head_dim = 64u;
 		dsa_cfg.glm5.dsa.kpool = 16u;
 		const MtpStateGeometry dsa_geom = estimate_mtp_state_geometry(dsa_cfg);
+		dsa_cfg.mla.qk_nope_head_dim = 128u;
+		dsa_cfg.mla.v_head_dim = 128u;
 		assert(dsa_geom.fixed_tail_bytes == 2ull * 64u * sizeof(float));
 		assert(dsa_geom.kv_bytes_per_token >
 		       static_cast<uint64_t>(dsa_cfg.mla.kv_row_elems()) * sizeof(uint16_t));
+		const uint64_t kvb_metal =
+			estimate_mtp_mla_dense_kvb_bytes(dsa_cfg, /*fp32_resident=*/false);
+		const uint64_t kvb_hip =
+			estimate_mtp_mla_dense_kvb_bytes(dsa_cfg, /*fp32_resident=*/true);
+		assert(kvb_metal > 0u && kvb_hip == 2ull * kvb_metal);
 
 		/* Unaligned context length: contiguous MTP charges exact ctx tokens, whereas paged
 		 * External draft KV rounds up to physical kKvBlockSize (16-token) blocks. */
