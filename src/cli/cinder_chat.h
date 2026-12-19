@@ -9,6 +9,7 @@
 #define CINDER_CLI_CHAT_H
 
 #include "cli/cinder_paths.h"
+#include "http_transport.h"
 
 #include <chrono>
 #include <csignal>
@@ -23,6 +24,7 @@ namespace cinder::cli {
 struct ChatOptions {
 	std::string              model;
 	std::string              url;              /* empty => spawn managed cinder-serve */
+	std::string api_key;                       /* --api-key (falls back to $CINDER_API_KEY) */
 	std::string              system_prompt;
 	std::string              single_prompt;    /* --prompt TEXT */
 	float                    temperature      = 0.7f;
@@ -94,7 +96,7 @@ struct ChatToolCall {
 
 /* Incremental SSE parser for OpenAI /v1/chat/completions chunks. */
 struct SseStreamParser {
-	std::string buf;
+	http::SseFrameParser frame_parser;
 	bool        done = false;
 	std::function<void(const std::string &content, const std::string &reasoning)> on_delta;
 
@@ -106,20 +108,17 @@ struct SseStreamParser {
 	std::vector<ChatToolCall> tool_calls;
 	bool                      first_output_seen = false;
 	std::chrono::steady_clock::time_point first_output_at;
+	bool feed_event(std::string_view payload);
 	void feed(std::string_view chunk);
 };
 
-/* HTTP/1.1 loopback client helpers (zero external deps, raw POSIX sockets). */
-int http_get_json(const std::string &url,
-		  int &http_status,
-		  std::string &body,
-		  std::string *err = nullptr);
+/* HTTP/1.1 client helpers backed by cinder_http_client. */
+int http_get_json(const std::string &url, int &http_status, std::string &body,
+                  std::string *err = nullptr, const std::string &bearer_token = {});
 
-int http_post_chat_stream(const std::string &url,
-			  const std::string &json_body,
-			  SseStreamParser &parser,
-			  const volatile sig_atomic_t *cancel_flag,
-			  std::string *err = nullptr);
+int http_post_chat_stream(const std::string &url, const std::string &json_body,
+                          SseStreamParser &parser, const volatile sig_atomic_t *cancel_flag,
+                          std::string *err = nullptr, const std::string &bearer_token = {});
 
 int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args);
 

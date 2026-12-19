@@ -68,7 +68,7 @@ struct ScopedFd {
 };
 
 struct DeadlineSpec {
-	bool              has_deadline = true;
+	bool has_deadline = true;
 	Clock::time_point tp{};
 };
 
@@ -112,11 +112,8 @@ int connect_endpoint(const cinder::HttpEndpoint &ep, DeadlineSpec dl,
 	return 0;
 }
 
-int poll_fd_until(int fd,
-		  short events,
-		  DeadlineSpec dl,
-		  const volatile sig_atomic_t *cancel_flag,
-		  std::string *err)
+int poll_fd_until(int fd, short events, DeadlineSpec dl, const volatile sig_atomic_t *cancel_flag,
+                  std::string *err)
 {
 	while (true) {
 		if (cancel_flag && *cancel_flag) {
@@ -202,8 +199,8 @@ std::string build_http_request(const char *method, const cinder::HttpEndpoint &u
 }
 
 int read_buffered_body(int fd, const http::HttpResponseHead &hdrs, const std::string &leftover,
-                       DeadlineSpec dl, const volatile sig_atomic_t *cancel_flag,
-                       size_t max_bytes, std::string &out_body, std::string *err)
+                       DeadlineSpec dl, const volatile sig_atomic_t *cancel_flag, size_t max_bytes,
+                       std::string &out_body, std::string *err)
 {
 	out_body.clear();
 	if (hdrs.chunked) {
@@ -338,8 +335,8 @@ int http_roundtrip_buffered(const char *method, const std::string &url, const ch
 		return rc;
 
 	out.status = hdrs.status_code;
-	return read_buffered_body(sock.fd, hdrs, leftover, dl, opts.cancel_flag,
-				  kMaxHttpBodyBytes, out.body, err);
+	return read_buffered_body(sock.fd, hdrs, leftover, dl, opts.cancel_flag, kMaxHttpBodyBytes,
+	                          out.body, err);
 }
 
 bool try_read_port_file(const std::string &path, uint16_t &out_port)
@@ -403,10 +400,8 @@ int http_post_raw(const std::string &url, const std::string &content_type,
 	return http_roundtrip_buffered("POST", url, "*/*", content_type, &raw_body, opts, out, err);
 }
 
-int http_post_stream(const std::string &url,
-                     const std::string &content_type,
-                     const std::string &request_body,
-                     const HttpRequestOptions &opts,
+int http_post_stream(const std::string &url, const std::string &content_type,
+                     const std::string &request_body, const HttpRequestOptions &opts,
                      HttpStreamResult &out,
                      const std::function<bool(std::string_view chunk)> &on_body_chunk,
                      const std::function<bool(std::string_view event_data)> &on_sse_event,
@@ -482,7 +477,8 @@ int http_post_stream(const std::string &url,
 				                  &ignore) != 0)
 					break;
 				const ssize_t n = ::recv(sock.fd, ebuf, sizeof(ebuf), 0);
-				if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+				if (n < 0 &&
+				    (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
 					continue;
 				if (n <= 0)
 					break;
@@ -503,9 +499,10 @@ int http_post_stream(const std::string &url,
 				                  &ignore) != 0)
 					break;
 				const ssize_t n = ::recv(
-					sock.fd, ebuf, std::min(sizeof(ebuf), cap - out.error_body.size()),
-					0);
-				if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+					sock.fd, ebuf,
+					std::min(sizeof(ebuf), cap - out.error_body.size()), 0);
+				if (n < 0 &&
+				    (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
 					continue;
 				if (n <= 0)
 					break;
@@ -635,7 +632,8 @@ int http_post_stream(const std::string &url,
 		if (n < 0) {
 			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
 				continue;
-			set_err(err, std::string("recv() failed during stream: ") + std::strerror(errno));
+			set_err(err, std::string("recv() failed during stream: ") +
+			                     std::strerror(errno));
 			return -errno;
 		}
 		if (n == 0)
@@ -692,12 +690,10 @@ int http_post_stream(const std::string &url,
 	return 0;
 }
 
-int http_post_sse(const std::string &url,
-		  const std::string &json_body,
-		  const HttpRequestOptions &opts,
-		  int &out_status,
-		  const std::function<bool(std::string_view event_data)> &on_event,
-		  std::string *err)
+int http_post_sse(const std::string &url, const std::string &json_body,
+                  const HttpRequestOptions &opts, int &out_status,
+                  const std::function<bool(std::string_view event_data)> &on_event,
+                  std::string *err)
 {
 	out_status = 0;
 	if (!on_event) {
@@ -826,10 +822,10 @@ int ManagedServeProcess::start(const InstallPaths &paths,
 		cenvp.push_back(s.data());
 	cenvp.push_back(nullptr);
 
-	const char *bin_cstr        = bin.c_str();
-	char *const *argv_ptr       = cargv.data();
-	char *const *envp_ptr       = cenvp.data();
-	const bool isolate_pg       = cfg.isolate_process_group;
+	const char *bin_cstr = bin.c_str();
+	char *const *argv_ptr = cargv.data();
+	char *const *envp_ptr = cenvp.data();
+	const bool isolate_pg = cfg.isolate_process_group;
 
 	const pid_t child = ::fork();
 	if (child < 0) {
@@ -904,7 +900,7 @@ int ManagedServeProcess::start(const InstallPaths &paths,
 
 		if (port_ != 0u) {
 			HttpRequestOptions hopts;
-			hopts.timeout_ms  = 1000;
+			hopts.timeout_ms = 1000;
 			hopts.cancel_flag = cfg.cancel_flag;
 			HttpResponse resp;
 			std::string herr;

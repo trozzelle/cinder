@@ -5123,6 +5123,92 @@ bool test_upstream_malformed_response_headers_return_502()
 	return true;
 }
 
+bool test_multiline_sse_model_rewrite_and_response_id_capture()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.api_key = "external-secret";
+	opts.enable_daemon_telemetry = false;
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"] = 14ull * kGiB;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {
+		{"Authorization", "Bearer external-secret"},
+	};
+
+	/* Warm up coder child */
+	auto warm = http_request(port, "POST", "/v1/chat/completions",
+	                         "{\"model\":\"coder\",\"messages\":[]}", auth);
+	CHECK(warm.status == 200, "warmup must succeed");
+	auto child = cluster.child_for("coder");
+	CHECK(child != nullptr, "coder mock child must exist");
+
+	/* 1. Upstream child emits a two-line data: SSE event with "model":"internal" -> rewritten to "coder:fast" */
+	{
+		const std::string sse = "event: message\n"
+					"data: {\"id\":\"chat-1\",\"model\":\"internal\",\n"
+					"data: \"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+					"data: [DONE]\n\n";
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 200 OK\r\n"
+		                               "Content-Type: text/event-stream; charset=utf-8\r\n"
+		                               "Content-Length: " +
+		                               std::to_string(sse.size()) +
+		                               "\r\n"
+		                               "Connection: close\r\n\r\n" +
+		                               sse;
+	}
+	{
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+		                      "{\"model\":\"coder:fast\",\"stream\":true,\"messages\":[]}",
+		                      auth);
+		CHECK(r.status == 200, "multiline SSE chat must return 200");
+		CHECK(r.body.find("event: message\n") != std::string::npos,
+		      "SSE event: field must be preserved across rewrite");
+		CHECK(r.body.find("\"model\":\"coder:fast\"") != std::string::npos,
+		      "two-line data: SSE event model must be rewritten to coder:fast");
+		CHECK(r.body.find("\"model\":\"internal\"") == std::string::npos,
+		      "original internal model must not leak after rewrite");
+	}
+
+	/* 2. Upstream child emits a two-line data: Responses response.created event -> response ID captured */
+	{
+		const std::string sse =
+			"event: response.created\n"
+			"data: {\"type\":\"response.created\",\n"
+			"data: \"response\":{\"id\":\"resp_ml_42\",\"model\":\"internal\"}}\n\n"
+			"data: [DONE]\n\n";
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 200 OK\r\n"
+		                               "Content-Type: text/event-stream; charset=utf-8\r\n"
+		                               "Content-Length: " +
+		                               std::to_string(sse.size()) +
+		                               "\r\n"
+		                               "Connection: close\r\n\r\n" +
+		                               sse;
+	}
+	{
+		auto r = http_request(port, "POST", "/v1/responses",
+		                      "{\"model\":\"coder:fast\",\"stream\":true,\"input\":\"hi\"}",
+		                      auth);
+		CHECK(r.status == 200, "multiline SSE /v1/responses must return 200");
+		CHECK(r.body.find("\"model\":\"coder:fast\"") != std::string::npos,
+		      "two-line Responses SSE response.model must be rewritten to coder:fast");
+		auto g = http_request(port, "GET", "/v1/responses/resp_ml_42", "", auth);
+		CHECK(g.status == 200,
+		      "router must capture response ID from two-line data: SSE event");
+	}
+
+	srv.stop();
+	std::printf("[PASS] test_multiline_sse_model_rewrite_and_response_id_capture\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -5151,6 +5237,7 @@ int main()
 	(void)test_auto_disagg_router_config();
 	(void)test_rfc9112_smuggling_rejection();
 	(void)test_upstream_malformed_response_headers_return_502();
+	(void)test_multiline_sse_model_rewrite_and_response_id_capture();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

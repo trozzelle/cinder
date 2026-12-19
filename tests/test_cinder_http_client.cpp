@@ -447,17 +447,18 @@ void test_http_post_stream_bearer_and_binary()
 	MultiConnMockServer srv([&](int cfd, const std::string &req) {
 		if (req.find("Authorization: Bearer secret-stream-key\r\n") == std::string::npos) {
 			const std::string err_body = R"({"error":"unauthorized"})";
-			send_all(cfd,
-			         "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: " +
-			                 std::to_string(err_body.size()) +
-			                 "\r\nConnection: close\r\n\r\n" + err_body);
+			send_all(cfd, "HTTP/1.1 401 Unauthorized\r\nContent-Type: "
+			              "application/json\r\nContent-Length: " +
+			                      std::to_string(err_body.size()) +
+			                      "\r\nConnection: close\r\n\r\n" + err_body);
 			return;
 		}
 		char hx1[32], hx2[32];
 		std::snprintf(hx1, sizeof(hx1), "%zx\r\n", size_t{6});
 		std::snprintf(hx2, sizeof(hx2), "%zx\r\n", audio_payload.size() - 6u);
 		const std::string resp =
-			"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+			"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nTransfer-Encoding: "
+			"chunked\r\nConnection: close\r\n\r\n" +
 			std::string(hx1) + audio_payload.substr(0u, 6u) + "\r\n" +
 			std::string(hx2) + audio_payload.substr(6u) + "\r\n0\r\n\r\n";
 		send_all(cfd, resp);
@@ -472,8 +473,8 @@ void test_http_post_stream_bearer_and_binary()
 		std::string captured;
 		std::string err;
 		const int rc = http_post_stream(
-			speech_url, "application/json", R"({"input":"hi"})",
-			HttpRequestOptions{}, res,
+			speech_url, "application/json", R"({"input":"hi"})", HttpRequestOptions{},
+			res,
 			[&](std::string_view chunk) {
 				captured.append(chunk.data(), chunk.size());
 				return true;
@@ -493,8 +494,7 @@ void test_http_post_stream_bearer_and_binary()
 		std::string captured;
 		std::string err;
 		const int rc = http_post_stream(
-			speech_url, "application/json", R"({"input":"hi"})", opts,
-			res,
+			speech_url, "application/json", R"({"input":"hi"})", opts, res,
 			[&](std::string_view chunk) {
 				captured.append(chunk.data(), chunk.size());
 				return true;
@@ -537,11 +537,13 @@ void test_http_post_stream_premature_eof_and_sse_multiline_and_cancel()
 	/* 2. Two-line SSE data: frame followed by [DONE]. */
 	{
 		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
-			const std::string sse = "data: part-one\ndata: part-two\n\ndata: [DONE]\n\n";
-			const std::string resp =
-				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
-				"Content-Length: " +
-				std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+			const std::string sse =
+				"data: part-one\ndata: part-two\n\ndata: [DONE]\n\n";
+			const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: "
+			                         "text/event-stream; charset=utf-8\r\n"
+			                         "Content-Length: " +
+			                         std::to_string(sse.size()) +
+			                         "\r\nConnection: close\r\n\r\n" + sse;
 			send_all(cfd, resp);
 		});
 		HttpStreamResult res;
@@ -574,7 +576,7 @@ void test_http_post_stream_premature_eof_and_sse_multiline_and_cancel()
 		});
 		volatile sig_atomic_t cancel = 0;
 		HttpRequestOptions opts;
-		opts.timeout_ms  = 5000;
+		opts.timeout_ms = 5000;
 		opts.cancel_flag = &cancel;
 		std::thread killer([&]() {
 			::usleep(80000);
@@ -587,7 +589,8 @@ void test_http_post_stream_premature_eof_and_sse_multiline_and_cancel()
 			srv.url("/stall"), "application/json", "{}", opts, res,
 			[](std::string_view) { return true; }, nullptr, &err);
 		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-			std::chrono::steady_clock::now() - t0).count();
+						std::chrono::steady_clock::now() - t0)
+		                                .count();
 		release_srv.store(true);
 		killer.join();
 		assert(rc == -ECANCELED);
@@ -634,7 +637,7 @@ void test_managed_serve_atomic_port_file_discovery()
 
 	InstallPaths paths;
 	ManagedServeConfig cfg;
-	cfg.model_path          = "/tmp/fake.gguf";
+	cfg.model_path = "/tmp/fake.gguf";
 	cfg.startup_timeout_sec = 5u;
 	cfg.server_bin_override = script_path.string();
 

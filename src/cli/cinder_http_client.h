@@ -33,7 +33,7 @@ struct HttpResponse {
 };
 
 struct HttpStreamResult {
-	int         status = 0;
+	int status = 0;
 	std::string content_type;
 	std::string error_body; /* populated on non-2xx */
 };
@@ -77,10 +77,8 @@ int http_post_sse(const std::string &url,
  * Content-Length / chunked / [DONE] EOF verification (-ECONNRESET on premature EOF),
  * and optional Bearer auth.
  */
-int http_post_stream(const std::string &url,
-                     const std::string &content_type,
-                     const std::string &request_body,
-                     const HttpRequestOptions &opts,
+int http_post_stream(const std::string &url, const std::string &content_type,
+                     const std::string &request_body, const HttpRequestOptions &opts,
                      HttpStreamResult &out,
                      const std::function<bool(std::string_view chunk)> &on_body_chunk,
                      const std::function<bool(std::string_view event_data)> &on_sse_event,
