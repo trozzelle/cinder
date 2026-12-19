@@ -1841,8 +1841,8 @@ void describe_mtp_drafter(const EngineOptions &o, const ModelStore &store, const
 }
 
 /* Size the drafter of an explicit Speculative launch `o` (already carrying init's defaults) into `req`. */
-int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const ModelConfig &cfg, FitRequest &req,
-			  std::string *err)
+int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const ModelConfig &cfg,
+                          FitRequest &req, std::string *err)
 {
 	std::unique_ptr<ModelStore> draft_store;
 	ModelConfig                 draft_cfg;
@@ -1892,8 +1892,8 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 			/* An embedded MTP block on the target GPU shares the target's weights (already in its footprint). */
 			if (o.draft_gpu == o.target_gpu)
 				req.spec_draft_sized = true;
-			else
-				describe_mtp_drafter(o, store, cfg, req);
+			else if (store != nullptr)
+				describe_mtp_drafter(o, *store, cfg, req);
 			return 0;
 		}
 		if (int rc = open_drafter_store(o.mtp_model_path, "MTP model", draft_store, draft_cfg, err); rc != 0)
@@ -1911,9 +1911,11 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 						   : draft_cfg.head_dim;
 		const bool quant_ok = kv_type_valid_for_head_dim(o.kv_type_k, row_elems) &&
 				      (draft_cfg.uses_mla() || kv_type_valid_for_head_dim(o.kv_type_v, row_elems));
+		const KvCacheType draft_kv_k = quant_ok ? o.kv_type_k : KvCacheType::F16;
+		const KvCacheType draft_kv_v = quant_ok ? o.kv_type_v : KvCacheType::F16;
 		ModelFootprint dfp;
-		inspect_model_footprint_store(*draft_store, draft_cfg, quant_ok ? o.kv_type_k : KvCacheType::F16,
-					      quant_ok ? o.kv_type_v : KvCacheType::F16, dfp, o.state_format);
+		inspect_model_footprint_store(*draft_store, draft_cfg, draft_kv_k, draft_kv_v, dfp,
+		                              o.state_format);
 		EngineOptions draft_opts{};
 		draft_opts.prefill_chunk =
 			(o.prefill_chunk > 0u) ? o.prefill_chunk : kDefaultPrefillChunk;
@@ -1925,15 +1927,22 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 				: (draft_cfg.max_seq_len > 0u
 		                           ? std::min(draft_cfg.max_seq_len, kDefaultAutoContextCap)
 		                           : 4096u);
+		const uint32_t draft_swa_chunk =
+			std::max<uint32_t>(draft_opts.prefill_chunk, o.draft_tokens + 1u);
+		const PartitionStateEstimate draft_state = estimate_partition_state_bytes(
+			draft_cfg, 0u, draft_cfg.n_layers, draft_ctx, draft_swa_chunk,
+			/*n_slots=*/1u, /*recurrent_slots=*/1u, /*hist_slots=*/1u, draft_kv_k,
+			draft_kv_v, o.state_format, /*include_paged_kv=*/false);
 		const uint64_t draft_scratch =
 			uses_specialized_modality_overhead(draft_cfg)
 				? dfp.runtime_overhead_bytes
 				: estimate_partition_scratch_bytes(draft_cfg, draft_opts,
 		                                                   /*experts_only=*/false,
 		                                                   /*has_head=*/true, draft_ctx);
-		req.spec_draft_sized              = true;
-		req.spec_draft_fixed_bytes = dfp.total_weight_bytes +
-		                             2ull * dfp.recurrent_state_per_slot + draft_scratch;
+		req.spec_draft_sized = true;
+		req.spec_draft_fixed_bytes =
+			dfp.total_weight_bytes + draft_state.fixed_swa_ring_bytes +
+			draft_state.indexer_bytes + draft_state.recurrent_bytes + draft_scratch;
 		req.spec_draft_kv_bytes_per_token = dfp.kv_bytes_per_token;
 		return 0;
 	}
@@ -1942,6 +1951,42 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 }
 
 } /* namespace */
+
+int inspect_standalone_spec_drafter_fit(const EngineOptions &opts,
+                                        const std::string &target_model_path, FitRequest &req,
+                                        std::string *err)
+{
+	EngineOptions o = opts;
+	if (o.prefill_chunk == 0u)
+		o.prefill_chunk = kDefaultPrefillChunk;
+	if (o.draft_mode == DraftMode::External) {
+		if (o.draft_model_path.empty())
+			return 0;
+		ModelConfig unused_cfg{};
+		return describe_spec_drafter(o, nullptr, unused_cfg, req, err);
+	}
+	if (o.draft_mode == DraftMode::Mtp) {
+		if (!o.mtp_model_path.empty()) {
+			ModelConfig unused_cfg{};
+			return describe_spec_drafter(o, nullptr, unused_cfg, req, err);
+		}
+		if (o.draft_gpu == o.target_gpu) {
+			req.spec_draft_sized = true;
+			return 0;
+		}
+		if (target_model_path.empty())
+			return 0;
+		std::unique_ptr<ModelStore> target_store;
+		ModelConfig target_cfg;
+		if (int rc = open_drafter_store(target_model_path, "MTP target model", target_store,
+		                                target_cfg, err);
+		    rc != 0)
+			return rc;
+		describe_mtp_drafter(o, *target_store, target_cfg, req);
+		return 0;
+	}
+	return 0;
+}
 
 bool parse_auto_policy(std::string_view s, AutoPolicy &out)
 {
@@ -2913,7 +2958,7 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.expert_ratio   = o.expert_ratio;
 	if (o.mode != ExecMode::Speculative)
 		return 0;
-	const int drc = describe_spec_drafter(o, store, cfg, out, err);
+	const int drc = describe_spec_drafter(o, &store, cfg, out, err);
 	if (drc != 0)
 		return drc;
 	out.spec_verify_rows = spec_max_verify_rows(o);

@@ -529,26 +529,20 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			             "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
 			return -1;
 		}
-		const std::string_view sv(v);
-		if (sv.size() > 5u && sv.substr(0u, 5u) == "auto:") {
-			uint32_t cap = 0u;
-			if (!cinder::parse_option_u32(sv.substr(5u), cap) || cap == 0u) {
-				std::fprintf(stderr, "Error: invalid --prefill-chunk auto:<N> (N "
-				                     "must be >= 1)\n");
-				return -1;
-			}
-			opts.prefill_chunk = kDefaultPrefillChunk;
-			opts.prefill_chunk_explicit = false;
-			opts.prefill_chunk_auto_cap = cap;
-			return 1;
-		}
-		if (!parse_u32(v, opts.prefill_chunk)) {
-			std::fprintf(stderr, "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
+		uint32_t chunk = 0u;
+		bool is_explicit = false;
+		uint32_t auto_cap = 0u;
+		if (!cinder::parse_prefill_chunk_arg(v, chunk, is_explicit, auto_cap)) {
+			std::fprintf(stderr,
+			             "Error: invalid --prefill-chunk (must be >= 0, 0 = auto, or "
+			             "auto:<N> with N >= 1)\n");
 			return -1;
 		}
-		/* 0 asks the engine to size the chunk itself; any positive value is used as given. */
-		opts.prefill_chunk_explicit = (opts.prefill_chunk > 0u);
-		opts.prefill_chunk_auto_cap = 0u;
+		opts.prefill_chunk = (auto_cap > 0u)
+		                             ? std::min<uint32_t>(kDefaultPrefillChunk, auto_cap)
+		                             : chunk;
+		opts.prefill_chunk_explicit = is_explicit;
+		opts.prefill_chunk_auto_cap = auto_cap;
 		return 1;
 	}
 	if (arg == "--prefix-cache-slots") {

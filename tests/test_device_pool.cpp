@@ -2691,10 +2691,131 @@ void test_router_drafter_sizing_matches_geometry()
 		CHECK(r.plan.metal_bytes == 4ull * kGiB);
 	}
 
+	/* Same-GPU External draft model: router must size the draft checkpoint through
+	 * inspect_standalone_spec_drafter_fit() and charge its weights + KV on the shared GPU. */
+	{
+		const std::string draft_path = root + "/draft.gguf";
+		{
+			std::vector<uint8_t> out;
+			auto push_pod = [&](auto v) {
+				uint8_t b[sizeof(v)];
+				std::memcpy(b, &v, sizeof(v));
+				out.insert(out.end(), b, b + sizeof(v));
+			};
+			auto push_str = [&](const std::string &s) {
+				push_pod(static_cast<uint64_t>(s.size()));
+				out.insert(out.end(), s.begin(), s.end());
+			};
+			auto add_kv_str = [&](const std::string &k, const std::string &v) {
+				push_str(k);
+				push_pod(static_cast<uint32_t>(8u)); /* GgufValType::String */
+				push_str(v);
+			};
+			auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+				push_str(k);
+				push_pod(static_cast<uint32_t>(4u)); /* GgufValType::Uint32 */
+				push_pod(v);
+			};
+			const uint64_t d = 64u, d_ff = 128u, hd = 16u, nh = 4u, nkv = 2u,
+				       vocab = 32u;
+			std::vector<std::pair<std::string, std::vector<uint64_t>>> tensors = {
+				{"token_embd.weight", {d, vocab}},
+				{"output_norm.weight", {d}},
+			};
+			for (uint32_t l = 0u; l < 2u; ++l) {
+				const std::string p = "blk." + std::to_string(l) + ".";
+				tensors.push_back({p + "attn_norm.weight", {d}});
+				tensors.push_back({p + "ffn_norm.weight", {d}});
+				tensors.push_back({p + "attn_q.weight", {d, nh * hd}});
+				tensors.push_back({p + "attn_k.weight", {d, nkv * hd}});
+				tensors.push_back({p + "attn_v.weight", {d, nkv * hd}});
+				tensors.push_back({p + "attn_output.weight", {nh * hd, d}});
+				tensors.push_back({p + "ffn_gate.weight", {d, d_ff}});
+				tensors.push_back({p + "ffn_up.weight", {d, d_ff}});
+				tensors.push_back({p + "ffn_down.weight", {d_ff, d}});
+			}
+			push_pod(static_cast<uint32_t>(0x46554747u));
+			push_pod(static_cast<uint32_t>(3u));
+			push_pod(static_cast<uint64_t>(tensors.size()));
+			push_pod(static_cast<uint64_t>(7u));
+			add_kv_str("general.architecture", "qwen3");
+			add_kv_u32("qwen3.block_count", 2u);
+			add_kv_u32("qwen3.embedding_length", static_cast<uint32_t>(d));
+			add_kv_u32("qwen3.feed_forward_length", static_cast<uint32_t>(d_ff));
+			add_kv_u32("qwen3.attention.head_count", static_cast<uint32_t>(nh));
+			add_kv_u32("qwen3.attention.head_count_kv", static_cast<uint32_t>(nkv));
+			add_kv_u32("qwen3.attention.key_length", static_cast<uint32_t>(hd));
+			size_t rel = 0u;
+			for (const auto &t : tensors) {
+				uint64_t n = 1u;
+				for (uint64_t v : t.second)
+					n *= v;
+				push_str(t.first);
+				push_pod(static_cast<uint32_t>(t.second.size()));
+				for (uint64_t v : t.second)
+					push_pod(v);
+				push_pod(static_cast<uint32_t>(0u)); /* GgmlType::F32 */
+				push_pod(static_cast<uint64_t>(rel));
+				rel = (rel + static_cast<size_t>(n) * sizeof(float) + 31u) &
+				      ~size_t{31u};
+			}
+			while ((out.size() % 32u) != 0u)
+				out.push_back(0u);
+			out.resize(out.size() + rel, 0u);
+			std::ofstream f(draft_path, std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(out.data()),
+			        static_cast<std::streamsize>(out.size()));
+			CHECK(f.good());
+		}
+
+		EngineOptions eo{};
+		eo.draft_mode = DraftMode::External;
+		eo.draft_model_path = draft_path;
+		eo.context_len = 2048u;
+		eo.prefill_chunk = prefill_chunk;
+		eo.draft_tokens = draft_tokens;
+		eo.draft_tokens_explicit = true;
+		eo.kv_type_k = KvCacheType::F16;
+		eo.kv_type_v = KvCacheType::F16;
+		eo.target_gpu = GpuChoice::Hip;
+		eo.draft_gpu = GpuChoice::Hip;
+		FitRequest expected_req{};
+		std::string serr;
+		CHECK(inspect_standalone_spec_drafter_fit(eo, "", expected_req, &serr) == 0);
+		CHECK(expected_req.spec_draft_sized);
+		CHECK(expected_req.spec_draft_fixed_bytes > 0u);
+
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m;
+		m.id = "spec-ext-same-gpu";
+		m.model = "spec-ext-same-gpu";
+		m.model_path = "mem://spec-ext";
+		m.mode_auto = false;
+		m.mode = FitExecMode::Speculative;
+		m.first_gpu = FitGpuChoice::Hip;
+		m.second_gpu = FitGpuChoice::Hip;
+		m.context_len = 2048u;
+		m.draft_model_path = draft_path;
+		m.draft_tokens = draft_tokens;
+		m.extra_args = {"--prefill-chunk", std::to_string(prefill_chunk)};
+		c.footprints[m.model_path] = make_footprint(4ull * kGiB);
+
+		init_ok(pool, make_config({m}));
+		AcquireResult r = pool.acquire("spec-ext-same-gpu", 1000u);
+		CHECK(r.ok());
+		const uint64_t expected_draft =
+			expected_req.spec_draft_fixed_bytes +
+			2048ull * expected_req.spec_draft_kv_bytes_per_token;
+		CHECK(r.plan.hip_bytes == 4ull * kGiB + expected_draft);
+		CHECK(r.plan.metal_bytes == 0u);
+	}
+
 	const std::string cmd = "rm -rf '" + root + "'";
 	int rc = std::system(cmd.c_str());
 	(void)rc;
-	std::printf("  [PASS] router DFlash2 & EAGLE-3 sizing matches model_memory_geometry\n");
+	std::printf("  [PASS] router DFlash2, EAGLE-3 & standalone External drafter sizing matches "
+	            "model_memory_geometry\n");
 }
 
 void test_router_prefill_chunk_swa_sizing()

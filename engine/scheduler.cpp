@@ -542,8 +542,13 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 {
 	const uint32_t eff_slots = std::max<uint32_t>(1u, n_slots);
 	const uint32_t rec_hist = cfg.is_inkling2() ? 0u : (hist_slots + 1u);
+	const uint32_t base_pchunk =
+		(opts.prefill_chunk > 0u) ? opts.prefill_chunk : kDefaultPrefillChunk;
+	const uint32_t verify_rows =
+		(opts.mode == ExecMode::Speculative) ? spec_max_verify_rows(opts) : 0u;
+	const uint32_t eff_pchunk = std::max<uint32_t>(base_pchunk, verify_rows);
 	const PartitionStateEstimate est = estimate_partition_state_bytes(
-		cfg, layer, layer + 1u, ctx_len, opts.prefill_chunk, eff_slots, eff_slots, rec_hist,
+		cfg, layer, layer + 1u, ctx_len, eff_pchunk, eff_slots, eff_slots, rec_hist,
 		opts.kv_type_k, opts.kv_type_v, opts.state_format, include_paged_kv);
 	return est.total_bytes(ctx_len, eff_slots, opts.kv_pool_tokens);
 }
@@ -1070,11 +1075,13 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device, const ModelStore &st
                                     uint32_t layer_end = 0u, bool has_head = true,
                                     uint32_t moe_cache_slots = 0u)
 {
-	const uint32_t ceiling = (opts.prefill_chunk_auto_cap > 0u)
-	                                 ? opts.prefill_chunk_auto_cap
-	                                 : auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
+	const uint32_t device_ceiling = auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
+	const uint32_t ceiling =
+		(opts.prefill_chunk_auto_cap > 0u)
+			? std::min<uint32_t>(device_ceiling, opts.prefill_chunk_auto_cap)
+			: device_ceiling;
 	if (ceiling <= kDefaultPrefillChunk)
-		return kDefaultPrefillChunk;
+		return (opts.prefill_chunk_auto_cap > 0u) ? ceiling : kDefaultPrefillChunk;
 
 	const uint32_t eff_layer_end =
 		(layer_end > 0u) ? std::min(layer_end, cfg.n_layers) : cfg.n_layers;

@@ -433,6 +433,33 @@ inline bool parse_option_u32(std::string_view s, uint32_t &out)
 	return true;
 }
 
+/*
+ * Canonical --prefill-chunk argument grammar:
+ *   "0"        -> auto (out_chunk = 0, out_explicit = false, out_auto_cap = 0)
+ *   "<N>"      -> explicit N >= 1 (out_chunk = N, out_explicit = true, out_auto_cap = 0)
+ *   "auto:<N>" -> auto capped at N >= 1 (out_chunk = 0, out_explicit = false, out_auto_cap = N)
+ */
+inline bool parse_prefill_chunk_arg(std::string_view raw, uint32_t &out_chunk, bool &out_explicit,
+                                    uint32_t &out_auto_cap)
+{
+	if (raw.size() > 5u && raw.substr(0u, 5u) == "auto:") {
+		uint32_t cap = 0u;
+		if (!parse_option_u32(raw.substr(5u), cap) || cap == 0u)
+			return false;
+		out_chunk = 0u;
+		out_explicit = false;
+		out_auto_cap = cap;
+		return true;
+	}
+	uint32_t val = 0u;
+	if (!parse_option_u32(raw, val))
+		return false;
+	out_chunk = val;
+	out_explicit = (val > 0u);
+	out_auto_cap = 0u;
+	return true;
+}
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_OPTIONS_H */

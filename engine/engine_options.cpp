@@ -87,7 +87,7 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
 	{"--decode-gpu", OptionValueKind::Enum, false, "", false},
 	{"--target-gpu", OptionValueKind::Enum, false, "", true},
 	{"--draft-gpu", OptionValueKind::Enum, false, "", true},
-	{"--prefill-chunk", OptionValueKind::Int, false, "", true},
+	{"--prefill-chunk", OptionValueKind::String, false, "", true},
 	{"--prefix-cache-mb", OptionValueKind::Int, false, "", false},
 	{"--prefix-cache-slots", OptionValueKind::Int, false, "", false},
 	{"--draft-tokens", OptionValueKind::Int, false, "", false},

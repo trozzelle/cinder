@@ -183,8 +183,12 @@ uint32_t parse_extra_prefill_chunk(const std::vector<std::string> &extra_args,
 		std::string_view val;
 		if (chunk_spec && match_arg_value(extra_args, i, chunk_spec->flag, val)) {
 			uint32_t parsed = 0u;
-			if (parse_option_u32(val, parsed))
-				prefill_chunk = (parsed > 0u) ? parsed : default_chunk;
+			bool is_explicit = false;
+			uint32_t auto_cap = 0u;
+			if (parse_prefill_chunk_arg(val, parsed, is_explicit, auto_cap)) {
+				const uint32_t eff = is_explicit ? parsed : auto_cap;
+				prefill_chunk = (eff > 0u) ? eff : default_chunk;
+			}
 		}
 	}
 	return prefill_chunk;
@@ -219,6 +223,7 @@ struct RouterEffectiveExtraOverrides {
 	bool has_draft_tokens = false;
 	uint32_t draft_tokens = 4u;
 	MatmulPath matmul_path = MatmulPath::Auto;
+	RecurrentStateFormat state_format = RecurrentStateFormat::Fp32;
 	bool prompt_copy = true;
 	bool hybrid_agree_set = false;
 };
@@ -255,8 +260,10 @@ RouterEffectiveExtraOverrides resolve_router_extra_overrides(const RouterModelCo
 				out.has_draft = true;
 		} else if (match_arg_value(m.extra_args, i, "--prefill-chunk", val)) {
 			uint32_t parsed = 0u;
-			if (parse_option_u32(val, parsed))
-				out.prefill_chunk = parsed;
+			bool is_explicit = false;
+			uint32_t auto_cap = 0u;
+			if (parse_prefill_chunk_arg(val, parsed, is_explicit, auto_cap))
+				out.prefill_chunk = is_explicit ? parsed : auto_cap;
 		} else if (match_arg_value(m.extra_args, i, "--draft-tokens", val)) {
 			uint32_t parsed = 0u;
 			if (parse_positive_u32_token(val, parsed)) {
@@ -265,6 +272,8 @@ RouterEffectiveExtraOverrides resolve_router_extra_overrides(const RouterModelCo
 			}
 		} else if (match_arg_value(m.extra_args, i, "--matmul-path", val)) {
 			(void)parse_matmul_path_name(val, out.matmul_path);
+		} else if (match_arg_value(m.extra_args, i, "--state-format", val)) {
+			(void)parse_live_state_format(val, out.state_format);
 		} else if (m.extra_args[i] == "--no-prompt-copy") {
 			out.prompt_copy = false;
 		} else if (match_arg_value(m.extra_args, i, "--draft-hybrid-agree", val)) {
@@ -413,6 +422,85 @@ int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, boo
 		(m.context_len == 0u) ? estimate_eagle3_kv_bytes_per_token_geom(e3_cfg) : 0u;
 	if (out_verify_rows)
 		*out_verify_rows = max_verify_rows;
+	return 0;
+}
+
+int inspect_standalone_drafter(const RouterModelConfig &m, KvCacheType kv_k, KvCacheType kv_v,
+                               bool require_on_disk, bool &out_sized, uint64_t &out_bytes,
+                               uint64_t &out_kv_bytes_per_token, std::string *err,
+                               uint32_t *out_verify_rows = nullptr)
+{
+	out_sized = false;
+	out_bytes = 0u;
+	out_kv_bytes_per_token = 0u;
+	if (out_verify_rows)
+		*out_verify_rows = 0u;
+
+	const RouterEffectiveExtraOverrides eff = resolve_router_extra_overrides(m);
+	DraftMode dmode = DraftMode::External;
+	if (!m.draft_mode.empty()) {
+		if (!parse_draft_mode_name(m.draft_mode, dmode))
+			return 0;
+	} else if (!m.mtp_model_path.empty()) {
+		dmode = DraftMode::Mtp;
+	} else if (!m.draft_model_path.empty()) {
+		dmode = DraftMode::External;
+	} else {
+		return 0;
+	}
+	if (dmode != DraftMode::External && dmode != DraftMode::Mtp)
+		return 0;
+
+	const std::string &probe_path =
+		(dmode == DraftMode::External)
+			? m.draft_model_path
+			: (!m.mtp_model_path.empty() ? m.mtp_model_path : m.model_path);
+	if (probe_path.empty())
+		return 0;
+	struct stat st = {};
+	if (::stat(probe_path.c_str(), &st) != 0) {
+		if (!require_on_disk)
+			return 0;
+		if (err) {
+			*err = std::string(dmode == DraftMode::External ? "draft model '"
+			                                                : "MTP model '") +
+			       probe_path + "': " + std::strerror(errno);
+		}
+		return -errno;
+	}
+
+	EngineOptions o{};
+	o.draft_mode = dmode;
+	o.draft_model_path = m.draft_model_path;
+	o.mtp_model_path = m.mtp_model_path;
+	o.context_len = m.context_len;
+	o.prefill_chunk = (eff.prefill_chunk > 0u) ? eff.prefill_chunk : kRouterDefaultPrefillChunk;
+	o.draft_tokens = eff.has_draft_tokens ? eff.draft_tokens : 4u;
+	o.draft_tokens_explicit = eff.has_draft_tokens;
+	o.matmul_path = eff.matmul_path;
+	o.kv_type_k = kv_k;
+	o.kv_type_v = kv_v;
+	o.state_format = eff.state_format;
+	auto to_gpu = [](FitGpuChoice g) -> GpuChoice {
+		return (g == FitGpuChoice::Hip) ? GpuChoice::Hip : GpuChoice::Metal;
+	};
+	o.target_gpu = to_gpu(eff.has_target ? eff.target_gpu : FitGpuChoice::Metal);
+	o.draft_gpu = to_gpu(eff.has_draft ? eff.draft_gpu : FitGpuChoice::Hip);
+
+	FitRequest req{};
+	const int rc = inspect_standalone_spec_drafter_fit(o, m.model_path, req, err);
+	if (rc != 0)
+		return rc;
+	out_sized = req.spec_draft_sized;
+	out_bytes = req.spec_draft_fixed_bytes;
+	out_kv_bytes_per_token = req.spec_draft_kv_bytes_per_token;
+	if (out_verify_rows) {
+		const uint32_t verify_window =
+			(dmode == DraftMode::Mtp && eff.prompt_copy)
+				? std::max<uint32_t>(o.draft_tokens, kRouterMaxVerifyWindow)
+				: o.draft_tokens;
+		*out_verify_rows = verify_window + 1u;
+	}
 	return 0;
 }
 
@@ -1202,6 +1290,11 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	} else if (rc == 0 && !m.eagle3_model_path.empty()) {
 		rc = inspect_eagle3_drafter(m, ops_.inspect_model_isq != nullptr, d2_sized,
 		                            d2_bytes, d2_kv_bytes, &ierr, &d2_verify_rows);
+	} else if (rc == 0 && (!m.draft_model_path.empty() || !m.mtp_model_path.empty() ||
+	                       m.draft_mode == "mtp")) {
+		rc = inspect_standalone_drafter(m, kv_k, kv_v, ops_.inspect_model_isq != nullptr,
+		                                d2_sized, d2_bytes, d2_kv_bytes, &ierr,
+		                                &d2_verify_rows);
 	}
 	lk.lock();
 	slot.inspecting = false;

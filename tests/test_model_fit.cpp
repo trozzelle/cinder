@@ -725,6 +725,21 @@ void test_speculative_drafter_sizing()
 		assert(with.hip_bytes == without.hip_bytes + req.spec_draft_fixed_bytes +
 						       8192ull * req.spec_draft_kv_bytes_per_token);
 
+		/* Shared standalone drafter estimator matches build_engine_fit_request() and scales
+		 * launch-width scratch/SWA state when prefill_chunk grows. */
+		FitRequest standalone_req{};
+		assert(inspect_standalone_spec_drafter_fit(o, "", standalone_req, &err) == 0);
+		assert(standalone_req.spec_draft_sized);
+		assert(standalone_req.spec_draft_fixed_bytes == req.spec_draft_fixed_bytes);
+		assert(standalone_req.spec_draft_kv_bytes_per_token ==
+		       req.spec_draft_kv_bytes_per_token);
+
+		EngineOptions o_wide = o;
+		o_wide.prefill_chunk = 2048u;
+		FitRequest wide_req{};
+		assert(inspect_standalone_spec_drafter_fit(o_wide, "", wide_req, &err) == 0);
+		assert(wide_req.spec_draft_fixed_bytes > standalone_req.spec_draft_fixed_bytes);
+
 		/* A missing draft checkpoint is an error, not a silently unsized drafter. */
 		o.draft_model_path = td.path + "/missing.gguf";
 		assert(build_engine_fit_request(o, store, cfg, req, &err) != 0);

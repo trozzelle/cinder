@@ -224,6 +224,15 @@ int build_engine_fit_request(const EngineOptions &opts,
 bool fit_request_needs_hip(const FitRequest &req);
 
 /*
+ * Size a standalone speculative drafter (DraftMode::External --draft-model, separate --mtp-model,
+ * or cross-GPU embedded MTP on target_model_path) into `req` using the same metadata-only
+ * single-source estimator as build_engine_fit_request().
+ */
+int inspect_standalone_spec_drafter_fit(const EngineOptions &opts,
+                                        const std::string &target_model_path, FitRequest &req,
+                                        std::string *err = nullptr);
+
+/*
  * Device bytes of a DFlash2 sidecar drafter next to its target: F16 projections, convs, fc, optional own
  * embedding / head and selector, F32 KV rings, tap staging and draft scratch.
  */
