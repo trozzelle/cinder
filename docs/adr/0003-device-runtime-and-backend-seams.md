@@ -69,7 +69,7 @@ This ADR defines the binding contract for shared GPU runtime plumbing and for sh
 1. **Single Metal bring-up owner:** Zero calls to `macrdna_metal_ctx_create` or `MTLCreateSystemDefaultDevice` anywhere in `engine/` outside `engine/metal_runtime.{h,mm}` (`METAL_TRANSITIONAL_ALLOWLIST` is empty).
 2. **Single HIP/CUDA bring-up owner:** Zero `dlopen(` for GPU libraries (only non-GPU `libespeak-ng` in `engine/kokoro_g2p.cpp` is allowlisted) and zero `hipModuleLoadData` / `hipModuleLoad` / `cuModuleLoadData` / `cuModuleLoad` calls anywhere in `engine/` outside `engine/hip_runtime.{h,cpp}` (`HIP_TRANSITIONAL_ALLOWLIST` is empty).
 3. **No divergent GGML variant index tables:** Single `kGgmlTypeCount` / `ggml_type_index` definition in `engine/quant_format.h`; zero duplicate `ggml_type_index(` definitions or legacy `ggml_variant(` references elsewhere in `engine/`.
-4. **Zero-GPU transitive include isolation:** `engine/model_fit.{h,cpp}`, `engine/engine_{options,config}.h`, `engine/model_memory_geometry.{h,cpp}`, `engine/scope_capture.{h,cpp}`, and `engine/snapshot_disk_codec.{h,cpp}` never transitively include GPU runtime, backend, or scheduler headers.
+4. **Zero-GPU transitive include isolation:** `engine/model_fit.{h,cpp}`, `engine/engine_{options,config}.h`, `engine/cli_options.h`, `engine/model_memory_geometry.{h,cpp}`, `engine/scope_capture.{h,cpp}`, and `engine/snapshot_disk_codec.{h,cpp}` never transitively include GPU runtime, backend, or scheduler headers.
 5. **No drafter-specific virtuals on `ComputeBackend`:** Zero `dflash2` or `eagle3` method declarations in `engine/backend.h`.
 
 Any intentional change to these seams MUST update this ADR and `scripts/check-runtime-seams.sh` in the same PR.

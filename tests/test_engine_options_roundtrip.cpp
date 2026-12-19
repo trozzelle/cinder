@@ -14,6 +14,7 @@
  *   - Canonical enum string table round-trips for KV types, execution modes, and auto policies.
  */
 
+#include "cli/cinder_daemon_check.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router_config.h"
 #include "cli_options.h"
@@ -778,6 +779,45 @@ void test_router_to_child_argv_roundtrip()
 	            cases.size());
 }
 
+void test_cinder_daemon_check_canonical_gpu_parsing()
+{
+	/* Default is single-metal (does not require macrdnad). */
+	CHECK(!engine_args_require_hip({}));
+	CHECK(!engine_args_require_hip({"--mode", "single-metal"}));
+	CHECK(!engine_args_require_hip({"--mode", "single-cpu"}));
+	CHECK(!engine_args_require_hip({"--mode", "auto"}));
+	CHECK(engine_args_require_hip({"--mode", "single-hip"}));
+
+	/* Non-canonical "amd" must be rejected just like parse_backend_kind(), not parsed as Hip. */
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "cpu", "--second-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "prefill-decode", "--prefill-gpu", "cpu", "--decode-gpu", "amd"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "speculative", "--draft-gpu", "cpu", "--target-gpu", "amd"}));
+
+	/* Canonical "cuda" must be recognized as Cuda (not ignored & left at Hip default). */
+	CHECK(!engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "cuda", "--second-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "prefill-decode", "--prefill-gpu", "cuda", "--decode-gpu", "metal"}));
+	CHECK(!engine_args_require_hip(
+		{"--mode", "speculative", "--draft-gpu", "cuda", "--target-gpu", "metal"}));
+
+	/* Canonical "hip" and "r9700" require macrdnad across multi-GPU modes. */
+	CHECK(engine_args_require_hip(
+		{"--mode", "layer-split", "--first-gpu", "r9700", "--second-gpu", "metal"}));
+	CHECK(engine_args_require_hip(
+		{"--mode", "expert-split", "--first-gpu", "metal", "--second-gpu", "hip"}));
+	CHECK(engine_args_require_hip(
+		{"--mode", "expert-split"})); /* default: Metal primary + Hip secondary */
+	CHECK(!engine_args_require_hip(
+		{"--mode", "expert-split", "--first-gpu", "metal", "--second-gpu", "cpu"}));
+
+	std::printf(
+		"  [PASS] cinder_daemon_check canonical GPU parsing matches parse_backend_kind\n");
+}
+
 } /* namespace */
 
 int main()
@@ -787,6 +827,7 @@ int main()
 	test_router_reserved_extra_args_rejected();
 	test_canonical_enum_roundtrips();
 	test_router_to_child_argv_roundtrip();
+	test_cinder_daemon_check_canonical_gpu_parsing();
 	std::printf("All engine_options round-trip tests passed.\n");
 	return 0;
 }

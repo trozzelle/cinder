@@ -7,7 +7,11 @@
 #ifndef CINDER_ENGINE_CLI_OPTIONS_H
 #define CINDER_ENGINE_CLI_OPTIONS_H
 
-#include "scheduler.h"
+#include "audio_config.h"
+#include "engine_config.h"
+#include "engine_options.h"
+#include "model_fit.h"
+#include "tts_config.h"
 
 #include <cctype>
 #include <cerrno>
