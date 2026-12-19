@@ -2590,7 +2590,16 @@ void test_spec_verify_rows_matmul_path_and_tight_split_cache_auto_ctx()
 			mla_qsa, eo_wide, /*experts_only=*/false, /*has_head=*/true, 4096u);
 		assert(sc_wide > sc_narrow);
 
-		/* Native max_seq_len=32768 dominates resolved ctx=4096 in QSA scratch score buffer. */
+		/* Wide verify rows (>128) also widen non-head activation/MLA scratch (has_head=false). */
+		const uint64_t sc_nohead_narrow = estimate_partition_scratch_bytes(
+			mla_qsa, eo_narrow, /*experts_only=*/false, /*has_head=*/false, 4096u);
+		const uint64_t sc_nohead_wide = estimate_partition_scratch_bytes(
+			mla_qsa, eo_wide, /*experts_only=*/false, /*has_head=*/false, 4096u);
+		assert(sc_nohead_wide > sc_nohead_narrow);
+
+		/* Native max_seq_len=32768 dominates resolved ctx=4096 in QSA scratch score buffer,
+		 * and heterogeneous qsa_compress_ratios use the minimum positive ratio (4 vs 64),
+		 * while small contexts respect HIP's 256-block QSA floor. */
 		ModelConfig mla_qsa_short = mla_qsa;
 		mla_qsa_short.max_seq_len = 4096u;
 		const uint64_t sc_32k_native = estimate_partition_scratch_bytes(
@@ -2598,6 +2607,47 @@ void test_spec_verify_rows_matmul_path_and_tight_split_cache_auto_ctx()
 		const uint64_t sc_4k_native = estimate_partition_scratch_bytes(
 			mla_qsa_short, eo_narrow, /*experts_only=*/false, /*has_head=*/true, 4096u);
 		assert(sc_32k_native > sc_4k_native);
+
+		ModelConfig mla_qsa_hetero = mla_qsa;
+		mla_qsa_hetero.compress_ratios = {64u, 4u};
+		const uint64_t sc_hetero = estimate_partition_scratch_bytes(
+			mla_qsa_hetero, eo_narrow, /*experts_only=*/false, /*has_head=*/true,
+			4096u);
+		/* 32768/4 + 2 = 8194 vs 32768/64 + 2 = 514 blocks -> delta == cap * (8194-514)*4 + ... */
+		assert(sc_hetero > sc_32k_native + 128ull * 7000ull * sizeof(float));
+
+		/* Bidirectional encoder retains full-sequence overhead instead of chunk-128 scratch. */
+		ModelConfig enc{};
+		enc.arch = ArchKind::Gemma3;
+		enc.encoder.bidirectional = true;
+		enc.encoder.task = ModelTask::Embedding;
+		enc.n_layers = 4u;
+		enc.d_model = 2048u;
+		enc.d_ff = 4096u;
+		enc.n_heads = 16u;
+		enc.n_kv_heads = 4u;
+		enc.head_dim = 128u;
+		enc.max_seq_len = 8192u;
+		enc.layer_kinds.assign(4u, LayerKind::FullAttention);
+		FakeStore enc_store;
+		enc_store.add("token_embd.weight", 64ull * kMiB);
+		for (uint32_t l = 0u; l < enc.n_layers; ++l)
+			enc_store.add("blk." + std::to_string(l) + ".attn_q.weight", 64ull * kMiB);
+		ModelFootprint enc_fp{};
+		assert(inspect_model_footprint_store(enc_store, enc, KvCacheType::F16,
+		                                     KvCacheType::F16, enc_fp) == 0);
+		assert(enc_fp.bidirectional);
+		HardwareProfile enc_hw{};
+		enc_hw.metal_working_set_bytes = 32ull * kGiB;
+		FitRequest enc_req{};
+		enc_req.mode_explicit = true;
+		enc_req.explicit_mode = FitExecMode::SingleMetal;
+		enc_req.requested_context_len = 8192u;
+		enc_req.max_batch_size = 1u;
+		const FitPlan enc_plan = plan_model_fit(enc_fp, enc_hw, enc_req);
+		assert(enc_plan.fits);
+		assert(enc_plan.metal_bytes >=
+		       enc_fp.total_weight_bytes + enc_fp.runtime_overhead_bytes);
 	}
 
 	std::printf("  [PASS] spec_verify_rows, matmul_path, and tight-budget split/cache "

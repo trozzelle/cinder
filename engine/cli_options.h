@@ -524,12 +524,31 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--prefill-chunk") {
 		const char *v = require_arg("--prefill-chunk");
-		if (!v || !parse_u32(v, opts.prefill_chunk)) {
+		if (!v) {
+			std::fprintf(stderr,
+			             "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
+			return -1;
+		}
+		const std::string_view sv(v);
+		if (sv.size() > 5u && sv.substr(0u, 5u) == "auto:") {
+			uint32_t cap = 0u;
+			if (!cinder::parse_option_u32(sv.substr(5u), cap) || cap == 0u) {
+				std::fprintf(stderr, "Error: invalid --prefill-chunk auto:<N> (N "
+				                     "must be >= 1)\n");
+				return -1;
+			}
+			opts.prefill_chunk = kDefaultPrefillChunk;
+			opts.prefill_chunk_explicit = false;
+			opts.prefill_chunk_auto_cap = cap;
+			return 1;
+		}
+		if (!parse_u32(v, opts.prefill_chunk)) {
 			std::fprintf(stderr, "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
 			return -1;
 		}
 		/* 0 asks the engine to size the chunk itself; any positive value is used as given. */
 		opts.prefill_chunk_explicit = (opts.prefill_chunk > 0u);
+		opts.prefill_chunk_auto_cap = 0u;
 		return 1;
 	}
 	if (arg == "--prefix-cache-slots") {
@@ -1110,7 +1129,8 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 	opts.explicit_flags.pd_min_prompt_tokens_set = state.pd_min_prompt_tokens_set;
 	opts.explicit_flags.split_layer_set = state.split_layer_set;
 	opts.explicit_flags.expert_ratio_set = state.expert_ratio_set;
-	opts.explicit_flags.prefill_chunk_set = opts.prefill_chunk_explicit;
+	opts.explicit_flags.prefill_chunk_set =
+		opts.prefill_chunk_explicit || (opts.prefill_chunk_auto_cap > 0u);
 }
 
 } /* namespace cinder::cli */

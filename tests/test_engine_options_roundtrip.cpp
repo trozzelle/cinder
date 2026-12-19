@@ -275,6 +275,20 @@ void test_canonical_enum_roundtrips()
 	CHECK(!parse_option_u32("4294967296", u));
 	CHECK(!parse_option_u32("12abc", u));
 
+	/* Verify --prefill-chunk auto:<N> sets upper-bound auto cap while preserving auto mode. */
+	{
+		EngineOptions eo{};
+		cli::EngineCliState st{};
+		const char *argv[] = {"cinder-serve", "--prefill-chunk", "auto:512"};
+		int i = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv), i, eo, st) == 1);
+		cli::finalize_engine_options(eo, st);
+		CHECK(!eo.prefill_chunk_explicit);
+		CHECK(eo.prefill_chunk == kDefaultPrefillChunk);
+		CHECK(eo.prefill_chunk_auto_cap == 512u);
+		CHECK(eo.explicit_flags.prefill_chunk_set);
+	}
+
 	std::printf("  [PASS] canonical enum round-trips (kv_type, exec_mode, auto_policy, "
 	            "matmul_path, u32)\n");
 }

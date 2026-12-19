@@ -466,6 +466,7 @@ RouterCalibratedFitHints resolve_router_calibrated_hints(const RouterConfig &cfg
  */
 FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &hw,
                               const FitRequest &req, const std::string &model_path,
+                              uint64_t base_model_weight_bytes,
                               const CalibrationProfile *cal_profile,
                               const CalibrationMatchResult *cal_match)
 {
@@ -479,9 +480,12 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
 
 	CalibratedEngineOverrides model_cal{};
 	if (cal_profile && cal_match) {
+		const uint64_t key_weight_bytes = (base_model_weight_bytes > 0u)
+		                                          ? base_model_weight_bytes
+		                                          : fp.total_weight_bytes;
 		const std::string mkey =
 			make_calibration_model_key(fp.arch, fp.weight_format_label, fp.n_layers,
-		                                   fp.d_model, fp.total_weight_bytes, model_path);
+		                                   fp.d_model, key_weight_bytes, model_path);
 		model_cal = resolve_calibrated_overrides(*cal_profile, *cal_match, mkey,
 		                                         CalibrationExplicitFlags{});
 	}
@@ -746,6 +750,8 @@ struct DevicePoolManager::Slot {
 	FitPlan           plan;
 	bool              plan_valid       = false;
 	ModelFootprint    footprint;
+	uint64_t base_model_weight_bytes =
+		0u; /* pre-LoRA checkpoint weight bytes for calibration key */
 	std::string resolved_weights;
 	uint64_t inspected_pinned_metal = 0u;
 	uint64_t inspected_pinned_hip = 0u;
@@ -1011,6 +1017,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		}
 		if (irc != 0)
 			return fail(irc, "cannot inspect pinned model '" + m->id + "': " + ierr);
+		const uint64_t base_weight_bytes = fp.total_weight_bytes;
 		if (m->vision_gpu != "disabled") {
 			const int mrc = apply_mmproj_footprint(m->mmproj_path, fp, &ierr);
 			if (mrc != 0)
@@ -1050,8 +1057,8 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			cal_hints.has_profile ? &cal_hints.profile : nullptr;
 		const CalibrationMatchResult *cmatch =
 			cal_hints.has_profile ? &cal_hints.match : nullptr;
-		const FitPlan plan =
-			plan_router_model_fit(fp, hw, req, m->model_path, cprof, cmatch);
+		const FitPlan plan = plan_router_model_fit(fp, hw, req, m->model_path,
+		                                           base_weight_bytes, cprof, cmatch);
 		if (plan.fits) {
 			locked_metal += plan.metal_bytes;
 			locked_hip += plan.hip_bytes;
@@ -1065,7 +1072,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized, d2_bytes,
 		                         d2_kv_bytes, cal_split, cal_hints.fit_hint,
 		                         cfg.auto_disagg, d2_verify_rows),
-			m->model_path, cprof, cmatch);
+			m->model_path, base_weight_bytes, cprof, cmatch);
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
@@ -1180,6 +1187,7 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	} else {
 		rc = ops_.inspect_model(m.model_path, kv_k, kv_v, fp, &ierr);
 	}
+	const uint64_t base_weight_bytes = fp.total_weight_bytes;
 	if (rc == 0)
 		rc = apply_mmproj_footprint(mmproj, fp, &ierr);
 	if (rc == 0 && !m.loras.empty())
@@ -1199,6 +1207,7 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	slot.inspecting = false;
 	if (rc == 0 && slot.footprint_epoch == epoch) {
 		slot.footprint = std::move(fp);
+		slot.base_model_weight_bytes = base_weight_bytes;
 		slot.spec_draft_sized = d2_sized;
 		slot.spec_draft_fixed_bytes = d2_bytes;
 		slot.spec_draft_kv_bytes = d2_kv_bytes;
@@ -1305,9 +1314,9 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			has_calibration_profile_ ? &calibration_profile_ : nullptr;
 		const CalibrationMatchResult *cmatch =
 			has_calibration_profile_ ? &calibration_match_ : nullptr;
-		const FitPlan plan =
-			plan_router_model_fit(s->footprint, hw_, make_fit_request_locked(*s),
-		                              s->cfg.model_path, cprof, cmatch);
+		const FitPlan plan = plan_router_model_fit(
+			s->footprint, hw_, make_fit_request_locked(*s), s->cfg.model_path,
+			s->base_model_weight_bytes, cprof, cmatch);
 		s->plan            = plan;
 		s->plan_valid      = true;
 		res.plan           = plan;
@@ -1818,7 +1827,7 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 	const bool emit_resolved_chunk = (plan.resolved_prefill_chunk > 0u &&
 	                                  parse_extra_prefill_chunk(m.extra_args, 0u) == 0u);
 	if (emit_resolved_chunk)
-		add("--prefill-chunk", std::to_string(plan.resolved_prefill_chunk));
+		add("--prefill-chunk", "auto:" + std::to_string(plan.resolved_prefill_chunk));
 
 	if (m.max_batch_size)
 		add("--max-batch-size", std::to_string(*m.max_batch_size));

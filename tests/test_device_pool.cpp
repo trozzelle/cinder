@@ -3124,7 +3124,7 @@ void test_router_auto_chunk_reservation_and_forwarding()
 		CHECK(r_dense.ok());
 		CHECK(r_dense.plan.resolved_prefill_chunk == 512u);
 		const auto a_dense = build_child_serve_args(m_dense, r_dense.plan, "/tmp/d.port");
-		CHECK_STR(flag_value(a_dense, "--prefill-chunk"), "512");
+		CHECK_STR(flag_value(a_dense, "--prefill-chunk"), "auto:512");
 
 		EngineOptions eo128{};
 		eo128.prefill_chunk = 128u;
@@ -3146,7 +3146,7 @@ void test_router_auto_chunk_reservation_and_forwarding()
 		CHECK(r_moe.ok());
 		CHECK(r_moe.plan.resolved_prefill_chunk == 2048u);
 		const auto a_moe = build_child_serve_args(m_moe, r_moe.plan, "/tmp/m.port");
-		CHECK_STR(flag_value(a_moe, "--prefill-chunk"), "2048");
+		CHECK_STR(flag_value(a_moe, "--prefill-chunk"), "auto:2048");
 	}
 
 	/* 2. Tight HIP headroom (pinned neighbor consumes almost all VRAM): router clamps
@@ -3200,7 +3200,7 @@ void test_router_auto_chunk_reservation_and_forwarding()
 		CHECK(r_tight.ok());
 		CHECK(r_tight.plan.resolved_prefill_chunk == 128u);
 		const auto a_tight = build_child_serve_args(m_moe, r_tight.plan, "/tmp/t.port");
-		CHECK_STR(flag_value(a_tight, "--prefill-chunk"), "128");
+		CHECK_STR(flag_value(a_tight, "--prefill-chunk"), "auto:128");
 	}
 
 	/* 3. extra_args = ["--prefill-chunk", "0"] is normalized to a single emitted
@@ -3243,7 +3243,7 @@ void test_router_auto_chunk_reservation_and_forwarding()
 		CHECK(r_zero.plan.resolved_prefill_chunk == 512u);
 		const auto a_zero = build_child_serve_args(m_zero, r_zero.plan, "/tmp/z.port");
 		CHECK(std::count(a_zero.begin(), a_zero.end(), "--prefill-chunk") == 1);
-		CHECK_STR(flag_value(a_zero, "--prefill-chunk"), "512");
+		CHECK_STR(flag_value(a_zero, "--prefill-chunk"), "auto:512");
 
 		const AcquireResult r_ma = pool.acquire("moe-auto", 2000u);
 		const AcquireResult r_ms = pool.acquire("moe-scalar", 3000u);

@@ -531,19 +531,28 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 				         sizeof(float);
 			}
 		}
-		if (cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u &&
-		    cfg.indexer_kpool > 0u) {
-			const uint64_t eff_ctx = std::max<uint64_t>(ctx_len, cfg.max_seq_len);
-			const uint64_t max_blk =
-				std::max<uint64_t>(256ull, eff_ctx / cfg.indexer_kpool + 2ull);
-			const uint64_t sel_blk =
-				std::max<uint64_t>(1ull, cfg.indexer_top_k / cfg.indexer_kpool);
-			bytes +=
-				cap *
-				(static_cast<uint64_t>(cfg.indexer_n_heads) * cfg.indexer_head_dim +
-			         cfg.indexer_head_dim + max_blk) *
-				sizeof(float);
-			bytes += cap * (sel_blk + 1ull) * sizeof(uint32_t);
+		if (cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u) {
+			uint32_t min_kpool = 0u;
+			for (uint32_t r : cfg.compress_ratios) {
+				if (r > 0u && (min_kpool == 0u || r < min_kpool))
+					min_kpool = r;
+			}
+			if (min_kpool == 0u)
+				min_kpool = cfg.indexer_kpool;
+			if (min_kpool > 0u) {
+				const uint64_t eff_ctx =
+					std::max<uint64_t>(ctx_len, cfg.max_seq_len);
+				const uint64_t max_blk =
+					std::max<uint64_t>(256ull, eff_ctx / min_kpool + 2ull);
+				const uint64_t sel_blk =
+					std::max<uint64_t>(1ull, cfg.indexer_top_k / min_kpool);
+				bytes += cap *
+				         (static_cast<uint64_t>(cfg.indexer_n_heads) *
+				                  cfg.indexer_head_dim +
+				          cfg.indexer_head_dim + max_blk) *
+				         sizeof(float);
+				bytes += cap * (sel_blk + 1ull) * sizeof(uint32_t);
+			}
 		}
 		if (cfg.has_ple()) {
 			const uint64_t emb_dim =

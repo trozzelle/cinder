@@ -1070,7 +1070,9 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device, const ModelStore &st
                                     uint32_t layer_end = 0u, bool has_head = true,
                                     uint32_t moe_cache_slots = 0u)
 {
-	const uint32_t ceiling = auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
+	const uint32_t ceiling = (opts.prefill_chunk_auto_cap > 0u)
+	                                 ? opts.prefill_chunk_auto_cap
+	                                 : auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
 	if (ceiling <= kDefaultPrefillChunk)
 		return kDefaultPrefillChunk;
 
@@ -3173,7 +3175,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			                                                   : kDefaultPrefillChunk;
 			const KvPoolConfig sc_kv_cfg = build_paged_kv_config(
 				opts_, cfg_, opts_.context_len, effective_slots_, pool_tokens,
-				is_d2 ? pchunk : std::max(pchunk, spec_max_verify_rows(opts_)),
+				std::max(pchunk, spec_max_verify_rows(opts_)),
 				/*allow_grow=*/true);
 			rc = primary_->alloc_state_paged(sc_kv_cfg);
 			if (rc != 0) {
@@ -3332,10 +3334,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk
 			                                                   : kDefaultPrefillChunk;
-			const KvPoolConfig kv_cfg =
-				build_paged_kv_config(opts_, cfg_, opts_.context_len,
-			                              effective_slots_, pool_tokens, pchunk,
-			                              /*allow_grow=*/true);
+			const KvPoolConfig kv_cfg = build_paged_kv_config(
+				opts_, cfg_, opts_.context_len, effective_slots_, pool_tokens,
+				std::max(pchunk, spec_max_verify_rows(opts_)),
+				/*allow_grow=*/true);
 			rc = primary_->alloc_state_paged(kv_cfg);
 			if (rc == 0 && secondary_)
 				rc = secondary_->alloc_state(opts_.context_len);

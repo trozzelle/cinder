@@ -154,8 +154,8 @@ struct PartitionStateTerms {
 
 bool uses_specialized_modality_overhead(const ModelConfig &cfg)
 {
-	return cfg.arch == ArchKind::Qwen3Tts || cfg.arch == ArchKind::Kokoro || cfg.is_whisper() ||
-	       cfg.is_parakeet();
+	return cfg.is_bidirectional() || cfg.arch == ArchKind::Qwen3Tts ||
+	       cfg.arch == ArchKind::Kokoro || cfg.is_whisper() || cfg.is_parakeet();
 }
 
 uint64_t resolve_partition_scratch_bytes(const ModelFootprint &fp, const FitRequest &req,
@@ -1790,7 +1790,8 @@ int open_drafter_store(const std::string &path,
  * selected like the engine loader (blk.<n_layers>.*, or blk.0.* in an MTP-only checkpoint, plus nextn.* / mtp.*),
  * its own embedding, head and runtime overhead, and a one-slot FP16 MTP KV cache (+ GLM-5 DSA indexer rows).
  */
-void describe_mtp_drafter(const ModelStore &store, const ModelConfig &cfg, FitRequest &req)
+void describe_mtp_drafter(const EngineOptions &o, const ModelStore &store, const ModelConfig &cfg,
+                          FitRequest &req)
 {
 	uint32_t mtp_l = cfg.mtp_layer_idx();
 	if (!store.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight") &&
@@ -1823,8 +1824,19 @@ void describe_mtp_drafter(const ModelStore &store, const ModelConfig &cfg, FitRe
 		if (dp.kpool > 0u)
 			kv_per_tok += (idx_row + dp.kpool - 1ull) / dp.kpool;
 	}
-	req.spec_draft_sized              = true;
-	req.spec_draft_fixed_bytes        = weights + runtime_overhead_bytes(cfg);
+	EngineOptions draft_opts{};
+	draft_opts.prefill_chunk = (o.prefill_chunk > 0u) ? o.prefill_chunk : kDefaultPrefillChunk;
+	draft_opts.max_batch_size = 1u;
+	draft_opts.matmul_path = o.matmul_path;
+	const uint32_t draft_ctx =
+		(o.context_len > 0u)
+			? o.context_len
+			: (cfg.max_seq_len > 0u ? std::min(cfg.max_seq_len, kDefaultAutoContextCap)
+	                                        : 4096u);
+	req.spec_draft_sized = true;
+	req.spec_draft_fixed_bytes =
+		weights + estimate_partition_scratch_bytes(cfg, draft_opts, /*experts_only=*/false,
+	                                                   /*has_head=*/true, draft_ctx);
 	req.spec_draft_kv_bytes_per_token = kv_per_tok;
 }
 
@@ -1881,12 +1893,12 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 			if (o.draft_gpu == o.target_gpu)
 				req.spec_draft_sized = true;
 			else
-				describe_mtp_drafter(store, cfg, req);
+				describe_mtp_drafter(o, store, cfg, req);
 			return 0;
 		}
 		if (int rc = open_drafter_store(o.mtp_model_path, "MTP model", draft_store, draft_cfg, err); rc != 0)
 			return rc;
-		describe_mtp_drafter(*draft_store, draft_cfg, req);
+		describe_mtp_drafter(o, *draft_store, draft_cfg, req);
 		return 0;
 	case DraftMode::External: {
 		if (o.draft_model_path.empty())
@@ -1902,9 +1914,26 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 		ModelFootprint dfp;
 		inspect_model_footprint_store(*draft_store, draft_cfg, quant_ok ? o.kv_type_k : KvCacheType::F16,
 					      quant_ok ? o.kv_type_v : KvCacheType::F16, dfp, o.state_format);
+		EngineOptions draft_opts{};
+		draft_opts.prefill_chunk =
+			(o.prefill_chunk > 0u) ? o.prefill_chunk : kDefaultPrefillChunk;
+		draft_opts.max_batch_size = 1u;
+		draft_opts.matmul_path = o.matmul_path;
+		const uint32_t draft_ctx =
+			(o.context_len > 0u)
+				? o.context_len
+				: (draft_cfg.max_seq_len > 0u
+		                           ? std::min(draft_cfg.max_seq_len, kDefaultAutoContextCap)
+		                           : 4096u);
+		const uint64_t draft_scratch =
+			uses_specialized_modality_overhead(draft_cfg)
+				? dfp.runtime_overhead_bytes
+				: estimate_partition_scratch_bytes(draft_cfg, draft_opts,
+		                                                   /*experts_only=*/false,
+		                                                   /*has_head=*/true, draft_ctx);
 		req.spec_draft_sized              = true;
-		req.spec_draft_fixed_bytes        = dfp.total_weight_bytes + 2ull * dfp.recurrent_state_per_slot +
-						    dfp.runtime_overhead_bytes;
+		req.spec_draft_fixed_bytes = dfp.total_weight_bytes +
+		                             2ull * dfp.recurrent_state_per_slot + draft_scratch;
 		req.spec_draft_kv_bytes_per_token = dfp.kv_bytes_per_token;
 		return 0;
 	}
