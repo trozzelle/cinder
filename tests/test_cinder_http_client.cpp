@@ -947,8 +947,8 @@ void test_stream_response_caps_and_error_ordering()
 				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
 				"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
 			send_all(cfd, head);
-			for (int i = 0; i < 4; ++i) {
-				::usleep(70000);
+			for (int i = 0; i < 5; ++i) {
+				::usleep(140000);
 				const std::string ev = "data: chunk" + std::to_string(i) + "\n\n";
 				char hdr[32];
 				std::snprintf(hdr, sizeof(hdr), "%zx\r\n", ev.size());
@@ -957,7 +957,8 @@ void test_stream_response_caps_and_error_ordering()
 			send_all(cfd, "e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n");
 		});
 		HttpRequestOptions opts;
-		opts.timeout_ms = 200; /* 4 * 70ms = 280ms > 200ms total, but each gap < 200ms */
+		opts.timeout_ms =
+			500; /* 5 * 140ms = 700ms > 500ms total, with 360ms per-gap CI jitter margin */
 		opts.inactivity_timeout = true;
 		HttpStreamResult res;
 		std::string err;
@@ -970,7 +971,7 @@ void test_stream_response_caps_and_error_ordering()
 			},
 			&err);
 		assert(rc == 0);
-		assert(evs.size() == 4u);
+		assert(evs.size() == 5u);
 	}
 
 	/* 5. sse_unbounded preserves upfront non-SSE cap while allowing unbounded SSE. */
