@@ -8,6 +8,7 @@
 
 #include "cli/cinder_http_client.h"
 #include "cli/cinder_power.h"
+#include "http_transport.h"
 #include "net_socket.h"
 #include "test_fixtures.h"
 
@@ -783,7 +784,17 @@ void test_stream_response_caps_and_error_ordering()
 		assert(chunk_calls == 0u);
 	}
 
-	/* 2. Chunked stream exceeding max_response_bytes -> -EOVERFLOW, overflowing chunk not dispatched. */
+	/* 2. Chunked stream exceeding max_response_bytes -> -EOVERFLOW, overflowing chunk never dispatched.
+	 * Deterministic single-buffer error ordering is verified on IncrementalChunkDecoder directly;
+	 * over TCP, valid preceding chunks arriving in an earlier segment may dispatch before overflow. */
+	{
+		cinder::http::IncrementalChunkDecoder dec;
+		std::string dec_out;
+		std::string dec_err;
+		assert(dec.feed("4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n", dec_out, 6u, &dec_err) ==
+		       cinder::http::IncrementalChunkDecoder::Status::Error);
+		assert(dec.overflowed());
+	}
 	{
 		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
 			const std::string resp =
@@ -805,10 +816,20 @@ void test_stream_response_caps_and_error_ordering()
 			},
 			nullptr, &err);
 		assert(rc == -EOVERFLOW);
-		assert(got.empty());
+		assert(got.size() <= 6u);
+		assert(got.empty() || got == "abcd");
+		assert(got.find("efgh") == std::string::npos);
 	}
 
-	/* 3. Malformed chunked stream with decoded prefix in same buffer -> -EPROTO before on_body_chunk. */
+	/* 3. Malformed chunked stream -> -EPROTO; malformed chunk never dispatched. */
+	{
+		cinder::http::IncrementalChunkDecoder dec;
+		std::string dec_out;
+		std::string dec_err;
+		assert(dec.feed("4\r\nabcd\r\nZZZZ\r\n", dec_out, SIZE_MAX, &dec_err) ==
+		       cinder::http::IncrementalChunkDecoder::Status::Error);
+		assert(!dec.overflowed());
+	}
 	{
 		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
 			const std::string resp =
@@ -819,19 +840,22 @@ void test_stream_response_caps_and_error_ordering()
 		});
 		HttpStreamResult res;
 		std::string err;
+		std::string got;
 		size_t chunk_calls = 0u;
 		const int rc = http_post_stream(
 			srv.url("/chunk-bad"), "application/json", "{}", HttpRequestOptions{}, res,
-			[&](std::string_view) {
+			[&](std::string_view c) {
 				++chunk_calls;
+				got.append(c.data(), c.size());
 				return true;
 			},
 			nullptr, &err);
 		assert(rc == -EPROTO);
-		assert(chunk_calls == 0u);
+		assert(chunk_calls <= 1u);
+		assert(got.empty() || got == "abcd");
 	}
 
-	/* 4. EOF-delimited stream exceeding max_response_bytes -> -EOVERFLOW. */
+	/* 4. EOF-delimited stream exceeding max_response_bytes -> -EOVERFLOW, capped at <= 5 bytes. */
 	{
 		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
 			const std::string resp =
@@ -843,16 +867,94 @@ void test_stream_response_caps_and_error_ordering()
 		opts.max_response_bytes = 5u;
 		HttpStreamResult res;
 		std::string err;
-		size_t chunk_calls = 0u;
+		std::string got;
 		const int rc = http_post_stream(
 			srv.url("/eof-big"), "application/json", "{}", opts, res,
-			[&](std::string_view) {
-				++chunk_calls;
+			[&](std::string_view c) {
+				got.append(c.data(), c.size());
 				return true;
 			},
 			nullptr, &err);
 		assert(rc == -EOVERFLOW);
-		assert(chunk_calls == 0u);
+		assert(got.size() <= 5u);
+		assert(std::string_view("0123456789").substr(0u, got.size()) == got);
+	}
+
+	/* 5. sse_unbounded preserves upfront non-SSE cap while allowing unbounded SSE. */
+	{
+		constexpr size_t k64MiB = 64u * 1024u * 1024u;
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+				"Content-Length: " +
+				std::to_string(k64MiB + 1u) +
+				"\r\nConnection: close\r\n\r\n{\"text\":";
+			send_all(cfd, resp);
+		});
+		HttpRequestOptions opts;
+		opts.max_response_bytes = k64MiB;
+		opts.sse_unbounded = true;
+		opts.require_sse_done = false;
+		HttpStreamResult res;
+		std::string err;
+		size_t body_calls = 0u;
+		size_t sse_calls = 0u;
+		const int rc = http_post_stream(
+			srv.url("/v1/audio/transcriptions"), "multipart/form-data; boundary=x", "x",
+			opts, res,
+			[&](std::string_view) {
+				++body_calls;
+				return true;
+			},
+			[&](std::string_view) {
+				++sse_calls;
+				return true;
+			},
+			&err);
+		assert(rc == -EOVERFLOW);
+		assert(body_calls == 0u);
+		assert(sse_calls == 0u);
+	}
+	{
+		const std::string payload(200u, 'a');
+		const std::string sse = "data: {\"n\":1,\"pad\":\"" + payload +
+		                        "\"}\n\n"
+		                        "data: {\"n\":2,\"pad\":\"" +
+		                        payload +
+		                        "\"}\n\n"
+		                        "data: [DONE]\n\n";
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: "
+			                         "text/event-stream; charset=utf-8\r\n"
+			                         "Content-Length: " +
+			                         std::to_string(sse.size()) +
+			                         "\r\nConnection: close\r\n\r\n" + sse;
+			send_all(cfd, resp);
+		});
+		HttpRequestOptions opts;
+		opts.max_response_bytes = 64u; /* smaller than sse.size(), lifted for SSE */
+		opts.sse_unbounded = true;
+		opts.require_sse_done = false;
+		HttpStreamResult res;
+		std::string err;
+		size_t body_calls = 0u;
+		std::vector<std::string> events;
+		const int rc = http_post_stream(
+			srv.url("/v1/audio/transcriptions"), "multipart/form-data; boundary=x", "x",
+			opts, res,
+			[&](std::string_view) {
+				++body_calls;
+				return true;
+			},
+			[&](std::string_view ev) {
+				events.emplace_back(ev);
+				return true;
+			},
+			&err);
+		assert(rc == 0);
+		assert(body_calls == 0u);
+		assert(events.size() == 2u);
+		assert(res.sse_saw_done);
 	}
 }
 

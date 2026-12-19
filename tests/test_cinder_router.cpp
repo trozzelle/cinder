@@ -5337,6 +5337,54 @@ bool test_multiline_sse_model_rewrite_and_response_id_capture()
 		      "truncated chunked Responses SSE must not record response route");
 	}
 
+	/* 6. Router SSE rewriting preserves retry:, standalone id:, and explicit empty id:. */
+	{
+		const std::string sse = "retry: 2500\n\n"
+					"id: ctrl-1\n\n"
+					"id:\n\n"
+					"event: delta\n"
+					"id:\n"
+					"retry: 5000\n"
+					"data: "
+					"{\"id\":\"cmpl-1\",\"model\":\"internal\",\"choices\":[{"
+					"\"delta\":{\"content\":\"ok\"}}]}\n\n"
+					"id: ev-2\n"
+					"data: "
+					"{\"id\":\"cmpl-2\",\"model\":\"internal\",\"choices\":[{"
+					"\"delta\":{\"content\":\"!\"}}]}\n\n"
+					"data: [DONE]\n\n";
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 200 OK\r\n"
+		                               "Content-Type: text/event-stream; charset=utf-8\r\n"
+		                               "Content-Length: " +
+		                               std::to_string(sse.size()) +
+		                               "\r\n"
+		                               "Connection: close\r\n\r\n" +
+		                               sse;
+	}
+	{
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+		                      "{\"model\":\"coder:fast\",\"stream\":true,\"messages\":[]}",
+		                      auth);
+		CHECK(r.status == 200, "SSE control-field rewrite must return 200");
+		const std::string expected = "retry: 2500\n\n"
+					     "id: ctrl-1\n\n"
+					     "id:\n\n"
+					     "event: delta\n"
+					     "id:\n"
+					     "retry: 5000\n"
+					     "data: "
+					     "{\"id\":\"cmpl-1\",\"model\":\"coder:fast\","
+					     "\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"
+					     "id: ev-2\n"
+					     "data: "
+					     "{\"id\":\"cmpl-2\",\"model\":\"coder:fast\","
+					     "\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n"
+					     "data: [DONE]\n\n";
+		CHECK(r.body == expected, "router SSE rewriting must preserve retry, "
+		                          "standalone/empty id, and omit absent fields");
+	}
+
 	srv.stop();
 	std::printf("[PASS] test_multiline_sse_model_rewrite_and_response_id_capture\n");
 	return true;

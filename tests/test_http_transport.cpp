@@ -581,6 +581,55 @@ void test_sse_frame_parser()
 		CHECK_EQ(comments.size(), 1u);
 		CHECK_EQ(events.size(), 0u);
 	}
+
+	/* Preserves retry:, explicit empty id: vs absent id:, and standalone control blocks */
+	{
+		SseFrameParser parser;
+		std::vector<SseEvent> events;
+		std::vector<SseEvent> controls;
+		const std::string stream = "retry: 2500\n\n"
+					   "retry: not-a-number\n\n"
+					   "id: ctrl-1\n\n"
+					   "id:\n\n"
+					   "event: orphan\nid: ctrl-2\n\n"
+					   "retry: 0\nid: \ndata: first\n\n"
+					   "data: second\n\n"
+					   "retry: 999999999999999999999999999\ndata: third\n\n"
+					   "retry: 4000";
+		auto on_ev = [&](const SseEvent &ev) {
+			events.push_back(ev);
+			return true;
+		};
+		auto on_ctrl = [&](const SseEvent &ctrl) {
+			controls.push_back(ctrl);
+			return true;
+		};
+		parser.feed(stream, on_ev, {}, on_ctrl);
+		parser.flush(on_ev, {}, on_ctrl);
+
+		CHECK_EQ(controls.size(), 5u);
+		CHECK(!controls[0].has_data && !controls[0].has_id && controls[0].has_retry);
+		CHECK_EQ(controls[0].retry_ms, 2500u);
+		CHECK(!controls[1].has_data && controls[1].has_id && !controls[1].has_retry);
+		CHECK_STR(controls[1].id, "ctrl-1");
+		CHECK(!controls[2].has_data && controls[2].has_id && !controls[2].has_retry);
+		CHECK_STR(controls[2].id, "");
+		CHECK(!controls[3].has_data && controls[3].has_id);
+		CHECK_STR(controls[3].id, "ctrl-2");
+		CHECK_STR(controls[3].event, "");
+		CHECK(!controls[4].has_data && controls[4].has_retry);
+		CHECK_EQ(controls[4].retry_ms, 4000u);
+
+		CHECK_EQ(events.size(), 3u);
+		CHECK(events[0].has_data && events[0].has_id && events[0].has_retry);
+		CHECK_STR(events[0].id, "");
+		CHECK_EQ(events[0].retry_ms, 0u);
+		CHECK_STR(events[0].data, "first");
+		CHECK(events[1].has_data && !events[1].has_id && !events[1].has_retry);
+		CHECK_STR(events[1].data, "second");
+		CHECK(events[2].has_data && !events[2].has_id && !events[2].has_retry);
+		CHECK_STR(events[2].data, "third");
+	}
 }
 
 void test_auth_cors_loopback_and_writers()

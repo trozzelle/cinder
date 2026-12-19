@@ -305,31 +305,42 @@ std::string rewrite_sse_event_model(const http::SseEvent &ev, const std::string 
 
 	std::string out;
 	out.reserve(ev.event.size() + ev.id.size() +
-	            (changed ? rewritten_data.size() : ev.data.size()) + 32u);
+	            (changed ? rewritten_data.size() : ev.data.size()) + 48u);
 	if (!ev.event.empty()) {
 		out += "event: ";
 		out += ev.event;
 		out += '\n';
 	}
-	if (!ev.id.empty()) {
-		out += "id: ";
-		out += ev.id;
+	if (ev.has_id || !ev.id.empty()) {
+		if (ev.id.empty()) {
+			out += "id:\n";
+		} else {
+			out += "id: ";
+			out += ev.id;
+			out += '\n';
+		}
+	}
+	if (ev.has_retry) {
+		out += "retry: ";
+		out += std::to_string(ev.retry_ms);
 		out += '\n';
 	}
-	const std::string_view data_sv =
-		changed ? std::string_view(rewritten_data) : std::string_view(ev.data);
-	size_t pos = 0u;
-	while (true) {
-		const size_t nl = data_sv.find('\n', pos);
-		const std::string_view line = (nl == std::string_view::npos)
-		                                      ? data_sv.substr(pos)
-		                                      : data_sv.substr(pos, nl - pos);
-		out += "data: ";
-		out.append(line.data(), line.size());
-		out += '\n';
-		if (nl == std::string_view::npos)
-			break;
-		pos = nl + 1u;
+	if (ev.has_data || !ev.data.empty()) {
+		const std::string_view data_sv =
+			changed ? std::string_view(rewritten_data) : std::string_view(ev.data);
+		size_t pos = 0u;
+		while (true) {
+			const size_t nl = data_sv.find('\n', pos);
+			const std::string_view line = (nl == std::string_view::npos)
+			                                      ? data_sv.substr(pos)
+			                                      : data_sv.substr(pos, nl - pos);
+			out += "data: ";
+			out.append(line.data(), line.size());
+			out += '\n';
+			if (nl == std::string_view::npos)
+				break;
+			pos = nl + 1u;
+		}
 	}
 	out += '\n';
 	return out;
@@ -3851,6 +3862,9 @@ int CinderRouterServer::forward_http_to_child(
 					},
 					[&](std::string_view comment) {
 						return handle_sse_comment(comment, &out_chunk);
+					},
+					[&](const http::SseEvent &ctrl) {
+						return handle_sse_event(ctrl, &out_chunk);
 					});
 				if (sse_parser.pending_bytes() > kMaxRouterSsePendingBytes)
 					return false;
@@ -3973,6 +3987,9 @@ int CinderRouterServer::forward_http_to_child(
 				},
 				[&](std::string_view comment) {
 					return handle_sse_comment(comment, &out_chunk);
+				},
+				[&](const http::SseEvent &ctrl) {
+					return handle_sse_event(ctrl, &out_chunk);
 				});
 			if (!out_chunk.empty())
 				ok = http::send_chunked_frame(client_fd, out_chunk);

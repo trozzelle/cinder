@@ -117,28 +117,6 @@ bool parse_strict_dec_u64(std::string_view s, uint64_t &out)
 	return true;
 }
 
-bool write_all_fd(int fd, const void *buf, size_t len, int &out_errno)
-{
-	out_errno = 0;
-	const char *p = static_cast<const char *>(buf);
-	size_t n = 0u;
-	while (n < len) {
-		const ssize_t w = ::write(fd, p + n, len - n);
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
-			out_errno = errno;
-			return false;
-		}
-		if (w == 0) {
-			out_errno = EIO;
-			return false;
-		}
-		n += static_cast<size_t>(w);
-	}
-	return true;
-}
-
 /* Validate a --server URL (http://, http+unix:// or unix:) and normalize it
  * (trailing '/' stripped, unix:<path> rewritten to http+unix://<encoded>). */
 bool normalize_server_url(std::string_view url, std::string &out, std::string &err)
@@ -352,6 +330,7 @@ int run_remote_speak(const SpeakCliOptions &opts)
 		}
 	};
 
+	bool write_canceled = false;
 	size_t total_audio_bytes = 0u;
 	std::string write_err;
 	auto on_body_chunk = [&](std::string_view chunk) -> bool {
@@ -374,9 +353,13 @@ int run_remote_speak(const SpeakCliOptions &opts)
 			if (::fstat(out_fd, &ost) == 0 && S_ISREG(ost.st_mode))
 				out_is_regular = true;
 		}
-		int w_errno = 0;
-		if (!write_all_fd(out_fd, chunk.data(), chunk.size(), w_errno)) {
-			write_err = std::string("failed writing output: ") + std::strerror(w_errno);
+		const int wrc = write_all_fd(out_fd, chunk.data(), chunk.size(), &g_speak_cancel);
+		if (wrc == -ECANCELED) {
+			write_canceled = true;
+			return false;
+		}
+		if (wrc != 0) {
+			write_err = std::string("failed writing output: ") + std::strerror(-wrc);
 			return false;
 		}
 		total_audio_bytes += chunk.size();
@@ -394,7 +377,7 @@ int run_remote_speak(const SpeakCliOptions &opts)
 	const int rc = http_post_stream(request_url, content_type, body, hopts, res, on_body_chunk,
 	                                nullptr, &err);
 
-	if (rc == -ECANCELED) {
+	if (rc == -ECANCELED || write_canceled) {
 		close_and_unlink();
 		std::fprintf(stderr, "cinder speak: interrupted\n");
 		return 130;
@@ -437,6 +420,29 @@ int run_remote_speak(const SpeakCliOptions &opts)
 }
 
 } /* namespace */
+
+int write_all_fd(int fd, const void *buf, size_t len, const volatile sig_atomic_t *cancel_flag)
+{
+	const char *p = static_cast<const char *>(buf);
+	size_t n = 0u;
+	while (n < len) {
+		if (cancel_flag && *cancel_flag)
+			return -ECANCELED;
+		const ssize_t w = ::write(fd, p + n, len - n);
+		if (w < 0) {
+			if (errno == EINTR) {
+				if (cancel_flag && *cancel_flag)
+					return -ECANCELED;
+				continue;
+			}
+			return -errno;
+		}
+		if (w == 0)
+			return -EIO;
+		n += static_cast<size_t>(w);
+	}
+	return 0;
+}
 
 int parse_speak_cli_args(const std::vector<std::string> &args, SpeakCliOptions &out,
                          std::string &err)

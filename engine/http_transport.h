@@ -108,6 +108,10 @@ struct SseEvent {
 	std::string event;
 	std::string data;
 	std::string id;
+	bool has_id = false;
+	bool has_retry = false;
+	uint64_t retry_ms = 0u;
+	bool has_data = false;
 };
 
 class SseFrameParser
@@ -115,16 +119,19 @@ class SseFrameParser
 public:
 	using EventCallback = std::function<bool(const SseEvent &)>;
 	using CommentCallback = std::function<bool(std::string_view)>;
+	using ControlCallback = std::function<bool(const SseEvent &)>;
 
 	void feed(std::string_view chunk, const EventCallback &on_event,
-	          const CommentCallback &on_comment = {});
-	void flush(const EventCallback &on_event, const CommentCallback &on_comment = {});
+	          const CommentCallback &on_comment = {}, const ControlCallback &on_control = {});
+	void flush(const EventCallback &on_event, const CommentCallback &on_comment = {},
+	           const ControlCallback &on_control = {});
 	size_t pending_bytes() const;
 
 private:
 	void process_line(std::string_view line, const EventCallback &on_event,
-	                  const CommentCallback &on_comment);
+	                  const CommentCallback &on_comment, const ControlCallback &on_control);
 	void dispatch_event(const EventCallback &on_event);
+	void dispatch_control(const ControlCallback &on_control);
 
 	std::string line_buf_;
 	SseEvent cur_;

@@ -27,6 +27,8 @@ struct HttpRequestOptions {
 	const volatile sig_atomic_t *cancel_flag = nullptr;
 	size_t max_response_bytes = 0u; /* 0 = unlimited for streaming */
 	bool require_sse_done = true;
+	bool sse_unbounded =
+		false; /* when true, lift max_response_bytes only for text/event-stream */
 };
 
 struct HttpResponse {

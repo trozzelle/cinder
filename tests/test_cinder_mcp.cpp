@@ -2609,7 +2609,106 @@ void test_transcribe_and_speak_stream_framing()
 		assert(::access(out_wav.c_str(), F_OK) != 0);
 	}
 
+	/* 6. cmd_transcribe --stream still rejects > 64 MiB Content-Length non-SSE JSON upfront. */
+	{
+		const std::string out_txt = td.path + "/oversized_transcribe.txt";
+		const std::string resp =
+			"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+			"Content-Length: 67108865\r\nConnection: close\r\n\r\n{\"text\":";
+		const int rc = run_oneshot(resp, [&](const std::string &url) {
+			return cmd_transcribe(InstallPaths{}, {wav_path, "--server", url,
+			                                       "--stream", "--output", out_txt});
+		});
+		assert(rc == 1);
+		assert(::access(out_txt.c_str(), F_OK) != 0);
+	}
+
 	std::printf("[PASS] test_transcribe_and_speak_stream_framing\n");
+}
+
+volatile sig_atomic_t g_test_speak_eintr_cancel = 0;
+
+void on_test_speak_sigusr1(int /*sig*/)
+{
+	g_test_speak_eintr_cancel = 1;
+}
+
+void on_test_speak_sigusr1_noop(int /*sig*/) {}
+
+void test_speak_write_all_fd_eintr_cancel()
+{
+	struct SigGuard {
+		struct sigaction prev{};
+		explicit SigGuard(void (*handler)(int))
+		{
+			struct sigaction sa{};
+			sa.sa_handler = handler;
+			sigemptyset(&sa.sa_mask);
+			sa.sa_flags = 0; /* no SA_RESTART so ::write returns EINTR */
+			assert(::sigaction(SIGUSR1, &sa, &prev) == 0);
+		}
+		~SigGuard()
+		{
+			(void)::sigaction(SIGUSR1, &prev, nullptr);
+		}
+	};
+
+	/* 1. EINTR with cancel_flag set returns -ECANCELED immediately. */
+	{
+		int fds[2]{-1, -1};
+		assert(::pipe(fds) == 0);
+		g_test_speak_eintr_cancel = 0;
+		SigGuard sg(on_test_speak_sigusr1);
+
+		const std::string payload(1024u * 1024u, 'a');
+		const pthread_t writer_tid = ::pthread_self();
+		std::thread killer([&]() {
+			::usleep(30000);
+			(void)::pthread_kill(writer_tid, SIGUSR1);
+		});
+		const int rc = cinder::cli::write_all_fd(fds[1], payload.data(), payload.size(),
+		                                         &g_test_speak_eintr_cancel);
+		killer.join();
+		::close(fds[0]);
+		::close(fds[1]);
+		assert(rc == -ECANCELED);
+		assert(g_test_speak_eintr_cancel == 1);
+	}
+
+	/* 2. EINTR with cancel_flag == 0 retries and completes once reader drains pipe. */
+	{
+		int fds[2]{-1, -1};
+		assert(::pipe(fds) == 0);
+		volatile sig_atomic_t cancel_zero = 0;
+		SigGuard sg(on_test_speak_sigusr1_noop);
+
+		const std::string payload(256u * 1024u, 'b');
+		const pthread_t writer_tid = ::pthread_self();
+		std::string drained;
+		std::thread drainer([&]() {
+			::usleep(20000);
+			(void)::pthread_kill(writer_tid, SIGUSR1);
+			::usleep(10000);
+			char buf[8192];
+			for (;;) {
+				const ssize_t r = ::read(fds[0], buf, sizeof(buf));
+				if (r < 0 && errno == EINTR)
+					continue;
+				if (r <= 0)
+					break;
+				drained.append(buf, static_cast<size_t>(r));
+			}
+		});
+		const int rc = cinder::cli::write_all_fd(fds[1], payload.data(), payload.size(),
+		                                         &cancel_zero);
+		::close(fds[1]);
+		drainer.join();
+		::close(fds[0]);
+		assert(rc == 0);
+		assert(drained == payload);
+	}
+
+	std::printf("[PASS] test_speak_write_all_fd_eintr_cancel\n");
 }
 
 } /* namespace */
@@ -2635,6 +2734,7 @@ int main()
 	test_e2e_tcp_and_unix();
 	test_cmd_mcp_process();
 	test_transcribe_and_speak_stream_framing();
+	test_speak_write_all_fd_eintr_cancel();
 	std::printf("All cinder mcp tests passed\n");
 	return 0;
 }

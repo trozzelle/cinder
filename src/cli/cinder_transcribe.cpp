@@ -334,7 +334,8 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 	hopts.timeout_ms = 600000;
 	hopts.bearer_token = api_key;
 	hopts.cancel_flag = &g_transcribe_cancel;
-	hopts.max_response_bytes = opts.stream ? 0u : kMaxResponseBodyBytes;
+	hopts.max_response_bytes = kMaxResponseBodyBytes;
+	hopts.sse_unbounded = opts.stream;
 	hopts.require_sse_done = false;
 
 	HttpStreamResult res;

@@ -542,17 +542,17 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		return -EIO;
 	}
 
-	const size_t max_bytes = (opts.max_response_bytes > 0u)
+	const bool is_sse_ct =
+		lower_ascii(out.content_type).find("text/event-stream") != std::string::npos;
+	const bool sse_mode = (on_sse_event && (is_sse_ct || !on_body_chunk));
+	const bool bypass_max_bytes = opts.sse_unbounded && is_sse_ct && sse_mode;
+	const size_t max_bytes = (!bypass_max_bytes && opts.max_response_bytes > 0u)
 	                                 ? opts.max_response_bytes
 	                                 : std::numeric_limits<size_t>::max();
 	if (!hdrs.chunked && hdrs.has_content_length && hdrs.content_length > max_bytes) {
 		set_err(err, "HTTP response body exceeds limit");
 		return -EOVERFLOW;
 	}
-
-	const bool is_sse_ct =
-		lower_ascii(out.content_type).find("text/event-stream") != std::string::npos;
-	const bool sse_mode = (on_sse_event && (is_sse_ct || !on_body_chunk));
 
 	http::SseFrameParser sse;
 	http::IncrementalChunkDecoder chunked;
