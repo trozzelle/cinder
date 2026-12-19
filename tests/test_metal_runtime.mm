@@ -97,8 +97,17 @@ void test_metal_runtime_owned_and_borrowed_ctx()
 		[pso release];
 		borrowed.release_buffer(buf);
 		CHECK(buf == nil);
-		if (borrowed.residency().enabled())
+		if (borrowed.residency().enabled()) {
 			CHECK_EQ(borrowed.residency().tracked_count(), 0u);
+			const uint64_t commits_before = borrowed.residency().commit_count();
+			borrowed.flush_residency();
+			CHECK_EQ(borrowed.residency().commit_count(), commits_before + 1u);
+			/* Second flush when clean is a no-op. */
+			borrowed.flush_residency();
+			CHECK_EQ(borrowed.residency().commit_count(), commits_before + 1u);
+		} else {
+			borrowed.flush_residency();
+		}
 	}
 
 	/* Destroying the borrowing MetalRuntime leaves the owning MetalRuntime valid */
@@ -140,6 +149,11 @@ void test_create_or_borrow_metal_ctx_helper()
 	CHECK(!owned2);
 
 	macrdna_metal_ctx_destroy(mctx);
+
+	/* flush_residency() on an uninitialized/shut-down MetalRuntime is a safe no-op. */
+	MetalRuntime uninit_rt;
+	uninit_rt.flush_residency();
+	CHECK(!uninit_rt.ready());
 }
 
 } /* namespace */

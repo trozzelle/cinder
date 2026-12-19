@@ -100,6 +100,22 @@ HipRuntimeConfig build_session_hip_runtime_config(const std::string &hip_lib_pat
 	return cfg;
 }
 
+int validate_borrowed_hip_rt(const HipRuntime *rt, const char *label, bool require_memset,
+                             std::string *err)
+{
+	if (!rt)
+		return 0;
+	if (!rt->ready()) {
+		set_err(err, std::string(label) + ": borrowed HipRuntime is not ready");
+		return -ENODEV;
+	}
+	if (require_memset && !rt->has_memset()) {
+		set_err(err, std::string(label) + ": borrowed HipRuntime lacks hipMemsetAsync");
+		return -ENOSYS;
+	}
+	return 0;
+}
+
 template <typename Backend, typename CpuFn, typename MetalFn, typename HipFn>
 int create_single_device_backend(ExecMode mode, const char *label, bool require_memset,
                                  CpuFn create_cpu, MetalFn create_metal, HipFn create_hip,
@@ -114,6 +130,9 @@ int create_single_device_backend(ExecMode mode, const char *label, bool require_
 		be = create_metal(rt ? rt->metal_rt : nullptr);
 	} else if (mode == ExecMode::SingleHip) {
 		HipRuntime *shared_rt = rt ? rt->hip_rt : nullptr;
+		const int vrc = validate_borrowed_hip_rt(shared_rt, label, require_memset, err);
+		if (vrc != 0)
+			return vrc;
 		const HipRuntimeConfig cfg = build_session_hip_runtime_config(
 			rt ? rt->hip_lib_path : std::string(), rt ? rt->hsaco_path : std::string(),
 			require_memset);
@@ -146,6 +165,12 @@ SessionRuntimeOwner::SessionRuntimeOwner() = default;
 SessionRuntimeOwner::~SessionRuntimeOwner() = default;
 SessionRuntimeOwner::SessionRuntimeOwner(SessionRuntimeOwner &&) noexcept = default;
 SessionRuntimeOwner &SessionRuntimeOwner::operator=(SessionRuntimeOwner &&) noexcept = default;
+
+void SessionRuntimeOwner::flush_residency()
+{
+	if (metal_rt_)
+		metal_rt_->flush_residency();
+}
 
 void SessionRuntimeOwner::reset()
 {
@@ -180,14 +205,24 @@ HipRuntime *SessionRuntimeOwner::ensure_hip_rt(const std::string &hip_lib_path,
 {
 	if (out_rc)
 		*out_rc = 0;
-	if (hip_rt_ && hip_rt_->ready() && hip_lib_path_ == hip_lib_path &&
-	    hsaco_path_ == hsaco_path) {
-		const bool has_memset = (hip_rt_->flavor() == GpuRuntimeFlavor::Cuda)
-		                                ? (hip_rt_->api().cuMemsetD8Async != nullptr)
-		                                : (hip_rt_->api().hipMemsetAsync != nullptr);
-		if (!require_memset || has_memset)
-			return hip_rt_.get();
-		hip_rt_.reset();
+	if (hip_rt_ && hip_rt_->ready()) {
+		if (hip_lib_path_ != hip_lib_path || hsaco_path_ != hsaco_path) {
+			set_err(err, "SessionRuntimeOwner: active HipRuntime uses a different "
+			             "hip_lib_path or hsaco_path; destroy live borrowers and "
+			             "call reset() before reinitializing");
+			if (out_rc)
+				*out_rc = -EBUSY;
+			return nullptr;
+		}
+		if (require_memset && !hip_rt_->has_memset()) {
+			set_err(err, "SessionRuntimeOwner: active HipRuntime lacks hipMemsetAsync; "
+			             "destroy live borrowers and call reset() before requiring "
+			             "memset");
+			if (out_rc)
+				*out_rc = -EBUSY;
+			return nullptr;
+		}
+		return hip_rt_.get();
 	}
 	auto rt = std::make_unique<HipRuntime>();
 	const HipRuntimeConfig rcfg =
@@ -581,6 +616,13 @@ int bootstrap_speech_session_impl(const EngineOptions &opts, const ProbedModelSe
 		}
 	} else if (explicit_rt) {
 		rt = *explicit_rt;
+		if (chosen == ExecMode::SingleHip) {
+			const int vrc =
+				validate_borrowed_hip_rt(rt.hip_rt, modality_label(cfg),
+			                                 modality_requires_hip_memset(mod), err);
+			if (vrc != 0)
+				return vrc;
+		}
 	}
 
 	if (mod == SessionModality::Parakeet) {

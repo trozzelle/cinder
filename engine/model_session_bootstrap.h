@@ -60,6 +60,7 @@ public:
 	HipRuntime *ensure_hip_rt(const std::string &hip_lib_path, const std::string &hsaco_path,
 	                          bool require_memset, std::string *err = nullptr,
 	                          int *out_rc = nullptr);
+	void flush_residency();
 	void reset();
 
 	MetalRuntime *metal_rt() const

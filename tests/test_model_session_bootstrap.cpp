@@ -10,6 +10,7 @@
  */
 #include "model_session_bootstrap.h"
 #include "json.h"
+#include "metal_runtime.h"
 #include "mini_gguf.h"
 #include "mock_hip.h"
 #include "scheduler.h"
@@ -1710,6 +1711,70 @@ void test_speech_factory_propagates_hip_lib_and_hsaco(const std::string &mock_hi
 		CHECK(!borrowed_rt.ready());
 		CHECK(get_state()->module_unload_count == 1);
 	}
+
+	/* 5. Ready borrowed no-memset HipRuntime* fails fast with -ENOSYS for memset-requiring
+	 *    modalities (Whisper/Parakeet/Qwen3-TTS) and succeeds for Kokoro/SNAC, while an
+	 *    unready borrowed HipRuntime* fails with -ENODEV. */
+	{
+		HipRuntime unready_rt;
+		SessionRuntimeHandles unready_handles{};
+		unready_handles.hip_rt = &unready_rt;
+		std::unique_ptr<KokoroBackend> k_unready;
+		std::string uerr;
+		CHECK(create_kokoro_session_backend(ExecMode::SingleHip, k_unready, &uerr,
+		                                    &unready_handles) == -ENODEV);
+		CHECK(k_unready == nullptr && !uerr.empty());
+
+		HipRuntime nomem_borrowed_rt;
+		HipRuntimeConfig rcfg{};
+		rcfg.lib_path = mock_nomemset_path;
+		rcfg.module_path = elf_hsaco.path;
+		rcfg.require_memset = false;
+		REQUIRE_MSG(nomem_borrowed_rt.init(rcfg, &err) == 0, err);
+		REQUIRE(nomem_borrowed_rt.ready());
+		CHECK(!nomem_borrowed_rt.has_memset());
+
+		SessionRuntimeHandles nomem_handles{};
+		nomem_handles.hip_rt = &nomem_borrowed_rt;
+
+		std::unique_ptr<WhisperBackend> w;
+		std::string werr;
+		CHECK_MSG(create_whisper_session_backend(ExecMode::SingleHip, w, &werr,
+		                                         &nomem_handles) == -ENOSYS &&
+		                  werr.find("hipMemsetAsync") != std::string::npos,
+		          werr);
+		CHECK(w == nullptr);
+
+		std::unique_ptr<ParakeetBackend> p;
+		std::string perr;
+		CHECK_MSG(create_parakeet_session_backend(ExecMode::SingleHip, p, &perr,
+		                                          &nomem_handles) == -ENOSYS &&
+		                  perr.find("hipMemsetAsync") != std::string::npos,
+		          perr);
+		CHECK(p == nullptr);
+
+		std::unique_ptr<TtsBackend> t;
+		std::string terr;
+		CHECK_MSG(create_qwen3_tts_session_backend(ExecMode::SingleHip, t, &terr,
+		                                           &nomem_handles) == -ENOSYS &&
+		                  terr.find("hipMemsetAsync") != std::string::npos,
+		          terr);
+		CHECK(t == nullptr);
+
+		std::unique_ptr<KokoroBackend> k;
+		REQUIRE_MSG(create_kokoro_session_backend(ExecMode::SingleHip, k, &err,
+		                                          &nomem_handles) == 0 &&
+		                    k != nullptr,
+		            err);
+		CHECK_MSG(k->init(kokoro_store, kokoro_cfg, &err) == 0, err);
+
+		std::unique_ptr<SnacDecoderBackend> snac;
+		REQUIRE_MSG(create_snac_session_backend(ExecMode::SingleHip, snac, &err,
+		                                        &nomem_handles) == 0 &&
+		                    snac != nullptr,
+		            err);
+		CHECK_MSG(snac->init(snac_dir.string(), &err) == 0, err);
+	}
 }
 
 void test_bootstrap_speech_session_modality_mismatch()
@@ -1861,7 +1926,7 @@ void test_session_runtime_owner_and_kokoro_hip_bootstrap(const std::string &mock
 		}
 
 		/* Backend destroyed (dormant release): runtime remains ready, weights freed. */
-		CHECK(owner.hip_rt() == first_rt);
+		REQUIRE(owner.hip_rt() == first_rt);
 		CHECK(owner.hip_rt()->ready());
 		CHECK(get_state()->module_unload_count == 0);
 		CHECK(get_state()->active_allocs == 0);
@@ -1881,7 +1946,9 @@ void test_session_runtime_owner_and_kokoro_hip_bootstrap(const std::string &mock
 	}
 
 	/* 3. Kokoro Single-HIP via SessionRuntimeOwner succeeds against mock lacking
-	 *    hipMemsetAsync (require_memset = false preserved end-to-end). */
+	 *    hipMemsetAsync (require_memset = false preserved end-to-end). Requesting an
+	 *    incompatible Whisper or mismatched-path runtime on the active owner fails with
+	 *    -EBUSY without destroying/invalidating owner.hip_rt(), and succeeds after reset(). */
 	{
 		EngineOptions k_opts;
 		k_opts.model_path = kokoro_dir.string();
@@ -1890,19 +1957,162 @@ void test_session_runtime_owner_and_kokoro_hip_bootstrap(const std::string &mock
 		k_opts.hip_lib_path = mock_nomemset_path;
 		k_opts.hsaco_path = elf_hsaco.path;
 
-		ProbedModelSession probed;
+		ProbedModelSession k_probed;
 		std::string err;
-		REQUIRE_MSG(probe_model_session(k_opts, probed, &err) == 0, err);
-		REQUIRE(probed.modality == SessionModality::KokoroTts);
+		REQUIRE_MSG(probe_model_session(k_opts, k_probed, &err) == 0, err);
+		REQUIRE(k_probed.modality == SessionModality::KokoroTts);
+
+		EngineOptions w_opts;
+		w_opts.model_path = whisper_dir.string();
+		w_opts.auto_mode = false;
+		w_opts.mode = ExecMode::SingleHip;
+		w_opts.hip_lib_path = mock_nomemset_path;
+		w_opts.hsaco_path = elf_hsaco.path;
+
+		ProbedModelSession w_probed;
+		REQUIRE_MSG(probe_model_session(w_opts, w_probed, &err) == 0, err);
+		REQUIRE(w_probed.modality == SessionModality::Whisper);
 
 		SessionRuntimeOwner owner;
-		BootstrappedSpeechSession sess;
-		REQUIRE_MSG(bootstrap_speech_session(k_opts, probed, owner, sess, &err) == 0, err);
-		REQUIRE(sess.tts != nullptr);
-		CHECK(sess.modality == SessionModality::KokoroTts);
-		CHECK(owner.hip_rt() != nullptr && owner.hip_rt()->ready());
-		sess.tts.reset();
+		BootstrappedSpeechSession k_sess;
+		REQUIRE_MSG(bootstrap_speech_session(k_opts, k_probed, owner, k_sess, &err) == 0,
+		            err);
+		REQUIRE(k_sess.tts != nullptr);
+		CHECK(k_sess.modality == SessionModality::KokoroTts);
+		HipRuntime *kokoro_rt = owner.hip_rt();
+		REQUIRE(kokoro_rt != nullptr);
+		CHECK(kokoro_rt->ready());
+		CHECK(!kokoro_rt->has_memset());
+
+		/* Requesting Whisper (require_memset=true) while active no-memset runtime is
+		 * held must fail with -EBUSY and preserve kokoro_rt intact. */
+		BootstrappedSpeechSession w_sess_fail;
+		std::string werr;
+		const int wrc =
+			bootstrap_speech_session(w_opts, w_probed, owner, w_sess_fail, &werr);
+		CHECK(wrc == -EBUSY);
+		CHECK(w_sess_fail.stt == nullptr);
+		CHECK_MSG(werr.find("reset()") != std::string::npos, werr);
+		REQUIRE(owner.hip_rt() == kokoro_rt);
+		CHECK(owner.hip_rt()->ready());
+
+		/* Requesting different hip_lib_path/hsaco_path on active owner also fails with
+		 * -EBUSY without destroying kokoro_rt. */
+		int busy_rc = 0;
+		std::string berr;
+		CHECK(owner.ensure_hip_rt(mock_hip_path, elf_hsaco.path, false, &berr, &busy_rc) ==
+		      nullptr);
+		CHECK(busy_rc == -EBUSY);
+		CHECK_MSG(berr.find("reset()") != std::string::npos, berr);
+		REQUIRE(owner.hip_rt() == kokoro_rt);
+		CHECK(owner.hip_rt()->ready());
+
+		/* After destroying the live borrower and calling reset(), Whisper succeeds on
+		 * the memset-capable HIP runtime. */
+		k_sess.tts.reset();
 		owner.reset();
+		CHECK(owner.hip_rt() == nullptr);
+
+		w_opts.hip_lib_path = mock_hip_path;
+		BootstrappedSpeechSession w_sess_ok;
+		REQUIRE_MSG(bootstrap_speech_session(w_opts, w_probed, owner, w_sess_ok, &err) == 0,
+		            err);
+		REQUIRE(w_sess_ok.stt != nullptr);
+		REQUIRE(owner.hip_rt() != nullptr);
+		CHECK(owner.hip_rt()->ready());
+		CHECK(owner.hip_rt()->has_memset());
+		w_sess_ok.stt.reset();
+		owner.reset();
+	}
+
+	/* 4. Ready borrowed no-memset HipRuntime* passed directly to bootstrap_speech_session()
+	 *    fails with -ENOSYS for Whisper and succeeds for Kokoro. */
+	{
+		HipRuntime nomem_rt;
+		HipRuntimeConfig rcfg{};
+		rcfg.lib_path = mock_nomemset_path;
+		rcfg.module_path = elf_hsaco.path;
+		rcfg.require_memset = false;
+		std::string err;
+		REQUIRE_MSG(nomem_rt.init(rcfg, &err) == 0, err);
+		REQUIRE(nomem_rt.ready());
+		CHECK(!nomem_rt.has_memset());
+
+		SessionRuntimeHandles rt{};
+		rt.hip_rt = &nomem_rt;
+
+		EngineOptions w_opts;
+		w_opts.model_path = whisper_dir.string();
+		w_opts.auto_mode = false;
+		w_opts.mode = ExecMode::SingleHip;
+
+		ProbedModelSession w_probed;
+		REQUIRE_MSG(probe_model_session(w_opts, w_probed, &err) == 0, err);
+		BootstrappedSpeechSession w_sess;
+		std::string werr;
+		CHECK_MSG(bootstrap_speech_session(w_opts, w_probed, rt, w_sess, &werr) ==
+		                          -ENOSYS &&
+		                  werr.find("hipMemsetAsync") != std::string::npos,
+		          werr);
+		CHECK(w_sess.stt == nullptr);
+
+		EngineOptions k_opts;
+		k_opts.model_path = kokoro_dir.string();
+		k_opts.auto_mode = false;
+		k_opts.mode = ExecMode::SingleHip;
+
+		ProbedModelSession k_probed;
+		REQUIRE_MSG(probe_model_session(k_opts, k_probed, &err) == 0, err);
+		BootstrappedSpeechSession k_sess;
+		REQUIRE_MSG(bootstrap_speech_session(k_opts, k_probed, rt, k_sess, &err) == 0, err);
+		REQUIRE(k_sess.tts != nullptr);
+		k_sess.tts.reset();
+	}
+
+	/* 5. SessionRuntimeOwner::flush_residency() is safe when null and preserves MetalRuntime
+	 *    across SingleMetal dormant unload and reload. */
+	{
+		SessionRuntimeOwner owner;
+		owner.flush_residency();
+		CHECK(owner.metal_rt() == nullptr);
+
+		EngineOptions m_opts;
+		m_opts.model_path = whisper_dir.string();
+		m_opts.auto_mode = false;
+		m_opts.mode = ExecMode::SingleMetal;
+
+		ProbedModelSession w_probed;
+		std::string err;
+		REQUIRE_MSG(probe_model_session(m_opts, w_probed, &err) == 0, err);
+
+		MetalRuntime *first_mrt = nullptr;
+		{
+			BootstrappedSpeechSession sess1;
+			REQUIRE_MSG(
+				bootstrap_speech_session(m_opts, w_probed, owner, sess1, &err) == 0,
+				err);
+			REQUIRE(sess1.stt != nullptr);
+			first_mrt = owner.metal_rt();
+			REQUIRE(first_mrt != nullptr);
+			CHECK(first_mrt->ready());
+		}
+
+		/* Simulate CinderServer::unload_engine_to_dormant() residency flush. */
+		owner.flush_residency();
+		REQUIRE(owner.metal_rt() == first_mrt);
+		CHECK(owner.metal_rt()->ready());
+
+		{
+			BootstrappedSpeechSession sess2;
+			REQUIRE_MSG(
+				bootstrap_speech_session(m_opts, w_probed, owner, sess2, &err) == 0,
+				err);
+			REQUIRE(sess2.stt != nullptr);
+			CHECK(owner.metal_rt() == first_mrt);
+		}
+		owner.flush_residency();
+		owner.reset();
+		CHECK(owner.metal_rt() == nullptr);
 	}
 }
 

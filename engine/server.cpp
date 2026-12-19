@@ -1725,7 +1725,10 @@ void CinderServer::unload_engine_to_dormant()
 		scope_server_->unbind_and_flush();
 	stt_engine_.reset();
 	tts_engine_.reset();
+	if (speech_rt_owner_)
+		speech_rt_owner_->flush_residency();
 	engine_.shutdown();
+
 	zero_copy_.store(false, std::memory_order_release);
 	{
 		/* The trie and thinking IDs belong to this model's tokenizer; the reload rebuilds them on first use. */

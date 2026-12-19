@@ -1872,9 +1872,11 @@ void test_hip_runtime_probe_and_extensions(const std::string &mock_lib_path)
 	cfg.require_host_alloc = true;
 
 	HipRuntime rt;
+	CHECK(!rt.has_memset());
 	std::string err;
 	CHECK_EQ(rt.init(cfg, &err), 0);
 	CHECK(rt.ready());
+	CHECK(rt.has_memset());
 	CHECK(rt.api().graph.available());
 	CHECK(rt.format_error(0).find("hipSuccess") != std::string::npos);
 	CHECK(format_hip_error(rt.api(), 1).find("hipErrorMock") != std::string::npos);
@@ -1929,6 +1931,7 @@ void test_hip_runtime_probe_and_extensions(const std::string &mock_lib_path)
 	CHECK_EQ(get_state()->launch_log_count, 4);
 
 	rt.shutdown();
+	CHECK(!rt.has_memset());
 }
 
 void test_hip_runtime_cuda_flavor_and_ctx_balance(const std::string &mock_cuda_path)
@@ -2025,10 +2028,13 @@ void test_hip_runtime_cuda_flavor_and_ctx_balance(const std::string &mock_cuda_p
 		cfg.load_module = true;
 
 		HipRuntime rt;
+		CHECK(!rt.has_memset());
 		std::string err;
 		CHECK_EQ(rt.init(cfg, &err), 0);
 		CHECK(rt.ready());
+		CHECK(rt.has_memset());
 		CHECK(rt.api().cuDevicePrimaryCtxRelease != nullptr);
+
 		CHECK(rt.api().graph.available());
 		CHECK(rt.format_error(0).find("CUDA_SUCCESS") != std::string::npos);
 		CHECK(format_hip_error(rt.api(), 1).find("CUDA_ERROR_MOCK") != std::string::npos);
