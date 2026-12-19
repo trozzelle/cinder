@@ -2162,10 +2162,6 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 		rc = store->parse_model_config(cfg, err);
 		if (rc != 0)
 			return rc;
-		ModelFootprint raw_fp;
-		rc = inspect_model_footprint_store(*store, cfg, kv_k, kv_v, raw_fp);
-		if (rc != 0)
-			return rc;
 		uint64_t extra_vision_bytes = 0u;
 		if (m.vision_gpu != "disabled" && !m.mmproj_path.empty()) {
 			rc = inspect_mmproj_vision_bytes(m.mmproj_path, extra_vision_bytes, err);
@@ -2184,96 +2180,32 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 			if (rc != 0)
 				return rc;
 		}
-		if (m.loras.empty()) {
-			const FitRequest req =
-				make_fit_request(m, raw_fp, policy, locked_metal, locked_hip,
-			                         d2_sized, d2_bytes, d2_kv_bytes);
-			IsqScheme resolved = IsqScheme::None;
-			rc = resolve_auto_isq_scheme(*store, cfg, hw, req, isq, resolved, nullptr,
-			                             RecurrentStateFormat::Fp32,
-			                             extra_vision_bytes);
+
+		ModelFootprint lora_delta;
+		if (!m.loras.empty()) {
+			lora_delta.per_layer_bytes.assign(cfg.n_layers, 0u);
+			rc = apply_loras_footprint(m.loras, lora_delta, err);
 			if (rc != 0)
 				return rc;
-			isq.is_auto = false;
-			isq.scheme = resolved;
-			out_resolved_weights = isq_scheme_name(resolved);
-			if (resolved != IsqScheme::None)
-				store = wrap_model_store_isq(std::move(store), isq);
-			return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out);
 		}
 
-		/* Include configured LoRA bytes while resolving auto-ISQ so callers never overflow after apply_loras_footprint(). */
-		ModelFootprint lora_delta;
-		lora_delta.per_layer_bytes.assign(cfg.n_layers, 0u);
-		rc = apply_loras_footprint(m.loras, lora_delta, err);
+		FitRequest base_req{};
+		base_req.kv_type_k = kv_k;
+		base_req.kv_type_v = kv_v;
+		AutoIsqExtraFootprint extras{};
+		extras.external_mmproj_bytes = extra_vision_bytes;
+		extras.lora_delta = m.loras.empty() ? nullptr : &lora_delta;
+		extras.build_request = [&](const ModelFootprint &fp) {
+			return make_fit_request(m, fp, policy, locked_metal, locked_hip, d2_sized,
+			                        d2_bytes, d2_kv_bytes);
+		};
+
+		IsqScheme chosen_scheme = IsqScheme::None;
+		rc = resolve_auto_isq_scheme(*store, cfg, hw, base_req, isq, chosen_scheme, nullptr,
+		                             RecurrentStateFormat::Fp32, 0u, &extras, &out);
 		if (rc != 0)
 			return rc;
-		auto append_extras = [&](ModelFootprint &fp) {
-			if (extra_vision_bytes > 0u) {
-				fp.vision_bytes += extra_vision_bytes;
-				fp.has_vision = true;
-			}
-			fp.total_weight_bytes += lora_delta.total_weight_bytes;
-			fp.shared_trunk_bytes += lora_delta.shared_trunk_bytes;
-			const size_t n_layers = std::min(fp.per_layer_bytes.size(),
-			                                 lora_delta.per_layer_bytes.size());
-			for (size_t i = 0u; i < n_layers; ++i)
-				fp.per_layer_bytes[i] += lora_delta.per_layer_bytes[i];
-		};
-
-		ModelFootprint test_none = raw_fp;
-		append_extras(test_none);
-		if (plan_model_fit(test_none, hw,
-		                   make_fit_request(m, test_none, policy, locked_metal, locked_hip,
-		                                    d2_sized, d2_bytes, d2_kv_bytes))
-		            .fits) {
-			out_resolved_weights = isq_scheme_name(IsqScheme::None);
-			out = std::move(raw_fp);
-			return 0;
-		}
-
-		static constexpr IsqScheme kLadder[] = {
-			IsqScheme::Q8_0,
-			IsqScheme::Mlx4,
-			IsqScheme::Q4_0,
-		};
-		IsqScheme chosen_scheme = IsqScheme::None;
-		ModelFootprint chosen_fp = raw_fp;
-		bool any_eligible = false;
-		for (IsqScheme cand : kLadder) {
-			std::unique_ptr<ModelStore> cand_store;
-			rc = open_model_store(m.model_path, cand_store, err,
-			                      ModelStoreOpenMode::Metadata);
-			if (rc != 0 || !cand_store)
-				return rc != 0 ? rc : -EIO;
-			IsqOptions cand_opts = isq;
-			cand_opts.is_auto = false;
-			cand_opts.scheme = cand;
-			cand_store = wrap_model_store_isq(std::move(cand_store), cand_opts);
-			const auto *isq_ptr = dynamic_cast<const IsqModelStore *>(cand_store.get());
-			if (!isq_ptr || isq_ptr->quantized_tensor_count() == 0u)
-				continue;
-			any_eligible = true;
-
-			ModelFootprint cand_fp;
-			rc = inspect_model_footprint_store(*cand_store, cfg, kv_k, kv_v, cand_fp);
-			if (rc != 0)
-				return rc;
-			ModelFootprint test_fp = cand_fp;
-			append_extras(test_fp);
-			chosen_scheme = cand;
-			chosen_fp = std::move(cand_fp);
-			if (plan_model_fit(test_fp, hw,
-			                   make_fit_request(m, test_fp, policy, locked_metal,
-			                                    locked_hip, d2_sized, d2_bytes,
-			                                    d2_kv_bytes))
-			            .fits)
-				break;
-		}
-		if (!any_eligible)
-			chosen_scheme = IsqScheme::None;
 		out_resolved_weights = isq_scheme_name(chosen_scheme);
-		out = std::move(chosen_fp);
 		return 0;
 	};
 	ops.now_ms         = steady_now_ms;

@@ -959,6 +959,165 @@ void test_round1_regressions()
 	std::printf("[PASS] isq_round1_regressions\n");
 }
 
+void test_auto_isq_replaces_embedded_vision_with_external_mmproj()
+{
+	class SyntheticVlmStore final : public ModelStore
+	{
+	public:
+		SyntheticVlmStore()
+		{
+			cfg_.arch = ArchKind::Qwen3;
+			cfg_.n_layers = 4u;
+			cfg_.d_model = 2048u;
+			cfg_.d_ff = 4096u;
+			cfg_.n_heads = 16u;
+			cfg_.n_kv_heads = 4u;
+			cfg_.head_dim = 128u;
+			cfg_.vocab_size = 32000u;
+			cfg_.max_seq_len = 4096u;
+
+			auto add_w = [&](const std::string &name, uint64_t K, uint64_t R) {
+				TensorView tv{};
+				tv.name = name;
+				tv.format = WeightFormat::GgmlBlock;
+				tv.type = GgmlType::BF16;
+				tv.ndims = 2u;
+				tv.dims[0] = K;
+				tv.dims[1] = R;
+				tv.nbytes = static_cast<size_t>(K * R * 2u);
+				tvs_.push_back(tv);
+			};
+			add_w("token_embd.weight", cfg_.d_model, cfg_.vocab_size);
+			add_w("output.weight", cfg_.d_model, cfg_.vocab_size);
+			for (uint32_t l = 0u; l < cfg_.n_layers; ++l) {
+				const std::string p = "blk." + std::to_string(l) + ".";
+				add_w(p + "attn_q.weight", cfg_.d_model, cfg_.d_model);
+				add_w(p + "attn_k.weight", cfg_.d_model,
+				      cfg_.n_kv_heads * cfg_.head_dim);
+				add_w(p + "attn_v.weight", cfg_.d_model,
+				      cfg_.n_kv_heads * cfg_.head_dim);
+				add_w(p + "attn_output.weight", cfg_.d_model, cfg_.d_model);
+				add_w(p + "ffn_gate.weight", cfg_.d_model, cfg_.d_ff);
+				add_w(p + "ffn_up.weight", cfg_.d_model, cfg_.d_ff);
+				add_w(p + "ffn_down.weight", cfg_.d_ff, cfg_.d_model);
+			}
+			/* Embedded 500 MiB vision tower (FP16 2D). */
+			add_w("vision.patch_embed.weight", 16384u, 16000u);
+		}
+		bool is_open() const override
+		{
+			return true;
+		}
+		size_t file_size() const override
+		{
+			return 0u;
+		}
+		size_t shard_count() const override
+		{
+			return 1u;
+		}
+		bool has_vision_weights() const override
+		{
+			return true;
+		}
+		const TensorView *find_tensor(const std::string &name) const override
+		{
+			for (const TensorView &tv : tvs_) {
+				if (tv.name == name)
+					return &tv;
+			}
+			return nullptr;
+		}
+		void for_each_tensor(
+			const std::function<void(const std::string &, const TensorView &)> &fn)
+			const override
+		{
+			for (const TensorView &tv : tvs_)
+				fn(tv.name, tv);
+		}
+		int parse_model_config(ModelConfig &out, std::string *) const override
+		{
+			out = cfg_;
+			return 0;
+		}
+		int load_tokenizer(Tokenizer &, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **,
+		                       size_t *, std::string *) const override
+		{
+			return -EPERM;
+		}
+		ModelConfig cfg_;
+		std::vector<TensorView> tvs_;
+	};
+
+	SyntheticVlmStore store;
+	ModelFootprint raw_fp{};
+	CHECK(inspect_model_footprint_store(store, store.cfg_, KvCacheType::F16, KvCacheType::F16,
+	                                    raw_fp) == 0,
+	      "inspect synthetic VLM store");
+	CHECK(raw_fp.has_vision && raw_fp.vision_bytes > (500ull << 20),
+	      "synthetic VLM store has > 500 MiB embedded vision");
+
+	FitRequest req{};
+	req.mode_explicit = true;
+	req.explicit_mode = FitExecMode::SingleMetal;
+	req.requested_context_len = 512u;
+	req.max_batch_size = 1u;
+
+	const uint64_t ext_mmproj_bytes = 400ull << 20;
+	ModelFootprint expected_fp = raw_fp;
+	expected_fp.vision_bytes = ext_mmproj_bytes;
+	HardwareProfile tight_hw{};
+	tight_hw.metal_working_set_bytes = 64ull << 30;
+	const uint64_t need_replaced = plan_model_fit(expected_fp, tight_hw, req).metal_bytes;
+	/* Budget fits replaced vision (400 MiB) + unquantized trunk, but would overflow if
+	 * embedded vision (500 + 128 MiB) + external (400 MiB) were summed! */
+	const uint64_t budget_bytes = need_replaced + (64ull << 20);
+	req.metal_vram_budget_gb = static_cast<float>(budget_bytes) / 1e9f;
+
+	IsqOptions opts{};
+	opts.is_auto = true;
+	IsqScheme chosen = IsqScheme::Q4_0;
+	AutoIsqExtraFootprint extras{};
+	extras.external_mmproj_bytes = ext_mmproj_bytes;
+	ModelFootprint out_fp{};
+	CHECK(resolve_auto_isq_scheme(store, store.cfg_, tight_hw, req, opts, chosen, nullptr,
+	                              RecurrentStateFormat::Fp32, 0u, &extras, &out_fp) == 0,
+	      "resolve_auto_isq_scheme succeeds with external mmproj replacement");
+	CHECK(chosen == IsqScheme::None,
+	      "external mmproj replaces embedded vision rather than double-counting");
+	CHECK(out_fp.total_weight_bytes == raw_fp.total_weight_bytes,
+	      "out_fp returns base footprint at chosen scheme");
+
+	/* Also verify build_request + lora_delta callback path populates out_fp cleanly. */
+	ModelFootprint lora_delta{};
+	lora_delta.total_weight_bytes = 256ull << 20;
+	lora_delta.shared_trunk_bytes = 256ull << 20;
+	lora_delta.per_layer_bytes.assign(store.cfg_.n_layers, 64ull << 20);
+	bool builder_called = false;
+	extras.lora_delta = &lora_delta;
+	extras.build_request = [&](const ModelFootprint &fp) {
+		builder_called = true;
+		CHECK(fp.vision_bytes == ext_mmproj_bytes,
+		      "build_request receives replaced external mmproj bytes");
+		return req;
+	};
+	CHECK(resolve_auto_isq_scheme(store, store.cfg_, tight_hw, FitRequest{}, opts, chosen,
+	                              nullptr, RecurrentStateFormat::Fp32, 0u, &extras,
+	                              &out_fp) == 0,
+	      "resolve_auto_isq_scheme succeeds with lora_delta + build_request");
+	CHECK(builder_called, "build_request callback invoked");
+	CHECK(chosen != IsqScheme::None,
+	      "256 MiB LoRA delta pushes unquantized footprint over budget -> selects ISQ");
+	CHECK(out_fp.total_weight_bytes < raw_fp.total_weight_bytes,
+	      "out_fp reflects quantized base footprint without adding lora_delta");
+
+	std::printf("[PASS] auto_isq_replaces_embedded_vision_with_external_mmproj\n");
+}
+
 } /* namespace */
 
 int main()
@@ -968,6 +1127,7 @@ int main()
 	test_store_metadata_fingerprints_and_cpu_e2e();
 	test_moe_3d_isq_and_auto_fit_ladder();
 	test_round1_regressions();
+	test_auto_isq_replaces_embedded_vision_with_external_mmproj();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_isq: %d FAILURES\n", g_fails);

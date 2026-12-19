@@ -1776,14 +1776,18 @@ void test_physical_kv_pool_and_scratch_pricing()
 {
 	/* 1. Explicit kv_pool_tokens prices block-rounded physical KV rows rather than slots * ctx. */
 	{
-		ModelFootprint fp = make_dense(/*weight_gib=*/1u, /*layers=*/16u, /*max_ctx=*/4096u);
-		fp.kv_bytes_per_token = 65536u; /* 64 KiB/tok -> 512 rows = 32 MiB vs 2000 rows = 125 MiB */
+		ModelFootprint fp =
+			make_dense(/*weight_gib=*/1u, /*layers=*/16u, /*max_ctx=*/4096u);
+		fp.kv_bytes_per_token =
+			65536u; /* 64 KiB/tok -> 512 rows = 32 MiB vs 2000 rows = 125 MiB */
 		fp.shared_trunk_bytes = 64ull * kMiB;
 		fp.per_layer_bytes.assign(16u, 60ull * kMiB);
 		fp.runtime_overhead_bytes = 128ull * kMiB;
 
 		HardwareProfile hw{};
-		hw.metal_working_set_bytes = 1400ull * kMiB; /* 90% = 1260 MiB: fits 512 rows (1184 MiB), rejects 2000 rows (1277 MiB) */
+		hw.metal_working_set_bytes =
+			1400ull *
+			kMiB; /* 90% = 1260 MiB: fits 512 rows (1184 MiB), rejects 2000 rows (1277 MiB) */
 
 		FitRequest req{};
 		req.mode_explicit = true;

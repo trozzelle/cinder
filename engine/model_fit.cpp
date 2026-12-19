@@ -145,38 +145,29 @@ uint32_t align_down_block(uint32_t tokens)
 	return (tokens / kKvBlockSize) * kKvBlockSize;
 }
 
-void split_kv_fixed_and_per_ctx(uint32_t slots,
-                                uint64_t kv_per_tok,
-                                uint32_t kv_pool_tokens,
-                                uint64_t extra_kv_per_ctx,
-                                uint64_t &out_fixed_kv,
+void split_kv_fixed_and_per_ctx(uint32_t slots, uint64_t kv_per_tok, uint32_t kv_pool_tokens,
+                                uint64_t extra_kv_per_ctx, uint64_t &out_fixed_kv,
                                 uint64_t &out_var_kv_per_ctx)
 {
 	if (kv_pool_tokens > 0u) {
-		out_fixed_kv =
-			fit_physical_kv_token_rows(0u, slots, kv_pool_tokens) * kv_per_tok;
+		out_fixed_kv = fit_physical_kv_token_rows(0u, slots, kv_pool_tokens) * kv_per_tok;
 		out_var_kv_per_ctx = extra_kv_per_ctx;
 	} else {
 		const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
-		out_fixed_kv       = 0u;
+		out_fixed_kv = 0u;
 		out_var_kv_per_ctx = eff_slots * kv_per_tok + extra_kv_per_ctx;
 	}
 }
 
-uint64_t total_kv_bytes_for_ctx(uint32_t ctx_len,
-                                uint32_t slots,
-                                uint64_t kv_per_tok,
-                                uint32_t kv_pool_tokens,
-                                uint64_t extra_kv_per_ctx = 0u)
+uint64_t total_kv_bytes_for_ctx(uint32_t ctx_len, uint32_t slots, uint64_t kv_per_tok,
+                                uint32_t kv_pool_tokens, uint64_t extra_kv_per_ctx = 0u)
 {
 	return fit_physical_kv_token_rows(ctx_len, slots, kv_pool_tokens) * kv_per_tok +
 	       static_cast<uint64_t>(ctx_len) * extra_kv_per_ctx;
 }
 
 /* Estimate total KV + recurrent state bytes for `ctx_len` tokens and `slots` batch slots. */
-uint64_t estimate_state_bytes(const ModelFootprint &fp,
-                              uint32_t ctx_len,
-                              uint32_t slots,
+uint64_t estimate_state_bytes(const ModelFootprint &fp, uint32_t ctx_len, uint32_t slots,
                               uint32_t kv_pool_tokens = 0u)
 {
 	const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
@@ -190,16 +181,12 @@ uint64_t estimate_state_bytes(const ModelFootprint &fp,
  * Resolve context length against remaining `headroom` for KV bytes given per-token KV cost: `slots` slots of
  * `kv_bytes_per_token_on_device` plus `extra_kv_bytes_per_ctx_token` that does not scale with slots (a drafter).
  */
-bool size_context_for_headroom(const ModelFootprint &fp,
-			       uint32_t requested_ctx,
-			       uint32_t slots,
-			       uint64_t total_budget,
-			       uint64_t fixed_non_kv_bytes,
-			       uint64_t kv_bytes_per_token_on_device,
-			       uint32_t &out_ctx,
-			       uint64_t &out_total_bytes,
-			       uint64_t extra_kv_bytes_per_ctx_token = 0u,
-			       uint32_t kv_pool_tokens = 0u)
+bool size_context_for_headroom(const ModelFootprint &fp, uint32_t requested_ctx, uint32_t slots,
+                               uint64_t total_budget, uint64_t fixed_non_kv_bytes,
+                               uint64_t kv_bytes_per_token_on_device, uint32_t &out_ctx,
+                               uint64_t &out_total_bytes,
+                               uint64_t extra_kv_bytes_per_ctx_token = 0u,
+                               uint32_t kv_pool_tokens = 0u)
 {
 	if (fixed_non_kv_bytes > total_budget)
 		return false;
@@ -240,7 +227,8 @@ bool size_context_for_headroom(const ModelFootprint &fp,
 	if (chosen < min_ctx)
 		chosen = min_ctx;
 	out_ctx         = chosen;
-	out_total_bytes = fixed_non_kv_bytes + fixed_pool_kv + static_cast<uint64_t>(chosen) * per_ctx_tok;
+	out_total_bytes =
+		fixed_non_kv_bytes + fixed_pool_kv + static_cast<uint64_t>(chosen) * per_ctx_tok;
 	return true;
 }
 
@@ -538,20 +526,21 @@ bool try_layer_split(const ModelFootprint &fp,
 
 		uint32_t ctx_1 = 0u, ctx_2 = 0u;
 		uint64_t tot_1 = 0u, tot_2 = 0u;
-		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first, fixed_first,
-					       kv_per_tok_first, ctx_1, tot_1, 0u, req.kv_pool_tokens))
+		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first,
+		                               fixed_first, kv_per_tok_first, ctx_1, tot_1, 0u,
+		                               req.kv_pool_tokens))
 			continue;
-		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_second, fixed_second,
-					       kv_per_tok_second, ctx_2, tot_2, 0u, req.kv_pool_tokens))
+		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_second,
+		                               fixed_second, kv_per_tok_second, ctx_2, tot_2, 0u,
+		                               req.kv_pool_tokens))
 			continue;
 
 		const uint32_t ctx = std::min(ctx_1, ctx_2);
-		uint64_t adj_1 =
-			fixed_first + total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_first,
-		                                             req.kv_pool_tokens);
+		uint64_t adj_1 = fixed_first + total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_first,
+		                                                      req.kv_pool_tokens);
 		uint64_t adj_2 =
-			fixed_second + total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_second,
-		                                              req.kv_pool_tokens);
+			fixed_second +
+			total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_second, req.kv_pool_tokens);
 		if (fp.has_state_cfg && !exact_ctx && ctx != sizing_ctx) {
 			uint64_t f1 = 0u, k1 = 0u, f2 = 0u, k2 = 0u;
 			resolve_partition_state_terms(fp, 0u, s, ctx, req.prefill_chunk, slots, f1,
@@ -1307,12 +1296,12 @@ bool try_layer_split_cached(const ModelFootprint &fp, const FitRequest &req, uin
 			continue;
 
 		const uint32_t ctx = std::min(ctx_1, ctx_2);
-		uint64_t adj_1 = non_exp_1 + exp_1 +
-		                 total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_first,
-		                                        req.kv_pool_tokens);
-		uint64_t adj_2 = non_exp_2 + exp_2 +
-		                 total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_second,
-		                                        req.kv_pool_tokens);
+		uint64_t adj_1 =
+			non_exp_1 + exp_1 +
+			total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_first, req.kv_pool_tokens);
+		uint64_t adj_2 =
+			non_exp_2 + exp_2 +
+			total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_second, req.kv_pool_tokens);
 		if (fp.has_state_cfg && !exact_ctx && ctx != sizing_ctx) {
 			uint64_t f1 = 0u, k1 = 0u, f2 = 0u, k2 = 0u;
 			resolve_partition_state_terms(fp, 0u, split, ctx, req.prefill_chunk, slots,
@@ -1548,11 +1537,10 @@ uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 		return 128ull * kMiB + act_scratch;
 	}
 	EngineOptions opts{};
-	const uint32_t ctx_len = cfg.max_seq_len > 0u
-	                                 ? std::min(cfg.max_seq_len, kDefaultAutoContextCap)
-	                                 : 4096u;
-	const uint64_t scratch = estimate_partition_scratch_bytes(
-		cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
+	const uint32_t ctx_len =
+		cfg.max_seq_len > 0u ? std::min(cfg.max_seq_len, kDefaultAutoContextCap) : 4096u;
+	const uint64_t scratch = estimate_partition_scratch_bytes(cfg, opts, /*experts_only=*/false,
+	                                                          /*has_head=*/true, ctx_len);
 	const uint64_t snac_scratch = (cfg.arch == ArchKind::OrpheusTts) ? (8ull * kMiB) : 0ull;
 	return scratch + snac_scratch;
 }
@@ -2037,7 +2025,7 @@ void apply_mmproj_footprint(ModelFootprint &fp, uint64_t external_vision_bytes)
 	if (external_vision_bytes == 0u)
 		return;
 	fp.vision_bytes = external_vision_bytes;
-	fp.has_vision   = true;
+	fp.has_vision = true;
 }
 
 int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, std::string *err)
@@ -2592,8 +2580,8 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.max_batch_size = std::clamp(o.max_batch_size, 1u, kMaxBatchSlots);
 	out.kv_type_k             = o.kv_type_k;
 	out.kv_type_v             = o.kv_type_v;
-	out.kv_pool_tokens        = o.kv_pool_tokens;
-	out.kv_pool_grow          = o.kv_pool_grow;
+	out.kv_pool_tokens = o.kv_pool_tokens;
+	out.kv_pool_grow = o.kv_pool_grow;
 	out.hip_vram_budget_gb = o.hip_vram_budget_gb;
 	out.metal_vram_budget_gb = o.metal_vram_budget_gb;
 	out.vision_gpu = o.vision_gpu;

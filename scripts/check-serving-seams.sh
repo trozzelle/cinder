@@ -582,6 +582,27 @@ def check_no_mirrored_router_drafter_sizing(
     return errs
 
 
+def check_no_duplicate_auto_isq_ladder(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    ladder_pat = re.compile(r"\bIsqScheme\s+kLadder\b")
+    files: list[pathlib.Path] = []
+    for d in (root / "engine", root / "src"):
+        if not d.is_dir():
+            continue
+        for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
+            files.extend(d.rglob(ext))
+    for p in sorted(set(files)):
+        rel = p.relative_to(root).as_posix()
+        if rel == "engine/quant_isq.cpp":
+            continue
+        code = strip_c_comments(p.read_text(encoding="utf-8"))
+        for ln, txt in find_line_matches(code, ladder_pat):
+            errs.append(
+                f"{rel}:{ln}: duplicate auto-ISQ kLadder definition outside engine/quant_isq.cpp: {txt}"
+            )
+    return errs
+
+
 def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     for req in ("engine/http_transport.h", "engine/http_transport.cpp", "engine/engine_options.h"):
@@ -598,6 +619,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     )
     errors.extend(check_option_schema_dups(root))
     errors.extend(check_no_mirrored_router_drafter_sizing(root))
+    errors.extend(check_no_duplicate_auto_isq_ladder(root))
     return errors
 
 
@@ -642,6 +664,7 @@ def run_self_tests() -> None:
             )
             errs.extend(check_option_schema_dups(root, allowlist=frozenset()))
             errs.extend(check_no_mirrored_router_drafter_sizing(root, allowlist=frozenset()))
+            errs.extend(check_no_duplicate_auto_isq_ladder(root))
             return errs
 
     def with_file(rel: str, text: str) -> dict[str, str]:
@@ -706,6 +729,11 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "estimate_router_dflash2_bytes" in errs[0], errs
     errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "uint64_t estimate_router_eagle3_bytes() { return 0; }\n"))
     assert len(errs) == 1 and "estimate_router_eagle3_bytes" in errs[0], errs
+
+    # 5. Duplicate IsqScheme kLadder rejected outside engine/quant_isq.cpp (allowed inside it).
+    assert check_all(with_file("engine/quant_isq.cpp", "static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n")) == []
+    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n"))
+    assert len(errs) == 1 and "kLadder" in errs[0], errs
 
 
 if SELF_TEST:

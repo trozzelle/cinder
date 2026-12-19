@@ -433,6 +433,8 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 
 	if (!experts_only) {
 		bytes += cap * (sizeof(int32_t) + 2ull * res_d * sizeof(float));
+		if (cfg.parallel_attn_ffn)
+			bytes += cap * d * sizeof(float); /* par_norm_buf_ */
 
 		if (cfg.has_any_mamba2() || cfg.has_any_shortconv()) {
 			const bool m2 = cfg.has_any_mamba2();

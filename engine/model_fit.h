@@ -70,8 +70,8 @@ struct FitRequest {
 	uint32_t    max_batch_size        = 4u;
 	KvCacheType kv_type_k             = KvCacheType::F16;
 	KvCacheType kv_type_v             = KvCacheType::F16;
-	uint32_t    kv_pool_tokens        = 0u;    /* 0 = logical slots * ctx upper bound; > 0 = physical pool */
-	bool        kv_pool_grow          = true;
+	uint32_t kv_pool_tokens = 0u; /* 0 = logical slots * ctx upper bound; > 0 = physical pool */
+	bool kv_pool_grow = true;
 	float       hip_vram_budget_gb    = 0.0f;  /* 0 = auto */
 	float       metal_vram_budget_gb  = 0.0f;  /* 0 = auto */
 	uint64_t    metal_locked_bytes    = 0u;    /* bytes already locked by pinned models on Metal */
