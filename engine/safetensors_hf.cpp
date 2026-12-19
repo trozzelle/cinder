@@ -673,4 +673,127 @@ int sf_concat_stacked_experts_bytes(const std::vector<std::vector<uint8_t>> &sli
 	return 0;
 }
 
+int sf_materialize_stacked_experts_direct(uint32_t n_experts, uint32_t n_planes,
+                                          const size_t *expert_plane_bytes,
+                                          const SfExpertPlaneWriter &writer,
+                                          std::vector<std::vector<uint8_t>> &out_planes,
+                                          std::string *err)
+{
+	out_planes.clear();
+	if (n_experts == 0u || n_planes == 0u || n_planes > kMaxWeightPlanes ||
+	    !expert_plane_bytes || !writer) {
+		set_err(err, "invalid arguments for direct stacked expert materialization");
+		return -EINVAL;
+	}
+
+	size_t total_bytes[kMaxWeightPlanes]{};
+	for (uint32_t p = 0u; p < n_planes; ++p) {
+		if (!checked_mul_size(static_cast<size_t>(n_experts), expert_plane_bytes[p],
+		                      total_bytes[p])) {
+			set_err(err, "stacked expert plane byte size overflow");
+			return -EOVERFLOW;
+		}
+	}
+
+	out_planes.resize(n_planes);
+	for (uint32_t p = 0u; p < n_planes; ++p) {
+		if (total_bytes[p] > 0u)
+			out_planes[p].resize(total_bytes[p]);
+	}
+
+	for (uint32_t e = 0u; e < n_experts; ++e) {
+		for (uint32_t p = 0u; p < n_planes; ++p) {
+			const size_t stride = expert_plane_bytes[p];
+			size_t offset = 0u;
+			if (!checked_mul_size(static_cast<size_t>(e), stride, offset) ||
+			    offset > out_planes[p].size() ||
+			    stride > out_planes[p].size() - offset) {
+				out_planes.clear();
+				set_err(err, "stacked expert plane offset out of bounds");
+				return -EOVERFLOW;
+			}
+			uint8_t *dst = (stride > 0u) ? (out_planes[p].data() + offset) : nullptr;
+			const int rc = writer(e, p, dst, stride, err);
+			if (rc != 0) {
+				out_planes.clear();
+				return rc;
+			}
+		}
+	}
+	return 0;
+}
+
+int sf_materialize_stacked_expert_bundle(const WeightBundle &stacked_bundle, size_t n_experts,
+                                         const SfExpertBundleMaterializer &materialize_expert,
+                                         std::vector<std::vector<uint8_t>> &plane_scratch,
+                                         WeightBundle &out, std::string *err)
+{
+	plane_scratch.clear();
+	if (n_experts == 0u ||
+	    n_experts > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+	    !materialize_expert) {
+		set_err(err, "invalid stacked expert bundle arguments");
+		return -EINVAL;
+	}
+	const uint32_t np = stacked_bundle.n_planes;
+	if (np == 0u || np > kMaxWeightPlanes) {
+		set_err(err, "invalid stacked expert plane count");
+		return -EINVAL;
+	}
+
+	size_t expert_plane_bytes[kMaxWeightPlanes]{};
+	for (uint32_t p = 0u; p < np; ++p) {
+		const uint64_t stride = stacked_bundle.planes[p].expert_stride;
+		if (stride > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+			set_err(err, "stacked expert plane stride overflow");
+			return -EOVERFLOW;
+		}
+		expert_plane_bytes[p] = static_cast<size_t>(stride);
+	}
+
+	uint32_t cached_expert = std::numeric_limits<uint32_t>::max();
+	std::vector<std::vector<uint8_t>> one_scratch;
+	WeightBundle cached_eb{};
+	const int rc = sf_materialize_stacked_experts_direct(
+		static_cast<uint32_t>(n_experts), np, expert_plane_bytes,
+		[&](uint32_t expert_idx, uint32_t plane_idx, uint8_t *dst, size_t expected_bytes,
+	            std::string *werr) -> int {
+			if (expert_idx != cached_expert) {
+				const int mrc = materialize_expert(expert_idx, one_scratch,
+			                                           cached_eb, werr);
+				if (mrc != 0)
+					return mrc;
+				if (cached_eb.n_planes != np) {
+					set_err(werr,
+				                "expert plane count mismatch in stacked experts");
+					return -EINVAL;
+				}
+				cached_expert = expert_idx;
+			}
+			if (cached_eb.planes[plane_idx].nbytes != expected_bytes) {
+				set_err(werr, "expert plane byte size mismatch in stacked experts");
+				return -EINVAL;
+			}
+			if (expected_bytes > 0u) {
+				if (!cached_eb.planes[plane_idx].data || !dst) {
+					set_err(werr, "null expert plane data in stacked experts");
+					return -EINVAL;
+				}
+				std::memcpy(dst, cached_eb.planes[plane_idx].data, expected_bytes);
+			}
+			return 0;
+		},
+		plane_scratch, err);
+	if (rc != 0)
+		return rc;
+
+	out = stacked_bundle;
+	out.materialized = true;
+	for (uint32_t p = 0u; p < np; ++p) {
+		out.planes[p].data = plane_scratch[p].data();
+		out.planes[p].nbytes = plane_scratch[p].size();
+	}
+	return 0;
+}
+
 } /* namespace cinder */

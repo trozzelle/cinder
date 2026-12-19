@@ -790,51 +790,15 @@ int Fp8SafetensorsStore::materialize_recipe_bundle(const TensorRecipe &rec,
 		return 0;
 	}
 
-	case SfCommonTransform::StackedExperts: {
-		if (rec.expert_recipes.empty())
-			return -EINVAL;
-		const uint32_t np = rec.view.bundle.n_planes;
-		if (np == 0u || np > kMaxWeightPlanes)
-			return -EINVAL;
-		plane_scratch.resize(np);
-		std::vector<std::vector<std::vector<uint8_t>>> plane_slices(np);
-		for (uint32_t p = 0u; p < np; p++)
-			plane_slices[p].reserve(rec.expert_recipes.size());
-
-		std::vector<std::vector<uint8_t>> one_scratch;
-		for (const TensorRecipe &er : rec.expert_recipes) {
-			WeightBundle eb{};
-			int rc = materialize_recipe_bundle(er, one_scratch, eb, err);
-			if (rc != 0)
-				return rc;
-			if (eb.n_planes != np)
-				return -EINVAL;
-			for (uint32_t p = 0u; p < np; p++) {
-				if (!eb.planes[p].data && eb.planes[p].nbytes > 0u)
-					return -EINVAL;
-				if (eb.planes[p].nbytes > 0u) {
-					plane_slices[p].emplace_back(eb.planes[p].data,
-					                             eb.planes[p].data +
-					                                     eb.planes[p].nbytes);
-				} else {
-					plane_slices[p].emplace_back();
-				}
-			}
-		}
-
-		out = rec.view.bundle;
-		out.materialized = true;
-		for (uint32_t p = 0u; p < np; p++) {
-			int rc = sf_concat_stacked_experts_bytes(plane_slices[p], plane_scratch[p],
-			                                         err);
-			if (rc != 0)
-				return rc;
-			std::vector<std::vector<uint8_t>>{}.swap(plane_slices[p]);
-			out.planes[p].data   = plane_scratch[p].data();
-			out.planes[p].nbytes = plane_scratch[p].size();
-		}
-		return 0;
-	}
+	case SfCommonTransform::StackedExperts:
+		return sf_materialize_stacked_expert_bundle(
+			rec.view.bundle, rec.expert_recipes.size(),
+			[&](uint32_t expert_idx, std::vector<std::vector<uint8_t>> &scratch,
+		            WeightBundle &eb, std::string *werr) {
+				return materialize_recipe_bundle(rec.expert_recipes[expert_idx],
+			                                         scratch, eb, werr);
+			},
+			plane_scratch, out, err);
 	}
 	return -EINVAL;
 }

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -400,6 +401,221 @@ void test_concat_stacked_experts_and_key()
 	std::printf("  [PASS] sf_concat_stacked_experts_bytes and SfExpertKey\n");
 }
 
+void test_materialize_stacked_experts_direct()
+{
+	/* 1. Multi-plane contiguous assembly (3 experts x 2 planes) with single allocation. */
+	{
+		const uint32_t n_experts = 3u;
+		const uint32_t n_planes = 2u;
+		const size_t plane_bytes[2] = {4u, 2u};
+		const uint8_t *p0_base = nullptr;
+		const uint8_t *p1_base = nullptr;
+		uint32_t call_count = 0u;
+
+		std::vector<std::vector<uint8_t>> out_planes;
+		std::string err;
+		int rc = sf_materialize_stacked_experts_direct(
+			n_experts, n_planes, plane_bytes,
+			[&](uint32_t e, uint32_t p, uint8_t *dst, size_t expected_bytes,
+		            std::string *) -> int {
+				++call_count;
+				assert(expected_bytes == plane_bytes[p]);
+				assert(dst != nullptr);
+				if (p == 0u) {
+					const uint8_t *base = out_planes[0].data();
+					if (e == 0u)
+						p0_base = base;
+					else
+						assert(base == p0_base);
+					assert(dst == base + static_cast<size_t>(e) * 4u);
+					for (size_t i = 0u; i < 4u; ++i)
+						dst[i] = static_cast<uint8_t>(e * 10u + i + 1u);
+				} else {
+					const uint8_t *base = out_planes[1].data();
+					if (e == 0u)
+						p1_base = base;
+					else
+						assert(base == p1_base);
+					assert(dst == base + static_cast<size_t>(e) * 2u);
+					dst[0] = static_cast<uint8_t>(0xA0u + e);
+					dst[1] = static_cast<uint8_t>(0xB0u + e);
+				}
+				return 0;
+			},
+			out_planes, &err);
+		assert(rc == 0);
+		assert(call_count == n_experts * n_planes);
+		assert(out_planes.size() == 2u);
+		const std::vector<uint8_t> expected_p0 = {1u,  2u,  3u,  4u,  11u, 12u,
+		                                          13u, 14u, 21u, 22u, 23u, 24u};
+		const std::vector<uint8_t> expected_p1 = {0xA0u, 0xB0u, 0xA1u, 0xB1u, 0xA2u, 0xB2u};
+		assert(out_planes[0] == expected_p0);
+		assert(out_planes[1] == expected_p1);
+	}
+
+	/* 2. Zero-byte optional plane works cleanly without dereferencing nullptr. */
+	{
+		const size_t plane_bytes[2] = {2u, 0u};
+		std::vector<std::vector<uint8_t>> out_planes;
+		std::string err;
+		int rc = sf_materialize_stacked_experts_direct(
+			2u, 2u, plane_bytes,
+			[](uint32_t e, uint32_t p, uint8_t *dst, size_t expected_bytes,
+		           std::string *) -> int {
+				if (p == 0u) {
+					assert(expected_bytes == 2u && dst != nullptr);
+					dst[0] = static_cast<uint8_t>(e + 1u);
+					dst[1] = static_cast<uint8_t>(e + 2u);
+				} else {
+					assert(expected_bytes == 0u && dst == nullptr);
+				}
+				return 0;
+			},
+			out_planes, &err);
+		assert(rc == 0);
+		assert(out_planes.size() == 2u);
+		assert(out_planes[0] == (std::vector<uint8_t>{1u, 2u, 2u, 3u}));
+		assert(out_planes[1].empty());
+	}
+
+	/* 3. Overflow in n_experts * expert_plane_bytes[p] returns -EOVERFLOW without partial allocation. */
+	{
+		const size_t plane_bytes[2] = {8u, (std::numeric_limits<size_t>::max() / 4u) + 1u};
+		std::vector<std::vector<uint8_t>> out_planes = {{0x42u}};
+		bool writer_called = false;
+		std::string err;
+		int rc = sf_materialize_stacked_experts_direct(
+			4u, 2u, plane_bytes,
+			[&](uint32_t, uint32_t, uint8_t *, size_t, std::string *) -> int {
+				writer_called = true;
+				return 0;
+			},
+			out_planes, &err);
+		assert(rc == -EOVERFLOW);
+		assert(!writer_called);
+		assert(out_planes.empty());
+	}
+
+	/* 4. Partial error aborts immediately and clears out_planes. */
+	{
+		const size_t plane_bytes[2] = {4u, 4u};
+		std::vector<std::vector<uint8_t>> out_planes = {{0x11u}};
+		uint32_t max_expert_seen = 0u;
+		std::string err;
+		int rc = sf_materialize_stacked_experts_direct(
+			3u, 2u, plane_bytes,
+			[&](uint32_t e, uint32_t p, uint8_t *dst, size_t expected_bytes,
+		            std::string *werr) -> int {
+				max_expert_seen = e;
+				if (e == 1u && p == 1u) {
+					if (werr)
+						*werr = "injected expert 1 failure";
+					return -EIO;
+				}
+				std::memset(dst, static_cast<int>(e + 1u), expected_bytes);
+				return 0;
+			},
+			out_planes, &err);
+		assert(rc == -EIO);
+		assert(max_expert_seen == 1u);
+		assert(out_planes.empty());
+		assert(err == "injected expert 1 failure");
+	}
+
+	/* 5. Invalid arguments return -EINVAL and clear out_planes. */
+	{
+		const size_t plane_bytes[2] = {4u, 4u};
+		std::vector<std::vector<uint8_t>> out_planes = {{0x99u}};
+		SfExpertPlaneWriter ok_writer = [](uint32_t, uint32_t, uint8_t *, size_t,
+		                                   std::string *) { return 0; };
+		std::string err;
+		assert(sf_materialize_stacked_experts_direct(0u, 2u, plane_bytes, ok_writer,
+		                                             out_planes, &err) == -EINVAL);
+		assert(out_planes.empty());
+		assert(sf_materialize_stacked_experts_direct(2u, 0u, plane_bytes, ok_writer,
+		                                             out_planes, &err) == -EINVAL);
+		assert(sf_materialize_stacked_experts_direct(2u, kMaxWeightPlanes + 1u, plane_bytes,
+		                                             ok_writer, out_planes,
+		                                             &err) == -EINVAL);
+		assert(sf_materialize_stacked_experts_direct(2u, 2u, nullptr, ok_writer, out_planes,
+		                                             &err) == -EINVAL);
+		assert(sf_materialize_stacked_experts_direct(2u, 2u, plane_bytes,
+		                                             SfExpertPlaneWriter{}, out_planes,
+		                                             &err) == -EINVAL);
+	}
+
+	std::printf("  [PASS] sf_materialize_stacked_experts_direct\n");
+}
+
+void test_materialize_stacked_expert_bundle()
+{
+	const uint8_t p0_e0[4] = {1u, 2u, 3u, 4u};
+	const uint8_t p0_e1[4] = {5u, 6u, 7u, 8u};
+	const uint8_t p1_e0[2] = {0x10u, 0x20u};
+	const uint8_t p1_e1[2] = {0x30u, 0x40u};
+
+	WeightBundle stacked{};
+	stacked.n_planes = 2u;
+	stacked.materialized = false;
+	stacked.planes[0].expert_stride = 4u;
+	stacked.planes[0].nbytes = 8u;
+	stacked.planes[1].expert_stride = 2u;
+	stacked.planes[1].nbytes = 4u;
+
+	uint32_t materializer_calls = 0u;
+	std::vector<std::vector<uint8_t>> plane_scratch;
+	WeightBundle out{};
+	std::string err;
+
+	int rc = sf_materialize_stacked_expert_bundle(
+		stacked, 2u,
+		[&](uint32_t expert_idx, std::vector<std::vector<uint8_t>> &scratch,
+	            WeightBundle &eb, std::string *) -> int {
+			++materializer_calls;
+			scratch.clear();
+			eb = WeightBundle{};
+			eb.n_planes = 2u;
+			eb.planes[0].data = (expert_idx == 0u) ? p0_e0 : p0_e1;
+			eb.planes[0].nbytes = 4u;
+			eb.planes[1].data = (expert_idx == 0u) ? p1_e0 : p1_e1;
+			eb.planes[1].nbytes = 2u;
+			return 0;
+		},
+		plane_scratch, out, &err);
+	assert(rc == 0);
+	/* Expert bundle callback is invoked once per expert, not once per (expert, plane). */
+	assert(materializer_calls == 2u);
+	assert(out.materialized);
+	assert(out.n_planes == 2u);
+	assert(plane_scratch.size() == 2u);
+	assert(out.planes[0].data == plane_scratch[0].data());
+	assert(out.planes[0].nbytes == 8u);
+	assert(out.planes[1].data == plane_scratch[1].data());
+	assert(out.planes[1].nbytes == 4u);
+	assert(plane_scratch[0] == (std::vector<uint8_t>{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}));
+	assert(plane_scratch[1] == (std::vector<uint8_t>{0x10u, 0x20u, 0x30u, 0x40u}));
+
+	/* Mismatched expert plane byte size clears plane_scratch and fails cleanly. */
+	rc = sf_materialize_stacked_expert_bundle(
+		stacked, 2u,
+		[&](uint32_t expert_idx, std::vector<std::vector<uint8_t>> &scratch,
+	            WeightBundle &eb, std::string *) -> int {
+			scratch.clear();
+			eb = WeightBundle{};
+			eb.n_planes = 2u;
+			eb.planes[0].data = p0_e0;
+			eb.planes[0].nbytes = (expert_idx == 0u) ? 4u : 3u;
+			eb.planes[1].data = p1_e0;
+			eb.planes[1].nbytes = 2u;
+			return 0;
+		},
+		plane_scratch, out, &err);
+	assert(rc == -EINVAL);
+	assert(plane_scratch.empty());
+
+	std::printf("  [PASS] sf_materialize_stacked_expert_bundle\n");
+}
+
 void test_mmap_archive_roundtrip()
 {
 	TempDir dir;
@@ -470,6 +686,8 @@ int main()
 	test_materialize_direct();
 	test_classify_common_unquantized();
 	test_concat_stacked_experts_and_key();
+	test_materialize_stacked_experts_direct();
+	test_materialize_stacked_expert_bundle();
 	test_mmap_archive_roundtrip();
 	std::printf("[PASS] test_safetensors_hf: all shared safetensors_hf helper checks passed\n");
 	return 0;
