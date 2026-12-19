@@ -32,6 +32,12 @@ struct HttpResponse {
 	std::string body;
 };
 
+struct HttpStreamResult {
+	int         status = 0;
+	std::string content_type;
+	std::string error_body; /* populated on non-2xx */
+};
+
 int http_get(const std::string &url,
 	     const HttpRequestOptions &opts,
 	     HttpResponse &out,
@@ -61,6 +67,24 @@ int http_post_sse(const std::string &url,
 		  int &out_status,
 		  const std::function<bool(std::string_view event_data)> &on_event,
 		  std::string *err = nullptr);
+
+/*
+ * Generic streaming POST (supports JSON or multipart/raw body):
+ * invokes `on_body_chunk` on 2xx binary/text streams, OR routes through
+ * `http::SseFrameParser` when the response Content-Type is text/event-stream
+ * (or `on_body_chunk` is empty) and `on_sse_event` is set.
+ * Always uses non-blocking poll() with `opts.cancel_flag` + deadline, strict
+ * Content-Length / chunked / [DONE] EOF verification (-ECONNRESET on premature EOF),
+ * and optional Bearer auth.
+ */
+int http_post_stream(const std::string &url,
+                     const std::string &content_type,
+                     const std::string &request_body,
+                     const HttpRequestOptions &opts,
+                     HttpStreamResult &out,
+                     const std::function<bool(std::string_view chunk)> &on_body_chunk,
+                     const std::function<bool(std::string_view event_data)> &on_sse_event,
+                     std::string *err = nullptr);
 
 struct ManagedServeConfig {
 	std::string                  model_path;
@@ -97,6 +121,8 @@ private:
 	pid_t       pid_  = -1;
 	uint16_t    port_ = 0u;
 	std::string log_path_;
+	std::string port_dir_;
+	std::string port_file_path_;
 };
 
 } /* namespace cinder::cli */
