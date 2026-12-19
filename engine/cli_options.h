@@ -50,11 +50,7 @@ using cinder::parse_live_state_format;
 
 inline bool parse_matmul_path(const std::string &s, MatmulPath &out)
 {
-	if (s == "auto")   { out = MatmulPath::Auto;   return true; }
-	if (s == "scalar") { out = MatmulPath::Scalar; return true; }
-	if (s == "wmma")   { out = MatmulPath::Wmma;   return true; }
-	if (s == "mpp")    { out = MatmulPath::Mpp;    return true; }
-	return false;
+	return cinder::parse_matmul_path_name(s, out);
 }
 
 inline bool parse_head_screen_mode(const std::string &s, HeadScreenMode &out)

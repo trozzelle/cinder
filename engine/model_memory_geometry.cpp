@@ -353,10 +353,8 @@ uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, uint32_t p
                                               uint64_t cap, MatmulPath matmul_path)
 {
 	const uint64_t eff_chunk = (prefill_chunk > 0u) ? prefill_chunk : kDefaultPrefillChunk;
-	const uint64_t eff_cap =
-		(cap > 0u) ? cap
-			   : std::max<uint64_t>(
-				     {128ull, eff_chunk, static_cast<uint64_t>(max_verify_rows)});
+	const uint64_t eff_cap = std::max<uint64_t>(
+		{(cap > 0u) ? cap : 128ull, eff_chunk, static_cast<uint64_t>(max_verify_rows)});
 	const uint64_t kAbsMaxItems = std::max<uint64_t>(
 		{static_cast<uint64_t>(kMlaDecompressMinTokens - 1u),
 	         static_cast<uint64_t>(kMaxBatchSlots),
@@ -390,7 +388,9 @@ uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, uint32_t p
 uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOptions &opts,
                                           bool experts_only, bool has_head, uint32_t ctx_len)
 {
-	const uint64_t cap = std::max<uint64_t>(128ull, std::max<uint32_t>(1u, opts.prefill_chunk));
+	const uint64_t cap = std::max<uint64_t>(
+		{128ull, static_cast<uint64_t>(std::max<uint32_t>(1u, opts.prefill_chunk)),
+	         static_cast<uint64_t>(spec_max_verify_rows(opts))});
 	const uint64_t d = cfg.d_model;
 	const uint64_t res_d = cfg.residual_dim();
 	uint64_t bytes = 2ull * cap * d * sizeof(float); /* x_norm + proj */
@@ -506,8 +506,9 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 			const uint64_t id = dp.head_dim;
 			const uint64_t ih = dp.n_heads;
 			const uint64_t keep = std::max<uint64_t>(1ull, dp.topk / dp.kpool);
-			const uint64_t max_blk = std::max<uint64_t>(
-				16ull, static_cast<uint64_t>(ctx_len) / dp.kpool + 2ull);
+			const uint64_t eff_ctx = std::max<uint64_t>(ctx_len, cfg.max_seq_len);
+			const uint64_t max_blk =
+				std::max<uint64_t>(16ull, eff_ctx / dp.kpool + 2ull);
 			bytes += (cap * (2ull * id + ih) +
 			          kGeomGlm5SparseItems * (ih * id + max_blk)) *
 			         sizeof(float);
@@ -532,8 +533,9 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 		}
 		if (cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u &&
 		    cfg.indexer_kpool > 0u) {
+			const uint64_t eff_ctx = std::max<uint64_t>(ctx_len, cfg.max_seq_len);
 			const uint64_t max_blk =
-				static_cast<uint64_t>(ctx_len) / cfg.indexer_kpool + 2ull;
+				std::max<uint64_t>(256ull, eff_ctx / cfg.indexer_kpool + 2ull);
 			const uint64_t sel_blk =
 				std::max<uint64_t>(1ull, cfg.indexer_top_k / cfg.indexer_kpool);
 			bytes +=

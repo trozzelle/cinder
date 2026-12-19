@@ -3203,6 +3203,113 @@ void test_router_auto_chunk_reservation_and_forwarding()
 		CHECK_STR(flag_value(a_tight, "--prefill-chunk"), "128");
 	}
 
+	/* 3. extra_args = ["--prefill-chunk", "0"] is normalized to a single emitted
+	 *    --prefill-chunk matching the resolved reservation, and --matmul-path scalar in
+	 *    extra_args lowers the priced reservation. */
+	{
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m_zero;
+		m_zero.id = "hip-zero";
+		m_zero.model = "hip-zero";
+		m_zero.model_path = "mem://hip-dense";
+		m_zero.mode_auto = false;
+		m_zero.mode = FitExecMode::SingleHip;
+		m_zero.context_len = 2048u;
+		m_zero.max_batch_size = 1u;
+		m_zero.extra_args = {"--prefill-chunk", "0"};
+
+		RouterModelConfig m_moe_auto;
+		m_moe_auto.id = "moe-auto";
+		m_moe_auto.model = "moe-auto";
+		m_moe_auto.model_path = "mem://hip-moe";
+		m_moe_auto.mode_auto = false;
+		m_moe_auto.mode = FitExecMode::SingleHip;
+		m_moe_auto.context_len = 2048u;
+		m_moe_auto.max_batch_size = 1u;
+		m_moe_auto.extra_args = {"--prefill-chunk", "512"};
+
+		RouterModelConfig m_moe_scalar = m_moe_auto;
+		m_moe_scalar.id = "moe-scalar";
+		m_moe_scalar.model = "moe-scalar";
+		m_moe_scalar.extra_args = {"--prefill-chunk", "512", "--matmul-path", "scalar"};
+
+		c.footprints["mem://hip-dense"] = fp_dense;
+		c.footprints["mem://hip-moe"] = fp_moe;
+		init_ok(pool, make_config({m_zero, m_moe_auto, m_moe_scalar}));
+
+		const AcquireResult r_zero = pool.acquire("hip-zero", 1000u);
+		CHECK(r_zero.ok());
+		CHECK(r_zero.plan.resolved_prefill_chunk == 512u);
+		const auto a_zero = build_child_serve_args(m_zero, r_zero.plan, "/tmp/z.port");
+		CHECK(std::count(a_zero.begin(), a_zero.end(), "--prefill-chunk") == 1);
+		CHECK_STR(flag_value(a_zero, "--prefill-chunk"), "512");
+
+		const AcquireResult r_ma = pool.acquire("moe-auto", 2000u);
+		const AcquireResult r_ms = pool.acquire("moe-scalar", 3000u);
+		CHECK(r_ma.ok() && r_ms.ok());
+		CHECK(r_ms.plan.hip_bytes < r_ma.plan.hip_bytes);
+	}
+
+	/* 4. Auto-chunk promotion never silently converts a resident MoE plan into an MoE-cached plan. */
+	{
+		ModelFootprint fp_res = fp_moe;
+		fp_res.shared_trunk_bytes = 2ull * kGiB;
+		fp_res.routed_expert_bytes = 2ull * kGiB;
+		fp_res.moe_layer_count = 8u;
+		fp_res.moe_cache_supported = true;
+
+		FakeCluster c;
+		const uint64_t hip_usable =
+			fit_resolve_hip_usable_bytes(0.0f, c.hw.hip_vram_total_bytes);
+		EngineOptions eo128{};
+		eo128.prefill_chunk = 128u;
+		eo128.max_batch_size = 1u;
+		EngineOptions eo256 = eo128;
+		eo256.prefill_chunk = 256u;
+		const PartitionStateEstimate st_moe = estimate_partition_state_bytes(
+			moe_cfg, 0u, 8u, 2048u, 128u, 1u, 1u, 1u, KvCacheType::F16,
+			KvCacheType::F16, RecurrentStateFormat::Fp32);
+		const uint64_t sc128 =
+			estimate_partition_scratch_bytes(moe_cfg, eo128, false, true, 2048u);
+		const uint64_t sc256 =
+			estimate_partition_scratch_bytes(moe_cfg, eo256, false, true, 2048u);
+		CHECK(sc256 > sc128);
+		const uint64_t res128 = 4ull * kGiB + st_moe.total_bytes(2048u, 1u) + sc128;
+		const uint64_t res256 = 4ull * kGiB + st_moe.total_bytes(2048u, 1u) + sc256;
+		/* Leave strictly less than res256 available so 256 would trigger MoE caching fallback. */
+		const uint64_t pin_bytes = hip_usable - (res128 + (res256 - res128) / 2u);
+
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m_pin;
+		m_pin.id = "pin-res";
+		m_pin.model = "pin-res";
+		m_pin.model_path = "mem://pin-res";
+		m_pin.mode_auto = false;
+		m_pin.mode = FitExecMode::SingleHip;
+		m_pin.context_len = 2048u;
+		m_pin.max_batch_size = 1u;
+		m_pin.pin = true;
+
+		RouterModelConfig m_res;
+		m_res.id = "res-moe";
+		m_res.model = "res-moe";
+		m_res.model_path = "mem://res-moe";
+		m_res.mode_auto = false;
+		m_res.mode = FitExecMode::SingleHip;
+		m_res.context_len = 2048u;
+		m_res.max_batch_size = 1u;
+
+		c.footprints["mem://pin-res"] = make_footprint(pin_bytes, 8u);
+		c.footprints["mem://res-moe"] = fp_res;
+		init_ok(pool, make_config({m_pin, m_res}));
+		CHECK(pool.acquire("pin-res", 1000u).ok());
+		const AcquireResult r_res = pool.acquire("res-moe", 2000u);
+		CHECK(r_res.ok());
+		CHECK(!r_res.plan.moe_cache_enabled);
+		CHECK(r_res.plan.resolved_prefill_chunk == 128u);
+	}
+
 	std::printf("  [PASS] router auto-chunk reservation and --prefill-chunk forwarding\n");
 }
 

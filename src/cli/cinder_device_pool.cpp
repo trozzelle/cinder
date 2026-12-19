@@ -167,16 +167,11 @@ bool match_arg_value(const std::vector<std::string> &args, size_t &idx, std::str
 
 bool parse_positive_u32_token(std::string_view val, uint32_t &out)
 {
-	if (val.empty())
+	uint32_t parsed = 0u;
+	if (!parse_option_u32(val, parsed) || parsed == 0u)
 		return false;
-	std::string s(val);
-	char *end = nullptr;
-	const unsigned long parsed = std::strtoul(s.c_str(), &end, 10);
-	if (end && *end == '\0' && parsed > 0ul && parsed <= UINT32_MAX) {
-		out = static_cast<uint32_t>(parsed);
-		return true;
-	}
-	return false;
+	out = parsed;
+	return true;
 }
 
 uint32_t parse_extra_prefill_chunk(const std::vector<std::string> &extra_args,
@@ -186,8 +181,11 @@ uint32_t parse_extra_prefill_chunk(const std::vector<std::string> &extra_args,
 	const EngineOptionSpec *chunk_spec = find_engine_option_spec("--prefill-chunk");
 	for (size_t i = 0u; i < extra_args.size(); ++i) {
 		std::string_view val;
-		if (chunk_spec && match_arg_value(extra_args, i, chunk_spec->flag, val))
-			(void)parse_positive_u32_token(val, prefill_chunk);
+		if (chunk_spec && match_arg_value(extra_args, i, chunk_spec->flag, val)) {
+			uint32_t parsed = 0u;
+			if (parse_option_u32(val, parsed))
+				prefill_chunk = (parsed > 0u) ? parsed : default_chunk;
+		}
 	}
 	return prefill_chunk;
 }
@@ -212,29 +210,89 @@ void parse_router_kv_pool_options(const RouterModelConfig &m, uint32_t &out_kv_p
 	}
 }
 
-void parse_speculative_extra_args(const std::vector<std::string> &extra_args, bool &has_target,
-                                  FitGpuChoice &target_gpu, bool &has_draft,
-                                  FitGpuChoice &draft_gpu, uint32_t &prefill_chunk,
-                                  bool &prompt_copy)
+struct RouterEffectiveExtraOverrides {
+	bool has_target = false;
+	FitGpuChoice target_gpu = FitGpuChoice::Metal;
+	bool has_draft = false;
+	FitGpuChoice draft_gpu = FitGpuChoice::Hip;
+	uint32_t prefill_chunk = 0u; /* 0 = auto/default */
+	bool has_draft_tokens = false;
+	uint32_t draft_tokens = 4u;
+	MatmulPath matmul_path = MatmulPath::Auto;
+	bool prompt_copy = true;
+	bool hybrid_agree_set = false;
+};
+
+/*
+ * Resolve effective options after applying `m.extra_args` (last wins, matching child argv
+ * order where `extra_args` follows typed TOML flags).
+ */
+RouterEffectiveExtraOverrides resolve_router_extra_overrides(const RouterModelConfig &m)
 {
-	has_target = false;
-	has_draft = false;
-	prefill_chunk = kRouterDefaultPrefillChunk;
-	prompt_copy = true;
-	for (size_t i = 0u; i < extra_args.size(); ++i) {
+	RouterEffectiveExtraOverrides out{};
+	if (m.first_gpu.has_value()) {
+		out.target_gpu = *m.first_gpu;
+		out.has_target = true;
+	}
+	if (m.second_gpu.has_value()) {
+		out.draft_gpu = *m.second_gpu;
+		out.has_draft = true;
+	}
+	if (m.draft_tokens.has_value()) {
+		out.draft_tokens = *m.draft_tokens;
+		out.has_draft_tokens = true;
+	}
+	if (!m.matmul_path.empty())
+		(void)parse_matmul_path_name(m.matmul_path, out.matmul_path);
+
+	for (size_t i = 0u; i < m.extra_args.size(); ++i) {
 		std::string_view val;
-		if (match_arg_value(extra_args, i, "--target-gpu", val)) {
-			if (parse_fit_gpu_token(val, target_gpu))
-				has_target = true;
-		} else if (match_arg_value(extra_args, i, "--draft-gpu", val)) {
-			if (parse_fit_gpu_token(val, draft_gpu))
-				has_draft = true;
-		} else if (match_arg_value(extra_args, i, "--prefill-chunk", val)) {
-			(void)parse_positive_u32_token(val, prefill_chunk);
-		} else if (extra_args[i] == "--no-prompt-copy") {
-			prompt_copy = false;
+		if (match_arg_value(m.extra_args, i, "--target-gpu", val)) {
+			if (parse_fit_gpu_token(val, out.target_gpu))
+				out.has_target = true;
+		} else if (match_arg_value(m.extra_args, i, "--draft-gpu", val)) {
+			if (parse_fit_gpu_token(val, out.draft_gpu))
+				out.has_draft = true;
+		} else if (match_arg_value(m.extra_args, i, "--prefill-chunk", val)) {
+			uint32_t parsed = 0u;
+			if (parse_option_u32(val, parsed))
+				out.prefill_chunk = parsed;
+		} else if (match_arg_value(m.extra_args, i, "--draft-tokens", val)) {
+			uint32_t parsed = 0u;
+			if (parse_positive_u32_token(val, parsed)) {
+				out.draft_tokens = parsed;
+				out.has_draft_tokens = true;
+			}
+		} else if (match_arg_value(m.extra_args, i, "--matmul-path", val)) {
+			(void)parse_matmul_path_name(val, out.matmul_path);
+		} else if (m.extra_args[i] == "--no-prompt-copy") {
+			out.prompt_copy = false;
+		} else if (match_arg_value(m.extra_args, i, "--draft-hybrid-agree", val)) {
+			uint32_t unused = 0u;
+			if (parse_option_u32(val, unused))
+				out.hybrid_agree_set = true;
 		}
 	}
+
+	/* Match engine/cli_options.h: cross-GPU non-External speculation disables hybrid
+	 * prompt-copy unless --draft-hybrid-agree explicitly requests it. */
+	DraftMode dmode = DraftMode::External;
+	if (!m.draft_mode.empty())
+		(void)parse_draft_mode_name(m.draft_mode, dmode);
+	else if (!m.dflash2_model_path.empty())
+		dmode = DraftMode::DFlash2;
+	else if (!m.eagle3_model_path.empty())
+		dmode = DraftMode::Eagle3;
+	else if (!m.mtp_model_path.empty())
+		dmode = DraftMode::Mtp;
+	const FitGpuChoice eff_target = out.has_target ? out.target_gpu : FitGpuChoice::Metal;
+	const FitGpuChoice eff_draft =
+		(dmode == DraftMode::Ngram) ? eff_target
+					    : (out.has_draft ? out.draft_gpu : FitGpuChoice::Hip);
+	if (dmode != DraftMode::External && eff_draft != eff_target && !out.hybrid_agree_set)
+		out.prompt_copy = false;
+
+	return out;
 }
 
 int inspect_dflash2_drafter(const RouterModelConfig &m, bool require_on_disk, bool &out_sized,
@@ -277,19 +335,18 @@ int inspect_dflash2_drafter(const RouterModelConfig &m, bool require_on_disk, bo
 			(void)store->parse_model_config(target_cfg, &serr);
 	}
 
-	bool unused_ht = false, unused_hd = false, prompt_copy = true;
-	FitGpuChoice unused_tg{}, unused_dg{};
-	uint32_t prefill_chunk = kRouterDefaultPrefillChunk;
-	parse_speculative_extra_args(m.extra_args, unused_ht, unused_tg, unused_hd, unused_dg,
-	                             prefill_chunk, prompt_copy);
+	const RouterEffectiveExtraOverrides eff = resolve_router_extra_overrides(m);
+	const uint32_t prefill_chunk =
+		(eff.prefill_chunk > 0u) ? eff.prefill_chunk : kRouterDefaultPrefillChunk;
 
 	uint32_t draft_tokens = 4u;
-	if (m.draft_tokens)
-		draft_tokens = *m.draft_tokens;
+	if (eff.has_draft_tokens)
+		draft_tokens = eff.draft_tokens;
 	else if (d2_cfg.block_size > 1u)
 		draft_tokens = d2_cfg.block_size - 1u;
 	const uint32_t max_verify_rows =
-		std::max<uint32_t>(draft_tokens, prompt_copy ? kRouterMaxVerifyWindow : 0u) + 1u;
+		std::max<uint32_t>(draft_tokens, eff.prompt_copy ? kRouterMaxVerifyWindow : 0u) +
+		1u;
 
 	out_sized = true;
 	out_bytes = estimate_dflash2_drafter_memory_bytes(d2_cfg, target_cfg, m.dflash2_model_path,
@@ -340,15 +397,14 @@ int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, boo
 			(void)store->parse_model_config(target_cfg, &serr);
 	}
 
-	bool unused_ht = false, unused_hd = false, prompt_copy = true;
-	FitGpuChoice unused_tg{}, unused_dg{};
-	uint32_t prefill_chunk = kRouterDefaultPrefillChunk;
-	parse_speculative_extra_args(m.extra_args, unused_ht, unused_tg, unused_hd, unused_dg,
-	                             prefill_chunk, prompt_copy);
+	const RouterEffectiveExtraOverrides eff = resolve_router_extra_overrides(m);
+	const uint32_t prefill_chunk =
+		(eff.prefill_chunk > 0u) ? eff.prefill_chunk : kRouterDefaultPrefillChunk;
 
-	const uint32_t draft_tokens = m.draft_tokens.value_or(4u);
+	const uint32_t draft_tokens = eff.has_draft_tokens ? eff.draft_tokens : 4u;
 	const uint32_t max_verify_rows =
-		std::max<uint32_t>(draft_tokens, prompt_copy ? kRouterMaxVerifyWindow : 0u) + 1u;
+		std::max<uint32_t>(draft_tokens, eff.prompt_copy ? kRouterMaxVerifyWindow : 0u) +
+		1u;
 	out_sized = true;
 	out_bytes = estimate_eagle3_drafter_memory_bytes(e3_cfg, target_cfg, m.eagle3_model_path,
 	                                                 m.context_len, prefill_chunk, draft_tokens,
@@ -360,19 +416,12 @@ int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, boo
 	return 0;
 }
 
-struct RouterCalibratedChunkCeilings {
-	bool metal_active = false;
-	bool hip_active = false;
-	uint32_t metal_prefill_chunk_dense = 0u;
-	uint32_t metal_prefill_chunk_moe = 0u;
-	uint32_t hip_prefill_chunk_dense = 0u;
-	uint32_t hip_prefill_chunk_moe = 0u;
-};
-
 struct RouterCalibratedFitHints {
 	float hip_split_ratio = 0.0f;
 	FitCalibrationHint fit_hint{};
-	RouterCalibratedChunkCeilings chunks{};
+	bool has_profile = false;
+	CalibrationProfile profile{};
+	CalibrationMatchResult match{};
 };
 
 RouterCalibratedFitHints resolve_router_calibrated_hints(const RouterConfig &cfg,
@@ -398,75 +447,48 @@ RouterCalibratedFitHints resolve_router_calibrated_hints(const RouterConfig &cfg
 		hw.hip_available, "", hw.hip_vram_total_bytes, hw.hip_dart_pool_bytes);
 	live_fp.host_ram_bytes = hw.host_ram_bytes;
 	const CalibrationMatchResult match = match_calibration_hardware(prof.host, live_fp);
-	if (match.metal_matches) {
-		out.chunks.metal_active = true;
-		out.chunks.metal_prefill_chunk_dense = prof.defaults.metal_prefill_chunk_dense;
-		out.chunks.metal_prefill_chunk_moe = prof.defaults.metal_prefill_chunk_moe;
+	if (match.metal_matches || (hw.hip_available && match.hip_matches)) {
+		out.has_profile = true;
+		out.profile = std::move(prof);
+		out.match = match;
 	}
 	if (hw.hip_available && match.hip_matches) {
-		out.chunks.hip_active = true;
-		out.chunks.hip_prefill_chunk_dense = prof.defaults.hip_prefill_chunk_dense;
-		out.chunks.hip_prefill_chunk_moe = prof.defaults.hip_prefill_chunk_moe;
-		out.hip_split_ratio = prof.defaults.hip_split_ratio;
-		out.fit_hint = build_fit_calibration_hint(prof, match);
+		out.hip_split_ratio = out.profile.defaults.hip_split_ratio;
+		out.fit_hint = build_fit_calibration_hint(out.profile, match);
 	}
 	return out;
 }
 
-uint32_t router_auto_prefill_chunk_ceiling(const FitPlan &plan, const ModelFootprint &fp,
-                                           const RouterCalibratedChunkCeilings &cal,
-                                           FitGpuChoice &out_dev)
-{
-	out_dev = FitGpuChoice::Cpu;
-	if (plan.chosen_mode == FitExecMode::SingleHip) {
-		out_dev = FitGpuChoice::Hip;
-	} else if (plan.chosen_mode == FitExecMode::SingleMetal) {
-		out_dev = FitGpuChoice::Metal;
-	} else if (plan.chosen_mode == FitExecMode::PrefillDecode ||
-	           plan.chosen_mode == FitExecMode::PrefillAccel) {
-		if (plan.first_gpu == FitGpuChoice::Hip || plan.first_gpu == FitGpuChoice::Metal)
-			out_dev = plan.first_gpu;
-	}
-	if (out_dev == FitGpuChoice::Cpu)
-		return kDefaultPrefillChunk;
-
-	const bool many_experts = fp.n_experts >= 64u;
-	if (out_dev == FitGpuChoice::Hip) {
-		if (cal.hip_active) {
-			const uint32_t c = many_experts ? cal.hip_prefill_chunk_moe
-			                                : cal.hip_prefill_chunk_dense;
-			if (c >= kDefaultPrefillChunk)
-				return c;
-		}
-		return many_experts ? 2048u : 512u;
-	}
-	if (cal.metal_active) {
-		const uint32_t c =
-			many_experts ? cal.metal_prefill_chunk_moe : cal.metal_prefill_chunk_dense;
-		if (c >= kDefaultPrefillChunk)
-			return c;
-	}
-	return many_experts ? 512u : kDefaultPrefillChunk;
-}
-
 /*
- * Plan placement and, when the caller did not pin `--prefill-chunk`, resolve the effective
- * runtime auto-chunk within the pool's available headroom so the reserved VRAM matches what
- * `build_child_serve_args` launches.
+ * Plan placement and, when the caller did not pin a positive `--prefill-chunk`, resolve the
+ * effective runtime auto-chunk (including per-model calibration overrides) within the pool's
+ * available headroom so the reserved VRAM matches what `build_child_serve_args` launches.
  */
 FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &hw,
-                              const FitRequest &req, const RouterCalibratedChunkCeilings &cal)
+                              const FitRequest &req, const std::string &model_path,
+                              const CalibrationProfile *cal_profile,
+                              const CalibrationMatchResult *cal_match)
 {
 	FitPlan plan = plan_model_fit(fp, hw, req);
 	if (!plan.fits || req.prefill_chunk > 0u)
 		return plan;
 
-	FitGpuChoice dev = FitGpuChoice::Cpu;
-	const uint32_t ceiling = router_auto_prefill_chunk_ceiling(plan, fp, cal, dev);
-	if (ceiling <= kDefaultPrefillChunk)
+	const FitGpuChoice dev = fit_auto_prefill_chunk_device(plan.chosen_mode, plan.first_gpu);
+	if (dev == FitGpuChoice::Cpu)
 		return plan;
 
-	if (!fp.has_state_cfg) {
+	CalibratedEngineOverrides model_cal{};
+	if (cal_profile && cal_match) {
+		const std::string mkey =
+			make_calibration_model_key(fp.arch, fp.weight_format_label, fp.n_layers,
+		                                   fp.d_model, fp.total_weight_bytes, model_path);
+		model_cal = resolve_calibrated_overrides(*cal_profile, *cal_match, mkey,
+		                                         CalibrationExplicitFlags{});
+	}
+	const uint32_t ceiling = fit_auto_prefill_chunk_ceiling(dev, fp.n_experts, model_cal);
+	if (ceiling <= kDefaultPrefillChunk || !fp.has_state_cfg) {
+		/* Pin the priced default so child-side per-model calibration or heuristics cannot
+		 * promote past the pool's reservation. */
 		plan.resolved_prefill_chunk = kDefaultPrefillChunk;
 		return plan;
 	}
@@ -497,8 +519,10 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
 			r_cand.moe_cache_slots = plan.moe_cache_slots;
 
 		FitPlan cand_plan = plan_model_fit(fp, hw, r_cand);
-		if (!cand_plan.fits)
+		if (!cand_plan.fits || cand_plan.moe_cache_enabled != plan.moe_cache_enabled ||
+		    (plan.moe_cache_enabled && cand_plan.moe_cache_slots < plan.moe_cache_slots)) {
 			break;
+		}
 		const uint64_t cand_bytes =
 			(dev == FitGpuChoice::Hip) ? cand_plan.hip_bytes : cand_plan.metal_bytes;
 		const uint64_t delta = (cand_bytes > base_bytes) ? (cand_bytes - base_bytes) : 0u;
@@ -546,10 +570,10 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	r.mode_explicit         = !m.mode_auto;
 	r.explicit_mode         = m.mode;
 	r.requested_context_len = m.context_len;
-	r.prefill_chunk = parse_extra_prefill_chunk(m.extra_args, 0u);
+	const RouterEffectiveExtraOverrides eff = resolve_router_extra_overrides(m);
+	r.prefill_chunk = eff.prefill_chunk;
 	r.max_batch_size        = m.max_batch_size.value_or(4u);
-	if (!m.matmul_path.empty())
-		(void)parse_matmul_path_name(m.matmul_path, r.matmul_path);
+	r.matmul_path = eff.matmul_path;
 	r.kv_type_k             = m.kv_type_k.value_or(KvCacheType::F16);
 	r.kv_type_v             = m.kv_type_v.value_or(KvCacheType::F16);
 	parse_router_kv_pool_options(m, r.kv_pool_tokens, r.kv_pool_grow);
@@ -585,26 +609,10 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 		if (m.mode == FitExecMode::PrefillAccel)
 			r.split_layer = m.split_layer.value_or(0u);
 	} else if (!m.mode_auto && m.mode == FitExecMode::Speculative) {
-		bool has_target = false;
-		bool has_draft = false;
-		FitGpuChoice target_gpu = FitGpuChoice::Metal;
-		FitGpuChoice draft_gpu = FitGpuChoice::Hip;
-		uint32_t prefill_chunk = kRouterDefaultPrefillChunk;
-		bool prompt_copy = true;
-		parse_speculative_extra_args(m.extra_args, has_target, target_gpu, has_draft,
-		                             draft_gpu, prefill_chunk, prompt_copy);
-		if (!has_target && m.first_gpu.has_value()) {
-			target_gpu = *m.first_gpu;
-			has_target = true;
-		}
-		if (!has_draft && m.second_gpu.has_value()) {
-			draft_gpu = *m.second_gpu;
-			has_draft = true;
-		}
 		r.has_first_gpu = true;
-		r.first_gpu = has_target ? target_gpu : FitGpuChoice::Metal;
+		r.first_gpu = eff.has_target ? eff.target_gpu : FitGpuChoice::Metal;
 		r.has_second_gpu = true;
-		r.second_gpu = has_draft ? draft_gpu : FitGpuChoice::Hip;
+		r.second_gpu = eff.has_draft ? eff.draft_gpu : FitGpuChoice::Hip;
 		r.spec_draft_sized = spec_draft_sized;
 		r.spec_draft_fixed_bytes = spec_draft_fixed_bytes;
 		r.spec_draft_kv_bytes_per_token = spec_draft_kv_bytes;
@@ -614,13 +622,19 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 			EngineOptions eo{};
 			if (!m.draft_mode.empty())
 				(void)parse_draft_mode_name(m.draft_mode, eo.draft_mode);
-			if (m.draft_tokens) {
-				eo.draft_tokens = *m.draft_tokens;
+			else if (!m.dflash2_model_path.empty())
+				eo.draft_mode = DraftMode::DFlash2;
+			else if (!m.eagle3_model_path.empty())
+				eo.draft_mode = DraftMode::Eagle3;
+			else if (!m.mtp_model_path.empty())
+				eo.draft_mode = DraftMode::Mtp;
+			if (eff.has_draft_tokens) {
+				eo.draft_tokens = eff.draft_tokens;
 				eo.draft_tokens_explicit = true;
 			} else if (eo.draft_mode == DraftMode::Ngram) {
 				eo.draft_tokens = 8u;
 			}
-			eo.hybrid_draft.enable_prompt_copy = prompt_copy;
+			eo.hybrid_draft.enable_prompt_copy = eff.prompt_copy;
 			r.spec_verify_rows = spec_max_verify_rows(eo);
 		}
 	}
@@ -870,12 +884,9 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw);
 	calibrated_hip_split_ratio_ = cal_hints.hip_split_ratio;
 	calibrated_fit_hint_ = cal_hints.fit_hint;
-	calibrated_metal_active_ = cal_hints.chunks.metal_active;
-	calibrated_hip_active_ = cal_hints.chunks.hip_active;
-	calibrated_metal_chunk_dense_ = cal_hints.chunks.metal_prefill_chunk_dense;
-	calibrated_metal_chunk_moe_ = cal_hints.chunks.metal_prefill_chunk_moe;
-	calibrated_hip_chunk_dense_ = cal_hints.chunks.hip_prefill_chunk_dense;
-	calibrated_hip_chunk_moe_ = cal_hints.chunks.hip_prefill_chunk_moe;
+	has_calibration_profile_ = cal_hints.has_profile;
+	calibration_profile_ = cal_hints.profile;
+	calibration_match_ = cal_hints.match;
 	if (ops_.update_calibration_options)
 		ops_.update_calibration_options(cfg.calibration_path, cfg.no_calibration);
 
@@ -1035,7 +1046,12 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			make_fit_request(*m, fp, cfg.auto_policy, locked_metal, locked_hip,
 		                         d2_sized, d2_bytes, d2_kv_bytes, cal_split,
 		                         cal_hints.fit_hint, cfg.auto_disagg, d2_verify_rows);
-		const FitPlan plan = plan_router_model_fit(fp, hw, req, cal_hints.chunks);
+		const CalibrationProfile *cprof =
+			cal_hints.has_profile ? &cal_hints.profile : nullptr;
+		const CalibrationMatchResult *cmatch =
+			cal_hints.has_profile ? &cal_hints.match : nullptr;
+		const FitPlan plan =
+			plan_router_model_fit(fp, hw, req, m->model_path, cprof, cmatch);
 		if (plan.fits) {
 			locked_metal += plan.metal_bytes;
 			locked_hip += plan.hip_bytes;
@@ -1049,7 +1065,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized, d2_bytes,
 		                         d2_kv_bytes, cal_split, cal_hints.fit_hint,
 		                         cfg.auto_disagg, d2_verify_rows),
-			cal_hints.chunks);
+			m->model_path, cprof, cmatch);
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
@@ -1285,13 +1301,13 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			continue; /* the mutex was released while inspecting: re-evaluate everything */
 		}
 
-		const RouterCalibratedChunkCeilings chunk_cal{
-			calibrated_metal_active_,      calibrated_hip_active_,
-			calibrated_metal_chunk_dense_, calibrated_metal_chunk_moe_,
-			calibrated_hip_chunk_dense_,   calibrated_hip_chunk_moe_,
-		};
-		const FitPlan plan = plan_router_model_fit(s->footprint, hw_,
-		                                           make_fit_request_locked(*s), chunk_cal);
+		const CalibrationProfile *cprof =
+			has_calibration_profile_ ? &calibration_profile_ : nullptr;
+		const CalibrationMatchResult *cmatch =
+			has_calibration_profile_ ? &calibration_match_ : nullptr;
+		const FitPlan plan =
+			plan_router_model_fit(s->footprint, hw_, make_fit_request_locked(*s),
+		                              s->cfg.model_path, cprof, cmatch);
 		s->plan            = plan;
 		s->plan_valid      = true;
 		res.plan           = plan;
@@ -1799,7 +1815,9 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 			add("--moe-cold-tier", m.moe_cold_tier);
 	}
 	add("--context-len", std::to_string(plan.resolved_context_len));
-	if (plan.resolved_prefill_chunk > 0u && parse_extra_prefill_chunk(m.extra_args, 0u) == 0u)
+	const bool emit_resolved_chunk = (plan.resolved_prefill_chunk > 0u &&
+	                                  parse_extra_prefill_chunk(m.extra_args, 0u) == 0u);
+	if (emit_resolved_chunk)
 		add("--prefill-chunk", std::to_string(plan.resolved_prefill_chunk));
 
 	if (m.max_batch_size)
@@ -1904,7 +1922,14 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 		add("--calibration", calibration_path);
 	/* The router owns the single keep-awake power assertion; children must not take their own. */
 	a.push_back("--no-keep-awake");
-	a.insert(a.end(), m.extra_args.begin(), m.extra_args.end());
+	for (size_t i = 0u; i < m.extra_args.size(); ++i) {
+		if (emit_resolved_chunk && m.extra_args[i] == "--prefill-chunk") {
+			if (i + 1u < m.extra_args.size())
+				++i;
+			continue;
+		}
+		a.push_back(m.extra_args[i]);
+	}
 	return a;
 }
 

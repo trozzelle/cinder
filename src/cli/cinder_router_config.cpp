@@ -373,7 +373,8 @@ bool parse_moe_cold_tier_name(const std::string &s, std::string &out)
 
 bool parse_matmul_name(const std::string &s, std::string &out)
 {
-	if (s != "auto" && s != "scalar" && s != "wmma" && s != "mpp")
+	MatmulPath parsed{};
+	if (!parse_matmul_path_name(s, parsed))
 		return false;
 	out = s;
 	return true;

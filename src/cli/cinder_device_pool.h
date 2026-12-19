@@ -23,6 +23,7 @@
 #define CINDER_CLI_DEVICE_POOL_H
 
 #include "cli/cinder_paths.h"
+#include "calibration.h"
 #include "cli/cinder_router_config.h"
 #include "model_fit.h"
 
@@ -335,12 +336,9 @@ private:
 	uint32_t default_idle_ttl_sec_ = 0u;
 	float calibrated_hip_split_ratio_ = 0.0f;
 	FitCalibrationHint calibrated_fit_hint_{};
-	bool calibrated_metal_active_ = false;
-	bool calibrated_hip_active_ = false;
-	uint32_t calibrated_metal_chunk_dense_ = 0u;
-	uint32_t calibrated_metal_chunk_moe_ = 0u;
-	uint32_t calibrated_hip_chunk_dense_ = 0u;
-	uint32_t calibrated_hip_chunk_moe_ = 0u;
+	bool has_calibration_profile_ = false;
+	CalibrationProfile calibration_profile_{};
+	CalibrationMatchResult calibration_match_{};
 	std::vector<std::unique_ptr<Slot>> slots_;
 	std::map<std::string, Slot *>      by_id_;
 	uint64_t                evictions_total_       = 0u;

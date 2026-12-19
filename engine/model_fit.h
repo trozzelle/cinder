@@ -22,9 +22,10 @@
 
 namespace cinder {
 
-struct DFlash2Config; /* engine/dflash2_model.h */
-struct Eagle3Config;  /* engine/eagle3_model.h */
-struct EngineOptions; /* engine/scheduler.h */
+struct CalibratedEngineOverrides; /* engine/calibration.h */
+struct DFlash2Config;             /* engine/dflash2_model.h */
+struct Eagle3Config;              /* engine/eagle3_model.h */
+struct EngineOptions;             /* engine/scheduler.h */
 
 /* Compatibility alias for zero-GPU callers; backed by canonical ExecMode in engine_options.h. */
 using FitExecMode = ExecMode;
@@ -51,6 +52,16 @@ uint64_t fit_resolve_metal_budget_bytes(float requested_gb, uint64_t recommended
 
 /* Usable HIP bytes corresponding to DualGpuEngine's 0.90 safety factor on top of budget_gb * 1e9. */
 uint64_t fit_resolve_hip_usable_bytes(float requested_gb, uint64_t hip_total_vram_bytes);
+
+/*
+ * Shared zero-GPU auto prefill-chunk policy (used by both DualGpuEngine and the router):
+ *  - fit_auto_prefill_chunk_device(): returns Metal/Hip when prefill auto-chunking applies,
+ *    or Cpu when the mode keeps kDefaultPrefillChunk.
+ *  - fit_auto_prefill_chunk_ceiling(): largest chunk worth trying on that GPU for the model.
+ */
+FitGpuChoice fit_auto_prefill_chunk_device(FitExecMode mode, FitGpuChoice prefill_gpu);
+uint32_t fit_auto_prefill_chunk_ceiling(FitGpuChoice prefill_dev, uint32_t n_experts,
+                                        const CalibratedEngineOverrides &cal);
 
 struct HardwareProfile {
 	uint64_t host_ram_bytes          = 0u;

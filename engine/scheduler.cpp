@@ -1195,49 +1195,23 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
 
 AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
 {
-	switch (opts.mode) {
-	case ExecMode::SingleHip:
+	const FitGpuChoice dev = fit_auto_prefill_chunk_device(
+		opts.mode, static_cast<FitGpuChoice>(opts.prefill_gpu));
+	if (dev == FitGpuChoice::Hip)
 		return AutoChunkDevice::Hip;
-	case ExecMode::SingleMetal:
+	if (dev == FitGpuChoice::Metal)
 		return AutoChunkDevice::Metal;
-	case ExecMode::PrefillDecode:
-	case ExecMode::PrefillAccel:
-		/* Only the prefill GPU runs remote prefill chunks; the decode GPU owns batched decode. */
-		if (opts.prefill_gpu == GpuChoice::Hip)
-			return AutoChunkDevice::Hip;
-		if (opts.prefill_gpu == GpuChoice::Metal)
-			return AutoChunkDevice::Metal;
-		return AutoChunkDevice::None;
-	default:
-		return AutoChunkDevice::None;
-	}
+	return AutoChunkDevice::None;
 }
 
 uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg,
                                     const CalibratedEngineOverrides &cal)
 {
-	const bool many_experts = cfg.n_experts >= 64u;
-	switch (device) {
-	case AutoChunkDevice::Hip:
-		if (cal.hip_active) {
-			const uint32_t c = many_experts ? cal.hip_prefill_chunk_moe
-			                                : cal.hip_prefill_chunk_dense;
-			if (c >= kDefaultPrefillChunk)
-				return c;
-		}
-		return many_experts ? 2048u : 512u;
-	case AutoChunkDevice::Metal:
-		if (cal.metal_active) {
-			const uint32_t c = many_experts ? cal.metal_prefill_chunk_moe
-			                                : cal.metal_prefill_chunk_dense;
-			if (c >= kDefaultPrefillChunk)
-				return c;
-		}
-		return many_experts ? 512u : kDefaultPrefillChunk;
-	case AutoChunkDevice::None:
-		break;
-	}
-	return kDefaultPrefillChunk;
+	const FitGpuChoice dev = (device == AutoChunkDevice::Hip)
+	                                 ? FitGpuChoice::Hip
+	                                 : ((device == AutoChunkDevice::Metal) ? FitGpuChoice::Metal
+	                                                                       : FitGpuChoice::Cpu);
+	return fit_auto_prefill_chunk_ceiling(dev, cfg.n_experts, cal);
 }
 
 uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg)

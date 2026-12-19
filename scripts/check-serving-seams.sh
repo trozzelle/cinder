@@ -585,8 +585,8 @@ def check_no_mirrored_router_drafter_sizing(
 def check_no_duplicate_auto_isq_ladder(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     ladder_pat = re.compile(
-        r"(?:\b(?:cinder::)?IsqScheme\s+\w+\s*\[[^\]]*\]\s*=\s*\{[^}]*\}"
-        r"|\bstd::(?:array|vector|initializer_list)\s*<\s*(?:cinder::)?IsqScheme\b[^;{=]*\s*(?:=\s*)?\{[^}]*(?:cinder::)?IsqScheme::[^}]*\}"
+        r"(?:\b(?:cinder::)?IsqScheme\s+\w+\s*\[[^\]]*\]\s*=\s*\{[^}]*(?:cinder::)?IsqScheme::[^}]*\}"
+        r"|\bstd::(?:array|vector|initializer_list)\s*<\s*(?:cinder::)?IsqScheme\b[^;{=(]*\s*(?:=\s*)?\{[^}]*(?:cinder::)?IsqScheme::[^}]*\}"
         r"|\{\s*(?:cinder::)?IsqScheme::\w+\s*,\s*(?:cinder::)?IsqScheme::\w+[^}]*\})",
         re.MULTILINE,
     )
@@ -741,6 +741,13 @@ def run_self_tests() -> None:
     assert check_all(with_file("engine/quant_isq.cpp", "static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n")) == []
     assert check_all(with_file("src/cli/cinder_device_pool.cpp", "std::vector<IsqScheme> chosen;\n")) == []
     assert check_all(with_file("src/cli/cinder_device_pool.cpp", "std::vector<IsqScheme> empty{};\n")) == []
+    assert check_all(with_file("src/cli/cinder_device_pool.cpp", "IsqScheme empty_arr[4] = {};\n")) == []
+    assert check_all(
+        with_file(
+            "src/cli/cinder_device_pool.cpp",
+            "std::vector<IsqScheme> collect() { IsqScheme s = IsqScheme::Q8_0; return {s}; }\n",
+        )
+    ) == []
     errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n"))
     assert len(errs) == 1 and "kLadder" in errs[0], errs
     errs = check_all(
