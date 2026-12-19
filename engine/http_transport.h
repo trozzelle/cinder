@@ -143,6 +143,26 @@ private:
 	bool stopped_ = false;
 };
 
+std::string format_sse_event(const SseEvent &ev);
+std::string format_sse_comment(std::string_view comment);
+
+class NdjsonFrameParser
+{
+public:
+	using LineCallback = std::function<bool(std::string_view)>;
+
+	void feed(std::string_view chunk, const LineCallback &on_line);
+	void flush(const LineCallback &on_line);
+	size_t pending_bytes() const
+	{
+		return pending_.size();
+	}
+
+private:
+	std::string pending_;
+	bool stopped_ = false;
+};
+
 bool send_all_fd(int fd, const void *data, size_t len, int timeout_ms = -1,
                  const volatile sig_atomic_t *cancel_flag = nullptr);
 bool peer_disconnected(int fd);

@@ -865,6 +865,43 @@ void test_auth_cors_loopback_and_writers()
 		CHECK(peer_disconnected(sp.fds[0]));
 	}
 
+	/* SSE media-type classification, SSE serialization, and NDJSON framing */
+	CHECK(is_sse_content_type("text/event-stream"));
+	CHECK(is_sse_content_type("  TEXT/Event-Stream ; charset=utf-8"));
+	CHECK(!is_sse_content_type("application/json; profile=\"text/event-stream\""));
+	{
+		SseEvent ev;
+		ev.event = "delta";
+		ev.has_id = true;
+		ev.id = "";
+		ev.has_retry = true;
+		ev.retry_ms = 2500u;
+		ev.has_data = true;
+		ev.data = "line1\nline2";
+		CHECK_STR(format_sse_event(ev),
+		          "event: delta\nid:\nretry: 2500\ndata: line1\ndata: line2\n\n");
+		CHECK_STR(format_sse_comment(" keepalive"), ": keepalive\n\n");
+	}
+	{
+		NdjsonFrameParser nd;
+		std::vector<std::string> lines;
+		auto collect = [&](std::string_view line) {
+			lines.emplace_back(line);
+			return true;
+		};
+		nd.feed("{\"a\":1}\n{\"b\":", collect);
+		CHECK_EQ(lines.size(), 1u);
+		CHECK_STR(lines[0], "{\"a\":1}\n");
+		CHECK(nd.pending_bytes() > 0u);
+		nd.feed("2}\n{\"c\":3}", collect);
+		CHECK_EQ(lines.size(), 2u);
+		CHECK_STR(lines[1], "{\"b\":2}\n");
+		nd.flush(collect);
+		CHECK_EQ(lines.size(), 3u);
+		CHECK_STR(lines[2], "{\"c\":3}");
+		CHECK_EQ(nd.pending_bytes(), 0u);
+	}
+
 	/* Unified media body-limit calculator */
 	CHECK_EQ(compute_max_media_http_body_bytes(kMinHttpBodyBytes, 64u << 20, 25u << 20, false,
 	                                           false),

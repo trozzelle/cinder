@@ -303,47 +303,11 @@ std::string rewrite_sse_event_model(const http::SseEvent &ev, const std::string 
 		}
 	}
 
-	std::string out;
-	out.reserve(ev.event.size() + ev.id.size() +
-	            (changed ? rewritten_data.size() : ev.data.size()) + 48u);
-	if (!ev.event.empty()) {
-		out += "event: ";
-		out += ev.event;
-		out += '\n';
-	}
-	if (ev.has_id || !ev.id.empty()) {
-		if (ev.id.empty()) {
-			out += "id:\n";
-		} else {
-			out += "id: ";
-			out += ev.id;
-			out += '\n';
-		}
-	}
-	if (ev.has_retry) {
-		out += "retry: ";
-		out += std::to_string(ev.retry_ms);
-		out += '\n';
-	}
-	if (ev.has_data || !ev.data.empty()) {
-		const std::string_view data_sv =
-			changed ? std::string_view(rewritten_data) : std::string_view(ev.data);
-		size_t pos = 0u;
-		while (true) {
-			const size_t nl = data_sv.find('\n', pos);
-			const std::string_view line = (nl == std::string_view::npos)
-			                                      ? data_sv.substr(pos)
-			                                      : data_sv.substr(pos, nl - pos);
-			out += "data: ";
-			out.append(line.data(), line.size());
-			out += '\n';
-			if (nl == std::string_view::npos)
-				break;
-			pos = nl + 1u;
-		}
-	}
-	out += '\n';
-	return out;
+	if (!changed)
+		return http::format_sse_event(ev);
+	http::SseEvent out_ev = ev;
+	out_ev.data = std::move(rewritten_data);
+	return http::format_sse_event(out_ev);
 }
 
 bool try_extract_sse_response_id_payload(std::string_view payload, std::string &out_id)
@@ -3829,7 +3793,7 @@ int CinderRouterServer::forward_http_to_child(
 
 		http::IncrementalChunkDecoder decoder;
 		http::SseFrameParser sse_parser;
-		std::string ndjson_pending;
+		http::NdjsonFrameParser ndjson_parser;
 		auto handle_sse_event = [&](const http::SseEvent &ev,
 		                            std::string *out_chunk) -> bool {
 			if (inspect_sse_resp && pending_resp_id.empty()) {
@@ -3843,11 +3807,8 @@ int CinderRouterServer::forward_http_to_child(
 		};
 		auto handle_sse_comment = [&](std::string_view comment,
 		                              std::string *out_chunk) -> bool {
-			if (out_chunk != nullptr) {
-				out_chunk->push_back(':');
-				out_chunk->append(comment.data(), comment.size());
-				out_chunk->append("\n\n");
-			}
+			if (out_chunk != nullptr)
+				*out_chunk += http::format_sse_comment(comment);
 			return true;
 		};
 		auto emit_payload = [&](std::string_view decoded) -> bool {
@@ -3883,20 +3844,11 @@ int CinderRouterServer::forward_http_to_child(
 			}
 			if (!rewrite_ndjson)
 				return http::send_chunked_frame(client_fd, decoded);
-			ndjson_pending.append(decoded.data(), decoded.size());
 			std::string out_chunk;
-			size_t pos = 0u;
-			for (;;) {
-				size_t nl = ndjson_pending.find('\n', pos);
-				if (nl == std::string::npos)
-					break;
-				std::string_view one_line(ndjson_pending.data() + pos,
-				                          nl - pos + 1u);
+			ndjson_parser.feed(decoded, [&](std::string_view one_line) {
 				out_chunk += rewrite_ndjson_line_model(one_line, requested_model);
-				pos = nl + 1u;
-			}
-			if (pos > 0u)
-				ndjson_pending.erase(0u, pos);
+				return true;
+			});
 			return out_chunk.empty() ? true
 			                         : http::send_chunked_frame(client_fd, out_chunk);
 		};
@@ -3997,10 +3949,15 @@ int CinderRouterServer::forward_http_to_child(
 			sse_parser.flush([&](const http::SseEvent &ev) {
 				return handle_sse_event(ev, nullptr);
 			});
-		} else if (upstream_complete && rewrite_ndjson && !ndjson_pending.empty()) {
-			const std::string tail =
-				rewrite_ndjson_line_model(ndjson_pending, requested_model);
-			ok = http::send_chunked_frame(client_fd, tail);
+		} else if (upstream_complete && rewrite_ndjson &&
+		           ndjson_parser.pending_bytes() > 0u) {
+			std::string tail;
+			ndjson_parser.flush([&](std::string_view one_line) {
+				tail += rewrite_ndjson_line_model(one_line, requested_model);
+				return true;
+			});
+			if (!tail.empty())
+				ok = http::send_chunked_frame(client_fd, tail);
 		}
 		const bool final_ok = ok && upstream_complete;
 		if (final_ok && inspect_sse_resp && !pending_resp_id.empty())

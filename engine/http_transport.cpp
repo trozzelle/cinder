@@ -1121,6 +1121,90 @@ size_t SseFrameParser::pending_bytes() const
 	return line_buf_.size() + cur_.event.size() + cur_.data.size() + cur_.id.size();
 }
 
+std::string format_sse_event(const SseEvent &ev)
+{
+	std::string out;
+	out.reserve(ev.event.size() + ev.id.size() + ev.data.size() + 48u);
+	if (!ev.event.empty()) {
+		out += "event: ";
+		out += ev.event;
+		out += '\n';
+	}
+	if (ev.has_id || !ev.id.empty()) {
+		if (ev.id.empty()) {
+			out += "id:\n";
+		} else {
+			out += "id: ";
+			out += ev.id;
+			out += '\n';
+		}
+	}
+	if (ev.has_retry) {
+		out += "retry: ";
+		out += std::to_string(ev.retry_ms);
+		out += '\n';
+	}
+	if (ev.has_data || !ev.data.empty()) {
+		const std::string_view data_sv(ev.data);
+		size_t pos = 0u;
+		while (true) {
+			const size_t nl = data_sv.find('\n', pos);
+			const std::string_view line = (nl == std::string_view::npos)
+			                                      ? data_sv.substr(pos)
+			                                      : data_sv.substr(pos, nl - pos);
+			out += "data: ";
+			out.append(line.data(), line.size());
+			out += '\n';
+			if (nl == std::string_view::npos)
+				break;
+			pos = nl + 1u;
+		}
+	}
+	out += '\n';
+	return out;
+}
+
+std::string format_sse_comment(std::string_view comment)
+{
+	std::string out;
+	out.reserve(comment.size() + 3u);
+	out.push_back(':');
+	out.append(comment.data(), comment.size());
+	out.append("\n\n");
+	return out;
+}
+
+void NdjsonFrameParser::feed(std::string_view chunk, const LineCallback &on_line)
+{
+	if (stopped_ || chunk.empty())
+		return;
+	pending_.append(chunk.data(), chunk.size());
+	size_t pos = 0u;
+	while (!stopped_) {
+		const size_t nl = pending_.find('\n', pos);
+		if (nl == std::string::npos)
+			break;
+		const std::string_view one_line(pending_.data() + pos, nl - pos + 1u);
+		pos = nl + 1u;
+		if (on_line && !on_line(one_line)) {
+			stopped_ = true;
+			break;
+		}
+	}
+	if (pos > 0u)
+		pending_.erase(0u, pos);
+}
+
+void NdjsonFrameParser::flush(const LineCallback &on_line)
+{
+	if (stopped_ || pending_.empty())
+		return;
+	const std::string tail = std::move(pending_);
+	pending_.clear();
+	if (on_line && !on_line(tail))
+		stopped_ = true;
+}
+
 bool send_all_fd(int fd, const void *data, size_t len, int timeout_ms,
                  const volatile sig_atomic_t *cancel_flag)
 {
