@@ -1789,6 +1789,165 @@ static void test_pull_hf_model_validation_and_cancel()
 	std::printf("  [PASS] pull_hf_model rejects invalid refs, keeps signal handlers, and honors cancellation\n");
 }
 
+void test_chat_bearer_auth_premature_eof_and_multiline_sse()
+{
+	/* 1. --api-key flag parsing and validation. */
+	{
+		ChatOptions opts;
+		std::string err;
+		assert(parse_chat_args({"--url", "http://127.0.0.1:18080", "--api-key", "key-123"},
+		                       opts, err) == 0);
+		assert(opts.api_key == "key-123");
+		assert(parse_chat_args({"--url", "http://127.0.0.1:18080", "--api-key=key-456"},
+		                       opts, err) == 0);
+		assert(opts.api_key == "key-456");
+		assert(parse_chat_args(
+			       {"--url", "http://127.0.0.1:18080", "--api-key", "bad\r\nkey"}, opts,
+			       err) == -EINVAL);
+	}
+
+	/* 2. SseStreamParser::feed_event handles multi-line data: event assembled by http::SseFrameParser. */
+	{
+		std::string got;
+		SseStreamParser parser;
+		parser.on_delta = [&](const std::string &c, const std::string &) { got.append(c); };
+		assert(parser.feed_event("{\"choices\":[{\"delta\":{\n\"content\":\"multi\"}}]}"));
+		assert(got == "multi");
+		assert(!parser.feed_event("[DONE]"));
+		assert(parser.done);
+	}
+
+	/* 3. Bearer-protected mock server accepts $CINDER_API_KEY and explicit bearer_token,
+	 *    and premature EOF (without [DONE]) returns -ECONNRESET rather than 0. */
+	int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	assert(listen_fd >= 0);
+	int one = 1;
+	(void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = htons(0);
+	assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+	assert(::listen(listen_fd, 8) == 0);
+	socklen_t alen = sizeof(addr);
+	assert(::getsockname(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), &alen) == 0);
+	const uint16_t port = ntohs(addr.sin_port);
+	const std::string base = "http://127.0.0.1:" + std::to_string(port);
+
+	std::thread srv([&]() {
+		for (int i = 0; i < 4; ++i) {
+			const int cfd = ::accept(listen_fd, nullptr, nullptr);
+			if (cfd < 0)
+				break;
+			std::string req;
+			char buf[4096];
+			size_t header_end = std::string::npos;
+			size_t content_len = 0u;
+			while (true) {
+				const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				req.append(buf, static_cast<size_t>(n));
+				if (header_end == std::string::npos) {
+					header_end = req.find("\r\n\r\n");
+					if (header_end != std::string::npos) {
+						const size_t cl = req.find("Content-Length:");
+						if (cl != std::string::npos && cl < header_end)
+							content_len =
+								static_cast<size_t>(std::strtoull(
+									req.c_str() + cl + 15u,
+									nullptr, 10));
+					}
+				}
+				if (header_end != std::string::npos &&
+				    req.size() >= header_end + 4u + content_len)
+					break;
+			}
+			const bool authed = req.find("Authorization: Bearer chat-secret-key\r\n") !=
+			                    std::string::npos;
+			if (!authed) {
+				const std::string eb = R"({"error":"missing auth"})";
+				(void)send_all_raw(cfd,
+				                   "HTTP/1.1 401 Unauthorized\r\nContent-Length: " +
+				                           std::to_string(eb.size()) +
+				                           "\r\nConnection: close\r\n\r\n" + eb);
+			} else if (req.rfind("POST /v1/trunc ", 0u) == 0u) {
+				const std::string sse =
+					"data: "
+					"{\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n";
+				(void)send_all_raw(
+					cfd,
+					"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+					"Content-Length: " +
+						std::to_string(sse.size()) +
+						"\r\nConnection: close\r\n\r\n" + sse);
+			} else {
+				const std::string sse = "data: {\"choices\":[{\"delta\":\n"
+							"data: {\"content\":\"authed\"}}]}\n\n"
+							"data: [DONE]\n\n";
+				(void)send_all_raw(
+					cfd,
+					"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+					"Content-Length: " +
+						std::to_string(sse.size()) +
+						"\r\nConnection: close\r\n\r\n" + sse);
+			}
+			::close(cfd);
+		}
+	});
+
+	std::string err;
+	volatile sig_atomic_t cancel = 0;
+
+	/* Unauthenticated -> -EPROTO (HTTP 401). */
+	{
+		ScopedEnv e("CINDER_API_KEY", nullptr);
+		SseStreamParser p;
+		assert(http_post_chat_stream(base + "/v1/chat/completions", "{}", p, &cancel,
+		                             &err) == -EPROTO);
+		assert(err.find("401") != std::string::npos);
+	}
+
+	/* Authenticated via $CINDER_API_KEY with two-line data: SSE event. */
+	{
+		ScopedEnv e("CINDER_API_KEY", "chat-secret-key");
+		std::string got;
+		SseStreamParser p;
+		p.on_delta = [&](const std::string &c, const std::string &) { got.append(c); };
+		assert(http_post_chat_stream(base + "/v1/chat/completions", "{}", p, &cancel,
+		                             &err) == 0);
+		assert(p.done);
+		assert(got == "authed");
+	}
+
+	/* Authenticated via explicit bearer_token arg. */
+	{
+		ScopedEnv e("CINDER_API_KEY", nullptr);
+		std::string got;
+		SseStreamParser p;
+		p.on_delta = [&](const std::string &c, const std::string &) { got.append(c); };
+		assert(http_post_chat_stream(base + "/v1/chat/completions", "{}", p, &cancel, &err,
+		                             "chat-secret-key") == 0);
+		assert(p.done);
+		assert(got == "authed");
+	}
+
+	/* Premature SSE EOF without [DONE] -> -ECONNRESET (not 0). */
+	{
+		std::string got;
+		SseStreamParser p;
+		p.on_delta = [&](const std::string &c, const std::string &) { got.append(c); };
+		assert(http_post_chat_stream(base + "/v1/trunc", "{}", p, &cancel, &err,
+		                             "chat-secret-key") == -ECONNRESET);
+		assert(got == "half");
+	}
+
+	srv.join();
+	::close(listen_fd);
+	std::printf("  [PASS] chat Bearer auth, multiline SSE feed_event, and premature EOF "
+	            "-ECONNRESET\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1812,6 +1971,7 @@ int main()
 	test_resolve_or_pull_model_arg();
 	test_chat_auto_pull_managed_mode();
 	test_pull_hf_model_validation_and_cancel();
+	test_chat_bearer_auth_premature_eof_and_multiline_sse();
 	std::printf("All Cinder CLI models & chat tests PASSED.\n");
 	return 0;
 }

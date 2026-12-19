@@ -255,62 +255,81 @@ bool client_disconnected(int client_fd, short revents)
 	return false;
 }
 
-/* Rewrite top-level "model", Anthropic "message.model", and Responses "response.model" in one SSE line. */
-std::string rewrite_sse_line_model(std::string_view line, const std::string &requested_model)
+/* Rewrite top-level "model", Anthropic "message.model", and Responses "response.model"
+ * in one parsed SSE event and serialize it back into SSE wire framing. */
+std::string rewrite_sse_event_model(const http::SseEvent &ev, const std::string &requested_model)
 {
-	std::string_view trimmed = line;
-	std::string_view ending;
-	if (!trimmed.empty() && trimmed.back() == '\n') {
-		trimmed.remove_suffix(1u);
-		if (!trimmed.empty() && trimmed.back() == '\r') {
-			trimmed.remove_suffix(1u);
-			ending = "\r\n";
-		} else {
-			ending = "\n";
-		}
-	}
-	if (trimmed.rfind("data:", 0u) != 0u)
-		return std::string(line);
-	std::string_view payload = trimmed.substr(5u);
+	std::string_view payload = ev.data;
 	while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t'))
 		payload.remove_prefix(1u);
-	if (payload.empty() || payload == "[DONE]" || payload.front() != '{')
-		return std::string(line);
 
-	JsonValue obj;
-	if (json_parse(payload, obj, nullptr, JsonParseOptions{.preserve_key_order = true}) != 0 || !obj.is_object())
-		return std::string(line);
-
+	std::string rewritten_data;
 	bool changed = false;
-	if (const JsonValue *mv = obj.find("model"); mv && mv->is_string()) {
-		obj["model"] = requested_model;
-		changed      = true;
-	}
-	if (const JsonValue *msg = obj.find("message"); msg && msg->is_object()) {
-		if (const JsonValue *mm = msg->find("model"); mm && mm->is_string()) {
-			obj["message"]["model"] = requested_model;
-			changed                 = true;
+	if (!payload.empty() && payload != "[DONE]" && payload.front() == '{') {
+		JsonValue obj;
+		if (json_parse(payload, obj, nullptr,
+		               JsonParseOptions{.preserve_key_order = true}) == 0 &&
+		    obj.is_object()) {
+			if (const JsonValue *mv = obj.find("model"); mv && mv->is_string()) {
+				obj["model"] = requested_model;
+				changed = true;
+			}
+			if (const JsonValue *msg = obj.find("message"); msg && msg->is_object()) {
+				if (const JsonValue *mm = msg->find("model");
+				    mm && mm->is_string()) {
+					obj["message"]["model"] = requested_model;
+					changed = true;
+				}
+			}
+			if (const JsonValue *resp = obj.find("response");
+			    resp && resp->is_object()) {
+				if (const JsonValue *rm = resp->find("model");
+				    rm && rm->is_string()) {
+					obj["response"]["model"] = requested_model;
+					changed = true;
+				}
+			}
+			if (changed) {
+				rewritten_data =
+					json_dumps_python(obj, JsonDumpsOptions{.compact = true});
+			}
 		}
 	}
-	if (const JsonValue *resp = obj.find("response"); resp && resp->is_object()) {
-		if (const JsonValue *rm = resp->find("model"); rm && rm->is_string()) {
-			obj["response"]["model"] = requested_model;
-			changed                  = true;
-		}
+
+	std::string out;
+	out.reserve(ev.event.size() + ev.id.size() +
+	            (changed ? rewritten_data.size() : ev.data.size()) + 32u);
+	if (!ev.event.empty()) {
+		out += "event: ";
+		out += ev.event;
+		out += '\n';
 	}
-	if (!changed)
-		return std::string(line);
-	return "data: " + json_dumps_python(obj, JsonDumpsOptions{.compact = true}) + std::string(ending);
+	if (!ev.id.empty()) {
+		out += "id: ";
+		out += ev.id;
+		out += '\n';
+	}
+	const std::string_view data_sv =
+		changed ? std::string_view(rewritten_data) : std::string_view(ev.data);
+	size_t pos = 0u;
+	while (true) {
+		const size_t nl = data_sv.find('\n', pos);
+		const std::string_view line = (nl == std::string_view::npos)
+		                                      ? data_sv.substr(pos)
+		                                      : data_sv.substr(pos, nl - pos);
+		out += "data: ";
+		out.append(line.data(), line.size());
+		out += '\n';
+		if (nl == std::string_view::npos)
+			break;
+		pos = nl + 1u;
+	}
+	out += '\n';
+	return out;
 }
 
-bool try_extract_sse_response_id(std::string_view line, std::string &out_id)
+bool try_extract_sse_response_id_payload(std::string_view payload, std::string &out_id)
 {
-	std::string_view trimmed = line;
-	while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r'))
-		trimmed.remove_suffix(1u);
-	if (trimmed.rfind("data:", 0u) != 0u)
-		return false;
-	std::string_view payload = trimmed.substr(5u);
 	while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t'))
 		payload.remove_prefix(1u);
 	if (payload.empty() || payload == "[DONE]" || payload.front() != '{')
@@ -3785,54 +3804,67 @@ int CinderRouterServer::forward_http_to_child(
 			return 0;
 		}
 
-		const bool rewrite_lines    = need_model_rewrite && (is_sse || is_ndjson);
+		const bool rewrite_sse = need_model_rewrite && is_sse;
+		const bool rewrite_ndjson = need_model_rewrite && is_ndjson && !is_sse;
 		const bool inspect_sse_resp = record_responses_route && is_sse && up_status == 200;
 		bool sse_resp_recorded      = false;
-		auto rewrite_stream_line = [&](std::string_view one_line) -> std::string {
-			return is_sse ? rewrite_sse_line_model(one_line, requested_model)
-			              : rewrite_ndjson_line_model(one_line, requested_model);
-		};
+		constexpr size_t kMaxRouterSsePendingBytes = 16u * 1024u * 1024u;
 
 		http::IncrementalChunkDecoder decoder;
-		std::string stream_pending;
+		http::SseFrameParser sse_parser;
+		std::string ndjson_pending;
+		auto handle_sse_event = [&](const http::SseEvent &ev,
+		                            std::string *out_chunk) -> bool {
+			if (inspect_sse_resp && !sse_resp_recorded) {
+				std::string resp_id;
+				if (try_extract_sse_response_id_payload(ev.data, resp_id)) {
+					record_response_route(resp_id, canonical_id, child_pid);
+					sse_resp_recorded = true;
+				}
+			}
+			if (out_chunk != nullptr)
+				*out_chunk += rewrite_sse_event_model(ev, requested_model);
+			return true;
+		};
 		auto emit_payload = [&](std::string_view decoded) -> bool {
 			if (decoded.empty())
 				return true;
-			const bool need_line_split =
-				rewrite_lines || (inspect_sse_resp && !sse_resp_recorded);
-			if (!need_line_split) {
-				if (!stream_pending.empty()) {
-					std::string flush = std::move(stream_pending);
-					stream_pending.clear();
-					flush.append(decoded.data(), decoded.size());
-					return http::send_chunked_frame(client_fd, flush);
-				}
+			if (rewrite_sse) {
+				std::string out_chunk;
+				sse_parser.feed(decoded, [&](const http::SseEvent &ev) {
+					return handle_sse_event(ev, &out_chunk);
+				});
+				if (sse_parser.pending_bytes() > kMaxRouterSsePendingBytes)
+					return false;
+				return out_chunk.empty()
+				               ? true
+				               : http::send_chunked_frame(client_fd, out_chunk);
+			}
+			if (inspect_sse_resp && !sse_resp_recorded) {
+				sse_parser.feed(decoded, [&](const http::SseEvent &ev) {
+					return handle_sse_event(ev, nullptr);
+				});
+				if (sse_parser.pending_bytes() > kMaxRouterSsePendingBytes)
+					return false;
+				/* Transparent raw byte relay while only inspecting for response ID. */
 				return http::send_chunked_frame(client_fd, decoded);
 			}
-			stream_pending.append(decoded.data(), decoded.size());
+			if (!rewrite_ndjson)
+				return http::send_chunked_frame(client_fd, decoded);
+			ndjson_pending.append(decoded.data(), decoded.size());
 			std::string out_chunk;
 			size_t pos = 0u;
 			for (;;) {
-				size_t nl = stream_pending.find('\n', pos);
+				size_t nl = ndjson_pending.find('\n', pos);
 				if (nl == std::string::npos)
 					break;
-				std::string_view one_line(stream_pending.data() + pos,
+				std::string_view one_line(ndjson_pending.data() + pos,
 				                          nl - pos + 1u);
-				if (inspect_sse_resp && !sse_resp_recorded) {
-					std::string resp_id;
-					if (try_extract_sse_response_id(one_line, resp_id)) {
-						record_response_route(resp_id, canonical_id, child_pid);
-						sse_resp_recorded = true;
-					}
-				}
-				if (rewrite_lines)
-					out_chunk += rewrite_stream_line(one_line);
-				else
-					out_chunk.append(one_line.data(), one_line.size());
+				out_chunk += rewrite_ndjson_line_model(one_line, requested_model);
 				pos = nl + 1u;
 			}
 			if (pos > 0u)
-				stream_pending.erase(0u, pos);
+				ndjson_pending.erase(0u, pos);
 			return out_chunk.empty() ? true
 			                         : http::send_chunked_frame(client_fd, out_chunk);
 		};
@@ -3877,16 +3909,20 @@ int CinderRouterServer::forward_http_to_child(
 				ok = process_bytes(std::string_view(buf, static_cast<size_t>(n)));
 			}
 		}
-		if (ok && !stream_pending.empty()) {
-			if (inspect_sse_resp && !sse_resp_recorded) {
-				std::string resp_id;
-				if (try_extract_sse_response_id(stream_pending, resp_id)) {
-					record_response_route(resp_id, canonical_id, child_pid);
-					sse_resp_recorded = true;
-				}
-			}
+		if (ok && rewrite_sse) {
+			std::string out_chunk;
+			sse_parser.flush([&](const http::SseEvent &ev) {
+				return handle_sse_event(ev, &out_chunk);
+			});
+			if (!out_chunk.empty())
+				ok = http::send_chunked_frame(client_fd, out_chunk);
+		} else if (ok && inspect_sse_resp && !sse_resp_recorded) {
+			sse_parser.flush([&](const http::SseEvent &ev) {
+				return handle_sse_event(ev, nullptr);
+			});
+		} else if (ok && rewrite_ndjson && !ndjson_pending.empty()) {
 			const std::string tail =
-				rewrite_lines ? rewrite_stream_line(stream_pending) : stream_pending;
+				rewrite_ndjson_line_model(ndjson_pending, requested_model);
 			ok = http::send_chunked_frame(client_fd, tail);
 		}
 		if (ok && (!up_chunked || decoder.finished()))
