@@ -522,7 +522,17 @@ void MetalRuntime::shutdown()
 	impl_->metal4_status.clear();
 }
 
+void MetalRuntime::flush_residency()
+{
+	if (!ready())
+		return;
+	@autoreleasepool {
+		impl_->residency.commit_if_dirty();
+	}
+}
+
 bool MetalRuntime::ready() const
+
 {
 	return impl_ && impl_->ready;
 }

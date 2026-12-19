@@ -124,7 +124,14 @@ public:
 	{
 		return ready_;
 	}
+	bool has_memset() const
+	{
+		return ready_ &&
+		       ((api_.flavor == GpuRuntimeFlavor::Cuda) ? (api_.cuMemsetD8Async != nullptr)
+		                                                : (api_.hipMemsetAsync != nullptr));
+	}
 	GpuRuntimeFlavor flavor() const
+
 	{
 		return api_.flavor;
 	}

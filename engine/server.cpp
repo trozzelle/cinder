@@ -28,18 +28,8 @@
 #include "thinking_budget.h"
 #include "tool_call.h"
 #include "vision_preprocess.h"
-#include "kokoro_backend.h"
-#include "kokoro_tts_model.h"
-#include "orpheus_tts_model.h"
-#include "parakeet_backend.h"
-#include "parakeet_model.h"
-#include "qwen3_tts_model.h"
-#include "snac_decoder_backend.h"
 #include "stt_engine.h"
-#include "tts_backend.h"
 #include "tts_engine.h"
-#include "whisper_backend.h"
-#include "whisper_model.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1067,6 +1057,7 @@ void CinderServer::stop()
 	stt_engine_.reset();
 	tts_engine_.reset();
 	engine_.shutdown();
+	speech_rt_owner_.reset();
 	{
 		/* The trie and thinking IDs belong to this model's tokenizer; a restart may load another model. */
 		std::lock_guard<std::mutex> lk(trie_mu_);
@@ -1433,38 +1424,22 @@ int CinderServer::init_engine_and_scope(std::string *err)
 		const int prc = probe_model_session(opts_.engine, probed, err);
 		if (prc != 0)
 			return prc;
-		const ModelConfig &probe_cfg = probed.cfg;
+
+		auto ensure_speech_rt_owner = [&]() -> SessionRuntimeOwner & {
+			if (!speech_rt_owner_)
+				speech_rt_owner_ = std::make_unique<SessionRuntimeOwner>();
+			return *speech_rt_owner_;
+		};
 
 		if (probed.modality == SessionModality::Whisper ||
 		    probed.modality == SessionModality::Parakeet) {
-			std::unique_ptr<ModelStore> sstore;
-			int src = open_model_store(opts_.engine.model_path, sstore, err);
-			if (src != 0 || !sstore)
-				return src != 0 ? src : -EIO;
-			ModelConfig scfg{};
-			src = sstore->parse_model_config(scfg, err);
-			if (src != 0)
-				return src;
-			if (!scfg.is_stt()) {
-				set_err(err, "unexpected non-STT model config");
-				return -EINVAL;
-			}
-			const bool is_parakeet = scfg.is_parakeet();
-
-			Tokenizer wtok;
-			if (scfg.is_whisper()) {
-				src = sstore->load_tokenizer(wtok, err);
-				if (src != 0)
-					return src;
-			}
-
-			ExecMode chosen = opts_.engine.mode;
-			std::string fit_reason;
-			src = resolve_single_device_modality_mode(opts_.engine, *sstore, scfg, 0u,
-			                                          chosen, err, &fit_reason);
+			BootstrappedSpeechSession session;
+			const int src = bootstrap_speech_session(
+				opts_.engine, probed, ensure_speech_rt_owner(), session, err);
 			if (src != 0)
 				return src;
 
+			const ModelConfig &scfg = session.cfg;
 			auto ollama_show = std::make_shared<OllamaShowInfo>();
 			ollama_show->modelfile =
 				"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
@@ -1474,20 +1449,7 @@ int CinderServer::init_engine_and_scope(std::string *err)
 			meta.task = model_task_name(ModelTask::SpeechToText);
 			meta.reasoning = false;
 
-			if (is_parakeet) {
-				std::unique_ptr<ParakeetBackend> pb;
-				src = create_parakeet_session_backend(chosen, pb, err);
-				if (src != 0)
-					return src;
-				src = pb->init(*sstore, scfg.parakeet, err);
-				if (src != 0)
-					return src;
-				auto peng = std::make_unique<ParakeetEngine>();
-				src = peng->init(std::move(pb), scfg.parakeet, err);
-				if (src != 0)
-					return src;
-				stt_engine_ = std::move(peng);
-
+			if (session.modality == SessionModality::Parakeet) {
 				ollama_show->details =
 					ollama_details(opts_.engine.model_path, "parakeet");
 				ollama_show->model_info["general.architecture"] = "parakeet";
@@ -1503,19 +1465,6 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				meta.max_model_len = scfg.parakeet.pos_emb_max_len;
 				meta.architecture = "parakeet";
 			} else {
-				std::unique_ptr<WhisperBackend> wb;
-				src = create_whisper_session_backend(chosen, wb, err);
-				if (src != 0)
-					return src;
-				src = wb->init(*sstore, scfg.whisper, err);
-				if (src != 0)
-					return src;
-				auto weng = std::make_unique<WhisperEngine>();
-				src = weng->init(std::move(wb), scfg.whisper, std::move(wtok), err);
-				if (src != 0)
-					return src;
-				stt_engine_ = std::move(weng);
-
 				ollama_show->details =
 					ollama_details(opts_.engine.model_path, "whisper");
 				ollama_show->model_info["general.architecture"] = "whisper";
@@ -1534,10 +1483,11 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				meta.architecture = "whisper";
 			}
 
-			resolved_mode_.store(chosen, std::memory_order_release);
+			stt_engine_ = std::move(session.stt);
+			resolved_mode_.store(session.resolved_mode, std::memory_order_release);
 			{
 				std::lock_guard<std::mutex> lk(phase_mu_);
-				resolved_fit_reason_ = std::move(fit_reason);
+				resolved_fit_reason_ = std::move(session.fit_reason);
 				resolved_chat_template_source_.clear();
 				resolved_tool_call_parser_.clear();
 				cached_ollama_show_ = std::move(ollama_show);
@@ -1616,116 +1566,65 @@ int CinderServer::init_engine_and_scope(std::string *err)
 				tts_capable_.store(true, std::memory_order_release);
 			};
 
+			BootstrappedSpeechSession session;
 			if (probed.modality == SessionModality::OrpheusTts) {
 				std::string snac_path;
-				int src = snac_resolve_model_path(opts_.engine.snac_model_path,
-				                                  probe_cfg.orpheus.model_dir,
-				                                  snac_path, err);
+				int src = resolve_orpheus_snac_path(opts_.engine, probed, snac_path,
+				                                    err);
 				if (src != 0)
 					return src;
 				int rc = engine_.init(opts_.engine, err);
 				if (rc != 0)
 					return rc;
-				const ExecMode chosen = engine_.options().mode;
-				const ExecMode snac_mode = (chosen == ExecMode::SingleCpu ||
-				                            chosen == ExecMode::SingleHip)
-				                                   ? chosen
-				                                   : ExecMode::SingleMetal;
-				std::unique_ptr<SnacDecoderBackend> snac;
-				src = create_snac_session_backend(snac_mode, snac, err);
+				SessionRuntimeHandles snac_rt{};
+				src = prepare_orpheus_snac_runtime(opts_.engine, engine_, snac_rt,
+				                                   err);
+				if (src == 0) {
+					src = bootstrap_orpheus_tts_session(opts_.engine, probed,
+					                                    snac_path, engine_,
+					                                    snac_rt, session, err);
+				}
 				if (src != 0) {
 					engine_.shutdown();
 					return src;
 				}
-				src = snac->init(snac_path, err);
-				if (src != 0) {
-					engine_.shutdown();
-					return src;
-				}
-				OrpheusTtsConfig ocfg = probe_cfg.orpheus;
-				ocfg.snac_model_path = snac_path;
-				auto oeng = std::make_unique<OrpheusTtsEngine>();
-				const int orc = oeng->init(&engine_, ocfg, std::move(snac), err);
-				if (orc != 0) {
-					engine_.shutdown();
-					return orc;
-				}
-				tts_engine_ = std::move(oeng);
-				resolved_mode_.store(chosen, std::memory_order_release);
+				tts_engine_ = std::move(session.tts);
+				resolved_mode_.store(session.resolved_mode,
+				                     std::memory_order_release);
 				publish_tts_meta(
 					"orpheus_tts", engine_.options().context_len,
 					engine_.config().d_model, engine_.config().n_layers,
 					engine_.config().n_heads, engine_.config().n_kv_heads,
-					tts_engine_->supported_voices(), engine_.fit_reason(),
-					engine_.is_zero_copy());
+					tts_engine_->supported_voices(),
+					std::move(session.fit_reason), engine_.is_zero_copy());
 				return 0;
 			}
 
-			std::unique_ptr<ModelStore> tstore;
-			int trc = open_model_store(opts_.engine.model_path, tstore, err);
-			if (trc != 0 || !tstore)
-				return trc != 0 ? trc : -EIO;
-			ModelConfig tcfg{};
-			trc = tstore->parse_model_config(tcfg, err);
+			const int trc = bootstrap_speech_session(
+				opts_.engine, probed, ensure_speech_rt_owner(), session, err);
 			if (trc != 0)
 				return trc;
 
-			if (probed.modality == SessionModality::KokoroTts) {
-				if (tcfg.kokoro.model_dir.empty())
-					tcfg.kokoro.model_dir = opts_.engine.model_path;
-				ExecMode chosen = opts_.engine.mode;
-				std::string fit_reason;
-				trc = resolve_single_device_modality_mode(
-					opts_.engine, *tstore, tcfg, 0u, chosen, err, &fit_reason);
-				if (trc != 0)
-					return trc;
-				std::unique_ptr<KokoroBackend> kb;
-				trc = create_kokoro_session_backend(chosen, kb, err);
-				if (trc != 0)
-					return trc;
-				auto keng = std::make_unique<KokoroTtsEngine>();
-				trc = keng->init(*tstore, tcfg.kokoro, std::move(kb), err);
-				if (trc != 0)
-					return trc;
-				tts_engine_ = std::move(keng);
-				resolved_mode_.store(chosen, std::memory_order_release);
+			tts_engine_ = std::move(session.tts);
+			resolved_mode_.store(session.resolved_mode, std::memory_order_release);
+			if (session.modality == SessionModality::KokoroTts) {
 				publish_tts_meta("kokoro",
-				                 tcfg.kokoro.plbert.max_position_embeddings,
-				                 tcfg.kokoro.hidden_dim,
-				                 tcfg.kokoro.plbert.num_hidden_layers,
-				                 tcfg.kokoro.plbert.num_attention_heads, 0u,
+				                 session.cfg.kokoro.plbert.max_position_embeddings,
+				                 session.cfg.kokoro.hidden_dim,
+				                 session.cfg.kokoro.plbert.num_hidden_layers,
+				                 session.cfg.kokoro.plbert.num_attention_heads, 0u,
 				                 tts_engine_->supported_voices(),
-				                 std::move(fit_reason), false);
-				return 0;
+				                 std::move(session.fit_reason), false);
+			} else {
+				const uint32_t total_layers = session.cfg.tts.num_hidden_layers +
+				                              session.cfg.tts.cp_num_hidden_layers;
+				publish_tts_meta("qwen3_tts",
+				                 session.cfg.tts.max_position_embeddings,
+				                 session.cfg.tts.hidden_size, total_layers,
+				                 session.cfg.tts.num_attention_heads, 0u,
+				                 tts_engine_->supported_voices(),
+				                 std::move(session.fit_reason), false);
 			}
-
-			/* SessionModality::Qwen3Tts */
-			Tokenizer ttok;
-			trc = tstore->load_tokenizer(ttok, err);
-			if (trc != 0)
-				return trc;
-			ExecMode chosen = opts_.engine.mode;
-			std::string fit_reason;
-			trc = resolve_single_device_modality_mode(opts_.engine, *tstore, tcfg, 0u,
-			                                          chosen, err, &fit_reason);
-			if (trc != 0)
-				return trc;
-			std::unique_ptr<TtsBackend> tb;
-			trc = create_qwen3_tts_session_backend(chosen, tb, err);
-			if (trc != 0)
-				return trc;
-			auto teng = std::make_unique<Qwen3TtsEngine>();
-			trc = teng->init(*tstore, tcfg.tts, std::move(ttok), std::move(tb), err);
-			if (trc != 0)
-				return trc;
-			tts_engine_ = std::move(teng);
-			resolved_mode_.store(chosen, std::memory_order_release);
-			const uint32_t total_layers =
-				tcfg.tts.num_hidden_layers + tcfg.tts.cp_num_hidden_layers;
-			publish_tts_meta(
-				"qwen3_tts", tcfg.tts.max_position_embeddings, tcfg.tts.hidden_size,
-				total_layers, tcfg.tts.num_attention_heads, 0u,
-				tts_engine_->supported_voices(), std::move(fit_reason), false);
 			return 0;
 		}
 	}
@@ -1826,7 +1725,10 @@ void CinderServer::unload_engine_to_dormant()
 		scope_server_->unbind_and_flush();
 	stt_engine_.reset();
 	tts_engine_.reset();
+	if (speech_rt_owner_)
+		speech_rt_owner_->flush_residency();
 	engine_.shutdown();
+
 	zero_copy_.store(false, std::memory_order_release);
 	{
 		/* The trie and thinking IDs belong to this model's tokenizer; the reload rebuilds them on first use. */

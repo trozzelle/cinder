@@ -43,8 +43,10 @@ public:
 
 	int init(const MetalRuntimeConfig &cfg = {}, std::string *err = nullptr);
 	void shutdown();
+	void flush_residency();
 
 	bool ready() const;
+
 	macrdna_metal_ctx_t *mctx() const;
 	const std::string &device_name() const;
 	uint64_t recommended_max_working_set_bytes() const;

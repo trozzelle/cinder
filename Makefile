@@ -632,6 +632,10 @@ $(ASAN_DIR)/test_engine_kv_pool: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o 
 $(ASAN_DIR)/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	@mkdir -p $(ASAN_DIR)
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib $(ASAN_SAN_FLAGS) tests/mock_hip.c -o $@
+
+$(ASAN_DIR)/test_mock_hip_nomemset.dylib: tests/mock_hip.c tests/mock_hip.h
+	@mkdir -p $(ASAN_DIR)
+	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib $(ASAN_SAN_FLAGS) -DMOCK_HIP_NO_MEMSET tests/mock_hip.c -o $@
 ASAN_DEVICE_RUNTIME_MODALITY_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_vision_cpu.o \
 	$(ASAN_OBJ_DIR)/engine_vision_hip.o \
@@ -1142,6 +1146,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_snapshot_disk_codec \
 	$(ASAN_DIR)/test_prefix_disk_store \
 	$(ASAN_DIR)/test_mock_hip.dylib \
+	$(ASAN_DIR)/test_mock_hip_nomemset.dylib \
 	$(ASAN_DIR)/test_device_runtimes \
 	$(ASAN_DIR)/test_engine_hip_mock \
 	$(ASAN_DIR)/test_engine_inkling2_hip_mock \
@@ -1316,6 +1321,7 @@ ASAN_CPU_ARGS_test_engine_eagle3_hip        := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_kv_grow_hip       := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib
 ASAN_CPU_ARGS_test_engine_moe_cache_hip     := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib
 ASAN_CPU_ARGS_test_engine_cuda_mock         := ./$(ASAN_DIR)/test_mock_cuda.dylib
+ASAN_CPU_ARGS_test_model_session_bootstrap   := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_hip_nomemset.dylib
 
 asan-cpu-run-test_engine_parity-spec-ext:      $(ASAN_DIR)/test_engine_parity
 asan-cpu-run-test_engine_parity-spec-mtp:      $(ASAN_DIR)/test_engine_parity
@@ -1342,6 +1348,7 @@ asan-cpu-run-test_engine_eagle3_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)
 asan-cpu-run-test_engine_kv_grow_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_cuda.dylib
 asan-cpu-run-test_engine_moe_cache_hip: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_cuda.dylib
 asan-cpu-run-test_engine_cuda_mock: $(ASAN_DIR)/test_mock_cuda.dylib
+asan-cpu-run-test_model_session_bootstrap: $(ASAN_DIR)/test_mock_hip.dylib $(ASAN_DIR)/test_mock_hip_nomemset.dylib
 
 $(addprefix asan-cpu-run-,$(ASAN_CPU_UNSHARDED_NAMES)): asan-cpu-run-%: $(ASAN_DIR)/%
 
@@ -1379,6 +1386,7 @@ test-asan: check-format-seams check-runtime-seams check-serving-seams
 	@set -e; for bin in $(ASAN_METAL_TEST_BINS); do \
 		./$$bin; \
 	done
+	./$(ASAN_DIR)/test_model_session_bootstrap $(ASAN_CPU_ARGS_test_model_session_bootstrap) --metal
 
 engine-metallib: $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 
@@ -1565,8 +1573,8 @@ test-engine-tts-cloning-server: $(ASAN_DIR)/test_engine_tts_cloning_server
 	./$(ASAN_DIR)/test_engine_tts_cloning_server
 
 .PHONY: test-model-session-bootstrap
-test-model-session-bootstrap: build/test_model_session_bootstrap
-	./build/test_model_session_bootstrap
+test-model-session-bootstrap: build/test_model_session_bootstrap build/test_mock_hip.dylib build/test_mock_hip_nomemset.dylib
+	./build/test_model_session_bootstrap ./build/test_mock_hip.dylib ./build/test_mock_hip_nomemset.dylib
 
 .PHONY: test-media-ingest
 test-media-ingest: build/test_media_ingest
@@ -2845,6 +2853,11 @@ build/test_engine_sampling: tests/test_engine_sampling.cpp $(ENGINE_STORE_OBJS) 
 build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
+	@echo "Built $@"
+
+build/test_mock_hip_nomemset.dylib: tests/mock_hip.c tests/mock_hip.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -DMOCK_HIP_NO_MEMSET tests/mock_hip.c -o $@
 	@echo "Built $@"
 
 ENGINE_DEVICE_RUNTIME_MODALITY_OBJS := \
