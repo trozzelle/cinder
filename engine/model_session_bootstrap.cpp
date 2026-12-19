@@ -6,7 +6,12 @@
  * factories.
  */
 #include "model_session_bootstrap.h"
+#include "kokoro_tts_model.h"
+#include "orpheus_tts_model.h"
+#include "parakeet_model.h"
+#include "qwen3_tts_model.h"
 #include "scheduler.h"
+#include "whisper_model.h"
 
 #include <cerrno>
 #include <cstring>
@@ -348,6 +353,195 @@ int create_snac_session_backend(ExecMode mode, std::unique_ptr<SnacDecoderBacken
 			return create_hip_snac_decoder_backend(hrt, rcfg);
 		},
 		rt, out, err);
+}
+
+int resolve_orpheus_snac_path(const EngineOptions &opts, const ProbedModelSession &probed,
+                              std::string &out_snac_path, std::string *err)
+{
+	out_snac_path.clear();
+	if (probed.modality != SessionModality::OrpheusTts) {
+		set_err(err, "model is not an Orpheus-3B TTS checkpoint");
+		return -EINVAL;
+	}
+	return snac_resolve_model_path(opts.snac_model_path, probed.cfg.orpheus.model_dir,
+	                               out_snac_path, err);
+}
+
+int bootstrap_speech_session(const EngineOptions &opts, const ProbedModelSession &probed,
+                             const SessionRuntimeHandles &rt, BootstrappedSpeechSession &out,
+                             std::string *err)
+{
+	out = BootstrappedSpeechSession{};
+	out.modality = probed.modality;
+
+	if (probed.modality == SessionModality::OrpheusTts) {
+		set_err(err, "Orpheus-3B requires bootstrap_orpheus_tts_session");
+		return -EINVAL;
+	}
+	if (probed.modality != SessionModality::Whisper &&
+	    probed.modality != SessionModality::Parakeet &&
+	    probed.modality != SessionModality::KokoroTts &&
+	    probed.modality != SessionModality::Qwen3Tts) {
+		set_err(err, "model is not a standalone speech modality");
+		return -EINVAL;
+	}
+
+	std::unique_ptr<ModelStore> store;
+	int rc = open_model_store(opts.model_path, store, err, ModelStoreOpenMode::Full);
+	if (rc == 0 && !store) {
+		set_err(err, "failed to open model store");
+		rc = -EIO;
+	}
+	if (rc != 0)
+		return rc;
+
+	ModelConfig cfg{};
+	rc = store->parse_model_config(cfg, err);
+	if (rc != 0)
+		return rc;
+
+	rc = tts_apply_arch_override(opts.tts_arch, cfg, opts.model_path, opts.snac_model_path,
+	                             err);
+	if (rc != 0) {
+		out.usage_error = true;
+		return rc;
+	}
+
+	const SessionModality mod = classify_modality(cfg);
+	out.modality = mod;
+	if (mod != SessionModality::Whisper && mod != SessionModality::Parakeet &&
+	    mod != SessionModality::KokoroTts && mod != SessionModality::Qwen3Tts) {
+		set_err(err, "unexpected non-speech model config");
+		return -EINVAL;
+	}
+	if (mod == SessionModality::KokoroTts && cfg.kokoro.model_dir.empty())
+		cfg.kokoro.model_dir = opts.model_path;
+	out.cfg = cfg;
+
+	ExecMode chosen = opts.mode;
+	rc = resolve_single_device_modality_mode(opts, *store, cfg, 0u, chosen, err,
+	                                         &out.fit_reason, &out.usage_error);
+	if (rc != 0)
+		return rc;
+	out.resolved_mode = chosen;
+
+	if (mod == SessionModality::Parakeet) {
+		std::unique_ptr<ParakeetBackend> pb;
+		rc = create_parakeet_session_backend(chosen, pb, err, &rt);
+		if (rc != 0) {
+			if (rc == -EINVAL)
+				out.usage_error = true;
+			return rc;
+		}
+		rc = pb->init(*store, cfg.parakeet, err);
+		if (rc != 0)
+			return rc;
+		auto peng = std::make_unique<ParakeetEngine>();
+		rc = peng->init(std::move(pb), cfg.parakeet, err);
+		if (rc != 0)
+			return rc;
+		out.stt = std::move(peng);
+		return 0;
+	}
+
+	if (mod == SessionModality::Whisper) {
+		Tokenizer tok;
+		rc = store->load_tokenizer(tok, err);
+		if (rc != 0)
+			return rc;
+		std::unique_ptr<WhisperBackend> wb;
+		rc = create_whisper_session_backend(chosen, wb, err, &rt);
+		if (rc != 0) {
+			if (rc == -EINVAL)
+				out.usage_error = true;
+			return rc;
+		}
+		rc = wb->init(*store, cfg.whisper, err);
+		if (rc != 0)
+			return rc;
+		auto weng = std::make_unique<WhisperEngine>();
+		rc = weng->init(std::move(wb), cfg.whisper, std::move(tok), err);
+		if (rc != 0)
+			return rc;
+		out.stt = std::move(weng);
+		return 0;
+	}
+
+	if (mod == SessionModality::KokoroTts) {
+		std::unique_ptr<KokoroBackend> kb;
+		rc = create_kokoro_session_backend(chosen, kb, err, &rt);
+		if (rc != 0) {
+			if (rc == -EINVAL)
+				out.usage_error = true;
+			return rc;
+		}
+		auto keng = std::make_unique<KokoroTtsEngine>();
+		rc = keng->init(*store, cfg.kokoro, std::move(kb), err);
+		if (rc != 0)
+			return rc;
+		out.tts = std::move(keng);
+		return 0;
+	}
+
+	/* SessionModality::Qwen3Tts */
+	Tokenizer tok;
+	rc = store->load_tokenizer(tok, err);
+	if (rc != 0)
+		return rc;
+	std::unique_ptr<TtsBackend> tb;
+	rc = create_qwen3_tts_session_backend(chosen, tb, err, &rt);
+	if (rc != 0) {
+		if (rc == -EINVAL)
+			out.usage_error = true;
+		return rc;
+	}
+	auto teng = std::make_unique<Qwen3TtsEngine>();
+	rc = teng->init(*store, cfg.tts, std::move(tok), std::move(tb), err);
+	if (rc != 0)
+		return rc;
+	out.tts = std::move(teng);
+	return 0;
+}
+
+int bootstrap_orpheus_tts_session(const EngineOptions &opts, const ProbedModelSession &probed,
+                                  DualGpuEngine &llm_engine, const SessionRuntimeHandles &rt,
+                                  BootstrappedSpeechSession &out, std::string *err)
+{
+	out = BootstrappedSpeechSession{};
+	out.modality = probed.modality;
+
+	std::string snac_path;
+	int rc = resolve_orpheus_snac_path(opts, probed, snac_path, err);
+	if (rc != 0)
+		return rc;
+
+	const ExecMode chosen = llm_engine.options().mode;
+	const ExecMode snac_mode = (chosen == ExecMode::SingleCpu || chosen == ExecMode::SingleHip)
+	                                   ? chosen
+	                                   : ExecMode::SingleMetal;
+	std::unique_ptr<SnacDecoderBackend> snac;
+	rc = create_snac_session_backend(snac_mode, snac, err, &rt);
+	if (rc != 0)
+		return rc;
+	rc = snac->init(snac_path, err);
+	if (rc != 0)
+		return rc;
+
+	OrpheusTtsConfig ocfg = probed.cfg.orpheus;
+	ocfg.snac_model_path = snac_path;
+	auto oeng = std::make_unique<OrpheusTtsEngine>();
+	rc = oeng->init(&llm_engine, ocfg, std::move(snac), err);
+	if (rc != 0)
+		return rc;
+
+	out.modality = SessionModality::OrpheusTts;
+	out.cfg = probed.cfg;
+	out.cfg.orpheus = ocfg;
+	out.resolved_mode = chosen;
+	out.fit_reason = llm_engine.fit_reason();
+	out.tts = std::move(oeng);
+	out.usage_error = false;
+	return 0;
 }
 
 } /* namespace cinder */

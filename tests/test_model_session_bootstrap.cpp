@@ -242,13 +242,16 @@ void write_full_whisper_fixture(const fs::path &dir)
 
 	std::vector<SafetensorsEntry> entries;
 	auto add_lin = [&](const std::string &p, uint32_t out_d, uint32_t in_d, bool omit_bias) {
-		entries.push_back(
-			{p + ".weight", "F32", {out_d, in_d}, f32_const_bytes(out_d * in_d, 0.01f)});
+		entries.push_back({p + ".weight",
+		                   "F32",
+		                   {out_d, in_d},
+		                   f32_const_bytes(out_d * in_d, 0.01f)});
 		if (!omit_bias)
 			entries.push_back({p + ".bias", "F32", {out_d}, f32_zero_bytes(out_d)});
 	};
 	auto add_ln = [&](const std::string &p) {
-		entries.push_back({p + ".weight", "F32", {d_model}, f32_const_bytes(d_model, 1.0f)});
+		entries.push_back(
+			{p + ".weight", "F32", {d_model}, f32_const_bytes(d_model, 1.0f)});
 		entries.push_back({p + ".bias", "F32", {d_model}, f32_zero_bytes(d_model)});
 	};
 
@@ -256,14 +259,12 @@ void write_full_whisper_fixture(const fs::path &dir)
 	                   "F32",
 	                   {d_model, n_mels, 3u},
 	                   f32_const_bytes(static_cast<size_t>(d_model) * n_mels * 3u, 0.01f)});
-	entries.push_back(
-		{"model.encoder.conv1.bias", "F32", {d_model}, f32_zero_bytes(d_model)});
+	entries.push_back({"model.encoder.conv1.bias", "F32", {d_model}, f32_zero_bytes(d_model)});
 	entries.push_back({"model.encoder.conv2.weight",
 	                   "F32",
 	                   {d_model, d_model, 3u},
 	                   f32_const_bytes(static_cast<size_t>(d_model) * d_model * 3u, 0.01f)});
-	entries.push_back(
-		{"model.encoder.conv2.bias", "F32", {d_model}, f32_zero_bytes(d_model)});
+	entries.push_back({"model.encoder.conv2.bias", "F32", {d_model}, f32_zero_bytes(d_model)});
 	entries.push_back({"model.encoder.embed_positions.weight",
 	                   "F32",
 	                   {max_src, d_model},
@@ -676,7 +677,7 @@ void test_speech_factory_propagates_hip_lib_and_hsaco()
 
 	std::unique_ptr<ModelStore> store;
 	CHECK_MSG(open_model_store(whisper_dir.string(), store, &err, ModelStoreOpenMode::Full) ==
-	                  0 &&
+	                          0 &&
 	                  store != nullptr,
 	          err);
 	ModelConfig cfg{};
@@ -688,6 +689,98 @@ void test_speech_factory_propagates_hip_lib_and_hsaco()
 	          init_err);
 }
 
+void test_bootstrap_speech_session_full_store_and_mode_rejection()
+{
+	TempDir tmp("full_speech");
+	CHECK(!tmp.path.empty());
+	write_full_whisper_fixture(tmp.path);
+
+	EngineOptions base_opts;
+	base_opts.model_path = tmp.path.string();
+	base_opts.auto_mode = false;
+	base_opts.mode = ExecMode::SingleCpu;
+
+	ProbedModelSession probed;
+	std::string err;
+	CHECK_MSG(probe_model_session(base_opts, probed, &err) == 0, err);
+	CHECK(probed.modality == SessionModality::Whisper);
+	CHECK(probed.store != nullptr);
+
+	/* Verify probe_model_session preserves Metadata mode (-EPERM on materialization). */
+	const TensorView *tv = probed.store->find_tensor("whisper.encoder.conv1.weight");
+	CHECK(tv != nullptr);
+	if (tv) {
+		std::vector<std::vector<uint8_t>> pscratch;
+		WeightBundle bundle{};
+		std::string perr;
+		CHECK(probed.store->materialize_bundle(*tv, pscratch, bundle, &perr) == -EPERM);
+	}
+
+	SessionRuntimeHandles rt{};
+
+	/* Dual-GPU modes must be rejected cleanly with -EINVAL and usage_error == true. */
+	for (ExecMode bad : {ExecMode::LayerSplit, ExecMode::ExpertSplit, ExecMode::Speculative,
+	                     ExecMode::PrefillDecode}) {
+		EngineOptions bad_opts = base_opts;
+		bad_opts.mode = bad;
+		BootstrappedSpeechSession bad_sess;
+		std::string berr;
+		const int brc = bootstrap_speech_session(bad_opts, probed, rt, bad_sess, &berr);
+		CHECK(brc == -EINVAL);
+		CHECK(bad_sess.usage_error);
+		CHECK(bad_sess.stt == nullptr && bad_sess.tts == nullptr);
+		CHECK(!berr.empty());
+	}
+
+	/* Single-CPU opens Full ModelStore (no -EPERM) and returns ready SttEngine. */
+	BootstrappedSpeechSession sess;
+	CHECK_MSG(bootstrap_speech_session(base_opts, probed, rt, sess, &err) == 0, err);
+	CHECK(!sess.usage_error);
+	CHECK(sess.modality == SessionModality::Whisper);
+	CHECK(sess.resolved_mode == ExecMode::SingleCpu);
+	CHECK(sess.stt != nullptr);
+	CHECK(sess.tts == nullptr);
+	CHECK(std::string(sess.stt->arch_name()) == "whisper");
+	CHECK(std::string(sess.stt->backend_name()) == "cpu");
+	CHECK(sess.cfg.whisper.d_model == 16u);
+
+	/* Single-HIP propagates SessionRuntimeHandles.hip_lib_path end-to-end through
+	 * bootstrap_speech_session() without env vars. */
+	{
+		::unsetenv("CINDER_HIP_LIB");
+		::unsetenv("CINDER_HSACO");
+		EngineOptions hip_opts = base_opts;
+		hip_opts.mode = ExecMode::SingleHip;
+		SessionRuntimeHandles hip_rt{};
+		hip_rt.hip_lib_path = "/nonexistent/cinder_bootstrap_sentinel_hip.dylib";
+		hip_rt.hsaco_path = "/nonexistent/cinder_bootstrap_sentinel.hsaco";
+		BootstrappedSpeechSession hip_sess;
+		std::string herr;
+		const int hrc = bootstrap_speech_session(hip_opts, probed, hip_rt, hip_sess, &herr);
+		CHECK_MSG(hrc != 0 && herr.find("cinder_bootstrap_sentinel_hip.dylib") !=
+		                              std::string::npos,
+		          herr);
+		CHECK(!hip_sess.usage_error);
+		CHECK(hip_sess.stt == nullptr && hip_sess.tts == nullptr);
+	}
+
+	/* Orpheus helpers reject non-Orpheus probed sessions cleanly with -EINVAL. */
+	{
+		std::string snac_path;
+		std::string oerr;
+		CHECK(resolve_orpheus_snac_path(base_opts, probed, snac_path, &oerr) == -EINVAL);
+		CHECK(snac_path.empty() && !oerr.empty());
+
+		DualGpuEngine dummy_llm;
+		BootstrappedSpeechSession osess;
+		oerr.clear();
+		CHECK(bootstrap_orpheus_tts_session(base_opts, probed, dummy_llm, rt, osess,
+		                                    &oerr) == -EINVAL);
+		CHECK(!oerr.empty());
+		CHECK(osess.tts == nullptr);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -697,6 +790,7 @@ int main()
 	test_evaluate_model_fit_plan_llm();
 	test_session_backend_factories();
 	test_speech_factory_propagates_hip_lib_and_hsaco();
+	test_bootstrap_speech_session_full_store_and_mode_rejection();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "[FAIL] test_model_session_bootstrap: %d failure(s)\n",
 		             g_fails);
