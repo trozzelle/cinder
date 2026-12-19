@@ -70,6 +70,8 @@ struct FitRequest {
 	uint32_t    max_batch_size        = 4u;
 	KvCacheType kv_type_k             = KvCacheType::F16;
 	KvCacheType kv_type_v             = KvCacheType::F16;
+	uint32_t kv_pool_tokens = 0u; /* 0 = logical slots * ctx upper bound; > 0 = physical pool */
+	bool kv_pool_grow = true;
 	float       hip_vram_budget_gb    = 0.0f;  /* 0 = auto */
 	float       metal_vram_budget_gb  = 0.0f;  /* 0 = auto */
 	uint64_t    metal_locked_bytes    = 0u;    /* bytes already locked by pinned models on Metal */
@@ -180,6 +182,9 @@ int inspect_model_footprint(const std::string &model_path, KvCacheType kv_k, KvC
 
 /* Vision bytes (FP16 vision.* weights + scratch) an external mmproj GGUF adds on the GPU. */
 int inspect_mmproj_vision_bytes(const std::string &mmproj_path, uint64_t &out_bytes, std::string *err = nullptr);
+
+/* Replaces fp.vision_bytes/has_vision with pre-inspected external mmproj bytes (no-op when 0). */
+void apply_mmproj_footprint(ModelFootprint &fp, uint64_t external_vision_bytes);
 
 /* Charges the mmproj's vision tower to fp (vision_bytes/has_vision); a no-op for an empty path. */
 int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, std::string *err = nullptr);

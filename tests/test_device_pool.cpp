@@ -2543,6 +2543,30 @@ void test_lora_per_layer_footprint_and_auto_isq()
 		freq.explicit_mode = FitExecMode::SingleMetal;
 		freq.policy = AutoPolicy::MetalOnly;
 		CHECK(plan_model_fit(fp_with_lora, tight_hw, freq).fits);
+
+		/* Verify inspect_model_isq matches resolve_auto_isq_scheme() directly on a single metadata store. */
+		std::unique_ptr<ModelStore> single_store;
+		CHECK(open_model_store(model_dir, single_store, &err,
+		                       ModelStoreOpenMode::Metadata) == 0 &&
+		      single_store);
+		ModelConfig scfg;
+		CHECK(single_store->parse_model_config(scfg, &err) == 0);
+		ModelFootprint delta;
+		delta.total_weight_bytes = lora_bytes;
+		delta.shared_trunk_bytes = lora_bytes;
+		delta.per_layer_bytes.assign(scfg.n_layers, 0u);
+		delta.per_layer_bytes[0] = lora_bytes;
+		AutoIsqExtraFootprint extras{};
+		extras.lora_delta = &delta;
+		IsqOptions auto_opts{};
+		auto_opts.is_auto = true;
+		IsqScheme direct_scheme = IsqScheme::None;
+		ModelFootprint direct_fp{};
+		CHECK(resolve_auto_isq_scheme(*single_store, scfg, tight_hw, freq, auto_opts,
+		                              direct_scheme, nullptr, RecurrentStateFormat::Fp32,
+		                              0u, &extras, &direct_fp) == 0);
+		CHECK_STR(resolved_with_lora, isq_scheme_name(direct_scheme));
+		CHECK(fp_with_lora.total_weight_bytes == direct_fp.total_weight_bytes + lora_bytes);
 	}
 
 	const std::string cmd = "rm -rf '" + root + "'";

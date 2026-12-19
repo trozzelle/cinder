@@ -930,27 +930,54 @@ std::unique_ptr<ModelStore> wrap_model_store_isq(std::unique_ptr<ModelStore> inn
 	return std::make_unique<IsqModelStore>(std::move(inner), opts);
 }
 
+namespace
+{
+
+void apply_auto_isq_extras(ModelFootprint &fp, uint64_t ext_vision,
+                           const ModelFootprint *lora_delta)
+{
+	apply_mmproj_footprint(fp, ext_vision);
+	if (!lora_delta)
+		return;
+	fp.total_weight_bytes += lora_delta->total_weight_bytes;
+	fp.shared_trunk_bytes += lora_delta->shared_trunk_bytes;
+	const size_t n_layers =
+		std::min(fp.per_layer_bytes.size(), lora_delta->per_layer_bytes.size());
+	for (size_t i = 0u; i < n_layers; ++i)
+		fp.per_layer_bytes[i] += lora_delta->per_layer_bytes[i];
+}
+
+} /* namespace */
+
 int resolve_auto_isq_scheme(const ModelStore &raw_store, const ModelConfig &cfg,
-                            const HardwareProfile &hw, const FitRequest &req,
+                            const HardwareProfile &hw, const FitRequest &base_req,
                             const IsqOptions &base_opts, IsqScheme &out_scheme, FitPlan *out_plan,
-                            RecurrentStateFormat live_state_format, uint64_t extra_vision_bytes)
+                            RecurrentStateFormat live_state_format, uint64_t extra_vision_bytes,
+                            const AutoIsqExtraFootprint *extras, ModelFootprint *out_fp)
 {
 	out_scheme = IsqScheme::None;
+	const uint64_t ext_vision = (extras && extras->external_mmproj_bytes > 0u)
+	                                    ? extras->external_mmproj_bytes
+	                                    : extra_vision_bytes;
+	const ModelFootprint *lora_delta = extras ? extras->lora_delta : nullptr;
+	auto make_req = [&](const ModelFootprint &fp) -> FitRequest {
+		return (extras && extras->build_request) ? extras->build_request(fp) : base_req;
+	};
 
 	/* Evaluate native precision first: if it already fits, zero quantization needed. */
 	ModelFootprint fp_none;
-	int rc = inspect_model_footprint_store(raw_store, cfg, req.kv_type_k, req.kv_type_v,
-	                                       fp_none, live_state_format);
+	int rc = inspect_model_footprint_store(raw_store, cfg, base_req.kv_type_k,
+	                                       base_req.kv_type_v, fp_none, live_state_format);
 	if (rc != 0)
 		return rc;
-	if (extra_vision_bytes > 0u) {
-		fp_none.vision_bytes += extra_vision_bytes;
-		fp_none.has_vision = true;
-	}
-	FitPlan plan_none = plan_model_fit(fp_none, hw, req);
+	ModelFootprint test_none = fp_none;
+	apply_auto_isq_extras(test_none, ext_vision, lora_delta);
+	FitPlan plan_none = plan_model_fit(test_none, hw, make_req(test_none));
 	if (plan_none.fits) {
 		if (out_plan)
 			*out_plan = std::move(plan_none);
+		if (out_fp)
+			*out_fp = std::move(fp_none);
 		return 0;
 	}
 
@@ -962,6 +989,7 @@ int resolve_auto_isq_scheme(const ModelStore &raw_store, const ModelConfig &cfg,
 	};
 	FitPlan last_plan = std::move(plan_none);
 	IsqScheme last_scheme = IsqScheme::None;
+	ModelFootprint last_fp;
 	bool any_eligible = false;
 
 	for (IsqScheme cand : kLadder) {
@@ -975,29 +1003,32 @@ int resolve_auto_isq_scheme(const ModelStore &raw_store, const ModelConfig &cfg,
 		any_eligible = true;
 
 		ModelFootprint fp;
-		rc = inspect_model_footprint_store(adapter, cfg, req.kv_type_k, req.kv_type_v, fp,
-		                                   live_state_format);
+		rc = inspect_model_footprint_store(adapter, cfg, base_req.kv_type_k,
+		                                   base_req.kv_type_v, fp, live_state_format);
 		if (rc != 0)
 			return rc;
-		if (extra_vision_bytes > 0u) {
-			fp.vision_bytes += extra_vision_bytes;
-			fp.has_vision = true;
-		}
-		FitPlan plan = plan_model_fit(fp, hw, req);
+		ModelFootprint test_fp = fp;
+		apply_auto_isq_extras(test_fp, ext_vision, lora_delta);
+		FitPlan plan = plan_model_fit(test_fp, hw, make_req(test_fp));
 		last_plan = plan;
 		last_scheme = cand;
 		if (plan.fits) {
 			out_scheme = cand;
 			if (out_plan)
 				*out_plan = std::move(plan);
+			if (out_fp)
+				*out_fp = std::move(fp);
 			return 0;
 		}
+		last_fp = std::move(fp);
 	}
 
 	/* Nothing fit; return the lowest-footprint eligible scheme (or None if already quantized). */
 	out_scheme = any_eligible ? last_scheme : IsqScheme::None;
 	if (out_plan)
 		*out_plan = std::move(last_plan);
+	if (out_fp)
+		*out_fp = any_eligible ? std::move(last_fp) : std::move(fp_none);
 	return 0;
 }
 

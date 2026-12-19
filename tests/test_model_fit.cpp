@@ -1772,6 +1772,91 @@ void test_arch_descriptors()
 	std::printf("  [PASS] Declarative ArchDescriptor table and capability gating\n");
 }
 
+void test_physical_kv_pool_and_scratch_pricing()
+{
+	/* 1. Explicit kv_pool_tokens prices block-rounded physical KV rows rather than slots * ctx. */
+	{
+		ModelFootprint fp =
+			make_dense(/*weight_gib=*/1u, /*layers=*/16u, /*max_ctx=*/4096u);
+		fp.kv_bytes_per_token =
+			65536u; /* 64 KiB/tok -> 512 rows = 32 MiB vs 2000 rows = 125 MiB */
+		fp.shared_trunk_bytes = 64ull * kMiB;
+		fp.per_layer_bytes.assign(16u, 60ull * kMiB);
+		fp.runtime_overhead_bytes = 128ull * kMiB;
+
+		HardwareProfile hw{};
+		hw.metal_working_set_bytes =
+			1400ull *
+			kMiB; /* 90% = 1260 MiB: fits 512 rows (1184 MiB), rejects 2000 rows (1277 MiB) */
+
+		FitRequest req{};
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::SingleMetal;
+		req.requested_context_len = 1000u;
+		req.max_batch_size = 2u;
+		req.kv_pool_tokens = 500u; /* ceil(500 / 16) * 16 = 512 physical rows */
+		req.kv_pool_grow = false;
+
+		const FitPlan plan = plan_model_fit(fp, hw, req);
+		assert(plan.fits);
+		const uint64_t expected_kv = 512ull * fp.kv_bytes_per_token;
+		assert(plan.metal_bytes ==
+		       fp.total_weight_bytes + fp.runtime_overhead_bytes + expected_kv);
+
+		/* kv_pool_tokens == 0 preserves logical slots * ctx max-reservation safety. */
+		FitRequest dyn_req = req;
+		dyn_req.kv_pool_tokens = 0u;
+		dyn_req.kv_pool_grow = true;
+		assert(!plan_model_fit(fp, hw, dyn_req).fits);
+	}
+
+	/* 2. build_engine_fit_request propagates kv_pool_tokens and kv_pool_grow. */
+	{
+		const FakeStore store = make_target_store();
+		const ModelConfig cfg = make_target_cfg();
+		EngineOptions opts{};
+		opts.mode = ExecMode::SingleMetal;
+		opts.kv_pool_tokens = 768u;
+		opts.kv_pool_grow = false;
+		FitRequest req{};
+		std::string err;
+		assert(build_engine_fit_request(opts, store, cfg, req, &err) == 0);
+		assert(req.kv_pool_tokens == 768u);
+		assert(!req.kv_pool_grow);
+	}
+
+	/* 3. runtime_overhead_bytes uses estimate_partition_scratch_bytes (no hardcoded 512 MiB slack),
+	 *    retaining 8 MiB SNAC scratch for OrpheusTts. */
+	{
+		ModelConfig base_cfg = make_target_cfg();
+		base_cfg.arch = ArchKind::Llama;
+		base_cfg.d_model = 2048u;
+		base_cfg.n_heads = 16u;
+		base_cfg.n_kv_heads = 4u;
+		base_cfg.head_dim = 128u;
+		base_cfg.vocab_size = 32000u;
+
+		ModelConfig orpheus_cfg = base_cfg;
+		orpheus_cfg.arch = ArchKind::OrpheusTts;
+
+		FakeStore s;
+		s.add("token_embd.weight", 64ull * kMiB);
+		ModelFootprint fp_base{}, fp_orpheus{};
+		assert(inspect_model_footprint_store(s, base_cfg, KvCacheType::F16,
+		                                     KvCacheType::F16, fp_base) == 0);
+		assert(inspect_model_footprint_store(s, orpheus_cfg, KvCacheType::F16,
+		                                     KvCacheType::F16, fp_orpheus) == 0);
+		const EngineOptions def_opts{};
+		const uint64_t expected_scratch = estimate_partition_scratch_bytes(
+			base_cfg, def_opts, /*experts_only=*/false, /*has_head=*/true,
+			std::min(base_cfg.max_seq_len, 32768u));
+		assert(fp_base.runtime_overhead_bytes == expected_scratch);
+		assert(fp_orpheus.runtime_overhead_bytes == expected_scratch + 8ull * kMiB);
+	}
+
+	std::printf("  [PASS] physical kv_pool_tokens pricing and geometry-backed scratch\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1790,6 +1875,7 @@ int main()
 	test_layer_split_asymmetric_swa_full_pricing();
 	test_audio_vlm_single_hip_charges_hip();
 	test_arch_descriptors();
+	test_physical_kv_pool_and_scratch_pricing();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

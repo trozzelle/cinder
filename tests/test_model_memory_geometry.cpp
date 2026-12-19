@@ -935,6 +935,16 @@ void test_ffn_only_ple_conv_state_bytes()
 	std::printf("[PASS] test_ffn_only_ple_conv_state_bytes\n");
 }
 
+void test_fit_physical_kv_token_rows()
+{
+	assert(fit_physical_kv_token_rows(1000u, 2u, 0u) == 2000ull);
+	assert(fit_physical_kv_token_rows(1000u, 0u, 0u) == 1000ull);
+	assert(fit_physical_kv_token_rows(1000u, 2u, 500u) == 512ull);
+	assert(fit_physical_kv_token_rows(1000u, 4u, 512u) == 512ull);
+	assert(fit_physical_kv_token_rows(1000u, 4u, 1u) == static_cast<uint64_t>(kKvBlockSize));
+	std::printf("[PASS] test_fit_physical_kv_token_rows\n");
+}
+
 } /* namespace */
 
 int main()
@@ -946,5 +956,6 @@ int main()
 	test_qsa_dsa_exact_and_hist_slots_scoping();
 	test_drafter_sizing_parity_and_monotonic();
 	test_ffn_only_ple_conv_state_bytes();
+	test_fit_physical_kv_token_rows();
 	return 0;
 }

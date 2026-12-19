@@ -145,11 +145,33 @@ uint32_t align_down_block(uint32_t tokens)
 	return (tokens / kKvBlockSize) * kKvBlockSize;
 }
 
+void split_kv_fixed_and_per_ctx(uint32_t slots, uint64_t kv_per_tok, uint32_t kv_pool_tokens,
+                                uint64_t extra_kv_per_ctx, uint64_t &out_fixed_kv,
+                                uint64_t &out_var_kv_per_ctx)
+{
+	if (kv_pool_tokens > 0u) {
+		out_fixed_kv = fit_physical_kv_token_rows(0u, slots, kv_pool_tokens) * kv_per_tok;
+		out_var_kv_per_ctx = extra_kv_per_ctx;
+	} else {
+		const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
+		out_fixed_kv = 0u;
+		out_var_kv_per_ctx = eff_slots * kv_per_tok + extra_kv_per_ctx;
+	}
+}
+
+uint64_t total_kv_bytes_for_ctx(uint32_t ctx_len, uint32_t slots, uint64_t kv_per_tok,
+                                uint32_t kv_pool_tokens, uint64_t extra_kv_per_ctx = 0u)
+{
+	return fit_physical_kv_token_rows(ctx_len, slots, kv_pool_tokens) * kv_per_tok +
+	       static_cast<uint64_t>(ctx_len) * extra_kv_per_ctx;
+}
+
 /* Estimate total KV + recurrent state bytes for `ctx_len` tokens and `slots` batch slots. */
-uint64_t estimate_state_bytes(const ModelFootprint &fp, uint32_t ctx_len, uint32_t slots)
+uint64_t estimate_state_bytes(const ModelFootprint &fp, uint32_t ctx_len, uint32_t slots,
+                              uint32_t kv_pool_tokens = 0u)
 {
 	const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
-	const uint64_t kv_tokens = eff_slots * static_cast<uint64_t>(ctx_len);
+	const uint64_t kv_tokens = fit_physical_kv_token_rows(ctx_len, slots, kv_pool_tokens);
 	const uint64_t kv_bytes  = kv_tokens * fp.kv_bytes_per_token;
 	const uint64_t rec_bytes = (eff_slots + 1ull) * fp.recurrent_state_per_slot;
 	return kv_bytes + rec_bytes;
@@ -159,27 +181,27 @@ uint64_t estimate_state_bytes(const ModelFootprint &fp, uint32_t ctx_len, uint32
  * Resolve context length against remaining `headroom` for KV bytes given per-token KV cost: `slots` slots of
  * `kv_bytes_per_token_on_device` plus `extra_kv_bytes_per_ctx_token` that does not scale with slots (a drafter).
  */
-bool size_context_for_headroom(const ModelFootprint &fp,
-			       uint32_t requested_ctx,
-			       uint32_t slots,
-			       uint64_t total_budget,
-			       uint64_t fixed_non_kv_bytes,
-			       uint64_t kv_bytes_per_token_on_device,
-			       uint32_t &out_ctx,
-			       uint64_t &out_total_bytes,
-			       uint64_t extra_kv_bytes_per_ctx_token = 0u)
+bool size_context_for_headroom(const ModelFootprint &fp, uint32_t requested_ctx, uint32_t slots,
+                               uint64_t total_budget, uint64_t fixed_non_kv_bytes,
+                               uint64_t kv_bytes_per_token_on_device, uint32_t &out_ctx,
+                               uint64_t &out_total_bytes,
+                               uint64_t extra_kv_bytes_per_ctx_token = 0u,
+                               uint32_t kv_pool_tokens = 0u)
 {
 	if (fixed_non_kv_bytes > total_budget)
 		return false;
 	const uint64_t avail_for_kv = total_budget - fixed_non_kv_bytes;
-	const uint64_t eff_slots    = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
-	const uint64_t per_ctx_tok  = eff_slots * kv_bytes_per_token_on_device + extra_kv_bytes_per_ctx_token;
+	uint64_t fixed_pool_kv = 0u, per_ctx_tok = 0u;
+	split_kv_fixed_and_per_ctx(slots, kv_bytes_per_token_on_device, kv_pool_tokens,
+	                           extra_kv_bytes_per_ctx_token, fixed_pool_kv, per_ctx_tok);
 
 	if (requested_ctx > 0u) {
 		const uint32_t clamped = (fp.max_model_context > 0u && requested_ctx > fp.max_model_context)
 						 ? fp.max_model_context
 						 : requested_ctx;
-		const uint64_t need_kv = static_cast<uint64_t>(clamped) * per_ctx_tok;
+		const uint64_t need_kv =
+			total_kv_bytes_for_ctx(clamped, slots, kv_bytes_per_token_on_device,
+		                               kv_pool_tokens, extra_kv_bytes_per_ctx_token);
 		if (need_kv > avail_for_kv)
 			return false;
 		out_ctx         = clamped;
@@ -188,12 +210,15 @@ bool size_context_for_headroom(const ModelFootprint &fp,
 	}
 
 	const uint32_t cap = effective_auto_cap(fp);
+	if (fixed_pool_kv > avail_for_kv)
+		return false;
+	const uint64_t avail_var_kv = avail_for_kv - fixed_pool_kv;
 	if (per_ctx_tok == 0u) {
 		out_ctx         = cap;
-		out_total_bytes = fixed_non_kv_bytes;
+		out_total_bytes = fixed_non_kv_bytes + fixed_pool_kv;
 		return true;
 	}
-	const uint64_t max_tok = avail_for_kv / per_ctx_tok;
+	const uint64_t max_tok = avail_var_kv / per_ctx_tok;
 	const uint32_t min_ctx = std::min(kMinAutoContext, cap);
 	if (max_tok < min_ctx)
 		return false;
@@ -202,7 +227,8 @@ bool size_context_for_headroom(const ModelFootprint &fp,
 	if (chosen < min_ctx)
 		chosen = min_ctx;
 	out_ctx         = chosen;
-	out_total_bytes = fixed_non_kv_bytes + static_cast<uint64_t>(chosen) * per_ctx_tok;
+	out_total_bytes =
+		fixed_non_kv_bytes + fixed_pool_kv + static_cast<uint64_t>(chosen) * per_ctx_tok;
 	return true;
 }
 
@@ -277,7 +303,8 @@ bool try_single_device(const ModelFootprint &fp,
 	uint32_t ctx = 0u;
 	uint64_t total = 0u;
 	if (!size_context_for_headroom(fp, req.requested_context_len, slots, budget, fixed,
-	                               kv_per_tok, ctx, total, extra_kv_bytes_per_token)) {
+	                               kv_per_tok, ctx, total, extra_kv_bytes_per_token,
+	                               req.kv_pool_tokens)) {
 		return false;
 	}
 
@@ -354,8 +381,8 @@ bool try_expert_split(const ModelFootprint &fp,
 			resolve_partition_state_terms(fp, 0u, fp.n_layers, target_ctx,
 			                              req.prefill_chunk, slots, state_fixed_cal,
 			                              kv_per_tok_cal, /*exact_ctx=*/true);
-			const uint64_t kv_need = static_cast<uint64_t>(target_ctx) *
-			                         static_cast<uint64_t>(slots) * kv_per_tok_cal;
+			const uint64_t kv_need = total_kv_bytes_for_ctx(
+				target_ctx, slots, kv_per_tok_cal, req.kv_pool_tokens);
 			const uint64_t first_non_exp = fp.shared_trunk_bytes + state_fixed_cal +
 			                               fp.runtime_overhead_bytes + kv_need;
 			const uint64_t first_exp_cap = sat_sub(avail_first, first_non_exp);
@@ -411,7 +438,8 @@ bool try_expert_split(const ModelFootprint &fp,
 	uint32_t ctx = 0u;
 	uint64_t first_total = 0u;
 	if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first,
-	                               first_fixed, kv_per_tok, ctx, first_total)) {
+	                               first_fixed, kv_per_tok, ctx, first_total, 0u,
+	                               req.kv_pool_tokens)) {
 		return false;
 	}
 
@@ -498,19 +526,21 @@ bool try_layer_split(const ModelFootprint &fp,
 
 		uint32_t ctx_1 = 0u, ctx_2 = 0u;
 		uint64_t tot_1 = 0u, tot_2 = 0u;
-		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first, fixed_first,
-					       kv_per_tok_first, ctx_1, tot_1))
+		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first,
+		                               fixed_first, kv_per_tok_first, ctx_1, tot_1, 0u,
+		                               req.kv_pool_tokens))
 			continue;
-		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_second, fixed_second,
-					       kv_per_tok_second, ctx_2, tot_2))
+		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_second,
+		                               fixed_second, kv_per_tok_second, ctx_2, tot_2, 0u,
+		                               req.kv_pool_tokens))
 			continue;
 
 		const uint32_t ctx = std::min(ctx_1, ctx_2);
-		const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
-		uint64_t adj_1 =
-			fixed_first + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_first;
+		uint64_t adj_1 = fixed_first + total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_first,
+		                                                      req.kv_pool_tokens);
 		uint64_t adj_2 =
-			fixed_second + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_second;
+			fixed_second +
+			total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_second, req.kv_pool_tokens);
 		if (fp.has_state_cfg && !exact_ctx && ctx != sizing_ctx) {
 			uint64_t f1 = 0u, k1 = 0u, f2 = 0u, k2 = 0u;
 			resolve_partition_state_terms(fp, 0u, s, ctx, req.prefill_chunk, slots, f1,
@@ -518,9 +548,9 @@ bool try_layer_split(const ModelFootprint &fp,
 			resolve_partition_state_terms(fp, s, fp.n_layers, ctx, req.prefill_chunk,
 			                              slots, f2, k2, /*exact_ctx=*/true);
 			adj_1 = embed_est + prefix_w + f1 + per_dev_overhead +
-			        static_cast<uint64_t>(ctx) * eff_slots * k1;
+			        total_kv_bytes_for_ctx(ctx, slots, k1, req.kv_pool_tokens);
 			adj_2 = head_est + suffix_w + f2 + per_dev_overhead +
-			        static_cast<uint64_t>(ctx) * eff_slots * k2;
+			        total_kv_bytes_for_ctx(ctx, slots, k2, req.kv_pool_tokens);
 		}
 
 		/* Prefer the largest context; break ties by calibrated bandwidth share when available, else maximize first GPU layers. */
@@ -648,17 +678,19 @@ bool try_prefill_accel(const ModelFootprint &fp, const FitRequest &req, uint64_t
 		uint64_t tot_1 = 0u;
 		if (!size_context_for_headroom(fp, req.requested_context_len, /*slots=*/1u,
 		                               avail_first_eff, fixed_first, kv_per_tok_first,
-		                               ctx_1, tot_1))
+		                               ctx_1, tot_1, 0u, req.kv_pool_tokens))
 			continue;
 
 		const uint32_t ctx = std::min(ctx_1, p_dec.resolved_context_len);
-		uint64_t adj_1 = fixed_first + static_cast<uint64_t>(ctx) * kv_per_tok_first;
+		uint64_t adj_1 =
+			fixed_first + total_kv_bytes_for_ctx(ctx, /*slots=*/1u, kv_per_tok_first,
+		                                             req.kv_pool_tokens);
 		if (fp.has_state_cfg && !exact_ctx && ctx != sizing_ctx) {
 			uint64_t f1 = 0u, k1 = 0u;
 			resolve_partition_state_terms(fp, 0u, s, ctx, req.prefill_chunk,
 			                              /*slots=*/1u, f1, k1, /*exact_ctx=*/true);
 			adj_1 = embed_est + prefix_w + f1 + per_dev_overhead +
-			        static_cast<uint64_t>(ctx) * k1;
+			        total_kv_bytes_for_ctx(ctx, /*slots=*/1u, k1, req.kv_pool_tokens);
 		}
 		if (ctx > best_ctx || (ctx == best_ctx && s > best_split)) {
 			best_ctx = ctx;
@@ -998,11 +1030,14 @@ bool try_single_device_cached(const ModelFootprint &fp, const FitRequest &req, F
 	const uint64_t non_exp_fixed =
 		fp.shared_trunk_bytes + extra_fixed_bytes + state_fixed + fp.runtime_overhead_bytes;
 	const uint64_t per_slot = per_slot_expert_bytes(fp.routed_expert_bytes, fp.n_experts);
-	const uint64_t per_ctx_tok = eff_slots * kv_per_tok + extra_kv_bytes_per_token;
+	uint64_t fixed_kv = 0u, per_ctx_tok = 0u;
+	split_kv_fixed_and_per_ctx(slots, kv_per_tok, req.kv_pool_tokens, extra_kv_bytes_per_token,
+	                           fixed_kv, per_ctx_tok);
+	(void)eff_slots;
 
 	uint32_t s = 0u;
-	if (!solve_device_cache_slots(fp, req, budget, non_exp_fixed, per_ctx_tok, fp.n_experts,
-	                              per_slot, s))
+	if (!solve_device_cache_slots(fp, req, budget, non_exp_fixed + fixed_kv, per_ctx_tok,
+	                              fp.n_experts, per_slot, s))
 		return false;
 
 	const bool cached = (s < fp.n_experts);
@@ -1012,7 +1047,7 @@ bool try_single_device_cached(const ModelFootprint &fp, const FitRequest &req, F
 	uint64_t total = 0u;
 	if (!size_context_for_headroom(fp, req.requested_context_len, slots, budget,
 	                               non_exp_fixed + exp_bytes, kv_per_tok, ctx, total,
-	                               extra_kv_bytes_per_token))
+	                               extra_kv_bytes_per_token, req.kv_pool_tokens))
 		return false;
 
 	out = FitPlan{};
@@ -1072,7 +1107,8 @@ bool try_expert_split_cached(const ModelFootprint &fp, const FitRequest &req, ui
 	                                            ? fp.max_model_context
 	                                            : req.requested_context_len)
 	                                 : std::min(kMinAutoContext, effective_auto_cap(fp));
-	const uint64_t min_kv = static_cast<uint64_t>(min_ctx) * eff_slots * kv_per_tok;
+	const uint64_t min_kv =
+		total_kv_bytes_for_ctx(min_ctx, slots, kv_per_tok, req.kv_pool_tokens);
 	if (first_non_exp + min_kv >= avail_first)
 		return false;
 
@@ -1095,10 +1131,14 @@ bool try_expert_split_cached(const ModelFootprint &fp, const FitRequest &req, ui
 	}
 	const uint32_t first_exps = fp.n_experts - sec_exps;
 	const uint64_t per_slot = per_slot_expert_bytes(fp.routed_expert_bytes, fp.n_experts);
+	uint64_t first_fixed_kv = 0u, first_var_kv = 0u;
+	split_kv_fixed_and_per_ctx(slots, kv_per_tok, req.kv_pool_tokens, 0u, first_fixed_kv,
+	                           first_var_kv);
+	(void)eff_slots;
 
 	uint32_t s_first = 0u, s_second = 0u;
-	if (!solve_device_cache_slots(fp, req, avail_first, first_non_exp, eff_slots * kv_per_tok,
-	                              first_exps, per_slot, s_first))
+	if (!solve_device_cache_slots(fp, req, avail_first, first_non_exp + first_fixed_kv,
+	                              first_var_kv, first_exps, per_slot, s_first))
 		return false;
 	if (!solve_device_cache_slots(fp, req, avail_second, second_overhead, 0u, sec_exps,
 	                              per_slot, s_second))
@@ -1124,7 +1164,7 @@ bool try_expert_split_cached(const ModelFootprint &fp, const FitRequest &req, ui
 	uint64_t first_total = 0u;
 	if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first,
 	                               first_non_exp + first_exp_bytes, kv_per_tok, ctx,
-	                               first_total))
+	                               first_total, 0u, req.kv_pool_tokens))
 		return false;
 
 	out = FitPlan{};
@@ -1220,14 +1260,18 @@ bool try_layer_split_cached(const ModelFootprint &fp, const FitRequest &req, uin
 		const uint64_t non_exp_2 =
 			head_est + non_exp_layer_2 + state_second + per_dev_overhead;
 
+		uint64_t fkv_1 = 0u, vkv_1 = 0u, fkv_2 = 0u, vkv_2 = 0u;
+		split_kv_fixed_and_per_ctx(slots, kv_per_tok_first, req.kv_pool_tokens, 0u, fkv_1,
+		                           vkv_1);
+		split_kv_fixed_and_per_ctx(slots, kv_per_tok_second, req.kv_pool_tokens, 0u, fkv_2,
+		                           vkv_2);
+		(void)eff_slots;
 		uint32_t s1 = 0u, s2 = 0u;
-		if (!solve_device_cache_slots(fp, req, avail_first, non_exp_1,
-		                              eff_slots * kv_per_tok_first, fp.n_experts,
-		                              per_slot_1, s1))
+		if (!solve_device_cache_slots(fp, req, avail_first, non_exp_1 + fkv_1, vkv_1,
+		                              fp.n_experts, per_slot_1, s1))
 			continue;
-		if (!solve_device_cache_slots(fp, req, avail_second, non_exp_2,
-		                              eff_slots * kv_per_tok_second, fp.n_experts,
-		                              per_slot_2, s2))
+		if (!solve_device_cache_slots(fp, req, avail_second, non_exp_2 + fkv_2, vkv_2,
+		                              fp.n_experts, per_slot_2, s2))
 			continue;
 
 		const uint32_t s_uniform = std::min(s1, s2);
@@ -1243,17 +1287,21 @@ bool try_layer_split_cached(const ModelFootprint &fp, const FitRequest &req, uin
 		uint32_t ctx_1 = 0u, ctx_2 = 0u;
 		uint64_t tot_1 = 0u, tot_2 = 0u;
 		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first,
-		                               non_exp_1 + exp_1, kv_per_tok_first, ctx_1, tot_1))
+		                               non_exp_1 + exp_1, kv_per_tok_first, ctx_1, tot_1,
+		                               0u, req.kv_pool_tokens))
 			continue;
 		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_second,
-		                               non_exp_2 + exp_2, kv_per_tok_second, ctx_2, tot_2))
+		                               non_exp_2 + exp_2, kv_per_tok_second, ctx_2, tot_2,
+		                               0u, req.kv_pool_tokens))
 			continue;
 
 		const uint32_t ctx = std::min(ctx_1, ctx_2);
-		uint64_t adj_1 = non_exp_1 + exp_1 +
-		                 static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_first;
-		uint64_t adj_2 = non_exp_2 + exp_2 +
-		                 static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_second;
+		uint64_t adj_1 =
+			non_exp_1 + exp_1 +
+			total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_first, req.kv_pool_tokens);
+		uint64_t adj_2 =
+			non_exp_2 + exp_2 +
+			total_kv_bytes_for_ctx(ctx, slots, kv_per_tok_second, req.kv_pool_tokens);
 		if (fp.has_state_cfg && !exact_ctx && ctx != sizing_ctx) {
 			uint64_t f1 = 0u, k1 = 0u, f2 = 0u, k2 = 0u;
 			resolve_partition_state_terms(fp, 0u, split, ctx, req.prefill_chunk, slots,
@@ -1262,9 +1310,9 @@ bool try_layer_split_cached(const ModelFootprint &fp, const FitRequest &req, uin
 			                              req.prefill_chunk, slots, f2, k2,
 			                              /*exact_ctx=*/true);
 			adj_1 = embed_est + non_exp_layer_1 + f1 + per_dev_overhead + exp_1 +
-			        static_cast<uint64_t>(ctx) * eff_slots * k1;
+			        total_kv_bytes_for_ctx(ctx, slots, k1, req.kv_pool_tokens);
 			adj_2 = head_est + non_exp_layer_2 + f2 + per_dev_overhead + exp_2 +
-			        static_cast<uint64_t>(ctx) * eff_slots * k2;
+			        total_kv_bytes_for_ctx(ctx, slots, k2, req.kv_pool_tokens);
 		}
 
 		/* Prefer highest cache slot count (best hit rate), then largest context, then split balance. */
@@ -1315,7 +1363,8 @@ std::string build_moe_cache_floor_diagnostic(const ModelFootprint &fp, const Fit
 		req.requested_context_len > 0u ? req.requested_context_len : kMinAutoContext;
 	const uint64_t min_need =
 		fp.shared_trunk_bytes + static_cast<uint64_t>(min_slots) * per_slot +
-		estimate_state_bytes(fp, req_ctx, req.max_batch_size) + fp.runtime_overhead_bytes;
+		estimate_state_bytes(fp, req_ctx, req.max_batch_size, req.kv_pool_tokens) +
+		fp.runtime_overhead_bytes;
 	std::ostringstream os;
 	os << "minimum MoE cached footprint (" << min_slots << "/" << fp.n_experts
 	   << " slots = " << fmt_gib(static_cast<uint64_t>(min_slots) * per_slot)
@@ -1487,14 +1536,13 @@ uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 			seq * static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 256u)) * 32ull;
 		return 128ull * kMiB + act_scratch;
 	}
-	const uint64_t act_scratch = static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 1024u)) * 128ull * 64ull;
-	const uint64_t par_norm_scratch =
-		cfg.parallel_attn_ffn
-			? (static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 1024u)) * 2048ull *
-	                   sizeof(float))
-			: 0ull;
+	EngineOptions opts{};
+	const uint32_t ctx_len =
+		cfg.max_seq_len > 0u ? std::min(cfg.max_seq_len, kDefaultAutoContextCap) : 4096u;
+	const uint64_t scratch = estimate_partition_scratch_bytes(cfg, opts, /*experts_only=*/false,
+	                                                          /*has_head=*/true, ctx_len);
 	const uint64_t snac_scratch = (cfg.arch == ArchKind::OrpheusTts) ? (8ull * kMiB) : 0ull;
-	return 512ull * kMiB + act_scratch + par_norm_scratch + snac_scratch;
+	return scratch + snac_scratch;
 }
 
 int open_drafter_store(const std::string &path,
@@ -1972,6 +2020,14 @@ int inspect_mmproj_vision_bytes(const std::string &mmproj_path, uint64_t &out_by
 	return 0;
 }
 
+void apply_mmproj_footprint(ModelFootprint &fp, uint64_t external_vision_bytes)
+{
+	if (external_vision_bytes == 0u)
+		return;
+	fp.vision_bytes = external_vision_bytes;
+	fp.has_vision = true;
+}
+
 int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, std::string *err)
 {
 	if (mmproj_path.empty())
@@ -1980,8 +2036,7 @@ int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, s
 	const int rc = inspect_mmproj_vision_bytes(mmproj_path, bytes, err);
 	if (rc != 0)
 		return rc;
-	fp.vision_bytes = bytes;
-	fp.has_vision   = true;
+	apply_mmproj_footprint(fp, bytes);
 	return 0;
 }
 
@@ -2435,9 +2490,10 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfi
 	}
 
 	const uint32_t req_ctx = req.requested_context_len > 0u ? req.requested_context_len : kMinAutoContext;
-	const uint64_t est_need = fp.total_weight_bytes +
-	                          estimate_state_bytes(fp, req_ctx, req.max_batch_size) +
-	                          fp.runtime_overhead_bytes + audio_vlm_auto_bytes;
+	const uint64_t est_need =
+		fp.total_weight_bytes +
+		estimate_state_bytes(fp, req_ctx, req.max_batch_size, req.kv_pool_tokens) +
+		fp.runtime_overhead_bytes + audio_vlm_auto_bytes;
 	std::ostringstream msg;
 	msg << auto_policy_name(req.policy) << ": model needs ~" << fmt_gib(est_need) << " ("
 	    << fmt_gib(fp.total_weight_bytes) << " weights";
@@ -2524,6 +2580,8 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.max_batch_size = std::clamp(o.max_batch_size, 1u, kMaxBatchSlots);
 	out.kv_type_k             = o.kv_type_k;
 	out.kv_type_v             = o.kv_type_v;
+	out.kv_pool_tokens = o.kv_pool_tokens;
+	out.kv_pool_grow = o.kv_pool_grow;
 	out.hip_vram_budget_gb = o.hip_vram_budget_gb;
 	out.metal_vram_budget_gb = o.metal_vram_budget_gb;
 	out.vision_gpu = o.vision_gpu;
