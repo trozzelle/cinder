@@ -408,6 +408,22 @@ int http_post_raw(const std::string &url, const std::string &content_type,
 	return http_roundtrip_buffered("POST", url, "*/*", content_type, &raw_body, opts, out, err);
 }
 
+bool is_sse_content_type(std::string_view content_type)
+{
+	const size_t semi = content_type.find(';');
+	std::string_view media =
+		(semi == std::string_view::npos) ? content_type : content_type.substr(0u, semi);
+	while (!media.empty() && (media.front() == ' ' || media.front() == '\t' ||
+	                          media.front() == '\r' || media.front() == '\n')) {
+		media.remove_prefix(1u);
+	}
+	while (!media.empty() && (media.back() == ' ' || media.back() == '\t' ||
+	                          media.back() == '\r' || media.back() == '\n')) {
+		media.remove_suffix(1u);
+	}
+	return lower_ascii(media) == "text/event-stream";
+}
+
 int http_post_stream(const std::string &url, const std::string &content_type,
                      const std::string &request_body, const HttpRequestOptions &opts,
                      HttpStreamResult &out,
@@ -451,7 +467,10 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 
 	http::HttpResponseHead hdrs;
 	std::string leftover;
-	rc = http::read_http_response_head(sock.fd, leftover, hdrs, remaining_ms(dl),
+	const int head_timeout_ms = opts.inactivity_timeout
+	                                    ? remaining_ms(make_deadline(opts.timeout_ms, 300000))
+	                                    : remaining_ms(dl);
+	rc = http::read_http_response_head(sock.fd, leftover, hdrs, head_timeout_ms,
 	                                   opts.cancel_flag, err);
 	if (rc != 0) {
 		if (send_rc != 0) {
@@ -542,8 +561,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		return -EIO;
 	}
 
-	const bool is_sse_ct =
-		lower_ascii(out.content_type).find("text/event-stream") != std::string::npos;
+	const bool is_sse_ct = is_sse_content_type(out.content_type);
 	const bool sse_mode = (on_sse_event && (is_sse_ct || !on_body_chunk));
 	const bool bypass_max_bytes = opts.sse_unbounded && is_sse_ct && sse_mode;
 	const size_t max_bytes = (!bypass_max_bytes && opts.max_response_bytes > 0u)
@@ -557,7 +575,8 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 	http::SseFrameParser sse;
 	http::IncrementalChunkDecoder chunked;
 	size_t content_read = 0u;
-	constexpr size_t kMaxSseLineBytes = 1024u * 1024u;
+	const size_t max_sse_bytes =
+		(opts.max_sse_event_bytes > 0u) ? opts.max_sse_event_bytes : (1024u * 1024u);
 	size_t cur_line_bytes = 0u;
 	bool saw_done = false;
 	bool stopped_by_callback = false;
@@ -567,7 +586,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		for (char c : sv) {
 			if (c == '\n' || c == '\r') {
 				cur_line_bytes = 0u;
-			} else if (++cur_line_bytes > kMaxSseLineBytes) {
+			} else if (++cur_line_bytes > max_sse_bytes) {
 				overflowed = true;
 				return false;
 			}
@@ -575,7 +594,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		return true;
 	};
 	auto dispatch_sse = [&](const http::SseEvent &ev) -> bool {
-		if (ev.data.size() > kMaxSseLineBytes) {
+		if (ev.data.size() > max_sse_bytes) {
 			overflowed = true;
 			return false;
 		}
@@ -593,12 +612,12 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		if (sse_mode) {
 			if (!decoded.empty() && !saw_done && !stopped_by_callback) {
 				if (!check_line_budget(decoded)) {
-					set_err(err, "SSE event line exceeds 1 MiB limit");
+					set_err(err, "SSE event exceeds configured size limit");
 					return -EPROTO;
 				}
 				sse.feed(decoded, dispatch_sse);
-				if (overflowed || sse.pending_bytes() > kMaxSseLineBytes) {
-					set_err(err, "SSE event line exceeds 1 MiB limit");
+				if (overflowed || sse.pending_bytes() > max_sse_bytes) {
+					set_err(err, "SSE event exceeds configured size limit");
 					return -EPROTO;
 				}
 			}
@@ -662,7 +681,9 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 
 	char buf[16384];
 	while (!stream_complete && !stopped_by_callback) {
-		const int pr = poll_fd_until(sock.fd, POLLIN, dl, opts.cancel_flag, err);
+		const DeadlineSpec recv_dl =
+			opts.inactivity_timeout ? make_deadline(opts.timeout_ms, 300000) : dl;
+		const int pr = poll_fd_until(sock.fd, POLLIN, recv_dl, opts.cancel_flag, err);
 		if (pr != 0)
 			return pr;
 		const ssize_t n = ::recv(sock.fd, buf, sizeof(buf), 0);

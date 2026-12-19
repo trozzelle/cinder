@@ -2653,36 +2653,71 @@ void test_speak_write_all_fd_eintr_cancel()
 		}
 	};
 
-	/* 1. EINTR with cancel_flag set returns -ECANCELED immediately. */
+	auto prefill_pipe = [](int write_fd) -> size_t {
+		const int fl = ::fcntl(write_fd, F_GETFL, 0);
+		assert(fl >= 0);
+		assert(::fcntl(write_fd, F_SETFL, fl | O_NONBLOCK) == 0);
+		char fill[4096];
+		std::memset(fill, 'p', sizeof(fill));
+		size_t filled = 0u;
+		for (;;) {
+			const ssize_t w = ::write(write_fd, fill, sizeof(fill));
+			if (w > 0) {
+				filled += static_cast<size_t>(w);
+				continue;
+			}
+			assert(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+			break;
+		}
+		assert(::fcntl(write_fd, F_SETFL, fl) == 0);
+		return filled;
+	};
+
+	/* 1. EINTR on a full pipe with cancel_flag set returns -ECANCELED immediately. */
 	{
 		int fds[2]{-1, -1};
 		assert(::pipe(fds) == 0);
+		(void)prefill_pipe(fds[1]);
 		g_test_speak_eintr_cancel = 0;
 		SigGuard sg(on_test_speak_sigusr1);
 
-		const std::string payload(1024u * 1024u, 'a');
+		const std::string payload(64u, 'a');
 		const pthread_t writer_tid = ::pthread_self();
+		std::atomic<bool> writer_done{false};
+		std::atomic<int> read_fd{fds[0]};
 		std::thread killer([&]() {
 			::usleep(30000);
 			(void)::pthread_kill(writer_tid, SIGUSR1);
+			/* Bounded escape: close read end if signal somehow raced before write(). */
+			for (int i = 0; i < 100 && !writer_done.load(); ++i)
+				::usleep(10000);
+			if (!writer_done.load()) {
+				const int fd = read_fd.exchange(-1);
+				if (fd >= 0)
+					::close(fd);
+			}
 		});
 		const int rc = cinder::cli::write_all_fd(fds[1], payload.data(), payload.size(),
 		                                         &g_test_speak_eintr_cancel);
+		writer_done.store(true);
 		killer.join();
-		::close(fds[0]);
+		const int rem_rfd = read_fd.exchange(-1);
+		if (rem_rfd >= 0)
+			::close(rem_rfd);
 		::close(fds[1]);
 		assert(rc == -ECANCELED);
 		assert(g_test_speak_eintr_cancel == 1);
 	}
 
-	/* 2. EINTR with cancel_flag == 0 retries and completes once reader drains pipe. */
+	/* 2. EINTR on a full pipe with cancel_flag == 0 retries and completes once reader drains. */
 	{
 		int fds[2]{-1, -1};
 		assert(::pipe(fds) == 0);
+		const size_t prefilled = prefill_pipe(fds[1]);
 		volatile sig_atomic_t cancel_zero = 0;
 		SigGuard sg(on_test_speak_sigusr1_noop);
 
-		const std::string payload(256u * 1024u, 'b');
+		const std::string payload(64u * 1024u, 'b');
 		const pthread_t writer_tid = ::pthread_self();
 		std::string drained;
 		std::thread drainer([&]() {
@@ -2705,7 +2740,8 @@ void test_speak_write_all_fd_eintr_cancel()
 		drainer.join();
 		::close(fds[0]);
 		assert(rc == 0);
-		assert(drained == payload);
+		assert(drained.size() == prefilled + payload.size());
+		assert(drained.substr(prefilled) == payload);
 	}
 
 	std::printf("[PASS] test_speak_write_all_fd_eintr_cancel\n");

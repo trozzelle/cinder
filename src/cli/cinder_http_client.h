@@ -29,7 +29,15 @@ struct HttpRequestOptions {
 	bool require_sse_done = true;
 	bool sse_unbounded =
 		false; /* when true, lift max_response_bytes only for text/event-stream */
+	/* When true, timeout_ms applies per receive/wait step (inactivity) instead of one
+	 * fixed total deadline across long-running streams. */
+	bool inactivity_timeout = false;
+	/* Max buffered bytes per SSE line/event payload (0 = default 1 MiB). */
+	size_t max_sse_event_bytes = 1024u * 1024u;
 };
+
+/* True iff the normalized media type (parameters stripped, ASCII-lowercased) is text/event-stream. */
+bool is_sse_content_type(std::string_view content_type);
 
 struct HttpResponse {
 	int         status = 0;

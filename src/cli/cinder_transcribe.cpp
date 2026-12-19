@@ -95,14 +95,6 @@ std::string sanitize_filename(std::string_view raw)
 
 constexpr size_t kMaxResponseBodyBytes = 64u * 1024u * 1024u;
 
-std::string lower_ascii(std::string_view s)
-{
-	std::string out(s);
-	for (char &c : out)
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	return out;
-}
-
 bool has_unsafe_header_bytes(std::string_view s)
 {
 	for (char c : s) {
@@ -332,9 +324,11 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 
 	HttpRequestOptions hopts;
 	hopts.timeout_ms = 600000;
+	hopts.inactivity_timeout = true;
 	hopts.bearer_token = api_key;
 	hopts.cancel_flag = &g_transcribe_cancel;
 	hopts.max_response_bytes = kMaxResponseBodyBytes;
+	hopts.max_sse_event_bytes = kMaxResponseBodyBytes;
 	hopts.sse_unbounded = opts.stream;
 	hopts.require_sse_done = false;
 
@@ -368,8 +362,7 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 		return 1;
 	}
 
-	const bool is_sse =
-		lower_ascii(res.content_type).find("text/event-stream") != std::string::npos;
+	const bool is_sse = is_sse_content_type(res.content_type);
 	if (is_sse && !sse_saw_done && !res.sse_saw_done) {
 		std::fprintf(stderr,
 		             "cinder transcribe: SSE stream ended without completion marker\n");

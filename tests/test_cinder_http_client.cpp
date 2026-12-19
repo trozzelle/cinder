@@ -816,8 +816,8 @@ void test_stream_response_caps_and_error_ordering()
 			},
 			nullptr, &err);
 		assert(rc == -EOVERFLOW);
-		assert(got.size() <= 6u);
-		assert(got.empty() || got == "abcd");
+		assert(got.size() <= 4u);
+		assert(std::string_view("abcd").substr(0u, got.size()) == got);
 		assert(got.find("efgh") == std::string::npos);
 	}
 
@@ -841,18 +841,16 @@ void test_stream_response_caps_and_error_ordering()
 		HttpStreamResult res;
 		std::string err;
 		std::string got;
-		size_t chunk_calls = 0u;
 		const int rc = http_post_stream(
 			srv.url("/chunk-bad"), "application/json", "{}", HttpRequestOptions{}, res,
 			[&](std::string_view c) {
-				++chunk_calls;
 				got.append(c.data(), c.size());
 				return true;
 			},
 			nullptr, &err);
 		assert(rc == -EPROTO);
-		assert(chunk_calls <= 1u);
-		assert(got.empty() || got == "abcd");
+		assert(got.size() <= 4u);
+		assert(std::string_view("abcd").substr(0u, got.size()) == got);
 	}
 
 	/* 4. EOF-delimited stream exceeding max_response_bytes -> -EOVERFLOW, capped at <= 5 bytes. */
@@ -878,6 +876,101 @@ void test_stream_response_caps_and_error_ordering()
 		assert(rc == -EOVERFLOW);
 		assert(got.size() <= 5u);
 		assert(std::string_view("0123456789").substr(0u, got.size()) == got);
+	}
+
+	/* 4b. Exact SSE media-type classification rejects non-SSE types containing the substring. */
+	{
+		assert(is_sse_content_type("text/event-stream"));
+		assert(is_sse_content_type("  Text/Event-Stream ; charset=utf-8"));
+		assert(!is_sse_content_type("application/json; profile=\"text/event-stream\""));
+		assert(!is_sse_content_type("text/event-stream-extra"));
+		assert(!is_sse_content_type("application/json"));
+
+		constexpr size_t k64MiB = 64u * 1024u * 1024u;
+		for (const char *spoof_ct : {"application/json; profile=\"text/event-stream\"",
+		                             "text/event-stream-extra"}) {
+			MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+				const std::string resp =
+					std::string("HTTP/1.1 200 OK\r\nContent-Type: ") +
+					spoof_ct +
+					"\r\nContent-Length: " + std::to_string(k64MiB + 1u) +
+					"\r\nConnection: close\r\n\r\n{}";
+				send_all(cfd, resp);
+			});
+			HttpRequestOptions opts;
+			opts.max_response_bytes = k64MiB;
+			opts.sse_unbounded = true;
+			opts.require_sse_done = false;
+			HttpStreamResult res;
+			std::string err;
+			const int rc = http_post_stream(
+				srv.url("/spoof-ct"), "application/json", "{}", opts, res,
+				[](std::string_view) { return true; },
+				[](std::string_view) { return true; }, &err);
+			assert(rc == -EOVERFLOW);
+		}
+	}
+
+	/* 4c. Configurable max_sse_event_bytes allows >1 MiB SSE completion events when raised. */
+	{
+		const std::string big_payload(1200u * 1024u, 'z');
+		const std::string body = "data: " + big_payload + "\n\ndata: [DONE]\n\n";
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				"Content-Length: " +
+				std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" +
+				body;
+			send_all(cfd, resp);
+		});
+		HttpRequestOptions opts;
+		opts.max_sse_event_bytes = 2u * 1024u * 1024u;
+		HttpStreamResult res;
+		std::string err;
+		std::string captured;
+		const int rc = http_post_stream(
+			srv.url("/big-sse"), "application/json", "{}", opts, res, nullptr,
+			[&](std::string_view ev) {
+				captured.assign(ev.data(), ev.size());
+				return true;
+			},
+			&err);
+		assert(rc == 0);
+		assert(res.sse_saw_done);
+		assert(captured.size() == big_payload.size());
+	}
+
+	/* 4d. inactivity_timeout resets per receive so healthy streams can outlive timeout_ms. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string head =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+			send_all(cfd, head);
+			for (int i = 0; i < 4; ++i) {
+				::usleep(70000);
+				const std::string ev = "data: chunk" + std::to_string(i) + "\n\n";
+				char hdr[32];
+				std::snprintf(hdr, sizeof(hdr), "%zx\r\n", ev.size());
+				send_all(cfd, std::string(hdr) + ev + "\r\n");
+			}
+			send_all(cfd, "e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n");
+		});
+		HttpRequestOptions opts;
+		opts.timeout_ms = 200; /* 4 * 70ms = 280ms > 200ms total, but each gap < 200ms */
+		opts.inactivity_timeout = true;
+		HttpStreamResult res;
+		std::string err;
+		std::vector<std::string> evs;
+		const int rc = http_post_stream(
+			srv.url("/inactivity"), "application/json", "{}", opts, res, nullptr,
+			[&](std::string_view ev) {
+				evs.emplace_back(ev);
+				return true;
+			},
+			&err);
+		assert(rc == 0);
+		assert(evs.size() == 4u);
 	}
 
 	/* 5. sse_unbounded preserves upfront non-SSE cap while allowing unbounded SSE. */

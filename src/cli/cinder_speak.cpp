@@ -368,6 +368,7 @@ int run_remote_speak(const SpeakCliOptions &opts)
 
 	HttpRequestOptions hopts;
 	hopts.timeout_ms = 600000;
+	hopts.inactivity_timeout = true;
 	hopts.bearer_token = api_key;
 	hopts.cancel_flag = &g_speak_cancel;
 	hopts.max_response_bytes = kMaxAudioResponseBytes;
