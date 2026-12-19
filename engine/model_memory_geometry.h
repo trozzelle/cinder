@@ -111,6 +111,8 @@ LayerStateBreakdown estimate_layer_state_breakdown(const ModelConfig &cfg, uint3
                                                    RecurrentStateFormat live_fmt,
                                                    bool include_paged_kv = true);
 
+uint64_t fit_physical_kv_token_rows(uint32_t ctx_len, uint32_t slots, uint32_t kv_pool_tokens);
+
 struct PartitionStateEstimate {
 	uint64_t kv_bytes_per_token = 0u;
 	uint64_t fixed_swa_ring_bytes = 0u; /* Across n_slots */

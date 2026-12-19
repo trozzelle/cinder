@@ -286,20 +286,38 @@ LayerStateBreakdown estimate_layer_state_breakdown(const ModelConfig &cfg, uint3
 	return out;
 }
 
+uint64_t fit_physical_kv_token_rows(uint32_t ctx_len, uint32_t slots, uint32_t kv_pool_tokens)
+{
+	const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
+	const uint64_t logical_rows = static_cast<uint64_t>(ctx_len) * eff_slots;
+	if (kv_pool_tokens == 0u)
+		return logical_rows;
+	const uint64_t blocks =
+		(static_cast<uint64_t>(kv_pool_tokens) + kKvBlockSize - 1ull) / kKvBlockSize;
+	return blocks * kKvBlockSize;
+}
+
 uint64_t PartitionStateEstimate::total_bytes(uint32_t ctx_len, uint32_t n_slots,
                                              uint32_t kv_pool_tokens) const
 {
 	uint64_t paged_kv_bytes = 0u;
 	if (kv_bytes_per_token > 0u) {
-		uint64_t num_blocks =
-			KvBlockPool::default_pool_blocks(n_slots, ctx_len, kv_pool_tokens);
-		if (num_blocks == 0u) {
-			const uint64_t per_slot_blks = KvBlockPool::blocks_for_tokens(ctx_len);
-			num_blocks = std::max<uint64_t>(1ull, static_cast<uint64_t>(n_slots) *
-			                                              per_slot_blks);
+		if (kv_pool_tokens > 0u) {
+			paged_kv_bytes =
+				fit_physical_kv_token_rows(ctx_len, n_slots, kv_pool_tokens) *
+				kv_bytes_per_token;
+		} else {
+			uint64_t num_blocks =
+				KvBlockPool::default_pool_blocks(n_slots, ctx_len, 0u);
+			if (num_blocks == 0u) {
+				const uint64_t per_slot_blks =
+					KvBlockPool::blocks_for_tokens(ctx_len);
+				num_blocks = std::max<uint64_t>(
+					1ull, static_cast<uint64_t>(n_slots) * per_slot_blks);
+			}
+			paged_kv_bytes = num_blocks * static_cast<uint64_t>(kKvBlockSize) *
+			                 kv_bytes_per_token;
 		}
-		paged_kv_bytes =
-			num_blocks * static_cast<uint64_t>(kKvBlockSize) * kv_bytes_per_token;
 	}
 	return paged_kv_bytes + fixed_swa_ring_bytes + indexer_bytes + recurrent_bytes;
 }
