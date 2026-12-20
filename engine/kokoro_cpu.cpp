@@ -15,7 +15,6 @@
 #include "hf_config.h"
 #include "quant_format.h"
 #include "safetensors_hf.h"
-#include "tts_backend.h"
 #include "weight_materializer.h"
 
 #include <algorithm>
@@ -278,8 +277,9 @@ int load_conv_3d(const ModelStore &store, const std::string &prefix, uint32_t d0
 {
 	const TensorView *tv_g = store.find_tensor(prefix + ".weight_g");
 	const TensorView *tv_v = store.find_tensor(prefix + ".weight_v");
-	const TensorView *tv_w = (!tv_g || !tv_v) ? store.find_tensor(prefix + ".weight") : nullptr;
-	const TensorView *shape_tv = tv_v ? tv_v : tv_w;
+	const bool has_wn = (tv_g != nullptr && tv_v != nullptr);
+	const TensorView *tv_w = has_wn ? nullptr : store.find_tensor(prefix + ".weight");
+	const TensorView *shape_tv = has_wn ? tv_v : tv_w;
 	if (!shape_tv) {
 		set_err(err, "missing Kokoro conv weights for " + prefix);
 		return -ENOENT;
@@ -302,7 +302,7 @@ int load_conv_3d(const ModelStore &store, const std::string &prefix, uint32_t d0
 	const uint32_t s1 = static_cast<uint32_t>(shape_tv->dims[1]);
 	const uint32_t s2 = static_cast<uint32_t>(shape_tv->dims[0]);
 	std::vector<float> raw_w;
-	if (tv_w) {
+	if (!has_wn) {
 		int rc = materialize_rows(store, *tv_w, static_cast<uint64_t>(d0) * s1, s2, raw_w,
 		                          err);
 		if (rc != 0)
@@ -388,23 +388,10 @@ int load_conv_t1d(const ModelStore &store, const std::string &prefix, uint32_t i
 	return 0;
 }
 
-struct BiLstmDirWeights {
-	uint32_t input_dim = 0u;
-	uint32_t hidden_dim = 0u;
-	std::vector<float> w_ih; /* [4*H, D] */
-	std::vector<float> w_hh; /* [4*H, H] */
-	std::vector<float> bias; /* [4*H] */
-};
-
-struct BiLstmWeights {
-	BiLstmDirWeights fwd;
-	BiLstmDirWeights bwd;
-};
-
 int load_bilstm(const ModelStore &store, const std::string &prefix, uint32_t input_dim,
-                uint32_t hidden_dim, bool is_mlx, BiLstmWeights &dst, std::string *err)
+                uint32_t hidden_dim, bool is_mlx, KokoroBiLstmWeights &dst, std::string *err)
 {
-	auto load_dir = [&](bool reverse, BiLstmDirWeights &dw) -> int {
+	auto load_dir = [&](bool reverse, KokoroBiLstmDirWeights &dw) -> int {
 		dw.input_dim = input_dim;
 		dw.hidden_dim = hidden_dim;
 		const uint32_t g4 = 4u * hidden_dim;
@@ -463,39 +450,11 @@ int load_bilstm(const ModelStore &store, const std::string &prefix, uint32_t inp
 	return load_dir(true, dst.bwd);
 }
 
-struct AdaLayerNormWeights {
-	TtsLinearF32 fc; /* [2*C, style_dim] + bias */
-	uint32_t dim = 0u;
-};
-
-struct AdainResBlkWeights {
-	AdaLayerNormWeights norm1; /* AdaIN1d */
-	AdaLayerNormWeights norm2; /* AdaIN1d */
-	TtsConv1dF32 conv1;
-	TtsConv1dF32 conv2;
-	TtsConv1dF32 conv1x1;
-	bool has_conv1x1 = false;
-	bool upsample = false;
-	TtsConvTranspose1dF32 pool; /* depthwise k=3, s=2, p=1, op=1 */
-	uint32_t dim_in = 0u;
-	uint32_t dim_out = 0u;
-};
-
-struct AdaINResBlock1Weights {
-	uint32_t channels = 0u;
-	TtsConv1dF32 convs1[3];
-	TtsConv1dF32 convs2[3];
-	AdaLayerNormWeights adain1[3];
-	AdaLayerNormWeights adain2[3];
-	std::vector<float> alpha1[3];
-	std::vector<float> alpha2[3];
-};
-
 int load_adain_res_blk(const ModelStore &store, const std::string &prefix, uint32_t dim_in,
                        uint32_t dim_out, uint32_t style_dim, bool upsample, bool archive_is_mlx,
-                       AdainResBlkWeights &dst, std::string *err)
+                       KokoroAdainResBlkWeights &dst, std::string *err)
 {
-	dst = AdainResBlkWeights{};
+	dst = KokoroAdainResBlkWeights{};
 	dst.dim_in = dim_in;
 	dst.dim_out = dim_out;
 	dst.upsample = upsample;
@@ -551,13 +510,13 @@ uint32_t infer_conv1d_kernel_from_store(const ModelStore &store, const std::stri
 
 int load_adain_resblock1(const ModelStore &store, const std::string &prefix, uint32_t channels,
                          uint32_t k, const std::vector<uint32_t> &dilations, uint32_t style_dim,
-                         bool archive_is_mlx, AdaINResBlock1Weights &dst, std::string *err)
+                         bool archive_is_mlx, KokoroAdaINResBlock1Weights &dst, std::string *err)
 {
 	if (dilations.size() != 3u) {
 		set_err(err, "AdaINResBlock1 requires 3 dilations");
 		return -EINVAL;
 	}
-	dst = AdaINResBlock1Weights{};
+	dst = KokoroAdaINResBlock1Weights{};
 	dst.channels = channels;
 	for (uint32_t m = 0u; m < 3u; ++m) {
 		const std::string ms = std::to_string(m);
@@ -636,7 +595,8 @@ void layernorm_seq(const float *w, const float *b, uint32_t dim, uint32_t t_len,
 }
 
 /* AdaLayerNorm on [C, T] channel-first tensor */
-void adaln_ct(const AdaLayerNormWeights &aln, const float *s, uint32_t t_len, std::vector<float> &x)
+void adaln_ct(const KokoroAdaLayerNormWeights &aln, const float *s, uint32_t t_len,
+              std::vector<float> &x)
 {
 	const uint32_t C = aln.dim;
 	std::vector<float> gb(2u * C);
@@ -666,7 +626,7 @@ void adaln_ct(const AdaLayerNormWeights &aln, const float *s, uint32_t t_len, st
 }
 
 /* AdaIN1d (InstanceNorm1d across T per channel + style affine) on [C, T] */
-void adain1d_ct(const AdaLayerNormWeights &adain, const float *s, uint32_t t_len,
+void adain1d_ct(const KokoroAdaLayerNormWeights &adain, const float *s, uint32_t t_len,
                 const std::vector<float> &in, std::vector<float> &out)
 {
 	const uint32_t C = adain.dim;
@@ -796,8 +756,8 @@ void snake1d_ct(const std::vector<float> &alpha, uint32_t C, uint32_t t_len, std
 	}
 }
 
-void run_lstm_dir(const BiLstmDirWeights &dw, const float *in_ct, uint32_t t_len, bool reverse,
-                  float *out_ct, uint32_t out_stride_t)
+void run_lstm_dir(const KokoroBiLstmDirWeights &dw, const float *in_ct, uint32_t t_len,
+                  bool reverse, float *out_ct, uint32_t out_stride_t)
 {
 	const uint32_t D = dw.input_dim;
 	const uint32_t H = dw.hidden_dim;
@@ -842,7 +802,7 @@ void run_lstm_dir(const BiLstmDirWeights &dw, const float *in_ct, uint32_t t_len
 }
 
 /* Input [D, T], Output [2*H, T] */
-void run_bilstm_ct(const BiLstmWeights &bw, const float *in_ct, uint32_t t_len,
+void run_bilstm_ct(const KokoroBiLstmWeights &bw, const float *in_ct, uint32_t t_len,
                    std::vector<float> &out_ct)
 {
 	const uint32_t H = bw.fwd.hidden_dim;
@@ -852,8 +812,9 @@ void run_bilstm_ct(const BiLstmWeights &bw, const float *in_ct, uint32_t t_len,
 	             t_len);
 }
 
-void run_adain_res_blk(const AdainResBlkWeights &blk, const float *s, const std::vector<float> &in,
-                       uint32_t t_in, std::vector<float> &out, uint32_t &t_out)
+void run_adain_res_blk(const KokoroAdainResBlkWeights &blk, const float *s,
+                       const std::vector<float> &in, uint32_t t_in, std::vector<float> &out,
+                       uint32_t &t_out)
 {
 	/* Main branch */
 	std::vector<float> h;
@@ -903,7 +864,7 @@ void run_adain_res_blk(const AdainResBlkWeights &blk, const float *s, const std:
 		out[i] = (out[i] + sc[i]) * kInvSqrt2;
 }
 
-void run_adain_resblock1(const AdaINResBlock1Weights &rb, const float *s, uint32_t t_len,
+void run_adain_resblock1(const KokoroAdaINResBlock1Weights &rb, const float *s, uint32_t t_len,
                          std::vector<float> &x)
 {
 	const uint32_t C = rb.channels;
@@ -1051,11 +1012,12 @@ public:
 	{
 		if (!ready_)
 			return 0u;
-		size_t n = bert_word_emb_.size() + bert_pos_emb_.size() + bert_toktype_emb_.size() +
-		           bert_emb_ln_w_.size() + bert_emb_ln_b_.size() + bert_attn_ln_w_.size() +
-		           bert_attn_ln_b_.size() + bert_full_ln_w_.size() +
-		           bert_full_ln_b_.size() + te_emb_.size() + gen_conv_post_.weight.size() +
-		           gen_conv_post_.bias.size();
+		size_t n = hw_.bert_word_emb.size() + hw_.bert_pos_emb.size() +
+		           hw_.bert_toktype_emb.size() + hw_.bert_emb_ln_w.size() +
+		           hw_.bert_emb_ln_b.size() + hw_.bert_attn_ln_w.size() +
+		           hw_.bert_attn_ln_b.size() + hw_.bert_full_ln_w.size() +
+		           hw_.bert_full_ln_b.size() + hw_.te_emb.size() +
+		           hw_.gen_conv_post.weight.size() + hw_.gen_conv_post.bias.size();
 		auto add_lin = [&n](const TtsLinearF32 &l) {
 			n += l.weight.size() + l.bias.size();
 		};
@@ -1065,12 +1027,12 @@ public:
 		auto add_ct1d = [&n](const TtsConvTranspose1dF32 &c) {
 			n += c.weight.size() + c.bias.size();
 		};
-		auto add_lstm = [&n](const BiLstmWeights &l) {
+		auto add_lstm = [&n](const KokoroBiLstmWeights &l) {
 			n += l.fwd.w_ih.size() + l.fwd.w_hh.size() + l.fwd.bias.size() +
 			     l.bwd.w_ih.size() + l.bwd.w_hh.size() + l.bwd.bias.size();
 		};
-		auto add_adain = [&](const AdaLayerNormWeights &a) { add_lin(a.fc); };
-		auto add_res = [&](const AdainResBlkWeights &r) {
+		auto add_adain = [&](const KokoroAdaLayerNormWeights &a) { add_lin(a.fc); };
+		auto add_res = [&](const KokoroAdainResBlkWeights &r) {
 			add_c1d(r.conv1);
 			add_c1d(r.conv2);
 			add_c1d(r.conv1x1);
@@ -1078,7 +1040,7 @@ public:
 			add_adain(r.norm2);
 			n += r.pool.weight.size() + r.pool.bias.size();
 		};
-		auto add_res1 = [&](const AdaINResBlock1Weights &r) {
+		auto add_res1 = [&](const KokoroAdaINResBlock1Weights &r) {
 			for (int i = 0; i < 3; ++i) {
 				add_c1d(r.convs1[i]);
 				add_c1d(r.convs2[i]);
@@ -1087,48 +1049,48 @@ public:
 				n += r.alpha1[i].size() + r.alpha2[i].size();
 			}
 		};
-		add_lin(bert_map_in_);
-		add_lin(bert_q_);
-		add_lin(bert_k_);
-		add_lin(bert_v_);
-		add_lin(bert_dense_);
-		add_lin(bert_ffn_);
-		add_lin(bert_ffn_out_);
-		add_lin(bert_encoder_);
-		for (const auto &c : te_cnn_)
+		add_lin(hw_.bert_map_in);
+		add_lin(hw_.bert_q);
+		add_lin(hw_.bert_k);
+		add_lin(hw_.bert_v);
+		add_lin(hw_.bert_dense);
+		add_lin(hw_.bert_ffn);
+		add_lin(hw_.bert_ffn_out);
+		add_lin(hw_.bert_encoder);
+		for (const auto &c : hw_.te_cnn)
 			add_c1d(c);
-		for (const auto &v : te_ln_w_)
+		for (const auto &v : hw_.te_ln_w)
 			n += v.size();
-		for (const auto &v : te_ln_b_)
+		for (const auto &v : hw_.te_ln_b)
 			n += v.size();
-		add_lstm(te_lstm_);
+		add_lstm(hw_.te_lstm);
 		for (int i = 0; i < 3; ++i) {
-			add_lstm(dur_lstms_[i]);
-			add_adain(dur_adaln_[i]);
+			add_lstm(hw_.dur_lstms[i]);
+			add_adain(hw_.dur_adaln[i]);
 		}
-		add_lstm(pred_lstm_);
-		add_lin(dur_proj_);
-		add_lstm(pred_shared_);
+		add_lstm(hw_.pred_lstm);
+		add_lin(hw_.dur_proj);
+		add_lstm(hw_.pred_shared);
 		for (int i = 0; i < 3; ++i) {
-			add_res(f0_blks_[i]);
-			add_res(n_blks_[i]);
+			add_res(hw_.f0_blks[i]);
+			add_res(hw_.n_blks[i]);
 		}
-		add_c1d(f0_proj_);
-		add_c1d(n_proj_);
-		add_c1d(dec_f0_conv_);
-		add_c1d(dec_n_conv_);
-		add_c1d(dec_asr_res_);
-		add_res(dec_encode_);
+		add_c1d(hw_.f0_proj);
+		add_c1d(hw_.n_proj);
+		add_c1d(hw_.dec_f0_conv);
+		add_c1d(hw_.dec_n_conv);
+		add_c1d(hw_.dec_asr_res);
+		add_res(hw_.dec_encode);
 		for (int i = 0; i < 4; ++i)
-			add_res(dec_decode_[i]);
-		add_lin(gen_source_linear_);
-		for (const auto &u : gen_ups_)
+			add_res(hw_.dec_decode[i]);
+		add_lin(hw_.gen_source_linear);
+		for (const auto &u : hw_.gen_ups)
 			add_ct1d(u);
-		for (const auto &c : gen_noise_convs_)
+		for (const auto &c : hw_.gen_noise_convs)
 			add_c1d(c);
-		for (const auto &r : gen_noise_res_)
+		for (const auto &r : hw_.gen_noise_res)
 			add_res1(r);
-		for (const auto &r : gen_resblocks_)
+		for (const auto &r : hw_.gen_resblocks)
 			add_res1(r);
 		return n * sizeof(float);
 	}
@@ -1137,276 +1099,18 @@ public:
 	{
 		ready_ = false;
 		cfg_ = KokoroConfig{};
-		bert_word_emb_.clear();
-		bert_pos_emb_.clear();
-		bert_toktype_emb_.clear();
-		bert_emb_ln_w_.clear();
-		bert_emb_ln_b_.clear();
-		bert_map_in_ = TtsLinearF32{};
-		bert_q_ = TtsLinearF32{};
-		bert_k_ = TtsLinearF32{};
-		bert_v_ = TtsLinearF32{};
-		bert_dense_ = TtsLinearF32{};
-		bert_attn_ln_w_.clear();
-		bert_attn_ln_b_.clear();
-		bert_ffn_ = TtsLinearF32{};
-		bert_ffn_out_ = TtsLinearF32{};
-		bert_full_ln_w_.clear();
-		bert_full_ln_b_.clear();
-		bert_encoder_ = TtsLinearF32{};
-		te_emb_.clear();
-		te_cnn_.clear();
-		te_ln_w_.clear();
-		te_ln_b_.clear();
-		te_lstm_ = BiLstmWeights{};
-		for (int i = 0; i < 3; ++i) {
-			dur_lstms_[i] = BiLstmWeights{};
-			dur_adaln_[i] = AdaLayerNormWeights{};
-			f0_blks_[i] = AdainResBlkWeights{};
-			n_blks_[i] = AdainResBlkWeights{};
-		}
-		pred_lstm_ = BiLstmWeights{};
-		dur_proj_ = TtsLinearF32{};
-		pred_shared_ = BiLstmWeights{};
-		f0_proj_ = TtsConv1dF32{};
-		n_proj_ = TtsConv1dF32{};
-		dec_f0_conv_ = TtsConv1dF32{};
-		dec_n_conv_ = TtsConv1dF32{};
-		dec_asr_res_ = TtsConv1dF32{};
-		dec_encode_ = AdainResBlkWeights{};
-		for (int i = 0; i < 4; ++i)
-			dec_decode_[i] = AdainResBlkWeights{};
-		gen_source_linear_ = TtsLinearF32{};
-		gen_ups_.clear();
-		gen_noise_convs_.clear();
-		gen_noise_res_.clear();
-		gen_resblocks_.clear();
-		gen_conv_post_ = TtsConv1dF32{};
+		hw_ = KokoroHostWeights{};
 	}
 
 	int init(const ModelStore &store, const KokoroConfig &cfg, std::string *err) override
 	{
-		ready_ = false;
-		if (!store.is_open()) {
-			set_err(err, "Kokoro ModelStore is not open");
-			return -EINVAL;
-		}
-		if (!cfg.valid()) {
-			set_err(err, "invalid KokoroConfig");
-			return -EINVAL;
-		}
+		unload();
+		KokoroHostWeights hw;
+		const int rc = kokoro_load_host_weights(store, cfg, hw, err);
+		if (rc != 0)
+			return rc;
 		cfg_ = cfg;
-
-		const bool is_mlx_norm =
-			(store.find_tensor("text_encoder.cnn.0.1.weight") != nullptr);
-		const bool is_mlx_lstm =
-			(store.find_tensor("text_encoder.lstm.Wx_forward") != nullptr);
-		bool is_mlx_conv = is_mlx_norm || is_mlx_lstm;
-		if (const TensorView *c0 = store.find_tensor("text_encoder.cnn.0.0.weight_v");
-		    c0 && c0->ndims == 3u) {
-			if (c0->dims[1] == cfg_.text_encoder_kernel_size &&
-			    c0->dims[0] == cfg_.hidden_dim)
-				is_mlx_conv = true;
-			else if (c0->dims[1] == cfg_.hidden_dim &&
-			         c0->dims[0] == cfg_.text_encoder_kernel_size)
-				is_mlx_conv = false;
-		}
-
-		const uint32_t E_b = cfg_.plbert.embedding_size;
-		const uint32_t H_b = cfg_.plbert.hidden_size;
-		const uint32_t I_b = cfg_.plbert.intermediate_size;
-		const uint32_t H = cfg_.hidden_dim;
-		const uint32_t H_half = H / 2u;
-		const uint32_t S = cfg_.style_dim;
-		const uint32_t D_enc = H + S;
-
-		/* 1. ALBERT */
-		int rc = 0;
-		if ((rc = load_2d(store, "bert.embeddings.word_embeddings.weight", cfg_.n_token,
-		                  E_b, false, bert_word_emb_, err)) != 0 ||
-		    (rc = load_2d(store, "bert.embeddings.position_embeddings.weight",
-		                  cfg_.plbert.max_position_embeddings, E_b, false, bert_pos_emb_,
-		                  err)) != 0 ||
-		    (rc = load_2d(store, "bert.embeddings.token_type_embeddings.weight",
-		                  cfg_.plbert.type_vocab_size, E_b, false, bert_toktype_emb_,
-		                  err)) != 0 ||
-		    (rc = load_layernorm(store, "bert.embeddings.LayerNorm", E_b, bert_emb_ln_w_,
-		                         bert_emb_ln_b_, err)) != 0 ||
-		    (rc = load_linear(store, "bert.encoder.embedding_hidden_mapping_in", H_b, E_b,
-		                      true, bert_map_in_, err)) != 0) {
-			return rc;
-		}
-		const std::string ap = "bert.encoder.albert_layer_groups.0.albert_layers.0.";
-		if ((rc = load_linear(store, ap + "attention.query", H_b, H_b, true, bert_q_,
-		                      err)) != 0 ||
-		    (rc = load_linear(store, ap + "attention.key", H_b, H_b, true, bert_k_, err)) !=
-		            0 ||
-		    (rc = load_linear(store, ap + "attention.value", H_b, H_b, true, bert_v_,
-		                      err)) != 0 ||
-		    (rc = load_linear(store, ap + "attention.dense", H_b, H_b, true, bert_dense_,
-		                      err)) != 0 ||
-		    (rc = load_layernorm(store, ap + "attention.LayerNorm", H_b, bert_attn_ln_w_,
-		                         bert_attn_ln_b_, err)) != 0 ||
-		    (rc = load_linear(store, ap + "ffn", I_b, H_b, true, bert_ffn_, err)) != 0 ||
-		    (rc = load_linear(store, ap + "ffn_output", H_b, I_b, true, bert_ffn_out_,
-		                      err)) != 0 ||
-		    (rc = load_layernorm(store, ap + "full_layer_layer_norm", H_b, bert_full_ln_w_,
-		                         bert_full_ln_b_, err)) != 0 ||
-		    (rc = load_linear(store, "bert_encoder", H, H_b, true, bert_encoder_, err)) !=
-		            0) {
-			return rc;
-		}
-
-		/* 2. TextEncoder */
-		if ((rc = load_2d(store, "text_encoder.embedding.weight", cfg_.n_token, H, false,
-		                  te_emb_, err)) != 0)
-			return rc;
-		te_cnn_.resize(cfg_.n_layer);
-		te_ln_w_.resize(cfg_.n_layer);
-		te_ln_b_.resize(cfg_.n_layer);
-		const uint32_t te_k = cfg_.text_encoder_kernel_size;
-		for (uint32_t i = 0u; i < cfg_.n_layer; ++i) {
-			const std::string cp = "text_encoder.cnn." + std::to_string(i) + ".";
-			if ((rc = load_conv1d(store, cp + "0", H, H, te_k, 1u, 1u, 1u, true,
-			                      is_mlx_conv, te_cnn_[i], err)) != 0 ||
-			    (rc = load_layernorm(store, cp + "1", H, te_ln_w_[i], te_ln_b_[i],
-			                         err)) != 0) {
-				return rc;
-			}
-		}
-		if ((rc = load_bilstm(store, "text_encoder.lstm", H, H_half, is_mlx_lstm, te_lstm_,
-		                      err)) != 0)
-			return rc;
-
-		/* 3. ProsodyPredictor */
-		for (uint32_t i = 0u; i < 3u; ++i) {
-			const std::string lp =
-				"predictor.text_encoder.lstms." + std::to_string(i * 2u);
-			const std::string np =
-				"predictor.text_encoder.lstms." + std::to_string(i * 2u + 1u);
-			if ((rc = load_bilstm(store, lp, D_enc, H_half, is_mlx_lstm, dur_lstms_[i],
-			                      err)) != 0)
-				return rc;
-			dur_adaln_[i].dim = H;
-			if ((rc = load_linear(store, np + ".fc", 2u * H, S, true, dur_adaln_[i].fc,
-			                      err)) != 0)
-				return rc;
-		}
-		if ((rc = load_bilstm(store, "predictor.lstm", D_enc, H_half, is_mlx_lstm,
-		                      pred_lstm_, err)) != 0 ||
-		    (rc = load_linear(store, "predictor.duration_proj.linear_layer", cfg_.max_dur,
-		                      H, true, dur_proj_, err)) != 0 ||
-		    (rc = load_bilstm(store, "predictor.shared", D_enc, H_half, is_mlx_lstm,
-		                      pred_shared_, err)) != 0) {
-			return rc;
-		}
-		if ((rc = load_adain_res_blk(store, "predictor.F0.0", H, H, S, false, is_mlx_conv,
-		                             f0_blks_[0], err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "predictor.F0.1", H, H_half, S, true,
-		                             is_mlx_conv, f0_blks_[1], err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "predictor.F0.2", H_half, H_half, S, false,
-		                             is_mlx_conv, f0_blks_[2], err)) != 0 ||
-		    (rc = load_conv1d(store, "predictor.F0_proj", 1u, H_half, 1u, 1u, 1u, 1u, true,
-		                      is_mlx_conv, f0_proj_, err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "predictor.N.0", H, H, S, false, is_mlx_conv,
-		                             n_blks_[0], err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "predictor.N.1", H, H_half, S, true,
-		                             is_mlx_conv, n_blks_[1], err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "predictor.N.2", H_half, H_half, S, false,
-		                             is_mlx_conv, n_blks_[2], err)) != 0 ||
-		    (rc = load_conv1d(store, "predictor.N_proj", 1u, H_half, 1u, 1u, 1u, 1u, true,
-		                      is_mlx_conv, n_proj_, err)) != 0) {
-			return rc;
-		}
-
-		/* 4. Decoder & iSTFTNet Generator */
-		const uint32_t M = cfg_.decoder_mid_dim();
-		const uint32_t dim_in = cfg_.dim_in;
-		const uint32_t dec_ch_in = cfg_.decoder_block_in_dim();
-		const uint32_t up_init = cfg_.decoder_final_dim();
-		if ((rc = load_conv1d(store, "decoder.F0_conv", 1u, 1u, 3u, 2u, 1u, 1u, true,
-		                      is_mlx_conv, dec_f0_conv_, err)) != 0 ||
-		    (rc = load_conv1d(store, "decoder.N_conv", 1u, 1u, 3u, 2u, 1u, 1u, true,
-		                      is_mlx_conv, dec_n_conv_, err)) != 0 ||
-		    (rc = load_conv1d(store, "decoder.asr_res.0", dim_in, H, 1u, 1u, 1u, 1u, true,
-		                      is_mlx_conv, dec_asr_res_, err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "decoder.encode", cfg_.decoder_encode_in_dim(),
-		                             M, S, false, is_mlx_conv, dec_encode_, err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "decoder.decode.0", dec_ch_in, M, S, false,
-		                             is_mlx_conv, dec_decode_[0], err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "decoder.decode.1", dec_ch_in, M, S, false,
-		                             is_mlx_conv, dec_decode_[1], err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "decoder.decode.2", dec_ch_in, M, S, false,
-		                             is_mlx_conv, dec_decode_[2], err)) != 0 ||
-		    (rc = load_adain_res_blk(store, "decoder.decode.3", dec_ch_in, up_init, S, true,
-		                             is_mlx_conv, dec_decode_[3], err)) != 0) {
-			return rc;
-		}
-
-		const uint32_t n_fft = cfg_.istftnet.gen_istft_n_fft;
-		const uint32_t har_ch = n_fft + 2u;
-		if ((rc = load_linear(store, "decoder.generator.m_source.l_linear", 1u, 9u, true,
-		                      gen_source_linear_, err)) != 0)
-			return rc;
-
-		const size_t n_ups = cfg_.istftnet.upsample_rates.size();
-		const size_t n_res_k = cfg_.istftnet.resblock_kernel_sizes.size();
-		gen_ups_.resize(n_ups);
-		gen_noise_convs_.resize(n_ups);
-		gen_noise_res_.resize(n_ups);
-		gen_resblocks_.resize(n_ups * n_res_k);
-
-		for (size_t i = 0u; i < n_ups; ++i) {
-			const uint32_t ch_in = up_init >> i;
-			const uint32_t ch_out = ch_in >> 1u;
-			const uint32_t u_rate = cfg_.istftnet.upsample_rates[i];
-			const uint32_t u_kern = cfg_.istftnet.upsample_kernel_sizes[i];
-			if ((rc = load_conv_t1d(store, "decoder.generator.ups." + std::to_string(i),
-			                        ch_in, ch_out, u_kern, u_rate, 1u, true,
-			                        is_mlx_conv, gen_ups_[i], err)) != 0)
-				return rc;
-
-			uint32_t nc_k = 1u;
-			uint32_t nc_s = 1u;
-			if (i + 1u < n_ups) {
-				uint32_t prod = 1u;
-				for (size_t j = i + 1u; j < n_ups; ++j)
-					prod *= cfg_.istftnet.upsample_rates[j];
-				nc_k = 2u * prod;
-				nc_s = prod;
-			}
-			if ((rc = load_conv1d(store,
-			                      "decoder.generator.noise_convs." + std::to_string(i),
-			                      ch_out, har_ch, nc_k, nc_s, 1u, 1u, true, is_mlx_conv,
-			                      gen_noise_convs_[i], err)) != 0)
-				return rc;
-
-			const std::string nr_pfx =
-				"decoder.generator.noise_res." + std::to_string(i);
-			const uint32_t nr_k = infer_conv1d_kernel_from_store(
-				store, nr_pfx + ".convs1.0", ch_out, (ch_out == 128u) ? 11u : 7u);
-			if ((rc = load_adain_resblock1(store, nr_pfx, ch_out, nr_k, {1u, 3u, 5u}, S,
-			                               is_mlx_conv, gen_noise_res_[i], err)) != 0)
-				return rc;
-
-			for (size_t j = 0u; j < n_res_k; ++j) {
-				const size_t rb_idx = i * n_res_k + j;
-				const std::string rb_pfx =
-					"decoder.generator.resblocks." + std::to_string(rb_idx);
-				if ((rc = load_adain_resblock1(
-					     store, rb_pfx, ch_out,
-					     cfg_.istftnet.resblock_kernel_sizes[j],
-					     cfg_.istftnet.resblock_dilation_sizes[j], S,
-					     is_mlx_conv, gen_resblocks_[rb_idx], err)) != 0)
-					return rc;
-			}
-		}
-
-		const uint32_t ch_last = up_init >> n_ups;
-		if ((rc = load_conv1d(store, "decoder.generator.conv_post", har_ch, ch_last, 7u, 1u,
-		                      1u, 1u, true, is_mlx_conv, gen_conv_post_, err)) != 0)
-			return rc;
-
+		hw_ = std::move(hw);
 		ready_ = true;
 		return 0;
 	}
@@ -1452,25 +1156,26 @@ public:
 		std::vector<float> bert_h(static_cast<size_t>(T) * E_b);
 		for (uint32_t t = 0u; t < T; ++t) {
 			const float *we =
-				bert_word_emb_.data() + static_cast<size_t>(input_ids[t]) * E_b;
-			const float *pe = bert_pos_emb_.data() + static_cast<size_t>(t) * E_b;
-			const float *te = bert_toktype_emb_.data();
+				hw_.bert_word_emb.data() + static_cast<size_t>(input_ids[t]) * E_b;
+			const float *pe = hw_.bert_pos_emb.data() + static_cast<size_t>(t) * E_b;
+			const float *te = hw_.bert_toktype_emb.data();
 			float *dst = bert_h.data() + static_cast<size_t>(t) * E_b;
 			for (uint32_t d = 0u; d < E_b; ++d)
 				dst[d] = we[d] + pe[d] + te[d];
 		}
-		layernorm_seq(bert_emb_ln_w_.data(), bert_emb_ln_b_.data(), E_b, T, 1e-12f, bert_h);
+		layernorm_seq(hw_.bert_emb_ln_w.data(), hw_.bert_emb_ln_b.data(), E_b, T, 1e-12f,
+		              bert_h);
 
 		std::vector<float> h_b;
-		linear_seq(bert_map_in_, bert_h.data(), T, h_b);
+		linear_seq(hw_.bert_map_in, bert_h.data(), T, h_b);
 
 		std::vector<float> q_buf, k_buf, v_buf, attn_cat, attn_proj, ffn_mid, ffn_out;
 		const double inv_sqrt_hd = 1.0 / std::sqrt(static_cast<double>(hd));
 
 		for (uint32_t l = 0u; l < cfg_.plbert.num_hidden_layers; ++l) {
-			linear_seq(bert_q_, h_b.data(), T, q_buf);
-			linear_seq(bert_k_, h_b.data(), T, k_buf);
-			linear_seq(bert_v_, h_b.data(), T, v_buf);
+			linear_seq(hw_.bert_q, h_b.data(), T, q_buf);
+			linear_seq(hw_.bert_k, h_b.data(), T, k_buf);
+			linear_seq(hw_.bert_v, h_b.data(), T, v_buf);
 			attn_cat.assign(static_cast<size_t>(T) * H_b, 0.0f);
 
 			std::vector<double> scores(T);
@@ -1509,27 +1214,27 @@ public:
 					}
 				}
 			}
-			linear_seq(bert_dense_, attn_cat.data(), T, attn_proj);
+			linear_seq(hw_.bert_dense, attn_cat.data(), T, attn_proj);
 			for (size_t i = 0u; i < h_b.size(); ++i)
 				h_b[i] += attn_proj[i];
-			layernorm_seq(bert_attn_ln_w_.data(), bert_attn_ln_b_.data(), H_b, T,
+			layernorm_seq(hw_.bert_attn_ln_w.data(), hw_.bert_attn_ln_b.data(), H_b, T,
 			              1e-12f, h_b);
 
-			linear_seq(bert_ffn_, h_b.data(), T, ffn_mid);
+			linear_seq(hw_.bert_ffn, h_b.data(), T, ffn_mid);
 			/* ALBERT hidden_act defaults to gelu_new (tanh approximation). */
 			constexpr float kGeluC = 0.7978845608028654f; /* sqrt(2/pi) */
 			for (float &v : ffn_mid)
 				v = 0.5f * v *
 				    (1.0f + std::tanh(kGeluC * (v + 0.044715f * v * v * v)));
-			linear_seq(bert_ffn_out_, ffn_mid.data(), T, ffn_out);
+			linear_seq(hw_.bert_ffn_out, ffn_mid.data(), T, ffn_out);
 			for (size_t i = 0u; i < h_b.size(); ++i)
 				h_b[i] += ffn_out[i];
-			layernorm_seq(bert_full_ln_w_.data(), bert_full_ln_b_.data(), H_b, T,
+			layernorm_seq(hw_.bert_full_ln_w.data(), hw_.bert_full_ln_b.data(), H_b, T,
 			              1e-12f, h_b);
 		}
 
 		std::vector<float> d_en_tc;
-		linear_seq(bert_encoder_, h_b.data(), T, d_en_tc);
+		linear_seq(hw_.bert_encoder, h_b.data(), T, d_en_tc);
 		const uint32_t H = cfg_.hidden_dim;
 		std::vector<float> d_en(static_cast<size_t>(H) * T);
 		for (uint32_t t = 0u; t < T; ++t) {
@@ -1541,7 +1246,8 @@ public:
 		/* ---- 2. TextEncoder ---- */
 		std::vector<float> t_cur(static_cast<size_t>(H) * T);
 		for (uint32_t t = 0u; t < T; ++t) {
-			const float *row = te_emb_.data() + static_cast<size_t>(input_ids[t]) * H;
+			const float *row =
+				hw_.te_emb.data() + static_cast<size_t>(input_ids[t]) * H;
 			for (uint32_t c = 0u; c < H; ++c)
 				t_cur[static_cast<size_t>(c) * T + t] = row[c];
 		}
@@ -1549,14 +1255,15 @@ public:
 		for (uint32_t i = 0u; i < cfg_.n_layer; ++i) {
 			std::vector<float> c_out;
 			uint32_t t_out = 0u;
-			conv1d_ct(te_cnn_[i], t_cur.data(), T, te_pad, c_out, t_out);
+			conv1d_ct(hw_.te_cnn[i], t_cur.data(), T, te_pad, c_out, t_out);
 			/* Transpose [H, T] -> [T, H] for LayerNorm -> back to [H, T] */
 			std::vector<float> tc(static_cast<size_t>(T) * H);
 			for (uint32_t t = 0u; t < T; ++t)
 				for (uint32_t c = 0u; c < H; ++c)
 					tc[static_cast<size_t>(t) * H + c] =
 						c_out[static_cast<size_t>(c) * T + t];
-			layernorm_seq(te_ln_w_[i].data(), te_ln_b_[i].data(), H, T, 1e-5f, tc);
+			layernorm_seq(hw_.te_ln_w[i].data(), hw_.te_ln_b[i].data(), H, T, 1e-5f,
+			              tc);
 			for (uint32_t t = 0u; t < T; ++t)
 				for (uint32_t c = 0u; c < H; ++c)
 					t_cur[static_cast<size_t>(c) * T + t] =
@@ -1564,7 +1271,7 @@ public:
 			leaky_relu_inplace(t_cur, 0.2f);
 		}
 		std::vector<float> t_en;
-		run_bilstm_ct(te_lstm_, t_cur.data(), T, t_en);
+		run_bilstm_ct(hw_.te_lstm, t_cur.data(), T, t_en);
 
 		/* ---- 3. ProsodyPredictor ---- */
 		auto concat_style = [&](const std::vector<float> &x_ct, uint32_t t_len,
@@ -1583,14 +1290,14 @@ public:
 		for (uint32_t i = 0u; i < 3u; ++i) {
 			std::vector<float> xs = concat_style(d_enc, T, s_pred);
 			std::vector<float> lstm_out;
-			run_bilstm_ct(dur_lstms_[i], xs.data(), T, lstm_out);
+			run_bilstm_ct(hw_.dur_lstms[i], xs.data(), T, lstm_out);
 			d_enc = std::move(lstm_out);
-			adaln_ct(dur_adaln_[i], s_pred, T, d_enc);
+			adaln_ct(hw_.dur_adaln[i], s_pred, T, d_enc);
 		}
 
 		std::vector<float> dur_in = concat_style(d_enc, T, s_pred);
 		std::vector<float> dur_h;
-		run_bilstm_ct(pred_lstm_, dur_in.data(), T, dur_h);
+		run_bilstm_ct(hw_.pred_lstm, dur_in.data(), T, dur_h);
 
 		std::vector<uint32_t> pred_dur(T, 1u);
 		uint32_t t_aln = 0u;
@@ -1599,7 +1306,7 @@ public:
 		for (uint32_t t = 0u; t < T; ++t) {
 			for (uint32_t c = 0u; c < H; ++c)
 				dur_vec[c] = dur_h[static_cast<size_t>(c) * T + t];
-			linear_vec(dur_proj_, dur_vec.data(), dur_logits.data());
+			linear_vec(hw_.dur_proj, dur_vec.data(), dur_logits.data());
 			double sum_sig = 0.0;
 			for (uint32_t m = 0u; m < cfg_.max_dur; ++m) {
 				const double z = static_cast<double>(dur_logits[m]);
@@ -1629,9 +1336,9 @@ public:
 
 		std::vector<float> shared_in = concat_style(en_aln, t_aln, s_pred);
 		std::vector<float> shared_out;
-		run_bilstm_ct(pred_shared_, shared_in.data(), t_aln, shared_out);
+		run_bilstm_ct(hw_.pred_shared, shared_in.data(), t_aln, shared_out);
 
-		auto run_curve_branch = [&](const AdainResBlkWeights blks[3],
+		auto run_curve_branch = [&](const KokoroAdainResBlkWeights blks[3],
 		                            const TtsConv1dF32 &proj, std::vector<float> &out_curve,
 		                            uint32_t &t_curve) {
 			std::vector<float> cur = shared_out;
@@ -1646,15 +1353,15 @@ public:
 
 		std::vector<float> f0_curve, n_curve;
 		uint32_t t_f0_curve = 0u, t_n_curve = 0u;
-		run_curve_branch(f0_blks_, f0_proj_, f0_curve, t_f0_curve);
-		run_curve_branch(n_blks_, n_proj_, n_curve, t_n_curve);
+		run_curve_branch(hw_.f0_blks, hw_.f0_proj, f0_curve, t_f0_curve);
+		run_curve_branch(hw_.n_blks, hw_.n_proj, n_curve, t_n_curve);
 
 		/* ---- 4. Decoder & iSTFTNet Generator ---- */
 		std::vector<float> f0_dec, n_dec, asr_res;
 		uint32_t t_f0_d = 0u, t_n_d = 0u, t_asr_r = 0u;
-		conv1d_ct(dec_f0_conv_, f0_curve.data(), t_f0_curve, 1u, f0_dec, t_f0_d);
-		conv1d_ct(dec_n_conv_, n_curve.data(), t_n_curve, 1u, n_dec, t_n_d);
-		conv1d_ct(dec_asr_res_, asr_aln.data(), t_aln, 0u, asr_res, t_asr_r);
+		conv1d_ct(hw_.dec_f0_conv, f0_curve.data(), t_f0_curve, 1u, f0_dec, t_f0_d);
+		conv1d_ct(hw_.dec_n_conv, n_curve.data(), t_n_curve, 1u, n_dec, t_n_d);
+		conv1d_ct(hw_.dec_asr_res, asr_aln.data(), t_aln, 0u, asr_res, t_asr_r);
 
 		auto cat_3 = [](const std::vector<float> &a, uint32_t ca,
 		                const std::vector<float> &b, uint32_t cb,
@@ -1673,7 +1380,7 @@ public:
 		std::vector<float> dec_x = cat_3(asr_aln, H, f0_dec, 1u, n_dec, 1u, t_aln);
 		std::vector<float> dec_tmp;
 		uint32_t t_dec = t_aln;
-		run_adain_res_blk(dec_encode_, s_dec, dec_x, t_dec, dec_tmp, t_dec);
+		run_adain_res_blk(hw_.dec_encode, s_dec, dec_x, t_dec, dec_tmp, t_dec);
 		dec_x = std::move(dec_tmp);
 
 		const uint32_t M = cfg_.decoder_mid_dim();
@@ -1689,7 +1396,7 @@ public:
 			            f0_dec.data(), t_dec * sizeof(float));
 			std::memcpy(cat_in.data() + static_cast<size_t>(M + dim_in + 1u) * t_dec,
 			            n_dec.data(), t_dec * sizeof(float));
-			run_adain_res_blk(dec_decode_[b], s_dec, cat_in, t_dec, dec_tmp, t_dec);
+			run_adain_res_blk(hw_.dec_decode[b], s_dec, cat_in, t_dec, dec_tmp, t_dec);
 			dec_x = std::move(dec_tmp);
 		}
 
@@ -1730,7 +1437,7 @@ public:
 				h_vec[h] = sv + noise;
 			}
 			float merged = 0.0f;
-			linear_vec(gen_source_linear_, h_vec, &merged);
+			linear_vec(hw_.gen_source_linear, h_vec, &merged);
 			sine_merged[t] = std::tanh(merged);
 		}
 
@@ -1752,7 +1459,7 @@ public:
 			const uint32_t u_kern = cfg_.istftnet.upsample_kernel_sizes[i];
 			const uint32_t u_pad = (u_kern - u_rate) / 2u;
 			std::vector<float> up_out;
-			conv_t1d_ct(gen_ups_[i], gx.data(), t_gx, u_pad, 0u, 1u, up_out, t_gx);
+			conv_t1d_ct(hw_.gen_ups[i], gx.data(), t_gx, u_pad, 0u, 1u, up_out, t_gx);
 			gx = std::move(up_out);
 			ch_cur >>= 1u;
 
@@ -1770,15 +1477,15 @@ public:
 				t_gx += 1u;
 			}
 
-			const uint32_t nc_pad = (gen_noise_convs_[i].kernel_size > 1u)
-			                                ? (gen_noise_convs_[i].kernel_size / 2u -
-			                                   gen_noise_convs_[i].stride / 2u)
+			const uint32_t nc_pad = (hw_.gen_noise_convs[i].kernel_size > 1u)
+			                                ? (hw_.gen_noise_convs[i].kernel_size / 2u -
+			                                   hw_.gen_noise_convs[i].stride / 2u)
 			                                : 0u;
 			std::vector<float> x_src;
 			uint32_t t_src = 0u;
-			conv1d_ct(gen_noise_convs_[i], har_source.data(), t_har, nc_pad, x_src,
+			conv1d_ct(hw_.gen_noise_convs[i], har_source.data(), t_har, nc_pad, x_src,
 			          t_src);
-			run_adain_resblock1(gen_noise_res_[i], s_dec, t_src, x_src);
+			run_adain_resblock1(hw_.gen_noise_res[i], s_dec, t_src, x_src);
 
 			const uint32_t t_add = std::min(t_gx, t_src);
 			for (uint32_t c = 0u; c < ch_cur; ++c) {
@@ -1791,7 +1498,7 @@ public:
 			std::vector<float> xs_sum(gx.size(), 0.0f);
 			for (size_t j = 0u; j < n_res_k; ++j) {
 				std::vector<float> rb_x = gx;
-				run_adain_resblock1(gen_resblocks_[i * n_res_k + j], s_dec, t_gx,
+				run_adain_resblock1(hw_.gen_resblocks[i * n_res_k + j], s_dec, t_gx,
 				                    rb_x);
 				for (size_t k = 0u; k < xs_sum.size(); ++k)
 					xs_sum[k] += rb_x[k];
@@ -1804,7 +1511,7 @@ public:
 		leaky_relu_inplace(gx, 0.01f);
 		std::vector<float> post;
 		uint32_t t_post = 0u;
-		conv1d_ct(gen_conv_post_, gx.data(), t_gx, 3u, post, t_post);
+		conv1d_ct(hw_.gen_conv_post, gx.data(), t_gx, 3u, post, t_post);
 
 		const uint32_t n_fft = cfg_.istftnet.gen_istft_n_fft;
 		const uint32_t n_freqs = n_fft / 2u + 1u;
@@ -1828,60 +1535,229 @@ public:
 private:
 	bool ready_ = false;
 	KokoroConfig cfg_;
-
-	/* ALBERT */
-	std::vector<float> bert_word_emb_;
-	std::vector<float> bert_pos_emb_;
-	std::vector<float> bert_toktype_emb_;
-	std::vector<float> bert_emb_ln_w_;
-	std::vector<float> bert_emb_ln_b_;
-	TtsLinearF32 bert_map_in_;
-	TtsLinearF32 bert_q_;
-	TtsLinearF32 bert_k_;
-	TtsLinearF32 bert_v_;
-	TtsLinearF32 bert_dense_;
-	std::vector<float> bert_attn_ln_w_;
-	std::vector<float> bert_attn_ln_b_;
-	TtsLinearF32 bert_ffn_;
-	TtsLinearF32 bert_ffn_out_;
-	std::vector<float> bert_full_ln_w_;
-	std::vector<float> bert_full_ln_b_;
-	TtsLinearF32 bert_encoder_;
-
-	/* TextEncoder */
-	std::vector<float> te_emb_;
-	std::vector<TtsConv1dF32> te_cnn_;
-	std::vector<std::vector<float>> te_ln_w_;
-	std::vector<std::vector<float>> te_ln_b_;
-	BiLstmWeights te_lstm_;
-
-	/* ProsodyPredictor */
-	BiLstmWeights dur_lstms_[3];
-	AdaLayerNormWeights dur_adaln_[3];
-	BiLstmWeights pred_lstm_;
-	TtsLinearF32 dur_proj_;
-	BiLstmWeights pred_shared_;
-	AdainResBlkWeights f0_blks_[3];
-	TtsConv1dF32 f0_proj_;
-	AdainResBlkWeights n_blks_[3];
-	TtsConv1dF32 n_proj_;
-
-	/* Decoder & Generator */
-	TtsConv1dF32 dec_f0_conv_;
-	TtsConv1dF32 dec_n_conv_;
-	TtsConv1dF32 dec_asr_res_;
-	AdainResBlkWeights dec_encode_;
-	AdainResBlkWeights dec_decode_[4];
-
-	TtsLinearF32 gen_source_linear_;
-	std::vector<TtsConvTranspose1dF32> gen_ups_;
-	std::vector<TtsConv1dF32> gen_noise_convs_;
-	std::vector<AdaINResBlock1Weights> gen_noise_res_;
-	std::vector<AdaINResBlock1Weights> gen_resblocks_;
-	TtsConv1dF32 gen_conv_post_;
+	KokoroHostWeights hw_;
 };
 
 } /* namespace */
+
+int kokoro_load_host_weights(const ModelStore &store, const KokoroConfig &cfg,
+                             KokoroHostWeights &out, std::string *err)
+{
+	if (!store.is_open()) {
+		set_err(err, "Kokoro ModelStore is not open");
+		return -EINVAL;
+	}
+	if (!cfg.valid()) {
+		set_err(err, "invalid KokoroConfig");
+		return -EINVAL;
+	}
+
+	const bool is_mlx_norm = (store.find_tensor("text_encoder.cnn.0.1.weight") != nullptr);
+	const bool is_mlx_lstm = (store.find_tensor("text_encoder.lstm.Wx_forward") != nullptr);
+	bool is_mlx_conv = is_mlx_norm || is_mlx_lstm;
+	if (const TensorView *c0 = store.find_tensor("text_encoder.cnn.0.0.weight_v");
+	    c0 && c0->ndims == 3u) {
+		if (c0->dims[1] == cfg.text_encoder_kernel_size && c0->dims[0] == cfg.hidden_dim)
+			is_mlx_conv = true;
+		else if (c0->dims[1] == cfg.hidden_dim &&
+		         c0->dims[0] == cfg.text_encoder_kernel_size)
+			is_mlx_conv = false;
+	}
+
+	const uint32_t E_b = cfg.plbert.embedding_size;
+	const uint32_t H_b = cfg.plbert.hidden_size;
+	const uint32_t I_b = cfg.plbert.intermediate_size;
+	const uint32_t H = cfg.hidden_dim;
+	const uint32_t H_half = H / 2u;
+	const uint32_t S = cfg.style_dim;
+	const uint32_t D_enc = H + S;
+
+	KokoroHostWeights tmp;
+
+	/* 1. ALBERT */
+	int rc = 0;
+	if ((rc = load_2d(store, "bert.embeddings.word_embeddings.weight", cfg.n_token, E_b, false,
+	                  tmp.bert_word_emb, err)) != 0 ||
+	    (rc = load_2d(store, "bert.embeddings.position_embeddings.weight",
+	                  cfg.plbert.max_position_embeddings, E_b, false, tmp.bert_pos_emb, err)) !=
+	            0 ||
+	    (rc = load_2d(store, "bert.embeddings.token_type_embeddings.weight",
+	                  cfg.plbert.type_vocab_size, E_b, false, tmp.bert_toktype_emb, err)) !=
+	            0 ||
+	    (rc = load_layernorm(store, "bert.embeddings.LayerNorm", E_b, tmp.bert_emb_ln_w,
+	                         tmp.bert_emb_ln_b, err)) != 0 ||
+	    (rc = load_linear(store, "bert.encoder.embedding_hidden_mapping_in", H_b, E_b, true,
+	                      tmp.bert_map_in, err)) != 0) {
+		return rc;
+	}
+	const std::string ap = "bert.encoder.albert_layer_groups.0.albert_layers.0.";
+	if ((rc = load_linear(store, ap + "attention.query", H_b, H_b, true, tmp.bert_q, err)) !=
+	            0 ||
+	    (rc = load_linear(store, ap + "attention.key", H_b, H_b, true, tmp.bert_k, err)) != 0 ||
+	    (rc = load_linear(store, ap + "attention.value", H_b, H_b, true, tmp.bert_v, err)) !=
+	            0 ||
+	    (rc = load_linear(store, ap + "attention.dense", H_b, H_b, true, tmp.bert_dense,
+	                      err)) != 0 ||
+	    (rc = load_layernorm(store, ap + "attention.LayerNorm", H_b, tmp.bert_attn_ln_w,
+	                         tmp.bert_attn_ln_b, err)) != 0 ||
+	    (rc = load_linear(store, ap + "ffn", I_b, H_b, true, tmp.bert_ffn, err)) != 0 ||
+	    (rc = load_linear(store, ap + "ffn_output", H_b, I_b, true, tmp.bert_ffn_out, err)) !=
+	            0 ||
+	    (rc = load_layernorm(store, ap + "full_layer_layer_norm", H_b, tmp.bert_full_ln_w,
+	                         tmp.bert_full_ln_b, err)) != 0 ||
+	    (rc = load_linear(store, "bert_encoder", H, H_b, true, tmp.bert_encoder, err)) != 0) {
+		return rc;
+	}
+
+	/* 2. TextEncoder */
+	if ((rc = load_2d(store, "text_encoder.embedding.weight", cfg.n_token, H, false, tmp.te_emb,
+	                  err)) != 0)
+		return rc;
+	tmp.te_cnn.resize(cfg.n_layer);
+	tmp.te_ln_w.resize(cfg.n_layer);
+	tmp.te_ln_b.resize(cfg.n_layer);
+	const uint32_t te_k = cfg.text_encoder_kernel_size;
+	for (uint32_t i = 0u; i < cfg.n_layer; ++i) {
+		const std::string cp = "text_encoder.cnn." + std::to_string(i) + ".";
+		if ((rc = load_conv1d(store, cp + "0", H, H, te_k, 1u, 1u, 1u, true, is_mlx_conv,
+		                      tmp.te_cnn[i], err)) != 0 ||
+		    (rc = load_layernorm(store, cp + "1", H, tmp.te_ln_w[i], tmp.te_ln_b[i],
+		                         err)) != 0) {
+			return rc;
+		}
+	}
+	if ((rc = load_bilstm(store, "text_encoder.lstm", H, H_half, is_mlx_lstm, tmp.te_lstm,
+	                      err)) != 0)
+		return rc;
+
+	/* 3. ProsodyPredictor */
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		const std::string lp = "predictor.text_encoder.lstms." + std::to_string(i * 2u);
+		const std::string np =
+			"predictor.text_encoder.lstms." + std::to_string(i * 2u + 1u);
+		if ((rc = load_bilstm(store, lp, D_enc, H_half, is_mlx_lstm, tmp.dur_lstms[i],
+		                      err)) != 0)
+			return rc;
+		tmp.dur_adaln[i].dim = H;
+		if ((rc = load_linear(store, np + ".fc", 2u * H, S, true, tmp.dur_adaln[i].fc,
+		                      err)) != 0)
+			return rc;
+	}
+	if ((rc = load_bilstm(store, "predictor.lstm", D_enc, H_half, is_mlx_lstm, tmp.pred_lstm,
+	                      err)) != 0 ||
+	    (rc = load_linear(store, "predictor.duration_proj.linear_layer", cfg.max_dur, H, true,
+	                      tmp.dur_proj, err)) != 0 ||
+	    (rc = load_bilstm(store, "predictor.shared", D_enc, H_half, is_mlx_lstm,
+	                      tmp.pred_shared, err)) != 0) {
+		return rc;
+	}
+	if ((rc = load_adain_res_blk(store, "predictor.F0.0", H, H, S, false, is_mlx_conv,
+	                             tmp.f0_blks[0], err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "predictor.F0.1", H, H_half, S, true, is_mlx_conv,
+	                             tmp.f0_blks[1], err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "predictor.F0.2", H_half, H_half, S, false, is_mlx_conv,
+	                             tmp.f0_blks[2], err)) != 0 ||
+	    (rc = load_conv1d(store, "predictor.F0_proj", 1u, H_half, 1u, 1u, 1u, 1u, true,
+	                      is_mlx_conv, tmp.f0_proj, err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "predictor.N.0", H, H, S, false, is_mlx_conv,
+	                             tmp.n_blks[0], err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "predictor.N.1", H, H_half, S, true, is_mlx_conv,
+	                             tmp.n_blks[1], err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "predictor.N.2", H_half, H_half, S, false, is_mlx_conv,
+	                             tmp.n_blks[2], err)) != 0 ||
+	    (rc = load_conv1d(store, "predictor.N_proj", 1u, H_half, 1u, 1u, 1u, 1u, true,
+	                      is_mlx_conv, tmp.n_proj, err)) != 0) {
+		return rc;
+	}
+
+	/* 4. Decoder & iSTFTNet Generator */
+	const uint32_t M = cfg.decoder_mid_dim();
+	const uint32_t dim_in = cfg.dim_in;
+	const uint32_t dec_ch_in = cfg.decoder_block_in_dim();
+	const uint32_t up_init = cfg.decoder_final_dim();
+	if ((rc = load_conv1d(store, "decoder.F0_conv", 1u, 1u, 3u, 2u, 1u, 1u, true, is_mlx_conv,
+	                      tmp.dec_f0_conv, err)) != 0 ||
+	    (rc = load_conv1d(store, "decoder.N_conv", 1u, 1u, 3u, 2u, 1u, 1u, true, is_mlx_conv,
+	                      tmp.dec_n_conv, err)) != 0 ||
+	    (rc = load_conv1d(store, "decoder.asr_res.0", dim_in, H, 1u, 1u, 1u, 1u, true,
+	                      is_mlx_conv, tmp.dec_asr_res, err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "decoder.encode", cfg.decoder_encode_in_dim(), M, S,
+	                             false, is_mlx_conv, tmp.dec_encode, err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "decoder.decode.0", dec_ch_in, M, S, false, is_mlx_conv,
+	                             tmp.dec_decode[0], err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "decoder.decode.1", dec_ch_in, M, S, false, is_mlx_conv,
+	                             tmp.dec_decode[1], err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "decoder.decode.2", dec_ch_in, M, S, false, is_mlx_conv,
+	                             tmp.dec_decode[2], err)) != 0 ||
+	    (rc = load_adain_res_blk(store, "decoder.decode.3", dec_ch_in, up_init, S, true,
+	                             is_mlx_conv, tmp.dec_decode[3], err)) != 0) {
+		return rc;
+	}
+
+	const uint32_t n_fft = cfg.istftnet.gen_istft_n_fft;
+	const uint32_t har_ch = n_fft + 2u;
+	if ((rc = load_linear(store, "decoder.generator.m_source.l_linear", 1u, 9u, true,
+	                      tmp.gen_source_linear, err)) != 0)
+		return rc;
+
+	const size_t n_ups = cfg.istftnet.upsample_rates.size();
+	const size_t n_res_k = cfg.istftnet.resblock_kernel_sizes.size();
+	tmp.gen_ups.resize(n_ups);
+	tmp.gen_noise_convs.resize(n_ups);
+	tmp.gen_noise_res.resize(n_ups);
+	tmp.gen_resblocks.resize(n_ups * n_res_k);
+
+	for (size_t i = 0u; i < n_ups; ++i) {
+		const uint32_t ch_in = up_init >> i;
+		const uint32_t ch_out = ch_in >> 1u;
+		const uint32_t u_rate = cfg.istftnet.upsample_rates[i];
+		const uint32_t u_kern = cfg.istftnet.upsample_kernel_sizes[i];
+		if ((rc = load_conv_t1d(store, "decoder.generator.ups." + std::to_string(i), ch_in,
+		                        ch_out, u_kern, u_rate, 1u, true, is_mlx_conv,
+		                        tmp.gen_ups[i], err)) != 0)
+			return rc;
+
+		uint32_t nc_k = 1u;
+		uint32_t nc_s = 1u;
+		if (i + 1u < n_ups) {
+			uint32_t prod = 1u;
+			for (size_t j = i + 1u; j < n_ups; ++j)
+				prod *= cfg.istftnet.upsample_rates[j];
+			nc_k = 2u * prod;
+			nc_s = prod;
+		}
+		if ((rc = load_conv1d(store, "decoder.generator.noise_convs." + std::to_string(i),
+		                      ch_out, har_ch, nc_k, nc_s, 1u, 1u, true, is_mlx_conv,
+		                      tmp.gen_noise_convs[i], err)) != 0)
+			return rc;
+
+		const std::string nr_pfx = "decoder.generator.noise_res." + std::to_string(i);
+		const uint32_t nr_k = infer_conv1d_kernel_from_store(
+			store, nr_pfx + ".convs1.0", ch_out, (ch_out == 128u) ? 11u : 7u);
+		if ((rc = load_adain_resblock1(store, nr_pfx, ch_out, nr_k, {1u, 3u, 5u}, S,
+		                               is_mlx_conv, tmp.gen_noise_res[i], err)) != 0)
+			return rc;
+
+		for (size_t j = 0u; j < n_res_k; ++j) {
+			const size_t rb_idx = i * n_res_k + j;
+			const std::string rb_pfx =
+				"decoder.generator.resblocks." + std::to_string(rb_idx);
+			if ((rc = load_adain_resblock1(
+				     store, rb_pfx, ch_out, cfg.istftnet.resblock_kernel_sizes[j],
+				     cfg.istftnet.resblock_dilation_sizes[j], S, is_mlx_conv,
+				     tmp.gen_resblocks[rb_idx], err)) != 0)
+				return rc;
+		}
+	}
+
+	const uint32_t ch_last = up_init >> n_ups;
+	rc = load_conv1d(store, "decoder.generator.conv_post", har_ch, ch_last, 7u, 1u, 1u, 1u,
+	                 true, is_mlx_conv, tmp.gen_conv_post, err);
+	if (rc != 0)
+		return rc;
+	out = std::move(tmp);
+	return 0;
+}
 
 int kokoro_load_voicepack(const std::string &model_dir, std::string_view voice_spec,
                           KokoroVoicePack &out, std::string &resolved_voice, std::string *err,

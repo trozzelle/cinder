@@ -56,6 +56,15 @@ struct KvHolderSet {
 KvHolderSet resolve_kv_holders(ExecMode mode, DraftMode draft_mode, ComputeBackend *primary,
                                ComputeBackend *secondary);
 
+struct Slot0EvalTarget {
+	ComputeBackend *util_be = nullptr;
+	ComputeBackend *secondary_kv = nullptr; /* non-null iff LayerSplit dual-KV active */
+	bool dual_kv = false;
+
+	void reset_slot0() const;
+	void truncate_slot0(uint32_t keep_blocks) const;
+};
+
 struct PrefillStepContext {
 	uint32_t slot_id = 0u;
 	const int32_t *prompt_ids = nullptr;
@@ -270,6 +279,8 @@ public:
 
 	virtual KvHolderSet kv_holders() const = 0;
 	virtual ComputeBackend *head_backend_for_step(bool is_prefill) const = 0;
+	virtual Slot0EvalTarget
+	resolve_slot0_eval_target(bool use_decode_backend = false) const = 0;
 	virtual bool is_disagg() const
 	{
 		return false;
@@ -370,6 +381,7 @@ public:
 
 	KvHolderSet kv_holders() const override;
 	ComputeBackend *head_backend_for_step(bool is_prefill) const override;
+	Slot0EvalTarget resolve_slot0_eval_target(bool use_decode_backend) const override;
 	bool supports_prediction_verify() const override;
 	void lora_targets(bool is_eval_utility, bool use_decode_backend, bool &include_primary,
 	                  bool &include_secondary) const override;
@@ -395,6 +407,7 @@ public:
 
 	KvHolderSet kv_holders() const override;
 	ComputeBackend *head_backend_for_step(bool is_prefill) const override;
+	Slot0EvalTarget resolve_slot0_eval_target(bool use_decode_backend) const override;
 	void lora_targets(bool is_eval_utility, bool use_decode_backend, bool &include_primary,
 	                  bool &include_secondary) const override;
 
@@ -498,6 +511,7 @@ public:
 
 	KvHolderSet kv_holders() const override;
 	ComputeBackend *head_backend_for_step(bool is_prefill) const override;
+	Slot0EvalTarget resolve_slot0_eval_target(bool use_decode_backend) const override;
 	void lora_targets(bool is_eval_utility, bool use_decode_backend, bool &include_primary,
 	                  bool &include_secondary) const override;
 
@@ -535,6 +549,7 @@ public:
 
 	KvHolderSet kv_holders() const override;
 	ComputeBackend *head_backend_for_step(bool is_prefill) const override;
+	Slot0EvalTarget resolve_slot0_eval_target(bool use_decode_backend) const override;
 	bool is_disagg() const override
 	{
 		return true;
