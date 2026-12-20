@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <string>
 
 namespace cinder {
@@ -1668,6 +1669,9 @@ int resolve_model_weights(const ModelStore &store,
 			return -EINVAL;
 	}
 
+	if (plan.slice.exp_end != std::numeric_limits<uint32_t>::max() &&
+	    plan.slice.exp_start > plan.slice.exp_end)
+		return -EINVAL;
 	out.experts_only = plan.slice.experts_only;
 	out.exp_start    = cfg.is_moe() ? std::min(plan.slice.exp_start, cfg.n_experts) : 0u;
 	out.exp_end      = cfg.is_moe() ? std::min(plan.slice.exp_end, cfg.n_experts) : 0u;

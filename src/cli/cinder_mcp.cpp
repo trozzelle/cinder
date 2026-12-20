@@ -10,6 +10,8 @@
 
 #include "cli/cinder_speak.h"
 #include "cli/cinder_transcribe.h"
+#include "engine_options.h"
+#include "hip_runtime.h"
 #include "json.h"
 #include "net_socket.h"
 
@@ -26,6 +28,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -141,13 +144,7 @@ std::string errno_text(int rc)
  * Strict argument reading
  * ------------------------------------------------------------------------------------------- */
 
-/* Enumerated argument values (shared by validation and the advertised JSON schemas). */
-const char *const kModeValues[] = {"auto",           "single-metal",  "single-hip",
-                                   "single-cuda",    "layer-split",   "expert-split",
-                                   "prefill-decode", "prefill-accel", "single-cpu"};
-const char *const kPolicyValues[] = {"hip-first",  "metal-first",   "unified-first",
-                                     "metal-only", "prefill-first", "cuda-first"};
-const char *const kKvTypeValues[] = {"f16", "q8_0", "q4_0", "bf16"};
+/* Enumerated argument values (mode/policy/kv_type come from engine_options.h). */
 const char *const kEffortValues[] = {"none", "low", "medium", "high"};
 const char *const kRoleValues[] = {"system", "user", "assistant", "tool"};
 const char *const kTranscribeFormats[] = {"text", "json", "verbose_json", "srt", "vtt"};
@@ -247,27 +244,35 @@ public:
 	}
 
 	/* Optional string restricted to `allowed`; out is left untouched when absent. */
-	template <size_t N>
-	bool opt_enum(const char *key, const char *const (&allowed)[N], std::string &out)
+	bool opt_enum(const char *key, std::span<const std::string_view> allowed, std::string &out)
 	{
 		std::string v;
 		if (!opt_string(key, v))
 			return false;
 		if (v.empty() && !get(key))
 			return true;
-		for (const char *a : allowed) {
+		for (std::string_view a : allowed) {
 			if (v == a) {
 				out = v;
 				return true;
 			}
 		}
 		std::string list;
-		for (const char *a : allowed) {
+		for (std::string_view a : allowed) {
 			if (!list.empty())
 				list += "|";
-			list += a;
+			list.append(a);
 		}
 		return fail(std::string("'") + key + "' must be one of " + list);
+	}
+
+	template <size_t N>
+	bool opt_enum(const char *key, const char *const (&allowed)[N], std::string &out)
+	{
+		std::string_view views[N];
+		for (size_t i = 0u; i < N; ++i)
+			views[i] = allowed[i];
+		return opt_enum(key, std::span<const std::string_view>(views, N), out);
 	}
 
 	bool fail(std::string msg)
@@ -324,14 +329,22 @@ JsonValue sp_number(const char *desc, double minimum, double maximum)
 	return o;
 }
 
-template <size_t N> JsonValue sp_enum(const char *desc, const char *const (&values)[N])
+JsonValue sp_enum(const char *desc, std::span<const std::string_view> values)
 {
 	JsonValue o = sp_typed("string", desc);
 	JsonValue arr = JsonValue::make_array();
-	for (const char *v : values)
-		arr.push_back(JsonValue(v));
+	for (std::string_view v : values)
+		arr.push_back(JsonValue(std::string(v)));
 	o["enum"] = std::move(arr);
 	return o;
+}
+
+template <size_t N> JsonValue sp_enum(const char *desc, const char *const (&values)[N])
+{
+	std::string_view views[N];
+	for (size_t i = 0u; i < N; ++i)
+		views[i] = values[i];
+	return sp_enum(desc, std::span<const std::string_view>(views, N));
 }
 
 JsonValue sp_object(const char *desc)
@@ -831,42 +844,25 @@ McpToolResult tool_model_info(const CtxPtr &c, const JsonValue &args)
 	std::string model, mode, policy, kv_type;
 	std::optional<int64_t> context_len;
 	a.req_string("model", model);
-	a.opt_enum("mode", kModeValues, mode);
-	a.opt_enum("auto_policy", kPolicyValues, policy);
+	a.opt_enum("mode", canonical_exec_mode_names_with_auto(), mode);
+	a.opt_enum("auto_policy", canonical_auto_policy_names(), policy);
 	a.opt_int("context_len", 0, 0xFFFFFFFFll, context_len);
-	a.opt_enum("kv_type", kKvTypeValues, kv_type);
+	a.opt_enum("kv_type", canonical_kv_type_names(), kv_type);
 	if (!a.ok())
 		return invalid_args(*c, a);
 
 	FitRequest freq;
 	if (!policy.empty())
-		(void)parse_auto_policy(policy, freq.policy);
+		(void)parse_auto_policy_name(policy, freq.policy);
 	if (!mode.empty() && mode != "auto") {
 		freq.mode_explicit = true;
-		if (mode == "single-metal")
-			freq.explicit_mode = FitExecMode::SingleMetal;
-		else if (mode == "single-hip")
-			freq.explicit_mode = FitExecMode::SingleHip;
-		else if (mode == "single-cuda")
-			freq.explicit_mode = FitExecMode::SingleCuda;
-		else if (mode == "layer-split")
-			freq.explicit_mode = FitExecMode::LayerSplit;
-		else if (mode == "expert-split")
-			freq.explicit_mode = FitExecMode::ExpertSplit;
-		else if (mode == "prefill-decode")
-			freq.explicit_mode = FitExecMode::PrefillDecode;
-		else if (mode == "prefill-accel")
-			freq.explicit_mode = FitExecMode::PrefillAccel;
-		else
-			freq.explicit_mode = FitExecMode::SingleCpu;
+		(void)parse_exec_mode(mode, freq.explicit_mode);
 	}
 	if (context_len)
 		freq.requested_context_len = static_cast<uint32_t>(*context_len);
 	if (!kv_type.empty()) {
-		const KvCacheType kv = kv_type == "q8_0"   ? KvCacheType::Q8_0
-		                       : kv_type == "q4_0" ? KvCacheType::Q4_0
-		                       : kv_type == "bf16" ? KvCacheType::BF16
-		                                           : KvCacheType::F16;
+		KvCacheType kv = KvCacheType::F16;
+		(void)parse_kv_cache_type(kv_type, kv);
 		freq.kv_type_k = kv;
 		freq.kv_type_v = kv;
 	}
@@ -1631,13 +1627,11 @@ HardwareProfile default_probe_hardware(bool skip_egpu)
 	}
 	HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, hip_dart);
 	if (!skip_egpu) {
-		normalize_hardware_profile(hw);
 		std::vector<ExternalGpuInfo> cuda_devs;
 		if (probe_cuda_devices(cuda_devs) == 0) {
 			for (auto &cd : cuda_devs)
 				hw.external_gpus.push_back(std::move(cd));
 		}
-		normalize_hardware_profile(hw);
 	}
 	return hw;
 }
@@ -1678,10 +1672,12 @@ JsonValue schema_model_info()
 {
 	SchemaProps p;
 	add_prop(p, "model", sp_string("Cached model ID or local model path"));
-	add_prop(p, "mode", sp_enum("Execution mode (default auto)", kModeValues));
-	add_prop(p, "auto_policy", sp_enum("Placement policy for auto mode", kPolicyValues));
+	add_prop(p, "mode",
+	         sp_enum("Execution mode (default auto)", canonical_exec_mode_names_with_auto()));
+	add_prop(p, "auto_policy",
+	         sp_enum("Placement policy for auto mode", canonical_auto_policy_names()));
 	add_prop(p, "context_len", sp_int("Context length in tokens (0 = auto)", 0));
-	add_prop(p, "kv_type", sp_enum("KV cache type", kKvTypeValues));
+	add_prop(p, "kv_type", sp_enum("KV cache type", canonical_kv_type_names()));
 	return make_schema(std::move(p), {"model"});
 }
 

@@ -21,13 +21,14 @@
  * window. One in-order stream carries the forward pass.
  */
 
-#include "artifact_paths.h"
 #include "backend.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
+#include "hip_runtime.h"
 #include "inkling2_model.h"
 #include "moe_grouping.h"
 #include "quant_format.h"
+#include "scope_capture.h"
 #include "scope_types.h"
 
 #include <algorithm>
@@ -35,10 +36,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -49,220 +47,26 @@
 namespace cinder {
 namespace {
 
-/* -------------------------------------------------------------------------- */
-/* Minimal dynamic HIP 7 ABI (zero compile-time ROCm header dependency)       */
-/* -------------------------------------------------------------------------- */
-
-constexpr hipError_t   kHipSuccess              = 0;
-constexpr int          kHipMemcpyHostToDevice   = 1;
-constexpr int          kHipMemcpyDeviceToHost   = 2;
-constexpr int          kHipMemcpyDeviceToDevice = 3;
-constexpr unsigned int kHipStreamNonBlocking    = 1u;
-constexpr unsigned int kHipEventDisableTiming   = 2u;
-constexpr int          kCuDevAttrCcMajor        = 75;
-constexpr int          kCuDevAttrCcMinor        = 76;
-
-struct HipApi {
-	void *dl       = nullptr;
-	bool  is_cuda  = false;
-	int   cuda_dev = 0;
-	void *cuda_ctx = nullptr;
-
-	hipError_t (*hipInit)(unsigned int) = nullptr;
-	hipError_t (*hipGetDeviceCount)(int *) = nullptr;
-	hipError_t (*hipSetDevice)(int) = nullptr;
-	hipError_t (*hipDeviceGetName)(char *, int, int) = nullptr;
-	hipError_t (*hipMemGetInfo)(size_t *, size_t *) = nullptr; /* optional: minimal runtimes may lack it */
-	const char *(*hipGetErrorName)(hipError_t) = nullptr;
-
-	hipError_t (*hipMalloc)(void **, size_t) = nullptr;
-	hipError_t (*hipFree)(void *) = nullptr;
-	hipError_t (*hipHostMalloc)(void **, size_t, unsigned int) = nullptr;
-	hipError_t (*hipHostGetDevicePointer)(void **, void *, unsigned int) = nullptr;
-	hipError_t (*hipHostFree)(void *) = nullptr;
-
-	hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t) = nullptr;
-	hipError_t (*hipMemsetAsync)(void *, int, size_t, hipStream_t) = nullptr;
-
-	hipError_t (*hipModuleLoadData)(hipModule_t *, const void *) = nullptr;
-	hipError_t (*hipModuleUnload)(hipModule_t) = nullptr;
-	hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t, const char *) = nullptr;
-	hipError_t (*hipModuleLaunchKernel)(hipFunction_t,
-					    unsigned int, unsigned int, unsigned int,
-					    unsigned int, unsigned int, unsigned int,
-					    unsigned int, hipStream_t,
-					    void **, void **) = nullptr;
-
-	hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int) = nullptr;
-	hipError_t (*hipStreamDestroy)(hipStream_t) = nullptr;
-
-	hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int) = nullptr;
-	hipError_t (*hipEventDestroy)(hipEvent_t) = nullptr;
-	hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
-	hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
-
-	/* Standard NVIDIA CUDA Driver API (macnv libcuda.dylib) typed entry points */
-	hipError_t (*cuDeviceGet)(int *, int) = nullptr;
-	hipError_t (*cuDevicePrimaryCtxRetain)(void **, int) = nullptr;
-	hipError_t (*cuCtxSetCurrent)(void *) = nullptr;
-	hipError_t (*cuDeviceGetAttribute)(int *, int, int) = nullptr;
-	hipError_t (*cuGetErrorName)(hipError_t, const char **) = nullptr;
-	hipError_t (*cuMemAlloc)(uint64_t *, size_t) = nullptr;
-	hipError_t (*cuMemFree)(uint64_t) = nullptr;
-	hipError_t (*cuMemcpyHtoDAsync)(uint64_t, const void *, size_t, hipStream_t) = nullptr;
-	hipError_t (*cuMemcpyDtoHAsync)(void *, uint64_t, size_t, hipStream_t) = nullptr;
-	hipError_t (*cuMemcpyDtoDAsync)(uint64_t, uint64_t, size_t, hipStream_t) = nullptr;
-	hipError_t (*cuMemsetD8Async)(uint64_t, unsigned char, size_t, hipStream_t) = nullptr;
-	hipError_t (*cuModuleLoad)(hipModule_t *, const char *) = nullptr;
-
-	/* Optional (an older runtime may lack them): HIP/CUDA Graph capture and replay. */
-	HipGraphApi graph;
-
-	hipError_t activate_device_0()
-	{
-		if (!is_cuda)
-			return hipSetDevice(0);
-		if (!cuda_ctx) {
-			hipError_t rc = cuDeviceGet(&cuda_dev, 0);
-			if (rc != kHipSuccess)
-				return rc;
-			rc = cuDevicePrimaryCtxRetain(&cuda_ctx, cuda_dev);
-			if (rc != kHipSuccess)
-				return rc;
-		}
-		return cuCtxSetCurrent(cuda_ctx);
-	}
-
-	hipError_t bind_current_thread() const
-	{
-		if (!is_cuda)
-			return hipSetDevice ? hipSetDevice(0) : -ENODEV;
-		return (cuCtxSetCurrent && cuda_ctx) ? cuCtxSetCurrent(cuda_ctx) : -ENODEV;
-	}
-
-	bool query_cc(int &maj, int &min) const
-	{
-		if (!is_cuda || !cuDeviceGetAttribute)
-			return false;
-		int a = 0, b = 0;
-		if (cuDeviceGetAttribute(&a, kCuDevAttrCcMajor, cuda_dev) != kHipSuccess ||
-		    cuDeviceGetAttribute(&b, kCuDevAttrCcMinor, cuda_dev) != kHipSuccess ||
-		    a <= 0 || b < 0)
-			return false;
-		maj = a;
-		min = b;
-		return true;
-	}
-
-	hipError_t malloc_dev(void **ptr, size_t bytes) const
-	{
-		if (!is_cuda)
-			return hipMalloc(ptr, bytes);
-		uint64_t dptr = 0u;
-		const hipError_t rc = cuMemAlloc(&dptr, bytes);
-		if (rc == kHipSuccess && ptr)
-			*ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(dptr));
-		return rc;
-	}
-
-	hipError_t free_dev(void *ptr) const
-	{
-		if (!is_cuda)
-			return hipFree(ptr);
-		return cuMemFree(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)));
-	}
-
-	hipError_t memcpy_async(void *dst, const void *src, size_t bytes, int kind, hipStream_t s) const
-	{
-		if (!is_cuda)
-			return hipMemcpyAsync(dst, src, bytes, kind, s);
-		switch (kind) {
-		case kHipMemcpyHostToDevice:
-			return cuMemcpyHtoDAsync(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)), src, bytes, s);
-		case kHipMemcpyDeviceToHost:
-			return cuMemcpyDtoHAsync(dst, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), bytes, s);
-		case kHipMemcpyDeviceToDevice:
-			return cuMemcpyDtoDAsync(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)),
-						 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), bytes, s);
-		default:
-			return 1;
-		}
-	}
-
-	hipError_t memset_async(void *dst, int value, size_t bytes, hipStream_t s) const
-	{
-		if (!is_cuda)
-			return hipMemsetAsync(dst, value, bytes, s);
-		return cuMemsetD8Async(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)),
-				       static_cast<unsigned char>(value & 0xFF), bytes, s);
-	}
-};
+constexpr int kHipMemcpyHostToDevice = 1;
+constexpr int kHipMemcpyDeviceToHost = 2;
+constexpr int kHipMemcpyDeviceToDevice = 3;
 
 struct GpuRuntimeSpec {
 	BackendKind kind;
-	uint32_t    snap_magic;
+	GpuRuntimeFlavor flavor;
+	uint32_t snap_magic;
 	const char *tag;
-	const char *default_device_name;
-	const char *lib_name;
-	const char *lib_env;
-	const char *lib_flag;
-	const char *code_name;
-	const char *code_env;
-	const char *code_flag;
 	const char *graph_label;
-	bool        require_elf_only;
 	bool (*graph_disabled_by_env)();
 	HipGraphApi (*load_graph_api)(void *);
-	std::vector<std::string> (*lib_candidates)(const std::string &);
-
-	const char *sym_init;
-	const char *sym_get_device_count;
-	const char *sym_set_device;
-	const char *sym_device_get_name;
-	const char *sym_mem_get_info;
-	const char *sym_module_unload;
-	const char *sym_module_get_function;
-	const char *sym_module_launch_kernel;
-	const char *sym_stream_create_with_flags;
-	const char *sym_stream_destroy;
-	const char *sym_event_create_with_flags;
-	const char *sym_event_destroy;
-	const char *sym_event_record;
-	const char *sym_event_synchronize;
 };
 
 const GpuRuntimeSpec &hip_runtime_spec()
 {
 	static const GpuRuntimeSpec kSpec{
-		BackendKind::Hip,
-		kSnapMagicHip,
-		"Inkling2HipBackend",
-		"AMD GPU (HIP)",
-		"libamdhip64.dylib",
-		"CINDER_HIP_LIB",
-		"--hip-lib",
-		"r9700_ops.hsaco",
-		"CINDER_HSACO",
-		"--hsaco",
-		"HIP Graph",
-		false,
-		&hip_graph_disabled_by_env,
+		BackendKind::Hip,     GpuRuntimeFlavor::Hip, kSnapMagicHip,
+		"Inkling2HipBackend", "HIP Graph",           &hip_graph_disabled_by_env,
 		&load_hip_graph_api,
-		&engine::hip_lib_candidates,
-		"hipInit",
-		"hipGetDeviceCount",
-		"hipSetDevice",
-		"hipDeviceGetName",
-		"hipMemGetInfo",
-		"hipModuleUnload",
-		"hipModuleGetFunction",
-		"hipModuleLaunchKernel",
-		"hipStreamCreateWithFlags",
-		"hipStreamDestroy",
-		"hipEventCreateWithFlags",
-		"hipEventDestroy",
-		"hipEventRecord",
-		"hipEventSynchronize",
 	};
 	return kSpec;
 }
@@ -270,119 +74,11 @@ const GpuRuntimeSpec &hip_runtime_spec()
 const GpuRuntimeSpec &cuda_runtime_spec()
 {
 	static const GpuRuntimeSpec kSpec{
-		BackendKind::Cuda,
-		kSnapMagicCuda,
-		"Inkling2CudaBackend",
-		"NVIDIA GPU (CUDA)",
-		"libcuda.dylib",
-		"CINDER_CUDA_LIB",
-		"--cuda-lib",
-		"cuda_sm86_ops.cubin",
-		"CINDER_CUBIN",
-		"--cubin",
-		"CUDA Graph",
-		true,
-		&cuda_graph_disabled_by_env,
+		BackendKind::Cuda,     GpuRuntimeFlavor::Cuda, kSnapMagicCuda,
+		"Inkling2CudaBackend", "CUDA Graph",           &cuda_graph_disabled_by_env,
 		&load_cuda_graph_api,
-		&engine::cuda_lib_candidates,
-		"cuInit",
-		"cuDeviceGetCount",
-		"cuCtxSetCurrent",
-		"cuDeviceGetName",
-		"cuMemGetInfo_v2",
-		"cuModuleUnload",
-		"cuModuleGetFunction",
-		"cuLaunchKernel",
-		"cuStreamCreate",
-		"cuStreamDestroy_v2",
-		"cuEventCreate",
-		"cuEventDestroy_v2",
-		"cuEventRecord",
-		"cuEventSynchronize",
 	};
 	return kSpec;
-}
-
-template <typename FnPtr>
-bool load_sym(void *dl, const char *tag, const char *name, FnPtr &out, bool required = true)
-{
-	if (!name) {
-		out = nullptr;
-		return !required;
-	}
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		if (required)
-			std::fprintf(stderr, "%s: missing symbol '%s'\n", tag, name);
-		out = nullptr;
-		return !required;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
-}
-
-/* An explicit path is used verbatim (never falls back to a different library). */
-std::string resolve_runtime_lib_path(const GpuRuntimeSpec &spec, const std::string &explicit_path)
-{
-	if (!explicit_path.empty())
-		return explicit_path;
-	if (spec.kind == BackendKind::Cuda) {
-		if (std::string env = engine::resolve_env_cuda_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(spec.lib_candidates(engine::executable_dir()));
-		    !rel.empty())
-			return rel;
-		const char *macnv_home = std::getenv("MACNV_HOME");
-		const char *home       = std::getenv("HOME");
-		return engine::first_readable(engine::macnv_cuda_lib_candidates(
-			macnv_home ? macnv_home : "", home ? home : ""));
-	}
-	if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-		return env;
-	if (std::string rel = engine::first_readable(spec.lib_candidates(engine::executable_dir()));
-	    !rel.empty())
-		return rel;
-	const char *macrdna_home = std::getenv("MACRDNA_HOME");
-	const char *home         = std::getenv("HOME");
-	return engine::first_readable(engine::macrdna_hip_lib_candidates(
-		macrdna_home ? macrdna_home : "", home ? home : ""));
-}
-
-std::string resolve_code_object_path(const GpuRuntimeSpec &spec,
-				     const HipApi &api,
-				     const std::string &explicit_path)
-{
-	if (!explicit_path.empty())
-		return explicit_path;
-	if (const char *env = std::getenv(spec.code_env); env && env[0] != '\0')
-		return std::string(env);
-
-	if (spec.kind == BackendKind::Cuda) {
-		int cc_major = 8;
-		int cc_minor = 6;
-		int maj = 0, min = 0;
-		if (api.query_cc(maj, min)) {
-			cc_major = maj;
-			cc_minor = min;
-		}
-		return engine::first_readable(
-			engine::cubin_candidates(engine::executable_dir(), cc_major, cc_minor));
-	}
-	return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
 }
 /* -------------------------------------------------------------------------- */
 /* Kernel contract constants (engine/kernels/inkling2_ops.hip)                */
@@ -513,16 +209,16 @@ struct HipScratch {
 	uint32_t          moe_group_n_local  = 0u;
 };
 
-class Inkling2HipBackend final : public ComputeBackend {
+class Inkling2HipBackend final : public ComputeBackend, private ScopeCapability
+{
 public:
 	explicit Inkling2HipBackend(const GpuRuntimeSpec &spec = hip_runtime_spec()) : spec_(spec) {}
 
 	~Inkling2HipBackend() override
 	{
-		if (api_.dl) {
+		if (rt_.ready()) {
 			(void)bind_thread();
-			if (stream_ && sync_ev_)
-				(void)sync();
+			(void)sync();
 			invalidate_graphs();
 			/* Handlers release their device tables in reset(); those live in registry_pool_, which goes last. */
 			quant_registry_.reset();
@@ -534,20 +230,8 @@ public:
 			free_pool(weight_pool_);
 			free_pool(registry_pool_);
 			free_pool(persist_pool_);
-			if (sync_ev_) {
-				(void)api_.hipEventDestroy(sync_ev_);
-				sync_ev_ = nullptr;
-			}
-			if (stream_) {
-				(void)api_.hipStreamDestroy(stream_);
-				stream_ = nullptr;
-			}
-			if (module_) {
-				(void)api_.hipModuleUnload(module_);
-				module_ = nullptr;
-			}
-			/* The runtime library stays loaded: dlclose() after hipInit() races libhrx teardown. */
 		}
+		rt_.shutdown();
 	}
 
 	int init(const std::string &lib_path, const std::string &code_path, const HipQuantOps *extra_ops,
@@ -555,164 +239,35 @@ public:
 	{
 		extra_ops_   = extra_ops;
 		extra_state_ = extra_state;
-		std::string resolved = resolve_runtime_lib_path(spec_, lib_path);
-		if (resolved.empty()) {
-			std::fprintf(stderr,
-				     "%s: could not locate %s (install %s, pass %s, or set %s / %s / %s)\n",
-				     spec_.tag, spec_.lib_name,
-				     (spec_.kind == BackendKind::Cuda) ? "macnv" : "macrdna",
-				     spec_.lib_flag, spec_.lib_env,
-				     (spec_.kind == BackendKind::Cuda) ? "MACNV_CUDA_LIB" : "MACRDNA_HIP_LIB",
-				     (spec_.kind == BackendKind::Cuda) ? "MACNV_HOME" : "MACRDNA_HOME");
-			return -ENODEV;
-		}
-		void *dl = dlopen(resolved.c_str(), RTLD_NOW | RTLD_LOCAL);
-		if (!dl) {
-			std::fprintf(stderr, "%s: dlopen(%s) failed: %s\n",
-				     spec_.tag, resolved.c_str(), dlerror());
-			return -ENODEV;
-		}
+		HipRuntimeConfig rcfg{};
+		rcfg.flavor = spec_.flavor;
+		rcfg.lib_path = lib_path;
+		rcfg.module_path = code_path;
+		rcfg.require_memset = true;
+		rcfg.load_module = true;
+		rcfg.h2d_chunk_bytes = kInk2H2DChunkBytes;
 
-		HipApi api{};
-		api.dl      = dl;
-		api.is_cuda = (spec_.kind == BackendKind::Cuda);
-		bool ok = true;
-		ok &= load_sym(dl, spec_.tag, spec_.sym_init,                     api.hipInit);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_get_device_count,         api.hipGetDeviceCount);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_device_get_name,          api.hipDeviceGetName);
-		(void)load_sym(dl, spec_.tag, spec_.sym_mem_get_info,             api.hipMemGetInfo, false);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_module_unload,            api.hipModuleUnload);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_module_get_function,      api.hipModuleGetFunction);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_module_launch_kernel,     api.hipModuleLaunchKernel);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_stream_create_with_flags, api.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_stream_destroy,           api.hipStreamDestroy);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_event_create_with_flags,  api.hipEventCreateWithFlags);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_event_destroy,            api.hipEventDestroy);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_event_record,             api.hipEventRecord);
-		ok &= load_sym(dl, spec_.tag, spec_.sym_event_synchronize,        api.hipEventSynchronize);
-		if (api.is_cuda) {
-			ok &= load_sym(dl, spec_.tag, "cuDeviceGet",              api.cuDeviceGet);
-			ok &= load_sym(dl, spec_.tag, "cuDevicePrimaryCtxRetain", api.cuDevicePrimaryCtxRetain);
-			ok &= load_sym(dl, spec_.tag, "cuCtxSetCurrent",          api.cuCtxSetCurrent);
-			(void)load_sym(dl, spec_.tag, "cuDeviceGetAttribute",     api.cuDeviceGetAttribute, false);
-			(void)load_sym(dl, spec_.tag, "cuGetErrorName",           api.cuGetErrorName, false);
-			ok &= load_sym(dl, spec_.tag, "cuMemAlloc_v2",            api.cuMemAlloc);
-			ok &= load_sym(dl, spec_.tag, "cuMemFree_v2",             api.cuMemFree);
-			ok &= load_sym(dl, spec_.tag, "cuMemcpyHtoDAsync_v2",     api.cuMemcpyHtoDAsync);
-			ok &= load_sym(dl, spec_.tag, "cuMemcpyDtoHAsync_v2",     api.cuMemcpyDtoHAsync);
-			ok &= load_sym(dl, spec_.tag, "cuMemcpyDtoDAsync_v2",     api.cuMemcpyDtoDAsync);
-			ok &= load_sym(dl, spec_.tag, "cuMemsetD8Async",          api.cuMemsetD8Async);
-			ok &= load_sym(dl, spec_.tag, "cuModuleLoad",             api.cuModuleLoad);
-			(void)load_sym(dl, spec_.tag, "cuModuleLoadData",         api.hipModuleLoadData, false);
-		} else {
-			ok &= load_sym(dl, spec_.tag, "hipSetDevice",             api.hipSetDevice);
-			(void)load_sym(dl, spec_.tag, "hipGetErrorName",          api.hipGetErrorName, false);
-			ok &= load_sym(dl, spec_.tag, "hipMalloc",                api.hipMalloc);
-			ok &= load_sym(dl, spec_.tag, "hipFree",                  api.hipFree);
-			ok &= load_sym(dl, spec_.tag, "hipHostMalloc",            api.hipHostMalloc);
-			ok &= load_sym(dl, spec_.tag, "hipHostGetDevicePointer",  api.hipHostGetDevicePointer);
-			ok &= load_sym(dl, spec_.tag, "hipHostFree",              api.hipHostFree);
-			ok &= load_sym(dl, spec_.tag, "hipMemcpyAsync",           api.hipMemcpyAsync);
-			ok &= load_sym(dl, spec_.tag, "hipMemsetAsync",           api.hipMemsetAsync);
-			ok &= load_sym(dl, spec_.tag, "hipModuleLoadData",        api.hipModuleLoadData);
+		std::string rerr;
+		const int rrc = rt_.init(rcfg, &rerr);
+		if (rrc != 0) {
+			std::fprintf(stderr, "%s: %s\n", spec_.tag, rerr.c_str());
+			return rrc;
 		}
-		if (!ok) {
-			dlclose(dl);
-			return -ENODEV;
-		}
-
-		/* From here on the library stays loaded (see the destructor). */
-		hipError_t hrc = api.hipInit(0u);
-		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "%s: %s(0) failed: %d (%s)\n",
-				     spec_.tag, spec_.sym_init, hrc, err_name(api, hrc));
-			return -ENODEV;
-		}
-		int count = 0;
-		hrc = api.hipGetDeviceCount(&count);
-		if (hrc != kHipSuccess || count < 1) {
-			std::fprintf(stderr, "%s: %s failed: rc=%d count=%d\n",
-				     spec_.tag, spec_.sym_get_device_count, hrc, count);
-			return -ENODEV;
-		}
-		hrc = api.activate_device_0();
-		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "%s: %s(0) failed: %d (%s)\n",
-				     spec_.tag, spec_.sym_set_device, hrc, err_name(api, hrc));
-			return -EIO;
-		}
-		char name[128];
-		std::memset(name, 0, sizeof(name));
-		if (api.hipDeviceGetName(name, static_cast<int>(sizeof(name)), api.is_cuda ? api.cuda_dev : 0) == kHipSuccess &&
-		    name[0] != '\0')
-			device_name_ = name;
-		else
-			device_name_ = spec_.default_device_name;
-		if (api.hipMemGetInfo) {
-			size_t free_b = 0u, total_b = 0u;
-			if (api.hipMemGetInfo(&free_b, &total_b) == kHipSuccess)
-				total_vram_bytes_ = static_cast<uint64_t>(total_b);
-		}
-		api.graph = spec_.load_graph_api(dl);
-		api_ = api;
+		const HipRuntimeApi &api = rt_.api();
 		if (spec_.kind == BackendKind::Hip) {
-			hip_alloc_fns_.host_malloc             = api_.hipHostMalloc;
-			hip_alloc_fns_.host_get_device_pointer = api_.hipHostGetDevicePointer;
-			hip_alloc_fns_.host_free               = api_.hipHostFree;
+			if (!api.hipHostMalloc || !api.hipHostGetDevicePointer ||
+			    !api.hipHostFree) {
+				std::fprintf(stderr,
+				             "%s: missing hipHostMalloc/GetDevicePointer/Free\n",
+				             spec_.tag);
+				rt_.shutdown();
+				return -ENODEV;
+			}
+			hip_alloc_fns_.host_malloc = api.hipHostMalloc;
+			hip_alloc_fns_.host_get_device_pointer = api.hipHostGetDevicePointer;
+			hip_alloc_fns_.host_free = api.hipHostFree;
 		}
-		hrc = api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking);
-		if (hrc != kHipSuccess || !stream_) {
-			std::fprintf(stderr, "%s: %s failed: %d (%s)\n",
-				     spec_.tag, spec_.sym_stream_create_with_flags, hrc, err_name(api_, hrc));
-			stream_ = nullptr;
-			return -EIO;
-		}
-		hrc = api_.hipEventCreateWithFlags(&sync_ev_, kHipEventDisableTiming);
-		if (hrc != kHipSuccess || !sync_ev_) {
-			std::fprintf(stderr, "%s: %s failed: %d (%s)\n",
-				     spec_.tag, spec_.sym_event_create_with_flags, hrc, err_name(api_, hrc));
-			sync_ev_ = nullptr;
-			return -EIO;
-		}
-
-		const std::string resolved_code = resolve_code_object_path(spec_, api_, code_path);
-		if (resolved_code.empty()) {
-			std::fprintf(stderr,
-				     "%s: could not locate %s (pass %s or set %s)\n",
-				     spec_.tag, spec_.code_name, spec_.code_flag, spec_.code_env);
-			return -ENOENT;
-		}
-		std::vector<uint8_t> code_bytes;
-		if (!read_binary_file(resolved_code, code_bytes)) {
-			std::fprintf(stderr, "%s: failed reading code object '%s'\n",
-				     spec_.tag, resolved_code.c_str());
-			return -ENOENT;
-		}
-		const bool is_elf = code_bytes.size() >= 64u && code_bytes[0] == 0x7Fu &&
-				    code_bytes[1] == 'E' && code_bytes[2] == 'L' && code_bytes[3] == 'F';
-		const bool is_clang_bundle =
-			!spec_.require_elf_only &&
-			code_bytes.size() >= 64u &&
-			std::memcmp(code_bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		const bool is_ccob = !spec_.require_elf_only &&
-				     code_bytes.size() >= 24u &&
-				     std::memcmp(code_bytes.data(), "CCOB", 4u) == 0;
-		if (!is_elf && !is_clang_bundle && !is_ccob) {
-			std::fprintf(stderr,
-				     "%s: invalid code-object header (%zu bytes) in '%s'\n",
-				     spec_.tag, code_bytes.size(), resolved_code.c_str());
-			return -EINVAL;
-		}
-		if (api_.is_cuda && api_.cuModuleLoad)
-			hrc = api_.cuModuleLoad(&module_, resolved_code.c_str());
-		else
-			hrc = api_.hipModuleLoadData(&module_, code_bytes.data());
-		if (hrc != kHipSuccess || !module_) {
-			std::fprintf(stderr, "%s: module load(%s) failed: %d (%s)\n",
-				     spec_.tag, resolved_code.c_str(), hrc, err_name(api_, hrc));
-			module_ = nullptr;
-			return -EINVAL;
-		}
+		const HipGraphApi graph_api = spec_.load_graph_api(api.dl);
 
 		int rc = resolve_kernels();
 		if (rc != 0)
@@ -726,10 +281,11 @@ public:
 		 * Graph decode capture is optional: a runtime or code object without it, or a failed buffer, just
 		 * leaves decode eager. The DecodeStepArgs buffer stays the last allocation of creation.
 		 */
-		if (!spec_.graph_disabled_by_env() && api_.graph.available() && resolve_graph_kernels()) {
+		if (!spec_.graph_disabled_by_env() && graph_api.available() &&
+		    resolve_graph_kernels()) {
 			d_step_args_ = alloc_zero(persist_pool_, kDecodeStepArgsBufferBytes);
 			if (d_step_args_) {
-				graph_cache_.init(api_.graph);
+				graph_cache_.init(graph_api);
 				graph_ready_ = true;
 			}
 		}
@@ -737,8 +293,19 @@ public:
 	}
 
 	BackendKind kind() const override { return spec_.kind; }
-	std::string device_name() const override { return device_name_ + " (Inkling 2)"; }
-	uint64_t total_vram_bytes() const override { return total_vram_bytes_; }
+	std::string device_name() const override
+	{
+		return rt_.device_name() + " (Inkling 2)";
+	}
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
+	uint64_t total_vram_bytes() const override
+	{
+		return rt_.total_vram_bytes();
+	}
 
 	/* HIP has no Metal 4 MPP path: Auto, Scalar and Wmma are accepted, Mpp fails fast. */
 	int set_matmul_path(MatmulPath path) override
@@ -770,17 +337,17 @@ public:
 
 	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
 	{
-		return (spec_.kind == BackendKind::Hip && api_.dl) ? &hip_alloc_fns_ : nullptr;
+		return (spec_.kind == BackendKind::Hip && rt_.ready()) ? &hip_alloc_fns_ : nullptr;
 	}
 
 	int bind_thread() override
 	{
-		if (!api_.dl)
+		if (!rt_.ready())
 			return -ENODEV;
-		const hipError_t hrc = api_.bind_current_thread();
-		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "%s: bind_thread %s(0) failed: %d (%s)\n",
-				     spec_.tag, spec_.sym_set_device, hrc, err_name(api_, hrc));
+		std::string berr;
+		const int rc = rt_.bind_current_thread(&berr);
+		if (rc != 0) {
+			std::fprintf(stderr, "%s: %s\n", spec_.tag, berr.c_str());
 			return -EIO;
 		}
 		return 0;
@@ -806,7 +373,7 @@ public:
 		const uint32_t e1 = (slice.exp_end == 0xFFFFFFFFu) ? cfg.n_experts : slice.exp_end;
 		if (e0 > e1 || e1 > cfg.n_experts)
 			return -EINVAL;
-		if (!api_.dl || !module_)
+		if (!rt_.ready() || !rt_.module())
 			return -ENODEV;
 
 		uint32_t max_blocks = 0u;
@@ -2044,21 +1611,15 @@ public:
 
 	int sync() override
 	{
-		if (!api_.dl || !stream_ || !sync_ev_)
+		if (!rt_.ready())
 			return -ENODEV;
 		if (!stream_dirty_)
 			return 0;
-		hipError_t hrc = api_.hipEventRecord(sync_ev_, stream_);
-		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipEventRecord failed: %d (%s)\n",
-				     hrc, err_name(api_, hrc));
-			return -EIO;
-		}
-		hrc = api_.hipEventSynchronize(sync_ev_);
-		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipEventSynchronize failed: %d (%s)\n",
-				     hrc, err_name(api_, hrc));
-			return -EIO;
+		std::string serr;
+		const int rc = rt_.sync_stream(nullptr, &serr);
+		if (rc != 0) {
+			std::fprintf(stderr, "Inkling2HipBackend: %s\n", serr.c_str());
+			return rc;
 		}
 		stream_dirty_        = false;
 		token_ids_pending_   = false;
@@ -2078,30 +1639,15 @@ private:
 		std::vector<void *> ptrs;
 	};
 
-	static const char *err_name(const HipApi &api, hipError_t err)
-	{
-		if (api.is_cuda && api.cuGetErrorName) {
-			const char *s = nullptr;
-			if (api.cuGetErrorName(err, &s) == kHipSuccess && s)
-				return s;
-		} else if (api.hipGetErrorName) {
-			const char *s = api.hipGetErrorName(err);
-			if (s)
-				return s;
-		}
-		return "gpuError";
-	}
-
 	/* Every device allocation belongs to exactly one pool so a failed phase frees all of it. */
 	void *alloc_in(DevPool &pool, size_t bytes)
 	{
 		if (bytes == 0u)
 			bytes = 16u;
 		void *ptr = nullptr;
-		const hipError_t hrc = api_.malloc_dev(&ptr, bytes);
-		if (hrc != kHipSuccess || !ptr) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipMalloc(%zu) failed: %d (%s)\n",
-				     bytes, hrc, err_name(api_, hrc));
+		std::string merr;
+		if (rt_.malloc_device(&ptr, bytes, &merr) != 0 || !ptr) {
+			std::fprintf(stderr, "Inkling2HipBackend: %s\n", merr.c_str());
 			return nullptr;
 		}
 		pool.ptrs.push_back(ptr);
@@ -2129,7 +1675,7 @@ private:
 			return;
 		(void)sync();
 		for (void *p : pool.ptrs)
-			(void)api_.free_dev(p);
+			rt_.free_device(p);
 		pool.ptrs.clear();
 	}
 
@@ -2143,17 +1689,51 @@ private:
 			return;
 		(void)sync(); /* teardown-only drain: a failed one is dropped like in free_pool() */
 		pool.ptrs.erase(it);
-		(void)api_.free_dev(ptr);
+		rt_.free_device(ptr);
 	}
 
 	int memcpy_async(void *dst, const void *src, size_t bytes, int kind) const
 	{
 		if (bytes == 0u)
 			return 0;
-		const hipError_t hrc = api_.memcpy_async(dst, src, bytes, kind, stream_);
-		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipMemcpyAsync(bytes=%zu, kind=%d) failed: %d (%s)\n",
-				     bytes, kind, hrc, err_name(api_, hrc));
+		if (kind == kHipMemcpyDeviceToDevice) {
+			if (rt_.copy_d2d(dst, src, bytes, nullptr, nullptr) != 0)
+				return -EIO;
+			stream_dirty_ = true;
+			return 0;
+		}
+		const HipRuntimeApi &api = rt_.api();
+		void *const s = rt_.stream();
+		int hrc = 0;
+		if (api.flavor == GpuRuntimeFlavor::Cuda) {
+			if (kind == kHipMemcpyHostToDevice) {
+				hrc = api.cuMemcpyHtoDAsync(
+					static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)),
+					src, bytes, s);
+			} else if (kind == kHipMemcpyDeviceToHost) {
+				hrc = api.cuMemcpyDtoHAsync(
+					dst,
+					static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)),
+					bytes, s);
+			} else {
+				return -EINVAL;
+			}
+		} else {
+			if (api.hipMemcpyAsync) {
+				hrc = api.hipMemcpyAsync(dst, src, bytes, kind, s);
+			} else if (kind == kHipMemcpyHostToDevice && api.hipMemcpyHtoDAsync) {
+				hrc = api.hipMemcpyHtoDAsync(dst, src, bytes, s);
+			} else if (kind == kHipMemcpyDeviceToHost && api.hipMemcpyDtoHAsync) {
+				hrc = api.hipMemcpyDtoHAsync(dst, src, bytes, s);
+			} else {
+				return -ENOSYS;
+			}
+		}
+		if (hrc != 0) {
+			std::fprintf(
+				stderr,
+				"Inkling2HipBackend: memcpyAsync(bytes=%zu, kind=%d) failed: %d\n",
+				bytes, kind, hrc);
 			return -EIO;
 		}
 		stream_dirty_ = true;
@@ -2164,10 +1744,9 @@ private:
 	{
 		if (bytes == 0u)
 			return 0;
-		const hipError_t hrc = api_.memset_async(dst, value, bytes, stream_);
-		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipMemsetAsync(bytes=%zu) failed: %d (%s)\n",
-				     bytes, hrc, err_name(api_, hrc));
+		std::string merr;
+		if (rt_.memset_async(dst, value, bytes, nullptr, &merr) != 0) {
+			std::fprintf(stderr, "Inkling2HipBackend: %s\n", merr.c_str());
 			return -EIO;
 		}
 		stream_dirty_ = true;
@@ -2187,21 +1766,10 @@ private:
 		void *ptr = alloc_in(pool, bytes);
 		if (!ptr)
 			return -ENOMEM;
-		auto       *dst = static_cast<uint8_t *>(ptr);
-		const auto *src = static_cast<const uint8_t *>(data);
-		size_t      off = 0u;
-		while (off < bytes) {
-			const size_t chunk = std::min(bytes - off, kInk2H2DChunkBytes);
-			int rc = memcpy_async(dst + off, src + off, chunk, kHipMemcpyHostToDevice);
-			if (rc == 0)
-				rc = sync();
-			else
-				(void)sync();
-			if (rc != 0) {
-				free_one(pool, ptr);
-				return rc;
-			}
-			off += chunk;
+		const int rc = rt_.copy_h2d_chunked(ptr, data, bytes, nullptr, nullptr);
+		if (rc != 0) {
+			free_one(pool, ptr);
+			return rc;
 		}
 		out_ptr = ptr;
 		return 0;
@@ -2213,12 +1781,12 @@ private:
 			  unsigned int shared_bytes,
 			  void **params) const
 	{
-		const hipError_t hrc = api_.hipModuleLaunchKernel(fn, gx, gy, gz, bx, by, bz,
-								  shared_bytes, stream_, params, nullptr);
-		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipModuleLaunchKernel failed: %d (%s)\n",
-				     hrc, err_name(api_, hrc));
-			return -EIO;
+		std::string lerr;
+		const int rc = rt_.launch_kernel(fn, gx, gy, gz, bx, by, bz, shared_bytes, params,
+		                                 nullptr, &lerr);
+		if (rc != 0) {
+			std::fprintf(stderr, "Inkling2HipBackend: %s\n", lerr.c_str());
+			return rc;
 		}
 		stream_dirty_ = true;
 		return 0;
@@ -2317,14 +1885,19 @@ private:
 			const HipDepthCursor *start;
 			uint64_t             *end_state;
 		} step{this, slot, pos, v_start, v_end, &cur, &end_state};
-		rc = graph_cache_.run_or_capture(key, stream_, [&step]() {
-			HipDepthCursor c = *step.start; /* a retry restarts from the same cursor */
-			const int      r = step.self->run_visit_range(step.slot, step.pos, 1u, 0u, step.v_start,
-								      step.v_end, c, true);
-			if (r == 0)
-				*step.end_state = pack_depth_cursor(c);
-			return r;
-		}, nullptr, &end_state);
+		rc = graph_cache_.run_or_capture(
+			key, rt_.stream(),
+			[&step]() {
+				HipDepthCursor c =
+					*step.start; /* a retry restarts from the same cursor */
+				const int r = step.self->run_visit_range(step.slot, step.pos, 1u,
+			                                                 0u, step.v_start,
+			                                                 step.v_end, c, true);
+				if (r == 0)
+					*step.end_state = pack_depth_cursor(c);
+				return r;
+			},
+			nullptr, &end_state);
 		stream_dirty_ = true; /* a replay leaves work on the stream */
 		if (rc != 0)
 			return rc;
@@ -2346,7 +1919,7 @@ private:
 
 	static bool is_cuda_symbol_missing(hipError_t hrc, hipFunction_t fn)
 	{
-		if (hrc == kHipSuccess && !fn)
+		if (hrc == 0 && !fn)
 			return true;
 		return hrc == -ENOENT || hrc == -EINVAL || hrc == -ENOTSUP || hrc == -EOPNOTSUPP ||
 		       hrc == 1 || hrc == 500;
@@ -2354,13 +1927,20 @@ private:
 
 	int get_kernel(const char *name, hipFunction_t &out, bool optional = false)
 	{
-		const hipError_t hrc = api_.hipModuleGetFunction(&out, module_, name);
-		if (hrc != kHipSuccess || !out) {
+		out = nullptr;
+		const HipRuntimeApi &api = rt_.api();
+		if (!rt_.ready() || !rt_.module() || !api.hipModuleGetFunction || !name || !name[0])
+			return -EINVAL;
+		const hipError_t hrc = api.hipModuleGetFunction(&out, rt_.module(), name);
+		if (hrc != 0 || !out) {
+			const bool missing = is_cuda_symbol_missing(hrc, out);
 			out = nullptr;
-			if (optional && spec_.kind == BackendKind::Cuda && is_cuda_symbol_missing(hrc, out))
+			if (optional && spec_.kind == BackendKind::Cuda && missing)
 				return -ENOTSUP;
-			std::fprintf(stderr, "%s: %s('%s') failed: %d (%s)\n",
-				     spec_.tag, spec_.sym_module_get_function, name, hrc, err_name(api_, hrc));
+			std::fprintf(stderr, "%s: %s('%s') failed: %d\n", spec_.tag,
+			             spec_.kind == BackendKind::Cuda ? "cuModuleGetFunction"
+			                                             : "hipModuleGetFunction",
+			             name, hrc);
 			if (hrc < 0 && hrc != -ENOTSUP)
 				return hrc;
 			return -EINVAL;
@@ -2487,7 +2067,7 @@ private:
 		};
 		for (const auto &spec : kGraphSpecs) {
 			hipFunction_t &fn = this->*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
+			if (rt_.get_function(spec.name, &fn, nullptr) != 0 || !fn) {
 				std::fprintf(stderr,
 					     "%s: code object has no '%s'; %s decode capture disabled\n",
 					     spec_.tag, spec.name, spec_.graph_label);
@@ -4287,13 +3867,8 @@ private:
 	/* ------------------------------------------------------------------ */
 
 	GpuRuntimeSpec spec_;
-	HipApi        api_{};
+	HipRuntime rt_;
 	struct macrdna_metal_hip_fns hip_alloc_fns_{};
-	std::string   device_name_;
-	uint64_t      total_vram_bytes_ = 0u;
-	hipModule_t   module_   = nullptr;
-	hipStream_t   stream_   = nullptr;
-	hipEvent_t    sync_ev_  = nullptr;
 	mutable bool  stream_dirty_      = false;
 	bool          token_ids_pending_ = false;
 	bool          moe_wts_pending_   = false;
@@ -4559,38 +4134,10 @@ private:
 
 	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
 	{
-		const uint32_t V = static_cast<uint32_t>(schedule_.size());
-		if (V == 0u)
-			return;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
-			cap.write_k = 1u;
-			if (cap.writes.size() != V)
-				cap.writes.assign(V, 0.0f);
-			if (cap.shares.size() != V)
-				cap.shares.assign(V, 0.0f);
-			const uint32_t rk = scope_read_k();
-			cap.read_k = rk;
-			if (cap.reads.size() != static_cast<size_t>(V) * rk)
-				cap.reads.assign(static_cast<size_t>(V) * rk, 0.0f);
-		}
-		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
-			const uint32_t k = cfg_.n_experts_used;
-			cap.n_moe_layers = V;
-			cap.expert_k     = k;
-			const size_t tot = static_cast<size_t>(V) * k;
-			if (cap.expert_ids.size() != tot)
-				cap.expert_ids.assign(tot, 0u);
-			if (cap.expert_shares.size() != tot)
-				cap.expert_shares.assign(tot, 0u);
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			const size_t n_lens = plan.lens_layers.size();
-			const size_t d      = cfg_.d_model;
-			if (cap.lens_hidden.size() != n_lens * d)
-				cap.lens_hidden.assign(n_lens * d, 0.0f);
-			if (cap.lens_captured.size() != n_lens)
-				cap.lens_captured.assign(n_lens, 0u);
-		}
+		scope::prepare_capture(
+			scope::inkling2_capture_geometry(
+				cfg_, static_cast<uint32_t>(schedule_.size()), scope_read_k()),
+			plan, cap);
 	}
 
 	int scope_compute_attn_res_reads(uint32_t nb,
@@ -4702,31 +4249,14 @@ private:
 				  scope::ScopeStepCapture &cap) const
 	{
 		if ((plan.flags & scope::kScopeCaptureRouting) == 0u || !cfg_.is_moe() ||
-		    cfg_.n_experts_used == 0u || visit >= cap.n_moe_layers)
+		    cfg_.n_experts_used == 0u)
 			return;
 		const uint32_t top_k = cfg_.n_experts_used;
 		const size_t src_off = static_cast<size_t>(tok_idx) * top_k;
-		const size_t dst_off = static_cast<size_t>(visit) * top_k;
-		if (src_off + top_k > exp_ids.size() || src_off + top_k > exp_weights.size() ||
-		    dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
+		if (src_off + top_k > exp_ids.size() || src_off + top_k > exp_weights.size())
 			return;
-		double sum_w = 0.0;
-		for (uint32_t k = 0u; k < top_k; k++) {
-			const float w = exp_weights[src_off + k];
-			if (std::isfinite(w) && w > 0.0f)
-				sum_w += static_cast<double>(w);
-		}
-		for (uint32_t k = 0u; k < top_k; k++) {
-			const int32_t eid = exp_ids[src_off + k];
-			cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
-			const float w = exp_weights[src_off + k];
-			if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
-				const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
-				cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
-			} else {
-				cap.expert_shares[dst_off + k] = 0u;
-			}
-		}
+		scope::record_routing(visit, top_k, exp_ids.data() + src_off,
+		                      exp_weights.data() + src_off, cap);
 	}
 
 	void scope_record_writes_and_lens(uint32_t visit,
@@ -4735,42 +4265,12 @@ private:
 					  const scope::ScopePlan &plan,
 					  scope::ScopeStepCapture &cap) const
 	{
-		if (!h_after || visit >= schedule_.size())
+		if (visit >= schedule_.size())
 			return;
-		const uint32_t d = cfg_.d_model;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u && h_before &&
-		    visit < cap.writes.size() && visit < cap.shares.size()) {
-			const uint32_t phys = schedule_[visit].layer;
-			const bool new_block = (phys % cfg_.inkling2.attn_res_block == 0u);
-			double delta_sq = 0.0;
-			double base_sq  = 0.0;
-			for (uint32_t i = 0u; i < d; i++) {
-				const double b    = static_cast<double>(h_before[i]);
-				const double a    = static_cast<double>(h_after[i]);
-				const double diff = new_block ? a : (a - b);
-				delta_sq += diff * diff;
-				base_sq  += b * b;
-			}
-			cap.writes[visit] = static_cast<float>(std::sqrt(delta_sq));
-			if (visit == 0u) {
-				cap.shares[visit] = 0.0f;
-			} else {
-				const double denom = std::max(std::sqrt(base_sq), 1e-12);
-				cap.shares[visit]  = static_cast<float>(std::sqrt(delta_sq) / denom);
-			}
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), visit);
-			if (it != plan.lens_layers.end() && *it == visit) {
-				const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
-				if (slot_idx < cap.lens_captured.size() &&
-				    (slot_idx + 1u) * d <= cap.lens_hidden.size()) {
-					std::memcpy(cap.lens_hidden.data() + slot_idx * d,
-						    h_after, static_cast<size_t>(d) * sizeof(float));
-					cap.lens_captured[slot_idx] = 1u;
-				}
-			}
-		}
+		const uint32_t blk = std::max<uint32_t>(1u, cfg_.inkling2.attn_res_block);
+		const bool new_block = (schedule_[visit].layer % blk == 0u);
+		scope::record_writes_and_lens_row(visit, cfg_.d_model, /*hc_mult=*/1u, new_block,
+		                                  h_before, h_after, plan, cap);
 	}
 
 	/* Cinder Scope capture context (non-owning; cleared by RAII guard after each step) */

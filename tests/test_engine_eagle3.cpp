@@ -17,6 +17,7 @@
 #include "eagle3_model.h"
 #include "mini_gguf.h"
 #include "model_store.h"
+#include "spec_drafter.h"
 
 #include <cmath>
 #include <cstdio>
@@ -407,10 +408,14 @@ void test_cpu_backend_eagle3_integration()
 	kvc.max_seq_len = 64u;
 	kvc.max_slots   = 1u;
 	CHECK(cpu->alloc_state_paged(kvc) == 0, "cpu alloc_state_paged");
-	CHECK(!cpu->has_eagle3_drafter(), "has_eagle3_drafter false before load");
-	CHECK(cpu->load_eagle3_drafter(e3_dir, &err) == 0,
-	      ("CpuRefBackend::load_eagle3_drafter failed: " + err).c_str());
-	CHECK(cpu->has_eagle3_drafter(), "has_eagle3_drafter true after load");
+	cinder::SidecarDrafterHost *host = cpu->sidecar_drafter_host();
+	CHECK(host != nullptr, "CPU backend exposes SidecarDrafterHost");
+	CHECK(!host->has_loaded(cinder::SidecarDrafterKind::Eagle3),
+	      "has_loaded(Eagle3) false before load");
+	CHECK(host->load(cinder::SidecarDrafterKind::Eagle3, e3_dir, &err) == 0,
+	      ("CpuRefBackend sidecar load(Eagle3) failed: " + err).c_str());
+	CHECK(host->has_loaded(cinder::SidecarDrafterKind::Eagle3),
+	      "has_loaded(Eagle3) true after load");
 
 	/* Capture target state at pos=1 (after token 5) for clean DeltaNet+KV rollback parity test */
 	const std::vector<int32_t> prompt = {5, 6, 7, 8};
@@ -423,75 +428,73 @@ void test_cpu_backend_eagle3_integration()
 	/* Run target prefill on 4 tokens, commit taps, and draft a 3-token chain */
 	CHECK(cpu->embed_tokens(prompt.data(), 4u) == 0, "cpu embed_tokens");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0, "cpu run_layer_range_slot");
-	CHECK(cpu->commit_eagle3_taps(prompt.data(), 4u) == 0, "cpu commit_eagle3_taps");
+	CHECK(host->commit_taps(prompt.data(), 4u) == 0, "cpu commit_taps");
 
-	std::vector<int32_t> chain1, chain2;
-	CHECK(cpu->run_eagle3_draft_chain(9, 4u, 3u, chain1, nullptr, &err) == 0,
-	      ("cpu run_eagle3_draft_chain failed: " + err).c_str());
-	CHECK(chain1.size() == 3u, "cpu EAGLE-3 drafted 3 tokens");
-	CHECK(cpu->run_eagle3_draft_chain(9, 4u, 3u, chain2, nullptr, &err) == 0,
-	      "cpu run_eagle3_draft_chain repeat");
-	CHECK(chain1 == chain2, "cpu EAGLE-3 deterministic on repeat");
+	cinder::SidecarDraftResult res1, res2;
+	CHECK(host->propose(9, 4u, 3u, res1, false, &err) == 0,
+	      ("cpu propose failed: " + err).c_str());
+	CHECK(res1.tokens.size() == 3u, "cpu EAGLE-3 drafted 3 tokens");
+	CHECK(host->propose(9, 4u, 3u, res2, false, &err) == 0, "cpu propose repeat");
+	CHECK(res1.tokens == res2.tokens, "cpu EAGLE-3 deterministic on repeat");
 
-	std::vector<float> ref_logits;
-	CHECK(cpu->run_eagle3_draft_chain(9, 4u, 3u, chain2, &ref_logits, &err) == 0,
-	      "cpu run_eagle3_draft_chain with logits");
-	CHECK(chain1 == chain2, "cpu EAGLE-3 deterministic with logits");
+	CHECK(host->propose(9, 4u, 3u, res2, true, &err) == 0, "cpu propose with logits");
+	CHECK(res1.tokens == res2.tokens, "cpu EAGLE-3 deterministic with logits");
+	std::vector<float> ref_logits = std::move(res2.logits);
 
 	/*
-	 * Out-of-range accepted_tokens in commit_eagle3_taps must fail with -EINVAL
+	 * Out-of-range accepted_tokens in commit_taps must fail with -EINVAL
 	 * before resetting or mutating previously committed drafter state.
 	 */
 	const std::vector<int32_t> bad_prompt = {static_cast<int32_t>(cfg.vocab_size) + 1, 6};
 	CHECK(cpu->embed_tokens(prompt.data(), 2u) == 0, "cpu embed_tokens for invalid commit check");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 10u, 2u) == 0,
 	      "cpu run_layer_range_slot at pos 10");
-	CHECK(cpu->commit_eagle3_taps(bad_prompt.data(), 2u) == -EINVAL,
-	      "commit_eagle3_taps rejects out-of-range token under target embed_fn");
-	std::vector<int32_t> chain_after_bad;
-	CHECK(cpu->run_eagle3_draft_chain(9, 4u, 3u, chain_after_bad, nullptr, &err) == 0 &&
-		      chain_after_bad == chain1,
-	      "failed commit_eagle3_taps preserves prior committed drafter state");
+	CHECK(host->commit_taps(bad_prompt.data(), 2u) == -EINVAL,
+	      "commit_taps rejects out-of-range token under target embed_fn");
+	cinder::SidecarDraftResult res_after_bad;
+	CHECK(host->propose(9, 4u, 3u, res_after_bad, false, &err) == 0 &&
+	              res_after_bad.tokens == res1.tokens,
+	      "failed commit_taps preserves prior committed drafter state");
 
 	/*
-	 * Partial rollback_eagle3_kv(1) must rewind eagle3_next_pos_ to 1 (not leave it at 4)
-	 * so resuming commit_eagle3_taps at pos=1 retains KV slot 0 and matches uninterrupted parity.
+	 * Partial rollback_kv(1) must rewind eagle3_next_pos_ to 1 (not leave it at 4)
+	 * so resuming commit_taps at pos=1 retains KV slot 0 and matches uninterrupted parity.
 	 */
 	CHECK(cpu->restore_state_snapshot(snap_pos1) == 0, "restore target state to pos=1");
-	CHECK(cpu->rollback_eagle3_kv(1u, &err) == 0, "partial rollback_eagle3_kv(1) succeeds");
+	CHECK(host->rollback_kv(1u, &err) == 0, "partial rollback_kv(1) succeeds");
 	const std::vector<int32_t> tail_tokens = {6, 7, 8};
 	CHECK(cpu->embed_tokens(tail_tokens.data(), 3u) == 0, "cpu embed_tokens for resumed tail");
 	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 1u, 3u) == 0,
 	      "cpu run_layer_range_slot at rewound pos=1");
-	CHECK(cpu->commit_eagle3_taps(tail_tokens.data(), 3u) == 0,
-	      "resumed commit_eagle3_taps at pos=1 succeeds without wiping retained KV");
-	std::vector<int32_t> resumed_chain;
-	std::vector<float>   resumed_logits;
-	CHECK(cpu->run_eagle3_draft_chain(9, 4u, 3u, resumed_chain, &resumed_logits, &err) == 0,
-	      ("resumed run_eagle3_draft_chain failed: " + err).c_str());
-	CHECK(resumed_chain == chain1 && resumed_logits == ref_logits,
+	CHECK(host->commit_taps(tail_tokens.data(), 3u) == 0,
+	      "resumed commit_taps at pos=1 succeeds without wiping retained KV");
+	cinder::SidecarDraftResult resumed_res;
+	CHECK(host->propose(9, 4u, 3u, resumed_res, true, &err) == 0,
+	      ("resumed propose failed: " + err).c_str());
+	CHECK(resumed_res.tokens == res1.tokens && resumed_res.logits == ref_logits,
 	      "partial rollback + resumed commit matches uninterrupted draft parity");
 
-	/* Position mismatch in run_eagle3_draft_chain resets and rejects cleanly */
-	std::vector<int32_t> bad_chain;
-	CHECK(cpu->run_eagle3_draft_chain(9, 99u, 2u, bad_chain, nullptr, &err) == -EINVAL,
+	/* Position mismatch in propose resets and rejects cleanly */
+	cinder::SidecarDraftResult bad_res;
+	CHECK(host->propose(9, 99u, 2u, bad_res, false, &err) == -EINVAL,
 	      "mismatched draft pos returns -EINVAL");
 
 	/* Reset clears state without unloading weights */
-	CHECK(cpu->reset_eagle3_state() == 0 && cpu->has_eagle3_drafter(),
-	      "reset_eagle3_state keeps drafter loaded");
+	CHECK(host->reset_state() == 0 && host->has_loaded(cinder::SidecarDrafterKind::Eagle3),
+	      "reset_state keeps drafter loaded");
 
 	/* Compressed draft_vocab_size < vocab_size without lm_head.weight must fail at load time */
 	const std::string e3_no_head =
 		write_synthetic_eagle3_dir("backend_nohead", 32u, 64u, 2u, 1u, 48u, 16u, {0u, 1u},
 					   /*include_embed=*/false, /*include_head=*/false);
-	CHECK(cpu->load_eagle3_drafter(e3_no_head, &err) == -EINVAL,
-	      "load_eagle3_drafter rejects compressed draft_vocab_size missing lm_head.weight");
+	CHECK(host->load(cinder::SidecarDrafterKind::Eagle3, e3_no_head, &err) == -EINVAL,
+	      "load(Eagle3) rejects compressed draft_vocab_size missing lm_head.weight");
 	cleanup_dir(e3_no_head);
 
 	/* Reloading target model clears EAGLE-3 state cleanly */
 	CHECK(cpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0, "cpu reload clears eagle3");
-	CHECK(!cpu->has_eagle3_drafter(), "has_eagle3_drafter false after clear_weights/reload");
+	CHECK(!host->has_loaded(cinder::SidecarDrafterKind::Eagle3),
+	      "has_loaded(Eagle3) false after clear_weights/reload");
 
 	cleanup_dir(e3_dir);
 	(void)unlink(gguf_path.c_str());

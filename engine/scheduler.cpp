@@ -11,12 +11,16 @@
 #include "dflash2_model.h"
 #include "eagle3_model.h"
 #include "glm5_model.h"
+#include "hip_runtime.h"
+#include "metal_runtime.h"
 #include "mla_model.h"
+#include "model_memory_geometry.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
 #include "prefix_cache.h"
 #include "quant_format.h"
 #include "rope_math.h"
+#include "scheduler_topology.h"
 #include "scope_lens.h"
 
 #include <algorithm>
@@ -164,266 +168,9 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 	}
 
 	if (cfg) {
-		const uint32_t arch = static_cast<uint32_t>(cfg->arch);
-		append_val(buf, arch);
-		append_val(buf, cfg->vocab_size);
-		append_val(buf, cfg->n_layers);
-		append_val(buf, cfg->n_mtp_layers);
-		append_val(buf, cfg->d_model);
-		append_val(buf, cfg->d_ff);
-		append_val(buf, cfg->n_heads);
-		append_val(buf, cfg->n_kv_heads);
-		append_val(buf, cfg->head_dim);
-		append_val(buf, cfg->rotary_dim);
-		append_val(buf, cfg->rms_eps);
-		append_val(buf, cfg->rope_theta);
-		const uint32_t flags = (cfg->rope_neox ? (1u << 0) : 0u) |
-		                       (cfg->has_qkv_bias ? (1u << 1) : 0u) |
-		                       (cfg->has_qk_norm ? (1u << 2) : 0u) |
-		                       (cfg->has_attn_output_gate ? (1u << 3) : 0u) |
-		                       (cfg->tied_embeddings ? (1u << 4) : 0u) |
-		                       (cfg->ssm_gate_sigmoid ? (1u << 5) : 0u) |
-		                       (cfg->ssm_v_head_interleaved ? (1u << 6) : 0u) |
-		                       (cfg->has_shared_expert ? (1u << 7) : 0u) |
-		                       (cfg->expert_weights_norm ? (1u << 8) : 0u) |
-		                       (cfg->mla.mla_use_nope ? (1u << 9) : 0u) |
-		                       (cfg->mla.rope_interleave ? (1u << 10) : 0u) |
-		                       (cfg->norm_topk_prob ? (1u << 11) : 0u) |
-		                       (cfg->moe_router_sigmoid ? (1u << 12) : 0u) |
-		                       (cfg->has_router_bias ? (1u << 13) : 0u) |
-		                       (cfg->glm5.dsa.always_select_tail ? (1u << 14) : 0u) |
-		                       (cfg->glm5.dsa.compress ? (1u << 15) : 0u) |
-		                       (cfg->glm5.dsa.rope_interleave ? (1u << 16) : 0u) |
-		                       (cfg->glm5.dsa.share_for_mtp ? (1u << 17) : 0u) |
-		                       (cfg->has_attn_sinks ? (1u << 18) : 0u) |
-		                       (cfg->moe_softmax_after_topk ? (1u << 19) : 0u) |
-		                       (cfg->moe_router_bias_pre_gate ? (1u << 20) : 0u) |
-		                       (cfg->moe_gate_up_interleaved ? (1u << 21) : 0u) |
-		                       (cfg->swa_is_chunked ? (1u << 22) : 0u) |
-		                       (cfg->qk_norm_weightless ? (1u << 23) : 0u) |
-		                       (cfg->attn_temp_nope_only ? (1u << 24) : 0u) |
-		                       (cfg->moe_scale_input ? (1u << 25) : 0u) |
-		                       (cfg->has_v_norm_weightless ? (1u << 26) : 0u) |
-		                       (cfg->attention_k_eq_v ? (1u << 27) : 0u) |
-		                       (cfg->has_layer_scalar ? (1u << 28) : 0u) |
-		                       (cfg->moe_parallel_dense ? (1u << 29) : 0u) |
-		                       (cfg->moe_router_rms_scale ? (1u << 30) : 0u);
-		append_val(buf, flags);
-		const uint32_t flags2 = (cfg->qk_norm_full_dim ? (1u << 0) : 0u) |
-		                        (cfg->use_layer_norm ? (1u << 1) : 0u) |
-		                        (cfg->qk_norm_per_head_layernorm ? (1u << 2) : 0u) |
-		                        (cfg->parallel_attn_ffn ? (1u << 3) : 0u) |
-		                        (cfg->single_sublayer_blocks ? (1u << 4) : 0u);
-		append_val(buf, flags2);
-		append_val(buf, cfg->logit_scale);
-		append_val(buf, cfg->residual_scale);
-		append_val(buf, cfg->ssm_norm_groups);
-		append_val(buf, cfg->ssm_norm_eps);
-		append_val(buf, cfg->ssm_dt_min);
-		append_val(buf, cfg->ssm_dt_max);
-		append_val(buf, cfg->shortconv_l_cache);
-		append_val(buf, cfg->moe_latent_size);
-		const uint8_t dfa = static_cast<uint8_t>(cfg->ffn_act);
-		append_val(buf, dfa);
-		append_val(buf, cfg->attn_temp_scale);
-		append_val(buf, cfg->attn_temp_floor_scale);
-		append_val(buf, cfg->attn_temp_pos_offset);
-		const uint8_t mfa = static_cast<uint8_t>(cfg->moe_ffn_act);
-		append_val(buf, mfa);
-		append_val(buf, cfg->gemma4_ple_dim);
-		append_val(buf, cfg->gemma4_ple_vocab_size);
-		append_val(buf, cfg->altup_num_inputs);
-		append_val(buf, cfg->altup_active_idx);
-		const uint8_t acs_flag = cfg->altup_correct_scale ? 1u : 0u;
-		append_val(buf, acs_flag);
-		append_val(buf, cfg->laurel_rank);
-		const uint32_t nsp =
-			static_cast<uint32_t>(cfg->layer_activation_sparsity_std_mul.size());
-		append_val(buf, nsp);
-		if (!cfg->layer_activation_sparsity_std_mul.empty())
-			append_pod(buf, cfg->layer_activation_sparsity_std_mul.data(),
-			           cfg->layer_activation_sparsity_std_mul.size() * sizeof(float));
-		append_val(buf, cfg->rope_scaling.partial_rotary_factor);
-		const uint32_t nrff =
-			static_cast<uint32_t>(cfg->rope_scaling.rope_freqs_factors.size());
-		append_val(buf, nrff);
-		if (!cfg->rope_scaling.rope_freqs_factors.empty())
-			append_pod(buf, cfg->rope_scaling.rope_freqs_factors.data(),
-			           cfg->rope_scaling.rope_freqs_factors.size() * sizeof(float));
-		const uint32_t nlhd = static_cast<uint32_t>(cfg->layer_head_dims.size());
-		append_val(buf, nlhd);
-		if (!cfg->layer_head_dims.empty())
-			append_pod(buf, cfg->layer_head_dims.data(),
-			           cfg->layer_head_dims.size() * sizeof(uint32_t));
-		const uint32_t nlkvh = static_cast<uint32_t>(cfg->layer_n_kv_heads.size());
-		append_val(buf, nlkvh);
-		if (!cfg->layer_n_kv_heads.empty())
-			append_pod(buf, cfg->layer_n_kv_heads.data(),
-			           cfg->layer_n_kv_heads.size() * sizeof(uint32_t));
-		const uint32_t nldff = static_cast<uint32_t>(cfg->layer_d_ff.size());
-		append_val(buf, nldff);
-		if (!cfg->layer_d_ff.empty())
-			append_pod(buf, cfg->layer_d_ff.data(),
-			           cfg->layer_d_ff.size() * sizeof(uint32_t));
-		const uint32_t nlkvs = static_cast<uint32_t>(cfg->layer_kv_source.size());
-		append_val(buf, nlkvs);
-		if (!cfg->layer_kv_source.empty())
-			append_pod(buf, cfg->layer_kv_source.data(),
-			           cfg->layer_kv_source.size() * sizeof(int32_t));
-		const uint32_t nur = static_cast<uint32_t>(cfg->layer_use_rope.size());
-		append_val(buf, nur);
-		if (!cfg->layer_use_rope.empty())
-			append_pod(buf, cfg->layer_use_rope.data(), cfg->layer_use_rope.size());
-		const uint32_t nlm = static_cast<uint32_t>(cfg->layer_is_moe.size());
-		append_val(buf, nlm);
-		if (!cfg->layer_is_moe.empty())
-			append_pod(buf, cfg->layer_is_moe.data(), cfg->layer_is_moe.size());
-		append_val(buf, cfg->full_attention_interval);
-		const uint32_t nlk = static_cast<uint32_t>(cfg->layer_kinds.size());
-		append_val(buf, nlk);
-		for (LayerKind lk : cfg->layer_kinds) {
-			const uint8_t lkb = static_cast<uint8_t>(lk);
-			append_val(buf, lkb);
-		}
-		/* SSM / DeltaNet */
-		append_val(buf, cfg->ssm_conv_kernel);
-		append_val(buf, cfg->ssm_key_heads);
-		append_val(buf, cfg->ssm_val_heads);
-		append_val(buf, cfg->ssm_key_dim);
-		append_val(buf, cfg->ssm_val_dim);
-		/* MoE */
-		append_val(buf, cfg->n_experts);
-		append_val(buf, cfg->n_experts_used);
-		append_val(buf, cfg->d_ff_expert);
-		append_val(buf, cfg->d_ff_shared);
-		append_val(buf, cfg->expert_weights_scale);
-		append_val(buf, cfg->first_k_dense_replace);
-		append_val(buf, cfg->n_group);
-		append_val(buf, cfg->topk_group);
-		append_val(buf, cfg->routed_scaling_factor);
-		append_val(buf, cfg->swiglu_limit);
-		append_val(buf, cfg->swiglu_alpha);
-		append_val(buf, cfg->swiglu_up_bias);
-		/* mHC / QSA / PLE */
-		append_val(buf, cfg->hc_mult);
-		append_val(buf, cfg->hc_low_rank);
-		const uint8_t mhc_v = static_cast<uint8_t>(cfg->mhc_variant);
-		append_val(buf, mhc_v);
-		append_val(buf, cfg->indexer_n_heads);
-		append_val(buf, cfg->indexer_head_dim);
-		append_val(buf, cfg->indexer_top_k);
-		append_val(buf, cfg->indexer_kpool);
-		const uint32_t ncr = static_cast<uint32_t>(cfg->compress_ratios.size());
-		append_val(buf, ncr);
-		if (!cfg->compress_ratios.empty())
-			append_pod(buf, cfg->compress_ratios.data(), cfg->compress_ratios.size() * sizeof(uint32_t));
-		append_val(buf, cfg->ple_ngram_size);
-		append_val(buf, cfg->ple_heads_per_ngram);
-		append_val(buf, cfg->ple_n_heads);
-		append_val(buf, cfg->ple_head_dim);
-		append_val(buf, cfg->ple_conv_kernel);
-		append_val(buf, cfg->ple_eos_token_id);
-		append_val(buf, cfg->ple_image_token_id);
-		const uint32_t npl = static_cast<uint32_t>(cfg->ple_layers.size());
-		append_val(buf, npl);
-		if (!cfg->ple_layers.empty())
-			append_pod(buf, cfg->ple_layers.data(), cfg->ple_layers.size() * sizeof(uint32_t));
-		if (!cfg->ple_layer_multipliers.empty())
-			append_pod(buf, cfg->ple_layer_multipliers.data(),
-				   cfg->ple_layer_multipliers.size() * sizeof(uint64_t));
-		if (!cfg->ple_head_offsets.empty())
-			append_pod(buf, cfg->ple_head_offsets.data(), cfg->ple_head_offsets.size() * sizeof(uint32_t));
-		if (!cfg->ple_head_vocab_sizes.empty())
-			append_pod(buf, cfg->ple_head_vocab_sizes.data(),
-				   cfg->ple_head_vocab_sizes.size() * sizeof(uint32_t));
-		/* MLA + YaRN */
-		append_val(buf, cfg->mla.q_lora_rank);
-		append_val(buf, cfg->mla.kv_lora_rank);
-		append_val(buf, cfg->mla.qk_nope_head_dim);
-		append_val(buf, cfg->mla.qk_rope_head_dim);
-		append_val(buf, cfg->mla.v_head_dim);
-		append_val(buf, cfg->mla.attn_scale);
-		append_val(buf, cfg->mla.rope_yarn_factor);
-		append_val(buf, cfg->mla.rope_yarn_orig_ctx);
-		append_val(buf, cfg->mla.rope_yarn_beta_fast);
-		append_val(buf, cfg->mla.rope_yarn_beta_slow);
-		append_val(buf, cfg->mla.rope_yarn_mscale);
-		/* GLM-5 KDA / DSA */
-		append_val(buf, cfg->glm5.kda.num_heads);
-		append_val(buf, cfg->glm5.kda.head_dim);
-		append_val(buf, cfg->glm5.kda.conv_kernel);
-		append_val(buf, cfg->glm5.kda.gate_lower_bound);
-		append_val(buf, cfg->glm5.dsa.n_heads);
-		append_val(buf, cfg->glm5.dsa.head_dim);
-		append_val(buf, cfg->glm5.dsa.kpool);
-		append_val(buf, cfg->glm5.dsa.topk);
-		append_val(buf, cfg->glm5.sinkhorn_iters);
-		append_val(buf, cfg->glm5.hc_eps);
-		/* Inkling 2 */
-		append_val(buf, cfg->inkling2.vocab_padded);
-		append_val(buf, cfg->inkling2.loop_start);
-		append_val(buf, cfg->inkling2.loop_end);
-		append_val(buf, cfg->inkling2.loop_passes);
-		append_val(buf, cfg->inkling2.loop_gate_rank);
-		append_val(buf, cfg->inkling2.attn_res_block);
-		append_val(buf, cfg->inkling2.sliding_window);
-		const uint32_t nswa = static_cast<uint32_t>(cfg->inkling2.swa_layers.size());
-		append_val(buf, nswa);
-		if (!cfg->inkling2.swa_layers.empty())
-			append_pod(buf, cfg->inkling2.swa_layers.data(), cfg->inkling2.swa_layers.size());
-		append_val(buf, cfg->inkling2.rel_dim);
-		append_val(buf, cfg->inkling2.rel_extent);
-		append_val(buf, cfg->inkling2.shortconv_kernel);
-		append_val(buf, cfg->inkling2.log_scale_floor);
-		append_val(buf, cfg->inkling2.log_scale_alpha);
-		append_val(buf, cfg->inkling2.qk_clip);
-		append_val(buf, cfg->inkling2.rel_clip);
-		append_val(buf, cfg->inkling2.situ_beta);
-		append_val(buf, cfg->inkling2.situ_linear_beta);
-		append_val(buf, cfg->inkling2.final_logit_softcap);
-		/* Generalized SWA + RoPE scaling */
-		append_val(buf, cfg->sliding_window);
-		const uint32_t nlsw = static_cast<uint32_t>(cfg->layer_sliding_windows.size());
-		append_val(buf, nlsw);
-		if (!cfg->layer_sliding_windows.empty())
-			append_pod(buf, cfg->layer_sliding_windows.data(),
-			           cfg->layer_sliding_windows.size() * sizeof(uint32_t));
-		append_val(buf, cfg->rope_theta_local);
-		const uint8_t rst = static_cast<uint8_t>(cfg->rope_scaling.type);
-		append_val(buf, rst);
-		append_val(buf, cfg->rope_scaling.factor);
-		append_val(buf, cfg->rope_scaling.orig_ctx);
-		append_val(buf, cfg->rope_scaling.low_freq_factor);
-		append_val(buf, cfg->rope_scaling.high_freq_factor);
-		append_val(buf, cfg->rope_scaling.beta_fast);
-		append_val(buf, cfg->rope_scaling.beta_slow);
-		append_val(buf, cfg->rope_scaling.mscale);
-		append_val(buf, cfg->rope_scaling.mscale_all_dim);
-		append_val(buf, cfg->rope_scaling.attention_factor);
-		if (cfg->rope_scaling.type == RopeScalingType::LongRope) {
-			append_val(buf, cfg->rope_scaling.longrope_max_pos);
-			const uint32_t nsf =
-				static_cast<uint32_t>(cfg->rope_scaling.short_factors.size());
-			const uint32_t nlf =
-				static_cast<uint32_t>(cfg->rope_scaling.long_factors.size());
-			append_val(buf, nsf);
-			if (!cfg->rope_scaling.short_factors.empty())
-				append_pod(buf, cfg->rope_scaling.short_factors.data(),
-				           cfg->rope_scaling.short_factors.size() * sizeof(float));
-			append_val(buf, nlf);
-			if (!cfg->rope_scaling.long_factors.empty())
-				append_pod(buf, cfg->rope_scaling.long_factors.data(),
-				           cfg->rope_scaling.long_factors.size() * sizeof(float));
-		}
-		/* Gemma / reusable forward-pass capabilities */
-		append_val(buf, cfg->embed_scale);
-		const uint8_t hpn = cfg->has_post_norms ? 1u : 0u;
-		append_val(buf, hpn);
-		const uint8_t ffa = static_cast<uint8_t>(cfg->ffn_act);
-		append_val(buf, ffa);
-		append_val(buf, cfg->attn_scale_override);
-		append_val(buf, cfg->attn_logit_softcap);
-		append_val(buf, cfg->final_logit_softcap);
+		const uint8_t has_cfg = 1u;
+		append_val(buf, has_cfg);
+		cfg->append_forward_identity(buf);
 	}
 	if (tok) {
 		append_val(buf, tok->vocab_size());
@@ -546,133 +293,6 @@ void munmap_backing_free(void *backing_ctx, void *cpu_ptr, size_t size)
 		(void)munmap(cpu_ptr, size);
 }
 
-bool has_linear_layers(const ModelConfig &cfg)
-{
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::LinearAttention)
-			return true;
-	}
-	return false;
-}
-
-bool has_full_attention_layers(const ModelConfig &cfg)
-{
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::FullAttention)
-			return true;
-	}
-	return false;
-}
-
-bool has_kda_layers(const ModelConfig &cfg)
-{
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::KdaLinearAttention)
-			return true;
-	}
-	return false;
-}
-
-bool has_dsa_layers(const ModelConfig &cfg)
-{
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::DsaMla)
-			return true;
-	}
-	return false;
-}
-
-/* Stored bytes of every tensor under each "blk.<n>." prefix, as the checkpoint ships them. */
-std::vector<uint64_t> estimate_raw_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
-{
-	const uint32_t n_layers = cfg.n_layers;
-	std::vector<uint64_t> per_layer(n_layers, 0u);
-	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
-		if (name.size() <= 4u || name.compare(0u, 4u, "blk.") != 0)
-			return;
-		size_t dot = name.find('.', 4u);
-		if (dot == std::string::npos || dot == 4u)
-			return;
-		uint64_t l = 0u;
-		for (size_t i = 4u; i < dot; i++) {
-			char c = name[i];
-			if (c < '0' || c > '9')
-				return;
-			l = l * 10u + static_cast<uint64_t>(c - '0');
-			if (l >= n_layers)
-				return;
-		}
-		per_layer[static_cast<size_t>(l)] += tv.total_nbytes();
-	});
-	return per_layer;
-}
-
-/*
- * Raw layer bytes with dense MLA kv_b expansion substituted where it applies (`kv_b_elem_bytes`:
- * FP32 on R9700, FP16 on Metal).
- */
-std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store,
-					   const ModelConfig &cfg,
-					   size_t kv_b_elem_bytes = sizeof(float))
-{
-	const uint32_t n_layers = cfg.n_layers;
-	std::vector<uint64_t> per_layer = estimate_raw_layer_bytes(store, cfg);
-
-	if (cfg.uses_mla() && kv_b_elem_bytes > 0u) {
-		/*
-		 * Each MLA layer's kv_b is expanded into one dense [n_heads * (nope + v)][kv_lora_rank]
-		 * matrix (FP32 on R9700, FP16 on Metal), replacing the stored kv_b or split k_b / v_b in
-		 * the layer's footprint (KDA layers of Glm5Next have no kv_b).
-		 */
-		const MlaParams &mp = cfg.mla;
-		const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
-				       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
-				       mp.kv_lora_rank * kv_b_elem_bytes;
-		for (uint32_t l = 0u; l < n_layers; l++) {
-			if (!layer_kind_has_kv(cfg.layer_kind(l)))
-				continue;
-			const std::string pfx = "blk." + std::to_string(l) + ".";
-			uint64_t stored = 0u;
-			if (const TensorView *kvb = store.find_tensor(pfx + "attn_kv_b.weight")) {
-				stored = kvb->total_nbytes();
-			} else {
-				const TensorView *kb = store.find_tensor(pfx + "attn_k_b.weight");
-				const TensorView *vb = store.find_tensor(pfx + "attn_v_b.weight");
-				if (!kb || !vb)
-					continue;
-				stored = kb->total_nbytes() + vb->total_nbytes();
-			}
-			per_layer[l] = per_layer[l] - std::min(per_layer[l], stored) + dense;
-		}
-	}
-	return per_layer;
-}
-
-/* Routed-expert weight bytes of layers [layer_start, layer_end). */
-uint64_t estimate_expert_bytes_in_layers(const ModelStore &store, uint32_t layer_start, uint32_t layer_end)
-{
-	static const char *const kExpSuffixes[] = {
-		"ffn_gate_exps.weight",  "ffn_up_exps.weight",   "ffn_gate_up_exps.weight",
-		"ffn_down_exps.weight",  "ffn_gate_exps.bias",   "ffn_up_exps.bias",
-		"ffn_gate_up_exps.bias", "ffn_down_exps.bias",   "ffn_latent_down.weight",
-		"ffn_latent_down.bias",  "ffn_latent_up.weight", "ffn_latent_up.bias",
-	};
-	uint64_t total = 0u;
-	for (uint32_t l = layer_start; l < layer_end; l++) {
-		const std::string pfx = "blk." + std::to_string(l) + ".";
-		for (const char *suf : kExpSuffixes) {
-			if (const TensorView *tv = store.find_tensor(pfx + suf))
-				total += tv->total_nbytes();
-		}
-	}
-	return total;
-}
-
-uint64_t estimate_total_expert_bytes(const ModelStore &store, uint32_t n_layers)
-{
-	return estimate_expert_bytes_in_layers(store, 0u, n_layers);
-}
-
 uint32_t effective_context_len(const ModelConfig &cfg, const EngineOptions &opts)
 {
 	if (opts.context_len == 0u)
@@ -680,33 +300,6 @@ uint32_t effective_context_len(const ModelConfig &cfg, const EngineOptions &opts
 	if (cfg.max_seq_len > 0u && opts.context_len > cfg.max_seq_len)
 		return cfg.max_seq_len;
 	return opts.context_len;
-}
-
-uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &cfg, bool has_embed)
-{
-	uint64_t bytes = 0u;
-	uint64_t emb_bytes = 0u;
-	bool has_output = false;
-	const bool want_mhc = cfg.has_mhc();
-
-	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
-		if (name == "output.weight") {
-			bytes += tv.total_nbytes();
-			has_output = true;
-		} else if (name == "token_embd.weight") {
-			emb_bytes = tv.total_nbytes();
-		} else if (name == "output_norm.weight" ||
-		           (cfg.is_lfm2() && name == "token_embd_norm.weight") ||
-		           (cfg.is_inkling2() && name == "output_res_query.weight")) {
-			bytes += tv.total_nbytes();
-		} else if (want_mhc && (name.compare(0u, 10u, "output_hc_") == 0 ||
-		                        name.compare(0u, 8u, "hc_head_") == 0)) {
-			bytes += tv.total_nbytes();
-		}
-	});
-	if (!has_output && cfg.tied_embeddings && !has_embed)
-		bytes += emb_bytes;
-	return bytes;
 }
 
 uint32_t effective_batch_slots(const EngineOptions &opts)
@@ -829,153 +422,17 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					 const EngineOptions &opts,
 					 bool include_paged_kv = true)
 {
-	uint64_t bytes = 0u;
-	const uint64_t seq   = static_cast<uint64_t>(ctx_len);
-	const uint64_t slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(n_slots));
-
-	if (cfg.is_inkling2()) {
-		const Inkling2Params &ik = cfg.inkling2;
-		const uint64_t visits = inkling2_layer_visits(ik, layer);
-		const uint64_t conv_ch = 2ull * cfg.n_kv_heads * cfg.head_dim + 2ull * cfg.d_model;
-		const uint64_t conv_hist = (ik.shortconv_kernel > 1u) ? (ik.shortconv_kernel - 1u) : 0ull;
-		const uint64_t conv_bytes = conv_ch * conv_hist * sizeof(float);
-
-		/*
-		 * Full-attention visits share the paged K / V block pool (in the configured K / V types, left out
-		 * when the caller sizes the pool from the remaining budget); sliding visits keep a private ring
-		 * per slot.
-		 */
-		uint32_t pool_blocks = 0u;
-		if (include_paged_kv) {
-			pool_blocks = KvBlockPool::default_pool_blocks(static_cast<uint32_t>(slots), ctx_len,
-								       opts.kv_pool_tokens);
-			if (pool_blocks == 0u) {
-				pool_blocks = static_cast<uint32_t>(std::min<uint64_t>(
-					0xFFFFFFFFull,
-					std::max<uint64_t>(1ull, slots * KvBlockPool::blocks_for_tokens(ctx_len))));
-			}
-		}
-		return inkling2_layer_kv_bytes(cfg, layer, static_cast<uint32_t>(slots), ctx_len, pool_blocks,
-					       opts.kv_type_k, opts.kv_type_v) +
-		       slots * visits * conv_bytes;
-	}
-
-	const LayerKind kind = cfg.layer_kind(layer);
-	if (layer_kind_has_kv(kind)) {
-		if (cfg.layer_owns_kv(layer)) {
-			/* Fixed bounded SWA ring is always resident; paged global KV pool is gated on include_paged_kv. */
-			const uint64_t tok_b = kv_pool_token_bytes_for_layer(cfg, layer, opts);
-			const uint32_t sw = cfg.layer_sliding_window(layer);
-			if (sw > 0u) {
-				const uint64_t rblks = KvBlockPool::swa_ring_blocks_for(
-					sw, ctx_len,
-					(opts.prefill_chunk > 0u) ? opts.prefill_chunk : 512u);
-				bytes +=
-					slots * rblks * static_cast<uint64_t>(kKvBlockSize) * tok_b;
-			} else if (include_paged_kv) {
-				uint64_t num_blocks = KvBlockPool::default_pool_blocks(
-					static_cast<uint32_t>(slots), ctx_len, opts.kv_pool_tokens);
-				if (num_blocks == 0u) {
-					const uint64_t per_slot_blks =
-						KvBlockPool::blocks_for_tokens(ctx_len);
-					num_blocks =
-						std::max<uint64_t>(1ull, slots * per_slot_blks);
-				}
-				bytes += num_blocks * static_cast<uint64_t>(kKvBlockSize) * tok_b;
-			}
-		}
-		const uint32_t kpool = cfg.qsa_compress_ratio(layer);
-		if (kpool > 0u && cfg.indexer_head_dim > 0u) {
-			/* Per-slot QSA raw + pooled indexer keys (FP32) */
-			uint64_t qsa_bytes = seq * cfg.indexer_head_dim * sizeof(float);
-			const uint64_t max_blk = (seq / kpool) + 1ull;
-			qsa_bytes += max_blk * cfg.indexer_head_dim * sizeof(float);
-			bytes += slots * qsa_bytes;
-		}
-		if (kind == LayerKind::DsaMla && cfg.glm5.dsa.head_dim > 0u) {
-			/* Per-slot DSA indexer [key | pool gate] rows + pooled block keys (FP32) */
-			const DsaIndexerParams &dp = cfg.glm5.dsa;
-			uint64_t dsa_bytes = seq * 2ull * dp.head_dim * sizeof(float);
-			if (dp.kpool > 0u)
-				dsa_bytes += ((seq / dp.kpool) + 2ull) * dp.head_dim * sizeof(float);
-			bytes += slots * dsa_bytes;
-		}
-	} else if (kind == LayerKind::KdaLinearAttention) {
-		/* KDA conv + delta-rule S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
-		const uint64_t conv_bytes = static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) * sizeof(float);
-		const uint64_t s_bytes    = static_cast<uint64_t>(
-			recurrent_state_bytes(opts.state_format, cfg.glm5.kda.delta_state_elems()));
-		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
-	} else if (kind == LayerKind::ShortConv) {
-		/* ShortConv rolling conv state only (no S matrix) */
-		const uint64_t sc_hist = (cfg.shortconv_l_cache > 1u)
-		                                 ? static_cast<uint64_t>(cfg.shortconv_l_cache - 1u)
-		                                 : 0ull;
-		const uint64_t conv_bytes =
-			static_cast<uint64_t>(cfg.d_model) * sc_hist * sizeof(float);
-		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * conv_bytes;
-	} else if (kind == LayerKind::LinearAttention || kind == LayerKind::Mamba2) {
-		/* DeltaNet / Mamba-2 conv + S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
-		const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
-					   ? static_cast<uint64_t>(cfg.ssm_conv_kernel - 1u)
-					   : 0ull;
-		const uint64_t conv_bytes = static_cast<uint64_t>(cfg.ssm_qkv_dim) *
-					    conv_hist * sizeof(float);
-		const size_t   s_elems    = static_cast<size_t>(cfg.ssm_val_heads) *
-					    static_cast<size_t>(cfg.ssm_key_dim) *
-					    static_cast<size_t>(cfg.ssm_val_dim);
-		const uint64_t s_bytes    = static_cast<uint64_t>(recurrent_state_bytes(opts.state_format, s_elems));
-		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
-	}
-
-	if (cfg.is_ple_layer(layer) && cfg.ple_conv_kernel > 1u) {
-		/* PLE dilated conv state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
-		const uint64_t dil = std::max<uint32_t>(1u, cfg.ple_ngram_size);
-		const uint64_t hist_len = static_cast<uint64_t>(cfg.ple_conv_kernel - 1u) * dil;
-		const uint64_t ple_bytes = static_cast<uint64_t>(cfg.residual_dim()) *
-					   hist_len * sizeof(float);
-		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * ple_bytes;
-	}
-
-	return bytes;
-}
-
-/*
- * R9700 MLA attention scratch (FP32, engine/backend_hip.cpp): the projected query and per-head output rows of
- * one prefill chunk, the q_a / kv_a intermediates, the absorbed query and latent output of an absorbed
- * attention launch, kv_lora_rank-wide Split-K partials, and on the matrix-core paths the bounded per-head
- * k_nope | v working set of decompressed prefill.
- */
-uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, const EngineOptions &opts, uint64_t cap)
-{
-	/* Tokens one absorbed launch covers: a decode batch, a short call, or one GLM-5.3 sparse DSA group. */
-	constexpr uint64_t kAbsMaxItems     = std::max<uint64_t>(kMlaDecompressMinTokens - 1u, kMaxBatchSlots);
-	constexpr uint64_t kGlm5SparseItems = 64ull;        /* HipBackend::kGlm5SparseItems */
-	constexpr uint64_t kPrefillScratch  = 192ull << 20; /* HipBackend::kMlaPrefillScratchBytes */
-	constexpr uint64_t kSplitKTargetWg  = 128ull;       /* HipBackend::kHipSplitKTargetWg */
-	constexpr uint64_t kMaxSplitK       = 32ull;
-
-	const MlaParams &mp   = cfg.mla;
-	const uint64_t H      = cfg.n_heads;
-	const uint64_t dq     = mp.qk_head_dim();
-	const uint64_t dv     = mp.v_head_dim;
-	const uint64_t kvl    = mp.kv_lora_rank;
-	const uint64_t abs_it = cfg.is_glm5() ? std::max(kAbsMaxItems, kGlm5SparseItems) : kAbsMaxItems;
-	/* Largest Split-K count a decode launch can pick: none once one item fills the grid. */
-	const uint64_t splits = (H == 0u || H >= kSplitKTargetWg)
-					? 1ull
-					: std::clamp<uint64_t>((kSplitKTargetWg + H - 1ull) / H, 2ull, kMaxSplitK);
-
-	uint64_t floats = cap * H * (dq + dv);                       /* q, per-head attention output */
-	floats += cap * mp.kv_row_elems();                           /* raw kv_a projection */
-	floats += 2ull * abs_it * H * kvl;                           /* absorbed queries, latent outputs */
-	floats += abs_it * H * splits * (kvl + 2ull);                /* Split-K partials: row + (m, l) */
-	if (mp.q_lora_rank > 0u)
-		floats += 2ull * cap * mp.q_lora_rank;               /* q_a and its RMS-normed copy */
-	uint64_t bytes = floats * sizeof(float);
-	if (opts.matmul_path != MatmulPath::Scalar)
-		bytes += kPrefillScratch + cap * H * 2ull * sizeof(float);
-	return bytes;
+	const uint32_t eff_slots = std::max<uint32_t>(1u, n_slots);
+	const uint32_t rec_hist = cfg.is_inkling2() ? 0u : (hist_slots + 1u);
+	const uint32_t base_pchunk =
+		(opts.prefill_chunk > 0u) ? opts.prefill_chunk : kDefaultPrefillChunk;
+	const uint32_t verify_rows =
+		(opts.mode == ExecMode::Speculative) ? spec_max_verify_rows(opts) : 0u;
+	const uint32_t eff_pchunk = std::max<uint32_t>(base_pchunk, verify_rows);
+	const PartitionStateEstimate est = estimate_partition_state_bytes(
+		cfg, layer, layer + 1u, ctx_len, eff_pchunk, eff_slots, eff_slots, rec_hist,
+		opts.kv_type_k, opts.kv_type_v, opts.state_format, include_paged_kv);
+	return est.total_bytes(ctx_len, eff_slots, opts.kv_pool_tokens);
 }
 
 } /* namespace */
@@ -986,172 +443,7 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 				     bool has_head,
 				     uint32_t ctx_len)
 {
-	const uint64_t cap = std::max<uint64_t>(128ull, std::max<uint32_t>(1u, opts.prefill_chunk));
-	const uint64_t d = cfg.d_model;
-	const uint64_t res_d = cfg.residual_dim();
-	uint64_t bytes = 2ull * cap * d * sizeof(float); /* x_norm + proj */
-
-	if (cfg.is_moe()) {
-		const uint64_t top_k = std::max<uint32_t>(1u, cfg.n_experts_used);
-		bytes += cap * top_k * (sizeof(int32_t) + sizeof(float) +
-					static_cast<uint64_t>(cfg.d_ff_expert) * sizeof(float));
-		if (!experts_only) {
-			bytes += cap * cfg.n_experts * sizeof(float);
-			const uint64_t d_sh = (cfg.d_ff_shared > 0u) ? cfg.d_ff_shared : cfg.d_ff_expert;
-			bytes += cap * (2ull * d_sh + d) * sizeof(float);
-		}
-		/* Nemotron-H latent MoE bottleneck: moe_lat_in_buf_ + moe_lat_acc_buf_ (the expert worker runs it too). */
-		if (cfg.moe_latent_size > 0u)
-			bytes += 2ull * cap * cfg.moe_latent_size * sizeof(float);
-
-		if (cfg.swiglu_limit > 0.0f || cfg.moe_latent_size > 0u ||
-		    cfg.moe_ffn_act == FfnActivation::ReLU2) {
-			/* Clamped-SwiGLU, non-gated ReLU^2, and latent MoE experts take the per-expert
-			 * path on every matmul_path (HipBackend::moe_limit_scratch_wanted); Metal non-gated
-			 * ReLU^2 experts additionally allocate cap * top_k * (2 * d_ff_expert + 1) floats. */
-			const uint64_t exp_in_d = std::max<uint64_t>(d, cfg.moe_latent_size);
-			bytes += cap * (exp_in_d + 3ull * cfg.d_ff_expert) * sizeof(float);
-			bytes += cap * top_k * (sizeof(uint32_t) + sizeof(float));
-			if (cfg.moe_ffn_act == FfnActivation::ReLU2)
-				bytes += cap * top_k * (2ull * cfg.d_ff_expert + 1ull) *
-				         sizeof(float);
-		} else if (opts.matmul_path != MatmulPath::Scalar) {
-			/* Token-grouped MoE prefill scratch: sorted activations + index maps, the worst-case
-			 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
-			constexpr uint32_t kGroupedMoeMaxExperts = 512u;
-			constexpr uint32_t kGroupedMoeTileRows   = 64u;
-			const uint32_t n_local = std::min(cfg.n_experts, kGroupedMoeMaxExperts);
-			const uint32_t cap32   = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
-			bytes += cap * top_k * (4ull * d + 8ull);
-			bytes += static_cast<uint64_t>(moe_max_group_tiles(cap32, static_cast<uint32_t>(top_k),
-									   n_local, kGroupedMoeTileRows)) *
-				 sizeof(MoeGroupTileDesc);
-			bytes += (static_cast<uint64_t>(n_local) + 2ull) * sizeof(uint32_t);
-		}
-	}
-
-	if (!experts_only) {
-		/* token_ids, hidden, optional h_nextn */
-		bytes += cap * (sizeof(int32_t) + 2ull * res_d * sizeof(float));
-
-		if (cfg.has_any_mamba2() || cfg.has_any_shortconv()) {
-			/* hy_proj_buf_ (in_proj rows) + hy_conv_buf_ (convolved xBC) + hy_y_buf_ (mixer output) */
-			const bool m2 = cfg.has_any_mamba2();
-			const bool sc = cfg.has_any_shortconv();
-			const uint64_t in_w = std::max<uint64_t>(
-				m2 ? static_cast<uint64_t>(cfg.ssm_inner_dim) + cfg.ssm_qkv_dim +
-						cfg.ssm_val_heads
-				   : 0ull,
-				sc ? 3ull * d : 0ull);
-			const uint64_t conv_w =
-				std::max<uint64_t>(m2 ? cfg.ssm_qkv_dim : 0ull, sc ? d : 0ull);
-			const uint64_t y_w =
-				std::max<uint64_t>(m2 ? cfg.ssm_inner_dim : 0ull, sc ? d : 0ull);
-			bytes += cap * (in_w + conv_w + y_w) * sizeof(float);
-		}
-
-		if (cfg.uses_mla()) {
-			if (has_dsa_layers(cfg) || has_full_attention_layers(cfg) || cfg.has_mtp())
-				bytes += estimate_mla_attention_scratch_bytes(cfg, opts, cap);
-		} else {
-			const uint64_t q_dim = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
-			const uint64_t kv_dim = static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim;
-			bytes += cap * (4ull * q_dim + 2ull * kv_dim) * sizeof(float);
-
-			if (has_full_attention_layers(cfg)) {
-				/* Split-K FlashDecoding scratch (splitk_o_buf_ + splitk_ml_buf_) */
-				const uint64_t n_slots = static_cast<uint64_t>(effective_batch_slots(opts));
-				constexpr uint64_t kMaxGqaSplitK = 64ull;
-				bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxGqaSplitK *
-					 (static_cast<uint64_t>(cfg.head_dim) + 2ull) * sizeof(float);
-			}
-		}
-
-		if (has_linear_layers(cfg)) {
-			bytes += cap * (2ull * cfg.ssm_qkv_dim + 2ull * cfg.ssm_inner_dim +
-					2ull * cfg.ssm_val_heads) * sizeof(float);
-			/* Shared Chunked WY DeltaNet prefill scratch (dn_q_norm/k_norm/w/u/g_cum/y_raw). */
-			if (opts.matmul_path != MatmulPath::Scalar && cfg.ssm_val_heads > 0u &&
-			    deltanet_chunk_dims_eligible(cfg.ssm_key_dim, cfg.ssm_val_dim)) {
-				const uint32_t cap32 = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
-				bytes += deltanet_chunk_scratch_bytes(cap32, cfg.ssm_val_heads,
-								      cfg.ssm_key_dim, cfg.ssm_val_dim);
-			}
-		}
-		if (has_kda_layers(cfg)) {
-			constexpr uint64_t kKdaSubBatch = 512ull; /* HipBackend::kKdaSubBatch */
-			const KdaParams &kp = cfg.glm5.kda;
-			const uint64_t W    = kp.width();
-			const uint64_t H    = kp.num_heads;
-			const uint64_t hd   = kp.head_dim;
-			const uint64_t rows = (std::min<uint64_t>(cap, kKdaSubBatch) / kKdaChunkSize) * kKdaChunkSize;
-			const uint64_t chunks = rows / kKdaChunkSize;
-			const uint64_t kda_floats = 9ull * rows * W + rows * (H + hd) +
-						    4ull * H * rows * hd + H * rows * kKdaChunkSize +
-						    H * chunks * hd;
-			bytes += kda_floats * sizeof(float);
-		}
-		if (has_dsa_layers(cfg) && cfg.glm5.dsa.head_dim > 0u && cfg.glm5.dsa.kpool > 0u) {
-			constexpr uint64_t kGlm5SparseItems = 64ull; /* HipBackend::kGlm5SparseItems */
-			const DsaIndexerParams &dp = cfg.glm5.dsa;
-			const uint64_t id      = dp.head_dim;
-			const uint64_t ih      = dp.n_heads;
-			const uint64_t keep    = std::max<uint64_t>(1ull, dp.topk / dp.kpool);
-			const uint64_t max_blk = std::max<uint64_t>(16ull, static_cast<uint64_t>(ctx_len) / dp.kpool + 2ull);
-			bytes += (cap * (2ull * id + ih) + kGlm5SparseItems * (ih * id + max_blk)) * sizeof(float);
-			bytes += kGlm5SparseItems * (keep + 1ull) * sizeof(uint32_t);
-		}
-		/* Dense FFN scratch: dense models plus any dense layers of an MoE model (leading, interleaved, or parallel). */
-		if (cfg.has_any_dense_ffn_layer() && cfg.max_d_ff() > 0u)
-			bytes += 2ull * cap * cfg.max_d_ff() * sizeof(float);
-		if (cfg.has_mhc()) {
-			if (cfg.is_glm5()) {
-				const uint64_t hc = cfg.hc_mult;
-				const uint64_t rows = (2ull + hc) * hc;
-				bytes += cap * (static_cast<uint64_t>(glm5_mhc_inject_width(cfg.hc_mult)) +
-						rows + 1ull) * sizeof(float);
-			} else {
-				const uint64_t lr = std::max<uint32_t>(1u, cfg.hc_low_rank);
-				bytes += cap * (res_d + 2ull * lr + 3ull * cfg.hc_mult) * sizeof(float);
-			}
-		}
-		if (cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u && cfg.indexer_kpool > 0u) {
-			const uint64_t max_blk = static_cast<uint64_t>(ctx_len) / cfg.indexer_kpool + 2ull;
-			const uint64_t sel_blk = std::max<uint64_t>(1ull, cfg.indexer_top_k / cfg.indexer_kpool);
-			bytes += cap * (static_cast<uint64_t>(cfg.indexer_n_heads) * cfg.indexer_head_dim +
-					cfg.indexer_head_dim + max_blk) * sizeof(float);
-			bytes += cap * (sel_blk + 1ull) * sizeof(uint32_t);
-		}
-		if (cfg.has_ple()) {
-			const uint64_t emb_dim = static_cast<uint64_t>(cfg.ple_n_heads) * cfg.ple_head_dim;
-			const uint64_t n_ple = std::max<size_t>(1u, cfg.ple_layers.size());
-			bytes += n_ple * cap * emb_dim * sizeof(float);
-			bytes += cap * 4ull * res_d * sizeof(float);
-		}
-		if (cfg.has_gemma4_ple()) {
-			/* Upper bound of Metal gemma4_ple_{inp,cur,gate}_buf_ and HIP gemma4_ple_{,gate_}buf_. */
-			bytes += cap *
-			         (d + (std::max<uint64_t>(1ull, cfg.n_layers) + 1ull) *
-			                      cfg.gemma4_ple_dim) *
-			         sizeof(float);
-		}
-		if (cfg.has_altup()) {
-			/* Upper bound of Metal altup_* + laurel_* and HIP g3n_* buffers. */
-			bytes += cap *
-			         (res_d + 4ull * d + cfg.altup_num_inputs +
-			          std::max<uint64_t>(1ull, cfg.laurel_rank)) *
-			         sizeof(float);
-		}
-		if (has_head) {
-			const uint64_t logit_rows = std::max<uint64_t>(
-				{1ull,
-				 static_cast<uint64_t>(spec_max_verify_rows(opts)),
-				 static_cast<uint64_t>(effective_batch_slots(opts))});
-			bytes += logit_rows * cfg.vocab_size * sizeof(float);
-		}
-	}
-
-	return bytes;
+	return estimate_partition_scratch_bytes(cfg, opts, experts_only, has_head, ctx_len);
 }
 
 namespace
@@ -1160,6 +452,7 @@ namespace
 /* Two-stage scaling: 0.875 * GiB gives 28.0 for 32 GiB; resolve_hip_budget_bytes then applies its 0.90 * 1e9
  * usable share, preserving the exact legacy 32 GiB split. */
 /* Share of the reported HIP VRAM an auto budget claims, and the budget used when the runtime reports none. */
+constexpr double kHipAutoBudgetShare   = 0.875;
 constexpr float  kHipFallbackBudgetGb  = 28.0f;
 constexpr float  kCudaFallbackBudgetGb = 21.0f;
 
@@ -1243,8 +536,11 @@ uint32_t resolve_moe_cache_slots_for_slice(const ModelStore &store, const ModelC
 	if (opts.moe_cache_slots > 0u)
 		return (opts.moe_cache_slots < n_local_experts) ? opts.moe_cache_slots : 0u;
 	if (std::isfinite(opts.moe_cache_gb) && opts.moe_cache_gb > 0.0f) {
+		ModelFootprint fp;
+		inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+		                              opts.state_format);
 		const uint64_t total_exp_b =
-			estimate_expert_bytes_in_layers(store, layer_start, layer_end);
+			fit_routed_expert_bytes_in_layers(fp, layer_start, layer_end);
 		const uint64_t per_slot =
 			(total_exp_b + static_cast<uint64_t>(cfg.n_experts) - 1ull) /
 			static_cast<uint64_t>(cfg.n_experts);
@@ -1281,18 +577,18 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store, const ModelConfig 
                                      bool has_head, uint32_t offloaded_experts,
                                      uint32_t moe_cache_slots = 0u)
 {
-	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
+	ModelFootprint fp;
+	inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+	                              opts.state_format);
 	uint64_t bytes = 0u;
-	if (has_embed) {
-		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-			bytes += emb->total_nbytes();
-	}
+	if (has_embed)
+		bytes += fp.token_embd_bytes;
 	if (has_head)
-		bytes += estimate_head_weight_bytes(store, cfg, has_embed);
+		bytes += fit_head_weight_bytes(fp, has_embed);
 
 	uint64_t owned_layer_w = 0u;
 	for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
-		owned_layer_w += per_layer_w[l];
+		owned_layer_w += fit_layer_weight_bytes(fp, l, GpuChoice::Hip);
 		bytes += estimate_layer_state_vram_bytes(cfg, l, ctx_len, hist_slots, effective_slots, opts,
 							 /*include_paged_kv=*/false);
 	}
@@ -1304,7 +600,7 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store, const ModelConfig 
 	const uint32_t unresident_experts = offloaded_experts + uncached_experts;
 	if (unresident_experts > 0u && cfg.n_experts > 0u) {
 		const uint64_t range_exp_b =
-			estimate_expert_bytes_in_layers(store, layer_start, layer_end);
+			fit_routed_expert_bytes_in_layers(fp, layer_start, layer_end);
 		const uint64_t off_b = (range_exp_b * unresident_experts) / cfg.n_experts;
 		owned_layer_w = (owned_layer_w > off_b) ? owned_layer_w - off_b : 0u;
 	}
@@ -1449,23 +745,28 @@ uint64_t estimate_metal_side_bytes(const EngineOptions &opts, const MetalSideSpe
 	EngineOptions sized = opts;
 	sized.kv_pool_tokens = spec.kv_pool_tokens;
 
-	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg, sizeof(uint16_t));
+	ModelFootprint fp;
+	inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+	                              opts.state_format);
 	uint64_t bytes = 0u;
 	for (uint32_t l = spec.layer_start; l < layer_end; l++) {
-		const uint64_t exp_b = std::min(per_layer_w[l], estimate_expert_bytes_in_layers(store, l, l + 1u));
+		const uint64_t lw = fit_layer_weight_bytes(fp, l, GpuChoice::Metal);
+		const uint64_t exp_b =
+			std::min(lw, fit_routed_expert_bytes_in_layers(fp, l, l + 1u));
 		bytes += static_cast<uint64_t>(static_cast<double>(exp_b) * owned_experts);
-		if (spec.experts_only)
+		if (spec.experts_only) {
+			bytes += std::min((lw > exp_b) ? (lw - exp_b) : 0u,
+			                  fit_replicated_latent_bytes_in_layers(fp, l, l + 1u));
 			continue;
-		bytes += per_layer_w[l] - exp_b;
+		}
+		bytes += lw - exp_b;
 		bytes += estimate_layer_state_vram_bytes(cfg, l, ctx_len, spec.hist_slots, spec.n_slots, sized);
 	}
 	if (!spec.experts_only) {
-		if (spec.has_embed) {
-			if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-				bytes += emb->total_nbytes();
-		}
+		if (spec.has_embed)
+			bytes += fp.token_embd_bytes;
 		if (spec.has_head)
-			bytes += estimate_head_weight_bytes(store, cfg, spec.has_embed);
+			bytes += fit_head_weight_bytes(fp, spec.has_embed);
 	}
 	bytes += estimate_scratch_vram_bytes(cfg, opts, spec.experts_only, spec.has_head && !spec.experts_only,
 					     ctx_len);
@@ -1495,9 +796,11 @@ uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 
 	uint64_t bytes = 0u;
 	if (standalone) {
-		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-			bytes += emb->total_nbytes();
-		bytes += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
+		ModelFootprint fp;
+		inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+		                              opts.state_format);
+		bytes += fp.token_embd_bytes;
+		bytes += fit_head_weight_bytes(fp, /*has_embed=*/true);
 	}
 
 	uint64_t mtp_w = 0u;
@@ -1525,28 +828,15 @@ uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 			}
 		}
 		if (has_kvb) {
-			const MlaParams &mp = cfg.mla;
-			const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
-					       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
-					       mp.kv_lora_rank * sizeof(uint16_t);
+			const uint64_t dense =
+				estimate_mtp_mla_dense_kvb_bytes(cfg, /*fp32_resident=*/false);
 			mtp_w = mtp_w - std::min(mtp_w, stored) + dense;
 		}
 	}
 	bytes += mtp_w;
 
-	/* Contiguous 1-slot FP16 MTP KV cache (+ DSA indexer state for GLM-5.3). */
-	const uint64_t seq = static_cast<uint64_t>(ctx_len);
-	if (cfg.uses_mla()) {
-		bytes += seq * static_cast<uint64_t>(mla_compressed_kv_row_elems(cfg.mla)) * sizeof(uint16_t);
-	} else {
-		bytes += 2ull * seq * static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim * sizeof(uint16_t);
-	}
-	if (cfg.is_glm5() && cfg.glm5.dsa.head_dim > 0u) {
-		const DsaIndexerParams &dp = cfg.glm5.dsa;
-		bytes += seq * 2ull * dp.head_dim * sizeof(float);
-		if (dp.kpool > 0u)
-			bytes += ((seq / dp.kpool) + 2ull) * dp.head_dim * sizeof(float);
-	}
+	/* Contiguous 1-slot FP16 MTP KV cache (+ DSA indexer state for GLM-5.3) via shared geometry. */
+	bytes += estimate_mtp_state_geometry(cfg).total_bytes(ctx_len);
 
 	if (standalone)
 		bytes += estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
@@ -1594,50 +884,18 @@ uint32_t clamp_kv_pool_to_buffer_limit(const ModelConfig &cfg,
 				       uint32_t pool_tokens,
 				       uint64_t max_buffer_bytes)
 {
-	if (max_buffer_bytes == 0u)
-		return pool_tokens;
-	uint64_t k_bytes =
-		cfg.uses_mla() ? kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg)) : 0u;
-	uint64_t v_bytes = 0u;
-	if (!cfg.uses_mla()) {
-		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-			if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l) ||
-			    cfg.is_swa_layer(l))
-				continue;
-			const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
-			const uint32_t hd = cfg.head_dim_for_layer(l);
-			k_bytes = std::max(k_bytes, nkvh * kv_row_bytes(opts.kv_type_k, hd));
-			v_bytes = std::max(v_bytes, nkvh * kv_row_bytes(opts.kv_type_v, hd));
-		}
-		if (k_bytes == 0u && v_bytes == 0u) {
-			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-				if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l))
-					continue;
-				const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
-				const uint32_t hd = cfg.head_dim_for_layer(l);
-				k_bytes =
-					std::max(k_bytes, nkvh * kv_row_bytes(opts.kv_type_k, hd));
-				v_bytes =
-					std::max(v_bytes, nkvh * kv_row_bytes(opts.kv_type_v, hd));
-			}
-		}
-		if (k_bytes == 0u && v_bytes == 0u) {
-			k_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
-			          kv_row_bytes(opts.kv_type_k, cfg.head_dim);
-			v_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
-			          kv_row_bytes(opts.kv_type_v, cfg.head_dim);
-		}
+	bool clamped = false;
+	uint64_t cap = 0u;
+	const uint32_t out = clamp_kv_pool_tokens_for_max_buffer(
+		cfg, opts.kv_type_k, opts.kv_type_v, pool_tokens, max_buffer_bytes, &clamped, &cap);
+	if (clamped) {
+		std::fprintf(stderr,
+		             "DualGpuEngine: kv pool limited to %llu tokens (largest KV buffer "
+		             "would exceed the device maxBufferLength of %llu bytes)\n",
+		             static_cast<unsigned long long>(cap),
+		             static_cast<unsigned long long>(max_buffer_bytes));
 	}
-	const uint64_t per_token = std::max<uint64_t>(1u, std::max(k_bytes, v_bytes));
-	const uint64_t blocks = std::max<uint64_t>(1u, max_buffer_bytes / (per_token * kKvBlockSize));
-	const uint64_t cap = blocks * kKvBlockSize;
-	if (pool_tokens <= cap)
-		return pool_tokens;
-	std::fprintf(stderr,
-		     "DualGpuEngine: kv pool limited to %llu tokens (largest KV buffer would exceed the "
-		     "device maxBufferLength of %llu bytes)\n",
-		     static_cast<unsigned long long>(cap), static_cast<unsigned long long>(max_buffer_bytes));
-	return static_cast<uint32_t>(cap);
+	return out;
 }
 
 /* `opts` with its prefill chunk replaced, for sizing the scratch a chunk of that many tokens needs. */
@@ -1664,9 +922,13 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device, const ModelStore &st
                                     uint32_t layer_end = 0u, bool has_head = true,
                                     uint32_t moe_cache_slots = 0u)
 {
-	const uint32_t ceiling = auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
+	const uint32_t device_ceiling = auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
+	const uint32_t ceiling =
+		(opts.prefill_chunk_auto_cap > 0u)
+			? std::min<uint32_t>(device_ceiling, opts.prefill_chunk_auto_cap)
+			: device_ceiling;
 	if (ceiling <= kDefaultPrefillChunk)
-		return kDefaultPrefillChunk;
+		return (opts.prefill_chunk_auto_cap > 0u) ? ceiling : kDefaultPrefillChunk;
 
 	const uint32_t eff_layer_end =
 		(layer_end > 0u) ? std::min(layer_end, cfg.n_layers) : cfg.n_layers;
@@ -1736,21 +998,17 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg, const ComputeB
 
 } /* anonymous namespace */
 
-static_assert(static_cast<uint32_t>(FitExecMode::SingleCpu)     == static_cast<uint32_t>(ExecMode::SingleCpu));
-static_assert(static_cast<uint32_t>(FitExecMode::SingleMetal)   == static_cast<uint32_t>(ExecMode::SingleMetal));
-static_assert(static_cast<uint32_t>(FitExecMode::SingleHip)     == static_cast<uint32_t>(ExecMode::SingleHip));
-static_assert(static_cast<uint32_t>(FitExecMode::LayerSplit)    == static_cast<uint32_t>(ExecMode::LayerSplit));
-static_assert(static_cast<uint32_t>(FitExecMode::Speculative)   == static_cast<uint32_t>(ExecMode::Speculative));
-static_assert(static_cast<uint32_t>(FitExecMode::PrefillDecode) == static_cast<uint32_t>(ExecMode::PrefillDecode));
-static_assert(static_cast<uint32_t>(FitExecMode::ExpertSplit)   == static_cast<uint32_t>(ExecMode::ExpertSplit));
-static_assert(static_cast<uint32_t>(FitExecMode::SingleCuda) ==
-              static_cast<uint32_t>(ExecMode::SingleCuda));
-static_assert(static_cast<uint32_t>(FitExecMode::PrefillAccel) ==
-              static_cast<uint32_t>(ExecMode::PrefillAccel));
-static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<uint32_t>(GpuChoice::Cpu));
-static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
-static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
-static_assert(static_cast<uint32_t>(FitGpuChoice::Cuda) == static_cast<uint32_t>(GpuChoice::Cuda));
+float resolve_auto_discrete_budget_gb(float requested_gb,
+				      uint64_t total_vram_bytes,
+				      float fallback_gb)
+{
+	if (requested_gb > 0.0f)
+		return requested_gb;
+	if (total_vram_bytes == 0u)
+		return fallback_gb;
+	return static_cast<float>(static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0) *
+				  kHipAutoBudgetShare);
+}
 
 float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
 {
@@ -1789,49 +1047,22 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
 
 AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
 {
-	switch (opts.mode) {
-	case ExecMode::SingleHip:
+	const GpuChoice dev = fit_auto_prefill_chunk_device(opts.mode, opts.prefill_gpu);
+	if (dev == GpuChoice::Hip)
 		return AutoChunkDevice::Hip;
-	case ExecMode::SingleMetal:
+	if (dev == GpuChoice::Metal)
 		return AutoChunkDevice::Metal;
-	case ExecMode::PrefillDecode:
-	case ExecMode::PrefillAccel:
-		/* Only the prefill GPU runs remote prefill chunks; the decode GPU owns batched decode. */
-		if (opts.prefill_gpu == GpuChoice::Hip)
-			return AutoChunkDevice::Hip;
-		if (opts.prefill_gpu == GpuChoice::Metal)
-			return AutoChunkDevice::Metal;
-		return AutoChunkDevice::None;
-	default:
-		return AutoChunkDevice::None;
-	}
+	return AutoChunkDevice::None;
 }
 
 uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg,
                                     const CalibratedEngineOverrides &cal)
 {
-	const bool many_experts = cfg.n_experts >= 64u;
-	switch (device) {
-	case AutoChunkDevice::Hip:
-		if (cal.hip_active) {
-			const uint32_t c = many_experts ? cal.hip_prefill_chunk_moe
-			                                : cal.hip_prefill_chunk_dense;
-			if (c >= kDefaultPrefillChunk)
-				return c;
-		}
-		return many_experts ? 2048u : 512u;
-	case AutoChunkDevice::Metal:
-		if (cal.metal_active) {
-			const uint32_t c = many_experts ? cal.metal_prefill_chunk_moe
-			                                : cal.metal_prefill_chunk_dense;
-			if (c >= kDefaultPrefillChunk)
-				return c;
-		}
-		return many_experts ? 512u : kDefaultPrefillChunk;
-	case AutoChunkDevice::None:
-		break;
-	}
-	return kDefaultPrefillChunk;
+	const GpuChoice dev =
+		(device == AutoChunkDevice::Hip)
+			? GpuChoice::Hip
+			: ((device == AutoChunkDevice::Metal) ? GpuChoice::Metal : GpuChoice::Cpu);
+	return fit_auto_prefill_chunk_ceiling(dev, cfg.n_experts, cal);
 }
 
 uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg)
@@ -1959,251 +1190,60 @@ uint32_t clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_tokens)
 	return std::min(chunk, std::max(kDefaultPrefillChunk, backend_cap_tokens));
 }
 
-uint32_t resolve_split_layer(const ModelStore &store,
-			     const ModelConfig &cfg,
-			     const EngineOptions &opts)
+int resolve_live_fit_plan(const ModelStore &store, const ModelConfig &cfg,
+                          const EngineOptions &opts, const ComputeBackend *primary,
+                          const ComputeBackend *secondary, GpuChoice first_gpu,
+                          GpuChoice second_gpu, FitPlan &out_plan, std::string *err,
+                          uint32_t *out_kv_pool_tokens = nullptr)
 {
-	if (cfg.n_layers < 2u)
-		return cfg.n_layers;
-	if (opts.split_layer > 0u && opts.split_layer < cfg.n_layers)
-		return opts.split_layer;
-
-	auto pick_clean_inkling2_split = [&](uint32_t target, auto &&fits) -> uint32_t {
-		const uint32_t cands[2] = {cfg.inkling2.loop_start, cfg.inkling2.loop_end};
-		uint32_t best = 0u;
-		uint32_t best_dist = UINT32_MAX;
-		for (uint32_t c : cands) {
-			if (c == 0u || c >= cfg.n_layers || !fits(c))
-				continue;
-			const uint32_t dist = (c >= target) ? (c - target) : (target - c);
-			if (best == 0u || dist < best_dist) {
-				best = c;
-				best_dist = dist;
-			}
-		}
-		return best;
-	};
-
-	const uint32_t kv_split_cap =
-		cfg.has_kv_sharing() ? std::min(cfg.n_layers - 1u, cfg.first_kv_producer_layer())
-				     : (cfg.n_layers - 1u);
-	const bool first_is_hip  = (opts.first_gpu == GpuChoice::Hip);
-	const bool second_is_hip = (opts.second_gpu == GpuChoice::Hip);
-	if (first_is_hip == second_is_hip) {
-		const uint32_t half =
-			std::min(kv_split_cap, std::max<uint32_t>(1u, cfg.n_layers / 2u));
-		if (cfg.is_inkling2()) {
-			const uint32_t clean = pick_clean_inkling2_split(half, [](uint32_t) { return true; });
-			if (clean > 0u)
-				return clean;
-		}
-		return half;
-	}
-	const double budget_bytes = resolve_hip_budget_bytes(opts);
-	const uint32_t ctx_len    = effective_context_len(cfg, opts);
-	const uint32_t n_slots    = effective_batch_slots(opts);
-	const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
-				    ? spec_max_verify_rows(opts) : 0u;
-	const uint32_t max_split = std::max<uint32_t>(1u, kv_split_cap);
-
-	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
-	std::vector<uint64_t> per_layer_total(cfg.n_layers, 0u);
-	uint64_t all_layers_bytes = 0u;
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		const uint64_t st_b = estimate_layer_state_vram_bytes(
-			cfg, l, ctx_len, hist_slots, n_slots, opts);
-		per_layer_total[l] = per_layer_w[l] + st_b;
-		all_layers_bytes += per_layer_total[l];
-	}
-
-	const uint64_t scratch_bytes = estimate_scratch_vram_bytes(
-		cfg, opts, /*experts_only=*/false, /*has_head=*/second_is_hip, ctx_len);
-
-	if (first_is_hip) {
-		uint64_t fixed_bytes = scratch_bytes;
-		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-			fixed_bytes += emb->total_nbytes();
-
-		const double hip_share =
-			(opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f)
-				? static_cast<double>(opts.calibrated.hip_split_ratio)
-				: 0.35;
-		const uint32_t bw_target = std::clamp<uint32_t>(
-			static_cast<uint32_t>(
-				std::lround(hip_share * static_cast<double>(cfg.n_layers))),
-			1u, max_split);
-		if (cfg.is_inkling2()) {
-			auto fits_fwd = [&](uint32_t c) {
-				uint64_t sum = fixed_bytes;
-				for (uint32_t l = 0u; l < c; l++)
-					sum += per_layer_total[l];
-				return static_cast<double>(sum) <= budget_bytes;
-			};
-			const uint32_t clean = pick_clean_inkling2_split(bw_target, fits_fwd);
-			if (clean > 0u)
-				return clean;
-		}
-
-		if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes)
-			return bw_target;
-
-		uint64_t accum = fixed_bytes;
-		uint32_t split = 0u;
-		for (uint32_t l = 0; l < max_split; l++) {
-			if (static_cast<double>(accum + per_layer_total[l]) > budget_bytes)
-				break;
-			accum += per_layer_total[l];
-			split = l + 1u;
-		}
-		return std::clamp<uint32_t>(split, 1u, max_split);
-	}
-
-	/* second_is_hip && !first_is_hip: HIP hosts tail layers [split, n_layers) + head */
-	const uint64_t fixed_bytes = scratch_bytes +
-				     estimate_head_weight_bytes(store, cfg, /*has_embed=*/false);
-	const double hip_share =
-		(opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f)
-			? static_cast<double>(opts.calibrated.hip_split_ratio)
-			: 0.35;
-	const uint32_t hip_target = std::clamp<uint32_t>(
-		static_cast<uint32_t>(std::lround(hip_share * static_cast<double>(cfg.n_layers))),
-		1u, max_split);
-	const uint32_t split_target = std::clamp<uint32_t>(cfg.n_layers - hip_target, 1u, max_split);
-	if (cfg.is_inkling2()) {
-		auto fits_rev = [&](uint32_t c) {
-			uint64_t sum = fixed_bytes;
-			for (uint32_t l = c; l < cfg.n_layers; l++)
-				sum += per_layer_total[l];
-			return static_cast<double>(sum) <= budget_bytes;
-		};
-		const uint32_t clean = pick_clean_inkling2_split(split_target, fits_rev);
-		if (clean > 0u)
-			return clean;
-	}
-
-	if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes)
-		return split_target;
-
-	uint64_t accum = fixed_bytes;
-	uint32_t hip_layers = 0u;
-	for (uint32_t l = cfg.n_layers; l-- > 1u; ) {
-		if (static_cast<double>(accum + per_layer_total[l]) > budget_bytes)
-			break;
-		accum += per_layer_total[l];
-		hip_layers++;
-	}
-	hip_layers = std::clamp<uint32_t>(hip_layers, 1u, max_split);
-	return std::clamp<uint32_t>(cfg.n_layers - hip_layers, 1u, max_split);
-}
-
-uint32_t resolve_prefill_accel_split_layer(const ModelStore &store, const ModelConfig &cfg,
-                                           const EngineOptions &opts, uint64_t prefill_budget_bytes)
-{
-	if (cfg.n_layers < 2u)
-		return 0u;
-	if (opts.split_layer > 0u)
-		return (opts.split_layer < cfg.n_layers) ? opts.split_layer : 0u;
-	if (prefill_budget_bytes == 0u)
-		return std::max<uint32_t>(1u, cfg.n_layers / 2u);
-
-	const uint32_t ctx_len = effective_context_len(cfg, opts);
-	const uint32_t kv_toks = (opts.kv_pool_tokens > 0u) ? opts.kv_pool_tokens : ctx_len;
-	EngineOptions sized_opts = with_prefill_chunk(
-		opts, (opts.prefill_chunk > 0u) ? opts.prefill_chunk : kDefaultPrefillChunk);
-	sized_opts.max_batch_size = 1u;
-	const bool discrete_prefill =
-		(opts.prefill_gpu == GpuChoice::Hip || opts.prefill_gpu == GpuChoice::Cuda);
-	const uint64_t kv_tok_bytes = kv_pool_token_bytes(cfg, sized_opts);
-	const uint64_t scratch_bytes = estimate_scratch_vram_bytes(
-		cfg, sized_opts, /*experts_only=*/false, /*has_head=*/false, ctx_len);
-
-	for (uint32_t k = cfg.n_layers - 1u; k >= 1u; k--) {
-		uint64_t bytes = 0u;
-		if (discrete_prefill) {
-			bytes = estimate_hip_resident_bytes(
-					store, cfg, sized_opts, ctx_len, /*effective_slots=*/1u,
-					/*hist_slots=*/0u, 0u, k, /*has_embed=*/true,
-					/*has_head=*/false, /*offloaded_experts=*/0u) +
-			        static_cast<uint64_t>(kv_toks) * count_paged_kv_layers(cfg, 0u, k) *
-			                kv_tok_bytes +
-			        scratch_bytes;
-		} else {
-			MetalSideSpec side = full_model_side(store, cfg, /*n_slots=*/1u,
-			                                     /*hist_slots=*/0u, kv_toks);
-			side.layer_end = k;
-			side.has_head = false;
-			bytes = estimate_metal_side_bytes(sized_opts, side);
-		}
-		if (bytes <= prefill_budget_bytes)
-			return k;
-	}
-	return 0u;
-}
-
-uint32_t resolve_hip_experts(const ModelStore &store,
-			     const ModelConfig &cfg,
-			     const EngineOptions &opts)
-{
-	const uint32_t max_exp = (cfg.n_experts > 1u) ? (cfg.n_experts - 1u) : 1u;
-	const bool has_cal_split =
-		opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f;
-	const double cal_hip_share =
-		has_cal_split ? static_cast<double>(opts.calibrated.hip_split_ratio) : 0.35;
-	double ratio = cal_hip_share;
-
-	if (std::isfinite(opts.expert_ratio) && opts.expert_ratio > 0.0f) {
-		ratio = std::clamp(static_cast<double>(opts.expert_ratio), 0.0, 1.0);
-	} else {
-		const bool first_is_hip  = (opts.first_gpu == GpuChoice::Hip);
-		const bool second_is_hip = (opts.second_gpu == GpuChoice::Hip);
-		const uint64_t total_exp_bytes = estimate_total_expert_bytes(store, cfg.n_layers);
-
-		if (total_exp_bytes > 0u && first_is_hip != second_is_hip) {
-			const double budget_bytes = resolve_hip_budget_bytes(opts);
-			const uint32_t ctx_len    = effective_context_len(cfg, opts);
-
-			if (second_is_hip) {
-				/* HIP is expert worker: fits worker experts + expert-only scratch */
-				const uint64_t scratch_b = estimate_scratch_vram_bytes(
-					cfg, opts, /*experts_only=*/true, /*has_head=*/false, ctx_len);
-				const double avail = std::max(0.0, budget_bytes - static_cast<double>(scratch_b));
-				ratio = std::min(cal_hip_share,
-				                 avail / static_cast<double>(total_exp_bytes));
-			} else {
-				/* HIP is trunk: hosts embed, head, non-expert layer weights, states, scratch + local experts */
-				uint64_t trunk_fixed = estimate_scratch_vram_bytes(
-					cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
-				if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-					trunk_fixed += emb->total_nbytes();
-				trunk_fixed += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
-
-				const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
-				const uint32_t n_slots = effective_batch_slots(opts);
-				uint64_t all_layer_w = 0u;
-				for (uint32_t l = 0; l < cfg.n_layers; l++) {
-					all_layer_w += per_layer_w[l];
-					trunk_fixed += estimate_layer_state_vram_bytes(
-						cfg, l, ctx_len, 0u, n_slots, opts);
-				}
-				if (all_layer_w > total_exp_bytes)
-					trunk_fixed += (all_layer_w - total_exp_bytes);
-
-				const double avail_for_hip_exp = std::max(
-					0.0, budget_bytes - static_cast<double>(trunk_fixed));
-				const double max_hip_frac = std::clamp(
-					avail_for_hip_exp / static_cast<double>(total_exp_bytes), 0.0, 1.0);
-				/* Worker ratio must absorb whatever experts do not fit in HIP trunk VRAM */
-				const double min_worker_ratio = 1.0 - max_hip_frac;
-				const double target_worker =
-					has_cal_split ? (1.0 - cal_hip_share) : 0.35;
-				ratio = std::max(target_worker, min_worker_ratio);
-			}
+	ModelFootprint fp;
+	inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+	                              opts.state_format);
+	if (!opts.mmproj_path.empty() && opts.vision_gpu != VisionGpuChoice::Disabled) {
+		std::string merr;
+		const int mrc = apply_mmproj_footprint(opts.mmproj_path, fp, &merr);
+		if (mrc != 0) {
+			set_err(err, "failed to size mmproj '" + opts.mmproj_path + "': " + merr);
+			return mrc;
 		}
 	}
+	EngineOptions fit_opts = opts;
+	fit_opts.auto_mode = false;
+	FitRequest freq;
+	const int frc = build_engine_fit_request(fit_opts, store, cfg, freq, err);
+	if (frc != 0)
+		return frc;
 
-	const long n = std::lround(ratio * static_cast<double>(cfg.n_experts));
-	const uint32_t clamped = (n <= 1) ? 1u : std::min<uint32_t>(static_cast<uint32_t>(n), max_exp);
-	return clamped;
+	const uint64_t metal_ws = std::max((first_gpu == GpuChoice::Metal && primary)
+	                                           ? primary->recommended_working_set_bytes()
+	                                           : 0u,
+	                                   (second_gpu == GpuChoice::Metal && secondary)
+	                                           ? secondary->recommended_working_set_bytes()
+	                                           : 0u);
+	const uint64_t metal_max_buf = std::max(
+		(first_gpu == GpuChoice::Metal && primary) ? primary->max_buffer_length() : 0u,
+		(second_gpu == GpuChoice::Metal && secondary) ? secondary->max_buffer_length()
+							      : 0u);
+	const uint64_t hip_vram = std::max(hip_total_vram_bytes(first_gpu, primary),
+	                                   hip_total_vram_bytes(second_gpu, secondary));
+	const bool need_hip = (first_gpu == GpuChoice::Hip || second_gpu == GpuChoice::Hip);
+	HardwareProfile hw =
+		detect_host_hardware_profile(need_hip, hip_vram, hip_vram, 0u, metal_ws);
+	const bool need_cuda = (first_gpu == GpuChoice::Cuda || second_gpu == GpuChoice::Cuda);
+	if (need_cuda) {
+		const uint64_t cuda_vram = std::max(
+			first_gpu == GpuChoice::Cuda ? discrete_total_vram_bytes(first_gpu, primary)
+						     : 0u,
+			second_gpu == GpuChoice::Cuda
+				? discrete_total_vram_bytes(second_gpu, secondary)
+				: 0u);
+		hw.cuda_available = true;
+		hw.cuda_vram_total_bytes = cuda_vram;
+		hw.cuda_vram_free_bytes = cuda_vram;
+	}
+	hw.metal_max_buffer_bytes = metal_max_buf;
+	out_plan = plan_live_explicit_fit(fp, hw, freq, out_kv_pool_tokens);
+	return 0;
 }
 
 void DualGpuEngine::sync_backends()
@@ -2215,6 +1255,40 @@ void DualGpuEngine::sync_backends()
 	if (secondary_) {
 		(void)secondary_->bind_thread();
 		(void)secondary_->sync();
+	}
+}
+
+void DualGpuEngine::rebuild_spec_drafter()
+{
+	spec_drafter_.reset();
+	if (opts_.mode != ExecMode::Speculative)
+		return;
+	switch (opts_.draft_mode) {
+	case DraftMode::Ngram:
+		spec_drafter_ = make_ngram_spec_drafter(nullptr, opts_.ngram_min_match);
+		break;
+	case DraftMode::DFlash2:
+		if (primary_ && primary_->sidecar_drafter_host()) {
+			spec_drafter_ = make_sidecar_spec_drafter(*primary_->sidecar_drafter_host(),
+			                                          SidecarDrafterKind::DFlash2,
+			                                          primary_.get());
+		}
+		break;
+	case DraftMode::Eagle3:
+		if (primary_ && primary_->sidecar_drafter_host()) {
+			spec_drafter_ = make_sidecar_spec_drafter(*primary_->sidecar_drafter_host(),
+			                                          SidecarDrafterKind::Eagle3,
+			                                          primary_.get());
+		}
+		break;
+	case DraftMode::Mtp:
+		spec_drafter_ = make_mtp_spec_drafter(primary_.get(), draft_backend(), shared_,
+		                                      cfg_.mtp_hidden_dim(), cfg_.vocab_size,
+		                                      opts_.wire_f32);
+		break;
+	case DraftMode::External:
+		spec_drafter_ = make_external_spec_drafter(secondary_.get(), &draft_cfg_);
+		break;
 	}
 }
 
@@ -2238,6 +1312,7 @@ void DualGpuEngine::shutdown()
 		(void)macrdna_metal_buf_destroy(shared_);
 		shared_ = nullptr;
 	}
+	spec_drafter_.reset();
 	secondary_.reset();
 	primary_.reset();
 	if (vision_backend_) {
@@ -2247,14 +1322,22 @@ void DualGpuEngine::shutdown()
 	vision_embed_cache_.reset();
 	vision_cfg_ = VisionConfig{};
 	vision_model_fp_.fill(0u);
+	vision_metal_rt_.reset();
+	vision_hip_rt_.reset();
 	if (audio_vlm_backend_) {
 		audio_vlm_backend_->unload();
 		audio_vlm_backend_.reset();
 	}
 	audio_embed_cache_.reset();
+	audio_vlm_metal_rt_.reset();
+	audio_vlm_hip_rt_.reset();
+	snac_metal_rt_.reset();
+	snac_hip_rt_.reset();
 	if (mctx_) {
-		macrdna_metal_ctx_destroy(mctx_);
+		if (mctx_owned_)
+			macrdna_metal_ctx_destroy(mctx_);
 		mctx_ = nullptr;
+		mctx_owned_ = false;
 	}
 	draft_store_.reset();
 	store_.reset();
@@ -2281,8 +1364,7 @@ void DualGpuEngine::shutdown()
 	expert_out_offset_          = 0u;
 	prefill_decode_slot_stride_ = 0u;
 	same_gpu_spec_              = false;
-	dflash2_tap_layers_.clear();
-	eagle3_tap_layers_.clear();
+	sidecar_tap_layers_.clear();
 	spec_hold_cost_curve_.reset();
 	effective_kv_seq_limit_     = 0u;
 	{
@@ -2392,13 +1474,12 @@ uint32_t DualGpuEngine::compute_effective_kv_seq_limit() const
 
 void DualGpuEngine::refresh_kv_pool_stats()
 {
+	const KvHolderSet kvh =
+		resolve_kv_holders(opts_.mode, opts_.draft_mode, primary_.get(), secondary_.get());
 	KvPoolStats st{};
-	if (opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::PrefillAccel) {
-		if (secondary_)
-			st = secondary_->kv_pool_stats();
-	} else if (primary_) {
-		st = primary_->kv_pool_stats();
-		if (st.total_blocks == 0u && opts_.mode == ExecMode::LayerSplit && secondary_) {
+	if (kvh.decode_owner) {
+		st = kvh.decode_owner->kv_pool_stats();
+		if (st.total_blocks == 0u && kvh.dual_layer_split && secondary_) {
 			KvPoolStats sec = secondary_->kv_pool_stats();
 			if (sec.total_blocks > 0u)
 				st = sec;
@@ -2428,10 +1509,14 @@ void DualGpuEngine::refresh_kv_pool_stats()
 			mcs.slots_per_layer = std::min(mcs.slots_per_layer, s.slots_per_layer);
 		}
 	};
-	if (primary_)
-		merge_moe(primary_->moe_cache_stats());
-	if (secondary_)
-		merge_moe(secondary_->moe_cache_stats());
+	if (primary_) {
+		if (const auto *mc = primary_->moe_cache_capability())
+			merge_moe(mc->moe_cache_stats());
+	}
+	if (secondary_) {
+		if (const auto *mc = secondary_->moe_cache_capability())
+			merge_moe(mc->moe_cache_stats());
+	}
 
 	std::lock_guard<std::mutex> lk(kv_stats_mu_);
 	cached_kv_stats_ = st;
@@ -2478,13 +1563,8 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 		break;
 
 	case GpuChoice::Metal:
-		if (!mctx_) {
-			int rc = macrdna_metal_ctx_create(&mctx_);
-			if (rc != 0 || !mctx_) {
-				set_err(err, "macrdna_metal_ctx_create failed (" + std::to_string(rc) + ")");
-				return nullptr;
-			}
-		}
+		if (ensure_metal_ctx(err) != 0)
+			return nullptr;
 		b = cfg_.is_inkling2() ? create_inkling2_metal_backend(mctx_) : create_metal_backend(mctx_);
 		if (!b)
 			set_err(err, "create_metal_backend returned null");
@@ -2545,6 +1625,52 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 	return b;
 }
 
+int DualGpuEngine::ensure_metal_ctx(std::string *err)
+{
+	if (mctx_)
+		return 0;
+	int rc = create_or_borrow_metal_ctx(nullptr, &mctx_, &mctx_owned_, err);
+	if (rc != 0 || !mctx_) {
+		if (err && err->empty())
+			set_err(err,
+			        "create_or_borrow_metal_ctx failed (" + std::to_string(rc) + ")");
+		return rc != 0 ? rc : -ENODEV;
+	}
+	return 0;
+}
+
+MetalRuntime *DualGpuEngine::ensure_metal_rt_for(std::unique_ptr<MetalRuntime> &slot,
+                                                 const char *residency_label, std::string *err)
+{
+	if (slot && slot->ready())
+		return slot.get();
+	if (ensure_metal_ctx(err) != 0)
+		return nullptr;
+	auto rt = std::make_unique<MetalRuntime>();
+	MetalRuntimeConfig rcfg;
+	rcfg.borrowed_mctx = mctx_;
+	rcfg.residency_label = residency_label;
+	if (rt->init(rcfg, err) != 0)
+		return nullptr;
+	slot = std::move(rt);
+	return slot.get();
+}
+
+HipRuntime *DualGpuEngine::ensure_hip_rt_for(std::unique_ptr<HipRuntime> &slot, std::string *err)
+{
+	if (slot && slot->ready())
+		return slot.get();
+	auto rt = std::make_unique<HipRuntime>();
+	HipRuntimeConfig rcfg;
+	rcfg.lib_path = opts_.hip_lib_path;
+	rcfg.module_path = opts_.hsaco_path;
+	rcfg.require_memset = false;
+	if (rt->init(rcfg, err) != 0)
+		return nullptr;
+	slot = std::move(rt);
+	return slot.get();
+}
+
 int DualGpuEngine::alloc_shared_arena(size_t arena_bytes,
 				      uint32_t slot_count,
 				      size_t slot_stride,
@@ -2560,14 +1686,8 @@ int DualGpuEngine::alloc_shared_arena(size_t arena_bytes,
 	const size_t min_arena = slot_stride * static_cast<size_t>(slot_count);
 	arena_bytes = align_up(std::max(arena_bytes, min_arena), MACRDNA_METAL_PAGE_SIZE);
 
-	if (!mctx_) {
-		int rc = macrdna_metal_ctx_create(&mctx_);
-		if (rc != 0 || !mctx_) {
-			set_err(err, "macrdna_metal_ctx_create failed for shared arena (" +
-					     std::to_string(rc) + ")");
-			return rc != 0 ? rc : -ENODEV;
-		}
-	}
+	if (int rc = ensure_metal_ctx(err); rc != 0)
+		return rc;
 
 	const struct macrdna_metal_hip_fns *hip_fns = nullptr;
 	if (primary_ && primary_->hip_alloc_fns())
@@ -2767,20 +1887,26 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EINVAL;
 			}
 
-			VisionGpuChoice vchoice = opts_.vision_gpu;
-			if (vchoice == VisionGpuChoice::Auto) {
-				/* Metal-pinned default for every GPU mode (keeps R9700 VRAM free); Cpu when metal is unavailable. */
-				if (opts_.mode == ExecMode::SingleCpu) {
+			VisionGpuChoice vchoice = resolve_vision_gpu(opts_.mode, opts_.vision_gpu);
+			if (vchoice == VisionGpuChoice::Metal &&
+			    opts_.vision_gpu == VisionGpuChoice::Auto) {
+				if (MetalRuntime *mrt = ensure_vision_metal_rt())
+					vision_backend_ = create_metal_vision_backend(mrt);
+				if (!vision_backend_) {
+					vision_metal_rt_.reset();
 					vchoice = VisionGpuChoice::Cpu;
-				} else {
-					vision_backend_ = create_metal_vision_backend();
-					vchoice = vision_backend_ ? VisionGpuChoice::Metal : VisionGpuChoice::Cpu;
 				}
 			}
 			if (!vision_backend_) {
 				switch (vchoice) {
-				case VisionGpuChoice::Metal: vision_backend_ = create_metal_vision_backend(); break;
-				case VisionGpuChoice::Hip:   vision_backend_ = create_hip_vision_backend(); break;
+				case VisionGpuChoice::Metal:
+					if (MetalRuntime *mrt = ensure_vision_metal_rt(&verr))
+						vision_backend_ = create_metal_vision_backend(mrt);
+					break;
+				case VisionGpuChoice::Hip:
+					if (HipRuntime *hrt = ensure_vision_hip_rt(&verr))
+						vision_backend_ = create_hip_vision_backend(hrt);
+					break;
 				case VisionGpuChoice::Cpu:   vision_backend_ = create_cpu_vision_backend(); break;
 				default: break;
 				}
@@ -2855,24 +1981,18 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
-		VisionGpuChoice achoice = opts_.vision_gpu;
-		if (achoice == VisionGpuChoice::Auto) {
-			if (opts_.mode == ExecMode::SingleCpu)
-				achoice = VisionGpuChoice::Cpu;
-			else if (opts_.mode == ExecMode::SingleHip)
-				achoice = VisionGpuChoice::Hip;
-			else
-				achoice = VisionGpuChoice::Metal;
-		}
+		const VisionGpuChoice achoice = resolve_audio_vlm_gpu(opts_.mode, opts_.vision_gpu);
 		std::string aerr;
 		auto try_audio_choice = [&](VisionGpuChoice ch) -> int {
 			std::unique_ptr<AudioVlmBackend> cand;
 			switch (ch) {
 			case VisionGpuChoice::Metal:
-				cand = create_metal_audio_vlm_backend();
+				if (MetalRuntime *mrt = ensure_audio_vlm_metal_rt(&aerr))
+					cand = create_metal_audio_vlm_backend(mrt);
 				break;
 			case VisionGpuChoice::Hip:
-				cand = create_hip_audio_vlm_backend();
+				if (HipRuntime *hrt = ensure_audio_vlm_hip_rt(&aerr))
+					cand = create_hip_audio_vlm_backend(hrt);
 				break;
 			case VisionGpuChoice::Cpu:
 				cand = create_cpu_audio_vlm_backend();
@@ -2891,6 +2011,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		int arc = try_audio_choice(achoice);
 		if (arc != 0 && opts_.vision_gpu == VisionGpuChoice::Auto &&
 		    achoice != VisionGpuChoice::Cpu) {
+			audio_vlm_metal_rt_.reset();
+			audio_vlm_hip_rt_.reset();
 			aerr.clear();
 			arc = try_audio_choice(VisionGpuChoice::Cpu);
 		}
@@ -2936,11 +2058,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (fit_request_needs_cuda(freq)) {
 				std::vector<ExternalGpuInfo> cuda_devs;
 				if (probe_cuda_devices(cuda_devs, opts_.cuda_lib_path) == 0) {
-					for (auto &d : cuda_devs)
-						hw.external_gpus.push_back(std::move(d));
+					for (auto &cd : cuda_devs)
+						hw.external_gpus.push_back(std::move(cd));
 				}
 			}
-			enforce_single_egpu_gate(hw, freq.policy, /*allow_multi_egpu=*/false);
+			const AutoPolicy gate_policy =
+				!freq.mode_explicit
+					? freq.policy
+					: (fit_request_needs_cuda(freq) ? AutoPolicy::CudaFirst
+			                                                : AutoPolicy::HipFirst);
+			enforce_single_egpu_gate(hw, gate_policy, /*allow_multi_egpu=*/false);
 			IsqScheme resolved = IsqScheme::None;
 			rc = resolve_auto_isq_scheme(*store_, cfg_, hw, freq, opts_.isq, resolved,
 			                             nullptr, opts_.state_format,
@@ -3024,12 +2151,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		if (fit_request_needs_cuda(freq)) {
 			std::vector<ExternalGpuInfo> cuda_devs;
 			if (probe_cuda_devices(cuda_devs, opts_.cuda_lib_path) == 0) {
-				for (auto &d : cuda_devs)
-					hw.external_gpus.push_back(std::move(d));
+				for (auto &cd : cuda_devs)
+					hw.external_gpus.push_back(std::move(cd));
 			}
 		}
-		enforce_single_egpu_gate(hw, freq.policy, /*allow_multi_egpu=*/false);
-		const FitPlan plan = plan_model_fit(fp, hw, freq);
+		const AutoPolicy gate_policy =
+			!freq.mode_explicit ? freq.policy
+					    : (fit_request_needs_cuda(freq) ? AutoPolicy::CudaFirst
+		                                                            : AutoPolicy::HipFirst);
+		enforce_single_egpu_gate(hw, gate_policy, /*allow_multi_egpu=*/false);
+		const FitPlan plan = opts_.auto_mode ? plan_model_fit(fp, hw, freq)
+		                                     : plan_live_explicit_fit(fp, hw, freq);
 		if (opts_.auto_mode || plan.fits)
 			fit_reason_ = plan.reason;
 		if (opts_.auto_mode) {
@@ -3038,13 +2170,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return -ENOMEM;
 			}
-			opts_.mode        = static_cast<ExecMode>(plan.chosen_mode);
-			opts_.first_gpu   = static_cast<GpuChoice>(plan.first_gpu);
-			opts_.second_gpu  = static_cast<GpuChoice>(plan.second_gpu);
+			opts_.mode = plan.chosen_mode;
+			opts_.first_gpu = plan.first_gpu;
+			opts_.second_gpu = plan.second_gpu;
 			if (opts_.mode == ExecMode::PrefillDecode ||
 			    opts_.mode == ExecMode::PrefillAccel) {
-				opts_.prefill_gpu = static_cast<GpuChoice>(plan.first_gpu);
-				opts_.decode_gpu = static_cast<GpuChoice>(plan.second_gpu);
+				opts_.prefill_gpu = plan.first_gpu;
+				opts_.decode_gpu = plan.second_gpu;
 				if (plan.resolved_pd_min_prompt_tokens > 0u &&
 				    opts_.explicit_flags.cli_parsed &&
 				    !opts_.explicit_flags.pd_min_prompt_tokens_set) {
@@ -3186,8 +2318,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 		if (auto_chunk) {
-			opts_.prefill_chunk =
-				clamp_auto_prefill_chunk(opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+			const auto *mc = primary_->moe_cache_capability();
+			opts_.prefill_chunk = clamp_auto_prefill_chunk(
+				opts_.prefill_chunk,
+				mc ? mc->max_grouped_moe_prefill_tokens() : 0u);
 		}
 		const uint32_t pchunk =
 			(opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
@@ -3214,6 +2348,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
+		if (cfg_.has_kv_sharing() && opts_.split_layer > 0u &&
+		    opts_.split_layer > cfg_.first_kv_producer_layer()) {
+			set_err(err, "layer-split split_layer (" +
+			                     std::to_string(opts_.split_layer) +
+			                     ") crosses KV-sharing producer boundary (must be <= " +
+			                     std::to_string(cfg_.first_kv_producer_layer()) + ")");
+			shutdown();
+			return -EINVAL;
+		}
 		/* The HIP backend is created first: the auto VRAM budget behind the split comes from its reported VRAM. */
 		if (!(primary_ = make_backend(opts_.first_gpu, err)) ||
 		    !(secondary_ = make_backend(opts_.second_gpu, err))) {
@@ -3223,7 +2366,87 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.first_gpu, primary_.get()),
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
 
-		resolved_split_layer_ = resolve_split_layer(*store_, cfg_, opts_);
+		FitPlan ls_plan;
+		uint32_t ls_pool_tokens = 0u;
+		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
+		                           opts_.first_gpu, opts_.second_gpu, ls_plan, err,
+		                           &ls_pool_tokens);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+		if (!ls_plan.fits) {
+			uint32_t max_legal_split = (cfg_.n_layers > 1u) ? (cfg_.n_layers - 1u) : 0u;
+			if (cfg_.has_kv_sharing())
+				max_legal_split =
+					std::min(max_legal_split, cfg_.first_kv_producer_layer());
+			if (max_legal_split > 0u && (opts_.first_gpu == GpuChoice::Metal ||
+			                             opts_.second_gpu == GpuChoice::Metal)) {
+				const uint32_t ref_split =
+					(opts_.split_layer > 0u &&
+				         opts_.split_layer <= max_legal_split)
+						? opts_.split_layer
+						: ((opts_.first_gpu == GpuChoice::Metal &&
+				                    opts_.second_gpu != GpuChoice::Metal)
+				                           ? 1u
+				                           : max_legal_split);
+				const uint32_t pri_ref_cache =
+					(opts_.first_gpu == GpuChoice::Cpu)
+						? 0u
+						: resolve_moe_cache_slots_for_slice(
+							  *store_, cfg_, opts_, 0u, ref_split,
+							  cfg_.n_experts);
+				const uint32_t sec_ref_cache =
+					(opts_.second_gpu == GpuChoice::Cpu)
+						? 0u
+						: resolve_moe_cache_slots_for_slice(
+							  *store_, cfg_, opts_, ref_split,
+							  cfg_.n_layers, cfg_.n_experts);
+				MetalSideSpec pri_ref =
+					full_model_side(*store_, cfg_, effective_slots_, 0u,
+				                        opts_.kv_pool_tokens, pri_ref_cache);
+				pri_ref.layer_end = ref_split;
+				pri_ref.has_head = false;
+				MetalSideSpec sec_ref = pri_ref;
+				sec_ref.layer_start = ref_split;
+				sec_ref.layer_end = cfg_.n_layers;
+				sec_ref.has_embed = false;
+				sec_ref.has_head = true;
+				sec_ref.moe_cache_slots = sec_ref_cache;
+				uint64_t min_metal_est = 0u;
+				uint64_t metal_budget = 0u;
+				if (opts_.first_gpu == GpuChoice::Metal) {
+					min_metal_est += estimate_metal_side_bytes(opts_, pri_ref);
+					metal_budget = std::max(
+						metal_budget,
+						metal_budget_bytes_for(opts_, opts_.first_gpu,
+					                               primary_.get()));
+				}
+				if (opts_.second_gpu == GpuChoice::Metal) {
+					min_metal_est += estimate_metal_side_bytes(opts_, sec_ref);
+					metal_budget = std::max(
+						metal_budget,
+						metal_budget_bytes_for(opts_, opts_.second_gpu,
+					                               secondary_.get()));
+				}
+				if (check_metal_working_set_preflight(
+					    min_metal_est, metal_budget, opts_.mode, ref_split,
+					    opts_.expert_ratio, err) != 0) {
+					shutdown();
+					return -ENOMEM;
+				}
+			}
+			set_err(err, ls_plan.reason);
+			shutdown();
+			return -ENOMEM;
+		}
+		fit_reason_ = ls_plan.reason;
+		resolved_split_layer_ = ls_plan.split_layer;
+		if (opts_.split_layer == 0u && resolved_split_layer_ > 0u)
+			opts_.split_layer = resolved_split_layer_;
+		if (ls_plan.moe_cache_enabled && opts_.moe_cache_slots == 0u &&
+		    ls_plan.moe_cache_slots > 0u)
+			opts_.moe_cache_slots = ls_plan.moe_cache_slots;
 		if (cfg_.has_kv_sharing()) {
 			const uint32_t first_prod = cfg_.first_kv_producer_layer();
 			if (resolved_split_layer_ == 0u || resolved_split_layer_ > first_prod) {
@@ -3270,12 +2493,14 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		                                                    cfg_.n_layers, cfg_.n_experts);
 		const uint32_t hip_cache_slots =
 			hip_first ? pri_cache_slots : (hip_second ? sec_cache_slots : 0u);
-		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+		uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
 			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len,
 		                                    effective_slots_, hip_owns, hip_l0, hip_l1,
 		                                    hip_first, hip_second, 0u, 0u, hip_cache_slots),
 			metal_buffer_limit);
+		if (ls_pool_tokens > 0u)
+			pool_tokens = std::min(pool_tokens, ls_pool_tokens);
 
 		MetalSideSpec primary_side = full_model_side(*store_, cfg_, effective_slots_, 0u,
 		                                             pool_tokens, pri_cache_slots);
@@ -3401,7 +2626,32 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.first_gpu, primary_.get()),
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
-		resolved_hip_experts_ = resolve_hip_experts(*store_, cfg_, opts_);
+		FitPlan es_plan;
+		uint32_t es_pool_tokens = 0u;
+		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
+		                           opts_.first_gpu, opts_.second_gpu, es_plan, err,
+		                           &es_pool_tokens);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+		if (!es_plan.fits) {
+			set_err(err, es_plan.reason);
+			shutdown();
+			return -ENOMEM;
+		}
+		fit_reason_ = es_plan.reason;
+		if (opts_.expert_ratio == 0.0f && es_plan.expert_ratio > 0.0f)
+			opts_.expert_ratio = es_plan.expert_ratio;
+		if (es_plan.moe_cache_enabled && opts_.moe_cache_slots == 0u &&
+		    es_plan.moe_cache_slots > 0u)
+			opts_.moe_cache_slots = es_plan.moe_cache_slots;
+		const uint32_t es_max_exp = (cfg_.n_experts > 1u) ? (cfg_.n_experts - 1u) : 1u;
+		const long es_n = std::lround(static_cast<double>(es_plan.expert_ratio) *
+		                              static_cast<double>(cfg_.n_experts));
+		resolved_hip_experts_ =
+			(es_n <= 1) ? 1u
+				    : std::min<uint32_t>(static_cast<uint32_t>(es_n), es_max_exp);
 
 		const uint32_t pri_local_exps = (cfg_.n_experts > resolved_hip_experts_)
 		                                        ? (cfg_.n_experts - resolved_hip_experts_)
@@ -3417,13 +2667,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_, 0u,
 		                                                    cfg_.n_layers,
 		                                                    resolved_hip_experts_);
-		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+		uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
 			resolve_auto_kv_pool_tokens(
 				*store_, cfg_, opts_, opts_.context_len, effective_slots_,
 				opts_.first_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
 				resolved_hip_experts_, 0u, pri_cache_slots),
 			opts_.first_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+		if (es_pool_tokens > 0u)
+			pool_tokens = std::min(pool_tokens, es_pool_tokens);
 
 		MetalSideSpec trunk_side = full_model_side(*store_, cfg_, effective_slots_, 0u,
 		                                           pool_tokens, pri_cache_slots);
@@ -3593,142 +2845,58 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			}
 			break;
 		}
-		if (opts_.draft_mode == DraftMode::DFlash2) {
-			if (opts_.dflash2_model_path.empty()) {
-				set_err(err, "--draft-mode dflash2 requires --dflash2-model <checkpoint dir>");
+		if (opts_.draft_mode == DraftMode::DFlash2 ||
+		    opts_.draft_mode == DraftMode::Eagle3) {
+			const bool is_d2 = (opts_.draft_mode == DraftMode::DFlash2);
+			const char *label = is_d2 ? "DFlash2" : "EAGLE-3";
+			const std::string &model_path =
+				is_d2 ? opts_.dflash2_model_path : opts_.eagle3_model_path;
+			if (model_path.empty()) {
+				set_err(err, std::string(is_d2 ? "--draft-mode dflash2 requires "
+				                                 "--dflash2-model"
+				                               : "--draft-mode eagle3 requires "
+				                                 "--eagle3-model") +
+				                     " <checkpoint dir>");
 				shutdown();
 				return -EINVAL;
 			}
 			/* The drafter taps the target's own layers and drafts on the same device. */
 			if (opts_.draft_gpu != opts_.target_gpu) {
-				set_err(err, "--draft-mode dflash2 runs the drafter on the target GPU: --draft-gpu must equal "
-					     "--target-gpu");
+				set_err(err, std::string("--draft-mode ") +
+				                     (is_d2 ? "dflash2" : "eagle3") +
+				                     " runs the drafter on the target GPU: "
+				                     "--draft-gpu must "
+				                     "equal --target-gpu");
 				shutdown();
 				return -ENOTSUP;
 			}
-			DFlash2Config d2_cfg;
-			std::string   d2_err;
-			rc = parse_dflash2_config(opts_.dflash2_model_path, d2_cfg, &d2_err);
-			if (rc != 0) {
-				set_err(err, "DFlash2 checkpoint '" + opts_.dflash2_model_path + "': " + d2_err);
-				shutdown();
-				return rc;
-			}
-			dflash2_tap_layers_ = d2_cfg.target_layer_ids;
-			same_gpu_spec_      = true;
-			/* Without an explicit --draft-tokens a round drafts the whole block (block_size - 1 rows). */
-			if (!opts_.draft_tokens_explicit && d2_cfg.block_size > 1u)
-				opts_.draft_tokens = d2_cfg.block_size - 1u;
 
-			primary_ = make_backend(opts_.target_gpu, err);
-			if (!primary_) {
-				shutdown();
-				return -EIO;
-			}
-			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
-			const uint64_t d2_bytes =
-				(opts_.target_gpu == GpuChoice::Hip ||
-			         opts_.target_gpu == GpuChoice::Metal)
-					? estimate_dflash2_drafter_bytes(d2_cfg, cfg_, opts_,
-			                                                 opts_.dflash2_model_path)
-					: 0u;
-			const uint64_t d2_hip_bytes =
-				(opts_.target_gpu == GpuChoice::Hip) ? d2_bytes : 0u;
-			const uint32_t d2_cache_slots =
-				(opts_.target_gpu == GpuChoice::Cpu)
-					? 0u
-					: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
-			                                                    0u, cfg_.n_layers,
-			                                                    cfg_.n_experts);
-			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
-				cfg_, opts_,
-				resolve_auto_kv_pool_tokens(
-					*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-					opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true,
-					true, 0u, d2_hip_bytes, d2_cache_slots),
-				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
-								     : 0u);
-			if (opts_.target_gpu == GpuChoice::Metal) {
-				const uint64_t metal_estimate =
-					estimate_metal_side_bytes(
-						opts_,
-						full_model_side(*store_, cfg_, effective_slots_,
-				                                spec_max_verify_rows(opts_),
-				                                pool_tokens, d2_cache_slots)) +
-					d2_bytes;
-				const uint64_t metal_budget = metal_budget_bytes_for(
-					opts_, opts_.target_gpu, primary_.get());
-				rc = check_metal_working_set_preflight(
-					metal_estimate, metal_budget, opts_.mode, opts_.split_layer,
-					opts_.expert_ratio, err);
+			DFlash2Config d2_cfg{};
+			Eagle3Config e3_cfg{};
+			std::string sc_err;
+			if (is_d2) {
+				rc = parse_dflash2_config(model_path, d2_cfg, &sc_err);
 				if (rc != 0) {
+					set_err(err, "DFlash2 checkpoint '" + model_path +
+					                     "': " + sc_err);
 					shutdown();
 					return rc;
 				}
+				sidecar_tap_layers_ = d2_cfg.target_layer_ids;
+				/* Without an explicit --draft-tokens a round drafts the whole block (block_size - 1 rows). */
+				if (!opts_.draft_tokens_explicit && d2_cfg.block_size > 1u)
+					opts_.draft_tokens = d2_cfg.block_size - 1u;
+			} else {
+				rc = parse_eagle3_config(model_path, e3_cfg, &sc_err);
+				if (rc != 0) {
+					set_err(err, "EAGLE-3 checkpoint '" + model_path +
+					                     "': " + sc_err);
+					shutdown();
+					return rc;
+				}
+				sidecar_tap_layers_ =
+					resolve_eagle3_tap_layers(e3_cfg, cfg_.n_layers);
 			}
-
-			const ExpertSlice d2_slice = make_moe_cache_slice(
-				0u, 0xFFFFFFFFu, false, false, d2_cache_slots, opts_.moe_cold_tier);
-			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
-			                          d2_slice);
-			if (rc != 0) {
-				set_err(err, "speculative DFlash2 target load_model failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk
-			                                                   : kDefaultPrefillChunk;
-			const KvPoolConfig d2_kv_cfg =
-				build_paged_kv_config(opts_, cfg_, opts_.context_len,
-			                              effective_slots_, pool_tokens, pchunk,
-			                              /*allow_grow=*/true);
-			rc = primary_->alloc_state_paged(d2_kv_cfg);
-			if (rc != 0) {
-				set_err(err, "speculative DFlash2 alloc_state_paged failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-			rc = primary_->load_dflash2_drafter(opts_.dflash2_model_path, &d2_err);
-			if (rc != 0) {
-				set_err(err, !d2_err.empty() ? d2_err
-							     : "DFlash2 drafter load failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-			/* Tap capture stays off until a solo request arms it: batched decode never pays for taps. */
-			rc = primary_->set_hidden_tap_layers({});
-			if (rc != 0) {
-				set_err(err, "DFlash2 tap capture reset failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-			break;
-		}
-		if (opts_.draft_mode == DraftMode::Eagle3) {
-			if (opts_.eagle3_model_path.empty()) {
-				set_err(err, "--draft-mode eagle3 requires --eagle3-model "
-				             "<checkpoint dir>");
-				shutdown();
-				return -EINVAL;
-			}
-			/* The drafter taps the target's own layers and drafts on the same device. */
-			if (opts_.draft_gpu != opts_.target_gpu) {
-				set_err(err, "--draft-mode eagle3 runs the drafter on the target "
-				             "GPU: --draft-gpu must "
-				             "equal --target-gpu");
-				shutdown();
-				return -ENOTSUP;
-			}
-			Eagle3Config e3_cfg;
-			std::string e3_err;
-			rc = parse_eagle3_config(opts_.eagle3_model_path, e3_cfg, &e3_err);
-			if (rc != 0) {
-				set_err(err, "EAGLE-3 checkpoint '" + opts_.eagle3_model_path +
-				                     "': " + e3_err);
-				shutdown();
-				return rc;
-			}
-			eagle3_tap_layers_ = resolve_eagle3_tap_layers(e3_cfg, cfg_.n_layers);
 			same_gpu_spec_ = true;
 
 			primary_ = make_backend(opts_.target_gpu, err);
@@ -3736,7 +2904,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return -EIO;
 			}
-			if (opts_.target_gpu == GpuChoice::Cuda) {
+			if (!is_d2 && opts_.target_gpu == GpuChoice::Cuda) {
 				opts_.cuda_vram_budget_gb = resolve_auto_cuda_budget_gb(
 					opts_.cuda_vram_budget_gb,
 					discrete_total_vram_bytes(opts_.target_gpu,
@@ -3746,15 +2914,18 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					opts_,
 					hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
 			}
-			const bool target_discrete = (opts_.target_gpu == GpuChoice::Hip ||
-			                              opts_.target_gpu == GpuChoice::Cuda);
-			const uint64_t e3_bytes =
+			const bool target_discrete =
+				(opts_.target_gpu == GpuChoice::Hip ||
+			         (!is_d2 && opts_.target_gpu == GpuChoice::Cuda));
+			const uint64_t sc_bytes =
 				(target_discrete || opts_.target_gpu == GpuChoice::Metal)
-					? estimate_eagle3_drafter_bytes(e3_cfg, cfg_, opts_,
-			                                                opts_.eagle3_model_path)
+					? (is_d2 ? estimate_dflash2_drafter_bytes(d2_cfg, cfg_,
+			                                                          opts_, model_path)
+			                         : estimate_eagle3_drafter_bytes(e3_cfg, cfg_,
+			                                                         opts_, model_path))
 					: 0u;
-			const uint64_t e3_discrete_bytes = target_discrete ? e3_bytes : 0u;
-			const uint32_t e3_cache_slots =
+			const uint64_t sc_discrete_bytes = target_discrete ? sc_bytes : 0u;
+			const uint32_t sc_cache_slots =
 				(opts_.target_gpu == GpuChoice::Cpu)
 					? 0u
 					: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_,
@@ -3765,7 +2936,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len,
 			                                    effective_slots_, target_discrete, 0u,
 			                                    cfg_.n_layers, true, true, 0u,
-			                                    e3_discrete_bytes, e3_cache_slots),
+			                                    sc_discrete_bytes, sc_cache_slots),
 				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length()
 								     : 0u);
 			if (opts_.target_gpu == GpuChoice::Metal) {
@@ -3774,8 +2945,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 						opts_,
 						full_model_side(*store_, cfg_, effective_slots_,
 				                                spec_max_verify_rows(opts_),
-				                                pool_tokens, e3_cache_slots)) +
-					e3_bytes;
+				                                pool_tokens, sc_cache_slots)) +
+					sc_bytes;
 				const uint64_t metal_budget = metal_budget_bytes_for(
 					opts_, opts_.target_gpu, primary_.get());
 				rc = check_metal_working_set_preflight(
@@ -3787,32 +2958,45 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				}
 			}
 
-			const ExpertSlice e3_slice = make_moe_cache_slice(
-				0u, 0xFFFFFFFFu, false, false, e3_cache_slots, opts_.moe_cold_tier);
+			const ExpertSlice sc_slice = make_moe_cache_slice(
+				0u, 0xFFFFFFFFu, false, false, sc_cache_slots, opts_.moe_cold_tier);
 			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true,
-			                          e3_slice);
+			                          sc_slice);
 			if (rc != 0) {
-				set_err(err, "speculative EAGLE-3 target load_model failed (" +
+				set_err(err, std::string("speculative ") + label +
+				                     " target load_model failed (" +
 				                     std::to_string(rc) + ")");
 				shutdown();
 				return rc;
 			}
 			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk
 			                                                   : kDefaultPrefillChunk;
-			const KvPoolConfig e3_kv_cfg = build_paged_kv_config(
+			const KvPoolConfig sc_kv_cfg = build_paged_kv_config(
 				opts_, cfg_, opts_.context_len, effective_slots_, pool_tokens,
-				std::max(pchunk, spec_max_verify_rows(opts_)), /*allow_grow=*/true);
-			rc = primary_->alloc_state_paged(e3_kv_cfg);
+				std::max(pchunk, spec_max_verify_rows(opts_)),
+				/*allow_grow=*/true);
+			rc = primary_->alloc_state_paged(sc_kv_cfg);
 			if (rc != 0) {
-				set_err(err, "speculative EAGLE-3 alloc_state_paged failed (" +
+				set_err(err, std::string("speculative ") + label +
+				                     " alloc_state_paged failed (" +
 				                     std::to_string(rc) + ")");
 				shutdown();
 				return rc;
 			}
-			rc = primary_->load_eagle3_drafter(opts_.eagle3_model_path, &e3_err);
+			SidecarDrafterHost *host = primary_->sidecar_drafter_host();
+			if (!host) {
+				set_err(err, std::string("this backend has no ") + label +
+				                     " drafter path");
+				shutdown();
+				return -ENOTSUP;
+			}
+			rc = host->load(is_d2 ? SidecarDrafterKind::DFlash2
+			                      : SidecarDrafterKind::Eagle3,
+			                model_path, &sc_err);
 			if (rc != 0) {
-				set_err(err, !e3_err.empty() ? e3_err
-				                             : "EAGLE-3 drafter load failed (" +
+				set_err(err, !sc_err.empty() ? sc_err
+				                             : std::string(label) +
+				                                       " drafter load failed (" +
 				                                       std::to_string(rc) + ")");
 				shutdown();
 				return rc;
@@ -3820,7 +3004,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			/* Tap capture stays off until a solo request arms it: batched decode never pays for taps. */
 			rc = primary_->set_hidden_tap_layers({});
 			if (rc != 0) {
-				set_err(err, "EAGLE-3 tap capture reset failed (" +
+				set_err(err, std::string(label) + " tap capture reset failed (" +
 				                     std::to_string(rc) + ")");
 				shutdown();
 				return rc;
@@ -3948,10 +3132,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk
 			                                                   : kDefaultPrefillChunk;
-			const KvPoolConfig kv_cfg =
-				build_paged_kv_config(opts_, cfg_, opts_.context_len,
-			                              effective_slots_, pool_tokens, pchunk,
-			                              /*allow_grow=*/true);
+			const KvPoolConfig kv_cfg = build_paged_kv_config(
+				opts_, cfg_, opts_.context_len, effective_slots_, pool_tokens,
+				std::max(pchunk, spec_max_verify_rows(opts_)),
+				/*allow_grow=*/true);
 			rc = primary_->alloc_state_paged(kv_cfg);
 			if (rc == 0 && secondary_)
 				rc = secondary_->alloc_state(opts_.context_len);
@@ -4197,8 +3381,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 		if (auto_chunk) {
-			opts_.prefill_chunk =
-				clamp_auto_prefill_chunk(opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+			const auto *mc = primary_->moe_cache_capability();
+			opts_.prefill_chunk = clamp_auto_prefill_chunk(
+				opts_.prefill_chunk,
+				mc ? mc->max_grouped_moe_prefill_tokens() : 0u);
 		}
 		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
@@ -4270,7 +3456,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		                           opts_.prefill_gpu == GpuChoice::Cuda);
 		const bool sec_discrete =
 			(opts_.decode_gpu == GpuChoice::Hip || opts_.decode_gpu == GpuChoice::Cuda);
-		const uint32_t sec_pool_tokens = clamp_kv_pool_to_buffer_limit(
+		uint32_t sec_pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
 			(opts_.kv_pool_tokens > 0u)
 				? opts_.kv_pool_tokens
@@ -4279,20 +3465,42 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					  sec_discrete, 0u, cfg_.n_layers, true, true),
 			opts_.decode_gpu == GpuChoice::Metal ? secondary_->max_buffer_length()
 							     : 0u);
+		FitPlan pa_plan;
+		uint32_t pa_pool_tokens = 0u;
+		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
+		                           opts_.prefill_gpu, opts_.decode_gpu, pa_plan, err,
+		                           &pa_pool_tokens);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+		if (pa_pool_tokens > 0u)
+			sec_pool_tokens = std::min(sec_pool_tokens, pa_pool_tokens);
+		if (!pa_plan.fits) {
+			set_err(err, pa_plan.reason);
+			shutdown();
+			return -ENOMEM;
+		}
+		fit_reason_ = pa_plan.reason;
+		resolved_split_layer_ = pa_plan.split_layer;
+		if (opts_.split_layer == 0u && resolved_split_layer_ > 0u)
+			opts_.split_layer = resolved_split_layer_;
+		if (resolved_split_layer_ == 0u || resolved_split_layer_ >= cfg_.n_layers) {
+			set_err(err, "prefill-accel: layer 0 does not fit within the prefill GPU "
+			             "VRAM budget");
+			shutdown();
+			return -ENOMEM;
+		}
+
 		const MetalSideSpec dec_side =
 			full_model_side(*store_, cfg_, effective_slots_, 0u, sec_pool_tokens);
-		const uint64_t initial_dec_bytes = estimate_metal_side_bytes(
-			with_prefill_chunk(opts_, std::max(effective_slots_, opts_.prefill_chunk)),
-			dec_side);
-
-		uint64_t prefill_budget_bytes = 0u;
+		const EngineOptions dec_opts =
+			with_prefill_chunk(opts_, std::max(effective_slots_, opts_.prefill_chunk));
+		const uint64_t initial_dec_bytes = estimate_metal_side_bytes(dec_opts, dec_side);
 		uint64_t same_device_dec_bytes = 0u;
-		if (opts_.prefill_gpu == GpuChoice::Hip) {
-			const uint64_t hb = static_cast<uint64_t>(resolve_hip_budget_bytes(opts_));
-			if (opts_.decode_gpu == GpuChoice::Hip) {
-				const EngineOptions dec_opts = with_prefill_chunk(
-					opts_, std::max(effective_slots_, opts_.prefill_chunk));
-				const uint64_t sec_hip_bytes =
+		if (opts_.prefill_gpu == opts_.decode_gpu) {
+			if (opts_.prefill_gpu == GpuChoice::Hip) {
+				same_device_dec_bytes =
 					estimate_hip_resident_bytes(
 						*store_, cfg_, dec_opts, opts_.context_len,
 						effective_slots_, /*hist_slots=*/0u, 0u,
@@ -4304,52 +3512,9 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					estimate_scratch_vram_bytes(
 						cfg_, dec_opts, /*experts_only=*/false,
 						/*has_head=*/true, opts_.context_len);
-				if (sec_hip_bytes >= hb) {
-					set_err(err, "prefill-accel: full decode model already "
-					             "exhausts the shared "
-					             "HIP VRAM budget");
-					shutdown();
-					return -ENOMEM;
-				}
-				prefill_budget_bytes = hb - sec_hip_bytes;
-				same_device_dec_bytes = sec_hip_bytes;
-			} else {
-				prefill_budget_bytes = hb;
+			} else if (opts_.prefill_gpu == GpuChoice::Metal) {
+				same_device_dec_bytes = initial_dec_bytes;
 			}
-		} else if (opts_.prefill_gpu == GpuChoice::Metal) {
-			const uint64_t mb =
-				metal_budget_bytes_for(opts_, GpuChoice::Metal, primary_.get());
-			if (mb > 0u) {
-				if (opts_.decode_gpu == GpuChoice::Metal) {
-					if (initial_dec_bytes >= mb) {
-						rc = check_metal_working_set_preflight(
-							initial_dec_bytes, mb, opts_.mode,
-							opts_.split_layer, opts_.expert_ratio, err);
-						if (rc == 0) {
-							set_err(err, "prefill-accel: full decode "
-							             "model already "
-							             "exhausts the shared Metal "
-							             "working-set budget");
-							rc = -ENOMEM;
-						}
-						shutdown();
-						return rc;
-					}
-					prefill_budget_bytes = mb - initial_dec_bytes;
-					same_device_dec_bytes = initial_dec_bytes;
-				} else {
-					prefill_budget_bytes = mb;
-				}
-			}
-		}
-
-		resolved_split_layer_ = resolve_prefill_accel_split_layer(*store_, cfg_, opts_,
-		                                                          prefill_budget_bytes);
-		if (resolved_split_layer_ == 0u || resolved_split_layer_ >= cfg_.n_layers) {
-			set_err(err, "prefill-accel: layer 0 does not fit within the prefill GPU "
-			             "VRAM budget");
-			shutdown();
-			return -ENOMEM;
 		}
 
 		const uint32_t pri_pool_tokens = clamp_kv_pool_to_buffer_limit(
@@ -4425,8 +3590,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 		if (auto_chunk) {
+			const auto *mc = primary_->moe_cache_capability();
 			opts_.prefill_chunk = clamp_auto_prefill_chunk(
-				opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+				opts_.prefill_chunk,
+				mc ? mc->max_grouped_moe_prefill_tokens() : 0u);
 			clamp_boundary_hidden_chunk();
 		}
 		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers,
@@ -4499,6 +3666,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		                           : 0.12);
 		spec_hold_cost_curve_.draft_cost_parallel =
 			(opts_.draft_mode == DraftMode::DFlash2 || opts_.draft_mode == DraftMode::Ngram);
+		rebuild_spec_drafter();
 	}
 
 	if (!cfg_.is_bidirectional()) {
@@ -4721,22 +3889,32 @@ int DualGpuEngine::load_lora(const std::string &name, const std::string &path, f
 		return rc;
 
 	const bool load_secondary = (secondary_ != nullptr && opts_.mode != ExecMode::Speculative);
+	LoraCapability *pri_lora = primary_->lora_capability();
+	if (!pri_lora) {
+		set_err(err, "runtime LoRA adapters are not supported on primary backend");
+		return -ENOTSUP;
+	}
+	LoraCapability *sec_lora = load_secondary ? secondary_->lora_capability() : nullptr;
+	if (load_secondary && !sec_lora) {
+		set_err(err, "runtime LoRA adapters are not supported on secondary backend");
+		return -ENOTSUP;
+	}
 	if (primary_->bind_thread() != 0) {
 		set_err(err, "primary backend bind_thread failed while loading LoRA");
 		return -EIO;
 	}
-	rc = primary_->load_lora_adapter(new_id, adapter, err);
+	rc = pri_lora->load_lora_adapter(new_id, adapter, err);
 	if (rc != 0)
 		return rc;
 	if (load_secondary) {
 		if (secondary_->bind_thread() != 0) {
-			primary_->unload_lora_adapter(new_id);
+			pri_lora->unload_lora_adapter(new_id);
 			set_err(err, "secondary backend bind_thread failed while loading LoRA");
 			return -EIO;
 		}
-		rc = secondary_->load_lora_adapter(new_id, adapter, err);
+		rc = sec_lora->load_lora_adapter(new_id, adapter, err);
 		if (rc != 0) {
-			primary_->unload_lora_adapter(new_id);
+			pri_lora->unload_lora_adapter(new_id);
 			return rc;
 		}
 	}
@@ -4763,9 +3941,9 @@ int DualGpuEngine::load_lora(const std::string &name, const std::string &path, f
 		std::lock_guard<std::mutex> lk(lora_mu_);
 		for (const RegisteredLora &r : lora_registry_) {
 			if (r.name == name) {
-				primary_->unload_lora_adapter(new_id);
-				if (load_secondary)
-					secondary_->unload_lora_adapter(new_id);
+				pri_lora->unload_lora_adapter(new_id);
+				if (sec_lora)
+					sec_lora->unload_lora_adapter(new_id);
 				set_err(err, "LoRA adapter '" + name + "' is already loaded");
 				return -EEXIST;
 			}
@@ -4802,11 +3980,15 @@ int DualGpuEngine::unload_lora(const std::string &name, std::string *err)
 		lora_generation_.fetch_add(1u, std::memory_order_acq_rel);
 	}
 	if (unload_now) {
-		if (primary_ && primary_->bind_thread() == 0)
-			primary_->unload_lora_adapter(unload_id);
+		if (primary_ && primary_->bind_thread() == 0) {
+			if (auto *pri_lora = primary_->lora_capability())
+				pri_lora->unload_lora_adapter(unload_id);
+		}
 		if (secondary_ && opts_.mode != ExecMode::Speculative &&
-		    secondary_->bind_thread() == 0)
-			secondary_->unload_lora_adapter(unload_id);
+		    secondary_->bind_thread() == 0) {
+			if (auto *sec_lora = secondary_->lora_capability())
+				sec_lora->unload_lora_adapter(unload_id);
+		}
 	}
 	return 0;
 }
@@ -4976,11 +4158,15 @@ void DualGpuEngine::sweep_draining_loras()
 			lora_generation_.fetch_add(1u, std::memory_order_acq_rel);
 	}
 	for (uint32_t id : to_unload) {
-		if (primary_ && primary_->bind_thread() == 0)
-			primary_->unload_lora_adapter(id);
+		if (primary_ && primary_->bind_thread() == 0) {
+			if (auto *pri_lora = primary_->lora_capability())
+				pri_lora->unload_lora_adapter(id);
+		}
 		if (secondary_ && opts_.mode != ExecMode::Speculative &&
-		    secondary_->bind_thread() == 0)
-			secondary_->unload_lora_adapter(id);
+		    secondary_->bind_thread() == 0) {
+			if (auto *sec_lora = secondary_->lora_capability())
+				sec_lora->unload_lora_adapter(id);
+		}
 	}
 }
 

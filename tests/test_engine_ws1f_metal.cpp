@@ -1183,8 +1183,13 @@ void test_multimodal_and_head_seams()
 		const std::vector<float> res =
 			det_weights(static_cast<size_t>(nr) * cfg.residual_dim(), 8080u, 0.6f);
 		std::vector<float> oc(static_cast<size_t>(nr) * cfg.d_model), om = oc;
-		CHECK(cpu->collapse_hc_hidden(res.data(), nr, oc.data()) == 0, "collapse: CPU");
-		CHECK(mtl->collapse_hc_hidden(res.data(), nr, om.data()) == 0, "collapse: Metal");
+		auto *cpu_scope = cpu->scope_capability();
+		auto *mtl_scope = mtl->scope_capability();
+		CHECK(cpu_scope != nullptr && mtl_scope != nullptr, "ScopeCapability");
+		CHECK(cpu_scope->collapse_hc_hidden(res.data(), nr, oc.data()) == 0,
+		      "collapse: CPU");
+		CHECK(mtl_scope->collapse_hc_hidden(res.data(), nr, om.data()) == 0,
+		      "collapse: Metal");
 		expect_parity("collapse_hc_hidden (AltUp unembed)", oc, om);
 	}
 
@@ -1284,15 +1289,18 @@ void test_wide_verify_batch()
 	std::vector<const scope::ScopePlan *> plans(N, nullptr);
 	for (uint32_t i : {3u, 17u, 23u})
 		plans[i] = &off;
-	cpu->set_scope_context_batched(plans.data(), nullptr, N);
-	mtl->set_scope_context_batched(plans.data(), nullptr, N);
+	auto *cpu_scope = cpu->scope_capability();
+	auto *mtl_scope = mtl->scope_capability();
+	CHECK(cpu_scope != nullptr && mtl_scope != nullptr, "ScopeCapability");
+	cpu_scope->set_scope_context_batched(plans.data(), nullptr, N);
+	mtl_scope->set_scope_context_batched(plans.data(), nullptr, N);
 	CHECK(verify(*cpu, lc), "wide: CPU masked verify");
 	CHECK(verify(*mtl, lm), "wide: Metal masked verify");
 	expect_parity("24-item batched verify logits (3 PLE lookups disabled)", lc, lm);
 	CHECK(max_abs_diff(lc_plain, lc) > 1e-3f,
 	      "wide: disable_lookup visibly changes CPU logits");
-	cpu->set_scope_context_batched(nullptr, nullptr, 0u);
-	mtl->set_scope_context_batched(nullptr, nullptr, 0u);
+	cpu_scope->set_scope_context_batched(nullptr, nullptr, 0u);
+	mtl_scope->set_scope_context_batched(nullptr, nullptr, 0u);
 }
 
 scope::SteerOp make_steer_op(uint32_t layer, uint32_t d, uint32_t unit_a, uint32_t unit_b,
@@ -1339,15 +1347,18 @@ void test_scope_steering_multi_token()
 	const std::vector<int32_t> toks = {2, 5, 11, 7};
 	const uint32_t n = static_cast<uint32_t>(toks.size());
 	std::vector<float> lc, lm, lu;
+	auto *cpu_scope = cpu->scope_capability();
+	auto *mtl_scope = mtl->scope_capability();
+	CHECK(cpu_scope != nullptr && mtl_scope != nullptr, "ScopeCapability");
 	CHECK(run_prefill(*cpu, cfg, toks, 16u, lu, nullptr), "steer: CPU unsteered");
-	cpu->set_scope_context(&plan, nullptr);
-	mtl->set_scope_context(&plan, nullptr);
+	cpu_scope->set_scope_context(&plan, nullptr);
+	mtl_scope->set_scope_context(&plan, nullptr);
 	CHECK(run_prefill(*cpu, cfg, toks, 16u, lc, nullptr), "steer: CPU steered prefill");
 	CHECK(run_prefill(*mtl, cfg, toks, 16u, lm, nullptr), "steer: Metal steered prefill");
 	CHECK(max_abs_diff(lu, lc) > 1e-2f, "steer: steering visibly changes CPU logits");
 	expect_parity("steered prefill logits (n_tokens=4)", lc, lm);
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu_scope->set_scope_context(nullptr, nullptr);
+	mtl_scope->set_scope_context(nullptr, nullptr);
 
 	/* Batched decode: 4 slots, distinct per-slot plans (one only_at_pos-gated, one unsteered). */
 	scope::ScopePlan plan_b{};
@@ -1365,13 +1376,16 @@ void test_scope_steering_multi_token()
 	const int32_t last[4] = {6, 10, 17, 22};
 	auto decode = [&](ComputeBackend &be, std::vector<float> &out) {
 		out.assign(4u * cfg.vocab_size, 0.0f);
-		be.set_scope_context_batched(plans, nullptr, 4u);
+		auto *sc = be.scope_capability();
+		if (!sc)
+			return false;
+		sc->set_scope_context_batched(plans, nullptr, 4u);
 		const bool ok = be.reserve_batch_kv_blocks(items, 4u) == 0 &&
 		                be.set_ple_tokens_batched(items, last, 4u) == 0 &&
 		                be.embed_tokens(last, 4u) == 0 &&
 		                be.run_layer_range_batched(0u, cfg.n_layers, items, 4u) == 0 &&
 		                be.final_norm_and_lm_head(4u, false, out.data()) == 0;
-		be.set_scope_context_batched(nullptr, nullptr, 0u);
+		sc->set_scope_context_batched(nullptr, nullptr, 0u);
 		return ok;
 	};
 	CHECK(decode(*cpu, lc), "steer: CPU batched decode");

@@ -21,10 +21,13 @@
 #include "ggml_dequant.h"
 #include "glm5_model.h"
 #include "mla_model.h"
+#include "model_memory_geometry.h"
 #include "model_weight_manifest.h"
 #include "quant_format.h"
 #include "rope_math.h"
+#include "scope_capture.h"
 #include "scope_types.h"
+#include "spec_drafter.h"
 #include "vision_preprocess.h"
 
 #include <algorithm>
@@ -342,7 +345,11 @@ struct CpuLayerState {
 /* CpuRefBackend implementation                                               */
 /* -------------------------------------------------------------------------- */
 
-class CpuRefBackend final : public ComputeBackend, private DeviceStateAdapter {
+class CpuRefBackend final : public ComputeBackend,
+			    private DeviceStateAdapter,
+			    private ScopeCapability,
+			    private LoraCapability
+{
 public:
 	CpuRefBackend()
 	{
@@ -358,6 +365,15 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Cpu; }
 	std::string device_name() const override { return "CPU FP32 Reference"; }
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
+	LoraCapability *lora_capability() override
+	{
+		return this;
+	}
 
 	int load_model(const ModelStore &store,
 		       const ModelConfig &cfg,
@@ -626,70 +642,24 @@ public:
 		}
 
 		{
-			BackendStateGeometry geom{};
-			geom.magic            = kSnapMagicCpu;
-			geom.layer_start      = layer_start_;
-			geom.layer_end        = layer_end_;
-			geom.n_kv_heads       = cfg_.n_kv_heads;
-			/* An MLA cache row is the compressed [c_kv | k_pe] latent: one "KV head", no V. */
-			geom.head_dim         = cfg_.uses_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
-			geom.latent_kv        = cfg_.uses_mla();
-			geom.indexer_head_dim = cfg_.indexer_head_dim;
-			geom.experts_only     = experts_only_;
-			geom.has_mtp          = has_mtp_;
-			geom.mtp_dsa_idx_dim  = (has_mtp_ && cfg_.is_glm5()) ? cfg_.glm5.dsa.head_dim : 0u;
-			geom.has_ple          = cfg_.has_ple();
-			geom.supports_swa_ring = true;
-			geom.bidirectional = cfg_.is_bidirectional();
-			if (!experts_only_) {
-				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-								 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-								 : 0u;
-				const size_t conv_b = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
-				const size_t s_b    = static_cast<size_t>(cfg_.ssm_val_heads) *
-						      cfg_.ssm_key_dim * cfg_.ssm_val_dim * sizeof(float);
-				const size_t dil    = std::max<uint32_t>(1u, cfg_.ple_ngram_size);
-				const size_t ple_h  = (cfg_.ple_conv_kernel > 1u)
-								      ? static_cast<size_t>(cfg_.ple_conv_kernel - 1u) * dil
-								      : 0u;
-				const size_t ple_b  = static_cast<size_t>(cfg_.residual_dim()) * ple_h * sizeof(float);
-				geom.layers.reserve(layers_.size());
-				for (size_t i = 0u; i < layers_.size(); i++) {
-					const auto &lw = layers_[i];
-					const uint32_t gl = layer_start_ + static_cast<uint32_t>(i);
-					StateLayerDesc ld{};
-					ld.kind = lw.kind;
-					ld.has_qsa = (lw.has_qsa && lw.qsa_kpool > 0u);
-					ld.qsa_kpool = lw.qsa_kpool;
-					ld.sliding_window = cfg_.layer_sliding_window(gl);
-					ld.n_kv_heads = cfg_.n_kv_heads_for_layer(gl);
-					ld.head_dim = cfg_.uses_mla() ? cfg_.mla.kv_row_elems()
-					                              : cfg_.head_dim_for_layer(gl);
-					ld.kv_source_layer = cfg_.kv_source_layer(gl);
-					if (lw.kind == LayerKind::LinearAttention ||
-					    lw.kind == LayerKind::Mamba2) {
-						ld.conv_bytes = conv_b;
-						ld.s_elems    = s_b / sizeof(float);
-					} else if (lw.kind == LayerKind::ShortConv) {
-						const size_t sc_hist =
-							(cfg_.shortconv_l_cache > 1u)
-								? static_cast<size_t>(
-									  cfg_.shortconv_l_cache -
-									  1u)
-								: 0u;
-						ld.conv_bytes = static_cast<size_t>(cfg_.d_model) *
-						                sc_hist * sizeof(float);
-						ld.s_elems = 0u;
-					} else if (lw.kind == LayerKind::KdaLinearAttention) {
-						ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
-						ld.s_elems    = cfg_.glm5.kda.delta_state_elems();
-					} else if (lw.kind == LayerKind::DsaMla) {
-						ld.dsa_idx_dim = cfg_.glm5.dsa.head_dim;
-					}
-					if (lw.has_ple)
-						ld.ple_conv_bytes = ple_b;
-					geom.layers.push_back(ld);
+			BackendStateGeometryOptions opts{};
+			opts.magic = kSnapMagicCpu;
+			opts.experts_only = experts_only_;
+			opts.has_mtp = has_mtp_;
+			opts.mtp_has_dsa = has_mtp_ && cfg_.is_glm5();
+			opts.has_any_ple = has_ple_embd_;
+			opts.latent_kv = cfg_.uses_mla();
+			opts.supports_swa_ring = true;
+			opts.bidirectional = cfg_.is_bidirectional();
+			BackendStateGeometry geom =
+				build_backend_state_geometry(cfg_, layer_start_, layer_end_, opts);
+			for (size_t i = 0u; i < geom.layers.size() && i < layers_.size(); ++i) {
+				if (!layers_[i].has_qsa || layers_[i].qsa_kpool == 0u) {
+					geom.layers[i].has_qsa = false;
+					geom.layers[i].qsa_kpool = 0u;
 				}
+				if (!layers_[i].has_ple)
+					geom.layers[i].ple_conv_bytes = 0u;
 			}
 			state_coord_.configure(std::move(geom));
 		}
@@ -1556,11 +1526,45 @@ public:
 		return 0;
 	}
 
+	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
+	{
+		tap_stage_rows_ = 0u;
+		if (layer_ids.empty()) {
+			tap_layer_ids_.clear();
+			return 0;
+		}
+		if (experts_only_ || layers_.empty())
+			return -ENOTSUP;
+		for (size_t i = 0u; i < layer_ids.size(); i++) {
+			if (layer_ids[i] < layer_start_ || layer_ids[i] >= layer_end_)
+				return -EINVAL;
+			for (size_t j = 0u; j < i; j++) {
+				if (layer_ids[j] == layer_ids[i])
+					return -EINVAL;
+			}
+		}
+		if (int src = tap_layers_supported(layer_ids); src != 0)
+			return src;
+		if (dflash2_runner_.is_initialized() &&
+		    layer_ids != dflash2_runner_.config().target_layer_ids)
+			return -EINVAL;
+		if (eagle3_runner_.is_initialized() &&
+		    layer_ids != eagle3_runner_.config().target_layer_ids)
+			return -EINVAL;
+		tap_layer_ids_ = layer_ids;
+		return 0;
+	}
+
+	SidecarDrafterHost *sidecar_drafter_host() override
+	{
+		return &sidecar_host_;
+	}
+
 	/* ------------------------------------------------------------------ */
-	/* DFlash2 block-diffusion drafter (slot 0): target taps + CPU runner   */
+	/* DFlash2 & EAGLE-3 sidecar drafter helpers (exposed via SidecarHost) */
 	/* ------------------------------------------------------------------ */
 
-	int load_dflash2_drafter(const std::string &dir, std::string *err) override
+	int load_dflash2_drafter(const std::string &dir, std::string *err)
 	{
 		auto fail = [&](int rc, const std::string &msg) {
 			if (err)
@@ -1620,34 +1624,7 @@ public:
 		return 0;
 	}
 
-	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
-	{
-		tap_stage_rows_ = 0u;
-		if (layer_ids.empty()) {
-			tap_layer_ids_.clear();
-			return 0;
-		}
-		if (experts_only_ || layers_.empty())
-			return -ENOTSUP;
-		for (size_t i = 0u; i < layer_ids.size(); i++) {
-			if (layer_ids[i] < layer_start_ || layer_ids[i] >= layer_end_)
-				return -EINVAL;
-			for (size_t j = 0u; j < i; j++) {
-				if (layer_ids[j] == layer_ids[i])
-					return -EINVAL;
-			}
-		}
-		if (int src = tap_layers_supported(layer_ids); src != 0)
-			return src;
-		if (dflash2_runner_.is_initialized() && layer_ids != dflash2_runner_.config().target_layer_ids)
-			return -EINVAL;
-		if (eagle3_runner_.is_initialized() && layer_ids != eagle3_runner_.config().target_layer_ids)
-			return -EINVAL;
-		tap_layer_ids_ = layer_ids;
-		return 0;
-	}
-
-	int commit_dflash2_taps(uint32_t n_accepted_tokens) override
+	int commit_dflash2_taps(uint32_t n_accepted_tokens)
 	{
 		if (n_accepted_tokens > tap_stage_rows_)
 			return -EINVAL;
@@ -1683,12 +1660,9 @@ public:
 		return 0;
 	}
 
-	int run_dflash2_draft_block(int32_t anchor_token,
-				    uint32_t pos,
-				    uint32_t max_drafts,
-				    std::vector<int32_t> &out_tokens,
-				    std::vector<float> *out_logits,
-				    std::string *err) override
+	int run_dflash2_draft_block(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
+	                            std::vector<int32_t> &out_tokens,
+	                            std::vector<float> *out_logits, std::string *err)
 	{
 		out_tokens.clear();
 		if (out_logits)
@@ -1745,7 +1719,7 @@ public:
 		return 0;
 	}
 
-	int rollback_dflash2_kv(size_t new_kv_len, std::string *err) override
+	int rollback_dflash2_kv(size_t new_kv_len, std::string *err)
 	{
 		if (!dflash2_runner_.is_initialized())
 			return 0;
@@ -1778,14 +1752,14 @@ public:
 		return 0;
 	}
 
-	int reset_dflash2_state() override
+	int reset_dflash2_state()
 	{
 		dflash2_restart(0u);
 		tap_stage_rows_ = 0u;
 		return 0;
 	}
 
-	uint32_t dflash2_block_size() const override
+	uint32_t dflash2_block_size() const
 	{
 		return dflash2_runner_.is_initialized() ? dflash2_runner_.config().block_size : 0u;
 	}
@@ -1794,7 +1768,7 @@ public:
 	/* EAGLE-3 multi-layer feature-fusion drafter (slot 0)                */
 	/* ------------------------------------------------------------------ */
 
-	int load_eagle3_drafter(const std::string &dir, std::string *err) override
+	int load_eagle3_drafter(const std::string &dir, std::string *err)
 	{
 		auto fail = [&](int rc, const std::string &msg) {
 			if (err)
@@ -1864,7 +1838,7 @@ public:
 		return 0;
 	}
 
-	int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens) override
+	int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens)
 	{
 		if (n_accepted_tokens > tap_stage_rows_)
 			return -EINVAL;
@@ -1914,12 +1888,9 @@ public:
 		return rc;
 	}
 
-	int run_eagle3_draft_chain(int32_t anchor_token,
-				   uint32_t pos,
-				   uint32_t n_steps,
-				   std::vector<int32_t> &out_tokens,
-				   std::vector<float> *out_logits,
-				   std::string *err) override
+	int run_eagle3_draft_chain(int32_t anchor_token, uint32_t pos, uint32_t n_steps,
+	                           std::vector<int32_t> &out_tokens, std::vector<float> *out_logits,
+	                           std::string *err)
 	{
 		out_tokens.clear();
 		if (out_logits)
@@ -1966,7 +1937,7 @@ public:
 						  out_tokens, out_logits, err);
 	}
 
-	int rollback_eagle3_kv(size_t new_kv_len, std::string *err) override
+	int rollback_eagle3_kv(size_t new_kv_len, std::string *err)
 	{
 		tap_stage_rows_ = 0u;
 		if (!eagle3_runner_.is_initialized())
@@ -1984,7 +1955,7 @@ public:
 		return rc;
 	}
 
-	int reset_eagle3_state() override
+	int reset_eagle3_state()
 	{
 		tap_stage_rows_ = 0u;
 		eagle3_origin_   = 0u;
@@ -1993,7 +1964,7 @@ public:
 		return 0;
 	}
 
-	bool has_eagle3_drafter() const override
+	bool has_eagle3_drafter() const
 	{
 		return eagle3_runner_.is_initialized();
 	}
@@ -8359,42 +8330,7 @@ private:
 
 	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
 	{
-		const uint32_t L = cfg_.n_layers;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
-			const uint32_t wk = std::max<uint32_t>(1u, cfg_.hc_mult);
-			cap.write_k = wk;
-			if (cap.writes.size() != static_cast<size_t>(L) * wk)
-				cap.writes.assign(static_cast<size_t>(L) * wk, 0.0f);
-			if (cap.shares.size() != L)
-				cap.shares.assign(L, 0.0f);
-			if (cfg_.has_mhc()) {
-				cap.read_k = cfg_.hc_mult;
-				if (cap.reads.size() != static_cast<size_t>(L) * cfg_.hc_mult)
-					cap.reads.assign(static_cast<size_t>(L) * cfg_.hc_mult, 0.0f);
-			} else {
-				cap.read_k = 0u;
-				cap.reads.clear();
-			}
-		}
-		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
-			const uint32_t l_moe = cfg_.moe_layer_count(L);
-			const uint32_t k     = cfg_.n_experts_used;
-			cap.n_moe_layers     = l_moe;
-			cap.expert_k         = k;
-			const size_t tot     = static_cast<size_t>(l_moe) * k;
-			if (cap.expert_ids.size() != tot)
-				cap.expert_ids.assign(tot, 0u);
-			if (cap.expert_shares.size() != tot)
-				cap.expert_shares.assign(tot, 0u);
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			const size_t n_lens = plan.lens_layers.size();
-			const size_t rdim   = cfg_.residual_dim();
-			if (cap.lens_hidden.size() != n_lens * rdim)
-				cap.lens_hidden.assign(n_lens * rdim, 0.0f);
-			if (cap.lens_captured.size() != n_lens)
-				cap.lens_captured.assign(n_lens, 0u);
-		}
+		scope::prepare_capture(scope::transformer_capture_geometry(cfg_), plan, cap);
 	}
 
 	void scope_prepare_step(uint32_t n_tokens, bool batched) const
@@ -8455,33 +8391,20 @@ private:
 		if (moe_idx == 0xFFFFFFFFu)
 			return;
 
-		const uint32_t top_k   = cfg_.n_experts_used;
-		for_each_scope_token(n_tokens, batched, [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
-			if ((plan.flags & scope::kScopeCaptureRouting) == 0u || moe_idx >= cap.n_moe_layers || cap.expert_k != top_k)
-				return;
-			const size_t src_off = static_cast<size_t>(t) * top_k;
-			const size_t dst_off = static_cast<size_t>(moe_idx) * top_k;
-			if (src_off + top_k > exp_ids.size() || src_off + top_k > exp_weights.size() ||
-			    dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
-				return;
-			double sum_w = 0.0;
-			for (uint32_t k = 0u; k < top_k; k++) {
-				const float w = exp_weights[src_off + k];
-				if (std::isfinite(w) && w > 0.0f)
-					sum_w += static_cast<double>(w);
-			}
-			for (uint32_t k = 0u; k < top_k; k++) {
-				const int32_t eid = exp_ids[src_off + k];
-				cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
-				const float w = exp_weights[src_off + k];
-				if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
-					const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
-					cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
-				} else {
-					cap.expert_shares[dst_off + k] = 0u;
-				}
-			}
-		});
+		const uint32_t top_k = cfg_.n_experts_used;
+		for_each_scope_token(n_tokens, batched,
+		                     [&](uint32_t t, const scope::ScopePlan &plan,
+		                         scope::ScopeStepCapture &cap) {
+					     if ((plan.flags & scope::kScopeCaptureRouting) == 0u)
+						     return;
+					     const size_t src_off = static_cast<size_t>(t) * top_k;
+					     if (src_off + top_k > exp_ids.size() ||
+			                         src_off + top_k > exp_weights.size())
+						     return;
+					     scope::record_routing(
+						     moe_idx, top_k, exp_ids.data() + src_off,
+						     exp_weights.data() + src_off, cap);
+				     });
 	}
 
 	void scope_record_writes_and_lens(uint32_t layer,
@@ -8494,49 +8417,21 @@ private:
 		const uint32_t d       = cfg_.d_model;
 		const uint32_t mult    = std::max<uint32_t>(1u, cfg_.hc_mult);
 		const uint32_t res_dim = cfg_.residual_dim();
-		for_each_scope_token(n_tokens, batched, [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
-			const float *after = hidden_.data() + static_cast<size_t>(t) * res_dim;
-			if ((plan.flags & scope::kScopeCaptureWrites) != 0u &&
-			    h_before.size() >= static_cast<size_t>(t + 1u) * res_dim &&
-			    cap.write_k == mult &&
-			    static_cast<size_t>(layer + 1u) * mult <= cap.writes.size() &&
-			    layer < cap.shares.size()) {
-				const float *before = h_before.data() + static_cast<size_t>(t) * res_dim;
-				double total_delta_sq = 0.0;
-				double total_base_sq  = 0.0;
-				for (uint32_t s = 0u; s < mult; s++) {
-					double s_delta_sq = 0.0;
-					const size_t s_off = static_cast<size_t>(s) * d;
-					for (uint32_t i = 0u; i < d; i++) {
-						const double b = static_cast<double>(before[s_off + i]);
-						const double diff = static_cast<double>(after[s_off + i]) - b;
-						s_delta_sq    += diff * diff;
-						total_base_sq += b * b;
-					}
-					total_delta_sq += s_delta_sq;
-					cap.writes[static_cast<size_t>(layer) * mult + s] =
-						static_cast<float>(std::sqrt(s_delta_sq));
-				}
-				if (layer == 0u) {
-					cap.shares[layer] = 0.0f;
-				} else {
-					const double denom = std::max(std::sqrt(total_base_sq), 1e-12);
-					cap.shares[layer]  = static_cast<float>(std::sqrt(total_delta_sq) / denom);
-				}
-			}
-			if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-				auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), layer);
-				if (it != plan.lens_layers.end() && *it == layer) {
-					const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
-					if (slot_idx < cap.lens_captured.size() &&
-					    (slot_idx + 1u) * res_dim <= cap.lens_hidden.size()) {
-						std::memcpy(cap.lens_hidden.data() + slot_idx * res_dim,
-							    after, static_cast<size_t>(res_dim) * sizeof(float));
-						cap.lens_captured[slot_idx] = 1u;
-					}
-				}
-			}
-		});
+		for_each_scope_token(
+			n_tokens, batched,
+			[&](uint32_t t, const scope::ScopePlan &plan,
+		            scope::ScopeStepCapture &cap) {
+				const float *after =
+					hidden_.data() + static_cast<size_t>(t) * res_dim;
+				const float *before =
+					(h_before.size() >= static_cast<size_t>(t + 1u) * res_dim)
+						? (h_before.data() +
+			                           static_cast<size_t>(t) * res_dim)
+						: nullptr;
+				scope::record_writes_and_lens_row(layer, d, mult,
+			                                          /*reset_delta_from_zero=*/false,
+			                                          before, after, plan, cap);
+			});
 	}
 
 	ModelConfig cfg_;
@@ -8683,6 +8578,98 @@ private:
 	bool                  eagle3_target_head_  = false;
 	uint64_t              eagle3_origin_       = 0u;
 	uint64_t              eagle3_next_pos_     = 0u;
+
+	class SidecarHost final : public SidecarDrafterHost
+	{
+	public:
+		explicit SidecarHost(CpuRefBackend &owner) : owner_(owner) {}
+
+		int load(SidecarDrafterKind kind, const std::string &dir,
+		         std::string *err = nullptr) override
+		{
+			return (kind == SidecarDrafterKind::DFlash2)
+			               ? owner_.load_dflash2_drafter(dir, err)
+			               : owner_.load_eagle3_drafter(dir, err);
+		}
+
+		bool has_loaded(SidecarDrafterKind kind) const override
+		{
+			return (kind == SidecarDrafterKind::DFlash2)
+			               ? owner_.dflash2_runner_.is_initialized()
+			               : owner_.eagle3_runner_.is_initialized();
+		}
+
+		uint32_t max_draft_tokens() const override
+		{
+			const uint32_t b = owner_.dflash2_block_size();
+			return (b > 1u) ? (b - 1u) : 0u;
+		}
+
+		uint32_t block_size() const override
+		{
+			return owner_.dflash2_block_size();
+		}
+
+		int propose(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
+		            SidecarDraftResult &out, bool want_logits = false,
+		            std::string *err = nullptr) override
+		{
+			out.tokens.clear();
+			out.logits.clear();
+			if (owner_.dflash2_runner_.is_initialized()) {
+				return owner_.run_dflash2_draft_block(
+					anchor_token, pos, max_drafts, out.tokens,
+					want_logits ? &out.logits : nullptr, err);
+			}
+			if (owner_.eagle3_runner_.is_initialized()) {
+				return owner_.run_eagle3_draft_chain(
+					anchor_token, pos, max_drafts, out.tokens,
+					want_logits ? &out.logits : nullptr, err);
+			}
+			if (err)
+				*err = "no sidecar drafter is loaded";
+			return -ENOTSUP;
+		}
+
+		int commit_taps(const int32_t *accepted_tokens, uint32_t n_accepted) override
+		{
+			if (n_accepted > owner_.tap_stage_rows_)
+				return -EINVAL;
+			if (n_accepted == 0u) {
+				owner_.tap_stage_rows_ = 0u;
+				return 0;
+			}
+			if (owner_.dflash2_runner_.is_initialized())
+				return owner_.commit_dflash2_taps(n_accepted);
+			if (owner_.eagle3_runner_.is_initialized())
+				return owner_.commit_eagle3_taps(accepted_tokens, n_accepted);
+			return -ENOTSUP;
+		}
+
+		int rollback_kv(size_t new_kv_len, std::string *err = nullptr) override
+		{
+			if (owner_.dflash2_runner_.is_initialized())
+				return owner_.rollback_dflash2_kv(new_kv_len, err);
+			if (owner_.eagle3_runner_.is_initialized())
+				return owner_.rollback_eagle3_kv(new_kv_len, err);
+			owner_.tap_stage_rows_ = 0u;
+			return 0;
+		}
+
+		int reset_state() override
+		{
+			if (owner_.dflash2_runner_.is_initialized())
+				return owner_.reset_dflash2_state();
+			if (owner_.eagle3_runner_.is_initialized())
+				return owner_.reset_eagle3_state();
+			owner_.tap_stage_rows_ = 0u;
+			return 0;
+		}
+
+	private:
+		CpuRefBackend &owner_;
+	};
+	SidecarHost sidecar_host_{*this};
 
 	std::unique_ptr<SimplePool> pool_;
 

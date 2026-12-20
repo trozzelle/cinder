@@ -9,8 +9,8 @@
  */
 
 #include "dflash2_model.h"
-#include "ggml_dequant.h"
 #include "hf_config.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -88,69 +88,6 @@ bool get_f32_multi(const JsonValue *primary,
 	return true;
 }
 
-const SafetensorsRawTensor *find_tensor_alias(
-	const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-	const std::string &stem)
-{
-	static constexpr const char *kPrefixes[] = {"", "model.", "draft_model."};
-	for (const char *pfx : kPrefixes) {
-		auto it = raw.find(std::string(pfx) + stem);
-		if (it != raw.end())
-			return &it->second;
-	}
-	return nullptr;
-}
-
-int decode_raw_tensor_f32(const SafetensorsRawTensor &rt,
-			  std::vector<float> &out,
-			  std::string *err)
-{
-	uint64_t nelem64 = 1u;
-	for (uint64_t d : rt.shape) {
-		if (__builtin_mul_overflow(nelem64, d, &nelem64)) {
-			set_err(err, "tensor element count overflow on '" + rt.raw_name + "'");
-			return -EINVAL;
-		}
-	}
-	if (nelem64 > std::numeric_limits<size_t>::max() / sizeof(float)) {
-		set_err(err, "tensor size overflow on '" + rt.raw_name + "'");
-		return -EINVAL;
-	}
-	const size_t n = static_cast<size_t>(nelem64);
-	out.resize(n);
-
-	if (rt.dtype == PlaneDtype::F32) {
-		if (rt.nbytes != n * 4u) {
-			set_err(err, "F32 byte mismatch on '" + rt.raw_name + "'");
-			return -EINVAL;
-		}
-		if (n > 0u)
-			std::memcpy(out.data(), rt.data, n * 4u);
-		return 0;
-	}
-	if (rt.dtype == PlaneDtype::F16) {
-		if (rt.nbytes != n * 2u) {
-			set_err(err, "F16 byte mismatch on '" + rt.raw_name + "'");
-			return -EINVAL;
-		}
-		for (size_t i = 0u; i < n; i++)
-			out[i] = f16_to_f32(read_u16_le(rt.data + i * 2u));
-		return 0;
-	}
-	if (rt.dtype == PlaneDtype::BF16) {
-		if (rt.nbytes != n * 2u) {
-			set_err(err, "BF16 byte mismatch on '" + rt.raw_name + "'");
-			return -EINVAL;
-		}
-		for (size_t i = 0u; i < n; i++)
-			out[i] = bf16_to_f32(read_u16_le(rt.data + i * 2u));
-		return 0;
-	}
-
-	set_err(err, "unsupported tensor dtype on '" + rt.raw_name + "' (expected F32/F16/BF16)");
-	return -ENOTSUP;
-}
-
 int load_tensor_1d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
 		   const std::string &name,
 		   uint64_t expected_len,
@@ -158,7 +95,7 @@ int load_tensor_1d(const std::unordered_map<std::string, SafetensorsRawTensor> &
 		   std::vector<float> &out,
 		   std::string *err)
 {
-	const SafetensorsRawTensor *rt = find_tensor_alias(raw, name);
+	const SafetensorsRawTensor *rt = find_safetensor_alias(raw, name);
 	if (!rt) {
 		if (!required) {
 			out.clear();
@@ -171,7 +108,7 @@ int load_tensor_1d(const std::unordered_map<std::string, SafetensorsRawTensor> &
 		set_err(err, "unexpected 1D shape on DFlash2 tensor '" + rt->raw_name + "'");
 		return -EINVAL;
 	}
-	return decode_raw_tensor_f32(*rt, out, err);
+	return decode_raw_safetensor_f32(*rt, out, err);
 }
 
 int load_tensor_2d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
@@ -182,7 +119,7 @@ int load_tensor_2d(const std::unordered_map<std::string, SafetensorsRawTensor> &
 		   std::vector<float> &out,
 		   std::string *err)
 {
-	const SafetensorsRawTensor *rt = find_tensor_alias(raw, name);
+	const SafetensorsRawTensor *rt = find_safetensor_alias(raw, name);
 	if (!rt) {
 		if (!required) {
 			out.clear();
@@ -195,7 +132,7 @@ int load_tensor_2d(const std::unordered_map<std::string, SafetensorsRawTensor> &
 		set_err(err, "unexpected 2D shape on DFlash2 tensor '" + rt->raw_name + "'");
 		return -EINVAL;
 	}
-	return decode_raw_tensor_f32(*rt, out, err);
+	return decode_raw_safetensor_f32(*rt, out, err);
 }
 
 inline float silu_f32(float x)
@@ -323,8 +260,9 @@ int load_conv_pair(const std::unordered_map<std::string, SafetensorsRawTensor> &
 {
 	base_out.clear();
 	proj_out.clear();
-	const SafetensorsRawTensor *base_rt = find_tensor_alias(raw, module + "base_kernel");
-	const SafetensorsRawTensor *proj_rt = find_tensor_alias(raw, module + "kernel_projection.weight");
+	const SafetensorsRawTensor *base_rt = find_safetensor_alias(raw, module + "base_kernel");
+	const SafetensorsRawTensor *proj_rt =
+		find_safetensor_alias(raw, module + "kernel_projection.weight");
 	if (!base_rt && !proj_rt)
 		return 0;
 	if (!base_rt || !proj_rt) {
@@ -343,9 +281,9 @@ int load_conv_pair(const std::unordered_map<std::string, SafetensorsRawTensor> &
 				     "' (expected [2 * conv_kernel_size * hidden_size / conv_group_size, hidden_size])");
 		return -EINVAL;
 	}
-	int rc = decode_raw_tensor_f32(*base_rt, base_out, err);
+	int rc = decode_raw_safetensor_f32(*base_rt, base_out, err);
 	if (rc == 0)
-		rc = decode_raw_tensor_f32(*proj_rt, proj_out, err);
+		rc = decode_raw_safetensor_f32(*proj_rt, proj_out, err);
 	if (rc != 0) {
 		base_out.clear();
 		proj_out.clear();
@@ -774,8 +712,8 @@ void dflash2_probe_own_tables(const std::string &dir, bool &has_embed, bool &has
 	if (ar.open_raw(dir) != 0)
 		return;
 	const auto &raw = ar.raw_tensors();
-	has_embed = (find_tensor_alias(raw, "embed_tokens.weight") != nullptr);
-	has_head  = (find_tensor_alias(raw, "lm_head.weight") != nullptr);
+	has_embed = (find_safetensor_alias(raw, "embed_tokens.weight") != nullptr);
+	has_head = (find_safetensor_alias(raw, "lm_head.weight") != nullptr);
 }
 
 int DFlash2ModelStore::open(const std::string &path, std::string *err)
@@ -798,7 +736,7 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 	const uint64_t kv_dim = static_cast<uint64_t>(cfg_.num_kv_heads) * cfg_.head_dim;
 	const uint64_t n_taps = cfg_.target_layer_ids.size();
 
-	const SafetensorsRawTensor *fc_rt = find_tensor_alias(raw, "fc.weight");
+	const SafetensorsRawTensor *fc_rt = find_safetensor_alias(raw, "fc.weight");
 	if (!fc_rt) {
 		set_err(err, "missing required DFlash2 tensor 'fc.weight'");
 		close();
@@ -824,16 +762,18 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 	weights_.target_hidden_size = static_cast<uint32_t>(thid);
 	cfg_.target_hidden_size     = static_cast<uint32_t>(thid);
 
-	if ((rc = decode_raw_tensor_f32(*fc_rt, weights_.fc_w, err)) != 0 ||
+	if ((rc = decode_raw_safetensor_f32(*fc_rt, weights_.fc_w, err)) != 0 ||
 	    (rc = load_tensor_1d(raw, "fc.bias", H, false, weights_.fc_b, err)) != 0 ||
-	    (rc = load_tensor_1d(raw, "hidden_norm.weight", H, true, weights_.hidden_norm_w, err)) != 0 ||
+	    (rc = load_tensor_1d(raw, "hidden_norm.weight", H, true, weights_.hidden_norm_w,
+	                         err)) != 0 ||
 	    (rc = load_tensor_1d(raw, "norm.weight", H, true, weights_.norm_w, err)) != 0) {
 		close();
 		return rc;
 	}
 
 	/* Optional embed_tokens / lm_head */
-	if (const SafetensorsRawTensor *emb_rt = find_tensor_alias(raw, "embed_tokens.weight")) {
+	if (const SafetensorsRawTensor *emb_rt =
+	            find_safetensor_alias(raw, "embed_tokens.weight")) {
 		if (emb_rt->shape.size() != 2u || emb_rt->shape[1] != H ||
 		    emb_rt->shape[0] == 0u || emb_rt->shape[0] > kMaxDFlash2Vocab) {
 			set_err(err, "invalid shape on DFlash2 'embed_tokens.weight'");
@@ -846,12 +786,12 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 			return -EINVAL;
 		}
 		cfg_.vocab_size = static_cast<uint32_t>(emb_rt->shape[0]);
-		if ((rc = decode_raw_tensor_f32(*emb_rt, weights_.embed_tokens_w, err)) != 0) {
+		if ((rc = decode_raw_safetensor_f32(*emb_rt, weights_.embed_tokens_w, err)) != 0) {
 			close();
 			return rc;
 		}
 	}
-	if (const SafetensorsRawTensor *hd_rt = find_tensor_alias(raw, "lm_head.weight")) {
+	if (const SafetensorsRawTensor *hd_rt = find_safetensor_alias(raw, "lm_head.weight")) {
 		if (hd_rt->shape.size() != 2u || hd_rt->shape[1] != H ||
 		    hd_rt->shape[0] == 0u || hd_rt->shape[0] > kMaxDFlash2Vocab) {
 			set_err(err, "invalid shape on DFlash2 'lm_head.weight'");
@@ -864,7 +804,7 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 			return -EINVAL;
 		}
 		cfg_.vocab_size = static_cast<uint32_t>(hd_rt->shape[0]);
-		if ((rc = decode_raw_tensor_f32(*hd_rt, weights_.lm_head_w, err)) != 0) {
+		if ((rc = decode_raw_safetensor_f32(*hd_rt, weights_.lm_head_w, err)) != 0) {
 			close();
 			return rc;
 		}
@@ -909,9 +849,12 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 	}
 
 	/* Optional rank-R CandidateSelector: all three tensors or none */
-	const SafetensorsRawTensor *sel_hp = find_tensor_alias(raw, "candidate_selector.hidden_projection.weight");
-	const SafetensorsRawTensor *sel_pr = find_tensor_alias(raw, "candidate_selector.predecessor_codebook");
-	const SafetensorsRawTensor *sel_su = find_tensor_alias(raw, "candidate_selector.successor_codebook");
+	const SafetensorsRawTensor *sel_hp =
+		find_safetensor_alias(raw, "candidate_selector.hidden_projection.weight");
+	const SafetensorsRawTensor *sel_pr =
+		find_safetensor_alias(raw, "candidate_selector.predecessor_codebook");
+	const SafetensorsRawTensor *sel_su =
+		find_safetensor_alias(raw, "candidate_selector.successor_codebook");
 
 	if (sel_hp || sel_pr || sel_su) {
 		if (!sel_hp || !sel_pr || !sel_su || cfg_.selector_rank == 0u) {
@@ -933,9 +876,12 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 			return -EINVAL;
 		}
 		cfg_.vocab_size = static_cast<uint32_t>(sel_pr->shape[0]);
-		if ((rc = decode_raw_tensor_f32(*sel_hp, weights_.selector.hidden_projection_w, err)) != 0 ||
-		    (rc = decode_raw_tensor_f32(*sel_pr, weights_.selector.predecessor_codebook, err)) != 0 ||
-		    (rc = decode_raw_tensor_f32(*sel_su, weights_.selector.successor_codebook, err)) != 0) {
+		if ((rc = decode_raw_safetensor_f32(*sel_hp, weights_.selector.hidden_projection_w,
+		                                    err)) != 0 ||
+		    (rc = decode_raw_safetensor_f32(*sel_pr, weights_.selector.predecessor_codebook,
+		                                    err)) != 0 ||
+		    (rc = decode_raw_safetensor_f32(*sel_su, weights_.selector.successor_codebook,
+		                                    err)) != 0) {
 			close();
 			return rc;
 		}

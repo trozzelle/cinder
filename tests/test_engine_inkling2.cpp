@@ -1669,6 +1669,23 @@ void test_inkling2_auto_split_resolver()
 	      m.store->parse_model_config(m.cfg, &err) == 0, "open/parse model");
 	unlink(p.c_str());
 
+	auto solve_split = [&](const ModelConfig &cfg, const EngineOptions &opts) -> FitPlan {
+		ModelFootprint fp;
+		inspect_model_footprint_store(*m.store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+		                              opts.state_format);
+		FitRequest req;
+		std::string req_err;
+		if (build_engine_fit_request(opts, *m.store, cfg, req, &req_err) != 0)
+			return FitPlan{};
+		HardwareProfile hw;
+		hw.hip_available = true;
+		hw.hip_vram_total_bytes = 32ull * 1024ull * 1024ull * 1024ull;
+		hw.hip_vram_free_bytes = hw.hip_vram_total_bytes;
+		hw.metal_working_set_bytes = 512ull * 1024ull * 1024ull * 1024ull;
+		hw.host_ram_bytes = 512ull * 1024ull * 1024ull * 1024ull;
+		return plan_model_fit(fp, hw, req);
+	};
+
 	/* Symmetric CPU+CPU auto-split prefers clean loop boundary over mid-core layer 3. */
 	{
 		EngineOptions opts{};
@@ -1677,11 +1694,12 @@ void test_inkling2_auto_split_resolver()
 		opts.second_gpu  = GpuChoice::Cpu;
 		opts.split_layer = 0u;
 		opts.context_len = 48u;
-		const uint32_t split = resolve_split_layer(*m.store, m.cfg, opts);
-		CHECK(split == kLoopStart || split == kLoopEnd,
+		const FitPlan p = solve_split(m.cfg, opts);
+		CHECK(p.fits && (p.split_layer == kLoopStart || p.split_layer == kLoopEnd),
 		      "symmetric auto-split picks loop_start or loop_end");
 		std::vector<Inkling2VisitSegment> segs;
-		CHECK(inkling2_plan_layer_split_segments(m.cfg, split, segs) == 0 && segs.size() == 2u,
+		CHECK(inkling2_plan_layer_split_segments(m.cfg, p.split_layer, segs) == 0 &&
+		              segs.size() == 2u,
 		      "symmetric auto-split produces 2 segments");
 	}
 
@@ -1705,21 +1723,23 @@ void test_inkling2_auto_split_resolver()
 		fwd.split_layer        = 0u;
 		fwd.context_len        = 64u;
 		fwd.hip_vram_budget_gb = 28.0f;
-		const uint32_t sp_fwd = resolve_split_layer(*m.store, big, fwd);
-		CHECK(sp_fwd == 4u || sp_fwd == 12u, "ample Hip+Metal picks clean loop boundary");
+		const FitPlan p_fwd = solve_split(big, fwd);
+		CHECK(p_fwd.fits && (p_fwd.split_layer == 4u || p_fwd.split_layer == 12u),
+		      "ample Hip+Metal picks clean loop boundary");
 
 		EngineOptions rev = fwd;
 		rev.first_gpu  = GpuChoice::Metal;
 		rev.second_gpu = GpuChoice::Hip;
-		const uint32_t sp_rev = resolve_split_layer(*m.store, big, rev);
-		CHECK(sp_rev == 12u, "ample Metal+Hip picks loop_end");
+		const FitPlan p_rev = solve_split(big, rev);
+		CHECK(p_rev.fits && p_rev.split_layer == 12u, "ample Metal+Hip picks loop_end");
 
 		EngineOptions tight = fwd;
-		tight.context_len        = 65536u;
-		tight.max_batch_size     = 16u;
+		tight.context_len = 8192u;
+		tight.max_batch_size = 8u;
 		tight.hip_vram_budget_gb = 1.0f;
-		const uint32_t sp_tight = resolve_split_layer(*m.store, big, tight);
-		CHECK(sp_tight > 0u && sp_tight < big.inkling2.loop_start,
+		const FitPlan p_tight = solve_split(big, tight);
+		CHECK(p_tight.fits && p_tight.split_layer > 0u &&
+		              p_tight.split_layer < big.inkling2.loop_start,
 		      "tight VRAM budget falls back below loop_start");
 	}
 	std::printf("  [PASS] inkling2_loop auto-split resolver (clean loop boundaries + tight-VRAM fallback)\n");

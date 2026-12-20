@@ -237,6 +237,14 @@ void test_parse_launch_args_and_url_validation()
 	assert(parse_launch_args({"claude", "m.gguf", "--managed", "--serve-arg", "--context=12288"}, opts, err) == 0);
 	assert(build_managed_serve_args(opts) == (std::vector<std::string>{"--context=12288"}));
 
+	for (const char *kv : {"f16", "bf16", "fp8", "f8_e4m3", "q8_0", "q4_0", "tq4", "tq3"}) {
+		LaunchOptions kv_opts;
+		std::string kv_err;
+		assert(parse_launch_args({"claude", "m.gguf", "--managed", "--kv-type", kv},
+		                         kv_opts, kv_err) == 0);
+		assert(kv_opts.kv_type == kv);
+	}
+
 	auto expect_fail = [](const std::vector<std::string> &args) {
 		LaunchOptions o;
 		std::string e;

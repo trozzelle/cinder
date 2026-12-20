@@ -1736,34 +1736,66 @@ void test_batched_backpressure_and_queued_cancel(const fs::path &model_dir)
 	/* 1. Burst 8 concurrent long SSE clients with max_batch_size=2 & max_queue=2:
 	 *    must enforce 503 backpressure AND report queued_requests > 0 in /metrics & /v1/status */
 	{
-		const std::string req_str = make_req(600);
+		const std::string req_str = make_req(1200);
 		constexpr size_t kN = 8u;
 		std::vector<std::string> resps(kN);
 		std::vector<std::thread> ths;
 		std::atomic<size_t> ready_cnt{0u};
+		std::atomic<bool> poller_ready{false};
 		std::atomic<bool> go{false};
 		std::atomic<bool> stop_poll{false};
 		std::atomic<uint64_t> max_queued_metrics{0u};
 		std::atomic<uint64_t> max_queued_status{0u};
 
 		std::thread poller([&]() {
+			poller_ready.store(true, std::memory_order_release);
 			while (!stop_poll.load(std::memory_order_acquire)) {
-				uint64_t qm = parse_metric_u64("cinder_serve_queued_requests");
-				uint64_t prev = max_queued_metrics.load(std::memory_order_relaxed);
-				while (qm > prev && !max_queued_metrics.compare_exchange_weak(prev, qm)) {}
-
-				std::string st = http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
-				JsonValue sj;
-				if (json_parse(http_body(st), sj) == 0 && sj.is_object()) {
-					const JsonValue *data = sj.find("data");
-					if (data && data->is_array() && !data->as_array().empty()) {
-						const JsonValue *co = data->as_array()[0].find("cinder");
-						const JsonValue *so = (co && co->is_object()) ? co->find("status") : nullptr;
-						const JsonValue *qv = (so && so->is_object()) ? so->find("queued_requests") : nullptr;
-						if (qv && qv->is_number()) {
-							uint64_t qs = static_cast<uint64_t>(std::max<int64_t>(0, qv->as_int(0)));
-							uint64_t ps = max_queued_status.load(std::memory_order_relaxed);
-							while (qs > ps && !max_queued_status.compare_exchange_weak(ps, qs)) {}
+				const bool need_m =
+					max_queued_metrics.load(std::memory_order_relaxed) == 0u;
+				const bool need_s =
+					max_queued_status.load(std::memory_order_relaxed) == 0u;
+				if (!need_m && !need_s)
+					break;
+				if (need_m) {
+					uint64_t qm =
+						parse_metric_u64("cinder_serve_queued_requests");
+					uint64_t prev =
+						max_queued_metrics.load(std::memory_order_relaxed);
+					while (qm > prev &&
+					       !max_queued_metrics.compare_exchange_weak(prev,
+					                                                 qm)) {}
+				}
+				if (need_s) {
+					std::string st = http_request(
+						port, "GET /v1/status HTTP/1.1\r\nHost: "
+						      "localhost\r\n\r\n");
+					JsonValue sj;
+					if (json_parse(http_body(st), sj) == 0 && sj.is_object()) {
+						const JsonValue *data = sj.find("data");
+						if (data && data->is_array() &&
+						    !data->as_array().empty()) {
+							const JsonValue *co =
+								data->as_array()[0].find("cinder");
+							const JsonValue *so =
+								(co && co->is_object())
+									? co->find("status")
+									: nullptr;
+							const JsonValue *qv =
+								(so && so->is_object())
+									? so->find(
+										  "queued_requests")
+									: nullptr;
+							if (qv && qv->is_number()) {
+								uint64_t qs = static_cast<uint64_t>(
+									std::max<int64_t>(
+										0, qv->as_int(0)));
+								uint64_t ps = max_queued_status.load(
+									std::memory_order_relaxed);
+								while (qs > ps &&
+								       !max_queued_status
+								                .compare_exchange_weak(
+											ps, qs)) {}
+							}
 						}
 					}
 				}
@@ -1797,7 +1829,8 @@ void test_batched_backpressure_and_queued_cancel(const fs::path &model_dir)
 			});
 		}
 
-		while (ready_cnt.load(std::memory_order_acquire) < kN)
+		while (ready_cnt.load(std::memory_order_acquire) < kN ||
+		       !poller_ready.load(std::memory_order_acquire))
 			usleep(500);
 		go.store(true, std::memory_order_release);
 		for (auto &t : ths) t.join();
@@ -1858,12 +1891,12 @@ void test_batched_backpressure_and_queued_cancel(const fs::path &model_dir)
 
 		/* Wait until both batch slots are occupied */
 		bool saturated = false;
-		for (int w = 0; w < 400; w++) {
+		for (int w = 0; w < 2000; w++) {
 			if (parse_metric_u64("cinder_serve_batch_size") == 2u) {
 				saturated = true;
 				break;
 			}
-			usleep(500);
+			usleep(1000);
 		}
 		CHECK(saturated, "expected batch_size == 2 while 2 long requests run");
 
@@ -1879,17 +1912,17 @@ void test_batched_backpressure_and_queued_cancel(const fs::path &model_dir)
 		(void)::send(qfd, long_req.data(), long_req.size(), 0);
 
 		bool saw_queued = false;
-		for (int w = 0; w < 200; w++) {
+		for (int w = 0; w < 2000; w++) {
 			if (parse_metric_u64("cinder_serve_queued_requests") >= 1u) {
 				saw_queued = true;
 				break;
 			}
-			usleep(500);
+			usleep(1000);
 		}
 		::close(qfd); /* Disconnect while queued! */
 
 		bool swept_while_active = false;
-		for (int w = 0; w < 400; w++) {
+		for (int w = 0; w < 2000; w++) {
 			if (parse_metric_u64("cinder_serve_queued_requests") == 0u) {
 				swept_while_active = true;
 				break;

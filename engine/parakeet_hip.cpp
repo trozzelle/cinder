@@ -13,16 +13,13 @@
 
 #include "parakeet_backend.h"
 
-#include "artifact_paths.h"
+#include "hip_runtime.h"
 
 #include <bit>
 #include <cerrno>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <cstdint>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -34,17 +31,8 @@ namespace cinder
 namespace
 {
 
-using hipError_t = int;
-using hipModule_t = void *;
 using hipFunction_t = void *;
-using hipStream_t = void *;
-using hipEvent_t = void *;
 
-constexpr hipError_t kHipSuccess = 0;
-constexpr int kHipMemcpyHostToDevice = 1;
-constexpr int kHipMemcpyDeviceToHost = 2;
-constexpr unsigned int kHipStreamNonBlocking = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
 constexpr uint32_t kParakeetMaxHeadDim = 256u; /* PK_ATTN_MAX_HEAD_DIM of parakeet_ops.hip */
 
 void set_err(std::string *err, const std::string &msg)
@@ -56,32 +44,6 @@ void set_err(std::string *err, const std::string &msg)
 uint16_t f32_to_f16_bits(float v)
 {
 	return std::bit_cast<uint16_t>(static_cast<_Float16>(v));
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
-}
-
-template <typename FnPtr> bool load_sym(void *dl, const char *name, FnPtr &out)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		std::fprintf(stderr, "HipParakeetBackend: missing symbol '%s'\n", name);
-		out = nullptr;
-		return false;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
 }
 
 uint32_t conv2d_out_dim(uint32_t in_d, uint32_t k, uint32_t s, uint32_t p)
@@ -188,9 +150,17 @@ struct ScratchBuf {
 class HipParakeetBackend final : public ParakeetBackend
 {
 public:
+	explicit HipParakeetBackend(HipRuntime *shared_rt = nullptr,
+	                            const HipRuntimeConfig *rt_cfg = nullptr)
+	    : shared_rt_(shared_rt), has_cfg_(rt_cfg != nullptr)
+	{
+		if (rt_cfg)
+			cfg_rt_ = *rt_cfg;
+	}
+
 	~HipParakeetBackend() override
 	{
-		cleanup();
+		unload();
 	}
 
 	const char *name() const override
@@ -198,9 +168,14 @@ public:
 		return "hip";
 	}
 
+	size_t memory_bytes() const override
+	{
+		return dev_bytes_;
+	}
+
 	int init(const ModelStore &store, const ParakeetConfig &cfg, std::string *err) override
 	{
-		cleanup();
+		unload();
 		if (!cfg.valid()) {
 			set_err(err, "HipParakeetBackend: invalid ParakeetConfig");
 			return -EINVAL;
@@ -231,7 +206,7 @@ public:
 			}
 		}
 		if (rc != 0) {
-			cleanup();
+			unload();
 			return rc;
 		}
 
@@ -336,277 +311,18 @@ public:
 		return 0;
 	}
 
-	int debug_copy_encoder_hidden(std::vector<float> &out, std::string *err) const override
+	void unload() override
 	{
-		if (!initialized_ || enc_frames_ == 0u || !enc_x_.p) {
-			set_err(err, "HipParakeetBackend: no encoded hidden state available");
-			return -EINVAL;
-		}
-		const size_t total = static_cast<size_t>(enc_frames_) * cfg_.d_model;
-		out.resize(total);
-		const hipError_t mrc =
-			api_.hipMemcpyAsync(out.data(), enc_x_.p, total * sizeof(float),
-		                            kHipMemcpyDeviceToHost, stream_);
-		const int src = sync();
-		if (mrc != kHipSuccess || src != 0) {
-			out.clear();
-			set_err(err, "HipParakeetBackend: failed copying encoder hidden states");
-			return -EIO;
-		}
-		return 0;
-	}
-
-private:
-	struct Api {
-		void *dl = nullptr;
-		hipError_t (*hipInit)(unsigned int) = nullptr;
-		hipError_t (*hipGetDeviceCount)(int *) = nullptr;
-		hipError_t (*hipSetDevice)(int) = nullptr;
-		hipError_t (*hipDeviceGetName)(char *, int, int) = nullptr;
-		hipError_t (*hipMalloc)(void **, size_t) = nullptr;
-		hipError_t (*hipFree)(void *) = nullptr;
-		hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int,
-		                             hipStream_t) = nullptr;
-		hipError_t (*hipMemsetAsync)(void *, int, size_t, hipStream_t) = nullptr;
-		hipError_t (*hipModuleLoadData)(hipModule_t *, const void *) = nullptr;
-		hipError_t (*hipModuleUnload)(hipModule_t) = nullptr;
-		hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t,
-		                                   const char *) = nullptr;
-		hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, hipStream_t,
-		                                    void **, void **) = nullptr;
-		hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int) = nullptr;
-		hipError_t (*hipStreamDestroy)(hipStream_t) = nullptr;
-		hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int) = nullptr;
-		hipError_t (*hipEventDestroy)(hipEvent_t) = nullptr;
-		hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
-		hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
-	};
-
-	struct Fns {
-		hipFunction_t transpose_ctw = nullptr;
-		hipFunction_t conv2d = nullptr;
-		hipFunction_t layernorm = nullptr;
-		hipFunction_t gemm_f16 = nullptr;
-		hipFunction_t rel_pos_attn = nullptr;
-		hipFunction_t glu = nullptr;
-		hipFunction_t dw_conv1d_silu = nullptr;
-		hipFunction_t scaled_res_add = nullptr;
-		hipFunction_t lstm_step = nullptr;
-		hipFunction_t joint_relu = nullptr;
-	};
-
-	struct Alloc {
-		void *p = nullptr;
-		size_t bytes = 0u;
-	};
-
-	std::string resolve_lib_path() const
-	{
-		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(
-			    engine::hip_lib_candidates(engine::executable_dir()));
-		    !rel.empty()) {
-			return rel;
-		}
-		const char *macrdna_home = std::getenv("MACRDNA_HOME");
-		const char *home = std::getenv("HOME");
-		return engine::first_readable(engine::macrdna_hip_lib_candidates(
-			macrdna_home ? macrdna_home : "", home ? home : ""));
-	}
-
-	std::string resolve_code_path() const
-	{
-		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-			return std::string(env);
-		return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	}
-
-	int init_runtime(std::string *err)
-	{
-		const std::string lib = resolve_lib_path();
-		if (lib.empty()) {
-			set_err(err, "HipParakeetBackend: could not locate libamdhip64.dylib (set "
-			             "CINDER_HIP_LIB)");
-			return -ENODEV;
-		}
-		void *dl = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-		if (!dl) {
-			set_err(err,
-			        std::string("HipParakeetBackend: dlopen failed: ") + dlerror());
-			return -ENODEV;
-		}
-		Api a{};
-		a.dl = dl;
-		bool ok = true;
-		ok &= load_sym(dl, "hipInit", a.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount", a.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice", a.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName", a.hipDeviceGetName);
-		ok &= load_sym(dl, "hipMalloc", a.hipMalloc);
-		ok &= load_sym(dl, "hipFree", a.hipFree);
-		ok &= load_sym(dl, "hipMemcpyAsync", a.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipMemsetAsync", a.hipMemsetAsync);
-		ok &= load_sym(dl, "hipModuleLoadData", a.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload", a.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction", a.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel", a.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", a.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy", a.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags", a.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy", a.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord", a.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize", a.hipEventSynchronize);
-		if (!ok) {
-			dlclose(dl);
-			set_err(err, "HipParakeetBackend: HIP runtime is missing required symbols");
-			return -ENOSYS;
-		}
-		api_ = a;
-
-		int count = 0;
-		if (api_.hipInit(0u) != kHipSuccess ||
-		    api_.hipGetDeviceCount(&count) != kHipSuccess || count < 1) {
-			set_err(err, "HipParakeetBackend: no HIP device available");
-			return -ENODEV;
-		}
-		if (api_.hipSetDevice(0) != kHipSuccess) {
-			set_err(err, "HipParakeetBackend: hipSetDevice(0) failed");
-			return -EIO;
-		}
-		char name[128] = {};
-		(void)api_.hipDeviceGetName(name, static_cast<int>(sizeof(name)), 0);
-		if (api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking) != kHipSuccess ||
-		    !stream_ ||
-		    api_.hipEventCreateWithFlags(&event_, kHipEventDisableTiming) != kHipSuccess ||
-		    !event_) {
-			set_err(err, "HipParakeetBackend: stream / event creation failed");
-			return -EIO;
-		}
-
-		const std::string code = resolve_code_path();
-		if (code.empty()) {
-			set_err(err, "HipParakeetBackend: could not locate r9700_ops.hsaco (set "
-			             "CINDER_HSACO)");
-			return -ENOENT;
-		}
-		std::vector<uint8_t> bytes;
-		if (!read_binary_file(code, bytes)) {
-			set_err(err,
-			        "HipParakeetBackend: failed reading code object '" + code + "'");
-			return -ENOENT;
-		}
-		const bool is_elf = bytes.size() >= 64u && bytes[0] == 0x7Fu && bytes[1] == 'E' &&
-		                    bytes[2] == 'L' && bytes[3] == 'F';
-		const bool is_bundle =
-			bytes.size() >= 64u &&
-			std::memcmp(bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		if (!is_elf && !is_bundle) {
-			set_err(err,
-			        "HipParakeetBackend: invalid code-object header in '" + code + "'");
-			return -EINVAL;
-		}
-		if (api_.hipModuleLoadData(&module_, bytes.data()) != kHipSuccess || !module_) {
-			set_err(err, "HipParakeetBackend: module load failed for '" + code + "'");
-			return -EINVAL;
-		}
-
-		struct Spec {
-			const char *name;
-			hipFunction_t Fns::*slot;
-		};
-		static const Spec kSpecs[] = {
-			{"parakeet_transpose_ctw_f32", &Fns::transpose_ctw},
-			{"parakeet_conv2d_f32", &Fns::conv2d},
-			{"parakeet_layernorm_f32", &Fns::layernorm},
-			{"parakeet_gemm_f16_f32", &Fns::gemm_f16},
-			{"parakeet_rel_pos_attn_f32", &Fns::rel_pos_attn},
-			{"parakeet_glu_f32", &Fns::glu},
-			{"parakeet_dw_conv1d_silu_f32", &Fns::dw_conv1d_silu},
-			{"parakeet_scaled_res_add_f32", &Fns::scaled_res_add},
-			{"parakeet_lstm_step_f32", &Fns::lstm_step},
-			{"parakeet_joint_relu_f32", &Fns::joint_relu},
-		};
-		for (const auto &spec : kSpecs) {
-			hipFunction_t &fn = fn_.*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess ||
-			    !fn) {
-				set_err(err, std::string("HipParakeetBackend: code object missing "
-				                         "kernel '") +
-				                     spec.name + "'");
-				return -EINVAL;
-			}
-		}
-		return 0;
-	}
-
-	int sync() const
-	{
-		if (!stream_ || !event_)
-			return -ENODEV;
-		if (api_.hipEventRecord(event_, stream_) != kHipSuccess ||
-		    api_.hipEventSynchronize(event_) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
-	}
-
-	void *alloc_dev(size_t bytes)
-	{
-		if (bytes == 0u)
-			return nullptr;
-		void *p = nullptr;
-		if (api_.hipMalloc(&p, bytes) != kHipSuccess || !p)
-			return nullptr;
-		allocs_.push_back({p, bytes});
-		return p;
-	}
-
-	void free_dev(void *&p)
-	{
-		if (!p)
-			return;
-		for (size_t i = 0u; i < allocs_.size(); ++i) {
-			if (allocs_[i].p == p) {
-				allocs_.erase(allocs_.begin() + static_cast<ptrdiff_t>(i));
-				break;
-			}
-		}
-		(void)api_.hipFree(p);
-		p = nullptr;
-	}
-
-	void free_all_device()
-	{
-		for (const auto &a : allocs_)
-			(void)api_.hipFree(a.p);
-		allocs_.clear();
-	}
-
-	void cleanup()
-	{
-		if (api_.dl) {
-			if (stream_ && event_)
-				(void)sync();
-			free_all_device();
-			if (module_)
-				(void)api_.hipModuleUnload(module_);
-			if (event_)
-				(void)api_.hipEventDestroy(event_);
-			if (stream_)
-				(void)api_.hipStreamDestroy(stream_);
-			dlclose(api_.dl);
-		}
-		api_ = Api{};
-		module_ = nullptr;
-		event_ = nullptr;
-		stream_ = nullptr;
+		if (rt_ && rt_->ready())
+			(void)sync();
+		free_all_device();
+		rt_ = nullptr;
+		owned_rt_.reset();
 		fn_ = Fns{};
 		cfg_ = ParakeetConfig{};
 		initialized_ = false;
 		enc_frames_ = 0u;
+		dev_bytes_ = 0u;
 
 		pre_conv0_ = DevConv2d{};
 		pre_conv2_ = DevConv2d{};
@@ -654,16 +370,135 @@ private:
 		enc_joint_proj_ = ScratchBuf{};
 	}
 
-	int upload(void *dst, const void *src, size_t bytes)
+	int debug_copy_encoder_hidden(std::vector<float> &out, std::string *err) const override
 	{
-		if (bytes == 0u)
-			return 0;
-		if (api_.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream_) !=
-		    kHipSuccess) {
-			(void)sync();
+		if (!initialized_ || enc_frames_ == 0u || !enc_x_.p) {
+			set_err(err, "HipParakeetBackend: no encoded hidden state available");
+			return -EINVAL;
+		}
+		const size_t total = static_cast<size_t>(enc_frames_) * cfg_.d_model;
+		out.resize(total);
+		if (!rt_ ||
+		    rt_->copy_d2h(out.data(), enc_x_.p, total * sizeof(float), nullptr, err) != 0) {
+			out.clear();
+			set_err(err, "HipParakeetBackend: failed copying encoder hidden states");
 			return -EIO;
 		}
-		return sync();
+		return 0;
+	}
+
+private:
+	struct Fns {
+		hipFunction_t transpose_ctw = nullptr;
+		hipFunction_t conv2d = nullptr;
+		hipFunction_t layernorm = nullptr;
+		hipFunction_t gemm_f16 = nullptr;
+		hipFunction_t rel_pos_attn = nullptr;
+		hipFunction_t glu = nullptr;
+		hipFunction_t dw_conv1d_silu = nullptr;
+		hipFunction_t scaled_res_add = nullptr;
+		hipFunction_t lstm_step = nullptr;
+		hipFunction_t joint_relu = nullptr;
+	};
+
+	struct Alloc {
+		void *p = nullptr;
+		size_t bytes = 0u;
+	};
+
+	int init_runtime(std::string *err)
+	{
+		if (shared_rt_) {
+			if (!shared_rt_->ready()) {
+				set_err(err, "HipParakeetBackend: borrowed HipRuntime not ready");
+				return -ENODEV;
+			}
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<HipRuntime>();
+			const int rc =
+				owned_rt_->init(has_cfg_ ? cfg_rt_ : HipRuntimeConfig{}, err);
+			if (rc != 0) {
+				owned_rt_.reset();
+				return rc;
+			}
+			rt_ = owned_rt_.get();
+		}
+
+		struct Spec {
+			const char *name;
+			hipFunction_t Fns::*slot;
+		};
+		static const Spec kSpecs[] = {
+			{"parakeet_transpose_ctw_f32", &Fns::transpose_ctw},
+			{"parakeet_conv2d_f32", &Fns::conv2d},
+			{"parakeet_layernorm_f32", &Fns::layernorm},
+			{"parakeet_gemm_f16_f32", &Fns::gemm_f16},
+			{"parakeet_rel_pos_attn_f32", &Fns::rel_pos_attn},
+			{"parakeet_glu_f32", &Fns::glu},
+			{"parakeet_dw_conv1d_silu_f32", &Fns::dw_conv1d_silu},
+			{"parakeet_scaled_res_add_f32", &Fns::scaled_res_add},
+			{"parakeet_lstm_step_f32", &Fns::lstm_step},
+			{"parakeet_joint_relu_f32", &Fns::joint_relu},
+		};
+		for (const auto &spec : kSpecs) {
+			hipFunction_t &fn = fn_.*(spec.slot);
+			const int rc = rt_->get_function(spec.name, &fn, err);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	int sync() const
+	{
+		return rt_ ? rt_->sync_stream(nullptr, nullptr) : -ENODEV;
+	}
+
+	void *alloc_dev(size_t bytes)
+	{
+		if (bytes == 0u || !rt_)
+			return nullptr;
+		void *p = nullptr;
+		if (rt_->malloc_device(&p, bytes, nullptr) != 0 || !p)
+			return nullptr;
+		allocs_.push_back({p, bytes});
+		dev_bytes_ += bytes;
+		return p;
+	}
+
+	void free_dev(void *&p)
+	{
+		if (!p)
+			return;
+		for (size_t i = 0u; i < allocs_.size(); ++i) {
+			if (allocs_[i].p == p) {
+				dev_bytes_ -= allocs_[i].bytes;
+				allocs_.erase(allocs_.begin() + static_cast<ptrdiff_t>(i));
+				break;
+			}
+		}
+		if (rt_ && rt_->ready())
+			rt_->free_device(p);
+		else
+			p = nullptr;
+	}
+
+	void free_all_device()
+	{
+		if (rt_ && rt_->ready()) {
+			for (const auto &a : allocs_) {
+				void *p = a.p;
+				rt_->free_device(p);
+			}
+		}
+		allocs_.clear();
+		dev_bytes_ = 0u;
+	}
+
+	int upload(void *dst, const void *src, size_t bytes)
+	{
+		return rt_ ? rt_->copy_h2d_chunked(dst, src, bytes, nullptr, nullptr) : -ENODEV;
 	}
 
 	int upload_vec(const std::vector<float> &v, DevVec &out, std::string *err, const char *what)
@@ -901,11 +736,13 @@ private:
 
 	int reset_decoder_state_locked(std::string *err)
 	{
+		if (!rt_)
+			return -ENODEV;
 		const size_t bytes = static_cast<size_t>(cfg_.pred_rnn_layers) * cfg_.pred_hidden *
 		                     sizeof(float);
-		if (api_.hipMemsetAsync(lstm_h_.p, 0, bytes, stream_) != kHipSuccess ||
-		    api_.hipMemsetAsync(lstm_h_next_.p, 0, bytes, stream_) != kHipSuccess ||
-		    api_.hipMemsetAsync(lstm_c_.p, 0, bytes, stream_) != kHipSuccess) {
+		if (rt_->memset_async(lstm_h_.p, 0, bytes, nullptr, err) != 0 ||
+		    rt_->memset_async(lstm_h_next_.p, 0, bytes, nullptr, err) != 0 ||
+		    rt_->memset_async(lstm_c_.p, 0, bytes, nullptr, err) != 0) {
 			set_err(err, "HipParakeetBackend: failed zeroing LSTM decoder state");
 			return -EIO;
 		}
@@ -917,11 +754,7 @@ private:
 	           Args... args)
 	{
 		void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
-		if (api_.hipModuleLaunchKernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, stream_, params,
-		                               nullptr) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_->launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, params, nullptr, nullptr);
 	}
 
 	static unsigned int blocks_for(uint64_t n)
@@ -1029,8 +862,7 @@ private:
 		}
 
 		const size_t mel_bytes = static_cast<size_t>(n_mels) * n_frames * sizeof(float);
-		if (api_.hipMemcpyAsync(enc_mel_.p, mel, mel_bytes, kHipMemcpyHostToDevice,
-		                        stream_) != kHipSuccess) {
+		if (rt_->copy_h2d_chunked(enc_mel_.p, mel, mel_bytes, nullptr, err) != 0) {
 			set_err(err, "HipParakeetBackend: mel upload failed");
 			return -EIO;
 		}
@@ -1199,9 +1031,8 @@ private:
 		}
 
 		out_pred.resize(H);
-		if (api_.hipMemcpyAsync(out_pred.data(), cur_in,
-		                        static_cast<size_t>(H) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_pred.data(), cur_in, static_cast<size_t>(H) * sizeof(float),
+		                  nullptr, err) != 0) {
 			set_err(err, "HipParakeetBackend: failed reading LSTM output");
 			return -EIO;
 		}
@@ -1214,9 +1045,9 @@ private:
 		const uint32_t jh = cfg_.joint_hidden;
 		const uint32_t out_d = cfg_.joint_out_dim();
 
-		if (api_.hipMemcpyAsync(joint_pred_in_.p, pred,
-		                        static_cast<size_t>(pred_dim) * sizeof(float),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
+		if (rt_->copy_h2d_chunked(joint_pred_in_.p, pred,
+		                          static_cast<size_t>(pred_dim) * sizeof(float), nullptr,
+		                          err) != 0) {
 			set_err(err, "HipParakeetBackend: failed uploading pred vector");
 			return -EIO;
 		}
@@ -1237,20 +1068,21 @@ private:
 		}
 
 		out_logits.resize(out_d);
-		if (api_.hipMemcpyAsync(out_logits.data(), joint_logits_.p,
-		                        static_cast<size_t>(out_d) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_logits.data(), joint_logits_.p,
+		                  static_cast<size_t>(out_d) * sizeof(float), nullptr, err) != 0) {
 			set_err(err, "HipParakeetBackend: failed reading joint logits");
 			return -EIO;
 		}
 		return 0;
 	}
 
-	Api api_{};
-	hipStream_t stream_ = nullptr;
-	hipEvent_t event_ = nullptr;
-	hipModule_t module_ = nullptr;
+	HipRuntime *shared_rt_ = nullptr;
+	bool has_cfg_ = false;
+	HipRuntimeConfig cfg_rt_{};
+	std::unique_ptr<HipRuntime> owned_rt_;
+	HipRuntime *rt_ = nullptr;
 	Fns fn_{};
+	size_t dev_bytes_ = 0u;
 	std::vector<Alloc> allocs_;
 
 	ParakeetConfig cfg_{};
@@ -1305,9 +1137,10 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<ParakeetBackend> create_hip_parakeet_backend()
+std::unique_ptr<ParakeetBackend> create_hip_parakeet_backend(HipRuntime *shared_rt,
+                                                             const HipRuntimeConfig *rt_cfg)
 {
-	return std::make_unique<HipParakeetBackend>();
+	return std::make_unique<HipParakeetBackend>(shared_rt, rt_cfg);
 }
 
 } /* namespace cinder */

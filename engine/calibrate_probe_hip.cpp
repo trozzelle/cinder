@@ -14,8 +14,9 @@
 
 #include "calibrate_probe.h"
 
-#include "artifact_paths.h"
 #include "hip_quant_ops.h"
+#include "hip_runtime.h"
+#include "metal_runtime.h"
 #include "quant_format.h"
 
 #include <macrdna/metal.h>
@@ -26,11 +27,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -40,126 +37,13 @@ namespace cinder
 namespace
 {
 
-constexpr hipError_t kHipSuccess = 0;
 constexpr int kHipMemcpyHostToDevice = 1;
 constexpr int kHipMemcpyDeviceToHost = 2;
-constexpr int kHipMemcpyDeviceToDevice = 3;
-constexpr unsigned int kHipStreamNonBlocking = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
 
 void set_err(std::string *err, const std::string &msg)
 {
 	if (err)
 		*err = msg;
-}
-
-template <typename FnPtr>
-bool load_sym(void *dl, const char *name, FnPtr &out, bool required = true)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		out = nullptr;
-		return !required;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
-}
-
-struct HipProbeApi {
-	void *dl = nullptr;
-
-	hipError_t (*hipInit)(unsigned int) = nullptr;
-	hipError_t (*hipGetDeviceCount)(int *) = nullptr;
-	hipError_t (*hipSetDevice)(int) = nullptr;
-	hipError_t (*hipDeviceGetName)(char *, int, int) = nullptr;
-	hipError_t (*hipMemGetInfo)(size_t *, size_t *) = nullptr;
-	const char *(*hipGetErrorName)(hipError_t) = nullptr;
-
-	hipError_t (*hipMalloc)(void **, size_t) = nullptr;
-	hipError_t (*hipFree)(void *) = nullptr;
-	hipError_t (*hipHostMalloc)(void **, size_t, unsigned int) = nullptr;
-	hipError_t (*hipHostGetDevicePointer)(void **, void *, unsigned int) = nullptr;
-	hipError_t (*hipHostFree)(void *) = nullptr;
-
-	hipError_t (*hipMemcpyDtoDAsync)(void *, const void *, size_t, hipStream_t) = nullptr;
-	hipError_t (*hipMemcpyHtoDAsync)(void *, const void *, size_t, hipStream_t) = nullptr;
-	hipError_t (*hipMemcpyDtoHAsync)(void *, const void *, size_t, hipStream_t) = nullptr;
-	hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t) = nullptr;
-	hipError_t (*hipMemsetAsync)(void *, int, size_t, hipStream_t) = nullptr;
-
-	hipError_t (*hipStreamCreate)(hipStream_t *) = nullptr;
-	hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int) = nullptr;
-	hipError_t (*hipStreamDestroy)(hipStream_t) = nullptr;
-	hipError_t (*hipStreamSynchronize)(hipStream_t) = nullptr;
-
-	hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int) = nullptr;
-	hipError_t (*hipEventDestroy)(hipEvent_t) = nullptr;
-	hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
-	hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
-
-	hipError_t (*hipModuleLoad)(hipModule_t *, const char *) = nullptr;
-	hipError_t (*hipModuleLoadData)(hipModule_t *, const void *) = nullptr;
-	hipError_t (*hipModuleUnload)(hipModule_t) = nullptr;
-	hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t, const char *) = nullptr;
-	hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int, unsigned int,
-	                                    unsigned int, unsigned int, unsigned int, unsigned int,
-	                                    hipStream_t, void **, void **) = nullptr;
-
-	const char *err_str(hipError_t err) const
-	{
-		if (hipGetErrorName) {
-			const char *s = hipGetErrorName(err);
-			if (s)
-				return s;
-		}
-		return "hipError";
-	}
-};
-
-std::string resolve_hip_lib_path(const std::string &explicit_path)
-{
-	if (!explicit_path.empty())
-		return explicit_path;
-	if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-		return env;
-	if (std::string rel =
-	            engine::first_readable(engine::hip_lib_candidates(engine::executable_dir()));
-	    !rel.empty())
-		return rel;
-	const char *macrdna_home = std::getenv("MACRDNA_HOME");
-	const char *home = std::getenv("HOME");
-	if (std::string sdk = engine::first_readable(engine::macrdna_hip_lib_candidates(
-		    macrdna_home ? macrdna_home : "", home ? home : ""));
-	    !sdk.empty())
-		return sdk;
-	return "libamdhip64.dylib";
-}
-
-std::string resolve_hsaco_path(const std::string &explicit_path)
-{
-	if (!explicit_path.empty())
-		return explicit_path;
-	if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-		return std::string(env);
-	if (std::string rel =
-	            engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	    !rel.empty())
-		return rel;
-	return "build/engine/r9700_ops.hsaco";
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
 }
 
 double median_of(std::vector<double> &v)
@@ -174,13 +58,11 @@ double median_of(std::vector<double> &v)
 }
 
 struct ProbeCtx {
-	HipProbeApi api{};
-	hipModule_t module = nullptr;
-	hipStream_t stream = nullptr;
-	hipEvent_t sync_ev = nullptr;
+	HipRuntime rt;
 	HipQuantRegistry quant_reg;
 	std::vector<void *> dev_allocs;
 	macrdna_metal_ctx_t *mctx = nullptr;
+	bool mctx_owned = false;
 	macrdna_metal_buf_t *tb5_buf = nullptr;
 
 	~ProbeCtx()
@@ -191,7 +73,7 @@ struct ProbeCtx {
 	void teardown()
 	{
 		/* Always drain in-flight stream copies before destroying TB5/device buffers. */
-		if (stream)
+		if (rt.ready())
 			(void)sync_stream();
 		/* Reset HipQuantRegistry before dev_allocs cleanup so registry-owned buffers are freed once. */
 		quant_reg.reset();
@@ -200,30 +82,18 @@ struct ProbeCtx {
 			tb5_buf = nullptr;
 		}
 		for (auto it = dev_allocs.rbegin(); it != dev_allocs.rend(); ++it) {
-			if (*it && api.hipFree)
-				(void)api.hipFree(*it);
+			void *p = *it;
+			if (p)
+				rt.free_device(p);
 		}
 		dev_allocs.clear();
 		if (mctx) {
-			macrdna_metal_ctx_destroy(mctx);
+			if (mctx_owned)
+				macrdna_metal_ctx_destroy(mctx);
 			mctx = nullptr;
+			mctx_owned = false;
 		}
-		if (sync_ev && api.hipEventDestroy) {
-			(void)api.hipEventDestroy(sync_ev);
-			sync_ev = nullptr;
-		}
-		if (stream && api.hipStreamDestroy) {
-			(void)api.hipStreamDestroy(stream);
-			stream = nullptr;
-		}
-		if (module && api.hipModuleUnload) {
-			(void)api.hipModuleUnload(module);
-			module = nullptr;
-		}
-		if (api.dl) {
-			dlclose(api.dl);
-			api.dl = nullptr;
-		}
+		rt.shutdown();
 	}
 
 	int alloc_dev(size_t bytes, void *&out_dev)
@@ -232,8 +102,7 @@ struct ProbeCtx {
 		if (bytes == 0u)
 			bytes = 16u;
 		void *ptr = nullptr;
-		const hipError_t hrc = api.hipMalloc(&ptr, bytes);
-		if (hrc != kHipSuccess || !ptr)
+		if (rt.malloc_device(&ptr, bytes, nullptr) != 0 || !ptr)
 			return -ENOMEM;
 		dev_allocs.push_back(ptr);
 		out_dev = ptr;
@@ -251,44 +120,41 @@ struct ProbeCtx {
 				break;
 			}
 		}
-		if (api.hipFree)
-			(void)api.hipFree(ptr);
+		rt.free_device(ptr);
 	}
 
 	int sync_stream() const
 	{
-		if (api.hipStreamSynchronize) {
-			const hipError_t hrc = api.hipStreamSynchronize(stream);
-			return (hrc == kHipSuccess) ? 0 : -EIO;
-		}
-		if (sync_ev && api.hipEventRecord && api.hipEventSynchronize) {
-			hipError_t hrc = api.hipEventRecord(sync_ev, stream);
-			if (hrc == kHipSuccess)
-				hrc = api.hipEventSynchronize(sync_ev);
-			return (hrc == kHipSuccess) ? 0 : -EIO;
-		}
-		return -ENOTSUP;
+		return rt.sync_stream(nullptr, nullptr);
 	}
 
-	hipError_t memcpy_d2d(void *dst, const void *src, size_t bytes) const
+	int memcpy_d2d(void *dst, const void *src, size_t bytes) const
 	{
-		if (api.hipMemcpyDtoDAsync)
-			return api.hipMemcpyDtoDAsync(dst, src, bytes, stream);
-		return api.hipMemcpyAsync(dst, src, bytes, kHipMemcpyDeviceToDevice, stream);
+		return rt.copy_d2d(dst, src, bytes, nullptr, nullptr);
 	}
 
-	hipError_t memcpy_h2d(void *dst, const void *src, size_t bytes) const
+	int memcpy_h2d(void *dst, const void *src, size_t bytes) const
 	{
+		const HipRuntimeApi &api = rt.api();
+		void *const s = rt.stream();
+		int hrc = -1;
 		if (api.hipMemcpyHtoDAsync)
-			return api.hipMemcpyHtoDAsync(dst, src, bytes, stream);
-		return api.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream);
+			hrc = api.hipMemcpyHtoDAsync(dst, src, bytes, s);
+		else if (api.hipMemcpyAsync)
+			hrc = api.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, s);
+		return (hrc == 0) ? 0 : -EIO;
 	}
 
-	hipError_t memcpy_d2h(void *dst, const void *src, size_t bytes) const
+	int memcpy_d2h(void *dst, const void *src, size_t bytes) const
 	{
+		const HipRuntimeApi &api = rt.api();
+		void *const s = rt.stream();
+		int hrc = -1;
 		if (api.hipMemcpyDtoHAsync)
-			return api.hipMemcpyDtoHAsync(dst, src, bytes, stream);
-		return api.hipMemcpyAsync(dst, src, bytes, kHipMemcpyDeviceToHost, stream);
+			hrc = api.hipMemcpyDtoHAsync(dst, src, bytes, s);
+		else if (api.hipMemcpyAsync)
+			hrc = api.hipMemcpyAsync(dst, src, bytes, kHipMemcpyDeviceToHost, s);
+		return (hrc == 0) ? 0 : -EIO;
 	}
 
 	int alloc_zero_dev(size_t bytes, void *&out_dev)
@@ -296,8 +162,8 @@ struct ProbeCtx {
 		int rc = alloc_dev(bytes, out_dev);
 		if (rc != 0)
 			return rc;
-		if (api.hipMemsetAsync) {
-			if (api.hipMemsetAsync(out_dev, 0, bytes, stream) != kHipSuccess ||
+		if (rt.api().hipMemsetAsync) {
+			if (rt.memset_async(out_dev, 0, bytes, nullptr, nullptr) != 0 ||
 			    sync_stream() != 0) {
 				free_dev(out_dev);
 				out_dev = nullptr;
@@ -310,8 +176,8 @@ struct ProbeCtx {
 		auto *dst = static_cast<uint8_t *>(out_dev);
 		for (size_t off = 0u; off < bytes;) {
 			const size_t chunk = std::min(bytes - off, zeros.size());
-			if (memcpy_h2d(dst + off, zeros.data(), chunk) != kHipSuccess ||
-			    sync_stream() != 0) {
+			if (rt.copy_h2d_chunked(dst + off, zeros.data(), chunk, nullptr, nullptr) !=
+			    0) {
 				free_dev(out_dev);
 				out_dev = nullptr;
 				return -EIO;
@@ -330,18 +196,9 @@ struct ProbeCtx {
 		int rc = alloc_dev(bytes, ptr);
 		if (rc != 0)
 			return rc;
-		constexpr size_t kH2DChunkBytes = size_t{128} << 20;
-		auto *dst_b = static_cast<uint8_t *>(ptr);
-		const auto *src_b = static_cast<const uint8_t *>(src);
-		for (size_t off = 0u; off < bytes;) {
-			const size_t chunk = std::min(bytes - off, kH2DChunkBytes);
-			if (memcpy_h2d(dst_b + off, src_b + off, chunk) != kHipSuccess ||
-			    sync_stream() != 0) {
-				(void)sync_stream();
-				free_dev(ptr);
-				return -EIO;
-			}
-			off += chunk;
+		if (rt.copy_h2d_chunked(ptr, src, bytes, nullptr, nullptr) != 0) {
+			free_dev(ptr);
+			return -EIO;
 		}
 		out_dev = ptr;
 		return 0;
@@ -349,8 +206,7 @@ struct ProbeCtx {
 
 	int get_kernel(const char *name, hipFunction_t &out, bool optional) const
 	{
-		const hipError_t hrc = api.hipModuleGetFunction(&out, module, name);
-		if (hrc != kHipSuccess || !out) {
+		if (rt.get_function(name, &out, nullptr) != 0 || !out) {
 			out = nullptr;
 			return optional ? -ENOTSUP : -EINVAL;
 		}
@@ -387,10 +243,8 @@ struct ProbeCtx {
 	                               unsigned int by, unsigned int bz, unsigned int shared_bytes,
 	                               void **params)
 	{
-		const auto *self = static_cast<const ProbeCtx *>(ctx);
-		const hipError_t hrc = self->api.hipModuleLaunchKernel(
-			fn, gx, gy, gz, bx, by, bz, shared_bytes, self->stream, params, nullptr);
-		return (hrc == kHipSuccess) ? 0 : -EIO;
+		return static_cast<const ProbeCtx *>(ctx)->rt.launch_kernel(
+			fn, gx, gy, gz, bx, by, bz, shared_bytes, params, nullptr, nullptr);
 	}
 };
 
@@ -417,7 +271,7 @@ int measure_vram_bw(ProbeCtx &ctx, uint64_t total_vram, bool quick, double &bw_g
 	int rc = 0;
 	for (int i = 0; i < kWarmup + n_timed; ++i) {
 		const auto t0 = std::chrono::steady_clock::now();
-		if (ctx.memcpy_d2d(d_dst, d_src, bytes) != kHipSuccess || ctx.sync_stream() != 0) {
+		if (ctx.memcpy_d2d(d_dst, d_src, bytes) != 0 || ctx.sync_stream() != 0) {
 			set_err(err, "hipMemcpyDtoDAsync failed during VRAM bandwidth probe");
 			rc = -EIO;
 			break;
@@ -626,11 +480,11 @@ int measure_tb5_buf(ProbeCtx &ctx, macrdna_metal_buf_t *buf, void *dev_buf, size
 		(info.r9700_gpuva != 0u)
 			? reinterpret_cast<void *>(static_cast<uintptr_t>(info.r9700_gpuva))
 			: nullptr;
-	auto copy_shared_to_dev = [&](size_t bytes) -> hipError_t {
+	auto copy_shared_to_dev = [&](size_t bytes) -> int {
 		return shared_gpu_ptr ? ctx.memcpy_d2d(dev_buf, shared_gpu_ptr, bytes)
 		                      : ctx.memcpy_h2d(dev_buf, info.cpu_ptr, bytes);
 	};
-	auto copy_dev_to_shared = [&](size_t bytes) -> hipError_t {
+	auto copy_dev_to_shared = [&](size_t bytes) -> int {
 		return shared_gpu_ptr ? ctx.memcpy_d2d(shared_gpu_ptr, dev_buf, bytes)
 		                      : ctx.memcpy_d2h(info.cpu_ptr, dev_buf, bytes);
 	};
@@ -646,8 +500,8 @@ int measure_tb5_buf(ProbeCtx &ctx, macrdna_metal_buf_t *buf, void *dev_buf, size
 	for (int i = 0; i < kRttWarmup + rtt_timed; ++i) {
 		const auto t0 = std::chrono::steady_clock::now();
 		if (macrdna_metal_buf_sync_to_r9700(buf, 0u, kRttBytes) != 0 ||
-		    copy_shared_to_dev(kRttBytes) != kHipSuccess ||
-		    copy_dev_to_shared(kRttBytes) != kHipSuccess || ctx.sync_stream() != 0 ||
+		    copy_shared_to_dev(kRttBytes) != 0 || copy_dev_to_shared(kRttBytes) != 0 ||
+		    ctx.sync_stream() != 0 ||
 		    macrdna_metal_buf_sync_to_metal(buf, 0u, kRttBytes) != 0) {
 			(void)ctx.sync_stream();
 			set_err(err, "TB5 4 KiB RTT probe failed");
@@ -665,7 +519,7 @@ int measure_tb5_buf(ProbeCtx &ctx, macrdna_metal_buf_t *buf, void *dev_buf, size
 	for (int i = 0; i < kBulkWarmup + bulk_timed; ++i) {
 		const auto t0 = std::chrono::steady_clock::now();
 		if (macrdna_metal_buf_sync_to_r9700(buf, 0u, bulk_bytes) != 0 ||
-		    copy_shared_to_dev(bulk_bytes) != kHipSuccess || ctx.sync_stream() != 0) {
+		    copy_shared_to_dev(bulk_bytes) != 0 || ctx.sync_stream() != 0) {
 			(void)ctx.sync_stream();
 			set_err(err, "TB5 16 MiB H2D probe failed");
 			return -EIO;
@@ -681,7 +535,7 @@ int measure_tb5_buf(ProbeCtx &ctx, macrdna_metal_buf_t *buf, void *dev_buf, size
 	d2h_s.reserve(static_cast<size_t>(bulk_timed));
 	for (int i = 0; i < kBulkWarmup + bulk_timed; ++i) {
 		const auto t0 = std::chrono::steady_clock::now();
-		if (copy_dev_to_shared(bulk_bytes) != kHipSuccess || ctx.sync_stream() != 0 ||
+		if (copy_dev_to_shared(bulk_bytes) != 0 || ctx.sync_stream() != 0 ||
 		    macrdna_metal_buf_sync_to_metal(buf, 0u, bulk_bytes) != 0) {
 			(void)ctx.sync_stream();
 			set_err(err, "TB5 16 MiB D2H probe failed");
@@ -699,21 +553,20 @@ int measure_tb5_buf(ProbeCtx &ctx, macrdna_metal_buf_t *buf, void *dev_buf, size
 int measure_tb5_link(ProbeCtx &ctx, bool quick, CalibrationTb5Measurements &tb5_out,
                      std::string *err)
 {
-	if (!ctx.api.hipHostMalloc || !ctx.api.hipHostGetDevicePointer || !ctx.api.hipHostFree) {
+	const HipRuntimeApi &api = ctx.rt.api();
+	if (!api.hipHostMalloc || !api.hipHostGetDevicePointer || !api.hipHostFree) {
 		set_err(err, "HIP host-mapped allocation symbols unavailable for TB5 probe");
 		return -ENODEV;
 	}
 
-	int rc = macrdna_metal_ctx_create(&ctx.mctx);
-	if (rc != 0 || !ctx.mctx) {
-		set_err(err, "macrdna_metal_ctx_create failed (" + std::to_string(rc) + ")");
+	int rc = create_or_borrow_metal_ctx(nullptr, &ctx.mctx, &ctx.mctx_owned, err);
+	if (rc != 0 || !ctx.mctx)
 		return (rc != 0) ? rc : -ENODEV;
-	}
 
 	struct macrdna_metal_hip_fns hip_fns = {};
-	hip_fns.host_malloc = ctx.api.hipHostMalloc;
-	hip_fns.host_get_device_pointer = ctx.api.hipHostGetDevicePointer;
-	hip_fns.host_free = ctx.api.hipHostFree;
+	hip_fns.host_malloc = api.hipHostMalloc;
+	hip_fns.host_get_device_pointer = api.hipHostGetDevicePointer;
+	hip_fns.host_free = api.hipHostFree;
 
 	constexpr size_t kTb5Bytes = size_t{16} << 20;
 	void *dev_buf = nullptr;
@@ -756,8 +609,10 @@ int measure_tb5_link(ProbeCtx &ctx, bool quick, CalibrationTb5Measurements &tb5_
 	(void)macrdna_metal_buf_destroy(ctx.tb5_buf);
 	ctx.tb5_buf = nullptr;
 	ctx.free_dev(dev_buf);
-	macrdna_metal_ctx_destroy(ctx.mctx);
+	if (ctx.mctx_owned && ctx.mctx)
+		macrdna_metal_ctx_destroy(ctx.mctx);
 	ctx.mctx = nullptr;
+	ctx.mctx_owned = false;
 	return rc;
 }
 
@@ -774,144 +629,24 @@ int run_hip_and_tb5_host_probe(const std::string &hip_lib_path, const std::strin
 	hip_out = CalibrationHipMeasurements{};
 	tb5_out = CalibrationTb5Measurements{};
 
-	const std::string resolved_hip = resolve_hip_lib_path(hip_lib_path);
-	const std::string resolved_hsaco = resolve_hsaco_path(hsaco_path);
-
 	ProbeCtx ctx;
-	ctx.api.dl = dlopen(resolved_hip.c_str(), RTLD_NOW | RTLD_LOCAL);
-	if (!ctx.api.dl) {
-		const char *dlerr = dlerror();
-		set_err(err, "dlopen(" + resolved_hip + ") failed: " +
-		                     (dlerr ? std::string(dlerr) : std::string("unknown error")));
+	HipRuntimeConfig rcfg{};
+	rcfg.flavor = GpuRuntimeFlavor::Hip;
+	rcfg.lib_path = hip_lib_path;
+	rcfg.module_path = hsaco_path;
+	rcfg.require_memset = false;
+	rcfg.load_module = true;
+
+	int rc = ctx.rt.init(rcfg, err);
+	if (rc != 0)
 		return -ENODEV;
-	}
 
-	bool ok = true;
-	ok &= load_sym(ctx.api.dl, "hipInit", ctx.api.hipInit);
-	ok &= load_sym(ctx.api.dl, "hipGetDeviceCount", ctx.api.hipGetDeviceCount);
-	ok &= load_sym(ctx.api.dl, "hipSetDevice", ctx.api.hipSetDevice);
-	(void)load_sym(ctx.api.dl, "hipDeviceGetName", ctx.api.hipDeviceGetName, false);
-	(void)load_sym(ctx.api.dl, "hipMemGetInfo", ctx.api.hipMemGetInfo, false);
-	(void)load_sym(ctx.api.dl, "hipGetErrorName", ctx.api.hipGetErrorName, false);
-	ok &= load_sym(ctx.api.dl, "hipMalloc", ctx.api.hipMalloc);
-	ok &= load_sym(ctx.api.dl, "hipFree", ctx.api.hipFree);
-	(void)load_sym(ctx.api.dl, "hipHostMalloc", ctx.api.hipHostMalloc, false);
-	(void)load_sym(ctx.api.dl, "hipHostGetDevicePointer", ctx.api.hipHostGetDevicePointer,
-	               false);
-	(void)load_sym(ctx.api.dl, "hipHostFree", ctx.api.hipHostFree, false);
-	(void)load_sym(ctx.api.dl, "hipMemcpyDtoDAsync", ctx.api.hipMemcpyDtoDAsync, false);
-	(void)load_sym(ctx.api.dl, "hipMemcpyHtoDAsync", ctx.api.hipMemcpyHtoDAsync, false);
-	(void)load_sym(ctx.api.dl, "hipMemcpyDtoHAsync", ctx.api.hipMemcpyDtoHAsync, false);
-	(void)load_sym(ctx.api.dl, "hipMemcpyAsync", ctx.api.hipMemcpyAsync, false);
-	(void)load_sym(ctx.api.dl, "hipMemsetAsync", ctx.api.hipMemsetAsync, false);
-	(void)load_sym(ctx.api.dl, "hipStreamCreateWithFlags", ctx.api.hipStreamCreateWithFlags,
-	               false);
-	(void)load_sym(ctx.api.dl, "hipStreamCreate", ctx.api.hipStreamCreate, false);
-	ok &= load_sym(ctx.api.dl, "hipStreamDestroy", ctx.api.hipStreamDestroy);
-	(void)load_sym(ctx.api.dl, "hipStreamSynchronize", ctx.api.hipStreamSynchronize, false);
-	(void)load_sym(ctx.api.dl, "hipEventCreateWithFlags", ctx.api.hipEventCreateWithFlags,
-	               false);
-	(void)load_sym(ctx.api.dl, "hipEventDestroy", ctx.api.hipEventDestroy, false);
-	(void)load_sym(ctx.api.dl, "hipEventRecord", ctx.api.hipEventRecord, false);
-	(void)load_sym(ctx.api.dl, "hipEventSynchronize", ctx.api.hipEventSynchronize, false);
-	(void)load_sym(ctx.api.dl, "hipModuleLoad", ctx.api.hipModuleLoad, false);
-	(void)load_sym(ctx.api.dl, "hipModuleLoadData", ctx.api.hipModuleLoadData, false);
-	ok &= load_sym(ctx.api.dl, "hipModuleUnload", ctx.api.hipModuleUnload);
-	ok &= load_sym(ctx.api.dl, "hipModuleGetFunction", ctx.api.hipModuleGetFunction);
-	ok &= load_sym(ctx.api.dl, "hipModuleLaunchKernel", ctx.api.hipModuleLaunchKernel);
-
-	const bool has_memcpy = (ctx.api.hipMemcpyDtoDAsync && ctx.api.hipMemcpyHtoDAsync &&
-	                         ctx.api.hipMemcpyDtoHAsync) ||
-	                        ctx.api.hipMemcpyAsync;
-	const bool has_stream_create = ctx.api.hipStreamCreateWithFlags || ctx.api.hipStreamCreate;
-	const bool has_sync = ctx.api.hipStreamSynchronize ||
-	                      (ctx.api.hipEventCreateWithFlags && ctx.api.hipEventDestroy &&
-	                       ctx.api.hipEventRecord && ctx.api.hipEventSynchronize);
-	const bool has_mod_load = ctx.api.hipModuleLoad || ctx.api.hipModuleLoadData;
-
-	if (!ok || !has_memcpy || !has_stream_create || !has_sync || !has_mod_load) {
-		set_err(err, "missing required HIP runtime symbols in " + resolved_hip);
-		return -ENODEV;
-	}
-
-	hipError_t hrc = ctx.api.hipInit(0u);
-	if (hrc != kHipSuccess) {
-		set_err(err, std::string("hipInit(0) failed: ") + ctx.api.err_str(hrc) + " (" +
-		                     std::to_string(hrc) + ")");
-		return -ENODEV;
-	}
-
-	int count = 0;
-	hrc = ctx.api.hipGetDeviceCount(&count);
-	if (hrc != kHipSuccess || count <= 0) {
-		set_err(err, "no HIP device available (rc=" + std::to_string(hrc) +
-		                     ", count=" + std::to_string(count) + ")");
-		return -ENODEV;
-	}
-
-	hrc = ctx.api.hipSetDevice(0);
-	if (hrc != kHipSuccess) {
-		set_err(err, std::string("hipSetDevice(0) failed: ") + ctx.api.err_str(hrc) + " (" +
-		                     std::to_string(hrc) + ")");
-		return -ENODEV;
-	}
-
-	if (ctx.api.hipModuleLoad) {
-		hrc = ctx.api.hipModuleLoad(&ctx.module, resolved_hsaco.c_str());
-	} else {
-		std::vector<uint8_t> code_bytes;
-		if (!read_binary_file(resolved_hsaco, code_bytes)) {
-			set_err(err, "failed reading HSACO '" + resolved_hsaco + "'");
-			return -ENODEV;
-		}
-		hrc = ctx.api.hipModuleLoadData(&ctx.module, code_bytes.data());
-	}
-	if (hrc != kHipSuccess || !ctx.module) {
-		set_err(err, "hipModuleLoad(" + resolved_hsaco + ") failed: " +
-		                     ctx.api.err_str(hrc) + " (" + std::to_string(hrc) + ")");
-		return -ENODEV;
-	}
-
-	if (ctx.api.hipStreamCreateWithFlags)
-		hrc = ctx.api.hipStreamCreateWithFlags(&ctx.stream, kHipStreamNonBlocking);
-	else
-		hrc = ctx.api.hipStreamCreate(&ctx.stream);
-	if (hrc != kHipSuccess || !ctx.stream) {
-		set_err(err, "hipStreamCreate failed (" + std::to_string(hrc) + ")");
-		return -ENODEV;
-	}
-	if (!ctx.api.hipStreamSynchronize) {
-		hrc = ctx.api.hipEventCreateWithFlags(&ctx.sync_ev, kHipEventDisableTiming);
-		if (hrc != kHipSuccess || !ctx.sync_ev) {
-			set_err(err,
-			        "hipEventCreateWithFlags failed (" + std::to_string(hrc) + ")");
-			return -ENODEV;
-		}
-	}
-
-	char dev_name_buf[128];
-	std::memset(dev_name_buf, 0, sizeof(dev_name_buf));
-	std::string dev_name = "AMD GPU (HIP)";
-	if (ctx.api.hipDeviceGetName &&
-	    ctx.api.hipDeviceGetName(dev_name_buf, static_cast<int>(sizeof(dev_name_buf)), 0) ==
-	            kHipSuccess &&
-	    dev_name_buf[0] != '\0') {
-		dev_name = dev_name_buf;
-	}
-
-	uint64_t total_vram = 0u;
-	if (ctx.api.hipMemGetInfo) {
-		size_t free_b = 0u;
-		size_t total_b = 0u;
-		if (ctx.api.hipMemGetInfo(&free_b, &total_b) == kHipSuccess)
-			total_vram = static_cast<uint64_t>(total_b);
-	}
-
+	const uint64_t total_vram = ctx.rt.total_vram_bytes();
 	host_out.hip_present = true;
 	host_out.hip_vram_total_bytes = total_vram;
-	host_out.hip_device_name = dev_name;
+	host_out.hip_device_name = ctx.rt.device_name();
 
-	int rc = measure_vram_bw(ctx, total_vram, quick, hip_out.vram_bw_gbps, err);
+	rc = measure_vram_bw(ctx, total_vram, quick, hip_out.vram_bw_gbps, err);
 	if (rc != 0)
 		return rc;
 

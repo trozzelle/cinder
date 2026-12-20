@@ -11,6 +11,8 @@
 
 #include "backend.h"
 #include "calibration.h"
+#include "engine_config.h"
+#include "engine_options.h"
 #include "kv_swap_store.h"
 #include "lora.h"
 #include <macrdna/metal.h>
@@ -20,6 +22,7 @@
 #include "inkling2_model.h"
 #include "draft_hybrid.h"
 #include "spec_adaptive.h"
+#include "spec_drafter.h"
 #include "model_store.h"
 #include "model_fit.h"
 #include "token_constraint.h"
@@ -73,243 +76,6 @@ struct PrefixCacheStats {
 	uint64_t disk_corrupt_purges     = 0u;
 };
 
-enum class ExecMode : uint32_t {
-	SingleCpu = 0,
-	SingleMetal = 1,
-	SingleHip = 2,
-	LayerSplit = 3,
-	Speculative = 4,
-	PrefillDecode = 5,
-	ExpertSplit = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
-	SingleCuda = 7,
-	PrefillAccel = 8, /* Partial-layer disaggregated prefill accelerator */
-};
-
-inline const char *exec_mode_name(ExecMode m)
-{
-	switch (m) {
-	case ExecMode::SingleCpu:     return "single-cpu";
-	case ExecMode::SingleMetal:   return "single-metal";
-	case ExecMode::SingleHip:     return "single-hip";
-	case ExecMode::LayerSplit:    return "layer-split";
-	case ExecMode::ExpertSplit:   return "expert-split";
-	case ExecMode::Speculative:   return "speculative";
-	case ExecMode::PrefillDecode: return "prefill-decode";
-	case ExecMode::SingleCuda:    return "single-cuda";
-	case ExecMode::PrefillAccel:
-		return "prefill-accel";
-	}
-	return "unknown";
-}
-
-using GpuChoice = BackendKind;
-
-enum class DraftMode : uint32_t {
-	External = 0, /* Separate draft GGUF (e.g. Qwen3.5-0.8B -> 9B/27B) */
-	Mtp = 1,      /* Native nextn MTP block (embedded or separate mtp GGUF) */
-	DFlash2 =
-		2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
-	Ngram = 3, /* Zero-weight standalone prompt-copy n-gram drafter (single-GPU, all backends) */
-	Eagle3 =
-		4, /* Native EAGLE-3 autoregressive hidden-state drafter (single-GPU, --eagle3-model) */
-};
-
-/* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
-inline constexpr uint32_t kDefaultPrefillChunk = 128u;
-/* Default short-prompt/short-suffix bypass threshold for prefill-decode / prefill-accel CLI invocations. */
-inline constexpr uint32_t kDefaultPdMinPromptTokens = 256u;
-
-struct EngineOptions {
-	ExecMode mode = ExecMode::SingleMetal;
-	bool auto_mode = false;
-	AutoPolicy auto_policy = AutoPolicy::HipFirst;
-	bool allow_auto_disagg = false;
-	bool layer_split_pipeline = true; /* overlap primary/secondary during LayerSplit decode */
-	std::string model_path;
-	std::string draft_model_path;
-	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */
-	std::string dflash2_model_path; /* DFlash2DraftModel checkpoint directory (--draft-mode dflash2) */
-	std::string eagle3_model_path;  /* EAGLE-3 checkpoint directory (--draft-mode eagle3) */
-
-	/* Layer-split options */
-	uint32_t  split_layer        = 0;     /* 0 = auto VRAM + bandwidth aware */
-	float     hip_vram_budget_gb = 0.0f;  /* HIP VRAM cap (GB) for auto layer/expert split and KV pool; 0 = auto (87.5% of reported VRAM, 28.0 if unreported) */
-	float     metal_vram_budget_gb = 0.0f; /* Metal working-set preflight cap (GB); 0 = auto from device recommendedMaxWorkingSetSize (0 if unreported = no check) */
-	GpuChoice first_gpu          = GpuChoice::Hip;
-	GpuChoice second_gpu         = GpuChoice::Metal;
-
-	/* Expert-split options (Stage 2b.2 MoE) */
-	float     expert_ratio = 0.0f; /* Fraction of routed experts on secondary GPU (0 = auto) */
-
-	/* Tiered MoE hot/cold expert cache options (0 = auto fallback if full resident doesn't fit) */
-	float moe_cache_gb = 0.0f;     /* Expert cache VRAM budget in GB (0 = auto) */
-	uint32_t moe_cache_slots = 0u; /* Explicit resident expert slots per MoE layer (0 = auto) */
-	MoeColdTier moe_cold_tier = MoeColdTier::Auto;
-
-	/* Prefill-decode options */
-	GpuChoice prefill_gpu = GpuChoice::Hip;
-	GpuChoice decode_gpu  = GpuChoice::Metal;
-	uint32_t pd_min_prompt_tokens =
-		0u; /* 0 = always offload to prefill GPU; CLI defaults to 256 */
-
-	/* Speculative decoding options */
-	DraftMode draft_mode   = DraftMode::External;
-	GpuChoice draft_gpu    = GpuChoice::Hip;
-	GpuChoice target_gpu   = GpuChoice::Metal;
-	uint32_t  draft_tokens = 4;
-	/*
-	 * True once the user chose draft_tokens (--draft-tokens). Without it DraftMode::DFlash2 drafts its whole block:
-	 * init() raises draft_tokens to block_size - 1 rather than discarding the drafts beyond the default.
-	 */
-	bool      draft_tokens_explicit = false;
-
-	/*
-	 * Hybrid prompt-copy lookup of the solo speculative round (--draft-hybrid-agree / --no-prompt-copy): the MTP
-	 * and DFlash2 drafters extend (or replace) their neural drafts with a continuation copied from the slot's own
-	 * token history, so one verify pass can cover up to hybrid_draft.max_verify_window drafts.
-	 */
-	HybridDraftConfig hybrid_draft{};
-
-	/*
-	 * Standalone n-gram drafter minimum match length (--ngram-min-match, --draft-mode ngram),
-	 * empirical hold_costs adaptive draft depth (--adaptive-draft / --no-adaptive-draft), and
-	 * optional startup verify-width warmup calibration (--spec-calibrate / --no-spec-calibrate).
-	 */
-	uint32_t            ngram_min_match          = 4u;
-	AdaptiveDraftConfig adaptive_draft{};
-	bool                adaptive_draft_explicit   = false;
-	bool                spec_calibrate_hold_costs = false;
-
-	/* Runtime & sampling */
-	uint32_t    context_len   = 2048;
-	uint32_t    max_tokens    = 64;
-	/*
-	 * Prefill chunk in tokens. Left at kDefaultPrefillChunk (or 0) without prefill_chunk_explicit it is auto-sized
-	 * for the device that runs prefill (auto_prefill_chunk_device); a chunk the caller chose is always kept.
-	 */
-	uint32_t    prefill_chunk = kDefaultPrefillChunk;
-	bool        prefill_chunk_explicit = false;
-	float       temperature   = 0.0f; /* 0 = greedy */
-	float       top_p         = 0.95f;
-	uint32_t    top_k         = 40;
-	uint64_t    seed          = 42;
-	float min_p = 0.0f;               /* 0 = disabled */
-	float typical_p = 1.0f;           /* 1 = disabled */
-	float repeat_penalty = 1.0f;      /* 1 = disabled */
-	int32_t repeat_last_n = 64;       /* -1 = full window (capped at 4096), 0 = disabled */
-	float xtc_probability = 0.0f;     /* 0 = disabled */
-	float xtc_threshold = 0.1f;       /* [0, 0.5] */
-	float dry_multiplier = 0.0f;      /* 0 = disabled */
-	float dry_base = 1.75f;           /* >= 1 */
-	uint32_t dry_allowed_length = 2u; /* >= 1 */
-	int32_t dry_penalty_last_n = -1;  /* -1 = full window (capped at 4096), 0 = disabled */
-	std::vector<std::string> dry_sequence_breakers;
-	bool        wire_f32      = false; /* false = compact FP16 over TB5 */
-	bool        force_staged  = false; /* MACRDNA_METAL_FLAG_FORCE_STAGED A/B */
-	bool        dump_logits   = false;
-
-	/* Stage 2b.3a / Tier 1B Prefix cache options */
-	uint32_t    prefix_cache_slots           = 4u;    /* 0 disables prefix cache */
-	size_t      prefix_cache_mb              = 4096u; /* host RAM cap in MiB */
-	size_t      prefix_cache_disk_mb         = 0u;    /* persistent SSD cap in MiB (0 = disabled) */
-	std::string prefix_cache_dir;                     /* empty = $CINDER_PREFIX_CACHE_DIR or ~/.cache/cinder/prefix-cache */
-	uint32_t    prefix_cache_disk_writes_gb  = 20u;   /* rolling 24h SSD write-wear cap in GiB (0 = unlimited) */
-	/* Multimodal vision (mmproj / embedded vision.* tensors) */
-	std::string     mmproj_path;                             /* optional external mmproj GGUF/safetensors */
-	VisionGpuChoice vision_gpu       = VisionGpuChoice::Auto; /* Auto = Metal (Cpu for single-cpu), Disabled = --no-vision */
-	size_t          vision_cache_mb  = 512u;                  /* host RAM cap for VisionEmbedCache in MiB */
-	size_t audio_vlm_cache_mb =
-		kDefaultAudioEmbedCacheMb; /* host RAM cap for AudioEmbedCache in MiB */
-	uint32_t        max_pdf_pages    = 16u;
-	uint32_t        pdf_dpi          = 150u;
-	bool            allow_image_urls = false;                 /* allow http(s) image_url fetches */
-	double video_fps = 1.0;                                   /* --video-fps [0.1, 30.0] */
-	uint32_t max_video_frames = 32u;                          /* --max-video-frames [1, 128] */
-	size_t max_video_bytes = 64u * 1024u * 1024u;     /* --max-video-bytes [1 MiB, 256 MiB] */
-	/* Speech-to-text audio upload/decode caps (Whisper) */
-	size_t max_audio_bytes = kDefaultMaxAudioBytes;   /* --max-audio-bytes [1 MiB, 256 MiB] */
-	uint32_t max_audio_seconds = kDefaultMaxAudioSec; /* --max-audio-seconds [1, 28800] */
-	/* Text-to-speech synthesis options (Qwen3-TTS, Orpheus-3B + SNAC, Kokoro-82M) */
-	uint32_t max_tts_chars = kDefaultMaxTtsChars;     /* --max-tts-chars [64, 32768] */
-	uint32_t max_tts_seconds = kDefaultMaxTtsSec;     /* --max-tts-seconds [1, 1800] */
-	std::string snac_model_path;                      /* --snac-model PATH for Orpheus */
-	TtsArchOverride tts_arch =
-		TtsArchOverride::Auto; /* --tts-arch <auto|qwen3|orpheus|kokoro> */
-
-	uint32_t    cache_history_spacing        = 512u;  /* min token gap to keep superseded checkpoints on SSD (0 = keep all) */
-	/* Stage 2b.3b Continuous batching options */
-	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
-
-	/* Stage 2b.4 Paged & quantized KV cache options */
-	KvCacheType kv_type_k = KvCacheType::F16;
-	KvCacheType kv_type_v = KvCacheType::F16;
-	uint32_t kv_pool_tokens = 0u; /* 0 = auto */
-	bool kv_pool_grow =
-		true; /* dynamic layer-by-layer KV pool growth when kv_pool_tokens == 0 */
-	size_t kv_swap_ram_mb =
-		2048u; /* bounded host-RAM swap cap in MiB when NVMe swap is enabled */
-	size_t kv_swap_disk_mb = 0u; /* ephemeral NVMe swap cap in MiB (0 = disabled / RAM-only) */
-	std::string kv_swap_dir;     /* empty = $CINDER_KV_SWAP_DIR or ~/.cache/cinder/kv-swap */
-	uint32_t kv_swap_disk_writes_gb =
-		40u; /* rolling 24h SSD write-wear cap in GiB (0 = unlimited) */
-	/* Tier 1D Part 2 Recurrent state compression options (GDN / KDA delta_s) */
-	RecurrentStateFormat state_format             = RecurrentStateFormat::Fp32;
-	RecurrentStateFormat cached_state_format      = RecurrentStateFormat::Fp32;
-	bool                 cached_state_format_auto = true;
-
-	RecurrentStateFormat resolved_cached_state_format() const
-	{
-		return cached_state_format_auto ? state_format : cached_state_format;
-	}
-
-	/* Load-time in-situ quantization (--weights none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4) */
-	IsqOptions isq{};
-
-	/* Matrix-core GEMM path selection (applied to every created backend) */
-	MatmulPath  matmul_path        = MatmulPath::Auto;
-
-	/*
-	 * R9700 HIP Graph decode capture, applied to every HIP backend this engine creates: single-token decode
-	 * steps are recorded once and replayed with one graph launch, falling back to eager kernel launches
-	 * whenever graphs are unavailable or fail. `false` (--no-hip-graph) turns capture off for this engine
-	 * only; CINDER_NO_HIP_GRAPH=1 turns it off for every HIP backend created in the process.
-	 */
-	bool        enable_hip_graph   = true;
-
-	/* HeadScreen 2-stage exact LM-head pruning & compact top-k handoff */
-	HeadScreenMode head_screen     = HeadScreenMode::Auto;
-
-	/*
-	 * Lossy 8-bit activations in R9700 HIP matrix-core prefill (EXL3 and FITQ, --fast-prefill). Off by default:
-	 * prefill GEMMs then stage activations as FP16, matching the exactness gates. Only prompt-sized forwards take it:
-	 * the backend threshold is kept above the widest speculative verify pass and batched decode.
-	 */
-	bool        fast_prefill       = false;
-
-	/* HIP paths */
-	std::string hip_lib_path;
-	std::string hsaco_path;
-	/*
-	 * CUDA Graph decode capture and runtime options (applied to single-cuda backends).
-	 * `false` (--no-cuda-graph) disables capture for this engine; CINDER_NO_CUDA_GRAPH=1
-	 * disables capture for every CUDA backend created in the process.
-	 */
-	float       cuda_vram_budget_gb = 0.0f; /* CUDA VRAM cap (GB) for KV pool sizing; 0 = auto (87.5% of reported VRAM, 21.0 if unreported) */
-	bool        enable_cuda_graph   = true;
-	std::string cuda_lib_path;
-	std::string cubin_path;
-	/* Optional explicit Jinja2 chat template file (--chat-template-file). */
-	std::string chat_template_file;
-	/* Startup runtime LoRA adapters (--lora [<name>=]<path>[:<scale>]). */
-	std::vector<LoraSpec> loras;
-
-	/* Per-host / per-model calibration (--calibration / --no-calibration). */
-	std::string calibration_path;
-	bool no_calibration = false;
-	CalibrationExplicitFlags explicit_flags{};
-	CalibratedEngineOverrides calibrated{};
-};
-
 struct LoraRequestItem {
 	std::string name;
 	float scale = 1.0f;
@@ -328,19 +94,6 @@ struct LoadedLoraInfo {
 	size_t memory_bytes = 0u;
 	bool draining = false;
 };
-
-/*
- * Rows of the largest verify pass one speculative round can run: the anchor plus the neural drafts, or a prompt-copy
- * continuation up to hybrid_draft.max_verify_window (MTP, DFlash2 and EAGLE-3; an external draft model verifies
- * exactly its own drafts). Sizes the recurrent history ring, the draft / verify scratch and the VRAM estimates.
- */
-inline uint32_t spec_max_verify_rows(const EngineOptions &o)
-{
-	const bool hybrid = o.hybrid_draft.enable_prompt_copy &&
-	                    (o.draft_mode == DraftMode::Mtp || o.draft_mode == DraftMode::DFlash2 ||
-	                     o.draft_mode == DraftMode::Eagle3);
-	return std::max<uint32_t>(o.draft_tokens, hybrid ? o.hybrid_draft.max_verify_window : 0u) + 1u;
-}
 
 /*
  * Log-probability of one sampled token. It is the log-softmax of the very logits row the token was
@@ -538,7 +291,7 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
  *   2. auto_prefill_chunk_ceiling(): the largest chunk worth trying on it for the model;
  *   3. fit_auto_prefill_chunk(): the largest power of two up to the ceiling whose activation scratch beyond the
  *      default chunk's fits a quarter of the device's free memory (`headroom_bytes`);
- *   4. once the model is loaded, clamp_auto_prefill_chunk() to ComputeBackend::max_grouped_moe_prefill_tokens().
+ *   4. once the model is loaded, clamp_auto_prefill_chunk() to MoeCacheCapability::max_grouped_moe_prefill_tokens().
  */
 enum class AutoChunkDevice : uint32_t { None = 0, Hip, Metal };
 
@@ -562,17 +315,6 @@ uint32_t        clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_to
  */
 uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg, const EngineOptions &opts,
                                      bool experts_only, bool has_head, uint32_t ctx_len);
-
-/* Auto-placement resolvers (exposed for unit testing). */
-uint32_t resolve_split_layer(const ModelStore &store,
-			     const ModelConfig &cfg,
-			     const EngineOptions &opts);
-uint32_t resolve_prefill_accel_split_layer(const ModelStore &store, const ModelConfig &cfg,
-                                           const EngineOptions &opts,
-                                           uint64_t prefill_budget_bytes);
-uint32_t resolve_hip_experts(const ModelStore &store,
-			     const ModelConfig &cfg,
-			     const EngineOptions &opts);
 
 /* Prefill progress: tokens of the prompt processed so far (cached ones included), the prompt size and the cached part. */
 using PrefillProgressCallback = std::function<void(uint32_t processed_tokens, uint32_t total_tokens,
@@ -841,6 +583,14 @@ public:
 	int                submit_batch_request(BatchSubmitItem item);
 	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
 	const std::string &fit_reason() const { return fit_reason_; }
+	uint32_t resolved_split_layer() const
+	{
+		return resolved_split_layer_;
+	}
+	uint32_t resolved_hip_experts() const
+	{
+		return resolved_hip_experts_;
+	}
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus           batch_status() const;
 	std::vector<BatchSlotStatus> list_slot_statuses() const;
@@ -855,10 +605,25 @@ public:
 	KvSwapStats kv_swap_stats() const;
 	MoeCacheStats moe_cache_stats() const;
 	LayerSplitPipeStats layer_split_pipe_stats() const;
-	/* Unit-testing hooks for multi-slot speculative verification & hold-cost curves. */
+	/* Unit-testing hooks for multi-slot speculative verification, hold-cost curves & fault injection. */
 	void debug_set_force_verify_batched_enotsup(bool enable);
 	bool debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
 	                           uint32_t *out_current_k = nullptr) const;
+	bool debug_kv_block_bounds(uint32_t &out_total, uint32_t &out_max,
+	                           uint32_t &out_avail) const;
+	std::unique_ptr<ComputeBackend>
+	debug_swap_primary_backend(std::unique_ptr<ComputeBackend> be);
+	std::unique_ptr<ComputeBackend>
+	debug_swap_secondary_backend(std::unique_ptr<ComputeBackend> be);
+
+	MetalRuntime *ensure_snac_metal_rt(std::string *err = nullptr)
+	{
+		return ensure_metal_rt_for(snac_metal_rt_, "cinder-snac", err);
+	}
+	HipRuntime *ensure_snac_hip_rt(std::string *err = nullptr)
+	{
+		return ensure_hip_rt_for(snac_hip_rt_, err);
+	}
 
 private:
 	struct ExecState;
@@ -876,21 +641,29 @@ private:
 	std::unique_ptr<KvSwapStore> kv_swap_store_;
 	std::unique_ptr<ExecState>   exec_;
 
+	macrdna_metal_ctx_t *mctx_ = nullptr;
+	bool mctx_owned_ = false;
+
 	VisionConfig                      vision_cfg_;
+	std::unique_ptr<MetalRuntime> vision_metal_rt_;
+	std::unique_ptr<HipRuntime> vision_hip_rt_;
 	std::unique_ptr<VisionBackend>    vision_backend_;
 	std::array<uint8_t, 16>           vision_model_fp_{};
 	std::unique_ptr<VisionEmbedCache> vision_embed_cache_;
 	std::mutex                        vision_encode_mu_; /* serializes ViT encodes across submitting threads */
 	int prepare_vision_request(BatchSubmitItem &item, std::string *err);
 
+	std::unique_ptr<MetalRuntime> audio_vlm_metal_rt_;
+	std::unique_ptr<HipRuntime> audio_vlm_hip_rt_;
 	std::unique_ptr<AudioVlmBackend> audio_vlm_backend_;
+	std::unique_ptr<MetalRuntime> snac_metal_rt_;
+	std::unique_ptr<HipRuntime> snac_hip_rt_;
 	std::unique_ptr<AudioEmbedCache> audio_embed_cache_;
 	std::mutex audio_encode_mu_; /* serializes AudioVlm encodes across submitting threads */
 	int prepare_audio_vlm_request(BatchSubmitItem &item, std::string *err);
 	bool                        shared_zero_copy_ = false;
 	uint32_t                    effective_slots_  = 1u;
 
-	macrdna_metal_ctx_t  *mctx_      = nullptr;
 	macrdna_metal_buf_t  *shared_    = nullptr;
 	macrdna_metal_ring_t *ring_      = nullptr;
 
@@ -901,9 +674,9 @@ private:
 	 * MTP block (or the DFlash2 / EAGLE-3 sidecar), secondary_ stays null and the draft side runs through draft_backend().
 	 */
 	bool                            same_gpu_spec_ = false;
-	std::vector<uint32_t>           dflash2_tap_layers_; /* target_layer_ids of the DFlash2 checkpoint (tap capture) */
-	std::vector<uint32_t>
-		eagle3_tap_layers_; /* resolved target tap layer IDs for EAGLE-3 (tap capture) */
+	std::vector<uint32_t> sidecar_tap_layers_; /* target tap layer IDs for DFlash2 / EAGLE-3 */
+	std::unique_ptr<SpecDrafter>
+		spec_drafter_; /* unified speculative drafter (ExecMode::Speculative) */
 	SpecHoldCostCurve               spec_hold_cost_curve_{}; /* shared empirical verify/draft cost curve */
 
 	mutable std::mutex              kv_stats_mu_;
@@ -952,9 +725,31 @@ private:
 	size_t   expert_out_offset_           = 0;
 	size_t   prefill_decode_slot_stride_  = 0;
 
+	int ensure_metal_ctx(std::string *err);
+	MetalRuntime *ensure_metal_rt_for(std::unique_ptr<MetalRuntime> &slot,
+	                                  const char *residency_label, std::string *err = nullptr);
+	HipRuntime *ensure_hip_rt_for(std::unique_ptr<HipRuntime> &slot,
+	                              std::string *err = nullptr);
+	MetalRuntime *ensure_vision_metal_rt(std::string *err = nullptr)
+	{
+		return ensure_metal_rt_for(vision_metal_rt_, "cinder-vision", err);
+	}
+	HipRuntime *ensure_vision_hip_rt(std::string *err = nullptr)
+	{
+		return ensure_hip_rt_for(vision_hip_rt_, err);
+	}
+	MetalRuntime *ensure_audio_vlm_metal_rt(std::string *err = nullptr)
+	{
+		return ensure_metal_rt_for(audio_vlm_metal_rt_, "cinder-audio-vlm", err);
+	}
+	HipRuntime *ensure_audio_vlm_hip_rt(std::string *err = nullptr)
+	{
+		return ensure_hip_rt_for(audio_vlm_hip_rt_, err);
+	}
 	std::unique_ptr<ComputeBackend> make_backend(GpuChoice choice, std::string *err);
 	ComputeBackend *draft_backend() const { return secondary_ ? secondary_.get() : primary_.get(); }
 	void sync_backends();
+	void rebuild_spec_drafter();
 	int alloc_shared_arena(size_t arena_bytes,
 			       uint32_t slot_count,
 			       size_t slot_stride,

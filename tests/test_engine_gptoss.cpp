@@ -492,7 +492,8 @@ void test_gptoss_loaders_manifest_tokenizer_fit()
 		const uint64_t row_b = 8ull * (128ull + 128ull);
 		CHECK(fp.kv_bytes_per_token == 12ull * row_b,
 		      "gpt-oss-20b charges kv_bytes_per_token only for 12 full layers");
-		const uint64_t rblks = KvBlockPool::swa_ring_blocks_for(128u, 131072u, 512u);
+		const uint64_t rblks =
+			KvBlockPool::swa_ring_blocks_for(128u, 131072u, kDefaultPrefillChunk);
 		CHECK(fp.recurrent_state_per_slot == 12ull * rblks * kKvBlockSize * row_b,
 		      "gpt-oss-20b bounds 12 SWA layers in recurrent_state_per_slot");
 		CHECK(fp.routed_expert_bytes == ds.fake_bias.nbytes,

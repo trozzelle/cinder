@@ -27,8 +27,9 @@ struct mock_cuda_launch_record {
 struct mock_cuda_state {
 	int                fail_init;
 	int                device_count;
-	int                fail_set_device;
-	int                cc_major;
+	int fail_set_device;
+	int fail_ctx_set_current;
+	int cc_major;
 	int                cc_minor;
 	int                fail_get_cc;
 	unsigned long long total_vram_bytes;
@@ -59,6 +60,8 @@ struct mock_cuda_state {
 	int    event_record_count;
 	int    event_sync_count;
 	int    pending_async_ops;
+	int primary_ctx_retain_count;
+	int primary_ctx_release_count;
 
 	int capture_begin_calls;
 	int capture_active;

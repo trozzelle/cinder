@@ -23,6 +23,7 @@
 #define CINDER_CLI_DEVICE_POOL_H
 
 #include "cli/cinder_paths.h"
+#include "calibration.h"
 #include "cli/cinder_router_config.h"
 #include "model_fit.h"
 
@@ -183,6 +184,10 @@ public:
 	const std::string &model_id() const { return model_id_; }
 	uint16_t port() const { return port_; }
 	pid_t pid() const { return pid_; }
+	uint64_t generation() const
+	{
+		return generation_;
+	}
 	/* Bearer token the child expects (never expose it to clients). */
 	const std::string &child_token() const { return child_token_; }
 
@@ -242,7 +247,7 @@ struct SlotStatus {
 
 struct DeviceStatusSnapshot {
 	std::string id;
-	FitGpuChoice kind = FitGpuChoice::Metal;
+	GpuChoice kind = GpuChoice::Metal;
 	uint32_t device_index = 0u;
 	std::string name;
 	std::string socket_path;
@@ -318,10 +323,13 @@ public:
 
 	/*
 	 * Per-request keep_alive override for a loaded slot: < 0 stay loaded indefinitely, 0 unload as soon as
-	 * idle (immediately when already idle), > 0 idle TTL in seconds counted from now. No-op (0) for pinned,
-	 * Unloaded and Unloading slots. -ENOENT for an unknown model.
+	 * idle (immediately when already idle), > 0 idle TTL in seconds counted from now. No-op (0) for pinned
+	 * or non-Ready slots (Unloaded, Loading, Unloading). When `expected_generation != 0`, also requires
+	 * `slot.gen == expected_generation` so stale leases cannot overwrite or reap a replacement child.
+	 * Returns -ENOENT for an unknown model.
 	 */
-	int set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec);
+	int set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec,
+	                        uint64_t expected_generation = 0u);
 
 	/*
 	 * Run reap_idle_now() on a background thread every `interval_ms` (the design calls for 5 s).
@@ -371,6 +379,9 @@ private:
 	uint32_t default_idle_ttl_sec_ = 0u;
 	float calibrated_hip_split_ratio_ = 0.0f;
 	FitCalibrationHint calibrated_fit_hint_{};
+	bool has_calibration_profile_ = false;
+	CalibrationProfile calibration_profile_{};
+	CalibrationMatchResult calibration_match_{};
 	std::vector<std::unique_ptr<Slot>> slots_;
 	std::map<std::string, Slot *>      by_id_;
 	uint64_t                evictions_total_       = 0u;

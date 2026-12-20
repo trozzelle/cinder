@@ -37,6 +37,7 @@
 #include "quant_format.h"
 #include "scheduler.h"
 #include "tokenizer.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -51,6 +52,7 @@
 #include <vector>
 
 using namespace cinder;
+using namespace cinder::test_fixtures;
 namespace fs = std::filesystem;
 
 namespace
@@ -67,58 +69,6 @@ void check_impl(bool cond, const std::string &msg, const char *file, int line)
 }
 
 #define CHECK(cond, msg) check_impl((cond), (msg), __FILE__, __LINE__)
-
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const char *tag)
-	{
-		static uint64_t seq = 0u;
-		path = fs::temp_directory_path() /
-		       ("cinder_llama4_" + std::string(tag) + "_" + std::to_string(::getpid()) +
-		        "_" + std::to_string(seq++));
-		fs::remove_all(path);
-		fs::create_directories(path);
-	}
-	~TempDir()
-	{
-		std::error_code ec;
-		fs::remove_all(path, ec);
-	}
-};
-
-std::vector<float> det_weights(size_t n, uint32_t seed, float scale = 0.15f)
-{
-	std::vector<float> out(n);
-	uint64_t st = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(seed) << 17);
-	for (size_t i = 0u; i < n; i++) {
-		st ^= st >> 12;
-		st ^= st << 25;
-		st ^= st >> 27;
-		const uint64_t r = st * 2685821657736338717ULL;
-		const float u = static_cast<float>((r >> 40) & 0xFFFFFFu) / 16777216.0f;
-		out[i] = (u * 2.0f - 1.0f) * scale;
-	}
-	return out;
-}
-
-float max_abs_diff(const std::vector<float> &a, const std::vector<float> &b)
-{
-	if (a.size() != b.size())
-		return 1e9f;
-	float m = 0.0f;
-	for (size_t i = 0u; i < a.size(); i++)
-		m = std::max(m, std::fabs(a[i] - b[i]));
-	return m;
-}
-
-bool write_text_file(const fs::path &p, const std::string &text)
-{
-	std::ofstream f(p, std::ios::binary);
-	if (!f)
-		return false;
-	f.write(text.data(), static_cast<std::streamsize>(text.size()));
-	return static_cast<bool>(f);
-}
 
 /* Minimal GGUF v3 writer (F32 tensors). */
 class MiniGgufWriter
@@ -253,54 +203,6 @@ private:
 	std::vector<Kv> kvs_;
 	std::vector<Tensor> tensors_;
 };
-
-struct SfTensor {
-	std::string name;
-	std::string dtype;
-	std::vector<uint64_t> shape;
-	std::vector<uint8_t> bytes;
-};
-
-void sf_add_f32(std::vector<SfTensor> &v, const std::string &name,
-                const std::vector<uint64_t> &shape, const std::vector<float> &vals)
-{
-	SfTensor t{name, "F32", shape, std::vector<uint8_t>(vals.size() * sizeof(float))};
-	std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
-	v.push_back(std::move(t));
-}
-
-bool write_safetensors(const fs::path &path, const std::vector<SfTensor> &ts)
-{
-	JsonValue hdr = JsonValue::make_object();
-	uint64_t off = 0u;
-	for (const auto &t : ts) {
-		JsonValue e = JsonValue::make_object();
-		e["dtype"] = t.dtype;
-		JsonValue sh = JsonValue::make_array();
-		for (uint64_t d : t.shape)
-			sh.push_back(static_cast<int64_t>(d));
-		e["shape"] = std::move(sh);
-		JsonValue offs = JsonValue::make_array();
-		offs.push_back(static_cast<int64_t>(off));
-		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
-		e["data_offsets"] = std::move(offs);
-		hdr[t.name] = std::move(e);
-		off += t.bytes.size();
-	}
-	std::string hs = json_stringify(hdr);
-	while ((hs.size() % 8u) != 0u)
-		hs.push_back(' ');
-	std::ofstream f(path, std::ios::binary);
-	if (!f)
-		return false;
-	const uint64_t hlen = hs.size();
-	f.write(reinterpret_cast<const char *>(&hlen), 8);
-	f.write(hs.data(), static_cast<std::streamsize>(hs.size()));
-	for (const auto &t : ts)
-		f.write(reinterpret_cast<const char *>(t.bytes.data()),
-		        static_cast<std::streamsize>(t.bytes.size()));
-	return static_cast<bool>(f);
-}
 
 void write_llama4_tokenizer_json(const fs::path &dir, uint32_t vocab_size)
 {
@@ -650,10 +552,11 @@ void test_llama4_loaders_validation_tokenizer()
 		write_llama4_tokenizer_json(td.path, 32u);
 		std::vector<SfTensor> ts;
 		/* Transposed HF BF16 shape [E=4, d_model=64, 2*d_ff_exp=48] */
-		sf_add_f32(ts, "model.layers.0.feed_forward.experts.gate_up_proj", {4u, 64u, 48u},
+		add_f32_st(ts, "model.layers.0.feed_forward.experts.gate_up_proj", {4u, 64u, 48u},
 		           std::vector<float>(4u * 64u * 48u, 0.0f));
-		CHECK(write_safetensors(td.path / "model.safetensors", ts),
-		      "write transposed safetensors");
+		bool ok = false;
+		(void)write_safetensors_file(td.path / "model.safetensors", ts, &ok);
+		CHECK(ok, "write transposed safetensors");
 		std::unique_ptr<ModelStore> store;
 		std::string err;
 		const int rc = open_model_store(td.path.string(), store, &err);
@@ -932,63 +835,65 @@ struct SynthLlama4 {
 		const uint64_t kvdim = static_cast<uint64_t>(n_kv_heads) * head_dim;
 
 		std::vector<SfTensor> ts;
-		sf_add_f32(ts, pfx + "embed_tokens.weight", {vocab, d_model}, emb);
-		sf_add_f32(ts, pfx + "norm.weight", {d_model}, out_norm);
-		sf_add_f32(ts, head_key, {vocab, d_model}, lm_head);
+		add_f32_st(ts, pfx + "embed_tokens.weight", {vocab, d_model}, emb);
+		add_f32_st(ts, pfx + "norm.weight", {d_model}, out_norm);
+		add_f32_st(ts, head_key, {vocab, d_model}, lm_head);
 		if (include_vision_keys) {
 			/* Dummy multimodal keys that must be ignored cleanly for text-only loading. */
-			sf_add_f32(ts, "vision_model.patch_embedding.weight", {16u, 16u},
+			add_f32_st(ts, "vision_model.patch_embedding.weight", {16u, 16u},
 			           std::vector<float>(256u, 0.0f));
-			sf_add_f32(ts, "multi_modal_projector.linear_1.weight", {d_model, 16u},
+			add_f32_st(ts, "multi_modal_projector.linear_1.weight", {d_model, 16u},
 			           std::vector<float>(static_cast<size_t>(d_model) * 16u, 0.0f));
 		}
 
 		for (uint32_t l = 0u; l < n_layers; l++) {
 			const Layer &lw = layers[l];
 			const std::string lp = pfx + "layers." + std::to_string(l) + ".";
-			sf_add_f32(ts, lp + "input_layernorm.weight", {d_model}, lw.attn_norm);
-			sf_add_f32(ts, lp + "post_attention_layernorm.weight", {d_model},
+			add_f32_st(ts, lp + "input_layernorm.weight", {d_model}, lw.attn_norm);
+			add_f32_st(ts, lp + "post_attention_layernorm.weight", {d_model},
 			           lw.ffn_norm);
-			sf_add_f32(ts, lp + "self_attn.q_proj.weight", {qdim, d_model}, lw.wq);
-			sf_add_f32(ts, lp + "self_attn.k_proj.weight", {kvdim, d_model}, lw.wk);
-			sf_add_f32(ts, lp + "self_attn.v_proj.weight", {kvdim, d_model}, lw.wv);
-			sf_add_f32(ts, lp + "self_attn.o_proj.weight", {d_model, qdim}, lw.wo);
+			add_f32_st(ts, lp + "self_attn.q_proj.weight", {qdim, d_model}, lw.wq);
+			add_f32_st(ts, lp + "self_attn.k_proj.weight", {kvdim, d_model}, lw.wk);
+			add_f32_st(ts, lp + "self_attn.v_proj.weight", {kvdim, d_model}, lw.wv);
+			add_f32_st(ts, lp + "self_attn.o_proj.weight", {d_model, qdim}, lw.wo);
 			if (!lw.is_moe) {
-				sf_add_f32(ts, lp + "feed_forward.gate_proj.weight",
+				add_f32_st(ts, lp + "feed_forward.gate_proj.weight",
 				           {d_ff_dense, d_model}, lw.fg);
-				sf_add_f32(ts, lp + "feed_forward.up_proj.weight",
+				add_f32_st(ts, lp + "feed_forward.up_proj.weight",
 				           {d_ff_dense, d_model}, lw.fu);
-				sf_add_f32(ts, lp + "feed_forward.down_proj.weight",
+				add_f32_st(ts, lp + "feed_forward.down_proj.weight",
 				           {d_model, d_ff_dense}, lw.fd);
 			} else {
-				sf_add_f32(ts, lp + "feed_forward.router.weight",
+				add_f32_st(ts, lp + "feed_forward.router.weight",
 				           {n_experts, d_model}, lw.router_w);
 				if (use_switch_mlp) {
-					sf_add_f32(ts,
+					add_f32_st(ts,
 					           lp + "feed_forward.switch_mlp.gate_proj.weight",
 					           {n_experts, d_ff_exp, d_model}, lw.gate_w);
-					sf_add_f32(ts,
+					add_f32_st(ts,
 					           lp + "feed_forward.switch_mlp.up_proj.weight",
 					           {n_experts, d_ff_exp, d_model}, lw.up_w);
-					sf_add_f32(ts,
+					add_f32_st(ts,
 					           lp + "feed_forward.switch_mlp.down_proj.weight",
 					           {n_experts, d_model, d_ff_exp}, lw.down_w);
 				} else {
 					const auto gu = make_fused_gate_up_exps(lw);
-					sf_add_f32(ts, lp + "feed_forward.experts.gate_up_proj",
+					add_f32_st(ts, lp + "feed_forward.experts.gate_up_proj",
 					           {n_experts, 2u * d_ff_exp, d_model}, gu);
-					sf_add_f32(ts, lp + "feed_forward.experts.down_proj",
+					add_f32_st(ts, lp + "feed_forward.experts.down_proj",
 					           {n_experts, d_model, d_ff_exp}, lw.down_w);
 				}
-				sf_add_f32(ts, lp + "feed_forward.shared_expert.gate_proj.weight",
+				add_f32_st(ts, lp + "feed_forward.shared_expert.gate_proj.weight",
 				           {d_ff_exp, d_model}, lw.sh_gate);
-				sf_add_f32(ts, lp + "feed_forward.shared_expert.up_proj.weight",
+				add_f32_st(ts, lp + "feed_forward.shared_expert.up_proj.weight",
 				           {d_ff_exp, d_model}, lw.sh_up);
-				sf_add_f32(ts, lp + "feed_forward.shared_expert.down_proj.weight",
+				add_f32_st(ts, lp + "feed_forward.shared_expert.down_proj.weight",
 				           {d_model, d_ff_exp}, lw.sh_down);
 			}
 		}
-		return write_safetensors(dir / "model.safetensors", ts);
+		bool ok = false;
+		(void)write_safetensors_file(dir / "model.safetensors", ts, &ok);
+		return ok;
 	}
 };
 

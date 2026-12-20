@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 namespace cinder {
 
@@ -138,6 +139,31 @@ struct HipQuantLaunchCtx {
 			     unsigned int bx, unsigned int by, unsigned int bz,
 			     unsigned int shared_bytes,
 			     void **params) = nullptr;
+
+	template <typename... Args>
+	int launch3d(hipFunction_t fn, unsigned int gx, unsigned int gy, unsigned int gz,
+	             unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared_bytes,
+	             Args... args) const
+	{
+		if constexpr (sizeof...(Args) == 0) {
+			return launch_kernel(ctx, fn, gx, gy, gz, bx, by, bz, shared_bytes,
+			                     nullptr);
+		} else {
+			static_assert((std::is_trivially_copyable_v<std::remove_cv_t<Args>> && ...),
+			              "HIP kernel arguments must be trivially copyable");
+			static_assert((!std::is_null_pointer_v<std::remove_cv_t<Args>> && ...),
+			              "HIP kernel arguments must not be std::nullptr_t");
+			void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
+			return launch_kernel(ctx, fn, gx, gy, gz, bx, by, bz, shared_bytes, params);
+		}
+	}
+
+	template <typename... Args>
+	int launch(hipFunction_t fn, unsigned int gx, unsigned int gy, unsigned int bx,
+	           unsigned int shared_bytes, Args... args) const
+	{
+		return launch3d(fn, gx, gy, 1u, bx, 1u, 1u, shared_bytes, args...);
+	}
 };
 
 /* True when a forward of `tokens` rows takes the lossy INT8-activation (`_a8`) kernels. */

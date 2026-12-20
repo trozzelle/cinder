@@ -771,7 +771,8 @@ void test_model_fit_swa_accounting()
 	      "footprint pure SWA");
 	CHECK(fp_pure.kv_bytes_per_token == 0u, "pure SWA has 0 unbounded kv_bytes_per_token");
 	const uint64_t row_bytes = 8ull * (256ull + 256ull);
-	const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(4096u, 131072u, 512u);
+	const uint64_t exp_rblks =
+		KvBlockPool::swa_ring_blocks_for(4096u, 131072u, kDefaultPrefillChunk);
 	CHECK(fp_pure.recurrent_state_per_slot == 32ull * exp_rblks * kKvBlockSize * row_bytes,
 	      "pure SWA bounded ring bytes in recurrent_state_per_slot");
 
@@ -784,7 +785,8 @@ void test_model_fit_swa_accounting()
 	                                    fp_hyb) == 0,
 	      "footprint hybrid SWA");
 	CHECK(fp_hyb.kv_bytes_per_token == row_bytes, "5:1 hybrid charges 1 full layer per token");
-	const uint64_t exp_hyb_blks = KvBlockPool::swa_ring_blocks_for(1024u, 131072u, 512u);
+	const uint64_t exp_hyb_blks =
+		KvBlockPool::swa_ring_blocks_for(1024u, 131072u, kDefaultPrefillChunk);
 	CHECK(fp_hyb.recurrent_state_per_slot == 5ull * exp_hyb_blks * kKvBlockSize * row_bytes,
 	      "5:1 hybrid charges 5 SWA rings");
 }

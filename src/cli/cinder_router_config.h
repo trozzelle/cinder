@@ -70,17 +70,11 @@ enum class RouterModelRole : uint8_t {
 bool parse_router_role(std::string_view s, RouterModelRole &out_role);
 const char *router_role_name(RouterModelRole role);
 
-/*
- * Parse canonical device ID: "metal" (index 0), "hip:<0..15>", or "cuda:<0..15>".
- * Returns false for any malformed or out-of-range string.
- */
-bool parse_canonical_device_id(std::string_view id, FitGpuChoice &out_kind, uint32_t &out_index);
-
 struct RouterDeviceConfig {
-	std::string id;                        /* canonical "<hip|cuda>:<0..15>", unique */
-	FitGpuChoice kind = FitGpuChoice::Hip; /* Hip or Cuda */
-	std::string socket;                    /* optional macrdnad socket (Hip only) */
-	std::optional<double> vram_budget_gb;  /* optional per-device VRAM cap (0 = auto) */
+	std::string id;                       /* canonical "<hip|cuda>:<0..15>", unique */
+	GpuChoice kind = GpuChoice::Hip;      /* Hip or Cuda */
+	std::string socket;                   /* optional macrdnad socket (Hip only) */
+	std::optional<double> vram_budget_gb; /* optional per-device VRAM cap (0 = auto) */
 	bool enabled = true;
 	int line = 0;
 };
@@ -131,10 +125,11 @@ struct RouterModelConfig {
 	std::optional<double> moe_cache_gb;       /* MoE hot expert cache cap in GB; 0 = auto */
 	std::optional<uint32_t> moe_cache_slots; /* Resident expert slots per MoE layer; 0 = auto */
 	std::string moe_cold_tier;               /* "" | auto | gpu-stream | cpu */
-	std::optional<FitGpuChoice> first_gpu;    /* explicit layer-split / expert-split only */
-	std::optional<FitGpuChoice> second_gpu;   /* (the pool reserves memory for exactly this layout) */
-	std::optional<FitGpuChoice> prefill_gpu;
-	std::optional<FitGpuChoice> decode_gpu;
+	std::optional<GpuChoice> first_gpu;      /* explicit layer-split / expert-split only */
+	std::optional<GpuChoice>
+		second_gpu; /* (the pool reserves memory for exactly this layout) */
+	std::optional<GpuChoice> prefill_gpu;
+	std::optional<GpuChoice> decode_gpu;
 	std::optional<uint32_t>
 		pd_min_prompt_tokens; /* prefill-decode / prefill-accel short-suffix bypass threshold */
 	std::string                 draft_model;      /* as written */

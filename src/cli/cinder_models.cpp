@@ -5,6 +5,8 @@
 #include "cli/cinder_models.h"
 #include "json.h"
 #include "cli/cinder_daemon_check.h"
+#include "engine_options.h"
+#include "hip_runtime.h"
 #include "model_fit.h"
 
 #include <algorithm>
@@ -931,6 +933,7 @@ void print_pull_usage()
 
 void print_models_usage()
 {
+	const std::string policy_list = join_canonical_names(canonical_auto_policy_names(), " | ");
 	std::printf("Usage: cinder models [list [--fit] [--auto-policy <p>] [--json] | path <id> | "
 	            "rm <id>] [--dir <path>]\n"
 	            "\n"
@@ -943,32 +946,35 @@ void print_models_usage()
 	            "Options:\n"
 	            "  --fit                  Inspect each model and show hardware fit & "
 	            "recommended mode\n"
-	            "  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only "
-	            "| prefill-first | cuda-first\n"
+	            "  --auto-policy <p>      %s\n"
 	            "  --dir <path>           Override local model cache directory\n"
-	            "  -h, --help             Show this help\n");
+	            "  -h, --help             Show this help\n",
+	            policy_list.c_str());
 }
 
 void print_info_usage()
 {
+	const std::string policy_list = join_canonical_names(canonical_auto_policy_names(), " | ");
+	const std::string mode_list =
+		join_canonical_names(canonical_exec_mode_names_with_auto(), "|");
+	const std::string kv_list = join_canonical_names(canonical_kv_type_names());
 	std::printf(
 		"Usage: cinder info <MODEL> [options]\n"
 		"\n"
 		"Inspect a local or cached model checkpoint and compute its hardware fit plan.\n"
 		"\n"
 		"Options:\n"
-		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only | "
-		"prefill-first | cuda-first\n"
-		"  --mode <mode>          Evaluate an explicit mode instead of auto placement\n"
+		"  --auto-policy <p>      %s\n"
+		"  --mode <mode>          Evaluate an explicit mode (%s)\n"
 		"  --context-len <N|auto> Context length (default: auto)\n"
 		"  --weights <mode>       Load-time ISQ: none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4 "
 		"(default: none)\n"
-		"  --kv-type <type>       KV cache format: f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3 "
-		"(default: f16)\n"
+		"  --kv-type <type>       KV cache format: %s (default: f16)\n"
 		"  --max-batch-size <N>   Concurrent batch slots (default: 4)\n"
 		"  --dir <path>           Override local model cache directory\n"
 		"  --json                 Output machine-readable JSON\n"
-		"  -h, --help             Show this help\n");
+		"  -h, --help             Show this help\n",
+		policy_list.c_str(), mode_list.c_str(), kv_list.c_str());
 }
 
 cinder::HardwareProfile probe_cli_hardware(bool skip_egpu, cinder::AutoPolicy policy)
@@ -996,14 +1002,13 @@ cinder::HardwareProfile probe_cli_hardware(bool skip_egpu, cinder::AutoPolicy po
 	cinder::HardwareProfile hw =
 		cinder::detect_host_hardware_profile(hip_avail, hip_total, hip_free, hip_dart);
 	if (!skip_egpu) {
-		cinder::normalize_hardware_profile(hw);
 		std::vector<cinder::ExternalGpuInfo> cuda_devs;
 		if (cinder::probe_cuda_devices(cuda_devs) == 0) {
 			for (auto &cd : cuda_devs)
 				hw.external_gpus.push_back(std::move(cd));
 		}
-		cinder::enforce_single_egpu_gate(hw, policy, false);
 	}
+	cinder::enforce_single_egpu_gate(hw, policy, false);
 	return hw;
 }
 
@@ -2106,10 +2111,11 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 			show_fit = true;
 		} else if (a == "--auto-policy") {
 			if (i + 1u >= args.size() || !cinder::parse_auto_policy(args[i + 1u], policy)) {
+				const std::string policy_list =
+					join_canonical_names(canonical_auto_policy_names());
 				std::fprintf(stderr,
-				             "cinder models: invalid --auto-policy (expected "
-				             "hip-first|metal-first|unified-first|metal-only|"
-				             "prefill-first|cuda-first)\n");
+				             "cinder models: invalid --auto-policy (expected %s)\n",
+				             policy_list.c_str());
 				return 2;
 			}
 			++i;
@@ -2293,25 +2299,6 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 	if (const char *ep = std::getenv("CINDER_AUTO_POLICY"); ep && ep[0] != '\0')
 		(void)cinder::parse_auto_policy(ep, freq.policy);
 
-	auto parse_fit_mode = [](std::string_view s, cinder::FitExecMode &out) -> bool {
-		if (s == "single-cpu" || s == "cpu")     { out = cinder::FitExecMode::SingleCpu; return true; }
-		if (s == "single-metal" || s == "metal") { out = cinder::FitExecMode::SingleMetal; return true; }
-		if (s == "single-hip" || s == "hip")     { out = cinder::FitExecMode::SingleHip; return true; }
-		if (s == "single-cuda" || s == "cuda") {
-			out = cinder::FitExecMode::SingleCuda;
-			return true;
-		}
-		if (s == "layer-split")                  { out = cinder::FitExecMode::LayerSplit; return true; }
-		if (s == "expert-split")                 { out = cinder::FitExecMode::ExpertSplit; return true; }
-		if (s == "speculative")                  { out = cinder::FitExecMode::Speculative; return true; }
-		if (s == "prefill-decode")               { out = cinder::FitExecMode::PrefillDecode; return true; }
-		if (s == "prefill-accel") {
-			out = cinder::FitExecMode::PrefillAccel;
-			return true;
-		}
-		return false;
-	};
-
 	for (size_t i = 0u; i < args.size(); ++i) {
 		const std::string &a = args[i];
 		if (a == "-h" || a == "--help") {
@@ -2330,10 +2317,14 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 			const std::string &m = args[++i];
 			if (m == "auto") {
 				freq.mode_explicit = false;
-			} else if (parse_fit_mode(m, freq.explicit_mode)) {
+			} else if (cinder::parse_exec_mode(m, freq.explicit_mode)) {
 				freq.mode_explicit = true;
 			} else {
-				std::fprintf(stderr, "cinder info: invalid --mode '%s'\n", m.c_str());
+				const std::string mode_list =
+					join_canonical_names(canonical_exec_mode_names_with_auto());
+				std::fprintf(stderr,
+				             "cinder info: invalid --mode '%s' (expected %s)\n",
+				             m.c_str(), mode_list.c_str());
 				return 2;
 			}
 		} else if (a == "--context-len" && i + 1u < args.size()) {
@@ -2361,15 +2352,12 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		} else if (a == "--kv-type" && i + 1u < args.size()) {
 			const std::string &v = args[++i];
 			cinder::KvCacheType kv{};
-			if (v == "f16")                          kv = cinder::KvCacheType::F16;
-			else if (v == "bf16")                    kv = cinder::KvCacheType::BF16;
-			else if (v == "f8_e4m3" || v == "fp8")   kv = cinder::KvCacheType::F8_E4M3;
-			else if (v == "q8_0")                    kv = cinder::KvCacheType::Q8_0;
-			else if (v == "q4_0")                    kv = cinder::KvCacheType::Q4_0;
-			else if (v == "tq4")                     kv = cinder::KvCacheType::TQ4;
-			else if (v == "tq3")                     kv = cinder::KvCacheType::TQ3;
-			else {
-				std::fprintf(stderr, "cinder info: invalid --kv-type '%s'\n", v.c_str());
+			if (!cinder::parse_kv_cache_type(v, kv)) {
+				const std::string kv_list =
+					join_canonical_names(canonical_kv_type_names());
+				std::fprintf(stderr,
+				             "cinder info: invalid --kv-type '%s' (expected %s)\n",
+				             v.c_str(), kv_list.c_str());
 				return 2;
 			}
 			freq.kv_type_k = kv;

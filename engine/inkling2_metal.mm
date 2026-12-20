@@ -21,15 +21,15 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "artifact_paths.h"
 #include "backend.h"
 #include "ggml_dequant.h"
 #include "inkling2_model.h"
 #include "kernels/metal_params.h"
-#include "metal_ops_embedded.inc"
 #include "metal_quant_ops.h"
+#include "metal_runtime.h"
 #include "moe_grouping.h"
 #include "quant_format.h"
+#include "scope_capture.h"
 #include "scope_types.h"
 
 #include <algorithm>
@@ -65,12 +65,18 @@ constexpr uint32_t kInlineIdLimit = 1024u; /* token ids passed through setBytes 
 constexpr float    kMixNormEps    = 1e-6f;
 constexpr float    kRouterNormEps = 1e-20f;
 
-inline void release_buf(id<MTLBuffer> &buf)
+inline void release_rt_buf(MetalRuntime &rt, id<MTLBuffer> &buf)
 {
-	if (buf != nil) {
-		[buf release];
-		buf = nil;
+	rt.release_buffer(buf);
+}
+
+template <typename W> inline void release_rt_weight(MetalRuntime &rt, W &w)
+{
+	for (uint32_t p = 0u; p < kMaxWeightPlanes; ++p) {
+		if (w.bufs[p] != nil)
+			rt.residency().untrack(w.bufs[p]);
 	}
+	w.release();
 }
 
 inline void release_pso(id<MTLComputePipelineState> &pso)
@@ -99,149 +105,6 @@ inline uint32_t attention_split(uint32_t pairs)
 	if (pairs < 1024u)
 		return kAttnSimdgroups / 4u;
 	return 1u;
-}
-
-bool ends_with(const std::string &s, const char *suffix)
-{
-	const size_t n = std::strlen(suffix);
-	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
-}
-
-bool read_file_to_string(const std::string &path, std::string &out)
-{
-	std::ifstream ifs(path, std::ios::in | std::ios::binary);
-	if (!ifs.is_open())
-		return false;
-	std::ostringstream oss;
-	oss << ifs.rdbuf();
-	out = oss.str();
-	return !out.empty();
-}
-
-bool path_within_dir(const std::string &path, const std::string &root)
-{
-	if (root == "/")
-		return !path.empty() && path[0] == '/';
-	return path.size() > root.size() && path.compare(0u, root.size(), root) == 0 &&
-	       path[root.size()] == '/';
-}
-
-/*
- * Expands local `#include "x"` lines of a .metal source in place. Includes resolve relative to the including
- * file and must stay inside `root` (the directory of the top-level kernel file); cycles and nesting beyond
- * 16 levels are rejected. `active` holds the canonical files currently being expanded.
- */
-int expand_local_metal_includes(const std::string &src,
-				const std::string &canonical_file,
-				const std::string &root,
-				std::unordered_set<std::string> &active,
-				std::string &out,
-				uint32_t depth)
-{
-	if (depth >= 16u) {
-		std::fprintf(stderr, "Inkling2MetalBackend: local #include nesting depth exceeded in '%s'\n",
-			     canonical_file.c_str());
-		return -ELOOP;
-	}
-	const std::string dir = canonical_file.substr(0u, canonical_file.find_last_of('/') + 1u);
-	out.clear();
-	out.reserve(src.size());
-
-	size_t pos = 0u;
-	while (pos < src.size()) {
-		const size_t nl       = src.find('\n', pos);
-		const size_t line_end = (nl == std::string::npos) ? src.size() : nl;
-		const std::string line = src.substr(pos, line_end - pos);
-
-		size_t i = line.find_first_not_of(" \t");
-		bool inlined = false;
-		static constexpr char kInc[] = "#include";
-		if (i != std::string::npos && line.compare(i, sizeof(kInc) - 1u, kInc) == 0) {
-			size_t j = line.find_first_not_of(" \t", i + sizeof(kInc) - 1u);
-			if (j != std::string::npos && line[j] == '"') {
-				const size_t q_end = line.find('"', j + 1u);
-				if (q_end == std::string::npos) {
-					std::fprintf(stderr,
-						     "Inkling2MetalBackend: malformed #include directive in '%s'\n",
-						     canonical_file.c_str());
-					return -EINVAL;
-				}
-				const std::string rel = line.substr(j + 1u, q_end - j - 1u);
-				if (rel.empty() || rel[0] == '/') {
-					std::fprintf(stderr,
-						     "Inkling2MetalBackend: rejected empty or absolute #include \"%s\" in '%s'\n",
-						     rel.c_str(), canonical_file.c_str());
-					return -EACCES;
-				}
-				char resolved[PATH_MAX];
-				if (::realpath((dir + rel).c_str(), resolved) == nullptr) {
-					std::fprintf(stderr,
-						     "Inkling2MetalBackend: cannot resolve local #include \"%s\" from '%s'\n",
-						     rel.c_str(), canonical_file.c_str());
-					return -ENOENT;
-				}
-				const std::string canonical_inc(resolved);
-				if (!path_within_dir(canonical_inc, root)) {
-					std::fprintf(stderr,
-						     "Inkling2MetalBackend: local #include \"%s\" escapes kernel root '%s'\n",
-						     rel.c_str(), root.c_str());
-					return -EACCES;
-				}
-				if (active.count(canonical_inc) != 0u) {
-					std::fprintf(stderr,
-						     "Inkling2MetalBackend: cyclic local #include \"%s\" in '%s'\n",
-						     rel.c_str(), canonical_file.c_str());
-					return -ELOOP;
-				}
-				std::string inc_src;
-				if (!read_file_to_string(canonical_inc, inc_src)) {
-					std::fprintf(stderr,
-						     "Inkling2MetalBackend: failed reading local #include '%s'\n",
-						     canonical_inc.c_str());
-					return -ENOENT;
-				}
-				active.insert(canonical_inc);
-				std::string inc_expanded;
-				const int rc = expand_local_metal_includes(inc_src, canonical_inc, root, active,
-									   inc_expanded, depth + 1u);
-				active.erase(canonical_inc);
-				if (rc != 0)
-					return rc;
-				out.append(inc_expanded);
-				if (!out.empty() && out.back() != '\n')
-					out.push_back('\n');
-				inlined = true;
-			}
-		}
-		if (!inlined) {
-			out.append(line);
-			if (nl != std::string::npos)
-				out.push_back('\n');
-		}
-		if (nl == std::string::npos)
-			break;
-		pos = nl + 1u;
-	}
-	return 0;
-}
-
-int inline_local_metal_includes(const std::string &src, const std::string &source_path, std::string &out)
-{
-	char resolved[PATH_MAX];
-	if (::realpath(source_path.c_str(), resolved) == nullptr) {
-		std::fprintf(stderr, "Inkling2MetalBackend: cannot resolve kernel source path '%s'\n",
-			     source_path.c_str());
-		return -ENOENT;
-	}
-	const std::string canonical_src(resolved);
-	const size_t slash = canonical_src.find_last_of('/');
-	const std::string root = (slash == std::string::npos) ? std::string{}
-				 : (slash == 0u)              ? std::string("/")
-							      : canonical_src.substr(0u, slash);
-	if (root.empty())
-		return -EINVAL;
-	std::unordered_set<std::string> active{canonical_src};
-	return expand_local_metal_includes(src, canonical_src, root, active, out, 0u);
 }
 
 /* A byte window into a Metal buffer. */
@@ -315,25 +178,25 @@ struct LayerGpu {
 	id<MTLBuffer> msg_query       = nil;
 	std::vector<float> host_down_scale;
 
-	void release()
+	void release(MetalRuntime &rt)
 	{
 		MetalWeight *mats[] = {&wq, &wk, &wv, &wo, &wgate, &wrel, &wsink, &k_conv_proj,
 				       &v_conv_proj, &router};
 		for (MetalWeight *m : mats)
-			m->release();
+			release_rt_weight(rt, *m);
 		for (uint32_t c = 0u; c < kInkling2CtrlCount; c++) {
-			ctrl_down[c].release();
-			ctrl_gain[c].release();
-			ctrl_forget[c].release();
+			release_rt_weight(rt, ctrl_down[c]);
+			release_rt_weight(rt, ctrl_gain[c]);
+			release_rt_weight(rt, ctrl_forget[c]);
 		}
-		gate_up.release();
-		down.release();
+		release_rt_weight(rt, gate_up);
+		release_rt_weight(rt, down);
 		id<MTLBuffer> *bufs[] = {&in_norm_w, &q_clip, &rel_clip, &rel_bias, &k_conv, &v_conv,
 					 &attn_post_conv, &ffn_post_conv, &attn_res_query,
 					 &ffn_res_query, &ffn_norm, &router_bias, &gate_up_scale,
 					 &down_scale, &msg_query};
 		for (id<MTLBuffer> *b : bufs)
-			release_buf(*b);
+			release_rt_buf(rt, *b);
 		host_down_scale.clear();
 	}
 };
@@ -384,7 +247,7 @@ struct Scratch {
 	id<MTLBuffer> split_local_out    = nil; /* [cap][d] local/remote MoE partial output */
 	id<MTLBuffer> head_h             = nil; /* [cap][d] */
 
-	void release()
+	void release(MetalRuntime &rt)
 	{
 		id<MTLBuffer> *singles[] = {&hidden, &blk, &bank, &bank_out, &prelude_x,
 					    &in_buf, &mixed, &msgs, &ctrl_g, &q, &k, &v, &rel, &sink,
@@ -394,12 +257,12 @@ struct Scratch {
 					    &moe_tok_slot, &moe_tile_map, &moe_indirect, &moe_sorted_x,
 					    &split_ffn_in, &split_local_out, &head_h};
 		for (id<MTLBuffer> *b : singles)
-			release_buf(*b);
+			release_rt_buf(rt, *b);
 		for (uint32_t i = 0u; i < 3u; i++) {
-			release_buf(x[i]);
-			release_buf(ctrl_low[i]);
-			release_buf(ctrl_gain[i]);
-			release_buf(ctrl_forget[i]);
+			release_rt_buf(rt, x[i]);
+			release_rt_buf(rt, ctrl_low[i]);
+			release_rt_buf(rt, ctrl_gain[i]);
+			release_rt_buf(rt, ctrl_forget[i]);
 		}
 		cap                   = 0u;
 		moe_group_experts_cap = 0u;
@@ -426,7 +289,8 @@ struct Pass {
 	uint32_t row0 = 0u; /* first row of the hidden / final-block buffers this pass owns */
 };
 
-class Inkling2MetalBackend final : public ComputeBackend {
+class Inkling2MetalBackend final : public ComputeBackend, private ScopeCapability
+{
 public:
 	Inkling2MetalBackend() = default;
 
@@ -435,70 +299,32 @@ public:
 		(void)sync();
 		@autoreleasepool {
 			clear_state();
-			scratch_.release();
+			scratch_.release(rt_);
 			release_buf(logits_buf_);
 			release_buf(steer_staging_buf_);
 			steer_staging_cap_ = 0u;
 			clear_weights();
-			release_buf(dummy_buf_);
+			rt_.release_buffer(dummy_buf_);
 			release_pipelines();
-			if (library_ != nil) {
-				[library_ release];
-				library_ = nil;
-			}
-			if (metal4_library_ != nil) {
-				[metal4_library_ release];
-				metal4_library_ = nil;
-			}
-			if (queue_ != nil) {
-				[queue_ release];
-				queue_ = nil;
-			}
-			if (device_ != nil) {
-				[device_ release];
-				device_ = nil;
-			}
 		}
-		if (owns_mctx_ && mctx_) {
-			macrdna_metal_ctx_destroy(mctx_);
-			mctx_ = nullptr;
-		}
+		rt_.shutdown();
 	}
 
 	int init(macrdna_metal_ctx_t *mctx)
 	{
-		if (mctx) {
-			mctx_      = mctx;
-			owns_mctx_ = false;
-		} else {
-			const int rc = macrdna_metal_ctx_create(&mctx_);
-			if (rc != 0 || !mctx_)
-				return rc != 0 ? rc : -ENODEV;
-			owns_mctx_ = true;
-		}
+		MetalRuntimeConfig rcfg;
+		rcfg.borrowed_mctx = mctx;
+		rcfg.residency_label = "cinder-inkling2";
+		rcfg.load_metal4_library = true;
+		std::string rerr;
+		const int crc = rt_.init(rcfg, &rerr);
+		if (crc != 0)
+			return crc;
 
-		struct macrdna_metal_device_info dinfo;
-		std::memset(&dinfo, 0, sizeof(dinfo));
-		if (macrdna_metal_get_device_info(mctx_, &dinfo) == 0) {
-			recommended_working_set_bytes_ = dinfo.recommended_max_working_set_bytes;
-			max_buffer_length_             = dinfo.max_buffer_length;
-		}
-		if (dinfo.name[0] != '\0')
-			device_name_ = dinfo.name;
-		else
-			device_name_ = "Apple Silicon Metal";
-		device_name_ += " (Inkling 2)";
-
-		void *raw_dev   = macrdna_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
-		if (!raw_dev || !raw_queue)
-			return -ENODEV;
-
+		device_name_ = rt_.device_name() + " (Inkling 2)";
 		int rc = 0;
 		@autoreleasepool {
-			device_ = [static_cast<id<MTLDevice>>(raw_dev) retain];
-			queue_  = [static_cast<id<MTLCommandQueue>>(raw_queue) retain];
-			dummy_buf_ = [device_ newBufferWithLength:64u options:MTLResourceStorageModeShared];
+			dummy_buf_ = rt_.alloc_shared_buffer(64u);
 			if (dummy_buf_ == nil)
 				return -ENOMEM;
 			std::memset([dummy_buf_ contents], 0, 64u);
@@ -509,8 +335,19 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Metal; }
 	std::string device_name() const override { return device_name_; }
-	uint64_t recommended_working_set_bytes() const override { return recommended_working_set_bytes_; }
-	uint64_t max_buffer_length() const override { return max_buffer_length_; }
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
+	uint64_t recommended_working_set_bytes() const override
+	{
+		return rt_.recommended_max_working_set_bytes();
+	}
+	uint64_t max_buffer_length() const override
+	{
+		return rt_.max_buffer_length();
+	}
 
 	/*
 	 * Auto / Scalar / Wmma are always accepted. Mpp needs the Metal 4 companion library on an
@@ -525,9 +362,14 @@ public:
 			break;
 		case MatmulPath::Mpp:
 			if (!quant_reg_.has_metal4_mpp()) {
-				std::fprintf(stderr, "Inkling2MetalBackend: --matmul-path mpp unavailable: %s\n",
-					     metal4_status_.empty() ? "Metal 4 companion library not loaded"
-								    : metal4_status_.c_str());
+				const std::string &m4s = metal4_status_.empty()
+				                                 ? rt_.metal4_status()
+				                                 : metal4_status_;
+				std::fprintf(
+					stderr,
+					"Inkling2MetalBackend: --matmul-path mpp unavailable: %s\n",
+					m4s.empty() ? "Metal 4 companion library not loaded"
+						    : m4s.c_str());
 				return -ENOTSUP;
 			}
 			break;
@@ -590,7 +432,7 @@ public:
 		(void)sync();
 		@autoreleasepool {
 			clear_state();
-			scratch_.release();
+			scratch_.release(rt_);
 			release_buf(logits_buf_);
 			clear_weights();
 			cfg_          = cfg;
@@ -684,7 +526,7 @@ public:
 		max_slots_   = kv.max_slots;
 		max_seq_len_ = kv.max_seq_len;
 		/* The staged chunk rows follow the cache row format: rebuild the scratch on the next forward. */
-		scratch_.release();
+		scratch_.release(rt_);
 		n_hidden_ = 0u;
 		depth_.clear();
 		clear_split_state();
@@ -845,15 +687,18 @@ public:
 
 		const uint32_t d = cfg_.d_model;
 		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			rt_.residency().commit_if_dirty();
+			id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 			if (enc == nil)
 				return -ENOMEM;
 			id<MTLBuffer> ids_buf = nil;
 			if (n_tokens > kInlineIdLimit) {
-				ids_buf = [device_ newBufferWithBytes:token_ids
-							       length:static_cast<NSUInteger>(n_tokens) * sizeof(int32_t)
-							      options:MTLResourceStorageModeShared];
+				ids_buf = [rt_.device()
+					newBufferWithBytes:token_ids
+						    length:static_cast<NSUInteger>(n_tokens) *
+							   sizeof(int32_t)
+						   options:MTLResourceStorageModeShared];
 				if (ids_buf == nil) {
 					[enc endEncoding];
 					return -ENOMEM;
@@ -968,7 +813,8 @@ public:
 			return rc;
 
 		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			rt_.residency().commit_if_dirty();
+			id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 			if (enc == nil)
 				return -ENOMEM;
@@ -1011,7 +857,8 @@ public:
 
 		int rc = 0;
 		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			rt_.residency().commit_if_dirty();
+			id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 			if (enc == nil)
 				return -ENOMEM;
@@ -1099,7 +946,8 @@ public:
 				std::memcpy([in_buf contents],
 					    d_model_rows + static_cast<size_t>(row0) * d,
 					    f32_bytes(static_cast<size_t>(m) * d));
-				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				rt_.residency().commit_if_dirty();
+				id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 				if (enc == nil) {
 					rc = -ENOMEM;
@@ -1408,7 +1256,8 @@ public:
 		split_local_ready_ = false;
 		int rc = 0;
 		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			rt_.residency().commit_if_dirty();
+			id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 			if (enc == nil)
 				return -ENOMEM;
@@ -1487,7 +1336,8 @@ public:
 		}
 		int rc = 0;
 		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			rt_.residency().commit_if_dirty();
+			id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 			if (enc == nil)
 				return -ENOMEM;
@@ -1649,7 +1499,8 @@ public:
 					 nd, wire_f32);
 
 		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			rt_.residency().commit_if_dirty();
+			id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 			if (cb == nil)
 				return -ENOMEM;
 
@@ -1804,108 +1655,15 @@ private:
 
 	id<MTLComputePipelineState> make_pso(const char *fn_name)
 	{
-		NSString *name = [NSString stringWithUTF8String:fn_name];
-		id<MTLFunction> fn = [library_ newFunctionWithName:name];
-		if (fn == nil) {
-			std::fprintf(stderr, "Inkling2MetalBackend: kernel function '%s' not found\n", fn_name);
-			return nil;
-		}
-		NSError *err = nil;
-		id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithFunction:fn error:&err];
-		[fn release];
-		if (pso == nil) {
-			const char *desc = err != nil ? [[err localizedDescription] UTF8String] : "unknown error";
-			std::fprintf(stderr, "Inkling2MetalBackend: PSO '%s' failed: %s\n", fn_name, desc);
-		}
+		std::string pso_err;
+		id<MTLComputePipelineState> pso = rt_.new_pso(fn_name, &pso_err);
+		if (pso == nil)
+			std::fprintf(stderr, "Inkling2MetalBackend: %s\n", pso_err.c_str());
 		return pso;
-	}
-
-	int load_metallib_file(const std::string &path)
-	{
-		NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
-		NSURL *url = (ns_path != nil) ? [NSURL fileURLWithPath:ns_path] : nil;
-		if (url == nil)
-			return -EINVAL;
-		NSError *err = nil;
-		library_ = [device_ newLibraryWithURL:url error:&err];
-		if (library_ == nil) {
-			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
-						      : "metallib load failed";
-			std::fprintf(stderr, "Inkling2MetalBackend: loading %s failed: %s\n", path.c_str(), desc);
-			return -EINVAL;
-		}
-		return 0;
-	}
-
-	int compile_msl_source(const std::string &source, const std::string &label)
-	{
-		NSString *src = [[NSString alloc] initWithBytes:source.data()
-							 length:source.size()
-						       encoding:NSUTF8StringEncoding];
-		if (src == nil)
-			return -EINVAL;
-		NSError *err = nil;
-		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-		opts.languageVersion = MTLLanguageVersion3_1;
-		library_ = [device_ newLibraryWithSource:src options:opts error:&err];
-		[opts release];
-		[src release];
-		if (library_ == nil) {
-			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
-						      : "Metal library compile failed";
-			std::fprintf(stderr, "Inkling2MetalBackend: compiling %s failed:\n%s\n",
-				     label.c_str(), desc);
-			return -EINVAL;
-		}
-		return 0;
-	}
-
-	int compile_embedded_source()
-	{
-		return compile_msl_source(
-			std::string(reinterpret_cast<const char *>(kEmbeddedMetalOpsSource),
-				    sizeof(kEmbeddedMetalOpsSource) - 1u),
-			"<embedded metal_ops.metal>");
 	}
 
 	int compile_pipelines()
 	{
-		int rc = -ENOENT;
-		const char *env_path = std::getenv("CINDER_METAL_KERNELS_PATH");
-		if (env_path && env_path[0] != '\0') {
-			const std::string p(env_path);
-			if (ends_with(p, ".metallib")) {
-				rc = load_metallib_file(p);
-			} else {
-				std::string src;
-				if (!read_file_to_string(p, src)) {
-					std::fprintf(stderr,
-						     "Inkling2MetalBackend: failed reading CINDER_METAL_KERNELS_PATH '%s'\n",
-						     p.c_str());
-					return -ENOENT;
-				}
-				std::string expanded;
-				rc = inline_local_metal_includes(src, p, expanded);
-				if (rc == 0)
-					rc = compile_msl_source(expanded, p);
-			}
-			if (rc != 0)
-				return rc;
-		} else {
-			for (const auto &p : engine::metallib_candidates(engine::executable_dir(),
-									"metal_ops.metallib")) {
-				if (access(p.c_str(), R_OK) == 0 && load_metallib_file(p) == 0) {
-					rc = 0;
-					break;
-				}
-			}
-			if (rc != 0) {
-				rc = compile_embedded_source();
-				if (rc != 0)
-					return rc;
-			}
-		}
-
 		for (const auto &spec : pso_table()) {
 			this->*(spec.slot) = make_pso(spec.name);
 			if (this->*(spec.slot) == nil ||
@@ -1918,78 +1676,19 @@ private:
 			}
 		}
 
-		load_metal4_library();
-		rc = quant_reg_.init_pipelines(device_, library_, metal4_library_);
-		if (rc != 0 && metal4_library_ != nil) {
+		metal4_status_.clear();
+		int rc = quant_reg_.init_pipelines(rt_.device(), rt_.library(),
+		                                   rt_.metal4_library());
+		if (rc != 0 && rt_.metal4_library() != nil) {
 			/* A companion library that does not match this build must not disable the backend. */
 			metal4_status_ = "companion library rejected (incomplete or mismatched kernels)";
-			[metal4_library_ release];
-			metal4_library_ = nil;
-			rc = quant_reg_.init_pipelines(device_, library_, nil);
+			rc = quant_reg_.init_pipelines(rt_.device(), rt_.library(), nil);
 		}
 		if (rc != 0) {
 			release_pipelines();
 			return rc;
 		}
 		return 0;
-	}
-
-	/*
-	 * Optional Metal 4 companion library (metal4_ops.metallib, -std=metal4.0) with the
-	 * MetalPerformancePrimitives matmul2d kernels, same discovery order as the generic
-	 * Metal backend. A missing library is not an error: the registry falls back to
-	 * Metal 3.1 simdgroup_matrix kernels.
-	 */
-	void load_metal4_library()
-	{
-		metal4_library_ = nil;
-		metal4_status_.clear();
-#if defined(__MAC_26_0)
-		if (@available(macOS 26.0, *)) {
-			if (![device_ supportsFamily:MTLGPUFamilyApple10]) {
-				metal4_status_ = "GPU does not support MTLGPUFamilyApple10";
-				return;
-			}
-		} else {
-			metal4_status_ = "requires macOS 26 or newer";
-			return;
-		}
-#else
-		metal4_status_ = "built with macOS SDK older than 26.0";
-		return;
-#endif
-		/* An explicit CINDER_METAL4_METALLIB is the only candidate: a bad path is reported, never
-		 * silently replaced by a library found elsewhere. */
-		std::vector<std::string> candidates;
-		const char *env_path = std::getenv("CINDER_METAL4_METALLIB");
-		const bool explicit_path = env_path && env_path[0] != '\0';
-		if (explicit_path)
-			candidates.emplace_back(env_path);
-		else
-			candidates = engine::metallib_candidates(engine::executable_dir(),
-								 "metal4_ops.metallib");
-
-		for (const std::string &path : candidates) {
-			if (access(path.c_str(), R_OK) != 0) {
-				if (explicit_path)
-					metal4_status_ = "CINDER_METAL4_METALLIB '" + path + "' is not readable";
-				continue;
-			}
-			NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
-			NSURL *url = (ns_path != nil) ? [NSURL fileURLWithPath:ns_path] : nil;
-			if (url == nil)
-				continue;
-			NSError *err = nil;
-			id<MTLLibrary> lib = [device_ newLibraryWithURL:url error:&err];
-			if (lib != nil) {
-				metal4_library_ = lib;
-				return;
-			}
-			metal4_status_ = "loading " + path + " failed: " +
-					 (err != nil ? [[err localizedDescription] UTF8String] : "unknown error");
-		}
-		if (metal4_status_.empty())
-			metal4_status_ = "metal4_ops.metallib not found";
 	}
 
 	void release_pipelines()
@@ -2005,8 +1704,7 @@ private:
 
 	id<MTLBuffer> alloc_buf(size_t bytes)
 	{
-		return [device_ newBufferWithLength:static_cast<NSUInteger>(bytes > 0u ? bytes : 16u)
-					    options:MTLResourceStorageModeShared];
+		return rt_.alloc_shared_buffer(bytes > 0u ? bytes : 16u);
 	}
 
 	id<MTLBuffer> alloc_zero_buf(size_t bytes)
@@ -2021,9 +1719,7 @@ private:
 	{
 		if (!data || bytes == 0u)
 			return nil;
-		return [device_ newBufferWithBytes:data
-					    length:static_cast<NSUInteger>(bytes)
-					   options:MTLResourceStorageModeShared];
+		return rt_.alloc_shared_buffer(bytes, data);
 	}
 
 	void prune_completed_cbs()
@@ -2115,7 +1811,7 @@ private:
 	/* Matrix [K = dims[0], dims[1] rows]; `rows` (when non-zero) limits the rows computed. */
 	int upload_matrix(const TensorView &tv, MetalWeight &out, uint32_t rows = 0u)
 	{
-		out.release();
+		release_rt_weight(rt_, out);
 		if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
 		    tv.dims[1] > std::numeric_limits<uint32_t>::max())
@@ -2144,12 +1840,12 @@ private:
 			uint64_t total_bytes = 0u;
 			if (!pl.data || weight_plane_byte_span(pl, tv.dims[1], false, total_bytes) != 0 ||
 			    total_bytes == 0u || total_bytes > std::numeric_limits<size_t>::max()) {
-				out.release();
+				release_rt_weight(rt_, out);
 				return -EINVAL;
 			}
 			id<MTLBuffer> buf = upload_bytes(pl.data, static_cast<size_t>(total_bytes));
 			if (buf == nil) {
-				out.release();
+				release_rt_weight(rt_, out);
 				return -ENOMEM;
 			}
 			out.bufs[p]           = buf;
@@ -2162,7 +1858,7 @@ private:
 			out.tile_row_phase[p] = pl.tile_row_phase;
 		}
 		if (!quant_reg_.supports_weight(out)) {
-			out.release();
+			release_rt_weight(rt_, out);
 			return -ENOTSUP;
 		}
 		return 0;
@@ -2172,7 +1868,7 @@ private:
 	int upload_experts(const TensorView &tv, MetalExpertWeight &out,
 			   uint32_t exp_start, uint32_t exp_end)
 	{
-		out.release();
+		release_rt_weight(rt_, out);
 		if (exp_start == exp_end)
 			return 0;
 		if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u || tv.dims[2] == 0u ||
@@ -2212,12 +1908,12 @@ private:
 			    weight_plane_expert_slice_span(pl, tv.dims[1], exp_start, n_local, exp_stride,
 							   byte_off, slice_bytes) != 0 ||
 			    slice_bytes == 0u) {
-				out.release();
+				release_rt_weight(rt_, out);
 				return -EINVAL;
 			}
 			id<MTLBuffer> buf = upload_bytes(pl.data + byte_off, slice_bytes);
 			if (buf == nil) {
-				out.release();
+				release_rt_weight(rt_, out);
 				return -ENOMEM;
 			}
 			out.bufs[p]          = buf;
@@ -2230,7 +1926,7 @@ private:
 			out.expert_stride[p] = exp_stride;
 		}
 		if (!quant_reg_.supports_expert_weight(out)) {
-			out.release();
+			release_rt_weight(rt_, out);
 			return -ENOTSUP;
 		}
 		return 0;
@@ -2347,17 +2043,22 @@ private:
 		return rc;
 	}
 
+	void release_buf(id<MTLBuffer> &buf)
+	{
+		rt_.release_buffer(buf);
+	}
+
 	void clear_weights()
 	{
-		token_embd_.release();
-		lm_head_.release();
+		release_rt_weight(rt_, token_embd_);
+		release_rt_weight(rt_, lm_head_);
 		release_buf(embd_norm_w_);
 		release_buf(output_norm_w_);
 		release_buf(output_res_query_);
 		release_buf(ones_);
 		release_buf(ones_exp_);
 		for (LayerGpu &lw : layers_)
-			lw.release();
+			lw.release(rt_);
 		layers_.clear();
 	}
 
@@ -2422,7 +2123,7 @@ private:
 		const int src = sync();
 		if (src != 0)
 			return src;
-		scratch_.release();
+		scratch_.release(rt_);
 
 		const uint32_t cap = std::max({n_tokens, 128u, max_slots_});
 		const Inkling2Params &ik = cfg_.inkling2;
@@ -2507,7 +2208,7 @@ private:
 			ok = ok && s.kc != nil && s.vc != nil;
 		}
 		if (!ok) {
-			s.release();
+			s.release(rt_);
 			return -ENOMEM;
 		}
 		n_hidden_ = 0u;
@@ -3353,7 +3054,8 @@ private:
 				return rc;
 			DepthMeta final_dm = init_dm;
 			@autoreleasepool {
-				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				rt_.residency().commit_if_dirty();
+				id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 				if (enc == nil)
 					return -ENOMEM;
@@ -3429,7 +3131,8 @@ private:
 				 (bplan->flags & kInk2ScopeCaptureMask) != 0u && ps.n > 0u);
 			if (!item_scope) {
 				@autoreleasepool {
-					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					rt_.residency().commit_if_dirty();
+					id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 					if (enc == nil)
 						return -ENOMEM;
@@ -3472,7 +3175,8 @@ private:
 				bool has_msgs = false;
 
 				@autoreleasepool {
-					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					rt_.residency().commit_if_dirty();
+					id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 					if (enc == nil)
 						return -ENOMEM;
@@ -3526,7 +3230,9 @@ private:
 				uint32_t x_mid_idx = cur_;
 				if (item_route) {
 					@autoreleasepool {
-						id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+						rt_.residency().commit_if_dirty();
+						id<MTLCommandBuffer> cb =
+							[rt_.queue() commandBuffer];
 						id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 						if (enc == nil)
 							return -ENOMEM;
@@ -3556,7 +3262,9 @@ private:
 					}
 
 					@autoreleasepool {
-						id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+						rt_.residency().commit_if_dirty();
+						id<MTLCommandBuffer> cb =
+							[rt_.queue() commandBuffer];
 						id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 						if (enc == nil)
 							return -ENOMEM;
@@ -3586,7 +3294,9 @@ private:
 					}
 				} else {
 					@autoreleasepool {
-						id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+						rt_.residency().commit_if_dirty();
+						id<MTLCommandBuffer> cb =
+							[rt_.queue() commandBuffer];
 						id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 						if (enc == nil)
 							return -ENOMEM;
@@ -3747,7 +3457,8 @@ private:
 							  ps.n > 0u);
 
 				@autoreleasepool {
-					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					rt_.residency().commit_if_dirty();
+					id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 					if (enc == nil)
 						return -ENOMEM;
@@ -3786,7 +3497,8 @@ private:
 				}
 
 				@autoreleasepool {
-					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					rt_.residency().commit_if_dirty();
+					id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 					if (enc == nil)
 						return -ENOMEM;
@@ -3838,7 +3550,8 @@ private:
 			}
 		} else {
 			@autoreleasepool {
-				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				rt_.residency().commit_if_dirty();
+				id<MTLCommandBuffer> cb = [rt_.queue() commandBuffer];
 				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 				if (enc == nil)
 					return -ENOMEM;
@@ -4291,38 +4004,10 @@ private:
 
 	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
 	{
-		const uint32_t V = static_cast<uint32_t>(schedule_.size());
-		if (V == 0u)
-			return;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
-			cap.write_k = 1u;
-			if (cap.writes.size() != V)
-				cap.writes.assign(V, 0.0f);
-			if (cap.shares.size() != V)
-				cap.shares.assign(V, 0.0f);
-			const uint32_t rk = scope_read_k();
-			cap.read_k = rk;
-			if (cap.reads.size() != static_cast<size_t>(V) * rk)
-				cap.reads.assign(static_cast<size_t>(V) * rk, 0.0f);
-		}
-		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
-			const uint32_t k = cfg_.n_experts_used;
-			cap.n_moe_layers = V;
-			cap.expert_k     = k;
-			const size_t tot = static_cast<size_t>(V) * k;
-			if (cap.expert_ids.size() != tot)
-				cap.expert_ids.assign(tot, 0u);
-			if (cap.expert_shares.size() != tot)
-				cap.expert_shares.assign(tot, 0u);
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			const size_t n_lens = plan.lens_layers.size();
-			const size_t d      = cfg_.d_model;
-			if (cap.lens_hidden.size() != n_lens * d)
-				cap.lens_hidden.assign(n_lens * d, 0.0f);
-			if (cap.lens_captured.size() != n_lens)
-				cap.lens_captured.assign(n_lens, 0u);
-		}
+		scope::prepare_capture(
+			scope::inkling2_capture_geometry(
+				cfg_, static_cast<uint32_t>(schedule_.size()), scope_read_k()),
+			plan, cap);
 	}
 
 	void scope_prepare_step(uint32_t n_tokens, bool batched) const
@@ -4410,30 +4095,11 @@ private:
 				  scope::ScopeStepCapture &cap) const
 	{
 		if ((plan.flags & scope::kScopeCaptureRouting) == 0u || !cfg_.is_moe() ||
-		    cfg_.n_experts_used == 0u || visit >= cap.n_moe_layers)
+		    cfg_.n_experts_used == 0u || !exp_ids || !exp_weights)
 			return;
 		const uint32_t top_k   = cfg_.n_experts_used;
 		const size_t   src_off = static_cast<size_t>(tok_idx) * top_k;
-		const size_t   dst_off = static_cast<size_t>(visit) * top_k;
-		if (dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
-			return;
-		double sum_w = 0.0;
-		for (uint32_t k = 0u; k < top_k; k++) {
-			const float w = exp_weights[src_off + k];
-			if (std::isfinite(w) && w > 0.0f)
-				sum_w += static_cast<double>(w);
-		}
-		for (uint32_t k = 0u; k < top_k; k++) {
-			const int32_t eid = exp_ids[src_off + k];
-			cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
-			const float w = exp_weights[src_off + k];
-			if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
-				const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
-				cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
-			} else {
-				cap.expert_shares[dst_off + k] = 0u;
-			}
-		}
+		scope::record_routing(visit, top_k, exp_ids + src_off, exp_weights + src_off, cap);
 	}
 
 	void scope_record_writes_and_lens(uint32_t visit,
@@ -4442,58 +4108,21 @@ private:
 					  const scope::ScopePlan &plan,
 					  scope::ScopeStepCapture &cap) const
 	{
-		if (!h_after || visit >= schedule_.size())
+		if (visit >= schedule_.size())
 			return;
-		const uint32_t d = cfg_.d_model;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u && h_before &&
-		    visit < cap.writes.size() && visit < cap.shares.size()) {
-			const uint32_t phys      = schedule_[visit].layer;
-			const bool     new_block = (phys % cfg_.inkling2.attn_res_block == 0u);
-			double delta_sq = 0.0;
-			double base_sq  = 0.0;
-			for (uint32_t i = 0u; i < d; i++) {
-				const double b    = static_cast<double>(h_before[i]);
-				const double a    = static_cast<double>(h_after[i]);
-				const double diff = new_block ? a : (a - b);
-				delta_sq += diff * diff;
-				base_sq  += b * b;
-			}
-			cap.writes[visit] = static_cast<float>(std::sqrt(delta_sq));
-			if (visit == 0u) {
-				cap.shares[visit] = 0.0f;
-			} else {
-				const double denom = std::max(std::sqrt(base_sq), 1e-12);
-				cap.shares[visit]  = static_cast<float>(std::sqrt(delta_sq) / denom);
-			}
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), visit);
-			if (it != plan.lens_layers.end() && *it == visit) {
-				const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
-				if (slot_idx < cap.lens_captured.size() &&
-				    (slot_idx + 1u) * d <= cap.lens_hidden.size()) {
-					std::memcpy(cap.lens_hidden.data() + slot_idx * d,
-						    h_after, static_cast<size_t>(d) * sizeof(float));
-					cap.lens_captured[slot_idx] = 1u;
-				}
-			}
-		}
+		const uint32_t blk = std::max<uint32_t>(1u, cfg_.inkling2.attn_res_block);
+		const bool new_block = (schedule_[visit].layer % blk == 0u);
+		scope::record_writes_and_lens_row(visit, cfg_.d_model, /*hc_mult=*/1u, new_block,
+		                                  h_before, h_after, plan, cap);
 	}
 
 	/* ------------------------------------------------------------------ */
 	/* Members                                                             */
 	/* ------------------------------------------------------------------ */
 
-	macrdna_metal_ctx_t *mctx_      = nullptr;
-	bool                owns_mctx_ = false;
-	id<MTLDevice>       device_    = nil;
-	id<MTLCommandQueue> queue_     = nil;
-	id<MTLLibrary>      library_   = nil;
-	id<MTLLibrary>      metal4_library_ = nil;
+	MetalRuntime rt_;
 	id<MTLBuffer>       dummy_buf_ = nil;
-	std::string         device_name_;
-	uint64_t            recommended_working_set_bytes_ = 0u;
-	uint64_t            max_buffer_length_             = 0u;
+	std::string device_name_;
 	std::string         metal4_status_;
 	MetalQuantRegistry  quant_reg_;
 	MatmulPath          matmul_path_ = MatmulPath::Auto;

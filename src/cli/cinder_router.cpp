@@ -36,10 +36,8 @@
 namespace cinder::cli {
 namespace {
 
-constexpr size_t kMaxHeaderBytes = 64u * 1024u;
 constexpr size_t kMinRouterRequestBodyBytes =
 	128u * 1024u * 1024u; /* floor for base64 images, PDFs, and videos */
-constexpr size_t kMaxChunkLineBytes = 128u;
 
 size_t compute_router_max_request_body_bytes(const RouterConfig &cfg)
 {
@@ -51,40 +49,15 @@ size_t compute_router_max_request_body_bytes(const RouterConfig &cfg)
 		if (m.max_audio_bytes.has_value() && *m.max_audio_bytes > max_audio)
 			max_audio = *m.max_audio_bytes;
 	}
-	const uint64_t b64_bytes = ((max_video + 2ull) / 3ull) * 4ull;
-	const uint64_t video_needed = b64_bytes + 4ull * 1024ull * 1024ull;
-	const uint64_t audio_needed = max_audio + 8ull * 1024ull * 1024ull;
-	return static_cast<size_t>(std::max<uint64_t>(kMinRouterRequestBodyBytes,
-	                                              std::max(video_needed, audio_needed)));
+	return http::compute_max_media_http_body_bytes(
+		kMinRouterRequestBodyBytes, static_cast<size_t>(max_video),
+		static_cast<size_t>(max_audio), /*has_vision=*/true, /*has_audio=*/true);
 }
 
 uint32_t saturate_sec_to_ms(uint32_t sec)
 {
 	const uint64_t ms = static_cast<uint64_t>(sec) * 1000ull;
 	return ms > static_cast<uint64_t>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(ms);
-}
-
-bool parse_strict_hex_u64(std::string_view s, uint64_t &out)
-{
-	if (s.empty())
-		return false;
-	uint64_t v = 0u;
-	for (char c : s) {
-		uint64_t d = 0u;
-		if (c >= '0' && c <= '9')
-			d = static_cast<uint64_t>(c - '0');
-		else if (c >= 'a' && c <= 'f')
-			d = static_cast<uint64_t>(10 + (c - 'a'));
-		else if (c >= 'A' && c <= 'F')
-			d = static_cast<uint64_t>(10 + (c - 'A'));
-		else
-			return false;
-		if (v > (UINT64_MAX - d) / 16u)
-			return false;
-		v = v * 16u + d;
-	}
-	out = v;
-	return true;
 }
 void set_err(std::string *err, const std::string &msg)
 {
@@ -111,211 +84,6 @@ std::string lower_ascii(std::string_view s)
 			c = static_cast<char>(c - 'A' + 'a');
 	}
 	return out;
-}
-
-bool is_loopback_origin(std::string_view origin)
-{
-	std::string_view rest;
-	if (origin.rfind("http://", 0u) == 0u)
-		rest = origin.substr(7u);
-	else if (origin.rfind("https://", 0u) == 0u)
-		rest = origin.substr(8u);
-	else
-		return false;
-
-	if (rest.empty() || rest.find('/') != std::string_view::npos)
-		return false;
-
-	std::string_view host;
-	std::string_view port;
-	if (rest[0] == '[') {
-		size_t rb = rest.find(']');
-		if (rb == std::string_view::npos)
-			return false;
-		host = rest.substr(1u, rb - 1u);
-		if (rb + 1u < rest.size()) {
-			if (rest[rb + 1u] != ':')
-				return false;
-			port = rest.substr(rb + 2u);
-		}
-	} else {
-		size_t colon = rest.find(':');
-		if (colon == std::string_view::npos) {
-			host = rest;
-		} else {
-			host = rest.substr(0u, colon);
-			port = rest.substr(colon + 1u);
-		}
-	}
-
-	if (!port.empty()) {
-		if (port.size() > 5u)
-			return false;
-		for (char c : port) {
-			if (c < '0' || c > '9')
-				return false;
-		}
-	}
-	const std::string h = lower_ascii(host);
-	return h == "localhost" || h == "127.0.0.1" || h == "::1";
-}
-
-bool is_loopback_host_header(std::string_view host_hdr)
-{
-	std::string_view rest = host_hdr;
-	while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t'))
-		rest.remove_prefix(1u);
-	while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\t'))
-		rest.remove_suffix(1u);
-	if (rest.empty())
-		return false;
-	std::string_view host;
-	std::string_view port;
-	if (rest[0] == '[') {
-		size_t rb = rest.find(']');
-		if (rb == std::string_view::npos)
-			return false;
-		host = rest.substr(1u, rb - 1u);
-		if (rb + 1u < rest.size()) {
-			if (rest[rb + 1u] != ':')
-				return false;
-			port = rest.substr(rb + 2u);
-		}
-	} else {
-		size_t colon = rest.find(':');
-		if (colon == std::string_view::npos) {
-			host = rest;
-		} else {
-			host = rest.substr(0u, colon);
-			port = rest.substr(colon + 1u);
-		}
-	}
-	if (!port.empty()) {
-		if (port.size() > 5u)
-			return false;
-		for (char c : port) {
-			if (c < '0' || c > '9')
-				return false;
-		}
-	}
-	return cinder::is_loopback_host_address(host);
-}
-
-bool is_loopback_bind_host(std::string_view host)
-{
-	if (host.empty())
-		return true;
-	return cinder::is_loopback_host_address(host);
-}
-
-bool is_cross_site_fetch(const std::unordered_map<std::string, std::string> &headers)
-{
-	auto it = headers.find("sec-fetch-site");
-	if (it == headers.end())
-		return false;
-	return lower_ascii(trim_ws(it->second)) == "cross-site";
-}
-
-bool is_valid_http_origin_literal(std::string_view origin)
-{
-	std::string_view rest;
-	if (origin.rfind("http://", 0u) == 0u)
-		rest = origin.substr(7u);
-	else if (origin.rfind("https://", 0u) == 0u)
-		rest = origin.substr(8u);
-	else
-		return false;
-	if (rest.empty())
-		return false;
-	for (unsigned char c : rest) {
-		if (c <= 0x20u || c >= 0x7Fu || c == '/' || c == '?' || c == '#' || c == '\\')
-			return false;
-	}
-	return true;
-}
-
-int parse_cors_origin_config(const std::string &raw,
-			     bool &wildcard_out,
-			     std::vector<std::string> &allowed_out,
-			     std::string *err)
-{
-	wildcard_out = false;
-	allowed_out.clear();
-	const std::string trimmed = trim_ws(raw);
-	if (trimmed.empty())
-		return 0;
-	if (trimmed == "*") {
-		wildcard_out = true;
-		return 0;
-	}
-	size_t pos = 0u;
-	while (pos <= trimmed.size()) {
-		size_t comma = trimmed.find(',', pos);
-		std::string tok = trim_ws(comma == std::string::npos
-						  ? std::string_view(trimmed).substr(pos)
-						  : std::string_view(trimmed).substr(pos, comma - pos));
-		if (!is_valid_http_origin_literal(tok)) {
-			set_err(err, "invalid --cors-origin entry '" + tok +
-				     "' (expected '*' or comma-separated http(s)://<host>[:port] origins)");
-			return -EINVAL;
-		}
-		allowed_out.push_back(std::move(tok));
-		if (comma == std::string::npos)
-			break;
-		pos = comma + 1u;
-	}
-	return 0;
-}
-
-bool is_valid_api_key(std::string_view key)
-{
-	if (key.empty())
-		return true;
-	for (unsigned char c : key) {
-		if (c <= 0x20u || c >= 0x7Fu)
-			return false;
-	}
-	return true;
-}
-
-bool constant_time_equals(std::string_view input, std::string_view expected)
-{
-	volatile uint8_t diff = (input.size() == expected.size()) ? 0u : 1u;
-	for (size_t i = 0u; i < expected.size(); ++i) {
-		const uint8_t ca = (i < input.size()) ? static_cast<uint8_t>(input[i]) : 0u;
-		const uint8_t cb = static_cast<uint8_t>(expected[i]);
-		diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(ca ^ cb));
-	}
-	return diff == 0u;
-}
-
-bool verify_request_api_key(const std::unordered_map<std::string, std::string> &headers,
-			    std::string_view expected_key)
-{
-	if (expected_key.empty())
-		return true;
-
-	bool saw_credential = false;
-	if (auto ait = headers.find("authorization"); ait != headers.end()) {
-		saw_credential = true;
-		std::string_view v(ait->second);
-		size_t sp = v.find_first_of(" \t");
-		if (sp == std::string_view::npos)
-			return false;
-		if (lower_ascii(v.substr(0u, sp)) != "bearer")
-			return false;
-		size_t tok_start = v.find_first_not_of(" \t", sp);
-		if (tok_start == std::string_view::npos)
-			return false;
-		if (!constant_time_equals(v.substr(tok_start), expected_key))
-			return false;
-	}
-	if (auto xit = headers.find("x-api-key"); xit != headers.end()) {
-		saw_credential = true;
-		if (!constant_time_equals(xit->second, expected_key))
-			return false;
-	}
-	return saw_credential;
 }
 
 void set_nosigpipe(int fd)
@@ -352,275 +120,19 @@ void configure_client_socket(int fd)
 	(void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-const char *http_status_text(int code)
+void append_cors_headers(std::ostringstream &oss, const http::HttpReplyContext &cors)
 {
-	switch (code) {
-	case 200: return "OK";
-	case 204: return "No Content";
-	case 400: return "Bad Request";
-	case 401: return "Unauthorized";
-	case 403: return "Forbidden";
-	case 404: return "Not Found";
-	case 405: return "Method Not Allowed";
-	case 408: return "Request Timeout";
-	case 409: return "Conflict";
-	case 413: return "Payload Too Large";
-	case 500: return "Internal Server Error";
-	case 502: return "Bad Gateway";
-	case 503: return "Service Unavailable";
-	default:  return "Error";
-	}
-}
-
-bool send_all(int fd, const void *buf, size_t len)
-{
-	const auto *p = static_cast<const char *>(buf);
-	size_t off = 0u;
-	while (off < len) {
-		ssize_t n = ::send(fd, p + off, len - off, 0);
-		if (n > 0) {
-			off += static_cast<size_t>(n);
-		} else if (n < 0 && errno == EINTR) {
-			continue;
-		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-			pollfd pfd{fd, POLLOUT, 0};
-			int pr = ::poll(&pfd, 1, 30000);
-			if (pr < 0 && errno == EINTR)
-				continue;
-			if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
-				return false;
-		} else {
-			return false;
-		}
-	}
-	return true;
-}
-
-bool send_chunk(int fd, std::string_view payload)
-{
-	if (payload.empty())
-		return true;
-	char hdr[32];
-	int hlen = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", payload.size());
-	if (hlen <= 0)
-		return false;
-	return send_all(fd, hdr, static_cast<size_t>(hlen)) &&
-	       send_all(fd, payload.data(), payload.size()) &&
-	       send_all(fd, "\r\n", 2u);
-}
-
-struct HttpRequest {
-	std::string                                  method;
-	std::string                                  target; /* raw path + query */
-	std::string                                  path;   /* path without query */
-	std::unordered_map<std::string, std::string> headers;
-	std::string                                  body;
-};
-
-int read_chunked_request_body(int fd, std::string &buf, size_t offset, size_t max_body_bytes,
-                              std::string &out_body)
-{
-	out_body.clear();
-	size_t pos = offset;
-	char tmp[8192];
-
-	auto ensure_bytes = [&](size_t need) -> int {
-		while (buf.size() < need) {
-			pollfd pfd{fd, POLLIN, 0};
-			int rc = ::poll(&pfd, 1, 30000);
-			if (rc < 0 && errno == EINTR)
-				continue;
-			if (rc <= 0)
-				return -ETIMEDOUT;
-			ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-			if (n < 0 && errno == EINTR)
-				continue;
-			if (n <= 0)
-				return -ECONNRESET;
-			buf.append(tmp, static_cast<size_t>(n));
-			if (buf.size() > max_body_bytes + kMaxHeaderBytes)
-				return -EFBIG;
-		}
-		return 0;
-	};
-
-	for (;;) {
-		size_t crlf = std::string::npos;
-		while ((crlf = buf.find("\r\n", pos)) == std::string::npos) {
-			if (buf.size() - pos > kMaxChunkLineBytes)
-				return -EINVAL;
-			int rc = ensure_bytes(buf.size() + 1u);
-			if (rc != 0)
-				return rc;
-		}
-		if (crlf - pos > kMaxChunkLineBytes)
-			return -EINVAL;
-		std::string size_str = buf.substr(pos, crlf - pos);
-		size_t semi = size_str.find(';');
-		if (semi != std::string::npos)
-			size_str.resize(semi);
-		size_str = trim_ws(size_str);
-		uint64_t chunk_len = 0u;
-		if (!parse_strict_hex_u64(size_str, chunk_len))
-			return -EINVAL;
-		pos = crlf + 2u;
-		if (chunk_len == 0u)
-			return 0;
-		if (chunk_len > max_body_bytes - out_body.size())
-			return -EFBIG;
-		const size_t chunk_sz = static_cast<size_t>(chunk_len);
-		if (chunk_sz > SIZE_MAX - pos - 2u)
-			return -EFBIG;
-		int rc = ensure_bytes(pos + chunk_sz + 2u);
-		if (rc != 0)
-			return rc;
-		out_body.append(buf, pos, chunk_sz);
-		pos += chunk_sz;
-		if (buf[pos] != '\r' || buf[pos + 1u] != '\n')
-			return -EINVAL;
-		pos += 2u;
-	}
-}
-
-int read_http_request(int fd, size_t max_body_bytes, HttpRequest &out)
-{
-	std::string raw;
-	char buf[8192];
-	size_t hdr_end = std::string::npos;
-
-	while (hdr_end == std::string::npos) {
-		pollfd pfd{fd, POLLIN, 0};
-		int rc = ::poll(&pfd, 1, 30000);
-		if (rc < 0 && errno == EINTR)
-			continue;
-		if (rc <= 0)
-			return -ETIMEDOUT;
-		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n == 0)
-			return raw.empty() ? -EAGAIN : -EINVAL;
-		if (n < 0)
-			return -errno;
-		raw.append(buf, static_cast<size_t>(n));
-		hdr_end = raw.find("\r\n\r\n");
-		if (hdr_end == std::string::npos && raw.size() > kMaxHeaderBytes)
-			return -EFBIG;
-	}
-
-	const std::string hdr_block = raw.substr(0u, hdr_end);
-	std::istringstream iss(hdr_block);
-	std::string req_line;
-	if (!std::getline(iss, req_line))
-		return -EINVAL;
-	if (!req_line.empty() && req_line.back() == '\r')
-		req_line.pop_back();
-	{
-		std::istringstream rl(req_line);
-		std::string version;
-		if (!(rl >> out.method >> out.target >> version))
-			return -EINVAL;
-	}
-	size_t qpos = out.target.find('?');
-	out.path = (qpos == std::string::npos) ? out.target : out.target.substr(0u, qpos);
-
-	std::string line;
-	while (std::getline(iss, line)) {
-		if (!line.empty() && line.back() == '\r')
-			line.pop_back();
-		if (line.empty())
-			continue;
-		size_t colon = line.find(':');
-		if (colon == std::string::npos)
-			continue;
-		const std::string k = lower_ascii(trim_ws(line.substr(0u, colon)));
-		const std::string v = trim_ws(line.substr(colon + 1u));
-		const bool single_only = (k == "host" || k == "origin" || k == "sec-fetch-site" ||
-					  k == "authorization" || k == "x-api-key" || k == "content-length");
-		if (auto it = out.headers.find(k); it != out.headers.end()) {
-			if (single_only)
-				return -EINVAL;
-			it->second += ", " + v;
-		} else {
-			out.headers[k] = v;
-		}
-	}
-
-	if (auto exp_it = out.headers.find("expect");
-	    exp_it != out.headers.end() && lower_ascii(exp_it->second).find("100-continue") != std::string::npos) {
-		static constexpr const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
-		(void)send_all(fd, kContinue, sizeof(kContinue) - 1u);
-	}
-
-	const size_t body_start = hdr_end + 4u;
-	auto te_it = out.headers.find("transfer-encoding");
-	if (te_it != out.headers.end() && lower_ascii(te_it->second).find("chunked") != std::string::npos)
-		return read_chunked_request_body(fd, raw, body_start, max_body_bytes, out.body);
-
-	size_t content_len = 0u;
-	if (auto cl_it = out.headers.find("content-length"); cl_it != out.headers.end()) {
-		if (cl_it->second.empty())
-			return -EINVAL;
-		for (char c : cl_it->second) {
-			if (c < '0' || c > '9')
-				return -EINVAL;
-		}
-		char *endp = nullptr;
-		errno = 0;
-		unsigned long long parsed = std::strtoull(cl_it->second.c_str(), &endp, 10);
-		if (errno != 0 || !endp || *endp != '\0')
-			return -EINVAL;
-		if (parsed > max_body_bytes)
-			return -EFBIG;
-		content_len = static_cast<size_t>(parsed);
-	}
-	while (raw.size() < body_start + content_len) {
-		pollfd pfd{fd, POLLIN, 0};
-		int rc = ::poll(&pfd, 1, 30000);
-		if (rc < 0 && errno == EINTR)
-			continue;
-		if (rc <= 0)
-			return -ETIMEDOUT;
-		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			return -ECONNRESET;
-		raw.append(buf, static_cast<size_t>(n));
-	}
-	out.body = raw.substr(body_start, content_len);
-	return 0;
-}
-
-void append_cors_headers(std::ostringstream &oss, const std::string &allow_origin, bool vary)
-{
-	if (!allow_origin.empty())
-		oss << "Access-Control-Allow-Origin: " << allow_origin << "\r\n";
-	if (vary)
+	if (!cors.allow_origin.empty())
+		oss << "Access-Control-Allow-Origin: " << cors.allow_origin << "\r\n";
+	if (cors.vary)
 		oss << "Vary: Origin\r\n";
 }
 
-void send_http_response(int fd,
-			int status,
-			const char *content_type,
-			std::string_view body,
-			const std::string &allow_origin,
-			bool vary,
-			const std::string &extra_headers = "")
+void send_http_response(int fd, int status, const char *content_type, std::string_view body,
+                        const http::HttpReplyContext &cors, const std::string &extra_headers = "")
 {
-	std::ostringstream oss;
-	oss << "HTTP/1.1 " << status << " " << http_status_text(status) << "\r\n";
-	if (content_type && content_type[0] != '\0')
-		oss << "Content-Type: " << content_type << "\r\n";
-	oss << "Content-Length: " << body.size() << "\r\n";
-	append_cors_headers(oss, allow_origin, vary);
-	if (!extra_headers.empty())
-		oss << extra_headers;
-	oss << "Connection: close\r\n\r\n";
-	const std::string hdr = oss.str();
-	(void)send_all(fd, hdr.data(), hdr.size());
-	if (!body.empty())
-		(void)send_all(fd, body.data(), body.size());
+	(void)http::send_http_response(fd, status, content_type ? content_type : "", body, cors,
+	                               extra_headers);
 }
 
 enum class ErrorEnvelope : uint8_t {
@@ -650,7 +162,7 @@ ErrorEnvelope error_envelope_for_path(std::string_view path)
 
 void send_error_envelope(int fd, int status, ErrorEnvelope env, const char *openai_type,
                          const char *openai_code, const char *anthropic_type,
-                         const std::string &message, const std::string &allow_origin, bool vary)
+                         const std::string &message, const http::HttpReplyContext &cors)
 {
 	JsonValue root = JsonValue::make_object();
 	if (env == ErrorEnvelope::Ollama) {
@@ -670,16 +182,16 @@ void send_error_envelope(int fd, int status, ErrorEnvelope env, const char *open
 		root["error"] = std::move(err);
 	}
 	const std::string payload = json_stringify(root);
-	send_http_response(fd, status, "application/json", payload, allow_origin, vary);
+	send_http_response(fd, status, "application/json", payload, cors);
 }
 
 void send_error_json(int fd, int status, bool is_anthropic, const char *openai_type,
                      const char *openai_code, const char *anthropic_type,
-                     const std::string &message, const std::string &allow_origin, bool vary)
+                     const std::string &message, const http::HttpReplyContext &cors)
 {
 	send_error_envelope(fd, status,
 	                    is_anthropic ? ErrorEnvelope::Anthropic : ErrorEnvelope::OpenAi,
-	                    openai_type, openai_code, anthropic_type, message, allow_origin, vary);
+	                    openai_type, openai_code, anthropic_type, message, cors);
 }
 
 int connect_loopback_with_timeout(uint16_t port, int timeout_ms)
@@ -743,64 +255,64 @@ bool client_disconnected(int client_fd, short revents)
 	return false;
 }
 
-/* Rewrite top-level "model", Anthropic "message.model", and Responses "response.model" in one SSE line. */
-std::string rewrite_sse_line_model(std::string_view line, const std::string &requested_model)
+std::string_view skip_json_ws(std::string_view sv)
 {
-	std::string_view trimmed = line;
-	std::string_view ending;
-	if (!trimmed.empty() && trimmed.back() == '\n') {
-		trimmed.remove_suffix(1u);
-		if (!trimmed.empty() && trimmed.back() == '\r') {
-			trimmed.remove_suffix(1u);
-			ending = "\r\n";
-		} else {
-			ending = "\n";
-		}
+	while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+	                       sv.front() == '\n')) {
+		sv.remove_prefix(1u);
 	}
-	if (trimmed.rfind("data:", 0u) != 0u)
-		return std::string(line);
-	std::string_view payload = trimmed.substr(5u);
-	while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t'))
-		payload.remove_prefix(1u);
-	if (payload.empty() || payload == "[DONE]" || payload.front() != '{')
-		return std::string(line);
-
-	JsonValue obj;
-	if (json_parse(payload, obj, nullptr, JsonParseOptions{.preserve_key_order = true}) != 0 || !obj.is_object())
-		return std::string(line);
-
-	bool changed = false;
-	if (const JsonValue *mv = obj.find("model"); mv && mv->is_string()) {
-		obj["model"] = requested_model;
-		changed      = true;
-	}
-	if (const JsonValue *msg = obj.find("message"); msg && msg->is_object()) {
-		if (const JsonValue *mm = msg->find("model"); mm && mm->is_string()) {
-			obj["message"]["model"] = requested_model;
-			changed                 = true;
-		}
-	}
-	if (const JsonValue *resp = obj.find("response"); resp && resp->is_object()) {
-		if (const JsonValue *rm = resp->find("model"); rm && rm->is_string()) {
-			obj["response"]["model"] = requested_model;
-			changed                  = true;
-		}
-	}
-	if (!changed)
-		return std::string(line);
-	return "data: " + json_dumps_python(obj, JsonDumpsOptions{.compact = true}) + std::string(ending);
+	return sv;
 }
 
-bool try_extract_sse_response_id(std::string_view line, std::string &out_id)
+/* Rewrite top-level "model", Anthropic "message.model", and Responses "response.model"
+ * in one parsed SSE event and serialize it back into SSE wire framing. */
+std::string rewrite_sse_event_model(const http::SseEvent &ev, const std::string &requested_model)
 {
-	std::string_view trimmed = line;
-	while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r'))
-		trimmed.remove_suffix(1u);
-	if (trimmed.rfind("data:", 0u) != 0u)
-		return false;
-	std::string_view payload = trimmed.substr(5u);
-	while (!payload.empty() && (payload.front() == ' ' || payload.front() == '\t'))
-		payload.remove_prefix(1u);
+	std::string_view payload = skip_json_ws(ev.data);
+
+	std::string rewritten_data;
+	bool changed = false;
+	if (!payload.empty() && payload != "[DONE]" && payload.front() == '{') {
+		JsonValue obj;
+		if (json_parse(payload, obj, nullptr,
+		               JsonParseOptions{.preserve_key_order = true}) == 0 &&
+		    obj.is_object()) {
+			if (const JsonValue *mv = obj.find("model"); mv && mv->is_string()) {
+				obj["model"] = requested_model;
+				changed = true;
+			}
+			if (const JsonValue *msg = obj.find("message"); msg && msg->is_object()) {
+				if (const JsonValue *mm = msg->find("model");
+				    mm && mm->is_string()) {
+					obj["message"]["model"] = requested_model;
+					changed = true;
+				}
+			}
+			if (const JsonValue *resp = obj.find("response");
+			    resp && resp->is_object()) {
+				if (const JsonValue *rm = resp->find("model");
+				    rm && rm->is_string()) {
+					obj["response"]["model"] = requested_model;
+					changed = true;
+				}
+			}
+			if (changed) {
+				rewritten_data =
+					json_dumps_python(obj, JsonDumpsOptions{.compact = true});
+			}
+		}
+	}
+
+	if (!changed)
+		return http::format_sse_event(ev);
+	http::SseEvent out_ev = ev;
+	out_ev.data = std::move(rewritten_data);
+	return http::format_sse_event(out_ev);
+}
+
+bool try_extract_sse_response_id_payload(std::string_view payload, std::string &out_id)
+{
+	payload = skip_json_ws(payload);
 	if (payload.empty() || payload == "[DONE]" || payload.front() != '{')
 		return false;
 
@@ -826,10 +338,10 @@ bool try_extract_sse_response_id(std::string_view line, std::string &out_id)
 	return false;
 }
 
-void send_response_not_found(int client_fd, const std::string &allow_origin, bool vary)
+void send_response_not_found(int client_fd, const http::HttpReplyContext &cors)
 {
 	send_error_json(client_fd, 404, false, "invalid_request_error", "response_not_found",
-	                "not_found_error", "Response not found", allow_origin, vary);
+	                "not_found_error", "Response not found", cors);
 }
 
 std::string rewrite_ndjson_line_model(std::string_view line, const std::string &requested_model)
@@ -939,78 +451,6 @@ JsonValue make_ollama_details(const std::string &format)
 	d["quantization_level"] = "";
 	return d;
 }
-
-class IncrementalChunkDecoder {
-public:
-	enum class State { SizeLine, Data, DataCrlf, Done, Error };
-
-	void feed(std::string_view in, std::string &out)
-	{
-		buf_.append(in.data(), in.size());
-		for (;;) {
-			if (state_ == State::SizeLine) {
-				size_t crlf = buf_.find("\r\n");
-				if (crlf == std::string::npos) {
-					if (buf_.size() > kMaxChunkLineBytes)
-						state_ = State::Error;
-					return;
-				}
-				if (crlf > kMaxChunkLineBytes) {
-					state_ = State::Error;
-					return;
-				}
-				std::string hex = buf_.substr(0u, crlf);
-				size_t semi = hex.find(';');
-				if (semi != std::string::npos)
-					hex.resize(semi);
-				hex = trim_ws(hex);
-				uint64_t n = 0u;
-				if (!parse_strict_hex_u64(hex, n) || n > static_cast<uint64_t>(SIZE_MAX)) {
-					state_ = State::Error;
-					return;
-				}
-				buf_.erase(0u, crlf + 2u);
-				if (n == 0u) {
-					state_ = State::Done;
-					return;
-				}
-				remaining_ = static_cast<size_t>(n);
-				state_     = State::Data;
-			} else if (state_ == State::Data) {
-				if (buf_.empty())
-					return;
-				size_t take = std::min(remaining_, buf_.size());
-				out.append(buf_, 0u, take);
-				buf_.erase(0u, take);
-				remaining_ -= take;
-				if (remaining_ == 0u)
-					state_ = State::DataCrlf;
-			} else if (state_ == State::DataCrlf) {
-				if (buf_.size() < 2u)
-					return;
-				buf_.erase(0u, 2u);
-				state_ = State::SizeLine;
-			} else {
-				return;
-			}
-		}
-	}
-
-	bool done() const { return state_ == State::Done || state_ == State::Error; }
-	bool finished_cleanly() const
-	{
-		return state_ == State::Done;
-	}
-	bool failed() const
-	{
-		return state_ == State::Error;
-	}
-
-private:
-	State       state_     = State::SizeLine;
-	size_t      remaining_ = 0u;
-	std::string buf_;
-};
 
 void remove_dir_files_and_rmdir(const std::string &dir)
 {
@@ -1514,27 +954,6 @@ bool pull_delete_keys_conflict(const std::string &a, const std::string &b)
 	return false;
 }
 
-bool client_socket_disconnected(int fd)
-{
-	if (fd < 0)
-		return true;
-	struct pollfd pfd{};
-	pfd.fd     = fd;
-	pfd.events = POLLIN | POLLHUP | POLLERR;
-	const int prc = ::poll(&pfd, 1u, 0);
-	if (prc <= 0)
-		return false;
-	if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0)
-		return true;
-	if ((pfd.revents & POLLIN) != 0) {
-		char    b = 0;
-		ssize_t n = ::recv(fd, &b, 1u, MSG_PEEK | MSG_DONTWAIT);
-		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-			return true;
-	}
-	return false;
-}
-
 } /* namespace */
 
 int CinderRouterServer::refresh_discovered_catalog_locked(std::string *err)
@@ -1632,7 +1051,7 @@ bool CinderRouterServer::resolve_custom_or_router_model(
 }
 
 void CinderRouterServer::handle_ollama_custom_show(int client_fd,
-                                                   const CorsPolicy &cors,
+                                                   const http::HttpReplyContext &cors,
                                                    const CustomOllamaModel &cm,
                                                    const RouterModelConfig &base)
 {
@@ -1690,8 +1109,7 @@ void CinderRouterServer::handle_ollama_custom_show(int client_fd,
 	out["details"]["parent_model"] = cm.from;
 	out["model_info"]  = JsonValue::make_object();
 	out["modified_at"] = cm.modified_at.empty() ? modified_at : cm.modified_at;
-	send_http_response(client_fd, 200, "application/json", json_stringify(out),
-	                   cors.allow_origin, cors.vary);
+	send_http_response(client_fd, 200, "application/json", json_stringify(out), cors);
 }
 
 ActiveKeepAwake::Lease CinderRouterServer::keep_awake_lease()
@@ -1699,23 +1117,21 @@ ActiveKeepAwake::Lease CinderRouterServer::keep_awake_lease()
 	return keep_awake_ ? keep_awake_->acquire_lease() : ActiveKeepAwake::Lease{};
 }
 
-void CinderRouterServer::handle_ollama_pull(int client_fd,
-                                            const CorsPolicy &cors,
+void CinderRouterServer::handle_ollama_pull(int client_fd, const http::HttpReplyContext &cors,
                                             const std::string &body)
 {
 	JsonValue j;
 	if (json_parse(body, j) != 0 || !j.is_object()) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "invalid_json", "invalid_request_error",
-		                    "request body must be a JSON object", cors.allow_origin, cors.vary);
+		                    "request body must be a JSON object", cors);
 		return;
 	}
 	OllamaPullRequest pr;
 	std::string       perr;
 	if (parse_ollama_pull_request(j, pr, perr) != 0) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
-		                    "invalid_request", "invalid_request_error", perr,
-		                    cors.allow_origin, cors.vary);
+		                    "invalid_request", "invalid_request_error", perr, cors);
 		return;
 	}
 
@@ -1725,8 +1141,7 @@ void CinderRouterServer::handle_ollama_pull(int client_fd,
 	if (!parse_hf_model_ref(pr.model, repo, rev, file_filter)) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "invalid_model_ref", "invalid_request_error",
-		                    "invalid Hugging Face model reference: " + pr.model,
-		                    cors.allow_origin, cors.vary);
+		                    "invalid Hugging Face model reference: " + pr.model, cors);
 		return;
 	}
 
@@ -1735,19 +1150,19 @@ void CinderRouterServer::handle_ollama_pull(int client_fd,
 		std::lock_guard<std::mutex> lk(api_pull_mu_);
 		for (const auto &k : active_api_pulls_) {
 			if (pull_delete_keys_conflict(k, pull_key)) {
-				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-				                    "pull_in_progress", "conflict",
+				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama,
+				                    "conflict", "pull_in_progress", "conflict",
 				                    "pull already in progress for " + pr.model,
-				                    cors.allow_origin, cors.vary);
+				                    cors);
 				return;
 			}
 		}
 		for (const auto &k : active_api_deletes_) {
 			if (pull_delete_keys_conflict(k, pull_key)) {
-				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-				                    "delete_in_progress", "conflict",
+				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama,
+				                    "conflict", "delete_in_progress", "conflict",
 				                    "delete already in progress for " + pr.model,
-				                    cors.allow_origin, cors.vary);
+				                    cors);
 				return;
 			}
 		}
@@ -1771,29 +1186,19 @@ void CinderRouterServer::handle_ollama_pull(int client_fd,
 	popts.file_pattern            = file_filter;
 	popts.models_dir              = cfg.models_dir.empty() ? default_models_dir() : cfg.models_dir;
 	popts.install_signal_handlers = false;
-	popts.should_cancel           = [this, client_fd]() {
+	popts.should_cancel = [this, client_fd]() {
 		return stop_requested_.load(std::memory_order_acquire) ||
-		       client_socket_disconnected(client_fd);
+		       http::peer_disconnected(client_fd);
 	};
 
 	auto send_chunk = [&](const std::string &line) -> bool {
-		std::ostringstream ch;
-		ch << std::hex << line.size() << "\r\n" << line << "\r\n";
-		const std::string wire = ch.str();
-		return send_all(client_fd, wire.data(), wire.size());
+		return http::send_chunked_frame(client_fd, line);
 	};
 
 	const PullModelFn &pull_fn = opts_.pull_model_fn ? opts_.pull_model_fn : PullModelFn(pull_hf_model);
 
 	if (pr.stream) {
-		std::ostringstream hdr;
-		hdr << "HTTP/1.1 200 OK\r\n"
-		    << "Content-Type: application/x-ndjson\r\n"
-		    << "Transfer-Encoding: chunked\r\n";
-		append_cors_headers(hdr, cors.allow_origin, cors.vary);
-		hdr << "Connection: close\r\n\r\n";
-		const std::string hdr_s = hdr.str();
-		if (!send_all(client_fd, hdr_s.data(), hdr_s.size()))
+		if (!http::send_sse_headers(client_fd, cors, "application/x-ndjson"))
 			return;
 
 		bool        client_ok = true;
@@ -1823,7 +1228,7 @@ void CinderRouterServer::handle_ollama_pull(int client_fd,
 				msg += " (specify owner/repo:<quant>, e.g. " + choices.front() + ")";
 			}
 			(void)send_chunk(format_ollama_error(msg) + "\n");
-			(void)send_all(client_fd, "0\r\n\r\n", 5u);
+			(void)http::send_chunked_eof(client_fd);
 			return;
 		}
 		std::string rerr;
@@ -1836,11 +1241,11 @@ void CinderRouterServer::handle_ollama_pull(int client_fd,
 			const std::string msg =
 				rerr.empty() ? "failed to register pulled model in catalog" : rerr;
 			(void)send_chunk(format_ollama_error(msg) + "\n");
-			(void)send_all(client_fd, "0\r\n\r\n", 5u);
+			(void)http::send_chunked_eof(client_fd);
 			return;
 		}
 		(void)send_chunk(format_ollama_status("success") + "\n");
-		(void)send_all(client_fd, "0\r\n\r\n", 5u);
+		(void)http::send_chunked_eof(client_fd);
 		return;
 	}
 
@@ -1856,8 +1261,8 @@ void CinderRouterServer::handle_ollama_pull(int client_fd,
 		if (rc == -EAGAIN && !choices.empty())
 			msg += " (specify owner/repo:<quant>, e.g. " + choices.front() + ")";
 		const int status = (rc == -EINVAL || rc == -EAGAIN) ? 400 : 502;
-		send_error_envelope(client_fd, status, ErrorEnvelope::Ollama, "invalid_request_error",
-		                    "pull_failed", "api_error", msg, cors.allow_origin, cors.vary);
+		send_error_envelope(client_fd, status, ErrorEnvelope::Ollama,
+		                    "invalid_request_error", "pull_failed", "api_error", msg, cors);
 		return;
 	}
 	std::string rerr;
@@ -1867,33 +1272,31 @@ void CinderRouterServer::handle_ollama_pull(int client_fd,
 		rrc = refresh_discovered_catalog(&rerr);
 	}
 	if (rrc != 0) {
-		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
-		                    "catalog_refresh_failed", "api_error",
-		                    rerr.empty() ? "failed to register pulled model in catalog" : rerr,
-		                    cors.allow_origin, cors.vary);
+		send_error_envelope(
+			client_fd, 500, ErrorEnvelope::Ollama, "server_error",
+			"catalog_refresh_failed", "api_error",
+			rerr.empty() ? "failed to register pulled model in catalog" : rerr, cors);
 		return;
 	}
 	send_http_response(client_fd, 200, "application/json", format_ollama_status("success"),
-	                   cors.allow_origin, cors.vary);
+	                   cors);
 }
 
-void CinderRouterServer::handle_ollama_delete(int client_fd,
-                                              const CorsPolicy &cors,
+void CinderRouterServer::handle_ollama_delete(int client_fd, const http::HttpReplyContext &cors,
                                               const std::string &body)
 {
 	JsonValue j;
 	if (json_parse(body, j) != 0 || !j.is_object()) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "invalid_json", "invalid_request_error",
-		                    "request body must be a JSON object", cors.allow_origin, cors.vary);
+		                    "request body must be a JSON object", cors);
 		return;
 	}
 	OllamaDeleteRequest dr;
 	std::string         perr;
 	if (parse_ollama_delete_request(j, dr, perr) != 0) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
-		                    "invalid_request", "invalid_request_error", perr,
-		                    cors.allow_origin, cors.vary);
+		                    "invalid_request", "invalid_request_error", perr, cors);
 		return;
 	}
 
@@ -1905,15 +1308,14 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 		std::string serr;
 		const int   erc = ollama_store_->erase(dr.model, &removed, &serr);
 		if (erc != 0) {
-			send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
-			                    "store_error", "api_error",
-			                    serr.empty() ? "failed to update custom model store" : serr,
-			                    cors.allow_origin, cors.vary);
+			send_error_envelope(
+				client_fd, 500, ErrorEnvelope::Ollama, "server_error",
+				"store_error", "api_error",
+				serr.empty() ? "failed to update custom model store" : serr, cors);
 			return;
 		}
 		if (removed) {
-			send_http_response(client_fd, 200, "application/json", "{}",
-			                   cors.allow_origin, cors.vary);
+			send_http_response(client_fd, 200, "application/json", "{}", cors);
 			return;
 		}
 	}
@@ -1991,14 +1393,13 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 		                    "configured_model_protected", "conflict",
 		                    "cannot delete model '" + dr.model + "' backing '" + prot +
 		                            "' configured in router.toml",
-		                    cors.allow_origin, cors.vary);
+		                    cors);
 		return;
 	}
 	if (target_id.empty()) {
 		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "model_not_found", "not_found_error",
-		                    "model '" + dr.model + "' not found",
-		                    cors.allow_origin, cors.vary);
+		                    "model '" + dr.model + "' not found", cors);
 		return;
 	}
 
@@ -2008,20 +1409,20 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 		std::lock_guard<std::mutex> plk(api_pull_mu_);
 		for (const auto &k : active_api_pulls_) {
 			if (pull_delete_keys_conflict(k, del_key)) {
-				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-				                    "pull_in_progress", "conflict",
+				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama,
+				                    "conflict", "pull_in_progress", "conflict",
 				                    "cannot delete model '" + target_id +
 				                            "' while pull is in progress",
-				                    cors.allow_origin, cors.vary);
+				                    cors);
 				return;
 			}
 		}
 		for (const auto &k : active_api_deletes_) {
 			if (pull_delete_keys_conflict(k, del_key)) {
-				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-				                    "delete_in_progress", "conflict",
-				                    "delete already in progress for '" + target_id + "'",
-				                    cors.allow_origin, cors.vary);
+				send_error_envelope(
+					client_fd, 409, ErrorEnvelope::Ollama, "conflict",
+					"delete_in_progress", "conflict",
+					"delete already in progress for '" + target_id + "'", cors);
 				return;
 			}
 		}
@@ -2052,7 +1453,7 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 			                    "model_has_dependents", "conflict",
 			                    "cannot delete model '" + target_id +
 			                            "': referenced by custom model(s): " + list,
-			                    cors.allow_origin, cors.vary);
+			                    cors);
 			return;
 		}
 	}
@@ -2068,7 +1469,7 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 		                    "configured_model_protected", "conflict",
 		                    "cannot delete model '" + dr.model + "' backing '" + prot +
 		                            "' configured in router.toml",
-		                    cors.allow_origin, cors.vary);
+		                    cors);
 		return;
 	}
 	bool in_pool = false;
@@ -2085,18 +1486,20 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 			if (sl.id == target_id) {
 				if (sl.pinned) {
 					rlk.unlock();
-					send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-					                    "model_pinned", "conflict",
-					                    "cannot delete pinned model '" + target_id + "'",
-					                    cors.allow_origin, cors.vary);
+					send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama,
+					                    "conflict", "model_pinned", "conflict",
+					                    "cannot delete pinned model '" +
+					                            target_id + "'",
+					                    cors);
 					return;
 				}
 				if (sl.active_requests > 0u || sl.state == SlotState::Loading) {
 					rlk.unlock();
-					send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-					                    "model_busy", "conflict",
-					                    "model '" + target_id + "' is currently busy",
-					                    cors.allow_origin, cors.vary);
+					send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama,
+					                    "conflict", "model_busy", "conflict",
+					                    "model '" + target_id +
+					                            "' is currently busy",
+					                    cors);
 					return;
 				}
 				break;
@@ -2115,8 +1518,9 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 			rlk.unlock();
 			send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
 			                    "delete_failed", "api_error",
-			                    droperr.empty() ? "failed to detach model before delete" : droperr,
-			                    cors.allow_origin, cors.vary);
+			                    droperr.empty() ? "failed to detach model before delete"
+			                                    : droperr,
+			                    cors);
 			return;
 		}
 		{
@@ -2130,10 +1534,10 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 			if (sl.id == target_id) {
 				(void)refresh_discovered_catalog_locked();
 				rlk.unlock();
-				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-				                    "model_busy", "conflict",
+				send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama,
+				                    "conflict", "model_busy", "conflict",
 				                    "model '" + target_id + "' is currently busy",
-				                    cors.allow_origin, cors.vary);
+				                    cors);
 				return;
 			}
 		}
@@ -2146,50 +1550,45 @@ void CinderRouterServer::handle_ollama_delete(int client_fd,
 	if (rrc == -ENOENT) {
 		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "model_not_found", "not_found_error",
-		                    "model '" + target_id + "' not found in cache",
-		                    cors.allow_origin, cors.vary);
+		                    "model '" + target_id + "' not found in cache", cors);
 		return;
 	}
 	if (rrc != 0) {
 		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
 		                    "delete_failed", "api_error",
-		                    rerr.empty() ? "failed to delete cached model" : rerr,
-		                    cors.allow_origin, cors.vary);
+		                    rerr.empty() ? "failed to delete cached model" : rerr, cors);
 		return;
 	}
-	send_http_response(client_fd, 200, "application/json", "{}", cors.allow_origin, cors.vary);
+	send_http_response(client_fd, 200, "application/json", "{}", cors);
 }
 
-void CinderRouterServer::handle_ollama_copy(int client_fd,
-                                            const CorsPolicy &cors,
+void CinderRouterServer::handle_ollama_copy(int client_fd, const http::HttpReplyContext &cors,
                                             const std::string &body)
 {
 	JsonValue j;
 	if (json_parse(body, j) != 0 || !j.is_object()) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "invalid_json", "invalid_request_error",
-		                    "request body must be a JSON object", cors.allow_origin, cors.vary);
+		                    "request body must be a JSON object", cors);
 		return;
 	}
 	OllamaCopyRequest cpr;
 	std::string       perr;
 	if (parse_ollama_copy_request(j, cpr, perr) != 0) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
-		                    "invalid_request", "invalid_request_error", perr,
-		                    cors.allow_origin, cors.vary);
+		                    "invalid_request", "invalid_request_error", perr, cors);
 		return;
 	}
 	if (!is_valid_custom_ollama_model_name(cpr.destination)) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "invalid_model_name", "invalid_request_error",
-		                    "invalid destination model name: " + cpr.destination,
-		                    cors.allow_origin, cors.vary);
+		                    "invalid destination model name: " + cpr.destination, cors);
 		return;
 	}
 	if (!ollama_store_) {
 		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
 		                    "store_unavailable", "api_error",
-		                    "custom model store is unavailable", cors.allow_origin, cors.vary);
+		                    "custom model store is unavailable", cors);
 		return;
 	}
 
@@ -2198,8 +1597,9 @@ void CinderRouterServer::handle_ollama_copy(int client_fd,
 	if (name_collides_with_base_catalog(cfg, cpr.destination)) {
 		send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
 		                    "model_name_conflict", "conflict",
-		                    "cannot overwrite configured or cached model '" + cpr.destination + "'",
-		                    cors.allow_origin, cors.vary);
+		                    "cannot overwrite configured or cached model '" +
+		                            cpr.destination + "'",
+		                    cors);
 		return;
 	}
 
@@ -2210,8 +1610,7 @@ void CinderRouterServer::handle_ollama_copy(int client_fd,
 	if (!resolve_custom_or_router_model(cfg, cpr.source, base, prof, adapters, &src_custom) || !base) {
 		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "model_not_found", "not_found_error",
-		                    "source model '" + cpr.source + "' not found",
-		                    cors.allow_origin, cors.vary);
+		                    "source model '" + cpr.source + "' not found", cors);
 		return;
 	}
 
@@ -2238,53 +1637,49 @@ void CinderRouterServer::handle_ollama_copy(int client_fd,
 	if (ollama_store_->upsert(std::move(dst), &serr) != 0) {
 		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
 		                    "store_error", "api_error",
-		                    serr.empty() ? "failed to save copied model" : serr,
-		                    cors.allow_origin, cors.vary);
+		                    serr.empty() ? "failed to save copied model" : serr, cors);
 		return;
 	}
-	send_http_response(client_fd, 200, "application/json", "{}", cors.allow_origin, cors.vary);
+	send_http_response(client_fd, 200, "application/json", "{}", cors);
 }
 
-void CinderRouterServer::handle_ollama_create(int client_fd,
-                                              const CorsPolicy &cors,
+void CinderRouterServer::handle_ollama_create(int client_fd, const http::HttpReplyContext &cors,
                                               const std::string &body)
 {
 	JsonValue j;
 	if (json_parse(body, j) != 0 || !j.is_object()) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "invalid_json", "invalid_request_error",
-		                    "request body must be a JSON object", cors.allow_origin, cors.vary);
+		                    "request body must be a JSON object", cors);
 		return;
 	}
 	OllamaCreateRequest crt;
 	std::string         perr;
 	if (parse_ollama_create_request(j, crt, perr) != 0) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
-		                    "invalid_request", "invalid_request_error", perr,
-		                    cors.allow_origin, cors.vary);
+		                    "invalid_request", "invalid_request_error", perr, cors);
 		return;
 	}
 	if (!is_valid_custom_ollama_model_name(crt.model)) {
 		send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "invalid_model_name", "invalid_request_error",
-		                    "invalid custom model name: " + crt.model,
-		                    cors.allow_origin, cors.vary);
+		                    "invalid custom model name: " + crt.model, cors);
 		return;
 	}
 	if (!ollama_store_) {
 		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
 		                    "store_unavailable", "api_error",
-		                    "custom model store is unavailable", cors.allow_origin, cors.vary);
+		                    "custom model store is unavailable", cors);
 		return;
 	}
 
 	std::lock_guard<std::mutex> llk(lifecycle_mu_);
 	const RouterConfig          cfg = copy_config();
 	if (name_collides_with_base_catalog(cfg, crt.model)) {
-		send_error_envelope(client_fd, 409, ErrorEnvelope::Ollama, "conflict",
-		                    "model_name_conflict", "conflict",
-		                    "cannot overwrite configured or cached model '" + crt.model + "'",
-		                    cors.allow_origin, cors.vary);
+		send_error_envelope(
+			client_fd, 409, ErrorEnvelope::Ollama, "conflict", "model_name_conflict",
+			"conflict",
+			"cannot overwrite configured or cached model '" + crt.model + "'", cors);
 		return;
 	}
 
@@ -2297,8 +1692,7 @@ void CinderRouterServer::handle_ollama_create(int client_fd,
 	    !base) {
 		send_error_envelope(client_fd, 404, ErrorEnvelope::Ollama, "invalid_request_error",
 		                    "model_not_found", "not_found_error",
-		                    "base model '" + crt.from + "' not found",
-		                    cors.allow_origin, cors.vary);
+		                    "base model '" + crt.from + "' not found", cors);
 		return;
 	}
 
@@ -2306,18 +1700,21 @@ void CinderRouterServer::handle_ollama_create(int client_fd,
 	for (const std::string &ad : crt.adapters) {
 		if (ad.find('/') != std::string::npos || ad.find('\\') != std::string::npos ||
 		    ad.find("..") != std::string::npos) {
-			send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
-			                    "invalid_adapter", "invalid_request_error",
-			                    "adapter must be a named LoRA on the base model, not a path: " + ad,
-			                    cors.allow_origin, cors.vary);
+			send_error_envelope(
+				client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
+				"invalid_adapter", "invalid_request_error",
+				"adapter must be a named LoRA on the base model, not a path: " + ad,
+				cors);
 			return;
 		}
 		if (std::find(base->lora_names.begin(), base->lora_names.end(), ad) ==
 		    base->lora_names.end()) {
-			send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama, "invalid_request_error",
-			                    "unknown_adapter", "invalid_request_error",
-			                    "unknown LoRA adapter '" + ad + "' for base model '" + base->id + "'",
-			                    cors.allow_origin, cors.vary);
+			send_error_envelope(client_fd, 400, ErrorEnvelope::Ollama,
+			                    "invalid_request_error", "unknown_adapter",
+			                    "invalid_request_error",
+			                    "unknown LoRA adapter '" + ad + "' for base model '" +
+			                            base->id + "'",
+			                    cors);
 			return;
 		}
 	}
@@ -2357,8 +1754,7 @@ void CinderRouterServer::handle_ollama_create(int client_fd,
 	if (ollama_store_->upsert(std::move(cm), &serr) != 0) {
 		send_error_envelope(client_fd, 500, ErrorEnvelope::Ollama, "server_error",
 		                    "store_error", "api_error",
-		                    serr.empty() ? "failed to persist custom model" : serr,
-		                    cors.allow_origin, cors.vary);
+		                    serr.empty() ? "failed to persist custom model" : serr, cors);
 		return;
 	}
 
@@ -2367,12 +1763,11 @@ void CinderRouterServer::handle_ollama_create(int client_fd,
 		ndjson += format_ollama_status("reading model metadata") + "\n";
 		ndjson += format_ollama_status("writing manifest") + "\n";
 		ndjson += format_ollama_status("success") + "\n";
-		send_http_response(client_fd, 200, "application/x-ndjson", ndjson,
-		                   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/x-ndjson", ndjson, cors);
 		return;
 	}
 	send_http_response(client_fd, 200, "application/json", format_ollama_status("success"),
-	                   cors.allow_origin, cors.vary);
+	                   cors);
 }
 
 uint16_t CinderRouterServer::bound_port() const
@@ -2393,14 +1788,12 @@ int CinderRouterServer::start(std::string *err)
 		set_err(err, "router server already started");
 		return -EALREADY;
 	}
-	if (!is_valid_api_key(opts_.api_key)) {
+	if (!http::is_valid_api_key(opts_.api_key)) {
 		set_err(err, "invalid --api-key (must be printable non-whitespace ASCII)");
 		return -EINVAL;
 	}
-	if (int crc = parse_cors_origin_config(opts_.cors_origin, cors_wildcard_, cors_allowed_origins_, err);
-	    crc != 0) {
+	if (int crc = http::parse_cors_origin_config(opts_.cors_origin, cors_cfg_, err); crc != 0)
 		return crc;
-	}
 	if (opts_.max_connections == 0u)
 		opts_.max_connections = 64u;
 	if (opts_.socket_path.empty())
@@ -2819,8 +2212,10 @@ void CinderRouterServer::accept_loop()
 				}
 			}
 			if (!accepted) {
-				send_error_json(cfd, 503, false, "server_error", "too_many_connections",
-						"overloaded_error", "router connection limit reached", "", false);
+				send_error_json(cfd, 503, false, "server_error",
+				                "too_many_connections", "overloaded_error",
+				                "router connection limit reached",
+				                http::HttpReplyContext{});
 				::close(cfd);
 				continue;
 			}
@@ -2855,104 +2250,79 @@ void CinderRouterServer::accept_loop()
 
 void CinderRouterServer::handle_connection(int client_fd)
 {
-	HttpRequest req;
-	int rrc = read_http_request(client_fd,
-	                            max_request_body_bytes_.load(std::memory_order_acquire), req);
-	if (rrc == -EAGAIN)
+	http::HttpRequest req;
+	std::string rerr;
+	const int rrc = http::read_http_request(
+		client_fd, req, max_request_body_bytes_.load(std::memory_order_acquire), 30000,
+		&rerr);
+	if (rrc < 0)
 		return;
 	const ErrorEnvelope err_env =
 		req.path.empty() ? ErrorEnvelope::OpenAi : error_envelope_for_path(req.path);
-	if (rrc == -EFBIG) {
-		send_error_envelope(client_fd, 413, err_env, "invalid_request_error",
-		                    "payload_too_large", "request_too_large",
-		                    "request payload too large", "", false);
-		return;
-	}
-	if (rrc == -ETIMEDOUT) {
-		send_error_envelope(client_fd, 408, err_env, "invalid_request_error",
-		                    "request_timeout", "invalid_request_error", "request timed out",
-		                    "", false);
-		return;
-	}
-	if (rrc != 0) {
-		send_error_envelope(client_fd, 400, err_env, "invalid_request_error", "bad_request",
-		                    "invalid_request_error", "malformed HTTP request", "", false);
+	if (rrc > 0) {
+		if (rrc == 413) {
+			send_error_envelope(client_fd, 413, err_env, "invalid_request_error",
+			                    "payload_too_large", "request_too_large",
+			                    rerr.empty() ? "request payload too large" : rerr,
+			                    http::HttpReplyContext{});
+		} else {
+			send_error_envelope(client_fd, rrc, err_env, "invalid_request_error",
+			                    "bad_request", "invalid_request_error",
+			                    rerr.empty() ? http::http_status_text(rrc) : rerr,
+			                    http::HttpReplyContext{});
+		}
 		return;
 	}
 
 	/* Block DNS rebinding on loopback listeners (matching cinder-serve). */
 	if (bound_loopback_) {
 		if (auto hit = req.headers.find("host");
-		    hit != req.headers.end() && !is_loopback_host_header(hit->second)) {
+		    hit != req.headers.end() && !http::is_loopback_host_header(hit->second)) {
 			send_error_envelope(
 				client_fd, 403, err_env, "invalid_request_error", "host_forbidden",
 				"permission_error",
-				"non-loopback Host header rejected on loopback listener", "",
-				false);
+				"non-loopback Host header rejected on loopback listener",
+				http::HttpReplyContext{});
 			return;
 		}
 	}
 
 	/* Evaluate CORS */
-	CorsPolicy cors;
+	http::HttpReplyContext cors{};
 	bool origin_rejected = false;
-	if (auto oit = req.headers.find("origin"); oit != req.headers.end()) {
-		const std::string &origin = oit->second;
-		if (origin.find('\r') != std::string::npos || origin.find('\n') != std::string::npos) {
-			origin_rejected = true;
-		} else if (cors_wildcard_) {
-			cors.allow_origin = "*";
-		} else if (!cors_allowed_origins_.empty()) {
-			bool matched = false;
-			for (const auto &a : cors_allowed_origins_) {
-				if (a == origin) {
-					cors.allow_origin = origin;
-					cors.vary         = true;
-					matched           = true;
-					break;
-				}
-			}
-			if (!matched)
-				origin_rejected = true;
-		} else if (is_loopback_origin(origin)) {
-			cors.allow_origin = origin;
-			cors.vary         = true;
-		} else {
-			origin_rejected = true;
-		}
-	} else if (cors_wildcard_) {
-		cors.allow_origin = "*";
-	}
+	http::evaluate_cors_policy(req.headers, cors_cfg_, /*allow_scope_hdr=*/false,
+	                           /*is_preflight=*/(req.method == "OPTIONS"), cors,
+	                           origin_rejected);
 
 	if (origin_rejected) {
 		send_error_envelope(client_fd, 403, err_env, "invalid_request_error",
 		                    "origin_forbidden", "permission_error",
-		                    "Origin not allowed by CORS policy", "", false);
+		                    "Origin not allowed by CORS policy", http::HttpReplyContext{});
 		return;
 	}
 
 	if (req.method == "OPTIONS") {
-		send_http_response(client_fd, 204, nullptr, "", cors.allow_origin, cors.vary,
-				   "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-				   "Access-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta\r\n"
-				   "Access-Control-Max-Age: 86400\r\n");
+		cors.is_preflight = true;
+		send_http_response(client_fd, 204, nullptr, "", cors,
+		                   "Access-Control-Max-Age: 86400\r\n");
 		return;
 	}
 
 	/* Reject cross-site browser POST/DELETE requests when no explicit CORS opt-in is configured. */
-	if ((req.method == "POST" || req.method == "DELETE") &&
-	    !cors_wildcard_ && cors_allowed_origins_.empty() &&
-	    is_cross_site_fetch(req.headers)) {
+	if ((req.method == "POST" || req.method == "DELETE") && !cors_cfg_.wildcard &&
+	    cors_cfg_.allowed.empty() && http::is_cross_site_fetch(req.headers)) {
 		send_error_envelope(client_fd, 403, err_env, "invalid_request_error",
 		                    "cross_site_forbidden", "permission_error",
-		                    "cross-site browser " + req.method + " rejected", "", false);
+		                    "cross-site browser " + req.method + " rejected",
+		                    http::HttpReplyContext{});
 		return;
 	}
 	/* Health endpoints are always unauthenticated */
 	if (req.path == "/health" || req.path == "/v1/health") {
 		if (req.method != "GET") {
-			send_error_json(client_fd, 405, false, "invalid_request_error", "method_not_allowed",
-					"invalid_request_error", "method not allowed", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
 			return;
 		}
 		const RouterConfig cfg        = copy_config();
@@ -2962,24 +2332,24 @@ void CinderRouterServer::handle_connection(int client_fd)
 		out["mode"]              = "router";
 		out["loaded_models"]     = static_cast<int64_t>(snap.loaded_count);
 		out["configured_models"] = static_cast<int64_t>(cfg.models.size());
-		send_http_response(client_fd, 200, "application/json", json_stringify(out),
-				   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(out), cors);
 		return;
 	}
 
 	/* Enforce external API key on all other endpoints */
-	if (!verify_request_api_key(req.headers, opts_.api_key)) {
+	if (!http::verify_request_api_key(req.headers, opts_.api_key)) {
 		send_error_envelope(client_fd, 401, err_env, "authentication_error",
 		                    "invalid_api_key", "authentication_error",
-		                    "invalid or missing API key", cors.allow_origin, cors.vary);
+		                    "invalid or missing API key", cors);
 		return;
 	}
 
 	/* GET /v1/models */
 	if (req.path == "/v1/models") {
 		if (req.method != "GET") {
-			send_error_json(client_fd, 405, false, "invalid_request_error", "method_not_allowed",
-					"invalid_request_error", "method not allowed", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
 			return;
 		}
 		const RouterConfig cfg        = copy_config();
@@ -3090,8 +2460,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		JsonValue root = JsonValue::make_object();
 		root["object"] = "list";
 		root["data"]   = std::move(data);
-		send_http_response(client_fd, 200, "application/json", json_stringify(root),
-				   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(root), cors);
 		return;
 	}
 
@@ -3100,14 +2469,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 		if (req.method != "GET") {
 			send_error_envelope(client_fd, 405, ErrorEnvelope::Ollama,
 			                    "invalid_request_error", "method_not_allowed",
-			                    "invalid_request_error", "method not allowed",
-			                    cors.allow_origin, cors.vary);
+			                    "invalid_request_error", "method not allowed", cors);
 			return;
 		}
 		JsonValue root = JsonValue::make_object();
 		root["version"] = read_cinder_version(paths_);
-		send_http_response(client_fd, 200, "application/json", json_stringify(root),
-		                   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(root), cors);
 		return;
 	}
 
@@ -3116,8 +2483,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		if (req.method != "GET") {
 			send_error_envelope(client_fd, 405, ErrorEnvelope::Ollama,
 			                    "invalid_request_error", "method_not_allowed",
-			                    "invalid_request_error", "method not allowed",
-			                    cors.allow_origin, cors.vary);
+			                    "invalid_request_error", "method not allowed", cors);
 			return;
 		}
 		const RouterConfig cfg = copy_config();
@@ -3209,8 +2575,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 		JsonValue root = JsonValue::make_object();
 		root["models"] = std::move(models);
-		send_http_response(client_fd, 200, "application/json", json_stringify(root),
-		                   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(root), cors);
 		return;
 	}
 
@@ -3219,8 +2584,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		if (req.method != "GET") {
 			send_error_envelope(client_fd, 405, ErrorEnvelope::Ollama,
 			                    "invalid_request_error", "method_not_allowed",
-			                    "invalid_request_error", "method not allowed",
-			                    cors.allow_origin, cors.vary);
+			                    "invalid_request_error", "method not allowed", cors);
 			return;
 		}
 		const RouterConfig cfg = copy_config();
@@ -3276,8 +2640,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 		JsonValue root = JsonValue::make_object();
 		root["models"] = std::move(models);
-		send_http_response(client_fd, 200, "application/json", json_stringify(root),
-		                   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(root), cors);
 		return;
 	}
 
@@ -3286,11 +2649,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 	    req.path == "/api/create") {
 		const char *expected = (req.path == "/api/delete") ? "DELETE" : "POST";
 		if (req.method != expected) {
-			send_error_envelope(client_fd, 405, ErrorEnvelope::Ollama,
-			                    "invalid_request_error", "method_not_allowed",
-			                    "invalid_request_error",
-			                    std::string("method not allowed; expected ") + expected,
-			                    cors.allow_origin, cors.vary);
+			send_error_envelope(
+				client_fd, 405, ErrorEnvelope::Ollama, "invalid_request_error",
+				"method_not_allowed", "invalid_request_error",
+				std::string("method not allowed; expected ") + expected, cors);
 			return;
 		}
 		if (req.path == "/api/pull")
@@ -3307,8 +2669,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 	/* GET /v1/status */
 	if (req.path == "/v1/status") {
 		if (req.method != "GET") {
-			send_error_json(client_fd, 405, false, "invalid_request_error", "method_not_allowed",
-					"invalid_request_error", "method not allowed", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
 			return;
 		}
 		const RouterConfig cfg        = copy_config();
@@ -3400,16 +2763,16 @@ void CinderRouterServer::handle_connection(int client_fd)
 		root["hardware"]    = std::move(hw);
 		root["models"]      = std::move(models);
 		root["keep_awake_active"] = keep_awake_ && keep_awake_->is_active();
-		send_http_response(client_fd, 200, "application/json", json_stringify(root),
-				   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(root), cors);
 		return;
 	}
 
 	/* GET /metrics */
 	if (req.path == "/metrics") {
 		if (req.method != "GET") {
-			send_error_json(client_fd, 405, false, "invalid_request_error", "method_not_allowed",
-					"invalid_request_error", "method not allowed", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
 			return;
 		}
 		const PoolStatusSnapshot snap = pool_->snapshot();
@@ -3467,24 +2830,26 @@ void CinderRouterServer::handle_connection(int client_fd)
 		    << "# TYPE cinder_router_keep_awake_active gauge\n"
 		    << "cinder_router_keep_awake_active "
 		    << ((keep_awake_ && keep_awake_->is_active()) ? 1 : 0) << "\n";
-		send_http_response(client_fd, 200, "text/plain; version=0.0.4; charset=utf-8", out.str(),
-				   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "text/plain; version=0.0.4; charset=utf-8",
+		                   out.str(), cors);
 		return;
 	}
 
 	/* POST /v1/models/load */
 	if (req.path == "/v1/models/load") {
 		if (req.method != "POST") {
-			send_error_json(client_fd, 405, false, "invalid_request_error", "method_not_allowed",
-					"invalid_request_error", "method not allowed", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
 			return;
 		}
 		JsonValue body;
 		const JsonValue *mv = nullptr;
 		if (json_parse(req.body, body) != 0 || !body.is_object() ||
 		    !(mv = body.find("model")) || !mv->is_string() || mv->as_string().empty()) {
-			send_error_json(client_fd, 400, false, "invalid_request_error", "model_required",
-					"invalid_request_error", "field 'model' is required", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 400, false, "invalid_request_error",
+			                "model_required", "invalid_request_error",
+			                "field 'model' is required", cors);
 			return;
 		}
 		const std::string requested = mv->as_string();
@@ -3492,8 +2857,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 		const RouterModelConfig *m = nullptr;
 		const RouterProfile *prof = nullptr;
 		if (!resolve_router_model_name(cfg, requested, m, prof)) {
-			send_error_json(client_fd, 404, false, "invalid_request_error", "model_not_found",
-					"not_found_error", "unknown model: " + requested, cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 404, false, "invalid_request_error",
+			                "model_not_found", "not_found_error",
+			                "unknown model: " + requested, cors);
 			return;
 		}
 		const ActiveKeepAwake::Lease keep_awake_load = keep_awake_lease();
@@ -3501,8 +2867,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 		if (!acq.ok()) {
 			const int st = (acq.error == AcquireError::NotFound) ? 404
 				       : (acq.error == AcquireError::LoadFailed) ? 502 : 503;
-			send_error_json(client_fd, st, false, "server_error", acquire_error_name(acq.error),
-					"overloaded_error", acq.message, cors.allow_origin, cors.vary);
+			send_error_json(client_fd, st, false, "server_error",
+			                acquire_error_name(acq.error), "overloaded_error",
+			                acq.message, cors);
 			return;
 		}
 		acq.lease.release();
@@ -3512,24 +2879,25 @@ void CinderRouterServer::handle_connection(int client_fd)
 		resp["cold_load"] = acq.cold_load;
 		resp["evicted"]   = static_cast<int64_t>(acq.evicted);
 		resp["plan"]      = fit_plan_to_json(acq.plan);
-		send_http_response(client_fd, 200, "application/json", json_stringify(resp),
-				   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(resp), cors);
 		return;
 	}
 
 	/* POST /v1/models/unload */
 	if (req.path == "/v1/models/unload") {
 		if (req.method != "POST") {
-			send_error_json(client_fd, 405, false, "invalid_request_error", "method_not_allowed",
-					"invalid_request_error", "method not allowed", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
 			return;
 		}
 		JsonValue body;
 		const JsonValue *mv = nullptr;
 		if (json_parse(req.body, body) != 0 || !body.is_object() ||
 		    !(mv = body.find("model")) || !mv->is_string() || mv->as_string().empty()) {
-			send_error_json(client_fd, 400, false, "invalid_request_error", "model_required",
-					"invalid_request_error", "field 'model' is required", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 400, false, "invalid_request_error",
+			                "model_required", "invalid_request_error",
+			                "field 'model' is required", cors);
 			return;
 		}
 		const std::string requested = mv->as_string();
@@ -3539,37 +2907,41 @@ void CinderRouterServer::handle_connection(int client_fd)
 		const RouterModelConfig *m = nullptr;
 		const RouterProfile *prof = nullptr;
 		if (!resolve_router_model_name(cfg, requested, m, prof)) {
-			send_error_json(client_fd, 404, false, "invalid_request_error", "model_not_found",
-					"not_found_error", "unknown model: " + requested, cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 404, false, "invalid_request_error",
+			                "model_not_found", "not_found_error",
+			                "unknown model: " + requested, cors);
 			return;
 		}
 		std::string uerr;
 		int urc = pool_->unload_model(m->id, force, &uerr);
 		if (urc == -EBUSY) {
-			send_error_json(client_fd, 409, false, "invalid_request_error", "model_busy",
-					"invalid_request_error",
-					uerr.empty() ? "cannot unload model while requests are active" : uerr,
-					cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 409, false, "invalid_request_error",
+			                "model_busy", "invalid_request_error",
+			                uerr.empty()
+			                        ? "cannot unload model while requests are active"
+			                        : uerr,
+			                cors);
 			return;
 		}
 		if (urc != 0) {
-			send_error_json(client_fd, urc == -ENOENT ? 404 : 500, false, "server_error", "unload_failed",
-					"api_error", uerr.empty() ? "unload failed" : uerr, cors.allow_origin, cors.vary);
+			send_error_json(client_fd, urc == -ENOENT ? 404 : 500, false,
+			                "server_error", "unload_failed", "api_error",
+			                uerr.empty() ? "unload failed" : uerr, cors);
 			return;
 		}
 		JsonValue resp = JsonValue::make_object();
 		resp["status"] = "unloaded";
 		resp["model"]  = m->id;
-		send_http_response(client_fd, 200, "application/json", json_stringify(resp),
-				   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(resp), cors);
 		return;
 	}
 
 	/* POST /v1/memory/release */
 	if (req.path == "/v1/memory/release") {
 		if (req.method != "POST") {
-			send_error_json(client_fd, 405, false, "invalid_request_error", "method_not_allowed",
-					"invalid_request_error", "method not allowed", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
 			return;
 		}
 		std::string device_scope = "all";
@@ -3577,9 +2949,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 		if (!trim_ws(req.body).empty()) {
 			JsonValue body;
 			if (json_parse(req.body, body) != 0 || !body.is_object()) {
-				send_error_json(client_fd, 400, false, "invalid_request_error", "invalid_json",
-						"invalid_request_error", "expected JSON object body",
-						cors.allow_origin, cors.vary);
+				send_error_json(client_fd, 400, false, "invalid_request_error",
+				                "invalid_json", "invalid_request_error",
+				                "expected JSON object body", cors);
 				return;
 			}
 			if (const JsonValue *dv = body.find("device")) {
@@ -3589,16 +2961,17 @@ void CinderRouterServer::handle_connection(int client_fd)
 						"invalid_device", "invalid_request_error",
 						"device must be 'all', 'metal', 'hip', 'cuda', or "
 						"'<hip|cuda>:<0..15>'",
-						cors.allow_origin, cors.vary);
+						cors);
 					return;
 				}
 				device_scope = dv->as_string();
 			}
 			if (const JsonValue *pv = body.find("include_pinned")) {
 				if (!pv->is_bool()) {
-					send_error_json(client_fd, 400, false, "invalid_request_error", "invalid_param",
-							"invalid_request_error", "include_pinned must be a boolean",
-							cors.allow_origin, cors.vary);
+					send_error_json(client_fd, 400, false,
+					                "invalid_request_error", "invalid_param",
+					                "invalid_request_error",
+					                "include_pinned must be a boolean", cors);
 					return;
 				}
 				include_pinned = pv->as_bool();
@@ -3606,8 +2979,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 		ReleaseReport rep = pool_->release_memory(device_scope, include_pinned);
 		if (!rep.error.empty()) {
-			send_error_json(client_fd, 400, false, "invalid_request_error", "invalid_device",
-					"invalid_request_error", rep.error, cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 400, false, "invalid_request_error",
+			                "invalid_device", "invalid_request_error", rep.error, cors);
 			return;
 		}
 		auto to_arr = [](const std::vector<std::string> &v) {
@@ -3621,34 +2994,32 @@ void CinderRouterServer::handle_connection(int client_fd)
 		resp["released"]       = to_arr(rep.released);
 		resp["skipped_busy"]   = to_arr(rep.skipped_busy);
 		resp["skipped_pinned"] = to_arr(rep.skipped_pinned);
-		send_http_response(client_fd, 200, "application/json", json_stringify(resp),
-				   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(resp), cors);
 		return;
 	}
 
 	/* POST /v1/router/reload */
 	if (req.path == "/v1/router/reload") {
 		if (req.method != "POST") {
-			send_error_json(client_fd, 405, false, "invalid_request_error", "method_not_allowed",
-					"invalid_request_error", "method not allowed", cors.allow_origin, cors.vary);
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
 			return;
 		}
 		std::string rerr;
 		int rrc2 = reload_config(&rerr);
 		if (rrc2 != 0) {
 			const int st = (rrc2 == -EINVAL || rrc2 == -ENOENT || rrc2 == -EFBIG) ? 400 : 500;
-			send_error_json(client_fd, st, false, "invalid_request_error", "reload_failed",
-					"invalid_request_error",
-					rerr.empty() ? "config reload failed" : rerr,
-					cors.allow_origin, cors.vary);
+			send_error_json(client_fd, st, false, "invalid_request_error",
+			                "reload_failed", "invalid_request_error",
+			                rerr.empty() ? "config reload failed" : rerr, cors);
 			return;
 		}
 		const RouterConfig cur = copy_config();
 		JsonValue resp = JsonValue::make_object();
 		resp["status"]            = "reloaded";
 		resp["configured_models"] = static_cast<int64_t>(cur.models.size());
-		send_http_response(client_fd, 200, "application/json", json_stringify(resp),
-				   cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200, "application/json", json_stringify(resp), cors);
 		return;
 	}
 
@@ -3663,18 +3034,18 @@ void CinderRouterServer::handle_connection(int client_fd)
 			if (!method_ok) {
 				send_error_json(client_fd, 405, false, "invalid_request_error",
 				                "method_not_allowed", "invalid_request_error",
-				                "method not allowed", cors.allow_origin, cors.vary);
+				                "method not allowed", cors);
 				return;
 			}
 			std::string owner_model_id;
 			pid_t owner_pid = 0;
 			if (!lookup_response_route(resp_item_id, owner_model_id, owner_pid)) {
-				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				send_response_not_found(client_fd, cors);
 				return;
 			}
 			if (!is_slot_ready_with_pid(owner_model_id, owner_pid)) {
 				prune_response_route(resp_item_id, owner_pid);
-				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				send_response_not_found(client_fd, cors);
 				return;
 			}
 			const RouterConfig cfg = copy_config();
@@ -3683,19 +3054,18 @@ void CinderRouterServer::handle_connection(int client_fd)
 			if (!acq.ok()) {
 				if (acq.error == AcquireError::NotFound) {
 					prune_response_route(resp_item_id, owner_pid);
-					send_response_not_found(client_fd, cors.allow_origin,
-					                        cors.vary);
+					send_response_not_found(client_fd, cors);
 					return;
 				}
 				const int status = (acq.error == AcquireError::LoadFailed) ? 502 : 503;
 				send_error_json(client_fd, status, false, "server_error",
 				                acquire_error_name(acq.error), "api_error",
-				                acq.message, cors.allow_origin, cors.vary);
+				                acq.message, cors);
 				return;
 			}
 			if (acq.lease.pid() != owner_pid) {
 				prune_response_route(resp_item_id, owner_pid);
-				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				send_response_not_found(client_fd, cors);
 				return;
 			}
 			forward_http_to_child(client_fd, cors, owner_model_id, acq, req.path,
@@ -3708,8 +3078,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	/* Forwarded inference and utility routes */
 	if (!is_forwarded_inference_path(req.path)) {
 		send_error_envelope(client_fd, 404, err_env, "invalid_request_error", "not_found",
-		                    "not_found_error", "unknown endpoint: " + req.path,
-		                    cors.allow_origin, cors.vary);
+		                    "not_found_error", "unknown endpoint: " + req.path, cors);
 		return;
 	}
 	const bool voices_bodyless =
@@ -3721,8 +3090,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		                       : is_tts_voices_item_path(req.path) ? "expected DELETE"
 		                                                           : "expected POST";
 		send_error_envelope(client_fd, 405, err_env, "invalid_request_error",
-		                    "method_not_allowed", "invalid_request_error", expected,
-		                    cors.allow_origin, cors.vary);
+		                    "method_not_allowed", "invalid_request_error", expected, cors);
 		return;
 	}
 
@@ -3761,7 +3129,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 				send_error_envelope(client_fd, 404, err_env,
 				                    "invalid_request_error", "model_not_found",
 				                    "not_found_error", "no tts model is registered",
-				                    cors.allow_origin, cors.vary);
+				                    cors);
 				return;
 			}
 			if (tts_count > 1u) {
@@ -3770,7 +3138,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 				                    "invalid_request_error",
 				                    "multiple tts models are registered; pass "
 				                    "?model=<id>",
-				                    cors.allow_origin, cors.vary);
+				                    cors);
 				return;
 			}
 			requested_model = sole_tts;
@@ -3781,7 +3149,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 			                    "invalid_request", "invalid_request_error",
 			                    "missing Content-Type: multipart/form-data header",
-			                    cors.allow_origin, cors.vary);
+			                    cors);
 			return;
 		}
 		outbound_content_type = ct_it->second;
@@ -3791,16 +3159,15 @@ void CinderRouterServer::handle_connection(int client_fd)
 			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 			                    "invalid_request", "invalid_request_error",
 			                    merr.empty() ? "invalid multipart Content-Type" : merr,
-			                    cors.allow_origin, cors.vary);
+			                    cors);
 			return;
 		}
 		std::vector<MultipartPart> parts;
 		if (parse_multipart_form_data(req.body, boundary, parts, &merr) != 0) {
-			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
-			                    "invalid_request", "invalid_request_error",
-			                    merr.empty() ? "invalid multipart/form-data body"
-			                                 : merr,
-			                    cors.allow_origin, cors.vary);
+			send_error_envelope(
+				client_fd, 400, err_env, "invalid_request_error", "invalid_request",
+				"invalid_request_error",
+				merr.empty() ? "invalid multipart/form-data body" : merr, cors);
 			return;
 		}
 		for (const MultipartPart &p : parts) {
@@ -3814,7 +3181,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			                    "model_required", "invalid_request_error",
 			                    "multipart/form-data request must include a non-empty "
 			                    "'model' field",
-			                    cors.allow_origin, cors.vary);
+			                    cors);
 			return;
 		}
 	} else {
@@ -3823,8 +3190,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		    !req_json.is_object()) {
 			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 			                    "invalid_json", "invalid_request_error",
-			                    "request body must be a JSON object", cors.allow_origin,
-			                    cors.vary);
+			                    "request body must be a JSON object", cors);
 			return;
 		}
 
@@ -3857,12 +3223,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 			std::string owner_model_id;
 			pid_t owner_pid = 0;
 			if (!lookup_response_route(prev_resp_id, owner_model_id, owner_pid)) {
-				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				send_response_not_found(client_fd, cors);
 				return;
 			}
 			if (!is_slot_ready_with_pid(owner_model_id, owner_pid)) {
 				prune_response_route(prev_resp_id, owner_pid);
-				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				send_response_not_found(client_fd, cors);
 				return;
 			}
 			requested_model          = owner_model_id;
@@ -3888,22 +3254,20 @@ void CinderRouterServer::handle_connection(int client_fd)
 					send_error_envelope(
 						client_fd, 400, err_env, "invalid_request_error",
 						"model_required", "invalid_request_error",
-						"model is required", cors.allow_origin, cors.vary);
+						"model is required", cors);
 					return;
 				}
 			} else {
 				send_error_envelope(
 					client_fd, 400, err_env, "invalid_request_error",
 					"model_required", "invalid_request_error",
-					"request must include a non-empty 'model' field",
-					cors.allow_origin, cors.vary);
+					"request must include a non-empty 'model' field", cors);
 				return;
 			}
 		} else if (!mv->is_string() || mv->as_string().empty()) {
 			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 			                    "model_required", "invalid_request_error",
-			                    "request must include a non-empty 'model' field",
-			                    cors.allow_origin, cors.vary);
+			                    "request must include a non-empty 'model' field", cors);
 			return;
 		} else {
 			requested_model = mv->as_string();
@@ -3918,8 +3282,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	                                    resolved_adapters, &matched_custom)) {
 		send_error_envelope(client_fd, 404, err_env, "invalid_request_error",
 		                    "model_not_found", "not_found_error",
-		                    "model not found: " + requested_model, cors.allow_origin,
-		                    cors.vary);
+		                    "model not found: " + requested_model, cors);
 		return;
 	}
 	if (req.path == "/api/show" && matched_custom.has_value()) {
@@ -3936,11 +3299,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 		if (lookup_response_route(prev_resp_id, owner_model_id, owner_pid)) {
 			if (!is_slot_ready_with_pid(owner_model_id, owner_pid)) {
 				prune_response_route(prev_resp_id, owner_pid);
-				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				send_response_not_found(client_fd, cors);
 				return;
 			}
 			if (owner_model_id != m_ptr->id) {
-				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				send_response_not_found(client_fd, cors);
 				return;
 			}
 			required_owner_pid = owner_pid;
@@ -3957,7 +3320,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 				}
 			}
 			if (ready_pid <= 0) {
-				send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+				send_response_not_found(client_fd, cors);
 				return;
 			}
 			required_owner_pid = ready_pid;
@@ -3971,7 +3334,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 		                    "unsupported_lora_selection", "invalid_request_error",
 		                    "per-request LoRA selection is not supported on " + req.path,
-		                    cors.allow_origin, cors.vary);
+		                    cors);
 		return;
 	}
 	if (is_tts_path(req.path) && m_ptr->role != RouterModelRole::Auto &&
@@ -3981,7 +3344,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		                    "model '" + m_ptr->id + "' has role '" +
 		                            router_role_name(m_ptr->role) +
 		                            "' and does not serve " + req.path,
-		                    cors.allow_origin, cors.vary);
+		                    cors);
 		return;
 	}
 	if (!is_tts_path(req.path) && req.path != "/api/show" && req.path != "/tokenize" &&
@@ -3991,7 +3354,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		                    "model '" + m_ptr->id +
 		                            "' has role 'tts' and only serves /v1/audio/speech and "
 		                            "/v1/audio/voices",
-		                    cors.allow_origin, cors.vary);
+		                    cors);
 		return;
 	}
 	const std::string canonical_id    = m_ptr->id;
@@ -4031,9 +3394,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 		if (const JsonValue *kv = req_json.find("keep_alive")) {
 			std::string ka_err;
 			if (parse_ollama_keep_alive(*kv, keep_alive, ka_err) != 0) {
-				send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
-				                    "invalid_keep_alive", "invalid_request_error", ka_err,
-				                    cors.allow_origin, cors.vary);
+				send_error_envelope(client_fd, 400, err_env,
+				                    "invalid_request_error", "invalid_keep_alive",
+				                    "invalid_request_error", ka_err, cors);
 				return;
 			}
 			req_json.as_object().erase("keep_alive");
@@ -4072,8 +3435,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 					resp["load_duration"] = static_cast<int64_t>(0);
 					resp["prompt_eval_count"] = static_cast<int64_t>(0);
 				}
-				send_http_response(client_fd, 200, "application/json", json_stringify(resp),
-				                   cors.allow_origin, cors.vary);
+				send_http_response(client_fd, 200, "application/json",
+				                   json_stringify(resp), cors);
 				return;
 			}
 			const JsonValue *sv = req_json.find("stream");
@@ -4095,8 +3458,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 			std::string payload = json_stringify(resp);
 			if (streaming)
 				payload += "\n";
-			send_http_response(client_fd, 200, streaming ? "application/x-ndjson" : "application/json",
-			                   payload, cors.allow_origin, cors.vary);
+			send_http_response(client_fd, 200,
+			                   streaming ? "application/x-ndjson" : "application/json",
+			                   payload, cors);
 			return;
 		}
 	}
@@ -4182,7 +3546,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 				                    pull_err.empty() ? ("failed to pull model '" +
 				                                        model_ref + "'")
 				                                     : pull_err,
-				                    cors.allow_origin, cors.vary);
+				                    cors);
 				return;
 			}
 
@@ -4222,7 +3586,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 				                    "model_pull_failed", "api_error",
 				                    rerr.empty() ? "failed to register pulled model"
 				                                 : rerr,
-				                    cors.allow_origin, cors.vary);
+				                    cors);
 				return;
 			}
 		}
@@ -4244,11 +3608,14 @@ void CinderRouterServer::handle_connection(int client_fd)
 			}
 			send_error_envelope(client_fd, status, err_env, "server_error",
 			                    acquire_error_name(pre.error), anth_type, pre.message,
-			                    cors.allow_origin, cors.vary);
+			                    cors);
 			return;
 		}
-		if (keep_alive.present)
-			pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive));
+		if (keep_alive.present) {
+			pool_->set_slot_keep_alive(canonical_id,
+			                           router_keep_alive_pool_sec(keep_alive),
+			                           pre.lease.generation());
+		}
 		const JsonValue *sv = req_json.find("stream");
 		const bool       streaming = !(sv && sv->is_bool() && !sv->as_bool());
 		const std::string ts = format_rfc3339_utc(std::time(nullptr));
@@ -4268,8 +3635,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 		std::string payload = json_stringify(resp);
 		if (streaming)
 			payload += "\n";
-		send_http_response(client_fd, 200, streaming ? "application/x-ndjson" : "application/json",
-		                   payload, cors.allow_origin, cors.vary);
+		send_http_response(client_fd, 200,
+		                   streaming ? "application/x-ndjson" : "application/json", payload,
+		                   cors);
 		return;
 	}
 
@@ -4313,37 +3681,30 @@ void CinderRouterServer::handle_connection(int client_fd)
 			anth_type = "api_error";
 		}
 		send_error_envelope(client_fd, status, err_env, "server_error",
-		                    acquire_error_name(acq.error), anth_type, acq.message,
-		                    cors.allow_origin, cors.vary);
+		                    acquire_error_name(acq.error), anth_type, acq.message, cors);
 		return;
 	}
 	if (required_owner_pid.has_value() && acq.lease.pid() != *required_owner_pid) {
 		prune_response_route(prev_resp_id, *required_owner_pid);
-		send_response_not_found(client_fd, cors.allow_origin, cors.vary);
+		send_response_not_found(client_fd, cors);
 		return;
 	}
-	if (keep_alive.present)
-		pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive));
-
-	forward_http_to_child(client_fd, cors, canonical_id, acq, req.path, req.method, req.target,
-	                      req.headers, outbound_content_type, outbound_body, need_model_rewrite,
-	                      requested_model, record_responses_route, prev_resp_id);
+	const int upstream_status = forward_http_to_child(
+		client_fd, cors, canonical_id, acq, req.path, req.method, req.target, req.headers,
+		outbound_content_type, outbound_body, need_model_rewrite, requested_model,
+		record_responses_route, prev_resp_id);
+	if (keep_alive.present && upstream_status >= 200 && upstream_status < 300) {
+		pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive),
+		                           acq.lease.generation());
+	}
 }
 
-void CinderRouterServer::forward_http_to_child(
-	int client_fd,
-	const CorsPolicy &cors,
-	const std::string &canonical_id,
-	AcquireResult &acq,
-	std::string_view req_path,
-	std::string_view method,
-	std::string_view target,
-	const std::unordered_map<std::string, std::string> &req_headers,
-	std::string_view outbound_content_type,
-	std::string_view outbound_body,
-	bool need_model_rewrite,
-	const std::string &requested_model,
-	bool record_responses_route,
+int CinderRouterServer::forward_http_to_child(
+	int client_fd, const http::HttpReplyContext &cors, const std::string &canonical_id,
+	AcquireResult &acq, std::string_view req_path, std::string_view method,
+	std::string_view target, const std::unordered_map<std::string, std::string> &req_headers,
+	std::string_view outbound_content_type, std::string_view outbound_body,
+	bool need_model_rewrite, const std::string &requested_model, bool record_responses_route,
 	const std::string &prune_resp_id)
 {
 	const ErrorEnvelope err_env = error_envelope_for_path(req_path);
@@ -4369,7 +3730,7 @@ void CinderRouterServer::forward_http_to_child(
 				detail += "\nchild stderr:\n" + tail;
 		}
 		send_error_envelope(client_fd, 502, err_env, "server_error", "model_server_failed",
-		                    "api_error", detail, cors.allow_origin, cors.vary);
+		                    "api_error", detail, cors);
 	};
 
 	if (upstream_fd < 0) {
@@ -4377,7 +3738,7 @@ void CinderRouterServer::forward_http_to_child(
 		const bool child_dead = (cerr == ECONNREFUSED || cerr == ECONNRESET);
 		fail_child_pre_headers("failed to connect to model child for '" + canonical_id + "': " +
 				       std::strerror(cerr), child_dead);
-		return;
+		return 0;
 	}
 	register_upstream_fd(upstream_fd);
 
@@ -4396,8 +3757,10 @@ void CinderRouterServer::forward_http_to_child(
 	}
 	up_req << "\r\n";
 	const std::string up_hdr_str = up_req.str();
-	const bool write_ok = send_all(upstream_fd, up_hdr_str.data(), up_hdr_str.size()) &&
-			      (outbound_body.empty() || send_all(upstream_fd, outbound_body.data(), outbound_body.size()));
+	const bool write_ok =
+		http::send_all_fd(upstream_fd, up_hdr_str.data(), up_hdr_str.size()) &&
+		(outbound_body.empty() ||
+	         http::send_all_fd(upstream_fd, outbound_body.data(), outbound_body.size()));
 	/*
 	 * If writing the body failed (e.g., child rejected early with 413/400 and closed its read half),
 	 * still attempt to read an HTTP response from the child before assuming a crash.
@@ -4418,14 +3781,14 @@ void CinderRouterServer::forward_http_to_child(
 			if (errno == EINTR)
 				continue;
 			fail_child_pre_headers("poll error waiting for model child", false);
-			return;
+			return 0;
 		}
 		if (pr == 0)
 			continue;
 		if (client_disconnected(client_fd, pfds[1].revents)) {
 			unregister_upstream_fd(upstream_fd);
 			::close(upstream_fd);
-			return;
+			return 0;
 		}
 		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
 			ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
@@ -4433,66 +3796,56 @@ void CinderRouterServer::forward_http_to_child(
 				continue;
 			if (n <= 0) {
 				fail_child_pre_headers("model child closed connection before response headers", true);
-				return;
+				return 0;
 			}
 			up_raw.append(buf, static_cast<size_t>(n));
 			hdr_end = up_raw.find("\r\n\r\n");
-			if (hdr_end == std::string::npos && up_raw.size() > kMaxHeaderBytes) {
+			if (hdr_end == std::string::npos &&
+			    up_raw.size() > http::kMaxHttpHeaderBytes) {
 				fail_child_pre_headers("model child sent oversized headers", false);
-				return;
+				return 0;
 			}
 		}
 	}
 
-	const std::string up_hdr_block = up_raw.substr(0u, hdr_end);
+	if (hdr_end > http::kMaxHttpHeaderBytes) {
+		fail_child_pre_headers("model child sent oversized headers", false);
+		return 0;
+	}
 	const std::string initial_body = up_raw.substr(hdr_end + 4u);
 
-	std::istringstream iss(up_hdr_block);
-	std::string status_line;
-	std::getline(iss, status_line);
-	if (!status_line.empty() && status_line.back() == '\r')
-		status_line.pop_back();
-	int up_status = 502;
-	{
-		std::istringstream sl(status_line);
-		std::string ver;
-		sl >> ver >> up_status;
+	http::HttpResponseHead up_head;
+	std::string head_err;
+	if (http::parse_http_response_head(std::string_view(up_raw.data(), hdr_end), up_head,
+	                                   &head_err) != 0) {
+		fail_child_pre_headers("model child sent malformed response headers: " + head_err,
+		                       false);
+		return 0;
 	}
 
-	std::vector<std::pair<std::string, std::string>> up_headers;
+	const int up_status = up_head.status_code;
 	std::string content_type;
-	bool up_chunked = false;
-	std::optional<size_t> up_content_len;
-	std::string line;
-	while (std::getline(iss, line)) {
-		if (!line.empty() && line.back() == '\r')
-			line.pop_back();
-		size_t colon = line.find(':');
-		if (colon == std::string::npos)
-			continue;
-		const std::string raw_k = trim_ws(line.substr(0u, colon));
-		const std::string low_k = lower_ascii(raw_k);
-		const std::string val   = trim_ws(line.substr(colon + 1u));
-		if (low_k == "content-type")
-			content_type = val;
-		else if (low_k == "transfer-encoding" && lower_ascii(val).find("chunked") != std::string::npos)
-			up_chunked = true;
-		else if (low_k == "content-length") {
-			char *endp = nullptr;
-			errno = 0;
-			unsigned long long cl = std::strtoull(val.c_str(), &endp, 10);
-			if (errno == 0 && endp && *endp == '\0')
-				up_content_len = static_cast<size_t>(cl);
-		}
+	if (auto it = up_head.headers.find("content-type"); it != up_head.headers.end())
+		content_type = it->second;
+	const bool up_chunked = up_head.chunked;
+	const std::optional<size_t> up_content_len =
+		up_head.has_content_length ? std::optional<size_t>(up_head.content_length)
+					   : std::nullopt;
+
+	std::vector<std::pair<std::string, std::string>> up_headers;
+	up_headers.reserve(up_head.headers.size());
+	for (const auto &[low_k, val] : up_head.headers) {
 		if (low_k == "connection" || low_k == "transfer-encoding" || low_k == "keep-alive" ||
 		    low_k == "access-control-allow-origin" || low_k == "vary") {
 			continue;
 		}
-		up_headers.emplace_back(raw_k, val);
+		up_headers.emplace_back(low_k, val);
 	}
+	std::sort(up_headers.begin(), up_headers.end(),
+	          [](const auto &a, const auto &b) { return a.first < b.first; });
 
 	const std::string ct_low = lower_ascii(content_type);
-	const bool is_sse        = ct_low.find("text/event-stream") != std::string::npos;
+	const bool is_sse = http::is_sse_content_type(content_type);
 	const bool is_ndjson = ct_low.find("application/x-ndjson") != std::string::npos;
 	const bool is_json       = ct_low.find("application/json") != std::string::npos;
 	const bool is_audio = ct_low.rfind("audio/", 0u) == 0u;
@@ -4503,84 +3856,125 @@ void CinderRouterServer::forward_http_to_child(
 			prune_response_route(prune_resp_id, child_pid);
 
 		std::ostringstream resp_hdr;
-		resp_hdr << "HTTP/1.1 " << up_status << " " << http_status_text(up_status) << "\r\n";
+		resp_hdr << "HTTP/1.1 " << up_status << " " << http::http_status_text(up_status)
+			 << "\r\n";
 		for (const auto &kv : up_headers) {
 			if (lower_ascii(kv.first) == "content-length")
 				continue;
 			resp_hdr << kv.first << ": " << kv.second << "\r\n";
 		}
 		resp_hdr << "Transfer-Encoding: chunked\r\n";
-		append_cors_headers(resp_hdr, cors.allow_origin, cors.vary);
+		append_cors_headers(resp_hdr, cors);
 		resp_hdr << "Connection: close\r\n\r\n";
 		const std::string hdr_str = resp_hdr.str();
-		if (!send_all(client_fd, hdr_str.data(), hdr_str.size())) {
+		if (!http::send_all_fd(client_fd, hdr_str.data(), hdr_str.size())) {
 			unregister_upstream_fd(upstream_fd);
 			::close(upstream_fd);
-			return;
+			return 0;
 		}
 
-		const bool rewrite_lines    = need_model_rewrite && (is_sse || is_ndjson);
+		const bool rewrite_sse = need_model_rewrite && is_sse;
+		const bool rewrite_ndjson = need_model_rewrite && is_ndjson && !is_sse;
 		const bool inspect_sse_resp = record_responses_route && is_sse && up_status == 200;
-		bool sse_resp_recorded      = false;
-		auto rewrite_stream_line = [&](std::string_view one_line) -> std::string {
-			return is_sse ? rewrite_sse_line_model(one_line, requested_model)
-			              : rewrite_ndjson_line_model(one_line, requested_model);
-		};
+		std::string pending_resp_id;
+		constexpr size_t kMaxRouterSsePendingBytes = 16u * 1024u * 1024u;
 
-		IncrementalChunkDecoder decoder;
-		std::string stream_pending;
+		http::IncrementalChunkDecoder decoder;
+		http::SseFrameParser sse_parser;
+		http::NdjsonFrameParser ndjson_parser;
+		auto handle_sse_event = [&](const http::SseEvent &ev,
+		                            std::string *out_chunk) -> bool {
+			if (inspect_sse_resp && pending_resp_id.empty()) {
+				std::string resp_id;
+				if (try_extract_sse_response_id_payload(ev.data, resp_id))
+					pending_resp_id = std::move(resp_id);
+			}
+			if (out_chunk != nullptr)
+				*out_chunk += rewrite_sse_event_model(ev, requested_model);
+			return true;
+		};
+		auto handle_sse_comment = [&](std::string_view comment,
+		                              std::string *out_chunk) -> bool {
+			if (out_chunk != nullptr)
+				*out_chunk += http::format_sse_comment(comment);
+			return true;
+		};
 		auto emit_payload = [&](std::string_view decoded) -> bool {
 			if (decoded.empty())
 				return true;
-			const bool need_line_split =
-				rewrite_lines || (inspect_sse_resp && !sse_resp_recorded);
-			if (!need_line_split) {
-				if (!stream_pending.empty()) {
-					std::string flush = std::move(stream_pending);
-					stream_pending.clear();
-					flush.append(decoded.data(), decoded.size());
-					return send_chunk(client_fd, flush);
-				}
-				return send_chunk(client_fd, decoded);
+			if (rewrite_sse) {
+				std::string out_chunk;
+				sse_parser.feed(
+					decoded,
+					[&](const http::SseEvent &ev) {
+						return handle_sse_event(ev, &out_chunk);
+					},
+					[&](std::string_view comment) {
+						return handle_sse_comment(comment, &out_chunk);
+					},
+					[&](const http::SseEvent &ctrl) {
+						return handle_sse_event(ctrl, &out_chunk);
+					});
+				if (sse_parser.pending_bytes() > kMaxRouterSsePendingBytes)
+					return false;
+				return out_chunk.empty()
+				               ? true
+				               : http::send_chunked_frame(client_fd, out_chunk);
 			}
-			stream_pending.append(decoded.data(), decoded.size());
+			if (inspect_sse_resp && pending_resp_id.empty()) {
+				sse_parser.feed(decoded, [&](const http::SseEvent &ev) {
+					return handle_sse_event(ev, nullptr);
+				});
+				if (sse_parser.pending_bytes() > kMaxRouterSsePendingBytes)
+					return false;
+				/* Transparent raw byte relay while only inspecting for response ID. */
+				return http::send_chunked_frame(client_fd, decoded);
+			}
+			if (!rewrite_ndjson)
+				return http::send_chunked_frame(client_fd, decoded);
 			std::string out_chunk;
-			size_t pos = 0u;
-			for (;;) {
-				size_t nl = stream_pending.find('\n', pos);
-				if (nl == std::string::npos)
-					break;
-				std::string_view one_line(stream_pending.data() + pos,
-				                          nl - pos + 1u);
-				if (inspect_sse_resp && !sse_resp_recorded) {
-					std::string resp_id;
-					if (try_extract_sse_response_id(one_line, resp_id)) {
-						record_response_route(resp_id, canonical_id, child_pid);
-						sse_resp_recorded = true;
-					}
-				}
-				if (rewrite_lines)
-					out_chunk += rewrite_stream_line(one_line);
-				else
-					out_chunk.append(one_line.data(), one_line.size());
-				pos = nl + 1u;
-			}
-			if (pos > 0u)
-				stream_pending.erase(0u, pos);
-			return out_chunk.empty() ? true : send_chunk(client_fd, out_chunk);
+			ndjson_parser.feed(decoded, [&](std::string_view one_line) {
+				out_chunk += rewrite_ndjson_line_model(one_line, requested_model);
+				return true;
+			});
+			return out_chunk.empty() ? true
+			                         : http::send_chunked_frame(client_fd, out_chunk);
 		};
+		size_t raw_body_seen = 0u;
 		auto process_bytes = [&](std::string_view raw_bytes) -> bool {
-			if (!up_chunked)
-				return emit_payload(raw_bytes);
+			if (!up_chunked) {
+				std::string_view slice = raw_bytes;
+				if (up_content_len.has_value()) {
+					const size_t rem =
+						(*up_content_len > raw_body_seen)
+							? (*up_content_len - raw_body_seen)
+							: 0u;
+					if (slice.size() > rem)
+						slice = slice.substr(0u, rem);
+					raw_body_seen += slice.size();
+				}
+				return emit_payload(slice);
+			}
 			std::string decoded;
-			decoder.feed(raw_bytes, decoded);
-			if (decoder.failed())
+			if (decoder.feed(raw_bytes, decoded) ==
+			    http::IncrementalChunkDecoder::Status::Error) {
 				return false;
+			}
 			return emit_payload(decoded);
 		};
 
-		bool ok = process_bytes(initial_body);
-		while (ok && !(up_chunked && decoder.done())) {
+		auto upstream_body_done = [&]() -> bool {
+			if (up_chunked)
+				return decoder.finished();
+			if (up_content_len.has_value())
+				return raw_body_seen >= *up_content_len;
+			return false;
+		};
+
+		bool ok = true;
+		if (!initial_body.empty())
+			ok = process_bytes(initial_body);
+		while (ok && !upstream_body_done()) {
 			struct pollfd pfds[2];
 			std::memset(pfds, 0, sizeof(pfds));
 			pfds[0].fd     = upstream_fd;
@@ -4592,6 +3986,7 @@ void CinderRouterServer::forward_http_to_child(
 			if (pr < 0) {
 				if (errno == EINTR)
 					continue;
+				ok = false;
 				break;
 			}
 			if (pr == 0)
@@ -4602,38 +3997,72 @@ void CinderRouterServer::forward_http_to_child(
 			}
 			if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
 				ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
-				if (n < 0 && errno == EINTR)
-					continue;
-				if (n <= 0)
+				if (n < 0) {
+					if (errno == EINTR || errno == EAGAIN ||
+					    errno == EWOULDBLOCK)
+						continue;
+					ok = false;
 					break;
+				}
+				if (n == 0) {
+					if (up_chunked && !decoder.finished())
+						ok = false;
+					else if (up_content_len.has_value() &&
+					         raw_body_seen < *up_content_len)
+						ok = false;
+					break;
+				}
 				ok = process_bytes(std::string_view(buf, static_cast<size_t>(n)));
 			}
 		}
-		if (ok && !stream_pending.empty()) {
-			if (inspect_sse_resp && !sse_resp_recorded) {
-				std::string resp_id;
-				if (try_extract_sse_response_id(stream_pending, resp_id)) {
-					record_response_route(resp_id, canonical_id, child_pid);
-					sse_resp_recorded = true;
-				}
-			}
-			const std::string tail =
-				rewrite_lines ? rewrite_stream_line(stream_pending) : stream_pending;
-			ok = send_chunk(client_fd, tail);
+
+		const bool upstream_complete =
+			ok && (!up_chunked || decoder.finished()) &&
+			(!up_content_len.has_value() || raw_body_seen >= *up_content_len);
+		if (upstream_complete && rewrite_sse) {
+			std::string out_chunk;
+			sse_parser.flush(
+				[&](const http::SseEvent &ev) {
+					return handle_sse_event(ev, &out_chunk);
+				},
+				[&](std::string_view comment) {
+					return handle_sse_comment(comment, &out_chunk);
+				},
+				[&](const http::SseEvent &ctrl) {
+					return handle_sse_event(ctrl, &out_chunk);
+				});
+			if (!out_chunk.empty())
+				ok = http::send_chunked_frame(client_fd, out_chunk);
+		} else if (upstream_complete && inspect_sse_resp && pending_resp_id.empty()) {
+			sse_parser.flush([&](const http::SseEvent &ev) {
+				return handle_sse_event(ev, nullptr);
+			});
+		} else if (upstream_complete && rewrite_ndjson &&
+		           ndjson_parser.pending_bytes() > 0u) {
+			std::string tail;
+			ndjson_parser.flush([&](std::string_view one_line) {
+				tail += rewrite_ndjson_line_model(one_line, requested_model);
+				return true;
+			});
+			if (!tail.empty())
+				ok = http::send_chunked_frame(client_fd, tail);
 		}
-		if (ok && (!up_chunked || decoder.finished_cleanly()))
-			(void)send_all(client_fd, "0\r\n\r\n", 5u);
+		const bool final_ok = ok && upstream_complete;
+		if (final_ok && inspect_sse_resp && !pending_resp_id.empty())
+			record_response_route(pending_resp_id, canonical_id, child_pid);
+		if (final_ok)
+			(void)http::send_chunked_eof(client_fd);
 
 		unregister_upstream_fd(upstream_fd);
 		::close(upstream_fd);
-		return;
+		return final_ok ? up_status : 0;
 	}
 
 	/* Path A2: Fixed-Content-Length binary audio relay (stream without buffering) */
 	if (is_audio && !up_chunked && up_content_len.has_value()) {
 		const size_t total_len = *up_content_len;
 		std::ostringstream resp_hdr;
-		resp_hdr << "HTTP/1.1 " << up_status << " " << http_status_text(up_status)
+		resp_hdr << "HTTP/1.1 " << up_status << " " << http::http_status_text(up_status)
 			 << "\r\n";
 		for (const auto &kv : up_headers) {
 			if (lower_ascii(kv.first) == "content-length")
@@ -4641,15 +4070,15 @@ void CinderRouterServer::forward_http_to_child(
 			resp_hdr << kv.first << ": " << kv.second << "\r\n";
 		}
 		resp_hdr << "Content-Length: " << total_len << "\r\n";
-		append_cors_headers(resp_hdr, cors.allow_origin, cors.vary);
+		append_cors_headers(resp_hdr, cors);
 		resp_hdr << "Connection: close\r\n\r\n";
 		const std::string hdr_str = resp_hdr.str();
-		bool ok = send_all(client_fd, hdr_str.data(), hdr_str.size());
+		bool ok = http::send_all_fd(client_fd, hdr_str.data(), hdr_str.size());
 		size_t sent_bytes = 0u;
 		if (ok && !initial_body.empty()) {
 			const size_t take = std::min(initial_body.size(), total_len);
 			if (take > 0u)
-				ok = send_all(client_fd, initial_body.data(), take);
+				ok = http::send_all_fd(client_fd, initial_body.data(), take);
 			sent_bytes += take;
 		}
 		while (ok && sent_bytes < total_len) {
@@ -4681,27 +4110,30 @@ void CinderRouterServer::forward_http_to_child(
 				const size_t take =
 					std::min(static_cast<size_t>(n), total_len - sent_bytes);
 				if (take > 0u)
-					ok = send_all(client_fd, buf, take);
+					ok = http::send_all_fd(client_fd, buf, take);
 				sent_bytes += take;
 			}
 		}
 		unregister_upstream_fd(upstream_fd);
 		::close(upstream_fd);
-		return;
+		return (ok && sent_bytes >= total_len) ? up_status : 0;
 	}
 
 	/* Path B: Non-streaming response */
 	std::string decoded_body;
-	IncrementalChunkDecoder decoder;
+	http::IncrementalChunkDecoder decoder;
+	bool chunk_err = false;
 	size_t raw_body_seen = initial_body.size();
-	if (up_chunked)
-		decoder.feed(initial_body, decoded_body);
-	else
+	if (up_chunked) {
+		chunk_err = (decoder.feed(initial_body, decoded_body) ==
+		             http::IncrementalChunkDecoder::Status::Error);
+	} else {
 		decoded_body = initial_body;
+	}
 
 	auto body_complete = [&]() -> bool {
 		if (up_chunked)
-			return decoder.done();
+			return decoder.finished() || chunk_err;
 		if (up_content_len.has_value())
 			return raw_body_seen >= *up_content_len;
 		return false;
@@ -4725,7 +4157,7 @@ void CinderRouterServer::forward_http_to_child(
 		if (client_disconnected(client_fd, pfds[1].revents)) {
 			unregister_upstream_fd(upstream_fd);
 			::close(upstream_fd);
-			return;
+			return 0;
 		}
 		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
 			ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
@@ -4734,10 +4166,14 @@ void CinderRouterServer::forward_http_to_child(
 			if (n <= 0)
 				break;
 			raw_body_seen += static_cast<size_t>(n);
-			if (up_chunked)
-				decoder.feed(std::string_view(buf, static_cast<size_t>(n)), decoded_body);
-			else
+			if (up_chunked) {
+				chunk_err =
+					(decoder.feed(std::string_view(buf, static_cast<size_t>(n)),
+				                      decoded_body) ==
+				         http::IncrementalChunkDecoder::Status::Error);
+			} else {
 				decoded_body.append(buf, static_cast<size_t>(n));
+			}
 		}
 	}
 	unregister_upstream_fd(upstream_fd);
@@ -4777,19 +4213,22 @@ void CinderRouterServer::forward_http_to_child(
 	}
 
 	std::ostringstream resp_hdr;
-	resp_hdr << "HTTP/1.1 " << up_status << " " << http_status_text(up_status) << "\r\n";
+	resp_hdr << "HTTP/1.1 " << up_status << " " << http::http_status_text(up_status) << "\r\n";
 	for (const auto &kv : up_headers) {
 		if (lower_ascii(kv.first) == "content-length")
 			continue;
 		resp_hdr << kv.first << ": " << kv.second << "\r\n";
 	}
 	resp_hdr << "Content-Length: " << decoded_body.size() << "\r\n";
-	append_cors_headers(resp_hdr, cors.allow_origin, cors.vary);
+	append_cors_headers(resp_hdr, cors);
 	resp_hdr << "Connection: close\r\n\r\n";
 	const std::string hdr_str = resp_hdr.str();
-	(void)send_all(client_fd, hdr_str.data(), hdr_str.size());
-	if (!decoded_body.empty())
-		(void)send_all(client_fd, decoded_body.data(), decoded_body.size());
+	bool client_ok = http::send_all_fd(client_fd, hdr_str.data(), hdr_str.size());
+	if (client_ok && !decoded_body.empty())
+		client_ok = http::send_all_fd(client_fd, decoded_body.data(), decoded_body.size());
+	const bool body_ok = !chunk_err && (!up_chunked || decoder.finished()) &&
+	                     (!up_content_len.has_value() || raw_body_seen >= *up_content_len);
+	return (client_ok && body_ok) ? up_status : 0;
 }
 
 int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &args)
@@ -4838,7 +4277,8 @@ int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &
 		opts.cors_origin = env;
 	}
 	const bool listen_unix = cfg.host.rfind("unix:", 0) == 0;
-	if (!listen_unix && !is_loopback_bind_host(cfg.host) && opts.api_key.empty()) {
+	if (!listen_unix && !cfg.host.empty() && !cinder::is_loopback_host_address(cfg.host) &&
+	    opts.api_key.empty()) {
 		std::fprintf(stderr,
 			     "[cinder-router] WARNING: listening on non-loopback address '%s' without "
 			     "--api-key / $CINDER_API_KEY; router endpoints are unauthenticated\n",

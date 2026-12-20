@@ -11,6 +11,7 @@
 #include "audio_config.h"
 #include "model_store.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -18,6 +19,10 @@
 
 namespace cinder
 {
+
+class MetalRuntime;
+class HipRuntime;
+struct HipRuntimeConfig;
 
 struct WhisperLinearF32 {
 	uint32_t out_dim = 0u;
@@ -97,10 +102,12 @@ public:
 	virtual ~WhisperBackend() = default;
 
 	virtual const char *name() const = 0;
+	virtual size_t memory_bytes() const = 0;
 
 	/* Load weights and allocate reusable encoder/decoder scratch & KV buffers. */
 	virtual int init(const ModelStore &store, const WhisperConfig &cfg,
 	                 std::string *err = nullptr) = 0;
+	virtual void unload() = 0;
 
 	/*
 	 * Run Conv1d stem + bidirectional encoder over `mel` ([n_mels, n_frames] row-major FP32)
@@ -136,8 +143,10 @@ public:
 };
 
 std::unique_ptr<WhisperBackend> create_cpu_whisper_backend();
-std::unique_ptr<WhisperBackend> create_metal_whisper_backend();
-std::unique_ptr<WhisperBackend> create_hip_whisper_backend();
+std::unique_ptr<WhisperBackend> create_metal_whisper_backend(MetalRuntime *shared_rt = nullptr);
+std::unique_ptr<WhisperBackend>
+create_hip_whisper_backend(HipRuntime *shared_rt = nullptr,
+                           const HipRuntimeConfig *rt_cfg = nullptr);
 
 } /* namespace cinder */
 

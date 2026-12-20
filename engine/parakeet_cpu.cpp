@@ -7,6 +7,7 @@
 #include "parakeet_backend.h"
 
 #include "quant_format.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -85,25 +86,8 @@ int materialize_to_f32(const ModelStore &store, const TensorView &tv, std::vecto
 	}
 	const uint64_t cols = tv.dims[0];
 	const uint64_t rows = total / cols;
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle{};
-	std::string lerr;
-	const int rc = store.materialize_bundle(tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + tv.name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; ++r)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			set_err(err, "parakeet tensor " + tv.name + " contains non-finite values");
-			dst.clear();
-			return -EINVAL;
-		}
-	}
-	return 0;
+	return materialize_f32_rows(store, tv, static_cast<size_t>(rows), static_cast<size_t>(cols),
+	                            dst, err);
 }
 
 int load_tensor_f32(const ModelStore &store, const std::string &name, uint64_t expected_rows,
@@ -601,14 +585,68 @@ public:
 		return "cpu";
 	}
 
-	int init(const ModelStore &store, const ParakeetConfig &cfg, std::string *err) override
+	size_t memory_bytes() const override
 	{
+		if (!ready_)
+			return 0u;
+		size_t n = pos_table_.size() + enc_hidden_.size() + joint_enc_proj_.size() +
+		           lstm_h_.size() + lstm_c_.size() + w_.pred_embed.size();
+		auto add_lin = [&n](const ParakeetLinearF32 &l) {
+			n += l.weight.size() + l.bias.size();
+		};
+		auto add_c2d = [&n](const ParakeetConv2dF32 &c) {
+			n += c.weight.size() + c.bias.size();
+		};
+		add_c2d(w_.pre_conv0);
+		add_c2d(w_.pre_conv2);
+		add_c2d(w_.pre_conv3);
+		add_c2d(w_.pre_conv5);
+		add_c2d(w_.pre_conv6);
+		add_lin(w_.pre_out);
+		for (const auto &l : w_.enc_layers) {
+			n += l.norm_ff1.weight.size() + l.norm_ff1.bias.size() +
+			     l.norm_self_att.weight.size() + l.norm_self_att.bias.size() +
+			     l.pos_bias_u.size() + l.pos_bias_v.size() + l.norm_conv.weight.size() +
+			     l.norm_conv.bias.size() + l.conv_dw.weight.size() +
+			     l.conv_dw.bias.size() + l.norm_ff2.weight.size() +
+			     l.norm_ff2.bias.size() + l.norm_out.weight.size() +
+			     l.norm_out.bias.size();
+			add_lin(l.ff1_l1);
+			add_lin(l.ff1_l2);
+			add_lin(l.q_proj);
+			add_lin(l.k_proj);
+			add_lin(l.v_proj);
+			add_lin(l.pos_proj);
+			add_lin(l.out_proj);
+			add_lin(l.conv_pw1);
+			add_lin(l.conv_pw2);
+			add_lin(l.ff2_l1);
+			add_lin(l.ff2_l2);
+		}
+		for (const auto &l : w_.pred_lstm)
+			n += l.wx.size() + l.wh.size() + l.bias.size();
+		add_lin(w_.joint_enc);
+		add_lin(w_.joint_pred);
+		add_lin(w_.joint_out);
+		return n * sizeof(float);
+	}
+
+	void unload() override
+	{
+		ready_ = false;
 		cfg_ = ParakeetConfig{};
 		w_ = ParakeetHostWeights{};
+		pos_table_.clear();
 		enc_frames_ = 0u;
 		enc_hidden_.clear();
 		joint_enc_proj_.clear();
-		pos_table_.clear();
+		lstm_h_.clear();
+		lstm_c_.clear();
+	}
+
+	int init(const ModelStore &store, const ParakeetConfig &cfg, std::string *err) override
+	{
+		unload();
 		if (!cfg.valid()) {
 			set_err(err, "invalid ParakeetConfig");
 			return -EINVAL;
@@ -618,10 +656,8 @@ public:
 			return rc;
 		cfg_ = cfg;
 		build_rel_pos_table(cfg_.pos_emb_max_len, cfg_.d_model, pos_table_);
+		ready_ = true;
 		reset_decoder_state();
-		enc_hidden_.clear();
-		joint_enc_proj_.clear();
-		enc_frames_ = 0u;
 		return 0;
 	}
 
@@ -629,6 +665,10 @@ public:
 	               uint32_t &out_enc_frames, std::string *err) override
 	{
 		out_enc_frames = 0u;
+		if (!ready_) {
+			set_err(err, "ParakeetBackend is not initialized");
+			return -EINVAL;
+		}
 		if (!mel || n_mels != cfg_.feat_in || n_frames == 0u) {
 			set_err(err, "invalid mel input dimensions for Parakeet encode_mel");
 			return -EINVAL;
@@ -767,6 +807,8 @@ public:
 
 	void reset_decoder_state() override
 	{
+		if (!ready_)
+			return;
 		const uint32_t L = cfg_.pred_rnn_layers;
 		const uint32_t H = cfg_.pred_hidden;
 		lstm_h_.assign(static_cast<size_t>(L) * H, 0.0f);
@@ -775,6 +817,11 @@ public:
 
 	int predict_step(int32_t token_id, std::vector<float> &out_pred, std::string *err) override
 	{
+		out_pred.clear();
+		if (!ready_) {
+			set_err(err, "ParakeetBackend is not initialized");
+			return -EINVAL;
+		}
 		const uint32_t H = cfg_.pred_hidden;
 		const uint32_t L = cfg_.pred_rnn_layers;
 		if (L == 0u || H == 0u || w_.pred_lstm.size() != L) {
@@ -832,6 +879,11 @@ public:
 	int joint_step(uint32_t frame_idx, const float *pred, uint32_t pred_dim,
 	               std::vector<float> &out_logits, std::string *err) override
 	{
+		out_logits.clear();
+		if (!ready_) {
+			set_err(err, "ParakeetBackend is not initialized");
+			return -EINVAL;
+		}
 		if (frame_idx >= enc_frames_ || !pred || pred_dim != cfg_.pred_hidden) {
 			set_err(err, "invalid frame_idx or pred vector in joint_step");
 			return -EINVAL;
@@ -867,6 +919,7 @@ public:
 	}
 
 private:
+	bool ready_ = false;
 	ParakeetConfig cfg_{};
 	ParakeetHostWeights w_;
 	std::vector<float> pos_table_;

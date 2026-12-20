@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -23,6 +24,10 @@
 #include <vector>
 
 namespace cinder {
+
+class MetalRuntime;
+class HipRuntime;
+struct HipRuntimeConfig;
 
 struct VisionOutput {
 	uint32_t           n_tokens = 0u;
@@ -160,9 +165,8 @@ public:
 	virtual int load(const ModelStore &store,
 			 const VisionConfig &cfg,
 			 std::string *err = nullptr) = 0;
-	virtual int encode(const PreprocessedImage &img,
-			   VisionOutput &out,
-			   std::string *err = nullptr) = 0;
+	virtual int encode(const PreprocessedImage &img, VisionOutput &out,
+	                   std::string *err = nullptr, std::function<void()> on_heartbeat = {}) = 0;
 
 	virtual size_t memory_bytes() const = 0;
 	virtual void   unload()             = 0;
@@ -173,9 +177,10 @@ std::unique_ptr<VisionBackend> create_cpu_vision_backend();
  * Metal ViT backend (FP16 linear weights + FP32 activations on Apple Silicon). Returns nullptr
  * when no Metal device or kernel library is available. Implemented in engine/vision_metal.mm.
  */
-std::unique_ptr<VisionBackend> create_metal_vision_backend();
+std::unique_ptr<VisionBackend> create_metal_vision_backend(MetalRuntime *shared_rt = nullptr);
 /* R9700 (gfx1201) ViT encoder via libamdhip64.dylib + r9700_ops.hsaco (engine/vision_hip.cpp). */
-std::unique_ptr<VisionBackend> create_hip_vision_backend();
+std::unique_ptr<VisionBackend> create_hip_vision_backend(HipRuntime *shared_rt = nullptr,
+                                                         const HipRuntimeConfig *rt_cfg = nullptr);
 
 } /* namespace cinder */
 

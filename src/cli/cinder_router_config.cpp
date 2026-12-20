@@ -10,6 +10,8 @@
 
 #include "cli/cinder_models.h"
 #include "cli/cinder_toml.h"
+#include "engine_config.h"
+#include "engine_options.h"
 #include "net_socket.h"
 #include "lora.h"
 #include "tts_config.h"
@@ -35,9 +37,8 @@
 namespace cinder::cli {
 namespace {
 
-constexpr const char *kNameRule =
-	"names must be 1-256 printable ASCII characters without whitespace or ':' and must not start with '-'";
-constexpr uint32_t kMaxChildBatchSlots = 16u; /* mirrors kMaxBatchSlots in engine/backend.h */
+constexpr const char *kNameRule = "names must be 1-256 printable ASCII characters without "
+				  "whitespace or ':' and must not start with '-'";
 
 /* ---- small helpers ------------------------------------------------------------------------ */
 
@@ -224,6 +225,42 @@ int get_double_open_lo(const Diag &d, const TomlTable &t, const char *key, doubl
 	return 0;
 }
 
+int get_spec_uint(const Diag &d, const TomlTable &t, const char *key, const char *flag,
+                  uint32_t &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	const EngineOptionSpec *spec = find_engine_option_spec(flag);
+	if (!spec || !spec->int_bounds.has_bounds)
+		return d.fail(v->line, std::string("internal error: missing schema bounds for '") +
+		                               key + "'");
+	if (!v->is_int() || !check_option_int_bounds(*spec, v->i))
+		return d.fail(v->line, format_option_int_bounds_error(key, *spec));
+	out = static_cast<uint32_t>(v->i);
+	present = true;
+	return 0;
+}
+
+int get_spec_double(const Diag &d, const TomlTable &t, const char *key, const char *flag,
+                    double &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	const EngineOptionSpec *spec = find_engine_option_spec(flag);
+	if (!spec || !spec->float_bounds.has_bounds)
+		return d.fail(v->line, std::string("internal error: missing schema bounds for '") +
+		                               key + "'");
+	if (!v->is_number() || !check_option_float_bounds(*spec, v->as_double()))
+		return d.fail(v->line, format_option_float_bounds_error(key, *spec));
+	out = v->as_double();
+	present = true;
+	return 0;
+}
+
 bool parse_reasoning_effort_name(std::string_view s, std::string &out)
 {
 	if (s == "none" || s == "minimal" || s == "low" || s == "medium" || s == "high") {
@@ -311,66 +348,18 @@ bool parse_mode_name(const std::string &s, bool &is_auto, FitExecMode &m)
 		is_auto = true;
 		return true;
 	}
-	if (s == "single-cpu" || s == "cpu")     { m = FitExecMode::SingleCpu;     return true; }
-	if (s == "single-metal" || s == "metal") { m = FitExecMode::SingleMetal;   return true; }
-	if (s == "single-hip" || s == "hip")     { m = FitExecMode::SingleHip;     return true; }
-	if (s == "single-cuda" || s == "cuda") {
-		m = FitExecMode::SingleCuda;
-		return true;
-	}
-	if (s == "layer-split")                  { m = FitExecMode::LayerSplit;    return true; }
-	if (s == "expert-split")                 { m = FitExecMode::ExpertSplit;   return true; }
-	if (s == "speculative")                  { m = FitExecMode::Speculative;   return true; }
-	if (s == "prefill-decode")               { m = FitExecMode::PrefillDecode; return true; }
-	if (s == "prefill-accel") {
-		m = FitExecMode::PrefillAccel;
-		return true;
-	}
-	return false;
+	return cinder::parse_exec_mode(s, m);
 }
 
-bool parse_kv_name(const std::string &s, KvCacheType &out)
+bool parse_router_gpu_name(const std::string &s, GpuChoice &out)
 {
-	if (s == "f16")                   { out = KvCacheType::F16;     return true; }
-	if (s == "bf16")                  { out = KvCacheType::BF16;    return true; }
-	if (s == "f8_e4m3" || s == "fp8") { out = KvCacheType::F8_E4M3; return true; }
-	if (s == "q8_0")                  { out = KvCacheType::Q8_0;    return true; }
-	if (s == "q4_0")                  { out = KvCacheType::Q4_0;    return true; }
-	if (s == "tq4")                   { out = KvCacheType::TQ4;     return true; }
-	if (s == "tq3")                   { out = KvCacheType::TQ3;     return true; }
-	return false;
+	return cinder::parse_backend_kind(s, out);
 }
 
-bool parse_gpu_name(const std::string &s, FitGpuChoice &out)
+bool parse_draft_mode_str(const std::string &s, std::string &out)
 {
-	if (s == "cpu")                 { out = FitGpuChoice::Cpu;   return true; }
-	if (s == "metal")               { out = FitGpuChoice::Metal; return true; }
-	if (s == "hip" || s == "r9700") { out = FitGpuChoice::Hip;   return true; }
-	if (s == "cuda") {
-		out = FitGpuChoice::Cuda;
-		return true;
-	}
-	return false;
-}
-
-bool parse_u32_str(const std::string &s, uint32_t &out)
-{
-	if (s.empty() || !std::isdigit(static_cast<unsigned char>(s[0])))
-		return false;
-	char *end = nullptr;
-	errno = 0;
-	unsigned long v = std::strtoul(s.c_str(), &end, 10);
-	if (errno != 0 || end == s.c_str() || *end != '\0' || v > 0xFFFFFFFFul)
-		return false;
-	out = static_cast<uint32_t>(v);
-	return true;
-}
-
-bool parse_auto_policy_name(const std::string &s, AutoPolicy &out) { return parse_auto_policy(s, out); }
-
-bool parse_draft_mode_name(const std::string &s, std::string &out)
-{
-	if (s != "external" && s != "mtp" && s != "dflash2" && s != "eagle3")
+	DraftMode dm{};
+	if (!cinder::parse_draft_mode_name(s, dm) || dm == DraftMode::Ngram)
 		return false;
 	out = s;
 	return true;
@@ -385,17 +374,19 @@ bool parse_weights_name(const std::string &s, std::string &out)
 	return true;
 }
 
-bool parse_moe_cold_tier_name(const std::string &s, std::string &out)
+bool parse_moe_cold_tier_str(const std::string &s, std::string &out)
 {
-	if (s != "auto" && s != "gpu-stream" && s != "cpu")
+	MoeColdTier tier{};
+	if (!cinder::parse_moe_cold_tier_name(s, tier))
 		return false;
-	out = s;
+	out = moe_cold_tier_name(tier);
 	return true;
 }
 
 bool parse_matmul_name(const std::string &s, std::string &out)
 {
-	if (s != "auto" && s != "scalar" && s != "wmma" && s != "mpp")
+	MatmulPath parsed{};
+	if (!cinder::parse_matmul_path_name(s, parsed))
 		return false;
 	out = s;
 	return true;
@@ -573,86 +564,6 @@ int resolve_model_ref(const Diag &d, int line, const char *what, const std::stri
 
 /* ---- extra_args ----------------------------------------------------------------------------- */
 
-struct ReservedFlag {
-	const char *flag;
-	const char *key; /* dedicated config key, or nullptr when the router itself owns the flag */
-};
-
-/*
- * Flags the router must control: the ones that wire the child into the router, and the ones the
- * device pool derives its memory reservation from (a second `--mode` would let a child ignore
- * the placement the pool budgeted for).
- */
-constexpr ReservedFlag kReservedFlags[] = {
-	{"--host", nullptr},
-	{"--port", nullptr},
-	{"--port-file", nullptr},
-	{"--api-key", nullptr},
-	{"--cors-origin", nullptr},
-	{"--model", nullptr},
-	{"-m", nullptr},
-	{"--model-alias", nullptr},
-	{"--idle-release", nullptr},
-	{"--keep-awake", "[router] keep_awake"},
-	{"--no-keep-awake", "[router] keep_awake"},
-	{"--gpu-watchdog-sec", "gpu_watchdog_sec"},
-	{"--gpu-watchdog-exit", nullptr},
-	{"--no-gpu-watchdog-exit", nullptr},
-	{"--prefix-cache-disk-mb", "[router] prefix_cache_disk_mb"},
-	{"--prefix-cache-dir", "[router] prefix_cache_dir"},
-	{"--prefix-cache-disk-writes-gb", "[router] prefix_cache_disk_writes_gb"},
-	{"--kv-pool-grow", "kv_pool_grow"},
-	{"--no-kv-pool-grow", "kv_pool_grow"},
-	{"--kv-swap-ram-mb", "[router] kv_swap_ram_mb"},
-	{"--kv-swap-disk-mb", "[router] kv_swap_disk_mb"},
-	{"--kv-swap-dir", "[router] kv_swap_dir"},
-	{"--kv-swap-disk-writes-gb", "[router] kv_swap_disk_writes_gb"},
-	{"--cache-history-spacing", "cache_history_spacing"},
-	{"--mode", "mode"},
-	{"--auto-policy", "auto_policy"},
-	{"--auto-disagg", "auto_disagg"},
-	{"--no-auto-disagg", "auto_disagg"},
-	{"--experimental-multi-egpu", "[router] experimental_multi_egpu"},
-	{"--no-experimental-multi-egpu", "[router] experimental_multi_egpu"},
-	{"--context-len", "context_len"},
-	{"--context", "context_len"},
-	{"--weights", "weights"},
-	{"--lora", "loras"},
-	{"--kv-type", "kv_type"},
-	{"--kv-type-k", "kv_type_k"},
-	{"--kv-type-v", "kv_type_v"},
-	{"--max-batch-size", "max_batch_size"},
-	{"--split-layer", "split_layer"},
-	{"--expert-ratio", "expert_ratio"},
-	{"--moe-cache-gb", "moe_cache_gb"},
-	{"--moe-cache-slots", "moe_cache_slots"},
-	{"--moe-cold-tier", "moe_cold_tier"},
-	{"--first-gpu", "first_gpu"},
-	{"--second-gpu", "second_gpu"},
-	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
-	{"--cuda-vram-budget-gb", "cuda_vram_budget_gb"},
-	{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
-	{"--pd-min-prompt-tokens", "pd_min_prompt_tokens"},
-	{"--draft-mode", "draft_mode"},
-	{"--draft-model", "draft_model"},
-	{"--mtp-model", "mtp_model"},
-	{"--dflash2-model", "dflash2_model"},
-	{"--eagle3-model", "eagle3_model"},
-	{"--mmproj", "mmproj"},
-	{"--vision-gpu", "vision_gpu"},
-	{"--no-vision", "vision_gpu"},
-	{"--allow-image-urls", "allow_image_urls"},
-	{"--max-pdf-pages", "max_pdf_pages"},
-	{"--pdf-dpi", "pdf_dpi"},
-	{"--video-fps", "video_fps"},
-	{"--max-video-frames", "max_video_frames"},
-	{"--max-video-bytes", "max_video_bytes"},
-	{"--max-audio-bytes", "max_audio_bytes"},
-	{"--max-audio-seconds", "max_audio_seconds"},
-	{"--max-tts-chars", "max_tts_chars"},
-	{"--max-tts-seconds", "max_tts_seconds"},
-};
-
 int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out)
 {
 	const TomlValue *v = t.find("extra_args");
@@ -672,59 +583,79 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 							       "] must not contain NUL or control characters");
 			}
 		}
-		std::string flag = item.str;
-		if (flag.rfind("-", 0u) == 0u) {
-			if (const size_t eq = flag.find('='); eq != std::string::npos)
-				flag.resize(eq);
-			for (const auto &r : kReservedFlags) {
-				if (flag != r.flag)
-					continue;
-				if (r.key) {
-					return d.fail(v->line, "extra_args must not contain '" + flag + "': set it with the '" +
-								       r.key + "' key instead");
-				}
-				return d.fail(v->line, "extra_args must not contain '" + flag + "': the router owns this flag");
-			}
-		}
 		out.push_back(item.str);
 	}
-	/* cinder-serve only accepts two-token `--flag <value>` spellings for these options. */
-	for (size_t i = 0u; i < out.size(); ++i) {
+	/* Walk option boundaries by arity so option values (e.g. `--scope-dir --chat-template-file`)
+	 * are never misidentified as flags; cinder-serve also requires two-token `--flag <value>`
+	 * spellings for two_arg_extra options. */
+	for (size_t i = 0u; i < out.size(); i = next_engine_serve_arg_index(out, i)) {
 		const std::string &a = out[i];
-		for (const char *flag : {"--target-gpu", "--draft-gpu", "--prefill-chunk"}) {
-			const size_t n = std::strlen(flag);
-			if (a.size() > n && a.compare(0u, n, flag) == 0 && a[n] == '=') {
-				return d.fail(v->line,
-				              std::string("extra_args must use two-token '") +
-				                      flag + " <value>' form instead of '" + flag +
-				                      "=...'");
-			}
+		if (a.rfind("-", 0u) != 0u)
+			continue;
+		const size_t eq = a.find('=');
+		const std::string flag = (eq != std::string::npos) ? a.substr(0u, eq) : a;
+		const std::string_view lookup_flag =
+			(flag == "-m") ? std::string_view("--model") : std::string_view(flag);
+		if (flag == "--experimental-multi-egpu" || flag == "--no-experimental-multi-egpu") {
+			return d.fail(v->line, "extra_args must not contain '" + flag +
+			                               "': set it with the '[router] "
+			                               "experimental_multi_egpu' key instead");
 		}
-		if (a == "--target-gpu" || a == "--draft-gpu") {
-			if (i + 1u >= out.size())
-				return d.fail(v->line,
-				              "'" + a +
-				                      "' in extra_args requires a following value");
-			FitGpuChoice gpu{};
-			if (!parse_gpu_name(out[i + 1u], gpu)) {
+		const EngineOptionSpec *spec = find_engine_option_spec(lookup_flag);
+		if (spec && spec->router_reserved) {
+			if (!spec->router_toml_key.empty()) {
+				return d.fail(v->line, "extra_args must not contain '" + flag +
+				                               "': set it with the '" +
+				                               std::string(spec->router_toml_key) +
+				                               "' key instead");
+			}
+			return d.fail(v->line, "extra_args must not contain '" + flag +
+			                               "': the router owns this flag");
+		}
+		if (!spec || !spec->two_arg_extra)
+			continue;
+		if (a.size() > spec->flag.size() && a[spec->flag.size()] == '=') {
+			return d.fail(v->line, "extra_args must use two-token '" +
+			                               std::string(spec->flag) +
+			                               " <value>' form instead of '" +
+			                               std::string(spec->flag) + "=...'");
+		}
+		if (i + 1u >= out.size()) {
+			return d.fail(v->line,
+			              "'" + a + "' in extra_args requires a following value");
+		}
+		EngineOptions tmp_opts{};
+		std::string bind_err;
+		bool handled = false;
+		char prog[] = "router";
+		std::string flag_tok = a;
+		std::string val_tok = out[i + 1u];
+		char *mini_argv[] = {prog, flag_tok.data(), val_tok.data()};
+		int arg_idx = 1;
+		const int rc = parse_bound_engine_flag(mini_argv[arg_idx], arg_idx, 3, mini_argv,
+		                                       tmp_opts, handled, bind_err);
+		if (spec->flag == "--target-gpu" || spec->flag == "--draft-gpu") {
+			if (rc != 0) {
 				return d.fail(
 					v->line,
 					"invalid " + a + " value '" + out[i + 1u] +
-						"' in 'extra_args' (expected cpu, metal or hip)");
+						"' in 'extra_args' (expected cpu, metal, hip or "
+						"cuda)");
 			}
-			++i;
-		} else if (a == "--prefill-chunk") {
-			if (i + 1u >= out.size())
-				return d.fail(v->line, "'--prefill-chunk' in extra_args requires a "
-				                       "following value");
-			uint32_t chunk = 0u;
-			if (!parse_u32_str(out[i + 1u], chunk)) {
+		} else if (spec->flag == "--prefill-chunk") {
+			if (rc != 0) {
+				return d.fail(v->line,
+				              "invalid --prefill-chunk value '" + out[i + 1u] +
+				                      "' in 'extra_args' (expected >= 0, 0 = auto, "
+				                      "or auto:<N> with N >= 1)");
+			}
+		} else if (spec->flag == "--kv-pool-tokens") {
+			if (rc != 0) {
 				return d.fail(
 					v->line,
-					"invalid --prefill-chunk value '" + out[i + 1u] +
+					"invalid --kv-pool-tokens value '" + out[i + 1u] +
 						"' in 'extra_args' (expected an integer >= 0)");
 			}
-			++i;
 		}
 	}
 	return 0;
@@ -951,7 +882,8 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	{
 		AutoPolicy pol{};
 		bool       has = false;
-		if (int rc = get_enum(d, t, "auto_policy", kAutoPolicyExpect, parse_auto_policy_name, pol, has))
+		if (int rc = get_enum(d, t, "auto_policy", kAutoPolicyExpect,
+		                      cinder::parse_auto_policy_name, pol, has))
 			return rc;
 		if (has)
 			m.auto_policy = pol;
@@ -985,15 +917,19 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			m.idle_ttl_sec = ttl;
 	}
 
-	/* Engine options. */
+	/* Engine options (scalar ranges and enum parsers backed by EngineOptionSpec). */
 	if (const TomlValue *cv = t.find("context_len")) {
+		const EngineOptionSpec *ctx_spec = find_engine_option_spec("--context-len");
 		if (cv->is_string() && cv->str == "auto") {
 			m.context_len = 0u;
-		} else if (cv->is_int() && cv->i >= 1 && cv->i <= static_cast<int64_t>(UINT32_MAX)) {
+		} else if (cv->is_int() && ctx_spec && check_option_int_bounds(*ctx_spec, cv->i)) {
 			m.context_len = static_cast<uint32_t>(cv->i);
 		} else {
-			return d.fail(cv->line, "'context_len' must be \"auto\" or an integer between 1 and " +
-						       std::to_string(UINT32_MAX));
+			return d.fail(cv->line,
+			              "'context_len' must be \"auto\" or an integer between " +
+			                      std::to_string(ctx_spec->int_bounds.min_val) +
+			                      " and " +
+			                      std::to_string(ctx_spec->int_bounds.max_val));
 		}
 	}
 	{
@@ -1003,11 +939,15 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		bool        has_both = false;
 		bool        has_k    = false;
 		bool        has_v    = false;
-		if (int rc = get_enum(d, t, "kv_type", "f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3", parse_kv_name, both, has_both))
+		constexpr const char *kKvExpect = "f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3";
+		if (int rc = get_enum(d, t, "kv_type", kKvExpect, cinder::parse_kv_cache_type, both,
+		                      has_both))
 			return rc;
-		if (int rc = get_enum(d, t, "kv_type_k", "f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3", parse_kv_name, k, has_k))
+		if (int rc = get_enum(d, t, "kv_type_k", kKvExpect, cinder::parse_kv_cache_type, k,
+		                      has_k))
 			return rc;
-		if (int rc = get_enum(d, t, "kv_type_v", "f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3", parse_kv_name, v, has_v))
+		if (int rc = get_enum(d, t, "kv_type_v", kKvExpect, cinder::parse_kv_cache_type, v,
+		                      has_v))
 			return rc;
 		if (has_k)
 			m.kv_type_k = k;
@@ -1019,55 +959,66 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			m.kv_type_v = both;
 	}
 	{
-		uint32_t u = 0u;
-		if (int rc = get_uint(d, t, "max_batch_size", 1, kMaxChildBatchSlots, u, present))
-			return rc;
-		if (present)
-			m.max_batch_size = u;
-		if (int rc = get_uint(d, t, "prefix_cache_mb", 0, static_cast<int64_t>(UINT32_MAX), u, present))
-			return rc;
-		if (present)
-			m.prefix_cache_mb = u;
-		bool b = false;
-		if (int rc = get_bool(d, t, "prefix_cache_disk", b, present))
-			return rc;
-		if (present)
-			m.prefix_cache_disk = b;
-		if (int rc = get_uint(d, t, "cache_history_spacing", 0, static_cast<int64_t>(UINT32_MAX), u, present))
-			return rc;
-		if (present)
-			m.cache_history_spacing = u;
-		if (int rc = get_uint(d, t, "prefix_cache_slots", 0, static_cast<int64_t>(UINT32_MAX), u, present))
-			return rc;
-		if (present)
-			m.prefix_cache_slots = u;
-		if (int rc = get_bool(d, t, "kv_pool_grow", b, present))
-			return rc;
-		if (present)
-			m.kv_pool_grow = b;
-		if (int rc = get_bool(d, t, "kv_swap_disk", b, present))
-			return rc;
-		if (present)
-			m.kv_swap_disk = b;
-		if (int rc = get_uint(d, t, "split_layer", 0, static_cast<int64_t>(UINT32_MAX), u, present))
-			return rc;
-		if (present)
-			m.split_layer = u;
-		if (int rc = get_uint(d, t, "pd_min_prompt_tokens", 0,
-		                      static_cast<int64_t>(UINT32_MAX), u, present))
-			return rc;
-		if (present)
-			m.pd_min_prompt_tokens = u;
-		if (int rc = get_uint(d, t, "draft_tokens", 1, static_cast<int64_t>(UINT32_MAX), u, present))
-			return rc;
-		if (present)
-			m.draft_tokens = u;
+		struct ModelUintBinding {
+			const char *key;
+			const char *flag;
+			std::optional<uint32_t> RouterModelConfig::*field;
+		};
+		static constexpr ModelUintBinding kUintBindings[] = {
+			{"max_batch_size", "--max-batch-size", &RouterModelConfig::max_batch_size},
+			{"prefix_cache_mb", "--prefix-cache-mb",
+		         &RouterModelConfig::prefix_cache_mb},
+			{"cache_history_spacing", "--cache-history-spacing",
+		         &RouterModelConfig::cache_history_spacing},
+			{"prefix_cache_slots", "--prefix-cache-slots",
+		         &RouterModelConfig::prefix_cache_slots},
+			{"split_layer", "--split-layer", &RouterModelConfig::split_layer},
+			{"pd_min_prompt_tokens", "--pd-min-prompt-tokens",
+		         &RouterModelConfig::pd_min_prompt_tokens},
+			{"draft_tokens", "--draft-tokens", &RouterModelConfig::draft_tokens},
+			{"moe_cache_slots", "--moe-cache-slots",
+		         &RouterModelConfig::moe_cache_slots},
+			{"gpu_watchdog_sec", "--gpu-watchdog-sec",
+		         &RouterModelConfig::gpu_watchdog_sec},
+			{"max_pdf_pages", "--max-pdf-pages", &RouterModelConfig::max_pdf_pages},
+			{"pdf_dpi", "--pdf-dpi", &RouterModelConfig::pdf_dpi},
+			{"max_video_frames", "--max-video-frames",
+		         &RouterModelConfig::max_video_frames},
+			{"max_video_bytes", "--max-video-bytes",
+		         &RouterModelConfig::max_video_bytes},
+			{"max_audio_bytes", "--max-audio-bytes",
+		         &RouterModelConfig::max_audio_bytes},
+			{"max_audio_seconds", "--max-audio-seconds",
+		         &RouterModelConfig::max_audio_seconds},
+			{"max_tts_chars", "--max-tts-chars", &RouterModelConfig::max_tts_chars},
+			{"max_tts_seconds", "--max-tts-seconds",
+		         &RouterModelConfig::max_tts_seconds},
+		};
+		for (const ModelUintBinding &b : kUintBindings) {
+			uint32_t u = 0u;
+			if (int rc = get_spec_uint(d, t, b.key, b.flag, u, present))
+				return rc;
+			if (present)
+				m.*(b.field) = u;
+		}
 
+		struct ModelDoubleBinding {
+			const char *key;
+			const char *flag;
+			std::optional<double> RouterModelConfig::*field;
+		};
+		static constexpr ModelDoubleBinding kDoubleBindings[] = {
+			{"expert_ratio", "--expert-ratio", &RouterModelConfig::expert_ratio},
+			{"video_fps", "--video-fps", &RouterModelConfig::video_fps},
+		};
+		for (const ModelDoubleBinding &b : kDoubleBindings) {
+			double x = 0.0;
+			if (int rc = get_spec_double(d, t, b.key, b.flag, x, present))
+				return rc;
+			if (present)
+				m.*(b.field) = x;
+		}
 		double x = 0.0;
-		if (int rc = get_double(d, t, "expert_ratio", 0.0, 1.0, x, present))
-			return rc;
-		if (present)
-			m.expert_ratio = x;
 		if (int rc = get_double(d, t, "hip_vram_budget_gb", 0.0, 1048576.0, x, present))
 			return rc;
 		if (present)
@@ -1084,9 +1035,9 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		if (int rc = get_string(d, t, "device", dev_id, present))
 			return rc;
 		if (present) {
-			FitGpuChoice dk{};
+			GpuChoice dk{};
 			uint32_t didx = 0u;
-			if (!parse_canonical_device_id(dev_id, dk, didx)) {
+			if (!parse_canonical_device_id(dev_id, dk, didx) || dk == GpuChoice::Cpu) {
 				return d.fail(t.find("device")->line,
 				              "'device' must be \"metal\", \"hip:<0..15>\", or "
 				              "\"cuda:<0..15>\"");
@@ -1097,39 +1048,52 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.moe_cache_gb = x;
-		uint32_t msu = 0u;
-		if (int rc = get_uint(d, t, "moe_cache_slots", 0, static_cast<int64_t>(UINT32_MAX),
-		                      msu, present))
-			return rc;
-		if (present)
-			m.moe_cache_slots = msu;
+
+		struct ModelBoolBinding {
+			const char *key;
+			std::optional<bool> RouterModelConfig::*field;
+		};
+		static constexpr ModelBoolBinding kBoolBindings[] = {
+			{"prefix_cache_disk", &RouterModelConfig::prefix_cache_disk},
+			{"kv_pool_grow", &RouterModelConfig::kv_pool_grow},
+			{"kv_swap_disk", &RouterModelConfig::kv_swap_disk},
+			{"default_enable_thinking", &RouterModelConfig::default_enable_thinking},
+			{"allow_image_urls", &RouterModelConfig::allow_image_urls},
+		};
+		for (const ModelBoolBinding &b : kBoolBindings) {
+			bool bv = false;
+			if (int rc = get_bool(d, t, b.key, bv, present))
+				return rc;
+			if (present)
+				m.*(b.field) = bv;
+		}
 	}
 	{
-		FitGpuChoice g{};
+		GpuChoice g{};
 		bool         has = false;
-		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal, hip or cuda", parse_gpu_name,
-		                      g, has))
+		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal, hip or cuda",
+		                      parse_router_gpu_name, g, has))
 			return rc;
 		if (has)
 			m.first_gpu = g;
-		if (int rc = get_enum(d, t, "second_gpu", "cpu, metal, hip or cuda", parse_gpu_name,
-		                      g, has))
+		if (int rc = get_enum(d, t, "second_gpu", "cpu, metal, hip or cuda",
+		                      parse_router_gpu_name, g, has))
 			return rc;
 		if (has)
 			m.second_gpu = g;
 		if (int rc = get_enum(d, t, "prefill_gpu", "cpu, metal, hip or cuda",
-		                      parse_gpu_name, g, has))
+		                      parse_router_gpu_name, g, has))
 			return rc;
 		if (has)
 			m.prefill_gpu = g;
-		if (int rc = get_enum(d, t, "decode_gpu", "cpu, metal, hip or cuda", parse_gpu_name,
-		                      g, has))
+		if (int rc = get_enum(d, t, "decode_gpu", "cpu, metal, hip or cuda",
+		                      parse_router_gpu_name, g, has))
 			return rc;
 		if (has)
 			m.decode_gpu = g;
 	}
 	if (!m.device.empty() && !m.mode_auto) {
-		FitGpuChoice dk{};
+		GpuChoice dk{};
 		uint32_t didx = 0u;
 		(void)parse_canonical_device_id(m.device, dk, didx);
 		const int dev_line = t.find("device")->line;
@@ -1137,29 +1101,29 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		if (m.mode == FitExecMode::SingleCpu) {
 			conflict = true;
 		} else if (m.mode == FitExecMode::SingleMetal) {
-			conflict = (dk != FitGpuChoice::Metal);
+			conflict = (dk != GpuChoice::Metal);
 		} else if (m.mode == FitExecMode::SingleHip) {
-			conflict = (dk != FitGpuChoice::Hip);
+			conflict = (dk != GpuChoice::Hip);
 		} else if (m.mode == FitExecMode::SingleCuda) {
-			conflict = (dk != FitGpuChoice::Cuda);
+			conflict = (dk != GpuChoice::Cuda);
 		} else if (m.mode == FitExecMode::LayerSplit ||
 		           m.mode == FitExecMode::ExpertSplit) {
-			const FitGpuChoice g1 = m.first_gpu.value_or(
-				m.mode == FitExecMode::ExpertSplit ? FitGpuChoice::Metal
-								   : FitGpuChoice::Hip);
-			const FitGpuChoice g2 = m.second_gpu.value_or(
-				m.mode == FitExecMode::ExpertSplit ? FitGpuChoice::Hip
-								   : FitGpuChoice::Metal);
+			const GpuChoice g1 = m.first_gpu.value_or(m.mode == FitExecMode::ExpertSplit
+			                                                  ? GpuChoice::Metal
+			                                                  : GpuChoice::Hip);
+			const GpuChoice g2 = m.second_gpu.value_or(
+				m.mode == FitExecMode::ExpertSplit ? GpuChoice::Hip
+								   : GpuChoice::Metal);
 			conflict = (dk != g1 && dk != g2);
 		} else if (m.mode == FitExecMode::PrefillDecode ||
 		           m.mode == FitExecMode::PrefillAccel) {
-			const FitGpuChoice g1 = m.prefill_gpu.value_or(FitGpuChoice::Hip);
-			const FitGpuChoice g2 = m.decode_gpu.value_or(FitGpuChoice::Metal);
+			const GpuChoice g1 = m.prefill_gpu.value_or(GpuChoice::Hip);
+			const GpuChoice g2 = m.decode_gpu.value_or(GpuChoice::Metal);
 			conflict = (dk != g1 && dk != g2);
 		} else if (m.mode == FitExecMode::Speculative &&
 		           (m.first_gpu.has_value() || m.second_gpu.has_value())) {
-			const FitGpuChoice g1 = m.first_gpu.value_or(FitGpuChoice::Metal);
-			const FitGpuChoice g2 = m.second_gpu.value_or(FitGpuChoice::Hip);
+			const GpuChoice g1 = m.first_gpu.value_or(GpuChoice::Metal);
+			const GpuChoice g2 = m.second_gpu.value_or(GpuChoice::Hip);
 			conflict = (dk != g1 && dk != g2);
 		}
 		if (conflict) {
@@ -1170,83 +1134,25 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		}
 	}
 	if (int rc = get_enum(d, t, "draft_mode", "external, mtp, dflash2 or eagle3",
-	                      parse_draft_mode_name, m.draft_mode, present))
+	                      parse_draft_mode_str, m.draft_mode, present))
 		return rc;
 	if (int rc = get_enum(d, t, "weights", "none, auto, q8_0, fp8, q4_0, mlx8, mlx4 or mxfp4",
 	                      parse_weights_name, m.weights, present))
 		return rc;
 	if (int rc = get_enum(d, t, "moe_cold_tier", "auto, gpu-stream or cpu",
-	                      parse_moe_cold_tier_name, m.moe_cold_tier, present))
+	                      parse_moe_cold_tier_str, m.moe_cold_tier, present))
 		return rc;
 	if (int rc = get_enum(d, t, "matmul_path", "auto, scalar, wmma or mpp", parse_matmul_name, m.matmul_path, present))
 		return rc;
 	if (int rc = get_enum(d, t, "reasoning_format", "auto, deepseek or none", parse_reasoning_name,
 			      m.reasoning_format, present))
 		return rc;
-	{
-		bool b = false;
-		if (int rc = get_bool(d, t, "default_enable_thinking", b, present))
-			return rc;
-		if (present)
-			m.default_enable_thinking = b;
-	}
-	{
-		bool b = false;
-		if (int rc = get_bool(d, t, "allow_image_urls", b, present))
-			return rc;
-		if (present)
-			m.allow_image_urls = b;
-		uint32_t pu = 0u;
-		if (int rc = get_uint(d, t, "gpu_watchdog_sec", 0, static_cast<int64_t>(UINT32_MAX),
-		                      pu, present))
-			return rc;
-		if (present)
-			m.gpu_watchdog_sec = pu;
-		if (int rc = get_uint(d, t, "max_pdf_pages", 1, 32, pu, present))
-			return rc;
-		if (present)
-			m.max_pdf_pages = pu;
-		if (int rc = get_uint(d, t, "pdf_dpi", 72, 300, pu, present))
-			return rc;
-		if (present)
-			m.pdf_dpi = pu;
-		double vf = 0.0;
-		if (int rc = get_double(d, t, "video_fps", 0.1, 30.0, vf, present))
-			return rc;
-		if (present)
-			m.video_fps = vf;
-		if (int rc = get_uint(d, t, "max_video_frames", 1, 128, pu, present))
-			return rc;
-		if (present)
-			m.max_video_frames = pu;
-		if (int rc = get_uint(d, t, "max_video_bytes", 1048576, 268435456, pu, present))
-			return rc;
-		if (present)
-			m.max_video_bytes = pu;
-		if (int rc = get_uint(d, t, "max_audio_bytes", 1048576, 268435456, pu, present))
-			return rc;
-		if (present)
-			m.max_audio_bytes = pu;
-		if (int rc = get_uint(d, t, "max_audio_seconds", 1, 28800, pu, present))
-			return rc;
-		if (present)
-			m.max_audio_seconds = pu;
-		if (int rc = get_uint(d, t, "max_tts_chars", kMinMaxTtsChars, kMaxMaxTtsChars, pu,
-		                      present))
-			return rc;
-		if (present)
-			m.max_tts_chars = pu;
-		if (int rc = get_uint(d, t, "max_tts_seconds", kMinMaxTtsSec, kMaxMaxTtsSec, pu,
-		                      present))
-			return rc;
-		if (present)
-			m.max_tts_seconds = pu;
-		if (const TomlValue *vv = t.find("vision_gpu")) {
-			VisionGpuChoice choice{};
-			if (!vv->is_string() || !parse_vision_gpu(vv->str, choice))
-				return d.fail(vv->line, "'vision_gpu' must be auto, metal, hip, cpu or disabled");
-			m.vision_gpu = vision_gpu_name(choice);
-		}
+	if (const TomlValue *vv = t.find("vision_gpu")) {
+		VisionGpuChoice choice{};
+		if (!vv->is_string() || !parse_vision_gpu(vv->str, choice))
+			return d.fail(vv->line,
+			              "'vision_gpu' must be auto, metal, hip, cpu or disabled");
+		m.vision_gpu = vision_gpu_name(choice);
 	}
 	if (int rc = parse_extra_args(d, t, m.extra_args))
 		return rc;
@@ -1295,42 +1201,21 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			                      "\" requires mode = \"speculative\"");
 		}
 		/* Resolve effective (target_gpu, draft_gpu) from extra_args -> first_gpu/second_gpu -> defaults. */
-		bool has_tg = false;
-		bool has_dg = false;
-		FitGpuChoice eff_tg = FitGpuChoice::Metal;
-		FitGpuChoice eff_dg = FitGpuChoice::Hip;
-		for (size_t i = 0u; i < m.extra_args.size(); ++i) {
-			const std::string &a = m.extra_args[i];
-			auto consume_gpu = [&](const char *flag, bool &has_flag,
-			                       FitGpuChoice &dst) -> int {
-				if (a != flag)
-					return 0;
-				if (i + 1u >= m.extra_args.size() ||
-				    !parse_gpu_name(m.extra_args[i + 1u], dst))
-					return -EINVAL;
-				has_flag = true;
-				++i;
-				return 1;
-			};
-			int rc_g = consume_gpu("--target-gpu", has_tg, eff_tg);
-			if (rc_g < 0)
-				return d.fail(t.find("extra_args")->line,
-				              "invalid --target-gpu value in 'extra_args'");
-			if (rc_g > 0)
-				continue;
-			rc_g = consume_gpu("--draft-gpu", has_dg, eff_dg);
-			if (rc_g < 0)
-				return d.fail(t.find("extra_args")->line,
-				              "invalid --draft-gpu value in 'extra_args'");
+		EngineOptions extra_opts{};
+		EngineCliState extra_state{};
+		std::string bind_err;
+		if (parse_bound_engine_args_with_arity(m.extra_args, extra_opts, &extra_state,
+		                                       bind_err, /*stop_on_error=*/true) < 0) {
+			return d.fail(t.find("extra_args")->line, bind_err);
 		}
-		if (!has_tg && m.first_gpu.has_value()) {
-			eff_tg = *m.first_gpu;
-			has_tg = true;
-		}
-		if (!has_dg && m.second_gpu.has_value()) {
-			eff_dg = *m.second_gpu;
-			has_dg = true;
-		}
+		GpuChoice eff_tg =
+			extra_state.target_gpu_set
+				? extra_opts.target_gpu
+				: (m.first_gpu.has_value() ? *m.first_gpu : GpuChoice::Metal);
+		GpuChoice eff_dg =
+			extra_state.draft_gpu_set
+				? extra_opts.draft_gpu
+				: (m.second_gpu.has_value() ? *m.second_gpu : GpuChoice::Hip);
 		if (eff_tg != eff_dg) {
 			return d.fail(t.find("draft_mode")->line,
 			              std::string("draft_mode = \"") + mode_label +
@@ -1536,13 +1421,14 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		cfg.host = hv->str;
 	}
 	uint32_t u = 0u;
-	if (int rc = get_uint(d, t, "port", 0, 65535, u, present))
+	if (int rc = get_spec_uint(d, t, "port", "--port", u, present))
 		return rc;
 	if (present)
 		cfg.port = static_cast<uint16_t>(u);
 	{
 		AutoPolicy pol{};
-		if (int rc = get_enum(d, t, "auto_policy", kAutoPolicyExpect, parse_auto_policy_name, pol, present))
+		if (int rc = get_enum(d, t, "auto_policy", kAutoPolicyExpect,
+		                      cinder::parse_auto_policy_name, pol, present))
 			return rc;
 		if (present)
 			cfg.auto_policy = pol;
@@ -1572,35 +1458,35 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		return rc;
 	if (present)
 		cfg.shutdown_timeout_sec = u;
-	if (int rc = get_uint(d, t, "gpu_watchdog_sec", 0, static_cast<int64_t>(UINT32_MAX), u,
-	                      present))
+	if (int rc = get_spec_uint(d, t, "gpu_watchdog_sec", "--gpu-watchdog-sec", u, present))
 		return rc;
 	if (present)
 		cfg.gpu_watchdog_sec = u;
-	if (int rc = get_uint(d, t, "prefix_cache_disk_mb", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+	if (int rc = get_spec_uint(d, t, "prefix_cache_disk_mb", "--prefix-cache-disk-mb", u,
+	                           present))
 		return rc;
 	if (present)
 		cfg.prefix_cache_disk_mb = u;
-	if (int rc = get_uint(d, t, "prefix_cache_disk_writes_gb", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+	if (int rc = get_spec_uint(d, t, "prefix_cache_disk_writes_gb",
+	                           "--prefix-cache-disk-writes-gb", u, present))
 		return rc;
 	if (present)
 		cfg.prefix_cache_disk_writes_gb = u;
-	if (int rc = get_uint(d, t, "cache_history_spacing", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+	if (int rc = get_spec_uint(d, t, "cache_history_spacing", "--cache-history-spacing", u,
+	                           present))
 		return rc;
 	if (present)
 		cfg.cache_history_spacing = u;
-	if (int rc = get_uint(d, t, "kv_swap_ram_mb", 0, static_cast<int64_t>(UINT32_MAX), u,
-	                      present))
+	if (int rc = get_spec_uint(d, t, "kv_swap_ram_mb", "--kv-swap-ram-mb", u, present))
 		return rc;
 	if (present)
 		cfg.kv_swap_ram_mb = u;
-	if (int rc = get_uint(d, t, "kv_swap_disk_mb", 0, static_cast<int64_t>(UINT32_MAX), u,
-	                      present))
+	if (int rc = get_spec_uint(d, t, "kv_swap_disk_mb", "--kv-swap-disk-mb", u, present))
 		return rc;
 	if (present)
 		cfg.kv_swap_disk_mb = u;
-	if (int rc = get_uint(d, t, "kv_swap_disk_writes_gb", 0, static_cast<int64_t>(UINT32_MAX),
-	                      u, present))
+	if (int rc = get_spec_uint(d, t, "kv_swap_disk_writes_gb", "--kv-swap-disk-writes-gb", u,
+	                           present))
 		return rc;
 	if (present)
 		cfg.kv_swap_disk_writes_gb = u;
@@ -1614,13 +1500,12 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		if (present)
 			cfg.moe_cache_gb = x;
 	}
-	if (int rc = get_uint(d, t, "moe_cache_slots", 0, static_cast<int64_t>(UINT32_MAX), u,
-	                      present))
+	if (int rc = get_spec_uint(d, t, "moe_cache_slots", "--moe-cache-slots", u, present))
 		return rc;
 	if (present)
 		cfg.moe_cache_slots = u;
 	if (int rc = get_enum(d, t, "moe_cold_tier", "auto, gpu-stream or cpu",
-	                      parse_moe_cold_tier_name, cfg.moe_cold_tier, present))
+	                      parse_moe_cold_tier_str, cfg.moe_cold_tier, present))
 		return rc;
 	if (const TomlValue *pv = t.find("prefix_cache_dir")) {
 		bool ok = pv->is_string() && !pv->str.empty();
@@ -1950,39 +1835,6 @@ void apply_ollama_overlay(const RouterProfile &profile, bool is_generate, JsonVa
 
 /* ---- public API ------------------------------------------------------------------------------ */
 
-bool parse_canonical_device_id(std::string_view id, FitGpuChoice &out_kind, uint32_t &out_index)
-{
-	if (id == "metal") {
-		out_kind = FitGpuChoice::Metal;
-		out_index = 0u;
-		return true;
-	}
-	FitGpuChoice kind = FitGpuChoice::Hip;
-	std::string_view rest;
-	if (id.size() > 4u && id.substr(0u, 4u) == "hip:") {
-		kind = FitGpuChoice::Hip;
-		rest = id.substr(4u);
-	} else if (id.size() > 5u && id.substr(0u, 5u) == "cuda:") {
-		kind = FitGpuChoice::Cuda;
-		rest = id.substr(5u);
-	} else {
-		return false;
-	}
-	if (rest.empty() || rest.size() > 2u || (rest.size() > 1u && rest[0] == '0'))
-		return false;
-	uint32_t idx = 0u;
-	for (char c : rest) {
-		if (c < '0' || c > '9')
-			return false;
-		idx = idx * 10u + static_cast<uint32_t>(c - '0');
-	}
-	if (idx > 15u)
-		return false;
-	out_kind = kind;
-	out_index = idx;
-	return true;
-}
-
 bool parse_router_role(std::string_view s, RouterModelRole &out_role)
 {
 	if (s == "auto") {
@@ -2167,10 +2019,10 @@ int load_router_config(const std::string &toml_path, const std::string &models_d
 			if (!present)
 				return d.fail(entry.line,
 				              "[[devices]] entry is missing required key 'id'");
-			FitGpuChoice id_kind{};
+			GpuChoice id_kind{};
 			uint32_t id_index = 0u;
 			if (!parse_canonical_device_id(dev.id, id_kind, id_index) ||
-			    (id_kind != FitGpuChoice::Hip && id_kind != FitGpuChoice::Cuda)) {
+			    (id_kind != GpuChoice::Hip && id_kind != GpuChoice::Cuda)) {
 				return d.fail(entry.find("id")->line,
 				              "[[devices]] 'id' must be \"hip:<0..15>\" or "
 				              "\"cuda:<0..15>\"");
@@ -2187,9 +2039,9 @@ int load_router_config(const std::string &toml_path, const std::string &models_d
 				dev.kind = id_kind;
 			} else {
 				if (kind_str == "hip")
-					dev.kind = FitGpuChoice::Hip;
+					dev.kind = GpuChoice::Hip;
 				else if (kind_str == "cuda")
-					dev.kind = FitGpuChoice::Cuda;
+					dev.kind = GpuChoice::Cuda;
 				else
 					return d.fail(
 						entry.find("kind")->line,
@@ -2205,7 +2057,7 @@ int load_router_config(const std::string &toml_path, const std::string &models_d
 				return rc;
 			if (present) {
 				const int sline = entry.find("socket")->line;
-				if (dev.kind != FitGpuChoice::Hip) {
+				if (dev.kind != GpuChoice::Hip) {
 					return d.fail(sline,
 					              "[[devices]] 'socket' is valid only for kind "
 					              "= \"hip\"");
@@ -2273,13 +2125,13 @@ int load_router_config(const std::string &toml_path, const std::string &models_d
 		}
 		uint32_t enabled_hip_egpus = 0u;
 		for (const auto &dev : cfg.devices) {
-			if (dev.enabled && dev.kind == FitGpuChoice::Hip)
+			if (dev.enabled && dev.kind == GpuChoice::Hip)
 				++enabled_hip_egpus;
 		}
 		if (enabled_hip_egpus > 1u) {
 			std::set<std::string> seen_sockets;
 			for (const auto &dev : cfg.devices) {
-				if (!dev.enabled || dev.kind != FitGpuChoice::Hip)
+				if (!dev.enabled || dev.kind != GpuChoice::Hip)
 					continue;
 				if (dev.socket.empty()) {
 					return d.fail(

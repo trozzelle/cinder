@@ -3256,14 +3256,37 @@ bool open_sizing_model(const std::string &path, uint32_t n_heads, SizingModel &s
 	return true;
 }
 
+FitPlan mla_fit_plan(const SizingModel &sm, const EngineOptions &o)
+{
+	ModelFootprint fp;
+	inspect_model_footprint_store(*sm.store, sm.cfg, o.kv_type_k, o.kv_type_v, fp,
+	                              o.state_format);
+	FitRequest req;
+	std::string err;
+	if (build_engine_fit_request(o, *sm.store, sm.cfg, req, &err) != 0)
+		return FitPlan{};
+	HardwareProfile hw;
+	hw.hip_available = true;
+	hw.hip_vram_total_bytes = 32ull * 1024ull * 1024ull * 1024ull;
+	hw.hip_vram_free_bytes = hw.hip_vram_total_bytes;
+	hw.metal_working_set_bytes = 512ull * 1024ull * 1024ull * 1024ull;
+	hw.host_ram_bytes = 512ull * 1024ull * 1024ull * 1024ull;
+	return plan_model_fit(fp, hw, req);
+}
+
 /* A layer-split placement leaves the R9700 `layers` trunk layers (forward) or tail layers (reverse). */
 uint32_t hip_layers_of(const SizingModel &sm, EngineOptions o, bool hip_first)
 {
 	o.mode       = ExecMode::LayerSplit;
 	o.first_gpu  = hip_first ? GpuChoice::Hip : GpuChoice::Metal;
 	o.second_gpu = hip_first ? GpuChoice::Metal : GpuChoice::Hip;
-	const uint32_t split = resolve_split_layer(*sm.store, sm.cfg, o);
-	return hip_first ? split : sm.cfg.n_layers - split;
+	/* Bias ties toward filling the R9700 budget cap so sizing checks measure the VRAM ceiling. */
+	o.calibrated.hip_active = true;
+	o.calibrated.hip_split_ratio = 0.85f;
+	const FitPlan plan = mla_fit_plan(sm, o);
+	if (!plan.fits)
+		return 0u;
+	return hip_first ? plan.split_layer : (sm.cfg.n_layers - plan.split_layer);
 }
 
 /* resolve_hip_budget_bytes() charges 90% of the cap. */
@@ -3351,31 +3374,60 @@ void sizing_charges_dense_kv_b(const std::string &path)
 	}
 }
 
-/* Expert-split with the R9700 as trunk: latent KV beyond the cap forces every expert but one off it. */
+/* Expert-split with the R9700 as trunk: latent KV beyond the cap rejects; tight budget pushes experts off; V type ignored. */
 void sizing_expert_split_follows_latent_kv(const std::string &path)
 {
 	SizingModel sm;
 	if (!open_sizing_model(path, 16u, sm))
 		return;
+	auto worker_experts = [&](const EngineOptions &opt) -> uint32_t {
+		const FitPlan p = mla_fit_plan(sm, opt);
+		if (!p.fits)
+			return 0u;
+		return static_cast<uint32_t>(
+			std::lround(static_cast<double>(p.expert_ratio) * sm.cfg.n_experts));
+	};
+
 	EngineOptions o;
 	o.mode               = ExecMode::ExpertSplit;
 	o.first_gpu          = GpuChoice::Hip;
 	o.second_gpu         = GpuChoice::Metal;
+	o.calibrated.hip_active = true;
+	o.calibrated.hip_split_ratio = 0.65f; /* 1.0 - 0.65 = 0.35 worker target when ample */
 	o.context_len        = 65536u;
 	o.max_batch_size     = 8u;
 	const double tokens  = static_cast<double>(sm.cfg.n_layers) * static_cast<double>(o.max_batch_size) * o.context_len;
-	/* between a K + V charge at head_dim 192 (768 B per token and layer) and the real latent row (1152 B) */
+	/* Between a K+V charge at head_dim 192 (768 B) and the real latent row (1152 B): trunk KV cannot fit. */
 	o.hip_vram_budget_gb = static_cast<float>(0.5 * tokens * (1152.0 + 768.0) / (1e9 * kHipUsableShare));
-	CHECK(resolve_hip_experts(*sm.store, sm.cfg, o) == sm.cfg.n_experts - 1u,
-	      "latent KV that does not fit pushes all but one expert to the worker");
+	CHECK(!mla_fit_plan(sm, o).fits,
+	      "latent KV that exceeds trunk budget cannot fit expert-split");
 	o.kv_type_v = KvCacheType::Q4_0;
-	CHECK(resolve_hip_experts(*sm.store, sm.cfg, o) == sm.cfg.n_experts - 1u,
-	      "the V cache type does not change the expert split");
+	CHECK(!mla_fit_plan(sm, o).fits,
+	      "the V cache type does not make overflowing MLA expert-split fit");
+
+	/* Tight trunk below calibrated 5/8 trunk expert retention forces > 3 experts off HIP and ignores --kv-type-v. */
+	o.kv_type_v = KvCacheType::F16;
+	ModelFootprint fp;
+	inspect_model_footprint_store(*sm.store, sm.cfg, o.kv_type_k, o.kv_type_v, fp,
+	                              o.state_format);
+	EngineOptions ample = o;
+	ample.hip_vram_budget_gb = 28.0f;
+	const FitPlan ample_plan = mla_fit_plan(sm, ample);
+	CHECK(ample_plan.fits && worker_experts(ample) == 3u, "28 GB keeps 3/8 experts on worker");
+	const double tight_usable = static_cast<double>(ample_plan.hip_bytes) -
+	                            0.25 * static_cast<double>(fp.routed_expert_bytes);
+	o.hip_vram_budget_gb = static_cast<float>(tight_usable / (1e9 * kHipUsableShare));
+	const uint32_t tight_f16 = worker_experts(o);
+	o.kv_type_v = KvCacheType::Q4_0;
+	const uint32_t tight_q4 = worker_experts(o);
+	CHECK(tight_f16 > 3u && tight_f16 == tight_q4,
+	      "tight latent KV forces extra expert offload and ignores --kv-type-v");
+
 	o.kv_type_v          = KvCacheType::F16;
 	o.context_len        = 512u;
 	o.max_batch_size     = 1u;
 	o.hip_vram_budget_gb = 28.0f;
-	CHECK(resolve_hip_experts(*sm.store, sm.cfg, o) == 3u, "an ample budget keeps the default 35% on the worker");
+	CHECK(worker_experts(o) == 3u, "an ample budget keeps calibrated 35% on the worker");
 }
 
 void test_engine_placement_sizes_mla()

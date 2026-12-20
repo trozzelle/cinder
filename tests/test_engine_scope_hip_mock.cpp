@@ -759,9 +759,9 @@ void test_hip_graph_bypass_and_resume_std(const std::string &mock_lib, const std
 		scope::ScopeStepCapture stats_cap;
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context(&stats_plan, &stats_cap);
+		hip->scope_capability()->set_scope_context(&stats_plan, &stats_cap);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 2u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 3);
 		CHECK_EQ(count_d2h_copies(), 0);
@@ -775,9 +775,9 @@ void test_hip_graph_bypass_and_resume_std(const std::string &mock_lib, const std
 		clear_logs();
 		const int launches_before = st()->launch_count;
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context(&active_plan, &active_cap);
+		hip->scope_capability()->set_scope_context(&active_plan, &active_cap);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 3u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 3);
 		CHECK_EQ(st()->live_graph_execs, 1);
@@ -794,9 +794,9 @@ void test_hip_graph_bypass_and_resume_std(const std::string &mock_lib, const std
 		scope::ScopeStepCapture bcap1;
 		scope::ScopeStepCapture *bcaps[1] = {&bcap1};
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context_batched(bplans, bcaps, 1u);
+		hip->scope_capability()->set_scope_context_batched(bplans, bcaps, 1u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, &b_traced, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->graph_launches, 3);
 		CHECK_EQ(st()->live_graph_execs, 1);
 		CHECK(bcap1.lens_captured.size() == 2u && bcap1.lens_captured[1] == 1u);
@@ -806,9 +806,9 @@ void test_hip_graph_bypass_and_resume_std(const std::string &mock_lib, const std
 		scope::ScopeStepCapture *scaps[1] = {&stats_cap};
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context_batched(splans, scaps, 1u);
+		hip->scope_capability()->set_scope_context_batched(splans, scaps, 1u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, &b_stats, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 4);
 		CHECK_EQ(count_d2h_copies(), 0);
@@ -822,9 +822,9 @@ void test_hip_graph_bypass_and_resume_std(const std::string &mock_lib, const std
 		steer_only.steer_ops.push_back(st_op);
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context(&steer_only, nullptr);
+		hip->scope_capability()->set_scope_context(&steer_only, nullptr);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 6u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 4);
 		CHECK_EQ(st()->live_graph_execs, 1);
@@ -835,9 +835,9 @@ void test_hip_graph_bypass_and_resume_std(const std::string &mock_lib, const std
 		dl_only.disable_lookup = true;
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context(&dl_only, nullptr);
+		hip->scope_capability()->set_scope_context(&dl_only, nullptr);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 7u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 4);
 		CHECK_EQ(count_d2h_copies(), 0);
@@ -847,9 +847,9 @@ void test_hip_graph_bypass_and_resume_std(const std::string &mock_lib, const std
 		const scope::ScopePlan *stplans[1] = {&steer_only};
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context_batched(stplans, nullptr, 1u);
+		hip->scope_capability()->set_scope_context_batched(stplans, nullptr, 1u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, &b_steer, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->graph_launches, 4);
 		CHECK_EQ(count_d2h_copies(), 0);
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
@@ -897,9 +897,9 @@ void test_hip_graph_bypass_and_resume_inkling2(const std::string &mock_lib, cons
 		scope::ScopeStepCapture stats_cap;
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context(&stats_plan, &stats_cap);
+		hip->scope_capability()->set_scope_context(&stats_plan, &stats_cap);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 1u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 2);
 		CHECK_EQ(count_d2h_copies(), 0);
@@ -911,9 +911,9 @@ void test_hip_graph_bypass_and_resume_inkling2(const std::string &mock_lib, cons
 		scope::ScopeStepCapture active_cap;
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context(&active_plan, &active_cap);
+		hip->scope_capability()->set_scope_context(&active_plan, &active_cap);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 2u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 2);
 		CHECK_EQ(st()->live_graph_execs, 1);
@@ -929,9 +929,9 @@ void test_hip_graph_bypass_and_resume_inkling2(const std::string &mock_lib, cons
 		scope::ScopeStepCapture bcap;
 		scope::ScopeStepCapture *bcaps[1] = {&bcap};
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context_batched(bplans, bcaps, 1u);
+		hip->scope_capability()->set_scope_context_batched(bplans, bcaps, 1u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, &b1, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->graph_launches, 2);
 		CHECK_EQ(st()->live_graph_execs, 1);
 
@@ -944,9 +944,9 @@ void test_hip_graph_bypass_and_resume_inkling2(const std::string &mock_lib, cons
 		steer_only.steer_ops.push_back(ink_op);
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context(&steer_only, nullptr);
+		hip->scope_capability()->set_scope_context(&steer_only, nullptr);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 2);
 		CHECK_EQ(st()->live_graph_execs, 1);
@@ -957,9 +957,9 @@ void test_hip_graph_bypass_and_resume_inkling2(const std::string &mock_lib, cons
 		dl_only.disable_lookup = true;
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context(&dl_only, nullptr);
+		hip->scope_capability()->set_scope_context(&dl_only, nullptr);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 5u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 2);
 		CHECK_EQ(count_d2h_copies(), 0);
@@ -968,9 +968,9 @@ void test_hip_graph_bypass_and_resume_inkling2(const std::string &mock_lib, cons
 		const scope::ScopePlan *stplans[1] = {&steer_only};
 		clear_logs();
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		hip->set_scope_context_batched(stplans, nullptr, 1u);
+		hip->scope_capability()->set_scope_context_batched(stplans, nullptr, 1u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, &b_steer, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(st()->graph_launches, 2);
 		CHECK_EQ(count_d2h_copies(), 0);
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
@@ -1034,9 +1034,9 @@ void test_hip_backend_moe_batched_and_split(const std::string &mock_lib, const s
 		/* Re-seed token 7 after embed_tokens (embed_tokens doesn't zero hidden_buf_, keep explicit). */
 		for (uint32_t i = 0u; i < cfg.d_model; i++)
 			d_hidden[7u * cfg.d_model + i] = static_cast<float>(i + 1u) * 0.25f;
-		hip->set_scope_context(&plan, &cap);
+		hip->scope_capability()->set_scope_context(&plan, &cap);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 8u, 8u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 
 		CHECK_EQ(cap.write_k, 1u);
 		CHECK_EQ(cap.read_k, 0u);
@@ -1073,9 +1073,9 @@ void test_hip_backend_moe_batched_and_split(const std::string &mock_lib, const s
 		scope::ScopeStepCapture c0, c1, c2;
 		const scope::ScopePlan *plans[3] = {&p0, &p1, &p2};
 		scope::ScopeStepCapture *caps[3] = {&c0, &c1, &c2};
-		hip->set_scope_context_batched(plans, caps, 3u);
+		hip->scope_capability()->set_scope_context_batched(plans, caps, 3u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, items, 3u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 
 		CHECK(c0.writes.empty() && c0.expert_ids.empty() && c0.lens_captured.empty());
 		CHECK_EQ(c1.expert_ids[0], 0u);
@@ -1110,7 +1110,7 @@ void test_hip_backend_moe_batched_and_split(const std::string &mock_lib, const s
 		d_wts[1] = 0.7f;
 
 		uint32_t remote_active = 99u;
-		hip->set_scope_context(&split_plan, &split_cap);
+		hip->scope_capability()->set_scope_context(&split_plan, &split_cap);
 		CHECK(hip->run_layer_split_moe_begin_slot(1u, 0u, 17u, 1u, 2u, 4u,
 							  shared, 0u, 4096u, true, &remote_active) == 0);
 		CHECK_EQ(remote_active, 1u);
@@ -1119,7 +1119,7 @@ void test_hip_backend_moe_batched_and_split(const std::string &mock_lib, const s
 		for (uint32_t i = 0u; i < cfg.d_model; i++)
 			d_hidden[i] = 3.0f;
 		CHECK(hip->run_layer_split_moe_finish(1u, 1u, shared, 8192u, false, true) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 
 		const float expected_w = std::sqrt(static_cast<float>(cfg.d_model) * 4.0f);
 		const float expected_s = expected_w / std::sqrt(static_cast<float>(cfg.d_model) * 1.0f);
@@ -1144,7 +1144,7 @@ void test_hip_backend_moe_batched_and_split(const std::string &mock_lib, const s
 		scope::ScopeStepCapture sb0, sb1;
 		const scope::ScopePlan *splans2[2] = {&split_plan, &split_plan};
 		scope::ScopeStepCapture *scaps2[2] = {&sb0, &sb1};
-		hip->set_scope_context_batched(splans2, scaps2, 2u);
+		hip->scope_capability()->set_scope_context_batched(splans2, scaps2, 2u);
 		CHECK(hip->run_layer_split_moe_begin_batched(1u, sitems, 2u, 2u, 4u,
 							     shared, 0u, 4096u, true, &remote_active) == 0);
 		CHECK(hip->run_layer_split_moe_local(1u, 2u) == 0);
@@ -1153,7 +1153,7 @@ void test_hip_backend_moe_batched_and_split(const std::string &mock_lib, const s
 			d_hidden[cfg.d_model + i] = 0.0f; /* delta = -2 */
 		}
 		CHECK(hip->run_layer_split_moe_finish(1u, 2u, shared, 8192u, false, true) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK(std::fabs(sb0.writes[1] - std::sqrt(static_cast<float>(cfg.d_model))) < 1e-4f);
 		CHECK(std::fabs(sb1.writes[1] - std::sqrt(static_cast<float>(cfg.d_model) * 4.0f)) < 1e-4f);
 		CHECK_EQ(sb1.expert_ids[2], 2u);
@@ -1210,9 +1210,9 @@ void test_hip_backend_mhc_and_glm5_reads_and_head(const std::string &mock_lib, c
 			plan.flags = scope::kScopeCaptureWrites;
 			scope::ScopeStepCapture cap;
 			CHECK(hip->embed_tokens(&tok, 1u) == 0);
-			hip->set_scope_context(&plan, &cap);
+			hip->scope_capability()->set_scope_context(&plan, &cap);
 			CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 1u, 1u) == 0);
-			hip->set_scope_context(nullptr, nullptr);
+			hip->scope_capability()->set_scope_context(nullptr, nullptr);
 
 			CHECK_EQ(cap.write_k, 2u);
 			CHECK_EQ(cap.read_k, 2u);
@@ -1226,7 +1226,8 @@ void test_hip_backend_mhc_and_glm5_reads_and_head(const std::string &mock_lib, c
 			std::vector<float> res_in(static_cast<size_t>(cfg.residual_dim()) * 2u, 1.0f);
 			std::vector<float> d_out(static_cast<size_t>(cfg.d_model) * 2u, 9.0f);
 			clear_logs();
-			CHECK(hip->collapse_hc_hidden(res_in.data(), 2u, d_out.data()) == 0);
+			CHECK(hip->scope_capability()->collapse_hc_hidden(res_in.data(), 2u,
+			                                                  d_out.data()) == 0);
 			CHECK_EQ(count_launches_named("mhc_rmsnorm"), 1);
 			CHECK_EQ(count_launches_named("mhc_mix_gated"), 1);
 			CHECK_EQ(count_launches_named("rmsnorm"), 0);
@@ -1234,7 +1235,8 @@ void test_hip_backend_mhc_and_glm5_reads_and_head(const std::string &mock_lib, c
 
 			std::vector<float> logits(static_cast<size_t>(cfg.vocab_size) * 2u, 9.0f);
 			clear_logs();
-			CHECK(hip->project_hidden_to_logits(d_out.data(), 2u, logits.data()) == 0);
+			CHECK(hip->scope_capability()->project_hidden_to_logits(
+				      d_out.data(), 2u, logits.data()) == 0);
 			CHECK_EQ(count_launches_named("rmsnorm"), 0);
 			CHECK_EQ(count_launches_named("matmul_f32"), 1); /* lm_head directly */
 		}
@@ -1287,9 +1289,9 @@ void test_hip_backend_mhc_and_glm5_reads_and_head(const std::string &mock_lib, c
 			plan.lens_layers = {0u, 1u};
 			scope::ScopeStepCapture cap;
 			CHECK(hip->embed_tokens(&tok, 1u) == 0);
-			hip->set_scope_context(&plan, &cap);
+			hip->scope_capability()->set_scope_context(&plan, &cap);
 			CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 1u, 1u) == 0);
-			hip->set_scope_context(nullptr, nullptr);
+			hip->scope_capability()->set_scope_context(nullptr, nullptr);
 
 			CHECK_EQ(cap.write_k, 4u);
 			CHECK_EQ(cap.read_k, 4u);
@@ -1301,13 +1303,15 @@ void test_hip_backend_mhc_and_glm5_reads_and_head(const std::string &mock_lib, c
 			std::vector<float> res_in(static_cast<size_t>(cfg.residual_dim()) * 2u, 1.0f);
 			std::vector<float> d_out(static_cast<size_t>(cfg.d_model) * 2u, 9.0f);
 			clear_logs();
-			CHECK(hip->collapse_hc_hidden(res_in.data(), 2u, d_out.data()) == 0);
+			CHECK(hip->scope_capability()->collapse_hc_hidden(res_in.data(), 2u,
+			                                                  d_out.data()) == 0);
 			CHECK_EQ(count_launches_named("mhc_mean_collapse"), 1);
 			CHECK_EQ(count_launches_named("rmsnorm"), 0);
 
 			std::vector<float> logits(static_cast<size_t>(cfg.vocab_size) * 2u, 9.0f);
 			clear_logs();
-			CHECK(hip->project_hidden_to_logits(d_out.data(), 2u, logits.data()) == 0);
+			CHECK(hip->scope_capability()->project_hidden_to_logits(
+				      d_out.data(), 2u, logits.data()) == 0);
 			CHECK_EQ(count_launches_named("rmsnorm"), 1);
 		}
 		CHECK_EQ(st()->active_allocs, 0);
@@ -1364,9 +1368,9 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 		scope::ScopeStepCapture cap;
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
 		clear_logs();
-		hip->set_scope_context(&plan, &cap);
+		hip->scope_capability()->set_scope_context(&plan, &cap);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 1u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 
 		const uint32_t blk_sz = std::max<uint32_t>(1u, cfg.inkling2.attn_res_block);
 		const uint32_t exp_rk = 1u + (cfg.n_layers + blk_sz - 1u) / blk_sz;
@@ -1420,13 +1424,13 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 		sp2.lens_layers = {2u, 3u};
 		scope::ScopeStepCapture sc2;
 		uint32_t remote_act = 0u;
-		hip->set_scope_context(&sp2, &sc2);
+		hip->scope_capability()->set_scope_context(&sp2, &sc2);
 		CHECK(hip->run_layer_split_moe_begin_slot(2u, 0u, 3u, 1u, 4u, 8u,
 							  shared, 0u, 4096u, true, &remote_act) == 0);
 		CHECK(hip->run_layer_split_moe_local(2u, 1u) == 0);
 		std::fill_n(d_x, d, 4.0f); /* new_block=true -> diff = a = 4.0, base = 1.0 -> write=4*sqrt(d), share=4.0 */
 		CHECK(hip->run_layer_split_moe_finish(2u, 1u, shared, 8192u, false, true) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK(std::fabs(sc2.writes[2] - 4.0f * std::sqrt(static_cast<float>(d))) < 1e-4f);
 		CHECK(std::fabs(sc2.shares[2] - 4.0f) < 1e-4f);
 		CHECK_EQ(sc2.expert_ids[2u * 2u + 0u], 1u);
@@ -1434,13 +1438,13 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 
 		/* Test visit 3 (phys=3, same block: diff = a - b). */
 		std::fill_n(d_x, d, 2.0f);
-		hip->set_scope_context(&sp2, &sc2);
+		hip->scope_capability()->set_scope_context(&sp2, &sc2);
 		CHECK(hip->run_layer_split_moe_begin_slot(3u, 0u, 3u, 1u, 4u, 8u,
 							  shared, 0u, 4096u, true, &remote_act) == 0);
 		CHECK(hip->run_layer_split_moe_local(3u, 1u) == 0);
 		std::fill_n(d_x, d, 5.0f); /* new_block=false -> diff = 5 - 2 = 3, base = 2 -> write=3*sqrt(d), share=1.5 */
 		CHECK(hip->run_layer_split_moe_finish(3u, 1u, shared, 8192u, false, true) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK(std::fabs(sc2.writes[3] - 3.0f * std::sqrt(static_cast<float>(d))) < 1e-4f);
 		CHECK(std::fabs(sc2.shares[3] - 1.5f) < 1e-4f);
 		CHECK(sc2.lens_captured[1] == 1u);
@@ -1455,9 +1459,9 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 		scope::ScopeStepCapture bc0, bc1;
 		const scope::ScopePlan *bplans[2] = {&sp2, &sp2};
 		scope::ScopeStepCapture *bcaps[2] = {&bc0, &bc1};
-		hip->set_scope_context_batched(bplans, bcaps, 2u);
+		hip->scope_capability()->set_scope_context_batched(bplans, bcaps, 2u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(bc0.writes.size(), V);
 		CHECK_EQ(bc1.writes.size(), V);
 		CHECK(bc0.lens_captured[0] == 1u && bc1.lens_captured[1] == 1u);
@@ -1496,7 +1500,7 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 			scope::ScopeStepCapture sb0, sb1;
 			const scope::ScopePlan *sbplans[2] = {&sp4, &sp4};
 			scope::ScopeStepCapture *sbcaps[2] = {&sb0, &sb1};
-			hip->set_scope_context_batched(sbplans, sbcaps, 2u);
+			hip->scope_capability()->set_scope_context_batched(sbplans, sbcaps, 2u);
 			CHECK(hip->run_layer_split_moe_begin_batched(4u, sbitems, 2u, 4u, 8u,
 								     shared, 0u, 4096u, true, &rem_act) == 0);
 			CHECK(hip->run_layer_split_moe_local(4u, 2u) == 0);
@@ -1506,7 +1510,7 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 			std::fill_n(d_x, d, 6.0f);
 			std::fill_n(d_x + d, d, 9.0f);
 			CHECK(hip->run_layer_split_moe_finish(4u, 2u, shared, 8192u, false, true) == 0);
-			hip->set_scope_context(nullptr, nullptr);
+			hip->scope_capability()->set_scope_context(nullptr, nullptr);
 
 			CHECK(std::fabs(sb0.writes[4] - 6.0f * std::sqrt(static_cast<float>(d))) < 1e-4f);
 			CHECK(std::fabs(sb1.writes[4] - 9.0f * std::sqrt(static_cast<float>(d))) < 1e-4f);
@@ -1521,7 +1525,8 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 		/* Inkling2 collapse_hc_hidden (memcpy) and project_hidden_to_logits (rmsnorm -> matmul -> softcap + chunking). */
 		std::vector<float> rows(150u * d, 1.25f);
 		std::vector<float> collapsed(150u * d, 0.0f);
-		CHECK(hip->collapse_hc_hidden(rows.data(), 150u, collapsed.data()) == 0);
+		CHECK(hip->scope_capability()->collapse_hc_hidden(rows.data(), 150u,
+		                                                  collapsed.data()) == 0);
 		CHECK(std::fabs(collapsed[0] - 1.25f) < 1e-6f);
 		CHECK(std::fabs(collapsed[150u * d - 1u] - 1.25f) < 1e-6f);
 
@@ -1530,7 +1535,8 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 		std::vector<float> logits(150u * cfg.vocab_size, 7.0f);
 		clear_logs();
 		/* s_.cap is 64 -> 150 rows must execute in 3 chunks (64 + 64 + 22). */
-		CHECK(hip->project_hidden_to_logits(collapsed.data(), 150u, logits.data()) == 0);
+		CHECK(hip->scope_capability()->project_hidden_to_logits(collapsed.data(), 150u,
+		                                                        logits.data()) == 0);
 		CHECK_EQ(count_launches_named("ink2_rmsnorm"), 3);
 		CHECK_EQ(count_launches_named("matmul_q8_0") + count_launches_named("matmul_q8_0_wmma"), 3);
 		CHECK_EQ(count_launches_named("ink2_softcap"), 3);
@@ -1562,10 +1568,14 @@ void test_head_chunking_state_preservation_and_errors(const std::string &mock_li
 		auto unloaded_ink2 = create_inkling2_hip_backend(mock_lib, hsaco);
 		CHECK(unloaded_hip != nullptr && unloaded_ink2 != nullptr);
 		float buf[64]{};
-		CHECK_EQ(unloaded_hip->collapse_hc_hidden(buf, 1u, buf), -ENOTSUP);
-		CHECK_EQ(unloaded_hip->project_hidden_to_logits(buf, 1u, buf), -ENOTSUP);
-		CHECK_EQ(unloaded_ink2->collapse_hc_hidden(buf, 1u, buf), -ENOTSUP);
-		CHECK_EQ(unloaded_ink2->project_hidden_to_logits(buf, 1u, buf), -ENOTSUP);
+		CHECK_EQ(unloaded_hip->scope_capability()->collapse_hc_hidden(buf, 1u, buf),
+		         -ENOTSUP);
+		CHECK_EQ(unloaded_hip->scope_capability()->project_hidden_to_logits(buf, 1u, buf),
+		         -ENOTSUP);
+		CHECK_EQ(unloaded_ink2->scope_capability()->collapse_hc_hidden(buf, 1u, buf),
+		         -ENOTSUP);
+		CHECK_EQ(unloaded_ink2->scope_capability()->project_hidden_to_logits(buf, 1u, buf),
+		         -ENOTSUP);
 	}
 
 	{
@@ -1573,8 +1583,9 @@ void test_head_chunking_state_preservation_and_errors(const std::string &mock_li
 		auto no_head = create_hip_backend(mock_lib, hsaco);
 		CHECK(no_head->load_model(*store, cfg, 0u, 1u, true, /*has_head=*/false) == 0);
 		float buf[64]{};
-		CHECK_EQ(no_head->collapse_hc_hidden(buf, 1u, buf), -ENOTSUP);
-		CHECK_EQ(no_head->project_hidden_to_logits(buf, 1u, buf), -ENOTSUP);
+		CHECK_EQ(no_head->scope_capability()->collapse_hc_hidden(buf, 1u, buf), -ENOTSUP);
+		CHECK_EQ(no_head->scope_capability()->project_hidden_to_logits(buf, 1u, buf),
+		         -ENOTSUP);
 	}
 
 	{
@@ -1584,12 +1595,15 @@ void test_head_chunking_state_preservation_and_errors(const std::string &mock_li
 		CHECK(hip->alloc_state_paged(KvPoolConfig{32u, 4u, 64u}) == 0);
 
 		float dummy[32]{};
-		CHECK_EQ(hip->collapse_hc_hidden(nullptr, 1u, dummy), -EINVAL);
-		CHECK_EQ(hip->collapse_hc_hidden(dummy, 1u, nullptr), -EINVAL);
-		CHECK_EQ(hip->collapse_hc_hidden(dummy, 0u, dummy), -EINVAL);
-		CHECK_EQ(hip->project_hidden_to_logits(nullptr, 1u, dummy), -EINVAL);
-		CHECK_EQ(hip->project_hidden_to_logits(dummy, 1u, nullptr), -EINVAL);
-		CHECK_EQ(hip->project_hidden_to_logits(dummy, 0u, dummy), -EINVAL);
+		CHECK_EQ(hip->scope_capability()->collapse_hc_hidden(nullptr, 1u, dummy), -EINVAL);
+		CHECK_EQ(hip->scope_capability()->collapse_hc_hidden(dummy, 1u, nullptr), -EINVAL);
+		CHECK_EQ(hip->scope_capability()->collapse_hc_hidden(dummy, 0u, dummy), -EINVAL);
+		CHECK_EQ(hip->scope_capability()->project_hidden_to_logits(nullptr, 1u, dummy),
+		         -EINVAL);
+		CHECK_EQ(hip->scope_capability()->project_hidden_to_logits(dummy, 1u, nullptr),
+		         -EINVAL);
+		CHECK_EQ(hip->scope_capability()->project_hidden_to_logits(dummy, 0u, dummy),
+		         -EINVAL);
 
 		/* Run 1 token so scratch_tokens_ = 128 and we can locate hidden_buf_. */
 		const int32_t tok = 1;
@@ -1609,7 +1623,8 @@ void test_head_chunking_state_preservation_and_errors(const std::string &mock_li
 		std::vector<float> rows(200u * cfg.d_model, 0.5f);
 		std::vector<float> logits(200u * cfg.vocab_size, 9.0f);
 		clear_logs();
-		CHECK(hip->project_hidden_to_logits(rows.data(), 200u, logits.data()) == 0);
+		CHECK(hip->scope_capability()->project_hidden_to_logits(rows.data(), 200u,
+		                                                        logits.data()) == 0);
 		CHECK_EQ(count_launches_named("rmsnorm"), 2);
 		CHECK_EQ(count_launches_named("matmul_f32"), 2);
 		CHECK_EQ(count_d2h_copies(), 2);
@@ -1697,9 +1712,9 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 			d_hidden[1u * res_dim + s * d + 0u] = 7.5f;
 
 		clear_logs();
-		hip->set_scope_context(&plan, &cap);
+		hip->scope_capability()->set_scope_context(&plan, &cap);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 10u, 3u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 
 		/* op_pos11 launches 1 time (row_offset=1) + op_all launches 3 times (row_offset=0,1,2) = 4 launches. */
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 4);
@@ -1751,9 +1766,9 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		}
 		scope::apply_steer_ops_cpu(bp0.steer_ops, 0u, 5, d, hc, exp_b0.data());
 		clear_logs();
-		hip->set_scope_context_batched(bplans, nullptr, 2u);
+		hip->scope_capability()->set_scope_context_batched(bplans, nullptr, 2u);
 		CHECK(hip->run_layer_range_batched(0u, 1u, bitems, 2u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(count_d2h_copies(), 0);
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
 		for (uint32_t idx = 0u; idx < res_dim; idx++) {
@@ -1807,13 +1822,13 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		CHECK(hip->embed_tokens(toks2, 2u) == 0);
 		std::fill_n(d_hidden, d, 2.0f);
 		clear_logs();
-		hip->set_scope_context(&sp, &sc);
+		hip->scope_capability()->set_scope_context(&sp, &sc);
 		uint32_t rem = 0u;
 		CHECK(hip->run_layer_split_moe_begin_slot(1u, 0u, 7u, 1u, 2u, 4u, shared, 0u, 4096u, true, &rem) == 0);
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 0);
 		CHECK(hip->run_layer_split_moe_local(1u, 1u) == 0);
 		CHECK(hip->run_layer_split_moe_finish(1u, 1u, shared, 8192u, false, true) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
 		CHECK(sc.lens_captured.size() == 1u && sc.lens_captured[0] == 1u);
 		CHECK(std::fabs(sc.lens_hidden[0] - 3.5f) < 1e-5f);
@@ -1825,13 +1840,13 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		CHECK(hip->embed_tokens(toks2, 2u) == 0);
 		std::fill_n(d_hidden, 2u * d, 2.0f);
 		clear_logs();
-		hip->set_scope_context_batched(sbplans, nullptr, 2u);
+		hip->scope_capability()->set_scope_context_batched(sbplans, nullptr, 2u);
 		CHECK(hip->run_layer_split_moe_begin_batched(1u, sbitems, 2u, 2u, 4u, shared, 0u, 4096u, true, &rem) == 0);
 		CHECK(hip->run_layer_split_moe_local(1u, 2u) == 0);
 		CHECK_EQ(count_d2h_copies(), 2); /* routing IDs/weights only; zero scope hidden readbacks */
 		clear_logs();
 		CHECK(hip->run_layer_split_moe_finish(1u, 2u, shared, 8192u, false, true) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(count_d2h_copies(), 0);
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
 		CHECK(std::fabs(d_hidden[0] - 3.5f) < 1e-5f);
@@ -1894,9 +1909,9 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 
 		CHECK(hip->embed_tokens(toks3, 3u) == 0);
 		clear_logs();
-		hip->set_scope_context(&sp, &sc);
+		hip->scope_capability()->set_scope_context(&sp, &sc);
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 3u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		/* 1 launch at visit 1 (row_offset=1) + 3 launches at visit V-1 (row_offset=0,1,2) = 4 launches. */
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 4);
 		CHECK(sc.lens_captured.size() == 1u && sc.lens_captured[0] == 1u);
@@ -1920,9 +1935,9 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		CHECK(hip->embed_tokens(toks3, 2u) == 0);
 		std::fill_n(d_x, 2u * d, 1.0f);
 		clear_logs();
-		hip->set_scope_context_batched(bplans, nullptr, 2u);
+		hip->scope_capability()->set_scope_context_batched(bplans, nullptr, 2u);
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(count_d2h_copies(), 0);
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
 		CHECK(std::fabs(d_x[0] - 1.5f) < 1e-5f);
@@ -1944,13 +1959,13 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		scope::ScopeStepCapture *sc3_arr[2] = {&sc3_0, &sc3_1};
 		std::fill_n(d_x, 2u * d, 2.0f);
 		clear_logs();
-		hip->set_scope_context_batched(sp3_arr, sc3_arr, 2u);
+		hip->scope_capability()->set_scope_context_batched(sp3_arr, sc3_arr, 2u);
 		uint32_t rem = 0u;
 		CHECK(hip->run_layer_split_moe_begin_batched(3u, bitems, 2u, 4u, 8u, shared, 0u, 4096u, true, &rem) == 0);
 		CHECK(hip->run_layer_split_moe_local(3u, 2u) == 0);
 		std::fill_n(d_x, 2u * d, 2.0f); /* restore pre-finish values so steered delta is exact */
 		CHECK(hip->run_layer_split_moe_finish(3u, 2u, shared, 8192u, false, true) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
 		/* Item 0 untouched (write=0), item 1 steered by +0.5f across d elements. */
 		CHECK(std::fabs(sc3_0.writes[3]) < 1e-5f);
@@ -1997,13 +2012,13 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		const int32_t tok_poison = 12;
 		clear_logs();
 		const int h2d_before = st()->h2d_memcpy_count;
-		hip->set_scope_context(&dl_plan, nullptr);
+		hip->scope_capability()->set_scope_context(&dl_plan, nullptr);
 		CHECK(hip->set_ple_tokens_slot(0u, &tok_poison, 1u, 1u) == 0);
 		CHECK_EQ(st()->h2d_memcpy_count, h2d_before);
 		CHECK(hip->embed_tokens(&tok_poison, 1u) == 0);
 		clear_logs();
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 1u, 1u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(count_launches_named("ple_gate_value"), 0);
 		CHECK_EQ(count_launches_named("ple_dilated_conv1d_silu"), 0);
 		CHECK_EQ(count_launches_named("ple_add_residual"), 0);
@@ -2046,13 +2061,13 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		const scope::ScopePlan *mix_plans[2] = {&dl_plan, &en_plan};
 		const BatchItem mix_items[2]         = {{0u, 3u}, {1u, 3u}};
 		const int32_t mix_toks[2]            = {13, 9};
-		hip->set_scope_context_batched(mix_plans, nullptr, 2u);
+		hip->scope_capability()->set_scope_context_batched(mix_plans, nullptr, 2u);
 		clear_logs();
 		CHECK(hip->set_ple_tokens_batched(mix_items, mix_toks, 2u) == 0);
 		CHECK(hip->embed_tokens(mix_toks, 2u) == 0);
 		clear_logs();
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, mix_items, 2u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		/* Mixed batch runs PLE only for the 1 enabled item: gy == 1 on ple_gate_value and 1 conv1d launch. */
 		const mock_hip_launch_record *pgv = find_launch("ple_gate_value", 0);
 		CHECK(pgv != nullptr);
@@ -2064,14 +2079,14 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		/* Batched all-disabled: skips upload and skips all PLE kernels. */
 		const scope::ScopePlan *all_dl_plans[2] = {&dl_plan, &dl_plan};
 		const BatchItem dl_items[2]             = {{0u, 4u}, {1u, 4u}};
-		hip->set_scope_context_batched(all_dl_plans, nullptr, 2u);
+		hip->scope_capability()->set_scope_context_batched(all_dl_plans, nullptr, 2u);
 		const int h2d_all_before = st()->h2d_memcpy_count;
 		CHECK(hip->set_ple_tokens_batched(dl_items, mix_toks, 2u) == 0);
 		CHECK_EQ(st()->h2d_memcpy_count, h2d_all_before);
 		CHECK(hip->embed_tokens(mix_toks, 2u) == 0);
 		clear_logs();
 		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, dl_items, 2u) == 0);
-		hip->set_scope_context(nullptr, nullptr);
+		hip->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK_EQ(count_launches_named("ple_gate_value"), 0);
 		CHECK_EQ(count_launches_named("ple_dilated_conv1d_silu"), 0);
 		CHECK_EQ(count_launches_named("ple_add_residual"), 0);

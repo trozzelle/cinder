@@ -15,31 +15,26 @@
 
 #include "vision_backend.h"
 
-#include "artifact_paths.h"
-#include "hip_quant_ops.h"
+#include "hip_runtime.h"
 
 #include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <cstdint>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cinder {
 namespace {
 
-constexpr hipError_t   kHipSuccess            = 0;
-constexpr int          kHipMemcpyHostToDevice = 1;
-constexpr int          kHipMemcpyDeviceToHost = 2;
-constexpr unsigned int kHipStreamNonBlocking  = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
-constexpr uint32_t     kVisionMaxHeadDim      = 128u; /* VIS_MAX_HD of vision_ops.hip */
+using hipFunction_t = void *;
+
+constexpr uint32_t kVisionMaxHeadDim = 128u; /* VIS_MAX_HD of vision_ops.hip */
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -60,33 +55,6 @@ uint32_t isqrt_u32(uint32_t v)
 uint16_t f32_to_f16_bits(float v)
 {
 	return std::bit_cast<uint16_t>(static_cast<_Float16>(v));
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
-}
-
-template <typename FnPtr>
-bool load_sym(void *dl, const char *name, FnPtr &out)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		std::fprintf(stderr, "HipVisionBackend: missing symbol '%s'\n", name);
-		out = nullptr;
-		return false;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
 }
 
 /* Frequencies of the 2D vision RoPE pairs, identical to CpuVisionBackend::build_rope_tables. */
@@ -153,6 +121,14 @@ struct ScratchBuf {
 
 class HipVisionBackend final : public VisionBackend {
 public:
+	explicit HipVisionBackend(HipRuntime *shared_rt = nullptr,
+	                          const HipRuntimeConfig *rt_cfg = nullptr)
+	    : shared_rt_(shared_rt), has_cfg_(rt_cfg != nullptr)
+	{
+		if (rt_cfg)
+			cfg_rt_ = *rt_cfg;
+	}
+
 	~HipVisionBackend() override { unload(); }
 
 	BackendKind kind() const override { return BackendKind::Hip; }
@@ -184,23 +160,11 @@ public:
 
 	void unload() override
 	{
-		if (api_.dl) {
-			if (stream_ && event_)
-				(void)sync();
-			free_all_device();
-			if (module_)
-				(void)api_.hipModuleUnload(module_);
-			if (event_)
-				(void)api_.hipEventDestroy(event_);
-			if (stream_)
-				(void)api_.hipStreamDestroy(stream_);
-			/* The runtime image stays pinned (RTLD_NODELETE): tearing down an initialized HIP runtime races. */
-			dlclose(api_.dl);
-		}
-		api_       = Api{};
-		module_    = nullptr;
-		event_     = nullptr;
-		stream_    = nullptr;
+		if (rt_ && rt_->ready())
+			(void)sync();
+		free_all_device();
+		rt_ = nullptr;
+		owned_rt_.reset();
 		fn_        = Fns{};
 		blocks_.clear();
 		deepstack_.clear();
@@ -222,14 +186,15 @@ public:
 		dev_bytes_ = 0u;
 	}
 
-	int encode(const PreprocessedImage &img, VisionOutput &out, std::string *err) override
+	int encode(const PreprocessedImage &img, VisionOutput &out, std::string *err = nullptr,
+	           std::function<void()> on_heartbeat = {}) override
 	{
 		out = VisionOutput{};
 		if (!loaded_) {
 			set_err(err, "vision backend not loaded");
 			return -EINVAL;
 		}
-		const int rc = encode_impl(img, out, err);
+		const int rc = encode_impl(img, out, err, on_heartbeat);
 		const int src = sync(); /* nothing of this call may stay in flight, successful or not */
 		if (rc == 0 && src != 0) {
 			set_err(err, "HIP stream synchronize failed");
@@ -246,29 +211,6 @@ private:
 	/* Runtime                                                           */
 	/* ---------------------------------------------------------------- */
 
-	struct Api {
-		void *dl = nullptr;
-		hipError_t (*hipInit)(unsigned int)                                     = nullptr;
-		hipError_t (*hipGetDeviceCount)(int *)                                  = nullptr;
-		hipError_t (*hipSetDevice)(int)                                         = nullptr;
-		hipError_t (*hipDeviceGetName)(char *, int, int)                        = nullptr;
-		hipError_t (*hipMalloc)(void **, size_t)                                = nullptr;
-		hipError_t (*hipFree)(void *)                                           = nullptr;
-		hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t) = nullptr;
-		hipError_t (*hipModuleLoadData)(hipModule_t *, const void *)            = nullptr;
-		hipError_t (*hipModuleUnload)(hipModule_t)                              = nullptr;
-		hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t, const char *) = nullptr;
-		hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int, unsigned int,
-						    unsigned int, unsigned int, unsigned int, unsigned int,
-						    hipStream_t, void **, void **)          = nullptr;
-		hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int)     = nullptr;
-		hipError_t (*hipStreamDestroy)(hipStream_t)                             = nullptr;
-		hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int)       = nullptr;
-		hipError_t (*hipEventDestroy)(hipEvent_t)                               = nullptr;
-		hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t)                   = nullptr;
-		hipError_t (*hipEventSynchronize)(hipEvent_t)                           = nullptr;
-	};
-
 	struct Fns {
 		hipFunction_t gemm = nullptr, layernorm = nullptr, rmsnorm = nullptr,
 			      rope2d = nullptr, attn = nullptr, gelu_tanh = nullptr,
@@ -279,108 +221,34 @@ private:
 			      cls_drop = nullptr, pixel_shuffle = nullptr;
 	};
 
-	std::string resolve_lib_path() const
-	{
-		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(engine::hip_lib_candidates(engine::executable_dir()));
-		    !rel.empty())
-			return rel;
-		const char *macrdna_home = std::getenv("MACRDNA_HOME");
-		const char *home         = std::getenv("HOME");
-		return engine::first_readable(engine::macrdna_hip_lib_candidates(
-			macrdna_home ? macrdna_home : "", home ? home : ""));
-	}
-
-	std::string resolve_code_path() const
-	{
-		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-			return std::string(env);
-		return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	}
-
 	int init_runtime(std::string *err)
 	{
-		const std::string lib = resolve_lib_path();
-		if (lib.empty()) {
-			set_err(err, "HipVisionBackend: could not locate libamdhip64.dylib (set CINDER_HIP_LIB)");
-			return -ENODEV;
+		if (shared_rt_) {
+			if (!shared_rt_->ready()) {
+				set_err(err,
+				        "HipVisionBackend: borrowed HipRuntime is not initialized");
+				return -ENODEV;
+			}
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<HipRuntime>();
+			HipRuntimeConfig cfg;
+			if (has_cfg_) {
+				cfg = cfg_rt_;
+			} else {
+				cfg.require_memset = false;
+			}
+			const int rc = owned_rt_->init(cfg, err);
+			if (rc != 0) {
+				owned_rt_.reset();
+				return rc;
+			}
+			rt_ = owned_rt_.get();
 		}
-		void *dl = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-		if (!dl) {
-			set_err(err, std::string("HipVisionBackend: dlopen failed: ") + dlerror());
-			return -ENODEV;
-		}
-		Api a{};
-		a.dl = dl;
-		bool ok = true;
-		ok &= load_sym(dl, "hipInit", a.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount", a.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice", a.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName", a.hipDeviceGetName);
-		ok &= load_sym(dl, "hipMalloc", a.hipMalloc);
-		ok &= load_sym(dl, "hipFree", a.hipFree);
-		ok &= load_sym(dl, "hipMemcpyAsync", a.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipModuleLoadData", a.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload", a.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction", a.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel", a.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", a.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy", a.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags", a.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy", a.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord", a.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize", a.hipEventSynchronize);
-		if (!ok) {
-			dlclose(dl);
-			set_err(err, "HipVisionBackend: HIP runtime is missing required symbols");
-			return -ENOSYS;
-		}
-		api_ = a;
-
-		int count = 0;
-		if (api_.hipInit(0u) != kHipSuccess || api_.hipGetDeviceCount(&count) != kHipSuccess || count < 1) {
-			set_err(err, "HipVisionBackend: no HIP device available");
-			return -ENODEV;
-		}
-		if (api_.hipSetDevice(0) != kHipSuccess) {
-			set_err(err, "HipVisionBackend: hipSetDevice(0) failed");
-			return -EIO;
-		}
-		char name[128] = {};
-		if (api_.hipDeviceGetName(name, static_cast<int>(sizeof(name)), 0) == kHipSuccess && name[0] != '\0')
-			device_name_ = name;
-		if (api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking) != kHipSuccess || !stream_ ||
-		    api_.hipEventCreateWithFlags(&event_, kHipEventDisableTiming) != kHipSuccess || !event_) {
-			set_err(err, "HipVisionBackend: stream / event creation failed");
-			return -EIO;
-		}
-
-		const std::string code = resolve_code_path();
-		if (code.empty()) {
-			set_err(err, "HipVisionBackend: could not locate r9700_ops.hsaco (set CINDER_HSACO)");
-			return -ENOENT;
-		}
-		std::vector<uint8_t> bytes;
-		if (!read_binary_file(code, bytes)) {
-			set_err(err, "HipVisionBackend: failed reading code object '" + code + "'");
-			return -ENOENT;
-		}
-		const bool is_elf = bytes.size() >= 64u && bytes[0] == 0x7Fu && bytes[1] == 'E' && bytes[2] == 'L' &&
-				    bytes[3] == 'F';
-		const bool is_bundle = bytes.size() >= 64u &&
-				       std::memcmp(bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		if (!is_elf && !is_bundle) {
-			set_err(err, "HipVisionBackend: invalid code-object header in '" + code + "'");
-			return -EINVAL;
-		}
-		if (api_.hipModuleLoadData(&module_, bytes.data()) != kHipSuccess || !module_) {
-			set_err(err, "HipVisionBackend: module load failed for '" + code + "'");
-			return -EINVAL;
-		}
+		device_name_ = rt_->device_name();
 
 		struct Spec {
-			const char    *name;
+			const char *name;
 			hipFunction_t Fns::*slot;
 		};
 		static const Spec kSpecs[] = {
@@ -406,22 +274,16 @@ private:
 		};
 		for (const auto &spec : kSpecs) {
 			hipFunction_t &fn = fn_.*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
-				set_err(err, std::string("HipVisionBackend: code object has no kernel '") + spec.name + "'");
-				return -EINVAL;
-			}
+			const int rc = rt_->get_function(spec.name, &fn, err);
+			if (rc != 0)
+				return rc;
 		}
 		return 0;
 	}
 
 	int sync()
 	{
-		if (!stream_ || !event_)
-			return -ENODEV;
-		if (api_.hipEventRecord(event_, stream_) != kHipSuccess ||
-		    api_.hipEventSynchronize(event_) != kHipSuccess)
-			return -EIO;
-		return 0;
+		return rt_ ? rt_->sync_stream(nullptr, nullptr) : -ENODEV;
 	}
 
 	/* ---------------------------------------------------------------- */
@@ -435,10 +297,10 @@ private:
 
 	void *alloc_dev(size_t bytes)
 	{
-		if (bytes == 0u)
+		if (bytes == 0u || !rt_)
 			return nullptr;
 		void *p = nullptr;
-		if (api_.hipMalloc(&p, bytes) != kHipSuccess || !p)
+		if (rt_->malloc_device(&p, bytes, nullptr) != 0 || !p)
 			return nullptr;
 		allocs_.push_back({p, bytes});
 		dev_bytes_ += bytes;
@@ -456,23 +318,27 @@ private:
 				break;
 			}
 		}
-		(void)api_.hipFree(p);
-		p = nullptr;
+		if (rt_ && rt_->ready())
+			rt_->free_device(p);
+		else
+			p = nullptr;
 	}
 
 	void free_all_device()
 	{
-		for (const auto &a : allocs_)
-			(void)api_.hipFree(a.p);
+		if (rt_ && rt_->ready()) {
+			for (const auto &a : allocs_) {
+				void *p = a.p;
+				rt_->free_device(p);
+			}
+		}
 		allocs_.clear();
 		scratch_ = Scratch{};
 	}
 
 	int upload(void *dst, const void *src, size_t bytes)
 	{
-		if (api_.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream_) != kHipSuccess)
-			return -EIO;
-		return sync(); /* the host staging memory may be released as soon as this returns */
+		return rt_ ? rt_->copy_h2d_chunked(dst, src, bytes, nullptr, nullptr) : -ENODEV;
 	}
 
 	int upload_vec(const std::vector<float> &v, DevVec &out, std::string *err, const char *what)
@@ -670,9 +536,7 @@ private:
 	int launch(hipFunction_t fn, unsigned int gx, unsigned int gy, unsigned int bx, Args... args)
 	{
 		void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
-		if (api_.hipModuleLaunchKernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, stream_, params, nullptr) != kHipSuccess)
-			return -EIO;
-		return 0;
+		return rt_->launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, params, nullptr, nullptr);
 	}
 
 	static unsigned int blocks_for(uint64_t n) { return static_cast<unsigned int>((n + 255u) / 256u); }
@@ -792,7 +656,8 @@ private:
 	/* Forward pass                                                      */
 	/* ---------------------------------------------------------------- */
 
-	int encode_impl(const PreprocessedImage &img, VisionOutput &out, std::string *err)
+	int encode_impl(const PreprocessedImage &img, VisionOutput &out, std::string *err,
+	                const std::function<void()> &on_heartbeat)
 	{
 		const VisionConfig &cfg = cfg_;
 		const VisionGridGeometry &g = img.geom;
@@ -1138,6 +1003,12 @@ private:
 				rc = run_qwen_merger(deepstack_[di], x, Nu, tmp, h(scratch_.mid), dst);
 				ds_done_.push_back(di);
 			}
+			if (rc == 0 && on_heartbeat) {
+				if ((L & 7u) == 7u)
+					rc = sync();
+				if (rc == 0)
+					on_heartbeat();
+			}
 		}
 		if (rc == 0 && cfg.has_post_norm)
 			rc = norm(x, post_ln_w_, post_ln_b_, x, Nu, Du);
@@ -1256,8 +1127,8 @@ private:
 
 		/* Read back */
 		out.embeddings.resize(out_rows * out_cols);
-		if (api_.hipMemcpyAsync(out.embeddings.data(), out_dev, out.embeddings.size() * sizeof(float),
-					kHipMemcpyDeviceToHost, stream_) != kHipSuccess)
+		if (rt_->copy_d2h(out.embeddings.data(), out_dev,
+		                  out.embeddings.size() * sizeof(float), nullptr, err) != 0)
 			return fail(err, -EIO, "device to host copy failed");
 		for (size_t di : ds_done_) {
 			const size_t rows = N_patch / mm;
@@ -1265,14 +1136,11 @@ private:
 			std::vector<float> ds(rows * odim);
 			const void *src = static_cast<const uint8_t *>(scratch_.ds_out.p) + di * rows * odim * sizeof(float);
 			out.deepstack.emplace_back(static_cast<uint32_t>(di), std::move(ds));
-			if (api_.hipMemcpyAsync(out.deepstack.back().second.data(), src,
-						rows * odim * sizeof(float), kHipMemcpyDeviceToHost, stream_) != kHipSuccess)
+			if (rt_->copy_d2h(out.deepstack.back().second.data(), src,
+			                  rows * odim * sizeof(float), nullptr, err) != 0)
 				return fail(err, -EIO, "device to host copy failed");
 		}
 		ds_done_.clear();
-		rc = sync();
-		if (rc != 0)
-			return fail(err, rc, "stream synchronize failed");
 		out.d_model  = static_cast<uint32_t>(out_cols);
 		out.n_tokens = static_cast<uint32_t>(out_rows);
 		return 0;
@@ -1285,11 +1153,12 @@ private:
 		return rc;
 	}
 
-	Api         api_{};
-	hipModule_t module_ = nullptr;
-	hipStream_t stream_ = nullptr;
-	hipEvent_t  event_  = nullptr;
-	Fns         fn_{};
+	HipRuntime *shared_rt_ = nullptr;
+	bool has_cfg_ = false;
+	HipRuntimeConfig cfg_rt_{};
+	std::unique_ptr<HipRuntime> owned_rt_;
+	HipRuntime *rt_ = nullptr;
+	Fns fn_{};
 	std::string device_name_;
 
 	VisionConfig cfg_{};
@@ -1312,9 +1181,10 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<VisionBackend> create_hip_vision_backend()
+std::unique_ptr<VisionBackend> create_hip_vision_backend(HipRuntime *shared_rt,
+                                                         const HipRuntimeConfig *rt_cfg)
 {
-	return std::make_unique<HipVisionBackend>();
+	return std::make_unique<HipVisionBackend>(shared_rt, rt_cfg);
 }
 
 } /* namespace cinder */

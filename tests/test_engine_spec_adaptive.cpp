@@ -221,9 +221,8 @@ void test_cli_and_model_fit_ngram(const std::string &model_path)
 	cinder::FitRequest metal_freq;
 	CHECK(cinder::build_engine_fit_request(metal_ng_opts, *store, cfg, metal_freq, &err) == 0,
 	      "build_engine_fit_request succeeds for Metal Ngram with default draft_gpu");
-	CHECK(metal_freq.first_gpu == cinder::FitGpuChoice::Metal,
-	      "Metal Ngram sets first_gpu=Metal");
-	CHECK(metal_freq.second_gpu == cinder::FitGpuChoice::Metal,
+	CHECK(metal_freq.first_gpu == cinder::GpuChoice::Metal, "Metal Ngram sets first_gpu=Metal");
+	CHECK(metal_freq.second_gpu == cinder::GpuChoice::Metal,
 	      "Metal Ngram normalizes second_gpu=target_gpu (Metal)");
 	CHECK(!cinder::fit_request_needs_hip(metal_freq),
 	      "Metal Ngram fit request does not require HIP/R9700");
@@ -236,8 +235,9 @@ void test_cli_and_model_fit_ngram(const std::string &model_path)
 	hw_no_hip.host_ram_bytes          = 16ull * 1024ull * 1024ull * 1024ull;
 	hw_no_hip.hip_available           = false;
 	const cinder::FitPlan metal_plan = cinder::plan_model_fit(fp, hw_no_hip, metal_freq);
-	CHECK(metal_plan.fits && metal_plan.first_gpu == cinder::FitGpuChoice::Metal &&
-	      metal_plan.second_gpu == cinder::FitGpuChoice::Metal && metal_plan.hip_bytes == 0u,
+	CHECK(metal_plan.fits && metal_plan.first_gpu == cinder::GpuChoice::Metal &&
+	              metal_plan.second_gpu == cinder::GpuChoice::Metal &&
+	              metal_plan.hip_bytes == 0u,
 	      "Metal Ngram fit plan succeeds without HIP and allocates 0 HIP bytes");
 }
 

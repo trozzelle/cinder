@@ -7,7 +7,10 @@
 #ifndef CINDER_ENGINE_SNAC_DECODER_BACKEND_H
 #define CINDER_ENGINE_SNAC_DECODER_BACKEND_H
 
+#include "tts_backend.h"
+
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -15,6 +18,10 @@
 
 namespace cinder
 {
+
+class MetalRuntime;
+class HipRuntime;
+struct HipRuntimeConfig;
 
 struct SnacConfig {
 	uint32_t sampling_rate = 24000u;
@@ -58,6 +65,42 @@ struct SnacConfig {
 	}
 };
 
+struct SnacResUnitWeights {
+	std::vector<float> act1_alpha;
+	TtsConv1dF32 conv1; /* depthwise k=7, dilation d */
+	std::vector<float> act2_alpha;
+	TtsConv1dF32 conv2; /* pointwise k=1 */
+	uint32_t dilation = 1u;
+};
+
+struct SnacDecoderBlockWeights {
+	std::vector<float> snake_alpha;
+	TtsConvTranspose1dF32 conv_t;
+	TtsConv1dF32 noise_linear;
+	SnacResUnitWeights res[3];
+	uint32_t stride = 1u;
+	uint32_t in_channels = 0u;
+	uint32_t out_channels = 0u;
+};
+
+struct SnacHostWeights {
+	std::array<std::vector<float>, 3> codebooks;
+	std::array<TtsConv1dF32, 3> out_proj;
+	TtsConv1dF32 stem_conv0;
+	TtsConv1dF32 stem_conv1;
+	std::array<SnacDecoderBlockWeights, 4> blocks;
+	std::vector<float> head_alpha;
+	TtsConv1dF32 head_conv;
+};
+
+/*
+ * Load SNAC 24 kHz config.json (if present beside `model_path`) and safetensors
+ * checkpoint into canonical FP32 host tensors, folding weight_norm and
+ * normalizing MLX [O,K,I] / PyTorch [O,I,K] conv layouts.
+ */
+int snac_load_host_weights(const std::string &model_path, SnacConfig &cfg, SnacHostWeights &out,
+                           std::string *err = nullptr);
+
 class SnacDecoderBackend
 {
 public:
@@ -65,12 +108,14 @@ public:
 
 	virtual const char *name() const = 0;
 	virtual bool is_ready() const = 0;
+	virtual size_t memory_bytes() const = 0;
 	virtual const SnacConfig &config() const = 0;
 	virtual uint32_t output_sample_rate() const = 0;
 	virtual uint32_t samples_per_frame() const = 0;
 
 	/* Load SNAC 24 kHz weights from `model_path` (directory containing model.safetensors or .safetensors file). */
 	virtual int init(const std::string &model_path, std::string *err = nullptr) = 0;
+	virtual void unload() = 0;
 
 	/*
 	 * Decode `n_frames * 7` raw SNAC codebook indices (each in `[0, codebook_size)`)
@@ -92,8 +137,11 @@ int snac_resolve_model_path(const std::string &explicit_path, const std::string 
                             std::string &out_path, std::string *err = nullptr);
 
 std::unique_ptr<SnacDecoderBackend> create_cpu_snac_decoder_backend();
-std::unique_ptr<SnacDecoderBackend> create_metal_snac_decoder_backend();
-std::unique_ptr<SnacDecoderBackend> create_hip_snac_decoder_backend();
+std::unique_ptr<SnacDecoderBackend>
+create_metal_snac_decoder_backend(MetalRuntime *shared_rt = nullptr);
+std::unique_ptr<SnacDecoderBackend>
+create_hip_snac_decoder_backend(HipRuntime *shared_rt = nullptr,
+                                const HipRuntimeConfig *rt_cfg = nullptr);
 
 } /* namespace cinder */
 

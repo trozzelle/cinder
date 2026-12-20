@@ -23,6 +23,7 @@
 #include "quant_format.h"
 #include "quant_fp4.h"
 #include "safetensors_hf.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -45,6 +46,7 @@
 
 namespace fs = std::filesystem;
 using namespace cinder;
+using namespace cinder::test_fixtures;
 
 namespace {
 
@@ -63,127 +65,9 @@ int g_fails = 0;
 /* Checkpoint writers                                                          */
 /* -------------------------------------------------------------------------- */
 
-struct SfTensor {
-	std::string           name;
-	std::string           dtype;
-	std::vector<uint64_t> shape;
-	std::vector<uint8_t>  bytes;
-};
-
-/* Byte offset of every tensor inside its shard's data segment, keyed by name. */
-using OffsetMap = std::map<std::string, size_t>;
-
-OffsetMap write_safetensors_file(const fs::path &path, const std::vector<SfTensor> &tensors)
-{
-	OffsetMap offsets;
-	JsonValue hdr = JsonValue::make_object();
-	size_t off = 0u;
-	for (const auto &t : tensors) {
-		offsets[t.name] = off;
-		JsonValue entry = JsonValue::make_object();
-		entry["dtype"] = t.dtype;
-		JsonValue sh = JsonValue::make_array();
-		for (uint64_t d : t.shape)
-			sh.push_back(static_cast<int64_t>(d));
-		entry["shape"] = std::move(sh);
-		JsonValue offs = JsonValue::make_array();
-		offs.push_back(static_cast<int64_t>(off));
-		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
-		entry["data_offsets"] = std::move(offs);
-		hdr[t.name] = std::move(entry);
-		off += t.bytes.size();
-	}
-	std::string hstr = json_stringify(hdr);
-	while ((hstr.size() % 8u) != 0u)
-		hstr.push_back(' ');
-
-	std::ofstream f(path, std::ios::binary);
-	uint64_t hlen = hstr.size();
-	f.write(reinterpret_cast<const char *>(&hlen), 8);
-	f.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
-	for (const auto &t : tensors) {
-		f.write(reinterpret_cast<const char *>(t.bytes.data()),
-			static_cast<std::streamsize>(t.bytes.size()));
-	}
-	return offsets;
-}
-
-void write_text(const fs::path &path, const std::string &s)
-{
-	std::ofstream f(path, std::ios::binary);
-	f.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
-
-/* Splits tensors across two shards plus a model.safetensors.index.json weight_map. */
-void write_multishard_checkpoint(const fs::path &dir, const std::vector<SfTensor> &all_tensors)
-{
-	std::vector<SfTensor> shard0, shard1;
-	for (size_t i = 0u; i < all_tensors.size(); i++) {
-		if ((i & 1u) == 0u)
-			shard0.push_back(all_tensors[i]);
-		else
-			shard1.push_back(all_tensors[i]);
-	}
-	const std::string f0 = "model-00001-of-00002.safetensors";
-	const std::string f1 = "model-00002-of-00002.safetensors";
-	write_safetensors_file(dir / f0, shard0);
-	write_safetensors_file(dir / f1, shard1);
-
-	JsonValue wmap = JsonValue::make_object();
-	for (const auto &t : shard0)
-		wmap[t.name] = f0;
-	for (const auto &t : shard1)
-		wmap[t.name] = f1;
-	JsonValue idx = JsonValue::make_object();
-	idx["weight_map"] = std::move(wmap);
-	write_text(dir / "model.safetensors.index.json", json_stringify(idx));
-}
-
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const std::string &tag)
-	{
-		path = fs::temp_directory_path() /
-		       ("cinder_ct_test_" + tag + "_" + std::to_string(getpid()));
-		std::error_code ec;
-		fs::remove_all(path, ec);
-		fs::create_directories(path);
-	}
-	TempDir(const TempDir &) = delete;
-	TempDir &operator=(const TempDir &) = delete;
-	TempDir(TempDir &&) = delete;
-	TempDir &operator=(TempDir &&) = delete;
-	~TempDir()
-	{
-		std::error_code ec;
-		fs::remove_all(path, ec);
-	}
-};
-
 /* -------------------------------------------------------------------------- */
 /* Scalar encoders                                                             */
 /* -------------------------------------------------------------------------- */
-
-uint16_t f32_to_bf16(float f)
-{
-	uint32_t u = 0u;
-	std::memcpy(&u, &f, 4u);
-	return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
-
-uint16_t f32_to_f16(float f)
-{
-	uint32_t u = 0u;
-	std::memcpy(&u, &f, 4u);
-	const uint32_t sign = (u >> 16) & 0x8000u;
-	const int32_t  exp  = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
-	const uint32_t mant = (u >> 13) & 0x03FFu;
-	if (exp <= 0)
-		return static_cast<uint16_t>(sign);
-	if (exp >= 31)
-		return static_cast<uint16_t>(sign | 0x7C00u);
-	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
-}
 
 const char *plane_dtype_sf_str(PlaneDtype dt)
 {
@@ -192,14 +76,6 @@ const char *plane_dtype_sf_str(PlaneDtype dt)
 	if (dt == PlaneDtype::F16)
 		return "F16";
 	return "BF16";
-}
-
-std::vector<uint8_t> encode_f32(const std::vector<float> &vals)
-{
-	std::vector<uint8_t> out(vals.size() * sizeof(float));
-	if (!out.empty())
-		std::memcpy(out.data(), vals.data(), out.size());
-	return out;
 }
 
 /* Encodes `vals` as F32/BF16/F16 bytes; `roundtrip` receives the exact decoded values. */
@@ -212,19 +88,13 @@ std::vector<uint8_t> encode_scales(const std::vector<float> &vals, PlaneDtype dt
 		out = encode_f32(vals);
 		roundtrip = vals;
 	} else if (dt == PlaneDtype::BF16) {
-		out.resize(vals.size() * 2u);
-		for (size_t i = 0u; i < vals.size(); i++) {
-			const uint16_t h = f32_to_bf16(vals[i]);
-			std::memcpy(out.data() + i * 2u, &h, 2u);
-			roundtrip[i] = bf16_to_f32(h);
-		}
+		out = encode_bf16(vals);
+		for (size_t i = 0u; i < vals.size(); i++)
+			roundtrip[i] = bf16_to_f32(f32_to_bf16_bits(vals[i]));
 	} else {
-		out.resize(vals.size() * 2u);
-		for (size_t i = 0u; i < vals.size(); i++) {
-			const uint16_t h = f32_to_f16(vals[i]);
-			std::memcpy(out.data() + i * 2u, &h, 2u);
-			roundtrip[i] = f16_to_f32(h);
-		}
+		out = encode_f16(vals);
+		for (size_t i = 0u; i < vals.size(); i++)
+			roundtrip[i] = f16_to_f32(f32_to_f16_bits(vals[i]));
 	}
 	return out;
 }
@@ -700,7 +570,7 @@ OpenOutcome open_checkpoint(const std::string &tag,
 			    const std::vector<SfTensor> &ts)
 {
 	TempDir td("open_" + tag);
-	write_text(td.path / "config.json", config_json);
+	write_text_file(td.path / "config.json", config_json);
 	write_safetensors_file(td.path / "model.safetensors", ts);
 	std::unique_ptr<ModelStore> store;
 	OpenOutcome out;
@@ -761,7 +631,7 @@ void test_ct_fp8_strategies_zero_copy_and_ignore()
 		const std::string qcfg = ct_qcfg(
 			{ct_group(fp8_weights_args(c.strategy, c.block_structure), R"(["Linear"])")},
 			"float-quantized", R"(["lm_head","re:.*mlp.gate$"])");
-		write_text(td.path / "config.json", qwen3_config_json(d, qcfg));
+		write_text_file(td.path / "config.json", qwen3_config_json(d, qcfg));
 
 		std::vector<SfTensor> ct, ref;
 		add_float_sf_tensor(ct, "model.embed_tokens.weight", {d.V, d.D},
@@ -887,7 +757,7 @@ void test_ct_fp8_group_resolution_and_config_lookup()
 			{ct_group(fp8_weights_args("channel"), R"(["re:.*self_attn.*"])"),
 			 ct_group(fp8_weights_args("block", R"("64x64")"), R"(["re:.*mlp.*"])")},
 			"float-quantized", R"(["lm_head"])");
-		write_text(td.path / "config.json", qwen3_config_json(d, qcfg));
+		write_text_file(td.path / "config.json", qwen3_config_json(d, qcfg));
 
 		std::vector<SfTensor> ct, ref;
 		add_ct_fp8_2d(ct, &ref, "model.layers.0.self_attn.q_proj", 128u, 128u, Fp8Strategy::Channel, 1u, 1u,
@@ -935,7 +805,7 @@ void test_ct_fp8_group_resolution_and_config_lookup()
 			{ct_group(fp8_weights_args("channel"), R"(["model.layers.0.self_attn.q_proj"])"),
 			 ct_group(fp8_weights_args("channel"), R"(["Linear"])")},
 			"float-quantized", "[]");
-		write_text(td.path / "config.json", qwen3_config_json(d, qcfg));
+		write_text_file(td.path / "config.json", qwen3_config_json(d, qcfg));
 		std::vector<SfTensor> ct;
 		add_ct_fp8_2d(ct, nullptr, "model.layers.0.self_attn.q_proj", 128u, 128u, Fp8Strategy::Channel, 1u, 1u,
 			      PlaneDtype::F32, rng);
@@ -959,7 +829,7 @@ void test_ct_fp8_group_resolution_and_config_lookup()
 			{ct_group(fp8_weights_args("tensor"), R"(["re:.*self_attn.q_proj","re:.*self_attn.k_proj","re:.*self_attn.v_proj"])"),
 			 ct_group(fp8_weights_args("channel"), R"(["re:.*self_attn.o_proj","re:.*mlp.gate_proj"])")},
 			"float-quantized", "[]");
-		write_text(td.path / "config.json", qwen3_config_json(d, qcfg));
+		write_text_file(td.path / "config.json", qwen3_config_json(d, qcfg));
 		std::vector<SfTensor> ct, ref;
 		const std::vector<uint64_t> s0 = {}, s1 = {1u}, s11 = {1u, 1u}, sR = {128u}, sR1 = {128u, 1u};
 		add_ct_fp8_2d(ct, &ref, "model.layers.0.self_attn.q_proj", 128u, 128u, Fp8Strategy::Tensor, 1u, 1u,
@@ -1004,13 +874,16 @@ void test_ct_fp8_group_resolution_and_config_lookup()
 			TempDir td("fp8_lookup_" + std::to_string(variant));
 			std::string open_path = td.path.string();
 			if (variant == 0) {
-				write_text(td.path / "config.json", qwen3_config_json(d, qcfg, /*nest_in_text_config=*/true));
+				write_text_file(
+					td.path / "config.json",
+					qwen3_config_json(d, qcfg, /*nest_in_text_config=*/true));
 			} else if (variant == 1) {
-				write_text(td.path / "config.json", qwen3_config_json(d, qcfg));
+				write_text_file(td.path / "config.json",
+				                qwen3_config_json(d, qcfg));
 				open_path = (td.path / "model.safetensors").string();
 			} else {
-				write_text(td.path / "config.json", qwen3_config_json(d, ""));
-				write_text(td.path / "quantization_config.json", qcfg);
+				write_text_file(td.path / "config.json", qwen3_config_json(d, ""));
+				write_text_file(td.path / "quantization_config.json", qcfg);
 			}
 			write_safetensors_file(td.path / "model.safetensors", ct);
 			std::unique_ptr<ModelStore> store;
@@ -1042,7 +915,7 @@ void test_ct_fp8_moe_native_and_stacked()
 		 ct_group(fp8_weights_args("tensor"), R"(["re:.*down_proj"])")},
 		"float-quantized", R"(["re:.*mlp.gate$"])");
 	TempDir td("fp8_moe");
-	write_text(td.path / "config.json", qwen35_moe_config_json(d, qcfg));
+	write_text_file(td.path / "config.json", qwen35_moe_config_json(d, qcfg));
 
 	std::vector<SfTensor> ct, ref;
 	add_float_sf_tensor(ct, "model.layers.0.mlp.gate.weight", {d.NE, d.D},
@@ -1144,7 +1017,10 @@ void test_ct_fp8_moe_native_and_stacked()
 		TempDir td_pe("fp8_moe_per_expert_scale");
 		const std::string qcfg_t = ct_qcfg({ct_group(fp8_weights_args("tensor"), R"(["Linear"])")},
 						   "float-quantized", "[]");
-		write_text(td_pe.path / "config.json", qwen35_moe_config_json(MoeDims{32u, 1u, 32u, 2u, 1u, 16u, 3u, 1u, 16u, 0u}, qcfg_t));
+		write_text_file(
+			td_pe.path / "config.json",
+			qwen35_moe_config_json(MoeDims{32u, 1u, 32u, 2u, 1u, 16u, 3u, 1u, 16u, 0u},
+		                               qcfg_t));
 		std::vector<SfTensor> pe, pe_ref;
 		add_ct_fp8_3d(pe, &pe_ref, "model.layers.0.mlp.switch_mlp.gate_proj", 3u, 16u, 32u, Fp8Strategy::Tensor, 1u, 1u,
 			      PlaneDtype::F32, rng, {3u}, false);
@@ -1182,7 +1058,7 @@ void test_ct_nvfp4_dense_reciprocal_and_zero_copy()
 	TempDir td("nvfp4_dense");
 	const std::string qcfg = ct_qcfg({ct_group(nvfp4_weights_args(), R"(["Linear"])")},
 					 "nvfp4-pack-quantized", R"(["lm_head"])");
-	write_text(td.path / "config.json", qwen3_config_json(d, qcfg));
+	write_text_file(td.path / "config.json", qwen3_config_json(d, qcfg));
 
 	struct Lin {
 		const char *name;
@@ -1338,7 +1214,7 @@ void test_ct_nvfp4_moe_native_and_stacked()
 	TempDir td("nvfp4_moe");
 	const std::string qcfg = ct_qcfg({ct_group(nvfp4_weights_args(), R"(["Linear"])")},
 					 "nvfp4-pack-quantized", R"(["re:.*mlp.gate$"])");
-	write_text(td.path / "config.json", qwen35_moe_config_json(d, qcfg));
+	write_text_file(td.path / "config.json", qwen35_moe_config_json(d, qcfg));
 
 	std::vector<SfTensor> ct, ref;
 	add_float_sf_tensor(ct, "model.layers.0.mlp.gate.weight", {d.NE, d.D},
@@ -1498,7 +1374,7 @@ void test_ct_mixed_fp8_nvfp4_groups()
 		{ct_group(fp8_weights_args("channel"), R"(["re:.*self_attn.*"])", "float-quantized"),
 		 ct_group(nvfp4_weights_args(), R"(["re:.*mlp.*"])", "nvfp4-pack-quantized")},
 		"mixed-precision", R"(["lm_head"])");
-	write_text(td.path / "config.json", qwen3_config_json(d, qcfg));
+	write_text_file(td.path / "config.json", qwen3_config_json(d, qcfg));
 
 	std::vector<SfTensor> ct, ref;
 	add_ct_fp8_2d(ct, &ref, "model.layers.0.self_attn.q_proj", 128u, 128u, Fp8Strategy::Channel, 1u, 1u,
@@ -1542,7 +1418,7 @@ void test_ct_activation_and_kv_cache_tensors_are_ignored()
 	CHECK(pos != std::string::npos, "ct_qcfg must emit kv_cache_scheme");
 	qcfg.replace(pos, null_kv.size(),
 		     R"("kv_cache_scheme":{"num_bits":8,"type":"float","strategy":"tensor","symmetric":true,"dynamic":false})");
-	write_text(td.path / "config.json", qwen3_config_json(d, qcfg));
+	write_text_file(td.path / "config.json", qwen3_config_json(d, qcfg));
 
 	std::vector<SfTensor> ct, ref;
 	add_ct_fp8_2d(ct, &ref, "model.layers.0.self_attn.q_proj", 128u, 128u, Fp8Strategy::Tensor, 1u, 1u,
@@ -2196,9 +2072,10 @@ void test_ct_enoent_for_unknown_tensor()
 {
 	const ModelDims d{32u, 1u, 64u, 64u, 2u, 1u, 32u};
 	TempDir td("enoent");
-	write_text(td.path / "config.json",
-		   qwen3_config_json(d, ct_qcfg({ct_group(fp8_weights_args("channel"), R"(["Linear"])")},
-						"float-quantized", "[]")));
+	write_text_file(td.path / "config.json",
+	                qwen3_config_json(
+				d, ct_qcfg({ct_group(fp8_weights_args("channel"), R"(["Linear"])")},
+	                                   "float-quantized", "[]")));
 	std::mt19937 rng(10100u);
 	std::vector<SfTensor> ct;
 	add_ct_fp8_2d(ct, nullptr, "model.layers.0.self_attn.q_proj", 64u, 64u, Fp8Strategy::Channel, 1u, 1u,
@@ -2318,8 +2195,8 @@ void build_dense_e2e_checkpoint(const fs::path &dir_ct,
 				std::mt19937 &rng,
 				const LinearAdder &add_lin)
 {
-	write_text(dir_ct / "config.json", qwen3_config_json(d, qcfg_json));
-	write_text(dir_ref / "config.json", qwen3_config_json(d, ""));
+	write_text_file(dir_ct / "config.json", qwen3_config_json(d, qcfg_json));
+	write_text_file(dir_ref / "config.json", qwen3_config_json(d, ""));
 
 	std::vector<SfTensor> ct, ref;
 	auto add_shared = [&](const std::string &name, const std::vector<uint64_t> &shape, const std::vector<float> &vals) {
@@ -2405,8 +2282,8 @@ void build_qwen35_moe_e2e_checkpoint(const fs::path &dir_ct,
 			root["quantization_config"] = parse_json_or_die(qcfg_json);
 		return json_stringify(root);
 	};
-	write_text(dir_ct / "config.json", make_cfg(true));
-	write_text(dir_ref / "config.json", make_cfg(false));
+	write_text_file(dir_ct / "config.json", make_cfg(true));
+	write_text_file(dir_ref / "config.json", make_cfg(false));
 
 	std::vector<SfTensor> ct, ref;
 	auto add_shared = [&](const std::string &name, const std::vector<uint64_t> &shape,

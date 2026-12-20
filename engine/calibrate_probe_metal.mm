@@ -12,14 +12,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "artifact_paths.h"
 #include "calibrate_probe.h"
 #include "ggml_dequant.h"
-#include "metal_ops_embedded.inc"
 #include "metal_quant_ops.h"
+#include "metal_runtime.h"
 #include "quant_format.h"
-
-#include <macrdna/metal.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -41,21 +38,6 @@ constexpr uint32_t kGemmN = 4096u;
 constexpr int kBwWarmup = 2;
 constexpr int kGemmWarmup = 2;
 constexpr double kMinSeconds = 1.0e-12;
-
-struct MctxGuard {
-	macrdna_metal_ctx_t *ctx = nullptr;
-	MctxGuard() = default;
-	explicit MctxGuard(macrdna_metal_ctx_t *c) : ctx(c) {}
-	MctxGuard(const MctxGuard &) = delete;
-	MctxGuard &operator=(const MctxGuard &) = delete;
-	~MctxGuard()
-	{
-		if (ctx != nullptr) {
-			macrdna_metal_ctx_destroy(ctx);
-			ctx = nullptr;
-		}
-	}
-};
 
 template <typename T> struct MtlRef {
 	T ptr = nil;
@@ -93,12 +75,6 @@ struct MetalWeightGuard {
 	}
 };
 
-bool ends_with(const std::string &s, const char *suffix)
-{
-	const size_t n = std::strlen(suffix);
-	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
-}
-
 double median_seconds(std::vector<double> &samples)
 {
 	if (samples.empty())
@@ -118,117 +94,24 @@ std::string ns_error_desc(NSError *err, const char *fallback)
 	return (s != nullptr) ? std::string(s) : std::string(fallback);
 }
 
-id<MTLLibrary> retain_library_from_url(id<MTLDevice> dev, const std::string &path,
-                                       std::string *err_out)
-{
-	NSString *ns_path = [[NSString alloc] initWithUTF8String:path.c_str()];
-	if (ns_path == nil) {
-		if (err_out)
-			*err_out = "invalid library path";
-		return nil;
-	}
-	NSURL *url = [NSURL fileURLWithPath:ns_path];
-	[ns_path release];
-	if (url == nil) {
-		if (err_out)
-			*err_out = "failed creating file URL for " + path;
-		return nil;
-	}
-	NSError *ns_err = nil;
-	id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&ns_err];
-	if (lib == nil && err_out)
-		*err_out = "loading " + path +
-		           " failed: " + ns_error_desc(ns_err, "metallib load failed");
-	return lib;
-}
-
-id<MTLLibrary> retain_embedded_metal_library(id<MTLDevice> dev, std::string *err_out)
-{
-	NSString *ns_src = [[NSString alloc]
-		initWithBytes:reinterpret_cast<const char *>(kEmbeddedMetalOpsSource)
-		       length:static_cast<NSUInteger>(sizeof(kEmbeddedMetalOpsSource) - 1u)
-		     encoding:NSUTF8StringEncoding];
-	if (ns_src == nil) {
-		if (err_out)
-			*err_out = "failed allocating embedded Metal source string";
-		return nil;
-	}
-	MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-	opts.languageVersion = MTLLanguageVersion3_1;
-	NSError *ns_err = nil;
-	id<MTLLibrary> lib = [dev newLibraryWithSource:ns_src options:opts error:&ns_err];
-	[opts release];
-	[ns_src release];
-	if (lib == nil && err_out)
-		*err_out = "compiling embedded metal_ops.metal failed: " +
-		           ns_error_desc(ns_err, "Metal compile failed");
-	return lib;
-}
-
-id<MTLLibrary> load_primary_metal_library(id<MTLDevice> dev, std::string *err_out)
-{
-	const char *env_path = std::getenv("CINDER_METAL_KERNELS_PATH");
-	if (env_path != nullptr && env_path[0] != '\0') {
-		const std::string p(env_path);
-		if (ends_with(p, ".metallib"))
-			return retain_library_from_url(dev, p, err_out);
-	}
-
-	const std::string exe_dir = engine::executable_dir();
-	for (const std::string &p : engine::metallib_candidates(exe_dir, "metal_ops.metallib")) {
-		if (::access(p.c_str(), R_OK) != 0)
-			continue;
-		id<MTLLibrary> lib = retain_library_from_url(dev, p, nullptr);
-		if (lib != nil)
-			return lib;
-	}
-
-	return retain_embedded_metal_library(dev, err_out);
-}
-
-id<MTLLibrary> load_optional_metal4_library(id<MTLDevice> dev)
-{
-	std::vector<std::string> candidates;
-	const char *env_path = std::getenv("CINDER_METAL4_METALLIB");
-	if (env_path != nullptr && env_path[0] != '\0')
-		candidates.emplace_back(env_path);
-	else
-		candidates = engine::metallib_candidates(engine::executable_dir(),
-		                                         "metal4_ops.metallib");
-
-	for (const std::string &p : candidates) {
-		if (::access(p.c_str(), R_OK) != 0)
-			continue;
-		id<MTLLibrary> lib = retain_library_from_url(dev, p, nullptr);
-		if (lib != nil)
-			return lib;
-	}
-	return nil;
-}
-
 } /* namespace */
 
 bool probe_metal4_apple10_support()
 {
-	macrdna_metal_ctx_t *mctx = nullptr;
-	if (macrdna_metal_ctx_create(&mctx) != 0 || mctx == nullptr) {
-		if (mctx != nullptr)
-			macrdna_metal_ctx_destroy(mctx);
+	MetalRuntime rt;
+	MetalRuntimeConfig cfg;
+	cfg.residency_label = "cinder-calibrate-apple10";
+	if (rt.init(cfg) != 0 || !rt.ready())
 		return false;
-	}
-	MctxGuard mctx_guard(mctx);
 	bool supported = false;
 	@autoreleasepool {
-		void *raw_dev = macrdna_metal_ctx_mtl_device(mctx);
-		if (raw_dev != nullptr) {
-			id<MTLDevice> dev = (__bridge id<MTLDevice>)raw_dev;
+		id<MTLDevice> dev = rt.device();
 #if defined(__MAC_26_0)
-			if (@available(macOS 26.0, *))
-				supported = [dev supportsFamily:MTLGPUFamilyApple10];
+		if (@available(macOS 26.0, *))
+			supported = (dev != nil) && [dev supportsFamily:MTLGPUFamilyApple10];
 #else
-			(void)dev;
+		(void)dev;
 #endif
-		}
 	}
 	return supported;
 }
@@ -245,41 +128,25 @@ int run_metal_host_probe(bool quick, CalibrationHostFingerprint &host_out,
 			*err = msg;
 	};
 
-	macrdna_metal_ctx_t *mctx = nullptr;
-	int rc = macrdna_metal_ctx_create(&mctx);
-	if (rc != 0 || mctx == nullptr) {
-		if (mctx != nullptr)
-			macrdna_metal_ctx_destroy(mctx);
-		set_err("macrdna_metal_ctx_create failed");
+	MetalRuntime rt;
+	MetalRuntimeConfig rcfg;
+	rcfg.residency_label = "cinder-calibrate-probe";
+	rcfg.load_metal4_library = true;
+	int rc = rt.init(rcfg, err);
+	if (rc != 0 || !rt.ready())
 		return (rc != 0) ? rc : -ENODEV;
-	}
-	MctxGuard mctx_guard(mctx);
 
-	struct macrdna_metal_device_info dinfo;
-	std::memset(&dinfo, 0, sizeof(dinfo));
-	rc = macrdna_metal_get_device_info(mctx, &dinfo);
-	if (rc != 0) {
-		set_err("macrdna_metal_get_device_info failed");
-		return (rc < 0) ? rc : -ENODEV;
-	}
-	dinfo.name[sizeof(dinfo.name) - 1u] = '\0';
-
+	const uint64_t ws_bytes = rt.recommended_max_working_set_bytes();
 	host_out = detect_local_host_fingerprint(false, "", 0u, 0u);
 	host_out.metal_probed = true;
-	host_out.metal_device = dinfo.name;
-	host_out.metal_ws_bytes = dinfo.recommended_max_working_set_bytes;
+	host_out.metal_device = rt.device_name();
+	host_out.metal_ws_bytes = ws_bytes;
 	/* Only Apple10 GPUs on macOS 26+ support MetalBackend's Metal 4 MPP companion library. */
 	host_out.supports_metal4 = false;
 
 	@autoreleasepool {
-		void *raw_dev = macrdna_metal_ctx_mtl_device(mctx);
-		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx);
-		if (raw_dev == nullptr || raw_queue == nullptr) {
-			set_err("macrdna_metal_ctx missing Metal device or command queue");
-			return -ENODEV;
-		}
-		id<MTLDevice> dev = (__bridge id<MTLDevice>)raw_dev;
-		id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)raw_queue;
+		id<MTLDevice> dev = rt.device();
+		id<MTLCommandQueue> queue = rt.queue();
 
 #if defined(__MAC_26_0)
 		if (@available(macOS 26.0, *)) {
@@ -289,10 +156,8 @@ int run_metal_host_probe(bool quick, CalibrationHostFingerprint &host_out,
 #endif
 
 		/* 1. Shared-memory blit bandwidth probe */
-		const size_t copy_bytes = (dinfo.recommended_max_working_set_bytes > 0u &&
-		                           dinfo.recommended_max_working_set_bytes < (4ull << 30))
-		                                  ? (16ull << 20)
-		                                  : (64ull << 20);
+		const size_t copy_bytes =
+			(ws_bytes > 0u && ws_bytes < (4ull << 30)) ? (16ull << 20) : (64ull << 20);
 		{
 			MtlRef<id<MTLBuffer>> bw_src([dev
 				newBufferWithLength:static_cast<NSUInteger>(copy_bytes)
@@ -372,21 +237,18 @@ int run_metal_host_probe(bool quick, CalibrationHostFingerprint &host_out,
 		}
 
 		/* 2. Production F16 4096x4096 GEMM sweep via MetalQuantRegistry */
-		std::string lib_err;
-		MtlRef<id<MTLLibrary>> lib(load_primary_metal_library(dev, &lib_err));
-		if (!lib) {
-			set_err(lib_err.empty() ? "Failed loading primary Metal library" : lib_err);
+		id<MTLLibrary> primary_lib = rt.library();
+		if (primary_lib == nil) {
+			set_err("Failed loading primary Metal library");
 			return -ENOENT;
 		}
-
-		MtlRef<id<MTLLibrary>> metal4_lib(
-			host_out.supports_metal4 ? load_optional_metal4_library(dev) : nil);
+		id<MTLLibrary> metal4_lib = host_out.supports_metal4 ? rt.metal4_library() : nil;
 
 		MetalQuantRegistry quant_reg;
-		rc = quant_reg.init_pipelines(dev, lib.get(), metal4_lib.get());
-		if (rc != 0 && metal4_lib) {
-			metal4_lib.reset();
-			rc = quant_reg.init_pipelines(dev, lib.get(), nil);
+		rc = quant_reg.init_pipelines(dev, primary_lib, metal4_lib);
+		if (rc != 0 && metal4_lib != nil) {
+			metal4_lib = nil;
+			rc = quant_reg.init_pipelines(dev, primary_lib, nil);
 		}
 		if (rc != 0) {
 			set_err("MetalQuantRegistry::init_pipelines failed");

@@ -960,12 +960,15 @@ void test_cpu_backend_tap_capture_and_draft()
 		return rc;
 	};
 
-	std::vector<int32_t> out;
-	CHECK(be.dflash2_block_size() == 0u, "no drafter before load_dflash2_drafter");
-	CHECK(be.run_dflash2_draft_block(5, 0u, 3u, out, nullptr, &err) == -ENOTSUP && out.empty(),
+	SidecarDrafterHost *host = be.sidecar_drafter_host();
+	CHECK(host != nullptr, "CPU backend exposes SidecarDrafterHost");
+	SidecarDraftResult res;
+	CHECK(host->block_size() == 0u, "no drafter before load");
+	CHECK(host->propose(5, 0u, 3u, res, false, &err) == -ENOTSUP && res.tokens.empty(),
 	      "drafting without a drafter is -ENOTSUP");
-	CHECK(be.load_dflash2_drafter(both.path, &err) == 0, ("load drafter: " + err).c_str());
-	CHECK(be.dflash2_block_size() == 8u, "block size of the loaded drafter");
+	CHECK(host->load(SidecarDrafterKind::DFlash2, both.path, &err) == 0,
+	      ("load drafter: " + err).c_str());
+	CHECK(host->block_size() == 8u, "block size of the loaded drafter");
 
 	CHECK(be.set_hidden_tap_layers({0u, 7u}) == -EINVAL, "a layer the backend does not own cannot be tapped");
 	CHECK(be.set_hidden_tap_layers({1u, 1u}) == -EINVAL, "duplicate tap layers are refused");
@@ -974,16 +977,18 @@ void test_cpu_backend_tap_capture_and_draft()
 
 	const std::vector<int32_t> prompt = {5, 6, 7, 8, 9, 10};
 	CHECK(forward(1u, 0u, prompt.data(), 6u) == 0, "slot-1 forward");
-	CHECK(be.commit_dflash2_taps(1u) == -EINVAL, "a slot > 0 forward stages no taps");
+	CHECK(host->commit_taps(nullptr, 1u) == -EINVAL, "a slot > 0 forward stages no taps");
 	be.reset_slot(1u);
 
 	CHECK(forward(0u, 0u, prompt.data(), 6u) == 0, "slot-0 forward");
-	CHECK(be.commit_dflash2_taps(7u) == -EINVAL, "cannot commit more rows than the forward staged");
-	CHECK(be.commit_dflash2_taps(6u) == 0, "commit the six staged rows");
-	CHECK(be.commit_dflash2_taps(1u) == -EINVAL, "a commit consumes the staging area");
+	CHECK(host->commit_taps(nullptr, 7u) == -EINVAL,
+	      "cannot commit more rows than the forward staged");
+	CHECK(host->commit_taps(nullptr, 6u) == 0, "commit the six staged rows");
+	CHECK(host->commit_taps(nullptr, 1u) == -EINVAL, "a commit consumes the staging area");
 
-	std::vector<float> logits;
-	CHECK(be.run_dflash2_draft_block(11, 6u, 5u, out, &logits, &err) == 0, ("draft: " + err).c_str());
+	CHECK(host->propose(11, 6u, 5u, res, true, &err) == 0, ("draft: " + err).c_str());
+	std::vector<int32_t> out = std::move(res.tokens);
+	std::vector<float> logits = std::move(res.logits);
 	CHECK(out.size() == 5u && logits.size() == 5u * 48u, "drafts and logits are clamped to max_drafts");
 	for (int32_t d : out)
 		CHECK(d >= 0 && d < 48, "drafted token id inside the vocabulary");
@@ -993,24 +998,31 @@ void test_cpu_backend_tap_capture_and_draft()
 	CHECK(be.set_hidden_tap_layers({}) == 0, "switching capture off is always allowed");
 	const int32_t next_tok = 11;
 	CHECK(forward(0u, 6u, &next_tok, 1u) == 0, "slot-0 forward with capture off");
-	CHECK(be.commit_dflash2_taps(1u) == -EINVAL, "no rows are staged while capture is off");
-	CHECK(be.dflash2_block_size() == 8u, "capture off keeps the drafter loaded");
+	CHECK(host->commit_taps(nullptr, 1u) == -EINVAL, "no rows are staged while capture is off");
+	CHECK(host->block_size() == 8u, "capture off keeps the drafter loaded");
 
 	/* Rows are the outputs of the tapped layers, wherever the forward ends. */
 	auto draft_after = [&](const std::string &ckpt, uint32_t layer_end, std::vector<int32_t> &toks,
 			       std::vector<float> &lg) -> bool {
 		CpuTarget tt;
 		std::string e;
-		if (!make_cpu_target(gguf.path(), 1u, tt, e) || tt.be->load_dflash2_drafter(ckpt, &e) != 0)
+		if (!make_cpu_target(gguf.path(), 1u, tt, e) || !tt.be->sidecar_drafter_host() ||
+		    tt.be->sidecar_drafter_host()->load(SidecarDrafterKind::DFlash2, ckpt, &e) != 0)
 			return false;
+		SidecarDrafterHost *thost = tt.be->sidecar_drafter_host();
 		int rc = tt.be->embed_tokens(prompt.data(), 6u);
 		if (rc == 0)
 			rc = tt.be->run_layer_range_slot(0u, layer_end, 0u, 0u, 6u);
 		if (rc == 0)
 			rc = tt.be->sync();
-		if (rc != 0 || tt.be->commit_dflash2_taps(6u) != 0)
+		if (rc != 0 || thost->commit_taps(nullptr, 6u) != 0)
 			return false;
-		return tt.be->run_dflash2_draft_block(11, 6u, 7u, toks, &lg, &e) == 0;
+		SidecarDraftResult r;
+		if (thost->propose(11, 6u, 7u, r, true, &e) != 0)
+			return false;
+		toks = std::move(r.tokens);
+		lg = std::move(r.logits);
+		return true;
 	};
 	std::vector<int32_t> tok_full, tok_part, tok_l1;
 	std::vector<float>   lg_full, lg_part, lg_l1;
@@ -1036,7 +1048,10 @@ void test_cpu_backend_tap_commit_trim_restart_and_rollback()
 	CpuTarget   t;
 	CHECK(make_cpu_target(gguf.path(), 1u, t, err), ("cycle target: " + err).c_str());
 	ComputeBackend &be = *t.be;
-	CHECK(be.load_dflash2_drafter(ckpt.path, &err) == 0, ("load drafter: " + err).c_str());
+	SidecarDrafterHost *host = be.sidecar_drafter_host();
+	CHECK(host != nullptr, "CPU backend exposes SidecarDrafterHost");
+	CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path, &err) == 0,
+	      ("load drafter: " + err).c_str());
 	CHECK(be.set_hidden_tap_layers({0u, 1u}) == 0, "arm taps");
 
 	auto fwd = [&](uint32_t pos, const std::vector<int32_t> &toks) {
@@ -1051,57 +1066,66 @@ void test_cpu_backend_tap_commit_trim_restart_and_rollback()
 	/* Prefill 6 tokens, commit all 6; then stage 5 verify tokens and commit only 3 (partial commit). */
 	const std::vector<int32_t> p0 = {5, 6, 7, 8, 9, 10};
 	const std::vector<int32_t> v1 = {11, 12, 13, 14, 15};
-	CHECK(fwd(0u, p0) == 0 && be.commit_dflash2_taps(6u) == 0, "commit initial 6 rows");
-	CHECK(fwd(6u, v1) == 0 && be.commit_dflash2_taps(3u) == 0, "partial commit 3 of 5 staged rows");
+	CHECK(fwd(0u, p0) == 0 && host->commit_taps(nullptr, 6u) == 0, "commit initial 6 rows");
+	CHECK(fwd(6u, v1) == 0 && host->commit_taps(nullptr, 3u) == 0,
+	      "partial commit 3 of 5 staged rows");
 
-	std::vector<int32_t> d_part;
-	std::vector<float>   lg_part;
-	CHECK(be.run_dflash2_draft_block(14, 9u, 4u, d_part, &lg_part, &err) == 0, ("draft after partial commit: " + err).c_str());
+	SidecarDraftResult res_part;
+	CHECK(host->propose(14, 9u, 4u, res_part, true, &err) == 0,
+	      ("draft after partial commit: " + err).c_str());
+	std::vector<int32_t> d_part = std::move(res_part.tokens);
+	std::vector<float> lg_part = std::move(res_part.logits);
 
 	/* A fresh backend that ran exactly the 9 committed tokens [5..13] must produce bit-identical logits. */
 	CpuTarget t_ref;
 	CHECK(make_cpu_target(gguf.path(), 1u, t_ref, err), ("ref target: " + err).c_str());
-	CHECK(t_ref.be->load_dflash2_drafter(ckpt.path, &err) == 0, "ref load drafter");
+	SidecarDrafterHost *ref_host = t_ref.be->sidecar_drafter_host();
+	CHECK(ref_host != nullptr &&
+	              ref_host->load(SidecarDrafterKind::DFlash2, ckpt.path, &err) == 0,
+	      "ref load drafter");
 	CHECK(t_ref.be->set_hidden_tap_layers({0u, 1u}) == 0, "ref arm taps");
 	const std::vector<int32_t> exact9 = {5, 6, 7, 8, 9, 10, 11, 12, 13};
 	CHECK(t_ref.be->embed_tokens(exact9.data(), 9u) == 0 &&
-		      t_ref.be->run_layer_range_slot(0u, t_ref.cfg.n_layers, 0u, 0u, 9u) == 0 &&
-		      t_ref.be->sync() == 0 && t_ref.be->commit_dflash2_taps(9u) == 0,
+	              t_ref.be->run_layer_range_slot(0u, t_ref.cfg.n_layers, 0u, 0u, 9u) == 0 &&
+	              t_ref.be->sync() == 0 && ref_host->commit_taps(nullptr, 9u) == 0,
 	      "ref forward + commit exact 9 rows");
-	std::vector<int32_t> d_ref;
-	std::vector<float>   lg_ref;
-	CHECK(t_ref.be->run_dflash2_draft_block(14, 9u, 4u, d_ref, &lg_ref, &err) == 0, "ref draft");
-	CHECK(d_part == d_ref && lg_part == lg_ref,
-	      "partial commit (3 of 5 staged) produces bit-identical draft logits to a fresh 9-token run");
+	SidecarDraftResult res_ref;
+	CHECK(ref_host->propose(14, 9u, 4u, res_ref, true, &err) == 0, "ref draft");
+	CHECK(d_part == res_ref.tokens && lg_part == res_ref.logits,
+	      "partial commit (3 of 5 staged) produces bit-identical draft logits to a fresh "
+	      "9-token run");
 
 	/* Rollback back to 6 must reproduce a 6-token draft; rolling forward past 6 is -ERANGE. */
-	CHECK(be.rollback_dflash2_kv(12u, &err) == -ERANGE, "rollback past committed end returns -ERANGE");
-	CHECK(be.rollback_dflash2_kv(6u, &err) == 0, "rollback to 6 succeeds");
-	std::vector<int32_t> d_rb, d_rb_ref;
-	std::vector<float>   lg_rb, lg_rb_ref;
-	CHECK(be.run_dflash2_draft_block(11, 6u, 4u, d_rb, &lg_rb, &err) == 0, "draft after rollback to 6");
-	CHECK(t_ref.be->rollback_dflash2_kv(6u, &err) == 0 &&
-		      t_ref.be->run_dflash2_draft_block(11, 6u, 4u, d_rb_ref, &lg_rb_ref, &err) == 0,
+	CHECK(host->rollback_kv(12u, &err) == -ERANGE,
+	      "rollback past committed end returns -ERANGE");
+	CHECK(host->rollback_kv(6u, &err) == 0, "rollback to 6 succeeds");
+	SidecarDraftResult res_rb, res_rb_ref;
+	CHECK(host->propose(11, 6u, 4u, res_rb, true, &err) == 0, "draft after rollback to 6");
+	CHECK(ref_host->rollback_kv(6u, &err) == 0 &&
+	              ref_host->propose(11, 6u, 4u, res_rb_ref, true, &err) == 0,
 	      "ref rollback to 6 and draft");
-	CHECK(d_rb == d_rb_ref && lg_rb == lg_rb_ref, "rollback_dflash2_kv matches bit-for-bit across backends");
+	CHECK(res_rb.tokens == res_rb_ref.tokens && res_rb.logits == res_rb_ref.logits,
+	      "rollback_kv matches bit-for-bit across backends");
 
 	/* Position-gap restart (draft at pos=20 after committed pos=6) restarts context cleanly. */
-	std::vector<int32_t> d_gap;
-	std::vector<float>   lg_gap;
-	CHECK(be.run_dflash2_draft_block(11, 20u, 4u, d_gap, &lg_gap, &err) == 0, "draft after position-gap restart");
-	CHECK(d_gap.size() == 4u && lg_gap != lg_rb, "position-gap restart drops stale context");
+	SidecarDraftResult res_gap;
+	CHECK(host->propose(11, 20u, 4u, res_gap, true, &err) == 0,
+	      "draft after position-gap restart");
+	CHECK(res_gap.tokens.size() == 4u && res_gap.logits != res_rb.logits,
+	      "position-gap restart drops stale context");
 
 	/* Push past staging capacity (sliding_window=8, block_size=8 => cap=16) without drafting to hit backlog trim. */
 	be.reset_slot(0u);
-	CHECK(be.reset_dflash2_state() == 0, "reset drafter state");
+	CHECK(host->reset_state() == 0, "reset drafter state");
 	const std::vector<int32_t> chunk8 = {5, 6, 7, 8, 9, 10, 11, 12};
 	for (uint32_t c = 0u; c < 3u; c++) {
-		CHECK(fwd(c * 8u, chunk8) == 0 && be.commit_dflash2_taps(8u) == 0, "commit 8-row chunk past capacity");
+		CHECK(fwd(c * 8u, chunk8) == 0 && host->commit_taps(nullptr, 8u) == 0,
+		      "commit 8-row chunk past capacity");
 	}
-	std::vector<int32_t> d_trim;
-	std::vector<float>   lg_trim;
-	CHECK(be.run_dflash2_draft_block(13, 24u, 4u, d_trim, &lg_trim, &err) == 0, "draft after backlog trim");
-	CHECK(d_trim.size() == 4u && lg_trim.size() == 4u * 48u, "backlog trim produces valid draft");
+	SidecarDraftResult res_trim;
+	CHECK(host->propose(13, 24u, 4u, res_trim, true, &err) == 0, "draft after backlog trim");
+	CHECK(res_trim.tokens.size() == 4u && res_trim.logits.size() == 4u * 48u,
+	      "backlog trim produces valid draft");
 }
 
 EngineOptions d2_engine_opts(const std::string &model, const std::string &ckpt)
@@ -2597,26 +2621,32 @@ void test_cpu_backend_mhc_taps_are_hc_attn_readouts()
 	CHECK(t.cfg.has_mhc() && t.cfg.hc_mult == kHc && t.cfg.d_model == kD && t.cfg.n_layers == 3u,
 	      "the target keeps four residual streams over three layers");
 	ComputeBackend &be = *t.be;
-	CHECK(be.load_dflash2_drafter(ckpt.path, &err) == 0, ("an mHC target loads a drafter: " + err).c_str());
+	SidecarDrafterHost *host = be.sidecar_drafter_host();
+	CHECK(host != nullptr, "CPU backend exposes SidecarDrafterHost");
+	CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path, &err) == 0,
+	      ("an mHC target loads a drafter: " + err).c_str());
 	CHECK(be.set_hidden_tap_layers({0u, 1u}) == 0, "layers with a successor can be tapped");
 	CHECK(be.set_hidden_tap_layers({0u, 2u}) == -ENOTSUP, "the last layer has no layer L + 1 readout");
 	CHECK(be.set_hidden_tap_layers({2u}) == -ENOTSUP, "the last layer alone is refused too");
 	CHECK(be.set_hidden_tap_layers({0u, 1u}) == 0, "a refused list leaves the tap selection usable");
-	CHECK(be.load_dflash2_drafter(last_ckpt.path, &err) == -ENOTSUP && err.find("L + 1") != std::string::npos,
+	CHECK(host->load(SidecarDrafterKind::DFlash2, last_ckpt.path, &err) == -ENOTSUP &&
+	              err.find("L + 1") != std::string::npos,
 	      "a checkpoint tapping the last layer of an mHC target is refused");
 
 	const std::vector<int32_t> prompt = {5, 6, 7, 8, 9, 10};
 	CHECK(be.embed_tokens(prompt.data(), kRows) == 0 && be.run_layer_range_slot(0u, 2u, 0u, 0u, kRows) == 0 &&
 		      be.sync() == 0,
 	      "a forward that stops before layer L + 1 of the last tap");
-	CHECK(be.commit_dflash2_taps(kRows) == -EINVAL, "...stages no rows: tap 1 needs layer 2's readout");
+	CHECK(host->commit_taps(nullptr, kRows) == -EINVAL,
+	      "...stages no rows: tap 1 needs layer 2's readout");
 	CHECK(be.embed_tokens(prompt.data(), kRows) == 0 && be.run_layer_range_slot(0u, 3u, 0u, 0u, kRows) == 0 &&
 		      be.sync() == 0,
 	      "slot-0 forward over the whole mHC target");
-	CHECK(be.commit_dflash2_taps(kRows) == 0, "the six staged rows commit");
-	std::vector<int32_t> toks;
-	std::vector<float>   logits;
-	CHECK(be.run_dflash2_draft_block(11, kRows, 7u, toks, &logits, &err) == 0, ("draft: " + err).c_str());
+	CHECK(host->commit_taps(nullptr, kRows) == 0, "the six staged rows commit");
+	SidecarDraftResult mhc_res;
+	CHECK(host->propose(11, kRows, 7u, mhc_res, true, &err) == 0, ("draft: " + err).c_str());
+	std::vector<int32_t> toks = std::move(mhc_res.tokens);
+	std::vector<float> logits = std::move(mhc_res.logits);
 
 	/* mixed_out of run_hc_mix for a row whose four streams all equal e, in double precision. */
 	auto readout = [&](const CycleHcAttn &w, const float *e) {
