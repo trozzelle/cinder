@@ -14,6 +14,7 @@
 #include "ggml_dequant.h"
 #include "model_config.h"
 #include "safetensors_hf.h"
+#include "tokenizer.h"
 
 #include <cassert>
 #include <cerrno>
@@ -739,6 +740,324 @@ void test_mmap_archive_roundtrip()
 	std::printf("  [PASS] End-to-end SafetensorsHfArchive mmap roundtrip\n");
 }
 
+class MockRecipeStore final : public SafetensorsRecipeStore
+{
+public:
+	bool closed_hook_called = false;
+
+protected:
+	const char *store_name() const override
+	{
+		return "MockRecipeStore";
+	}
+
+	void on_close() override
+	{
+		closed_hook_called = true;
+	}
+
+	void on_vision_config_parsed(VisionConfig &out) const override
+	{
+		if (channels_last_)
+			out.patch_embed_channels_last = true;
+	}
+
+	int build_canonical_recipes(std::string *err) override
+	{
+		closed_hook_called = false;
+		channels_last_ = false;
+		const ModelConfig &cfg = archive_.config();
+		const auto &raw = archive_.raw_tensors();
+
+		std::map<SfExpertKey, std::map<uint32_t, Recipe>> per_expert_map;
+		for (const auto &kv : raw) {
+			const SafetensorsRawTensor &rt = kv.second;
+			if (rt.raw_name == "mock.custom_multiplane") {
+				Recipe rec;
+				rec.is_custom = true;
+				rec.view.name = "blk.0.attn_q.weight";
+				rec.view.format = WeightFormat::Fp8Block2D;
+				rec.view.type = GgmlType::Unknown;
+				rec.view.ndims = 2u;
+				rec.view.dims[0] = 4u;
+				rec.view.dims[1] = 2u;
+				rec.view.data = rt.data;
+				rec.view.nbytes = rt.nbytes / 2u;
+				rec.view.bundle.format = WeightFormat::Fp8Block2D;
+				rec.view.bundle.n_planes = 2u;
+				rec.view.bundle.planes[0] = WeightPlane{rt.data,
+				                                        rt.nbytes / 2u,
+				                                        4u,
+				                                        0u,
+				                                        PlaneDtype::F8E4M3,
+				                                        PlaneLayout::RowMajor,
+				                                        1u,
+				                                        1u,
+				                                        0u};
+				rec.view.bundle.planes[1] = WeightPlane{rt.data + rt.nbytes / 2u,
+				                                        rt.nbytes / 2u,
+				                                        4u,
+				                                        0u,
+				                                        PlaneDtype::F32,
+				                                        PlaneLayout::InputVec,
+				                                        1u,
+				                                        1u,
+				                                        0u};
+				int rc = add_recipe(std::move(rec), err);
+				if (rc != 0)
+					return rc;
+				continue;
+			}
+			std::string canon;
+			int32_t exp_idx = -1;
+			std::string exp_kind;
+			uint32_t exp_layer = 0u;
+			if (hf_is_vision_key(rt.raw_name)) {
+				if (!hf_map_vision_tensor_name(rt.raw_name, canon))
+					continue;
+				if (canon == "vision.patch_embed.weight") {
+					has_vision_ = true;
+					channels_last_ = true;
+				}
+			} else if (!hf_map_to_canonical(hf_strip_prefix(rt.raw_name), cfg, canon,
+			                                &exp_idx, &exp_kind, &exp_layer)) {
+				continue;
+			}
+			Recipe rec;
+			rec.primary = rt;
+			SfCommonTransform kind = SfCommonTransform::Direct;
+			TensorView tv{};
+			int rc = sf_classify_common_unquantized_tensor(cfg, canon, rt, kind, tv,
+			                                               err);
+			if (rc != 0)
+				return rc;
+			rec.common = kind;
+			rec.view = std::move(tv);
+			if (exp_idx >= 0) {
+				per_expert_map[SfExpertKey{exp_layer, exp_kind}]
+					      [static_cast<uint32_t>(exp_idx)] = std::move(rec);
+			} else {
+				rc = add_recipe(std::move(rec), err);
+				if (rc != 0)
+					return rc;
+			}
+		}
+		return assemble_common_stacked_experts(per_expert_map, err);
+	}
+
+private:
+	bool channels_last_ = false;
+};
+
+void test_safetensors_recipe_store()
+{
+	TempDir dir;
+	assert(!dir.path.empty());
+
+	write_bytes(dir.path + "/config.json",
+	            "{\"architectures\":[\"Qwen3_5ForCausalLM\"],"
+	            "\"model_type\":\"qwen3_5\","
+	            "\"hidden_size\":4,"
+	            "\"intermediate_size\":8,"
+	            "\"num_hidden_layers\":1,"
+	            "\"num_attention_heads\":1,"
+	            "\"num_key_value_heads\":1,"
+	            "\"head_dim\":4,"
+	            "\"vocab_size\":8,"
+	            "\"vision_config\":{\"hidden_size\":4,\"intermediate_size\":8,"
+	            "\"num_hidden_layers\":1,\"num_attention_heads\":1,\"patch_size\":2,"
+	            "\"in_channels\":3,\"image_size\":4}}");
+
+	const std::vector<uint8_t> norm_bf16 = encode_bf16({0.0f, 0.5f, -0.25f, 1.0f});
+	const std::vector<uint8_t> tok_f16 = encode_f16({1.0f, 2.0f, 3.0f, 4.0f});
+	const std::vector<uint8_t> exp0_f16 = encode_f16({1.0f, 2.0f, 3.0f, 4.0f});
+	const std::vector<uint8_t> exp1_f16 = encode_f16({5.0f, 6.0f, 7.0f, 8.0f});
+	const std::vector<uint8_t> patch_f16 = encode_f16({0.5f, 1.5f, 2.5f, 3.5f});
+	const std::vector<uint8_t> custom_bytes(16u, 0x3Cu);
+	const std::vector<uint8_t> extra_f64(8u, 0x55u);
+
+	struct EntrySpec {
+		const char *name;
+		const char *dtype;
+		const char *shape;
+		const std::vector<uint8_t> *bytes;
+	};
+	const EntrySpec specs[] = {
+		{"model.norm.weight", "BF16", "[4]", &norm_bf16},
+		{"model.embed_tokens.weight", "F16", "[1,4]", &tok_f16},
+		{"model.layers.0.mlp.experts.0.gate_proj.weight", "F16", "[2,2]", &exp0_f16},
+		{"model.layers.0.mlp.experts.1.gate_proj.weight", "F16", "[2,2]", &exp1_f16},
+		{"visual.patch_embed.proj.weight", "F16", "[1,4]", &patch_f16},
+		{"mock.custom_multiplane", "U8", "[16]", &custom_bytes},
+		{"mock.extra_f64", "F64", "[1]", &extra_f64},
+	};
+	std::string hdr = "{";
+	std::string payload;
+	size_t offset = 0u;
+	for (size_t i = 0u; i < sizeof(specs) / sizeof(specs[0]); ++i) {
+		if (i > 0u)
+			hdr += ",";
+		const size_t end = offset + specs[i].bytes->size();
+		hdr += "\"" + std::string(specs[i].name) + "\":{\"dtype\":\"" + specs[i].dtype +
+		       "\",\"shape\":" + specs[i].shape + ",\"data_offsets\":[" +
+		       std::to_string(offset) + "," + std::to_string(end) + "]}";
+		payload.append(reinterpret_cast<const char *>(specs[i].bytes->data()),
+		               specs[i].bytes->size());
+		offset = end;
+	}
+	hdr += "}";
+
+	const uint64_t hdr_len = static_cast<uint64_t>(hdr.size());
+	std::string blob;
+	blob.resize(8u);
+	std::memcpy(blob.data(), &hdr_len, sizeof(hdr_len));
+	blob += hdr;
+	blob += payload;
+	write_bytes(dir.path + "/model.safetensors", blob);
+
+	MockRecipeStore store;
+	std::string err;
+
+	/* Closed store rejections */
+	{
+		ModelConfig cfg{};
+		VisionConfig vcfg{};
+		Tokenizer tok;
+		assert(!store.is_open());
+		assert(store.parse_model_config(cfg, &err) == -EINVAL);
+		assert(store.parse_vision_config(vcfg, &err) == -EINVAL);
+		assert(store.load_tokenizer(tok, &err) == -EINVAL);
+	}
+
+	assert(store.open(dir.path, &err) == 0);
+	assert(store.is_open());
+	assert(store.shard_count() == 1u);
+	assert(store.file_size() == blob.size());
+	assert(store.has_vision_weights());
+
+	/* Lookup & for_each_tensor */
+	size_t tensor_count = 0u;
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		assert(name == tv.name);
+		assert(store.find_tensor(name) == &tv);
+		++tensor_count;
+	});
+	store.for_each_tensor(nullptr);
+	assert(tensor_count == 5u);
+	assert(store.find_tensor("does.not.exist") == nullptr);
+
+	/* SfCommonTransform::NormAddOneF32 */
+	{
+		const TensorView *tv = store.find_tensor("output_norm.weight");
+		assert(tv != nullptr);
+		std::vector<uint8_t> sc;
+		const uint8_t *ptr = nullptr;
+		size_t nb = 0u;
+		assert(store.materialize_tensor(*tv, sc, &ptr, &nb, &err) == 0);
+		assert(nb == 16u && ptr == sc.data());
+		assert(std::fabs(read_f32_le(ptr + 0u) - 1.0f) < 1e-3f);
+		assert(std::fabs(read_f32_le(ptr + 4u) - 1.5f) < 1e-3f);
+	}
+
+	/* SfCommonTransform::Direct */
+	{
+		const TensorView *tv = store.find_tensor("token_embd.weight");
+		assert(tv != nullptr);
+		std::vector<uint8_t> sc;
+		const uint8_t *ptr = nullptr;
+		size_t nb = 0u;
+		assert(store.materialize_tensor(*tv, sc, &ptr, &nb, &err) == 0);
+		assert(sc.empty());
+		assert(nb == tok_f16.size());
+		assert(std::memcmp(ptr, tok_f16.data(), tok_f16.size()) == 0);
+	}
+
+	/* SfCommonTransform::StackedExperts bundle & slice */
+	{
+		const TensorView *tv = store.find_tensor("blk.0.ffn_gate_exps.weight");
+		assert(tv != nullptr && tv->ndims == 3u && tv->dims[2] == 2u);
+		std::vector<std::vector<uint8_t>> psc;
+		WeightBundle wb{};
+		assert(store.materialize_bundle(*tv, psc, wb, &err) == 0);
+		assert(wb.materialized && wb.n_planes == 1u);
+		assert(wb.planes[0].nbytes == exp0_f16.size() + exp1_f16.size());
+		assert(std::memcmp(wb.planes[0].data, exp0_f16.data(), exp0_f16.size()) == 0);
+		assert(std::memcmp(wb.planes[0].data + exp0_f16.size(), exp1_f16.data(),
+		                   exp1_f16.size()) == 0);
+
+		WeightBundle slice{};
+		assert(store.materialize_expert_slice(*tv, 1u, psc, slice, &err) == 0);
+		assert(slice.materialized && slice.n_planes == 1u);
+		assert(slice.planes[0].nbytes == exp1_f16.size());
+		assert(std::memcmp(slice.planes[0].data, exp1_f16.data(), exp1_f16.size()) == 0);
+		assert(store.materialize_expert_slice(*tv, 2u, psc, slice, &err) == -EINVAL);
+	}
+
+	/* Early -ENOTSUP on multi-plane 1D materialize_tensor without touching scratch */
+	{
+		const TensorView *tv = store.find_tensor("blk.0.attn_q.weight");
+		assert(tv != nullptr);
+		assert(tv->nbytes == 8u);
+		assert(tv->total_nbytes() == 16u);
+
+		std::vector<uint8_t> sc = {0xAAu, 0xBBu, 0xCCu};
+		const uint8_t *ptr = nullptr;
+		size_t nb = 0u;
+		assert(store.materialize_tensor(*tv, sc, &ptr, &nb, &err) == -ENOTSUP);
+		assert(sc == (std::vector<uint8_t>{0xAAu, 0xBBu, 0xCCu}));
+
+		std::vector<uint8_t> sc_empty;
+		assert(store.materialize_tensor(*tv, sc_empty, &ptr, &nb, &err) == -ENOTSUP);
+		assert(sc_empty.empty());
+		assert(sc_empty.capacity() == 0u);
+
+		std::vector<std::vector<uint8_t>> psc;
+		WeightBundle wb{};
+		assert(store.materialize_bundle(*tv, psc, wb, &err) == 0);
+		assert(wb.n_planes == 2u && wb.planes[0].nbytes == 8u && wb.planes[1].nbytes == 8u);
+	}
+
+	/* ModelConfig, VisionConfig, Tokenizer, Fingerprint delegation */
+	{
+		ModelConfig cfg{};
+		assert(store.parse_model_config(cfg, &err) == 0);
+		assert(cfg.d_model == 4u);
+
+		VisionConfig vcfg{};
+		assert(store.parse_vision_config(vcfg, &err) == 0);
+		assert(vcfg.patch_embed_channels_last);
+
+		Tokenizer tok;
+		assert(store.load_tokenizer(tok, &err) != 0); /* no tokenizer.json in TempDir */
+
+		size_t fp_count = 0u;
+		bool saw_f64 = false;
+		store.for_each_fingerprint_source(
+			[&](const std::string &name, const uint8_t *, size_t nbytes) {
+				++fp_count;
+				if (name == "mock.extra_f64" && nbytes == 8u)
+					saw_f64 = true;
+			});
+		assert(fp_count == 7u && saw_f64);
+	}
+
+	store.close();
+	assert(store.closed_hook_called);
+	assert(!store.is_open());
+
+	/* Verbatim raw_dtype check via SafetensorsHfArchive */
+	{
+		SafetensorsHfArchive raw_arch;
+		assert(raw_arch.open_raw(dir.path, &err) == 0);
+		const auto it_f64 = raw_arch.raw_tensors().find("mock.extra_f64");
+		assert(it_f64 != raw_arch.raw_tensors().end());
+		assert(it_f64->second.dtype == PlaneDtype::Unknown);
+		assert(it_f64->second.raw_dtype == "F64");
+	}
+
+	std::printf("  [PASS] SafetensorsRecipeStore base & verbatim raw_dtype\n");
+}
+
 } /* namespace */
 
 int main()
@@ -750,6 +1069,7 @@ int main()
 	test_materialize_stacked_experts_direct();
 	test_materialize_stacked_expert_bundle();
 	test_mmap_archive_roundtrip();
+	test_safetensors_recipe_store();
 	std::printf("[PASS] test_safetensors_hf: all shared safetensors_hf helper checks passed\n");
 	return 0;
 }

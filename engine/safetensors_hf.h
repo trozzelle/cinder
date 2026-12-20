@@ -12,9 +12,11 @@
 #include "hf_config.h"
 #include "json.h"
 #include "model_config.h"
+#include "model_store.h"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,6 +31,7 @@ struct SafetensorsRawTensor {
 	std::vector<uint64_t> shape;
 	const uint8_t        *data    = nullptr;
 	size_t                nbytes  = 0u;
+	std::string raw_dtype;
 };
 
 using SafetensorsTensorEntry = SafetensorsRawTensor;
@@ -145,6 +148,132 @@ int sf_materialize_stacked_expert_bundle(const WeightBundle &stacked_bundle, siz
                                          const SfExpertBundleMaterializer &materialize_expert,
                                          std::vector<std::vector<uint8_t>> &plane_scratch,
                                          WeightBundle &out, std::string *err = nullptr);
+
+/*
+ * Format-agnostic ModelStore base class shared by safetensors checkpoint stores
+ * (MLX, FP4, FP8, EXL3, compressed-tensors, AWQ/GPTQ). Owns archive lifecycle,
+ * canonical tensor lookup/iteration, common F32/direct/stacked-expert transforms,
+ * vision/tokenizer/metadata delegation, and early -ENOTSUP rejection on 1D
+ * materialize_tensor() for multi-plane or custom-format bundles.
+ */
+class SafetensorsRecipeStore : public ModelStore
+{
+public:
+	SafetensorsRecipeStore() = default;
+	~SafetensorsRecipeStore() override;
+
+	SafetensorsRecipeStore(const SafetensorsRecipeStore &) = delete;
+	SafetensorsRecipeStore &operator=(const SafetensorsRecipeStore &) = delete;
+
+	int open(const std::string &path, std::string *err = nullptr);
+	void close();
+
+	bool is_open() const override
+	{
+		return archive_.is_open();
+	}
+	size_t file_size() const override
+	{
+		return archive_.file_size();
+	}
+	size_t shard_count() const override
+	{
+		return archive_.shard_count();
+	}
+
+	const TensorView *find_tensor(const std::string &name) const override;
+	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn)
+		const override;
+	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override;
+	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override;
+	bool has_vision_weights() const override
+	{
+		return has_vision_;
+	}
+	int parse_vision_config(VisionConfig &out, std::string *err = nullptr) const override;
+
+	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch,
+	                       const uint8_t **out_ptr, size_t *out_nbytes,
+	                       std::string *err = nullptr) const override;
+
+	int materialize_bundle(const TensorView &tv,
+	                       std::vector<std::vector<uint8_t>> &plane_scratch, WeightBundle &out,
+	                       std::string *err = nullptr) const override;
+
+	int materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
+	                             std::vector<std::vector<uint8_t>> &plane_scratch,
+	                             WeightBundle &out, std::string *err = nullptr) const override;
+
+	void for_each_fingerprint_source(
+		const std::function<void(const std::string &, const uint8_t *, size_t)> &fn)
+		const override
+	{
+		archive_.for_each_fingerprint_source(fn);
+	}
+
+protected:
+	struct Recipe {
+		TensorView view;
+		bool is_custom = false;
+		SfCommonTransform common = SfCommonTransform::Direct;
+		SafetensorsTensorEntry primary;
+		uint32_t custom_index = 0u;
+		std::vector<Recipe> expert_recipes;
+	};
+
+	virtual int build_canonical_recipes(std::string *err) = 0;
+
+	virtual void on_close() {}
+
+	virtual void on_vision_config_parsed(VisionConfig &out) const
+	{
+		(void)out;
+	}
+
+	virtual int materialize_custom_bundle(const Recipe &rec,
+	                                      std::vector<std::vector<uint8_t>> &plane_scratch,
+	                                      WeightBundle &out, std::string *err) const;
+
+	virtual int
+	materialize_custom_expert_slice(const Recipe &rec, uint32_t expert_id,
+	                                std::vector<std::vector<uint8_t>> &plane_scratch,
+	                                WeightBundle &out, std::string *err) const;
+
+	virtual int on_stacked_expert_bundle(const Recipe &stacked_rec, uint32_t expert_idx,
+	                                     std::vector<std::vector<uint8_t>> &scratch,
+	                                     WeightBundle &expert_bundle, std::string *err) const
+	{
+		(void)stacked_rec;
+		(void)expert_idx;
+		(void)scratch;
+		(void)expert_bundle;
+		(void)err;
+		return 0;
+	}
+
+	virtual const char *store_name() const
+	{
+		return "SafetensorsRecipeStore";
+	}
+
+	int add_recipe(Recipe rec, std::string *err = nullptr);
+
+	int assemble_common_stacked_experts(
+		const std::map<SfExpertKey, std::map<uint32_t, Recipe>> &per_expert_map,
+		std::string *err = nullptr);
+
+	int materialize_recipe(const Recipe &rec, std::vector<uint8_t> &scratch,
+	                       const uint8_t **out_ptr, size_t *out_nbytes, std::string *err) const;
+
+	int materialize_recipe_bundle(const Recipe &rec,
+	                              std::vector<std::vector<uint8_t>> &plane_scratch,
+	                              WeightBundle &out, std::string *err) const;
+
+	SafetensorsHfArchive archive_;
+	std::vector<Recipe> recipes_;
+	std::unordered_map<std::string, size_t> recipe_index_;
+	bool has_vision_ = false;
+};
 
 } /* namespace cinder */
 

@@ -159,6 +159,16 @@ inline bool mlx_affine_dims_match(uint64_t w_cols, uint64_t s_cols, uint32_t bit
 }
 
 /*
+ * True for formats whose weights can be materialized as a contiguous 1D byte
+ * buffer via ModelStore::materialize_tensor(); multi-plane / 2D-tiled native
+ * formats must use ModelStore::materialize_bundle().
+ */
+inline bool weight_format_supports_1d_materialize(WeightFormat fmt)
+{
+	return fmt == WeightFormat::GgmlBlock;
+}
+
+/*
  * Return a populated WeightBundle for `tv`. If `tv.bundle.n_planes > 0`,
  * returns `tv.bundle` directly; otherwise promotes a legacy 1-plane GGML
  * TensorView into a 1-plane WeightFormat::GgmlBlock WeightBundle.
