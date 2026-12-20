@@ -925,7 +925,7 @@ void emit_tts_arch_opt(const EngineOptionSpec &spec, const EngineOptions &opts,
 /* ---- Canonical EngineOptionSpec Table -------------------------------------------------------- */
 
 constexpr EngineOptionSpec kEngineOptionSpecs[] = {
-	/* Router-owned / server-only options (63 router_reserved total across table). */
+	/* Router-owned / server-only options (64 router_reserved total across table). */
 	{"--host", OptionValueKind::String, true, "", false, false, "", OptionHelpGroup::ServerOnly,
          "<addr>", "Listen address or unix:/path socket (server/router)"},
 	{"--port",
@@ -2028,8 +2028,8 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          &emit_f32_field<&EngineOptions::metal_vram_budget_gb>},
 	{"--cuda-vram-budget-gb",
          OptionValueKind::Float,
-         false,
-         "",
+         true,
+         "cuda_vram_budget_gb",
          false,
          true,
          "",

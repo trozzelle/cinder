@@ -70,6 +70,15 @@ enum class RouterModelRole : uint8_t {
 bool parse_router_role(std::string_view s, RouterModelRole &out_role);
 const char *router_role_name(RouterModelRole role);
 
+struct RouterDeviceConfig {
+	std::string id;                       /* canonical "<hip|cuda>:<0..15>", unique */
+	GpuChoice kind = GpuChoice::Hip;      /* Hip or Cuda */
+	std::string socket;                   /* optional macrdnad socket (Hip only) */
+	std::optional<double> vram_budget_gb; /* optional per-device VRAM cap (0 = auto) */
+	bool enabled = true;
+	int line = 0;
+};
+
 struct RouterModelConfig {
 	/* ---- identity ---- */
 	std::string              id;         /* 1..256 printable ASCII chars, no ':' / whitespace, not starting with '-' */
@@ -151,7 +160,9 @@ struct RouterModelConfig {
 	std::string                 reasoning_format; /* "" | auto | deepseek | none */
 	std::optional<bool>         default_enable_thinking;
 	std::optional<double>       hip_vram_budget_gb;
+	std::optional<double> cuda_vram_budget_gb;
 	std::optional<double>       metal_vram_budget_gb;
+	std::string device; /* optional canonical device ID ("metal", "hip:0", "cuda:0", ...) */
 	std::vector<std::string> loras;      /* resolved `[<name>=]<path>[:<scale>]` specs */
 	std::vector<std::string> lora_names; /* explicit `<name>` entries from `loras` */
 	std::vector<std::string>    extra_args;       /* raw cinder-serve flags that have no dedicated key */
@@ -164,6 +175,8 @@ struct RouterConfig {
 	uint16_t    port                  = 18080u;
 	AutoPolicy  auto_policy           = AutoPolicy::HipFirst;
 	bool auto_disagg = false; /* opt-in PrefillDecode / PrefillAccel auto upgrade */
+	bool experimental_multi_egpu =
+		false; /* gate >1 active external GPU (macrdna/macnv currently support 1) */
 	bool        discover_cache        = true;
 	bool keep_awake =
 		true; /* hold a power assertion while a request is active; false disables */
@@ -192,6 +205,9 @@ struct RouterConfig {
 	std::string calibration_path; /* explicit --calibration path ("" = default path) */
 	bool no_calibration = false;  /* --no-calibration / CINDER_NO_CALIBRATION=1 */
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */
+
+	/* Optional [[devices]] overrides (empty = zero-config auto-discovery). */
+	std::vector<RouterDeviceConfig> devices;
 
 	/* Explicit [[models]] entries in file order, then discovered cache entries sorted by id. */
 	std::vector<RouterModelConfig> models;
@@ -224,11 +240,9 @@ struct RouterConfig {
  * than 1 MiB), another negated errno when the file cannot be read (e.g. -EACCES, -EISDIR) or
  * -EINVAL (anything else); `out` is untouched on failure.
  */
-int load_router_config(const std::string &toml_path,
-		       const std::string &models_dir,
-		       bool allow_auto_pull,
-		       RouterConfig &out,
-		       std::string *err = nullptr);
+int load_router_config(const std::string &toml_path, const std::string &models_dir,
+                       bool allow_auto_pull, RouterConfig &out, std::string *err = nullptr,
+                       std::optional<bool> experimental_multi_egpu_override = std::nullopt);
 
 /* Re-scan cfg.models_dir and refresh discovered (non-explicit) model entries in place. */
 void refresh_discovered_models_in_config(RouterConfig &cfg);

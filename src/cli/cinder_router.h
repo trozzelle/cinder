@@ -51,6 +51,8 @@ struct RouterCliOverrides {
 	std::optional<uint16_t>     port;
 	std::optional<AutoPolicy>   auto_policy;
 	std::optional<bool> auto_disagg; /* --auto-disagg / --no-auto-disagg */
+	std::optional<bool>
+		experimental_multi_egpu; /* --experimental-multi-egpu / --no-experimental-multi-egpu */
 	std::optional<uint32_t>     max_loaded;
 	std::optional<uint32_t>     idle_ttl_sec;
 	std::optional<uint32_t>     load_wait_timeout_sec;

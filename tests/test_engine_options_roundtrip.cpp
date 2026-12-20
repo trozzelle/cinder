@@ -296,7 +296,7 @@ void test_router_reserved_extra_args_rejected()
 		check_rejected(std::string(spec.flag), std::string(spec.router_toml_key),
 		               spec.value_kind == OptionValueKind::Flag, true);
 	}
-	CHECK(reserved_count == 63u);
+	CHECK(reserved_count == 64u);
 
 	/* `-m` short alias is also rejected as router-owned. */
 	check_rejected("-m", "", false, false);

@@ -81,6 +81,13 @@ struct ChildProcessOps {
 	/* True while the child process exists (an exited but unreaped child counts as dead). */
 	std::function<bool(pid_t pid)> is_alive;
 	std::function<HardwareProfile()> probe_hardware;
+	/*
+	 * Optional side-effect-free hardware probe for a candidate config (used during init() and
+	 * reload_config() before validate_pins() so failed reloads never mutate live spawn state).
+	 */
+	std::function<HardwareProfile(const std::vector<RouterDeviceConfig> &devices,
+	                              AutoPolicy policy, bool experimental_multi_egpu)>
+		probe_hardware_for_config;
 	std::function<int(const std::string &model_path, KvCacheType k, KvCacheType v, ModelFootprint &out,
 			  std::string *err)>
 		inspect_model;
@@ -91,7 +98,8 @@ struct ChildProcessOps {
 	 */
 	std::function<int(const RouterModelConfig &model, const HardwareProfile &hw,
 	                  AutoPolicy policy, uint64_t locked_metal, uint64_t locked_hip,
-	                  ModelFootprint &out, std::string &out_resolved_weights, std::string *err)>
+	                  uint64_t locked_cuda, ModelFootprint &out,
+	                  std::string &out_resolved_weights, std::string *err)>
 		inspect_model_isq;
 	/* Monotonic milliseconds; drives LRU order and idle TTLs (defaults to steady_clock). */
 	std::function<int64_t()> now_ms;
@@ -106,6 +114,13 @@ struct ChildProcessOps {
 	 */
 	std::function<void(const std::string &calibration_path, bool no_calibration)>
 		update_calibration_options;
+	/*
+	 * Optional: keeps production PosixChildOps device table & multi-eGPU gate synchronized across
+	 * init() and reload_config() before hardware probes and child spawns.
+	 */
+	std::function<void(const std::vector<RouterDeviceConfig> &devices, AutoPolicy policy,
+	                   bool experimental_multi_egpu)>
+		update_device_config;
 };
 
 struct PosixChildOptions {
@@ -144,6 +159,10 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &model, 
                                                 const std::string &port_file,
                                                 const std::string &calibration_path = {},
                                                 bool no_calibration = false);
+
+/* Map a logical CUDA device index through an optional pre-existing parent CUDA_VISIBLE_DEVICES
+ * list so a child process pinned to logical index `logical_idx` targets the right physical GPU. */
+std::string resolve_child_cuda_visible_devices(uint32_t logical_idx, const char *parent_cvd);
 
 class DevicePoolManager;
 
@@ -202,7 +221,8 @@ struct ReleaseReport {
 	std::vector<std::string> released;
 	std::vector<std::string> skipped_busy;
 	std::vector<std::string> skipped_pinned;
-	std::string              error; /* non-empty when device_scope was not all | metal | hip */
+	std::string
+		error; /* non-empty when device_scope was not all | metal | hip | cuda | <hip|cuda>:<idx> */
 };
 
 struct SlotStatus {
@@ -218,19 +238,38 @@ struct SlotStatus {
 	int64_t     idle_remaining_ms     = -1; /* -1 when pinned or no finite deadline, else remaining ms */
 	uint64_t    metal_reserved_bytes = 0u;
 	uint64_t    hip_reserved_bytes   = 0u;
+	uint64_t cuda_reserved_bytes = 0u;
+	std::map<std::string, uint64_t> reserved_by_device;
 	bool        plan_valid     = false; /* plan = live placement, or the latest estimate when Unloaded */
 	FitPlan     plan;
 	std::string last_error;
+};
+
+struct DeviceStatusSnapshot {
+	std::string id;
+	GpuChoice kind = GpuChoice::Metal;
+	uint32_t device_index = 0u;
+	std::string name;
+	std::string socket_path;
+	bool online = true;
+	bool enabled = true;
+	uint64_t budget_bytes = 0u;
+	uint64_t reserved_bytes = 0u;
+	uint64_t pinned_bytes = 0u;
 };
 
 struct PoolStatusSnapshot {
 	HardwareProfile hardware;
 	uint64_t metal_budget_bytes   = 0u;
 	uint64_t hip_budget_bytes     = 0u;
+	uint64_t cuda_budget_bytes = 0u;
 	uint64_t metal_reserved_bytes = 0u;
 	uint64_t hip_reserved_bytes   = 0u;
+	uint64_t cuda_reserved_bytes = 0u;
 	uint64_t pinned_metal_bytes   = 0u;
 	uint64_t pinned_hip_bytes     = 0u;
+	uint64_t pinned_cuda_bytes = 0u;
+	std::vector<DeviceStatusSnapshot> devices;
 	uint32_t loaded_count         = 0u; /* Loading + Ready + Unloading */
 	uint32_t max_loaded           = 0u;
 	uint64_t evictions_total      = 0u; /* pressure evictions only (not idle reaps / unloads) */
@@ -318,6 +357,7 @@ private:
 	struct Slot;
 	struct Victim;
 	struct PinReservation;
+	struct DeviceState;
 
 	void release_lease(const std::string &model_id, uint64_t generation);
 
@@ -330,8 +370,11 @@ private:
 	bool                    initialized_   = false;
 	bool                    shutting_down_ = false;
 	HardwareProfile         hw_;
+	std::vector<RouterDeviceConfig> device_configs_;
+	std::map<std::string, DeviceState> devices_;
 	AutoPolicy policy_ = AutoPolicy::HipFirst;
 	bool auto_disagg_ = false;
+	bool experimental_multi_egpu_ = false;
 	uint32_t max_loaded_ = 0u;
 	uint32_t default_idle_ttl_sec_ = 0u;
 	float calibrated_hip_split_ratio_ = 0.0f;
@@ -355,9 +398,12 @@ private:
 			    const std::vector<PinReservation> &live, std::string *err) const;
 	std::vector<PinReservation> live_pins_locked(const RouterConfig &cfg) const;
 	int   inspect_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err);
-	FitRequest make_fit_request_locked(const Slot &slot) const;
-	void  used_locked(uint64_t &metal, uint64_t &hip, uint32_t &loaded) const;
-	void  pinned_locked(uint64_t &metal, uint64_t &hip) const;
+	void rebuild_device_ledger_locked(const HardwareProfile &hw);
+	FitRequest make_fit_request_locked(const Slot &slot,
+	                                   const std::string &target_dev_override = {}) const;
+	FitPlan plan_slot_locked(const Slot &slot) const;
+	void used_by_device_locked(std::map<std::string, uint64_t> &by_dev, uint32_t &loaded) const;
+	void pinned_by_device_locked(std::map<std::string, uint64_t> &by_dev) const;
 	Victim begin_unload_locked(Slot &slot);
 	void  reap_locked(std::unique_lock<std::mutex> &lk, const std::vector<Victim> &victims);
 	void  erase_drained_locked();

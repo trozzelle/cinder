@@ -11,6 +11,7 @@
 #include "dflash2_model.h"
 #include "eagle3_model.h"
 #include "engine_options.h"
+#include "hip_runtime.h"
 #include "http_transport.h"
 #include "lora.h"
 #include "model_memory_geometry.h"
@@ -132,11 +133,6 @@ std::string fmt_double(double v, const char *spec)
 	char buf[48];
 	std::snprintf(buf, sizeof(buf), spec, v);
 	return buf;
-}
-
-const char *device_names(bool metal, bool hip)
-{
-	return metal && hip ? "metal+hip" : (metal ? "metal" : "hip");
 }
 
 void parse_extra_args_via_schema(const std::vector<std::string> &extra_args, EngineOptions &opts,
@@ -532,6 +528,266 @@ RouterCalibratedFitHints resolve_router_calibrated_hints(const RouterConfig &cfg
 	return out;
 }
 
+std::string resolve_default_external_device_id(const HardwareProfile &hw, GpuChoice kind,
+                                               const std::string &preferred_dev)
+{
+	const char *prefix = (kind == GpuChoice::Cuda) ? "cuda:" : "hip:";
+	if (!preferred_dev.empty() && preferred_dev.rfind(prefix, 0u) == 0u)
+		return preferred_dev;
+	for (const auto &g : hw.external_gpus) {
+		if (g.kind == kind && g.online && !g.id.empty())
+			return g.id;
+	}
+	for (const auto &g : hw.external_gpus) {
+		if (g.kind == kind && !g.id.empty())
+			return g.id;
+	}
+	return (kind == GpuChoice::Cuda) ? "cuda:0" : "hip:0";
+}
+
+std::map<std::string, uint64_t> plan_reserved_by_device(const FitPlan &plan,
+                                                        const HardwareProfile *hw = nullptr,
+                                                        const std::string &preferred_dev = {})
+{
+	std::map<std::string, uint64_t> out;
+	if (plan.metal_bytes > 0u)
+		out["metal"] += plan.metal_bytes;
+	if (plan.hip_bytes > 0u) {
+		std::string hid =
+			hw ? resolve_default_external_device_id(*hw, GpuChoice::Hip, preferred_dev)
+			   : std::string("hip:0");
+		if (plan.first_gpu == GpuChoice::Hip && !plan.first_device_id.empty())
+			hid = plan.first_device_id;
+		else if (plan.second_gpu == GpuChoice::Hip && !plan.second_device_id.empty())
+			hid = plan.second_device_id;
+		out[hid] += plan.hip_bytes;
+	}
+	if (plan.cuda_bytes > 0u) {
+		std::string cid =
+			hw ? resolve_default_external_device_id(*hw, GpuChoice::Cuda, preferred_dev)
+			   : std::string("cuda:0");
+		if (plan.first_gpu == GpuChoice::Cuda && !plan.first_device_id.empty())
+			cid = plan.first_device_id;
+		else if (plan.second_gpu == GpuChoice::Cuda && !plan.second_device_id.empty())
+			cid = plan.second_device_id;
+		out[cid] += plan.cuda_bytes;
+	}
+	return out;
+}
+
+uint64_t plan_budget_for_device(const FitPlan &plan, const std::string &dev_id)
+{
+	if (dev_id == "metal")
+		return plan.metal_budget_bytes;
+	if (dev_id.rfind("cuda:", 0u) == 0u)
+		return plan.cuda_budget_bytes;
+	if (dev_id.rfind("hip:", 0u) == 0u)
+		return plan.hip_budget_bytes;
+	return 0u;
+}
+
+uint64_t map_get_u64(const std::map<std::string, uint64_t> &m, const std::string &k)
+{
+	auto it = m.find(k);
+	return it == m.end() ? 0u : it->second;
+}
+
+uint64_t map_sum_prefix_u64(const std::map<std::string, uint64_t> &m, std::string_view prefix)
+{
+	uint64_t sum = 0u;
+	for (const auto &kv : m) {
+		if (kv.first.rfind(prefix, 0u) == 0u)
+			sum += kv.second;
+	}
+	return sum;
+}
+
+void filter_hardware_for_device_configs(HardwareProfile &hw,
+                                        const std::vector<RouterDeviceConfig> &device_configs)
+{
+	normalize_hardware_profile(hw);
+	if (device_configs.empty())
+		return;
+	std::vector<ExternalGpuInfo> filtered;
+	filtered.reserve(hw.external_gpus.size());
+	for (auto &g : hw.external_gpus) {
+		for (const auto &dc : device_configs) {
+			if (dc.id == g.id && dc.enabled) {
+				filtered.push_back(std::move(g));
+				break;
+			}
+		}
+	}
+	hw.external_gpus = std::move(filtered);
+	hw.hip_available = false;
+	hw.hip_vram_total_bytes = 0u;
+	hw.hip_vram_free_bytes = 0u;
+	hw.hip_dart_pool_bytes = 0u;
+	hw.cuda_available = false;
+	hw.cuda_vram_total_bytes = 0u;
+	hw.cuda_vram_free_bytes = 0u;
+	if (!hw.external_gpus.empty())
+		normalize_hardware_profile(hw);
+}
+
+std::optional<double> device_vram_budget_gb(const std::vector<RouterDeviceConfig> &device_configs,
+                                            const std::string &dev_id)
+{
+	if (dev_id.empty())
+		return std::nullopt;
+	for (const auto &dc : device_configs) {
+		if (dc.id == dev_id && dc.enabled && dc.vram_budget_gb.has_value() &&
+		    *dc.vram_budget_gb > 0.0) {
+			return dc.vram_budget_gb;
+		}
+	}
+	return std::nullopt;
+}
+
+float clamp_vram_budget_gb(float model_budget_gb, std::optional<double> dev_budget_gb)
+{
+	if (!dev_budget_gb.has_value() || *dev_budget_gb <= 0.0)
+		return model_budget_gb;
+	const float d = static_cast<float>(*dev_budget_gb);
+	return (model_budget_gb > 0.0f) ? std::min(model_budget_gb, d) : d;
+}
+
+void apply_device_vram_budgets(FitRequest &req, const HardwareProfile &hw,
+                               const std::vector<RouterDeviceConfig> &device_configs,
+                               const std::string &eff_dev)
+{
+	if (device_configs.empty())
+		return;
+	const std::string hip_dev = resolve_default_external_device_id(hw, GpuChoice::Hip, eff_dev);
+	const std::string cuda_dev =
+		resolve_default_external_device_id(hw, GpuChoice::Cuda, eff_dev);
+	req.hip_vram_budget_gb = clamp_vram_budget_gb(
+		req.hip_vram_budget_gb, device_vram_budget_gb(device_configs, hip_dev));
+	req.cuda_vram_budget_gb = clamp_vram_budget_gb(
+		req.cuda_vram_budget_gb, device_vram_budget_gb(device_configs, cuda_dev));
+}
+
+void apply_device_vram_budgets_to_model(RouterModelConfig &m, const FitPlan &plan,
+                                        const HardwareProfile &hw,
+                                        const std::vector<RouterDeviceConfig> &device_configs)
+{
+	if (device_configs.empty())
+		return;
+	const bool uses_hip = plan.hip_bytes > 0u || plan.first_gpu == GpuChoice::Hip ||
+	                      plan.second_gpu == GpuChoice::Hip;
+	if (uses_hip) {
+		std::string hid;
+		if (plan.first_gpu == GpuChoice::Hip && !plan.first_device_id.empty())
+			hid = plan.first_device_id;
+		else if (plan.second_gpu == GpuChoice::Hip && !plan.second_device_id.empty())
+			hid = plan.second_device_id;
+		else
+			hid = resolve_default_external_device_id(hw, GpuChoice::Hip, m.device);
+		if (const auto db = device_vram_budget_gb(device_configs, hid)) {
+			if (m.hip_vram_budget_gb.has_value() && *m.hip_vram_budget_gb > 0.0)
+				m.hip_vram_budget_gb = std::min(*m.hip_vram_budget_gb, *db);
+			else
+				m.hip_vram_budget_gb = *db;
+		}
+	}
+	const bool uses_cuda = plan.cuda_bytes > 0u || plan.first_gpu == GpuChoice::Cuda ||
+	                       plan.second_gpu == GpuChoice::Cuda;
+	if (uses_cuda) {
+		std::string cid;
+		if (plan.first_gpu == GpuChoice::Cuda && !plan.first_device_id.empty())
+			cid = plan.first_device_id;
+		else if (plan.second_gpu == GpuChoice::Cuda && !plan.second_device_id.empty())
+			cid = plan.second_device_id;
+		else
+			cid = resolve_default_external_device_id(hw, GpuChoice::Cuda, m.device);
+		if (const auto db = device_vram_budget_gb(device_configs, cid)) {
+			if (m.cuda_vram_budget_gb.has_value() && *m.cuda_vram_budget_gb > 0.0)
+				m.cuda_vram_budget_gb = std::min(*m.cuda_vram_budget_gb, *db);
+			else
+				m.cuda_vram_budget_gb = *db;
+		}
+	}
+}
+
+struct EgpuCandidate {
+	std::string id;
+	GpuChoice kind = GpuChoice::Hip;
+	uint64_t budget_bytes = 0u;
+};
+
+std::vector<EgpuCandidate>
+collect_sorted_egpu_candidates(const RouterModelConfig &m, AutoPolicy router_policy,
+                               const std::vector<EgpuCandidate> &online_egpus,
+                               const std::map<std::string, uint64_t> &used_by_dev)
+{
+	const AutoPolicy eff_pol = m.auto_policy.value_or(router_policy);
+	if (!m.mode_auto &&
+	    (m.mode == FitExecMode::SingleMetal || m.mode == FitExecMode::SingleCpu)) {
+		return {};
+	}
+	if (m.mode_auto && eff_pol == AutoPolicy::MetalOnly)
+		return {};
+
+	bool allow_hip = true;
+	bool allow_cuda = true;
+	if (!m.mode_auto) {
+		if (m.mode == FitExecMode::SingleHip) {
+			allow_cuda = false;
+		} else if (m.mode == FitExecMode::SingleCuda) {
+			allow_hip = false;
+		} else if (m.mode == FitExecMode::LayerSplit ||
+		           m.mode == FitExecMode::ExpertSplit) {
+			const GpuChoice g1 = m.first_gpu.value_or(m.mode == FitExecMode::ExpertSplit
+			                                                  ? GpuChoice::Metal
+			                                                  : GpuChoice::Hip);
+			const GpuChoice g2 = m.second_gpu.value_or(
+				m.mode == FitExecMode::ExpertSplit ? GpuChoice::Hip
+								   : GpuChoice::Metal);
+			allow_hip = (g1 == GpuChoice::Hip || g2 == GpuChoice::Hip);
+			allow_cuda = (g1 == GpuChoice::Cuda || g2 == GpuChoice::Cuda);
+		} else if (m.mode == FitExecMode::PrefillDecode ||
+		           m.mode == FitExecMode::PrefillAccel) {
+			const GpuChoice g1 = m.prefill_gpu.value_or(GpuChoice::Hip);
+			const GpuChoice g2 = m.decode_gpu.value_or(GpuChoice::Metal);
+			allow_hip = (g1 == GpuChoice::Hip || g2 == GpuChoice::Hip);
+			allow_cuda = (g1 == GpuChoice::Cuda || g2 == GpuChoice::Cuda);
+		}
+	}
+
+	std::vector<EgpuCandidate> cands;
+	for (const auto &g : online_egpus) {
+		if (g.kind == GpuChoice::Hip && !allow_hip)
+			continue;
+		if (g.kind == GpuChoice::Cuda && !allow_cuda)
+			continue;
+		cands.push_back(g);
+	}
+	if (cands.size() <= 1u)
+		return cands;
+
+	GpuChoice pref_kind = (eff_pol == AutoPolicy::CudaFirst) ? GpuChoice::Cuda : GpuChoice::Hip;
+	if (!allow_hip && allow_cuda)
+		pref_kind = GpuChoice::Cuda;
+	else if (allow_hip && !allow_cuda)
+		pref_kind = GpuChoice::Hip;
+
+	std::stable_sort(cands.begin(), cands.end(),
+	                 [&](const EgpuCandidate &a, const EgpuCandidate &b) {
+				 const bool ap = (a.kind == pref_kind);
+				 const bool bp = (b.kind == pref_kind);
+				 if (ap != bp)
+					 return ap;
+				 const uint64_t free_a =
+					 sat_sub(a.budget_bytes, map_get_u64(used_by_dev, a.id));
+				 const uint64_t free_b =
+					 sat_sub(b.budget_bytes, map_get_u64(used_by_dev, b.id));
+				 if (free_a != free_b)
+					 return free_a > free_b;
+				 return a.id < b.id;
+			 });
+	return cands;
+}
+
 /*
  * Plan placement and, when the caller did not pin a positive `--prefill-chunk`, resolve the
  * effective runtime auto-chunk (including per-model calibration overrides) within the pool's
@@ -576,11 +832,22 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
 		return plan;
 	}
 
-	const uint64_t base_bytes = (dev == GpuChoice::Hip) ? plan.hip_bytes : plan.metal_bytes;
-	const uint64_t dev_budget =
-		(dev == GpuChoice::Hip) ? plan.hip_budget_bytes : plan.metal_budget_bytes;
-	const uint64_t dev_locked =
-		(dev == GpuChoice::Hip) ? req.hip_locked_bytes : req.metal_locked_bytes;
+	auto bytes_for_dev = [dev](const FitPlan &p) -> uint64_t {
+		if (dev == GpuChoice::Hip)
+			return p.hip_bytes;
+		if (dev == GpuChoice::Cuda)
+			return p.cuda_bytes;
+		return p.metal_bytes;
+	};
+	const uint64_t base_bytes = bytes_for_dev(plan);
+	const uint64_t dev_budget = (dev == GpuChoice::Hip)
+	                                    ? plan.hip_budget_bytes
+	                                    : ((dev == GpuChoice::Cuda) ? plan.cuda_budget_bytes
+	                                                                : plan.metal_budget_bytes);
+	const uint64_t dev_locked = (dev == GpuChoice::Hip)
+	                                    ? req.hip_locked_bytes
+	                                    : ((dev == GpuChoice::Cuda) ? req.cuda_locked_bytes
+	                                                                : req.metal_locked_bytes);
 	const uint64_t avail_dev = (dev_budget > dev_locked) ? (dev_budget - dev_locked) : 0u;
 	const uint64_t headroom = (avail_dev > base_bytes) ? (avail_dev - base_bytes) : 0u;
 
@@ -606,8 +873,7 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
 		    (plan.moe_cache_enabled && cand_plan.moe_cache_slots < plan.moe_cache_slots)) {
 			break;
 		}
-		const uint64_t cand_bytes =
-			(dev == GpuChoice::Hip) ? cand_plan.hip_bytes : cand_plan.metal_bytes;
+		const uint64_t cand_bytes = bytes_for_dev(cand_plan);
 		const uint64_t delta = (cand_bytes > base_bytes) ? (cand_bytes - base_bytes) : 0u;
 		if (cand_bytes > avail_dev || delta > headroom / 4u)
 			break;
@@ -629,7 +895,8 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
                             float calibrated_hip_split_ratio = 0.0f,
                             const FitCalibrationHint &cal_hint = FitCalibrationHint{},
                             bool router_auto_disagg = false, uint32_t spec_verify_rows = 0u,
-                            bool spec_draft_kv_paged = false)
+                            bool spec_draft_kv_paged = false, uint64_t locked_cuda = 0u,
+                            const std::string &preferred_dev = {})
 {
 	FitRequest r;
 	r.calibrated_hip_split_ratio = calibrated_hip_split_ratio;
@@ -668,6 +935,7 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	r.kv_type_v             = m.kv_type_v.value_or(KvCacheType::F16);
 	parse_router_kv_pool_options(m, r.kv_pool_tokens, r.kv_pool_grow);
 	r.hip_vram_budget_gb    = static_cast<float>(m.hip_vram_budget_gb.value_or(0.0));
+	r.cuda_vram_budget_gb = static_cast<float>(m.cuda_vram_budget_gb.value_or(0.0));
 	r.metal_vram_budget_gb  = static_cast<float>(m.metal_vram_budget_gb.value_or(0.0));
 	r.moe_cache_gb = static_cast<float>(m.moe_cache_gb.value_or(0.0));
 	r.moe_cache_slots = m.moe_cache_slots.value_or(0u);
@@ -677,8 +945,10 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 		r.moe_cold_tier = MoeColdTier::Cpu;
 	else
 		r.moe_cold_tier = MoeColdTier::Auto;
-	r.metal_locked_bytes    = locked_metal;
-	r.hip_locked_bytes      = locked_hip;
+	r.metal_locked_bytes = locked_metal;
+	r.hip_locked_bytes = locked_hip;
+	r.cuda_locked_bytes = locked_cuda;
+	r.preferred_device_id = !preferred_dev.empty() ? preferred_dev : m.device;
 	if (!m.vision_gpu.empty())
 		parse_vision_gpu(m.vision_gpu, r.vision_gpu);
 	/* Explicit split settings: budget exactly the layout the child is launched with (the planner
@@ -821,6 +1091,18 @@ void SlotLease::release()
 
 /* ---- DevicePoolManager ----------------------------------------------------------------------- */
 
+struct DevicePoolManager::DeviceState {
+	std::string id;
+	GpuChoice kind = GpuChoice::Metal;
+	uint32_t device_index = 0u;
+	std::string name;
+	std::string socket_path;
+	bool online = true;
+	bool enabled = true;
+	uint64_t budget_bytes = 0u;
+	std::optional<double> vram_budget_gb;
+};
+
 struct DevicePoolManager::Slot {
 	RouterModelConfig cfg;
 	SlotState         state          = SlotState::Unloaded;
@@ -831,6 +1113,8 @@ struct DevicePoolManager::Slot {
 	std::optional<int64_t> keep_alive_override_ms; /* per-request keep_alive; reset when the child goes away */
 	uint64_t          metal_reserved = 0u;
 	uint64_t          hip_reserved   = 0u;
+	uint64_t cuda_reserved = 0u;
+	std::map<std::string, uint64_t> reserved_bytes;
 	uint16_t          port           = 0u;
 	pid_t             pid            = 0;
 	std::string       token;
@@ -842,6 +1126,7 @@ struct DevicePoolManager::Slot {
 	std::string resolved_weights;
 	uint64_t inspected_pinned_metal = 0u;
 	uint64_t inspected_pinned_hip = 0u;
+	uint64_t inspected_pinned_cuda = 0u;
 	bool spec_draft_sized = false;
 	bool spec_draft_kv_paged = false;
 	uint64_t spec_draft_fixed_bytes = 0u;
@@ -853,6 +1138,21 @@ struct DevicePoolManager::Slot {
 	bool              has_load_failure = false;
 	uint64_t          load_failed_gen  = 0u;
 	std::string       last_error;
+
+	void set_reservations(const FitPlan &p, const HardwareProfile &hw)
+	{
+		reserved_bytes = plan_reserved_by_device(p, &hw, cfg.device);
+		metal_reserved = map_get_u64(reserved_bytes, "metal");
+		hip_reserved = map_sum_prefix_u64(reserved_bytes, "hip:");
+		cuda_reserved = map_sum_prefix_u64(reserved_bytes, "cuda:");
+	}
+	void clear_reservations()
+	{
+		reserved_bytes.clear();
+		metal_reserved = 0u;
+		hip_reserved = 0u;
+		cuda_reserved = 0u;
+	}
 };
 
 struct DevicePoolManager::Victim {
@@ -876,42 +1176,179 @@ DevicePoolManager::Slot *DevicePoolManager::find_locked(const std::string &id) c
 	return it == by_id_.end() ? nullptr : it->second;
 }
 
-void DevicePoolManager::used_locked(uint64_t &metal, uint64_t &hip, uint32_t &loaded) const
+void DevicePoolManager::used_by_device_locked(std::map<std::string, uint64_t> &by_dev,
+                                              uint32_t &loaded) const
 {
-	metal  = 0u;
-	hip    = 0u;
+	by_dev.clear();
 	loaded = 0u;
 	for (const auto &s : slots_) {
 		if (s->state == SlotState::Unloaded)
 			continue;
-		metal += s->metal_reserved;
-		hip += s->hip_reserved;
+		for (const auto &kv : s->reserved_bytes) {
+			if (kv.second > 0u)
+				by_dev[kv.first] += kv.second;
+		}
 		++loaded;
 	}
 }
 
-void DevicePoolManager::pinned_locked(uint64_t &metal, uint64_t &hip) const
+void DevicePoolManager::pinned_by_device_locked(std::map<std::string, uint64_t> &by_dev) const
 {
-	metal = 0u;
-	hip   = 0u;
+	by_dev.clear();
 	for (const auto &s : slots_) {
 		if (s->cfg.pin && (s->state == SlotState::Loading || s->state == SlotState::Ready)) {
-			metal += s->metal_reserved;
-			hip += s->hip_reserved;
+			for (const auto &kv : s->reserved_bytes) {
+				if (kv.second > 0u)
+					by_dev[kv.first] += kv.second;
+			}
 		}
 	}
 }
 
-FitRequest DevicePoolManager::make_fit_request_locked(const Slot &slot) const
+void DevicePoolManager::rebuild_device_ledger_locked(const HardwareProfile &hw)
 {
-	uint64_t pinned_metal = 0u;
-	uint64_t pinned_hip   = 0u;
-	pinned_locked(pinned_metal, pinned_hip);
-	return make_fit_request(slot.cfg, slot.footprint, policy_, pinned_metal, pinned_hip,
-	                        slot.spec_draft_sized, slot.spec_draft_fixed_bytes,
-	                        slot.spec_draft_kv_bytes, calibrated_hip_split_ratio_,
-	                        calibrated_fit_hint_, auto_disagg_, slot.spec_verify_rows,
-	                        slot.spec_draft_kv_paged);
+	HardwareProfile norm = hw;
+	filter_hardware_for_device_configs(norm, device_configs_);
+	enforce_single_egpu_gate(norm, policy_, experimental_multi_egpu_);
+	hw_ = norm;
+
+	std::map<std::string, DeviceState> next;
+	{
+		DeviceState metal;
+		metal.id = "metal";
+		metal.kind = GpuChoice::Metal;
+		metal.device_index = 0u;
+		metal.name = "Apple Silicon Metal";
+		metal.online = true;
+		metal.enabled = true;
+		metal.budget_bytes =
+			fit_resolve_metal_budget_bytes(0.0f, hw_.metal_working_set_bytes);
+		next["metal"] = std::move(metal);
+	}
+	for (const auto &dc : device_configs_) {
+		DeviceState ds;
+		ds.id = dc.id;
+		ds.kind = dc.kind;
+		uint32_t idx = 0u;
+		GpuChoice dk = dc.kind;
+		(void)parse_canonical_device_id(dc.id, dk, idx);
+		ds.device_index = idx;
+		ds.socket_path = dc.socket;
+		ds.vram_budget_gb = dc.vram_budget_gb;
+		ds.enabled = dc.enabled;
+		ds.online = false;
+		next[ds.id] = std::move(ds);
+	}
+	for (const auto &g : hw_.external_gpus) {
+		auto &ds = next[g.id];
+		if (ds.id.empty()) {
+			ds.id = g.id;
+			ds.kind = g.kind;
+			ds.device_index = g.device_index;
+			ds.enabled = true;
+		}
+		ds.name = !g.name.empty() ? g.name
+		                          : (g.kind == GpuChoice::Cuda ? "CUDA GPU" : "AMD R9700");
+		if (ds.socket_path.empty())
+			ds.socket_path = g.socket_path;
+		ds.online = ds.enabled && g.online;
+		if (ds.online) {
+			const float req_gb = static_cast<float>(ds.vram_budget_gb.value_or(0.0));
+			ds.budget_bytes =
+				(g.kind == GpuChoice::Cuda)
+					? fit_resolve_cuda_usable_bytes(req_gb, g.vram_total_bytes)
+					: fit_resolve_hip_usable_bytes(req_gb, g.vram_total_bytes);
+		} else {
+			ds.budget_bytes = 0u;
+		}
+	}
+	devices_ = std::move(next);
+}
+
+FitRequest DevicePoolManager::make_fit_request_locked(const Slot &slot,
+                                                      const std::string &target_dev_override) const
+{
+	std::map<std::string, uint64_t> pinned;
+	pinned_by_device_locked(pinned);
+	const std::string eff_dev =
+		!target_dev_override.empty() ? target_dev_override : slot.cfg.device;
+	const uint64_t pinned_metal = map_get_u64(pinned, "metal");
+	const std::string hip_dev =
+		resolve_default_external_device_id(hw_, GpuChoice::Hip, eff_dev);
+	const std::string cuda_dev =
+		resolve_default_external_device_id(hw_, GpuChoice::Cuda, eff_dev);
+	const uint64_t pinned_hip = map_get_u64(pinned, hip_dev);
+	const uint64_t pinned_cuda = map_get_u64(pinned, cuda_dev);
+	FitRequest req = make_fit_request(
+		slot.cfg, slot.footprint, policy_, pinned_metal, pinned_hip, slot.spec_draft_sized,
+		slot.spec_draft_fixed_bytes, slot.spec_draft_kv_bytes, calibrated_hip_split_ratio_,
+		calibrated_fit_hint_, auto_disagg_, slot.spec_verify_rows, slot.spec_draft_kv_paged,
+		pinned_cuda, eff_dev);
+	apply_device_vram_budgets(req, hw_, device_configs_, eff_dev);
+	return req;
+}
+
+FitPlan DevicePoolManager::plan_slot_locked(const Slot &slot) const
+{
+	const CalibrationProfile *cprof =
+		has_calibration_profile_ ? &calibration_profile_ : nullptr;
+	const CalibrationMatchResult *cmatch =
+		has_calibration_profile_ ? &calibration_match_ : nullptr;
+	const uint32_t auto_cap = resolve_router_extra_overrides(slot.cfg).prefill_chunk_auto_cap;
+	auto plan_for = [&](const std::string &target_dev) -> FitPlan {
+		return plan_router_model_fit(
+			slot.footprint, hw_, make_fit_request_locked(slot, target_dev),
+			slot.cfg.model_path, slot.base_model_weight_bytes, cprof, cmatch, auto_cap);
+	};
+
+	/* Explicit device target or single-eGPU mode: plan directly. */
+	if (!slot.cfg.device.empty() || !experimental_multi_egpu_)
+		return plan_for({});
+
+	/* Multi-eGPU enabled without explicit device: prefer policy-preferred kind first, then
+	 * spread across same-kind online external GPUs by largest unreserved headroom. */
+	std::map<std::string, uint64_t> used;
+	uint32_t loaded = 0u;
+	used_by_device_locked(used, loaded);
+
+	std::vector<EgpuCandidate> online_egpus;
+	for (const auto &kv : devices_) {
+		const DeviceState &ds = kv.second;
+		if (ds.kind == GpuChoice::Metal || !ds.online || !ds.enabled)
+			continue;
+		online_egpus.push_back({ds.id, ds.kind, ds.budget_bytes});
+	}
+	const std::vector<EgpuCandidate> cands =
+		collect_sorted_egpu_candidates(slot.cfg, policy_, online_egpus, used);
+	if (cands.size() <= 1u)
+		return plan_for({});
+
+	/* Try each candidate that can fit without evicting first; else fall back to highest-priority fit. */
+	FitPlan fallback;
+	bool have_fallback = false;
+	for (const EgpuCandidate &cand : cands) {
+		FitPlan p = plan_for(cand.id);
+		if (!p.fits)
+			continue;
+		if (!have_fallback) {
+			fallback = p;
+			have_fallback = true;
+		}
+		const auto res = plan_reserved_by_device(p, &hw_, cand.id);
+		bool fits_free = true;
+		for (const auto &rkv : res) {
+			const uint64_t b = plan_budget_for_device(p, rkv.first);
+			if (map_get_u64(used, rkv.first) + rkv.second > b) {
+				fits_free = false;
+				break;
+			}
+		}
+		if (fits_free)
+			return p;
+	}
+	if (have_fallback)
+		return fallback;
+	return plan_for({});
 }
 
 uint32_t DevicePoolManager::idle_ttl_locked(const Slot &slot) const
@@ -944,12 +1381,11 @@ void DevicePoolManager::reap_locked(std::unique_lock<std::mutex> &lk, const std:
 	}
 	lk.lock();
 	for (const Victim &v : victims) {
-		Slot &s          = *v.slot;
-		s.state          = SlotState::Unloaded;
-		s.metal_reserved = 0u;
-		s.hip_reserved   = 0u;
-		s.pid            = 0;
-		s.port           = 0u;
+		Slot &s = *v.slot;
+		s.state = SlotState::Unloaded;
+		s.clear_reservations();
+		s.pid = 0;
+		s.port = 0u;
 		s.token.clear();
 		s.active = 0u;
 	}
@@ -971,12 +1407,14 @@ void DevicePoolManager::erase_drained_locked()
 
 void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const HardwareProfile &hw)
 {
-	hw_ = hw;
 	policy_ = cfg.auto_policy;
 	auto_disagg_ = cfg.auto_disagg;
+	experimental_multi_egpu_ = cfg.experimental_multi_egpu;
+	device_configs_ = cfg.devices;
 	max_loaded_ = cfg.max_loaded;
 	default_idle_ttl_sec_ = cfg.idle_ttl_sec;
-	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw);
+	rebuild_device_ledger_locked(hw);
+	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw_);
 	calibrated_hip_split_ratio_ = cal_hints.hip_split_ratio;
 	calibrated_fit_hint_ = cal_hints.fit_hint;
 	has_calibration_profile_ = cal_hints.has_profile;
@@ -984,6 +1422,9 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 	calibration_match_ = cal_hints.match;
 	if (ops_.update_calibration_options)
 		ops_.update_calibration_options(cfg.calibration_path, cfg.no_calibration);
+	if (ops_.update_device_config)
+		ops_.update_device_config(cfg.devices, cfg.auto_policy,
+		                          cfg.experimental_multi_egpu);
 
 	std::vector<std::unique_ptr<Slot>> next;
 	next.reserve(cfg.models.size() + slots_.size());
@@ -1017,6 +1458,7 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 				slot->resolved_weights.clear();
 				slot->inspected_pinned_metal = 0u;
 				slot->inspected_pinned_hip = 0u;
+				slot->inspected_pinned_cuda = 0u;
 				++slot->footprint_epoch;
 			}
 			slot->cfg     = m;
@@ -1042,8 +1484,7 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 /* A pinned model's memory: live (already resident) or planned while pins are validated. */
 struct DevicePoolManager::PinReservation {
 	std::string id;
-	uint64_t    metal = 0u;
-	uint64_t    hip   = 0u;
+	std::map<std::string, uint64_t> by_dev;
 };
 
 /* Pinned models of `cfg` that are resident right now: they keep their live reservations. */
@@ -1053,7 +1494,7 @@ std::vector<DevicePoolManager::PinReservation> DevicePoolManager::live_pins_lock
 	for (const RouterModelConfig &m : cfg.models) {
 		const Slot *s = m.pin ? find_locked(m.id) : nullptr;
 		if (s && (s->state == SlotState::Loading || s->state == SlotState::Ready))
-			live.push_back({m.id, s->metal_reserved, s->hip_reserved});
+			live.push_back({m.id, s->reserved_bytes});
 	}
 	return live;
 }
@@ -1083,27 +1524,67 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 					     std::to_string(cfg.max_loaded) + "): " + names);
 	}
 
-	std::vector<PinReservation> placed       = live;
-	uint64_t                    locked_metal = 0u;
-	uint64_t                    locked_hip   = 0u;
-	for (const PinReservation &p : live) {
-		locked_metal += p.metal;
-		locked_hip += p.hip;
+	HardwareProfile hw_norm = hw;
+	filter_hardware_for_device_configs(hw_norm, cfg.devices);
+	enforce_single_egpu_gate(hw_norm, cfg.auto_policy, cfg.experimental_multi_egpu);
+
+	std::vector<EgpuCandidate> online_egpus;
+	for (const auto &g : hw_norm.external_gpus) {
+		if (!g.online || g.id.empty())
+			continue;
+		const auto db = device_vram_budget_gb(cfg.devices, g.id);
+		const float req_gb = static_cast<float>(db.value_or(0.0));
+		const uint64_t budget =
+			(g.kind == GpuChoice::Cuda)
+				? fit_resolve_cuda_usable_bytes(req_gb, g.vram_total_bytes)
+				: fit_resolve_hip_usable_bytes(req_gb, g.vram_total_bytes);
+		online_egpus.push_back({g.id, g.kind, budget});
 	}
-	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw);
+
+	std::vector<PinReservation> placed = live;
+	std::map<std::string, uint64_t> locked_by_dev;
+	for (const PinReservation &p : live) {
+		for (const auto &kv : p.by_dev)
+			locked_by_dev[kv.first] += kv.second;
+	}
+	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw_norm);
 	const float cal_split = cal_hints.hip_split_ratio;
 	for (const RouterModelConfig *m : pinned) {
 		if (std::any_of(live.begin(), live.end(), [&](const PinReservation &p) { return p.id == m->id; }))
 			continue;
 		if (m->pending_pull || m->model_path.empty())
 			return fail(-ENOENT, "pinned model '" + m->id + "' is not cached yet (waiting for auto-pull)");
+		const uint64_t locked_metal = map_get_u64(locked_by_dev, "metal");
+		const std::string hip_key =
+			resolve_default_external_device_id(hw_norm, GpuChoice::Hip, m->device);
+		const std::string cuda_key =
+			resolve_default_external_device_id(hw_norm, GpuChoice::Cuda, m->device);
+		const uint64_t locked_hip = map_get_u64(locked_by_dev, hip_key);
+		const uint64_t locked_cuda = map_get_u64(locked_by_dev, cuda_key);
+
 		ModelFootprint fp;
 		std::string    ierr;
 		std::string resolved_w;
 		int irc = 0;
 		if (ops_.inspect_model_isq && !m->weights.empty() && m->weights != "none") {
-			irc = ops_.inspect_model_isq(*m, hw, cfg.auto_policy, locked_metal,
-			                             locked_hip, fp, resolved_w, &ierr);
+			RouterModelConfig m_isq = *m;
+			if (const auto db = device_vram_budget_gb(cfg.devices, hip_key)) {
+				m_isq.hip_vram_budget_gb =
+					(m_isq.hip_vram_budget_gb.has_value() &&
+				         *m_isq.hip_vram_budget_gb > 0.0)
+						? std::min(*m_isq.hip_vram_budget_gb, *db)
+						: *db;
+			}
+			if (const auto db = device_vram_budget_gb(cfg.devices, cuda_key)) {
+				m_isq.cuda_vram_budget_gb =
+					(m_isq.cuda_vram_budget_gb.has_value() &&
+				         *m_isq.cuda_vram_budget_gb > 0.0)
+						? std::min(*m_isq.cuda_vram_budget_gb, *db)
+						: *db;
+			}
+			irc = ops_.inspect_model_isq(m_isq, hw_norm, cfg.auto_policy, locked_metal,
+			                             locked_hip, locked_cuda, fp, resolved_w,
+			                             &ierr);
 		} else {
 			irc = ops_.inspect_model(
 				m->model_path, m->kv_type_k.value_or(KvCacheType::F16),
@@ -1138,43 +1619,81 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			                         "': " + ierr);
 
 		const uint32_t auto_cap = resolve_router_extra_overrides(*m).prefill_chunk_auto_cap;
-		const FitRequest req = make_fit_request(
-			*m, fp, cfg.auto_policy, locked_metal, locked_hip, d2_sized, d2_bytes,
-			d2_kv_bytes, cal_split, cal_hints.fit_hint, cfg.auto_disagg, d2_verify_rows,
-			d2_kv_paged);
 		const CalibrationProfile *cprof =
 			cal_hints.has_profile ? &cal_hints.profile : nullptr;
 		const CalibrationMatchResult *cmatch =
 			cal_hints.has_profile ? &cal_hints.match : nullptr;
-		const FitPlan plan = plan_router_model_fit(
-			fp, hw, req, m->model_path, base_weight_bytes, cprof, cmatch, auto_cap);
+		auto make_pin_req = [&](const std::string &target_dev, bool zero_locked) {
+			const std::string eff_dev = !target_dev.empty() ? target_dev : m->device;
+			const std::string hk = resolve_default_external_device_id(
+				hw_norm, GpuChoice::Hip, eff_dev);
+			const std::string ck = resolve_default_external_device_id(
+				hw_norm, GpuChoice::Cuda, eff_dev);
+			const uint64_t lm = zero_locked ? 0u : map_get_u64(locked_by_dev, "metal");
+			const uint64_t lh = zero_locked ? 0u : map_get_u64(locked_by_dev, hk);
+			const uint64_t lc = zero_locked ? 0u : map_get_u64(locked_by_dev, ck);
+			FitRequest req = make_fit_request(*m, fp, cfg.auto_policy, lm, lh, d2_sized,
+			                                  d2_bytes, d2_kv_bytes, cal_split,
+			                                  cal_hints.fit_hint, cfg.auto_disagg,
+			                                  d2_verify_rows, d2_kv_paged, lc, eff_dev);
+			apply_device_vram_budgets(req, hw_norm, cfg.devices, eff_dev);
+			return req;
+		};
+
+		FitPlan plan;
+		bool planned = false;
+		if (m->device.empty() && cfg.experimental_multi_egpu) {
+			const std::vector<EgpuCandidate> cands = collect_sorted_egpu_candidates(
+				*m, cfg.auto_policy, online_egpus, locked_by_dev);
+			if (cands.size() > 1u) {
+				for (const EgpuCandidate &cand : cands) {
+					FitPlan p = plan_router_model_fit(
+						fp, hw_norm, make_pin_req(cand.id, false),
+						m->model_path, base_weight_bytes, cprof, cmatch,
+						auto_cap);
+					if (!planned) {
+						plan = p;
+						planned = true;
+					}
+					if (p.fits) {
+						plan = std::move(p);
+						break;
+					}
+				}
+			}
+		}
+		if (!planned) {
+			plan = plan_router_model_fit(fp, hw_norm, make_pin_req({}, false),
+			                             m->model_path, base_weight_bytes, cprof,
+			                             cmatch, auto_cap);
+		}
 		if (plan.fits) {
-			locked_metal += plan.metal_bytes;
-			locked_hip += plan.hip_bytes;
-			placed.push_back({m->id, plan.metal_bytes, plan.hip_bytes});
+			const auto res = plan_reserved_by_device(plan, &hw_norm, m->device);
+			for (const auto &kv : res)
+				locked_by_dev[kv.first] += kv.second;
+			placed.push_back({m->id, res});
 			continue;
 		}
 
 		/* Would it fit alone? That separates "too big for this machine" from "pins collide". */
-		const FitPlan alone = plan_router_model_fit(
-			fp, hw,
-			make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized, d2_bytes,
-		                         d2_kv_bytes, cal_split, cal_hints.fit_hint,
-		                         cfg.auto_disagg, d2_verify_rows, d2_kv_paged),
-			m->model_path, base_weight_bytes, cprof, cmatch, auto_cap);
+		const FitPlan alone =
+			plan_router_model_fit(fp, hw_norm, make_pin_req({}, true), m->model_path,
+		                              base_weight_bytes, cprof, cmatch, auto_cap);
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
+		const auto alone_res = plan_reserved_by_device(alone, &hw_norm, m->device);
 		std::vector<std::string> overflow;
-		if (alone.metal_bytes > 0u && locked_metal + alone.metal_bytes > alone.metal_budget_bytes) {
-			overflow.push_back("metal: pinned_bytes=" + std::to_string(locked_metal + alone.metal_bytes) +
-					   " > budget_bytes=" + std::to_string(alone.metal_budget_bytes));
+		for (const auto &kv : alone_res) {
+			const uint64_t b = plan_budget_for_device(alone, kv.first);
+			const uint64_t tot = map_get_u64(locked_by_dev, kv.first) + kv.second;
+			if (kv.second > 0u && tot > b) {
+				const std::string label = (kv.first == "hip:0") ? "hip" : kv.first;
+				overflow.push_back(label + ": pinned_bytes=" + std::to_string(tot) +
+				                   " > budget_bytes=" + std::to_string(b));
+			}
 		}
-		if (alone.hip_bytes > 0u && locked_hip + alone.hip_bytes > alone.hip_budget_bytes) {
-			overflow.push_back("hip: pinned_bytes=" + std::to_string(locked_hip + alone.hip_bytes) +
-					   " > budget_bytes=" + std::to_string(alone.hip_budget_bytes));
-		}
-		placed.push_back({m->id, alone.metal_bytes, alone.hip_bytes});
+		placed.push_back({m->id, alone_res});
 		std::string msg = "pinned models do not fit: ";
 		if (overflow.empty()) {
 			msg += plan.reason;
@@ -1184,8 +1703,17 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		}
 		msg += " (pinned models: ";
 		for (size_t i = 0u; i < placed.size(); ++i) {
-			msg += (i ? ", " : "") + placed[i].id + "=" + std::to_string(placed[i].metal + placed[i].hip) + " (" +
-			       device_names(placed[i].metal > 0u, placed[i].hip > 0u) + ")";
+			uint64_t tot = 0u;
+			std::string devs;
+			for (const auto &kv : placed[i].by_dev) {
+				tot += kv.second;
+				const std::string dn = (kv.first == "hip:0") ? "hip" : kv.first;
+				devs += (devs.empty() ? "" : "+") + dn;
+			}
+			if (devs.empty())
+				devs = "cpu";
+			msg += (i ? ", " : "") + placed[i].id + "=" + std::to_string(tot) + " (" +
+			       devs + ")";
 		}
 		msg += ")";
 		return fail(-ENOMEM, msg);
@@ -1217,7 +1745,12 @@ int DevicePoolManager::init(const RouterConfig &cfg, std::string *err)
 			return fail(-EINVAL, "duplicate model id '" + m.id + "'");
 	}
 
-	const HardwareProfile hw = ops_.probe_hardware();
+	HardwareProfile hw = ops_.probe_hardware_for_config
+	                             ? ops_.probe_hardware_for_config(cfg.devices, cfg.auto_policy,
+	                                                              cfg.experimental_multi_egpu)
+	                             : ops_.probe_hardware();
+	filter_hardware_for_device_configs(hw, cfg.devices);
+	enforce_single_egpu_gate(hw, cfg.auto_policy, cfg.experimental_multi_egpu);
 	if (int rc = validate_pins(cfg, hw, {}, err))
 		return rc; /* nothing has been started */
 	{
@@ -1241,6 +1774,10 @@ int DevicePoolManager::init(const RouterConfig &cfg, std::string *err)
 		reap_locked(lk, running);
 		slots_.clear();
 		by_id_.clear();
+		device_configs_.clear();
+		devices_.clear();
+		if (ops_.update_device_config)
+			ops_.update_device_config({}, AutoPolicy::HipFirst, false);
 		initialized_ = false;
 		return fail(rc, "pinned model '" + m->id + "' failed to start: " + r.message);
 	}
@@ -1258,9 +1795,28 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	const RouterModelConfig m = slot.cfg;
 	const HardwareProfile hw = hw_;
 	const AutoPolicy pol = policy_;
-	uint64_t pinned_metal = 0u;
-	uint64_t pinned_hip = 0u;
-	pinned_locked(pinned_metal, pinned_hip);
+	std::map<std::string, uint64_t> pinned_by_dev;
+	pinned_by_device_locked(pinned_by_dev);
+	const uint64_t pinned_metal = map_get_u64(pinned_by_dev, "metal");
+	const std::string hip_dev =
+		resolve_default_external_device_id(hw_, GpuChoice::Hip, m.device);
+	const std::string cuda_dev =
+		resolve_default_external_device_id(hw_, GpuChoice::Cuda, m.device);
+	const uint64_t pinned_hip = map_get_u64(pinned_by_dev, hip_dev);
+	const uint64_t pinned_cuda = map_get_u64(pinned_by_dev, cuda_dev);
+	RouterModelConfig m_isq = m;
+	if (const auto db = device_vram_budget_gb(device_configs_, hip_dev)) {
+		m_isq.hip_vram_budget_gb =
+			(m_isq.hip_vram_budget_gb.has_value() && *m_isq.hip_vram_budget_gb > 0.0)
+				? std::min(*m_isq.hip_vram_budget_gb, *db)
+				: *db;
+	}
+	if (const auto db = device_vram_budget_gb(device_configs_, cuda_dev)) {
+		m_isq.cuda_vram_budget_gb =
+			(m_isq.cuda_vram_budget_gb.has_value() && *m_isq.cuda_vram_budget_gb > 0.0)
+				? std::min(*m_isq.cuda_vram_budget_gb, *db)
+				: *db;
+	}
 	const KvCacheType kv_k = m.kv_type_k.value_or(KvCacheType::F16);
 	const KvCacheType kv_v = m.kv_type_v.value_or(KvCacheType::F16);
 	const uint64_t    epoch = slot.footprint_epoch;
@@ -1271,8 +1827,8 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	std::string resolved_w;
 	int rc = 0;
 	if (ops_.inspect_model_isq && !m.weights.empty() && m.weights != "none") {
-		rc = ops_.inspect_model_isq(m, hw, pol, pinned_metal, pinned_hip, fp, resolved_w,
-		                            &ierr);
+		rc = ops_.inspect_model_isq(m_isq, hw, pol, pinned_metal, pinned_hip, pinned_cuda,
+		                            fp, resolved_w, &ierr);
 	} else {
 		rc = ops_.inspect_model(m.model_path, kv_k, kv_v, fp, &ierr);
 	}
@@ -1306,6 +1862,7 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 		slot.resolved_weights = std::move(resolved_w);
 		slot.inspected_pinned_metal = pinned_metal;
 		slot.inspected_pinned_hip = pinned_hip;
+		slot.inspected_pinned_cuda = pinned_cuda;
 		slot.footprint_valid = true;
 	}
 	cv_.notify_all(); /* requests queued behind this inspection */
@@ -1375,11 +1932,18 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 				    "model '" + model_id + "' is not cached yet (waiting for auto-pull)");
 		}
 		if (s->footprint_valid && s->cfg.weights == "auto") {
-			uint64_t cur_pm = 0u;
-			uint64_t cur_ph = 0u;
-			pinned_locked(cur_pm, cur_ph);
+			std::map<std::string, uint64_t> cur_pinned;
+			pinned_by_device_locked(cur_pinned);
+			const uint64_t cur_pm = map_get_u64(cur_pinned, "metal");
+			const std::string hip_dev = resolve_default_external_device_id(
+				hw_, GpuChoice::Hip, s->cfg.device);
+			const std::string cuda_dev = resolve_default_external_device_id(
+				hw_, GpuChoice::Cuda, s->cfg.device);
+			const uint64_t cur_ph = map_get_u64(cur_pinned, hip_dev);
+			const uint64_t cur_pc = map_get_u64(cur_pinned, cuda_dev);
 			if (cur_pm != s->inspected_pinned_metal ||
-			    cur_ph != s->inspected_pinned_hip) {
+			    cur_ph != s->inspected_pinned_hip ||
+			    cur_pc != s->inspected_pinned_cuda) {
 				s->footprint_valid = false;
 				s->resolved_weights.clear();
 				++s->footprint_epoch;
@@ -1401,28 +1965,39 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			continue; /* the mutex was released while inspecting: re-evaluate everything */
 		}
 
-		const CalibrationProfile *cprof =
-			has_calibration_profile_ ? &calibration_profile_ : nullptr;
-		const CalibrationMatchResult *cmatch =
-			has_calibration_profile_ ? &calibration_match_ : nullptr;
-		const uint32_t auto_cap =
-			resolve_router_extra_overrides(s->cfg).prefill_chunk_auto_cap;
-		const FitPlan plan = plan_router_model_fit(
-			s->footprint, hw_, make_fit_request_locked(*s), s->cfg.model_path,
-			s->base_model_weight_bytes, cprof, cmatch, auto_cap);
+		const FitPlan plan = plan_slot_locked(*s);
 		s->plan            = plan;
 		s->plan_valid      = true;
 		res.plan           = plan;
 		if (!plan.fits)
 			return fail(AcquireError::ModelTooLarge, plan.reason);
 
-		uint64_t used_metal = 0u;
-		uint64_t used_hip   = 0u;
-		uint32_t loaded     = 0u;
-		used_locked(used_metal, used_hip, loaded);
-		uint64_t need_metal = plan.metal_bytes > 0u ? sat_sub(used_metal + plan.metal_bytes, plan.metal_budget_bytes) : 0u;
-		uint64_t need_hip   = plan.hip_bytes > 0u ? sat_sub(used_hip + plan.hip_bytes, plan.hip_budget_bytes) : 0u;
-		uint32_t need_slots = max_loaded_ > 0u ? static_cast<uint32_t>(sat_sub(loaded + 1u, max_loaded_)) : 0u;
+		std::map<std::string, uint64_t> used_by_dev;
+		uint32_t loaded = 0u;
+		used_by_device_locked(used_by_dev, loaded);
+		const auto plan_res = plan_reserved_by_device(plan, &hw_, s->cfg.device);
+		std::map<std::string, uint64_t> rem_by_dev;
+		for (const auto &kv : plan_res) {
+			const uint64_t budget = plan_budget_for_device(plan, kv.first);
+			const uint64_t deficit =
+				kv.second > 0u
+					? sat_sub(map_get_u64(used_by_dev, kv.first) + kv.second,
+			                          budget)
+					: 0u;
+			if (deficit > 0u)
+				rem_by_dev[kv.first] = deficit;
+		}
+		uint32_t rem_slots =
+			max_loaded_ > 0u ? static_cast<uint32_t>(sat_sub(loaded + 1u, max_loaded_))
+					 : 0u;
+
+		auto has_dev_deficit = [&]() -> bool {
+			for (const auto &kv : rem_by_dev) {
+				if (kv.second > 0u)
+					return true;
+			}
+			return false;
+		};
 
 		/* Victims: idle, unpinned, Ready models, least recently used first. Device deficits are
 		 * served first (only models holding bytes on a short device qualify), then slot deficits. */
@@ -1434,19 +2009,28 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		std::stable_sort(candidates.begin(), candidates.end(),
 				 [](const Slot *a, const Slot *b) { return a->last_used_ms < b->last_used_ms; });
 		std::vector<Slot *> victims;
-		uint64_t            rem_metal = need_metal;
-		uint64_t            rem_hip   = need_hip;
-		uint32_t            rem_slots = need_slots;
 		auto take = [&](Slot *c) {
 			victims.push_back(c);
-			rem_metal = sat_sub(rem_metal, c->metal_reserved);
-			rem_hip   = sat_sub(rem_hip, c->hip_reserved);
+			for (auto &dkv : rem_by_dev) {
+				if (dkv.second > 0u)
+					dkv.second =
+						sat_sub(dkv.second,
+					                map_get_u64(c->reserved_bytes, dkv.first));
+			}
 			rem_slots = rem_slots > 0u ? rem_slots - 1u : 0u;
 		};
 		for (Slot *c : candidates) {
-			if (rem_metal == 0u && rem_hip == 0u)
+			if (!has_dev_deficit())
 				break;
-			if ((rem_metal > 0u && c->metal_reserved > 0u) || (rem_hip > 0u && c->hip_reserved > 0u))
+			bool helps = false;
+			for (const auto &dkv : rem_by_dev) {
+				if (dkv.second > 0u &&
+				    map_get_u64(c->reserved_bytes, dkv.first) > 0u) {
+					helps = true;
+					break;
+				}
+			}
+			if (helps)
 				take(c);
 		}
 		for (Slot *c : candidates) {
@@ -1456,15 +2040,24 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 				take(c);
 		}
 
-		if (rem_metal > 0u || rem_hip > 0u || rem_slots > 0u) {
+		if (has_dev_deficit() || rem_slots > 0u) {
 			/* Not enough reclaimable memory right now. Busy children, loads and unloads in flight
 			 * may free it; pinned models never will. */
 			bool can_wait = false;
 			for (auto &c : slots_) {
 				if (c.get() == s)
 					continue;
-				const bool relevant = (rem_metal > 0u && c->metal_reserved > 0u) ||
-						      (rem_hip > 0u && c->hip_reserved > 0u) || rem_slots > 0u;
+				bool relevant = (rem_slots > 0u);
+				if (!relevant) {
+					for (const auto &dkv : rem_by_dev) {
+						if (dkv.second > 0u &&
+						    map_get_u64(c->reserved_bytes, dkv.first) >
+						            0u) {
+							relevant = true;
+							break;
+						}
+					}
+				}
 				if (!relevant)
 					continue;
 				if (c->state == SlotState::Unloading ||
@@ -1482,19 +2075,19 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 					timed_out = true;
 				continue;
 			}
-			uint64_t pinned_metal = 0u;
-			uint64_t pinned_hip   = 0u;
-			pinned_locked(pinned_metal, pinned_hip);
+			std::map<std::string, uint64_t> pinned_by_dev;
+			pinned_by_device_locked(pinned_by_dev);
 			std::string why = "'" + model_id + "' cannot be loaded because";
 			if (rem_slots > 0u)
 				why += " max_loaded (" + std::to_string(max_loaded_) + ") children are resident and none can be evicted;";
-			if (rem_metal > 0u) {
-				why += " metal is short by " + std::to_string(rem_metal) + " bytes (pinned models hold " +
-				       std::to_string(pinned_metal) + ");";
-			}
-			if (rem_hip > 0u) {
-				why += " hip is short by " + std::to_string(rem_hip) + " bytes (pinned models hold " +
-				       std::to_string(pinned_hip) + ");";
+			for (const auto &dkv : rem_by_dev) {
+				if (dkv.second == 0u)
+					continue;
+				const std::string label =
+					(dkv.first == "hip:0") ? "hip" : dkv.first;
+				why += " " + label + " is short by " + std::to_string(dkv.second) +
+				       " bytes (pinned models hold " +
+				       std::to_string(map_get_u64(pinned_by_dev, dkv.first)) + ");";
 			}
 			why.pop_back();
 			return fail(AcquireError::ModelTooLarge, why);
@@ -1507,8 +2100,7 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		evictions_total_ += victims.size();
 		s->gen              = ++next_lease_gen_;
 		s->state            = SlotState::Loading;
-		s->metal_reserved   = plan.metal_bytes;
-		s->hip_reserved     = plan.hip_bytes;
+		s->set_reservations(plan, hw_);
 		s->active           = 1u;
 		s->pid              = 0;
 		s->port             = 0u;
@@ -1518,14 +2110,14 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		RouterModelConfig cfg_copy = s->cfg;
 		if (!s->resolved_weights.empty())
 			cfg_copy.weights = s->resolved_weights;
+		apply_device_vram_budgets_to_model(cfg_copy, plan, hw_, device_configs_);
 		res.evicted                      = static_cast<uint32_t>(victims.size());
 
 		reap_locked(lk, victim_refs); /* every victim is gone before the new child starts */
 		if (shutting_down_) {
-			s->state          = SlotState::Unloaded;
-			s->metal_reserved = 0u;
-			s->hip_reserved   = 0u;
-			s->active         = 0u;
+			s->state = SlotState::Unloaded;
+			s->clear_reservations();
+			s->active = 0u;
 			cv_.notify_all();
 			return fail(AcquireError::ShuttingDown, "router is shutting down");
 		}
@@ -1552,10 +2144,9 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		lk.lock();
 
 		if (rc != 0) {
-			s->state            = SlotState::Unloaded;
-			s->metal_reserved   = 0u;
-			s->hip_reserved     = 0u;
-			s->active           = 0u;
+			s->state = SlotState::Unloaded;
+			s->clear_reservations();
+			s->active = 0u;
 			s->keep_alive_override_ms.reset();
 			s->has_load_failure = true;
 			s->load_failed_gen  = my_gen;
@@ -1665,16 +2256,26 @@ ReleaseReport DevicePoolManager::release_memory(std::string_view device_scope, b
 	const bool    all   = device_scope == "all";
 	const bool    metal = device_scope == "metal";
 	const bool    hip   = device_scope == "hip";
-	if (!all && !metal && !hip) {
-		rep.error = "device must be one of all, metal, hip";
+	const bool cuda = device_scope == "cuda";
+	GpuChoice exact_kind{};
+	uint32_t exact_idx = 0u;
+	const bool exact_dev = !all && !metal && !hip && !cuda &&
+	                       parse_canonical_device_id(device_scope, exact_kind, exact_idx) &&
+	                       exact_kind != GpuChoice::Cpu;
+	if (!all && !metal && !hip && !cuda && !exact_dev) {
+		rep.error = "device must be one of all, metal, hip, cuda, or <hip|cuda>:<index>";
 		return rep;
 	}
 
 	std::unique_lock<std::mutex> lk(mu_);
 	std::vector<Victim>          victims;
 	for (auto &s : slots_) {
-		const bool on_device = all ? s->state != SlotState::Unloaded
-					   : ((metal && s->metal_reserved > 0u) || (hip && s->hip_reserved > 0u));
+		const bool on_device =
+			all     ? (s->state != SlotState::Unloaded)
+			: metal ? (s->metal_reserved > 0u)
+			: hip   ? (s->hip_reserved > 0u)
+			: cuda  ? (s->cuda_reserved > 0u)
+				: (map_get_u64(s->reserved_bytes, std::string(device_scope)) > 0u);
 		if (!on_device || s->state == SlotState::Unloading || s->state == SlotState::Unloaded)
 			continue;
 		if (s->cfg.pin && !include_pinned) {
@@ -1749,7 +2350,12 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 		if (!ids.insert(m.id).second)
 			return fail(-EINVAL, "duplicate model id '" + m.id + "'");
 	}
-	const HardwareProfile hw = ops_.probe_hardware();
+	HardwareProfile hw = ops_.probe_hardware_for_config
+	                             ? ops_.probe_hardware_for_config(cfg.devices, cfg.auto_policy,
+	                                                              cfg.experimental_multi_egpu)
+	                             : ops_.probe_hardware();
+	filter_hardware_for_device_configs(hw, cfg.devices);
+	enforce_single_egpu_gate(hw, cfg.auto_policy, cfg.experimental_multi_egpu);
 	if (int rc = validate_pins(cfg, hw, live, err))
 		return rc; /* keep the old configuration */
 	{
@@ -1768,11 +2374,38 @@ PoolStatusSnapshot DevicePoolManager::snapshot() const
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	PoolStatusSnapshot          snap;
-	snap.hardware          = hw_;
+	snap.hardware = hw_;
+	std::map<std::string, uint64_t> used_by_dev;
+	std::map<std::string, uint64_t> pinned_by_dev;
+	used_by_device_locked(used_by_dev, snap.loaded_count);
+	pinned_by_device_locked(pinned_by_dev);
+
 	snap.metal_budget_bytes = fit_resolve_metal_budget_bytes(0.0f, hw_.metal_working_set_bytes);
-	snap.hip_budget_bytes  = hw_.hip_available ? fit_resolve_hip_usable_bytes(0.0f, hw_.hip_vram_total_bytes) : 0u;
-	used_locked(snap.metal_reserved_bytes, snap.hip_reserved_bytes, snap.loaded_count);
-	pinned_locked(snap.pinned_metal_bytes, snap.pinned_hip_bytes);
+	for (const auto &kv : devices_) {
+		const DeviceState &ds = kv.second;
+		DeviceStatusSnapshot dst;
+		dst.id = ds.id;
+		dst.kind = ds.kind;
+		dst.device_index = ds.device_index;
+		dst.name = ds.name;
+		dst.socket_path = ds.socket_path;
+		dst.online = ds.online;
+		dst.enabled = ds.enabled;
+		dst.budget_bytes = ds.budget_bytes;
+		dst.reserved_bytes = map_get_u64(used_by_dev, ds.id);
+		dst.pinned_bytes = map_get_u64(pinned_by_dev, ds.id);
+		if (ds.kind == GpuChoice::Hip && ds.online)
+			snap.hip_budget_bytes += ds.budget_bytes;
+		else if (ds.kind == GpuChoice::Cuda && ds.online)
+			snap.cuda_budget_bytes += ds.budget_bytes;
+		snap.devices.push_back(std::move(dst));
+	}
+	snap.metal_reserved_bytes = map_get_u64(used_by_dev, "metal");
+	snap.hip_reserved_bytes = map_sum_prefix_u64(used_by_dev, "hip:");
+	snap.cuda_reserved_bytes = map_sum_prefix_u64(used_by_dev, "cuda:");
+	snap.pinned_metal_bytes = map_get_u64(pinned_by_dev, "metal");
+	snap.pinned_hip_bytes = map_sum_prefix_u64(pinned_by_dev, "hip:");
+	snap.pinned_cuda_bytes = map_sum_prefix_u64(pinned_by_dev, "cuda:");
 	snap.max_loaded            = max_loaded_;
 	snap.evictions_total       = evictions_total_;
 	snap.cold_loads_total      = cold_loads_total_;
@@ -1792,6 +2425,8 @@ PoolStatusSnapshot DevicePoolManager::snapshot() const
 		st.last_used_ms         = s->last_used_ms;
 		st.metal_reserved_bytes = s->metal_reserved;
 		st.hip_reserved_bytes   = s->hip_reserved;
+		st.cuda_reserved_bytes = s->cuda_reserved;
+		st.reserved_by_device = s->reserved_bytes;
 		st.plan_valid           = s->plan_valid;
 		st.plan                 = s->plan;
 		st.last_error           = s->last_error;
@@ -2139,6 +2774,8 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 	 * and 1e-50 preserve full double precision and never underflow to 0 (auto sizing). */
 	if (m.hip_vram_budget_gb)
 		add("--hip-vram-budget-gb", format_option_f64(*m.hip_vram_budget_gb));
+	if (m.cuda_vram_budget_gb)
+		add("--cuda-vram-budget-gb", format_option_f64(*m.cuda_vram_budget_gb));
 	if (m.metal_vram_budget_gb)
 		add("--metal-vram-budget-gb", format_option_f64(*m.metal_vram_budget_gb));
 
@@ -2157,6 +2794,32 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 		i = next_i;
 	}
 	return a;
+}
+
+std::string resolve_child_cuda_visible_devices(uint32_t logical_idx, const char *parent_cvd)
+{
+	if (!parent_cvd || parent_cvd[0] == '\0')
+		return std::to_string(logical_idx);
+	std::vector<std::string> tokens;
+	std::string_view sv(parent_cvd);
+	size_t pos = 0u;
+	while (pos <= sv.size()) {
+		const size_t comma = sv.find(',', pos);
+		std::string_view tok = (comma == std::string_view::npos)
+		                               ? sv.substr(pos)
+		                               : sv.substr(pos, comma - pos);
+		while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.front())))
+			tok.remove_prefix(1u);
+		while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.back())))
+			tok.remove_suffix(1u);
+		tokens.emplace_back(tok);
+		if (comma == std::string_view::npos)
+			break;
+		pos = comma + 1u;
+	}
+	if (logical_idx < tokens.size() && !tokens[logical_idx].empty())
+		return tokens[logical_idx];
+	return std::to_string(logical_idx);
 }
 
 /* ---- runtime files --------------------------------------------------------------------------- */
@@ -2216,12 +2879,15 @@ std::string read_child_log_tail(const std::string &runtime_dir, const std::strin
 namespace {
 
 struct PosixState {
-	InstallPaths                 paths;
-	std::string                  runtime_dir;
-	PosixChildOptions            opts;
-	std::mutex                   mu;
+	InstallPaths paths;
+	std::string runtime_dir;
+	PosixChildOptions opts;
+	std::mutex mu;
+	std::vector<RouterDeviceConfig> devices;
+	AutoPolicy policy = AutoPolicy::HipFirst;
+	bool experimental_multi_egpu = false;
 	std::map<pid_t, std::string> port_files; /* running child -> port file to remove on stop */
-	std::atomic<bool>            cancelled{false};
+	std::atomic<bool> cancelled{false};
 };
 
 int mkdir_p(const std::string &dir, mode_t mode)
@@ -2349,13 +3015,24 @@ std::string describe_exit(int status)
 	return "exited";
 }
 
-std::vector<std::string> build_child_env(const InstallPaths &paths, const std::string &token)
+std::vector<std::string> build_child_env(const InstallPaths &paths, const std::string &token,
+                                         const std::string &hip_socket_override = {},
+                                         const std::string &cuda_visible_override = {})
 {
 	std::vector<std::string> env;
 	for (char **e = *_NSGetEnviron(); e && *e; ++e) {
 		/* The router's own key and CORS policy are not the child's: only the router talks to it. */
-		if (std::strncmp(*e, "CINDER_API_KEY=", 15u) != 0 && std::strncmp(*e, "CINDER_CORS_ORIGIN=", 19u) != 0)
-			env.emplace_back(*e);
+		if (std::strncmp(*e, "CINDER_API_KEY=", 15u) == 0 ||
+		    std::strncmp(*e, "CINDER_CORS_ORIGIN=", 19u) == 0)
+			continue;
+		if (!hip_socket_override.empty() &&
+		    (std::strncmp(*e, "MACRDNA_SOCKET=", 15u) == 0 ||
+		     std::strncmp(*e, "CINDER_SOCKET=", 14u) == 0))
+			continue;
+		if (!cuda_visible_override.empty() &&
+		    std::strncmp(*e, "CUDA_VISIBLE_DEVICES=", 21u) == 0)
+			continue;
+		env.emplace_back(*e);
 	}
 	auto missing = [&](const char *name) {
 		const std::string prefix = std::string(name) + "=";
@@ -2373,8 +3050,12 @@ std::vector<std::string> build_child_env(const InstallPaths &paths, const std::s
 		if (const std::string v = find_hsaco_file(paths); !v.empty())
 			env.push_back("CINDER_HSACO=" + v);
 	}
-	if (missing("MACRDNA_SOCKET"))
+	if (!hip_socket_override.empty())
+		env.push_back("MACRDNA_SOCKET=" + hip_socket_override);
+	else if (missing("MACRDNA_SOCKET"))
 		env.push_back("MACRDNA_SOCKET=" + default_socket_path());
+	if (!cuda_visible_override.empty())
+		env.push_back("CUDA_VISIBLE_DEVICES=" + cuda_visible_override);
 	env.push_back("CINDER_API_KEY=" + token);
 	return env;
 }
@@ -2411,19 +3092,58 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 	/* Everything the child needs is built before fork(): only async-signal-safe calls follow it. */
 	std::string cal_path;
 	bool no_cal = false;
+	std::string hip_sock_override;
+	std::string cuda_vis_override;
+	RouterModelConfig eff_model = m;
+	const char *parent_cvd = std::getenv("CUDA_VISIBLE_DEVICES");
 	{
 		std::lock_guard<std::mutex> lk(st.mu);
 		cal_path = st.opts.calibration_path;
 		no_cal = st.opts.no_calibration;
+		auto match_dev = [&](const std::string &dev_id) {
+			if (dev_id.empty())
+				return;
+			if (dev_id.rfind("hip:", 0u) == 0u && hip_sock_override.empty()) {
+				for (const auto &dc : st.devices) {
+					if (dc.id == dev_id && !dc.socket.empty()) {
+						hip_sock_override = dc.socket;
+						break;
+					}
+				}
+			} else if (dev_id.rfind("cuda:", 0u) == 0u && cuda_vis_override.empty()) {
+				GpuChoice dk{};
+				uint32_t didx = 0u;
+				if (parse_canonical_device_id(dev_id, dk, didx)) {
+					cuda_vis_override = resolve_child_cuda_visible_devices(
+						didx, parent_cvd);
+				}
+			}
+		};
+		match_dev(plan.first_device_id);
+		match_dev(plan.second_device_id);
+		if (hip_sock_override.empty() && plan.hip_bytes > 0u) {
+			match_dev(m.device);
+			if (hip_sock_override.empty()) {
+				for (const auto &dc : st.devices) {
+					if (dc.enabled && dc.kind == GpuChoice::Hip &&
+					    !dc.socket.empty()) {
+						hip_sock_override = dc.socket;
+						break;
+					}
+				}
+			}
+		}
+		apply_device_vram_budgets_to_model(eff_model, plan, HardwareProfile{}, st.devices);
 	}
 	std::vector<std::string> argv_s{bin};
-	for (auto &a : build_child_serve_args(m, plan, port_file, cal_path, no_cal))
+	for (auto &a : build_child_serve_args(eff_model, plan, port_file, cal_path, no_cal))
 		argv_s.push_back(std::move(a));
 	std::vector<char *> argv;
 	for (auto &s : argv_s)
 		argv.push_back(s.data());
 	argv.push_back(nullptr);
-	std::vector<std::string> env_s = build_child_env(st.paths, token);
+	std::vector<std::string> env_s =
+		build_child_env(st.paths, token, hip_sock_override, cuda_vis_override);
 	std::vector<char *>      envp;
 	for (auto &s : env_s)
 		envp.push_back(s.data());
@@ -2455,7 +3175,8 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 	::close(log_fd);
 	(void)::setpgid(pid, pid); /* also set from the parent so the group exists before any kill(-pid) */
 
-	const uint64_t weight_gb = (plan.metal_bytes + plan.hip_bytes + kGiB - 1u) / kGiB;
+	const uint64_t weight_gb =
+		(plan.metal_bytes + plan.hip_bytes + plan.cuda_bytes + kGiB - 1u) / kGiB;
 	const int64_t  timeout_ms =
 		st.opts.startup_timeout_ms > 0u
 			? static_cast<int64_t>(st.opts.startup_timeout_ms)
@@ -2536,25 +3257,88 @@ bool posix_is_alive(pid_t pid)
 	return si.si_pid == 0;
 }
 
-HardwareProfile probe_host_hardware()
+HardwareProfile probe_host_hardware_with_config(const std::vector<RouterDeviceConfig> &devices,
+                                                AutoPolicy policy, bool allow_multi_egpu)
 {
-	bool     hip_available = false;
-	uint64_t hip_total     = 0u;
-	uint64_t hip_free      = 0u;
-	uint64_t hip_dart      = 0u;
-	DaemonTelemetry tel;
-	if (probe_macrdnad(default_socket_path(), &tel, 1000) == 0) {
-		hip_available = true;
-		if (tel.has_mem && tel.vram_total_bytes > 0u) {
-			hip_total = tel.vram_total_bytes;
-			hip_free  = sat_sub(tel.vram_total_bytes, tel.vram_used_bytes);
-		} else {
-			hip_total = 32ull * kGiB;
-			hip_free  = hip_total;
+	HardwareProfile hw = detect_host_hardware_profile(false, 0u, 0u, 0u);
+	auto probe_hip_entry = [&](const std::string &id, uint32_t idx, const std::string &sock) {
+		ExternalGpuInfo info;
+		info.id = id;
+		info.kind = GpuChoice::Hip;
+		info.device_index = idx;
+		info.socket_path = sock;
+		DaemonTelemetry tel;
+		if (probe_macrdnad(sock, &tel, 1000) == 0) {
+			info.online = true;
+			info.name = !tel.product_name.empty() ? tel.product_name : "AMD R9700";
+			if (tel.has_mem && tel.vram_total_bytes > 0u) {
+				info.vram_total_bytes = tel.vram_total_bytes;
+				info.vram_free_bytes =
+					sat_sub(tel.vram_total_bytes, tel.vram_used_bytes);
+			} else {
+				info.vram_total_bytes = 32ull * kGiB;
+				info.vram_free_bytes = info.vram_total_bytes;
+			}
+			info.dart_pool_bytes = tel.dart_pool_bytes;
 		}
-		hip_dart = tel.dart_pool_bytes;
+		hw.external_gpus.push_back(std::move(info));
+	};
+
+	if (devices.empty()) {
+		probe_hip_entry("hip:0", 0u, default_socket_path());
+		std::vector<ExternalGpuInfo> cuda_devs;
+		if (probe_cuda_devices(cuda_devs) == 0) {
+			for (auto &cd : cuda_devs)
+				hw.external_gpus.push_back(std::move(cd));
+		}
+	} else {
+		bool want_cuda = false;
+		for (const auto &dc : devices) {
+			if (!dc.enabled)
+				continue;
+			GpuChoice dk = dc.kind;
+			uint32_t idx = 0u;
+			(void)parse_canonical_device_id(dc.id, dk, idx);
+			if (dc.kind == GpuChoice::Hip) {
+				const std::string sock =
+					!dc.socket.empty() ? dc.socket : default_socket_path();
+				probe_hip_entry(dc.id, idx, sock);
+			} else if (dc.kind == GpuChoice::Cuda) {
+				want_cuda = true;
+			}
+		}
+		if (want_cuda) {
+			std::vector<ExternalGpuInfo> cuda_devs;
+			(void)probe_cuda_devices(cuda_devs);
+			for (const auto &dc : devices) {
+				if (!dc.enabled || dc.kind != GpuChoice::Cuda)
+					continue;
+				GpuChoice dk = dc.kind;
+				uint32_t idx = 0u;
+				(void)parse_canonical_device_id(dc.id, dk, idx);
+				bool found = false;
+				for (const auto &cd : cuda_devs) {
+					if (cd.device_index == idx) {
+						ExternalGpuInfo copy = cd;
+						copy.id = dc.id;
+						hw.external_gpus.push_back(std::move(copy));
+						found = true;
+						break;
+					}
+				}
+				if (!found) {
+					ExternalGpuInfo off;
+					off.id = dc.id;
+					off.kind = GpuChoice::Cuda;
+					off.device_index = idx;
+					off.online = false;
+					hw.external_gpus.push_back(std::move(off));
+				}
+			}
+		}
 	}
-	return detect_host_hardware_profile(hip_available, hip_total, hip_free, hip_dart);
+	enforce_single_egpu_gate(hw, policy, allow_multi_egpu);
+	return hw;
 }
 
 } /* namespace */
@@ -2575,13 +3359,35 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 	};
 	ops.stop_and_reap  = [st](pid_t pid) { posix_stop_child(*st, pid); };
 	ops.is_alive       = posix_is_alive;
-	ops.probe_hardware = probe_host_hardware;
+	ops.probe_hardware = [st]() {
+		std::vector<RouterDeviceConfig> devs;
+		AutoPolicy pol = AutoPolicy::HipFirst;
+		bool multi = false;
+		{
+			std::lock_guard<std::mutex> lk(st->mu);
+			devs = st->devices;
+			pol = st->policy;
+			multi = st->experimental_multi_egpu;
+		}
+		return probe_host_hardware_with_config(devs, pol, multi);
+	};
+	ops.probe_hardware_for_config = [](const std::vector<RouterDeviceConfig> &devices,
+	                                   AutoPolicy policy, bool experimental_multi_egpu) {
+		return probe_host_hardware_with_config(devices, policy, experimental_multi_egpu);
+	};
+	ops.update_device_config = [st](const std::vector<RouterDeviceConfig> &devices,
+	                                AutoPolicy policy, bool experimental_multi_egpu) {
+		std::lock_guard<std::mutex> lk(st->mu);
+		st->devices = devices;
+		st->policy = policy;
+		st->experimental_multi_egpu = experimental_multi_egpu;
+	};
 	ops.inspect_model  = [](const std::string &path, KvCacheType k, KvCacheType v, ModelFootprint &out,
 				std::string *err) { return inspect_model_footprint(path, k, v, out, err); };
 	ops.inspect_model_isq = [](const RouterModelConfig &m, const HardwareProfile &hw,
 	                           AutoPolicy policy, uint64_t locked_metal, uint64_t locked_hip,
-	                           ModelFootprint &out, std::string &out_resolved_weights,
-	                           std::string *err) -> int {
+	                           uint64_t locked_cuda, ModelFootprint &out,
+	                           std::string &out_resolved_weights, std::string *err) -> int {
 		IsqOptions isq{};
 		if (!parse_isq_option(m.weights, isq)) {
 			if (err)
@@ -2630,17 +3436,18 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 				return rc;
 		}
 
-		FitRequest base_req =
-			make_fit_request(m, ModelFootprint{}, policy, locked_metal, locked_hip,
-		                         d2_sized, d2_bytes, d2_kv_bytes, 0.0f,
-		                         FitCalibrationHint{}, false, d2_verify_rows, d2_kv_paged);
+		FitRequest base_req = make_fit_request(
+			m, ModelFootprint{}, policy, locked_metal, locked_hip, d2_sized, d2_bytes,
+			d2_kv_bytes, 0.0f, FitCalibrationHint{}, false, d2_verify_rows, d2_kv_paged,
+			locked_cuda, m.device);
 		AutoIsqExtraFootprint extras{};
 		extras.external_mmproj_bytes = extra_vision_bytes;
 		extras.lora_delta = m.loras.empty() ? nullptr : &lora_delta;
 		extras.build_request = [&](const ModelFootprint &fp) {
 			return make_fit_request(m, fp, policy, locked_metal, locked_hip, d2_sized,
 			                        d2_bytes, d2_kv_bytes, 0.0f, FitCalibrationHint{},
-			                        false, d2_verify_rows, d2_kv_paged);
+			                        false, d2_verify_rows, d2_kv_paged, locked_cuda,
+			                        m.device);
 		};
 
 		IsqScheme chosen_scheme = IsqScheme::None;
