@@ -893,7 +893,8 @@ struct DualGpuEngine::ExecState : public TopologyHost {
 				   bool include_ext_draft = false);
 	uint32_t pick_victim_slot(bool require_has_blocks) const;
 	int try_grow_kv_pool(uint32_t deficit_blocks);
-	int reserve_slot0_or_grow(ComputeBackend *util_be, bool dual_kv, uint32_t end_pos);
+	Slot0EvalTarget resolve_slot0_eval_target(bool use_decode_backend = false) const;
+	int reserve_slot0_or_grow(const Slot0EvalTarget &eval, uint32_t end_pos);
 	void maybe_prefetch_preempted();
 	int preempt_victim_slot(uint32_t victim_id, std::string *err);
 	int reserve_or_preempt(const BatchItem *items, uint32_t n_items, bool &preempted_any,
@@ -2596,18 +2597,24 @@ int DualGpuEngine::ExecState::try_grow_kv_pool(uint32_t deficit_blocks)
 	return rc;
 }
 
-int DualGpuEngine::ExecState::reserve_slot0_or_grow(ComputeBackend *util_be, bool dual_kv,
-                                                    uint32_t end_pos)
+Slot0EvalTarget DualGpuEngine::ExecState::resolve_slot0_eval_target(bool use_decode_backend) const
+{
+	if (topology_)
+		return topology_->resolve_slot0_eval_target(use_decode_backend);
+	return Slot0EvalTarget{eng_.primary_.get(), nullptr, false};
+}
+
+int DualGpuEngine::ExecState::reserve_slot0_or_grow(const Slot0EvalTarget &eval, uint32_t end_pos)
 {
 	const BatchItem item{0u, end_pos};
 	auto reserve_once = [&]() -> int {
-		int rc = util_be->bind_thread();
+		int rc = eval.util_be->bind_thread();
 		if (rc == 0)
-			rc = util_be->reserve_batch_kv_blocks(&item, 1u);
-		if (rc == 0 && dual_kv) {
-			rc = eng_.secondary_->bind_thread();
+			rc = eval.util_be->reserve_batch_kv_blocks(&item, 1u);
+		if (rc == 0 && eval.dual_kv && eval.secondary_kv) {
+			rc = eval.secondary_kv->bind_thread();
 			if (rc == 0)
-				rc = eng_.secondary_->reserve_batch_kv_blocks(&item, 1u);
+				rc = eval.secondary_kv->reserve_batch_kv_blocks(&item, 1u);
 		}
 		return rc;
 	};
@@ -2615,11 +2622,11 @@ int DualGpuEngine::ExecState::reserve_slot0_or_grow(ComputeBackend *util_be, boo
 	if (rc == -ENOSPC) {
 		const uint32_t need_blks = KvBlockPool::blocks_for_tokens(end_pos + 1u);
 		uint32_t deficit = 1u;
-		const KvPoolStats ups = util_be->kv_pool_stats();
+		const KvPoolStats ups = eval.util_be->kv_pool_stats();
 		if (ups.total_blocks > 0u && need_blks > ups.total_blocks)
 			deficit = std::max(deficit, need_blks - ups.total_blocks);
-		if (dual_kv && eng_.secondary_) {
-			const KvPoolStats sps = eng_.secondary_->kv_pool_stats();
+		if (eval.dual_kv && eval.secondary_kv) {
+			const KvPoolStats sps = eval.secondary_kv->kv_pool_stats();
 			if (sps.total_blocks > 0u && need_blks > sps.total_blocks)
 				deficit = std::max(deficit, need_blks - sps.total_blocks);
 		}
@@ -5191,20 +5198,11 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids, Em
 		}
 	} else {
 		const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-		const bool dual_kv =
-			(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
-		ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
-		                                  ? eng_.secondary_.get()
-		                                  : eng_.primary_.get();
+		const Slot0EvalTarget eval =
+			resolve_slot0_eval_target(/*use_decode_backend=*/false);
 
 		/* The engine is idle, so slot 0 is free: run there and give its KV blocks back afterwards. */
-		auto reset_slot0 = [&]() {
-			if (util_be->bind_thread() == 0)
-				util_be->reset_slot(0u);
-			if (dual_kv && eng_.secondary_->bind_thread() == 0)
-				eng_.secondary_->reset_slot(0u);
-		};
-		reset_slot0();
+		eval.reset_slot0();
 
 		std::vector<double> acc(d, 0.0);
 		std::vector<float> rows;
@@ -5217,7 +5215,7 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids, Em
 			if (want_rows)
 				rows.resize(static_cast<size_t>(n) * d);
 
-			rc = reserve_slot0_or_grow(util_be, dual_kv, p + n - 1u);
+			rc = reserve_slot0_or_grow(eval, p + n - 1u);
 			if (rc != 0) {
 				set_err(err, rc == -ENOSPC
 				                     ? "embedding input exceeds KV pool capacity"
@@ -5254,7 +5252,7 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids, Em
 			}
 			p += n;
 		}
-		reset_slot0();
+		eval.reset_slot0();
 		eng_.refresh_kv_pool_stats();
 		if (rc != 0)
 			return rc;
@@ -5404,20 +5402,9 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 	                            !eng_.cfg_.uses_mla();
 
 	const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-	const bool dual_kv =
-		(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
-	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
-	                                  ? eng_.secondary_.get()
-	                                  : eng_.primary_.get();
-
-	auto reset_slot0 = [&]() {
-		if (util_be->bind_thread() == 0)
-			util_be->reset_slot(0u);
-		if (dual_kv && eng_.secondary_->bind_thread() == 0)
-			eng_.secondary_->reset_slot(0u);
-	};
+	const Slot0EvalTarget eval = resolve_slot0_eval_target(/*use_decode_backend=*/false);
 	auto reserve_to = [&](uint32_t last_pos) -> int {
-		int rc = reserve_slot0_or_grow(util_be, dual_kv, last_pos);
+		int rc = reserve_slot0_or_grow(eval, last_pos);
 		if (rc != 0) {
 			set_err(err, rc == -ENOSPC ? "rerank input exceeds KV pool capacity"
 			                           : "reserve_batch_kv_blocks failed (" +
@@ -5476,7 +5463,7 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 			shared_prefix_ok = false;
 	}
 
-	reset_slot0();
+	eval.reset_slot0();
 	std::vector<float> last_logits(vocab, 0.0f);
 	int rc = 0;
 
@@ -5485,12 +5472,8 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 		const uint32_t keep_blks = (prefix_len + kKvBlockSize - 1u) >> kKvBlockShift;
 		rc = run_causal_seq(prefixes[0].data(), 0u, prefix_len, nullptr);
 		for (size_t i = 0u; i < documents.size() && rc == 0; i++) {
-			if (i > 0u) {
-				if (util_be->bind_thread() == 0)
-					util_be->truncate_slot_kv_blocks(0u, keep_blks);
-				if (dual_kv && eng_.secondary_->bind_thread() == 0)
-					eng_.secondary_->truncate_slot_kv_blocks(0u, keep_blks);
-			}
+			if (i > 0u)
+				eval.truncate_slot0(keep_blks);
 			const uint32_t slen = static_cast<uint32_t>(suffixes[i].size());
 			out.prompt_tokens += static_cast<uint64_t>(prefix_len) + slen;
 			rc = run_causal_seq(suffixes[i].data(), prefix_len, slen,
@@ -5510,7 +5493,7 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 	} else {
 		std::vector<int32_t> full_ids;
 		for (size_t i = 0u; i < documents.size() && rc == 0; i++) {
-			reset_slot0();
+			eval.reset_slot0();
 			full_ids.clear();
 			full_ids.reserve(prefixes[i].size() + suffixes[i].size());
 			full_ids.insert(full_ids.end(), prefixes[i].begin(), prefixes[i].end());
@@ -5532,7 +5515,7 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 		}
 	}
 
-	reset_slot0();
+	eval.reset_slot0();
 	eng_.refresh_kv_pool_stats();
 	return rc;
 }
@@ -6435,23 +6418,14 @@ int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tok
 	const uint32_t chunk_cap  = eng_.opts_.prefill_chunk_explicit
 					    ? std::max<uint32_t>(1u, eng_.opts_.prefill_chunk)
 					    : std::max<uint32_t>(1u, std::min(eng_.opts_.prefill_chunk, kDefaultPrefillChunk));
-	const bool     dual_kv    = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	const Slot0EvalTarget eval = resolve_slot0_eval_target(/*use_decode_backend=*/false);
 	const uint32_t n_scored   = feed_len - opts.score_start_pos;
 	out.target_ids.reserve(n_scored);
 	out.target_logprobs.reserve(n_scored);
 	out.top_ids.reserve(n_scored);
 	out.top_logprobs.reserve(n_scored);
 
-	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
-	                                  ? eng_.secondary_.get()
-	                                  : eng_.primary_.get();
-	auto reset_slot0 = [&]() {
-		if (util_be->bind_thread() == 0)
-			util_be->reset_slot(0u);
-		if (dual_kv && eng_.secondary_->bind_thread() == 0)
-			eng_.secondary_->reset_slot(0u);
-	};
-	reset_slot0();
+	eval.reset_slot0();
 
 	std::vector<float> chunk_logits;
 	int                rc = 0;
@@ -6466,7 +6440,7 @@ int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tok
 		if (opts.on_progress)
 			opts.on_progress(p, p + n, feed_len);
 
-		rc = reserve_slot0_or_grow(util_be, dual_kv, p + n - 1u);
+		rc = reserve_slot0_or_grow(eval, p + n - 1u);
 		if (rc != 0) {
 			set_err(err, rc == -ENOSPC ? "score_sequence exceeds KV pool capacity"
 						   : "reserve_batch_kv_blocks failed (" + std::to_string(rc) + ")");
@@ -6560,7 +6534,7 @@ int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tok
 
 	if (rc == 0 && opts.on_progress)
 		opts.on_progress(feed_len, feed_len, feed_len);
-	reset_slot0();
+	eval.reset_slot0();
 	eng_.refresh_kv_pool_stats();
 	if (rc != 0)
 		out = ScoreSequenceResult{};
@@ -6608,11 +6582,7 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 		return -ENOSPC;
 	}
 
-	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
-	                                  ? eng_.secondary_.get()
-	                                  : eng_.primary_.get();
-	const bool dual_kv =
-		(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	const Slot0EvalTarget eval = resolve_slot0_eval_target(/*use_decode_backend=*/false);
 	const MatmulPath orig_path = eng_.opts_.matmul_path;
 
 	struct ScopedMatmulRestore {
@@ -6656,10 +6626,7 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 	}
 
 	auto reset_slot0 = [&]() {
-		if (util_be->bind_thread() == 0)
-			util_be->reset_slot(0u);
-		if (dual_kv && eng_.secondary_->bind_thread() == 0)
-			eng_.secondary_->reset_slot(0u);
+		eval.reset_slot0();
 		eng_.refresh_kv_pool_stats();
 	};
 
@@ -6675,7 +6642,7 @@ int DualGpuEngine::ExecState::benchmark_prefill_chunk(const std::vector<int32_t>
 		const auto t0 = std::chrono::steady_clock::now();
 		for (uint32_t p = 0u; p < feed_len && rc == 0;) {
 			const uint32_t n = std::min(chunk_size, feed_len - p);
-			rc = reserve_slot0_or_grow(util_be, dual_kv, p + n - 1u);
+			rc = reserve_slot0_or_grow(eval, p + n - 1u);
 			if (rc == 0) {
 				rc = run_score_chunk(tokens.data() + p, p, n, nullptr, nullptr, err,
 				                     nullptr, /*last_token_only=*/true);
@@ -6732,18 +6699,9 @@ int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t>
 	const uint32_t total_len = static_cast<uint32_t>(total_len64);
 
 	/* PrefillDecode / PrefillAccel verify & decode on secondary_ (decode_gpu). */
-	ComputeBackend *util_be = ((eng_.opts_.mode == ExecMode::PrefillAccel ||
-	                            eng_.opts_.mode == ExecMode::PrefillDecode) &&
-	                           eng_.secondary_ != nullptr)
-	                                  ? eng_.secondary_.get()
-	                                  : eng_.primary_.get();
-	const bool dual_kv =
-		(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	const Slot0EvalTarget eval = resolve_slot0_eval_target(/*use_decode_backend=*/true);
 	auto reset_slot0 = [&]() {
-		if (util_be->bind_thread() == 0)
-			util_be->reset_slot(0u);
-		if (dual_kv && eng_.secondary_->bind_thread() == 0)
-			eng_.secondary_->reset_slot(0u);
+		eval.reset_slot0();
 		eng_.refresh_kv_pool_stats();
 	};
 
@@ -6752,7 +6710,7 @@ int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t>
 	const uint32_t pchunk = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
 	for (uint32_t p = 0u; p < prefix_len && rc == 0;) {
 		const uint32_t n = std::min(pchunk, prefix_len - p);
-		rc = reserve_slot0_or_grow(util_be, dual_kv, p + n - 1u);
+		rc = reserve_slot0_or_grow(eval, p + n - 1u);
 		if (rc == 0) {
 			rc = run_score_chunk(prefix_tokens.data() + p, p, n, nullptr, nullptr, err,
 			                     nullptr, /*last_token_only=*/true,
@@ -6761,7 +6719,7 @@ int DualGpuEngine::ExecState::benchmark_verify_window(const std::vector<int32_t>
 		p += n;
 	}
 	if (rc == 0)
-		rc = reserve_slot0_or_grow(util_be, dual_kv, total_len - 1u);
+		rc = reserve_slot0_or_grow(eval, total_len - 1u);
 	if (rc != 0) {
 		reset_slot0();
 		return rc;
@@ -6894,14 +6852,10 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 	}
 	const uint32_t stride    = std::max<uint32_t>(1u, opts.stride);
 	const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-	const bool dual_kv =
-		(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
-	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
-	                                  ? eng_.secondary_.get()
-	                                  : eng_.primary_.get();
-	ComputeBackend *head = (dual_kv || eng_.opts_.mode == ExecMode::PrefillAccel)
-	                               ? eng_.secondary_.get()
-	                               : eng_.primary_.get();
+	const Slot0EvalTarget eval = resolve_slot0_eval_target(/*use_decode_backend=*/false);
+	ComputeBackend *head = head_backend_for_step(/*is_prefill=*/true);
+	if (!head)
+		head = eval.util_be;
 	const uint32_t d_model   = eng_.cfg_.d_model;
 	const uint32_t rdim      = eng_.cfg_.residual_dim();
 
@@ -6911,16 +6865,10 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 	cap_plan.flags |= scope::kScopeCaptureLens;
 	cap_plan.lens_layers = layers;
 
-	auto reset_slot0 = [&]() {
-		if (util_be->bind_thread() == 0)
-			util_be->reset_slot(0u);
-		if (dual_kv && eng_.secondary_->bind_thread() == 0)
-			eng_.secondary_->reset_slot(0u);
-	};
-	reset_slot0();
+	eval.reset_slot0();
 
 	auto reserve_up_to = [&](uint32_t end_pos) -> int {
-		int r = reserve_slot0_or_grow(util_be, dual_kv, end_pos);
+		int r = reserve_slot0_or_grow(eval, end_pos);
 		if (r != 0) {
 			set_err(err, r == -ENOSPC ? "harvest_hidden_sequence exceeds KV pool capacity"
 						  : "reserve_batch_kv_blocks failed (" + std::to_string(r) + ")");
@@ -7044,7 +6992,7 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 			break;
 	}
 
-	reset_slot0();
+	eval.reset_slot0();
 	eng_.refresh_kv_pool_stats();
 	return rc;
 }

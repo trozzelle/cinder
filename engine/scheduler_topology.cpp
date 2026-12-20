@@ -227,6 +227,22 @@ KvHolderSet resolve_kv_holders(ExecMode mode, DraftMode draft_mode, ComputeBacke
 	return out;
 }
 
+void Slot0EvalTarget::reset_slot0() const
+{
+	if (util_be && util_be->bind_thread() == 0)
+		util_be->reset_slot(0u);
+	if (dual_kv && secondary_kv && secondary_kv != util_be && secondary_kv->bind_thread() == 0)
+		secondary_kv->reset_slot(0u);
+}
+
+void Slot0EvalTarget::truncate_slot0(uint32_t keep_blocks) const
+{
+	if (util_be && util_be->bind_thread() == 0)
+		util_be->truncate_slot_kv_blocks(0u, keep_blocks);
+	if (dual_kv && secondary_kv && secondary_kv != util_be && secondary_kv->bind_thread() == 0)
+		secondary_kv->truncate_slot_kv_blocks(0u, keep_blocks);
+}
+
 namespace topology_detail
 {
 
@@ -563,6 +579,11 @@ KvHolderSet SingleTopologyRunner::kv_holders() const
 ComputeBackend *SingleTopologyRunner::head_backend_for_step(bool /*is_prefill*/) const
 {
 	return host_.primary();
+}
+
+Slot0EvalTarget SingleTopologyRunner::resolve_slot0_eval_target(bool /*use_decode_backend*/) const
+{
+	return Slot0EvalTarget{host_.primary(), nullptr, false};
 }
 
 bool SingleTopologyRunner::supports_prediction_verify() const
@@ -914,6 +935,14 @@ ComputeBackend *LayerSplitTopologyRunner::head_backend_for_step(bool /*is_prefil
 	if (cfg.is_inkling2() && !segs.empty())
 		return (segs.back().owner_gpu == 0u) ? host_.primary() : host_.secondary();
 	return host_.secondary();
+}
+
+Slot0EvalTarget
+LayerSplitTopologyRunner::resolve_slot0_eval_target(bool /*use_decode_backend*/) const
+{
+	ComputeBackend *const sec = host_.secondary();
+	const bool dual_kv = (sec != nullptr && sec != host_.primary());
+	return Slot0EvalTarget{host_.primary(), dual_kv ? sec : nullptr, dual_kv};
 }
 
 void LayerSplitTopologyRunner::lora_targets(bool /*is_eval_utility*/, bool /*use_decode_backend*/,
@@ -2200,6 +2229,12 @@ ComputeBackend *ExpertSplitTopologyRunner::head_backend_for_step(bool /*is_prefi
 	return host_.primary();
 }
 
+Slot0EvalTarget
+ExpertSplitTopologyRunner::resolve_slot0_eval_target(bool /*use_decode_backend*/) const
+{
+	return Slot0EvalTarget{host_.primary(), nullptr, false};
+}
+
 void ExpertSplitTopologyRunner::lora_targets(bool /*is_eval_utility*/, bool /*use_decode_backend*/,
                                              bool &include_primary, bool &include_secondary) const
 {
@@ -2627,13 +2662,22 @@ ComputeBackend *DisaggTopologyRunner::head_backend_for_step(bool is_prefill) con
 	return host_.secondary();
 }
 
+Slot0EvalTarget DisaggTopologyRunner::resolve_slot0_eval_target(bool use_decode_backend) const
+{
+	const bool on_secondary = ((mode_ == ExecMode::PrefillAccel) ||
+	                           (use_decode_backend && mode_ == ExecMode::PrefillDecode)) &&
+	                          host_.secondary() != nullptr;
+	return Slot0EvalTarget{on_secondary ? host_.secondary() : host_.primary(), nullptr, false};
+}
+
 void DisaggTopologyRunner::lora_targets(bool is_eval_utility, bool use_decode_backend,
                                         bool &include_primary, bool &include_secondary) const
 {
 	if (is_eval_utility) {
-		const bool on_secondary = (mode_ == ExecMode::PrefillAccel) ||
-		                          (use_decode_backend && mode_ == ExecMode::PrefillDecode &&
-		                           host_.secondary() != nullptr);
+		const bool on_secondary =
+			((mode_ == ExecMode::PrefillAccel) ||
+		         (use_decode_backend && mode_ == ExecMode::PrefillDecode)) &&
+			host_.secondary() != nullptr;
 		include_primary = !on_secondary;
 		include_secondary = on_secondary;
 		return;
@@ -3312,10 +3356,7 @@ int DisaggTopologyRunner::run_teacher_forced_step(const TeacherForcedStepContext
 {
 	constexpr uint32_t kSlot = 0u;
 	const ModelConfig &cfg = host_.config();
-	const bool on_secondary = (mode_ == ExecMode::PrefillAccel) ||
-	                          (ctx.use_decode_backend && mode_ == ExecMode::PrefillDecode &&
-	                           host_.secondary() != nullptr);
-	ComputeBackend *util_be = on_secondary ? host_.secondary() : host_.primary();
+	ComputeBackend *util_be = resolve_slot0_eval_target(ctx.use_decode_backend).util_be;
 	const bool skip_ple = (ctx.scope_plan != nullptr && ctx.scope_plan->disable_lookup);
 	int rc = util_be->bind_thread();
 	if (rc != 0) {
