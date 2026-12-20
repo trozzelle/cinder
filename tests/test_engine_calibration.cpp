@@ -500,10 +500,10 @@ void test_model_fit_calibrated_split_tiebreak()
 	req.requested_context_len = 4096u;
 	req.max_batch_size = 1u;
 
-	/* Uncalibrated: maximizes layers on first GPU (HIP) up to budget */
+	/* Uncalibrated explicit LayerSplit: defaults to 35% HIP bandwidth share (0.35 * 40 = 14) */
 	const FitPlan uncal = plan_model_fit(fp, hw, req);
 	CHECK(uncal.fits);
-	CHECK(uncal.split_layer >= 35u);
+	CHECK(uncal.split_layer == 14u);
 
 	/* Calibrated hip_split_ratio = 0.40 -> prefers ~16 layers on HIP (0.40 * 40 = 16) */
 	req.calibrated_hip_split_ratio = 0.40f;

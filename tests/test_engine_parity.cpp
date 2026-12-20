@@ -2774,7 +2774,8 @@ static void test_auto_placement_and_invalidation()
 		big_cfg.layer_kinds.assign(16u, LayerKind::FullAttention);
 		big_cfg.n_experts      = 16u;
 
-		auto solve_fit = [&](const EngineOptions &opt) -> FitPlan {
+		auto solve_fit_impl = [&](const EngineOptions &opt, bool live,
+		                          uint32_t *out_pool) -> FitPlan {
 			ModelFootprint fp;
 			inspect_model_footprint_store(g, big_cfg, opt.kv_type_k, opt.kv_type_v, fp,
 			                              opt.state_format);
@@ -2788,7 +2789,15 @@ static void test_auto_placement_and_invalidation()
 			hw.hip_vram_free_bytes = hw.hip_vram_total_bytes;
 			hw.metal_working_set_bytes = 512ull * 1024ull * 1024ull * 1024ull;
 			hw.host_ram_bytes = 512ull * 1024ull * 1024ull * 1024ull;
-			return plan_model_fit(fp, hw, req);
+			return live ? plan_live_explicit_fit(fp, hw, req, out_pool)
+			            : plan_model_fit(fp, hw, req);
+		};
+		auto solve_fit = [&](const EngineOptions &opt) -> FitPlan {
+			return solve_fit_impl(opt, false, nullptr);
+		};
+		auto solve_live_fit = [&](const EngineOptions &opt,
+		                          uint32_t *out_pool = nullptr) -> FitPlan {
+			return solve_fit_impl(opt, true, out_pool);
 		};
 		auto worker_count = [&](const FitPlan &p) -> uint32_t {
 			if (!p.fits)
@@ -2797,15 +2806,13 @@ static void test_auto_placement_and_invalidation()
 				static_cast<double>(p.expert_ratio) * big_cfg.n_experts));
 		};
 
-		/* Forward (Hip -> Metal) vs Reverse (Metal -> Hip) under ample budget: 35% BW share on HIP */
+		/* Forward (Hip -> Metal) vs Reverse (Metal -> Hip) under ample uncalibrated budget: 35% BW share on HIP */
 		EngineOptions opt_fwd;
 		opt_fwd.mode = ExecMode::LayerSplit;
 		opt_fwd.first_gpu = GpuChoice::Hip;
 		opt_fwd.second_gpu = GpuChoice::Metal;
 		opt_fwd.hip_vram_budget_gb = 28.0f;
 		opt_fwd.context_len = 512u;
-		opt_fwd.calibrated.hip_active = true;
-		opt_fwd.calibrated.hip_split_ratio = 0.35f;
 		const FitPlan p_fwd = solve_fit(opt_fwd);
 		const uint32_t sp_fwd = p_fwd.split_layer;
 		if (!p_fwd.fits || sp_fwd != 6u) /* round(0.35 * 16) = 6 */
@@ -2842,15 +2849,13 @@ static void test_auto_placement_and_invalidation()
 			     "tail layers: " +
 			     std::to_string(sp_tight_rev));
 
-		/* ExpertSplit: Metal->Hip ample keeps calibrated 35%; Hip->Metal rejects impossible trunk KV & scales under tight budget */
+		/* ExpertSplit: Metal->Hip ample keeps uncalibrated 35% default; Hip->Metal rejects impossible trunk KV & scales under tight budget */
 		EngineOptions exp_fwd;
 		exp_fwd.mode = ExecMode::ExpertSplit;
 		exp_fwd.first_gpu = GpuChoice::Metal;
 		exp_fwd.second_gpu = GpuChoice::Hip;
 		exp_fwd.hip_vram_budget_gb = 28.0f;
 		exp_fwd.context_len = 512u;
-		exp_fwd.calibrated.hip_active = true;
-		exp_fwd.calibrated.hip_split_ratio = 0.35f;
 		const uint32_t w_ample = worker_count(solve_fit(exp_fwd));
 		if (w_ample != 6u) /* round(0.35 * 16) = 6 */
 			fail("plan_model_fit expert-split ample expected 6, got " +
@@ -2933,11 +2938,11 @@ static void test_auto_placement_and_invalidation()
 			     std::to_string(rev_b8));
 		}
 
-		/* ExpertSplit (Hip trunk + Metal worker): higher batch_size increases worker offload when trunk is constrained */
+		/* ExpertSplit (Hip trunk + Metal worker): strict plan_model_fit rejects 4x8192 (8 GiB > 2.7 GB),
+		 * while live explicit fit reduces the auto KV pool and succeeds instead of returning -ENOMEM. */
 		EngineOptions ms_exp = exp_rev_tight;
 		ms_exp.hip_vram_budget_gb = 3.0f;
 		ms_exp.context_len = 8192u;
-		ms_exp.calibrated.hip_split_ratio = 0.65f; /* 35% baseline worker target */
 		ms_exp.max_batch_size = 1u;
 		const uint32_t exp_b1 = worker_count(solve_fit(ms_exp));
 		ms_exp.max_batch_size = 4u;
@@ -2949,9 +2954,51 @@ static void test_auto_placement_and_invalidation()
 			     std::to_string(exp_b1) +
 			     " b4_fits=" + std::to_string(exp_p4.fits ? 1 : 0));
 		}
+		uint32_t live_pool_4 = 0u;
+		const FitPlan live_p4 = solve_live_fit(ms_exp, &live_pool_4);
+		if (!live_p4.fits || live_pool_4 < 8192u || live_pool_4 >= 4u * 8192u) {
+			fail("plan_live_explicit_fit expert-split should succeed with reduced auto "
+			     "KV pool: fits=" +
+			     std::to_string(live_p4.fits ? 1 : 0) +
+			     " pool=" + std::to_string(live_pool_4));
+		}
 
-		std::printf("[PASS] multi-slot VRAM scaling (fwd=%u/%u/%u rev=%u/%u/%u exp=%u)\n",
-		            sp_b1, sp_b4, sp_b8, rev_b1, rev_b4, rev_b8, exp_b1);
+		/* Live explicit LayerSplit & PrefillAccel also succeed when 1-slot/reduced pool fits but slots * ctx does not. */
+		{
+			EngineOptions ls_tight = opt_fwd;
+			ls_tight.hip_vram_budget_gb =
+				1.0f; /* 0.90 GB usable: 1 layer 1-slot @ 16384 = 256 MiB fits, 4-slot = 1 GiB/layer fails */
+			ls_tight.context_len = 16384u;
+			ls_tight.max_batch_size = 4u;
+			if (solve_fit(ls_tight).fits)
+				fail("plan_model_fit tight layer-split expected full 4x16k to "
+				     "reject");
+			uint32_t ls_pool = 0u;
+			const FitPlan ls_live = solve_live_fit(ls_tight, &ls_pool);
+			if (!ls_live.fits || ls_pool < 16384u || ls_pool >= 4u * 16384u)
+				fail("plan_live_explicit_fit layer-split expected reduced pool "
+				     "fit");
+
+			EngineOptions pa_tight = ls_tight;
+			pa_tight.mode = ExecMode::PrefillAccel;
+			pa_tight.prefill_gpu = GpuChoice::Metal;
+			pa_tight.decode_gpu = GpuChoice::Hip;
+			pa_tight.hip_vram_budget_gb = 3.0f;
+			pa_tight.context_len = 8192u;
+			pa_tight.max_batch_size = 4u;
+			if (solve_fit(pa_tight).fits)
+				fail("plan_model_fit tight prefill-accel expected full 4x8k decode "
+				     "to reject");
+			uint32_t pa_pool = 0u;
+			const FitPlan pa_live = solve_live_fit(pa_tight, &pa_pool);
+			if (!pa_live.fits || pa_pool < 8192u || pa_pool >= 4u * 8192u)
+				fail("plan_live_explicit_fit prefill-accel expected reduced pool "
+				     "fit");
+		}
+
+		std::printf("[PASS] multi-slot VRAM scaling (fwd=%u/%u/%u rev=%u/%u/%u exp=%u "
+		            "live_pool=%u)\n",
+		            sp_b1, sp_b4, sp_b8, rev_b1, rev_b4, rev_b8, exp_b1, live_pool_4);
 
 		/* Stage 2b.4: paged F16 / Q8_0 / Q4_0 + --kv-pool-tokens auto-placement sanity */
 		{

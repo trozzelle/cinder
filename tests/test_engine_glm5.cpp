@@ -3890,9 +3890,6 @@ uint32_t hip_layers_of(const SizingModel &sm, EngineOptions o, bool hip_first)
 	o.mode       = ExecMode::LayerSplit;
 	o.first_gpu  = hip_first ? GpuChoice::Hip : GpuChoice::Metal;
 	o.second_gpu = hip_first ? GpuChoice::Metal : GpuChoice::Hip;
-	o.calibrated.hip_active = true;
-	if (o.calibrated.hip_split_ratio <= 0.0f)
-		o.calibrated.hip_split_ratio = 0.35f;
 	const FitPlan plan = glm5_fit_plan(sm, o);
 	if (!plan.fits)
 		return 0u;
@@ -3976,8 +3973,6 @@ void test_engine_placement_and_kv_validation()
 		o.first_gpu          = GpuChoice::Metal;
 		o.second_gpu         = GpuChoice::Hip;
 		o.hip_vram_budget_gb = 28.0f;
-		o.calibrated.hip_active = true;
-		o.calibrated.hip_split_ratio = 0.35f;
 		const FitPlan p_hip = glm5_fit_plan(sm, o);
 		const uint32_t hip_worker = static_cast<uint32_t>(
 			std::lround(static_cast<double>(p_hip.expert_ratio) * sm.cfg.n_experts));

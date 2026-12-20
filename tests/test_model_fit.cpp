@@ -2706,7 +2706,7 @@ void test_spec_verify_rows_matmul_path_and_tight_split_cache_auto_ctx()
 
 void test_routed_expert_suffixes_and_token_embd_layer_split()
 {
-	/* (a) All 12 routed-expert suffixes (including ffn_latent_{down,up}) are recognized. */
+	/* (a) Sliceable routed-expert suffixes vs replicated latent-MoE suffixes. */
 	{
 		ModelConfig cfg{};
 		cfg.arch = ArchKind::Qwen35Moe;
@@ -2722,20 +2722,22 @@ void test_routed_expert_suffixes_and_token_embd_layer_split()
 		cfg.max_seq_len = 8192u;
 		cfg.layer_kinds.assign(2u, LayerKind::FullAttention);
 
-		static constexpr const char *kRoutedSuffixes[12] = {
-			".ffn_gate_exps.weight",    ".ffn_up_exps.weight",
-			".ffn_gate_up_exps.weight", ".ffn_down_exps.weight",
-			".ffn_gate_exps.bias",      ".ffn_up_exps.bias",
-			".ffn_gate_up_exps.bias",   ".ffn_down_exps.bias",
-			".ffn_latent_down.weight",  ".ffn_latent_down.bias",
-			".ffn_latent_up.weight",    ".ffn_latent_up.bias",
+		static constexpr const char *kRoutedSuffixes[8] = {
+			".ffn_gate_exps.weight",  ".ffn_up_exps.weight", ".ffn_gate_up_exps.weight",
+			".ffn_down_exps.weight",  ".ffn_gate_exps.bias", ".ffn_up_exps.bias",
+			".ffn_gate_up_exps.bias", ".ffn_down_exps.bias",
+		};
+		static constexpr const char *kRepLatentSuffixes[3] = {
+			".ffn_latent_down.weight",
+			".ffn_latent_down.bias",
+			".ffn_latent_up.weight",
 		};
 		FakeStore store;
 		store.add("token_embd.weight", 64ull * kMiB);
 		store.add("output.weight", 64ull * kMiB);
 		uint64_t expected_l0 = 0u;
 		uint64_t expected_l1 = 0u;
-		for (size_t i = 0u; i < 12u; ++i) {
+		for (size_t i = 0u; i < 8u; ++i) {
 			const uint64_t b0 = (static_cast<uint64_t>(i) + 1ull) * kMiB;
 			const uint64_t b1 = (static_cast<uint64_t>(i) + 13ull) * kMiB;
 			store.add(std::string("blk.0") + kRoutedSuffixes[i], b0);
@@ -2743,7 +2745,19 @@ void test_routed_expert_suffixes_and_token_embd_layer_split()
 			expected_l0 += b0;
 			expected_l1 += b1;
 		}
-		/* Non-routed tensors and out-of-range MTP layers must not enter routed_expert_bytes. */
+		uint64_t expected_rep0 = 0u;
+		uint64_t expected_rep1 = 0u;
+		for (size_t i = 0u; i < 3u; ++i) {
+			const uint64_t b0 = (static_cast<uint64_t>(i) + 9ull) * kMiB;
+			const uint64_t b1 = (static_cast<uint64_t>(i) + 21ull) * kMiB;
+			store.add(std::string("blk.0") + kRepLatentSuffixes[i], b0);
+			store.add(std::string("blk.1") + kRepLatentSuffixes[i], b1);
+			expected_rep0 += b0;
+			expected_rep1 += b1;
+		}
+		store.add("blk.0.ffn_latent_up.bias", 5ull * kMiB);
+		store.add("blk.1.ffn_latent_up.bias", 6ull * kMiB);
+		/* Non-routed tensors and out-of-range MTP layers must not enter routed or replicated totals. */
 		store.add("blk.0.attn_q.weight", 16ull * kMiB);
 		store.add("blk.0.ffn_gate_shexp.weight", 32ull * kMiB);
 		store.add("blk.2.ffn_latent_down.weight", 128ull * kMiB);
@@ -2755,18 +2769,23 @@ void test_routed_expert_suffixes_and_token_embd_layer_split()
 		assert(fp.routed_expert_bytes == expected_l0 + expected_l1);
 		assert(fit_routed_expert_bytes_in_layers(fp, 0u, 1u) == expected_l0);
 		assert(fit_routed_expert_bytes_in_layers(fp, 1u, 2u) == expected_l1);
+		assert(fp.replicated_latent_bytes == expected_rep0 + expected_rep1);
+		assert(fit_replicated_latent_bytes_in_layers(fp, 0u, 1u) == expected_rep0);
+		assert(fit_replicated_latent_bytes_in_layers(fp, 1u, 2u) == expected_rep1);
 
-		/* Latent-MoE suffixes alone are sufficient to account routed expert bytes. */
+		/* Latent-MoE matrices alone are replicated trunk weights, not sliceable routed experts. */
 		FakeStore latent_store;
 		latent_store.add("token_embd.weight", 32ull * kMiB);
 		latent_store.add("blk.0.ffn_latent_down.weight", 40ull * kMiB);
 		latent_store.add("blk.0.ffn_latent_down.bias", 1ull * kMiB);
 		latent_store.add("blk.0.ffn_latent_up.weight", 40ull * kMiB);
-		latent_store.add("blk.0.ffn_latent_up.bias", 1ull * kMiB);
+		latent_store.add("blk.0.ffn_latent_up.bias", 2ull * kMiB);
 		ModelFootprint latent_fp{};
 		assert(inspect_model_footprint_store(latent_store, cfg, KvCacheType::F16,
 		                                     KvCacheType::F16, latent_fp) == 0);
-		assert(latent_fp.routed_expert_bytes == 82ull * kMiB);
+		assert(latent_fp.routed_expert_bytes == 0u);
+		assert(latent_fp.replicated_latent_bytes == 81ull * kMiB);
+		assert(latent_fp.shared_trunk_bytes == 32ull * kMiB + 83ull * kMiB);
 	}
 
 	/* (b) LayerSplit charges exact fp.token_embd_bytes instead of non_layer_bytes / 2u. */
@@ -2896,6 +2915,197 @@ void test_routed_expert_suffixes_and_token_embd_layer_split()
 	            "layer-split split_layer=0 fit\n");
 }
 
+void test_replicated_latent_moe_expert_split_and_sym_layer_cap()
+{
+	/* 1. 50/50 ExpertSplit charges full replicated latent matrices to BOTH GPUs,
+	 *    primary-only ffn_latent_up.bias to primary only, and slices routed experts 50/50. */
+	{
+		ModelConfig cfg{};
+		cfg.arch = ArchKind::Qwen35Moe;
+		cfg.n_layers = 2u;
+		cfg.n_experts = 8u;
+		cfg.n_experts_used = 2u;
+		cfg.moe_latent_size = 256u;
+		cfg.d_model = 1024u;
+		cfg.d_ff = 2048u;
+		cfg.d_ff_expert = 1024u;
+		cfg.n_heads = 8u;
+		cfg.n_kv_heads = 2u;
+		cfg.head_dim = 128u;
+		cfg.max_seq_len = 8192u;
+		cfg.layer_kinds.assign(2u, LayerKind::FullAttention);
+
+		const uint64_t emb_b = 64ull * kMiB;
+		const uint64_t head_b = 64ull * kMiB;
+		const uint64_t attn_b = 128ull * kMiB;     /* per layer */
+		const uint64_t lat_down_w = 500ull * kMiB; /* per layer */
+		const uint64_t lat_down_b = 4ull * kMiB;   /* per layer */
+		const uint64_t lat_up_w = 500ull * kMiB;   /* per layer */
+		const uint64_t lat_up_b = 16ull * kMiB;    /* per layer, primary-only */
+		const uint64_t routed_per_layer = 2ull * kGiB;
+
+		FakeStore store;
+		store.add("token_embd.weight", emb_b);
+		store.add("output.weight", head_b);
+		for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+			const std::string pfx = "blk." + std::to_string(l) + ".";
+			store.add(pfx + "attn_q.weight", attn_b);
+			store.add(pfx + "ffn_latent_down.weight", lat_down_w);
+			store.add(pfx + "ffn_latent_down.bias", lat_down_b);
+			store.add(pfx + "ffn_latent_up.weight", lat_up_w);
+			store.add(pfx + "ffn_latent_up.bias", lat_up_b);
+			store.add(pfx + "ffn_gate_up_exps.weight", routed_per_layer / 2u);
+			store.add(pfx + "ffn_down_exps.weight", routed_per_layer / 2u);
+		}
+
+		ModelFootprint fp{};
+		assert(inspect_model_footprint_store(store, cfg, KvCacheType::F16, KvCacheType::F16,
+		                                     fp) == 0);
+		const uint64_t expected_rep =
+			cfg.n_layers * (lat_down_w + lat_down_b + lat_up_w);      /* 2008 MiB */
+		const uint64_t expected_up_bias = cfg.n_layers * lat_up_b;        /* 32 MiB */
+		const uint64_t expected_routed = cfg.n_layers * routed_per_layer; /* 4 GiB */
+		const uint64_t expected_base_trunk =
+			emb_b + head_b + cfg.n_layers * attn_b + expected_up_bias;
+		assert(fp.replicated_latent_bytes == expected_rep);
+		assert(fp.routed_expert_bytes == expected_routed);
+		assert(fp.shared_trunk_bytes == expected_base_trunk + expected_rep);
+
+		/* Reference non-latent footprint (same total trunk/routed, 0 replicated latent) for delta comparison. */
+		ModelFootprint non_latent_fp = fp;
+		non_latent_fp.replicated_latent_bytes = 0u;
+		non_latent_fp.per_layer_replicated_latent_bytes.assign(cfg.n_layers, 0u);
+
+		HardwareProfile hw = make_mac64_r9700(true);
+		hw.metal_working_set_bytes = 64ull * kGiB;
+
+		FitRequest req{};
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::ExpertSplit;
+		req.has_first_gpu = true;
+		req.first_gpu = GpuChoice::Metal;
+		req.has_second_gpu = true;
+		req.second_gpu = GpuChoice::Hip;
+		req.expert_ratio = 0.5f;
+		req.requested_context_len = 512u;
+		req.max_batch_size = 1u;
+
+		const FitPlan lat_plan = plan_model_fit(fp, hw, req);
+		const FitPlan non_lat_plan = plan_model_fit(non_latent_fp, hw, req);
+		assert(lat_plan.fits && non_lat_plan.fits);
+		assert(lat_plan.chosen_mode == FitExecMode::ExpertSplit);
+		assert(lat_plan.expert_ratio == 0.5f);
+		/* Primary Metal bytes include full trunk (including replicated latent + latent_up.bias) + 50% routed experts. */
+		assert(lat_plan.metal_bytes == non_lat_plan.metal_bytes);
+		assert(lat_plan.metal_bytes >= fp.shared_trunk_bytes + fp.routed_expert_bytes / 2u);
+		/* Worker HIP bytes charge full replicated latent weights in addition to 50% routed experts + overhead. */
+		assert(lat_plan.hip_bytes == non_lat_plan.hip_bytes + expected_rep);
+		assert(lat_plan.hip_bytes >= expected_rep + fp.routed_expert_bytes / 2u);
+
+		/* Tight HIP worker budget that fits 50% routed experts alone (2 GiB) + overhead,
+		 * but NOT + replicated latent (2008 MiB), must reject 50/50 ExpertSplit. */
+		HardwareProfile tight_hw = hw;
+		req.hip_vram_budget_gb =
+			3.5f; /* * 0.90 = 3.15 GB (< ~4.15 GiB needed with replicated latent, > ~2.15 GiB without) */
+		assert(plan_model_fit(non_latent_fp, tight_hw, req).fits);
+		assert(!plan_model_fit(fp, tight_hw, req).fits);
+	}
+
+	/* 2. Symmetric LayerSplit metal_max_buffer_bytes cap applies to BOTH Metal and HIP sides. */
+	{
+		ModelConfig cfg{};
+		cfg.arch = ArchKind::Qwen3;
+		cfg.n_layers = 4u;
+		cfg.d_model = 1024u;
+		cfg.d_ff = 2048u;
+		cfg.n_heads = 32u;
+		cfg.n_kv_heads = 32u;
+		cfg.head_dim = 256u;
+		cfg.max_seq_len = 8192u;
+		cfg.layer_kinds.assign(4u, LayerKind::FullAttention);
+
+		FakeStore store;
+		store.add("token_embd.weight", 32ull * kMiB);
+		store.add("output.weight", 32ull * kMiB);
+		for (uint32_t l = 0u; l < cfg.n_layers; ++l)
+			store.add("blk." + std::to_string(l) + ".attn_q.weight", 64ull * kMiB);
+
+		ModelFootprint fp{};
+		assert(inspect_model_footprint_store(store, cfg, KvCacheType::F16, KvCacheType::F16,
+		                                     fp) == 0);
+		/* 32 kv heads * 256 * 2 B = 16 KiB per K or V plane/token; 16-tok block = 256 KiB.
+		 * max_buffer_bytes = 256 KiB * 64 blocks = 16 MiB -> caps pool_tokens to 1024 tokens! */
+		HardwareProfile hw = make_mac64_r9700(true);
+		hw.metal_working_set_bytes = 64ull * kGiB;
+		hw.metal_max_buffer_bytes = 16ull * 1024ull * 1024ull;
+
+		FitRequest req{};
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::LayerSplit;
+		req.has_first_gpu = true;
+		req.first_gpu = GpuChoice::Metal;
+		req.has_second_gpu = true;
+		req.second_gpu = GpuChoice::Hip;
+		req.split_layer = 2u;
+		req.requested_context_len = 8192u;
+		req.max_batch_size = 4u;
+		req.kv_pool_tokens = 32768u; /* uncapped = 2 GiB KV; capped = 64 MiB KV */
+		/* Budget (1.0 GB * 0.9 = 900 MB) fits capped 1024 pool (~284 MiB) but NOT uncapped 32768 pool (> 2 GiB). */
+		req.hip_vram_budget_gb = 1.0f;
+
+		const FitPlan capped_plan = plan_model_fit(fp, hw, req);
+		assert(capped_plan.fits && capped_plan.chosen_mode == FitExecMode::LayerSplit);
+		HardwareProfile uncapped_hw = hw;
+		uncapped_hw.metal_max_buffer_bytes = 0u;
+		assert(!plan_model_fit(fp, uncapped_hw, req).fits);
+
+		/* Shared helper parity with scheduler clamp_kv_pool_tokens_for_max_buffer(). */
+		bool clamped = false;
+		uint64_t cap = 0u;
+		assert(clamp_kv_pool_tokens_for_max_buffer(cfg, KvCacheType::F16, KvCacheType::F16,
+		                                           32768u, hw.metal_max_buffer_bytes,
+		                                           &clamped, &cap) == 1024u);
+		assert(clamped && cap == 1024u);
+	}
+
+	/* 3. Uncalibrated explicit 0.35 default vs auto policy behavior preserved separately. */
+	{
+		ModelFootprint moe = make_moe(4u, 28u, 32u, 16u);
+		HardwareProfile hw = make_mac64_r9700(true);
+		hw.metal_working_set_bytes = 64ull * kGiB;
+
+		FitRequest exp_req{};
+		exp_req.mode_explicit = true;
+		exp_req.explicit_mode = FitExecMode::ExpertSplit;
+		exp_req.has_first_gpu = true;
+		exp_req.first_gpu = GpuChoice::Metal;
+		exp_req.has_second_gpu = true;
+		exp_req.second_gpu = GpuChoice::Hip;
+		exp_req.requested_context_len = 512u;
+		exp_req.max_batch_size = 1u;
+		const FitPlan exp_plan = plan_model_fit(moe, hw, exp_req);
+		assert(exp_plan.fits);
+		/* Uncalibrated explicit ExpertSplit targets 0.35 -> round(0.35 * 16) = 6/16 = 0.375. */
+		assert(std::lround(exp_plan.expert_ratio * 16.0f) == 6);
+
+		/* Auto policy with tight Metal + ample HIP still offloads cap_ratio (> 0.35) to HIP. */
+		HardwareProfile tight_metal_hw = hw;
+		tight_metal_hw.metal_working_set_bytes =
+			16ull * kGiB; /* 14.4 GiB usable: trunk 4G + <=10G experts */
+		FitRequest auto_req{};
+		auto_req.mode_explicit = false;
+		auto_req.policy = AutoPolicy::HipFirst;
+		auto_req.requested_context_len = 512u;
+		auto_req.max_batch_size = 1u;
+		const FitPlan auto_plan = plan_model_fit(moe, tight_metal_hw, auto_req);
+		assert(auto_plan.fits && auto_plan.chosen_mode == FitExecMode::ExpertSplit);
+		assert(auto_plan.expert_ratio > 0.60f);
+	}
+
+	std::printf("  [PASS] replicated latent ExpertSplit, symmetric LayerSplit buffer cap, and "
+	            "uncalibrated 0.35 defaults\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2920,6 +3130,7 @@ int main()
 	test_auto_context_qsa_dsa_small_kv_pool_tokens();
 	test_spec_verify_rows_matmul_path_and_tight_split_cache_auto_ctx();
 	test_routed_expert_suffixes_and_token_embd_layer_split();
+	test_replicated_latent_moe_expert_split_and_sym_layer_cap();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

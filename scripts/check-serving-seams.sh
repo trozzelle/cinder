@@ -539,7 +539,7 @@ def check_option_schema_dups(
     gpu_cast_pat = re.compile(r"\bstatic_cast\s*<\s*(?:cinder::)?(?:Fit)?GpuChoice\s*>")
 
     files: list[pathlib.Path] = []
-    for d in (root / "engine", root / "src/cli"):
+    for d in (root / "engine", root / "src/cli", root / "tests"):
         if not d.is_dir():
             continue
         for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
@@ -762,6 +762,10 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "static_cast<GpuChoice>" in errs[0], errs
     errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "auto g = static_cast<FitGpuChoice>(x);\n"))
     assert len(errs) == 2 and "static_cast<GpuChoice>" in errs[1], errs
+    errs = check_all(with_file("tests/test_engine_options_roundtrip.cpp", "using G = FitGpuChoice;\n"))
+    assert len(errs) == 1 and "FitGpuChoice" in errs[0], errs
+    errs = check_all(with_file("tests/test_engine_options_roundtrip.cpp", "GpuChoice g = static_cast<GpuChoice>(x);\n"))
+    assert len(errs) == 1 and "static_cast<GpuChoice>" in errs[0], errs
     errs = check_all(
         with_file(
             "engine/scheduler.cpp",

@@ -61,7 +61,6 @@ struct HardwareProfile {
 	uint64_t host_ram_bytes          = 0u;
 	uint64_t metal_working_set_bytes = 0u;
 	uint64_t metal_max_buffer_bytes = 0u;
-	uint32_t grouped_moe_prefill_cap = 0u;
 	bool     hip_available           = false;
 	uint64_t hip_vram_total_bytes    = 0u;
 	uint64_t hip_vram_free_bytes     = 0u;
@@ -136,12 +135,14 @@ struct ModelFootprint {
 	uint64_t              total_weight_bytes       = 0u;
 	uint64_t              shared_trunk_bytes       = 0u;
 	uint64_t              routed_expert_bytes      = 0u;
+	uint64_t replicated_latent_bytes = 0u;
 	uint64_t token_embd_bytes = 0u;
 	uint64_t head_weight_bytes = 0u;
 	bool has_output_weight = false;
 	uint64_t mla_kvb_dense_f16_bytes = 0u;
 	std::vector<uint64_t> per_layer_bytes;
 	std::vector<uint64_t> per_layer_routed_expert_bytes;
+	std::vector<uint64_t> per_layer_replicated_latent_bytes;
 	std::vector<uint64_t> per_layer_mla_kvb_stored_bytes;
 	uint64_t              kv_bytes_per_token       = 0u;
 	uint64_t              recurrent_state_per_slot = 0u;
@@ -196,6 +197,8 @@ int inspect_model_footprint_store(const ModelStore &store,
 /* Weight breakdown helpers backed by a single ModelFootprint inspection (no duplicate store walks). */
 uint64_t fit_routed_expert_bytes_in_layers(const ModelFootprint &fp, uint32_t layer_start,
                                            uint32_t layer_end);
+uint64_t fit_replicated_latent_bytes_in_layers(const ModelFootprint &fp, uint32_t layer_start,
+                                               uint32_t layer_end);
 uint64_t fit_head_weight_bytes(const ModelFootprint &fp, bool has_embed);
 uint64_t fit_layer_weight_bytes(const ModelFootprint &fp, uint32_t layer_idx, GpuChoice gpu);
 
@@ -216,6 +219,15 @@ int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, s
 FitPlan plan_model_fit(const ModelFootprint &fp,
 		       const HardwareProfile &hw,
 		       const FitRequest &req);
+
+/*
+ * Live-engine placement wrapper around plan_model_fit() for explicit LayerSplit, ExpertSplit,
+ * and PrefillAccel launches with automatic KV pool sizing (kv_pool_tokens == 0): tries the
+ * full slots * ctx reservation first, and if that does not fit, solves the largest block-aligned
+ * physical KV pool in [max(ctx, slots * 256), slots * ctx) that fits both devices.
+ */
+FitPlan plan_live_explicit_fit(const ModelFootprint &fp, const HardwareProfile &hw,
+                               const FitRequest &req, uint32_t *out_kv_pool_tokens = nullptr);
 
 /*
  * The FitRequest of one engine launch, shared by DualGpuEngine::init (--mode auto, --context-len auto) and

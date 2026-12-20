@@ -754,8 +754,11 @@ uint64_t estimate_metal_side_bytes(const EngineOptions &opts, const MetalSideSpe
 		const uint64_t exp_b =
 			std::min(lw, fit_routed_expert_bytes_in_layers(fp, l, l + 1u));
 		bytes += static_cast<uint64_t>(static_cast<double>(exp_b) * owned_experts);
-		if (spec.experts_only)
+		if (spec.experts_only) {
+			bytes += std::min((lw > exp_b) ? (lw - exp_b) : 0u,
+			                  fit_replicated_latent_bytes_in_layers(fp, l, l + 1u));
 			continue;
+		}
 		bytes += lw - exp_b;
 		bytes += estimate_layer_state_vram_bytes(cfg, l, ctx_len, spec.hist_slots, spec.n_slots, sized);
 	}
@@ -881,50 +884,18 @@ uint32_t clamp_kv_pool_to_buffer_limit(const ModelConfig &cfg,
 				       uint32_t pool_tokens,
 				       uint64_t max_buffer_bytes)
 {
-	if (max_buffer_bytes == 0u)
-		return pool_tokens;
-	uint64_t k_bytes =
-		cfg.uses_mla() ? kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg)) : 0u;
-	uint64_t v_bytes = 0u;
-	if (!cfg.uses_mla()) {
-		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-			if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l) ||
-			    cfg.is_swa_layer(l))
-				continue;
-			const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
-			const uint32_t hd = cfg.head_dim_for_layer(l);
-			k_bytes = std::max(k_bytes, nkvh * kv_row_bytes(opts.kv_type_k, hd));
-			v_bytes = std::max(v_bytes, nkvh * kv_row_bytes(opts.kv_type_v, hd));
-		}
-		if (k_bytes == 0u && v_bytes == 0u) {
-			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-				if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l))
-					continue;
-				const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
-				const uint32_t hd = cfg.head_dim_for_layer(l);
-				k_bytes =
-					std::max(k_bytes, nkvh * kv_row_bytes(opts.kv_type_k, hd));
-				v_bytes =
-					std::max(v_bytes, nkvh * kv_row_bytes(opts.kv_type_v, hd));
-			}
-		}
-		if (k_bytes == 0u && v_bytes == 0u) {
-			k_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
-			          kv_row_bytes(opts.kv_type_k, cfg.head_dim);
-			v_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
-			          kv_row_bytes(opts.kv_type_v, cfg.head_dim);
-		}
+	bool clamped = false;
+	uint64_t cap = 0u;
+	const uint32_t out = clamp_kv_pool_tokens_for_max_buffer(
+		cfg, opts.kv_type_k, opts.kv_type_v, pool_tokens, max_buffer_bytes, &clamped, &cap);
+	if (clamped) {
+		std::fprintf(stderr,
+		             "DualGpuEngine: kv pool limited to %llu tokens (largest KV buffer "
+		             "would exceed the device maxBufferLength of %llu bytes)\n",
+		             static_cast<unsigned long long>(cap),
+		             static_cast<unsigned long long>(max_buffer_bytes));
 	}
-	const uint64_t per_token = std::max<uint64_t>(1u, std::max(k_bytes, v_bytes));
-	const uint64_t blocks = std::max<uint64_t>(1u, max_buffer_bytes / (per_token * kKvBlockSize));
-	const uint64_t cap = blocks * kKvBlockSize;
-	if (pool_tokens <= cap)
-		return pool_tokens;
-	std::fprintf(stderr,
-		     "DualGpuEngine: kv pool limited to %llu tokens (largest KV buffer would exceed the "
-		     "device maxBufferLength of %llu bytes)\n",
-		     static_cast<unsigned long long>(cap), static_cast<unsigned long long>(max_buffer_bytes));
-	return static_cast<uint32_t>(cap);
+	return out;
 }
 
 /* `opts` with its prefill chunk replaced, for sizing the scratch a chunk of that many tokens needs. */
@@ -1222,7 +1193,8 @@ uint32_t clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_tokens)
 int resolve_live_fit_plan(const ModelStore &store, const ModelConfig &cfg,
                           const EngineOptions &opts, const ComputeBackend *primary,
                           const ComputeBackend *secondary, GpuChoice first_gpu,
-                          GpuChoice second_gpu, FitPlan &out_plan, std::string *err)
+                          GpuChoice second_gpu, FitPlan &out_plan, std::string *err,
+                          uint32_t *out_kv_pool_tokens = nullptr)
 {
 	ModelFootprint fp;
 	inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
@@ -1255,24 +1227,10 @@ int resolve_live_fit_plan(const ModelStore &store, const ModelConfig &cfg,
 	const uint64_t hip_vram = std::max(hip_total_vram_bytes(first_gpu, primary),
 	                                   hip_total_vram_bytes(second_gpu, secondary));
 	const bool need_hip = (first_gpu == GpuChoice::Hip || second_gpu == GpuChoice::Hip);
-	uint64_t hip_free = 0u;
-	if (need_hip && hip_vram > 0u) {
-		uint64_t live_tot = 0u;
-		uint64_t live_free = 0u;
-		if (probe_hip_device_vram(opts.hip_lib_path, live_tot, live_free) && live_free > 0u)
-			hip_free = std::min(live_free, hip_vram);
-		else
-			hip_free = hip_vram;
-	}
 	HardwareProfile hw =
-		detect_host_hardware_profile(need_hip, hip_vram, hip_free, 0u, metal_ws);
+		detect_host_hardware_profile(need_hip, hip_vram, hip_vram, 0u, metal_ws);
 	hw.metal_max_buffer_bytes = metal_max_buf;
-	const auto *pri_mc = primary ? primary->moe_cache_capability() : nullptr;
-	const auto *sec_mc = secondary ? secondary->moe_cache_capability() : nullptr;
-	hw.grouped_moe_prefill_cap =
-		std::max(pri_mc ? pri_mc->max_grouped_moe_prefill_tokens() : 0u,
-	                 sec_mc ? sec_mc->max_grouped_moe_prefill_tokens() : 0u);
-	out_plan = plan_model_fit(fp, hw, freq);
+	out_plan = plan_live_explicit_fit(fp, hw, freq, out_kv_pool_tokens);
 	return 0;
 }
 
@@ -2171,7 +2129,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		if (fit_request_needs_hip(freq))
 			hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total, hip_free);
 		const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
-		const FitPlan plan = plan_model_fit(fp, hw, freq);
+		const FitPlan plan = opts_.auto_mode ? plan_model_fit(fp, hw, freq)
+		                                     : plan_live_explicit_fit(fp, hw, freq);
 		if (opts_.auto_mode || plan.fits)
 			fit_reason_ = plan.reason;
 		if (opts_.auto_mode) {
@@ -2377,8 +2336,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
 
 		FitPlan ls_plan;
+		uint32_t ls_pool_tokens = 0u;
 		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
-		                           opts_.first_gpu, opts_.second_gpu, ls_plan, err);
+		                           opts_.first_gpu, opts_.second_gpu, ls_plan, err,
+		                           &ls_pool_tokens);
 		if (rc != 0) {
 			shutdown();
 			return rc;
@@ -2441,12 +2402,14 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		                                                    cfg_.n_layers, cfg_.n_experts);
 		const uint32_t hip_cache_slots =
 			hip_first ? pri_cache_slots : (hip_second ? sec_cache_slots : 0u);
-		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+		uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
 			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len,
 		                                    effective_slots_, hip_owns, hip_l0, hip_l1,
 		                                    hip_first, hip_second, 0u, 0u, hip_cache_slots),
 			metal_buffer_limit);
+		if (ls_pool_tokens > 0u)
+			pool_tokens = std::min(pool_tokens, ls_pool_tokens);
 
 		MetalSideSpec primary_side = full_model_side(*store_, cfg_, effective_slots_, 0u,
 		                                             pool_tokens, pri_cache_slots);
@@ -2573,8 +2536,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.first_gpu, primary_.get()),
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
 		FitPlan es_plan;
+		uint32_t es_pool_tokens = 0u;
 		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
-		                           opts_.first_gpu, opts_.second_gpu, es_plan, err);
+		                           opts_.first_gpu, opts_.second_gpu, es_plan, err,
+		                           &es_pool_tokens);
 		if (rc != 0) {
 			shutdown();
 			return rc;
@@ -2611,13 +2576,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				: resolve_moe_cache_slots_for_slice(*store_, cfg_, opts_, 0u,
 		                                                    cfg_.n_layers,
 		                                                    resolved_hip_experts_);
-		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+		uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
 			resolve_auto_kv_pool_tokens(
 				*store_, cfg_, opts_, opts_.context_len, effective_slots_,
 				opts_.first_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
 				resolved_hip_experts_, 0u, pri_cache_slots),
 			opts_.first_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+		if (es_pool_tokens > 0u)
+			pool_tokens = std::min(pool_tokens, es_pool_tokens);
 
 		MetalSideSpec trunk_side = full_model_side(*store_, cfg_, effective_slots_, 0u,
 		                                           pool_tokens, pri_cache_slots);
@@ -3398,7 +3365,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		                           opts_.prefill_gpu == GpuChoice::Cuda);
 		const bool sec_discrete =
 			(opts_.decode_gpu == GpuChoice::Hip || opts_.decode_gpu == GpuChoice::Cuda);
-		const uint32_t sec_pool_tokens = clamp_kv_pool_to_buffer_limit(
+		uint32_t sec_pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
 			(opts_.kv_pool_tokens > 0u)
 				? opts_.kv_pool_tokens
@@ -3408,12 +3375,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			opts_.decode_gpu == GpuChoice::Metal ? secondary_->max_buffer_length()
 							     : 0u);
 		FitPlan pa_plan;
+		uint32_t pa_pool_tokens = 0u;
 		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
-		                           opts_.prefill_gpu, opts_.decode_gpu, pa_plan, err);
+		                           opts_.prefill_gpu, opts_.decode_gpu, pa_plan, err,
+		                           &pa_pool_tokens);
 		if (rc != 0) {
 			shutdown();
 			return rc;
 		}
+		if (pa_pool_tokens > 0u)
+			sec_pool_tokens = std::min(sec_pool_tokens, pa_pool_tokens);
 		if (!pa_plan.fits) {
 			set_err(err, pa_plan.reason);
 			shutdown();

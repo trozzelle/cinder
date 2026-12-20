@@ -166,6 +166,17 @@ uint64_t estimate_eagle3_drafter_memory_bytes(const Eagle3Config &e3_cfg,
                                               uint32_t prefill_chunk, uint32_t draft_tokens,
                                               uint32_t max_verify_rows);
 
+/*
+ * Maximum physical KV pool tokens whose largest single K or V plane stays within
+ * `max_buffer_bytes` (0 = unbounded); clamp_kv_pool_tokens_for_max_buffer() caps `pool_tokens`.
+ */
+uint32_t kv_pool_max_tokens_for_max_buffer(const ModelConfig &cfg, KvCacheType kv_type_k,
+                                           KvCacheType kv_type_v, uint64_t max_buffer_bytes);
+uint32_t clamp_kv_pool_tokens_for_max_buffer(const ModelConfig &cfg, KvCacheType kv_type_k,
+                                             KvCacheType kv_type_v, uint32_t pool_tokens,
+                                             uint64_t max_buffer_bytes, bool *out_clamped = nullptr,
+                                             uint64_t *out_cap = nullptr);
+
 /* Single-source modality placement truth shared by plan_model_fit and DualGpuEngine::init */
 VisionGpuChoice resolve_vision_gpu(ExecMode mode, VisionGpuChoice requested);
 VisionGpuChoice resolve_audio_vlm_gpu(ExecMode mode, VisionGpuChoice requested);

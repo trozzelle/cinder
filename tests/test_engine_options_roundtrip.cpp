@@ -727,17 +727,17 @@ void test_router_to_child_argv_roundtrip()
 
 		if (tc.plan.chosen_mode == ExecMode::LayerSplit ||
 		    tc.plan.chosen_mode == ExecMode::ExpertSplit) {
-			CHECK(e.first_gpu == static_cast<GpuChoice>(tc.plan.first_gpu));
-			CHECK(e.second_gpu == static_cast<GpuChoice>(tc.plan.second_gpu));
+			CHECK(e.first_gpu == tc.plan.first_gpu);
+			CHECK(e.second_gpu == tc.plan.second_gpu);
 		}
 		if (tc.plan.chosen_mode == ExecMode::PrefillDecode ||
 		    tc.plan.chosen_mode == ExecMode::PrefillAccel) {
-			CHECK(e.prefill_gpu == static_cast<GpuChoice>(tc.plan.first_gpu));
-			CHECK(e.decode_gpu == static_cast<GpuChoice>(tc.plan.second_gpu));
+			CHECK(e.prefill_gpu == tc.plan.first_gpu);
+			CHECK(e.decode_gpu == tc.plan.second_gpu);
 		}
 		if (tc.plan.chosen_mode == ExecMode::Speculative) {
-			CHECK(e.target_gpu == static_cast<GpuChoice>(tc.plan.first_gpu));
-			CHECK(e.draft_gpu == static_cast<GpuChoice>(tc.plan.second_gpu));
+			CHECK(e.target_gpu == tc.plan.first_gpu);
+			CHECK(e.draft_gpu == tc.plan.second_gpu);
 		}
 		if ((tc.plan.chosen_mode == ExecMode::LayerSplit ||
 		     tc.plan.chosen_mode == ExecMode::PrefillAccel) &&
