@@ -2633,6 +2633,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 			                "method not allowed", cors);
 			return;
 		}
+		if (!query_param(req.target, "model").empty()) {
+			handle_observer_child_get(client_fd, cors, req.target, "/v1/status");
+			return;
+		}
 		const RouterConfig cfg        = copy_config();
 		const PoolStatusSnapshot snap = pool_->snapshot();
 
@@ -2710,6 +2714,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 			                "method not allowed", cors);
 			return;
 		}
+		if (!query_param(req.target, "model").empty()) {
+			handle_observer_child_get(client_fd, cors, req.target, "/metrics");
+			return;
+		}
 		const PoolStatusSnapshot snap = pool_->snapshot();
 		std::ostringstream out;
 		out << "# HELP cinder_router_loaded_models Number of loaded/loading models in the "
@@ -2746,6 +2754,24 @@ void CinderRouterServer::handle_connection(int client_fd)
 		    << ((keep_awake_ && keep_awake_->is_active()) ? 1 : 0) << "\n";
 		send_http_response(client_fd, 200, "text/plain; version=0.0.4; charset=utf-8",
 		                   out.str(), cors);
+		return;
+	}
+
+	/* GET /slots?model=<id> (read-only child slot telemetry proxy) */
+	if (req.path == "/slots") {
+		if (req.method != "GET") {
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
+			return;
+		}
+		if (query_param(req.target, "model").empty()) {
+			send_error_json(client_fd, 400, false, "invalid_request_error",
+			                "model_required", "invalid_request_error",
+			                "query parameter 'model' is required", cors);
+			return;
+		}
+		handle_observer_child_get(client_fd, cors, req.target, "/slots");
 		return;
 	}
 
@@ -3609,6 +3635,235 @@ void CinderRouterServer::handle_connection(int client_fd)
 		pool_->set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive),
 		                           acq.lease.generation());
 	}
+}
+
+void CinderRouterServer::handle_observer_child_get(int client_fd,
+                                                   const http::HttpReplyContext &cors,
+                                                   std::string_view req_target,
+                                                   std::string_view child_path)
+{
+	const std::string requested = query_param(req_target, "model");
+	const RouterConfig cfg = copy_config();
+	const RouterModelConfig *m = nullptr;
+	const RouterProfile *prof = nullptr;
+	if (!resolve_router_model_name(cfg, requested, m, prof) || !m) {
+		send_error_json(client_fd, 404, false, "invalid_request_error", "model_not_found",
+		                "not_found_error", "unknown model: " + requested, cors);
+		return;
+	}
+
+	AcquireResult acq = pool_->acquire_observer(m->id);
+	if (!acq.ok()) {
+		int st = 503;
+		const char *openai_type = "server_error";
+		const char *anthropic_type = "overloaded_error";
+		if (acq.error == AcquireError::NotFound) {
+			st = 404;
+			openai_type = "invalid_request_error";
+			anthropic_type = "not_found_error";
+		} else if (acq.error == AcquireError::NotLoaded) {
+			st = 409;
+			openai_type = "invalid_request_error";
+			anthropic_type = "invalid_request_error";
+		}
+		send_error_json(client_fd, st, false, openai_type, acquire_error_name(acq.error),
+		                anthropic_type, acq.message, cors);
+		return;
+	}
+
+	const uint16_t child_port = acq.lease.port();
+	int upstream_fd = connect_loopback_with_timeout(child_port, 2000);
+	auto fail_telemetry = [&](const std::string &why) {
+		send_error_json(client_fd, 502, false, "server_error",
+		                "model_telemetry_unavailable", "api_error", why, cors);
+	};
+	if (upstream_fd < 0) {
+		fail_telemetry("failed to connect to model child for '" + m->id +
+		               "': " + std::strerror(-upstream_fd));
+		return;
+	}
+
+	register_upstream_fd(upstream_fd);
+	struct UpstreamGuard {
+		CinderRouterServer *self;
+		int fd;
+		~UpstreamGuard()
+		{
+			if (fd >= 0) {
+				self->unregister_upstream_fd(fd);
+				::close(fd);
+			}
+		}
+	} up_guard{this, upstream_fd};
+
+	struct timeval tv{};
+	tv.tv_sec = 3;
+	tv.tv_usec = 0;
+	(void)::setsockopt(upstream_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)::setsockopt(upstream_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+	auto remaining_ms = [&]() -> int {
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= deadline)
+			return 0;
+		const auto ms =
+			std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+				.count();
+		return ms <= 0 ? 1 : static_cast<int>(ms);
+	};
+
+	std::ostringstream up_req;
+	up_req << "GET " << child_path << " HTTP/1.1\r\n"
+	       << "Host: 127.0.0.1:" << child_port << "\r\n"
+	       << "Authorization: Bearer " << acq.lease.child_token() << "\r\n"
+	       << "Connection: close\r\n\r\n";
+	const std::string up_req_str = up_req.str();
+	if (!http::send_all_fd(upstream_fd, up_req_str.data(), up_req_str.size(), remaining_ms())) {
+		fail_telemetry("failed to send telemetry request to model child '" + m->id + "'");
+		return;
+	}
+
+	http::HttpResponseHead up_head;
+	std::string leftover;
+	std::string head_err;
+	if (http::read_http_response_head(upstream_fd, leftover, up_head, remaining_ms(), nullptr,
+	                                  &head_err) != 0) {
+		fail_telemetry(head_err.empty()
+		                       ? ("model child telemetry timed out for '" + m->id + "'")
+		                       : head_err);
+		return;
+	}
+
+	constexpr size_t kMaxObserverBodyBytes = 4u * 1024u * 1024u;
+	std::string resp_body;
+	auto poll_read_ready = [&]() -> bool {
+		for (;;) {
+			if (stop_requested_.load(std::memory_order_acquire))
+				return false;
+			const int rem = remaining_ms();
+			if (rem <= 0)
+				return false;
+			pollfd pfd{upstream_fd, POLLIN, 0};
+			const int pr = ::poll(&pfd, 1, rem);
+			if (pr < 0 && errno == EINTR)
+				continue;
+			return pr > 0;
+		}
+	};
+
+	if (up_head.chunked) {
+		http::IncrementalChunkDecoder dec;
+		std::string chunk_err;
+		if (!leftover.empty()) {
+			const auto st =
+				dec.feed(leftover, resp_body, kMaxObserverBodyBytes, &chunk_err);
+			if (st == http::IncrementalChunkDecoder::Status::Error) {
+				fail_telemetry(chunk_err.empty() ? "invalid chunked telemetry body"
+				                                 : chunk_err);
+				return;
+			}
+		}
+		char buf[8192];
+		while (!dec.finished()) {
+			if (!poll_read_ready()) {
+				fail_telemetry(
+					"model child telemetry timed out reading chunked body");
+				return;
+			}
+			const ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
+			if (n < 0) {
+				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				fail_telemetry("error reading chunked telemetry body");
+				return;
+			}
+			if (n == 0) {
+				fail_telemetry(
+					"model child closed connection during chunked telemetry");
+				return;
+			}
+			const auto st = dec.feed(std::string_view(buf, static_cast<size_t>(n)),
+			                         resp_body, kMaxObserverBodyBytes, &chunk_err);
+			if (st == http::IncrementalChunkDecoder::Status::Error) {
+				fail_telemetry(chunk_err.empty() ? "invalid chunked telemetry body"
+				                                 : chunk_err);
+				return;
+			}
+		}
+	} else if (up_head.has_content_length) {
+		if (up_head.content_length > kMaxObserverBodyBytes) {
+			fail_telemetry("model child telemetry response exceeds 4 MiB limit");
+			return;
+		}
+		resp_body.reserve(up_head.content_length);
+		if (!leftover.empty()) {
+			const size_t take = std::min(leftover.size(), up_head.content_length);
+			resp_body.append(leftover.data(), take);
+		}
+		char buf[8192];
+		while (resp_body.size() < up_head.content_length) {
+			if (!poll_read_ready()) {
+				fail_telemetry("model child telemetry timed out reading body");
+				return;
+			}
+			const size_t want =
+				std::min(sizeof(buf), up_head.content_length - resp_body.size());
+			const ssize_t n = ::recv(upstream_fd, buf, want, 0);
+			if (n < 0) {
+				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				fail_telemetry("error reading model child telemetry body");
+				return;
+			}
+			if (n == 0) {
+				fail_telemetry(
+					"model child closed connection before Content-Length");
+				return;
+			}
+			resp_body.append(buf, static_cast<size_t>(n));
+		}
+	} else if (up_head.status_code != 204 && up_head.status_code != 304) {
+		if (leftover.size() > kMaxObserverBodyBytes) {
+			fail_telemetry("model child telemetry response exceeds 4 MiB limit");
+			return;
+		}
+		resp_body = std::move(leftover);
+		char buf[8192];
+		for (;;) {
+			if (!poll_read_ready()) {
+				fail_telemetry("model child telemetry timed out reading body");
+				return;
+			}
+			const ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
+			if (n < 0) {
+				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				fail_telemetry("error reading model child telemetry body");
+				return;
+			}
+			if (n == 0)
+				break;
+			if (resp_body.size() + static_cast<size_t>(n) > kMaxObserverBodyBytes) {
+				fail_telemetry(
+					"model child telemetry response exceeds 4 MiB limit");
+				return;
+			}
+			resp_body.append(buf, static_cast<size_t>(n));
+		}
+	}
+
+	std::string content_type;
+	if (auto it = up_head.headers.find("content-type"); it != up_head.headers.end())
+		content_type = it->second;
+	if (content_type.empty()) {
+		content_type = (child_path == "/metrics") ? "text/plain; charset=utf-8"
+		                                          : "application/json";
+	}
+	const int out_status = (up_head.status_code >= 100 && up_head.status_code <= 599)
+	                               ? up_head.status_code
+	                               : 502;
+	send_http_response(client_fd, out_status, content_type.c_str(), resp_body, cors);
 }
 
 int CinderRouterServer::forward_http_to_child(
