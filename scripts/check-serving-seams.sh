@@ -633,6 +633,349 @@ def check_no_duplicate_auto_isq_ladder(root: pathlib.Path) -> list[str]:
     return errs
 
 
+FLAG_CMP_PAT = re.compile(
+    r'(?:==|!=)\s*"(--[a-z0-9-]+)"'
+    r'|"(--[a-z0-9-]+)"\s*(?:==|!=)'
+    r'|(?:std::)?strcmp\s*\(\s*(?:[^,;()]|\([^()]*\))+\s*,\s*"(--[a-z0-9-]+)"\s*\)'
+    r'|(?:std::)?strcmp\s*\(\s*"(--[a-z0-9-]+)"\s*,\s*(?:[^,;()]|\([^()]*\))+\s*\)'
+    r'|match_flag\s*\([^,]+,\s*"(--[a-z0-9-]+)"'
+    r'|match_value_flag\s*\([^,]+,[^,]+,\s*"(--[a-z0-9-]+)"'
+    r'|match_arg_value\s*\([^,]+,[^,]+,\s*"(--[a-z0-9-]+)"'
+    r'|split_eq\s*\(\s*"(--[a-z0-9-]+)"',
+    re.S,
+)
+
+
+def _strip_cpp_literals(code: str) -> str:
+    """Replace C++ string/char/raw-string literals with spaces while preserving line structure."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "R" and i + 1 < n and code[i + 1] == '"':
+            j = i + 2
+            while j < n and code[j] != "(" and code[j] not in " \t\r\n()\\":
+                j += 1
+            if j < n and code[j] == "(":
+                delim = code[i + 2 : j]
+                end_seq = f"){delim}\""
+                end_pos = code.find(end_seq, j + 1)
+                end_idx = (end_pos + len(end_seq)) if end_pos != -1 else n
+                out.append("".join("\n" if c == "\n" else " " for c in code[i:end_idx]))
+                i = end_idx
+                continue
+        if ch in ('"', "'"):
+            q = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if code[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == q:
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _body_calls_any(body: str, names: tuple[str, ...]) -> bool:
+    clean = _strip_cpp_literals(body)
+    for name in names:
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}\s*\(", clean):
+            return True
+    return False
+
+
+def _split_cpp_init_fields(row: str) -> list[str]:
+    """Split a balanced `{ ... }` C++ initializer row into top-level comma-separated fields."""
+    if not (row.startswith("{") and row.endswith("}")):
+        raise ValueError(f"expected braced initializer row, got: {row[:40]!r}")
+    fields: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_str: str | None = None
+    i = 1
+    n = len(row) - 1
+    while i < n:
+        ch = row[i]
+        if in_str is not None:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(row[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("R", "u", "U", "L"):
+            prev_is_ident = i > 0 and (row[i - 1].isalnum() or row[i - 1] == "_")
+            if not prev_is_ident:
+                rm = RAW_STR_START_RE.match(row, i)
+                if rm:
+                    end_marker = ")" + rm.group(1) + '"'
+                    end_pos = row.find(end_marker, rm.end())
+                    nxt = n if end_pos == -1 else end_pos + len(end_marker)
+                    cur.append(row[i:nxt])
+                    i = nxt
+                    continue
+        if ch.isdigit() and not (i > 0 and (row[i - 1].isalnum() or row[i - 1] == "_")):
+            j = i + 1
+            while j < n and (row[j].isalnum() or row[j] in ("_", "'")):
+                j += 1
+            cur.append(row[i:j])
+            i = j
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in ("{", "("):
+            depth += 1
+            cur.append(ch)
+        elif ch in ("}", ")"):
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced nested delimiter inside kEngineOptionSpecs row")
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            fields.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if in_str is not None or depth != 0:
+        raise ValueError("unterminated string or nested delimiter inside kEngineOptionSpecs row")
+    tail = "".join(cur).strip()
+    if tail:
+        fields.append(tail)
+    return fields
+
+
+def _bound_engine_flags_from_repo(
+    root: pathlib.Path, *, min_cli_exposed: int = 1
+) -> frozenset[str]:
+    opt_cpp = root / "engine/engine_options.cpp"
+    if not opt_cpp.is_file():
+        raise ValueError("missing engine/engine_options.cpp")
+    code = strip_c_comments(opt_cpp.read_text(encoding="utf-8"))
+    decl_m = re.search(r"\bkEngineOptionSpecs\s*\[\s*\]\s*=", code)
+    if not decl_m:
+        raise ValueError("engine/engine_options.cpp: missing kEngineOptionSpecs[] initializer")
+    brace_start = _skip_ws(code, decl_m.end())
+    if brace_start >= len(code) or code[brace_start] != "{":
+        raise ValueError("engine/engine_options.cpp: expected '{' after kEngineOptionSpecs[] =")
+
+    depth = 0
+    in_str: str | None = None
+    rows: list[str] = []
+    row_start: int | None = None
+    i = brace_start
+    n = len(code)
+    end_pos = -1
+
+    while i < n:
+        ch = code[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("R", "u", "U", "L"):
+            prev_is_ident = i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_")
+            if not prev_is_ident:
+                rm = RAW_STR_START_RE.match(code, i)
+                if rm:
+                    end_marker = ")" + rm.group(1) + '"'
+                    raw_end = code.find(end_marker, rm.end())
+                    if raw_end == -1:
+                        raise ValueError("unterminated raw string inside kEngineOptionSpecs[]")
+                    i = raw_end + len(end_marker)
+                    continue
+        if ch.isdigit() and not (i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_")):
+            while i < n and (code[i].isalnum() or code[i] in ("_", "'")):
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+            if depth == 2:
+                row_start = i
+        elif ch == "}":
+            if depth == 2:
+                if row_start is None:
+                    raise ValueError("malformed row inside kEngineOptionSpecs[]")
+                rows.append(code[row_start : i + 1])
+                row_start = None
+            depth -= 1
+            if depth == 0:
+                end_pos = i + 1
+                break
+        i += 1
+
+    if end_pos == -1 or depth != 0 or in_str is not None:
+        raise ValueError("engine/engine_options.cpp: unbalanced braces/strings in kEngineOptionSpecs[]")
+    semi = _skip_ws(code, end_pos)
+    if semi >= n or code[semi] != ";":
+        raise ValueError("engine/engine_options.cpp: expected ';' after kEngineOptionSpecs[]")
+    if not rows:
+        raise ValueError("engine/engine_options.cpp: kEngineOptionSpecs[] parsed zero rows")
+
+    flags: set[str] = set()
+    for idx, row in enumerate(rows):
+        fields = _split_cpp_init_fields(row)
+        if len(fields) < 8:
+            raise ValueError(
+                f"engine/engine_options.cpp: kEngineOptionSpecs[{idx}] has {len(fields)} fields (expected >= 8)"
+            )
+        flag_m = re.fullmatch(r'"(--[a-z0-9-]+)"', fields[0])
+        if not flag_m:
+            raise ValueError(
+                f"engine/engine_options.cpp: kEngineOptionSpecs[{idx}] invalid flag token {fields[0]!r}"
+            )
+        cli_exposed = fields[5]
+        if cli_exposed not in ("true", "false"):
+            raise ValueError(
+                f"engine/engine_options.cpp: kEngineOptionSpecs[{idx}] ({flag_m.group(1)}) invalid cli_exposed {cli_exposed!r}"
+            )
+        help_group = fields[7]
+        if cli_exposed == "true":
+            if help_group == "OptionHelpGroup::ServerOnly":
+                raise ValueError(
+                    f"engine/engine_options.cpp: kEngineOptionSpecs[{idx}] ({flag_m.group(1)}) cannot be both cli_exposed and ServerOnly"
+                )
+            flags.add(flag_m.group(1))
+
+    if len(flags) < min_cli_exposed:
+        raise ValueError(
+            f"engine/engine_options.cpp: extracted {len(flags)} cli_exposed flags, expected >= {min_cli_exposed}"
+        )
+    return frozenset(flags)
+
+
+def _find_fn_bodies(src: str, name: str) -> list[tuple[int, str]]:
+    return [(ln, body) for fn_name, ln, body in extract_fn_defs_with_bodies(src) if fn_name == name]
+
+
+def check_centralized_bound_engine_options(
+    root: pathlib.Path, *, min_cli_exposed: int = 99
+) -> list[str]:
+    errs: list[str] = []
+    try:
+        bound_flags = _bound_engine_flags_from_repo(root, min_cli_exposed=min_cli_exposed)
+    except ValueError as exc:
+        return [f"kEngineOptionSpecs extraction failed: {exc}"]
+
+    cli_h = root / "engine/cli_options.h"
+    if cli_h.is_file():
+        cli_src = cli_h.read_text(encoding="utf-8")
+        cli_code = strip_c_comments(cli_src)
+        try_parse_bodies = _find_fn_bodies(cli_src, "try_parse_engine_flag")
+        if not try_parse_bodies or not any(
+            _body_calls_any(body, ("parse_bound_engine_flag",))
+            for _, body in try_parse_bodies
+        ):
+            errs.append(
+                "engine/cli_options.h: try_parse_engine_flag() body must delegate to parse_bound_engine_flag()"
+            )
+        for m in FLAG_CMP_PAT.finditer(cli_code):
+            flag = next(g for g in m.groups() if g)
+            if flag in bound_flags:
+                ln = cli_code[: m.start()].count("\n") + 1
+                errs.append(
+                    f"engine/cli_options.h:{ln}: ad-hoc bound option branch '{flag}' must live in engine/engine_options.cpp"
+                )
+
+    for rel in ("engine/main.cpp", "engine/serve_main.cpp"):
+        p = root / rel
+        if p.is_file():
+            src = p.read_text(encoding="utf-8")
+            usage_bodies = _find_fn_bodies(src, "print_usage")
+            if not usage_bodies or not any(
+                _body_calls_any(body, ("format_engine_options_usage",))
+                for _, body in usage_bodies
+            ):
+                errs.append(
+                    f"{rel}: print_usage() body must delegate to format_engine_options_usage()"
+                )
+
+    pool_cpp = root / "src/cli/cinder_device_pool.cpp"
+    if pool_cpp.is_file():
+        src = pool_cpp.read_text(encoding="utf-8")
+        build_bodies = _find_fn_bodies(src, "build_child_serve_args")
+        if not build_bodies or not any(
+            _body_calls_any(
+                body,
+                (
+                    "append_bound_engine_argv",
+                    "append_bound_engine_argv_filtered",
+                    "append_bound_engine_flag",
+                ),
+            )
+            for _, body in build_bodies
+        ):
+            errs.append(
+                "src/cli/cinder_device_pool.cpp: build_child_serve_args() body must delegate to append_bound_engine_argv()"
+            )
+        extra_bodies = _find_fn_bodies(src, "parse_extra_args_via_schema")
+        if not extra_bodies or not any(
+            _body_calls_any(
+                body, ("parse_bound_engine_flag", "parse_bound_engine_args_with_arity")
+            )
+            for _, body in extra_bodies
+        ):
+            errs.append(
+                "src/cli/cinder_device_pool.cpp: parse_extra_args_via_schema() body must delegate to parse_bound_engine_flag() / parse_bound_engine_args_with_arity()"
+            )
+
+    files: list[pathlib.Path] = []
+    for d in (root / "engine", root / "src/cli"):
+        if not d.is_dir():
+            continue
+        for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
+            files.extend(d.rglob(ext))
+
+    strict_thresholds = {
+        "engine/serve_main.cpp": 0,
+        "engine/main.cpp": 1,
+        "src/cli/cinder_device_pool.cpp": 1,
+    }
+    for p in sorted(set(files)):
+        rel = p.relative_to(root).as_posix()
+        if rel in ("engine/engine_options.h", "engine/engine_options.cpp", "engine/cli_options.h"):
+            continue
+        code = strip_c_comments(p.read_text(encoding="utf-8"))
+        matched_flags: set[str] = set()
+        for m in FLAG_CMP_PAT.finditer(code):
+            flag = next(g for g in m.groups() if g)
+            if flag in bound_flags:
+                matched_flags.add(flag)
+        threshold = strict_thresholds.get(rel, 6)
+        if len(matched_flags) > threshold:
+            sample = ", ".join(sorted(matched_flags)[:5])
+            errs.append(
+                f"{rel}: ad-hoc bound engine-flag parser chain ({len(matched_flags)} distinct bound flags, e.g. {sample}) "
+                f"exceeds limit ({threshold}); delegate to parse_bound_engine_flag()"
+            )
+
+    return errs
+
+
 def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     for req in ("engine/http_transport.h", "engine/http_transport.cpp", "engine/engine_options.h"):
@@ -644,13 +987,20 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors.extend(
         check_transitive_zero_gpu_headers(
             root,
-            ("engine/engine_options.h", "engine/engine_options.cpp", "engine/http_transport.h", "engine/http_transport.cpp"),
+            (
+                "engine/engine_options.h",
+                "engine/engine_options.cpp",
+                "engine/cli_options.h",
+                "engine/http_transport.h",
+                "engine/http_transport.cpp",
+            ),
         )
     )
     errors.extend(check_option_schema_dups(root))
     errors.extend(check_no_mirrored_router_drafter_sizing(root))
     errors.extend(check_no_duplicate_auto_isq_ladder(root))
     errors.extend(check_no_duplicate_placement_solver(root))
+    errors.extend(check_centralized_bound_engine_options(root))
     return errors
 
 
@@ -662,12 +1012,33 @@ def _write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
 
 
 def run_self_tests() -> None:
+    real_rows_sample = (
+        '#include "engine_options.h"\n'
+        "namespace cinder {\n"
+        "constexpr EngineOptionSpec kEngineOptionSpecs[] = {\n"
+        '    {"--host", OptionValueKind::String, true, "", false, false, "", OptionHelpGroup::ServerOnly, "<addr>", "Listen address (server)"},\n'
+        '    {"--model", OptionValueKind::String, true, "", false, true, "-m", OptionHelpGroup::ModelPlacement, "<path>", "GGUF file or dir (required; alias: -m)", {}, {}, nullptr, nullptr},\n'
+        '    {"--mode", OptionValueKind::Enum, true, "mode", false, true, "", OptionHelpGroup::ModelPlacement, "<mode>", "Execution mode", {}, {}, nullptr, nullptr},\n'
+        '    {"--auto-policy", OptionValueKind::Enum, true, "auto_policy", false, true, "", OptionHelpGroup::ModelPlacement, "<policy>", "Auto placement policy", {}, {}, nullptr, nullptr},\n'
+        '    {"--context-len", OptionValueKind::Int, true, "context_len", false, true, "", OptionHelpGroup::SamplingAndCache, "<N>", "Context len; 0=auto", kU32Pos, {}, nullptr, nullptr},\n'
+        '    {"--kv-type", OptionValueKind::Enum, true, "kv_type", false, true, "", OptionHelpGroup::KvCacheAndSwap, "<type>", "KV cache format", {}, {}, nullptr, nullptr},\n'
+        '    {"--kv-type-k", OptionValueKind::Enum, true, "kv_type_k", false, true, "", OptionHelpGroup::KvCacheAndSwap, "<type>", "Override K format", {}, {}, nullptr, nullptr},\n'
+        '    {"--kv-type-v", OptionValueKind::Enum, true, "kv_type_v", false, true, "", OptionHelpGroup::KvCacheAndSwap, "<type>", "Override V format", {}, {}, nullptr, nullptr},\n'
+        '    {"--split-layer", OptionValueKind::Int, true, "split_layer", false, true, "", OptionHelpGroup::ModelPlacement, "<N>", "Layer split (0 = auto)", kU32Any, {}, nullptr, nullptr},\n'
+        '    {"--expert-ratio", OptionValueKind::Float, true, "expert_ratio", false, true, "", OptionHelpGroup::ModelPlacement, "<float>", "Expert fraction", {}, kUnitClosed, nullptr, nullptr},\n'
+        '    {"--pd-min-prompt-tokens", OptionValueKind::Int, true, "pd_min_prompt_tokens", false, true, "", OptionHelpGroup::ModelPlacement, "<N>", "Short-prompt bypass threshold (default: 256; 0=always)", kU32Any, {}, nullptr, nullptr},\n'
+        '    {"--draft-mode", OptionValueKind::Enum, true, "draft_mode", false, true, "", OptionHelpGroup::Speculative, "<mode>", "Speculative mode", {}, {}, nullptr, nullptr},\n'
+        '    {"--draft-tokens", OptionValueKind::Int, true, "draft_tokens", false, true, "", OptionHelpGroup::Speculative, "<K>", "Draft tokens (default: 4; dflash2: block_size - 1; ngram: 8)", kU32Pos, {}, nullptr, nullptr},\n'
+        "};\n"
+        "}\n"
+    )
     base = {
         "engine/net_socket.h": "#pragma once\n#include <string>\n",
         "engine/http_transport.h": '#pragma once\n#include "net_socket.h"\n',
         "engine/http_transport.cpp": '#include "http_transport.h"\n',
         "engine/kv_block_pool.h": "#pragma once\n#include <cstdint>\n",
         "engine/engine_options.h": '#pragma once\n#include "kv_block_pool.h"\n',
+        "engine/engine_options.cpp": real_rows_sample,
         "engine/model_fit.h": "#pragma once\nusing FitExecMode = ExecMode;\n",
         "engine/server.cpp": '#include "http_transport.h"\nvoid ok() {}\n',
         "engine/scope_server.cpp": (
@@ -676,12 +1047,34 @@ def run_self_tests() -> None:
             "bool is_loopback_origin(std::string_view origin) { return cinder::http::is_loopback_origin(origin); }\n"
             "}\n"
         ),
+        "engine/cli_options.h": (
+            '#pragma once\n#include "engine_options.h"\n'
+            "inline int try_parse_engine_flag(int argc, char **argv, int &i, EngineOptions &opts, EngineCliState &st) {\n"
+            "  bool handled = false; std::string err;\n"
+            "  return parse_bound_engine_flag(argv[i], i, argc, argv, opts, handled, err, &st);\n"
+            "}\n"
+        ),
+        "engine/main.cpp": "void print_usage() { (void)format_engine_options_usage(); }\n",
+        "engine/serve_main.cpp": "void print_usage() { (void)format_engine_options_usage(); }\n",
         "engine/scheduler.cpp": "void ok() {}\n",
         "src/cli/cinder_router.cpp": '#include "http_transport.h"\nvoid ok() {}\n',
-        "src/cli/cinder_device_pool.cpp": "void ok() {}\n",
+        "src/cli/cinder_device_pool.cpp": (
+            "void parse_extra_args_via_schema() { std::string e; (void)parse_bound_engine_args_with_arity(args, opts, &st, e, false); }\n"
+            "std::vector<std::string> build_child_serve_args() { std::vector<std::string> a; append_bound_engine_argv_filtered(opts, def, nullptr, a); return a; }\n"
+        ),
     }
 
-    def check_all(files: dict[str, str]) -> list[str]:
+    with tempfile.TemporaryDirectory() as td:
+        sample_root = pathlib.Path(td)
+        _write_tree(sample_root, base)
+        extracted = _bound_engine_flags_from_repo(sample_root, min_cli_exposed=12)
+        assert "--model" in extracted, extracted
+        assert "--pd-min-prompt-tokens" in extracted, extracted
+        assert "--draft-tokens" in extracted, extracted
+        assert "--host" not in extracted, extracted
+        assert len(extracted) == 12, extracted
+
+    def check_all(files: dict[str, str], min_cli_exposed: int = 1) -> list[str]:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             _write_tree(root, files)
@@ -691,13 +1084,21 @@ def run_self_tests() -> None:
             errs.extend(
                 check_transitive_zero_gpu_headers(
                     root,
-                    ("engine/engine_options.h", "engine/http_transport.h", "engine/http_transport.cpp"),
+                    (
+                        "engine/engine_options.h",
+                        "engine/cli_options.h",
+                        "engine/http_transport.h",
+                        "engine/http_transport.cpp",
+                    ),
                 )
             )
             errs.extend(check_option_schema_dups(root, allowlist=frozenset()))
             errs.extend(check_no_mirrored_router_drafter_sizing(root, allowlist=frozenset()))
             errs.extend(check_no_duplicate_auto_isq_ladder(root))
             errs.extend(check_no_duplicate_placement_solver(root))
+            errs.extend(
+                check_centralized_bound_engine_options(root, min_cli_exposed=min_cli_exposed)
+            )
             return errs
 
     def with_file(rel: str, text: str) -> dict[str, str]:
@@ -756,11 +1157,14 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "FitExecMode" in errs[0], errs
     errs = check_all(with_file("engine/model_fit.h", "using G = FitGpuChoice;\n"))
     assert len(errs) == 1 and "FitGpuChoice" in errs[0], errs
-    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "ExecMode m = static_cast<ExecMode>(x);\n"))
+    def with_pool(extra: str) -> dict[str, str]:
+        return with_file("src/cli/cinder_device_pool.cpp", base["src/cli/cinder_device_pool.cpp"] + extra)
+
+    errs = check_all(with_pool("ExecMode m = static_cast<ExecMode>(x);\n"))
     assert len(errs) == 1 and "static_cast<ExecMode>" in errs[0], errs
-    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "GpuChoice g = static_cast<GpuChoice>(x);\n"))
+    errs = check_all(with_pool("GpuChoice g = static_cast<GpuChoice>(x);\n"))
     assert len(errs) == 1 and "static_cast<GpuChoice>" in errs[0], errs
-    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "auto g = static_cast<FitGpuChoice>(x);\n"))
+    errs = check_all(with_pool("auto g = static_cast<FitGpuChoice>(x);\n"))
     assert len(errs) == 2 and "static_cast<GpuChoice>" in errs[1], errs
     errs = check_all(with_file("tests/test_engine_options_roundtrip.cpp", "using G = FitGpuChoice;\n"))
     assert len(errs) == 1 and "FitGpuChoice" in errs[0], errs
@@ -777,45 +1181,155 @@ def run_self_tests() -> None:
     assert len(errs) == 3 and "resolve_split_layer" in errs[0], errs
 
     # 4. Mirrored router drafter sizing rejected.
-    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "uint64_t estimate_router_dflash2_bytes() { return 0; }\n"))
+    errs = check_all(with_pool("uint64_t estimate_router_dflash2_bytes() { return 0; }\n"))
     assert len(errs) == 1 and "estimate_router_dflash2_bytes" in errs[0], errs
-    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "uint64_t estimate_router_eagle3_bytes() { return 0; }\n"))
+    errs = check_all(with_pool("uint64_t estimate_router_eagle3_bytes() { return 0; }\n"))
     assert len(errs) == 1 and "estimate_router_eagle3_bytes" in errs[0], errs
 
     # 5. Duplicate auto-ISQ ladder rejected outside engine/quant_isq.cpp (allowed inside it).
     assert check_all(with_file("engine/quant_isq.cpp", "static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n")) == []
-    assert check_all(with_file("src/cli/cinder_device_pool.cpp", "std::vector<IsqScheme> chosen;\n")) == []
-    assert check_all(with_file("src/cli/cinder_device_pool.cpp", "std::vector<IsqScheme> empty{};\n")) == []
-    assert check_all(with_file("src/cli/cinder_device_pool.cpp", "IsqScheme empty_arr[4] = {};\n")) == []
+    assert check_all(with_pool("std::vector<IsqScheme> chosen;\n")) == []
+    assert check_all(with_pool("std::vector<IsqScheme> empty{};\n")) == []
+    assert check_all(with_pool("IsqScheme empty_arr[4] = {};\n")) == []
     assert check_all(
-        with_file(
-            "src/cli/cinder_device_pool.cpp",
-            "std::vector<IsqScheme> collect() { IsqScheme s = IsqScheme::Q8_0; return {s}; }\n",
-        )
+        with_pool("std::vector<IsqScheme> collect() { IsqScheme s = IsqScheme::Q8_0; return {s}; }\n")
     ) == []
-    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n"))
+    errs = check_all(with_pool("static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n"))
     assert len(errs) == 1 and "kLadder" in errs[0], errs
     errs = check_all(
-        with_file(
-            "src/cli/cinder_device_pool.cpp",
-            "static constexpr IsqScheme\n    kSchemes[] = {\n    IsqScheme::Q8_0,\n    IsqScheme::Q4_0,\n};\n",
+        with_pool(
+            "static constexpr IsqScheme\n    kSchemes[] = {\n    IsqScheme::Q8_0,\n    IsqScheme::Q4_0,\n};\n"
         )
     )
     assert len(errs) == 1 and "kSchemes" in errs[0], errs
     errs = check_all(
-        with_file(
-            "src/cli/cinder_device_pool.cpp",
-            "constexpr std::array<IsqScheme, 3> kArr = {\n    IsqScheme::Q8_0,\n    IsqScheme::Mlx4,\n    IsqScheme::Q4_0,\n};\n",
+        with_pool(
+            "constexpr std::array<IsqScheme, 3> kArr = {\n    IsqScheme::Q8_0,\n    IsqScheme::Mlx4,\n    IsqScheme::Q4_0,\n};\n"
         )
     )
     assert len(errs) == 1 and "std::array<IsqScheme" in errs[0], errs
     errs = check_all(
         with_file(
             "src/cli/cinder_device_pool.cpp",
-            "void f() { for (auto s : { IsqScheme::Q8_0, IsqScheme::Q4_0 }) (void)s; }\n",
+            base["src/cli/cinder_device_pool.cpp"]
+            + "void f() { for (auto s : { IsqScheme::Q8_0, IsqScheme::Q4_0 }) (void)s; }\n",
         )
     )
     assert len(errs) == 1 and "IsqScheme::Q8_0" in errs[0], errs
+
+    # 6. Centralized bound engine option schema checks + fail-closed extraction + anti-bypass.
+    errs = check_all(with_file("engine/engine_options.cpp", "namespace cinder { int x = 0; }\n"))
+    assert len(errs) == 1 and "kEngineOptionSpecs extraction failed" in errs[0], errs
+    errs = check_all(with_file("engine/engine_options.cpp", "constexpr EngineOptionSpec kEngineOptionSpecs[] = { { \"--model\", \n"))
+    assert len(errs) == 1 and "kEngineOptionSpecs extraction failed" in errs[0], errs
+    errs = check_all(base, min_cli_exposed=99)
+    assert len(errs) == 1 and "expected >= 99" in errs[0], errs
+
+    errs = check_all(with_file("engine/cli_options.h", "void parse() { if (arg == \"--kv-type\") {} }\n"))
+    assert len(errs) == 2 and "try_parse_engine_flag()" in errs[0] and "--kv-type" in errs[1], errs
+    # Whole-file substring outside try_parse_engine_flag must not satisfy delegation.
+    errs = check_all(
+        with_file(
+            "engine/cli_options.h",
+            "void dummy() { (void)parse_bound_engine_flag(nullptr, i, 0, nullptr, o, h, e); }\n"
+            "inline int try_parse_engine_flag(int, char **, int &, EngineOptions &, EngineCliState &) { return 0; }\n",
+        )
+    )
+    assert len(errs) == 1 and "try_parse_engine_flag()" in errs[0], errs
+    # Reversed, strcmp/std::strcmp (including long reversed flag), and multiline comparisons must be caught without backtracking.
+    errs = check_all(
+        with_file(
+            "engine/cli_options.h",
+            base["engine/cli_options.h"]
+            + 'bool chk(const std::string &arg, const char *c) {\n'
+            '  if ("--model" == arg) return true;\n'
+            '  if (std::strcmp(arg.c_str(), "--pd-min-prompt-tokens") == 0) return true;\n'
+            '  if (strcmp("--draft-tokens", c) == 0) return true;\n'
+            '  if (strcmp("--prefix-cache-disk-writes-gb", c) == 0) return true;\n'
+            '  if (arg ==\n'
+            '      "--kv-type") return true;\n'
+            '  return false;\n'
+            '}\n',
+        )
+    )
+    assert len(errs) == 4 and all("ad-hoc bound option branch" in e for e in errs), errs
+    # Also verify a long reversed bound flag matches quickly when present in kEngineOptionSpecs[].
+    long_flag_opts = base["engine/engine_options.cpp"].replace(
+        '"--split-layer"', '"--prefix-cache-disk-writes-gb"'
+    )
+    errs = check_all(
+        {
+            **base,
+            "engine/engine_options.cpp": long_flag_opts,
+            "engine/cli_options.h": base["engine/cli_options.h"]
+            + 'bool chk_long(const char *c) { return strcmp("--prefix-cache-disk-writes-gb", c) == 0; }\n',
+        }
+    )
+    assert len(errs) == 1 and "--prefix-cache-disk-writes-gb" in errs[0], errs
+    # Prefix-polluted identifiers and string-literal-only mentions must not satisfy delegation.
+    errs = check_all(
+        with_file(
+            "engine/cli_options.h",
+            'inline int try_parse_engine_flag(int, char **, int &, EngineOptions &, EngineCliState &) {\n'
+            '  const char *s = "parse_bound_engine_flag("; (void)s;\n'
+            '  return legacy_parse_bound_engine_flag();\n'
+            '}\n',
+        )
+    )
+    assert len(errs) == 1 and "try_parse_engine_flag()" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "engine/main.cpp",
+            'void print_usage() { const char *s = "format_engine_options_usage()"; (void)s; legacy_format_engine_options_usage(); }\n',
+        )
+    )
+    assert len(errs) == 1 and "print_usage()" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/cli/cinder_device_pool.cpp",
+            'void build_child_serve_args() { int append_bound_engine_argv_disabled = 0; (void)append_bound_engine_argv_disabled; const char *s = "append_bound_engine_argv("; (void)s; }\n'
+            'void parse_extra_args_via_schema() { const char *s = "parse_bound_engine_flag("; (void)s; legacy_parse_bound_engine_flag(); }\n',
+        )
+    )
+    assert len(errs) == 2 and "build_child_serve_args()" in errs[0] and "parse_extra_args_via_schema()" in errs[1], errs
+    errs = check_all(with_file("engine/cli_options.h", '#pragma once\n#include "scheduler.h"\nint f() { return parse_bound_engine_flag(); }\n'))
+    assert any("scheduler.h" in e for e in errs), errs
+    errs = check_all(with_file("engine/main.cpp", "void other() { (void)format_engine_options_usage(); }\nvoid print_usage() {}\n"))
+    assert len(errs) == 1 and "print_usage()" in errs[0], errs
+    errs = check_all(with_file("engine/serve_main.cpp", "void other() { (void)format_engine_options_usage(); }\nvoid print_usage() {}\n"))
+    assert len(errs) == 1 and "print_usage()" in errs[0], errs
+    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "void other() { append_bound_engine_argv(); parse_bound_engine_flag(); }\nvoid parse_extra_args_via_schema() {}\nvoid build_child_serve_args() {}\n"))
+    assert len(errs) == 2 and "build_child_serve_args()" in errs[0] and "parse_extra_args_via_schema()" in errs[1], errs
+    # Tightened branch thresholds (serve_main.cpp=0, main.cpp=1, other=6).
+    errs = check_all(
+        with_file(
+            "engine/serve_main.cpp",
+            base["engine/serve_main.cpp"] + 'void f(const std::string &a) { if (a == "--model") {} }\n',
+        )
+    )
+    assert len(errs) == 1 and "exceeds limit (0)" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "engine/main.cpp",
+            base["engine/main.cpp"] + 'void f(const std::string &a) { if (a == "--mode" || a == "--model") {} }\n',
+        )
+    )
+    assert len(errs) == 1 and "exceeds limit (1)" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/cli/cinder_fake.cpp",
+            'void p(const std::string &arg) {\n'
+            '  if (arg == "--mode") {}\n'
+            '  else if (arg == "--auto-policy") {}\n'
+            '  else if (arg == "--context-len") {}\n'
+            '  else if (arg == "--kv-type") {}\n'
+            '  else if (arg == "--kv-type-k") {}\n'
+            '  else if (arg == "--kv-type-v") {}\n'
+            '  else if (arg == "--split-layer") {}\n'
+            '}\n',
+        )
+    )
+    assert len(errs) == 1 and "ad-hoc bound engine-flag parser chain" in errs[0] and "exceeds limit (6)" in errs[0], errs
 
 
 if SELF_TEST:

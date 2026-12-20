@@ -10,6 +10,7 @@
 #include "cli/cinder_paths.h"
 #include "dflash2_model.h"
 #include "eagle3_model.h"
+#include "engine_options.h"
 #include "http_transport.h"
 #include "lora.h"
 #include "model_memory_geometry.h"
@@ -138,60 +139,24 @@ const char *device_names(bool metal, bool hip)
 	return metal && hip ? "metal+hip" : (metal ? "metal" : "hip");
 }
 
-bool parse_fit_gpu_token(std::string_view val, GpuChoice &out)
+void parse_extra_args_via_schema(const std::vector<std::string> &extra_args, EngineOptions &opts,
+                                 EngineCliState &state)
 {
-	if (val == "cpu") {
-		out = GpuChoice::Cpu;
-		return true;
-	}
-	if (val == "metal") {
-		out = GpuChoice::Metal;
-		return true;
-	}
-	if (val == "hip" || val == "r9700") {
-		out = GpuChoice::Hip;
-		return true;
-	}
-	return false;
-}
-
-bool match_arg_value(const std::vector<std::string> &args, size_t &idx, std::string_view flag,
-                     std::string_view &val)
-{
-	if (args[idx] == flag && idx + 1u < args.size()) {
-		val = args[++idx];
-		return true;
-	}
-	return false;
-}
-
-bool parse_positive_u32_token(std::string_view val, uint32_t &out)
-{
-	uint32_t parsed = 0u;
-	if (!parse_option_u32(val, parsed) || parsed == 0u)
-		return false;
-	out = parsed;
-	return true;
+	std::string err;
+	(void)parse_bound_engine_args_with_arity(extra_args, opts, &state, err,
+	                                         /*stop_on_error=*/false);
 }
 
 void parse_router_kv_pool_options(const RouterModelConfig &m, uint32_t &out_kv_pool_tokens,
                                   bool &out_kv_pool_grow)
 {
-	out_kv_pool_tokens = 0u;
-	out_kv_pool_grow = m.kv_pool_grow.value_or(true);
-	const EngineOptionSpec *tok_spec = find_engine_option_spec("--kv-pool-tokens");
-	const EngineOptionSpec *grow_spec = find_engine_option_spec("--kv-pool-grow");
-	const EngineOptionSpec *no_grow_spec = find_engine_option_spec("--no-kv-pool-grow");
-	for (size_t i = 0u; i < m.extra_args.size(); ++i) {
-		std::string_view val;
-		if (tok_spec && match_arg_value(m.extra_args, i, tok_spec->flag, val)) {
-			(void)parse_option_u32(val, out_kv_pool_tokens);
-		} else if (grow_spec && m.extra_args[i] == grow_spec->flag) {
-			out_kv_pool_grow = true;
-		} else if (no_grow_spec && m.extra_args[i] == no_grow_spec->flag) {
-			out_kv_pool_grow = false;
-		}
-	}
+	EngineOptions opts{};
+	opts.kv_pool_tokens = 0u;
+	opts.kv_pool_grow = m.kv_pool_grow.value_or(true);
+	EngineCliState state{};
+	parse_extra_args_via_schema(m.extra_args, opts, state);
+	out_kv_pool_tokens = opts.kv_pool_tokens;
+	out_kv_pool_grow = opts.kv_pool_grow;
 }
 
 struct RouterEffectiveExtraOverrides {
@@ -215,56 +180,38 @@ struct RouterEffectiveExtraOverrides {
  */
 RouterEffectiveExtraOverrides resolve_router_extra_overrides(const RouterModelConfig &m)
 {
-	RouterEffectiveExtraOverrides out{};
+	EngineOptions opts{};
+	EngineCliState state{};
 	if (m.first_gpu.has_value()) {
-		out.target_gpu = *m.first_gpu;
-		out.has_target = true;
+		opts.target_gpu = *m.first_gpu;
+		state.target_gpu_set = true;
 	}
 	if (m.second_gpu.has_value()) {
-		out.draft_gpu = *m.second_gpu;
-		out.has_draft = true;
+		opts.draft_gpu = *m.second_gpu;
+		state.draft_gpu_set = true;
 	}
 	if (m.draft_tokens.has_value()) {
-		out.draft_tokens = *m.draft_tokens;
-		out.has_draft_tokens = true;
+		opts.draft_tokens = *m.draft_tokens;
+		opts.draft_tokens_explicit = true;
 	}
 	if (!m.matmul_path.empty())
-		(void)parse_matmul_path_name(m.matmul_path, out.matmul_path);
+		(void)parse_matmul_path_name(m.matmul_path, opts.matmul_path);
 
-	for (size_t i = 0u; i < m.extra_args.size(); ++i) {
-		std::string_view val;
-		if (match_arg_value(m.extra_args, i, "--target-gpu", val)) {
-			if (parse_fit_gpu_token(val, out.target_gpu))
-				out.has_target = true;
-		} else if (match_arg_value(m.extra_args, i, "--draft-gpu", val)) {
-			if (parse_fit_gpu_token(val, out.draft_gpu))
-				out.has_draft = true;
-		} else if (match_arg_value(m.extra_args, i, "--prefill-chunk", val)) {
-			uint32_t parsed = 0u;
-			bool is_explicit = false;
-			uint32_t auto_cap = 0u;
-			if (parse_prefill_chunk_arg(val, parsed, is_explicit, auto_cap)) {
-				out.prefill_chunk = is_explicit ? parsed : 0u;
-				out.prefill_chunk_auto_cap = is_explicit ? 0u : auto_cap;
-			}
-		} else if (match_arg_value(m.extra_args, i, "--draft-tokens", val)) {
-			uint32_t parsed = 0u;
-			if (parse_positive_u32_token(val, parsed)) {
-				out.draft_tokens = parsed;
-				out.has_draft_tokens = true;
-			}
-		} else if (match_arg_value(m.extra_args, i, "--matmul-path", val)) {
-			(void)parse_matmul_path_name(val, out.matmul_path);
-		} else if (match_arg_value(m.extra_args, i, "--state-format", val)) {
-			(void)parse_live_state_format(val, out.state_format);
-		} else if (m.extra_args[i] == "--no-prompt-copy") {
-			out.prompt_copy = false;
-		} else if (match_arg_value(m.extra_args, i, "--draft-hybrid-agree", val)) {
-			uint32_t unused = 0u;
-			if (parse_option_u32(val, unused))
-				out.hybrid_agree_set = true;
-		}
-	}
+	parse_extra_args_via_schema(m.extra_args, opts, state);
+
+	RouterEffectiveExtraOverrides out{};
+	out.has_target = state.target_gpu_set;
+	out.target_gpu = opts.target_gpu;
+	out.has_draft = state.draft_gpu_set;
+	out.draft_gpu = opts.draft_gpu;
+	out.prefill_chunk = opts.prefill_chunk_explicit ? opts.prefill_chunk : 0u;
+	out.prefill_chunk_auto_cap = opts.prefill_chunk_explicit ? 0u : opts.prefill_chunk_auto_cap;
+	out.has_draft_tokens = opts.draft_tokens_explicit;
+	out.draft_tokens = opts.draft_tokens;
+	out.matmul_path = opts.matmul_path;
+	out.state_format = opts.state_format;
+	out.prompt_copy = opts.hybrid_draft.enable_prompt_copy;
+	out.hybrid_agree_set = state.hybrid_agree_set;
 
 	/* Match engine/cli_options.h: cross-GPU non-External speculation disables hybrid
 	 * prompt-copy unless --draft-hybrid-agree explicitly requests it. */
@@ -1917,6 +1864,68 @@ void DevicePoolManager::shutdown_all()
 
 /* ---- cinder-serve command line --------------------------------------------------------------- */
 
+namespace
+{
+
+template <typename DstT, typename SrcT>
+void set_opt_force(const std::optional<SrcT> &src, DstT &dst, DstT &def, DstT alt)
+{
+	if (!src.has_value())
+		return;
+	dst = static_cast<DstT>(*src);
+	if (dst == def)
+		def = alt;
+}
+
+template <typename T> void set_force(T val, T &dst, T &def, T alt)
+{
+	dst = val;
+	if (dst == def)
+		def = alt;
+}
+
+bool flag_in_list(std::string_view flag, std::span<const std::string_view> list)
+{
+	return std::find(list.begin(), list.end(), flag) != list.end();
+}
+
+bool is_tail_budget_or_cal_spec(const EngineOptionSpec &spec)
+{
+	static constexpr std::string_view kTailFlags[] = {
+		"--hip-vram-budget-gb",
+		"--metal-vram-budget-gb",
+		"--calibration",
+		"--no-calibration",
+	};
+	return flag_in_list(spec.flag, kTailFlags);
+}
+
+bool is_tail_cal_spec(const EngineOptionSpec &spec)
+{
+	static constexpr std::string_view kCalFlags[] = {
+		"--calibration",
+		"--no-calibration",
+	};
+	return flag_in_list(spec.flag, kCalFlags);
+}
+
+bool is_placement_or_model_spec(const EngineOptionSpec &spec)
+{
+	static constexpr std::string_view kPlacementFlags[] = {
+		"--model",           "--mode",          "--first-gpu",   "--second-gpu",
+		"--target-gpu",      "--draft-gpu",     "--split-layer", "--expert-ratio",
+		"--moe-cache-slots", "--moe-cold-tier", "--context-len", "--prefill-chunk",
+	};
+	return flag_in_list(spec.flag, kPlacementFlags);
+}
+
+bool is_mid_engine_spec(const EngineOptionSpec &spec)
+{
+	return !is_placement_or_model_spec(spec) && !is_tail_budget_or_cal_spec(spec);
+}
+
+} /* namespace */
+
 std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, const FitPlan &plan,
                                                 const std::string &port_file,
                                                 const std::string &calibration_path,
@@ -1927,9 +1936,14 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 		a.emplace_back(flag);
 		a.push_back(value);
 	};
+
+	EngineOptions opts{};
+	EngineOptions defaults{};
+	opts.model_path = m.model_path;
+	(void)append_bound_engine_flag("--model", opts, defaults, a);
+
 	/* Wiring into the router: loopback only, ephemeral port published through the port file. The
 	 * API key travels in the environment (CINDER_API_KEY), never on the command line. */
-	add("--model", m.model_path);
 	add("--model-alias", m.id);
 	add("--host", "127.0.0.1");
 	add("--port", "0");
@@ -1938,7 +1952,11 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 	/* The placement the pool budgeted for, spelled out so the child cannot choose another. Split
 	 * settings from the config reach the child only through the plan (the planner honors explicit
 	 * ones), so the launched layout is always the reserved one. */
-	add("--mode", fit_exec_mode_name(plan.chosen_mode));
+	opts.mode = plan.chosen_mode;
+	opts.auto_mode = false;
+	defaults.auto_mode = true;
+	(void)append_bound_engine_flag("--mode", opts, defaults, a);
+
 	const bool layer_split = plan.chosen_mode == FitExecMode::LayerSplit;
 	const bool expert_split = plan.chosen_mode == FitExecMode::ExpertSplit;
 	const bool prefill_decode = plan.chosen_mode == FitExecMode::PrefillDecode;
@@ -1946,36 +1964,64 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 	const bool disagg = prefill_decode || prefill_accel;
 	const bool speculative = plan.chosen_mode == FitExecMode::Speculative;
 	if (layer_split || expert_split) {
-		add("--first-gpu", fit_gpu_choice_name(plan.first_gpu));
-		add("--second-gpu", fit_gpu_choice_name(plan.second_gpu));
+		set_force(plan.first_gpu, opts.first_gpu, defaults.first_gpu,
+		          plan.first_gpu == GpuChoice::Cpu ? GpuChoice::Metal : GpuChoice::Cpu);
+		set_force(plan.second_gpu, opts.second_gpu, defaults.second_gpu,
+		          plan.second_gpu == GpuChoice::Cpu ? GpuChoice::Metal : GpuChoice::Cpu);
+		(void)append_bound_engine_flag("--first-gpu", opts, defaults, a);
+		(void)append_bound_engine_flag("--second-gpu", opts, defaults, a);
 	}
 	if (disagg) {
-		add("--prefill-gpu", fit_gpu_choice_name(plan.first_gpu));
-		add("--decode-gpu", fit_gpu_choice_name(plan.second_gpu));
+		set_force(plan.first_gpu, opts.prefill_gpu, defaults.prefill_gpu,
+		          plan.first_gpu == GpuChoice::Cpu ? GpuChoice::Metal : GpuChoice::Cpu);
+		set_force(plan.second_gpu, opts.decode_gpu, defaults.decode_gpu,
+		          plan.second_gpu == GpuChoice::Cpu ? GpuChoice::Metal : GpuChoice::Cpu);
+		(void)append_bound_engine_flag("--prefill-gpu", opts, defaults, a);
+		(void)append_bound_engine_flag("--decode-gpu", opts, defaults, a);
 	}
 	if (speculative) {
-		add("--target-gpu", fit_gpu_choice_name(plan.first_gpu));
-		add("--draft-gpu", fit_gpu_choice_name(plan.second_gpu));
+		set_force(plan.first_gpu, opts.target_gpu, defaults.target_gpu,
+		          plan.first_gpu == GpuChoice::Cpu ? GpuChoice::Metal : GpuChoice::Cpu);
+		set_force(plan.second_gpu, opts.draft_gpu, defaults.draft_gpu,
+		          plan.second_gpu == GpuChoice::Cpu ? GpuChoice::Metal : GpuChoice::Cpu);
+		(void)append_bound_engine_flag("--target-gpu", opts, defaults, a);
+		(void)append_bound_engine_flag("--draft-gpu", opts, defaults, a);
 	}
-	if ((layer_split || prefill_accel) && plan.split_layer > 0u)
-		add("--split-layer", std::to_string(plan.split_layer));
-	/* The planner's ratio is snapped to whole experts, so the child places exactly that many;
-	 * %.9g round-trips the float. */
-	if (expert_split && plan.expert_ratio > 0.0f)
-		add("--expert-ratio", fmt_double(static_cast<double>(plan.expert_ratio), "%.9g"));
+	if ((layer_split || prefill_accel) && plan.split_layer > 0u) {
+		opts.split_layer = plan.split_layer;
+		(void)append_bound_engine_flag("--split-layer", opts, defaults, a);
+	}
+	if (expert_split && plan.expert_ratio > 0.0f) {
+		opts.expert_ratio = plan.expert_ratio;
+		(void)append_bound_engine_flag("--expert-ratio", opts, defaults, a);
+	}
 	if (plan.moe_cache_enabled && plan.moe_cache_slots > 0u) {
-		add("--moe-cache-slots", std::to_string(plan.moe_cache_slots));
-		if (!m.moe_cold_tier.empty())
-			add("--moe-cold-tier", m.moe_cold_tier);
+		opts.moe_cache_slots = plan.moe_cache_slots;
+		(void)append_bound_engine_flag("--moe-cache-slots", opts, defaults, a);
+		if (!m.moe_cold_tier.empty()) {
+			MoeColdTier tier{};
+			if (parse_moe_cold_tier_name(m.moe_cold_tier, tier)) {
+				set_force(tier, opts.moe_cold_tier, defaults.moe_cold_tier,
+				          tier == MoeColdTier::Auto ? MoeColdTier::Cpu
+				                                    : MoeColdTier::Auto);
+				(void)append_bound_engine_flag("--moe-cold-tier", opts, defaults,
+				                               a);
+			}
+		}
 	}
-	add("--context-len", std::to_string(plan.resolved_context_len));
+	set_force(plan.resolved_context_len, opts.context_len, defaults.context_len,
+	          plan.resolved_context_len == 0u ? 1u : 0u);
+	(void)append_bound_engine_flag("--context-len", opts, defaults, a);
+
 	/* Forward the pool's resolved auto cap for all automatic inputs (including user-supplied
 	 * `--prefill-chunk auto:<N>`, which is stripped from extra_args below so the child cannot
 	 * exceed the router's headroom-bounded reservation). Preserve explicit fixed chunks. */
 	const bool emit_resolved_chunk = (plan.resolved_prefill_chunk > 0u &&
 	                                  resolve_router_extra_overrides(m).prefill_chunk == 0u);
-	if (emit_resolved_chunk)
-		add("--prefill-chunk", "auto:" + std::to_string(plan.resolved_prefill_chunk));
+	if (emit_resolved_chunk) {
+		opts.prefill_chunk_auto_cap = plan.resolved_prefill_chunk;
+		(void)append_bound_engine_flag("--prefill-chunk", opts, defaults, a);
+	}
 
 	if (m.max_batch_size)
 		add("--max-batch-size", std::to_string(*m.max_batch_size));
@@ -1985,107 +2031,129 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 		add("--gpu-watchdog-sec", std::to_string(*m.gpu_watchdog_sec));
 	if (!m.gpu_watchdog_sec || *m.gpu_watchdog_sec > 0u)
 		a.push_back("--gpu-watchdog-exit");
-	if (m.kv_type_k)
-		add("--kv-type-k", kv_cache_type_name(*m.kv_type_k));
-	if (m.kv_type_v)
-		add("--kv-type-v", kv_cache_type_name(*m.kv_type_v));
-	if (m.prefix_cache_mb)
-		add("--prefix-cache-mb", std::to_string(*m.prefix_cache_mb));
-	if (m.prefix_cache_slots)
-		add("--prefix-cache-slots", std::to_string(*m.prefix_cache_slots));
+
+	/* Populate bound EngineOptions from RouterModelConfig (resetting placement fields already handled). */
+	opts = EngineOptions{};
+	defaults = EngineOptions{};
+	set_opt_force(m.kv_type_k, opts.kv_type_k, defaults.kv_type_k, KvCacheType::BF16);
+	set_opt_force(m.kv_type_v, opts.kv_type_v, defaults.kv_type_v, KvCacheType::BF16);
+	set_opt_force(m.prefix_cache_mb, opts.prefix_cache_mb, defaults.prefix_cache_mb, size_t{0});
+	set_opt_force(m.prefix_cache_slots, opts.prefix_cache_slots, defaults.prefix_cache_slots,
+	              0u);
 	if (m.prefix_cache_disk_mb && *m.prefix_cache_disk_mb > 0u) {
-		add("--prefix-cache-disk-mb", std::to_string(*m.prefix_cache_disk_mb));
-		if (!m.prefix_cache_dir.empty())
-			add("--prefix-cache-dir", m.prefix_cache_dir);
-		if (m.prefix_cache_disk_writes_gb)
-			add("--prefix-cache-disk-writes-gb", std::to_string(*m.prefix_cache_disk_writes_gb));
-		if (m.cache_history_spacing)
-			add("--cache-history-spacing", std::to_string(*m.cache_history_spacing));
+		set_opt_force(m.prefix_cache_disk_mb, opts.prefix_cache_disk_mb,
+		              defaults.prefix_cache_disk_mb, size_t{0});
+		opts.prefix_cache_dir = m.prefix_cache_dir;
+		set_opt_force(m.prefix_cache_disk_writes_gb, opts.prefix_cache_disk_writes_gb,
+		              defaults.prefix_cache_disk_writes_gb, 0u);
+		set_opt_force(m.cache_history_spacing, opts.cache_history_spacing,
+		              defaults.cache_history_spacing, 0u);
 	}
-	if (m.kv_pool_grow.has_value())
-		a.push_back(*m.kv_pool_grow ? "--kv-pool-grow" : "--no-kv-pool-grow");
+	if (m.kv_pool_grow.has_value()) {
+		opts.kv_pool_grow = *m.kv_pool_grow;
+		defaults.kv_pool_grow = !*m.kv_pool_grow;
+	}
 	if (m.kv_swap_disk_mb && *m.kv_swap_disk_mb > 0u) {
-		if (m.kv_swap_ram_mb)
-			add("--kv-swap-ram-mb", std::to_string(*m.kv_swap_ram_mb));
-		add("--kv-swap-disk-mb", std::to_string(*m.kv_swap_disk_mb));
-		if (!m.kv_swap_dir.empty())
-			add("--kv-swap-dir", m.kv_swap_dir);
-		if (m.kv_swap_disk_writes_gb)
-			add("--kv-swap-disk-writes-gb", std::to_string(*m.kv_swap_disk_writes_gb));
+		set_opt_force(m.kv_swap_ram_mb, opts.kv_swap_ram_mb, defaults.kv_swap_ram_mb,
+		              size_t{0});
+		set_opt_force(m.kv_swap_disk_mb, opts.kv_swap_disk_mb, defaults.kv_swap_disk_mb,
+		              size_t{0});
+		opts.kv_swap_dir = m.kv_swap_dir;
+		set_opt_force(m.kv_swap_disk_writes_gb, opts.kv_swap_disk_writes_gb,
+		              defaults.kv_swap_disk_writes_gb, 0u);
 	}
-	if (!disagg && m.prefill_gpu)
-		add("--prefill-gpu", fit_gpu_choice_name(*m.prefill_gpu));
-	if (!disagg && m.decode_gpu)
-		add("--decode-gpu", fit_gpu_choice_name(*m.decode_gpu));
-	/* Only forward explicit per-model pd_min_prompt_tokens; when unset, let the child resolve
-	 * both per-model and host-default calibration entries without shadowing them. */
-	if (m.pd_min_prompt_tokens)
-		add("--pd-min-prompt-tokens", std::to_string(*m.pd_min_prompt_tokens));
-	if (!m.draft_model_path.empty())
-		add("--draft-model", m.draft_model_path);
-	if (!m.mtp_model_path.empty())
-		add("--mtp-model", m.mtp_model_path);
-	if (!m.dflash2_model_path.empty())
-		add("--dflash2-model", m.dflash2_model_path);
-	if (!m.eagle3_model_path.empty())
-		add("--eagle3-model", m.eagle3_model_path);
-	if (!m.mmproj_path.empty())
-		add("--mmproj", m.mmproj_path);
-	if (m.vision_gpu == "disabled")
-		a.push_back("--no-vision");
-	else if (!m.vision_gpu.empty())
-		add("--vision-gpu", m.vision_gpu);
+	if (!disagg) {
+		set_opt_force(m.prefill_gpu, opts.prefill_gpu, defaults.prefill_gpu,
+		              m.prefill_gpu && *m.prefill_gpu == GpuChoice::Cpu ? GpuChoice::Metal
+		                                                                : GpuChoice::Cpu);
+		set_opt_force(m.decode_gpu, opts.decode_gpu, defaults.decode_gpu,
+		              m.decode_gpu && *m.decode_gpu == GpuChoice::Cpu ? GpuChoice::Metal
+		                                                              : GpuChoice::Cpu);
+	}
+	if (m.pd_min_prompt_tokens) {
+		opts.pd_min_prompt_tokens = *m.pd_min_prompt_tokens;
+		opts.explicit_flags.pd_min_prompt_tokens_set = true;
+	}
+	opts.draft_model_path = m.draft_model_path;
+	opts.mtp_model_path = m.mtp_model_path;
+	opts.dflash2_model_path = m.dflash2_model_path;
+	opts.eagle3_model_path = m.eagle3_model_path;
+	opts.mmproj_path = m.mmproj_path;
+	if (!m.vision_gpu.empty()) {
+		VisionGpuChoice vc{};
+		if (parse_vision_gpu(m.vision_gpu, vc)) {
+			set_force(vc, opts.vision_gpu, defaults.vision_gpu,
+			          vc == VisionGpuChoice::Auto ? VisionGpuChoice::Cpu
+			                                      : VisionGpuChoice::Auto);
+		}
+	}
 	if (m.allow_image_urls && *m.allow_image_urls)
-		a.push_back("--allow-image-urls");
-	if (m.max_pdf_pages)
-		add("--max-pdf-pages", std::to_string(*m.max_pdf_pages));
-	if (m.pdf_dpi)
-		add("--pdf-dpi", std::to_string(*m.pdf_dpi));
-	if (m.video_fps)
-		add("--video-fps", fmt_double(*m.video_fps, "%.15g"));
-	if (m.max_video_frames)
-		add("--max-video-frames", std::to_string(*m.max_video_frames));
-	if (m.max_video_bytes)
-		add("--max-video-bytes", std::to_string(*m.max_video_bytes));
-	if (m.max_audio_bytes)
-		add("--max-audio-bytes", std::to_string(*m.max_audio_bytes));
-	if (m.max_audio_seconds)
-		add("--max-audio-seconds", std::to_string(*m.max_audio_seconds));
-	if (m.max_tts_chars)
-		add("--max-tts-chars", std::to_string(*m.max_tts_chars));
-	if (m.max_tts_seconds)
-		add("--max-tts-seconds", std::to_string(*m.max_tts_seconds));
-	if (!m.draft_mode.empty())
-		add("--draft-mode", m.draft_mode);
-	if (m.draft_tokens)
-		add("--draft-tokens", std::to_string(*m.draft_tokens));
+		opts.allow_image_urls = true;
+	set_opt_force(m.max_pdf_pages, opts.max_pdf_pages, defaults.max_pdf_pages, 0u);
+	set_opt_force(m.pdf_dpi, opts.pdf_dpi, defaults.pdf_dpi, 0u);
+	set_opt_force(m.video_fps, opts.video_fps, defaults.video_fps, 0.0);
+	set_opt_force(m.max_video_frames, opts.max_video_frames, defaults.max_video_frames, 0u);
+	set_opt_force(m.max_video_bytes, opts.max_video_bytes, defaults.max_video_bytes, size_t{0});
+	set_opt_force(m.max_audio_bytes, opts.max_audio_bytes, defaults.max_audio_bytes, size_t{0});
+	set_opt_force(m.max_audio_seconds, opts.max_audio_seconds, defaults.max_audio_seconds, 0u);
+	set_opt_force(m.max_tts_chars, opts.max_tts_chars, defaults.max_tts_chars, 0u);
+	set_opt_force(m.max_tts_seconds, opts.max_tts_seconds, defaults.max_tts_seconds, 0u);
+	if (!m.draft_mode.empty()) {
+		DraftMode dm{};
+		if (parse_draft_mode_name(m.draft_mode, dm)) {
+			set_force(dm, opts.draft_mode, defaults.draft_mode,
+			          dm == DraftMode::External ? DraftMode::Mtp : DraftMode::External);
+		}
+	}
+	if (m.draft_tokens) {
+		opts.draft_tokens = *m.draft_tokens;
+		opts.draft_tokens_explicit = true;
+	}
 	if (!m.weights.empty() && m.weights != "none")
-		add("--weights", m.weights);
-	for (const std::string &lspec : m.loras)
-		add("--lora", lspec);
-	if (!m.matmul_path.empty())
-		add("--matmul-path", m.matmul_path);
+		(void)parse_isq_option(m.weights, opts.isq);
+	for (const std::string &lspec : m.loras) {
+		LoraSpec sp{};
+		if (parse_lora_spec(lspec, sp, nullptr))
+			opts.loras.push_back(std::move(sp));
+	}
+	if (!m.matmul_path.empty()) {
+		MatmulPath mp{};
+		if (parse_matmul_path_name(m.matmul_path, mp)) {
+			opts.matmul_path = mp;
+			opts.explicit_flags.matmul_path_set = true;
+		}
+	}
+	opts.no_calibration = no_calibration;
+	if (!no_calibration && !calibration_path.empty())
+		opts.calibration_path = calibration_path;
+
+	append_bound_engine_argv_filtered(opts, defaults, is_mid_engine_spec, a);
+
 	if (!m.reasoning_format.empty())
 		add("--reasoning-format", m.reasoning_format);
 	if (m.default_enable_thinking)
 		add("--default-enable-thinking", *m.default_enable_thinking ? "true" : "false");
+
+	/* Emit double VRAM budgets directly without narrowing through float so values like 24.1
+	 * and 1e-50 preserve full double precision and never underflow to 0 (auto sizing). */
 	if (m.hip_vram_budget_gb)
-		add("--hip-vram-budget-gb", fmt_double(*m.hip_vram_budget_gb, "%.15g"));
+		add("--hip-vram-budget-gb", format_option_f64(*m.hip_vram_budget_gb));
 	if (m.metal_vram_budget_gb)
-		add("--metal-vram-budget-gb", fmt_double(*m.metal_vram_budget_gb, "%.15g"));
-	if (no_calibration)
-		a.push_back("--no-calibration");
-	else if (!calibration_path.empty())
-		add("--calibration", calibration_path);
+		add("--metal-vram-budget-gb", format_option_f64(*m.metal_vram_budget_gb));
+
+	append_bound_engine_argv_filtered(opts, defaults, is_tail_cal_spec, a);
+
 	/* The router owns the single keep-awake power assertion; children must not take their own. */
 	a.push_back("--no-keep-awake");
-	for (size_t i = 0u; i < m.extra_args.size(); ++i) {
+	for (size_t i = 0u; i < m.extra_args.size();) {
+		const size_t next_i = next_engine_serve_arg_index(m.extra_args, i);
 		if (emit_resolved_chunk && m.extra_args[i] == "--prefill-chunk") {
-			if (i + 1u < m.extra_args.size())
-				++i;
+			i = next_i;
 			continue;
 		}
-		a.push_back(m.extra_args[i]);
+		for (size_t j = i; j < next_i; ++j)
+			a.push_back(m.extra_args[j]);
+		i = next_i;
 	}
 	return a;
 }

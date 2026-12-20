@@ -1699,6 +1699,24 @@ void test_child_args()
 	isq_m.weights.clear();
 	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "<absent>");
 
+	/* Router double VRAM budgets serialize directly as double (no float narrowing or underflow to 0). */
+	{
+		RouterModelConfig dbl_m;
+		dbl_m.id = "dbl";
+		dbl_m.model_path = "/m";
+		dbl_m.hip_vram_budget_gb = 24.1;
+		dbl_m.metal_vram_budget_gb = 1e-50;
+		const auto dbl_args = build_child_serve_args(dbl_m, single, "/p");
+		CHECK_STR(flag_value(dbl_args, "--hip-vram-budget-gb"), "24.1");
+		CHECK_STR(flag_value(dbl_args, "--metal-vram-budget-gb"), "1e-50");
+
+		dbl_m.hip_vram_budget_gb = 1e-50;
+		dbl_m.metal_vram_budget_gb = 24.1;
+		const auto dbl_args2 = build_child_serve_args(dbl_m, single, "/p");
+		CHECK_STR(flag_value(dbl_args2, "--hip-vram-budget-gb"), "1e-50");
+		CHECK_STR(flag_value(dbl_args2, "--metal-vram-budget-gb"), "24.1");
+	}
+
 	/* The router never leaks the external key or CORS settings to a child and never asks it to
 	 * choose its own placement. */
 	for (const auto &arg : expected_layer) {
@@ -3022,6 +3040,107 @@ void test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq()
 
 		AcquireResult r_large = pool.acquire("kv-large", 2000u);
 		CHECK(!r_large.ok());
+	}
+
+	/* 1b. Arity-aware extra_args walk: server-only flag values like `--scope-dir --chat-template-file`
+	 * must not swallow following engine flags (`--kv-pool-tokens 4096`) or trigger reserved checks. */
+	{
+		ModelFootprint fp = make_footprint(1ull * kGiB, 16u);
+		fp.kv_bytes_per_token = 65536u; /* 64 KiB/tok */
+		fp.runtime_overhead_bytes = 128ull * kMiB;
+
+		FakeCluster c;
+		c.footprints["mem://kv-arity"] = fp;
+		c.hw.hip_available = false;
+		/* Budget: 90% of 1600 MiB = 1440 MiB.
+		 * Weights + overhead = 1152 MiB, leaving 288 MiB for KV.
+		 *  - --kv-pool-tokens 4096 -> 4096 rows = 256 MiB -> 1408 MiB (fits)
+		 *  - omitted (auto, ctx=2048, slots=4) -> 8192 rows = 512 MiB -> 1664 MiB (rejects) */
+		c.hw.metal_working_set_bytes = 1600ull * kMiB;
+
+		RouterModelConfig m;
+		m.id = "scope-arity";
+		m.model = "scope-arity";
+		m.model_path = "mem://kv-arity";
+		m.mode_auto = false;
+		m.mode = FitExecMode::SingleMetal;
+		m.context_len = 2048u;
+		m.max_batch_size = 4u;
+		m.kv_pool_grow = false;
+		m.extra_args = {"--scope-dir", "--chat-template-file", "--kv-pool-tokens", "4096"};
+
+		RouterModelConfig m_no_kv = m;
+		m_no_kv.id = "scope-arity-auto";
+		m_no_kv.extra_args = {"--scope-dir", "--chat-template-file"};
+
+		DevicePoolManager pool(c.ops());
+		init_ok(pool, make_config({m, m_no_kv}));
+
+		AcquireResult r = pool.acquire("scope-arity", 1000u);
+		CHECK(r.ok());
+		CHECK(r.plan.metal_bytes ==
+		      fp.total_weight_bytes + fp.runtime_overhead_bytes + 4096ull * 65536ull);
+		r.lease.release();
+
+		AcquireResult r_no_kv = pool.acquire("scope-arity-auto", 1500u);
+		CHECK(!r_no_kv.ok());
+
+		/* Also verify build_child_serve_args preserves `--scope-dir --prefill-chunk` when
+		 * emitting resolved auto prefill chunk. */
+		RouterModelConfig m_pref = m;
+		m_pref.extra_args = {"--scope-dir", "--prefill-chunk", "--kv-pool-tokens", "4096"};
+		FitPlan chunk_plan = r.plan;
+		chunk_plan.resolved_prefill_chunk = 128u;
+		const std::vector<std::string> child_args =
+			build_child_serve_args(m_pref, chunk_plan, "/tmp/p.port", "", true);
+		bool saw_scope_pair = false;
+		for (size_t i = 0u; i + 1u < child_args.size(); ++i) {
+			if (child_args[i] == "--scope-dir" &&
+			    child_args[i + 1u] == "--prefill-chunk") {
+				saw_scope_pair = true;
+			}
+		}
+		CHECK(saw_scope_pair);
+
+		/* And router.toml validation accepts `--scope-dir` followed by a flag-shaped directory name. */
+		char tmpl[] = "/tmp/cinder_pool_arity_XXXXXX";
+		const char *td = ::mkdtemp(tmpl);
+		CHECK(td != nullptr);
+		const std::string root(td);
+		const std::string models_dir = root + "/models";
+		const std::string model_file = root + "/m.gguf";
+		const std::string toml_path = root + "/router.toml";
+		CHECK(::mkdir(models_dir.c_str(), 0755) == 0);
+		{
+			std::ofstream mf(model_file, std::ios::binary | std::ios::trunc);
+			mf << "gguf";
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_file
+			   << "\"\nextra_args = [\"--scope-dir\", \"--chat-template-file\", "
+			      "\"--kv-pool-tokens\", \"4096\"]\n";
+		}
+		RouterConfig rcfg;
+		std::string err;
+		CHECK(load_router_config(toml_path, models_dir, false, rcfg, &err) == 0);
+		CHECK(rcfg.models.size() == 1u);
+		CHECK((rcfg.models[0].extra_args ==
+		       std::vector<std::string>{"--scope-dir", "--chat-template-file",
+		                                "--kv-pool-tokens", "4096"}));
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_file
+			   << "\"\nextra_args = [\"--scope-dir\", \"--host\", "
+			      "\"--kv-pool-tokens\", \"4096\"]\n";
+		}
+		CHECK(load_router_config(toml_path, models_dir, false, rcfg, &err) == 0);
+
+		const std::string rm_cmd = "rm -rf '" + root + "'";
+		const int rm_rc = std::system(rm_cmd.c_str());
+		(void)rm_rc;
 	}
 
 	/* 2. Auto-ISQ precision selection respects --kv-pool-tokens and --no-kv-pool-grow. */
