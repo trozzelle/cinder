@@ -962,6 +962,51 @@ void test_moe_3d_and_stacked_experts()
 	              awq_gptq_has_g_idx(tv_gexp->bundle.format_flags),
 	      "stacked experts must preserve g_idx across mixed sequential/permuted experts");
 
+	/* Per-expert materialize_expert_slice must match the full-bundle planes for both
+	 * sequential (synthesized g_idx) and permuted experts. */
+	{
+		std::vector<std::vector<uint8_t>> full_psc;
+		WeightBundle full_wb{};
+		CHECK(s_q->materialize_bundle(*tv_gexp, full_psc, full_wb, &err) == 0, err.c_str());
+		CHECK(full_wb.materialized && full_wb.n_planes == tv_gexp->bundle.n_planes &&
+		              awq_gptq_has_g_idx(full_wb.format_flags),
+		      "full stacked GPTQ bundle must materialize all planes including g_idx");
+
+		for (uint32_t e = 0u; e < E; e++) {
+			std::vector<std::vector<uint8_t>> slice_psc;
+			WeightBundle slice_wb{};
+			CHECK(s_q->materialize_expert_slice(*tv_gexp, e, slice_psc, slice_wb,
+			                                    &err) == 0,
+			      err.c_str());
+			CHECK(slice_wb.materialized && slice_wb.format == full_wb.format &&
+			              slice_wb.n_planes == full_wb.n_planes &&
+			              slice_wb.bits == full_wb.bits &&
+			              slice_wb.group_size == full_wb.group_size &&
+			              slice_wb.format_flags == full_wb.format_flags,
+			      "expert slice metadata must match full stacked GPTQ bundle");
+			for (uint32_t p = 0u; p < full_wb.n_planes; p++) {
+				const uint64_t stride = full_wb.planes[p].expert_stride;
+				CHECK(stride > 0u && full_wb.planes[p].nbytes == stride * E &&
+				              slice_wb.planes[p].nbytes == stride &&
+				              slice_wb.planes[p].expert_stride == stride &&
+				              slice_wb.planes[p].dtype == full_wb.planes[p].dtype &&
+				              slice_wb.planes[p].layout == full_wb.planes[p].layout,
+				      "expert slice plane layout/size must match full bundle "
+				      "stride");
+				CHECK(std::memcmp(slice_wb.planes[p].data,
+				                  full_wb.planes[p].data +
+				                          static_cast<size_t>(e) * stride,
+				                  stride) == 0,
+				      "expert slice plane bytes must match full bundle slice");
+			}
+		}
+
+		std::vector<std::vector<uint8_t>> bad_psc;
+		WeightBundle bad_wb{};
+		CHECK(s_q->materialize_expert_slice(*tv_gexp, E, bad_psc, bad_wb, &err) == -EINVAL,
+		      "out-of-range expert_id must return -EINVAL");
+	}
+
 	ModelConfig cfg_m, cfg_r;
 	CHECK(s_q->parse_model_config(cfg_m, &err) == 0 &&
 	              s_ref->parse_model_config(cfg_r, &err) == 0,

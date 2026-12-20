@@ -782,7 +782,7 @@ protected:
 				rec.view.dims[0] = 4u;
 				rec.view.dims[1] = 2u;
 				rec.view.data = rt.data;
-				rec.view.nbytes = rt.nbytes;
+				rec.view.nbytes = rt.nbytes / 2u;
 				rec.view.bundle.format = WeightFormat::Fp8Block2D;
 				rec.view.bundle.n_planes = 2u;
 				rec.view.bundle.planes[0] = WeightPlane{rt.data,
@@ -997,12 +997,19 @@ void test_safetensors_recipe_store()
 	{
 		const TensorView *tv = store.find_tensor("blk.0.attn_q.weight");
 		assert(tv != nullptr);
-		std::vector<uint8_t> sc;
+		assert(tv->nbytes == 8u);
+		assert(tv->total_nbytes() == 16u);
+
+		std::vector<uint8_t> sc = {0xAAu, 0xBBu, 0xCCu};
 		const uint8_t *ptr = nullptr;
 		size_t nb = 0u;
 		assert(store.materialize_tensor(*tv, sc, &ptr, &nb, &err) == -ENOTSUP);
-		assert(sc.empty());
-		assert(sc.capacity() == 0u);
+		assert(sc == (std::vector<uint8_t>{0xAAu, 0xBBu, 0xCCu}));
+
+		std::vector<uint8_t> sc_empty;
+		assert(store.materialize_tensor(*tv, sc_empty, &ptr, &nb, &err) == -ENOTSUP);
+		assert(sc_empty.empty());
+		assert(sc_empty.capacity() == 0u);
 
 		std::vector<std::vector<uint8_t>> psc;
 		WeightBundle wb{};

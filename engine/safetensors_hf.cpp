@@ -1048,7 +1048,7 @@ int SafetensorsRecipeStore::materialize_recipe(const Recipe &rec, std::vector<ui
 	if (!out_ptr || !out_nbytes)
 		return -EINVAL;
 	if (rec.is_custom || rec.view.bundle.n_planes > 1u ||
-	    rec.view.format != TensorView{}.format) {
+	    !weight_format_supports_1d_materialize(rec.view.format)) {
 		set_err(err, "multi-plane tensor '" + rec.view.name +
 		                     "' requires materialize_bundle() (no 1D repacking)");
 		return -ENOTSUP;
@@ -1173,7 +1173,7 @@ int SafetensorsRecipeStore::materialize_tensor(const TensorView &tv, std::vector
                                                std::string *err) const
 {
 	/* Fail fast before touching/reserving scratch for any multi-plane or custom-format tensor. */
-	if (tv.bundle.n_planes > 1u || tv.format != TensorView{}.format) {
+	if (tv.bundle.n_planes > 1u || !weight_format_supports_1d_materialize(tv.format)) {
 		set_err(err, "multi-plane tensor '" + tv.name +
 		                     "' requires materialize_bundle() (no 1D repacking)");
 		return -ENOTSUP;
@@ -1187,7 +1187,7 @@ int SafetensorsRecipeStore::materialize_tensor(const TensorView &tv, std::vector
 	}
 	const Recipe &rec = recipes_[it->second];
 	if (rec.is_custom || rec.view.bundle.n_planes > 1u ||
-	    rec.view.format != TensorView{}.format) {
+	    !weight_format_supports_1d_materialize(rec.view.format)) {
 		set_err(err, "multi-plane tensor '" + rec.view.name +
 		                     "' requires materialize_bundle() (no 1D repacking)");
 		return -ENOTSUP;
