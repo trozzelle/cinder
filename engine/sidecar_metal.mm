@@ -8,6 +8,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 
 #include "sidecar_metal.h"
 
@@ -18,12 +19,14 @@
 #include "kernels/metal_params.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -60,6 +63,26 @@ inline void release_pso(id<MTLComputePipelineState> &pso)
 		[pso release];
 		pso = nil;
 	}
+}
+
+uint64_t metal_queue_epoch(id<MTLCommandQueue> q)
+{
+	if (q == nil)
+		return 0u;
+	static const char kQueueEpochKey = 0;
+	static std::mutex mu;
+	static std::atomic<uint64_t> next_epoch{1u};
+	std::lock_guard<std::mutex> lock(mu);
+	NSNumber *num = static_cast<NSNumber *>(objc_getAssociatedObject(q, &kQueueEpochKey));
+	if (num == nil) {
+		const uint64_t epoch = next_epoch.fetch_add(1u, std::memory_order_relaxed);
+		NSNumber *boxed = [[NSNumber alloc] initWithUnsignedLongLong:epoch];
+		objc_setAssociatedObject(q, &kQueueEpochKey, boxed,
+		                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		[boxed release];
+		return epoch;
+	}
+	return [num unsignedLongLongValue];
 }
 
 inline bool checked_mul_bytes(size_t a, size_t b, size_t elem_size, size_t &out)
@@ -245,7 +268,7 @@ struct SidecarMetalHost::Impl {
 	bool pipelines_ready = false;
 	id<MTLDevice> built_device = nil;
 	id<MTLLibrary> built_library = nil;
-	id<MTLCommandQueue> built_queue = nil;
+	uint64_t built_queue_epoch = 0u;
 	id<MTLBuffer> dummy_buf = nil;
 	std::vector<id<MTLCommandBuffer>> pending_cbs;
 	bool pending_error = false;
@@ -329,32 +352,40 @@ struct SidecarMetalHost::Impl {
 		w.release();
 	}
 
+	bool runtime_matches_built() const
+	{
+		return pipelines_ready && rt.ready() && rt.device() != nil && rt.queue() != nil &&
+		       rt.library() != nil && rt.device() == built_device &&
+		       rt.library() == built_library && built_queue_epoch != 0u &&
+		       metal_queue_epoch(rt.queue()) == built_queue_epoch;
+	}
+
+	void invalidate_stale_runtime()
+	{
+		clear_without_target_sync();
+		release_buf(dummy_buf);
+		release_pipelines();
+	}
+
 	int ensure_pipelines(std::string *err)
 	{
 		if (!rt.ready() || rt.device() == nil || rt.queue() == nil || rt.library() == nil) {
-			release_buf(dummy_buf);
-			release_pipelines();
+			invalidate_stale_runtime();
 			if (err)
 				*err = "Metal runtime is not initialized";
 			return -ENOTSUP;
 		}
-		const id<MTLDevice> dev = rt.device();
-		const id<MTLLibrary> lib = rt.library();
-		const id<MTLCommandQueue> queue = rt.queue();
-		if (pipelines_ready && built_device == dev && built_library == lib &&
-		    built_queue == queue) {
+		if (runtime_matches_built())
 			return 0;
-		}
 		if (pipelines_ready || built_device != nil || built_library != nil ||
-		    built_queue != nil || dummy_buf != nil) {
-			release_buf(dummy_buf);
-			release_pipelines();
+		    built_queue_epoch != 0u || dummy_buf != nil || d2.loaded || e3.loaded) {
+			invalidate_stale_runtime();
 		}
 		if (dummy_buf == nil) {
 			std::vector<uint8_t> zeros(64u, 0u);
 			dummy_buf = rt.alloc_shared_buffer(zeros.size(), zeros.data(), err);
 			if (dummy_buf == nil) {
-				release_pipelines();
+				invalidate_stale_runtime();
 				return -ENOMEM;
 			}
 		}
@@ -386,8 +417,7 @@ struct SidecarMetalHost::Impl {
 			id<MTLComputePipelineState> pso =
 				rt.new_pso(e.name, e.required ? &sub_err : nullptr);
 			if (pso == nil && e.required) {
-				release_buf(dummy_buf);
-				release_pipelines();
+				invalidate_stale_runtime();
 				if (err)
 					*err = sub_err.empty()
 					               ? (std::string("missing Metal sidecar "
@@ -398,9 +428,9 @@ struct SidecarMetalHost::Impl {
 			}
 			this->*(e.slot) = pso;
 		}
-		built_device = dev;
-		built_library = lib;
-		built_queue = queue;
+		built_device = rt.device();
+		built_library = rt.library();
+		built_queue_epoch = metal_queue_epoch(rt.queue());
 		pipelines_ready = true;
 		return 0;
 	}
@@ -425,7 +455,7 @@ struct SidecarMetalHost::Impl {
 		release_pso(pso_e3_argmax_d2t);
 		built_device = nil;
 		built_library = nil;
-		built_queue = nil;
+		built_queue_epoch = 0u;
 		pipelines_ready = false;
 	}
 
@@ -1089,10 +1119,12 @@ struct SidecarMetalHost::Impl {
 	int d2_ingest(const SidecarTargetBridge &tb, uint32_t row0, uint32_t count,
 	              uint64_t abs_first)
 	{
+		if (!runtime_matches_built()) {
+			invalidate_stale_runtime();
+			return -ENODEV;
+		}
 		if (count == 0u)
 			return 0;
-		if (!rt.ready() || rt.device() == nil || rt.queue() == nil)
-			return -ENODEV;
 		const MetalDflash2 &m = d2;
 		id<MTLBuffer> tap_stage_buf = nil;
 		size_t row_floats = 0u;
@@ -1154,8 +1186,10 @@ struct SidecarMetalHost::Impl {
 	int d2_draft_pass(const SidecarTargetBridge &tb, int32_t anchor_token, uint32_t pos,
 	                  std::vector<float> *logits_out)
 	{
-		if (!rt.ready() || rt.device() == nil || rt.queue() == nil)
+		if (!runtime_matches_built()) {
+			invalidate_stale_runtime();
 			return -ENODEV;
+		}
 		MetalDflash2 &m = d2;
 		const MetalWeight *target_emb =
 			static_cast<const MetalWeight *>(tb.embed_tokens_weight);
@@ -1832,6 +1866,10 @@ struct SidecarMetalHost::Impl {
 	int e3_draft_pass(const SidecarTargetBridge &tb, int32_t anchor_token, uint32_t pos,
 	                  uint32_t n_steps, bool want_logits)
 	{
+		if (!runtime_matches_built()) {
+			invalidate_stale_runtime();
+			return -ENODEV;
+		}
 		MetalEagle3 &m = e3;
 		const MetalWeight *target_emb =
 			static_cast<const MetalWeight *>(tb.embed_tokens_weight);
@@ -2252,6 +2290,10 @@ struct SidecarMetalHost::Impl {
 	int commit_eagle3_taps(const SidecarTargetBridge &tb, const int32_t *accepted_tokens,
 	                       uint32_t n_accepted_tokens)
 	{
+		if (!runtime_matches_built()) {
+			invalidate_stale_runtime();
+			return -ENODEV;
+		}
 		if (n_accepted_tokens > tb.tap_stage_rows)
 			return -EINVAL;
 		if (n_accepted_tokens == 0u) {
@@ -2262,8 +2304,6 @@ struct SidecarMetalHost::Impl {
 			return -ENOTSUP;
 		if (!accepted_tokens)
 			return -EINVAL;
-		if (!rt.ready() || rt.device() == nil || rt.queue() == nil)
-			return -ENODEV;
 
 		id<MTLBuffer> tap_stage_buf = nil;
 		size_t row_floats = 0u;
@@ -2436,8 +2476,10 @@ struct SidecarMetalHost::Impl {
 			return fail(-EINVAL, "EAGLE-3 draft position exceeds 32-bit range");
 		if (static_cast<uint64_t>(e3.kv_len) + n_steps > e3.cfg.max_position_embeddings)
 			return fail(-ERANGE, "EAGLE-3 draft chain exceeds max_position_embeddings");
-		if (!rt.ready() || rt.device() == nil || rt.queue() == nil)
+		if (!runtime_matches_built()) {
+			invalidate_stale_runtime();
 			return fail(-ENODEV, "Metal backend is not initialized");
+		}
 
 		int rc = ensure_e3_kv_cap(e3.kv_len + n_steps);
 		if (rc != 0)
@@ -2568,6 +2610,13 @@ int SidecarMetalHost::propose(int32_t anchor_token, uint32_t pos, uint32_t max_d
 {
 	out.tokens.clear();
 	out.logits.clear();
+	if ((impl_->d2.loaded || impl_->e3.loaded) && !impl_->runtime_matches_built()) {
+		impl_->invalidate_stale_runtime();
+		if (err)
+			*err = "Metal runtime changed or shut down since sidecar drafter was "
+			       "loaded";
+		return -ENODEV;
+	}
 	const SidecarTargetBridge tb =
 		impl_->bridge.target_view ? impl_->bridge.target_view() : SidecarTargetBridge{};
 	if (impl_->d2.loaded) {
@@ -2585,6 +2634,11 @@ int SidecarMetalHost::propose(int32_t anchor_token, uint32_t pos, uint32_t max_d
 
 int SidecarMetalHost::commit_taps(const int32_t *accepted_tokens, uint32_t n_accepted)
 {
+	if ((impl_->d2.loaded || impl_->e3.loaded) && !impl_->runtime_matches_built()) {
+		impl_->invalidate_stale_runtime();
+		impl_->invalidate_tap_stage();
+		return -ENODEV;
+	}
 	const SidecarTargetBridge tb =
 		impl_->bridge.target_view ? impl_->bridge.target_view() : SidecarTargetBridge{};
 	if (n_accepted > tb.tap_stage_rows)

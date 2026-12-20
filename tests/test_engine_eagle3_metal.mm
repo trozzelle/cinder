@@ -1156,6 +1156,10 @@ void test_standalone_sidecar_metal_host_factory()
 	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == 0,
 	      "propose succeeds after restoring valid target bridge");
 
+	auto host2_propose = make_metal_sidecar_drafter_host(rt, qreg, bridge);
+	CHECK(host2_propose->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
+	      "load on host2_propose succeeds");
+
 	free_weight(emb_w);
 	free_weight(bad_emb_r);
 	free_weight(bad_emb_k);
@@ -1168,15 +1172,23 @@ void test_standalone_sidecar_metal_host_factory()
 	tb.lm_head_weight = nullptr;
 	tb.tap_stage_view = nullptr;
 
-	/* Shut down MetalRuntime while host2 holds loaded state/PSOs */
+	/* Shut down MetalRuntime while host2/host2_propose hold loaded state/PSOs */
 	qreg.release_pipelines();
 	rt.shutdown();
-	CHECK(host2->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == -ENOTSUP,
-	      "load after external rt.shutdown() returns -ENOTSUP cleanly");
 	CHECK(host2->commit_taps(&tok, 1u) == -ENODEV,
 	      "commit_taps after external rt.shutdown() returns -ENODEV cleanly");
-	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == -ENODEV,
+	CHECK(!host2->has_loaded(SidecarDrafterKind::Eagle3),
+	      "commit_taps after external rt.shutdown() clears stale drafter state");
+	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == -ENOTSUP,
+	      "propose after invalidation returns -ENOTSUP cleanly");
+	CHECK(host2->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == -ENOTSUP,
+	      "load after external rt.shutdown() returns -ENOTSUP cleanly");
+	CHECK(host2_propose->propose(1, 1u, 1u, draft_out, false, &err) == -ENODEV,
 	      "propose after external rt.shutdown() returns -ENODEV cleanly");
+	CHECK(!host2_propose->has_loaded(SidecarDrafterKind::Eagle3),
+	      "propose after external rt.shutdown() clears stale drafter state");
+	CHECK(host2_propose->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == -ENOTSUP,
+	      "load on host2_propose after external rt.shutdown() returns -ENOTSUP cleanly");
 
 	/* Re-initialize MetalRuntime and reload on host2 + test direct shutdown/re-init rebuild */
 	CHECK(rt.init(rcfg, &err) == 0, "re-init MetalRuntime after shutdown");
@@ -1202,8 +1214,16 @@ void test_standalone_sidecar_metal_host_factory()
 
 	/* Direct rt.shutdown() -> rt.init() without intermediate load() rebuilds stale PSOs */
 	auto host3 = make_metal_sidecar_drafter_host(rt, qreg, bridge);
+	auto host4 = make_metal_sidecar_drafter_host(rt, qreg, bridge);
+	auto host5 = make_metal_sidecar_drafter_host(rt, qreg, bridge);
 	CHECK(host3->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
 	      "initial load on host3 succeeds");
+	CHECK(host3->load(SidecarDrafterKind::DFlash2, "/nonexistent_dflash2_dir", &err) == -EBUSY,
+	      "load(DFlash2) while Eagle3 is actively loaded returns -EBUSY");
+	CHECK(host4->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
+	      "initial load on host4 succeeds");
+	CHECK(host5->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
+	      "initial load on host5 succeeds");
 	free_weight(emb_w);
 	free_weight(head_w);
 	rt.release_buffer(tap_stage_buf);
@@ -1220,15 +1240,41 @@ void test_standalone_sidecar_metal_host_factory()
 	tb.embed_tokens_weight = &emb_w;
 	tb.lm_head_weight = &head_w;
 	tb.tap_stage_view = tap_stage_buf;
+
+	CHECK(host3->commit_taps(&tok, 1u) == -ENODEV,
+	      "commit_taps before reload after rt.shutdown()+rt.init() fails cleanly (-ENODEV)");
+	CHECK(!host3->has_loaded(SidecarDrafterKind::Eagle3),
+	      "commit_taps clears stale pre-shutdown drafter state after rt.init()");
+	CHECK(host4->propose(1, 1u, 1u, draft_out, false, &err) == -ENODEV,
+	      "propose before reload after rt.shutdown()+rt.init() fails cleanly (-ENODEV)");
+	CHECK(!host4->has_loaded(SidecarDrafterKind::Eagle3),
+	      "propose clears stale pre-shutdown drafter state after rt.init()");
+	CHECK(host5->load(SidecarDrafterKind::DFlash2, "/nonexistent_dflash2_dir", &err) != -EBUSY,
+	      "dead pre-shutdown Eagle3 state cleared before -EBUSY check on load(DFlash2)");
+	CHECK(!host5->has_loaded(SidecarDrafterKind::Eagle3),
+	      "load(DFlash2) after rt.shutdown()+rt.init() clears stale pre-shutdown Eagle3");
+
 	CHECK(host3->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
 	      "host3 rebuilds stale pipelines and reloads cleanly after rt.shutdown()+rt.init()");
+	CHECK(host3->commit_taps(&tok, 1u) == 0,
+	      "host3 commit_taps succeeds after rt.shutdown()+rt.init() reload");
+	CHECK(host3->propose(1, 1u, 1u, draft_out, false, &err) == 0,
+	      "host3 propose succeeds after rt.shutdown()+rt.init() reload");
+	CHECK(host5->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
+	      "host5 reloads Eagle3 cleanly after stale state cleared");
+	CHECK(host5->commit_taps(&tok, 1u) == 0 &&
+	              host5->propose(1, 1u, 1u, draft_out, false, &err) == 0,
+	      "host5 commit_taps and propose execute end-to-end under new MTLResidencySet");
 
 	free_weight(emb_w);
 	free_weight(head_w);
 	rt.release_buffer(tap_stage_buf);
 	qreg.release_pipelines();
 	rt.shutdown();
+	host5.reset();
+	host4.reset();
 	host3.reset();
+	host2_propose.reset();
 	host2.reset();
 	host.reset();
 }
