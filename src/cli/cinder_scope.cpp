@@ -11,6 +11,7 @@
 #include "http_transport.h"
 #include "json.h"
 #include "net_socket.h"
+#include "scope_router.h"
 #include "scope_store.h"
 
 #include <algorithm>
@@ -2723,46 +2724,8 @@ int build_local_concepts_json(const std::string &model, std::string &json_out, s
 		err = "unknown model: " + model;
 		return -ENOENT;
 	}
-	cinder::JsonValue arr = cinder::JsonValue::make_array();
-	for (const auto &s : summaries) {
-		cinder::JsonValue item = cinder::JsonValue::make_object();
-		item["name"] = cinder::JsonValue(s.name);
-		item["title"] = cinder::JsonValue(s.title);
-		item["description"] = cinder::JsonValue(s.description);
-		item["model"] = cinder::JsonValue(s.model);
-		item["reader"] = cinder::JsonValue(nullptr);
-		item["generation"] = cinder::JsonValue(nullptr);
-		item["steer"] = cinder::JsonValue(nullptr);
-		item["calibration"] = cinder::JsonValue(nullptr);
-		item["texts"] = s.texts.empty() ? cinder::JsonValue(nullptr) : cinder::JsonValue(s.texts);
-		if (!s.error.empty())
-			item["error"] = cinder::JsonValue(s.error);
-		if (!s.profile_json.empty()) {
-			cinder::JsonValue pj;
-			if (cinder::json_parse(s.profile_json, pj) == 0 && pj.is_object()) {
-				for (const char *k : {"reader", "generation", "steer", "calibration"}) {
-					if (const cinder::JsonValue *v = pj.find(k))
-						item[k] = *v;
-				}
-			}
-		}
-		if (!s.calibration_json.empty()) {
-			cinder::JsonValue cj;
-			if (cinder::json_parse(s.calibration_json, cj) == 0 && cj.is_object())
-				item["calibration"] = std::move(cj);
-		}
-		arr.push_back(std::move(item));
-	}
-
-	cinder::JsonValue root = cinder::JsonValue::make_object();
-	root["model"] = cinder::JsonValue(target_model);
-	root["steer_enabled"] = cinder::JsonValue(has_mrec ? mrec.steer_enabled : false);
-	root["norms_note"] = missing_norms
-		? cinder::JsonValue(std::string("some concepts lack layer_norms; doses use raw vector scale"))
-		: cinder::JsonValue(nullptr);
-	root["concepts"] = std::move(arr);
-	root["library"] = cinder::JsonValue::make_array();
-	json_out = cinder::json_stringify(root);
+	json_out = cinder::scope::format_scope_concepts_json(
+		target_model, has_mrec ? mrec.steer_enabled : false, missing_norms, summaries);
 	return 0;
 }
 

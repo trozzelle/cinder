@@ -138,6 +138,7 @@ ENGINE_SERVER_NAMES := \
 	scope_steer \
 	scope_fit \
 	scope_jobs \
+	scope_router \
 	scope_server \
 	server_openai \
 	server_audio \
