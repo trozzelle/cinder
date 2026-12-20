@@ -1050,10 +1050,187 @@ void test_standalone_sidecar_metal_host_factory()
 	      "commit_taps rejects n_accepted > tap_stage_rows with -EINVAL");
 	CHECK(host2->commit_taps(nullptr, 0u) == 0 && host2->reset_state() == 0,
 	      "zero-accept commit_taps and reset_state succeed on empty SidecarMetalHost");
-	host2.reset();
-	host.reset();
+	TempDir ckpt("standalone_host");
+	SyntheticE3Config sc;
+	sc.hidden = 32u;
+	sc.intermediate = 64u;
+	sc.n_layers = 1u;
+	sc.n_heads = 2u;
+	sc.n_kv_heads = 1u;
+	sc.head_dim = 16u;
+	sc.vocab = 48u;
+	sc.draft_vocab = 48u;
+	sc.target_hidden = 32u;
+	sc.layer_ids = "[0, 1]";
+	sc.n_taps = 2u;
+	sc.include_embed = false;
+	sc.include_head = false;
+	build_synthetic_eagle3_dir(ckpt.path, sc);
+
+	auto make_weight = [&](uint32_t K, uint32_t R, MetalWeight &out) -> bool {
+		const size_t nbytes = static_cast<size_t>(R) * K * sizeof(uint16_t);
+		id<MTLBuffer> buf = rt.alloc_shared_buffer(nbytes);
+		if (buf == nil)
+			return false;
+		std::memset([buf contents], 0, nbytes);
+		if (make_f16_metal_weight(buf, K, R, out) != 0) {
+			rt.release_buffer(buf);
+			return false;
+		}
+		return true;
+	};
+	auto free_weight = [&](MetalWeight &w) {
+		rt.residency().untrack_weight(w);
+		w.release();
+	};
+
+	ModelConfig tcfg{};
+	tcfg.d_model = 32u;
+	tcfg.vocab_size = 48u;
+	tcfg.n_layers = 4u;
+
+	MetalWeight emb_w, bad_emb_r, bad_emb_k;
+	MetalWeight head_w, bad_head_r, bad_head_k;
+	CHECK(make_weight(32u, 48u, emb_w) && make_weight(32u, 47u, bad_emb_r) &&
+	              make_weight(16u, 48u, bad_emb_k) && make_weight(32u, 48u, head_w) &&
+	              make_weight(32u, 49u, bad_head_r) && make_weight(16u, 48u, bad_head_k),
+	      "allocate borrowed test MetalWeights");
+	id<MTLBuffer> tap_stage_buf = rt.alloc_shared_buffer(2u * 2u * 32u * sizeof(float));
+	id<MTLBuffer> small_tap_buf = rt.alloc_shared_buffer(16u);
+	CHECK(tap_stage_buf != nil && small_tap_buf != nil, "allocate tap stage test buffers");
+	std::memset([tap_stage_buf contents], 0, [tap_stage_buf length]);
+	std::memset([small_tap_buf contents], 0, [small_tap_buf length]);
+
+	tb.has_trunk_layers = true;
+	tb.layer_start = 0u;
+	tb.layer_end = 4u;
+	tb.max_seq_len = 64u;
+	tb.target_cfg = &tcfg;
+	tb.embed_tokens_weight = &bad_emb_r;
+	tb.lm_head_weight = &head_w;
+	tb.tap_stage_view = tap_stage_buf;
+	tb.tap_stage_rows = 2u;
+	tb.tap_stage_pos = 0u;
+
+	CHECK(host2->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == -EINVAL,
+	      "load rejects borrowed target_emb with R < vocab_size (-EINVAL)");
+	tb.embed_tokens_weight = &emb_w;
+	CHECK(host2->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
+	      "load succeeds with valid shared target_emb and target_head");
+
+	const int32_t tok = 1;
+	tcfg.d_model = 16u;
+	CHECK(host2->commit_taps(&tok, 1u) == -EINVAL,
+	      "commit_taps rejects mismatched target_cfg->d_model with -EINVAL");
+	tcfg.d_model = 32u;
+
+	tb.tap_stage_view = small_tap_buf;
+	tb.tap_stage_rows = 1u;
+	CHECK(host2->commit_taps(&tok, 1u) == -EINVAL,
+	      "commit_taps rejects under-sized tap_stage_buf with -EINVAL");
+	tb.tap_stage_view = tap_stage_buf;
+	tb.tap_stage_rows = 2u;
+
+	tb.embed_tokens_weight = &bad_emb_r;
+	CHECK(host2->commit_taps(&tok, 1u) == -EINVAL,
+	      "commit_taps rejects target_emb with R < V (-EINVAL)");
+	tb.embed_tokens_weight = &bad_emb_k;
+	CHECK(host2->commit_taps(&tok, 1u) == -EINVAL,
+	      "commit_taps rejects target_emb with K != H (-EINVAL)");
+	tb.embed_tokens_weight = &emb_w;
+
+	CHECK(host2->commit_taps(&tok, 1u) == 0, "commit_taps succeeds with valid bridge");
+
+	SidecarDraftResult draft_out;
+	tb.embed_tokens_weight = &bad_emb_r;
+	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == -EINVAL,
+	      "propose rejects target_emb with R < V (-EINVAL)");
+	tb.embed_tokens_weight = &emb_w;
+	tb.lm_head_weight = &bad_head_r;
+	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == -EINVAL,
+	      "propose rejects target_head with R != V (-EINVAL)");
+	tb.lm_head_weight = &bad_head_k;
+	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == -EINVAL,
+	      "propose rejects target_head with K != H (-EINVAL)");
+	tb.lm_head_weight = &head_w;
+	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == 0,
+	      "propose succeeds after restoring valid target bridge");
+
+	free_weight(emb_w);
+	free_weight(bad_emb_r);
+	free_weight(bad_emb_k);
+	free_weight(head_w);
+	free_weight(bad_head_r);
+	free_weight(bad_head_k);
+	rt.release_buffer(tap_stage_buf);
+	rt.release_buffer(small_tap_buf);
+	tb.embed_tokens_weight = nullptr;
+	tb.lm_head_weight = nullptr;
+	tb.tap_stage_view = nullptr;
+
+	/* Shut down MetalRuntime while host2 holds loaded state/PSOs */
 	qreg.release_pipelines();
 	rt.shutdown();
+	CHECK(host2->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == -ENOTSUP,
+	      "load after external rt.shutdown() returns -ENOTSUP cleanly");
+	CHECK(host2->commit_taps(&tok, 1u) == -ENODEV,
+	      "commit_taps after external rt.shutdown() returns -ENODEV cleanly");
+	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == -ENODEV,
+	      "propose after external rt.shutdown() returns -ENODEV cleanly");
+
+	/* Re-initialize MetalRuntime and reload on host2 + test direct shutdown/re-init rebuild */
+	CHECK(rt.init(rcfg, &err) == 0, "re-init MetalRuntime after shutdown");
+	CHECK(qreg.init_pipelines(rt.device(), rt.library(), rt.metal4_library()) == 0,
+	      "re-init MetalQuantRegistry pipelines");
+	CHECK(make_weight(32u, 48u, emb_w) && make_weight(32u, 48u, head_w),
+	      "re-allocate borrowed MetalWeights after rt.init()");
+	tap_stage_buf = rt.alloc_shared_buffer(2u * 2u * 32u * sizeof(float));
+	CHECK(tap_stage_buf != nil, "re-allocate tap_stage_buf after rt.init()");
+	std::memset([tap_stage_buf contents], 0, [tap_stage_buf length]);
+	tb.embed_tokens_weight = &emb_w;
+	tb.lm_head_weight = &head_w;
+	tb.tap_stage_view = tap_stage_buf;
+	tb.tap_stage_rows = 2u;
+	tb.tap_stage_pos = 0u;
+
+	CHECK(host2->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
+	      "reload on same SidecarMetalHost after rt.shutdown() + rt.init() succeeds");
+	CHECK(host2->commit_taps(&tok, 1u) == 0,
+	      "commit_taps succeeds after rt.shutdown() + rt.init() reload");
+	CHECK(host2->propose(1, 1u, 1u, draft_out, false, &err) == 0,
+	      "propose succeeds after rt.shutdown() + rt.init() reload");
+
+	/* Direct rt.shutdown() -> rt.init() without intermediate load() rebuilds stale PSOs */
+	auto host3 = make_metal_sidecar_drafter_host(rt, qreg, bridge);
+	CHECK(host3->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
+	      "initial load on host3 succeeds");
+	free_weight(emb_w);
+	free_weight(head_w);
+	rt.release_buffer(tap_stage_buf);
+	qreg.release_pipelines();
+	rt.shutdown();
+	CHECK(rt.init(rcfg, &err) == 0, "second re-init MetalRuntime");
+	CHECK(qreg.init_pipelines(rt.device(), rt.library(), rt.metal4_library()) == 0,
+	      "second re-init MetalQuantRegistry pipelines");
+	CHECK(make_weight(32u, 48u, emb_w) && make_weight(32u, 48u, head_w),
+	      "re-allocate borrowed MetalWeights after second rt.init()");
+	tap_stage_buf = rt.alloc_shared_buffer(2u * 2u * 32u * sizeof(float));
+	CHECK(tap_stage_buf != nil, "re-allocate tap_stage_buf after second rt.init()");
+	std::memset([tap_stage_buf contents], 0, [tap_stage_buf length]);
+	tb.embed_tokens_weight = &emb_w;
+	tb.lm_head_weight = &head_w;
+	tb.tap_stage_view = tap_stage_buf;
+	CHECK(host3->load(SidecarDrafterKind::Eagle3, ckpt.path, &err) == 0,
+	      "host3 rebuilds stale pipelines and reloads cleanly after rt.shutdown()+rt.init()");
+
+	free_weight(emb_w);
+	free_weight(head_w);
+	rt.release_buffer(tap_stage_buf);
+	qreg.release_pipelines();
+	rt.shutdown();
+	host3.reset();
+	host2.reset();
+	host.reset();
 }
 
 } /* namespace */

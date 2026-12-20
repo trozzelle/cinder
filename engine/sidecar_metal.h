@@ -30,8 +30,7 @@ namespace cinder
  */
 struct MetalSidecarTargetBridge {
 	std::function<SidecarTargetBridge()> target_view;
-	std::function<int(const std::vector<uint32_t> &ids, std::string *why)>
-		validate_tap_layers;
+	std::function<int(const std::vector<uint32_t> &ids, std::string *why)> validate_tap_layers;
 	std::function<void(const std::vector<uint32_t> &tap_layers)> on_drafter_loaded;
 	std::function<void()> invalidate_tap_stage;
 	std::function<int()> sync_target;

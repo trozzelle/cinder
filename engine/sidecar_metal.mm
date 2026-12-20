@@ -62,6 +62,48 @@ inline void release_pso(id<MTLComputePipelineState> &pso)
 	}
 }
 
+inline bool checked_mul_bytes(size_t a, size_t b, size_t elem_size, size_t &out)
+{
+	size_t elems = 0u;
+	return !__builtin_mul_overflow(a, b, &elems) &&
+	       !__builtin_mul_overflow(elems, elem_size, &out);
+}
+
+inline bool valid_borrowed_embed(const MetalWeight *w, uint32_t H, uint32_t V)
+{
+	return w != nullptr && w->valid() && w->K == H && w->R >= V;
+}
+
+inline bool valid_borrowed_head(const MetalWeight *w, uint32_t H, uint32_t V)
+{
+	return w != nullptr && w->valid() && w->K == H && w->R == V;
+}
+
+inline int validate_tap_stage(const SidecarTargetBridge &tb, uint32_t n_taps,
+                              uint32_t expected_d_model, uint32_t row0, uint32_t count,
+                              id<MTLBuffer> &out_buf, size_t &out_row_floats)
+{
+	out_buf = bridge_mtl_buffer(tb.tap_stage_view);
+	if (!tb.target_cfg || out_buf == nil || tb.target_cfg->d_model != expected_d_model)
+		return -EINVAL;
+	size_t total_rows = 0u;
+	size_t row_floats = 0u;
+	size_t required_floats = 0u;
+	size_t required_bytes = 0u;
+	if (__builtin_add_overflow(static_cast<size_t>(row0), static_cast<size_t>(count),
+	                           &total_rows) ||
+	    __builtin_mul_overflow(static_cast<size_t>(n_taps),
+	                           static_cast<size_t>(tb.target_cfg->d_model), &row_floats) ||
+	    __builtin_mul_overflow(total_rows, row_floats, &required_floats) ||
+	    __builtin_mul_overflow(required_floats, sizeof(float), &required_bytes)) {
+		return -EINVAL;
+	}
+	if ([out_buf length] < static_cast<NSUInteger>(required_bytes))
+		return -EINVAL;
+	out_row_floats = row_floats;
+	return 0;
+}
+
 struct MetalDflash2Layer {
 	id<MTLBuffer> input_ln_w = nil;
 	id<MTLBuffer> post_ln_w = nil;
@@ -201,6 +243,9 @@ struct SidecarMetalHost::Impl {
 	MetalSidecarTargetBridge bridge;
 
 	bool pipelines_ready = false;
+	id<MTLDevice> built_device = nil;
+	id<MTLLibrary> built_library = nil;
+	id<MTLCommandQueue> built_queue = nil;
 	id<MTLBuffer> dummy_buf = nil;
 	std::vector<id<MTLCommandBuffer>> pending_cbs;
 	bool pending_error = false;
@@ -286,19 +331,32 @@ struct SidecarMetalHost::Impl {
 
 	int ensure_pipelines(std::string *err)
 	{
-		if (pipelines_ready)
-			return 0;
-		if (!rt.ready() || rt.device() == nil || rt.queue() == nil ||
-		    rt.library() == nil) {
+		if (!rt.ready() || rt.device() == nil || rt.queue() == nil || rt.library() == nil) {
+			release_buf(dummy_buf);
+			release_pipelines();
 			if (err)
 				*err = "Metal runtime is not initialized";
 			return -ENOTSUP;
 		}
+		const id<MTLDevice> dev = rt.device();
+		const id<MTLLibrary> lib = rt.library();
+		const id<MTLCommandQueue> queue = rt.queue();
+		if (pipelines_ready && built_device == dev && built_library == lib &&
+		    built_queue == queue) {
+			return 0;
+		}
+		if (pipelines_ready || built_device != nil || built_library != nil ||
+		    built_queue != nil || dummy_buf != nil) {
+			release_buf(dummy_buf);
+			release_pipelines();
+		}
 		if (dummy_buf == nil) {
 			std::vector<uint8_t> zeros(64u, 0u);
 			dummy_buf = rt.alloc_shared_buffer(zeros.size(), zeros.data(), err);
-			if (dummy_buf == nil)
+			if (dummy_buf == nil) {
+				release_pipelines();
 				return -ENOMEM;
+			}
 		}
 		struct PsoEntry {
 			const char *name;
@@ -328,6 +386,7 @@ struct SidecarMetalHost::Impl {
 			id<MTLComputePipelineState> pso =
 				rt.new_pso(e.name, e.required ? &sub_err : nullptr);
 			if (pso == nil && e.required) {
+				release_buf(dummy_buf);
 				release_pipelines();
 				if (err)
 					*err = sub_err.empty()
@@ -339,6 +398,9 @@ struct SidecarMetalHost::Impl {
 			}
 			this->*(e.slot) = pso;
 		}
+		built_device = dev;
+		built_library = lib;
+		built_queue = queue;
 		pipelines_ready = true;
 		return 0;
 	}
@@ -361,6 +423,9 @@ struct SidecarMetalHost::Impl {
 		release_pso(pso_e3_kv_append);
 		release_pso(pso_e3_causal_gqa);
 		release_pso(pso_e3_argmax_d2t);
+		built_device = nil;
+		built_library = nil;
+		built_queue = nil;
 		pipelines_ready = false;
 	}
 
@@ -520,7 +585,7 @@ struct SidecarMetalHost::Impl {
 
 	int upload_f32(const std::vector<float> &v, size_t expected_elems, id<MTLBuffer> &out_buf)
 	{
-		out_buf = nil;
+		release_buf(out_buf);
 		if (v.empty())
 			return 0;
 		if (expected_elems > 0u && v.size() != expected_elems)
@@ -540,7 +605,7 @@ struct SidecarMetalHost::Impl {
 
 	int upload_f16_buf(const float *src, size_t rows, size_t cols, id<MTLBuffer> &out_buf)
 	{
-		out_buf = nil;
+		release_buf(out_buf);
 		if (!src || rows == 0u || cols == 0u)
 			return -EINVAL;
 		size_t elems = 0u, bytes = 0u;
@@ -593,12 +658,9 @@ struct SidecarMetalHost::Impl {
 
 	void release_dflash2(MetalDflash2 &m, bool sync_target_queue = true)
 	{
-		if (rt.queue() != nil) {
-			if (sync_target_queue)
-				(void)sync_all();
-			else
-				(void)sync_own();
-		}
+		(void)sync_own();
+		if (sync_target_queue && rt.queue() != nil && bridge.sync_target)
+			(void)bridge.sync_target();
 		release_weight(m.fc);
 		release_buf(m.fc_b);
 		release_buf(m.hidden_norm_w);
@@ -799,12 +861,10 @@ struct SidecarMetalHost::Impl {
 			static_cast<const MetalWeight *>(tb.lm_head_weight);
 		const bool own_embed = !w.embed_tokens_w.empty();
 		const bool own_head = !w.lm_head_w.empty();
-		if (!own_embed &&
-		    !(target_emb && same_width && target_emb->valid() && target_emb->K == H))
+		if (!own_embed && !(same_width && valid_borrowed_embed(target_emb, H, V)))
 			return fail(-EINVAL, "DFlash2 checkpoint has no embed_tokens and no target "
-			                     "embedding of its width");
-		if (!own_head && !(target_head && same_width && target_head->valid() &&
-		                   target_head->K == H && target_head->R == V))
+			                     "embedding of its width/vocab");
+		if (!own_head && !(same_width && valid_borrowed_head(target_head, H, V)))
 			return fail(-EINVAL, "DFlash2 checkpoint has no lm_head and no target "
 			                     "lm_head of its width");
 		if ((own_embed && w.embed_tokens_w.size() != static_cast<size_t>(V) * H) ||
@@ -1031,13 +1091,16 @@ struct SidecarMetalHost::Impl {
 	{
 		if (count == 0u)
 			return 0;
-		const id<MTLBuffer> tap_stage_buf = bridge_mtl_buffer(tb.tap_stage_view);
-		if (!tb.target_cfg || tap_stage_buf == nil)
-			return -EINVAL;
+		if (!rt.ready() || rt.device() == nil || rt.queue() == nil)
+			return -ENODEV;
 		const MetalDflash2 &m = d2;
-		const size_t row_floats = static_cast<size_t>(m.n_taps) * tb.target_cfg->d_model;
+		id<MTLBuffer> tap_stage_buf = nil;
+		size_t row_floats = 0u;
+		int rc = validate_tap_stage(tb, m.n_taps, m.cfg.target_hidden_size, row0, count,
+		                            tap_stage_buf, row_floats);
+		if (rc != 0)
+			return rc;
 		const MatmulPath mp = matmul_path();
-		int rc = 0;
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [rt.queue() commandBuffer];
 			if (cb == nil)
@@ -1091,14 +1154,16 @@ struct SidecarMetalHost::Impl {
 	int d2_draft_pass(const SidecarTargetBridge &tb, int32_t anchor_token, uint32_t pos,
 	                  std::vector<float> *logits_out)
 	{
+		if (!rt.ready() || rt.device() == nil || rt.queue() == nil)
+			return -ENODEV;
 		MetalDflash2 &m = d2;
 		const MetalWeight *target_emb =
 			static_cast<const MetalWeight *>(tb.embed_tokens_weight);
 		const MetalWeight *target_head =
 			static_cast<const MetalWeight *>(tb.lm_head_weight);
-		if (!m.own_embed && (!target_emb || !target_emb->valid()))
+		if (!m.own_embed && !valid_borrowed_embed(target_emb, m.H, m.V))
 			return -EINVAL;
-		if (!m.own_head && !m.head_2b && (!target_head || !target_head->valid()))
+		if (!m.own_head && !m.head_2b && !valid_borrowed_head(target_head, m.H, m.V))
 			return -EINVAL;
 
 		const uint32_t B = m.B;
@@ -1324,8 +1389,9 @@ struct SidecarMetalHost::Impl {
 				*err = msg;
 			return rc;
 		};
-		if (ensure_pipelines(err) != 0)
-			return -ENOTSUP;
+		int rc = ensure_pipelines(err);
+		if (rc != 0)
+			return rc;
 		if (e3.loaded)
 			return fail(-EBUSY,
 			            "cannot load DFlash2 while an EAGLE-3 drafter is loaded");
@@ -1338,7 +1404,7 @@ struct SidecarMetalHost::Impl {
 
 		DFlash2ModelStore store;
 		std::string sub_err;
-		int rc = store.open(dir, &sub_err);
+		rc = store.open(dir, &sub_err);
 		if (rc != 0)
 			return fail(rc, "DFlash2 checkpoint '" + dir + "': " + sub_err);
 
@@ -1382,9 +1448,8 @@ struct SidecarMetalHost::Impl {
 			return rc;
 		}
 		d2_next_pos = first_pos + n;
-		d2_ring_lo = std::max<uint64_t>(d2_ring_lo, (d2_next_pos > d2.kv_cap)
-		                                                    ? (d2_next_pos - d2.kv_cap)
-		                                                    : 0u);
+		d2_ring_lo = std::max<uint64_t>(
+			d2_ring_lo, (d2_next_pos > d2.kv_cap) ? (d2_next_pos - d2.kv_cap) : 0u);
 		invalidate_tap_stage();
 		return 0;
 	}
@@ -1463,12 +1528,9 @@ struct SidecarMetalHost::Impl {
 
 	void release_eagle3(MetalEagle3 &m, bool sync_target_queue = true)
 	{
-		if (rt.queue() != nil) {
-			if (sync_target_queue)
-				(void)sync_all();
-			else
-				(void)sync_own();
-		}
+		(void)sync_own();
+		if (sync_target_queue && rt.queue() != nil && bridge.sync_target)
+			(void)bridge.sync_target();
 		release_weight(m.fc);
 		release_buf(m.fc_b);
 		release_buf(m.norm_w);
@@ -1527,7 +1589,11 @@ struct SidecarMetalHost::Impl {
 		if (new_cap < need_len)
 			return -ERANGE;
 
-		const size_t new_bytes = static_cast<size_t>(new_cap) * e3.kv_dim * sizeof(float);
+		size_t new_bytes = 0u;
+		if (!checked_mul_bytes(static_cast<size_t>(new_cap), static_cast<size_t>(e3.kv_dim),
+		                       sizeof(float), new_bytes)) {
+			return -EINVAL;
+		}
 		const uint64_t max_buf = rt.max_buffer_length();
 		if (max_buf > 0u && new_bytes > max_buf)
 			return -ENOMEM;
@@ -1554,8 +1620,13 @@ struct SidecarMetalHost::Impl {
 				free_tmp();
 				return src;
 			}
-			const size_t copy_bytes =
-				static_cast<size_t>(e3.kv_len) * e3.kv_dim * sizeof(float);
+			size_t copy_bytes = 0u;
+			if (!checked_mul_bytes(static_cast<size_t>(e3.kv_len),
+			                       static_cast<size_t>(e3.kv_dim), sizeof(float),
+			                       copy_bytes)) {
+				free_tmp();
+				return -EINVAL;
+			}
 			for (size_t l = 0u; l < L; l++) {
 				std::memcpy([new_k[l] contents], [e3.layers[l].k_cache contents],
 				            copy_bytes);
@@ -1585,8 +1656,14 @@ struct SidecarMetalHost::Impl {
 			}
 			new_cap *= 2u;
 		}
-		const size_t tok_bytes = static_cast<size_t>(new_cap) * sizeof(int32_t);
-		const size_t lg_bytes = static_cast<size_t>(new_cap) * e3.DV * sizeof(float);
+		size_t tok_bytes = 0u;
+		size_t lg_bytes = 0u;
+		if (!checked_mul_bytes(static_cast<size_t>(new_cap), 1u, sizeof(int32_t),
+		                       tok_bytes) ||
+		    !checked_mul_bytes(static_cast<size_t>(new_cap), static_cast<size_t>(e3.DV),
+		                       sizeof(float), lg_bytes)) {
+			return -EINVAL;
+		}
 		const uint64_t max_buf = rt.max_buffer_length();
 		if (max_buf > 0u && (tok_bytes > max_buf || lg_bytes > max_buf))
 			return -ENOMEM;
@@ -1723,8 +1800,8 @@ struct SidecarMetalHost::Impl {
 			encode_add_residual(enc, m.x, m.proj, n_rows * H);
 			encode_rmsnorm(enc, m.x, 0u, el.post_ln_w, m.xn, n_rows, H, eps);
 
-			rc = qreg.encode_matmul(enc, m.xn, 0u, n_rows, el.gate_proj, nil,
-			                        dummy_buf, m.gate, mp);
+			rc = qreg.encode_matmul(enc, m.xn, 0u, n_rows, el.gate_proj, nil, dummy_buf,
+			                        m.gate, mp);
 			if (rc == 0) {
 				rc = qreg.encode_matmul(enc, m.xn, 0u, n_rows, el.up_proj, nil,
 				                        dummy_buf, m.up, mp);
@@ -1760,9 +1837,9 @@ struct SidecarMetalHost::Impl {
 			static_cast<const MetalWeight *>(tb.embed_tokens_weight);
 		const MetalWeight *target_head =
 			static_cast<const MetalWeight *>(tb.lm_head_weight);
-		if (!m.own_embed && (!target_emb || !target_emb->valid()))
+		if (!m.own_embed && !valid_borrowed_embed(target_emb, m.H, m.V))
 			return -EINVAL;
-		if (!m.own_head && (!target_head || !target_head->valid()))
+		if (!m.own_head && !valid_borrowed_head(target_head, m.H, m.V))
 			return -EINVAL;
 
 		const uint32_t H = m.H;
@@ -1950,16 +2027,14 @@ struct SidecarMetalHost::Impl {
 			static_cast<const MetalWeight *>(tb.lm_head_weight);
 		const bool own_embed = !w.embed_tokens_w.empty();
 		const bool own_head = !w.lm_head_w.empty();
-		if (!own_embed &&
-		    !(target_emb && same_width && target_emb->valid() && target_emb->K == H))
+		if (!own_embed && !(same_width && valid_borrowed_embed(target_emb, H, V)))
 			return fail(-EINVAL, "EAGLE-3 checkpoint has no embed_tokens and no target "
-			                     "embedding of its width");
+			                     "embedding of its width/vocab");
 		if (!own_head) {
 			if (DV != V)
 				return fail(-EINVAL, "EAGLE-3 compressed draft_vocab_size requires "
 				                     "its own lm_head.weight");
-			if (!(target_head && same_width && target_head->valid() &&
-			      target_head->K == H && target_head->R == V))
+			if (!(same_width && valid_borrowed_head(target_head, H, V)))
 				return fail(-EINVAL, "EAGLE-3 checkpoint has no lm_head and no "
 				                     "target lm_head of its width");
 		}
@@ -2023,7 +2098,11 @@ struct SidecarMetalHost::Impl {
 		if (rc != 0)
 			return fail(rc, "EAGLE-3: uploading fc / norm / d2t weights failed");
 
-		const size_t kv_bytes = static_cast<size_t>(m.kv_cap) * m.kv_dim * sizeof(float);
+		size_t kv_bytes = 0u;
+		if (!checked_mul_bytes(static_cast<size_t>(m.kv_cap), static_cast<size_t>(m.kv_dim),
+		                       sizeof(float), kv_bytes)) {
+			return fail(-EINVAL, "EAGLE-3 KV cache byte size overflows");
+		}
 		const uint64_t max_buf = rt.max_buffer_length();
 		if (max_buf > 0u && kv_bytes > max_buf)
 			return fail(-ENOMEM, "EAGLE-3 KV cache exceeds max_buffer_length");
@@ -2134,8 +2213,9 @@ struct SidecarMetalHost::Impl {
 				*err = msg;
 			return rc;
 		};
-		if (ensure_pipelines(err) != 0)
-			return -ENOTSUP;
+		int rc = ensure_pipelines(err);
+		if (rc != 0)
+			return rc;
 		if (d2.loaded)
 			return fail(-EBUSY,
 			            "cannot load EAGLE-3 while a DFlash2 drafter is loaded");
@@ -2148,7 +2228,7 @@ struct SidecarMetalHost::Impl {
 
 		Eagle3ModelStore store;
 		std::string sub_err;
-		int rc = store.open(dir, tb.target_cfg->n_layers, &sub_err);
+		rc = store.open(dir, tb.target_cfg->n_layers, &sub_err);
 		if (rc != 0)
 			return fail(rc, "EAGLE-3 checkpoint '" + dir + "': " + sub_err);
 
@@ -2185,13 +2265,16 @@ struct SidecarMetalHost::Impl {
 		if (!rt.ready() || rt.device() == nil || rt.queue() == nil)
 			return -ENODEV;
 
-		const id<MTLBuffer> tap_stage_buf = bridge_mtl_buffer(tb.tap_stage_view);
-		if (!tb.target_cfg || tap_stage_buf == nil)
-			return -EINVAL;
+		id<MTLBuffer> tap_stage_buf = nil;
+		size_t row_floats = 0u;
+		int rc = validate_tap_stage(tb, e3.n_taps, e3.cfg.target_hidden_size, 0u,
+		                            n_accepted_tokens, tap_stage_buf, row_floats);
+		if (rc != 0)
+			return rc;
 
 		const MetalWeight *target_emb =
 			static_cast<const MetalWeight *>(tb.embed_tokens_weight);
-		if (!e3.own_embed && (!target_emb || !target_emb->valid()))
+		if (!e3.own_embed && !valid_borrowed_embed(target_emb, e3.H, e3.V))
 			return -EINVAL;
 
 		for (uint32_t i = 0u; i < n_accepted_tokens; i++) {
@@ -2222,10 +2305,8 @@ struct SidecarMetalHost::Impl {
 
 		MetalEagle3 &m = e3;
 		const uint32_t H = m.H;
-		const size_t row_floats = static_cast<size_t>(m.n_taps) * tb.target_cfg->d_model;
 		const bool bak_seed = m.has_seed_hidden;
 		uint32_t cur_kv = base_kv;
-		int rc = 0;
 
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [rt.queue() commandBuffer];
@@ -2262,10 +2343,10 @@ struct SidecarMetalHost::Impl {
 						m.host_tok_ids.push_back(
 							accepted_tokens[off + i + 1u]);
 
-					rc = qreg.encode_embed(
-						enc, m.own_embed ? m.embed : *target_emb,
-						m.host_tok_ids.data(), nil, m.ctx_emb, chunk_adv,
-						H);
+					rc = qreg.encode_embed(enc,
+					                       m.own_embed ? m.embed : *target_emb,
+					                       m.host_tok_ids.data(), nil,
+					                       m.ctx_emb, chunk_adv, H);
 					if (rc == 0 && chunk_use_prev) {
 						encode_copy_f32(enc, m.seed_hidden, m.ctx_hid, H);
 						if (cnt > 1u) {
@@ -2320,9 +2401,8 @@ struct SidecarMetalHost::Impl {
 	}
 
 	int run_eagle3_draft_chain(const SidecarTargetBridge &tb, int32_t anchor_token,
-	                           uint32_t pos, uint32_t n_steps,
-	                           std::vector<int32_t> &out_tokens, std::vector<float> *out_logits,
-	                           std::string *err)
+	                           uint32_t pos, uint32_t n_steps, std::vector<int32_t> &out_tokens,
+	                           std::vector<float> *out_logits, std::string *err)
 	{
 		out_tokens.clear();
 		if (out_logits)
@@ -2390,8 +2470,8 @@ struct SidecarMetalHost::Impl {
 				out_logits->assign(static_cast<size_t>(n_steps) * V,
 				                   -std::numeric_limits<float>::infinity());
 				for (uint32_t s = 0u; s < n_steps; s++) {
-					const float *src_row =
-						e3.host_logits_dv.data() + static_cast<size_t>(s) * DV;
+					const float *src_row = e3.host_logits_dv.data() +
+					                       static_cast<size_t>(s) * DV;
 					float *dst_row =
 						out_logits->data() + static_cast<size_t>(s) * V;
 					for (uint32_t i = 0u; i < DV; i++)
@@ -2491,14 +2571,12 @@ int SidecarMetalHost::propose(int32_t anchor_token, uint32_t pos, uint32_t max_d
 	const SidecarTargetBridge tb =
 		impl_->bridge.target_view ? impl_->bridge.target_view() : SidecarTargetBridge{};
 	if (impl_->d2.loaded) {
-		return impl_->run_dflash2_draft_block(
-			tb, anchor_token, pos, max_drafts, out.tokens,
-			want_logits ? &out.logits : nullptr, err);
+		return impl_->run_dflash2_draft_block(tb, anchor_token, pos, max_drafts, out.tokens,
+		                                      want_logits ? &out.logits : nullptr, err);
 	}
 	if (impl_->e3.loaded) {
-		return impl_->run_eagle3_draft_chain(
-			tb, anchor_token, pos, max_drafts, out.tokens,
-			want_logits ? &out.logits : nullptr, err);
+		return impl_->run_eagle3_draft_chain(tb, anchor_token, pos, max_drafts, out.tokens,
+		                                     want_logits ? &out.logits : nullptr, err);
 	}
 	if (err)
 		*err = "no sidecar drafter is loaded";
