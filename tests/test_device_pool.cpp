@@ -3803,6 +3803,31 @@ static void test_observer_lease_invariants()
 	pool.reap_idle_now();
 	CHECK(slot_of(pool.snapshot(), "m1").state == SlotState::Unloaded);
 
+	/* 5b. Draining slot after reload_config() rejects new acquire_observer() with NotFound,
+	 * while an already-held observer lease still releases and drains cleanly. */
+	{
+		AcquireResult req = pool.acquire("m1", 5000u);
+		CHECK(req.ok());
+		AcquireResult existing_obs = pool.acquire_observer("m1");
+		CHECK(existing_obs.ok());
+
+		RouterConfig empty_cfg = make_config({}, /*max_loaded=*/8u, /*idle_ttl=*/10u);
+		std::string rerr;
+		CHECK(pool.reload_config(empty_cfg, &rerr) == 0);
+		CHECK(has_slot(pool.snapshot(), "m1"));
+		CHECK(slot_of(pool.snapshot(), "m1").draining);
+		CHECK(slot_of(pool.snapshot(), "m1").state == SlotState::Ready);
+
+		AcquireResult blocked_obs = pool.acquire_observer("m1");
+		CHECK(blocked_obs.error == AcquireError::NotFound);
+
+		existing_obs.lease.release();
+		req.lease.release();
+		pool.reap_idle_now();
+		CHECK(!has_slot(pool.snapshot(), "m1"));
+		CHECK(c.stops() == 3);
+	}
+
 	/* 6. Shutting down -> ShuttingDown */
 	pool.shutdown_all();
 	{

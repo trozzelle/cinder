@@ -5495,14 +5495,15 @@ bool test_observer_telemetry_proxy_routes()
 	CHECK(http_request(port, "GET", "/metrics?model=org%2Fm1").status == 401,
 	      "unauthenticated GET /metrics?model=... must return 401");
 
-	/* 2. Missing model / non-GET on /slots, unknown model */
-	{
-		auto r = http_request(port, "GET", "/slots", "", auth);
-		CHECK(r.status == 400, "GET /slots without model must return 400");
+	/* 2. Missing/empty model / non-GET on /slots, /v1/status, /metrics; unknown model */
+	for (const char *path : {"/slots", "/slots?model=", "/slots?model", "/v1/status?model=",
+	                         "/v1/status?model", "/metrics?model=", "/metrics?model"}) {
+		auto r = http_request(port, "GET", path, "", auth);
+		CHECK(r.status == 400, (std::string("GET ") + path + " must return 400").c_str());
 		JsonValue j;
 		CHECK(json_parse(r.body, j) == 0 &&
 		              j["error"]["code"].as_string() == "model_required",
-		      "GET /slots without model must return code=model_required");
+		      (std::string("GET ") + path + " must return code=model_required").c_str());
 	}
 	CHECK(http_request(port, "POST", "/slots?model=org%2Fm1", "{}", auth).status == 405,
 	      "POST /slots must return 405");
@@ -5611,6 +5612,45 @@ bool test_observer_telemetry_proxy_routes()
 		      "observer timeout must leave model ready");
 		auto ok = http_request(port, "GET", "/slots?model=org%2Fm1", "", auth);
 		CHECK(ok.status == 200, "child /slots recovers immediately once delay clears");
+	}
+
+	/* 6. RFC 9112 §6.3: 204/304 with descriptive Content-Length never stalls; 1xx -> 502 */
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 204 No Content\r\nContent-Length: "
+					       "42\r\nConnection: close\r\n\r\n";
+	}
+	{
+		auto r = http_request(port, "GET", "/v1/status?model=org%2Fm1", "", auth);
+		CHECK(r.status == 204, "204 with descriptive Content-Length must return 204");
+		CHECK(r.body.empty(), "204 response body must be empty");
+	}
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 304 Not Modified\r\nContent-Length: "
+					       "128\r\nConnection: close\r\n\r\n";
+	}
+	{
+		auto r = http_request(port, "GET", "/metrics?model=org%2Fm1", "", auth);
+		CHECK(r.status == 304, "304 with descriptive Content-Length must return 304");
+		CHECK(r.body.empty(), "304 response body must be empty");
+	}
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override =
+			"HTTP/1.1 102 Processing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+	}
+	{
+		auto r = http_request(port, "GET", "/slots?model=org%2Fm1", "", auth);
+		CHECK(r.status == 502, "1xx upstream telemetry status must return 502");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_telemetry_unavailable",
+		      "1xx upstream telemetry status must return code=model_telemetry_unavailable");
+	}
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override.clear();
 	}
 
 	srv.stop();

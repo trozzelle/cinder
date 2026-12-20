@@ -1627,7 +1627,7 @@ AcquireResult DevicePoolManager::acquire_observer(const std::string &model_id)
 		return res;
 	}
 	Slot *s = find_locked(model_id);
-	if (!s) {
+	if (!s || s->removed) {
 		res.error = AcquireError::NotFound;
 		res.message = "unknown model '" + model_id + "'";
 		return res;
