@@ -10,12 +10,7 @@
  */
 #include "snac_decoder_backend.h"
 
-#include "ggml_dequant.h"
-#include "hf_config.h"
 #include "hip_runtime.h"
-#include "json.h"
-#include "safetensors_hf.h"
-#include "tts_backend.h"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +23,6 @@
 #include <memory>
 #include <random>
 #include <string>
-#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -45,265 +39,6 @@ void set_err(std::string *err, const std::string &msg)
 	if (err)
 		*err = msg;
 }
-
-bool is_dir_path(const std::string &p)
-{
-	struct stat st = {};
-	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-int decode_raw_to_f32(const SafetensorsRawTensor &rt, std::vector<float> &out, std::string *err)
-{
-	uint64_t ne = 1u;
-	for (uint64_t d : rt.shape) {
-		if (__builtin_mul_overflow(ne, d, &ne)) {
-			set_err(err, "SNAC tensor element count overflow on " + rt.raw_name);
-			return -EINVAL;
-		}
-	}
-	if (ne > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-		set_err(err, "SNAC tensor too large on " + rt.raw_name);
-		return -EINVAL;
-	}
-	const size_t n = static_cast<size_t>(ne);
-	out.resize(n);
-	if (rt.dtype == PlaneDtype::F32) {
-		if (rt.nbytes < n * sizeof(float)) {
-			set_err(err, "SNAC F32 byte size mismatch on " + rt.raw_name);
-			return -EINVAL;
-		}
-		std::memcpy(out.data(), rt.data, n * sizeof(float));
-	} else if (rt.dtype == PlaneDtype::F16) {
-		if (rt.nbytes < n * sizeof(uint16_t)) {
-			set_err(err, "SNAC F16 byte size mismatch on " + rt.raw_name);
-			return -EINVAL;
-		}
-		for (size_t i = 0u; i < n; ++i) {
-			uint16_t bits = 0u;
-			std::memcpy(&bits, rt.data + i * 2u, 2u);
-			out[i] = f16_to_f32(bits);
-		}
-	} else if (rt.dtype == PlaneDtype::BF16) {
-		if (rt.nbytes < n * sizeof(uint16_t)) {
-			set_err(err, "SNAC BF16 byte size mismatch on " + rt.raw_name);
-			return -EINVAL;
-		}
-		for (size_t i = 0u; i < n; ++i) {
-			uint16_t bits = 0u;
-			std::memcpy(&bits, rt.data + i * 2u, 2u);
-			out[i] = bf16_to_f32(bits);
-		}
-	} else {
-		set_err(err, "unsupported SNAC tensor dtype on " + rt.raw_name);
-		return -ENOTSUP;
-	}
-	for (float v : out) {
-		if (!std::isfinite(v)) {
-			set_err(err, "non-finite value in SNAC tensor " + rt.raw_name);
-			return -EINVAL;
-		}
-	}
-	return 0;
-}
-
-const SafetensorsRawTensor *
-find_tensor_any(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                std::initializer_list<std::string> names)
-{
-	for (const std::string &n : names) {
-		auto it = raw.find(n);
-		if (it != raw.end())
-			return &it->second;
-	}
-	return nullptr;
-}
-
-int load_vec_any(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                 std::initializer_list<std::string> names, size_t expected_len,
-                 std::vector<float> &out, std::string *err, const char *label)
-{
-	const SafetensorsRawTensor *rt = find_tensor_any(raw, names);
-	if (!rt) {
-		set_err(err, std::string("missing SNAC tensor: ") + label);
-		return -ENOENT;
-	}
-	int rc = decode_raw_to_f32(*rt, out, err);
-	if (rc != 0)
-		return rc;
-	if (out.size() != expected_len) {
-		set_err(err, std::string("SNAC tensor ") + label + " length mismatch (got " +
-		                     std::to_string(out.size()) + ", expected " +
-		                     std::to_string(expected_len) + ")");
-		return -EINVAL;
-	}
-	return 0;
-}
-
-int load_wn_conv_3d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                    const std::string &pfx_mlx, const std::string &pfx_pt, uint32_t d0,
-                    uint32_t d_chan, uint32_t d_k, bool archive_is_mlx,
-                    std::vector<float> &out_canon, std::string *err)
-{
-	const SafetensorsRawTensor *rt_g =
-		find_tensor_any(raw, {pfx_mlx + ".weight_g", pfx_pt + ".weight_g",
-	                              pfx_mlx + ".parametrizations.weight.original0",
-	                              pfx_pt + ".parametrizations.weight.original0"});
-	const SafetensorsRawTensor *rt_v =
-		find_tensor_any(raw, {pfx_mlx + ".weight_v", pfx_pt + ".weight_v",
-	                              pfx_mlx + ".parametrizations.weight.original1",
-	                              pfx_pt + ".parametrizations.weight.original1"});
-	const SafetensorsRawTensor *rt_w = nullptr;
-	if (!rt_g || !rt_v) {
-		rt_w = find_tensor_any(raw, {pfx_mlx + ".weight", pfx_pt + ".weight"});
-		if (!rt_w) {
-			set_err(err, "missing SNAC conv weights for " + pfx_mlx + " / " + pfx_pt);
-			return -ENOENT;
-		}
-	}
-
-	const SafetensorsRawTensor *shape_ref = rt_v ? rt_v : rt_w;
-	if (shape_ref->shape.size() != 3u || shape_ref->shape[0] != d0) {
-		set_err(err, "unexpected SNAC conv rank/d0 on " + shape_ref->raw_name);
-		return -EINVAL;
-	}
-
-	bool is_mlx = false;
-	if (shape_ref->shape[1] == d_k && shape_ref->shape[2] == d_chan) {
-		is_mlx = (d_k == d_chan) ? archive_is_mlx : true;
-	} else if (shape_ref->shape[1] == d_chan && shape_ref->shape[2] == d_k) {
-		is_mlx = false;
-	} else {
-		set_err(err, "unexpected SNAC conv shape on " + shape_ref->raw_name);
-		return -EINVAL;
-	}
-
-	std::vector<float> raw_w;
-	if (rt_w) {
-		int rc = decode_raw_to_f32(*rt_w, raw_w, err);
-		if (rc != 0)
-			return rc;
-	} else {
-		std::vector<float> g;
-		std::vector<float> v;
-		int rc = decode_raw_to_f32(*rt_g, g, err);
-		if (rc != 0)
-			return rc;
-		rc = decode_raw_to_f32(*rt_v, v, err);
-		if (rc != 0)
-			return rc;
-		if (g.size() != d0) {
-			set_err(err, "SNAC weight_g size mismatch on " + rt_g->raw_name);
-			return -EINVAL;
-		}
-		const size_t slice = static_cast<size_t>(d_chan) * d_k;
-		if (v.size() != static_cast<size_t>(d0) * slice) {
-			set_err(err, "SNAC weight_v size mismatch on " + rt_v->raw_name);
-			return -EINVAL;
-		}
-		raw_w.resize(v.size());
-		for (uint32_t o = 0u; o < d0; ++o) {
-			const float *vp = v.data() + static_cast<size_t>(o) * slice;
-			float *wp = raw_w.data() + static_cast<size_t>(o) * slice;
-			double sq = 0.0;
-			for (size_t i = 0u; i < slice; ++i)
-				sq += static_cast<double>(vp[i]) * static_cast<double>(vp[i]);
-			const double norm = std::sqrt(sq);
-			const double scale =
-				(norm > 1e-12) ? (static_cast<double>(g[o]) / norm) : 0.0;
-			for (size_t i = 0u; i < slice; ++i)
-				wp[i] = static_cast<float>(static_cast<double>(vp[i]) * scale);
-		}
-	}
-
-	const size_t slice = static_cast<size_t>(d_chan) * d_k;
-	out_canon.resize(static_cast<size_t>(d0) * slice);
-	if (!is_mlx) {
-		out_canon = std::move(raw_w);
-	} else {
-		for (uint32_t o = 0u; o < d0; ++o) {
-			const float *src = raw_w.data() + static_cast<size_t>(o) * slice;
-			float *dst = out_canon.data() + static_cast<size_t>(o) * slice;
-			for (uint32_t k = 0u; k < d_k; ++k) {
-				for (uint32_t c = 0u; c < d_chan; ++c) {
-					dst[static_cast<size_t>(c) * d_k + k] =
-						src[static_cast<size_t>(k) * d_chan + c];
-				}
-			}
-		}
-	}
-	return 0;
-}
-
-int load_snac_conv1d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                     const std::string &pfx_mlx, const std::string &pfx_pt, uint32_t out_c,
-                     uint32_t in_c, uint32_t k, uint32_t stride, uint32_t dilation, uint32_t groups,
-                     bool has_bias, bool archive_is_mlx, TtsConv1dF32 &dst, std::string *err)
-{
-	dst = TtsConv1dF32{};
-	dst.out_channels = out_c;
-	dst.in_channels = in_c / groups;
-	dst.kernel_size = k;
-	dst.stride = stride;
-	dst.dilation = dilation;
-	dst.groups = groups;
-	int rc = load_wn_conv_3d(raw, pfx_mlx, pfx_pt, out_c, dst.in_channels, k, archive_is_mlx,
-	                         dst.weight, err);
-	if (rc != 0)
-		return rc;
-	if (has_bias) {
-		rc = load_vec_any(raw, {pfx_mlx + ".bias", pfx_pt + ".bias"}, out_c, dst.bias, err,
-		                  pfx_mlx.c_str());
-		if (rc != 0)
-			return rc;
-	}
-	return 0;
-}
-
-int load_snac_conv_t1d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                       const std::string &pfx_mlx, const std::string &pfx_pt, uint32_t in_c,
-                       uint32_t out_c, uint32_t k, uint32_t stride, bool archive_is_mlx,
-                       TtsConvTranspose1dF32 &dst, std::string *err)
-{
-	dst = TtsConvTranspose1dF32{};
-	dst.in_channels = in_c;
-	dst.out_channels = out_c;
-	dst.kernel_size = k;
-	dst.stride = stride;
-	int rc = load_wn_conv_3d(raw, pfx_mlx, pfx_pt, in_c, out_c, k, archive_is_mlx, dst.weight,
-	                         err);
-	if (rc != 0)
-		return rc;
-	return load_vec_any(raw, {pfx_mlx + ".bias", pfx_pt + ".bias"}, out_c, dst.bias, err,
-	                    pfx_mlx.c_str());
-}
-
-struct SnacResUnitHost {
-	std::vector<float> act1_alpha;
-	TtsConv1dF32 conv1;
-	std::vector<float> act2_alpha;
-	TtsConv1dF32 conv2;
-	uint32_t dilation = 1u;
-};
-
-struct SnacBlockHost {
-	std::vector<float> snake_alpha;
-	TtsConvTranspose1dF32 conv_t;
-	TtsConv1dF32 noise_linear;
-	SnacResUnitHost res[3];
-	uint32_t stride = 1u;
-	uint32_t in_channels = 0u;
-	uint32_t out_channels = 0u;
-};
-
-struct SnacHostWeights {
-	std::array<std::vector<float>, 3> codebooks;
-	std::array<TtsConv1dF32, 3> out_proj;
-	TtsConv1dF32 stem_conv0;
-	TtsConv1dF32 stem_conv1;
-	std::array<SnacBlockHost, 4> blocks;
-	std::vector<float> head_alpha;
-	TtsConv1dF32 head_conv;
-};
 
 struct DevVec {
 	void *p = nullptr;
@@ -399,7 +134,7 @@ public:
 		unload();
 		SnacConfig cfg;
 		SnacHostWeights hw;
-		int rc = load_host_weights(model_path, cfg, hw, err);
+		int rc = snac_load_host_weights(model_path, cfg, hw, err);
 		if (rc != 0)
 			return rc;
 
@@ -480,185 +215,6 @@ private:
 		void *p = nullptr;
 		size_t bytes = 0u;
 	};
-
-	int load_host_weights(const std::string &model_path, SnacConfig &cfg, SnacHostWeights &hw,
-	                      std::string *err)
-	{
-		cfg = SnacConfig{};
-		std::string dir_for_cfg =
-			is_dir_path(model_path) ? model_path : hf_parent_dir(model_path);
-
-		std::string cfg_raw;
-		if (!dir_for_cfg.empty() &&
-		    hf_read_file_string(hf_join_path(dir_for_cfg, "config.json"), cfg_raw)) {
-			JsonValue cj;
-			if (json_parse(cfg_raw, cj, err) != 0 || !cj.is_object()) {
-				if (err && err->empty())
-					set_err(err, "invalid SNAC config.json");
-				return -EINVAL;
-			}
-			auto u32 = [&](const char *k, uint32_t &dst) {
-				if (const JsonValue *v = cj.find(k);
-				    v && v->is_number() && v->as_int(0) > 0)
-					dst = static_cast<uint32_t>(v->as_int(0));
-			};
-			u32("sampling_rate", cfg.sampling_rate);
-			u32("encoder_dim", cfg.encoder_dim);
-			u32("decoder_dim", cfg.decoder_dim);
-			u32("codebook_size", cfg.codebook_size);
-			u32("codebook_dim", cfg.codebook_dim);
-			u32("latent_dim", cfg.latent_dim_override);
-			if (const JsonValue *nv = cj.find("noise"); nv && nv->is_bool())
-				cfg.noise = nv->as_bool();
-			if (const JsonValue *dv = cj.find("depthwise"); dv && dv->is_bool())
-				cfg.depthwise = dv->as_bool();
-			if (const JsonValue *dr = cj.find("decoder_rates");
-			    dr && dr->is_array() && dr->as_array().size() == 4u) {
-				for (size_t i = 0u; i < 4u; ++i) {
-					if (dr->as_array()[i].is_number() &&
-					    dr->as_array()[i].as_int(0) > 0) {
-						cfg.decoder_rates[i] = static_cast<uint32_t>(
-							dr->as_array()[i].as_int(0));
-					}
-				}
-			}
-			if (const JsonValue *vq = cj.find("vq_strides");
-			    vq && vq->is_array() && vq->as_array().size() == 3u) {
-				for (size_t i = 0u; i < 3u; ++i) {
-					if (vq->as_array()[i].is_number() &&
-					    vq->as_array()[i].as_int(0) > 0) {
-						cfg.vq_strides[i] = static_cast<uint32_t>(
-							vq->as_array()[i].as_int(0));
-					}
-				}
-			}
-		}
-
-		if (!cfg.valid()) {
-			set_err(err, "invalid SNAC 24 kHz configuration");
-			return -EINVAL;
-		}
-
-		SafetensorsHfArchive archive;
-		int rc = archive.open_weights_only(model_path, err);
-		if (rc != 0)
-			return rc;
-		const auto &raw = archive.raw_tensors();
-
-		const uint32_t L = cfg.latent_dim();
-		const uint32_t D = cfg.decoder_dim;
-		const uint32_t cb_size = cfg.codebook_size;
-		const uint32_t cb_dim = cfg.codebook_dim;
-
-		bool archive_is_mlx = (raw.find("decoder.model.layers.0.weight_v") != raw.end() ||
-		                       raw.find("decoder.model.layers.0.weight") != raw.end());
-		if (const SafetensorsRawTensor *stem_v = find_tensor_any(
-			    raw, {"decoder.model.layers.0.weight_v", "decoder.model.0.weight_v",
-		                  "decoder.model.layers.0.parametrizations.weight.original1",
-		                  "decoder.model.0.parametrizations.weight.original1",
-		                  "decoder.model.layers.0.weight", "decoder.model.0.weight"});
-		    stem_v && stem_v->shape.size() == 3u) {
-			const uint32_t expect_c = cfg.depthwise ? 1u : L;
-			if (expect_c != 7u) {
-				if (stem_v->shape[1] == 7u && stem_v->shape[2] == expect_c)
-					archive_is_mlx = true;
-				else if (stem_v->shape[1] == expect_c && stem_v->shape[2] == 7u)
-					archive_is_mlx = false;
-			}
-		}
-
-		for (uint32_t q = 0u; q < 3u; ++q) {
-			const std::string qp = "quantizer.quantizers." + std::to_string(q);
-			rc = load_vec_any(raw, {qp + ".codebook.weight"},
-			                  static_cast<size_t>(cb_size) * cb_dim, hw.codebooks[q],
-			                  err, (qp + ".codebook.weight").c_str());
-			if (rc != 0)
-				return rc;
-			rc = load_snac_conv1d(raw, qp + ".out_proj", qp + ".out_proj", L, cb_dim,
-			                      1u, 1u, 1u, 1u, true, archive_is_mlx, hw.out_proj[q],
-			                      err);
-			if (rc != 0)
-				return rc;
-		}
-
-		const uint32_t stem_groups = cfg.depthwise ? L : 1u;
-		rc = load_snac_conv1d(raw, "decoder.model.layers.0", "decoder.model.0", L, L, 7u,
-		                      1u, 1u, stem_groups, true, archive_is_mlx, hw.stem_conv0,
-		                      err);
-		if (rc != 0)
-			return rc;
-		rc = load_snac_conv1d(raw, "decoder.model.layers.1", "decoder.model.1", D, L, 1u,
-		                      1u, 1u, 1u, true, archive_is_mlx, hw.stem_conv1, err);
-		if (rc != 0)
-			return rc;
-
-		constexpr uint32_t kDilations[3] = {1u, 3u, 9u};
-		for (uint32_t b = 0u; b < 4u; ++b) {
-			SnacBlockHost &blk = hw.blocks[b];
-			const uint32_t idx = 2u + b;
-			const uint32_t c_in = D >> b;
-			const uint32_t c_out = c_in >> 1u;
-			const uint32_t stride = cfg.decoder_rates[b];
-			blk.stride = stride;
-			blk.in_channels = c_in;
-			blk.out_channels = c_out;
-
-			const std::string bm =
-				"decoder.model.layers." + std::to_string(idx) + ".block.layers.";
-			const std::string bp = "decoder.model." + std::to_string(idx) + ".block.";
-
-			rc = load_vec_any(raw, {bm + "0.alpha", bp + "0.alpha"}, c_in,
-			                  blk.snake_alpha, err, (bm + "0.alpha").c_str());
-			if (rc != 0)
-				return rc;
-			rc = load_snac_conv_t1d(raw, bm + "1", bp + "1", c_in, c_out, 2u * stride,
-			                        stride, archive_is_mlx, blk.conv_t, err);
-			if (rc != 0)
-				return rc;
-			if (cfg.noise) {
-				rc = load_snac_conv1d(raw, bm + "2.linear", bp + "2.linear", c_out,
-				                      c_out, 1u, 1u, 1u, 1u, false, archive_is_mlx,
-				                      blk.noise_linear, err);
-				if (rc != 0)
-					return rc;
-			}
-			const uint32_t res_base = cfg.noise ? 3u : 2u;
-			for (uint32_t r = 0u; r < 3u; ++r) {
-				const uint32_t r_idx = res_base + r;
-				const std::string rm =
-					bm + std::to_string(r_idx) + ".block.layers.";
-				const std::string rp = bp + std::to_string(r_idx) + ".block.";
-				SnacResUnitHost &ru = blk.res[r];
-				ru.dilation = kDilations[r];
-				rc = load_vec_any(raw, {rm + "0.alpha", rp + "0.alpha"}, c_out,
-				                  ru.act1_alpha, err, (rm + "0.alpha").c_str());
-				if (rc != 0)
-					return rc;
-				rc = load_snac_conv1d(raw, rm + "1", rp + "1", c_out, c_out, 7u, 1u,
-				                      ru.dilation, cfg.depthwise ? c_out : 1u, true,
-				                      archive_is_mlx, ru.conv1, err);
-				if (rc != 0)
-					return rc;
-				rc = load_vec_any(raw, {rm + "2.alpha", rp + "2.alpha"}, c_out,
-				                  ru.act2_alpha, err, (rm + "2.alpha").c_str());
-				if (rc != 0)
-					return rc;
-				rc = load_snac_conv1d(raw, rm + "3", rp + "3", c_out, c_out, 1u, 1u,
-				                      1u, 1u, true, archive_is_mlx, ru.conv2, err);
-				if (rc != 0)
-					return rc;
-			}
-		}
-
-		const uint32_t c_final = D >> 4u;
-		rc = load_vec_any(raw, {"decoder.model.layers.6.alpha", "decoder.model.6.alpha"},
-		                  c_final, hw.head_alpha, err, "decoder.model.layers.6.alpha");
-		if (rc != 0)
-			return rc;
-		return load_snac_conv1d(raw, "decoder.model.layers.7", "decoder.model.7", 1u,
-		                        c_final, 7u, 1u, 1u, 1u, true, archive_is_mlx, hw.head_conv,
-		                        err);
-	}
 
 	int init_runtime(std::string *err)
 	{
@@ -865,7 +421,7 @@ private:
 			rc = upload_conv1d(hw.stem_conv1, stem_conv1_, err, "snac.stem1");
 
 		for (uint32_t b = 0u; rc == 0 && b < 4u; ++b) {
-			const SnacBlockHost &sb = hw.blocks[b];
+			const SnacDecoderBlockWeights &sb = hw.blocks[b];
 			DevSnacBlock &db = blocks_[b];
 			db.stride = sb.stride;
 			db.in_channels = sb.in_channels;
@@ -877,7 +433,7 @@ private:
 				rc = upload_conv1d(sb.noise_linear, db.noise_linear, err,
 				                   "snac.blk.noise");
 			for (uint32_t r = 0u; rc == 0 && r < 3u; ++r) {
-				const SnacResUnitHost &sr = sb.res[r];
+				const SnacResUnitWeights &sr = sb.res[r];
 				DevSnacResUnit &dr = db.res[r];
 				dr.dilation = sr.dilation;
 				rc = upload_vec_f32(sr.act1_alpha, dr.act1_alpha, err,

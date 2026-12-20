@@ -24,6 +24,7 @@
 #include "orpheus_config.h"
 #include "orpheus_tts_model.h"
 #include "qwen3_tts_model.h"
+#include "safetensors_hf.h"
 #include "snac_decoder_backend.h"
 #include "tokenizer.h"
 #include "tts_engine.h"
@@ -1367,6 +1368,284 @@ static void test_espeak_span_stitching()
 	CHECK(out == "keep");
 }
 
+void test_shared_host_weight_loaders()
+{
+	std::printf("[test] shared snac_load_host_weights + kokoro_load_host_weights\n");
+	TempDir tmp("host_loaders");
+	std::string err;
+
+	/* 1. SNAC: MLX vs PyTorch layouts produce identical canonical host weights + weight-norm folding. */
+	{
+		const auto snac_mlx = tmp.path / "snac_mlx";
+		const auto snac_pt = tmp.path / "snac_pt";
+		build_synthetic_snac_checkpoint(snac_mlx, true);
+		build_synthetic_snac_checkpoint(snac_pt, false);
+
+		SnacConfig cfg_mlx, cfg_pt;
+		SnacHostWeights hw_mlx, hw_pt;
+		CHECK(snac_load_host_weights(snac_mlx.string(), cfg_mlx, hw_mlx, &err) == 0);
+		CHECK(snac_load_host_weights(snac_pt.string(), cfg_pt, hw_pt, &err) == 0);
+
+		CHECK(cfg_mlx.sampling_rate == 24000u);
+		CHECK(cfg_mlx.latent_dim() == 32u);
+		CHECK(cfg_mlx.decoder_dim == 32u);
+		CHECK(cfg_mlx.samples_per_frame() == 256u);
+		CHECK(cfg_mlx.sampling_rate == cfg_pt.sampling_rate);
+		CHECK(cfg_mlx.decoder_dim == cfg_pt.decoder_dim);
+
+		auto check_vec_eq = [&](const std::vector<float> &a, const std::vector<float> &b) {
+			CHECK(a.size() == b.size());
+			CHECK(!a.empty());
+			for (size_t i = 0u; i < std::min(a.size(), b.size()); ++i)
+				CHECK_NEAR(a[i], b[i], 1e-6);
+		};
+		auto check_conv_eq = [&](const TtsConv1dF32 &a, const TtsConv1dF32 &b) {
+			CHECK(a.out_channels == b.out_channels);
+			CHECK(a.in_channels == b.in_channels);
+			CHECK(a.kernel_size == b.kernel_size);
+			CHECK(a.stride == b.stride);
+			CHECK(a.dilation == b.dilation);
+			CHECK(a.groups == b.groups);
+			check_vec_eq(a.weight, b.weight);
+			if (!a.bias.empty() || !b.bias.empty())
+				check_vec_eq(a.bias, b.bias);
+		};
+		auto check_convt_eq = [&](const TtsConvTranspose1dF32 &a,
+		                          const TtsConvTranspose1dF32 &b) {
+			CHECK(a.in_channels == b.in_channels);
+			CHECK(a.out_channels == b.out_channels);
+			CHECK(a.kernel_size == b.kernel_size);
+			CHECK(a.stride == b.stride);
+			check_vec_eq(a.weight, b.weight);
+			check_vec_eq(a.bias, b.bias);
+		};
+
+		for (uint32_t q = 0u; q < 3u; ++q) {
+			check_vec_eq(hw_mlx.codebooks[q], hw_pt.codebooks[q]);
+			check_conv_eq(hw_mlx.out_proj[q], hw_pt.out_proj[q]);
+		}
+		check_conv_eq(hw_mlx.stem_conv0, hw_pt.stem_conv0);
+		check_conv_eq(hw_mlx.stem_conv1, hw_pt.stem_conv1);
+		for (uint32_t b = 0u; b < 4u; ++b) {
+			CHECK(hw_mlx.blocks[b].stride == hw_pt.blocks[b].stride);
+			CHECK(hw_mlx.blocks[b].in_channels == hw_pt.blocks[b].in_channels);
+			CHECK(hw_mlx.blocks[b].out_channels == hw_pt.blocks[b].out_channels);
+			check_vec_eq(hw_mlx.blocks[b].snake_alpha, hw_pt.blocks[b].snake_alpha);
+			check_convt_eq(hw_mlx.blocks[b].conv_t, hw_pt.blocks[b].conv_t);
+			check_conv_eq(hw_mlx.blocks[b].noise_linear, hw_pt.blocks[b].noise_linear);
+			for (uint32_t r = 0u; r < 3u; ++r) {
+				CHECK(hw_mlx.blocks[b].res[r].dilation ==
+				      hw_pt.blocks[b].res[r].dilation);
+				check_vec_eq(hw_mlx.blocks[b].res[r].act1_alpha,
+				             hw_pt.blocks[b].res[r].act1_alpha);
+				check_conv_eq(hw_mlx.blocks[b].res[r].conv1,
+				              hw_pt.blocks[b].res[r].conv1);
+				check_vec_eq(hw_mlx.blocks[b].res[r].act2_alpha,
+				             hw_pt.blocks[b].res[r].act2_alpha);
+				check_conv_eq(hw_mlx.blocks[b].res[r].conv2,
+				              hw_pt.blocks[b].res[r].conv2);
+			}
+		}
+		check_vec_eq(hw_mlx.head_alpha, hw_pt.head_alpha);
+		check_conv_eq(hw_mlx.head_conv, hw_pt.head_conv);
+
+		/* Verify exact weight_norm folding + MLX [O,K,I] -> [O,I,K] transpose math. */
+		SafetensorsHfArchive ar_mlx;
+		CHECK(ar_mlx.open_weights_only(snac_mlx.string(), &err) == 0);
+		const auto &raw_mlx = ar_mlx.raw_tensors();
+		const auto it_g = raw_mlx.find("decoder.model.layers.1.weight_g");
+		const auto it_v = raw_mlx.find("decoder.model.layers.1.weight_v");
+		CHECK(it_g != raw_mlx.end() && it_v != raw_mlx.end());
+		if (it_g != raw_mlx.end() && it_v != raw_mlx.end()) {
+			const uint32_t d0 = 32u;
+			const uint32_t chan = 32u;
+			for (uint32_t o = 0u; o < d0; ++o) {
+				float g_o = 0.0f;
+				std::memcpy(&g_o, it_g->second.data + o * sizeof(float),
+				            sizeof(float));
+				double norm_sq = 0.0;
+				for (uint32_t c = 0u; c < chan; ++c) {
+					const float val =
+						hw_mlx.stem_conv1
+							.weight[static_cast<size_t>(o) * chan + c];
+					norm_sq +=
+						static_cast<double>(val) * static_cast<double>(val);
+				}
+				CHECK_NEAR(std::sqrt(norm_sq), g_o, 1e-5);
+			}
+		}
+	}
+
+	/* 2. SNAC error paths: missing path, invalid JSON, bad config values, truncated weights. */
+	{
+		SnacConfig cfg;
+		SnacHostWeights hw;
+		err.clear();
+		CHECK(snac_load_host_weights((tmp.path / "nonexistent_snac").string(), cfg, hw,
+		                             &err) != 0);
+		CHECK(!err.empty());
+
+		const auto bad_json_dir = tmp.path / "snac_bad_json";
+		write_text_file(bad_json_dir / "config.json", "{not json");
+		err.clear();
+		CHECK(snac_load_host_weights(bad_json_dir.string(), cfg, hw, &err) == -EINVAL);
+		CHECK(!err.empty());
+
+		const auto bad_cfg_dir = tmp.path / "snac_bad_cfg";
+		write_text_file(bad_cfg_dir / "config.json", "{\"decoder_dim\": 7}");
+		err.clear();
+		CHECK(snac_load_host_weights(bad_cfg_dir.string(), cfg, hw, &err) == -EINVAL);
+		CHECK(!err.empty());
+
+		const auto trunc_dir = tmp.path / "snac_trunc";
+		write_text_file(trunc_dir / "config.json",
+		                "{\"sampling_rate\":24000,\"encoder_dim\":2,\"decoder_dim\":32,"
+		                "\"codebook_size\":16,\"codebook_dim\":4}");
+		write_safetensors_file(
+			trunc_dir / "model.safetensors",
+			{SafetensorsEntry{"quantizer.quantizers.0.codebook.weight",
+		                          "F32",
+		                          {16u, 4u},
+		                          f32_bytes(std::vector<float>(16u * 4u, 0.1f))}});
+		err.clear();
+		CHECK(snac_load_host_weights(trunc_dir.string(), cfg, hw, &err) == -ENOENT);
+		CHECK(!err.empty());
+
+		const auto bad_len_dir = tmp.path / "snac_bad_len";
+		build_synthetic_snac_checkpoint(bad_len_dir, true);
+		write_safetensors_file(
+			bad_len_dir / "model.safetensors",
+			{SafetensorsEntry{"quantizer.quantizers.0.codebook.weight",
+		                          "F32",
+		                          {16u, 3u}, /* expected 16 * 4 = 64 */
+		                          f32_bytes(std::vector<float>(16u * 3u, 0.1f))}});
+		err.clear();
+		CHECK(snac_load_host_weights(bad_len_dir.string(), cfg, hw, &err) == -EINVAL);
+		CHECK(!err.empty());
+	}
+
+	/* 3. Kokoro: PT F32 + MLX 8-bit/4-bit conv layout normalization & weight-norm folding. */
+	{
+		const auto pt_dir = tmp.path / "kokoro_pt";
+		const auto mlx8_dir = tmp.path / "kokoro_mlx8";
+		const auto mlx4_dir = tmp.path / "kokoro_mlx4";
+		build_synthetic_kokoro_checkpoint(pt_dir, false, 0u);
+		build_synthetic_kokoro_checkpoint(mlx8_dir, true, 8u);
+		build_synthetic_kokoro_checkpoint(mlx4_dir, true, 4u);
+
+		auto load_dir = [&](const std::filesystem::path &dir, KokoroConfig &out_cfg,
+		                    KokoroHostWeights &out_hw) {
+			std::unique_ptr<ModelStore> store;
+			CHECK(open_model_store(dir.string(), store, &err) == 0);
+			ModelConfig mc{};
+			CHECK(store->parse_model_config(mc, &err) == 0);
+			out_cfg = mc.kokoro;
+			CHECK(kokoro_load_host_weights(*store, out_cfg, out_hw, &err) == 0);
+		};
+
+		KokoroConfig pt_cfg, mlx8_cfg, mlx4_cfg;
+		KokoroHostWeights pt_hw, mlx8_hw, mlx4_hw;
+		load_dir(pt_dir, pt_cfg, pt_hw);
+		load_dir(mlx8_dir, mlx8_cfg, mlx8_hw);
+		load_dir(mlx4_dir, mlx4_cfg, mlx4_hw);
+
+		/* text_encoder.cnn.* precedes the BiLSTM divergence in build_synthetic_kokoro_checkpoint
+		 * and shares the exact flat raw array across PT [O,I,K] and MLX [O,K,I]:
+		 * verify MLX8 == MLX4 and exact [O,K,I] -> [O,I,K] transpose against PT. */
+		CHECK(pt_hw.te_cnn.size() == 2u);
+		CHECK(mlx8_hw.te_cnn.size() == 2u);
+		CHECK(mlx4_hw.te_cnn.size() == 2u);
+		for (size_t i = 0u; i < 2u; ++i) {
+			CHECK(pt_hw.te_cnn[i].out_channels == 64u);
+			CHECK(pt_hw.te_cnn[i].in_channels == 64u);
+			CHECK(pt_hw.te_cnn[i].kernel_size == 5u);
+			CHECK(pt_hw.te_cnn[i].weight.size() == 64u * 64u * 5u);
+			CHECK(mlx8_hw.te_cnn[i].weight.size() == pt_hw.te_cnn[i].weight.size());
+			CHECK(mlx4_hw.te_cnn[i].weight.size() == pt_hw.te_cnn[i].weight.size());
+			for (size_t idx = 0u; idx < pt_hw.te_cnn[i].weight.size(); ++idx) {
+				CHECK_NEAR(mlx8_hw.te_cnn[i].weight[idx],
+				           mlx4_hw.te_cnn[i].weight[idx], 1e-6);
+			}
+			for (uint32_t o = 0u; o < 64u; ++o) {
+				for (uint32_t c = 0u; c < 64u; ++c) {
+					for (uint32_t k = 0u; k < 5u; ++k) {
+						const size_t mlx_idx =
+							(static_cast<size_t>(o) * 64u + c) * 5u + k;
+						const size_t pt_idx =
+							(static_cast<size_t>(o) * 5u + k) * 64u + c;
+						CHECK_NEAR(mlx8_hw.te_cnn[i].weight[mlx_idx],
+						           pt_hw.te_cnn[i].weight[pt_idx], 1e-6);
+					}
+				}
+			}
+		}
+
+		/* Check generator conv_transpose + resblocks + conv_post shapes & finiteness. */
+		CHECK(mlx4_hw.gen_ups.size() == 2u);
+		CHECK(mlx4_hw.gen_ups[0].in_channels == 32u);
+		CHECK(mlx4_hw.gen_ups[0].out_channels == 16u);
+		CHECK(mlx4_hw.gen_ups[0].kernel_size == 8u);
+		CHECK(mlx4_hw.gen_ups[0].stride == 4u);
+		CHECK(mlx4_hw.gen_resblocks.size() == 4u);
+		CHECK(mlx4_hw.gen_conv_post.out_channels == 10u);
+		CHECK(mlx4_hw.gen_conv_post.in_channels == 8u);
+		CHECK(mlx4_hw.gen_conv_post.kernel_size == 7u);
+		for (float v : mlx4_hw.gen_conv_post.weight)
+			CHECK(std::isfinite(v));
+
+		/* Verify exact weight_norm folding norm on gen_conv_post in MLX checkpoint. */
+		SafetensorsHfArchive ar_mlx4;
+		CHECK(ar_mlx4.open_weights_only((mlx4_dir / "kokoro-v1_0.safetensors").string(),
+		                                &err) == 0);
+		const auto it_post_g =
+			ar_mlx4.raw_tensors().find("decoder.generator.conv_post.weight_g");
+		CHECK(it_post_g != ar_mlx4.raw_tensors().end());
+		if (it_post_g != ar_mlx4.raw_tensors().end()) {
+			const size_t slice = 8u * 7u;
+			for (uint32_t o = 0u; o < 10u; ++o) {
+				float g_o = 0.0f;
+				std::memcpy(&g_o, it_post_g->second.data + o * sizeof(float),
+				            sizeof(float));
+				double sq = 0.0;
+				for (size_t k = 0u; k < slice; ++k) {
+					const float v =
+						mlx4_hw.gen_conv_post
+							.weight[static_cast<size_t>(o) * slice + k];
+					sq += static_cast<double>(v) * static_cast<double>(v);
+				}
+				CHECK_NEAR(std::sqrt(sq), g_o, 1e-5);
+			}
+		}
+
+		/* 4. Kokoro error paths: unopened store, invalid config, missing tensor. */
+		KokoroHostWeights err_hw;
+		std::unique_ptr<ModelStore> pt_store;
+		CHECK(open_model_store(pt_dir.string(), pt_store, &err) == 0);
+
+		KokoroConfig bad_cfg = pt_cfg;
+		bad_cfg.hidden_dim = 0u;
+		err.clear();
+		CHECK(kokoro_load_host_weights(*pt_store, bad_cfg, err_hw, &err) == -EINVAL);
+		CHECK(!err.empty());
+
+		const auto empty_dir = tmp.path / "kokoro_missing_tensor";
+		write_text_file(empty_dir / "config.json",
+		                json_stringify(make_kokoro_config_json(64u, 64u, 4u, 128u, 64u, 64u,
+		                                                       32u, 16u, 32u)));
+		write_safetensors_file(
+			empty_dir / "kokoro-v1_0.safetensors",
+			{SafetensorsEntry{"bert.embeddings.word_embeddings.weight",
+		                          "F32",
+		                          {178u, 64u},
+		                          f32_bytes(std::vector<float>(178u * 64u, 0.0f))}});
+		std::unique_ptr<ModelStore> trunc_store;
+		CHECK(open_model_store(empty_dir.string(), trunc_store, &err) == 0);
+		err.clear();
+		CHECK(kokoro_load_host_weights(*trunc_store, pt_cfg, err_hw, &err) == -ENOENT);
+		CHECK(!err.empty());
+	}
+}
+
 int main()
 {
 	test_config_detection();
@@ -1375,6 +1654,7 @@ int main()
 	test_round1_review_regressions();
 	test_espeak_span_stitching();
 	test_qwen3_tts_polymorphic();
+	test_shared_host_weight_loaders();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "FAILED %d checks\n", g_failures);
