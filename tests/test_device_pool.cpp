@@ -3702,6 +3702,143 @@ void test_router_auto_chunk_reservation_and_forwarding()
 	std::printf("  [PASS] router auto-chunk reservation and --prefill-chunk forwarding\n");
 }
 
+static void test_observer_lease_invariants()
+{
+	/* Verify:
+	 * 1. acquire_observer on unknown model -> NotFound.
+	 * 2. acquire_observer on Unloaded model -> NotLoaded (never spawns a child).
+	 * 3. acquire_observer on Ready model -> Ok, does NOT bump active_requests or last_used_ms.
+	 * 4. Idle TTL still expires while observed; unload_model does not return -EBUSY while observed
+	 *    and waits for the in-flight observer to release before stopping the child.
+	 * 5. acquire_observer after shutdown_all() -> ShuttingDown.
+	 */
+	FakeCluster c;
+	std::atomic<bool> observer_released{false};
+	std::atomic<bool> stopped_before_observer_release{false};
+
+	ChildProcessOps ops = c.ops();
+	auto orig_stop = ops.stop_and_reap;
+	ops.stop_and_reap = [&](pid_t pid) {
+		if (!observer_released.load(std::memory_order_acquire))
+			stopped_before_observer_release.store(true, std::memory_order_release);
+		orig_stop(pid);
+	};
+
+	RouterModelConfig m1 = make_model(c, "m1", 4ull * kGiB, "metal");
+	RouterConfig cfg = make_config({m1}, /*max_loaded=*/8u, /*idle_ttl=*/10u);
+
+	DevicePoolManager pool(ops);
+	init_ok(pool, cfg);
+
+	/* 1. Unknown model */
+	{
+		AcquireResult r = pool.acquire_observer("does-not-exist");
+		CHECK(r.error == AcquireError::NotFound);
+		CHECK_STR(acquire_error_name(r.error), "model_not_found");
+	}
+	/* 2. Unloaded model -> NotLoaded, zero spawns */
+	{
+		AcquireResult r = pool.acquire_observer("m1");
+		CHECK(r.error == AcquireError::NotLoaded);
+		CHECK_STR(acquire_error_name(r.error), "model_not_loaded");
+		CHECK(c.spawns() == 0);
+	}
+
+	/* Load m1 normally, then release request lease */
+	{
+		AcquireResult load = pool.acquire("m1", 5000u);
+		CHECK(load.ok());
+		CHECK(!load.lease.is_observer());
+		CHECK(c.spawns() == 1);
+	}
+	const int64_t initial_last_used = slot_of(pool.snapshot(), "m1").last_used_ms;
+	c.advance(6000);
+
+	/* 3. Observer lease does not bump active_requests or last_used_ms; move preserves observer_ */
+	{
+		AcquireResult obs = pool.acquire_observer("m1");
+		CHECK(obs.ok());
+		CHECK(obs.lease.is_observer());
+		SlotLease moved_lease = std::move(obs.lease);
+		CHECK(!obs.lease.valid());
+		CHECK(moved_lease.valid());
+		CHECK(moved_lease.is_observer());
+		CHECK(moved_lease.port() > 0u);
+		CHECK(!moved_lease.child_token().empty());
+		const PoolStatusSnapshot snap = pool.snapshot();
+		CHECK(slot_of(snap, "m1").active_requests == 0u);
+		CHECK(slot_of(snap, "m1").last_used_ms == initial_last_used);
+	}
+	CHECK(slot_of(pool.snapshot(), "m1").last_used_ms == initial_last_used);
+
+	/* 4. Hold an observer lease across unload_model(): must succeed (not -EBUSY) and wait for release */
+	{
+		AcquireResult obs = pool.acquire_observer("m1");
+		CHECK(obs.ok());
+		std::thread releaser([&]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+			observer_released.store(true, std::memory_order_release);
+			obs.lease.release();
+		});
+		std::string uerr;
+		const int urc = pool.unload_model("m1", /*force=*/false, &uerr);
+		releaser.join();
+		CHECK(urc == 0);
+		CHECK(!stopped_before_observer_release.load());
+		CHECK(c.stops() == 1);
+	}
+
+	/* 5. Reload and verify idle TTL still fires after observer polls */
+	observer_released.store(true, std::memory_order_release);
+	{
+		AcquireResult load = pool.acquire("m1", 5000u);
+		CHECK(load.ok());
+	}
+	c.advance(5000);
+	{
+		AcquireResult obs = pool.acquire_observer("m1");
+		CHECK(obs.ok());
+	}
+	c.advance(6000); /* 11 s since last real request > 10 s idle_ttl_sec */
+	pool.reap_idle_now();
+	CHECK(slot_of(pool.snapshot(), "m1").state == SlotState::Unloaded);
+
+	/* 5b. Draining slot after reload_config() rejects new acquire_observer() with NotFound,
+	 * while an already-held observer lease still releases and drains cleanly. */
+	{
+		AcquireResult req = pool.acquire("m1", 5000u);
+		CHECK(req.ok());
+		AcquireResult existing_obs = pool.acquire_observer("m1");
+		CHECK(existing_obs.ok());
+
+		RouterConfig empty_cfg = make_config({}, /*max_loaded=*/8u, /*idle_ttl=*/10u);
+		std::string rerr;
+		CHECK(pool.reload_config(empty_cfg, &rerr) == 0);
+		CHECK(has_slot(pool.snapshot(), "m1"));
+		CHECK(slot_of(pool.snapshot(), "m1").draining);
+		CHECK(slot_of(pool.snapshot(), "m1").state == SlotState::Ready);
+
+		AcquireResult blocked_obs = pool.acquire_observer("m1");
+		CHECK(blocked_obs.error == AcquireError::NotFound);
+
+		existing_obs.lease.release();
+		req.lease.release();
+		pool.reap_idle_now();
+		CHECK(!has_slot(pool.snapshot(), "m1"));
+		CHECK(c.stops() == 3);
+	}
+
+	/* 6. Shutting down -> ShuttingDown */
+	pool.shutdown_all();
+	{
+		AcquireResult r = pool.acquire_observer("m1");
+		CHECK(r.error == AcquireError::ShuttingDown);
+		CHECK_STR(acquire_error_name(r.error), "shutting_down");
+	}
+
+	std::printf("  [PASS] observer lease invariants\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -3746,6 +3883,7 @@ int main(int argc, char **argv)
 	test_router_prefill_chunk_swa_sizing();
 	test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq();
 	test_router_auto_chunk_reservation_and_forwarding();
+	test_observer_lease_invariants();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }

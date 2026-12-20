@@ -300,6 +300,7 @@ struct MockChildServer {
 	std::atomic<int64_t> sse_disconnect_ms{0};
 	std::atomic<bool>  slow_hold_active{false};
 	std::atomic<bool>  release_slow_hold{false};
+	std::atomic<int> telemetry_delay_ms{0};
 
 	std::vector<std::thread> workers;
 	std::mutex               workers_mu;
@@ -497,6 +498,42 @@ struct MockChildServer {
 			if (qpos != std::string::npos) {
 				req_path = target.substr(0u, qpos);
 				query    = target.substr(qpos + 1u);
+			}
+			if (method == "GET" && (req_path == "/v1/status" ||
+			                        req_path == "/metrics" || req_path == "/slots")) {
+				const int delay = telemetry_delay_ms.load();
+				for (int elapsed = 0; elapsed < delay && !stop_flag.load();
+				     elapsed += 20) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				}
+				if (stop_flag.load()) {
+					::close(cfd);
+					return;
+				}
+				std::string ctype = "application/json";
+				std::string resp_body;
+				if (req_path == "/v1/status") {
+					resp_body = "{\"object\":\"list\",\"status\":\"ok\","
+					            "\"model\":\"" +
+					            model_id + "\",\"slots_total\":4}";
+				} else if (req_path == "/metrics") {
+					ctype = "text/plain; version=0.0.4; charset=utf-8";
+					resp_body = "# TYPE cinder_requests_total counter\n"
+						    "cinder_requests_total 7\n";
+				} else {
+					resp_body =
+						"[{\"id\":0,\"state\":\"idle\",\"n_ctx\":4096}]";
+				}
+				std::ostringstream oss;
+				oss << "HTTP/1.1 200 OK\r\n"
+				    << "Content-Type: " << ctype << "\r\n"
+				    << "Content-Length: " << resp_body.size() << "\r\n"
+				    << "Connection: close\r\n\r\n"
+				    << resp_body;
+				std::string s = oss.str();
+				(void)send_all(cfd, s.data(), s.size());
+				::close(cfd);
+				return;
 			}
 			constexpr std::string_view kRespPrefix = "/v1/responses/";
 			constexpr std::string_view kItemsSuffix = "/input_items";
@@ -5411,6 +5448,216 @@ bool test_multiline_sse_model_rewrite_and_response_id_capture()
 	return true;
 }
 
+bool test_observer_telemetry_proxy_routes()
+{
+	MockCluster cluster;
+	RouterConfig cfg;
+	cfg.host = "127.0.0.1";
+	cfg.port = 0u;
+	cfg.auto_policy = AutoPolicy::HipFirst;
+	cfg.discover_cache = false;
+	cfg.max_loaded = 4u;
+	cfg.idle_ttl_sec = 600u;
+	cfg.load_wait_timeout_sec = 5u;
+	cfg.shutdown_timeout_sec = 3u;
+
+	RouterModelConfig m1;
+	m1.id = "org/m1";
+	m1.model = "/mock/org-m1.gguf";
+	m1.model_path = "/mock/org-m1.gguf";
+	m1.aliases = {"m1-alias"};
+	m1.mode_auto = false;
+	m1.mode = FitExecMode::SingleMetal;
+	m1.pin = false;
+	RouterProfile fast;
+	fast.name = "fast";
+	m1.profiles.push_back(fast);
+	cfg.models.push_back(m1);
+
+	RouterServerOptions opts;
+	opts.config = cfg;
+	opts.api_key = "obs-secret";
+	opts.enable_daemon_telemetry = false;
+	cluster.weight_bytes_by_path["/mock/org-m1.gguf"] = 3ull * kGiB;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {
+		{"Authorization", "Bearer obs-secret"}};
+
+	/* 1. Auth enforcement on observer routes */
+	CHECK(http_request(port, "GET", "/slots?model=org%2Fm1").status == 401,
+	      "unauthenticated GET /slots must return 401");
+	CHECK(http_request(port, "GET", "/v1/status?model=org%2Fm1").status == 401,
+	      "unauthenticated GET /v1/status?model=... must return 401");
+	CHECK(http_request(port, "GET", "/metrics?model=org%2Fm1").status == 401,
+	      "unauthenticated GET /metrics?model=... must return 401");
+
+	/* 2. Missing/empty model / non-GET on /slots, /v1/status, /metrics; unknown model */
+	for (const char *path : {"/slots", "/slots?model=", "/slots?model", "/v1/status?model=",
+	                         "/v1/status?model", "/metrics?model=", "/metrics?model"}) {
+		auto r = http_request(port, "GET", path, "", auth);
+		CHECK(r.status == 400, (std::string("GET ") + path + " must return 400").c_str());
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_required",
+		      (std::string("GET ") + path + " must return code=model_required").c_str());
+	}
+	CHECK(http_request(port, "POST", "/slots?model=org%2Fm1", "{}", auth).status == 405,
+	      "POST /slots must return 405");
+	{
+		auto r = http_request(port, "GET", "/v1/status?model=missing", "", auth);
+		CHECK(r.status == 404, "unknown model on /v1/status?model=missing must return 404");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_not_found",
+		      "unknown model must return code=model_not_found");
+	}
+
+	/* 3. Unloaded model -> 409 model_not_loaded, zero cold-loads triggered */
+	for (const char *path :
+	     {"/v1/status?model=org%2Fm1", "/metrics?model=org%2Fm1", "/slots?model=org%2Fm1"}) {
+		auto r = http_request(port, "GET", path, "", auth);
+		CHECK(r.status == 409, "unloaded model telemetry must return 409");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_not_loaded",
+		      "unloaded model telemetry must return code=model_not_loaded");
+	}
+	CHECK(cluster.spawn_count.load() == 0, "observer telemetry must never cold-load a model");
+
+	/* 4. Load org/m1 and verify forwarding */
+	CHECK(http_request(port, "POST", "/v1/models/load", "{\"model\":\"org/m1\"}", auth)
+	                      .status == 200,
+	      "load org/m1");
+	auto child = cluster.child_for("org/m1");
+	CHECK(child != nullptr, "org/m1 child exists");
+
+	/* Router /v1/status without ?model= still returns router status */
+	{
+		auto r = http_request(port, "GET", "/v1/status", "", auth);
+		CHECK(r.status == 200, "GET /v1/status must return 200");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 && j["mode"].as_string() == "router",
+		      "GET /v1/status without model must return router JSON");
+	}
+
+	/* Child /v1/status via encoded model ID, encoded profile, and alias+profile */
+	for (const char *path : {"/v1/status?model=org%2Fm1", "/v1/status?model=org%2Fm1%3Afast",
+	                         "/v1/status?model=m1-alias:fast"}) {
+		auto r = http_request(port, "GET", path, "", auth);
+		CHECK(r.status == 200, "GET /v1/status?model=... must return 200");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 && j["object"].as_string() == "list" &&
+		              j["model"].as_string() == "org/m1",
+		      "child /v1/status JSON mismatch");
+		std::lock_guard<std::mutex> lk(child->mu);
+		CHECK(child->last_path == "/v1/status", "child must receive /v1/status");
+		CHECK(child->last_auth_header == ("Bearer " + child->expected_token),
+		      "child must receive internal child bearer token");
+	}
+
+	/* Child /metrics */
+	{
+		auto r = http_request(port, "GET", "/metrics?model=org%2Fm1", "", auth);
+		CHECK(r.status == 200, "GET /metrics?model=... must return 200");
+		CHECK(r.headers["content-type"].find("text/plain") != std::string::npos,
+		      "child /metrics must preserve text/plain content-type");
+		CHECK(r.body.find("cinder_requests_total 7") != std::string::npos,
+		      "child /metrics body mismatch");
+	}
+
+	/* Child /slots */
+	{
+		auto r = http_request(port, "GET", "/slots?model=org%2Fm1", "", auth);
+		CHECK(r.status == 200, "GET /slots?model=... must return 200");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 && j.is_array() && j.as_array().size() == 1u &&
+		              j.as_array()[0]["n_ctx"].as_int() == 4096,
+		      "child /slots JSON mismatch");
+	}
+
+	/* Verify active_requests remains 0 after observer polls */
+	{
+		auto r = http_request(port, "GET", "/v1/status", "", auth);
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["models"].as_array()[0]["active_requests"].as_int() == 0,
+		      "observer telemetry must not bump active_requests");
+	}
+
+	/* 5. Slow child telemetry timeout returns 502 and NEVER crashes/evicts child */
+	child->telemetry_delay_ms.store(3500);
+	{
+		auto r = http_request(port, "GET", "/slots?model=org%2Fm1", "", auth);
+		CHECK(r.status == 502, "slow child telemetry timeout must return 502");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_telemetry_unavailable",
+		      "slow child telemetry timeout must return code=model_telemetry_unavailable");
+	}
+	child->telemetry_delay_ms.store(0);
+	{
+		auto met = http_request(port, "GET", "/metrics", "", auth);
+		CHECK(met.status == 200 &&
+		              met.body.find("cinder_router_crashes_total 0") != std::string::npos,
+		      "observer timeout must not increment crashes_total");
+		CHECK(cluster.reap_count.load() == 0, "observer timeout must not reap child");
+		auto st = http_request(port, "GET", "/v1/status", "", auth);
+		JsonValue j;
+		CHECK(json_parse(st.body, j) == 0 &&
+		              j["models"].as_array()[0]["state"].as_string() == "ready",
+		      "observer timeout must leave model ready");
+		auto ok = http_request(port, "GET", "/slots?model=org%2Fm1", "", auth);
+		CHECK(ok.status == 200, "child /slots recovers immediately once delay clears");
+	}
+
+	/* 6. RFC 9112 §6.3: 204/304 with descriptive Content-Length never stalls; 1xx -> 502 */
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 204 No Content\r\nContent-Length: "
+					       "42\r\nConnection: close\r\n\r\n";
+	}
+	{
+		auto r = http_request(port, "GET", "/v1/status?model=org%2Fm1", "", auth);
+		CHECK(r.status == 204, "204 with descriptive Content-Length must return 204");
+		CHECK(r.body.empty(), "204 response body must be empty");
+	}
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override = "HTTP/1.1 304 Not Modified\r\nContent-Length: "
+					       "128\r\nConnection: close\r\n\r\n";
+	}
+	{
+		auto r = http_request(port, "GET", "/metrics?model=org%2Fm1", "", auth);
+		CHECK(r.status == 304, "304 with descriptive Content-Length must return 304");
+		CHECK(r.body.empty(), "304 response body must be empty");
+	}
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override =
+			"HTTP/1.1 102 Processing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+	}
+	{
+		auto r = http_request(port, "GET", "/slots?model=org%2Fm1", "", auth);
+		CHECK(r.status == 502, "1xx upstream telemetry status must return 502");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 &&
+		              j["error"]["code"].as_string() == "model_telemetry_unavailable",
+		      "1xx upstream telemetry status must return code=model_telemetry_unavailable");
+	}
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		child->raw_response_override.clear();
+	}
+
+	srv.stop();
+	std::printf("[PASS] test_observer_telemetry_proxy_routes\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -5440,6 +5687,7 @@ int main()
 	(void)test_rfc9112_smuggling_rejection();
 	(void)test_upstream_malformed_response_headers_return_502();
 	(void)test_multiline_sse_model_rewrite_and_response_id_capture();
+	(void)test_observer_telemetry_proxy_routes();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

@@ -153,6 +153,9 @@ private:
 	bool is_slot_ready_with_pid(const std::string &model_id, pid_t expected_pid) const;
 	/* One active-request lease (inert when keep-awake is disabled or the router is not started). */
 	ActiveKeepAwake::Lease keep_awake_lease();
+	void handle_observer_child_get(int client_fd, const http::HttpReplyContext &cors,
+	                               std::string_view req_target, std::string_view child_path);
+
 	/* Returns upstream HTTP status code, or 0 on transport / 502 / aborted forward. */
 	int forward_http_to_child(int client_fd, const http::HttpReplyContext &cors,
 	                          const std::string &canonical_id, AcquireResult &acq,
