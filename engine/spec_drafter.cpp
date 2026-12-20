@@ -45,32 +45,6 @@ int sync_shared_buf_direction(macrdna_metal_buf_t *shared, BackendKind src, Back
 	return 0;
 }
 
-bool cfg_has_recurrent_state(const ModelConfig &cfg)
-{
-	if (cfg.has_ple() || cfg.is_inkling2())
-		return true;
-	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-		if (layer_kind_is_recurrent(cfg.layer_kind(l)))
-			return true;
-	}
-	return false;
-}
-
-int32_t greedy_argmax(const float *logits, uint32_t vocab_size)
-{
-	if (!logits || vocab_size == 0u)
-		return 0;
-	int32_t best_id = 0;
-	float best_val = logits[0];
-	for (uint32_t i = 1u; i < vocab_size; i++) {
-		if (logits[i] > best_val) {
-			best_val = logits[i];
-			best_id = static_cast<int32_t>(i);
-		}
-	}
-	return best_id;
-}
-
 void finalize_point_mass_drafts(const SpecProposeContext &ctx, bool supports_hybrid_copy,
                                 SpecProposeOutcome &out)
 {
@@ -129,6 +103,40 @@ void extend_logit_drafts_with_hybrid(const SpecProposeContext &ctx, bool support
 			out.tokens.assign(extended.begin(),
 			                  extended.begin() + static_cast<ptrdiff_t>(n_h));
 	}
+}
+
+template <typename StepFn>
+int run_logit_draft_loop(const SpecProposeContext &ctx, uint32_t vocab_size,
+                         bool supports_hybrid_copy, SpecProposeOutcome &out, StepFn &&step_fn)
+{
+	std::vector<float> local_logits;
+	std::vector<float> &logits_buf = ctx.scratch_logits ? *ctx.scratch_logits : local_logits;
+	if (logits_buf.size() < vocab_size)
+		logits_buf.resize(vocab_size);
+	if (ctx.stochastic)
+		out.draft_probs.resize(ctx.max_drafts);
+
+	int32_t d_in = ctx.anchor_token;
+	for (uint32_t i = 0u; i < ctx.max_drafts; i++) {
+		const int rc = step_fn(i, d_in, logits_buf.data());
+		if (rc != 0)
+			return rc;
+		if (ctx.constraint)
+			ctx.constraint->mask_logits(logits_buf.data(), vocab_size);
+		const int32_t next_d =
+			sample_token(logits_buf.data(), vocab_size, *ctx.eff_opts, *ctx.rng,
+		                     ctx.stochastic ? &out.draft_probs[i] : nullptr);
+		out.tokens.push_back(next_d);
+		d_in = next_d;
+		if (ctx.constraint && (!ctx.constraint->accept_token(next_d) ||
+		                       (ctx.tokenizer && ctx.tokenizer->is_eos(next_d)))) {
+			if (ctx.stochastic)
+				out.draft_probs.resize(out.tokens.size());
+			break;
+		}
+	}
+	extend_logit_drafts_with_hybrid(ctx, supports_hybrid_copy, out);
+	return 0;
 }
 
 class SidecarSpecDrafter final : public SpecDrafter
@@ -190,20 +198,20 @@ public:
 		return 0;
 	}
 
-	int propose_slot0(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
-	                  std::vector<int32_t> &out_tokens, std::string *err) override
+	int propose_slot0_round(const SpecProposeContext &ctx, SpecProposeOutcome &out,
+	                        std::string *err) override
 	{
-		out_tokens.clear();
-		if (max_drafts == 0u)
+		out = SpecProposeOutcome{};
+		out.counts_draft_time = (ctx.max_drafts > 0u);
+		if (ctx.max_drafts == 0u)
 			return 0;
 		SidecarDraftResult res;
-		int rc = host_.propose(anchor_token, pos, max_drafts, res,
-		                       /*want_logits=*/false, err);
+		const int rc = host_.propose(ctx.anchor_token, ctx.pos, ctx.max_drafts, res,
+		                             /*want_logits=*/false, err);
 		if (rc != 0)
 			return rc;
-		out_tokens = std::move(res.tokens);
-		if (out_tokens.size() > max_drafts)
-			out_tokens.resize(max_drafts);
+		out.tokens = std::move(res.tokens);
+		finalize_point_mass_drafts(ctx, supports_hybrid_copy(), out);
 		return 0;
 	}
 
@@ -213,16 +221,6 @@ public:
 		int rc = target.bind_thread();
 		if (rc == 0)
 			rc = host_.commit_taps(tokens, n_tokens);
-		return rc;
-	}
-
-	int commit_slot0(const int32_t *verify_tokens, uint32_t accepted_len,
-	                 uint32_t pos_after_accept, std::string *err) override
-	{
-		(void)pos_after_accept;
-		int rc = host_.commit_taps(verify_tokens, accepted_len);
-		if (rc != 0 && err)
-			*err = "sidecar tap commit failed (" + std::to_string(rc) + ")";
 		return rc;
 	}
 
@@ -280,26 +278,6 @@ public:
 		return true;
 	}
 
-	int propose_slot0(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
-	                  std::vector<int32_t> &out_tokens, std::string *err) override
-	{
-		(void)anchor_token;
-		(void)pos;
-		out_tokens.clear();
-		if (max_drafts == 0u)
-			return 0;
-		if (!matcher_) {
-			if (err)
-				*err = "no PromptCopyMatcher bound to NgramSpecDrafter";
-			return -EINVAL;
-		}
-		out_tokens.resize(max_drafts);
-		const size_t n =
-			matcher_->propose_continuation(min_match_, out_tokens.data(), max_drafts);
-		out_tokens.resize(n);
-		return 0;
-	}
-
 	int propose_slot0_round(const SpecProposeContext &ctx, SpecProposeOutcome &out,
 	                        std::string *err) override
 	{
@@ -322,13 +300,12 @@ public:
 		return 0;
 	}
 
-	int commit_slot0(const int32_t *verify_tokens, uint32_t accepted_len,
-	                 uint32_t pos_after_accept, std::string *err) override
+	int commit_slot0_round(const SpecCommitContext &ctx, SpecCommitOutcome &out,
+	                       std::string *err) override
 	{
-		(void)verify_tokens;
-		(void)accepted_len;
-		(void)pos_after_accept;
+		(void)ctx;
 		(void)err;
+		out = SpecCommitOutcome{};
 		return 0;
 	}
 
@@ -355,27 +332,6 @@ public:
 		return true;
 	}
 
-	int propose_slot0(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
-	                  std::vector<int32_t> &out_tokens, std::string *err) override
-	{
-		(void)anchor_token;
-		(void)pos;
-		out_tokens.clear();
-		if (max_drafts == 0u)
-			return 0;
-		if (!cursor_) {
-			if (err)
-				*err = "no PredictionCursor bound to PredictionCursorSpecDrafter";
-			return -EINVAL;
-		}
-		const size_t n = cursor_->propose(max_drafts, out_tokens);
-		if (n < out_tokens.size())
-			out_tokens.resize(n);
-		if (out_tokens.size() > max_drafts)
-			out_tokens.resize(max_drafts);
-		return 0;
-	}
-
 	int propose_slot0_round(const SpecProposeContext &ctx, SpecProposeOutcome &out,
 	                        std::string *err) override
 	{
@@ -396,13 +352,12 @@ public:
 		return 0;
 	}
 
-	int commit_slot0(const int32_t *verify_tokens, uint32_t accepted_len,
-	                 uint32_t pos_after_accept, std::string *err) override
+	int commit_slot0_round(const SpecCommitContext &ctx, SpecCommitOutcome &out,
+	                       std::string *err) override
 	{
-		(void)verify_tokens;
-		(void)accepted_len;
-		(void)pos_after_accept;
+		(void)ctx;
 		(void)err;
+		out = SpecCommitOutcome{};
 		return 0;
 	}
 
@@ -451,42 +406,6 @@ public:
 		return rc;
 	}
 
-	int propose_slot0(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
-	                  std::vector<int32_t> &out_tokens, std::string *err) override
-	{
-		out_tokens.clear();
-		last_proposed_k_ = 0u;
-		if (max_drafts == 0u)
-			return 0;
-		if (!draft_ || vocab_size_ == 0u) {
-			if (err)
-				*err = "MTP drafter backend is not configured";
-			return -ENOTSUP;
-		}
-		std::vector<float> logits(vocab_size_);
-		int32_t d_in = anchor_token;
-		for (uint32_t i = 0u; i < max_drafts; i++) {
-			const uint32_t mtp_pos = (pos > 0u) ? (pos - 1u + i) : i;
-			const size_t h_off = (i == 0u) ? last_mtp_h_offset_ : 0u;
-			int rc = draft_->run_mtp_step(&d_in, mtp_pos, 1u,
-			                              (i == 0u) ? shared_ : nullptr, h_off,
-			                              wire_f32_, logits.data());
-			if (rc == 0)
-				rc = draft_->sync();
-			if (rc != 0) {
-				if (err)
-					*err = "speculative MTP draft step failed (" +
-					       std::to_string(rc) + ")";
-				return rc;
-			}
-			const int32_t next_d = greedy_argmax(logits.data(), vocab_size_);
-			out_tokens.push_back(next_d);
-			d_in = next_d;
-		}
-		last_proposed_k_ = static_cast<uint32_t>(out_tokens.size());
-		return 0;
-	}
-
 	int propose_slot0_round(const SpecProposeContext &ctx, SpecProposeOutcome &out,
 	                        std::string *err) override
 	{
@@ -500,67 +419,19 @@ public:
 			return -EINVAL;
 		}
 		const uint32_t V = (ctx.vocab_size > 0u) ? ctx.vocab_size : vocab_size_;
-		std::vector<float> local_logits;
-		std::vector<float> &logits_buf =
-			ctx.scratch_logits ? *ctx.scratch_logits : local_logits;
-		if (logits_buf.size() < V)
-			logits_buf.resize(V);
-		if (ctx.stochastic)
-			out.draft_probs.resize(ctx.max_drafts);
-
-		int32_t d_in = ctx.anchor_token;
-		for (uint32_t i = 0u; i < ctx.max_drafts; i++) {
-			const uint32_t mtp_pos = (ctx.pos > 0u) ? (ctx.pos - 1u + i) : i;
-			int rc = draft_->run_mtp_step(&d_in, mtp_pos, 1u,
-			                              (i == 0u) ? shared_ : nullptr,
-			                              (i == 0u) ? ctx.cur_mtp_h_offset : 0u,
-			                              wire_f32_, logits_buf.data());
-			if (rc == 0)
-				rc = draft_->sync();
-			if (rc != 0) {
-				if (err)
+		return run_logit_draft_loop(
+			ctx, V, true, out, [&](uint32_t i, int32_t d_in, float *logits) {
+				const uint32_t mtp_pos = (ctx.pos > 0u) ? (ctx.pos - 1u + i) : i;
+				int rc = draft_->run_mtp_step(
+					&d_in, mtp_pos, 1u, (i == 0u) ? shared_ : nullptr,
+					(i == 0u) ? ctx.cur_mtp_h_offset : 0u, wire_f32_, logits);
+				if (rc == 0)
+					rc = draft_->sync();
+				if (rc != 0 && err)
 					*err = "speculative draft step failed (" +
 					       std::to_string(rc) + ")";
 				return rc;
-			}
-			if (ctx.constraint)
-				ctx.constraint->mask_logits(logits_buf.data(), V);
-			int32_t next_d =
-				sample_token(logits_buf.data(), V, *ctx.eff_opts, *ctx.rng,
-			                     ctx.stochastic ? &out.draft_probs[i] : nullptr);
-			out.tokens.push_back(next_d);
-			d_in = next_d;
-			if (ctx.constraint && (!ctx.constraint->accept_token(next_d) ||
-			                       (ctx.tokenizer && ctx.tokenizer->is_eos(next_d)))) {
-				if (ctx.stochastic)
-					out.draft_probs.resize(out.tokens.size());
-				break;
-			}
-		}
-		extend_logit_drafts_with_hybrid(ctx, true, out);
-		return 0;
-	}
-
-	int commit_slot0(const int32_t *verify_tokens, uint32_t accepted_len,
-	                 uint32_t pos_after_accept, std::string *err) override
-	{
-		if (accepted_len == 0u) {
-			last_proposed_k_ = 0u;
-			return 0;
-		}
-		const uint32_t commit_idx = accepted_len - 1u;
-		const uint32_t slot_pos =
-			(pos_after_accept >= accepted_len) ? (pos_after_accept - accepted_len) : 0u;
-		SpecCommitContext cctx{};
-		cctx.verify_tokens = verify_tokens;
-		cctx.K = std::max(commit_idx, last_proposed_k_);
-		cctx.commit_idx = commit_idx;
-		cctx.slot_pos = slot_pos;
-		SpecCommitOutcome cout{};
-		const int rc = commit_slot0_round(cctx, cout, err);
-		if (rc == 0)
-			last_proposed_k_ = 0u;
-		return rc;
+			});
 	}
 
 	int commit_slot0_round(const SpecCommitContext &ctx, SpecCommitOutcome &out,
@@ -594,7 +465,6 @@ public:
 		}
 		out.next_mtp_h_offset = static_cast<size_t>(ctx.commit_idx) * h_row_bytes;
 		out.next_mtp_has_prev_h = true;
-		last_mtp_h_offset_ = out.next_mtp_h_offset;
 
 		if (ctx.commit_idx > 0u) {
 			rc = draft_->bind_thread();
@@ -615,13 +485,6 @@ public:
 		return 0;
 	}
 
-	int reset_slot0() override
-	{
-		last_proposed_k_ = 0u;
-		last_mtp_h_offset_ = 0u;
-		return 0;
-	}
-
 private:
 	ComputeBackend *primary_ = nullptr;
 	ComputeBackend *draft_ = nullptr;
@@ -629,8 +492,6 @@ private:
 	uint32_t mtp_hidden_dim_ = 0u;
 	uint32_t vocab_size_ = 0u;
 	bool wire_f32_ = false;
-	uint32_t last_proposed_k_ = 0u;
-	size_t last_mtp_h_offset_ = 0u;
 };
 
 class ExternalSpecDrafter final : public SpecDrafter
@@ -678,56 +539,6 @@ public:
 		return rc;
 	}
 
-	int propose_slot0(int32_t anchor_token, uint32_t pos, uint32_t max_drafts,
-	                  std::vector<int32_t> &out_tokens, std::string *err) override
-	{
-		out_tokens.clear();
-		last_proposed_k_ = 0u;
-		if (max_drafts == 0u)
-			return 0;
-		if (!draft_ || !draft_cfg_ || draft_cfg_->vocab_size == 0u) {
-			if (err)
-				*err = "external draft backend is not configured";
-			return -ENOTSUP;
-		}
-		if (cfg_has_recurrent_state(*draft_cfg_)) {
-			int rc = draft_->bind_thread();
-			if (rc == 0)
-				rc = draft_->snapshot_recurrent_state();
-			if (rc != 0) {
-				if (err)
-					*err = "speculative draft snapshot_recurrent_state failed";
-				return rc;
-			}
-		}
-		std::vector<float> logits(draft_cfg_->vocab_size);
-		int32_t d_in = anchor_token;
-		for (uint32_t i = 0u; i < max_drafts; i++) {
-			int rc = 0;
-			if (draft_cfg_->needs_ple_tokens())
-				rc = draft_->set_ple_tokens(&d_in, pos + i, 1u);
-			if (rc == 0)
-				rc = draft_->embed_tokens(&d_in, 1u);
-			if (rc == 0)
-				rc = draft_->run_layer_range(0u, draft_cfg_->n_layers, pos + i, 1u);
-			if (rc == 0)
-				rc = draft_->final_norm_and_lm_head(1u, true, logits.data());
-			if (rc == 0)
-				rc = draft_->sync();
-			if (rc != 0) {
-				if (err)
-					*err = "speculative draft step failed (" +
-					       std::to_string(rc) + ")";
-				return rc;
-			}
-			const int32_t next_d = greedy_argmax(logits.data(), draft_cfg_->vocab_size);
-			out_tokens.push_back(next_d);
-			d_in = next_d;
-		}
-		last_proposed_k_ = static_cast<uint32_t>(out_tokens.size());
-		return 0;
-	}
-
 	int propose_slot0_round(const SpecProposeContext &ctx, SpecProposeOutcome &out,
 	                        std::string *err) override
 	{
@@ -741,74 +552,25 @@ public:
 			return -EINVAL;
 		}
 		const uint32_t V = (ctx.vocab_size > 0u) ? ctx.vocab_size : draft_cfg_->vocab_size;
-		std::vector<float> local_logits;
-		std::vector<float> &logits_buf =
-			ctx.scratch_logits ? *ctx.scratch_logits : local_logits;
-		if (logits_buf.size() < V)
-			logits_buf.resize(V);
-		if (ctx.stochastic)
-			out.draft_probs.resize(ctx.max_drafts);
-
-		int32_t d_in = ctx.anchor_token;
-		for (uint32_t i = 0u; i < ctx.max_drafts; i++) {
-			int rc = 0;
-			if (draft_cfg_->needs_ple_tokens())
-				rc = draft_->set_ple_tokens(&d_in, ctx.pos + i, 1u);
-			if (rc == 0)
-				rc = draft_->embed_tokens(&d_in, 1u);
-			if (rc == 0)
-				rc = draft_->run_layer_range(0u, draft_cfg_->n_layers, ctx.pos + i,
-				                             1u);
-			if (rc == 0)
-				rc = draft_->final_norm_and_lm_head(1u, true, logits_buf.data());
-			if (rc == 0)
-				rc = draft_->sync();
-			if (rc != 0) {
-				if (err)
+		return run_logit_draft_loop(
+			ctx, V, false, out, [&](uint32_t i, int32_t d_in, float *logits) {
+				int rc = 0;
+				if (draft_cfg_->needs_ple_tokens())
+					rc = draft_->set_ple_tokens(&d_in, ctx.pos + i, 1u);
+				if (rc == 0)
+					rc = draft_->embed_tokens(&d_in, 1u);
+				if (rc == 0)
+					rc = draft_->run_layer_range(0u, draft_cfg_->n_layers,
+				                                     ctx.pos + i, 1u);
+				if (rc == 0)
+					rc = draft_->final_norm_and_lm_head(1u, true, logits);
+				if (rc == 0)
+					rc = draft_->sync();
+				if (rc != 0 && err)
 					*err = "speculative draft step failed (" +
 					       std::to_string(rc) + ")";
 				return rc;
-			}
-			if (ctx.constraint)
-				ctx.constraint->mask_logits(logits_buf.data(), V);
-			int32_t next_d =
-				sample_token(logits_buf.data(), V, *ctx.eff_opts, *ctx.rng,
-			                     ctx.stochastic ? &out.draft_probs[i] : nullptr);
-			out.tokens.push_back(next_d);
-			d_in = next_d;
-			if (ctx.constraint && (!ctx.constraint->accept_token(next_d) ||
-			                       (ctx.tokenizer && ctx.tokenizer->is_eos(next_d)))) {
-				if (ctx.stochastic)
-					out.draft_probs.resize(out.tokens.size());
-				break;
-			}
-		}
-		return 0;
-	}
-
-	int commit_slot0(const int32_t *verify_tokens, uint32_t accepted_len,
-	                 uint32_t pos_after_accept, std::string *err) override
-	{
-		if (accepted_len == 0u) {
-			last_proposed_k_ = 0u;
-			return 0;
-		}
-		if (!draft_ || !draft_cfg_)
-			return 0;
-		const uint32_t commit_idx = accepted_len - 1u;
-		const uint32_t slot_pos =
-			(pos_after_accept >= accepted_len) ? (pos_after_accept - accepted_len) : 0u;
-		SpecCommitContext cctx{};
-		cctx.verify_tokens = verify_tokens;
-		cctx.K = std::max(commit_idx, last_proposed_k_);
-		cctx.commit_idx = commit_idx;
-		cctx.slot_pos = slot_pos;
-		cctx.draft_has_recurrent = cfg_has_recurrent_state(*draft_cfg_);
-		SpecCommitOutcome cout{};
-		const int rc = commit_slot0_round(cctx, cout, err);
-		if (rc == 0)
-			last_proposed_k_ = 0u;
-		return rc;
+			});
 	}
 
 	int commit_slot0_round(const SpecCommitContext &ctx, SpecCommitOutcome &out,
@@ -821,9 +583,14 @@ public:
 			return -EINVAL;
 		}
 		const uint32_t accepted_len = ctx.commit_idx + 1u;
-		int rc = draft_->bind_thread();
-		if (rc == 0) {
-			if (ctx.commit_idx == ctx.K) {
+		if (ctx.commit_idx == ctx.K) {
+			if (!ctx.verify_tokens) {
+				if (err)
+					*err = "verify_tokens is null";
+				return -EINVAL;
+			}
+			int rc = draft_->bind_thread();
+			if (rc == 0) {
 				if (ctx.K > 0u && ctx.draft_zero_replay)
 					rc = draft_->commit_recurrent_slot(ctx.K - 1u);
 				const int32_t last_d = ctx.verify_tokens[ctx.K];
@@ -839,25 +606,24 @@ public:
 					rc = draft_->commit_recurrent_slot(0u);
 				if (rc == 0)
 					rc = draft_->sync();
-			} else if (ctx.draft_zero_replay) {
-				rc = draft_->commit_recurrent_slot(ctx.commit_idx);
-			} else if (accepted_len < ctx.K && ctx.draft_has_recurrent) {
-				rc = draft_->rollback_recurrent_state();
-				if (rc == 0 && draft_cfg_->needs_ple_tokens())
-					rc = draft_->set_ple_tokens(ctx.verify_tokens, ctx.slot_pos,
-					                            accepted_len);
-				if (rc == 0)
-					rc = draft_->embed_tokens(ctx.verify_tokens, accepted_len);
-				if (rc == 0)
-					rc = draft_->run_layer_range(0u, draft_cfg_->n_layers,
-					                             ctx.slot_pos, accepted_len);
-				if (rc == 0)
-					rc = draft_->sync();
 			}
+			if (rc != 0 && err)
+				*err = "speculative draft state sync failed";
+			return rc;
 		}
-		if (rc != 0 && err)
-			*err = "speculative draft state sync failed";
-		return rc;
+		if (ctx.draft_zero_replay) {
+			int rc = draft_->bind_thread();
+			if (rc == 0)
+				rc = draft_->commit_recurrent_slot(ctx.commit_idx);
+			if (rc != 0 && err)
+				*err = "speculative draft state sync failed";
+			return rc;
+		}
+		if (accepted_len < ctx.K && ctx.draft_has_recurrent) {
+			return sync_recurrent_after_verify(*draft_, *draft_cfg_, ctx.verify_tokens,
+			                                   accepted_len, ctx.slot_pos, err);
+		}
+		return 0;
 	}
 
 	void truncate_kv_on_reject(uint32_t keep_blks) override
@@ -866,40 +632,38 @@ public:
 			draft_->truncate_slot_kv_blocks(0u, keep_blks);
 	}
 
-	int reset_slot0() override
-	{
-		last_proposed_k_ = 0u;
-		return 0;
-	}
-
 private:
 	ComputeBackend *draft_ = nullptr;
 	const ModelConfig *draft_cfg_ = nullptr;
-	uint32_t last_proposed_k_ = 0u;
 };
 
 } /* namespace */
 
-int SpecDrafter::propose_slot0_round(const SpecProposeContext &ctx, SpecProposeOutcome &out,
-                                     std::string *err)
+int sync_recurrent_after_verify(ComputeBackend &be, const ModelConfig &cfg,
+                                const int32_t *verify_tokens, uint32_t accepted_len,
+                                uint32_t pos_before_round, std::string *err)
 {
-	out = SpecProposeOutcome{};
-	out.counts_draft_time = (ctx.max_drafts > 0u);
-	if (ctx.max_drafts == 0u)
+	if (accepted_len == 0u)
 		return 0;
-	int rc = propose_slot0(ctx.anchor_token, ctx.pos, ctx.max_drafts, out.tokens, err);
-	if (rc != 0)
-		return rc;
-	finalize_point_mass_drafts(ctx, supports_hybrid_copy(), out);
-	return 0;
-}
-
-int SpecDrafter::commit_slot0_round(const SpecCommitContext &ctx, SpecCommitOutcome &out,
-                                    std::string *err)
-{
-	out = SpecCommitOutcome{};
-	const uint32_t accepted_len = ctx.commit_idx + 1u;
-	return commit_slot0(ctx.verify_tokens, accepted_len, ctx.slot_pos + accepted_len, err);
+	if (!verify_tokens) {
+		if (err)
+			*err = "verify_tokens is null";
+		return -EINVAL;
+	}
+	int rc = be.bind_thread();
+	if (rc == 0)
+		rc = be.rollback_recurrent_state();
+	if (rc == 0 && cfg.needs_ple_tokens())
+		rc = be.set_ple_tokens(verify_tokens, pos_before_round, accepted_len);
+	if (rc == 0)
+		rc = be.embed_tokens(verify_tokens, accepted_len);
+	if (rc == 0)
+		rc = be.run_layer_range(0u, cfg.n_layers, pos_before_round, accepted_len);
+	if (rc == 0)
+		rc = be.sync();
+	if (rc != 0 && err)
+		*err = "speculative draft state sync failed";
+	return rc;
 }
 
 uint32_t resolve_adaptive_draft_k(const EngineOptions &opts, const AdaptiveDraftController &ctrl,

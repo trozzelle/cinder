@@ -12,6 +12,9 @@
 #      engine/model_memory_geometry.{h,cpp}, engine/scope_capture.{h,cpp},
 #      and engine/snapshot_disk_codec.{h,cpp}
 #   5. Zero dflash2 or eagle3 method declarations in engine/backend.h
+#   6. Single-entry SpecDrafter contract in engine/spec_drafter.h (zero legacy
+#      propose_slot0( / commit_slot0( declarations; propose_slot0_round( /
+#      commit_slot0_round( present)
 #
 # Pass --self-test to run built-in positive/negative self-checks.
 
@@ -81,6 +84,13 @@ FORBIDDEN_ZERO_GPU_PREFIXES = (
 
 # Check 5: Zero dflash2 / eagle3 drafter method declarations in engine/backend.h (ADR 0003)
 BACKEND_DRAFTER_DECL_PAT = re.compile(r"\b\w*(?:dflash2|eagle3)\w*\s*\(", re.IGNORECASE)
+
+# Check 6: Single-entry SpecDrafter contract in engine/spec_drafter.h (ADR 0003)
+LEGACY_SPEC_ENTRY_PAT = re.compile(r"\b(?:propose_slot0|commit_slot0)\s*\(")
+CANONICAL_SPEC_ENTRY_PATS = (
+    re.compile(r"\bpropose_slot0_round\s*\("),
+    re.compile(r"\bcommit_slot0_round\s*\("),
+)
 
 
 def strip_c_comments_and_strings(src: str, *, keep_strings: bool = False) -> str:
@@ -240,6 +250,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/hip_quant_ops.cpp",
         "engine/model_fit.h",
         "engine/backend.h",
+        "engine/spec_drafter.h",
     ):
         if not (root / req).is_file():
             errors.append(f"missing expected file: {req}")
@@ -317,6 +328,22 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                 "forbidden; use SidecarDrafterHost (ADR 0003)"
             )
 
+    # Check 6: Single-entry SpecDrafter contract in engine/spec_drafter.h
+    spec_src = read_rel("engine/spec_drafter.h")
+    if spec_src:
+        spec_code = strip_c_comments_and_strings(spec_src, keep_strings=False)
+        for m in LEGACY_SPEC_ENTRY_PAT.finditer(spec_code):
+            errors.append(
+                f"engine/spec_drafter.h: legacy entry '{m.group(0).rstrip('(').strip()}()' "
+                "forbidden; use propose_slot0_round()/commit_slot0_round() (ADR 0003)"
+            )
+        for pat in CANONICAL_SPEC_ENTRY_PATS:
+            if not pat.search(spec_code):
+                errors.append(
+                    f"engine/spec_drafter.h: missing canonical SpecDrafter entry matching "
+                    f"'{pat.pattern}' (ADR 0003)"
+                )
+
     return errors
 
 
@@ -347,6 +374,12 @@ def run_self_tests() -> None:
         "engine/backend.h": (
             "// (DFlash2, EAGLE-3 sidecar capability)\n"
             "class ComputeBackend { public: virtual SidecarDrafterHost *sidecar_drafter_host(); };\n"
+        ),
+        "engine/spec_drafter.h": (
+            "class SpecDrafter {\n"
+            "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
+            "  virtual int commit_slot0_round(const SpecCommitContext &, SpecCommitOutcome &) = 0;\n"
+            "};\n"
         ),
     }
 
@@ -501,6 +534,59 @@ def run_self_tests() -> None:
         }
     )
     assert len(errs) == 1 and "drafter-specific declaration" in errs[0], errs
+
+    # Positive 6: comments/strings mentioning legacy propose_slot0()/commit_slot0() are allowed
+    assert (
+        run_tree(
+            {
+                "engine/spec_drafter.h": (
+                    "/* Legacy propose_slot0() and commit_slot0() removed */\n"
+                    'const char *note = "propose_slot0() commit_slot0()";\n'
+                    "class SpecDrafter {\n"
+                    "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
+                    "  virtual int commit_slot0_round(const SpecCommitContext &, SpecCommitOutcome &) = 0;\n"
+                    "};\n"
+                )
+            }
+        )
+        == []
+    )
+
+    # Negative 6: legacy propose_slot0( / commit_slot0( or missing canonical entries in spec_drafter.h
+    errs = run_tree(
+        {
+            "engine/spec_drafter.h": (
+                "class SpecDrafter {\n"
+                "  virtual int propose_slot0(int tok) = 0;\n"
+                "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
+                "  virtual int commit_slot0_round(const SpecCommitContext &, SpecCommitOutcome &) = 0;\n"
+                "};\n"
+            )
+        }
+    )
+    assert len(errs) == 1 and "legacy entry 'propose_slot0()'" in errs[0], errs
+    errs = run_tree(
+        {
+            "engine/spec_drafter.h": (
+                "class SpecDrafter {\n"
+                "  virtual int commit_slot0(const int *t) = 0;\n"
+                "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
+                "  virtual int commit_slot0_round(const SpecCommitContext &, SpecCommitOutcome &) = 0;\n"
+                "};\n"
+            )
+        }
+    )
+    assert len(errs) == 1 and "legacy entry 'commit_slot0()'" in errs[0], errs
+    errs = run_tree(
+        {
+            "engine/spec_drafter.h": (
+                "class SpecDrafter {\n"
+                "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
+                "};\n"
+            )
+        }
+    )
+    assert len(errs) == 1 and "missing canonical SpecDrafter entry" in errs[0], errs
 
 
 if SELF_TEST:

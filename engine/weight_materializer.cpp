@@ -5,11 +5,13 @@
  */
 #include "weight_materializer.h"
 
+#include "ggml_dequant.h"
 #include "quant_format.h"
 
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace cinder
@@ -127,6 +129,90 @@ int load_f32_2d(const ModelStore &store, const std::string &name, size_t expecte
 		return -EINVAL;
 	}
 	return materialize_f32_rows(store, *tv, expected_rows, expected_cols, out, err);
+}
+
+const SafetensorsRawTensor *
+find_safetensor_alias(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
+                      const std::string &stem)
+{
+	static constexpr const char *kPrefixes[] = {"", "model.", "draft_model."};
+	for (const char *pfx : kPrefixes) {
+		const auto it = raw.find(std::string(pfx) + stem);
+		if (it != raw.end())
+			return &it->second;
+	}
+	return nullptr;
+}
+
+const SafetensorsRawTensor *
+find_safetensor_alias(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
+                      const std::vector<std::string> &candidates)
+{
+	for (const std::string &stem : candidates) {
+		if (const SafetensorsRawTensor *rt = find_safetensor_alias(raw, stem))
+			return rt;
+	}
+	return nullptr;
+}
+
+int decode_raw_safetensor_f32(const SafetensorsRawTensor &rt, std::vector<float> &out,
+                              std::string *err)
+{
+	out.clear();
+
+	size_t elem_bytes = 0u;
+	const char *dtype_name = nullptr;
+	if (rt.dtype == PlaneDtype::F32) {
+		elem_bytes = 4u;
+		dtype_name = "F32";
+	} else if (rt.dtype == PlaneDtype::F16) {
+		elem_bytes = 2u;
+		dtype_name = "F16";
+	} else if (rt.dtype == PlaneDtype::BF16) {
+		elem_bytes = 2u;
+		dtype_name = "BF16";
+	} else {
+		set_err(err, "unsupported tensor dtype on '" + rt.raw_name +
+		                     "' (expected F32/F16/BF16)");
+		return -ENOTSUP;
+	}
+
+	uint64_t nelem64 = 1u;
+	for (uint64_t d : rt.shape) {
+		if (__builtin_mul_overflow(nelem64, d, &nelem64)) {
+			set_err(err, "tensor element count overflow on '" + rt.raw_name + "'");
+			return -EINVAL;
+		}
+	}
+	if (nelem64 > std::numeric_limits<size_t>::max() / sizeof(float)) {
+		set_err(err, "tensor size overflow on '" + rt.raw_name + "'");
+		return -EINVAL;
+	}
+	const size_t n = static_cast<size_t>(nelem64);
+	if (n > out.max_size()) {
+		set_err(err,
+		        "tensor element count exceeds vector max_size on '" + rt.raw_name + "'");
+		return -EINVAL;
+	}
+	if (rt.nbytes != n * elem_bytes || (n > 0u && !rt.data)) {
+		set_err(err, std::string(dtype_name) + " byte mismatch on '" + rt.raw_name + "'");
+		return -EINVAL;
+	}
+
+	out.resize(n);
+	if (rt.dtype == PlaneDtype::F32) {
+		if (n > 0u)
+			std::memcpy(out.data(), rt.data, n * 4u);
+		return 0;
+	}
+	if (rt.dtype == PlaneDtype::F16) {
+		for (size_t i = 0u; i < n; i++)
+			out[i] = f16_to_f32(read_u16_le(rt.data + i * 2u));
+		return 0;
+	}
+	for (size_t i = 0u; i < n; i++)
+		out[i] = bf16_to_f32(read_u16_le(rt.data + i * 2u));
+	return 0;
 }
 
 } /* namespace cinder */
