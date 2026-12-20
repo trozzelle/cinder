@@ -1834,8 +1834,10 @@ void test_cuda_ws1d_smoke(const std::string &mock_path, mock_cuda_state *(*get_s
 			st->launch_log_count = 0;
 			std::vector<float> hidden(d, 0.25f);
 			std::vector<float> proj_logits(vocab, 0.0f);
-			CHECK(cu->project_hidden_to_logits(hidden.data(), 1u, proj_logits.data()) ==
-			      0);
+			auto *cu_scope = cu->scope_capability();
+			CHECK(cu_scope != nullptr &&
+			      cu_scope->project_hidden_to_logits(hidden.data(), 1u,
+			                                         proj_logits.data()) == 0);
 			CHECK(count_cuda_launches(st, "layernorm_rows_f32") == 1);
 			CHECK(count_cuda_launches(st, "rmsnorm") == 0);
 			CHECK(count_cuda_launches(st, "vec_scale") == 1);

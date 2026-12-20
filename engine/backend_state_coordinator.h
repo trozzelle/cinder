@@ -13,44 +13,9 @@
 #include "backend.h"
 #include "kv_block_pool.h"
 #include "model_config.h"
+#include "model_memory_geometry.h"
 
 namespace cinder {
-
-/* Per-layer non-weight state layout owned by a backend partition. */
-struct StateLayerDesc {
-	LayerKind kind           = LayerKind::FullAttention;
-	bool      has_qsa        = false;
-	uint32_t  qsa_kpool      = 0u;
-	size_t    conv_bytes     = 0u; /* LinearAttention conv1d state bytes per slot */
-	size_t    s_elems        = 0u; /* LinearAttention / KDA DeltaNet S state element count per slot */
-	size_t    ple_conv_bytes = 0u; /* PLE conv1d state bytes per slot (0 if none) */
-	uint32_t  dsa_idx_dim    = 0u; /* DsaMla: per-token indexer row of 2 * dsa_idx_dim floats ([key | pool gate]) */
-	uint32_t sliding_window = 0u;  /* Generalized SWA window (> 0: bounded per-slot ring KV) */
-	uint32_t n_kv_heads = 0u;      /* 0 = inherit BackendStateGeometry::n_kv_heads */
-	uint32_t head_dim = 0u;        /* 0 = inherit BackendStateGeometry::head_dim */
-	int32_t kv_source_layer =
-		-1; /* >= 0: KV-shared consumer (allocates/transfers 0 KV bytes) */
-};
-
-/* Static model/partition geometry configured on load_model(). */
-struct BackendStateGeometry {
-	uint32_t magic              = 0u; /* kSnapMagicCpu / kSnapMagicMetal / kSnapMagicHip */
-	uint32_t layer_start        = 0u;
-	uint32_t layer_end          = 0u;
-	uint32_t n_kv_heads         = 0u;
-	uint32_t head_dim           = 0u;
-	uint32_t indexer_head_dim   = 0u;
-	bool     experts_only       = false;
-	bool     has_mtp            = false;
-	bool     has_ple            = false;
-	bool     require_4b_align   = false; /* Metal shared-buffer offset alignment check */
-	bool     latent_kv          = false; /* MLA: one latent K row per token in the K pool, no V pool / plane */
-	bool     require_mtl_buffer = false; /* Metal requires info.mtl_buffer != nullptr */
-	uint32_t mtp_dsa_idx_dim    = 0u;    /* MTP block is a DSA layer: its per-token indexer row is 2 * this many floats */
-	bool supports_swa_ring = false; /* True once backend implements per-layer SWA ring KV */
-	bool bidirectional = false;     /* True for bidirectional encoders (KV-cache-free) */
-	std::vector<StateLayerDesc> layers;  /* size == layer_end - layer_start (empty if experts_only) */
-};
 
 /* Validated sizing plan handed to DeviceStateAdapter::alloc_device_state(). */
 struct DeviceStateAllocPlan {

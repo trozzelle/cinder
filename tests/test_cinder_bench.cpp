@@ -9,6 +9,7 @@
 
 #include "cli/cinder_bench.h"
 #include "json.h"
+#include "test_fixtures.h"
 
 #include <cassert>
 #include <cerrno>
@@ -28,6 +29,7 @@
 #include <vector>
 
 using namespace cinder::cli;
+using namespace cinder::test_fixtures;
 
 namespace {
 
@@ -371,97 +373,6 @@ void test_formatters_and_baseline_round_trip()
 	const std::string csv = format_bench_csv(cur);
 	assert(csv.find("mode,resolved_mode,kv_type") == 0u);
 	assert(csv.find("single-metal,single-metal,f16,512,128,1,false") != std::string::npos);
-}
-
-struct MultiConnMockServer {
-	int      listen_fd = -1;
-	uint16_t port      = 0u;
-	std::atomic<bool> stop{false};
-	std::thread       accept_thread;
-	std::function<void(int, const std::string &)> handler;
-
-	MultiConnMockServer(std::function<void(int, const std::string &)> h) : handler(std::move(h))
-	{
-		listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-		assert(listen_fd >= 0);
-		int one = 1;
-		(void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		struct sockaddr_in addr{};
-		addr.sin_family      = AF_INET;
-		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		addr.sin_port        = htons(0);
-		assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
-		socklen_t len = sizeof(addr);
-		assert(::getsockname(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), &len) == 0);
-		port = ntohs(addr.sin_port);
-		assert(::listen(listen_fd, 16) == 0);
-
-		accept_thread = std::thread([this]() {
-			std::vector<std::thread> conns;
-			while (!stop.load()) {
-				const int cfd = ::accept(listen_fd, nullptr, nullptr);
-				if (cfd < 0)
-					break;
-				conns.emplace_back([this, cfd]() {
-					std::string req;
-					char buf[4096];
-					size_t header_end  = std::string::npos;
-					size_t content_len = 0u;
-					while (true) {
-						const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-						if (n <= 0)
-							break;
-						req.append(buf, static_cast<size_t>(n));
-						if (header_end == std::string::npos) {
-							header_end = req.find("\r\n\r\n");
-							if (header_end != std::string::npos) {
-								const std::string hdrs = req.substr(0u, header_end);
-								const size_t cl = hdrs.find("Content-Length:");
-								if (cl != std::string::npos)
-									content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
-							}
-						}
-						if (header_end != std::string::npos && req.size() >= header_end + 4u + content_len)
-							break;
-					}
-					handler(cfd, req);
-					::close(cfd);
-				});
-			}
-			for (auto &t : conns)
-				t.join();
-		});
-	}
-
-	~MultiConnMockServer()
-	{
-		stop.store(true);
-		if (listen_fd >= 0) {
-			::shutdown(listen_fd, SHUT_RDWR);
-			::close(listen_fd);
-		}
-		if (accept_thread.joinable())
-			accept_thread.join();
-	}
-
-	std::string base_url() const
-	{
-		return "http://127.0.0.1:" + std::to_string(port);
-	}
-};
-
-void send_http(int fd, int status, const char *ctype, const std::string &body)
-{
-	const std::string hdr =
-		"HTTP/1.1 " + std::to_string(status) + " OK\r\nContent-Type: " + ctype +
-		"\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-	size_t off = 0u;
-	while (off < hdr.size()) {
-		const ssize_t n = ::send(fd, hdr.data() + off, hdr.size() - off, 0);
-		if (n <= 0)
-			break;
-		off += static_cast<size_t>(n);
-	}
 }
 
 void test_serve_bench_driver_completions_and_concurrency()

@@ -137,11 +137,13 @@ size_t count_cinder_vid_temps()
 		NSString *ns_tmp = NSTemporaryDirectory();
 		fs::path dir = (ns_tmp && [ns_tmp length] > 0u) ? fs::path([ns_tmp UTF8String])
 		                                                : fs::path("/tmp");
+		const std::string prefix =
+			"cinder-vid-" + std::to_string(static_cast<long>(::getpid())) + "-";
 		std::error_code ec;
 		size_t count = 0u;
 		for (const auto &entry : fs::directory_iterator(dir, ec)) {
 			const std::string name = entry.path().filename().string();
-			if (name.rfind("cinder-vid-", 0u) == 0u)
+			if (name.rfind(prefix, 0u) == 0u)
 				++count;
 		}
 		return count;

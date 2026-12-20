@@ -10,6 +10,7 @@
 #include "model_store.h"
 #include "quant_awq_gptq.h"
 #include "quant_format.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -27,6 +28,7 @@
 
 namespace fs = std::filesystem;
 using namespace cinder;
+using namespace cinder::test_fixtures;
 
 namespace
 {
@@ -41,109 +43,18 @@ int g_fails = 0;
 		}                                                                                  \
 	} while (0)
 
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const std::string &tag)
-	{
-		static uint64_t seq = 0u;
-		path = fs::temp_directory_path() /
-		       ("cinder_test_awq_gptq_" + tag + "_" + std::to_string(getpid()) + "_" +
-		        std::to_string(seq++));
-		fs::remove_all(path);
-		fs::create_directories(path);
-	}
-	~TempDir()
-	{
-		std::error_code ec;
-		fs::remove_all(path, ec);
-	}
-};
-
-struct SfTensor {
-	std::string name;
-	std::string dtype;
-	std::vector<uint64_t> shape;
-	std::vector<uint8_t> bytes;
-};
-
-void write_text(const fs::path &p, const std::string &s)
-{
-	std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-	ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
-
-void write_safetensors_file(const fs::path &p, const std::vector<SfTensor> &tensors)
-{
-	JsonValue hdr = JsonValue::make_object();
-	uint64_t off = 0u;
-	for (const SfTensor &t : tensors) {
-		JsonValue entry = JsonValue::make_object();
-		entry["dtype"] = t.dtype;
-		JsonValue sh = JsonValue::make_array();
-		for (uint64_t d : t.shape)
-			sh.push_back(static_cast<int64_t>(d));
-		entry["shape"] = std::move(sh);
-		JsonValue offs = JsonValue::make_array();
-		offs.push_back(static_cast<int64_t>(off));
-		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
-		entry["data_offsets"] = std::move(offs);
-		hdr[t.name] = std::move(entry);
-		off += t.bytes.size();
-	}
-	std::string hstr = json_stringify(hdr);
-	while ((hstr.size() % 8u) != 0u)
-		hstr.push_back(' ');
-
-	uint64_t hlen = static_cast<uint64_t>(hstr.size());
-	std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-	ofs.write(reinterpret_cast<const char *>(&hlen), 8);
-	ofs.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
-	for (const SfTensor &t : tensors) {
-		if (!t.bytes.empty())
-			ofs.write(reinterpret_cast<const char *>(t.bytes.data()),
-			          static_cast<std::streamsize>(t.bytes.size()));
-	}
-}
-
-uint16_t f32_to_f16_bits(float f)
-{
-	uint32_t x = 0u;
-	std::memcpy(&x, &f, 4u);
-	uint32_t s = (x >> 16) & 0x8000u;
-	int32_t e = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
-	uint32_t m = x & 0x7FFFFFu;
-	if (e <= 0)
-		return static_cast<uint16_t>(s);
-	if (e >= 31)
-		return static_cast<uint16_t>(s | 0x7C00u);
-	return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | (m >> 13));
-}
-
-uint16_t f32_to_bf16_bits(float f)
-{
-	uint32_t x = 0u;
-	std::memcpy(&x, &f, 4u);
-	return static_cast<uint16_t>((x + 0x7FFFu + ((x >> 16) & 1u)) >> 16);
-}
-
 std::vector<uint8_t> encode_floats(const std::vector<float> &vals, PlaneDtype dt,
                                    std::vector<float> &out_rt)
 {
 	out_rt.resize(vals.size());
-	std::vector<uint8_t> bytes;
 	if (dt == PlaneDtype::F32) {
-		bytes.resize(vals.size() * 4u);
-		std::memcpy(bytes.data(), vals.data(), bytes.size());
 		out_rt = vals;
-		return bytes;
+		return encode_f32(vals);
 	}
-	bytes.resize(vals.size() * 2u);
+	std::vector<uint8_t> bytes = (dt == PlaneDtype::F16) ? encode_f16(vals) : encode_bf16(vals);
 	for (size_t i = 0u; i < vals.size(); i++) {
-		uint16_t h = (dt == PlaneDtype::F16) ? f32_to_f16_bits(vals[i])
-		                                     : f32_to_bf16_bits(vals[i]);
-		bytes[2u * i] = static_cast<uint8_t>(h & 0xFFu);
-		bytes[2u * i + 1u] = static_cast<uint8_t>((h >> 8) & 0xFFu);
-		out_rt[i] = (dt == PlaneDtype::F16) ? f16_to_f32(h) : bf16_to_f32(h);
+		out_rt[i] = (dt == PlaneDtype::F16) ? f16_to_f32(f32_to_f16_bits(vals[i]))
+		                                    : bf16_to_f32(f32_to_bf16_bits(vals[i]));
 	}
 	return bytes;
 }
@@ -753,13 +664,13 @@ void run_dense_e2e_parity(const std::string &tag, const JsonValue &qcfg,
 
 	JsonValue cfg_q = make_base_cfg();
 	if (use_standalone_quantize_config) {
-		write_text(td_q.path / "config.json", json_stringify(cfg_q));
-		write_text(td_q.path / "quantize_config.json", json_stringify(qcfg));
+		write_text_file(td_q.path / "config.json", json_stringify(cfg_q));
+		write_text_file(td_q.path / "quantize_config.json", json_stringify(qcfg));
 	} else {
 		cfg_q["quantization_config"] = qcfg;
-		write_text(td_q.path / "config.json", json_stringify(cfg_q));
+		write_text_file(td_q.path / "config.json", json_stringify(cfg_q));
 	}
-	write_text(td_ref.path / "config.json", json_stringify(make_base_cfg()));
+	write_text_file(td_ref.path / "config.json", json_stringify(make_base_cfg()));
 
 	std::vector<SfTensor> q_ts, ref_ts;
 	auto add_shared = [&](const std::string &name, const std::vector<uint64_t> &shape,
@@ -990,8 +901,8 @@ void test_moe_3d_and_stacked_experts()
 		return json_stringify(c);
 	};
 
-	write_text(td_q.path / "config.json", make_cfg(true));
-	write_text(td_ref.path / "config.json", make_cfg(false));
+	write_text_file(td_q.path / "config.json", make_cfg(true));
+	write_text_file(td_ref.path / "config.json", make_cfg(false));
 
 	std::vector<SfTensor> q_ts, ref_ts;
 	auto add_shared = [&](const std::string &name, const std::vector<uint64_t> &shape,
@@ -1051,6 +962,51 @@ void test_moe_3d_and_stacked_experts()
 	              awq_gptq_has_g_idx(tv_gexp->bundle.format_flags),
 	      "stacked experts must preserve g_idx across mixed sequential/permuted experts");
 
+	/* Per-expert materialize_expert_slice must match the full-bundle planes for both
+	 * sequential (synthesized g_idx) and permuted experts. */
+	{
+		std::vector<std::vector<uint8_t>> full_psc;
+		WeightBundle full_wb{};
+		CHECK(s_q->materialize_bundle(*tv_gexp, full_psc, full_wb, &err) == 0, err.c_str());
+		CHECK(full_wb.materialized && full_wb.n_planes == tv_gexp->bundle.n_planes &&
+		              awq_gptq_has_g_idx(full_wb.format_flags),
+		      "full stacked GPTQ bundle must materialize all planes including g_idx");
+
+		for (uint32_t e = 0u; e < E; e++) {
+			std::vector<std::vector<uint8_t>> slice_psc;
+			WeightBundle slice_wb{};
+			CHECK(s_q->materialize_expert_slice(*tv_gexp, e, slice_psc, slice_wb,
+			                                    &err) == 0,
+			      err.c_str());
+			CHECK(slice_wb.materialized && slice_wb.format == full_wb.format &&
+			              slice_wb.n_planes == full_wb.n_planes &&
+			              slice_wb.bits == full_wb.bits &&
+			              slice_wb.group_size == full_wb.group_size &&
+			              slice_wb.format_flags == full_wb.format_flags,
+			      "expert slice metadata must match full stacked GPTQ bundle");
+			for (uint32_t p = 0u; p < full_wb.n_planes; p++) {
+				const uint64_t stride = full_wb.planes[p].expert_stride;
+				CHECK(stride > 0u && full_wb.planes[p].nbytes == stride * E &&
+				              slice_wb.planes[p].nbytes == stride &&
+				              slice_wb.planes[p].expert_stride == stride &&
+				              slice_wb.planes[p].dtype == full_wb.planes[p].dtype &&
+				              slice_wb.planes[p].layout == full_wb.planes[p].layout,
+				      "expert slice plane layout/size must match full bundle "
+				      "stride");
+				CHECK(std::memcmp(slice_wb.planes[p].data,
+				                  full_wb.planes[p].data +
+				                          static_cast<size_t>(e) * stride,
+				                  stride) == 0,
+				      "expert slice plane bytes must match full bundle slice");
+			}
+		}
+
+		std::vector<std::vector<uint8_t>> bad_psc;
+		WeightBundle bad_wb{};
+		CHECK(s_q->materialize_expert_slice(*tv_gexp, E, bad_psc, bad_wb, &err) == -EINVAL,
+		      "out-of-range expert_id must return -EINVAL");
+	}
+
 	ModelConfig cfg_m, cfg_r;
 	CHECK(s_q->parse_model_config(cfg_m, &err) == 0 &&
 	              s_ref->parse_model_config(cfg_r, &err) == 0,
@@ -1099,7 +1055,7 @@ void test_moe_3d_and_stacked_experts()
 		q["zero_point"] = true;
 		q["version"] = "gemm";
 		c["quantization_config"] = std::move(q);
-		write_text(td3.path / "config.json", json_stringify(c));
+		write_text_file(td3.path / "config.json", json_stringify(c));
 
 		std::vector<SfTensor> ts;
 		PackedLayer pl3 = build_packed_layer(
@@ -1139,7 +1095,7 @@ void test_negative_cases()
 	auto check_open_rc = [](const std::string &tag, const std::string &cfg_json,
 	                        const std::vector<SfTensor> &ts, int expected_rc) {
 		TempDir td("neg_" + tag);
-		write_text(td.path / "config.json", cfg_json);
+		write_text_file(td.path / "config.json", cfg_json);
 		write_safetensors_file(td.path / "model.safetensors", ts);
 		std::unique_ptr<ModelStore> st;
 		std::string err;
@@ -1274,7 +1230,7 @@ void test_reconciliation_and_edge_cases()
 	 *    no vision weights, for_each_tensor(nullptr) safe no-op, and eidx > INT32_MAX ignored. */
 	{
 		TempDir td("reconcile");
-		write_text(
+		write_text_file(
 			td.path / "config.json",
 			R"({"model_type":"llama","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"version":"gemm"}})");
 		std::vector<SfTensor> ts;
@@ -1311,7 +1267,7 @@ void test_reconciliation_and_edge_cases()
 		for (const std::vector<uint64_t> &sh :
 		     std::vector<std::vector<uint64_t>>{{96u, 4u, 1u}, {96u, 4u}, {96u, 1u, 4u}}) {
 			TempDir td("conv1d_ok");
-			write_text(td.path / "config.json", q35_cfg);
+			write_text_file(td.path / "config.json", q35_cfg);
 			std::vector<SfTensor> ts;
 			add_float_tensor(ts, "model.layers.0.linear_attn.conv1d.weight", sh,
 			                 std::vector<float>(96u * 4u, 0.25f), PlaneDtype::BF16);
@@ -1328,7 +1284,7 @@ void test_reconciliation_and_edge_cases()
 		/* Non-float Case 2 dtype rejected with -EINVAL */
 		{
 			TempDir td("conv1d_bad_dtype");
-			write_text(td.path / "config.json", q35_cfg);
+			write_text_file(td.path / "config.json", q35_cfg);
 			SfTensor bad{"model.layers.0.linear_attn.A_log",
 			             "I32",
 			             {2u},
@@ -1344,7 +1300,7 @@ void test_reconciliation_and_edge_cases()
 	/* 3. Unquantized per-expert StackedExperts must carry a valid 1-plane WeightBundle */
 	{
 		TempDir td("unquant_stacked_exps");
-		write_text(
+		write_text_file(
 			td.path / "config.json",
 			R"({"model_type":"qwen3_moe","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":32,"moe_intermediate_size":32,"num_experts":2,"num_experts_per_tok":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"version":"gemm"}})");
 		std::vector<SfTensor> ts;

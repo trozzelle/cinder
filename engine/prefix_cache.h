@@ -49,6 +49,28 @@ enum class PrefixEntryNeeds : uint8_t {
 	MtpPrimary = 2,
 };
 
+enum class PrefixCandidateSource : uint8_t {
+	None = 0,
+	VramCow = 1,
+	Retained = 2,
+	Ram = 3,
+	Disk = 4,
+};
+
+struct PrefixSelectionInputs {
+	uint32_t vram_matched_len = 0u;
+	std::shared_ptr<const PrefixCacheEntry> retained_entry;
+	uint32_t retained_match_len = 0u;
+	uint32_t (*snap_match_len)(const void *ctx, uint32_t raw_len, bool is_hybrid) = nullptr;
+	const void *snap_ctx = nullptr;
+};
+
+struct PrefixSelectionResult {
+	PrefixCandidateSource source = PrefixCandidateSource::None;
+	std::shared_ptr<const PrefixCacheEntry> entry;
+	uint32_t match_len = 0u;
+};
+
 struct PrefixCacheConfig {
 	uint32_t         max_slots             = 4u;
 	size_t           max_bytes             = 4096ull * 1024ull * 1024ull;
@@ -92,6 +114,21 @@ public:
 	 * Entries (RAM or SSD) that lack the state `needs` names are skipped, so an older complete entry wins over a
 	 * longer one that a target-only turn saved.
 	 */
+	/*
+	 * Rank all available prefix candidates (in-VRAM CoW, slot-retained snapshot,
+	 * host RAM, and cold SSD index) under optional boundary snapping before
+	 * issuing any SSD read (`disk_->get()`). Cold SSD candidates are promoted
+	 * only when their effective snapped length strictly beats every non-disk
+	 * candidate and satisfies `min_cold_match_tokens`. On tie, RAM wins over
+	 * Retained and Disk, and VRAM CoW wins when no candidate strictly beats
+	 * `vram_matched_len`. Falls back to the best non-disk candidate if cold
+	 * loads fail.
+	 */
+	PrefixSelectionResult
+	select_best_candidate(const std::vector<int32_t> &prompt_ids, bool is_hybrid,
+	                      PrefixEntryNeeds needs = PrefixEntryNeeds::Primary,
+	                      const PrefixSelectionInputs &in = {});
+
 	std::shared_ptr<const PrefixCacheEntry> find_best_match(
 		const std::vector<int32_t> &prompt_ids,
 		bool is_hybrid,
@@ -162,6 +199,10 @@ private:
 	std::unique_ptr<PrefixDiskStore> disk_;
 	std::vector<ColdIndexEntry>      cold_index_;
 
+	uint32_t find_best_ram_locked(const std::vector<int32_t> &prompt_ids, bool is_hybrid,
+	                              PrefixEntryNeeds needs, size_t max_usable,
+	                              const PrefixSelectionInputs &in,
+	                              std::shared_ptr<const PrefixCacheEntry> &out_entry) const;
 	void evict_if_needed_locked(std::vector<std::shared_ptr<const PrefixCacheEntry>> &dirty_victims);
 	bool is_superseded_locked(const std::vector<int32_t> &tokens,
 				  bool has_secondary,

@@ -4,6 +4,7 @@
  * Anthropic Messages API translation for cinder-serve (see server_anthropic.h).
  */
 #include "server_anthropic.h"
+#include "media_ingest.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -233,19 +234,9 @@ int add_media_block(const JsonValue &b, const std::string &at, const std::string
 		return reject(err, at + ".source.type: unsupported source type '" + st->as_string() +
 					   "' (only base64 and url are supported)");
 	}
-	if (media.images.size() + decoded.size() > media.max_images)
-		return reject(err, "too many images/pages in one request (at most " + std::to_string(media.max_images) + ")");
-	if (!vision_decoded_pixels_within_budget(media.images, decoded))
-		return reject(err, "total decoded image pixels in request exceed 64 MP limit");
-	for (DecodedImage &im : decoded) {
-		ChatContentPart part;
-		part.kind        = ChatContentPart::Kind::Image;
-		part.image_index = media.images.size();
-		user.parts.push_back(std::move(part));
-		media.images.push_back(std::move(im));
-		media.details.push_back(VisionDetailLevel::Auto);
-	}
-	return 0;
+	return media_append_images(decoded, VisionDetailLevel::Auto, media.max_images,
+	                           kMaxRequestDecodedPixels, media.images, media.details, {}, &user,
+	                           err);
 }
 
 int parse_user_blocks(const JsonValue &content, const std::string &where, std::vector<ChatMessage> &out,

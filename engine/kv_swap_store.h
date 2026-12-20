@@ -18,6 +18,7 @@
 
 #include "backend.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -120,6 +121,18 @@ public:
 	void prefetch(uint64_t handle);
 
 	/*
+	 * Non-destructive read of a swapped entry; keeps the RAM/disk entry and .cswp
+	 * file alive until commit_take(handle) is called.
+	 */
+	int peek(uint64_t handle, StateSnapshot &out_primary, StateSnapshot &out_secondary);
+
+	/* Remove a previously peeked entry and unlink its .cswp file after restore succeeds. */
+	void commit_take(uint64_t handle);
+
+	/* Explicit rollback hook when a peeked restore fails, leaving the entry intact. */
+	void abort_take(uint64_t handle);
+
+	/*
 	 * Retrieve and remove the snapshots for `handle`.
 	 * Returns 0 on success, -ENOENT if handle is unknown, or -EIO on corrupt/failed
 	 * NVMe read (unlinking the corrupt file and erasing the handle).
@@ -150,6 +163,7 @@ private:
 		EntryState state = EntryState::InRam;
 		bool tombstone = false;
 		bool cancel_spill = false;
+		std::atomic<bool> cancel_flag{false};
 		bool prefetched = false;
 		bool spill_perm_fail = false;
 		int prefetch_err = 0;
@@ -168,8 +182,10 @@ private:
 	void run_prefetch_job(uint64_t handle);
 	void prune_wear_log_locked(SteadyClock::time_point now);
 	bool wear_budget_allows_locked(uint64_t add_bytes, SteadyClock::time_point now);
+	int take_or_peek_impl(uint64_t handle, StateSnapshot &out_primary,
+	                      StateSnapshot &out_secondary, bool destructive);
 	int write_entry_file(const std::string &path, const StateSnapshot &primary,
-	                     const StateSnapshot &secondary, uint64_t handle,
+	                     const StateSnapshot &secondary, const std::atomic<bool> &cancel_flag,
 	                     uint64_t &out_file_bytes, uint64_t &out_bytes_written,
 	                     bool &out_cancelled);
 	int read_entry_file(const std::string &path, StateSnapshot &out_primary,

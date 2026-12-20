@@ -20,10 +20,13 @@
 
 #include "gpu_watchdog.h"
 #include "grammar.h"
+#include "http_transport.h"
 #include "keep_awake.h"
 #include "net_socket.h"
 #include "responses_store.h"
 #include "scheduler.h"
+#include "server_output_router.h"
+#include "server_work_queue.h"
 #include "thinking_budget.h"
 
 #include <atomic>
@@ -46,6 +49,7 @@
 namespace cinder {
 
 class JsonValue;
+class SessionRuntimeOwner;
 class SttEngine;
 class TtsEngine;
 struct OllamaKeepAlive;
@@ -202,7 +206,7 @@ private:
 		}
 	};
 
-	struct PendingJob {
+	struct PendingJob : public QueuedJobBase {
 		GenerateRequest req;
 		RunStats        stats;
 		TokenCallback   on_token;
@@ -219,21 +223,27 @@ private:
 		std::function<void(const PrefillEvent &,
 		                   std::chrono::steady_clock::time_point queued_at)>
 			on_prefill;
-		std::atomic<bool> cancel_flag{false};
-		std::mutex      mu;
-		std::condition_variable cv;
 		std::shared_ptr<MultiJobWake> multi_wake;
 		std::deque<QueuedToken> token_queue;
 		std::deque<PrefillEvent> prefill_queue;
-		bool            done = false;
-		int             rc   = 0;
-		std::string     err;
 
-		void notify_waiters()
+		void notify_waiters() override
 		{
 			cv.notify_all();
 			if (multi_wake)
 				multi_wake->notify();
+		}
+
+		bool is_cancelled() const override
+		{
+			return cancel_flag.load(std::memory_order_relaxed) ||
+			       (req.cancel_flag &&
+			        req.cancel_flag->load(std::memory_order_relaxed));
+		}
+
+		void on_fail_locked() override
+		{
+			stats.cancelled = true;
 		}
 	};
 
@@ -241,35 +251,23 @@ private:
 	 * One POST /v1/embeddings request. The worker thread runs it between generation steps, only once the
 	 * engine is idle, so it can never share a backend slot with an active request.
 	 */
-	struct EmbedJob {
+	struct EmbedJob : public QueuedJobBase {
 		std::vector<std::vector<int32_t>> inputs;
 		std::vector<std::vector<int32_t>> token_type_ids;
 		EmbedPoolMode pool = EmbedPoolMode::Auto;
 		bool l2_normalize = true;
 		std::vector<std::vector<float>> out; /* one embedding vector per input */
-		std::atomic<bool>                 cancel_flag{false};
-		std::mutex                        mu;
-		std::condition_variable           cv;
-		bool                              done = false;
-		int                               rc   = 0;
-		std::string                       err;
 	};
 
 	/*
 	 * One POST /v1/rerank (or /rerank) request. Shares the idle-engine scheduling turn
 	 * with EmbedJob so rerank batches alternate fairly with chat generation.
 	 */
-	struct RerankJob {
+	struct RerankJob : public QueuedJobBase {
 		std::string query;
 		std::vector<std::string> documents;
 		RerankOptions opts;
 		RerankResult out;
-		std::atomic<bool> cancel_flag{false};
-		std::mutex mu;
-		std::condition_variable cv;
-		bool done = false;
-		int rc = 0;
-		std::string err;
 	};
 
 	/*
@@ -277,21 +275,22 @@ private:
 	 * Runs on the worker thread once active generation slots drain, alternating with
 	 * generation rounds so chat requests cannot be starved.
 	 */
-	struct ExclusiveTask {
+	struct ExclusiveTask : public QueuedJobBase {
 		std::function<int(DualGpuEngine &, std::string *)> fn;
-		std::atomic<bool> *cancel_flag = nullptr;
+		std::atomic<bool> *external_cancel = nullptr;
 		bool arm_watchdog = true;
-		std::mutex                                         mu;
-		std::condition_variable                            cv;
-		bool                                               done = false;
-		int                                                rc   = 0;
-		std::string                                        err;
+
+		bool is_cancelled() const override
+		{
+			return cancel_flag.load(std::memory_order_relaxed) ||
+			       (external_cancel &&
+			        external_cancel->load(std::memory_order_relaxed));
+		}
 	};
 
 	ServerOptions            opts_;
 	bool                     bound_loopback_ = true;
-	bool                     cors_wildcard_  = false;
-	std::vector<std::string> cors_allowed_origins_;
+	http::CorsOriginConfig cors_cfg_;
 	std::string              model_alias_;
 	BoundListenSocket listen_sock_;
 	int                      wake_pipe_[2] = {-1, -1};
@@ -315,6 +314,7 @@ private:
 
 	struct AudioJob;
 	struct TtsJob;
+	std::unique_ptr<SessionRuntimeOwner> speech_rt_owner_;
 	DualGpuEngine            engine_;
 	std::unique_ptr<SttEngine> stt_engine_;
 	std::unique_ptr<TtsEngine> tts_engine_;
@@ -324,14 +324,14 @@ private:
 	std::unique_ptr<ActiveKeepAwake> keep_awake_; /* created in start(), shut down in stop() */
 	std::thread              accept_thread_;
 
-	mutable std::mutex       queue_mu_;
-	std::condition_variable  queue_cv_;
-	std::deque<std::shared_ptr<PendingJob>> queue_;
-	std::deque<std::shared_ptr<EmbedJob>> embed_queue_; /* guarded by queue_mu_ */
-	std::deque<std::shared_ptr<RerankJob>> rerank_queue_;        /* guarded by queue_mu_ */
-	std::deque<std::shared_ptr<AudioJob>> audio_queue_;          /* guarded by queue_mu_ */
-	std::deque<std::shared_ptr<TtsJob>> tts_queue_;              /* guarded by queue_mu_ */
-	std::deque<std::shared_ptr<ExclusiveTask>> exclusive_queue_; /* guarded by queue_mu_ */
+	mutable std::mutex queue_mu_;
+	std::condition_variable queue_cv_;
+	ServeJobQueue<PendingJob> queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<EmbedJob> embed_queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<RerankJob> rerank_queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<AudioJob> audio_queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<TtsJob> tts_queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<ExclusiveTask> exclusive_queue_{queue_mu_, queue_cv_};
 	std::shared_ptr<ExclusiveTask> exclusive_lease_task_; /* guarded by queue_mu_ */
 	bool        exclusive_lease_active_ = false;           /* guarded by queue_mu_ */
 	std::string exclusive_pause_reason_;                   /* guarded by queue_mu_ */
@@ -380,7 +380,8 @@ private:
 	IdleOverrideMode        idle_override_mode_ = IdleOverrideMode::Default;
 	uint32_t                idle_override_sec_  = 0u;
 	void apply_keep_alive(const OllamaKeepAlive &ka);
-	bool handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bool chat);
+	bool handle_ollama_lifecycle_unload(int fd, const JsonValue &j, bool chat,
+	                                    const http::HttpReplyContext &reply_ctx);
 	uint64_t                release_declined_  = 0u;    /* release requests the worker refused because work arrived meanwhile */
 	uint64_t                unloads_completed_ = 0u;
 	uint64_t                phase_epoch_       = 0u;    /* bumped on every phase change, so a waiter never misses an A-B-A change */
@@ -468,18 +469,9 @@ private:
 		live_lora_names_; /* worker-thread only, parallel to opts_.engine.loras */
 	std::string format_health_json(int &http_code) const;
 
-	void fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jobs,
-			       const char *err_msg) const;
-	void fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>> &jobs,
-				     const char *err_msg) const;
-	void fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob>> &jobs,
-	                              const char *err_msg) const;
-	void fail_pending_audio_jobs(std::deque<std::shared_ptr<AudioJob>> &jobs,
-	                             const char *err_msg) const;
-	void fail_pending_tts_jobs(std::deque<std::shared_ptr<TtsJob>> &jobs,
-	                           const char *err_msg) const;
-	void fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
-					  const char *err_msg) const;
+	ServeQueuePolicy make_queue_policy_locked(
+		std::string full_msg = "inference queue full",
+		std::string paused_msg = "server is paused for an exclusive scope job") const;
 	void record_job_metrics(const RunStats &st, uint64_t dur_us);
 
 	int  enqueue_and_wait(int fd,
@@ -520,12 +512,12 @@ private:
 	/* One active-request lease (inert when keep-awake is disabled or the server is not started). */
 	ActiveKeepAwake::Lease keep_awake_lease();
 	/*
-	 * Shared by /v1/messages and /v1/responses: a protocol request translated into engine terms (AdapterJobSpec),
-	 * and the engine job built from it (PreparedAdapterJob: prompt tokens, sampling, grammar constraint).
-	 * Defined in server.cpp.
+	 * Shared across OpenAI chat/completions, Anthropic /v1/messages, OpenAI /v1/responses, and Ollama
+	 * /api/chat + /api/generate: unified request intake, sampling/grammar/tool/thinking/media resolution,
+	 * LoRA parsing, multi-choice PendingJob construction, and Scope hook attachment.
 	 */
-	struct AdapterJobSpec;
-	struct PreparedAdapterJob;
+	struct GenerationIntakeSpec;
+	struct PreparedGenerationIntake;
 
 	/* Error envelope of a rejected request: {"error":{...}} (OpenAI) or {"type":"error","error":{...}} (Anthropic). */
 	enum class ApiErrorStyle : uint8_t {
@@ -535,9 +527,11 @@ private:
 	};
 
 	bool acquire_ready_inference_lease(int fd, EngineLease &lease,
-					   ApiErrorStyle style = ApiErrorStyle::OpenAi);
-	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
-				      ApiErrorStyle style = ApiErrorStyle::OpenAi);
+	                                   const http::HttpReplyContext &reply_ctx,
+	                                   ApiErrorStyle style = ApiErrorStyle::OpenAi);
+	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out,
+	                              EngineLease &lease, const http::HttpReplyContext &reply_ctx,
+	                              ApiErrorStyle style = ApiErrorStyle::OpenAi);
 	/*
 	 * Per-request thinking budget: the effective cap on <think> tokens (-1: unlimited) and whether <think> is
 	 * forbidden outright. resolve_thinking_plan applies the precedence explicit budget (budget_tokens /
@@ -556,59 +550,82 @@ private:
 	                            const std::vector<int32_t> &prompt_ids,
 	                            std::shared_ptr<TokenConstraint> inner);
 	/* Returns 0, or the HTTP status of a rejected request with the reason in err. */
-	int  prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err);
+	int prepare_generation_intake(const GenerationIntakeSpec &spec,
+	                              PreparedGenerationIntake &out, std::string &err);
 
 	void handle_chat_completions(int fd, const std::string &body,
-				     const std::unordered_map<std::string, std::string> &headers);
+	                             const std::unordered_map<std::string, std::string> &headers,
+	                             const http::HttpReplyContext &reply_ctx);
 	void handle_completions(int fd, const std::string &body,
-				const std::unordered_map<std::string, std::string> &headers);
-	void handle_embeddings(int fd, const std::string &body);
-	void handle_rerank(int fd, const std::string &body);
+	                        const std::unordered_map<std::string, std::string> &headers,
+	                        const http::HttpReplyContext &reply_ctx);
+	void handle_embeddings(int fd, const std::string &body,
+	                       const http::HttpReplyContext &reply_ctx);
+	void handle_rerank(int fd, const std::string &body,
+	                   const http::HttpReplyContext &reply_ctx);
 	void handle_audio_transcription(int fd, const std::string &body,
 	                                const std::unordered_map<std::string, std::string> &headers,
-	                                bool translate);
+	                                bool translate, const http::HttpReplyContext &reply_ctx);
 	void handle_audio_speech(int fd, const std::string &body,
-	                         const std::unordered_map<std::string, std::string> &headers);
-	void handle_audio_voices_list(int fd);
-	void
-	handle_audio_voices_create(int fd, const std::string &body,
-	                           const std::unordered_map<std::string, std::string> &headers);
-	void handle_audio_voices_delete(int fd, const std::string &voice_name);
+	                         const std::unordered_map<std::string, std::string> &headers,
+	                         const http::HttpReplyContext &reply_ctx);
+	void handle_audio_voices_list(int fd, const http::HttpReplyContext &reply_ctx);
+	void handle_audio_voices_create(int fd, const std::string &body,
+	                                const std::unordered_map<std::string, std::string> &headers,
+	                                const http::HttpReplyContext &reply_ctx);
+	void handle_audio_voices_delete(int fd, const std::string &voice_name,
+	                                const http::HttpReplyContext &reply_ctx);
 	void handle_anthropic_messages(int fd, const std::string &body,
-				       const std::unordered_map<std::string, std::string> &headers);
-	void handle_anthropic_count_tokens(int fd, const std::string &body);
-	void handle_tokenize(int fd, const std::string &body);
-	void handle_detokenize(int fd, const std::string &body);
+	                               const std::unordered_map<std::string, std::string> &headers,
+	                               const http::HttpReplyContext &reply_ctx);
+	void handle_anthropic_count_tokens(int fd, const std::string &body,
+	                                   const http::HttpReplyContext &reply_ctx);
+	void handle_tokenize(int fd, const std::string &body,
+	                     const http::HttpReplyContext &reply_ctx);
+	void handle_detokenize(int fd, const std::string &body,
+	                       const http::HttpReplyContext &reply_ctx);
 	void handle_responses(int fd, const std::string &body,
-			      const std::unordered_map<std::string, std::string> &headers);
-	void handle_responses_get(int fd, const std::string &id);
-	void handle_responses_delete(int fd, const std::string &id);
-	void handle_responses_input_items(int fd, const std::string &id, const std::string &query);
-	void handle_slots_list(int fd);
-	void handle_slot_action(int fd, const std::string &slot_id_str,
-	                        const std::string &query, const std::string &body);
-	void handle_loras_list(int fd);
+	                      const std::unordered_map<std::string, std::string> &headers,
+	                      const http::HttpReplyContext &reply_ctx);
+	void handle_responses_get(int fd, const std::string &id,
+	                          const http::HttpReplyContext &reply_ctx);
+	void handle_responses_delete(int fd, const std::string &id,
+	                             const http::HttpReplyContext &reply_ctx);
+	void handle_responses_input_items(int fd, const std::string &id, const std::string &query,
+	                                  const http::HttpReplyContext &reply_ctx);
+	void handle_slots_list(int fd, const http::HttpReplyContext &reply_ctx);
+	void handle_slot_action(int fd, const std::string &slot_id_str, const std::string &query,
+	                        const std::string &body, const http::HttpReplyContext &reply_ctx);
+	void handle_loras_list(int fd, const http::HttpReplyContext &reply_ctx);
 	void handle_loras_load(int fd, const std::string &body,
-	                       const std::unordered_map<std::string, std::string> &headers);
+	                       const std::unordered_map<std::string, std::string> &headers,
+	                       const http::HttpReplyContext &reply_ctx);
 	void handle_loras_delete(int fd, const std::string &name,
-	                         const std::unordered_map<std::string, std::string> &headers);
+	                         const std::unordered_map<std::string, std::string> &headers,
+	                         const http::HttpReplyContext &reply_ctx);
 	int parse_request_lora_selection(const JsonValue &j, GenerateRequest &req,
 	                                 std::string &err) const;
 	bool reject_explicit_lora_selection(int fd, const JsonValue &j, ApiErrorStyle style,
-	                                    const char *route_label) const;
+	                                    const char *route_label,
+	                                    const http::HttpReplyContext &reply_ctx) const;
 
 	/* Ollama-compatible /api routes (engine/server_ollama.h); defined at the end of server.cpp. */
-	void handle_ollama_tags(int fd);
-	void handle_ollama_ps(int fd);
-	void handle_ollama_show(int fd, const std::string &body);
+	void handle_ollama_tags(int fd, const http::HttpReplyContext &reply_ctx);
+	void handle_ollama_ps(int fd, const http::HttpReplyContext &reply_ctx);
+	void handle_ollama_show(int fd, const std::string &body,
+	                        const http::HttpReplyContext &reply_ctx);
 	void handle_ollama_chat(int fd, const std::string &body,
-	                        const std::unordered_map<std::string, std::string> &headers);
+	                        const std::unordered_map<std::string, std::string> &headers,
+	                        const http::HttpReplyContext &reply_ctx);
 	void handle_ollama_generate(int fd, const std::string &body,
-	                            const std::unordered_map<std::string, std::string> &headers);
-	void handle_ollama_embed(int fd, const std::string &body, bool legacy);
+	                            const std::unordered_map<std::string, std::string> &headers,
+	                            const http::HttpReplyContext &reply_ctx);
+	void handle_ollama_embed(int fd, const std::string &body, bool legacy,
+	                         const http::HttpReplyContext &reply_ctx);
 	/* Shared by /api/chat and /api/generate: runs prepared and streams / collects the reply. */
 	struct OllamaGeneration;
-	void run_ollama_generation(int fd, OllamaGeneration &g);
+	void run_ollama_generation(int fd, OllamaGeneration &g,
+	                           const http::HttpReplyContext &reply_ctx);
 	void list_ollama_models(std::vector<OllamaModelEntry> &out, bool resident_only);
 	std::shared_ptr<const OllamaShowInfo> build_ollama_show_info(bool has_tools) const;
 };

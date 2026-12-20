@@ -10,12 +10,7 @@
  */
 #include "snac_decoder_backend.h"
 
-#include "artifact_paths.h"
-#include "ggml_dequant.h"
-#include "hf_config.h"
-#include "json.h"
-#include "safetensors_hf.h"
-#include "tts_backend.h"
+#include "hip_runtime.h"
 
 #include <algorithm>
 #include <array>
@@ -23,16 +18,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <random>
 #include <string>
-#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -41,17 +31,7 @@ namespace cinder
 namespace
 {
 
-using hipError_t = int;
-using hipModule_t = void *;
 using hipFunction_t = void *;
-using hipStream_t = void *;
-using hipEvent_t = void *;
-
-constexpr hipError_t kHipSuccess = 0;
-constexpr int kHipMemcpyHostToDevice = 1;
-constexpr int kHipMemcpyDeviceToHost = 2;
-constexpr unsigned int kHipStreamNonBlocking = 1u;
-constexpr unsigned int kHipEventDisableTiming = 2u;
 constexpr uint32_t kMaxKernelElems = std::numeric_limits<uint32_t>::max() - 255u;
 
 void set_err(std::string *err, const std::string &msg)
@@ -59,291 +39,6 @@ void set_err(std::string *err, const std::string &msg)
 	if (err)
 		*err = msg;
 }
-
-bool is_dir_path(const std::string &p)
-{
-	struct stat st = {};
-	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
-{
-	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
-	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
-	if (!ifs.is_open())
-		return false;
-	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxCodeBytes)
-		return false;
-	out.resize(static_cast<size_t>(sz));
-	ifs.seekg(0, std::ios::beg);
-	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
-}
-
-template <typename FnPtr> bool load_sym(void *dl, const char *name, FnPtr &out)
-{
-	void *sym = dlsym(dl, name);
-	if (!sym) {
-		std::fprintf(stderr, "HipSnacDecoderBackend: missing symbol '%s'\n", name);
-		out = nullptr;
-		return false;
-	}
-	std::memcpy(&out, &sym, sizeof(out));
-	return true;
-}
-
-int decode_raw_to_f32(const SafetensorsRawTensor &rt, std::vector<float> &out, std::string *err)
-{
-	uint64_t ne = 1u;
-	for (uint64_t d : rt.shape) {
-		if (__builtin_mul_overflow(ne, d, &ne)) {
-			set_err(err, "SNAC tensor element count overflow on " + rt.raw_name);
-			return -EINVAL;
-		}
-	}
-	if (ne > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-		set_err(err, "SNAC tensor too large on " + rt.raw_name);
-		return -EINVAL;
-	}
-	const size_t n = static_cast<size_t>(ne);
-	out.resize(n);
-	if (rt.dtype == PlaneDtype::F32) {
-		if (rt.nbytes < n * sizeof(float)) {
-			set_err(err, "SNAC F32 byte size mismatch on " + rt.raw_name);
-			return -EINVAL;
-		}
-		std::memcpy(out.data(), rt.data, n * sizeof(float));
-	} else if (rt.dtype == PlaneDtype::F16) {
-		if (rt.nbytes < n * sizeof(uint16_t)) {
-			set_err(err, "SNAC F16 byte size mismatch on " + rt.raw_name);
-			return -EINVAL;
-		}
-		for (size_t i = 0u; i < n; ++i) {
-			uint16_t bits = 0u;
-			std::memcpy(&bits, rt.data + i * 2u, 2u);
-			out[i] = f16_to_f32(bits);
-		}
-	} else if (rt.dtype == PlaneDtype::BF16) {
-		if (rt.nbytes < n * sizeof(uint16_t)) {
-			set_err(err, "SNAC BF16 byte size mismatch on " + rt.raw_name);
-			return -EINVAL;
-		}
-		for (size_t i = 0u; i < n; ++i) {
-			uint16_t bits = 0u;
-			std::memcpy(&bits, rt.data + i * 2u, 2u);
-			out[i] = bf16_to_f32(bits);
-		}
-	} else {
-		set_err(err, "unsupported SNAC tensor dtype on " + rt.raw_name);
-		return -ENOTSUP;
-	}
-	for (float v : out) {
-		if (!std::isfinite(v)) {
-			set_err(err, "non-finite value in SNAC tensor " + rt.raw_name);
-			return -EINVAL;
-		}
-	}
-	return 0;
-}
-
-const SafetensorsRawTensor *
-find_tensor_any(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                std::initializer_list<std::string> names)
-{
-	for (const std::string &n : names) {
-		auto it = raw.find(n);
-		if (it != raw.end())
-			return &it->second;
-	}
-	return nullptr;
-}
-
-int load_vec_any(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                 std::initializer_list<std::string> names, size_t expected_len,
-                 std::vector<float> &out, std::string *err, const char *label)
-{
-	const SafetensorsRawTensor *rt = find_tensor_any(raw, names);
-	if (!rt) {
-		set_err(err, std::string("missing SNAC tensor: ") + label);
-		return -ENOENT;
-	}
-	int rc = decode_raw_to_f32(*rt, out, err);
-	if (rc != 0)
-		return rc;
-	if (out.size() != expected_len) {
-		set_err(err, std::string("SNAC tensor ") + label + " length mismatch (got " +
-		                     std::to_string(out.size()) + ", expected " +
-		                     std::to_string(expected_len) + ")");
-		return -EINVAL;
-	}
-	return 0;
-}
-
-int load_wn_conv_3d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                    const std::string &pfx_mlx, const std::string &pfx_pt, uint32_t d0,
-                    uint32_t d_chan, uint32_t d_k, bool archive_is_mlx,
-                    std::vector<float> &out_canon, std::string *err)
-{
-	const SafetensorsRawTensor *rt_g =
-		find_tensor_any(raw, {pfx_mlx + ".weight_g", pfx_pt + ".weight_g",
-	                              pfx_mlx + ".parametrizations.weight.original0",
-	                              pfx_pt + ".parametrizations.weight.original0"});
-	const SafetensorsRawTensor *rt_v =
-		find_tensor_any(raw, {pfx_mlx + ".weight_v", pfx_pt + ".weight_v",
-	                              pfx_mlx + ".parametrizations.weight.original1",
-	                              pfx_pt + ".parametrizations.weight.original1"});
-	const SafetensorsRawTensor *rt_w = nullptr;
-	if (!rt_g || !rt_v) {
-		rt_w = find_tensor_any(raw, {pfx_mlx + ".weight", pfx_pt + ".weight"});
-		if (!rt_w) {
-			set_err(err, "missing SNAC conv weights for " + pfx_mlx + " / " + pfx_pt);
-			return -ENOENT;
-		}
-	}
-
-	const SafetensorsRawTensor *shape_ref = rt_v ? rt_v : rt_w;
-	if (shape_ref->shape.size() != 3u || shape_ref->shape[0] != d0) {
-		set_err(err, "unexpected SNAC conv rank/d0 on " + shape_ref->raw_name);
-		return -EINVAL;
-	}
-
-	bool is_mlx = false;
-	if (shape_ref->shape[1] == d_k && shape_ref->shape[2] == d_chan) {
-		is_mlx = (d_k == d_chan) ? archive_is_mlx : true;
-	} else if (shape_ref->shape[1] == d_chan && shape_ref->shape[2] == d_k) {
-		is_mlx = false;
-	} else {
-		set_err(err, "unexpected SNAC conv shape on " + shape_ref->raw_name);
-		return -EINVAL;
-	}
-
-	std::vector<float> raw_w;
-	if (rt_w) {
-		int rc = decode_raw_to_f32(*rt_w, raw_w, err);
-		if (rc != 0)
-			return rc;
-	} else {
-		std::vector<float> g;
-		std::vector<float> v;
-		int rc = decode_raw_to_f32(*rt_g, g, err);
-		if (rc != 0)
-			return rc;
-		rc = decode_raw_to_f32(*rt_v, v, err);
-		if (rc != 0)
-			return rc;
-		if (g.size() != d0) {
-			set_err(err, "SNAC weight_g size mismatch on " + rt_g->raw_name);
-			return -EINVAL;
-		}
-		const size_t slice = static_cast<size_t>(d_chan) * d_k;
-		if (v.size() != static_cast<size_t>(d0) * slice) {
-			set_err(err, "SNAC weight_v size mismatch on " + rt_v->raw_name);
-			return -EINVAL;
-		}
-		raw_w.resize(v.size());
-		for (uint32_t o = 0u; o < d0; ++o) {
-			const float *vp = v.data() + static_cast<size_t>(o) * slice;
-			float *wp = raw_w.data() + static_cast<size_t>(o) * slice;
-			double sq = 0.0;
-			for (size_t i = 0u; i < slice; ++i)
-				sq += static_cast<double>(vp[i]) * static_cast<double>(vp[i]);
-			const double norm = std::sqrt(sq);
-			const double scale =
-				(norm > 1e-12) ? (static_cast<double>(g[o]) / norm) : 0.0;
-			for (size_t i = 0u; i < slice; ++i)
-				wp[i] = static_cast<float>(static_cast<double>(vp[i]) * scale);
-		}
-	}
-
-	const size_t slice = static_cast<size_t>(d_chan) * d_k;
-	out_canon.resize(static_cast<size_t>(d0) * slice);
-	if (!is_mlx) {
-		out_canon = std::move(raw_w);
-	} else {
-		for (uint32_t o = 0u; o < d0; ++o) {
-			const float *src = raw_w.data() + static_cast<size_t>(o) * slice;
-			float *dst = out_canon.data() + static_cast<size_t>(o) * slice;
-			for (uint32_t k = 0u; k < d_k; ++k) {
-				for (uint32_t c = 0u; c < d_chan; ++c) {
-					dst[static_cast<size_t>(c) * d_k + k] =
-						src[static_cast<size_t>(k) * d_chan + c];
-				}
-			}
-		}
-	}
-	return 0;
-}
-
-int load_snac_conv1d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                     const std::string &pfx_mlx, const std::string &pfx_pt, uint32_t out_c,
-                     uint32_t in_c, uint32_t k, uint32_t stride, uint32_t dilation, uint32_t groups,
-                     bool has_bias, bool archive_is_mlx, TtsConv1dF32 &dst, std::string *err)
-{
-	dst = TtsConv1dF32{};
-	dst.out_channels = out_c;
-	dst.in_channels = in_c / groups;
-	dst.kernel_size = k;
-	dst.stride = stride;
-	dst.dilation = dilation;
-	dst.groups = groups;
-	int rc = load_wn_conv_3d(raw, pfx_mlx, pfx_pt, out_c, dst.in_channels, k, archive_is_mlx,
-	                         dst.weight, err);
-	if (rc != 0)
-		return rc;
-	if (has_bias) {
-		rc = load_vec_any(raw, {pfx_mlx + ".bias", pfx_pt + ".bias"}, out_c, dst.bias, err,
-		                  pfx_mlx.c_str());
-		if (rc != 0)
-			return rc;
-	}
-	return 0;
-}
-
-int load_snac_conv_t1d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-                       const std::string &pfx_mlx, const std::string &pfx_pt, uint32_t in_c,
-                       uint32_t out_c, uint32_t k, uint32_t stride, bool archive_is_mlx,
-                       TtsConvTranspose1dF32 &dst, std::string *err)
-{
-	dst = TtsConvTranspose1dF32{};
-	dst.in_channels = in_c;
-	dst.out_channels = out_c;
-	dst.kernel_size = k;
-	dst.stride = stride;
-	int rc = load_wn_conv_3d(raw, pfx_mlx, pfx_pt, in_c, out_c, k, archive_is_mlx, dst.weight,
-	                         err);
-	if (rc != 0)
-		return rc;
-	return load_vec_any(raw, {pfx_mlx + ".bias", pfx_pt + ".bias"}, out_c, dst.bias, err,
-	                    pfx_mlx.c_str());
-}
-
-struct SnacResUnitHost {
-	std::vector<float> act1_alpha;
-	TtsConv1dF32 conv1;
-	std::vector<float> act2_alpha;
-	TtsConv1dF32 conv2;
-	uint32_t dilation = 1u;
-};
-
-struct SnacBlockHost {
-	std::vector<float> snake_alpha;
-	TtsConvTranspose1dF32 conv_t;
-	TtsConv1dF32 noise_linear;
-	SnacResUnitHost res[3];
-	uint32_t stride = 1u;
-	uint32_t in_channels = 0u;
-	uint32_t out_channels = 0u;
-};
-
-struct SnacHostWeights {
-	std::array<std::vector<float>, 3> codebooks;
-	std::array<TtsConv1dF32, 3> out_proj;
-	TtsConv1dF32 stem_conv0;
-	TtsConv1dF32 stem_conv1;
-	std::array<SnacBlockHost, 4> blocks;
-	std::vector<float> head_alpha;
-	TtsConv1dF32 head_conv;
-};
 
 struct DevVec {
 	void *p = nullptr;
@@ -396,15 +91,17 @@ struct ScratchBuf {
 class HipSnacDecoderBackend final : public SnacDecoderBackend
 {
 public:
-	HipSnacDecoderBackend()
+	explicit HipSnacDecoderBackend(HipRuntime *shared_rt = nullptr,
+	                               const HipRuntimeConfig *rt_cfg = nullptr)
+	    : shared_rt_(shared_rt), has_cfg_(rt_cfg != nullptr)
 	{
-		std::memset(&api_, 0, sizeof(api_));
-		std::memset(&fn_, 0, sizeof(fn_));
+		if (rt_cfg)
+			cfg_rt_ = *rt_cfg;
 	}
 
 	~HipSnacDecoderBackend() override
 	{
-		cleanup();
+		unload();
 	}
 
 	const char *name() const override
@@ -414,6 +111,10 @@ public:
 	bool is_ready() const override
 	{
 		return ready_;
+	}
+	size_t memory_bytes() const override
+	{
+		return dev_bytes_;
 	}
 	const SnacConfig &config() const override
 	{
@@ -430,10 +131,10 @@ public:
 
 	int init(const std::string &model_path, std::string *err) override
 	{
-		cleanup();
+		unload();
 		SnacConfig cfg;
 		SnacHostWeights hw;
-		int rc = load_host_weights(model_path, cfg, hw, err);
+		int rc = snac_load_host_weights(model_path, cfg, hw, err);
 		if (rc != 0)
 			return rc;
 
@@ -441,7 +142,7 @@ public:
 		if (rc == 0)
 			rc = upload_weights(hw, err);
 		if (rc != 0) {
-			cleanup();
+			unload();
 			return rc;
 		}
 
@@ -500,38 +201,14 @@ public:
 	}
 
 private:
-	struct Api {
-		void *dl;
-		hipError_t (*hipInit)(unsigned int);
-		hipError_t (*hipGetDeviceCount)(int *);
-		hipError_t (*hipSetDevice)(int);
-		hipError_t (*hipDeviceGetName)(char *, int, int);
-		hipError_t (*hipMalloc)(void **, size_t);
-		hipError_t (*hipFree)(void *);
-		hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t);
-		hipError_t (*hipModuleLoadData)(hipModule_t *, const void *);
-		hipError_t (*hipModuleUnload)(hipModule_t);
-		hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t, const char *);
-		hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, unsigned int,
-		                                    unsigned int, unsigned int, hipStream_t,
-		                                    void **, void **);
-		hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int);
-		hipError_t (*hipStreamDestroy)(hipStream_t);
-		hipError_t (*hipEventCreateWithFlags)(hipEvent_t *, unsigned int);
-		hipError_t (*hipEventDestroy)(hipEvent_t);
-		hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t);
-		hipError_t (*hipEventSynchronize)(hipEvent_t);
-	};
-
 	struct Fns {
-		hipFunction_t vq_embed;
-		hipFunction_t conv1d;
-		hipFunction_t conv_t1d;
-		hipFunction_t repeat_add;
-		hipFunction_t snake1d;
-		hipFunction_t noise_add;
-		hipFunction_t tanh;
+		hipFunction_t vq_embed = nullptr;
+		hipFunction_t conv1d = nullptr;
+		hipFunction_t conv_t1d = nullptr;
+		hipFunction_t repeat_add = nullptr;
+		hipFunction_t snake1d = nullptr;
+		hipFunction_t noise_add = nullptr;
+		hipFunction_t tanh = nullptr;
 	};
 
 	struct Alloc {
@@ -539,296 +216,29 @@ private:
 		size_t bytes = 0u;
 	};
 
-	int load_host_weights(const std::string &model_path, SnacConfig &cfg, SnacHostWeights &hw,
-	                      std::string *err)
-	{
-		cfg = SnacConfig{};
-		std::string dir_for_cfg =
-			is_dir_path(model_path) ? model_path : hf_parent_dir(model_path);
-
-		std::string cfg_raw;
-		if (!dir_for_cfg.empty() &&
-		    hf_read_file_string(hf_join_path(dir_for_cfg, "config.json"), cfg_raw)) {
-			JsonValue cj;
-			if (json_parse(cfg_raw, cj, err) != 0 || !cj.is_object()) {
-				if (err && err->empty())
-					set_err(err, "invalid SNAC config.json");
-				return -EINVAL;
-			}
-			auto u32 = [&](const char *k, uint32_t &dst) {
-				if (const JsonValue *v = cj.find(k);
-				    v && v->is_number() && v->as_int(0) > 0)
-					dst = static_cast<uint32_t>(v->as_int(0));
-			};
-			u32("sampling_rate", cfg.sampling_rate);
-			u32("encoder_dim", cfg.encoder_dim);
-			u32("decoder_dim", cfg.decoder_dim);
-			u32("codebook_size", cfg.codebook_size);
-			u32("codebook_dim", cfg.codebook_dim);
-			u32("latent_dim", cfg.latent_dim_override);
-			if (const JsonValue *nv = cj.find("noise"); nv && nv->is_bool())
-				cfg.noise = nv->as_bool();
-			if (const JsonValue *dv = cj.find("depthwise"); dv && dv->is_bool())
-				cfg.depthwise = dv->as_bool();
-			if (const JsonValue *dr = cj.find("decoder_rates");
-			    dr && dr->is_array() && dr->as_array().size() == 4u) {
-				for (size_t i = 0u; i < 4u; ++i) {
-					if (dr->as_array()[i].is_number() &&
-					    dr->as_array()[i].as_int(0) > 0) {
-						cfg.decoder_rates[i] = static_cast<uint32_t>(
-							dr->as_array()[i].as_int(0));
-					}
-				}
-			}
-			if (const JsonValue *vq = cj.find("vq_strides");
-			    vq && vq->is_array() && vq->as_array().size() == 3u) {
-				for (size_t i = 0u; i < 3u; ++i) {
-					if (vq->as_array()[i].is_number() &&
-					    vq->as_array()[i].as_int(0) > 0) {
-						cfg.vq_strides[i] = static_cast<uint32_t>(
-							vq->as_array()[i].as_int(0));
-					}
-				}
-			}
-		}
-
-		if (!cfg.valid()) {
-			set_err(err, "invalid SNAC 24 kHz configuration");
-			return -EINVAL;
-		}
-
-		SafetensorsHfArchive archive;
-		int rc = archive.open_weights_only(model_path, err);
-		if (rc != 0)
-			return rc;
-		const auto &raw = archive.raw_tensors();
-
-		const uint32_t L = cfg.latent_dim();
-		const uint32_t D = cfg.decoder_dim;
-		const uint32_t cb_size = cfg.codebook_size;
-		const uint32_t cb_dim = cfg.codebook_dim;
-
-		bool archive_is_mlx = (raw.find("decoder.model.layers.0.weight_v") != raw.end() ||
-		                       raw.find("decoder.model.layers.0.weight") != raw.end());
-		if (const SafetensorsRawTensor *stem_v = find_tensor_any(
-			    raw, {"decoder.model.layers.0.weight_v", "decoder.model.0.weight_v",
-		                  "decoder.model.layers.0.parametrizations.weight.original1",
-		                  "decoder.model.0.parametrizations.weight.original1",
-		                  "decoder.model.layers.0.weight", "decoder.model.0.weight"});
-		    stem_v && stem_v->shape.size() == 3u) {
-			const uint32_t expect_c = cfg.depthwise ? 1u : L;
-			if (expect_c != 7u) {
-				if (stem_v->shape[1] == 7u && stem_v->shape[2] == expect_c)
-					archive_is_mlx = true;
-				else if (stem_v->shape[1] == expect_c && stem_v->shape[2] == 7u)
-					archive_is_mlx = false;
-			}
-		}
-
-		for (uint32_t q = 0u; q < 3u; ++q) {
-			const std::string qp = "quantizer.quantizers." + std::to_string(q);
-			rc = load_vec_any(raw, {qp + ".codebook.weight"},
-			                  static_cast<size_t>(cb_size) * cb_dim, hw.codebooks[q],
-			                  err, (qp + ".codebook.weight").c_str());
-			if (rc != 0)
-				return rc;
-			rc = load_snac_conv1d(raw, qp + ".out_proj", qp + ".out_proj", L, cb_dim,
-			                      1u, 1u, 1u, 1u, true, archive_is_mlx, hw.out_proj[q],
-			                      err);
-			if (rc != 0)
-				return rc;
-		}
-
-		const uint32_t stem_groups = cfg.depthwise ? L : 1u;
-		rc = load_snac_conv1d(raw, "decoder.model.layers.0", "decoder.model.0", L, L, 7u,
-		                      1u, 1u, stem_groups, true, archive_is_mlx, hw.stem_conv0,
-		                      err);
-		if (rc != 0)
-			return rc;
-		rc = load_snac_conv1d(raw, "decoder.model.layers.1", "decoder.model.1", D, L, 1u,
-		                      1u, 1u, 1u, true, archive_is_mlx, hw.stem_conv1, err);
-		if (rc != 0)
-			return rc;
-
-		constexpr uint32_t kDilations[3] = {1u, 3u, 9u};
-		for (uint32_t b = 0u; b < 4u; ++b) {
-			SnacBlockHost &blk = hw.blocks[b];
-			const uint32_t idx = 2u + b;
-			const uint32_t c_in = D >> b;
-			const uint32_t c_out = c_in >> 1u;
-			const uint32_t stride = cfg.decoder_rates[b];
-			blk.stride = stride;
-			blk.in_channels = c_in;
-			blk.out_channels = c_out;
-
-			const std::string bm =
-				"decoder.model.layers." + std::to_string(idx) + ".block.layers.";
-			const std::string bp = "decoder.model." + std::to_string(idx) + ".block.";
-
-			rc = load_vec_any(raw, {bm + "0.alpha", bp + "0.alpha"}, c_in,
-			                  blk.snake_alpha, err, (bm + "0.alpha").c_str());
-			if (rc != 0)
-				return rc;
-			rc = load_snac_conv_t1d(raw, bm + "1", bp + "1", c_in, c_out, 2u * stride,
-			                        stride, archive_is_mlx, blk.conv_t, err);
-			if (rc != 0)
-				return rc;
-			if (cfg.noise) {
-				rc = load_snac_conv1d(raw, bm + "2.linear", bp + "2.linear", c_out,
-				                      c_out, 1u, 1u, 1u, 1u, false, archive_is_mlx,
-				                      blk.noise_linear, err);
-				if (rc != 0)
-					return rc;
-			}
-			const uint32_t res_base = cfg.noise ? 3u : 2u;
-			for (uint32_t r = 0u; r < 3u; ++r) {
-				const uint32_t r_idx = res_base + r;
-				const std::string rm =
-					bm + std::to_string(r_idx) + ".block.layers.";
-				const std::string rp = bp + std::to_string(r_idx) + ".block.";
-				SnacResUnitHost &ru = blk.res[r];
-				ru.dilation = kDilations[r];
-				rc = load_vec_any(raw, {rm + "0.alpha", rp + "0.alpha"}, c_out,
-				                  ru.act1_alpha, err, (rm + "0.alpha").c_str());
-				if (rc != 0)
-					return rc;
-				rc = load_snac_conv1d(raw, rm + "1", rp + "1", c_out, c_out, 7u, 1u,
-				                      ru.dilation, cfg.depthwise ? c_out : 1u, true,
-				                      archive_is_mlx, ru.conv1, err);
-				if (rc != 0)
-					return rc;
-				rc = load_vec_any(raw, {rm + "2.alpha", rp + "2.alpha"}, c_out,
-				                  ru.act2_alpha, err, (rm + "2.alpha").c_str());
-				if (rc != 0)
-					return rc;
-				rc = load_snac_conv1d(raw, rm + "3", rp + "3", c_out, c_out, 1u, 1u,
-				                      1u, 1u, true, archive_is_mlx, ru.conv2, err);
-				if (rc != 0)
-					return rc;
-			}
-		}
-
-		const uint32_t c_final = D >> 4u;
-		rc = load_vec_any(raw, {"decoder.model.layers.6.alpha", "decoder.model.6.alpha"},
-		                  c_final, hw.head_alpha, err, "decoder.model.layers.6.alpha");
-		if (rc != 0)
-			return rc;
-		return load_snac_conv1d(raw, "decoder.model.layers.7", "decoder.model.7", 1u,
-		                        c_final, 7u, 1u, 1u, 1u, true, archive_is_mlx, hw.head_conv,
-		                        err);
-	}
-
-	std::string resolve_lib_path() const
-	{
-		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
-			return env;
-		if (std::string rel = engine::first_readable(
-			    engine::hip_lib_candidates(engine::executable_dir()));
-		    !rel.empty()) {
-			return rel;
-		}
-		const char *macrdna_home = std::getenv("MACRDNA_HOME");
-		const char *home = std::getenv("HOME");
-		return engine::first_readable(engine::macrdna_hip_lib_candidates(
-			macrdna_home ? macrdna_home : "", home ? home : ""));
-	}
-
-	std::string resolve_code_path() const
-	{
-		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-			return std::string(env);
-		return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
-	}
-
 	int init_runtime(std::string *err)
 	{
-		const std::string lib = resolve_lib_path();
-		if (lib.empty()) {
-			set_err(err, "HipSnacDecoderBackend: could not locate libamdhip64.dylib "
-			             "(set CINDER_HIP_LIB)");
-			return -ENODEV;
-		}
-		void *dl = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-		if (!dl) {
-			set_err(err,
-			        std::string("HipSnacDecoderBackend: dlopen failed: ") + dlerror());
-			return -ENODEV;
-		}
-		Api a;
-		std::memset(&a, 0, sizeof(a));
-		a.dl = dl;
-		bool ok = true;
-		ok &= load_sym(dl, "hipInit", a.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount", a.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice", a.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName", a.hipDeviceGetName);
-		ok &= load_sym(dl, "hipMalloc", a.hipMalloc);
-		ok &= load_sym(dl, "hipFree", a.hipFree);
-		ok &= load_sym(dl, "hipMemcpyAsync", a.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipModuleLoadData", a.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload", a.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction", a.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel", a.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", a.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy", a.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags", a.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy", a.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord", a.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize", a.hipEventSynchronize);
-		if (!ok) {
-			dlclose(dl);
-			set_err(err, "HipSnacDecoderBackend: HIP runtime missing required symbols");
-			return -ENOSYS;
-		}
-		api_ = a;
-
-		int count = 0;
-		if (api_.hipInit(0u) != kHipSuccess ||
-		    api_.hipGetDeviceCount(&count) != kHipSuccess || count < 1) {
-			set_err(err, "HipSnacDecoderBackend: no HIP device available");
-			return -ENODEV;
-		}
-		if (api_.hipSetDevice(0) != kHipSuccess) {
-			set_err(err, "HipSnacDecoderBackend: hipSetDevice(0) failed");
-			return -EIO;
-		}
-		char dev_name[128];
-		std::memset(dev_name, 0, sizeof(dev_name));
-		(void)api_.hipDeviceGetName(dev_name, static_cast<int>(sizeof(dev_name)), 0);
-		if (api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking) != kHipSuccess ||
-		    !stream_ ||
-		    api_.hipEventCreateWithFlags(&event_, kHipEventDisableTiming) != kHipSuccess ||
-		    !event_) {
-			set_err(err, "HipSnacDecoderBackend: stream / event creation failed");
-			return -EIO;
-		}
-
-		const std::string code = resolve_code_path();
-		if (code.empty()) {
-			set_err(err, "HipSnacDecoderBackend: could not locate r9700_ops.hsaco (set "
-			             "CINDER_HSACO)");
-			return -ENOENT;
-		}
-		std::vector<uint8_t> bytes;
-		if (!read_binary_file(code, bytes)) {
-			set_err(err,
-			        "HipSnacDecoderBackend: failed reading code object '" + code + "'");
-			return -ENOENT;
-		}
-		const bool is_elf = bytes.size() >= 64u && bytes[0] == 0x7Fu && bytes[1] == 'E' &&
-		                    bytes[2] == 'L' && bytes[3] == 'F';
-		const bool is_bundle =
-			bytes.size() >= 64u &&
-			std::memcmp(bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		if (!is_elf && !is_bundle) {
-			set_err(err, "HipSnacDecoderBackend: invalid code-object header in '" +
-			                     code + "'");
-			return -EINVAL;
-		}
-		if (api_.hipModuleLoadData(&module_, bytes.data()) != kHipSuccess || !module_) {
-			set_err(err,
-			        "HipSnacDecoderBackend: module load failed for '" + code + "'");
-			return -EINVAL;
+		if (shared_rt_) {
+			if (!shared_rt_->ready()) {
+				set_err(err,
+				        "HipSnacDecoderBackend: borrowed HipRuntime not ready");
+				return -ENODEV;
+			}
+			rt_ = shared_rt_;
+		} else {
+			owned_rt_ = std::make_unique<HipRuntime>();
+			HipRuntimeConfig cfg;
+			if (has_cfg_) {
+				cfg = cfg_rt_;
+			} else {
+				cfg.require_memset = false;
+			}
+			const int rc = owned_rt_->init(cfg, err);
+			if (rc != 0) {
+				owned_rt_.reset();
+				return rc;
+			}
+			rt_ = owned_rt_.get();
 		}
 
 		struct Spec {
@@ -846,36 +256,27 @@ private:
 		};
 		for (const auto &spec : kSpecs) {
 			hipFunction_t &fn = fn_.*(spec.slot);
-			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess ||
-			    !fn) {
-				set_err(err, std::string("HipSnacDecoderBackend: code object "
-				                         "missing kernel '") +
-				                     spec.name + "'");
-				return -EINVAL;
-			}
+			const int rc = rt_->get_function(spec.name, &fn, err);
+			if (rc != 0)
+				return rc;
 		}
 		return 0;
 	}
 
 	int sync() const
 	{
-		if (!stream_ || !event_)
-			return -ENODEV;
-		if (api_.hipEventRecord(event_, stream_) != kHipSuccess ||
-		    api_.hipEventSynchronize(event_) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_ ? rt_->sync_stream(nullptr, nullptr) : -ENODEV;
 	}
 
 	void *alloc_dev(size_t bytes)
 	{
-		if (bytes == 0u)
+		if (bytes == 0u || !rt_)
 			return nullptr;
 		void *p = nullptr;
-		if (api_.hipMalloc(&p, bytes) != kHipSuccess || !p)
+		if (rt_->malloc_device(&p, bytes, nullptr) != 0 || !p)
 			return nullptr;
 		allocs_.push_back({p, bytes});
+		dev_bytes_ += bytes;
 		return p;
 	}
 
@@ -885,19 +286,27 @@ private:
 			return;
 		for (size_t i = 0u; i < allocs_.size(); ++i) {
 			if (allocs_[i].p == p) {
+				dev_bytes_ -= allocs_[i].bytes;
 				allocs_.erase(allocs_.begin() + static_cast<ptrdiff_t>(i));
 				break;
 			}
 		}
-		(void)api_.hipFree(p);
-		p = nullptr;
+		if (rt_ && rt_->ready())
+			rt_->free_device(p);
+		else
+			p = nullptr;
 	}
 
 	void free_all_device()
 	{
-		for (const auto &a : allocs_)
-			(void)api_.hipFree(a.p);
+		if (rt_ && rt_->ready()) {
+			for (const auto &a : allocs_) {
+				void *p = a.p;
+				rt_->free_device(p);
+			}
+		}
 		allocs_.clear();
+		dev_bytes_ = 0u;
 	}
 
 	void reset_scratch(ScratchBuf &b)
@@ -906,25 +315,15 @@ private:
 		b.cap = 0u;
 	}
 
-	void cleanup()
+public:
+	void unload() override
 	{
-		if (api_.dl) {
-			if (stream_ && event_)
-				(void)sync();
-			free_all_device();
-			if (module_)
-				(void)api_.hipModuleUnload(module_);
-			if (event_)
-				(void)api_.hipEventDestroy(event_);
-			if (stream_)
-				(void)api_.hipStreamDestroy(stream_);
-			dlclose(api_.dl);
-		}
-		std::memset(&api_, 0, sizeof(api_));
-		std::memset(&fn_, 0, sizeof(fn_));
-		module_ = nullptr;
-		event_ = nullptr;
-		stream_ = nullptr;
+		if (rt_ && rt_->ready())
+			(void)sync();
+		free_all_device();
+		rt_ = nullptr;
+		owned_rt_.reset();
+		fn_ = Fns{};
 		cfg_ = SnacConfig{};
 		ready_ = false;
 
@@ -946,17 +345,13 @@ private:
 		reset_scratch(d_noise_);
 		reset_scratch(d_pcm_);
 		host_noise_scratch_.clear();
+		dev_bytes_ = 0u;
 	}
 
+private:
 	int upload(void *dst, const void *src, size_t bytes)
 	{
-		if (bytes == 0u)
-			return 0;
-		if (api_.hipMemcpyAsync(dst, src, bytes, kHipMemcpyHostToDevice, stream_) !=
-		    kHipSuccess) {
-			return -EIO;
-		}
-		return sync();
+		return rt_ ? rt_->copy_h2d_chunked(dst, src, bytes, nullptr, nullptr) : -ENODEV;
 	}
 
 	int upload_vec_f32(const std::vector<float> &v, DevVec &out, std::string *err,
@@ -1026,7 +421,7 @@ private:
 			rc = upload_conv1d(hw.stem_conv1, stem_conv1_, err, "snac.stem1");
 
 		for (uint32_t b = 0u; rc == 0 && b < 4u; ++b) {
-			const SnacBlockHost &sb = hw.blocks[b];
+			const SnacDecoderBlockWeights &sb = hw.blocks[b];
 			DevSnacBlock &db = blocks_[b];
 			db.stride = sb.stride;
 			db.in_channels = sb.in_channels;
@@ -1038,7 +433,7 @@ private:
 				rc = upload_conv1d(sb.noise_linear, db.noise_linear, err,
 				                   "snac.blk.noise");
 			for (uint32_t r = 0u; rc == 0 && r < 3u; ++r) {
-				const SnacResUnitHost &sr = sb.res[r];
+				const SnacResUnitWeights &sr = sb.res[r];
 				DevSnacResUnit &dr = db.res[r];
 				dr.dilation = sr.dilation;
 				rc = upload_vec_f32(sr.act1_alpha, dr.act1_alpha, err,
@@ -1085,12 +480,10 @@ private:
 	int launch(hipFunction_t fn, unsigned int gx, unsigned int gy, unsigned int bx,
 	           Args... args)
 	{
+		if (!rt_)
+			return -ENODEV;
 		void *params[] = {const_cast<void *>(static_cast<const void *>(&args))...};
-		if (api_.hipModuleLaunchKernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, stream_, params,
-		                               nullptr) != kHipSuccess) {
-			return -EIO;
-		}
-		return 0;
+		return rt_->launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, params, nullptr, nullptr);
 	}
 
 	static unsigned int blocks_for(uint64_t n)
@@ -1180,9 +573,8 @@ private:
 			return rc;
 		}
 
-		if (api_.hipMemcpyAsync(d_frames_.p, frames_7,
-		                        static_cast<size_t>(n_frames) * 7u * sizeof(int32_t),
-		                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
+		if (upload(d_frames_.p, frames_7,
+		           static_cast<size_t>(n_frames) * 7u * sizeof(int32_t)) != 0) {
 			set_err(err, "HipSnacDecoderBackend: frame upload failed");
 			return -EIO;
 		}
@@ -1195,9 +587,8 @@ private:
 			std::normal_distribution<float> norm_dist(0.0f, 1.0f);
 			for (size_t i = 0u; i < total_noise_elems; ++i)
 				host_noise_scratch_[i] = norm_dist(rng);
-			if (api_.hipMemcpyAsync(d_noise_.p, host_noise_scratch_.data(),
-			                        total_noise_elems * sizeof(float),
-			                        kHipMemcpyHostToDevice, stream_) != kHipSuccess) {
+			if (upload(d_noise_.p, host_noise_scratch_.data(),
+			           total_noise_elems * sizeof(float)) != 0) {
 				set_err(err, "HipSnacDecoderBackend: noise upload failed");
 				return -EIO;
 			}
@@ -1291,24 +682,26 @@ private:
 		}
 
 		out_pcm_24k.resize(t_next);
-		if (api_.hipMemcpyAsync(out_pcm_24k.data(), d_pcm_.p,
-		                        static_cast<size_t>(t_next) * sizeof(float),
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess) {
+		if (rt_->copy_d2h(out_pcm_24k.data(), d_pcm_.p,
+		                  static_cast<size_t>(t_next) * sizeof(float), nullptr,
+		                  nullptr) != 0) {
 			set_err(err, "HipSnacDecoderBackend: PCM D2H copy failed");
 			return -EIO;
 		}
 		return 0;
 	}
 
-	Api api_;
-	hipModule_t module_ = nullptr;
-	hipStream_t stream_ = nullptr;
-	hipEvent_t event_ = nullptr;
+	HipRuntime *shared_rt_ = nullptr;
+	bool has_cfg_ = false;
+	HipRuntimeConfig cfg_rt_{};
+	std::unique_ptr<HipRuntime> owned_rt_;
+	HipRuntime *rt_ = nullptr;
 	Fns fn_;
 
 	SnacConfig cfg_;
 	bool ready_ = false;
 	std::vector<Alloc> allocs_;
+	size_t dev_bytes_ = 0u;
 
 	std::array<DevVec, 3> codebooks_;
 	std::array<DevConv1dF32, 3> out_proj_;
@@ -1331,9 +724,10 @@ private:
 
 } /* namespace */
 
-std::unique_ptr<SnacDecoderBackend> create_hip_snac_decoder_backend()
+std::unique_ptr<SnacDecoderBackend> create_hip_snac_decoder_backend(HipRuntime *shared_rt,
+                                                                    const HipRuntimeConfig *rt_cfg)
 {
-	return std::make_unique<HipSnacDecoderBackend>();
+	return std::make_unique<HipSnacDecoderBackend>(shared_rt, rt_cfg);
 }
 
 } /* namespace cinder */

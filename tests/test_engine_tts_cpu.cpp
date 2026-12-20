@@ -1607,6 +1607,11 @@ void test_tts_engine_e2e()
 			{
 				return "spy";
 			}
+			size_t memory_bytes() const override
+			{
+				return 0u;
+			}
+			void unload() override {}
 			int init(const ModelStore &store, const Qwen3TtsConfig &cfg,
 			         std::string *err) override
 			{

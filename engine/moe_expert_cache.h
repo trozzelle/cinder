@@ -10,6 +10,7 @@
 
 #include "model_config.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -46,6 +47,24 @@ struct MoeWavePlan {
 		gpu_waves.clear();
 		cpu_cold_entries.clear();
 	}
+};
+
+/*
+ * Backend-injectable callbacks for MoeExpertCache::execute_layer_waves().
+ * Keeps synchronization policy (HIP async pre-sync vs Metal per-wave wait)
+ * and DMA/kernel invocation outside MoeExpertCache while centralizing wave
+ * orchestration, upload commit/rollback, and error draining.
+ */
+struct MoeWaveExecOps {
+	void *ctx = nullptr;
+	int (*pre_wave_sync)(void *ctx, uint32_t wave_idx) = nullptr;
+	int (*upload_slot)(void *ctx, uint32_t layer, uint32_t slot_id, uint32_t global_expert,
+	                   uint64_t *out_copied_bytes) = nullptr;
+	void (*drain_after_upload_error)(void *ctx) = nullptr;
+	int (*run_wave)(void *ctx, uint32_t wave_idx, const int32_t *remapped_ids,
+	                size_t remapped_count, bool accumulate) = nullptr;
+	int (*post_wave_sync)(void *ctx, uint32_t wave_idx) = nullptr;
+	void (*drain_after_run_error)(void *ctx) = nullptr;
 };
 
 class MoeExpertCache
@@ -97,6 +116,12 @@ public:
 	int commit_slot(uint32_t layer, uint32_t slot_id, uint32_t local_expert,
 	                uint64_t copied_bytes = 0u);
 	void invalidate_slot(uint32_t layer, uint32_t slot_id);
+
+	/*
+	 * Execute a planned wave sequence under backend-supplied sync and DMA/kernel callbacks.
+	 * Owns slot commit/invalidation and error-drain ordering across waves and uploads.
+	 */
+	int execute_layer_waves(uint32_t layer, const MoeWavePlan &plan, const MoeWaveExecOps &ops);
 
 	int32_t slot_resident_local(uint32_t layer, uint32_t slot_id) const;
 	int32_t local_resident_slot(uint32_t layer, uint32_t local_expert) const;

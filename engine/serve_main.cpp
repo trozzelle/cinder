@@ -7,6 +7,7 @@
 #include "cli_options.h"
 #include "server.h"
 #include "model_fit.h"
+#include "model_session_bootstrap.h"
 #include "backend.h"
 #include "tool_call.h"
 
@@ -97,175 +98,20 @@ void print_usage(const char *prog)
 		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
 		"  --default-enable-thinking <bool>  true | false (default: true)\n"
-		"  --chat-template-file <path> Override chat template with an explicit Jinja2 "
-		"file\n"
 		"  --tool-call-parser <fmt>    auto | none | hermes | qwen_xml | llama3 | inkling2 "
 		"|\n"
 		"                              glm_xml | kimi_k2 | mistral | deepseek | gemma | "
-		"minimax (default: auto)\n\n"
-		"Model & Dual-GPU Options:\n"
-		"  --model <path>              GGUF file or safetensors directory "
-		"(MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
-		"  --draft-model <path>        External draft model path (speculative mode)\n"
-		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
-		"  --dflash2-model <dir>       DFlash2DraftModel checkpoint directory "
-		"(--draft-mode dflash2; draft-gpu must equal target-gpu)\n"
-		"  --eagle3-model <dir>        EAGLE-3 drafter checkpoint directory "
-		"(--draft-mode eagle3; draft-gpu must equal target-gpu)\n"
-		"  --mode <mode>               auto | single-cpu | single-metal | single-hip | "
-		"single-cuda |\n"
-		"                              layer-split | expert-split | speculative | "
-		"prefill-decode | prefill-accel\n"
-		"  --auto-policy <policy>      hip-first | metal-first | unified-first | "
-		"metal-only | prefill-first | cuda-first\n"
-		"                              (default: $CINDER_AUTO_POLICY or hip-first)\n"
-		"  --auto-disagg / --no-auto-disagg\n"
-		"                              allow auto-fit to upgrade to calibration-gated "
-		"prefill-decode / prefill-accel\n"
-		"  --estimate-only             Print preflight memory/placement plan and exit (0 "
-		"fits, 3 no fit)\n"
-		"  --json                      Format --estimate-only output as JSON\n"
-		"  --split-layer <N>           Layer split index (0 = auto VRAM aware)\n"
-		"  --hip-vram-budget-gb <GB>   HIP GPU VRAM budget for auto split (0 = auto from "
-		"GPU VRAM, fallback 28.0)\n"
-		"  --cuda-vram-budget-gb <GB>  CUDA GPU VRAM budget for KV pool sizing (0 = auto "
-		"from GPU VRAM, fallback 21.0)\n"
-		"  --metal-vram-budget-gb <GB> Metal working-set preflight budget in GB (0 = auto, "
-		"90%% of recommended working set)\n"
-		"  --expert-ratio <float>      Fraction of routed experts on worker GPU (0 = "
-		"auto)\n"
-		"  --moe-cache-gb <GB>         MoE hot expert cache VRAM cap in GB (0 = auto "
-		"fallback when full model does not fit)\n"
-		"  --moe-cache-slots <S>       Resident expert slots per MoE layer (0 = auto from "
-		"budget)\n"
-		"  --moe-cold-tier <tier>      Cold MoE execution policy: auto | gpu-stream | cpu "
-		"(default: auto)\n"
-		"  --first-gpu / --second-gpu  cpu | metal | hip\n"
-		"  --prefill-gpu / --decode-gpu cpu | metal | hip\n"
-		"  --pd-min-prompt-tokens <N>  Short-prompt/suffix decode-GPU bypass threshold "
-		"(default: 256; 0 = always offload)\n"
-		"  --draft-mode <mode>         external | mtp | dflash2 | ngram | eagle3 (default: "
-		"external)\n"
-		"  --draft-gpu / --target-gpu  cpu | metal | hip\n"
-		"  --draft-tokens <K>          Speculative draft tokens per round (default: 4; "
-		"dflash2: its block_size - 1; ngram: 8)\n"
-		"  --ngram-min-match <N>       Minimum matching tokens for --draft-mode ngram "
-		"(default: 4, range 1..64)\n"
-		"  --adaptive-draft            Enable empirical hold-cost adaptive draft depth "
-		"(default: auto on GPU when --draft-tokens unset)\n"
-		"  --no-adaptive-draft         Keep fixed --draft-tokens without adaptive depth\n"
-		"  --spec-calibrate            Run startup verify-width warmup calibration for "
-		"hold_costs\n"
-		"  --no-spec-calibrate         Skip startup verify-width warmup calibration\n"
-		"  --draft-hybrid-agree <N>    Promote a prompt-copy continuation (up to 16 "
-		"drafts) once its first N tokens agree\n"
-		"                              with the neural drafts (default: 1; 0 = whenever it "
-		"is longer). On by default\n"
-		"                              when draft and target share a GPU; setting it "
-		"enables cross-GPU use\n"
-		"  --no-prompt-copy            Disable hybrid prompt-copy lookup for mtp / dflash2 "
-		"/ eagle3 "
-		"speculation\n"
-		"  --context-len <N>           KV cache context length (default: 4096)\n"
-		"  --max-tokens <N>            Default max_tokens if omitted by client (default: "
-		"512)\n"
-		"  --prefill-chunk <N>         Prefill chunk size (0 = auto, default: sized to the "
-		"free VRAM headroom on\n"
-		"                              single-hip / single-metal / prefill-decode / "
-		"prefill-accel, else 128)\n"
-		"  --min-p <float>             Min-p filter relative to top token when temp > 0 "
-		"(default: 0.0, off)\n"
-		"  --typical-p <float>         Locally typical sampling threshold when temp > 0 "
-		"(default: 1.0, off)\n"
-		"  --repeat-penalty <float>    Repetition penalty over recent window (default: "
-		"1.0, off)\n"
-		"  --repeat-last-n <N>         Token window for --repeat-penalty (-1 = up to 4096, "
-		"0 = off, default: 64)\n"
-		"  --xtc-probability <float>   XTC sampler activation probability (default: 0.0, "
-		"off)\n"
-		"  --xtc-threshold <float>     XTC candidate probability threshold in [0, 0.5] "
-		"(default: 0.1)\n"
-		"  --dry-multiplier <float>    DRY repetition penalty multiplier (default: 0.0, "
-		"off)\n"
-		"  --dry-base <float>          DRY exponential penalty base >= 1.0 (default: "
-		"1.75)\n"
-		"  --dry-allowed-length <N>    DRY minimum match length before penalizing "
-		"(default: 2)\n"
-		"  --dry-penalty-last-n <N>    DRY lookback window (-1 = up to 4096, 0 = off, "
-		"default: -1)\n"
-		"  --dry-sequence-breaker <s>  Repeatable DRY sequence breaker string (default: "
-		"\\n : \" *)\n"
+		"minimax (default: auto)\n"
 		"  --thinking-token-budget <N> Default max tokens inside <think>...</think> (-1 = "
 		"unlimited, default: -1)\n"
 		"  --strict-thinking           Forbid unsolicited <think> blocks when thinking is "
 		"disabled\n"
-		"  --prefix-cache-slots <N>    Max prefix cache snapshots (0 disables, default: "
-		"4)\n"
-		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n"
-		"  --prefix-cache-disk-mb <M>  Persistent SSD prefix cache cap in MiB (0 = off, "
-		"default: 0)\n"
-		"  --prefix-cache-dir <path>   Persistent prefix cache dir (default: "
-		"$CINDER_PREFIX_CACHE_DIR or ~/.cache/cinder/prefix-cache)\n"
-		"  --prefix-cache-disk-writes-gb <GB>  Rolling 24h SSD write-wear cap in GiB (0 = "
-		"unlimited, default: 20)\n"
-		"  --cache-history-spacing <N> Min token spacing for superseded SSD checkpoints (0 "
-		"= keep all, default: 512)\n"
-		"  --weights <mode>            Load-time in-situ quantization (ISQ) for "
-		"F32/F16/BF16 "
-		"checkpoints:\n"
-		"                              none | auto | q8_0 | fp8 | q4_0 | mlx8 | mlx4 | "
-		"mxfp4 "
-		"(default: none)\n"
-		"  --lora <spec>               Repeatable runtime LoRA adapter: "
-		"[<name>=]<path>[:<scale>] (HF PEFT, MLX-LM, or GGUF)\n"
-		"  --kv-type <type>            KV cache format for K and V: f16 | bf16 | f8_e4m3 | "
-		"fp8 | q8_0 | q4_0 | tq4 | tq3 (default: f16)\n"
-		"  --kv-type-k <type>          Override K cache format: f16 | bf16 | f8_e4m3 | fp8 "
-		"| q8_0 | q4_0 | tq4 | tq3\n"
-		"  --kv-type-v <type>          Override V cache format: f16 | bf16 | f8_e4m3 | fp8 "
-		"| q8_0 | q4_0 | tq4 | tq3\n"
-		"  --state-format <fmt>        Live recurrent state format (GDN/KDA): fp32 | bf16 "
-		"(default: fp32)\n"
-		"  --cached-state-format <fmt> Cached snapshot recurrent state format: auto | fp32 "
-		"| bf16 | q8_0 (default: auto)\n"
-		"  --kv-pool-tokens <N>        Paged KV pool capacity per backend in tokens (0 = "
-		"auto)\n"
-		"  --kv-pool-grow              Enable dynamic layer-by-layer KV pool growth "
-		"(default)\n"
-		"  --no-kv-pool-grow           Disable dynamic KV pool growth (pre-allocate full "
-		"pool)\n"
-		"  --kv-swap-ram-mb <N>        Host-RAM cap in MiB for preempted slot snapshots "
-		"when disk swap is enabled (default: 2048)\n"
-		"  --kv-swap-disk-mb <N>       Ephemeral NVMe KV swap cap in MiB for preempted "
-		"slots (default: 0 = disabled)\n"
-		"  --kv-swap-dir <PATH>        Ephemeral NVMe KV swap directory (default: "
-		"$CINDER_KV_SWAP_DIR or ~/.cache/cinder/kv-swap)\n"
-		"  --kv-swap-disk-writes-gb <N> Rolling 24h SSD write-wear cap in GiB for KV swap "
-		"(default: 40, 0 = unlimited)\n"
-		"  --wire-f32                  Use FP32 over TB5 shared ring instead of FP16\n"
-		"  --force-staged              Force staged copy baseline (A/B test)\n"
-		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
-		"  --cuda-lib <path>           Path to libcuda.dylib (or CINDER_CUDA_LIB / "
-		"MACNV_CUDA_LIB)\n"
-		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: "
-		"auto)\n"
-		"  --no-hip-graph              Disable HIP Graph decode capture on the HIP GPU (or "
-		"CINDER_NO_HIP_GRAPH=1)\n"
-		"  --no-cuda-graph             Disable CUDA Graph decode capture on the CUDA GPU "
-		"(or CINDER_NO_CUDA_GRAPH=1)\n"
-		"  --head-screen <mode>        HeadScreen exact top-k LM head: auto | on | off "
-		"(default: auto)\n"
-		"  --calibration <path>        Load host/model calibration profile (default: "
-		"$CINDER_CALIBRATION_PATH or ~/.config/cinder/calibration.json)\n"
-		"  --no-calibration            Ignore saved host/model calibration profile (or "
-		"CINDER_NO_CALIBRATION=1)\n"
-		"  --fast-prefill              Lossy 8-bit activations in R9700 EXL3 / FITQ "
-		"prefill matrix kernels (default: off)\n"
-		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
-		"  --cubin <path>              Path to cuda_sm<XY>_ops.cubin (or CINDER_CUBIN)\n"
-		"  --help / -h                 Show this help\n",
-		prog ? prog : "cinder-serve");
-	std::fprintf(stderr, "\n%s", cli::vision_usage_text());
+		"  --estimate-only             Print preflight memory/placement plan and exit (0 "
+		"fits, 3 no fit)\n"
+		"  --json                      Format --estimate-only output as JSON\n"
+		"  --help / -h                 Show this help\n\n%s",
+		prog ? prog : "cinder-serve",
+		format_engine_options_usage(EngineUsageTarget::Serve).c_str());
 }
 
 } /* namespace */
@@ -494,83 +340,19 @@ int main(int argc, char **argv)
 	if (sopts.engine.max_batch_size == 0u)
 		sopts.engine.max_batch_size = 4u;
 	if (estimate_only) {
-		std::unique_ptr<ModelStore> store;
-		ModelConfig                 cfg;
-		std::string                 ferr;
-		int frc = open_model_store(sopts.engine.model_path, store, &ferr, ModelStoreOpenMode::Metadata);
-		if (frc == 0 && !store)
-			frc = -EIO;
+		ProbedModelSession probed;
+		HardwareProfile hw{};
+		ModelFootprint fp{};
+		FitPlan plan{};
+		std::string ferr;
+		int frc = probe_model_session(sopts.engine, probed, &ferr);
 		if (frc == 0)
-			frc = store->parse_model_config(cfg, &ferr);
-		if (frc == 0)
-			frc = tts_apply_arch_override(sopts.engine.tts_arch, cfg,
-			                              sopts.engine.model_path,
-			                              sopts.engine.snac_model_path, &ferr);
-		uint64_t extra_vision_bytes = 0u;
-		if (frc == 0 && !sopts.engine.mmproj_path.empty() &&
-		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
-			frc = inspect_mmproj_vision_bytes(sopts.engine.mmproj_path,
-			                                  extra_vision_bytes, &ferr);
-		if (frc == 0)
-			maybe_load_engine_calibration(*store, cfg, sopts.engine);
-		FitRequest freq;
-		if (frc == 0)
-			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
+			frc = evaluate_model_fit_plan(sopts.engine, probed, hw, fp, plan, &ferr);
 		if (frc != 0) {
-			std::fprintf(stderr, "Error: %s\n", ferr.empty() ? std::strerror(-frc) : ferr.c_str());
+			std::fprintf(stderr, "Error: %s\n",
+			             ferr.empty() ? std::strerror(-frc) : ferr.c_str());
 			return 1;
 		}
-		bool     hip_online = false;
-		uint64_t hip_total  = 0u;
-		uint64_t hip_free   = 0u;
-		if (fit_request_needs_hip(freq))
-			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
-		HardwareProfile hw =
-			detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
-		if (fit_request_needs_cuda(freq)) {
-			std::vector<ExternalGpuInfo> cuda_devs;
-			if (probe_cuda_devices(cuda_devs, sopts.engine.cuda_lib_path) == 0) {
-				for (auto &d : cuda_devs)
-					hw.external_gpus.push_back(std::move(d));
-			}
-		}
-		enforce_single_egpu_gate(hw, freq.policy, /*allow_multi_egpu=*/false);
-		if (sopts.engine.isq.is_auto) {
-			IsqScheme resolved = IsqScheme::None;
-			frc = resolve_auto_isq_scheme(*store, cfg, hw, freq, sopts.engine.isq,
-			                              resolved, nullptr, sopts.engine.state_format,
-			                              extra_vision_bytes);
-			if (frc != 0) {
-				std::fprintf(stderr, "Error: auto ISQ resolution failed\n");
-				return 1;
-			}
-			sopts.engine.isq.is_auto = false;
-			sopts.engine.isq.scheme = resolved;
-		}
-		if (sopts.engine.isq.scheme != IsqScheme::None) {
-			store = wrap_model_store_isq(std::move(store), sopts.engine.isq);
-			/* Rebuild FitRequest against the wrapped store so cross-GPU embedded MTP drafters
-			 * budget post-ISQ weights identically to DualGpuEngine::init(). */
-			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
-			if (frc != 0) {
-				std::fprintf(stderr, "Error: %s\n",
-				             ferr.empty() ? std::strerror(-frc) : ferr.c_str());
-				return 1;
-			}
-		}
-		ModelFootprint fp;
-		frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k,
-		                                    sopts.engine.kv_type_v, fp,
-		                                    sopts.engine.state_format);
-		if (frc != 0) {
-			std::fprintf(stderr, "Error: %s\n", std::strerror(-frc));
-			return 1;
-		}
-		if (extra_vision_bytes > 0u) {
-			fp.vision_bytes = extra_vision_bytes;
-			fp.has_vision = true;
-		}
-		const FitPlan plan = plan_model_fit(fp, hw, freq);
 		const std::string out = json_output
 						? (format_fit_plan_json(fp, hw, plan) + "\n")
 						: format_fit_plan_text(sopts.engine.model_path, fp, hw, plan);

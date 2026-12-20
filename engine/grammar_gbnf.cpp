@@ -5,6 +5,8 @@
  */
 #include "grammar_gbnf.h"
 
+#include "grammar_utf8.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -19,17 +21,18 @@ namespace cinder {
 
 namespace {
 
-constexpr uint32_t kUnicodeMax    = 0x10FFFFu;
-constexpr uint32_t kSurrogateLo   = 0xD800u;
-constexpr uint32_t kSurrogateHi   = 0xDFFFu;
+using grammar_utf8::CpRange;
+using grammar_utf8::CpSet;
+using grammar_utf8::decode_utf8_cp;
+using grammar_utf8::emit_utf8_cp_ranges;
+using grammar_utf8::encode_utf8_bytes;
+using grammar_utf8::kSurrogateHi;
+using grammar_utf8::kSurrogateLo;
+using grammar_utf8::kUnicodeMax;
+using grammar_utf8::negate_cp_set;
+using grammar_utf8::normalize_cp_set;
+
 constexpr uint32_t kMaxGroupDepth = 64u;
-
-struct CpRange {
-	uint32_t lo = 0u;
-	uint32_t hi = 0u;
-};
-
-using CpSet = std::vector<CpRange>;
 
 bool is_ident_start(char c)
 {
@@ -52,248 +55,11 @@ int hex_digit(char c)
 	return -1;
 }
 
-ByteSet range_set(uint8_t lo, uint8_t hi)
-{
-	ByteSet s;
-	s.set_range(lo, hi);
-	return s;
-}
-
 void append_utf8_cp(uint32_t cp, std::string &out)
 {
-	if (cp <= 0x7Fu) {
-		out.push_back(static_cast<char>(cp));
-	} else if (cp <= 0x7FFu) {
-		out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-		out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-	} else if (cp <= 0xFFFFu) {
-		out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-		out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-		out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-	} else {
-		out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-		out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-		out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-		out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-	}
-}
-
-size_t encode_utf8_bytes(uint32_t cp, uint8_t out[4])
-{
-	if (cp <= 0x7FFu) {
-		out[0] = static_cast<uint8_t>(0xC0u | (cp >> 6));
-		out[1] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-		return 2u;
-	}
-	if (cp <= 0xFFFFu) {
-		out[0] = static_cast<uint8_t>(0xE0u | (cp >> 12));
-		out[1] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
-		out[2] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-		return 3u;
-	}
-	out[0] = static_cast<uint8_t>(0xF0u | (cp >> 18));
-	out[1] = static_cast<uint8_t>(0x80u | ((cp >> 12) & 0x3Fu));
-	out[2] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
-	out[3] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-	return 4u;
-}
-
-bool decode_utf8_cp(std::string_view src, size_t &pos, uint32_t &cp)
-{
-	if (pos >= src.size())
-		return false;
-	const uint8_t b0 = static_cast<uint8_t>(src[pos]);
-	if (b0 < 0x80u) {
-		cp = b0;
-		pos += 1u;
-		return true;
-	}
-	if ((b0 & 0xE0u) == 0xC0u) {
-		if (pos + 2u > src.size())
-			return false;
-		const uint8_t b1 = static_cast<uint8_t>(src[pos + 1u]);
-		if ((b1 & 0xC0u) != 0x80u)
-			return false;
-		cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
-		if (cp < 0x80u)
-			return false;
-		pos += 2u;
-		return true;
-	}
-	if ((b0 & 0xF0u) == 0xE0u) {
-		if (pos + 3u > src.size())
-			return false;
-		const uint8_t b1 = static_cast<uint8_t>(src[pos + 1u]);
-		const uint8_t b2 = static_cast<uint8_t>(src[pos + 2u]);
-		if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u)
-			return false;
-		cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
-		     (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
-		     (b2 & 0x3Fu);
-		if (cp < 0x800u || (cp >= kSurrogateLo && cp <= kSurrogateHi))
-			return false;
-		pos += 3u;
-		return true;
-	}
-	if ((b0 & 0xF8u) == 0xF0u) {
-		if (pos + 4u > src.size())
-			return false;
-		const uint8_t b1 = static_cast<uint8_t>(src[pos + 1u]);
-		const uint8_t b2 = static_cast<uint8_t>(src[pos + 2u]);
-		const uint8_t b3 = static_cast<uint8_t>(src[pos + 3u]);
-		if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u)
-			return false;
-		cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
-		     (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
-		     (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
-		     (b3 & 0x3Fu);
-		if (cp < 0x10000u || cp > kUnicodeMax)
-			return false;
-		pos += 4u;
-		return true;
-	}
-	return false;
-}
-
-void cp_normalize(CpSet &s)
-{
-	if (s.empty())
-		return;
-	CpSet clean;
-	clean.reserve(s.size() + 2u);
-	for (const CpRange &r : s) {
-		if (r.lo > r.hi || r.lo > kUnicodeMax)
-			continue;
-		const uint32_t lo = r.lo;
-		const uint32_t hi = std::min(r.hi, kUnicodeMax);
-		if (hi < kSurrogateLo || lo > kSurrogateHi) {
-			clean.push_back({lo, hi});
-		} else {
-			if (lo < kSurrogateLo)
-				clean.push_back({lo, kSurrogateLo - 1u});
-			if (hi > kSurrogateHi)
-				clean.push_back({kSurrogateHi + 1u, hi});
-		}
-	}
-	if (clean.empty()) {
-		s.clear();
-		return;
-	}
-	std::sort(clean.begin(), clean.end(), [](const CpRange &a, const CpRange &b) {
-		return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi;
-	});
-	s.clear();
-	for (const CpRange &r : clean) {
-		if (!s.empty() && r.lo <= s.back().hi + 1u)
-			s.back().hi = std::max(s.back().hi, r.hi);
-		else
-			s.push_back(r);
-	}
-}
-
-CpSet cp_complement(CpSet s)
-{
-	cp_normalize(s);
-	static constexpr CpRange kUniverse[] = {
-		{0u, kSurrogateLo - 1u},
-		{kSurrogateHi + 1u, kUnicodeMax},
-	};
-	CpSet out;
-	size_t si = 0u;
-	for (const CpRange &u : kUniverse) {
-		uint32_t cur = u.lo;
-		while (si < s.size() && s[si].hi < cur)
-			si++;
-		while (si < s.size() && s[si].lo <= u.hi) {
-			if (s[si].lo > cur)
-				out.push_back({cur, s[si].lo - 1u});
-			if (s[si].hi >= u.hi) {
-				cur = u.hi + 1u;
-				break;
-			}
-			cur = s[si].hi + 1u;
-			si++;
-		}
-		if (cur <= u.hi)
-			out.push_back({cur, u.hi});
-	}
-	return out;
-}
-
-void emit_same_len_utf8(GrammarBuilder &b, const uint8_t *lo, const uint8_t *hi, size_t len,
-			GrammarBuilder::Seq prefix, std::vector<GrammarBuilder::Seq> &out)
-{
-	if (len == 0u) {
-		out.push_back(std::move(prefix));
-		return;
-	}
-	if (len == 1u) {
-		prefix.push_back(b.chars(range_set(lo[0], hi[0])));
-		out.push_back(std::move(prefix));
-		return;
-	}
-	if (lo[0] == hi[0]) {
-		prefix.push_back(b.byte(lo[0]));
-		emit_same_len_utf8(b, lo + 1, hi + 1, len - 1u, std::move(prefix), out);
-		return;
-	}
-	bool lo_min = true, hi_max = true;
-	for (size_t i = 1u; i < len; i++) {
-		lo_min = lo_min && (lo[i] == 0x80u);
-		hi_max = hi_max && (hi[i] == 0xBFu);
-	}
-	uint8_t mid_lo = lo[0], mid_hi = hi[0];
-	if (!lo_min) {
-		uint8_t hi_sub[4] = {0xBFu, 0xBFu, 0xBFu, 0xBFu};
-		GrammarBuilder::Seq p = prefix;
-		p.push_back(b.byte(lo[0]));
-		emit_same_len_utf8(b, lo + 1, hi_sub, len - 1u, std::move(p), out);
-		mid_lo = static_cast<uint8_t>(lo[0] + 1u);
-	}
-	if (!hi_max)
-		mid_hi = static_cast<uint8_t>(hi[0] - 1u);
-	if (mid_lo <= mid_hi) {
-		GrammarBuilder::Seq p = prefix;
-		p.push_back(b.chars(range_set(mid_lo, mid_hi)));
-		const ByteSet cont = range_set(0x80u, 0xBFu);
-		for (size_t i = 1u; i < len; i++)
-			p.push_back(b.chars(cont));
-		out.push_back(std::move(p));
-	}
-	if (!hi_max) {
-		uint8_t lo_sub[4] = {0x80u, 0x80u, 0x80u, 0x80u};
-		GrammarBuilder::Seq p = prefix;
-		p.push_back(b.byte(hi[0]));
-		emit_same_len_utf8(b, lo_sub, hi + 1, len - 1u, std::move(p), out);
-	}
-}
-
-void emit_utf8_cp_ranges(GrammarBuilder &b, const CpSet &ranges, std::vector<GrammarBuilder::Seq> &out)
-{
-	static constexpr CpRange kBlocks[] = {
-		{0x0080u, 0x07FFu},
-		{0x0800u, 0x0FFFu},
-		{0x1000u, 0xCFFFu},
-		{0xD000u, 0xD7FFu},
-		{0xE000u, 0xFFFFu},
-		{0x10000u, 0x3FFFFu},
-		{0x40000u, 0xFFFFFu},
-		{0x100000u, 0x10FFFFu},
-	};
-	for (const CpRange &r : ranges) {
-		if (r.hi < 0x80u)
-			continue;
-		for (const CpRange &blk : kBlocks) {
-			const uint32_t lo = std::max(r.lo, blk.lo);
-			const uint32_t hi = std::min(r.hi, blk.hi);
-			if (lo > hi)
-				continue;
-			uint8_t lob[4], hib[4];
-			const size_t len = encode_utf8_bytes(lo, lob);
-			encode_utf8_bytes(hi, hib);
-			emit_same_len_utf8(b, lob, hib, len, {}, out);
-		}
-	}
+	uint8_t buf[4];
+	const size_t n = encode_utf8_bytes(cp, buf);
+	out.append(reinterpret_cast<const char *>(buf), n);
 }
 
 class GbnfParser {
@@ -665,11 +431,11 @@ private:
 			return fail(-EINVAL, "unterminated GBNF character class");
 		pos_++; /* consume ']' */
 
-		cp_normalize(ranges);
+		normalize_cp_set(ranges);
 		if (!negated && ranges.empty())
 			return fail(-EINVAL, "empty GBNF character class");
 		if (negated) {
-			ranges = cp_complement(std::move(ranges));
+			ranges = negate_cp_set(std::move(ranges));
 			if (ranges.empty())
 				return fail(-EINVAL, "negated GBNF character class matches no codepoints");
 		}

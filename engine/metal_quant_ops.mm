@@ -192,9 +192,9 @@ void dispatch_grouped(id<MTLComputeCommandEncoder> enc,
 /* Built-in handler 1: WeightFormat::GgmlBlock (1-2 planes, 26 GGML block types) */
 /* -------------------------------------------------------------------------- */
 
-constexpr size_t kGgmlVariants = 26u;
+constexpr size_t kGgmlVariants = kGgmlTypeCount;
 
-/* Kernel-name suffix of every GGML type, in ggml_variant() order. */
+/* Kernel-name suffix of every GGML type, in canonical ggml_type_index() order. */
 const char *const kGgmlVariantNames[kGgmlVariants] = {
 	"f32", "f16", "bf16",
 	"q4_0", "q4_1", "q5_0", "q5_1", "q8_0",
@@ -204,40 +204,6 @@ const char *const kGgmlVariantNames[kGgmlVariants] = {
 	"iq2_xxs", "iq2_xs", "iq3_xxs", "iq1_s", "iq3_s", "iq2_s", "iq4_xs", "iq1_m",
 	"tq1_0", "tq2_0",
 };
-
-/* Index into kGgmlVariantNames for a GGML type, or -1 when unsupported. */
-int ggml_variant(GgmlType t)
-{
-	switch (t) {
-	case GgmlType::F32:     return 0;
-	case GgmlType::F16:     return 1;
-	case GgmlType::BF16:    return 2;
-	case GgmlType::Q4_0:    return 3;
-	case GgmlType::Q4_1:    return 4;
-	case GgmlType::Q5_0:    return 5;
-	case GgmlType::Q5_1:    return 6;
-	case GgmlType::Q8_0:    return 7;
-	case GgmlType::Q4_K:    return 8;
-	case GgmlType::Q5_K:    return 9;
-	case GgmlType::Q6_K:    return 10;
-	case GgmlType::IQ4_NL:  return 11;
-	case GgmlType::MXFP4:   return 12;
-	case GgmlType::NVFP4:   return 13;
-	case GgmlType::Q2_K:    return 14;
-	case GgmlType::Q3_K:    return 15;
-	case GgmlType::IQ2_XXS: return 16;
-	case GgmlType::IQ2_XS:  return 17;
-	case GgmlType::IQ3_XXS: return 18;
-	case GgmlType::IQ1_S:   return 19;
-	case GgmlType::IQ3_S:   return 20;
-	case GgmlType::IQ2_S:   return 21;
-	case GgmlType::IQ4_XS:  return 22;
-	case GgmlType::IQ1_M:   return 23;
-	case GgmlType::TQ1_0:   return 24;
-	case GgmlType::TQ2_0:   return 25;
-	default:                return -1;
-	}
-}
 
 struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_embed                          = nil;
@@ -340,19 +306,19 @@ int ggml_init_pipelines(void *raw,
 
 id<MTLComputePipelineState> ggml_matmul_pso(const GgmlMetalState *st, GgmlType t)
 {
-	const int v = ggml_variant(t);
+	const int v = ggml_type_index(t);
 	return (v >= 0) ? st->pso_matmul[v] : nil;
 }
 
 id<MTLComputePipelineState> ggml_moe_gu_pso(const GgmlMetalState *st, GgmlType t)
 {
-	const int v = ggml_variant(t);
+	const int v = ggml_type_index(t);
 	return (v >= 0) ? st->pso_moe_gu[v] : nil;
 }
 
 id<MTLComputePipelineState> ggml_moe_down_pso(const GgmlMetalState *st, GgmlType t)
 {
-	const int v = ggml_variant(t);
+	const int v = ggml_type_index(t);
 	return (v >= 0) ? st->pso_moe_down[v] : nil;
 }
 
@@ -564,7 +530,7 @@ int ggml_encode_matmul(const void *raw,
 	if (cls == KernelClass::Scalar) {
 		pso = ggml_matmul_pso(st, w.type);
 	} else {
-		const int v = ggml_variant(w.type);
+		const int v = ggml_type_index(w.type);
 		if (v < 0)
 			return -ENOTSUP;
 		pso = ((cls == KernelClass::Mpp) ? st->mpp : st->mma)[v].matmul;
@@ -837,7 +803,7 @@ int ggml_encode_moe_gate_up_situ(const void *raw,
 	if ([gate_up_scale length] < static_cast<NSUInteger>(exp_end) * sizeof(float))
 		return -EINVAL;
 
-	const int variant = ggml_variant(gate_up_w.type);
+	const int variant = ggml_type_index(gate_up_w.type);
 	id<MTLComputePipelineState> pso = (variant >= 0) ? st->pso_moe_gu_situ[variant] : nil;
 	if (pso == nil)
 		return -ENOTSUP;
@@ -904,7 +870,7 @@ int ggml_encode_moe_grouped_gate_up_situ(const void *raw,
 	if (scale_end > static_cast<uint64_t>([gate_up_scale length]) / sizeof(float))
 		return -EINVAL;
 
-	const int v = ggml_variant(gate_up_w.type);
+	const int v = ggml_type_index(gate_up_w.type);
 	if (v < 0)
 		return -ENOTSUP;
 
@@ -1521,7 +1487,7 @@ int ggml_encode_moe_grouped_gate_up(const void *raw,
 	/* One tile loader decodes both gate and up: mixed types stay on the per-token path. */
 	if (gate_w.type != u_ref.type)
 		return -ENOTSUP;
-	const int v = ggml_variant(gate_w.type);
+	const int v = ggml_type_index(gate_w.type);
 	if (v < 0)
 		return -ENOTSUP;
 
@@ -1584,7 +1550,7 @@ int ggml_encode_moe_grouped_down(const void *raw,
 		return -EINVAL;
 	if (down_w.K != d_ff_exp || down_w.R < d_model)
 		return -EINVAL;
-	const int v = ggml_variant(down_w.type);
+	const int v = ggml_type_index(down_w.type);
 	if (v < 0)
 		return -ENOTSUP;
 

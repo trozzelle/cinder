@@ -14,6 +14,7 @@
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
 #include "calibration.h"
+#include "engine_options.h"
 #include "json.h"
 #include "quant_isq.h"
 
@@ -40,6 +41,7 @@ namespace
 
 void print_usage()
 {
+	const std::string kv_list = join_canonical_names(canonical_kv_type_names());
 	std::printf(
 		"Usage:\n"
 		"  cinder calibrate [MODEL] [options]\n"
@@ -57,12 +59,12 @@ void print_usage()
 		"  --calibration <path>            Override calibration file path\n"
 		"  --json                          Emit machine-readable JSON output\n"
 		"  --mode <mode>                   Engine mode for model probe\n"
-		"  --kv-type <type>                KV cache type "
-		"(f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3)\n"
+		"  --kv-type <type>                KV cache type (%s)\n"
 		"  --weights <spec>                Load-time weight quantization spec\n"
 		"  --context-len <N>               Target context length for model probe\n"
 		"  --no-pull                       Do not auto-pull uncached Hugging Face models\n"
-		"  -h, --help                      Show this help\n");
+		"  -h, --help                      Show this help\n",
+		kv_list.c_str());
 }
 
 bool parse_u32_positive(const std::string &s, uint32_t &out)
@@ -97,20 +99,6 @@ bool normalize_device_target(const std::string &raw, std::string &out)
 		return true;
 	}
 	return false;
-}
-
-bool is_valid_mode(std::string_view m)
-{
-	return m == "auto" || m == "single-cpu" || m == "cpu" || m == "single-metal" ||
-	       m == "metal" || m == "single-hip" || m == "hip" || m == "single-cuda" ||
-	       m == "cuda" || m == "layer-split" || m == "expert-split" || m == "speculative" ||
-	       m == "prefill-decode" || m == "prefill-accel";
-}
-
-bool is_valid_kv_type(std::string_view k)
-{
-	return k == "f16" || k == "bf16" || k == "f8_e4m3" || k == "fp8" || k == "q8_0" ||
-	       k == "q4_0" || k == "tq4" || k == "tq3";
 }
 
 bool match_value_flag(const std::vector<std::string> &args, size_t &i, const char *flag,
@@ -955,10 +943,13 @@ int cmd_calibrate_run(const InstallPaths &paths, const std::vector<std::string> 
 			if (match_value_flag(args, i, "--mode", val, bad_missing)) {
 				if (bad_missing)
 					return 2;
-				if (!is_valid_mode(val)) {
+				if (!is_canonical_exec_mode(val)) {
+					const std::string mode_list = join_canonical_names(
+						canonical_exec_mode_names_with_auto());
 					std::fprintf(stderr,
-					             "cinder calibrate: invalid --mode '%s'\n",
-					             val.c_str());
+					             "cinder calibrate: invalid --mode '%s' "
+					             "(expected %s)\n",
+					             val.c_str(), mode_list.c_str());
 					return 2;
 				}
 				mode = val;
@@ -967,12 +958,13 @@ int cmd_calibrate_run(const InstallPaths &paths, const std::vector<std::string> 
 			if (match_value_flag(args, i, "--kv-type", val, bad_missing)) {
 				if (bad_missing)
 					return 2;
-				if (!is_valid_kv_type(val)) {
+				if (!is_canonical_kv_type(val)) {
+					const std::string kv_list =
+						join_canonical_names(canonical_kv_type_names());
 					std::fprintf(stderr,
 					             "cinder calibrate: invalid --kv-type '%s' "
-					             "(expected "
-					             "f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3)\n",
-					             val.c_str());
+					             "(expected %s)\n",
+					             val.c_str(), kv_list.c_str());
 					return 2;
 				}
 				kv_type = val;

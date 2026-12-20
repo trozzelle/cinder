@@ -439,7 +439,8 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 	plan.layer_swa_k_bytes.assign(geom_.layers.size(), 0u);
 	plan.layer_swa_v_bytes.assign(geom_.layers.size(), 0u);
 	if (owns_swa_ring) {
-		const uint32_t chunk = (cfg.prefill_chunk > 0u) ? cfg.prefill_chunk : 128u;
+		const uint32_t chunk =
+			(cfg.prefill_chunk > 0u) ? cfg.prefill_chunk : kDefaultPrefillChunk;
 		for (size_t i = 0u; i < geom_.layers.size(); i++) {
 			const auto &ld = geom_.layers[i];
 			if (!desc_owns_kv(ld) || ld.sliding_window == 0u)
@@ -679,40 +680,23 @@ size_t BackendStateCoordinator::layer_state_bytes(const ModelConfig &cfg,
 			/* The indexer's per-token [key | pool gate] row; the pooled keys are derived from it. */
 			bytes += static_cast<size_t>(n_tokens) * 2u * cfg.glm5.dsa.head_dim * sizeof(float);
 		}
-	} else if (kind == LayerKind::KdaLinearAttention) {
-		bytes += cfg.glm5.kda.conv_state_elems() * sizeof(float) +
-			 recurrent_state_bytes(live_state_format_, cfg.glm5.kda.delta_state_elems());
-	} else if (kind == LayerKind::ShortConv) {
-		const size_t conv_hist = (cfg.shortconv_l_cache > 1u)
-		                                 ? static_cast<size_t>(cfg.shortconv_l_cache - 1u)
-		                                 : 0u;
-		bytes += static_cast<size_t>(cfg.d_model) * conv_hist * sizeof(float);
-	} else if (layer_kind_is_ffn_only(kind)) {
-		/* MlpOnly / MoeOnly blocks hold zero KV or recurrent state. */
 	} else {
-		/* LinearAttention and Mamba2 share conv_dim=ssm_qkv_dim and S=[ssm_val_heads, ssm_val_dim, ssm_key_dim]. */
-		const size_t conv_hist = (cfg.ssm_conv_kernel > 1u)
-						 ? static_cast<size_t>(cfg.ssm_conv_kernel - 1u)
-						 : 0u;
-		const size_t conv_elems = static_cast<size_t>(cfg.ssm_qkv_dim) * conv_hist;
-		const size_t s_elems    = static_cast<size_t>(cfg.ssm_val_heads) *
-					  cfg.ssm_key_dim * cfg.ssm_val_dim;
-		bytes += conv_elems * sizeof(float) +
-			 recurrent_state_bytes(live_state_format_, s_elems);
+		const LayerStateBreakdown lsb = estimate_layer_state_breakdown(
+			cfg, layer, /*ctx_len=*/0u, /*prefill_chunk=*/0u, kv_type_k_, kv_type_v_,
+			live_state_format_, /*include_paged_kv=*/false);
+		bytes += static_cast<size_t>(lsb.recurrent_bytes_per_slot);
 	}
-	if (cfg.is_ple_layer(layer) && cfg.ple_conv_kernel > 1u) {
+	if (layer_kind_has_kv(kind) && cfg.is_ple_layer(layer) && cfg.ple_conv_kernel > 1u) {
 		const size_t idx = (layer >= geom_.layer_start && layer < geom_.layer_end)
 					   ? static_cast<size_t>(layer - geom_.layer_start)
 					   : std::numeric_limits<size_t>::max();
 		if (idx < geom_.layers.size() && geom_.layers[idx].ple_conv_bytes > 0u) {
 			bytes += geom_.layers[idx].ple_conv_bytes;
 		} else {
-			const size_t dil = (cfg.ple_ngram_size > 0u)
-						   ? static_cast<size_t>(cfg.ple_ngram_size)
-						   : 1u;
-			const size_t ple_elems = static_cast<size_t>(cfg.residual_dim()) *
-						 static_cast<size_t>(cfg.ple_conv_kernel - 1u) * dil;
-			bytes += ple_elems * sizeof(float);
+			const LayerStateBreakdown lsb = estimate_layer_state_breakdown(
+				cfg, layer, /*ctx_len=*/0u, /*prefill_chunk=*/0u, kv_type_k_,
+				kv_type_v_, live_state_format_, /*include_paged_kv=*/false);
+			bytes += static_cast<size_t>(lsb.recurrent_bytes_per_slot);
 		}
 	}
 	return bytes;
@@ -1328,7 +1312,10 @@ int BackendStateCoordinator::restore_state_snapshot_slot_impl(
 			return erc;
 	}
 
-	adapter.reset_slot_non_kv(slot_id, /*do_sync=*/false);
+	auto rollback_kv = [&]() {
+		if (has_paged_kv_)
+			kv_pool_.truncate_slot(slot_id, skip_kv_blocks);
+	};
 
 	StateTransferBatch batch{};
 	batch.is_read     = false;
@@ -1340,14 +1327,20 @@ int BackendStateCoordinator::restore_state_snapshot_slot_impl(
 	if (has_paged_kv_ && copy_seq > start_tok) {
 		batch.phys_blocks.reserve(b_end - skip_kv_blocks);
 		for (uint32_t b = skip_kv_blocks; b < b_end; b++) {
-			if (!kv_pool_.is_block_writable(slot_id, b))
+			if (!kv_pool_.is_block_writable(slot_id, b)) {
+				rollback_kv();
 				return -EINVAL;
+			}
 			const uint32_t phys = kv_pool_.lookup_block(slot_id, b);
-			if (phys == kInvalidKvBlock)
+			if (phys == kInvalidKvBlock) {
+				rollback_kv();
 				return -EINVAL;
+			}
 			batch.phys_blocks.push_back(phys);
 		}
 	}
+
+	adapter.reset_slot_non_kv(slot_id, /*do_sync=*/false);
 
 	std::vector<uint8_t> stage_s_buf(stage_s_total);
 	size_t               stage_s_off = 0u;
@@ -1561,8 +1554,11 @@ int BackendStateCoordinator::restore_state_snapshot_slot_impl(
 	}
 
 	int rc = adapter.transfer_batch(batch);
-	if (rc != 0)
+	if (rc != 0) {
+		rollback_kv();
+		adapter.reset_slot_non_kv(slot_id, /*do_sync=*/true);
 		return rc;
+	}
 
 	if (geom_.has_ple && !snap.ple_tail_tokens.empty())
 		adapter.restore_ple_history(slot_id, copy_seq, snap.ple_tail_tokens);

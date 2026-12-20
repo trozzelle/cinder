@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +51,18 @@ int g_fails = 0;
 		return;                                                   \
 	}                                                                 \
 } while (0)
+
+template <typename Pred>
+void step_batch_until(DualGpuEngine &eng, std::string &err, Pred &&pred,
+                      uint32_t timeout_ms = 30000u)
+{
+	const auto deadline =
+		std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (!pred() && std::chrono::steady_clock::now() < deadline) {
+		if (!eng.step_batch(&err))
+			break;
+	}
+}
 
 class ScopedTempFile {
 public:
@@ -4163,40 +4176,44 @@ void test_unified_prefill_decode_step_and_busy_guard(bool cpu_only)
 			4u; /* enabled in PrefillDecode; pd_min_prompt_tokens == 0 forces offload */
 		opts.max_batch_size = 4u;
 
+		/* Declare callback-captured state before eng so eng unwinds first on early return. */
+		RunStats pd_short{}, pd_long{};
+		bool done = false;
+		int done_rc = -1;
 		DualGpuEngine eng;
 		CHECK(eng.init(opts, &err) == 0, err.c_str());
 		CHECK(eng.max_batch_slots() == 4u, "PrefillDecode must honor max_batch_size");
 		auto run_via_step = [&](const std::vector<int32_t> &prompt, RunStats &out_st) {
-			bool done = false;
-			int done_rc = -1;
+			done = false;
+			done_rc = -1;
 			BatchSubmitItem item{};
 			item.req.prompt_ids = prompt;
 			item.req.max_tokens = 5u;
 			item.on_done = [&](int rc, const RunStats &st, const std::string &e) {
 				done_rc = rc;
-				out_st  = st;
+				out_st = st;
 				if (rc != 0)
 					err = e;
 				done = true;
 			};
-			CHECK(eng.submit_batch_request(std::move(item)) == 0, "PrefillDecode submit");
+			CHECK(eng.submit_batch_request(std::move(item)) == 0,
+			      "PrefillDecode submit");
 			/* generate() must reject with -EBUSY while batch work is queued/active */
 			RunStats busy_st{};
 			CHECK(eng.generate(prompt, 1u, busy_st, nullptr, &err) == -EBUSY,
 			      "generate() must return -EBUSY while batch work is active");
-			uint32_t steps = 0u;
-			while (!done && steps < 64u) {
-				(void)eng.step_batch(&err);
-				steps++;
-			}
+			step_batch_until(eng, err, [&]() { return done; });
 			CHECK(done && done_rc == 0, err.c_str());
 			CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
 			      "PrefillDecode step_batch must release all KV blocks on completion");
 		};
 
-		RunStats pd_short{}, pd_long{};
 		run_via_step(short_prompt, pd_short);
+		if (!done || done_rc != 0)
+			return;
 		run_via_step(long_prompt, pd_long);
+		if (!done || done_rc != 0)
+			return;
 		CHECK(pd_short.generated_ids == ref_short.generated_ids,
 		      "PrefillDecode overlapped (<=chunk) via step_batch diverged from single ref");
 		CHECK(pd_short.state_transfer_bytes > 0u && pd_short.handoff_count > 0u,
@@ -5127,15 +5144,15 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		opts.prefix_cache_slots = 0u;
 		opts.pd_min_prompt_tokens = 0u;
 
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
-
 		RunStats st_dec{}, st_long{};
 		bool done_dec = false, done_long = false;
 		int rc_dec = -1, rc_long = -1;
 		uint32_t dec_toks = 0u, long_toks = 0u;
 		uint32_t dec_advanced_during_remote_pf = 0u;
 		bool submitted_long = false;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
 
 		BatchSubmitItem item_dec{};
 		item_dec.req.prompt_ids = p_dec;
@@ -5150,7 +5167,8 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		};
 		CHECK(eng.submit_batch_request(std::move(item_dec)) == 0, "submit dec");
 
-		for (uint32_t step = 0u; step < 512u && !(done_dec && done_long); step++) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (!(done_dec && done_long) && std::chrono::steady_clock::now() < deadline) {
 			if (!submitted_long && dec_toks >= 1u) {
 				BatchSubmitItem item_long{};
 				item_long.req.prompt_ids = p_long;
@@ -5171,9 +5189,11 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 				submitted_long = true;
 			}
 			const uint32_t dec_before = dec_toks;
-			(void)eng.step_batch(&err);
+			const bool has_more = eng.step_batch(&err);
 			if (submitted_long && long_toks == 0u && dec_toks > dec_before)
 				dec_advanced_during_remote_pf++;
+			if (!has_more)
+				break;
 		}
 		CHECK(done_dec && rc_dec == 0, err.c_str());
 		CHECK(done_long && rc_long == 0, err.c_str());
@@ -5210,14 +5230,14 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		opts.prefix_cache_slots = 0u;
 		opts.pd_min_prompt_tokens = 0u;
 
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
-
 		std::atomic<bool> cancel_p1{false};
 		RunStats st0{}, st1{}, st2{};
 		bool d0 = false, d1 = false, d2 = false;
 		int rc0 = -1, rc1 = -1, rc2 = -1;
 		uint32_t toks0 = 0u;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
 
 		BatchSubmitItem it0{};
 		it0.req.prompt_ids = p0;
@@ -5232,8 +5252,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		};
 		CHECK(eng.submit_batch_request(std::move(it0)) == 0, "submit p0");
 		/* Advance p0 into Decoding */
-		for (uint32_t i = 0; i < 64u && toks0 == 0u; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return toks0 >= 1u; });
 		CHECK(toks0 >= 1u, "p0 entered Decoding");
 
 		BatchSubmitItem it1{};
@@ -5252,8 +5271,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		(void)eng.step_batch(&err);
 		cancel_p1.store(true, std::memory_order_release);
 
-		for (uint32_t i = 0; i < 512u && !(d0 && d1); i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return d0 && d1; });
 		CHECK(d0 && rc0 == 0 && st0.generated_ids == ref0.generated_ids,
 		      "slot 0 unaffected by slot 1 mid-prefill cancel");
 		CHECK(d1 && rc1 == 0 && st1.cancelled, "slot 1 finished cleanly as cancelled");
@@ -5270,8 +5288,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 			d2 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it2)) == 0, "submit p2");
-		for (uint32_t i = 0; i < 256u && !d2; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return d2; });
 		CHECK(d2 && rc2 == 0 && st2.generated_ids == ref2.generated_ids,
 		      "follow-up request after mid-prefill cancel matches SingleCpu");
 		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
@@ -5316,11 +5333,11 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		opts.prefix_cache_slots = 0u;
 		opts.pd_min_prompt_tokens = 0u;
 
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
 		std::vector<RunStats> got(4u);
 		std::vector<bool> done(4u, false);
 		std::vector<int> rcs(4u, -1);
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
 		for (uint32_t r = 0u; r < 4u; r++) {
 			BatchSubmitItem it{};
 			it.req.prompt_ids = prompts[r];
@@ -5334,11 +5351,8 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 			};
 			CHECK(eng.submit_batch_request(std::move(it)) == 0, "submit tight-pool PD");
 		}
-		for (uint32_t step = 0u; step < 2048u; step++) {
-			if (done[0] && done[1] && done[2] && done[3])
-				break;
-			(void)eng.step_batch(&err);
-		}
+		step_batch_until(eng, err,
+		                 [&]() { return done[0] && done[1] && done[2] && done[3]; });
 		for (uint32_t r = 0u; r < 4u; r++) {
 			CHECK(done[r] && rcs[r] == 0, err.c_str());
 			CHECK(got[r].generated_ids == refs[r].generated_ids,
@@ -5395,13 +5409,13 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 		opts.prefix_cache_mb = 32u;
 		opts.pd_min_prompt_tokens =
 			24u; /* p_dec (16 < 24) takes local bypass; p_rem (48 >= 24) remote */
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
-
 		bool d0 = false, d1 = false;
 		int rc0 = -1, rc1 = -1;
 		uint32_t t0 = 0u;
 		RunStats st0{}, st1{};
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
 		BatchSubmitItem it0{};
 		it0.req.prompt_ids = p_dec;
 		it0.req.max_tokens = 48u;
@@ -5415,8 +5429,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 			d0 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it0)) == 0, "submit p_dec");
-		for (uint32_t i = 0; i < 32u && t0 == 0u; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return t0 >= 1u; });
 		CHECK(t0 >= 1u, "p_dec entered Decoding via local bypass");
 		CHECK(eng.prefix_cache_stats().misses == 1u,
 		      "short-prompt local bypass must record exactly 1 prefix-cache miss");
@@ -5432,8 +5445,7 @@ void test_prefill_decode_overlapped_async_preempt_and_cancel()
 			d1 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it1)) == 0, "submit p_rem");
-		for (uint32_t step = 0; step < 1024u && !(d0 && d1); step++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return d0 && d1; });
 		CHECK(d0 && rc0 == 0 && st0.generated_ids == ref_dec.generated_ids,
 		      "decoding slot alongside cold RemotePrefilling slot must preempt+resume "
 		      "without truncation");
@@ -5597,14 +5609,20 @@ void test_prefill_accel_bypass_prefix_cancel()
 		opts.prefix_cache_slots = 0u;
 		opts.pd_min_prompt_tokens = 0u;
 
-		DualGpuEngine eng;
-		CHECK(eng.init(opts, &err) == 0, err.c_str());
-
-		/* First: true overlap proof (dec_p decoding while ext_p remote prefilling) */
 		bool d0 = false, d1 = false;
 		int rc0 = -1, rc1 = -1;
 		uint32_t toks0 = 0u, toks1 = 0u, overlap_toks0 = 0u;
 		RunStats st0{}, st1{};
+		std::atomic<bool> cancel_flag{false};
+		bool dc0 = false, dc1 = false, dc2 = false;
+		int rcc0 = -1, rcc1 = -1, rcc2 = -1;
+		uint32_t tc0 = 0u;
+		RunStats stc0{}, stc1{}, stc2{};
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		/* First: true overlap proof (dec_p decoding while ext_p remote prefilling) */
 		BatchSubmitItem it0{};
 		it0.req.prompt_ids = dec_p;
 		it0.req.max_tokens = 12u;
@@ -5621,8 +5639,7 @@ void test_prefill_accel_bypass_prefix_cancel()
 			d0 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it0)) == 0, "PA submit dec_p");
-		for (uint32_t i = 0; i < 64u && toks0 == 0u; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return toks0 >= 1u; });
 		CHECK(toks0 >= 1u, "PA dec_p entered Decoding");
 		overlap_toks0 = 0u;
 
@@ -5638,8 +5655,7 @@ void test_prefill_accel_bypass_prefix_cancel()
 			d1 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(it1)) == 0, "PA submit ext_p");
-		for (uint32_t i = 0; i < 512u && !(d0 && d1); i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return d0 && d1; });
 		CHECK(d0 && rc0 == 0 && st0.generated_ids == ref_dec.generated_ids,
 		      "PA overlapped dec_p parity");
 		CHECK(d1 && rc1 == 0 && st1.generated_ids == ref_ext.generated_ids,
@@ -5648,11 +5664,6 @@ void test_prefill_accel_bypass_prefix_cancel()
 		      "PA active decode must advance while slot 1 is RemotePrefilling");
 
 		/* Second: mid-prefill cancellation isolation + follow-up recovery */
-		std::atomic<bool> cancel_flag{false};
-		bool dc0 = false, dc1 = false, dc2 = false;
-		int rcc0 = -1, rcc1 = -1, rcc2 = -1;
-		uint32_t tc0 = 0u;
-		RunStats stc0{}, stc1{}, stc2{};
 		BatchSubmitItem ci0{};
 		ci0.req.prompt_ids = dec_p;
 		ci0.req.max_tokens = 12u;
@@ -5666,8 +5677,8 @@ void test_prefill_accel_bypass_prefix_cancel()
 		};
 		CHECK(eng.submit_batch_request(std::move(ci0)) == 0,
 		      "PA cancel test submit slot 0");
-		for (uint32_t i = 0; i < 64u && tc0 == 0u; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return tc0 >= 1u; });
+		CHECK(tc0 >= 1u, "PA cancel test slot 0 entered Decoding");
 		BatchSubmitItem ci1{};
 		ci1.req.prompt_ids = cancel_p;
 		ci1.req.max_tokens = 4u;
@@ -5683,8 +5694,7 @@ void test_prefill_accel_bypass_prefix_cancel()
 		      "PA cancel test submit slot 1");
 		(void)eng.step_batch(&err);
 		cancel_flag.store(true, std::memory_order_release);
-		for (uint32_t i = 0; i < 512u && !(dc0 && dc1); i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return dc0 && dc1; });
 		CHECK(dc0 && rcc0 == 0 && stc0.generated_ids == ref_dec.generated_ids,
 		      "PA slot 0 unaffected by mid-prefill cancel");
 		CHECK(dc1 && rcc1 == 0 && stc1.cancelled, "PA slot 1 cancelled cleanly");
@@ -5700,8 +5710,7 @@ void test_prefill_accel_bypass_prefix_cancel()
 			dc2 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(ci2)) == 0, "PA post-cancel submit");
-		for (uint32_t i = 0; i < 512u && !dc2; i++)
-			(void)eng.step_batch(&err);
+		step_batch_until(eng, err, [&]() { return dc2; });
 		CHECK(dc2 && rcc2 == 0 && stc2.generated_ids == ref_cold.generated_ids,
 		      "PA post-cancel follow-up matches SingleCpu");
 		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "PA released all KV blocks");
@@ -6705,6 +6714,756 @@ void test_layer_split_solo_spec_pipeline(bool cpu_only)
 	            cpu_only ? "cpu" : "metal");
 }
 
+class FaultInjectBackend final : public ComputeBackend
+{
+public:
+	explicit FaultInjectBackend(std::unique_ptr<ComputeBackend> inner)
+	    : inner_(std::move(inner))
+	{
+	}
+
+	std::atomic<bool> fail_next_rollback{false};
+	std::atomic<int> rollback_calls{0};
+	std::atomic<int> fail_next_restore_rc{0};
+	std::atomic<int> restore_calls{0};
+
+	BackendKind kind() const override
+	{
+		return inner_->kind();
+	}
+	std::string device_name() const override
+	{
+		return inner_->device_name();
+	}
+	uint64_t total_vram_bytes() const override
+	{
+		return inner_->total_vram_bytes();
+	}
+	uint64_t recommended_working_set_bytes() const override
+	{
+		return inner_->recommended_working_set_bytes();
+	}
+	uint64_t max_buffer_length() const override
+	{
+		return inner_->max_buffer_length();
+	}
+	int load_model(const ModelStore &store, const ModelConfig &cfg, uint32_t layer_start,
+	               uint32_t layer_end, bool load_embed, bool load_head,
+	               const ExpertSlice &slice) override
+	{
+		return inner_->load_model(store, cfg, layer_start, layer_end, load_embed, load_head,
+		                          slice);
+	}
+	int alloc_state_paged(const KvPoolConfig &cfg) override
+	{
+		return inner_->alloc_state_paged(cfg);
+	}
+	int grow_kv_pool(uint32_t new_num_blocks) override
+	{
+		return inner_->grow_kv_pool(new_num_blocks);
+	}
+	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
+	{
+		return inner_->can_reserve_batch_kv_blocks(items, n_items);
+	}
+	int reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) override
+	{
+		return inner_->reserve_batch_kv_blocks(items, n_items);
+	}
+	uint32_t count_matching_prefix_blocks(const int32_t *token_ids,
+	                                      uint32_t n_tokens) const override
+	{
+		return inner_->count_matching_prefix_blocks(token_ids, n_tokens);
+	}
+	int match_and_pin_prefix_blocks(uint32_t slot_id, const int32_t *token_ids,
+	                                uint32_t n_tokens, uint32_t &matched_tokens_out) override
+	{
+		return inner_->match_and_pin_prefix_blocks(slot_id, token_ids, n_tokens,
+		                                           matched_tokens_out);
+	}
+	int commit_full_kv_blocks(uint32_t slot_id, const int32_t *all_token_ids,
+	                          uint32_t pos_start, uint32_t n_tokens) override
+	{
+		return inner_->commit_full_kv_blocks(slot_id, all_token_ids, pos_start, n_tokens);
+	}
+	void truncate_slot_kv_blocks(uint32_t slot_id, uint32_t keep_blocks) override
+	{
+		inner_->truncate_slot_kv_blocks(slot_id, keep_blocks);
+	}
+	KvPoolStats kv_pool_stats() const override
+	{
+		return inner_->kv_pool_stats();
+	}
+	bool is_portable_pure_kv() const override
+	{
+		return inner_->is_portable_pure_kv();
+	}
+	uint32_t max_slots() const override
+	{
+		return inner_->max_slots();
+	}
+	void reset_state() override
+	{
+		inner_->reset_state();
+	}
+	void reset_slot(uint32_t slot_id) override
+	{
+		inner_->reset_slot(slot_id);
+	}
+	int capture_state_snapshot_slot(uint32_t slot_id, uint32_t seq_len, uint32_t mtp_seq_len,
+	                                StateSnapshot &out) override
+	{
+		return inner_->capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out);
+	}
+	int restore_state_snapshot_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                uint32_t restore_seq_len, uint32_t skip_kv_blocks) override
+	{
+		restore_calls.fetch_add(1, std::memory_order_relaxed);
+		const int inj_rc = fail_next_restore_rc.exchange(0, std::memory_order_acq_rel);
+		if (inj_rc != 0)
+			return inj_rc;
+		return inner_->restore_state_snapshot_slot(slot_id, snap, restore_seq_len,
+		                                           skip_kv_blocks);
+	}
+	int restore_state_snapshot_prefix_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                       uint32_t restore_seq_len,
+	                                       uint32_t skip_kv_blocks) override
+	{
+		return inner_->restore_state_snapshot_prefix_slot(slot_id, snap, restore_seq_len,
+		                                                  skip_kv_blocks);
+	}
+	int snapshot_recurrent_state() override
+	{
+		return inner_->snapshot_recurrent_state();
+	}
+	int rollback_recurrent_state() override
+	{
+		rollback_calls.fetch_add(1, std::memory_order_relaxed);
+		if (fail_next_rollback.exchange(false, std::memory_order_acq_rel))
+			return -EIO;
+		return inner_->rollback_recurrent_state();
+	}
+	int set_recurrent_history_mode(bool enabled, uint32_t max_slots) override
+	{
+		return inner_->set_recurrent_history_mode(enabled, max_slots);
+	}
+	int commit_recurrent_slot(uint32_t slot_idx) override
+	{
+		return inner_->commit_recurrent_slot(slot_idx);
+	}
+	int set_ple_tokens_slot(uint32_t slot_id, const int32_t *token_ids, uint32_t pos,
+	                        uint32_t n_tokens) override
+	{
+		return inner_->set_ple_tokens_slot(slot_id, token_ids, pos, n_tokens);
+	}
+	int set_ple_tokens_batched(const BatchItem *items, const int32_t *token_ids,
+	                           uint32_t n_items) override
+	{
+		return inner_->set_ple_tokens_batched(items, token_ids, n_items);
+	}
+	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
+	{
+		return inner_->embed_tokens(token_ids, n_tokens);
+	}
+	int embed_tokens_with_types(const int32_t *token_ids, const int32_t *token_type_ids,
+	                            uint32_t n_tokens) override
+	{
+		return inner_->embed_tokens_with_types(token_ids, token_type_ids, n_tokens);
+	}
+	int inject_token_embeddings(uint32_t n_tokens, const uint32_t *row_indices,
+	                            const float *embeddings, uint32_t n_rows) override
+	{
+		return inner_->inject_token_embeddings(n_tokens, row_indices, embeddings, n_rows);
+	}
+	int set_deepstack_embeddings(uint32_t layer, uint32_t n_tokens, const uint32_t *row_indices,
+	                             const float *embeddings, uint32_t n_rows) override
+	{
+		return inner_->set_deepstack_embeddings(layer, n_tokens, row_indices, embeddings,
+		                                        n_rows);
+	}
+	int set_mrope_positions(const int32_t *pos_3d, uint32_t n_tokens) override
+	{
+		return inner_->set_mrope_positions(pos_3d, n_tokens);
+	}
+	int set_bidir_attention_spans(const uint32_t *max_k_pos, uint32_t n_tokens) override
+	{
+		return inner_->set_bidir_attention_spans(max_k_pos, n_tokens);
+	}
+	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
+	{
+		inner_->set_slot_mrope_delta(slot_id, delta);
+	}
+	int32_t slot_mrope_delta(uint32_t slot_id) const override
+	{
+		return inner_->slot_mrope_delta(slot_id);
+	}
+	int run_layer_range_slot(uint32_t layer_start, uint32_t layer_end, uint32_t slot_id,
+	                         uint32_t pos, uint32_t n_tokens) override
+	{
+		return inner_->run_layer_range_slot(layer_start, layer_end, slot_id, pos, n_tokens);
+	}
+	int run_layer_range_batched(uint32_t layer_start, uint32_t layer_end,
+	                            const BatchItem *items, uint32_t n_items) override
+	{
+		return inner_->run_layer_range_batched(layer_start, layer_end, items, n_items);
+	}
+	int run_layer_range_verify_batched(uint32_t layer_start, uint32_t layer_end,
+	                                   const BatchItem *items, uint32_t n_items) override
+	{
+		return inner_->run_layer_range_verify_batched(layer_start, layer_end, items,
+		                                              n_items);
+	}
+	int final_norm_and_lm_head(uint32_t n_tokens, bool last_token_only,
+	                           float *logits_out) override
+	{
+		return inner_->final_norm_and_lm_head(n_tokens, last_token_only, logits_out);
+	}
+	int final_norm_and_lm_head_topk(uint32_t n_tokens, bool last_token_only, uint32_t top_k,
+	                                CompactLogitRow *out_rows) override
+	{
+		return inner_->final_norm_and_lm_head_topk(n_tokens, last_token_only, top_k,
+		                                           out_rows);
+	}
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		return inner_->extract_last_hidden(n_tokens, out_hidden);
+	}
+	int write_hidden_to_shared(macrdna_metal_buf_t *shared, size_t byte_offset,
+	                           uint32_t n_tokens, bool wire_f32) override
+	{
+		return inner_->write_hidden_to_shared(shared, byte_offset, n_tokens, wire_f32);
+	}
+	int read_hidden_from_shared(macrdna_metal_buf_t *shared, size_t byte_offset,
+	                            uint32_t n_tokens, bool wire_f32) override
+	{
+		return inner_->read_hidden_from_shared(shared, byte_offset, n_tokens, wire_f32);
+	}
+	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const override
+	{
+		return inner_->layer_state_bytes(layer, n_tokens);
+	}
+	int export_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
+	{
+		return inner_->export_layer_state_slot(slot_id, layer, pos_start, n_tokens, shared,
+		                                       byte_offset);
+	}
+	int import_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
+	{
+		return inner_->import_layer_state_slot(slot_id, layer, pos_start, n_tokens, shared,
+		                                       byte_offset);
+	}
+	int run_layer_split_moe_begin_slot(uint32_t layer, uint32_t slot_id, uint32_t pos,
+	                                   uint32_t n_tokens, uint32_t remote_exp_start,
+	                                   uint32_t remote_exp_end, macrdna_metal_buf_t *shared,
+	                                   size_t in_offset, size_t route_offset, bool wire_f32,
+	                                   uint32_t *out_remote_active) override
+	{
+		return inner_->run_layer_split_moe_begin_slot(
+			layer, slot_id, pos, n_tokens, remote_exp_start, remote_exp_end, shared,
+			in_offset, route_offset, wire_f32, out_remote_active);
+	}
+	int run_layer_split_moe_begin_batched(uint32_t layer, const BatchItem *items,
+	                                      uint32_t n_items, uint32_t remote_exp_start,
+	                                      uint32_t remote_exp_end, macrdna_metal_buf_t *shared,
+	                                      size_t in_offset, size_t route_offset, bool wire_f32,
+	                                      uint32_t *out_remote_active) override
+	{
+		return inner_->run_layer_split_moe_begin_batched(
+			layer, items, n_items, remote_exp_start, remote_exp_end, shared, in_offset,
+			route_offset, wire_f32, out_remote_active);
+	}
+	int run_layer_split_moe_local(uint32_t layer, uint32_t n_tokens) override
+	{
+		return inner_->run_layer_split_moe_local(layer, n_tokens);
+	}
+	int run_layer_split_moe_finish(uint32_t layer, uint32_t n_tokens,
+	                               macrdna_metal_buf_t *shared, size_t out_offset,
+	                               bool has_remote, bool wire_f32) override
+	{
+		return inner_->run_layer_split_moe_finish(layer, n_tokens, shared, out_offset,
+		                                          has_remote, wire_f32);
+	}
+	int run_moe_experts_from_shared(uint32_t layer, uint32_t n_tokens,
+	                                macrdna_metal_buf_t *shared, size_t in_offset,
+	                                size_t route_offset, size_t out_offset,
+	                                bool wire_f32) override
+	{
+		return inner_->run_moe_experts_from_shared(layer, n_tokens, shared, in_offset,
+		                                           route_offset, out_offset, wire_f32);
+	}
+	int export_mtp_hidden(macrdna_metal_buf_t *shared, size_t byte_offset, uint32_t n_tokens,
+	                      bool wire_f32) override
+	{
+		return inner_->export_mtp_hidden(shared, byte_offset, n_tokens, wire_f32);
+	}
+	int run_mtp_step(const int32_t *token_ids, uint32_t pos, uint32_t n_tokens,
+	                 macrdna_metal_buf_t *h_shared, size_t h_offset, bool wire_f32,
+	                 float *logits_out) override
+	{
+		return inner_->run_mtp_step(token_ids, pos, n_tokens, h_shared, h_offset, wire_f32,
+		                            logits_out);
+	}
+	int bind_thread() override
+	{
+		return inner_->bind_thread();
+	}
+	int sync() override
+	{
+		return inner_->sync();
+	}
+	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
+	{
+		return inner_->hip_alloc_fns();
+	}
+	int set_matmul_path(MatmulPath path) override
+	{
+		return inner_->set_matmul_path(path);
+	}
+	MatmulPath active_matmul_path() const override
+	{
+		return inner_->active_matmul_path();
+	}
+	void set_hip_graph_enabled(bool enabled) override
+	{
+		inner_->set_hip_graph_enabled(enabled);
+	}
+	void set_head_screen_mode(HeadScreenMode mode) override
+	{
+		inner_->set_head_screen_mode(mode);
+	}
+	void set_fast_prefill(uint32_t min_tokens) override
+	{
+		inner_->set_fast_prefill(min_tokens);
+	}
+	void prepare_head_screen(uint64_t reserve_bytes) override
+	{
+		inner_->prepare_head_screen(reserve_bytes);
+	}
+	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
+	{
+		return inner_->set_hidden_tap_layers(layer_ids);
+	}
+	SidecarDrafterHost *sidecar_drafter_host() override
+	{
+		return inner_->sidecar_drafter_host();
+	}
+	ScopeCapability *scope_capability() override
+	{
+		return inner_->scope_capability();
+	}
+	LoraCapability *lora_capability() override
+	{
+		return inner_->lora_capability();
+	}
+	MoeCacheCapability *moe_cache_capability() override
+	{
+		return inner_->moe_cache_capability();
+	}
+	const MoeCacheCapability *moe_cache_capability() const override
+	{
+		return inner_->moe_cache_capability();
+	}
+
+private:
+	std::unique_ptr<ComputeBackend> inner_;
+};
+
+void test_layer_split_solo_spec_rollback_failure()
+{
+	const std::string path =
+		write_tiny_model(ArchKind::Qwen35, 7250u,
+	                         /*idx_topk=*/2u, /*idx_kpool=*/2u, /*with_mtp=*/false,
+	                         /*conv_k=*/4u, /*head_dim=*/16u, GgmlType::F32, /*n_trunk=*/4u);
+	ScopedTempFile cleanup(path);
+
+	const std::vector<int32_t> prompt = {2, 5, 9, 13, 17, 21};
+
+	auto make_opts = [&](bool pipeline_on, uint32_t prefix_slots) {
+		EngineOptions o{};
+		o.mode = ExecMode::LayerSplit;
+		o.first_gpu = GpuChoice::Cpu;
+		o.second_gpu = GpuChoice::Cpu;
+		o.split_layer = 2u;
+		o.model_path = path;
+		o.context_len = 128u;
+		o.max_batch_size = 4u;
+		o.prefix_cache_slots = prefix_slots;
+		o.layer_split_pipeline = pipeline_on;
+		return o;
+	};
+
+	auto install_fault = [](DualGpuEngine &eng) -> FaultInjectBackend * {
+		auto orig = eng.debug_swap_primary_backend(nullptr);
+		auto wrapped = std::make_unique<FaultInjectBackend>(std::move(orig));
+		auto *raw = wrapped.get();
+		eng.debug_swap_primary_backend(std::move(wrapped));
+		return raw;
+	};
+
+	/* 0. Capture greedy serial baseline tokens for lookahead prediction_ids. */
+	std::vector<int32_t> ref_toks;
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_opts(/*pipeline_on=*/false, /*prefix_slots=*/0u), &err) == 0,
+		      "rollback failure test serial baseline init succeeds");
+		GenerateRequest req{};
+		req.prompt_ids = prompt;
+		req.max_tokens = 8u;
+		req.temperature = 0.0f;
+		RunStats st{};
+		CHECK(eng.generate(
+			      req, st,
+			      [&](int32_t tid, const std::string &) { ref_toks.push_back(tid); },
+			      &err) == 0,
+		      "rollback failure test serial baseline generate succeeds");
+		CHECK(ref_toks.size() >= 4u, "rollback failure test baseline produced >= 4 tokens");
+	}
+
+	/* 1. Lookahead miss with rollback_recurrent_state() returning -EIO -> must fail with -EIO. */
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_opts(/*pipeline_on=*/true, /*prefix_slots=*/2u), &err) == 0,
+		      "rollback miss test init succeeds");
+		FaultInjectBackend *fault = install_fault(eng);
+		fault->fail_next_rollback.store(true, std::memory_order_release);
+
+		std::vector<int32_t> bad_pred = ref_toks;
+		bad_pred[1] = (bad_pred[1] + 1) % 32;
+
+		GenerateRequest req{};
+		req.prompt_ids = prompt;
+		req.max_tokens = 8u;
+		req.temperature = 0.0f;
+		req.prediction_ids = bad_pred;
+		RunStats st{};
+		std::string gerr;
+		const int rc = eng.generate(req, st, nullptr, &gerr);
+		CHECK(fault->rollback_calls.load(std::memory_order_relaxed) >= 1,
+		      "lookahead miss invoked rollback_recurrent_state()");
+		CHECK(rc == -EIO,
+		      "lookahead miss rollback failure propagates -EIO instead of continuing");
+		CHECK(!gerr.empty(), "lookahead miss rollback failure populates error string");
+		CHECK(eng.prefix_cache_stats().entries == 0u,
+		      "lookahead miss rollback failure saves no prefix cache entry");
+	}
+
+	/* 2. Stop (EOS) while solo lookahead is buffered -> rollback -EIO must fail & skip checkpoint. */
+	uint64_t eos_seed = 0u;
+	std::vector<int32_t> eos_toks;
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_opts(/*pipeline_on=*/true, /*prefix_slots=*/2u), &err) == 0,
+		      "rollback stop baseline init succeeds");
+		for (uint64_t seed = 1u; seed <= 512u; ++seed) {
+			eng.clear_prefix_cache();
+			eos_toks.clear();
+			GenerateRequest req{};
+			req.prompt_ids = prompt;
+			req.max_tokens = 16u;
+			req.temperature = 1.0f;
+			req.has_seed = true;
+			req.seed = seed;
+			RunStats st{};
+			if (eng.generate(
+				    req, st,
+				    [&](int32_t tid, const std::string &) {
+					    eos_toks.push_back(tid);
+				    },
+				    &err) == 0 &&
+			    eos_toks.size() >= 2u && eos_toks.size() < 16u &&
+			    eng.prefix_cache_stats().entries == 1u) {
+				eos_seed = seed;
+				break;
+			}
+		}
+		CHECK(eos_seed != 0u,
+		      "found deterministic seed that stops on EOS in [2, 15] tokens");
+	}
+
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_opts(/*pipeline_on=*/true, /*prefix_slots=*/2u), &err) == 0,
+		      "rollback stop fault test init succeeds");
+		FaultInjectBackend *fault = install_fault(eng);
+		fault->fail_next_rollback.store(true, std::memory_order_release);
+
+		GenerateRequest req{};
+		req.prompt_ids = prompt;
+		req.max_tokens = 16u;
+		req.temperature = 1.0f;
+		req.has_seed = true;
+		req.seed = eos_seed;
+		req.prediction_ids = eos_toks;
+		RunStats st{};
+		std::string gerr;
+		const int rc = eng.generate(req, st, nullptr, &gerr);
+		CHECK(fault->rollback_calls.load(std::memory_order_relaxed) == 1,
+		      "EOS stop with buffered lookahead invoked rollback_recurrent_state() once");
+		CHECK(rc == -EIO,
+		      "EOS stop rollback failure propagates -EIO instead of silently succeeding");
+		CHECK(!gerr.empty(), "EOS stop rollback failure populates error string");
+		CHECK(eng.prefix_cache_stats().entries == 0u,
+		      "EOS stop rollback failure does NOT save a corrupted prefix cache entry");
+	}
+
+	std::printf("[PASS] test_layer_split_solo_spec_rollback_failure\n");
+}
+
+void test_transactional_preempt_resume_secondary_failure()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1951u, 2u, 2u, false, 4u, 32u));
+
+	std::vector<std::vector<int32_t>> prompts(3u);
+	for (uint32_t r = 0u; r < 3u; r++) {
+		prompts[r].resize(16u);
+		for (uint32_t i = 0u; i < 16u; i++)
+			prompts[r][i] = static_cast<int32_t>(3u + ((i * 5u + r * 11u + 1u) % 40u));
+	}
+	const uint32_t gen_lens[3] = {22u, 40u, 20u};
+
+	std::vector<std::vector<int32_t>> ref_ids(3u);
+	{
+		EngineOptions ro{};
+		ro.mode = ExecMode::LayerSplit;
+		ro.first_gpu = GpuChoice::Cpu;
+		ro.second_gpu = GpuChoice::Cpu;
+		ro.split_layer = 1u;
+		ro.wire_f32 = true;
+		ro.model_path = tmp.path();
+		ro.context_len = 128u;
+		ro.prefill_chunk = 32u;
+		ro.temperature = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		ro.kv_pool_grow = false;
+
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		for (uint32_t r = 0u; r < 3u; r++) {
+			RunStats st{};
+			CHECK(reng.generate(prompts[r], gen_lens[r], st, nullptr, &err) == 0,
+			      err.c_str());
+			ref_ids[r] = st.generated_ids;
+		}
+	}
+
+	/* 1. Retryable -ENOSPC on secondary_ restore: primary rolls back, zero re-spill, parity recovers. */
+	{
+		char tmpl[] = "/tmp/cinder_tx_swap_XXXXXX";
+		char *d = ::mkdtemp(tmpl);
+		CHECK(d != nullptr, "mkdtemp for transactional swap retry");
+		std::string swap_dir = d ? d : "";
+
+		EngineOptions bo{};
+		bo.mode = ExecMode::LayerSplit;
+		bo.first_gpu = GpuChoice::Cpu;
+		bo.second_gpu = GpuChoice::Cpu;
+		bo.split_layer = 1u;
+		bo.layer_split_pipeline = false;
+		bo.wire_f32 = true;
+		bo.model_path = tmp.path();
+		bo.context_len = 128u;
+		bo.prefill_chunk = 32u;
+		bo.temperature = 0.0f;
+		bo.max_batch_size = 3u;
+		bo.kv_pool_tokens =
+			112u; /* 7 blocks: preempts 2-blk victim cleanly and leaves >= 4 free on finish */
+		bo.kv_pool_grow = false;
+		bo.prefix_cache_slots = 0u;
+		bo.kv_swap_ram_mb = 0u;
+		bo.kv_swap_disk_mb = 64u;
+		bo.kv_swap_dir = swap_dir;
+		bo.kv_swap_disk_writes_gb = 10u;
+
+		{
+			std::vector<std::vector<int32_t>> got(3u);
+			std::vector<int> rcs(3u, -1);
+			uint32_t done = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(bo, &err) == 0, err.c_str());
+
+			auto orig_sec = eng.debug_swap_secondary_backend(nullptr);
+			CHECK(orig_sec != nullptr,
+			      "acquired secondary backend for fault injection");
+			auto fi_ptr = std::make_unique<FaultInjectBackend>(std::move(orig_sec));
+			FaultInjectBackend *fault = fi_ptr.get();
+			CHECK(eng.debug_swap_secondary_backend(std::move(fi_ptr)) == nullptr,
+			      "installed FaultInjectBackend on secondary");
+			for (uint32_t r = 0u; r < 3u; r++) {
+				BatchSubmitItem item{};
+				item.req.prompt_ids = prompts[r];
+				item.req.max_tokens = gen_lens[r];
+				item.on_done = [&, r](int rc, const RunStats &st,
+				                      const std::string &) {
+					rcs[r] = rc;
+					got[r] = st.generated_ids;
+					done++;
+				};
+				CHECK(eng.submit_batch_request(std::move(item)) == 0,
+				      "submit transactional swap req");
+			}
+
+			bool armed_enospc = false;
+			bool observed_enospc_deferral = false;
+			int restores_before = 0;
+			uint64_t spills_at_arm = 0u;
+			uint64_t disk_restores_at_arm = 0u;
+
+			while (done < 3u) {
+				if (!eng.step_batch(&err))
+					break;
+				if (!armed_enospc && eng.kv_pool_stats().preemptions >= 1u) {
+					for (int w = 0;
+					     w < 500 && eng.kv_swap_stats().disk_entries == 0u;
+					     w++) {
+						std::this_thread::sleep_for(
+							std::chrono::milliseconds(1));
+					}
+					const auto sw = eng.kv_swap_stats();
+					if (sw.disk_entries >= 1u) {
+						armed_enospc = true;
+						restores_before = fault->restore_calls.load(
+							std::memory_order_acquire);
+						spills_at_arm = sw.disk_spills;
+						disk_restores_at_arm = sw.disk_restores;
+						fault->fail_next_restore_rc.store(
+							-ENOSPC, std::memory_order_release);
+					}
+				} else if (armed_enospc && !observed_enospc_deferral &&
+				           fault->restore_calls.load(std::memory_order_acquire) >
+				                   restores_before) {
+					const auto sw = eng.kv_swap_stats();
+					observed_enospc_deferral = true;
+					CHECK((sw.disk_entries + sw.ram_entries) >= 1u,
+					      "deferred -ENOSPC retains swap entry intact");
+					CHECK(sw.disk_spills == spills_at_arm,
+					      "deferred -ENOSPC avoids re-spilling to disk");
+					CHECK(sw.disk_restores <= disk_restores_at_arm + 1u,
+					      "deferred -ENOSPC leaves swap entry for retry");
+				}
+			}
+
+			CHECK(armed_enospc && observed_enospc_deferral,
+			      "secondary -ENOSPC injection triggered during preempt resume");
+			CHECK(done == 3u, "all 3 transactional-swap requests completed");
+			for (uint32_t r = 0u; r < 3u; r++) {
+				CHECK(rcs[r] == 0 && got[r] == ref_ids[r],
+				      "resumed request matches greedy reference after rollback");
+			}
+			uint32_t tot = 0u, mx = 0u, av = 0u;
+			CHECK(eng.debug_kv_block_bounds(tot, mx, av) && av == tot,
+			      "zero leaked KV blocks on primary/secondary after recovery");
+			const auto sw_end = eng.kv_swap_stats();
+			CHECK(sw_end.errors == 0u && sw_end.ram_entries == 0u &&
+			              sw_end.disk_entries == 0u,
+			      "swap store drained cleanly after fault cleared");
+		}
+		if (!swap_dir.empty()) {
+			(void)::unlink((swap_dir + "/.sweep.lock").c_str());
+			(void)::rmdir(swap_dir.c_str());
+		}
+	}
+
+	/* 2. Terminal -EIO when active_now == 0 drops preempted req and releases .cswp entry. */
+	{
+		char tmpl[] = "/tmp/cinder_tx_eio_XXXXXX";
+		char *d = ::mkdtemp(tmpl);
+		CHECK(d != nullptr, "mkdtemp for transactional swap EIO");
+		std::string swap_dir = d ? d : "";
+
+		EngineOptions bo{};
+		bo.mode = ExecMode::LayerSplit;
+		bo.first_gpu = GpuChoice::Cpu;
+		bo.second_gpu = GpuChoice::Cpu;
+		bo.split_layer = 1u;
+		bo.layer_split_pipeline = false;
+		bo.wire_f32 = true;
+		bo.model_path = tmp.path();
+		bo.context_len = 128u;
+		bo.prefill_chunk = 32u;
+		bo.temperature = 0.0f;
+		bo.max_batch_size = 2u;
+		bo.kv_pool_tokens = 64u; /* 4 blocks: req0 + req1 (2 blks each) preempt at tok 33 */
+		bo.kv_pool_grow = false;
+		bo.prefix_cache_slots = 0u;
+		bo.kv_swap_ram_mb = 0u;
+		bo.kv_swap_disk_mb = 64u;
+		bo.kv_swap_dir = swap_dir;
+		bo.kv_swap_disk_writes_gb = 10u;
+
+		{
+			std::vector<int> rcs(2u, 0);
+			uint32_t done = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(bo, &err) == 0, err.c_str());
+
+			auto orig_sec = eng.debug_swap_secondary_backend(nullptr);
+			auto fi_ptr = std::make_unique<FaultInjectBackend>(std::move(orig_sec));
+			FaultInjectBackend *fault = fi_ptr.get();
+			(void)eng.debug_swap_secondary_backend(std::move(fi_ptr));
+			for (uint32_t r = 0u; r < 2u; r++) {
+				BatchSubmitItem item{};
+				item.req.prompt_ids = prompts[r];
+				item.req.max_tokens = 20u;
+				item.on_done = [&, r](int rc, const RunStats &,
+				                      const std::string &) {
+					rcs[r] = rc;
+					done++;
+				};
+				CHECK(eng.submit_batch_request(std::move(item)) == 0,
+				      "submit EIO terminal swap req");
+			}
+
+			bool armed_eio = false;
+			while (done < 2u) {
+				if (!eng.step_batch(&err))
+					break;
+				if (!armed_eio && eng.kv_pool_stats().preemptions >= 1u) {
+					for (int w = 0;
+					     w < 500 && eng.kv_swap_stats().disk_entries == 0u;
+					     w++) {
+						std::this_thread::sleep_for(
+							std::chrono::milliseconds(1));
+					}
+					if (eng.kv_swap_stats().disk_entries >= 1u) {
+						armed_eio = true;
+						fault->fail_next_restore_rc.store(
+							-EIO, std::memory_order_release);
+					}
+				}
+			}
+
+			CHECK(armed_eio && done == 2u, "terminal EIO resume test completed");
+			CHECK((rcs[0] == 0 && rcs[1] == -EIO) || (rcs[1] == 0 && rcs[0] == -EIO),
+			      "survivor finishes ok while preempted req fails with -EIO");
+			uint32_t tot = 0u, mx = 0u, av = 0u;
+			CHECK(eng.debug_kv_block_bounds(tot, mx, av) && av == tot,
+			      "terminal EIO rollback leaks zero primary/secondary KV blocks");
+			const auto sw_end = eng.kv_swap_stats();
+			CHECK(sw_end.ram_entries == 0u && sw_end.disk_entries == 0u,
+			      "terminal failure unlinks orphaned .cswp entry");
+		}
+		if (!swap_dir.empty()) {
+			(void)::unlink((swap_dir + "/.sweep.lock").c_str());
+			(void)::rmdir(swap_dir.c_str());
+		}
+	}
+
+	std::printf("[PASS] test_transactional_preempt_resume_secondary_failure\n");
+}
+
 } /* namespace */
 
 int main()
@@ -6751,6 +7510,8 @@ int main()
 	test_batch_moe_expert_cache(/*cpu_only=*/true);
 	test_layer_split_microbatch_pipeline(/*cpu_only=*/true);
 	test_layer_split_solo_spec_pipeline(/*cpu_only=*/true);
+	test_layer_split_solo_spec_rollback_failure();
+	test_transactional_preempt_resume_secondary_failure();
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
 	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {

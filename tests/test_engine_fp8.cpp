@@ -15,6 +15,7 @@
 #include "model_store.h"
 #include "quant_format.h"
 #include "safetensors_hf.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -33,6 +34,7 @@
 
 namespace fs = std::filesystem;
 using namespace cinder;
+using namespace cinder::test_fixtures;
 
 namespace {
 
@@ -46,72 +48,6 @@ int g_fails = 0;
 		return;                                                   \
 	}                                                                 \
 } while (0)
-
-struct SfTensor {
-	std::string           name;
-	std::string           dtype;
-	std::vector<uint64_t> shape;
-	std::vector<uint8_t>  bytes;
-};
-
-void write_safetensors_file(const fs::path &path, const std::vector<SfTensor> &tensors)
-{
-	JsonValue hdr = JsonValue::make_object();
-	size_t off = 0u;
-	for (const auto &t : tensors) {
-		JsonValue entry = JsonValue::make_object();
-		entry["dtype"] = t.dtype;
-		JsonValue sh = JsonValue::make_array();
-		for (uint64_t d : t.shape)
-			sh.push_back(static_cast<int64_t>(d));
-		entry["shape"] = std::move(sh);
-		JsonValue offs = JsonValue::make_array();
-		offs.push_back(static_cast<int64_t>(off));
-		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
-		entry["data_offsets"] = std::move(offs);
-		hdr[t.name] = std::move(entry);
-		off += t.bytes.size();
-	}
-	std::string hstr = json_stringify(hdr);
-	while ((hstr.size() % 8u) != 0u)
-		hstr.push_back(' ');
-
-	std::ofstream f(path, std::ios::binary);
-	uint64_t hlen = hstr.size();
-	f.write(reinterpret_cast<const char *>(&hlen), 8);
-	f.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
-	for (const auto &t : tensors) {
-		f.write(reinterpret_cast<const char *>(t.bytes.data()),
-			static_cast<std::streamsize>(t.bytes.size()));
-	}
-}
-
-void write_text(const fs::path &path, const std::string &s)
-{
-	std::ofstream f(path, std::ios::binary);
-	f.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
-
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const std::string &tag)
-	{
-		path = fs::temp_directory_path() /
-		       ("cinder_fp8_test_" + tag + "_" + std::to_string(getpid()));
-		std::error_code ec;
-		fs::remove_all(path, ec);
-		fs::create_directories(path);
-	}
-	TempDir(const TempDir &) = delete;
-	TempDir &operator=(const TempDir &) = delete;
-	TempDir(TempDir &&) = delete;
-	TempDir &operator=(TempDir &&) = delete;
-	~TempDir()
-	{
-		std::error_code ec;
-		fs::remove_all(path, ec);
-	}
-};
 
 void test_fp8_contract_enums_and_phased_spans()
 {
@@ -227,7 +163,7 @@ void test_safetensors_archive_fp8_dtypes()
 	/* 1. F8_E4M3 tensor opens cleanly with PlaneDtype::F8E4M3 and exact byte length R*K */
 	{
 		TempDir td("sf_f8e4m3");
-		write_text(td.path / "config.json", min_cfg);
+		write_text_file(td.path / "config.json", min_cfg);
 		SfTensor wt;
 		wt.name  = "model.layers.0.self_attn.q_proj.weight";
 		wt.dtype = "F8_E4M3";
@@ -252,7 +188,7 @@ void test_safetensors_archive_fp8_dtypes()
 	/* 2. F8_E4M3 byte-size mismatch fails with -EINVAL */
 	{
 		TempDir td("sf_f8e4m3_badlen");
-		write_text(td.path / "config.json", min_cfg);
+		write_text_file(td.path / "config.json", min_cfg);
 		SfTensor wt;
 		wt.name  = "model.layers.0.self_attn.q_proj.weight";
 		wt.dtype = "F8_E4M3";
@@ -269,7 +205,7 @@ void test_safetensors_archive_fp8_dtypes()
 	/* 3. F8_E5M2 is explicitly rejected with -ENOTSUP */
 	{
 		TempDir td("sf_f8e5m2");
-		write_text(td.path / "config.json", min_cfg);
+		write_text_file(td.path / "config.json", min_cfg);
 		SfTensor wt;
 		wt.name  = "model.layers.0.self_attn.q_proj.weight";
 		wt.dtype = "F8_E5M2";
@@ -288,50 +224,22 @@ void test_safetensors_archive_fp8_dtypes()
 	std::printf("[PASS] safetensors_archive_fp8_dtypes\n");
 }
 
-uint16_t f32_to_bf16(float f)
-{
-	uint32_t u = 0u;
-	std::memcpy(&u, &f, 4u);
-	return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
-
-uint16_t f32_to_f16(float f)
-{
-	uint32_t u = 0u;
-	std::memcpy(&u, &f, 4u);
-	const uint32_t sign = (u >> 16) & 0x8000u;
-	const int32_t  exp  = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
-	const uint32_t mant = (u >> 13) & 0x03FFu;
-	if (exp <= 0)
-		return static_cast<uint16_t>(sign);
-	if (exp >= 31)
-		return static_cast<uint16_t>(sign | 0x7C00u);
-	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
-}
-
 std::vector<uint8_t> encode_scales(const std::vector<float> &vals, PlaneDtype dt,
 				   std::vector<float> &roundtrip_f32)
 {
 	std::vector<uint8_t> out;
 	roundtrip_f32.resize(vals.size());
 	if (dt == PlaneDtype::F32) {
-		out.resize(vals.size() * 4u);
-		std::memcpy(out.data(), vals.data(), out.size());
+		out = encode_f32(vals);
 		roundtrip_f32 = vals;
 	} else if (dt == PlaneDtype::BF16) {
-		out.resize(vals.size() * 2u);
-		for (size_t i = 0u; i < vals.size(); i++) {
-			uint16_t h = f32_to_bf16(vals[i]);
-			std::memcpy(out.data() + i * 2u, &h, 2u);
-			roundtrip_f32[i] = bf16_to_f32(h);
-		}
+		out = encode_bf16(vals);
+		for (size_t i = 0u; i < vals.size(); i++)
+			roundtrip_f32[i] = bf16_to_f32(f32_to_bf16_bits(vals[i]));
 	} else {
-		out.resize(vals.size() * 2u);
-		for (size_t i = 0u; i < vals.size(); i++) {
-			uint16_t h = f32_to_f16(vals[i]);
-			std::memcpy(out.data() + i * 2u, &h, 2u);
-			roundtrip_f32[i] = f16_to_f32(h);
-		}
+		out = encode_f16(vals);
+		for (size_t i = 0u; i < vals.size(); i++)
+			roundtrip_f32[i] = f16_to_f32(f32_to_f16_bits(vals[i]));
 	}
 	return out;
 }
@@ -1241,7 +1149,8 @@ void test_fp8_store_2d_layouts_and_routing()
 	 *    and open_model_store() auto-routing for both directory and single .safetensors file. */
 	{
 		TempDir td("store_2d_tiled");
-		write_text(td.path / "config.json",
+		write_text_file(
+			td.path / "config.json",
 			R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":192,"intermediate_size":130,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"quantization_config":{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"static","weight_block_size":[64,64]}})");
 
 		std::vector<SfTensor> fp8_ts, ref_ts;
@@ -1334,7 +1243,8 @@ void test_fp8_store_2d_layouts_and_routing()
 	 *    inferred Tiled2D without weight_block_size, and nested text_config quantization_config. */
 	{
 		TempDir td("store_2d_variants");
-		write_text(td.path / "config.json",
+		write_text_file(
+			td.path / "config.json",
 			R"({"model_type":"qwen3","text_config":{"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":"fp8","activation_scheme":"dynamic"}}})");
 
 		std::vector<SfTensor> fp8_ts, ref_ts;
@@ -1398,7 +1308,8 @@ void test_fp8_store_2d_layouts_and_routing()
 	 *     text_config.quantization_config carrying quant_method="fp8" + weight_block_size=[64,64]. */
 	{
 		TempDir td("store_qcfg_precedence_pos");
-		write_text(td.path / "config.json",
+		write_text_file(
+			td.path / "config.json",
 			R"({"model_type":"qwen3","quantization_config":{"modules_to_not_convert":["visual"]},"text_config":{"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":192,"intermediate_size":130,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"quantization_config":{"quant_method":"fp8","weight_block_size":[64,64]}}})");
 
 		std::vector<SfTensor> fp8_ts, ref_ts;
@@ -1422,7 +1333,8 @@ void test_fp8_store_2d_layouts_and_routing()
 	/* 3. Qwen3.5 transforms: NormAddOneF32, NegExpF32, CastF32 on conv1d/dt_bias/ssm_norm */
 	{
 		TempDir td("store_q35_transforms");
-		write_text(td.path / "config.json",
+		write_text_file(
+			td.path / "config.json",
 			R"({"model_type":"qwen3_5","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"full_attention_interval":4,"linear_conv_kernel_dim":4,"linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":16,"linear_value_head_dim":16,"quantization_config":{"quant_method":"fp8"}})");
 		std::vector<SfTensor> ts;
 		add_float_sf_tensor(ts, "model.norm.weight", {32u}, std::vector<float>(32u, 0.25f), "BF16");
@@ -1478,7 +1390,8 @@ void test_fp8_store_2d_layouts_and_routing()
 	 *    + Stacked per-expert 2D experts.{e}.* (Tiled2D, OutputVec, per-expert InputVec). */
 	{
 		TempDir td("store_moe_3d_and_stacked");
-		write_text(td.path / "config.json",
+		write_text_file(
+			td.path / "config.json",
 			R"({"model_type":"qwen3_5_moe","vocab_size":32,"num_hidden_layers":2,"hidden_size":64,"intermediate_size":64,"moe_intermediate_size":48,"shared_expert_intermediate_size":32,"num_experts":3,"num_experts_per_tok":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"full_attention_interval":1,"quantization_config":{"quant_method":"fp8","fmt":"e4m3"}})");
 
 		std::vector<SfTensor> fp8_ts, ref_ts;
@@ -1549,7 +1462,8 @@ void test_fp8_store_2d_layouts_and_routing()
 		/* Also verify native 3D per-expert InputVec ([E] and [E,1,1]) */
 		{
 			TempDir td_pe("store_3d_per_exp_iv");
-			write_text(td_pe.path / "config.json",
+			write_text_file(
+				td_pe.path / "config.json",
 				R"({"model_type":"qwen3_5_moe","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"moe_intermediate_size":16,"num_experts":3,"num_experts_per_tok":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"full_attention_interval":1,"quantization_config":{"quant_method":"fp8"}})");
 			std::vector<SfTensor> pe_ts, pe_ref;
 			add_fp8_pair_3d(pe_ts, &pe_ref, "model.layers.0.mlp.switch_mlp.gate_proj", 3u, 16u, 32u,
@@ -1640,7 +1554,7 @@ void test_fp8_store_negative_cases()
 				 const std::vector<SfTensor> &ts,
 				 int expected_rc) {
 		TempDir td("neg_" + tag);
-		write_text(td.path / "config.json", cfg_json);
+		write_text_file(td.path / "config.json", cfg_json);
 		write_safetensors_file(td.path / "model.safetensors", ts);
 		std::unique_ptr<ModelStore> store;
 		std::string err;
@@ -1830,7 +1744,7 @@ void test_fp8_store_negative_cases()
 	/* 15. materialize_bundle() and materialize_tensor() on unknown tensor name -> -ENOENT */
 	{
 		TempDir td("neg_enoent");
-		write_text(td.path / "config.json", fp8_cfg);
+		write_text_file(td.path / "config.json", fp8_cfg);
 		write_safetensors_file(td.path / "model.safetensors", minimal_bf16);
 		std::unique_ptr<ModelStore> store;
 		std::string err;
@@ -1892,8 +1806,8 @@ void test_fp8_cpu_e2e_dense_parity()
 		return json_stringify(cfg);
 	};
 
-	write_text(td_fp8.path / "config.json", make_cfg(true));
-	write_text(td_ref.path / "config.json", make_cfg(false));
+	write_text_file(td_fp8.path / "config.json", make_cfg(true));
+	write_text_file(td_ref.path / "config.json", make_cfg(false));
 
 	std::vector<SfTensor> fp8_ts, ref_ts;
 	auto add_shared_bf16 = [&](const std::string &name,
@@ -2052,8 +1966,8 @@ void test_fp8_cpu_e2e_qwen35_moe_parity()
 		return json_stringify(root);
 	};
 
-	write_text(td_fp8.path / "config.json", make_cfg(true));
-	write_text(td_ref.path / "config.json", make_cfg(false));
+	write_text_file(td_fp8.path / "config.json", make_cfg(true));
+	write_text_file(td_ref.path / "config.json", make_cfg(false));
 
 	std::vector<SfTensor> fp8_ts, ref_ts;
 	auto add_shared_float = [&](const std::string &name,
@@ -2370,8 +2284,8 @@ void test_fbgemm_fp8_store_and_cpu_parity()
 		return json_stringify(cfg);
 	};
 
-	write_text(td_fb.path / "config.json", make_cfg(true));
-	write_text(td_ref.path / "config.json", make_cfg(false));
+	write_text_file(td_fb.path / "config.json", make_cfg(true));
+	write_text_file(td_ref.path / "config.json", make_cfg(false));
 
 	std::vector<SfTensor> fb_ts, ref_ts;
 	auto add_shared_bf16 = [&](const std::string &name, const std::vector<uint64_t> &shape,
@@ -2517,7 +2431,7 @@ void test_fbgemm_fp8_store_and_cpu_parity()
 		mq["quant_method"] = "fbgemm_fp8";
 		mq["activation_scale_ub"] = 1200.0;
 		mcfg["quantization_config"] = std::move(mq);
-		write_text(td_moe.path / "config.json", json_stringify(mcfg));
+		write_text_file(td_moe.path / "config.json", json_stringify(mcfg));
 
 		std::vector<SfTensor> mts;
 		add_fp8_pair_3d(mts, nullptr, "model.layers.0.mlp.switch_mlp.gate_proj", 2u, 32u,
@@ -2547,7 +2461,7 @@ void test_fbgemm_fp8_store_and_cpu_parity()
 		};
 		for (size_t i = 0u; i < sizeof(bad_vals) / sizeof(bad_vals[0]); i++) {
 			TempDir td_bad("fbgemm_fp8_bad_ub_" + std::to_string(i));
-			write_text(td_bad.path / "config.json", make_cfg(true, &bad_vals[i]));
+			write_text_file(td_bad.path / "config.json", make_cfg(true, &bad_vals[i]));
 			write_safetensors_file(td_bad.path / "model.safetensors", min_ts);
 			std::unique_ptr<ModelStore> sbad;
 			std::string berr;

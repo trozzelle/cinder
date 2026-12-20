@@ -1066,6 +1066,35 @@ void test_ollama_metadata_routes(const fs::path &tmp)
 	      "show while dormant: " + http_body(rs_dormant).substr(0u, 300u));
 	CHECK(resp_json(get(port, "/api/ps")).find("models")->as_array().empty(),
 	      "show did not wake the dormant engine");
+	const std::string embed_empty_str =
+		post(port, "/api/embed", R"({"model":"scripted-meta","input":"","keep_alive":0})");
+	const JsonValue embed_empty_str_j = resp_json(embed_empty_str);
+	CHECK(has(embed_empty_str, "200 OK") && embed_empty_str_j.is_object() &&
+	              embed_empty_str_j.find("embeddings") &&
+	              embed_empty_str_j.find("embeddings")->is_array() &&
+	              embed_empty_str_j.find("embeddings")->as_array().empty(),
+	      "dormant /api/embed empty string keep_alive=0: " +
+	              http_body(embed_empty_str).substr(0u, 200u));
+	const std::string embed_empty_arr =
+		post(port, "/api/embed", R"({"model":"scripted-meta","input":[],"keep_alive":0})");
+	const JsonValue embed_empty_arr_j = resp_json(embed_empty_arr);
+	CHECK(has(embed_empty_arr, "200 OK") && embed_empty_arr_j.is_object() &&
+	              embed_empty_arr_j.find("embeddings") &&
+	              embed_empty_arr_j.find("embeddings")->is_array() &&
+	              embed_empty_arr_j.find("embeddings")->as_array().empty(),
+	      "dormant /api/embed empty array keep_alive=0: " +
+	              http_body(embed_empty_arr).substr(0u, 200u));
+	const std::string embeddings_empty = post(
+		port, "/api/embeddings", R"({"model":"scripted-meta","prompt":"","keep_alive":0})");
+	const JsonValue embeddings_empty_j = resp_json(embeddings_empty);
+	CHECK(has(embeddings_empty, "200 OK") && embeddings_empty_j.is_object() &&
+	              embeddings_empty_j.find("embedding") &&
+	              embeddings_empty_j.find("embedding")->is_array() &&
+	              embeddings_empty_j.find("embedding")->as_array().empty(),
+	      "dormant /api/embeddings empty prompt keep_alive=0: " +
+	              http_body(embeddings_empty).substr(0u, 200u));
+	CHECK(resp_json(get(port, "/api/ps")).find("models")->as_array().empty(),
+	      "empty embed keep_alive=0 did not wake the dormant engine");
 	const JsonValue tags_dormant = resp_json(get(port, "/api/tags"));
 	CHECK(tags_dormant.find("models")->as_array().size() == 1u &&
 	              str_is(tags_dormant.find("models")->as_array()[0].find("details")->find(

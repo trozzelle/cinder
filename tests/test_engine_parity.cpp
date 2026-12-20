@@ -2756,7 +2756,7 @@ static void test_qwen4exp_all_modes()
 
 static void test_auto_placement_and_invalidation()
 {
-	/* 1. Unit tests for resolve_split_layer() & resolve_hip_experts() (forward, reverse, state VRAM) */
+	/* 1. Unit tests for plan_model_fit() layer-split, expert-split, prefill-accel & multi-slot VRAM scaling */
 	{
 		ScopedFile sf(write_synthetic_qwen35moe(8080u, false));
 		GgufFile g;
@@ -2774,102 +2774,151 @@ static void test_auto_placement_and_invalidation()
 		big_cfg.layer_kinds.assign(16u, LayerKind::FullAttention);
 		big_cfg.n_experts      = 16u;
 
-		/* Forward (Hip -> Metal) vs Reverse (Metal -> Hip) under ample budget: 35% BW share on HIP */
+		auto solve_fit_impl = [&](const EngineOptions &opt, bool live,
+		                          uint32_t *out_pool) -> FitPlan {
+			ModelFootprint fp;
+			inspect_model_footprint_store(g, big_cfg, opt.kv_type_k, opt.kv_type_v, fp,
+			                              opt.state_format);
+			FitRequest req;
+			std::string rerr;
+			if (build_engine_fit_request(opt, g, big_cfg, req, &rerr) != 0)
+				return FitPlan{};
+			HardwareProfile hw;
+			hw.hip_available = true;
+			hw.hip_vram_total_bytes = 32ull * 1024ull * 1024ull * 1024ull;
+			hw.hip_vram_free_bytes = hw.hip_vram_total_bytes;
+			hw.metal_working_set_bytes = 512ull * 1024ull * 1024ull * 1024ull;
+			hw.host_ram_bytes = 512ull * 1024ull * 1024ull * 1024ull;
+			return live ? plan_live_explicit_fit(fp, hw, req, out_pool)
+			            : plan_model_fit(fp, hw, req);
+		};
+		auto solve_fit = [&](const EngineOptions &opt) -> FitPlan {
+			return solve_fit_impl(opt, false, nullptr);
+		};
+		auto solve_live_fit = [&](const EngineOptions &opt,
+		                          uint32_t *out_pool = nullptr) -> FitPlan {
+			return solve_fit_impl(opt, true, out_pool);
+		};
+		auto worker_count = [&](const FitPlan &p) -> uint32_t {
+			if (!p.fits)
+				return 0u;
+			return static_cast<uint32_t>(std::lround(
+				static_cast<double>(p.expert_ratio) * big_cfg.n_experts));
+		};
+
+		/* Forward (Hip -> Metal) vs Reverse (Metal -> Hip) under ample uncalibrated budget: 35% BW share on HIP */
 		EngineOptions opt_fwd;
-		opt_fwd.first_gpu          = GpuChoice::Hip;
-		opt_fwd.second_gpu         = GpuChoice::Metal;
+		opt_fwd.mode = ExecMode::LayerSplit;
+		opt_fwd.first_gpu = GpuChoice::Hip;
+		opt_fwd.second_gpu = GpuChoice::Metal;
 		opt_fwd.hip_vram_budget_gb = 28.0f;
-		opt_fwd.context_len        = 512u;
-		const uint32_t sp_fwd = resolve_split_layer(g, big_cfg, opt_fwd);
-		if (sp_fwd != 6u) /* round(0.35 * 16) = 6 */
-			fail("resolve_split_layer fwd ample expected 6, got " + std::to_string(sp_fwd));
+		opt_fwd.context_len = 512u;
+		const FitPlan p_fwd = solve_fit(opt_fwd);
+		const uint32_t sp_fwd = p_fwd.split_layer;
+		if (!p_fwd.fits || sp_fwd != 6u) /* round(0.35 * 16) = 6 */
+			fail("plan_model_fit layer-split fwd ample expected 6, got " +
+			     std::to_string(sp_fwd));
 
 		EngineOptions opt_rev = opt_fwd;
 		opt_rev.first_gpu  = GpuChoice::Metal;
 		opt_rev.second_gpu = GpuChoice::Hip;
-		const uint32_t sp_rev = resolve_split_layer(g, big_cfg, opt_rev);
-		if (sp_rev != 10u) /* 16 - 6 = 10 tail layers on HIP */
-			fail("resolve_split_layer rev ample expected 10, got " + std::to_string(sp_rev));
+		const FitPlan p_rev = solve_fit(opt_rev);
+		const uint32_t sp_rev = p_rev.split_layer;
+		if (!p_rev.fits || sp_rev != 10u) /* 16 - 6 = 10 tail layers on HIP */
+			fail("plan_model_fit layer-split rev ample expected 10, got " +
+			     std::to_string(sp_rev));
 
 		/* Tight budget with huge KV context_len: state VRAM must shrink HIP's layer count in BOTH directions */
 		EngineOptions opt_tight_fwd = opt_fwd;
 		opt_tight_fwd.hip_vram_budget_gb = 1.0f; /* 0.9 GB budget; each FullAttn layer KV @ 32768 = 512 MB! */
 		opt_tight_fwd.context_len        = 32768u;
-		const uint32_t sp_tight_fwd = resolve_split_layer(g, big_cfg, opt_tight_fwd);
-		if (sp_tight_fwd >= sp_fwd)
-			fail("resolve_split_layer fwd tight KV budget did not shrink HIP layers: " +
+		const FitPlan p_tight_fwd = solve_fit(opt_tight_fwd);
+		const uint32_t sp_tight_fwd = p_tight_fwd.split_layer;
+		if (!p_tight_fwd.fits || sp_tight_fwd >= sp_fwd)
+			fail("plan_model_fit layer-split fwd tight KV budget did not shrink HIP "
+			     "layers: " +
 			     std::to_string(sp_tight_fwd));
 
 		EngineOptions opt_tight_rev = opt_tight_fwd;
 		opt_tight_rev.first_gpu  = GpuChoice::Metal;
 		opt_tight_rev.second_gpu = GpuChoice::Hip;
-		const uint32_t sp_tight_rev = resolve_split_layer(g, big_cfg, opt_tight_rev);
-		if (sp_tight_rev <= sp_rev)
-			fail("resolve_split_layer rev tight KV budget did not shrink HIP tail layers: " +
+		const FitPlan p_tight_rev = solve_fit(opt_tight_rev);
+		const uint32_t sp_tight_rev = p_tight_rev.split_layer;
+		if (!p_tight_rev.fits || sp_tight_rev <= sp_rev)
+			fail("plan_model_fit layer-split rev tight KV budget did not shrink HIP "
+			     "tail layers: " +
 			     std::to_string(sp_tight_rev));
 
-		/* resolve_hip_experts: reverse placement (Hip trunk + Metal worker) under tight KV budget must offload more experts */
+		/* ExpertSplit: Metal->Hip ample keeps uncalibrated 35% default; Hip->Metal rejects impossible trunk KV & scales under tight budget */
 		EngineOptions exp_fwd;
-		exp_fwd.first_gpu          = GpuChoice::Metal;
-		exp_fwd.second_gpu         = GpuChoice::Hip;
+		exp_fwd.mode = ExecMode::ExpertSplit;
+		exp_fwd.first_gpu = GpuChoice::Metal;
+		exp_fwd.second_gpu = GpuChoice::Hip;
 		exp_fwd.hip_vram_budget_gb = 28.0f;
-		exp_fwd.context_len        = 512u;
-		const uint32_t w_ample = resolve_hip_experts(g, big_cfg, exp_fwd);
+		exp_fwd.context_len = 512u;
+		const uint32_t w_ample = worker_count(solve_fit(exp_fwd));
 		if (w_ample != 6u) /* round(0.35 * 16) = 6 */
-			fail("resolve_hip_experts ample expected 6, got " + std::to_string(w_ample));
+			fail("plan_model_fit expert-split ample expected 6, got " +
+			     std::to_string(w_ample));
 
 		EngineOptions exp_rev_tight = exp_fwd;
 		exp_rev_tight.first_gpu          = GpuChoice::Hip;
 		exp_rev_tight.second_gpu         = GpuChoice::Metal;
 		exp_rev_tight.hip_vram_budget_gb = 1.0f;
 		exp_rev_tight.context_len        = 32768u; /* 16 layers * 512 MB KV >> 0.9 GB trunk budget */
-		const uint32_t w_rev_tight = resolve_hip_experts(g, big_cfg, exp_rev_tight);
-		if (w_rev_tight != big_cfg.n_experts - 1u)
-			fail("resolve_hip_experts rev tight budget expected max offload (" +
-			     std::to_string(big_cfg.n_experts - 1u) + "), got " + std::to_string(w_rev_tight));
+		if (solve_fit(exp_rev_tight).fits)
+			fail("plan_model_fit expert-split expected impossible trunk KV to reject");
 
-		std::printf("[PASS] resolve_split_layer/resolve_hip_experts (fwd=%u/%u rev=%u/%u exp_rev_tight=%u)\n",
-			    sp_fwd, sp_tight_fwd, sp_rev, sp_tight_rev, w_rev_tight);
+		std::printf("[PASS] plan_model_fit layer/expert split (fwd=%u/%u rev=%u/%u "
+		            "w_ample=%u)\n",
+		            sp_fwd, sp_tight_fwd, sp_rev, sp_tight_rev, w_ample);
 
 		/* Multi-slot VRAM scaling (max_batch_size = 1 vs 4 vs 8) */
 		EngineOptions ms_fwd = opt_fwd;
 		ms_fwd.hip_vram_budget_gb = 3.0f; /* 2.70 GB budget; 1-slot KV @ 8192 = 128 MiB/layer */
 		ms_fwd.context_len        = 8192u;
 		ms_fwd.max_batch_size     = 1u;
-		const uint32_t sp_b1 = resolve_split_layer(g, big_cfg, ms_fwd);
+		const uint32_t sp_b1 = solve_fit(ms_fwd).split_layer;
 		ms_fwd.max_batch_size = 4u;
-		const uint32_t sp_b4 = resolve_split_layer(g, big_cfg, ms_fwd);
+		const uint32_t sp_b4 = solve_fit(ms_fwd).split_layer;
 		ms_fwd.max_batch_size = 8u;
-		const uint32_t sp_b8 = resolve_split_layer(g, big_cfg, ms_fwd);
+		const uint32_t sp_b8 = solve_fit(ms_fwd).split_layer;
 		if (!(sp_b1 == 6u && sp_b4 < sp_b1 && sp_b8 < sp_b4)) {
-			fail("resolve_split_layer fwd multi-slot scaling expected 6 > sp_b4 > sp_b8, got " +
-			     std::to_string(sp_b1) + "/" + std::to_string(sp_b4) + "/" + std::to_string(sp_b8));
+			fail("plan_model_fit fwd multi-slot scaling expected 6 > sp_b4 > sp_b8, "
+			     "got " +
+			     std::to_string(sp_b1) + "/" + std::to_string(sp_b4) + "/" +
+			     std::to_string(sp_b8));
 		}
 
-		/* PrefillDecode now honors max_batch_size (multi-slot decode pool) */
+		/* PrefillDecode honors max_batch_size (fits 1-slot, rejects 8-slot in 3 GB budget) */
 		EngineOptions ms_pd = ms_fwd;
 		ms_pd.mode           = ExecMode::PrefillDecode;
+		ms_pd.prefill_gpu = GpuChoice::Metal;
+		ms_pd.decode_gpu = GpuChoice::Hip;
+		ms_pd.max_batch_size = 1u;
+		const bool pd_fits_1 = solve_fit(ms_pd).fits;
 		ms_pd.max_batch_size = 8u;
-		const uint32_t sp_pd = resolve_split_layer(g, big_cfg, ms_pd);
-		if (sp_pd != sp_b8)
-			fail("resolve_split_layer PrefillDecode should honor max_batch_size, got " +
-			     std::to_string(sp_pd));
+		const bool pd_fits_8 = solve_fit(ms_pd).fits;
+		if (!(pd_fits_1 && !pd_fits_8))
+			fail("PrefillDecode should fit 1 slot and reject 8 slots in 3 GB budget");
 
-		/* resolve_prefill_accel_split_layer: respects budget cap and rejects impossible budget */
+		/* PrefillAccel: respects budget cap and rejects impossible budget */
 		EngineOptions pa_opt = ms_fwd;
 		pa_opt.mode = ExecMode::PrefillAccel;
+		pa_opt.prefill_gpu = GpuChoice::Metal;
+		pa_opt.decode_gpu = GpuChoice::Cpu;
 		pa_opt.split_layer = 0u;
-		const uint32_t k_big = resolve_prefill_accel_split_layer(
-			g, big_cfg, pa_opt, 100ull * 1024 * 1024 * 1024);
-		const uint32_t k_small = resolve_prefill_accel_split_layer(g, big_cfg, pa_opt,
-		                                                           1024ull * 1024 * 1024);
-		const uint32_t k_zero =
-			resolve_prefill_accel_split_layer(g, big_cfg, pa_opt, 1024ull);
+		pa_opt.metal_vram_budget_gb = 100.0f;
+		const uint32_t k_big = solve_fit(pa_opt).split_layer;
+		pa_opt.metal_vram_budget_gb = 1.0f;
+		const uint32_t k_small = solve_fit(pa_opt).split_layer;
+		pa_opt.metal_vram_budget_gb = 0.001f;
+		const FitPlan p_zero = solve_fit(pa_opt);
 		if (!(k_big == big_cfg.n_layers - 1u && k_small > 0u && k_small < k_big &&
-		      k_zero == 0u)) {
-			fail("resolve_prefill_accel_split_layer scaling mismatch: big=" +
+		      !p_zero.fits)) {
+			fail("plan_model_fit prefill-accel scaling mismatch: big=" +
 			     std::to_string(k_big) + " small=" + std::to_string(k_small) +
-			     " tiny=" + std::to_string(k_zero));
+			     " tiny_fits=" + std::to_string(p_zero.fits ? 1 : 0));
 		}
 
 		/* Reverse direction (Metal -> Hip): higher batch_size shrinks tail layers on HIP */
@@ -2877,33 +2926,79 @@ static void test_auto_placement_and_invalidation()
 		ms_rev.first_gpu  = GpuChoice::Metal;
 		ms_rev.second_gpu = GpuChoice::Hip;
 		ms_rev.max_batch_size = 1u;
-		const uint32_t rev_b1 = resolve_split_layer(g, big_cfg, ms_rev);
+		const uint32_t rev_b1 = solve_fit(ms_rev).split_layer;
 		ms_rev.max_batch_size = 4u;
-		const uint32_t rev_b4 = resolve_split_layer(g, big_cfg, ms_rev);
+		const uint32_t rev_b4 = solve_fit(ms_rev).split_layer;
 		ms_rev.max_batch_size = 8u;
-		const uint32_t rev_b8 = resolve_split_layer(g, big_cfg, ms_rev);
+		const uint32_t rev_b8 = solve_fit(ms_rev).split_layer;
 		if (!(rev_b1 == 10u && rev_b4 > rev_b1 && rev_b8 > rev_b4)) {
-			fail("resolve_split_layer rev multi-slot scaling expected 10 < rev_b4 < rev_b8, got " +
-			     std::to_string(rev_b1) + "/" + std::to_string(rev_b4) + "/" + std::to_string(rev_b8));
+			fail("plan_model_fit rev multi-slot scaling expected 10 < rev_b4 < rev_b8, "
+			     "got " +
+			     std::to_string(rev_b1) + "/" + std::to_string(rev_b4) + "/" +
+			     std::to_string(rev_b8));
 		}
 
-		/* resolve_hip_experts (Hip trunk + Metal worker): higher batch_size offloads more experts */
+		/* ExpertSplit (Hip trunk + Metal worker): strict plan_model_fit rejects 4x8192 (8 GiB > 2.7 GB),
+		 * while live explicit fit reduces the auto KV pool and succeeds instead of returning -ENOMEM. */
 		EngineOptions ms_exp = exp_rev_tight;
 		ms_exp.hip_vram_budget_gb = 3.0f;
-		ms_exp.context_len        = 8192u;
-		ms_exp.max_batch_size     = 1u;
-		const uint32_t exp_b1 = resolve_hip_experts(g, big_cfg, ms_exp);
+		ms_exp.context_len = 8192u;
+		ms_exp.max_batch_size = 1u;
+		const uint32_t exp_b1 = worker_count(solve_fit(ms_exp));
 		ms_exp.max_batch_size = 4u;
-		const uint32_t exp_b4 = resolve_hip_experts(g, big_cfg, ms_exp);
-		ms_exp.max_batch_size = 8u;
-		const uint32_t exp_b8 = resolve_hip_experts(g, big_cfg, ms_exp);
-		if (!(exp_b1 == 6u && exp_b4 > exp_b1 && exp_b8 >= exp_b4)) {
-			fail("resolve_hip_experts multi-slot scaling expected 6 < exp_b4 <= exp_b8, got " +
-			     std::to_string(exp_b1) + "/" + std::to_string(exp_b4) + "/" + std::to_string(exp_b8));
+		const FitPlan exp_p4 = solve_fit(ms_exp);
+		const uint32_t exp_b4 = worker_count(exp_p4);
+		if (!(exp_b1 == 6u && !exp_p4.fits && exp_b4 == 0u)) {
+			/* At 4 slots @ 8192 ctx across 16 layers, KV alone is 8 GiB > 2.7 GB trunk budget; verify boundary. */
+			fail("plan_model_fit expert-split multi-slot mismatch: b1=" +
+			     std::to_string(exp_b1) +
+			     " b4_fits=" + std::to_string(exp_p4.fits ? 1 : 0));
+		}
+		uint32_t live_pool_4 = 0u;
+		const FitPlan live_p4 = solve_live_fit(ms_exp, &live_pool_4);
+		if (!live_p4.fits || live_pool_4 < 8192u || live_pool_4 >= 4u * 8192u) {
+			fail("plan_live_explicit_fit expert-split should succeed with reduced auto "
+			     "KV pool: fits=" +
+			     std::to_string(live_p4.fits ? 1 : 0) +
+			     " pool=" + std::to_string(live_pool_4));
 		}
 
-		std::printf("[PASS] multi-slot VRAM scaling (fwd=%u/%u/%u rev=%u/%u/%u exp=%u/%u/%u)\n",
-			    sp_b1, sp_b4, sp_b8, rev_b1, rev_b4, rev_b8, exp_b1, exp_b4, exp_b8);
+		/* Live explicit LayerSplit & PrefillAccel also succeed when 1-slot/reduced pool fits but slots * ctx does not. */
+		{
+			EngineOptions ls_tight = opt_fwd;
+			ls_tight.hip_vram_budget_gb =
+				1.0f; /* 0.90 GB usable: 1 layer 1-slot @ 16384 = 256 MiB fits, 4-slot = 1 GiB/layer fails */
+			ls_tight.context_len = 16384u;
+			ls_tight.max_batch_size = 4u;
+			if (solve_fit(ls_tight).fits)
+				fail("plan_model_fit tight layer-split expected full 4x16k to "
+				     "reject");
+			uint32_t ls_pool = 0u;
+			const FitPlan ls_live = solve_live_fit(ls_tight, &ls_pool);
+			if (!ls_live.fits || ls_pool < 16384u || ls_pool >= 4u * 16384u)
+				fail("plan_live_explicit_fit layer-split expected reduced pool "
+				     "fit");
+
+			EngineOptions pa_tight = ls_tight;
+			pa_tight.mode = ExecMode::PrefillAccel;
+			pa_tight.prefill_gpu = GpuChoice::Metal;
+			pa_tight.decode_gpu = GpuChoice::Hip;
+			pa_tight.hip_vram_budget_gb = 3.0f;
+			pa_tight.context_len = 8192u;
+			pa_tight.max_batch_size = 4u;
+			if (solve_fit(pa_tight).fits)
+				fail("plan_model_fit tight prefill-accel expected full 4x8k decode "
+				     "to reject");
+			uint32_t pa_pool = 0u;
+			const FitPlan pa_live = solve_live_fit(pa_tight, &pa_pool);
+			if (!pa_live.fits || pa_pool < 8192u || pa_pool >= 4u * 8192u)
+				fail("plan_live_explicit_fit prefill-accel expected reduced pool "
+				     "fit");
+		}
+
+		std::printf("[PASS] multi-slot VRAM scaling (fwd=%u/%u/%u rev=%u/%u/%u exp=%u "
+		            "live_pool=%u)\n",
+		            sp_b1, sp_b4, sp_b8, rev_b1, rev_b4, rev_b8, exp_b1, live_pool_4);
 
 		/* Stage 2b.4: paged F16 / Q8_0 / Q4_0 + --kv-pool-tokens auto-placement sanity */
 		{
@@ -2914,15 +3009,15 @@ static void test_auto_placement_and_invalidation()
 
 			kv_opt.kv_type_k = KvCacheType::F16;
 			kv_opt.kv_type_v = KvCacheType::F16;
-			const uint32_t sp_f16 = resolve_split_layer(g, big_cfg, kv_opt);
+			const uint32_t sp_f16 = solve_fit(kv_opt).split_layer;
 
 			kv_opt.kv_type_k = KvCacheType::Q8_0;
 			kv_opt.kv_type_v = KvCacheType::Q8_0;
-			const uint32_t sp_q8 = resolve_split_layer(g, big_cfg, kv_opt);
+			const uint32_t sp_q8 = solve_fit(kv_opt).split_layer;
 
 			kv_opt.kv_type_k = KvCacheType::Q4_0;
 			kv_opt.kv_type_v = KvCacheType::Q4_0;
-			const uint32_t sp_q4 = resolve_split_layer(g, big_cfg, kv_opt);
+			const uint32_t sp_q4 = solve_fit(kv_opt).split_layer;
 
 			if (!(sp_f16 < sp_q8 && sp_q8 < sp_q4)) {
 				fail("paged KV quantization auto-placement expected sp_f16 < sp_q8 < sp_q4, got " +
@@ -2937,7 +3032,7 @@ static void test_auto_placement_and_invalidation()
 			kv_capped.kv_type_k          = KvCacheType::F16;
 			kv_capped.kv_type_v          = KvCacheType::F16;
 			kv_capped.kv_pool_tokens     = 8192u; /* cap pool to 1x ctx instead of 8x */
-			const uint32_t sp_cap = resolve_split_layer(g, big_cfg, kv_capped);
+			const uint32_t sp_cap = solve_fit(kv_capped).split_layer;
 			if (sp_cap <= sp_f16) {
 				fail("explicit tight kv_pool_tokens should fit more HIP layers than full 8x F16: " +
 				     std::to_string(sp_cap) + " vs " + std::to_string(sp_f16));
@@ -3013,6 +3108,48 @@ static void test_auto_placement_and_invalidation()
 
 			std::printf("[PASS] stage2b4 CLI & paged quant auto-placement (f16=%u q8=%u q4=%u cap=%u)\n",
 				    sp_f16, sp_q8, sp_q4, sp_cap);
+		}
+
+		/* Explicit --mode layer-split with split_layer = 0: DualGpuEngine::init matches plan_model_fit */
+		{
+			EngineOptions ls_opt{};
+			ls_opt.model_path = sf.path;
+			ls_opt.auto_mode = false;
+			ls_opt.mode = ExecMode::LayerSplit;
+			ls_opt.first_gpu = GpuChoice::Cpu;
+			ls_opt.second_gpu = GpuChoice::Cpu;
+			ls_opt.split_layer = 0u;
+			ls_opt.context_len = 512u;
+			ls_opt.max_batch_size = 1u;
+			ModelFootprint ls_fp{};
+			inspect_model_footprint_store(g, cfg, ls_opt.kv_type_k, ls_opt.kv_type_v,
+			                              ls_fp, ls_opt.state_format);
+			FitRequest ls_req{};
+			std::string ls_err;
+			if (build_engine_fit_request(ls_opt, g, cfg, ls_req, &ls_err) != 0)
+				fail("build_engine_fit_request failed for layer-split parity: " +
+				     ls_err);
+			HardwareProfile ls_hw = detect_host_hardware_profile(false, 0u, 0u, 0u, 0u);
+			const FitPlan ls_plan = plan_model_fit(ls_fp, ls_hw, ls_req);
+			if (!ls_plan.fits || ls_plan.split_layer == 0u ||
+			    ls_plan.split_layer >= cfg.n_layers)
+				fail("plan_model_fit failed to resolve split_layer for explicit "
+				     "LayerSplit");
+			DualGpuEngine ls_eng;
+			if (ls_eng.init(ls_opt, &ls_err) != 0)
+				fail("DualGpuEngine::init failed for explicit LayerSplit "
+				     "split_layer=0: " +
+				     ls_err);
+			if (ls_eng.resolved_split_layer() != ls_plan.split_layer) {
+				fail("DualGpuEngine::init split_layer (" +
+				     std::to_string(ls_eng.resolved_split_layer()) +
+				     ") != plan_model_fit (" + std::to_string(ls_plan.split_layer) +
+				     ")");
+			}
+			ls_eng.shutdown();
+			std::printf("[PASS] explicit layer-split split_layer=0 parity "
+			            "(split_layer=%u)\n",
+			            ls_plan.split_layer);
 		}
 	}
 

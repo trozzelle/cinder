@@ -7,6 +7,7 @@
  */
 
 #include "cli/cinder_scope.h"
+#include "scope_router.h"
 #include "scope_store.h"
 #include "json.h"
 #include "scope_lens.h"
@@ -171,12 +172,11 @@ void test_http_get_loopback()
 			char buf[1024];
 			ssize_t rn = ::recv(cfd, buf, sizeof(buf), 0);
 			(void)rn;
-			const char *resp =
-				"HTTP/1.1 200 OK\r\n"
-				"Content-Type: application/json\r\n"
-				"Content-Length: 15\r\n"
-				"Connection: close\r\n\r\n"
-				"{\"ok\":true,\"n\":1}";
+			const char *resp = "HTTP/1.1 200 OK\r\n"
+					   "Content-Type: application/json\r\n"
+					   "Content-Length: 17\r\n"
+					   "Connection: close\r\n\r\n"
+					   "{\"ok\":true,\"n\":1}";
 			ssize_t wn = ::send(cfd, resp, std::strlen(resp), 0);
 			(void)wn;
 			::close(cfd);
@@ -1205,6 +1205,7 @@ void test_cmd_scope_concept_end_to_end()
 	/* Offline ScopeStore fallback when server unreachable and no explicit --url */
 	::setenv("CINDER_SCOPE_DIR", tmp.path().c_str(), 1);
 	::setenv("CINDER_URL", base_url.c_str(), 1); /* closed port now */
+	std::string expected_local_json;
 	{
 		cinder::scope::ScopeStore st;
 		std::string serr;
@@ -1214,14 +1215,26 @@ void test_cmd_scope_concept_end_to_end()
 		rec.checkpoint_id = "local-qwen";
 		rec.n_layers = 2u;
 		rec.d_model = 4u;
+		rec.steer_enabled = true;
 		assert(st.upsert_model(rec, &serr) == 0);
 		std::map<std::string, cinder::scope::ScopeTensor> vecs;
 		cinder::scope::ScopeTensor t;
 		t.shape = {4u};
 		t.data.assign(4u, 0.25f);
 		vecs["layer_0"] = t;
-		assert(st.save_concept_artifacts("local-qwen", "clarity", vecs,
-						 R"({"description":"clear prose"})", "", &serr) == 0);
+		assert(st.save_concept_artifacts(
+			       "local-qwen", "clarity", vecs,
+			       R"({"title":"Clarity","description":"clear prose","reader":{"layer":1},"texts":"t1"})",
+			       "", &serr) == 0);
+		assert(st.save_concept_calibration(
+			       "local-qwen", "clarity",
+			       R"({"version":4,"layer":1,"turns":2,"default_dose":0.5})", "",
+			       &serr) == 0);
+
+		bool missing_norms = false;
+		auto summaries = st.list_concepts("local-qwen", &missing_norms);
+		expected_local_json = cinder::scope::format_scope_concepts_json(
+			"local-qwen", true, missing_norms, summaries);
 	}
 	{
 		ScopeConceptArgs a;
@@ -1231,6 +1244,9 @@ void test_cmd_scope_concept_end_to_end()
 		ScopedStdoutCapture cap(tmp.path() / "out_local.txt");
 		assert(cmd_scope_concept(paths, a) == 0);
 		std::string s = cap.finish();
+		while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
+			s.pop_back();
+		assert(s == expected_local_json);
 		cinder::JsonValue j;
 		assert(cinder::json_parse(s, j) == 0);
 		assert(j["concepts"].as_array().size() == 1u);

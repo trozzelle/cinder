@@ -27,6 +27,7 @@ namespace cinder
 struct FitPlan;
 struct FitRequest;
 struct HardwareProfile;
+struct ModelFootprint;
 
 enum class IsqScheme : uint8_t {
 	None = 0,  /* Pass-through (no load-time quantization) */
@@ -181,18 +182,28 @@ private:
 std::unique_ptr<ModelStore> wrap_model_store_isq(std::unique_ptr<ModelStore> inner,
                                                  const IsqOptions &opts);
 
+struct AutoIsqExtraFootprint {
+	uint64_t external_mmproj_bytes = 0u;        /* replaces embedded vision when > 0 */
+	const ModelFootprint *lora_delta = nullptr; /* optional per-layer + trunk LoRA bytes */
+	std::function<FitRequest(const ModelFootprint &)>
+		build_request; /* optional caller FitRequest builder */
+};
+
 /*
  * Zero-GPU auto-ISQ resolver: evaluates candidate schemes [None, Q8_0, Mlx4, Q4_0]
- * against `hw` and `req` via inspect_model_footprint_store() + plan_model_fit()
- * and selects the highest-precision scheme that fits. Short-circuits to None when
- * the checkpoint has zero eligible unquantized tensors or already fits unquantized.
+ * against `hw` and `base_req` (or `extras->build_request`) via inspect_model_footprint_store()
+ * + plan_model_fit() and selects the highest-precision scheme that fits. Short-circuits to
+ * None when the checkpoint has zero eligible unquantized tensors or already fits unquantized.
+ * Optional `out_fp` receives the pre-extras base ModelFootprint for the selected scheme.
  */
 int resolve_auto_isq_scheme(const ModelStore &raw_store, const ModelConfig &cfg,
-                            const HardwareProfile &hw, const FitRequest &req,
+                            const HardwareProfile &hw, const FitRequest &base_req,
                             const IsqOptions &base_opts, IsqScheme &out_scheme,
                             FitPlan *out_plan = nullptr,
                             RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32,
-                            uint64_t extra_vision_bytes = 0u);
+                            uint64_t extra_vision_bytes = 0u,
+                            const AutoIsqExtraFootprint *extras = nullptr,
+                            ModelFootprint *out_fp = nullptr);
 
 } /* namespace cinder */
 

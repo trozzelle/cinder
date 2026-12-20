@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -23,6 +24,10 @@
 
 namespace cinder
 {
+
+class MetalRuntime;
+class HipRuntime;
+struct HipRuntimeConfig;
 
 struct AudioVlmClippedLinear {
 	uint32_t out_dim = 0u;
@@ -131,12 +136,14 @@ public:
 	 * `out.embeddings` (`[out.n_tokens, cfg.out_hidden_size]` FP32).
 	 */
 	virtual int encode(const float *pcm_16k, size_t n_samples, AudioVlmOutput &out,
-	                   std::string *err = nullptr) = 0;
+	                   std::string *err = nullptr, std::function<void()> on_heartbeat = {}) = 0;
 };
 
 std::unique_ptr<AudioVlmBackend> create_cpu_audio_vlm_backend();
-std::unique_ptr<AudioVlmBackend> create_metal_audio_vlm_backend();
-std::unique_ptr<AudioVlmBackend> create_hip_audio_vlm_backend();
+std::unique_ptr<AudioVlmBackend> create_metal_audio_vlm_backend(MetalRuntime *shared_rt = nullptr);
+std::unique_ptr<AudioVlmBackend>
+create_hip_audio_vlm_backend(HipRuntime *shared_rt = nullptr,
+                             const HipRuntimeConfig *rt_cfg = nullptr);
 
 } /* namespace cinder */
 

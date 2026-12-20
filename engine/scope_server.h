@@ -10,6 +10,7 @@
 #include "scope_live.h"
 #include "scope_jobs.h"
 #include "scope_lens.h"
+#include "scope_router.h"
 #include "scope_types.h"
 
 #include <atomic>
@@ -48,16 +49,6 @@ struct ScopeRequestHeaders {
 	std::string edit;
 };
 
-struct ScopeStatusSnapshot {
-	std::string version = "0.1.0";
-	std::string model_name;
-	uint64_t    active_requests = 0u;
-	bool        reasoning = false;
-	std::string thinking_format; /* "qwen", "deepseek", or empty for null */
-	bool        ready = true;
-};
-
-std::unordered_map<std::string, std::string> parse_query_params(std::string_view query);
 bool                                         is_loopback_peer_addr(const struct sockaddr *sa, socklen_t len);
 bool                                         is_loopback_peer(int fd);
 bool                                         is_loopback_host_header(std::string_view host);
@@ -149,41 +140,10 @@ public:
 	ScopeLiveHub &hub() { return hub_; }
 
 private:
-	struct BoundSnapshot {
-		DualGpuEngine              *engine       = nullptr;
-		std::string                 model_name;
-		uint32_t                    n_layers     = 0u;
-		uint32_t                    d_model      = 0u;
-		uint32_t                    n_experts    = 0u;
-		uint32_t                    top_k        = 0u;
-		uint32_t                    n_moe_layers = 0u;
-		uint32_t                    hc_mult      = 1u;
-		bool                        has_ple      = false;
-		uint32_t                    ple_ngram_size = 0u;
-		std::vector<LensStepSpec>   lens_steps;
-		int32_t                     active_lens_step = 0;
-		std::string                 active_lens_name = "logit";
-		std::shared_ptr<ScopeStore> store;
-		ExclusiveRunner             exclusive_runner;
-	};
-
-	BoundSnapshot snapshot_bound() const;
-	void          reload_active_jlens(const std::string &target_model,
-	                                  bool               activate_best_if_logit,
-	                                  std::string       *warning_out    = nullptr,
-	                                  const std::string &preferred_lens = "");
-	struct LookupRun {
-		std::string             trace_id;
-		std::string             rid;
-		std::string             ask_id;
-		std::atomic<bool>       cancel_flag{false};
-		std::mutex              mu;
-		std::condition_variable cv;
-		bool                    done        = false;
-		int                     http_status = 200;
-		std::string             body;
-	};
-
+	ScopeRouterBoundState snapshot_bound() const;
+	void reload_active_jlens(const std::string &target_model, bool activate_best_if_logit,
+	                         std::string *warning_out = nullptr,
+	                         const std::string &preferred_lens = "");
 	void cancel_all_lookups();
 
 	ScopeLiveHub                hub_;
@@ -207,8 +167,7 @@ private:
 	std::string                 active_lens_name_ = "logit";
 	std::shared_ptr<ScopeStore> store_;
 	ExclusiveRunner             exclusive_runner_;
-	std::mutex                  lookup_mu_;
-	std::unordered_map<std::string, std::shared_ptr<LookupRun>> active_lookups_;
+	ScopeLookupState lookup_state_;
 	std::atomic<bool>           shutdown_requested_{false};
 	ScopeJobManager             job_manager_;
 };

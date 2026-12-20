@@ -1103,6 +1103,12 @@ void test_model_weight_manifest_with_fake_store()
 	      exp_mf.layers[0].moe.exp_start == 1u && exp_mf.layers[0].moe.exp_end == 3u,
 	      "experts_only bounds & null router");
 
+	/* Reversed raw expert interval [5, 4) with n_experts = 4 must fail BEFORE clamping to [4, 4). */
+	WeightLoadPlan rev_oob_plan{0u, 1u, false, false, ExpertSlice{5u, 4u, true, false}};
+	ModelWeightManifest rev_oob_mf{};
+	CHECK(resolve_model_weights(st, cfg, rev_oob_plan, rev_oob_mf) == -EINVAL,
+	      "out-of-range reversed expert interval [5, 4) must return -EINVAL before clamping");
+
 	/* Error contracts: bad attention bias length (-EINVAL) and missing required tensor (-ENOENT) */
 	st.add_f32("blk.0.attn_k.bias", {7u}); /* wrong: expected 8 */
 	CHECK(resolve_model_weights(st, cfg, plan, mf) == -EINVAL,

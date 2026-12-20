@@ -413,9 +413,9 @@ void test_cli_and_model_fit()
 	req.mode_explicit = true;
 	req.explicit_mode = cinder::FitExecMode::Speculative;
 	req.has_first_gpu = true;
-	req.first_gpu = cinder::FitGpuChoice::Metal;
+	req.first_gpu = cinder::GpuChoice::Metal;
 	req.has_second_gpu = true;
-	req.second_gpu = cinder::FitGpuChoice::Metal;
+	req.second_gpu = cinder::GpuChoice::Metal;
 	req.requested_context_len = 0u;
 	req.max_batch_size = 1u;
 	req.spec_draft_sized = true;

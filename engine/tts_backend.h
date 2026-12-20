@@ -13,6 +13,7 @@
 #include "tts_config.h"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -20,6 +21,10 @@
 
 namespace cinder
 {
+
+class MetalRuntime;
+class HipRuntime;
+struct HipRuntimeConfig;
 
 struct TtsLinearF32 {
 	uint32_t out_dim = 0u;
@@ -254,10 +259,12 @@ public:
 	virtual ~TtsBackend() = default;
 
 	virtual const char *name() const = 0;
+	virtual size_t memory_bytes() const = 0;
 
 	/* Load weights and allocate reusable KV caches and scratch buffers. */
 	virtual int init(const ModelStore &store, const Qwen3TtsConfig &cfg,
 	                 std::string *err = nullptr) = 0;
+	virtual void unload() = 0;
 
 	/* Reset the 28-layer Talker KV cache between utterances. */
 	virtual void reset_talker_kv() = 0;
@@ -339,8 +346,9 @@ public:
 };
 
 std::unique_ptr<TtsBackend> create_cpu_tts_backend();
-std::unique_ptr<TtsBackend> create_metal_tts_backend();
-std::unique_ptr<TtsBackend> create_hip_tts_backend();
+std::unique_ptr<TtsBackend> create_metal_tts_backend(MetalRuntime *shared_rt = nullptr);
+std::unique_ptr<TtsBackend> create_hip_tts_backend(HipRuntime *shared_rt = nullptr,
+                                                   const HipRuntimeConfig *rt_cfg = nullptr);
 
 } /* namespace cinder */
 

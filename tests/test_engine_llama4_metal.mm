@@ -909,8 +909,10 @@ void test_llama4_metal_feature_isolation_and_mistral3()
 		sc.n_decode = 1u;
 		sc.path = MatmulPath::Auto;
 
-		cpu->set_scope_context(&plan, &cap_cpu);
-		metal->set_scope_context(&plan, &cap_mtl);
+		CHECK(cpu->scope_capability() != nullptr && metal->scope_capability() != nullptr,
+		      "ScopeCapability expected");
+		cpu->scope_capability()->set_scope_context(&plan, &cap_cpu);
+		metal->scope_capability()->set_scope_context(&plan, &cap_mtl);
 		std::vector<float> o_cpu, o_mtl;
 		CHECK(run_scenario(*cpu, *store, cfg, sc, o_cpu) &&
 		              run_scenario(*metal, *store, cfg, sc, o_mtl),

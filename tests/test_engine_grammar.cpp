@@ -14,6 +14,7 @@
  *     CINDER_GRAMMAR_BENCH_TOKENIZER=<Hugging Face tokenizer directory>)
  */
 #include "grammar.h"
+#include "grammar_utf8.h"
 #include "json.h"
 #include "tokenizer.h"
 #include "tool_call.h"
@@ -4984,6 +4985,93 @@ void test_expanded_tool_call_review_regressions()
 	std::printf("[PASS] expanded_tool_call_review_regressions\n");
 }
 
+void test_grammar_utf8_boundaries()
+{
+	using grammar_utf8::CpRange;
+	using grammar_utf8::CpSet;
+	using grammar_utf8::emit_utf8_cp_ranges;
+	using grammar_utf8::negate_cp_set;
+	using grammar_utf8::normalize_cp_set;
+
+	/* Direct unit checks on normalize_cp_set, negate_cp_set, emit_utf8_cp_ranges. */
+	{
+		CpSet s = {{0x007Fu, 0x0080u},
+		           {0x07FFu, 0x0800u},
+		           {0xD7FFu, 0xE000u},
+		           {0xFFFFu, 0x10000u},
+		           {0x10FFFFu, 0x120000u}};
+		normalize_cp_set(s);
+		CHECK(s.size() == 6u && s[0].lo == 0x007Fu && s[0].hi == 0x0080u &&
+		              s[1].lo == 0x07FFu && s[1].hi == 0x0800u && s[2].lo == 0xD7FFu &&
+		              s[2].hi == 0xD7FFu && s[3].lo == 0xE000u && s[3].hi == 0xE000u &&
+		              s[4].lo == 0xFFFFu && s[4].hi == 0x10000u && s[5].lo == 0x10FFFFu &&
+		              s[5].hi == 0x10FFFFu,
+		      "normalize_cp_set splits across surrogates and clamps 0x10FFFF");
+
+		const CpSet comp = negate_cp_set(s);
+		const CpSet back = negate_cp_set(comp);
+		CHECK(back.size() == s.size() && back[2].hi == 0xD7FFu && back[3].lo == 0xE000u,
+		      "negate_cp_set round-trips boundary ranges cleanly");
+
+		GrammarBuilder b;
+		std::vector<GrammarBuilder::Seq> alts;
+		emit_utf8_cp_ranges(b,
+		                    {{0x007Fu, 0x0080u},
+		                     {0x07FFu, 0x0800u},
+		                     {0xD7FFu, 0xE000u},
+		                     {0xFFFFu, 0x10000u},
+		                     {0x10FFFFu, 0x10FFFFu}},
+		                    alts);
+		const uint32_t root = b.alt_rule(std::move(alts));
+		auto g = std::make_shared<Grammar>();
+		std::string err;
+		CHECK(b.finish(root, *g, &err) == 0, err);
+
+		CHECK(!full_match(g, "\x7F"), "emit_utf8_cp_ranges excludes 1-byte U+007F");
+		CHECK(full_match(g, "\xC2\x80"), "emit_utf8_cp_ranges accepts U+0080");
+		CHECK(full_match(g, "\xDF\xBF"), "emit_utf8_cp_ranges accepts U+07FF");
+		CHECK(full_match(g, "\xE0\xA0\x80"), "emit_utf8_cp_ranges accepts U+0800");
+		CHECK(full_match(g, "\xED\x9F\xBF"), "emit_utf8_cp_ranges accepts U+D7FF");
+		CHECK(!full_match(g, "\xED\xA0\x80"),
+		      "emit_utf8_cp_ranges excludes surrogate U+D800");
+		CHECK(!full_match(g, "\xED\xBF\xBF"),
+		      "emit_utf8_cp_ranges excludes surrogate U+DFFF");
+		CHECK(full_match(g, "\xEE\x80\x80"), "emit_utf8_cp_ranges accepts U+E000");
+		CHECK(full_match(g, "\xEF\xBF\xBF"), "emit_utf8_cp_ranges accepts U+FFFF");
+		CHECK(full_match(g, "\xF0\x90\x80\x80"), "emit_utf8_cp_ranges accepts U+10000");
+		CHECK(full_match(g, "\xF4\x8F\xBF\xBF"), "emit_utf8_cp_ranges accepts U+10FFFF");
+		CHECK(!full_match(g, "\xF4\x90\x80\x80"), "emit_utf8_cp_ranges excludes U+110000");
+	}
+
+	/* End-to-end regex compilation through GrammarBuilder across UTF-8 & surrogate boundaries. */
+	{
+		GrammarBuilder b;
+		RegexCompileOptions ro;
+		ro.json_string = false;
+		uint32_t rule = 0u;
+		std::string err;
+		const int rc =
+			compile_regex_rule(b,
+		                           "^[\\x7F-\\u0080][\\u07FF-\\u0800][\\uD7FF-\\uE000]["
+		                           "\\uFFFF-\\u{10000}][\\u{10FFFE}-\\u{10FFFF}]$",
+		                           ro, rule, &err);
+		CHECK(rc == 0, err);
+		auto g = std::make_shared<Grammar>();
+		CHECK(b.finish(rule, *g, &err) == 0, err);
+
+		CHECK(full_match(g, "\x7F\xDF\xBF\xED\x9F\xBF\xEF\xBF\xBF\xF4\x8F\xBF\xBE"),
+		      "regex cross-width classes accept lower boundaries");
+		CHECK(full_match(
+			      g,
+			      "\xC2\x80\xE0\xA0\x80\xEE\x80\x80\xF0\x90\x80\x80\xF4\x8F\xBF\xBF"),
+		      "regex cross-width classes accept upper boundaries");
+		CHECK(!full_match(g, "\x7F\xDF\xBF\xED\xA0\x80\xEF\xBF\xBF\xF4\x8F\xBF\xBF"),
+		      "regex range spanning D7FF..E000 rejects encoded surrogate");
+	}
+
+	std::printf("[PASS] grammar_utf8_boundaries\n");
+}
+
 } /* namespace */
 
 int main()
@@ -5029,6 +5117,7 @@ int main()
 	test_scoped_constraint_checkpoint();
 	test_expanded_tool_call_formats();
 	test_expanded_tool_call_review_regressions();
+	test_grammar_utf8_boundaries();
 	test_mask_latency_bench();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_grammar: %d FAILURES\n", g_fails);

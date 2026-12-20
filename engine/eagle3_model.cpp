@@ -7,7 +7,7 @@
  */
 
 #include "eagle3_model.h"
-#include "ggml_dequant.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -77,74 +77,6 @@ bool get_f32_multi(const JsonValue *a, const JsonValue *b, const char *key, floa
 	return true;
 }
 
-const SafetensorsRawTensor *find_tensor_alias(
-	const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
-	const std::vector<std::string> &candidates)
-{
-	static constexpr const char *kPrefixes[] = {"", "model.", "draft_model."};
-	for (const std::string &stem : candidates) {
-		for (const char *pfx : kPrefixes) {
-			auto it = raw.find(std::string(pfx) + stem);
-			if (it != raw.end())
-				return &it->second;
-		}
-	}
-	return nullptr;
-}
-
-int decode_raw_f32(const SafetensorsRawTensor &rt, std::vector<float> &out, std::string *err)
-{
-	uint64_t nelem64 = 1u;
-	for (uint64_t d : rt.shape) {
-		if (__builtin_mul_overflow(nelem64, d, &nelem64)) {
-			set_err(err, "tensor element count overflow on '" + rt.raw_name + "'");
-			return -EINVAL;
-		}
-	}
-	if (nelem64 > std::numeric_limits<size_t>::max() / sizeof(float)) {
-		set_err(err, "tensor size overflow on '" + rt.raw_name + "'");
-		return -EINVAL;
-	}
-	const size_t n = static_cast<size_t>(nelem64);
-	out.resize(n);
-
-	if (rt.dtype == PlaneDtype::F32) {
-		if (rt.nbytes != n * 4u) {
-			set_err(err, "F32 byte mismatch on '" + rt.raw_name + "'");
-			return -EINVAL;
-		}
-		if (n > 0u)
-			std::memcpy(out.data(), rt.data, n * 4u);
-		return 0;
-	}
-	if (rt.dtype == PlaneDtype::F16) {
-		if (rt.nbytes != n * 2u) {
-			set_err(err, "F16 byte mismatch on '" + rt.raw_name + "'");
-			return -EINVAL;
-		}
-		for (size_t i = 0u; i < n; i++) {
-			uint16_t bits = 0u;
-			std::memcpy(&bits, rt.data + i * 2u, 2u);
-			out[i] = f16_to_f32(bits);
-		}
-		return 0;
-	}
-	if (rt.dtype == PlaneDtype::BF16) {
-		if (rt.nbytes != n * 2u) {
-			set_err(err, "BF16 byte mismatch on '" + rt.raw_name + "'");
-			return -EINVAL;
-		}
-		for (size_t i = 0u; i < n; i++) {
-			uint16_t bits = 0u;
-			std::memcpy(&bits, rt.data + i * 2u, 2u);
-			out[i] = bf16_to_f32(bits);
-		}
-		return 0;
-	}
-	set_err(err, "unsupported float dtype on EAGLE-3 tensor '" + rt.raw_name + "'");
-	return -ENOTSUP;
-}
-
 int load_mat2d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
 	       const std::vector<std::string> &names,
 	       uint32_t rows,
@@ -153,7 +85,7 @@ int load_mat2d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
 	       std::vector<float> &out,
 	       std::string *err)
 {
-	const SafetensorsRawTensor *rt = find_tensor_alias(raw, names);
+	const SafetensorsRawTensor *rt = find_safetensor_alias(raw, names);
 	if (!rt) {
 		if (!required) {
 			out.clear();
@@ -167,7 +99,7 @@ int load_mat2d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
 				     std::to_string(rows) + ", " + std::to_string(cols) + "])");
 		return -EINVAL;
 	}
-	return decode_raw_f32(*rt, out, err);
+	return decode_raw_safetensor_f32(*rt, out, err);
 }
 
 int load_vec1d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
@@ -177,7 +109,7 @@ int load_vec1d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
 	       std::vector<float> &out,
 	       std::string *err)
 {
-	const SafetensorsRawTensor *rt = find_tensor_alias(raw, names);
+	const SafetensorsRawTensor *rt = find_safetensor_alias(raw, names);
 	if (!rt) {
 		if (!required) {
 			out.clear();
@@ -191,7 +123,7 @@ int load_vec1d(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
 				     std::to_string(len) + "])");
 		return -EINVAL;
 	}
-	return decode_raw_f32(*rt, out, err);
+	return decode_raw_safetensor_f32(*rt, out, err);
 }
 
 void rmsnorm_rows(const float *x, const float *w, uint32_t rows, uint32_t dim, float eps, float *out)
@@ -499,8 +431,8 @@ void eagle3_probe_own_tables(const std::string &dir, bool &has_embed, bool &has_
 	if (ar.open_raw(dir, nullptr) != 0)
 		return;
 	const auto &raw = ar.raw_tensors();
-	has_embed       = find_tensor_alias(raw, {"embed_tokens.weight"}) != nullptr;
-	has_head        = find_tensor_alias(raw, {"lm_head.weight"}) != nullptr;
+	has_embed = find_safetensor_alias(raw, "embed_tokens.weight") != nullptr;
+	has_head = find_safetensor_alias(raw, "lm_head.weight") != nullptr;
 }
 
 void Eagle3ModelStore::close()
@@ -533,7 +465,7 @@ int Eagle3ModelStore::open(const std::string &path, uint32_t target_n_layers, st
 	const uint32_t HD  = cfg_.head_dim;
 
 	/* Feature-fusion projection `fc.weight`: [H, n_taps * target_H] */
-	const SafetensorsRawTensor *fc_rt = find_tensor_alias(raw, {"fc.weight"});
+	const SafetensorsRawTensor *fc_rt = find_safetensor_alias(raw, "fc.weight");
 	if (!fc_rt || fc_rt->shape.size() != 2u || fc_rt->shape[0] != H || fc_rt->shape[1] == 0u) {
 		set_err(err, "missing or invalid EAGLE-3 'fc.weight'");
 		close();
@@ -563,7 +495,7 @@ int Eagle3ModelStore::open(const std::string &path, uint32_t target_n_layers, st
 	}
 	weights_.target_hidden_size = cfg_.target_hidden_size;
 	weights_.n_taps             = n_taps;
-	rc = decode_raw_f32(*fc_rt, weights_.fc_w, err);
+	rc = decode_raw_safetensor_f32(*fc_rt, weights_.fc_w, err);
 	if (rc != 0) {
 		close();
 		return rc;
@@ -581,7 +513,7 @@ int Eagle3ModelStore::open(const std::string &path, uint32_t target_n_layers, st
 	}
 
 	/* Optional own embed_tokens and lm_head */
-	if (const SafetensorsRawTensor *ert = find_tensor_alias(raw, {"embed_tokens.weight"})) {
+	if (const SafetensorsRawTensor *ert = find_safetensor_alias(raw, "embed_tokens.weight")) {
 		if (ert->shape.size() != 2u || ert->shape[1] != H || ert->shape[0] == 0u) {
 			set_err(err, "invalid EAGLE-3 embed_tokens.weight shape");
 			close();
@@ -594,14 +526,14 @@ int Eagle3ModelStore::open(const std::string &path, uint32_t target_n_layers, st
 			close();
 			return -EINVAL;
 		}
-		rc = decode_raw_f32(*ert, weights_.embed_tokens_w, err);
+		rc = decode_raw_safetensor_f32(*ert, weights_.embed_tokens_w, err);
 		if (rc != 0) {
 			close();
 			return rc;
 		}
 	}
 
-	if (const SafetensorsRawTensor *hrt = find_tensor_alias(raw, {"lm_head.weight"})) {
+	if (const SafetensorsRawTensor *hrt = find_safetensor_alias(raw, "lm_head.weight")) {
 		if (hrt->shape.size() != 2u || hrt->shape[1] != H || hrt->shape[0] == 0u) {
 			set_err(err, "invalid EAGLE-3 lm_head.weight shape");
 			close();
@@ -619,7 +551,7 @@ int Eagle3ModelStore::open(const std::string &path, uint32_t target_n_layers, st
 			close();
 			return -EINVAL;
 		}
-		rc = decode_raw_f32(*hrt, weights_.lm_head_w, err);
+		rc = decode_raw_safetensor_f32(*hrt, weights_.lm_head_w, err);
 		if (rc != 0) {
 			close();
 			return rc;
@@ -627,7 +559,7 @@ int Eagle3ModelStore::open(const std::string &path, uint32_t target_n_layers, st
 	}
 
 	/* Optional compressed draft-to-target vocab table `d2t` */
-	if (const SafetensorsRawTensor *d2t_rt = find_tensor_alias(raw, {"d2t"})) {
+	if (const SafetensorsRawTensor *d2t_rt = find_safetensor_alias(raw, "d2t")) {
 		if (d2t_rt->shape.size() != 1u || d2t_rt->shape[0] == 0u) {
 			set_err(err, "invalid EAGLE-3 d2t shape");
 			close();
@@ -695,7 +627,7 @@ int Eagle3ModelStore::open(const std::string &path, uint32_t target_n_layers, st
 		}
 	}
 
-	if (const SafetensorsRawTensor *t2d_rt = find_tensor_alias(raw, {"t2d"})) {
+	if (const SafetensorsRawTensor *t2d_rt = find_safetensor_alias(raw, "t2d")) {
 		if (t2d_rt->shape.size() != 1u ||
 		    (t2d_rt->dtype != PlaneDtype::Bool && t2d_rt->dtype != PlaneDtype::U8)) {
 			set_err(err, "invalid EAGLE-3 t2d tensor");
@@ -739,7 +671,8 @@ int Eagle3ModelStore::open(const std::string &path, uint32_t target_n_layers, st
 		};
 
 		/* Detect layer-0 attention input width (standard EAGLE-3 = 2*H for [embed; hidden]). */
-		const SafetensorsRawTensor *qrt = find_tensor_alias(raw, names("self_attn.q_proj.weight"));
+		const SafetensorsRawTensor *qrt =
+			find_safetensor_alias(raw, names("self_attn.q_proj.weight"));
 		if (!qrt || qrt->shape.size() != 2u || qrt->shape[0] != static_cast<uint64_t>(NH) * HD) {
 			set_err(err, "missing or invalid EAGLE-3 self_attn.q_proj.weight on layer " +
 					     std::to_string(l));
