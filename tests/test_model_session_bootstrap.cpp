@@ -1437,9 +1437,13 @@ void test_evaluate_model_fit_plan_llm()
 			const uint64_t mid_b =
 				p_red_ref.metal_bytes +
 				(p_full_ref.metal_bytes - p_red_ref.metal_bytes) / 2u;
-			/* fit_resolve_metal_budget_bytes uses budget_gb * 1e9 * 0.90; size GB so usable == mid_b. */
+			/* Explicit metal_vram_budget_gb maps directly to budget_gb * 1e9 bytes. */
 			tight_opts.metal_vram_budget_gb =
-				static_cast<float>(static_cast<double>(mid_b) / 0.9e9);
+				static_cast<float>(static_cast<double>(mid_b) / 1e9);
+			const uint64_t eff_metal = fit_resolve_metal_budget_bytes(
+				tight_opts.metal_vram_budget_gb, hw.metal_working_set_bytes);
+			CHECK(eff_metal > p_red_ref.metal_bytes &&
+			      eff_metal < p_full_ref.metal_bytes);
 			FitRequest req_tight{};
 			CHECK(build_engine_fit_request(tight_opts, *probed.store, probed.cfg,
 			                               req_tight, &err) == 0);

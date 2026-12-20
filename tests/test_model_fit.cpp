@@ -3116,10 +3116,10 @@ void test_replicated_latent_moe_expert_split_and_sym_layer_cap()
 		cfg.layer_kinds.assign(4u, LayerKind::FullAttention);
 
 		FakeStore store;
-		store.add("token_embd.weight", 64ull * kMiB);
-		store.add("output.weight", 64ull * kMiB);
+		store.add("token_embd.weight", 512ull * kMiB);
+		store.add("output.weight", 512ull * kMiB);
 		for (uint32_t l = 0u; l < cfg.n_layers; ++l)
-			store.add("blk." + std::to_string(l) + ".attn_q.weight", 64ull * kMiB);
+			store.add("blk." + std::to_string(l) + ".attn_q.weight", 512ull * kMiB);
 
 		ModelFootprint fp{};
 		assert(inspect_model_footprint_store(store, cfg, KvCacheType::F16, KvCacheType::F16,
@@ -3153,19 +3153,28 @@ void test_replicated_latent_moe_expert_split_and_sym_layer_cap()
 		const uint64_t dec_1024 = p_1024.metal_bytes;
 		assert(prod_512 < prod_1024 && dec_1024 < dec_2048);
 
-		/* Set producer budget strictly between prod_512 and prod_1024, and decoder budget
-		 * strictly between dec_1024 and dec_2048. Strict 4x512 fails on decoder; live explicit
-		 * fit reduces decoder pool to >=1024 while keeping 1-slot producer at 512 tokens. */
+		/* Set effective producer budget strictly between prod_512 and prod_1024, and
+		 * effective decoder budget strictly between dec_1024 and dec_2048. Strict 4x512
+		 * fails on decoder; live explicit fit reduces decoder pool to >=1024 while
+		 * keeping 1-slot producer at 512 tokens. */
 		const uint64_t mid_prod = prod_512 + (prod_1024 - prod_512) / 2u;
 		const uint64_t mid_dec = dec_1024 + (dec_2048 - dec_1024) / 2u;
-		HardwareProfile hw_tight = hw_probe;
-		hw_tight.hip_vram_total_bytes = (mid_prod * 10ull + 8ull) / 9ull;
-		hw_tight.hip_vram_free_bytes = hw_tight.hip_vram_total_bytes;
-		hw_tight.metal_working_set_bytes = (mid_dec * 10ull + 8ull) / 9ull;
+		FitRequest r_tight = r_base;
+		r_tight.hip_vram_budget_gb =
+			static_cast<float>(static_cast<double>(mid_prod) / 0.9e9);
+		r_tight.metal_vram_budget_gb =
+			static_cast<float>(static_cast<double>(mid_dec) / 1e9);
+		const uint64_t eff_hip = fit_resolve_hip_usable_bytes(
+			r_tight.hip_vram_budget_gb, hw_probe.hip_vram_total_bytes);
+		const uint64_t eff_metal = fit_resolve_metal_budget_bytes(
+			r_tight.metal_vram_budget_gb, hw_probe.metal_working_set_bytes);
+		assert(eff_hip > prod_512 && eff_hip < prod_1024);
+		assert(eff_metal > dec_1024 && eff_metal < dec_2048);
 
-		assert(!plan_model_fit(fp, hw_tight, r_base).fits);
+		assert(!plan_model_fit(fp, hw_probe, r_tight).fits);
 		uint32_t resolved_pool = 0u;
-		const FitPlan p_live = plan_live_explicit_fit(fp, hw_tight, r_base, &resolved_pool);
+		const FitPlan p_live =
+			plan_live_explicit_fit(fp, hw_probe, r_tight, &resolved_pool);
 		assert(p_live.fits);
 		assert(p_live.chosen_mode == FitExecMode::PrefillAccel);
 		assert(p_live.split_layer == 1u);
@@ -3174,7 +3183,8 @@ void test_replicated_latent_moe_expert_split_and_sym_layer_cap()
 	}
 
 	/* 5. Explicit cached LayerSplit & ExpertSplit preserve 0.35 default with inactive calibration,
-	 *    and half-integer LayerSplit ties round up like std::lround(). */
+	 *    price asymmetric caches by actual runtime resident count, search feasible tight-budget
+	 *    worker counts, and round half-integer LayerSplit ties up like std::lround(). */
 	{
 		ModelFootprint moe16 = make_moe(4u, 28u, 16u, 16u);
 		HardwareProfile hw = make_mac64_r9700(true);
@@ -3218,10 +3228,42 @@ void test_replicated_latent_moe_expert_split_and_sym_layer_cap()
 		ls10.max_batch_size = 1u;
 		const FitPlan p_ls10 = plan_model_fit(moe10, hw, ls10);
 		assert(p_ls10.fits && p_ls10.split_layer == 4u);
+
+		/* Asymmetric cached ExpertSplit pricing: 16 experts with moe_cache_slots=8 splits
+		 * 10 (primary) / 6 (worker); primary caches 8 slots, worker holds all 6 resident
+		 * (not clamped down to 6/6). */
+		FitRequest es_asym = es_cached;
+		es_asym.moe_cache_slots = 8u;
+		const FitPlan p_asym8 = plan_model_fit(moe16, hw, es_asym);
+		FitRequest es_sym6 = es_cached;
+		es_sym6.moe_cache_slots = 6u;
+		const FitPlan p_sym6 = plan_model_fit(moe16, hw, es_sym6);
+		assert(p_asym8.fits && p_sym6.fits);
+		assert(p_asym8.moe_cache_enabled && p_asym8.moe_cache_slots == 8u);
+		assert(std::lround(p_asym8.expert_ratio * 16.0f) == 6);
+		const uint64_t per_slot16 = (moe16.routed_expert_bytes + 15u) / 16u;
+		assert(p_asym8.metal_bytes >= p_sym6.metal_bytes + 2u * per_slot16);
+		assert(p_asym8.hip_bytes == p_sym6.hip_bytes);
+
+		/* Tight-budget cached ExpertSplit fallback: 16 experts (1 GiB/expert), 4 cache
+		 * slots requested; worker can only fit 3 experts (~3.4 GiB usable) while primary
+		 * fits trunk + 4 cached slots + KV. Preferred (6) and proportional (4) both fail,
+		 * so the fallback search finds a feasible worker count <= 3. */
+		ModelFootprint moe_tight = make_moe(4u, 16u, 16u, 16u);
+		FitRequest es_tight = es_cached;
+		es_tight.moe_cache_slots = 4u;
+		es_tight.metal_vram_budget_gb = 14.0f;
+		es_tight.hip_vram_budget_gb =
+			3.8f; /* usable = 3.42 GB -> fits 3 * 1 GiB experts, not 4 */
+		const FitPlan p_tight_es = plan_model_fit(moe_tight, hw, es_tight);
+		assert(p_tight_es.fits && p_tight_es.chosen_mode == FitExecMode::ExpertSplit);
+		assert(p_tight_es.moe_cache_enabled);
+		assert(std::lround(p_tight_es.expert_ratio * 16.0f) <= 3);
 	}
 
 	std::printf("  [PASS] replicated latent ExpertSplit, symmetric LayerSplit buffer cap, "
-	            "independent PrefillAccel pool, cached 0.35 defaults, and tie rounding\n");
+	            "independent PrefillAccel pool, cached 0.35 defaults, asymmetric caches, "
+	            "tight-budget fallback, and tie rounding\n");
 }
 
 } /* namespace */

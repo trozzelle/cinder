@@ -1584,17 +1584,36 @@ bool try_expert_split_cached(const ModelFootprint &fp, const HardwareProfile &hw
 		                                 sec_exps, per_slot, s_second))
 			return false;
 
-		const uint32_t s_uniform = std::min(s_first, s_second);
-		const uint32_t min_n_local = std::min(first_exps, sec_exps);
-		const uint32_t min_slots = resolve_moe_cache_floor(fp, req_first, min_n_local);
-		if (s_uniform == 0u || s_uniform < min_slots)
+		/*
+		 * Runtime applies a single scalar cache slot cap (`opts.moe_cache_slots` or
+		 * `plan.moe_cache_slots`) independently to each side via
+		 * `resolve_moe_cache_slots_for_slice(..., n_local)`: a side is cached iff
+		 * `plan_slots < n_local`, and otherwise holds all `n_local` experts resident.
+		 * Price each device using its actual runtime resident count rather than clamping
+		 * both sides to `min(s_first, s_second)`.
+		 */
+		uint32_t plan_slots = 0u;
+		if (req_first.moe_cache_slots > 0u) {
+			plan_slots = req_first.moe_cache_slots;
+		} else if (s_first < first_exps && s_second < sec_exps) {
+			plan_slots = std::min(s_first, s_second);
+		} else if (s_first < first_exps) {
+			plan_slots = s_first;
+		} else if (s_second < sec_exps) {
+			plan_slots = s_second;
+		}
+
+		const bool first_cached = (plan_slots > 0u && plan_slots < first_exps);
+		const bool second_cached = (plan_slots > 0u && plan_slots < sec_exps);
+		const bool any_cached = first_cached || second_cached;
+		const uint32_t first_res = first_cached ? plan_slots : first_exps;
+		const uint32_t second_res = second_cached ? plan_slots : sec_exps;
+		const uint32_t min_first = resolve_moe_cache_floor(fp, req_first, first_exps);
+		const uint32_t min_second = resolve_moe_cache_floor(fp, req_first, sec_exps);
+		if (first_res == 0u || second_res == 0u || first_res < min_first ||
+		    second_res < min_second || first_res > s_first || second_res > s_second)
 			return false;
 
-		const bool first_cached = (s_uniform < first_exps);
-		const bool second_cached = (s_uniform < sec_exps);
-		const bool any_cached = first_cached || second_cached;
-		const uint32_t first_res = first_cached ? s_uniform : first_exps;
-		const uint32_t second_res = second_cached ? s_uniform : sec_exps;
 		const uint64_t first_exp_bytes = static_cast<uint64_t>(first_res) * per_slot;
 		const uint64_t second_exp_bytes = static_cast<uint64_t>(second_res) * per_slot;
 		if (second_exp_bytes > second_room)
@@ -1628,7 +1647,7 @@ bool try_expert_split_cached(const ModelFootprint &fp, const HardwareProfile &hw
 		out.metal_budget_bytes = metal_budget;
 		out.hip_budget_bytes = hip_budget;
 		out.moe_cache_enabled = any_cached;
-		out.moe_cache_slots = any_cached ? s_uniform : 0u;
+		out.moe_cache_slots = any_cached ? plan_slots : 0u;
 		out.moe_cache_vram_bytes = any_cached ? (first_exp_bytes + second_exp_bytes) : 0u;
 		out.moe_cold_tier = req.moe_cold_tier;
 		return true;
@@ -1648,6 +1667,21 @@ bool try_expert_split_cached(const ModelFootprint &fp, const HardwareProfile &hw
 			std::clamp<long>(rounded, 1l, static_cast<long>(fp.n_experts - 1u)));
 		return try_candidate(explicit_sec_exps);
 	}
+	auto search_around = [&](uint32_t anchor, uint32_t skip_a, uint32_t skip_b) -> bool {
+		for (uint32_t d = 1u; d < fp.n_experts; ++d) {
+			if (anchor + d < fp.n_experts) {
+				const uint32_t c = anchor + d;
+				if (c != skip_a && c != skip_b && try_candidate(c))
+					return true;
+			}
+			if (anchor > d) {
+				const uint32_t c = anchor - d;
+				if (c != skip_a && c != skip_b && try_candidate(c))
+					return true;
+			}
+		}
+		return false;
+	};
 	if (req.mode_explicit) {
 		const bool is_metal_hip_pair =
 			(first_gpu == GpuChoice::Hip && second_gpu == GpuChoice::Metal) ||
@@ -1666,11 +1700,13 @@ bool try_expert_split_cached(const ModelFootprint &fp, const HardwareProfile &hw
 			static_cast<long>(fp.n_experts - 1u)));
 		if (try_candidate(pref_sec_exps))
 			return true;
-		if (prop_sec_exps != pref_sec_exps)
-			return try_candidate(prop_sec_exps);
-		return false;
+		if (prop_sec_exps != pref_sec_exps && try_candidate(prop_sec_exps))
+			return true;
+		return search_around(pref_sec_exps, pref_sec_exps, prop_sec_exps);
 	}
-	return try_candidate(prop_sec_exps);
+	if (try_candidate(prop_sec_exps))
+		return true;
+	return search_around(prop_sec_exps, prop_sec_exps, 0u);
 }
 
 bool try_layer_split_cached(const ModelFootprint &fp, const HardwareProfile &hw,
