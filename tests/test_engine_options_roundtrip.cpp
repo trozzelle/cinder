@@ -118,6 +118,9 @@ void test_spec_table_invariants()
 	const auto specs = canonical_engine_option_specs();
 	CHECK(!specs.empty());
 
+	const std::string usage = format_engine_options_usage();
+	CHECK(!usage.empty());
+
 	std::set<std::string_view> seen;
 	for (const EngineOptionSpec &spec : specs) {
 		CHECK(spec.flag.size() > 2u);
@@ -125,6 +128,29 @@ void test_spec_table_invariants()
 		CHECK(seen.insert(spec.flag).second);
 		const EngineOptionSpec *found = find_engine_option_spec(spec.flag);
 		CHECK(found == &spec);
+		CHECK(!spec.help_summary.empty());
+		if (spec.value_kind != OptionValueKind::Flag)
+			CHECK(!spec.help_metavar.empty());
+		if (spec.cli_exposed) {
+			CHECK(spec.parse_cli != nullptr);
+			/* Every CLI-exposed canonical flag must appear as a standalone flag token in usage. */
+			bool found_token = false;
+			size_t pos = usage.find(spec.flag);
+			while (pos != std::string::npos) {
+				const bool left_ok = (pos == 0u || usage[pos - 1u] == ' ' ||
+				                      usage[pos - 1u] == '\n');
+				const size_t after = pos + spec.flag.size();
+				const bool right_ok = (after == usage.size() ||
+				                       usage[after] == ' ' || usage[after] == ',' ||
+				                       usage[after] == '/' || usage[after] == '\n');
+				if (left_ok && right_ok) {
+					found_token = true;
+					break;
+				}
+				pos = usage.find(spec.flag, pos + 1u);
+			}
+			CHECK(found_token);
+		}
 	}
 	CHECK(find_engine_option_spec("--nonexistent-engine-flag") == nullptr);
 	CHECK(find_engine_option_spec("-m") == nullptr);
@@ -941,6 +967,422 @@ void test_cinder_daemon_check_canonical_gpu_parsing()
 		"  [PASS] cinder_daemon_check canonical GPU parsing matches parse_backend_kind\n");
 }
 
+void test_bound_options_roundtrip_and_parity()
+{
+	auto parse_argv = [](const std::vector<std::string> &args, EngineOptions &out,
+	                     std::string &err) -> int {
+		std::vector<std::string> mut = args;
+		std::vector<char *> ptrs;
+		ptrs.reserve(mut.size() + 1u);
+		char prog[] = "cinder-test";
+		ptrs.push_back(prog);
+		for (std::string &s : mut)
+			ptrs.push_back(s.data());
+		const int argc = static_cast<int>(ptrs.size());
+		for (int i = 1; i < argc; ++i) {
+			bool handled = false;
+			const int rc = parse_bound_engine_flag(ptrs[i], i, argc, ptrs.data(), out,
+			                                       handled, err);
+			if (!handled)
+				return 1;
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	};
+
+	/* Unknown flag leaves handled=false, rc=0. */
+	{
+		EngineOptions o{};
+		std::string err;
+		char arg0[] = "prog";
+		char arg1[] = "--totally-unknown-flag";
+		char *argv[] = {arg0, arg1};
+		int i = 1;
+		bool handled = true;
+		CHECK(parse_bound_engine_flag(argv[1], i, 2, argv, o, handled, err) == 0);
+		CHECK(!handled);
+		CHECK(err.empty());
+	}
+
+	/* Missing value sets handled=true, rc<0, non-empty err. */
+	{
+		EngineOptions o{};
+		std::string err;
+		char arg0[] = "prog";
+		char arg1[] = "--split-layer";
+		char *argv[] = {arg0, arg1};
+		int i = 1;
+		bool handled = false;
+		CHECK(parse_bound_engine_flag(argv[1], i, 2, argv, o, handled, err) < 0);
+		CHECK(handled);
+		CHECK(!err.empty());
+	}
+
+	/* Short alias -m and --context alias round-trip. */
+	{
+		EngineOptions o{};
+		std::string err;
+		CHECK(parse_argv({"-m", "/tmp/m.gguf", "--context", "4096"}, o, err) == 0);
+		CHECK_STR(o.model_path, "/tmp/m.gguf");
+		CHECK(o.context_len == 4096u);
+	}
+
+	/* Full round-trip of all bound EngineOptions fields via append_bound_engine_argv() -> parse_bound_engine_flag(). */
+	{
+		const EngineOptions defaults{};
+		EngineOptions src{};
+		src.mode = ExecMode::PrefillAccel;
+		src.auto_mode = false;
+		src.auto_policy = AutoPolicy::PrefillFirst;
+		src.allow_auto_disagg = true;
+		src.layer_split_pipeline = false;
+		src.model_path = "/models/main.gguf";
+		src.draft_model_path = "/models/draft.gguf";
+		src.mtp_model_path = "/models/mtp.gguf";
+		src.dflash2_model_path = "/models/dflash2";
+		src.eagle3_model_path = "/models/eagle3";
+		src.split_layer = 14u;
+		src.hip_vram_budget_gb = 22.5f;
+		src.metal_vram_budget_gb = 48.25f;
+		src.first_gpu = GpuChoice::Metal;
+		src.second_gpu = GpuChoice::Cpu;
+		src.expert_ratio = 0.375f;
+		src.moe_cache_gb = 6.5f;
+		src.moe_cache_slots = 10u;
+		src.moe_cold_tier = MoeColdTier::Cpu;
+		src.prefill_gpu = GpuChoice::Metal;
+		src.decode_gpu = GpuChoice::Hip;
+		src.pd_min_prompt_tokens = 384u;
+		src.explicit_flags.pd_min_prompt_tokens_set = true;
+		src.draft_mode = DraftMode::Eagle3;
+		src.draft_gpu = GpuChoice::Metal;
+		src.target_gpu = GpuChoice::Hip;
+		src.draft_tokens = 7u;
+		src.draft_tokens_explicit = true;
+		src.hybrid_draft.copy_agree_tokens = 3u;
+		src.hybrid_draft.enable_prompt_copy = false;
+		src.ngram_min_match = 6u;
+		src.adaptive_draft.enabled = true;
+		src.adaptive_draft_explicit = true;
+		src.spec_calibrate_hold_costs = true;
+		src.context_len = 12288u;
+		src.max_tokens = 1024u;
+		src.prefill_chunk = 256u;
+		src.prefill_chunk_explicit = true;
+		src.min_p = 0.05f;
+		src.typical_p = 0.9f;
+		src.repeat_penalty = 1.15f;
+		src.repeat_last_n = 128;
+		src.xtc_probability = 0.2f;
+		src.xtc_threshold = 0.25f;
+		src.dry_multiplier = 0.8f;
+		src.dry_base = 2.0f;
+		src.dry_allowed_length = 4u;
+		src.dry_penalty_last_n = 512;
+		src.dry_sequence_breakers = {"\n", "::"};
+		src.wire_f32 = true;
+		src.force_staged = true;
+		src.prefix_cache_slots = 12u;
+		src.prefix_cache_mb = 2048u;
+		src.prefix_cache_disk_mb = 4096u;
+		src.prefix_cache_dir = "/tmp/pc";
+		src.prefix_cache_disk_writes_gb = 30u;
+		src.cache_history_spacing = 256u;
+		src.mmproj_path = "/models/mmproj.gguf";
+		src.vision_gpu = VisionGpuChoice::Hip;
+		src.vision_cache_mb = 256u;
+		src.max_pdf_pages = 8u;
+		src.pdf_dpi = 200u;
+		src.allow_image_urls = true;
+		src.video_fps = 2.5;
+		src.max_video_frames = 24u;
+		src.max_video_bytes = 16777216u;
+		src.max_audio_bytes = 8388608u;
+		src.max_audio_seconds = 1200u;
+		src.max_tts_chars = 8192u;
+		src.max_tts_seconds = 600u;
+		src.snac_model_path = "/models/snac.gguf";
+		src.tts_arch = TtsArchOverride::Orpheus;
+		src.kv_type_k = KvCacheType::TQ4;
+		src.kv_type_v = KvCacheType::F8_E4M3;
+		src.kv_pool_tokens = 16384u;
+		src.kv_pool_grow = false;
+		src.kv_swap_ram_mb = 1024u;
+		src.kv_swap_disk_mb = 8192u;
+		src.kv_swap_dir = "/tmp/swap";
+		src.kv_swap_disk_writes_gb = 10u;
+		src.state_format = RecurrentStateFormat::Bf16;
+		src.cached_state_format = RecurrentStateFormat::Q8_0;
+		src.cached_state_format_auto = false;
+		src.isq.is_auto = false;
+		src.isq.scheme = IsqScheme::Mlx4;
+		src.matmul_path = MatmulPath::Mpp;
+		src.enable_hip_graph = false;
+		src.head_screen = HeadScreenMode::On;
+		src.fast_prefill = true;
+		src.hip_lib_path = "/opt/libamdhip64.dylib";
+		src.hsaco_path = "/opt/r9700_ops.hsaco";
+		src.cuda_vram_budget_gb = 19.5f;
+		src.enable_cuda_graph = false;
+		src.cuda_lib_path = "/opt/libcuda.dylib";
+		src.cubin_path = "/opt/sm90.cubin";
+		src.chat_template_file = "/models/chat.jinja";
+		src.loras.push_back(LoraSpec{"style", "/models/lora.safetensors", 0.75f});
+		src.calibration_path = "/tmp/cal.json";
+		src.no_calibration = false;
+
+		std::vector<std::string> argv;
+		append_bound_engine_argv(src, defaults, argv);
+		CHECK(!argv.empty());
+
+		EngineOptions dst{};
+		std::string err;
+		CHECK(parse_argv(argv, dst, err) == 0);
+
+		CHECK(dst.mode == src.mode);
+		CHECK(dst.auto_mode == src.auto_mode);
+		CHECK(dst.auto_policy == src.auto_policy);
+		CHECK(dst.allow_auto_disagg == src.allow_auto_disagg);
+		CHECK(dst.layer_split_pipeline == src.layer_split_pipeline);
+		CHECK_STR(dst.model_path, src.model_path);
+		CHECK_STR(dst.draft_model_path, src.draft_model_path);
+		CHECK_STR(dst.mtp_model_path, src.mtp_model_path);
+		CHECK_STR(dst.dflash2_model_path, src.dflash2_model_path);
+		CHECK_STR(dst.eagle3_model_path, src.eagle3_model_path);
+		CHECK(dst.split_layer == src.split_layer);
+		CHECK_NEAR(dst.hip_vram_budget_gb, src.hip_vram_budget_gb, 1e-6);
+		CHECK_NEAR(dst.metal_vram_budget_gb, src.metal_vram_budget_gb, 1e-6);
+		CHECK(dst.first_gpu == src.first_gpu);
+		CHECK(dst.second_gpu == src.second_gpu);
+		CHECK_NEAR(dst.expert_ratio, src.expert_ratio, 1e-6);
+		CHECK_NEAR(dst.moe_cache_gb, src.moe_cache_gb, 1e-6);
+		CHECK(dst.moe_cache_slots == src.moe_cache_slots);
+		CHECK(dst.moe_cold_tier == src.moe_cold_tier);
+		CHECK(dst.prefill_gpu == src.prefill_gpu);
+		CHECK(dst.decode_gpu == src.decode_gpu);
+		CHECK(dst.pd_min_prompt_tokens == src.pd_min_prompt_tokens);
+		CHECK(dst.draft_mode == src.draft_mode);
+		CHECK(dst.draft_gpu == src.draft_gpu);
+		CHECK(dst.target_gpu == src.target_gpu);
+		CHECK(dst.draft_tokens == src.draft_tokens);
+		CHECK(dst.draft_tokens_explicit == src.draft_tokens_explicit);
+		CHECK(dst.hybrid_draft.copy_agree_tokens == src.hybrid_draft.copy_agree_tokens);
+		CHECK(dst.hybrid_draft.enable_prompt_copy == src.hybrid_draft.enable_prompt_copy);
+		CHECK(dst.ngram_min_match == src.ngram_min_match);
+		CHECK(dst.adaptive_draft.enabled == src.adaptive_draft.enabled);
+		CHECK(dst.adaptive_draft_explicit == src.adaptive_draft_explicit);
+		CHECK(dst.spec_calibrate_hold_costs == src.spec_calibrate_hold_costs);
+		CHECK(dst.context_len == src.context_len);
+		CHECK(dst.max_tokens == src.max_tokens);
+		CHECK(dst.prefill_chunk == src.prefill_chunk);
+		CHECK(dst.prefill_chunk_explicit == src.prefill_chunk_explicit);
+		CHECK_NEAR(dst.min_p, src.min_p, 1e-6);
+		CHECK_NEAR(dst.typical_p, src.typical_p, 1e-6);
+		CHECK_NEAR(dst.repeat_penalty, src.repeat_penalty, 1e-6);
+		CHECK(dst.repeat_last_n == src.repeat_last_n);
+		CHECK_NEAR(dst.xtc_probability, src.xtc_probability, 1e-6);
+		CHECK_NEAR(dst.xtc_threshold, src.xtc_threshold, 1e-6);
+		CHECK_NEAR(dst.dry_multiplier, src.dry_multiplier, 1e-6);
+		CHECK_NEAR(dst.dry_base, src.dry_base, 1e-6);
+		CHECK(dst.dry_allowed_length == src.dry_allowed_length);
+		CHECK(dst.dry_penalty_last_n == src.dry_penalty_last_n);
+		CHECK(dst.dry_sequence_breakers == src.dry_sequence_breakers);
+		CHECK(dst.wire_f32 == src.wire_f32);
+		CHECK(dst.force_staged == src.force_staged);
+		CHECK(dst.prefix_cache_slots == src.prefix_cache_slots);
+		CHECK(dst.prefix_cache_mb == src.prefix_cache_mb);
+		CHECK(dst.prefix_cache_disk_mb == src.prefix_cache_disk_mb);
+		CHECK_STR(dst.prefix_cache_dir, src.prefix_cache_dir);
+		CHECK(dst.prefix_cache_disk_writes_gb == src.prefix_cache_disk_writes_gb);
+		CHECK(dst.cache_history_spacing == src.cache_history_spacing);
+		CHECK_STR(dst.mmproj_path, src.mmproj_path);
+		CHECK(dst.vision_gpu == src.vision_gpu);
+		CHECK(dst.vision_cache_mb == src.vision_cache_mb);
+		CHECK(dst.max_pdf_pages == src.max_pdf_pages);
+		CHECK(dst.pdf_dpi == src.pdf_dpi);
+		CHECK(dst.allow_image_urls == src.allow_image_urls);
+		CHECK_NEAR(dst.video_fps, src.video_fps, 1e-9);
+		CHECK(dst.max_video_frames == src.max_video_frames);
+		CHECK(dst.max_video_bytes == src.max_video_bytes);
+		CHECK(dst.max_audio_bytes == src.max_audio_bytes);
+		CHECK(dst.max_audio_seconds == src.max_audio_seconds);
+		CHECK(dst.max_tts_chars == src.max_tts_chars);
+		CHECK(dst.max_tts_seconds == src.max_tts_seconds);
+		CHECK_STR(dst.snac_model_path, src.snac_model_path);
+		CHECK(dst.tts_arch == src.tts_arch);
+		CHECK(dst.kv_type_k == src.kv_type_k);
+		CHECK(dst.kv_type_v == src.kv_type_v);
+		CHECK(dst.kv_pool_tokens == src.kv_pool_tokens);
+		CHECK(dst.kv_pool_grow == src.kv_pool_grow);
+		CHECK(dst.kv_swap_ram_mb == src.kv_swap_ram_mb);
+		CHECK(dst.kv_swap_disk_mb == src.kv_swap_disk_mb);
+		CHECK_STR(dst.kv_swap_dir, src.kv_swap_dir);
+		CHECK(dst.kv_swap_disk_writes_gb == src.kv_swap_disk_writes_gb);
+		CHECK(dst.state_format == src.state_format);
+		CHECK(dst.cached_state_format == src.cached_state_format);
+		CHECK(dst.cached_state_format_auto == src.cached_state_format_auto);
+		CHECK(dst.isq.is_auto == src.isq.is_auto);
+		CHECK(dst.isq.scheme == src.isq.scheme);
+		CHECK(dst.matmul_path == src.matmul_path);
+		CHECK(dst.enable_hip_graph == src.enable_hip_graph);
+		CHECK(dst.head_screen == src.head_screen);
+		CHECK(dst.fast_prefill == src.fast_prefill);
+		CHECK_STR(dst.hip_lib_path, src.hip_lib_path);
+		CHECK_STR(dst.hsaco_path, src.hsaco_path);
+		CHECK_NEAR(dst.cuda_vram_budget_gb, src.cuda_vram_budget_gb, 1e-6);
+		CHECK(dst.enable_cuda_graph == src.enable_cuda_graph);
+		CHECK_STR(dst.cuda_lib_path, src.cuda_lib_path);
+		CHECK_STR(dst.cubin_path, src.cubin_path);
+		CHECK_STR(dst.chat_template_file, src.chat_template_file);
+		CHECK(dst.loras.size() == 1u);
+		CHECK_STR(dst.loras[0].name, src.loras[0].name);
+		CHECK_STR(dst.loras[0].path, src.loras[0].path);
+		CHECK_NEAR(dst.loras[0].scale, src.loras[0].scale, 1e-6);
+		CHECK_STR(dst.calibration_path, src.calibration_path);
+		CHECK(dst.no_calibration == src.no_calibration);
+
+		/* Also verify --mode auto, --prefill-chunk auto:<N>, --no-vision, --no-calibration, --no-adaptive-draft, --weights auto. */
+		EngineOptions src2{};
+		src2.auto_mode = true;
+		src2.mode = ExecMode::SingleMetal;
+		src2.prefill_chunk = 64u;
+		src2.prefill_chunk_explicit = false;
+		src2.prefill_chunk_auto_cap = 64u;
+		src2.vision_gpu = VisionGpuChoice::Disabled;
+		src2.no_calibration = true;
+		src2.adaptive_draft.enabled = false;
+		src2.adaptive_draft_explicit = true;
+		src2.isq.is_auto = true;
+		src2.isq.scheme = IsqScheme::None;
+
+		std::vector<std::string> argv2;
+		append_bound_engine_argv(src2, defaults, argv2);
+		EngineOptions dst2{};
+		CHECK(parse_argv(argv2, dst2, err) == 0);
+		CHECK(dst2.auto_mode == true);
+		CHECK(dst2.prefill_chunk_auto_cap == 64u);
+		CHECK(!dst2.prefill_chunk_explicit);
+		CHECK(dst2.vision_gpu == VisionGpuChoice::Disabled);
+		CHECK(dst2.no_calibration);
+		CHECK(dst2.adaptive_draft_explicit && !dst2.adaptive_draft.enabled);
+		CHECK(dst2.isq.is_auto && dst2.isq.scheme == IsqScheme::None);
+	}
+
+	/* CLI vs TOML identical out-of-range & invalid-enum rejections. */
+	{
+		TempDir td;
+		write_file(td.at("model.gguf"), "gguf");
+		const std::string models_dir = td.at("models");
+		CHECK(::mkdir(models_dir.c_str(), 0755) == 0);
+		const std::string toml_path = td.at("router.toml");
+
+		struct ParityRejection {
+			const char *flag;
+			const char *cli_val;
+			const char *toml_line;
+		};
+		const ParityRejection cases[] = {
+			{"--mode", "bogus-mode", "mode = \"bogus-mode\""},
+			{"--auto-policy", "bogus-policy", "auto_policy = \"bogus-policy\""},
+			{"--context-len", "-1", "context_len = -1"},
+			{"--kv-type", "fp32", "kv_type = \"fp32\""},
+			{"--kv-type-k", "fp32", "kv_type_k = \"fp32\""},
+			{"--kv-type-v", "fp32", "kv_type_v = \"fp32\""},
+			{"--split-layer", "-1", "split_layer = -1"},
+			{"--expert-ratio", "-0.1", "expert_ratio = -0.1"},
+			{"--expert-ratio", "1.1", "expert_ratio = 1.1"},
+			{"--hip-vram-budget-gb", "-1", "hip_vram_budget_gb = -1"},
+			{"--hip-vram-budget-gb", "2000000", "hip_vram_budget_gb = 2000000"},
+			{"--metal-vram-budget-gb", "-0.5", "metal_vram_budget_gb = -0.5"},
+			{"--moe-cache-gb", "-0.5", "moe_cache_gb = -0.5"},
+			{"--moe-cache-slots", "-1", "moe_cache_slots = -1"},
+			{"--moe-cold-tier", "disk", "moe_cold_tier = \"disk\""},
+			{"--first-gpu", "tpu", "first_gpu = \"tpu\""},
+			{"--second-gpu", "tpu", "second_gpu = \"tpu\""},
+			{"--prefill-gpu", "tpu", "prefill_gpu = \"tpu\""},
+			{"--decode-gpu", "tpu", "decode_gpu = \"tpu\""},
+			{"--draft-mode", "bogus", "draft_mode = \"bogus\""},
+			{"--draft-tokens", "0", "draft_tokens = 0"},
+			{"--weights", "int2", "weights = \"int2\""},
+			{"--matmul-path", "npu", "matmul_path = \"npu\""},
+			{"--vision-gpu", "npu", "vision_gpu = \"npu\""},
+			{"--max-pdf-pages", "0", "max_pdf_pages = 0"},
+			{"--max-pdf-pages", "33", "max_pdf_pages = 33"},
+			{"--pdf-dpi", "71", "pdf_dpi = 71"},
+			{"--pdf-dpi", "301", "pdf_dpi = 301"},
+			{"--video-fps", "0.05", "video_fps = 0.05"},
+			{"--video-fps", "30.5", "video_fps = 30.5"},
+			{"--max-video-frames", "0", "max_video_frames = 0"},
+			{"--max-video-frames", "129", "max_video_frames = 129"},
+			{"--max-video-bytes", "1048575", "max_video_bytes = 1048575"},
+			{"--max-video-bytes", "268435457", "max_video_bytes = 268435457"},
+			{"--max-audio-bytes", "1048575", "max_audio_bytes = 1048575"},
+			{"--max-audio-bytes", "268435457", "max_audio_bytes = 268435457"},
+			{"--max-audio-seconds", "0", "max_audio_seconds = 0"},
+			{"--max-audio-seconds", "28801", "max_audio_seconds = 28801"},
+			{"--max-tts-chars", "63", "max_tts_chars = 63"},
+			{"--max-tts-chars", "32769", "max_tts_chars = 32769"},
+			{"--max-tts-seconds", "0", "max_tts_seconds = 0"},
+			{"--max-tts-seconds", "1801", "max_tts_seconds = 1801"},
+			{"--pd-min-prompt-tokens", "-1", "pd_min_prompt_tokens = -1"},
+		};
+		for (const ParityRejection &tc : cases) {
+			EngineOptions o{};
+			std::string cli_err;
+			const int cli_rc = parse_argv({tc.flag, tc.cli_val}, o, cli_err);
+			CHECK(cli_rc < 0);
+			CHECK(!cli_err.empty());
+
+			write_file(toml_path,
+			           "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			           "model = \"./model.gguf\"\n" +
+			                   std::string(tc.toml_line) + "\n");
+			RouterConfig rcfg;
+			std::string toml_err;
+			const int toml_rc =
+				load_router_config(toml_path, models_dir, false, rcfg, &toml_err);
+			CHECK(toml_rc == -EINVAL);
+			CHECK(!toml_err.empty());
+		}
+
+		/* Additional CLI-only range bounds (samplers, ngram). */
+		const std::pair<const char *, const char *> cli_only_bad[] = {
+			{"--ngram-min-match", "0"},
+			{"--ngram-min-match", "65"},
+			{"--min-p", "-0.1"},
+			{"--min-p", "1.1"},
+			{"--typical-p", "0.0"},
+			{"--typical-p", "1.1"},
+			{"--repeat-penalty", "0.0"},
+			{"--repeat-penalty", "10.1"},
+			{"--repeat-last-n", "-2"},
+			{"--repeat-last-n", "4097"},
+			{"--xtc-probability", "-0.1"},
+			{"--xtc-probability", "1.1"},
+			{"--xtc-threshold", "-0.1"},
+			{"--xtc-threshold", "0.6"},
+			{"--dry-multiplier", "-0.1"},
+			{"--dry-multiplier", "10.1"},
+			{"--dry-base", "0.9"},
+			{"--dry-base", "10.1"},
+			{"--dry-allowed-length", "0"},
+			{"--dry-allowed-length", "257"},
+			{"--dry-penalty-last-n", "-2"},
+			{"--dry-penalty-last-n", "4097"},
+		};
+		for (const auto &p : cli_only_bad) {
+			EngineOptions o{};
+			std::string cli_err;
+			CHECK(parse_argv({p.first, p.second}, o, cli_err) < 0);
+			CHECK(!cli_err.empty());
+		}
+	}
+
+	std::printf(
+		"  [PASS] bound option round-trip, usage coverage, and CLI/TOML range parity\n");
+}
+
 } /* namespace */
 
 int main()
@@ -951,6 +1393,7 @@ int main()
 	test_canonical_enum_roundtrips();
 	test_router_to_child_argv_roundtrip();
 	test_cinder_daemon_check_canonical_gpu_parsing();
+	test_bound_options_roundtrip_and_parity();
 	std::printf("All engine_options round-trip tests passed.\n");
 	return 0;
 }

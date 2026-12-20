@@ -11,14 +11,20 @@
 
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace cinder
 {
+
+struct EngineOptions;
+enum class MoeColdTier : uint32_t;
 
 enum class BackendKind : uint32_t {
 	Cpu = 0,
@@ -261,6 +267,38 @@ inline bool parse_draft_mode_name(std::string_view s, DraftMode &out)
 	return false;
 }
 
+inline const char *backend_kind_name(BackendKind k)
+{
+	switch (k) {
+	case BackendKind::Cpu:
+		return "cpu";
+	case BackendKind::Metal:
+		return "metal";
+	case BackendKind::Hip:
+		return "hip";
+	case BackendKind::Cuda:
+		return "cuda";
+	}
+	return "metal";
+}
+
+inline const char *draft_mode_name(DraftMode d)
+{
+	switch (d) {
+	case DraftMode::External:
+		return "external";
+	case DraftMode::Mtp:
+		return "mtp";
+	case DraftMode::DFlash2:
+		return "dflash2";
+	case DraftMode::Ngram:
+		return "ngram";
+	case DraftMode::Eagle3:
+		return "eagle3";
+	}
+	return "external";
+}
+
 inline bool parse_backend_kind(std::string_view s, BackendKind &out)
 {
 	if (s == "cpu") {
@@ -382,6 +420,38 @@ inline bool parse_matmul_path_name(std::string_view s, MatmulPath &out)
 	return false;
 }
 
+inline const char *head_screen_mode_name(HeadScreenMode m)
+{
+	switch (m) {
+	case HeadScreenMode::Auto:
+		return "auto";
+	case HeadScreenMode::On:
+		return "on";
+	case HeadScreenMode::Off:
+		return "off";
+	}
+	return "auto";
+}
+
+inline bool parse_head_screen_mode_name(std::string_view s, HeadScreenMode &out)
+{
+	if (s == "auto") {
+		out = HeadScreenMode::Auto;
+		return true;
+	}
+	if (s == "on") {
+		out = HeadScreenMode::On;
+		return true;
+	}
+	if (s == "off") {
+		out = HeadScreenMode::Off;
+		return true;
+	}
+	return false;
+}
+
+bool parse_moe_cold_tier_name(std::string_view s, MoeColdTier &out);
+
 enum class OptionValueKind : uint8_t {
 	Flag = 0,
 	String = 1,
@@ -390,18 +460,90 @@ enum class OptionValueKind : uint8_t {
 	Enum = 4,
 };
 
+enum class OptionHelpGroup : uint8_t {
+	ModelPlacement = 0,
+	Speculative = 1,
+	SamplingAndCache = 2,
+	KvCacheAndSwap = 3,
+	FabricAndDiagnostics = 4,
+	Vision = 5,
+	AudioStt = 6,
+	AudioTts = 7,
+	ServerOnly = 8,
+};
+
+struct OptionIntBounds {
+	bool has_bounds = false;
+	int64_t min_val = 0;
+	int64_t max_val = 0;
+};
+
+struct OptionFloatBounds {
+	bool has_bounds = false;
+	double min_val = 0.0;
+	bool min_inclusive = true;
+	double max_val = 0.0;
+	bool max_inclusive = true;
+};
+
+struct EngineCliState {
+	bool first_gpu_set = false;
+	bool second_gpu_set = false;
+	bool target_gpu_set = false;
+	bool draft_gpu_set = false;
+	bool kv_type_k_set = false;
+	bool kv_type_v_set = false;
+	bool prefix_cache_dir_set = false;
+	bool hybrid_agree_set = false;
+	bool pd_min_prompt_tokens_set = false;
+	bool matmul_path_set = false;
+	bool force_staged_set = false;
+	bool split_layer_set = false;
+	bool expert_ratio_set = false;
+};
+
+struct EngineOptionSpec;
+
+using OptionCliParseFn = int (*)(const EngineOptionSpec &spec, const char *flag_used,
+                                 const char *val, EngineOptions &opts, EngineCliState *state,
+                                 std::string &err);
+using OptionArgvEmitFn = void (*)(const EngineOptionSpec &spec, const EngineOptions &opts,
+                                  const EngineOptions &defaults, std::vector<std::string> &out);
+using OptionFilterFn = bool (*)(const EngineOptionSpec &spec);
+
 struct EngineOptionSpec {
 	std::string_view flag;
 	OptionValueKind value_kind = OptionValueKind::Flag;
 	bool router_reserved = false;
 	std::string_view router_toml_key;
 	bool two_arg_extra = false;
+
+	bool cli_exposed = false;
+	std::string_view cli_alias;
+	OptionHelpGroup help_group = OptionHelpGroup::ModelPlacement;
+	std::string_view help_metavar;
+	std::string_view help_summary;
+	OptionIntBounds int_bounds{};
+	OptionFloatBounds float_bounds{};
+	OptionCliParseFn parse_cli = nullptr;
+	OptionArgvEmitFn emit_argv = nullptr;
 };
 
 std::span<const EngineOptionSpec> canonical_engine_option_specs();
 const EngineOptionSpec *find_engine_option_spec(std::string_view flag);
+const EngineOptionSpec *find_engine_option_by_toml_key(std::string_view toml_key);
 std::string join_canonical_names(std::span<const std::string_view> names,
                                  std::string_view sep = "|");
+
+int parse_bound_engine_flag(const char *arg, int &i, int argc, char **argv, EngineOptions &opts,
+                            bool &handled, std::string &err, EngineCliState *state = nullptr);
+void append_bound_engine_argv(const EngineOptions &opts, const EngineOptions &defaults,
+                              std::vector<std::string> &out);
+void append_bound_engine_argv_filtered(const EngineOptions &opts, const EngineOptions &defaults,
+                                       OptionFilterFn filter, std::vector<std::string> &out);
+bool append_bound_engine_flag(std::string_view flag, const EngineOptions &opts,
+                              const EngineOptions &defaults, std::vector<std::string> &out);
+std::string format_engine_options_usage();
 
 inline bool is_canonical_exec_mode(std::string_view s, bool allow_auto = true)
 {
@@ -432,6 +574,87 @@ inline bool parse_option_u32(std::string_view s, uint32_t &out)
 	out = static_cast<uint32_t>(v);
 	return true;
 }
+
+inline bool parse_option_u64(std::string_view s, uint64_t &out)
+{
+	if (s.empty() || !std::isdigit(static_cast<unsigned char>(s.front())))
+		return false;
+	const std::string buf(s);
+	char *end = nullptr;
+	errno = 0;
+	const unsigned long long v = std::strtoull(buf.c_str(), &end, 10);
+	if (errno != 0 || end != buf.c_str() + buf.size())
+		return false;
+	out = static_cast<uint64_t>(v);
+	return true;
+}
+
+inline bool parse_option_i32(std::string_view s, int32_t &out)
+{
+	if (s.empty())
+		return false;
+	if (s.front() != '-' && !std::isdigit(static_cast<unsigned char>(s.front())))
+		return false;
+	const std::string buf(s);
+	char *end = nullptr;
+	errno = 0;
+	const long v = std::strtol(buf.c_str(), &end, 10);
+	if (errno != 0 || end != buf.c_str() + buf.size() || v < INT32_MIN || v > INT32_MAX)
+		return false;
+	out = static_cast<int32_t>(v);
+	return true;
+}
+
+inline bool parse_option_f32(std::string_view s, float &out)
+{
+	if (s.empty() || std::isspace(static_cast<unsigned char>(s.front())))
+		return false;
+	const std::string buf(s);
+	char *end = nullptr;
+	errno = 0;
+	const float v = std::strtof(buf.c_str(), &end);
+	if (errno != 0 || end != buf.c_str() + buf.size() || !std::isfinite(v))
+		return false;
+	out = v;
+	return true;
+}
+
+inline bool parse_option_f64(std::string_view s, double &out)
+{
+	if (s.empty() || std::isspace(static_cast<unsigned char>(s.front())))
+		return false;
+	const std::string buf(s);
+	char *end = nullptr;
+	errno = 0;
+	const double v = std::strtod(buf.c_str(), &end);
+	if (errno != 0 || end != buf.c_str() + buf.size() || !std::isfinite(v))
+		return false;
+	out = v;
+	return true;
+}
+
+inline bool check_option_int_bounds(const EngineOptionSpec &spec, int64_t val)
+{
+	if (!spec.int_bounds.has_bounds)
+		return true;
+	return val >= spec.int_bounds.min_val && val <= spec.int_bounds.max_val;
+}
+
+inline bool check_option_float_bounds(const EngineOptionSpec &spec, double val)
+{
+	if (!std::isfinite(val))
+		return false;
+	if (!spec.float_bounds.has_bounds)
+		return true;
+	const bool lo_ok = spec.float_bounds.min_inclusive ? (val >= spec.float_bounds.min_val)
+	                                                   : (val > spec.float_bounds.min_val);
+	const bool hi_ok = spec.float_bounds.max_inclusive ? (val <= spec.float_bounds.max_val)
+	                                                   : (val < spec.float_bounds.max_val);
+	return lo_ok && hi_ok;
+}
+
+std::string format_option_int_bounds_error(std::string_view key, const EngineOptionSpec &spec);
+std::string format_option_float_bounds_error(std::string_view key, const EngineOptionSpec &spec);
 
 /*
  * Canonical --prefill-chunk argument grammar:
