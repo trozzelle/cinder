@@ -327,19 +327,6 @@ bool parse_gpu_name(const std::string &s, FitGpuChoice &out)
 	return false;
 }
 
-bool parse_u32_str(const std::string &s, uint32_t &out)
-{
-	if (s.empty() || !std::isdigit(static_cast<unsigned char>(s[0])))
-		return false;
-	char *end = nullptr;
-	errno = 0;
-	unsigned long v = std::strtoul(s.c_str(), &end, 10);
-	if (errno != 0 || end == s.c_str() || *end != '\0' || v > 0xFFFFFFFFul)
-		return false;
-	out = static_cast<uint32_t>(v);
-	return true;
-}
-
 bool parse_auto_policy_name(const std::string &s, AutoPolicy &out)
 {
 	return cinder::parse_auto_policy_name(s, out);
@@ -373,7 +360,8 @@ bool parse_moe_cold_tier_name(const std::string &s, std::string &out)
 
 bool parse_matmul_name(const std::string &s, std::string &out)
 {
-	if (s != "auto" && s != "scalar" && s != "wmma" && s != "mpp")
+	MatmulPath parsed{};
+	if (!parse_matmul_path_name(s, parsed))
 		return false;
 	out = s;
 	return true;
@@ -623,10 +611,21 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 			++i;
 		} else if (a == "--prefill-chunk") {
 			uint32_t chunk = 0u;
-			if (!parse_u32_str(out[i + 1u], chunk)) {
+			bool is_explicit = false;
+			uint32_t auto_cap = 0u;
+			if (!parse_prefill_chunk_arg(out[i + 1u], chunk, is_explicit, auto_cap)) {
+				return d.fail(v->line,
+				              "invalid --prefill-chunk value '" + out[i + 1u] +
+				                      "' in 'extra_args' (expected >= 0, 0 = auto, "
+				                      "or auto:<N> with N >= 1)");
+			}
+			++i;
+		} else if (a == "--kv-pool-tokens") {
+			uint32_t tokens = 0u;
+			if (!parse_option_u32(out[i + 1u], tokens)) {
 				return d.fail(
 					v->line,
-					"invalid --prefill-chunk value '" + out[i + 1u] +
+					"invalid --kv-pool-tokens value '" + out[i + 1u] +
 						"' in 'extra_args' (expected an integer >= 0)");
 			}
 			++i;

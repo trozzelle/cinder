@@ -9,7 +9,10 @@
 
 #include "kv_block_pool.h"
 
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
@@ -358,6 +361,27 @@ inline const char *matmul_path_name(MatmulPath p)
 	return "unknown";
 }
 
+inline bool parse_matmul_path_name(std::string_view s, MatmulPath &out)
+{
+	if (s == "auto") {
+		out = MatmulPath::Auto;
+		return true;
+	}
+	if (s == "scalar") {
+		out = MatmulPath::Scalar;
+		return true;
+	}
+	if (s == "wmma") {
+		out = MatmulPath::Wmma;
+		return true;
+	}
+	if (s == "mpp") {
+		out = MatmulPath::Mpp;
+		return true;
+	}
+	return false;
+}
+
 enum class OptionValueKind : uint8_t {
 	Flag = 0,
 	String = 1,
@@ -391,6 +415,49 @@ inline bool is_canonical_kv_type(std::string_view s)
 {
 	KvCacheType unused{};
 	return parse_kv_cache_type(s, unused);
+}
+
+inline bool parse_option_u32(std::string_view s, uint32_t &out)
+{
+	if (s.empty())
+		return false;
+	uint64_t v = 0u;
+	for (unsigned char c : s) {
+		if (c < '0' || c > '9')
+			return false;
+		v = v * 10u + static_cast<uint64_t>(c - '0');
+		if (v > 0xFFFFFFFFull)
+			return false;
+	}
+	out = static_cast<uint32_t>(v);
+	return true;
+}
+
+/*
+ * Canonical --prefill-chunk argument grammar:
+ *   "0"        -> auto (out_chunk = 0, out_explicit = false, out_auto_cap = 0)
+ *   "<N>"      -> explicit N >= 1 (out_chunk = N, out_explicit = true, out_auto_cap = 0)
+ *   "auto:<N>" -> auto capped at N >= 1 (out_chunk = 0, out_explicit = false, out_auto_cap = N)
+ */
+inline bool parse_prefill_chunk_arg(std::string_view raw, uint32_t &out_chunk, bool &out_explicit,
+                                    uint32_t &out_auto_cap)
+{
+	if (raw.size() > 5u && raw.substr(0u, 5u) == "auto:") {
+		uint32_t cap = 0u;
+		if (!parse_option_u32(raw.substr(5u), cap) || cap == 0u)
+			return false;
+		out_chunk = 0u;
+		out_explicit = false;
+		out_auto_cap = cap;
+		return true;
+	}
+	uint32_t val = 0u;
+	if (!parse_option_u32(raw, val))
+		return false;
+	out_chunk = val;
+	out_explicit = (val > 0u);
+	out_auto_cap = 0u;
+	return true;
 }
 
 } /* namespace cinder */

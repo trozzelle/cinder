@@ -111,6 +111,8 @@ LayerStateBreakdown estimate_layer_state_breakdown(const ModelConfig &cfg, uint3
                                                    RecurrentStateFormat live_fmt,
                                                    bool include_paged_kv = true);
 
+uint64_t fit_physical_kv_token_rows(uint32_t ctx_len, uint32_t slots, uint32_t kv_pool_tokens);
+
 struct PartitionStateEstimate {
 	uint64_t kv_bytes_per_token = 0u;
 	uint64_t fixed_swa_ring_bytes = 0u; /* Across n_slots */
@@ -137,6 +139,20 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
                                           bool experts_only, bool has_head, uint32_t ctx_len);
 
 /* Single-source drafter sizing (replaces model_fit.cpp + cinder_device_pool.cpp copies) */
+struct MtpStateGeometry {
+	uint64_t kv_bytes_per_token = 0u; /* Contiguous 1-slot FP16 KV + linear DSA indexer rows */
+	uint64_t fixed_tail_bytes = 0u;   /* Pooled DSA tail rows (HIP allocates ctx/kpool + 2) */
+	uint64_t total_bytes(uint32_t ctx_len) const
+	{
+		return fixed_tail_bytes + static_cast<uint64_t>(ctx_len) * kv_bytes_per_token;
+	}
+};
+
+MtpStateGeometry estimate_mtp_state_geometry(const ModelConfig &cfg);
+
+/* Resident dense MLA kv_b bytes for an MTP layer (Metal materializes FP16; HIP materializes FP32). */
+uint64_t estimate_mtp_mla_dense_kvb_bytes(const ModelConfig &cfg, bool fp32_resident);
+
 uint64_t estimate_dflash2_drafter_memory_bytes(const DFlash2Config &d2_cfg,
                                                const ModelConfig &target_cfg,
                                                const std::string &dflash2_dir,

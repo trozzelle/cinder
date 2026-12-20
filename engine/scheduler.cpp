@@ -542,8 +542,13 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 {
 	const uint32_t eff_slots = std::max<uint32_t>(1u, n_slots);
 	const uint32_t rec_hist = cfg.is_inkling2() ? 0u : (hist_slots + 1u);
+	const uint32_t base_pchunk =
+		(opts.prefill_chunk > 0u) ? opts.prefill_chunk : kDefaultPrefillChunk;
+	const uint32_t verify_rows =
+		(opts.mode == ExecMode::Speculative) ? spec_max_verify_rows(opts) : 0u;
+	const uint32_t eff_pchunk = std::max<uint32_t>(base_pchunk, verify_rows);
 	const PartitionStateEstimate est = estimate_partition_state_bytes(
-		cfg, layer, layer + 1u, ctx_len, opts.prefill_chunk, eff_slots, eff_slots, rec_hist,
+		cfg, layer, layer + 1u, ctx_len, eff_pchunk, eff_slots, eff_slots, rec_hist,
 		opts.kv_type_k, opts.kv_type_v, opts.state_format, include_paged_kv);
 	return est.total_bytes(ctx_len, eff_slots, opts.kv_pool_tokens);
 }
@@ -931,28 +936,15 @@ uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 			}
 		}
 		if (has_kvb) {
-			const MlaParams &mp = cfg.mla;
-			const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
-					       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
-					       mp.kv_lora_rank * sizeof(uint16_t);
+			const uint64_t dense =
+				estimate_mtp_mla_dense_kvb_bytes(cfg, /*fp32_resident=*/false);
 			mtp_w = mtp_w - std::min(mtp_w, stored) + dense;
 		}
 	}
 	bytes += mtp_w;
 
-	/* Contiguous 1-slot FP16 MTP KV cache (+ DSA indexer state for GLM-5.3). */
-	const uint64_t seq = static_cast<uint64_t>(ctx_len);
-	if (cfg.uses_mla()) {
-		bytes += seq * static_cast<uint64_t>(mla_compressed_kv_row_elems(cfg.mla)) * sizeof(uint16_t);
-	} else {
-		bytes += 2ull * seq * static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim * sizeof(uint16_t);
-	}
-	if (cfg.is_glm5() && cfg.glm5.dsa.head_dim > 0u) {
-		const DsaIndexerParams &dp = cfg.glm5.dsa;
-		bytes += seq * 2ull * dp.head_dim * sizeof(float);
-		if (dp.kpool > 0u)
-			bytes += ((seq / dp.kpool) + 2ull) * dp.head_dim * sizeof(float);
-	}
+	/* Contiguous 1-slot FP16 MTP KV cache (+ DSA indexer state for GLM-5.3) via shared geometry. */
+	bytes += estimate_mtp_state_geometry(cfg).total_bytes(ctx_len);
 
 	if (standalone)
 		bytes += estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
@@ -1070,9 +1062,13 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device, const ModelStore &st
                                     uint32_t layer_end = 0u, bool has_head = true,
                                     uint32_t moe_cache_slots = 0u)
 {
-	const uint32_t ceiling = auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
+	const uint32_t device_ceiling = auto_prefill_chunk_ceiling(device, cfg, opts.calibrated);
+	const uint32_t ceiling =
+		(opts.prefill_chunk_auto_cap > 0u)
+			? std::min<uint32_t>(device_ceiling, opts.prefill_chunk_auto_cap)
+			: device_ceiling;
 	if (ceiling <= kDefaultPrefillChunk)
-		return kDefaultPrefillChunk;
+		return (opts.prefill_chunk_auto_cap > 0u) ? ceiling : kDefaultPrefillChunk;
 
 	const uint32_t eff_layer_end =
 		(layer_end > 0u) ? std::min(layer_end, cfg.n_layers) : cfg.n_layers;
@@ -1195,49 +1191,23 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
 
 AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
 {
-	switch (opts.mode) {
-	case ExecMode::SingleHip:
+	const FitGpuChoice dev = fit_auto_prefill_chunk_device(
+		opts.mode, static_cast<FitGpuChoice>(opts.prefill_gpu));
+	if (dev == FitGpuChoice::Hip)
 		return AutoChunkDevice::Hip;
-	case ExecMode::SingleMetal:
+	if (dev == FitGpuChoice::Metal)
 		return AutoChunkDevice::Metal;
-	case ExecMode::PrefillDecode:
-	case ExecMode::PrefillAccel:
-		/* Only the prefill GPU runs remote prefill chunks; the decode GPU owns batched decode. */
-		if (opts.prefill_gpu == GpuChoice::Hip)
-			return AutoChunkDevice::Hip;
-		if (opts.prefill_gpu == GpuChoice::Metal)
-			return AutoChunkDevice::Metal;
-		return AutoChunkDevice::None;
-	default:
-		return AutoChunkDevice::None;
-	}
+	return AutoChunkDevice::None;
 }
 
 uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg,
                                     const CalibratedEngineOverrides &cal)
 {
-	const bool many_experts = cfg.n_experts >= 64u;
-	switch (device) {
-	case AutoChunkDevice::Hip:
-		if (cal.hip_active) {
-			const uint32_t c = many_experts ? cal.hip_prefill_chunk_moe
-			                                : cal.hip_prefill_chunk_dense;
-			if (c >= kDefaultPrefillChunk)
-				return c;
-		}
-		return many_experts ? 2048u : 512u;
-	case AutoChunkDevice::Metal:
-		if (cal.metal_active) {
-			const uint32_t c = many_experts ? cal.metal_prefill_chunk_moe
-			                                : cal.metal_prefill_chunk_dense;
-			if (c >= kDefaultPrefillChunk)
-				return c;
-		}
-		return many_experts ? 512u : kDefaultPrefillChunk;
-	case AutoChunkDevice::None:
-		break;
-	}
-	return kDefaultPrefillChunk;
+	const FitGpuChoice dev = (device == AutoChunkDevice::Hip)
+	                                 ? FitGpuChoice::Hip
+	                                 : ((device == AutoChunkDevice::Metal) ? FitGpuChoice::Metal
+	                                                                       : FitGpuChoice::Cpu);
+	return fit_auto_prefill_chunk_ceiling(dev, cfg.n_experts, cal);
 }
 
 uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg)
@@ -3201,7 +3171,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			                                                   : kDefaultPrefillChunk;
 			const KvPoolConfig sc_kv_cfg = build_paged_kv_config(
 				opts_, cfg_, opts_.context_len, effective_slots_, pool_tokens,
-				is_d2 ? pchunk : std::max(pchunk, spec_max_verify_rows(opts_)),
+				std::max(pchunk, spec_max_verify_rows(opts_)),
 				/*allow_grow=*/true);
 			rc = primary_->alloc_state_paged(sc_kv_cfg);
 			if (rc != 0) {
@@ -3360,10 +3330,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk
 			                                                   : kDefaultPrefillChunk;
-			const KvPoolConfig kv_cfg =
-				build_paged_kv_config(opts_, cfg_, opts_.context_len,
-			                              effective_slots_, pool_tokens, pchunk,
-			                              /*allow_grow=*/true);
+			const KvPoolConfig kv_cfg = build_paged_kv_config(
+				opts_, cfg_, opts_.context_len, effective_slots_, pool_tokens,
+				std::max(pchunk, spec_max_verify_rows(opts_)),
+				/*allow_grow=*/true);
 			rc = primary_->alloc_state_paged(kv_cfg);
 			if (rc == 0 && secondary_)
 				rc = secondary_->alloc_state(opts_.context_len);

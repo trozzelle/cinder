@@ -106,6 +106,8 @@ struct EngineOptions {
 	 */
 	uint32_t prefill_chunk = kDefaultPrefillChunk;
 	bool prefill_chunk_explicit = false;
+	/* Optional upper bound on auto-sized prefill_chunk (0 = uncapped; set by --prefill-chunk auto:<N>). */
+	uint32_t prefill_chunk_auto_cap = 0u;
 	float temperature = 0.0f; /* 0 = greedy */
 	float top_p = 0.95f;
 	uint32_t top_k = 40;

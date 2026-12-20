@@ -2543,6 +2543,30 @@ void test_lora_per_layer_footprint_and_auto_isq()
 		freq.explicit_mode = FitExecMode::SingleMetal;
 		freq.policy = AutoPolicy::MetalOnly;
 		CHECK(plan_model_fit(fp_with_lora, tight_hw, freq).fits);
+
+		/* Verify inspect_model_isq matches resolve_auto_isq_scheme() directly on a single metadata store. */
+		std::unique_ptr<ModelStore> single_store;
+		CHECK(open_model_store(model_dir, single_store, &err,
+		                       ModelStoreOpenMode::Metadata) == 0 &&
+		      single_store);
+		ModelConfig scfg;
+		CHECK(single_store->parse_model_config(scfg, &err) == 0);
+		ModelFootprint delta;
+		delta.total_weight_bytes = lora_bytes;
+		delta.shared_trunk_bytes = lora_bytes;
+		delta.per_layer_bytes.assign(scfg.n_layers, 0u);
+		delta.per_layer_bytes[0] = lora_bytes;
+		AutoIsqExtraFootprint extras{};
+		extras.lora_delta = &delta;
+		IsqOptions auto_opts{};
+		auto_opts.is_auto = true;
+		IsqScheme direct_scheme = IsqScheme::None;
+		ModelFootprint direct_fp{};
+		CHECK(resolve_auto_isq_scheme(*single_store, scfg, tight_hw, freq, auto_opts,
+		                              direct_scheme, nullptr, RecurrentStateFormat::Fp32,
+		                              0u, &extras, &direct_fp) == 0);
+		CHECK_STR(resolved_with_lora, isq_scheme_name(direct_scheme));
+		CHECK(fp_with_lora.total_weight_bytes == direct_fp.total_weight_bytes + lora_bytes);
 	}
 
 	const std::string cmd = "rm -rf '" + root + "'";
@@ -2667,10 +2691,170 @@ void test_router_drafter_sizing_matches_geometry()
 		CHECK(r.plan.metal_bytes == 4ull * kGiB);
 	}
 
+	/* Same-GPU External draft model: router must size the draft checkpoint through
+	 * inspect_standalone_spec_drafter_fit() and charge its weights + KV on the shared GPU. */
+	{
+		auto write_tiny_draft_gguf = [](const std::string &path, uint32_t n_layers) {
+			std::vector<uint8_t> out;
+			auto push_pod = [&](auto v) {
+				uint8_t b[sizeof(v)];
+				std::memcpy(b, &v, sizeof(v));
+				out.insert(out.end(), b, b + sizeof(v));
+			};
+			auto push_str = [&](const std::string &s) {
+				push_pod(static_cast<uint64_t>(s.size()));
+				out.insert(out.end(), s.begin(), s.end());
+			};
+			auto add_kv_str = [&](const std::string &k, const std::string &v) {
+				push_str(k);
+				push_pod(static_cast<uint32_t>(8u)); /* GgufValType::String */
+				push_str(v);
+			};
+			auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+				push_str(k);
+				push_pod(static_cast<uint32_t>(4u)); /* GgufValType::Uint32 */
+				push_pod(v);
+			};
+			const uint64_t d = 64u, d_ff = 128u, hd = 16u, nh = 4u, nkv = 2u,
+				       vocab = 32u;
+			std::vector<std::pair<std::string, std::vector<uint64_t>>> tensors = {
+				{"token_embd.weight", {d, vocab}},
+				{"output_norm.weight", {d}},
+			};
+			for (uint32_t l = 0u; l < n_layers; ++l) {
+				const std::string p = "blk." + std::to_string(l) + ".";
+				tensors.push_back({p + "attn_norm.weight", {d}});
+				tensors.push_back({p + "ffn_norm.weight", {d}});
+				tensors.push_back({p + "attn_q.weight", {d, nh * hd}});
+				tensors.push_back({p + "attn_k.weight", {d, nkv * hd}});
+				tensors.push_back({p + "attn_v.weight", {d, nkv * hd}});
+				tensors.push_back({p + "attn_output.weight", {nh * hd, d}});
+				tensors.push_back({p + "ffn_gate.weight", {d, d_ff}});
+				tensors.push_back({p + "ffn_up.weight", {d, d_ff}});
+				tensors.push_back({p + "ffn_down.weight", {d_ff, d}});
+			}
+			push_pod(static_cast<uint32_t>(0x46554747u));
+			push_pod(static_cast<uint32_t>(3u));
+			push_pod(static_cast<uint64_t>(tensors.size()));
+			push_pod(static_cast<uint64_t>(7u));
+			add_kv_str("general.architecture", "qwen3");
+			add_kv_u32("qwen3.block_count", n_layers);
+			add_kv_u32("qwen3.embedding_length", static_cast<uint32_t>(d));
+			add_kv_u32("qwen3.feed_forward_length", static_cast<uint32_t>(d_ff));
+			add_kv_u32("qwen3.attention.head_count", static_cast<uint32_t>(nh));
+			add_kv_u32("qwen3.attention.head_count_kv", static_cast<uint32_t>(nkv));
+			add_kv_u32("qwen3.attention.key_length", static_cast<uint32_t>(hd));
+			size_t rel = 0u;
+			for (const auto &t : tensors) {
+				uint64_t n = 1u;
+				for (uint64_t v : t.second)
+					n *= v;
+				push_str(t.first);
+				push_pod(static_cast<uint32_t>(t.second.size()));
+				for (uint64_t v : t.second)
+					push_pod(v);
+				push_pod(static_cast<uint32_t>(0u)); /* GgmlType::F32 */
+				push_pod(static_cast<uint64_t>(rel));
+				rel = (rel + static_cast<size_t>(n) * sizeof(float) + 31u) &
+				      ~size_t{31u};
+			}
+			while ((out.size() % 32u) != 0u)
+				out.push_back(0u);
+			out.resize(out.size() + rel, 0u);
+			std::ofstream f(path, std::ios::binary | std::ios::trunc);
+			f.write(reinterpret_cast<const char *>(out.data()),
+			        static_cast<std::streamsize>(out.size()));
+			CHECK(f.good());
+		};
+		const std::string draft_path = root + "/draft.gguf";
+		const std::string draft_big_path = root + "/draft_big.gguf";
+		write_tiny_draft_gguf(draft_path, 2u);
+		write_tiny_draft_gguf(draft_big_path, 6u);
+
+		EngineOptions eo{};
+		eo.draft_mode = DraftMode::External;
+		eo.draft_model_path = draft_path;
+		eo.context_len = 2048u;
+		eo.prefill_chunk = prefill_chunk;
+		eo.draft_tokens = draft_tokens;
+		eo.draft_tokens_explicit = true;
+		eo.kv_type_k = KvCacheType::F16;
+		eo.kv_type_v = KvCacheType::F16;
+		eo.target_gpu = GpuChoice::Hip;
+		eo.draft_gpu = GpuChoice::Hip;
+		FitRequest expected_req{};
+		std::string serr;
+		CHECK(inspect_standalone_spec_drafter_fit(eo, "", expected_req, &serr) == 0);
+		CHECK(expected_req.spec_draft_sized);
+		CHECK(expected_req.spec_draft_fixed_bytes > 0u);
+
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m;
+		m.id = "spec-ext-same-gpu";
+		m.model = "spec-ext-same-gpu";
+		m.model_path = "mem://spec-ext";
+		m.mode_auto = false;
+		m.mode = FitExecMode::Speculative;
+		m.first_gpu = FitGpuChoice::Hip;
+		m.second_gpu = FitGpuChoice::Hip;
+		m.context_len = 2048u;
+		m.draft_model_path = draft_path;
+		m.draft_tokens = draft_tokens;
+		m.extra_args = {"--prefill-chunk", std::to_string(prefill_chunk)};
+		c.footprints[m.model_path] = make_footprint(4ull * kGiB);
+
+		init_ok(pool, make_config({m}));
+		AcquireResult r = pool.acquire("spec-ext-same-gpu", 1000u);
+		CHECK(r.ok());
+		const uint64_t expected_draft =
+			expected_req.spec_draft_fixed_bytes +
+			2048ull * expected_req.spec_draft_kv_bytes_per_token;
+		CHECK(r.plan.hip_bytes == 4ull * kGiB + expected_draft);
+		CHECK(r.plan.metal_bytes == 0u);
+
+		/* Reloading in Speculative mode with a larger draft_model_path must invalidate
+		 * the cached drafter reservation and charge the replacement checkpoint. */
+		EngineOptions eo_big = eo;
+		eo_big.draft_model_path = draft_big_path;
+		FitRequest expected_big{};
+		CHECK(inspect_standalone_spec_drafter_fit(eo_big, "", expected_big, &serr) == 0);
+		const uint64_t expected_big_draft =
+			expected_big.spec_draft_fixed_bytes +
+			2048ull * expected_big.spec_draft_kv_bytes_per_token;
+		CHECK(expected_big_draft > expected_draft);
+
+		r.lease.release();
+		std::string rerr;
+		CHECK(pool.unload_model("spec-ext-same-gpu", false, &rerr) == 0);
+		RouterModelConfig m_big = m;
+		m_big.draft_model_path = draft_big_path;
+		CHECK(pool.reload_config(make_config({m_big}), &rerr) == 0);
+		AcquireResult r_after = pool.acquire("spec-ext-same-gpu", 2000u);
+		CHECK(r_after.ok());
+		CHECK(r_after.plan.hip_bytes == 4ull * kGiB + expected_big_draft);
+
+		/* Pinned validation must also inspect standalone External drafters: a pinned
+		 * model whose target alone fits HIP but target + external draft exceeds budget
+		 * must be rejected. */
+		FakeCluster c_pin;
+		DevicePoolManager pin_pool(c_pin.ops());
+		RouterModelConfig m_pin = m;
+		m_pin.id = "spec-ext-pin";
+		m_pin.pin = true;
+		/* Pick target bytes that fit the HIP budget alone, while target + draft overflows. */
+		const uint64_t hip_budget = r.plan.hip_budget_bytes;
+		const uint64_t target_bytes = hip_budget - expected_draft / 2u;
+		c_pin.footprints[m_pin.model_path] = make_footprint(target_bytes);
+		std::string perr;
+		CHECK(pin_pool.init(make_config({m_pin}), &perr) == -ENOMEM);
+	}
+
 	const std::string cmd = "rm -rf '" + root + "'";
 	int rc = std::system(cmd.c_str());
 	(void)rc;
-	std::printf("  [PASS] router DFlash2 & EAGLE-3 sizing matches model_memory_geometry\n");
+	std::printf("  [PASS] router DFlash2, EAGLE-3 & standalone External drafter sizing matches "
+	            "model_memory_geometry\n");
 }
 
 void test_router_prefill_chunk_swa_sizing()
@@ -2728,19 +2912,675 @@ void test_router_prefill_chunk_swa_sizing()
 		c.footprints["mem://swa"] = fp;
 		init_ok(pool, make_config({m_def, m_2048}));
 
+		EngineOptions eo128{};
+		eo128.prefill_chunk = 128u;
+		eo128.max_batch_size = slots;
+		EngineOptions eo2048{};
+		eo2048.prefill_chunk = 2048u;
+		eo2048.max_batch_size = slots;
+		const uint64_t sc128 = estimate_partition_scratch_bytes(
+			swa_cfg, eo128, /*experts_only=*/false, /*has_head=*/true, ctx_len);
+		const uint64_t sc2048 = estimate_partition_scratch_bytes(
+			swa_cfg, eo2048, /*experts_only=*/false, /*has_head=*/true, ctx_len);
+
 		AcquireResult r_def = pool.acquire("swa-def", 1000u);
 		CHECK(r_def.ok());
 		CHECK(r_def.plan.chosen_mode == FitExecMode::SingleMetal);
-		CHECK(r_def.plan.metal_bytes == 4ull * kGiB + s128.total_bytes(ctx_len, slots));
+		CHECK(r_def.plan.metal_bytes ==
+		      4ull * kGiB + s128.total_bytes(ctx_len, slots) + sc128);
 
 		AcquireResult r_2048 = pool.acquire("swa-2048", 2000u);
 		CHECK(r_2048.ok());
 		CHECK(r_2048.plan.chosen_mode == FitExecMode::SingleMetal);
-		CHECK(r_2048.plan.metal_bytes == 4ull * kGiB + s2048.total_bytes(ctx_len, slots));
+		CHECK(r_2048.plan.metal_bytes ==
+		      4ull * kGiB + s2048.total_bytes(ctx_len, slots) + sc2048);
 		CHECK(r_2048.plan.metal_bytes > r_def.plan.metal_bytes);
 	}
 
 	std::printf("  [PASS] router extra_args --prefill-chunk 2048 sizes SWA ring\n");
+}
+
+void test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq()
+{
+	/* 1. Reservation bytes and child-equivalent FitRequest for small/large --kv-pool-tokens and kv_pool_grow. */
+	{
+		ModelFootprint fp = make_footprint(1ull * kGiB, 16u);
+		fp.kv_bytes_per_token = 65536u; /* 64 KiB/tok */
+		fp.runtime_overhead_bytes = 128ull * kMiB;
+
+		FakeCluster c;
+		c.footprints["mem://kv"] = fp;
+		c.hw.hip_available = false;
+		/* Budget: 90% of 1400 MiB = 1260 MiB.
+		 * Weights (1024 MiB) + overhead (128 MiB) = 1152 MiB, leaving 108 MiB for KV.
+		 *  - --kv-pool-tokens 500  -> 512 rows = 32 MiB -> 1184 MiB (fits)
+		 *  - --kv-pool-tokens 2048 -> 2048 rows = 128 MiB -> 1280 MiB (rejects)
+		 *  - omitted (auto, ctx=2048, slots=4) -> 8192 rows = 512 MiB (rejects) */
+		c.hw.metal_working_set_bytes = 1400ull * kMiB;
+
+		auto make_m = [&](const std::string &id, std::vector<std::string> extra,
+		                  std::optional<bool> grow) {
+			RouterModelConfig m;
+			m.id = id;
+			m.model = id;
+			m.model_path = "mem://kv";
+			m.mode_auto = false;
+			m.mode = FitExecMode::SingleMetal;
+			m.context_len = 2048u;
+			m.max_batch_size = 4u;
+			m.kv_pool_grow = grow;
+			m.extra_args = std::move(extra);
+			return m;
+		};
+
+		const RouterModelConfig m_small =
+			make_m("kv-small", {"--kv-pool-tokens", "500"}, false);
+		const RouterModelConfig m_large =
+			make_m("kv-large", {"--kv-pool-tokens", "2048"}, false);
+		const RouterModelConfig m_grow_override = make_m(
+			"kv-override", {"--kv-pool-tokens", "500", "--no-kv-pool-grow"}, true);
+
+		DevicePoolManager pool(c.ops());
+		init_ok(pool, make_config({m_small, m_large, m_grow_override}));
+
+		AcquireResult r_small = pool.acquire("kv-small", 1000u);
+		CHECK(r_small.ok());
+		CHECK(r_small.plan.chosen_mode == FitExecMode::SingleMetal);
+
+		/* Verify exact parity with child-equivalent FitRequest. */
+		FitRequest child_eq{};
+		child_eq.mode_explicit = true;
+		child_eq.explicit_mode = FitExecMode::SingleMetal;
+		child_eq.requested_context_len = 2048u;
+		child_eq.max_batch_size = 4u;
+		child_eq.kv_pool_tokens = 500u;
+		child_eq.kv_pool_grow = false;
+		const FitPlan expected_small = plan_model_fit(fp, c.hw, child_eq);
+		CHECK(expected_small.fits);
+		CHECK(r_small.plan.metal_bytes == expected_small.metal_bytes);
+		CHECK(r_small.plan.metal_bytes ==
+		      fp.total_weight_bytes + fp.runtime_overhead_bytes + 512ull * 65536ull);
+		r_small.lease.release();
+
+		const std::vector<std::string> child_args =
+			build_child_serve_args(m_small, r_small.plan, "/tmp/p.port", "", true);
+		auto has_pair = [&](const std::string &flag, const std::string &val) {
+			for (size_t i = 0u; i + 1u < child_args.size(); ++i) {
+				if (child_args[i] == flag && child_args[i + 1u] == val)
+					return true;
+			}
+			return false;
+		};
+		CHECK(has_pair("--kv-pool-tokens", "500"));
+		CHECK(std::find(child_args.begin(), child_args.end(), "--no-kv-pool-grow") !=
+		      child_args.end());
+
+		AcquireResult r_over = pool.acquire("kv-override", 1500u);
+		CHECK(r_over.ok());
+		CHECK(r_over.plan.metal_bytes == expected_small.metal_bytes);
+		r_over.lease.release();
+
+		AcquireResult r_large = pool.acquire("kv-large", 2000u);
+		CHECK(!r_large.ok());
+	}
+
+	/* 2. Auto-ISQ precision selection respects --kv-pool-tokens and --no-kv-pool-grow. */
+	{
+		char tmpl[] = "/tmp/cinder_pool_kv_isq_XXXXXX";
+		const char *p = ::mkdtemp(tmpl);
+		CHECK(p != nullptr);
+		const std::string root(p);
+		const std::string model_dir = root + "/model";
+		CHECK(::mkdir(model_dir.c_str(), 0755) == 0);
+
+		{
+			std::ofstream cfg_f(model_dir + "/config.json",
+			                    std::ios::binary | std::ios::trunc);
+			cfg_f << R"({"model_type":"qwen3","vocab_size":512,"num_hidden_layers":2,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":8,"num_key_value_heads":8,"head_dim":128,"tie_word_embeddings":false})";
+		}
+		auto write_sf =
+			[](const std::string &path,
+		           const std::vector<std::tuple<std::string, std::string,
+		                                        std::vector<uint64_t>, uint64_t>> &specs) {
+				std::string hdr = "{";
+				uint64_t off = 0u;
+				for (size_t i = 0u; i < specs.size(); ++i) {
+					if (i > 0u)
+						hdr += ",";
+					const auto &[name, dtype, shape, nb] = specs[i];
+					hdr += "\"" + name + "\":{\"dtype\":\"" + dtype +
+				               "\",\"shape\":[";
+					for (size_t j = 0u; j < shape.size(); ++j) {
+						if (j > 0u)
+							hdr += ",";
+						hdr += std::to_string(shape[j]);
+					}
+					hdr += "],\"data_offsets\":[" + std::to_string(off) + "," +
+				               std::to_string(off + nb) + "]}";
+					off += nb;
+				}
+				hdr += "}";
+				while ((hdr.size() % 8u) != 0u)
+					hdr.push_back(' ');
+				const uint64_t hlen = hdr.size();
+				std::ofstream f(path, std::ios::binary | std::ios::trunc);
+				f.write(reinterpret_cast<const char *>(&hlen), 8);
+				f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+				std::vector<uint8_t> zeros(off, 0u);
+				f.write(reinterpret_cast<const char *>(zeros.data()),
+			                static_cast<std::streamsize>(zeros.size()));
+				CHECK(f.good());
+			};
+
+		/* 8 KV heads * 128 head_dim -> 8 KiB/tok across 2 layers.
+		 * Note: k_proj / v_proj = 1024x512, q_proj / o_proj = 1024x512. */
+		std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, uint64_t>>
+			bts = {
+				{"model.embed_tokens.weight",
+		                 "F32",
+		                 {512, 512},
+		                 512ull * 512ull * 4ull},
+				{"model.norm.weight", "F32", {512}, 512ull * 4ull},
+				{"lm_head.weight", "F32", {512, 512}, 512ull * 512ull * 4ull},
+			};
+		for (int l = 0; l < 2; ++l) {
+			const std::string pfx = "model.layers." + std::to_string(l) + ".";
+			bts.push_back(
+				{pfx + "input_layernorm.weight", "F32", {512}, 512ull * 4ull});
+			bts.push_back({pfx + "post_attention_layernorm.weight",
+			               "F32",
+			               {512},
+			               512ull * 4ull});
+			bts.push_back(
+				{pfx + "self_attn.q_norm.weight", "F32", {128}, 128ull * 4ull});
+			bts.push_back(
+				{pfx + "self_attn.k_norm.weight", "F32", {128}, 128ull * 4ull});
+			bts.push_back({pfx + "self_attn.q_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "self_attn.k_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "self_attn.v_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "self_attn.o_proj.weight",
+			               "F32",
+			               {512, 1024},
+			               512ull * 1024ull * 4ull});
+			bts.push_back({pfx + "mlp.gate_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "mlp.up_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({pfx + "mlp.down_proj.weight",
+			               "F32",
+			               {512, 1024},
+			               512ull * 1024ull * 4ull});
+		}
+		write_sf(model_dir + "/model.safetensors", bts);
+
+		const ChildProcessOps pops = make_posix_child_ops(InstallPaths{}, root);
+		ModelFootprint base_fp;
+		std::string err;
+		CHECK(pops.inspect_model(model_dir, KvCacheType::F16, KvCacheType::F16, base_fp,
+		                         &err) == 0);
+
+		/* Budget fits native weights + small 64-token KV pool (+4 MiB slack),
+		 * but overflows native with 1024-token KV pool (8 MiB) so auto-ISQ picks quantized. */
+		FitRequest base_fit_64{};
+		base_fit_64.mode_explicit = true;
+		base_fit_64.explicit_mode = FitExecMode::SingleMetal;
+		base_fit_64.policy = AutoPolicy::MetalOnly;
+		base_fit_64.requested_context_len = 2048u;
+		base_fit_64.max_batch_size = 4u;
+		base_fit_64.kv_pool_tokens = 64u;
+		base_fit_64.kv_pool_grow = false;
+
+		HardwareProfile wide_hw{};
+		wide_hw.metal_working_set_bytes = 64ull * kGiB;
+		const uint64_t need_64 = plan_model_fit(base_fp, wide_hw, base_fit_64).metal_bytes;
+		const uint64_t target_budget = need_64 + 4ull * kMiB;
+
+		HardwareProfile tight_hw{};
+		tight_hw.hip_available = false;
+		tight_hw.metal_working_set_bytes = (target_budget * 10ull + 8ull) / 9ull;
+
+		RouterModelConfig m;
+		m.id = "kv-isq";
+		m.model = model_dir;
+		m.model_path = model_dir;
+		m.mode_auto = false;
+		m.mode = FitExecMode::SingleMetal;
+		m.context_len = 2048u;
+		m.max_batch_size = 4u;
+		m.kv_pool_grow = false;
+		m.weights = "auto";
+		m.extra_args = {"--kv-pool-tokens", "64"};
+
+		ModelFootprint fp_small{};
+		std::string scheme_small;
+		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u, fp_small,
+		                             scheme_small, &err) == 0);
+		CHECK_STR(scheme_small, "none");
+
+		m.extra_args = {"--kv-pool-tokens", "1024"};
+		ModelFootprint fp_large{};
+		std::string scheme_large;
+		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u, fp_large,
+		                             scheme_large, &err) == 0);
+		CHECK(scheme_large != "none");
+
+		/* Direct resolve_auto_isq_scheme parity check on the larger pool request. */
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(model_dir, st, &err, ModelStoreOpenMode::Metadata) == 0 &&
+		      st);
+		ModelConfig scfg;
+		CHECK(st->parse_model_config(scfg, &err) == 0);
+		FitRequest large_req = base_fit_64;
+		large_req.kv_pool_tokens = 1024u;
+		IsqOptions isq_opts{};
+		isq_opts.is_auto = true;
+		IsqScheme direct_scheme = IsqScheme::None;
+		CHECK(resolve_auto_isq_scheme(*st, scfg, tight_hw, large_req, isq_opts,
+		                              direct_scheme) == 0);
+		CHECK_STR(scheme_large, isq_scheme_name(direct_scheme));
+
+		/* Verify router TOML validation accepts two-token --kv-pool-tokens and rejects invalid/=-form. */
+		const std::string models_dir = root + "/models";
+		CHECK(::mkdir(models_dir.c_str(), 0755) == 0);
+		const std::string toml_path = root + "/router.toml";
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_dir
+			   << "\"\nkv_pool_grow = false\nextra_args = [\"--kv-pool-tokens\", "
+			      "\"64\"]\n";
+		}
+		RouterConfig rcfg;
+		CHECK(load_router_config(toml_path, models_dir, false, rcfg, &err) == 0);
+		CHECK(rcfg.models.size() == 1u);
+		CHECK(rcfg.models[0].kv_pool_grow.has_value() && !*rcfg.models[0].kv_pool_grow);
+
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_dir << "\"\nextra_args = [\"--kv-pool-tokens=64\"]\n";
+		}
+		CHECK(load_router_config(toml_path, models_dir, false, rcfg, &err) == -EINVAL);
+
+		const std::string cmd = "rm -rf '" + root + "'";
+		int rc = std::system(cmd.c_str());
+		(void)rc;
+	}
+
+	std::printf(
+		"  [PASS] router --kv-pool-tokens / --no-kv-pool-grow reservations and auto-ISQ\n");
+}
+
+void test_router_auto_chunk_reservation_and_forwarding()
+{
+	ModelConfig dense_cfg{};
+	dense_cfg.arch = ArchKind::Llama;
+	dense_cfg.n_layers = 8u;
+	dense_cfg.d_model = 4096u;
+	dense_cfg.d_ff = 14336u;
+	dense_cfg.vocab_size = 32000u;
+	dense_cfg.n_heads = 32u;
+	dense_cfg.n_kv_heads = 8u;
+	dense_cfg.head_dim = 128u;
+	dense_cfg.max_seq_len = 8192u;
+	dense_cfg.layer_kinds.assign(8u, LayerKind::FullAttention);
+
+	ModelFootprint fp_dense = make_footprint(4ull * kGiB, 8u);
+	fp_dense.has_state_cfg = true;
+	fp_dense.state_cfg = dense_cfg;
+	fp_dense.state_kv_type_k = KvCacheType::F16;
+	fp_dense.state_kv_type_v = KvCacheType::F16;
+	fp_dense.state_live_format = RecurrentStateFormat::Fp32;
+
+	ModelConfig moe_cfg = dense_cfg;
+	moe_cfg.n_experts = 64u;
+	moe_cfg.n_experts_used = 4u;
+	moe_cfg.d_ff_expert = 2048u;
+	ModelFootprint fp_moe = fp_dense;
+	fp_moe.is_moe = true;
+	fp_moe.n_experts = 64u;
+	fp_moe.n_experts_used = 4u;
+	fp_moe.state_cfg = moe_cfg;
+
+	/* 1. Ample HIP headroom: router promotes dense to 512 and MoE to 2048, prices the promoted
+	 *    scratch in hip_bytes, and forwards --prefill-chunk to the child. */
+	{
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m_dense;
+		m_dense.id = "hip-dense";
+		m_dense.model = "hip-dense";
+		m_dense.model_path = "mem://hip-dense";
+		m_dense.mode_auto = false;
+		m_dense.mode = FitExecMode::SingleHip;
+		m_dense.context_len = 2048u;
+		m_dense.max_batch_size = 1u;
+
+		RouterModelConfig m_moe = m_dense;
+		m_moe.id = "hip-moe";
+		m_moe.model = "hip-moe";
+		m_moe.model_path = "mem://hip-moe";
+
+		c.footprints["mem://hip-dense"] = fp_dense;
+		c.footprints["mem://hip-moe"] = fp_moe;
+		init_ok(pool, make_config({m_dense, m_moe}));
+
+		const AcquireResult r_dense = pool.acquire("hip-dense", 1000u);
+		CHECK(r_dense.ok());
+		CHECK(r_dense.plan.resolved_prefill_chunk == 512u);
+		const auto a_dense = build_child_serve_args(m_dense, r_dense.plan, "/tmp/d.port");
+		CHECK_STR(flag_value(a_dense, "--prefill-chunk"), "auto:512");
+
+		EngineOptions eo128{};
+		eo128.prefill_chunk = 128u;
+		eo128.max_batch_size = 1u;
+		EngineOptions eo512 = eo128;
+		eo512.prefill_chunk = 512u;
+		const uint64_t sc128 = estimate_partition_scratch_bytes(
+			dense_cfg, eo128, /*experts_only=*/false, /*has_head=*/true, 2048u);
+		const uint64_t sc512 = estimate_partition_scratch_bytes(
+			dense_cfg, eo512, /*experts_only=*/false, /*has_head=*/true, 2048u);
+		const PartitionStateEstimate st_dense = estimate_partition_state_bytes(
+			dense_cfg, 0u, 8u, 2048u, 512u, 1u, 1u, 1u, KvCacheType::F16,
+			KvCacheType::F16, RecurrentStateFormat::Fp32);
+		CHECK(sc512 > sc128);
+		CHECK(r_dense.plan.hip_bytes ==
+		      4ull * kGiB + st_dense.total_bytes(2048u, 1u) + sc512);
+
+		const AcquireResult r_moe = pool.acquire("hip-moe", 2000u);
+		CHECK(r_moe.ok());
+		CHECK(r_moe.plan.resolved_prefill_chunk == 2048u);
+		const auto a_moe = build_child_serve_args(m_moe, r_moe.plan, "/tmp/m.port");
+		CHECK_STR(flag_value(a_moe, "--prefill-chunk"), "auto:2048");
+	}
+
+	/* 2. Tight HIP headroom (pinned neighbor consumes almost all VRAM): router clamps
+	 *    resolved_prefill_chunk to 128 and forwards --prefill-chunk 128 so the child
+	 *    cannot auto-promote into the pinned model's VRAM. */
+	{
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+
+		RouterModelConfig m_pin;
+		m_pin.id = "pin";
+		m_pin.model = "pin";
+		m_pin.model_path = "mem://pin";
+		m_pin.mode_auto = false;
+		m_pin.mode = FitExecMode::SingleHip;
+		m_pin.context_len = 2048u;
+		m_pin.max_batch_size = 1u;
+		m_pin.pin = true;
+
+		RouterModelConfig m_moe;
+		m_moe.id = "tight-moe";
+		m_moe.model = "tight-moe";
+		m_moe.model_path = "mem://hip-moe";
+		m_moe.mode_auto = false;
+		m_moe.mode = FitExecMode::SingleHip;
+		m_moe.context_len = 2048u;
+		m_moe.max_batch_size = 1u;
+
+		/* Compute exact tight-moe chunk=128 footprint and pin a neighbor leaving only
+		 * 128 MiB of HIP headroom (headroom/4 = 32 MiB < chunk=256 extra scratch). */
+		const uint64_t hip_usable =
+			fit_resolve_hip_usable_bytes(0.0f, c.hw.hip_vram_total_bytes);
+		EngineOptions eo128{};
+		eo128.prefill_chunk = 128u;
+		eo128.max_batch_size = 1u;
+		const PartitionStateEstimate st_moe = estimate_partition_state_bytes(
+			moe_cfg, 0u, 8u, 2048u, 128u, 1u, 1u, 1u, KvCacheType::F16,
+			KvCacheType::F16, RecurrentStateFormat::Fp32);
+		const uint64_t moe_128_bytes =
+			4ull * kGiB + st_moe.total_bytes(2048u, 1u) +
+			estimate_partition_scratch_bytes(moe_cfg, eo128, false, true, 2048u);
+		c.footprints["mem://pin"] =
+			make_footprint(hip_usable - moe_128_bytes - 128ull * kMiB, 8u);
+		c.footprints["mem://hip-moe"] = fp_moe;
+		init_ok(pool, make_config({m_pin, m_moe}));
+
+		const AcquireResult r_pin = pool.acquire("pin", 1000u);
+		CHECK(r_pin.ok());
+
+		const AcquireResult r_tight = pool.acquire("tight-moe", 1000u);
+		CHECK(r_tight.ok());
+		CHECK(r_tight.plan.resolved_prefill_chunk == 128u);
+		const auto a_tight = build_child_serve_args(m_moe, r_tight.plan, "/tmp/t.port");
+		CHECK_STR(flag_value(a_tight, "--prefill-chunk"), "auto:128");
+	}
+
+	/* 3. extra_args = ["--prefill-chunk", "0"] is normalized to a single emitted
+	 *    --prefill-chunk matching the resolved reservation, and --matmul-path scalar in
+	 *    extra_args lowers the priced reservation. */
+	{
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m_zero;
+		m_zero.id = "hip-zero";
+		m_zero.model = "hip-zero";
+		m_zero.model_path = "mem://hip-dense";
+		m_zero.mode_auto = false;
+		m_zero.mode = FitExecMode::SingleHip;
+		m_zero.context_len = 2048u;
+		m_zero.max_batch_size = 1u;
+		m_zero.extra_args = {"--prefill-chunk", "0"};
+
+		RouterModelConfig m_moe_auto;
+		m_moe_auto.id = "moe-auto";
+		m_moe_auto.model = "moe-auto";
+		m_moe_auto.model_path = "mem://hip-moe";
+		m_moe_auto.mode_auto = false;
+		m_moe_auto.mode = FitExecMode::SingleHip;
+		m_moe_auto.context_len = 2048u;
+		m_moe_auto.max_batch_size = 1u;
+		m_moe_auto.extra_args = {"--prefill-chunk", "512"};
+
+		RouterModelConfig m_moe_scalar = m_moe_auto;
+		m_moe_scalar.id = "moe-scalar";
+		m_moe_scalar.model = "moe-scalar";
+		m_moe_scalar.extra_args = {"--prefill-chunk", "512", "--matmul-path", "scalar"};
+
+		c.footprints["mem://hip-dense"] = fp_dense;
+		c.footprints["mem://hip-moe"] = fp_moe;
+		init_ok(pool, make_config({m_zero, m_moe_auto, m_moe_scalar}));
+
+		const AcquireResult r_zero = pool.acquire("hip-zero", 1000u);
+		CHECK(r_zero.ok());
+		CHECK(r_zero.plan.resolved_prefill_chunk == 512u);
+		const auto a_zero = build_child_serve_args(m_zero, r_zero.plan, "/tmp/z.port");
+		CHECK(std::count(a_zero.begin(), a_zero.end(), "--prefill-chunk") == 1);
+		CHECK_STR(flag_value(a_zero, "--prefill-chunk"), "auto:512");
+
+		const AcquireResult r_ma = pool.acquire("moe-auto", 2000u);
+		const AcquireResult r_ms = pool.acquire("moe-scalar", 3000u);
+		CHECK(r_ma.ok() && r_ms.ok());
+		CHECK(r_ms.plan.hip_bytes < r_ma.plan.hip_bytes);
+	}
+
+	/* 4. Auto-chunk promotion never silently converts a resident MoE plan into an MoE-cached plan. */
+	{
+		ModelFootprint fp_res = fp_moe;
+		fp_res.shared_trunk_bytes = 2ull * kGiB;
+		fp_res.routed_expert_bytes = 2ull * kGiB;
+		fp_res.moe_layer_count = 8u;
+		fp_res.moe_cache_supported = true;
+
+		FakeCluster c;
+		const uint64_t hip_usable =
+			fit_resolve_hip_usable_bytes(0.0f, c.hw.hip_vram_total_bytes);
+		EngineOptions eo128{};
+		eo128.prefill_chunk = 128u;
+		eo128.max_batch_size = 1u;
+		EngineOptions eo256 = eo128;
+		eo256.prefill_chunk = 256u;
+		const PartitionStateEstimate st_moe = estimate_partition_state_bytes(
+			moe_cfg, 0u, 8u, 2048u, 128u, 1u, 1u, 1u, KvCacheType::F16,
+			KvCacheType::F16, RecurrentStateFormat::Fp32);
+		const uint64_t sc128 =
+			estimate_partition_scratch_bytes(moe_cfg, eo128, false, true, 2048u);
+		const uint64_t sc256 =
+			estimate_partition_scratch_bytes(moe_cfg, eo256, false, true, 2048u);
+		CHECK(sc256 > sc128);
+		const uint64_t res128 = 4ull * kGiB + st_moe.total_bytes(2048u, 1u) + sc128;
+		const uint64_t res256 = 4ull * kGiB + st_moe.total_bytes(2048u, 1u) + sc256;
+		/* Leave strictly less than res256 available so 256 would trigger MoE caching fallback. */
+		const uint64_t pin_bytes = hip_usable - (res128 + (res256 - res128) / 2u);
+
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m_pin;
+		m_pin.id = "pin-res";
+		m_pin.model = "pin-res";
+		m_pin.model_path = "mem://pin-res";
+		m_pin.mode_auto = false;
+		m_pin.mode = FitExecMode::SingleHip;
+		m_pin.context_len = 2048u;
+		m_pin.max_batch_size = 1u;
+		m_pin.pin = true;
+
+		RouterModelConfig m_res;
+		m_res.id = "res-moe";
+		m_res.model = "res-moe";
+		m_res.model_path = "mem://res-moe";
+		m_res.mode_auto = false;
+		m_res.mode = FitExecMode::SingleHip;
+		m_res.context_len = 2048u;
+		m_res.max_batch_size = 1u;
+
+		c.footprints["mem://pin-res"] = make_footprint(pin_bytes, 8u);
+		c.footprints["mem://res-moe"] = fp_res;
+		init_ok(pool, make_config({m_pin, m_res}));
+		CHECK(pool.acquire("pin-res", 1000u).ok());
+		const AcquireResult r_res = pool.acquire("res-moe", 2000u);
+		CHECK(r_res.ok());
+		CHECK(!r_res.plan.moe_cache_enabled);
+		CHECK(r_res.plan.resolved_prefill_chunk == 128u);
+	}
+
+	/* 4. TOML validation accepts --prefill-chunk auto:<N> and capped-auto respects the cap
+	 *    while preserving auto step-down semantics (never treating auto:512 as fixed 512). */
+	{
+		char tmpl[] = "/tmp/cinder_pool_autochunk_XXXXXX";
+		const char *p = ::mkdtemp(tmpl);
+		CHECK(p != nullptr);
+		const std::string root(p);
+		const std::string model_dir = root + "/m";
+		CHECK(::mkdir(model_dir.c_str(), 0755) == 0);
+		const std::string toml_path = root + "/router.toml";
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_dir << "\"\nextra_args = [\"--prefill-chunk\", \"auto:64\"]\n";
+		}
+		RouterConfig rcfg{};
+		std::string err;
+		CHECK(load_router_config(toml_path, root, false, rcfg, &err) == 0);
+		{
+			std::ofstream tf(toml_path, std::ios::binary | std::ios::trunc);
+			tf << "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			      "model = \""
+			   << model_dir << "\"\nextra_args = [\"--prefill-chunk\", \"auto:0\"]\n";
+		}
+		CHECK(load_router_config(toml_path, root, false, rcfg, &err) == -EINVAL);
+		const std::string cmd = "rm -rf '" + root + "'";
+		int rc = std::system(cmd.c_str());
+		(void)rc;
+
+		FakeCluster c;
+		DevicePoolManager pool(c.ops());
+		RouterModelConfig m_cap;
+		m_cap.id = "hip-moe-cap256";
+		m_cap.model = "hip-moe-cap256";
+		m_cap.model_path = "mem://hip-moe";
+		m_cap.mode_auto = false;
+		m_cap.mode = FitExecMode::SingleHip;
+		m_cap.context_len = 2048u;
+		m_cap.max_batch_size = 1u;
+		m_cap.extra_args = {"--prefill-chunk", "auto:256"};
+		c.footprints["mem://hip-moe"] = fp_moe;
+		init_ok(pool, make_config({m_cap}));
+		const AcquireResult r_cap = pool.acquire("hip-moe-cap256", 1000u);
+		CHECK(r_cap.ok());
+		CHECK(r_cap.plan.resolved_prefill_chunk == 256u);
+		const auto a_cap = build_child_serve_args(m_cap, r_cap.plan, "/tmp/cap.port");
+		CHECK_STR(flag_value(a_cap, "--prefill-chunk"), "auto:256");
+
+		/* When a user passes a higher auto cap (auto:1024) than pool headroom permits,
+		 * build_child_serve_args must strip the user's cap and emit ONLY the pool's
+		 * resolved cap so the child cannot exceed its reservation. */
+		RouterModelConfig m_over = m_cap;
+		m_over.id = "hip-moe-overcap";
+		m_over.extra_args = {"--prefill-chunk", "auto:1024"};
+		FitPlan tight_plan = r_cap.plan;
+		tight_plan.resolved_prefill_chunk = 128u;
+		const auto a_over = build_child_serve_args(m_over, tight_plan, "/tmp/over.port");
+		CHECK_STR(flag_value(a_over, "--prefill-chunk"), "auto:128");
+		int pc_flags = 0;
+		for (const std::string &arg : a_over) {
+			if (arg == "--prefill-chunk")
+				++pc_flags;
+		}
+		CHECK(pc_flags == 1);
+
+		/* Target --state-format bf16 reduces recurrent state reservation relative to fp32. */
+		ModelConfig rec_cfg{};
+		rec_cfg.arch = ArchKind::Qwen35;
+		rec_cfg.n_layers = 4u;
+		rec_cfg.d_model = 2048u;
+		rec_cfg.d_ff = 4096u;
+		rec_cfg.n_heads = 16u;
+		rec_cfg.n_kv_heads = 4u;
+		rec_cfg.head_dim = 128u;
+		rec_cfg.ssm_conv_kernel = 4u;
+		rec_cfg.ssm_qkv_dim = 4096u;
+		rec_cfg.ssm_val_heads = 32u;
+		rec_cfg.ssm_key_dim = 128u;
+		rec_cfg.ssm_val_dim = 128u;
+		rec_cfg.max_seq_len = 8192u;
+		rec_cfg.layer_kinds.assign(4u, LayerKind::LinearAttention);
+		ModelFootprint fp_rec = make_footprint(4ull * kGiB, 4u);
+		fp_rec.has_state_cfg = true;
+		fp_rec.state_cfg = rec_cfg;
+		fp_rec.state_kv_type_k = KvCacheType::F16;
+		fp_rec.state_kv_type_v = KvCacheType::F16;
+		fp_rec.state_live_format = RecurrentStateFormat::Fp32;
+
+		FakeCluster c_sf;
+		DevicePoolManager sf_pool(c_sf.ops());
+		RouterModelConfig m_fp32;
+		m_fp32.id = "rec-fp32";
+		m_fp32.model = "rec-fp32";
+		m_fp32.model_path = "mem://rec";
+		m_fp32.mode_auto = false;
+		m_fp32.mode = FitExecMode::SingleHip;
+		m_fp32.context_len = 2048u;
+		m_fp32.max_batch_size = 2u;
+		RouterModelConfig m_bf16 = m_fp32;
+		m_bf16.id = "rec-bf16";
+		m_bf16.extra_args = {"--state-format", "bf16"};
+		c_sf.footprints["mem://rec"] = fp_rec;
+		init_ok(sf_pool, make_config({m_fp32, m_bf16}));
+		const AcquireResult r_fp32 = sf_pool.acquire("rec-fp32", 1000u);
+		const AcquireResult r_bf16 = sf_pool.acquire("rec-bf16", 1000u);
+		CHECK(r_fp32.ok() && r_bf16.ok());
+		CHECK(r_bf16.plan.hip_bytes < r_fp32.plan.hip_bytes);
+	}
+
+	std::printf("  [PASS] router auto-chunk reservation and --prefill-chunk forwarding\n");
 }
 
 } /* namespace */
@@ -2785,6 +3625,8 @@ int main(int argc, char **argv)
 	test_lora_per_layer_footprint_and_auto_isq();
 	test_router_drafter_sizing_matches_geometry();
 	test_router_prefill_chunk_swa_sizing();
+	test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq();
+	test_router_auto_chunk_reservation_and_forwarding();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }

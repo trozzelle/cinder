@@ -54,11 +54,7 @@ using cinder::parse_live_state_format;
 
 inline bool parse_matmul_path(const std::string &s, MatmulPath &out)
 {
-	if (s == "auto")   { out = MatmulPath::Auto;   return true; }
-	if (s == "scalar") { out = MatmulPath::Scalar; return true; }
-	if (s == "wmma")   { out = MatmulPath::Wmma;   return true; }
-	if (s == "mpp")    { out = MatmulPath::Mpp;    return true; }
-	return false;
+	return cinder::parse_matmul_path_name(s, out);
 }
 
 inline bool parse_head_screen_mode(const std::string &s, HeadScreenMode &out)
@@ -88,15 +84,7 @@ inline bool parse_moe_cold_tier(const std::string &s, MoeColdTier &out)
 
 inline bool parse_u32(const char *s, uint32_t &out)
 {
-	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
-		return false;
-	char *end = nullptr;
-	errno = 0;
-	unsigned long v = std::strtoul(s, &end, 10);
-	if (errno != 0 || end == s || *end != '\0' || v > 0xFFFFFFFFul)
-		return false;
-	out = static_cast<uint32_t>(v);
-	return true;
+	return s != nullptr && cinder::parse_option_u32(s, out);
 }
 
 inline bool parse_u64(const char *s, uint64_t &out)
@@ -540,12 +528,25 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--prefill-chunk") {
 		const char *v = require_arg("--prefill-chunk");
-		if (!v || !parse_u32(v, opts.prefill_chunk)) {
-			std::fprintf(stderr, "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
+		if (!v) {
+			std::fprintf(stderr,
+			             "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
 			return -1;
 		}
-		/* 0 asks the engine to size the chunk itself; any positive value is used as given. */
-		opts.prefill_chunk_explicit = (opts.prefill_chunk > 0u);
+		uint32_t chunk = 0u;
+		bool is_explicit = false;
+		uint32_t auto_cap = 0u;
+		if (!cinder::parse_prefill_chunk_arg(v, chunk, is_explicit, auto_cap)) {
+			std::fprintf(stderr,
+			             "Error: invalid --prefill-chunk (must be >= 0, 0 = auto, or "
+			             "auto:<N> with N >= 1)\n");
+			return -1;
+		}
+		opts.prefill_chunk = (auto_cap > 0u)
+		                             ? std::min<uint32_t>(kDefaultPrefillChunk, auto_cap)
+		                             : chunk;
+		opts.prefill_chunk_explicit = is_explicit;
+		opts.prefill_chunk_auto_cap = auto_cap;
 		return 1;
 	}
 	if (arg == "--prefix-cache-slots") {

@@ -254,7 +254,82 @@ void test_canonical_enum_roundtrips()
 		CHECK_STR(auto_policy_name_str(pol), std::string(name));
 	}
 
-	std::printf("  [PASS] canonical enum round-trips (kv_type, exec_mode, auto_policy)\n");
+	for (MatmulPath p :
+	     {MatmulPath::Auto, MatmulPath::Scalar, MatmulPath::Wmma, MatmulPath::Mpp}) {
+		MatmulPath parsed{};
+		CHECK(parse_matmul_path_name(matmul_path_name(p), parsed));
+		CHECK(parsed == p);
+	}
+	{
+		MatmulPath parsed{};
+		CHECK(!parse_matmul_path_name("", parsed));
+		CHECK(!parse_matmul_path_name("bogus", parsed));
+	}
+
+	uint32_t u = 99u;
+	CHECK(parse_option_u32("0", u) && u == 0u);
+	CHECK(parse_option_u32("4294967295", u) && u == 4294967295u);
+	CHECK(!parse_option_u32("", u));
+	CHECK(!parse_option_u32("-1", u));
+	CHECK(!parse_option_u32("+1", u));
+	CHECK(!parse_option_u32(" 1", u));
+	CHECK(!parse_option_u32("4294967296", u));
+	CHECK(!parse_option_u32("12abc", u));
+
+	/* Verify --prefill-chunk auto:<N> sets upper-bound auto cap while preserving auto mode,
+	 * honors caps below kDefaultPrefillChunk, and matches canonical schema metadata. */
+	{
+		const EngineOptionSpec *pc_spec = find_engine_option_spec("--prefill-chunk");
+		CHECK(pc_spec != nullptr && pc_spec->value_kind == OptionValueKind::String);
+
+		uint32_t c = 0u, cap = 0u;
+		bool exp = false;
+		CHECK(parse_prefill_chunk_arg("0", c, exp, cap) && c == 0u && !exp && cap == 0u);
+		CHECK(parse_prefill_chunk_arg("256", c, exp, cap) && c == 256u && exp && cap == 0u);
+		CHECK(parse_prefill_chunk_arg("auto:512", c, exp, cap) && c == 0u && !exp &&
+		      cap == 512u);
+		CHECK(!parse_prefill_chunk_arg("auto:0", c, exp, cap));
+		CHECK(!parse_prefill_chunk_arg("auto:", c, exp, cap));
+
+		EngineOptions eo{};
+		cli::EngineCliState st{};
+		const char *argv[] = {"cinder-serve", "--prefill-chunk", "auto:512"};
+		int i = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv), i, eo, st) == 1);
+		cli::finalize_engine_options(eo, st);
+		CHECK(!eo.prefill_chunk_explicit);
+		CHECK(eo.prefill_chunk == kDefaultPrefillChunk);
+		CHECK(eo.prefill_chunk_auto_cap == 512u);
+		/* Capped auto mode keeps calibration active so device ceilings are never raised. */
+		CHECK(!eo.explicit_flags.prefill_chunk_set);
+
+		EngineOptions eo_small{};
+		cli::EngineCliState st_small{};
+		const char *argv_small[] = {"cinder-serve", "--prefill-chunk", "auto:64"};
+		int j = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_small), j, eo_small,
+		                                 st_small) == 1);
+		cli::finalize_engine_options(eo_small, st_small);
+		CHECK(!eo_small.prefill_chunk_explicit);
+		CHECK(eo_small.prefill_chunk == 64u);
+		CHECK(eo_small.prefill_chunk_auto_cap == 64u);
+		CHECK(!eo_small.explicit_flags.prefill_chunk_set);
+
+		EngineOptions eo_exp{};
+		cli::EngineCliState st_exp{};
+		const char *argv_exp[] = {"cinder-serve", "--prefill-chunk", "256"};
+		int k = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_exp), k, eo_exp,
+		                                 st_exp) == 1);
+		cli::finalize_engine_options(eo_exp, st_exp);
+		CHECK(eo_exp.prefill_chunk_explicit);
+		CHECK(eo_exp.prefill_chunk == 256u);
+		CHECK(eo_exp.prefill_chunk_auto_cap == 0u);
+		CHECK(eo_exp.explicit_flags.prefill_chunk_set);
+	}
+
+	std::printf("  [PASS] canonical enum round-trips (kv_type, exec_mode, auto_policy, "
+	            "matmul_path, u32)\n");
 }
 
 struct ParsedChildServe {

@@ -582,6 +582,34 @@ def check_no_mirrored_router_drafter_sizing(
     return errs
 
 
+def check_no_duplicate_auto_isq_ladder(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    ladder_pat = re.compile(
+        r"(?:\b(?:cinder::)?IsqScheme\s+\w+\s*\[[^\]]*\]\s*=\s*\{[^}]*(?:cinder::)?IsqScheme::[^}]*\}"
+        r"|\bstd::(?:array|vector|initializer_list)\s*<\s*(?:cinder::)?IsqScheme\b[^;{=(]*\s*(?:=\s*)?\{[^}]*(?:cinder::)?IsqScheme::[^}]*\}"
+        r"|\{\s*(?:cinder::)?IsqScheme::\w+\s*,\s*(?:cinder::)?IsqScheme::\w+[^}]*\})",
+        re.MULTILINE,
+    )
+    files: list[pathlib.Path] = []
+    for d in (root / "engine", root / "src"):
+        if not d.is_dir():
+            continue
+        for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
+            files.extend(d.rglob(ext))
+    for p in sorted(set(files)):
+        rel = p.relative_to(root).as_posix()
+        if rel == "engine/quant_isq.cpp":
+            continue
+        code = strip_c_comments(p.read_text(encoding="utf-8"))
+        for m in ladder_pat.finditer(code):
+            ln = code[: m.start()].count("\n") + 1
+            snippet = " ".join(m.group(0).split())
+            errs.append(
+                f"{rel}:{ln}: duplicate auto-ISQ ladder definition outside engine/quant_isq.cpp: {snippet}"
+            )
+    return errs
+
+
 def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     for req in ("engine/http_transport.h", "engine/http_transport.cpp", "engine/engine_options.h"):
@@ -598,6 +626,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     )
     errors.extend(check_option_schema_dups(root))
     errors.extend(check_no_mirrored_router_drafter_sizing(root))
+    errors.extend(check_no_duplicate_auto_isq_ladder(root))
     return errors
 
 
@@ -642,6 +671,7 @@ def run_self_tests() -> None:
             )
             errs.extend(check_option_schema_dups(root, allowlist=frozenset()))
             errs.extend(check_no_mirrored_router_drafter_sizing(root, allowlist=frozenset()))
+            errs.extend(check_no_duplicate_auto_isq_ladder(root))
             return errs
 
     def with_file(rel: str, text: str) -> dict[str, str]:
@@ -706,6 +736,41 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "estimate_router_dflash2_bytes" in errs[0], errs
     errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "uint64_t estimate_router_eagle3_bytes() { return 0; }\n"))
     assert len(errs) == 1 and "estimate_router_eagle3_bytes" in errs[0], errs
+
+    # 5. Duplicate auto-ISQ ladder rejected outside engine/quant_isq.cpp (allowed inside it).
+    assert check_all(with_file("engine/quant_isq.cpp", "static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n")) == []
+    assert check_all(with_file("src/cli/cinder_device_pool.cpp", "std::vector<IsqScheme> chosen;\n")) == []
+    assert check_all(with_file("src/cli/cinder_device_pool.cpp", "std::vector<IsqScheme> empty{};\n")) == []
+    assert check_all(with_file("src/cli/cinder_device_pool.cpp", "IsqScheme empty_arr[4] = {};\n")) == []
+    assert check_all(
+        with_file(
+            "src/cli/cinder_device_pool.cpp",
+            "std::vector<IsqScheme> collect() { IsqScheme s = IsqScheme::Q8_0; return {s}; }\n",
+        )
+    ) == []
+    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "static constexpr IsqScheme kLadder[] = { IsqScheme::Q8_0 };\n"))
+    assert len(errs) == 1 and "kLadder" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/cli/cinder_device_pool.cpp",
+            "static constexpr IsqScheme\n    kSchemes[] = {\n    IsqScheme::Q8_0,\n    IsqScheme::Q4_0,\n};\n",
+        )
+    )
+    assert len(errs) == 1 and "kSchemes" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/cli/cinder_device_pool.cpp",
+            "constexpr std::array<IsqScheme, 3> kArr = {\n    IsqScheme::Q8_0,\n    IsqScheme::Mlx4,\n    IsqScheme::Q4_0,\n};\n",
+        )
+    )
+    assert len(errs) == 1 and "std::array<IsqScheme" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/cli/cinder_device_pool.cpp",
+            "void f() { for (auto s : { IsqScheme::Q8_0, IsqScheme::Q4_0 }) (void)s; }\n",
+        )
+    )
+    assert len(errs) == 1 and "IsqScheme::Q8_0" in errs[0], errs
 
 
 if SELF_TEST:

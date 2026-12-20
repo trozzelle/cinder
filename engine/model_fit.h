@@ -22,9 +22,10 @@
 
 namespace cinder {
 
-struct DFlash2Config; /* engine/dflash2_model.h */
-struct Eagle3Config;  /* engine/eagle3_model.h */
-struct EngineOptions; /* engine/scheduler.h */
+struct CalibratedEngineOverrides; /* engine/calibration.h */
+struct DFlash2Config;             /* engine/dflash2_model.h */
+struct Eagle3Config;              /* engine/eagle3_model.h */
+struct EngineOptions;             /* engine/scheduler.h */
 
 /* Compatibility alias for zero-GPU callers; backed by canonical ExecMode in engine_options.h. */
 using FitExecMode = ExecMode;
@@ -52,6 +53,16 @@ uint64_t fit_resolve_metal_budget_bytes(float requested_gb, uint64_t recommended
 /* Usable HIP bytes corresponding to DualGpuEngine's 0.90 safety factor on top of budget_gb * 1e9. */
 uint64_t fit_resolve_hip_usable_bytes(float requested_gb, uint64_t hip_total_vram_bytes);
 
+/*
+ * Shared zero-GPU auto prefill-chunk policy (used by both DualGpuEngine and the router):
+ *  - fit_auto_prefill_chunk_device(): returns Metal/Hip when prefill auto-chunking applies,
+ *    or Cpu when the mode keeps kDefaultPrefillChunk.
+ *  - fit_auto_prefill_chunk_ceiling(): largest chunk worth trying on that GPU for the model.
+ */
+FitGpuChoice fit_auto_prefill_chunk_device(FitExecMode mode, FitGpuChoice prefill_gpu);
+uint32_t fit_auto_prefill_chunk_ceiling(FitGpuChoice prefill_dev, uint32_t n_experts,
+                                        const CalibratedEngineOverrides &cal);
+
 struct HardwareProfile {
 	uint64_t host_ram_bytes          = 0u;
 	uint64_t metal_working_set_bytes = 0u;
@@ -68,8 +79,13 @@ struct FitRequest {
 	uint32_t    requested_context_len = 0u;    /* 0 = auto (clamped to [2048, min(native, 32768)]) */
 	uint32_t prefill_chunk = 0u;               /* 0 = kDefaultPrefillChunk */
 	uint32_t    max_batch_size        = 4u;
+	MatmulPath matmul_path = MatmulPath::Auto;
+	/* Effective speculative verification rows (anchor + drafts; 0 = non-speculative default). */
+	uint32_t spec_verify_rows = 0u;
 	KvCacheType kv_type_k             = KvCacheType::F16;
 	KvCacheType kv_type_v             = KvCacheType::F16;
+	uint32_t kv_pool_tokens = 0u; /* 0 = logical slots * ctx upper bound; > 0 = physical pool */
+	bool kv_pool_grow = true;
 	float       hip_vram_budget_gb    = 0.0f;  /* 0 = auto */
 	float       metal_vram_budget_gb  = 0.0f;  /* 0 = auto */
 	uint64_t    metal_locked_bytes    = 0u;    /* bytes already locked by pinned models on Metal */
@@ -93,6 +109,8 @@ struct FitRequest {
 	 * plan then requires the full target on both GPUs.
 	 */
 	bool         spec_draft_sized              = false;
+	bool spec_draft_kv_paged =
+		false; /* true for paged External draft KV; false for contiguous MTP/EAGLE-3 */
 	uint64_t     spec_draft_fixed_bytes        = 0u;
 	uint64_t     spec_draft_kv_bytes_per_token = 0u;
 	/* Where the vision tower runs; Auto resolves to Metal. Disabled/Cpu charge no GPU memory. */
@@ -157,6 +175,7 @@ struct FitPlan {
 	uint64_t moe_cache_vram_bytes = 0u;
 	MoeColdTier moe_cold_tier = MoeColdTier::Auto;
 	uint32_t resolved_pd_min_prompt_tokens = 0u;
+	uint32_t resolved_prefill_chunk = 0u; /* > 0 when router resolved & priced an auto chunk */
 	std::string  reason;
 };
 
@@ -181,6 +200,9 @@ int inspect_model_footprint(const std::string &model_path, KvCacheType kv_k, KvC
 /* Vision bytes (FP16 vision.* weights + scratch) an external mmproj GGUF adds on the GPU. */
 int inspect_mmproj_vision_bytes(const std::string &mmproj_path, uint64_t &out_bytes, std::string *err = nullptr);
 
+/* Replaces fp.vision_bytes/has_vision with pre-inspected external mmproj bytes (no-op when 0). */
+void apply_mmproj_footprint(ModelFootprint &fp, uint64_t external_vision_bytes);
+
 /* Charges the mmproj's vision tower to fp (vision_bytes/has_vision); a no-op for an empty path. */
 int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, std::string *err = nullptr);
 
@@ -202,6 +224,15 @@ int build_engine_fit_request(const EngineOptions &opts,
 
 /* Planning `req` needs the R9700's VRAM size: probe it before plan_model_fit. */
 bool fit_request_needs_hip(const FitRequest &req);
+
+/*
+ * Size a standalone speculative drafter (DraftMode::External --draft-model, separate --mtp-model,
+ * or cross-GPU embedded MTP on target_model_path) into `req` using the same metadata-only
+ * single-source estimator as build_engine_fit_request().
+ */
+int inspect_standalone_spec_drafter_fit(const EngineOptions &opts,
+                                        const std::string &target_model_path, FitRequest &req,
+                                        std::string *err = nullptr);
 
 /*
  * Device bytes of a DFlash2 sidecar drafter next to its target: F16 projections, convs, fc, optional own

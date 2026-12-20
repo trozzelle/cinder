@@ -286,20 +286,37 @@ LayerStateBreakdown estimate_layer_state_breakdown(const ModelConfig &cfg, uint3
 	return out;
 }
 
+uint64_t fit_physical_kv_token_rows(uint32_t ctx_len, uint32_t slots, uint32_t kv_pool_tokens)
+{
+	const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
+	if (kv_pool_tokens > 0u) {
+		return static_cast<uint64_t>(
+			       KvBlockPool::default_pool_blocks(1u, 0u, kv_pool_tokens)) *
+		       static_cast<uint64_t>(kKvBlockSize);
+	}
+	if (ctx_len == 0u)
+		return 0u;
+	uint64_t num_blocks = 0u;
+	if (eff_slots <= 0xFFFFFFFFull) {
+		num_blocks = KvBlockPool::default_pool_blocks(static_cast<uint32_t>(eff_slots),
+		                                              ctx_len, 0u);
+	}
+	if (num_blocks == 0u) {
+		num_blocks =
+			eff_slots * static_cast<uint64_t>(KvBlockPool::blocks_for_tokens(ctx_len));
+	}
+	return num_blocks * static_cast<uint64_t>(kKvBlockSize);
+}
+
 uint64_t PartitionStateEstimate::total_bytes(uint32_t ctx_len, uint32_t n_slots,
                                              uint32_t kv_pool_tokens) const
 {
 	uint64_t paged_kv_bytes = 0u;
 	if (kv_bytes_per_token > 0u) {
-		uint64_t num_blocks =
-			KvBlockPool::default_pool_blocks(n_slots, ctx_len, kv_pool_tokens);
-		if (num_blocks == 0u) {
-			const uint64_t per_slot_blks = KvBlockPool::blocks_for_tokens(ctx_len);
-			num_blocks = std::max<uint64_t>(1ull, static_cast<uint64_t>(n_slots) *
-			                                              per_slot_blks);
-		}
-		paged_kv_bytes =
-			num_blocks * static_cast<uint64_t>(kKvBlockSize) * kv_bytes_per_token;
+		const uint64_t rows = std::max<uint64_t>(
+			static_cast<uint64_t>(kKvBlockSize),
+			fit_physical_kv_token_rows(ctx_len, n_slots, kv_pool_tokens));
+		paged_kv_bytes = rows * kv_bytes_per_token;
 	}
 	return paged_kv_bytes + fixed_swa_ring_bytes + indexer_bytes + recurrent_bytes;
 }
@@ -336,10 +353,8 @@ uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, uint32_t p
                                               uint64_t cap, MatmulPath matmul_path)
 {
 	const uint64_t eff_chunk = (prefill_chunk > 0u) ? prefill_chunk : kDefaultPrefillChunk;
-	const uint64_t eff_cap =
-		(cap > 0u) ? cap
-			   : std::max<uint64_t>(
-				     {128ull, eff_chunk, static_cast<uint64_t>(max_verify_rows)});
+	const uint64_t eff_cap = std::max<uint64_t>(
+		{(cap > 0u) ? cap : 128ull, eff_chunk, static_cast<uint64_t>(max_verify_rows)});
 	const uint64_t kAbsMaxItems = std::max<uint64_t>(
 		{static_cast<uint64_t>(kMlaDecompressMinTokens - 1u),
 	         static_cast<uint64_t>(kMaxBatchSlots),
@@ -373,7 +388,9 @@ uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, uint32_t p
 uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOptions &opts,
                                           bool experts_only, bool has_head, uint32_t ctx_len)
 {
-	const uint64_t cap = std::max<uint64_t>(128ull, std::max<uint32_t>(1u, opts.prefill_chunk));
+	const uint64_t cap = std::max<uint64_t>(
+		{128ull, static_cast<uint64_t>(std::max<uint32_t>(1u, opts.prefill_chunk)),
+	         static_cast<uint64_t>(spec_max_verify_rows(opts))});
 	const uint64_t d = cfg.d_model;
 	const uint64_t res_d = cfg.residual_dim();
 	uint64_t bytes = 2ull * cap * d * sizeof(float); /* x_norm + proj */
@@ -415,6 +432,8 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 
 	if (!experts_only) {
 		bytes += cap * (sizeof(int32_t) + 2ull * res_d * sizeof(float));
+		if (cfg.parallel_attn_ffn)
+			bytes += cap * d * sizeof(float); /* par_norm_buf_ */
 
 		if (cfg.has_any_mamba2() || cfg.has_any_shortconv()) {
 			const bool m2 = cfg.has_any_mamba2();
@@ -487,8 +506,9 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 			const uint64_t id = dp.head_dim;
 			const uint64_t ih = dp.n_heads;
 			const uint64_t keep = std::max<uint64_t>(1ull, dp.topk / dp.kpool);
-			const uint64_t max_blk = std::max<uint64_t>(
-				16ull, static_cast<uint64_t>(ctx_len) / dp.kpool + 2ull);
+			const uint64_t eff_ctx = std::max<uint64_t>(ctx_len, cfg.max_seq_len);
+			const uint64_t max_blk =
+				std::max<uint64_t>(16ull, eff_ctx / dp.kpool + 2ull);
 			bytes += (cap * (2ull * id + ih) +
 			          kGeomGlm5SparseItems * (ih * id + max_blk)) *
 			         sizeof(float);
@@ -511,18 +531,28 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 				         sizeof(float);
 			}
 		}
-		if (cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u &&
-		    cfg.indexer_kpool > 0u) {
-			const uint64_t max_blk =
-				static_cast<uint64_t>(ctx_len) / cfg.indexer_kpool + 2ull;
-			const uint64_t sel_blk =
-				std::max<uint64_t>(1ull, cfg.indexer_top_k / cfg.indexer_kpool);
-			bytes +=
-				cap *
-				(static_cast<uint64_t>(cfg.indexer_n_heads) * cfg.indexer_head_dim +
-			         cfg.indexer_head_dim + max_blk) *
-				sizeof(float);
-			bytes += cap * (sel_blk + 1ull) * sizeof(uint32_t);
+		if (cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u) {
+			uint32_t min_kpool = 0u;
+			for (uint32_t r : cfg.compress_ratios) {
+				if (r > 0u && (min_kpool == 0u || r < min_kpool))
+					min_kpool = r;
+			}
+			if (min_kpool == 0u)
+				min_kpool = cfg.indexer_kpool;
+			if (min_kpool > 0u) {
+				const uint64_t eff_ctx =
+					std::max<uint64_t>(ctx_len, cfg.max_seq_len);
+				const uint64_t max_blk =
+					std::max<uint64_t>(256ull, eff_ctx / min_kpool + 2ull);
+				const uint64_t sel_blk =
+					std::max<uint64_t>(1ull, cfg.indexer_top_k / min_kpool);
+				bytes += cap *
+				         (static_cast<uint64_t>(cfg.indexer_n_heads) *
+				                  cfg.indexer_head_dim +
+				          cfg.indexer_head_dim + max_blk) *
+				         sizeof(float);
+				bytes += cap * (sel_blk + 1ull) * sizeof(uint32_t);
+			}
 		}
 		if (cfg.has_ple()) {
 			const uint64_t emb_dim =
@@ -552,6 +582,38 @@ uint64_t estimate_partition_scratch_bytes(const ModelConfig &cfg, const EngineOp
 	}
 
 	return bytes;
+}
+
+MtpStateGeometry estimate_mtp_state_geometry(const ModelConfig &cfg)
+{
+	MtpStateGeometry out{};
+	out.kv_bytes_per_token =
+		cfg.uses_mla() ? static_cast<uint64_t>(mla_compressed_kv_row_elems(cfg.mla)) *
+					 sizeof(uint16_t)
+			       : 2ull * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
+	if (cfg.is_glm5() && cfg.glm5.dsa.head_dim > 0u) {
+		const DsaIndexerParams &dp = cfg.glm5.dsa;
+		const uint64_t idx_row = static_cast<uint64_t>(dp.head_dim) * sizeof(float);
+		out.kv_bytes_per_token += 2ull * idx_row;
+		if (dp.kpool > 0u) {
+			out.kv_bytes_per_token += (idx_row + dp.kpool - 1ull) / dp.kpool;
+			/* HIP allocates (max_seq / kpool + 2) pooled rows (Metal allocates + 1);
+			 * charge the 2-row tail upper bound as fixed state. */
+			out.fixed_tail_bytes += 2ull * idx_row;
+		}
+	}
+	return out;
+}
+
+uint64_t estimate_mtp_mla_dense_kvb_bytes(const ModelConfig &cfg, bool fp32_resident)
+{
+	if (!cfg.uses_mla())
+		return 0u;
+	const MlaParams &mp = cfg.mla;
+	const uint64_t elem_bytes = fp32_resident ? sizeof(float) : sizeof(uint16_t);
+	return static_cast<uint64_t>(cfg.n_heads) *
+	       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) * mp.kv_lora_rank *
+	       elem_bytes;
 }
 
 uint64_t estimate_dflash2_drafter_memory_bytes(const DFlash2Config &d2_cfg,
