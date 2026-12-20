@@ -438,6 +438,42 @@ cinder calibrate reset --calibration ~/.config/cinder/calibration.json
 - **Inspect & reset (`show`, `reset`):** `cinder calibrate show [--calibration PATH] [--json]` compares the saved host fingerprint against the live machine, reports `ACTIVE`, `PARTIAL`, or `STALE` status, and prints derived host and per-model settings. `cinder calibrate reset [--model NAME] [--calibration PATH]` deletes a single model entry or removes the calibration file.
 - **Storage, partial matching & precedence:** Profiles are persisted atomically to `~/.config/cinder/calibration.json` with mode `0600` (override path via `--calibration <path>` or `$CINDER_CALIBRATION_PATH`; bypass auto-loading via `--no-calibration` or `CINDER_NO_CALIBRATION=1`). Hardware matching validates the Apple Silicon host separately from the R9700 eGPU: unplugging the eGPU reports `PARTIAL` and keeps Metal calibration active while disabling R9700/TB5 overrides until reattached, whereas changing the Apple host or Metal capabilities marks the profile `STALE`. Startup override resolution follows strict precedence: `CLI / router.toml > model calibration > host calibration > built-in defaults`.
 
+## Live Terminal Monitor (`cinder top`)
+
+`cinder top` launches a native, zero-runtime-dependency terminal dashboard (`libexec/cinder/cinder-tui`, built with Rust + `ratatui`) for monitoring single-model `cinder-serve`, multi-model `cinder serve --router`, and local Apple Silicon UMA / Thunderbolt 5 R9700 hardware telemetry.
+
+```sh
+# Attach to default local server/router (http://127.0.0.1:8080 or $CINDER_BASE_URL)
+cinder top
+
+# Attach over Unix domain socket or remote HTTP with Bearer auth
+cinder top --url unix:/tmp/cinder.sock
+cinder top --url http://192.168.1.20:18080 --api-key "$CINDER_API_KEY"
+
+# Non-interactive single-frame or machine-readable JSON snapshots
+cinder top --once
+cinder top --json
+cinder top --once --hardware-only
+```
+
+- **Flags & environment:**
+  - `--url <url>` (`$CINDER_BASE_URL`, default `http://127.0.0.1:8080`): accepts `http://host:port`, `unix:/path`, or `http+unix://<encoded-path>`.
+  - `--api-key <key>` (`$CINDER_API_KEY`): optional Bearer token (never displayed on screen or emitted in `--json`).
+  - `--socket <path>` (`$MACRDNA_SOCKET` → `$CINDER_SOCKET` → `/tmp/macrdnad.sock`): `macrdnad` socket for local eGPU telemetry.
+  - `--interval <ms>` (default `1000`, range `200..60000`): polling cadence.
+  - `--model <id>`: pre-select a model in router mode.
+  - `--tab <overview|slots|hardware>`: initial view tab (default `overview`).
+  - `--once` / `--json`: capture one snapshot and exit (`0` when connected or `--hardware-only`, `1` when unreachable or unauthorized; `--json` implies `--once`).
+  - `--hardware-only`: monitor local Apple Silicon UMA (`sysctl` + Mach `host_statistics64`) and `macrdnad` without an HTTP server.
+  - `--no-color` (also honors `$NO_COLOR`) and `--ascii`: monochrome / ASCII-only rendering.
+- **Tabs & interactive controls:**
+  - **Overview (`1`):** Apple Silicon UMA/Metal and R9700 GDDR6/temp/DART gauges, selectable router Models table (or single-server Engine summary), and 60-sample rolling decode/prompt tok/s sparklines plus KV/swap/prefix/MoE/speculative counters.
+  - **Slots & KV (`2`):** Active `/slots` table, dynamic KV pool growth, NVMe KV swap, MoE expert cache, prefix cache, and LayerSplit pipeline telemetry.
+  - **Hardware & Health (`3`):** Detailed Apple Silicon UMA breakdown, R9700 PCI/temp sparkline/DART pool, keep-awake assertion, hung-GPU watchdog status, and router pool counters.
+  - **Keys:** `1`/`2`/`3` or `Tab`/`Shift+Tab` switch tabs, `↑`/`↓` or `j`/`k` move selection, `Space` pause/resume, `r` immediate refresh, `+`/`-` adjust poll interval, `?` help overlay, `q` / `Ctrl-C` quit.
+  - **Confirmation-guarded actions (background worker):** `l` load selected model (`POST /v1/models/load`), `u` unload (`POST /v1/models/unload`; `U` / force option on `409 model_busy`), `m` memory release (`POST /v1/memory/release`, with scope selector in router mode), `R` reload router config (`POST /v1/router/reload`).
+- **Resilient reconnect & local fallback:** In interactive mode, if the target server is offline or restarts, `cinder top` keeps running with a `RECONNECTING` banner using exponential backoff and automatically re-attaches when the server returns; when targeting localhost (`127.0.0.1`, `localhost`, `::1`, `unix:...`), local Apple Silicon UMA and `macrdnad` telemetry continue updating while disconnected.
+
 ## Diagnostics (`doctor`)
 
 ```sh
