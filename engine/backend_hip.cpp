@@ -617,7 +617,8 @@ public:
 	{
 		if (rt_.ready()) {
 			(void)bind_thread();
-			(void)sync();
+			if (sync() != 0)
+				(void)rt_.sync_stream();
 
 			clear_state();
 			clear_scratch();
@@ -817,6 +818,7 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		tap_stage_rows_ = 0u;
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
 				/* A KV-shared consumer must sit with its producer: the shared cache lives in one backend. */
@@ -2328,6 +2330,7 @@ public:
 				 uint32_t pos,
 				 uint32_t n_tokens) override
 	{
+		tap_stage_rows_ = 0u;
 		/* Transient multimodal inputs apply to this chunk only, whatever the exit path. */
 		struct MmPendingGuard {
 			HipBackend *self;
@@ -2394,6 +2397,7 @@ public:
 	                                  const BatchItem *items, uint32_t n_items,
 	                                  bool allow_verify_runs)
 	{
+		tap_stage_rows_ = 0u;
 		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
@@ -2424,6 +2428,7 @@ public:
 	int run_layer_range_impl(uint32_t layer_start, uint32_t layer_end,
 	                         const HipSlotBatchSpec &spec)
 	{
+		tap_stage_rows_ = 0u;
 		const bool batched = spec.is_batched();
 		const uint32_t n_tokens = batched ? spec.n_items : spec.n_tokens;
 		if (experts_only_ || layer_start < layer_start_ || layer_end > layer_end_ ||
@@ -4805,11 +4810,6 @@ private:
 	/* The DFlash2 drafter kernels are optional: an HSACO without them only loses the DFlash2 drafter. */
 	void resolve_dflash2_kernels()
 	{
-		if (rt_.get_function("dflash2_capture_tap", &fn_d2_capture_tap_) != 0 ||
-		    !fn_d2_capture_tap_) {
-			fn_d2_capture_tap_ = nullptr;
-			return;
-		}
 		if (sidecar_host_ && !sidecar_hip_host()->resolve_dflash2_kernels())
 			fn_d2_capture_tap_ = nullptr;
 	}
@@ -5280,7 +5280,12 @@ private:
 		if (!ptr)
 			return nullptr;
 		if (bytes > 0u) {
-			if (memset_async(ptr, 0, bytes) != 0 || sync() != 0) {
+			if (memset_async(ptr, 0, bytes) != 0) {
+				free_dev(ptr);
+				return nullptr;
+			}
+			if (sync() != 0) {
+				(void)rt_.sync_stream();
 				free_dev(ptr);
 				return nullptr;
 			}
@@ -5303,7 +5308,8 @@ private:
 				std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
 			/* Drain the stream before the allocation an in-flight chunk may target is released. */
 			stream_dirty_ = true;
-			(void)sync();
+			if (sync() != 0)
+				(void)rt_.sync_stream();
 			free_dev(ptr);
 			return rc;
 		}
@@ -13865,6 +13871,16 @@ private:
 		return static_cast<const HipBackend *>(ctx)->sync_impl();
 	}
 
+	static int sidecar_apply_lm_head_lora_thunk(void *ctx, const void *x, uint32_t n_tokens,
+	                                            void *y)
+	{
+		const auto *self = static_cast<const HipBackend *>(ctx);
+		if (self->active_lora_by_key_.empty() || !self->has_head_ ||
+		    !self->lm_head_.valid())
+			return 0;
+		return self->apply_active_loras_for_weight(x, n_tokens, self->lm_head_, y);
+	}
+
 	HipSidecarTargetBridge make_sidecar_bridge()
 	{
 		HipSidecarTargetBridge b{};
@@ -13876,6 +13892,7 @@ private:
 		b.clear_tap_stage_rows = &HipBackend::sidecar_clear_stage_rows_thunk;
 		b.mark_stream_dirty = &HipBackend::sidecar_mark_dirty_thunk;
 		b.sync_stream = &HipBackend::sidecar_sync_thunk;
+		b.apply_target_lm_head_lora = &HipBackend::sidecar_apply_lm_head_lora_thunk;
 		return b;
 	}
 

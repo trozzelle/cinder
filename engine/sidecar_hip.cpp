@@ -68,6 +68,7 @@ SidecarHipHost::SidecarHipHost(HipRuntime &rt, HipQuantRegistry &qreg,
 SidecarHipHost::~SidecarHipHost()
 {
 	unload();
+	free_dev(dummy_buf_);
 }
 
 SidecarHipHost::TargetView SidecarHipHost::snapshot_target() const
@@ -78,6 +79,16 @@ SidecarHipHost::TargetView SidecarHipHost::snapshot_target() const
 		                        tv.matmul_path, tv.fast_prefill_min_tokens,
 		                        tv.head_screen_mode, tv.tap_capture_ready);
 	}
+	if (!tv.kernels.rmsnorm)
+		tv.kernels.rmsnorm = fn_core_rmsnorm_;
+	if (!tv.kernels.swiglu)
+		tv.kernels.swiglu = fn_core_swiglu_;
+	if (!tv.kernels.add_residual)
+		tv.kernels.add_residual = fn_core_add_res_;
+	if (!tv.kernels.head_screen_draft_2b)
+		tv.kernels.head_screen_draft_2b = fn_core_head_screen_2b_;
+	if (!tv.dummy_buf)
+		tv.dummy_buf = dummy_buf_;
 	return tv;
 }
 
@@ -184,7 +195,8 @@ int SidecarHipHost::upload_raw_dev_rc(const void *data, size_t bytes, void *&out
 		if (!err.empty())
 			std::fprintf(stderr, "SidecarHipHost: %s\n", err.c_str());
 		mark_stream_dirty();
-		(void)sync();
+		if (sync() != 0)
+			(void)rt_.sync_stream();
 		free_dev(ptr);
 		return rc;
 	}
@@ -253,6 +265,15 @@ int SidecarHipHost::launch_matmul_fp32(const TargetView &tv, void *x, uint32_t n
 	                           bias, y);
 }
 
+int SidecarHipHost::launch_head_matmul(const TargetView &tv, bool own_head, void *x,
+                                       uint32_t n_tokens, const HipWeight &w, void *y) const
+{
+	int rc = launch_matmul(tv, x, n_tokens, w, nullptr, y);
+	if (rc == 0 && !own_head && bridge_.apply_target_lm_head_lora)
+		rc = bridge_.apply_target_lm_head_lora(bridge_.ctx, x, n_tokens, y);
+	return rc;
+}
+
 int SidecarHipHost::launch_add_residual(const TargetView &tv, void *h, void *delta,
                                         uint32_t count) const
 {
@@ -311,6 +332,9 @@ int SidecarHipHost::drafter_upload_f16_buf(std::vector<void *> &allocs, const fl
 		if (rc != 0) {
 			if (!err.empty())
 				std::fprintf(stderr, "SidecarHipHost: %s\n", err.c_str());
+			mark_stream_dirty();
+			if (sync() != 0)
+				(void)rt_.sync_stream();
 			return rc;
 		}
 	}
@@ -380,8 +404,101 @@ int SidecarHipHost::drafter_head_norm_rope(void *x, void *norm_w, uint32_t n_row
 	              head_dim, rms_eps, pos0, rope_theta);
 }
 
-bool SidecarHipHost::resolve_dflash2_kernels()
+int SidecarHipHost::resolve_core_kernels(const HipSidecarCoreKernels &bridge_kernels,
+                                         std::string *err)
 {
+	if ((bridge_kernels.rmsnorm && bridge_kernels.swiglu && bridge_kernels.add_residual) ||
+	    core_kernels_ready_) {
+		return 0;
+	}
+	if (!rt_.ready() || !rt_.module())
+		return set_err(err, -ENOTSUP, "SidecarHipHost: HIP module is not loaded");
+	struct Spec {
+		const char *name;
+		hipFunction_t bridge_fn;
+		hipFunction_t *slot;
+	};
+	const Spec specs[] = {
+		{"rmsnorm", bridge_kernels.rmsnorm, &fn_core_rmsnorm_},
+		{"swiglu_mul", bridge_kernels.swiglu, &fn_core_swiglu_},
+		{"add_residual", bridge_kernels.add_residual, &fn_core_add_res_},
+	};
+	for (const Spec &s : specs) {
+		if (s.bridge_fn)
+			continue;
+		if (rt_.get_function(s.name, s.slot) != 0 || !*s.slot) {
+			for (const Spec &cleared : specs)
+				*cleared.slot = nullptr;
+			core_kernels_ready_ = false;
+			return set_err(err, -ENOTSUP,
+			               std::string("SidecarHipHost: code object lacks '") + s.name +
+			                       "' (rebuild r9700_ops.hsaco)");
+		}
+	}
+	if (!bridge_kernels.head_screen_draft_2b && !core_head_screen_checked_) {
+		core_head_screen_checked_ = true;
+		void *hs_fn = nullptr;
+		if (rt_.get_function("head_screen_draft_2b", &hs_fn) == 0 && hs_fn)
+			fn_core_head_screen_2b_ = hs_fn;
+	}
+	core_kernels_ready_ = true;
+	return 0;
+}
+
+int SidecarHipHost::resolve_tap_capture_kernel(bool tap_capture_ready, std::string *err)
+{
+	if (tap_capture_ready || tap_capture_resolved_)
+		return 0;
+	if (!rt_.ready() || !rt_.module())
+		return set_err(err, -ENOTSUP, "SidecarHipHost: HIP module is not loaded");
+	void *tap_fn = nullptr;
+	if (rt_.get_function("dflash2_capture_tap", &tap_fn) != 0 || !tap_fn) {
+		return set_err(err, -ENOTSUP,
+		               "SidecarHipHost: code object lacks 'dflash2_capture_tap' "
+		               "(rebuild r9700_ops.hsaco)");
+	}
+	tap_capture_resolved_ = true;
+	if (bridge_.on_tap_capture_resolved)
+		bridge_.on_tap_capture_resolved(bridge_.ctx, tap_fn);
+	return 0;
+}
+
+int SidecarHipHost::ensure_dummy_buf(void *bridge_dummy_buf, std::string *err)
+{
+	if (bridge_dummy_buf || dummy_buf_)
+		return 0;
+	void *p = alloc_dev(16u);
+	if (!p)
+		return set_err(err, -ENOMEM, "SidecarHipHost: out of device memory for dummy_buf");
+	std::string zerr;
+	if (rt_.has_memset()) {
+		if (rt_.memset_async(p, 0, 16u, nullptr, &zerr) != 0 ||
+		    rt_.sync_stream(nullptr, &zerr) != 0) {
+			free_dev(p);
+			return set_err(err, -EIO,
+			               zerr.empty() ? "SidecarHipHost: dummy_buf init failed"
+			                            : zerr);
+		}
+	}
+	dummy_buf_ = p;
+	return 0;
+}
+
+bool SidecarHipHost::resolve_dflash2_kernels(std::string *err)
+{
+	d2_kernels_probed_ = true;
+	d2_kernels_err_.clear();
+	if (!rt_.ready() || !rt_.module()) {
+		d2_kernels_ready_ = false;
+		d2_kernels_err_ = "SidecarHipHost: HIP module is not loaded";
+		set_err(err, -ENOTSUP, d2_kernels_err_);
+		return false;
+	}
+	if (resolve_tap_capture_kernel(false, &d2_kernels_err_) != 0) {
+		d2_kernels_ready_ = false;
+		set_err(err, -ENOTSUP, d2_kernels_err_);
+		return false;
+	}
 	struct Spec {
 		const char *name;
 		hipFunction_t *slot;
@@ -400,6 +517,9 @@ bool SidecarHipHost::resolve_dflash2_kernels()
 			for (const Spec &cleared : specs)
 				*cleared.slot = nullptr;
 			d2_kernels_ready_ = false;
+			d2_kernels_err_ = std::string("SidecarHipHost: code object lacks '") +
+			                  s.name + "' (rebuild r9700_ops.hsaco)";
+			set_err(err, -ENOTSUP, d2_kernels_err_);
 			return false;
 		}
 	}
@@ -421,12 +541,15 @@ void SidecarHipHost::unload()
 {
 	release_dflash2(d2_);
 	release_eagle3(e3_);
+	if (dummy_buf_ && rt_.ready())
+		free_dev(dummy_buf_);
 	d2_restart(0u);
 	clear_tap_stage_rows();
 }
 
 int SidecarHipHost::load(SidecarDrafterKind kind, const std::string &dir, std::string *err)
 {
+	clear_tap_stage_rows();
 	return (kind == SidecarDrafterKind::DFlash2) ? load_dflash2_drafter(dir, err)
 	                                             : load_eagle3_drafter(dir, err);
 }
@@ -468,10 +591,9 @@ int SidecarHipHost::commit_taps(const int32_t *accepted_tokens, uint32_t n_accep
 	const TargetView tv = snapshot_target();
 	if (n_accepted > tv.bridge.tap_stage_rows)
 		return -EINVAL;
-	if (n_accepted == 0u) {
-		clear_tap_stage_rows();
+	clear_tap_stage_rows();
+	if (n_accepted == 0u)
 		return 0;
-	}
 	if (d2_.loaded)
 		return commit_dflash2_taps(tv, n_accepted);
 	if (e3_.loaded)
@@ -511,8 +633,10 @@ void SidecarHipHost::d2_restart(uint64_t at)
 
 void SidecarHipHost::release_dflash2(HipDflash2 &m)
 {
-	if (!m.allocs.empty() && rt_.ready())
-		(void)sync();
+	if (!m.allocs.empty() && rt_.ready()) {
+		if (sync() != 0)
+			(void)rt_.sync_stream();
+	}
 	for (void *&p : m.allocs)
 		free_dev(p);
 	m = HipDflash2{};
@@ -825,23 +949,36 @@ int SidecarHipHost::build_dflash2(const TargetView &tv, const DFlash2ModelStore 
 
 int SidecarHipHost::load_dflash2_drafter(const std::string &dir, std::string *err)
 {
-	if (!d2_kernels_ready_) {
-		return set_err(err, -ENOTSUP,
-		               "the loaded HSACO has no DFlash2 kernels (rebuild r9700_ops.hsaco)");
-	}
 	if (!rt_.ready())
 		return set_err(err, -ENODEV, "SidecarHipHost: runtime is not initialized");
 	if (int brc = rt_.bind_current_thread(err); brc != 0)
 		return brc;
 
-	const TargetView tv = snapshot_target();
-	if (!tv.bridge.has_trunk_layers) {
+	TargetView tv = snapshot_target();
+	if (int krc = resolve_core_kernels(tv.kernels, err); krc != 0)
+		return krc;
+	if (!d2_kernels_ready_) {
+		if (d2_kernels_probed_) {
+			return set_err(err, -ENOTSUP,
+			               d2_kernels_err_.empty()
+			                       ? "the loaded HSACO has no DFlash2 kernels "
+			                         "(rebuild r9700_ops.hsaco)"
+			                       : d2_kernels_err_);
+		}
+		if (!resolve_dflash2_kernels(err))
+			return -ENOTSUP;
+		tv = snapshot_target();
+	}
+	if (!tv.bridge.has_trunk_layers || !tv.bridge.target_cfg) {
 		return set_err(err, -EINVAL,
 		               "DFlash2 needs a backend that owns the target trunk layers");
 	}
 	if (e3_.loaded)
 		return set_err(err, -EBUSY,
 		               "cannot load DFlash2 while an EAGLE-3 drafter is loaded");
+	if (int drc = ensure_dummy_buf(tv.dummy_buf, err); drc != 0)
+		return drc;
+	tv = snapshot_target();
 
 	DFlash2ModelStore store;
 	std::string sub_err;
@@ -1047,7 +1184,7 @@ int SidecarHipHost::d2_enqueue_draft(const TargetView &tv, int32_t anchor_token,
 		            (V + kHeadScreenBlockRows - 1u) / kHeadScreenBlockRows, nd, 128u, 0u,
 		            draft_rows, m.head_codes2, m.head_scales2, m.logits, V, H);
 	} else if (rc == 0) {
-		rc = launch_matmul(tv, draft_rows, nd, *head_w, nullptr, m.logits);
+		rc = launch_head_matmul(tv, m.own_head, draft_rows, nd, *head_w, m.logits);
 	}
 	if (rc == 0 && m.has_selector)
 		rc = launch_matmul(tv, draft_rows, nd, m.sel_proj, nullptr, m.proj_h);
@@ -1150,21 +1287,13 @@ int SidecarHipHost::reset_dflash2_state()
 int SidecarHipHost::resolve_eagle3_kernels(bool tap_capture_ready, std::string *err)
 {
 	if (fn_e3_concat_norm_ && fn_e3_kv_append_ && fn_e3_causal_gqa_ && fn_e3_argmax_d2t_ &&
-	    tap_capture_ready && fn_d2_head_norm_rope_) {
+	    (tap_capture_ready || tap_capture_resolved_) && fn_d2_head_norm_rope_) {
 		return 0;
 	}
 	if (!rt_.ready() || !rt_.module())
 		return set_err(err, -ENOTSUP, "SidecarHipHost: HIP module is not loaded");
-	if (!tap_capture_ready) {
-		void *tap_fn = nullptr;
-		if (rt_.get_function("dflash2_capture_tap", &tap_fn) != 0 || !tap_fn) {
-			return set_err(err, -ENOTSUP,
-			               "SidecarHipHost: code object lacks 'dflash2_capture_tap' "
-			               "(rebuild r9700_ops.hsaco)");
-		}
-		if (bridge_.on_tap_capture_resolved)
-			bridge_.on_tap_capture_resolved(bridge_.ctx, tap_fn);
-	}
+	if (int trc = resolve_tap_capture_kernel(tap_capture_ready, err); trc != 0)
+		return trc;
 	hipFunction_t rope_fn = fn_d2_head_norm_rope_;
 	if (!rope_fn && (rt_.get_function("dflash2_head_norm_rope", &rope_fn) != 0 || !rope_fn)) {
 		return set_err(err, -ENOTSUP,
@@ -1198,8 +1327,10 @@ int SidecarHipHost::resolve_eagle3_kernels(bool tap_capture_ready, std::string *
 
 void SidecarHipHost::release_eagle3(HipEagle3 &m)
 {
-	if (!m.allocs.empty() && rt_.ready())
-		(void)sync();
+	if (!m.allocs.empty() && rt_.ready()) {
+		if (sync() != 0)
+			(void)rt_.sync_stream();
+	}
 	for (void *&p : m.allocs)
 		free_dev(p);
 	m = HipEagle3{};
@@ -1595,7 +1726,7 @@ int SidecarHipHost::load_eagle3_drafter(const std::string &dir, std::string *err
 	if (int brc = rt_.bind_current_thread(err); brc != 0)
 		return brc;
 
-	const TargetView tv = snapshot_target();
+	TargetView tv = snapshot_target();
 	if (!tv.bridge.has_trunk_layers || !tv.bridge.target_cfg) {
 		return set_err(err, -EINVAL,
 		               "EAGLE-3 needs a backend that owns the target trunk layers");
@@ -1604,9 +1735,14 @@ int SidecarHipHost::load_eagle3_drafter(const std::string &dir, std::string *err
 		return set_err(err, -EBUSY,
 		               "cannot load EAGLE-3 while a DFlash2 drafter is loaded");
 
+	if (int krc = resolve_core_kernels(tv.kernels, err); krc != 0)
+		return krc;
 	int rc = resolve_eagle3_kernels(tv.tap_capture_ready, err);
 	if (rc != 0)
 		return rc;
+	if (int drc = ensure_dummy_buf(tv.dummy_buf, err); drc != 0)
+		return drc;
+	tv = snapshot_target();
 
 	Eagle3ModelStore store;
 	std::string sub_err;
@@ -1892,7 +2028,7 @@ int SidecarHipHost::e3_enqueue_draft_chain(const TargetView &tv, int32_t anchor_
 			            128u, 0u, m.xn, m.head_codes2, m.head_scales2, step_logits, DV,
 			            H);
 		} else if (rc == 0) {
-			rc = launch_matmul(tv, m.xn, 1u, *head_w, nullptr, step_logits);
+			rc = launch_head_matmul(tv, m.own_head, m.xn, 1u, *head_w, step_logits);
 		}
 		if (rc == 0) {
 			void *out_tok_s =

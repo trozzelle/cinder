@@ -195,6 +195,8 @@ struct HipSidecarTargetBridge {
 	void (*clear_tap_stage_rows)(void *ctx) = nullptr;
 	void (*mark_stream_dirty)(void *ctx) = nullptr;
 	int (*sync_stream)(void *ctx) = nullptr;
+	int (*apply_target_lm_head_lora)(void *ctx, const void *x, uint32_t n_tokens,
+	                                 void *y) = nullptr;
 };
 
 class SidecarHipHost final : public SidecarDrafterHost
@@ -206,7 +208,7 @@ public:
 	SidecarHipHost(const SidecarHipHost &) = delete;
 	SidecarHipHost &operator=(const SidecarHipHost &) = delete;
 
-	bool resolve_dflash2_kernels();
+	bool resolve_dflash2_kernels(std::string *err = nullptr);
 	bool dflash2_kernels_ready() const
 	{
 		return d2_kernels_ready_;
@@ -277,7 +279,12 @@ private:
 	                  void *bias, void *y) const;
 	int launch_matmul_fp32(const TargetView &tv, void *x, uint32_t n_tokens, const HipWeight &w,
 	                       void *bias, void *y) const;
+	int launch_head_matmul(const TargetView &tv, bool own_head, void *x, uint32_t n_tokens,
+	                       const HipWeight &w, void *y) const;
 	int launch_add_residual(const TargetView &tv, void *h, void *delta, uint32_t count) const;
+	int resolve_core_kernels(const HipSidecarCoreKernels &bridge_kernels, std::string *err);
+	int resolve_tap_capture_kernel(bool tap_capture_ready, std::string *err);
+	int ensure_dummy_buf(void *bridge_dummy_buf, std::string *err);
 
 	void *drafter_alloc(std::vector<void *> &allocs, size_t bytes) const;
 	int drafter_upload_f32(std::vector<void *> &allocs, const std::vector<float> &v,
@@ -342,7 +349,17 @@ private:
 	HipQuantRegistry &qreg_;
 	HipSidecarTargetBridge bridge_{};
 
+	bool core_kernels_ready_ = false;
+	bool core_head_screen_checked_ = false;
+	bool tap_capture_resolved_ = false;
+	bool d2_kernels_probed_ = false;
 	bool d2_kernels_ready_ = false;
+	std::string d2_kernels_err_;
+	void *dummy_buf_ = nullptr;
+	hipFunction_t fn_core_rmsnorm_ = nullptr;
+	hipFunction_t fn_core_swiglu_ = nullptr;
+	hipFunction_t fn_core_add_res_ = nullptr;
+	hipFunction_t fn_core_head_screen_2b_ = nullptr;
 	hipFunction_t fn_d2_head_norm_rope_ = nullptr;
 	hipFunction_t fn_d2_ring_store_ = nullptr;
 	hipFunction_t fn_d2_causal_conv_ = nullptr;
