@@ -417,7 +417,7 @@ int evaluate_model_fit_plan(const EngineOptions &opts, ProbedModelSession &probe
 		out_fp.has_vision = true;
 	}
 
-	out_plan = plan_model_fit(out_fp, out_hw, freq);
+	out_plan = plan_live_explicit_fit(out_fp, out_hw, freq);
 	return 0;
 }
 

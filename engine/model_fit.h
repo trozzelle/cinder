@@ -221,10 +221,12 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 		       const FitRequest &req);
 
 /*
- * Live-engine placement wrapper around plan_model_fit() for explicit LayerSplit, ExpertSplit,
- * and PrefillAccel launches with automatic KV pool sizing (kv_pool_tokens == 0): tries the
- * full slots * ctx reservation first, and if that does not fit, solves the largest block-aligned
- * physical KV pool in [max(ctx, slots * 256), slots * ctx) that fits both devices.
+ * Shared launch placement wrapper around plan_model_fit() used by both DualGpuEngine::init()
+ * and estimate_model_session() (--estimate-only) so estimation and live init plan identically.
+ * For explicit LayerSplit, ExpertSplit, and PrefillAccel launches with automatic KV pool sizing
+ * (kv_pool_tokens == 0), tries the full slots * ctx reservation first, and if that does not fit,
+ * solves the largest block-aligned physical KV pool in [max(ctx, slots * 256), slots * ctx) that
+ * fits (pricing PrefillAccel's 1-slot producer independently at its own 1-slot automatic pool).
  */
 FitPlan plan_live_explicit_fit(const ModelFootprint &fp, const HardwareProfile &hw,
                                const FitRequest &req, uint32_t *out_kv_pool_tokens = nullptr);
