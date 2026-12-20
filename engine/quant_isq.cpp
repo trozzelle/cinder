@@ -41,14 +41,6 @@ bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
 	return !__builtin_mul_overflow(a, b, &out);
 }
 
-std::string to_lower_ascii(std::string_view s)
-{
-	std::string out(s);
-	for (char &c : out)
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	return out;
-}
-
 bool is_unquantized_float_type(GgmlType t)
 {
 	return t == GgmlType::F32 || t == GgmlType::F16 || t == GgmlType::BF16;
@@ -164,76 +156,6 @@ private:
 };
 
 } /* namespace */
-
-bool parse_isq_option(std::string_view s, IsqOptions &out)
-{
-	const std::string lc = to_lower_ascii(s);
-	out.is_auto = false;
-	out.scheme = IsqScheme::None;
-
-	if (lc == "none" || lc == "off" || lc == "native") {
-		out.scheme = IsqScheme::None;
-		return true;
-	}
-	if (lc == "auto") {
-		out.is_auto = true;
-		out.scheme = IsqScheme::None;
-		return true;
-	}
-	if (lc == "q8_0" || lc == "q8") {
-		out.scheme = IsqScheme::Q8_0;
-		return true;
-	}
-	if (lc == "fp8" || lc == "f8_e4m3") {
-		out.scheme = IsqScheme::Fp8;
-		return true;
-	}
-	if (lc == "q4_0") {
-		out.scheme = IsqScheme::Q4_0;
-		return true;
-	}
-	if (lc == "mlx8" || lc == "mlx_8bit" || lc == "mlx-8bit") {
-		out.scheme = IsqScheme::Mlx8;
-		return true;
-	}
-	if (lc == "mlx4" || lc == "mlx_4bit" || lc == "mlx-4bit") {
-		out.scheme = IsqScheme::Mlx4;
-		return true;
-	}
-	if (lc == "mxfp4") {
-		out.scheme = IsqScheme::Mxfp4;
-		return true;
-	}
-	return false;
-}
-
-const char *isq_scheme_name(IsqScheme scheme)
-{
-	switch (scheme) {
-	case IsqScheme::None:
-		return "none";
-	case IsqScheme::Q8_0:
-		return "q8_0";
-	case IsqScheme::Fp8:
-		return "fp8";
-	case IsqScheme::Q4_0:
-		return "q4_0";
-	case IsqScheme::Mlx8:
-		return "mlx8";
-	case IsqScheme::Mlx4:
-		return "mlx4";
-	case IsqScheme::Mxfp4:
-		return "mxfp4";
-	}
-	return "none";
-}
-
-std::string isq_options_label(const IsqOptions &opts)
-{
-	if (opts.is_auto)
-		return "auto";
-	return isq_scheme_name(opts.scheme);
-}
 
 uint32_t isq_scheme_block_size(IsqScheme scheme)
 {

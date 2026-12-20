@@ -12,8 +12,12 @@
 #include "tts_config.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 
@@ -2663,6 +2667,163 @@ std::string format_engine_options_usage(EngineUsageTarget target)
 		}
 	}
 	return out;
+}
+
+bool parse_isq_option(std::string_view s, IsqOptions &out)
+{
+	std::string lc(s);
+	for (char &c : lc)
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	out.is_auto = false;
+	out.scheme = IsqScheme::None;
+
+	if (lc == "none" || lc == "off" || lc == "native") {
+		out.scheme = IsqScheme::None;
+		return true;
+	}
+	if (lc == "auto") {
+		out.is_auto = true;
+		out.scheme = IsqScheme::None;
+		return true;
+	}
+	if (lc == "q8_0" || lc == "q8") {
+		out.scheme = IsqScheme::Q8_0;
+		return true;
+	}
+	if (lc == "fp8" || lc == "f8_e4m3") {
+		out.scheme = IsqScheme::Fp8;
+		return true;
+	}
+	if (lc == "q4_0") {
+		out.scheme = IsqScheme::Q4_0;
+		return true;
+	}
+	if (lc == "mlx8" || lc == "mlx_8bit" || lc == "mlx-8bit") {
+		out.scheme = IsqScheme::Mlx8;
+		return true;
+	}
+	if (lc == "mlx4" || lc == "mlx_4bit" || lc == "mlx-4bit") {
+		out.scheme = IsqScheme::Mlx4;
+		return true;
+	}
+	if (lc == "mxfp4") {
+		out.scheme = IsqScheme::Mxfp4;
+		return true;
+	}
+	return false;
+}
+
+const char *isq_scheme_name(IsqScheme scheme)
+{
+	switch (scheme) {
+	case IsqScheme::None:
+		return "none";
+	case IsqScheme::Q8_0:
+		return "q8_0";
+	case IsqScheme::Fp8:
+		return "fp8";
+	case IsqScheme::Q4_0:
+		return "q4_0";
+	case IsqScheme::Mlx8:
+		return "mlx8";
+	case IsqScheme::Mlx4:
+		return "mlx4";
+	case IsqScheme::Mxfp4:
+		return "mxfp4";
+	}
+	return "none";
+}
+
+std::string isq_options_label(const IsqOptions &opts)
+{
+	if (opts.is_auto)
+		return "auto";
+	return isq_scheme_name(opts.scheme);
+}
+
+bool parse_lora_spec(std::string_view s, LoraSpec &out, std::string *err)
+{
+	auto set_lora_err = [err](const std::string &msg) {
+		if (err)
+			*err = msg;
+	};
+	auto is_valid_adapter_name = [](std::string_view name) {
+		if (name.empty() || name.size() > 128u || name[0] == '-')
+			return false;
+		for (unsigned char c : name) {
+			if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.'))
+				return false;
+		}
+		return true;
+	};
+
+	out = LoraSpec{};
+	if (s.empty()) {
+		set_lora_err("empty LoRA specification");
+		return false;
+	}
+
+	/* Optional leading "<name>=" (only when prefix before '=' is a valid adapter name and has no '/'). */
+	std::string_view rest = s;
+	if (const size_t eq = s.find('='); eq != std::string_view::npos) {
+		const std::string_view candidate = s.substr(0u, eq);
+		if (candidate.find('/') == std::string_view::npos) {
+			if (!is_valid_adapter_name(candidate)) {
+				set_lora_err("invalid LoRA adapter name '" +
+				             std::string(candidate) +
+				             "' (allowed: [A-Za-z0-9_.-], cannot start with '-')");
+				return false;
+			}
+			out.name = std::string(candidate);
+			out.default_active = false;
+			rest = s.substr(eq + 1u);
+		}
+	}
+
+	if (rest.empty()) {
+		set_lora_err("missing LoRA adapter path");
+		return false;
+	}
+
+	/*
+	 * Optional trailing ":<scale>". When the suffix after the last ':' parses as a
+	 * numeric / floating-point literal, require it to be finite and within float range
+	 * (rejecting ":nan", ":inf", ":1e99" rather than treating them as part of the path).
+	 */
+	out.scale = 1.0f;
+	if (const size_t colon = rest.rfind(':');
+	    colon != std::string_view::npos && colon > 0u && colon + 1u < rest.size()) {
+		const std::string_view tail = rest.substr(colon + 1u);
+		if (tail.find('/') == std::string_view::npos &&
+		    !std::isspace(static_cast<unsigned char>(tail[0]))) {
+			const std::string tail_str(tail);
+			char *end = nullptr;
+			errno = 0;
+			const double dv = std::strtod(tail_str.c_str(), &end);
+			const bool parsed_entire_token =
+				(end != tail_str.c_str() &&
+			         end == tail_str.c_str() + tail_str.size());
+			if (parsed_entire_token) {
+				if ((errno == ERANGE && std::fabs(dv) > 1.0) ||
+				    !std::isfinite(dv) ||
+				    std::fabs(dv) > static_cast<double>(
+							    std::numeric_limits<float>::max())) {
+					set_lora_err("LoRA scale must be a finite float: '" +
+					             tail_str + "'");
+					return false;
+				}
+				out.scale = static_cast<float>(dv);
+				rest = rest.substr(0u, colon);
+			}
+		}
+	}
+
+	if (rest.empty()) {
+		set_lora_err("missing LoRA adapter path");
+		return false;
+	}
+	out.path = std::string(rest);
+	return true;
 }
 
 } /* namespace cinder */
