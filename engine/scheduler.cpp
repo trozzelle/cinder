@@ -2347,18 +2347,34 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		if (!ls_plan.fits) {
 			if (opts_.first_gpu == GpuChoice::Metal ||
 			    opts_.second_gpu == GpuChoice::Metal) {
+				uint32_t max_legal_split =
+					(cfg_.n_layers > 1u) ? (cfg_.n_layers - 1u) : 1u;
+				if (cfg_.has_kv_sharing() && cfg_.first_kv_producer_layer() > 0u)
+					max_legal_split = std::min(max_legal_split,
+					                           cfg_.first_kv_producer_layer());
 				const uint32_t ref_split =
 					(opts_.split_layer > 0u &&
-				         opts_.split_layer < cfg_.n_layers)
+				         opts_.split_layer <= max_legal_split)
 						? opts_.split_layer
 						: ((opts_.first_gpu == GpuChoice::Metal &&
 				                    opts_.second_gpu != GpuChoice::Metal)
 				                           ? 1u
-				                           : (cfg_.n_layers > 1u
-				                                      ? cfg_.n_layers - 1u
-				                                      : 1u));
-				MetalSideSpec pri_ref = full_model_side(
-					*store_, cfg_, effective_slots_, 0u, opts_.kv_pool_tokens);
+				                           : max_legal_split);
+				const uint32_t pri_ref_cache =
+					(opts_.first_gpu == GpuChoice::Cpu)
+						? 0u
+						: resolve_moe_cache_slots_for_slice(
+							  *store_, cfg_, opts_, 0u, ref_split,
+							  cfg_.n_experts);
+				const uint32_t sec_ref_cache =
+					(opts_.second_gpu == GpuChoice::Cpu)
+						? 0u
+						: resolve_moe_cache_slots_for_slice(
+							  *store_, cfg_, opts_, ref_split,
+							  cfg_.n_layers, cfg_.n_experts);
+				MetalSideSpec pri_ref =
+					full_model_side(*store_, cfg_, effective_slots_, 0u,
+				                        opts_.kv_pool_tokens, pri_ref_cache);
 				pri_ref.layer_end = ref_split;
 				pri_ref.has_head = false;
 				MetalSideSpec sec_ref = pri_ref;
@@ -2366,6 +2382,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				sec_ref.layer_end = cfg_.n_layers;
 				sec_ref.has_embed = false;
 				sec_ref.has_head = true;
+				sec_ref.moe_cache_slots = sec_ref_cache;
 				uint64_t min_metal_est = 0u;
 				uint64_t metal_budget = 0u;
 				if (opts_.first_gpu == GpuChoice::Metal) {
