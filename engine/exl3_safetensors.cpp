@@ -137,14 +137,6 @@ Exl3SafetensorsStore::~Exl3SafetensorsStore()
 	close();
 }
 
-void Exl3SafetensorsStore::close()
-{
-	archive_.close();
-	recipes_.clear();
-	has_vision_ = false;
-	recipe_index_.clear();
-}
-
 int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 {
 	ModelConfig &cfg        = archive_.mutable_config();
@@ -412,10 +404,14 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 			set_err(err, "duplicate canonical tensor '" + canon + "' (stem '" + stem + "')");
 			return -EINVAL;
 		}
-		TensorRecipe rec;
-		rec.transform   = TransformKind::Exl3Matrix;
-		rec.exl3        = std::move(src);
-		const Exl3Info &in = rec.exl3.info;
+		Exl3CustomRecipe custom;
+		custom.is_experts = false;
+		custom.matrix = std::move(src);
+
+		Recipe rec;
+		rec.is_custom = true;
+		rec.custom_index = static_cast<uint32_t>(exl3_recipes_.size());
+		const Exl3Info &in = custom.matrix.info;
 		rec.view.name   = canon;
 		rec.view.format = WeightFormat::Exl3;
 		rec.view.type   = GgmlType::Unknown;
@@ -424,19 +420,21 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 		rec.view.dims[1] = in.R;
 		rec.view.dims[2] = in.stacked ? in.E : 1u;
 		rec.view.dims[3] = 1u;
-		rec.view.data    = rec.exl3.trellis.data;
-		rec.view.nbytes  = rec.exl3.trellis.nbytes;
+		rec.view.data = custom.matrix.trellis.data;
+		rec.view.nbytes = custom.matrix.trellis.nbytes;
 		rc = make_bundle(in, in.E, in.suh_shared, canon, rec.view.bundle);
 		if (rc != 0)
 			return rc;
 		WeightBundle &wb = rec.view.bundle;
-		wb.planes[0].data = rec.exl3.trellis.data;
-		wb.planes[1].data = in.suh_legacy ? nullptr : rec.exl3.suh.data;
-		wb.planes[2].data = in.svh_legacy ? nullptr : rec.exl3.svh.data;
+		wb.planes[0].data = custom.matrix.trellis.data;
+		wb.planes[1].data = in.suh_legacy ? nullptr : custom.matrix.suh.data;
+		wb.planes[2].data = in.svh_legacy ? nullptr : custom.matrix.svh.data;
 		wb.materialized   = !(in.suh_legacy || in.svh_legacy);
 
-		recipe_index_[canon] = recipes_.size();
-		recipes_.push_back(std::move(rec));
+		exl3_recipes_.push_back(std::move(custom));
+		rc = add_recipe(std::move(rec), err);
+		if (rc != 0)
+			return rc;
 	}
 
 	/* ---- Stack per-expert 2D EXL3 stems into 3D [K, R, E] ---- */
@@ -455,17 +453,17 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 			return -EINVAL;
 		}
 
-		TensorRecipe stacked;
-		stacked.transform = TransformKind::Exl3Experts;
-		stacked.experts.reserve(E);
+		Exl3CustomRecipe custom;
+		custom.is_experts = true;
+		custom.experts.reserve(E);
 		for (uint32_t e = 0u; e < E; e++) {
 			auto it = emap.find(e);
 			if (it == emap.end()) {
 				set_err(err, "missing expert " + std::to_string(e) + " for " + canon);
 				return -EINVAL;
 			}
-			if (!stacked.experts.empty()) {
-				const Exl3Info &a = stacked.experts.front().info;
+			if (!custom.experts.empty()) {
+				const Exl3Info &a = custom.experts.front().info;
 				const Exl3Info &b = it->second.info;
 				const char *bad = nullptr;
 				if (a.K != b.K)                      bad = "K";
@@ -483,10 +481,19 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 					return -ENOTSUP;
 				}
 			}
-			stacked.experts.push_back(std::move(it->second));
+			custom.experts.push_back(std::move(it->second));
 		}
 
-		const Exl3Info &in = stacked.experts.front().info;
+		if (recipe_index_.count(canon) != 0u) {
+			set_err(err, "duplicate canonical tensor '" + canon +
+			                     "' (conflicting native 3D and per-expert 2D experts)");
+			return -EINVAL;
+		}
+
+		Recipe stacked;
+		stacked.is_custom = true;
+		stacked.custom_index = static_cast<uint32_t>(exl3_recipes_.size());
+		const Exl3Info &in = custom.experts.front().info;
 		stacked.view.name    = canon;
 		stacked.view.format  = WeightFormat::Exl3;
 		stacked.view.type    = GgmlType::Unknown;
@@ -502,13 +509,10 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 		stacked.view.bundle.materialized = false;
 		stacked.view.nbytes = stacked.view.bundle.planes[0].nbytes;
 
-		if (recipe_index_.count(canon) != 0u) {
-			set_err(err, "duplicate canonical tensor '" + canon +
-				     "' (conflicting native 3D and per-expert 2D experts)");
-			return -EINVAL;
-		}
-		recipe_index_[canon] = recipes_.size();
-		recipes_.push_back(std::move(stacked));
+		exl3_recipes_.push_back(std::move(custom));
+		rc = add_recipe(std::move(stacked), err);
+		if (rc != 0)
+			return rc;
 	}
 
 	/* ---- Unquantized passthrough tensors ---- */
@@ -536,7 +540,7 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 			return -ENOTSUP;
 		}
 
-		TensorRecipe rec;
+		Recipe rec;
 		rec.primary = rt;
 		SfCommonTransform common_kind = SfCommonTransform::Direct;
 		TensorView tv{};
@@ -544,16 +548,13 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 			sf_classify_common_unquantized_tensor(cfg, canon, rt, common_kind, tv, err);
 		if (crc != 0)
 			return crc;
-		rec.transform = TransformKind::Common;
+		rec.is_custom = false;
 		rec.common = common_kind;
 		rec.view = std::move(tv);
 
-		if (recipe_index_.count(canon) != 0u) {
-			set_err(err, "duplicate canonical tensor '" + canon + "' (raw '" + raw_name + "')");
-			return -EINVAL;
-		}
-		recipe_index_[canon] = recipes_.size();
-		recipes_.push_back(std::move(rec));
+		const int add_rc = add_recipe(std::move(rec), err);
+		if (add_rc != 0)
+			return add_rc;
 	}
 
 	hf_reconcile_model_config([this](const std::string &name) { return find_tensor(name); },
@@ -562,125 +563,21 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 	return 0;
 }
 
-int Exl3SafetensorsStore::open(const std::string &path, std::string *err)
-
-{
-	close();
-	int rc = archive_.open(path, err);
-	if (rc != 0)
-		return rc;
-	rc = build_canonical_recipes(err);
-	if (rc != 0) {
-		close();
-		return rc;
-	}
-	return 0;
-}
-
-const TensorView *Exl3SafetensorsStore::find_tensor(const std::string &name) const
-{
-	auto it = recipe_index_.find(name);
-	if (it == recipe_index_.end())
-		return nullptr;
-	return &recipes_[it->second].view;
-}
-
-void Exl3SafetensorsStore::for_each_tensor(
-	const std::function<void(const std::string &, const TensorView &)> &fn) const
-{
-	if (!fn)
-		return;
-	for (const TensorRecipe &rec : recipes_)
-		fn(rec.view.name, rec.view);
-}
-
-int Exl3SafetensorsStore::parse_model_config(ModelConfig &out, std::string *err) const
-{
-	if (!is_open()) {
-		set_err(err, "Exl3SafetensorsStore is not open");
-		return -EINVAL;
-	}
-	out = archive_.config();
-	return 0;
-}
-
-int Exl3SafetensorsStore::parse_vision_config(VisionConfig &out, std::string *err) const
-{
-	if (!is_open()) {
-		set_err(err, "Exl3SafetensorsStore is not open");
-		return -EINVAL;
-	}
-	if (!has_vision_) {
-		set_err(err, "model store does not contain a vision encoder");
-		return -ENOTSUP;
-	}
-	return hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
-}
-
-int Exl3SafetensorsStore::load_tokenizer(Tokenizer &tok, std::string *err) const
-{
-	return archive_.load_tokenizer(tok, err);
-}
-
-int Exl3SafetensorsStore::materialize_recipe(const TensorRecipe &rec,
-					     std::vector<uint8_t> &scratch,
-					     const uint8_t **out_ptr,
-					     size_t *out_nbytes,
-					     std::string *err) const
-{
-	if (rec.transform == TransformKind::Exl3Matrix ||
-	    rec.transform == TransformKind::Exl3Experts) {
-		set_err(err, "Exl3 tensor '" + rec.view.name +
-			     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-	}
-	switch (rec.common) {
-	case SfCommonTransform::Direct:
-		if (rec.primary.nbytes > 0u && !rec.primary.data) {
-			set_err(err, "null tensor data pointer for direct materialization on '" +
-			                     rec.primary.raw_name + "'");
-			return -EINVAL;
-		}
-		if (rec.view.nbytes != rec.primary.nbytes) {
-			set_err(err, "byte size mismatch for direct materialization on '" +
-			                     rec.primary.raw_name + "'");
-			return -EINVAL;
-		}
-		*out_ptr = rec.primary.data;
-		*out_nbytes = rec.primary.nbytes;
-		return 0;
-
-	case SfCommonTransform::NormAddOneF32:
-	case SfCommonTransform::NegExpF32:
-	case SfCommonTransform::CastF32: {
-		int rc = sf_apply_f32_transform(archive_, rec.primary, rec.common, scratch, err);
-		if (rc != 0)
-			return rc;
-		*out_ptr    = scratch.data();
-		*out_nbytes = scratch.size();
-		return 0;
-	}
-
-	case SfCommonTransform::StackedExperts:
-		return -EINVAL;
-	}
-	return -EINVAL;
-}
-
-int Exl3SafetensorsStore::materialize_exl3_bundle(const TensorRecipe &rec,
-						  std::vector<std::vector<uint8_t>> &plane_scratch,
-						  WeightBundle &out,
-						  std::string *err) const
+int Exl3SafetensorsStore::materialize_custom_bundle(
+	const Recipe &rec, std::vector<std::vector<uint8_t>> &plane_scratch, WeightBundle &out,
+	std::string *err) const
 {
 	plane_scratch.clear();
 	out = rec.view.bundle;
-	if (out.n_planes != 3u || out.format != WeightFormat::Exl3) {
+	if (out.n_planes != 3u || out.format != WeightFormat::Exl3 ||
+	    rec.custom_index >= exl3_recipes_.size()) {
 		set_err(err, "invalid Exl3 bundle for '" + rec.view.name + "'");
 		return -EINVAL;
 	}
+	const Exl3CustomRecipe &custom = exl3_recipes_[rec.custom_index];
 
-	if (rec.transform == TransformKind::Exl3Matrix) {
-		const Exl3Info &in = rec.exl3.info;
+	if (!custom.is_experts) {
+		const Exl3Info &in = custom.matrix.info;
 		out.materialized = true;
 		if (!in.suh_legacy && !in.svh_legacy)
 			return 0; /* fully zero-copy */
@@ -690,26 +587,26 @@ int Exl3SafetensorsStore::materialize_exl3_bundle(const TensorRecipe &rec,
 		if (in.suh_legacy) {
 			const uint64_t n = out.planes[1].nbytes / 2u;
 			plane_scratch[1].resize(out.planes[1].nbytes);
-			unpack_signs_f16(rec.exl3.suh.data, n, plane_scratch[1].data());
+			unpack_signs_f16(custom.matrix.suh.data, n, plane_scratch[1].data());
 			out.planes[1].data = plane_scratch[1].data();
 		}
 		if (in.svh_legacy) {
 			const uint64_t n = out.planes[2].nbytes / 2u;
 			plane_scratch[2].resize(out.planes[2].nbytes);
-			unpack_signs_f16(rec.exl3.svh.data, n, plane_scratch[2].data());
+			unpack_signs_f16(custom.matrix.svh.data, n, plane_scratch[2].data());
 			out.planes[2].data = plane_scratch[2].data();
 		}
 		return 0;
 	}
 
-	if (rec.transform != TransformKind::Exl3Experts || rec.experts.empty())
+	if (custom.experts.empty())
 		return -EINVAL;
 
-	const Exl3Info &first = rec.experts.front().info;
+	const Exl3Info &first = custom.experts.front().info;
 	plane_scratch.resize(3u);
 	for (uint32_t p = 0u; p < 3u; p++)
 		plane_scratch[p].reserve(out.planes[p].nbytes);
-	for (const Exl3Source &ex : rec.experts) {
+	for (const Exl3Source &ex : custom.experts) {
 		plane_scratch[0].insert(plane_scratch[0].end(), ex.trellis.data,
 					ex.trellis.data + ex.trellis.nbytes);
 		append_vec(plane_scratch[1], ex.suh, ex.info.suh_legacy, first.K);
@@ -727,126 +624,78 @@ int Exl3SafetensorsStore::materialize_exl3_bundle(const TensorRecipe &rec,
 	return 0;
 }
 
-int Exl3SafetensorsStore::materialize_tensor(const TensorView &tv,
-					     std::vector<uint8_t> &scratch,
-					     const uint8_t **out_ptr,
-					     size_t *out_nbytes,
-					     std::string *err) const
+int Exl3SafetensorsStore::materialize_custom_expert_slice(
+	const Recipe &rec, uint32_t expert_id, std::vector<std::vector<uint8_t>> &plane_scratch,
+	WeightBundle &out, std::string *err) const
 {
-	/* Fail fast before touching/reserving scratch for any multi-plane or EXL3 tensor. */
-	if (tv.format == WeightFormat::Exl3 || tv.bundle.n_planes > 1u) {
-		set_err(err, "Exl3 tensor '" + tv.name +
-			     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-	}
-	if (!out_ptr || !out_nbytes)
+	if (rec.custom_index >= exl3_recipes_.size()) {
+		set_err(err, "invalid Exl3 bundle for '" + rec.view.name + "'");
 		return -EINVAL;
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in Exl3SafetensorsStore: " + tv.name);
-		return -ENOENT;
 	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.view.format == WeightFormat::Exl3 || rec.view.bundle.n_planes > 1u) {
-		set_err(err, "Exl3 tensor '" + rec.view.name +
-			     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-	}
-	return materialize_recipe(rec, scratch, out_ptr, out_nbytes, err);
-}
+	const Exl3CustomRecipe &custom = exl3_recipes_[rec.custom_index];
+	if (!custom.is_experts)
+		return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out,
+		                                            err);
 
-int Exl3SafetensorsStore::materialize_bundle(const TensorView &tv,
-					     std::vector<std::vector<uint8_t>> &plane_scratch,
-					     WeightBundle &out,
-					     std::string *err) const
-{
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in Exl3SafetensorsStore: " + tv.name);
-		return -ENOENT;
+	if (expert_id >= custom.experts.size()) {
+		set_err(err, "expert_id out of range in Exl3SafetensorsStore: " + rec.view.name);
+		return -EINVAL;
 	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.transform == TransformKind::Exl3Matrix ||
-	    rec.transform == TransformKind::Exl3Experts) {
-		return materialize_exl3_bundle(rec, plane_scratch, out, err);
+	out = rec.view.bundle;
+	if (out.n_planes != 3u || out.format != WeightFormat::Exl3) {
+		set_err(err, "invalid Exl3 bundle for '" + rec.view.name + "'");
+		return -EINVAL;
 	}
-	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
-}
+	const Exl3Info &first = custom.experts.front().info;
+	const Exl3Source &ex = custom.experts[expert_id];
 
-int Exl3SafetensorsStore::materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
-                                                   std::vector<std::vector<uint8_t>> &plane_scratch,
-                                                   WeightBundle &out, std::string *err) const
-{
-	plane_scratch.clear();
-	out = WeightBundle{};
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in Exl3SafetensorsStore: " + tv.name);
-		return -ENOENT;
+	/* Plane 0 (trellis): zero-copy direct mmap view for this expert. */
+	out.planes[0].data = ex.trellis.data;
+	out.planes[0].nbytes = ex.trellis.nbytes;
+
+	/* Planes 1 (suh) & 2 (svh): zero-copy if modern float dtype (F16/BF16/F32), else unpack only this expert. */
+	const size_t suh_elem = plane_dtype_bytes(first.suh_dtype);
+	const size_t svh_elem = plane_dtype_bytes(first.svh_dtype);
+	if (suh_elem == 0u || svh_elem == 0u) {
+		set_err(err, "invalid EXL3 sign vector dtype for '" + rec.view.name + "'");
+		return -EINVAL;
 	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.transform == TransformKind::Exl3Experts) {
-		if (expert_id >= rec.experts.size()) {
-			set_err(err, "expert_id out of range in Exl3SafetensorsStore: " + tv.name);
+	const size_t suh_bytes = static_cast<size_t>(first.K) * suh_elem;
+	const size_t svh_bytes = static_cast<size_t>(first.N_pad) * svh_elem;
+	if (ex.info.suh_legacy || ex.info.svh_legacy)
+		plane_scratch.resize(3u);
+
+	if (ex.info.suh_legacy) {
+		plane_scratch[1].resize(suh_bytes);
+		unpack_signs_f16(ex.suh.data, first.K, plane_scratch[1].data());
+		out.planes[1].data = plane_scratch[1].data();
+		out.planes[1].nbytes = suh_bytes;
+	} else {
+		if (ex.suh.nbytes != suh_bytes) {
+			set_err(err, "EXL3 suh plane size mismatch for '" + rec.view.name +
+			                     "' expert " + std::to_string(expert_id));
 			return -EINVAL;
 		}
-		out = rec.view.bundle;
-		if (out.n_planes != 3u || out.format != WeightFormat::Exl3) {
-			set_err(err, "invalid Exl3 bundle for '" + rec.view.name + "'");
-			return -EINVAL;
-		}
-		const Exl3Info &first = rec.experts.front().info;
-		const Exl3Source &ex = rec.experts[expert_id];
-
-		/* Plane 0 (trellis): zero-copy direct mmap view for this expert. */
-		out.planes[0].data = ex.trellis.data;
-		out.planes[0].nbytes = ex.trellis.nbytes;
-
-		/* Planes 1 (suh) & 2 (svh): zero-copy if modern float dtype (F16/BF16/F32), else unpack only this expert. */
-		const size_t suh_elem = plane_dtype_bytes(first.suh_dtype);
-		const size_t svh_elem = plane_dtype_bytes(first.svh_dtype);
-		if (suh_elem == 0u || svh_elem == 0u) {
-			set_err(err, "invalid EXL3 sign vector dtype for '" + rec.view.name + "'");
-			return -EINVAL;
-		}
-		const size_t suh_bytes = static_cast<size_t>(first.K) * suh_elem;
-		const size_t svh_bytes = static_cast<size_t>(first.N_pad) * svh_elem;
-		if (ex.info.suh_legacy || ex.info.svh_legacy)
-			plane_scratch.resize(3u);
-
-		if (ex.info.suh_legacy) {
-			plane_scratch[1].resize(suh_bytes);
-			unpack_signs_f16(ex.suh.data, first.K, plane_scratch[1].data());
-			out.planes[1].data = plane_scratch[1].data();
-			out.planes[1].nbytes = suh_bytes;
-		} else {
-			if (ex.suh.nbytes != suh_bytes) {
-				set_err(err, "EXL3 suh plane size mismatch for '" + rec.view.name +
-				                     "' expert " + std::to_string(expert_id));
-				return -EINVAL;
-			}
-			out.planes[1].data = ex.suh.data;
-			out.planes[1].nbytes = suh_bytes;
-		}
-
-		if (ex.info.svh_legacy) {
-			plane_scratch[2].resize(svh_bytes);
-			unpack_signs_f16(ex.svh.data, first.N_pad, plane_scratch[2].data());
-			out.planes[2].data = plane_scratch[2].data();
-			out.planes[2].nbytes = svh_bytes;
-		} else {
-			if (ex.svh.nbytes != svh_bytes) {
-				set_err(err, "EXL3 svh plane size mismatch for '" + rec.view.name +
-				                     "' expert " + std::to_string(expert_id));
-				return -EINVAL;
-			}
-			out.planes[2].data = ex.svh.data;
-			out.planes[2].nbytes = svh_bytes;
-		}
-		out.materialized = true;
-		return 0;
+		out.planes[1].data = ex.suh.data;
+		out.planes[1].nbytes = suh_bytes;
 	}
-	return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out, err);
+
+	if (ex.info.svh_legacy) {
+		plane_scratch[2].resize(svh_bytes);
+		unpack_signs_f16(ex.svh.data, first.N_pad, plane_scratch[2].data());
+		out.planes[2].data = plane_scratch[2].data();
+		out.planes[2].nbytes = svh_bytes;
+	} else {
+		if (ex.svh.nbytes != svh_bytes) {
+			set_err(err, "EXL3 svh plane size mismatch for '" + rec.view.name +
+			                     "' expert " + std::to_string(expert_id));
+			return -EINVAL;
+		}
+		out.planes[2].data = ex.svh.data;
+		out.planes[2].nbytes = svh_bytes;
+	}
+	out.materialized = true;
+	return 0;
 }
 
 } /* namespace cinder */
