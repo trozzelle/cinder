@@ -1057,11 +1057,11 @@ void test_metal_lora_modernbert_split_qkv()
 	              cpu->extract_last_hidden(N, cpu_base.data()) == 0,
 	      "cpu base modernbert");
 
-	auto *cpu_lora = cpu->lora_capability();
-	CHECK(cpu_lora != nullptr, "CPU LoraCapability expected");
-	CHECK(cpu_lora->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
-	CHECK(cpu_lora->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
-	CHECK(cpu_lora->set_active_loras(stack, 2u) == 0, "cpu activate modernbert LoRAs");
+	auto *cpu_lora_cap = cpu->lora_capability();
+	CHECK(cpu_lora_cap != nullptr, "CPU LoraCapability expected");
+	CHECK(cpu_lora_cap->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
+	CHECK(cpu_lora_cap->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
+	CHECK(cpu_lora_cap->set_active_loras(stack, 2u) == 0, "cpu activate modernbert LoRAs");
 	std::vector<float> cpu_lora(static_cast<size_t>(N) * D, 0.0f);
 	cpu->reset_slot(0u);
 	CHECK(cpu->embed_tokens(toks.data(), N) == 0 &&
@@ -1098,11 +1098,11 @@ void test_metal_lora_modernbert_split_qkv()
 		              mtl->extract_last_hidden(N, mtl_base.data()) == 0,
 		      "metal base modernbert");
 
-		auto *mtl_lora = mtl->lora_capability();
-		CHECK(mtl_lora != nullptr, "Metal LoraCapability expected");
-		CHECK(mtl_lora->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
-		CHECK(mtl_lora->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
-		CHECK(mtl_lora->set_active_loras(stack, 2u) == 0,
+		auto *mtl_lora_cap = mtl->lora_capability();
+		CHECK(mtl_lora_cap != nullptr, "Metal LoraCapability expected");
+		CHECK(mtl_lora_cap->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
+		CHECK(mtl_lora_cap->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
+		CHECK(mtl_lora_cap->set_active_loras(stack, 2u) == 0,
 		      "metal activate modernbert LoRAs");
 
 		std::vector<float> mtl_lora(static_cast<size_t>(N) * D, 0.0f);
@@ -1124,7 +1124,7 @@ void test_metal_lora_modernbert_split_qkv()
 		}
 
 		if (mp == MatmulPath::Auto) {
-			CHECK(mtl_lora->set_active_loras(nullptr, 0u) == 0,
+			CHECK(mtl_lora_cap->set_active_loras(nullptr, 0u) == 0,
 			      "metal deactivate modernbert LoRAs");
 			std::vector<float> restored(static_cast<size_t>(N) * D, 0.0f);
 			mtl->reset_slot(0u);
@@ -1146,7 +1146,7 @@ void test_metal_lora_modernbert_split_qkv()
 					break;
 				}
 			}
-			CHECK(mtl_lora->load_lora_adapter(99u, bad, &err) == -EINVAL,
+			CHECK(mtl_lora_cap->load_lora_adapter(99u, bad, &err) == -EINVAL,
 			      "split Wqkv shape mismatch must fail with -EINVAL");
 		}
 	}
