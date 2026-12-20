@@ -30,7 +30,7 @@ static struct mock_hip_state g_st = {
 	.fail_memset_after = -1,
 };
 
-#define MOCK_MAX_FNS 512
+#define MOCK_MAX_FNS 4096
 static char g_fn_names[MOCK_MAX_FNS][64];
 
 #define MOCK_MAX_SIGS 128
@@ -313,6 +313,7 @@ hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, int kind, hip
 	return 0;
 }
 
+#ifndef MOCK_HIP_NO_MEMSET
 hipError_t hipMemsetAsync(void *dst, int value, size_t size, hipStream_t stream)
 {
 	(void)stream;
@@ -331,6 +332,7 @@ hipError_t hipMemsetAsync(void *dst, int value, size_t size, hipStream_t stream)
 	g_st.pending_async_ops++;
 	return 0;
 }
+#endif
 
 hipError_t hipModuleLoadData(hipModule_t *mod, const void *image)
 {

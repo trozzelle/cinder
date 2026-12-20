@@ -138,6 +138,7 @@ struct CalibrationExplicitFlags {
 	bool split_layer_set = false;
 	bool expert_ratio_set = false;
 	bool prefill_chunk_set = false;
+	bool draft_hybrid_agree_set = false;
 };
 
 /* Resolved overrides attached to EngineOptions after hardware/model matching. */

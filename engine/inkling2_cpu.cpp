@@ -23,8 +23,9 @@
 #include "backend.h"
 #include "cpu_parallel.h"
 #include "ggml_dequant.h"
-#include "scope_types.h"
 #include "inkling2_model.h"
+#include "scope_capture.h"
+#include "scope_types.h"
 #include "quant_format.h"
 
 #include <algorithm>
@@ -145,7 +146,8 @@ struct DepthState {
 	}
 };
 
-class Inkling2CpuBackend final : public ComputeBackend {
+class Inkling2CpuBackend final : public ComputeBackend, private ScopeCapability
+{
 public:
 	Inkling2CpuBackend()
 	{
@@ -156,6 +158,11 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Cpu; }
 	std::string device_name() const override { return "CPU FP32 Reference (Inkling 2)"; }
+
+	ScopeCapability *scope_capability() override
+	{
+		return this;
+	}
 
 	int load_model(const ModelStore &store,
 		       const ModelConfig &cfg,
@@ -2101,38 +2108,10 @@ private:
 
 	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
 	{
-		const uint32_t V = static_cast<uint32_t>(schedule_.size());
-		if (V == 0u)
-			return;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
-			cap.write_k = 1u;
-			if (cap.writes.size() != V)
-				cap.writes.assign(V, 0.0f);
-			if (cap.shares.size() != V)
-				cap.shares.assign(V, 0.0f);
-			const uint32_t rk = scope_read_k();
-			cap.read_k = rk;
-			if (cap.reads.size() != static_cast<size_t>(V) * rk)
-				cap.reads.assign(static_cast<size_t>(V) * rk, 0.0f);
-		}
-		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
-			const uint32_t k = cfg_.n_experts_used;
-			cap.n_moe_layers = V;
-			cap.expert_k     = k;
-			const size_t tot = static_cast<size_t>(V) * k;
-			if (cap.expert_ids.size() != tot)
-				cap.expert_ids.assign(tot, 0u);
-			if (cap.expert_shares.size() != tot)
-				cap.expert_shares.assign(tot, 0u);
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			const size_t n_lens = plan.lens_layers.size();
-			const size_t d      = cfg_.d_model;
-			if (cap.lens_hidden.size() != n_lens * d)
-				cap.lens_hidden.assign(n_lens * d, 0.0f);
-			if (cap.lens_captured.size() != n_lens)
-				cap.lens_captured.assign(n_lens, 0u);
-		}
+		scope::prepare_capture(
+			scope::inkling2_capture_geometry(
+				cfg_, static_cast<uint32_t>(schedule_.size()), scope_read_k()),
+			plan, cap);
 	}
 
 	void scope_record_reads(uint32_t visit,
@@ -2160,31 +2139,14 @@ private:
 				  scope::ScopeStepCapture &cap) const
 	{
 		if ((plan.flags & scope::kScopeCaptureRouting) == 0u || !cfg_.is_moe() ||
-		    cfg_.n_experts_used == 0u || visit >= cap.n_moe_layers)
+		    cfg_.n_experts_used == 0u)
 			return;
 		const uint32_t top_k = cfg_.n_experts_used;
 		const size_t src_off = static_cast<size_t>(tok_idx) * top_k;
-		const size_t dst_off = static_cast<size_t>(visit) * top_k;
-		if (src_off + top_k > exp_ids.size() || src_off + top_k > exp_weights.size() ||
-		    dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
+		if (src_off + top_k > exp_ids.size() || src_off + top_k > exp_weights.size())
 			return;
-		double sum_w = 0.0;
-		for (uint32_t k = 0u; k < top_k; k++) {
-			const float w = exp_weights[src_off + k];
-			if (std::isfinite(w) && w > 0.0f)
-				sum_w += static_cast<double>(w);
-		}
-		for (uint32_t k = 0u; k < top_k; k++) {
-			const int32_t eid = exp_ids[src_off + k];
-			cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
-			const float w = exp_weights[src_off + k];
-			if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
-				const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
-				cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
-			} else {
-				cap.expert_shares[dst_off + k] = 0u;
-			}
-		}
+		scope::record_routing(visit, top_k, exp_ids.data() + src_off,
+		                      exp_weights.data() + src_off, cap);
 	}
 
 	void scope_record_writes_and_lens(uint32_t visit,
@@ -2193,42 +2155,12 @@ private:
 					  const scope::ScopePlan &plan,
 					  scope::ScopeStepCapture &cap) const
 	{
-		if (!h_after || visit >= schedule_.size())
+		if (visit >= schedule_.size())
 			return;
-		const uint32_t d = cfg_.d_model;
-		if ((plan.flags & scope::kScopeCaptureWrites) != 0u && h_before &&
-		    visit < cap.writes.size() && visit < cap.shares.size()) {
-			const uint32_t phys = schedule_[visit].layer;
-			const bool new_block = (phys % cfg_.inkling2.attn_res_block == 0u);
-			double delta_sq = 0.0;
-			double base_sq  = 0.0;
-			for (uint32_t i = 0u; i < d; i++) {
-				const double b    = static_cast<double>(h_before[i]);
-				const double a    = static_cast<double>(h_after[i]);
-				const double diff = new_block ? a : (a - b);
-				delta_sq += diff * diff;
-				base_sq  += b * b;
-			}
-			cap.writes[visit] = static_cast<float>(std::sqrt(delta_sq));
-			if (visit == 0u) {
-				cap.shares[visit] = 0.0f;
-			} else {
-				const double denom = std::max(std::sqrt(base_sq), 1e-12);
-				cap.shares[visit]  = static_cast<float>(std::sqrt(delta_sq) / denom);
-			}
-		}
-		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
-			auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), visit);
-			if (it != plan.lens_layers.end() && *it == visit) {
-				const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
-				if (slot_idx < cap.lens_captured.size() &&
-				    (slot_idx + 1u) * d <= cap.lens_hidden.size()) {
-					std::memcpy(cap.lens_hidden.data() + slot_idx * d,
-						    h_after, static_cast<size_t>(d) * sizeof(float));
-					cap.lens_captured[slot_idx] = 1u;
-				}
-			}
-		}
+		const uint32_t blk = std::max<uint32_t>(1u, cfg_.inkling2.attn_res_block);
+		const bool new_block = (schedule_[visit].layer % blk == 0u);
+		scope::record_writes_and_lens_row(visit, cfg_.d_model, /*hc_mult=*/1u, new_block,
+		                                  h_before, h_after, plan, cap);
 	}
 
 	ModelConfig                          cfg_;

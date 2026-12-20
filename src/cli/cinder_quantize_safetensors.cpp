@@ -246,110 +246,6 @@ int collect_sentence_transformer_subdirs(const fs::path &dir, std::vector<std::s
 	return 0;
 }
 
-int read_source_shard_dtypes(const fs::path &in_path, const fs::path &dir_path,
-                             std::unordered_map<std::string, std::string> &out_dtypes,
-                             std::string *err)
-{
-	out_dtypes.clear();
-	std::vector<fs::path> shard_paths;
-	std::error_code ec;
-	if (!fs::is_directory(in_path, ec)) {
-		if (ec) {
-			set_err(err, "failed to stat input path '" + in_path.string() +
-			                     "': " + ec.message());
-			return -EIO;
-		}
-		shard_paths.push_back(in_path);
-	} else {
-		const fs::path idx_path = dir_path / "model.safetensors.index.json";
-		if (fs::exists(idx_path, ec) && !ec && fs::is_regular_file(idx_path, ec) && !ec) {
-			std::ifstream ifs(idx_path, std::ios::binary);
-			if (!ifs.is_open()) {
-				set_err(err, "failed to open index: " + idx_path.string());
-				return -EIO;
-			}
-			const std::string idx_raw((std::istreambuf_iterator<char>(ifs)),
-			                          std::istreambuf_iterator<char>());
-			JsonValue idx;
-			if (json_parse(idx_raw, idx, err) != 0 || !idx.is_object())
-				return -EINVAL;
-			const JsonValue *wm = idx.find("weight_map");
-			if (!wm || !wm->is_object()) {
-				set_err(err, "model.safetensors.index.json missing weight_map");
-				return -EINVAL;
-			}
-			std::set<std::string> unique_files;
-			for (const auto &kv : wm->as_object()) {
-				if (kv.second.is_string() && !kv.second.as_string().empty())
-					unique_files.insert(kv.second.as_string());
-			}
-			for (const std::string &fname : unique_files)
-				shard_paths.push_back(dir_path / fname);
-		} else {
-			const fs::path single = dir_path / "model.safetensors";
-			if (fs::exists(single, ec) && !ec && fs::is_regular_file(single, ec) &&
-			    !ec) {
-				shard_paths.push_back(single);
-			} else {
-				for (const auto &ent : fs::directory_iterator(dir_path, ec)) {
-					if (ec) {
-						set_err(err, "failed to list shards in '" +
-						                     dir_path.string() +
-						                     "': " + ec.message());
-						return -EIO;
-					}
-					if (!ent.is_regular_file(ec) || ec)
-						continue;
-					if (str_ends_with(ent.path().filename().string(),
-					                  ".safetensors"))
-						shard_paths.push_back(ent.path());
-				}
-				std::sort(shard_paths.begin(), shard_paths.end());
-			}
-		}
-	}
-
-	constexpr uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
-	for (const fs::path &sp : shard_paths) {
-		std::ifstream ifs(sp, std::ios::binary);
-		if (!ifs.is_open()) {
-			set_err(err, "failed to open source shard header: " + sp.string());
-			return -EIO;
-		}
-		uint8_t len_bytes[8] = {};
-		ifs.read(reinterpret_cast<char *>(len_bytes), 8);
-		if (!ifs.good()) {
-			set_err(err, "failed to read safetensors header length: " + sp.string());
-			return -EINVAL;
-		}
-		uint64_t hdr_len = 0u;
-		for (int b = 0; b < 8; b++)
-			hdr_len |= static_cast<uint64_t>(len_bytes[b]) << (b * 8);
-		if (hdr_len == 0u || hdr_len > kMaxHeaderBytes) {
-			set_err(err, "invalid safetensors header length in " + sp.string());
-			return -EINVAL;
-		}
-		std::string hdr_str(static_cast<size_t>(hdr_len), '\0');
-		ifs.read(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
-		if (!ifs.good()) {
-			set_err(err, "failed to read safetensors JSON header: " + sp.string());
-			return -EINVAL;
-		}
-		JsonValue hdr;
-		if (json_parse(hdr_str, hdr, err) != 0 || !hdr.is_object())
-			return -EINVAL;
-		for (const auto &kv : hdr.as_object()) {
-			if (kv.first == "__metadata__" || !kv.second.is_object())
-				continue;
-			if (const JsonValue *dtv = kv.second.find("dtype");
-			    dtv && dtv->is_string()) {
-				out_dtypes[kv.first] = dtv->as_string();
-			}
-		}
-	}
-	return 0;
-}
-
 bool split_quant_companion_suffix(
 	const std::string &raw_name,
 	const std::unordered_map<std::string, SafetensorsRawTensor> &raw_tensors,
@@ -786,27 +682,16 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts, SafetensorsQuantSt
 	std::vector<const SafetensorsRawTensor *> sorted_raw;
 	sorted_raw.reserve(archive.raw_tensors().size());
 	uint64_t input_weight_bytes = 0u;
-	bool has_unknown_dtype = false;
 	for (const auto &kv : archive.raw_tensors()) {
 		if (str_starts_with(kv.first, "st_dense."))
 			continue;
 		sorted_raw.push_back(&kv.second);
 		input_weight_bytes += static_cast<uint64_t>(kv.second.nbytes);
-		if (kv.second.dtype == PlaneDtype::Unknown)
-			has_unknown_dtype = true;
 	}
 	std::sort(sorted_raw.begin(), sorted_raw.end(),
 	          [](const SafetensorsRawTensor *a, const SafetensorsRawTensor *b) {
 			  return a->raw_name < b->raw_name;
 		  });
-
-	std::unordered_map<std::string, std::string> raw_dtype_strings;
-	if (has_unknown_dtype) {
-		rc = read_source_shard_dtypes(in_path_fs, fs::path(archive.dir_path()),
-		                              raw_dtype_strings, err);
-		if (rc != 0)
-			return rc;
-	}
 
 	std::vector<std::string> st_subdirs;
 	rc = collect_sentence_transformer_subdirs(fs::path(archive.dir_path()), st_subdirs, true,
@@ -1173,14 +1058,13 @@ int quantize_safetensors(const SafetensorsQuantOptions &opts, SafetensorsQuantSt
 			} else {
 				std::string dt_str;
 				if (rt->dtype == PlaneDtype::Unknown) {
-					auto it = raw_dtype_strings.find(rt->raw_name);
-					if (it == raw_dtype_strings.end() || it->second.empty()) {
+					if (rt->raw_dtype.empty()) {
 						set_err(err, "failed to resolve verbatim "
 						             "safetensors dtype for '" +
 						                     rt->raw_name + "'");
 						return -EINVAL;
 					}
-					dt_str = it->second;
+					dt_str = rt->raw_dtype;
 				}
 				g.mode = GroupMode::PassthroughRaw;
 				g.entries = {

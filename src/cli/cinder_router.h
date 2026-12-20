@@ -23,6 +23,7 @@
 #include "cli/cinder_ollama_store.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router_config.h"
+#include "http_transport.h"
 #include "keep_awake.h"
 #include "net_socket.h"
 
@@ -131,10 +132,6 @@ public:
 	void probe_devices_now(const std::string &reactive_device_id = {});
 
 private:
-	struct CorsPolicy {
-		std::string allow_origin;
-		bool        vary = false;
-	};
 	struct ResponseRouteEntry {
 		std::string resp_id;
 		std::string model_id;
@@ -160,20 +157,16 @@ private:
 	bool is_slot_ready_with_pid(const std::string &model_id, pid_t expected_pid) const;
 	/* One active-request lease (inert when keep-awake is disabled or the router is not started). */
 	ActiveKeepAwake::Lease keep_awake_lease();
-	void forward_http_to_child(int client_fd,
-				   const CorsPolicy &cors,
-				   const std::string &canonical_id,
-				   AcquireResult &acq,
-				   std::string_view req_path,
-				   std::string_view method,
-				   std::string_view target,
-				   const std::unordered_map<std::string, std::string> &req_headers,
-				   std::string_view outbound_content_type,
-				   std::string_view outbound_body,
-				   bool need_model_rewrite,
-				   const std::string &requested_model,
-				   bool record_responses_route,
-				   const std::string &prune_resp_id);
+	/* Returns upstream HTTP status code, or 0 on transport / 502 / aborted forward. */
+	int forward_http_to_child(int client_fd, const http::HttpReplyContext &cors,
+	                          const std::string &canonical_id, AcquireResult &acq,
+	                          std::string_view req_path, std::string_view method,
+	                          std::string_view target,
+	                          const std::unordered_map<std::string, std::string> &req_headers,
+	                          std::string_view outbound_content_type,
+	                          std::string_view outbound_body, bool need_model_rewrite,
+	                          const std::string &requested_model, bool record_responses_route,
+	                          const std::string &prune_resp_id);
 
 	RouterConfig copy_config() const;
 	int refresh_discovered_catalog_locked(std::string *err = nullptr); /* caller holds reload_mu_ */
@@ -185,14 +178,16 @@ private:
 	                                    std::optional<RouterProfile> &out_profile,
 	                                    std::vector<std::string> &out_adapters,
 	                                    std::optional<CustomOllamaModel> *out_custom = nullptr) const;
-	void handle_ollama_pull(int client_fd, const CorsPolicy &cors, const std::string &body);
-	void handle_ollama_delete(int client_fd, const CorsPolicy &cors, const std::string &body);
-	void handle_ollama_copy(int client_fd, const CorsPolicy &cors, const std::string &body);
-	void handle_ollama_create(int client_fd, const CorsPolicy &cors, const std::string &body);
-	void handle_ollama_custom_show(int client_fd,
-	                               const CorsPolicy &cors,
-	                               const CustomOllamaModel &cm,
-	                               const RouterModelConfig &base);
+	void handle_ollama_pull(int client_fd, const http::HttpReplyContext &cors,
+	                        const std::string &body);
+	void handle_ollama_delete(int client_fd, const http::HttpReplyContext &cors,
+	                          const std::string &body);
+	void handle_ollama_copy(int client_fd, const http::HttpReplyContext &cors,
+	                        const std::string &body);
+	void handle_ollama_create(int client_fd, const http::HttpReplyContext &cors,
+	                          const std::string &body);
+	void handle_ollama_custom_show(int client_fd, const http::HttpReplyContext &cors,
+	                               const CustomOllamaModel &cm, const RouterModelConfig &base);
 
 	InstallPaths                   paths_;
 	RouterServerOptions            opts_;
@@ -200,9 +195,8 @@ private:
 	bool                           owns_runtime_dir_ = false;
 	std::string                    runtime_dir_;
 
-	bool                     cors_wildcard_ = false;
-	bool                     bound_loopback_ = true;
-	std::vector<std::string> cors_allowed_origins_;
+	http::CorsOriginConfig cors_cfg_;
+	bool bound_loopback_ = true;
 
 	mutable std::mutex cfg_mu_;
 	mutable std::mutex reload_mu_;

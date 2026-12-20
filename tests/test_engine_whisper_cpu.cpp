@@ -542,6 +542,11 @@ public:
 	{
 		return "scripted-whisper";
 	}
+	size_t memory_bytes() const override
+	{
+		return 0u;
+	}
+	void unload() override {}
 
 	int init(const ModelStore &, const WhisperConfig &cfg, std::string *) override
 	{
@@ -1488,6 +1493,11 @@ void test_whisper_engine_decode_rules_heuristics_and_formats()
 			{
 				return "eos-lp";
 			}
+			size_t memory_bytes() const override
+			{
+				return 0u;
+			}
+			void unload() override {}
 			int init(const ModelStore &, const WhisperConfig &cfg,
 			         std::string *) override
 			{

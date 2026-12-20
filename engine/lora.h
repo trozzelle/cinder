@@ -129,7 +129,7 @@ struct LoraSpec {
 /* Parse "[<name>=]<path>[:<scale>]"; validates name charset and finite scale. */
 bool parse_lora_spec(std::string_view s, LoraSpec &out, std::string *err = nullptr);
 
-/* Active runtime adapter binding handed to ComputeBackend::set_active_loras(). */
+/* Active runtime adapter binding handed to LoraCapability::set_active_loras(). */
 struct ActiveLoraBinding {
 	uint32_t adapter_id = 0u;
 	float scale = 1.0f;

@@ -3866,13 +3866,34 @@ bool open_glm5_sizing_model(const std::string &path, uint32_t n_layers, bool all
 	return true;
 }
 
+FitPlan glm5_fit_plan(const SizingModel &sm, const EngineOptions &o, uint64_t hip_locked_bytes = 0u)
+{
+	ModelFootprint fp;
+	inspect_model_footprint_store(*sm.store, sm.cfg, o.kv_type_k, o.kv_type_v, fp,
+	                              o.state_format);
+	FitRequest req;
+	std::string err;
+	if (build_engine_fit_request(o, *sm.store, sm.cfg, req, &err) != 0)
+		return FitPlan{};
+	req.hip_locked_bytes = hip_locked_bytes;
+	HardwareProfile hw;
+	hw.hip_available = true;
+	hw.hip_vram_total_bytes = 32ull * 1024ull * 1024ull * 1024ull;
+	hw.hip_vram_free_bytes = hw.hip_vram_total_bytes;
+	hw.metal_working_set_bytes = 512ull * 1024ull * 1024ull * 1024ull;
+	hw.host_ram_bytes = 512ull * 1024ull * 1024ull * 1024ull;
+	return plan_model_fit(fp, hw, req);
+}
+
 uint32_t hip_layers_of(const SizingModel &sm, EngineOptions o, bool hip_first)
 {
 	o.mode       = ExecMode::LayerSplit;
 	o.first_gpu  = hip_first ? GpuChoice::Hip : GpuChoice::Metal;
 	o.second_gpu = hip_first ? GpuChoice::Metal : GpuChoice::Hip;
-	const uint32_t split = resolve_split_layer(*sm.store, sm.cfg, o);
-	return hip_first ? split : sm.cfg.n_layers - split;
+	const FitPlan plan = glm5_fit_plan(sm, o);
+	if (!plan.fits)
+		return 0u;
+	return hip_first ? plan.split_layer : (sm.cfg.n_layers - plan.split_layer);
 }
 
 void test_engine_placement_and_kv_validation()
@@ -3952,13 +3973,19 @@ void test_engine_placement_and_kv_validation()
 		o.first_gpu          = GpuChoice::Metal;
 		o.second_gpu         = GpuChoice::Hip;
 		o.hip_vram_budget_gb = 28.0f;
-		const uint32_t hip_worker = resolve_hip_experts(*sm.store, sm.cfg, o);
-		CHECK(hip_worker == 101u, "288-expert default 35% ratio assigns 101 experts to the R9700 worker");
+		const FitPlan p_hip = glm5_fit_plan(sm, o);
+		const uint32_t hip_worker = static_cast<uint32_t>(
+			std::lround(static_cast<double>(p_hip.expert_ratio) * sm.cfg.n_experts));
+		CHECK(p_hip.fits && hip_worker == 101u,
+		      "288-expert default 35% ratio assigns 101 experts to the R9700 worker");
 
 		o.first_gpu  = GpuChoice::Hip;
 		o.second_gpu = GpuChoice::Metal;
-		const uint32_t metal_worker = resolve_hip_experts(*sm.store, sm.cfg, o);
-		CHECK(metal_worker >= 101u && metal_worker < 288u, "HIP-trunk 288-expert split offloads >= 35% to Metal");
+		const FitPlan p_metal = glm5_fit_plan(sm, o);
+		const uint32_t metal_worker = static_cast<uint32_t>(
+			std::lround(static_cast<double>(p_metal.expert_ratio) * sm.cfg.n_experts));
+		CHECK(p_metal.fits && metal_worker >= 101u && metal_worker < 288u,
+		      "HIP-trunk 288-expert split offloads >= 35% to Metal");
 	}
 
 	/* 3b. PrefillAccel auto split_layer accounts for HIP FP32 kv_b expansion vs Metal FP16 kv_b. */
@@ -3985,10 +4012,16 @@ void test_engine_placement_and_kv_validation()
 		 * Pick a budget where 3 layers fit at Metal FP16 kv_b but strictly fewer fit at HIP FP32 kv_b.
 		 */
 		const uint64_t hip_delta_per_layer = 32ull * 512ull * 256ull * sizeof(uint16_t);
+		o.decode_gpu = GpuChoice::Cpu;
+		o.hip_vram_budget_gb = 1.0f;
+		constexpr uint64_t kHip1GUsable = 900000000ull;
 		uint64_t metal_3_budget = 0u;
 		for (uint64_t step = 1ull << 20; step <= 256ull << 20; step += 1ull << 20) {
 			o.prefill_gpu = GpuChoice::Metal;
-			if (resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, step) == 3u) {
+			o.metal_vram_budget_gb =
+				static_cast<float>(static_cast<double>(step) / 1e9);
+			const FitPlan mp = glm5_fit_plan(sm, o);
+			if (mp.fits && mp.split_layer == 3u) {
 				metal_3_budget = step;
 				break;
 			}
@@ -3996,14 +4029,19 @@ void test_engine_placement_and_kv_validation()
 		CHECK(metal_3_budget > 0u,
 		      "Metal prefill-accel finds minimal budget fitting 3 DSA layers");
 		o.prefill_gpu = GpuChoice::Metal;
-		const uint32_t k_metal =
-			resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, metal_3_budget);
+		o.metal_vram_budget_gb =
+			static_cast<float>(static_cast<double>(metal_3_budget) / 1e9);
+		const uint32_t k_metal = glm5_fit_plan(sm, o).split_layer;
 		o.prefill_gpu = GpuChoice::Hip;
-		const uint32_t k_hip =
-			resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, metal_3_budget);
-		const uint32_t k_hip_plus = resolve_prefill_accel_split_layer(
-			*sm.store, sm.cfg, o,
-			metal_3_budget + 3u * hip_delta_per_layer + (2ull << 20));
+		o.metal_vram_budget_gb = 0.0f;
+		const uint64_t lock_tight =
+			(kHip1GUsable > metal_3_budget) ? (kHip1GUsable - metal_3_budget) : 0u;
+		const uint32_t k_hip = glm5_fit_plan(sm, o, lock_tight).split_layer;
+		const uint64_t wider_budget =
+			metal_3_budget + 3u * hip_delta_per_layer + (2ull << 20);
+		const uint64_t lock_wide =
+			(kHip1GUsable > wider_budget) ? (kHip1GUsable - wider_budget) : 0u;
+		const uint32_t k_hip_plus = glm5_fit_plan(sm, o, lock_wide).split_layer;
 		CHECK(k_metal == 3u && k_hip < k_metal && k_hip_plus == 3u,
 		      "PrefillAccel HIP auto split_layer charges FP32 MLA kv_b expansion");
 	}

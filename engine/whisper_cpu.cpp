@@ -7,6 +7,7 @@
 #include "whisper_backend.h"
 
 #include "quant_format.h"
+#include "weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -94,25 +95,8 @@ int load_tensor_f32(const ModelStore &store, const std::string &name, uint64_t e
 		                     std::to_string(rows) + ", cols=" + std::to_string(cols) + ")");
 		return -EINVAL;
 	}
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle{};
-	std::string lerr;
-	const int rc = store.materialize_bundle(*tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
-	dst.resize(static_cast<size_t>(total));
-	for (uint64_t r = 0u; r < rows; ++r)
-		dequant_weight_row(bundle, r, cols, dst.data() + static_cast<size_t>(r * cols));
-	for (float v : dst) {
-		if (!std::isfinite(v)) {
-			set_err(err, "whisper tensor " + name + " contains non-finite values");
-			dst.clear();
-			return -EINVAL;
-		}
-	}
-	return 0;
+	return materialize_f32_rows(store, *tv, static_cast<size_t>(rows),
+	                            static_cast<size_t>(cols), dst, err);
 }
 
 int load_conv1d_f32(const ModelStore &store, const std::string &name, uint32_t out_ch,
@@ -143,27 +127,13 @@ int load_conv1d_f32(const ModelStore &store, const std::string &name, uint32_t o
 		return -EINVAL;
 	}
 
-	std::vector<std::vector<uint8_t>> scratch;
-	WeightBundle bundle{};
-	std::string lerr;
-	const int rc = store.materialize_bundle(*tv, scratch, bundle, &lerr);
-	if (rc != 0) {
-		set_err(err, "materialize " + name + " failed: " + lerr);
-		return rc < 0 ? rc : -EIO;
-	}
 	const uint64_t row_cols = tv->dims[0];
 	const uint64_t n_rows = expected_total / row_cols;
-	std::vector<float> raw(static_cast<size_t>(expected_total), 0.0f);
-	for (uint64_t r = 0u; r < n_rows; ++r)
-		dequant_weight_row(bundle, r, row_cols,
-		                   raw.data() + static_cast<size_t>(r * row_cols));
-	for (float v : raw) {
-		if (!std::isfinite(v)) {
-			set_err(err,
-			        "whisper conv1d tensor " + name + " contains non-finite values");
-			return -EINVAL;
-		}
-	}
+	std::vector<float> raw;
+	const int rc = materialize_f32_rows(store, *tv, static_cast<size_t>(n_rows),
+	                                    static_cast<size_t>(row_cols), raw, err);
+	if (rc != 0)
+		return rc;
 	if (!channels_last) {
 		dst = std::move(raw);
 		return 0;
@@ -388,6 +358,67 @@ public:
 	const char *name() const override
 	{
 		return "cpu";
+	}
+
+	size_t memory_bytes() const override
+	{
+		if (!initialized_)
+			return 0u;
+		size_t n = w_.conv1_w.size() + w_.conv1_b.size() + w_.conv2_w.size() +
+		           w_.conv2_b.size() + w_.enc_pos_emb.size() + w_.enc_ln.weight.size() +
+		           w_.enc_ln.bias.size() + w_.dec_tok_emb.size() + w_.dec_pos_emb.size() +
+		           w_.dec_ln.weight.size() + w_.dec_ln.bias.size() + w_.proj_out.size() +
+		           enc_hidden_.size();
+		auto add_lin = [&n](const WhisperLinearF32 &l) {
+			n += l.weight.size() + l.bias.size();
+		};
+		for (const auto &l : w_.enc_layers) {
+			n += l.self_attn_ln.weight.size() + l.self_attn_ln.bias.size() +
+			     l.final_ln.weight.size() + l.final_ln.bias.size();
+			add_lin(l.q_proj);
+			add_lin(l.k_proj);
+			add_lin(l.v_proj);
+			add_lin(l.out_proj);
+			add_lin(l.fc1);
+			add_lin(l.fc2);
+		}
+		for (const auto &l : w_.dec_layers) {
+			n += l.self_attn_ln.weight.size() + l.self_attn_ln.bias.size() +
+			     l.cross_attn_ln.weight.size() + l.cross_attn_ln.bias.size() +
+			     l.final_ln.weight.size() + l.final_ln.bias.size();
+			add_lin(l.self_q);
+			add_lin(l.self_k);
+			add_lin(l.self_v);
+			add_lin(l.self_out);
+			add_lin(l.cross_q);
+			add_lin(l.cross_k);
+			add_lin(l.cross_v);
+			add_lin(l.cross_out);
+			add_lin(l.fc1);
+			add_lin(l.fc2);
+		}
+		for (const auto &v : self_k_)
+			n += v.size();
+		for (const auto &v : self_v_)
+			n += v.size();
+		for (const auto &v : cross_k_)
+			n += v.size();
+		for (const auto &v : cross_v_)
+			n += v.size();
+		return n * sizeof(float);
+	}
+
+	void unload() override
+	{
+		cfg_ = WhisperConfig{};
+		w_ = WhisperHostWeights{};
+		enc_hidden_.clear();
+		self_k_.clear();
+		self_v_.clear();
+		cross_k_.clear();
+		cross_v_.clear();
+		enc_frames_ = 0u;
+		initialized_ = false;
 	}
 
 	int init(const ModelStore &store, const WhisperConfig &cfg, std::string *err) override

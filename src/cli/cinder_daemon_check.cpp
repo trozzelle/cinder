@@ -4,6 +4,8 @@
 
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
+#include "engine_config.h"
+#include "engine_options.h"
 #include "json.h"
 
 #include <cerrno>
@@ -13,38 +15,18 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sstream>
+#include <string_view>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace cinder::cli {
 namespace {
 
-enum class ParsedGpu : uint8_t { Cpu = 0, Metal = 1, Hip = 2, Cuda = 3 };
-
-bool parse_gpu_val(const std::string &s, ParsedGpu &out)
+bool match_flag_value(const std::vector<std::string> &args, size_t &i, const char *flag,
+                      std::string &val, bool *missing_value = nullptr)
 {
-	if (s == "cpu") {
-		out = ParsedGpu::Cpu;
-		return true;
-	}
-	if (s == "metal") {
-		out = ParsedGpu::Metal;
-		return true;
-	}
-	if (s == "hip" || s == "r9700" || s == "amd") {
-		out = ParsedGpu::Hip;
-		return true;
-	}
-	if (s == "cuda" || s == "nvidia") {
-		out = ParsedGpu::Cuda;
-		return true;
-	}
-	return false;
-}
-
-bool match_flag_value(const std::vector<std::string> &args, size_t &i,
-		      const char *flag, std::string &val)
-{
+	if (missing_value)
+		*missing_value = false;
 	const std::string &a = args[i];
 	const size_t flen = std::strlen(flag);
 	if (a == flag) {
@@ -52,11 +34,69 @@ bool match_flag_value(const std::vector<std::string> &args, size_t &i,
 			val = args[++i];
 			return true;
 		}
+		if (missing_value)
+			*missing_value = true;
 		return false;
 	}
-	if (a.size() > flen + 1u && a.compare(0u, flen, flag) == 0 && a[flen] == '=') {
+	if (a.size() >= flen + 1u && a.compare(0u, flen, flag) == 0 && a[flen] == '=') {
 		val = a.substr(flen + 1u);
 		return true;
+	}
+	return false;
+}
+
+bool option_takes_value(std::string_view flag)
+{
+	if (const cinder::EngineOptionSpec *spec = cinder::find_engine_option_spec(flag))
+		return spec->value_kind != cinder::OptionValueKind::Flag;
+
+	/*
+	 * Non-schema engine frontend and CLI options (engine/main.cpp, engine/serve_main.cpp,
+	 * engine/cli_options.h, and src/cli/ subcommands) that consume a separate following
+	 * argument.
+	 */
+	static constexpr std::string_view kExtraValueFlags[] = {
+		"-m",
+		"-p",
+		"-c",
+		"--config",
+		"--prompt",
+		"--system",
+		"--image",
+		"--video",
+		"--audio-input",
+		"--audio",
+		"--language",
+		"--audio-format",
+		"--output",
+		"--tts",
+		"--tts-file",
+		"--voice",
+		"--instructions",
+		"--ref-audio",
+		"--ref-text",
+		"--tts-format",
+		"--speed",
+		"--temp",
+		"--top-k",
+		"--top-p",
+		"--seed",
+		"--steer",
+		"--scope-dir",
+		"--scope-model",
+		"--calibrate-device",
+		"--max-queue",
+		"--slot-save-path",
+		"--responses-store-max",
+		"--responses-store-mb",
+		"--responses-store-ttl",
+		"--thinking-token-budget",
+		"--tool-call-parser",
+		"--router-config",
+	};
+	for (const std::string_view f : kExtraValueFlags) {
+		if (flag == f)
+			return true;
 	}
 	return false;
 }
@@ -84,48 +124,65 @@ uint64_t json_u64(const cinder::JsonValue &obj, const char *key, bool *present =
 
 bool engine_args_require_hip(const std::vector<std::string> &args)
 {
-	/* Match EngineOptions defaults in engine/scheduler.h & finalize_engine_options() */
+	/* Match EngineOptions defaults in engine/engine_config.h & finalize_engine_options() */
 	std::string mode = "single-metal";
-	ParsedGpu first_gpu   = ParsedGpu::Hip;
-	ParsedGpu second_gpu  = ParsedGpu::Metal;
-	ParsedGpu prefill_gpu = ParsedGpu::Hip;
-	ParsedGpu decode_gpu  = ParsedGpu::Metal;
-	ParsedGpu draft_gpu   = ParsedGpu::Hip;
-	ParsedGpu target_gpu  = ParsedGpu::Metal;
+	GpuChoice first_gpu = GpuChoice::Hip;
+	GpuChoice second_gpu = GpuChoice::Metal;
+	GpuChoice prefill_gpu = GpuChoice::Hip;
+	GpuChoice decode_gpu = GpuChoice::Metal;
+	GpuChoice draft_gpu = GpuChoice::Hip;
+	GpuChoice target_gpu = GpuChoice::Metal;
 	bool first_set  = false;
 	bool second_set = false;
 
+	struct GpuFlagTarget {
+		const char *flag;
+		GpuChoice *choice;
+		bool *was_set;
+	};
+	const GpuFlagTarget gpu_flags[] = {
+		{"--first-gpu", &first_gpu, &first_set},
+		{"--second-gpu", &second_gpu, &second_set},
+		{"--prefill-gpu", &prefill_gpu, nullptr},
+		{"--decode-gpu", &decode_gpu, nullptr},
+		{"--draft-gpu", &draft_gpu, nullptr},
+		{"--target-gpu", &target_gpu, nullptr},
+	};
+
 	for (size_t i = 0u; i < args.size(); ++i) {
+		const std::string &a = args[i];
+		if (a == "--")
+			break;
+
 		std::string val;
-		if (match_flag_value(args, i, "--mode", val)) {
+		bool missing_val = false;
+		if (match_flag_value(args, i, "--mode", val, &missing_val)) {
 			mode = val;
 			continue;
 		}
-		if (match_flag_value(args, i, "--first-gpu", val)) {
-			if (parse_gpu_val(val, first_gpu))
-				first_set = true;
-			continue;
+		if (missing_val)
+			return false;
+
+		bool matched_gpu = false;
+		for (const auto &gf : gpu_flags) {
+			if (match_flag_value(args, i, gf.flag, val, &missing_val)) {
+				if (!parse_backend_kind(val, *gf.choice))
+					return false;
+				if (gf.was_set)
+					*gf.was_set = true;
+				matched_gpu = true;
+				break;
+			}
+			if (missing_val)
+				return false;
 		}
-		if (match_flag_value(args, i, "--second-gpu", val)) {
-			if (parse_gpu_val(val, second_gpu))
-				second_set = true;
+		if (matched_gpu)
 			continue;
-		}
-		if (match_flag_value(args, i, "--prefill-gpu", val)) {
-			(void)parse_gpu_val(val, prefill_gpu);
-			continue;
-		}
-		if (match_flag_value(args, i, "--decode-gpu", val)) {
-			(void)parse_gpu_val(val, decode_gpu);
-			continue;
-		}
-		if (match_flag_value(args, i, "--draft-gpu", val)) {
-			(void)parse_gpu_val(val, draft_gpu);
-			continue;
-		}
-		if (match_flag_value(args, i, "--target-gpu", val)) {
-			(void)parse_gpu_val(val, target_gpu);
-			continue;
+
+		if (!a.empty() && a[0] == '-' && a.find('=') == std::string::npos &&
+		    option_takes_value(a)) {
+			if (i + 1u < args.size())
+				++i;
 		}
 	}
 
@@ -139,19 +196,19 @@ bool engine_args_require_hip(const std::vector<std::string> &args)
 	}
 	if (mode == "expert-split") {
 		if (!first_set)
-			first_gpu = ParsedGpu::Metal;
+			first_gpu = GpuChoice::Metal;
 		if (!second_set)
-			second_gpu = ParsedGpu::Hip;
-		return first_gpu == ParsedGpu::Hip || second_gpu == ParsedGpu::Hip;
+			second_gpu = GpuChoice::Hip;
+		return first_gpu == GpuChoice::Hip || second_gpu == GpuChoice::Hip;
 	}
 	if (mode == "layer-split") {
-		return first_gpu == ParsedGpu::Hip || second_gpu == ParsedGpu::Hip;
+		return first_gpu == GpuChoice::Hip || second_gpu == GpuChoice::Hip;
 	}
 	if (mode == "prefill-decode" || mode == "prefill-accel") {
-		return prefill_gpu == ParsedGpu::Hip || decode_gpu == ParsedGpu::Hip;
+		return prefill_gpu == GpuChoice::Hip || decode_gpu == GpuChoice::Hip;
 	}
 	if (mode == "speculative") {
-		return draft_gpu == ParsedGpu::Hip || target_gpu == ParsedGpu::Hip;
+		return draft_gpu == GpuChoice::Hip || target_gpu == GpuChoice::Hip;
 	}
 	return false;
 }

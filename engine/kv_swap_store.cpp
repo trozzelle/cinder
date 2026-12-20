@@ -5,7 +5,7 @@
  * mid-generation preempted slots.
  */
 #include "kv_swap_store.h"
-#include "prefix_disk_store.h"
+#include "snapshot_disk_codec.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <new>
 #include <random>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -28,82 +29,7 @@ namespace cinder
 namespace
 {
 
-inline constexpr size_t kSwapIoChunkBytes = 4u * 1024u * 1024u; /* 4 MiB chunked I/O */
-
-std::string strip_trailing_slashes(std::string s)
-{
-	while (s.size() > 1u && s.back() == '/')
-		s.pop_back();
-	return s;
-}
-
-int mkdir_parents(const std::string &path)
-{
-	if (path.empty())
-		return -EINVAL;
-	size_t pos = (path[0] == '/') ? 1u : 0u;
-	while ((pos = path.find('/', pos)) != std::string::npos) {
-		const std::string sub = path.substr(0u, pos);
-		if (!sub.empty()) {
-			if (::mkdir(sub.c_str(), 0700) != 0 && errno != EEXIST)
-				return -errno;
-		}
-		++pos;
-	}
-	return 0;
-}
-
-int ensure_private_dir(const std::string &path, std::string *err)
-{
-	if (path.empty()) {
-		if (err)
-			*err = "kv swap directory path is empty";
-		return -EINVAL;
-	}
-	if (int rc = mkdir_parents(path); rc != 0) {
-		if (err)
-			*err = "failed to create parent directory for '" + path +
-			       "': " + std::strerror(-rc);
-		return rc;
-	}
-	if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
-		const int e = errno;
-		if (err)
-			*err = "mkdir(" + path + ") failed: " + std::strerror(e);
-		return -e;
-	}
-	struct stat st = {};
-	if (::lstat(path.c_str(), &st) != 0) {
-		const int e = errno;
-		if (err)
-			*err = "lstat(" + path + ") failed: " + std::strerror(e);
-		return -e;
-	}
-	if (S_ISLNK(st.st_mode)) {
-		if (err)
-			*err = "kv swap directory '" + path + "' must not be a symlink";
-		return -ELOOP;
-	}
-	if (!S_ISDIR(st.st_mode)) {
-		if (err)
-			*err = "kv swap path '" + path + "' is not a directory";
-		return -ENOTDIR;
-	}
-	if (st.st_uid != ::geteuid()) {
-		if (err)
-			*err = "kv swap directory '" + path + "' is not owned by the current user";
-		return -EACCES;
-	}
-	if ((st.st_mode & 0777) != 0700) {
-		if (::chmod(path.c_str(), 0700) != 0) {
-			const int e = errno;
-			if (err)
-				*err = "chmod 0700 failed on '" + path + "': " + std::strerror(e);
-			return -e;
-		}
-	}
-	return 0;
-}
+inline constexpr size_t kSwapIoChunkBytes = kDefaultDiskIoChunkBytes; /* 4 MiB chunked I/O */
 
 bool parse_session_dir_pid(const char *name, pid_t &out_pid)
 {
@@ -174,64 +100,6 @@ void sweep_dead_session_dirs(const std::string &root_dir)
 	::close(lock_fd);
 }
 
-int write_all_fd(int fd, const uint8_t *buf, size_t nbytes, uint32_t &crc, uint64_t &bytes_written)
-{
-	size_t done = 0u;
-	while (done < nbytes) {
-		const size_t want = std::min(nbytes - done, kSwapIoChunkBytes);
-		const ssize_t w = ::write(fd, buf + done, want);
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
-			return -errno;
-		}
-		if (w == 0)
-			return -EIO;
-		crc = crc32c_update(crc, buf + done, static_cast<size_t>(w));
-		done += static_cast<size_t>(w);
-		bytes_written += static_cast<uint64_t>(w);
-	}
-	return 0;
-}
-
-int read_all_fd(int fd, uint8_t *buf, size_t nbytes, uint32_t &crc)
-{
-	size_t done = 0u;
-	while (done < nbytes) {
-		const size_t want = std::min(nbytes - done, kSwapIoChunkBytes);
-		const ssize_t r = ::read(fd, buf + done, want);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			return -errno;
-		}
-		if (r == 0)
-			return -EIO;
-		crc = crc32c_update(crc, buf + done, static_cast<size_t>(r));
-		done += static_cast<size_t>(r);
-	}
-	return 0;
-}
-
-int pwrite_all_fd(int fd, const uint8_t *buf, size_t nbytes, off_t off, uint64_t &bytes_written)
-{
-	size_t done = 0u;
-	while (done < nbytes) {
-		const ssize_t w =
-			::pwrite(fd, buf + done, nbytes - done, off + static_cast<off_t>(done));
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
-			return -errno;
-		}
-		if (w == 0)
-			return -EIO;
-		done += static_cast<size_t>(w);
-		bytes_written += static_cast<uint64_t>(w);
-	}
-	return 0;
-}
-
 bool snapshot_has_secondary(const StateSnapshot &secondary)
 {
 	return secondary.byte_size() > 0u || secondary.seq_len != 0u ||
@@ -274,7 +142,7 @@ int KvSwapStore::open(const KvSwapConfig &cfg, std::string *err)
 	}
 
 	root_dir_ = strip_trailing_slashes(cfg_.dir.empty() ? default_kv_swap_dir() : cfg_.dir);
-	int rc = ensure_private_dir(root_dir_, err);
+	int rc = ensure_private_dir(root_dir_, err, "kv swap directory");
 	if (rc != 0)
 		return rc;
 
@@ -321,6 +189,7 @@ void KvSwapStore::close()
 		for (auto &kv : entries_) {
 			kv.second->tombstone = true;
 			kv.second->cancel_spill = true;
+			kv.second->cancel_flag.store(true, std::memory_order_release);
 		}
 		prefetch_q_.clear();
 		spill_q_.clear();
@@ -458,6 +327,7 @@ void KvSwapStore::schedule_spills_locked()
 		}
 		e->state = EntryState::Spilling;
 		e->cancel_spill = false;
+		e->cancel_flag.store(false, std::memory_order_release);
 		active_spills_++;
 		spill_q_.push_back(e->handle);
 		projected_ram =
@@ -531,7 +401,90 @@ void KvSwapStore::prefetch(uint64_t handle)
 	worker_cv_.notify_one();
 }
 
+int KvSwapStore::peek(uint64_t handle, StateSnapshot &out_primary, StateSnapshot &out_secondary)
+{
+	return take_or_peek_impl(handle, out_primary, out_secondary, /*destructive=*/false);
+}
+
+void KvSwapStore::commit_take(uint64_t handle)
+{
+	if (handle == 0u)
+		return;
+	std::string unlink_path;
+	{
+		std::unique_lock<std::mutex> lk(mu_);
+		for (;;) {
+			auto it = entries_.find(handle);
+			if (it == entries_.end())
+				break;
+			Entry &e = *it->second;
+			if (e.tombstone) {
+				if (e.state == EntryState::Spilling ||
+				    e.state == EntryState::Prefetching ||
+				    e.state == EntryState::ReadingSync) {
+					e.cancel_spill = true;
+					e.cancel_flag.store(true, std::memory_order_release);
+					cv_.wait(lk);
+					continue;
+				}
+				break;
+			}
+			if (e.state == EntryState::Spilling) {
+				e.cancel_spill = true;
+				e.cancel_flag.store(true, std::memory_order_release);
+				cv_.wait(lk);
+				continue;
+			}
+			if (e.state == EntryState::Prefetching ||
+			    e.state == EntryState::ReadingSync) {
+				cv_.wait(lk);
+				continue;
+			}
+			if (e.state == EntryState::InRam) {
+				if (ram_entries_ > 0u)
+					ram_entries_--;
+				ram_bytes_ = (ram_bytes_ > e.byte_size) ? (ram_bytes_ - e.byte_size)
+				                                        : 0u;
+				if (e.prefetched && e.prefetch_err == 0)
+					prefetch_hits_++;
+				entries_.erase(it);
+			} else if (e.state == EntryState::OnDisk) {
+				if (disk_entries_ > 0u)
+					disk_entries_--;
+				disk_bytes_ = (disk_bytes_ > e.file_bytes)
+				                      ? (disk_bytes_ - e.file_bytes)
+				                      : 0u;
+				unlink_path = std::move(e.file_path);
+				entries_.erase(it);
+				schedule_spills_locked();
+			}
+			cv_.notify_all();
+			break;
+		}
+	}
+	if (!unlink_path.empty())
+		(void)::unlink(unlink_path.c_str());
+}
+
+void KvSwapStore::abort_take(uint64_t handle)
+{
+	if (handle == 0u)
+		return;
+	std::lock_guard<std::mutex> lk(mu_);
+	auto it = entries_.find(handle);
+	if (it == entries_.end() || it->second->tombstone)
+		return;
+	schedule_spills_locked();
+	cv_.notify_all();
+}
+
 int KvSwapStore::take(uint64_t handle, StateSnapshot &out_primary, StateSnapshot &out_secondary)
+{
+	return take_or_peek_impl(handle, out_primary, out_secondary, /*destructive=*/true);
+}
+
+int KvSwapStore::take_or_peek_impl(uint64_t handle, StateSnapshot &out_primary,
+                                   StateSnapshot &out_secondary, bool destructive)
 {
 	out_primary = StateSnapshot{};
 	out_secondary = StateSnapshot{};
@@ -555,6 +508,7 @@ int KvSwapStore::take(uint64_t handle, StateSnapshot &out_primary, StateSnapshot
 
 			if (e.state == EntryState::Spilling) {
 				e.cancel_spill = true;
+				e.cancel_flag.store(true, std::memory_order_release);
 				cv_.wait(lk);
 				continue;
 			}
@@ -567,20 +521,35 @@ int KvSwapStore::take(uint64_t handle, StateSnapshot &out_primary, StateSnapshot
 				const int err = e.prefetch_err;
 				const bool was_prefetched = e.prefetched;
 				const size_t sz = e.byte_size;
-				if (ram_entries_ > 0u)
-					ram_entries_--;
-				ram_bytes_ = (ram_bytes_ > sz) ? (ram_bytes_ - sz) : 0u;
 				if (err != 0) {
+					if (ram_entries_ > 0u)
+						ram_entries_--;
+					ram_bytes_ = (ram_bytes_ > sz) ? (ram_bytes_ - sz) : 0u;
 					entries_.erase(it);
 					cv_.notify_all();
 					return err;
 				}
-				if (was_prefetched)
-					prefetch_hits_++;
-				out_primary = std::move(e.primary);
-				out_secondary = std::move(e.secondary);
-				entries_.erase(it);
-				cv_.notify_all();
+				if (destructive) {
+					if (ram_entries_ > 0u)
+						ram_entries_--;
+					ram_bytes_ = (ram_bytes_ > sz) ? (ram_bytes_ - sz) : 0u;
+					if (was_prefetched)
+						prefetch_hits_++;
+					out_primary = std::move(e.primary);
+					out_secondary = std::move(e.secondary);
+					entries_.erase(it);
+					cv_.notify_all();
+					return 0;
+				}
+				try {
+					out_primary = e.primary;
+					out_secondary = e.secondary;
+				} catch (const std::bad_alloc &) {
+					out_primary = StateSnapshot{};
+					out_secondary = StateSnapshot{};
+					errors_++;
+					return -ENOMEM;
+				}
 				return 0;
 			}
 			/* EntryState::OnDisk -> mark ReadingSync so -ENOMEM preserves OnDisk cleanly. */
@@ -625,7 +594,8 @@ int KvSwapStore::take(uint64_t handle, StateSnapshot &out_primary, StateSnapshot
 				out_primary = StateSnapshot{};
 				out_secondary = StateSnapshot{};
 				final_rc = -ENOMEM;
-			} else {
+			} else if (rc != 0) {
+				/* Corrupt or unreadable .cswp: unlink and drop entry. */
 				if (disk_entries_ > 0u)
 					disk_entries_--;
 				disk_bytes_ = (disk_bytes_ > sync_file_bytes)
@@ -633,15 +603,25 @@ int KvSwapStore::take(uint64_t handle, StateSnapshot &out_primary, StateSnapshot
 				                      : 0u;
 				unlink_path = sync_path;
 				entries_.erase(it);
-				if (rc == 0) {
-					disk_restores_++;
-					disk_bytes_read_ += read_bytes;
-				} else {
-					errors_++;
-					out_primary = StateSnapshot{};
-					out_secondary = StateSnapshot{};
-				}
+				errors_++;
+				out_primary = StateSnapshot{};
+				out_secondary = StateSnapshot{};
 				schedule_spills_locked();
+			} else {
+				disk_restores_++;
+				disk_bytes_read_ += read_bytes;
+				if (destructive) {
+					if (disk_entries_ > 0u)
+						disk_entries_--;
+					disk_bytes_ = (disk_bytes_ > sync_file_bytes)
+					                      ? (disk_bytes_ - sync_file_bytes)
+					                      : 0u;
+					unlink_path = sync_path;
+					entries_.erase(it);
+					schedule_spills_locked();
+				} else {
+					e.state = EntryState::OnDisk;
+				}
 			}
 		}
 		cv_.notify_all();
@@ -667,6 +647,7 @@ void KvSwapStore::remove(uint64_t handle)
 		    e.state == EntryState::ReadingSync) {
 			e.tombstone = true;
 			e.cancel_spill = true;
+			e.cancel_flag.store(true, std::memory_order_release);
 			return;
 		}
 		if (e.state == EntryState::InRam) {
@@ -743,9 +724,9 @@ void KvSwapStore::worker_loop()
 }
 
 int KvSwapStore::write_entry_file(const std::string &path, const StateSnapshot &primary,
-                                  const StateSnapshot &secondary, uint64_t handle,
-                                  uint64_t &out_file_bytes, uint64_t &out_bytes_written,
-                                  bool &out_cancelled)
+                                  const StateSnapshot &secondary,
+                                  const std::atomic<bool> &cancel_flag, uint64_t &out_file_bytes,
+                                  uint64_t &out_bytes_written, bool &out_cancelled)
 {
 	out_file_bytes = 0u;
 	out_bytes_written = 0u;
@@ -763,14 +744,6 @@ int KvSwapStore::write_entry_file(const std::string &path, const StateSnapshot &
 		::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return -errno;
-
-	auto is_cancelled = [&]() -> bool {
-		std::lock_guard<std::mutex> lk(mu_);
-		if (stop_)
-			return true;
-		auto it = entries_.find(handle);
-		return it == entries_.end() || it->second->tombstone || it->second->cancel_spill;
-	};
 
 	CswpFileHeader hdr{};
 	hdr.magic = kCswpMagic;
@@ -792,55 +765,27 @@ int KvSwapStore::write_entry_file(const std::string &path, const StateSnapshot &
 	}
 
 	/* Reserve space for the 80-byte header first (overwritten via pwrite once body_crc32c is known). */
-	uint32_t dummy_crc = 0u;
-	int rc = write_all_fd(fd, reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr), dummy_crc,
-	                      out_bytes_written);
+	int rc = write_all_fd(fd, &hdr, sizeof(hdr), nullptr, kSwapIoChunkBytes, nullptr,
+	                      &out_bytes_written);
 
 	uint32_t body_crc = 0u;
-	auto write_blob_chunked = [&](const uint8_t *data, size_t nbytes) -> int {
-		size_t off = 0u;
-		while (off < nbytes) {
-			if (is_cancelled()) {
-				out_cancelled = true;
-				return -ECANCELED;
-			}
-			const size_t chunk = std::min(nbytes - off, kSwapIoChunkBytes);
-			int wrc = write_all_fd(fd, data + off, chunk, body_crc, out_bytes_written);
-			if (wrc != 0)
-				return wrc;
-			off += chunk;
-		}
-		return 0;
-	};
-
-	if (rc == 0 && !primary.payload.empty())
-		rc = write_blob_chunked(primary.payload.data(), primary.payload.size());
-	if (rc == 0 && !primary.ple_tail_tokens.empty())
-		rc = write_blob_chunked(
-			reinterpret_cast<const uint8_t *>(primary.ple_tail_tokens.data()),
-			primary.ple_tail_tokens.size() * sizeof(int32_t));
-	if (rc == 0 && !primary.mtp_boundary_h.empty())
-		rc = write_blob_chunked(primary.mtp_boundary_h.data(),
-		                        primary.mtp_boundary_h.size());
-
-	if (rc == 0 && has_sec) {
-		if (!secondary.payload.empty())
-			rc = write_blob_chunked(secondary.payload.data(), secondary.payload.size());
-		if (rc == 0 && !secondary.ple_tail_tokens.empty())
-			rc = write_blob_chunked(
-				reinterpret_cast<const uint8_t *>(secondary.ple_tail_tokens.data()),
-				secondary.ple_tail_tokens.size() * sizeof(int32_t));
-		if (rc == 0 && !secondary.mtp_boundary_h.empty())
-			rc = write_blob_chunked(secondary.mtp_boundary_h.data(),
-			                        secondary.mtp_boundary_h.size());
+	if (rc == 0) {
+		const SnapshotPayloadView pri_v{&primary.payload, &primary.ple_tail_tokens,
+		                                &primary.mtp_boundary_h};
+		const SnapshotPayloadView sec_v{&secondary.payload, &secondary.ple_tail_tokens,
+		                                &secondary.mtp_boundary_h};
+		rc = write_snapshot_pair_body(fd, pri_v, has_sec ? &sec_v : nullptr,
+		                              kSwapIoChunkBytes, &cancel_flag, &body_crc,
+		                              &out_bytes_written);
+		if (rc == -ECANCELED)
+			out_cancelled = true;
 	}
 
 	if (rc == 0) {
 		hdr.body_crc32c = body_crc;
 		hdr.header_crc32c =
 			crc32c_update(0u, &hdr, offsetof(CswpFileHeader, header_crc32c));
-		rc = pwrite_all_fd(fd, reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr), 0,
-		                   out_bytes_written);
+		rc = pwrite_all_fd(fd, &hdr, sizeof(hdr), 0, &out_bytes_written);
 	}
 
 	::close(fd);
@@ -873,8 +818,7 @@ int KvSwapStore::read_entry_file(const std::string &path, StateSnapshot &out_pri
 	}
 
 	CswpFileHeader hdr{};
-	uint32_t hdr_read_crc = 0u;
-	if (read_all_fd(fd, reinterpret_cast<uint8_t *>(&hdr), sizeof(hdr), hdr_read_crc) != 0) {
+	if (read_all_fd(fd, &hdr, sizeof(hdr), nullptr, kSwapIoChunkBytes, nullptr) != 0) {
 		::close(fd);
 		return -EIO;
 	}
@@ -925,26 +869,9 @@ int KvSwapStore::read_entry_file(const std::string &path, StateSnapshot &out_pri
 		out_primary.ple_tail_tokens.resize(hdr.pri_ple_tokens);
 		out_primary.mtp_boundary_h.resize(hdr.pri_mtp_h_bytes);
 
-		if (!out_primary.payload.empty() &&
-		    read_all_fd(fd, out_primary.payload.data(), out_primary.payload.size(),
-		                body_crc) != 0) {
-			::close(fd);
-			return -EIO;
-		}
-		if (!out_primary.ple_tail_tokens.empty() &&
-		    read_all_fd(fd, reinterpret_cast<uint8_t *>(out_primary.ple_tail_tokens.data()),
-		                out_primary.ple_tail_tokens.size() * sizeof(int32_t),
-		                body_crc) != 0) {
-			::close(fd);
-			return -EIO;
-		}
-		if (!out_primary.mtp_boundary_h.empty() &&
-		    read_all_fd(fd, out_primary.mtp_boundary_h.data(),
-		                out_primary.mtp_boundary_h.size(), body_crc) != 0) {
-			::close(fd);
-			return -EIO;
-		}
-
+		SnapshotPayloadMutView pri_mv{&out_primary.payload, &out_primary.ple_tail_tokens,
+		                              &out_primary.mtp_boundary_h};
+		SnapshotPayloadMutView sec_mv{};
 		if (has_sec) {
 			out_secondary.seq_len = hdr.sec_seq_len;
 			out_secondary.mtp_seq_len = hdr.sec_mtp_seq_len;
@@ -952,28 +879,15 @@ int KvSwapStore::read_entry_file(const std::string &path, StateSnapshot &out_pri
 			out_secondary.payload.resize(static_cast<size_t>(hdr.sec_payload_bytes));
 			out_secondary.ple_tail_tokens.resize(hdr.sec_ple_tokens);
 			out_secondary.mtp_boundary_h.resize(hdr.sec_mtp_h_bytes);
+			sec_mv = SnapshotPayloadMutView{&out_secondary.payload,
+			                                &out_secondary.ple_tail_tokens,
+			                                &out_secondary.mtp_boundary_h};
+		}
 
-			if (!out_secondary.payload.empty() &&
-			    read_all_fd(fd, out_secondary.payload.data(),
-			                out_secondary.payload.size(), body_crc) != 0) {
-				::close(fd);
-				return -EIO;
-			}
-			if (!out_secondary.ple_tail_tokens.empty() &&
-			    read_all_fd(fd,
-			                reinterpret_cast<uint8_t *>(
-						out_secondary.ple_tail_tokens.data()),
-			                out_secondary.ple_tail_tokens.size() * sizeof(int32_t),
-			                body_crc) != 0) {
-				::close(fd);
-				return -EIO;
-			}
-			if (!out_secondary.mtp_boundary_h.empty() &&
-			    read_all_fd(fd, out_secondary.mtp_boundary_h.data(),
-			                out_secondary.mtp_boundary_h.size(), body_crc) != 0) {
-				::close(fd);
-				return -EIO;
-			}
+		if (read_snapshot_pair_body(fd, pri_mv, has_sec ? &sec_mv : nullptr,
+		                            kSwapIoChunkBytes, nullptr, &body_crc) != 0) {
+			::close(fd);
+			return -EIO;
 		}
 	} catch (const std::bad_alloc &) {
 		::close(fd);
@@ -993,6 +907,7 @@ void KvSwapStore::run_spill_job(uint64_t handle)
 	std::string path;
 	const StateSnapshot *pri_ptr = nullptr;
 	const StateSnapshot *sec_ptr = nullptr;
+	const std::atomic<bool> *cancel_ptr = nullptr;
 	size_t entry_bytes = 0u;
 
 	{
@@ -1018,24 +933,26 @@ void KvSwapStore::run_spill_job(uint64_t handle)
 		if (e.cancel_spill || stop_) {
 			e.state = EntryState::InRam;
 			e.cancel_spill = false;
+			e.cancel_flag.store(false, std::memory_order_release);
 			if (active_spills_ > 0u)
 				active_spills_--;
 			cv_.notify_all();
 			return;
 		}
-		/* Safe to read e.primary / e.secondary unlocked while state == Spilling:
-		 * take()/remove() never mutate or erase a Spilling entry until worker finishes. */
+		/* Safe to read e.primary / e.secondary / e.cancel_flag unlocked while state == Spilling:
+		 * take()/peek()/commit_take()/remove() never mutate or erase a Spilling entry until worker finishes. */
 		path = session_dir_ + "/" + std::to_string(handle) + ".cswp";
 		pri_ptr = &e.primary;
 		sec_ptr = &e.secondary;
+		cancel_ptr = &e.cancel_flag;
 		entry_bytes = e.byte_size;
 	}
 
 	uint64_t file_bytes = 0u;
 	uint64_t bytes_written = 0u;
 	bool cancelled = false;
-	const int rc = write_entry_file(path, *pri_ptr, *sec_ptr, handle, file_bytes, bytes_written,
-	                                cancelled);
+	const int rc = write_entry_file(path, *pri_ptr, *sec_ptr, *cancel_ptr, file_bytes,
+	                                bytes_written, cancelled);
 
 	std::string unlink_after;
 	{

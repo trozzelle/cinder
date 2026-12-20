@@ -8,13 +8,19 @@
 
 #include "safetensors_hf.h"
 #include "encoder_model.h"
+#include "ggml_dequant.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits>
+#include <new>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -49,6 +55,59 @@ bool is_safe_relative_filename(const std::string &name)
 bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
 {
 	return !__builtin_mul_overflow(a, b, &out);
+}
+
+bool checked_mul_size(size_t a, size_t b, size_t &out)
+{
+	return !__builtin_mul_overflow(a, b, &out);
+}
+
+float read_scalar_f32(const uint8_t *p, PlaneDtype dt, size_t idx)
+{
+	if (dt == PlaneDtype::F32) {
+		float v = 0.0f;
+		std::memcpy(&v, p + idx * 4u, 4u);
+		return v;
+	}
+	if (dt == PlaneDtype::F16)
+		return f16_to_f32(read_u16_le(p + idx * 2u));
+	if (dt == PlaneDtype::BF16)
+		return bf16_to_f32(read_u16_le(p + idx * 2u));
+	return 0.0f;
+}
+
+bool is_1d_ssm_cast_tensor(const std::string &canon)
+{
+	return ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight") ||
+	       ends_with(canon, ".ssm_d") || ends_with(canon, ".ssm_conv1d.bias") ||
+	       ends_with(canon, ".shortconv.conv.bias");
+}
+
+int set_f32_1d_view(const SafetensorsTensorEntry &entry, const std::string &canon,
+                    SfCommonTransform kind, const char *label, SfCommonTransform &out_kind,
+                    TensorView &out_tv, std::string *err)
+{
+	if (entry.shape.size() != 1u) {
+		set_err(err,
+		        std::string("unexpected ") + label + " rank on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	uint64_t nb = 0u;
+	if (!checked_mul_u64(entry.shape[0], 4u, nb) ||
+	    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+		set_err(err,
+		        std::string(label) + " byte size overflow on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	out_kind = kind;
+	out_tv = TensorView{};
+	out_tv.name = canon;
+	out_tv.type = GgmlType::F32;
+	out_tv.ndims = 1u;
+	out_tv.dims[0] = entry.shape[0];
+	out_tv.nbytes = static_cast<size_t>(nb);
+	out_tv.data = entry.data;
+	return 0;
 }
 
 } /* namespace */
@@ -194,7 +253,8 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 		}
 		SafetensorsRawTensor rt;
 		rt.raw_name = reg_name;
-		rt.dtype    = dt;
+		rt.dtype = dt;
+		rt.raw_dtype = dts;
 		uint64_t nelem = 1u;
 		for (const JsonValue &d : shv->as_array()) {
 			if (!d.is_int()) {
@@ -383,6 +443,816 @@ int SafetensorsHfArchive::load_tokenizer(Tokenizer &tok, std::string *err) const
 		return -EINVAL;
 	}
 	return hf_load_tokenizer_from_dir(dir_path_, tok, err);
+}
+
+int sf_apply_f32_transform(const SafetensorsHfArchive &archive, const SafetensorsTensorEntry &entry,
+                           SfCommonTransform kind, std::vector<uint8_t> &out, std::string *err)
+{
+	(void)archive;
+	if (kind != SfCommonTransform::NormAddOneF32 && kind != SfCommonTransform::NegExpF32 &&
+	    kind != SfCommonTransform::CastF32) {
+		set_err(err, "invalid F32 transform kind on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	if (!plane_dtype_is_float(entry.dtype)) {
+		set_err(err,
+		        "unsupported non-float dtype for transform on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	const size_t eb = plane_dtype_bytes(entry.dtype);
+	if (eb == 0u || (entry.nbytes % eb) != 0u) {
+		set_err(err,
+		        "misaligned tensor byte size for transform on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	if (entry.nbytes > 0u && !entry.data) {
+		set_err(err, "null tensor data pointer for transform on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	const size_t n = entry.nbytes / eb;
+	size_t out_bytes = 0u;
+	if (!checked_mul_size(n, sizeof(float), out_bytes)) {
+		set_err(err, "transformed byte size overflow on '" + entry.raw_name + "'");
+		return -EINVAL;
+	}
+	out.resize(out_bytes);
+	for (size_t i = 0u; i < n; i++) {
+		float v = read_scalar_f32(entry.data, entry.dtype, i);
+		if (kind == SfCommonTransform::NormAddOneF32)
+			v += 1.0f;
+		else if (kind == SfCommonTransform::NegExpF32)
+			v = -std::exp(v);
+		std::memcpy(out.data() + i * sizeof(float), &v, sizeof(float));
+	}
+	return 0;
+}
+
+int sf_materialize_direct(const SafetensorsHfArchive &archive, const SafetensorsTensorEntry &entry,
+                          const TensorView &tv, std::vector<uint8_t> &out, std::string *err)
+{
+	(void)archive;
+	if (entry.nbytes > 0u && !entry.data) {
+		set_err(err, "null tensor data pointer for direct materialization on '" +
+		                     entry.raw_name + "'");
+		return -EINVAL;
+	}
+	if (tv.nbytes != entry.nbytes) {
+		set_err(err, "byte size mismatch for direct materialization on '" + entry.raw_name +
+		                     "'");
+		return -EINVAL;
+	}
+	if (tv.type != GgmlType::Unknown) {
+		const bool dtype_match =
+			(tv.type == GgmlType::F32 && entry.dtype == PlaneDtype::F32) ||
+			(tv.type == GgmlType::F16 && entry.dtype == PlaneDtype::F16) ||
+			(tv.type == GgmlType::BF16 && entry.dtype == PlaneDtype::BF16);
+		if (!dtype_match) {
+			set_err(err, "dtype mismatch for direct materialization on '" +
+			                     entry.raw_name + "'");
+			return -EINVAL;
+		}
+	}
+	out.resize(entry.nbytes);
+	if (entry.nbytes > 0u)
+		std::memcpy(out.data(), entry.data, entry.nbytes);
+	return 0;
+}
+
+int sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::string &canon,
+                                          const SafetensorsTensorEntry &entry,
+                                          SfCommonTransform &out_kind, TensorView &out_tv,
+                                          std::string *err)
+{
+	const bool is_ssm_a = ends_with(canon, ".ssm_a");
+	const bool is_conv1d = ends_with(canon, ".ssm_conv1d.weight") ||
+	                       ends_with(canon, ".shortconv.conv.weight");
+	const bool is_zero_norm = hf_is_zero_centered_norm(cfg.arch, canon);
+	const bool is_ssm_1d = is_1d_ssm_cast_tensor(canon);
+
+	if ((is_ssm_a || is_conv1d || is_zero_norm || is_ssm_1d) &&
+	    !plane_dtype_is_float(entry.dtype)) {
+		set_err(err, "unsupported non-float dtype on transformed tensor '" +
+		                     entry.raw_name + "'");
+		return -EINVAL;
+	}
+
+	if (is_ssm_a) {
+		return set_f32_1d_view(entry, canon, SfCommonTransform::NegExpF32, "ssm_a",
+		                       out_kind, out_tv, err);
+	}
+	if (is_conv1d) {
+		if (entry.shape.size() < 2u || entry.shape.size() > 3u) {
+			set_err(err, "unexpected conv1d shape on '" + entry.raw_name + "'");
+			return -EINVAL;
+		}
+		const uint64_t C = entry.shape[0];
+		uint64_t K = 0u;
+		if (entry.shape.size() == 3u) {
+			if (entry.shape[1] == 1u) {
+				K = entry.shape[2];
+			} else if (entry.shape[2] == 1u) {
+				K = entry.shape[1];
+			} else {
+				set_err(err, "3D conv1d weight must have a singleton dim on '" +
+				                     entry.raw_name + "'");
+				return -EINVAL;
+			}
+		} else {
+			K = entry.shape[1];
+		}
+		uint64_t kc = 0u, nb = 0u;
+		if (!checked_mul_u64(K, C, kc) || !checked_mul_u64(kc, 4u, nb) ||
+		    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+			set_err(err, "conv1d byte size overflow on '" + entry.raw_name + "'");
+			return -EINVAL;
+		}
+		out_kind = SfCommonTransform::CastF32;
+		out_tv = TensorView{};
+		out_tv.name = canon;
+		out_tv.type = GgmlType::F32;
+		out_tv.ndims = 2u;
+		out_tv.dims[0] = K;
+		out_tv.dims[1] = C;
+		out_tv.nbytes = static_cast<size_t>(nb);
+		out_tv.data = entry.data;
+		return 0;
+	}
+	if (is_zero_norm) {
+		return set_f32_1d_view(entry, canon, SfCommonTransform::NormAddOneF32, "RMSNorm",
+		                       out_kind, out_tv, err);
+	}
+	if (is_ssm_1d) {
+		return set_f32_1d_view(entry, canon, SfCommonTransform::CastF32, "1D SSM tensor",
+		                       out_kind, out_tv, err);
+	}
+
+	GgmlType gt = GgmlType::Unknown;
+	if (entry.dtype == PlaneDtype::F32)
+		gt = GgmlType::F32;
+	else if (entry.dtype == PlaneDtype::F16)
+		gt = GgmlType::F16;
+	else if (entry.dtype == PlaneDtype::BF16)
+		gt = GgmlType::BF16;
+	else {
+		set_err(err, "unsupported unquantized dtype on '" + entry.raw_name + "'");
+		return -ENOTSUP;
+	}
+
+	out_kind = SfCommonTransform::Direct;
+	out_tv = TensorView{};
+	out_tv.name = canon;
+	out_tv.type = gt;
+	if (canon == "vision.patch_embed.weight" && entry.shape.size() > 2u) {
+		/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. */
+		uint64_t in_flat = 1u;
+		for (size_t i = 1u; i < entry.shape.size(); i++) {
+			if (!checked_mul_u64(in_flat, entry.shape[i], in_flat)) {
+				set_err(err, "vision.patch_embed.weight dim overflow on '" +
+				                     entry.raw_name + "'");
+				return -EINVAL;
+			}
+		}
+		out_tv.ndims = 2u;
+		out_tv.dims[0] = in_flat;
+		out_tv.dims[1] = entry.shape[0];
+	} else if (canon == "vision.pos_embed.weight" && entry.shape.size() == 3u) {
+		uint64_t rows = 0u;
+		if (!checked_mul_u64(entry.shape[0], entry.shape[1], rows)) {
+			set_err(err,
+			        "vision.pos_embed.weight dim overflow on '" + entry.raw_name + "'");
+			return -EINVAL;
+		}
+		out_tv.ndims = 2u;
+		out_tv.dims[0] = entry.shape[2];
+		out_tv.dims[1] = rows;
+	} else if (entry.shape.empty() && entry.nbytes > 0u) {
+		out_tv.ndims = 1u;
+		out_tv.dims[0] = 1u;
+	} else {
+		out_tv.ndims = static_cast<uint32_t>(std::min<size_t>(entry.shape.size(), 4u));
+		for (uint32_t i = 0u; i < out_tv.ndims; i++)
+			out_tv.dims[i] = entry.shape[out_tv.ndims - 1u - i];
+	}
+	out_tv.data = entry.data;
+	out_tv.nbytes = entry.nbytes;
+	out_tv.bundle = weight_bundle_from_tensor_view(out_tv);
+	return 0;
+}
+
+int sf_concat_stacked_experts_bytes(const std::vector<std::vector<uint8_t>> &slices,
+                                    std::vector<uint8_t> &out, std::string *err)
+{
+	if (slices.empty()) {
+		out.clear();
+		set_err(err, "empty stacked expert slice list");
+		return -EINVAL;
+	}
+	size_t total = 0u;
+	bool aliased = false;
+	for (const auto &s : slices) {
+		if (&s == &out)
+			aliased = true;
+		if (__builtin_add_overflow(total, s.size(), &total)) {
+			set_err(err, "stacked expert byte size overflow");
+			return -EINVAL;
+		}
+	}
+	if (aliased) {
+		std::vector<uint8_t> buf;
+		buf.reserve(total);
+		for (const auto &s : slices) {
+			if (!s.empty())
+				buf.insert(buf.end(), s.begin(), s.end());
+		}
+		out = std::move(buf);
+		return 0;
+	}
+	out.clear();
+	out.reserve(total);
+	for (const auto &s : slices) {
+		if (!s.empty())
+			out.insert(out.end(), s.begin(), s.end());
+	}
+	return 0;
+}
+
+int sf_materialize_stacked_experts_direct(uint32_t n_experts, uint32_t n_planes,
+                                          const size_t *expert_plane_bytes,
+                                          const SfExpertPlaneWriter &writer,
+                                          std::vector<std::vector<uint8_t>> &out_planes,
+                                          std::string *err,
+                                          const SfExpertPlaneAllocator &plane_allocator)
+{
+	out_planes.clear();
+	if (n_experts == 0u || n_planes == 0u || n_planes > kMaxWeightPlanes ||
+	    !expert_plane_bytes || !writer) {
+		set_err(err, "invalid arguments for direct stacked expert materialization");
+		return -EINVAL;
+	}
+
+	const size_t max_vec_bytes = std::vector<uint8_t>{}.max_size();
+	size_t total_bytes[kMaxWeightPlanes]{};
+	for (uint32_t p = 0u; p < n_planes; ++p) {
+		if (!checked_mul_size(static_cast<size_t>(n_experts), expert_plane_bytes[p],
+		                      total_bytes[p]) ||
+		    total_bytes[p] > max_vec_bytes) {
+			set_err(err, "stacked expert plane byte size overflow");
+			return -EOVERFLOW;
+		}
+	}
+
+	try {
+		out_planes.resize(n_planes);
+		for (uint32_t p = 0u; p < n_planes; ++p) {
+			if (total_bytes[p] > 0u) {
+				if (plane_allocator)
+					plane_allocator(out_planes[p], total_bytes[p]);
+				else
+					out_planes[p].resize(total_bytes[p]);
+			}
+		}
+	} catch (const std::length_error &) {
+		out_planes.clear();
+		set_err(err, "stacked expert plane byte size overflow");
+		return -EOVERFLOW;
+	} catch (const std::bad_alloc &) {
+		out_planes.clear();
+		if (err) {
+			try {
+				err->assign("out of memory");
+			} catch (...) {
+			}
+		}
+		return -ENOMEM;
+	}
+
+	for (uint32_t e = 0u; e < n_experts; ++e) {
+		for (uint32_t p = 0u; p < n_planes; ++p) {
+			const size_t stride = expert_plane_bytes[p];
+			size_t offset = 0u;
+			if (!checked_mul_size(static_cast<size_t>(e), stride, offset) ||
+			    offset > out_planes[p].size() ||
+			    stride > out_planes[p].size() - offset) {
+				out_planes.clear();
+				set_err(err, "stacked expert plane offset out of bounds");
+				return -EOVERFLOW;
+			}
+			uint8_t *dst = (stride > 0u) ? (out_planes[p].data() + offset) : nullptr;
+			const int rc = writer(e, p, dst, stride, err);
+			if (rc != 0) {
+				out_planes.clear();
+				return rc;
+			}
+		}
+	}
+	return 0;
+}
+
+int sf_materialize_stacked_expert_bundle(const WeightBundle &stacked_bundle, size_t n_experts,
+                                         const SfExpertBundleMaterializer &materialize_expert,
+                                         std::vector<std::vector<uint8_t>> &plane_scratch,
+                                         WeightBundle &out, std::string *err)
+{
+	const WeightBundle stacked_meta = stacked_bundle;
+	plane_scratch.clear();
+	out = WeightBundle{};
+	out.materialized = false;
+	if (n_experts == 0u ||
+	    n_experts > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+	    !materialize_expert) {
+		set_err(err, "invalid stacked expert bundle arguments");
+		return -EINVAL;
+	}
+	const uint32_t np = stacked_meta.n_planes;
+	if (np == 0u || np > kMaxWeightPlanes) {
+		set_err(err, "invalid stacked expert plane count");
+		return -EINVAL;
+	}
+
+	size_t expert_plane_bytes[kMaxWeightPlanes]{};
+	for (uint32_t p = 0u; p < np; ++p) {
+		const uint64_t stride = stacked_meta.planes[p].expert_stride;
+		if (stride > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+			set_err(err, "stacked expert plane stride overflow");
+			return -EOVERFLOW;
+		}
+		expert_plane_bytes[p] = static_cast<size_t>(stride);
+	}
+
+	uint32_t cached_expert = std::numeric_limits<uint32_t>::max();
+	std::vector<std::vector<uint8_t>> one_scratch;
+	WeightBundle cached_eb{};
+	const int rc = sf_materialize_stacked_experts_direct(
+		static_cast<uint32_t>(n_experts), np, expert_plane_bytes,
+		[&](uint32_t expert_idx, uint32_t plane_idx, uint8_t *dst, size_t expected_bytes,
+	            std::string *werr) -> int {
+			if (expert_idx != cached_expert) {
+				const int mrc = materialize_expert(expert_idx, one_scratch,
+			                                           cached_eb, werr);
+				if (mrc != 0)
+					return mrc;
+				if (cached_eb.n_planes != np) {
+					set_err(werr,
+				                "expert plane count mismatch in stacked experts");
+					return -EINVAL;
+				}
+				cached_expert = expert_idx;
+			}
+			if (cached_eb.planes[plane_idx].nbytes != expected_bytes) {
+				set_err(werr, "expert plane byte size mismatch in stacked experts");
+				return -EINVAL;
+			}
+			if (expected_bytes > 0u) {
+				if (!cached_eb.planes[plane_idx].data || !dst) {
+					set_err(werr, "null expert plane data in stacked experts");
+					return -EINVAL;
+				}
+				std::memcpy(dst, cached_eb.planes[plane_idx].data, expected_bytes);
+			}
+			return 0;
+		},
+		plane_scratch, err);
+	if (rc != 0)
+		return rc;
+
+	out = stacked_meta;
+	out.materialized = true;
+	for (uint32_t p = 0u; p < np; ++p) {
+		out.planes[p].data = plane_scratch[p].data();
+		out.planes[p].nbytes = plane_scratch[p].size();
+	}
+	return 0;
+}
+
+SafetensorsRecipeStore::~SafetensorsRecipeStore()
+{
+	archive_.close();
+	recipes_.clear();
+	recipe_index_.clear();
+	has_vision_ = false;
+}
+
+void SafetensorsRecipeStore::close()
+{
+	archive_.close();
+	recipes_.clear();
+	recipe_index_.clear();
+	has_vision_ = false;
+	on_close();
+}
+
+int SafetensorsRecipeStore::open(const std::string &path, std::string *err)
+{
+	close();
+	int rc = archive_.open(path, err);
+	if (rc != 0)
+		return rc;
+	rc = build_canonical_recipes(err);
+	if (rc != 0) {
+		close();
+		return rc;
+	}
+	return 0;
+}
+
+const TensorView *SafetensorsRecipeStore::find_tensor(const std::string &name) const
+{
+	auto it = recipe_index_.find(name);
+	if (it == recipe_index_.end())
+		return nullptr;
+	return &recipes_[it->second].view;
+}
+
+void SafetensorsRecipeStore::for_each_tensor(
+	const std::function<void(const std::string &, const TensorView &)> &fn) const
+{
+	if (!fn)
+		return;
+	for (const Recipe &rec : recipes_)
+		fn(rec.view.name, rec.view);
+}
+
+int SafetensorsRecipeStore::parse_model_config(ModelConfig &out, std::string *err) const
+{
+	if (!is_open()) {
+		set_err(err, std::string(store_name()) + " is not open");
+		return -EINVAL;
+	}
+	out = archive_.config();
+	return 0;
+}
+
+int SafetensorsRecipeStore::load_tokenizer(Tokenizer &tok, std::string *err) const
+{
+	return archive_.load_tokenizer(tok, err);
+}
+
+int SafetensorsRecipeStore::parse_vision_config(VisionConfig &out, std::string *err) const
+{
+	if (!is_open()) {
+		set_err(err, std::string(store_name()) + " is not open");
+		return -EINVAL;
+	}
+	if (!has_vision_) {
+		set_err(err, "model store does not contain a vision encoder");
+		return -ENOTSUP;
+	}
+	const int rc =
+		hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
+	if (rc == 0)
+		on_vision_config_parsed(out);
+	return rc;
+}
+
+int SafetensorsRecipeStore::add_recipe(Recipe rec, std::string *err)
+{
+	if (recipe_index_.count(rec.view.name) != 0u) {
+		set_err(err, "duplicate canonical tensor '" + rec.view.name + "'");
+		return -EINVAL;
+	}
+	recipe_index_[rec.view.name] = recipes_.size();
+	recipes_.push_back(std::move(rec));
+	return 0;
+}
+
+int SafetensorsRecipeStore::assemble_common_stacked_experts(
+	const std::map<SfExpertKey, std::map<uint32_t, Recipe>> &per_expert_map, std::string *err)
+{
+	for (const auto &ekv : per_expert_map) {
+		const SfExpertKey &ek = ekv.first;
+		const auto &emap = ekv.second;
+		if (emap.empty())
+			continue;
+		const uint32_t E = static_cast<uint32_t>(emap.size());
+		const Recipe &first = emap.begin()->second;
+		const std::string canon =
+			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.base_name + "_exps.weight";
+
+		if (first.view.ndims != 2u || first.view.dims[0] == 0u ||
+		    first.view.dims[1] == 0u) {
+			set_err(err, "invalid 2D expert shape for " + canon);
+			return -EINVAL;
+		}
+
+		size_t stacked_bytes = 0u;
+		if (!checked_mul_size(first.view.nbytes, static_cast<size_t>(E), stacked_bytes)) {
+			set_err(err, "stacked expert byte size overflow for " + canon);
+			return -EINVAL;
+		}
+
+		Recipe stacked;
+		stacked.is_custom = false;
+		stacked.common = SfCommonTransform::StackedExperts;
+		stacked.view.name = canon;
+		stacked.view.format = first.view.format;
+		stacked.view.type = first.view.type;
+		stacked.view.ndims = 3u;
+		stacked.view.dims[0] = first.view.dims[0];
+		stacked.view.dims[1] = first.view.dims[1];
+		stacked.view.dims[2] = E;
+		stacked.view.dims[3] = 1u;
+		stacked.view.nbytes = stacked_bytes;
+		stacked.view.data = nullptr;
+		stacked.view.bundle = first.view.bundle;
+		stacked.view.bundle.materialized = false;
+		for (uint32_t p = 0u; p < stacked.view.bundle.n_planes; p++) {
+			size_t plane_total = 0u;
+			if (!checked_mul_size(first.view.bundle.planes[p].nbytes,
+			                      static_cast<size_t>(E), plane_total)) {
+				set_err(err, "stacked expert plane byte overflow for " + canon);
+				return -EINVAL;
+			}
+			stacked.view.bundle.planes[p].data = nullptr;
+			stacked.view.bundle.planes[p].nbytes = plane_total;
+			stacked.view.bundle.planes[p].expert_stride =
+				static_cast<uint64_t>(first.view.bundle.planes[p].nbytes);
+		}
+
+		stacked.expert_recipes.reserve(E);
+		for (uint32_t e = 0u; e < E; e++) {
+			auto it = emap.find(e);
+			if (it == emap.end()) {
+				set_err(err,
+				        "missing expert " + std::to_string(e) + " for " + canon);
+				return -EINVAL;
+			}
+			const TensorView &ev = it->second.view;
+			if (ev.ndims != 2u || ev.dims[0] != first.view.dims[0] ||
+			    ev.dims[1] != first.view.dims[1] || ev.format != first.view.format ||
+			    ev.type != first.view.type || ev.nbytes != first.view.nbytes ||
+			    ev.bundle.n_planes != first.view.bundle.n_planes ||
+			    ev.bundle.bits != first.view.bundle.bits ||
+			    ev.bundle.group_size != first.view.bundle.group_size ||
+			    ev.bundle.format_flags != first.view.bundle.format_flags) {
+				set_err(err, "heterogeneous expert quant/shape inside " + canon);
+				return -EINVAL;
+			}
+			for (uint32_t p = 0u; p < ev.bundle.n_planes; p++) {
+				if (ev.bundle.planes[p].dtype !=
+				            first.view.bundle.planes[p].dtype ||
+				    ev.bundle.planes[p].layout !=
+				            first.view.bundle.planes[p].layout ||
+				    ev.bundle.planes[p].tile_r !=
+				            first.view.bundle.planes[p].tile_r ||
+				    ev.bundle.planes[p].tile_k !=
+				            first.view.bundle.planes[p].tile_k ||
+				    ev.bundle.planes[p].tile_row_phase !=
+				            first.view.bundle.planes[p].tile_row_phase ||
+				    ev.bundle.planes[p].row_bytes !=
+				            first.view.bundle.planes[p].row_bytes ||
+				    ev.bundle.planes[p].nbytes !=
+				            first.view.bundle.planes[p].nbytes) {
+					set_err(err, "heterogeneous expert plane layout/dtype/size "
+					             "inside " +
+					                     canon);
+					return -EINVAL;
+				}
+			}
+			stacked.expert_recipes.push_back(it->second);
+		}
+		if (recipe_index_.count(canon) != 0u) {
+			set_err(err, "duplicate canonical tensor '" + canon +
+			                     "' (conflicting native 3D and per-expert 2D experts)");
+			return -EINVAL;
+		}
+		recipe_index_[canon] = recipes_.size();
+		recipes_.push_back(std::move(stacked));
+	}
+	return 0;
+}
+
+int SafetensorsRecipeStore::materialize_custom_bundle(
+	const Recipe &rec, std::vector<std::vector<uint8_t>> &plane_scratch, WeightBundle &out,
+	std::string *err) const
+{
+	plane_scratch.clear();
+	out = rec.view.bundle;
+	if (out.n_planes == 0u || out.n_planes > kMaxWeightPlanes) {
+		set_err(err, "invalid custom WeightBundle plane count on '" + rec.view.name + "'");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+int SafetensorsRecipeStore::materialize_custom_expert_slice(
+	const Recipe &rec, uint32_t expert_id, std::vector<std::vector<uint8_t>> &plane_scratch,
+	WeightBundle &out, std::string *err) const
+{
+	return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out, err);
+}
+
+int SafetensorsRecipeStore::materialize_recipe(const Recipe &rec, std::vector<uint8_t> &scratch,
+                                               const uint8_t **out_ptr, size_t *out_nbytes,
+                                               std::string *err) const
+{
+	if (!out_ptr || !out_nbytes)
+		return -EINVAL;
+	if (rec.is_custom || rec.view.bundle.n_planes > 1u ||
+	    !weight_format_supports_1d_materialize(rec.view.format)) {
+		set_err(err, "multi-plane tensor '" + rec.view.name +
+		                     "' requires materialize_bundle() (no 1D repacking)");
+		return -ENOTSUP;
+	}
+	switch (rec.common) {
+	case SfCommonTransform::Direct:
+		if (rec.primary.nbytes > 0u && !rec.primary.data) {
+			set_err(err, "null tensor data pointer for direct materialization on '" +
+			                     rec.primary.raw_name + "'");
+			return -EINVAL;
+		}
+		if (rec.view.nbytes != rec.primary.nbytes) {
+			set_err(err, "byte size mismatch for direct materialization on '" +
+			                     rec.primary.raw_name + "'");
+			return -EINVAL;
+		}
+		*out_ptr = rec.primary.data;
+		*out_nbytes = rec.primary.nbytes;
+		return 0;
+
+	case SfCommonTransform::NormAddOneF32:
+	case SfCommonTransform::NegExpF32:
+	case SfCommonTransform::CastF32: {
+		int rc = sf_apply_f32_transform(archive_, rec.primary, rec.common, scratch, err);
+		if (rc != 0)
+			return rc;
+		*out_ptr = scratch.data();
+		*out_nbytes = scratch.size();
+		return 0;
+	}
+
+	case SfCommonTransform::StackedExperts: {
+		std::vector<std::vector<uint8_t>> slices;
+		slices.reserve(rec.expert_recipes.size());
+		for (const Recipe &er : rec.expert_recipes) {
+			if (er.is_custom) {
+				set_err(err, "multi-plane stacked expert tensor '" + rec.view.name +
+				                     "' requires materialize_bundle() (no 1D "
+				                     "repacking)");
+				return -ENOTSUP;
+			}
+			std::vector<uint8_t> slice;
+			int rc = (er.common == SfCommonTransform::Direct)
+			                 ? sf_materialize_direct(archive_, er.primary, er.view,
+			                                         slice, err)
+			                 : sf_apply_f32_transform(archive_, er.primary, er.common,
+			                                          slice, err);
+			if (rc != 0)
+				return rc;
+			slices.push_back(std::move(slice));
+		}
+		int rc = sf_concat_stacked_experts_bytes(slices, scratch, err);
+		if (rc != 0)
+			return rc;
+		*out_ptr = scratch.data();
+		*out_nbytes = scratch.size();
+		return 0;
+	}
+	}
+	return -EINVAL;
+}
+
+int SafetensorsRecipeStore::materialize_recipe_bundle(
+	const Recipe &rec, std::vector<std::vector<uint8_t>> &plane_scratch, WeightBundle &out,
+	std::string *err) const
+{
+	plane_scratch.clear();
+	if (rec.is_custom)
+		return materialize_custom_bundle(rec, plane_scratch, out, err);
+	switch (rec.common) {
+	case SfCommonTransform::Direct:
+		out = rec.view.bundle;
+		if (out.n_planes == 0u)
+			out = weight_bundle_from_tensor_view(rec.view);
+		return 0;
+
+	case SfCommonTransform::NormAddOneF32:
+	case SfCommonTransform::NegExpF32:
+	case SfCommonTransform::CastF32: {
+		std::vector<uint8_t> sc;
+		const uint8_t *ptr = nullptr;
+		size_t nbytes = 0u;
+		int rc = materialize_recipe(rec, sc, &ptr, &nbytes, err);
+		if (rc != 0)
+			return rc;
+		plane_scratch.push_back(std::move(sc));
+		TensorView mv = rec.view;
+		mv.data = plane_scratch[0].data();
+		mv.nbytes = nbytes;
+		mv.bundle = WeightBundle{};
+		out = weight_bundle_from_tensor_view(mv);
+		if (out.n_planes == 0u) {
+			out.format = mv.format;
+			out.ggml_type = mv.type;
+			out.materialized = (mv.data != nullptr);
+			out.n_planes = 1u;
+			out.planes[0].data = mv.data;
+			out.planes[0].nbytes = mv.nbytes;
+			out.planes[0].dtype = PlaneDtype::RawBlock;
+		}
+		return 0;
+	}
+
+	case SfCommonTransform::StackedExperts:
+		return sf_materialize_stacked_expert_bundle(
+			rec.view.bundle, rec.expert_recipes.size(),
+			[&](uint32_t expert_idx, std::vector<std::vector<uint8_t>> &scratch,
+		            WeightBundle &eb, std::string *werr) -> int {
+				int rc = materialize_recipe_bundle(rec.expert_recipes[expert_idx],
+			                                           scratch, eb, werr);
+				if (rc != 0)
+					return rc;
+				return on_stacked_expert_bundle(rec, expert_idx, scratch, eb, werr);
+			},
+			plane_scratch, out, err);
+	}
+	return -EINVAL;
+}
+
+int SafetensorsRecipeStore::materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch,
+                                               const uint8_t **out_ptr, size_t *out_nbytes,
+                                               std::string *err) const
+{
+	/* Fail fast before touching/reserving scratch for any multi-plane or custom-format tensor. */
+	if (tv.bundle.n_planes > 1u || !weight_format_supports_1d_materialize(tv.format)) {
+		set_err(err, "multi-plane tensor '" + tv.name +
+		                     "' requires materialize_bundle() (no 1D repacking)");
+		return -ENOTSUP;
+	}
+	if (!out_ptr || !out_nbytes)
+		return -EINVAL;
+	auto it = recipe_index_.find(tv.name);
+	if (it == recipe_index_.end()) {
+		set_err(err, std::string("tensor not found in ") + store_name() + ": " + tv.name);
+		return -ENOENT;
+	}
+	const Recipe &rec = recipes_[it->second];
+	if (rec.is_custom || rec.view.bundle.n_planes > 1u ||
+	    !weight_format_supports_1d_materialize(rec.view.format)) {
+		set_err(err, "multi-plane tensor '" + rec.view.name +
+		                     "' requires materialize_bundle() (no 1D repacking)");
+		return -ENOTSUP;
+	}
+	return materialize_recipe(rec, scratch, out_ptr, out_nbytes, err);
+}
+
+int SafetensorsRecipeStore::materialize_bundle(const TensorView &tv,
+                                               std::vector<std::vector<uint8_t>> &plane_scratch,
+                                               WeightBundle &out, std::string *err) const
+{
+	auto it = recipe_index_.find(tv.name);
+	if (it == recipe_index_.end()) {
+		plane_scratch.clear();
+		set_err(err, std::string("tensor not found in ") + store_name() + ": " + tv.name);
+		return -ENOENT;
+	}
+	const Recipe &rec = recipes_[it->second];
+	if (rec.is_custom || rec.common == SfCommonTransform::StackedExperts)
+		return materialize_recipe_bundle(rec, plane_scratch, out, err);
+	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
+}
+
+int SafetensorsRecipeStore::materialize_expert_slice(
+	const TensorView &tv, uint32_t expert_id, std::vector<std::vector<uint8_t>> &plane_scratch,
+	WeightBundle &out, std::string *err) const
+{
+	plane_scratch.clear();
+	out = WeightBundle{};
+	auto it = recipe_index_.find(tv.name);
+	if (it == recipe_index_.end()) {
+		set_err(err, std::string("tensor not found in ") + store_name() + ": " + tv.name);
+		return -ENOENT;
+	}
+	const Recipe &rec = recipes_[it->second];
+	if (rec.is_custom)
+		return materialize_custom_expert_slice(rec, expert_id, plane_scratch, out, err);
+	if (rec.common == SfCommonTransform::StackedExperts) {
+		if (expert_id >= rec.expert_recipes.size()) {
+			set_err(err, std::string("expert_id out of range in ") + store_name() +
+			                     ": " + tv.name);
+			return -EINVAL;
+		}
+		int rc = materialize_recipe_bundle(rec.expert_recipes[expert_id], plane_scratch,
+		                                   out, err);
+		if (rc != 0)
+			return rc;
+		rc = on_stacked_expert_bundle(rec, expert_id, plane_scratch, out, err);
+		if (rc != 0) {
+			plane_scratch.clear();
+			out = WeightBundle{};
+			return rc;
+		}
+		const uint32_t np = rec.view.bundle.n_planes;
+		if (out.n_planes != np) {
+			plane_scratch.clear();
+			out = WeightBundle{};
+			return -EINVAL;
+		}
+		for (uint32_t p = 0u; p < np; p++)
+			out.planes[p].expert_stride = rec.view.bundle.planes[p].expert_stride;
+		out.materialized = true;
+		return 0;
+	}
+	return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out, err);
 }
 
 } /* namespace cinder */

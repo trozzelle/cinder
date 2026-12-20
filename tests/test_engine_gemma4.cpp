@@ -36,6 +36,7 @@
 #include "scheduler.h"
 #include "scope_types.h"
 #include "tokenizer.h"
+#include "test_fixtures.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -51,6 +52,7 @@
 #include <vector>
 
 using namespace cinder;
+using namespace cinder::test_fixtures;
 namespace fs = std::filesystem;
 
 namespace
@@ -67,66 +69,6 @@ void check_impl(bool cond, const std::string &msg, const char *file, int line)
 }
 
 #define CHECK(cond, msg) check_impl((cond), (msg), __FILE__, __LINE__)
-
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const char *tag)
-	{
-		static uint64_t seq = 0u;
-		path = fs::temp_directory_path() /
-		       ("cinder_gemma4_" + std::string(tag) + "_" + std::to_string(::getpid()) +
-		        "_" + std::to_string(seq++));
-		fs::remove_all(path);
-		fs::create_directories(path);
-	}
-	~TempDir()
-	{
-		std::error_code ec;
-		fs::remove_all(path, ec);
-	}
-};
-
-std::vector<float> det_weights(size_t n, uint32_t seed, float scale = 0.14f)
-{
-	std::vector<float> out(n);
-	uint64_t st = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(seed) << 17);
-	for (size_t i = 0u; i < n; i++) {
-		st ^= st >> 12;
-		st ^= st << 25;
-		st ^= st >> 27;
-		const uint64_t r = st * 2685821657736338717ULL;
-		const float u = static_cast<float>((r >> 40) & 0xFFFFFFu) / 16777216.0f;
-		out[i] = (u * 2.0f - 1.0f) * scale;
-	}
-	return out;
-}
-
-std::vector<float> det_pos_weights(size_t n, uint32_t seed, float lo = 0.7f, float hi = 1.3f)
-{
-	std::vector<float> v = det_weights(n, seed, 1.0f);
-	for (float &x : v)
-		x = lo + (x * 0.5f + 0.5f) * (hi - lo);
-	return v;
-}
-
-float max_abs_diff(const std::vector<float> &a, const std::vector<float> &b)
-{
-	if (a.size() != b.size())
-		return 1e9f;
-	float m = 0.0f;
-	for (size_t i = 0u; i < a.size(); i++)
-		m = std::max(m, std::fabs(a[i] - b[i]));
-	return m;
-}
-
-bool write_text_file(const fs::path &p, const std::string &text)
-{
-	std::ofstream f(p, std::ios::binary);
-	if (!f)
-		return false;
-	f.write(text.data(), static_cast<std::streamsize>(text.size()));
-	return static_cast<bool>(f);
-}
 
 /* Minimal GGUF v3 writer (F32 tensors). */
 class MiniGgufWriter
@@ -290,56 +232,21 @@ private:
 class MiniSafetensorsWriter
 {
 public:
-	struct Entry {
-		std::string name;
-		std::vector<uint64_t> shape;
-		std::vector<float> data;
-	};
-
 	void add_f32(const std::string &name, const std::vector<uint64_t> &shape,
 	             const std::vector<float> &vals)
 	{
-		entries_.push_back(Entry{name, shape, vals});
+		add_f32_st(entries_, name, shape, vals);
 	}
 
 	bool write(const fs::path &path) const
 	{
-		JsonValue hdr = JsonValue::make_object();
-		uint64_t off = 0u;
-		for (const auto &e : entries_) {
-			const uint64_t nb = e.data.size() * sizeof(float);
-			JsonValue obj = JsonValue::make_object();
-			obj["dtype"] = std::string("F32");
-			JsonValue sh = JsonValue::make_array();
-			for (uint64_t d : e.shape)
-				sh.push_back(static_cast<int64_t>(d));
-			obj["shape"] = std::move(sh);
-			JsonValue offs = JsonValue::make_array();
-			offs.push_back(static_cast<int64_t>(off));
-			offs.push_back(static_cast<int64_t>(off + nb));
-			obj["data_offsets"] = std::move(offs);
-			hdr[e.name] = std::move(obj);
-			off += nb;
-		}
-		std::string hdr_str = json_stringify(hdr);
-		while ((hdr_str.size() % 8u) != 0u)
-			hdr_str.push_back(' ');
-		uint64_t hdr_len = hdr_str.size();
-
-		std::ofstream f(path, std::ios::binary);
-		if (!f)
-			return false;
-		f.write(reinterpret_cast<const char *>(&hdr_len), 8);
-		f.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
-		for (const auto &e : entries_) {
-			f.write(reinterpret_cast<const char *>(e.data.data()),
-			        static_cast<std::streamsize>(e.data.size() * sizeof(float)));
-		}
-		return static_cast<bool>(f);
+		bool ok = false;
+		(void)write_safetensors_file(path, entries_, &ok);
+		return ok;
 	}
 
 private:
-	std::vector<Entry> entries_;
+	std::vector<SfTensor> entries_;
 };
 
 std::string make_gemma4_tokenizer_json(uint32_t vocab_size)
@@ -1199,10 +1106,13 @@ void test_e2b_end_to_end()
 		scope::ScopePlan off_plan{};
 		off_plan.disable_lookup = true;
 
+		auto *b_scope = b->scope_capability();
+		CHECK(b_scope != nullptr, "CpuRefBackend must provide ScopeCapability");
+
 		/* Fresh solo run with disable_lookup=true and NO set_ple_tokens_slot call. */
 		BatchItem bi0{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_off reserve");
-		b->set_scope_context(&off_plan, nullptr);
+		b_scope->set_scope_context(&off_plan, nullptr);
 		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
 		      "E2B opt_off embed");
 		CHECK(b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u,
@@ -1216,7 +1126,7 @@ void test_e2b_end_to_end()
 		      "E2B disable_lookup meaningfully ablates PLE");
 
 		/* Run opt_on (populates gemma4_ple_cur_), then run opt_off again without set_ple_tokens_slot. */
-		b->set_scope_context(nullptr, nullptr);
+		b_scope->set_scope_context(nullptr, nullptr);
 		b->reset_slot(0u);
 		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_on reserve");
 		CHECK(b->set_ple_tokens_slot(0u, prompt.data(), 0u,
@@ -1229,7 +1139,7 @@ void test_e2b_end_to_end()
 		      "E2B opt_on run");
 		b->reset_slot(0u);
 		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_off2 reserve");
-		b->set_scope_context(&off_plan, nullptr);
+		b_scope->set_scope_context(&off_plan, nullptr);
 		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
 		      "E2B opt_off2 embed");
 		CHECK(b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u,
@@ -1243,18 +1153,18 @@ void test_e2b_end_to_end()
 		      "E2B opt_off after opt_on does not reuse stale PLE buffer");
 
 		/* Mixed decode batch: item 0 disable_lookup=true, item 1 disable_lookup=false. */
-		b->set_scope_context(nullptr, nullptr);
+		b_scope->set_scope_context(nullptr, nullptr);
 		b->reset_slot(0u);
 		b->reset_slot(1u);
 		BatchItem p0{0u, 4u}, p1{1u, 4u};
 		CHECK(b->reserve_batch_kv_blocks(&p0, 1u) == 0 &&
 		              b->reserve_batch_kv_blocks(&p1, 1u) == 0,
 		      "E2B mixed reserve");
-		b->set_scope_context(&off_plan, nullptr);
+		b_scope->set_scope_context(&off_plan, nullptr);
 		CHECK(b->embed_tokens(prompt.data(), 5u) == 0 &&
 		              b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u, 5u) == 0,
 		      "E2B mixed slot0 prefill off");
-		b->set_scope_context(nullptr, nullptr);
+		b_scope->set_scope_context(nullptr, nullptr);
 		CHECK(b->set_ple_tokens_slot(1u, prompt.data(), 0u, 5u) == 0 &&
 		              b->embed_tokens(prompt.data(), 5u) == 0 &&
 		              b->run_layer_range_slot(0u, g_cfg.n_layers, 1u, 0u, 5u) == 0,
@@ -1263,7 +1173,7 @@ void test_e2b_end_to_end()
 		const int32_t mtoks[2] = {prompt[5], prompt[5]};
 		const scope::ScopePlan *mplans[2] = {&off_plan, nullptr};
 		CHECK(b->reserve_batch_kv_blocks(mitems, 2u) == 0, "E2B mixed step reserve");
-		b->set_scope_context_batched(mplans, nullptr, 2u);
+		b_scope->set_scope_context_batched(mplans, nullptr, 2u);
 		CHECK(b->set_ple_tokens_batched(mitems, mtoks, 2u) == 0,
 		      "E2B mixed set_ple_tokens_batched");
 		CHECK(b->embed_tokens(mtoks, 2u) == 0, "E2B mixed embed");
@@ -1277,7 +1187,7 @@ void test_e2b_end_to_end()
 		      "E2B mixed batch item0 (disable_lookup=true) matches solo opt_off");
 		CHECK(max_abs_diff(g_logits, m1) < 1e-4f,
 		      "E2B mixed batch item1 (disable_lookup=false) matches solo opt_on");
-		b->set_scope_context_batched(nullptr, nullptr, 0u);
+		b_scope->set_scope_context_batched(nullptr, nullptr, 0u);
 	}
 
 	/* Token-by-token decode + batched 2-slot decode parity. */
@@ -1498,7 +1408,8 @@ void test_26b_moe_end_to_end()
 		scope::ScopeStepCapture scap{};
 		if (capture_scope) {
 			splan.flags = scope::kScopeCaptureRouting;
-			b->set_scope_context(&splan, &scap);
+			CHECK(b->scope_capability() != nullptr, "ScopeCapability expected");
+			b->scope_capability()->set_scope_context(&splan, &scap);
 		}
 		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
 		      "26B embed");
@@ -1506,7 +1417,7 @@ void test_26b_moe_end_to_end()
 		                              static_cast<uint32_t>(prompt.size())) == 0,
 		      "26B forward");
 		if (capture_scope) {
-			b->set_scope_context(nullptr, nullptr);
+			b->scope_capability()->set_scope_context(nullptr, nullptr);
 			CHECK(scap.n_moe_layers == cfg.n_layers &&
 			              scap.expert_k == cfg.n_experts_used,
 			      "26B Scope captures all 4 parallel MoE layers with top_k=2");

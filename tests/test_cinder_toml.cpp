@@ -625,8 +625,8 @@ void test_router_config_defaults_and_discovery()
 	CHECK(q.kv_type_v.has_value() && *q.kv_type_v == KvCacheType::F16); /* explicit _v beats kv_type */
 	CHECK(*q.max_batch_size == 2u && *q.prefix_cache_mb == 512u && *q.prefix_cache_slots == 3u);
 	CHECK(*q.split_layer == 12u && *q.expert_ratio == 0.5);
-	CHECK(*q.first_gpu == FitGpuChoice::Hip && *q.second_gpu == FitGpuChoice::Metal);
-	CHECK(*q.prefill_gpu == FitGpuChoice::Hip && *q.decode_gpu == FitGpuChoice::Hip);
+	CHECK(*q.first_gpu == GpuChoice::Hip && *q.second_gpu == GpuChoice::Metal);
+	CHECK(*q.prefill_gpu == GpuChoice::Hip && *q.decode_gpu == GpuChoice::Hip);
 	CHECK(q.pd_min_prompt_tokens.has_value() && *q.pd_min_prompt_tokens == 512u);
 	CHECK_STR(q.draft_model, "../shared/draft.gguf");
 	CHECK_STR(q.draft_model_path, fx.td.at("shared/draft.gguf")); /* ../ resolves against the config dir */
@@ -963,12 +963,17 @@ void test_router_config_forbidden_extra_args()
 	                    "4: '--draft-gpu' in extra_args requires a following value");
 	expect_config_error(fx, with_args("[\"--prefill-chunk\"]"), -EINVAL,
 	                    "4: '--prefill-chunk' in extra_args requires a following value");
+	expect_config_error(fx, with_args("[\"--target-gpu\", \"tpu\"]"), -EINVAL,
+	                    "4: invalid --target-gpu value 'tpu' in 'extra_args' "
+	                    "(expected cpu, metal, hip or cuda)");
 	expect_config_error(
-		fx, with_args("[\"--target-gpu\", \"tpu\"]"), -EINVAL,
-		"4: invalid --target-gpu value 'tpu' in 'extra_args' (expected cpu, metal or hip)");
-	expect_config_error(fx, with_args("[\"--prefill-chunk\", \"abc\"]"), -EINVAL,
-	                    "4: invalid --prefill-chunk value 'abc' in 'extra_args' (expected an "
-	                    "integer >= 0)");
+		fx, with_args("[\"--prefill-chunk\", \"abc\"]"), -EINVAL,
+		"4: invalid --prefill-chunk value 'abc' in 'extra_args' (expected >= 0, 0 = auto, "
+		"or auto:<N> with N >= 1)");
+	expect_config_error(
+		fx, with_args("[\"--prefill-chunk\", \"auto:0\"]"), -EINVAL,
+		"4: invalid --prefill-chunk value 'auto:0' in 'extra_args' (expected >= 0, 0 = "
+		"auto, or auto:<N> with N >= 1)");
 
 	/* Flags without a dedicated key pass through (speculative placement included). */
 	RouterConfig cfg;
@@ -976,6 +981,8 @@ void test_router_config_forbidden_extra_args()
 	CHECK(fx.load(with_args("[\"--no-hip-graph\", \"--prefill-chunk\", \"256\", \"--draft-gpu\", \"metal\"]"),
 		      cfg, err) == 0);
 	CHECK(cfg.models[0].extra_args.size() == 5u);
+	CHECK(fx.load(with_args("[\"--prefill-chunk\", \"auto:64\"]"), cfg, err) == 0);
+	CHECK(cfg.models[0].extra_args.size() == 2u);
 
 	std::printf("  [PASS] router config: router-owned and placement flags rejected in extra_args\n");
 }
@@ -1860,18 +1867,18 @@ void test_router_config_devices_and_cuda()
 {
 	/* Canonical device ID parser */
 	{
-		FitGpuChoice kind{};
+		GpuChoice kind{};
 		uint32_t idx = 99u;
-		CHECK(parse_canonical_device_id("metal", kind, idx) &&
-		      kind == FitGpuChoice::Metal && idx == 0u);
-		CHECK(parse_canonical_device_id("hip:0", kind, idx) && kind == FitGpuChoice::Hip &&
+		CHECK(parse_canonical_device_id("metal", kind, idx) && kind == GpuChoice::Metal &&
 		      idx == 0u);
-		CHECK(parse_canonical_device_id("hip:15", kind, idx) && kind == FitGpuChoice::Hip &&
+		CHECK(parse_canonical_device_id("hip:0", kind, idx) && kind == GpuChoice::Hip &&
+		      idx == 0u);
+		CHECK(parse_canonical_device_id("hip:15", kind, idx) && kind == GpuChoice::Hip &&
 		      idx == 15u);
-		CHECK(parse_canonical_device_id("cuda:0", kind, idx) &&
-		      kind == FitGpuChoice::Cuda && idx == 0u);
-		CHECK(parse_canonical_device_id("cuda:7", kind, idx) &&
-		      kind == FitGpuChoice::Cuda && idx == 7u);
+		CHECK(parse_canonical_device_id("cuda:0", kind, idx) && kind == GpuChoice::Cuda &&
+		      idx == 0u);
+		CHECK(parse_canonical_device_id("cuda:7", kind, idx) && kind == GpuChoice::Cuda &&
+		      idx == 7u);
 
 		CHECK(!parse_canonical_device_id("", kind, idx));
 		CHECK(!parse_canonical_device_id("metal:0", kind, idx));
@@ -1908,7 +1915,7 @@ void test_router_config_devices_and_cuda()
 		CHECK(!cfg.experimental_multi_egpu);
 		CHECK(cfg.devices.size() == 1u);
 		CHECK_STR(cfg.devices[0].id, "cuda:0");
-		CHECK(cfg.devices[0].kind == FitGpuChoice::Cuda);
+		CHECK(cfg.devices[0].kind == GpuChoice::Cuda);
 		CHECK(cfg.devices[0].enabled);
 		CHECK(cfg.devices[0].vram_budget_gb.has_value() &&
 		      *cfg.devices[0].vram_budget_gb == 20.5);

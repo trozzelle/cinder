@@ -4,6 +4,7 @@
  * Zero-GPU unit tests for the llama.cpp-compatible GBNF parser and compiler.
  */
 #include "grammar_gbnf.h"
+#include "grammar_utf8.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -359,6 +360,163 @@ void test_whitespace_before_quantifier_and_bracket_escapes()
 	std::printf("[PASS] whitespace_before_quantifier_and_bracket_escapes\n");
 }
 
+void test_grammar_utf8_helpers_and_boundaries()
+{
+	using grammar_utf8::CpRange;
+	using grammar_utf8::CpSet;
+	using grammar_utf8::emit_utf8_cp_ranges;
+	using grammar_utf8::negate_cp_set;
+	using grammar_utf8::normalize_cp_set;
+
+	auto eq_set = [](const CpSet &a, const CpSet &b) -> bool {
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); i++) {
+			if (a[i].lo != b[i].lo || a[i].hi != b[i].hi)
+				return false;
+		}
+		return true;
+	};
+
+	/* normalize_cp_set: drops invalid/surrogates, clamps to U+10FFFF, sorts and merges. */
+	{
+		CpSet s = {
+			{0x110000u, 0x120000u}, {10u, 5u},
+			{0xD800u, 0xDFFFu},     {0xD7FFu, 0xE000u},
+			{0x0080u, 0x0090u},     {0x007Fu, 0x0080u},
+			{0x0091u, 0x00A0u},     {0x10FFFEu, 0x120000u},
+		};
+		normalize_cp_set(s);
+		const CpSet want = {
+			{0x007Fu, 0x00A0u},
+			{0xD7FFu, 0xD7FFu},
+			{0xE000u, 0xE000u},
+			{0x10FFFEu, 0x10FFFFu},
+		};
+		CHECK(eq_set(s, want),
+		      "normalize_cp_set strips surrogates, clamps max, sorts and merges");
+	}
+
+	/* negate_cp_set: empty <-> full scalar universe, surrogate gap preserved. */
+	{
+		const CpSet univ = negate_cp_set({});
+		CHECK(eq_set(univ, {{0u, 0xD7FFu}, {0xE000u, 0x10FFFFu}}),
+		      "negate empty yields scalar universe");
+		CHECK(negate_cp_set(univ).empty(), "negate scalar universe yields empty");
+		CHECK(negate_cp_set({{0u, 0x10FFFFu}}).empty(),
+		      "negate unnormalized full range yields empty");
+
+		CpSet boundary = {
+			{0x007Fu, 0x0080u},  {0x07FFu, 0x0800u},     {0xD7FFu, 0xE000u},
+			{0xFFFFu, 0x10000u}, {0x10FFFFu, 0x10FFFFu},
+		};
+		const CpSet comp = negate_cp_set(boundary);
+		const CpSet want_comp = {
+			{0x0000u, 0x007Eu}, {0x0081u, 0x07FEu},    {0x0801u, 0xD7FEu},
+			{0xE001u, 0xFFFEu}, {0x10001u, 0x10FFFEu},
+		};
+		CHECK(eq_set(comp, want_comp),
+		      "negate_cp_set across all UTF-8 and surrogate boundaries");
+		normalize_cp_set(boundary);
+		CHECK(eq_set(negate_cp_set(comp), boundary),
+		      "double negation round-trip matches normalized input");
+	}
+
+	/* emit_utf8_cp_ranges: exact byte sequences across 1/2/3/4-byte and surrogate boundaries. */
+	auto build_utf8_only = [&](const CpSet &ranges) -> std::shared_ptr<const Grammar> {
+		GrammarBuilder b;
+		std::vector<GrammarBuilder::Seq> alts;
+		emit_utf8_cp_ranges(b, ranges, alts);
+		const uint32_t root = alts.empty() ? b.add_rule() : b.alt_rule(std::move(alts));
+		auto g = std::make_shared<Grammar>();
+		std::string err;
+		if (b.finish(root, *g, &err) != 0)
+			return nullptr;
+		return g;
+	};
+
+	{
+		GrammarBuilder b;
+		std::vector<GrammarBuilder::Seq> alts;
+		emit_utf8_cp_ranges(b, {{0x0000u, 0x007Fu}}, alts);
+		CHECK(alts.empty(), "ASCII-only range emits zero non-ASCII sequences");
+
+		emit_utf8_cp_ranges(b, {{0xD800u, 0xDFFFu}}, alts);
+		CHECK(alts.empty(), "surrogate-only range emits zero sequences");
+	}
+	{
+		auto g = build_utf8_only({{0x007Fu, 0x0080u}});
+		CHECK(g != nullptr, "compile U+007F..U+0080");
+		CHECK(full_match(g, "\xC2\x80"), "accept U+0080");
+		CHECK(!full_match(g, "\x7F"), "U+007F omitted from non-ASCII emitter");
+		CHECK(!full_match(g, "\xC1\xBF"), "reject overlong 2-byte U+007F");
+		CHECK(!full_match(g, "\xC2\x81"), "reject U+0081");
+	}
+	{
+		auto g = build_utf8_only({{0x07FFu, 0x0800u}});
+		CHECK(g != nullptr, "compile U+07FF..U+0800");
+		CHECK(full_match(g, "\xDF\xBF"), "accept U+07FF");
+		CHECK(full_match(g, "\xE0\xA0\x80"), "accept U+0800");
+		CHECK(!full_match(g, "\xDF\xBE"), "reject U+07FE");
+		CHECK(!full_match(g, "\xE0\x9F\xBF"), "reject overlong 3-byte U+07FF");
+		CHECK(!full_match(g, "\xE0\xA0\x81"), "reject U+0801");
+	}
+	{
+		auto g = build_utf8_only({{0xD7FFu, 0xE000u}});
+		CHECK(g != nullptr, "compile U+D7FF..U+E000 across surrogates");
+		CHECK(full_match(g, "\xED\x9F\xBF"), "accept U+D7FF");
+		CHECK(full_match(g, "\xEE\x80\x80"), "accept U+E000");
+		CHECK(!full_match(g, "\xED\xA0\x80"), "reject surrogate U+D800");
+		CHECK(!full_match(g, "\xED\xAF\xBF"), "reject surrogate U+DBFF");
+		CHECK(!full_match(g, "\xED\xB0\x80"), "reject surrogate U+DC00");
+		CHECK(!full_match(g, "\xED\xBF\xBF"), "reject surrogate U+DFFF");
+	}
+	{
+		auto g = build_utf8_only({{0xFFFFu, 0x10000u}});
+		CHECK(g != nullptr, "compile U+FFFF..U+10000");
+		CHECK(full_match(g, "\xEF\xBF\xBF"), "accept U+FFFF");
+		CHECK(full_match(g, "\xF0\x90\x80\x80"), "accept U+10000");
+		CHECK(!full_match(g, "\xEF\xBF\xBE"), "reject U+FFFE");
+		CHECK(!full_match(g, "\xF0\x8F\xBF\xBF"), "reject overlong 4-byte U+FFFF");
+		CHECK(!full_match(g, "\xF0\x90\x80\x81"), "reject U+10001");
+	}
+	{
+		auto g = build_utf8_only({{0x10FFFEu, 0x10FFFFu}});
+		CHECK(g != nullptr, "compile U+10FFFE..U+10FFFF");
+		CHECK(full_match(g, "\xF4\x8F\xBF\xBE"), "accept U+10FFFE");
+		CHECK(full_match(g, "\xF4\x8F\xBF\xBF"), "accept U+10FFFF");
+		CHECK(!full_match(g, "\xF4\x8F\xBF\xBD"), "reject U+10FFFD");
+		CHECK(!full_match(g, "\xF4\x90\x80\x80"), "reject out-of-range U+110000");
+	}
+
+	/* End-to-end GBNF cross-width class & negation across surrogate gap. */
+	{
+		auto g = compile_ok(
+			R"(root ::= [\u007F-\u0080] [\u07FF-\u0800] [\uD7FF-\uE000] [\U0000FFFF-\U00010000] [\U0010FFFE-\U0010FFFF])");
+		CHECK(g != nullptr, "compile GBNF cross-width boundary sequence");
+		CHECK(full_match(g, "\x7F\xDF\xBF\xED\x9F\xBF\xEF\xBF\xBF\xF4\x8F\xBF\xBE"),
+		      "accept lower side of each UTF-8 width boundary");
+		CHECK(full_match(
+			      g,
+			      "\xC2\x80\xE0\xA0\x80\xEE\x80\x80\xF0\x90\x80\x80\xF4\x8F\xBF\xBF"),
+		      "accept upper side of each UTF-8 width boundary");
+		CHECK(!full_match(g, "\x7F\xDF\xBF\xED\xA0\x80\xEF\xBF\xBF\xF4\x8F\xBF\xBF"),
+		      "GBNF class spanning D7FF..E000 rejects UTF-8 encoded surrogate");
+
+		auto g_neg = compile_ok(R"(root ::= [^\x00-\x7F])");
+		CHECK(g_neg != nullptr, "compile GBNF negated ASCII class");
+		CHECK(!full_match(g_neg, "\x7F"), "negated ASCII rejects 0x7F");
+		CHECK(full_match(g_neg, "\xC2\x80"), "negated ASCII accepts U+0080");
+		CHECK(full_match(g_neg, "\xED\x9F\xBF"), "negated ASCII accepts U+D7FF");
+		CHECK(!full_match(g_neg, "\xED\xA0\x80"), "negated ASCII rejects surrogate U+D800");
+		CHECK(full_match(g_neg, "\xEE\x80\x80"), "negated ASCII accepts U+E000");
+		CHECK(full_match(g_neg, "\xF4\x8F\xBF\xBF"), "negated ASCII accepts U+10FFFF");
+		CHECK(!full_match(g_neg, "\xF4\x90\x80\x80"), "negated ASCII rejects U+110000");
+	}
+
+	std::printf("[PASS] grammar_utf8_helpers_and_boundaries\n");
+}
+
 } /* namespace */
 
 int main()
@@ -372,6 +530,7 @@ int main()
 	test_optional_think_root_wrapper();
 	test_error_cases();
 	test_whitespace_before_quantifier_and_bracket_escapes();
+	test_grammar_utf8_helpers_and_boundaries();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_grammar_gbnf: %d FAILURES\n", g_fails);
 		return 1;

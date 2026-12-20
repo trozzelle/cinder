@@ -830,8 +830,10 @@ void test_bypass_and_budget_guards()
 			head_ad.tensors.push_back(std::move(lt));
 		}
 
-		CHECK(mtl->load_lora_adapter(1u, attn_ad, &err) == 0, err.c_str());
-		CHECK(mtl->load_lora_adapter(2u, head_ad, &err) == 0, err.c_str());
+		auto *mtl_lora = mtl->lora_capability();
+		CHECK(mtl_lora != nullptr, "LoraCapability expected");
+		CHECK(mtl_lora->load_lora_adapter(1u, attn_ad, &err) == 0, err.c_str());
+		CHECK(mtl_lora->load_lora_adapter(2u, head_ad, &err) == 0, err.c_str());
 
 		int32_t tok = 5;
 		CHECK(mtl->embed_tokens(&tok, 1u) == 0, "embed");
@@ -839,24 +841,24 @@ void test_bypass_and_budget_guards()
 
 		/* Non-LmHead LoRA active: HeadScreen still runs! */
 		ActiveLoraBinding b_attn{1u, 1.0f};
-		CHECK(mtl->set_active_loras(&b_attn, 1u) == 0, "activate AttnQ LoRA");
+		CHECK(mtl_lora->set_active_loras(&b_attn, 1u) == 0, "activate AttnQ LoRA");
 		CompactLogitRow row{};
 		CHECK(mtl->final_norm_and_lm_head_topk(1u, true, 16u, &row) == 0,
 		      "AttnQ-only LoRA must not bypass HeadScreen");
 
 		/* Active LmHead LoRA: must bypass with -ENOTSUP! */
 		ActiveLoraBinding b_head{2u, 1.0f};
-		CHECK(mtl->set_active_loras(&b_head, 1u) == 0, "activate LmHead LoRA");
+		CHECK(mtl_lora->set_active_loras(&b_head, 1u) == 0, "activate LmHead LoRA");
 		CHECK(mtl->final_norm_and_lm_head_topk(1u, true, 16u, &row) == -ENOTSUP,
 		      "active LmHead LoRA must bypass HeadScreen with -ENOTSUP");
 
 		/* Deactivating LmHead LoRA restores HeadScreen! */
-		CHECK(mtl->set_active_loras(nullptr, 0u) == 0, "deactivate LoRAs");
+		CHECK(mtl_lora->set_active_loras(nullptr, 0u) == 0, "deactivate LoRAs");
 		CHECK(mtl->final_norm_and_lm_head_topk(1u, true, 16u, &row) == 0,
 		      "deactivating LmHead LoRA must restore HeadScreen");
 
-		mtl->unload_lora_adapter(2u);
-		mtl->unload_lora_adapter(1u);
+		mtl_lora->unload_lora_adapter(2u);
+		mtl_lora->unload_lora_adapter(1u);
 	}
 
 	std::printf("[PASS] head_screen_bypass_and_budget_guards\n");

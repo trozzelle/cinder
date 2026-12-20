@@ -9,12 +9,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
-#include <arm_acle.h>
-#endif
-
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -41,11 +36,7 @@ constexpr uint32_t kWearVersion          = 1u;
 constexpr size_t   kWearBuckets          = 25u;
 constexpr uint32_t kMaxCpxTokenCount     = 16u * 1024u * 1024u;
 constexpr uint64_t kMaxCpxFileBytes      = 64ull * 1024ull * 1024ull * 1024ull;
-constexpr int64_t  kStaleTmpAgeSec       = 300;
-/* macOS read()/write() fail with EINVAL when length > INT_MAX (2 GiB - 1). */
-constexpr size_t   kMaxIoChunkBytes      = size_t{1} << 30; /* 1 GiB */
-
-std::atomic<uint64_t> g_tmp_seq{0u};
+constexpr int64_t kStaleTmpAgeSec = 300;
 
 struct CpxWearBucket {
 	uint64_t hour_epoch = 0u;
@@ -67,25 +58,15 @@ void set_err(std::string *err, const std::string &msg)
 		*err = msg;
 }
 
-#if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
-std::array<uint32_t, 256> build_crc32c_table()
+SnapshotPayloadView to_payload_view(const StateSnapshot &s)
 {
-	std::array<uint32_t, 256> tbl{};
-	for (uint32_t i = 0u; i < 256u; ++i) {
-		uint32_t c = i;
-		for (int k = 0; k < 8; ++k)
-			c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
-		tbl[i] = c;
-	}
-	return tbl;
+	return SnapshotPayloadView{&s.payload, &s.ple_tail_tokens, &s.mtp_boundary_h};
 }
 
-const std::array<uint32_t, 256> &crc32c_table()
+SnapshotPayloadMutView to_payload_mut_view(StateSnapshot &s)
 {
-	static const std::array<uint32_t, 256> kTable = build_crc32c_table();
-	return kTable;
+	return SnapshotPayloadMutView{&s.payload, &s.ple_tail_tokens, &s.mtp_boundary_h};
 }
-#endif
 
 uint32_t compute_header_crc(const CpxFileHeader &hdr, const CpxFileHeaderV2Ext *ext = nullptr)
 {
@@ -175,47 +156,14 @@ int64_t stat_mtime_ns(const struct stat &st)
 	       static_cast<int64_t>(st.st_mtimespec.tv_nsec);
 }
 
-std::string strip_trailing_slashes(std::string p)
-{
-	while (p.size() > 1u && p.back() == '/')
-		p.pop_back();
-	return p;
-}
-
-int read_all_fd(int fd, void *buf, size_t nbytes)
-{
-	auto *dst = static_cast<uint8_t *>(buf);
-	size_t done = 0u;
-	while (done < nbytes) {
-		const size_t chunk = std::min(nbytes - done, kMaxIoChunkBytes);
-		const ssize_t r = ::read(fd, dst + done, chunk);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			return -errno;
-		}
-		if (r == 0)
-			return -EIO;
-		done += static_cast<size_t>(r);
-	}
-	return 0;
-}
-
 uint32_t compute_cpx_body_crc(const std::vector<int32_t> &tokens,
 			      const StateSnapshot &primary,
 			      const StateSnapshot &secondary)
 {
-	uint32_t crc = 0u;
-	crc = crc32c_update(crc, tokens.data(), tokens.size() * sizeof(int32_t));
-	crc = crc32c_update(crc, primary.payload.data(), primary.payload.size());
-	crc = crc32c_update(crc, primary.ple_tail_tokens.data(),
-			    primary.ple_tail_tokens.size() * sizeof(int32_t));
-	crc = crc32c_update(crc, primary.mtp_boundary_h.data(), primary.mtp_boundary_h.size());
-	crc = crc32c_update(crc, secondary.payload.data(), secondary.payload.size());
-	crc = crc32c_update(crc, secondary.ple_tail_tokens.data(),
-			    secondary.ple_tail_tokens.size() * sizeof(int32_t));
-	crc = crc32c_update(crc, secondary.mtp_boundary_h.data(), secondary.mtp_boundary_h.size());
-	return crc;
+	const uint32_t crc = crc32c_update(0u, tokens.data(), tokens.size() * sizeof(int32_t));
+	const SnapshotPayloadView pri_v = to_payload_view(primary);
+	const SnapshotPayloadView sec_v = to_payload_view(secondary);
+	return compute_snapshot_pair_body_crc(crc, pri_v, &sec_v);
 }
 
 int build_cpx_header(const Digest16 &namespace_hash,
@@ -381,23 +329,18 @@ int read_cpx_body_from_fd(int fd,
 	sec.ple_tail_tokens.resize(hdr.sec_ple_tokens);
 	sec.mtp_boundary_h.resize(hdr.sec_mtp_h_bytes);
 
-	int rc = read_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t));
-	if (rc == 0 && !pri.payload.empty())
-		rc = read_all_fd(fd, pri.payload.data(), pri.payload.size());
-	if (rc == 0 && !pri.ple_tail_tokens.empty())
-		rc = read_all_fd(fd, pri.ple_tail_tokens.data(), pri.ple_tail_tokens.size() * sizeof(int32_t));
-	if (rc == 0 && !pri.mtp_boundary_h.empty())
-		rc = read_all_fd(fd, pri.mtp_boundary_h.data(), pri.mtp_boundary_h.size());
-	if (rc == 0 && !sec.payload.empty())
-		rc = read_all_fd(fd, sec.payload.data(), sec.payload.size());
-	if (rc == 0 && !sec.ple_tail_tokens.empty())
-		rc = read_all_fd(fd, sec.ple_tail_tokens.data(), sec.ple_tail_tokens.size() * sizeof(int32_t));
-	if (rc == 0 && !sec.mtp_boundary_h.empty())
-		rc = read_all_fd(fd, sec.mtp_boundary_h.data(), sec.mtp_boundary_h.size());
+	uint32_t body_crc = 0u;
+	int rc = read_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t), nullptr,
+	                     kMaxDiskIoChunkBytes, &body_crc);
+	if (rc == 0) {
+		SnapshotPayloadMutView pri_mv = to_payload_mut_view(pri);
+		SnapshotPayloadMutView sec_mv = to_payload_mut_view(sec);
+		rc = read_snapshot_pair_body(fd, pri_mv, &sec_mv, kMaxDiskIoChunkBytes, nullptr,
+		                             &body_crc);
+	}
 	if (rc != 0)
 		return rc;
 
-	const uint32_t body_crc = compute_cpx_body_crc(tokens, pri, sec);
 	const Digest16 kh = sha256_prefix16(tokens.data(), tokens.size() * sizeof(int32_t));
 	if (body_crc != hdr.body_crc32c || std::memcmp(kh.data(), hdr.key_hash, 16u) != 0)
 		return -EIO;
@@ -413,25 +356,6 @@ uint32_t compute_wear_crc(const CpxWearLedger &w)
 	return crc32c_update(0u, &w, offsetof(CpxWearLedger, crc32c));
 }
 
-int write_all_fd(int fd, const void *buf, size_t nbytes)
-{
-	const auto *src = static_cast<const uint8_t *>(buf);
-	size_t done = 0u;
-	while (done < nbytes) {
-		const size_t chunk = std::min(nbytes - done, kMaxIoChunkBytes);
-		const ssize_t w = ::write(fd, src + done, chunk);
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
-			return -errno;
-		}
-		if (w == 0)
-			return -EIO;
-		done += static_cast<size_t>(w);
-	}
-	return 0;
-}
-
 int write_cpx_to_fd_and_rename(int fd,
 			       const std::string &tmp_path,
 			       const std::string &dst_path,
@@ -441,25 +365,17 @@ int write_cpx_to_fd_and_rename(int fd,
 			       const StateSnapshot &primary,
 			       const StateSnapshot &secondary)
 {
-	int wrc = write_all_fd(fd, &hdr, sizeof(hdr));
+	int wrc = write_all_fd(fd, &hdr, sizeof(hdr), nullptr, kMaxDiskIoChunkBytes);
 	if (wrc == 0 && ext)
-		wrc = write_all_fd(fd, ext, sizeof(*ext));
+		wrc = write_all_fd(fd, ext, sizeof(*ext), nullptr, kMaxDiskIoChunkBytes);
 	if (wrc == 0)
-		wrc = write_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t));
-	if (wrc == 0 && !primary.payload.empty())
-		wrc = write_all_fd(fd, primary.payload.data(), primary.payload.size());
-	if (wrc == 0 && !primary.ple_tail_tokens.empty())
-		wrc = write_all_fd(fd, primary.ple_tail_tokens.data(),
-				   primary.ple_tail_tokens.size() * sizeof(int32_t));
-	if (wrc == 0 && !primary.mtp_boundary_h.empty())
-		wrc = write_all_fd(fd, primary.mtp_boundary_h.data(), primary.mtp_boundary_h.size());
-	if (wrc == 0 && !secondary.payload.empty())
-		wrc = write_all_fd(fd, secondary.payload.data(), secondary.payload.size());
-	if (wrc == 0 && !secondary.ple_tail_tokens.empty())
-		wrc = write_all_fd(fd, secondary.ple_tail_tokens.data(),
-				   secondary.ple_tail_tokens.size() * sizeof(int32_t));
-	if (wrc == 0 && !secondary.mtp_boundary_h.empty())
-		wrc = write_all_fd(fd, secondary.mtp_boundary_h.data(), secondary.mtp_boundary_h.size());
+		wrc = write_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t), nullptr,
+		                   kMaxDiskIoChunkBytes);
+	if (wrc == 0) {
+		const SnapshotPayloadView pri_v = to_payload_view(primary);
+		const SnapshotPayloadView sec_v = to_payload_view(secondary);
+		wrc = write_snapshot_pair_body(fd, pri_v, &sec_v, kMaxDiskIoChunkBytes);
+	}
 	if (::close(fd) != 0 && wrc == 0)
 		wrc = -errno;
 
@@ -473,86 +389,6 @@ int write_cpx_to_fd_and_rename(int fd,
 		return -e;
 	}
 	return 0;
-}
-
-/* Create missing intermediate ancestors (without altering permissions of existing parents). */
-int mkdir_parents(const std::string &path)
-{
-	if (path.empty())
-		return -EINVAL;
-	size_t pos = (path[0] == '/') ? 1u : 0u;
-	while ((pos = path.find('/', pos)) != std::string::npos) {
-		const std::string sub = path.substr(0u, pos);
-		if (!sub.empty()) {
-			if (::mkdir(sub.c_str(), 0700) != 0 && errno != EEXIST)
-				return -errno;
-		}
-		++pos;
-	}
-	return 0;
-}
-
-/* Ensure final directory exists, is not a symlink, is owned by euid, and has mode 0700. */
-int ensure_private_dir(const std::string &path, std::string *err)
-{
-	if (int rc = mkdir_parents(path); rc != 0) {
-		set_err(err, "failed to create parent directory for '" + path + "': " + std::strerror(-rc));
-		return rc;
-	}
-	if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
-		const int e = errno;
-		set_err(err, "failed to create cache directory '" + path + "': " + std::strerror(e));
-		return -e;
-	}
-	struct stat st{};
-	if (::lstat(path.c_str(), &st) != 0) {
-		const int e = errno;
-		set_err(err, "lstat failed on '" + path + "': " + std::strerror(e));
-		return -e;
-	}
-	if (S_ISLNK(st.st_mode)) {
-		set_err(err, "cache directory '" + path + "' must not be a symlink");
-		return -ELOOP;
-	}
-	if (!S_ISDIR(st.st_mode)) {
-		set_err(err, "cache path '" + path + "' is not a directory");
-		return -ENOTDIR;
-	}
-	if (st.st_uid != ::geteuid()) {
-		set_err(err, "cache directory '" + path + "' is not owned by the current user");
-		return -EACCES;
-	}
-	if ((st.st_mode & 0777) != 0700) {
-		if (::chmod(path.c_str(), 0700) != 0) {
-			const int e = errno;
-			set_err(err, "chmod 0700 failed on '" + path + "': " + std::strerror(e));
-			return -e;
-		}
-	}
-	return 0;
-}
-
-/* Open a unique temporary file in `dir` with O_EXCL|O_NOFOLLOW (0600), retrying EEXIST. */
-int open_unique_temp(const std::string &dir,
-		     const char *prefix,
-		     std::string &out_path)
-{
-	const pid_t pid = ::getpid();
-	for (int attempt = 0; attempt < 16; ++attempt) {
-		const uint64_t seq = g_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
-		const std::string cand = dir + "/" + prefix + std::to_string(pid) + "." + std::to_string(seq);
-		const int fd = ::open(cand.c_str(),
-				      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-				      0600);
-		if (fd >= 0) {
-			out_path = cand;
-			return fd;
-		}
-		if (errno == EEXIST)
-			continue;
-		return -errno;
-	}
-	return -EEXIST;
 }
 
 class ScopedGcLock {
@@ -728,33 +564,6 @@ bool matches_store_cpx_metadata(const CpxFileHeader &hdr,
 }
 
 } /* namespace */
-
-uint32_t crc32c_update(uint32_t crc, const void *data, size_t nbytes)
-{
-	if (!data || nbytes == 0u)
-		return crc;
-	const auto *p = static_cast<const uint8_t *>(data);
-	uint32_t c = ~crc;
-
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
-	while (nbytes >= sizeof(uint64_t)) {
-		uint64_t v = 0u;
-		std::memcpy(&v, p, sizeof(v));
-		c = __crc32cd(c, v);
-		p += sizeof(uint64_t);
-		nbytes -= sizeof(uint64_t);
-	}
-	while (nbytes > 0u) {
-		c = __crc32cb(c, *p++);
-		--nbytes;
-	}
-#else
-	const auto &tbl = crc32c_table();
-	for (size_t i = 0u; i < nbytes; ++i)
-		c = tbl[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
-#endif
-	return ~c;
-}
 
 Digest32 sha256_bytes(const void *data, size_t nbytes)
 {

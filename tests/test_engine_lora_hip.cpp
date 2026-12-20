@@ -290,14 +290,14 @@ void test_missing_symbols_validation_and_leak_free_teardown(const std::string &m
 		std::string err;
 		const int allocs_before = st()->active_allocs;
 		st()->fail_get_fn_index = st()->get_fn_calls;
-		CHECK_EQ(hip->load_lora_adapter(1u, ad, &err), -ENOTSUP);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad, &err), -ENOTSUP);
 		CHECK(!err.empty());
 		CHECK_EQ(st()->active_allocs, allocs_before);
 
 		/* Missing lora_project_b_add_f16 -> -ENOTSUP, zero allocs */
 		err.clear();
 		st()->fail_get_fn_index = st()->get_fn_calls + 1;
-		CHECK_EQ(hip->load_lora_adapter(1u, ad, &err), -ENOTSUP);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad, &err), -ENOTSUP);
 		CHECK(!err.empty());
 		CHECK_EQ(st()->active_allocs, allocs_before);
 
@@ -318,7 +318,7 @@ void test_missing_symbols_validation_and_leak_free_teardown(const std::string &m
 
 		const int malloc_before = st()->malloc_count;
 		const size_t h2d_before = st()->h2d_memcpy_bytes;
-		CHECK_EQ(hip->load_lora_adapter(1u, multi, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, multi, &err), 0);
 		/* 3 owned targets * 2 matrices (A + B) = 6 device buffers */
 		CHECK_EQ(st()->malloc_count - malloc_before, 6);
 		CHECK_EQ(st()->active_allocs - allocs_before, 6);
@@ -331,48 +331,48 @@ void test_missing_symbols_validation_and_leak_free_teardown(const std::string &m
 		LoraAdapter bad_in;
 		bad_in.tensors.push_back(
 			make_lora_tensor("blk.0.attn_q.weight", 16u, 32u, 4u, 1.0f));
-		CHECK_EQ(hip->load_lora_adapter(2u, bad_in, &err), -EINVAL);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, bad_in, &err), -EINVAL);
 		CHECK_EQ(st()->active_allocs - allocs_before, 6);
 
 		LoraAdapter bad_out;
 		bad_out.tensors.push_back(
 			make_lora_tensor("blk.0.attn_q.weight", 32u, 48u, 4u, 1.0f));
-		CHECK_EQ(hip->load_lora_adapter(2u, bad_out, &err), -EINVAL);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, bad_out, &err), -EINVAL);
 		CHECK_EQ(st()->active_allocs - allocs_before, 6);
 
 		LoraAdapter bad_kvb;
 		bad_kvb.tensors.push_back(
 			make_lora_tensor("blk.0.attn_kv_b.weight", 32u, 32u, 4u, 1.0f));
-		CHECK_EQ(hip->load_lora_adapter(2u, bad_kvb, &err), -EINVAL);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, bad_kvb, &err), -EINVAL);
 		CHECK_EQ(st()->active_allocs - allocs_before, 6);
 
 		/* Mid-upload OOM rollback (1st alloc succeeds, 2nd fails -> zero leaks) */
 		st()->fail_malloc_after = 1;
-		CHECK_EQ(hip->load_lora_adapter(2u, ad, &err), -ENOMEM);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, ad, &err), -ENOMEM);
 		st()->fail_malloc_after = -1;
 		CHECK_EQ(st()->active_allocs - allocs_before, 6);
 		CHECK_EQ(st()->free_while_async_pending, 0);
 
 		/* set_active_loras validation */
 		const ActiveLoraBinding bad_id{99u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&bad_id, 1u), -ENOENT);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&bad_id, 1u), -ENOENT);
 		const ActiveLoraBinding bad_scale{1u, std::numeric_limits<float>::infinity()};
-		CHECK_EQ(hip->set_active_loras(&bad_scale, 1u), -EINVAL);
-		CHECK_EQ(hip->set_active_loras(nullptr, 1u), -EINVAL);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&bad_scale, 1u), -EINVAL);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(nullptr, 1u), -EINVAL);
 
 		/* Reloading existing adapter ID replaces old buffers cleanly */
-		CHECK_EQ(hip->load_lora_adapter(1u, ad, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad, &err), 0);
 		CHECK_EQ(st()->active_allocs - allocs_before, 2);
 		CHECK_EQ(st()->free_while_async_pending, 0);
 
 		/* Unload frees adapter buffers (leaving reusable lora_tmp_dev_ until teardown) */
 		const ActiveLoraBinding b1{1u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&b1, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b1, 1u), 0);
 		const int allocs_while_active = st()->active_allocs;
-		hip->unload_lora_adapter(1u);
+		hip->lora_capability()->unload_lora_adapter(1u);
 		CHECK_EQ(allocs_while_active - st()->active_allocs, 2);
 		CHECK_EQ(st()->free_while_async_pending, 0);
-		CHECK_EQ(hip->set_active_loras(&b1, 1u), -ENOENT);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b1, 1u), -ENOENT);
 	}
 	CHECK_EQ(st()->active_allocs, 0);
 	CHECK_EQ(st()->host_malloc_count, st()->host_free_count);
@@ -413,11 +413,11 @@ void test_prefill_decode_dispatch_stacked_and_fused(const std::string &mock_path
 		ad2.tensors.push_back(make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 10u, 0.5f));
 
 		std::string err;
-		CHECK_EQ(hip->load_lora_adapter(1u, ad1, &err), 0);
-		CHECK_EQ(hip->load_lora_adapter(2u, ad2, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad1, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, ad2, &err), 0);
 
 		/* Empty active set: zero LoRA launches */
-		CHECK_EQ(hip->set_active_loras(nullptr, 0u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(nullptr, 0u), 0);
 		const int32_t prefill[4] = {1, 2, 3, 4};
 		std::vector<float> logits(32u);
 		clear_logs();
@@ -429,7 +429,7 @@ void test_prefill_decode_dispatch_stacked_and_fused(const std::string &mock_path
 
 		/* Activate stacked adapters (ad1 @ 0.8 -> eff, ad2 @ 1.5 -> eff, plus zero-scale ad) */
 		const ActiveLoraBinding stack[2] = {{1u, 0.8f}, {2u, 1.5f}};
-		CHECK_EQ(hip->set_active_loras(stack, 2u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(stack, 2u), 0);
 
 		clear_logs();
 		CHECK_EQ(hip->embed_tokens(prefill, 4u), 0);
@@ -487,7 +487,7 @@ void test_prefill_decode_dispatch_stacked_and_fused(const std::string &mock_path
 		CHECK_EQ(count_launches_named("lora_project_b_add_f16"), 5);
 
 		/* Deactivate restores zero-overhead fast path */
-		CHECK_EQ(hip->set_active_loras(nullptr, 0u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(nullptr, 0u), 0);
 		clear_logs();
 		CHECK_EQ(hip->embed_tokens(&dec, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 5u, 1u), 0);
@@ -527,9 +527,9 @@ void test_prefill_decode_dispatch_stacked_and_fused(const std::string &mock_path
 			make_lora_tensor("blk.0.ffn_up.weight", 32u, 64u, 4u, 1.0f));
 
 		std::string err;
-		CHECK_EQ(hip->load_lora_adapter(1u, fused_ad, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, fused_ad, &err), 0);
 		const ActiveLoraBinding b{1u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&b, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b, 1u), 0);
 
 		const int32_t toks[2] = {1, 2};
 		clear_logs();
@@ -609,7 +609,7 @@ void test_hip_graph_invalidation_on_adapter_switch(const std::string &mock_path,
 		CHECK_EQ(count_graph_nodes_named("lora_project_a_f16"), 0);
 
 		/* Step 1 (no LoRA): replays graph 1; identical empty binding keeps graph intact */
-		CHECK_EQ(hip->set_active_loras(nullptr, 0u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(nullptr, 0u), 0);
 		CHECK_EQ(st()->live_graph_execs, 1);
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 1u, 1u), 0);
@@ -620,12 +620,12 @@ void test_hip_graph_invalidation_on_adapter_switch(const std::string &mock_path,
 		LoraAdapter ad;
 		ad.tensors.push_back(make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 4u, 1.5f));
 		std::string err;
-		CHECK_EQ(hip->load_lora_adapter(1u, ad, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad, &err), 0);
 		CHECK_EQ(st()->live_graph_execs, 0);
 
 		/* Activate adapter at scale 0.8, capture graph 2 with LoRA nodes */
 		const ActiveLoraBinding b1{1u, 0.8f};
-		CHECK_EQ(hip->set_active_loras(&b1, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b1, 1u), 0);
 		clear_logs();
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 2u, 1u), 0);
@@ -636,7 +636,7 @@ void test_hip_graph_invalidation_on_adapter_switch(const std::string &mock_path,
 		CHECK_EQ(count_graph_nodes_named("lora_project_b_add_f16"), 1);
 
 		/* Repeating identical set_active_loras keeps graph 2 and replays it */
-		CHECK_EQ(hip->set_active_loras(&b1, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b1, 1u), 0);
 		CHECK_EQ(st()->live_graph_execs, 1);
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 3u, 1u), 0);
@@ -645,7 +645,7 @@ void test_hip_graph_invalidation_on_adapter_switch(const std::string &mock_path,
 
 		/* Changing scale invalidates graph 2 and captures graph 3 with new scale */
 		const ActiveLoraBinding b2{1u, 0.5f};
-		CHECK_EQ(hip->set_active_loras(&b2, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b2, 1u), 0);
 		CHECK_EQ(st()->live_graph_execs, 0);
 		clear_logs();
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
@@ -667,7 +667,7 @@ void test_hip_graph_invalidation_on_adapter_switch(const std::string &mock_path,
 		CHECK(found_scaled_node);
 
 		/* Unloading invalidates graph 3 and restores clean non-LoRA graph capture */
-		hip->unload_lora_adapter(1u);
+		hip->lora_capability()->unload_lora_adapter(1u);
 		CHECK_EQ(st()->live_graph_execs, 0);
 		clear_logs();
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
@@ -715,8 +715,8 @@ void test_head_screen_bypass_when_lm_head_lora_active(const std::string &mock_pa
 			make_lora_tensor("output.weight", 128u, 256u, 4u, 1.0f));
 
 		std::string err;
-		CHECK_EQ(hip->load_lora_adapter(1u, layer_only, &err), 0);
-		CHECK_EQ(hip->load_lora_adapter(2u, with_lm_head, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, layer_only, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, with_lm_head, &err), 0);
 
 		const int32_t tok = 3;
 		CompactLogitRow row{};
@@ -730,7 +730,7 @@ void test_head_screen_bypass_when_lm_head_lora_active(const std::string &mock_pa
 
 		/* 2. Non-LmHead LoRA: HeadScreen still runs normally */
 		const ActiveLoraBinding b_layer{1u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&b_layer, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b_layer, 1u), 0);
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 1u, 1u), 0);
 		clear_logs();
@@ -739,7 +739,7 @@ void test_head_screen_bypass_when_lm_head_lora_active(const std::string &mock_pa
 
 		/* 3. LmHead LoRA active: HeadScreen is bypassed (-ENOTSUP) and dense lm_head runs LoRA */
 		const ActiveLoraBinding b_head{2u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&b_head, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b_head, 1u), 0);
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 2u, 1u), 0);
 		clear_logs();
@@ -753,7 +753,7 @@ void test_head_screen_bypass_when_lm_head_lora_active(const std::string &mock_pa
 		CHECK_EQ(count_launches_named("lora_project_b_add_f16"), 1);
 
 		/* 4. Deactivating LmHead LoRA restores HeadScreen without rebuilding index */
-		CHECK_EQ(hip->set_active_loras(nullptr, 0u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(nullptr, 0u), 0);
 		clear_logs();
 		CHECK_EQ(hip->final_norm_and_lm_head_topk(1u, true, 4u, &row), 0);
 		CHECK_EQ(count_launches_named("head_screen_4b"), 1);
@@ -836,10 +836,10 @@ void test_direct_q_mla_attn_q(const std::string &mock_path, const std::string &h
 		LoraAdapter ad;
 		ad.tensors.push_back(make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 4u, 1.25f));
 		std::string err;
-		CHECK_EQ(hip->load_lora_adapter(1u, ad, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad, &err), 0);
 
 		const ActiveLoraBinding b{1u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&b, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b, 1u), 0);
 
 		const int32_t tok = 2;
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
@@ -978,7 +978,7 @@ void test_bidirectional_split_wqkv(const std::string &mock_path, const std::stri
 		bad_shape.tensors.push_back(
 			make_lora_tensor("blk.0.attn_qkv.weight", 32u, 64u, 4u, 1.0f));
 		const int allocs_before = st()->active_allocs;
-		CHECK_EQ(hip->load_lora_adapter(1u, bad_shape, &err), -EINVAL);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, bad_shape, &err), -EINVAL);
 		CHECK_EQ(st()->active_allocs, allocs_before);
 
 		/* Mid-upload OOM on the 2nd split target rolls back all device allocations */
@@ -986,14 +986,14 @@ void test_bidirectional_split_wqkv(const std::string &mock_path, const std::stri
 		good.tensors.push_back(
 			make_lora_tensor("blk.0.attn_qkv.weight", 32u, 96u, 4u, 1.5f));
 		st()->fail_malloc_after = 3; /* Q A+B succeed, K A succeeds, K B fails */
-		CHECK_EQ(hip->load_lora_adapter(1u, good, &err), -ENOMEM);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, good, &err), -ENOMEM);
 		st()->fail_malloc_after = -1;
 		CHECK_EQ(st()->active_allocs, allocs_before);
 
 		/* Successful split Wqkv load dispatches 3 LoRA residuals with out_offset = 0 */
-		CHECK_EQ(hip->load_lora_adapter(1u, good, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, good, &err), 0);
 		const ActiveLoraBinding b{1u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&b, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b, 1u), 0);
 
 		const int32_t toks[2] = {1, 2};
 		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
@@ -1055,11 +1055,11 @@ void test_scratch_growth_oom_rollback_and_graph_safety(const std::string &mock_p
 			make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 16u, 2.0f));
 
 		std::string err;
-		CHECK_EQ(hip->load_lora_adapter(1u, ad_r4, &err), 0);
-		CHECK_EQ(hip->load_lora_adapter(2u, ad_r8, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad_r4, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, ad_r8, &err), 0);
 
 		const ActiveLoraBinding b_r4{1u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&b_r4, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b_r4, 1u), 0);
 
 		int32_t tok = 1;
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
@@ -1072,13 +1072,13 @@ void test_scratch_growth_oom_rollback_and_graph_safety(const std::string &mock_p
 		const int allocs_with_r4 = st()->active_allocs;
 		const ActiveLoraBinding b_r8{2u, 1.0f};
 		st()->fail_malloc_after = 0;
-		CHECK_EQ(hip->set_active_loras(&b_r8, 1u), -ENOMEM);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b_r8, 1u), -ENOMEM);
 		st()->fail_malloc_after = -1;
 		CHECK_EQ(st()->active_allocs, allocs_with_r4);
 
 		/* Rolled-back adapter 1 remains capture-safe on scale change */
 		const ActiveLoraBinding b_r4_scaled{1u, 0.5f};
-		CHECK_EQ(hip->set_active_loras(&b_r4_scaled, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b_r4_scaled, 1u), 0);
 		clear_logs();
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 1u, 1u), 0);
@@ -1089,13 +1089,13 @@ void test_scratch_growth_oom_rollback_and_graph_safety(const std::string &mock_p
 		/* 2. OOM growing scratch during active reload preserves old adapter & scratch */
 		const int allocs_before_reload = st()->active_allocs;
 		st()->fail_malloc_after = 2; /* A + B upload succeed, scratch realloc fails */
-		CHECK_EQ(hip->load_lora_adapter(1u, ad_r16, &err), -ENOMEM);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad_r16, &err), -ENOMEM);
 		st()->fail_malloc_after = -1;
 		CHECK_EQ(st()->active_allocs, allocs_before_reload);
 
 		/* Old adapter 1 (rank 4, scale 1.5 * 0.5 = 0.75) still runs capture-safely */
 		const ActiveLoraBinding b_r4_recheck{1u, 0.25f};
-		CHECK_EQ(hip->set_active_loras(&b_r4_recheck, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b_r4_recheck, 1u), 0);
 		clear_logs();
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 2u, 1u), 0);
@@ -1116,7 +1116,7 @@ void test_scratch_growth_oom_rollback_and_graph_safety(const std::string &mock_p
 		CHECK(saw_r4_old);
 
 		/* 3. Subsequent successful growth to rank 8 updates scratch without token-buf teardown */
-		CHECK_EQ(hip->set_active_loras(&b_r8, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b_r8, 1u), 0);
 		clear_logs();
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
 		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 3u, 1u), 0);
@@ -1158,15 +1158,15 @@ void test_embed_only_shard_lora_noop(const std::string &mock_path, const std::st
 
 		std::string err;
 		const int allocs_before = st()->active_allocs;
-		CHECK_EQ(hip->load_lora_adapter(1u, ad, &err), 0);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad, &err), 0);
 		CHECK_EQ(st()->active_allocs, allocs_before);
 
 		const ActiveLoraBinding b{1u, 1.0f};
-		CHECK_EQ(hip->set_active_loras(&b, 1u), 0);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&b, 1u), 0);
 		const int32_t tok = 1;
 		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
-		hip->unload_lora_adapter(1u);
-		CHECK_EQ(hip->set_active_loras(nullptr, 0u), 0);
+		hip->lora_capability()->unload_lora_adapter(1u);
+		CHECK_EQ(hip->lora_capability()->set_active_loras(nullptr, 0u), 0);
 	}
 
 	CHECK_EQ(st()->active_allocs, 0);

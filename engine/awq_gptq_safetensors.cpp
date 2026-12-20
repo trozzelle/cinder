@@ -8,7 +8,6 @@
  */
 
 #include "awq_gptq_safetensors.h"
-#include "ggml_dequant.h"
 #include "json.h"
 #include "quant_awq_gptq.h"
 #include "quant_format.h"
@@ -16,7 +15,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
-#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -67,20 +65,6 @@ inline int32_t read_i32_le_unaligned(const uint8_t *p)
 	int32_t v = 0;
 	std::memcpy(&v, p, sizeof(v));
 	return v;
-}
-
-float read_scalar_f32(const uint8_t *p, PlaneDtype dt, size_t idx)
-{
-	if (dt == PlaneDtype::F32) {
-		float v = 0.0f;
-		std::memcpy(&v, p + idx * 4u, 4u);
-		return v;
-	}
-	if (dt == PlaneDtype::F16)
-		return f16_to_f32(read_u16_le(p + idx * 2u));
-	if (dt == PlaneDtype::BF16)
-		return bf16_to_f32(read_u16_le(p + idx * 2u));
-	return 0.0f;
 }
 
 bool awq_gptq_split_suffix(const std::string &name, std::string &stem, std::string &suffix)
@@ -450,17 +434,54 @@ int parse_awq_gptq_config(const JsonValue &config_json, const std::string &dir_p
 
 } /* namespace */
 
-AwqGptqSafetensorsStore::~AwqGptqSafetensorsStore()
+int AwqGptqSafetensorsStore::on_stacked_expert_bundle(const Recipe &stacked_rec,
+                                                      uint32_t expert_idx,
+                                                      std::vector<std::vector<uint8_t>> &scratch,
+                                                      WeightBundle &expert_bundle,
+                                                      std::string *err) const
 {
-	close();
-}
-
-void AwqGptqSafetensorsStore::close()
-{
-	archive_.close();
-	recipes_.clear();
-	recipe_index_.clear();
-	has_vision_ = false;
+	(void)expert_idx;
+	if (stacked_rec.view.format != WeightFormat::AwqGptq ||
+	    !awq_gptq_has_g_idx(stacked_rec.view.bundle.format_flags)) {
+		return 0;
+	}
+	const uint32_t np = stacked_rec.view.bundle.n_planes;
+	const uint32_t gp = awq_gptq_g_idx_plane(stacked_rec.view.bundle.format_flags);
+	if (gp >= np || gp >= kMaxWeightPlanes) {
+		set_err(err, "invalid stacked GPTQ g_idx plane index");
+		return -EINVAL;
+	}
+	if (awq_gptq_has_g_idx(expert_bundle.format_flags)) {
+		if (expert_bundle.n_planes != np) {
+			set_err(err, "unexpected plane count on expert with g_idx");
+			return -EINVAL;
+		}
+		return 0;
+	}
+	if (expert_bundle.n_planes != np - 1u) {
+		set_err(err, "unexpected plane count on expert missing sequential g_idx");
+		return -EINVAL;
+	}
+	const uint32_t K = static_cast<uint32_t>(stacked_rec.view.dims[0]);
+	const uint32_t gs = stacked_rec.view.bundle.group_size;
+	if (gs == 0u) {
+		set_err(err, "invalid group_size for GPTQ g_idx synthesis");
+		return -EINVAL;
+	}
+	if (scratch.size() <= gp)
+		scratch.resize(gp + 1u);
+	scratch[gp].resize(static_cast<size_t>(K) * sizeof(int32_t));
+	for (uint32_t k = 0u; k < K; k++) {
+		const int32_t g = static_cast<int32_t>(k / gs);
+		std::memcpy(scratch[gp].data() + static_cast<size_t>(k) * sizeof(int32_t), &g,
+		            sizeof(g));
+	}
+	expert_bundle.n_planes = np;
+	expert_bundle.format_flags = stacked_rec.view.bundle.format_flags;
+	expert_bundle.planes[gp] = stacked_rec.view.bundle.planes[gp];
+	expert_bundle.planes[gp].data = scratch[gp].data();
+	expert_bundle.planes[gp].nbytes = scratch[gp].size();
+	return 0;
 }
 
 int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
@@ -492,21 +513,13 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 	}
 
-	struct ExpertKey {
-		uint32_t layer;
-		std::string kind;
-		bool operator<(const ExpertKey &o) const
-		{
-			return layer != o.layer ? layer < o.layer : kind < o.kind;
-		}
-	};
-	std::map<ExpertKey, std::map<uint32_t, TensorRecipe>> per_expert_map;
+	std::map<SfExpertKey, std::map<uint32_t, Recipe>> per_expert_map;
 
 	auto build_single_recipe = [&](const std::string &raw_name, const std::string &raw_stem,
 	                               const std::string &raw_suf, bool has_suf,
 	                               const std::string &canon, const SafetensorsRawTensor &rt,
-	                               TensorRecipe &rec) -> int {
-		rec = TensorRecipe{};
+	                               Recipe &rec) -> int {
+		rec = Recipe{};
 		rec.view.name = canon;
 		rec.primary = rt;
 
@@ -757,7 +770,6 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 				flags |= kAwqGptqFlagHasQzeros;
 				if (qcfg.kind == kAwqGptqKindGptq && !qcfg.gptq_v2)
 					flags |= kAwqGptqFlagZeroPlusOne;
-				rec.qzeros = qz;
 				p_qzeros = WeightPlane{
 					qz.data,
 					qz.nbytes,
@@ -822,7 +834,6 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 				}
 				if (!is_sequential) {
 					flags |= kAwqGptqFlagHasGIdx;
-					rec.g_idx = gi;
 					p_gidx = WeightPlane{
 						gi.data,
 						gi.nbytes,
@@ -842,8 +853,7 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 				return -EINVAL;
 			}
 
-			rec.transform = TransformKind::AwqGptq;
-			rec.scales = sc;
+			rec.is_custom = true;
 
 			rec.view.format = WeightFormat::AwqGptq;
 			rec.view.type = GgmlType::Unknown;
@@ -897,164 +907,16 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			return 0;
 		}
 
-		/* Case 2: Special unquantized 1D/SSM/conv1d transforms (Qwen3.5+ / Gemma) */
-		if (ends_with(canon, ".ssm_a")) {
-			if (!plane_dtype_is_float(rt.dtype)) {
-				set_err(err, "non-float ssm_a dtype on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			if (rt.shape.size() != 1u) {
-				set_err(err, "unexpected ssm_a rank on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			uint64_t nb = 0u;
-			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, "ssm_a byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform = TransformKind::NegExpF32;
-			rec.view.format = WeightFormat::GgmlBlock;
-			rec.view.type = GgmlType::F32;
-			rec.view.ndims = 1u;
-			rec.view.dims[0] = rt.shape[0];
-			rec.view.nbytes = static_cast<size_t>(nb);
-			rec.view.data = rt.data;
-			return 0;
-		}
-		if (ends_with(canon, ".ssm_conv1d.weight") ||
-		    ends_with(canon, ".shortconv.conv.weight")) {
-			if (!plane_dtype_is_float(rt.dtype)) {
-				set_err(err, "non-float ssm_conv1d dtype on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			if (rt.shape.size() < 2u || rt.shape.size() > 3u) {
-				set_err(err, "unexpected ssm_conv1d shape on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			const uint64_t C = rt.shape[0];
-			uint64_t K = 0u;
-			if (rt.shape.size() == 3u) {
-				if (rt.shape[1] == 1u)
-					K = rt.shape[2];
-				else if (rt.shape[2] == 1u)
-					K = rt.shape[1];
-				else {
-					set_err(err, "3D ssm_conv1d weight must have a singleton "
-					             "dim on '" +
-					                     raw_name + "'");
-					return -EINVAL;
-				}
-			} else {
-				K = rt.shape[1];
-			}
-			uint64_t elems = 0u, nb = 0u;
-			if (!checked_mul_u64(C, K, elems) || !checked_mul_u64(elems, 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, "ssm_conv1d byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform = TransformKind::CastF32;
-			rec.view.format = WeightFormat::GgmlBlock;
-			rec.view.type = GgmlType::F32;
-			rec.view.ndims = 2u;
-			rec.view.dims[0] = K;
-			rec.view.dims[1] = C;
-			rec.view.nbytes = static_cast<size_t>(nb);
-			rec.view.data = rt.data;
-			return 0;
-		}
-		if (hf_is_zero_centered_norm(cfg.arch, canon)) {
-			if (!plane_dtype_is_float(rt.dtype)) {
-				set_err(err, "non-float RMSNorm dtype on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			if (rt.shape.size() != 1u) {
-				set_err(err, "unexpected RMSNorm rank on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			uint64_t nb = 0u;
-			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err, "RMSNorm byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform = TransformKind::NormAddOneF32;
-			rec.view.format = WeightFormat::GgmlBlock;
-			rec.view.type = GgmlType::F32;
-			rec.view.ndims = 1u;
-			rec.view.dims[0] = rt.shape[0];
-			rec.view.nbytes = static_cast<size_t>(nb);
-			rec.view.data = rt.data;
-			return 0;
-		}
-		if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight") ||
-		    ends_with(canon, ".ssm_d") || ends_with(canon, ".ssm_conv1d.bias") ||
-		    ends_with(canon, ".shortconv.conv.bias")) {
-			if (!plane_dtype_is_float(rt.dtype)) {
-				set_err(err, "non-float 1D SSM tensor dtype on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			if (rt.shape.size() != 1u) {
-				set_err(err, "unexpected 1D SSM tensor rank on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			uint64_t nb = 0u;
-			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
-			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-				set_err(err,
-				        "1D SSM tensor byte size overflow on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			rec.transform = TransformKind::CastF32;
-			rec.view.format = WeightFormat::GgmlBlock;
-			rec.view.type = GgmlType::F32;
-			rec.view.ndims = 1u;
-			rec.view.dims[0] = rt.shape[0];
-			rec.view.nbytes = static_cast<size_t>(nb);
-			rec.view.data = rt.data;
-			return 0;
-		}
-
-		/* Case 3: Direct unquantized tensor (F32 / F16 / BF16) */
-		GgmlType gt = GgmlType::Unknown;
-		if (rt.dtype == PlaneDtype::F32)
-			gt = GgmlType::F32;
-		else if (rt.dtype == PlaneDtype::F16)
-			gt = GgmlType::F16;
-		else if (rt.dtype == PlaneDtype::BF16)
-			gt = GgmlType::BF16;
-		else {
-			set_err(err, "unsupported unquantized dtype on '" + raw_name + "'");
-			return -ENOTSUP;
-		}
-
-		rec.transform = TransformKind::Direct;
-		rec.view.format = WeightFormat::GgmlBlock;
-		rec.view.type = gt;
-		if (canon == "vision.patch_embed.weight" && rt.shape.size() > 2u) {
-			uint64_t in_flat = 1u;
-			for (size_t i = 1u; i < rt.shape.size(); i++)
-				in_flat *= rt.shape[i];
-			rec.view.ndims = 2u;
-			rec.view.dims[0] = in_flat;
-			rec.view.dims[1] = rt.shape[0];
-		} else if (canon == "vision.pos_embed.weight" && rt.shape.size() == 3u) {
-			rec.view.ndims = 2u;
-			rec.view.dims[0] = rt.shape[2];
-			rec.view.dims[1] = rt.shape[0] * rt.shape[1];
-		} else if (rt.shape.empty() && rt.nbytes > 0u) {
-			rec.view.ndims = 1u;
-			rec.view.dims[0] = 1u;
-		} else {
-			rec.view.ndims =
-				static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
-			for (uint32_t i = 0u; i < rec.view.ndims; i++)
-				rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
-		}
-		rec.view.data = rt.data;
-		rec.view.nbytes = rt.nbytes;
-		rec.view.bundle = weight_bundle_from_tensor_view(rec.view);
+		/* Case 2 & 3: Common transforms (Qwen3.5+ / Mamba-2 / ShortConv) and Direct unquantized tensors */
+		SfCommonTransform common_kind = SfCommonTransform::Direct;
+		TensorView tv{};
+		const int crc =
+			sf_classify_common_unquantized_tensor(cfg, canon, rt, common_kind, tv, err);
+		if (crc != 0)
+			return crc;
+		rec.is_custom = false;
+		rec.common = common_kind;
+		rec.view = std::move(tv);
 		return 0;
 	};
 
@@ -1085,14 +947,14 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			continue;
 		}
 
-		TensorRecipe rec;
+		Recipe rec;
 		int rc = build_single_recipe(raw_name, raw_stem, raw_suf, has_suf, canon,
 		                             raw_tensors.at(raw_name), rec);
 		if (rc != 0)
 			return rc;
 
 		if (exp_idx >= 0) {
-			auto &emap = per_expert_map[ExpertKey{exp_layer, exp_kind}];
+			auto &emap = per_expert_map[SfExpertKey{exp_layer, exp_kind}];
 			const uint32_t eidx = static_cast<uint32_t>(exp_idx);
 			if (emap.count(eidx) != 0u) {
 				set_err(err, "duplicate expert index " + std::to_string(eidx) +
@@ -1102,26 +964,22 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 			emap.emplace(eidx, std::move(rec));
 		} else {
-			if (recipe_index_.count(canon) != 0u) {
-				set_err(err, "duplicate canonical tensor '" + canon + "' (raw '" +
-				                     raw_name + "')");
-				return -EINVAL;
-			}
-			recipe_index_[canon] = recipes_.size();
-			recipes_.push_back(std::move(rec));
+			rc = add_recipe(std::move(rec), err);
+			if (rc != 0)
+				return rc;
 		}
 	}
 
 	/* Assemble stacked 3D MoE tensors for checkpoints storing experts.{e}.* separately */
 	for (auto &ekv : per_expert_map) {
-		const ExpertKey &ek = ekv.first;
+		const SfExpertKey &ek = ekv.first;
 		const auto &emap = ekv.second;
 		if (emap.empty())
 			continue;
 		const uint32_t E = static_cast<uint32_t>(emap.size());
-		const TensorRecipe &first = emap.begin()->second;
+		const Recipe &first = emap.begin()->second;
 		const std::string canon =
-			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.kind + "_exps.weight";
+			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.base_name + "_exps.weight";
 		if (recipe_index_.count(canon) != 0u) {
 			set_err(err, "conflicting native 3D and per-expert 2D tensors for '" +
 			                     canon + "'");
@@ -1144,7 +1002,7 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 				                     ")");
 				return -EINVAL;
 			}
-			const TensorRecipe &er = it->second;
+			const Recipe &er = it->second;
 			if (er.view.format != first.view.format ||
 			    er.view.type != first.view.type || er.view.ndims != 2u ||
 			    er.view.dims[0] != first.view.dims[0] ||
@@ -1170,8 +1028,9 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 		}
 
-		TensorRecipe stacked;
-		stacked.transform = TransformKind::StackedExperts;
+		Recipe stacked;
+		stacked.is_custom = false;
+		stacked.common = SfCommonTransform::StackedExperts;
 		stacked.view.name = canon;
 		stacked.view.format = first.view.format;
 		stacked.view.type = first.view.type;
@@ -1277,13 +1136,14 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 		for (uint32_t e = 0u; e < E; e++)
 			stacked.expert_recipes.push_back(emap.at(e));
 
-		recipe_index_[canon] = recipes_.size();
-		recipes_.push_back(std::move(stacked));
+		const int add_rc = add_recipe(std::move(stacked), err);
+		if (add_rc != 0)
+			return add_rc;
 	}
 
 	/* Fill in inferred n_experts if config omitted it but experts were stacked */
 	if (cfg.n_experts == 0u) {
-		for (const TensorRecipe &rec : recipes_) {
+		for (const Recipe &rec : recipes_) {
 			if (rec.view.ndims == 3u &&
 			    (ends_with(rec.view.name, ".ffn_gate_exps.weight") ||
 			     ends_with(rec.view.name, ".ffn_gate_up_exps.weight"))) {
@@ -1296,361 +1156,6 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 	hf_reconcile_model_config([&](const std::string &name) { return find_tensor(name); }, cfg);
 
 	return 0;
-}
-
-int AwqGptqSafetensorsStore::open(const std::string &path, std::string *err)
-{
-	close();
-	int rc = archive_.open(path, err);
-	if (rc != 0)
-		return rc;
-	rc = build_canonical_recipes(err);
-	if (rc != 0) {
-		close();
-		return rc;
-	}
-	return 0;
-}
-
-const TensorView *AwqGptqSafetensorsStore::find_tensor(const std::string &name) const
-{
-	auto it = recipe_index_.find(name);
-	return it == recipe_index_.end() ? nullptr : &recipes_[it->second].view;
-}
-
-void AwqGptqSafetensorsStore::for_each_tensor(
-	const std::function<void(const std::string &, const TensorView &)> &fn) const
-{
-	if (!fn)
-		return;
-	for (const TensorRecipe &rec : recipes_)
-		fn(rec.view.name, rec.view);
-}
-
-void AwqGptqSafetensorsStore::for_each_fingerprint_source(
-	const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const
-{
-	archive_.for_each_fingerprint_source(fn);
-}
-
-int AwqGptqSafetensorsStore::parse_model_config(ModelConfig &out, std::string *err) const
-{
-	if (!archive_.is_open()) {
-		set_err(err, "AwqGptqSafetensorsStore is not open");
-		return -EINVAL;
-	}
-	out = archive_.config();
-	return 0;
-}
-
-int AwqGptqSafetensorsStore::parse_vision_config(VisionConfig &out, std::string *err) const
-{
-	if (!archive_.is_open()) {
-		set_err(err, "AwqGptqSafetensorsStore is not open");
-		return -EINVAL;
-	}
-	if (!has_vision_) {
-		set_err(err, "checkpoint contains no vision weights");
-		return -ENOTSUP;
-	}
-	return hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
-}
-
-int AwqGptqSafetensorsStore::load_tokenizer(Tokenizer &tok, std::string *err) const
-{
-	return archive_.load_tokenizer(tok, err);
-}
-
-int AwqGptqSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
-                                                std::vector<uint8_t> &scratch,
-                                                const uint8_t **out_ptr, size_t *out_nbytes,
-                                                std::string *err) const
-{
-	if (!out_ptr || !out_nbytes)
-		return -EINVAL;
-
-	switch (rec.transform) {
-	case TransformKind::Direct:
-		*out_ptr = rec.primary.data;
-		*out_nbytes = rec.primary.nbytes;
-		return 0;
-
-	case TransformKind::AwqGptq:
-		set_err(err, "AwqGptq tensor '" + rec.view.name +
-		                     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-
-	case TransformKind::NormAddOneF32:
-	case TransformKind::NegExpF32:
-	case TransformKind::CastF32: {
-		const size_t n = rec.view.nbytes / 4u;
-		scratch.resize(rec.view.nbytes);
-		float *dst = reinterpret_cast<float *>(scratch.data());
-		for (size_t i = 0u; i < n; i++) {
-			float v = read_scalar_f32(rec.primary.data, rec.primary.dtype, i);
-			if (rec.transform == TransformKind::NormAddOneF32)
-				v = 1.0f + v;
-			else if (rec.transform == TransformKind::NegExpF32)
-				v = -std::exp(v);
-			dst[i] = v;
-		}
-		*out_ptr = scratch.data();
-		*out_nbytes = scratch.size();
-		return 0;
-	}
-
-	case TransformKind::StackedExperts: {
-		if (rec.view.format == WeightFormat::AwqGptq || rec.view.bundle.n_planes > 1u) {
-			set_err(err, "AwqGptq tensor '" + rec.view.name +
-			                     "' requires materialize_bundle() (no 1D repacking)");
-			return -ENOTSUP;
-		}
-		scratch.clear();
-		scratch.reserve(rec.view.nbytes);
-		std::vector<uint8_t> one_scratch;
-		for (const TensorRecipe &er : rec.expert_recipes) {
-			const uint8_t *ep = nullptr;
-			size_t en = 0u;
-			int rc = materialize_recipe(er, one_scratch, &ep, &en, err);
-			if (rc != 0)
-				return rc;
-			scratch.insert(scratch.end(), ep, ep + en);
-		}
-		*out_ptr = scratch.data();
-		*out_nbytes = scratch.size();
-		return 0;
-	}
-	}
-	return -EINVAL;
-}
-
-int AwqGptqSafetensorsStore::materialize_recipe_bundle(
-	const TensorRecipe &rec, std::vector<std::vector<uint8_t>> &plane_scratch,
-	WeightBundle &out, std::string *err) const
-{
-	plane_scratch.clear();
-	switch (rec.transform) {
-	case TransformKind::Direct:
-		out = rec.view.bundle;
-		if (out.n_planes == 0u)
-			out = weight_bundle_from_tensor_view(rec.view);
-		return 0;
-
-	case TransformKind::AwqGptq:
-		/* Zero-copy: all 2-4 planes point directly into mmap'd safetensors shards. */
-		out = rec.view.bundle;
-		return (out.n_planes >= 2u && out.n_planes <= kMaxWeightPlanes) ? 0 : -EINVAL;
-
-	case TransformKind::NormAddOneF32:
-	case TransformKind::NegExpF32:
-	case TransformKind::CastF32: {
-		std::vector<uint8_t> sc;
-		const uint8_t *ptr = nullptr;
-		size_t nbytes = 0u;
-		int rc = materialize_recipe(rec, sc, &ptr, &nbytes, err);
-		if (rc != 0)
-			return rc;
-		plane_scratch.push_back(std::move(sc));
-		TensorView mv = rec.view;
-		mv.data = plane_scratch[0].data();
-		mv.nbytes = nbytes;
-		mv.bundle = WeightBundle{};
-		out = weight_bundle_from_tensor_view(mv);
-		if (out.n_planes == 0u) {
-			out.format = WeightFormat::GgmlBlock;
-			out.ggml_type = mv.type;
-			out.materialized = (mv.data != nullptr);
-			out.n_planes = 1u;
-			out.planes[0].data = mv.data;
-			out.planes[0].nbytes = mv.nbytes;
-			out.planes[0].dtype = PlaneDtype::RawBlock;
-		}
-		return 0;
-	}
-
-	case TransformKind::StackedExperts: {
-		if (rec.expert_recipes.empty())
-			return -EINVAL;
-		const uint32_t np = rec.view.bundle.n_planes;
-		if (np == 0u || np > kMaxWeightPlanes)
-			return -EINVAL;
-		const bool stacked_has_gidx = (rec.view.format == WeightFormat::AwqGptq) &&
-		                              awq_gptq_has_g_idx(rec.view.bundle.format_flags);
-		const uint32_t gp = stacked_has_gidx
-		                            ? awq_gptq_g_idx_plane(rec.view.bundle.format_flags)
-		                            : kMaxWeightPlanes;
-		const uint32_t base_np = stacked_has_gidx ? (np - 1u) : np;
-
-		plane_scratch.resize(np);
-		for (uint32_t p = 0u; p < np; p++)
-			plane_scratch[p].reserve(rec.view.bundle.planes[p].nbytes);
-
-		std::vector<std::vector<uint8_t>> one_scratch;
-		for (const TensorRecipe &er : rec.expert_recipes) {
-			WeightBundle eb{};
-			int rc = materialize_recipe_bundle(er, one_scratch, eb, err);
-			if (rc != 0)
-				return rc;
-			if (eb.n_planes < base_np)
-				return -EINVAL;
-			for (uint32_t p = 0u; p < base_np; p++) {
-				if (!eb.planes[p].data && eb.planes[p].nbytes > 0u)
-					return -EINVAL;
-				if (eb.planes[p].nbytes > 0u) {
-					plane_scratch[p].insert(
-						plane_scratch[p].end(), eb.planes[p].data,
-						eb.planes[p].data + eb.planes[p].nbytes);
-				}
-			}
-			if (stacked_has_gidx) {
-				if (awq_gptq_has_g_idx(eb.format_flags)) {
-					const uint32_t egp = awq_gptq_g_idx_plane(eb.format_flags);
-					if (egp >= eb.n_planes || !eb.planes[egp].data)
-						return -EINVAL;
-					plane_scratch[gp].insert(
-						plane_scratch[gp].end(), eb.planes[egp].data,
-						eb.planes[egp].data + eb.planes[egp].nbytes);
-				} else {
-					/* Expert had sequential g_idx elided; synthesize sequential I32 [K] */
-					const uint32_t K = static_cast<uint32_t>(rec.view.dims[0]);
-					const uint32_t gs = rec.view.bundle.group_size;
-					const size_t off = plane_scratch[gp].size();
-					plane_scratch[gp].resize(off + static_cast<size_t>(K) * 4u);
-					for (uint32_t k = 0u; k < K; k++) {
-						const int32_t g = static_cast<int32_t>(k / gs);
-						std::memcpy(plane_scratch[gp].data() + off +
-						                    static_cast<size_t>(k) * 4u,
-						            &g, sizeof(g));
-					}
-				}
-			}
-		}
-
-		out = rec.view.bundle;
-		out.materialized = true;
-		for (uint32_t p = 0u; p < np; p++) {
-			out.planes[p].data = plane_scratch[p].data();
-			out.planes[p].nbytes = plane_scratch[p].size();
-		}
-		return 0;
-	}
-	}
-	return -EINVAL;
-}
-
-int AwqGptqSafetensorsStore::materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch,
-                                                const uint8_t **out_ptr, size_t *out_nbytes,
-                                                std::string *err) const
-{
-	/* Fail fast before touching/reserving scratch for any multi-plane or AwqGptq tensor. */
-	if (tv.format == WeightFormat::AwqGptq || tv.bundle.n_planes > 1u) {
-		set_err(err, "AwqGptq tensor '" + tv.name +
-		                     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-	}
-	if (!out_ptr || !out_nbytes)
-		return -EINVAL;
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in AwqGptqSafetensorsStore: " + tv.name);
-		return -ENOENT;
-	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.view.format == WeightFormat::AwqGptq || rec.view.bundle.n_planes > 1u) {
-		set_err(err, "AwqGptq tensor '" + rec.view.name +
-		                     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-	}
-	return materialize_recipe(rec, scratch, out_ptr, out_nbytes, err);
-}
-
-int AwqGptqSafetensorsStore::materialize_bundle(const TensorView &tv,
-                                                std::vector<std::vector<uint8_t>> &plane_scratch,
-                                                WeightBundle &out, std::string *err) const
-{
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in AwqGptqSafetensorsStore: " + tv.name);
-		return -ENOENT;
-	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.transform == TransformKind::AwqGptq ||
-	    rec.transform == TransformKind::StackedExperts) {
-		return materialize_recipe_bundle(rec, plane_scratch, out, err);
-	}
-	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
-}
-
-int AwqGptqSafetensorsStore::materialize_expert_slice(
-	const TensorView &tv, uint32_t expert_id, std::vector<std::vector<uint8_t>> &plane_scratch,
-	WeightBundle &out, std::string *err) const
-{
-	plane_scratch.clear();
-	out = WeightBundle{};
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in AwqGptqSafetensorsStore: " + tv.name);
-		return -ENOENT;
-	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.transform == TransformKind::StackedExperts) {
-		if (expert_id >= rec.expert_recipes.size()) {
-			set_err(err,
-			        "expert_id out of range in AwqGptqSafetensorsStore: " + tv.name);
-			return -EINVAL;
-		}
-		const uint32_t np = rec.view.bundle.n_planes;
-		if (np == 0u || np > kMaxWeightPlanes)
-			return -EINVAL;
-		const bool stacked_has_gidx = (rec.view.format == WeightFormat::AwqGptq) &&
-		                              awq_gptq_has_g_idx(rec.view.bundle.format_flags);
-		const uint32_t gp = stacked_has_gidx
-		                            ? awq_gptq_g_idx_plane(rec.view.bundle.format_flags)
-		                            : kMaxWeightPlanes;
-		const uint32_t base_np = stacked_has_gidx ? (np - 1u) : np;
-
-		WeightBundle eb{};
-		int rc = materialize_recipe_bundle(rec.expert_recipes[expert_id], plane_scratch, eb,
-		                                   err);
-		if (rc != 0)
-			return rc;
-		if (eb.n_planes < base_np)
-			return -EINVAL;
-
-		out = rec.view.bundle;
-		out.materialized = true;
-		for (uint32_t p = 0u; p < base_np; p++) {
-			if (!eb.planes[p].data && eb.planes[p].nbytes > 0u)
-				return -EINVAL;
-			out.planes[p].data = eb.planes[p].data;
-			out.planes[p].nbytes = eb.planes[p].nbytes;
-		}
-		if (stacked_has_gidx) {
-			if (awq_gptq_has_g_idx(eb.format_flags)) {
-				const uint32_t egp = awq_gptq_g_idx_plane(eb.format_flags);
-				if (egp >= eb.n_planes || !eb.planes[egp].data)
-					return -EINVAL;
-				out.planes[gp].data = eb.planes[egp].data;
-				out.planes[gp].nbytes = eb.planes[egp].nbytes;
-			} else {
-				const uint32_t K = static_cast<uint32_t>(rec.view.dims[0]);
-				const uint32_t gs = rec.view.bundle.group_size;
-				if (plane_scratch.size() <= gp)
-					plane_scratch.resize(gp + 1u);
-				plane_scratch[gp].resize(static_cast<size_t>(K) * 4u);
-				for (uint32_t k = 0u; k < K; k++) {
-					const int32_t g = static_cast<int32_t>(k / gs);
-					std::memcpy(plane_scratch[gp].data() +
-					                    static_cast<size_t>(k) * 4u,
-					            &g, sizeof(g));
-				}
-				out.planes[gp].data = plane_scratch[gp].data();
-				out.planes[gp].nbytes = plane_scratch[gp].size();
-			}
-		}
-		return 0;
-	}
-	return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out, err);
 }
 
 } /* namespace cinder */

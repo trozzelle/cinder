@@ -377,7 +377,9 @@ void test_streaming_and_waves(const std::string &code_path)
 		         0);
 		CHECK_EQ(be->alloc_state_paged(kv_config()), 0);
 
-		MoeCacheStats st = be->moe_cache_stats();
+		const auto *mc = be->moe_cache_capability();
+		CHECK(mc != nullptr);
+		MoeCacheStats st = mc->moe_cache_stats();
 		CHECK(st.enabled);
 		CHECK(st.cold_tier == MoeColdTier::GpuStream);
 		CHECK_EQ(st.slots_per_layer, 2u);
@@ -396,9 +398,9 @@ void test_streaming_and_waves(const std::string &code_path)
 		const Pick spread = [](uint32_t t, uint32_t k) {
 			return static_cast<int32_t>((2u * t + 1u + k) % kExperts);
 		};
-		const MoeCacheStats before_prefill = be->moe_cache_stats();
+		const MoeCacheStats before_prefill = mc->moe_cache_stats();
 		CHECK_EQ(forward(*be, m.cfg, 12u, 1u, routing, spread), 0);
-		st = be->moe_cache_stats();
+		st = mc->moe_cache_stats();
 		CHECK(st.waves_total >= before_prefill.waves_total + (seeded ? 2u : 1u));
 		CHECK_EQ(st.stream_bytes % kExpertBytes, 0u);
 		if (seeded) {
@@ -417,9 +419,9 @@ void test_streaming_and_waves(const std::string &code_path)
 			return static_cast<int32_t>(k == 0u ? 2 : 5);
 		};
 		CHECK_EQ(forward(*be, m.cfg, 1u, 13u, routing, pair), 0);
-		const MoeCacheStats first_decode = be->moe_cache_stats();
+		const MoeCacheStats first_decode = mc->moe_cache_stats();
 		CHECK_EQ(forward(*be, m.cfg, 1u, 14u, routing, pair), 0);
-		st = be->moe_cache_stats();
+		st = mc->moe_cache_stats();
 		CHECK_EQ(st.misses, first_decode.misses);
 		CHECK_EQ(st.stream_bytes, first_decode.stream_bytes);
 		CHECK_EQ(st.evictions, first_decode.evictions);
@@ -455,8 +457,10 @@ void test_uncached_control_still_captures(const std::string &code_path)
 	{
 		auto be = g_mock.create_backend(code_path);
 		CHECK(be != nullptr);
+		const auto *mc = be->moe_cache_capability();
+		CHECK(mc != nullptr);
 		CHECK_EQ(be->load_model(m.gguf, m.cfg, 0u, m.cfg.n_layers, true, true), 0);
-		CHECK(!be->moe_cache_stats().enabled);
+		CHECK(!mc->moe_cache_stats().enabled);
 		CHECK_EQ(be->alloc_state_paged(kv_config()), 0);
 		for (uint32_t pos = 0u; pos < 3u; pos++)
 			CHECK_EQ(forward(*be, m.cfg, 1u, pos, Routing{}, nullptr), 0);
@@ -482,7 +486,9 @@ void test_cache_disabled_when_all_experts_fit(const std::string &code_path)
 		CHECK_EQ(be->load_model(m.gguf, m.cfg, 0u, m.cfg.n_layers, true, true,
 		                        make_slice(kExperts, MoeColdTier::GpuStream)),
 		         0);
-		const MoeCacheStats st = be->moe_cache_stats();
+		const auto *mc = be->moe_cache_capability();
+		CHECK(mc != nullptr);
+		const MoeCacheStats st = mc->moe_cache_stats();
 		CHECK(!st.enabled);
 		CHECK_EQ(st.n_cached_layers, 0u);
 		CHECK_EQ(st.cache_vram_bytes, 0u);
@@ -490,7 +496,7 @@ void test_cache_disabled_when_all_experts_fit(const std::string &code_path)
 		for (uint32_t pos = 0u; pos < 3u; pos++)
 			CHECK_EQ(forward(*be, m.cfg, 1u, pos, Routing{}, nullptr), 0);
 		CHECK_EQ(g_mock.captures(), 1);
-		CHECK_EQ(be->moe_cache_stats().waves_total, 0u);
+		CHECK_EQ(mc->moe_cache_stats().waves_total, 0u);
 	}
 	check_no_leaks();
 
@@ -520,7 +526,9 @@ void test_auto_cpu_cold_promotion(const std::string &code_path)
 		Routing routing{};
 		CHECK_EQ(warm_up(*be, m.cfg, routing), 0);
 		const bool seeded = routing.ok();
-		MoeCacheStats st = be->moe_cache_stats();
+		const auto *mc = be->moe_cache_capability();
+		CHECK(mc != nullptr);
+		MoeCacheStats st = mc->moe_cache_stats();
 		CHECK(st.cold_tier == MoeColdTier::Auto);
 		CHECK_EQ(st.cpu_cold_evals,
 		         kTopK); /* both top-k slots of the one token hold expert 0 */
@@ -529,7 +537,7 @@ void test_auto_cpu_cold_promotion(const std::string &code_path)
 
 		/* Touch 2: expert 0 reaches the threshold and is promoted into a slot; expert 5 (first touch) stays CPU. */
 		CHECK_EQ(forward(*be, m.cfg, 1u, 1u, routing, zero_five), 0);
-		st = be->moe_cache_stats();
+		st = mc->moe_cache_stats();
 		CHECK(st.cpu_cold_evals >= 1u);
 		CHECK_EQ(st.stream_bytes, kExpertBytes);
 		CHECK_EQ(st.waves_total, 1u);
@@ -541,7 +549,7 @@ void test_auto_cpu_cold_promotion(const std::string &code_path)
 
 		/* Touch 3: expert 0 is a resident hit; expert 5 reaches the threshold and promotes too. */
 		CHECK_EQ(forward(*be, m.cfg, 1u, 2u, routing, zero_five), 0);
-		st = be->moe_cache_stats();
+		st = mc->moe_cache_stats();
 		CHECK_EQ(st.stream_bytes, seeded ? 2u * kExpertBytes : kExpertBytes);
 		CHECK(st.hits >= 1u);
 		CHECK_EQ(st.cpu_cold_evals,
@@ -570,7 +578,9 @@ void test_auto_cpu_cold_promotion(const std::string &code_path)
 		CHECK_EQ(forward(*be, m.cfg, 12u, 2u, routing, spread), 0);
 		CHECK_EQ(forward(*be, m.cfg, 1u, 14u, routing, zero_five), 0);
 
-		const MoeCacheStats st = be->moe_cache_stats();
+		const auto *mc = be->moe_cache_capability();
+		CHECK(mc != nullptr);
+		const MoeCacheStats st = mc->moe_cache_stats();
 		CHECK(st.cold_tier == MoeColdTier::Cpu);
 		CHECK_EQ(st.stream_bytes, 0u);
 		CHECK_EQ(st.hits, 0u);
@@ -621,7 +631,9 @@ void test_partial_upload_error_rollback(const std::string &code_path)
 			CHECK(routing.ok());
 			/* Slots 0 / 1 now hold experts 0 / 1 (expert 0 from the warm-up, expert 1 here). */
 			CHECK_EQ(forward(*be, m.cfg, 1u, 1u, routing, warm_pair), 0);
-			const MoeCacheStats base = be->moe_cache_stats();
+			const auto *mc = be->moe_cache_capability();
+			CHECK(mc != nullptr);
+			const MoeCacheStats base = mc->moe_cache_stats();
 			const int allocs_before = g_mock.active_allocs();
 
 			/* Cold experts 2 and 5 evict slot 0 first; the (fail_idx + 1)-th copy of the forward fails. */
@@ -635,13 +647,13 @@ void test_partial_upload_error_rollback(const std::string &code_path)
 			} else {
 				CHECK(rc != 0);
 				CHECK_EQ(g_mock.active_allocs(), allocs_before);
-				const MoeCacheStats failed = be->moe_cache_stats();
+				const MoeCacheStats failed = mc->moe_cache_stats();
 				const bool hit_upload = failed.misses > base.misses &&
 				                        failed.stream_bytes == base.stream_bytes;
 
 				/* A healthy forward on the same picks recovers: both experts 2 and 5 end up resident. */
 				CHECK_EQ(forward(*be, m.cfg, 1u, 3u, routing, cold_pair), 0);
-				const MoeCacheStats healed = be->moe_cache_stats();
+				const MoeCacheStats healed = mc->moe_cache_stats();
 				CHECK_EQ(healed.stream_bytes,
 				         base.stream_bytes + 2u * kExpertBytes);
 				if (hit_upload) {
@@ -671,14 +683,16 @@ void test_partial_upload_error_rollback(const std::string &code_path)
 
 		/* Find the copy index of the first expert upload: the smallest fail_idx whose forward misses without committing. */
 		int first_upload_idx = -1;
+		const auto *mc = be->moe_cache_capability();
+		CHECK(mc != nullptr);
 		for (int fail_idx = 0; fail_idx < 64 && first_upload_idx < 0; fail_idx++) {
 			g_mock.hst()->fail_memcpy_after = fail_idx;
-			const MoeCacheStats b = be->moe_cache_stats();
+			const MoeCacheStats b = mc->moe_cache_stats();
 			const int rc = forward(*be, m.cfg, 1u, 2u, routing, cold_pair);
 			g_mock.hst()->fail_memcpy_after = -1;
 			if (rc == 0)
 				break;
-			const MoeCacheStats a = be->moe_cache_stats();
+			const MoeCacheStats a = mc->moe_cache_stats();
 			if (a.misses > b.misses && a.stream_bytes == b.stream_bytes) {
 				first_upload_idx = fail_idx;
 				break;
@@ -686,11 +700,61 @@ void test_partial_upload_error_rollback(const std::string &code_path)
 		}
 		CHECK(first_upload_idx >= 0);
 		/* Slot 0 (expert 0) was the victim of the failed upload; slot 1 (expert 1) is untouched. */
-		const MoeCacheStats failed = be->moe_cache_stats();
+		const MoeCacheStats failed = mc->moe_cache_stats();
 		CHECK_EQ(forward(*be, m.cfg, 1u, 3u, routing, warm_pair), 0);
-		const MoeCacheStats after = be->moe_cache_stats();
+		const MoeCacheStats after = mc->moe_cache_stats();
 		CHECK_EQ(after.hits - failed.hits, 1u);     /* expert 1 */
 		CHECK_EQ(after.misses - failed.misses, 1u); /* expert 0 must stream again */
+		CHECK_EQ(after.stream_bytes - failed.stream_bytes, kExpertBytes);
+		CHECK_EQ(g_mock.free_while_async_pending(), 0);
+	}
+	check_no_leaks();
+
+	/* Torn upload #2 in a 2-upload wave: upload #1 stays committed while slot #2 is invalidated. */
+	g_mock.reset();
+	{
+		auto be = g_mock.create_backend(code_path);
+		CHECK(be != nullptr);
+		CHECK_EQ(be->load_model(m.gguf, m.cfg, 0u, m.cfg.n_layers, true, true,
+		                        make_slice(2u, MoeColdTier::GpuStream)),
+		         0);
+		CHECK_EQ(be->alloc_state_paged(kv_config()), 0);
+		Routing routing{};
+		CHECK_EQ(warm_up(*be, m.cfg, routing), 0);
+		CHECK_EQ(forward(*be, m.cfg, 1u, 1u, routing, warm_pair), 0);
+
+		int second_upload_idx = -1;
+		uint32_t pos = 2u;
+		const auto *mc = be->moe_cache_capability();
+		CHECK(mc != nullptr);
+		for (int fail_idx = 0; fail_idx < 64 && second_upload_idx < 0; fail_idx++) {
+			g_mock.hst()->fail_memcpy_after = fail_idx;
+			const MoeCacheStats b = mc->moe_cache_stats();
+			const int rc = forward(*be, m.cfg, 1u, pos, routing, cold_pair);
+			g_mock.hst()->fail_memcpy_after = -1;
+			CHECK_EQ(g_mock.free_while_async_pending(), 0);
+			if (rc == 0)
+				break;
+			const MoeCacheStats a = mc->moe_cache_stats();
+			if (a.stream_bytes == b.stream_bytes + kExpertBytes) {
+				second_upload_idx = fail_idx;
+				break;
+			}
+			/* Upload #1 failed and invalidated its slot; restore {0, 1} before trying next fail_idx. */
+			CHECK_EQ(forward(*be, m.cfg, 1u, pos + 1u, routing, warm_pair), 0);
+			pos += 2u;
+		}
+		CHECK(second_upload_idx >= 0);
+
+		const MoeCacheStats failed = mc->moe_cache_stats();
+		const Pick two_zero = [](uint32_t, uint32_t k) {
+			return static_cast<int32_t>(k == 0u ? 2 : 0);
+		};
+		CHECK_EQ(forward(*be, m.cfg, 1u, pos + 1u, routing, two_zero), 0);
+		const MoeCacheStats after = mc->moe_cache_stats();
+		CHECK_EQ(after.hits - failed.hits, 1u); /* upload #1 (expert 2) stayed committed */
+		CHECK_EQ(after.misses - failed.misses,
+		         1u); /* torn slot (expert 0) was invalidated */
 		CHECK_EQ(after.stream_bytes - failed.stream_bytes, kExpertBytes);
 		CHECK_EQ(g_mock.free_while_async_pending(), 0);
 	}

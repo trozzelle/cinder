@@ -188,13 +188,21 @@ MOCK_CUDA_EXPORT int cuDevicePrimaryCtxRetain(void **pctx, int dev)
 	if (!pctx || g_st.fail_set_device)
 		return 1;
 	*pctx = reinterpret_cast<void *>(static_cast<uintptr_t>(0x1001u));
+	g_st.primary_ctx_retain_count++;
+	return 0;
+}
+
+MOCK_CUDA_EXPORT int cuDevicePrimaryCtxRelease_v2(int dev)
+{
+	(void)dev;
+	g_st.primary_ctx_release_count++;
 	return 0;
 }
 
 MOCK_CUDA_EXPORT int cuCtxSetCurrent(void *ctx)
 {
 	(void)ctx;
-	return g_st.fail_set_device ? 1 : 0;
+	return (g_st.fail_set_device || g_st.fail_ctx_set_current) ? 1 : 0;
 }
 
 MOCK_CUDA_EXPORT int cuDeviceGetName(char *name, int len, int device)

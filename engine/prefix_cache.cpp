@@ -94,6 +94,39 @@ bool cold_match_meets_threshold(size_t match_len,
 	return true;
 }
 
+uint32_t apply_snap(const PrefixSelectionInputs &in, uint32_t raw_len, bool is_hybrid)
+{
+	if (raw_len == 0u || !in.snap_match_len)
+		return raw_len;
+	const uint32_t snapped = in.snap_match_len(in.snap_ctx, raw_len, is_hybrid);
+	if (snapped >= raw_len)
+		return raw_len;
+	return is_hybrid ? 0u : snapped;
+}
+
+PrefixSelectionResult pick_non_disk_candidate(
+	uint32_t vram_matched_len, const std::shared_ptr<const PrefixCacheEntry> &retained_entry,
+	uint32_t eff_retained_len, const std::shared_ptr<const PrefixCacheEntry> &ram_entry,
+	uint32_t best_ram_len)
+{
+	PrefixSelectionResult best{};
+	if (eff_retained_len > best_ram_len && retained_entry) {
+		best.source = PrefixCandidateSource::Retained;
+		best.entry = retained_entry;
+		best.match_len = eff_retained_len;
+	} else if (best_ram_len > 0u && ram_entry) {
+		best.source = PrefixCandidateSource::Ram;
+		best.entry = ram_entry;
+		best.match_len = best_ram_len;
+	}
+	if (vram_matched_len > 0u && best.match_len <= vram_matched_len) {
+		best.source = PrefixCandidateSource::VramCow;
+		best.entry.reset();
+		best.match_len = vram_matched_len;
+	}
+	return best;
+}
+
 } /* namespace */
 
 PrefixCache::PrefixCache(uint32_t max_slots, size_t max_bytes)
@@ -160,26 +193,56 @@ uint32_t PrefixCache::peek_best_match_len(const std::vector<int32_t> &prompt_ids
 	return static_cast<uint32_t>(best_len);
 }
 
-std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
-	const std::vector<int32_t> &prompt_ids,
-	bool is_hybrid,
-	uint32_t &out_match_len,
-	PrefixEntryNeeds needs)
+uint32_t PrefixCache::find_best_ram_locked(const std::vector<int32_t> &prompt_ids, bool is_hybrid,
+                                           PrefixEntryNeeds needs, size_t max_usable,
+                                           const PrefixSelectionInputs &in,
+                                           std::shared_ptr<const PrefixCacheEntry> &out_entry) const
 {
-	out_match_len = 0u;
-	if (!enabled() || prompt_ids.size() < 2u)
-		return nullptr;
+	out_entry.reset();
+	if (!enabled())
+		return 0u;
+	uint32_t best_ram_len = 0u;
+	for (const auto &slot : entries_) {
+		if (!meets_needs(needs, draft_state_of(*slot.entry)))
+			continue;
+		const size_t raw_m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid,
+		                                       max_usable, best_ram_len);
+		if (raw_m <= best_ram_len)
+			continue;
+		const uint32_t eff_m = apply_snap(in, static_cast<uint32_t>(raw_m), is_hybrid);
+		if (eff_m > best_ram_len) {
+			best_ram_len = eff_m;
+			out_entry = slot.entry;
+		}
+	}
+	return best_ram_len;
+}
+
+PrefixSelectionResult PrefixCache::select_best_candidate(const std::vector<int32_t> &prompt_ids,
+                                                         bool is_hybrid, PrefixEntryNeeds needs,
+                                                         const PrefixSelectionInputs &in)
+{
+	if (prompt_ids.size() < 2u)
+		return PrefixSelectionResult{};
 
 	const size_t max_usable = prompt_ids.size() - 1u;
+	const uint32_t raw_retained =
+		(in.retained_entry && in.retained_match_len > 0u)
+			? std::min<uint32_t>(in.retained_match_len,
+	                                     static_cast<uint32_t>(max_usable))
+			: 0u;
+	const uint32_t eff_retained_len = apply_snap(in, raw_retained, is_hybrid);
+	const uint32_t floor_len = std::max(in.vram_matched_len, eff_retained_len);
+
 	std::vector<std::string> skipped_cold;
 
 	for (int attempt = 0; attempt < 4; ++attempt) {
 		std::shared_ptr<const PrefixCacheEntry> ram_entry;
-		size_t ram_len = 0u;
+		uint32_t best_ram_len = 0u;
 
 		std::string          cold_filename;
 		std::vector<int32_t> cold_tokens;
-		size_t               cold_len = 0u;
+		uint32_t cold_len = 0u;
 		uint64_t             start_clear_gen = 0u;
 		uint64_t             start_disk_gen  = 0u;
 
@@ -188,32 +251,33 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 			start_clear_gen = clear_gen_;
 			start_disk_gen  = clear_disk_gen_;
 
-			for (const auto &slot : entries_) {
-				if (!meets_needs(needs, draft_state_of(*slot.entry)))
-					continue;
-				const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid,
-								   max_usable, ram_len);
-				if (m > ram_len) {
-					ram_len   = m;
-					ram_entry = slot.entry;
-				}
-			}
+			best_ram_len = find_best_ram_locked(prompt_ids, is_hybrid, needs,
+			                                    max_usable, in, ram_entry);
+			const uint32_t baseline_len = std::max(best_ram_len, floor_len);
 
-			if (disk_ && disk_->is_open()) {
+			if (enabled() && disk_ && disk_->is_open()) {
 				size_t best_cold_idx = cold_index_.size();
-				size_t best_cold_len = ram_len; /* RAM wins on ties to avoid disk I/O */
+				uint32_t best_cold_len =
+					baseline_len; /* must strictly beat RAM, Retained, and VRAM CoW */
 				for (size_t i = 0u; i < cold_index_.size(); ++i) {
 					if (!meets_needs(needs, draft_state_of(cold_index_[i])))
 						continue;
 					if (std::find(skipped_cold.begin(), skipped_cold.end(),
 						      cold_index_[i].filename) != skipped_cold.end())
 						continue;
-					const size_t m = compute_match_len(cold_index_[i].tokens, prompt_ids,
-									   is_hybrid, max_usable, best_cold_len);
-					if (m > best_cold_len &&
-					    cold_match_meets_threshold(m, cold_index_[i].tokens.size(), ram_len,
-								       is_hybrid, min_cold_match_tokens_)) {
-						best_cold_len = m;
+					const size_t raw_m = compute_match_len(
+						cold_index_[i].tokens, prompt_ids, is_hybrid,
+						max_usable, best_cold_len);
+					if (raw_m <= best_cold_len)
+						continue;
+					const uint32_t eff_m = apply_snap(
+						in, static_cast<uint32_t>(raw_m), is_hybrid);
+					if (eff_m > best_cold_len &&
+					    cold_match_meets_threshold(eff_m,
+					                               cold_index_[i].tokens.size(),
+					                               baseline_len, is_hybrid,
+					                               min_cold_match_tokens_)) {
+						best_cold_len = eff_m;
 						best_cold_idx = i;
 					}
 				}
@@ -226,10 +290,8 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 		}
 
 		if (cold_filename.empty()) {
-			if (!ram_entry || ram_len == 0u)
-				return nullptr;
-			out_match_len = static_cast<uint32_t>(ram_len);
-			return ram_entry;
+			return pick_non_disk_candidate(in.vram_matched_len, in.retained_entry,
+			                               eff_retained_len, ram_entry, best_ram_len);
 		}
 
 		/* Load cold candidate outside mu_ so telemetry/status calls never block on SSD I/O. */
@@ -244,7 +306,7 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 				std::lock_guard<std::mutex> lk(mu_);
 				erase_cold_filenames_locked({cold_filename});
 			}
-			continue; /* try next-best cold candidate or fall back to RAM */
+			continue; /* try next-best cold candidate or fall back to non-disk */
 		}
 
 		auto promoted = std::make_shared<PrefixCacheEntry>();
@@ -256,8 +318,11 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 		std::vector<std::shared_ptr<const PrefixCacheEntry>> dirty_victims;
 		{
 			std::lock_guard<std::mutex> lk(mu_);
-			if (clear_gen_ != start_clear_gen)
-				return nullptr;
+			if (clear_gen_ != start_clear_gen) {
+				return pick_non_disk_candidate(in.vram_matched_len,
+				                               in.retained_entry, eff_retained_len,
+				                               nullptr, 0u);
+			}
 
 			const bool still_on_disk = cold_has_filename_locked(cold_filename);
 			const size_t new_bytes   = promoted->byte_size();
@@ -303,27 +368,27 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 		if (!dirty_victims.empty())
 			spill_victims(dirty_victims, start_disk_gen);
 
-		out_match_len = static_cast<uint32_t>(cold_len);
-		return promoted;
+		return PrefixSelectionResult{PrefixCandidateSource::Disk, std::move(promoted),
+		                             cold_len};
 	}
 
-	/* Exhausted cold retries; fall back to best RAM match if any. */
+	/* Exhausted cold retries; fall back cleanly to best non-disk candidate. */
 	std::lock_guard<std::mutex> lk(mu_);
 	std::shared_ptr<const PrefixCacheEntry> ram_entry;
-	size_t ram_len = 0u;
-	for (const auto &slot : entries_) {
-		if (!meets_needs(needs, draft_state_of(*slot.entry)))
-			continue;
-		const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid, max_usable, ram_len);
-		if (m > ram_len) {
-			ram_len   = m;
-			ram_entry = slot.entry;
-		}
-	}
-	if (!ram_entry || ram_len == 0u)
-		return nullptr;
-	out_match_len = static_cast<uint32_t>(ram_len);
-	return ram_entry;
+	const uint32_t best_ram_len =
+		find_best_ram_locked(prompt_ids, is_hybrid, needs, max_usable, in, ram_entry);
+	return pick_non_disk_candidate(in.vram_matched_len, in.retained_entry, eff_retained_len,
+	                               ram_entry, best_ram_len);
+}
+
+std::shared_ptr<const PrefixCacheEntry>
+PrefixCache::find_best_match(const std::vector<int32_t> &prompt_ids, bool is_hybrid,
+                             uint32_t &out_match_len, PrefixEntryNeeds needs)
+{
+	const PrefixSelectionResult sel =
+		select_best_candidate(prompt_ids, is_hybrid, needs, PrefixSelectionInputs{});
+	out_match_len = sel.match_len;
+	return sel.entry;
 }
 
 void PrefixCache::record_hit(const std::shared_ptr<const PrefixCacheEntry> &entry,

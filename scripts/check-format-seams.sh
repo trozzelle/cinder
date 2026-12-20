@@ -774,6 +774,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/backend_metal.mm",
         "engine/backend_hip.cpp",
         "engine/model_fit.cpp",
+        "engine/model_memory_geometry.cpp",
     ):
         src = read_rel(rel)
         if src:

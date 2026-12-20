@@ -652,10 +652,12 @@ void test_cpu_runtime_lora_matches_explicit_folded_weights()
 	      "base decode");
 
 	/* Load & stack both adapters */
-	CHECK(cpu_lora->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
-	CHECK(cpu_lora->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
+	auto *cpu_lora_cap = cpu_lora->lora_capability();
+	CHECK(cpu_lora_cap != nullptr, "LoraCapability expected");
+	CHECK(cpu_lora_cap->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
+	CHECK(cpu_lora_cap->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
 	const ActiveLoraBinding stack[2] = {{1u, 0.8f}, {2u, 1.4f}};
-	CHECK(cpu_lora->set_active_loras(stack, 2u) == 0, "activate stacked LoRAs");
+	CHECK(cpu_lora_cap->set_active_loras(stack, 2u) == 0, "activate stacked LoRAs");
 
 	cpu_lora->reset_state();
 	std::vector<float> lora_p(V), lora_d(V), fold_p(V), fold_d(V);
@@ -688,7 +690,7 @@ void test_cpu_runtime_lora_matches_explicit_folded_weights()
 	      "stacked runtime LoRA must match explicitly folded weights within 1e-4");
 
 	/* Deactivating LoRAs restores bit-exact base logits */
-	CHECK(cpu_lora->set_active_loras(nullptr, 0u) == 0, "deactivate LoRAs");
+	CHECK(cpu_lora_cap->set_active_loras(nullptr, 0u) == 0, "deactivate LoRAs");
 	cpu_lora->reset_state();
 	std::vector<float> restored_p(V);
 	CHECK(cpu_lora->embed_tokens(prefill, 4u) == 0 &&
@@ -699,14 +701,16 @@ void test_cpu_runtime_lora_matches_explicit_folded_weights()
 		CHECK(restored_p[i] == base_p[i], "deactivated LoRA must match base bit-for-bit");
 
 	/* Unload rejects reactivation */
-	cpu_lora->unload_lora_adapter(1u);
-	CHECK(cpu_lora->set_active_loras(stack, 2u) == -ENOENT,
+	cpu_lora_cap->unload_lora_adapter(1u);
+	CHECK(cpu_lora_cap->set_active_loras(stack, 2u) == -ENOENT,
 	      "unloaded adapter ID must fail with -ENOENT");
 
 	/* Unloaded backend rejects load_lora_adapter with -EINVAL */
 	{
 		auto cpu_empty = create_cpu_backend();
-		CHECK(cpu_empty->load_lora_adapter(1u, ad1, &err) == -EINVAL,
+		CHECK(cpu_empty->lora_capability() != nullptr &&
+		              cpu_empty->lora_capability()->load_lora_adapter(1u, ad1, &err) ==
+		                      -EINVAL,
 		      "load_lora_adapter before load_model must fail with -EINVAL");
 	}
 
@@ -717,11 +721,13 @@ void test_cpu_runtime_lora_matches_explicit_folded_weights()
 	isq_q8.scheme = IsqScheme::Q8_0;
 	auto st_q8 = wrap_model_store_isq(std::move(st_q8_raw), isq_q8);
 	auto cpu_q8 = create_cpu_backend();
+	auto *cpu_q8_lora = cpu_q8->lora_capability();
+	CHECK(cpu_q8_lora != nullptr, "LoraCapability expected");
 	CHECK(cpu_q8->load_model(*st_q8, cfg, 0u, L, true, true) == 0, "load Q8_0 base");
 	CHECK(cpu_q8->alloc_state(16u) == 0, "alloc Q8_0 base");
-	CHECK(cpu_q8->load_lora_adapter(1u, ad1, &err) == 0, "load LoRA over Q8_0 base");
-	CHECK(cpu_q8->load_lora_adapter(2u, ad2, &err) == 0, "load LoRA 2 over Q8_0 base");
-	CHECK(cpu_q8->set_active_loras(stack, 2u) == 0, "activate LoRAs over Q8_0 base");
+	CHECK(cpu_q8_lora->load_lora_adapter(1u, ad1, &err) == 0, "load LoRA over Q8_0 base");
+	CHECK(cpu_q8_lora->load_lora_adapter(2u, ad2, &err) == 0, "load LoRA 2 over Q8_0 base");
+	CHECK(cpu_q8_lora->set_active_loras(stack, 2u) == 0, "activate LoRAs over Q8_0 base");
 	std::vector<float> q8_p(V);
 	CHECK(cpu_q8->embed_tokens(prefill, 4u) == 0 &&
 	              cpu_q8->run_layer_range(0u, L, 0u, 4u) == 0 &&

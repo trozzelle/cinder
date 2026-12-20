@@ -8,8 +8,10 @@
 #include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
 #include "cli/cinder_daemon_check.h"
+#include "http_transport.h"
 #include "json.h"
 #include "net_socket.h"
+#include "scope_router.h"
 #include "scope_store.h"
 
 #include <algorithm>
@@ -35,6 +37,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+extern char **environ;
 
 namespace cinder::cli {
 namespace {
@@ -336,46 +339,6 @@ bool stop_recorded_cinder_serve()
 	}
 	::unlink(serving_json_path().c_str());
 	return exited;
-}
-
-int decode_chunked_body(const std::string &raw, std::string &out)
-{
-	out.clear();
-	size_t pos = 0u;
-	while (pos < raw.size()) {
-		size_t crlf = raw.find("\r\n", pos);
-		if (crlf == std::string::npos)
-			return -EPROTO;
-		std::string hex = raw.substr(pos, crlf - pos);
-		size_t semi = hex.find(';');
-		if (semi != std::string::npos)
-			hex.resize(semi);
-		if (hex.empty())
-			return -EPROTO;
-		for (char c : hex) {
-			const bool is_hex = (c >= '0' && c <= '9') ||
-					    (c >= 'a' && c <= 'f') ||
-					    (c >= 'A' && c <= 'F');
-			if (!is_hex)
-				return -EPROTO;
-		}
-		errno = 0;
-		char *endp = nullptr;
-		unsigned long chunk_len = std::strtoul(hex.c_str(), &endp, 16);
-		if (errno == ERANGE || endp == hex.c_str() || *endp != '\0')
-			return -EPROTO;
-		pos = crlf + 2u;
-		if (chunk_len == 0u)
-			return 0;
-		if (chunk_len > raw.size() - pos ||
-		    raw.size() - pos - chunk_len < 2u ||
-		    raw[pos + chunk_len] != '\r' ||
-		    raw[pos + chunk_len + 1u] != '\n')
-			return -EPROTO;
-		out.append(raw, pos, chunk_len);
-		pos += chunk_len + 2u;
-	}
-	return -EPROTO;
 }
 
 int take_flag_value(const std::vector<std::string> &args,
@@ -1233,20 +1196,14 @@ void interruptible_sleep_ms(int ms)
 	::nanosleep(&ts, nullptr);
 }
 
-
-int http_request_loopback(const std::string &method,
-			  const std::string &host,
-			  uint16_t port,
-			  const std::string &path,
-			  const std::string &content_type,
-			  const std::string &req_body,
-			  int timeout_ms,
-			  int &out_status,
-			  std::string &out_body,
-			  std::string *err)
+int http_request_loopback(const std::string &method, const std::string &host, uint16_t port,
+                          const std::string &path, const std::string &content_type,
+                          const std::string &req_body, int timeout_ms, int &out_status,
+                          std::string &out_body, std::string *err, bool respect_signal = true)
 {
 	out_status = 0;
 	out_body.clear();
+	const volatile sig_atomic_t *cancel_flag = respect_signal ? &g_scope_signal : nullptr;
 
 	const bool unix_target = is_unix_host(host);
 	if (!unix_target && !is_loopback_host(host)) {
@@ -1300,48 +1257,101 @@ int http_request_loopback(const std::string &method,
 	req += "Connection: close\r\n\r\n";
 	req += req_body;
 
-	size_t sent = 0u;
-	while (sent < req.size()) {
-		struct pollfd pfd {};
-		pfd.fd = fd;
-		pfd.events = POLLOUT;
-		int pr = ::poll(&pfd, 1, timeout_ms);
-		if (pr <= 0) {
-			int e = (pr == 0) ? ETIMEDOUT : errno;
-			::close(fd);
+	const auto deadline =
+		std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	auto remaining = [&]() -> int {
+		if (timeout_ms < 0)
+			return -1;
+		return static_cast<int>(
+			std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
+						     deadline - std::chrono::steady_clock::now())
+		                                     .count()));
+	};
+
+	if (!http::send_all_fd(fd, req.data(), req.size(), remaining(), cancel_flag)) {
+		::close(fd);
+		if (cancel_flag && *cancel_flag != 0) {
+			set_err(err, "interrupted");
+			return -EINTR;
+		}
+		if (timeout_ms >= 0 && remaining() <= 0) {
 			set_err(err, "send timeout/error");
-			return -e;
+			return -ETIMEDOUT;
 		}
-		ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
-		if (n < 0) {
-			if (errno == EINTR) {
-				if (g_scope_signal != 0) {
-					::close(fd);
-					set_err(err, "interrupted");
-					return -EINTR;
-				}
-				continue;
-			}
-			if (errno == EAGAIN)
-				continue;
-			int e = errno;
-			::close(fd);
-			set_err(err, std::string("send failed: ") + std::strerror(e));
-			return -e;
-		}
-		sent += static_cast<size_t>(n);
+		set_err(err, "send failed");
+		return -EIO;
 	}
 
-	std::string raw;
+	std::string io_buf;
+	http::HttpResponseHead hdrs;
+	const int hrc =
+		http::read_http_response_head(fd, io_buf, hdrs, remaining(), cancel_flag, err);
+	if (hrc != 0) {
+		::close(fd);
+		return (hrc == -ECANCELED) ? -EINTR : hrc;
+	}
+	out_status = hdrs.status_code;
+
+	static constexpr size_t kMaxHttpResponseBytes = 16u * 1024u * 1024u;
+	http::IncrementalChunkDecoder dec;
+	if (hdrs.chunked) {
+		if (!io_buf.empty()) {
+			const auto st = dec.feed(io_buf, out_body, kMaxHttpResponseBytes, err);
+			io_buf.clear();
+			if (st == http::IncrementalChunkDecoder::Status::Error) {
+				::close(fd);
+				return -EPROTO;
+			}
+			if (st == http::IncrementalChunkDecoder::Status::Done) {
+				::close(fd);
+				return 0;
+			}
+		}
+	} else {
+		if (hdrs.has_content_length && hdrs.content_length > kMaxHttpResponseBytes) {
+			::close(fd);
+			set_err(err, "HTTP response exceeded 16 MiB limit");
+			return -EMSGSIZE;
+		}
+		if (io_buf.size() > kMaxHttpResponseBytes) {
+			::close(fd);
+			set_err(err, "HTTP response exceeded 16 MiB limit");
+			return -EMSGSIZE;
+		}
+		if (hdrs.has_content_length && io_buf.size() >= hdrs.content_length) {
+			out_body = io_buf.substr(0u, hdrs.content_length);
+			::close(fd);
+			return 0;
+		}
+		out_body = std::move(io_buf);
+	}
+
 	char buf[4096];
 	for (;;) {
-		struct pollfd pfd {};
+		if (hdrs.chunked && dec.finished())
+			break;
+		if (!hdrs.chunked && hdrs.has_content_length &&
+		    out_body.size() >= hdrs.content_length)
+			break;
+		if (cancel_flag && *cancel_flag != 0) {
+			::close(fd);
+			set_err(err, "interrupted");
+			return -EINTR;
+		}
+		const int rem = remaining();
+		if (timeout_ms >= 0 && rem <= 0) {
+			::close(fd);
+			set_err(err, "recv timeout");
+			return -ETIMEDOUT;
+		}
+		struct pollfd pfd{};
 		pfd.fd = fd;
 		pfd.events = POLLIN;
-		int pr = ::poll(&pfd, 1, timeout_ms);
+		const int wait_ms = (rem < 0) ? 50 : std::min(rem, 50);
+		int pr = ::poll(&pfd, 1, wait_ms);
 		if (pr < 0) {
 			if (errno == EINTR) {
-				if (g_scope_signal != 0) {
+				if (cancel_flag && *cancel_flag != 0) {
 					::close(fd);
 					set_err(err, "interrupted");
 					return -EINTR;
@@ -1353,15 +1363,12 @@ int http_request_loopback(const std::string &method,
 			set_err(err, std::string("poll failed: ") + std::strerror(e));
 			return -e;
 		}
-		if (pr == 0) {
-			::close(fd);
-			set_err(err, "recv timeout");
-			return -ETIMEDOUT;
-		}
+		if (pr == 0)
+			continue;
 		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
 		if (n < 0) {
 			if (errno == EINTR) {
-				if (g_scope_signal != 0) {
+				if (cancel_flag && *cancel_flag != 0) {
 					::close(fd);
 					set_err(err, "interrupted");
 					return -EINTR;
@@ -1377,43 +1384,29 @@ int http_request_loopback(const std::string &method,
 		}
 		if (n == 0)
 			break;
-		static constexpr size_t kMaxHttpResponseBytes = 16u * 1024u * 1024u;
-		if (raw.size() + static_cast<size_t>(n) > kMaxHttpResponseBytes) {
-			::close(fd);
-			set_err(err, "HTTP response exceeded 16 MiB limit");
-			return -EMSGSIZE;
+		if (hdrs.chunked) {
+			const auto st = dec.feed(std::string_view(buf, static_cast<size_t>(n)),
+			                         out_body, kMaxHttpResponseBytes, err);
+			if (st == http::IncrementalChunkDecoder::Status::Error) {
+				::close(fd);
+				return -EPROTO;
+			}
+		} else {
+			size_t take = static_cast<size_t>(n);
+			if (hdrs.has_content_length)
+				take = std::min(take, hdrs.content_length - out_body.size());
+			if (out_body.size() + take > kMaxHttpResponseBytes) {
+				::close(fd);
+				set_err(err, "HTTP response exceeded 16 MiB limit");
+				return -EMSGSIZE;
+			}
+			out_body.append(buf, take);
 		}
-		raw.append(buf, static_cast<size_t>(n));
 	}
 	::close(fd);
-
-	size_t hdr_end = raw.find("\r\n\r\n");
-	if (hdr_end == std::string::npos) {
-		set_err(err, "malformed HTTP response (missing header terminator)");
+	if (hdrs.chunked && !dec.finished()) {
+		set_err(err, "malformed chunked HTTP body");
 		return -EPROTO;
-	}
-	std::string hdrs = raw.substr(0, hdr_end);
-	std::string body = raw.substr(hdr_end + 4u);
-
-	size_t line_end = hdrs.find("\r\n");
-	std::string status_line = (line_end == std::string::npos) ? hdrs : hdrs.substr(0, line_end);
-	size_t sp1 = status_line.find(' ');
-	if (sp1 == std::string::npos) {
-		set_err(err, "malformed HTTP status line");
-		return -EPROTO;
-	}
-	out_status = std::atoi(status_line.c_str() + sp1 + 1);
-
-	std::string hdrs_lower = hdrs;
-	for (char &c : hdrs_lower)
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	if (hdrs_lower.find("transfer-encoding: chunked") != std::string::npos) {
-		if (decode_chunked_body(body, out_body) != 0) {
-			set_err(err, "malformed chunked HTTP body");
-			return -EPROTO;
-		}
-	} else {
-		out_body = std::move(body);
 	}
 	return 0;
 }
@@ -1681,6 +1674,62 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		    args.model.c_str(), pu.base_url.c_str());
 	std::fflush(stdout);
 
+	/* Build argv and envp in the parent so the child performs only async-signal-safe calls. */
+	std::vector<char *> cargv;
+	cargv.reserve(argv_str.size() + 1u);
+	for (auto &s : argv_str)
+		cargv.push_back(s.data());
+	cargv.push_back(nullptr);
+
+	std::vector<std::string> env_strs;
+	bool has_hip_lib = false;
+	bool has_hsaco = false;
+	bool has_sock = false;
+	if (environ != nullptr) {
+		for (char **ep = environ; *ep != nullptr; ++ep) {
+			const std::string_view kv(*ep);
+			if (kv.rfind("CINDER_HIP_LIB=", 0u) == 0u) {
+				if (kv.size() == 15u)
+					continue;
+				has_hip_lib = true;
+			} else if (kv.rfind("CINDER_HSACO=", 0u) == 0u) {
+				if (kv.size() == 13u)
+					continue;
+				has_hsaco = true;
+			} else if (kv.rfind("MACRDNA_SOCKET=", 0u) == 0u) {
+				if (kv.size() == 15u)
+					continue;
+				has_sock = true;
+			}
+			env_strs.emplace_back(kv);
+		}
+	}
+	if (!has_hip_lib) {
+		const std::string hip = find_hip_library(paths);
+		if (!hip.empty())
+			env_strs.push_back("CINDER_HIP_LIB=" + hip);
+	}
+	if (!has_hsaco) {
+		const std::string hsaco = find_hsaco_file(paths);
+		if (!hsaco.empty())
+			env_strs.push_back("CINDER_HSACO=" + hsaco);
+	}
+	if (!has_sock) {
+		const std::string sock = default_socket_path();
+		if (!sock.empty())
+			env_strs.push_back("MACRDNA_SOCKET=" + sock);
+	}
+	std::vector<char *> cenvp;
+	cenvp.reserve(env_strs.size() + 1u);
+	for (auto &s : env_strs)
+		cenvp.push_back(s.data());
+	cenvp.push_back(nullptr);
+
+	const char *serve_bin_cstr = serve_bin.c_str();
+	const char *log_path_cstr = log_path.c_str();
+	char *const *argv_ptr = cargv.data();
+	char *const *envp_ptr = cenvp.data();
+
 	pid_t pid = ::fork();
 	if (pid < 0) {
 		std::fprintf(stderr, "cinder scope switch: fork failed: %s\n", std::strerror(errno));
@@ -1694,7 +1743,7 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 			if (devnull > STDERR_FILENO)
 				::close(devnull);
 		}
-		int logfd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		int logfd = ::open(log_path_cstr, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 		if (logfd < 0)
 			logfd = ::open("/dev/null", O_WRONLY);
 		if (logfd >= 0) {
@@ -1703,27 +1752,7 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 			if (logfd > STDERR_FILENO)
 				::close(logfd);
 		}
-		if (const char *e = std::getenv("CINDER_HIP_LIB"); !e || e[0] == '\0') {
-			std::string hip = find_hip_library(paths);
-			if (!hip.empty())
-				::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
-		}
-		if (const char *e = std::getenv("CINDER_HSACO"); !e || e[0] == '\0') {
-			std::string hsaco = find_hsaco_file(paths);
-			if (!hsaco.empty())
-				::setenv("CINDER_HSACO", hsaco.c_str(), 1);
-		}
-		if (const char *e = std::getenv("MACRDNA_SOCKET"); !e || e[0] == '\0') {
-			std::string sock = default_socket_path();
-			if (!sock.empty())
-				::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
-		}
-		std::vector<char *> cargv;
-		cargv.reserve(argv_str.size() + 1u);
-		for (auto &s : argv_str)
-			cargv.push_back(const_cast<char *>(s.c_str()));
-		cargv.push_back(nullptr);
-		::execv(serve_bin.c_str(), cargv.data());
+		::execve(serve_bin_cstr, argv_ptr, envp_ptr);
 		::_exit(127);
 	}
 
@@ -2465,7 +2494,9 @@ int wait_for_scope_job(const ParsedLoopbackUrl &pu,
 			int cstatus = 0;
 			std::string cbody;
 			const std::string cancel_path = "/scope/api/jobs/" + url_encode(job_id) + "/cancel";
-			(void)http_post_loopback(pu.host, pu.port, cancel_path, "{}", 2000, cstatus, cbody);
+			(void)http_request_loopback("POST", pu.host, pu.port, cancel_path,
+			                            "application/json", "{}", 2000, cstatus, cbody,
+			                            nullptr, /*respect_signal=*/false);
 		} else {
 			std::fprintf(stderr, "; stopping standalone cinder-serve...\n");
 		}
@@ -2693,46 +2724,8 @@ int build_local_concepts_json(const std::string &model, std::string &json_out, s
 		err = "unknown model: " + model;
 		return -ENOENT;
 	}
-	cinder::JsonValue arr = cinder::JsonValue::make_array();
-	for (const auto &s : summaries) {
-		cinder::JsonValue item = cinder::JsonValue::make_object();
-		item["name"] = cinder::JsonValue(s.name);
-		item["title"] = cinder::JsonValue(s.title);
-		item["description"] = cinder::JsonValue(s.description);
-		item["model"] = cinder::JsonValue(s.model);
-		item["reader"] = cinder::JsonValue(nullptr);
-		item["generation"] = cinder::JsonValue(nullptr);
-		item["steer"] = cinder::JsonValue(nullptr);
-		item["calibration"] = cinder::JsonValue(nullptr);
-		item["texts"] = s.texts.empty() ? cinder::JsonValue(nullptr) : cinder::JsonValue(s.texts);
-		if (!s.error.empty())
-			item["error"] = cinder::JsonValue(s.error);
-		if (!s.profile_json.empty()) {
-			cinder::JsonValue pj;
-			if (cinder::json_parse(s.profile_json, pj) == 0 && pj.is_object()) {
-				for (const char *k : {"reader", "generation", "steer", "calibration"}) {
-					if (const cinder::JsonValue *v = pj.find(k))
-						item[k] = *v;
-				}
-			}
-		}
-		if (!s.calibration_json.empty()) {
-			cinder::JsonValue cj;
-			if (cinder::json_parse(s.calibration_json, cj) == 0 && cj.is_object())
-				item["calibration"] = std::move(cj);
-		}
-		arr.push_back(std::move(item));
-	}
-
-	cinder::JsonValue root = cinder::JsonValue::make_object();
-	root["model"] = cinder::JsonValue(target_model);
-	root["steer_enabled"] = cinder::JsonValue(has_mrec ? mrec.steer_enabled : false);
-	root["norms_note"] = missing_norms
-		? cinder::JsonValue(std::string("some concepts lack layer_norms; doses use raw vector scale"))
-		: cinder::JsonValue(nullptr);
-	root["concepts"] = std::move(arr);
-	root["library"] = cinder::JsonValue::make_array();
-	json_out = cinder::json_stringify(root);
+	json_out = cinder::scope::format_scope_concepts_json(
+		target_model, has_mrec ? mrec.steer_enabled : false, missing_norms, summaries);
 	return 0;
 }
 

@@ -7,6 +7,7 @@
  */
 #include "cli/cinder_transcribe.h"
 
+#include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
 #include "json.h"
 #include "net_socket.h"
@@ -15,6 +16,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,18 +25,22 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <netdb.h>
 #include <sstream>
 #include <string_view>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 namespace cinder::cli
 {
 namespace
 {
+
+volatile sig_atomic_t g_transcribe_cancel = 0;
+
+void on_transcribe_sigint(int /*sig*/)
+{
+	g_transcribe_cancel = 1;
+}
 
 void print_transcribe_usage()
 {
@@ -87,30 +93,7 @@ std::string sanitize_filename(std::string_view raw)
 	return out.empty() ? std::string("audio.bin") : out;
 }
 
-constexpr size_t kMaxChunkBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxResponseBodyBytes = 64u * 1024u * 1024u;
-constexpr size_t kMaxChunkLineBytes = 4096u;
-constexpr size_t kMaxTrailerBytes = 64u * 1024u;
-
-std::string lower_ascii(std::string_view s)
-{
-	std::string out(s);
-	for (char &c : out)
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	return out;
-}
-
-std::string trim_ascii_ws(std::string_view s)
-{
-	size_t lo = 0u;
-	while (lo < s.size() && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n'))
-		++lo;
-	size_t hi = s.size();
-	while (hi > lo && (s[hi - 1u] == ' ' || s[hi - 1u] == '\t' || s[hi - 1u] == '\r' ||
-	                   s[hi - 1u] == '\n'))
-		--hi;
-	return std::string(s.substr(lo, hi - lo));
-}
 
 bool has_unsafe_header_bytes(std::string_view s)
 {
@@ -121,73 +104,6 @@ bool has_unsafe_header_bytes(std::string_view s)
 	}
 	return false;
 }
-
-bool parse_strict_hex_u64(std::string_view s, uint64_t &out)
-{
-	if (s.empty())
-		return false;
-	uint64_t v = 0u;
-	for (char c : s) {
-		uint64_t d = 0u;
-		if (c >= '0' && c <= '9')
-			d = static_cast<uint64_t>(c - '0');
-		else if (c >= 'a' && c <= 'f')
-			d = static_cast<uint64_t>(10 + (c - 'a'));
-		else if (c >= 'A' && c <= 'F')
-			d = static_cast<uint64_t>(10 + (c - 'A'));
-		else
-			return false;
-		if (v > (UINT64_MAX - d) / 16u)
-			return false;
-		v = v * 16u + d;
-	}
-	out = v;
-	return true;
-}
-
-bool parse_strict_dec_u64(std::string_view s, uint64_t &out)
-{
-	if (s.empty())
-		return false;
-	uint64_t v = 0u;
-	for (char c : s) {
-		if (c < '0' || c > '9')
-			return false;
-		const uint64_t d = static_cast<uint64_t>(c - '0');
-		if (v > (UINT64_MAX - d) / 10u)
-			return false;
-		v = v * 10u + d;
-	}
-	out = v;
-	return true;
-}
-
-bool send_all_fd(int fd, const void *buf, size_t len, int &out_errno)
-{
-	out_errno = 0;
-	const char *p = static_cast<const char *>(buf);
-	size_t n = 0u;
-	while (n < len) {
-		const ssize_t w = ::send(fd, p + n, len - n, 0);
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
-			out_errno = errno;
-			return false;
-		}
-		if (w == 0) {
-			out_errno = ECONNRESET;
-			return false;
-		}
-		n += static_cast<size_t>(w);
-	}
-	return true;
-}
-
-struct ParsedHttpUrl {
-	cinder::HttpEndpoint ep;
-	std::string base_path; /* request-path prefix without trailing '/' */
-};
 
 /* Validate a --server URL (http://, http+unix:// or unix:) and normalize it
  * (trailing '/' stripped, unix:<path> rewritten to http+unix://<encoded>). */
@@ -207,23 +123,6 @@ bool normalize_server_url(std::string_view url, std::string &out, std::string &e
 		err = "invalid server URL '" + std::string(url) + "': " + nerr;
 		return false;
 	}
-	return true;
-}
-
-bool parse_http_url(std::string_view url, ParsedHttpUrl &out, std::string &err)
-{
-	out = ParsedHttpUrl{};
-	std::string normalized;
-	if (!normalize_server_url(url, normalized, err))
-		return false;
-	std::string perr;
-	if (cinder::parse_http_endpoint(normalized, out.ep, &perr) != 0) {
-		err = "invalid server URL '" + std::string(url) + "': " + perr;
-		return false;
-	}
-	out.base_path = out.ep.path;
-	while (!out.base_path.empty() && out.base_path.back() == '/')
-		out.base_path.pop_back();
 	return true;
 }
 
@@ -296,141 +195,11 @@ int read_regular_audio_file(const std::string &path, size_t max_bytes, std::stri
 	return 0;
 }
 
-bool decode_chunked_stream(std::string &pending, std::string &decoded_out, bool &eof_out)
-{
-	eof_out = false;
-	for (;;) {
-		const size_t crlf = pending.find("\r\n");
-		if (crlf == std::string::npos) {
-			if (pending.find('\n') != std::string::npos)
-				return false;
-			return pending.size() <= kMaxChunkLineBytes;
-		}
-		if (crlf > kMaxChunkLineBytes)
-			return false;
-		const size_t bare_nl = pending.find('\n');
-		if (bare_nl != std::string::npos && bare_nl < crlf)
-			return false;
-		std::string_view size_sv(pending.data(), crlf);
-		if (const size_t semi = size_sv.find(';'); semi != std::string_view::npos) {
-			size_sv = size_sv.substr(0u, semi);
-			while (!size_sv.empty() &&
-			       (size_sv.back() == ' ' || size_sv.back() == '\t'))
-				size_sv.remove_suffix(1u);
-		}
-		uint64_t sz64 = 0u;
-		if (!parse_strict_hex_u64(size_sv, sz64))
-			return false;
-		if (sz64 > kMaxChunkBytes)
-			return false;
-		const size_t sz = static_cast<size_t>(sz64);
-		const size_t data_start = crlf + 2u;
-		if (sz == 0u) {
-			size_t pos = data_start;
-			for (;;) {
-				if (pending.size() - pos < 2u)
-					return true;
-				if (pending[pos] == '\r' && pending[pos + 1u] == '\n') {
-					pending.erase(0u, pos + 2u);
-					eof_out = true;
-					return true;
-				}
-				const size_t t_end = pending.find("\r\n", pos);
-				if (t_end == std::string::npos) {
-					if (pending.find('\n', pos) != std::string::npos)
-						return false;
-					return (pending.size() - data_start) <= kMaxTrailerBytes;
-				}
-				if ((t_end - data_start) > kMaxTrailerBytes)
-					return false;
-				const size_t t_nl = pending.find('\n', pos);
-				if (t_nl != std::string::npos && t_nl < t_end)
-					return false;
-				const std::string_view tline(pending.data() + pos, t_end - pos);
-				if (tline.empty() || tline.find(':') == std::string_view::npos)
-					return false;
-				pos = t_end + 2u;
-			}
-		}
-		if (pending.size() - data_start < sz + 2u)
-			return true;
-		if (pending[data_start + sz] != '\r' || pending[data_start + sz + 1u] != '\n')
-			return false;
-		decoded_out.append(pending.data() + data_start, sz);
-		pending.erase(0u, data_start + sz + 2u);
-	}
-}
-
-void process_sse_buffer(std::string &sse_buf, std::ostream &out, bool &saw_error,
-                        std::string &error_msg)
-{
-	for (;;) {
-		size_t sep = sse_buf.find("\n\n");
-		size_t adv = 2u;
-		if (const size_t cr = sse_buf.find("\r\n\r\n");
-		    cr != std::string::npos && (sep == std::string::npos || cr < sep)) {
-			sep = cr;
-			adv = 4u;
-		}
-		if (sep == std::string::npos)
-			break;
-		const std::string block = sse_buf.substr(0u, sep);
-		sse_buf.erase(0u, sep + adv);
-
-		std::istringstream iss(block);
-		std::string line;
-		std::string data;
-		while (std::getline(iss, line)) {
-			if (!line.empty() && line.back() == '\r')
-				line.pop_back();
-			if (line.rfind("data:", 0u) == 0u) {
-				std::string_view v(line.data() + 5u, line.size() - 5u);
-				while (!v.empty() && v.front() == ' ')
-					v.remove_prefix(1u);
-				if (!data.empty())
-					data.push_back('\n');
-				data.append(v.data(), v.size());
-			}
-		}
-		if (data.empty() || data == "[DONE]")
-			continue;
-		JsonValue j;
-		if (json_parse(data, j) == 0 && j.is_object()) {
-			if (const JsonValue *err_v = j.find("error")) {
-				saw_error = true;
-				if (err_v->is_object()) {
-					const JsonValue *m = err_v->find("message");
-					error_msg = (m && m->is_string()) ? m->as_string()
-					                                  : json_stringify(*err_v);
-				} else if (err_v->is_string()) {
-					error_msg = err_v->as_string();
-				} else {
-					error_msg = json_stringify(*err_v);
-				}
-				return;
-			}
-			const JsonValue *tp = j.find("type");
-			if (tp && tp->is_string() && tp->as_string() == "error") {
-				saw_error = true;
-				const JsonValue *m = j.find("message");
-				error_msg = (m && m->is_string()) ? m->as_string() : data;
-				return;
-			}
-			const JsonValue *dl = j.find("delta");
-			if (tp && tp->is_string() && tp->as_string() == "transcript.text.delta" &&
-			    dl && dl->is_string()) {
-				out << dl->as_string();
-				out.flush();
-			}
-		}
-	}
-}
-
 int run_remote_transcribe(const TranscribeCliOptions &opts)
 {
-	ParsedHttpUrl u{};
+	std::string normalized_url;
 	std::string err;
-	if (!parse_http_url(opts.server_url, u, err)) {
+	if (!normalize_server_url(opts.server_url, normalized_url, err)) {
 		std::fprintf(stderr, "cinder transcribe: %s\n", err.c_str());
 		return 2;
 	}
@@ -461,270 +230,119 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 		return 1;
 	}
 
-	std::string connect_err;
-	const int fd = cinder::connect_http_endpoint(u.ep, 30000, nullptr, &connect_err);
-	if (fd < 0) {
-		std::fprintf(stderr, "cinder transcribe: failed to connect to server: %s\n",
-		             connect_err.c_str());
-		return 1;
-	}
-	const int one = 1;
-	(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	struct timeval tv;
-	std::memset(&tv, 0, sizeof(tv));
-	tv.tv_sec = 600;
-	(void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	(void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-	const std::string endpoint = u.base_path + (opts.translate ? "/v1/audio/translations"
-	                                                           : "/v1/audio/transcriptions");
-	std::ostringstream req;
-	req << "POST " << endpoint << " HTTP/1.1\r\n"
-	    << "Host: " << u.ep.host_header << "\r\n"
-	    << "Content-Type: " << content_type << "\r\n"
-	    << "Content-Length: " << body.size() << "\r\n";
-	if (!api_key.empty())
-		req << "Authorization: Bearer " << api_key << "\r\n";
-	req << "Connection: close\r\n\r\n";
-	const std::string req_hdr = req.str();
-	int send_errno = 0;
-	const bool send_ok = send_all_fd(fd, req_hdr.data(), req_hdr.size(), send_errno) &&
-	                     send_all_fd(fd, body.data(), body.size(), send_errno);
-	if (!send_ok && send_errno != EPIPE && send_errno != ECONNRESET) {
-		::close(fd);
-		std::fprintf(stderr, "cinder transcribe: failed sending HTTP request: %s\n",
-		             std::strerror(send_errno));
-		return 1;
-	}
-
-	/* Read HTTP response headers (even after EPIPE/ECONNRESET, e.g., early 401/413). */
-	std::string raw;
-	size_t hdr_end = std::string::npos;
-	char buf[16384];
-	while (hdr_end == std::string::npos) {
-		const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: read error: %s\n",
-			             std::strerror(errno));
-			return 1;
+	struct sigaction sa{};
+	struct sigaction old_sa{};
+	sa.sa_handler = on_transcribe_sigint;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;
+	::sigaction(SIGINT, &sa, &old_sa);
+	g_transcribe_cancel = 0;
+	struct SigintRestorer {
+		struct sigaction prev;
+		~SigintRestorer()
+		{
+			::sigaction(SIGINT, &prev, nullptr);
 		}
-		if (r == 0)
-			break;
-		raw.append(buf, static_cast<size_t>(r));
-		hdr_end = raw.find("\r\n\r\n");
-		if (raw.size() > 65536u && hdr_end == std::string::npos) {
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: response headers too large\n");
-			return 1;
-		}
-	}
-	if (hdr_end == std::string::npos) {
-		::close(fd);
-		if (!send_ok) {
-			std::fprintf(stderr, "cinder transcribe: failed sending HTTP request: %s\n",
-			             std::strerror(send_errno));
-		} else {
-			std::fprintf(stderr, "cinder transcribe: incomplete HTTP response\n");
-		}
-		return 1;
-	}
-
-	const std::string hdr_block = raw.substr(0u, hdr_end);
-	std::string rem = raw.substr(hdr_end + 4u);
-
-	int http_status = 0;
-	bool is_chunked = false;
-	bool is_sse = false;
-	bool has_content_length = false;
-	size_t content_length = 0u;
-	{
-		std::istringstream hss(hdr_block);
-		std::string line;
-		if (!std::getline(hss, line)) {
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: empty HTTP response\n");
-			return 1;
-		}
-		if (!line.empty() && line.back() == '\r')
-			line.pop_back();
-		const size_t sp = line.find(' ');
-		if (sp == std::string::npos || line.rfind("HTTP/", 0u) != 0u) {
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: malformed HTTP status line\n");
-			return 1;
-		}
-		size_t code_lo = sp + 1u;
-		while (code_lo < line.size() && line[code_lo] == ' ')
-			++code_lo;
-		size_t code_hi = code_lo;
-		while (code_hi < line.size() &&
-		       std::isdigit(static_cast<unsigned char>(line[code_hi])))
-			++code_hi;
-		uint64_t code_u64 = 0u;
-		if (!parse_strict_dec_u64(
-			    std::string_view(line.data() + code_lo, code_hi - code_lo), code_u64) ||
-		    code_u64 < 100u || code_u64 > 599u) {
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: invalid HTTP status code\n");
-			return 1;
-		}
-		http_status = static_cast<int>(code_u64);
-		while (std::getline(hss, line)) {
-			if (!line.empty() && line.back() == '\r')
-				line.pop_back();
-			const size_t col = line.find(':');
-			if (col == std::string::npos)
-				continue;
-			const std::string k = lower_ascii(trim_ascii_ws(line.substr(0u, col)));
-			const std::string v_raw = trim_ascii_ws(line.substr(col + 1u));
-			const std::string v = lower_ascii(v_raw);
-			if (k == "transfer-encoding" && v.find("chunked") != std::string::npos) {
-				is_chunked = true;
-			} else if (k == "content-type" &&
-			           v.find("text/event-stream") != std::string::npos) {
-				is_sse = true;
-			} else if (k == "content-length") {
-				uint64_t cl64 = 0u;
-				if (!parse_strict_dec_u64(v_raw, cl64) ||
-				    cl64 > static_cast<uint64_t>(SIZE_MAX)) {
-					::close(fd);
-					std::fprintf(stderr,
-					             "cinder transcribe: invalid Content-Length "
-					             "header\n");
-					return 1;
-				}
-				if (has_content_length &&
-				    static_cast<size_t>(cl64) != content_length) {
-					::close(fd);
-					std::fprintf(stderr, "cinder transcribe: conflicting "
-					                     "Content-Length headers\n");
-					return 1;
-				}
-				has_content_length = true;
-				content_length = static_cast<size_t>(cl64);
-			}
-		}
-	}
-	if (is_chunked && has_content_length) {
-		::close(fd);
-		std::fprintf(stderr,
-		             "cinder transcribe: conflicting Transfer-Encoding and Content-Length "
-		             "headers\n");
-		return 1;
-	}
-	const bool sse_ok_mode = (http_status >= 200 && http_status < 300 && is_sse);
-	if (!is_chunked && has_content_length && !sse_ok_mode &&
-	    content_length > kMaxResponseBodyBytes) {
-		::close(fd);
-		std::fprintf(stderr,
-		             "cinder transcribe: response Content-Length exceeds 64 MiB limit\n");
-		return 1;
-	}
+	} restore_sigint{old_sa};
 
 	std::ofstream file_out;
 	std::ostream *out_stream = &std::cout;
-	if (!opts.output_path.empty()) {
+	bool file_opened = false;
+	auto ensure_out_stream = [&]() -> bool {
+		if (opts.output_path.empty() || file_opened)
+			return true;
 		file_out.open(opts.output_path, std::ios::binary | std::ios::trunc);
-		if (!file_out) {
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: cannot open output file '%s'\n",
-			             opts.output_path.c_str());
-			return 1;
-		}
-		out_stream = &file_out;
-	}
-
-	std::string full_body;
-	std::string sse_buf;
-	bool sse_saw_error = false;
-	std::string sse_error_msg;
-	bool body_err = false;
-	std::string body_err_msg;
-	auto consume_bytes = [&](std::string &chunk) {
-		if (sse_ok_mode) {
-			if (sse_buf.size() + chunk.size() > kMaxResponseBodyBytes) {
-				body_err = true;
-				body_err_msg = "SSE buffer exceeds 64 MiB limit";
-				chunk.clear();
-				return;
-			}
-			sse_buf.append(chunk);
-			process_sse_buffer(sse_buf, *out_stream, sse_saw_error, sse_error_msg);
-		} else {
-			if (full_body.size() + chunk.size() > kMaxResponseBodyBytes) {
-				body_err = true;
-				body_err_msg = "response body exceeds 64 MiB limit";
-				chunk.clear();
-				return;
-			}
-			full_body.append(chunk);
-		}
-		chunk.clear();
-	};
-
-	bool chunk_eof = false;
-	size_t received_body_bytes = 0u;
-	if (is_chunked) {
-		std::string decoded;
-		if (!decode_chunked_stream(rem, decoded, chunk_eof)) {
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: malformed chunked response\n");
-			return 1;
-		}
-		consume_bytes(decoded);
-	} else {
-		if (has_content_length && rem.size() > content_length)
-			rem.resize(content_length);
-		received_body_bytes = rem.size();
-		consume_bytes(rem);
-	}
-
-	bool io_error = false;
-	std::string io_err_msg;
-	auto need_more_body = [&]() -> bool {
-		if (sse_saw_error || body_err)
+		if (!file_out)
 			return false;
-		if (is_chunked)
-			return !chunk_eof;
-		if (has_content_length)
-			return received_body_bytes < content_length;
+		out_stream = &file_out;
+		file_opened = true;
 		return true;
 	};
-	while (need_more_body()) {
-		const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			io_error = true;
-			io_err_msg = std::strerror(errno);
-			break;
-		}
-		if (r == 0)
-			break;
-		if (is_chunked) {
-			rem.append(buf, static_cast<size_t>(r));
-			std::string decoded;
-			if (!decode_chunked_stream(rem, decoded, chunk_eof)) {
-				::close(fd);
-				std::fprintf(stderr,
-				             "cinder transcribe: malformed chunked response\n");
-				return 1;
-			}
-			consume_bytes(decoded);
-		} else {
-			size_t take = static_cast<size_t>(r);
-			if (has_content_length)
-				take = std::min(take, content_length - received_body_bytes);
-			received_body_bytes += take;
-			std::string piece(buf, take);
-			consume_bytes(piece);
-		}
-	}
-	::close(fd);
 
+	std::string full_body;
+	bool sse_saw_error = false;
+	std::string sse_error_msg;
+	bool sse_saw_done = false;
+	bool body_err = false;
+	std::string body_err_msg;
+
+	auto on_body_chunk = [&](std::string_view chunk) -> bool {
+		if (full_body.size() + chunk.size() > kMaxResponseBodyBytes) {
+			body_err = true;
+			body_err_msg = "response body exceeds 64 MiB limit";
+			return false;
+		}
+		full_body.append(chunk.data(), chunk.size());
+		return true;
+	};
+
+	auto on_sse_event = [&](std::string_view ev_data) -> bool {
+		if (ev_data.empty() || ev_data == "[DONE]" || sse_saw_done)
+			return true;
+		JsonValue j;
+		if (json_parse(ev_data, j) == 0 && j.is_object()) {
+			if (const JsonValue *err_v = j.find("error"); err_v && !err_v->is_null()) {
+				sse_saw_error = true;
+				if (err_v->is_object()) {
+					const JsonValue *m = err_v->find("message");
+					sse_error_msg = (m && m->is_string())
+					                        ? m->as_string()
+					                        : json_stringify(*err_v);
+				} else if (err_v->is_string()) {
+					sse_error_msg = err_v->as_string();
+				} else {
+					sse_error_msg = json_stringify(*err_v);
+				}
+				return false;
+			}
+			const JsonValue *tp = j.find("type");
+			if (tp && tp->is_string() && tp->as_string() == "error") {
+				sse_saw_error = true;
+				const JsonValue *m = j.find("message");
+				sse_error_msg = (m && m->is_string()) ? m->as_string()
+				                                      : std::string(ev_data);
+				return false;
+			}
+			const JsonValue *dl = j.find("delta");
+			if (tp && tp->is_string() && tp->as_string() == "transcript.text.delta" &&
+			    dl && dl->is_string()) {
+				if (!ensure_out_stream()) {
+					body_err = true;
+					body_err_msg = "cannot open output file '" +
+					               opts.output_path + "'";
+					return false;
+				}
+				*out_stream << dl->as_string();
+				out_stream->flush();
+			} else if (tp && tp->is_string() &&
+			           tp->as_string() == "transcript.text.done") {
+				sse_saw_done = true;
+			}
+		}
+		return true;
+	};
+
+	HttpRequestOptions hopts;
+	hopts.timeout_ms = 600000;
+	hopts.inactivity_timeout = true;
+	hopts.bearer_token = api_key;
+	hopts.cancel_flag = &g_transcribe_cancel;
+	hopts.max_response_bytes = kMaxResponseBodyBytes;
+	hopts.max_sse_event_bytes = kMaxResponseBodyBytes;
+	hopts.sse_unbounded = opts.stream;
+	hopts.require_sse_done = false;
+
+	HttpStreamResult res;
+	const std::string request_url =
+		normalized_url +
+		(opts.translate ? "/v1/audio/translations" : "/v1/audio/transcriptions");
+	const int rc = http_post_stream(request_url, content_type, body, hopts, res, on_body_chunk,
+	                                on_sse_event, &err);
+
+	if (rc == -ECANCELED) {
+		std::fprintf(stderr, "cinder transcribe: interrupted\n");
+		return 130;
+	}
 	if (sse_saw_error) {
 		std::fprintf(stderr, "cinder transcribe: stream error: %s\n",
 		             sse_error_msg.c_str());
@@ -734,23 +352,25 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 		std::fprintf(stderr, "cinder transcribe: %s\n", body_err_msg.c_str());
 		return 1;
 	}
-	if (io_error) {
-		std::fprintf(stderr, "cinder transcribe: read error: %s\n", io_err_msg.c_str());
+	if (rc == -EIO) {
+		std::fprintf(stderr, "cinder transcribe: server returned HTTP %d: %s\n", res.status,
+		             res.error_body.c_str());
 		return 1;
 	}
-	if (http_status < 200 || http_status >= 300) {
-		std::fprintf(stderr, "cinder transcribe: server returned HTTP %d: %s\n",
-		             http_status, full_body.c_str());
+	if (rc != 0) {
+		std::fprintf(stderr, "cinder transcribe: %s\n", err.c_str());
 		return 1;
 	}
-	if (is_chunked && !chunk_eof) {
-		std::fprintf(stderr, "cinder transcribe: truncated chunked response\n");
-		return 1;
-	}
-	if (!is_chunked && has_content_length && received_body_bytes < content_length) {
+
+	const bool is_sse = is_sse_content_type(res.content_type);
+	if (is_sse && !sse_saw_done && !res.sse_saw_done) {
 		std::fprintf(stderr,
-		             "cinder transcribe: truncated HTTP response (%zu of %zu bytes)\n",
-		             received_body_bytes, content_length);
+		             "cinder transcribe: SSE stream ended without completion marker\n");
+		return 1;
+	}
+	if (!ensure_out_stream()) {
+		std::fprintf(stderr, "cinder transcribe: cannot open output file '%s'\n",
+		             opts.output_path.c_str());
 		return 1;
 	}
 	if (is_sse) {

@@ -48,17 +48,6 @@ bool ends_with(std::string_view s, std::string_view suf)
 	return s.size() >= suf.size() && s.substr(s.size() - suf.size()) == suf;
 }
 
-bool is_valid_adapter_name(std::string_view name)
-{
-	if (name.empty() || name.size() > 128u || name[0] == '-')
-		return false;
-	for (unsigned char c : name) {
-		if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.'))
-			return false;
-	}
-	return true;
-}
-
 std::string strip_peft_prefixes(std::string s)
 {
 	static constexpr const char *kPrefixes[] = {
@@ -786,78 +775,6 @@ const LoraTensor *LoraAdapter::find_tensor(LoraSlotKey key) const
 	if (it != tensors.end() && it->key == key)
 		return &(*it);
 	return nullptr;
-}
-
-bool parse_lora_spec(std::string_view s, LoraSpec &out, std::string *err)
-{
-	out = LoraSpec{};
-	if (s.empty()) {
-		set_err(err, "empty LoRA specification");
-		return false;
-	}
-
-	/* Optional leading "<name>=" (only when prefix before '=' is a valid adapter name and has no '/'). */
-	std::string_view rest = s;
-	if (const size_t eq = s.find('='); eq != std::string_view::npos) {
-		const std::string_view candidate = s.substr(0u, eq);
-		if (candidate.find('/') == std::string_view::npos) {
-			if (!is_valid_adapter_name(candidate)) {
-				set_err(err, "invalid LoRA adapter name '" +
-				                     std::string(candidate) +
-				                     "' (allowed: [A-Za-z0-9_.-], cannot start "
-				                     "with '-')");
-				return false;
-			}
-			out.name = std::string(candidate);
-			out.default_active = false;
-			rest = s.substr(eq + 1u);
-		}
-	}
-
-	if (rest.empty()) {
-		set_err(err, "missing LoRA adapter path");
-		return false;
-	}
-
-	/*
-	 * Optional trailing ":<scale>". When the suffix after the last ':' parses as a
-	 * numeric / floating-point literal, require it to be finite and within float range
-	 * (rejecting ":nan", ":inf", ":1e99" rather than treating them as part of the path).
-	 */
-	out.scale = 1.0f;
-	if (const size_t colon = rest.rfind(':');
-	    colon != std::string_view::npos && colon > 0u && colon + 1u < rest.size()) {
-		const std::string_view tail = rest.substr(colon + 1u);
-		if (tail.find('/') == std::string_view::npos &&
-		    !std::isspace(static_cast<unsigned char>(tail[0]))) {
-			const std::string tail_str(tail);
-			char *end = nullptr;
-			errno = 0;
-			const double dv = std::strtod(tail_str.c_str(), &end);
-			const bool parsed_entire_token =
-				(end != tail_str.c_str() &&
-			         end == tail_str.c_str() + tail_str.size());
-			if (parsed_entire_token) {
-				if ((errno == ERANGE && std::fabs(dv) > 1.0) ||
-				    !std::isfinite(dv) ||
-				    std::fabs(dv) > static_cast<double>(
-							    std::numeric_limits<float>::max())) {
-					set_err(err, "LoRA scale must be a finite float: '" +
-					                     tail_str + "'");
-					return false;
-				}
-				out.scale = static_cast<float>(dv);
-				rest = rest.substr(0u, colon);
-			}
-		}
-	}
-
-	if (rest.empty()) {
-		set_err(err, "missing LoRA adapter path");
-		return false;
-	}
-	out.path = std::string(rest);
-	return true;
 }
 
 bool resolve_lora_target_for_model(const LoraTensor &t, const ModelConfig &cfg,

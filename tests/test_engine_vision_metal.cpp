@@ -772,11 +772,14 @@ static bool run_llm_scenario(ComputeBackend &be, const ModelStore &st, const Mod
 	}
 	/* A scope plan with capture flags selects the per-layer command-buffer path (DeepStack before steering). */
 	scope::ScopeStepCapture cap;
-	if (plan)
-		be.set_scope_context(plan, &cap);
+	ScopeCapability *be_scope = plan ? be.scope_capability() : nullptr;
+	if (plan) {
+		STEP(be_scope != nullptr, "ScopeCapability expected");
+		be_scope->set_scope_context(plan, &cap);
+	}
 	const int prefill_rc = be.run_layer_range_slot(0u, L, 0u, 0u, n);
-	if (plan)
-		be.set_scope_context(nullptr, nullptr);
+	if (be_scope)
+		be_scope->set_scope_context(nullptr, nullptr);
 	STEP(prefill_rc == 0, "prefill");
 	STEP(be.final_norm_and_lm_head(n, true, row.data()) == 0, "prefill logits");
 	push("prefill");

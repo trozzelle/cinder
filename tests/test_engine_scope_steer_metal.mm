@@ -545,7 +545,7 @@ void test_dense_llama_steering_metal_vs_cpu()
 		be.reset_slot(0u);
 		const BatchItem bi{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 		CHECK(be.reserve_batch_kv_blocks(&bi, 1u) == 0, "reserve failed");
-		be.set_scope_context(plan, cap);
+		be.scope_capability()->set_scope_context(plan, cap);
 		CHECK(be.embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0, "embed failed");
 		CHECK(be.run_layer_range_slot(0u, cfg.n_layers, 0u, 0u,
 					      static_cast<uint32_t>(prompt.size())) == 0,
@@ -554,7 +554,7 @@ void test_dense_llama_steering_metal_vs_cpu()
 		CHECK(be.final_norm_and_lm_head(static_cast<uint32_t>(prompt.size()), true,
 						logits_out.data()) == 0,
 		      "final_norm_and_lm_head failed");
-		be.set_scope_context(nullptr, nullptr);
+		be.scope_capability()->set_scope_context(nullptr, nullptr);
 	};
 
 	std::vector<float> base_cpu, base_mtl;
@@ -625,8 +625,8 @@ void test_dense_llama_steering_metal_vs_cpu()
 	b_op0.only_at_pos = 0;
 	slot0_plan.steer_ops.push_back(b_op0);
 	const scope::ScopePlan *bplans[2] = {&slot0_plan, &miss_plan};
-	cpu->set_scope_context_batched(bplans, nullptr, 2u);
-	mtl->set_scope_context_batched(bplans, nullptr, 2u);
+	cpu->scope_capability()->set_scope_context_batched(bplans, nullptr, 2u);
+	mtl->scope_capability()->set_scope_context_batched(bplans, nullptr, 2u);
 	CHECK(cpu->embed_tokens(btoks, 2u) == 0 && mtl->embed_tokens(btoks, 2u) == 0, "batched embed failed");
 	CHECK(cpu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
 		      mtl->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0,
@@ -635,8 +635,8 @@ void test_dense_llama_steering_metal_vs_cpu()
 	CHECK(cpu->final_norm_and_lm_head(2u, false, blog_cpu.data()) == 0 &&
 		      mtl->final_norm_and_lm_head(2u, false, blog_mtl.data()) == 0,
 	      "batched head failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	CHECK(max_abs_diff(blog_mtl, blog_cpu) < 1e-4f,
 	      "llama batched null-capture diff=" + std::to_string(max_abs_diff(blog_mtl, blog_cpu)));
 
@@ -679,7 +679,7 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 		be.reset_slot(0u);
 		const BatchItem bi{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 		CHECK(be.reserve_batch_kv_blocks(&bi, 1u) == 0, "reserve failed");
-		be.set_scope_context(plan, cap);
+		be.scope_capability()->set_scope_context(plan, cap);
 		CHECK(be.set_ple_tokens_slot(0u, prompt.data(), 0u,
 					     static_cast<uint32_t>(prompt.size())) == 0,
 		      "set_ple_tokens_slot failed");
@@ -691,7 +691,7 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 		CHECK(be.final_norm_and_lm_head(static_cast<uint32_t>(prompt.size()), true,
 						logits_out.data()) == 0,
 		      "final_norm_and_lm_head failed");
-		be.set_scope_context(nullptr, nullptr);
+		be.scope_capability()->set_scope_context(nullptr, nullptr);
 	};
 
 	std::vector<float> base_cpu, base_mtl;
@@ -744,7 +744,7 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 			const BatchItem bi{0u, 3u};
 			CHECK(mtl->reserve_batch_kv_blocks(&bi, 1u) == 0, "ple slot hist reserve failed");
 			const int32_t init_toks[3] = {5, 11, 17};
-			mtl->set_scope_context(nullptr, nullptr);
+			mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 			CHECK(mtl->set_ple_tokens_slot(0u, init_toks, 0u, 3u) == 0, "init ple slot failed");
 			CHECK(mtl->embed_tokens(init_toks, 3u) == 0, "init embed failed");
 			CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0, "init run failed");
@@ -752,9 +752,9 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 				scope::ScopePlan dl_mid;
 				dl_mid.disable_lookup = true;
 				const int32_t bogus = 41;
-				mtl->set_scope_context(&dl_mid, nullptr);
+				mtl->scope_capability()->set_scope_context(&dl_mid, nullptr);
 				CHECK(mtl->set_ple_tokens_slot(0u, &bogus, 2u, 1u) == 0, "dl ple slot failed");
-				mtl->set_scope_context(nullptr, nullptr);
+				mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 			}
 			const int32_t tok3 = 23;
 			CHECK(mtl->set_ple_tokens_slot(0u, &tok3, 3u, 1u) == 0, "step3 ple slot failed");
@@ -818,8 +818,10 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 		scope::ScopeStepCapture *bcaps_cpu[2] = {&bcap_cpu[0], &bcap_cpu[1]};
 		scope::ScopeStepCapture *bcaps_mtl[2] = {&bcap_mtl[0], &bcap_mtl[1]};
 
-		cpu->set_scope_context_batched(bplans, with_captures ? bcaps_cpu : nullptr, 2u);
-		mtl->set_scope_context_batched(bplans, with_captures ? bcaps_mtl : nullptr, 2u);
+		cpu->scope_capability()->set_scope_context_batched(
+			bplans, with_captures ? bcaps_cpu : nullptr, 2u);
+		mtl->scope_capability()->set_scope_context_batched(
+			bplans, with_captures ? bcaps_mtl : nullptr, 2u);
 
 		const BatchItem dec_items[2] = {{0u, 2u}, {1u, 2u}};
 		const int32_t dec_toks[2] = {17, 39};
@@ -835,8 +837,8 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 		CHECK(cpu->final_norm_and_lm_head(2u, false, log_cpu.data()) == 0 &&
 			      mtl->final_norm_and_lm_head(2u, false, log_mtl.data()) == 0,
 		      "mixed head failed");
-		cpu->set_scope_context(nullptr, nullptr);
-		mtl->set_scope_context(nullptr, nullptr);
+		cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+		mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 
 		CHECK(max_abs_diff(log_mtl, log_cpu) < 1e-4f,
 		      std::string("mixed batched ") + (with_captures ? "captured" : "nullcap") +
@@ -899,8 +901,8 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 			p.flags = 0u;
 			p.lens_layers.clear();
 		}
-		cpu->set_scope_context(&p, with_cap ? &scpu : nullptr);
-		mtl->set_scope_context(&p, with_cap ? &smtl : nullptr);
+		cpu->scope_capability()->set_scope_context(&p, with_cap ? &scpu : nullptr);
+		mtl->scope_capability()->set_scope_context(&p, with_cap ? &smtl : nullptr);
 		const int32_t toks[2] = {5, 11};
 		CHECK(cpu->set_ple_tokens_slot(0u, toks, 0u, 2u) == 0 &&
 			      mtl->set_ple_tokens_slot(0u, toks, 0u, 2u) == 0,
@@ -925,8 +927,8 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 		CHECK(cpu->final_norm_and_lm_head(2u, true, lc.data()) == 0 &&
 			      mtl->final_norm_and_lm_head(2u, true, lm.data()) == 0,
 		      "split slot head failed");
-		cpu->set_scope_context(nullptr, nullptr);
-		mtl->set_scope_context(nullptr, nullptr);
+		cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+		mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 		CHECK(max_abs_diff(lm, lc) < 1e-4f,
 		      "qwen4exp split slot steered logits diff=" + std::to_string(max_abs_diff(lm, lc)));
 		if (with_cap)
@@ -953,8 +955,8 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 	sb_op1.only_at_pos = 0;
 	sb_p1.steer_ops.push_back(sb_op1);
 	const scope::ScopePlan *sb_plans[2] = {&sb_p0, &sb_p1};
-	cpu->set_scope_context_batched(sb_plans, nullptr, 2u);
-	mtl->set_scope_context_batched(sb_plans, nullptr, 2u);
+	cpu->scope_capability()->set_scope_context_batched(sb_plans, nullptr, 2u);
+	mtl->scope_capability()->set_scope_context_batched(sb_plans, nullptr, 2u);
 	CHECK(cpu->set_ple_tokens_batched(sbitems, sbtoks, 2u) == 0 &&
 		      mtl->set_ple_tokens_batched(sbitems, sbtoks, 2u) == 0,
 	      "split batch ple failed");
@@ -978,8 +980,8 @@ void test_qwen4exp_mhc_ple_moe_steering_and_disable_lookup()
 	CHECK(cpu->final_norm_and_lm_head(2u, false, sbl_cpu.data()) == 0 &&
 		      mtl->final_norm_and_lm_head(2u, false, sbl_mtl.data()) == 0,
 	      "split batch head failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	CHECK(max_abs_diff(sbl_mtl, sbl_cpu) < 1e-4f,
 	      "qwen4exp split batch null-capture logits diff=" +
 		      std::to_string(max_abs_diff(sbl_mtl, sbl_cpu)));
@@ -1023,7 +1025,7 @@ void test_inkling2_steering_metal_vs_cpu()
 		be.reset_slot(0u);
 		const BatchItem bi{0u, static_cast<uint32_t>(prompt.size() - 1u)};
 		CHECK(be.reserve_batch_kv_blocks(&bi, 1u) == 0, "ink2 reserve failed");
-		be.set_scope_context(plan, cap);
+		be.scope_capability()->set_scope_context(plan, cap);
 		CHECK(be.embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0, "ink2 embed failed");
 		CHECK(be.run_layer_range_slot(0u, cfg.n_layers, 0u, 0u,
 					      static_cast<uint32_t>(prompt.size())) == 0,
@@ -1032,7 +1034,7 @@ void test_inkling2_steering_metal_vs_cpu()
 		CHECK(be.final_norm_and_lm_head(static_cast<uint32_t>(prompt.size()), true,
 						logits_out.data()) == 0,
 		      "ink2 head failed");
-		be.set_scope_context(nullptr, nullptr);
+		be.scope_capability()->set_scope_context(nullptr, nullptr);
 	};
 
 	std::vector<float> base_cpu, base_mtl;
@@ -1096,8 +1098,8 @@ void test_inkling2_steering_metal_vs_cpu()
 	bop0.only_at_pos = 0;
 	bp0.steer_ops.push_back(bop0);
 	const scope::ScopePlan *bplans[2] = {&bp0, &miss_plan};
-	cpu->set_scope_context_batched(bplans, nullptr, 2u);
-	mtl->set_scope_context_batched(bplans, nullptr, 2u);
+	cpu->scope_capability()->set_scope_context_batched(bplans, nullptr, 2u);
+	mtl->scope_capability()->set_scope_context_batched(bplans, nullptr, 2u);
 	CHECK(cpu->embed_tokens(btoks, 2u) == 0 && mtl->embed_tokens(btoks, 2u) == 0, "ink2 batch embed failed");
 	CHECK(cpu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
 		      mtl->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0,
@@ -1106,8 +1108,8 @@ void test_inkling2_steering_metal_vs_cpu()
 	CHECK(cpu->final_norm_and_lm_head(2u, false, blog_cpu.data()) == 0 &&
 		      mtl->final_norm_and_lm_head(2u, false, blog_mtl.data()) == 0,
 	      "ink2 batch head failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	CHECK(max_abs_diff(blog_mtl, blog_cpu) < 1e-4f,
 	      "ink2 batched null-capture logits diff=" + std::to_string(max_abs_diff(blog_mtl, blog_cpu)));
 
@@ -1129,8 +1131,8 @@ void test_inkling2_steering_metal_vs_cpu()
 	scope::ScopeStepCapture mcap_cpu0, mcap_mtl0;
 	scope::ScopeStepCapture *mcaps_cpu[2] = {&mcap_cpu0, nullptr};
 	scope::ScopeStepCapture *mcaps_mtl[2] = {&mcap_mtl0, nullptr};
-	cpu->set_scope_context_batched(mplans, mcaps_cpu, 2u);
-	mtl->set_scope_context_batched(mplans, mcaps_mtl, 2u);
+	cpu->scope_capability()->set_scope_context_batched(mplans, mcaps_cpu, 2u);
+	mtl->scope_capability()->set_scope_context_batched(mplans, mcaps_mtl, 2u);
 	CHECK(cpu->embed_tokens(btoks, 2u) == 0 && mtl->embed_tokens(btoks, 2u) == 0, "ink2 mixed embed failed");
 	CHECK(cpu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
 		      mtl->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0,
@@ -1139,8 +1141,8 @@ void test_inkling2_steering_metal_vs_cpu()
 	CHECK(cpu->final_norm_and_lm_head(2u, false, mlog_cpu.data()) == 0 &&
 		      mtl->final_norm_and_lm_head(2u, false, mlog_mtl.data()) == 0,
 	      "ink2 mixed head failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	CHECK(max_abs_diff(mlog_mtl, mlog_cpu) < 1e-4f,
 	      "ink2 mixed capture+nullcap batched logits diff=" +
 		      std::to_string(max_abs_diff(mlog_mtl, mlog_cpu)));
@@ -1157,8 +1159,8 @@ void test_inkling2_steering_metal_vs_cpu()
 		      mtl->reserve_batch_kv_blocks(&sbi, 1u) == 0,
 	      "ink2 split slot reserve failed");
 	scope::ScopeStepCapture scpu, smtl;
-	cpu->set_scope_context(&plan, &scpu);
-	mtl->set_scope_context(&plan, &smtl);
+	cpu->scope_capability()->set_scope_context(&plan, &scpu);
+	mtl->scope_capability()->set_scope_context(&plan, &smtl);
 	const int32_t stoks[2] = {3, 7};
 	CHECK(cpu->embed_tokens(stoks, 2u) == 0 && mtl->embed_tokens(stoks, 2u) == 0, "ink2 split embed failed");
 	for (uint32_t v = 0u; v < NV; v++) {
@@ -1179,8 +1181,8 @@ void test_inkling2_steering_metal_vs_cpu()
 	CHECK(cpu->final_norm_and_lm_head(2u, true, sl_cpu.data()) == 0 &&
 		      mtl->final_norm_and_lm_head(2u, true, sl_mtl.data()) == 0,
 	      "ink2 split head failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	CHECK(max_abs_diff(sl_mtl, sl_cpu) < 1e-4f,
 	      "ink2 split slot logits diff=" + std::to_string(max_abs_diff(sl_mtl, sl_cpu)));
 	check_captures_match("ink2_split_slot", smtl, scpu);
@@ -1193,8 +1195,8 @@ void test_inkling2_steering_metal_vs_cpu()
 	CHECK(cpu->reserve_batch_kv_blocks(bitems, 2u) == 0 &&
 		      mtl->reserve_batch_kv_blocks(bitems, 2u) == 0,
 	      "ink2 split batch reserve failed");
-	cpu->set_scope_context_batched(mplans, nullptr, 2u);
-	mtl->set_scope_context_batched(mplans, nullptr, 2u);
+	cpu->scope_capability()->set_scope_context_batched(mplans, nullptr, 2u);
+	mtl->scope_capability()->set_scope_context_batched(mplans, nullptr, 2u);
 	CHECK(cpu->embed_tokens(stoks, 2u) == 0 && mtl->embed_tokens(stoks, 2u) == 0, "ink2 split batch embed failed");
 	for (uint32_t v = 0u; v < NV; v++) {
 		uint32_t rc_cpu = 0u, rc_mtl = 0u;
@@ -1214,8 +1216,8 @@ void test_inkling2_steering_metal_vs_cpu()
 	CHECK(cpu->final_norm_and_lm_head(2u, false, sbl_cpu.data()) == 0 &&
 		      mtl->final_norm_and_lm_head(2u, false, sbl_mtl.data()) == 0,
 	      "ink2 split batch head failed");
-	cpu->set_scope_context(nullptr, nullptr);
-	mtl->set_scope_context(nullptr, nullptr);
+	cpu->scope_capability()->set_scope_context(nullptr, nullptr);
+	mtl->scope_capability()->set_scope_context(nullptr, nullptr);
 	CHECK(max_rel_diff(sbl_mtl, sbl_cpu) < 1e-4f,
 	      "ink2 split batch null-capture logits rel_diff=" +
 		      std::to_string(max_rel_diff(sbl_mtl, sbl_cpu)));

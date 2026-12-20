@@ -851,7 +851,8 @@ int decode_video_container_bytes(const uint8_t *data, size_t len, const std::str
 		if (!dir.empty() && dir.back() != '/')
 			dir.push_back('/');
 
-		std::string tmpl = dir + "cinder-vid-XXXXXX" + ext;
+		std::string tmpl = dir + "cinder-vid-" +
+		                   std::to_string(static_cast<long>(::getpid())) + "-XXXXXX" + ext;
 		TempFileGuard guard;
 		guard.fd = ::mkstemps(&tmpl[0], static_cast<int>(ext.size()));
 		if (guard.fd < 0)

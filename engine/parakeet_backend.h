@@ -12,6 +12,7 @@
 #include "parakeet_config.h"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -19,6 +20,10 @@
 
 namespace cinder
 {
+
+class MetalRuntime;
+class HipRuntime;
+struct HipRuntimeConfig;
 
 struct ParakeetLinearF32 {
 	uint32_t out_dim = 0u;
@@ -123,10 +128,12 @@ public:
 	virtual ~ParakeetBackend() = default;
 
 	virtual const char *name() const = 0;
+	virtual size_t memory_bytes() const = 0;
 
 	/* Load weights and allocate reusable encoder/decoder scratch buffers. */
 	virtual int init(const ModelStore &store, const ParakeetConfig &cfg,
 	                 std::string *err = nullptr) = 0;
+	virtual void unload() = 0;
 
 	/*
 	 * Encode `mel` ([n_mels, n_frames] row-major FP32) through FastConformer
@@ -166,8 +173,10 @@ public:
 };
 
 std::unique_ptr<ParakeetBackend> create_cpu_parakeet_backend();
-std::unique_ptr<ParakeetBackend> create_metal_parakeet_backend();
-std::unique_ptr<ParakeetBackend> create_hip_parakeet_backend();
+std::unique_ptr<ParakeetBackend> create_metal_parakeet_backend(MetalRuntime *shared_rt = nullptr);
+std::unique_ptr<ParakeetBackend>
+create_hip_parakeet_backend(HipRuntime *shared_rt = nullptr,
+                            const HipRuntimeConfig *rt_cfg = nullptr);
 
 } /* namespace cinder */
 
