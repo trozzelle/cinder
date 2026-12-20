@@ -513,11 +513,6 @@ int apply_sampler_fields(const OpenAiSamplerFields &f, const EngineOptions &defa
 	return validate_sampling_filters(filt, &err);
 }
 
-std::string utf8_lossy(std::string_view s)
-{
-	return openai_utf8_lossy(s);
-}
-
 /* ---- Protocol adapters (/v1/messages, /v1/responses) ---- */
 
 /* The Anthropic-style endpoints: their errors use the {"type":"error",...} envelope. */
@@ -546,130 +541,6 @@ void send_ollama_error(int fd, int code, const std::string &msg,
 {
 	send_http_response(fd, code, "application/json", format_ollama_error(msg), reply_ctx);
 }
-
-/*
- * Splits the token stream of one generation into reasoning, answer text and completed tool calls for the protocol
- * adapters. What it reports follows the model's own order, in whole UTF-8 characters (invalid bytes become U+FFFD,
- * JSON cannot carry them): reasoning, then answer text, each tool call once its closing tag has arrived. With
- * parallel_calls == false only the first call is reported.
- */
-class OutputRouter {
-public:
-	struct Sink {
-		std::function<void(const std::string &)>    reasoning;
-		std::function<void(const std::string &)>    text;
-		std::function<void(const ParsedToolCall &)> tool_call;
-	};
-
-	OutputRouter(bool split_reasoning, bool tools_active, ToolCallFormat fmt, const std::vector<ToolFunction> *tools,
-		     bool well_formed, bool parallel_calls, Sink sink)
-		: reasoning_(split_reasoning, false),
-		  tools_active_(tools_active),
-		  calls_parser_(fmt, tools),
-		  parallel_(parallel_calls),
-		  sink_(std::move(sink))
-	{
-		/* Under a grammar the output is well formed: no recovery heuristics for malformed calls. */
-		calls_parser_.set_well_formed(well_formed);
-	}
-
-	/*
-	 * Advance UTF-8, reasoning, and tool-call stream parsers across a prefilled
-	 * assistant reply prefix (used by X-Scope-Edit) without emitting output or
-	 * counting those pre-edit tokens toward new reply stats.
-	 */
-	void prime(const Tokenizer &tok, const std::vector<int32_t> &reply_prefix)
-	{
-		for (int32_t tid : reply_prefix) {
-			if (tid >= 0 && tok.is_eos(tid))
-				continue;
-			const std::string whole = utf8_.feed(tok.decode_token(tid));
-			if (whole.empty())
-				continue;
-			const ReasoningDelta d = reasoning_.feed(whole);
-			if (tools_active_ && !d.content.empty()) {
-				std::string                 discard_text;
-				std::vector<ParsedToolCall> discard_calls;
-				calls_parser_.feed(d.content, discard_text, discard_calls);
-			}
-		}
-	}
-
-	/* The text of one generated token. */
-	void feed(const std::string &piece)
-	{
-		const std::string whole = utf8_.feed(piece);
-		if (whole.empty())
-			return;
-		const ReasoningDelta d = reasoning_.feed(whole);
-		if (!d.reasoning.empty() && d.content.empty())
-			reasoning_tokens_++;
-		route(d);
-	}
-
-	/* End of generation: whatever the parsers still hold back. */
-	void finish()
-	{
-		const std::string rest = utf8_.finish();
-		if (!rest.empty())
-			route(reasoning_.feed(rest));
-		route(reasoning_.finish());
-		if (tools_active_) {
-			std::string                 text;
-			std::vector<ParsedToolCall> calls;
-			calls_parser_.finish(text, calls);
-			deliver(text, calls);
-		}
-	}
-
-	size_t   tool_calls() const { return calls_; }
-	/* Generated tokens that carried only reasoning text (a count, not an exact split at the block's edges). */
-	uint32_t reasoning_tokens() const { return reasoning_tokens_; }
-
-private:
-	ReasoningStreamParser  reasoning_;
-	Utf8StreamBuffer       utf8_;
-	bool                   tools_active_;
-	ToolCallStreamParser   calls_parser_;
-	bool                   parallel_;
-	Sink                   sink_;
-	size_t                 calls_            = 0u;
-	uint32_t               reasoning_tokens_ = 0u;
-
-	void route(const ReasoningDelta &d)
-	{
-		if (!d.reasoning.empty() && sink_.reasoning)
-			sink_.reasoning(utf8_lossy(d.reasoning));
-		if (d.content.empty())
-			return;
-		if (!tools_active_) {
-			if (sink_.text)
-				sink_.text(utf8_lossy(d.content));
-			return;
-		}
-		std::string                 text;
-		std::vector<ParsedToolCall> calls;
-		calls_parser_.feed(d.content, text, calls);
-		deliver(text, calls);
-	}
-
-	void deliver(const std::string &text, const std::vector<ParsedToolCall> &calls)
-	{
-		if (!text.empty() && sink_.text)
-			sink_.text(utf8_lossy(text));
-		for (const ParsedToolCall &c : calls) {
-			if (!parallel_ && calls_ >= 1u)
-				break;
-			calls_++;
-			if (!sink_.tool_call)
-				continue;
-			ParsedToolCall clean;
-			clean.name      = utf8_lossy(c.name);
-			clean.arguments = utf8_lossy(c.arguments);
-			sink_.tool_call(clean);
-		}
-	}
-};
 
 } /* namespace */
 
@@ -855,113 +726,34 @@ int CinderServer::wait_ready(uint32_t timeout_ms, std::string *err)
 	return -EIO;
 }
 
-void CinderServer::fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jobs,
-				     const char *err_msg) const
-{
-	for (auto &j : jobs) {
-		{
-			std::lock_guard<std::mutex> jlk(j->mu);
-			j->stats.cancelled = true;
-			j->rc              = -ECANCELED;
-			j->err             = err_msg ? err_msg : "request cancelled";
-			j->done            = true;
-		}
-		j->notify_waiters();
-	}
-	jobs.clear();
-}
-
-void CinderServer::fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>> &jobs,
-					   const char *err_msg) const
-{
-	for (auto &j : jobs) {
-		std::lock_guard<std::mutex> jlk(j->mu);
-		j->rc   = -ECANCELED;
-		j->err  = err_msg ? err_msg : "request cancelled";
-		j->done = true;
-		j->cv.notify_all();
-	}
-	jobs.clear();
-}
-
-void CinderServer::fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob>> &jobs,
-                                            const char *err_msg) const
-{
-	for (auto &j : jobs) {
-		std::lock_guard<std::mutex> jlk(j->mu);
-		j->rc = -ECANCELED;
-		j->err = err_msg ? err_msg : "request cancelled";
-		j->done = true;
-		j->cv.notify_all();
-	}
-	jobs.clear();
-}
-
-struct CinderServer::AudioJob {
+struct CinderServer::AudioJob : public QueuedJobBase {
 	DecodedAudio audio;
 	SttRequest req;
 	SttResult result;
-	std::atomic<bool> cancel_flag{false};
-	std::mutex mu;
-	std::condition_variable cv;
 	std::deque<std::string> delta_queue;
-	bool done = false;
-	int rc = 0;
-	std::string err;
 };
 
-struct CinderServer::TtsJob {
+struct CinderServer::TtsJob : public QueuedJobBase {
 	TtsRequest req;
 	TtsResult result;
 	bool streaming = false;
 	bool register_voice = false;
 	std::string register_voice_name;
-	std::atomic<bool> cancel_flag{false};
-	std::mutex mu;
-	std::condition_variable cv;
 	std::deque<std::vector<float>> pcm_queue;
-	bool done = false;
-	int rc = 0;
-	std::string err;
 };
 
-void CinderServer::fail_pending_audio_jobs(std::deque<std::shared_ptr<AudioJob>> &jobs,
-                                           const char *err_msg) const
+ServeQueuePolicy CinderServer::make_queue_policy_locked(std::string full_msg,
+                                                        std::string paused_msg) const
 {
-	for (auto &j : jobs) {
-		std::lock_guard<std::mutex> jlk(j->mu);
-		j->rc = -ECANCELED;
-		j->err = err_msg ? err_msg : "request cancelled";
-		j->done = true;
-		j->cv.notify_all();
-	}
-	jobs.clear();
-}
-
-void CinderServer::fail_pending_tts_jobs(std::deque<std::shared_ptr<TtsJob>> &jobs,
-                                         const char *err_msg) const
-{
-	for (auto &j : jobs) {
-		std::lock_guard<std::mutex> jlk(j->mu);
-		j->rc = -ECANCELED;
-		j->err = err_msg ? err_msg : "request cancelled";
-		j->done = true;
-		j->cv.notify_all();
-	}
-	jobs.clear();
-}
-
-void CinderServer::fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
-						const char *err_msg) const
-{
-	for (auto &t : tasks) {
-		std::lock_guard<std::mutex> tlk(t->mu);
-		t->rc   = -ECANCELED;
-		t->err  = err_msg ? err_msg : "task cancelled";
-		t->done = true;
-		t->cv.notify_all();
-	}
-	tasks.clear();
+	ServeQueuePolicy p;
+	p.ready = !stop_requested_.load(std::memory_order_acquire) &&
+	          phase_.load(std::memory_order_acquire) == Phase::Ready;
+	p.exclusive_paused = exclusive_lease_active_;
+	p.pause_reason = exclusive_pause_reason_;
+	p.max_queue = opts_.max_queue;
+	p.paused_msg = std::move(paused_msg);
+	p.full_msg = std::move(full_msg);
+	return p;
 }
 
 void CinderServer::record_job_metrics(const RunStats &st, uint64_t dur_us)
@@ -1007,21 +799,21 @@ void CinderServer::stop()
 	std::deque<std::shared_ptr<ExclusiveTask>> drained_exclusive;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		drained_queue.swap(queue_);
-		drained_embeds.swap(embed_queue_);
-		drained_reranks.swap(rerank_queue_);
-		drained_audio.swap(audio_queue_);
-		drained_tts.swap(tts_queue_);
-		drained_exclusive.swap(exclusive_queue_);
+		drained_queue = queue_.drain_all_locked();
+		drained_embeds = embed_queue_.drain_all_locked();
+		drained_reranks = rerank_queue_.drain_all_locked();
+		drained_audio = audio_queue_.drain_all_locked();
+		drained_tts = tts_queue_.drain_all_locked();
+		drained_exclusive = exclusive_queue_.drain_all_locked();
 		if (exclusive_lease_task_)
 			drained_exclusive.push_back(std::move(exclusive_lease_task_));
 	}
-	fail_pending_jobs(drained_queue, "server shutting down");
-	fail_pending_embed_jobs(drained_embeds, "server shutting down");
-	fail_pending_rerank_jobs(drained_reranks, "server shutting down");
-	fail_pending_audio_jobs(drained_audio, "server shutting down");
-	fail_pending_tts_jobs(drained_tts, "server shutting down");
-	fail_pending_exclusive_tasks(drained_exclusive, "server shutting down");
+	ServeJobQueue<PendingJob>::fail_drained(drained_queue, "server shutting down");
+	ServeJobQueue<EmbedJob>::fail_drained(drained_embeds, "server shutting down");
+	ServeJobQueue<RerankJob>::fail_drained(drained_reranks, "server shutting down");
+	ServeJobQueue<AudioJob>::fail_drained(drained_audio, "server shutting down");
+	ServeJobQueue<TtsJob>::fail_drained(drained_tts, "server shutting down");
+	ServeJobQueue<ExclusiveTask>::fail_drained(drained_exclusive, "server shutting down");
 	queue_cv_.notify_all();
 
 	if (scope_server_)
@@ -1302,9 +1094,10 @@ int CinderServer::request_memory_release(std::string &msg)
 		/* Ready. A request that holds a lease but has queued nothing and generates nothing is finishing its
 		 * response (or was just admitted): it drops the lease in moments, so give it a grace period. A multi-step
 		 * Scope job holds no lease between its engine steps, yet releasing would cancel it: it counts as work. */
-		const bool working = !queue_.empty() || !embed_queue_.empty() ||
-		                     !rerank_queue_.empty() || !audio_queue_.empty() ||
-		                     !tts_queue_.empty() || !exclusive_queue_.empty() ||
+		const bool working = !queue_.empty_locked() || !embed_queue_.empty_locked() ||
+		                     !rerank_queue_.empty_locked() ||
+		                     !audio_queue_.empty_locked() || !tts_queue_.empty_locked() ||
+		                     !exclusive_queue_.empty_locked() ||
 		                     exclusive_lease_task_ != nullptr || exclusive_lease_active_ ||
 		                     (engine_leases_ > 0u &&
 		                      active_requests_.load(std::memory_order_relaxed) > 0u) ||
@@ -1359,10 +1152,11 @@ bool CinderServer::begin_engine_release_locked(bool engine_idle)
 		}
 		return false;
 	}
-	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() &&
-	                   rerank_queue_.empty() && audio_queue_.empty() && tts_queue_.empty() &&
-	                   exclusive_queue_.empty() && !exclusive_lease_task_ &&
-	                   !exclusive_lease_active_ && engine_leases_ == 0u && lease_waiters_ == 0u &&
+	const bool quiet = engine_idle && queue_.empty_locked() && embed_queue_.empty_locked() &&
+	                   rerank_queue_.empty_locked() && audio_queue_.empty_locked() &&
+	                   tts_queue_.empty_locked() && exclusive_queue_.empty_locked() &&
+	                   !exclusive_lease_task_ && !exclusive_lease_active_ &&
+	                   engine_leases_ == 0u && lease_waiters_ == 0u &&
 	                   !(scope_server_ && scope_server_->has_active_job());
 	bool release = false;
 	if (release_requested_) {
@@ -1876,16 +1670,19 @@ void CinderServer::worker_loop()
 				       lease_waiters_ == 0u && !exclusive_lease_active_ &&
 				       !(scope_server_ && scope_server_->has_active_job());
 			};
-			if (!more_work && queue_.empty() && embed_queue_.empty() &&
-			    rerank_queue_.empty() && audio_queue_.empty() && tts_queue_.empty() &&
-			    exclusive_queue_.empty() && !exclusive_lease_task_ &&
-			    !release_requested_ && !unload_due() &&
+			if (!more_work && queue_.empty_locked() && embed_queue_.empty_locked() &&
+			    rerank_queue_.empty_locked() && audio_queue_.empty_locked() &&
+			    tts_queue_.empty_locked() && exclusive_queue_.empty_locked() &&
+			    !exclusive_lease_task_ && !release_requested_ && !unload_due() &&
 			    !stop_requested_.load(std::memory_order_acquire)) {
 				const auto woken = [&]() {
 					return stop_requested_.load(std::memory_order_acquire) ||
-					       !queue_.empty() || !embed_queue_.empty() ||
-					       !rerank_queue_.empty() || !audio_queue_.empty() ||
-					       !tts_queue_.empty() || !exclusive_queue_.empty() ||
+					       !queue_.empty_locked() ||
+					       !embed_queue_.empty_locked() ||
+					       !rerank_queue_.empty_locked() ||
+					       !audio_queue_.empty_locked() ||
+					       !tts_queue_.empty_locked() ||
+					       !exclusive_queue_.empty_locked() ||
 					       exclusive_lease_task_ != nullptr ||
 					       release_requested_ || unload_due();
 				};
@@ -1922,95 +1719,42 @@ void CinderServer::worker_loop()
 			if (stop_requested_.load(std::memory_order_acquire)) {
 				if (!is_dedicated)
 					engine_.cancel_all_batch_requests();
-				cancelled_queued.swap(queue_);
-				cancelled_embeds.swap(embed_queue_);
-				cancelled_reranks.swap(rerank_queue_);
-				cancelled_audio.swap(audio_queue_);
-				cancelled_tts.swap(tts_queue_);
-				cancelled_exclusive.swap(exclusive_queue_);
+				cancelled_queued = queue_.drain_all_locked();
+				cancelled_embeds = embed_queue_.drain_all_locked();
+				cancelled_reranks = rerank_queue_.drain_all_locked();
+				cancelled_audio = audio_queue_.drain_all_locked();
+				cancelled_tts = tts_queue_.drain_all_locked();
+				cancelled_exclusive = exclusive_queue_.drain_all_locked();
 				if (exclusive_lease_task_)
 					cancelled_exclusive.push_back(std::move(exclusive_lease_task_));
 			} else {
-				/* Sweep cancelled jobs directly from queue_ so disconnected
+				/* Sweep cancelled jobs directly from queues so disconnected
 				 * queued clients never stall holding sockets or queue slots. */
-				auto it = queue_.begin();
-				while (it != queue_.end()) {
-					const auto &j = *it;
-					if (j->req.cancel_flag &&
-					    j->req.cancel_flag->load(std::memory_order_relaxed)) {
-						cancelled_queued.push_back(j);
-						it = queue_.erase(it);
-					} else {
-						++it;
-					}
-				}
-
-				/* Same sweep for embedding requests whose client went away while they waited. */
-				for (auto eit = embed_queue_.begin(); eit != embed_queue_.end();) {
-					if ((*eit)->cancel_flag.load(std::memory_order_relaxed)) {
-						cancelled_embeds.push_back(*eit);
-						eit = embed_queue_.erase(eit);
-					} else {
-						++eit;
-					}
-				}
-				for (auto rit = rerank_queue_.begin();
-				     rit != rerank_queue_.end();) {
-					if ((*rit)->cancel_flag.load(std::memory_order_relaxed)) {
-						cancelled_reranks.push_back(*rit);
-						rit = rerank_queue_.erase(rit);
-					} else {
-						++rit;
-					}
-				}
-				for (auto ait = audio_queue_.begin(); ait != audio_queue_.end();) {
-					if ((*ait)->cancel_flag.load(std::memory_order_relaxed)) {
-						cancelled_audio.push_back(*ait);
-						ait = audio_queue_.erase(ait);
-					} else {
-						++ait;
-					}
-				}
-				if (is_audio && engine_idle && !audio_queue_.empty()) {
-					audio_job = std::move(audio_queue_.front());
-					audio_queue_.pop_front();
-				}
-				for (auto tit = tts_queue_.begin(); tit != tts_queue_.end();) {
-					if ((*tit)->cancel_flag.load(std::memory_order_relaxed)) {
-						cancelled_tts.push_back(*tit);
-						tit = tts_queue_.erase(tit);
-					} else {
-						++tit;
-					}
-				}
-				if (is_tts && engine_idle && !tts_queue_.empty()) {
-					tts_job = std::move(tts_queue_.front());
-					tts_queue_.pop_front();
-				}
-				for (auto xit = exclusive_queue_.begin(); xit != exclusive_queue_.end();) {
-					if ((*xit)->cancel_flag &&
-					    (*xit)->cancel_flag->load(std::memory_order_relaxed)) {
-						cancelled_exclusive.push_back(*xit);
-						xit = exclusive_queue_.erase(xit);
-					} else {
-						++xit;
-					}
-				}
-				if (exclusive_lease_task_ && exclusive_lease_task_->cancel_flag &&
-				    exclusive_lease_task_->cancel_flag->load(std::memory_order_relaxed)) {
-					cancelled_exclusive.push_back(std::move(exclusive_lease_task_));
-				}
+				cancelled_queued = queue_.sweep_cancelled_locked();
+				cancelled_embeds = embed_queue_.sweep_cancelled_locked();
+				cancelled_reranks = rerank_queue_.sweep_cancelled_locked();
+				cancelled_audio = audio_queue_.sweep_cancelled_locked();
+				if (is_audio && engine_idle && !audio_queue_.empty_locked())
+					audio_job = audio_queue_.pop_front_locked();
+				cancelled_tts = tts_queue_.sweep_cancelled_locked();
+				if (is_tts && engine_idle && !tts_queue_.empty_locked())
+					tts_job = tts_queue_.pop_front_locked();
+				cancelled_exclusive = exclusive_queue_.sweep_cancelled_locked();
+				if (exclusive_lease_task_ && exclusive_lease_task_->is_cancelled())
+					cancelled_exclusive.push_back(
+						std::move(exclusive_lease_task_));
 				/* An exclusive lease drains queued generation/embedding/lookup rounds, then holds the engine. */
-				if (exclusive_lease_task_ && queue_.empty() &&
-				    embed_queue_.empty() && rerank_queue_.empty() &&
-				    exclusive_queue_.empty()) {
+				if (exclusive_lease_task_ && queue_.empty_locked() &&
+				    embed_queue_.empty_locked() && rerank_queue_.empty_locked() &&
+				    exclusive_queue_.empty_locked()) {
 					free_slots = 0u;
 					if (engine_idle) {
 						exclusive_task = std::move(exclusive_lease_task_);
 						exclusive_is_lease = true;
 					}
-				} else if ((!embed_queue_.empty() || !rerank_queue_.empty() ||
-				            !exclusive_queue_.empty()) &&
+				} else if ((!embed_queue_.empty_locked() ||
+				            !rerank_queue_.empty_locked() ||
+				            !exclusive_queue_.empty_locked()) &&
 				           !generation_turn) {
 					/* Embeddings and rerank batches need the engine to themselves: admit nothing new while
 					 * one waits, and run it as soon as active generation slots drain. After each round the
@@ -2019,25 +1763,27 @@ void CinderServer::worker_loop()
 					if (engine_idle) {
 						for (uint32_t step = 0u; step < 3u; step++) {
 							const uint32_t qidx = (aux_rr + step) % 3u;
-							if (qidx == 0u && !embed_queue_.empty()) {
-								embed_job = std::move(
-									embed_queue_.front());
-								embed_queue_.pop_front();
+							if (qidx == 0u &&
+							    !embed_queue_.empty_locked()) {
+								embed_job =
+									embed_queue_
+										.pop_front_locked();
 								aux_rr = 1u;
 								break;
 							}
-							if (qidx == 1u && !rerank_queue_.empty()) {
-								rerank_job = std::move(
-									rerank_queue_.front());
-								rerank_queue_.pop_front();
+							if (qidx == 1u &&
+							    !rerank_queue_.empty_locked()) {
+								rerank_job =
+									rerank_queue_
+										.pop_front_locked();
 								aux_rr = 2u;
 								break;
 							}
 							if (qidx == 2u &&
-							    !exclusive_queue_.empty()) {
-								exclusive_task = std::move(
-									exclusive_queue_.front());
-								exclusive_queue_.pop_front();
+							    !exclusive_queue_.empty_locked()) {
+								exclusive_task =
+									exclusive_queue_
+										.pop_front_locked();
 								aux_rr = 0u;
 								break;
 							}
@@ -2047,38 +1793,26 @@ void CinderServer::worker_loop()
 				/* Pop at most free_slots jobs so excess waiting requests stay
 				 * in queue_, preserving --max-queue 503 backpressure and accurate
 				 * queued_requests telemetry. */
-				while (newly_queued.size() < free_slots && !queue_.empty()) {
-					newly_queued.push_back(std::move(queue_.front()));
-					queue_.pop_front();
-				}
-				has_external_waiters = !queue_.empty();
+				while (newly_queued.size() < free_slots && !queue_.empty_locked())
+					newly_queued.push_back(queue_.pop_front_locked());
+				has_external_waiters = !queue_.empty_locked();
 				release_engine = begin_engine_release_locked(
 					engine_idle && newly_queued.empty() && !embed_job &&
 					!rerank_job && !audio_job && !tts_job && !exclusive_task);
 			}
 		}
 
-		fail_pending_jobs(cancelled_queued,
-				  stop_requested_.load(std::memory_order_acquire)
-					  ? "server shutting down"
-					  : "request cancelled while queued");
-		fail_pending_embed_jobs(cancelled_embeds,
-					stop_requested_.load(std::memory_order_acquire)
-						? "server shutting down"
-						: "request cancelled while queued");
-		fail_pending_rerank_jobs(cancelled_reranks,
-		                         stop_requested_.load(std::memory_order_acquire)
-		                                 ? "server shutting down"
-		                                 : "request cancelled while queued");
-		const char *audio_cancel_msg = "request cancelled while queued";
-		if (stop_requested_.load(std::memory_order_acquire))
-			audio_cancel_msg = "server shutting down";
-		fail_pending_audio_jobs(cancelled_audio, audio_cancel_msg);
-		fail_pending_tts_jobs(cancelled_tts, audio_cancel_msg);
-		fail_pending_exclusive_tasks(cancelled_exclusive,
-					     stop_requested_.load(std::memory_order_acquire)
-						     ? "server shutting down"
-						     : "task cancelled while queued");
+		const bool stopping = stop_requested_.load(std::memory_order_acquire);
+		const char *req_msg =
+			stopping ? "server shutting down" : "request cancelled while queued";
+		const char *task_msg =
+			stopping ? "server shutting down" : "task cancelled while queued";
+		ServeJobQueue<PendingJob>::fail_drained(cancelled_queued, req_msg);
+		ServeJobQueue<EmbedJob>::fail_drained(cancelled_embeds, req_msg);
+		ServeJobQueue<RerankJob>::fail_drained(cancelled_reranks, req_msg);
+		ServeJobQueue<AudioJob>::fail_drained(cancelled_audio, req_msg);
+		ServeJobQueue<TtsJob>::fail_drained(cancelled_tts, req_msg);
+		ServeJobQueue<ExclusiveTask>::fail_drained(cancelled_exclusive, task_msg);
 		if (audio_job) {
 			{
 				GpuWatchdog::DispatchScope wd(&gpu_watchdog_, "audio");
@@ -2446,8 +2180,9 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		queued = queue_.size() + embed_queue_.size() + rerank_queue_.size() +
-		         audio_queue_.size() + tts_queue_.size() + exclusive_queue_.size() +
+		queued = queue_.size_locked() + embed_queue_.size_locked() +
+		         rerank_queue_.size_locked() + audio_queue_.size_locked() +
+		         tts_queue_.size_locked() + exclusive_queue_.size_locked() +
 		         (exclusive_lease_task_ ? 1u : 0u);
 	}
 
@@ -2621,8 +2356,9 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		queued = queue_.size() + embed_queue_.size() + rerank_queue_.size() +
-		         audio_queue_.size() + tts_queue_.size() + exclusive_queue_.size() +
+		queued = queue_.size_locked() + embed_queue_.size_locked() +
+		         rerank_queue_.size_locked() + audio_queue_.size_locked() +
+		         tts_queue_.size_locked() + exclusive_queue_.size_locked() +
 		         (exclusive_lease_task_ ? 1u : 0u);
 	}
 	const bool is_audio = audio_capable_.load(std::memory_order_acquire);
@@ -3716,26 +3452,14 @@ int CinderServer::enqueue_and_wait(int fd,
 				   const std::shared_ptr<PendingJob> &job,
 				   std::string &reject_msg)
 {
-	reject_msg.clear();
+	QueueAdmitStatus admit_status;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			reject_msg = "server shutting down";
-			return 503;
-		}
-		if (exclusive_lease_active_) {
-			reject_msg = exclusive_pause_reason_.empty()
-					     ? "server is paused for an exclusive scope job"
-					     : exclusive_pause_reason_;
-			return 503;
-		}
-		if (queue_.size() >= opts_.max_queue) {
-			reject_msg = "inference queue full";
-			return 503;
-		}
-		queue_.push_back(job);
+		admit_status =
+			queue_.admit_or_reject_locked(job, make_queue_policy_locked(), reject_msg);
 	}
+	if (admit_status != QueueAdmitStatus::Admitted)
+		return 503;
 	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
@@ -3857,28 +3581,14 @@ int CinderServer::enqueue_and_wait_many(int fd,
 	for (auto &j : jobs)
 		j->multi_wake = wake;
 
+	QueueAdmitStatus admit_status;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			reject_msg = "server shutting down";
-			return 503;
-		}
-		if (exclusive_lease_active_) {
-			reject_msg = exclusive_pause_reason_.empty()
-					     ? "server is paused for an exclusive scope job"
-					     : exclusive_pause_reason_;
-			return 503;
-		}
-		if (queue_.size() + jobs.size() > opts_.max_queue) {
-			reject_msg = jobs.size() > opts_.max_queue
-					     ? "requested n exceeds server --max-queue"
-					     : "inference queue full";
-			return 503;
-		}
-		for (auto &j : jobs)
-			queue_.push_back(j);
+		admit_status = queue_.admit_or_reject_many_locked(jobs, make_queue_policy_locked(),
+		                                                  reject_msg);
 	}
+	if (admit_status != QueueAdmitStatus::Admitted)
+		return 503;
 	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_all();
 
@@ -3987,44 +3697,20 @@ int CinderServer::enqueue_embed_and_wait(int fd,
 					 const std::shared_ptr<EmbedJob> &job,
 					 std::string &reject_msg)
 {
-	reject_msg.clear();
+	QueueAdmitStatus admit_status;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			reject_msg = "server shutting down";
-			return 503;
-		}
-		if (exclusive_lease_active_) {
-			reject_msg = exclusive_pause_reason_.empty()
-					     ? "server is paused for an exclusive scope job"
-					     : exclusive_pause_reason_;
-			return 503;
-		}
-		if (embed_queue_.size() >= opts_.max_queue) {
-			reject_msg = "inference queue full";
-			return 503;
-		}
-		embed_queue_.push_back(job);
+		admit_status = embed_queue_.admit_or_reject_locked(job, make_queue_policy_locked(),
+		                                                   reject_msg);
 	}
+	if (admit_status != QueueAdmitStatus::Admitted)
+		return 503;
 	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	/* The worker thread computes; this client thread only waits, watching for a client that went away. */
-	for (;;) {
-		{
-			std::unique_lock<std::mutex> jlk(job->mu);
-			if (!job->done)
-				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() { return job->done; });
-			if (job->done)
-				break;
-		}
-		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
-		    http::peer_disconnected(fd)) {
-			job->cancel_flag.store(true, std::memory_order_relaxed);
-			queue_cv_.notify_one();
-		}
-	}
+	embed_queue_.wait_for_completion_with_disconnect(
+		job, [fd]() { return http::peer_disconnected(fd); });
 	return 0;
 }
 
@@ -4077,43 +3763,19 @@ void CinderServer::run_embed_job(const std::shared_ptr<EmbedJob> &job)
 int CinderServer::enqueue_rerank_and_wait(int fd, const std::shared_ptr<RerankJob> &job,
                                           std::string &reject_msg)
 {
+	QueueAdmitStatus admit_status;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			reject_msg = "server shutting down";
-			return 503;
-		}
-		if (exclusive_lease_active_) {
-			reject_msg = exclusive_pause_reason_.empty()
-			                     ? "server is paused for an exclusive scope job"
-			                     : exclusive_pause_reason_;
-			return 503;
-		}
-		if (rerank_queue_.size() >= opts_.max_queue) {
-			reject_msg = "inference queue full";
-			return 503;
-		}
-		rerank_queue_.push_back(job);
+		admit_status = rerank_queue_.admit_or_reject_locked(job, make_queue_policy_locked(),
+		                                                    reject_msg);
 	}
+	if (admit_status != QueueAdmitStatus::Admitted)
+		return 503;
 	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
-	for (;;) {
-		{
-			std::unique_lock<std::mutex> jlk(job->mu);
-			if (!job->done)
-				job->cv.wait_for(jlk, std::chrono::milliseconds(25),
-				                 [&]() { return job->done; });
-			if (job->done)
-				break;
-		}
-		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
-		    http::peer_disconnected(fd)) {
-			job->cancel_flag.store(true, std::memory_order_relaxed);
-			queue_cv_.notify_one();
-		}
-	}
+	rerank_queue_.wait_for_completion_with_disconnect(
+		job, [fd]() { return http::peer_disconnected(fd); });
 	return 0;
 }
 
@@ -4151,77 +3813,52 @@ int CinderServer::enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob>
                                          const std::function<bool()> &on_keepalive,
                                          std::string &reject_msg)
 {
+	QueueAdmitStatus admit_status;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			reject_msg = "server shutting down";
-			return 503;
-		}
-		if (exclusive_lease_active_) {
-			reject_msg = exclusive_pause_reason_.empty()
-			                     ? "server is paused for an exclusive scope job"
-			                     : exclusive_pause_reason_;
-			return 503;
-		}
-		if (audio_queue_.size() >= opts_.max_queue) {
-			reject_msg = "inference queue full";
-			return 503;
-		}
-		audio_queue_.push_back(job);
+		admit_status = audio_queue_.admit_or_reject_locked(job, make_queue_policy_locked(),
+		                                                   reject_msg);
 	}
+	if (admit_status != QueueAdmitStatus::Admitted)
+		return 503;
 	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
 	auto last_wire = std::chrono::steady_clock::now();
-	for (;;) {
-		std::deque<std::string> deltas;
-		bool is_done = false;
-		{
-			std::unique_lock<std::mutex> jlk(job->mu);
-			if (!job->done && job->delta_queue.empty()) {
-				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() {
-					return job->done || !job->delta_queue.empty();
-				});
-			}
-			deltas.swap(job->delta_queue);
-			is_done = job->done;
-		}
-		if (on_delta && !job->cancel_flag.load(std::memory_order_relaxed)) {
+	std::deque<std::string> deltas;
+	audio_queue_.wait_for_stream_with_disconnect(
+		job,
+		[&](AudioJob &j) {
+			deltas.clear();
+			deltas.swap(j.delta_queue);
+			return !deltas.empty();
+		},
+		[&]() -> bool {
+			if (!on_delta)
+				return true;
 			for (const std::string &d : deltas) {
-				if (!on_delta(d)) {
-					job->cancel_flag.store(true, std::memory_order_relaxed);
-					queue_cv_.notify_one();
-					break;
-				}
+				if (!on_delta(d))
+					return false;
 				last_wire = std::chrono::steady_clock::now();
 			}
-			if (!is_done && opts_.sse_keepalive_ms > 0u && deltas.empty() &&
-			    on_keepalive && !job->cancel_flag.load(std::memory_order_relaxed)) {
-				const auto now = std::chrono::steady_clock::now();
-				const auto elapsed_ms =
-					std::chrono::duration_cast<std::chrono::milliseconds>(
-						now - last_wire)
-						.count();
-				if (elapsed_ms >= static_cast<int64_t>(opts_.sse_keepalive_ms)) {
-					if (!on_keepalive()) {
-						job->cancel_flag.store(true,
-						                       std::memory_order_relaxed);
-						queue_cv_.notify_one();
-					} else {
-						last_wire = now;
-					}
-				}
+			return true;
+		},
+		[&]() -> bool {
+			if (!on_delta || opts_.sse_keepalive_ms == 0u || !on_keepalive)
+				return true;
+			const auto now = std::chrono::steady_clock::now();
+			const auto elapsed_ms =
+				std::chrono::duration_cast<std::chrono::milliseconds>(now -
+		                                                                      last_wire)
+					.count();
+			if (elapsed_ms >= static_cast<int64_t>(opts_.sse_keepalive_ms)) {
+				if (!on_keepalive())
+					return false;
+				last_wire = now;
 			}
-		}
-		if (is_done)
-			break;
-		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
-		    http::peer_disconnected(fd)) {
-			job->cancel_flag.store(true, std::memory_order_relaxed);
-			queue_cv_.notify_one();
-		}
-	}
+			return true;
+		},
+		[fd]() { return http::peer_disconnected(fd); });
 	return 0;
 }
 
@@ -4283,58 +3920,35 @@ int CinderServer::enqueue_tts_and_wait(
 	const std::function<bool(const std::vector<float> &)> &on_pcm_chunk,
 	std::string &reject_msg)
 {
+	QueueAdmitStatus admit_status;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			reject_msg = "server shutting down";
-			return 503;
-		}
-		if (exclusive_lease_active_) {
-			reject_msg = exclusive_pause_reason_.empty()
-			                     ? "server is paused for an exclusive scope job"
-			                     : exclusive_pause_reason_;
-			return 503;
-		}
-		if (tts_queue_.size() >= opts_.max_queue) {
-			reject_msg = "inference queue full";
-			return 503;
-		}
-		tts_queue_.push_back(job);
+		admit_status = tts_queue_.admit_or_reject_locked(job, make_queue_policy_locked(),
+		                                                 reject_msg);
 	}
+	if (admit_status != QueueAdmitStatus::Admitted)
+		return 503;
 	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
 
-	for (;;) {
-		std::deque<std::vector<float>> chunks;
-		bool is_done = false;
-		{
-			std::unique_lock<std::mutex> jlk(job->mu);
-			if (!job->done && job->pcm_queue.empty()) {
-				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() {
-					return job->done || !job->pcm_queue.empty();
-				});
-			}
-			chunks.swap(job->pcm_queue);
-			is_done = job->done;
-		}
-		if (on_pcm_chunk && !job->cancel_flag.load(std::memory_order_relaxed)) {
+	std::deque<std::vector<float>> chunks;
+	tts_queue_.wait_for_stream_with_disconnect(
+		job,
+		[&](TtsJob &j) {
+			chunks.clear();
+			chunks.swap(j.pcm_queue);
+			return !chunks.empty();
+		},
+		[&]() -> bool {
+			if (!on_pcm_chunk)
+				return true;
 			for (const std::vector<float> &c : chunks) {
-				if (!on_pcm_chunk(c)) {
-					job->cancel_flag.store(true, std::memory_order_relaxed);
-					queue_cv_.notify_one();
-					break;
-				}
+				if (!on_pcm_chunk(c))
+					return false;
 			}
-		}
-		if (is_done)
-			break;
-		if (!job->cancel_flag.load(std::memory_order_relaxed) &&
-		    http::peer_disconnected(fd)) {
-			job->cancel_flag.store(true, std::memory_order_relaxed);
-			queue_cv_.notify_one();
-		}
-	}
+			return true;
+		},
+		[]() { return true; }, [fd]() { return http::peer_disconnected(fd); });
 	return 0;
 }
 
@@ -4426,34 +4040,26 @@ int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, s
 
 	auto task = std::make_shared<ExclusiveTask>();
 	task->fn = std::move(fn);
-	task->cancel_flag = cancel_flag;
+	task->external_cancel = cancel_flag;
 	task->arm_watchdog = arm_watchdog;
 	{
-		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire)) {
+		std::string reject_msg;
+		QueueAdmitStatus admit_status;
+		{
+			std::lock_guard<std::mutex> lk(queue_mu_);
+			ServeQueuePolicy policy =
+				make_queue_policy_locked("server busy: lookup queue full",
+			                                 "server paused for background scope job");
+			if (!stop_requested_.load(std::memory_order_acquire))
+				policy.not_ready_msg = "server not ready";
+			admit_status =
+				exclusive_queue_.admit_or_reject_locked(task, policy, reject_msg);
+		}
+		if (admit_status != QueueAdmitStatus::Admitted) {
 			if (err)
-				*err = "server shutting down";
-			return -ECANCELED;
+				*err = reject_msg;
+			return admit_status == QueueAdmitStatus::NotReady ? -ECANCELED : -EBUSY;
 		}
-		if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			if (err)
-				*err = "server not ready";
-			return -ECANCELED;
-		}
-		if (exclusive_lease_active_) {
-			if (err) {
-				*err = !exclusive_pause_reason_.empty()
-					       ? exclusive_pause_reason_
-					       : "server paused for background scope job";
-			}
-			return -EBUSY;
-		}
-		if (exclusive_queue_.size() >= opts_.max_queue) {
-			if (err)
-				*err = "server busy: lookup queue full";
-			return -EBUSY;
-		}
-		exclusive_queue_.push_back(task);
 	}
 	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
@@ -4508,9 +4114,9 @@ int CinderServer::run_exclusive_lease_task(const std::string &pause_reason,
 		}
 	};
 
-	auto task         = std::make_shared<ExclusiveTask>();
-	task->fn          = std::move(fn);
-	task->cancel_flag = cancel_flag;
+	auto task = std::make_shared<ExclusiveTask>();
+	task->fn = std::move(fn);
+	task->external_cancel = cancel_flag;
 
 	LeaseGuard lease_guard;
 	{
@@ -4576,22 +4182,19 @@ int CinderServer::run_internal_generate(const GenerateRequest &req,
 	job->req.cancel_flag = &job->cancel_flag;
 
 	{
-		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
+		std::string reject_msg;
+		QueueAdmitStatus admit_status;
+		{
+			std::lock_guard<std::mutex> lk(queue_mu_);
+			ServeQueuePolicy policy = make_queue_policy_locked();
+			policy.max_queue = SIZE_MAX;
+			admit_status = queue_.admit_or_reject_locked(job, policy, reject_msg);
+		}
+		if (admit_status != QueueAdmitStatus::Admitted) {
 			if (err)
-				*err = "server shutting down";
-			return -ECANCELED;
+				*err = reject_msg;
+			return admit_status == QueueAdmitStatus::NotReady ? -ECANCELED : -EBUSY;
 		}
-		if (exclusive_lease_active_) {
-			if (err) {
-				*err = !exclusive_pause_reason_.empty()
-					       ? exclusive_pause_reason_
-					       : "server is paused for an exclusive scope job";
-			}
-			return -EBUSY;
-		}
-		queue_.push_back(job);
 	}
 	const ActiveKeepAwake::Lease keep_awake_lease_ = keep_awake_lease();
 	queue_cv_.notify_one();
@@ -4657,7 +4260,7 @@ void CinderServer::execute_exclusive_task(const std::shared_ptr<ExclusiveTask> &
 	if (stop_requested_.load(std::memory_order_acquire)) {
 		rc  = -ECANCELED;
 		err = "server shutting down";
-	} else if (task->cancel_flag && task->cancel_flag->load(std::memory_order_relaxed)) {
+	} else if (task->is_cancelled()) {
 		rc  = -ECANCELED;
 		err = "task cancelled";
 	} else {
@@ -5300,51 +4903,16 @@ void CinderServer::handle_chat_completions(
 	const bool parallel_calls = parsed.parallel_tool_calls;
 	const bool split_reason = intake.split_reasoning;
 
-	struct ChatChoiceState {
-		ToolCallStreamParser tparser;
-		ReasoningStreamParser rparser;
-		Utf8StreamBuffer utf8_buf;
-		std::vector<ParsedToolCall> calls;
-		std::vector<std::string> call_ids;
-		size_t calls_sent = 0u;
+	struct ChatChoiceOutput {
+		std::vector<ParsedToolCall> tool_calls;
+		std::vector<std::string> tool_call_ids;
 		std::string full_reasoning;
 		std::string full_content;
 		bool sent_role = false;
 		std::vector<OpenAiLogprobItem> lp_all;
 		std::vector<OpenAiLogprobItem> lp_pending;
-
-		ChatChoiceState(ToolCallFormat fmt, const std::vector<ToolFunction> *tools_ptr,
-		                bool well_formed, bool split)
-			: tparser(fmt, tools_ptr), rparser(split, false)
-		{
-			tparser.set_well_formed(well_formed);
-		}
 	};
-
-	std::vector<std::unique_ptr<ChatChoiceState>> states;
-	states.reserve(n_choices);
-	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		states.push_back(
-			std::make_unique<ChatChoiceState>(intake.tool_format, &parsed.tools,
-		                                          intake.grammar != nullptr, split_reason));
-	}
-	if (!intake.scope_err.edit_reply_prefix.empty()) {
-		auto &st0 = *states[0];
-		for (int32_t tid : intake.scope_err.edit_reply_prefix) {
-			if (tid >= 0 && engine_.tokenizer().is_eos(tid))
-				continue;
-			const std::string whole =
-				st0.utf8_buf.feed(engine_.tokenizer().decode_token(tid));
-			if (whole.empty())
-				continue;
-			const ReasoningDelta d = st0.rparser.feed(whole);
-			if (tools_active && !d.content.empty()) {
-				std::string discard_text;
-				std::vector<ParsedToolCall> discard_calls;
-				st0.tparser.feed(d.content, discard_text, discard_calls);
-			}
-		}
-	}
+	std::vector<ChatChoiceOutput> choice_out(n_choices);
 
 	std::atomic<bool> sse_cancel{false};
 	SseStream sse{fd, sse_cancel, reply_ctx};
@@ -5354,59 +4922,67 @@ void CinderServer::handle_chat_completions(
 			jp->cancel_flag.store(true, std::memory_order_relaxed);
 	};
 
-	auto route_content = [&](ChatChoiceState &st, std::string_view in, std::string &out_content) {
-		if (tools_active)
-			st.tparser.feed(in, out_content, st.calls);
-		else
-			out_content.append(in);
-	};
-	auto assign_call_ids = [&](ChatChoiceState &st) {
-		if (!parallel_calls && st.calls.size() > 1u)
-			st.calls.resize(1u);
-		while (st.call_ids.size() < st.calls.size())
-			st.call_ids.push_back(make_tool_call_id());
-	};
-
 	auto send_sse_delta = [&](uint32_t ci, const std::string &reasoning,
 	                          const std::string &content, const char *finish_reason,
 	                          const JsonValue *usage_obj,
 	                          const JsonValue *tool_calls = nullptr) {
 		if (!sse.ok)
 			return;
-		auto &st = *states[ci];
-		const bool send_role = (usage_obj == nullptr) && !st.sent_role;
+		auto &co = choice_out[ci];
+		const bool send_role = (usage_obj == nullptr) && !co.sent_role;
 		if (send_role)
-			st.sent_role = true;
+			co.sent_role = true;
 		const JsonValue chunk = make_openai_chat_chunk(
 			comp_id, created_ts, model_alias_, ci, send_role, reasoning, content,
 			finish_reason, usage_obj, tool_calls, &engine_.tokenizer(),
-			usage_obj == nullptr ? &st.lp_pending : nullptr);
+			usage_obj == nullptr ? &co.lp_pending : nullptr);
 		if (usage_obj == nullptr)
-			st.lp_pending.clear();
+			co.lp_pending.clear();
 		(void)sse.send_json(chunk);
 		if (!sse.ok)
 			cancel_all_jobs();
 	};
 
-	auto flush_tool_calls = [&](uint32_t ci) {
-		auto &st = *states[ci];
-		assign_call_ids(st);
-		for (; st.calls_sent < st.calls.size(); st.calls_sent++) {
-			JsonValue arr = JsonValue::make_array();
-			arr.push_back(format_openai_tool_call(st.calls[st.calls_sent],
-			                                      st.call_ids[st.calls_sent],
-			                                      static_cast<int64_t>(st.calls_sent)));
-			send_sse_delta(ci, "", "", nullptr, nullptr, &arr);
-		}
-	};
+	ServerOutputRouter router(
+		n_choices, split_reason, tools_active, intake.tool_format, &parsed.tools,
+		intake.grammar != nullptr, parallel_calls,
+		{[&](uint32_t ci, const std::string &r) {
+			 if (stream)
+				 send_sse_delta(ci, r, "", nullptr, nullptr);
+			 else
+				 choice_out[ci].full_reasoning.append(r);
+		 },
+	         [&](uint32_t ci, const std::string &t) {
+			 if (stream)
+				 send_sse_delta(ci, "", t, nullptr, nullptr);
+			 else
+				 choice_out[ci].full_content.append(t);
+		 },
+	         [&](uint32_t ci, const ParsedToolCall &c) {
+			 auto &co = choice_out[ci];
+			 const std::string call_id = make_tool_call_id();
+			 const int64_t call_idx = static_cast<int64_t>(co.tool_calls.size());
+			 co.tool_calls.push_back(c);
+			 co.tool_call_ids.push_back(call_id);
+			 if (stream) {
+				 JsonValue arr = JsonValue::make_array();
+				 arr.push_back(format_openai_tool_call(co.tool_calls.back(),
+			                                               call_id, call_idx));
+				 send_sse_delta(ci, "", "", nullptr, nullptr, &arr);
+			 }
+		 },
+	         [&](uint32_t ci, const OpenAiLogprobItem &lp) {
+			 if (stream)
+				 choice_out[ci].lp_pending.push_back(lp);
+			 else
+				 choice_out[ci].lp_all.push_back(lp);
+		 }});
+	if (!intake.scope_err.edit_reply_prefix.empty())
+		router.prime(0u, engine_.tokenizer(), intake.scope_err.edit_reply_prefix);
 
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
 		intake.jobs[ci]->on_logprob = [&, ci](int32_t, const TokenLogprob &lp) {
-			OpenAiLogprobItem item{lp.token_id, lp.logprob, lp.top};
-			if (stream)
-				states[ci]->lp_pending.push_back(std::move(item));
-			else
-				states[ci]->lp_all.push_back(std::move(item));
+			router.feed_logprob(ci, OpenAiLogprobItem{lp.token_id, lp.logprob, lp.top});
 		};
 		intake.jobs[ci]->on_token = [&, ci](int32_t tok_id, const std::string &piece) {
 			if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
@@ -5416,21 +4992,7 @@ void CinderServer::handle_chat_completions(
 				cancel_all_jobs();
 				return;
 			}
-			auto &st = *states[ci];
-			std::string safe = st.utf8_buf.feed(piece);
-			if (!safe.empty()) {
-				ReasoningDelta d = st.rparser.feed(safe);
-				if (stream) {
-					std::string content;
-					route_content(st, d.content, content);
-					if (!d.reasoning.empty() || !content.empty())
-						send_sse_delta(ci, d.reasoning, content, nullptr, nullptr);
-					flush_tool_calls(ci);
-				} else {
-					st.full_reasoning.append(d.reasoning);
-					route_content(st, d.content, st.full_content);
-				}
-			}
+			router.feed(ci, piece);
 		};
 	}
 
@@ -5497,31 +5059,15 @@ void CinderServer::handle_chat_completions(
 
 	uint64_t total_comp_tokens = 0u;
 	std::vector<const char *> finish_reasons(n_choices, "stop");
-	std::vector<ReasoningDelta> tails(n_choices);
-	std::vector<std::string> tail_contents(n_choices);
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		auto &st = *states[ci];
 		total_comp_tokens += intake.jobs[ci]->stats.generated_tokens;
-		{
-			std::string u8_rem = st.utf8_buf.finish();
-			if (!u8_rem.empty()) {
-				ReasoningDelta d = st.rparser.feed(u8_rem);
-				tails[ci].reasoning.append(d.reasoning);
-				tails[ci].content.append(d.content);
-			}
-		}
-		ReasoningDelta fin = st.rparser.finish();
-		tails[ci].reasoning.append(fin.reasoning);
-		tails[ci].content.append(fin.content);
-		route_content(st, tails[ci].content, tail_contents[ci]);
-		if (tools_active)
-			st.tparser.finish(tail_contents[ci], st.calls);
-		assign_call_ids(st);
-		if (!st.calls.empty())
-			tool_calls_total_.fetch_add(st.calls.size(), std::memory_order_relaxed);
+		router.finish(ci);
+		const size_t n_calls = router.tool_calls(ci);
+		if (n_calls > 0u)
+			tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
 		const char *fr = compute_finish_reason(intake.jobs[ci]->req, intake.jobs[ci]->stats,
 		                                       engine_.tokenizer());
-		if (!st.calls.empty() && std::strcmp(fr, "stop") == 0)
+		if (n_calls > 0u && std::strcmp(fr, "stop") == 0)
 			fr = "tool_calls";
 		finish_reasons[ci] = fr;
 	}
@@ -5529,13 +5075,8 @@ void CinderServer::handle_chat_completions(
 		intake.jobs[0]->stats, parsed.extras.has_prediction, total_comp_tokens);
 
 	if (stream) {
-		for (uint32_t ci = 0u; ci < n_choices; ci++) {
-			if (!tails[ci].reasoning.empty() || !tail_contents[ci].empty())
-				send_sse_delta(ci, tails[ci].reasoning, tail_contents[ci], nullptr,
-				               nullptr);
-			flush_tool_calls(ci);
+		for (uint32_t ci = 0u; ci < n_choices; ci++)
 			send_sse_delta(ci, "", "", finish_reasons[ci], nullptr);
-		}
 		if (include_usage) {
 			const JsonValue usage_json = format_openai_usage(usage_stats);
 			send_sse_delta(0u, "", "", nullptr, &usage_json);
@@ -5547,16 +5088,16 @@ void CinderServer::handle_chat_completions(
 	std::vector<OpenAiChatChoice> out_choices;
 	out_choices.reserve(n_choices);
 	for (uint32_t ci = 0u; ci < n_choices; ci++) {
-		auto &st = *states[ci];
+		auto &co = choice_out[ci];
 		OpenAiChatChoice c;
 		c.index = ci;
-		c.reasoning_content = st.full_reasoning + tails[ci].reasoning;
-		c.content = st.full_content + tail_contents[ci];
-		c.tool_calls = std::move(st.calls);
-		c.tool_call_ids = std::move(st.call_ids);
+		c.reasoning_content = std::move(co.full_reasoning);
+		c.content = std::move(co.full_content);
+		c.tool_calls = std::move(co.tool_calls);
+		c.tool_call_ids = std::move(co.tool_call_ids);
 		c.finish_reason = finish_reasons[ci];
 		c.include_logprobs = intake.jobs[ci]->req.include_logprobs;
-		c.logprobs = std::move(st.lp_all);
+		c.logprobs = std::move(co.lp_all);
 		out_choices.push_back(std::move(c));
 	}
 
@@ -5872,13 +5413,17 @@ void CinderServer::handle_anthropic_messages(
 			sse.finish_eof();
 		}
 	};
-	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools,
-	                    prep.constraint() != nullptr, p.parallel_tool_calls,
-	                    {[&](const std::string &t) { emit(builder.add_thinking(t)); },
-	                     [&](const std::string &t) { emit(builder.add_text(t)); },
-	                     [&](const ParsedToolCall &c) {
-				     emit(builder.add_tool_use(make_anthropic_tool_use_id(), c.name, c.arguments));
-			     }});
+	ServerOutputRouter router(
+		prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools,
+		prep.constraint() != nullptr, p.parallel_tool_calls,
+		ServerOutputRouter::SingleSink{
+			[&](const std::string &t) { emit(builder.add_thinking(t)); },
+			[&](const std::string &t) { emit(builder.add_text(t)); },
+			[&](const ParsedToolCall &c) {
+				emit(builder.add_tool_use(make_anthropic_tool_use_id(), c.name,
+		                                          c.arguments));
+			},
+			{}});
 	if (!prep.scope_err.edit_reply_prefix.empty())
 		router.prime(engine_.tokenizer(), prep.scope_err.edit_reply_prefix);
 
@@ -6044,7 +5589,7 @@ void CinderServer::handle_tokenize(int fd, const std::string &body,
 		if (with_pieces) {
 			JsonValue pc = JsonValue::make_object();
 			pc["id"] = static_cast<int64_t>(id);
-			pc["piece"] = utf8_lossy(engine_.tokenizer().decode_token(id));
+			pc["piece"] = openai_utf8_lossy(engine_.tokenizer().decode_token(id));
 			pieces.push_back(std::move(pc));
 		}
 	}
@@ -6092,7 +5637,7 @@ void CinderServer::handle_detokenize(int fd, const std::string &body,
 		text += engine_.tokenizer().decode_token(static_cast<int32_t>(id));
 	}
 	JsonValue root = JsonValue::make_object();
-	root["content"] = utf8_lossy(text);
+	root["content"] = openai_utf8_lossy(text);
 	send_http_response(fd, 200, "application/json", json_stringify(root), reply_ctx);
 }
 
@@ -6232,14 +5777,17 @@ void CinderServer::handle_responses(int fd, const std::string &body,
 			sse.finish_eof();
 		}
 	};
-	OutputRouter router(
+	ServerOutputRouter router(
 		prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools,
 		prep.constraint() != nullptr, p.parallel_tool_calls,
-		{[&](const std::string &t) { emit(builder.add_reasoning(t)); },
-	         [&](const std::string &t) { emit(builder.add_text(t)); },
-	         [&](const ParsedToolCall &c) {
-			 emit(builder.add_function_call(make_tool_call_id(), c.name, c.arguments));
-		 }});
+		ServerOutputRouter::SingleSink{
+			[&](const std::string &t) { emit(builder.add_reasoning(t)); },
+			[&](const std::string &t) { emit(builder.add_text(t)); },
+			[&](const ParsedToolCall &c) {
+				emit(builder.add_function_call(make_tool_call_id(), c.name,
+		                                               c.arguments));
+			},
+			{}});
 	if (!prep.scope_err.edit_reply_prefix.empty())
 		router.prime(engine_.tokenizer(), prep.scope_err.edit_reply_prefix);
 
@@ -7122,36 +6670,38 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g,
 			nd.finish_eof();
 		}
 	};
-	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, g.spec.tools,
-	                    prep.constraint() != nullptr,
-	                    /*parallel_calls=*/true,
-	                    {[&](const std::string &t) {
-				     if (g.stream) {
-					     OllamaChunk c;
-					     c.thinking = t;
-					     emit(std::move(c));
-				     } else {
-					     whole.thinking += t;
-				     }
-			     },
-	                     [&](const std::string &t) {
-				     if (g.stream) {
-					     OllamaChunk c;
-					     c.content = t;
-					     emit(std::move(c));
-				     } else {
-					     whole.content += t;
-				     }
-			     },
-	                     [&](const ParsedToolCall &tc) {
-				     if (g.stream) {
-					     OllamaChunk c;
-					     c.tool_calls.push_back(tc);
-					     emit(std::move(c));
-				     } else {
-					     whole.tool_calls.push_back(tc);
-				     }
-			     }});
+	ServerOutputRouter router(
+		prep.split_reasoning, prep.tools_active, prep.tool_format, g.spec.tools,
+		prep.constraint() != nullptr,
+		/*parallel_calls=*/true,
+		ServerOutputRouter::SingleSink{[&](const std::string &t) {
+						       if (g.stream) {
+							       OllamaChunk c;
+							       c.thinking = t;
+							       emit(std::move(c));
+						       } else {
+							       whole.thinking += t;
+						       }
+					       },
+	                                       [&](const std::string &t) {
+						       if (g.stream) {
+							       OllamaChunk c;
+							       c.content = t;
+							       emit(std::move(c));
+						       } else {
+							       whole.content += t;
+						       }
+					       },
+	                                       [&](const ParsedToolCall &tc) {
+						       if (g.stream) {
+							       OllamaChunk c;
+							       c.tool_calls.push_back(tc);
+							       emit(std::move(c));
+						       } else {
+							       whole.tool_calls.push_back(tc);
+						       }
+					       },
+	                                       {}});
 	if (!prep.scope_err.edit_reply_prefix.empty())
 		router.prime(engine_.tokenizer(), prep.scope_err.edit_reply_prefix);
 
