@@ -636,14 +636,62 @@ def check_no_duplicate_auto_isq_ladder(root: pathlib.Path) -> list[str]:
 FLAG_CMP_PAT = re.compile(
     r'(?:==|!=)\s*"(--[a-z0-9-]+)"'
     r'|"(--[a-z0-9-]+)"\s*(?:==|!=)'
-    r'|(?:std::)?strcmp\s*\(\s*(?:[^,;()]+|\([^()]*\))+\s*,\s*"(--[a-z0-9-]+)"\s*\)'
-    r'|(?:std::)?strcmp\s*\(\s*"(--[a-z0-9-]+)"\s*,\s*(?:[^,;()]+|\([^()]*\))+\s*\)'
+    r'|(?:std::)?strcmp\s*\(\s*(?:[^,;()]|\([^()]*\))+\s*,\s*"(--[a-z0-9-]+)"\s*\)'
+    r'|(?:std::)?strcmp\s*\(\s*"(--[a-z0-9-]+)"\s*,\s*(?:[^,;()]|\([^()]*\))+\s*\)'
     r'|match_flag\s*\([^,]+,\s*"(--[a-z0-9-]+)"'
     r'|match_value_flag\s*\([^,]+,[^,]+,\s*"(--[a-z0-9-]+)"'
     r'|match_arg_value\s*\([^,]+,[^,]+,\s*"(--[a-z0-9-]+)"'
     r'|split_eq\s*\(\s*"(--[a-z0-9-]+)"',
     re.S,
 )
+
+
+def _strip_cpp_literals(code: str) -> str:
+    """Replace C++ string/char/raw-string literals with spaces while preserving line structure."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "R" and i + 1 < n and code[i + 1] == '"':
+            j = i + 2
+            while j < n and code[j] != "(" and code[j] not in " \t\r\n()\\":
+                j += 1
+            if j < n and code[j] == "(":
+                delim = code[i + 2 : j]
+                end_seq = f"){delim}\""
+                end_pos = code.find(end_seq, j + 1)
+                end_idx = (end_pos + len(end_seq)) if end_pos != -1 else n
+                out.append("".join("\n" if c == "\n" else " " for c in code[i:end_idx]))
+                i = end_idx
+                continue
+        if ch in ('"', "'"):
+            q = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if code[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == q:
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _body_calls_any(body: str, names: tuple[str, ...]) -> bool:
+    clean = _strip_cpp_literals(body)
+    for name in names:
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}\s*\(", clean):
+            return True
+    return False
 
 
 def _split_cpp_init_fields(row: str) -> list[str]:
@@ -839,7 +887,8 @@ def check_centralized_bound_engine_options(
         cli_code = strip_c_comments(cli_src)
         try_parse_bodies = _find_fn_bodies(cli_src, "try_parse_engine_flag")
         if not try_parse_bodies or not any(
-            "parse_bound_engine_flag(" in body for _, body in try_parse_bodies
+            _body_calls_any(body, ("parse_bound_engine_flag",))
+            for _, body in try_parse_bodies
         ):
             errs.append(
                 "engine/cli_options.h: try_parse_engine_flag() body must delegate to parse_bound_engine_flag()"
@@ -858,7 +907,8 @@ def check_centralized_bound_engine_options(
             src = p.read_text(encoding="utf-8")
             usage_bodies = _find_fn_bodies(src, "print_usage")
             if not usage_bodies or not any(
-                "format_engine_options_usage(" in body for _, body in usage_bodies
+                _body_calls_any(body, ("format_engine_options_usage",))
+                for _, body in usage_bodies
             ):
                 errs.append(
                     f"{rel}: print_usage() body must delegate to format_engine_options_usage()"
@@ -869,7 +919,14 @@ def check_centralized_bound_engine_options(
         src = pool_cpp.read_text(encoding="utf-8")
         build_bodies = _find_fn_bodies(src, "build_child_serve_args")
         if not build_bodies or not any(
-            ("append_bound_engine_argv" in body or "append_bound_engine_flag" in body)
+            _body_calls_any(
+                body,
+                (
+                    "append_bound_engine_argv",
+                    "append_bound_engine_argv_filtered",
+                    "append_bound_engine_flag",
+                ),
+            )
             for _, body in build_bodies
         ):
             errs.append(
@@ -877,7 +934,9 @@ def check_centralized_bound_engine_options(
             )
         extra_bodies = _find_fn_bodies(src, "parse_extra_args_via_schema")
         if not extra_bodies or not any(
-            ("parse_bound_engine_flag(" in body or "parse_bound_engine_args_with_arity(" in body)
+            _body_calls_any(
+                body, ("parse_bound_engine_flag", "parse_bound_engine_args_with_arity")
+            )
             for _, body in extra_bodies
         ):
             errs.append(
@@ -1177,7 +1236,7 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 1 and "try_parse_engine_flag()" in errs[0], errs
-    # Reversed, strcmp/std::strcmp, and multiline comparisons in cli_options.h must be caught.
+    # Reversed, strcmp/std::strcmp (including long reversed flag), and multiline comparisons must be caught without backtracking.
     errs = check_all(
         with_file(
             "engine/cli_options.h",
@@ -1186,6 +1245,7 @@ def run_self_tests() -> None:
             '  if ("--model" == arg) return true;\n'
             '  if (std::strcmp(arg.c_str(), "--pd-min-prompt-tokens") == 0) return true;\n'
             '  if (strcmp("--draft-tokens", c) == 0) return true;\n'
+            '  if (strcmp("--prefix-cache-disk-writes-gb", c) == 0) return true;\n'
             '  if (arg ==\n'
             '      "--kv-type") return true;\n'
             '  return false;\n'
@@ -1193,6 +1253,45 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 4 and all("ad-hoc bound option branch" in e for e in errs), errs
+    # Also verify a long reversed bound flag matches quickly when present in kEngineOptionSpecs[].
+    long_flag_opts = base["engine/engine_options.cpp"].replace(
+        '"--split-layer"', '"--prefix-cache-disk-writes-gb"'
+    )
+    errs = check_all(
+        {
+            **base,
+            "engine/engine_options.cpp": long_flag_opts,
+            "engine/cli_options.h": base["engine/cli_options.h"]
+            + 'bool chk_long(const char *c) { return strcmp("--prefix-cache-disk-writes-gb", c) == 0; }\n',
+        }
+    )
+    assert len(errs) == 1 and "--prefix-cache-disk-writes-gb" in errs[0], errs
+    # Prefix-polluted identifiers and string-literal-only mentions must not satisfy delegation.
+    errs = check_all(
+        with_file(
+            "engine/cli_options.h",
+            'inline int try_parse_engine_flag(int, char **, int &, EngineOptions &, EngineCliState &) {\n'
+            '  const char *s = "parse_bound_engine_flag("; (void)s;\n'
+            '  return legacy_parse_bound_engine_flag();\n'
+            '}\n',
+        )
+    )
+    assert len(errs) == 1 and "try_parse_engine_flag()" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "engine/main.cpp",
+            'void print_usage() { const char *s = "format_engine_options_usage()"; (void)s; legacy_format_engine_options_usage(); }\n',
+        )
+    )
+    assert len(errs) == 1 and "print_usage()" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/cli/cinder_device_pool.cpp",
+            'void build_child_serve_args() { int append_bound_engine_argv_disabled = 0; (void)append_bound_engine_argv_disabled; const char *s = "append_bound_engine_argv("; (void)s; }\n'
+            'void parse_extra_args_via_schema() { const char *s = "parse_bound_engine_flag("; (void)s; legacy_parse_bound_engine_flag(); }\n',
+        )
+    )
+    assert len(errs) == 2 and "build_child_serve_args()" in errs[0] and "parse_extra_args_via_schema()" in errs[1], errs
     errs = check_all(with_file("engine/cli_options.h", '#pragma once\n#include "scheduler.h"\nint f() { return parse_bound_engine_flag(); }\n'))
     assert any("scheduler.h" in e for e in errs), errs
     errs = check_all(with_file("engine/main.cpp", "void other() { (void)format_engine_options_usage(); }\nvoid print_usage() {}\n"))
