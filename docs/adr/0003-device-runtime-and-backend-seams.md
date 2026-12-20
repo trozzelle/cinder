@@ -54,7 +54,7 @@ This ADR defines the binding contract for shared GPU runtime plumbing and for sh
 |---|---|---|
 | Metal context, `metallib`, residency, `Cmd` batching | `engine/metal_runtime.{h,mm}`, `engine/metal_residency.{h,mm}` | `backend_metal.mm`, `inkling2_metal.mm`, `calibrate_probe_metal.mm`, `calibrate_probe_hip.cpp`, `scheduler.cpp`, all 7 modality `*_metal.mm` |
 | HIP/CUDA `dlopen`, `hsaco`, streams, BAR0 chunked H2D, mock seam | `engine/hip_runtime.{h,cpp}` | `backend_hip.cpp`, `inkling2_hip.cpp`, `calibrate_probe_hip.cpp`, all 7 modality `*_hip.cpp` |
-| ADR-0002 host weight materialization & pre-upload speech loaders | `engine/weight_materializer.{h,cpp}`, `engine/kokoro_backend.h` (`KokoroHostWeights`, `kokoro_load_host_weights()`), `engine/snac_decoder_backend.h` (`SnacHostWeights`, `snac_load_host_weights()`) | All modality (`kokoro_{cpu,metal,hip}`, `snac_decoder_{cpu,metal,hip}`, etc.) and backend weight loaders |
+| ADR-0002 host weight materialization & pre-upload speech loaders | `engine/weight_materializer.{h,cpp}`, `engine/kokoro_{backend.h,cpu.cpp}` (`KokoroHostWeights`, `kokoro_load_host_weights()`), `engine/snac_decoder_{backend.h,cpu.cpp}` (`SnacHostWeights`, `snac_load_host_weights()`) | `Kokoro{Cpu,Metal,Hip}Backend::init()`, `SnacDecoder{Cpu,Metal,Hip}Backend::init()`, and other modality and backend weight loaders |
 | Scope step-capture host math | `engine/scope_capture.{h,cpp}` | `backend_{cpu,metal,hip}`, `inkling2_{cpu,metal,hip}` |
 | Unicode scalar-set & UTF-8 CFG range emitter | `engine/grammar_utf8.h` | `engine/grammar.cpp`, `engine/grammar_gbnf.cpp` |
 | Optional backend capabilities (Scope, LoRA, MoE cache) | `engine/backend_capabilities.h` | `ComputeBackend` (no `-ENOTSUP` stubs), `scheduler*.cpp`, `scope_lens.{h,cpp}` |
