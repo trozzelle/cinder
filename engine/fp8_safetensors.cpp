@@ -30,11 +30,6 @@ bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
 	return !__builtin_mul_overflow(a, b, &out);
 }
 
-bool checked_mul_size(size_t a, size_t b, size_t &out)
-{
-	return !__builtin_mul_overflow(a, b, &out);
-}
-
 uint64_t ceil_div_u64(uint64_t n, uint64_t d)
 {
 	return (n / d) + ((n % d) != 0u ? 1u : 0u);
@@ -135,19 +130,6 @@ bool resolve_tiled2d_block_size(uint64_t R,
 
 } /* namespace */
 
-Fp8SafetensorsStore::~Fp8SafetensorsStore()
-{
-	close();
-}
-
-void Fp8SafetensorsStore::close()
-{
-	archive_.close();
-	recipes_.clear();
-	has_vision_ = false;
-	recipe_index_.clear();
-}
-
 int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 {
 	const JsonValue &config_json = archive_.config_json();
@@ -235,13 +217,11 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 	}
 
-	std::map<SfExpertKey, std::map<uint32_t, TensorRecipe>> per_expert_map;
+	std::map<SfExpertKey, std::map<uint32_t, Recipe>> per_expert_map;
 
-	auto build_single_recipe = [&](const std::string &raw_name,
-				       const std::string &canon,
-				       const SafetensorsRawTensor &rt,
-				       TensorRecipe &rec) -> int {
-		rec = TensorRecipe{};
+	auto build_single_recipe = [&](const std::string &raw_name, const std::string &canon,
+	                               const SafetensorsRawTensor &rt, Recipe &rec) -> int {
+		rec = Recipe{};
 		rec.view.name = canon;
 		rec.primary   = rt;
 
@@ -406,8 +386,7 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 				return -EINVAL;
 			}
 
-			rec.transform = TransformKind::Fp8Block2D;
-			rec.scales    = sc;
+			rec.is_custom = true;
 
 			rec.view.format  = WeightFormat::Fp8Block2D;
 			rec.view.type    = GgmlType::Unknown;
@@ -459,7 +438,7 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 			sf_classify_common_unquantized_tensor(cfg, canon, rt, common_kind, tv, err);
 		if (crc != 0)
 			return crc;
-		rec.transform = TransformKind::Common;
+		rec.is_custom = false;
 		rec.common = common_kind;
 		rec.view = std::move(tv);
 		return 0;
@@ -486,7 +465,7 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 			continue;
 		}
 
-		TensorRecipe rec;
+		Recipe rec;
 		int rc = build_single_recipe(raw_name, canon, kv.second, rec);
 		if (rc != 0)
 			return rc;
@@ -502,385 +481,20 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 			emap.emplace(eidx, std::move(rec));
 		} else {
-			if (recipe_index_.count(canon) != 0u) {
-				set_err(err, "duplicate canonical tensor '" + canon +
-					     "' (raw '" + raw_name + "')");
-				return -EINVAL;
-			}
-			recipe_index_[canon] = recipes_.size();
-			recipes_.push_back(std::move(rec));
+			rc = add_recipe(std::move(rec), err);
+			if (rc != 0)
+				return rc;
 		}
 	}
 
-	/* Assemble stacked 3D MoE tensors for checkpoints storing experts.{e}.* separately */
-	for (auto &ekv : per_expert_map) {
-		const SfExpertKey &ek = ekv.first;
-		const auto &emap = ekv.second;
-		if (emap.empty())
-			continue;
-		const uint32_t E = static_cast<uint32_t>(emap.size());
-		const TensorRecipe &first = emap.begin()->second;
-		const std::string canon =
-			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.base_name + "_exps.weight";
-
-		if (first.view.ndims != 2u || first.view.dims[0] == 0u || first.view.dims[1] == 0u) {
-			set_err(err, "invalid 2D expert shape for " + canon);
-			return -EINVAL;
-		}
-
-		size_t stacked_bytes = 0u;
-		if (!checked_mul_size(first.view.nbytes, static_cast<size_t>(E), stacked_bytes)) {
-			set_err(err, "stacked expert byte size overflow for " + canon);
-			return -EINVAL;
-		}
-
-		TensorRecipe stacked;
-		stacked.transform = TransformKind::Common;
-		stacked.common = SfCommonTransform::StackedExperts;
-		stacked.view.name                = canon;
-		stacked.view.format              = first.view.format;
-		stacked.view.type                = first.view.type;
-		stacked.view.ndims               = 3u;
-		stacked.view.dims[0]             = first.view.dims[0];
-		stacked.view.dims[1]             = first.view.dims[1];
-		stacked.view.dims[2]             = E;
-		stacked.view.dims[3]             = 1u;
-		stacked.view.nbytes              = stacked_bytes;
-		stacked.view.data                = nullptr; /* unmaterialized until materialize_bundle() */
-		stacked.view.bundle              = first.view.bundle;
-		stacked.view.bundle.materialized = false;
-		for (uint32_t p = 0u; p < stacked.view.bundle.n_planes; p++) {
-			size_t plane_total = 0u;
-			if (!checked_mul_size(first.view.bundle.planes[p].nbytes,
-					      static_cast<size_t>(E), plane_total)) {
-				set_err(err, "stacked expert plane byte overflow for " + canon);
-				return -EINVAL;
-			}
-			stacked.view.bundle.planes[p].data   = nullptr;
-			stacked.view.bundle.planes[p].nbytes = plane_total;
-			stacked.view.bundle.planes[p].expert_stride =
-				static_cast<uint64_t>(first.view.bundle.planes[p].nbytes);
-		}
-
-		stacked.expert_recipes.reserve(E);
-		for (uint32_t e = 0u; e < E; e++) {
-			auto it = emap.find(e);
-			if (it == emap.end()) {
-				set_err(err, "missing expert " + std::to_string(e) + " for " + canon);
-				return -EINVAL;
-			}
-			const TensorView &ev = it->second.view;
-			if (ev.ndims != 2u ||
-			    ev.dims[0] != first.view.dims[0] ||
-			    ev.dims[1] != first.view.dims[1] ||
-			    ev.format != first.view.format ||
-			    ev.type != first.view.type ||
-			    ev.nbytes != first.view.nbytes ||
-			    ev.bundle.n_planes != first.view.bundle.n_planes ||
-			    ev.bundle.bits != first.view.bundle.bits ||
-			    ev.bundle.group_size != first.view.bundle.group_size) {
-				set_err(err, "heterogeneous expert quant/shape inside " + canon);
-				return -EINVAL;
-			}
-			for (uint32_t p = 0u; p < ev.bundle.n_planes; p++) {
-				if (ev.bundle.planes[p].dtype != first.view.bundle.planes[p].dtype ||
-				    ev.bundle.planes[p].layout != first.view.bundle.planes[p].layout ||
-				    ev.bundle.planes[p].tile_r != first.view.bundle.planes[p].tile_r ||
-				    ev.bundle.planes[p].tile_k != first.view.bundle.planes[p].tile_k ||
-				    ev.bundle.planes[p].tile_row_phase != first.view.bundle.planes[p].tile_row_phase ||
-				    ev.bundle.planes[p].row_bytes != first.view.bundle.planes[p].row_bytes ||
-				    ev.bundle.planes[p].nbytes != first.view.bundle.planes[p].nbytes) {
-					set_err(err, "heterogeneous expert plane layout/dtype/size inside " + canon);
-					return -EINVAL;
-				}
-			}
-			stacked.expert_recipes.push_back(it->second);
-		}
-		if (recipe_index_.count(canon) != 0u) {
-			set_err(err, "duplicate canonical tensor '" + canon +
-				     "' (conflicting native 3D and per-expert 2D experts)");
-			return -EINVAL;
-		}
-		recipe_index_[canon] = recipes_.size();
-		recipes_.push_back(std::move(stacked));
-	}
+	const int stack_rc = assemble_common_stacked_experts(per_expert_map, err);
+	if (stack_rc != 0)
+		return stack_rc;
 
 	hf_reconcile_model_config([this](const std::string &name) { return find_tensor(name); },
 	                          cfg);
 
 	return 0;
-}
-
-int Fp8SafetensorsStore::open(const std::string &path, std::string *err)
-
-{
-	close();
-	int rc = archive_.open(path, err);
-	if (rc != 0)
-		return rc;
-	rc = build_canonical_recipes(err);
-	if (rc != 0) {
-		close();
-		return rc;
-	}
-	return 0;
-}
-
-const TensorView *Fp8SafetensorsStore::find_tensor(const std::string &name) const
-{
-	auto it = recipe_index_.find(name);
-	if (it == recipe_index_.end())
-		return nullptr;
-	return &recipes_[it->second].view;
-}
-
-void Fp8SafetensorsStore::for_each_tensor(
-	const std::function<void(const std::string &, const TensorView &)> &fn) const
-{
-	if (!fn)
-		return;
-	for (const TensorRecipe &rec : recipes_)
-		fn(rec.view.name, rec.view);
-}
-
-int Fp8SafetensorsStore::parse_model_config(ModelConfig &out, std::string *err) const
-{
-	if (!is_open()) {
-		set_err(err, "Fp8SafetensorsStore is not open");
-		return -EINVAL;
-	}
-	out = archive_.config();
-	return 0;
-}
-
-int Fp8SafetensorsStore::parse_vision_config(VisionConfig &out, std::string *err) const
-{
-	if (!is_open()) {
-		set_err(err, "Fp8SafetensorsStore is not open");
-		return -EINVAL;
-	}
-	if (!has_vision_) {
-		set_err(err, "model store does not contain a vision encoder");
-		return -ENOTSUP;
-	}
-	return hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
-}
-
-int Fp8SafetensorsStore::load_tokenizer(Tokenizer &tok, std::string *err) const
-{
-	return archive_.load_tokenizer(tok, err);
-}
-
-int Fp8SafetensorsStore::materialize_recipe(const TensorRecipe &rec,
-					    std::vector<uint8_t> &scratch,
-					    const uint8_t **out_ptr,
-					    size_t *out_nbytes,
-					    std::string *err) const
-{
-	if (rec.transform == TransformKind::Fp8Block2D) {
-		set_err(err, "Fp8Block2D tensor '" + rec.view.name +
-			     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-	}
-	switch (rec.common) {
-	case SfCommonTransform::Direct:
-		if (rec.primary.nbytes > 0u && !rec.primary.data) {
-			set_err(err, "null tensor data pointer for direct materialization on '" +
-			                     rec.primary.raw_name + "'");
-			return -EINVAL;
-		}
-		if (rec.view.nbytes != rec.primary.nbytes) {
-			set_err(err, "byte size mismatch for direct materialization on '" +
-			                     rec.primary.raw_name + "'");
-			return -EINVAL;
-		}
-		*out_ptr = rec.primary.data;
-		*out_nbytes = rec.primary.nbytes;
-		return 0;
-
-	case SfCommonTransform::NormAddOneF32:
-	case SfCommonTransform::NegExpF32:
-	case SfCommonTransform::CastF32: {
-		int rc = sf_apply_f32_transform(archive_, rec.primary, rec.common, scratch, err);
-		if (rc != 0)
-			return rc;
-		*out_ptr    = scratch.data();
-		*out_nbytes = scratch.size();
-		return 0;
-	}
-
-	case SfCommonTransform::StackedExperts: {
-		if (rec.view.format == WeightFormat::Fp8Block2D || rec.view.bundle.n_planes > 1u) {
-			set_err(err, "Fp8Block2D tensor '" + rec.view.name +
-				     "' requires materialize_bundle() (no 1D repacking)");
-			return -ENOTSUP;
-		}
-		std::vector<std::vector<uint8_t>> slices;
-		slices.reserve(rec.expert_recipes.size());
-		for (const TensorRecipe &er : rec.expert_recipes) {
-			if (er.transform != TransformKind::Common) {
-				set_err(err, "Fp8Block2D tensor '" + rec.view.name +
-				                     "' requires materialize_bundle() (no 1D "
-				                     "repacking)");
-				return -ENOTSUP;
-			}
-			std::vector<uint8_t> slice;
-			int rc = (er.common == SfCommonTransform::Direct)
-			                 ? sf_materialize_direct(archive_, er.primary, er.view,
-			                                         slice, err)
-			                 : sf_apply_f32_transform(archive_, er.primary, er.common,
-			                                          slice, err);
-			if (rc != 0)
-				return rc;
-			slices.push_back(std::move(slice));
-		}
-		int rc = sf_concat_stacked_experts_bytes(slices, scratch, err);
-		if (rc != 0)
-			return rc;
-		*out_ptr    = scratch.data();
-		*out_nbytes = scratch.size();
-		return 0;
-	}
-	}
-	return -EINVAL;
-}
-
-int Fp8SafetensorsStore::materialize_recipe_bundle(const TensorRecipe &rec,
-						   std::vector<std::vector<uint8_t>> &plane_scratch,
-						   WeightBundle &out,
-						   std::string *err) const
-{
-	plane_scratch.clear();
-	if (rec.transform == TransformKind::Fp8Block2D) {
-		/* Zero-copy: both planes point directly into mmap'd safetensors shards. */
-		out = rec.view.bundle;
-		return (out.n_planes == 2u) ? 0 : -EINVAL;
-	}
-	switch (rec.common) {
-	case SfCommonTransform::Direct:
-		out = rec.view.bundle;
-		if (out.n_planes == 0u)
-			out = weight_bundle_from_tensor_view(rec.view);
-		return 0;
-
-	case SfCommonTransform::NormAddOneF32:
-	case SfCommonTransform::NegExpF32:
-	case SfCommonTransform::CastF32: {
-		std::vector<uint8_t> sc;
-		const uint8_t *ptr = nullptr;
-		size_t nbytes = 0u;
-		int rc = materialize_recipe(rec, sc, &ptr, &nbytes, err);
-		if (rc != 0)
-			return rc;
-		plane_scratch.push_back(std::move(sc));
-		TensorView mv = rec.view;
-		mv.data   = plane_scratch[0].data();
-		mv.nbytes = nbytes;
-		mv.bundle = WeightBundle{};
-		out = weight_bundle_from_tensor_view(mv);
-		if (out.n_planes == 0u) {
-			out.format           = WeightFormat::GgmlBlock;
-			out.ggml_type        = mv.type;
-			out.materialized     = (mv.data != nullptr);
-			out.n_planes         = 1u;
-			out.planes[0].data   = mv.data;
-			out.planes[0].nbytes = mv.nbytes;
-			out.planes[0].dtype  = PlaneDtype::RawBlock;
-		}
-		return 0;
-	}
-
-	case SfCommonTransform::StackedExperts:
-		return sf_materialize_stacked_expert_bundle(
-			rec.view.bundle, rec.expert_recipes.size(),
-			[&](uint32_t expert_idx, std::vector<std::vector<uint8_t>> &scratch,
-		            WeightBundle &eb, std::string *werr) {
-				return materialize_recipe_bundle(rec.expert_recipes[expert_idx],
-			                                         scratch, eb, werr);
-			},
-			plane_scratch, out, err);
-	}
-	return -EINVAL;
-}
-
-int Fp8SafetensorsStore::materialize_tensor(const TensorView &tv,
-					    std::vector<uint8_t> &scratch,
-					    const uint8_t **out_ptr,
-					    size_t *out_nbytes,
-					    std::string *err) const
-{
-	/* Fail fast before touching/reserving scratch for any multi-plane or FP8 tensor. */
-	if (tv.format == WeightFormat::Fp8Block2D || tv.bundle.n_planes > 1u) {
-		set_err(err, "Fp8Block2D tensor '" + tv.name +
-			     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-	}
-	if (!out_ptr || !out_nbytes)
-		return -EINVAL;
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in Fp8SafetensorsStore: " + tv.name);
-		return -ENOENT;
-	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.view.format == WeightFormat::Fp8Block2D || rec.view.bundle.n_planes > 1u) {
-		set_err(err, "Fp8Block2D tensor '" + rec.view.name +
-			     "' requires materialize_bundle() (no 1D repacking)");
-		return -ENOTSUP;
-	}
-	return materialize_recipe(rec, scratch, out_ptr, out_nbytes, err);
-}
-
-int Fp8SafetensorsStore::materialize_bundle(const TensorView &tv,
-					    std::vector<std::vector<uint8_t>> &plane_scratch,
-					    WeightBundle &out,
-					    std::string *err) const
-{
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in Fp8SafetensorsStore: " + tv.name);
-		return -ENOENT;
-	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.transform == TransformKind::Fp8Block2D ||
-	    (rec.transform == TransformKind::Common &&
-	     rec.common == SfCommonTransform::StackedExperts)) {
-		return materialize_recipe_bundle(rec, plane_scratch, out, err);
-	}
-	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
-}
-
-int Fp8SafetensorsStore::materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
-                                                  std::vector<std::vector<uint8_t>> &plane_scratch,
-                                                  WeightBundle &out, std::string *err) const
-{
-	plane_scratch.clear();
-	out = WeightBundle{};
-	auto it = recipe_index_.find(tv.name);
-	if (it == recipe_index_.end()) {
-		set_err(err, "tensor not found in Fp8SafetensorsStore: " + tv.name);
-		return -ENOENT;
-	}
-	const TensorRecipe &rec = recipes_[it->second];
-	if (rec.transform == TransformKind::Common &&
-	    rec.common == SfCommonTransform::StackedExperts) {
-		if (expert_id >= rec.expert_recipes.size()) {
-			set_err(err, "expert_id out of range in Fp8SafetensorsStore: " + tv.name);
-			return -EINVAL;
-		}
-		int rc = materialize_recipe_bundle(rec.expert_recipes[expert_id], plane_scratch,
-		                                   out, err);
-		if (rc != 0)
-			return rc;
-		const uint32_t np = rec.view.bundle.n_planes;
-		if (out.n_planes != np)
-			return -EINVAL;
-		for (uint32_t p = 0u; p < np; p++)
-			out.planes[p].expert_stride = rec.view.bundle.planes[p].expert_stride;
-		out.materialized = true;
-		return 0;
-	}
-	return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out, err);
 }
 
 } /* namespace cinder */

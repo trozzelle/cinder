@@ -6,6 +6,7 @@
  */
 #include "grammar.h"
 
+#include "grammar_utf8.h"
 #include "json.h"
 #include "tokenizer.h"
 
@@ -1413,12 +1414,8 @@ void GrammarMatcher::fill_token_mask(const TokenTrie &trie,
 /* Bounded ECMA-262 regular-subset regex compiler (AST -> NFA -> DFA -> CFG)*/
 /* ------------------------------------------------------------------------ */
 
-struct CpRange {
-	uint32_t lo;
-	uint32_t hi;
-};
-
-using CpSet = std::vector<CpRange>;
+using grammar_utf8::CpRange;
+using grammar_utf8::CpSet;
 
 struct RegexDfa {
 	std::vector<CpSet>              alphabet; /* equivalence class -> disjoint sorted codepoint ranges */
@@ -1428,100 +1425,26 @@ struct RegexDfa {
 
 namespace {
 
-constexpr uint32_t kUnicodeMax           = 0x10FFFFu;
-constexpr uint32_t kSurrogateLo          = 0xD800u;
-constexpr uint32_t kSurrogateHi          = 0xDFFFu;
+using grammar_utf8::contains_cp;
+using grammar_utf8::decode_utf8_cp;
+using grammar_utf8::emit_utf8_cp_ranges;
+using grammar_utf8::kSurrogateHi;
+using grammar_utf8::kSurrogateLo;
+using grammar_utf8::kUnicodeMax;
+using grammar_utf8::negate_cp_set;
+using grammar_utf8::normalize_cp_set;
+
 constexpr uint32_t kRegexMaxDepth        = 64u;
 constexpr uint32_t kRegexRepeatInf       = 0xFFFFFFFFu;
 constexpr size_t   kMaxRegexPatternBytes = 4096u;
 constexpr size_t   kMaxRegexAstNodes     = 2048u;
 
-
-void cp_normalize(CpSet &s)
-{
-	if (s.empty())
-		return;
-	CpSet clean;
-	clean.reserve(s.size() + 2u);
-	for (const CpRange &r : s) {
-		if (r.lo > r.hi || r.lo > kUnicodeMax)
-			continue;
-		const uint32_t lo = r.lo;
-		const uint32_t hi = std::min(r.hi, kUnicodeMax);
-		if (hi < kSurrogateLo || lo > kSurrogateHi) {
-			clean.push_back({lo, hi});
-		} else {
-			if (lo < kSurrogateLo)
-				clean.push_back({lo, kSurrogateLo - 1u});
-			if (hi > kSurrogateHi)
-				clean.push_back({kSurrogateHi + 1u, hi});
-		}
-	}
-	if (clean.empty()) {
-		s.clear();
-		return;
-	}
-	std::sort(clean.begin(), clean.end(), [](const CpRange &a, const CpRange &b) {
-		return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi;
-	});
-	s.clear();
-	for (const CpRange &r : clean) {
-		if (!s.empty() && r.lo <= s.back().hi + 1u)
-			s.back().hi = std::max(s.back().hi, r.hi);
-		else
-			s.push_back(r);
-	}
-}
-
-CpSet cp_all()
-{
-	return {{0u, kSurrogateLo - 1u}, {kSurrogateHi + 1u, kUnicodeMax}};
-}
-
-CpSet cp_complement(CpSet s)
-{
-	cp_normalize(s);
-	CpSet out;
-	const CpSet univ = cp_all();
-	size_t si = 0u;
-	for (const CpRange &u : univ) {
-		uint32_t cur = u.lo;
-		while (si < s.size() && s[si].hi < cur)
-			si++;
-		while (si < s.size() && s[si].lo <= u.hi) {
-			if (s[si].lo > cur)
-				out.push_back({cur, s[si].lo - 1u});
-			if (s[si].hi >= u.hi) {
-				cur = u.hi + 1u;
-				break;
-			}
-			cur = s[si].hi + 1u;
-			si++;
-		}
-		if (cur <= u.hi)
-			out.push_back({cur, u.hi});
-	}
-	return out;
-}
-
 CpSet cp_digit() { return {{'0', '9'}}; }
 CpSet cp_word()  { return {{'0', '9'}, {'A', 'Z'}, {'_', '_'}, {'a', 'z'}}; }
 CpSet cp_space() { return {{0x09u, 0x0Du}, {0x20u, 0x20u}}; }
-CpSet cp_dot()   { return cp_complement({{0x0Au, 0x0Au}}); }
-
-bool cp_contains(const CpSet &s, uint32_t cp)
+CpSet cp_dot()
 {
-	size_t lo = 0u, hi = s.size();
-	while (lo < hi) {
-		const size_t mid = lo + (hi - lo) / 2u;
-		if (cp < s[mid].lo)
-			hi = mid;
-		else if (cp > s[mid].hi)
-			lo = mid + 1u;
-		else
-			return true;
-	}
-	return false;
+	return negate_cp_set({{0x0Au, 0x0Au}});
 }
 
 int hex_val(char c)
@@ -1533,60 +1456,6 @@ int hex_val(char c)
 	if (c >= 'A' && c <= 'F')
 		return 10 + (c - 'A');
 	return -1;
-}
-
-/* Decode one UTF-8 code point from pat[pos..]; returns false on invalid UTF-8. */
-bool decode_utf8_cp(std::string_view pat, size_t &pos, uint32_t &cp)
-{
-	if (pos >= pat.size())
-		return false;
-	const uint8_t b0 = static_cast<uint8_t>(pat[pos]);
-	if (b0 < 0x80u) {
-		cp = b0;
-		pos += 1u;
-		return true;
-	}
-	if ((b0 & 0xE0u) == 0xC0u) {
-		if (pos + 2u > pat.size())
-			return false;
-		const uint8_t b1 = static_cast<uint8_t>(pat[pos + 1u]);
-		if ((b1 & 0xC0u) != 0x80u)
-			return false;
-		cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
-		if (cp < 0x80u)
-			return false;
-		pos += 2u;
-		return true;
-	}
-	if ((b0 & 0xF0u) == 0xE0u) {
-		if (pos + 3u > pat.size())
-			return false;
-		const uint8_t b1 = static_cast<uint8_t>(pat[pos + 1u]);
-		const uint8_t b2 = static_cast<uint8_t>(pat[pos + 2u]);
-		if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u)
-			return false;
-		cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) | (static_cast<uint32_t>(b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
-		if (cp < 0x800u || (cp >= kSurrogateLo && cp <= kSurrogateHi))
-			return false;
-		pos += 3u;
-		return true;
-	}
-	if ((b0 & 0xF8u) == 0xF0u) {
-		if (pos + 4u > pat.size())
-			return false;
-		const uint8_t b1 = static_cast<uint8_t>(pat[pos + 1u]);
-		const uint8_t b2 = static_cast<uint8_t>(pat[pos + 2u]);
-		const uint8_t b3 = static_cast<uint8_t>(pat[pos + 3u]);
-		if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u)
-			return false;
-		cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) | (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
-		     (static_cast<uint32_t>(b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
-		if (cp < 0x10000u || cp > kUnicodeMax)
-			return false;
-		pos += 4u;
-		return true;
-	}
-	return false;
 }
 
 enum class RxKind : uint8_t {
@@ -1680,11 +1549,20 @@ private:
 		const char c = pat_[pos_++];
 		switch (c) {
 		case 'd': is_set = true; set_out = cp_digit(); return 0;
-		case 'D': is_set = true; set_out = cp_complement(cp_digit()); return 0;
+		case 'D':
+			is_set = true;
+			set_out = negate_cp_set(cp_digit());
+			return 0;
 		case 'w': is_set = true; set_out = cp_word(); return 0;
-		case 'W': is_set = true; set_out = cp_complement(cp_word()); return 0;
+		case 'W':
+			is_set = true;
+			set_out = negate_cp_set(cp_word());
+			return 0;
 		case 's': is_set = true; set_out = cp_space(); return 0;
-		case 'S': is_set = true; set_out = cp_complement(cp_space()); return 0;
+		case 'S':
+			is_set = true;
+			set_out = negate_cp_set(cp_space());
+			return 0;
 		case 'n': cp_out = 0x0Au; return 0;
 		case 'r': cp_out = 0x0Du; return 0;
 		case 't': cp_out = 0x09u; return 0;
@@ -1820,9 +1698,9 @@ private:
 		if (pos_ >= pat_.size() || pat_[pos_] != ']')
 			return fail(-EINVAL, "unterminated '[' in regex pattern");
 		pos_++;
-		cp_normalize(cs);
+		normalize_cp_set(cs);
 		if (negated)
-			cs = cp_complement(std::move(cs));
+			cs = negate_cp_set(std::move(cs));
 		RxNode n;
 		n.kind = RxKind::CharSet;
 		n.cs   = std::move(cs);
@@ -2176,7 +2054,7 @@ int compile_regex_to_dfa(std::string_view pattern, const RegexCompileOptions &op
 			continue;
 		std::vector<uint64_t> sig(sig_words, 0u);
 		for (size_t ci = 0; ci < cs_nodes.size(); ci++) {
-			if (cp_contains(nodes[cs_nodes[ci]].cs, lo))
+			if (contains_cp(nodes[cs_nodes[ci]].cs, lo))
 				sig[ci >> 6] |= uint64_t{1} << (ci & 63u);
 		}
 		auto [it, inserted] = sig_map.emplace(sig, static_cast<uint32_t>(alphabet.size()));
@@ -2191,7 +2069,7 @@ int compile_regex_to_dfa(std::string_view pattern, const RegexCompileOptions &op
 		alphabet[it->second].push_back({lo, hi});
 	}
 	for (CpSet &cs : alphabet)
-		cp_normalize(cs);
+		normalize_cp_set(cs);
 	const uint32_t n_syms = static_cast<uint32_t>(alphabet.size());
 
 	/* Thompson NFA with anchor-aware epsilon edges. */
@@ -2554,7 +2432,7 @@ void decode_utf8_codepoints(std::string_view s, std::vector<uint32_t> &cps)
 int dfa_find_sym(const RegexDfa &dfa, uint32_t cp)
 {
 	for (size_t i = 0u; i < dfa.alphabet.size(); i++) {
-		if (cp_contains(dfa.alphabet[i], cp))
+		if (contains_cp(dfa.alphabet[i], cp))
 			return static_cast<int>(i);
 	}
 	return -1;
@@ -2659,8 +2537,8 @@ int dfa_from_literals(const std::vector<std::string> &lits, uint32_t max_states,
 		out.alphabet.push_back({{cp, cp}});
 		used.push_back({cp, cp});
 	}
-	cp_normalize(used);
-	CpSet rest = cp_complement(used);
+	normalize_cp_set(used);
+	CpSet rest = negate_cp_set(used);
 	if (!rest.empty())
 		out.alphabet.push_back(std::move(rest));
 
@@ -2773,7 +2651,7 @@ int dfa_binary_op(const RegexDfa &a, const RegexDfa &b, DfaBinOp op, uint32_t ma
 		alphabet[it->second].push_back({lo, hi});
 	}
 	for (CpSet &cs : alphabet)
-		cp_normalize(cs);
+		normalize_cp_set(cs);
 	const uint32_t n_syms = static_cast<uint32_t>(alphabet.size());
 
 	std::map<std::pair<int, int>, int> ids;
@@ -2903,8 +2781,8 @@ int dfa_forbid_substring(const RegexDfa &src, std::string_view sub, uint32_t max
 		kmp.alphabet.push_back({{cp, cp}});
 		used.push_back({cp, cp});
 	}
-	cp_normalize(used);
-	CpSet rest = cp_complement(used);
+	normalize_cp_set(used);
+	CpSet rest = negate_cp_set(used);
 	const bool has_rest = !rest.empty();
 	if (has_rest)
 		kmp.alphabet.push_back(std::move(rest));
@@ -2927,108 +2805,6 @@ int dfa_forbid_substring(const RegexDfa &src, std::string_view sub, uint32_t max
 	}
 	return dfa_binary_op(src, kmp, DfaBinOp::And, max_states, dst, nullptr,
 			     "regex pattern cannot match without forbidden closing sequence", err);
-}
-
-/* Encode a valid Unicode scalar value >= 0x80 into 2..4 UTF-8 bytes. */
-size_t encode_utf8_bytes(uint32_t cp, uint8_t out[4])
-{
-	if (cp <= 0x7FFu) {
-		out[0] = static_cast<uint8_t>(0xC0u | (cp >> 6));
-		out[1] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-		return 2u;
-	}
-	if (cp <= 0xFFFFu) {
-		out[0] = static_cast<uint8_t>(0xE0u | (cp >> 12));
-		out[1] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
-		out[2] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-		return 3u;
-	}
-	out[0] = static_cast<uint8_t>(0xF0u | (cp >> 18));
-	out[1] = static_cast<uint8_t>(0x80u | ((cp >> 12) & 0x3Fu));
-	out[2] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
-	out[3] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
-	return 4u;
-}
-
-/*
- * Emit exact UTF-8 byte sequences for equal-length UTF-8 byte vectors lo <= hi
- * inside a single valid UTF-8 sub-block (where continuation bytes span 0x80..0xBF).
- */
-void emit_same_len_utf8(GrammarBuilder &b, const uint8_t *lo, const uint8_t *hi, size_t len,
-			GrammarBuilder::Seq prefix, std::vector<GrammarBuilder::Seq> &out)
-{
-	if (len == 0u) {
-		out.push_back(std::move(prefix));
-		return;
-	}
-	if (len == 1u) {
-		prefix.push_back(b.chars(range_set(lo[0], hi[0])));
-		out.push_back(std::move(prefix));
-		return;
-	}
-	if (lo[0] == hi[0]) {
-		prefix.push_back(b.byte(lo[0]));
-		emit_same_len_utf8(b, lo + 1, hi + 1, len - 1u, std::move(prefix), out);
-		return;
-	}
-	bool lo_min = true, hi_max = true;
-	for (size_t i = 1u; i < len; i++) {
-		lo_min = lo_min && (lo[i] == 0x80u);
-		hi_max = hi_max && (hi[i] == 0xBFu);
-	}
-	uint8_t mid_lo = lo[0], mid_hi = hi[0];
-	if (!lo_min) {
-		uint8_t hi_sub[4] = {0xBFu, 0xBFu, 0xBFu, 0xBFu};
-		GrammarBuilder::Seq p = prefix;
-		p.push_back(b.byte(lo[0]));
-		emit_same_len_utf8(b, lo + 1, hi_sub, len - 1u, std::move(p), out);
-		mid_lo = static_cast<uint8_t>(lo[0] + 1u);
-	}
-	if (!hi_max)
-		mid_hi = static_cast<uint8_t>(hi[0] - 1u);
-	if (mid_lo <= mid_hi) {
-		GrammarBuilder::Seq p = prefix;
-		p.push_back(b.chars(range_set(mid_lo, mid_hi)));
-		const ByteSet cont = range_set(0x80u, 0xBFu);
-		for (size_t i = 1u; i < len; i++)
-			p.push_back(b.chars(cont));
-		out.push_back(std::move(p));
-	}
-	if (!hi_max) {
-		uint8_t lo_sub[4] = {0x80u, 0x80u, 0x80u, 0x80u};
-		GrammarBuilder::Seq p = prefix;
-		p.push_back(b.byte(hi[0]));
-		emit_same_len_utf8(b, lo_sub, hi + 1, len - 1u, std::move(p), out);
-	}
-}
-
-void emit_utf8_cp_ranges(GrammarBuilder &b, const CpSet &ranges, std::vector<GrammarBuilder::Seq> &out)
-{
-	/* Valid non-ASCII UTF-8 sub-blocks (each has exact Cartesian continuation bounds). */
-	static constexpr CpRange kBlocks[] = {
-		{0x0080u, 0x07FFu},
-		{0x0800u, 0x0FFFu},
-		{0x1000u, 0xCFFFu},
-		{0xD000u, 0xD7FFu},
-		{0xE000u, 0xFFFFu},
-		{0x10000u, 0x3FFFFu},
-		{0x40000u, 0xFFFFFu},
-		{0x100000u, 0x10FFFFu},
-	};
-	for (const CpRange &r : ranges) {
-		if (r.hi < 0x80u)
-			continue;
-		for (const CpRange &blk : kBlocks) {
-			const uint32_t lo = std::max(r.lo, blk.lo);
-			const uint32_t hi = std::min(r.hi, blk.hi);
-			if (lo > hi)
-				continue;
-			uint8_t lob[4], hib[4];
-			const size_t len = encode_utf8_bytes(lo, lob);
-			encode_utf8_bytes(hi, hib);
-			emit_same_len_utf8(b, lob, hib, len, {}, out);
-		}
-	}
 }
 
 ByteSet hex_nibble_set(uint8_t lo, uint8_t hi)
@@ -3159,7 +2935,7 @@ int emit_regex_dfa(GrammarBuilder &b, const RegexDfa &dfa, bool json_string, uin
 			dst.insert(dst.end(), dfa.alphabet[sym].begin(), dfa.alphabet[sym].end());
 		}
 		for (auto &[v, cs] : by_target)
-			cp_normalize(cs);
+			normalize_cp_set(cs);
 
 		ByteSet self_ascii;
 		if (auto it = by_target.find(static_cast<int>(u)); it != by_target.end())
@@ -3194,7 +2970,7 @@ int emit_regex_dfa(GrammarBuilder &b, const RegexDfa &dfa, bool json_string, uin
 					{0x0Cu, 'f'},  {0x0Au, 'n'},  {0x0Du, 'r'},  {0x09u, 't'},
 				};
 				for (const auto &se : kShortEsc) {
-					if (cp_contains(cs, se.cp))
+					if (contains_cp(cs, se.cp))
 						esc_alts.push_back({b.byte(static_cast<uint8_t>(se.esc)), GrammarBuilder::ref(tgt)});
 				}
 				std::vector<GrammarBuilder::Seq> hex_seqs;

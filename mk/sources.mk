@@ -133,11 +133,13 @@ ENGINE_FULL_EXTRA_NAMES := \
 ENGINE_SERVER_NAMES := \
 	media_ingest \
 	server \
+	server_output_router \
 	scope_live \
 	scope_store \
 	scope_steer \
 	scope_fit \
 	scope_jobs \
+	scope_router \
 	scope_server \
 	server_openai \
 	server_audio \

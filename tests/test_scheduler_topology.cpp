@@ -679,11 +679,196 @@ void test_debug_swap_backend_after_expert_split()
 	std::printf("[PASS] test_debug_swap_backend_after_expert_split\n");
 }
 
+struct DummyTopologyHost final : public TopologyHost {
+	EngineOptions opts{};
+	ModelConfig cfg{};
+	ModelConfig draft_cfg{};
+	ComputeBackend *pri = nullptr;
+	ComputeBackend *sec = nullptr;
+	std::vector<Inkling2VisitSegment> segs;
+	std::atomic<bool> cancel{false};
+
+	const EngineOptions &options() const override
+	{
+		return opts;
+	}
+	const ModelConfig &config() const override
+	{
+		return cfg;
+	}
+	const ModelConfig &draft_config() const override
+	{
+		return draft_cfg;
+	}
+	ComputeBackend *primary() const override
+	{
+		return pri;
+	}
+	ComputeBackend *secondary() const override
+	{
+		return sec;
+	}
+	ComputeBackend *draft_backend() const override
+	{
+		return nullptr;
+	}
+	macrdna_metal_buf_t *shared_buf() const override
+	{
+		return nullptr;
+	}
+	macrdna_metal_ring_t *ring() const override
+	{
+		return nullptr;
+	}
+	uint32_t resolved_split_layer() const override
+	{
+		return 0u;
+	}
+	const std::vector<Inkling2VisitSegment> &inkling2_segments() const override
+	{
+		return segs;
+	}
+	uint32_t resolved_hip_experts() const override
+	{
+		return 0u;
+	}
+	size_t expert_in_offset() const override
+	{
+		return 0u;
+	}
+	size_t expert_route_offset() const override
+	{
+		return 0u;
+	}
+	size_t expert_out_offset() const override
+	{
+		return 0u;
+	}
+	SpecDrafter *spec_drafter() const override
+	{
+		return nullptr;
+	}
+	uint32_t effective_kv_seq_limit() const override
+	{
+		return 64u;
+	}
+	bool verify_batched_unsupported() const override
+	{
+		return false;
+	}
+	const std::atomic<bool> &global_cancel_flag() const override
+	{
+		return cancel;
+	}
+	void sync_backends() override {}
+	int apply_backend_loras(ComputeBackend *, const std::vector<ActiveLoraBinding> &) override
+	{
+		return 0;
+	}
+	void invalidate_primary_lora_cache() override {}
+	void publish_ls_pipe_stats(const LayerSplitPipeStats &) override {}
+	void add_slot_handoff_stats(uint32_t, double, uint64_t) override {}
+	void add_slot_expert_split_stats(uint32_t, bool) override {}
+	void abort_slot_from_topology(uint32_t, int, const std::string &) override {}
+	bool query_slot_lookahead_info(uint32_t, uint64_t &, uint64_t &, uint32_t &) const override
+	{
+		return false;
+	}
+	bool propose_solo_lookahead_token(uint32_t, uint32_t, int32_t &) override
+	{
+		return false;
+	}
+	bool slot_req_cancelled(uint32_t) const override
+	{
+		return false;
+	}
+};
+
+void test_resolve_slot0_eval_target()
+{
+	ComputeBackend *const pri = reinterpret_cast<ComputeBackend *>(uintptr_t{0x1000u});
+	ComputeBackend *const sec = reinterpret_cast<ComputeBackend *>(uintptr_t{0x2000u});
+
+	constexpr ExecMode kModes[] = {
+		ExecMode::SingleCpu,   ExecMode::SingleMetal, ExecMode::SingleHip,
+		ExecMode::LayerSplit,  ExecMode::Speculative, ExecMode::PrefillDecode,
+		ExecMode::ExpertSplit, ExecMode::SingleCuda,  ExecMode::PrefillAccel,
+	};
+
+	for (ExecMode m : kModes) {
+		DummyTopologyHost host;
+		host.opts.mode = m;
+		host.pri = pri;
+		host.sec = sec;
+
+		auto runner = create_topology_runner(m, host);
+		const Slot0EvalTarget prefill_eval = runner->resolve_slot0_eval_target(false);
+		const Slot0EvalTarget decode_eval = runner->resolve_slot0_eval_target(true);
+
+		switch (m) {
+		case ExecMode::LayerSplit:
+			CHECK(prefill_eval.util_be == pri && prefill_eval.secondary_kv == sec &&
+			              prefill_eval.dual_kv,
+			      "LayerSplit prefill eval uses primary + dual_kv secondary");
+			CHECK(decode_eval.util_be == pri && decode_eval.secondary_kv == sec &&
+			              decode_eval.dual_kv,
+			      "LayerSplit decode eval uses primary + dual_kv secondary");
+			break;
+
+		case ExecMode::PrefillAccel:
+			CHECK(prefill_eval.util_be == sec && prefill_eval.secondary_kv == nullptr &&
+			              !prefill_eval.dual_kv,
+			      "PrefillAccel prefill eval uses secondary without dual_kv");
+			CHECK(decode_eval.util_be == sec && decode_eval.secondary_kv == nullptr &&
+			              !decode_eval.dual_kv,
+			      "PrefillAccel decode eval uses secondary without dual_kv");
+			break;
+
+		case ExecMode::PrefillDecode:
+			CHECK(prefill_eval.util_be == pri && prefill_eval.secondary_kv == nullptr &&
+			              !prefill_eval.dual_kv,
+			      "PrefillDecode non-decode eval uses primary without dual_kv");
+			CHECK(decode_eval.util_be == sec && decode_eval.secondary_kv == nullptr &&
+			              !decode_eval.dual_kv,
+			      "PrefillDecode decode eval uses secondary without dual_kv");
+			break;
+
+		case ExecMode::SingleCpu:
+		case ExecMode::SingleMetal:
+		case ExecMode::SingleHip:
+		case ExecMode::SingleCuda:
+		case ExecMode::Speculative:
+		case ExecMode::ExpertSplit:
+			CHECK(prefill_eval.util_be == pri && prefill_eval.secondary_kv == nullptr &&
+			              !prefill_eval.dual_kv,
+			      "Single/Speculative/ExpertSplit prefill eval uses primary");
+			CHECK(decode_eval.util_be == pri && decode_eval.secondary_kv == nullptr &&
+			              !decode_eval.dual_kv,
+			      "Single/Speculative/ExpertSplit decode eval uses primary");
+			break;
+		}
+
+		/* Null secondary fallback. */
+		host.sec = nullptr;
+		const Slot0EvalTarget null_prefill = runner->resolve_slot0_eval_target(false);
+		const Slot0EvalTarget null_decode = runner->resolve_slot0_eval_target(true);
+		CHECK(null_prefill.util_be == pri && null_prefill.secondary_kv == nullptr &&
+		              !null_prefill.dual_kv,
+		      "Null secondary prefill eval falls back to primary without dual_kv");
+		CHECK(null_decode.util_be == pri && null_decode.secondary_kv == nullptr &&
+		              !null_decode.dual_kv,
+		      "Null secondary decode eval falls back to primary without dual_kv");
+	}
+
+	std::printf("[PASS] test_resolve_slot0_eval_target\n");
+}
+
 } /* namespace */
 
 int main()
 {
 	test_resolve_kv_holders_matrix();
+	test_resolve_slot0_eval_target();
 	test_speculative_external_kv_bounds_consistency();
 	test_topology_cpu_parity_matrix();
 	test_speculative_external_multislot_batch_and_prefix();

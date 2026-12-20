@@ -998,10 +998,13 @@ void test_qwen35_norm_and_i64_passthrough()
 	for (uint32_t i = 0u; i < HD; i++)
 		zero_qk[i] = 0.25f - 0.01f * static_cast<float>(i);
 
-	/* Also include an I64 auxiliary tensor (Finding 2) to verify verbatim dtype round-trip. */
+	/* Also include I64 and F64 auxiliary tensors to verify verbatim dtype round-trip. */
 	std::vector<int64_t> pos_ids(16u);
 	for (int64_t i = 0; i < 16; i++)
 		pos_ids[static_cast<size_t>(i)] = i * 3 + 1;
+	const std::vector<double> aux_f64_vals = {1.25, -0.5, 3.75, 0.125};
+	std::vector<uint8_t> aux_f64_bytes(aux_f64_vals.size() * sizeof(double));
+	std::memcpy(aux_f64_bytes.data(), aux_f64_vals.data(), aux_f64_bytes.size());
 
 	std::vector<SfTensor> ts;
 	add_bf16_st(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
@@ -1029,6 +1032,13 @@ void test_qwen35_norm_and_i64_passthrough()
 		pid.bytes.resize(16u * sizeof(int64_t));
 		std::memcpy(pid.bytes.data(), pos_ids.data(), pid.bytes.size());
 		ts.push_back(std::move(pid));
+
+		SfTensor f64t;
+		f64t.name = "aux_f64_scale";
+		f64t.dtype = "F64";
+		f64t.shape = {4u};
+		f64t.bytes = aux_f64_bytes;
+		ts.push_back(std::move(f64t));
 	}
 	write_safetensors_file(q_src.path / "model.safetensors", ts);
 
@@ -1072,7 +1082,7 @@ void test_qwen35_norm_and_i64_passthrough()
 		const float exp_disk0 = expect_prebaked_disk ? (1.0f + zero_w[0]) : zero_w[0];
 		CHECK(std::fabs(raw_norm[0] - exp_disk0) < 2e-2f, label);
 
-		/* Verify I64 position_ids survived with verbatim "I64" dtype and exact bytes. */
+		/* Verify I64 position_ids and F64 aux_f64_scale survived with verbatim dtypes and exact bytes. */
 		JsonValue hdr;
 		CHECK(read_safetensors_header(dir / "model.safetensors", hdr, err), err.c_str());
 		const JsonValue *pe = hdr.find("position_ids");
@@ -1084,6 +1094,17 @@ void test_qwen35_norm_and_i64_passthrough()
 		              std::memcmp(pit->second.data, pos_ids.data(), pit->second.nbytes) ==
 		                      0,
 		      "position_ids payload preserved byte-for-byte");
+
+		const JsonValue *fe = hdr.find("aux_f64_scale");
+		CHECK(fe && fe->find("dtype") && fe->find("dtype")->as_string() == "F64",
+		      "aux_f64_scale verbatim dtype must remain F64");
+		const auto fit = ar.raw_tensors().find("aux_f64_scale");
+		CHECK(fit != ar.raw_tensors().end() && fit->second.dtype == PlaneDtype::Unknown &&
+		              fit->second.raw_dtype == "F64" &&
+		              fit->second.nbytes == aux_f64_bytes.size() &&
+		              std::memcmp(fit->second.data, aux_f64_bytes.data(),
+		                          fit->second.nbytes) == 0,
+		      "aux_f64_scale payload preserved byte-for-byte");
 
 		std::vector<float> ql;
 		CHECK(run_cpu_logits(dir.string(), toks, 2u, ql, err), err.c_str());

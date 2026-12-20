@@ -25,6 +25,8 @@
 #include "net_socket.h"
 #include "responses_store.h"
 #include "scheduler.h"
+#include "server_output_router.h"
+#include "server_work_queue.h"
 #include "thinking_budget.h"
 
 #include <atomic>
@@ -204,7 +206,7 @@ private:
 		}
 	};
 
-	struct PendingJob {
+	struct PendingJob : public QueuedJobBase {
 		GenerateRequest req;
 		RunStats        stats;
 		TokenCallback   on_token;
@@ -221,21 +223,27 @@ private:
 		std::function<void(const PrefillEvent &,
 		                   std::chrono::steady_clock::time_point queued_at)>
 			on_prefill;
-		std::atomic<bool> cancel_flag{false};
-		std::mutex      mu;
-		std::condition_variable cv;
 		std::shared_ptr<MultiJobWake> multi_wake;
 		std::deque<QueuedToken> token_queue;
 		std::deque<PrefillEvent> prefill_queue;
-		bool            done = false;
-		int             rc   = 0;
-		std::string     err;
 
-		void notify_waiters()
+		void notify_waiters() override
 		{
 			cv.notify_all();
 			if (multi_wake)
 				multi_wake->notify();
+		}
+
+		bool is_cancelled() const override
+		{
+			return cancel_flag.load(std::memory_order_relaxed) ||
+			       (req.cancel_flag &&
+			        req.cancel_flag->load(std::memory_order_relaxed));
+		}
+
+		void on_fail_locked() override
+		{
+			stats.cancelled = true;
 		}
 	};
 
@@ -243,35 +251,23 @@ private:
 	 * One POST /v1/embeddings request. The worker thread runs it between generation steps, only once the
 	 * engine is idle, so it can never share a backend slot with an active request.
 	 */
-	struct EmbedJob {
+	struct EmbedJob : public QueuedJobBase {
 		std::vector<std::vector<int32_t>> inputs;
 		std::vector<std::vector<int32_t>> token_type_ids;
 		EmbedPoolMode pool = EmbedPoolMode::Auto;
 		bool l2_normalize = true;
 		std::vector<std::vector<float>> out; /* one embedding vector per input */
-		std::atomic<bool>                 cancel_flag{false};
-		std::mutex                        mu;
-		std::condition_variable           cv;
-		bool                              done = false;
-		int                               rc   = 0;
-		std::string                       err;
 	};
 
 	/*
 	 * One POST /v1/rerank (or /rerank) request. Shares the idle-engine scheduling turn
 	 * with EmbedJob so rerank batches alternate fairly with chat generation.
 	 */
-	struct RerankJob {
+	struct RerankJob : public QueuedJobBase {
 		std::string query;
 		std::vector<std::string> documents;
 		RerankOptions opts;
 		RerankResult out;
-		std::atomic<bool> cancel_flag{false};
-		std::mutex mu;
-		std::condition_variable cv;
-		bool done = false;
-		int rc = 0;
-		std::string err;
 	};
 
 	/*
@@ -279,15 +275,17 @@ private:
 	 * Runs on the worker thread once active generation slots drain, alternating with
 	 * generation rounds so chat requests cannot be starved.
 	 */
-	struct ExclusiveTask {
+	struct ExclusiveTask : public QueuedJobBase {
 		std::function<int(DualGpuEngine &, std::string *)> fn;
-		std::atomic<bool> *cancel_flag = nullptr;
+		std::atomic<bool> *external_cancel = nullptr;
 		bool arm_watchdog = true;
-		std::mutex                                         mu;
-		std::condition_variable                            cv;
-		bool                                               done = false;
-		int                                                rc   = 0;
-		std::string                                        err;
+
+		bool is_cancelled() const override
+		{
+			return cancel_flag.load(std::memory_order_relaxed) ||
+			       (external_cancel &&
+			        external_cancel->load(std::memory_order_relaxed));
+		}
 	};
 
 	ServerOptions            opts_;
@@ -326,14 +324,14 @@ private:
 	std::unique_ptr<ActiveKeepAwake> keep_awake_; /* created in start(), shut down in stop() */
 	std::thread              accept_thread_;
 
-	mutable std::mutex       queue_mu_;
-	std::condition_variable  queue_cv_;
-	std::deque<std::shared_ptr<PendingJob>> queue_;
-	std::deque<std::shared_ptr<EmbedJob>> embed_queue_; /* guarded by queue_mu_ */
-	std::deque<std::shared_ptr<RerankJob>> rerank_queue_;        /* guarded by queue_mu_ */
-	std::deque<std::shared_ptr<AudioJob>> audio_queue_;          /* guarded by queue_mu_ */
-	std::deque<std::shared_ptr<TtsJob>> tts_queue_;              /* guarded by queue_mu_ */
-	std::deque<std::shared_ptr<ExclusiveTask>> exclusive_queue_; /* guarded by queue_mu_ */
+	mutable std::mutex queue_mu_;
+	std::condition_variable queue_cv_;
+	ServeJobQueue<PendingJob> queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<EmbedJob> embed_queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<RerankJob> rerank_queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<AudioJob> audio_queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<TtsJob> tts_queue_{queue_mu_, queue_cv_};
+	ServeJobQueue<ExclusiveTask> exclusive_queue_{queue_mu_, queue_cv_};
 	std::shared_ptr<ExclusiveTask> exclusive_lease_task_; /* guarded by queue_mu_ */
 	bool        exclusive_lease_active_ = false;           /* guarded by queue_mu_ */
 	std::string exclusive_pause_reason_;                   /* guarded by queue_mu_ */
@@ -471,18 +469,9 @@ private:
 		live_lora_names_; /* worker-thread only, parallel to opts_.engine.loras */
 	std::string format_health_json(int &http_code) const;
 
-	void fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jobs,
-			       const char *err_msg) const;
-	void fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>> &jobs,
-				     const char *err_msg) const;
-	void fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob>> &jobs,
-	                              const char *err_msg) const;
-	void fail_pending_audio_jobs(std::deque<std::shared_ptr<AudioJob>> &jobs,
-	                             const char *err_msg) const;
-	void fail_pending_tts_jobs(std::deque<std::shared_ptr<TtsJob>> &jobs,
-	                           const char *err_msg) const;
-	void fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
-					  const char *err_msg) const;
+	ServeQueuePolicy make_queue_policy_locked(
+		std::string full_msg = "inference queue full",
+		std::string paused_msg = "server is paused for an exclusive scope job") const;
 	void record_job_metrics(const RunStats &st, uint64_t dur_us);
 
 	int  enqueue_and_wait(int fd,
