@@ -443,7 +443,7 @@ cinder calibrate reset --calibration ~/.config/cinder/calibration.json
 `cinder top` launches a native, zero-runtime-dependency terminal dashboard (`libexec/cinder/cinder-tui`, built with Rust + `ratatui`) for monitoring single-model `cinder-serve`, multi-model `cinder serve --router`, and local Apple Silicon UMA / Thunderbolt 5 R9700 hardware telemetry.
 
 ```sh
-# Attach to default local server/router (http://127.0.0.1:8080 or $CINDER_BASE_URL)
+# Attach to default local server/router (http://127.0.0.1:18080, $CINDER_BASE_URL, or $CINDER_URL)
 cinder top
 
 # Attach over Unix domain socket or remote HTTP with Bearer auth
@@ -457,7 +457,7 @@ cinder top --once --hardware-only
 ```
 
 - **Flags & environment:**
-  - `--url <url>` (`$CINDER_BASE_URL`, default `http://127.0.0.1:8080`): accepts `http://host:port`, `unix:/path`, or `http+unix://<encoded-path>`.
+  - `--url <url>` (`$CINDER_BASE_URL` → `$CINDER_URL`, default `http://127.0.0.1:18080`): accepts `http://host:port`, `unix:/path`, or `http+unix://<encoded-path>`.
   - `--api-key <key>` (`$CINDER_API_KEY`): optional Bearer token (never displayed on screen or emitted in `--json`).
   - `--socket <path>` (`$MACRDNA_SOCKET` → `$CINDER_SOCKET` → `/tmp/macrdnad.sock`): `macrdnad` socket for local eGPU telemetry.
   - `--interval <ms>` (default `1000`, range `200..60000`): polling cadence.
