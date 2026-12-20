@@ -4943,40 +4943,38 @@ void CinderServer::handle_chat_completions(
 			cancel_all_jobs();
 	};
 
-	ServerOutputRouter router(
-		n_choices, split_reason, tools_active, intake.tool_format, &parsed.tools,
-		intake.grammar != nullptr, parallel_calls,
-		{[&](uint32_t ci, const std::string &r) {
-			 if (stream)
-				 send_sse_delta(ci, r, "", nullptr, nullptr);
-			 else
-				 choice_out[ci].full_reasoning.append(r);
-		 },
-	         [&](uint32_t ci, const std::string &t) {
-			 if (stream)
-				 send_sse_delta(ci, "", t, nullptr, nullptr);
-			 else
-				 choice_out[ci].full_content.append(t);
-		 },
-	         [&](uint32_t ci, const ParsedToolCall &c) {
-			 auto &co = choice_out[ci];
-			 const std::string call_id = make_tool_call_id();
-			 const int64_t call_idx = static_cast<int64_t>(co.tool_calls.size());
-			 co.tool_calls.push_back(c);
-			 co.tool_call_ids.push_back(call_id);
-			 if (stream) {
-				 JsonValue arr = JsonValue::make_array();
-				 arr.push_back(format_openai_tool_call(co.tool_calls.back(),
-			                                               call_id, call_idx));
-				 send_sse_delta(ci, "", "", nullptr, nullptr, &arr);
-			 }
-		 },
-	         [&](uint32_t ci, const OpenAiLogprobItem &lp) {
-			 if (stream)
-				 choice_out[ci].lp_pending.push_back(lp);
-			 else
-				 choice_out[ci].lp_all.push_back(lp);
-		 }});
+	ServerOutputRouter::Sink router_sink;
+	router_sink.tool_call = [&](uint32_t ci, const ParsedToolCall &c) {
+		auto &co = choice_out[ci];
+		const std::string call_id = make_tool_call_id();
+		const int64_t call_idx = static_cast<int64_t>(co.tool_calls.size());
+		co.tool_calls.push_back(c);
+		co.tool_call_ids.push_back(call_id);
+		if (stream) {
+			JsonValue arr = JsonValue::make_array();
+			arr.push_back(
+				format_openai_tool_call(co.tool_calls.back(), call_id, call_idx));
+			send_sse_delta(ci, "", "", nullptr, nullptr, &arr);
+		}
+	};
+	router_sink.logprob = [&](uint32_t ci, OpenAiLogprobItem lp) {
+		if (stream)
+			choice_out[ci].lp_pending.push_back(std::move(lp));
+		else
+			choice_out[ci].lp_all.push_back(std::move(lp));
+	};
+	router_sink.delta = [&](uint32_t ci, const std::string &r, const std::string &t) {
+		if (stream) {
+			send_sse_delta(ci, r, t, nullptr, nullptr);
+		} else {
+			choice_out[ci].full_reasoning.append(r);
+			choice_out[ci].full_content.append(t);
+		}
+	};
+
+	ServerOutputRouter router(n_choices, split_reason, tools_active, intake.tool_format,
+	                          &parsed.tools, intake.grammar != nullptr, parallel_calls,
+	                          std::move(router_sink));
 	if (!intake.scope_err.edit_reply_prefix.empty())
 		router.prime(0u, engine_.tokenizer(), intake.scope_err.edit_reply_prefix);
 

@@ -7,24 +7,36 @@
 
 #include <utility>
 
-namespace cinder {
+namespace cinder
+{
 
-namespace {
+namespace
+{
 
 ServerOutputRouter::Sink adapt_single_sink(ServerOutputRouter::SingleSink s)
 {
 	ServerOutputRouter::Sink out;
 	if (s.reasoning) {
-		out.reasoning = [fn = std::move(s.reasoning)](uint32_t, const std::string &t) { fn(t); };
+		out.reasoning = [fn = std::move(s.reasoning)](uint32_t, const std::string &t) {
+			fn(t);
+		};
 	}
 	if (s.text) {
 		out.text = [fn = std::move(s.text)](uint32_t, const std::string &t) { fn(t); };
 	}
 	if (s.tool_call) {
-		out.tool_call = [fn = std::move(s.tool_call)](uint32_t, const ParsedToolCall &c) { fn(c); };
+		out.tool_call = [fn = std::move(s.tool_call)](uint32_t, const ParsedToolCall &c) {
+			fn(c);
+		};
 	}
 	if (s.logprob) {
-		out.logprob = [fn = std::move(s.logprob)](uint32_t, const OpenAiLogprobItem &lp) { fn(lp); };
+		out.logprob = [fn = std::move(s.logprob)](uint32_t, OpenAiLogprobItem lp) {
+			fn(std::move(lp));
+		};
+	}
+	if (s.delta) {
+		out.delta = [fn = std::move(s.delta)](uint32_t, const std::string &r,
+		                                      const std::string &t) { fn(r, t); };
 	}
 	return out;
 }
@@ -32,9 +44,9 @@ ServerOutputRouter::Sink adapt_single_sink(ServerOutputRouter::SingleSink s)
 } /* namespace */
 
 ServerOutputRouter::ServerOutputRouter(uint32_t n_choices, bool split_reasoning, bool tools_active,
-				       ToolCallFormat fmt, const std::vector<ToolFunction> *tools,
-				       bool well_formed, bool parallel_calls, Sink sink)
-	: tools_active_(tools_active), parallel_(parallel_calls), sink_(std::move(sink))
+                                       ToolCallFormat fmt, const std::vector<ToolFunction> *tools,
+                                       bool well_formed, bool parallel_calls, Sink sink)
+    : tools_active_(tools_active), parallel_(parallel_calls), sink_(std::move(sink))
 {
 	const uint32_t count = n_choices > 0u ? n_choices : 1u;
 	choices_.reserve(count);
@@ -43,15 +55,15 @@ ServerOutputRouter::ServerOutputRouter(uint32_t n_choices, bool split_reasoning,
 }
 
 ServerOutputRouter::ServerOutputRouter(bool split_reasoning, bool tools_active, ToolCallFormat fmt,
-				       const std::vector<ToolFunction> *tools, bool well_formed,
-				       bool parallel_calls, SingleSink sink)
-	: ServerOutputRouter(1u, split_reasoning, tools_active, fmt, tools, well_formed,
-			     parallel_calls, adapt_single_sink(std::move(sink)))
+                                       const std::vector<ToolFunction> *tools, bool well_formed,
+                                       bool parallel_calls, SingleSink sink)
+    : ServerOutputRouter(1u, split_reasoning, tools_active, fmt, tools, well_formed, parallel_calls,
+                         adapt_single_sink(std::move(sink)))
 {
 }
 
 void ServerOutputRouter::prime(uint32_t choice, const Tokenizer &tok,
-			       const std::vector<int32_t> &reply_prefix)
+                               const std::vector<int32_t> &reply_prefix)
 {
 	if (choice >= choices_.size())
 		return;
@@ -64,26 +76,26 @@ void ServerOutputRouter::prime(uint32_t choice, const Tokenizer &tok,
 			continue;
 		const ReasoningDelta d = st.reasoning.feed(whole);
 		if (tools_active_ && !d.content.empty()) {
-			std::string                 discard_text;
+			std::string discard_text;
 			std::vector<ParsedToolCall> discard_calls;
 			st.calls_parser.feed(d.content, discard_text, discard_calls);
 		}
 	}
 }
 
-void ServerOutputRouter::feed_logprob(uint32_t choice, const OpenAiLogprobItem &item)
+void ServerOutputRouter::feed_logprob(uint32_t choice, OpenAiLogprobItem item)
 {
 	if (choice >= choices_.size())
 		return;
 	if (sink_.logprob)
-		sink_.logprob(choice, item);
+		sink_.logprob(choice, std::move(item));
 }
 
 void ServerOutputRouter::feed(uint32_t choice, const std::string &piece)
 {
 	if (choice >= choices_.size())
 		return;
-	ChoiceState      &st    = choices_[choice];
+	ChoiceState &st = choices_[choice];
 	const std::string whole = st.utf8.feed(piece);
 	if (whole.empty())
 		return;
@@ -102,16 +114,24 @@ void ServerOutputRouter::finish(uint32_t choice)
 		return;
 	st.finished = true;
 
+	ReasoningDelta tail;
 	const std::string rest = st.utf8.finish();
 	if (!rest.empty())
-		route(choice, st, st.reasoning.feed(rest));
-	route(choice, st, st.reasoning.finish());
+		tail = st.reasoning.feed(rest);
+	const ReasoningDelta fin = st.reasoning.finish();
+	tail.reasoning.append(fin.reasoning);
+	tail.content.append(fin.content);
+
+	std::string text;
+	std::vector<ParsedToolCall> calls;
 	if (tools_active_) {
-		std::string                 text;
-		std::vector<ParsedToolCall> calls;
+		if (!tail.content.empty())
+			st.calls_parser.feed(tail.content, text, calls);
 		st.calls_parser.finish(text, calls);
-		deliver(choice, st, text, calls);
+	} else {
+		text = std::move(tail.content);
 	}
+	deliver(choice, st, tail.reasoning, text, calls);
 }
 
 void ServerOutputRouter::finish()
@@ -136,26 +156,34 @@ uint32_t ServerOutputRouter::reasoning_tokens(uint32_t choice) const
 
 void ServerOutputRouter::route(uint32_t choice, ChoiceState &st, const ReasoningDelta &d)
 {
-	if (!d.reasoning.empty() && sink_.reasoning)
-		sink_.reasoning(choice, openai_utf8_lossy(d.reasoning));
-	if (d.content.empty())
-		return;
-	if (!tools_active_) {
-		if (sink_.text)
-			sink_.text(choice, openai_utf8_lossy(d.content));
-		return;
-	}
-	std::string                 text;
+	std::string text;
 	std::vector<ParsedToolCall> calls;
-	st.calls_parser.feed(d.content, text, calls);
-	deliver(choice, st, text, calls);
+	if (!d.content.empty()) {
+		if (!tools_active_)
+			text = d.content;
+		else
+			st.calls_parser.feed(d.content, text, calls);
+	}
+	deliver(choice, st, d.reasoning, text, calls);
 }
 
-void ServerOutputRouter::deliver(uint32_t choice, ChoiceState &st, const std::string &text,
-				 const std::vector<ParsedToolCall> &calls)
+void ServerOutputRouter::deliver(uint32_t choice, ChoiceState &st, const std::string &reasoning,
+                                 const std::string &text, const std::vector<ParsedToolCall> &calls)
 {
-	if (!text.empty() && sink_.text)
-		sink_.text(choice, openai_utf8_lossy(text));
+	const std::string clean_reasoning =
+		reasoning.empty() ? std::string{} : openai_utf8_lossy(reasoning);
+	const std::string clean_text = text.empty() ? std::string{} : openai_utf8_lossy(text);
+
+	if (!clean_reasoning.empty() || !clean_text.empty()) {
+		if (sink_.delta) {
+			sink_.delta(choice, clean_reasoning, clean_text);
+		} else {
+			if (!clean_reasoning.empty() && sink_.reasoning)
+				sink_.reasoning(choice, clean_reasoning);
+			if (!clean_text.empty() && sink_.text)
+				sink_.text(choice, clean_text);
+		}
+	}
 	for (const ParsedToolCall &c : calls) {
 		if (!parallel_ && st.calls >= 1u)
 			break;
@@ -163,7 +191,7 @@ void ServerOutputRouter::deliver(uint32_t choice, ChoiceState &st, const std::st
 		if (!sink_.tool_call)
 			continue;
 		ParsedToolCall clean;
-		clean.name      = openai_utf8_lossy(c.name);
+		clean.name = openai_utf8_lossy(c.name);
 		clean.arguments = openai_utf8_lossy(c.arguments);
 		sink_.tool_call(choice, clean);
 	}

@@ -148,6 +148,7 @@ static void write_ascii_llama_gguf(const std::string &path, uint32_t L = 1u, boo
 		vocab.push_back("<think>");
 		vocab.push_back("</think>");
 		vocab.push_back("\xC3\x83"); /* GPT-2 byte-level 0xC3 (incomplete 2-byte UTF-8 lead byte) */
+		vocab.push_back("\xC2\xA9"); /* GPT-2 byte-level 0xA9 (UTF-8 continuation byte) */
 	}
 	vocab.push_back("<|eos|>");
 	const uint32_t V = static_cast<uint32_t>(vocab.size());
@@ -2044,7 +2045,7 @@ static void test_wave3_steering_words_and_edit()
 
 		/* 8d. Non-streaming /v1/chat/completions X-Scope-Edit ending mid-UTF-8 routes through utf8_buf */
 		{
-			/* Token 41 is GPT-2 byte-level 0xC3 (incomplete UTF-8 lead byte). */
+			/* Token 41 is GPT-2 byte-level 0xC3 (incomplete UTF-8 lead byte); token 42 is 0xA9. */
 			ScopeTraceWrite u8_tr;
 			u8_tr.trace_id      = "tr-utf8-edit";
 			u8_tr.rid           = "tr-utf8-edit";
@@ -2055,14 +2056,29 @@ static void test_wave3_steering_words_and_edit()
 			assert(verify_store.enqueue_trace(std::move(u8_tr)));
 			verify_store.flush();
 
+			/* Lone primed 0xC3 followed by ASCII 'a' is sanitized to valid UTF-8 U+FFFD for JSON. */
 			JsonValue jchat_u8;
 			assert(http_json_call_hdrs(
-			           port, "POST", "/v1/chat/completions",
-			           R"({"model":"synth-steer","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"temperature":0})",
-			           {{"X-Scope-Edit", "tr-utf8-edit@1 tok3@1.0/1"}}, jchat_u8) == 200);
+				       port, "POST", "/v1/chat/completions",
+				       R"({"model":"synth-steer","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"temperature":0,"logit_bias":{"0":100}})",
+				       {{"X-Scope-Edit", "tr-utf8-edit@1 tok3@1.0/1"}},
+				       jchat_u8) == 200);
 			const std::string out_c = jchat_u8["choices"].as_array()[0]["message"]["content"].as_string();
-			/* utf8_buf must carry the primed 0xC3 lead byte into non-streaming output rather than stranding it */
-			assert(!out_c.empty() && static_cast<unsigned char>(out_c[0]) == 0xC3u);
+			assert(out_c == "\xEF\xBF\xBD"
+				        "aa");
+
+			/* Valid split-codepoint priming: primed 0xC3 followed by generated 0xA9 -> UTF-8 'é'. */
+			JsonValue jchat_u8_valid;
+			assert(http_json_call_hdrs(
+				       port, "POST", "/v1/chat/completions",
+				       R"({"model":"synth-steer","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0,"logit_bias":{"42":100}})",
+				       {{"X-Scope-Edit", "tr-utf8-edit@1 tok3@1.0/1"}},
+				       jchat_u8_valid) == 200);
+			const std::string out_u8_valid =
+				jchat_u8_valid["choices"]
+					.as_array()[0]["message"]["content"]
+					.as_string();
+			assert(out_u8_valid == "\xC3\xA9");
 		}
 		}
 

@@ -32,11 +32,13 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_fails = 0;
 
@@ -52,7 +54,7 @@ int g_fails = 0;
 	do {                                                                                       \
 		if (!(cond)) {                                                                     \
 			std::fprintf(stderr, "FAIL %s:%d: %s -- %s\n", __FILE__, __LINE__, #cond,  \
-				     std::string(msg).c_str());                                    \
+			             std::string(msg).c_str());                                    \
 			g_fails++;                                                                 \
 		}                                                                                  \
 	} while (0)
@@ -116,12 +118,12 @@ bool make_tiny_tokenizer(Tokenizer &tok, const std::string &dir)
 std::vector<ToolFunction> sample_tools()
 {
 	ToolFunction tf;
-	tf.name           = "get_weather";
-	tf.description    = "Get weather for a city";
+	tf.name = "get_weather";
+	tf.description = "Get weather for a city";
 	tf.has_parameters = true;
 	std::string err;
 	CHECK(json_parse(R"({"type":"object","properties":{"city":{"type":"string"}}})",
-			 tf.parameters, &err) == 0);
+	                 tf.parameters, &err) == 0);
 	return {tf};
 }
 
@@ -130,9 +132,9 @@ void test_router_multichoice_utf8_reasoning_tools_logprobs(const Tokenizer &tok)
 	const std::vector<ToolFunction> tools = sample_tools();
 
 	struct ChoiceAcc {
-		std::string                   reasoning;
-		std::string                   text;
-		std::vector<ParsedToolCall>   calls;
+		std::string reasoning;
+		std::string text;
+		std::vector<ParsedToolCall> calls;
 		std::vector<OpenAiLogprobItem> logprobs;
 	};
 	std::vector<ChoiceAcc> acc(2u);
@@ -144,7 +146,9 @@ void test_router_multichoice_utf8_reasoning_tools_logprobs(const Tokenizer &tok)
 			[&](uint32_t ci, const std::string &r) { acc[ci].reasoning.append(r); },
 			[&](uint32_t ci, const std::string &t) { acc[ci].text.append(t); },
 			[&](uint32_t ci, const ParsedToolCall &c) { acc[ci].calls.push_back(c); },
-			[&](uint32_t ci, const OpenAiLogprobItem &lp) { acc[ci].logprobs.push_back(lp); }});
+			[&](uint32_t ci, OpenAiLogprobItem lp) {
+				acc[ci].logprobs.push_back(std::move(lp));
+			}});
 	CHECK(router.num_choices() == 2u);
 
 	/* Choice 0: split UTF-8 inside <think>, answer text, plus 2 tool calls (parallel_calls=false caps to 1). */
@@ -168,8 +172,10 @@ void test_router_multichoice_utf8_reasoning_tools_logprobs(const Tokenizer &tok)
 	router.feed(1u, "\x98\x80"); /* completes U+1F600 */
 	CHECK(acc[1].text == "ok \xf0\x9f\x98\x80");
 
-	router.feed(0u, "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Rome\"}}\n</tool_call>");
-	router.feed(0u, "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>");
+	router.feed(0u, "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Rome\"}}"
+	                "\n</tool_call>");
+	router.feed(0u, "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}"
+	                "\n</tool_call>");
 	router.feed(1u, "\xc3"); /* incomplete UTF-8 lead byte flushed at finish() -> U+FFFD */
 
 	router.finish();
@@ -197,18 +203,18 @@ void test_router_multichoice_utf8_reasoning_tools_logprobs(const Tokenizer &tok)
 
 	std::vector<OpenAiChatChoice> chat_choices(2u);
 	for (uint32_t ci = 0u; ci < 2u; ci++) {
-		chat_choices[ci].index             = ci;
+		chat_choices[ci].index = ci;
 		chat_choices[ci].reasoning_content = acc[ci].reasoning;
-		chat_choices[ci].content           = acc[ci].text;
-		chat_choices[ci].tool_calls        = acc[ci].calls;
+		chat_choices[ci].content = acc[ci].text;
+		chat_choices[ci].tool_calls = acc[ci].calls;
 		if (!acc[ci].calls.empty())
 			chat_choices[ci].tool_call_ids.push_back("call_test_0");
-		chat_choices[ci].finish_reason    = acc[ci].calls.empty() ? "stop" : "tool_calls";
+		chat_choices[ci].finish_reason = acc[ci].calls.empty() ? "stop" : "tool_calls";
 		chat_choices[ci].include_logprobs = true;
-		chat_choices[ci].logprobs         = acc[ci].logprobs;
+		chat_choices[ci].logprobs = acc[ci].logprobs;
 	}
 	OpenAiUsage usage{};
-	usage.prompt_tokens     = 4u;
+	usage.prompt_tokens = 4u;
 	usage.completion_tokens = 5u;
 	const std::string resp_str = format_openai_chat_completion_response(
 		"chatcmpl-test", 1234, "test-model", chat_choices, usage, tok);
@@ -216,7 +222,8 @@ void test_router_multichoice_utf8_reasoning_tools_logprobs(const Tokenizer &tok)
 	std::string perr;
 	CHECK(json_parse(resp_str, resp_json, &perr) == 0);
 	CHECK(resp_json["choices"].as_array().size() == 2u);
-	CHECK(resp_json["choices"].as_array()[0]["message"]["reasoning_content"].as_string() == "中");
+	CHECK(resp_json["choices"].as_array()[0]["message"]["reasoning_content"].as_string() ==
+	      "中");
 	CHECK(resp_json["choices"].as_array()[0]["logprobs"]["content"].as_array().size() == 3u);
 	CHECK(resp_json["choices"].as_array()[1]["logprobs"]["content"].as_array().size() == 2u);
 }
@@ -244,7 +251,8 @@ void test_router_scope_edit_priming_and_protocol_sinks(const Tokenizer &tok)
 		CHECK(router.reasoning_tokens() == 0u);
 		router.feed("thought");
 		router.feed("</think>\nanswer ");
-		router.feed("<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\"}}\n</tool_call>");
+		router.feed("<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":"
+		            "\"NYC\"}}\n</tool_call>");
 		router.finish();
 		CHECK(router.reasoning_tokens() == 1u);
 		CHECK(router.tool_calls() == 1u);
@@ -264,7 +272,7 @@ void test_router_scope_edit_priming_and_protocol_sinks(const Tokenizer &tok)
 	/* 2. OpenAI Responses sink */
 	{
 		ResponsesBuilder builder("resp_test", "test-model", 100, JsonValue::make_object(),
-					 /*stream=*/false);
+		                         /*stream=*/false);
 		ServerOutputRouter router(
 			/*split_reasoning=*/true, /*tools_active=*/true, ToolCallFormat::Hermes,
 			&tools, /*well_formed=*/false, /*parallel_calls=*/true,
@@ -273,13 +281,14 @@ void test_router_scope_edit_priming_and_protocol_sinks(const Tokenizer &tok)
 				[&](const std::string &t) { (void)builder.add_text(t); },
 				[&](const ParsedToolCall &c) {
 					(void)builder.add_function_call("call_resp_1", c.name,
-									c.arguments);
+			                                                c.arguments);
 				},
 				{}});
 		router.prime(tok, prefix);
 		router.feed("step");
 		router.feed("</think>\nok ");
-		router.feed("<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"LA\"}}\n</tool_call>");
+		router.feed("<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"LA\"}"
+		            "}\n</tool_call>");
 		router.finish();
 		CHECK(router.reasoning_tokens() == 1u);
 		CHECK(router.tool_calls() == 1u);
@@ -305,10 +314,11 @@ void test_router_scope_edit_priming_and_protocol_sinks(const Tokenizer &tok)
 		router.prime(tok, prefix);
 		router.feed("deep");
 		router.feed("</think>\ndone ");
-		router.feed("<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"SF\"}}\n</tool_call>");
+		router.feed("<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"SF\"}"
+		            "}\n</tool_call>");
 		router.finish();
 		CHECK(router.reasoning_tokens() == 1u);
-		whole.done  = true;
+		whole.done = true;
 		whole.model = "test-model";
 		const std::string nd = format_ollama_chat_chunk(whole);
 		JsonValue j;
@@ -320,25 +330,161 @@ void test_router_scope_edit_priming_and_protocol_sinks(const Tokenizer &tok)
 	}
 }
 
+void test_router_combined_reasoning_content_sse_boundary(const Tokenizer &tok)
+{
+	const std::vector<ToolFunction> tools = sample_tools();
+
+	/* 1. Streaming boundary without tools: "x</think>answer" emits ONE combined SSE chunk with pending logprobs */
+	{
+		std::vector<OpenAiLogprobItem> lp_pending;
+		std::vector<JsonValue> chunks;
+		bool sent_role = false;
+
+		auto emit_delta = [&](const std::string &r, const std::string &t,
+		                      const JsonValue *tc = nullptr) {
+			const bool send_role = !sent_role;
+			sent_role = true;
+			chunks.push_back(make_openai_chat_chunk(
+				"chatcmpl-boundary", 1234, "test-model", 0u, send_role, r, t,
+				nullptr, nullptr, tc, &tok, &lp_pending));
+			lp_pending.clear();
+		};
+
+		ServerOutputRouter::Sink sink;
+		sink.delta = [&](uint32_t, const std::string &r, const std::string &t) {
+			emit_delta(r, t);
+		};
+		sink.logprob = [&](uint32_t, OpenAiLogprobItem lp) {
+			lp_pending.push_back(std::move(lp));
+		};
+
+		ServerOutputRouter router(1u, /*split_reasoning=*/true, /*tools_active=*/false,
+		                          ToolCallFormat::Hermes, nullptr, /*well_formed=*/false,
+		                          /*parallel_calls=*/true, std::move(sink));
+
+		router.feed_logprob(0u, OpenAiLogprobItem{3, -0.1f, {{3, -0.1f}, {4, -1.2f}}});
+		router.feed(0u, "<think>pre");
+		CHECK(chunks.size() == 1u);
+		CHECK(lp_pending.empty());
+		CHECK(chunks[0]["choices"]
+		              .as_array()[0]["delta"]["reasoning_content"]
+		              .as_string() == "pre");
+		CHECK(chunks[0]["choices"].as_array()[0]["logprobs"]["content"].as_array().size() ==
+		      1u);
+
+		/* Single token crosses </think> into answer content: must emit ONE chunk with both fields + its logprob */
+		router.feed_logprob(0u, OpenAiLogprobItem{7, -0.25f, {{7, -0.25f}, {8, -0.9f}}});
+		router.feed(0u, "x</think>answer");
+		CHECK(chunks.size() == 2u);
+		CHECK(lp_pending.empty());
+		{
+			JsonValue &ch = chunks[1]["choices"].as_array()[0];
+			JsonValue &delta = ch["delta"];
+			CHECK(delta.find("reasoning_content") != nullptr &&
+			      delta["reasoning_content"].as_string() == "x");
+			CHECK(delta.find("content") != nullptr &&
+			      delta["content"].as_string() == "answer");
+			CHECK(ch.find("logprobs") != nullptr);
+			auto &arr = ch["logprobs"]["content"].as_array();
+			CHECK(arr.size() == 1u);
+			CHECK(arr[0]["token"].as_string() == "</think>");
+			CHECK(arr[0]["top_logprobs"].as_array().size() == 2u);
+		}
+
+		/* Subsequent token gets only its own logprob, no split/duplicate chunk */
+		router.feed_logprob(0u, OpenAiLogprobItem{8, -0.05f, {{8, -0.05f}}});
+		router.feed(0u, "!");
+		CHECK(chunks.size() == 3u);
+		CHECK(lp_pending.empty());
+		{
+			JsonValue &ch = chunks[2]["choices"].as_array()[0];
+			CHECK(ch["delta"].find("reasoning_content") == nullptr);
+			CHECK(ch["delta"]["content"].as_string() == "!");
+			auto &arr = ch["logprobs"]["content"].as_array();
+			CHECK(arr.size() == 1u);
+			CHECK(arr[0]["token"].as_string() == "hello");
+		}
+		router.finish(0u);
+		CHECK(chunks.size() == 3u);
+	}
+
+	/* 2. Streaming boundary with tools_active=true: reasoning + answer emitted together before tool_calls */
+	{
+		std::vector<OpenAiLogprobItem> lp_pending;
+		std::vector<JsonValue> chunks;
+		bool sent_role = false;
+
+		auto emit_delta = [&](const std::string &r, const std::string &t,
+		                      const JsonValue *tc = nullptr) {
+			const bool send_role = !sent_role;
+			sent_role = true;
+			chunks.push_back(make_openai_chat_chunk(
+				"chatcmpl-boundary-tools", 1234, "test-model", 0u, send_role, r, t,
+				nullptr, nullptr, tc, &tok, &lp_pending));
+			lp_pending.clear();
+		};
+
+		ServerOutputRouter::Sink sink;
+		sink.delta = [&](uint32_t, const std::string &r, const std::string &t) {
+			emit_delta(r, t);
+		};
+		sink.tool_call = [&](uint32_t, const ParsedToolCall &c) {
+			JsonValue arr = JsonValue::make_array();
+			arr.push_back(format_openai_tool_call(c, "call_b_0", 0));
+			emit_delta("", "", &arr);
+		};
+		sink.logprob = [&](uint32_t, OpenAiLogprobItem lp) {
+			lp_pending.push_back(std::move(lp));
+		};
+
+		ServerOutputRouter router(1u, /*split_reasoning=*/true, /*tools_active=*/true,
+		                          ToolCallFormat::Hermes, &tools, /*well_formed=*/false,
+		                          /*parallel_calls=*/true, std::move(sink));
+
+		router.feed(0u, "<think>");
+		router.feed_logprob(0u, OpenAiLogprobItem{7, -0.3f, {{7, -0.3f}}});
+		router.feed(0u, "y</think>ok "
+		                "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":"
+		                "\"Berlin\"}}\n</tool_call>");
+		router.finish(0u);
+
+		CHECK(chunks.size() == 2u);
+		{
+			JsonValue &ch0 = chunks[0]["choices"].as_array()[0];
+			CHECK(ch0["delta"]["reasoning_content"].as_string() == "y");
+			CHECK(ch0["delta"]["content"].as_string() == "ok ");
+			CHECK(ch0["logprobs"]["content"].as_array().size() == 1u);
+		}
+		{
+			JsonValue &ch1 = chunks[1]["choices"].as_array()[0];
+			CHECK(ch1["delta"]["tool_calls"].as_array().size() == 1u);
+			CHECK(ch1.find("logprobs") == nullptr);
+		}
+	}
+}
+
 void test_serve_job_queue_lifecycle()
 {
 	struct TestJob : public QueuedJobBase {
-		int  id            = 0;
+		int id = 0;
 		bool failed_hooked = false;
-		void on_fail_locked() override { failed_hooked = true; }
+		void on_fail_locked() override
+		{
+			failed_hooked = true;
+		}
 	};
 
 	ServeJobQueue<TestJob> q;
-	ServeQueuePolicy       policy;
+	ServeQueuePolicy policy;
 	policy.max_queue = 2u;
 
 	/* 1. Admission and queue-full rejection */
 	auto j1 = std::make_shared<TestJob>();
-	j1->id  = 1;
+	j1->id = 1;
 	auto j2 = std::make_shared<TestJob>();
-	j2->id  = 2;
+	j2->id = 2;
 	auto j3 = std::make_shared<TestJob>();
-	j3->id  = 3;
+	j3->id = 3;
 
 	std::string reject_msg;
 	CHECK(q.admit_or_reject(j1, policy, reject_msg) == QueueAdmitStatus::Admitted);
@@ -354,7 +500,7 @@ void test_serve_job_queue_lifecycle()
 	/* 2. Exclusive-pause and not-ready rejections */
 	ServeQueuePolicy paused_policy;
 	paused_policy.exclusive_paused = true;
-	paused_policy.pause_reason     = "paused for scope learn";
+	paused_policy.pause_reason = "paused for scope learn";
 	CHECK(q.admit_or_reject(j3, paused_policy, reject_msg) == QueueAdmitStatus::Paused);
 	CHECK(reject_msg == "paused for scope learn");
 
@@ -373,7 +519,7 @@ void test_serve_job_queue_lifecycle()
 
 	/* 4. Disconnect cancellation during 25 ms poll */
 	std::atomic<bool> peer_gone{false};
-	std::thread       worker([&]() {
+	std::thread worker([&]() {
 		std::this_thread::sleep_for(std::chrono::milliseconds(15));
 		peer_gone.store(true, std::memory_order_release);
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -384,8 +530,8 @@ void test_serve_job_queue_lifecycle()
 		CHECK(j2->cancel_flag.load(std::memory_order_relaxed));
 		{
 			std::lock_guard<std::mutex> lk(j2->mu);
-			j2->rc   = -ECANCELED;
-			j2->err  = "disconnected";
+			j2->rc = -ECANCELED;
+			j2->err = "disconnected";
 			j2->done = true;
 		}
 		j2->notify_waiters();
@@ -418,7 +564,7 @@ void test_serve_job_queue_lifecycle()
 	auto sj = std::make_shared<StreamJob>();
 	CHECK(sq.admit_or_reject(sj, policy, reject_msg) == QueueAdmitStatus::Admitted);
 	std::vector<std::string> received;
-	std::thread              stream_worker([&]() {
+	std::thread stream_worker([&]() {
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		{
 			std::lock_guard<std::mutex> lk(sj->mu);
@@ -434,7 +580,7 @@ void test_serve_job_queue_lifecycle()
 		CHECK(sj->cancel_flag.load(std::memory_order_relaxed));
 		{
 			std::lock_guard<std::mutex> lk(sj->mu);
-			sj->rc   = -ECANCELED;
+			sj->rc = -ECANCELED;
 			sj->done = true;
 		}
 		sj->notify_waiters();
@@ -469,12 +615,14 @@ int main()
 
 	test_router_multichoice_utf8_reasoning_tools_logprobs(tok);
 	test_router_scope_edit_priming_and_protocol_sinks(tok);
+	test_router_combined_reasoning_content_sse_boundary(tok);
 	test_serve_job_queue_lifecycle();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "FAILED %d checks in test_server_output_router\n", g_fails);
 		return 1;
 	}
-	std::printf("[PASS] test_server_output_router (multi-choice UTF-8/reasoning/tools/logprobs/Scope-Edit + ServeJobQueue lifecycle)\n");
+	std::printf("[PASS] test_server_output_router (multi-choice "
+	            "UTF-8/reasoning/tools/logprobs/Scope-Edit + ServeJobQueue lifecycle)\n");
 	return 0;
 }

@@ -22,55 +22,62 @@
 #include <utility>
 #include <vector>
 
-namespace cinder {
+namespace cinder
+{
 
 struct QueuedJobBase {
-	std::atomic<bool>       cancel_flag{false};
-	std::mutex              mu;
+	std::atomic<bool> cancel_flag{false};
+	std::mutex mu;
 	std::condition_variable cv;
-	bool                    done = false;
-	int                     rc   = 0;
-	std::string             err;
+	bool done = false;
+	int rc = 0;
+	std::string err;
 
 	virtual ~QueuedJobBase() = default;
 
-	virtual void notify_waiters() { cv.notify_all(); }
+	virtual void notify_waiters()
+	{
+		cv.notify_all();
+	}
 
-	virtual bool is_cancelled() const { return cancel_flag.load(std::memory_order_relaxed); }
+	virtual bool is_cancelled() const
+	{
+		return cancel_flag.load(std::memory_order_relaxed);
+	}
 
 	virtual void on_fail_locked() {}
 };
 
 struct ServeQueuePolicy {
-	bool        ready               = true;
-	bool        exclusive_paused    = false;
+	bool ready = true;
+	bool exclusive_paused = false;
 	std::string pause_reason;
-	size_t      max_queue           = 16u;
-	std::string not_ready_msg       = "server shutting down";
-	std::string paused_msg          = "server is paused for an exclusive scope job";
-	std::string full_msg            = "inference queue full";
+	size_t max_queue = 16u;
+	std::string not_ready_msg = "server shutting down";
+	std::string paused_msg = "server is paused for an exclusive scope job";
+	std::string full_msg = "inference queue full";
 	std::string oversized_batch_msg = "requested n exceeds server --max-queue";
 };
 
 enum class QueueAdmitStatus : uint8_t {
-	Admitted  = 0,
-	NotReady  = 1,
-	Paused    = 2,
+	Admitted = 0,
+	NotReady = 1,
+	Paused = 2,
 	QueueFull = 3,
 };
 
-template <class JobT>
-class ServeJobQueue {
+template <class JobT> class ServeJobQueue
+{
 public:
 	ServeJobQueue() : mu_(&own_mu_), cv_(&own_cv_) {}
 	ServeJobQueue(std::mutex &mu, std::condition_variable &cv) : mu_(&mu), cv_(&cv) {}
 
-	ServeJobQueue(const ServeJobQueue &)            = delete;
+	ServeJobQueue(const ServeJobQueue &) = delete;
 	ServeJobQueue &operator=(const ServeJobQueue &) = delete;
 
 	QueueAdmitStatus admit_or_reject_locked(const std::shared_ptr<JobT> &job,
-						const ServeQueuePolicy &policy,
-						std::string &reject_msg)
+	                                        const ServeQueuePolicy &policy,
+	                                        std::string &reject_msg)
 	{
 		reject_msg.clear();
 		if (!policy.ready) {
@@ -78,7 +85,8 @@ public:
 			return QueueAdmitStatus::NotReady;
 		}
 		if (policy.exclusive_paused) {
-			reject_msg = policy.pause_reason.empty() ? policy.paused_msg : policy.pause_reason;
+			reject_msg = policy.pause_reason.empty() ? policy.paused_msg
+			                                         : policy.pause_reason;
 			return QueueAdmitStatus::Paused;
 		}
 		if (items_.size() >= policy.max_queue) {
@@ -90,8 +98,7 @@ public:
 	}
 
 	QueueAdmitStatus admit_or_reject(const std::shared_ptr<JobT> &job,
-					 const ServeQueuePolicy &policy,
-					 std::string &reject_msg)
+	                                 const ServeQueuePolicy &policy, std::string &reject_msg)
 	{
 		QueueAdmitStatus status;
 		{
@@ -104,8 +111,8 @@ public:
 	}
 
 	QueueAdmitStatus admit_or_reject_many_locked(const std::vector<std::shared_ptr<JobT>> &jobs,
-						     const ServeQueuePolicy &policy,
-						     std::string &reject_msg)
+	                                             const ServeQueuePolicy &policy,
+	                                             std::string &reject_msg)
 	{
 		reject_msg.clear();
 		if (!policy.ready) {
@@ -113,12 +120,13 @@ public:
 			return QueueAdmitStatus::NotReady;
 		}
 		if (policy.exclusive_paused) {
-			reject_msg = policy.pause_reason.empty() ? policy.paused_msg : policy.pause_reason;
+			reject_msg = policy.pause_reason.empty() ? policy.paused_msg
+			                                         : policy.pause_reason;
 			return QueueAdmitStatus::Paused;
 		}
 		if (items_.size() + jobs.size() > policy.max_queue) {
 			reject_msg = jobs.size() > policy.max_queue ? policy.oversized_batch_msg
-								    : policy.full_msg;
+			                                            : policy.full_msg;
 			return QueueAdmitStatus::QueueFull;
 		}
 		for (const auto &j : jobs)
@@ -127,8 +135,8 @@ public:
 	}
 
 	QueueAdmitStatus admit_or_reject_many(const std::vector<std::shared_ptr<JobT>> &jobs,
-					      const ServeQueuePolicy &policy,
-					      std::string &reject_msg)
+	                                      const ServeQueuePolicy &policy,
+	                                      std::string &reject_msg)
 	{
 		QueueAdmitStatus status;
 		{
@@ -140,10 +148,19 @@ public:
 		return status;
 	}
 
-	void push_back_locked(std::shared_ptr<JobT> job) { items_.push_back(std::move(job)); }
+	void push_back_locked(std::shared_ptr<JobT> job)
+	{
+		items_.push_back(std::move(job));
+	}
 
-	bool   empty_locked() const { return items_.empty(); }
-	size_t size_locked() const { return items_.size(); }
+	bool empty_locked() const
+	{
+		return items_.empty();
+	}
+	size_t size_locked() const
+	{
+		return items_.size();
+	}
 
 	std::shared_ptr<JobT> pop_front_locked()
 	{
@@ -186,14 +203,14 @@ public:
 	}
 
 	static void fail_drained(std::deque<std::shared_ptr<JobT>> &drained,
-				 const char *err_msg = nullptr)
+	                         const char *err_msg = nullptr)
 	{
 		for (auto &j : drained) {
 			{
 				std::lock_guard<std::mutex> jlk(j->mu);
 				j->on_fail_locked();
-				j->rc   = -ECANCELED;
-				j->err  = err_msg ? err_msg : "request cancelled";
+				j->rc = -ECANCELED;
+				j->err = err_msg ? err_msg : "request cancelled";
 				j->done = true;
 			}
 			j->notify_waiters();
@@ -222,7 +239,8 @@ public:
 			{
 				std::unique_lock<std::mutex> jlk(job->mu);
 				if (!job->done)
-					job->cv.wait_for(jlk, poll_interval, [&]() { return job->done; });
+					job->cv.wait_for(jlk, poll_interval,
+					                 [&]() { return job->done; });
 				if (job->done)
 					break;
 			}
@@ -243,7 +261,7 @@ public:
 	{
 		for (;;) {
 			bool has_pending = false;
-			bool is_done     = false;
+			bool is_done = false;
 			{
 				std::unique_lock<std::mutex> jlk(job->mu);
 				has_pending = drain_pending_locked(*job);
@@ -258,12 +276,14 @@ public:
 			if (!job->cancel_flag.load(std::memory_order_relaxed)) {
 				if (has_pending) {
 					if (!process_pending()) {
-						job->cancel_flag.store(true, std::memory_order_relaxed);
+						job->cancel_flag.store(true,
+						                       std::memory_order_relaxed);
 						cv_->notify_one();
 					}
 				} else if (!is_done) {
 					if (!on_idle_tick()) {
-						job->cancel_flag.store(true, std::memory_order_relaxed);
+						job->cancel_flag.store(true,
+						                       std::memory_order_relaxed);
 						cv_->notify_one();
 					}
 				}
@@ -279,10 +299,10 @@ public:
 	}
 
 private:
-	mutable std::mutex                own_mu_;
-	std::condition_variable           own_cv_;
-	std::mutex                       *mu_ = nullptr;
-	std::condition_variable          *cv_ = nullptr;
+	mutable std::mutex own_mu_;
+	std::condition_variable own_cv_;
+	std::mutex *mu_ = nullptr;
+	std::condition_variable *cv_ = nullptr;
 	std::deque<std::shared_ptr<JobT>> items_;
 };
 
