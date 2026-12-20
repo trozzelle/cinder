@@ -11,12 +11,14 @@
 #define CINDER_ENGINE_HIP_RUNTIME_H
 
 #include "hip_graph_cache.h"
+#include "model_fit.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace cinder
 {
@@ -84,7 +86,9 @@ struct HipRuntimeApi {
 	int (*cuDeviceGet)(int *, int) = nullptr;
 	int (*cuDevicePrimaryCtxRetain)(void **, int) = nullptr;
 	int (*cuDevicePrimaryCtxRelease)(int) = nullptr;
+	int (*cuCtxGetCurrent)(void **) = nullptr;
 	int (*cuCtxSetCurrent)(void *) = nullptr;
+	int (*cuDeviceTotalMem)(size_t *, int) = nullptr;
 	int (*cuDeviceGetAttribute)(int *, int, int) = nullptr;
 	int (*cuGetErrorName)(int, const char **) = nullptr;
 	int (*cuMemAlloc)(uint64_t *, size_t) = nullptr;
@@ -119,6 +123,13 @@ public:
 	static int probe_device_vram(const HipRuntimeConfig &cfg, uint64_t &free_bytes,
 	                             uint64_t &total_bytes, std::string *err = nullptr,
 	                             bool *out_vram_known = nullptr);
+
+	/* Enumerate attached CUDA devices. Defaults to context-free metadata-only probing
+	 * (cuDeviceTotalMem only, zero GPU context retention) for zero-GPU CLI/router callers;
+	 * pass query_free_mem=true to retain primary contexts and query cuMemGetInfo. */
+	static int probe_cuda_devices(std::vector<ExternalGpuInfo> &out,
+	                              const std::string &cuda_lib_override = {},
+	                              bool query_free_mem = false);
 
 	bool ready() const
 	{
@@ -225,6 +236,10 @@ private:
 	uint64_t total_vram_bytes_ = 0u;
 	size_t h2d_chunk_bytes_ = kHipBar0H2dChunkBytes;
 };
+
+/* Enumerate attached CUDA devices via HipRuntime's cached libcuda dlopen (ADR 0003). */
+int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cuda_lib_override = {},
+                       bool query_free_mem = false);
 
 } /* namespace cinder */
 

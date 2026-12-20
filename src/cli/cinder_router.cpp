@@ -636,7 +636,7 @@ void print_router_usage()
 		"  --host ADDR                  Bind address (default: 127.0.0.1)\n"
 		"  --port PORT                  Listen port (default: 18080)\n"
 		"  --auto-policy POLICY         Placement policy: hip-first | metal-first | "
-		"unified-first | metal-only | prefill-first\n"
+		"unified-first | metal-only | prefill-first | cuda-first\n"
 		"  --auto-disagg / --no-auto-disagg\n"
 		"                               enable or disable calibration-gated auto "
 		"PrefillDecode / PrefillAccel\n"
@@ -767,7 +767,7 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			if (!parse_auto_policy(v, p)) {
 				err = "invalid --auto-policy value '" + v +
 				      "' (expected hip-first, metal-first, unified-first, "
-				      "metal-only, or prefill-first)";
+				      "metal-only, prefill-first, or cuda-first)";
 				return -EINVAL;
 			}
 			out.auto_policy = p;

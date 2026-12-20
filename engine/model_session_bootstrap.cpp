@@ -6,6 +6,7 @@
  * factories.
  */
 #include "model_session_bootstrap.h"
+#include "hip_runtime.h"
 #include "kokoro_tts_model.h"
 #include "metal_runtime.h"
 #include "orpheus_tts_model.h"
@@ -365,13 +366,6 @@ int evaluate_model_fit_plan(const EngineOptions &opts, ProbedModelSession &probe
 	if (frc != 0)
 		return frc;
 
-	if (effective_opts.isq.is_auto && !effective_opts.auto_mode &&
-	    effective_opts.mode == ExecMode::SingleCuda) {
-		set_err(err, "--weights auto is not supported for single-cuda; "
-		             "specify an explicit scheme (e.g. --weights q8_0 or --weights mlx4)");
-		return -ENOTSUP;
-	}
-
 	bool hip_online = false;
 	uint64_t hip_total = 0u;
 	uint64_t hip_free = 0u;
@@ -379,6 +373,18 @@ int evaluate_model_fit_plan(const EngineOptions &opts, ProbedModelSession &probe
 		hip_online =
 			probe_hip_device_vram(effective_opts.hip_lib_path, hip_total, hip_free);
 	out_hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
+	if (fit_request_needs_cuda(freq)) {
+		std::vector<ExternalGpuInfo> cuda_devs;
+		if (probe_cuda_devices(cuda_devs, effective_opts.cuda_lib_path) == 0) {
+			for (auto &cd : cuda_devs)
+				out_hw.external_gpus.push_back(std::move(cd));
+		}
+	}
+	const AutoPolicy gate_policy =
+		!freq.mode_explicit ? freq.policy
+				    : (fit_request_needs_cuda(freq) ? AutoPolicy::CudaFirst
+	                                                            : AutoPolicy::HipFirst);
+	enforce_single_egpu_gate(out_hw, gate_policy, /*allow_multi_egpu=*/false);
 
 	if (effective_opts.isq.is_auto) {
 		IsqScheme resolved = IsqScheme::None;

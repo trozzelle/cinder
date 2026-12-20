@@ -347,12 +347,12 @@ bool parse_mode_name(const std::string &s, bool &is_auto, FitExecMode &m)
 		is_auto = true;
 		return true;
 	}
-	return cinder::parse_exec_mode(s, m) && m != ExecMode::SingleCuda;
+	return cinder::parse_exec_mode(s, m);
 }
 
 bool parse_router_gpu_name(const std::string &s, GpuChoice &out)
 {
-	return cinder::parse_backend_kind(s, out) && out != BackendKind::Cuda;
+	return cinder::parse_backend_kind(s, out);
 }
 
 bool parse_draft_mode_str(const std::string &s, std::string &out)
@@ -400,7 +400,7 @@ bool parse_reasoning_name(const std::string &s, std::string &out)
 }
 
 constexpr const char *kAutoPolicyExpect =
-	"one of hip-first, metal-first, unified-first, metal-only, prefill-first";
+	"one of hip-first, metal-first, unified-first, metal-only, prefill-first, cuda-first";
 
 /* ---- model reference resolution ------------------------------------------------------------- */
 
@@ -866,9 +866,10 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	if (const TomlValue *mv = t.find("mode")) {
 		bool is_auto = false;
 		if (!mv->is_string() || !parse_mode_name(mv->str, is_auto, m.mode)) {
-			return d.fail(mv->line, "'mode' must be auto, single-cpu, single-metal, "
-			                        "single-hip, layer-split, expert-split, "
-			                        "speculative, prefill-decode or prefill-accel");
+			return d.fail(mv->line,
+			              "'mode' must be auto, single-cpu, single-metal, "
+			              "single-hip, single-cuda, layer-split, expert-split, "
+			              "speculative, prefill-decode or prefill-accel");
 		}
 		m.mode_auto = is_auto;
 	}
@@ -1047,22 +1048,22 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	{
 		GpuChoice g{};
 		bool         has = false;
-		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal or hip", parse_router_gpu_name,
-		                      g, has))
+		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal, hip or cuda",
+		                      parse_router_gpu_name, g, has))
 			return rc;
 		if (has)
 			m.first_gpu = g;
-		if (int rc = get_enum(d, t, "second_gpu", "cpu, metal or hip",
+		if (int rc = get_enum(d, t, "second_gpu", "cpu, metal, hip or cuda",
 		                      parse_router_gpu_name, g, has))
 			return rc;
 		if (has)
 			m.second_gpu = g;
-		if (int rc = get_enum(d, t, "prefill_gpu", "cpu, metal or hip",
+		if (int rc = get_enum(d, t, "prefill_gpu", "cpu, metal, hip or cuda",
 		                      parse_router_gpu_name, g, has))
 			return rc;
 		if (has)
 			m.prefill_gpu = g;
-		if (int rc = get_enum(d, t, "decode_gpu", "cpu, metal or hip",
+		if (int rc = get_enum(d, t, "decode_gpu", "cpu, metal, hip or cuda",
 		                      parse_router_gpu_name, g, has))
 			return rc;
 		if (has)

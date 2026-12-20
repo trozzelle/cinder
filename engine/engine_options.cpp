@@ -324,7 +324,8 @@ int parse_auto_policy_opt(const EngineOptionSpec &, const char *, const char *va
 {
 	if (!val || !parse_auto_policy_name(val, opts.auto_policy)) {
 		err = "Error: invalid --auto-policy '" + std::string(val ? val : "") +
-		      "' (expected hip-first|metal-first|unified-first|metal-only|prefill-first)";
+		      "' (expected hip-first|metal-first|unified-first|metal-only|prefill-first|"
+		      "cuda-first)";
 		return -EINVAL;
 	}
 	return 0;
@@ -999,7 +1000,8 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "",
          OptionHelpGroup::ModelPlacement,
          "<policy>",
-         "Auto placement policy: hip-first|metal-first|unified-first|metal-only|prefill-first",
+         "Auto placement policy: hip-first|metal-first|unified-first|metal-only|prefill-first|"
+         "cuda-first",
          {},
          {},
          &parse_auto_policy_opt,

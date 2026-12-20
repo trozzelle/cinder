@@ -39,13 +39,16 @@ const char *fit_arch_name(ArchKind a);
 /*
  * Shared VRAM budget helpers (used by both DualGpuEngine and the zero-GPU fit planner):
  *  - HIP: requested_gb when finite & > 0, else 87.5% of hip_total_vram_bytes (GiB), fallback 28.0.
+ *  - CUDA: requested_gb when finite & > 0, else 87.5% of cuda_total_vram_bytes (GiB), fallback 21.0.
  *  - Metal: requested_gb * 1e9 when finite & > 0, else 90% of recommended_ws_bytes (0 when unknown).
  */
 float    fit_resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes);
+float fit_resolve_auto_cuda_budget_gb(float requested_gb, uint64_t cuda_total_vram_bytes);
 uint64_t fit_resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes);
 
-/* Usable HIP bytes corresponding to DualGpuEngine's 0.90 safety factor on top of budget_gb * 1e9. */
+/* Usable HIP/CUDA bytes corresponding to DualGpuEngine's 0.90 safety factor on top of budget_gb * 1e9. */
 uint64_t fit_resolve_hip_usable_bytes(float requested_gb, uint64_t hip_total_vram_bytes);
+uint64_t fit_resolve_cuda_usable_bytes(float requested_gb, uint64_t cuda_total_vram_bytes);
 
 /*
  * Shared zero-GPU auto prefill-chunk policy (used by both DualGpuEngine and the router):
@@ -57,6 +60,22 @@ GpuChoice fit_auto_prefill_chunk_device(FitExecMode mode, GpuChoice prefill_gpu)
 uint32_t fit_auto_prefill_chunk_ceiling(GpuChoice prefill_dev, uint32_t n_experts,
                                         const CalibratedEngineOverrides &cal);
 
+/* One external discrete GPU attached to the host (e.g. "hip:0" via macrdna, "cuda:0" via macnv). */
+struct ExternalGpuInfo {
+	std::string id; /* canonical: "hip:<0..15>" or "cuda:<0..15>" */
+	GpuChoice kind = GpuChoice::Hip;
+	uint32_t device_index = 0u;
+	std::string name;
+	std::string socket_path; /* HIP only; empty for CUDA */
+	bool online = false;
+	uint64_t vram_total_bytes = 0u;
+	uint64_t vram_free_bytes = 0u;
+	uint64_t dart_pool_bytes = 0u; /* HIP only; 0 for CUDA */
+};
+
+/* Parse a canonical device ID ("metal", "cpu", "hip:<0..15>", or "cuda:<0..15>"). */
+bool parse_canonical_device_id(std::string_view id, GpuChoice &out_kind, uint32_t &out_index);
+
 struct HardwareProfile {
 	uint64_t host_ram_bytes          = 0u;
 	uint64_t metal_working_set_bytes = 0u;
@@ -65,7 +84,22 @@ struct HardwareProfile {
 	uint64_t hip_vram_total_bytes    = 0u;
 	uint64_t hip_vram_free_bytes     = 0u;
 	uint64_t hip_dart_pool_bytes     = 0u;
+	bool cuda_available = false;
+	uint64_t cuda_vram_total_bytes = 0u;
+	uint64_t cuda_vram_free_bytes = 0u;
+	std::vector<ExternalGpuInfo> external_gpus;
 };
+
+/* Keep HardwareProfile::external_gpus and legacy hip_available / cuda_available scalars in sync. */
+void normalize_hardware_profile(HardwareProfile &hw);
+
+/*
+ * Enforce the single active external GPU safety gate (macrdna / macnv currently support one
+ * active eGPU per host unless allow_multi_egpu is explicitly enabled). Keeps at most one online
+ * entry in hw.external_gpus (preferring CUDA under AutoPolicy::CudaFirst, else HIP, lowest
+ * device_index) and marks all other external GPUs offline.
+ */
+void enforce_single_egpu_gate(HardwareProfile &hw, AutoPolicy policy, bool allow_multi_egpu);
 
 struct FitRequest {
 	AutoPolicy  policy                = AutoPolicy::HipFirst;
@@ -82,9 +116,13 @@ struct FitRequest {
 	uint32_t kv_pool_tokens = 0u; /* 0 = logical slots * ctx upper bound; > 0 = physical pool */
 	bool kv_pool_grow = true;
 	float       hip_vram_budget_gb    = 0.0f;  /* 0 = auto */
+	float cuda_vram_budget_gb = 0.0f;          /* 0 = auto */
 	float       metal_vram_budget_gb  = 0.0f;  /* 0 = auto */
 	uint64_t    metal_locked_bytes    = 0u;    /* bytes already locked by pinned models on Metal */
 	uint64_t    hip_locked_bytes      = 0u;    /* bytes already locked by pinned models on HIP */
+	uint64_t cuda_locked_bytes = 0u; /* bytes already locked by pinned models on CUDA */
+	std::string
+		preferred_device_id; /* optional canonical ID ("metal", "cpu", "hip:N", "cuda:N") */
 	bool has_first_gpu = false;
 	GpuChoice first_gpu = GpuChoice::Metal;
 	bool has_second_gpu = false;
@@ -106,6 +144,7 @@ struct FitRequest {
 	bool         spec_draft_sized              = false;
 	bool spec_draft_kv_paged =
 		false; /* true for paged External draft KV; false for contiguous MTP/EAGLE-3 */
+	bool spec_cuda_supported = false; /* true for DraftMode::Ngram and DraftMode::Eagle3 */
 	uint64_t     spec_draft_fixed_bytes        = 0u;
 	uint64_t     spec_draft_kv_bytes_per_token = 0u;
 	/* Where the vision tower runs; Auto resolves to Metal. Disabled/Cpu charge no GPU memory. */
@@ -170,8 +209,14 @@ struct FitPlan {
 	uint32_t     resolved_context_len = 4096u;
 	uint64_t     metal_bytes          = 0u;
 	uint64_t     hip_bytes            = 0u;
+	uint64_t cuda_bytes = 0u;
 	uint64_t     metal_budget_bytes   = 0u;
 	uint64_t     hip_budget_bytes     = 0u;
+	uint64_t cuda_budget_bytes = 0u;
+	std::string
+		first_device_id; /* canonical ID of first_gpu ("metal", "hip:0", "cuda:0", "cpu") */
+	std::string
+		second_device_id; /* canonical ID of second_gpu for dual-GPU modes, else empty */
 	bool moe_cache_enabled = false;
 	uint32_t moe_cache_slots = 0u;
 	uint64_t moe_cache_vram_bytes = 0u;
@@ -245,6 +290,9 @@ int build_engine_fit_request(const EngineOptions &opts,
 
 /* Planning `req` needs the R9700's VRAM size: probe it before plan_model_fit. */
 bool fit_request_needs_hip(const FitRequest &req);
+
+/* Planning `req` may use a CUDA device: probe libcuda before plan_model_fit. */
+bool fit_request_needs_cuda(const FitRequest &req);
 
 /*
  * Size a standalone speculative drafter (DraftMode::External --draft-model, separate --mtp-model,

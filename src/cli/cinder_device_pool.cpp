@@ -643,7 +643,8 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	if (m.auto_policy.has_value()) {
 		eff_policy = *m.auto_policy;
 	} else if (m.mode_auto && (router_policy == AutoPolicy::HipFirst ||
-	                           router_policy == AutoPolicy::PrefillFirst)) {
+	                           router_policy == AutoPolicy::PrefillFirst ||
+	                           router_policy == AutoPolicy::CudaFirst)) {
 		if (is_aux_role)
 			eff_policy = AutoPolicy::MetalFirst;
 	}

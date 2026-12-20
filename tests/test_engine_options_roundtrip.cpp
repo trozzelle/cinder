@@ -241,7 +241,8 @@ void test_spec_table_invariants()
 	CHECK_STR(join_canonical_names(canonical_kv_type_names()),
 	          "f16|bf16|f8_e4m3|q8_0|q4_0|tq4|tq3");
 	CHECK_STR(join_canonical_names(canonical_auto_policy_names(), " | "),
-	          "hip-first | metal-first | unified-first | metal-only | prefill-first");
+	          "hip-first | metal-first | unified-first | metal-only | prefill-first | "
+	          "cuda-first");
 
 	std::printf("  [PASS] canonical_engine_option_specs uniqueness, lookup, and formatting\n");
 }

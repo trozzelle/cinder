@@ -218,6 +218,11 @@ int load_or_get_runtime_api(GpuRuntimeFlavor flavor, const std::string &resolved
 		ok &= load_sym(dl, "cuDeviceGetCount", api.hipGetDeviceCount);
 		ok &= load_sym(dl, "cuDeviceGetName", api.hipDeviceGetName);
 		(void)load_sym(dl, "cuMemGetInfo_v2", api.hipMemGetInfo, false);
+		if (!api.hipMemGetInfo)
+			(void)load_sym(dl, "cuMemGetInfo", api.hipMemGetInfo, false);
+		(void)load_sym(dl, "cuDeviceTotalMem_v2", api.cuDeviceTotalMem, false);
+		if (!api.cuDeviceTotalMem)
+			(void)load_sym(dl, "cuDeviceTotalMem", api.cuDeviceTotalMem, false);
 		ok &= load_sym(dl, "cuDeviceGet", api.cuDeviceGet);
 		ok &= load_sym(dl, "cuDevicePrimaryCtxRetain", api.cuDevicePrimaryCtxRetain);
 		(void)load_sym(dl, "cuDevicePrimaryCtxRelease_v2", api.cuDevicePrimaryCtxRelease,
@@ -226,6 +231,7 @@ int load_or_get_runtime_api(GpuRuntimeFlavor flavor, const std::string &resolved
 			(void)load_sym(dl, "cuDevicePrimaryCtxRelease",
 			               api.cuDevicePrimaryCtxRelease, false);
 		}
+		(void)load_sym(dl, "cuCtxGetCurrent", api.cuCtxGetCurrent, false);
 		ok &= load_sym(dl, "cuCtxSetCurrent", api.cuCtxSetCurrent);
 		(void)load_sym(dl, "cuDeviceGetAttribute", api.cuDeviceGetAttribute, false);
 		(void)load_sym(dl, "cuGetErrorName", api.cuGetErrorName, false);
@@ -643,6 +649,102 @@ int HipRuntime::probe_device_vram(const HipRuntimeConfig &cfg, uint64_t &free_by
 	if (retained_cuda_ctx && api.cuDevicePrimaryCtxRelease)
 		(void)api.cuDevicePrimaryCtxRelease(api.cuda_dev);
 	return 0;
+}
+
+int HipRuntime::probe_cuda_devices(std::vector<ExternalGpuInfo> &out,
+                                   const std::string &cuda_lib_override, bool query_free_mem)
+{
+	out.clear();
+	static std::mutex probe_mu;
+	std::lock_guard<std::mutex> lk(probe_mu);
+
+	const std::string lib_path = resolve_lib_path(GpuRuntimeFlavor::Cuda, cuda_lib_override);
+	if (lib_path.empty() || engine::first_readable({lib_path}).empty())
+		return -ENOENT;
+
+	HipRuntimeApi api{};
+	if (load_or_get_runtime_api(GpuRuntimeFlavor::Cuda, lib_path, api, nullptr) != 0)
+		return -ENODEV;
+	if (!api.hipInit || !api.hipGetDeviceCount || !api.cuDeviceGet)
+		return -ENOSYS;
+	if (api.hipInit(0u) != kHipSuccess)
+		return -ENODEV;
+
+	int count = 0;
+	if (api.hipGetDeviceCount(&count) != kHipSuccess || count <= 0)
+		return -ENODEV;
+	if (count > 16)
+		count = 16;
+
+	void *saved_ctx = nullptr;
+	const bool have_saved_ctx = query_free_mem && api.cuCtxGetCurrent &&
+	                            (api.cuCtxGetCurrent(&saved_ctx) == kHipSuccess);
+
+	for (int i = 0; i < count; ++i) {
+		int dev = 0;
+		if (api.cuDeviceGet(&dev, i) != kHipSuccess)
+			continue;
+		ExternalGpuInfo info;
+		info.id = "cuda:" + std::to_string(i);
+		info.kind = GpuChoice::Cuda;
+		info.device_index = static_cast<uint32_t>(i);
+		info.online = true;
+
+		char name_buf[128] = {};
+		if (api.hipDeviceGetName &&
+		    api.hipDeviceGetName(name_buf, static_cast<int>(sizeof(name_buf)), dev) ==
+		            kHipSuccess &&
+		    name_buf[0] != '\0') {
+			info.name = name_buf;
+		} else {
+			info.name = "CUDA GPU";
+		}
+
+		size_t total_b = 0u;
+		size_t free_b = 0u;
+		bool got_mem_info = false;
+		if (api.cuDeviceTotalMem)
+			(void)api.cuDeviceTotalMem(&total_b, dev);
+
+		if (query_free_mem && api.hipMemGetInfo && api.cuDevicePrimaryCtxRetain &&
+		    api.cuCtxSetCurrent) {
+			void *ctx = nullptr;
+			if (api.cuDevicePrimaryCtxRetain(&ctx, dev) == kHipSuccess && ctx) {
+				if (api.cuCtxSetCurrent(ctx) == kHipSuccess) {
+					size_t mf = 0u, mt = 0u;
+					if (api.hipMemGetInfo(&mf, &mt) == kHipSuccess) {
+						got_mem_info = true;
+						free_b = mf;
+						if (mt > 0u)
+							total_b = mt;
+					}
+				}
+				if (have_saved_ctx)
+					(void)api.cuCtxSetCurrent(saved_ctx);
+				if (api.cuDevicePrimaryCtxRelease)
+					(void)api.cuDevicePrimaryCtxRelease(dev);
+			}
+		}
+
+		if (total_b == 0u)
+			total_b = 24ull * 1024ull * 1024ull * 1024ull;
+		if (!got_mem_info)
+			free_b = total_b;
+		info.vram_total_bytes = static_cast<uint64_t>(total_b);
+		info.vram_free_bytes = static_cast<uint64_t>(free_b);
+		out.push_back(std::move(info));
+	}
+
+	if (have_saved_ctx && api.cuCtxSetCurrent)
+		(void)api.cuCtxSetCurrent(saved_ctx);
+
+	return out.empty() ? -ENODEV : 0;
+}
+
+int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cuda_lib_override,
+                       bool query_free_mem)
+{
+	return HipRuntime::probe_cuda_devices(out, cuda_lib_override, query_free_mem);
 }
 
 int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)

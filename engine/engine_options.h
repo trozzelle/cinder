@@ -59,8 +59,9 @@ enum class AutoPolicy : uint8_t {
 	HipFirst = 0,     /* single-hip -> expert/layer-split -> single-metal */
 	MetalFirst = 1,   /* single-metal -> single-hip -> expert/layer-split */
 	UnifiedFirst = 2, /* expert/layer-split (>= 8 GiB weights) -> hip-first */
-	MetalOnly = 3,    /* single-metal only; never probes or uses HIP */
+	MetalOnly = 3,    /* single-metal only; never probes or uses HIP/CUDA */
 	PrefillFirst = 4, /* prefill-decode -> prefill-accel -> hip-first fallback */
+	CudaFirst = 5,    /* single-cuda -> single-metal fallback (no Metal+CUDA split) */
 };
 
 inline constexpr std::string_view kCanonicalExecModeNames[] = {
@@ -78,7 +79,7 @@ inline constexpr std::string_view kCanonicalKvTypeNames[] = {
 };
 
 inline constexpr std::string_view kCanonicalAutoPolicyNames[] = {
-	"hip-first", "metal-first", "unified-first", "metal-only", "prefill-first",
+	"hip-first", "metal-first", "unified-first", "metal-only", "prefill-first", "cuda-first",
 };
 
 inline std::span<const std::string_view> canonical_exec_mode_names()
@@ -222,6 +223,10 @@ inline bool parse_auto_policy_name(std::string_view s, AutoPolicy &out)
 		out = AutoPolicy::PrefillFirst;
 		return true;
 	}
+	if (s == "cuda-first") {
+		out = AutoPolicy::CudaFirst;
+		return true;
+	}
 	return false;
 }
 
@@ -238,6 +243,8 @@ inline const char *auto_policy_name_str(AutoPolicy p)
 		return "metal-only";
 	case AutoPolicy::PrefillFirst:
 		return "prefill-first";
+	case AutoPolicy::CudaFirst:
+		return "cuda-first";
 	}
 	return "hip-first";
 }
@@ -313,7 +320,7 @@ inline bool parse_backend_kind(std::string_view s, BackendKind &out)
 		out = BackendKind::Hip;
 		return true;
 	}
-	if (s == "cuda") {
+	if (s == "cuda" || s == "nvidia") {
 		out = BackendKind::Cuda;
 		return true;
 	}
