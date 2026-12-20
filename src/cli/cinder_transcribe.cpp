@@ -7,8 +7,8 @@
  */
 #include "cli/cinder_transcribe.h"
 
+#include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
-#include "http_transport.h"
 #include "json.h"
 #include "net_socket.h"
 
@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,18 +25,22 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <netdb.h>
 #include <sstream>
 #include <string_view>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 namespace cinder::cli
 {
 namespace
 {
+
+volatile sig_atomic_t g_transcribe_cancel = 0;
+
+void on_transcribe_sigint(int /*sig*/)
+{
+	g_transcribe_cancel = 1;
+}
 
 void print_transcribe_usage()
 {
@@ -90,14 +95,6 @@ std::string sanitize_filename(std::string_view raw)
 
 constexpr size_t kMaxResponseBodyBytes = 64u * 1024u * 1024u;
 
-std::string lower_ascii(std::string_view s)
-{
-	std::string out(s);
-	for (char &c : out)
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	return out;
-}
-
 bool has_unsafe_header_bytes(std::string_view s)
 {
 	for (char c : s) {
@@ -107,11 +104,6 @@ bool has_unsafe_header_bytes(std::string_view s)
 	}
 	return false;
 }
-
-struct ParsedHttpUrl {
-	cinder::HttpEndpoint ep;
-	std::string base_path; /* request-path prefix without trailing '/' */
-};
 
 /* Validate a --server URL (http://, http+unix:// or unix:) and normalize it
  * (trailing '/' stripped, unix:<path> rewritten to http+unix://<encoded>). */
@@ -131,23 +123,6 @@ bool normalize_server_url(std::string_view url, std::string &out, std::string &e
 		err = "invalid server URL '" + std::string(url) + "': " + nerr;
 		return false;
 	}
-	return true;
-}
-
-bool parse_http_url(std::string_view url, ParsedHttpUrl &out, std::string &err)
-{
-	out = ParsedHttpUrl{};
-	std::string normalized;
-	if (!normalize_server_url(url, normalized, err))
-		return false;
-	std::string perr;
-	if (cinder::parse_http_endpoint(normalized, out.ep, &perr) != 0) {
-		err = "invalid server URL '" + std::string(url) + "': " + perr;
-		return false;
-	}
-	out.base_path = out.ep.path;
-	while (!out.base_path.empty() && out.base_path.back() == '/')
-		out.base_path.pop_back();
 	return true;
 }
 
@@ -222,9 +197,9 @@ int read_regular_audio_file(const std::string &path, size_t max_bytes, std::stri
 
 int run_remote_transcribe(const TranscribeCliOptions &opts)
 {
-	ParsedHttpUrl u{};
+	std::string normalized_url;
 	std::string err;
-	if (!parse_http_url(opts.server_url, u, err)) {
+	if (!normalize_server_url(opts.server_url, normalized_url, err)) {
 		std::fprintf(stderr, "cinder transcribe: %s\n", err.c_str());
 		return 2;
 	}
@@ -255,96 +230,58 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 		return 1;
 	}
 
-	std::string connect_err;
-	const int fd = cinder::connect_http_endpoint(u.ep, 30000, nullptr, &connect_err);
-	if (fd < 0) {
-		std::fprintf(stderr, "cinder transcribe: failed to connect to server: %s\n",
-		             connect_err.c_str());
-		return 1;
-	}
-	const int one = 1;
-	(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	struct timeval tv;
-	std::memset(&tv, 0, sizeof(tv));
-	tv.tv_sec = 600;
-	(void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	(void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-	const std::string endpoint = u.base_path + (opts.translate ? "/v1/audio/translations"
-	                                                           : "/v1/audio/transcriptions");
-	std::ostringstream req;
-	req << "POST " << endpoint << " HTTP/1.1\r\n"
-	    << "Host: " << u.ep.host_header << "\r\n"
-	    << "Content-Type: " << content_type << "\r\n"
-	    << "Content-Length: " << body.size() << "\r\n";
-	if (!api_key.empty())
-		req << "Authorization: Bearer " << api_key << "\r\n";
-	req << "Connection: close\r\n\r\n";
-	const std::string req_hdr = req.str();
-	const bool send_ok = http::send_all_fd(fd, req_hdr.data(), req_hdr.size(), 600000) &&
-	                     http::send_all_fd(fd, body.data(), body.size(), 600000);
-
-	/* Read HTTP response headers (even after early write failure, e.g., early 401/413). */
-	std::string rem;
-	http::HttpResponseHead hdrs;
-	std::string hdr_err;
-	if (http::read_http_response_head(fd, rem, hdrs, 600000, nullptr, &hdr_err) != 0) {
-		::close(fd);
-		if (!send_ok) {
-			std::fprintf(stderr, "cinder transcribe: failed sending HTTP request\n");
-		} else {
-			std::fprintf(stderr, "cinder transcribe: %s\n",
-			             hdr_err.empty() ? "incomplete HTTP response"
-			                             : hdr_err.c_str());
+	struct sigaction sa{};
+	struct sigaction old_sa{};
+	sa.sa_handler = on_transcribe_sigint;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;
+	::sigaction(SIGINT, &sa, &old_sa);
+	g_transcribe_cancel = 0;
+	struct SigintRestorer {
+		struct sigaction prev;
+		~SigintRestorer()
+		{
+			::sigaction(SIGINT, &prev, nullptr);
 		}
-		return 1;
-	}
-
-	const int http_status = hdrs.status_code;
-	const bool is_chunked = hdrs.chunked;
-	const bool has_content_length = hdrs.has_content_length;
-	const size_t content_length = hdrs.content_length;
-	bool is_sse = false;
-	if (auto ctit = hdrs.headers.find("content-type"); ctit != hdrs.headers.end()) {
-		if (lower_ascii(ctit->second).find("text/event-stream") != std::string::npos)
-			is_sse = true;
-	}
-
-	const bool sse_ok_mode = (http_status >= 200 && http_status < 300 && is_sse);
-	if (!is_chunked && has_content_length && !sse_ok_mode &&
-	    content_length > kMaxResponseBodyBytes) {
-		::close(fd);
-		std::fprintf(stderr,
-		             "cinder transcribe: response Content-Length exceeds 64 MiB limit\n");
-		return 1;
-	}
+	} restore_sigint{old_sa};
 
 	std::ofstream file_out;
 	std::ostream *out_stream = &std::cout;
-	if (!opts.output_path.empty()) {
+	bool file_opened = false;
+	auto ensure_out_stream = [&]() -> bool {
+		if (opts.output_path.empty() || file_opened)
+			return true;
 		file_out.open(opts.output_path, std::ios::binary | std::ios::trunc);
-		if (!file_out) {
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: cannot open output file '%s'\n",
-			             opts.output_path.c_str());
-			return 1;
-		}
+		if (!file_out)
+			return false;
 		out_stream = &file_out;
-	}
+		file_opened = true;
+		return true;
+	};
 
 	std::string full_body;
-	http::SseFrameParser sse;
 	bool sse_saw_error = false;
 	std::string sse_error_msg;
+	bool sse_saw_done = false;
 	bool body_err = false;
 	std::string body_err_msg;
 
-	auto on_sse_event = [&](const http::SseEvent &ev) -> bool {
-		if (ev.data.empty() || ev.data == "[DONE]")
+	auto on_body_chunk = [&](std::string_view chunk) -> bool {
+		if (full_body.size() + chunk.size() > kMaxResponseBodyBytes) {
+			body_err = true;
+			body_err_msg = "response body exceeds 64 MiB limit";
+			return false;
+		}
+		full_body.append(chunk.data(), chunk.size());
+		return true;
+	};
+
+	auto on_sse_event = [&](std::string_view ev_data) -> bool {
+		if (ev_data.empty() || ev_data == "[DONE]" || sse_saw_done)
 			return true;
 		JsonValue j;
-		if (json_parse(ev.data, j) == 0 && j.is_object()) {
-			if (const JsonValue *err_v = j.find("error")) {
+		if (json_parse(ev_data, j) == 0 && j.is_object()) {
+			if (const JsonValue *err_v = j.find("error"); err_v && !err_v->is_null()) {
 				sse_saw_error = true;
 				if (err_v->is_object()) {
 					const JsonValue *m = err_v->find("message");
@@ -362,121 +299,50 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 			if (tp && tp->is_string() && tp->as_string() == "error") {
 				sse_saw_error = true;
 				const JsonValue *m = j.find("message");
-				sse_error_msg = (m && m->is_string()) ? m->as_string() : ev.data;
+				sse_error_msg = (m && m->is_string()) ? m->as_string()
+				                                      : std::string(ev_data);
 				return false;
 			}
 			const JsonValue *dl = j.find("delta");
 			if (tp && tp->is_string() && tp->as_string() == "transcript.text.delta" &&
 			    dl && dl->is_string()) {
+				if (!ensure_out_stream()) {
+					body_err = true;
+					body_err_msg = "cannot open output file '" +
+					               opts.output_path + "'";
+					return false;
+				}
 				*out_stream << dl->as_string();
 				out_stream->flush();
+			} else if (tp && tp->is_string() &&
+			           tp->as_string() == "transcript.text.done") {
+				sse_saw_done = true;
 			}
 		}
 		return true;
 	};
 
-	auto consume_bytes = [&](std::string &chunk) {
-		if (sse_ok_mode) {
-			if (chunk.size() > kMaxResponseBodyBytes) {
-				body_err = true;
-				body_err_msg = "SSE buffer exceeds 64 MiB limit";
-				chunk.clear();
-				return;
-			}
-			sse.feed(chunk, on_sse_event);
-			if (sse.pending_bytes() > kMaxResponseBodyBytes) {
-				body_err = true;
-				body_err_msg = "SSE buffer exceeds 64 MiB limit";
-				chunk.clear();
-				return;
-			}
-		} else {
-			if (full_body.size() + chunk.size() > kMaxResponseBodyBytes) {
-				body_err = true;
-				body_err_msg = "response body exceeds 64 MiB limit";
-				chunk.clear();
-				return;
-			}
-			full_body.append(chunk);
-		}
-		chunk.clear();
-	};
+	HttpRequestOptions hopts;
+	hopts.timeout_ms = 600000;
+	hopts.inactivity_timeout = true;
+	hopts.bearer_token = api_key;
+	hopts.cancel_flag = &g_transcribe_cancel;
+	hopts.max_response_bytes = kMaxResponseBodyBytes;
+	hopts.max_sse_event_bytes = kMaxResponseBodyBytes;
+	hopts.sse_unbounded = opts.stream;
+	hopts.require_sse_done = false;
 
-	http::IncrementalChunkDecoder chunk_dec;
-	const size_t chunk_cap = sse_ok_mode ? SIZE_MAX : kMaxResponseBodyBytes;
-	bool chunk_eof = false;
-	size_t received_body_bytes = 0u;
-	if (is_chunked) {
-		std::string decoded;
-		const auto st = chunk_dec.feed(rem, decoded, chunk_cap);
-		rem.clear();
-		if (st == http::IncrementalChunkDecoder::Status::Error) {
-			::close(fd);
-			std::fprintf(stderr, "cinder transcribe: %s\n",
-			             chunk_dec.overflowed() ? "response body exceeds 64 MiB limit"
-			                                    : "malformed chunked response");
-			return 1;
-		}
-		chunk_eof = chunk_dec.finished();
-		consume_bytes(decoded);
-	} else {
-		if (has_content_length && rem.size() > content_length)
-			rem.resize(content_length);
-		received_body_bytes = rem.size();
-		consume_bytes(rem);
+	HttpStreamResult res;
+	const std::string request_url =
+		normalized_url +
+		(opts.translate ? "/v1/audio/translations" : "/v1/audio/transcriptions");
+	const int rc = http_post_stream(request_url, content_type, body, hopts, res, on_body_chunk,
+	                                on_sse_event, &err);
+
+	if (rc == -ECANCELED) {
+		std::fprintf(stderr, "cinder transcribe: interrupted\n");
+		return 130;
 	}
-
-	char buf[16384];
-	bool io_error = false;
-	std::string io_err_msg;
-	auto need_more_body = [&]() -> bool {
-		if (sse_saw_error || body_err)
-			return false;
-		if (is_chunked)
-			return !chunk_eof;
-		if (has_content_length)
-			return received_body_bytes < content_length;
-		return true;
-	};
-	while (need_more_body()) {
-		const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			io_error = true;
-			io_err_msg = std::strerror(errno);
-			break;
-		}
-		if (r == 0)
-			break;
-		if (is_chunked) {
-			std::string decoded;
-			const auto st = chunk_dec.feed(
-				std::string_view(buf, static_cast<size_t>(r)), decoded, chunk_cap);
-			if (st == http::IncrementalChunkDecoder::Status::Error) {
-				::close(fd);
-				std::fprintf(stderr, "cinder transcribe: %s\n",
-				             chunk_dec.overflowed()
-				                     ? "response body exceeds 64 MiB limit"
-				                     : "malformed chunked response");
-				return 1;
-			}
-			chunk_eof = chunk_dec.finished();
-			consume_bytes(decoded);
-		} else {
-			size_t take = static_cast<size_t>(r);
-			if (has_content_length)
-				take = std::min(take, content_length - received_body_bytes);
-			received_body_bytes += take;
-			std::string piece(buf, take);
-			consume_bytes(piece);
-		}
-	}
-	::close(fd);
-
-	if (sse_ok_mode && !sse_saw_error && !body_err && !io_error)
-		sse.flush(on_sse_event);
-
 	if (sse_saw_error) {
 		std::fprintf(stderr, "cinder transcribe: stream error: %s\n",
 		             sse_error_msg.c_str());
@@ -486,23 +352,25 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 		std::fprintf(stderr, "cinder transcribe: %s\n", body_err_msg.c_str());
 		return 1;
 	}
-	if (io_error) {
-		std::fprintf(stderr, "cinder transcribe: read error: %s\n", io_err_msg.c_str());
+	if (rc == -EIO) {
+		std::fprintf(stderr, "cinder transcribe: server returned HTTP %d: %s\n", res.status,
+		             res.error_body.c_str());
 		return 1;
 	}
-	if (http_status < 200 || http_status >= 300) {
-		std::fprintf(stderr, "cinder transcribe: server returned HTTP %d: %s\n",
-		             http_status, full_body.c_str());
+	if (rc != 0) {
+		std::fprintf(stderr, "cinder transcribe: %s\n", err.c_str());
 		return 1;
 	}
-	if (is_chunked && !chunk_eof) {
-		std::fprintf(stderr, "cinder transcribe: truncated chunked response\n");
-		return 1;
-	}
-	if (!is_chunked && has_content_length && received_body_bytes < content_length) {
+
+	const bool is_sse = is_sse_content_type(res.content_type);
+	if (is_sse && !sse_saw_done && !res.sse_saw_done) {
 		std::fprintf(stderr,
-		             "cinder transcribe: truncated HTTP response (%zu of %zu bytes)\n",
-		             received_body_bytes, content_length);
+		             "cinder transcribe: SSE stream ended without completion marker\n");
+		return 1;
+	}
+	if (!ensure_out_stream()) {
+		std::fprintf(stderr, "cinder transcribe: cannot open output file '%s'\n",
+		             opts.output_path.c_str());
 		return 1;
 	}
 	if (is_sse) {

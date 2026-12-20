@@ -103,29 +103,63 @@ private:
 int read_chunked_body(int fd, std::string &io_buf, size_t &cursor, std::string &out_body,
                       size_t max_body_bytes, int timeout_ms = 30000);
 
+/* True iff the normalized media type (parameters stripped, trimmed, ASCII-lowercased) is text/event-stream. */
+bool is_sse_content_type(std::string_view content_type);
+
 /* Single SSE parser & response writer */
 struct SseEvent {
 	std::string event;
 	std::string data;
 	std::string id;
+	bool has_id = false;
+	bool has_retry = false;
+	uint64_t retry_ms = 0u;
+	bool has_data = false;
 };
 
 class SseFrameParser
 {
 public:
-	void feed(std::string_view chunk, const std::function<bool(const SseEvent &)> &on_event);
-	void flush(const std::function<bool(const SseEvent &)> &on_event);
+	using EventCallback = std::function<bool(const SseEvent &)>;
+	using CommentCallback = std::function<bool(std::string_view)>;
+	using ControlCallback = std::function<bool(const SseEvent &)>;
+
+	void feed(std::string_view chunk, const EventCallback &on_event,
+	          const CommentCallback &on_comment = {}, const ControlCallback &on_control = {});
+	void flush(const EventCallback &on_event, const CommentCallback &on_comment = {},
+	           const ControlCallback &on_control = {});
 	size_t pending_bytes() const;
 
 private:
-	void process_line(std::string_view line,
-	                  const std::function<bool(const SseEvent &)> &on_event);
-	void dispatch_event(const std::function<bool(const SseEvent &)> &on_event);
+	void process_line(std::string_view line, const EventCallback &on_event,
+	                  const CommentCallback &on_comment, const ControlCallback &on_control);
+	void dispatch_event(const EventCallback &on_event);
+	void dispatch_control(const ControlCallback &on_control);
 
 	std::string line_buf_;
 	SseEvent cur_;
 	bool has_data_ = false;
 	bool pending_cr_ = false;
+	bool stopped_ = false;
+};
+
+std::string format_sse_event(const SseEvent &ev);
+std::string format_sse_comment(std::string_view comment);
+
+class NdjsonFrameParser
+{
+public:
+	using LineCallback = std::function<bool(std::string_view)>;
+
+	void feed(std::string_view chunk, const LineCallback &on_line);
+	void flush(const LineCallback &on_line);
+	size_t pending_bytes() const
+	{
+		return pending_.size();
+	}
+
+private:
+	std::string pending_;
 	bool stopped_ = false;
 };
 

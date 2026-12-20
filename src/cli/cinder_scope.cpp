@@ -36,6 +36,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+extern char **environ;
 
 namespace cinder::cli {
 namespace {
@@ -1672,6 +1673,62 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		    args.model.c_str(), pu.base_url.c_str());
 	std::fflush(stdout);
 
+	/* Build argv and envp in the parent so the child performs only async-signal-safe calls. */
+	std::vector<char *> cargv;
+	cargv.reserve(argv_str.size() + 1u);
+	for (auto &s : argv_str)
+		cargv.push_back(s.data());
+	cargv.push_back(nullptr);
+
+	std::vector<std::string> env_strs;
+	bool has_hip_lib = false;
+	bool has_hsaco = false;
+	bool has_sock = false;
+	if (environ != nullptr) {
+		for (char **ep = environ; *ep != nullptr; ++ep) {
+			const std::string_view kv(*ep);
+			if (kv.rfind("CINDER_HIP_LIB=", 0u) == 0u) {
+				if (kv.size() == 15u)
+					continue;
+				has_hip_lib = true;
+			} else if (kv.rfind("CINDER_HSACO=", 0u) == 0u) {
+				if (kv.size() == 13u)
+					continue;
+				has_hsaco = true;
+			} else if (kv.rfind("MACRDNA_SOCKET=", 0u) == 0u) {
+				if (kv.size() == 15u)
+					continue;
+				has_sock = true;
+			}
+			env_strs.emplace_back(kv);
+		}
+	}
+	if (!has_hip_lib) {
+		const std::string hip = find_hip_library(paths);
+		if (!hip.empty())
+			env_strs.push_back("CINDER_HIP_LIB=" + hip);
+	}
+	if (!has_hsaco) {
+		const std::string hsaco = find_hsaco_file(paths);
+		if (!hsaco.empty())
+			env_strs.push_back("CINDER_HSACO=" + hsaco);
+	}
+	if (!has_sock) {
+		const std::string sock = default_socket_path();
+		if (!sock.empty())
+			env_strs.push_back("MACRDNA_SOCKET=" + sock);
+	}
+	std::vector<char *> cenvp;
+	cenvp.reserve(env_strs.size() + 1u);
+	for (auto &s : env_strs)
+		cenvp.push_back(s.data());
+	cenvp.push_back(nullptr);
+
+	const char *serve_bin_cstr = serve_bin.c_str();
+	const char *log_path_cstr = log_path.c_str();
+	char *const *argv_ptr = cargv.data();
+	char *const *envp_ptr = cenvp.data();
+
 	pid_t pid = ::fork();
 	if (pid < 0) {
 		std::fprintf(stderr, "cinder scope switch: fork failed: %s\n", std::strerror(errno));
@@ -1685,7 +1742,7 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 			if (devnull > STDERR_FILENO)
 				::close(devnull);
 		}
-		int logfd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		int logfd = ::open(log_path_cstr, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 		if (logfd < 0)
 			logfd = ::open("/dev/null", O_WRONLY);
 		if (logfd >= 0) {
@@ -1694,27 +1751,7 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 			if (logfd > STDERR_FILENO)
 				::close(logfd);
 		}
-		if (const char *e = std::getenv("CINDER_HIP_LIB"); !e || e[0] == '\0') {
-			std::string hip = find_hip_library(paths);
-			if (!hip.empty())
-				::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
-		}
-		if (const char *e = std::getenv("CINDER_HSACO"); !e || e[0] == '\0') {
-			std::string hsaco = find_hsaco_file(paths);
-			if (!hsaco.empty())
-				::setenv("CINDER_HSACO", hsaco.c_str(), 1);
-		}
-		if (const char *e = std::getenv("MACRDNA_SOCKET"); !e || e[0] == '\0') {
-			std::string sock = default_socket_path();
-			if (!sock.empty())
-				::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
-		}
-		std::vector<char *> cargv;
-		cargv.reserve(argv_str.size() + 1u);
-		for (auto &s : argv_str)
-			cargv.push_back(const_cast<char *>(s.c_str()));
-		cargv.push_back(nullptr);
-		::execv(serve_bin.c_str(), cargv.data());
+		::execve(serve_bin_cstr, argv_ptr, envp_ptr);
 		::_exit(127);
 	}
 

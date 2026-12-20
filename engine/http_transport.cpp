@@ -950,20 +950,52 @@ int read_chunked_body(int fd, std::string &io_buf, size_t &cursor, std::string &
 	}
 }
 
-void SseFrameParser::process_line(std::string_view line,
-                                  const std::function<bool(const SseEvent &)> &on_event)
+bool is_sse_content_type(std::string_view content_type)
+{
+	const size_t semi = content_type.find(';');
+	std::string_view media =
+		(semi == std::string_view::npos) ? content_type : content_type.substr(0u, semi);
+	while (!media.empty() && (media.front() == ' ' || media.front() == '\t' ||
+	                          media.front() == '\r' || media.front() == '\n')) {
+		media.remove_prefix(1u);
+	}
+	while (!media.empty() && (media.back() == ' ' || media.back() == '\t' ||
+	                          media.back() == '\r' || media.back() == '\n')) {
+		media.remove_suffix(1u);
+	}
+	if (media.size() != 17u)
+		return false;
+	static constexpr std::string_view kSse = "text/event-stream";
+	for (size_t i = 0u; i < kSse.size(); ++i) {
+		unsigned char c = static_cast<unsigned char>(media[i]);
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<unsigned char>(c - 'A' + 'a');
+		if (static_cast<char>(c) != kSse[i])
+			return false;
+	}
+	return true;
+}
+
+void SseFrameParser::process_line(std::string_view line, const EventCallback &on_event,
+                                  const CommentCallback &on_comment,
+                                  const ControlCallback &on_control)
 {
 	if (stopped_)
 		return;
 	if (line.empty()) {
 		if (has_data_)
 			dispatch_event(on_event);
+		else if (cur_.has_id || cur_.has_retry)
+			dispatch_control(on_control);
 		else
 			cur_ = SseEvent{};
 		return;
 	}
-	if (line.front() == ':')
+	if (line.front() == ':') {
+		if (on_comment && !on_comment(line.substr(1u)))
+			stopped_ = true;
 		return;
+	}
 
 	const size_t colon = line.find(':');
 	const std::string_view field =
@@ -978,15 +1010,37 @@ void SseFrameParser::process_line(std::string_view line,
 			cur_.data.push_back('\n');
 		cur_.data.append(val.data(), val.size());
 		has_data_ = true;
+		cur_.has_data = true;
 	} else if (field == "event") {
 		cur_.event.assign(val.data(), val.size());
 	} else if (field == "id") {
-		if (val.find('\0') == std::string_view::npos)
+		if (val.find('\0') == std::string_view::npos) {
 			cur_.id.assign(val.data(), val.size());
+			cur_.has_id = true;
+		}
+	} else if (field == "retry") {
+		uint64_t retry_val = 0u;
+		bool valid = !val.empty();
+		for (unsigned char c : val) {
+			if (c < '0' || c > '9') {
+				valid = false;
+				break;
+			}
+			const uint64_t d = static_cast<uint64_t>(c - '0');
+			if (retry_val > (std::numeric_limits<uint64_t>::max() - d) / 10u) {
+				valid = false;
+				break;
+			}
+			retry_val = retry_val * 10u + d;
+		}
+		if (valid) {
+			cur_.has_retry = true;
+			cur_.retry_ms = retry_val;
+		}
 	}
 }
 
-void SseFrameParser::dispatch_event(const std::function<bool(const SseEvent &)> &on_event)
+void SseFrameParser::dispatch_event(const EventCallback &on_event)
 {
 	SseEvent ev = std::move(cur_);
 	cur_ = SseEvent{};
@@ -995,8 +1049,17 @@ void SseFrameParser::dispatch_event(const std::function<bool(const SseEvent &)> 
 		stopped_ = true;
 }
 
-void SseFrameParser::feed(std::string_view chunk,
-                          const std::function<bool(const SseEvent &)> &on_event)
+void SseFrameParser::dispatch_control(const ControlCallback &on_control)
+{
+	SseEvent ev = std::move(cur_);
+	cur_ = SseEvent{};
+	ev.event.clear();
+	if (on_control && !on_control(ev))
+		stopped_ = true;
+}
+
+void SseFrameParser::feed(std::string_view chunk, const EventCallback &on_event,
+                          const CommentCallback &on_comment, const ControlCallback &on_control)
 {
 	if (stopped_ || chunk.empty())
 		return;
@@ -1015,10 +1078,10 @@ void SseFrameParser::feed(std::string_view chunk,
 			break;
 		}
 		if (line_buf_.empty()) {
-			process_line(chunk.substr(i, sep - i), on_event);
+			process_line(chunk.substr(i, sep - i), on_event, on_comment, on_control);
 		} else {
 			line_buf_.append(chunk.data() + i, sep - i);
-			process_line(line_buf_, on_event);
+			process_line(line_buf_, on_event, on_comment, on_control);
 			line_buf_.clear();
 		}
 		if (chunk[sep] == '\r') {
@@ -1034,7 +1097,8 @@ void SseFrameParser::feed(std::string_view chunk,
 	}
 }
 
-void SseFrameParser::flush(const std::function<bool(const SseEvent &)> &on_event)
+void SseFrameParser::flush(const EventCallback &on_event, const CommentCallback &on_comment,
+                           const ControlCallback &on_control)
 {
 	pending_cr_ = false;
 	if (stopped_)
@@ -1042,15 +1106,103 @@ void SseFrameParser::flush(const std::function<bool(const SseEvent &)> &on_event
 	if (!line_buf_.empty()) {
 		const std::string line = std::move(line_buf_);
 		line_buf_.clear();
-		process_line(line, on_event);
+		process_line(line, on_event, on_comment, on_control);
 	}
-	if (!stopped_ && has_data_)
-		dispatch_event(on_event);
+	if (!stopped_) {
+		if (has_data_)
+			dispatch_event(on_event);
+		else if (cur_.has_id || cur_.has_retry)
+			dispatch_control(on_control);
+	}
 }
 
 size_t SseFrameParser::pending_bytes() const
 {
 	return line_buf_.size() + cur_.event.size() + cur_.data.size() + cur_.id.size();
+}
+
+std::string format_sse_event(const SseEvent &ev)
+{
+	std::string out;
+	out.reserve(ev.event.size() + ev.id.size() + ev.data.size() + 48u);
+	if (!ev.event.empty()) {
+		out += "event: ";
+		out += ev.event;
+		out += '\n';
+	}
+	if (ev.has_id || !ev.id.empty()) {
+		if (ev.id.empty()) {
+			out += "id:\n";
+		} else {
+			out += "id: ";
+			out += ev.id;
+			out += '\n';
+		}
+	}
+	if (ev.has_retry) {
+		out += "retry: ";
+		out += std::to_string(ev.retry_ms);
+		out += '\n';
+	}
+	if (ev.has_data || !ev.data.empty()) {
+		const std::string_view data_sv(ev.data);
+		size_t pos = 0u;
+		while (true) {
+			const size_t nl = data_sv.find('\n', pos);
+			const std::string_view line = (nl == std::string_view::npos)
+			                                      ? data_sv.substr(pos)
+			                                      : data_sv.substr(pos, nl - pos);
+			out += "data: ";
+			out.append(line.data(), line.size());
+			out += '\n';
+			if (nl == std::string_view::npos)
+				break;
+			pos = nl + 1u;
+		}
+	}
+	out += '\n';
+	return out;
+}
+
+std::string format_sse_comment(std::string_view comment)
+{
+	std::string out;
+	out.reserve(comment.size() + 3u);
+	out.push_back(':');
+	out.append(comment.data(), comment.size());
+	out.append("\n\n");
+	return out;
+}
+
+void NdjsonFrameParser::feed(std::string_view chunk, const LineCallback &on_line)
+{
+	if (stopped_ || chunk.empty())
+		return;
+	pending_.append(chunk.data(), chunk.size());
+	size_t pos = 0u;
+	while (!stopped_) {
+		const size_t nl = pending_.find('\n', pos);
+		if (nl == std::string::npos)
+			break;
+		const std::string_view one_line(pending_.data() + pos, nl - pos + 1u);
+		pos = nl + 1u;
+		if (on_line && !on_line(one_line)) {
+			stopped_ = true;
+			break;
+		}
+	}
+	if (pos > 0u)
+		pending_.erase(0u, pos);
+}
+
+void NdjsonFrameParser::flush(const LineCallback &on_line)
+{
+	if (stopped_ || pending_.empty())
+		return;
+	const std::string tail = std::move(pending_);
+	pending_.clear();
+	if (on_line && !on_line(tail))
+		stopped_ = true;
 }
 
 bool send_all_fd(int fd, const void *data, size_t len, int timeout_ms,

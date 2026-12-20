@@ -7,26 +7,24 @@
  */
 #include "cli/cinder_speak.h"
 
+#include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
-#include "http_transport.h"
 #include "net_socket.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
-#include <netdb.h>
 #include <sstream>
 #include <string_view>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 namespace cinder::cli
@@ -35,8 +33,14 @@ namespace
 {
 
 constexpr size_t kMaxAudioResponseBytes = 256u * 1024u * 1024u;
-constexpr size_t kMaxErrorBodyBytes = 1024u * 1024u;
 constexpr size_t kMaxTextInputBytes = static_cast<size_t>(kMaxMaxTtsChars) * 4u + 65536u;
+
+volatile sig_atomic_t g_speak_cancel = 0;
+
+void on_speak_sigint(int /*sig*/)
+{
+	g_speak_cancel = 1;
+}
 
 void print_speak_usage()
 {
@@ -113,33 +117,6 @@ bool parse_strict_dec_u64(std::string_view s, uint64_t &out)
 	return true;
 }
 
-bool write_all_fd(int fd, const void *buf, size_t len, int &out_errno)
-{
-	out_errno = 0;
-	const char *p = static_cast<const char *>(buf);
-	size_t n = 0u;
-	while (n < len) {
-		const ssize_t w = ::write(fd, p + n, len - n);
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
-			out_errno = errno;
-			return false;
-		}
-		if (w == 0) {
-			out_errno = EIO;
-			return false;
-		}
-		n += static_cast<size_t>(w);
-	}
-	return true;
-}
-
-struct ParsedHttpUrl {
-	cinder::HttpEndpoint ep;
-	std::string base_path; /* request-path prefix without trailing '/' */
-};
-
 /* Validate a --server URL (http://, http+unix:// or unix:) and normalize it
  * (trailing '/' stripped, unix:<path> rewritten to http+unix://<encoded>). */
 bool normalize_server_url(std::string_view url, std::string &out, std::string &err)
@@ -158,23 +135,6 @@ bool normalize_server_url(std::string_view url, std::string &out, std::string &e
 		err = "invalid server URL '" + std::string(url) + "': " + nerr;
 		return false;
 	}
-	return true;
-}
-
-bool parse_http_url(std::string_view url, ParsedHttpUrl &out, std::string &err)
-{
-	out = ParsedHttpUrl();
-	std::string normalized;
-	if (!normalize_server_url(url, normalized, err))
-		return false;
-	std::string perr;
-	if (cinder::parse_http_endpoint(normalized, out.ep, &perr) != 0) {
-		err = "invalid server URL '" + std::string(url) + "': " + perr;
-		return false;
-	}
-	out.base_path = out.ep.path;
-	while (!out.base_path.empty() && out.base_path.back() == '/')
-		out.base_path.pop_back();
 	return true;
 }
 
@@ -278,9 +238,9 @@ void export_engine_env(const InstallPaths &paths)
 
 int run_remote_speak(const SpeakCliOptions &opts)
 {
-	ParsedHttpUrl u;
+	std::string normalized_url;
 	std::string err;
-	if (!parse_http_url(opts.server_url, u, err)) {
+	if (!normalize_server_url(opts.server_url, normalized_url, err)) {
 		std::fprintf(stderr, "cinder speak: %s\n", err.c_str());
 		return 2;
 	}
@@ -342,278 +302,110 @@ int run_remote_speak(const SpeakCliOptions &opts)
 		body = json_stringify(build_speech_request_json(opts, text));
 	}
 
-	std::string connect_err;
-	const int fd = cinder::connect_http_endpoint(u.ep, 30000, nullptr, &connect_err);
-	if (fd < 0) {
-		std::fprintf(stderr, "cinder speak: failed to connect to server: %s\n",
-		             connect_err.c_str());
-		return 1;
-	}
-	const int one = 1;
-	(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	struct timeval tv;
-	std::memset(&tv, 0, sizeof(tv));
-	tv.tv_sec = 600;
-	(void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	(void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-	const std::string endpoint = u.base_path + "/v1/audio/speech";
-	std::ostringstream req;
-	req << "POST " << endpoint << " HTTP/1.1\r\n"
-	    << "Host: " << u.ep.host_header << "\r\n"
-	    << "Content-Type: " << content_type << "\r\n"
-	    << "Content-Length: " << body.size() << "\r\n";
-	if (!api_key.empty())
-		req << "Authorization: Bearer " << api_key << "\r\n";
-	req << "Connection: close\r\n\r\n";
-	const std::string req_hdr = req.str();
-	const bool send_ok = http::send_all_fd(fd, req_hdr.data(), req_hdr.size(), 600000) &&
-	                     http::send_all_fd(fd, body.data(), body.size(), 600000);
-
-	/* Read HTTP response headers (even after early write failure, e.g., early 401/413). */
-	std::string rem;
-	http::HttpResponseHead hdrs;
-	std::string hdr_err;
-	if (http::read_http_response_head(fd, rem, hdrs, 600000, nullptr, &hdr_err) != 0) {
-		::close(fd);
-		if (!send_ok) {
-			std::fprintf(stderr, "cinder speak: failed sending HTTP request\n");
-		} else {
-			std::fprintf(stderr, "cinder speak: %s\n",
-			             hdr_err.empty() ? "incomplete HTTP response"
-			                             : hdr_err.c_str());
+	struct sigaction sa{};
+	struct sigaction old_sa{};
+	sa.sa_handler = on_speak_sigint;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;
+	::sigaction(SIGINT, &sa, &old_sa);
+	g_speak_cancel = 0;
+	struct SigintRestorer {
+		struct sigaction prev;
+		~SigintRestorer()
+		{
+			::sigaction(SIGINT, &prev, nullptr);
 		}
-		return 1;
-	}
-
-	const int http_status = hdrs.status_code;
-	const bool is_chunked = hdrs.chunked;
-	const bool has_content_length = hdrs.has_content_length;
-	const size_t content_length = hdrs.content_length;
-
-	const bool is_ok_status = (http_status >= 200 && http_status < 300);
-	const size_t max_body_bytes = is_ok_status ? kMaxAudioResponseBytes : kMaxErrorBodyBytes;
-	if (!is_chunked && has_content_length && content_length > max_body_bytes) {
-		::close(fd);
-		std::fprintf(stderr,
-		             "cinder speak: response Content-Length exceeds %zu byte limit\n",
-		             max_body_bytes);
-		return 1;
-	}
-
-	char buf[16384];
-	/* Non-2xx: drain error JSON/text without creating output file. */
-	if (!is_ok_status) {
-		std::string err_body;
-		http::IncrementalChunkDecoder err_dec;
-		bool chunk_eof = false;
-		size_t seen = 0u;
-		auto append_err = [&](const char *data, size_t n) -> bool {
-			if (err_body.size() + n > kMaxErrorBodyBytes)
-				return false;
-			err_body.append(data, n);
-			return true;
-		};
-		bool ok = true;
-		if (is_chunked) {
-			const auto st = err_dec.feed(rem, err_body, kMaxErrorBodyBytes);
-			if (st == http::IncrementalChunkDecoder::Status::Error)
-				ok = false;
-			chunk_eof = err_dec.finished();
-			rem.clear();
-		} else {
-			if (has_content_length && rem.size() > content_length)
-				rem.resize(content_length);
-			seen = rem.size();
-			if (!append_err(rem.data(), rem.size()))
-				ok = false;
-		}
-		while (ok && (is_chunked ? !chunk_eof
-		                         : (has_content_length ? seen < content_length : true))) {
-			const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
-			if (r < 0) {
-				if (errno == EINTR)
-					continue;
-				break;
-			}
-			if (r == 0)
-				break;
-			if (is_chunked) {
-				const auto st =
-					err_dec.feed(std::string_view(buf, static_cast<size_t>(r)),
-				                     err_body, kMaxErrorBodyBytes);
-				if (st == http::IncrementalChunkDecoder::Status::Error) {
-					ok = false;
-					break;
-				}
-				chunk_eof = err_dec.finished();
-			} else {
-				size_t take = static_cast<size_t>(r);
-				if (has_content_length)
-					take = std::min(take, content_length - seen);
-				seen += take;
-				if (!append_err(buf, take))
-					break;
-			}
-		}
-		::close(fd);
-		std::fprintf(stderr, "cinder speak: server returned HTTP %d: %s\n", http_status,
-		             err_body.c_str());
-		return 1;
-	}
+	} restore_sigint{old_sa};
 
 	int out_fd = STDOUT_FILENO;
 	bool owns_out_fd = false;
 	bool out_is_regular = false;
-	if (!opts.output_path.empty()) {
-		out_fd = ::open(opts.output_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-		                0644);
-		if (out_fd < 0) {
-			const int e = errno;
-			::close(fd);
-			std::fprintf(stderr, "cinder speak: cannot open output file '%s': %s\n",
-			             opts.output_path.c_str(), std::strerror(e));
-			return 1;
-		}
-		owns_out_fd = true;
-		struct stat ost;
-		std::memset(&ost, 0, sizeof(ost));
-		if (::fstat(out_fd, &ost) == 0 && S_ISREG(ost.st_mode))
-			out_is_regular = true;
-	}
-
-	auto cleanup_fail = [&](const char *msg) -> int {
-		::close(fd);
+	auto close_and_unlink = [&]() {
 		if (owns_out_fd) {
 			::close(out_fd);
+			out_fd = -1;
+			owns_out_fd = false;
 			if (out_is_regular)
 				(void)::unlink(opts.output_path.c_str());
 		}
-		std::fprintf(stderr, "cinder speak: %s\n", msg);
-		return 1;
 	};
 
+	bool write_canceled = false;
 	size_t total_audio_bytes = 0u;
-	auto emit_audio = [&](const char *data, size_t len, std::string &werr) -> bool {
-		if (len == 0u)
-			return true;
-		if (total_audio_bytes + len > kMaxAudioResponseBytes) {
-			werr = "audio response exceeds 256 MiB limit";
-			return false;
-		}
-		int w_errno = 0;
-		if (!write_all_fd(out_fd, data, len, w_errno)) {
-			werr = std::string("failed writing output: ") + std::strerror(w_errno);
-			return false;
-		}
-		total_audio_bytes += len;
-		return true;
-	};
-
-	http::IncrementalChunkDecoder chunk_dec;
-	bool chunk_eof = false;
-	size_t received_body_bytes = 0u;
 	std::string write_err;
-	if (is_chunked) {
-		std::string decoded;
-		const auto st = chunk_dec.feed(rem, decoded, kMaxAudioResponseBytes);
-		rem.clear();
-		if (st == http::IncrementalChunkDecoder::Status::Error) {
-			return cleanup_fail(chunk_dec.overflowed()
-			                            ? "audio response exceeds 256 MiB limit"
-			                            : "malformed chunked response");
+	auto on_body_chunk = [&](std::string_view chunk) -> bool {
+		if (chunk.empty())
+			return true;
+		if (total_audio_bytes + chunk.size() > kMaxAudioResponseBytes) {
+			write_err = "audio response exceeds 256 MiB limit";
+			return false;
 		}
-		chunk_eof = chunk_dec.finished();
-		if (!emit_audio(decoded.data(), decoded.size(), write_err))
-			return cleanup_fail(write_err.c_str());
-	} else {
-		if (has_content_length && rem.size() > content_length)
-			rem.resize(content_length);
-		received_body_bytes = rem.size();
-		if (!emit_audio(rem.data(), rem.size(), write_err))
-			return cleanup_fail(write_err.c_str());
-		rem.clear();
-	}
-
-	bool io_error = false;
-	std::string io_err_msg;
-	auto need_more_body = [&]() -> bool {
-		if (is_chunked)
-			return !chunk_eof;
-		if (has_content_length)
-			return received_body_bytes < content_length;
+		if (!opts.output_path.empty() && !owns_out_fd) {
+			out_fd = ::open(opts.output_path.c_str(),
+			                O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+			if (out_fd < 0) {
+				write_err = "cannot open output file '" + opts.output_path +
+				            "': " + std::strerror(errno);
+				return false;
+			}
+			owns_out_fd = true;
+			struct stat ost{};
+			if (::fstat(out_fd, &ost) == 0 && S_ISREG(ost.st_mode))
+				out_is_regular = true;
+		}
+		const int wrc = write_all_fd(out_fd, chunk.data(), chunk.size(), &g_speak_cancel);
+		if (wrc == -ECANCELED) {
+			write_canceled = true;
+			return false;
+		}
+		if (wrc != 0) {
+			write_err = std::string("failed writing output: ") + std::strerror(-wrc);
+			return false;
+		}
+		total_audio_bytes += chunk.size();
 		return true;
 	};
-	while (need_more_body()) {
-		const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			io_error = true;
-			io_err_msg = std::strerror(errno);
-			break;
-		}
-		if (r == 0)
-			break;
-		if (is_chunked) {
-			std::string decoded;
-			const auto st =
-				chunk_dec.feed(std::string_view(buf, static_cast<size_t>(r)),
-			                       decoded, kMaxAudioResponseBytes);
-			if (st == http::IncrementalChunkDecoder::Status::Error) {
-				return cleanup_fail(chunk_dec.overflowed()
-				                            ? "audio response exceeds 256 MiB limit"
-				                            : "malformed chunked response");
-			}
-			chunk_eof = chunk_dec.finished();
-			if (!emit_audio(decoded.data(), decoded.size(), write_err))
-				return cleanup_fail(write_err.c_str());
-		} else {
-			size_t take = static_cast<size_t>(r);
-			if (has_content_length)
-				take = std::min(take, content_length - received_body_bytes);
-			received_body_bytes += take;
-			if (!emit_audio(buf, take, write_err))
-				return cleanup_fail(write_err.c_str());
-		}
-	}
-	::close(fd);
 
-	if (io_error) {
-		const std::string msg = "read error: " + io_err_msg;
-		if (owns_out_fd) {
-			::close(out_fd);
-			if (out_is_regular)
-				(void)::unlink(opts.output_path.c_str());
-		}
-		std::fprintf(stderr, "cinder speak: %s\n", msg.c_str());
+	HttpRequestOptions hopts;
+	hopts.timeout_ms = 600000;
+	hopts.inactivity_timeout = true;
+	hopts.bearer_token = api_key;
+	hopts.cancel_flag = &g_speak_cancel;
+	hopts.max_response_bytes = kMaxAudioResponseBytes;
+
+	HttpStreamResult res;
+	const std::string request_url = normalized_url + "/v1/audio/speech";
+	const int rc = http_post_stream(request_url, content_type, body, hopts, res, on_body_chunk,
+	                                nullptr, &err);
+
+	if (rc == -ECANCELED || write_canceled) {
+		close_and_unlink();
+		std::fprintf(stderr, "cinder speak: interrupted\n");
+		return 130;
+	}
+	if (!write_err.empty()) {
+		close_and_unlink();
+		std::fprintf(stderr, "cinder speak: %s\n", write_err.c_str());
 		return 1;
 	}
-	if (is_chunked && !chunk_eof) {
-		if (owns_out_fd) {
-			::close(out_fd);
-			if (out_is_regular)
-				(void)::unlink(opts.output_path.c_str());
-		}
-		std::fprintf(stderr, "cinder speak: truncated chunked response\n");
+	if (rc == -EOVERFLOW) {
+		close_and_unlink();
+		std::fprintf(stderr, "cinder speak: audio response exceeds 256 MiB limit\n");
 		return 1;
 	}
-	if (!is_chunked && has_content_length && received_body_bytes < content_length) {
-		if (owns_out_fd) {
-			::close(out_fd);
-			if (out_is_regular)
-				(void)::unlink(opts.output_path.c_str());
-		}
-		std::fprintf(stderr, "cinder speak: truncated HTTP response (%zu of %zu bytes)\n",
-		             received_body_bytes, content_length);
+	if (rc == -EIO) {
+		close_and_unlink();
+		std::fprintf(stderr, "cinder speak: server returned HTTP %d: %s\n", res.status,
+		             res.error_body.c_str());
+		return 1;
+	}
+	if (rc != 0) {
+		close_and_unlink();
+		std::fprintf(stderr, "cinder speak: %s\n", err.c_str());
 		return 1;
 	}
 	if (total_audio_bytes == 0u) {
-		if (owns_out_fd) {
-			::close(out_fd);
-			if (out_is_regular)
-				(void)::unlink(opts.output_path.c_str());
-		}
+		close_and_unlink();
 		std::fprintf(stderr, "cinder speak: server returned empty audio response\n");
 		return 1;
 	}
@@ -629,6 +421,29 @@ int run_remote_speak(const SpeakCliOptions &opts)
 }
 
 } /* namespace */
+
+int write_all_fd(int fd, const void *buf, size_t len, const volatile sig_atomic_t *cancel_flag)
+{
+	const char *p = static_cast<const char *>(buf);
+	size_t n = 0u;
+	while (n < len) {
+		if (cancel_flag && *cancel_flag)
+			return -ECANCELED;
+		const ssize_t w = ::write(fd, p + n, len - n);
+		if (w < 0) {
+			if (errno == EINTR) {
+				if (cancel_flag && *cancel_flag)
+					return -ECANCELED;
+				continue;
+			}
+			return -errno;
+		}
+		if (w == 0)
+			return -EIO;
+		n += static_cast<size_t>(w);
+	}
+	return 0;
+}
 
 int parse_speak_cli_args(const std::vector<std::string> &args, SpeakCliOptions &out,
                          std::string &err)

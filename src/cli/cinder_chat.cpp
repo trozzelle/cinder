@@ -4,13 +4,13 @@
 
 #include "cli/cinder_chat.h"
 #include "cli/cinder_daemon_check.h"
+#include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
 #include "http_transport.h"
 #include "json.h"
 #include "net_socket.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -18,21 +18,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <iostream>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <sstream>
-#include <sys/socket.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 namespace cinder::cli {
 namespace {
-
-constexpr size_t kMaxHttpBodyBytes = 16u * 1024u * 1024u;
 
 volatile sig_atomic_t g_chat_cancel = 0;
 
@@ -41,10 +33,13 @@ void on_chat_sigint(int /*sig*/)
 	g_chat_cancel = 1;
 }
 
-void set_err(std::string *err, const std::string &msg)
+std::string resolve_chat_api_key(const std::string &explicit_key)
 {
-	if (err)
-		*err = msg;
+	if (!explicit_key.empty())
+		return explicit_key;
+	if (const char *env = std::getenv("CINDER_API_KEY"); env && env[0] != '\0')
+		return std::string(env);
+	return {};
 }
 
 std::string lower_ascii(std::string_view s)
@@ -94,141 +89,6 @@ bool parse_float_strict(const std::string &s, float &out)
 		return false;
 	out = v;
 	return true;
-}
-
-struct ScopedFd {
-	int fd = -1;
-	~ScopedFd()
-	{
-		if (fd >= 0)
-			::close(fd);
-	}
-};
-
-/* Connect via the shared TCP/AF_UNIX helper and restore the non-blocking,
- * SIGPIPE-free mode the poll-driven I/O below expects. */
-int connect_endpoint(const cinder::HttpEndpoint &ep, int timeout_ms,
-                     const volatile sig_atomic_t *cancel_flag, int &out_fd, std::string *err)
-{
-	out_fd = -1;
-	const int fd = cinder::connect_http_endpoint(ep, timeout_ms, cancel_flag, err);
-	if (fd < 0)
-		return fd;
-#ifdef SO_NOSIGPIPE
-	int one = 1;
-	(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-	const int flags = ::fcntl(fd, F_GETFL, 0);
-	if (flags >= 0)
-		(void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-	out_fd = fd;
-	return 0;
-}
-
-int send_all_poll_fd(int fd, const char *data, size_t len, const volatile sig_atomic_t *cancel_flag,
-                     std::string *err)
-{
-	if (http::send_all_fd(fd, data, len, -1, cancel_flag))
-		return 0;
-	if (cancel_flag && *cancel_flag) {
-		set_err(err, "request cancelled");
-		return -ECANCELED;
-	}
-	set_err(err, "send() failed during HTTP request");
-	return -EPIPE;
-}
-
-int pick_ephemeral_loopback_port(uint16_t &out_port, std::string &err)
-{
-	ScopedFd s;
-	s.fd = ::socket(AF_INET, SOCK_STREAM, 0);
-	if (s.fd < 0) {
-		err = std::string("socket() failed: ") + std::strerror(errno);
-		return -errno;
-	}
-	int one = 1;
-	(void)::setsockopt(s.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-	struct sockaddr_in addr{};
-	addr.sin_family      = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	addr.sin_port        = htons(0);
-	if (::bind(s.fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-		err = std::string("bind(127.0.0.1:0) failed: ") + std::strerror(errno);
-		return -errno;
-	}
-	socklen_t len = sizeof(addr);
-	if (::getsockname(s.fd, reinterpret_cast<struct sockaddr *>(&addr), &len) != 0) {
-		err = std::string("getsockname() failed: ") + std::strerror(errno);
-		return -errno;
-	}
-	out_port = ntohs(addr.sin_port);
-	return 0;
-}
-
-struct ManagedServerGuard {
-	pid_t       pid = -1;
-	std::string log_path;
-
-	~ManagedServerGuard()
-	{
-		stop();
-		if (!log_path.empty())
-			::unlink(log_path.c_str());
-	}
-
-	void stop()
-	{
-		if (pid <= 0)
-			return;
-		::kill(pid, SIGTERM);
-		for (int i = 0; i < 60; ++i) {
-			int st = 0;
-			pid_t w = ::waitpid(pid, &st, WNOHANG);
-			if (w == pid || w < 0) {
-				pid = -1;
-				return;
-			}
-			::usleep(50000);
-		}
-		::kill(pid, SIGKILL);
-		int st = 0;
-		while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-		pid = -1;
-	}
-
-	std::string read_log_tail(size_t max_bytes = 2048u) const
-	{
-		if (log_path.empty())
-			return {};
-		std::ifstream ifs(log_path);
-		if (!ifs.is_open())
-			return {};
-		std::ostringstream oss;
-		oss << ifs.rdbuf();
-		std::string s = oss.str();
-		if (s.size() > max_bytes)
-			return s.substr(s.size() - max_bytes);
-		return s;
-	}
-};
-
-void export_engine_env_for_child(const InstallPaths &paths)
-{
-	if (!std::getenv("CINDER_HIP_LIB")) {
-		std::string hip = find_hip_library(paths);
-		if (!hip.empty())
-			::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
-	}
-	if (!std::getenv("CINDER_HSACO")) {
-		std::string hsaco = find_hsaco_file(paths);
-		if (!hsaco.empty())
-			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
-	}
-	if (const char *e = std::getenv("MACRDNA_SOCKET"); !e || e[0] == '\0') {
-		std::string sock = default_socket_path();
-		::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
-	}
 }
 
 bool valid_tool_name(const std::string &n)
@@ -414,6 +274,8 @@ void print_chat_usage()
 		"Chat Options:\n"
 		"  --url <url>                Attach to an already running OpenAI-compatible "
 		"server\n"
+		"  --api-key <key>            Optional Bearer token for --url (or "
+		"$CINDER_API_KEY)\n"
 		"  --system <text>            System prompt\n"
 		"  -p, --prompt <text>        Send a single prompt, print reply to stdout, and "
 		"exit\n"
@@ -747,6 +609,19 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 				return -EINVAL;
 		} else if (a.rfind("--url=", 0u) == 0u) {
 			out.url = a.substr(6u);
+		} else if (a == "--api-key") {
+			if (!need_val(i, "--api-key", out.api_key))
+				return -EINVAL;
+			if (out.api_key.empty() || !http::is_valid_api_key(out.api_key)) {
+				err = "--api-key contains invalid control or whitespace character";
+				return -EINVAL;
+			}
+		} else if (a.rfind("--api-key=", 0u) == 0u) {
+			out.api_key = a.substr(10u);
+			if (out.api_key.empty() || !http::is_valid_api_key(out.api_key)) {
+				err = "--api-key contains invalid control or whitespace character";
+				return -EINVAL;
+			}
 		} else if (a == "--model") {
 			if (!need_val(i, "--model", out.model))
 				return -EINVAL;
@@ -914,363 +789,149 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 	return 0;
 }
 
+bool SseStreamParser::feed_event(std::string_view payload)
+{
+	if (done)
+		return false;
+	if (payload == "[DONE]") {
+		done = true;
+		return false;
+	}
+
+	JsonValue root;
+	if (json_parse(payload, root) != 0 || !root.is_object())
+		return true;
+	if (const JsonValue *err_v = root.find("error"); err_v && !err_v->is_null()) {
+		if (err_v->is_object()) {
+			const JsonValue *m = err_v->find("message");
+			error_message = (m && m->is_string() && !m->as_string().empty())
+			                        ? m->as_string()
+			                        : json_stringify(*err_v);
+		} else if (err_v->is_string()) {
+			error_message = err_v->as_string();
+		} else {
+			error_message = json_stringify(*err_v);
+		}
+		if (error_message.empty())
+			error_message = "server reported error inside SSE stream";
+		return false;
+	}
+	if (const JsonValue *u = root.find("usage"); u && u->is_object()) {
+		const JsonValue *pt = u->find("prompt_tokens");
+		const JsonValue *ct = u->find("completion_tokens");
+		if (pt && pt->is_number() && ct && ct->is_number()) {
+			has_usage = true;
+			prompt_tokens = static_cast<uint64_t>(std::max<int64_t>(0, pt->as_int(0)));
+			completion_tokens =
+				static_cast<uint64_t>(std::max<int64_t>(0, ct->as_int(0)));
+		}
+	}
+	const JsonValue *choices = root.find("choices");
+	if (!choices || !choices->is_array() || choices->as_array().empty())
+		return true;
+	const JsonValue &ch0 = choices->as_array()[0];
+	if (!ch0.is_object())
+		return true;
+	const JsonValue *delta = ch0.find("delta");
+	if (!delta || !delta->is_object())
+		return true;
+
+	std::string content;
+	std::string reasoning;
+	if (const JsonValue *jc = delta->find("content"); jc && jc->is_string())
+		content = jc->as_string();
+	if (const JsonValue *jr = delta->find("reasoning_content"); jr && jr->is_string())
+		reasoning = jr->as_string();
+	else if (const JsonValue *jr2 = delta->find("reasoning"); jr2 && jr2->is_string())
+		reasoning = jr2->as_string();
+
+	bool output = !content.empty() || !reasoning.empty();
+	if (const JsonValue *jt = delta->find("tool_calls"); jt && jt->is_array()) {
+		constexpr size_t kMaxToolCalls = 128u;
+		const auto &arr = jt->as_array();
+		for (size_t k = 0u; k < arr.size(); ++k) {
+			const JsonValue &tc = arr[k];
+			if (!tc.is_object())
+				continue;
+			size_t idx = k;
+			if (const JsonValue *ji = tc.find("index");
+			    ji && ji->is_number() && ji->as_int(0) >= 0)
+				idx = static_cast<size_t>(ji->as_int(0));
+			if (idx >= kMaxToolCalls)
+				continue;
+			if (tool_calls.size() <= idx)
+				tool_calls.resize(idx + 1u);
+			if (const JsonValue *fn = tc.find("function"); fn && fn->is_object()) {
+				if (const JsonValue *jn = fn->find("name");
+				    jn && jn->is_string() && tool_calls[idx].name.empty())
+					tool_calls[idx].name = jn->as_string();
+				if (const JsonValue *ja = fn->find("arguments");
+				    ja && ja->is_string())
+					tool_calls[idx].arguments.append(ja->as_string());
+			}
+			output = true;
+		}
+	}
+	if (output && !first_output_seen) {
+		first_output_seen = true;
+		first_output_at = std::chrono::steady_clock::now();
+	}
+	if ((!content.empty() || !reasoning.empty()) && on_delta)
+		on_delta(content, reasoning);
+	return true;
+}
+
 void SseStreamParser::feed(std::string_view chunk)
 {
 	if (done || chunk.empty())
 		return;
-	buf.append(chunk.data(), chunk.size());
-
-	while (!done) {
-		size_t nl = buf.find('\n');
-		if (nl == std::string::npos)
-			break;
-		std::string line = buf.substr(0u, nl);
-		buf.erase(0u, nl + 1u);
-		if (!line.empty() && line.back() == '\r')
-			line.pop_back();
-		if (line.empty() || line[0] == ':')
-			continue;
-
-		constexpr std::string_view kDataPrefix = "data:";
-		if (line.size() < kDataPrefix.size() || line.compare(0u, kDataPrefix.size(), kDataPrefix) != 0)
-			continue;
-
-		std::string_view payload(line.data() + kDataPrefix.size(), line.size() - kDataPrefix.size());
-		if (!payload.empty() && payload[0] == ' ')
-			payload.remove_prefix(1u);
-
-		if (payload == "[DONE]") {
-			done = true;
-			break;
-		}
-
-		JsonValue root;
-		if (json_parse(payload, root) != 0 || !root.is_object())
-			continue;
-		if (const JsonValue *u = root.find("usage"); u && u->is_object()) {
-			const JsonValue *pt = u->find("prompt_tokens");
-			const JsonValue *ct = u->find("completion_tokens");
-			if (pt && pt->is_number() && ct && ct->is_number()) {
-				has_usage         = true;
-				prompt_tokens     = static_cast<uint64_t>(std::max<int64_t>(0, pt->as_int(0)));
-				completion_tokens = static_cast<uint64_t>(std::max<int64_t>(0, ct->as_int(0)));
-			}
-		}
-		const JsonValue *choices = root.find("choices");
-		if (!choices || !choices->is_array() || choices->as_array().empty())
-			continue;
-		const JsonValue &ch0 = choices->as_array()[0];
-		if (!ch0.is_object())
-			continue;
-		const JsonValue *delta = ch0.find("delta");
-		if (!delta || !delta->is_object())
-			continue;
-
-		std::string content;
-		std::string reasoning;
-		if (const JsonValue *jc = delta->find("content"); jc && jc->is_string())
-			content = jc->as_string();
-		if (const JsonValue *jr = delta->find("reasoning_content"); jr && jr->is_string())
-			reasoning = jr->as_string();
-		else if (const JsonValue *jr2 = delta->find("reasoning"); jr2 && jr2->is_string())
-			reasoning = jr2->as_string();
-
-		bool output = !content.empty() || !reasoning.empty();
-		if (const JsonValue *jt = delta->find("tool_calls"); jt && jt->is_array()) {
-			constexpr size_t kMaxToolCalls = 128u;
-			const auto &arr = jt->as_array();
-			for (size_t k = 0u; k < arr.size(); ++k) {
-				const JsonValue &tc = arr[k];
-				if (!tc.is_object())
-					continue;
-				size_t idx = k;
-				if (const JsonValue *ji = tc.find("index"); ji && ji->is_number() && ji->as_int(0) >= 0)
-					idx = static_cast<size_t>(ji->as_int(0));
-				if (idx >= kMaxToolCalls)
-					continue;
-				if (tool_calls.size() <= idx)
-					tool_calls.resize(idx + 1u);
-				if (const JsonValue *fn = tc.find("function"); fn && fn->is_object()) {
-					if (const JsonValue *jn = fn->find("name"); jn && jn->is_string() && tool_calls[idx].name.empty())
-						tool_calls[idx].name = jn->as_string();
-					if (const JsonValue *ja = fn->find("arguments"); ja && ja->is_string())
-						tool_calls[idx].arguments.append(ja->as_string());
-				}
-				output = true;
-			}
-		}
-		if (output && !first_output_seen) {
-			first_output_seen = true;
-			first_output_at   = std::chrono::steady_clock::now();
-		}
-		if ((!content.empty() || !reasoning.empty()) && on_delta)
-			on_delta(content, reasoning);
-	}
+	frame_parser.feed(chunk, [this](const http::SseEvent &ev) { return feed_event(ev.data); });
 }
 
-int http_get_json(const std::string &url,
-		  int &http_status,
-		  std::string &body,
-		  std::string *err)
+int http_get_json(const std::string &url, int &http_status, std::string &body, std::string *err,
+                  const std::optional<std::string> &bearer_token)
 {
 	http_status = 0;
 	body.clear();
-
-	cinder::HttpEndpoint pu;
-	int rc = cinder::parse_http_endpoint(url, pu, err);
-	if (rc != 0)
-		return rc;
-
-	ScopedFd sock;
-	rc = connect_endpoint(pu, 5000, nullptr, sock.fd, err);
-	if (rc != 0)
-		return rc;
-
-	std::ostringstream req;
-	req << "GET " << pu.path << " HTTP/1.1\r\n"
-	    << "Host: " << pu.host_header << "\r\n"
-	    << "Accept: application/json\r\n"
-	    << "Connection: close\r\n\r\n";
-	const std::string req_str = req.str();
-	rc = send_all_poll_fd(sock.fd, req_str.data(), req_str.size(), nullptr, err);
-	if (rc != 0)
-		return rc;
-
-	http::HttpResponseHead hdrs;
-	std::string leftover;
-	rc = http::read_http_response_head(sock.fd, leftover, hdrs, 10000, nullptr, err);
-	if (rc != 0)
-		return rc;
-	http_status = hdrs.status_code;
-
-	auto append_body = [&](std::string_view sv) -> bool {
-		if (body.size() + sv.size() > kMaxHttpBodyBytes) {
-			set_err(err, "HTTP response body exceeds size limit");
-			return false;
-		}
-		body.append(sv.data(), sv.size());
-		return true;
-	};
-
-	if (hdrs.chunked) {
-		http::IncrementalChunkDecoder dec;
-		if (!leftover.empty()) {
-			const auto st = dec.feed(leftover, body, kMaxHttpBodyBytes, err);
-			if (st == http::IncrementalChunkDecoder::Status::Error) {
-				if (dec.overflowed()) {
-					set_err(err, "HTTP response body exceeds size limit");
-					return -E2BIG;
-				}
-				return -EPROTO;
-			}
-		}
-		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-		while (!dec.finished()) {
-			if (std::chrono::steady_clock::now() >= deadline) {
-				set_err(err, "timed out reading chunked HTTP body");
-				return -ETIMEDOUT;
-			}
-			struct pollfd pfd{};
-			pfd.fd     = sock.fd;
-			pfd.events = POLLIN;
-			int prc = ::poll(&pfd, 1, 50);
-			if (prc < 0) {
-				if (errno == EINTR)
-					continue;
-				set_err(err, std::string("poll() failed: ") + std::strerror(errno));
-				return -errno;
-			}
-			if (prc == 0)
-				continue;
-			char buf[4096];
-			ssize_t n = ::recv(sock.fd, buf, sizeof(buf), 0);
-			if (n < 0) {
-				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-					continue;
-				set_err(err, std::string("recv() failed: ") + std::strerror(errno));
-				return -errno;
-			}
-			if (n == 0)
-				break;
-			const auto st = dec.feed(std::string_view(buf, static_cast<size_t>(n)),
-			                         body, kMaxHttpBodyBytes, err);
-			if (st == http::IncrementalChunkDecoder::Status::Error) {
-				if (dec.overflowed()) {
-					set_err(err, "HTTP response body exceeds size limit");
-					return -E2BIG;
-				}
-				return -EPROTO;
-			}
-		}
-		return 0;
-	}
-
-	if (!leftover.empty() && !append_body(leftover))
-		return -E2BIG;
-
-	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-	while (!hdrs.has_content_length || body.size() < hdrs.content_length) {
-		if (std::chrono::steady_clock::now() >= deadline) {
-			set_err(err, "timed out reading HTTP response body");
-			return -ETIMEDOUT;
-		}
-		struct pollfd pfd{};
-		pfd.fd     = sock.fd;
-		pfd.events = POLLIN;
-		int prc = ::poll(&pfd, 1, 50);
-		if (prc < 0) {
-			if (errno == EINTR)
-				continue;
-			set_err(err, std::string("poll() failed: ") + std::strerror(errno));
-			return -errno;
-		}
-		if (prc == 0)
-			continue;
-		char buf[4096];
-		ssize_t n = ::recv(sock.fd, buf, sizeof(buf), 0);
-		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-				continue;
-			set_err(err, std::string("recv() failed: ") + std::strerror(errno));
-			return -errno;
-		}
-		if (n == 0)
-			break;
-		if (!append_body(std::string_view(buf, static_cast<size_t>(n))))
-			return -E2BIG;
-	}
-	if (hdrs.has_content_length && body.size() > hdrs.content_length)
-		body.resize(hdrs.content_length);
-	return 0;
+	HttpRequestOptions hopts;
+	hopts.timeout_ms = 15000;
+	hopts.bearer_token =
+		bearer_token.has_value() ? *bearer_token : resolve_chat_api_key(std::string{});
+	HttpResponse resp;
+	const int rc = http_get(url, hopts, resp, err);
+	http_status = resp.status;
+	if (rc == 0)
+		body = std::move(resp.body);
+	return rc;
 }
 
-int http_post_chat_stream(const std::string &url,
-			  const std::string &json_body,
-			  SseStreamParser &parser,
-			  const volatile sig_atomic_t *cancel_flag,
-			  std::string *err)
+int http_post_chat_stream(const std::string &url, const std::string &json_body,
+                          SseStreamParser &parser, const volatile sig_atomic_t *cancel_flag,
+                          std::string *err, const std::optional<std::string> &bearer_token)
 {
-	cinder::HttpEndpoint pu;
-	int rc = cinder::parse_http_endpoint(url, pu, err);
-	if (rc != 0)
-		return rc;
-
-	ScopedFd sock;
-	rc = connect_endpoint(pu, 5000, cancel_flag, sock.fd, err);
-	if (rc != 0)
-		return rc;
-
-	std::ostringstream req;
-	req << "POST " << pu.path << " HTTP/1.1\r\n"
-	    << "Host: " << pu.host_header << "\r\n"
-	    << "Content-Type: application/json\r\n"
-	    << "Accept: text/event-stream\r\n"
-	    << "Content-Length: " << json_body.size() << "\r\n"
-	    << "Connection: close\r\n\r\n";
-	std::string req_str = req.str();
-	req_str.append(json_body);
-
-	rc = send_all_poll_fd(sock.fd, req_str.data(), req_str.size(), cancel_flag, err);
-	if (rc != 0)
-		return rc;
-
-	http::HttpResponseHead hdrs;
-	std::string leftover;
+	HttpRequestOptions hopts;
 	/* Wait indefinitely (-1 = no header timeout, polling cancel_flag) since prompt prefill may take seconds. */
-	rc = http::read_http_response_head(sock.fd, leftover, hdrs, -1, cancel_flag, err);
-	if (rc != 0)
-		return rc;
+	hopts.timeout_ms = -1;
+	hopts.bearer_token =
+		bearer_token.has_value() ? *bearer_token : resolve_chat_api_key(std::string{});
+	hopts.cancel_flag = cancel_flag;
 
-	if (hdrs.status_code < 200 || hdrs.status_code >= 300) {
-		std::string err_body = leftover;
-		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-		while (err_body.size() < 16384u && std::chrono::steady_clock::now() < deadline) {
-			struct pollfd pfd{};
-			pfd.fd     = sock.fd;
-			pfd.events = POLLIN;
-			if (::poll(&pfd, 1, 50) <= 0)
-				break;
-			char buf[2048];
-			ssize_t n = ::recv(sock.fd, buf, sizeof(buf), 0);
-			if (n <= 0)
-				break;
-			err_body.append(buf, static_cast<size_t>(n));
-		}
-		std::string detail = trim_ws(err_body);
-		if (detail.size() > 512u)
-			detail.resize(512u);
-		set_err(err, "server returned HTTP " + std::to_string(hdrs.status_code) +
-				     (detail.empty() ? "" : (": " + detail)));
+	int status = 0;
+	const int rc = http_post_sse(
+		url, json_body, hopts, status,
+		[&](std::string_view ev_data) -> bool { return parser.feed_event(ev_data); }, err);
+	if (!parser.error_message.empty()) {
+		if (err)
+			*err = parser.error_message;
 		return -EPROTO;
 	}
-
-	http::IncrementalChunkDecoder dec;
-	size_t raw_received = 0u;
-
-	auto handle_bytes = [&](std::string_view sv) -> bool {
-		if (hdrs.chunked) {
-			std::string decoded;
-			const auto st = dec.feed(sv, decoded, SIZE_MAX, err);
-			if (!decoded.empty())
-				parser.feed(decoded);
-			if (st == http::IncrementalChunkDecoder::Status::Error) {
-				set_err(err, "malformed chunked SSE stream");
-				return false;
-			}
-			return true;
-		}
-		if (hdrs.has_content_length) {
-			if (raw_received >= hdrs.content_length)
-				return true;
-			size_t take = std::min(sv.size(), hdrs.content_length - raw_received);
-			parser.feed(sv.substr(0u, take));
-			raw_received += take;
-		} else {
-			parser.feed(sv);
-		}
-		return true;
-	};
-
-	if (!leftover.empty() && !handle_bytes(leftover))
-		return -EPROTO;
-
-	while (!parser.done) {
-		if (hdrs.chunked && dec.finished())
-			break;
-		if (!hdrs.chunked && hdrs.has_content_length && raw_received >= hdrs.content_length)
-			break;
-		if (cancel_flag && *cancel_flag) {
-			set_err(err, "stream cancelled");
-			return -ECANCELED;
-		}
-
-		struct pollfd pfd{};
-		pfd.fd     = sock.fd;
-		pfd.events = POLLIN;
-		int prc = ::poll(&pfd, 1, 50);
-		if (prc < 0) {
-			if (errno == EINTR)
-				continue;
-			set_err(err, std::string("poll() failed during stream: ") + std::strerror(errno));
-			return -errno;
-		}
-		if (prc == 0)
-			continue;
-
-		char buf[4096];
-		ssize_t n = ::recv(sock.fd, buf, sizeof(buf), 0);
-		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-				continue;
-			set_err(err, std::string("recv() failed during stream: ") + std::strerror(errno));
-			return -errno;
-		}
-		if (n == 0)
-			break;
-		if (!handle_bytes(std::string_view(buf, static_cast<size_t>(n))))
-			return -EPROTO;
+	if (rc == 0) {
+		parser.done = true;
+		return 0;
 	}
-	return 0;
+	if (rc == -EIO && status != 0)
+		return -EPROTO;
+	return rc;
 }
 
 namespace {
@@ -1355,9 +1016,10 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		~SigintRestorer() { ::sigaction(SIGINT, &prev, nullptr); }
 	} restore_sigint{old_sa};
 
-	ManagedServerGuard server_guard;
+	ManagedServeProcess managed_srv;
 	std::string base_url;
 	std::string model_id = opts.model;
+	std::string api_key;
 
 	if (opts.url.empty()) {
 		/* Managed mode: resolve model, check macrdnad if HIP required, spawn cinder-serve. */
@@ -1387,108 +1049,24 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			}
 		}
 
-		const std::string serve_bin = find_libexec_binary(paths, "cinder-serve");
-		if (::access(serve_bin.c_str(), X_OK) != 0) {
-			std::fprintf(stderr, "cinder chat: cinder-serve executable not found at %s\n",
-				     serve_bin.c_str());
-			return 127;
-		}
+		ManagedServeConfig scfg;
+		scfg.model_path = resolved_model;
+		scfg.extra_args = opts.serve_args;
+		scfg.startup_timeout_sec = opts.startup_timeout;
+		scfg.cancel_flag = &g_chat_cancel;
+		scfg.isolate_process_group = true;
 
-		uint16_t port = 0u;
-		if (pick_ephemeral_loopback_port(port, err) != 0) {
-			std::fprintf(stderr, "cinder chat: failed selecting ephemeral port: %s\n", err.c_str());
-			return 1;
-		}
-
-		std::string log_tmpl = "/tmp/cinder_chat_serve_XXXXXX";
-		std::vector<char> lbuf(log_tmpl.begin(), log_tmpl.end());
-		lbuf.push_back('\0');
-		int log_fd = ::mkstemp(lbuf.data());
-		if (log_fd >= 0)
-			server_guard.log_path = lbuf.data();
-
-		std::vector<std::string> child_args;
-		child_args.push_back(serve_bin);
-		child_args.push_back("--model");
-		child_args.push_back(resolved_model);
-		child_args.push_back("--host");
-		child_args.push_back("127.0.0.1");
-		child_args.push_back("--port");
-		child_args.push_back(std::to_string(port));
-		for (const auto &sa_arg : opts.serve_args)
-			child_args.push_back(sa_arg);
-
-		pid_t pid = ::fork();
-		if (pid < 0) {
-			int e = errno;
-			if (log_fd >= 0)
-				::close(log_fd);
-			std::fprintf(stderr, "cinder chat: fork() failed: %s\n", std::strerror(e));
-			return 1;
-		}
-		if (pid == 0) {
-			/* Place managed cinder-serve in its own process group so Ctrl-C only interrupts chat. */
-			(void)::setpgid(0, 0);
-			int devnull = ::open("/dev/null", O_RDONLY);
-			if (devnull >= 0) {
-				::dup2(devnull, STDIN_FILENO);
-				::close(devnull);
-			}
-			if (log_fd >= 0) {
-				::dup2(log_fd, STDOUT_FILENO);
-				::dup2(log_fd, STDERR_FILENO);
-				::close(log_fd);
-			}
-			export_engine_env_for_child(paths);
-			std::vector<char *> cargv;
-			cargv.reserve(child_args.size() + 1u);
-			for (const auto &s : child_args)
-				cargv.push_back(const_cast<char *>(s.c_str()));
-			cargv.push_back(nullptr);
-			::execv(serve_bin.c_str(), cargv.data());
-			_exit(127);
-		}
-		if (log_fd >= 0)
-			::close(log_fd);
-		(void)::setpgid(pid, pid);
-		server_guard.pid = pid;
-		base_url = "http://127.0.0.1:" + std::to_string(port);
-
-		/* Poll GET /health until HTTP 200 or timeout/exit. */
-		const auto deadline = std::chrono::steady_clock::now() +
-				      std::chrono::seconds(opts.startup_timeout);
-		bool ready = false;
-		while (std::chrono::steady_clock::now() < deadline) {
-			if (g_chat_cancel) {
+		std::string serr;
+		const int src = managed_srv.start(paths, scfg, &serr);
+		if (src != 0) {
+			if (src == -ECANCELED) {
 				std::fprintf(stderr, "cinder chat: interrupted while starting server\n");
 				return 130;
 			}
-			int wst = 0;
-			pid_t w = ::waitpid(pid, &wst, WNOHANG);
-			if (w == pid) {
-				server_guard.pid = -1;
-				std::fprintf(stderr, "cinder chat: cinder-serve exited prematurely\n");
-				std::string tail = server_guard.read_log_tail();
-				if (!tail.empty())
-					std::fprintf(stderr, "%s\n", tail.c_str());
-				return 1;
-			}
-			int status = 0;
-			std::string hbody;
-			if (http_get_json(base_url + "/health", status, hbody, nullptr) == 0 && status == 200) {
-				ready = true;
-				break;
-			}
-			::usleep(100000);
+			std::fprintf(stderr, "cinder chat: %s\n", serr.c_str());
+			return (src == -ENOENT) ? 127 : 1;
 		}
-		if (!ready) {
-			std::fprintf(stderr, "cinder chat: timed out after %us waiting for cinder-serve /health\n",
-				     opts.startup_timeout);
-			std::string tail = server_guard.read_log_tail();
-			if (!tail.empty())
-				std::fprintf(stderr, "%s\n", tail.c_str());
-			return 1;
-		}
+		base_url = managed_srv.base_url();
 	} else {
 		/* Attach mode: connect to existing server and auto-discover model if omitted. */
 		if (cinder::normalize_http_base_url(opts.url, base_url, &err) != 0) {
@@ -1496,10 +1074,17 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			             opts.url.c_str(), err.c_str());
 			return 1;
 		}
+		api_key = resolve_chat_api_key(opts.api_key);
+		if (!http::is_valid_api_key(api_key)) {
+			std::fprintf(stderr, "cinder chat: API key contains invalid control or "
+			                     "whitespace character\n");
+			return 2;
+		}
 		if (model_id.empty()) {
 			int status = 0;
 			std::string mbody;
-			if (http_get_json(base_url + "/v1/models", status, mbody, &err) != 0) {
+			if (http_get_json(base_url + "/v1/models", status, mbody, &err, api_key) !=
+			    0) {
 				std::fprintf(stderr, "cinder chat: failed querying %s/v1/models: %s\n",
 					     base_url.c_str(), err.c_str());
 				return 1;
@@ -1573,7 +1158,8 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 
 		g_chat_cancel = 0;
 		const auto turn_start = std::chrono::steady_clock::now();
-		int rc = http_post_chat_stream(completions_url, req_json, parser, &g_chat_cancel, &err);
+		int rc = http_post_chat_stream(completions_url, req_json, parser, &g_chat_cancel,
+		                               &err, api_key);
 		const auto turn_end = std::chrono::steady_clock::now();
 		if (in_thinking) {
 			if (stdout_is_tty)
@@ -1709,7 +1295,8 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 
 		g_chat_cancel = 0;
 		const auto turn_start = std::chrono::steady_clock::now();
-		int rc = http_post_chat_stream(completions_url, req_json, parser, &g_chat_cancel, &err);
+		int rc = http_post_chat_stream(completions_url, req_json, parser, &g_chat_cancel,
+		                               &err, api_key);
 		const auto turn_end = std::chrono::steady_clock::now();
 		if (in_thinking) {
 			if (stdout_is_tty)

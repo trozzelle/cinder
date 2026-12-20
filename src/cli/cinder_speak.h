@@ -15,6 +15,8 @@
 #include "json.h"
 #include "tts_config.h"
 
+#include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -69,6 +71,11 @@ std::vector<std::string> build_speak_infer_args(const SpeakCliOptions &opts,
                                                 const std::string &resolved_model,
                                                 const std::string &resolved_snac_model = {},
                                                 const std::string &stdin_text = {});
+
+/* Write `len` bytes to `fd`, retrying on EINTR unless `cancel_flag` is set.
+ * Returns 0 on success, -ECANCELED on cancellation, or negated errno on error. */
+int write_all_fd(int fd, const void *buf, size_t len,
+                 const volatile sig_atomic_t *cancel_flag = nullptr);
 
 int cmd_speak(const InstallPaths &paths, const std::vector<std::string> &args);
 

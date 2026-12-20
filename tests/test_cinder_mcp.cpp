@@ -8,6 +8,8 @@
 
 #include "cli/cinder_mcp.h"
 #include "cli/cinder_mcp_protocol.h"
+#include "cli/cinder_speak.h"
+#include "cli/cinder_transcribe.h"
 #include "gguf.h"
 #include "json.h"
 
@@ -2447,6 +2449,304 @@ void test_cmd_mcp_process()
 	std::printf("[PASS] test_cmd_mcp_process\n");
 }
 
+void test_transcribe_and_speak_stream_framing()
+{
+	TempDir td;
+	const std::string wav_path = td.path + "/clip.wav";
+	std::string wav(44u + 320u, '\0');
+	std::memcpy(wav.data(), "RIFF", 4u);
+	std::memcpy(wav.data() + 8u, "WAVEfmt ", 8u);
+	write_file(wav_path, wav);
+
+	auto run_oneshot = [&](const std::string &raw_resp,
+	                       const std::function<int(const std::string &url)> &fn) -> int {
+		int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(sfd >= 0);
+		int one = 1;
+		(void)::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		assert(::bind(sfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+		assert(::listen(sfd, 4) == 0);
+		socklen_t alen = sizeof(addr);
+		assert(::getsockname(sfd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0);
+		const uint16_t port = ntohs(addr.sin_port);
+		std::thread th([sfd, raw_resp]() {
+			const int cfd = ::accept(sfd, nullptr, nullptr);
+			::close(sfd);
+			if (cfd < 0)
+				return;
+			char buf[4096];
+			std::string req;
+			size_t hdr_end = std::string::npos;
+			size_t cl = 0u;
+			while (true) {
+				const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				req.append(buf, static_cast<size_t>(n));
+				if (hdr_end == std::string::npos) {
+					hdr_end = req.find("\r\n\r\n");
+					if (hdr_end != std::string::npos) {
+						const size_t pos = req.find("Content-Length:");
+						if (pos != std::string::npos && pos < hdr_end) {
+							cl = static_cast<size_t>(std::strtoull(
+								req.c_str() + pos + 15u, nullptr,
+								10));
+						}
+					}
+				}
+				if (hdr_end != std::string::npos && req.size() >= hdr_end + 4u + cl)
+					break;
+			}
+			size_t off = 0u;
+			while (off < raw_resp.size()) {
+				const ssize_t w = ::send(cfd, raw_resp.data() + off,
+				                         raw_resp.size() - off, 0);
+				if (w <= 0)
+					break;
+				off += static_cast<size_t>(w);
+			}
+			::close(cfd);
+		});
+		const int rc = fn("http://127.0.0.1:" + std::to_string(port));
+		th.join();
+		return rc;
+	};
+
+	auto mk_chunk = [](const std::string &s) {
+		char hx[32];
+		std::snprintf(hx, sizeof(hx), "%zx\r\n", s.size());
+		return std::string(hx) + s + "\r\n";
+	};
+
+	const std::string ev_delta =
+		"event: transcript.text.delta\n"
+		"data: {\"type\":\"transcript.text.delta\",\"delta\":\"hello\"}\n\n";
+	const std::string ev_done =
+		"event: transcript.text.done\n"
+		"data: {\"type\":\"transcript.text.done\",\"text\":\"hello\"}\n\n";
+	const std::string ev_extra =
+		"event: transcript.text.delta\n"
+		"data: {\"type\":\"transcript.text.delta\",\"delta\":\"EXTRA\"}\n\n";
+
+	/* 1. transcript.text.done followed by truncated chunked (no 0\r\n\r\n) -> failure (1). */
+	{
+		const std::string resp =
+			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+			"Transfer-Encoding: chunked\r\n\r\n" +
+			mk_chunk(ev_delta + ev_done); /* missing 0\r\n\r\n */
+		const std::string out_p = td.path + "/trunc_ck.txt";
+		const int rc = run_oneshot(resp, [&](const std::string &url) {
+			return cmd_transcribe(InstallPaths{}, {wav_path, "--server", url,
+			                                       "--stream", "--output", out_p});
+		});
+		assert(rc == 1);
+	}
+
+	/* 2. transcript.text.done followed by truncated Content-Length -> failure (1). */
+	{
+		const std::string sse = ev_delta + ev_done;
+		const std::string resp =
+			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+			"Content-Length: " +
+			std::to_string(sse.size() + 32u) + "\r\nConnection: close\r\n\r\n" + sse;
+		const std::string out_p = td.path + "/trunc_cl.txt";
+		const int rc = run_oneshot(resp, [&](const std::string &url) {
+			return cmd_transcribe(InstallPaths{}, {wav_path, "--server", url,
+			                                       "--stream", "--output", out_p});
+		});
+		assert(rc == 1);
+	}
+
+	/* 3. Unterminated transcript.text.done on truncated framing -> failure (1). */
+	{
+		const std::string sse_no_blank =
+			ev_delta + "event: transcript.text.done\n"
+				   "data: {\"type\":\"transcript.text.done\",\"text\":\"hello\"}";
+		const std::string resp =
+			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+			"Transfer-Encoding: chunked\r\n\r\n" +
+			mk_chunk(sse_no_blank);
+		const std::string out_p = td.path + "/unterm_trunc.txt";
+		const int rc = run_oneshot(resp, [&](const std::string &url) {
+			return cmd_transcribe(InstallPaths{}, {wav_path, "--server", url,
+			                                       "--stream", "--output", out_p});
+		});
+		assert(rc == 1);
+	}
+
+	/* 4. Valid transcript.text.done + trailing event + 0\r\n\r\n -> success (0) and trailing event ignored. */
+	{
+		const std::string resp =
+			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+			"Transfer-Encoding: chunked\r\n\r\n" +
+			mk_chunk(ev_delta + ev_done + ev_extra) + "0\r\n\r\n";
+		const std::string out_p = td.path + "/valid_done.txt";
+		const int rc = run_oneshot(resp, [&](const std::string &url) {
+			return cmd_transcribe(InstallPaths{}, {wav_path, "--server", url,
+			                                       "--stream", "--output", out_p});
+		});
+		assert(rc == 0);
+		std::ifstream ifs(out_p, std::ios::binary);
+		std::string txt((std::istreambuf_iterator<char>(ifs)),
+		                std::istreambuf_iterator<char>());
+		assert(txt == "hello\n");
+	}
+
+	/* 5. cmd_speak rejects oversized declared Content-Length (> 256 MiB) before creating output file. */
+	{
+		const std::string out_wav = td.path + "/oversized_speak.wav";
+		const std::string resp =
+			"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"
+			"Content-Length: 268435457\r\nConnection: close\r\n\r\nRIFF";
+		const int rc = run_oneshot(resp, [&](const std::string &url) {
+			return cmd_speak(InstallPaths{},
+			                 {"hello", "--server", url, "--output", out_wav});
+		});
+		assert(rc == 1);
+		assert(::access(out_wav.c_str(), F_OK) != 0);
+	}
+
+	/* 6. cmd_transcribe --stream still rejects > 64 MiB Content-Length non-SSE JSON upfront. */
+	{
+		const std::string out_txt = td.path + "/oversized_transcribe.txt";
+		const std::string resp =
+			"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+			"Content-Length: 67108865\r\nConnection: close\r\n\r\n{\"text\":";
+		const int rc = run_oneshot(resp, [&](const std::string &url) {
+			return cmd_transcribe(InstallPaths{}, {wav_path, "--server", url,
+			                                       "--stream", "--output", out_txt});
+		});
+		assert(rc == 1);
+		assert(::access(out_txt.c_str(), F_OK) != 0);
+	}
+
+	std::printf("[PASS] test_transcribe_and_speak_stream_framing\n");
+}
+
+volatile sig_atomic_t g_test_speak_eintr_cancel = 0;
+
+void on_test_speak_sigusr1(int /*sig*/)
+{
+	g_test_speak_eintr_cancel = 1;
+}
+
+void on_test_speak_sigusr1_noop(int /*sig*/) {}
+
+void test_speak_write_all_fd_eintr_cancel()
+{
+	struct SigGuard {
+		struct sigaction prev{};
+		explicit SigGuard(void (*handler)(int))
+		{
+			struct sigaction sa{};
+			sa.sa_handler = handler;
+			sigemptyset(&sa.sa_mask);
+			sa.sa_flags = 0; /* no SA_RESTART so ::write returns EINTR */
+			assert(::sigaction(SIGUSR1, &sa, &prev) == 0);
+		}
+		~SigGuard()
+		{
+			(void)::sigaction(SIGUSR1, &prev, nullptr);
+		}
+	};
+
+	auto prefill_pipe = [](int write_fd) -> size_t {
+		const int fl = ::fcntl(write_fd, F_GETFL, 0);
+		assert(fl >= 0);
+		assert(::fcntl(write_fd, F_SETFL, fl | O_NONBLOCK) == 0);
+		char fill[4096];
+		std::memset(fill, 'p', sizeof(fill));
+		size_t filled = 0u;
+		for (;;) {
+			const ssize_t w = ::write(write_fd, fill, sizeof(fill));
+			if (w > 0) {
+				filled += static_cast<size_t>(w);
+				continue;
+			}
+			assert(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+			break;
+		}
+		assert(::fcntl(write_fd, F_SETFL, fl) == 0);
+		return filled;
+	};
+
+	/* 1. EINTR on a full pipe with cancel_flag set returns -ECANCELED immediately. */
+	{
+		int fds[2]{-1, -1};
+		assert(::pipe(fds) == 0);
+		(void)prefill_pipe(fds[1]);
+		g_test_speak_eintr_cancel = 0;
+		SigGuard sg(on_test_speak_sigusr1);
+
+		const std::string payload(64u, 'a');
+		const pthread_t writer_tid = ::pthread_self();
+		std::atomic<bool> writer_done{false};
+		std::atomic<int> read_fd{fds[0]};
+		std::thread killer([&]() {
+			::usleep(30000);
+			(void)::pthread_kill(writer_tid, SIGUSR1);
+			/* Bounded escape: close read end if signal somehow raced before write(). */
+			for (int i = 0; i < 100 && !writer_done.load(); ++i)
+				::usleep(10000);
+			if (!writer_done.load()) {
+				const int fd = read_fd.exchange(-1);
+				if (fd >= 0)
+					::close(fd);
+			}
+		});
+		const int rc = cinder::cli::write_all_fd(fds[1], payload.data(), payload.size(),
+		                                         &g_test_speak_eintr_cancel);
+		writer_done.store(true);
+		killer.join();
+		const int rem_rfd = read_fd.exchange(-1);
+		if (rem_rfd >= 0)
+			::close(rem_rfd);
+		::close(fds[1]);
+		assert(rc == -ECANCELED);
+		assert(g_test_speak_eintr_cancel == 1);
+	}
+
+	/* 2. EINTR on a full pipe with cancel_flag == 0 retries and completes once reader drains. */
+	{
+		int fds[2]{-1, -1};
+		assert(::pipe(fds) == 0);
+		const size_t prefilled = prefill_pipe(fds[1]);
+		volatile sig_atomic_t cancel_zero = 0;
+		SigGuard sg(on_test_speak_sigusr1_noop);
+
+		const std::string payload(64u * 1024u, 'b');
+		const pthread_t writer_tid = ::pthread_self();
+		std::string drained;
+		std::thread drainer([&]() {
+			::usleep(20000);
+			(void)::pthread_kill(writer_tid, SIGUSR1);
+			::usleep(10000);
+			char buf[8192];
+			for (;;) {
+				const ssize_t r = ::read(fds[0], buf, sizeof(buf));
+				if (r < 0 && errno == EINTR)
+					continue;
+				if (r <= 0)
+					break;
+				drained.append(buf, static_cast<size_t>(r));
+			}
+		});
+		const int rc = cinder::cli::write_all_fd(fds[1], payload.data(), payload.size(),
+		                                         &cancel_zero);
+		::close(fds[1]);
+		drainer.join();
+		::close(fds[0]);
+		assert(rc == 0);
+		assert(drained.size() == prefilled + payload.size());
+		assert(drained.substr(prefilled) == payload);
+	}
+
+	std::printf("[PASS] test_speak_write_all_fd_eintr_cancel\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2469,6 +2769,8 @@ int main()
 	test_api_key_never_echoed();
 	test_e2e_tcp_and_unix();
 	test_cmd_mcp_process();
+	test_transcribe_and_speak_stream_framing();
+	test_speak_write_all_fd_eintr_cancel();
 	std::printf("All cinder mcp tests passed\n");
 	return 0;
 }
