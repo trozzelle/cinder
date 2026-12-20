@@ -122,7 +122,9 @@ PYEOF
 
 (cd /tmp && "$TMP_PREFIX/libexec/cinder/cinder-infer" --help >/dev/null) || fail "staged cinder-infer --help failed from /tmp"
 (cd /tmp && "$TMP_PREFIX/libexec/cinder/cinder-serve" --help >/dev/null) || fail "staged cinder-serve --help failed from /tmp"
-(cd /tmp && "$TMP_PREFIX/bin/cinder" top --help >/dev/null) || fail "staged cinder top --help failed from /tmp"
+top_help_out="$(cd /tmp && "$TMP_PREFIX/bin/cinder" top --help)"
+grep -qF "USAGE:" <<<"$top_help_out" || fail "staged cinder top --help missing USAGE: header"
+grep -qF "cinder top [OPTIONS]" <<<"$top_help_out" || fail "staged cinder top --help missing usage line"
 (cd /tmp && "$TMP_PREFIX/bin/cinder" top --once --hardware-only >/dev/null) || fail "staged cinder top --once --hardware-only failed from /tmp"
 
 # 6. Verify release archive generation (--dist-dir --stage-existing)
@@ -187,7 +189,7 @@ grep -q 'license "MIT"' "$RENDERED_FORMULA" || fail "rendered formula missing MI
 grep -q 'cinder doctor --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder doctor --help smoke test"
 grep -q 'cinder-infer --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder-infer --help smoke test"
 grep -q 'cinder-serve --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder-serve --help smoke test"
-grep -q 'cinder top --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder top --help smoke test"
+grep -qF 'assert_match "USAGE:", shell_output("#{bin}/cinder top --help")' "$RENDERED_FORMULA" || fail "rendered formula missing cinder top --help smoke test"
 
 if command -v ruby >/dev/null 2>&1; then
   ruby -c "$RENDERED_FORMULA" >/dev/null || fail "rendered formula failed ruby -c"
@@ -220,7 +222,9 @@ rel_json="$(cd /tmp && "$REL_BIN/cinder" version --json)"
 grep -q '"build_id"' <<<"$rel_json" || fail "installed release binary version --json missing build_id: $rel_json"
 (cd /tmp && "$REL_PREFIX/libexec/cinder/cinder-infer" --help >/dev/null) || fail "release-installed cinder-infer --help failed"
 (cd /tmp && "$REL_PREFIX/libexec/cinder/cinder-serve" --help >/dev/null) || fail "release-installed cinder-serve --help failed"
-(cd /tmp && "$REL_BIN/cinder" top --help >/dev/null) || fail "release-installed cinder top --help failed"
+rel_top_help="$(cd /tmp && "$REL_BIN/cinder" top --help)"
+grep -qF "USAGE:" <<<"$rel_top_help" || fail "release-installed cinder top --help missing USAGE: header"
+grep -qF "cinder top [OPTIONS]" <<<"$rel_top_help" || fail "release-installed cinder top --help missing usage line"
 CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
   sh "$RENDERED_INSTALL" --no-deps --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
 [[ -x "$REL_PREFIX/bin/cinder" ]] || fail "in-place upgrade lost bin/cinder"

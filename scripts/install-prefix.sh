@@ -212,9 +212,7 @@ if [[ -x "$ROOT/build/cinder-serve" ]]; then
   stage_exec core "$ROOT/build/cinder-serve" "libexec/cinder/cinder-serve"
   rewrite_engine_rpaths "$PREFIX/libexec/cinder/cinder-serve"
 fi
-if [[ -x "$ROOT/build/cinder-tui" ]]; then
-  stage_exec core "$ROOT/build/cinder-tui" "libexec/cinder/cinder-tui"
-fi
+stage_exec core "$ROOT/build/cinder-tui" "libexec/cinder/cinder-tui"
 if [[ -f "$ROOT/tools/cinder_dock_agent.py" ]]; then
   stage_exec core "$ROOT/tools/cinder_dock_agent.py" "libexec/cinder/cinder_dock_agent.py"
 fi
