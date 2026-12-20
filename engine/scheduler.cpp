@@ -2345,6 +2345,50 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 		if (!ls_plan.fits) {
+			if (opts_.first_gpu == GpuChoice::Metal ||
+			    opts_.second_gpu == GpuChoice::Metal) {
+				const uint32_t ref_split =
+					(opts_.split_layer > 0u &&
+				         opts_.split_layer < cfg_.n_layers)
+						? opts_.split_layer
+						: ((opts_.first_gpu == GpuChoice::Metal &&
+				                    opts_.second_gpu != GpuChoice::Metal)
+				                           ? 1u
+				                           : (cfg_.n_layers > 1u
+				                                      ? cfg_.n_layers - 1u
+				                                      : 1u));
+				MetalSideSpec pri_ref = full_model_side(
+					*store_, cfg_, effective_slots_, 0u, opts_.kv_pool_tokens);
+				pri_ref.layer_end = ref_split;
+				pri_ref.has_head = false;
+				MetalSideSpec sec_ref = pri_ref;
+				sec_ref.layer_start = ref_split;
+				sec_ref.layer_end = cfg_.n_layers;
+				sec_ref.has_embed = false;
+				sec_ref.has_head = true;
+				uint64_t min_metal_est = 0u;
+				uint64_t metal_budget = 0u;
+				if (opts_.first_gpu == GpuChoice::Metal) {
+					min_metal_est += estimate_metal_side_bytes(opts_, pri_ref);
+					metal_budget = std::max(
+						metal_budget,
+						metal_budget_bytes_for(opts_, opts_.first_gpu,
+					                               primary_.get()));
+				}
+				if (opts_.second_gpu == GpuChoice::Metal) {
+					min_metal_est += estimate_metal_side_bytes(opts_, sec_ref);
+					metal_budget = std::max(
+						metal_budget,
+						metal_budget_bytes_for(opts_, opts_.second_gpu,
+					                               secondary_.get()));
+				}
+				if (check_metal_working_set_preflight(
+					    min_metal_est, metal_budget, opts_.mode, ref_split,
+					    opts_.expert_ratio, err) != 0) {
+					shutdown();
+					return -ENOMEM;
+				}
+			}
 			set_err(err, ls_plan.reason);
 			shutdown();
 			return -ENOMEM;
