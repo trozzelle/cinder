@@ -1620,6 +1620,29 @@ bool try_expert_split_cached(const ModelFootprint &fp, const HardwareProfile &hw
 			plan_slots = s_second;
 		}
 
+		/* On a shared device (Metal+Metal / HIP+HIP) with automatic cache slots, clamp
+		 * the scalar cap against combined non-expert + expert residency so the two
+		 * independent per-side slot solves do not overshoot the shared budget. */
+		if (same_dev && req_first.moe_cache_slots == 0u && per_slot > 0u) {
+			const uint64_t combined_fixed = first_min_non_exp + second_fixed;
+			if (combined_fixed >= avail_first)
+				return false;
+			const uint64_t combined_max_res = (avail_first - combined_fixed) / per_slot;
+			const uint32_t small_exps = std::min(first_exps, sec_exps);
+			const uint32_t large_exps = std::max(first_exps, sec_exps);
+			if (combined_max_res < static_cast<uint64_t>(small_exps) + large_exps) {
+				const uint64_t s_comb64 = (combined_max_res >= 2ull * small_exps)
+				                                  ? (combined_max_res - small_exps)
+				                                  : (combined_max_res / 2ull);
+				const uint32_t s_comb = static_cast<uint32_t>(
+					std::min<uint64_t>(s_comb64, large_exps));
+				if (s_comb == 0u)
+					return false;
+				plan_slots =
+					(plan_slots == 0u) ? s_comb : std::min(plan_slots, s_comb);
+			}
+		}
+
 		const bool first_cached =
 			first_can_cache && (plan_slots > 0u && plan_slots < first_exps);
 		const bool second_cached =

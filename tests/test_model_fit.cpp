@@ -3289,6 +3289,19 @@ void test_replicated_latent_moe_expert_split_and_sym_layer_cap()
 		assert(p_cpu_worker.fits && p_cpu_worker.moe_cache_enabled);
 		/* Metal only holds primary (4 cached experts); CPU slice holds all 8 uncached experts. */
 		assert(p_cpu_worker.moe_cache_vram_bytes == 12ull * kGiB);
+
+		/* Shared-device (Metal+Metal) automatic cache sizing with pinned 1/16 worker ratio
+		 * under a 16 GB budget clamps the scalar auto cap against combined residency
+		 * (8 primary + 1 worker <= 16 GB) rather than rejecting after an oversized 10-slot
+		 * primary-only solve. */
+		FitRequest es_same_auto = es_same_dev;
+		es_same_auto.moe_cache_slots = 0u;
+		es_same_auto.expert_ratio = 1.0f / 16.0f;
+		es_same_auto.metal_vram_budget_gb = 16.0f;
+		const FitPlan p_same_auto = plan_model_fit(moe_tight, hw, es_same_auto);
+		assert(p_same_auto.fits && p_same_auto.chosen_mode == FitExecMode::ExpertSplit);
+		assert(p_same_auto.moe_cache_enabled && p_same_auto.moe_cache_slots >= 8u);
+		assert(p_same_auto.metal_bytes <= p_same_auto.metal_budget_bytes);
 	}
 
 	std::printf("  [PASS] replicated latent ExpertSplit, symmetric LayerSplit buffer cap, "
