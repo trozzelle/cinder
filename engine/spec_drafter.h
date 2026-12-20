@@ -50,6 +50,26 @@ struct SidecarDraftResult {
 /*
  * Narrow target-trunk seam supplying target embedding, lm_head, and tap-staging
  * descriptors/handles to standalone SidecarMetalHost and SidecarHipHost adapters.
+ *
+ * Lifetime, borrowing, synchronization, and tap-stage invalidation rules:
+ *   - Per-operation borrowing: every pointer in SidecarTargetBridge is a non-owning
+ *     borrowed view into the target ComputeBackend valid ONLY for a single
+ *     SidecarDrafterHost call (load, propose, commit_taps, rollback_kv, reset_state).
+ *     Adapters must never retain or cache bridge pointers across target load_model(),
+ *     reset_state(), set_hidden_tap_layers(), run_layer_range_slot(), or backend
+ *     destruction. Target embed_tokens_weight and lm_head_weight remain backend-owned
+ *     and immutable post-load_model(); adapters must only read them.
+ *   - Synchronization: callers must ensure target bind_thread() is active on the calling
+ *     thread before sidecar operations. tap_stage_view is written by target
+ *     run_layer_range_slot() and read by commit_taps() on the shared device queue/stream
+ *     (or after target sync() before host-visible inspection or buffer reallocation).
+ *   - Tap-stage invalidation: tap_stage_view, tap_stage_rows, and tap_stage_pos reflect
+ *     only the immediately preceding slot-0 run_layer_range_slot() call that covered all
+ *     armed tap layers. tap_stage_rows is cleared to 0 (invalidating uncommitted staged
+ *     taps) on any subsequent run_layer_range_slot() (including batched, non-slot-0, or
+ *     partial-layer calls), set_hidden_tap_layers(), commit_taps() (even when
+ *     n_accepted == 0), rollback_kv(), reset_state(), load(), or target reset/reload.
+ *     commit_taps() must reject n_accepted > tap_stage_rows with -EINVAL.
  */
 struct SidecarTargetBridge {
 	const ModelConfig *target_cfg = nullptr;

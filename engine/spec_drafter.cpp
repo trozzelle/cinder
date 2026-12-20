@@ -583,9 +583,14 @@ public:
 			return -EINVAL;
 		}
 		const uint32_t accepted_len = ctx.commit_idx + 1u;
-		int rc = draft_->bind_thread();
-		if (rc == 0) {
-			if (ctx.commit_idx == ctx.K) {
+		if (ctx.commit_idx == ctx.K) {
+			if (!ctx.verify_tokens) {
+				if (err)
+					*err = "verify_tokens is null";
+				return -EINVAL;
+			}
+			int rc = draft_->bind_thread();
+			if (rc == 0) {
 				if (ctx.K > 0u && ctx.draft_zero_replay)
 					rc = draft_->commit_recurrent_slot(ctx.K - 1u);
 				const int32_t last_d = ctx.verify_tokens[ctx.K];
@@ -601,17 +606,24 @@ public:
 					rc = draft_->commit_recurrent_slot(0u);
 				if (rc == 0)
 					rc = draft_->sync();
-			} else if (ctx.draft_zero_replay) {
-				rc = draft_->commit_recurrent_slot(ctx.commit_idx);
-			} else if (accepted_len < ctx.K && ctx.draft_has_recurrent) {
-				return sync_recurrent_after_verify(*draft_, *draft_cfg_,
-				                                   ctx.verify_tokens, accepted_len,
-				                                   ctx.slot_pos, err);
 			}
+			if (rc != 0 && err)
+				*err = "speculative draft state sync failed";
+			return rc;
 		}
-		if (rc != 0 && err)
-			*err = "speculative draft state sync failed";
-		return rc;
+		if (ctx.draft_zero_replay) {
+			int rc = draft_->bind_thread();
+			if (rc == 0)
+				rc = draft_->commit_recurrent_slot(ctx.commit_idx);
+			if (rc != 0 && err)
+				*err = "speculative draft state sync failed";
+			return rc;
+		}
+		if (accepted_len < ctx.K && ctx.draft_has_recurrent) {
+			return sync_recurrent_after_verify(*draft_, *draft_cfg_, ctx.verify_tokens,
+			                                   accepted_len, ctx.slot_pos, err);
+		}
+		return 0;
 	}
 
 	void truncate_kv_on_reject(uint32_t keep_blks) override

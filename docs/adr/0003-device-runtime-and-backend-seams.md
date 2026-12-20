@@ -71,5 +71,6 @@ This ADR defines the binding contract for shared GPU runtime plumbing and for sh
 3. **No divergent GGML variant index tables:** Single `kGgmlTypeCount` / `ggml_type_index` definition in `engine/quant_format.h`; zero duplicate `ggml_type_index(` definitions or legacy `ggml_variant(` references elsewhere in `engine/`.
 4. **Zero-GPU transitive include isolation:** `engine/model_fit.{h,cpp}`, `engine/engine_{options,config}.h`, `engine/cli_options.h`, `engine/model_memory_geometry.{h,cpp}`, `engine/scope_capture.{h,cpp}`, and `engine/snapshot_disk_codec.{h,cpp}` never transitively include GPU runtime, backend, or scheduler headers.
 5. **No drafter-specific virtuals on `ComputeBackend`:** Zero `dflash2` or `eagle3` method declarations in `engine/backend.h`.
+6. **Single-entry `SpecDrafter` contract:** Zero legacy `propose_slot0(` or `commit_slot0(` entry points in `engine/spec_drafter.h`; `propose_slot0_round()` and `commit_slot0_round()` remain the sole round entry points.
 
 Any intentional change to these seams MUST update this ADR and `scripts/check-runtime-seams.sh` in the same PR.

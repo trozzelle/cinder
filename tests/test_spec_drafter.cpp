@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -148,8 +149,10 @@ public:
 	uint32_t mtp_calls = 0u;
 	uint32_t last_mtp_pos = 0u;
 	uint32_t last_mtp_tokens = 0u;
+	uint32_t bind_calls = 0u;
 	bool rec_snapshotted = false;
 	uint32_t rec_committed_slot = 999u;
+	std::vector<uint32_t> rec_committed_slots;
 	bool rec_rolled_back = false;
 	uint32_t truncated_keep_blks = 999u;
 	std::vector<int32_t> replayed_tokens;
@@ -159,6 +162,24 @@ public:
 	uint32_t layer_calls = 0u;
 	uint32_t last_layer_pos = 0u;
 	uint32_t last_layer_n_tokens = 0u;
+	int fail_bind_rc = 0;
+	int fail_rollback_rc = 0;
+	int fail_ple_rc = 0;
+	int fail_embed_rc = 0;
+	int fail_layer_rc = 0;
+	int fail_sync_rc = 0;
+	int fail_commit_slot_rc = 0;
+
+	int bind_thread() override
+	{
+		bind_calls++;
+		return fail_bind_rc;
+	}
+
+	int sync() override
+	{
+		return fail_sync_rc;
+	}
 
 	int run_mtp_step(const int32_t *, uint32_t pos, uint32_t n_tokens, macrdna_metal_buf_t *,
 	                 size_t h_offset, bool, float *logits_out) override
@@ -184,6 +205,8 @@ public:
 	int set_ple_tokens_slot(uint32_t, const int32_t *token_ids, uint32_t pos,
 	                        uint32_t n_tokens) override
 	{
+		if (fail_ple_rc != 0)
+			return fail_ple_rc;
 		last_ple_pos = pos;
 		if (token_ids && n_tokens > 0u)
 			ple_tokens.assign(token_ids, token_ids + n_tokens);
@@ -194,6 +217,8 @@ public:
 
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
 	{
+		if (fail_embed_rc != 0)
+			return fail_embed_rc;
 		replayed_tokens.assign(token_ids, token_ids + n_tokens);
 		return 0;
 	}
@@ -201,6 +226,8 @@ public:
 	int run_layer_range_slot(uint32_t, uint32_t, uint32_t, uint32_t pos,
 	                         uint32_t n_tokens) override
 	{
+		if (fail_layer_rc != 0)
+			return fail_layer_rc;
 		layer_calls++;
 		last_layer_pos = pos;
 		last_layer_n_tokens = n_tokens;
@@ -226,11 +253,16 @@ public:
 	}
 	int commit_recurrent_slot(uint32_t slot) override
 	{
+		if (fail_commit_slot_rc != 0)
+			return fail_commit_slot_rc;
 		rec_committed_slot = slot;
+		rec_committed_slots.push_back(slot);
 		return 0;
 	}
 	int rollback_recurrent_state() override
 	{
+		if (fail_rollback_rc != 0)
+			return fail_rollback_rc;
 		rec_rolled_back = true;
 		return 0;
 	}
@@ -723,20 +755,35 @@ void test_mtp_external_and_adaptive()
 	              eout.tokens == std::vector<int32_t>({2, 3, 4}) && !draft.rec_snapshotted &&
 	              draft.layer_calls == 3u,
 	      "Pure-attention External propose_slot0_round generates K=3 drafts");
-	const int32_t ext_all_acc[] = {2, 3, 4, 9};
+	/* Scheduler verification array layout: [anchor, draft_1, ..., draft_K]. */
+	const int32_t ext_verify_attn[] = {1, 2, 3, 4};
 	draft.replayed_tokens.clear();
+	draft.bind_calls = 0u;
 	cinder::SpecCommitContext ecctx{};
-	ecctx.verify_tokens = ext_all_acc;
+	ecctx.verify_tokens = ext_verify_attn;
 	ecctx.K = 3u;
 	ecctx.commit_idx = 3u;
 	ecctx.slot_pos = 10u;
 	ecctx.draft_has_recurrent = false;
 	cinder::SpecCommitOutcome ecout{};
 	CHECK(ext->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
-	              draft.replayed_tokens == std::vector<int32_t>({9}) &&
+	              draft.bind_calls == 1u &&
+	              draft.replayed_tokens == std::vector<int32_t>({4}) &&
 	              draft.last_layer_pos == 13u && draft.last_layer_n_tokens == 1u,
-	      "Pure-attention External full-accept commit_slot0_round forwards final token at pos "
+	      "Pure-attention External full-accept commit_slot0_round forwards draft_K at pos "
 	      "+ K");
+
+	/* accepted_len == K (commit_idx == K - 1, e.g. done on final draft) is a non-replay no-op. */
+	draft.replayed_tokens.clear();
+	draft.rec_rolled_back = false;
+	draft.rec_committed_slots.clear();
+	draft.bind_calls = 0u;
+	ecctx.commit_idx = 2u;
+	ecctx.draft_has_recurrent = false;
+	CHECK(ext->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
+	              draft.replayed_tokens.empty() && draft.rec_committed_slots.empty() &&
+	              draft.bind_calls == 0u,
+	      "Pure-attention External accepted_len==K commit_slot0_round skips forward/rollback");
 
 	/* Recurrent External prepare_round_state + propose_slot0_round -> partial commit_slot0_round rollback+replay. */
 	cinder::ModelConfig rec_cfg{};
@@ -750,42 +797,87 @@ void test_mtp_external_and_adaptive()
 	draft.rec_snapshotted = false;
 	draft.rec_rolled_back = false;
 	draft.replayed_tokens.clear();
+	ectx.anchor_token = 1;
 	ectx.pos = 20u;
 	CHECK(ext_rec->prepare_round_state(false, true) == 0 && draft.rec_snapshotted,
 	      "Recurrent External prepare_round_state snapshots pre-draft recurrent state");
 	CHECK(ext_rec->propose_slot0_round(ectx, eout) == 0 &&
 	              eout.tokens == std::vector<int32_t>({5, 6, 7}),
 	      "Recurrent External propose_slot0_round generates K=3 drafts");
-	const int32_t ext_partial[] = {5, 12};
-	ecctx.verify_tokens = ext_partial;
+	const int32_t ext_verify_rec[] = {1, 5, 6, 7};
+	draft.bind_calls = 0u;
+	ecctx.verify_tokens = ext_verify_rec;
 	ecctx.K = 3u;
-	ecctx.commit_idx = 1u;
+	ecctx.commit_idx = 1u; /* accepted_len == 2: [anchor=1, draft_1=5] */
 	ecctx.slot_pos = 20u;
 	ecctx.draft_has_recurrent = true;
 	CHECK(ext_rec->commit_slot0_round(ecctx, ecout) == 0 && draft.rec_rolled_back &&
-	              draft.replayed_tokens == std::vector<int32_t>({5, 12}) &&
+	              draft.bind_calls == 1u &&
+	              draft.replayed_tokens == std::vector<int32_t>({1, 5}) &&
 	              draft.last_layer_pos == 20u && draft.last_layer_n_tokens == 2u,
-	      "Recurrent External partial commit_slot0_round rolls back and replays accepted_len "
-	      "tokens");
+	      "Recurrent External partial commit_slot0_round binds once, rolls back, and replays "
+	      "accepted_len tokens");
+
+	/* Recurrent External accepted_len == K (commit_idx == K - 1) skips rollback and forward. */
+	draft.rec_rolled_back = false;
+	draft.replayed_tokens.clear();
+	draft.bind_calls = 0u;
+	ecctx.commit_idx = 2u;
+	CHECK(ext_rec->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
+	              draft.replayed_tokens.empty() && draft.bind_calls == 0u,
+	      "Recurrent External accepted_len==K commit_slot0_round skips rollback/replay");
 
 	/* Recurrent External full-accept commit_slot0_round fast path skips rollback. */
 	draft.rec_rolled_back = false;
 	draft.replayed_tokens.clear();
-	ecctx.verify_tokens = ext_all_acc;
+	draft.bind_calls = 0u;
+	ecctx.verify_tokens = ext_verify_rec;
 	ecctx.K = 3u;
 	ecctx.commit_idx = 3u;
 	ecctx.slot_pos = 20u;
 	ecctx.draft_has_recurrent = true;
 	CHECK(ext_rec->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
-	              draft.replayed_tokens == std::vector<int32_t>({9}) &&
+	              draft.bind_calls == 1u &&
+	              draft.replayed_tokens == std::vector<int32_t>({7}) &&
 	              draft.last_layer_pos == 23u && draft.last_layer_n_tokens == 1u,
 	      "Recurrent External full-accept commit_slot0_round fast path skips rollback");
+
+	/* Zero-replay recurrent External commits (partial, accepted_len==K, full-accept). */
+	draft.rec_snapshotted = false;
+	CHECK(ext_rec->prepare_round_state(true, true) == 0 && !draft.rec_snapshotted,
+	      "Zero-replay External prepare_round_state skips recurrent snapshot");
+	draft.rec_rolled_back = false;
+	draft.replayed_tokens.clear();
+	draft.rec_committed_slots.clear();
+	draft.bind_calls = 0u;
+	ecctx.draft_zero_replay = true;
+	ecctx.commit_idx = 1u;
+	CHECK(ext_rec->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
+	              draft.replayed_tokens.empty() && draft.bind_calls == 1u &&
+	              draft.rec_committed_slots == std::vector<uint32_t>({1u}),
+	      "Zero-replay External partial commit_slot0_round commits recurrent slot commit_idx");
+	draft.rec_committed_slots.clear();
+	ecctx.commit_idx = 2u; /* accepted_len == K */
+	CHECK(ext_rec->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
+	              draft.replayed_tokens.empty() &&
+	              draft.rec_committed_slots == std::vector<uint32_t>({2u}),
+	      "Zero-replay External accepted_len==K commit_slot0_round commits slot K-1");
+	draft.rec_committed_slots.clear();
+	draft.replayed_tokens.clear();
+	ecctx.commit_idx = 3u; /* commit_idx == K */
+	CHECK(ext_rec->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
+	              draft.rec_committed_slots == std::vector<uint32_t>({2u, 0u}) &&
+	              draft.replayed_tokens == std::vector<int32_t>({7}) &&
+	              draft.last_layer_pos == 23u && draft.last_layer_n_tokens == 1u,
+	      "Zero-replay External full-accept commit_slot0_round commits K-1, forwards K, "
+	      "commits slot 0");
+	ecctx.draft_zero_replay = false;
 
 	/* Direct unit tests for sync_recurrent_after_verify(). */
 	draft.rec_rolled_back = false;
 	draft.replayed_tokens.clear();
 	draft.ple_tokens.clear();
-	CHECK(cinder::sync_recurrent_after_verify(draft, rec_cfg, ext_partial, 0u, 30u) == 0 &&
+	CHECK(cinder::sync_recurrent_after_verify(draft, rec_cfg, ext_verify_rec, 0u, 30u) == 0 &&
 	              !draft.rec_rolled_back && draft.replayed_tokens.empty(),
 	      "sync_recurrent_after_verify with accepted_len==0 is a no-op");
 	std::string sync_err;
@@ -793,9 +885,9 @@ void test_mtp_external_and_adaptive()
 	                      -EINVAL &&
 	              !sync_err.empty(),
 	      "sync_recurrent_after_verify rejects null verify_tokens");
-	CHECK(cinder::sync_recurrent_after_verify(draft, rec_cfg, ext_partial, 2u, 30u) == 0 &&
+	CHECK(cinder::sync_recurrent_after_verify(draft, rec_cfg, ext_verify_rec, 2u, 30u) == 0 &&
 	              draft.rec_rolled_back &&
-	              draft.replayed_tokens == std::vector<int32_t>({5, 12}) &&
+	              draft.replayed_tokens == std::vector<int32_t>({1, 5}) &&
 	              draft.last_layer_pos == 30u && draft.last_layer_n_tokens == 2u &&
 	              draft.ple_tokens.empty(),
 	      "sync_recurrent_after_verify rolls back and replays non-PLE tokens");
@@ -805,12 +897,58 @@ void test_mtp_external_and_adaptive()
 	draft.rec_rolled_back = false;
 	draft.replayed_tokens.clear();
 	draft.ple_tokens.clear();
-	CHECK(cinder::sync_recurrent_after_verify(draft, ple_cfg, ext_partial, 2u, 40u) == 0 &&
-	              draft.rec_rolled_back && draft.ple_tokens == std::vector<int32_t>({5, 12}) &&
+	CHECK(cinder::sync_recurrent_after_verify(draft, ple_cfg, ext_verify_rec, 2u, 40u) == 0 &&
+	              draft.rec_rolled_back && draft.ple_tokens == std::vector<int32_t>({1, 5}) &&
 	              draft.last_ple_pos == 40u &&
-	              draft.replayed_tokens == std::vector<int32_t>({5, 12}) &&
+	              draft.replayed_tokens == std::vector<int32_t>({1, 5}) &&
 	              draft.last_layer_pos == 40u && draft.last_layer_n_tokens == 2u,
 	      "sync_recurrent_after_verify populates PLE tokens when cfg.needs_ple_tokens()");
+
+	/* Injected rollback, PLE, and replay failure paths on External / sync_recurrent_after_verify. */
+	auto ext_ple = cinder::make_external_spec_drafter(&draft, &ple_cfg);
+	ecctx.commit_idx = 1u;
+	ecctx.draft_has_recurrent = true;
+	ecctx.draft_zero_replay = false;
+
+	draft.fail_rollback_rc = -EIO;
+	sync_err.clear();
+	CHECK(ext_ple->commit_slot0_round(ecctx, ecout, &sync_err) == -EIO && !sync_err.empty(),
+	      "External partial commit_slot0_round propagates rollback_recurrent_state failure");
+	draft.fail_rollback_rc = 0;
+
+	draft.fail_ple_rc = -EINVAL;
+	sync_err.clear();
+	CHECK(ext_ple->commit_slot0_round(ecctx, ecout, &sync_err) == -EINVAL && !sync_err.empty(),
+	      "External partial commit_slot0_round propagates set_ple_tokens failure");
+	draft.fail_ple_rc = 0;
+
+	draft.fail_embed_rc = -EIO;
+	sync_err.clear();
+	CHECK(cinder::sync_recurrent_after_verify(draft, ple_cfg, ext_verify_rec, 2u, 40u,
+	                                          &sync_err) == -EIO &&
+	              !sync_err.empty(),
+	      "sync_recurrent_after_verify propagates embed_tokens failure");
+	draft.fail_embed_rc = 0;
+
+	draft.fail_layer_rc = -EIO;
+	sync_err.clear();
+	CHECK(ext_ple->commit_slot0_round(ecctx, ecout, &sync_err) == -EIO && !sync_err.empty(),
+	      "External partial commit_slot0_round propagates run_layer_range failure");
+	draft.fail_layer_rc = 0;
+
+	draft.fail_sync_rc = -EIO;
+	sync_err.clear();
+	CHECK(ext_ple->commit_slot0_round(ecctx, ecout, &sync_err) == -EIO && !sync_err.empty(),
+	      "External partial commit_slot0_round propagates sync failure");
+	draft.fail_sync_rc = 0;
+
+	draft.fail_commit_slot_rc = -EIO;
+	ecctx.draft_zero_replay = true;
+	sync_err.clear();
+	CHECK(ext_ple->commit_slot0_round(ecctx, ecout, &sync_err) == -EIO && !sync_err.empty(),
+	      "Zero-replay External commit_slot0_round propagates commit_recurrent_slot failure");
+	draft.fail_commit_slot_rc = 0;
+	ecctx.draft_zero_replay = false;
 
 	/* SidecarTargetBridge defaults. */
 	cinder::SidecarTargetBridge bridge{};
@@ -902,6 +1040,56 @@ void test_weight_materializer_raw_safetensors()
 	bad_dtype.dtype = cinder::PlaneDtype::I32;
 	CHECK(cinder::decode_raw_safetensor_f32(bad_dtype, out, &err) == -ENOTSUP,
 	      "decode_raw_safetensor_f32 rejects unsupported dtype");
+
+	/* Oversized shape & null data checks must reject BEFORE calling out.resize(n). */
+	cinder::SafetensorsRawTensor mul_overflow = rt_f32;
+	mul_overflow.shape = {uint64_t{1} << 40, uint64_t{1} << 40};
+	mul_overflow.nbytes = 0u;
+	mul_overflow.data = nullptr;
+	out = {1.0f};
+	CHECK(cinder::decode_raw_safetensor_f32(mul_overflow, out, &err) == -EINVAL && out.empty(),
+	      "decode_raw_safetensor_f32 rejects uint64 shape multiplication overflow");
+
+	cinder::SafetensorsRawTensor max_size_overflow = rt_f32;
+	max_size_overflow.shape = {static_cast<uint64_t>(out.max_size()) + 1u};
+	max_size_overflow.nbytes = 0u;
+	max_size_overflow.data = nullptr;
+	out = {1.0f};
+	CHECK(cinder::decode_raw_safetensor_f32(max_size_overflow, out, &err) == -EINVAL &&
+	              out.empty(),
+	      "decode_raw_safetensor_f32 rejects shape exceeding vector max_size without alloc");
+
+	cinder::SafetensorsRawTensor huge_shape_small_buf = rt_f32;
+	huge_shape_small_buf.shape = {uint64_t{1} << 34};
+	huge_shape_small_buf.nbytes = sizeof(f32_vals);
+	out = {1.0f};
+	CHECK(cinder::decode_raw_safetensor_f32(huge_shape_small_buf, out, &err) == -EINVAL &&
+	              out.empty(),
+	      "decode_raw_safetensor_f32 rejects huge shape before resize");
+
+	for (auto dt :
+	     {cinder::PlaneDtype::F32, cinder::PlaneDtype::F16, cinder::PlaneDtype::BF16}) {
+		cinder::SafetensorsRawTensor null_data{};
+		null_data.raw_name = "null.weight";
+		null_data.dtype = dt;
+		null_data.shape = {2u};
+		null_data.data = nullptr;
+		null_data.nbytes = (dt == cinder::PlaneDtype::F32) ? 8u : 4u;
+		out = {1.0f};
+		CHECK(cinder::decode_raw_safetensor_f32(null_data, out, &err) == -EINVAL &&
+		              out.empty(),
+		      "decode_raw_safetensor_f32 rejects null data with n > 0");
+	}
+
+	cinder::SafetensorsRawTensor empty_tensor{};
+	empty_tensor.raw_name = "empty.weight";
+	empty_tensor.dtype = cinder::PlaneDtype::F16;
+	empty_tensor.shape = {0u};
+	empty_tensor.data = nullptr;
+	empty_tensor.nbytes = 0u;
+	out = {1.0f};
+	CHECK(cinder::decode_raw_safetensor_f32(empty_tensor, out, &err) == 0 && out.empty(),
+	      "decode_raw_safetensor_f32 accepts zero-element tensor");
 }
 
 } /* namespace */
