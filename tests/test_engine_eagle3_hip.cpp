@@ -81,6 +81,7 @@ struct MockEnv {
 	mock_hip_state *(*hip_get_state)()                   = nullptr;
 	void (*hip_reset_state)()                            = nullptr;
 	int (*hip_set_signature)(const char *, const char *) = nullptr;
+	const char *(*hip_function_name)(int) = nullptr;
 
 	mock_cuda_state *(*cuda_get_state)() = nullptr;
 	void (*cuda_reset_state)()           = nullptr;
@@ -590,6 +591,81 @@ void test_missing_kernels_enotsup(const std::string &code_path)
 			CHECK_EQ(be->set_hidden_tap_layers({0u}), -ENOTSUP);
 		}
 		CHECK_EQ(g_mock.active_allocs(), 0);
+	}
+
+	/* Missing only DFlash2-only kernel (dflash2_sw_gqa_attn): DFlash2 is disabled, while
+	 * dflash2_capture_tap remains intact so EAGLE-3 loads, captures taps, commits, and proposes. */
+	{
+		int sw_gqa_idx = -1;
+		if (!g_mock.is_cuda) {
+			g_mock.reset();
+			{
+				auto probe = g_mock.create_backend(code_path);
+				CHECK(probe != nullptr);
+				const int total = g_mock.hst()->get_fn_calls;
+				for (int k = 0; k < total; k++) {
+					if (std::strcmp(g_mock.hip_function_name(k),
+					                "dflash2_sw_gqa_attn") == 0) {
+						sw_gqa_idx = k;
+						break;
+					}
+				}
+			}
+			CHECK(sw_gqa_idx >= 0);
+		}
+
+		TempDir d2_ckpt("no_d2_attn");
+		write_dflash2_ckpt(d2_ckpt.path, 32u, 48u, "[0, 1]");
+
+		g_mock.reset();
+		if (g_mock.is_cuda) {
+			std::strncpy(g_mock.cst()->fail_get_fn_name, "dflash2_sw_gqa_attn",
+			             MOCK_CUDA_LAUNCH_NAME_MAX - 1);
+			g_mock.cst()->fail_get_fn_err = 500;
+		} else {
+			g_mock.hst()->fail_get_fn_index = sw_gqa_idx;
+		}
+		{
+			auto be = g_mock.create_backend(code_path);
+			CHECK(be != nullptr);
+			CHECK_EQ(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
+			CHECK_EQ(be->alloc_state(64u), 0);
+			SidecarDrafterHost *host = be->sidecar_drafter_host();
+			CHECK(host != nullptr);
+
+			std::string err;
+			CHECK_EQ(host->load(SidecarDrafterKind::DFlash2, d2_ckpt.path.string(),
+			                    &err),
+			         -ENOTSUP);
+			CHECK(!host->has_loaded(SidecarDrafterKind::DFlash2));
+
+			CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, ckpt.path.string(), &err),
+			         0);
+			CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
+			CHECK_EQ(be->set_hidden_tap_layers({0u, 1u}), 0);
+
+			const std::vector<int32_t> prompt = {1, 2, 3, 4};
+			g_mock.clear_logs();
+			CHECK_EQ(be->embed_tokens(prompt.data(), 4u), 0);
+			CHECK_EQ(be->run_layer_range_slot(0u, 2u, 0u, 0u, 4u), 0);
+			CHECK_EQ(be->sync(), 0);
+			CHECK_EQ(g_mock.count_launches("dflash2_capture_tap"), 2);
+
+			CHECK_EQ(host->commit_taps(prompt.data(), 4u), 0);
+			SidecarDraftResult res;
+			CHECK_EQ(host->propose(5, 4u, 3u, res, false, &err), 0);
+			CHECK_EQ(res.tokens.size(), 3u);
+		}
+		if (g_mock.is_cuda) {
+			g_mock.cst()->fail_get_fn_name[0] = '\0';
+			g_mock.cst()->fail_get_fn_err = 0;
+		} else {
+			g_mock.hst()->fail_get_fn_index = -1;
+		}
+		CHECK_EQ(g_mock.active_allocs(), 0);
+		CHECK_EQ(g_mock.malloc_count(), g_mock.free_count());
+		CHECK_EQ(g_mock.host_malloc_count(), g_mock.host_free_count());
+		CHECK_EQ(g_mock.free_while_async_pending(), 0);
 	}
 	std::printf("  [PASS] %s missing EAGLE-3 / tap kernels return -ENOTSUP with zero leaks\n",
 		    g_mock.is_cuda ? "mock-CUDA" : "mock-HIP");
@@ -1401,8 +1477,8 @@ void test_standalone_factory_host(const std::string &code_path)
 			             MOCK_CUDA_LAUNCH_NAME_MAX - 1);
 			g_mock.cst()->fail_get_fn_err = 500;
 		} else {
-			/* core & tap cached, rope + 2 prior eagle3 kernels = index + 3 */
-			g_mock.hst()->fail_get_fn_index = g_mock.hst()->get_fn_calls + 3;
+			/* core, tap & shared rope cached, 2 prior eagle3 kernels = index + 2 */
+			g_mock.hst()->fail_get_fn_index = g_mock.hst()->get_fn_calls + 2;
 		}
 		err.clear();
 		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, e3_ckpt.path.string(), &err),
@@ -1417,6 +1493,17 @@ void test_standalone_factory_host(const std::string &code_path)
 		} else {
 			g_mock.hst()->fail_get_fn_index = -1;
 		}
+
+		/* Earlier failed DFlash2 load must not clobber shared dflash2_head_norm_rope or tap kernel. */
+		CHECK_EQ(host->load(SidecarDrafterKind::Eagle3, e3_ckpt.path.string(), &err), 0);
+		CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
+		ctx.tap_rows = 2u;
+		ctx.tap_pos = 0u;
+		const int32_t toks_ok[2] = {1, 2};
+		CHECK_EQ(host->commit_taps(toks_ok, 2u), 0);
+		SidecarDraftResult ok_res;
+		CHECK_EQ(host->propose(3, 2u, 2u, ok_res, false, &err), 0);
+		CHECK_EQ(ok_res.tokens.size(), 2u);
 
 		host.reset();
 		rt.free_device(ctx.embed.bufs[0]);
@@ -1474,6 +1561,31 @@ void test_standalone_factory_host(const std::string &code_path)
 		CHECK_EQ(e3_host->propose(3, 2u, 2u, res, false, &err), 0);
 		CHECK_EQ(res.tokens.size(), 2u);
 
+		/* Attempted DFlash2 load (including with missing DFlash2-only symbol) while EAGLE-3 is
+		 * loaded must fail with -EBUSY before probing kernels and leave EAGLE-3 proposing cleanly. */
+		const int fn_calls_before = g_mock.is_cuda ? 0 : g_mock.hst()->get_fn_calls;
+		if (g_mock.is_cuda) {
+			std::strncpy(g_mock.cst()->fail_get_fn_name, "dflash2_sw_gqa_attn",
+			             MOCK_CUDA_LAUNCH_NAME_MAX - 1);
+			g_mock.cst()->fail_get_fn_err = 500;
+		} else {
+			g_mock.hst()->fail_get_fn_index = fn_calls_before;
+		}
+		err.clear();
+		CHECK_EQ(e3_host->load(SidecarDrafterKind::DFlash2, d2_ckpt.path.string(), &err),
+		         -EBUSY);
+		CHECK(e3_host->has_loaded(SidecarDrafterKind::Eagle3));
+		CHECK(!e3_host->has_loaded(SidecarDrafterKind::DFlash2));
+		if (g_mock.is_cuda) {
+			g_mock.cst()->fail_get_fn_name[0] = '\0';
+			g_mock.cst()->fail_get_fn_err = 0;
+		} else {
+			CHECK_EQ(g_mock.hst()->get_fn_calls, fn_calls_before);
+			g_mock.hst()->fail_get_fn_index = -1;
+		}
+		CHECK_EQ(e3_host->propose(3, 2u, 2u, res, false, &err), 0);
+		CHECK_EQ(res.tokens.size(), 2u);
+
 		e3_host.reset();
 		host.reset();
 		rt.free_device(ctx.embed.bufs[0]);
@@ -1485,6 +1597,57 @@ void test_standalone_factory_host(const std::string &code_path)
 	CHECK_EQ(g_mock.active_allocs(), 0);
 	CHECK_EQ(g_mock.malloc_count(), g_mock.free_count());
 	CHECK_EQ(g_mock.free_while_async_pending(), 0);
+
+	/* 3. ensure_dummy_buf() sync failure drains the pending memset before freeing. */
+	if (!g_mock.is_cuda) {
+		g_mock.reset();
+		{
+			HipRuntimeConfig rcfg{};
+			rcfg.flavor = GpuRuntimeFlavor::Hip;
+			rcfg.lib_path = g_mock.path;
+			rcfg.module_path = code_path;
+			rcfg.require_memset = true;
+			rcfg.require_host_alloc = true;
+			rcfg.load_module = true;
+
+			HipRuntime rt;
+			std::string err;
+			CHECK_EQ(rt.init(rcfg, &err), 0);
+			HipQuantRegistry qreg;
+			CHECK_EQ(load_qreg(rt, qreg), 0);
+			StandaloneCtx ctx;
+			setup_ctx(rt, ctx);
+			auto host = make_hip_sidecar_drafter_host(rt, qreg, make_bridge(ctx));
+			CHECK(host != nullptr);
+
+			const int allocs_before = g_mock.active_allocs();
+			g_mock.hst()->fail_event_sync_after = 0;
+			CHECK_EQ(
+				host->load(SidecarDrafterKind::Eagle3, e3_ckpt.path.string(), &err),
+				-EIO);
+			g_mock.hst()->fail_event_sync_after = -1;
+			CHECK(!host->has_loaded(SidecarDrafterKind::Eagle3));
+			CHECK_EQ(g_mock.hst()->pending_async_ops, 0);
+			CHECK_EQ(g_mock.free_while_async_pending(), 0);
+			CHECK_EQ(g_mock.active_allocs(), allocs_before);
+
+			/* Subsequent load succeeds cleanly once sync recovers. */
+			CHECK_EQ(
+				host->load(SidecarDrafterKind::Eagle3, e3_ckpt.path.string(), &err),
+				0);
+			CHECK(host->has_loaded(SidecarDrafterKind::Eagle3));
+
+			host.reset();
+			rt.free_device(ctx.embed.bufs[0]);
+			rt.free_device(ctx.head.bufs[0]);
+			rt.free_device(ctx.tap_stage);
+			qreg.reset();
+			rt.shutdown();
+		}
+		CHECK_EQ(g_mock.active_allocs(), 0);
+		CHECK_EQ(g_mock.malloc_count(), g_mock.free_count());
+		CHECK_EQ(g_mock.free_while_async_pending(), 0);
+	}
 
 	std::printf("  [PASS] %s standalone make_hip_sidecar_drafter_host() DFlash2/EAGLE-3 & "
 	            "missing-kernel checks\n",
@@ -1513,7 +1676,10 @@ int run_suite_for_mock(const std::string &mock_path, const std::string &elf_path
 			reinterpret_cast<void (*)()>(dlsym(g_mock.dl, "mock_hip_reset_state"));
 		g_mock.hip_set_signature = reinterpret_cast<int (*)(const char *, const char *)>(
 			dlsym(g_mock.dl, "mock_hip_set_signature"));
-		if (!g_mock.hip_reset_state || !g_mock.hip_set_signature) {
+		g_mock.hip_function_name = reinterpret_cast<const char *(*)(int)>(
+			dlsym(g_mock.dl, "mock_hip_function_name"));
+		if (!g_mock.hip_reset_state || !g_mock.hip_set_signature ||
+		    !g_mock.hip_function_name) {
 			std::fprintf(stderr, "mock HIP dylib missing required entry points\n");
 			return 1;
 		}

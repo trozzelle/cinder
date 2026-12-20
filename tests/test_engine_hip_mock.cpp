@@ -10627,6 +10627,27 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	ModelConfig q3_cfg;
 	CHECK(q3_gguf.open(q3_tf.path) == 0);
 	CHECK(q3_gguf.parse_model_config(q3_cfg) == 0);
+
+	/* Missing only a DFlash2-only kernel (dflash2_sw_gqa_attn) keeps tap capture enabled once a model is loaded,
+	 * whereas missing dflash2_capture_tap keeps set_hidden_tap_layers returning -ENOTSUP. */
+	for (int k = 0; k < n_symbols; k++) {
+		const std::string &sym = symbol_names[static_cast<size_t>(k)];
+		if (sym != "dflash2_capture_tap" && sym != "dflash2_sw_gqa_attn")
+			continue;
+		reset_state();
+		get_state()->fail_get_fn_index = k;
+		auto be_tap = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(be_tap != nullptr);
+		CHECK_EQ(be_tap->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true), 0);
+		std::string d2_err;
+		CHECK_EQ(be_tap->sidecar_drafter_host()->load(SidecarDrafterKind::DFlash2,
+		                                              "/nonexistent", &d2_err),
+		         -ENOTSUP);
+		const int expected_tap_rc = (sym == "dflash2_capture_tap") ? -ENOTSUP : 0;
+		CHECK_EQ(be_tap->set_hidden_tap_layers({0u}), expected_tap_rc);
+		be_tap.reset();
+		CHECK_EQ(get_state()->active_allocs, 0);
+	}
 	reset_state();
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);

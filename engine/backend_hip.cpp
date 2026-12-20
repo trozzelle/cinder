@@ -4807,11 +4807,15 @@ private:
 		return 0;
 	}
 
-	/* The DFlash2 drafter kernels are optional: an HSACO without them only loses the DFlash2 drafter. */
+	/*
+	 * The DFlash2 drafter kernels are optional: an HSACO without them only loses the DFlash2
+	 * drafter; dflash2_capture_tap is resolved independently so EAGLE-3 target tap capture
+	 * keeps working when only DFlash2-only symbols are absent.
+	 */
 	void resolve_dflash2_kernels()
 	{
-		if (sidecar_host_ && !sidecar_hip_host()->resolve_dflash2_kernels())
-			fn_d2_capture_tap_ = nullptr;
+		if (sidecar_host_)
+			(void)sidecar_hip_host()->resolve_dflash2_kernels();
 	}
 
 	/*

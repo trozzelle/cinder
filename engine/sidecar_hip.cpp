@@ -447,8 +447,15 @@ int SidecarHipHost::resolve_core_kernels(const HipSidecarCoreKernels &bridge_ker
 
 int SidecarHipHost::resolve_tap_capture_kernel(bool tap_capture_ready, std::string *err)
 {
-	if (tap_capture_ready || tap_capture_resolved_)
+	if (tap_capture_ready) {
+		tap_capture_resolved_ = true;
 		return 0;
+	}
+	if (tap_capture_resolved_ && fn_tap_capture_) {
+		if (bridge_.on_tap_capture_resolved)
+			bridge_.on_tap_capture_resolved(bridge_.ctx, fn_tap_capture_);
+		return 0;
+	}
 	if (!rt_.ready() || !rt_.module())
 		return set_err(err, -ENOTSUP, "SidecarHipHost: HIP module is not loaded");
 	void *tap_fn = nullptr;
@@ -457,9 +464,26 @@ int SidecarHipHost::resolve_tap_capture_kernel(bool tap_capture_ready, std::stri
 		               "SidecarHipHost: code object lacks 'dflash2_capture_tap' "
 		               "(rebuild r9700_ops.hsaco)");
 	}
+	fn_tap_capture_ = tap_fn;
 	tap_capture_resolved_ = true;
 	if (bridge_.on_tap_capture_resolved)
 		bridge_.on_tap_capture_resolved(bridge_.ctx, tap_fn);
+	return 0;
+}
+
+int SidecarHipHost::resolve_head_norm_rope_kernel(std::string *err)
+{
+	if (fn_d2_head_norm_rope_)
+		return 0;
+	if (!rt_.ready() || !rt_.module())
+		return set_err(err, -ENOTSUP, "SidecarHipHost: HIP module is not loaded");
+	hipFunction_t rope_fn = nullptr;
+	if (rt_.get_function("dflash2_head_norm_rope", &rope_fn) != 0 || !rope_fn) {
+		return set_err(err, -ENOTSUP,
+		               "SidecarHipHost: code object lacks 'dflash2_head_norm_rope' "
+		               "(rebuild r9700_ops.hsaco)");
+	}
+	fn_d2_head_norm_rope_ = rope_fn;
 	return 0;
 }
 
@@ -472,10 +496,18 @@ int SidecarHipHost::ensure_dummy_buf(void *bridge_dummy_buf, std::string *err)
 		return set_err(err, -ENOMEM, "SidecarHipHost: out of device memory for dummy_buf");
 	std::string zerr;
 	if (rt_.has_memset()) {
-		if (rt_.memset_async(p, 0, 16u, nullptr, &zerr) != 0 ||
-		    rt_.sync_stream(nullptr, &zerr) != 0) {
+		if (rt_.memset_async(p, 0, 16u, nullptr, &zerr) != 0) {
 			free_dev(p);
 			return set_err(err, -EIO,
+			               zerr.empty() ? "SidecarHipHost: dummy_buf init failed"
+			                            : zerr);
+		}
+		mark_stream_dirty();
+		const int src = bridge_.sync_stream ? sync() : rt_.sync_stream(nullptr, &zerr);
+		if (src != 0) {
+			(void)rt_.sync_stream();
+			free_dev(p);
+			return set_err(err, src < 0 ? src : -EIO,
 			               zerr.empty() ? "SidecarHipHost: dummy_buf init failed"
 			                            : zerr);
 		}
@@ -494,7 +526,8 @@ bool SidecarHipHost::resolve_dflash2_kernels(std::string *err)
 		set_err(err, -ENOTSUP, d2_kernels_err_);
 		return false;
 	}
-	if (resolve_tap_capture_kernel(false, &d2_kernels_err_) != 0) {
+	if (resolve_tap_capture_kernel(false, &d2_kernels_err_) != 0 ||
+	    resolve_head_norm_rope_kernel(&d2_kernels_err_) != 0) {
 		d2_kernels_ready_ = false;
 		set_err(err, -ENOTSUP, d2_kernels_err_);
 		return false;
@@ -504,7 +537,6 @@ bool SidecarHipHost::resolve_dflash2_kernels(std::string *err)
 		hipFunction_t *slot;
 	};
 	const Spec specs[] = {
-		{"dflash2_head_norm_rope", &fn_d2_head_norm_rope_},
 		{"dflash2_ring_store", &fn_d2_ring_store_},
 		{"dflash2_causal_conv", &fn_d2_causal_conv_},
 		{"dflash2_sw_gqa_attn", &fn_d2_attn_},
@@ -954,6 +986,10 @@ int SidecarHipHost::load_dflash2_drafter(const std::string &dir, std::string *er
 	if (int brc = rt_.bind_current_thread(err); brc != 0)
 		return brc;
 
+	if (e3_.loaded)
+		return set_err(err, -EBUSY,
+		               "cannot load DFlash2 while an EAGLE-3 drafter is loaded");
+
 	TargetView tv = snapshot_target();
 	if (int krc = resolve_core_kernels(tv.kernels, err); krc != 0)
 		return krc;
@@ -973,9 +1009,6 @@ int SidecarHipHost::load_dflash2_drafter(const std::string &dir, std::string *er
 		return set_err(err, -EINVAL,
 		               "DFlash2 needs a backend that owns the target trunk layers");
 	}
-	if (e3_.loaded)
-		return set_err(err, -EBUSY,
-		               "cannot load DFlash2 while an EAGLE-3 drafter is loaded");
 	if (int drc = ensure_dummy_buf(tv.dummy_buf, err); drc != 0)
 		return drc;
 	tv = snapshot_target();
@@ -1294,12 +1327,8 @@ int SidecarHipHost::resolve_eagle3_kernels(bool tap_capture_ready, std::string *
 		return set_err(err, -ENOTSUP, "SidecarHipHost: HIP module is not loaded");
 	if (int trc = resolve_tap_capture_kernel(tap_capture_ready, err); trc != 0)
 		return trc;
-	hipFunction_t rope_fn = fn_d2_head_norm_rope_;
-	if (!rope_fn && (rt_.get_function("dflash2_head_norm_rope", &rope_fn) != 0 || !rope_fn)) {
-		return set_err(err, -ENOTSUP,
-		               "SidecarHipHost: code object lacks 'dflash2_head_norm_rope' "
-		               "(rebuild r9700_ops.hsaco)");
-	}
+	if (int rrc = resolve_head_norm_rope_kernel(err); rrc != 0)
+		return rrc;
 	hipFunction_t fn_cat = nullptr, fn_kv = nullptr, fn_gqa = nullptr, fn_arg = nullptr;
 	const struct {
 		const char *name;
@@ -1317,7 +1346,6 @@ int SidecarHipHost::resolve_eagle3_kernels(bool tap_capture_ready, std::string *
 			                       "' (rebuild r9700_ops.hsaco)");
 		}
 	}
-	fn_d2_head_norm_rope_ = rope_fn;
 	fn_e3_concat_norm_ = fn_cat;
 	fn_e3_kv_append_ = fn_kv;
 	fn_e3_causal_gqa_ = fn_gqa;

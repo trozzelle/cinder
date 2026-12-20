@@ -284,6 +284,7 @@ private:
 	int launch_add_residual(const TargetView &tv, void *h, void *delta, uint32_t count) const;
 	int resolve_core_kernels(const HipSidecarCoreKernels &bridge_kernels, std::string *err);
 	int resolve_tap_capture_kernel(bool tap_capture_ready, std::string *err);
+	int resolve_head_norm_rope_kernel(std::string *err);
 	int ensure_dummy_buf(void *bridge_dummy_buf, std::string *err);
 
 	void *drafter_alloc(std::vector<void *> &allocs, size_t bytes) const;
@@ -360,6 +361,7 @@ private:
 	hipFunction_t fn_core_swiglu_ = nullptr;
 	hipFunction_t fn_core_add_res_ = nullptr;
 	hipFunction_t fn_core_head_screen_2b_ = nullptr;
+	hipFunction_t fn_tap_capture_ = nullptr;
 	hipFunction_t fn_d2_head_norm_rope_ = nullptr;
 	hipFunction_t fn_d2_ring_store_ = nullptr;
 	hipFunction_t fn_d2_causal_conv_ = nullptr;
