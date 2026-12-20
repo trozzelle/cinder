@@ -446,7 +446,7 @@ fn render_uma_card(frame: &mut Frame, area: Rect, state: &AppState, theme: Theme
             )),
         ]));
         lines.push(Line::from(format!(
-            "Wired {}  Active {}  Limit {}",
+            "W {} A {} Lim {}",
             fmt_bytes(uma.wired_bytes),
             fmt_bytes(uma.active_bytes),
             fmt_bytes(uma.metal_wired_limit_bytes)
@@ -470,6 +470,11 @@ fn render_uma_card(frame: &mut Frame, area: Rect, state: &AppState, theme: Theme
             "Host RAM {}  Pinned Metal {}",
             fmt_bytes(hw.host_ram_bytes),
             fmt_bytes(hw.pinned_metal_bytes)
+        )));
+    } else if !state.is_local_target {
+        lines.push(Line::from(Span::styled(
+            "Remote target (local UMA probe skipped)",
+            theme.muted_style(),
         )));
     } else {
         lines.push(Line::from(Span::styled(

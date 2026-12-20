@@ -43,12 +43,6 @@ pub fn resolve_socket_path(
     DEFAULT_SOCKET_PATH.to_string()
 }
 
-pub fn default_macrdna_socket(cli_override: Option<&str>) -> String {
-    let macrdna_env = env::var("MACRDNA_SOCKET").ok();
-    let cinder_env = env::var("CINDER_SOCKET").ok();
-    resolve_socket_path(cli_override, macrdna_env.as_deref(), cinder_env.as_deref())
-}
-
 fn is_executable_file(path: &Path) -> bool {
     match fs::metadata(path) {
         Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111) != 0,

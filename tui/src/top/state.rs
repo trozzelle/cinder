@@ -580,6 +580,15 @@ impl AppState {
             }
             KeyCode::Char(' ') => {
                 self.paused = !self.paused;
+                self.set_toast(
+                    ToastLevel::Info,
+                    if self.paused {
+                        "Polling paused (press Space to resume)"
+                    } else {
+                        "Polling resumed"
+                    },
+                    Instant::now(),
+                );
                 None
             }
             KeyCode::Char('+' | '=') => {

@@ -16,3 +16,6 @@ serde_json = "1"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.build-override]
+strip = "none"
