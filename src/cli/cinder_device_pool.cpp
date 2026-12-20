@@ -138,18 +138,18 @@ const char *device_names(bool metal, bool hip)
 	return metal && hip ? "metal+hip" : (metal ? "metal" : "hip");
 }
 
-bool parse_fit_gpu_token(std::string_view val, FitGpuChoice &out)
+bool parse_fit_gpu_token(std::string_view val, GpuChoice &out)
 {
 	if (val == "cpu") {
-		out = FitGpuChoice::Cpu;
+		out = GpuChoice::Cpu;
 		return true;
 	}
 	if (val == "metal") {
-		out = FitGpuChoice::Metal;
+		out = GpuChoice::Metal;
 		return true;
 	}
 	if (val == "hip" || val == "r9700") {
-		out = FitGpuChoice::Hip;
+		out = GpuChoice::Hip;
 		return true;
 	}
 	return false;
@@ -196,9 +196,9 @@ void parse_router_kv_pool_options(const RouterModelConfig &m, uint32_t &out_kv_p
 
 struct RouterEffectiveExtraOverrides {
 	bool has_target = false;
-	FitGpuChoice target_gpu = FitGpuChoice::Metal;
+	GpuChoice target_gpu = GpuChoice::Metal;
 	bool has_draft = false;
-	FitGpuChoice draft_gpu = FitGpuChoice::Hip;
+	GpuChoice draft_gpu = GpuChoice::Hip;
 	uint32_t prefill_chunk = 0u;          /* 0 = auto/default; >0 = explicit fixed chunk */
 	uint32_t prefill_chunk_auto_cap = 0u; /* >0 = upper-bound cap on auto chunk (auto:<N>) */
 	bool has_draft_tokens = false;
@@ -277,10 +277,10 @@ RouterEffectiveExtraOverrides resolve_router_extra_overrides(const RouterModelCo
 		dmode = DraftMode::Eagle3;
 	else if (!m.mtp_model_path.empty())
 		dmode = DraftMode::Mtp;
-	const FitGpuChoice eff_target = out.has_target ? out.target_gpu : FitGpuChoice::Metal;
-	const FitGpuChoice eff_draft =
-		(dmode == DraftMode::Ngram) ? eff_target
-					    : (out.has_draft ? out.draft_gpu : FitGpuChoice::Hip);
+	const GpuChoice eff_target = out.has_target ? out.target_gpu : GpuChoice::Metal;
+	const GpuChoice eff_draft = (dmode == DraftMode::Ngram)
+	                                    ? eff_target
+	                                    : (out.has_draft ? out.draft_gpu : GpuChoice::Hip);
 	if (dmode != DraftMode::External && eff_draft != eff_target && !out.hybrid_agree_set)
 		out.prompt_copy = false;
 
@@ -480,19 +480,8 @@ int inspect_standalone_drafter(const RouterModelConfig &m, KvCacheType kv_k, KvC
 	o.kv_type_k = kv_k;
 	o.kv_type_v = kv_v;
 	o.state_format = eff.state_format;
-	auto to_gpu = [](FitGpuChoice g) -> GpuChoice {
-		switch (g) {
-		case FitGpuChoice::Cpu:
-			return GpuChoice::Cpu;
-		case FitGpuChoice::Hip:
-			return GpuChoice::Hip;
-		case FitGpuChoice::Metal:
-			return GpuChoice::Metal;
-		}
-		return GpuChoice::Metal;
-	};
-	o.target_gpu = to_gpu(eff.has_target ? eff.target_gpu : FitGpuChoice::Metal);
-	o.draft_gpu = to_gpu(eff.has_draft ? eff.draft_gpu : FitGpuChoice::Hip);
+	o.target_gpu = eff.has_target ? eff.target_gpu : GpuChoice::Metal;
+	o.draft_gpu = eff.has_draft ? eff.draft_gpu : GpuChoice::Hip;
 
 	FitRequest req{};
 	const int rc = inspect_standalone_spec_drafter_fit(o, m.model_path, req, err);
@@ -612,8 +601,8 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
 	if (!plan.fits || req.prefill_chunk > 0u)
 		return plan;
 
-	const FitGpuChoice dev = fit_auto_prefill_chunk_device(plan.chosen_mode, plan.first_gpu);
-	if (dev == FitGpuChoice::Cpu)
+	const GpuChoice dev = fit_auto_prefill_chunk_device(plan.chosen_mode, plan.first_gpu);
+	if (dev == GpuChoice::Cpu)
 		return plan;
 
 	CalibratedEngineOverrides model_cal{};
@@ -640,11 +629,11 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
 		return plan;
 	}
 
-	const uint64_t base_bytes = (dev == FitGpuChoice::Hip) ? plan.hip_bytes : plan.metal_bytes;
+	const uint64_t base_bytes = (dev == GpuChoice::Hip) ? plan.hip_bytes : plan.metal_bytes;
 	const uint64_t dev_budget =
-		(dev == FitGpuChoice::Hip) ? plan.hip_budget_bytes : plan.metal_budget_bytes;
+		(dev == GpuChoice::Hip) ? plan.hip_budget_bytes : plan.metal_budget_bytes;
 	const uint64_t dev_locked =
-		(dev == FitGpuChoice::Hip) ? req.hip_locked_bytes : req.metal_locked_bytes;
+		(dev == GpuChoice::Hip) ? req.hip_locked_bytes : req.metal_locked_bytes;
 	const uint64_t avail_dev = (dev_budget > dev_locked) ? (dev_budget - dev_locked) : 0u;
 	const uint64_t headroom = (avail_dev > base_bytes) ? (avail_dev - base_bytes) : 0u;
 
@@ -671,7 +660,7 @@ FitPlan plan_router_model_fit(const ModelFootprint &fp, const HardwareProfile &h
 			break;
 		}
 		const uint64_t cand_bytes =
-			(dev == FitGpuChoice::Hip) ? cand_plan.hip_bytes : cand_plan.metal_bytes;
+			(dev == GpuChoice::Hip) ? cand_plan.hip_bytes : cand_plan.metal_bytes;
 		const uint64_t delta = (cand_bytes > base_bytes) ? (cand_bytes - base_bytes) : 0u;
 		if (cand_bytes > avail_dev || delta > headroom / 4u)
 			break;
@@ -763,9 +752,9 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 			r.split_layer = m.split_layer.value_or(0u);
 	} else if (!m.mode_auto && m.mode == FitExecMode::Speculative) {
 		r.has_first_gpu = true;
-		r.first_gpu = eff.has_target ? eff.target_gpu : FitGpuChoice::Metal;
+		r.first_gpu = eff.has_target ? eff.target_gpu : GpuChoice::Metal;
 		r.has_second_gpu = true;
-		r.second_gpu = eff.has_draft ? eff.draft_gpu : FitGpuChoice::Hip;
+		r.second_gpu = eff.has_draft ? eff.draft_gpu : GpuChoice::Hip;
 		r.spec_draft_sized = spec_draft_sized;
 		r.spec_draft_kv_paged = spec_draft_kv_paged;
 		r.spec_draft_fixed_bytes = spec_draft_fixed_bytes;

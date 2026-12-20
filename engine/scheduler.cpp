@@ -293,97 +293,6 @@ void munmap_backing_free(void *backing_ctx, void *cpu_ptr, size_t size)
 		(void)munmap(cpu_ptr, size);
 }
 
-/* Stored bytes of every tensor under each "blk.<n>." prefix, as the checkpoint ships them. */
-std::vector<uint64_t> estimate_raw_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
-{
-	const uint32_t n_layers = cfg.n_layers;
-	std::vector<uint64_t> per_layer(n_layers, 0u);
-	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
-		if (name.size() <= 4u || name.compare(0u, 4u, "blk.") != 0)
-			return;
-		size_t dot = name.find('.', 4u);
-		if (dot == std::string::npos || dot == 4u)
-			return;
-		uint64_t l = 0u;
-		for (size_t i = 4u; i < dot; i++) {
-			char c = name[i];
-			if (c < '0' || c > '9')
-				return;
-			l = l * 10u + static_cast<uint64_t>(c - '0');
-			if (l >= n_layers)
-				return;
-		}
-		per_layer[static_cast<size_t>(l)] += tv.total_nbytes();
-	});
-	return per_layer;
-}
-
-/*
- * Raw layer bytes with dense MLA kv_b expansion substituted where it applies (`kv_b_elem_bytes`:
- * FP32 on R9700, FP16 on Metal).
- */
-std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store,
-					   const ModelConfig &cfg,
-					   size_t kv_b_elem_bytes = sizeof(float))
-{
-	const uint32_t n_layers = cfg.n_layers;
-	std::vector<uint64_t> per_layer = estimate_raw_layer_bytes(store, cfg);
-
-	if (cfg.uses_mla() && kv_b_elem_bytes > 0u) {
-		/*
-		 * Each MLA layer's kv_b is expanded into one dense [n_heads * (nope + v)][kv_lora_rank]
-		 * matrix (FP32 on R9700, FP16 on Metal), replacing the stored kv_b or split k_b / v_b in
-		 * the layer's footprint (KDA layers of Glm5Next have no kv_b).
-		 */
-		const MlaParams &mp = cfg.mla;
-		const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
-				       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
-				       mp.kv_lora_rank * kv_b_elem_bytes;
-		for (uint32_t l = 0u; l < n_layers; l++) {
-			if (!layer_kind_has_kv(cfg.layer_kind(l)))
-				continue;
-			const std::string pfx = "blk." + std::to_string(l) + ".";
-			uint64_t stored = 0u;
-			if (const TensorView *kvb = store.find_tensor(pfx + "attn_kv_b.weight")) {
-				stored = kvb->total_nbytes();
-			} else {
-				const TensorView *kb = store.find_tensor(pfx + "attn_k_b.weight");
-				const TensorView *vb = store.find_tensor(pfx + "attn_v_b.weight");
-				if (!kb || !vb)
-					continue;
-				stored = kb->total_nbytes() + vb->total_nbytes();
-			}
-			per_layer[l] = per_layer[l] - std::min(per_layer[l], stored) + dense;
-		}
-	}
-	return per_layer;
-}
-
-/* Routed-expert weight bytes of layers [layer_start, layer_end). */
-uint64_t estimate_expert_bytes_in_layers(const ModelStore &store, uint32_t layer_start, uint32_t layer_end)
-{
-	static const char *const kExpSuffixes[] = {
-		"ffn_gate_exps.weight",  "ffn_up_exps.weight",   "ffn_gate_up_exps.weight",
-		"ffn_down_exps.weight",  "ffn_gate_exps.bias",   "ffn_up_exps.bias",
-		"ffn_gate_up_exps.bias", "ffn_down_exps.bias",   "ffn_latent_down.weight",
-		"ffn_latent_down.bias",  "ffn_latent_up.weight", "ffn_latent_up.bias",
-	};
-	uint64_t total = 0u;
-	for (uint32_t l = layer_start; l < layer_end; l++) {
-		const std::string pfx = "blk." + std::to_string(l) + ".";
-		for (const char *suf : kExpSuffixes) {
-			if (const TensorView *tv = store.find_tensor(pfx + suf))
-				total += tv->total_nbytes();
-		}
-	}
-	return total;
-}
-
-uint64_t estimate_total_expert_bytes(const ModelStore &store, uint32_t n_layers)
-{
-	return estimate_expert_bytes_in_layers(store, 0u, n_layers);
-}
-
 uint32_t effective_context_len(const ModelConfig &cfg, const EngineOptions &opts)
 {
 	if (opts.context_len == 0u)
@@ -391,33 +300,6 @@ uint32_t effective_context_len(const ModelConfig &cfg, const EngineOptions &opts
 	if (cfg.max_seq_len > 0u && opts.context_len > cfg.max_seq_len)
 		return cfg.max_seq_len;
 	return opts.context_len;
-}
-
-uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &cfg, bool has_embed)
-{
-	uint64_t bytes = 0u;
-	uint64_t emb_bytes = 0u;
-	bool has_output = false;
-	const bool want_mhc = cfg.has_mhc();
-
-	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
-		if (name == "output.weight") {
-			bytes += tv.total_nbytes();
-			has_output = true;
-		} else if (name == "token_embd.weight") {
-			emb_bytes = tv.total_nbytes();
-		} else if (name == "output_norm.weight" ||
-		           (cfg.is_lfm2() && name == "token_embd_norm.weight") ||
-		           (cfg.is_inkling2() && name == "output_res_query.weight")) {
-			bytes += tv.total_nbytes();
-		} else if (want_mhc && (name.compare(0u, 10u, "output_hc_") == 0 ||
-		                        name.compare(0u, 8u, "hc_head_") == 0)) {
-			bytes += tv.total_nbytes();
-		}
-	});
-	if (!has_output && cfg.tied_embeddings && !has_embed)
-		bytes += emb_bytes;
-	return bytes;
 }
 
 uint32_t effective_batch_slots(const EngineOptions &opts)
@@ -654,8 +536,11 @@ uint32_t resolve_moe_cache_slots_for_slice(const ModelStore &store, const ModelC
 	if (opts.moe_cache_slots > 0u)
 		return (opts.moe_cache_slots < n_local_experts) ? opts.moe_cache_slots : 0u;
 	if (std::isfinite(opts.moe_cache_gb) && opts.moe_cache_gb > 0.0f) {
+		ModelFootprint fp;
+		inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+		                              opts.state_format);
 		const uint64_t total_exp_b =
-			estimate_expert_bytes_in_layers(store, layer_start, layer_end);
+			fit_routed_expert_bytes_in_layers(fp, layer_start, layer_end);
 		const uint64_t per_slot =
 			(total_exp_b + static_cast<uint64_t>(cfg.n_experts) - 1ull) /
 			static_cast<uint64_t>(cfg.n_experts);
@@ -692,18 +577,18 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store, const ModelConfig 
                                      bool has_head, uint32_t offloaded_experts,
                                      uint32_t moe_cache_slots = 0u)
 {
-	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
+	ModelFootprint fp;
+	inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+	                              opts.state_format);
 	uint64_t bytes = 0u;
-	if (has_embed) {
-		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-			bytes += emb->total_nbytes();
-	}
+	if (has_embed)
+		bytes += fp.token_embd_bytes;
 	if (has_head)
-		bytes += estimate_head_weight_bytes(store, cfg, has_embed);
+		bytes += fit_head_weight_bytes(fp, has_embed);
 
 	uint64_t owned_layer_w = 0u;
 	for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
-		owned_layer_w += per_layer_w[l];
+		owned_layer_w += fit_layer_weight_bytes(fp, l, GpuChoice::Hip);
 		bytes += estimate_layer_state_vram_bytes(cfg, l, ctx_len, hist_slots, effective_slots, opts,
 							 /*include_paged_kv=*/false);
 	}
@@ -715,7 +600,7 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store, const ModelConfig 
 	const uint32_t unresident_experts = offloaded_experts + uncached_experts;
 	if (unresident_experts > 0u && cfg.n_experts > 0u) {
 		const uint64_t range_exp_b =
-			estimate_expert_bytes_in_layers(store, layer_start, layer_end);
+			fit_routed_expert_bytes_in_layers(fp, layer_start, layer_end);
 		const uint64_t off_b = (range_exp_b * unresident_experts) / cfg.n_experts;
 		owned_layer_w = (owned_layer_w > off_b) ? owned_layer_w - off_b : 0u;
 	}
@@ -860,23 +745,25 @@ uint64_t estimate_metal_side_bytes(const EngineOptions &opts, const MetalSideSpe
 	EngineOptions sized = opts;
 	sized.kv_pool_tokens = spec.kv_pool_tokens;
 
-	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg, sizeof(uint16_t));
+	ModelFootprint fp;
+	inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+	                              opts.state_format);
 	uint64_t bytes = 0u;
 	for (uint32_t l = spec.layer_start; l < layer_end; l++) {
-		const uint64_t exp_b = std::min(per_layer_w[l], estimate_expert_bytes_in_layers(store, l, l + 1u));
+		const uint64_t lw = fit_layer_weight_bytes(fp, l, GpuChoice::Metal);
+		const uint64_t exp_b =
+			std::min(lw, fit_routed_expert_bytes_in_layers(fp, l, l + 1u));
 		bytes += static_cast<uint64_t>(static_cast<double>(exp_b) * owned_experts);
 		if (spec.experts_only)
 			continue;
-		bytes += per_layer_w[l] - exp_b;
+		bytes += lw - exp_b;
 		bytes += estimate_layer_state_vram_bytes(cfg, l, ctx_len, spec.hist_slots, spec.n_slots, sized);
 	}
 	if (!spec.experts_only) {
-		if (spec.has_embed) {
-			if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-				bytes += emb->total_nbytes();
-		}
+		if (spec.has_embed)
+			bytes += fp.token_embd_bytes;
 		if (spec.has_head)
-			bytes += estimate_head_weight_bytes(store, cfg, spec.has_embed);
+			bytes += fit_head_weight_bytes(fp, spec.has_embed);
 	}
 	bytes += estimate_scratch_vram_bytes(cfg, opts, spec.experts_only, spec.has_head && !spec.experts_only,
 					     ctx_len);
@@ -906,9 +793,11 @@ uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 
 	uint64_t bytes = 0u;
 	if (standalone) {
-		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-			bytes += emb->total_nbytes();
-		bytes += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
+		ModelFootprint fp;
+		inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+		                              opts.state_format);
+		bytes += fp.token_embd_bytes;
+		bytes += fit_head_weight_bytes(fp, /*has_embed=*/true);
 	}
 
 	uint64_t mtp_w = 0u;
@@ -1138,10 +1027,6 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg, const ComputeB
 
 } /* anonymous namespace */
 
-static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<uint32_t>(GpuChoice::Cpu));
-static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
-static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
-
 float resolve_auto_discrete_budget_gb(float requested_gb,
 				      uint64_t total_vram_bytes,
 				      float fallback_gb)
@@ -1191,11 +1076,10 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
 
 AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
 {
-	const FitGpuChoice dev = fit_auto_prefill_chunk_device(
-		opts.mode, static_cast<FitGpuChoice>(opts.prefill_gpu));
-	if (dev == FitGpuChoice::Hip)
+	const GpuChoice dev = fit_auto_prefill_chunk_device(opts.mode, opts.prefill_gpu);
+	if (dev == GpuChoice::Hip)
 		return AutoChunkDevice::Hip;
-	if (dev == FitGpuChoice::Metal)
+	if (dev == GpuChoice::Metal)
 		return AutoChunkDevice::Metal;
 	return AutoChunkDevice::None;
 }
@@ -1203,10 +1087,10 @@ AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
 uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg,
                                     const CalibratedEngineOverrides &cal)
 {
-	const FitGpuChoice dev = (device == AutoChunkDevice::Hip)
-	                                 ? FitGpuChoice::Hip
-	                                 : ((device == AutoChunkDevice::Metal) ? FitGpuChoice::Metal
-	                                                                       : FitGpuChoice::Cpu);
+	const GpuChoice dev =
+		(device == AutoChunkDevice::Hip)
+			? GpuChoice::Hip
+			: ((device == AutoChunkDevice::Metal) ? GpuChoice::Metal : GpuChoice::Cpu);
 	return fit_auto_prefill_chunk_ceiling(dev, cfg.n_experts, cal);
 }
 
@@ -1335,251 +1219,61 @@ uint32_t clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_tokens)
 	return std::min(chunk, std::max(kDefaultPrefillChunk, backend_cap_tokens));
 }
 
-uint32_t resolve_split_layer(const ModelStore &store,
-			     const ModelConfig &cfg,
-			     const EngineOptions &opts)
+int resolve_live_fit_plan(const ModelStore &store, const ModelConfig &cfg,
+                          const EngineOptions &opts, const ComputeBackend *primary,
+                          const ComputeBackend *secondary, GpuChoice first_gpu,
+                          GpuChoice second_gpu, FitPlan &out_plan, std::string *err)
 {
-	if (cfg.n_layers < 2u)
-		return cfg.n_layers;
-	if (opts.split_layer > 0u && opts.split_layer < cfg.n_layers)
-		return opts.split_layer;
-
-	auto pick_clean_inkling2_split = [&](uint32_t target, auto &&fits) -> uint32_t {
-		const uint32_t cands[2] = {cfg.inkling2.loop_start, cfg.inkling2.loop_end};
-		uint32_t best = 0u;
-		uint32_t best_dist = UINT32_MAX;
-		for (uint32_t c : cands) {
-			if (c == 0u || c >= cfg.n_layers || !fits(c))
-				continue;
-			const uint32_t dist = (c >= target) ? (c - target) : (target - c);
-			if (best == 0u || dist < best_dist) {
-				best = c;
-				best_dist = dist;
-			}
-		}
-		return best;
-	};
-
-	const uint32_t kv_split_cap =
-		cfg.has_kv_sharing() ? std::min(cfg.n_layers - 1u, cfg.first_kv_producer_layer())
-				     : (cfg.n_layers - 1u);
-	const bool first_is_hip  = (opts.first_gpu == GpuChoice::Hip);
-	const bool second_is_hip = (opts.second_gpu == GpuChoice::Hip);
-	if (first_is_hip == second_is_hip) {
-		const uint32_t half =
-			std::min(kv_split_cap, std::max<uint32_t>(1u, cfg.n_layers / 2u));
-		if (cfg.is_inkling2()) {
-			const uint32_t clean = pick_clean_inkling2_split(half, [](uint32_t) { return true; });
-			if (clean > 0u)
-				return clean;
-		}
-		return half;
-	}
-	const double budget_bytes = resolve_hip_budget_bytes(opts);
-	const uint32_t ctx_len    = effective_context_len(cfg, opts);
-	const uint32_t n_slots    = effective_batch_slots(opts);
-	const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
-				    ? spec_max_verify_rows(opts) : 0u;
-	const uint32_t max_split = std::max<uint32_t>(1u, kv_split_cap);
-
-	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
-	std::vector<uint64_t> per_layer_total(cfg.n_layers, 0u);
-	uint64_t all_layers_bytes = 0u;
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		const uint64_t st_b = estimate_layer_state_vram_bytes(
-			cfg, l, ctx_len, hist_slots, n_slots, opts);
-		per_layer_total[l] = per_layer_w[l] + st_b;
-		all_layers_bytes += per_layer_total[l];
-	}
-
-	const uint64_t scratch_bytes = estimate_scratch_vram_bytes(
-		cfg, opts, /*experts_only=*/false, /*has_head=*/second_is_hip, ctx_len);
-
-	if (first_is_hip) {
-		uint64_t fixed_bytes = scratch_bytes;
-		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-			fixed_bytes += emb->total_nbytes();
-
-		const double hip_share =
-			(opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f)
-				? static_cast<double>(opts.calibrated.hip_split_ratio)
-				: 0.35;
-		const uint32_t bw_target = std::clamp<uint32_t>(
-			static_cast<uint32_t>(
-				std::lround(hip_share * static_cast<double>(cfg.n_layers))),
-			1u, max_split);
-		if (cfg.is_inkling2()) {
-			auto fits_fwd = [&](uint32_t c) {
-				uint64_t sum = fixed_bytes;
-				for (uint32_t l = 0u; l < c; l++)
-					sum += per_layer_total[l];
-				return static_cast<double>(sum) <= budget_bytes;
-			};
-			const uint32_t clean = pick_clean_inkling2_split(bw_target, fits_fwd);
-			if (clean > 0u)
-				return clean;
-		}
-
-		if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes)
-			return bw_target;
-
-		uint64_t accum = fixed_bytes;
-		uint32_t split = 0u;
-		for (uint32_t l = 0; l < max_split; l++) {
-			if (static_cast<double>(accum + per_layer_total[l]) > budget_bytes)
-				break;
-			accum += per_layer_total[l];
-			split = l + 1u;
-		}
-		return std::clamp<uint32_t>(split, 1u, max_split);
-	}
-
-	/* second_is_hip && !first_is_hip: HIP hosts tail layers [split, n_layers) + head */
-	const uint64_t fixed_bytes = scratch_bytes +
-				     estimate_head_weight_bytes(store, cfg, /*has_embed=*/false);
-	const double hip_share =
-		(opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f)
-			? static_cast<double>(opts.calibrated.hip_split_ratio)
-			: 0.35;
-	const uint32_t hip_target = std::clamp<uint32_t>(
-		static_cast<uint32_t>(std::lround(hip_share * static_cast<double>(cfg.n_layers))),
-		1u, max_split);
-	const uint32_t split_target = std::clamp<uint32_t>(cfg.n_layers - hip_target, 1u, max_split);
-	if (cfg.is_inkling2()) {
-		auto fits_rev = [&](uint32_t c) {
-			uint64_t sum = fixed_bytes;
-			for (uint32_t l = c; l < cfg.n_layers; l++)
-				sum += per_layer_total[l];
-			return static_cast<double>(sum) <= budget_bytes;
-		};
-		const uint32_t clean = pick_clean_inkling2_split(split_target, fits_rev);
-		if (clean > 0u)
-			return clean;
-	}
-
-	if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes)
-		return split_target;
-
-	uint64_t accum = fixed_bytes;
-	uint32_t hip_layers = 0u;
-	for (uint32_t l = cfg.n_layers; l-- > 1u; ) {
-		if (static_cast<double>(accum + per_layer_total[l]) > budget_bytes)
-			break;
-		accum += per_layer_total[l];
-		hip_layers++;
-	}
-	hip_layers = std::clamp<uint32_t>(hip_layers, 1u, max_split);
-	return std::clamp<uint32_t>(cfg.n_layers - hip_layers, 1u, max_split);
-}
-
-uint32_t resolve_prefill_accel_split_layer(const ModelStore &store, const ModelConfig &cfg,
-                                           const EngineOptions &opts, uint64_t prefill_budget_bytes)
-{
-	if (cfg.n_layers < 2u)
-		return 0u;
-	if (opts.split_layer > 0u)
-		return (opts.split_layer < cfg.n_layers) ? opts.split_layer : 0u;
-	if (prefill_budget_bytes == 0u)
-		return std::max<uint32_t>(1u, cfg.n_layers / 2u);
-
-	const uint32_t ctx_len = effective_context_len(cfg, opts);
-	const uint32_t kv_toks = (opts.kv_pool_tokens > 0u) ? opts.kv_pool_tokens : ctx_len;
-	EngineOptions sized_opts = with_prefill_chunk(
-		opts, (opts.prefill_chunk > 0u) ? opts.prefill_chunk : kDefaultPrefillChunk);
-	sized_opts.max_batch_size = 1u;
-	const bool discrete_prefill =
-		(opts.prefill_gpu == GpuChoice::Hip || opts.prefill_gpu == GpuChoice::Cuda);
-	const uint64_t kv_tok_bytes = kv_pool_token_bytes(cfg, sized_opts);
-	const uint64_t scratch_bytes = estimate_scratch_vram_bytes(
-		cfg, sized_opts, /*experts_only=*/false, /*has_head=*/false, ctx_len);
-
-	for (uint32_t k = cfg.n_layers - 1u; k >= 1u; k--) {
-		uint64_t bytes = 0u;
-		if (discrete_prefill) {
-			bytes = estimate_hip_resident_bytes(
-					store, cfg, sized_opts, ctx_len, /*effective_slots=*/1u,
-					/*hist_slots=*/0u, 0u, k, /*has_embed=*/true,
-					/*has_head=*/false, /*offloaded_experts=*/0u) +
-			        static_cast<uint64_t>(kv_toks) * count_paged_kv_layers(cfg, 0u, k) *
-			                kv_tok_bytes +
-			        scratch_bytes;
-		} else {
-			MetalSideSpec side = full_model_side(store, cfg, /*n_slots=*/1u,
-			                                     /*hist_slots=*/0u, kv_toks);
-			side.layer_end = k;
-			side.has_head = false;
-			bytes = estimate_metal_side_bytes(sized_opts, side);
-		}
-		if (bytes <= prefill_budget_bytes)
-			return k;
-	}
-	return 0u;
-}
-
-uint32_t resolve_hip_experts(const ModelStore &store,
-			     const ModelConfig &cfg,
-			     const EngineOptions &opts)
-{
-	const uint32_t max_exp = (cfg.n_experts > 1u) ? (cfg.n_experts - 1u) : 1u;
-	const bool has_cal_split =
-		opts.calibrated.hip_active && opts.calibrated.hip_split_ratio > 0.0f;
-	const double cal_hip_share =
-		has_cal_split ? static_cast<double>(opts.calibrated.hip_split_ratio) : 0.35;
-	double ratio = cal_hip_share;
-
-	if (std::isfinite(opts.expert_ratio) && opts.expert_ratio > 0.0f) {
-		ratio = std::clamp(static_cast<double>(opts.expert_ratio), 0.0, 1.0);
-	} else {
-		const bool first_is_hip  = (opts.first_gpu == GpuChoice::Hip);
-		const bool second_is_hip = (opts.second_gpu == GpuChoice::Hip);
-		const uint64_t total_exp_bytes = estimate_total_expert_bytes(store, cfg.n_layers);
-
-		if (total_exp_bytes > 0u && first_is_hip != second_is_hip) {
-			const double budget_bytes = resolve_hip_budget_bytes(opts);
-			const uint32_t ctx_len    = effective_context_len(cfg, opts);
-
-			if (second_is_hip) {
-				/* HIP is expert worker: fits worker experts + expert-only scratch */
-				const uint64_t scratch_b = estimate_scratch_vram_bytes(
-					cfg, opts, /*experts_only=*/true, /*has_head=*/false, ctx_len);
-				const double avail = std::max(0.0, budget_bytes - static_cast<double>(scratch_b));
-				ratio = std::min(cal_hip_share,
-				                 avail / static_cast<double>(total_exp_bytes));
-			} else {
-				/* HIP is trunk: hosts embed, head, non-expert layer weights, states, scratch + local experts */
-				uint64_t trunk_fixed = estimate_scratch_vram_bytes(
-					cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
-				if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-					trunk_fixed += emb->total_nbytes();
-				trunk_fixed += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
-
-				const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
-				const uint32_t n_slots = effective_batch_slots(opts);
-				uint64_t all_layer_w = 0u;
-				for (uint32_t l = 0; l < cfg.n_layers; l++) {
-					all_layer_w += per_layer_w[l];
-					trunk_fixed += estimate_layer_state_vram_bytes(
-						cfg, l, ctx_len, 0u, n_slots, opts);
-				}
-				if (all_layer_w > total_exp_bytes)
-					trunk_fixed += (all_layer_w - total_exp_bytes);
-
-				const double avail_for_hip_exp = std::max(
-					0.0, budget_bytes - static_cast<double>(trunk_fixed));
-				const double max_hip_frac = std::clamp(
-					avail_for_hip_exp / static_cast<double>(total_exp_bytes), 0.0, 1.0);
-				/* Worker ratio must absorb whatever experts do not fit in HIP trunk VRAM */
-				const double min_worker_ratio = 1.0 - max_hip_frac;
-				const double target_worker =
-					has_cal_split ? (1.0 - cal_hip_share) : 0.35;
-				ratio = std::max(target_worker, min_worker_ratio);
-			}
+	ModelFootprint fp;
+	inspect_model_footprint_store(store, cfg, opts.kv_type_k, opts.kv_type_v, fp,
+	                              opts.state_format);
+	if (!opts.mmproj_path.empty() && opts.vision_gpu != VisionGpuChoice::Disabled) {
+		std::string merr;
+		const int mrc = apply_mmproj_footprint(opts.mmproj_path, fp, &merr);
+		if (mrc != 0) {
+			set_err(err, "failed to size mmproj '" + opts.mmproj_path + "': " + merr);
+			return mrc;
 		}
 	}
+	EngineOptions fit_opts = opts;
+	fit_opts.auto_mode = false;
+	FitRequest freq;
+	const int frc = build_engine_fit_request(fit_opts, store, cfg, freq, err);
+	if (frc != 0)
+		return frc;
 
-	const long n = std::lround(ratio * static_cast<double>(cfg.n_experts));
-	const uint32_t clamped = (n <= 1) ? 1u : std::min<uint32_t>(static_cast<uint32_t>(n), max_exp);
-	return clamped;
+	const uint64_t metal_ws = std::max((first_gpu == GpuChoice::Metal && primary)
+	                                           ? primary->recommended_working_set_bytes()
+	                                           : 0u,
+	                                   (second_gpu == GpuChoice::Metal && secondary)
+	                                           ? secondary->recommended_working_set_bytes()
+	                                           : 0u);
+	const uint64_t metal_max_buf = std::max(
+		(first_gpu == GpuChoice::Metal && primary) ? primary->max_buffer_length() : 0u,
+		(second_gpu == GpuChoice::Metal && secondary) ? secondary->max_buffer_length()
+							      : 0u);
+	const uint64_t hip_vram = std::max(hip_total_vram_bytes(first_gpu, primary),
+	                                   hip_total_vram_bytes(second_gpu, secondary));
+	const bool need_hip = (first_gpu == GpuChoice::Hip || second_gpu == GpuChoice::Hip);
+	uint64_t hip_free = 0u;
+	if (need_hip && hip_vram > 0u) {
+		uint64_t live_tot = 0u;
+		uint64_t live_free = 0u;
+		if (probe_hip_device_vram(opts.hip_lib_path, live_tot, live_free) && live_free > 0u)
+			hip_free = std::min(live_free, hip_vram);
+		else
+			hip_free = hip_vram;
+	}
+	HardwareProfile hw =
+		detect_host_hardware_profile(need_hip, hip_vram, hip_free, 0u, metal_ws);
+	hw.metal_max_buffer_bytes = metal_max_buf;
+	const auto *pri_mc = primary ? primary->moe_cache_capability() : nullptr;
+	const auto *sec_mc = secondary ? secondary->moe_cache_capability() : nullptr;
+	hw.grouped_moe_prefill_cap =
+		std::max(pri_mc ? pri_mc->max_grouped_moe_prefill_tokens() : 0u,
+	                 sec_mc ? sec_mc->max_grouped_moe_prefill_tokens() : 0u);
+	out_plan = plan_model_fit(fp, hw, freq);
+	return 0;
 }
 
 void DualGpuEngine::sync_backends()
@@ -2487,12 +2181,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -ENOMEM;
 			}
 			opts_.mode = plan.chosen_mode;
-			opts_.first_gpu   = static_cast<GpuChoice>(plan.first_gpu);
-			opts_.second_gpu  = static_cast<GpuChoice>(plan.second_gpu);
+			opts_.first_gpu = plan.first_gpu;
+			opts_.second_gpu = plan.second_gpu;
 			if (opts_.mode == ExecMode::PrefillDecode ||
 			    opts_.mode == ExecMode::PrefillAccel) {
-				opts_.prefill_gpu = static_cast<GpuChoice>(plan.first_gpu);
-				opts_.decode_gpu = static_cast<GpuChoice>(plan.second_gpu);
+				opts_.prefill_gpu = plan.first_gpu;
+				opts_.decode_gpu = plan.second_gpu;
 				if (plan.resolved_pd_min_prompt_tokens > 0u &&
 				    opts_.explicit_flags.cli_parsed &&
 				    !opts_.explicit_flags.pd_min_prompt_tokens_set) {
@@ -2664,6 +2358,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
+		if (cfg_.has_kv_sharing() && opts_.split_layer > 0u &&
+		    opts_.split_layer > cfg_.first_kv_producer_layer()) {
+			set_err(err, "layer-split split_layer (" +
+			                     std::to_string(opts_.split_layer) +
+			                     ") crosses KV-sharing producer boundary (must be <= " +
+			                     std::to_string(cfg_.first_kv_producer_layer()) + ")");
+			shutdown();
+			return -EINVAL;
+		}
 		/* The HIP backend is created first: the auto VRAM budget behind the split comes from its reported VRAM. */
 		if (!(primary_ = make_backend(opts_.first_gpu, err)) ||
 		    !(secondary_ = make_backend(opts_.second_gpu, err))) {
@@ -2673,7 +2376,25 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.first_gpu, primary_.get()),
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
 
-		resolved_split_layer_ = resolve_split_layer(*store_, cfg_, opts_);
+		FitPlan ls_plan;
+		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
+		                           opts_.first_gpu, opts_.second_gpu, ls_plan, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+		if (!ls_plan.fits) {
+			set_err(err, ls_plan.reason);
+			shutdown();
+			return -ENOMEM;
+		}
+		fit_reason_ = ls_plan.reason;
+		resolved_split_layer_ = ls_plan.split_layer;
+		if (opts_.split_layer == 0u && resolved_split_layer_ > 0u)
+			opts_.split_layer = resolved_split_layer_;
+		if (ls_plan.moe_cache_enabled && opts_.moe_cache_slots == 0u &&
+		    ls_plan.moe_cache_slots > 0u)
+			opts_.moe_cache_slots = ls_plan.moe_cache_slots;
 		if (cfg_.has_kv_sharing()) {
 			const uint32_t first_prod = cfg_.first_kv_producer_layer();
 			if (resolved_split_layer_ == 0u || resolved_split_layer_ > first_prod) {
@@ -2851,7 +2572,30 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.first_gpu, primary_.get()),
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
-		resolved_hip_experts_ = resolve_hip_experts(*store_, cfg_, opts_);
+		FitPlan es_plan;
+		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
+		                           opts_.first_gpu, opts_.second_gpu, es_plan, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+		if (!es_plan.fits) {
+			set_err(err, es_plan.reason);
+			shutdown();
+			return -ENOMEM;
+		}
+		fit_reason_ = es_plan.reason;
+		if (opts_.expert_ratio == 0.0f && es_plan.expert_ratio > 0.0f)
+			opts_.expert_ratio = es_plan.expert_ratio;
+		if (es_plan.moe_cache_enabled && opts_.moe_cache_slots == 0u &&
+		    es_plan.moe_cache_slots > 0u)
+			opts_.moe_cache_slots = es_plan.moe_cache_slots;
+		const uint32_t es_max_exp = (cfg_.n_experts > 1u) ? (cfg_.n_experts - 1u) : 1u;
+		const long es_n = std::lround(static_cast<double>(es_plan.expert_ratio) *
+		                              static_cast<double>(cfg_.n_experts));
+		resolved_hip_experts_ =
+			(es_n <= 1) ? 1u
+				    : std::min<uint32_t>(static_cast<uint32_t>(es_n), es_max_exp);
 
 		const uint32_t pri_local_exps = (cfg_.n_experts > resolved_hip_experts_)
 		                                        ? (cfg_.n_experts - resolved_hip_experts_)
@@ -3663,20 +3407,38 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					  sec_discrete, 0u, cfg_.n_layers, true, true),
 			opts_.decode_gpu == GpuChoice::Metal ? secondary_->max_buffer_length()
 							     : 0u);
+		FitPlan pa_plan;
+		rc = resolve_live_fit_plan(*store_, cfg_, opts_, primary_.get(), secondary_.get(),
+		                           opts_.prefill_gpu, opts_.decode_gpu, pa_plan, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+		if (!pa_plan.fits) {
+			set_err(err, pa_plan.reason);
+			shutdown();
+			return -ENOMEM;
+		}
+		fit_reason_ = pa_plan.reason;
+		resolved_split_layer_ = pa_plan.split_layer;
+		if (opts_.split_layer == 0u && resolved_split_layer_ > 0u)
+			opts_.split_layer = resolved_split_layer_;
+		if (resolved_split_layer_ == 0u || resolved_split_layer_ >= cfg_.n_layers) {
+			set_err(err, "prefill-accel: layer 0 does not fit within the prefill GPU "
+			             "VRAM budget");
+			shutdown();
+			return -ENOMEM;
+		}
+
 		const MetalSideSpec dec_side =
 			full_model_side(*store_, cfg_, effective_slots_, 0u, sec_pool_tokens);
-		const uint64_t initial_dec_bytes = estimate_metal_side_bytes(
-			with_prefill_chunk(opts_, std::max(effective_slots_, opts_.prefill_chunk)),
-			dec_side);
-
-		uint64_t prefill_budget_bytes = 0u;
+		const EngineOptions dec_opts =
+			with_prefill_chunk(opts_, std::max(effective_slots_, opts_.prefill_chunk));
+		const uint64_t initial_dec_bytes = estimate_metal_side_bytes(dec_opts, dec_side);
 		uint64_t same_device_dec_bytes = 0u;
-		if (opts_.prefill_gpu == GpuChoice::Hip) {
-			const uint64_t hb = static_cast<uint64_t>(resolve_hip_budget_bytes(opts_));
-			if (opts_.decode_gpu == GpuChoice::Hip) {
-				const EngineOptions dec_opts = with_prefill_chunk(
-					opts_, std::max(effective_slots_, opts_.prefill_chunk));
-				const uint64_t sec_hip_bytes =
+		if (opts_.prefill_gpu == opts_.decode_gpu) {
+			if (opts_.prefill_gpu == GpuChoice::Hip) {
+				same_device_dec_bytes =
 					estimate_hip_resident_bytes(
 						*store_, cfg_, dec_opts, opts_.context_len,
 						effective_slots_, /*hist_slots=*/0u, 0u,
@@ -3688,52 +3450,9 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					estimate_scratch_vram_bytes(
 						cfg_, dec_opts, /*experts_only=*/false,
 						/*has_head=*/true, opts_.context_len);
-				if (sec_hip_bytes >= hb) {
-					set_err(err, "prefill-accel: full decode model already "
-					             "exhausts the shared "
-					             "HIP VRAM budget");
-					shutdown();
-					return -ENOMEM;
-				}
-				prefill_budget_bytes = hb - sec_hip_bytes;
-				same_device_dec_bytes = sec_hip_bytes;
-			} else {
-				prefill_budget_bytes = hb;
+			} else if (opts_.prefill_gpu == GpuChoice::Metal) {
+				same_device_dec_bytes = initial_dec_bytes;
 			}
-		} else if (opts_.prefill_gpu == GpuChoice::Metal) {
-			const uint64_t mb =
-				metal_budget_bytes_for(opts_, GpuChoice::Metal, primary_.get());
-			if (mb > 0u) {
-				if (opts_.decode_gpu == GpuChoice::Metal) {
-					if (initial_dec_bytes >= mb) {
-						rc = check_metal_working_set_preflight(
-							initial_dec_bytes, mb, opts_.mode,
-							opts_.split_layer, opts_.expert_ratio, err);
-						if (rc == 0) {
-							set_err(err, "prefill-accel: full decode "
-							             "model already "
-							             "exhausts the shared Metal "
-							             "working-set budget");
-							rc = -ENOMEM;
-						}
-						shutdown();
-						return rc;
-					}
-					prefill_budget_bytes = mb - initial_dec_bytes;
-					same_device_dec_bytes = initial_dec_bytes;
-				} else {
-					prefill_budget_bytes = mb;
-				}
-			}
-		}
-
-		resolved_split_layer_ = resolve_prefill_accel_split_layer(*store_, cfg_, opts_,
-		                                                          prefill_budget_bytes);
-		if (resolved_split_layer_ == 0u || resolved_split_layer_ >= cfg_.n_layers) {
-			set_err(err, "prefill-accel: layer 0 does not fit within the prefill GPU "
-			             "VRAM budget");
-			shutdown();
-			return -ENOMEM;
 		}
 
 		const uint32_t pri_pool_tokens = clamp_kv_pool_to_buffer_limit(

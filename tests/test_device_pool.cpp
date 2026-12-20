@@ -495,13 +495,13 @@ void test_explicit_split_reservations()
 	DevicePoolManager pool(c.ops());
 	/* Layer split with the GPUs reversed (by default the R9700 comes first) and a fixed split layer. */
 	RouterModelConfig layers = make_model(c, "rev-layers", 30 * kGiB, "layer-split");
-	layers.first_gpu   = FitGpuChoice::Metal;
-	layers.second_gpu  = FitGpuChoice::Hip;
+	layers.first_gpu = GpuChoice::Metal;
+	layers.second_gpu = GpuChoice::Hip;
 	layers.split_layer = 8u;
 	/* Expert split with the GPUs reversed (by default Metal hosts the trunk) and a fixed ratio. */
 	RouterModelConfig experts = make_model(c, "rev-experts", 20 * kGiB, "expert-split");
-	experts.first_gpu    = FitGpuChoice::Hip;
-	experts.second_gpu   = FitGpuChoice::Metal;
+	experts.first_gpu = GpuChoice::Hip;
+	experts.second_gpu = GpuChoice::Metal;
 	experts.expert_ratio = 0.25;
 	ModelFootprint moe      = make_footprint(20 * kGiB);
 	moe.is_moe              = true;
@@ -546,8 +546,8 @@ void test_explicit_split_reservations()
 		FakeCluster c_pa;
 		DevicePoolManager pool_pa(c_pa.ops());
 		RouterModelConfig pa = make_model(c_pa, "big-pa", 30 * kGiB, "prefill-accel");
-		pa.prefill_gpu = FitGpuChoice::Hip;
-		pa.decode_gpu = FitGpuChoice::Metal;
+		pa.prefill_gpu = GpuChoice::Hip;
+		pa.decode_gpu = GpuChoice::Metal;
 		pa.pd_min_prompt_tokens = 512u;
 		init_ok(pool_pa, make_config({pa}));
 		AcquireResult r = pool_pa.acquire("big-pa", 0u);
@@ -1584,14 +1584,14 @@ void test_child_args()
 	m.default_enable_thinking = false;
 	m.hip_vram_budget_gb = 20.0;
 	m.metal_vram_budget_gb = 30.5;
-	m.prefill_gpu       = FitGpuChoice::Hip;
-	m.decode_gpu        = FitGpuChoice::Metal;
+	m.prefill_gpu = GpuChoice::Hip;
+	m.decode_gpu = GpuChoice::Metal;
 	m.extra_args        = {"--no-hip-graph", "--prefill-chunk", "256"};
 
 	FitPlan plan;
 	plan.chosen_mode          = FitExecMode::LayerSplit;
-	plan.first_gpu            = FitGpuChoice::Hip;
-	plan.second_gpu           = FitGpuChoice::Metal;
+	plan.first_gpu = GpuChoice::Hip;
+	plan.second_gpu = GpuChoice::Metal;
 	plan.split_layer          = 20u;
 	plan.resolved_context_len = 8192u;
 
@@ -1658,8 +1658,8 @@ void test_child_args()
 	tuned.id           = "t";
 	tuned.model_path   = "/m";
 	tuned.split_layer  = 12u;
-	tuned.first_gpu    = FitGpuChoice::Metal;
-	tuned.second_gpu   = FitGpuChoice::Metal;
+	tuned.first_gpu = GpuChoice::Metal;
+	tuned.second_gpu = GpuChoice::Metal;
 	tuned.expert_ratio = 0.5;
 	const std::vector<std::string> a = build_child_serve_args(tuned, plan, "/p");
 	CHECK_STR(flag_value(a, "--split-layer"), "20");
@@ -1678,8 +1678,8 @@ void test_child_args()
 
 	FitPlan experts;
 	experts.chosen_mode          = FitExecMode::ExpertSplit;
-	experts.first_gpu            = FitGpuChoice::Metal;
-	experts.second_gpu           = FitGpuChoice::Hip;
+	experts.first_gpu = GpuChoice::Metal;
+	experts.second_gpu = GpuChoice::Hip;
 	experts.expert_ratio         = 0.75f;
 	experts.resolved_context_len = 2048u;
 	const std::vector<std::string> x = build_child_serve_args(tuned, experts, "/p");
@@ -2393,8 +2393,8 @@ void test_lora_per_layer_footprint_and_auto_isq()
 			m.model_path = "/models/base.gguf";
 			m.mode_auto = false;
 			m.mode = FitExecMode::LayerSplit;
-			m.first_gpu = FitGpuChoice::Metal;
-			m.second_gpu = FitGpuChoice::Hip;
+			m.first_gpu = GpuChoice::Metal;
+			m.second_gpu = GpuChoice::Hip;
 			m.split_layer = 2u;
 			m.loras = loras;
 			RouterConfig cfg;
@@ -2647,8 +2647,8 @@ void test_router_drafter_sizing_matches_geometry()
 		m.model_path = "mem://spec-d2";
 		m.mode_auto = false;
 		m.mode = FitExecMode::Speculative;
-		m.first_gpu = FitGpuChoice::Metal;
-		m.second_gpu = FitGpuChoice::Hip;
+		m.first_gpu = GpuChoice::Metal;
+		m.second_gpu = GpuChoice::Hip;
 		m.context_len = 2048u;
 		m.dflash2_model_path = d2_dir;
 		m.draft_tokens = draft_tokens;
@@ -2673,8 +2673,8 @@ void test_router_drafter_sizing_matches_geometry()
 		m.model_path = "mem://spec-e3";
 		m.mode_auto = false;
 		m.mode = FitExecMode::Speculative;
-		m.first_gpu = FitGpuChoice::Metal;
-		m.second_gpu = FitGpuChoice::Hip;
+		m.first_gpu = GpuChoice::Metal;
+		m.second_gpu = GpuChoice::Hip;
 		m.context_len = 2048u;
 		m.eagle3_model_path = e3_dir;
 		m.draft_tokens = draft_tokens;
@@ -2796,8 +2796,8 @@ void test_router_drafter_sizing_matches_geometry()
 		m.model_path = "mem://spec-ext";
 		m.mode_auto = false;
 		m.mode = FitExecMode::Speculative;
-		m.first_gpu = FitGpuChoice::Hip;
-		m.second_gpu = FitGpuChoice::Hip;
+		m.first_gpu = GpuChoice::Hip;
+		m.second_gpu = GpuChoice::Hip;
 		m.context_len = 2048u;
 		m.draft_model_path = draft_path;
 		m.draft_tokens = draft_tokens;

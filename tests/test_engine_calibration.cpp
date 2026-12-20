@@ -494,9 +494,9 @@ void test_model_fit_calibrated_split_tiebreak()
 	req.mode_explicit = true;
 	req.explicit_mode = FitExecMode::LayerSplit;
 	req.has_first_gpu = true;
-	req.first_gpu = FitGpuChoice::Hip;
+	req.first_gpu = GpuChoice::Hip;
 	req.has_second_gpu = true;
-	req.second_gpu = FitGpuChoice::Metal;
+	req.second_gpu = GpuChoice::Metal;
 	req.requested_context_len = 4096u;
 	req.max_batch_size = 1u;
 
@@ -611,9 +611,9 @@ void test_round1_hardening_and_edge_cases()
 	mreq.mode_explicit = true;
 	mreq.explicit_mode = FitExecMode::ExpertSplit;
 	mreq.has_first_gpu = true;
-	mreq.first_gpu = FitGpuChoice::Metal;
+	mreq.first_gpu = GpuChoice::Metal;
 	mreq.has_second_gpu = true;
-	mreq.second_gpu = FitGpuChoice::Hip;
+	mreq.second_gpu = GpuChoice::Hip;
 	mreq.requested_context_len = 4096u;
 	mreq.max_batch_size = 1u;
 
