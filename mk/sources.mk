@@ -117,6 +117,7 @@ ENGINE_FULL_EXTRA_NAMES := \
 	hip_quant_fitq \
 	hip_quant_awq_gptq \
 	hip_graph_cache \
+	sidecar_hip \
 	backend_hip \
 	inkling2_hip \
 	sampling \
