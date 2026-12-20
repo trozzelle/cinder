@@ -156,6 +156,7 @@ ENGINE_METAL_CORE_NAMES := \
 	metal_quant_awq_gptq \
 	metal_runtime \
 	metal_residency \
+	sidecar_metal \
 	backend_metal \
 	inkling2_metal
 

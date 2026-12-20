@@ -26,6 +26,7 @@
 #include "ggml_dequant.h"
 #include "mini_gguf.h"
 #include "model_store.h"
+#include "sidecar_metal.h"
 #include "spec_drafter.h"
 
 #include <algorithm>
@@ -1017,11 +1018,50 @@ void test_nonfinite_rejection_and_error_safety()
 	      "has_loaded(Eagle3) false after clear_weights/reload");
 }
 
+void test_standalone_sidecar_metal_host_factory()
+{
+	MetalRuntime rt;
+	MetalQuantRegistry qreg;
+	MetalSidecarTargetBridge bridge{};
+	auto host = make_metal_sidecar_drafter_host(rt, qreg, bridge);
+	CHECK(host != nullptr, "make_metal_sidecar_drafter_host returns non-null");
+	CHECK(!host->has_loaded(SidecarDrafterKind::DFlash2) &&
+	              !host->has_loaded(SidecarDrafterKind::Eagle3),
+	      "fresh SidecarMetalHost reports nothing loaded");
+	std::string err;
+	CHECK(host->load(SidecarDrafterKind::Eagle3, "/nonexistent", &err) == -ENOTSUP,
+	      "uninitialized MetalRuntime rejects sidecar load with -ENOTSUP");
+
+	MetalRuntimeConfig rcfg{};
+	rcfg.residency_label = "test-sidecar-metal";
+	if (rt.init(rcfg, &err) != 0)
+		return;
+	CHECK(qreg.init_pipelines(rt.device(), rt.library(), rt.metal4_library()) == 0,
+	      "init MetalQuantRegistry pipelines");
+	SidecarTargetBridge tb{};
+	tb.has_trunk_layers = false;
+	bridge.target_view = [&]() { return tb; };
+	auto host2 = make_metal_sidecar_drafter_host(rt, qreg, bridge);
+	CHECK(host2->load(SidecarDrafterKind::DFlash2, "/nonexistent", &err) == -EINVAL,
+	      "initialized runtime without trunk layers rejects DFlash2 load with -EINVAL");
+	CHECK(host2->load(SidecarDrafterKind::Eagle3, "/nonexistent", &err) == -EINVAL,
+	      "initialized runtime without trunk layers rejects EAGLE-3 load with -EINVAL");
+	CHECK(host2->commit_taps(nullptr, 1u) == -EINVAL,
+	      "commit_taps rejects n_accepted > tap_stage_rows with -EINVAL");
+	CHECK(host2->commit_taps(nullptr, 0u) == 0 && host2->reset_state() == 0,
+	      "zero-accept commit_taps and reset_state succeed on empty SidecarMetalHost");
+	host2.reset();
+	host.reset();
+	qreg.release_pipelines();
+	rt.shutdown();
+}
+
 } /* namespace */
 
 int main()
 {
 	@autoreleasepool {
+		test_standalone_sidecar_metal_host_factory();
 		test_cpu_metal_parity_variants();
 		test_chunked_commit_and_state_lifecycle();
 		test_cpu_metal_parity_mhc_trunk();
