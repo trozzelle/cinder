@@ -65,10 +65,10 @@ std::string url_decode(std::string_view sv, bool plus_as_space = true)
 	return out;
 }
 
-std::string make_detail_json(const std::string &detail)
+std::string make_detail_json(std::string_view detail)
 {
 	JsonValue obj = JsonValue::make_object();
-	obj["detail"] = JsonValue(detail);
+	obj["detail"] = JsonValue(std::string(detail));
 	return json_stringify(obj);
 }
 
@@ -82,7 +82,7 @@ ScopeHttpResponse make_json_response(int status, std::string body)
 	return resp;
 }
 
-ScopeHttpResponse make_error_response(int status, const std::string &detail)
+ScopeHttpResponse make_error_response(int status, std::string_view detail)
 {
 	return make_json_response(status, make_detail_json(detail));
 }
@@ -1227,7 +1227,7 @@ ScopeHttpResponse handle_steering_chats(const ScopeHttpRequest &req, const Scope
 
 	static constexpr size_t kPrefixLen = std::char_traits<char>::length("/scope/api/steering/");
 	static constexpr size_t kSuffixLen = std::char_traits<char>::length("/chats");
-	const std::string raw_name =
+	const std::string_view raw_name =
 		req.path.substr(kPrefixLen, req.path.size() - kPrefixLen - kSuffixLen);
 	const std::string cname = url_decode(raw_name, false);
 	if (!is_valid_steer_name(cname))
@@ -1694,10 +1694,12 @@ ScopeHttpResponse handle_lookup(const ScopeHttpRequest &req, const ScopeRouterDe
 		},
 		&run->cancel_flag, &run_err);
 
-	if (run_rc == -ECANCELED)
+	if (run_rc == -ECANCELED) {
+		const bool stopping = is_stopping();
 		return finish_run(
-			is_stopping() ? 503 : 409,
-			make_detail_json(is_stopping() ? "server stopping" : "lookup cancelled"));
+			stopping ? 503 : 409,
+			make_detail_json(stopping ? "server stopping" : "lookup cancelled"));
+	}
 	if (run_rc == -EBUSY || run_rc == -EAGAIN)
 		return finish_run(503, make_detail_json(run_err.empty()
 		                                                ? "server busy: lookup queue full"

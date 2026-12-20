@@ -2896,8 +2896,8 @@ static void test_zero_socket_scope_router()
 		reloaded_best = best;
 	};
 
-	auto make_req = [](const std::string &method, const std::string &path,
-	                   const std::string &query = "", const std::string &body = "") {
+	auto make_req = [](std::string_view method, std::string_view path,
+	                   std::string_view query = {}, std::string_view body = {}) {
 		ScopeHttpRequest r;
 		r.method = method;
 		r.path = path;

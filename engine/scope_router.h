@@ -43,14 +43,14 @@ struct ScopeStatusSnapshot {
 };
 
 struct ScopeHttpRequest {
-	std::string method;
-	std::string path;
-	std::string query;
-	std::string body;
+	std::string_view method;
+	std::string_view path;
+	std::string_view query;
+	std::string_view body;
 	bool is_loopback = true;
 	bool headers_valid = true;
-	std::string header_error;
-	std::string allowed_origin;
+	std::string_view header_error;
+	std::string_view allowed_origin;
 };
 
 struct ScopeHttpResponse {
