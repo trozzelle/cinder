@@ -940,6 +940,11 @@ struct DualGpuEngine::ExecState : public TopologyHost {
 					   uint32_t commit_idx,
 					   bool done,
 					   std::string *err);
+	int commit_verified_round_prefix(SlotCtx &slot, const std::vector<int32_t> &verify_tokens,
+	                                 uint32_t K, uint32_t n_accepted, int32_t bonus_tok,
+	                                 uint32_t eff_ctx_len, bool solo_spec_hooks,
+	                                 bool from_prediction, const float *dump_logits_rows,
+	                                 uint32_t vocab_size, std::string *err);
 	int run_speculative_round_slot0(SlotCtx &slot, std::string *err);
 	bool is_slot_multislot_spec_eligible(const SlotCtx &sl) const;
 	bool is_slot_prediction_verify_eligible(const SlotCtx &sl) const;
@@ -3986,6 +3991,124 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 	return 0;
 }
 
+int DualGpuEngine::ExecState::commit_verified_round_prefix(
+	SlotCtx &slot, const std::vector<int32_t> &verify_tokens, uint32_t K, uint32_t n_accepted,
+	int32_t bonus_tok, uint32_t eff_ctx_len, bool solo_spec_hooks, bool from_prediction,
+	const float *dump_logits_rows, uint32_t vocab_size, std::string *err)
+{
+	bool done = false;
+	bool stopped_in_drafts = false;
+	uint32_t emitted_accepted = 0u;
+	uint32_t last_logit_idx = n_accepted;
+
+	for (uint32_t i = 0u; i < n_accepted; i++) {
+		const int32_t tok = verify_tokens[i + 1u];
+		last_logit_idx = i;
+		emit_token(slot, tok);
+		emitted_accepted++;
+		if (!from_prediction && slot.resumable.pred_cursor.initialized())
+			slot.resumable.pred_cursor.on_standard_token(
+				tok, slot.resumable.stats.generated_ids);
+		if (should_stop_slot(slot, tok, /*check_context=*/false)) {
+			if (is_req_cancelled(slot.resumable.item.req))
+				slot.resumable.stats.cancelled = true;
+			done = true;
+			stopped_in_drafts = true;
+			break;
+		}
+	}
+
+	if (!done && slot.resumable.stats.generated_tokens < slot.resumable.item.req.max_tokens) {
+		last_logit_idx = n_accepted;
+		emit_token(slot, bonus_tok);
+		if (!from_prediction && slot.resumable.pred_cursor.initialized())
+			slot.resumable.pred_cursor.on_standard_token(
+				bonus_tok, slot.resumable.stats.generated_ids);
+		if (should_stop_slot(slot, bonus_tok, /*check_context=*/false)) {
+			if (is_req_cancelled(slot.resumable.item.req))
+				slot.resumable.stats.cancelled = true;
+			done = true;
+		}
+	}
+
+	if (from_prediction) {
+		const uint32_t eff_drafted = stopped_in_drafts ? emitted_accepted : K;
+		slot.resumable.pred_cursor.on_verify_result(eff_drafted, emitted_accepted,
+		                                            done ? -1 : bonus_tok,
+		                                            slot.resumable.stats.generated_ids);
+		const PredictionStats pstats = slot.resumable.pred_cursor.stats();
+		slot.resumable.stats.accepted_prediction_tokens = pstats.accepted_tokens;
+		slot.resumable.stats.rejected_prediction_tokens = pstats.rejected_tokens;
+	}
+
+	if (dump_logits_rows != nullptr && vocab_size > 0u) {
+		const float *src =
+			dump_logits_rows + static_cast<size_t>(last_logit_idx) * vocab_size;
+		slot.resumable.stats.last_logits.assign(src, src + vocab_size);
+	}
+
+	const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
+	const uint32_t accepted_prefix_len = commit_idx + 1u;
+
+	SpecDrafter *drafter = eng_.spec_drafter_.get();
+	bool state_committed = false;
+	if (solo_spec_hooks) {
+		if (!done ||
+		    (!slot.resumable.stats.cancelled && !slot.resumable.stats.stopped_by_sequence &&
+		     eng_.prefix_cache_ && eng_.prefix_cache_->enabled())) {
+			const int rc = commit_speculative_round_state(slot, verify_tokens, K,
+			                                              commit_idx, done, err);
+			if (rc != 0)
+				return rc;
+			state_committed = true;
+		}
+	}
+
+	const uint32_t prev_pos = slot.resumable.pos;
+	for (uint32_t j = 0u; j < accepted_prefix_len; j++)
+		slot.resumable.processed.push_back(prefix_key_for_token(
+			slot.resumable.item.lora_sig, slot.resumable.item.prompt_cache_salt,
+			verify_tokens[j]));
+	slot.resumable.pos += accepted_prefix_len;
+	slot.resumable.cur_tok = bonus_tok;
+
+	if (!done && hybrid_copy_enabled(slot)) {
+		/* The history already ends with the anchor: add the accepted drafts and the new anchor. */
+		if (commit_idx > 0u)
+			slot.resumable.copy_matcher.append_tokens(verify_tokens.data() + 1u,
+			                                          commit_idx);
+		slot.resumable.copy_matcher.append_tokens(&bonus_tok, 1u);
+	}
+
+	/*
+	 * Seal full 16-token KV blocks ONLY after acceptance for [prev_pos, prev_pos + accepted],
+	 * and trim any trailing unhashed blocks allocated for rejected draft tokens.
+	 */
+	if (!slot.resumable.stats.cancelled) {
+		const uint32_t keep_blks = KvBlockPool::blocks_for_tokens(slot.resumable.pos);
+		const bool sec_kv = solo_spec_hooks && drafter &&
+		                    drafter->owns_secondary_kv_blocks() && state_committed;
+		if (commit_idx < K && eng_.primary_->bind_thread() == 0)
+			eng_.primary_->truncate_slot_kv_blocks(slot.id, keep_blks);
+		if (sec_kv && commit_idx < K)
+			drafter->truncate_kv_on_reject(keep_blks);
+		commit_slot_kv_blocks(slot.id, slot.resumable.processed.data(), prev_pos,
+		                      accepted_prefix_len, sec_kv);
+	}
+
+	if (done || slot.resumable.pos >= eff_ctx_len) {
+		if (solo_spec_hooks)
+			disable_spec_history_mode(slot);
+		if (!slot.resumable.stats.cancelled && !slot.resumable.stats.stopped_by_sequence &&
+		    slot.resumable.pos < eng_.opts_.context_len) {
+			save_slot_checkpoint(slot, slot.resumable.pos, solo_spec_hooks,
+			                     solo_spec_hooks ? slot.cur_mtp_h_offset : 0u);
+		}
+		finish_slot(slot.id, 0, "");
+	}
+	return 0;
+}
+
 int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::string *err)
 {
 	SpecDrafter *drafter = eng_.spec_drafter_.get();
@@ -4214,88 +4337,12 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	}
 
 	eng_.refresh_kv_pool_stats();
-	bool done = false;
-	uint32_t last_logit_idx = n_accepted;
-
-	for (uint32_t i = 0u; i < n_accepted; i++) {
-		const int32_t tok = verify_tokens_[i + 1u];
-		last_logit_idx = i;
-		emit_token(slot, tok);
-		if (should_stop_slot(slot, tok, /*check_context=*/false)) {
-			if (is_req_cancelled(slot.resumable.item.req))
-				slot.resumable.stats.cancelled = true;
-			done = true;
-			break;
-		}
-	}
-
-	if (!done && slot.resumable.stats.generated_tokens < max_tokens) {
-		last_logit_idx = n_accepted;
-		emit_token(slot, bonus_tok);
-		if (should_stop_slot(slot, bonus_tok, /*check_context=*/false)) {
-			if (is_req_cancelled(slot.resumable.item.req))
-				slot.resumable.stats.cancelled = true;
-			done = true;
-		}
-	}
-
-	if (eng_.opts_.dump_logits) {
-		const std::vector<float> &rows = constraint ? verify_raw_logits_ : verify_logits_;
-		const float *src = rows.data() + static_cast<size_t>(last_logit_idx) * V;
-		slot.resumable.stats.last_logits.assign(src, src + V);
-	}
-
-	const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
-	const uint32_t accepted_prefix_len = commit_idx + 1u;
-
-	bool state_committed = false;
-	if (!done ||
-	    (!slot.resumable.stats.cancelled && !slot.resumable.stats.stopped_by_sequence &&
-	     eng_.prefix_cache_ && eng_.prefix_cache_->enabled())) {
-		rc = commit_speculative_round_state(slot, verify_tokens_, K, commit_idx, done, err);
-		if (rc != 0)
-			return rc;
-		state_committed = true;
-	}
-
-	const uint32_t prev_pos = slot.resumable.pos;
-	for (uint32_t j = 0u; j < accepted_prefix_len; j++)
-		slot.resumable.processed.push_back(prefix_key_for_token(
-			slot.resumable.item.lora_sig, slot.resumable.item.prompt_cache_salt,
-			verify_tokens_[j]));
-	slot.resumable.pos += accepted_prefix_len;
-	slot.resumable.cur_tok = bonus_tok;
-	if (!done && hybrid_copy_enabled(slot)) {
-		/* The history already ends with the anchor: add the accepted drafts and the new anchor. */
-		if (commit_idx > 0u)
-			slot.resumable.copy_matcher.append_tokens(verify_tokens_.data() + 1u,
-			                                          commit_idx);
-		slot.resumable.copy_matcher.append_tokens(&bonus_tok, 1u);
-	}
-
-	/*
-	 * Seal full 16-token KV blocks ONLY after acceptance for [prev_pos, prev_pos + accepted],
-	 * and trim any trailing unhashed blocks allocated for rejected draft tokens.
-	 */
-	if (!slot.resumable.stats.cancelled) {
-		const uint32_t keep_blks = KvBlockPool::blocks_for_tokens(slot.resumable.pos);
-		const bool sec_kv = drafter->owns_secondary_kv_blocks() && state_committed;
-		if (commit_idx < K && eng_.primary_->bind_thread() == 0)
-			eng_.primary_->truncate_slot_kv_blocks(0u, keep_blks);
-		if (sec_kv && commit_idx < K)
-			drafter->truncate_kv_on_reject(keep_blks);
-		commit_slot_kv_blocks(0u, slot.resumable.processed.data(), prev_pos,
-		                      accepted_prefix_len, sec_kv);
-	}
-
-	if (done || slot.resumable.pos >= eff_ctx_len) {
-		disable_spec_history_mode(slot);
-		if (!slot.resumable.stats.cancelled && !slot.resumable.stats.stopped_by_sequence &&
-		    slot.resumable.pos < eng_.opts_.context_len)
-			save_slot_checkpoint(slot, slot.resumable.pos, true, slot.cur_mtp_h_offset);
-		finish_slot(slot.id, 0, "");
-	}
-	return 0;
+	const float *dump_rows = eng_.opts_.dump_logits ? (constraint ? verify_raw_logits_.data()
+	                                                              : verify_logits_.data())
+	                                                : nullptr;
+	return commit_verified_round_prefix(slot, verify_tokens_, K, n_accepted, bonus_tok,
+	                                    eff_ctx_len, /*solo_spec_hooks=*/true,
+	                                    /*from_prediction=*/false, dump_rows, V, err);
 }
 
 bool DualGpuEngine::ExecState::is_slot_multislot_spec_eligible(const SlotCtx &sl) const
@@ -4670,83 +4717,11 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 				                                           single_slot_verify_ms);
 		}
 
-		bool done = false;
-		bool stopped_in_drafts = false;
-		uint32_t emitted_accepted = 0u;
-		uint32_t last_logit_idx = n_accepted;
-		for (uint32_t i = 0u; i < n_accepted; i++) {
-			const int32_t tok = pl.verify_tokens[i + 1u];
-			last_logit_idx = i;
-			emit_token(slot, tok);
-			emitted_accepted++;
-			if (!pl.from_prediction && slot.resumable.pred_cursor.initialized())
-				slot.resumable.pred_cursor.on_standard_token(
-					tok, slot.resumable.stats.generated_ids);
-			if (should_stop_slot(slot, tok, /*check_context=*/false)) {
-				if (is_req_cancelled(slot.resumable.item.req))
-					slot.resumable.stats.cancelled = true;
-				done = true;
-				stopped_in_drafts = true;
-				break;
-			}
-		}
-		if (!done &&
-		    slot.resumable.stats.generated_tokens < slot.resumable.item.req.max_tokens) {
-			last_logit_idx = n_accepted;
-			emit_token(slot, bonus_tok);
-			if (!pl.from_prediction && slot.resumable.pred_cursor.initialized())
-				slot.resumable.pred_cursor.on_standard_token(
-					bonus_tok, slot.resumable.stats.generated_ids);
-			if (should_stop_slot(slot, bonus_tok, /*check_context=*/false)) {
-				if (is_req_cancelled(slot.resumable.item.req))
-					slot.resumable.stats.cancelled = true;
-				done = true;
-			}
-		}
-
-		if (pl.from_prediction) {
-			const uint32_t eff_drafted = stopped_in_drafts ? emitted_accepted : pl.K;
-			slot.resumable.pred_cursor.on_verify_result(
-				eff_drafted, emitted_accepted, done ? -1 : bonus_tok,
-				slot.resumable.stats.generated_ids);
-			const PredictionStats pstats = slot.resumable.pred_cursor.stats();
-			slot.resumable.stats.accepted_prediction_tokens = pstats.accepted_tokens;
-			slot.resumable.stats.rejected_prediction_tokens = pstats.rejected_tokens;
-		}
-
-		const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
-		const uint32_t accepted_prefix_len = commit_idx + 1u;
-		const uint32_t prev_pos = slot.resumable.pos;
-		for (uint32_t j = 0u; j < accepted_prefix_len; j++)
-			slot.resumable.processed.push_back(prefix_key_for_token(
-				slot.resumable.item.lora_sig, slot.resumable.item.prompt_cache_salt,
-				pl.verify_tokens[j]));
-		slot.resumable.pos += accepted_prefix_len;
-		slot.resumable.cur_tok = bonus_tok;
-
-		if (!done && hybrid_copy_enabled(slot)) {
-			if (commit_idx > 0u)
-				slot.resumable.copy_matcher.append_tokens(
-					pl.verify_tokens.data() + 1u, commit_idx);
-			slot.resumable.copy_matcher.append_tokens(&bonus_tok, 1u);
-		}
-
-		if (!slot.resumable.stats.cancelled) {
-			const uint32_t keep_blks =
-				KvBlockPool::blocks_for_tokens(slot.resumable.pos);
-			if (commit_idx < pl.K && eng_.primary_->bind_thread() == 0)
-				eng_.primary_->truncate_slot_kv_blocks(pl.sid, keep_blks);
-			commit_slot_kv_blocks(pl.sid, slot.resumable.processed.data(), prev_pos,
-			                      accepted_prefix_len, false);
-		}
-
-		if (done || slot.resumable.pos >= eff_ctx_len) {
-			if (!slot.resumable.stats.cancelled &&
-			    !slot.resumable.stats.stopped_by_sequence &&
-			    slot.resumable.pos < eng_.opts_.context_len)
-				save_slot_checkpoint(slot, slot.resumable.pos, false);
-			finish_slot(pl.sid, 0, "");
-		}
+		rc = commit_verified_round_prefix(
+			slot, pl.verify_tokens, pl.K, n_accepted, bonus_tok, eff_ctx_len,
+			/*solo_spec_hooks=*/false, pl.from_prediction, nullptr, 0u, err);
+		if (rc != 0)
+			return rc;
 	}
 	return 0;
 }

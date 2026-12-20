@@ -777,6 +777,224 @@ void test_enotsup_fallback_releases_draft_blocks(const std::string &model_path)
 	      "used_blocks returns to 0 after enotsup fallback");
 }
 
+void test_solo_vs_batched_spec_round_acceptance_parity(const std::string &model_path)
+{
+	/* Prompt 0: cyclic 17-token prompt so greedy next tokens are 10, 5, 6, 7, 8, 9, 10...
+	 * Stop string "t7t8" triggers mid-round inside accepted drafts when K=6. */
+	const std::vector<int32_t> p_stop = {5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9};
+	/* Prompt 1: false n-gram match ("5,6,7,8 -> 20,21") followed by true cycle, forcing
+	 * partial draft rejection, KV truncation, and block sealing across > 32 total tokens. */
+	const std::vector<int32_t> p_reject = {5, 6, 7,  8, 20, 21, 5, 6, 7,
+	                                       8, 9, 10, 5, 6,  7,  8, 9};
+
+	cinder::RunStats ref_stop{}, ref_reject{};
+	{
+		cinder::EngineOptions ropts;
+		ropts.mode = cinder::ExecMode::SingleCpu;
+		ropts.model_path = model_path;
+		ropts.context_len = 64u;
+		ropts.prefill_chunk = 32u;
+		ropts.temperature = 0.0f;
+		ropts.prefix_cache_slots = 0u;
+		cinder::DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ropts, &err) == 0, ("accept parity ref init: " + err).c_str());
+
+		cinder::GenerateRequest r0;
+		r0.prompt_ids = p_stop;
+		r0.max_tokens = 20u;
+		r0.stop_strings = {"t7t8"};
+		CHECK(reng.generate(r0, ref_stop, nullptr, &err) == 0, "accept parity ref stop");
+		CHECK(ref_stop.stopped_by_sequence, "ref hit stop string t7t8");
+
+		cinder::GenerateRequest r1;
+		r1.prompt_ids = p_reject;
+		r1.max_tokens = 20u;
+		CHECK(reng.generate(r1, ref_reject, nullptr, &err) == 0,
+		      "accept parity ref reject");
+		CHECK(ref_reject.generated_ids.size() == 20u, "ref reject generated 20 tokens");
+	}
+
+	auto make_spec_opts = [&](uint32_t max_batch) {
+		cinder::EngineOptions o;
+		o.mode = cinder::ExecMode::Speculative;
+		o.draft_mode = cinder::DraftMode::Ngram;
+		o.target_gpu = cinder::GpuChoice::Cpu;
+		o.draft_gpu = cinder::GpuChoice::Cpu;
+		o.model_path = model_path;
+		o.context_len = 64u;
+		o.prefill_chunk = 32u;
+		o.max_batch_size = max_batch;
+		o.temperature = 0.0f;
+		o.draft_tokens = 6u;
+		o.draft_tokens_explicit = true;
+		o.ngram_min_match = 3u;
+		o.hybrid_draft.max_spec_concurrency = 4u;
+		o.prefix_cache_slots = 4u;
+		return o;
+	};
+
+	/* 1. Solo speculative (max_batch_size = 1) */
+	cinder::RunStats solo_stop{}, solo_reject{}, solo_cache_hit{};
+	{
+		cinder::DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_spec_opts(1u), &err) == 0,
+		      ("solo accept parity init: " + err).c_str());
+
+		cinder::GenerateRequest r0;
+		r0.prompt_ids = p_stop;
+		r0.max_tokens = 20u;
+		r0.stop_strings = {"t7t8"};
+		CHECK(eng.generate(r0, solo_stop, nullptr, &err) == 0, "solo stop generate");
+		CHECK(solo_stop.stopped_by_sequence == ref_stop.stopped_by_sequence,
+		      "solo stop flag matches SingleCpu");
+		CHECK(solo_stop.matched_stop == ref_stop.matched_stop,
+		      "solo matched_stop matches SingleCpu");
+		CHECK(solo_stop.generated_ids == ref_stop.generated_ids,
+		      "solo mid-round stop tokens match SingleCpu");
+		CHECK(solo_stop.spec_rounds > 0u && solo_stop.spec_accepted > 0u,
+		      "solo stop exercised speculative drafting");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "solo stop freed all KV blocks");
+
+		cinder::GenerateRequest r1;
+		r1.prompt_ids = p_reject;
+		r1.max_tokens = 20u;
+		CHECK(eng.generate(r1, solo_reject, nullptr, &err) == 0, "solo reject generate");
+		CHECK(solo_reject.generated_ids == ref_reject.generated_ids,
+		      "solo partial-reject tokens match SingleCpu");
+		CHECK(solo_reject.spec_rounds > 0u, "solo reject exercised speculative rounds");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
+		      "solo reject freed all KV blocks");
+
+		/* Follow-up sharing prompt + first 16 generated tokens must hit sealed KV blocks. */
+		std::vector<int32_t> follow_prompt = p_reject;
+		follow_prompt.insert(follow_prompt.end(), ref_reject.generated_ids.begin(),
+		                     ref_reject.generated_ids.begin() + 16);
+		cinder::GenerateRequest r2;
+		r2.prompt_ids = follow_prompt;
+		r2.max_tokens = 4u;
+		CHECK(eng.generate(r2, solo_cache_hit, nullptr, &err) == 0,
+		      "solo sealed-cache followup");
+		CHECK(solo_cache_hit.prefix_cache_hit && solo_cache_hit.cached_prompt_tokens >= 32u,
+		      "solo sealed full 16-token KV blocks cleanly for follow-up cache hit");
+		std::vector<int32_t> expected_tail(ref_reject.generated_ids.begin() + 16,
+		                                   ref_reject.generated_ids.begin() + 20);
+		CHECK(solo_cache_hit.generated_ids == expected_tail,
+		      "solo sealed-cache followup tokens match SingleCpu");
+	}
+
+	/* 2. Batched multi-slot speculative (max_batch_size = 2, concurrent slots) */
+	cinder::RunStats batch_stop{}, batch_reject{}, batch_cache_hit{};
+	{
+		cinder::DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_spec_opts(2u), &err) == 0,
+		      ("batched accept parity init: " + err).c_str());
+
+		int rc0 = -1, rc1 = -1;
+		bool done0 = false, done1 = false;
+		cinder::BatchSubmitItem i0{}, i1{};
+		i0.req.prompt_ids = p_stop;
+		i0.req.max_tokens = 20u;
+		i0.req.stop_strings = {"t7t8"};
+		i0.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
+			rc0 = rc;
+			batch_stop = st;
+			done0 = true;
+		};
+		i1.req.prompt_ids = p_reject;
+		i1.req.max_tokens = 20u;
+		i1.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
+			rc1 = rc;
+			batch_reject = st;
+			done1 = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(i0)) == 0, "submit batch parity stop");
+		CHECK(eng.submit_batch_request(std::move(i1)) == 0, "submit batch parity reject");
+
+		uint32_t guard = 0u;
+		while (eng.step_batch(&err) && guard++ < 256u) {}
+		CHECK(guard < 256u, "batched parity loop terminated");
+		CHECK(done0 && rc0 == 0 && done1 && rc1 == 0, "batched parity requests succeeded");
+		CHECK(batch_stop.stopped_by_sequence == ref_stop.stopped_by_sequence,
+		      "batched stop flag matches SingleCpu");
+		CHECK(batch_stop.matched_stop == ref_stop.matched_stop,
+		      "batched matched_stop matches SingleCpu");
+		CHECK(batch_stop.generated_ids == ref_stop.generated_ids,
+		      "batched mid-round stop tokens match solo & SingleCpu");
+		CHECK(batch_reject.generated_ids == ref_reject.generated_ids,
+		      "batched partial-reject tokens match solo & SingleCpu");
+		CHECK(batch_stop.spec_rounds > 0u && batch_reject.spec_rounds > 0u,
+		      "batched parity exercised multi-slot speculative rounds");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
+		      "batched parity freed all KV blocks");
+
+		/* Follow-up request must hit the sealed 16-token KV blocks from batch_reject. */
+		std::vector<int32_t> follow_prompt = p_reject;
+		follow_prompt.insert(follow_prompt.end(), ref_reject.generated_ids.begin(),
+		                     ref_reject.generated_ids.begin() + 16);
+		cinder::GenerateRequest r2;
+		r2.prompt_ids = follow_prompt;
+		r2.max_tokens = 4u;
+		CHECK(eng.generate(r2, batch_cache_hit, nullptr, &err) == 0,
+		      "batched sealed-cache followup");
+		CHECK(batch_cache_hit.prefix_cache_hit &&
+		              batch_cache_hit.cached_prompt_tokens >= 32u,
+		      "batched sealed full 16-token KV blocks cleanly for follow-up cache hit");
+		std::vector<int32_t> expected_tail(ref_reject.generated_ids.begin() + 16,
+		                                   ref_reject.generated_ids.begin() + 20);
+		CHECK(batch_cache_hit.generated_ids == expected_tail,
+		      "batched sealed-cache followup tokens match SingleCpu");
+	}
+
+	/* 3. Mid-round cancel parity (solo vs batched) */
+	for (uint32_t max_batch : {1u, 2u}) {
+		cinder::DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(make_spec_opts(max_batch), &err) == 0, "cancel parity init");
+
+		std::atomic<bool> cancel0{false};
+		cinder::RunStats st0{}, st1{};
+		int rc0 = -1, rc1 = -1;
+		bool done0 = false, done1 = false;
+
+		cinder::BatchSubmitItem i0{};
+		i0.req.prompt_ids = p_stop;
+		i0.req.max_tokens = 20u;
+		i0.req.cancel_flag = &cancel0;
+		i0.on_token = [&](int32_t, const std::string &) { cancel0.store(true); };
+		i0.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
+			rc0 = rc;
+			st0 = st;
+			done0 = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(i0)) == 0, "submit cancel req0");
+
+		if (max_batch > 1u) {
+			cinder::BatchSubmitItem i1{};
+			i1.req.prompt_ids = p_reject;
+			i1.req.max_tokens = 8u;
+			i1.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
+				rc1 = rc;
+				st1 = st;
+				done1 = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(i1)) == 0, "submit cancel req1");
+		} else {
+			done1 = true;
+			rc1 = 0;
+		}
+
+		uint32_t guard = 0u;
+		while (eng.step_batch(&err) && guard++ < 256u) {}
+		CHECK(done0 && rc0 == 0 && st0.cancelled, "mid-round cancel marked cancelled");
+		CHECK(done1 && rc1 == 0, "sibling slot finished cleanly on mid-round cancel");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
+		      "mid-round cancel freed all KV blocks");
+	}
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -794,6 +1012,7 @@ int main(int argc, char **argv)
 	test_preemption_preserves_copy_and_adaptive(llama_path);
 	test_multislot_verify_timing_no_pollute_v1(llama_path);
 	test_enotsup_fallback_releases_draft_blocks(llama_path);
+	test_solo_vs_batched_spec_round_acceptance_parity(llama_path);
 	if (!cpu_only)
 		run_multislot_suite(llama_path, cinder::GpuChoice::Metal, "Metal");
 	(void)unlink(llama_path.c_str());
