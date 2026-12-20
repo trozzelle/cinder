@@ -1374,12 +1374,38 @@ void test_shared_host_weight_loaders()
 	TempDir tmp("host_loaders");
 	std::string err;
 
+	auto rewrite_safetensors = [&](const std::filesystem::path &src_file,
+	                               const std::filesystem::path &dst_file,
+	                               const std::vector<std::string> &drop_names,
+	                               const std::vector<SafetensorsEntry> &add_entries) {
+		SafetensorsHfArchive ar;
+		std::string local_err;
+		CHECK(ar.open_weights_only(src_file.string(), &local_err) == 0);
+		std::vector<SafetensorsEntry> entries;
+		entries.reserve(ar.raw_tensors().size() + add_entries.size());
+		for (const auto &kv : ar.raw_tensors()) {
+			if (std::find(drop_names.begin(), drop_names.end(), kv.first) !=
+			    drop_names.end())
+				continue;
+			CHECK(kv.second.dtype == PlaneDtype::F32);
+			std::vector<uint8_t> bytes(kv.second.nbytes);
+			if (kv.second.nbytes > 0u)
+				std::memcpy(bytes.data(), kv.second.data, kv.second.nbytes);
+			entries.push_back(SafetensorsEntry{kv.first, "F32", kv.second.shape,
+			                                   std::move(bytes)});
+		}
+		for (const auto &e : add_entries)
+			entries.push_back(e);
+		write_safetensors_file(dst_file, entries);
+	};
+
+	const auto snac_mlx = tmp.path / "snac_mlx";
+	const auto snac_pt = tmp.path / "snac_pt";
+	build_synthetic_snac_checkpoint(snac_mlx, true);
+	build_synthetic_snac_checkpoint(snac_pt, false);
+
 	/* 1. SNAC: MLX vs PyTorch layouts produce identical canonical host weights + weight-norm folding. */
 	{
-		const auto snac_mlx = tmp.path / "snac_mlx";
-		const auto snac_pt = tmp.path / "snac_pt";
-		build_synthetic_snac_checkpoint(snac_mlx, true);
-		build_synthetic_snac_checkpoint(snac_pt, false);
 
 		SnacConfig cfg_mlx, cfg_pt;
 		SnacHostWeights hw_mlx, hw_pt;
@@ -1522,6 +1548,62 @@ void test_shared_host_weight_loaders()
 		err.clear();
 		CHECK(snac_load_host_weights(bad_len_dir.string(), cfg, hw, &err) == -EINVAL);
 		CHECK(!err.empty());
+
+		/* Orphan .weight_v without .weight_g or .weight -> -ENOENT, leaving out untouched. */
+		const auto snac_orphan_v_dir = tmp.path / "snac_orphan_v";
+		std::filesystem::create_directories(snac_orphan_v_dir);
+		std::filesystem::copy_file(snac_mlx / "config.json",
+		                           snac_orphan_v_dir / "config.json");
+		rewrite_safetensors(snac_mlx / "model.safetensors",
+		                    snac_orphan_v_dir / "model.safetensors",
+		                    {"quantizer.quantizers.0.out_proj.weight_g"}, {});
+		SnacHostWeights keep_hw;
+		keep_hw.head_alpha = {42.0f};
+		err.clear();
+		CHECK(snac_load_host_weights(snac_orphan_v_dir.string(), cfg, keep_hw, &err) ==
+		      -ENOENT);
+		CHECK(!err.empty());
+		CHECK(keep_hw.head_alpha.size() == 1u && keep_hw.head_alpha[0] == 42.0f);
+
+		/* Orphan valid .weight_v + shape-mismatched .weight -> -EINVAL (must validate .weight, not .weight_v). */
+		const auto snac_bad_w_dir = tmp.path / "snac_orphan_v_bad_w";
+		std::filesystem::create_directories(snac_bad_w_dir);
+		std::filesystem::copy_file(snac_mlx / "config.json",
+		                           snac_bad_w_dir / "config.json");
+		rewrite_safetensors(
+			snac_mlx / "model.safetensors", snac_bad_w_dir / "model.safetensors",
+			{"quantizer.quantizers.0.out_proj.weight_g"},
+			{SafetensorsEntry{"quantizer.quantizers.0.out_proj.weight",
+		                          "F32",
+		                          {32u, 2u, 4u},
+		                          f32_bytes(std::vector<float>(32u * 2u * 4u, 0.2f))}});
+		err.clear();
+		CHECK(snac_load_host_weights(snac_bad_w_dir.string(), cfg, hw, &err) == -EINVAL);
+		CHECK(!err.empty());
+
+		/* Orphan bad-shaped .weight_v + valid .weight -> succeeds using .weight. */
+		const auto snac_good_w_dir = tmp.path / "snac_orphan_v_good_w";
+		std::filesystem::create_directories(snac_good_w_dir);
+		std::filesystem::copy_file(snac_mlx / "config.json",
+		                           snac_good_w_dir / "config.json");
+		const std::vector<float> snac_w_vals = det_vec(32u * 4u, 777u, 0.25f);
+		rewrite_safetensors(snac_mlx / "model.safetensors",
+		                    snac_good_w_dir / "model.safetensors",
+		                    {"quantizer.quantizers.0.out_proj.weight_g",
+		                     "quantizer.quantizers.0.out_proj.weight_v"},
+		                    {SafetensorsEntry{"quantizer.quantizers.0.out_proj.weight_v",
+		                                      "F32",
+		                                      {1u, 1u, 1u},
+		                                      f32_bytes({1.0f})},
+		                     SafetensorsEntry{"quantizer.quantizers.0.out_proj.weight",
+		                                      "F32",
+		                                      {32u, 1u, 4u},
+		                                      f32_bytes(snac_w_vals)}});
+		SnacHostWeights good_w_hw;
+		CHECK(snac_load_host_weights(snac_good_w_dir.string(), cfg, good_w_hw, &err) == 0);
+		CHECK(good_w_hw.out_proj[0].weight.size() == snac_w_vals.size());
+		for (size_t i = 0u; i < snac_w_vals.size(); ++i)
+			CHECK_NEAR(good_w_hw.out_proj[0].weight[i], snac_w_vals[i], 1e-6);
 	}
 
 	/* 3. Kokoro: PT F32 + MLX 8-bit/4-bit conv layout normalization & weight-norm folding. */
@@ -1548,6 +1630,22 @@ void test_shared_host_weight_loaders()
 		load_dir(pt_dir, pt_cfg, pt_hw);
 		load_dir(mlx8_dir, mlx8_cfg, mlx8_hw);
 		load_dir(mlx4_dir, mlx4_cfg, mlx4_hw);
+
+		/* Verify quantized 2D tensor dequantization closeness (MLX 8-bit/4-bit vs PT F32). */
+		CHECK(pt_hw.bert_word_emb.size() == 178u * 64u);
+		CHECK(mlx8_hw.bert_word_emb.size() == pt_hw.bert_word_emb.size());
+		CHECK(mlx4_hw.bert_word_emb.size() == pt_hw.bert_word_emb.size());
+		for (size_t i = 0u; i < pt_hw.bert_word_emb.size(); ++i) {
+			CHECK_NEAR(mlx8_hw.bert_word_emb[i], pt_hw.bert_word_emb[i], 1e-3);
+			CHECK_NEAR(mlx4_hw.bert_word_emb[i], pt_hw.bert_word_emb[i], 5e-3);
+		}
+		CHECK(pt_hw.bert_q.weight.size() == 64u * 64u);
+		CHECK(mlx8_hw.bert_q.weight.size() == pt_hw.bert_q.weight.size());
+		CHECK(mlx4_hw.bert_q.weight.size() == pt_hw.bert_q.weight.size());
+		for (size_t i = 0u; i < pt_hw.bert_q.weight.size(); ++i) {
+			CHECK_NEAR(mlx8_hw.bert_q.weight[i], pt_hw.bert_q.weight[i], 1e-3);
+			CHECK_NEAR(mlx4_hw.bert_q.weight[i], pt_hw.bert_q.weight[i], 5e-3);
+		}
 
 		/* text_encoder.cnn.* precedes the BiLSTM divergence in build_synthetic_kokoro_checkpoint
 		 * and shares the exact flat raw array across PT [O,I,K] and MLX [O,K,I]:
@@ -1643,6 +1741,70 @@ void test_shared_host_weight_loaders()
 		err.clear();
 		CHECK(kokoro_load_host_weights(*trunc_store, pt_cfg, err_hw, &err) == -ENOENT);
 		CHECK(!err.empty());
+
+		/* Orphan .weight_v without .weight_g or .weight -> -ENOENT, leaving out untouched. */
+		const auto kokoro_orphan_v_dir = tmp.path / "kokoro_orphan_v";
+		std::filesystem::create_directories(kokoro_orphan_v_dir);
+		std::filesystem::copy_file(pt_dir / "config.json",
+		                           kokoro_orphan_v_dir / "config.json");
+		rewrite_safetensors(pt_dir / "kokoro-v1_0.safetensors",
+		                    kokoro_orphan_v_dir / "kokoro-v1_0.safetensors",
+		                    {"text_encoder.cnn.0.0.weight_g"}, {});
+		std::unique_ptr<ModelStore> orphan_v_store;
+		CHECK(open_model_store(kokoro_orphan_v_dir.string(), orphan_v_store, &err) == 0);
+		KokoroHostWeights keep_kokoro_hw;
+		keep_kokoro_hw.bert_word_emb = {99.0f};
+		err.clear();
+		CHECK(kokoro_load_host_weights(*orphan_v_store, pt_cfg, keep_kokoro_hw, &err) ==
+		      -ENOENT);
+		CHECK(!err.empty());
+		CHECK(keep_kokoro_hw.bert_word_emb.size() == 1u &&
+		      keep_kokoro_hw.bert_word_emb[0] == 99.0f);
+
+		/* Orphan valid .weight_v + shape-mismatched .weight -> -EINVAL (must validate .weight, not .weight_v). */
+		const auto kokoro_bad_w_dir = tmp.path / "kokoro_orphan_v_bad_w";
+		std::filesystem::create_directories(kokoro_bad_w_dir);
+		std::filesystem::copy_file(pt_dir / "config.json",
+		                           kokoro_bad_w_dir / "config.json");
+		rewrite_safetensors(
+			pt_dir / "kokoro-v1_0.safetensors",
+			kokoro_bad_w_dir / "kokoro-v1_0.safetensors",
+			{"text_encoder.cnn.0.0.weight_g"},
+			{SafetensorsEntry{"text_encoder.cnn.0.0.weight",
+		                          "F32",
+		                          {64u, 64u, 3u},
+		                          f32_bytes(std::vector<float>(64u * 64u * 3u, 0.2f))}});
+		std::unique_ptr<ModelStore> bad_w_store;
+		CHECK(open_model_store(kokoro_bad_w_dir.string(), bad_w_store, &err) == 0);
+		err.clear();
+		CHECK(kokoro_load_host_weights(*bad_w_store, pt_cfg, err_hw, &err) == -EINVAL);
+		CHECK(!err.empty());
+
+		/* Orphan bad-shaped .weight_v + valid .weight -> succeeds using .weight. */
+		const auto kokoro_good_w_dir = tmp.path / "kokoro_orphan_v_good_w";
+		std::filesystem::create_directories(kokoro_good_w_dir);
+		std::filesystem::copy_file(pt_dir / "config.json",
+		                           kokoro_good_w_dir / "config.json");
+		const std::vector<float> kokoro_w_vals = det_vec(64u * 64u * 5u, 888u, 0.05f);
+		rewrite_safetensors(
+			pt_dir / "kokoro-v1_0.safetensors",
+			kokoro_good_w_dir / "kokoro-v1_0.safetensors",
+			{"text_encoder.cnn.0.0.weight_g", "text_encoder.cnn.0.0.weight_v"},
+			{SafetensorsEntry{"text_encoder.cnn.0.0.weight_v",
+		                          "F32",
+		                          {1u, 1u, 1u},
+		                          f32_bytes({1.0f})},
+		         SafetensorsEntry{"text_encoder.cnn.0.0.weight",
+		                          "F32",
+		                          {64u, 64u, 5u},
+		                          f32_bytes(kokoro_w_vals)}});
+		std::unique_ptr<ModelStore> good_w_store;
+		CHECK(open_model_store(kokoro_good_w_dir.string(), good_w_store, &err) == 0);
+		KokoroHostWeights good_kokoro_hw;
+		CHECK(kokoro_load_host_weights(*good_w_store, pt_cfg, good_kokoro_hw, &err) == 0);
+		CHECK(good_kokoro_hw.te_cnn[0].weight.size() == kokoro_w_vals.size());
+		for (size_t i = 0u; i < kokoro_w_vals.size(); ++i)
+			CHECK_NEAR(good_kokoro_hw.te_cnn[0].weight[i], kokoro_w_vals[i], 1e-6);
 	}
 }
 

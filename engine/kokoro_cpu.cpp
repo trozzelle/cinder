@@ -277,8 +277,9 @@ int load_conv_3d(const ModelStore &store, const std::string &prefix, uint32_t d0
 {
 	const TensorView *tv_g = store.find_tensor(prefix + ".weight_g");
 	const TensorView *tv_v = store.find_tensor(prefix + ".weight_v");
-	const TensorView *tv_w = (!tv_g || !tv_v) ? store.find_tensor(prefix + ".weight") : nullptr;
-	const TensorView *shape_tv = tv_v ? tv_v : tv_w;
+	const bool has_wn = (tv_g != nullptr && tv_v != nullptr);
+	const TensorView *tv_w = has_wn ? nullptr : store.find_tensor(prefix + ".weight");
+	const TensorView *shape_tv = has_wn ? tv_v : tv_w;
 	if (!shape_tv) {
 		set_err(err, "missing Kokoro conv weights for " + prefix);
 		return -ENOENT;
@@ -301,7 +302,7 @@ int load_conv_3d(const ModelStore &store, const std::string &prefix, uint32_t d0
 	const uint32_t s1 = static_cast<uint32_t>(shape_tv->dims[1]);
 	const uint32_t s2 = static_cast<uint32_t>(shape_tv->dims[0]);
 	std::vector<float> raw_w;
-	if (tv_w) {
+	if (!has_wn) {
 		int rc = materialize_rows(store, *tv_w, static_cast<uint64_t>(d0) * s1, s2, raw_w,
 		                          err);
 		if (rc != 0)
@@ -1542,7 +1543,6 @@ private:
 int kokoro_load_host_weights(const ModelStore &store, const KokoroConfig &cfg,
                              KokoroHostWeights &out, std::string *err)
 {
-	out = KokoroHostWeights{};
 	if (!store.is_open()) {
 		set_err(err, "Kokoro ModelStore is not open");
 		return -EINVAL;
@@ -1572,59 +1572,61 @@ int kokoro_load_host_weights(const ModelStore &store, const KokoroConfig &cfg,
 	const uint32_t S = cfg.style_dim;
 	const uint32_t D_enc = H + S;
 
+	KokoroHostWeights tmp;
+
 	/* 1. ALBERT */
 	int rc = 0;
 	if ((rc = load_2d(store, "bert.embeddings.word_embeddings.weight", cfg.n_token, E_b, false,
-	                  out.bert_word_emb, err)) != 0 ||
+	                  tmp.bert_word_emb, err)) != 0 ||
 	    (rc = load_2d(store, "bert.embeddings.position_embeddings.weight",
-	                  cfg.plbert.max_position_embeddings, E_b, false, out.bert_pos_emb, err)) !=
+	                  cfg.plbert.max_position_embeddings, E_b, false, tmp.bert_pos_emb, err)) !=
 	            0 ||
 	    (rc = load_2d(store, "bert.embeddings.token_type_embeddings.weight",
-	                  cfg.plbert.type_vocab_size, E_b, false, out.bert_toktype_emb, err)) !=
+	                  cfg.plbert.type_vocab_size, E_b, false, tmp.bert_toktype_emb, err)) !=
 	            0 ||
-	    (rc = load_layernorm(store, "bert.embeddings.LayerNorm", E_b, out.bert_emb_ln_w,
-	                         out.bert_emb_ln_b, err)) != 0 ||
+	    (rc = load_layernorm(store, "bert.embeddings.LayerNorm", E_b, tmp.bert_emb_ln_w,
+	                         tmp.bert_emb_ln_b, err)) != 0 ||
 	    (rc = load_linear(store, "bert.encoder.embedding_hidden_mapping_in", H_b, E_b, true,
-	                      out.bert_map_in, err)) != 0) {
+	                      tmp.bert_map_in, err)) != 0) {
 		return rc;
 	}
 	const std::string ap = "bert.encoder.albert_layer_groups.0.albert_layers.0.";
-	if ((rc = load_linear(store, ap + "attention.query", H_b, H_b, true, out.bert_q, err)) !=
+	if ((rc = load_linear(store, ap + "attention.query", H_b, H_b, true, tmp.bert_q, err)) !=
 	            0 ||
-	    (rc = load_linear(store, ap + "attention.key", H_b, H_b, true, out.bert_k, err)) != 0 ||
-	    (rc = load_linear(store, ap + "attention.value", H_b, H_b, true, out.bert_v, err)) !=
+	    (rc = load_linear(store, ap + "attention.key", H_b, H_b, true, tmp.bert_k, err)) != 0 ||
+	    (rc = load_linear(store, ap + "attention.value", H_b, H_b, true, tmp.bert_v, err)) !=
 	            0 ||
-	    (rc = load_linear(store, ap + "attention.dense", H_b, H_b, true, out.bert_dense,
+	    (rc = load_linear(store, ap + "attention.dense", H_b, H_b, true, tmp.bert_dense,
 	                      err)) != 0 ||
-	    (rc = load_layernorm(store, ap + "attention.LayerNorm", H_b, out.bert_attn_ln_w,
-	                         out.bert_attn_ln_b, err)) != 0 ||
-	    (rc = load_linear(store, ap + "ffn", I_b, H_b, true, out.bert_ffn, err)) != 0 ||
-	    (rc = load_linear(store, ap + "ffn_output", H_b, I_b, true, out.bert_ffn_out, err)) !=
+	    (rc = load_layernorm(store, ap + "attention.LayerNorm", H_b, tmp.bert_attn_ln_w,
+	                         tmp.bert_attn_ln_b, err)) != 0 ||
+	    (rc = load_linear(store, ap + "ffn", I_b, H_b, true, tmp.bert_ffn, err)) != 0 ||
+	    (rc = load_linear(store, ap + "ffn_output", H_b, I_b, true, tmp.bert_ffn_out, err)) !=
 	            0 ||
-	    (rc = load_layernorm(store, ap + "full_layer_layer_norm", H_b, out.bert_full_ln_w,
-	                         out.bert_full_ln_b, err)) != 0 ||
-	    (rc = load_linear(store, "bert_encoder", H, H_b, true, out.bert_encoder, err)) != 0) {
+	    (rc = load_layernorm(store, ap + "full_layer_layer_norm", H_b, tmp.bert_full_ln_w,
+	                         tmp.bert_full_ln_b, err)) != 0 ||
+	    (rc = load_linear(store, "bert_encoder", H, H_b, true, tmp.bert_encoder, err)) != 0) {
 		return rc;
 	}
 
 	/* 2. TextEncoder */
-	if ((rc = load_2d(store, "text_encoder.embedding.weight", cfg.n_token, H, false, out.te_emb,
+	if ((rc = load_2d(store, "text_encoder.embedding.weight", cfg.n_token, H, false, tmp.te_emb,
 	                  err)) != 0)
 		return rc;
-	out.te_cnn.resize(cfg.n_layer);
-	out.te_ln_w.resize(cfg.n_layer);
-	out.te_ln_b.resize(cfg.n_layer);
+	tmp.te_cnn.resize(cfg.n_layer);
+	tmp.te_ln_w.resize(cfg.n_layer);
+	tmp.te_ln_b.resize(cfg.n_layer);
 	const uint32_t te_k = cfg.text_encoder_kernel_size;
 	for (uint32_t i = 0u; i < cfg.n_layer; ++i) {
 		const std::string cp = "text_encoder.cnn." + std::to_string(i) + ".";
 		if ((rc = load_conv1d(store, cp + "0", H, H, te_k, 1u, 1u, 1u, true, is_mlx_conv,
-		                      out.te_cnn[i], err)) != 0 ||
-		    (rc = load_layernorm(store, cp + "1", H, out.te_ln_w[i], out.te_ln_b[i],
+		                      tmp.te_cnn[i], err)) != 0 ||
+		    (rc = load_layernorm(store, cp + "1", H, tmp.te_ln_w[i], tmp.te_ln_b[i],
 		                         err)) != 0) {
 			return rc;
 		}
 	}
-	if ((rc = load_bilstm(store, "text_encoder.lstm", H, H_half, is_mlx_lstm, out.te_lstm,
+	if ((rc = load_bilstm(store, "text_encoder.lstm", H, H_half, is_mlx_lstm, tmp.te_lstm,
 	                      err)) != 0)
 		return rc;
 
@@ -1633,38 +1635,38 @@ int kokoro_load_host_weights(const ModelStore &store, const KokoroConfig &cfg,
 		const std::string lp = "predictor.text_encoder.lstms." + std::to_string(i * 2u);
 		const std::string np =
 			"predictor.text_encoder.lstms." + std::to_string(i * 2u + 1u);
-		if ((rc = load_bilstm(store, lp, D_enc, H_half, is_mlx_lstm, out.dur_lstms[i],
+		if ((rc = load_bilstm(store, lp, D_enc, H_half, is_mlx_lstm, tmp.dur_lstms[i],
 		                      err)) != 0)
 			return rc;
-		out.dur_adaln[i].dim = H;
-		if ((rc = load_linear(store, np + ".fc", 2u * H, S, true, out.dur_adaln[i].fc,
+		tmp.dur_adaln[i].dim = H;
+		if ((rc = load_linear(store, np + ".fc", 2u * H, S, true, tmp.dur_adaln[i].fc,
 		                      err)) != 0)
 			return rc;
 	}
-	if ((rc = load_bilstm(store, "predictor.lstm", D_enc, H_half, is_mlx_lstm, out.pred_lstm,
+	if ((rc = load_bilstm(store, "predictor.lstm", D_enc, H_half, is_mlx_lstm, tmp.pred_lstm,
 	                      err)) != 0 ||
 	    (rc = load_linear(store, "predictor.duration_proj.linear_layer", cfg.max_dur, H, true,
-	                      out.dur_proj, err)) != 0 ||
+	                      tmp.dur_proj, err)) != 0 ||
 	    (rc = load_bilstm(store, "predictor.shared", D_enc, H_half, is_mlx_lstm,
-	                      out.pred_shared, err)) != 0) {
+	                      tmp.pred_shared, err)) != 0) {
 		return rc;
 	}
 	if ((rc = load_adain_res_blk(store, "predictor.F0.0", H, H, S, false, is_mlx_conv,
-	                             out.f0_blks[0], err)) != 0 ||
+	                             tmp.f0_blks[0], err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "predictor.F0.1", H, H_half, S, true, is_mlx_conv,
-	                             out.f0_blks[1], err)) != 0 ||
+	                             tmp.f0_blks[1], err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "predictor.F0.2", H_half, H_half, S, false, is_mlx_conv,
-	                             out.f0_blks[2], err)) != 0 ||
+	                             tmp.f0_blks[2], err)) != 0 ||
 	    (rc = load_conv1d(store, "predictor.F0_proj", 1u, H_half, 1u, 1u, 1u, 1u, true,
-	                      is_mlx_conv, out.f0_proj, err)) != 0 ||
+	                      is_mlx_conv, tmp.f0_proj, err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "predictor.N.0", H, H, S, false, is_mlx_conv,
-	                             out.n_blks[0], err)) != 0 ||
+	                             tmp.n_blks[0], err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "predictor.N.1", H, H_half, S, true, is_mlx_conv,
-	                             out.n_blks[1], err)) != 0 ||
+	                             tmp.n_blks[1], err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "predictor.N.2", H_half, H_half, S, false, is_mlx_conv,
-	                             out.n_blks[2], err)) != 0 ||
+	                             tmp.n_blks[2], err)) != 0 ||
 	    (rc = load_conv1d(store, "predictor.N_proj", 1u, H_half, 1u, 1u, 1u, 1u, true,
-	                      is_mlx_conv, out.n_proj, err)) != 0) {
+	                      is_mlx_conv, tmp.n_proj, err)) != 0) {
 		return rc;
 	}
 
@@ -1674,36 +1676,36 @@ int kokoro_load_host_weights(const ModelStore &store, const KokoroConfig &cfg,
 	const uint32_t dec_ch_in = cfg.decoder_block_in_dim();
 	const uint32_t up_init = cfg.decoder_final_dim();
 	if ((rc = load_conv1d(store, "decoder.F0_conv", 1u, 1u, 3u, 2u, 1u, 1u, true, is_mlx_conv,
-	                      out.dec_f0_conv, err)) != 0 ||
+	                      tmp.dec_f0_conv, err)) != 0 ||
 	    (rc = load_conv1d(store, "decoder.N_conv", 1u, 1u, 3u, 2u, 1u, 1u, true, is_mlx_conv,
-	                      out.dec_n_conv, err)) != 0 ||
+	                      tmp.dec_n_conv, err)) != 0 ||
 	    (rc = load_conv1d(store, "decoder.asr_res.0", dim_in, H, 1u, 1u, 1u, 1u, true,
-	                      is_mlx_conv, out.dec_asr_res, err)) != 0 ||
+	                      is_mlx_conv, tmp.dec_asr_res, err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "decoder.encode", cfg.decoder_encode_in_dim(), M, S,
-	                             false, is_mlx_conv, out.dec_encode, err)) != 0 ||
+	                             false, is_mlx_conv, tmp.dec_encode, err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "decoder.decode.0", dec_ch_in, M, S, false, is_mlx_conv,
-	                             out.dec_decode[0], err)) != 0 ||
+	                             tmp.dec_decode[0], err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "decoder.decode.1", dec_ch_in, M, S, false, is_mlx_conv,
-	                             out.dec_decode[1], err)) != 0 ||
+	                             tmp.dec_decode[1], err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "decoder.decode.2", dec_ch_in, M, S, false, is_mlx_conv,
-	                             out.dec_decode[2], err)) != 0 ||
+	                             tmp.dec_decode[2], err)) != 0 ||
 	    (rc = load_adain_res_blk(store, "decoder.decode.3", dec_ch_in, up_init, S, true,
-	                             is_mlx_conv, out.dec_decode[3], err)) != 0) {
+	                             is_mlx_conv, tmp.dec_decode[3], err)) != 0) {
 		return rc;
 	}
 
 	const uint32_t n_fft = cfg.istftnet.gen_istft_n_fft;
 	const uint32_t har_ch = n_fft + 2u;
 	if ((rc = load_linear(store, "decoder.generator.m_source.l_linear", 1u, 9u, true,
-	                      out.gen_source_linear, err)) != 0)
+	                      tmp.gen_source_linear, err)) != 0)
 		return rc;
 
 	const size_t n_ups = cfg.istftnet.upsample_rates.size();
 	const size_t n_res_k = cfg.istftnet.resblock_kernel_sizes.size();
-	out.gen_ups.resize(n_ups);
-	out.gen_noise_convs.resize(n_ups);
-	out.gen_noise_res.resize(n_ups);
-	out.gen_resblocks.resize(n_ups * n_res_k);
+	tmp.gen_ups.resize(n_ups);
+	tmp.gen_noise_convs.resize(n_ups);
+	tmp.gen_noise_res.resize(n_ups);
+	tmp.gen_resblocks.resize(n_ups * n_res_k);
 
 	for (size_t i = 0u; i < n_ups; ++i) {
 		const uint32_t ch_in = up_init >> i;
@@ -1712,7 +1714,7 @@ int kokoro_load_host_weights(const ModelStore &store, const KokoroConfig &cfg,
 		const uint32_t u_kern = cfg.istftnet.upsample_kernel_sizes[i];
 		if ((rc = load_conv_t1d(store, "decoder.generator.ups." + std::to_string(i), ch_in,
 		                        ch_out, u_kern, u_rate, 1u, true, is_mlx_conv,
-		                        out.gen_ups[i], err)) != 0)
+		                        tmp.gen_ups[i], err)) != 0)
 			return rc;
 
 		uint32_t nc_k = 1u;
@@ -1726,14 +1728,14 @@ int kokoro_load_host_weights(const ModelStore &store, const KokoroConfig &cfg,
 		}
 		if ((rc = load_conv1d(store, "decoder.generator.noise_convs." + std::to_string(i),
 		                      ch_out, har_ch, nc_k, nc_s, 1u, 1u, true, is_mlx_conv,
-		                      out.gen_noise_convs[i], err)) != 0)
+		                      tmp.gen_noise_convs[i], err)) != 0)
 			return rc;
 
 		const std::string nr_pfx = "decoder.generator.noise_res." + std::to_string(i);
 		const uint32_t nr_k = infer_conv1d_kernel_from_store(
 			store, nr_pfx + ".convs1.0", ch_out, (ch_out == 128u) ? 11u : 7u);
 		if ((rc = load_adain_resblock1(store, nr_pfx, ch_out, nr_k, {1u, 3u, 5u}, S,
-		                               is_mlx_conv, out.gen_noise_res[i], err)) != 0)
+		                               is_mlx_conv, tmp.gen_noise_res[i], err)) != 0)
 			return rc;
 
 		for (size_t j = 0u; j < n_res_k; ++j) {
@@ -1743,14 +1745,18 @@ int kokoro_load_host_weights(const ModelStore &store, const KokoroConfig &cfg,
 			if ((rc = load_adain_resblock1(
 				     store, rb_pfx, ch_out, cfg.istftnet.resblock_kernel_sizes[j],
 				     cfg.istftnet.resblock_dilation_sizes[j], S, is_mlx_conv,
-				     out.gen_resblocks[rb_idx], err)) != 0)
+				     tmp.gen_resblocks[rb_idx], err)) != 0)
 				return rc;
 		}
 	}
 
 	const uint32_t ch_last = up_init >> n_ups;
-	return load_conv1d(store, "decoder.generator.conv_post", har_ch, ch_last, 7u, 1u, 1u, 1u,
-	                   true, is_mlx_conv, out.gen_conv_post, err);
+	rc = load_conv1d(store, "decoder.generator.conv_post", har_ch, ch_last, 7u, 1u, 1u, 1u,
+	                 true, is_mlx_conv, tmp.gen_conv_post, err);
+	if (rc != 0)
+		return rc;
+	out = std::move(tmp);
+	return 0;
 }
 
 int kokoro_load_voicepack(const std::string &model_dir, std::string_view voice_spec,

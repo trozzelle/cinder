@@ -447,16 +447,16 @@ public:
 			return -EINVAL;
 		}
 
+		KokoroHostWeights hw;
+		int rc = kokoro_load_host_weights(store, cfg, hw, err);
+		if (rc != 0)
+			return rc;
+
 		const int drc = init_device();
 		if (drc != 0) {
 			set_err(err, "failed to initialize Metal device for Kokoro");
 			return drc;
 		}
-
-		KokoroHostWeights hw;
-		int rc = kokoro_load_host_weights(store, cfg, hw, err);
-		if (rc != 0)
-			return rc;
 
 		cfg_ = cfg;
 		const uint32_t n_fft = cfg_.istftnet.gen_istft_n_fft;

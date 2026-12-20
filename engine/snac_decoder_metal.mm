@@ -270,17 +270,17 @@ public:
 		unload();
 		cfg_ = SnacConfig{};
 
-		const int drc = init_device();
-		if (drc != 0) {
-			set_err(err, "failed to initialize Metal device for SNAC 24 kHz");
-			return drc;
-		}
-
 		SnacConfig cfg;
 		SnacHostWeights hw;
 		int rc = snac_load_host_weights(model_path, cfg, hw, err);
 		if (rc != 0)
 			return rc;
+
+		const int drc = init_device();
+		if (drc != 0) {
+			set_err(err, "failed to initialize Metal device for SNAC 24 kHz");
+			return drc;
+		}
 		cfg_ = cfg;
 
 		@autoreleasepool {
