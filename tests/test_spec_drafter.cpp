@@ -22,14 +22,17 @@
 #include "spec_drafter.h"
 #include "token_constraint.h"
 #include "tokenizer.h"
+#include "weight_materializer.h"
 
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -150,6 +153,8 @@ public:
 	bool rec_rolled_back = false;
 	uint32_t truncated_keep_blks = 999u;
 	std::vector<int32_t> replayed_tokens;
+	std::vector<int32_t> ple_tokens;
+	uint32_t last_ple_pos = 0u;
 	std::vector<size_t> mtp_h_offsets;
 	uint32_t layer_calls = 0u;
 	uint32_t last_layer_pos = 0u;
@@ -173,6 +178,17 @@ public:
 				           static_cast<size_t>(tok)] = 10.0f;
 			}
 		}
+		return 0;
+	}
+
+	int set_ple_tokens_slot(uint32_t, const int32_t *token_ids, uint32_t pos,
+	                        uint32_t n_tokens) override
+	{
+		last_ple_pos = pos;
+		if (token_ids && n_tokens > 0u)
+			ple_tokens.assign(token_ids, token_ids + n_tokens);
+		else
+			ple_tokens.clear();
 		return 0;
 	}
 
@@ -379,6 +395,25 @@ void test_sidecar_spec_drafter_dflash2_and_eagle3()
 		CHECK(target.last_tap_layers == std::vector<uint32_t>({0u, 2u}),
 		      "arm_slot0_taps sets target tap layers");
 
+		/* Zero-draft round is a no-op with counts_draft_time == false. */
+		cinder::SpecProposeContext zctx{};
+		zctx.max_drafts = 0u;
+		cinder::SpecProposeOutcome zout{};
+		CHECK(drafter->propose_slot0_round(zctx, zout) == 0 && !zout.counts_draft_time &&
+		              zout.tokens.empty(),
+		      "sidecar zero-draft propose_slot0_round does not count draft time");
+
+		/* Greedy round truncates scripted_drafts to max_drafts. */
+		cinder::SpecProposeContext gctx{};
+		gctx.anchor_token = 2;
+		gctx.pos = 10u;
+		gctx.max_drafts = 2u;
+		gctx.vocab_size = 16u;
+		cinder::SpecProposeOutcome gout{};
+		CHECK(drafter->propose_slot0_round(gctx, gout) == 0 && gout.counts_draft_time &&
+		              gout.tokens == std::vector<int32_t>({3, 4}),
+		      "sidecar propose_slot0_round truncates to max_drafts");
+
 		/* Propose round: constraint truncation + stochastic point-mass probs. */
 		RejectTokenConstraint constraint(5);
 		cinder::EngineOptions eff{};
@@ -457,6 +492,19 @@ void test_sidecar_spec_drafter_dflash2_and_eagle3()
 		              host.last_committed_tokens == std::vector<int32_t>({2, 3}),
 		      "commit_slot0_round promotes commit_idx + 1 tokens");
 
+		/* Disarmed or done rounds skip commit_taps cleanly. */
+		host.last_committed_count = 0u;
+		cctx.done = true;
+		CHECK(drafter->commit_slot0_round(cctx, cout) == 0 &&
+		              host.last_committed_count == 0u && !cout.tap_commit_failed,
+		      "commit_slot0_round skips tap commit when done");
+		cctx.done = false;
+		cctx.taps_armed = false;
+		CHECK(drafter->commit_slot0_round(cctx, cout) == 0 &&
+		              host.last_committed_count == 0u && !cout.tap_commit_failed,
+		      "commit_slot0_round skips tap commit when taps are not armed");
+		cctx.taps_armed = true;
+
 		host.fail_commit_rc = -EINVAL;
 		CHECK(drafter->commit_slot0_round(cctx, cout) == 0 && cout.tap_commit_failed &&
 		              cout.tap_commit_rc == -EINVAL,
@@ -482,9 +530,19 @@ void test_ngram_and_prediction_cursor_drafters()
 	CHECK(!ng->supports_hybrid_copy(), "Ngram does not re-apply hybrid copy");
 	CHECK(ng->kind() == cinder::SpecDrafterKind::Ngram, "Ngram kind");
 
-	std::vector<int32_t> out;
-	CHECK(ng->propose_slot0(3, 10u, 2u, out) == 0, "Ngram propose succeeds");
-	CHECK(out == std::vector<int32_t>({4, 5}), "Ngram truncates proposal to max_drafts");
+	cinder::SpecProposeContext ng_ctx{};
+	ng_ctx.anchor_token = 3;
+	ng_ctx.pos = 10u;
+	ng_ctx.max_drafts = 2u;
+	ng_ctx.vocab_size = 16u;
+	cinder::SpecProposeOutcome ng_out{};
+	CHECK(ng->propose_slot0_round(ng_ctx, ng_out) == 0, "Ngram propose_slot0_round succeeds");
+	CHECK(ng_out.tokens == std::vector<int32_t>({4, 5}),
+	      "Ngram truncates proposal to max_drafts");
+	cinder::SpecCommitContext ng_cctx{};
+	cinder::SpecCommitOutcome ng_cout{};
+	CHECK(ng->commit_slot0_round(ng_cctx, ng_cout) == 0 && !ng_cout.tap_commit_failed,
+	      "Ngram commit_slot0_round is a clean no-op");
 
 	cinder::PromptCopyMatcher empty_matcher;
 	cinder::SpecProposeContext miss_ctx{};
@@ -502,9 +560,16 @@ void test_ngram_and_prediction_cursor_drafters()
 	auto pc = cinder::make_prediction_cursor_spec_drafter(&cursor);
 	CHECK(pc->supports_batched(), "PredictionCursor supports batched");
 	CHECK(pc->kind() == cinder::SpecDrafterKind::PredictionCursor, "PredictionCursor kind");
-	CHECK(pc->propose_slot0(0, 0u, 2u, out) == 0, "PredictionCursor propose succeeds");
-	CHECK(out == std::vector<int32_t>({8, 9}),
+	cinder::SpecProposeContext pc_ctx{};
+	pc_ctx.max_drafts = 2u;
+	pc_ctx.vocab_size = 16u;
+	cinder::SpecProposeOutcome pc_out{};
+	CHECK(pc->propose_slot0_round(pc_ctx, pc_out) == 0,
+	      "PredictionCursor propose_slot0_round succeeds");
+	CHECK(pc_out.tokens == std::vector<int32_t>({8, 9}),
 	      "PredictionCursor truncates proposal to max_drafts");
+	CHECK(pc->commit_slot0_round(ng_cctx, ng_cout) == 0 && !ng_cout.tap_commit_failed,
+	      "PredictionCursor commit_slot0_round is a clean no-op");
 }
 
 void test_mtp_external_and_adaptive()
@@ -556,46 +621,73 @@ void test_mtp_external_and_adaptive()
 	              mcout.handoff_count == 1u,
 	      "Mtp commit_slot0_round exports hidden and updates boundary offset");
 
-	/* MtpSpecDrafter propose_slot0 -> commit_slot0 -> next propose_slot0 propagation. */
-	CHECK(mtp->reset_slot0() == 0, "Mtp reset_slot0 resets offset tracking");
+	/* MtpSpecDrafter propose_slot0_round -> commit_slot0_round -> next propose_slot0_round propagation. */
+	CHECK(mtp->reset_slot0() == 0, "Mtp reset_slot0 succeeds");
 	draft.scripted_tokens = {3, 4, 5, 6, 7, 8, 9, 10};
 	draft.step_idx = 0u;
 	draft.mtp_h_offsets.clear();
-	std::vector<int32_t> mtp_solo_out;
-	CHECK(mtp->propose_slot0(1, 4u, 3u, mtp_solo_out) == 0 &&
-	              mtp_solo_out == std::vector<int32_t>({3, 4, 5}),
-	      "Mtp solo propose_slot0 generates K=3 greedy drafts");
+	mctx.anchor_token = 1;
+	mctx.pos = 4u;
+	mctx.max_drafts = 3u;
+	mctx.cur_mtp_h_offset = 0u;
+	mctx.mtp_has_prev_h = false;
+	CHECK(mtp->propose_slot0_round(mctx, mout) == 0 &&
+	              mout.tokens == std::vector<int32_t>({3, 4, 5}),
+	      "Mtp solo propose_slot0_round generates K=3 greedy drafts");
 	CHECK(draft.mtp_h_offsets == std::vector<size_t>({0u, 0u, 0u}),
-	      "Mtp propose_slot0 uses h_offset=0 initially");
+	      "Mtp propose_slot0_round uses cur_mtp_h_offset=0 initially");
 
-	/* Partial acceptance: accepted_len=1 (< K+1=4), so K=3 exports K+1=4 hidden rows, h_offset=0. */
+	/* Partial acceptance: commit_idx=0 (< K=3), so K=3 exports K+1=4 hidden rows, h_offset=0. */
 	const int32_t mtp_partial1[] = {1, 9};
 	primary.exported_mtp_tokens = 0u;
-	CHECK(mtp->commit_slot0(mtp_partial1, 1u, 5u) == 0 && primary.exported_mtp_tokens == 4u,
-	      "Mtp partial commit_slot0 exports K+1 hidden rows even when accepted_len=1");
+	mcctx.verify_tokens = mtp_partial1;
+	mcctx.K = 3u;
+	mcctx.commit_idx = 0u;
+	mcctx.slot_pos = 4u;
+	CHECK(mtp->commit_slot0_round(mcctx, mcout) == 0 && primary.exported_mtp_tokens == 4u &&
+	              mcout.next_mtp_has_prev_h && mcout.next_mtp_h_offset == 0u,
+	      "Mtp partial commit_slot0_round exports K+1 hidden rows even when commit_idx=0");
 
-	/* Partial multi-token acceptance: propose K=3, accept accepted_len=2 (< K+1), check h_offset propagation. */
-	CHECK(mtp->propose_slot0(9, 5u, 3u, mtp_solo_out) == 0 && mtp_solo_out.size() == 3u,
-	      "Mtp propose_slot0 after partial accept");
+	/* Partial multi-token acceptance: propose K=3, accept commit_idx=1 (< K), check h_offset propagation. */
+	mctx.anchor_token = 9;
+	mctx.pos = 5u;
+	mctx.max_drafts = 3u;
+	mctx.cur_mtp_h_offset = mcout.next_mtp_h_offset;
+	mctx.mtp_has_prev_h = mcout.next_mtp_has_prev_h;
+	CHECK(mtp->propose_slot0_round(mctx, mout) == 0 && mout.tokens.size() == 3u,
+	      "Mtp propose_slot0_round after partial accept");
 	const int32_t mtp_multi2[] = {9, 6, 11};
 	primary.exported_mtp_tokens = 0u;
 	const uint32_t calls_before_refresh = draft.mtp_calls;
-	CHECK(mtp->commit_slot0(mtp_multi2, 2u, 7u) == 0 && primary.exported_mtp_tokens == 4u &&
+	mcctx.verify_tokens = mtp_multi2;
+	mcctx.K = 3u;
+	mcctx.commit_idx = 1u;
+	mcctx.slot_pos = 5u;
+	CHECK(mtp->commit_slot0_round(mcctx, mcout) == 0 && primary.exported_mtp_tokens == 4u &&
 	              draft.mtp_calls == calls_before_refresh + 1u && draft.last_mtp_pos == 5u &&
-	              draft.last_mtp_tokens == 1u,
-	      "Mtp multi-token commit_slot0 exports K+1 rows and refreshes KV");
+	              draft.last_mtp_tokens == 1u && mcout.next_mtp_has_prev_h &&
+	              mcout.next_mtp_h_offset == 1u * 32u * sizeof(uint16_t),
+	      "Mtp multi-token commit_slot0_round exports K+1 rows and refreshes KV");
 
 	draft.mtp_h_offsets.clear();
-	CHECK(mtp->propose_slot0(11, 7u, 2u, mtp_solo_out) == 0 && mtp_solo_out.size() == 2u,
-	      "Mtp next propose_slot0 after multi-token commit_slot0");
+	mctx.anchor_token = 11;
+	mctx.pos = 7u;
+	mctx.max_drafts = 2u;
+	mctx.cur_mtp_h_offset = mcout.next_mtp_h_offset;
+	mctx.mtp_has_prev_h = mcout.next_mtp_has_prev_h;
+	CHECK(mtp->propose_slot0_round(mctx, mout) == 0 && mout.tokens.size() == 2u,
+	      "Mtp next propose_slot0_round after multi-token commit_slot0_round");
 	CHECK(draft.mtp_h_offsets == std::vector<size_t>({1u * 32u * sizeof(uint16_t), 0u}),
-	      "Mtp next propose_slot0 propagates last_mtp_h_offset_ on i==0 only");
+	      "Mtp next propose_slot0_round propagates cur_mtp_h_offset on i==0 only");
 
-	CHECK(mtp->reset_slot0() == 0, "Mtp reset_slot0 clears saved h_offset");
+	CHECK(mtp->reset_slot0() == 0, "Mtp reset_slot0 succeeds");
 	draft.mtp_h_offsets.clear();
-	CHECK(mtp->propose_slot0(11, 7u, 1u, mtp_solo_out) == 0 &&
+	mctx.max_drafts = 1u;
+	mctx.cur_mtp_h_offset = 0u;
+	mctx.mtp_has_prev_h = false;
+	CHECK(mtp->propose_slot0_round(mctx, mout) == 0 &&
 	              draft.mtp_h_offsets == std::vector<size_t>({0u}),
-	      "Mtp propose_slot0 after reset_slot0 restarts at h_offset=0");
+	      "Mtp propose_slot0_round after reset restarts at h_offset=0");
 
 	cinder::ModelConfig dcfg{};
 	dcfg.n_layers = 2u;
@@ -610,27 +702,43 @@ void test_mtp_external_and_adaptive()
 	ext->truncate_kv_on_reject(5u);
 	CHECK(draft.truncated_keep_blks == 5u, "External truncate_kv_on_reject forwards");
 
-	/* Pure-attention External propose_slot0 -> all-accepted commit_slot0 advances pos + K. */
+	/* Pure-attention External propose_slot0_round -> all-accepted commit_slot0_round fast path. */
 	draft.scripted_tokens = {2, 3, 4};
 	draft.step_idx = 0u;
 	draft.rec_snapshotted = false;
 	draft.rec_rolled_back = false;
 	draft.replayed_tokens.clear();
 	draft.layer_calls = 0u;
-	std::vector<int32_t> ext_out;
-	CHECK(ext->propose_slot0(1, 10u, 3u, ext_out) == 0 &&
-	              ext_out == std::vector<int32_t>({2, 3, 4}) && !draft.rec_snapshotted &&
+	cinder::SpecProposeContext ectx{};
+	ectx.anchor_token = 1;
+	ectx.pos = 10u;
+	ectx.max_drafts = 3u;
+	ectx.vocab_size = 16u;
+	ectx.eff_opts = &eff;
+	ectx.rng = &rng;
+	cinder::SpecProposeOutcome eout{};
+	CHECK(ext->prepare_round_state(false, false) == 0 && !draft.rec_snapshotted,
+	      "Pure-attention External prepare_round_state skips recurrent snapshot");
+	CHECK(ext->propose_slot0_round(ectx, eout) == 0 &&
+	              eout.tokens == std::vector<int32_t>({2, 3, 4}) && !draft.rec_snapshotted &&
 	              draft.layer_calls == 3u,
-	      "Pure-attention External propose_slot0 generates K=3 drafts without recurrent "
-	      "snapshot");
+	      "Pure-attention External propose_slot0_round generates K=3 drafts");
 	const int32_t ext_all_acc[] = {2, 3, 4, 9};
 	draft.replayed_tokens.clear();
-	CHECK(ext->commit_slot0(ext_all_acc, 4u, 14u) == 0 && !draft.rec_rolled_back &&
+	cinder::SpecCommitContext ecctx{};
+	ecctx.verify_tokens = ext_all_acc;
+	ecctx.K = 3u;
+	ecctx.commit_idx = 3u;
+	ecctx.slot_pos = 10u;
+	ecctx.draft_has_recurrent = false;
+	cinder::SpecCommitOutcome ecout{};
+	CHECK(ext->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
 	              draft.replayed_tokens == std::vector<int32_t>({9}) &&
 	              draft.last_layer_pos == 13u && draft.last_layer_n_tokens == 1u,
-	      "Pure-attention External all-accepted commit_slot0 forwards final token at pos + K");
+	      "Pure-attention External full-accept commit_slot0_round forwards final token at pos "
+	      "+ K");
 
-	/* Recurrent External propose_slot0 -> partial commit_slot0 snapshots and rolls back cleanly. */
+	/* Recurrent External prepare_round_state + propose_slot0_round -> partial commit_slot0_round rollback+replay. */
 	cinder::ModelConfig rec_cfg{};
 	rec_cfg.n_layers = 2u;
 	rec_cfg.vocab_size = 16u;
@@ -642,14 +750,74 @@ void test_mtp_external_and_adaptive()
 	draft.rec_snapshotted = false;
 	draft.rec_rolled_back = false;
 	draft.replayed_tokens.clear();
-	CHECK(ext_rec->propose_slot0(1, 20u, 3u, ext_out) == 0 && draft.rec_snapshotted &&
-	              ext_out == std::vector<int32_t>({5, 6, 7}),
-	      "Recurrent External propose_slot0 snapshots pre-draft recurrent state");
+	ectx.pos = 20u;
+	CHECK(ext_rec->prepare_round_state(false, true) == 0 && draft.rec_snapshotted,
+	      "Recurrent External prepare_round_state snapshots pre-draft recurrent state");
+	CHECK(ext_rec->propose_slot0_round(ectx, eout) == 0 &&
+	              eout.tokens == std::vector<int32_t>({5, 6, 7}),
+	      "Recurrent External propose_slot0_round generates K=3 drafts");
 	const int32_t ext_partial[] = {5, 12};
-	CHECK(ext_rec->commit_slot0(ext_partial, 2u, 22u) == 0 && draft.rec_rolled_back &&
+	ecctx.verify_tokens = ext_partial;
+	ecctx.K = 3u;
+	ecctx.commit_idx = 1u;
+	ecctx.slot_pos = 20u;
+	ecctx.draft_has_recurrent = true;
+	CHECK(ext_rec->commit_slot0_round(ecctx, ecout) == 0 && draft.rec_rolled_back &&
 	              draft.replayed_tokens == std::vector<int32_t>({5, 12}) &&
 	              draft.last_layer_pos == 20u && draft.last_layer_n_tokens == 2u,
-	      "Recurrent External partial commit_slot0 rolls back and replays accepted_len tokens");
+	      "Recurrent External partial commit_slot0_round rolls back and replays accepted_len "
+	      "tokens");
+
+	/* Recurrent External full-accept commit_slot0_round fast path skips rollback. */
+	draft.rec_rolled_back = false;
+	draft.replayed_tokens.clear();
+	ecctx.verify_tokens = ext_all_acc;
+	ecctx.K = 3u;
+	ecctx.commit_idx = 3u;
+	ecctx.slot_pos = 20u;
+	ecctx.draft_has_recurrent = true;
+	CHECK(ext_rec->commit_slot0_round(ecctx, ecout) == 0 && !draft.rec_rolled_back &&
+	              draft.replayed_tokens == std::vector<int32_t>({9}) &&
+	              draft.last_layer_pos == 23u && draft.last_layer_n_tokens == 1u,
+	      "Recurrent External full-accept commit_slot0_round fast path skips rollback");
+
+	/* Direct unit tests for sync_recurrent_after_verify(). */
+	draft.rec_rolled_back = false;
+	draft.replayed_tokens.clear();
+	draft.ple_tokens.clear();
+	CHECK(cinder::sync_recurrent_after_verify(draft, rec_cfg, ext_partial, 0u, 30u) == 0 &&
+	              !draft.rec_rolled_back && draft.replayed_tokens.empty(),
+	      "sync_recurrent_after_verify with accepted_len==0 is a no-op");
+	std::string sync_err;
+	CHECK(cinder::sync_recurrent_after_verify(draft, rec_cfg, nullptr, 2u, 30u, &sync_err) ==
+	                      -EINVAL &&
+	              !sync_err.empty(),
+	      "sync_recurrent_after_verify rejects null verify_tokens");
+	CHECK(cinder::sync_recurrent_after_verify(draft, rec_cfg, ext_partial, 2u, 30u) == 0 &&
+	              draft.rec_rolled_back &&
+	              draft.replayed_tokens == std::vector<int32_t>({5, 12}) &&
+	              draft.last_layer_pos == 30u && draft.last_layer_n_tokens == 2u &&
+	              draft.ple_tokens.empty(),
+	      "sync_recurrent_after_verify rolls back and replays non-PLE tokens");
+
+	cinder::ModelConfig ple_cfg = rec_cfg;
+	ple_cfg.gemma4_ple_dim = 8u;
+	draft.rec_rolled_back = false;
+	draft.replayed_tokens.clear();
+	draft.ple_tokens.clear();
+	CHECK(cinder::sync_recurrent_after_verify(draft, ple_cfg, ext_partial, 2u, 40u) == 0 &&
+	              draft.rec_rolled_back && draft.ple_tokens == std::vector<int32_t>({5, 12}) &&
+	              draft.last_ple_pos == 40u &&
+	              draft.replayed_tokens == std::vector<int32_t>({5, 12}) &&
+	              draft.last_layer_pos == 40u && draft.last_layer_n_tokens == 2u,
+	      "sync_recurrent_after_verify populates PLE tokens when cfg.needs_ple_tokens()");
+
+	/* SidecarTargetBridge defaults. */
+	cinder::SidecarTargetBridge bridge{};
+	CHECK(bridge.target_cfg == nullptr && bridge.embed_tokens_weight == nullptr &&
+	              bridge.lm_head_weight == nullptr && bridge.tap_stage_view == nullptr &&
+	              bridge.tap_stage_rows == 0u && bridge.tap_stage_pos == 0u,
+	      "SidecarTargetBridge zero-initializes cleanly");
 
 	/* Adaptive draft depth resolution. */
 	cinder::EngineOptions aopts{};
@@ -666,6 +834,76 @@ void test_mtp_external_and_adaptive()
 	      "adaptive k backs off to 0 at concurrency cutoff");
 }
 
+void test_weight_materializer_raw_safetensors()
+{
+	std::unordered_map<std::string, cinder::SafetensorsRawTensor> raw;
+
+	const float f32_vals[2] = {1.5f, -2.25f};
+	cinder::SafetensorsRawTensor rt_f32{};
+	rt_f32.raw_name = "fc.weight";
+	rt_f32.dtype = cinder::PlaneDtype::F32;
+	rt_f32.shape = {1u, 2u};
+	rt_f32.data = reinterpret_cast<const uint8_t *>(f32_vals);
+	rt_f32.nbytes = sizeof(f32_vals);
+	raw[rt_f32.raw_name] = rt_f32;
+
+	/* F16: 1.0 (0x3C00), -3.0 (0xC200), 0.5 (0x3800) little-endian */
+	const uint8_t f16_bytes[6] = {0x00u, 0x3Cu, 0x00u, 0xC2u, 0x00u, 0x38u};
+	cinder::SafetensorsRawTensor rt_f16{};
+	rt_f16.raw_name = "model.norm.weight";
+	rt_f16.dtype = cinder::PlaneDtype::F16;
+	rt_f16.shape = {3u};
+	rt_f16.data = f16_bytes;
+	rt_f16.nbytes = sizeof(f16_bytes);
+	raw[rt_f16.raw_name] = rt_f16;
+
+	/* BF16: 1.0 (0x3F80), -3.0 (0xC040) little-endian */
+	const uint8_t bf16_bytes[4] = {0x80u, 0x3Fu, 0x40u, 0xC0u};
+	cinder::SafetensorsRawTensor rt_bf16{};
+	rt_bf16.raw_name = "draft_model.hidden_norm.weight";
+	rt_bf16.dtype = cinder::PlaneDtype::BF16;
+	rt_bf16.shape = {2u};
+	rt_bf16.data = bf16_bytes;
+	rt_bf16.nbytes = sizeof(bf16_bytes);
+	raw[rt_bf16.raw_name] = rt_bf16;
+
+	CHECK(cinder::find_safetensor_alias(raw, "fc.weight") == &raw.at("fc.weight"),
+	      "find_safetensor_alias resolves unprefixed stem");
+	CHECK(cinder::find_safetensor_alias(raw, "norm.weight") == &raw.at("model.norm.weight"),
+	      "find_safetensor_alias resolves model. prefix");
+	CHECK(cinder::find_safetensor_alias(raw, "hidden_norm.weight") ==
+	              &raw.at("draft_model.hidden_norm.weight"),
+	      "find_safetensor_alias resolves draft_model. prefix");
+	CHECK(cinder::find_safetensor_alias(raw, "missing.weight") == nullptr,
+	      "find_safetensor_alias returns nullptr when absent");
+	CHECK(cinder::find_safetensor_alias(
+		      raw, std::vector<std::string>{"absent.weight", "norm.weight", "fc.weight"}) ==
+	              &raw.at("model.norm.weight"),
+	      "find_safetensor_alias resolves first matching candidate");
+
+	std::vector<float> out;
+	std::string err;
+	CHECK(cinder::decode_raw_safetensor_f32(rt_f32, out, &err) == 0 && out.size() == 2u &&
+	              out[0] == 1.5f && out[1] == -2.25f,
+	      "decode_raw_safetensor_f32 decodes F32");
+	CHECK(cinder::decode_raw_safetensor_f32(rt_f16, out, &err) == 0 && out.size() == 3u &&
+	              out[0] == 1.0f && out[1] == -3.0f && out[2] == 0.5f,
+	      "decode_raw_safetensor_f32 decodes F16");
+	CHECK(cinder::decode_raw_safetensor_f32(rt_bf16, out, &err) == 0 && out.size() == 2u &&
+	              out[0] == 1.0f && out[1] == -3.0f,
+	      "decode_raw_safetensor_f32 decodes BF16");
+
+	cinder::SafetensorsRawTensor bad_size = rt_f16;
+	bad_size.nbytes = 4u;
+	CHECK(cinder::decode_raw_safetensor_f32(bad_size, out, &err) == -EINVAL,
+	      "decode_raw_safetensor_f32 rejects byte mismatch");
+
+	cinder::SafetensorsRawTensor bad_dtype = rt_f32;
+	bad_dtype.dtype = cinder::PlaneDtype::I32;
+	CHECK(cinder::decode_raw_safetensor_f32(bad_dtype, out, &err) == -ENOTSUP,
+	      "decode_raw_safetensor_f32 rejects unsupported dtype");
+}
+
 } /* namespace */
 
 int main()
@@ -674,6 +912,7 @@ int main()
 	test_sidecar_spec_drafter_dflash2_and_eagle3();
 	test_ngram_and_prediction_cursor_drafters();
 	test_mtp_external_and_adaptive();
+	test_weight_materializer_raw_safetensors();
 
 	if (g_failures == 0) {
 		std::printf("[PASS] test_spec_drafter\n");
