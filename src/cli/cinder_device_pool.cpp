@@ -2182,15 +2182,43 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			return {};
 		};
 		if (rc != 0) {
-			const std::string offline_dev = find_offline_reserved_egpu();
+			std::string offline_dev = find_offline_reserved_egpu();
+			std::string reserved_egpu;
+			if (offline_dev.empty()) {
+				for (const auto &rkv : s->reserved_bytes) {
+					if (rkv.first != "metal" && rkv.second > 0u) {
+						reserved_egpu = rkv.first;
+						break;
+					}
+				}
+			}
+			const bool auto_eligible = s->cfg.mode_auto && (s->cfg.device.empty() ||
+			                                                s->cfg.device == "metal");
 			s->state = SlotState::Unloaded;
 			s->clear_reservations();
 			s->active = 0u;
 			s->keep_alive_override_ms.reset();
+			if (offline_dev.empty() && !reserved_egpu.empty() && !shutting_down_ &&
+			    ops_.probe_hardware) {
+				/* Spawn failed while targeting an eGPU that looked online: run a
+				 * 1-strike reactive probe outside mu_ so an unplug triggers
+				 * immediate failover / DeviceOffline even when periodic polling
+				 * is disabled or has not yet debounced. */
+				lk.unlock();
+				probe_devices_now(reserved_egpu, model_id);
+				lk.lock();
+				if (shutting_down_)
+					return fail(AcquireError::ShuttingDown,
+					            "router is shutting down");
+				s = find_locked(model_id);
+				if (!s)
+					return fail(AcquireError::NotFound,
+					            "unknown model: " + model_id);
+				auto dit = devices_.find(reserved_egpu);
+				if (dit != devices_.end() && !dit->second.online)
+					offline_dev = reserved_egpu;
+			}
 			if (!offline_dev.empty()) {
-				const bool auto_eligible =
-					s->cfg.mode_auto &&
-					(s->cfg.device.empty() || s->cfg.device == "metal");
 				if (auto_eligible) {
 					s->failed_over_from_device = offline_dev;
 					cv_.notify_all();
@@ -2202,12 +2230,18 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 				cv_.notify_all();
 				return fail(AcquireError::DeviceOffline, why);
 			}
-			s->has_load_failure = true;
-			s->load_failed_gen  = my_gen;
-			s->last_error       = serr.empty() ? std::string("cinder-serve failed to start: ") + std::strerror(-rc) : serr;
+			const std::string load_err =
+				serr.empty() ? std::string("cinder-serve failed to start: ") +
+						       std::strerror(-rc)
+					     : serr;
+			if (s->state == SlotState::Unloaded) {
+				s->has_load_failure = true;
+				s->load_failed_gen = my_gen;
+				s->last_error = load_err;
+			}
 			++load_failures_total_;
 			cv_.notify_all();
-			return fail(AcquireError::LoadFailed, s->last_error);
+			return fail(AcquireError::LoadFailed, load_err);
 		}
 		if (shutting_down_) { /* the router began shutting down while this child was starting */
 			s->pid = pid;
@@ -2430,36 +2464,133 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 		if (!ids.insert(m.id).second)
 			return fail(-EINVAL, "duplicate model id '" + m.id + "'");
 	}
+	std::vector<std::string> pinned_respawn_ids;
 	{
 		/* Serialize against probe_devices_now() (probe_mu_ strictly outside mu_) so a
 		 * reload cannot overwrite a concurrent disconnect probe with a stale snapshot. */
 		std::lock_guard<std::mutex> probe_lk(probe_mu_);
 		std::vector<PinReservation> live;
+		std::set<std::string> prev_online_egpus;
+		std::string active_egpu_id;
 		{
 			std::lock_guard<std::mutex> lk(mu_);
 			if (!initialized_ || shutting_down_)
 				return fail(-EINVAL, "pool is not running");
 			live = live_pins_locked(cfg);
+			std::map<std::string, uint64_t> used_by_dev;
+			uint32_t loaded_n = 0u;
+			used_by_device_locked(used_by_dev, loaded_n);
+			for (const auto &kv : devices_) {
+				if (kv.first == "metal" || !kv.second.online)
+					continue;
+				prev_online_egpus.insert(kv.first);
+				if (active_egpu_id.empty() ||
+				    map_get_u64(used_by_dev, kv.first) >
+				            map_get_u64(used_by_dev, active_egpu_id)) {
+					active_egpu_id = kv.first;
+				}
+			}
 		}
+		/* Probe without pre-gating so we can preserve an already-active eGPU when
+		 * experimental_multi_egpu is false instead of silently swapping devices while
+		 * children are running on the current eGPU. */
 		HardwareProfile hw =
 			ops_.probe_hardware_for_config
 				? ops_.probe_hardware_for_config(cfg.devices, cfg.auto_policy,
-		                                                 cfg.experimental_multi_egpu)
+		                                                 /*allow_multi_egpu=*/true)
 				: ops_.probe_hardware();
 		filter_hardware_for_device_configs(hw, cfg.devices);
-		enforce_single_egpu_gate(hw, cfg.auto_policy, cfg.experimental_multi_egpu);
+		if (!cfg.experimental_multi_egpu) {
+			bool active_still_online = false;
+			if (!active_egpu_id.empty()) {
+				for (const auto &g : hw.external_gpus) {
+					if (g.id == active_egpu_id && g.online) {
+						active_still_online = true;
+						break;
+					}
+				}
+			}
+			if (active_still_online) {
+				for (auto &g : hw.external_gpus) {
+					if (g.id != active_egpu_id)
+						g.online = false;
+				}
+				hw.hip_available = false;
+				hw.hip_vram_total_bytes = 0u;
+				hw.hip_vram_free_bytes = 0u;
+				hw.hip_dart_pool_bytes = 0u;
+				hw.cuda_available = false;
+				hw.cuda_vram_total_bytes = 0u;
+				hw.cuda_vram_free_bytes = 0u;
+				normalize_hardware_profile(hw);
+			} else {
+				enforce_single_egpu_gate(hw, cfg.auto_policy, false);
+			}
+		}
 		if (int rc = validate_pins(cfg, hw, live, err))
 			return rc; /* keep the old configuration */
 		{
-			std::lock_guard<std::mutex> lk(mu_);
+			std::unique_lock<std::mutex> lk(mu_);
 			if (!initialized_ || shutting_down_)
 				return fail(-EINVAL, "pool is not running");
 			apply_config_locked(cfg, hw);
+
+			/* Reconcile any previously-online eGPU that is now offline (unplugged
+			 * before periodic debounce tripped, or disabled by reload): reap Ready
+			 * children, mark auto models for failover, and bump disconnect metrics. */
+			std::vector<std::string> went_offline;
+			for (const std::string &prev_id : prev_online_egpus) {
+				auto dit = devices_.find(prev_id);
+				if (dit == devices_.end() || !dit->second.online) {
+					went_offline.push_back(prev_id);
+					++egpu_disconnects_total_;
+				}
+			}
+			std::vector<Victim> offline_victims;
+			for (const std::string &off_id : went_offline) {
+				for (auto &s : slots_) {
+					if (s->state != SlotState::Ready ||
+					    map_get_u64(s->reserved_bytes, off_id) == 0u)
+						continue;
+					offline_victims.push_back(begin_unload_locked(*s));
+					const bool auto_eligible =
+						s->cfg.mode_auto &&
+						(s->cfg.device.empty() || s->cfg.device == "metal");
+					if (auto_eligible) {
+						s->failed_over_from_device = off_id;
+						if (s->cfg.pin && !s->removed)
+							pinned_respawn_ids.push_back(s->cfg.id);
+					}
+				}
+			}
+			if (!offline_victims.empty())
+				reap_locked(lk, offline_victims);
+			if (!went_offline.empty()) {
+				for (auto &s : slots_) {
+					if (s->cfg.weights == "auto") {
+						s->footprint_valid = false;
+						s->resolved_weights.clear();
+						++s->footprint_epoch;
+					}
+				}
+			}
+			if (!pinned_respawn_ids.empty() && reaper_.joinable()) {
+				for (const std::string &id : pinned_respawn_ids) {
+					if (std::find(pending_pinned_respawns_.begin(),
+					              pending_pinned_respawns_.end(),
+					              id) == pending_pinned_respawns_.end()) {
+						pending_pinned_respawns_.push_back(id);
+					}
+				}
+				pinned_respawn_ids.clear();
+			}
 			erase_drained_locked();
 			cv_.notify_all();
 			reaper_cv_.notify_all();
 		}
 	}
+	if (!pinned_respawn_ids.empty())
+		run_pinned_respawns(pinned_respawn_ids);
 	reap_idle_now(); /* stops models that were dropped and are idle */
 	return 0;
 }

@@ -3821,6 +3821,137 @@ void test_egpu_hotplug_disconnect_and_metal_failover()
 		pool.shutdown_all();
 	}
 
+	/* Scenario 12: reload_config() preserves active cuda:0 when a 2nd eGPU is attached,
+	 * AND reconciles/reaps Ready children when an eGPU went offline before 2-probe debounce. */
+	{
+		FakeCluster fc;
+		fc.hw = HardwareProfile{};
+		fc.hw.host_ram_bytes = 64ull * kGiB;
+		fc.hw.metal_working_set_bytes = 48ull * kGiB;
+		ExternalGpuInfo cuda0;
+		cuda0.id = "cuda:0";
+		cuda0.kind = GpuChoice::Cuda;
+		cuda0.device_index = 0u;
+		cuda0.online = true;
+		cuda0.vram_total_bytes = 24ull * kGiB;
+		cuda0.vram_free_bytes = 23ull * kGiB;
+		fc.hw.external_gpus = {cuda0};
+		fc.footprints["/m/a.gguf"] = make_footprint(6ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy =
+			AutoPolicy::HipFirst; /* policy prefers HIP, but cuda:0 is active */
+		cfg.egpu_health_interval_sec = 0u;
+		RouterModelConfig ma;
+		ma.id = "auto-m";
+		ma.model = "/m/a.gguf";
+		ma.model_path = "/m/a.gguf";
+		ma.mode_auto = true;
+		ma.context_len = 4096u;
+		cfg.models = {ma};
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		AcquireResult r1 = pool.acquire("auto-m", 1000u);
+		CHECK(r1.ok() && r1.plan.chosen_mode == FitExecMode::SingleCuda);
+		const pid_t cuda_pid = r1.lease.pid();
+		r1.lease.release();
+
+		/* Hot-plug hip:0 and reload: cuda:0 must stay the sole active eGPU. */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			ExternalGpuInfo hip0;
+			hip0.id = "hip:0";
+			hip0.kind = GpuChoice::Hip;
+			hip0.device_index = 0u;
+			hip0.online = true;
+			hip0.vram_total_bytes = 32ull * kGiB;
+			hip0.vram_free_bytes = 31ull * kGiB;
+			fc.hw.external_gpus = {hip0, cuda0};
+		}
+		CHECK(pool.reload_config(cfg, &err) == 0);
+		PoolStatusSnapshot st1 = pool.snapshot();
+		bool cuda_on = false, hip_on = false;
+		for (const auto &d : st1.devices) {
+			if (d.id == "cuda:0")
+				cuda_on = d.online;
+			if (d.id == "hip:0")
+				hip_on = d.online;
+		}
+		CHECK(cuda_on && !hip_on);
+
+		/* Now unplug both eGPUs and reload immediately (before 2-probe debounce):
+		 * Ready child on cuda:0 must be reaped, disconnect metric bumped, and next acquire
+		 * fails over to Metal cleanly. */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw.external_gpus.clear();
+		}
+		CHECK(pool.reload_config(cfg, &err) == 0);
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			CHECK(fc.live.count(cuda_pid) == 0u);
+		}
+		PoolStatusSnapshot st2 = pool.snapshot();
+		CHECK(st2.egpu_disconnects_total == 1u);
+		AcquireResult r2 = pool.acquire("auto-m", 1000u);
+		CHECK(r2.ok() && r2.plan.chosen_mode == FitExecMode::SingleMetal);
+		CHECK(pool.snapshot().egpu_failovers_total == 1u);
+		r2.lease.release();
+		pool.shutdown_all();
+	}
+
+	/* Scenario 13: Cold-load spawn failure on an unplugged eGPU (with periodic probing off)
+	 * runs a 1-strike reactive probe and fails over an auto model to Metal cleanly. */
+	{
+		FakeCluster fc;
+		fc.hw = make_mac64_r9700();
+		fc.footprints["/m/a.gguf"] = make_footprint(6ull * kGiB);
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst;
+		cfg.egpu_health_interval_sec = 0u; /* periodic polling disabled */
+		RouterModelConfig ma;
+		ma.id = "auto-m";
+		ma.model = "/m/a.gguf";
+		ma.model_path = "/m/a.gguf";
+		ma.mode_auto = true;
+		ma.context_len = 4096u;
+		cfg.models = {ma};
+
+		ChildProcessOps ops = fc.ops();
+		int hip_attempts = 0;
+		auto base_spawn = ops.spawn_and_wait_ready;
+		ops.spawn_and_wait_ready = [&](const RouterModelConfig &m, const FitPlan &p,
+		                               const std::string &tok, uint16_t &port, pid_t &pid,
+		                               std::string &serr) {
+			if (p.chosen_mode == FitExecMode::SingleHip) {
+				++hip_attempts;
+				serr = "macrdnad connection refused";
+				return -EIO;
+			}
+			return base_spawn(m, p, tok, port, pid, serr);
+		};
+		DevicePoolManager pool(ops);
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+
+		/* Unplug eGPU while model is still Unloaded; child spawn fails on HIP. */
+		{
+			std::lock_guard<std::mutex> lk(fc.mu);
+			fc.hw.hip_available = false;
+			fc.hw.external_gpus.clear();
+		}
+		AcquireResult r = pool.acquire("auto-m", 1000u);
+		CHECK(r.ok() && r.plan.chosen_mode == FitExecMode::SingleMetal);
+		CHECK(hip_attempts == 1);
+		PoolStatusSnapshot st = pool.snapshot();
+		CHECK(st.egpu_disconnects_total == 1u && st.egpu_failovers_total == 1u);
+		r.lease.release();
+		pool.shutdown_all();
+	}
+
 	std::printf(
 		"  [PASS] eGPU hot-plug disconnect debounce, crash-reactive probe, DeviceOffline, "
 		"Metal failover, and lazy reconnect\n");
