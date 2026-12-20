@@ -6,14 +6,9 @@ Status: accepted
 
 Cinder operates under hard physical memory limits on Apple Silicon unified memory (`recommendedMaxWorkingSetSize`) and AMD Radeon AI PRO R9700 over Thunderbolt 5 (`32 GB` GDDR6, `~2,047 MiB` Apple DART IOVA window, `256 MiB` BAR0 aperture). Accurate pre-load VRAM and RAM sizing governs auto-placement (`--mode auto`), `Multi-Model Router` pool reservations (`DevicePoolManager`), `layer-split` / `expert-split` / `prefill-accel` partition cuts, and `KvBlockPool` capacity.
 
-Currently, five separate modules independently derive per-layer KV, sliding-window attention (SWA) ring, QSA/DSA indexer, recurrent state, activation scratch, speculative drafter, and modality placement budgets from `ModelConfig`:
-- `engine/model_fit.cpp` apportions aggregate KV and recurrent state linearly by layer count (`split / n_layers`) across heterogeneous SWA/Full splits, hardcodes a `512`-token chunk for SWA rings, uses a coarse heuristic for LLM activation scratch, and charges `audio_vlm_bytes` to Metal under `VisionGpuChoice::Auto`.
-- `engine/scheduler.cpp` computes a separate 172-line scratch formula duplicating internal `HipBackend` constants (`192 MiB` MLA buffer, `kGlm5SparseItems`, `kKdaSubBatch`), a second per-layer state estimator, and loads `audio_vlm_backend_` on HIP under `ExecMode::SingleHip`.
-- `engine/backend_state_coordinator.cpp` implements a third per-layer state sizing switch.
-- `engine/backend_cpu.cpp`, `engine/backend_metal.mm`, and `engine/backend_hip.cpp` each hand-build `BackendStateGeometry` with slightly different `ModelConfig` guards (`n_kv_heads`, `sliding_window`, `has_ple`, `mtp_dsa_idx_dim`).
-- `src/cli/cinder_device_pool.cpp` copy-pastes DFlash2 and EAGLE-3 drafter byte estimators from `engine/model_fit.cpp` to avoid pulling GPU headers into the CLI.
+Historically, five separate modules independently derived per-layer KV, sliding-window attention (SWA) ring, QSA/DSA indexer, recurrent state, activation scratch, speculative drafter, and modality placement budgets from `ModelConfig` — and duplicate split-layer / expert-ratio / auto-ISQ solvers lived across `engine/model_fit.cpp`, `engine/scheduler.cpp`, and `src/cli/cinder_device_pool.cpp`.
 
-This ADR establishes a single zero-GPU authority for state geometry, scratch sizing, and partition memory accounting.
+This ADR establishes a single zero-GPU authority for state geometry, scratch sizing, physical KV-pool accounting, and partition placement.
 
 ---
 
@@ -24,13 +19,14 @@ This ADR establishes a single zero-GPU authority for state geometry, scratch siz
 - It is the sole owner of:
   1. **Backend state geometry:** `build_backend_state_geometry(const ModelConfig &, uint32_t layer_start, uint32_t layer_end, ...)` consumed by `BackendStateCoordinator`, `CpuRefBackend`, `MetalBackend`, and `HipBackend`.
   2. **Per-layer state & weight byte accounting:** Exact KV, SWA ring, QSA/DSA indexer, PLE, and recurrent-state byte calculations for any layer range `[layer_start, layer_end)` using actual `context_len`, `prefill_chunk`, `n_slots`, `kv_type_k`/`kv_type_v`, and `RecurrentStateFormat`.
-  3. **Shared activation/scratch constants & estimator:** Named scratch-dimension constants (`kKdaSubBatch`, `kGlm5SparseItems`, `kGroupedMoeMaxExperts`, `kMaxGqaSplitK`, MLA workspace bounds) shared directly between fit planning (`model_fit.cpp`), `DualGpuEngine` (`scheduler.cpp`), and backend `ensure_scratch()` allocations.
+  3. **Shared activation/scratch constants & estimator:** Named scratch-dimension constants (`kGeomKdaSubBatch`, `kGeomGlm5SparseItems`, `kGeomGroupedMoeMaxExperts`, `kGeomGroupedMoeTileRows`, `kGeomMaxGqaSplitK`, `kGeomMlaPrefillScratchBytes`, `kGeomMlaSplitKTargetWg`, `kGeomMlaMaxSplitK`) and `estimate_partition_scratch_bytes()` shared directly between fit planning (`model_fit.cpp`), `DualGpuEngine` (`scheduler.cpp`), and backend `ensure_scratch()` allocations.
   4. **Drafter footprint sizing:** Single DFlash2, EAGLE-3, and external-drafter memory estimator consumed by both `model_fit.cpp` and `src/cli/cinder_device_pool.cpp`.
   5. **Modality placement resolution:** Single `resolve_vision_gpu()` and `resolve_audio_vlm_gpu()` policy shared by `model_fit.cpp` and `DualGpuEngine::init()`.
 
-### 2. Per-Layer Ownership Pricing (No Linear Depth Apportionment)
-- Split placement planners (`try_layer_split`, `try_layer_split_cached`, `try_prefill_accel`, `resolve_split_layer`) MUST price each partition by summing the actual per-layer state (fixed SWA rings, full-attention variable KV, indexer rows, recurrent state) and weight bytes owned by layers `[layer_start, layer_end)`.
-- Dividing aggregate model KV or recurrent state proportionally by `split / n_layers` is forbidden, and hardcoding a `512`-token `prefill_chunk` inside SWA ring sizing is forbidden.
+### 2. Sole Placement Authority & Physical Per-Layer Ownership Pricing
+- **`FitPlan` (`plan_model_fit()` and `plan_live_explicit_fit()` in `engine/model_fit.{h,cpp}`)** is the sole placement and split-resolution authority for both zero-GPU diagnostics and live engine startup (including physical `kv_pool_tokens` + `kv_pool_grow` pricing via `fit_physical_kv_token_rows()` and geometry-backed partition scratch via `estimate_partition_scratch_bytes()`). Duplicate placement solvers (`resolve_split_layer`, `resolve_hip_experts`, `resolve_prefill_accel_split_layer`) in `engine/scheduler.{h,cpp}` and duplicate `FitGpuChoice` / `FitExecMode` types are forbidden.
+- **Per-layer ownership pricing:** Split placement planners (`try_layer_split`, `try_layer_split_cached`, `try_prefill_accel`) MUST price each partition by summing the actual per-layer state (fixed SWA rings, full-attention variable KV, indexer rows, recurrent state) and weight bytes owned by layers `[layer_start, layer_end)` via `estimate_partition_state_bytes()`. Dividing aggregate model KV or recurrent state proportionally by `split / n_layers` is forbidden, and hardcoding a `512`-token `prefill_chunk` inside SWA ring sizing is forbidden.
+- **Single auto-ISQ ladder:** `resolve_auto_isq_scheme()` (`engine/quant_isq.{h,cpp}`) owns the sole descending-precision auto-ISQ ladder (`[None, Q8_0, Mlx4, Q4_0]`); callers MUST delegate rather than maintaining duplicate `IsqScheme` ladders.
 
 ### 3. One Modality Placement Truth
 - Whatever target (`Metal`, `Hip`, `Cpu`, `Disabled` — matching `VisionGpuChoice`, extensible if CUDA modality backends are added later) `resolve_vision_gpu()` or `resolve_audio_vlm_gpu()` selects for a given `(ExecMode, VisionGpuChoice)` MUST be both the device charged in `FitPlan` (`plan_model_fit`) and the device initialized in `DualGpuEngine::init()`.
@@ -61,15 +57,20 @@ This ADR establishes a single zero-GPU authority for state geometry, scratch siz
 | Per-layer KV / SWA / QSA / DSA / recurrent byte sizing | `engine/model_memory_geometry.{h,cpp}` | `model_fit.cpp`, `scheduler.cpp`, `backend_state_coordinator.cpp` |
 | Shared scratch sizing constants & workspace estimates | `engine/model_memory_geometry.{h,cpp}` | `model_fit.cpp`, `scheduler.cpp`, `backend_metal.mm`, `backend_hip.cpp` |
 | Drafter & modality placement sizing | `engine/model_memory_geometry.{h,cpp}` | `model_fit.cpp`, `scheduler.cpp`, `src/cli/cinder_device_pool.cpp` |
-| Fit decision & multi-GPU placement search | `engine/model_fit.{h,cpp}` | `scheduler.cpp`, `server.cpp`, `src/cli/cinder_device_pool.cpp`, `src/cli/cinder_models.cpp` |
+| Fit decision, physical KV pool sizing & multi-GPU placement search | `engine/model_fit.{h,cpp}` (`plan_model_fit()`, `plan_live_explicit_fit()`) | `scheduler.cpp`, `server.cpp`, `src/cli/cinder_device_pool.cpp`, `src/cli/cinder_models.cpp` |
+| Auto-ISQ precision ladder | `engine/quant_isq.{h,cpp}` (`resolve_auto_isq_scheme()`) | `scheduler.cpp`, `model_session_bootstrap.cpp`, `src/cli/cinder_{device_pool,models}.cpp` |
 
 ---
 
 ## Automated Enforcement
 
-1. **ADR 0002 multi-plane VRAM guard (`scripts/check-format-seams.sh` rule 3):** Add `engine/model_memory_geometry.cpp` alongside the already-enrolled `engine/model_fit.cpp` in the raw-`.nbytes` guard (and sync the prose list in `docs/adr/0002-weight-format-encapsulation-contract.md`) in the same PR that creates `engine/model_memory_geometry.cpp`.
-2. **Transitive zero-GPU header isolation (`scripts/check-runtime-seams.sh`):** Walk transitive local `"..."` includes from `engine/model_memory_geometry.{h,cpp}` and `engine/model_fit.{h,cpp}` to verify zero direct or transitive Metal, HIP, CUDA, `<macrdna/...>`, `scheduler.h`, or `backend.h` includes (`engine/model_fit.cpp` drops `#include "scheduler.h"` once ADR 0005's `engine/engine_options.h` lands).
-3. **No mirrored router drafter sizing (`scripts/check-serving-seams.sh`):** Verify zero `estimate_router_dflash2_bytes` / `estimate_router_eagle3_bytes` duplicates in `src/cli/cinder_device_pool.cpp`.
-4. **Offline parity tests (`make test-asan`):** Include heterogeneous SWA/Full asymmetric split tests (verifying per-partition ownership pricing), `SingleHip` Audio-VLM placement parity tests, and `BackendStateCoordinator` allocation-vs-estimate checks across `Mamba2`, `ShortConv`, `Mla`, `Glm5Next`, and `Gemma3n`.
+1. **ADR 0002 multi-plane VRAM guard (`scripts/check-format-seams.sh` rule 3):** Enforces zero raw `.nbytes` / `->nbytes` accesses in `engine/model_memory_geometry.cpp` and `engine/model_fit.cpp` (must use `TensorView::total_nbytes()` or `weight_plane_*_span()`).
+2. **Transitive zero-GPU header isolation (`scripts/check-runtime-seams.sh`):** Walks transitive local `"..."` includes from `engine/model_memory_geometry.{h,cpp}` and `engine/model_fit.{h,cpp}` to verify zero direct or transitive Metal, HIP, CUDA, `<macrdna/...>`, `scheduler.h`, or `backend.h` includes.
+3. **Single placement solver, single auto-ISQ ladder & zero mirrored router sizing (`scripts/check-serving-seams.sh`):**
+   - Forbids `FitGpuChoice`, `enum FitExecMode`, and `static_cast<ExecMode>` / `static_cast<GpuChoice>` bridges across `engine/`, `src/cli/`, and `tests/`.
+   - Forbids duplicate scheduler placement solvers (`resolve_split_layer`, `resolve_prefill_accel_split_layer`, `resolve_hip_experts`) in `engine/scheduler.{h,cpp}`.
+   - Forbids duplicate `IsqScheme` auto-ISQ ladders (e.g., duplicate `kLadder` arrays/lists) outside `engine/quant_isq.cpp`.
+   - Forbids `estimate_router_dflash2_bytes` / `estimate_router_eagle3_bytes` duplicates in `src/cli/cinder_device_pool.cpp`.
+4. **Offline parity tests (`make test-asan`):** Include heterogeneous SWA/Full asymmetric split tests (verifying per-partition ownership pricing and physical `kv_pool_tokens` + `kv_pool_grow`), `SingleHip` Audio-VLM placement parity tests, and `BackendStateCoordinator` allocation-vs-estimate checks across `Mamba2`, `ShortConv`, `Mla`, `Glm5Next`, and `Gemma3n`.
 
 Any change that intentionally alters these seams MUST update this ADR and the corresponding check script in the same PR.
