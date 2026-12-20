@@ -116,10 +116,11 @@ struct RouterModelConfig {
 	std::optional<double> moe_cache_gb;       /* MoE hot expert cache cap in GB; 0 = auto */
 	std::optional<uint32_t> moe_cache_slots; /* Resident expert slots per MoE layer; 0 = auto */
 	std::string moe_cold_tier;               /* "" | auto | gpu-stream | cpu */
-	std::optional<FitGpuChoice> first_gpu;    /* explicit layer-split / expert-split only */
-	std::optional<FitGpuChoice> second_gpu;   /* (the pool reserves memory for exactly this layout) */
-	std::optional<FitGpuChoice> prefill_gpu;
-	std::optional<FitGpuChoice> decode_gpu;
+	std::optional<GpuChoice> first_gpu;      /* explicit layer-split / expert-split only */
+	std::optional<GpuChoice>
+		second_gpu; /* (the pool reserves memory for exactly this layout) */
+	std::optional<GpuChoice> prefill_gpu;
+	std::optional<GpuChoice> decode_gpu;
 	std::optional<uint32_t>
 		pd_min_prompt_tokens; /* prefill-decode / prefill-accel short-suffix bypass threshold */
 	std::string                 draft_model;      /* as written */

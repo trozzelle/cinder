@@ -2249,8 +2249,8 @@ bool test_dflash2_router_profiles_and_fit()
 
 		FitPlan plan;
 		plan.chosen_mode = FitExecMode::Speculative;
-		plan.first_gpu = FitGpuChoice::Hip;
-		plan.second_gpu = FitGpuChoice::Hip;
+		plan.first_gpu = GpuChoice::Hip;
+		plan.second_gpu = GpuChoice::Hip;
 		plan.resolved_context_len = 8192u;
 		const std::vector<std::string> argv =
 			build_child_serve_args(m0, plan, "/run/d2.port");
@@ -2510,8 +2510,8 @@ bool test_dflash2_router_profiles_and_fit()
 		AcquireResult r_base = pool_base.acquire("spec-d2", 1000u);
 		CHECK(r_base.ok() && r_base.plan.chosen_mode == FitExecMode::Speculative,
 		      "baseline same-GPU speculative acquires");
-		CHECK(r_base.plan.first_gpu == FitGpuChoice::Hip &&
-		              r_base.plan.second_gpu == FitGpuChoice::Hip &&
+		CHECK(r_base.plan.first_gpu == GpuChoice::Hip &&
+		              r_base.plan.second_gpu == GpuChoice::Hip &&
 		              r_base.plan.metal_bytes == 0u,
 		      "--target-gpu/--draft-gpu propagate to same-GPU speculative FitRequest");
 		r_base.lease.release();
@@ -2522,7 +2522,7 @@ bool test_dflash2_router_profiles_and_fit()
 			DevicePoolManager pool_eq(cluster.make_ops());
 			CHECK(pool_eq.init(eq_cfg, &perr) == 0, perr.c_str());
 			AcquireResult r_eq = pool_eq.acquire("spec-d2", 1000u);
-			CHECK(r_eq.ok() && r_eq.plan.first_gpu == FitGpuChoice::Metal,
+			CHECK(r_eq.ok() && r_eq.plan.first_gpu == GpuChoice::Metal,
 			      "DevicePoolManager ignores = form --target-gpu=hip and uses "
 			      "two-token convention");
 			r_eq.lease.release();
@@ -4928,8 +4928,8 @@ bool test_auto_disagg_router_config()
 		FitPlan plan;
 		plan.fits = true;
 		plan.chosen_mode = FitExecMode::PrefillAccel;
-		plan.first_gpu = FitGpuChoice::Metal;
-		plan.second_gpu = FitGpuChoice::Hip;
+		plan.first_gpu = GpuChoice::Metal;
+		plan.second_gpu = GpuChoice::Hip;
 		plan.split_layer = 12u;
 		plan.resolved_context_len = 8192u;
 		plan.resolved_pd_min_prompt_tokens = 384u;

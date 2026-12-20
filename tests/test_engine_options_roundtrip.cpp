@@ -529,8 +529,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.weights = "q8_0";
 		c.model.matmul_path = "wmma";
 		c.plan.chosen_mode = ExecMode::LayerSplit;
-		c.plan.first_gpu = FitGpuChoice::Hip;
-		c.plan.second_gpu = FitGpuChoice::Metal;
+		c.plan.first_gpu = GpuChoice::Hip;
+		c.plan.second_gpu = GpuChoice::Metal;
 		c.plan.split_layer = 18u;
 		c.plan.resolved_context_len = 32768u;
 		c.port_file = "/run/split70b.port";
@@ -551,8 +551,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.weights = "mxfp4";
 		c.model.extra_args = {"--no-hip-graph", "--prefill-chunk", "256"};
 		c.plan.chosen_mode = ExecMode::ExpertSplit;
-		c.plan.first_gpu = FitGpuChoice::Metal;
-		c.plan.second_gpu = FitGpuChoice::Hip;
+		c.plan.first_gpu = GpuChoice::Metal;
+		c.plan.second_gpu = GpuChoice::Hip;
 		c.plan.expert_ratio = 0.625f;
 		c.plan.moe_cache_enabled = true;
 		c.plan.moe_cache_slots = 12u;
@@ -576,8 +576,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.pd_min_prompt_tokens = 384u;
 		c.model.matmul_path = "scalar";
 		c.plan.chosen_mode = ExecMode::PrefillDecode;
-		c.plan.first_gpu = FitGpuChoice::Hip;
-		c.plan.second_gpu = FitGpuChoice::Metal;
+		c.plan.first_gpu = GpuChoice::Hip;
+		c.plan.second_gpu = GpuChoice::Metal;
 		c.plan.resolved_context_len = 12288u;
 		c.port_file = "/run/pd.port";
 		c.expected_matmul = MatmulPath::Scalar;
@@ -594,8 +594,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.kv_type_v = KvCacheType::TQ4;
 		c.model.pd_min_prompt_tokens = 0u;
 		c.plan.chosen_mode = ExecMode::PrefillAccel;
-		c.plan.first_gpu = FitGpuChoice::Hip;
-		c.plan.second_gpu = FitGpuChoice::Metal;
+		c.plan.first_gpu = GpuChoice::Hip;
+		c.plan.second_gpu = GpuChoice::Metal;
 		c.plan.split_layer = 10u;
 		c.plan.resolved_context_len = 16384u;
 		c.port_file = "/run/pa.port";
@@ -615,8 +615,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.draft_tokens = 6u;
 		c.model.moe_cold_tier = "cpu";
 		c.plan.chosen_mode = ExecMode::Speculative;
-		c.plan.first_gpu = FitGpuChoice::Metal;
-		c.plan.second_gpu = FitGpuChoice::Hip;
+		c.plan.first_gpu = GpuChoice::Metal;
+		c.plan.second_gpu = GpuChoice::Hip;
 		c.plan.moe_cache_enabled = true;
 		c.plan.moe_cache_slots = 8u;
 		c.plan.resolved_context_len = 4096u;
@@ -636,8 +636,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.mtp_model_path = "/models/mtp.gguf";
 		c.model.draft_tokens = 4u;
 		c.plan.chosen_mode = ExecMode::Speculative;
-		c.plan.first_gpu = FitGpuChoice::Metal;
-		c.plan.second_gpu = FitGpuChoice::Metal;
+		c.plan.first_gpu = GpuChoice::Metal;
+		c.plan.second_gpu = GpuChoice::Metal;
 		c.plan.resolved_context_len = 4096u;
 		c.port_file = "/run/spec-mtp.port";
 		c.expected_draft_mode = DraftMode::Mtp;
@@ -654,8 +654,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.dflash2_model_path = "/models/dflash2";
 		c.model.draft_tokens = 15u;
 		c.plan.chosen_mode = ExecMode::Speculative;
-		c.plan.first_gpu = FitGpuChoice::Metal;
-		c.plan.second_gpu = FitGpuChoice::Metal;
+		c.plan.first_gpu = GpuChoice::Metal;
+		c.plan.second_gpu = GpuChoice::Metal;
 		c.plan.resolved_context_len = 8192u;
 		c.port_file = "/run/spec-dflash2.port";
 		c.expected_draft_mode = DraftMode::DFlash2;
@@ -672,8 +672,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.eagle3_model_path = "/models/eagle3";
 		c.model.draft_tokens = 5u;
 		c.plan.chosen_mode = ExecMode::Speculative;
-		c.plan.first_gpu = FitGpuChoice::Hip;
-		c.plan.second_gpu = FitGpuChoice::Hip;
+		c.plan.first_gpu = GpuChoice::Hip;
+		c.plan.second_gpu = GpuChoice::Hip;
 		c.plan.resolved_context_len = 8192u;
 		c.port_file = "/run/spec-eagle3.port";
 		c.expected_draft_mode = DraftMode::Eagle3;
@@ -689,8 +689,8 @@ void test_router_to_child_argv_roundtrip()
 		c.model.draft_mode = "ngram";
 		c.model.draft_tokens = 8u;
 		c.plan.chosen_mode = ExecMode::Speculative;
-		c.plan.first_gpu = FitGpuChoice::Metal;
-		c.plan.second_gpu = FitGpuChoice::Metal;
+		c.plan.first_gpu = GpuChoice::Metal;
+		c.plan.second_gpu = GpuChoice::Metal;
 		c.plan.resolved_context_len = 4096u;
 		c.port_file = "/run/spec-ngram.port";
 		c.expected_draft_mode = DraftMode::Ngram;
@@ -727,17 +727,17 @@ void test_router_to_child_argv_roundtrip()
 
 		if (tc.plan.chosen_mode == ExecMode::LayerSplit ||
 		    tc.plan.chosen_mode == ExecMode::ExpertSplit) {
-			CHECK(e.first_gpu == static_cast<GpuChoice>(tc.plan.first_gpu));
-			CHECK(e.second_gpu == static_cast<GpuChoice>(tc.plan.second_gpu));
+			CHECK(e.first_gpu == tc.plan.first_gpu);
+			CHECK(e.second_gpu == tc.plan.second_gpu);
 		}
 		if (tc.plan.chosen_mode == ExecMode::PrefillDecode ||
 		    tc.plan.chosen_mode == ExecMode::PrefillAccel) {
-			CHECK(e.prefill_gpu == static_cast<GpuChoice>(tc.plan.first_gpu));
-			CHECK(e.decode_gpu == static_cast<GpuChoice>(tc.plan.second_gpu));
+			CHECK(e.prefill_gpu == tc.plan.first_gpu);
+			CHECK(e.decode_gpu == tc.plan.second_gpu);
 		}
 		if (tc.plan.chosen_mode == ExecMode::Speculative) {
-			CHECK(e.target_gpu == static_cast<GpuChoice>(tc.plan.first_gpu));
-			CHECK(e.draft_gpu == static_cast<GpuChoice>(tc.plan.second_gpu));
+			CHECK(e.target_gpu == tc.plan.first_gpu);
+			CHECK(e.draft_gpu == tc.plan.second_gpu);
 		}
 		if ((tc.plan.chosen_mode == ExecMode::LayerSplit ||
 		     tc.plan.chosen_mode == ExecMode::PrefillAccel) &&

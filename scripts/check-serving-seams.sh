@@ -534,10 +534,12 @@ def check_option_schema_dups(
 ) -> list[str]:
     errs: list[str] = []
     fit_enum_pat = re.compile(r"\benum\s+(?:class\s+)?FitExecMode\b")
+    fit_gpu_pat = re.compile(r"\bFitGpuChoice\b")
     exec_cast_pat = re.compile(r"\bstatic_cast\s*<\s*(?:cinder::)?ExecMode\s*>")
+    gpu_cast_pat = re.compile(r"\bstatic_cast\s*<\s*(?:cinder::)?(?:Fit)?GpuChoice\s*>")
 
     files: list[pathlib.Path] = []
-    for d in (root / "engine", root / "src/cli"):
+    for d in (root / "engine", root / "src/cli", root / "tests"):
         if not d.is_dir():
             continue
         for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
@@ -558,8 +560,29 @@ def check_option_schema_dups(
             errs.append(
                 f"{rel}:{ln}: duplicate FitExecMode enum definition (alias 'using FitExecMode = ExecMode' only): {txt}"
             )
+        for ln, txt in find_line_matches(code, fit_gpu_pat):
+            errs.append(
+                f"{rel}:{ln}: removed FitGpuChoice type reference (use GpuChoice): {txt}"
+            )
         for ln, txt in find_line_matches(code, exec_cast_pat):
             errs.append(f"{rel}:{ln}: forbidden static_cast<ExecMode> bridge: {txt}")
+        for ln, txt in find_line_matches(code, gpu_cast_pat):
+            errs.append(f"{rel}:{ln}: forbidden static_cast<GpuChoice> bridge: {txt}")
+    return errs
+
+
+def check_no_duplicate_placement_solver(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    pat = re.compile(r"\bresolve_(?:split_layer|prefill_accel_split_layer|hip_experts)\b")
+    for rel in ("engine/scheduler.h", "engine/scheduler.cpp"):
+        p = root / rel
+        if not p.is_file():
+            continue
+        code = strip_c_comments(p.read_text(encoding="utf-8"))
+        for ln, txt in find_line_matches(code, pat):
+            errs.append(
+                f"{rel}:{ln}: duplicate scheduler placement solver must live in engine/model_fit: {txt}"
+            )
     return errs
 
 
@@ -627,6 +650,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors.extend(check_option_schema_dups(root))
     errors.extend(check_no_mirrored_router_drafter_sizing(root))
     errors.extend(check_no_duplicate_auto_isq_ladder(root))
+    errors.extend(check_no_duplicate_placement_solver(root))
     return errors
 
 
@@ -652,6 +676,7 @@ def run_self_tests() -> None:
             "bool is_loopback_origin(std::string_view origin) { return cinder::http::is_loopback_origin(origin); }\n"
             "}\n"
         ),
+        "engine/scheduler.cpp": "void ok() {}\n",
         "src/cli/cinder_router.cpp": '#include "http_transport.h"\nvoid ok() {}\n',
         "src/cli/cinder_device_pool.cpp": "void ok() {}\n",
     }
@@ -672,6 +697,7 @@ def run_self_tests() -> None:
             errs.extend(check_option_schema_dups(root, allowlist=frozenset()))
             errs.extend(check_no_mirrored_router_drafter_sizing(root, allowlist=frozenset()))
             errs.extend(check_no_duplicate_auto_isq_ladder(root))
+            errs.extend(check_no_duplicate_placement_solver(root))
             return errs
 
     def with_file(rel: str, text: str) -> dict[str, str]:
@@ -728,8 +754,27 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "is_valid_mode" in errs[0], errs
     errs = check_all(with_file("engine/model_fit.h", "enum class FitExecMode { SingleCpu };\n"))
     assert len(errs) == 1 and "FitExecMode" in errs[0], errs
+    errs = check_all(with_file("engine/model_fit.h", "using G = FitGpuChoice;\n"))
+    assert len(errs) == 1 and "FitGpuChoice" in errs[0], errs
     errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "ExecMode m = static_cast<ExecMode>(x);\n"))
     assert len(errs) == 1 and "static_cast<ExecMode>" in errs[0], errs
+    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "GpuChoice g = static_cast<GpuChoice>(x);\n"))
+    assert len(errs) == 1 and "static_cast<GpuChoice>" in errs[0], errs
+    errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "auto g = static_cast<FitGpuChoice>(x);\n"))
+    assert len(errs) == 2 and "static_cast<GpuChoice>" in errs[1], errs
+    errs = check_all(with_file("tests/test_engine_options_roundtrip.cpp", "using G = FitGpuChoice;\n"))
+    assert len(errs) == 1 and "FitGpuChoice" in errs[0], errs
+    errs = check_all(with_file("tests/test_engine_options_roundtrip.cpp", "GpuChoice g = static_cast<GpuChoice>(x);\n"))
+    assert len(errs) == 1 and "static_cast<GpuChoice>" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "engine/scheduler.cpp",
+            "uint32_t resolve_split_layer() { return 1; }\n"
+            "uint32_t resolve_prefill_accel_split_layer() { return 1; }\n"
+            "uint32_t resolve_hip_experts() { return 1; }\n",
+        )
+    )
+    assert len(errs) == 3 and "resolve_split_layer" in errs[0], errs
 
     # 4. Mirrored router drafter sizing rejected.
     errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "uint64_t estimate_router_dflash2_bytes() { return 0; }\n"))

@@ -319,11 +319,20 @@ bool parse_kv_name(const std::string &s, KvCacheType &out)
 	return cinder::parse_kv_cache_type(s, out);
 }
 
-bool parse_gpu_name(const std::string &s, FitGpuChoice &out)
+bool parse_gpu_name(const std::string &s, GpuChoice &out)
 {
-	if (s == "cpu")                 { out = FitGpuChoice::Cpu;   return true; }
-	if (s == "metal")               { out = FitGpuChoice::Metal; return true; }
-	if (s == "hip" || s == "r9700") { out = FitGpuChoice::Hip;   return true; }
+	if (s == "cpu") {
+		out = GpuChoice::Cpu;
+		return true;
+	}
+	if (s == "metal") {
+		out = GpuChoice::Metal;
+		return true;
+	}
+	if (s == "hip" || s == "r9700") {
+		out = GpuChoice::Hip;
+		return true;
+	}
 	return false;
 }
 
@@ -601,7 +610,7 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 			              "'" + a + "' in extra_args requires a following value");
 		}
 		if (a == "--target-gpu" || a == "--draft-gpu") {
-			FitGpuChoice gpu{};
+			GpuChoice gpu{};
 			if (!parse_gpu_name(out[i + 1u], gpu)) {
 				return d.fail(
 					v->line,
@@ -989,7 +998,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			m.moe_cache_slots = msu;
 	}
 	{
-		FitGpuChoice g{};
+		GpuChoice g{};
 		bool         has = false;
 		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
 			return rc;
@@ -1136,12 +1145,12 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		/* Resolve effective (target_gpu, draft_gpu) from extra_args -> first_gpu/second_gpu -> defaults. */
 		bool has_tg = false;
 		bool has_dg = false;
-		FitGpuChoice eff_tg = FitGpuChoice::Metal;
-		FitGpuChoice eff_dg = FitGpuChoice::Hip;
+		GpuChoice eff_tg = GpuChoice::Metal;
+		GpuChoice eff_dg = GpuChoice::Hip;
 		for (size_t i = 0u; i < m.extra_args.size(); ++i) {
 			const std::string &a = m.extra_args[i];
 			auto consume_gpu = [&](const char *flag, bool &has_flag,
-			                       FitGpuChoice &dst) -> int {
+			                       GpuChoice &dst) -> int {
 				if (a != flag)
 					return 0;
 				if (i + 1u >= m.extra_args.size() ||

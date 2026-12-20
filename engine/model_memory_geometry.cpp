@@ -723,6 +723,75 @@ uint64_t estimate_eagle3_drafter_memory_bytes(const Eagle3Config &e3_cfg,
 	return bytes;
 }
 
+uint32_t kv_pool_max_tokens_for_max_buffer(const ModelConfig &cfg, KvCacheType kv_type_k,
+                                           KvCacheType kv_type_v, uint64_t max_buffer_bytes)
+{
+	if (max_buffer_bytes == 0u)
+		return 0u;
+	uint64_t k_bytes =
+		cfg.uses_mla() ? safe_kv_row_bytes(kv_type_k,
+	                                           static_cast<uint32_t>(
+							   mla_compressed_kv_row_elems(cfg.mla)))
+			       : 0u;
+	uint64_t v_bytes = 0u;
+	if (!cfg.uses_mla()) {
+		for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+			if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l) ||
+			    cfg.is_swa_layer(l))
+				continue;
+			const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
+			const uint32_t hd = cfg.head_dim_for_layer(l);
+			k_bytes = std::max(k_bytes, nkvh * safe_kv_row_bytes(kv_type_k, hd));
+			v_bytes = std::max(v_bytes, nkvh * safe_kv_row_bytes(kv_type_v, hd));
+		}
+		if (k_bytes == 0u && v_bytes == 0u) {
+			for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+				if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l))
+					continue;
+				const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
+				const uint32_t hd = cfg.head_dim_for_layer(l);
+				k_bytes =
+					std::max(k_bytes, nkvh * safe_kv_row_bytes(kv_type_k, hd));
+				v_bytes =
+					std::max(v_bytes, nkvh * safe_kv_row_bytes(kv_type_v, hd));
+			}
+		}
+		if (k_bytes == 0u && v_bytes == 0u) {
+			k_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
+			          safe_kv_row_bytes(kv_type_k, cfg.head_dim);
+			v_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
+			          safe_kv_row_bytes(kv_type_v, cfg.head_dim);
+		}
+	}
+	const uint64_t per_token = std::max<uint64_t>(1u, std::max(k_bytes, v_bytes));
+	const uint64_t blocks =
+		std::max<uint64_t>(1u, max_buffer_bytes / (per_token * kKvBlockSize));
+	const uint64_t cap = blocks * kKvBlockSize;
+	return (cap > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(cap);
+}
+
+uint32_t clamp_kv_pool_tokens_for_max_buffer(const ModelConfig &cfg, KvCacheType kv_type_k,
+                                             KvCacheType kv_type_v, uint32_t pool_tokens,
+                                             uint64_t max_buffer_bytes, bool *out_clamped,
+                                             uint64_t *out_cap)
+{
+	if (out_clamped)
+		*out_clamped = false;
+	if (out_cap)
+		*out_cap = 0u;
+	if (max_buffer_bytes == 0u)
+		return pool_tokens;
+	const uint32_t cap =
+		kv_pool_max_tokens_for_max_buffer(cfg, kv_type_k, kv_type_v, max_buffer_bytes);
+	if (out_cap)
+		*out_cap = cap;
+	if (cap == 0u || pool_tokens <= cap)
+		return pool_tokens;
+	if (out_clamped)
+		*out_clamped = true;
+	return cap;
+}
+
 VisionGpuChoice resolve_vision_gpu(ExecMode mode, VisionGpuChoice requested)
 {
 	if (requested != VisionGpuChoice::Auto)

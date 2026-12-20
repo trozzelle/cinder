@@ -1411,6 +1411,59 @@ void test_evaluate_model_fit_plan_llm()
 	CHECK(plan.chosen_mode == ExecMode::SingleMetal);
 	CHECK(fp.total_weight_bytes > 0u);
 
+	/* Explicit LayerSplit with auto KV pool sizing matches plan_live_explicit_fit()
+	 * when strict full slots * ctx overflows Metal budget but a reduced physical pool fits. */
+	{
+		EngineOptions tight_opts = opts;
+		tight_opts.auto_mode = false;
+		tight_opts.mode = ExecMode::LayerSplit;
+		tight_opts.first_gpu = GpuChoice::Metal;
+		tight_opts.second_gpu = GpuChoice::Metal;
+		tight_opts.split_layer = 1u;
+		tight_opts.context_len = 2048u;
+		tight_opts.max_batch_size = 4u;
+		tight_opts.kv_pool_tokens = 0u;
+
+		/* Compute exact footprint for 4x2048 (full) vs 2048 (reduced) so budget sits between them. */
+		FitRequest req_full{};
+		CHECK(build_engine_fit_request(tight_opts, *probed.store, probed.cfg, req_full,
+		                               &err) == 0);
+		const FitPlan p_full_ref = plan_model_fit(fp, hw, req_full);
+		FitRequest req_red = req_full;
+		req_red.kv_pool_tokens = 2048u;
+		const FitPlan p_red_ref = plan_model_fit(fp, hw, req_red);
+		CHECK(p_full_ref.fits && p_red_ref.fits);
+		CHECK(p_full_ref.metal_bytes > p_red_ref.metal_bytes);
+		{
+			const uint64_t mid_b =
+				p_red_ref.metal_bytes +
+				(p_full_ref.metal_bytes - p_red_ref.metal_bytes) / 2u;
+			/* Explicit metal_vram_budget_gb maps directly to budget_gb * 1e9 bytes. */
+			tight_opts.metal_vram_budget_gb =
+				static_cast<float>(static_cast<double>(mid_b) / 1e9);
+			const uint64_t eff_metal = fit_resolve_metal_budget_bytes(
+				tight_opts.metal_vram_budget_gb, hw.metal_working_set_bytes);
+			CHECK(eff_metal > p_red_ref.metal_bytes &&
+			      eff_metal < p_full_ref.metal_bytes);
+			FitRequest req_tight{};
+			CHECK(build_engine_fit_request(tight_opts, *probed.store, probed.cfg,
+			                               req_tight, &err) == 0);
+			CHECK(!plan_model_fit(fp, hw, req_tight).fits);
+			const FitPlan p_live = plan_live_explicit_fit(fp, hw, req_tight);
+			CHECK(p_live.fits);
+
+			HardwareProfile est_hw{};
+			ModelFootprint est_fp{};
+			FitPlan est_plan{};
+			CHECK_MSG(evaluate_model_fit_plan(tight_opts, probed, est_hw, est_fp,
+			                                  est_plan, &err) == 0,
+			          err);
+			CHECK(est_plan.fits);
+			CHECK(est_plan.chosen_mode == p_live.chosen_mode);
+			CHECK(est_plan.split_layer == p_live.split_layer);
+		}
+	}
+
 	/* Null store fails cleanly. */
 	ProbedModelSession empty_probed;
 	std::string eerr;

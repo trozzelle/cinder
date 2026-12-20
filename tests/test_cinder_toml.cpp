@@ -625,8 +625,8 @@ void test_router_config_defaults_and_discovery()
 	CHECK(q.kv_type_v.has_value() && *q.kv_type_v == KvCacheType::F16); /* explicit _v beats kv_type */
 	CHECK(*q.max_batch_size == 2u && *q.prefix_cache_mb == 512u && *q.prefix_cache_slots == 3u);
 	CHECK(*q.split_layer == 12u && *q.expert_ratio == 0.5);
-	CHECK(*q.first_gpu == FitGpuChoice::Hip && *q.second_gpu == FitGpuChoice::Metal);
-	CHECK(*q.prefill_gpu == FitGpuChoice::Hip && *q.decode_gpu == FitGpuChoice::Hip);
+	CHECK(*q.first_gpu == GpuChoice::Hip && *q.second_gpu == GpuChoice::Metal);
+	CHECK(*q.prefill_gpu == GpuChoice::Hip && *q.decode_gpu == GpuChoice::Hip);
 	CHECK(q.pd_min_prompt_tokens.has_value() && *q.pd_min_prompt_tokens == 512u);
 	CHECK_STR(q.draft_model, "../shared/draft.gguf");
 	CHECK_STR(q.draft_model_path, fx.td.at("shared/draft.gguf")); /* ../ resolves against the config dir */

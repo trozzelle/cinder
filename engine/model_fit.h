@@ -8,6 +8,7 @@
 #ifndef CINDER_ENGINE_MODEL_FIT_H
 #define CINDER_ENGINE_MODEL_FIT_H
 
+#include "engine_config.h"
 #include "engine_options.h"
 #include "kv_block_pool.h"
 #include "model_config.h"
@@ -25,21 +26,14 @@ namespace cinder {
 struct CalibratedEngineOverrides; /* engine/calibration.h */
 struct DFlash2Config;             /* engine/dflash2_model.h */
 struct Eagle3Config;              /* engine/eagle3_model.h */
-struct EngineOptions;             /* engine/scheduler.h */
 
 /* Compatibility alias for zero-GPU callers; backed by canonical ExecMode in engine_options.h. */
 using FitExecMode = ExecMode;
 
-enum class FitGpuChoice : uint32_t {
-	Cpu   = 0,
-	Metal = 1,
-	Hip   = 2,
-};
-
 bool        parse_auto_policy(std::string_view s, AutoPolicy &out);
 const char *auto_policy_name(AutoPolicy p);
 const char *fit_exec_mode_name(FitExecMode m);
-const char *fit_gpu_choice_name(FitGpuChoice g);
+const char *fit_gpu_choice_name(GpuChoice g);
 const char *fit_arch_name(ArchKind a);
 
 /*
@@ -59,13 +53,14 @@ uint64_t fit_resolve_hip_usable_bytes(float requested_gb, uint64_t hip_total_vra
  *    or Cpu when the mode keeps kDefaultPrefillChunk.
  *  - fit_auto_prefill_chunk_ceiling(): largest chunk worth trying on that GPU for the model.
  */
-FitGpuChoice fit_auto_prefill_chunk_device(FitExecMode mode, FitGpuChoice prefill_gpu);
-uint32_t fit_auto_prefill_chunk_ceiling(FitGpuChoice prefill_dev, uint32_t n_experts,
+GpuChoice fit_auto_prefill_chunk_device(FitExecMode mode, GpuChoice prefill_gpu);
+uint32_t fit_auto_prefill_chunk_ceiling(GpuChoice prefill_dev, uint32_t n_experts,
                                         const CalibratedEngineOverrides &cal);
 
 struct HardwareProfile {
 	uint64_t host_ram_bytes          = 0u;
 	uint64_t metal_working_set_bytes = 0u;
+	uint64_t metal_max_buffer_bytes = 0u;
 	bool     hip_available           = false;
 	uint64_t hip_vram_total_bytes    = 0u;
 	uint64_t hip_vram_free_bytes     = 0u;
@@ -90,10 +85,10 @@ struct FitRequest {
 	float       metal_vram_budget_gb  = 0.0f;  /* 0 = auto */
 	uint64_t    metal_locked_bytes    = 0u;    /* bytes already locked by pinned models on Metal */
 	uint64_t    hip_locked_bytes      = 0u;    /* bytes already locked by pinned models on HIP */
-	bool         has_first_gpu         = false;
-	FitGpuChoice first_gpu             = FitGpuChoice::Metal;
-	bool         has_second_gpu        = false;
-	FitGpuChoice second_gpu            = FitGpuChoice::Hip;
+	bool has_first_gpu = false;
+	GpuChoice first_gpu = GpuChoice::Metal;
+	bool has_second_gpu = false;
+	GpuChoice second_gpu = GpuChoice::Hip;
 	uint32_t split_layer = 0u; /* 0 = auto */
 	float expert_ratio = 0.0f; /* 0 = auto */
 	float calibrated_hip_split_ratio =
@@ -140,8 +135,15 @@ struct ModelFootprint {
 	uint64_t              total_weight_bytes       = 0u;
 	uint64_t              shared_trunk_bytes       = 0u;
 	uint64_t              routed_expert_bytes      = 0u;
+	uint64_t replicated_latent_bytes = 0u;
+	uint64_t token_embd_bytes = 0u;
+	uint64_t head_weight_bytes = 0u;
+	bool has_output_weight = false;
+	uint64_t mla_kvb_dense_f16_bytes = 0u;
 	std::vector<uint64_t> per_layer_bytes;
 	std::vector<uint64_t> per_layer_routed_expert_bytes;
+	std::vector<uint64_t> per_layer_replicated_latent_bytes;
+	std::vector<uint64_t> per_layer_mla_kvb_stored_bytes;
 	uint64_t              kv_bytes_per_token       = 0u;
 	uint64_t              recurrent_state_per_slot = 0u;
 	uint64_t              runtime_overhead_bytes   = 0u;
@@ -159,10 +161,10 @@ struct ModelFootprint {
 };
 
 struct FitPlan {
-	bool         fits                 = false;
-	FitExecMode  chosen_mode          = FitExecMode::SingleMetal;
-	FitGpuChoice first_gpu            = FitGpuChoice::Metal;
-	FitGpuChoice second_gpu           = FitGpuChoice::Hip;
+	bool fits = false;
+	FitExecMode chosen_mode = FitExecMode::SingleMetal;
+	GpuChoice first_gpu = GpuChoice::Metal;
+	GpuChoice second_gpu = GpuChoice::Hip;
 	uint32_t     split_layer          = 0u;
 	float        expert_ratio         = 0.0f;
 	uint32_t     resolved_context_len = 4096u;
@@ -192,6 +194,14 @@ int inspect_model_footprint_store(const ModelStore &store,
 				  ModelFootprint &out,
 				  RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32);
 
+/* Weight breakdown helpers backed by a single ModelFootprint inspection (no duplicate store walks). */
+uint64_t fit_routed_expert_bytes_in_layers(const ModelFootprint &fp, uint32_t layer_start,
+                                           uint32_t layer_end);
+uint64_t fit_replicated_latent_bytes_in_layers(const ModelFootprint &fp, uint32_t layer_start,
+                                               uint32_t layer_end);
+uint64_t fit_head_weight_bytes(const ModelFootprint &fp, bool has_embed);
+uint64_t fit_layer_weight_bytes(const ModelFootprint &fp, uint32_t layer_idx, GpuChoice gpu);
+
 int inspect_model_footprint(const std::string &model_path, KvCacheType kv_k, KvCacheType kv_v,
                             ModelFootprint &out, std::string *err = nullptr,
                             RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32,
@@ -209,6 +219,17 @@ int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, s
 FitPlan plan_model_fit(const ModelFootprint &fp,
 		       const HardwareProfile &hw,
 		       const FitRequest &req);
+
+/*
+ * Shared launch placement wrapper around plan_model_fit() used by both DualGpuEngine::init()
+ * and estimate_model_session() (--estimate-only) so estimation and live init plan identically.
+ * For explicit LayerSplit, ExpertSplit, and PrefillAccel launches with automatic KV pool sizing
+ * (kv_pool_tokens == 0), tries the full slots * ctx reservation first, and if that does not fit,
+ * solves the largest block-aligned physical KV pool in [max(ctx, slots * 256), slots * ctx) that
+ * fits (pricing PrefillAccel's 1-slot producer independently at its own 1-slot automatic pool).
+ */
+FitPlan plan_live_explicit_fit(const ModelFootprint &fp, const HardwareProfile &hw,
+                               const FitRequest &req, uint32_t *out_kv_pool_tokens = nullptr);
 
 /*
  * The FitRequest of one engine launch, shared by DualGpuEngine::init (--mode auto, --context-len auto) and

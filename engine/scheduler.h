@@ -316,17 +316,6 @@ uint32_t        clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_to
 uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg, const EngineOptions &opts,
                                      bool experts_only, bool has_head, uint32_t ctx_len);
 
-/* Auto-placement resolvers (exposed for unit testing). */
-uint32_t resolve_split_layer(const ModelStore &store,
-			     const ModelConfig &cfg,
-			     const EngineOptions &opts);
-uint32_t resolve_prefill_accel_split_layer(const ModelStore &store, const ModelConfig &cfg,
-                                           const EngineOptions &opts,
-                                           uint64_t prefill_budget_bytes);
-uint32_t resolve_hip_experts(const ModelStore &store,
-			     const ModelConfig &cfg,
-			     const EngineOptions &opts);
-
 /* Prefill progress: tokens of the prompt processed so far (cached ones included), the prompt size and the cached part. */
 using PrefillProgressCallback = std::function<void(uint32_t processed_tokens, uint32_t total_tokens,
                                                    uint32_t cached_tokens)>;
@@ -594,6 +583,14 @@ public:
 	int                submit_batch_request(BatchSubmitItem item);
 	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
 	const std::string &fit_reason() const { return fit_reason_; }
+	uint32_t resolved_split_layer() const
+	{
+		return resolved_split_layer_;
+	}
+	uint32_t resolved_hip_experts() const
+	{
+		return resolved_hip_experts_;
+	}
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus           batch_status() const;
 	std::vector<BatchSlotStatus> list_slot_statuses() const;
