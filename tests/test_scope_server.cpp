@@ -1,6 +1,7 @@
 #include "inkling2_synth.h"
 #include "json.h"
 #include "scope_lens.h"
+#include "scope_router.h"
 #include "scope_store.h"
 #include "scope_server.h"
 #include "server.h"
@@ -2814,6 +2815,317 @@ static void test_wave4_scope_jobs()
 	fs::remove_all(root, ec);
 }
 
+static void test_zero_socket_scope_router()
+{
+	const fs::path root = g_tmp_root / "router_zero_socket";
+	std::error_code ec;
+	fs::remove_all(root, ec);
+	fs::create_directories(root, ec);
+
+	auto store = std::make_shared<ScopeStore>();
+	std::string serr;
+	assert(store->open(root.string(), &serr) == 0);
+
+	ScopeModelRecord mrec;
+	mrec.model_id = "router-test-model";
+	mrec.checkpoint_id = "router-test-model";
+	mrec.n_layers = 4u;
+	mrec.d_model = 8u;
+	mrec.n_experts = 0u;
+	mrec.top_k = 0u;
+	mrec.hc_mult = 1u;
+	mrec.has_ple = true;
+	mrec.steer_enabled = true;
+	assert(store->upsert_model(mrec, &serr) == 0);
+
+	ScopeModelRecord alt_rec;
+	alt_rec.model_id = "router-alt-model";
+	alt_rec.checkpoint_id = "router-alt-model";
+	alt_rec.n_layers = 4u;
+	alt_rec.d_model = 8u;
+	assert(store->upsert_model(alt_rec, &serr) == 0);
+
+	{
+		std::map<std::string, ScopeTensor> vecs;
+		ScopeTensor tv;
+		tv.shape = {8u};
+		tv.data.assign(8u, 0.25f);
+		vecs["layer_0"] = tv;
+		ScopeTensor nv;
+		nv.shape = {4u};
+		nv.data.assign(4u, 1.0f);
+		vecs["layer_norms"] = nv;
+		const std::string prof =
+			R"({"title":"Warmth","description":"friendly tone","reader":{"layer":1,"steerable":true},"steer":{"steerable":true,"layer":1},"texts":"sample"})";
+		assert(store->save_concept_artifacts("router-test-model", "warm", vecs, prof, "",
+		                                     &serr) == 0);
+		const std::string cal =
+			R"({"version":4,"layer":1,"turns":3,"default_dose":0.5,"good":3,"plain":1,"strengths":[]})";
+		const std::string chats =
+			R"({"by_dose":{"0.5":{"dose":0.5,"turns":[{"prompt":"hi","reply":"hello"}]}}})";
+		assert(store->save_concept_calibration("router-test-model", "warm", cal, chats,
+		                                       &serr) == 0);
+	}
+	{
+		std::map<std::string, ScopeTensor> vecs;
+		ScopeTensor tv;
+		tv.shape = {8u};
+		tv.data.assign(8u, 0.5f);
+		vecs["layer_0"] = tv;
+		assert(store->save_concept_artifacts(
+			       "router-test-model", "bare", vecs,
+			       R"({"title":"Bare","description":"no norms","error":"weak signal"})",
+			       "", &serr) == 0);
+	}
+
+	ScopeLookupState lookup_state;
+	int32_t observed_step = -99;
+	std::string reloaded_model;
+	bool reloaded_best = false;
+
+	ScopeRouterDeps deps;
+	deps.status.version = "0.1.0";
+	deps.status.model_name = "router-test-model";
+	deps.status.active_requests = 2u;
+	deps.status.reasoning = true;
+	deps.status.thinking_format = "qwen";
+	deps.status.ready = true;
+
+	deps.bound.model_name = "router-test-model";
+	deps.bound.n_layers = 4u;
+	deps.bound.d_model = 8u;
+	deps.bound.has_ple = true;
+	deps.bound.lens_steps = build_lens_steps(4u);
+	deps.bound.active_lens_step = 0;
+	deps.bound.active_lens_name = "logit";
+	deps.bound.store = store;
+	deps.can_edit_at = true;
+	deps.lookup_state = &lookup_state;
+	deps.on_active_lens_step_changed = [&](const std::string &m, int32_t st) {
+		if (m == "router-test-model") {
+			observed_step = st;
+			deps.bound.active_lens_step = st;
+		}
+	};
+	deps.reload_active_jlens = [&](const std::string &m, bool best, std::string *) {
+		reloaded_model = m;
+		reloaded_best = best;
+	};
+
+	auto make_req = [](std::string_view method, std::string_view path,
+	                   std::string_view query = {}, std::string_view body = {}) {
+		ScopeHttpRequest r;
+		r.method = method;
+		r.path = path;
+		r.query = query;
+		r.body = body;
+		return r;
+	};
+
+	/* 1. Security guards, OPTIONS preflight, ready=false, and SSE /scope/api/live boundary */
+	{
+		ScopeHttpRequest r = make_req("GET", "/scope/api/status");
+		r.is_loopback = false;
+		auto resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 403);
+
+		r.is_loopback = true;
+		r.headers_valid = false;
+		r.header_error = "cross-site fetch rejected";
+		resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 403);
+		assert(resp.body.find("cross-site fetch rejected") != std::string::npos);
+
+		r.headers_valid = true;
+		r.method = "OPTIONS";
+		resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 204 && resp.body.empty());
+
+		ScopeRouterDeps not_ready = deps;
+		not_ready.status.ready = false;
+		r.method = "GET";
+		resp = route_scope_request(r, not_ready);
+		assert(resp.handled && resp.status == 503);
+
+		r.path = "/scope/api/live";
+		r.method = "GET";
+		resp = route_scope_request(r, deps);
+		assert(!resp.handled);
+
+		r.method = "POST";
+		resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 405);
+	}
+
+	/* 2. /scope/api/status */
+	{
+		ScopeHttpRequest r = make_req("GET", "/scope/api/status");
+		auto resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 200);
+		JsonValue j;
+		assert(json_parse(resp.body, j) == 0);
+		assert(j["engine"].as_string() == "cinder");
+		assert(j["active"].as_int() == 2);
+		assert(j["caps"].as_array().size() == 2u);
+		assert(j["chat"]["router-test-model"]["edit"].as_bool() == true);
+
+		r.method = "DELETE";
+		resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 405);
+	}
+
+	/* 3. /scope/api/concepts matches shared format_scope_concepts_json byte-for-byte */
+	{
+		ScopeHttpRequest r =
+			make_req("GET", "/scope/api/concepts", "model=router-test-model");
+		auto resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 200);
+
+		bool missing_norms = false;
+		auto summaries = store->list_concepts("router-test-model", &missing_norms);
+		assert(missing_norms);
+		const std::string expected = format_scope_concepts_json("router-test-model", true,
+		                                                        missing_norms, summaries);
+		assert(resp.body == expected);
+
+		JsonValue j;
+		assert(json_parse(resp.body, j) == 0);
+		assert(j["steer_enabled"].as_bool() == true);
+		assert(j["norms_note"].is_string());
+		assert(j["concepts"].as_array().size() == 2u);
+
+		/* Unknown model -> 404 */
+		r.query = "model=nonexistent-model";
+		resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 404);
+
+		/* Wrong method -> 405 */
+		r.method = "POST";
+		r.query = "";
+		resp = route_scope_request(r, deps);
+		assert(resp.handled && resp.status == 405);
+	}
+
+	/* 4. Steering endpoints: /scope/api/steering, /chats, /steer, /concept/delete */
+	{
+		auto resp = route_scope_request(make_req("GET", "/scope/api/steering"), deps);
+		assert(resp.handled && resp.status == 200);
+		JsonValue js;
+		assert(json_parse(resp.body, js) == 0);
+		assert(js["concepts"].as_array().size() == 2u);
+
+		resp = route_scope_request(
+			make_req("GET", "/scope/api/steering/warm/chats", "dose=0.5"), deps);
+		assert(resp.handled && resp.status == 200);
+		JsonValue jc;
+		assert(json_parse(resp.body, jc) == 0);
+		assert(jc["dose"].as_double() == 0.5);
+
+		resp = route_scope_request(make_req("GET", "/scope/api/steering/../chats"), deps);
+		assert(resp.handled && resp.status == 400);
+
+		resp = route_scope_request(
+			make_req("POST", "/scope/api/steer", "", R"({"enabled":false})"), deps);
+		assert(resp.handled && resp.status == 200);
+		ScopeModelRecord updated;
+		assert(store->get_model("router-test-model", updated) == 0 &&
+		       !updated.steer_enabled);
+
+		resp = route_scope_request(
+			make_req("POST", "/scope/api/concept/delete", "", R"({"name":"bare"})"),
+			deps);
+		assert(resp.handled && resp.status == 200);
+		assert(store->count_concepts("router-test-model") == 1u);
+	}
+
+	/* 5. Lens endpoints: /scope/api/lens, /lens/layers, /lens/use */
+	{
+		auto resp = route_scope_request(make_req("GET", "/scope/api/lens"), deps);
+		assert(resp.handled && resp.status == 200);
+
+		resp = route_scope_request(
+			make_req("POST", "/scope/api/lens/layers", "", R"({"step":1})"), deps);
+		assert(resp.handled && resp.status == 200);
+		ScopeModelRecord lr;
+		assert(store->get_model("router-test-model", lr) == 0 && lr.active_lens_step == 1);
+		(void)observed_step;
+
+		auto get_resp =
+			route_scope_request(make_req("GET", "/scope/api/lens/layers"), deps);
+		assert(get_resp.handled && get_resp.status == 200);
+		JsonValue jl;
+		assert(json_parse(get_resp.body, jl) == 0 && jl["at"].as_int() == 1);
+
+		resp = route_scope_request(
+			make_req("POST", "/scope/api/lens/layers", "", R"({"step":999})"), deps);
+		assert(resp.handled && resp.status == 400);
+
+		resp = route_scope_request(
+			make_req("POST", "/scope/api/lens/use", "", R"({"name":"../bad"})"), deps);
+		assert(resp.handled && resp.status == 400);
+
+		resp = route_scope_request(
+			make_req("POST", "/scope/api/lens/use", "", R"({"name":"logit"})"), deps);
+		assert(resp.handled && resp.status == 200);
+	}
+
+	/* 6. Model link, experts, traces, jobs (without job_manager), lookup guards, and fallbacks */
+	{
+		auto resp = route_scope_request(
+			make_req(
+				"POST", "/scope/api/model/link", "",
+				R"({"model":"router-alt-model","checkpoint":"router-test-model"})"),
+			deps);
+		assert(resp.handled && resp.status == 200);
+		assert(reloaded_model == "router-alt-model" && reloaded_best);
+
+		resp = route_scope_request(make_req("GET", "/scope/api/experts/grid", "layer=0"),
+		                           deps);
+		assert(resp.handled && resp.status == 200);
+		JsonValue jg;
+		assert(json_parse(resp.body, jg) == 0 && jg["num_experts"].is_null());
+
+		resp = route_scope_request(make_req("GET", "/scope/api/experts/specialists"), deps);
+		assert(resp.handled && resp.status == 400);
+
+		resp = route_scope_request(
+			make_req("GET", "/scope/api/traces/missing/routing", "last=bad"), deps);
+		assert(resp.handled && resp.status == 400);
+
+		resp = route_scope_request(make_req("GET", "/scope/api/traces/missing/routing"),
+		                           deps);
+		assert(resp.handled && resp.status == 404);
+
+		resp = route_scope_request(make_req("GET", "/scope/api/traces/some-id"), deps);
+		assert(resp.handled && resp.status == 501);
+
+		resp = route_scope_request(make_req("GET", "/scope/api/jobs"), deps);
+		assert(resp.handled && resp.status == 503);
+
+		resp = route_scope_request(make_req("POST", "/scope/api/jobs//cancel", "", "{}"),
+		                           deps);
+		assert(resp.handled && resp.status == 400);
+
+		resp = route_scope_request(
+			make_req("POST", "/scope/api/lookup", "", R"({"stop":true})"), deps);
+		assert(resp.handled && resp.status == 200);
+		assert(resp.body == R"({"stopped":false})");
+
+		resp = route_scope_request(
+			make_req("POST", "/scope/api/lookup", "", R"({"trace":"missing"})"), deps);
+		assert(resp.handled && resp.status == 404);
+
+		resp = route_scope_request(make_req("GET", "/scope/api/does-not-exist"), deps);
+		assert(resp.handled && resp.status == 404);
+
+		resp = route_scope_request(make_req("GET", "/v1/models"), deps);
+		assert(!resp.handled);
+	}
+
+	store->close();
+	fs::remove_all(root, ec);
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc >= 1 && argv[0] != nullptr);
@@ -2829,6 +3141,7 @@ int main(int argc, char **argv)
 	/* Anything that falls back to the default scope location stays inside the scratch tree. */
 	::setenv("CINDER_SCOPE_DIR", (g_tmp_root / "default_scope").c_str(), 1);
 	test_helpers();
+	test_zero_socket_scope_router();
 	test_server_integration();
 	test_non_loopback_trace_and_not_ready();
 	test_wave2_dense_and_moe();
