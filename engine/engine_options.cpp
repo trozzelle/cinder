@@ -25,7 +25,7 @@ namespace
 constexpr OptionIntBounds kU32Any{true, 0, static_cast<int64_t>(UINT32_MAX)};
 constexpr OptionIntBounds kU32Pos{true, 1, static_cast<int64_t>(UINT32_MAX)};
 constexpr OptionFloatBounds kUnitClosed{true, 0.0, true, 1.0, true};
-constexpr OptionFloatBounds kVramGb{true, 0.0, true, 1048576.0, true};
+constexpr OptionFloatBounds kNonNegFinite{true, 0.0, true, 0.0, true, false};
 
 std::string fmt_num_bound(double v)
 {
@@ -61,6 +61,11 @@ std::string invalid_float_msg(const EngineOptionSpec &spec)
 {
 	if (!spec.float_bounds.has_bounds)
 		return "Error: invalid " + std::string(spec.flag);
+	if (!spec.float_bounds.has_max) {
+		return "Error: invalid " + std::string(spec.flag) + " (must be " +
+		       (spec.float_bounds.min_inclusive ? ">= " : "> ") +
+		       fmt_num_bound(spec.float_bounds.min_val) + ")";
+	}
 	return "Error: invalid " + std::string(spec.flag) + " (must be in " +
 	       (spec.float_bounds.min_inclusive ? "[" : "(") +
 	       fmt_num_bound(spec.float_bounds.min_val) + ", " +
@@ -422,6 +427,13 @@ int parse_pd_min_prompt_tokens_opt(const EngineOptionSpec &spec, const char *fla
 void emit_pd_min_prompt_tokens_opt(const EngineOptionSpec &spec, const EngineOptions &opts,
                                    const EngineOptions &defaults, std::vector<std::string> &out)
 {
+	if (opts.explicit_flags.cli_parsed) {
+		if (opts.explicit_flags.pd_min_prompt_tokens_set) {
+			out.emplace_back(spec.flag);
+			out.push_back(std::to_string(opts.pd_min_prompt_tokens));
+		}
+		return;
+	}
 	if (opts.pd_min_prompt_tokens != defaults.pd_min_prompt_tokens ||
 	    opts.explicit_flags.pd_min_prompt_tokens_set) {
 		out.emplace_back(spec.flag);
@@ -475,6 +487,7 @@ int parse_draft_hybrid_agree_opt(const EngineOptionSpec &, const char *, const c
 		err = "Error: invalid --draft-hybrid-agree (expected a token count >= 0)";
 		return -EINVAL;
 	}
+	opts.explicit_flags.draft_hybrid_agree_set = true;
 	if (state)
 		state->hybrid_agree_set = true;
 	return 0;
@@ -483,7 +496,8 @@ int parse_draft_hybrid_agree_opt(const EngineOptionSpec &, const char *, const c
 void emit_draft_hybrid_agree_opt(const EngineOptionSpec &spec, const EngineOptions &opts,
                                  const EngineOptions &defaults, std::vector<std::string> &out)
 {
-	if (opts.hybrid_draft.copy_agree_tokens != defaults.hybrid_draft.copy_agree_tokens) {
+	if (opts.hybrid_draft.copy_agree_tokens != defaults.hybrid_draft.copy_agree_tokens ||
+	    opts.explicit_flags.draft_hybrid_agree_set) {
 		out.emplace_back(spec.flag);
 		out.push_back(std::to_string(opts.hybrid_draft.copy_agree_tokens));
 	}
@@ -1067,7 +1081,7 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "<GB>",
          "MoE hot expert cache VRAM cap in GB (0 = auto fallback)",
          {},
-         kVramGb,
+         kNonNegFinite,
          &parse_f32_field<&EngineOptions::moe_cache_gb>,
          &emit_f32_field<&EngineOptions::moe_cache_gb>},
 	{"--moe-cache-slots",
@@ -1165,11 +1179,12 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "",
          OptionHelpGroup::SamplingAndCache,
          "<N>",
-         "Context / KV cache length, or 'auto'/'0' for auto-fit (alias: --context)",
+         "Context / KV cache length, or 'auto'/'0' for auto-fit (alias: --context; default: 2048)",
          kU32Pos,
          {},
          &parse_context_len_opt,
-         &emit_u32_field<&EngineOptions::context_len>},
+         &emit_u32_field<&EngineOptions::context_len>,
+         "KV cache context length, or 'auto'/'0' for auto-fit (alias: --context; default: 4096)"},
 	{"--context",
          OptionValueKind::Int,
          true,
@@ -1193,11 +1208,12 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "",
          OptionHelpGroup::SamplingAndCache,
          "<N>",
-         "Max generated tokens per request",
+         "Max generated tokens (default: 64)",
          kU32Any,
          {},
          &parse_u32_field<&EngineOptions::max_tokens>,
-         &emit_u32_field<&EngineOptions::max_tokens>},
+         &emit_u32_field<&EngineOptions::max_tokens>,
+         "Default max_tokens if omitted by client (default: 512)"},
 	{"--max-batch-size",
          OptionValueKind::Int,
          true,
@@ -1276,11 +1292,12 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "",
          OptionHelpGroup::SamplingAndCache,
          "<N>",
-         "Max prefix cache snapshots (0 disables)",
+         "Max prefix cache entries (0 disables, default: 0)",
          kU32Any,
          {},
          &parse_u32_field<&EngineOptions::prefix_cache_slots>,
-         &emit_u32_field<&EngineOptions::prefix_cache_slots>},
+         &emit_u32_field<&EngineOptions::prefix_cache_slots>,
+         "Max prefix cache snapshots (0 disables, default: 4)"},
 	{"--prefix-cache-disk-mb",
          OptionValueKind::Int,
          true,
@@ -1546,7 +1563,8 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "",
          OptionHelpGroup::Speculative,
          "<dir>",
-         "DFlash2DraftModel checkpoint directory (--draft-mode dflash2)",
+         "DFlash2DraftModel checkpoint directory (--draft-mode dflash2; draft-gpu must equal "
+         "target-gpu)",
          {},
          {},
          &parse_str_field<&EngineOptions::dflash2_model_path, true>,
@@ -1560,7 +1578,8 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "",
          OptionHelpGroup::Speculative,
          "<dir>",
-         "EAGLE-3 drafter checkpoint directory (--draft-mode eagle3)",
+         "EAGLE-3 drafter checkpoint directory (--draft-mode eagle3; draft-gpu must equal "
+         "target-gpu)",
          {},
          {},
          &parse_str_field<&EngineOptions::eagle3_model_path, true>,
@@ -1830,7 +1849,9 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "",
          OptionHelpGroup::Speculative,
          "<N>",
-         "Promote prompt-copy continuation after N agreeing neural tokens (default: 1)",
+         "Promote prompt-copy continuation (up to 16 drafts, one verify pass) once N tokens "
+         "agree with neural drafts (default: 1; 0 = longer; on by default on same-GPU; setting "
+         "it enables cross-GPU use)",
          kU32Any,
          {},
          &parse_draft_hybrid_agree_opt,
@@ -1982,7 +2003,7 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "<GB>",
          "HIP GPU VRAM budget in GB (0 = auto from GPU VRAM, fallback 28.0)",
          {},
-         kVramGb,
+         kNonNegFinite,
          &parse_f32_field<&EngineOptions::hip_vram_budget_gb>,
          &emit_f32_field<&EngineOptions::hip_vram_budget_gb>},
 	{"--metal-vram-budget-gb",
@@ -1996,7 +2017,7 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "<GB>",
          "Metal working-set preflight budget in GB (0 = auto, 90% of recommended working set)",
          {},
-         kVramGb,
+         kNonNegFinite,
          &parse_f32_field<&EngineOptions::metal_vram_budget_gb>,
          &emit_f32_field<&EngineOptions::metal_vram_budget_gb>},
 	{"--cuda-vram-budget-gb",
@@ -2010,7 +2031,7 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          "<GB>",
          "CUDA GPU VRAM budget in GB for KV pool sizing (0 = auto, fallback 21.0)",
          {},
-         kVramGb,
+         kNonNegFinite,
          &parse_f32_field<&EngineOptions::cuda_vram_budget_gb>,
          &emit_f32_field<&EngineOptions::cuda_vram_budget_gb>},
 	{"--calibration",
@@ -2449,6 +2470,11 @@ std::string format_option_float_bounds_error(std::string_view key, const EngineO
 {
 	if (!spec.float_bounds.has_bounds)
 		return "'" + std::string(key) + "' must be a finite number";
+	if (!spec.float_bounds.has_max) {
+		return "'" + std::string(key) + "' must be a finite number " +
+		       (spec.float_bounds.min_inclusive ? ">= " : "> ") +
+		       fmt_num_bound(spec.float_bounds.min_val);
+	}
 	if (!spec.float_bounds.min_inclusive && spec.float_bounds.max_inclusive) {
 		return "'" + std::string(key) + "' must be a number greater than " +
 		       fmt_num_bound(spec.float_bounds.min_val) + " and at most " +
@@ -2457,6 +2483,79 @@ std::string format_option_float_bounds_error(std::string_view key, const EngineO
 	return "'" + std::string(key) + "' must be a number between " +
 	       fmt_num_bound(spec.float_bounds.min_val) + " and " +
 	       fmt_num_bound(spec.float_bounds.max_val);
+}
+
+size_t engine_serve_flag_value_arity(std::string_view arg)
+{
+	if (arg.empty() || arg.front() != '-' || arg == "-" || arg == "--")
+		return 0u;
+	/* Inline `--flag=value` carries its value in the same argv token. */
+	if (arg.find('=') != std::string_view::npos)
+		return 0u;
+
+	for (const EngineOptionSpec &spec : kEngineOptionSpecs) {
+		if (spec.flag == arg || (!spec.cli_alias.empty() && spec.cli_alias == arg))
+			return spec.value_kind == OptionValueKind::Flag ? 0u : 1u;
+	}
+
+	/* Server-only flags handled directly in engine/serve_main.cpp outside kEngineOptionSpecs. */
+	static constexpr std::string_view kServeOnlyValueFlags[] = {
+		"--scope-dir",
+		"--max-queue",
+		"--slot-save-path",
+		"--responses-store-max",
+		"--responses-store-mb",
+		"--responses-store-ttl",
+		"--thinking-token-budget",
+		"--tool-call-parser",
+	};
+	for (const std::string_view f : kServeOnlyValueFlags) {
+		if (arg == f)
+			return 1u;
+	}
+	return 0u;
+}
+
+size_t next_engine_serve_arg_index(std::span<const std::string> args, size_t index)
+{
+	if (index >= args.size())
+		return args.size();
+	const size_t step = 1u + engine_serve_flag_value_arity(args[index]);
+	const size_t rem = args.size() - index;
+	return index + std::min(step, rem);
+}
+
+int parse_bound_engine_args_with_arity(const std::vector<std::string> &args, EngineOptions &opts,
+                                       EngineCliState *state, std::string &err, bool stop_on_error)
+{
+	err.clear();
+	std::vector<std::string> mut = args;
+	std::vector<char *> ptrs;
+	ptrs.reserve(mut.size() + 1u);
+	char prog[] = "cinder";
+	ptrs.push_back(prog);
+	for (std::string &s : mut)
+		ptrs.push_back(s.data());
+	const int argc = static_cast<int>(ptrs.size());
+	for (int i = 1; i < argc;) {
+		const size_t arg_idx = static_cast<size_t>(i - 1);
+		const size_t next_idx = next_engine_serve_arg_index(args, arg_idx);
+		bool handled = false;
+		std::string step_err;
+		const int rc = parse_bound_engine_flag(ptrs[i], i, argc, ptrs.data(), opts, handled,
+		                                       step_err, state);
+		if (handled && rc != 0 && stop_on_error) {
+			err = std::move(step_err);
+			return rc;
+		}
+		i = static_cast<int>(next_idx) + 1;
+	}
+	return 0;
+}
+
+std::string format_option_f64(double v)
+{
+	return fmt_double_arg(v);
 }
 
 int parse_bound_engine_flag(const char *arg, int &i, int argc, char **argv, EngineOptions &opts,
@@ -2521,7 +2620,7 @@ bool append_bound_engine_flag(std::string_view flag, const EngineOptions &opts,
 	return out.size() > before;
 }
 
-std::string format_engine_options_usage()
+std::string format_engine_options_usage(EngineUsageTarget target)
 {
 	std::string out;
 	constexpr size_t kColWidth = 30u;
@@ -2555,7 +2654,11 @@ std::string format_engine_options_usage()
 			} else {
 				out.append("  ");
 			}
-			out.append(spec.help_summary);
+			const std::string_view summary = (target == EngineUsageTarget::Serve &&
+			                                  !spec.serve_help_summary.empty())
+			                                         ? spec.serve_help_summary
+			                                         : spec.help_summary;
+			out.append(summary);
 			out.push_back('\n');
 		}
 	}

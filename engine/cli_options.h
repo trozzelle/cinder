@@ -170,8 +170,10 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 	 * drafting (dflash2, same-GPU mtp) takes it by default; cross-GPU speculation keeps --draft-tokens + 1 rows unless
 	 * --draft-hybrid-agree asks for prompt-copy explicitly.
 	 */
+	const bool hybrid_agree_set =
+		state.hybrid_agree_set || opts.explicit_flags.draft_hybrid_agree_set;
 	if (opts.mode == ExecMode::Speculative && opts.draft_mode != DraftMode::External &&
-	    opts.draft_gpu != opts.target_gpu && !state.hybrid_agree_set)
+	    opts.draft_gpu != opts.target_gpu && !hybrid_agree_set)
 		opts.hybrid_draft.enable_prompt_copy = false;
 	if (!state.pd_min_prompt_tokens_set)
 		opts.pd_min_prompt_tokens = kDefaultPdMinPromptTokens;
@@ -182,6 +184,7 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 	opts.explicit_flags.split_layer_set = state.split_layer_set;
 	opts.explicit_flags.expert_ratio_set = state.expert_ratio_set;
 	opts.explicit_flags.prefill_chunk_set = opts.prefill_chunk_explicit;
+	opts.explicit_flags.draft_hybrid_agree_set = hybrid_agree_set;
 }
 
 } /* namespace cinder::cli */

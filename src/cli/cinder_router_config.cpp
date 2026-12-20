@@ -582,36 +582,30 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 							       "] must not contain NUL or control characters");
 			}
 		}
-		std::string flag = item.str;
-		if (flag.rfind("-", 0u) == 0u) {
-			if (const size_t eq = flag.find('='); eq != std::string::npos)
-				flag.resize(eq);
-			const std::string_view lookup_flag = (flag == "-m")
-			                                             ? std::string_view("--model")
-			                                             : std::string_view(flag);
-			if (const EngineOptionSpec *spec = find_engine_option_spec(lookup_flag);
-			    spec && spec->router_reserved) {
-				if (!spec->router_toml_key.empty()) {
-					return d.fail(v->line,
-					              "extra_args must not contain '" + flag +
-					                      "': set it with the '" +
-					                      std::string(spec->router_toml_key) +
-					                      "' key instead");
-				}
-				return d.fail(v->line, "extra_args must not contain '" + flag +
-				                               "': the router owns this flag");
-			}
-		}
 		out.push_back(item.str);
 	}
-	/* cinder-serve only accepts two-token `--flag <value>` spellings for these options. */
-	for (size_t i = 0u; i < out.size(); ++i) {
+	/* Walk option boundaries by arity so option values (e.g. `--scope-dir --chat-template-file`)
+	 * are never misidentified as flags; cinder-serve also requires two-token `--flag <value>`
+	 * spellings for two_arg_extra options. */
+	for (size_t i = 0u; i < out.size(); i = next_engine_serve_arg_index(out, i)) {
 		const std::string &a = out[i];
+		if (a.rfind("-", 0u) != 0u)
+			continue;
 		const size_t eq = a.find('=');
-		const std::string_view prefix = (eq != std::string::npos)
-		                                        ? std::string_view(a).substr(0u, eq)
-		                                        : std::string_view(a);
-		const EngineOptionSpec *spec = find_engine_option_spec(prefix);
+		const std::string flag = (eq != std::string::npos) ? a.substr(0u, eq) : a;
+		const std::string_view lookup_flag =
+			(flag == "-m") ? std::string_view("--model") : std::string_view(flag);
+		const EngineOptionSpec *spec = find_engine_option_spec(lookup_flag);
+		if (spec && spec->router_reserved) {
+			if (!spec->router_toml_key.empty()) {
+				return d.fail(v->line, "extra_args must not contain '" + flag +
+				                               "': set it with the '" +
+				                               std::string(spec->router_toml_key) +
+				                               "' key instead");
+			}
+			return d.fail(v->line, "extra_args must not contain '" + flag +
+			                               "': the router owns this flag");
+		}
 		if (!spec || !spec->two_arg_extra)
 			continue;
 		if (a.size() > spec->flag.size() && a[spec->flag.size()] == '=') {
@@ -627,16 +621,13 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 		EngineOptions tmp_opts{};
 		std::string bind_err;
 		bool handled = false;
-		int idx = static_cast<int>(i);
-		std::vector<char *> ptrs;
 		char prog[] = "router";
-		ptrs.push_back(prog);
-		for (std::string &tok : out)
-			ptrs.push_back(tok.data());
-		const int argc_tmp = static_cast<int>(ptrs.size());
-		int arg_idx = idx + 1;
-		const int rc = parse_bound_engine_flag(ptrs[arg_idx], arg_idx, argc_tmp,
-		                                       ptrs.data(), tmp_opts, handled, bind_err);
+		std::string flag_tok = a;
+		std::string val_tok = out[i + 1u];
+		char *mini_argv[] = {prog, flag_tok.data(), val_tok.data()};
+		int arg_idx = 1;
+		const int rc = parse_bound_engine_flag(mini_argv[arg_idx], arg_idx, 3, mini_argv,
+		                                       tmp_opts, handled, bind_err);
 		if (spec->flag == "--target-gpu" || spec->flag == "--draft-gpu") {
 			const GpuChoice parsed_gpu = (spec->flag == "--target-gpu")
 			                                     ? tmp_opts.target_gpu
@@ -662,7 +653,6 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 						"' in 'extra_args' (expected an integer >= 0)");
 			}
 		}
-		i = static_cast<size_t>(arg_idx - 1);
 	}
 	return 0;
 }
@@ -1012,11 +1002,6 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		};
 		static constexpr ModelDoubleBinding kDoubleBindings[] = {
 			{"expert_ratio", "--expert-ratio", &RouterModelConfig::expert_ratio},
-			{"hip_vram_budget_gb", "--hip-vram-budget-gb",
-		         &RouterModelConfig::hip_vram_budget_gb},
-			{"metal_vram_budget_gb", "--metal-vram-budget-gb",
-		         &RouterModelConfig::metal_vram_budget_gb},
-			{"moe_cache_gb", "--moe-cache-gb", &RouterModelConfig::moe_cache_gb},
 			{"video_fps", "--video-fps", &RouterModelConfig::video_fps},
 		};
 		for (const ModelDoubleBinding &b : kDoubleBindings) {
@@ -1026,6 +1011,19 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			if (present)
 				m.*(b.field) = x;
 		}
+		double x = 0.0;
+		if (int rc = get_double(d, t, "hip_vram_budget_gb", 0.0, 1048576.0, x, present))
+			return rc;
+		if (present)
+			m.hip_vram_budget_gb = x;
+		if (int rc = get_double(d, t, "metal_vram_budget_gb", 0.0, 1048576.0, x, present))
+			return rc;
+		if (present)
+			m.metal_vram_budget_gb = x;
+		if (int rc = get_double(d, t, "moe_cache_gb", 0.0, 1048576.0, x, present))
+			return rc;
+		if (present)
+			m.moe_cache_gb = x;
 
 		struct ModelBoolBinding {
 			const char *key;
@@ -1140,20 +1138,10 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		/* Resolve effective (target_gpu, draft_gpu) from extra_args -> first_gpu/second_gpu -> defaults. */
 		EngineOptions extra_opts{};
 		EngineCliState extra_state{};
-		std::vector<std::string> mut_args = m.extra_args;
-		std::vector<char *> ptrs;
-		char prog[] = "router";
-		ptrs.push_back(prog);
-		for (std::string &s : mut_args)
-			ptrs.push_back(s.data());
-		const int argc_extra = static_cast<int>(ptrs.size());
-		for (int i = 1; i < argc_extra; ++i) {
-			bool handled = false;
-			std::string bind_err;
-			if (parse_bound_engine_flag(ptrs[i], i, argc_extra, ptrs.data(), extra_opts,
-			                            handled, bind_err, &extra_state) < 0) {
-				return d.fail(t.find("extra_args")->line, bind_err);
-			}
+		std::string bind_err;
+		if (parse_bound_engine_args_with_arity(m.extra_args, extra_opts, &extra_state,
+		                                       bind_err, /*stop_on_error=*/true) < 0) {
+			return d.fail(t.find("extra_args")->line, bind_err);
 		}
 		GpuChoice eff_tg =
 			extra_state.target_gpu_set
@@ -1438,7 +1426,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		return rc;
 	{
 		double x = 0.0;
-		if (int rc = get_spec_double(d, t, "moe_cache_gb", "--moe-cache-gb", x, present))
+		if (int rc = get_double(d, t, "moe_cache_gb", 0.0, 1048576.0, x, present))
 			return rc;
 		if (present)
 			cfg.moe_cache_gb = x;

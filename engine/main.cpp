@@ -93,7 +93,8 @@ void print_usage(const char *prog)
 		"inference\n"
 		"  --dump-logits               Print top-5 final step logits to stderr\n"
 		"  --help / -h                 Show this help message\n\n%s",
-		prog ? prog : "cinder-infer", format_engine_options_usage().c_str());
+		prog ? prog : "cinder-infer",
+		format_engine_options_usage(EngineUsageTarget::Infer).c_str());
 }
 
 const char *arch_fallback_name(const ModelConfig &cfg)

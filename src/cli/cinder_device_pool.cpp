@@ -142,20 +142,9 @@ const char *device_names(bool metal, bool hip)
 void parse_extra_args_via_schema(const std::vector<std::string> &extra_args, EngineOptions &opts,
                                  EngineCliState &state)
 {
-	std::vector<std::string> mut = extra_args;
-	std::vector<char *> ptrs;
-	ptrs.reserve(mut.size() + 1u);
-	char prog[] = "router";
-	ptrs.push_back(prog);
-	for (std::string &s : mut)
-		ptrs.push_back(s.data());
-	const int argc = static_cast<int>(ptrs.size());
-	for (int i = 1; i < argc; ++i) {
-		bool handled = false;
-		std::string err;
-		(void)parse_bound_engine_flag(ptrs[i], i, argc, ptrs.data(), opts, handled, err,
-		                              &state);
-	}
+	std::string err;
+	(void)parse_bound_engine_args_with_arity(extra_args, opts, &state, err,
+	                                         /*stop_on_error=*/false);
 }
 
 void parse_router_kv_pool_options(const RouterModelConfig &m, uint32_t &out_kv_pool_tokens,
@@ -1911,6 +1900,15 @@ bool is_tail_budget_or_cal_spec(const EngineOptionSpec &spec)
 	return flag_in_list(spec.flag, kTailFlags);
 }
 
+bool is_tail_cal_spec(const EngineOptionSpec &spec)
+{
+	static constexpr std::string_view kCalFlags[] = {
+		"--calibration",
+		"--no-calibration",
+	};
+	return flag_in_list(spec.flag, kCalFlags);
+}
+
 bool is_placement_or_model_spec(const EngineOptionSpec &spec)
 {
 	static constexpr std::string_view kPlacementFlags[] = {
@@ -2125,10 +2123,6 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 			opts.explicit_flags.matmul_path_set = true;
 		}
 	}
-	set_opt_force(m.hip_vram_budget_gb, opts.hip_vram_budget_gb, defaults.hip_vram_budget_gb,
-	              -1.0f);
-	set_opt_force(m.metal_vram_budget_gb, opts.metal_vram_budget_gb,
-	              defaults.metal_vram_budget_gb, -1.0f);
 	opts.no_calibration = no_calibration;
 	if (!no_calibration && !calibration_path.empty())
 		opts.calibration_path = calibration_path;
@@ -2140,17 +2134,26 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 	if (m.default_enable_thinking)
 		add("--default-enable-thinking", *m.default_enable_thinking ? "true" : "false");
 
-	append_bound_engine_argv_filtered(opts, defaults, is_tail_budget_or_cal_spec, a);
+	/* Emit double VRAM budgets directly without narrowing through float so values like 24.1
+	 * and 1e-50 preserve full double precision and never underflow to 0 (auto sizing). */
+	if (m.hip_vram_budget_gb)
+		add("--hip-vram-budget-gb", format_option_f64(*m.hip_vram_budget_gb));
+	if (m.metal_vram_budget_gb)
+		add("--metal-vram-budget-gb", format_option_f64(*m.metal_vram_budget_gb));
+
+	append_bound_engine_argv_filtered(opts, defaults, is_tail_cal_spec, a);
 
 	/* The router owns the single keep-awake power assertion; children must not take their own. */
 	a.push_back("--no-keep-awake");
-	for (size_t i = 0u; i < m.extra_args.size(); ++i) {
+	for (size_t i = 0u; i < m.extra_args.size();) {
+		const size_t next_i = next_engine_serve_arg_index(m.extra_args, i);
 		if (emit_resolved_chunk && m.extra_args[i] == "--prefill-chunk") {
-			if (i + 1u < m.extra_args.size())
-				++i;
+			i = next_i;
 			continue;
 		}
-		a.push_back(m.extra_args[i]);
+		for (size_t j = i; j < next_i; ++j)
+			a.push_back(m.extra_args[j]);
+		i = next_i;
 	}
 	return a;
 }

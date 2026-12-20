@@ -484,6 +484,12 @@ struct OptionFloatBounds {
 	bool min_inclusive = true;
 	double max_val = 0.0;
 	bool max_inclusive = true;
+	bool has_max = true;
+};
+
+enum class EngineUsageTarget : uint8_t {
+	Infer = 0,
+	Serve = 1,
 };
 
 struct EngineCliState {
@@ -527,6 +533,7 @@ struct EngineOptionSpec {
 	OptionFloatBounds float_bounds{};
 	OptionCliParseFn parse_cli = nullptr;
 	OptionArgvEmitFn emit_argv = nullptr;
+	std::string_view serve_help_summary{};
 };
 
 std::span<const EngineOptionSpec> canonical_engine_option_specs();
@@ -534,6 +541,13 @@ const EngineOptionSpec *find_engine_option_spec(std::string_view flag);
 const EngineOptionSpec *find_engine_option_by_toml_key(std::string_view toml_key);
 std::string join_canonical_names(std::span<const std::string_view> names,
                                  std::string_view sep = "|");
+
+size_t engine_serve_flag_value_arity(std::string_view arg);
+size_t next_engine_serve_arg_index(std::span<const std::string> args, size_t index);
+int parse_bound_engine_args_with_arity(const std::vector<std::string> &args, EngineOptions &opts,
+                                       EngineCliState *state, std::string &err,
+                                       bool stop_on_error = true);
+std::string format_option_f64(double v);
 
 int parse_bound_engine_flag(const char *arg, int &i, int argc, char **argv, EngineOptions &opts,
                             bool &handled, std::string &err, EngineCliState *state = nullptr);
@@ -543,7 +557,7 @@ void append_bound_engine_argv_filtered(const EngineOptions &opts, const EngineOp
                                        OptionFilterFn filter, std::vector<std::string> &out);
 bool append_bound_engine_flag(std::string_view flag, const EngineOptions &opts,
                               const EngineOptions &defaults, std::vector<std::string> &out);
-std::string format_engine_options_usage();
+std::string format_engine_options_usage(EngineUsageTarget target = EngineUsageTarget::Infer);
 
 inline bool is_canonical_exec_mode(std::string_view s, bool allow_auto = true)
 {
@@ -607,13 +621,14 @@ inline bool parse_option_i32(std::string_view s, int32_t &out)
 
 inline bool parse_option_f32(std::string_view s, float &out)
 {
-	if (s.empty() || std::isspace(static_cast<unsigned char>(s.front())))
+	if (s.empty())
 		return false;
 	const std::string buf(s);
 	char *end = nullptr;
 	errno = 0;
 	const float v = std::strtof(buf.c_str(), &end);
-	if (errno != 0 || end != buf.c_str() + buf.size() || !std::isfinite(v))
+	if (errno != 0 || end == buf.c_str() || end != buf.c_str() + buf.size() ||
+	    !std::isfinite(v))
 		return false;
 	out = v;
 	return true;
@@ -621,13 +636,14 @@ inline bool parse_option_f32(std::string_view s, float &out)
 
 inline bool parse_option_f64(std::string_view s, double &out)
 {
-	if (s.empty() || std::isspace(static_cast<unsigned char>(s.front())))
+	if (s.empty())
 		return false;
 	const std::string buf(s);
 	char *end = nullptr;
 	errno = 0;
 	const double v = std::strtod(buf.c_str(), &end);
-	if (errno != 0 || end != buf.c_str() + buf.size() || !std::isfinite(v))
+	if (errno != 0 || end == buf.c_str() || end != buf.c_str() + buf.size() ||
+	    !std::isfinite(v))
 		return false;
 	out = v;
 	return true;
@@ -648,8 +664,9 @@ inline bool check_option_float_bounds(const EngineOptionSpec &spec, double val)
 		return true;
 	const bool lo_ok = spec.float_bounds.min_inclusive ? (val >= spec.float_bounds.min_val)
 	                                                   : (val > spec.float_bounds.min_val);
-	const bool hi_ok = spec.float_bounds.max_inclusive ? (val <= spec.float_bounds.max_val)
-	                                                   : (val < spec.float_bounds.max_val);
+	const bool hi_ok = !spec.float_bounds.has_max ||
+	                   (spec.float_bounds.max_inclusive ? (val <= spec.float_bounds.max_val)
+	                                                    : (val < spec.float_bounds.max_val));
 	return lo_ok && hi_ok;
 }
 

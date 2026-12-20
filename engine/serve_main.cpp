@@ -110,7 +110,8 @@ void print_usage(const char *prog)
 		"fits, 3 no fit)\n"
 		"  --json                      Format --estimate-only output as JSON\n"
 		"  --help / -h                 Show this help\n\n%s",
-		prog ? prog : "cinder-serve", format_engine_options_usage().c_str());
+		prog ? prog : "cinder-serve",
+		format_engine_options_usage(EngineUsageTarget::Serve).c_str());
 }
 
 } /* namespace */

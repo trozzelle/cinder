@@ -118,8 +118,51 @@ void test_spec_table_invariants()
 	const auto specs = canonical_engine_option_specs();
 	CHECK(!specs.empty());
 
-	const std::string usage = format_engine_options_usage();
-	CHECK(!usage.empty());
+	auto split_lines = [](const std::string &text) -> std::vector<std::string> {
+		std::vector<std::string> lines;
+		size_t start = 0u;
+		while (start < text.size()) {
+			const size_t nl = text.find('\n', start);
+			if (nl == std::string::npos) {
+				lines.push_back(text.substr(start));
+				break;
+			}
+			lines.push_back(text.substr(start, nl - start));
+			start = nl + 1u;
+		}
+		return lines;
+	};
+
+	const std::string infer_usage = format_engine_options_usage(EngineUsageTarget::Infer);
+	const std::string serve_usage = format_engine_options_usage(EngineUsageTarget::Serve);
+	CHECK(!infer_usage.empty());
+	CHECK(!serve_usage.empty());
+	CHECK(format_engine_options_usage() == infer_usage);
+
+	const std::vector<std::string> infer_lines = split_lines(infer_usage);
+	const std::vector<std::string> serve_lines = split_lines(serve_usage);
+
+	auto find_flag_line = [](const std::vector<std::string> &lines,
+	                         const EngineOptionSpec &spec,
+	                         std::string_view expected_summary) -> std::string {
+		std::string prefix = "  " + std::string(spec.flag);
+		if (!spec.help_metavar.empty()) {
+			prefix.push_back(' ');
+			prefix.append(spec.help_metavar);
+		}
+		prefix.append("  ");
+		for (const std::string &line : lines) {
+			if (line.rfind(prefix, 0u) != 0u)
+				continue;
+			const size_t desc_pos = line.find_first_not_of(' ', prefix.size());
+			CHECK(desc_pos != std::string::npos);
+			CHECK_STR(line.substr(desc_pos), std::string(expected_summary));
+			return line;
+		}
+		std::fprintf(stderr, "Missing structured usage line for %.*s\n",
+		             static_cast<int>(spec.flag.size()), spec.flag.data());
+		std::abort();
+	};
 
 	std::set<std::string_view> seen;
 	for (const EngineOptionSpec &spec : specs) {
@@ -133,24 +176,56 @@ void test_spec_table_invariants()
 			CHECK(!spec.help_metavar.empty());
 		if (spec.cli_exposed) {
 			CHECK(spec.parse_cli != nullptr);
-			/* Every CLI-exposed canonical flag must appear as a standalone flag token in usage. */
-			bool found_token = false;
-			size_t pos = usage.find(spec.flag);
-			while (pos != std::string::npos) {
-				const bool left_ok = (pos == 0u || usage[pos - 1u] == ' ' ||
-				                      usage[pos - 1u] == '\n');
-				const size_t after = pos + spec.flag.size();
-				const bool right_ok = (after == usage.size() ||
-				                       usage[after] == ' ' || usage[after] == ',' ||
-				                       usage[after] == '/' || usage[after] == '\n');
-				if (left_ok && right_ok) {
-					found_token = true;
-					break;
-				}
-				pos = usage.find(spec.flag, pos + 1u);
-			}
-			CHECK(found_token);
+			(void)find_flag_line(infer_lines, spec, spec.help_summary);
+			const std::string_view serve_summary = spec.serve_help_summary.empty()
+			                                               ? spec.help_summary
+			                                               : spec.serve_help_summary;
+			(void)find_flag_line(serve_lines, spec, serve_summary);
 		}
+	}
+
+	/* Verify binary-specific defaults and critical speculative usage notes. */
+	{
+		const auto *ctx_spec = find_engine_option_spec("--context-len");
+		const auto *max_tok_spec = find_engine_option_spec("--max-tokens");
+		const auto *pc_spec = find_engine_option_spec("--prefix-cache-slots");
+		const auto *d2_spec = find_engine_option_spec("--dflash2-model");
+		const auto *e3_spec = find_engine_option_spec("--eagle3-model");
+		const auto *agree_spec = find_engine_option_spec("--draft-hybrid-agree");
+		CHECK(ctx_spec && max_tok_spec && pc_spec && d2_spec && e3_spec && agree_spec);
+
+		const std::string infer_ctx =
+			find_flag_line(infer_lines, *ctx_spec, ctx_spec->help_summary);
+		const std::string serve_ctx =
+			find_flag_line(serve_lines, *ctx_spec, ctx_spec->serve_help_summary);
+		CHECK(infer_ctx.find("default: 2048") != std::string::npos);
+		CHECK(serve_ctx.find("default: 4096") != std::string::npos);
+
+		const std::string infer_mt =
+			find_flag_line(infer_lines, *max_tok_spec, max_tok_spec->help_summary);
+		const std::string serve_mt = find_flag_line(serve_lines, *max_tok_spec,
+		                                            max_tok_spec->serve_help_summary);
+		CHECK(infer_mt.find("default: 64") != std::string::npos);
+		CHECK(serve_mt.find("default: 512") != std::string::npos);
+
+		const std::string infer_pc =
+			find_flag_line(infer_lines, *pc_spec, pc_spec->help_summary);
+		const std::string serve_pc =
+			find_flag_line(serve_lines, *pc_spec, pc_spec->serve_help_summary);
+		CHECK(infer_pc.find("default: 0") != std::string::npos);
+		CHECK(serve_pc.find("default: 4") != std::string::npos);
+
+		const std::string d2_line =
+			find_flag_line(infer_lines, *d2_spec, d2_spec->help_summary);
+		const std::string e3_line =
+			find_flag_line(infer_lines, *e3_spec, e3_spec->help_summary);
+		CHECK(d2_line.find("draft-gpu must equal target-gpu") != std::string::npos);
+		CHECK(e3_line.find("draft-gpu must equal target-gpu") != std::string::npos);
+
+		const std::string agree_line =
+			find_flag_line(serve_lines, *agree_spec, agree_spec->help_summary);
+		CHECK(agree_line.find("same-GPU") != std::string::npos);
+		CHECK(agree_line.find("cross-GPU") != std::string::npos);
 	}
 	CHECK(find_engine_option_spec("--nonexistent-engine-flag") == nullptr);
 	CHECK(find_engine_option_spec("-m") == nullptr);
@@ -1293,7 +1368,6 @@ void test_bound_options_roundtrip_and_parity()
 			{"--expert-ratio", "-0.1", "expert_ratio = -0.1"},
 			{"--expert-ratio", "1.1", "expert_ratio = 1.1"},
 			{"--hip-vram-budget-gb", "-1", "hip_vram_budget_gb = -1"},
-			{"--hip-vram-budget-gb", "2000000", "hip_vram_budget_gb = 2000000"},
 			{"--metal-vram-budget-gb", "-0.5", "metal_vram_budget_gb = -0.5"},
 			{"--moe-cache-gb", "-0.5", "moe_cache_gb = -0.5"},
 			{"--moe-cache-slots", "-1", "moe_cache_slots = -1"},
@@ -1376,6 +1450,180 @@ void test_bound_options_roundtrip_and_parity()
 			std::string cli_err;
 			CHECK(parse_argv({p.first, p.second}, o, cli_err) < 0);
 			CHECK(!cli_err.empty());
+		}
+
+		/* TOML caps VRAM / MoE budgets at 1048576 GB while CLI accepts any finite >= 0. */
+		for (const auto &toml_cap : std::vector<std::pair<const char *, const char *>>{
+			     {"--hip-vram-budget-gb", "hip_vram_budget_gb = 2000000"},
+			     {"--metal-vram-budget-gb", "metal_vram_budget_gb = 2000000"},
+			     {"--moe-cache-gb", "moe_cache_gb = 2000000"},
+		     }) {
+			EngineOptions o{};
+			std::string cli_err;
+			CHECK(parse_argv({toml_cap.first, "2000000"}, o, cli_err) == 0);
+
+			write_file(toml_path,
+			           "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"m\"\n"
+			           "model = \"./model.gguf\"\n" +
+			                   std::string(toml_cap.second) + "\n");
+			RouterConfig rcfg;
+			std::string toml_err;
+			CHECK(load_router_config(toml_path, models_dir, false, rcfg, &toml_err) ==
+			      -EINVAL);
+			CHECK(!toml_err.empty());
+		}
+		{
+			EngineOptions o{};
+			std::string cli_err;
+			CHECK(parse_argv({"--cuda-vram-budget-gb", "2000000"}, o, cli_err) == 0);
+			CHECK_NEAR(o.cuda_vram_budget_gb, 2000000.0, 1.0);
+		}
+	}
+
+	/* Full parse -> finalize -> emit -> parse -> finalize explicit-flag preservation. */
+	{
+		auto parse_and_finalize = [](const std::vector<std::string> &args,
+		                             EngineOptions &out, cli::EngineCliState &state) {
+			std::vector<std::string> mut = args;
+			std::vector<char *> ptrs;
+			ptrs.reserve(mut.size() + 1u);
+			char prog[] = "cinder-serve";
+			ptrs.push_back(prog);
+			for (std::string &s : mut)
+				ptrs.push_back(s.data());
+			const int argc = static_cast<int>(ptrs.size());
+			for (int i = 1; i < argc; ++i) {
+				CHECK(cli::try_parse_engine_flag(argc, ptrs.data(), i, out,
+				                                 state) == 1);
+			}
+			cli::finalize_engine_options(out, state);
+		};
+
+		/* 1. Explicit `--draft-hybrid-agree 1` across GPUs must survive emit -> re-parse -> finalize. */
+		{
+			EngineOptions o1{};
+			cli::EngineCliState s1{};
+			parse_and_finalize({"--mode", "speculative", "--draft-mode", "mtp",
+			                    "--draft-gpu", "hip", "--target-gpu", "metal",
+			                    "--draft-hybrid-agree", "1"},
+			                   o1, s1);
+			CHECK(s1.hybrid_agree_set);
+			CHECK(o1.explicit_flags.draft_hybrid_agree_set);
+			CHECK(o1.hybrid_draft.copy_agree_tokens == 1u);
+			CHECK(o1.hybrid_draft.enable_prompt_copy);
+
+			std::vector<std::string> emitted;
+			append_bound_engine_argv(o1, EngineOptions{}, emitted);
+			bool saw_agree = false;
+			bool saw_pd = false;
+			for (size_t i = 0u; i < emitted.size(); ++i) {
+				if (emitted[i] == "--draft-hybrid-agree" &&
+				    i + 1u < emitted.size() && emitted[i + 1u] == "1") {
+					saw_agree = true;
+				}
+				if (emitted[i] == "--pd-min-prompt-tokens")
+					saw_pd = true;
+			}
+			CHECK(saw_agree);
+			/* Omitted pd_min_prompt_tokens (finalized to 256) must NOT be emitted as explicit. */
+			CHECK(!saw_pd);
+
+			EngineOptions o2{};
+			cli::EngineCliState s2{};
+			parse_and_finalize(emitted, o2, s2);
+			CHECK(s2.hybrid_agree_set);
+			CHECK(o2.explicit_flags.draft_hybrid_agree_set);
+			CHECK(o2.hybrid_draft.copy_agree_tokens == 1u);
+			CHECK(o2.hybrid_draft.enable_prompt_copy);
+			CHECK(o2.pd_min_prompt_tokens == kDefaultPdMinPromptTokens);
+			CHECK(!o2.explicit_flags.pd_min_prompt_tokens_set);
+			CHECK(!s2.pd_min_prompt_tokens_set);
+		}
+
+		/* 2. Explicit `--pd-min-prompt-tokens 256` IS emitted and stays explicit. */
+		{
+			EngineOptions o1{};
+			cli::EngineCliState s1{};
+			parse_and_finalize({"--pd-min-prompt-tokens", "256"}, o1, s1);
+			CHECK(s1.pd_min_prompt_tokens_set);
+			CHECK(o1.explicit_flags.pd_min_prompt_tokens_set);
+			CHECK(o1.pd_min_prompt_tokens == 256u);
+
+			std::vector<std::string> emitted;
+			append_bound_engine_argv(o1, EngineOptions{}, emitted);
+			bool saw_pd = false;
+			for (size_t i = 0u; i + 1u < emitted.size(); ++i) {
+				if (emitted[i] == "--pd-min-prompt-tokens" &&
+				    emitted[i + 1u] == "256")
+					saw_pd = true;
+			}
+			CHECK(saw_pd);
+
+			EngineOptions o2{};
+			cli::EngineCliState s2{};
+			parse_and_finalize(emitted, o2, s2);
+			CHECK(s2.pd_min_prompt_tokens_set);
+			CHECK(o2.explicit_flags.pd_min_prompt_tokens_set);
+			CHECK(o2.pd_min_prompt_tokens == 256u);
+		}
+
+		/* 3. KV override precedence (`--kv-type` + `--kv-type-k`/`--kv-type-v`) in both orders. */
+		for (const auto &args : std::vector<std::vector<std::string>>{
+			     {"--kv-type", "q8_0", "--kv-type-k", "q4_0"},
+			     {"--kv-type-k", "q4_0", "--kv-type", "q8_0"},
+		     }) {
+			EngineOptions o1{};
+			cli::EngineCliState s1{};
+			parse_and_finalize(args, o1, s1);
+			CHECK(o1.kv_type_k == KvCacheType::Q4_0);
+			CHECK(o1.kv_type_v == KvCacheType::Q8_0);
+
+			std::vector<std::string> emitted;
+			append_bound_engine_argv(o1, EngineOptions{}, emitted);
+			EngineOptions o2{};
+			cli::EngineCliState s2{};
+			parse_and_finalize(emitted, o2, s2);
+			CHECK(o2.kv_type_k == KvCacheType::Q4_0);
+			CHECK(o2.kv_type_v == KvCacheType::Q8_0);
+		}
+	}
+
+	/* Float parser edge cases: NaN, Inf, -Inf, overflow, underflow, leading/trailing spaces, boundaries. */
+	{
+		float f = 0.0f;
+		double d = 0.0;
+		for (const char *bad :
+		     {"", "   ", "NaN", "nan", "-nan", "Inf", "inf", "-Inf", "+Inf", "infinity",
+		      "1.5 ", "1.5abc", "1e40", "-1e40", "1e-50"}) {
+			CHECK(!parse_option_f32(bad, f));
+		}
+		for (const char *bad :
+		     {"", "   ", "NaN", "nan", "-nan", "Inf", "inf", "-Inf", "+Inf", "infinity",
+		      "1.5 ", "1.5abc", "1e400", "-1e400", "1e-400"}) {
+			CHECK(!parse_option_f64(bad, d));
+		}
+		/* Leading whitespace accepted (matching std::strtof/std::strtod), 1e-50 valid in f64. */
+		CHECK(parse_option_f32(" 1.5", f) && std::fabs(f - 1.5f) < 1e-6f);
+		CHECK(parse_option_f64(" 24.1", d) && std::fabs(d - 24.1) < 1e-12);
+		CHECK(parse_option_f64("1e-50", d) && d > 0.0 && d < 1e-49);
+		CHECK(parse_option_f32("0", f) && f == 0.0f);
+
+		for (const char *bad_cli : {"NaN", "Inf", "-Inf", "1e40", "1e-50", "-0.001"}) {
+			EngineOptions o{};
+			std::string cli_err;
+			CHECK(parse_argv({"--hip-vram-budget-gb", bad_cli}, o, cli_err) < 0);
+			CHECK(!cli_err.empty());
+		}
+		/* Boundary checks on [0, 1] and [0.1, 30.0]. */
+		{
+			EngineOptions o{};
+			std::string err;
+			CHECK(parse_argv({"--expert-ratio", "0.0"}, o, err) == 0);
+			CHECK(parse_argv({"--expert-ratio", "1.0"}, o, err) == 0);
+			CHECK(parse_argv({"--video-fps", "0.1"}, o, err) == 0);
+			CHECK(parse_argv({"--video-fps", "30.0"}, o, err) == 0);
+			CHECK(parse_argv({"--video-fps", "NaN"}, o, err) < 0);
+			CHECK(parse_argv({"--video-fps", "Inf"}, o, err) < 0);
 		}
 	}
 
