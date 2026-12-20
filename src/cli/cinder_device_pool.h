@@ -50,14 +50,15 @@ enum class SlotState : uint8_t {
 };
 
 /* HTTP mapping used by the router: NotFound 404, ModelTooLarge 503, Busy 503, LoadFailed 502,
- * ShuttingDown 503. acquire_error_name() gives the stable error code for each. */
+ * ShuttingDown 503, NotLoaded 409. acquire_error_name() gives the stable error code for each. */
 enum class AcquireError : uint8_t {
-	Ok            = 0,
-	NotFound      = 1, /* "model_not_found" */
+	Ok = 0,
+	NotFound = 1,      /* "model_not_found" */
 	ModelTooLarge = 2, /* "model_too_large": does not fit the hardware / pinned reservations */
-	Busy          = 3, /* "models_busy": capacity or a load did not free up before the deadline */
-	LoadFailed    = 4, /* "model_server_failed": the child could not be started */
-	ShuttingDown  = 5, /* "shutting_down" */
+	Busy = 3,       /* "models_busy": capacity or a load did not free up before the deadline */
+	LoadFailed = 4, /* "model_server_failed": the child could not be started */
+	ShuttingDown = 5, /* "shutting_down" */
+	NotLoaded = 6,    /* "model_not_loaded": observer lookup for a non-Ready slot */
 };
 
 const char *slot_state_name(SlotState s);
@@ -162,6 +163,10 @@ public:
 	SlotLease &operator=(SlotLease &&other) noexcept;
 
 	bool valid() const { return pool_ != nullptr; }
+	bool is_observer() const
+	{
+		return observer_;
+	}
 	const std::string &model_id() const { return model_id_; }
 	uint16_t port() const { return port_; }
 	pid_t pid() const { return pid_; }
@@ -176,8 +181,8 @@ public:
 
 private:
 	friend class DevicePoolManager;
-	SlotLease(DevicePoolManager *pool, std::string model_id, uint16_t port, pid_t pid, std::string token,
-		  uint64_t generation);
+	SlotLease(DevicePoolManager *pool, std::string model_id, uint16_t port, pid_t pid,
+	          std::string token, uint64_t generation, bool observer = false);
 
 	DevicePoolManager *pool_ = nullptr;
 	std::string        model_id_;
@@ -185,6 +190,7 @@ private:
 	pid_t              pid_  = 0;
 	std::string        child_token_;
 	uint64_t           generation_ = 0u;
+	bool observer_ = false;
 };
 
 struct AcquireResult {
@@ -268,6 +274,14 @@ public:
 	 */
 	AcquireResult acquire(const std::string &model_id, uint32_t wait_timeout_ms);
 
+	/*
+	 * Non-waking read-only lease on an already-Ready child (for telemetry forwarding).
+	 * Never spawns a child, never evicts victims, never increments active_requests, and never
+	 * bumps last_used_ms / idle TTL. Returns NotFound for unknown ids, NotLoaded when the slot
+	 * is Unloaded/Loading/Unloading, or ShuttingDown during teardown.
+	 */
+	AcquireResult acquire_observer(const std::string &model_id);
+
 	/* Stop an idle child. 0 on success or when already unloaded, -ENOENT for unknown ids, -EBUSY
 	 * while it has active requests (unless `force`) or is still loading. */
 	int unload_model(const std::string &model_id, bool force, std::string *err = nullptr);
@@ -320,6 +334,7 @@ private:
 	struct PinReservation;
 
 	void release_lease(const std::string &model_id, uint64_t generation);
+	void release_observer_lease(const std::string &model_id, uint64_t child_gen);
 
 	ChildProcessOps ops_;
 

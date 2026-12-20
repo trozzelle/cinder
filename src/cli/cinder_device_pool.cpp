@@ -774,37 +774,43 @@ const char *acquire_error_name(AcquireError e)
 	case AcquireError::Busy:          return "models_busy";
 	case AcquireError::LoadFailed:    return "model_server_failed";
 	case AcquireError::ShuttingDown:  return "shutting_down";
+	case AcquireError::NotLoaded:
+		return "model_not_loaded";
 	}
 	return "model_server_failed";
 }
 
 /* ---- SlotLease ------------------------------------------------------------------------------ */
 
-SlotLease::SlotLease(DevicePoolManager *pool, std::string model_id, uint16_t port, pid_t pid, std::string token,
-		     uint64_t generation)
-    : pool_(pool), model_id_(std::move(model_id)), port_(port), pid_(pid), child_token_(std::move(token)),
-      generation_(generation)
+SlotLease::SlotLease(DevicePoolManager *pool, std::string model_id, uint16_t port, pid_t pid,
+                     std::string token, uint64_t generation, bool observer)
+    : pool_(pool), model_id_(std::move(model_id)), port_(port), pid_(pid),
+      child_token_(std::move(token)), generation_(generation), observer_(observer)
 {
 }
 
 SlotLease::SlotLease(SlotLease &&other) noexcept
-    : pool_(other.pool_), model_id_(std::move(other.model_id_)), port_(other.port_), pid_(other.pid_),
-      child_token_(std::move(other.child_token_)), generation_(other.generation_)
+    : pool_(other.pool_), model_id_(std::move(other.model_id_)), port_(other.port_),
+      pid_(other.pid_), child_token_(std::move(other.child_token_)), generation_(other.generation_),
+      observer_(other.observer_)
 {
 	other.pool_ = nullptr;
+	other.observer_ = false;
 }
 
 SlotLease &SlotLease::operator=(SlotLease &&other) noexcept
 {
 	if (this != &other) {
 		release();
-		pool_        = other.pool_;
-		model_id_    = std::move(other.model_id_);
-		port_        = other.port_;
-		pid_         = other.pid_;
+		pool_ = other.pool_;
+		model_id_ = std::move(other.model_id_);
+		port_ = other.port_;
+		pid_ = other.pid_;
 		child_token_ = std::move(other.child_token_);
-		generation_  = other.generation_;
-		other.pool_  = nullptr;
+		generation_ = other.generation_;
+		observer_ = other.observer_;
+		other.pool_ = nullptr;
+		other.observer_ = false;
 	}
 	return *this;
 }
@@ -814,8 +820,13 @@ void SlotLease::release()
 	if (!pool_)
 		return;
 	DevicePoolManager *pool = pool_;
+	const bool obs = observer_;
 	pool_                   = nullptr;
-	pool->release_lease(model_id_, generation_);
+	observer_ = false;
+	if (obs)
+		pool->release_observer_lease(model_id_, generation_);
+	else
+		pool->release_lease(model_id_, generation_);
 }
 
 /* ---- DevicePoolManager ----------------------------------------------------------------------- */
@@ -825,7 +836,9 @@ struct DevicePoolManager::Slot {
 	SlotState         state          = SlotState::Unloaded;
 	bool              removed        = false; /* dropped from the config; stopped once idle, then erased */
 	uint64_t          gen            = 0u;    /* fresh next_lease_gen_ per child change; guards stale leases */
+	uint64_t child_gen = 0u; /* stable for one Ready->Unloading child lifetime */
 	uint32_t          active         = 0u;    /* live leases (a loading slot counts its requester) */
+	uint32_t observers = 0u;                  /* read-only telemetry leases on child_gen */
 	int64_t           last_used_ms   = 0;
 	std::optional<int64_t> keep_alive_override_ms; /* per-request keep_alive; reset when the child goes away */
 	uint64_t          metal_reserved = 0u;
@@ -936,6 +949,21 @@ void DevicePoolManager::reap_locked(std::unique_lock<std::mutex> &lk, const std:
 {
 	if (victims.empty())
 		return;
+	/* Wait briefly for in-flight read-only telemetry observers to finish before stopping children.
+	 * Because begin_unload_locked already moved each victim to SlotState::Unloading, no new
+	 * observers can attach. */
+	auto any_observers = [&]() {
+		for (const Victim &v : victims) {
+			if (v.slot->observers > 0u)
+				return true;
+		}
+		return false;
+	};
+	if (any_observers()) {
+		const auto deadline =
+			std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+		cv_.wait_until(lk, deadline, [&]() { return !any_observers(); });
+	}
 	lk.unlock();
 	for (const Victim &v : victims) {
 		if (v.pid > 0)
@@ -951,6 +979,8 @@ void DevicePoolManager::reap_locked(std::unique_lock<std::mutex> &lk, const std:
 		s.port           = 0u;
 		s.token.clear();
 		s.active = 0u;
+		s.observers = 0u;
+		s.child_gen = 0u;
 	}
 	cv_.notify_all();
 }
@@ -1570,6 +1600,8 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		}
 
 		s->state        = SlotState::Ready;
+		s->child_gen = my_gen;
+		s->observers = 0u;
 		s->port         = port;
 		s->pid          = pid;
 		s->token        = token;
@@ -1583,6 +1615,34 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		res.lease     = SlotLease(this, s->cfg.id, port, pid, token, my_gen);
 		return res;
 	}
+}
+
+AcquireResult DevicePoolManager::acquire_observer(const std::string &model_id)
+{
+	AcquireResult res;
+	std::unique_lock<std::mutex> lk(mu_);
+	if (shutting_down_) {
+		res.error = AcquireError::ShuttingDown;
+		res.message = "router is shutting down";
+		return res;
+	}
+	Slot *s = find_locked(model_id);
+	if (!s) {
+		res.error = AcquireError::NotFound;
+		res.message = "unknown model '" + model_id + "'";
+		return res;
+	}
+	if (s->state != SlotState::Ready) {
+		res.error = AcquireError::NotLoaded;
+		res.message = "model '" + model_id + "' is " + slot_state_name(s->state);
+		return res;
+	}
+	++s->observers;
+	res.error = AcquireError::Ok;
+	res.plan = s->plan;
+	res.lease = SlotLease(this, s->cfg.id, s->port, s->pid, s->token, s->child_gen,
+	                      /*observer=*/true);
+	return res;
 }
 
 void DevicePoolManager::release_lease(const std::string &model_id, uint64_t generation)
@@ -1599,6 +1659,16 @@ void DevicePoolManager::release_lease(const std::string &model_id, uint64_t gene
 		reap_locked(lk, {begin_unload_locked(*s)});
 		erase_drained_locked();
 	}
+}
+
+void DevicePoolManager::release_observer_lease(const std::string &model_id, uint64_t child_gen)
+{
+	std::unique_lock<std::mutex> lk(mu_);
+	Slot *s = find_locked(model_id);
+	if (!s || s->child_gen != child_gen || s->observers == 0u)
+		return;
+	--s->observers;
+	cv_.notify_all();
 }
 
 int DevicePoolManager::set_slot_keep_alive(const std::string &model_id, int64_t keep_alive_sec,
