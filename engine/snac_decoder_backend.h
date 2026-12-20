@@ -7,6 +7,8 @@
 #ifndef CINDER_ENGINE_SNAC_DECODER_BACKEND_H
 #define CINDER_ENGINE_SNAC_DECODER_BACKEND_H
 
+#include "tts_backend.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -62,6 +64,42 @@ struct SnacConfig {
 		return vq_strides[0] == 4u && vq_strides[1] == 2u && vq_strides[2] == 1u;
 	}
 };
+
+struct SnacResUnitWeights {
+	std::vector<float> act1_alpha;
+	TtsConv1dF32 conv1; /* depthwise k=7, dilation d */
+	std::vector<float> act2_alpha;
+	TtsConv1dF32 conv2; /* pointwise k=1 */
+	uint32_t dilation = 1u;
+};
+
+struct SnacDecoderBlockWeights {
+	std::vector<float> snake_alpha;
+	TtsConvTranspose1dF32 conv_t;
+	TtsConv1dF32 noise_linear;
+	SnacResUnitWeights res[3];
+	uint32_t stride = 1u;
+	uint32_t in_channels = 0u;
+	uint32_t out_channels = 0u;
+};
+
+struct SnacHostWeights {
+	std::array<std::vector<float>, 3> codebooks;
+	std::array<TtsConv1dF32, 3> out_proj;
+	TtsConv1dF32 stem_conv0;
+	TtsConv1dF32 stem_conv1;
+	std::array<SnacDecoderBlockWeights, 4> blocks;
+	std::vector<float> head_alpha;
+	TtsConv1dF32 head_conv;
+};
+
+/*
+ * Load SNAC 24 kHz config.json (if present beside `model_path`) and safetensors
+ * checkpoint into canonical FP32 host tensors, folding weight_norm and
+ * normalizing MLX [O,K,I] / PyTorch [O,I,K] conv layouts.
+ */
+int snac_load_host_weights(const std::string &model_path, SnacConfig &cfg, SnacHostWeights &out,
+                           std::string *err = nullptr);
 
 class SnacDecoderBackend
 {
