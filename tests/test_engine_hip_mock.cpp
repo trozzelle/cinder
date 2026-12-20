@@ -27,6 +27,7 @@
 #include "hip_quant_fp4.h"
 #include "hip_quant_ops.h"
 #include "json.h"
+#include "lora.h"
 #include "mini_gguf.h"
 #include "mock_hip.h"
 #include "model_store.h"
@@ -10626,6 +10627,27 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	ModelConfig q3_cfg;
 	CHECK(q3_gguf.open(q3_tf.path) == 0);
 	CHECK(q3_gguf.parse_model_config(q3_cfg) == 0);
+
+	/* Missing only a DFlash2-only kernel (dflash2_sw_gqa_attn) keeps tap capture enabled once a model is loaded,
+	 * whereas missing dflash2_capture_tap keeps set_hidden_tap_layers returning -ENOTSUP. */
+	for (int k = 0; k < n_symbols; k++) {
+		const std::string &sym = symbol_names[static_cast<size_t>(k)];
+		if (sym != "dflash2_capture_tap" && sym != "dflash2_sw_gqa_attn")
+			continue;
+		reset_state();
+		get_state()->fail_get_fn_index = k;
+		auto be_tap = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(be_tap != nullptr);
+		CHECK_EQ(be_tap->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true), 0);
+		std::string d2_err;
+		CHECK_EQ(be_tap->sidecar_drafter_host()->load(SidecarDrafterKind::DFlash2,
+		                                              "/nonexistent", &d2_err),
+		         -ENOTSUP);
+		const int expected_tap_rc = (sym == "dflash2_capture_tap") ? -ENOTSUP : 0;
+		CHECK_EQ(be_tap->set_hidden_tap_layers({0u}), expected_tap_rc);
+		be_tap.reset();
+		CHECK_EQ(get_state()->active_allocs, 0);
+	}
 	reset_state();
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
@@ -15160,10 +15182,14 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 	half_conv_spec.omit     = "model.layers.1.mlp_conv.base_kernel";
 	half_selector_spec.omit = "candidate_selector.successor_codebook";
 
-	TempDir ckpt("d2_ok"), causal("d2_causal"), wide("d2_wide"), bad_layer("d2_layer"), big_vocab("d2_vocab"),
-		half_conv("d2_half_conv"), half_selector("d2_half_sel");
+	Dflash2CkptSpec sidecar_spec;
+	sidecar_spec.sidecar = true;
+	TempDir ckpt("d2_ok"), causal("d2_causal"), sidecar("d2_sidecar"), wide("d2_wide"),
+		bad_layer("d2_layer"), big_vocab("d2_vocab"), half_conv("d2_half_conv"),
+		half_selector("d2_half_sel");
 	write_dflash2_checkpoint(ckpt.path, 32u, 16u, "[0, 1]", 2u, published);
 	write_dflash2_checkpoint(causal.path, 32u, 16u, "[0, 1]", 2u, causal_spec);
+	write_dflash2_checkpoint(sidecar.path, 32u, 16u, "[0, 1]", 2u, sidecar_spec);
 	write_dflash2_checkpoint(wide.path, 24u, 16u, "[0, 1]", 2u);
 	write_dflash2_checkpoint(bad_layer.path, 32u, 16u, "[0, 5]", 2u);
 	write_dflash2_checkpoint(big_vocab.path, 32u, 32u, "[0, 1]", 2u);
@@ -15473,6 +15499,91 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 			CHECK_EQ(r.args[13], 8);
 			CHECK_EQ(r.args[14], 1);
 		}
+
+		/*
+		 * Tap-stage invalidation per spec_drafter.h: early-return forward paths and failed
+		 * drafter loads invalidate uncommitted staged taps.
+		 */
+		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 0u, 0u, 0u, 1u) == 0); /* empty layer range */
+		CHECK(host->commit_taps(nullptr, 1u) == -EINVAL);
+
+		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		CHECK(hip->run_layer_range_batched(0u, 2u, nullptr, 0u) == 0); /* empty batch */
+		CHECK(host->commit_taps(nullptr, 1u) == -EINVAL);
+
+		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 99u, 0u, 1u) == -EINVAL); /* invalid slot */
+		CHECK(host->commit_taps(nullptr, 1u) == -EINVAL);
+
+		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		CHECK(host->load(SidecarDrafterKind::DFlash2, "/nonexistent/dflash2", &err) != 0);
+		CHECK(host->commit_taps(nullptr, 1u) == -EINVAL);
+		CHECK_EQ(host->block_size(), 8);
+
+		/*
+		 * Target output-head LoRA applies ONLY when DFlash2 projects through the borrowed
+		 * target lm_head_ (!own_head), never when the drafter owns its own lm_head.weight.
+		 */
+		CHECK(set_sig("lora_project_a_f16", "pppuiu") == 0);
+		CHECK(set_sig("lora_project_b_add_f16", "pppuuuuuf") == 0);
+		LoraAdapter head_lora;
+		head_lora.name = "head_only";
+		{
+			LoraTensor lt;
+			lt.key = LoraSlotKey{-1, LoraTarget::LmHead};
+			lt.canonical_name = "output.weight";
+			lt.in_dim = 32u;
+			lt.out_dim = 16u;
+			lt.rank = 4u;
+			lt.base_scale = 1.0f;
+			lt.a_f16.assign(4u * 32u, 0x3C00u);
+			lt.b_f16.assign(16u * 4u, 0x3800u);
+			head_lora.tensors.push_back(std::move(lt));
+		}
+		CHECK(hip->lora_capability() != nullptr);
+		CHECK(hip->lora_capability()->load_lora_adapter(1u, head_lora, &err) == 0);
+		const ActiveLoraBinding head_bind{1u, 1.0f};
+		CHECK(hip->lora_capability()->set_active_loras(&head_bind, 1u) == 0);
+
+		/* Owned lm_head (causal): zero target LoRA launches. */
+		hip->set_head_screen_mode(HeadScreenMode::Off);
+		st->launch_log_count = 0;
+		CHECK(host->propose(3, 6u, 5u, res, false, &err) == 0);
+		CHECK_EQ(count_launches("lora_project_a_f16"), 0);
+		CHECK_EQ(count_launches("lora_project_b_add_f16"), 0);
+
+		/* Borrowed target lm_head (sidecar): active target LmHead LoRA applies. */
+		CHECK(host->load(SidecarDrafterKind::DFlash2, sidecar.path.string(), &err) == 0);
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		CHECK(host->commit_taps(nullptr, 6u) == 0);
+		st->launch_log_count = 0;
+		CHECK(host->propose(3, 6u, 5u, res, false, &err) == 0);
+		CHECK_EQ(count_launches("lora_project_a_f16"), 1);
+		CHECK_EQ(count_launches("lora_project_b_add_f16"), 1);
+		CHECK(hip->lora_capability()->set_active_loras(nullptr, 0u) == 0);
+		hip->lora_capability()->unload_lora_adapter(1u);
+
+		/*
+		 * Upload error-path stream drain: failing copy_h2d_chunked's event sync during
+		 * drafter weight upload drains the stream before freeing host staging or device
+		 * buffers (zero pending async ops, zero frees while pending, prior drafter intact).
+		 */
+		CHECK(hip->sync() == 0);
+		const int allocs_before_sync_fail = st->active_allocs;
+		st->free_while_async_pending = 0;
+		st->fail_event_sync_after = 0;
+		CHECK(host->load(SidecarDrafterKind::DFlash2, ckpt.path.string(), &err) != 0);
+		CHECK_EQ(st->pending_async_ops, 0);
+		CHECK_EQ(st->free_while_async_pending, 0);
+		CHECK_EQ(st->active_allocs, allocs_before_sync_fail);
+		CHECK_EQ(host->block_size(), 8);
 	}
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->free_while_async_pending == 0);
