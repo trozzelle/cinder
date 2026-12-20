@@ -1566,50 +1566,73 @@ bool try_expert_split_cached(const ModelFootprint &fp, const HardwareProfile &hw
 	const uint64_t first_room = avail_first - first_min_non_exp;
 	const uint64_t second_room = avail_second - second_fixed;
 
+	const bool first_can_cache = (first_gpu != GpuChoice::Cpu);
+	const bool second_can_cache = (second_gpu != GpuChoice::Cpu);
+	const bool same_dev = (first_gpu == second_gpu &&
+	                       (first_gpu == GpuChoice::Metal || first_gpu == GpuChoice::Hip));
 	const uint64_t per_slot = per_slot_expert_bytes(fp.routed_expert_bytes, fp.n_experts);
 	auto try_candidate = [&](uint32_t sec_exps) -> bool {
 		if (sec_exps == 0u || sec_exps >= fp.n_experts)
 			return false;
 		const uint32_t first_exps = fp.n_experts - sec_exps;
 
-		uint32_t s_first = 0u, s_second = 0u;
-		if (!solve_partition_cache_slots(fp, req_first, 0u, fp.n_layers, avail_first,
-		                                 first_trunk_w, slots, /*experts_only=*/false,
-		                                 /*has_head=*/true, 0u, first_exps, per_slot,
-		                                 s_first, kv_cap_first))
+		uint32_t s_first = first_exps;
+		if (first_can_cache) {
+			if (!solve_partition_cache_slots(fp, req_first, 0u, fp.n_layers,
+			                                 avail_first, first_trunk_w, slots,
+			                                 /*experts_only=*/false, /*has_head=*/true,
+			                                 0u, first_exps, per_slot, s_first,
+			                                 kv_cap_first))
+				return false;
+		} else if (static_cast<uint64_t>(first_exps) * per_slot > first_room) {
 			return false;
-		if (!solve_partition_cache_slots(fp, req_first, 0u, fp.n_layers, avail_second,
-		                                 fp.replicated_latent_bytes, slots,
-		                                 /*experts_only=*/true, /*has_head=*/false, 0u,
-		                                 sec_exps, per_slot, s_second))
+		}
+
+		uint32_t s_second = sec_exps;
+		if (second_can_cache) {
+			if (!solve_partition_cache_slots(
+				    fp, req_first, 0u, fp.n_layers, avail_second,
+				    fp.replicated_latent_bytes, slots, /*experts_only=*/true,
+				    /*has_head=*/false, 0u, sec_exps, per_slot, s_second))
+				return false;
+		} else if (static_cast<uint64_t>(sec_exps) * per_slot > second_room) {
 			return false;
+		}
 
 		/*
 		 * Runtime applies a single scalar cache slot cap (`opts.moe_cache_slots` or
-		 * `plan.moe_cache_slots`) independently to each side via
-		 * `resolve_moe_cache_slots_for_slice(..., n_local)`: a side is cached iff
-		 * `plan_slots < n_local`, and otherwise holds all `n_local` experts resident.
-		 * Price each device using its actual runtime resident count rather than clamping
-		 * both sides to `min(s_first, s_second)`.
+		 * `plan.moe_cache_slots`) independently to each non-CPU side via
+		 * `resolve_moe_cache_slots_for_slice(..., n_local)`: a non-CPU side is cached iff
+		 * `plan_slots < n_local`, and otherwise (or on CPU) holds all `n_local` experts
+		 * resident. Price each device using its actual runtime resident count rather than
+		 * clamping both sides to `min(s_first, s_second)`.
 		 */
+		const bool first_needs_cache = first_can_cache && (s_first < first_exps);
+		const bool second_needs_cache = second_can_cache && (s_second < sec_exps);
 		uint32_t plan_slots = 0u;
 		if (req_first.moe_cache_slots > 0u) {
 			plan_slots = req_first.moe_cache_slots;
-		} else if (s_first < first_exps && s_second < sec_exps) {
+		} else if (first_needs_cache && second_needs_cache) {
 			plan_slots = std::min(s_first, s_second);
-		} else if (s_first < first_exps) {
+		} else if (first_needs_cache) {
 			plan_slots = s_first;
-		} else if (s_second < sec_exps) {
+		} else if (second_needs_cache) {
 			plan_slots = s_second;
 		}
 
-		const bool first_cached = (plan_slots > 0u && plan_slots < first_exps);
-		const bool second_cached = (plan_slots > 0u && plan_slots < sec_exps);
+		const bool first_cached =
+			first_can_cache && (plan_slots > 0u && plan_slots < first_exps);
+		const bool second_cached =
+			second_can_cache && (plan_slots > 0u && plan_slots < sec_exps);
 		const bool any_cached = first_cached || second_cached;
 		const uint32_t first_res = first_cached ? plan_slots : first_exps;
 		const uint32_t second_res = second_cached ? plan_slots : sec_exps;
-		const uint32_t min_first = resolve_moe_cache_floor(fp, req_first, first_exps);
-		const uint32_t min_second = resolve_moe_cache_floor(fp, req_first, sec_exps);
+		const uint32_t min_first =
+			first_can_cache ? resolve_moe_cache_floor(fp, req_first, first_exps)
+					: first_exps;
+		const uint32_t min_second =
+			second_can_cache ? resolve_moe_cache_floor(fp, req_first, sec_exps)
+					 : sec_exps;
 		if (first_res == 0u || second_res == 0u || first_res < min_first ||
 		    second_res < min_second || first_res > s_first || second_res > s_second)
 			return false;
@@ -1619,9 +1642,15 @@ bool try_expert_split_cached(const ModelFootprint &fp, const HardwareProfile &hw
 		if (second_exp_bytes > second_room)
 			return false;
 
+		const uint64_t second_min_bytes = second_fixed + second_exp_bytes;
+		const uint64_t eff_avail_first =
+			same_dev ? sat_sub(avail_first, second_min_bytes) : avail_first;
+		if (eff_avail_first == 0u)
+			return false;
+
 		uint32_t ctx = 0u;
 		uint64_t first_total = 0u;
-		if (!fit_partition_context(fp, req_first, 0u, fp.n_layers, slots, avail_first,
+		if (!fit_partition_context(fp, req_first, 0u, fp.n_layers, slots, eff_avail_first,
 		                           first_trunk_w + first_exp_bytes,
 		                           /*experts_only=*/false, /*has_head=*/true, ctx,
 		                           first_total, 0u, kv_cap_first))
@@ -1631,6 +1660,8 @@ bool try_expert_split_cached(const ModelFootprint &fp, const HardwareProfile &hw
 		const uint64_t final_second_bytes =
 			fp.replicated_latent_bytes + second_exp_bytes + final_second_overhead;
 		if (final_second_bytes > avail_second)
+			return false;
+		if (same_dev && first_total + final_second_bytes > avail_first)
 			return false;
 
 		out = FitPlan{};

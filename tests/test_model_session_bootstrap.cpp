@@ -1433,7 +1433,8 @@ void test_evaluate_model_fit_plan_llm()
 		req_red.kv_pool_tokens = 2048u;
 		const FitPlan p_red_ref = plan_model_fit(fp, hw, req_red);
 		CHECK(p_full_ref.fits && p_red_ref.fits);
-		if (p_full_ref.metal_bytes > p_red_ref.metal_bytes) {
+		CHECK(p_full_ref.metal_bytes > p_red_ref.metal_bytes);
+		{
 			const uint64_t mid_b =
 				p_red_ref.metal_bytes +
 				(p_full_ref.metal_bytes - p_red_ref.metal_bytes) / 2u;

@@ -3246,19 +3246,49 @@ void test_replicated_latent_moe_expert_split_and_sym_layer_cap()
 		assert(p_asym8.hip_bytes == p_sym6.hip_bytes);
 
 		/* Tight-budget cached ExpertSplit fallback: 16 experts (1 GiB/expert), 4 cache
-		 * slots requested; worker can only fit 3 experts (~3.4 GiB usable) while primary
-		 * fits trunk + 4 cached slots + KV. Preferred (6) and proportional (4) both fail,
-		 * so the fallback search finds a feasible worker count <= 3. */
+		 * slots requested; worker usable budget (~3.42 GB) fits 2 * 1 GiB experts + 512 MiB
+		 * scratch (not 3), while primary fits trunk + 4 cached slots + KV. Preferred (6)
+		 * and proportional (4) both fail, so the fallback search finds 2. */
 		ModelFootprint moe_tight = make_moe(4u, 16u, 16u, 16u);
 		FitRequest es_tight = es_cached;
 		es_tight.moe_cache_slots = 4u;
 		es_tight.metal_vram_budget_gb = 14.0f;
 		es_tight.hip_vram_budget_gb =
-			3.8f; /* usable = 3.42 GB -> fits 3 * 1 GiB experts, not 4 */
+			3.8f; /* usable = 3.42 GB -> fits 2 * 1 GiB + scratch */
 		const FitPlan p_tight_es = plan_model_fit(moe_tight, hw, es_tight);
 		assert(p_tight_es.fits && p_tight_es.chosen_mode == FitExecMode::ExpertSplit);
 		assert(p_tight_es.moe_cache_enabled);
-		assert(std::lround(p_tight_es.expert_ratio * 16.0f) <= 3);
+		assert(std::lround(p_tight_es.expert_ratio * 16.0f) == 2);
+
+		/* Explicit pinned expert_ratio that overflows worker budget must NOT fall back. */
+		FitRequest es_pinned_infeasible = es_tight;
+		es_pinned_infeasible.expert_ratio = 0.5f; /* 8 workers -> overflows 3.42 GB */
+		assert(!plan_model_fit(moe_tight, hw, es_pinned_infeasible).fits);
+
+		/* Shared-device (Metal+Metal) cached ExpertSplit evaluates aggregate usage inside
+		 * candidate selection so an overflowing preferred split (6 workers) falls back to
+		 * a smaller feasible worker count within the 12 GB shared Metal budget. */
+		FitRequest es_same_dev = es_cached;
+		es_same_dev.first_gpu = GpuChoice::Metal;
+		es_same_dev.second_gpu = GpuChoice::Metal;
+		es_same_dev.moe_cache_slots = 4u;
+		es_same_dev.metal_vram_budget_gb = 12.0f;
+		const FitPlan p_same_dev = plan_model_fit(moe_tight, hw, es_same_dev);
+		assert(p_same_dev.fits && p_same_dev.chosen_mode == FitExecMode::ExpertSplit);
+		assert(p_same_dev.metal_bytes <= p_same_dev.metal_budget_bytes);
+		assert(std::lround(p_same_dev.expert_ratio * 16.0f) <= 2);
+
+		/* CPU slice in cached ExpertSplit does not cache: charges full local expert count. */
+		FitRequest es_cpu_worker = es_cached;
+		es_cpu_worker.first_gpu = GpuChoice::Metal;
+		es_cpu_worker.second_gpu = GpuChoice::Cpu;
+		es_cpu_worker.moe_cache_slots = 4u;
+		es_cpu_worker.expert_ratio =
+			0.5f; /* 8 primary (cached=4), 8 CPU worker (uncached=8) */
+		const FitPlan p_cpu_worker = plan_model_fit(moe_tight, hw, es_cpu_worker);
+		assert(p_cpu_worker.fits && p_cpu_worker.moe_cache_enabled);
+		/* Metal only holds primary (4 cached experts); CPU slice holds all 8 uncached experts. */
+		assert(p_cpu_worker.moe_cache_vram_bytes == 12ull * kGiB);
 	}
 
 	std::printf("  [PASS] replicated latent ExpertSplit, symmetric LayerSplit buffer cap, "
