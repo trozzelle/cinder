@@ -227,7 +227,7 @@ tui: build/cinder-tui
 build/cinder-tui: $(TUI_SRCS)
 	@mkdir -p build
 	$(CARGO) build --release --locked --manifest-path tui/Cargo.toml
-	cp tui/target/release/cinder-tui $@
+	rm -f $@ && install -m 0755 tui/target/release/cinder-tui $@
 
 test-tui:
 	$(CARGO) test --locked --manifest-path tui/Cargo.toml

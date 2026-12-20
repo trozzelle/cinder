@@ -114,6 +114,13 @@ pub fn probe_uma() -> Option<UmaStats> {
         / std::mem::size_of::<libc::integer_t>())
         as libc::mach_msg_type_number_t;
 
+    extern "C" {
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
     #[allow(deprecated)]
     let host = unsafe { libc::mach_host_self() };
     let kr = unsafe {
@@ -124,6 +131,10 @@ pub fn probe_uma() -> Option<UmaStats> {
             &raw mut count,
         )
     };
+    #[allow(deprecated)]
+    unsafe {
+        let _ = mach_port_deallocate(libc::mach_task_self(), host);
+    }
     if kr != libc::KERN_SUCCESS {
         return None;
     }

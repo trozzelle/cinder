@@ -27,7 +27,13 @@ use super::state::{ActionCommand, AppState, ConnectionState, LocalHardware, Poll
 use super::ui::{render, render_once_text, RenderOpts};
 
 const MACRDNA_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
-const MAX_BACKOFF_MS: u64 = 10_000;
+const MAX_BACKOFF_MS: u64 = 15_000;
+
+fn next_disconnect_backoff_ms(prev_backoff: Option<u64>, interval_ms: u64) -> u64 {
+    prev_backoff
+        .map(|b| b.saturating_mul(2).min(MAX_BACKOFF_MS))
+        .unwrap_or_else(|| interval_ms.max(1000))
+}
 
 struct TerminalGuard {
     active: bool,
@@ -116,7 +122,7 @@ fn choose_router_target_model<'a>(
     }
     models
         .iter()
-        .find(|m| m.state == "ready")
+        .find(|m| m.state.eq_ignore_ascii_case("ready"))
         .or_else(|| models.first())
 }
 
@@ -145,6 +151,7 @@ fn poll_once(
                 selected_model,
                 opts.initial_model.as_deref(),
             );
+            let polled_model_id = target_model.map(|m| m.id.clone());
 
             let mut selected_child_status = None;
             let mut selected_child_metrics = None;
@@ -153,10 +160,7 @@ fn poll_once(
             let mut rates = ThroughputRates::default();
 
             if let Some(model) = target_model {
-                if model.state == "unloaded" {
-                    child_not_loaded = true;
-                    rate_tracker.reset();
-                } else {
+                if model.state.eq_ignore_ascii_case("ready") {
                     match api.fetch_child_status(&model.id) {
                         Ok(child_srv) => {
                             let child_metrics = api
@@ -177,6 +181,8 @@ fn poll_once(
                             rate_tracker.reset();
                         }
                     }
+                } else {
+                    rate_tracker.reset();
                 }
             } else {
                 rate_tracker.reset();
@@ -186,6 +192,7 @@ fn poll_once(
             PollPayload::ConnectedRouter {
                 status: rt,
                 router_metrics,
+                polled_model_id,
                 selected_child_status,
                 selected_child_metrics,
                 selected_child_slots,
@@ -259,7 +266,7 @@ fn run_once(opts: &TopOptions, api: CinderApiClient) -> i32 {
         &api,
         &mut tracker,
         opts.initial_model.as_deref(),
-        opts.interval_ms,
+        opts.interval_ms.max(1000),
     );
     state.apply_poll_update(payload, Instant::now());
 
@@ -298,7 +305,7 @@ fn run_once(opts: &TopOptions, api: CinderApiClient) -> i32 {
 }
 
 fn run_interactive(opts: &TopOptions, api: CinderApiClient) -> i32 {
-    let (mut guard, mut terminal) = match TerminalGuard::enter() {
+    let (guard, mut terminal) = match TerminalGuard::enter() {
         Ok(pair) => pair,
         Err(err) => {
             eprintln!("cinder-tui: failed to initialize terminal UI: {err}");
@@ -341,10 +348,10 @@ fn run_interactive(opts: &TopOptions, api: CinderApiClient) -> i32 {
     let poll_sig_worker = Arc::clone(&poll_signal);
     let poller_handle = thread::spawn(move || {
         let mut tracker = RateTracker::new();
-        let mut backoff_ms = poll_opts.interval_ms.max(1000);
+        let mut backoff_ms: Option<u64> = None;
 
         loop {
-            let (should_poll, selected_model) = {
+            let (selected_model, cur_interval_ms) = {
                 let (lock, cvar) = &*poll_sig_worker;
                 let mut wake = lock.lock().expect("poll mutex");
                 loop {
@@ -353,14 +360,12 @@ fn run_interactive(opts: &TopOptions, api: CinderApiClient) -> i32 {
                     }
                     if wake.force_now {
                         wake.force_now = false;
-                        break (true, wake.selected_model.clone());
+                        break (wake.selected_model.clone(), wake.interval_ms);
                     }
                     let wait_ms = if wake.paused {
                         60_000
-                    } else if backoff_ms > wake.interval_ms {
-                        backoff_ms
                     } else {
-                        wake.interval_ms
+                        backoff_ms.unwrap_or(wake.interval_ms)
                     };
                     let (guard_w, timeout_res) = cvar
                         .wait_timeout(wake, Duration::from_millis(wait_ms))
@@ -371,32 +376,28 @@ fn run_interactive(opts: &TopOptions, api: CinderApiClient) -> i32 {
                     }
                     if wake.force_now {
                         wake.force_now = false;
-                        break (true, wake.selected_model.clone());
+                        break (wake.selected_model.clone(), wake.interval_ms);
                     }
                     if timeout_res.timed_out() && !wake.paused {
-                        break (true, wake.selected_model.clone());
+                        break (wake.selected_model.clone(), wake.interval_ms);
                     }
                 }
             };
 
-            if !should_poll {
-                continue;
-            }
-
-            let next_backoff = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+            let retry_ms = next_disconnect_backoff_ms(backoff_ms, cur_interval_ms);
             let payload = poll_once(
                 &poll_opts,
                 &poll_api,
                 &mut tracker,
                 selected_model.as_deref(),
-                backoff_ms,
+                retry_ms,
             );
             match &payload {
                 PollPayload::Disconnected { .. } => {
-                    backoff_ms = next_backoff;
+                    backoff_ms = Some(retry_ms);
                 }
                 _ => {
-                    backoff_ms = poll_opts.interval_ms.max(1000);
+                    backoff_ms = None;
                 }
             }
             if poll_tx.send(payload).is_err() {
@@ -421,22 +422,56 @@ fn run_interactive(opts: &TopOptions, api: CinderApiClient) -> i32 {
         }
     });
 
+    let mut poll_disconnected = false;
+    let mut action_disconnected = false;
+
     while !state.should_quit {
-        while let Ok(payload) = poll_rx.try_recv() {
-            state.apply_poll_update(payload, Instant::now());
-            let (lock, _) = &*poll_signal;
-            if let Ok(mut wake) = lock.lock() {
-                wake.selected_model = state.selected_model_id().map(str::to_string);
+        loop {
+            match poll_rx.try_recv() {
+                Ok(payload) => {
+                    state.apply_poll_update(payload, Instant::now());
+                    let (lock, _) = &*poll_signal;
+                    if let Ok(mut wake) = lock.lock() {
+                        wake.selected_model = state.selected_model_id().map(str::to_string);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    poll_disconnected = true;
+                    break;
+                }
             }
         }
+        if poll_disconnected {
+            break;
+        }
 
-        while let Ok((cmd, res)) = action_res_rx.try_recv() {
-            state.apply_action_result(&cmd, res, Instant::now());
+        loop {
+            match action_res_rx.try_recv() {
+                Ok((cmd, res)) => {
+                    state.apply_action_result(&cmd, res, Instant::now());
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    action_disconnected = true;
+                    break;
+                }
+            }
+        }
+        if action_disconnected {
+            break;
         }
 
         state.expire_toast(Instant::now());
 
         if let Err(err) = terminal.draw(|f| render(f, &state, &render_opts)) {
+            drop(action_req_tx);
+            let (lock, cvar) = &*poll_signal;
+            if let Ok(mut wake) = lock.lock() {
+                wake.shutdown = true;
+                cvar.notify_all();
+            }
+            drop(terminal);
             drop(guard);
             eprintln!("cinder-tui: draw error: {err}");
             return 1;
@@ -459,12 +494,16 @@ fn run_interactive(opts: &TopOptions, api: CinderApiClient) -> i32 {
                                 }
                             }
                             other => {
-                                let _ = action_req_tx.send(other);
+                                if action_req_tx.send(other).is_err() {
+                                    action_disconnected = true;
+                                    break;
+                                }
                             }
                         }
                     }
 
                     let new_sel = state.selected_model_id().map(str::to_string);
+                    let resumed_from_pause = prev_paused && !state.paused;
                     if new_sel != prev_sel
                         || state.paused != prev_paused
                         || state.interval_ms != prev_interval
@@ -474,7 +513,7 @@ fn run_interactive(opts: &TopOptions, api: CinderApiClient) -> i32 {
                             wake.selected_model = new_sel.clone();
                             wake.paused = state.paused;
                             wake.interval_ms = state.interval_ms;
-                            if new_sel != prev_sel && !state.paused {
+                            if (new_sel != prev_sel || resumed_from_pause) && !state.paused {
                                 wake.force_now = true;
                             }
                             cvar.notify_all();
@@ -497,13 +536,25 @@ fn run_interactive(opts: &TopOptions, api: CinderApiClient) -> i32 {
             cvar.notify_all();
         }
     }
-    let _ = poller_handle.join();
-    let _ = action_handle.join();
-
-    guard.active = false;
+    // Restore the user's terminal before waiting on blocking network polls, and do
+    // not block process exit on a slow in-flight POST action unless it already ended.
     drop(terminal);
-    restore_terminal_best_effort();
-    0
+    drop(guard);
+
+    let mut exit_code = if poll_disconnected || action_disconnected {
+        1
+    } else {
+        0
+    };
+    if poller_handle.join().is_err() {
+        eprintln!("cinder-tui: poller worker panicked");
+        exit_code = 1;
+    }
+    if (action_disconnected || action_handle.is_finished()) && action_handle.join().is_err() {
+        eprintln!("cinder-tui: action worker panicked");
+        exit_code = 1;
+    }
+    exit_code
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -536,5 +587,143 @@ pub fn run(args: &[String]) -> i32 {
         run_once(&opts, api)
     } else {
         run_interactive(&opts, api)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::api::RouterModelSlot;
+
+    #[test]
+    fn disconnect_backoff_scales_and_caps_at_15s() {
+        // Sub-second interval starts disconnect backoff at 1000ms, then doubles to 15000ms.
+        let r1 = next_disconnect_backoff_ms(None, 250);
+        assert_eq!(r1, 1000);
+        let r2 = next_disconnect_backoff_ms(Some(r1), 250);
+        assert_eq!(r2, 2000);
+        let r3 = next_disconnect_backoff_ms(Some(r2), 250);
+        assert_eq!(r3, 4000);
+        let r4 = next_disconnect_backoff_ms(Some(r3), 250);
+        assert_eq!(r4, 8000);
+        let r5 = next_disconnect_backoff_ms(Some(r4), 250);
+        assert_eq!(r5, 15_000);
+        let r6 = next_disconnect_backoff_ms(Some(r5), 250);
+        assert_eq!(r6, 15_000);
+    }
+
+    #[test]
+    fn choose_router_target_picks_first_ready_when_unselected() {
+        let models = vec![
+            RouterModelSlot {
+                id: "cold".to_string(),
+                state: "unloaded".to_string(),
+                ..RouterModelSlot::default()
+            },
+            RouterModelSlot {
+                id: "warm".to_string(),
+                state: "ready".to_string(),
+                ..RouterModelSlot::default()
+            },
+        ];
+        assert_eq!(
+            choose_router_target_model(&models, None, None).map(|m| m.id.as_str()),
+            Some("warm")
+        );
+        assert_eq!(
+            choose_router_target_model(&models, Some("cold"), None).map(|m| m.id.as_str()),
+            Some("cold")
+        );
+    }
+
+    #[test]
+    fn poll_once_skips_child_endpoints_when_not_ready() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::client::transport::Endpoint;
+        use crate::top::state::ActiveTab;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_hits = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::clone(&stop);
+        let child_hits_srv = Arc::clone(&child_hits);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let n = conn.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let target = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if target.contains("/v1/models/") {
+                            child_hits_srv.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let (ct, body) = if target == "/v1/status" {
+                            (
+                                "application/json",
+                                r#"{"status":"ok","mode":"router","auto_policy":"lru","models":[{"id":"m-loading","state":"loading"}]}"#,
+                            )
+                        } else {
+                            ("text/plain", "")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = conn.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ep = Endpoint::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let opts = TopOptions {
+            endpoint: ep.clone(),
+            api_key: None,
+            socket_path: "/tmp/nonexistent-cinder-test.sock".to_string(),
+            interval_ms: 500,
+            initial_model: None,
+            initial_tab: ActiveTab::Overview,
+            once: true,
+            json: false,
+            hardware_only: false,
+            no_color: true,
+            ascii: true,
+        };
+        let api = CinderApiClient::new(HttpClient::new(ep, None).unwrap());
+        let mut tracker = RateTracker::new();
+        let payload = poll_once(&opts, &api, &mut tracker, None, 1000);
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        assert_eq!(child_hits.load(Ordering::Relaxed), 0);
+        match payload {
+            PollPayload::ConnectedRouter {
+                polled_model_id,
+                selected_child_status,
+                child_not_loaded,
+                ..
+            } => {
+                assert_eq!(polled_model_id.as_deref(), Some("m-loading"));
+                assert!(selected_child_status.is_none());
+                assert!(!child_not_loaded);
+            }
+            other => panic!("expected ConnectedRouter, got {other:?}"),
+        }
     }
 }

@@ -132,6 +132,7 @@ pub enum PollPayload {
     ConnectedRouter {
         status: Box<RouterStatus>,
         router_metrics: RouterCounters,
+        polled_model_id: Option<String>,
         selected_child_status: Option<Box<ServerStatus>>,
         selected_child_metrics: Option<ServerCounters>,
         selected_child_slots: Option<Vec<SlotInfo>>,
@@ -314,6 +315,7 @@ impl AppState {
             PollPayload::ConnectedRouter {
                 status,
                 router_metrics,
+                polled_model_id,
                 selected_child_status,
                 selected_child_metrics,
                 selected_child_slots,
@@ -321,10 +323,17 @@ impl AppState {
                 rates,
                 hardware,
             } => {
-                let target_id = self
-                    .selected_model_id()
-                    .map(str::to_string)
+                let prev_selected_id = self.selected_model_id().map(str::to_string);
+                let target_id = prev_selected_id
+                    .clone()
                     .or_else(|| self.preferred_model.take());
+                let first_ready_or_zero = || {
+                    status
+                        .models
+                        .iter()
+                        .position(|m| m.state.eq_ignore_ascii_case("ready"))
+                        .unwrap_or(0)
+                };
                 let selected_idx = if status.models.is_empty() {
                     0
                 } else if let Some(ref id) = target_id {
@@ -332,14 +341,41 @@ impl AppState {
                         .models
                         .iter()
                         .position(|m| m.id == *id)
-                        .unwrap_or_else(|| match &self.mode {
-                            ModeState::Router { selected_idx, .. } => {
-                                (*selected_idx).min(status.models.len() - 1)
-                            }
-                            _ => 0,
-                        })
+                        .unwrap_or_else(first_ready_or_zero)
                 } else {
-                    0
+                    first_ready_or_zero()
+                };
+
+                let current_selected_id = status.models.get(selected_idx).map(|m| m.id.as_str());
+                let child_matches = polled_model_id.as_deref() == current_selected_id;
+                let selection_changed = prev_selected_id.as_deref() != current_selected_id;
+                let same_selection = !selection_changed && current_selected_id.is_some();
+
+                let (
+                    final_child_status,
+                    final_child_metrics,
+                    final_child_slots,
+                    final_child_not_loaded,
+                ) = if child_matches {
+                    (
+                        selected_child_status,
+                        selected_child_metrics,
+                        selected_child_slots,
+                        child_not_loaded,
+                    )
+                } else if same_selection {
+                    match std::mem::replace(&mut self.mode, ModeState::None) {
+                        ModeState::Router {
+                            selected_child_status: prev_status,
+                            selected_child_metrics: prev_metrics,
+                            selected_child_slots: prev_slots,
+                            child_not_loaded: prev_not_loaded,
+                            ..
+                        } => (prev_status, prev_metrics, prev_slots, prev_not_loaded),
+                        _ => (None, None, None, false),
+                    }
+                } else {
+                    (None, None, None, false)
                 };
 
                 self.connection = ConnectionState::Connected;
@@ -347,15 +383,19 @@ impl AppState {
                     status,
                     router_metrics,
                     selected_idx,
-                    selected_child_status,
-                    selected_child_metrics,
-                    selected_child_slots,
-                    child_not_loaded,
+                    selected_child_status: final_child_status,
+                    selected_child_metrics: final_child_metrics,
+                    selected_child_slots: final_child_slots,
+                    child_not_loaded: final_child_not_loaded,
                 };
-                self.rates = rates;
                 self.hardware = hardware;
-                push_ring(&mut self.decode_history, rates.decode_tok_s);
-                push_ring(&mut self.prompt_history, rates.prompt_tok_s);
+                if child_matches {
+                    self.rates = rates;
+                    push_ring(&mut self.decode_history, rates.decode_tok_s);
+                    push_ring(&mut self.prompt_history, rates.prompt_tok_s);
+                } else if selection_changed {
+                    self.rates = ThroughputRates::default();
+                }
             }
             PollPayload::ConnectedServer {
                 status,
@@ -456,6 +496,9 @@ impl AppState {
             ModalState::ConfirmLoad { model } => match key.code {
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     self.modal = ModalState::None;
+                    if self.block_if_pending_action() {
+                        return None;
+                    }
                     self.pending_action = Some(format!("Loading {model}..."));
                     Some(ActionCommand::LoadModel { model })
                 }
@@ -472,6 +515,9 @@ impl AppState {
                 }
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     self.modal = ModalState::None;
+                    if self.block_if_pending_action() {
+                        return None;
+                    }
                     self.pending_action = Some(format!(
                         "{} {model}...",
                         if force {
@@ -512,6 +558,9 @@ impl AppState {
                 }
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     self.modal = ModalState::None;
+                    if self.block_if_pending_action() {
+                        return None;
+                    }
                     self.pending_action = Some("Releasing memory...".to_string());
                     Some(ActionCommand::ReleaseMemory {
                         scope: if is_router { Some(scope) } else { None },
@@ -527,6 +576,9 @@ impl AppState {
             ModalState::ConfirmRouterReload => match key.code {
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     self.modal = ModalState::None;
+                    if self.block_if_pending_action() {
+                        return None;
+                    }
                     self.pending_action = Some("Reloading router config...".to_string());
                     Some(ActionCommand::ReloadRouter)
                 }
@@ -537,6 +589,19 @@ impl AppState {
                 _ => None,
             },
             ModalState::None => self.handle_main_key(key),
+        }
+    }
+
+    fn block_if_pending_action(&mut self) -> bool {
+        if self.pending_action.is_some() {
+            self.set_toast(
+                ToastLevel::Info,
+                "An action is already in progress",
+                Instant::now(),
+            );
+            true
+        } else {
+            false
         }
     }
 
@@ -601,6 +666,9 @@ impl AppState {
             }
             KeyCode::Char('r') => Some(ActionCommand::RefreshNow),
             KeyCode::Char('l') => {
+                if self.block_if_pending_action() {
+                    return None;
+                }
                 if let ModeState::Router {
                     status,
                     selected_idx,
@@ -616,6 +684,9 @@ impl AppState {
                 None
             }
             KeyCode::Char('u') => {
+                if self.block_if_pending_action() {
+                    return None;
+                }
                 if let ModeState::Router {
                     status,
                     selected_idx,
@@ -632,6 +703,9 @@ impl AppState {
                 None
             }
             KeyCode::Char('U') => {
+                if self.block_if_pending_action() {
+                    return None;
+                }
                 if let ModeState::Router {
                     status,
                     selected_idx,
@@ -648,6 +722,9 @@ impl AppState {
                 None
             }
             KeyCode::Char('m') => {
+                if self.block_if_pending_action() {
+                    return None;
+                }
                 match &self.mode {
                     ModeState::Router { .. } => {
                         self.modal = ModalState::ConfirmMemoryRelease {
@@ -666,6 +743,9 @@ impl AppState {
                 None
             }
             KeyCode::Char('R') => {
+                if self.block_if_pending_action() {
+                    return None;
+                }
                 if matches!(self.mode, ModeState::Router { .. }) {
                     self.modal = ModalState::ConfirmRouterReload;
                 }
@@ -676,6 +756,7 @@ impl AppState {
     }
 
     fn move_selection(&mut self, delta: isize) {
+        let mut changed = false;
         if let ModeState::Router {
             status,
             selected_idx,
@@ -702,7 +783,11 @@ impl AppState {
                 *selected_child_metrics = None;
                 *selected_child_slots = None;
                 *child_not_loaded = false;
+                changed = true;
             }
+        }
+        if changed {
+            self.rates = ThroughputRates::default();
         }
     }
 
@@ -834,10 +919,17 @@ mod tests {
             hardware: RouterHardware::default(),
             models,
         };
+        let first_ready = rs
+            .models
+            .iter()
+            .find(|m| m.state.eq_ignore_ascii_case("ready"))
+            .or_else(|| rs.models.first())
+            .map(|m| m.id.clone());
         st.apply_poll_update(
             PollPayload::ConnectedRouter {
                 status: Box::new(rs),
                 router_metrics: RouterCounters::default(),
+                polled_model_id: first_ready,
                 selected_child_status: None,
                 selected_child_metrics: None,
                 selected_child_slots: None,
@@ -902,6 +994,7 @@ mod tests {
             PollPayload::ConnectedRouter {
                 status: Box::new(reordered),
                 router_metrics: RouterCounters::default(),
+                polled_model_id: Some("whisper-v3".to_string()),
                 selected_child_status: None,
                 selected_child_metrics: None,
                 selected_child_slots: None,
@@ -912,6 +1005,127 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(st.selected_model_id(), Some("whisper-v3"));
+    }
+
+    #[test]
+    fn initial_router_poll_picks_first_ready_and_rejects_stale_polled_model() {
+        let mut st = router_state_with_models(&[
+            ("cold-model", "unloaded"),
+            ("warm-model", "ready"),
+            ("other-model", "ready"),
+        ]);
+        assert_eq!(st.selected_model_id(), Some("warm-model"));
+
+        // Move selection to other-model (index 2).
+        st.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(st.selected_model_id(), Some("other-model"));
+
+        // Stale poll tagged for warm-model must NOT populate child telemetry or rates.
+        let status_clone = match &st.mode {
+            ModeState::Router { status, .. } => status.clone(),
+            _ => unreachable!(),
+        };
+        st.apply_poll_update(
+            PollPayload::ConnectedRouter {
+                status: status_clone.clone(),
+                router_metrics: RouterCounters::default(),
+                polled_model_id: Some("warm-model".to_string()),
+                selected_child_status: Some(Box::new(ServerStatus {
+                    model_id: "warm-model".to_string(),
+                    ..ServerStatus::default()
+                })),
+                selected_child_metrics: Some(ServerCounters::default()),
+                selected_child_slots: Some(vec![SlotInfo::default()]),
+                child_not_loaded: true,
+                rates: ThroughputRates {
+                    decode_tok_s: 99.0,
+                    prompt_tok_s: 500.0,
+                    spec_accept_pct: Some(80.0),
+                },
+                hardware: LocalHardware::default(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(st.selected_model_id(), Some("other-model"));
+        assert_eq!(st.rates.decode_tok_s, 0.0);
+        // Only the initial router poll pushed a sample; the stale poll did not push 99.0.
+        assert_eq!(st.decode_history.len(), 1);
+        assert_eq!(st.decode_history.back().copied(), Some(0.0));
+        if let ModeState::Router {
+            selected_child_status,
+            selected_child_slots,
+            child_not_loaded,
+            ..
+        } = &st.mode
+        {
+            assert!(selected_child_status.is_none());
+            assert!(selected_child_slots.is_none());
+            assert!(!*child_not_loaded);
+        } else {
+            panic!("expected router mode");
+        }
+
+        // Matching poll tagged for other-model is accepted.
+        st.apply_poll_update(
+            PollPayload::ConnectedRouter {
+                status: status_clone,
+                router_metrics: RouterCounters::default(),
+                polled_model_id: Some("other-model".to_string()),
+                selected_child_status: Some(Box::new(ServerStatus {
+                    model_id: "other-model".to_string(),
+                    ..ServerStatus::default()
+                })),
+                selected_child_metrics: Some(ServerCounters::default()),
+                selected_child_slots: Some(vec![SlotInfo::default()]),
+                child_not_loaded: false,
+                rates: ThroughputRates {
+                    decode_tok_s: 42.0,
+                    prompt_tok_s: 300.0,
+                    spec_accept_pct: None,
+                },
+                hardware: LocalHardware::default(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(st.rates.decode_tok_s, 42.0);
+        assert_eq!(st.decode_history.len(), 2);
+        assert_eq!(st.decode_history.back().copied(), Some(42.0));
+        if let ModeState::Router {
+            selected_child_status,
+            ..
+        } = &st.mode
+        {
+            assert_eq!(
+                selected_child_status.as_ref().map(|s| s.model_id.as_str()),
+                Some("other-model")
+            );
+        }
+    }
+
+    #[test]
+    fn pending_action_blocks_reentrant_lifecycle_modals_and_confirmations() {
+        let mut st = router_state_with_models(&[("qwen3-32b", "ready")]);
+        st.handle_key(key(KeyCode::Char('l')));
+        let cmd = st.handle_key(key(KeyCode::Char('y')));
+        assert!(cmd.is_some());
+        assert!(st.pending_action.is_some());
+
+        for ch in ['l', 'u', 'U', 'm', 'R'] {
+            assert!(st.handle_key(key(KeyCode::Char(ch))).is_none());
+            assert_eq!(st.modal, ModalState::None);
+            let toast = st.toast.as_ref().expect("expected toast when blocked");
+            assert_eq!(toast.level, ToastLevel::Info);
+            assert!(toast.message.contains("already in progress"));
+        }
+
+        // Also guard direct modal confirmation if pending_action is set while a modal is open.
+        st.modal = ModalState::ConfirmRouterReload;
+        assert!(st.handle_key(key(KeyCode::Char('y'))).is_none());
+        assert_eq!(st.modal, ModalState::None);
+        assert!(st
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("already in progress")));
     }
 
     #[test]
@@ -965,6 +1179,14 @@ mod tests {
                 force: true
             }
         );
+        st.apply_action_result(
+            &force_cmd,
+            Ok(ActionOutcome {
+                status: "ok".to_string(),
+                summary: "unloaded".to_string(),
+            }),
+            Instant::now(),
+        );
 
         // Load on unloaded model
         st.handle_key(key(KeyCode::Char('j')));
@@ -975,22 +1197,40 @@ mod tests {
                 model: "whisper-v3".to_string()
             }
         );
+        let load_cmd = st.handle_key(key(KeyCode::Char('y'))).unwrap();
         assert_eq!(
-            st.handle_key(key(KeyCode::Char('y'))),
-            Some(ActionCommand::LoadModel {
+            load_cmd,
+            ActionCommand::LoadModel {
                 model: "whisper-v3".to_string()
-            })
+            }
+        );
+        st.apply_action_result(
+            &load_cmd,
+            Ok(ActionOutcome {
+                status: "ok".to_string(),
+                summary: "loaded".to_string(),
+            }),
+            Instant::now(),
         );
 
         // Memory release scope selection
         st.handle_key(key(KeyCode::Char('m')));
         st.handle_key(key(KeyCode::Char('h')));
+        let mem_cmd = st.handle_key(key(KeyCode::Char('y'))).unwrap();
         assert_eq!(
-            st.handle_key(key(KeyCode::Char('y'))),
-            Some(ActionCommand::ReleaseMemory {
+            mem_cmd,
+            ActionCommand::ReleaseMemory {
                 scope: Some("hip".to_string()),
                 include_pinned: false
-            })
+            }
+        );
+        st.apply_action_result(
+            &mem_cmd,
+            Ok(ActionOutcome {
+                status: "ok".to_string(),
+                summary: "released".to_string(),
+            }),
+            Instant::now(),
         );
 
         // Router reload

@@ -7,6 +7,8 @@ use std::time::Duration;
 
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 256;
 const MAX_UNIX_PATH_LEN: usize = 103;
 
 /// Parsed Cinder HTTP endpoint (TCP or Unix domain socket).
@@ -479,15 +481,26 @@ struct ResponseHead {
 fn read_line_capped<R: BufRead>(
     reader: &mut R,
     remaining_header_budget: &mut usize,
+    max_line_bytes: usize,
 ) -> Result<Option<String>, TransportError> {
+    let cap = (*remaining_header_budget).min(max_line_bytes);
     let mut line = Vec::new();
-    let n = reader.read_until(b'\n', &mut line).map_err(map_io_err)?;
+    let n = reader
+        .by_ref()
+        .take((cap + 1) as u64)
+        .read_until(b'\n', &mut line)
+        .map_err(map_io_err)?;
     if n == 0 {
         return Ok(None);
     }
     if n > *remaining_header_budget {
         return Err(TransportError::Protocol(
             "HTTP response headers exceed limit".to_string(),
+        ));
+    }
+    if n > max_line_bytes {
+        return Err(TransportError::Protocol(
+            "HTTP header line exceeds limit".to_string(),
         ));
     }
     *remaining_header_budget -= n;
@@ -501,7 +514,7 @@ fn read_line_capped<R: BufRead>(
 
 fn read_response_head<R: BufRead>(reader: &mut R) -> Result<ResponseHead, TransportError> {
     let mut budget = MAX_HEADER_BYTES;
-    let status_line = read_line_capped(reader, &mut budget)?
+    let status_line = read_line_capped(reader, &mut budget, MAX_HEADER_LINE_BYTES)?
         .ok_or_else(|| TransportError::Protocol("empty HTTP response".to_string()))?;
 
     let mut parts = status_line.splitn(3, ' ');
@@ -525,7 +538,7 @@ fn read_response_head<R: BufRead>(reader: &mut R) -> Result<ResponseHead, Transp
     let mut chunked = false;
 
     loop {
-        let line = read_line_capped(reader, &mut budget)?
+        let line = read_line_capped(reader, &mut budget, MAX_HEADER_LINE_BYTES)?
             .ok_or_else(|| TransportError::Protocol("truncated HTTP headers".to_string()))?;
         if line.is_empty() {
             break;
@@ -600,13 +613,17 @@ fn read_until_eof<R: Read>(reader: &mut R) -> Result<Vec<u8>, TransportError> {
 
 fn read_chunk_line<R: BufRead>(reader: &mut R) -> Result<String, TransportError> {
     let mut line = Vec::new();
-    let n = reader.read_until(b'\n', &mut line).map_err(map_io_err)?;
+    let n = reader
+        .by_ref()
+        .take((MAX_CHUNK_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut line)
+        .map_err(map_io_err)?;
     if n == 0 {
         return Err(TransportError::Protocol(
             "unexpected EOF in chunked body".to_string(),
         ));
     }
-    if n > 256 {
+    if n > MAX_CHUNK_LINE_BYTES {
         return Err(TransportError::Protocol(
             "chunk header too long".to_string(),
         ));
@@ -630,8 +647,15 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, TransportErr
             .map_err(|_| TransportError::Protocol(format!("invalid chunk size '{size_hex}'")))?;
 
         if chunk_len == 0 {
+            let mut trailer_budget = MAX_HEADER_BYTES;
             loop {
-                let trailer = read_chunk_line(reader)?;
+                let Some(trailer) =
+                    read_line_capped(reader, &mut trailer_budget, MAX_HEADER_LINE_BYTES)?
+                else {
+                    return Err(TransportError::Protocol(
+                        "unexpected EOF in chunked trailers".to_string(),
+                    ));
+                };
                 if trailer.is_empty() {
                     break;
                 }
@@ -914,5 +938,78 @@ mod tests {
         );
         handle.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    struct RepeatByteReader {
+        byte: u8,
+        remaining: usize,
+        bytes_read: usize,
+    }
+
+    impl Read for RepeatByteReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(self.byte);
+            self.remaining -= n;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_line_capped_bounds_newline_free_stream() {
+        let raw = RepeatByteReader {
+            byte: b'A',
+            remaining: 1024 * 1024,
+            bytes_read: 0,
+        };
+        let mut reader = BufReader::with_capacity(64, raw);
+        let mut budget = MAX_HEADER_BYTES;
+        let err = read_line_capped(&mut reader, &mut budget, MAX_HEADER_LINE_BYTES).unwrap_err();
+        assert!(matches!(err, TransportError::Protocol(_)));
+        assert!(
+            reader.get_ref().bytes_read <= MAX_HEADER_LINE_BYTES + 64,
+            "reader consumed too many bytes: {}",
+            reader.get_ref().bytes_read
+        );
+    }
+
+    #[test]
+    fn read_chunk_line_bounds_newline_free_stream() {
+        let raw = RepeatByteReader {
+            byte: b'f',
+            remaining: 1024 * 1024,
+            bytes_read: 0,
+        };
+        let mut reader = BufReader::with_capacity(64, raw);
+        let err = read_chunk_line(&mut reader).unwrap_err();
+        assert!(matches!(err, TransportError::Protocol(_)));
+        assert!(
+            reader.get_ref().bytes_read <= MAX_CHUNK_LINE_BYTES + 64,
+            "reader consumed too many bytes: {}",
+            reader.get_ref().bytes_read
+        );
+    }
+
+    #[test]
+    fn chunked_trailers_allow_valid_lines_and_cap_total_budget() {
+        let long_val = "x".repeat(512);
+        let valid_payload = format!("2\r\nhi\r\n0\r\nX-Large-Trailer: {long_val}\r\n\r\n");
+        let mut valid_reader = BufReader::new(valid_payload.as_bytes());
+        let body = read_chunked_body(&mut valid_reader).unwrap();
+        assert_eq!(body, b"hi");
+
+        let mut oversized = String::from("2\r\nhi\r\n0\r\n");
+        let trailer_line = format!("X-Pad: {}\r\n", "y".repeat(1000));
+        for _ in 0..80 {
+            oversized.push_str(&trailer_line);
+        }
+        oversized.push_str("\r\n");
+        let mut bad_reader = BufReader::new(oversized.as_bytes());
+        let err = read_chunked_body(&mut bad_reader).unwrap_err();
+        assert!(matches!(err, TransportError::Protocol(_)));
     }
 }

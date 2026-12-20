@@ -3,10 +3,12 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::{bar, border};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, Tabs, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
+};
 use ratatui::{Frame, Terminal};
 
-use crate::client::api::{RouterStatus, ServerStatus, SlotInfo};
+use crate::client::api::{RouterModelSlot, RouterStatus, ServerStatus, SlotInfo};
 use crate::client::prom::{RouterCounters, ServerCounters};
 use crate::hardware::macrdna::DaemonTelemetry;
 use crate::hardware::uma::UmaStats;
@@ -697,7 +699,7 @@ fn render_router_overview_mid(frame: &mut Frame, area: Rect, state: &AppState, t
         let prefix = if is_sel { "> " } else { "  " };
         let state_style = match m.state.as_str() {
             "ready" => theme.ok_style(),
-            "loading" => theme.warn_style(),
+            "loading" | "unloading" => theme.warn_style(),
             "failed" => theme.err_style(),
             _ => theme.muted_style(),
         };
@@ -754,7 +756,13 @@ fn render_router_overview_mid(frame: &mut Frame, area: Rect, state: &AppState, t
     let table = Table::new(table_rows, widths)
         .header(header)
         .block(theme.block(&title));
-    frame.render_widget(table, split[0]);
+    let selected = if status.models.is_empty() {
+        None
+    } else {
+        Some((*selected_idx).min(status.models.len() - 1))
+    };
+    let mut table_state = TableState::default().with_selected(selected);
+    frame.render_stateful_widget(table, split[0], &mut table_state);
 
     if split[1].height > 0 {
         let sel_title = status
@@ -762,25 +770,10 @@ fn render_router_overview_mid(frame: &mut Frame, area: Rect, state: &AppState, t
             .get(*selected_idx)
             .map(|m| format!("Selected: {}", m.id))
             .unwrap_or_else(|| "Selected Model".to_string());
-        let sel_lines = if *child_not_loaded {
-            vec![Line::from(Span::styled(
-                "Model is unloaded. Press [l] to cold-load it into the pool.",
-                theme.muted_style(),
-            ))]
-        } else if let Some(child) = selected_child_status {
+        let sel_lines = if let Some(child) = selected_child_status {
             child_summary_lines(child, theme)
         } else if let Some(m) = status.models.get(*selected_idx) {
-            if let Some(ref err) = m.last_error {
-                vec![Line::from(Span::styled(
-                    format!("Last error: {err}"),
-                    theme.err_style(),
-                ))]
-            } else {
-                vec![Line::from(Span::styled(
-                    format!("State: {} (awaiting child telemetry)", m.state),
-                    theme.muted_style(),
-                ))]
-            }
+            router_model_unavailable_lines(m, *child_not_loaded, false, theme)
         } else {
             vec![Line::from("No models configured in router")]
         };
@@ -789,6 +782,105 @@ fn render_router_overview_mid(frame: &mut Frame, area: Rect, state: &AppState, t
             .wrap(Wrap { trim: true });
         frame.render_widget(p, split[1]);
     }
+}
+
+fn router_model_unavailable_lines(
+    m: &RouterModelSlot,
+    child_not_loaded: bool,
+    for_slots_tab: bool,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let state_lower = m.state.to_ascii_lowercase();
+    let has_err = m.last_error.as_deref().is_some_and(|e| !e.is_empty());
+
+    if child_not_loaded || state_lower == "unloaded" {
+        if for_slots_tab {
+            lines.push(Line::from(Span::styled(
+                format!("Model '{}' is currently Unloaded.", m.id),
+                theme.warn_style(),
+            )));
+            if let Some(ref err) = m.last_error.as_deref().filter(|e| !e.is_empty()) {
+                lines.push(Line::from(Span::styled(
+                    format!("Last error: {err}"),
+                    theme.err_style(),
+                )));
+            }
+            lines.push(Line::from(
+                "Press [l] to load it, or [j]/[k] on Tab 1 to select a Ready model.",
+            ));
+        } else {
+            if let Some(ref err) = m.last_error.as_deref().filter(|e| !e.is_empty()) {
+                lines.push(Line::from(Span::styled(
+                    format!("Last error: {err}"),
+                    theme.err_style(),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Model is unloaded. Press [l] to cold-load it into the pool.",
+                theme.muted_style(),
+            )));
+        }
+        return lines;
+    }
+
+    if state_lower == "loading" {
+        if for_slots_tab {
+            lines.push(Line::from(Span::styled(
+                format!("Model '{}' is Loading...", m.id),
+                theme.warn_style(),
+            )));
+            lines.push(Line::from(
+                "Slots and KV pool telemetry will appear once the model is ready.",
+            ));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Loading... (cold-loading model into pool)",
+                theme.warn_style(),
+            )));
+        }
+    } else if state_lower == "unloading" {
+        if for_slots_tab {
+            lines.push(Line::from(Span::styled(
+                format!("Model '{}' is Unloading...", m.id),
+                theme.warn_style(),
+            )));
+            lines.push(Line::from("Engine is draining and releasing model memory."));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Unloading... (draining and releasing model)",
+                theme.warn_style(),
+            )));
+        }
+    } else if has_err {
+        if for_slots_tab {
+            lines.push(Line::from(Span::styled(
+                format!("Model '{}' state: {}", m.id, m.state),
+                theme.err_style(),
+            )));
+        }
+    } else if for_slots_tab {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Model '{}' is {} (awaiting child telemetry).",
+                m.id, m.state
+            ),
+            theme.muted_style(),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("State: {} (awaiting child telemetry)", m.state),
+            theme.muted_style(),
+        )));
+    }
+
+    if let Some(ref err) = m.last_error.as_deref().filter(|e| !e.is_empty()) {
+        lines.push(Line::from(Span::styled(
+            format!("Last error: {err}"),
+            theme.err_style(),
+        )));
+    }
+    lines
 }
 
 fn child_summary_lines(srv: &ServerStatus, theme: Theme) -> Vec<Line<'static>> {
@@ -972,41 +1064,53 @@ fn render_throughput_footer(frame: &mut Frame, area: Rect, state: &AppState, the
 }
 
 fn render_slots_tab(frame: &mut Frame, area: Rect, state: &AppState, theme: Theme) {
-    let (srv, slots, unloaded_model): (Option<&ServerStatus>, &[SlotInfo], Option<&str>) =
-        match &state.mode {
-            ModeState::Server { status, slots, .. } => (Some(status), slots.as_slice(), None),
-            ModeState::Router {
-                status,
-                selected_idx,
-                selected_child_status,
-                selected_child_slots,
-                child_not_loaded,
-                ..
-            } => {
-                let model_id = status.models.get(*selected_idx).map(|m| m.id.as_str());
+    let (srv, slots, router_unavailable): (
+        Option<&ServerStatus>,
+        &[SlotInfo],
+        Option<(&RouterModelSlot, bool)>,
+    ) = match &state.mode {
+        ModeState::Server { status, slots, .. } => (Some(status), slots.as_slice(), None),
+        ModeState::Router {
+            status,
+            selected_idx,
+            selected_child_status,
+            selected_child_slots,
+            child_not_loaded,
+            ..
+        } => {
+            if let Some(child) = selected_child_status.as_deref() {
                 if *child_not_loaded {
-                    (None, &[], model_id)
+                    (
+                        None,
+                        &[],
+                        status.models.get(*selected_idx).map(|m| (m, true)),
+                    )
                 } else {
                     (
-                        selected_child_status.as_deref(),
+                        Some(child),
                         selected_child_slots.as_deref().unwrap_or(&[]),
                         None,
                     )
                 }
+            } else {
+                (
+                    None,
+                    &[],
+                    status
+                        .models
+                        .get(*selected_idx)
+                        .map(|m| (m, *child_not_loaded)),
+                )
             }
-            ModeState::None => (None, &[], None),
-        };
+        }
+        ModeState::None => (None, &[], None),
+    };
 
-    if let Some(model_id) = unloaded_model {
-        let p = Paragraph::new(vec![
-            Line::from(Span::styled(
-                format!("Model '{model_id}' is currently Unloaded."),
-                theme.warn_style(),
-            )),
-            Line::from("Press [l] to load it, or [j]/[k] on Tab 1 to select a Ready model."),
-        ])
-        .block(theme.block("Slots & KV"))
-        .wrap(Wrap { trim: true });
+    if let Some((model, child_not_loaded)) = router_unavailable {
+        let lines = router_model_unavailable_lines(model, child_not_loaded, true, theme);
+        let p = Paragraph::new(lines)
+            .block(theme.block("Slots & KV"))
+            .wrap(Wrap { trim: true });
         frame.render_widget(p, area);
         return;
     }
@@ -1783,6 +1887,7 @@ mod tests {
                     evictions_total: 1,
                     ..RouterCounters::default()
                 },
+                polled_model_id: Some("qwen3-32b-q4".to_string()),
                 selected_child_status: Some(Box::new(sample_server_status("qwen3-32b-q4"))),
                 selected_child_metrics: Some(ServerCounters::default()),
                 selected_child_slots: Some(vec![SlotInfo {
@@ -1976,5 +2081,122 @@ mod tests {
             text.is_ascii(),
             "expected strict ASCII output, got:\n{text}"
         );
+    }
+
+    #[test]
+    fn router_models_table_scrolls_to_selected_row_at_80x24() {
+        let mut st = AppState::new(
+            "http://127.0.0.1:8080".to_string(),
+            "/tmp/macrdnad.sock".to_string(),
+            true,
+            ActiveTab::Overview,
+            1000,
+            Some("model-09".to_string()),
+            false,
+        );
+        let models: Vec<RouterModelSlot> = (0..10)
+            .map(|i| RouterModelSlot {
+                id: format!("model-{i:02}"),
+                state: if i == 0 || i == 9 {
+                    "ready".to_string()
+                } else {
+                    "unloaded".to_string()
+                },
+                ..RouterModelSlot::default()
+            })
+            .collect();
+        let rs = RouterStatus {
+            status: "ok".to_string(),
+            mode: "router".to_string(),
+            auto_policy: "lru".to_string(),
+            hardware: RouterHardware::default(),
+            models,
+            ..RouterStatus::default()
+        };
+        st.apply_poll_update(
+            PollPayload::ConnectedRouter {
+                status: Box::new(rs),
+                router_metrics: RouterCounters::default(),
+                polled_model_id: Some("model-09".to_string()),
+                selected_child_status: Some(Box::new(sample_server_status("model-09"))),
+                selected_child_metrics: Some(ServerCounters::default()),
+                selected_child_slots: Some(Vec::new()),
+                child_not_loaded: false,
+                rates: ThroughputRates::default(),
+                hardware: LocalHardware::default(),
+            },
+            Instant::now(),
+        );
+
+        let text = render_once_text(&st, &RenderOpts::default(), 80, 24);
+        assert!(
+            text.contains("> model-09"),
+            "expected scrolled table to display selected row model-09:\n{text}"
+        );
+    }
+
+    #[test]
+    fn renders_loading_unloading_and_last_error_in_overview_and_slots() {
+        let mut st = AppState::new(
+            "http://127.0.0.1:8080".to_string(),
+            "/tmp/macrdnad.sock".to_string(),
+            true,
+            ActiveTab::Overview,
+            1000,
+            None,
+            false,
+        );
+        let rs = RouterStatus {
+            status: "ok".to_string(),
+            mode: "router".to_string(),
+            auto_policy: "lru".to_string(),
+            hardware: RouterHardware::default(),
+            models: vec![
+                RouterModelSlot {
+                    id: "loading-model".to_string(),
+                    state: "loading".to_string(),
+                    ..RouterModelSlot::default()
+                },
+                RouterModelSlot {
+                    id: "failed-model".to_string(),
+                    state: "unloaded".to_string(),
+                    last_error: Some("insufficient Metal memory".to_string()),
+                    ..RouterModelSlot::default()
+                },
+            ],
+            ..RouterStatus::default()
+        };
+        st.apply_poll_update(
+            PollPayload::ConnectedRouter {
+                status: Box::new(rs),
+                router_metrics: RouterCounters::default(),
+                polled_model_id: Some("loading-model".to_string()),
+                selected_child_status: None,
+                selected_child_metrics: None,
+                selected_child_slots: None,
+                child_not_loaded: false,
+                rates: ThroughputRates::default(),
+                hardware: LocalHardware::default(),
+            },
+            Instant::now(),
+        );
+
+        let ov_loading = render_once_text(&st, &RenderOpts::default(), 100, 30);
+        assert!(ov_loading.contains("Loading..."));
+        st.active_tab = ActiveTab::Slots;
+        let sl_loading = render_once_text(&st, &RenderOpts::default(), 100, 30);
+        assert!(sl_loading.contains("is Loading..."));
+
+        // Move to failed/unloaded model with last_error.
+        st.active_tab = ActiveTab::Overview;
+        st.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('j'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let ov_err = render_once_text(&st, &RenderOpts::default(), 100, 30);
+        assert!(ov_err.contains("Last error: insufficient Metal memory"));
+        st.active_tab = ActiveTab::Slots;
+        let sl_err = render_once_text(&st, &RenderOpts::default(), 100, 30);
+        assert!(sl_err.contains("Last error: insufficient Metal memory"));
     }
 }
