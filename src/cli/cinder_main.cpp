@@ -76,6 +76,8 @@ void print_usage()
 	            "--no-pull or CINDER_NO_AUTO_PULL=1)\n"
 	            "\n"
 	            "Services & Diagnostics:\n"
+	            "  top     [options...]          Live terminal monitor for Metal/R9700 "
+	            "hardware, models, and slots\n"
 	            "  calibrate [MODEL|show|reset]  Auto-tune Metal, R9700, TB5, and model "
 	            "settings for this host\n"
 	            "  doctor  [--json]              Verify host, Cinder prefix, macrdna SDK, and "
@@ -301,6 +303,23 @@ int cmd_engine_passthrough(const InstallPaths &paths,
 	return exec_binary(find_libexec_binary(paths, bin_name), args);
 }
 
+int cmd_top(const InstallPaths &paths, const std::vector<std::string> &sub_args)
+{
+	const std::string bin = find_libexec_binary(paths, "cinder-tui");
+	if (::access(bin.c_str(), X_OK) != 0) {
+		std::fprintf(
+			stderr,
+			"cinder: 'cinder-tui' binary not found at %s; build it with 'make tui'\n",
+			bin.c_str());
+		return 1;
+	}
+	std::vector<std::string> args;
+	args.reserve(sub_args.size() + 1u);
+	args.push_back("top");
+	args.insert(args.end(), sub_args.begin(), sub_args.end());
+	return exec_binary(bin, args);
+}
+
 const char *moved_to_macrdna_subcmd(const std::string &cmd)
 {
 	if (cmd == "daemon")  return "daemon";
@@ -372,6 +391,8 @@ int main(int argc, char **argv)
 		return cmd_merge(paths, sub_args);
 	if (cmd == "quantize")
 		return cmd_quantize(paths, sub_args);
+	if (cmd == "top")
+		return cmd_top(paths, sub_args);
 	if (cmd == "calibrate")
 		return run_calibrate_command(paths, sub_args);
 	if (cmd == "doctor")

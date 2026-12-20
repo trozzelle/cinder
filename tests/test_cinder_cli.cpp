@@ -408,6 +408,28 @@ void test_stable_service_paths()
 	std::printf("  [PASS] Homebrew Cellar -> opt/ stable service path rewrite\n");
 }
 
+void test_top_libexec_resolution()
+{
+	const std::string tmp = make_temp_dir("top");
+	assert(::mkdir((tmp + "/bin").c_str(), 0755) == 0);
+	assert(::mkdir((tmp + "/libexec").c_str(), 0755) == 0);
+	assert(::mkdir((tmp + "/libexec/cinder").c_str(), 0755) == 0);
+
+	InstallPaths installed = resolve_install_paths_from_exe(tmp + "/bin/cinder");
+	assert(installed.mode == LayoutMode::Installed);
+	assert(find_libexec_binary(installed, "cinder-tui") == tmp + "/libexec/cinder/cinder-tui");
+
+	const std::string repo = make_temp_dir("top-repo");
+	assert(::mkdir((repo + "/build").c_str(), 0755) == 0);
+	InstallPaths repo_paths = resolve_install_paths_from_exe(repo + "/build/cinder");
+	assert(repo_paths.mode == LayoutMode::InTree);
+	assert(find_libexec_binary(repo_paths, "cinder-tui") == repo + "/build/cinder-tui");
+
+	rm_rf(tmp);
+	rm_rf(repo);
+	std::printf("  [PASS] cinder top libexec/build binary resolution\n");
+}
+
 } /* namespace */
 
 int main()
@@ -417,6 +439,7 @@ int main()
 	test_daemon_check_modes_and_json_probe();
 	test_doctor_checks();
 	test_stable_service_paths();
+	test_top_libexec_resolution();
 	std::printf("=== ALL test_cinder_cli PASSED ===\n");
 	return 0;
 }
