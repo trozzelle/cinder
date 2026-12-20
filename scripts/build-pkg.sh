@@ -225,6 +225,7 @@ fi
 [[ -x "$STAGE_SRC/bin/cinder" ]] || die "staged input is missing executable bin/cinder: $STAGE_SRC"
 [[ -x "$STAGE_SRC/libexec/cinder/cinder-infer" ]] || die "staged input is missing executable libexec/cinder/cinder-infer: $STAGE_SRC"
 [[ -x "$STAGE_SRC/libexec/cinder/cinder-serve" ]] || die "staged input is missing executable libexec/cinder/cinder-serve: $STAGE_SRC"
+[[ -x "$STAGE_SRC/libexec/cinder/cinder-tui" ]] || die "staged input is missing executable libexec/cinder/cinder-tui: $STAGE_SRC"
 
 step "Staging /opt/cinder and /etc/paths.d/cinder payload"
 PAYLOAD_ROOT="$WORK_TMP/payload"
