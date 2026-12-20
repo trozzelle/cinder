@@ -3056,6 +3056,54 @@ void test_cuda_and_multi_egpu_pool()
 		pool.shutdown_all();
 	}
 
+	/* 7b. Sidecar HIP vision reservation on a hip:1-only host books onto hip:1 (not phantom hip:0). */
+	{
+		FakeCluster fc;
+		fc.hw = HardwareProfile{};
+		fc.hw.host_ram_bytes = 64ull * kGiB;
+		fc.hw.metal_working_set_bytes = 48ull * kGiB;
+		fc.hw.external_gpus = {make_egpu("hip:1", GpuChoice::Hip, 1u, 32ull * kGiB)};
+		ModelFootprint vfp = make_footprint(4ull * kGiB);
+		vfp.has_vision = true;
+		vfp.vision_bytes = 2ull * kGiB;
+		fc.footprints["/m/vlm.gguf"] = vfp;
+
+		RouterConfig cfg;
+		cfg.auto_policy = AutoPolicy::HipFirst;
+		RouterDeviceConfig d1;
+		d1.id = "hip:1";
+		d1.kind = GpuChoice::Hip;
+		d1.enabled = true;
+		cfg.devices = {d1};
+		RouterModelConfig m;
+		m.id = "vlm";
+		m.model = "/m/vlm.gguf";
+		m.model_path = "/m/vlm.gguf";
+		m.mode_auto = false;
+		m.mode = FitExecMode::SingleMetal;
+		m.vision_gpu = "hip";
+		m.context_len = 4096u;
+		cfg.models = {m};
+
+		DevicePoolManager pool(fc.ops());
+		std::string err;
+		CHECK(pool.init(cfg, &err) == 0);
+		AcquireResult r = pool.acquire("vlm", 1000u);
+		CHECK(r.ok() && r.plan.hip_bytes == 2ull * kGiB);
+		const PoolStatusSnapshot st = pool.snapshot();
+		bool saw_hip1 = false;
+		for (const auto &d : st.devices) {
+			CHECK(d.id != "hip:0");
+			if (d.id == "hip:1") {
+				saw_hip1 = true;
+				CHECK(d.reserved_bytes == 2ull * kGiB);
+			}
+		}
+		CHECK(saw_hip1);
+		r.lease.release();
+		pool.shutdown_all();
+	}
+
 	/* 8. resolve_child_cuda_visible_devices maps logical index through parent list. */
 	CHECK_STR(resolve_child_cuda_visible_devices(0u, nullptr), "0");
 	CHECK_STR(resolve_child_cuda_visible_devices(1u, ""), "1");

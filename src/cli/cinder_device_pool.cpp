@@ -528,13 +528,34 @@ RouterCalibratedFitHints resolve_router_calibrated_hints(const RouterConfig &cfg
 	return out;
 }
 
-std::map<std::string, uint64_t> plan_reserved_by_device(const FitPlan &plan)
+std::string resolve_default_external_device_id(const HardwareProfile &hw, GpuChoice kind,
+                                               const std::string &preferred_dev)
+{
+	const char *prefix = (kind == GpuChoice::Cuda) ? "cuda:" : "hip:";
+	if (!preferred_dev.empty() && preferred_dev.rfind(prefix, 0u) == 0u)
+		return preferred_dev;
+	for (const auto &g : hw.external_gpus) {
+		if (g.kind == kind && g.online && !g.id.empty())
+			return g.id;
+	}
+	for (const auto &g : hw.external_gpus) {
+		if (g.kind == kind && !g.id.empty())
+			return g.id;
+	}
+	return (kind == GpuChoice::Cuda) ? "cuda:0" : "hip:0";
+}
+
+std::map<std::string, uint64_t> plan_reserved_by_device(const FitPlan &plan,
+                                                        const HardwareProfile *hw = nullptr,
+                                                        const std::string &preferred_dev = {})
 {
 	std::map<std::string, uint64_t> out;
 	if (plan.metal_bytes > 0u)
 		out["metal"] += plan.metal_bytes;
 	if (plan.hip_bytes > 0u) {
-		std::string hid = "hip:0";
+		std::string hid =
+			hw ? resolve_default_external_device_id(*hw, GpuChoice::Hip, preferred_dev)
+			   : std::string("hip:0");
 		if (plan.first_gpu == GpuChoice::Hip && !plan.first_device_id.empty())
 			hid = plan.first_device_id;
 		else if (plan.second_gpu == GpuChoice::Hip && !plan.second_device_id.empty())
@@ -542,7 +563,9 @@ std::map<std::string, uint64_t> plan_reserved_by_device(const FitPlan &plan)
 		out[hid] += plan.hip_bytes;
 	}
 	if (plan.cuda_bytes > 0u) {
-		std::string cid = "cuda:0";
+		std::string cid =
+			hw ? resolve_default_external_device_id(*hw, GpuChoice::Cuda, preferred_dev)
+			   : std::string("cuda:0");
 		if (plan.first_gpu == GpuChoice::Cuda && !plan.first_device_id.empty())
 			cid = plan.first_device_id;
 		else if (plan.second_gpu == GpuChoice::Cuda && !plan.second_device_id.empty())
@@ -605,23 +628,6 @@ void filter_hardware_for_device_configs(HardwareProfile &hw,
 	hw.cuda_vram_free_bytes = 0u;
 	if (!hw.external_gpus.empty())
 		normalize_hardware_profile(hw);
-}
-
-std::string resolve_default_external_device_id(const HardwareProfile &hw, GpuChoice kind,
-                                               const std::string &preferred_dev)
-{
-	const char *prefix = (kind == GpuChoice::Cuda) ? "cuda:" : "hip:";
-	if (!preferred_dev.empty() && preferred_dev.rfind(prefix, 0u) == 0u)
-		return preferred_dev;
-	for (const auto &g : hw.external_gpus) {
-		if (g.kind == kind && g.online && !g.id.empty())
-			return g.id;
-	}
-	for (const auto &g : hw.external_gpus) {
-		if (g.kind == kind && !g.id.empty())
-			return g.id;
-	}
-	return (kind == GpuChoice::Cuda) ? "cuda:0" : "hip:0";
 }
 
 std::optional<double> device_vram_budget_gb(const std::vector<RouterDeviceConfig> &device_configs,
@@ -1137,9 +1143,9 @@ struct DevicePoolManager::Slot {
 	std::string       last_error;
 	std::string failed_over_from_device;
 
-	void set_reservations(const FitPlan &p)
+	void set_reservations(const FitPlan &p, const HardwareProfile &hw)
 	{
-		reserved_bytes = plan_reserved_by_device(p);
+		reserved_bytes = plan_reserved_by_device(p, &hw, cfg.device);
 		metal_reserved = map_get_u64(reserved_bytes, "metal");
 		hip_reserved = map_sum_prefix_u64(reserved_bytes, "hip:");
 		cuda_reserved = map_sum_prefix_u64(reserved_bytes, "cuda:");
@@ -1332,7 +1338,7 @@ FitPlan DevicePoolManager::plan_slot_locked(const Slot &slot) const
 			fallback = p;
 			have_fallback = true;
 		}
-		const auto res = plan_reserved_by_device(p);
+		const auto res = plan_reserved_by_device(p, &hw_, cand.id);
 		bool fits_free = true;
 		for (const auto &rkv : res) {
 			const uint64_t b = plan_budget_for_device(p, rkv.first);
@@ -1669,7 +1675,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			                             cmatch, auto_cap);
 		}
 		if (plan.fits) {
-			const auto res = plan_reserved_by_device(plan);
+			const auto res = plan_reserved_by_device(plan, &hw_norm, m->device);
 			for (const auto &kv : res)
 				locked_by_dev[kv.first] += kv.second;
 			placed.push_back({m->id, res});
@@ -1683,7 +1689,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
-		const auto alone_res = plan_reserved_by_device(alone);
+		const auto alone_res = plan_reserved_by_device(alone, &hw_norm, m->device);
 		std::vector<std::string> overflow;
 		for (const auto &kv : alone_res) {
 			const uint64_t b = plan_budget_for_device(alone, kv.first);
@@ -1997,7 +2003,7 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		std::map<std::string, uint64_t> used_by_dev;
 		uint32_t loaded = 0u;
 		used_by_device_locked(used_by_dev, loaded);
-		const auto plan_res = plan_reserved_by_device(plan);
+		const auto plan_res = plan_reserved_by_device(plan, &hw_, s->cfg.device);
 		std::map<std::string, uint64_t> rem_by_dev;
 		for (const auto &kv : plan_res) {
 			const uint64_t budget = plan_budget_for_device(plan, kv.first);
@@ -2122,7 +2128,7 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		evictions_total_ += victims.size();
 		s->gen              = ++next_lease_gen_;
 		s->state            = SlotState::Loading;
-		s->set_reservations(plan);
+		s->set_reservations(plan, hw_);
 		s->active           = 1u;
 		s->pid              = 0;
 		s->port             = 0u;
@@ -3624,6 +3630,18 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 		};
 		match_dev(plan.first_device_id);
 		match_dev(plan.second_device_id);
+		if (hip_sock_override.empty() && plan.hip_bytes > 0u) {
+			match_dev(m.device);
+			if (hip_sock_override.empty()) {
+				for (const auto &dc : st.devices) {
+					if (dc.enabled && dc.kind == GpuChoice::Hip &&
+					    !dc.socket.empty()) {
+						hip_sock_override = dc.socket;
+						break;
+					}
+				}
+			}
+		}
 		apply_device_vram_budgets_to_model(eff_model, plan, HardwareProfile{}, st.devices);
 	}
 	std::vector<std::string> argv_s{bin};
