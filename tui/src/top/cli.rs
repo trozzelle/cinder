@@ -5,7 +5,7 @@ use crate::hardware::macrdna::resolve_socket_path;
 
 use super::state::ActiveTab;
 
-pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080";
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:18080";
 pub const DEFAULT_INTERVAL_MS: u64 = 1000;
 pub const MIN_INTERVAL_MS: u64 = 200;
 pub const MAX_INTERVAL_MS: u64 = 60_000;
@@ -52,7 +52,7 @@ USAGE:
 OPTIONS:
   --url <URL>               Target server or router URL
                             (http://host:port, unix:/path, http+unix://...)
-                            [env: CINDER_BASE_URL, default: http://127.0.0.1:8080]
+                            [env: CINDER_BASE_URL, CINDER_URL, default: http://127.0.0.1:18080]
   --api-key <KEY>           Bearer token for authenticated listeners [env: CINDER_API_KEY]
   --socket <PATH>           macrdnad Unix socket path
                             [env: MACRDNA_SOCKET, CINDER_SOCKET, default: /tmp/macrdnad.sock]
@@ -99,6 +99,7 @@ pub fn parse_top_args(args: &[String], env: &dyn EnvLookup) -> Result<TopCliActi
     let mut url_raw = env
         .get("CINDER_BASE_URL")
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| env.get("CINDER_URL").filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
     let mut api_key = env.get("CINDER_API_KEY").filter(|s| !s.is_empty());
     let mut socket_override: Option<String> = None;
@@ -228,9 +229,20 @@ mod tests {
             opts.endpoint,
             Endpoint::Tcp {
                 host: "127.0.0.1".to_string(),
-                port: 8080,
+                port: 18080,
                 base_path: String::new(),
             }
+        );
+
+        let mut legacy_env = HashMap::new();
+        legacy_env.insert("CINDER_URL", "http://127.0.0.1:19000");
+        let TopCliAction::Run(opts_legacy) = parse_top_args(&[], &MapEnv(legacy_env)).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            opts_legacy.endpoint.display_label(),
+            "http://127.0.0.1:19000"
         );
         assert_eq!(opts.interval_ms, 1000);
         assert_eq!(opts.initial_tab, ActiveTab::Overview);

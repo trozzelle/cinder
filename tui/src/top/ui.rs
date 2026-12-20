@@ -429,26 +429,32 @@ fn render_hardware_pair(frame: &mut Frame, area: Rect, state: &AppState, theme: 
     render_r9700_card(frame, cols[1], state, theme);
 }
 
+fn fit_bar_width(inner_width: u16, label: &str) -> usize {
+    let used = label.chars().count().saturating_add(2);
+    (inner_width as usize).saturating_sub(used).clamp(4, 20)
+}
+
 fn render_uma_card(frame: &mut Frame, area: Rect, state: &AppState, theme: Theme) {
     let block = theme.block("Apple Silicon UMA");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let bar_w = inner.width.saturating_sub(14).clamp(8, 24) as usize;
     let mut lines = Vec::new();
     if let Some(ref uma) = state.hardware.uma {
         let pct = uma.used_pct();
+        let label = format!(
+            " {:>4.1}% ({}/{})",
+            pct,
+            fmt_bytes(uma.used_bytes),
+            fmt_bytes(uma.total_bytes)
+        );
+        let bar_w = fit_bar_width(inner.width, &label);
         lines.push(Line::from(vec![
             Span::styled(ascii_bar(pct, bar_w, theme.ascii), theme.gauge_style(pct)),
-            Span::raw(format!(
-                " {:>5.1}% ({}/{})",
-                pct,
-                fmt_bytes(uma.used_bytes),
-                fmt_bytes(uma.total_bytes)
-            )),
+            Span::raw(label),
         ]));
         lines.push(Line::from(format!(
-            "W {} A {} Lim {}",
+            "W {}  A {}  Lim {}",
             fmt_bytes(uma.wired_bytes),
             fmt_bytes(uma.active_bytes),
             fmt_bytes(uma.metal_wired_limit_bytes)
@@ -460,16 +466,18 @@ fn render_uma_card(frame: &mut Frame, area: Rect, state: &AppState, theme: Theme
         } else {
             0.0
         };
+        let label = format!(
+            " Metal {}/{}",
+            fmt_bytes(hw.metal_reserved_bytes),
+            fmt_bytes(hw.metal_budget_bytes)
+        );
+        let bar_w = fit_bar_width(inner.width, &label);
         lines.push(Line::from(vec![
             Span::styled(ascii_bar(pct, bar_w, theme.ascii), theme.gauge_style(pct)),
-            Span::raw(format!(
-                " Metal {}/{}",
-                fmt_bytes(hw.metal_reserved_bytes),
-                fmt_bytes(hw.metal_budget_bytes)
-            )),
+            Span::raw(label),
         ]));
         lines.push(Line::from(format!(
-            "Host RAM {}  Pinned Metal {}",
+            "Host RAM {}  Pin {}",
             fmt_bytes(hw.host_ram_bytes),
             fmt_bytes(hw.pinned_metal_bytes)
         )));
@@ -488,7 +496,7 @@ fn render_uma_card(frame: &mut Frame, area: Rect, state: &AppState, theme: Theme
     if let ModeState::Router { status, .. } = &state.mode {
         let hw = &status.hardware;
         lines.push(Line::from(format!(
-            "Pool Metal: {}/{} (pinned {})",
+            "Pool Metal: {}/{} (pin {})",
             fmt_bytes(hw.metal_reserved_bytes),
             fmt_bytes(hw.metal_budget_bytes),
             fmt_bytes(hw.pinned_metal_bytes)
@@ -499,11 +507,15 @@ fn render_uma_card(frame: &mut Frame, area: Rect, state: &AppState, theme: Theme
 }
 
 fn render_r9700_card(frame: &mut Frame, area: Rect, state: &AppState, theme: Theme) {
-    let block = theme.block("AMD R9700 eGPU (macrdnad)");
+    let title = match state.effective_daemon() {
+        Some(d) if !d.gfx_target.is_empty() => format!("AMD R9700 eGPU ({})", d.gfx_target),
+        Some(_) => "AMD R9700 eGPU (gfx1201)".to_string(),
+        None => "AMD R9700 eGPU (macrdnad)".to_string(),
+    };
+    let block = theme.block(&title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let bar_w = inner.width.saturating_sub(14).clamp(8, 24) as usize;
     let mut lines = Vec::new();
     if let Some(daemon) = state.effective_daemon() {
         let (vram_str, pct) = match (daemon.vram_used_bytes, daemon.vram_total_bytes) {
@@ -517,9 +529,11 @@ fn render_r9700_card(frame: &mut Frame, area: Rect, state: &AppState, theme: The
             .gpu_temp_c
             .map(|t| format!("{t:.1}{}", theme.deg()))
             .unwrap_or_else(|| "temp n/a".to_string());
+        let label = format!(" {vram_str}  {temp_str}");
+        let bar_w = fit_bar_width(inner.width, &label);
         lines.push(Line::from(vec![
             Span::styled(ascii_bar(pct, bar_w, theme.ascii), theme.gauge_style(pct)),
-            Span::raw(format!(" {vram_str}  {temp_str}")),
+            Span::raw(label),
         ]));
         let dart_pct = if daemon.dart_pool_bytes > 0 {
             (daemon.dart_used_bytes as f64 / daemon.dart_pool_bytes as f64) * 100.0
@@ -527,20 +541,11 @@ fn render_r9700_card(frame: &mut Frame, area: Rect, state: &AppState, theme: The
             0.0
         };
         lines.push(Line::from(format!(
-            "{} ({})  DART {}/{} ({:.0}%)",
-            if daemon.product_name.is_empty() {
-                "R9700"
-            } else {
-                &daemon.product_name
-            },
-            if daemon.gfx_target.is_empty() {
-                "gfx1201"
-            } else {
-                &daemon.gfx_target
-            },
+            "DART {}/{} ({:.0}%)  Clients {}",
             fmt_bytes(daemon.dart_used_bytes),
             fmt_bytes(daemon.dart_pool_bytes),
-            dart_pct
+            dart_pct,
+            daemon.active_clients
         )));
     } else if let ModeState::Router { status, .. } = &state.mode {
         let hw = &status.hardware;
@@ -550,13 +555,15 @@ fn render_r9700_card(frame: &mut Frame, area: Rect, state: &AppState, theme: The
             } else {
                 0.0
             };
+            let label = format!(
+                " HIP {}/{}",
+                fmt_bytes(hw.hip_reserved_bytes),
+                fmt_bytes(hw.hip_budget_bytes)
+            );
+            let bar_w = fit_bar_width(inner.width, &label);
             lines.push(Line::from(vec![
                 Span::styled(ascii_bar(pct, bar_w, theme.ascii), theme.gauge_style(pct)),
-                Span::raw(format!(
-                    " HIP {}/{}",
-                    fmt_bytes(hw.hip_reserved_bytes),
-                    fmt_bytes(hw.hip_budget_bytes)
-                )),
+                Span::raw(label),
             ]));
         } else {
             lines.push(Line::from(Span::styled(
@@ -575,7 +582,7 @@ fn render_r9700_card(frame: &mut Frame, area: Rect, state: &AppState, theme: The
         let hw = &status.hardware;
         if hw.hip_available {
             lines.push(Line::from(format!(
-                "Pool HIP: {}/{} (pinned {})",
+                "Pool HIP: {}/{} (pin {})",
                 fmt_bytes(hw.hip_reserved_bytes),
                 fmt_bytes(hw.hip_budget_bytes),
                 fmt_bytes(hw.pinned_hip_bytes)
