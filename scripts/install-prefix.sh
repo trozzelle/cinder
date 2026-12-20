@@ -5,7 +5,7 @@
 #
 # Layout under <prefix>:
 #   bin/cinder
-#   libexec/cinder/{cinder-infer,cinder-serve,cinder_dock_agent.py}
+#   libexec/cinder/{cinder-infer,cinder-serve,cinder-tui,cinder_dock_agent.py}
 #   lib/libmacrdna_metal.dylib  (local symlink only when macrdna lives outside
 #                                /opt/homebrew/opt/macrdna/libexec and /opt/macrdna)
 #   share/cinder/{VERSION,install.json,licenses/,metal_ops.metallib,metal4_ops.metallib,r9700_ops.hsaco}
@@ -140,6 +140,12 @@ if (( ! STAGE_EXISTING )); then
     CINDER_VERSION="$VERSION" \
     MACOS_MIN_VERSION="$MACOS_MIN_VERSION" \
     MACRDNA_PREFIX="$MACRDNA_PREFIX"
+  if ! command -v cargo >/dev/null 2>&1 && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+  command -v cargo >/dev/null 2>&1 || die "Rust cargo toolchain not found; install Rust (rustup) to build cinder-tui"
+  step "Building cinder-tui (cinder top)"
+  MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION" make -C "$ROOT" tui
   if (( WITH_HIP )); then
     step "Compiling R9700 gfx1201 HIP kernels via macrdna-hipcc"
     make -C "$ROOT" engine-hsaco \
@@ -206,6 +212,7 @@ if [[ -x "$ROOT/build/cinder-serve" ]]; then
   stage_exec core "$ROOT/build/cinder-serve" "libexec/cinder/cinder-serve"
   rewrite_engine_rpaths "$PREFIX/libexec/cinder/cinder-serve"
 fi
+stage_exec core "$ROOT/build/cinder-tui" "libexec/cinder/cinder-tui"
 if [[ -f "$ROOT/tools/cinder_dock_agent.py" ]]; then
   stage_exec core "$ROOT/tools/cinder_dock_agent.py" "libexec/cinder/cinder_dock_agent.py"
 fi
@@ -263,7 +270,8 @@ step "Verifying Mach-O relocatability and deployment target (macOS ${MACOS_MIN_V
 for bin in \
   "$PREFIX/bin/cinder" \
   "$PREFIX/libexec/cinder/cinder-infer" \
-  "$PREFIX/libexec/cinder/cinder-serve"; do
+  "$PREFIX/libexec/cinder/cinder-serve" \
+  "$PREFIX/libexec/cinder/cinder-tui"; do
   [[ -f "$bin" ]] || continue
   bad_deps="$(otool -L "$bin" | awk 'NR > 1 { print $1 }' | grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' || true)"
   if [[ -n "$bad_deps" ]]; then

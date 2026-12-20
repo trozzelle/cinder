@@ -39,8 +39,12 @@ dry_no_hip="$(bash "$ROOT/install.sh" --dry-run --no-hip)"
 grep -q "R9700 HSACO:   skipped" <<<"$dry_no_hip" || fail "--no-hip dry-run did not mark HSACO skipped"
 
 # 3. Build core artifacts needed for staging check
-echo "  [3/9] building cli, cinder-infer, and cinder-serve"
+echo "  [3/9] building cli, cinder-infer, cinder-serve, and cinder-tui"
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
 make -C "$ROOT" -s -j"$(sysctl -n hw.ncpu)" cli engine serve
+make -C "$ROOT" -s tui
 
 METAL_LIB="$ROOT/build/engine/metal_ops.metallib"
 if [[ ! -f "$METAL_LIB" ]]; then
@@ -69,6 +73,7 @@ bash "$ROOT/scripts/install-prefix.sh" \
 [[ -x "$TMP_PREFIX/bin/cinder" ]] || fail "missing staged bin/cinder"
 [[ -x "$TMP_PREFIX/libexec/cinder/cinder-infer" ]] || fail "missing staged libexec/cinder/cinder-infer"
 [[ -x "$TMP_PREFIX/libexec/cinder/cinder-serve" ]] || fail "missing staged libexec/cinder/cinder-serve"
+[[ -x "$TMP_PREFIX/libexec/cinder/cinder-tui" ]] || fail "missing staged libexec/cinder/cinder-tui"
 [[ -x "$TMP_PREFIX/libexec/cinder/cinder_dock_agent.py" ]] || fail "missing staged libexec/cinder/cinder_dock_agent.py"
 [[ ! -e "$TMP_PREFIX/libexec/cinder/cinderd" ]] || fail "unexpected cinderd in staged prefix"
 [[ ! -e "$TMP_PREFIX/libexec/cinder/cinder-stat" ]] || fail "unexpected cinder-stat in staged prefix"
@@ -87,7 +92,8 @@ done
 for bin in \
   "$TMP_PREFIX/bin/cinder" \
   "$TMP_PREFIX/libexec/cinder/cinder-infer" \
-  "$TMP_PREFIX/libexec/cinder/cinder-serve"; do
+  "$TMP_PREFIX/libexec/cinder/cinder-serve" \
+  "$TMP_PREFIX/libexec/cinder/cinder-tui"; do
   bad="$(otool -L "$bin" | awk 'NR > 1 { print $1 }' | grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' || true)"
   [[ -z "$bad" ]] || fail "non-relocatable otool -L in $bin: $bad"
 done
@@ -116,6 +122,10 @@ PYEOF
 
 (cd /tmp && "$TMP_PREFIX/libexec/cinder/cinder-infer" --help >/dev/null) || fail "staged cinder-infer --help failed from /tmp"
 (cd /tmp && "$TMP_PREFIX/libexec/cinder/cinder-serve" --help >/dev/null) || fail "staged cinder-serve --help failed from /tmp"
+top_help_out="$(cd /tmp && "$TMP_PREFIX/bin/cinder" top --help)"
+grep -qF "USAGE:" <<<"$top_help_out" || fail "staged cinder top --help missing USAGE: header"
+grep -qF "cinder top [OPTIONS]" <<<"$top_help_out" || fail "staged cinder top --help missing usage line"
+(cd /tmp && "$TMP_PREFIX/bin/cinder" top --once --hardware-only >/dev/null) || fail "staged cinder top --once --hardware-only failed from /tmp"
 
 # 6. Verify release archive generation (--dist-dir --stage-existing)
 TMP_DIST="$TMP_ROOT/dist"
@@ -179,6 +189,7 @@ grep -q 'license "MIT"' "$RENDERED_FORMULA" || fail "rendered formula missing MI
 grep -q 'cinder doctor --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder doctor --help smoke test"
 grep -q 'cinder-infer --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder-infer --help smoke test"
 grep -q 'cinder-serve --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder-serve --help smoke test"
+grep -qF 'assert_match "USAGE:", shell_output("#{bin}/cinder top --help")' "$RENDERED_FORMULA" || fail "rendered formula missing cinder top --help smoke test"
 
 if command -v ruby >/dev/null 2>&1; then
   ruby -c "$RENDERED_FORMULA" >/dev/null || fail "rendered formula failed ruby -c"
@@ -211,6 +222,9 @@ rel_json="$(cd /tmp && "$REL_BIN/cinder" version --json)"
 grep -q '"build_id"' <<<"$rel_json" || fail "installed release binary version --json missing build_id: $rel_json"
 (cd /tmp && "$REL_PREFIX/libexec/cinder/cinder-infer" --help >/dev/null) || fail "release-installed cinder-infer --help failed"
 (cd /tmp && "$REL_PREFIX/libexec/cinder/cinder-serve" --help >/dev/null) || fail "release-installed cinder-serve --help failed"
+rel_top_help="$(cd /tmp && "$REL_BIN/cinder" top --help)"
+grep -qF "USAGE:" <<<"$rel_top_help" || fail "release-installed cinder top --help missing USAGE: header"
+grep -qF "cinder top [OPTIONS]" <<<"$rel_top_help" || fail "release-installed cinder top --help missing usage line"
 CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
   sh "$RENDERED_INSTALL" --no-deps --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
 [[ -x "$REL_PREFIX/bin/cinder" ]] || fail "in-place upgrade lost bin/cinder"
@@ -387,7 +401,7 @@ python3 - "$CODESIGN_LOG" "$XCRUN_LOG" <<'PYEOF'
 import sys
 cs_lines = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
 sign_lines = [l for l in cs_lines if "--force --options runtime --timestamp --sign" in l]
-assert len(sign_lines) == 3, f"expected 3 executable sign calls (cinder, cinder-infer, cinder-serve), got: {sign_lines}"
+assert len(sign_lines) == 4, f"expected 4 executable sign calls (cinder, cinder-infer, cinder-serve, cinder-tui), got: {sign_lines}"
 for l in sign_lines:
     assert "--entitlements" in l, f"executable missing --entitlements: {l}"
     assert ".metallib" not in l, f"metallib must not be codesigned: {l}"
@@ -494,6 +508,7 @@ PKG_PAYLOAD="$PKG_EXPAND/cinder-core-0.1.0-test.pkg/Payload"
 [[ -x "$PKG_PAYLOAD/opt/cinder/bin/cinder" ]] || fail ".pkg payload missing /opt/cinder/bin/cinder"
 [[ -x "$PKG_PAYLOAD/opt/cinder/libexec/cinder/cinder-infer" ]] || fail ".pkg payload missing cinder-infer"
 [[ -x "$PKG_PAYLOAD/opt/cinder/libexec/cinder/cinder-serve" ]] || fail ".pkg payload missing cinder-serve"
+[[ -x "$PKG_PAYLOAD/opt/cinder/libexec/cinder/cinder-tui" ]] || fail ".pkg payload missing cinder-tui"
 [[ "$(cat "$PKG_PAYLOAD/etc/paths.d/cinder")" == "/opt/cinder/bin" ]] || fail ".pkg payload /etc/paths.d/cinder mismatch"
 
 # Mock signed + notarized + stapled .pkg flow

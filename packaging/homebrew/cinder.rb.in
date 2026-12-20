@@ -37,5 +37,6 @@ class Cinder < Formula
     assert_match "Usage: cinder doctor", shell_output("#{bin}/cinder doctor --help")
     assert_match "Usage:", shell_output("#{libexec}/libexec/cinder/cinder-infer --help")
     assert_match "Usage:", shell_output("#{libexec}/libexec/cinder/cinder-serve --help")
+    assert_match "USAGE:", shell_output("#{bin}/cinder top --help")
   end
 end

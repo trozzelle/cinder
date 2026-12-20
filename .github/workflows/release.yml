@@ -150,6 +150,7 @@ jobs:
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"
           make -j"$NCPU" cli engine serve CINDER_VERSION="$VERSION" MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
+          MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION" make tui
           if [[ "$INCLUDE_HIP" == "true" ]]; then
             make engine-hsaco MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           fi
@@ -184,6 +185,7 @@ jobs:
             "$EXTRACTED/bin/cinder"
             "$EXTRACTED/libexec/cinder/cinder-infer"
             "$EXTRACTED/libexec/cinder/cinder-serve"
+            "$EXTRACTED/libexec/cinder/cinder-tui"
           )
           if [[ "$INCLUDE_HIP" == "true" ]]; then
             test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
@@ -223,6 +225,7 @@ jobs:
           (cd /tmp && "$EXTRACTED/bin/cinder" doctor --help | grep -qF "Usage: cinder doctor")
           (cd /tmp && DYLD_LIBRARY_PATH="$MACRDNA_HOME/lib" "$EXTRACTED/libexec/cinder/cinder-infer" --help >/dev/null)
           (cd /tmp && DYLD_LIBRARY_PATH="$MACRDNA_HOME/lib" "$EXTRACTED/libexec/cinder/cinder-serve" --help >/dev/null)
+          (cd /tmp && "$EXTRACTED/bin/cinder" top --help | grep -qF "cinder top [OPTIONS]")
 
           make test-cinder-install
 
@@ -665,6 +668,7 @@ jobs:
           (cd /tmp && "$EXTRACTED/bin/cinder" doctor --help | grep -qF "Usage: cinder doctor")
           (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-infer" --help >/dev/null)
           (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-serve" --help >/dev/null)
+          (cd /tmp && "$EXTRACTED/bin/cinder" top --help | grep -qF "cinder top [OPTIONS]")
           INST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cinder-rel-inst.XXXXXX")"
           trap 'rm -rf "$INST_TMP"' EXIT
           CINDER_RELEASE_BASE_URL="file://$PWD/dist" \
@@ -672,6 +676,7 @@ jobs:
           (cd /tmp && "$INST_TMP/bin/cinder" --version | grep -qF "$VERSION")
           (cd /tmp && "$INST_TMP/prefix/libexec/cinder/cinder-infer" --help >/dev/null)
           (cd /tmp && "$INST_TMP/prefix/libexec/cinder/cinder-serve" --help >/dev/null)
+          (cd /tmp && "$INST_TMP/bin/cinder" top --help | grep -qF "cinder top [OPTIONS]")
 
       - name: Load metal_ops.metallib when a Metal device is available
         run: |
@@ -717,6 +722,7 @@ jobs:
           test -x "$PAYLOAD/opt/cinder/bin/cinder"
           test -x "$PAYLOAD/opt/cinder/libexec/cinder/cinder-infer"
           test -x "$PAYLOAD/opt/cinder/libexec/cinder/cinder-serve"
+          test -x "$PAYLOAD/opt/cinder/libexec/cinder/cinder-tui"
           test "$(cat "$PAYLOAD/etc/paths.d/cinder")" = "/opt/cinder/bin"
           codesign --verify --strict "$PAYLOAD/opt/cinder/bin/cinder"
           if [[ "${SIGNED:-false}" == "true" ]]; then
