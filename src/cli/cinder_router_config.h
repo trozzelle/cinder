@@ -184,6 +184,8 @@ struct RouterConfig {
 	uint32_t    idle_ttl_sec          = 600u; /* default per-model idle TTL; 0 = never */
 	uint32_t    load_wait_timeout_sec = 60u;  /* how long a request may wait for capacity or a load */
 	uint32_t    shutdown_timeout_sec  = 10u;
+	uint32_t egpu_health_interval_sec =
+		5u; /* periodic eGPU hot-plug / disconnect probe interval; 0 = disabled */
 	std::optional<uint32_t>
 		gpu_watchdog_sec; /* default hung-GPU watchdog seconds for every child; unset = engine default; 0 disables */
 	std::string models_dir;                   /* cache directory used for resolution and discovery */

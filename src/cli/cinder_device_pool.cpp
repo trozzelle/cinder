@@ -1045,6 +1045,8 @@ const char *acquire_error_name(AcquireError e)
 	case AcquireError::Busy:          return "models_busy";
 	case AcquireError::LoadFailed:    return "model_server_failed";
 	case AcquireError::ShuttingDown:  return "shutting_down";
+	case AcquireError::DeviceOffline:
+		return "device_offline";
 	}
 	return "model_server_failed";
 }
@@ -1099,6 +1101,7 @@ struct DevicePoolManager::DeviceState {
 	std::string socket_path;
 	bool online = true;
 	bool enabled = true;
+	uint32_t consecutive_failures = 0u;
 	uint64_t budget_bytes = 0u;
 	std::optional<double> vram_budget_gb;
 };
@@ -1138,6 +1141,7 @@ struct DevicePoolManager::Slot {
 	bool              has_load_failure = false;
 	uint64_t          load_failed_gen  = 0u;
 	std::string       last_error;
+	std::string failed_over_from_device;
 
 	void set_reservations(const FitPlan &p, const HardwareProfile &hw)
 	{
@@ -1407,12 +1411,14 @@ void DevicePoolManager::erase_drained_locked()
 
 void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const HardwareProfile &hw)
 {
+	++config_gen_;
 	policy_ = cfg.auto_policy;
 	auto_disagg_ = cfg.auto_disagg;
 	experimental_multi_egpu_ = cfg.experimental_multi_egpu;
 	device_configs_ = cfg.devices;
 	max_loaded_ = cfg.max_loaded;
 	default_idle_ttl_sec_ = cfg.idle_ttl_sec;
+	egpu_health_interval_sec_ = cfg.egpu_health_interval_sec;
 	rebuild_device_ledger_locked(hw);
 	const RouterCalibratedFitHints cal_hints = resolve_router_calibrated_hints(cfg, hw_);
 	calibrated_hip_split_ratio_ = cal_hints.hip_split_ratio;
@@ -1463,6 +1469,7 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 			}
 			slot->cfg     = m;
 			slot->removed = false;
+			slot->failed_over_from_device.clear();
 		} else {
 			slot      = std::make_unique<Slot>();
 			slot->cfg = m;
@@ -1896,9 +1903,22 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			return fail(AcquireError::NotFound, "unknown model '" + model_id + "'");
 
 		if (s->state == SlotState::Ready) {
-			if (!ops_.is_alive(s->pid)) { /* it died while idle: reap it and start a fresh one below */
+			if (!ops_.is_alive(
+				    s->pid)) { /* it died while idle: reap it and probe eGPU if applicable */
 				++crashes_total_;
+				std::string crashed_egpu_id;
+				for (const auto &rkv : s->reserved_bytes) {
+					if (rkv.first != "metal" && rkv.second > 0u) {
+						crashed_egpu_id = rkv.first;
+						break;
+					}
+				}
 				reap_locked(lk, {begin_unload_locked(*s)});
+				if (!crashed_egpu_id.empty()) {
+					lk.unlock();
+					probe_devices_now(crashed_egpu_id, model_id);
+					lk.lock();
+				}
 				continue;
 			}
 			++s->active;
@@ -1963,6 +1983,14 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 			if (inspect_footprint_locked(lk, *s, &ierr) != 0)
 				return fail(AcquireError::LoadFailed, ierr);
 			continue; /* the mutex was released while inspecting: re-evaluate everything */
+		}
+
+		std::string offline_dev;
+		if (explicit_required_offline_device_locked(*s, offline_dev)) {
+			const std::string why = "device '" + offline_dev +
+			                        "' is offline (eGPU disconnected or unavailable)";
+			s->last_error = why;
+			return fail(AcquireError::DeviceOffline, why);
 		}
 
 		const FitPlan plan = plan_slot_locked(*s);
@@ -2143,22 +2171,99 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		}
 		lk.lock();
 
+		auto find_offline_reserved_egpu = [&]() -> std::string {
+			for (const auto &rkv : s->reserved_bytes) {
+				if (rkv.first == "metal" || rkv.second == 0u)
+					continue;
+				auto dit = devices_.find(rkv.first);
+				if (dit != devices_.end() && !dit->second.online)
+					return rkv.first;
+			}
+			return {};
+		};
 		if (rc != 0) {
+			std::string offline_dev = find_offline_reserved_egpu();
+			std::string reserved_egpu;
+			if (offline_dev.empty()) {
+				for (const auto &rkv : s->reserved_bytes) {
+					if (rkv.first != "metal" && rkv.second > 0u) {
+						reserved_egpu = rkv.first;
+						break;
+					}
+				}
+			}
+			const bool auto_eligible = s->cfg.mode_auto && (s->cfg.device.empty() ||
+			                                                s->cfg.device == "metal");
 			s->state = SlotState::Unloaded;
 			s->clear_reservations();
 			s->active = 0u;
 			s->keep_alive_override_ms.reset();
-			s->has_load_failure = true;
-			s->load_failed_gen  = my_gen;
-			s->last_error       = serr.empty() ? std::string("cinder-serve failed to start: ") + std::strerror(-rc) : serr;
+			if (offline_dev.empty() && !reserved_egpu.empty() && !shutting_down_ &&
+			    ops_.probe_hardware) {
+				/* Spawn failed while targeting an eGPU that looked online: run a
+				 * 1-strike reactive probe outside mu_ so an unplug triggers
+				 * immediate failover / DeviceOffline even when periodic polling
+				 * is disabled or has not yet debounced. */
+				lk.unlock();
+				probe_devices_now(reserved_egpu, model_id);
+				lk.lock();
+				if (shutting_down_)
+					return fail(AcquireError::ShuttingDown,
+					            "router is shutting down");
+				s = find_locked(model_id);
+				if (!s)
+					return fail(AcquireError::NotFound,
+					            "unknown model: " + model_id);
+				auto dit = devices_.find(reserved_egpu);
+				if (dit != devices_.end() && !dit->second.online)
+					offline_dev = reserved_egpu;
+			}
+			if (!offline_dev.empty()) {
+				if (auto_eligible) {
+					s->failed_over_from_device = offline_dev;
+					cv_.notify_all();
+					continue; /* retry onto Metal or another online eGPU */
+				}
+				const std::string why = "device '" + offline_dev +
+				                        "' went offline while model was loading";
+				s->last_error = why;
+				cv_.notify_all();
+				return fail(AcquireError::DeviceOffline, why);
+			}
+			const std::string load_err =
+				serr.empty() ? std::string("cinder-serve failed to start: ") +
+						       std::strerror(-rc)
+					     : serr;
+			if (s->state == SlotState::Unloaded) {
+				s->has_load_failure = true;
+				s->load_failed_gen = my_gen;
+				s->last_error = load_err;
+			}
 			++load_failures_total_;
 			cv_.notify_all();
-			return fail(AcquireError::LoadFailed, s->last_error);
+			return fail(AcquireError::LoadFailed, load_err);
 		}
 		if (shutting_down_) { /* the router began shutting down while this child was starting */
 			s->pid = pid;
 			reap_locked(lk, {begin_unload_locked(*s)});
 			return fail(AcquireError::ShuttingDown, "router is shutting down");
+		}
+		if (const std::string offline_dev = find_offline_reserved_egpu();
+		    !offline_dev.empty()) {
+			/* An eGPU reserved by this child tripped offline while it was starting:
+			 * reap it instead of publishing Ready on a disconnected device. */
+			s->pid = pid;
+			reap_locked(lk, {begin_unload_locked(*s)});
+			const bool auto_eligible = s->cfg.mode_auto && (s->cfg.device.empty() ||
+			                                                s->cfg.device == "metal");
+			if (auto_eligible) {
+				s->failed_over_from_device = offline_dev;
+				continue; /* re-plan and fail over cleanly */
+			}
+			const std::string why =
+				"device '" + offline_dev + "' went offline while model was loading";
+			s->last_error = why;
+			return fail(AcquireError::DeviceOffline, why);
 		}
 
 		s->state        = SlotState::Ready;
@@ -2166,6 +2271,11 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		s->pid          = pid;
 		s->token        = token;
 		s->last_used_ms = ops_.now_ms();
+		if (!s->failed_over_from_device.empty()) {
+			if (plan.chosen_mode == FitExecMode::SingleMetal)
+				++egpu_failovers_total_;
+			s->failed_over_from_device.clear();
+		}
 		++cold_loads_total_;
 		if (t1 > t0)
 			cold_load_seconds_sum_ += static_cast<double>(t1 - t0) / 1000.0;
@@ -2294,14 +2404,25 @@ ReleaseReport DevicePoolManager::release_memory(std::string_view device_scope, b
 
 void DevicePoolManager::mark_child_crashed(const std::string &model_id, pid_t failed_pid)
 {
-	std::unique_lock<std::mutex> lk(mu_);
-	Slot *s = find_locked(model_id);
-	if (!s || s->state != SlotState::Ready || (failed_pid > 0 && s->pid != failed_pid))
-		return; /* unknown model, already handled, or a report about an earlier child */
-	++crashes_total_;
-	s->keep_alive_override_ms.reset();
-	reap_locked(lk, {begin_unload_locked(*s)});
-	erase_drained_locked();
+	std::string crashed_egpu_id;
+	{
+		std::unique_lock<std::mutex> lk(mu_);
+		Slot *s = find_locked(model_id);
+		if (!s || s->state != SlotState::Ready || (failed_pid > 0 && s->pid != failed_pid))
+			return; /* unknown model, already handled, or a report about an earlier child */
+		for (const auto &kv : s->reserved_bytes) {
+			if (kv.first != "metal" && kv.second > 0u) {
+				crashed_egpu_id = kv.first;
+				break;
+			}
+		}
+		++crashes_total_;
+		s->keep_alive_override_ms.reset();
+		reap_locked(lk, {begin_unload_locked(*s)});
+		erase_drained_locked();
+	}
+	if (!crashed_egpu_id.empty())
+		probe_devices_now(crashed_egpu_id, model_id);
 }
 
 void DevicePoolManager::reap_idle_now()
@@ -2338,36 +2459,521 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 			*err = msg;
 		return rc;
 	};
-	std::vector<PinReservation> live;
-	{
-		std::lock_guard<std::mutex> lk(mu_);
-		if (!initialized_ || shutting_down_)
-			return fail(-EINVAL, "pool is not running");
-		live = live_pins_locked(cfg); /* retained pins keep running with what they hold now */
-	}
 	std::set<std::string> ids;
 	for (const auto &m : cfg.models) {
 		if (!ids.insert(m.id).second)
 			return fail(-EINVAL, "duplicate model id '" + m.id + "'");
 	}
-	HardwareProfile hw = ops_.probe_hardware_for_config
-	                             ? ops_.probe_hardware_for_config(cfg.devices, cfg.auto_policy,
-	                                                              cfg.experimental_multi_egpu)
-	                             : ops_.probe_hardware();
-	filter_hardware_for_device_configs(hw, cfg.devices);
-	enforce_single_egpu_gate(hw, cfg.auto_policy, cfg.experimental_multi_egpu);
-	if (int rc = validate_pins(cfg, hw, live, err))
-		return rc; /* keep the old configuration */
+	std::vector<std::string> pinned_respawn_ids;
 	{
-		std::lock_guard<std::mutex> lk(mu_);
-		if (!initialized_ || shutting_down_)
-			return fail(-EINVAL, "pool is not running");
-		apply_config_locked(cfg, hw);
-		erase_drained_locked();
-		cv_.notify_all(); /* waiters re-evaluate: dropped models, new limits and pins */
+		/* Serialize against probe_devices_now() (probe_mu_ strictly outside mu_) so a
+		 * reload cannot overwrite a concurrent disconnect probe with a stale snapshot. */
+		std::lock_guard<std::mutex> probe_lk(probe_mu_);
+		std::vector<PinReservation> live;
+		std::set<std::string> prev_online_egpus;
+		std::string active_egpu_id;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			if (!initialized_ || shutting_down_)
+				return fail(-EINVAL, "pool is not running");
+			live = live_pins_locked(cfg);
+			std::map<std::string, uint64_t> used_by_dev;
+			uint32_t loaded_n = 0u;
+			used_by_device_locked(used_by_dev, loaded_n);
+			for (const auto &kv : devices_) {
+				if (kv.first == "metal" || !kv.second.online)
+					continue;
+				prev_online_egpus.insert(kv.first);
+				if (active_egpu_id.empty() ||
+				    map_get_u64(used_by_dev, kv.first) >
+				            map_get_u64(used_by_dev, active_egpu_id)) {
+					active_egpu_id = kv.first;
+				}
+			}
+		}
+		/* Probe without pre-gating so we can preserve an already-active eGPU when
+		 * experimental_multi_egpu is false instead of silently swapping devices while
+		 * children are running on the current eGPU. */
+		HardwareProfile hw =
+			ops_.probe_hardware_for_config
+				? ops_.probe_hardware_for_config(cfg.devices, cfg.auto_policy,
+		                                                 /*allow_multi_egpu=*/true)
+				: ops_.probe_hardware();
+		filter_hardware_for_device_configs(hw, cfg.devices);
+		if (!cfg.experimental_multi_egpu) {
+			bool active_still_online = false;
+			if (!active_egpu_id.empty()) {
+				for (const auto &g : hw.external_gpus) {
+					if (g.id == active_egpu_id && g.online) {
+						active_still_online = true;
+						break;
+					}
+				}
+			}
+			if (active_still_online) {
+				for (auto &g : hw.external_gpus) {
+					if (g.id != active_egpu_id)
+						g.online = false;
+				}
+				hw.hip_available = false;
+				hw.hip_vram_total_bytes = 0u;
+				hw.hip_vram_free_bytes = 0u;
+				hw.hip_dart_pool_bytes = 0u;
+				hw.cuda_available = false;
+				hw.cuda_vram_total_bytes = 0u;
+				hw.cuda_vram_free_bytes = 0u;
+				normalize_hardware_profile(hw);
+			} else {
+				enforce_single_egpu_gate(hw, cfg.auto_policy, false);
+			}
+		}
+		if (int rc = validate_pins(cfg, hw, live, err))
+			return rc; /* keep the old configuration */
+		{
+			std::unique_lock<std::mutex> lk(mu_);
+			if (!initialized_ || shutting_down_)
+				return fail(-EINVAL, "pool is not running");
+			apply_config_locked(cfg, hw);
+
+			/* Reconcile any previously-online eGPU that is now offline (unplugged
+			 * before periodic debounce tripped, or disabled by reload): reap Ready
+			 * children, mark auto models for failover, and bump disconnect metrics. */
+			std::vector<std::string> went_offline;
+			for (const std::string &prev_id : prev_online_egpus) {
+				auto dit = devices_.find(prev_id);
+				if (dit == devices_.end() || !dit->second.online) {
+					went_offline.push_back(prev_id);
+					++egpu_disconnects_total_;
+				}
+			}
+			std::vector<Victim> offline_victims;
+			for (const std::string &off_id : went_offline) {
+				for (auto &s : slots_) {
+					if (s->state != SlotState::Ready ||
+					    map_get_u64(s->reserved_bytes, off_id) == 0u)
+						continue;
+					offline_victims.push_back(begin_unload_locked(*s));
+					const bool auto_eligible =
+						s->cfg.mode_auto &&
+						(s->cfg.device.empty() || s->cfg.device == "metal");
+					if (auto_eligible) {
+						s->failed_over_from_device = off_id;
+						if (s->cfg.pin && !s->removed)
+							pinned_respawn_ids.push_back(s->cfg.id);
+					}
+				}
+			}
+			if (!offline_victims.empty())
+				reap_locked(lk, offline_victims);
+			if (!went_offline.empty()) {
+				for (auto &s : slots_) {
+					if (s->cfg.weights == "auto") {
+						s->footprint_valid = false;
+						s->resolved_weights.clear();
+						++s->footprint_epoch;
+					}
+				}
+			}
+			if (!pinned_respawn_ids.empty() && reaper_.joinable()) {
+				for (const std::string &id : pinned_respawn_ids) {
+					if (std::find(pending_pinned_respawns_.begin(),
+					              pending_pinned_respawns_.end(),
+					              id) == pending_pinned_respawns_.end()) {
+						pending_pinned_respawns_.push_back(id);
+					}
+				}
+				pinned_respawn_ids.clear();
+			}
+			erase_drained_locked();
+			cv_.notify_all();
+			reaper_cv_.notify_all();
+		}
 	}
+	if (!pinned_respawn_ids.empty())
+		run_pinned_respawns(pinned_respawn_ids);
 	reap_idle_now(); /* stops models that were dropped and are idle */
 	return 0;
+}
+
+bool DevicePoolManager::explicit_required_offline_device_locked(const Slot &slot,
+                                                                std::string &out_dev) const
+{
+	auto is_online_id = [&](const std::string &id) -> bool {
+		if (id == "metal")
+			return true;
+		auto it = devices_.find(id);
+		return it != devices_.end() && it->second.online;
+	};
+	auto has_online_kind = [&](GpuChoice kind) -> bool {
+		if (kind == GpuChoice::Metal || kind == GpuChoice::Cpu)
+			return true;
+		for (const auto &kv : devices_) {
+			if (kv.second.kind == kind && kv.second.online)
+				return true;
+		}
+		return false;
+	};
+	auto default_id_for_kind = [](GpuChoice kind) -> std::string {
+		return kind == GpuChoice::Cuda ? "cuda:0" : "hip:0";
+	};
+
+	const RouterModelConfig &m = slot.cfg;
+	if (!m.device.empty() && m.device != "metal") {
+		if (!is_online_id(m.device)) {
+			out_dev = m.device;
+			return true;
+		}
+		return false;
+	}
+	if (m.mode_auto)
+		return false;
+
+	switch (m.mode) {
+	case FitExecMode::SingleCpu:
+	case FitExecMode::SingleMetal:
+		return false;
+	case FitExecMode::SingleHip:
+		if (!has_online_kind(GpuChoice::Hip)) {
+			out_dev = "hip:0";
+			return true;
+		}
+		return false;
+	case FitExecMode::SingleCuda:
+		if (!has_online_kind(GpuChoice::Cuda)) {
+			out_dev = "cuda:0";
+			return true;
+		}
+		return false;
+	case FitExecMode::LayerSplit: {
+		const GpuChoice g1 = m.first_gpu.value_or(GpuChoice::Hip);
+		const GpuChoice g2 = m.second_gpu.value_or(GpuChoice::Metal);
+		if (!has_online_kind(g1)) {
+			out_dev = default_id_for_kind(g1);
+			return true;
+		}
+		if (!has_online_kind(g2)) {
+			out_dev = default_id_for_kind(g2);
+			return true;
+		}
+		return false;
+	}
+	case FitExecMode::ExpertSplit: {
+		const GpuChoice g1 = m.first_gpu.value_or(GpuChoice::Metal);
+		const GpuChoice g2 = m.second_gpu.value_or(GpuChoice::Hip);
+		if (!has_online_kind(g1)) {
+			out_dev = default_id_for_kind(g1);
+			return true;
+		}
+		if (!has_online_kind(g2)) {
+			out_dev = default_id_for_kind(g2);
+			return true;
+		}
+		return false;
+	}
+	case FitExecMode::PrefillDecode:
+	case FitExecMode::PrefillAccel: {
+		const GpuChoice g1 = m.prefill_gpu.value_or(GpuChoice::Hip);
+		const GpuChoice g2 = m.decode_gpu.value_or(GpuChoice::Metal);
+		if (!has_online_kind(g1)) {
+			out_dev = default_id_for_kind(g1);
+			return true;
+		}
+		if (!has_online_kind(g2)) {
+			out_dev = default_id_for_kind(g2);
+			return true;
+		}
+		return false;
+	}
+	case FitExecMode::Speculative: {
+		const FitRequest req = make_fit_request_locked(slot);
+		if (req.has_first_gpu && !has_online_kind(req.first_gpu)) {
+			out_dev = default_id_for_kind(req.first_gpu);
+			return true;
+		}
+		if (req.has_second_gpu && !has_online_kind(req.second_gpu)) {
+			out_dev = default_id_for_kind(req.second_gpu);
+			return true;
+		}
+		return false;
+	}
+	}
+	return false;
+}
+
+void DevicePoolManager::probe_devices_now(const std::string &reactive_device_id,
+                                          const std::string &reactive_crashed_slot_id)
+{
+	std::vector<std::string> pinned_respawn_ids;
+	{
+		/* Serialize concurrent health probes strictly outside mu_, releasing probe_mu_
+		 * before the eager pinned respawn acquire() loop below. */
+		std::lock_guard<std::mutex> probe_lk(probe_mu_);
+		uint64_t start_gen = 0u;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			if (!initialized_ || shutting_down_ || !ops_.probe_hardware)
+				return;
+			start_gen = config_gen_;
+		}
+
+		/* Probe hardware outside mu_ so slow/wedged sockets never stall hot leases. */
+		HardwareProfile probed = ops_.probe_hardware();
+
+		std::unique_lock<std::mutex> lk(mu_);
+		if (!initialized_ || shutting_down_ || config_gen_ != start_gen)
+			return;
+
+		/* Filter against [[devices]] without applying the single-eGPU gate before Phase A:
+		 * attaching a second eGPU must never evict or disconnect an already-active eGPU. */
+		filter_hardware_for_device_configs(probed, device_configs_);
+
+		std::map<std::string, ExternalGpuInfo> probed_by_id;
+		for (const auto &g : probed.external_gpus)
+			probed_by_id[g.id] = g;
+
+		std::vector<std::string> tripped_offline;
+		std::vector<std::string> reconnected_ids;
+
+		/* Phase A: reconcile already-online devices (handling disconnects/debounce and
+		 * budget refreshes) before checking whether any replacement eGPU may come online. */
+		for (auto &kv : devices_) {
+			DeviceState &ds = kv.second;
+			if (ds.id == "metal") {
+				ds.budget_bytes = fit_resolve_metal_budget_bytes(
+					0.0f, probed.metal_working_set_bytes);
+				continue;
+			}
+			if (!ds.online)
+				continue;
+			auto pit = probed_by_id.find(ds.id);
+			const bool probed_online =
+				ds.enabled && pit != probed_by_id.end() && pit->second.online;
+			if (!probed_online) {
+				++ds.consecutive_failures;
+				const bool reactive =
+					!reactive_device_id.empty() && ds.id == reactive_device_id;
+				if (ds.consecutive_failures >= 2u || reactive) {
+					ds.online = false;
+					ds.budget_bytes = 0u;
+					ds.consecutive_failures = 0u;
+					tripped_offline.push_back(ds.id);
+					++egpu_disconnects_total_;
+				}
+			} else {
+				ds.consecutive_failures = 0u;
+				const auto &g = pit->second;
+				if (!g.name.empty())
+					ds.name = g.name;
+				if (ds.socket_path.empty())
+					ds.socket_path = g.socket_path;
+				const float req_gb =
+					static_cast<float>(ds.vram_budget_gb.value_or(0.0));
+				ds.budget_bytes = (ds.kind == GpuChoice::Cuda)
+				                          ? fit_resolve_cuda_usable_bytes(
+								    req_gb, g.vram_total_bytes)
+				                          : fit_resolve_hip_usable_bytes(
+								    req_gb, g.vram_total_bytes);
+			}
+		}
+
+		/* Preserve the single-eGPU invariant during 1-probe debounce: do not promote a
+		 * second eGPU to online while another eGPU remains debounced-online. */
+		bool any_egpu_online = false;
+		for (const auto &kv : devices_) {
+			if (kv.second.id != "metal" && kv.second.online) {
+				any_egpu_online = true;
+				break;
+			}
+		}
+
+		/* When no eGPU is currently online and multi-eGPU is disabled, apply the
+		 * policy-preferred single-eGPU gate to choose at most one newly online device. */
+		if (!experimental_multi_egpu_ && !any_egpu_online) {
+			enforce_single_egpu_gate(probed, policy_, false);
+			probed_by_id.clear();
+			for (const auto &g : probed.external_gpus)
+				probed_by_id[g.id] = g;
+		}
+
+		/* Phase B: promote reconnected or newly hot-plugged external GPUs. */
+		for (auto &kv : devices_) {
+			DeviceState &ds = kv.second;
+			if (ds.id == "metal" || ds.online)
+				continue;
+			auto pit = probed_by_id.find(ds.id);
+			const bool probed_online =
+				ds.enabled && pit != probed_by_id.end() && pit->second.online;
+			if (!probed_online)
+				continue;
+			if (!experimental_multi_egpu_ && any_egpu_online)
+				continue;
+			const auto &g = pit->second;
+			ds.online = true;
+			ds.consecutive_failures = 0u;
+			if (!g.name.empty())
+				ds.name = g.name;
+			if (ds.socket_path.empty())
+				ds.socket_path = g.socket_path;
+			const float req_gb = static_cast<float>(ds.vram_budget_gb.value_or(0.0));
+			ds.budget_bytes =
+				(ds.kind == GpuChoice::Cuda)
+					? fit_resolve_cuda_usable_bytes(req_gb, g.vram_total_bytes)
+					: fit_resolve_hip_usable_bytes(req_gb, g.vram_total_bytes);
+			any_egpu_online = true;
+			reconnected_ids.push_back(ds.id);
+			++egpu_reconnects_total_;
+		}
+
+		for (const auto &kv : probed_by_id) {
+			if (devices_.count(kv.first) != 0u)
+				continue;
+			const auto &g = kv.second;
+			const bool can_activate =
+				g.online && (experimental_multi_egpu_ || !any_egpu_online);
+			DeviceState ds;
+			ds.id = g.id;
+			ds.kind = g.kind;
+			ds.device_index = g.device_index;
+			ds.name = !g.name.empty()
+			                  ? g.name
+			                  : (g.kind == GpuChoice::Cuda ? "CUDA GPU" : "AMD R9700");
+			ds.socket_path = g.socket_path;
+			ds.enabled = true;
+			ds.online = can_activate;
+			if (ds.online) {
+				ds.budget_bytes = (ds.kind == GpuChoice::Cuda)
+				                          ? fit_resolve_cuda_usable_bytes(
+								    0.0f, g.vram_total_bytes)
+				                          : fit_resolve_hip_usable_bytes(
+								    0.0f, g.vram_total_bytes);
+				any_egpu_online = true;
+				reconnected_ids.push_back(ds.id);
+				++egpu_reconnects_total_;
+			}
+			devices_[ds.id] = std::move(ds);
+		}
+
+		/* Clear stale failover markers for devices that reconnected. */
+		for (const std::string &rec_id : reconnected_ids) {
+			for (auto &s : slots_) {
+				if (s->failed_over_from_device == rec_id)
+					s->failed_over_from_device.clear();
+			}
+		}
+
+		/* Sync hw_ from reconciled devices_ (preserving debounced-online devices during a
+		 * single transient glitch). */
+		std::map<std::string, ExternalGpuInfo> prev_ext;
+		for (const auto &g : hw_.external_gpus)
+			prev_ext[g.id] = g;
+		HardwareProfile next_hw = probed;
+		next_hw.external_gpus.clear();
+		for (const auto &kv : devices_) {
+			const DeviceState &ds = kv.second;
+			if (ds.id == "metal")
+				continue;
+			ExternalGpuInfo info;
+			auto pit = probed_by_id.find(ds.id);
+			if (pit != probed_by_id.end() && ds.online && pit->second.online) {
+				info = pit->second;
+			} else if (auto oit = prev_ext.find(ds.id); oit != prev_ext.end()) {
+				info = oit->second;
+			} else {
+				info.id = ds.id;
+				info.kind = ds.kind;
+				info.device_index = ds.device_index;
+				info.name = ds.name;
+				info.socket_path = ds.socket_path;
+			}
+			info.online = ds.online;
+			if (!ds.online) {
+				info.vram_total_bytes = 0u;
+				info.vram_free_bytes = 0u;
+			}
+			next_hw.external_gpus.push_back(std::move(info));
+		}
+		normalize_hardware_profile(next_hw);
+		hw_ = std::move(next_hw);
+
+		/* Reap Ready children on tripped-offline devices and schedule Metal failover for
+		 * affected auto models. Loading/Unloading slots check device online state in
+		 * acquire() after spawn finishes. */
+		std::vector<Victim> victims;
+		for (const std::string &off_id : tripped_offline) {
+			for (auto &s : slots_) {
+				const bool held_ready_on_dev =
+					s->state == SlotState::Ready &&
+					map_get_u64(s->reserved_bytes, off_id) > 0u;
+				const bool is_reactive_crashed =
+					!reactive_crashed_slot_id.empty() &&
+					!reactive_device_id.empty() &&
+					off_id == reactive_device_id &&
+					s->cfg.id == reactive_crashed_slot_id &&
+					s->state == SlotState::Unloaded;
+				if (!held_ready_on_dev && !is_reactive_crashed)
+					continue;
+				if (held_ready_on_dev)
+					victims.push_back(begin_unload_locked(*s));
+				const bool auto_eligible =
+					s->cfg.mode_auto &&
+					(s->cfg.device.empty() || s->cfg.device == "metal");
+				if (auto_eligible) {
+					s->failed_over_from_device = off_id;
+					if (s->cfg.pin && !s->removed)
+						pinned_respawn_ids.push_back(s->cfg.id);
+				}
+			}
+		}
+
+		if (!victims.empty()) {
+			reap_locked(lk, victims);
+			erase_drained_locked();
+		}
+		if (!tripped_offline.empty() || !reconnected_ids.empty()) {
+			/* Hardware availability changed: invalidate cached weights="auto" footprints
+			 * so auto-ISQ re-resolves against the updated devices. */
+			for (auto &s : slots_) {
+				if (s->cfg.weights == "auto") {
+					s->footprint_valid = false;
+					s->resolved_weights.clear();
+					++s->footprint_epoch;
+				}
+			}
+			cv_.notify_all();
+		}
+		if (!pinned_respawn_ids.empty() && reaper_.joinable()) {
+			/* Offload pinned failover cold loads to the reaper thread so crash-reactive
+			 * HTTP handlers return immediately instead of stalling on Metal reload. */
+			for (const std::string &id : pinned_respawn_ids) {
+				if (std::find(pending_pinned_respawns_.begin(),
+				              pending_pinned_respawns_.end(),
+				              id) == pending_pinned_respawns_.end()) {
+					pending_pinned_respawns_.push_back(id);
+				}
+			}
+			pinned_respawn_ids.clear();
+			reaper_cv_.notify_all();
+		}
+	}
+
+	/* When no background reaper thread is running, execute pinned failovers inline outside
+	 * both probe_mu_ and mu_. */
+	run_pinned_respawns(pinned_respawn_ids);
+}
+
+void DevicePoolManager::run_pinned_respawns(const std::vector<std::string> &ids)
+{
+	for (const std::string &id : ids) {
+		AcquireResult r = acquire(id, 0u);
+		if (r.ok()) {
+			r.lease.release();
+		} else if (r.error != AcquireError::ShuttingDown) {
+			std::fprintf(stderr,
+			             "[cinder-router] pinned model '%s' could not fail over to "
+			             "Metal after eGPU disconnect: %s\n",
+			             id.c_str(), r.message.c_str());
+		}
+	}
 }
 
 PoolStatusSnapshot DevicePoolManager::snapshot() const
@@ -2411,6 +3017,9 @@ PoolStatusSnapshot DevicePoolManager::snapshot() const
 	snap.cold_loads_total      = cold_loads_total_;
 	snap.load_failures_total   = load_failures_total_;
 	snap.crashes_total         = crashes_total_;
+	snap.egpu_disconnects_total = egpu_disconnects_total_;
+	snap.egpu_reconnects_total = egpu_reconnects_total_;
+	snap.egpu_failovers_total = egpu_failovers_total_;
 	snap.cold_load_seconds_sum = cold_load_seconds_sum_;
 	const int64_t now_ms = ops_.now_ms();
 	for (const auto &s : slots_) {
@@ -2458,13 +3067,44 @@ void DevicePoolManager::start_idle_reaper(uint32_t interval_ms)
 
 void DevicePoolManager::reaper_loop(uint32_t interval_ms)
 {
+	int64_t last_probe_ms = ops_.now_ms();
 	std::unique_lock<std::mutex> lk(mu_);
+	uint64_t reaper_config_gen = config_gen_;
 	while (!shutting_down_) {
-		reaper_cv_.wait_for(lk, std::chrono::milliseconds(interval_ms), [&] { return shutting_down_; });
+		int64_t wait_ms = static_cast<int64_t>(interval_ms);
+		if (egpu_health_interval_sec_ > 0u) {
+			const int64_t hms =
+				static_cast<int64_t>(egpu_health_interval_sec_) * 1000ll;
+			const int64_t elapsed = std::max<int64_t>(0, ops_.now_ms() - last_probe_ms);
+			const int64_t rem = std::max<int64_t>(0, hms - elapsed);
+			if (rem < wait_ms)
+				wait_ms = rem;
+		}
+		if (wait_ms > 0 && pending_pinned_respawns_.empty()) {
+			reaper_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] {
+				return shutting_down_ || config_gen_ != reaper_config_gen ||
+				       !pending_pinned_respawns_.empty();
+			});
+		}
 		if (shutting_down_)
 			break;
+		const bool config_changed = (config_gen_ != reaper_config_gen);
+		reaper_config_gen = config_gen_;
+		const uint32_t health_sec = egpu_health_interval_sec_;
+		std::vector<std::string> respawns;
+		respawns.swap(pending_pinned_respawns_);
 		lk.unlock();
-		reap_idle_now();
+		if (!respawns.empty())
+			run_pinned_respawns(respawns);
+		if (!config_changed && respawns.empty())
+			reap_idle_now();
+		if (health_sec > 0u) {
+			const int64_t now = ops_.now_ms();
+			if ((now - last_probe_ms) >= static_cast<int64_t>(health_sec) * 1000ll) {
+				last_probe_ms = now;
+				probe_devices_now();
+			}
+		}
 		lk.lock();
 	}
 }
@@ -3258,7 +3898,8 @@ bool posix_is_alive(pid_t pid)
 }
 
 HardwareProfile probe_host_hardware_with_config(const std::vector<RouterDeviceConfig> &devices,
-                                                AutoPolicy policy, bool allow_multi_egpu)
+                                                AutoPolicy policy, bool allow_multi_egpu,
+                                                bool apply_gate = true)
 {
 	HardwareProfile hw = detect_host_hardware_profile(false, 0u, 0u, 0u);
 	auto probe_hip_entry = [&](const std::string &id, uint32_t idx, const std::string &sock) {
@@ -3337,7 +3978,10 @@ HardwareProfile probe_host_hardware_with_config(const std::vector<RouterDeviceCo
 			}
 		}
 	}
-	enforce_single_egpu_gate(hw, policy, allow_multi_egpu);
+	if (apply_gate)
+		enforce_single_egpu_gate(hw, policy, allow_multi_egpu);
+	else
+		normalize_hardware_profile(hw);
 	return hw;
 }
 
@@ -3369,11 +4013,14 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 			pol = st->policy;
 			multi = st->experimental_multi_egpu;
 		}
-		return probe_host_hardware_with_config(devs, pol, multi);
+		/* Return raw probed device states so probe_devices_now() can preserve an
+		 * already-active eGPU when a second eGPU attaches under !experimental_multi_egpu. */
+		return probe_host_hardware_with_config(devs, pol, multi, /*apply_gate=*/false);
 	};
 	ops.probe_hardware_for_config = [](const std::vector<RouterDeviceConfig> &devices,
 	                                   AutoPolicy policy, bool experimental_multi_egpu) {
-		return probe_host_hardware_with_config(devices, policy, experimental_multi_egpu);
+		return probe_host_hardware_with_config(devices, policy, experimental_multi_egpu,
+		                                       /*apply_gate=*/true);
 	};
 	ops.update_device_config = [st](const std::vector<RouterDeviceConfig> &devices,
 	                                AutoPolicy policy, bool experimental_multi_egpu) {

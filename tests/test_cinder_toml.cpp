@@ -2039,6 +2039,28 @@ void test_router_config_devices_and_cuda()
 	                    -EINVAL,
 	                    "4: extra_args must not contain '--experimental-multi-egpu': set it "
 	                    "with the '[router] experimental_multi_egpu' key instead");
+	expect_config_error(fx,
+	                    "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n"
+	                    "extra_args = [\"--egpu-health-interval\", \"5s\"]\n",
+	                    -EINVAL,
+	                    "4: extra_args must not contain '--egpu-health-interval': set it with "
+	                    "the '[router] egpu_health_interval' key instead");
+
+	/* [router] egpu_health_interval default (5s), custom duration, off/0 */
+	{
+		RouterConfig cfg;
+		std::string err;
+		CHECK(fx.load("[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n", cfg, err) == 0);
+		CHECK(cfg.egpu_health_interval_sec == 5u);
+		CHECK(fx.load("[router]\negpu_health_interval = \"15s\"\n"
+		              "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n",
+		              cfg, err) == 0);
+		CHECK(cfg.egpu_health_interval_sec == 15u);
+		CHECK(fx.load("[router]\negpu_health_interval = \"off\"\n"
+		              "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n",
+		              cfg, err) == 0);
+		CHECK(cfg.egpu_health_interval_sec == 0u);
+	}
 
 	/* [[devices]] socket validation: reject control chars, relative/flag paths, and overlong paths. */
 	expect_config_error(

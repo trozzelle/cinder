@@ -57,6 +57,7 @@ struct RouterCliOverrides {
 	std::optional<uint32_t>     idle_ttl_sec;
 	std::optional<uint32_t>     load_wait_timeout_sec;
 	std::optional<uint32_t>     shutdown_timeout_sec;
+	std::optional<uint32_t> egpu_health_interval_sec;
 	std::optional<uint32_t>     max_connections;
 	std::optional<std::string>  api_key;
 	std::optional<std::string>  cors_origin;
@@ -128,6 +129,7 @@ public:
 	}
 	size_t max_request_body_bytes() const;
 	PoolStatusSnapshot pool_snapshot() const;
+	void probe_devices_now(const std::string &reactive_device_id = {});
 
 private:
 	struct ResponseRouteEntry {

@@ -162,7 +162,8 @@ ErrorEnvelope error_envelope_for_path(std::string_view path)
 
 void send_error_envelope(int fd, int status, ErrorEnvelope env, const char *openai_type,
                          const char *openai_code, const char *anthropic_type,
-                         const std::string &message, const http::HttpReplyContext &cors)
+                         const std::string &message, const http::HttpReplyContext &cors,
+                         const std::string &extra_headers = "")
 {
 	JsonValue root = JsonValue::make_object();
 	if (env == ErrorEnvelope::Ollama) {
@@ -182,16 +183,17 @@ void send_error_envelope(int fd, int status, ErrorEnvelope env, const char *open
 		root["error"] = std::move(err);
 	}
 	const std::string payload = json_stringify(root);
-	send_http_response(fd, status, "application/json", payload, cors);
+	send_http_response(fd, status, "application/json", payload, cors, extra_headers);
 }
 
 void send_error_json(int fd, int status, bool is_anthropic, const char *openai_type,
                      const char *openai_code, const char *anthropic_type,
-                     const std::string &message, const http::HttpReplyContext &cors)
+                     const std::string &message, const http::HttpReplyContext &cors,
+                     const std::string &extra_headers = "")
 {
 	send_error_envelope(fd, status,
 	                    is_anthropic ? ErrorEnvelope::Anthropic : ErrorEnvelope::OpenAi,
-	                    openai_type, openai_code, anthropic_type, message, cors);
+	                    openai_type, openai_code, anthropic_type, message, cors, extra_headers);
 }
 
 int connect_loopback_with_timeout(uint16_t port, int timeout_ms)
@@ -650,6 +652,8 @@ void print_router_usage()
 		"  --load-wait-timeout DUR      Max wait for cold load or busy capacity (default: "
 		"60s)\n"
 		"  --shutdown-timeout DUR       Drain timeout on SIGINT/SIGTERM (default: 10s)\n"
+		"  --egpu-health-interval DUR   Periodic eGPU hot-plug/disconnect probe interval "
+		"(e.g. 5s, off; default: 5s)\n"
 		"  --max-connections N          Max concurrent HTTP connections (default: 64)\n"
 		"  --api-key KEY                Require Bearer/X-Api-Key auth on non-health routes "
 		"(or $CINDER_API_KEY)\n"
@@ -836,6 +840,15 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 				return -EINVAL;
 			}
 			out.shutdown_timeout_sec = sec;
+		} else if (a == "--egpu-health-interval" || split_eq("--egpu-health-interval", v)) {
+			if (!need_val("--egpu-health-interval", v))
+				return -EINVAL;
+			uint32_t sec = 0u;
+			if (!parse_duration_sec(v, sec)) {
+				err = "invalid --egpu-health-interval duration: " + v;
+				return -EINVAL;
+			}
+			out.egpu_health_interval_sec = sec;
 		} else if (a == "--max-connections" || split_eq("--max-connections", v)) {
 			if (!need_val("--max-connections", v)) return -EINVAL;
 			uint32_t n = 0u;
@@ -1782,6 +1795,12 @@ PoolStatusSnapshot CinderRouterServer::pool_snapshot() const
 	return pool_->snapshot();
 }
 
+void CinderRouterServer::probe_devices_now(const std::string &reactive_device_id)
+{
+	if (pool_)
+		pool_->probe_devices_now(reactive_device_id);
+}
+
 int CinderRouterServer::start(std::string *err)
 {
 	if (started_) {
@@ -2053,6 +2072,8 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 	if (ov.idle_ttl_sec.has_value())          cfg.idle_ttl_sec          = *ov.idle_ttl_sec;
 	if (ov.load_wait_timeout_sec.has_value()) cfg.load_wait_timeout_sec = *ov.load_wait_timeout_sec;
 	if (ov.shutdown_timeout_sec.has_value())  cfg.shutdown_timeout_sec  = *ov.shutdown_timeout_sec;
+	if (ov.egpu_health_interval_sec.has_value())
+		cfg.egpu_health_interval_sec = *ov.egpu_health_interval_sec;
 	if (ov.no_discover_cache) {
 		cfg.discover_cache = false;
 		cfg.models.erase(std::remove_if(cfg.models.begin(), cfg.models.end(),
@@ -2756,11 +2777,17 @@ void CinderRouterServer::handle_connection(int client_fd)
 			models.push_back(std::move(m));
 		}
 
+		JsonValue egpu_ev = JsonValue::make_object();
+		egpu_ev["disconnects"] = static_cast<int64_t>(snap.egpu_disconnects_total);
+		egpu_ev["reconnects"] = static_cast<int64_t>(snap.egpu_reconnects_total);
+		egpu_ev["failovers"] = static_cast<int64_t>(snap.egpu_failovers_total);
+
 		JsonValue root = JsonValue::make_object();
 		root["status"]      = "ok";
 		root["mode"]        = "router";
 		root["auto_policy"] = auto_policy_name(cfg.auto_policy);
 		root["hardware"]    = std::move(hw);
+		root["egpu_events"] = std::move(egpu_ev);
 		root["models"]      = std::move(models);
 		root["keep_awake_active"] = keep_awake_ && keep_awake_->is_active();
 		send_http_response(client_fd, 200, "application/json", json_stringify(root), cors);
@@ -2825,6 +2852,19 @@ void CinderRouterServer::handle_connection(int client_fd)
 		    << "# HELP cinder_router_crashes_total Detected child crashes.\n"
 		    << "# TYPE cinder_router_crashes_total counter\n"
 		    << "cinder_router_crashes_total " << snap.crashes_total << "\n"
+		    << "# HELP cinder_router_egpu_disconnects_total Detected external GPU "
+		       "disconnects.\n"
+		    << "# TYPE cinder_router_egpu_disconnects_total counter\n"
+		    << "cinder_router_egpu_disconnects_total " << snap.egpu_disconnects_total
+		    << "\n"
+		    << "# HELP cinder_router_egpu_reconnects_total Detected external GPU "
+		       "hot-plug reconnects.\n"
+		    << "# TYPE cinder_router_egpu_reconnects_total counter\n"
+		    << "cinder_router_egpu_reconnects_total " << snap.egpu_reconnects_total << "\n"
+		    << "# HELP cinder_router_egpu_failovers_total Automatic eGPU-to-Metal model "
+		       "failovers.\n"
+		    << "# TYPE cinder_router_egpu_failovers_total counter\n"
+		    << "cinder_router_egpu_failovers_total " << snap.egpu_failovers_total << "\n"
 		    << "# HELP cinder_router_keep_awake_active 1 while the router holds a power "
 		       "assertion that prevents idle system sleep.\n"
 		    << "# TYPE cinder_router_keep_awake_active gauge\n"
@@ -2867,9 +2907,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 		if (!acq.ok()) {
 			const int st = (acq.error == AcquireError::NotFound) ? 404
 				       : (acq.error == AcquireError::LoadFailed) ? 502 : 503;
+			const std::string extra_hdr = (acq.error == AcquireError::DeviceOffline)
+			                                      ? "Retry-After: 5\r\n"
+			                                      : "";
 			send_error_json(client_fd, st, false, "server_error",
 			                acquire_error_name(acq.error), "overloaded_error",
-			                acq.message, cors);
+			                acq.message, cors, extra_hdr);
 			return;
 		}
 		acq.lease.release();
@@ -3058,9 +3101,13 @@ void CinderRouterServer::handle_connection(int client_fd)
 					return;
 				}
 				const int status = (acq.error == AcquireError::LoadFailed) ? 502 : 503;
+				const std::string extra_hdr =
+					(acq.error == AcquireError::DeviceOffline)
+						? "Retry-After: 5\r\n"
+						: "";
 				send_error_json(client_fd, status, false, "server_error",
 				                acquire_error_name(acq.error), "api_error",
-				                acq.message, cors);
+				                acq.message, cors, extra_hdr);
 				return;
 			}
 			if (acq.lease.pid() != owner_pid) {
@@ -3606,9 +3653,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 				status    = 502;
 				anth_type = "api_error";
 			}
+			const std::string extra_hdr = (pre.error == AcquireError::DeviceOffline)
+			                                      ? "Retry-After: 5\r\n"
+			                                      : "";
 			send_error_envelope(client_fd, status, err_env, "server_error",
 			                    acquire_error_name(pre.error), anth_type, pre.message,
-			                    cors);
+			                    cors, extra_hdr);
 			return;
 		}
 		if (keep_alive.present) {
@@ -3680,8 +3730,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 			status    = 502;
 			anth_type = "api_error";
 		}
+		const std::string extra_hdr =
+			(acq.error == AcquireError::DeviceOffline) ? "Retry-After: 5\r\n" : "";
 		send_error_envelope(client_fd, status, err_env, "server_error",
-		                    acquire_error_name(acq.error), anth_type, acq.message, cors);
+		                    acquire_error_name(acq.error), anth_type, acq.message, cors,
+		                    extra_hdr);
 		return;
 	}
 	if (required_owner_pid.has_value() && acq.lease.pid() != *required_owner_pid) {

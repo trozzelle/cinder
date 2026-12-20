@@ -601,6 +601,12 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 			                               "': set it with the '[router] "
 			                               "experimental_multi_egpu' key instead");
 		}
+		if (flag == "--egpu-health-interval") {
+			return d.fail(v->line,
+			              "extra_args must not contain '" + flag +
+			                      "': set it with the '[router] egpu_health_interval' "
+			                      "key instead");
+		}
 		const EngineOptionSpec *spec = find_engine_option_spec(lookup_flag);
 		if (spec && spec->router_reserved) {
 			if (!spec->router_toml_key.empty()) {
@@ -1385,6 +1391,7 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                  "idle_ttl",
 	                                  "load_wait_timeout",
 	                                  "shutdown_timeout",
+	                                  "egpu_health_interval",
 	                                  "gpu_watchdog_sec",
 	                                  "prefix_cache_disk_mb",
 	                                  "prefix_cache_dir",
@@ -1458,6 +1465,10 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		return rc;
 	if (present)
 		cfg.shutdown_timeout_sec = u;
+	if (int rc = get_duration(d, t, "egpu_health_interval", u, present))
+		return rc;
+	if (present)
+		cfg.egpu_health_interval_sec = u;
 	if (int rc = get_spec_uint(d, t, "gpu_watchdog_sec", "--gpu-watchdog-sec", u, present))
 		return rc;
 	if (present)
