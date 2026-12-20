@@ -8,3 +8,4 @@ third_party/
 *.log
 __pycache__/
 *.pyc
+tui/target/
