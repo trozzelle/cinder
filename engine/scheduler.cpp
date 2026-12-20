@@ -2345,13 +2345,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 		if (!ls_plan.fits) {
-			if (opts_.first_gpu == GpuChoice::Metal ||
-			    opts_.second_gpu == GpuChoice::Metal) {
-				uint32_t max_legal_split =
-					(cfg_.n_layers > 1u) ? (cfg_.n_layers - 1u) : 1u;
-				if (cfg_.has_kv_sharing() && cfg_.first_kv_producer_layer() > 0u)
-					max_legal_split = std::min(max_legal_split,
-					                           cfg_.first_kv_producer_layer());
+			uint32_t max_legal_split = (cfg_.n_layers > 1u) ? (cfg_.n_layers - 1u) : 0u;
+			if (cfg_.has_kv_sharing())
+				max_legal_split =
+					std::min(max_legal_split, cfg_.first_kv_producer_layer());
+			if (max_legal_split > 0u && (opts_.first_gpu == GpuChoice::Metal ||
+			                             opts_.second_gpu == GpuChoice::Metal)) {
 				const uint32_t ref_split =
 					(opts_.split_layer > 0u &&
 				         opts_.split_layer <= max_legal_split)
