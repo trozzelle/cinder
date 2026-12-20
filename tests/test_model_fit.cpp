@@ -3538,14 +3538,18 @@ void test_cuda_and_multidev_fit(const std::string &mock_cuda_path)
 		std::vector<ExternalGpuInfo> probed;
 		const int rc = probe_cuda_devices(probed, mp);
 		assert(rc == 0 && probed.size() == 2u);
+		/* Default zero-GPU probe must never retain/create CUDA primary contexts (ADR 0004). */
+		assert(st->primary_ctx_retain_count == 0 && st->primary_ctx_release_count == 0);
 		assert(probed[0].id == "cuda:0" && probed[0].kind == GpuChoice::Cuda &&
 		       probed[0].online && probed[0].vram_total_bytes == 24ull * kGiB &&
 		       probed[0].name == "Mock NVIDIA GeForce RTX 3090");
 		assert(probed[1].id == "cuda:1" && probed[1].device_index == 1u &&
 		       probed[1].online);
-		/* Calling probe_cuda_devices() a second time uses cached API without teardown races. */
+		/* Opt-in query_free_mem=true retains and releases primary contexts cleanly. */
 		std::vector<ExternalGpuInfo> probed2;
-		assert(probe_cuda_devices(probed2, mp) == 0 && probed2.size() == 2u);
+		assert(probe_cuda_devices(probed2, mp, /*query_free_mem=*/true) == 0 &&
+		       probed2.size() == 2u);
+		assert(st->primary_ctx_retain_count == 2 && st->primary_ctx_release_count == 2);
 		reset_fn();
 	}
 

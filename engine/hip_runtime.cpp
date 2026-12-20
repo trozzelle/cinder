@@ -652,7 +652,7 @@ int HipRuntime::probe_device_vram(const HipRuntimeConfig &cfg, uint64_t &free_by
 }
 
 int HipRuntime::probe_cuda_devices(std::vector<ExternalGpuInfo> &out,
-                                   const std::string &cuda_lib_override)
+                                   const std::string &cuda_lib_override, bool query_free_mem)
 {
 	out.clear();
 	static std::mutex probe_mu;
@@ -677,8 +677,8 @@ int HipRuntime::probe_cuda_devices(std::vector<ExternalGpuInfo> &out,
 		count = 16;
 
 	void *saved_ctx = nullptr;
-	const bool have_saved_ctx =
-		api.cuCtxGetCurrent && (api.cuCtxGetCurrent(&saved_ctx) == kHipSuccess);
+	const bool have_saved_ctx = query_free_mem && api.cuCtxGetCurrent &&
+	                            (api.cuCtxGetCurrent(&saved_ctx) == kHipSuccess);
 
 	for (int i = 0; i < count; ++i) {
 		int dev = 0;
@@ -706,7 +706,8 @@ int HipRuntime::probe_cuda_devices(std::vector<ExternalGpuInfo> &out,
 		if (api.cuDeviceTotalMem)
 			(void)api.cuDeviceTotalMem(&total_b, dev);
 
-		if (api.hipMemGetInfo && api.cuDevicePrimaryCtxRetain && api.cuCtxSetCurrent) {
+		if (query_free_mem && api.hipMemGetInfo && api.cuDevicePrimaryCtxRetain &&
+		    api.cuCtxSetCurrent) {
 			void *ctx = nullptr;
 			if (api.cuDevicePrimaryCtxRetain(&ctx, dev) == kHipSuccess && ctx) {
 				if (api.cuCtxSetCurrent(ctx) == kHipSuccess) {
@@ -740,9 +741,10 @@ int HipRuntime::probe_cuda_devices(std::vector<ExternalGpuInfo> &out,
 	return out.empty() ? -ENODEV : 0;
 }
 
-int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cuda_lib_override)
+int probe_cuda_devices(std::vector<ExternalGpuInfo> &out, const std::string &cuda_lib_override,
+                       bool query_free_mem)
 {
-	return HipRuntime::probe_cuda_devices(out, cuda_lib_override);
+	return HipRuntime::probe_cuda_devices(out, cuda_lib_override, query_free_mem);
 }
 
 int HipRuntime::init(const HipRuntimeConfig &cfg, std::string *err)

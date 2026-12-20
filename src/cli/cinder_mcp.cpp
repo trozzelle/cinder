@@ -566,7 +566,8 @@ JsonValue build_status_payload(const McpContext &c)
 {
 	JsonValue root = JsonValue::make_object();
 
-	const HardwareProfile hw = c.ops.probe_hardware(false);
+	HardwareProfile hw = c.ops.probe_hardware(false);
+	normalize_hardware_profile(hw);
 	JsonValue hwo = JsonValue::make_object();
 	hwo["host_ram_bytes"] = static_cast<int64_t>(hw.host_ram_bytes);
 	hwo["metal_working_set_bytes"] = static_cast<int64_t>(hw.metal_working_set_bytes);
@@ -574,6 +575,23 @@ JsonValue build_status_payload(const McpContext &c)
 	hwo["hip_vram_total_bytes"] = static_cast<int64_t>(hw.hip_vram_total_bytes);
 	hwo["hip_vram_free_bytes"] = static_cast<int64_t>(hw.hip_vram_free_bytes);
 	hwo["hip_dart_pool_bytes"] = static_cast<int64_t>(hw.hip_dart_pool_bytes);
+	hwo["cuda_available"] = hw.cuda_available;
+	hwo["cuda_vram_total_bytes"] = static_cast<int64_t>(hw.cuda_vram_total_bytes);
+	hwo["cuda_vram_free_bytes"] = static_cast<int64_t>(hw.cuda_vram_free_bytes);
+	JsonValue egpus = JsonValue::make_array();
+	for (const auto &g : hw.external_gpus) {
+		JsonValue ge = JsonValue::make_object();
+		ge["id"] = g.id;
+		ge["kind"] = fit_gpu_choice_name(g.kind);
+		ge["device_index"] = static_cast<int64_t>(g.device_index);
+		if (!g.name.empty())
+			ge["name"] = g.name;
+		ge["online"] = g.online;
+		ge["vram_total_bytes"] = static_cast<int64_t>(g.vram_total_bytes);
+		ge["vram_free_bytes"] = static_cast<int64_t>(g.vram_free_bytes);
+		egpus.push_back(std::move(ge));
+	}
+	hwo["external_gpus"] = std::move(egpus);
 	root["hardware"] = std::move(hwo);
 
 	const std::string sock = default_socket_path();
