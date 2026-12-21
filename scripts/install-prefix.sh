@@ -231,6 +231,9 @@ if [[ -f "$ROOT/tools/cinder_dock_agent.py" ]]; then
 fi
 [[ -f "$ROOT/build/share/cinder/ui/index.html" ]] || die "missing expected Web UI bundle: $ROOT/build/share/cinder/ui/index.html (run 'make webui')"
 [[ -f "$ROOT/build/share/cinder/ui/index.html.gz" ]] || die "missing expected pre-gzipped Web UI index: $ROOT/build/share/cinder/ui/index.html.gz (run 'make webui')"
+if [[ -e "$PREFIX/share/cinder/ui" ]] && [[ ! "$PREFIX/share/cinder/ui" -ef "$ROOT/build/share/cinder/ui" ]]; then
+  rm -rf "$PREFIX/share/cinder/ui"
+fi
 stage_dir_tree core "$ROOT/build/share/cinder/ui" "share/cinder/ui"
 
 if [[ -f "$ROOT/build/engine/metal_ops.metallib" ]]; then

@@ -63,6 +63,8 @@ fi
 # 4. Stage into temp prefix + temp bin-dir using --stage-existing --no-hip
 TMP_PREFIX="$TMP_ROOT/prefix"
 TMP_BIN="$TMP_ROOT/bin"
+mkdir -p "$TMP_PREFIX/share/cinder/ui/assets"
+printf '/* stale bundle */\n' > "$TMP_PREFIX/share/cinder/ui/assets/stale-old-bundle.js"
 echo "  [4/9] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
 bash "$ROOT/scripts/install-prefix.sh" \
   --prefix "$TMP_PREFIX" \
@@ -85,6 +87,7 @@ bash "$ROOT/scripts/install-prefix.sh" \
 [[ -f "$TMP_PREFIX/share/cinder/metal4_ops.metallib" ]] || fail "missing staged share/cinder/metal4_ops.metallib"
 [[ -s "$TMP_PREFIX/share/cinder/ui/index.html" ]] || fail "missing staged share/cinder/ui/index.html"
 [[ -s "$TMP_PREFIX/share/cinder/ui/index.html.gz" ]] || fail "missing staged share/cinder/ui/index.html.gz"
+[[ ! -e "$TMP_PREFIX/share/cinder/ui/assets/stale-old-bundle.js" ]] || fail "install-prefix.sh failed to prune stale Web UI asset"
 find "$TMP_PREFIX/share/cinder/ui/assets" -maxdepth 1 -name '*.js.gz' -size +0c | grep -q . || fail "missing staged pre-gzipped JS asset under share/cinder/ui/assets"
 for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
   [[ -s "$TMP_PREFIX/share/cinder/licenses/$lic" ]] || fail "missing staged license: $lic"
