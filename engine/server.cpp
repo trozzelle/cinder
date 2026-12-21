@@ -891,6 +891,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	}
 	if (int crc = http::parse_cors_origin_config(opts_.cors_origin, cors_cfg_, err); crc != 0)
 		return crc;
+	webui_cfg_ = webui::resolve_webui_config(opts_.ui_dir, opts_.no_ui);
 	if (!http::is_valid_api_key(opts_.api_key)) {
 		set_err(err, "invalid --api-key / $CINDER_API_KEY (must contain printable non-whitespace ASCII characters)");
 		return -EINVAL;
@@ -2631,6 +2632,15 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 		cobj["layer_split_pipeline"] = std::move(lp);
 	}
 
+	if (engine_resident && !is_dedicated) {
+		JsonValue pl = JsonValue::make_object();
+		pl["split_layer"] = static_cast<int64_t>(engine_.resolved_split_layer());
+		pl["n_layers"] = static_cast<int64_t>(engine_.config().n_layers);
+		pl["first_gpu"] = fit_gpu_choice_name(engine_.options().first_gpu);
+		pl["second_gpu"] = fit_gpu_choice_name(engine_.options().second_gpu);
+		cobj["placement"] = std::move(pl);
+	}
+
 	JsonValue item = JsonValue::make_object();
 	item["id"]     = model_alias_;
 	item["cinder"] = std::move(cobj);
@@ -2642,6 +2652,19 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	root["object"] = "list";
 	root["data"]   = std::move(data);
 	root["logging"] = make_logging_config_json(log::runtime_state());
+
+	HostUmaStats uma;
+	if (probe_host_uma_stats(uma)) {
+		JsonValue hw = JsonValue::make_object();
+		hw["uma_total_bytes"] = static_cast<int64_t>(uma.total_bytes);
+		hw["uma_used_bytes"] = static_cast<int64_t>(uma.used_bytes);
+		hw["uma_wired_bytes"] = static_cast<int64_t>(uma.wired_bytes);
+		hw["uma_active_bytes"] = static_cast<int64_t>(uma.active_bytes);
+		hw["uma_free_bytes"] = static_cast<int64_t>(uma.free_bytes);
+		hw["metal_wired_limit_bytes"] = static_cast<int64_t>(uma.metal_wired_limit_bytes);
+		root["hardware"] = std::move(hw);
+	}
+
 	return json_stringify(root);
 }
 
@@ -3009,6 +3032,15 @@ void CinderServer::handle_connection(int fd)
 		std::string body = format_health_json(code);
 		send_http_response(fd, code, "application/json", body, reply_ctx);
 		return;
+	}
+	if (webui_cfg_.enabled && (req.method == "GET" || req.method == "HEAD") &&
+	    !webui::is_api_path(req.path)) {
+		const webui::StaticServeResult sr =
+			webui::try_serve_static(webui_cfg_, req.method, req.path, req.headers);
+		if (sr.handled) {
+			webui::send_static_response(fd, sr, reply_ctx);
+			return;
+		}
 	}
 	if (!opts_.api_key.empty() && !http::verify_request_api_key(req.headers, opts_.api_key)) {
 		if (is_anthropic_path(req.path))
