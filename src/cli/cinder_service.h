@@ -9,7 +9,9 @@
 
 #include "cli/cinder_paths.h"
 
+#include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,6 +64,10 @@ std::string render_dock_agent_plist(const InstallPaths &paths,
 /* CLI handlers: `cinder service <subcmd>` and top-level `cinder logs`. */
 int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args);
 int cmd_logs(const InstallPaths &paths, const std::vector<std::string> &args);
+int run_logs_server(const std::string &server_url, const std::string &api_key,
+                    const std::string &model, const std::string &level,
+                    const std::string &component, bool json_output, uint32_t limit, bool follow,
+                    FILE *out_stream = stdout, const volatile sig_atomic_t *cancel_flag = nullptr);
 
 /* Shared managed LaunchAgent helpers used by `cinder service` and `cinder scope`. */
 bool is_managed_service_loaded(const std::string &label);

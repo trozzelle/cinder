@@ -910,6 +910,37 @@ void test_auth_cors_loopback_and_writers()
 	                                        false) > kMinHttpBodyBytes);
 	CHECK_EQ(compute_max_media_http_body_bytes(1024u, 0u, 80u << 20, false, true),
 	         (80u << 20) + (8u << 20));
+
+	/* X-Request-Id emission and CR/LF rejection in send_http_response / send_sse_headers */
+	{
+		SocketPair sp;
+		HttpReplyContext ctx;
+		ctx.request_id = "req_0123456789abcdef";
+		CHECK(send_http_response(sp.fds[0], 200, "application/json", "{}", ctx));
+		sp.close_server();
+		const std::string wire = read_all_fd_until_eof(sp.fds[1]);
+		CHECK(wire.find("X-Request-Id: req_0123456789abcdef\r\n") != std::string::npos);
+	}
+	{
+		SocketPair sp;
+		HttpReplyContext ctx;
+		ctx.request_id = "req-sse-1";
+		CHECK(send_sse_headers(sp.fds[0], ctx));
+		CHECK(send_chunked_eof(sp.fds[0]));
+		sp.close_server();
+		const std::string wire = read_all_fd_until_eof(sp.fds[1]);
+		CHECK(wire.find("X-Request-Id: req-sse-1\r\n") != std::string::npos);
+	}
+	{
+		SocketPair sp;
+		HttpReplyContext ctx;
+		ctx.request_id = "bad\r\nX-Injected: 1";
+		CHECK(send_http_response(sp.fds[0], 200, "text/plain", "ok", ctx));
+		sp.close_server();
+		const std::string wire = read_all_fd_until_eof(sp.fds[1]);
+		CHECK(wire.find("X-Request-Id:") == std::string::npos);
+		CHECK(wire.find("X-Injected:") == std::string::npos);
+	}
 }
 
 } /* namespace */

@@ -9,6 +9,7 @@
 #define CINDER_CLI_HTTP_CLIENT_H
 
 #include "cli/cinder_paths.h"
+#include "http_transport.h"
 
 #include <csignal>
 #include <cstddef>
@@ -34,6 +35,8 @@ struct HttpRequestOptions {
 	bool inactivity_timeout = false;
 	/* Max buffered bytes per SSE line/event payload (0 = default 1 MiB). */
 	size_t max_sse_event_bytes = 1024u * 1024u;
+	/* Optional Last-Event-ID header for SSE resume (e.g. GET /v1/logs/stream). */
+	std::string last_event_id;
 };
 
 /* True iff the normalized media type (parameters stripped, ASCII-lowercased) is text/event-stream. */
@@ -80,6 +83,18 @@ int http_post_sse(const std::string &url,
 		  int &out_status,
 		  const std::function<bool(std::string_view event_data)> &on_event,
 		  std::string *err = nullptr);
+
+/*
+ * Streams Server-Sent Events from GET `url` (e.g. /v1/logs/stream).
+ * Supports Last-Event-ID (via opts.last_event_id), Bearer auth, unix:PATH,
+ * opts.cancel_flag (e.g. SIGINT), and opts.inactivity_timeout.
+ * Invokes `on_event` once per parsed SseEvent (including event name, id, and data).
+ * Returns 0 on clean EOF or early callback stop, -ECANCELED on cancellation,
+ * -EIO on non-2xx status, or negated errno on transport/protocol error.
+ */
+int http_get_sse(const std::string &url, const HttpRequestOptions &opts, int &out_status,
+                 const std::function<bool(const http::SseEvent &ev)> &on_event,
+                 std::string *err = nullptr);
 
 /*
  * Generic streaming POST (supports JSON or multipart/raw body):

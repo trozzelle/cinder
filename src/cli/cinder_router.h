@@ -25,6 +25,7 @@
 #include "cli/cinder_router_config.h"
 #include "http_transport.h"
 #include "keep_awake.h"
+#include "log.h"
 #include "net_socket.h"
 
 #include <atomic>
@@ -65,6 +66,7 @@ struct RouterCliOverrides {
 	bool                        no_discover_cache = false;
 	std::optional<bool> keep_awake; /* --keep-awake / --no-keep-awake */
 	bool                        allow_auto_pull   = false;
+	log::LogConfigOverrides log;
 };
 using PullModelFn = std::function<int(const PullModelOptions &,
                                       const PullProgressCallback &,
@@ -82,6 +84,7 @@ struct RouterServerOptions {
 	uint32_t     idle_reaper_interval_ms  = 5000u;
 	bool         allow_auto_pull          = false;
 	bool         enable_daemon_telemetry  = true;
+	bool logger_initialized = false;
 	std::optional<RouterCliOverrides> cli_overrides;
 	PullModelFn  pull_model_fn; /* optional test override; defaults to pull_hf_model() */
 	uint32_t keep_awake_grace_ms =
@@ -126,6 +129,8 @@ public:
 	}
 	size_t max_request_body_bytes() const;
 	PoolStatusSnapshot pool_snapshot() const;
+	RouterConfig copy_config() const;
+	int refresh_discovered_catalog(std::string *err = nullptr);
 
 private:
 	struct ResponseRouteEntry {
@@ -155,6 +160,18 @@ private:
 	ActiveKeepAwake::Lease keep_awake_lease();
 	void handle_observer_child_get(int client_fd, const http::HttpReplyContext &cors,
 	                               std::string_view req_target, std::string_view child_path);
+	bool require_logs_loopback(int client_fd,
+	                           const std::unordered_map<std::string, std::string> &headers,
+	                           const http::HttpReplyContext &cors, const char *endpoint_label);
+	void handle_logs_list(int client_fd, const http::HttpReplyContext &cors,
+	                      std::string_view req_target,
+	                      const std::unordered_map<std::string, std::string> &headers);
+	void handle_logs_stream(int client_fd, const http::HttpReplyContext &cors,
+	                        std::string_view req_target,
+	                        const std::unordered_map<std::string, std::string> &headers);
+	void handle_logs_config(int client_fd, const http::HttpReplyContext &cors,
+	                        const std::string &body,
+	                        const std::unordered_map<std::string, std::string> &headers);
 
 	/* Returns upstream HTTP status code, or 0 on transport / 502 / aborted forward. */
 	int forward_http_to_child(int client_fd, const http::HttpReplyContext &cors,
@@ -167,9 +184,8 @@ private:
 	                          const std::string &requested_model, bool record_responses_route,
 	                          const std::string &prune_resp_id);
 
-	RouterConfig copy_config() const;
-	int refresh_discovered_catalog_locked(std::string *err = nullptr); /* caller holds reload_mu_ */
-	int refresh_discovered_catalog(std::string *err = nullptr);
+	int
+	refresh_discovered_catalog_locked(std::string *err = nullptr); /* caller holds reload_mu_ */
 	bool name_collides_with_base_catalog(const RouterConfig &cfg, std::string_view name) const;
 	bool resolve_custom_or_router_model(const RouterConfig &cfg,
 	                                    std::string_view requested,
@@ -218,6 +234,7 @@ private:
 	std::atomic<size_t> max_request_body_bytes_{128u * 1024u * 1024u};
 	std::atomic<bool> stop_requested_{false};
 	bool              started_ = false;
+	std::atomic<int> active_log_streams_{0};
 
 	std::thread accept_thread_;
 

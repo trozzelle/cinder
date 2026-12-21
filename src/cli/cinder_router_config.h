@@ -22,6 +22,7 @@
 #define CINDER_CLI_ROUTER_CONFIG_H
 
 #include "json.h"
+#include "log.h"
 #include "model_fit.h"
 
 #include <cstdint>
@@ -191,6 +192,7 @@ struct RouterConfig {
 	std::string moe_cold_tier;    /* default cold MoE policy: "" | auto | gpu-stream | cpu */
 	std::string calibration_path; /* explicit --calibration path ("" = default path) */
 	bool no_calibration = false;  /* --no-calibration / CINDER_NO_CALIBRATION=1 */
+	log::LogConfigOverrides log;
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */
 
 	/* Explicit [[models]] entries in file order, then discovered cache entries sorted by id. */

@@ -141,6 +141,7 @@ eval "$(cinder launch env --url unix:/tmp/cinder.sock)"
 - **Idle VRAM release (`serve`):** `--idle-release <dur>` (e.g. `5m`, `10m`, `off`) unloads model weights into a dormant state after inactivity and transparently reloads on the next inference request; `POST /v1/memory/release` triggers immediate release on demand.
 - **Active-request keep-awake (`serve`, macOS):** `cinder-serve` and `cinder serve --router` hold an `IOPMAssertion` (`kIOPMAssertionTypePreventUserIdleSystemSleep`) only while requests, jobs, or model reloads are active, plus a 5-second release grace window, so idle or `dormant` servers never prevent system sleep. It is on by default; `--no-keep-awake` (or `keep_awake = false` in `[router]` of `router.toml`) opts out. `GET /v1/status` reports `keep_awake_active`, and `GET /metrics` exports `cinder_serve_keep_awake_active` (single server) and `cinder_router_keep_awake_active` (router). See [docs/SERVER.md](SERVER.md#active-request-keep-awake-macos).
 - **Hung-GPU watchdog (`serve`):** `--gpu-watchdog-sec <N>` (default `120`; `0` disables; `gpu_watchdog_sec` in `[router]` or `[[models]]`) trips when an active inference dispatch (`step_batch`, `embed`, `rerank`, `audio`, `tts`, or a short `exclusive` task) goes silent for `N` seconds; prefill chunks and generated tokens count as progress, and model loading, dormant reloads, idle waiting, and background Scope lease jobs are never armed. A trip makes the server sticky `degraded`: `GET /health` returns `503` with `"status": "degraded"`, inference endpoints return `503`, and `GET /v1/status` and `GET /metrics` expose `watchdog_*` fields and `cinder_serve_watchdog_trips_total` / `cinder_serve_watchdog_tripped`. With `--gpu-watchdog-exit` (`--no-gpu-watchdog-exit` is the single-server default) the process instead exits with status `75` (`EX_TEMPFAIL`) so its supervisor restarts it; the router and `cinder service install` enable that automatically, and the watchdog never touches the DriverKit `.dext` or `macrdnad`. See [docs/SERVER.md](SERVER.md#hung-gpu-watchdog).
+- **Structured logging (`infer` and `serve`):** `--log-level <error|warn|info|debug>` (default `info`), `--log-format <text|json>` (default `text`), `--log-file <path>`, and `--os-log` / `--no-os-log` work on both `infer` and `serve`; `serve` also supports `--log-max-mb <1..1024>`, `--log-backups <0..20>`, `--log-prompts`, and `--full-logging` (with env fallbacks `CINDER_LOG_LEVEL`, `CINDER_LOG_FORMAT`, `CINDER_LOG_FILE`, `CINDER_LOG_MAX_MB`, `CINDER_LOG_BACKUPS`, `CINDER_OS_LOG`, `CINDER_LOG_PROMPTS`, and `CINDER_FULL_LOGGING`). See [docs/SERVER.md](SERVER.md#structured-logging-request-tracing--live-log-api).
 - **Load-time in-situ quantization (`--weights`):** `--weights <none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4>` (default `none`; aliases `f8_e4m3`, `mlx_8bit`, `mlx_4bit`) quantizes eligible `F32`/`F16`/`BF16` linear and MoE projection weights on-the-fly during model load while preserving norms, biases, routers, vision, embeddings, and already-quantized weights. `--weights auto` inspects metadata without reading weight bytes and selects the highest precision in `[none, q8_0, mlx4, q4_0]` that fits the target GPU budget (supported in `cinder infer`, `cinder serve`, `cinder info --weights`, and `router.toml`).
 - **Runtime LoRA adapters (`--lora`):** Repeatable `--lora [<name>=]<path>[:<scale>]` loads HF PEFT safetensors (`adapter_config.json` + `adapter_model.safetensors`), MLX-LM (`adapters.safetensors`), or GGUF LoRA (`adapter.type = "lora"`) adapters over any quantized or unquantized base checkpoint on CPU, Metal 4, and R9700 HIP 7. Unnamed adapters are active by default and stack; named adapters (`coder=/path/to/adapter:0.8`) register for per-request selection (`model: "<alias>:coder"`, `"lora"`, `"adapters"`) or hot-swapping via `/v1/loras` (and `router.toml` `loras`).
 - **Offline streaming LoRA merge (`cinder merge`):** `cinder merge <base_model> --lora <path>[:<scale>] ... -o <out_dir> [--dtype auto|bf16|f16|f32] [--max-shard-gb 4.5] [--dequantize] [--overwrite]` folds one or more HF PEFT, MLX-LM, or GGUF LoRA adapters into a Hugging Face safetensors base checkpoint without Python, streaming one tensor at a time into sharded safetensors + `model.safetensors.index.json` + updated `config.json` and tokenizer assets. Pass `--dequantize` to dequantize MLX/FP8/FP4/AWQ/GPTQ/EXL3 base tensors before merging.
@@ -171,6 +172,14 @@ eval "$(cinder launch env --url unix:/tmp/cinder.sock)"
 # host = "unix:/tmp/cinder.sock"  # serve the router on an owner-only Unix-domain socket (port is ignored)
 keep_awake = true                 # macOS: hold an idle-sleep assertion while requests, loads, or pulls are active (false disables)
 gpu_watchdog_sec = 120            # hung-GPU watchdog timeout in seconds for every child (0 disables)
+log_level = "info"                # error | warn | info | debug
+log_format = "text"               # text | json (router console; children emit JSONL to per-slot files)
+# log_file = "~/.local/state/cinder/router.log"
+# log_max_mb = 50                 # 1..1024 MiB per rotating file
+# log_backups = 3                 # 0..20 retained backups
+# os_log = false
+# log_prompts = false
+# full_logging = false
 
 [[models]]
 id = "coder"
@@ -502,6 +511,17 @@ cinder service status
 cinder logs -f
 cinder service restart
 cinder service uninstall
+```
+
+Connect `cinder logs` directly to a running server or router (including `unix:` sockets) to query recent logs or follow live SSE events without waking dormant router models:
+
+```sh
+# Fetch recent logs from a running server or router (uses $CINDER_API_KEY if --api-key is omitted)
+cinder logs --server http://127.0.0.1:18080 -n 200
+
+# Follow live logs for one model or component, or emit raw JSONL
+cinder logs --server unix:/tmp/cinder.sock --model coder --level debug -f
+cinder logs --server http://127.0.0.1:18080 --component server --json -f
 ```
 
 - **Keep-awake & watchdog:** The `com.cinder.serve` LaunchAgent inherits the server defaults: the macOS keep-awake assertion is held only while requests are active (forward `--no-keep-awake` after `--` to opt out), and `cinder service install` adds `--gpu-watchdog-exit`, so a server whose GPU stalls exits with status `75` and `launchd` restarts it. Forward `--gpu-watchdog-sec 0` after `--` to disable the watchdog (no exit flag is added), or forward your own `--gpu-watchdog-exit` / `--no-gpu-watchdog-exit` to override. See [docs/SERVER.md](SERVER.md#hung-gpu-watchdog).

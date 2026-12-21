@@ -120,17 +120,167 @@ void configure_client_socket(int fd)
 	(void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+struct RouterRequestLogContext {
+	std::string method;
+	std::string path;
+	std::string request_id;
+	std::string model;
+	bool has_stream = false;
+	bool stream = false;
+	std::string error;
+	int status = 0;
+	bool quiet_poll = false;
+	std::chrono::steady_clock::time_point t_start;
+};
+
+std::mutex g_router_req_log_mu;
+std::unordered_map<int, RouterRequestLogContext *> g_router_req_log_by_fd;
+
+void record_router_req_status(int fd, int status, std::string_view model = {},
+                              std::optional<bool> stream_opt = std::nullopt)
+{
+	std::lock_guard<std::mutex> lk(g_router_req_log_mu);
+	if (auto it = g_router_req_log_by_fd.find(fd);
+	    it != g_router_req_log_by_fd.end() && it->second) {
+		it->second->status = status;
+		if (!model.empty())
+			it->second->model.assign(model);
+		if (stream_opt.has_value()) {
+			it->second->has_stream = true;
+			it->second->stream = *stream_opt;
+		}
+	}
+}
+
+void record_router_req_error(int fd, std::string_view msg)
+{
+	std::lock_guard<std::mutex> lk(g_router_req_log_mu);
+	if (auto it = g_router_req_log_by_fd.find(fd);
+	    it != g_router_req_log_by_fd.end() && it->second) {
+		if (it->second->error.empty() && !msg.empty())
+			it->second->error.assign(msg);
+	}
+}
+
+struct RouterRequestLogScope {
+	int fd = -1;
+	RouterRequestLogContext ctx;
+
+	RouterRequestLogScope(int client_fd, std::string method, std::string path,
+	                      std::string request_id, bool quiet_poll)
+	    : fd(client_fd)
+	{
+		ctx.method = std::move(method);
+		ctx.path = std::move(path);
+		ctx.request_id = std::move(request_id);
+		ctx.quiet_poll = quiet_poll;
+		ctx.t_start = std::chrono::steady_clock::now();
+		std::lock_guard<std::mutex> lk(g_router_req_log_mu);
+		g_router_req_log_by_fd[fd] = &ctx;
+	}
+
+	~RouterRequestLogScope()
+	{
+		{
+			std::lock_guard<std::mutex> lk(g_router_req_log_mu);
+			g_router_req_log_by_fd.erase(fd);
+		}
+		if (ctx.status == 0)
+			return;
+		log::LogLevel lvl = log::LogLevel::Info;
+		if (ctx.status >= 500)
+			lvl = log::LogLevel::Error;
+		else if (ctx.status >= 400)
+			lvl = log::LogLevel::Warn;
+		else if (ctx.quiet_poll)
+			lvl = log::LogLevel::Debug;
+		if (!log::should_log(lvl))
+			return;
+
+		const double elapsed_ms = std::chrono::duration<double, std::milli>(
+						  std::chrono::steady_clock::now() - ctx.t_start)
+		                                  .count();
+		log::LogRecord rec;
+		rec.level = lvl;
+		rec.component = "router";
+		rec.request_id = ctx.request_id;
+		rec.model = ctx.model;
+		rec.message = ctx.method + " " + ctx.path + " " + std::to_string(ctx.status);
+		rec.fields.push_back(log::LogField::str("method", ctx.method));
+		rec.fields.push_back(log::LogField::str("path", ctx.path));
+		rec.fields.push_back(log::LogField::i64("status", ctx.status));
+		if (ctx.has_stream)
+			rec.fields.push_back(log::LogField::boolean("stream", ctx.stream));
+		rec.fields.push_back(log::LogField::f64("elapsed_ms", elapsed_ms));
+		if (!ctx.error.empty()) {
+			rec.fields.push_back(
+				log::LogField::str("error", log::redact_secrets(ctx.error)));
+		}
+		log::emit(std::move(rec));
+	}
+};
+
+bool is_router_quiet_poll(std::string_view method, std::string_view path)
+{
+	if (method != "GET" && method != "HEAD")
+		return false;
+	return path == "/health" || path == "/v1/health" || path == "/v1/status" ||
+	       path == "/metrics" || path == "/slots" || path == "/v1/models" ||
+	       path == "/v1/logs" || path == "/v1/logs/stream" || path == "/api/version" ||
+	       path == "/api/tags" || path == "/api/ps";
+}
+
+bool parse_strict_u64(std::string_view s, uint64_t &out)
+{
+	if (s.empty())
+		return false;
+	for (unsigned char c : s) {
+		if (c < '0' || c > '9')
+			return false;
+	}
+	std::string tmp(s);
+	char *endp = nullptr;
+	errno = 0;
+	unsigned long long v = std::strtoull(tmp.c_str(), &endp, 10);
+	if (errno != 0 || !endp || *endp != '\0')
+		return false;
+	out = static_cast<uint64_t>(v);
+	return true;
+}
+
+JsonValue make_router_logging_config_json(const log::LogRuntimeState &st)
+{
+	JsonValue cfg = JsonValue::make_object();
+	cfg["level"] = log::log_level_name(st.effective_level);
+	cfg["format"] = log::log_format_name(st.format);
+	cfg["log_prompts"] = st.log_prompts;
+	cfg["full_logging"] = st.full_logging;
+	cfg["os_log"] = st.os_log;
+	cfg["file_enabled"] = st.file_enabled;
+	return cfg;
+}
+
+bool has_any_log_override(const log::LogConfigOverrides &ov)
+{
+	return ov.level.has_value() || ov.format.has_value() || ov.file_path.has_value() ||
+	       ov.max_file_mb.has_value() || ov.max_backups.has_value() || ov.os_log.has_value() ||
+	       ov.log_prompts.has_value() || ov.full_logging.has_value();
+}
+
 void append_cors_headers(std::ostringstream &oss, const http::HttpReplyContext &cors)
 {
 	if (!cors.allow_origin.empty())
 		oss << "Access-Control-Allow-Origin: " << cors.allow_origin << "\r\n";
 	if (cors.vary)
 		oss << "Vary: Origin\r\n";
+	if (!cors.request_id.empty() && !http::has_bare_cr_or_lf(cors.request_id))
+		oss << "X-Request-Id: " << cors.request_id << "\r\n";
 }
 
 void send_http_response(int fd, int status, const char *content_type, std::string_view body,
                         const http::HttpReplyContext &cors, const std::string &extra_headers = "")
 {
+	record_router_req_status(fd, status);
 	(void)http::send_http_response(fd, status, content_type ? content_type : "", body, cors,
 	                               extra_headers);
 }
@@ -164,6 +314,7 @@ void send_error_envelope(int fd, int status, ErrorEnvelope env, const char *open
                          const char *openai_code, const char *anthropic_type,
                          const std::string &message, const http::HttpReplyContext &cors)
 {
+	record_router_req_error(fd, message);
 	JsonValue root = JsonValue::make_object();
 	if (env == ErrorEnvelope::Ollama) {
 		root["error"] = message;
@@ -673,6 +824,16 @@ void print_router_usage()
 		"children\n"
 		"  --socket PATH                macrdnad Unix socket for telemetry (default: "
 		"$MACRDNA_SOCKET)\n"
+		"  --log-level LVL              Log level: error|warn|info|debug (default: info)\n"
+		"  --log-format FMT             Log format: text|json (default: text)\n"
+		"  --log-file PATH              Optional rotating log file path (0600)\n"
+		"  --log-max-mb N               Max size per log file in MiB (1..1024, default: "
+		"50)\n"
+		"  --log-backups N              Max rotated log backups (0..20, default: 3)\n"
+		"  --os-log / --no-os-log       Emit or disable macOS unified log "
+		"(dev.cinder.engine)\n"
+		"  --log-prompts                Record full prompt inputs in logs (emits warning)\n"
+		"  --full-logging               Enable debug level + untruncated payload logging\n"
 		"  -h, --help                   Show this help text\n");
 }
 
@@ -845,6 +1006,59 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 		} else if (a == "--socket" || split_eq("--socket", v)) {
 			if (!need_val("--socket", v)) return -EINVAL;
 			out.socket_path = v;
+		} else if (a == "--log-level" || split_eq("--log-level", v)) {
+			if (!need_val("--log-level", v))
+				return -EINVAL;
+			log::LogLevel lvl = log::LogLevel::Info;
+			if (!log::parse_log_level(v, lvl)) {
+				err = "invalid --log-level '" + v +
+				      "' (expected error|warn|info|debug)";
+				return -EINVAL;
+			}
+			out.log.level = lvl;
+		} else if (a == "--log-format" || split_eq("--log-format", v)) {
+			if (!need_val("--log-format", v))
+				return -EINVAL;
+			log::LogFormat fmt = log::LogFormat::Text;
+			if (!log::parse_log_format(v, fmt)) {
+				err = "invalid --log-format '" + v + "' (expected text|json)";
+				return -EINVAL;
+			}
+			out.log.format = fmt;
+		} else if (a == "--log-file" || split_eq("--log-file", v)) {
+			if (!need_val("--log-file", v))
+				return -EINVAL;
+			if (v.empty()) {
+				err = "--log-file must not be empty";
+				return -EINVAL;
+			}
+			out.log.file_path = v;
+		} else if (a == "--log-max-mb" || split_eq("--log-max-mb", v)) {
+			if (!need_val("--log-max-mb", v))
+				return -EINVAL;
+			uint32_t mb = 0u;
+			if (!parse_u32_range(v, 1u, 1024u, mb)) {
+				err = "invalid --log-max-mb '" + v + "' (expected 1..1024)";
+				return -EINVAL;
+			}
+			out.log.max_file_mb = mb;
+		} else if (a == "--log-backups" || split_eq("--log-backups", v)) {
+			if (!need_val("--log-backups", v))
+				return -EINVAL;
+			uint32_t nb = 0u;
+			if (!parse_u32_range(v, 0u, 20u, nb)) {
+				err = "invalid --log-backups '" + v + "' (expected 0..20)";
+				return -EINVAL;
+			}
+			out.log.max_backups = nb;
+		} else if (a == "--os-log") {
+			out.log.os_log = true;
+		} else if (a == "--no-os-log") {
+			out.log.os_log = false;
+		} else if (a == "--log-prompts") {
+			out.log.log_prompts = true;
+		} else if (a == "--full-logging") {
+			out.log.full_logging = true;
 		} else {
 			err = "unknown router option: " + a;
 			return -EINVAL;
@@ -1776,6 +1990,22 @@ int CinderRouterServer::start(std::string *err)
 	if (opts_.socket_path.empty())
 		opts_.socket_path = default_socket_path();
 
+	if (!opts_.logger_initialized &&
+	    (has_any_log_override(cfg_.log) ||
+	     (opts_.cli_overrides && has_any_log_override(opts_.cli_overrides->log)))) {
+		const log::LogConfigOverrides cli_ov =
+			opts_.cli_overrides ? opts_.cli_overrides->log : log::LogConfigOverrides{};
+		if (int lrc = log::init(log::resolve_log_config(cli_ov, cfg_.log), err); lrc != 0)
+			return lrc;
+	}
+	const log::LogRuntimeState rlog = log::runtime_state();
+	if (!cfg_.log.level.has_value())
+		cfg_.log.level = rlog.configured_level;
+	if (!cfg_.log.log_prompts.has_value())
+		cfg_.log.log_prompts = rlog.log_prompts;
+	if (!cfg_.log.full_logging.has_value())
+		cfg_.log.full_logging = rlog.full_logging;
+
 	ChildProcessOps ops;
 	if (injected_child_ops_.has_value()) {
 		ops          = *injected_child_ops_;
@@ -1803,6 +2033,8 @@ int CinderRouterServer::start(std::string *err)
 			std::max<uint32_t>(1000u, saturate_sec_to_ms(cfg_.shutdown_timeout_sec));
 		popts.calibration_path = cfg_.calibration_path;
 		popts.no_calibration = cfg_.no_calibration;
+		popts.log = cfg_.log;
+		popts.log.format = log::LogFormat::Json;
 		ops = make_posix_child_ops(paths_, runtime_dir_, popts);
 	}
 	{
@@ -1891,6 +2123,7 @@ void CinderRouterServer::stop()
 		return;
 	started_ = false;
 	stop_requested_.store(true, std::memory_order_release);
+	log::notify_ring_shutdown();
 
 	if (wake_pipe_[1] >= 0) {
 		char b = 1;
@@ -2036,6 +2269,22 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 	}
 	if (ov.keep_awake.has_value())
 		cfg.keep_awake = *ov.keep_awake;
+	if (ov.log.level.has_value())
+		cfg.log.level = ov.log.level;
+	if (ov.log.format.has_value())
+		cfg.log.format = ov.log.format;
+	if (ov.log.file_path.has_value())
+		cfg.log.file_path = ov.log.file_path;
+	if (ov.log.max_file_mb.has_value())
+		cfg.log.max_file_mb = ov.log.max_file_mb;
+	if (ov.log.max_backups.has_value())
+		cfg.log.max_backups = ov.log.max_backups;
+	if (ov.log.os_log.has_value())
+		cfg.log.os_log = ov.log.os_log;
+	if (ov.log.log_prompts.has_value())
+		cfg.log.log_prompts = ov.log.log_prompts;
+	if (ov.log.full_logging.has_value())
+		cfg.log.full_logging = ov.log.full_logging;
 	if (ov.no_calibration) {
 		cfg.no_calibration = true;
 		cfg.calibration_path.clear();
@@ -2228,19 +2477,30 @@ void CinderRouterServer::handle_connection(int client_fd)
 		&rerr);
 	if (rrc < 0)
 		return;
+
+	std::string incoming_req_id;
+	if (auto it = req.headers.find("x-request-id"); it != req.headers.end())
+		incoming_req_id = it->second;
+	const std::string req_id = log::sanitize_or_generate_request_id(incoming_req_id);
+	RouterRequestLogScope req_log(client_fd, req.method.empty() ? "UNKNOWN" : req.method,
+	                              req.path.empty() ? "/" : req.path, req_id,
+	                              is_router_quiet_poll(req.method, req.path));
+
 	const ErrorEnvelope err_env =
 		req.path.empty() ? ErrorEnvelope::OpenAi : error_envelope_for_path(req.path);
+	http::HttpReplyContext base_ctx{};
+	base_ctx.request_id = req_id;
 	if (rrc > 0) {
 		if (rrc == 413) {
 			send_error_envelope(client_fd, 413, err_env, "invalid_request_error",
 			                    "payload_too_large", "request_too_large",
 			                    rerr.empty() ? "request payload too large" : rerr,
-			                    http::HttpReplyContext{});
+			                    base_ctx);
 		} else {
 			send_error_envelope(client_fd, rrc, err_env, "invalid_request_error",
 			                    "bad_request", "invalid_request_error",
 			                    rerr.empty() ? http::http_status_text(rrc) : rerr,
-			                    http::HttpReplyContext{});
+			                    base_ctx);
 		}
 		return;
 	}
@@ -2252,14 +2512,13 @@ void CinderRouterServer::handle_connection(int client_fd)
 			send_error_envelope(
 				client_fd, 403, err_env, "invalid_request_error", "host_forbidden",
 				"permission_error",
-				"non-loopback Host header rejected on loopback listener",
-				http::HttpReplyContext{});
+				"non-loopback Host header rejected on loopback listener", base_ctx);
 			return;
 		}
 	}
 
-	/* Evaluate CORS */
-	http::HttpReplyContext cors{};
+	/* Evaluate CORS (preserves request_id). */
+	http::HttpReplyContext cors = base_ctx;
 	bool origin_rejected = false;
 	http::evaluate_cors_policy(req.headers, cors_cfg_, /*allow_scope_hdr=*/false,
 	                           /*is_preflight=*/(req.method == "OPTIONS"), cors,
@@ -2268,7 +2527,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	if (origin_rejected) {
 		send_error_envelope(client_fd, 403, err_env, "invalid_request_error",
 		                    "origin_forbidden", "permission_error",
-		                    "Origin not allowed by CORS policy", http::HttpReplyContext{});
+		                    "Origin not allowed by CORS policy", base_ctx);
 		return;
 	}
 
@@ -2284,8 +2543,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	    cors_cfg_.allowed.empty() && http::is_cross_site_fetch(req.headers)) {
 		send_error_envelope(client_fd, 403, err_env, "invalid_request_error",
 		                    "cross_site_forbidden", "permission_error",
-		                    "cross-site browser " + req.method + " rejected",
-		                    http::HttpReplyContext{});
+		                    "cross-site browser " + req.method + " rejected", base_ctx);
 		return;
 	}
 	/* Health endpoints are always unauthenticated */
@@ -2708,7 +2966,44 @@ void CinderRouterServer::handle_connection(int client_fd)
 		root["hardware"]    = std::move(hw);
 		root["models"]      = std::move(models);
 		root["keep_awake_active"] = keep_awake_ && keep_awake_->is_active();
+		root["logging"] = make_router_logging_config_json(log::runtime_state());
 		send_http_response(client_fd, 200, "application/json", json_stringify(root), cors);
+		return;
+	}
+
+	/* GET /v1/logs */
+	if (req.path == "/v1/logs") {
+		if (req.method != "GET") {
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
+			return;
+		}
+		handle_logs_list(client_fd, cors, req.target, req.headers);
+		return;
+	}
+
+	/* GET /v1/logs/stream */
+	if (req.path == "/v1/logs/stream") {
+		if (req.method != "GET") {
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
+			return;
+		}
+		handle_logs_stream(client_fd, cors, req.target, req.headers);
+		return;
+	}
+
+	/* POST /v1/logs/config */
+	if (req.path == "/v1/logs/config") {
+		if (req.method != "POST") {
+			send_error_json(client_fd, 405, false, "invalid_request_error",
+			                "method_not_allowed", "invalid_request_error",
+			                "method not allowed", cors);
+			return;
+		}
+		handle_logs_config(client_fd, cors, req.body, req.headers);
 		return;
 	}
 
@@ -3728,8 +4023,10 @@ void CinderRouterServer::handle_observer_child_get(int client_fd,
 	std::ostringstream up_req;
 	up_req << "GET " << child_path << " HTTP/1.1\r\n"
 	       << "Host: 127.0.0.1:" << child_port << "\r\n"
-	       << "Authorization: Bearer " << acq.lease.child_token() << "\r\n"
-	       << "Connection: close\r\n\r\n";
+	       << "Authorization: Bearer " << acq.lease.child_token() << "\r\n";
+	if (!cors.request_id.empty() && !http::has_bare_cr_or_lf(cors.request_id))
+		up_req << "X-Request-Id: " << cors.request_id << "\r\n";
+	up_req << "Connection: close\r\n\r\n";
 	const std::string up_req_str = up_req.str();
 	if (!http::send_all_fd(upstream_fd, up_req_str.data(), up_req_str.size(), remaining_ms())) {
 		fail_telemetry("failed to send telemetry request to model child '" + m->id + "'");
@@ -3950,8 +4247,10 @@ int CinderRouterServer::forward_http_to_child(
 		up_req << "Content-Type: " << outbound_content_type << "\r\n";
 	if (method == "POST" || !outbound_body.empty())
 		up_req << "Content-Length: " << outbound_body.size() << "\r\n";
-	up_req << "Authorization: Bearer " << acq.lease.child_token() << "\r\n"
-	       << "Connection: close\r\n";
+	up_req << "Authorization: Bearer " << acq.lease.child_token() << "\r\n";
+	if (!cors.request_id.empty() && !http::has_bare_cr_or_lf(cors.request_id))
+		up_req << "X-Request-Id: " << cors.request_id << "\r\n";
+	up_req << "Connection: close\r\n";
 	for (const char *fwd_hdr : {"anthropic-version", "anthropic-beta", "accept"}) {
 		if (auto it = req_headers.find(fwd_hdr); it != req_headers.end())
 			up_req << fwd_hdr << ": " << it->second << "\r\n";
@@ -4036,8 +4335,9 @@ int CinderRouterServer::forward_http_to_child(
 	std::vector<std::pair<std::string, std::string>> up_headers;
 	up_headers.reserve(up_head.headers.size());
 	for (const auto &[low_k, val] : up_head.headers) {
-		if (low_k == "connection" || low_k == "transfer-encoding" || low_k == "keep-alive" ||
-		    low_k == "access-control-allow-origin" || low_k == "vary") {
+		if (low_k == "connection" || low_k == "transfer-encoding" ||
+		    low_k == "keep-alive" || low_k == "access-control-allow-origin" ||
+		    low_k == "vary" || low_k == "x-request-id") {
 			continue;
 		}
 		up_headers.emplace_back(low_k, val);
@@ -4050,6 +4350,9 @@ int CinderRouterServer::forward_http_to_child(
 	const bool is_ndjson = ct_low.find("application/x-ndjson") != std::string::npos;
 	const bool is_json       = ct_low.find("application/json") != std::string::npos;
 	const bool is_audio = ct_low.rfind("audio/", 0u) == 0u;
+	record_router_req_status(client_fd, up_status, canonical_id,
+	                         is_sse || is_ndjson ||
+	                                 (is_audio && (up_chunked || !up_content_len.has_value())));
 
 	/* Path A: Streaming SSE / NDJSON / chunked audio relay */
 	if (is_sse || is_ndjson || (is_audio && (up_chunked || !up_content_len.has_value()))) {
@@ -4432,6 +4735,456 @@ int CinderRouterServer::forward_http_to_child(
 	return (client_ok && body_ok) ? up_status : 0;
 }
 
+namespace
+{
+
+bool parse_router_log_query_filter(int client_fd, const http::HttpReplyContext &cors,
+                                   std::string_view req_target, log::LogFilter &filter,
+                                   bool &has_after_out)
+{
+	filter = log::LogFilter{};
+	has_after_out = false;
+	if (auto v = find_query_param(req_target, "after")) {
+		if (!v->empty()) {
+			if (!parse_strict_u64(*v, filter.after_seq)) {
+				send_error_json(client_fd, 400, false, "invalid_request_error",
+				                "invalid_after", "invalid_request_error",
+				                "'after' must be a non-negative integer", cors);
+				return false;
+			}
+			has_after_out = true;
+		}
+	}
+	if (auto v = find_query_param(req_target, "limit")) {
+		uint64_t lim = 0u;
+		if (!parse_strict_u64(*v, lim) || lim < 1u || lim > 2000u) {
+			send_error_json(client_fd, 400, false, "invalid_request_error",
+			                "invalid_limit", "invalid_request_error",
+			                "'limit' must be an integer between 1 and 2000", cors);
+			return false;
+		}
+		filter.limit = static_cast<size_t>(lim);
+	}
+	if (auto v = find_query_param(req_target, "level")) {
+		if (!v->empty() && !log::parse_log_level(*v, filter.min_level)) {
+			send_error_json(client_fd, 400, false, "invalid_request_error",
+			                "invalid_level", "invalid_request_error",
+			                "invalid 'level' (expected error, warn, info, or debug)",
+			                cors);
+			return false;
+		}
+	}
+	if (auto v = find_query_param(req_target, "component"))
+		filter.component = *v;
+	if (auto v = find_query_param(req_target, "q"))
+		filter.query = *v;
+	return true;
+}
+
+} /* namespace */
+
+bool CinderRouterServer::require_logs_loopback(
+	int client_fd, const std::unordered_map<std::string, std::string> &headers,
+	const http::HttpReplyContext &cors, const char *endpoint_label)
+{
+	if (!opts_.api_key.empty())
+		return true;
+	http::HttpReplyContext err_ctx{};
+	err_ctx.request_id = cors.request_id;
+	if (!http::is_loopback_peer(client_fd)) {
+		send_error_json(client_fd, 403, false, "permission_error", "loopback_required",
+		                "permission_error",
+		                std::string(endpoint_label) +
+		                        " requires loopback access or --api-key authentication",
+		                err_ctx);
+		return false;
+	}
+	std::string hdr_err;
+	if (!http::validate_loopback_request_headers(headers, &hdr_err)) {
+		send_error_json(client_fd, 403, false, "permission_error", "origin_forbidden",
+		                "permission_error",
+		                hdr_err.empty() ? "cross-origin log request rejected" : hdr_err,
+		                err_ctx);
+		return false;
+	}
+	return true;
+}
+
+void CinderRouterServer::handle_logs_list(
+	int client_fd, const http::HttpReplyContext &cors, std::string_view req_target,
+	const std::unordered_map<std::string, std::string> &headers)
+{
+	if (!require_logs_loopback(client_fd, headers, cors, "GET /v1/logs"))
+		return;
+
+	log::LogFilter filter;
+	bool has_after = false;
+	if (!parse_router_log_query_filter(client_fd, cors, req_target, filter, has_after))
+		return;
+	const bool has_cursor = has_after;
+
+	const std::optional<std::string> model_q = find_query_param(req_target, "model");
+	uint64_t next_seq = 0u;
+	std::vector<log::LogRecord> recs;
+	if (model_q.has_value()) {
+		const RouterConfig cfg = copy_config();
+		const RouterModelConfig *m = nullptr;
+		const RouterProfile *prof = nullptr;
+		if (model_q->empty() || !resolve_router_model_name(cfg, *model_q, m, prof) || !m) {
+			send_error_json(client_fd, 404, false, "invalid_request_error",
+			                "model_not_found", "not_found_error",
+			                "unknown model: " + *model_q, cors);
+			return;
+		}
+		record_router_req_status(client_fd, 200, m->id);
+		recs = read_child_log_records(runtime_dir_, m->id, filter, &next_seq, nullptr,
+		                              has_cursor);
+	} else {
+		log::LogFilter snap_filter = filter;
+		if (!has_cursor)
+			snap_filter.limit = SIZE_MAX;
+		recs = log::snapshot_ring(snap_filter, &next_seq);
+		if (!has_cursor && filter.limit > 0u && recs.size() > filter.limit)
+			recs.erase(recs.begin(),
+			           recs.end() - static_cast<std::ptrdiff_t>(filter.limit));
+	}
+
+	std::string out;
+	out.reserve(recs.size() * 256u + 256u);
+	out += "{\"records\":[";
+	for (size_t i = 0u; i < recs.size(); ++i) {
+		if (i > 0u)
+			out.push_back(',');
+		out += log::format_record_json(recs[i]);
+	}
+	out += "],\"next_seq\":";
+	out += std::to_string(next_seq);
+	out += ",\"config\":";
+	out += json_stringify(make_router_logging_config_json(log::runtime_state()));
+	out += "}";
+	send_http_response(client_fd, 200, "application/json", out, cors);
+}
+
+void CinderRouterServer::handle_logs_stream(
+	int client_fd, const http::HttpReplyContext &cors, std::string_view req_target,
+	const std::unordered_map<std::string, std::string> &headers)
+{
+	if (!require_logs_loopback(client_fd, headers, cors, "GET /v1/logs/stream"))
+		return;
+
+	log::LogFilter filter;
+	bool has_after = false;
+	if (!parse_router_log_query_filter(client_fd, cors, req_target, filter, has_after))
+		return;
+	bool has_last_event_id = false;
+	if (auto it = headers.find("last-event-id"); it != headers.end()) {
+		uint64_t last_id = 0u;
+		const std::string trimmed = trim_ws(it->second);
+		if (!trimmed.empty() && parse_strict_u64(trimmed, last_id)) {
+			filter.after_seq = last_id;
+			has_last_event_id = true;
+		}
+	}
+	const bool has_cursor = has_after || has_last_event_id;
+
+	const std::optional<std::string> model_q = find_query_param(req_target, "model");
+	bool child_mode = false;
+	std::string target_model_id;
+	if (model_q.has_value()) {
+		const RouterConfig cfg = copy_config();
+		const RouterModelConfig *m = nullptr;
+		const RouterProfile *prof = nullptr;
+		if (model_q->empty() || !resolve_router_model_name(cfg, *model_q, m, prof) || !m) {
+			send_error_json(client_fd, 404, false, "invalid_request_error",
+			                "model_not_found", "not_found_error",
+			                "unknown model: " + *model_q, cors);
+			return;
+		}
+		child_mode = true;
+		target_model_id = m->id;
+	}
+
+	int cur = active_log_streams_.load(std::memory_order_relaxed);
+	while (cur < 8 &&
+	       !active_log_streams_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+	                                                  std::memory_order_relaxed)) {}
+	if (cur >= 8) {
+		send_error_json(client_fd, 429, false, "rate_limit_error", "too_many_log_streams",
+		                "rate_limit_error", "too many concurrent log streams (max 8)",
+		                cors);
+		return;
+	}
+	struct StreamGuard {
+		std::atomic<int> &ctr;
+		~StreamGuard()
+		{
+			ctr.fetch_sub(1, std::memory_order_acq_rel);
+		}
+	} stream_guard{active_log_streams_};
+
+	if (!http::send_sse_headers(client_fd, cors, "text/event-stream; charset=utf-8"))
+		return;
+	record_router_req_status(client_fd, 200, target_model_id, /*stream=*/true);
+
+	uint64_t last_seq = filter.after_seq;
+	auto last_send = std::chrono::steady_clock::now();
+
+	auto send_batch = [&](const std::vector<log::LogRecord> &recs) -> bool {
+		for (const log::LogRecord &rec : recs) {
+			std::string frame;
+			frame.reserve(256u);
+			frame += "id: ";
+			frame += std::to_string(rec.seq);
+			frame += "\nevent: log\ndata: ";
+			frame += log::format_record_json(rec);
+			frame += "\n\n";
+			if (!http::send_chunked_frame(client_fd, frame))
+				return false;
+			if (rec.seq > last_seq)
+				last_seq = rec.seq;
+			last_send = std::chrono::steady_clock::now();
+		}
+		return true;
+	};
+
+	auto client_gone = [&]() -> bool {
+		if (stop_requested_.load(std::memory_order_acquire))
+			return true;
+		pollfd pfd{client_fd, POLLIN | POLLHUP | POLLERR, 0};
+		const int pr = ::poll(&pfd, 1, 0);
+		if (pr > 0 && client_disconnected(client_fd, pfd.revents))
+			return true;
+		return false;
+	};
+
+	if (child_mode) {
+		ChildLogCursor cursor;
+		uint64_t snap_next = last_seq;
+		const std::vector<log::LogRecord> backlog = read_child_log_records(
+			runtime_dir_, target_model_id, filter, &snap_next, &cursor, has_cursor);
+		if (!send_batch(backlog))
+			return;
+		if (snap_next > last_seq)
+			last_seq = snap_next;
+
+		const size_t backlog_limit = filter.limit > 0u ? filter.limit : 200u;
+		bool drain_immediately = has_cursor && (backlog.size() >= backlog_limit);
+
+		while (!stop_requested_.load(std::memory_order_acquire)) {
+			if (client_gone())
+				return;
+			if (!drain_immediately) {
+				for (int slice = 0; slice < 4; ++slice) {
+					if (stop_requested_.load(std::memory_order_acquire) ||
+					    client_gone())
+						return;
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				}
+			}
+			if (stop_requested_.load(std::memory_order_acquire) || client_gone())
+				return;
+
+			bool reset = false;
+			log::LogFilter poll_filter = filter;
+			poll_filter.after_seq = last_seq;
+			poll_filter.limit = 2000u;
+			const std::vector<log::LogRecord> batch = poll_child_log_records(
+				runtime_dir_, target_model_id, poll_filter, cursor, &reset);
+			if (reset)
+				last_seq = 0u;
+			drain_immediately = (batch.size() >= poll_filter.limit);
+			if (!batch.empty()) {
+				if (!send_batch(batch))
+					return;
+			} else if (std::chrono::steady_clock::now() - last_send >=
+			           std::chrono::seconds(15)) {
+				if (!http::send_chunked_frame(client_fd, ": keepalive\n\n"))
+					return;
+				last_send = std::chrono::steady_clock::now();
+			}
+		}
+	} else {
+		if (!has_cursor) {
+			log::LogFilter snap_filter = filter;
+			snap_filter.limit = SIZE_MAX;
+			uint64_t snap_next = last_seq;
+			std::vector<log::LogRecord> batch =
+				log::snapshot_ring(snap_filter, &snap_next);
+			if (filter.limit > 0u && batch.size() > filter.limit) {
+				batch.erase(batch.begin(),
+				            batch.end() -
+				                    static_cast<std::ptrdiff_t>(filter.limit));
+			}
+			if (!send_batch(batch))
+				return;
+			if (snap_next > last_seq)
+				last_seq = snap_next;
+		} else {
+			const size_t backlog_batch = filter.limit > 0u ? filter.limit : 200u;
+			while (!stop_requested_.load(std::memory_order_acquire)) {
+				uint64_t snap_next = last_seq;
+				filter.after_seq = last_seq;
+				filter.limit = backlog_batch;
+				const std::vector<log::LogRecord> batch =
+					log::snapshot_ring(filter, &snap_next);
+				if (!send_batch(batch))
+					return;
+				if (snap_next > last_seq)
+					last_seq = snap_next;
+				if (batch.size() < backlog_batch)
+					break;
+			}
+		}
+
+		while (!stop_requested_.load(std::memory_order_acquire)) {
+			if (client_gone())
+				return;
+			(void)log::wait_for_ring(last_seq, 250);
+			if (stop_requested_.load(std::memory_order_acquire) || client_gone())
+				return;
+
+			uint64_t snap_next = last_seq;
+			filter.after_seq = last_seq;
+			filter.limit = 2000u;
+			const std::vector<log::LogRecord> batch =
+				log::snapshot_ring(filter, &snap_next);
+			if (!batch.empty()) {
+				if (!send_batch(batch))
+					return;
+			} else if (std::chrono::steady_clock::now() - last_send >=
+			           std::chrono::seconds(15)) {
+				if (!http::send_chunked_frame(client_fd, ": keepalive\n\n"))
+					return;
+				last_send = std::chrono::steady_clock::now();
+			}
+			if (snap_next > last_seq)
+				last_seq = snap_next;
+		}
+	}
+
+	(void)http::send_chunked_eof(client_fd);
+}
+
+void CinderRouterServer::handle_logs_config(
+	int client_fd, const http::HttpReplyContext &cors, const std::string &body,
+	const std::unordered_map<std::string, std::string> &headers)
+{
+	if (!require_logs_loopback(client_fd, headers, cors, "POST /v1/logs/config"))
+		return;
+
+	JsonValue j;
+	std::string jerr;
+	if (json_parse(body, j, &jerr) != 0 || !j.is_object()) {
+		send_error_json(client_fd, 400, false, "invalid_request_error", "invalid_json",
+		                "invalid_request_error",
+		                jerr.empty() ? "request body must be a JSON object" : jerr, cors);
+		return;
+	}
+
+	std::optional<log::LogLevel> level_opt;
+	std::optional<bool> log_prompts_opt;
+	std::optional<bool> full_logging_opt;
+
+	for (const auto &[k, v] : j.as_object()) {
+		if (k == "level") {
+			if (!v.is_string()) {
+				send_error_json(client_fd, 400, false, "invalid_request_error",
+				                "invalid_param", "invalid_request_error",
+				                "'level' must be a string", cors);
+				return;
+			}
+			log::LogLevel lvl = log::LogLevel::Info;
+			if (!log::parse_log_level(v.as_string(), lvl)) {
+				send_error_json(
+					client_fd, 400, false, "invalid_request_error",
+					"invalid_level", "invalid_request_error",
+					"invalid 'level' (expected error, warn, info, or debug)",
+					cors);
+				return;
+			}
+			level_opt = lvl;
+		} else if (k == "log_prompts") {
+			if (!v.is_bool()) {
+				send_error_json(client_fd, 400, false, "invalid_request_error",
+				                "invalid_param", "invalid_request_error",
+				                "'log_prompts' must be a boolean", cors);
+				return;
+			}
+			log_prompts_opt = v.as_bool();
+		} else if (k == "full_logging") {
+			if (!v.is_bool()) {
+				send_error_json(client_fd, 400, false, "invalid_request_error",
+				                "invalid_param", "invalid_request_error",
+				                "'full_logging' must be a boolean", cors);
+				return;
+			}
+			full_logging_opt = v.as_bool();
+		} else {
+			send_error_json(client_fd, 400, false, "invalid_request_error",
+			                "unknown_field", "invalid_request_error",
+			                "unknown field '" + k + "' in /v1/logs/config", cors);
+			return;
+		}
+	}
+
+	std::string warning;
+	const log::LogRuntimeState st =
+		log::update_runtime_config(level_opt, log_prompts_opt, full_logging_opt, &warning);
+
+	{
+		std::lock_guard<std::mutex> clk(cfg_mu_);
+		cfg_.log.level = st.configured_level;
+		cfg_.log.log_prompts = st.log_prompts;
+		cfg_.log.full_logging = st.full_logging;
+	}
+
+	if (pool_) {
+		pool_->set_runtime_log_overrides(st.configured_level, st.log_prompts,
+		                                 st.full_logging);
+		JsonValue fwd = JsonValue::make_object();
+		fwd["level"] = log::log_level_name(st.configured_level);
+		fwd["log_prompts"] = st.log_prompts;
+		fwd["full_logging"] = st.full_logging;
+		const std::string fwd_body = json_stringify(fwd);
+
+		const PoolStatusSnapshot snap = pool_->snapshot();
+		for (const SlotStatus &sl : snap.slots) {
+			if (sl.state != SlotState::Ready)
+				continue;
+			AcquireResult acq = pool_->acquire_observer(sl.id);
+			if (!acq.ok())
+				continue;
+			const uint16_t child_port = acq.lease.port();
+			int up_fd = connect_loopback_with_timeout(child_port, 1000);
+			if (up_fd < 0)
+				continue;
+			std::ostringstream up_req;
+			up_req << "POST /v1/logs/config HTTP/1.1\r\n"
+			       << "Host: 127.0.0.1:" << child_port << "\r\n"
+			       << "Authorization: Bearer " << acq.lease.child_token() << "\r\n"
+			       << "Content-Type: application/json\r\n"
+			       << "Content-Length: " << fwd_body.size() << "\r\n";
+			if (!cors.request_id.empty() && !http::has_bare_cr_or_lf(cors.request_id))
+				up_req << "X-Request-Id: " << cors.request_id << "\r\n";
+			up_req << "Connection: close\r\n\r\n" << fwd_body;
+			const std::string req_str = up_req.str();
+			if (http::send_all_fd(up_fd, req_str.data(), req_str.size(), 1500)) {
+				http::HttpResponseHead ignore_head;
+				std::string ignore_left;
+				(void)http::read_http_response_head(up_fd, ignore_left, ignore_head,
+				                                    1500, nullptr);
+			}
+			::close(up_fd);
+		}
+	}
+
+	JsonValue resp = JsonValue::make_object();
+	resp["status"] = "ok";
+	resp["config"] = make_router_logging_config_json(st);
+	resp["warning"] = warning;
+	send_http_response(client_fd, 200, "application/json", json_stringify(resp), cors);
+}
+
 int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &args)
 {
 	RouterCliOverrides ov;
@@ -4459,8 +5212,22 @@ int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &
 
 	apply_cli_overrides_to_config(cfg, ov);
 
+	{
+		const char *xpc = std::getenv("XPC_SERVICE_NAME");
+		const bool under_launchd =
+			(::getppid() == 1) || (xpc && std::strncmp(xpc, "com.cinder.", 11) == 0);
+		std::string lerr;
+		if (log::init(log::resolve_log_config(ov.log, cfg.log, under_launchd), &lerr) !=
+		    0) {
+			std::fprintf(stderr, "cinder serve --router: logger init failed: %s\n",
+			             lerr.c_str());
+			return 1;
+		}
+	}
+
 	RouterServerOptions opts;
 	opts.config          = cfg;
+	opts.logger_initialized = true;
 	opts.cli_overrides   = ov;
 	opts.allow_auto_pull = ov.allow_auto_pull;
 	opts.max_connections = ov.max_connections.value_or(64u);

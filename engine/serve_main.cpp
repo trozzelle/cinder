@@ -5,6 +5,7 @@
  * SIGINT/SIGTERM self-pipe shutdown for llama-swap and launchd.
  */
 #include "cli_options.h"
+#include "log.h"
 #include "server.h"
 #include "model_fit.h"
 #include "model_session_bootstrap.h"
@@ -106,6 +107,19 @@ void print_usage(const char *prog)
 		"unlimited, default: -1)\n"
 		"  --strict-thinking           Forbid unsolicited <think> blocks when thinking is "
 		"disabled\n"
+		"  --log-level <lvl>           Log level: error|warn|info|debug (default: info)\n"
+		"  --log-format <fmt>          Log format: text|json (default: text)\n"
+		"  --log-file <path>           Optional rotating log file path (0600)\n"
+		"  --log-max-mb <MB>           Max size per log file before rotation in MiB "
+		"(1..1024, default: 50)\n"
+		"  --log-backups <N>           Max rotated log backup files to retain "
+		"(0..20, default: 3)\n"
+		"  --os-log / --no-os-log      Emit or disable macOS unified log "
+		"(dev.cinder.engine)\n"
+		"  --log-prompts               Record full prompt inputs in logs "
+		"(emits startup warning)\n"
+		"  --full-logging              Enable debug level + untruncated input/output "
+		"payload logging\n"
 		"  --estimate-only             Print preflight memory/placement plan and exit (0 "
 		"fits, 3 no fit)\n"
 		"  --json                      Format --estimate-only output as JSON\n"
@@ -128,6 +142,7 @@ int main(int argc, char **argv)
 	if (const char *env_key = std::getenv("CINDER_API_KEY"); env_key && env_key[0] != '\0')
 		sopts.api_key = env_key;
 	cli::EngineCliState cli_state;
+	log::LogConfigOverrides log_ov;
 	bool estimate_only = false;
 	bool json_output   = false;
 
@@ -301,6 +316,55 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			sopts.tool_call_parser = v;
+		} else if (a == "--log-level") {
+			const char *v = req_arg(i, "--log-level");
+			log::LogLevel lvl = log::LogLevel::Info;
+			if (!v || !log::parse_log_level(v, lvl)) {
+				std::fprintf(stderr, "Error: invalid --log-level (expected "
+				                     "error|warn|info|debug)\n");
+				return 2;
+			}
+			log_ov.level = lvl;
+		} else if (a == "--log-format") {
+			const char *v = req_arg(i, "--log-format");
+			log::LogFormat fmt = log::LogFormat::Text;
+			if (!v || !log::parse_log_format(v, fmt)) {
+				std::fprintf(stderr,
+				             "Error: invalid --log-format (expected text|json)\n");
+				return 2;
+			}
+			log_ov.format = fmt;
+		} else if (a == "--log-file") {
+			const char *v = req_arg(i, "--log-file");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: --log-file must not be empty\n");
+				return 2;
+			}
+			log_ov.file_path = v;
+		} else if (a == "--log-max-mb") {
+			uint32_t mb = 0u;
+			const char *v = req_arg(i, "--log-max-mb");
+			if (!v || !cli::parse_u32(v, mb) || mb < 1u || mb > 1024u) {
+				std::fprintf(stderr, "Error: --log-max-mb must be in 1..1024\n");
+				return 2;
+			}
+			log_ov.max_file_mb = mb;
+		} else if (a == "--log-backups") {
+			uint32_t nb = 0u;
+			const char *v = req_arg(i, "--log-backups");
+			if (!v || !cli::parse_u32(v, nb) || nb > 20u) {
+				std::fprintf(stderr, "Error: --log-backups must be in 0..20\n");
+				return 2;
+			}
+			log_ov.max_backups = nb;
+		} else if (a == "--os-log") {
+			log_ov.os_log = true;
+		} else if (a == "--no-os-log") {
+			log_ov.os_log = false;
+		} else if (a == "--log-prompts") {
+			log_ov.log_prompts = true;
+		} else if (a == "--full-logging") {
+			log_ov.full_logging = true;
 		} else if (a == "--estimate-only") {
 			estimate_only = true;
 		} else if (a == "--json") {
@@ -358,6 +422,17 @@ int main(int argc, char **argv)
 						: format_fit_plan_text(sopts.engine.model_path, fp, hw, plan);
 		std::fwrite(out.data(), 1u, out.size(), stdout);
 		return plan.fits ? 0 : 3;
+	}
+
+	{
+		const char *xpc = std::getenv("XPC_SERVICE_NAME");
+		const bool under_launchd =
+			(::getppid() == 1) || (xpc && std::strncmp(xpc, "com.cinder.", 11) == 0);
+		std::string lerr;
+		if (log::init(log::resolve_log_config(log_ov, {}, under_launchd), &lerr) != 0) {
+			std::fprintf(stderr, "Error initializing logger: %s\n", lerr.c_str());
+			return 1;
+		}
 	}
 
 	if (::pipe(g_sig_pipe) != 0) {

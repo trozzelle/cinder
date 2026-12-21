@@ -22,6 +22,7 @@
 #include "grammar.h"
 #include "http_transport.h"
 #include "keep_awake.h"
+#include "log.h"
 #include "net_socket.h"
 #include "responses_store.h"
 #include "scheduler.h"
@@ -104,6 +105,7 @@ struct ServerOptions {
 	uint32_t gpu_watchdog_poll_ms = 0u; /* test seam: watchdog poll interval; 0 = auto */
 	std::function<void(int)>
 		gpu_watchdog_exit_fn; /* test seam: called instead of std::_Exit on a trip with gpu_watchdog_exit */
+	log::LogConfigOverrides log;
 };
 
 /*
@@ -419,6 +421,7 @@ private:
 	std::atomic<uint64_t> rerank_requests_total_{0u};
 	std::atomic<uint64_t> audio_requests_total_{0u};
 	std::atomic<uint64_t> tts_requests_total_{0u};
+	std::atomic<int> active_log_streams_{0};
 
 	/* Shared token trie and thinking tag IDs (built on first use, cleared on unload/stop). */
 	std::mutex trie_mu_;
@@ -603,6 +606,19 @@ private:
 	void handle_loras_delete(int fd, const std::string &name,
 	                         const std::unordered_map<std::string, std::string> &headers,
 	                         const http::HttpReplyContext &reply_ctx);
+	bool require_logs_loopback(int fd,
+	                           const std::unordered_map<std::string, std::string> &headers,
+	                           const http::HttpReplyContext &reply_ctx,
+	                           const char *endpoint_label);
+	void handle_logs_list(int fd, const std::string &query,
+	                      const std::unordered_map<std::string, std::string> &headers,
+	                      const http::HttpReplyContext &reply_ctx);
+	void handle_logs_stream(int fd, const std::string &query,
+	                        const std::unordered_map<std::string, std::string> &headers,
+	                        const http::HttpReplyContext &reply_ctx);
+	void handle_logs_config(int fd, const std::string &body,
+	                        const std::unordered_map<std::string, std::string> &headers,
+	                        const http::HttpReplyContext &reply_ctx);
 	int parse_request_lora_selection(const JsonValue &j, GenerateRequest &req,
 	                                 std::string &err) const;
 	bool reject_explicit_lora_selection(int fd, const JsonValue &j, ApiErrorStyle style,

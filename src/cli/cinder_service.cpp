@@ -4,8 +4,13 @@
 
 #include "cli/cinder_service.h"
 #include "cli/cinder_daemon_check.h"
+#include "cli/cinder_http_client.h"
+#include "json.h"
+#include "log.h"
+#include "net_socket.h"
 
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -473,8 +478,64 @@ void print_service_usage()
 
 void print_logs_usage()
 {
-	std::printf(
-		"Usage: cinder logs [serve|dock-agent|all] [-n N] [-f|--follow]\n");
+	std::printf("Usage:\n"
+	            "  cinder logs [serve|dock-agent|all] [-n N] [-f|--follow]\n"
+	            "  cinder logs --server <url> [--api-key <k>] [--model <id>] [--level <lvl>]\n"
+	            "              [--component <c>] [--json] [-n N] [-f|--follow]\n\n"
+	            "Live Server Options:\n"
+	            "  --server <url>       Connect to a running cinder-serve or router "
+	            "(http://... or unix:PATH)\n"
+	            "  --api-key <key>      Bearer API key (defaults to $CINDER_API_KEY)\n"
+	            "  --model <id>         Filter by model ID (router mode tails child logs "
+	            "without waking)\n"
+	            "  --level <lvl>        Minimum severity ceiling: error | warn | info | debug\n"
+	            "  --component <name>   Filter by component (server, router, metal, hip, "
+	            "scheduler, ...)\n"
+	            "  --json               Emit raw JSONL log records\n"
+	            "  -n, --lines <N>      Number of recent records to fetch (default: 80 local, "
+	            "200 --server)\n"
+	            "  -f, --follow         Stream live log events via SSE (/v1/logs/stream)\n");
+}
+
+volatile sig_atomic_t g_logs_sigint = 0;
+
+void on_logs_sigint(int /*sig*/)
+{
+	g_logs_sigint = 1;
+}
+
+std::string url_encode_query(std::string_view s)
+{
+	static constexpr char kHex[] = "0123456789ABCDEF";
+	std::string out;
+	out.reserve(s.size());
+	for (unsigned char c : s) {
+		const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		                        (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+		                        c == '.' || c == '~';
+		if (unreserved) {
+			out.push_back(static_cast<char>(c));
+		} else {
+			out.push_back('%');
+			out.push_back(kHex[(c >> 4) & 0xF]);
+			out.push_back(kHex[c & 0xF]);
+		}
+	}
+	return out;
+}
+
+std::string build_logs_query(uint32_t limit, const std::string &model, const std::string &level,
+                             const std::string &component)
+{
+	std::string q = "?limit=" +
+	                std::to_string(std::min<uint32_t>(std::max<uint32_t>(limit, 1u), 2000u));
+	if (!level.empty())
+		q += "&level=" + url_encode_query(level);
+	if (!component.empty())
+		q += "&component=" + url_encode_query(component);
+	if (!model.empty())
+		q += "&model=" + url_encode_query(model);
+	return q;
 }
 
 } /* namespace */
@@ -771,19 +832,154 @@ std::string render_dock_agent_plist(const InstallPaths &raw_paths,
 	return render_plist_xml(spec);
 }
 
+int run_logs_server(const std::string &server_url, const std::string &api_key,
+                    const std::string &model, const std::string &level,
+                    const std::string &component, bool json_output, uint32_t limit, bool follow,
+                    FILE *out_stream, const volatile sig_atomic_t *cancel_flag)
+{
+	if (!out_stream)
+		out_stream = stdout;
+
+	std::string base;
+	std::string err;
+	if (cinder::normalize_http_base_url(server_url, base, &err) != 0) {
+		std::fprintf(stderr, "cinder logs: invalid --server '%s': %s\n", server_url.c_str(),
+		             err.c_str());
+		return 2;
+	}
+
+	HttpRequestOptions opts;
+	opts.bearer_token = api_key;
+	if (opts.bearer_token.empty()) {
+		if (const char *env_k = std::getenv("CINDER_API_KEY"); env_k && env_k[0] != '\0')
+			opts.bearer_token = env_k;
+	}
+	opts.cancel_flag = cancel_flag;
+
+	const std::string query = build_logs_query(limit, model, level, component);
+
+	auto emit_line = [&](std::string_view json_line) {
+		if (json_output) {
+			std::fwrite(json_line.data(), 1u, json_line.size(), out_stream);
+			std::fputc('\n', out_stream);
+		} else {
+			log::LogRecord rec;
+			if (log::parse_record_json(json_line, rec)) {
+				const std::string text = log::format_record_text(rec);
+				std::fwrite(text.data(), 1u, text.size(), out_stream);
+				std::fputc('\n', out_stream);
+			} else {
+				std::fwrite(json_line.data(), 1u, json_line.size(), out_stream);
+				std::fputc('\n', out_stream);
+			}
+		}
+	};
+
+	if (!follow) {
+		opts.timeout_ms = 15000;
+		HttpResponse resp;
+		const int rc = http_get(base + "/v1/logs" + query, opts, resp, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "cinder logs: request failed: %s\n", err.c_str());
+			return 1;
+		}
+		if (resp.status < 200 || resp.status >= 300) {
+			std::fprintf(stderr, "cinder logs: HTTP %d: %s\n", resp.status,
+			             resp.body.c_str());
+			return 1;
+		}
+		JsonValue root;
+		if (json_parse(resp.body, root) != 0 || !root.is_object()) {
+			std::fprintf(stderr, "cinder logs: invalid JSON response from server\n");
+			return 1;
+		}
+		const JsonValue *recs = root.find("records");
+		if (recs && recs->is_array()) {
+			for (const JsonValue &item : recs->as_array())
+				emit_line(json_stringify(item));
+		}
+		std::fflush(out_stream);
+		return 0;
+	}
+
+	opts.inactivity_timeout = true;
+	opts.timeout_ms = 30000;
+	opts.max_sse_event_bytes = 8u * 1024u * 1024u;
+	int status = 0;
+	const int rc = http_get_sse(
+		base + "/v1/logs/stream" + query, opts, status,
+		[&](const http::SseEvent &ev) -> bool {
+			if (!ev.data.empty()) {
+				emit_line(ev.data);
+				std::fflush(out_stream);
+			}
+			return true;
+		},
+		&err);
+	if (rc == -ECANCELED)
+		return 0;
+	if (rc != 0) {
+		std::fprintf(stderr, "cinder logs: stream failed: %s\n", err.c_str());
+		return 1;
+	}
+	return 0;
+}
+
 int cmd_logs(const InstallPaths & /*paths*/, const std::vector<std::string> &args)
 {
 	std::string target = "all";
 	uint32_t lines = 80u;
+	bool lines_set = false;
 	bool follow = false;
+	std::string server_url;
+	std::string api_key;
+	std::string model;
+	std::string level;
+	std::string component;
+	bool json_output = false;
 
 	for (size_t i = 0u; i < args.size(); ++i) {
 		const std::string &a = args[i];
+		auto need_val = [&](const char *flag, std::string &dst) -> bool {
+			if (i + 1u >= args.size()) {
+				std::fprintf(stderr, "cinder logs: %s requires a value\n", flag);
+				return false;
+			}
+			dst = args[++i];
+			return true;
+		};
 		if (a == "-h" || a == "--help") {
 			print_logs_usage();
 			return 0;
 		} else if (a == "-f" || a == "--follow") {
 			follow = true;
+		} else if (a == "--json") {
+			json_output = true;
+		} else if (a == "--server") {
+			if (!need_val("--server", server_url))
+				return 2;
+		} else if (a.rfind("--server=", 0u) == 0u) {
+			server_url = a.substr(9u);
+		} else if (a == "--api-key") {
+			if (!need_val("--api-key", api_key))
+				return 2;
+		} else if (a.rfind("--api-key=", 0u) == 0u) {
+			api_key = a.substr(10u);
+		} else if (a == "--model") {
+			if (!need_val("--model", model))
+				return 2;
+		} else if (a.rfind("--model=", 0u) == 0u) {
+			model = a.substr(8u);
+		} else if (a == "--level") {
+			if (!need_val("--level", level))
+				return 2;
+		} else if (a.rfind("--level=", 0u) == 0u) {
+			level = a.substr(8u);
+		} else if (a == "--component") {
+			if (!need_val("--component", component))
+				return 2;
+		} else if (a.rfind("--component=", 0u) == 0u) {
+			component = a.substr(12u);
 		} else if (a == "-n" || a == "--lines") {
 			if (i + 1u >= args.size()) {
 				std::fprintf(stderr, "cinder logs: %s requires a value\n", a.c_str());
@@ -793,12 +989,46 @@ int cmd_logs(const InstallPaths & /*paths*/, const std::vector<std::string> &arg
 				std::fprintf(stderr, "cinder logs: invalid line count '%s'\n", args[i].c_str());
 				return 2;
 			}
+			lines_set = true;
 		} else if (!a.empty() && a[0] != '-') {
 			target = a;
 		} else {
 			std::fprintf(stderr, "cinder logs: unknown option '%s'\n", a.c_str());
 			return 2;
 		}
+	}
+
+	if (!level.empty()) {
+		log::LogLevel parsed_lvl = log::LogLevel::Info;
+		if (!log::parse_log_level(level, parsed_lvl)) {
+			std::fprintf(stderr,
+			             "cinder logs: invalid --level '%s' (expected "
+			             "error|warn|info|debug)\n",
+			             level.c_str());
+			return 2;
+		}
+	}
+
+	if (!server_url.empty()) {
+		g_logs_sigint = 0;
+		struct sigaction sa{};
+		struct sigaction prev{};
+		sa.sa_handler = on_logs_sigint;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = 0;
+		(void)::sigaction(SIGINT, &sa, &prev);
+		const int rc =
+			run_logs_server(server_url, api_key, model, level, component, json_output,
+		                        lines_set ? lines : 200u, follow, stdout, &g_logs_sigint);
+		(void)::sigaction(SIGINT, &prev, nullptr);
+		return rc;
+	}
+
+	if (!api_key.empty() || !model.empty() || !level.empty() || !component.empty() ||
+	    json_output) {
+		std::fprintf(stderr, "cinder logs: --api-key, --model, --level, --component, and "
+		                     "--json require --server <url>\n");
+		return 2;
 	}
 
 	const std::string logs_dir = default_logs_dir();

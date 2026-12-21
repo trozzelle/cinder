@@ -25,6 +25,7 @@
 #include "cli/cinder_paths.h"
 #include "calibration.h"
 #include "cli/cinder_router_config.h"
+#include "log.h"
 #include "model_fit.h"
 
 #include <condition_variable>
@@ -107,6 +108,11 @@ struct ChildProcessOps {
 	 */
 	std::function<void(const std::string &calibration_path, bool no_calibration)>
 		update_calibration_options;
+	/*
+	 * Optional: keeps production PosixChildOptions logging flags synchronized across
+	 * DevicePoolManager::init(), reload_config(), and POST /v1/logs/config.
+	 */
+	std::function<void(const log::LogConfigOverrides &log)> update_log_options;
 };
 
 struct PosixChildOptions {
@@ -115,6 +121,7 @@ struct PosixChildOptions {
 		0u; /* 0 = max(120 s, 30 s + 6 s per GiB of planned memory), capped at 900 s */
 	std::string calibration_path; /* forwarded as --calibration when non-empty */
 	bool no_calibration = false;  /* forwarded as --no-calibration when true */
+	log::LogConfigOverrides log;
 };
 
 /*
@@ -138,13 +145,35 @@ std::string read_child_log_tail(const std::string &runtime_dir,
 				const std::string &model_id,
 				size_t max_bytes = 2048u);
 
+struct ChildLogCursor {
+	uint64_t dev = 0u;
+	uint64_t ino = 0u;
+	uint64_t offset = 0u;
+	uint64_t synthetic_seq = 0u;
+};
+
+/* Read bounded (last 4 MiB) JSONL / plain stderr records from <runtime_dir>/<stem>.log without
+ * waking dormant models. */
+std::vector<log::LogRecord>
+read_child_log_records(const std::string &runtime_dir, const std::string &model_id,
+                       const log::LogFilter &filter, uint64_t *next_seq_out = nullptr,
+                       ChildLogCursor *cursor_out = nullptr, bool has_cursor = false);
+
+/* Incremental inode/size-aware poll from `cursor` for SSE tailing. */
+std::vector<log::LogRecord> poll_child_log_records(const std::string &runtime_dir,
+                                                   const std::string &model_id,
+                                                   const log::LogFilter &filter,
+                                                   ChildLogCursor &cursor,
+                                                   bool *reset_out = nullptr);
+
 /* cinder-serve arguments (without argv[0]) that realize `plan` for `model`: the placement the
  * pool budgeted for (mode, GPUs, split layer, expert ratio, context) is always passed explicitly
  * and taken from the plan alone, never `--mode auto`. */
 std::vector<std::string> build_child_serve_args(const RouterModelConfig &model, const FitPlan &plan,
                                                 const std::string &port_file,
                                                 const std::string &calibration_path = {},
-                                                bool no_calibration = false);
+                                                bool no_calibration = false,
+                                                const log::LogConfigOverrides *log_ov = nullptr);
 
 class DevicePoolManager;
 
@@ -322,6 +351,12 @@ public:
 	 */
 	int reload_config(const RouterConfig &new_cfg, std::string *err = nullptr);
 
+	/* Update runtime logging overrides for future child spawns and forward to ops_.update_log_options. */
+	void set_runtime_log_overrides(std::optional<log::LogLevel> level,
+	                               std::optional<bool> log_prompts,
+	                               std::optional<bool> full_logging);
+	log::LogConfigOverrides runtime_log_overrides() const;
+
 	PoolStatusSnapshot snapshot() const;
 
 	/* Wake waiters with ShuttingDown, wait out loads in flight, stop every child. Idempotent. */
@@ -354,6 +389,7 @@ private:
 	bool has_calibration_profile_ = false;
 	CalibrationProfile calibration_profile_{};
 	CalibrationMatchResult calibration_match_{};
+	log::LogConfigOverrides runtime_log_overrides_;
 	std::vector<std::unique_ptr<Slot>> slots_;
 	std::map<std::string, Slot *>      by_id_;
 	uint64_t                evictions_total_       = 0u;
