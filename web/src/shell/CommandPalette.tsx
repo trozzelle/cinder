@@ -21,6 +21,7 @@ export function CommandPalette({ transport }: CommandPaletteProps) {
   const open = useUiStore((s) => s.commandPaletteOpen);
   const setOpen = useUiStore((s) => s.setCommandPaletteOpen);
   const setActiveWorkspace = useUiStore((s) => s.setActiveWorkspace);
+  const setMonitorTab = useUiStore((s) => s.setMonitorTab);
   const toggleTheme = useUiStore((s) => s.toggleTheme);
   const toggleInspector = useUiStore((s) => s.toggleInspector);
   const toggleFabricDrawer = useUiStore((s) => s.toggleFabricDrawer);
@@ -47,6 +48,15 @@ export function CommandPalette({ transport }: CommandPaletteProps) {
         label: 'Go to Monitor',
         hint: '⌘2',
         run: () => setActiveWorkspace('monitor'),
+      },
+      {
+        id: 'open-live-logs',
+        label: 'Open Live Logs',
+        hint: 'Monitor',
+        run: () => {
+          setMonitorTab('logs');
+          setActiveWorkspace('monitor');
+        },
       },
       {
         id: 'ws-models',
@@ -117,6 +127,7 @@ export function CommandPalette({ transport }: CommandPaletteProps) {
     pushToast,
     routerModels,
     setActiveWorkspace,
+    setMonitorTab,
     setSelectedModelId,
     toggleFabricDrawer,
     toggleInspector,

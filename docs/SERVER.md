@@ -148,6 +148,7 @@ Both `cinder-serve` and `cinder serve --router` emit structured component logs a
   - `GET /v1/logs` (`after`, `limit` `1..2000` default `200`, `level`, `component`, `model`, `q`) returns `{"records":[...],"next_seq":<n>,"config":{...}}`.
   - `GET /v1/logs/stream` streams `text/event-stream` `event: log` frames with `id: <seq>`, `Last-Event-ID` resume, 15s `: keepalive` comments, and a cap of 8 concurrent streams (`429 too_many_log_streams`).
   - `POST /v1/logs/config` validates JSON `{ "level"?, "log_prompts"?, "full_logging"? }` and applies changes live without restarting (`{"status":"ok","config":{...},"warning":"..."}`).
+- **Web UI Monitor Logs console:** **Monitor → Logs** streams `/v1/logs/stream` live with source, severity, component, and `request_id` filtering (jumping directly from Chat's **Raw** view `X-Request-Id` badge), expandable structured fields and payload blocks, a prominent top-bar warning badge and one-click disable banner whenever `log_prompts` or `full_logging` is active, and an explicit confirmation warning dialog before enabling verbose prompt or full payload capture.
 
 ## Endpoints
 

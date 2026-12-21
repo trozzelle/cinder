@@ -8,6 +8,7 @@ import {
 import {
   AuthRequiredError,
   type CinderTransport,
+  type LoggingStatusState,
   type LoraInfo,
   type ModelEntry,
   type RouterStatus,
@@ -75,6 +76,7 @@ export interface TelemetryState {
   childSlots: SlotInfo[];
   models: ModelEntry[];
   loras: LoraInfo[];
+  logging: LoggingStatusState | null;
   promMetrics: PromMetrics | null;
   rates: TelemetryRates;
   decodeHistory: number[];
@@ -106,6 +108,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   childSlots: [],
   models: [],
   loras: [],
+  logging: null,
   promMetrics: null,
   rates: { decodeTokS: 0, promptTokS: 0, specAcceptPct: null },
   decodeHistory: [],
@@ -196,6 +199,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           childSlots,
           models: modelsRes,
           loras,
+          logging: router.logging ?? null,
           promMetrics: parsedProm,
           rates,
           decodeHistory: pushRing(s.decodeHistory, rates.decodeTokS),
@@ -280,6 +284,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           childSlots,
           models: normalizedModels,
           loras,
+          logging: srv.logging ?? null,
           promMetrics: parsedProm,
           rates,
           decodeHistory: pushRing(s.decodeHistory, rates.decodeTokS),
@@ -409,6 +414,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       childSlots: [],
       models: [],
       loras: [],
+      logging: null,
       promMetrics: null,
       rates: { decodeTokS: 0, promptTokS: 0, specAcceptPct: null },
       decodeHistory: [],

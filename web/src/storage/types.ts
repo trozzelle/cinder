@@ -30,6 +30,7 @@ export interface MessageNode {
   logprobs?: LogprobToken[];
   attachments?: Attachment[];
   modelId?: string;
+  requestId?: string;
   createdAt: number;
   rawRequest?: unknown;
   rawResponse?: unknown;

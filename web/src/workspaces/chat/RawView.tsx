@@ -1,6 +1,8 @@
 import { Badge } from '../../design-system/Badge';
+import { Button } from '../../design-system/Button';
 import { formatMs, formatTokS } from '../../lib/format';
 import type { MessageNode } from '../../storage/types';
+import { useUiStore } from '../../stores/ui';
 import { BranchStepper } from './MessageCard';
 
 export interface RawViewProps {
@@ -9,6 +11,8 @@ export interface RawViewProps {
 }
 
 export function RawView({ threadId, node }: RawViewProps) {
+  const openLogsForRequest = useUiStore((s) => s.openLogsForRequest);
+
   if (node.role === 'user') {
     return (
       <div className="flex justify-end">
@@ -31,6 +35,20 @@ export function RawView({ threadId, node }: RawViewProps) {
           )}
           {node.metrics?.completionTokens != null && (
             <Badge tone="neutral">Completion {node.metrics.completionTokens}</Badge>
+          )}
+          {node.requestId && (
+            <div className="inline-flex items-center gap-1.5">
+              <Badge tone="blue" className="font-mono">
+                X-Request-Id: {node.requestId}
+              </Badge>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => openLogsForRequest(node.requestId!)}
+              >
+                View in Logs
+              </Button>
+            </div>
           )}
         </div>
         <BranchStepper threadId={threadId} nodeId={node.id} />

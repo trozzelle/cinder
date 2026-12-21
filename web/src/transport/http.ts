@@ -10,6 +10,11 @@ import {
   type CinderTransport,
   type CompletionRequestPayload,
   type CreateOllamaModelRequest,
+  type LogConfigUpdatePayload,
+  type LogConfigUpdateResponse,
+  type LogRecord,
+  type LogsQueryOptions,
+  type LogsResponse,
   type LogprobToken,
   type LoraInfo,
   type ModelEntry,
@@ -43,6 +48,7 @@ interface RawServerListEnvelope {
     cinder?: Omit<ServerStatus, 'model_id'>;
   }>;
   hardware?: ServerStatus['hardware'];
+  logging?: ServerStatus['logging'];
 }
 
 function appendModelQuery(path: string, modelId?: string): string {
@@ -51,8 +57,26 @@ function appendModelQuery(path: string, modelId?: string): string {
   return `${path}${sep}model=${encodeURIComponent(modelId)}`;
 }
 
+function buildLogsQueryString(opts?: LogsQueryOptions): string {
+  if (!opts) return '';
+  const params = new URLSearchParams();
+  if (opts.after !== undefined && Number.isFinite(opts.after)) {
+    params.set('after', String(Math.max(0, Math.floor(opts.after))));
+  }
+  if (opts.limit !== undefined && Number.isFinite(opts.limit)) {
+    params.set('limit', String(Math.min(2000, Math.max(1, Math.floor(opts.limit)))));
+  }
+  if (opts.level) params.set('level', opts.level);
+  if (opts.component) params.set('component', opts.component);
+  if (opts.model) params.set('model', opts.model);
+  if (opts.q) params.set('q', opts.q);
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
+
 async function parseApiError(res: Response): Promise<ApiError> {
   const text = await res.text().catch(() => '');
+  const requestId = res.headers?.get('x-request-id') ?? undefined;
   let code: string | undefined;
   let message = text.trim() || `HTTP ${res.status}`;
   if (text) {
@@ -69,12 +93,12 @@ async function parseApiError(res: Response): Promise<ApiError> {
     }
   }
   if (res.status === 401 || res.status === 403) {
-    return new AuthRequiredError(message, code ?? 'unauthorized');
+    return new AuthRequiredError(message, code ?? 'unauthorized', requestId);
   }
   if (res.status === 409 && code === 'model_busy') {
     return new ModelBusyError(message, code);
   }
-  return new ApiError(res.status, message, code);
+  return new ApiError(res.status, message, code, requestId);
 }
 
 function normalizeServerStatus(raw: RawServerListEnvelope): ServerStatus {
@@ -86,6 +110,7 @@ function normalizeServerStatus(raw: RawServerListEnvelope): ServerStatus {
     ...first.cinder,
     model_id: first.id ?? 'default',
     hardware: first.cinder.hardware ?? raw.hardware,
+    logging: first.cinder.logging ?? raw.logging,
   };
 }
 
@@ -196,9 +221,10 @@ export class HttpCinderTransport implements CinderTransport {
       signal: opts.signal,
     });
 
+    const requestId = res.headers?.get('x-request-id') ?? undefined;
     const reader = res.body?.getReader();
     if (!reader) {
-      throw new ApiError(500, 'Streaming response body unavailable');
+      throw new ApiError(500, 'Streaming response body unavailable', undefined, requestId);
     }
 
     let parseError: Error | null = null;
@@ -252,6 +278,11 @@ export class HttpCinderTransport implements CinderTransport {
       }
       parser.end();
       if (parseError) throw parseError;
+    } catch (err) {
+      if (requestId && err instanceof Error && !(err instanceof ApiError)) {
+        throw new ApiError(500, err.message, undefined, requestId);
+      }
+      throw err;
     } finally {
       reader.releaseLock();
     }
@@ -271,6 +302,7 @@ export class HttpCinderTransport implements CinderTransport {
       ttftMs,
       totalMs,
       rawEvents,
+      requestId,
     };
   }
 
@@ -432,5 +464,133 @@ export class HttpCinderTransport implements CinderTransport {
       summary: `Deleted ${model}`,
       raw,
     };
+  }
+
+  async getLogs(opts?: LogsQueryOptions): Promise<LogsResponse> {
+    const res = await this.request(`/v1/logs${buildLogsQueryString(opts)}`);
+    return (await res.json()) as LogsResponse;
+  }
+
+  async streamLogs(
+    opts: LogsQueryOptions,
+    handlers: {
+      onRecord: (rec: LogRecord) => void;
+      onError?: (err: Error) => void;
+    },
+    signal?: AbortSignal,
+    lastEventId?: number
+  ): Promise<void> {
+    if (signal?.aborted) return;
+    const headers: Record<string, string> = {
+      Accept: 'text/event-stream',
+    };
+    if (lastEventId !== undefined && Number.isFinite(lastEventId)) {
+      headers['Last-Event-ID'] = String(Math.max(0, Math.floor(lastEventId)));
+    }
+
+    let res: Response;
+    try {
+      res = await this.request(`/v1/logs/stream${buildLogsQueryString(opts)}`, {
+        method: 'GET',
+        headers,
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
+      throw err;
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) {
+      throw new ApiError(500, 'Log stream response body unavailable');
+    }
+
+    const decoder = new TextDecoder('utf-8', { fatal: false });
+    let lineBuffer = '';
+    let eventType = '';
+    let dataLines: string[] = [];
+
+    const dispatchEvent = () => {
+      if (dataLines.length === 0) {
+        eventType = '';
+        return;
+      }
+      const payload = dataLines.join('\n').trim();
+      const kind = eventType;
+      dataLines = [];
+      eventType = '';
+      if (!payload || (kind && kind !== 'log' && kind !== 'message')) {
+        return;
+      }
+      try {
+        const rec = JSON.parse(payload) as LogRecord;
+        handlers.onRecord(rec);
+      } catch (err) {
+        handlers.onError?.(err instanceof Error ? err : new Error('Invalid log SSE JSON'));
+      }
+    };
+
+    const processText = (text: string) => {
+      lineBuffer += text;
+      let nl = lineBuffer.indexOf('\n');
+      while (nl >= 0) {
+        let line = lineBuffer.slice(0, nl);
+        lineBuffer = lineBuffer.slice(nl + 1);
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+
+        if (line === '') {
+          dispatchEvent();
+        } else if (line.startsWith(':')) {
+          // Keepalive or SSE comment
+        } else if (line.startsWith('event:')) {
+          const v = line.slice(6);
+          eventType = v.startsWith(' ') ? v.slice(1) : v;
+        } else if (line.startsWith('data:')) {
+          const v = line.slice(5);
+          dataLines.push(v.startsWith(' ') ? v.slice(1) : v);
+        }
+        nl = lineBuffer.indexOf('\n');
+      }
+    };
+
+    const onAbort = () => {
+      void reader.cancel().catch(() => {});
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      while (true) {
+        if (signal?.aborted) break;
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          const chunk = decoder.decode(value, { stream: true });
+          if (chunk) processText(chunk);
+        }
+      }
+      const tail = decoder.decode();
+      if (tail) processText(tail);
+      if (lineBuffer.length > 0) processText('\n');
+      dispatchEvent();
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
+      throw err;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      reader.releaseLock();
+    }
+  }
+
+  async updateLogsConfig(payload: LogConfigUpdatePayload): Promise<LogConfigUpdateResponse> {
+    const res = await this.request('/v1/logs/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return (await res.json()) as LogConfigUpdateResponse;
   }
 }

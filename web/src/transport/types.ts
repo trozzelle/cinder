@@ -1,18 +1,20 @@
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly requestId?: string;
 
-  constructor(status: number, message: string, code?: string) {
+  constructor(status: number, message: string, code?: string, requestId?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.requestId = requestId;
   }
 }
 
 export class AuthRequiredError extends ApiError {
-  constructor(message = 'Authentication required', code = 'unauthorized') {
-    super(401, message, code);
+  constructor(message = 'Authentication required', code = 'unauthorized', requestId?: string) {
+    super(401, message, code, requestId);
     this.name = 'AuthRequiredError';
   }
 }
@@ -77,6 +79,58 @@ export interface RouterModelSlot {
   last_error?: string;
 }
 
+export type LogLevel = 'error' | 'warn' | 'info' | 'debug';
+
+export interface LoggingStatusState {
+  level: LogLevel;
+  configured_level?: LogLevel;
+  format: 'text' | 'json';
+  log_prompts: boolean;
+  full_logging: boolean;
+  os_log: boolean;
+  file_enabled: boolean;
+}
+
+export interface LogRecord {
+  seq: number;
+  ts: string;
+  level: LogLevel;
+  component: string;
+  msg: string;
+  request_id?: string;
+  model?: string;
+  fields?: Record<string, string | number | boolean>;
+  input_payload?: string;
+  output_payload?: string;
+}
+
+export interface LogsResponse {
+  records: LogRecord[];
+  next_seq: number;
+  config: LoggingStatusState;
+}
+
+export interface LogsQueryOptions {
+  after?: number;
+  limit?: number;
+  level?: LogLevel;
+  component?: string;
+  model?: string;
+  q?: string;
+}
+
+export interface LogConfigUpdatePayload {
+  level?: LogLevel;
+  log_prompts?: boolean;
+  full_logging?: boolean;
+}
+
+export interface LogConfigUpdateResponse {
+  status: string;
+  config: LoggingStatusState;
+  warning?: string;
+}
+
 export interface RouterStatus {
   status: string;
   mode: 'router';
@@ -84,6 +138,7 @@ export interface RouterStatus {
   keep_awake_active: boolean;
   hardware: RouterHardware;
   models: RouterModelSlot[];
+  logging?: LoggingStatusState;
 }
 
 export interface PlacementInfo {
@@ -206,6 +261,7 @@ export interface ServerStatus {
   kv_swap: KvSwapStats;
   moe_cache: MoeCacheStats;
   layer_split_pipeline?: LayerSplitPipelineStats;
+  logging?: LoggingStatusState;
 }
 
 export type ParsedStatus =
@@ -318,6 +374,7 @@ export interface SseStreamSummary {
   ttftMs?: number;
   totalMs: number;
   rawEvents: unknown[];
+  requestId?: string;
 }
 
 export type ChatContentPart =
@@ -430,4 +487,15 @@ export interface CinderTransport {
   ): Promise<void>;
   createOllamaModel(req: CreateOllamaModelRequest): Promise<ActionResult>;
   deleteOllamaModel(model: string): Promise<ActionResult>;
+  getLogs(opts?: LogsQueryOptions): Promise<LogsResponse>;
+  streamLogs(
+    opts: LogsQueryOptions,
+    handlers: {
+      onRecord: (rec: LogRecord) => void;
+      onError?: (err: Error) => void;
+    },
+    signal?: AbortSignal,
+    lastEventId?: number
+  ): Promise<void>;
+  updateLogsConfig(payload: LogConfigUpdatePayload): Promise<LogConfigUpdateResponse>;
 }

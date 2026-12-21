@@ -161,6 +161,17 @@ function makeMockTransport(overrides: Partial<CinderTransport> = {}): CinderTran
     pullModel: vi.fn(),
     createOllamaModel: vi.fn(),
     deleteOllamaModel: vi.fn(),
+    getLogs: vi.fn().mockResolvedValue({
+      records: [],
+      next_seq: 0,
+      config: { level: 'info', format: 'text', log_prompts: false, full_logging: false, os_log: false, file_enabled: false },
+    }),
+    streamLogs: vi.fn().mockResolvedValue(undefined),
+    updateLogsConfig: vi.fn().mockResolvedValue({
+      status: 'ok',
+      config: { level: 'info', format: 'text', log_prompts: false, full_logging: false, os_log: false, file_enabled: false },
+      warning: '',
+    }),
     ...overrides,
   };
 }

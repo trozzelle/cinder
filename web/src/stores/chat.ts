@@ -8,6 +8,7 @@ import type {
   Thread,
 } from '../storage/types';
 import {
+  ApiError,
   AuthRequiredError,
   type ChatCompletionRequestPayload,
   type ChatContentPart,
@@ -147,6 +148,7 @@ export interface ChatState {
       logprobs?: LogprobToken[];
       attachments?: Attachment[];
       modelId?: string;
+      requestId?: string;
       rawRequest?: unknown;
       rawResponse?: unknown;
       metrics?: MessageNode['metrics'];
@@ -553,6 +555,7 @@ export const useChatStore = create<ChatState>((set, get) => {
                 reasoningContent: finalReasoning,
                 toolCalls: finalTools,
                 logprobs: finalLogprobs,
+                requestId: summary.requestId,
                 rawRequest: built.payload,
                 rawResponse: {
                   finish_reason: summary.finishReason,
@@ -590,6 +593,26 @@ export const useChatStore = create<ChatState>((set, get) => {
         }
       }
       flushStreamingToState();
+      const errRequestId = err instanceof ApiError ? err.requestId : undefined;
+      if (errRequestId) {
+        set((s) => ({
+          threads: s.threads.map((t) => {
+            if (t.id !== threadId) return t;
+            const prevNode = t.nodes[assistantNodeId];
+            if (!prevNode) return t;
+            return {
+              ...t,
+              nodes: {
+                ...t.nodes,
+                [assistantNodeId]: {
+                  ...prevNode,
+                  requestId: errRequestId,
+                },
+              },
+            };
+          }),
+        }));
+      }
       if (get().abortController === abortController) {
         set({ abortController: null, streaming: emptyStreaming() });
       }
@@ -707,6 +730,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         logprobs: msg.logprobs,
         attachments: msg.attachments,
         modelId: msg.modelId,
+        requestId: msg.requestId,
         createdAt: Date.now(),
         rawRequest: msg.rawRequest,
         rawResponse: msg.rawResponse,
