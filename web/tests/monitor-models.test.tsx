@@ -237,7 +237,7 @@ describe('MonitorWorkspace & FabricTopology', () => {
     useUiStore.getState().reset(createBrowserStorageAdapter());
   });
 
-  it('renders dual-GPU Apple Silicon ⇄ TB5 ⇄ R9700 layer splits when hip_available, and collapses cleanly when !hip_available', async () => {
+  it('renders dual-GPU Apple Silicon ⇄ eGPU layer splits when eGPU is available, falls back cleanly without daemon metadata, and collapses when single-node', async () => {
     const dualTransport = makeRouterTransport({ hipAvailable: true });
     await useTelemetryStore.getState().pollOnce(dualTransport);
 
@@ -247,12 +247,33 @@ describe('MonitorWorkspace & FabricTopology', () => {
     expect(screen.getByText(/AMD Radeon AI PRO R9700/i)).toBeInTheDocument();
     expect(screen.getByText('#99')).toBeInTheDocument();
 
+    // Generic eGPU / CUDA placement with no daemon metadata uses hardware-agnostic fallback
+    act(() => {
+      useTelemetryStore.setState((s) => ({
+        serverMode: 'single',
+        routerStatus: null,
+        childStatus: s.childStatus
+          ? {
+              ...s.childStatus,
+              mode: 'layer-split',
+              placement: { split_layer: 16, n_layers: 32, first_gpu: 'metal', second_gpu: 'cuda' },
+            }
+          : null,
+      }));
+    });
+    rerender(<FabricTopology />);
+    expect(screen.getByText('Metal ⇄ eGPU')).toBeInTheDocument();
+    expect(screen.getByText('External GPU')).toBeInTheDocument();
+    expect(screen.getByText('L0..L15')).toBeInTheDocument();
+    expect(screen.getByText('L16..L31')).toBeInTheDocument();
+    expect(screen.queryByText(/R9700|gfx1201/i)).not.toBeInTheDocument();
+
     const singleTransport = makeRouterTransport({ hipAvailable: false });
     await act(async () => {
       await useTelemetryStore.getState().pollOnce(singleTransport);
     });
     rerender(<FabricTopology />);
-    expect(screen.getByText(/Metal 4 Single-Node/i)).toBeInTheDocument();
+    expect(screen.getByText(/Metal Single-Node/i)).toBeInTheDocument();
     expect(screen.queryByText(/AMD Radeon AI PRO R9700/i)).not.toBeInTheDocument();
   });
 

@@ -19,7 +19,7 @@ export function ModelsWorkspace({ transport }: ModelsWorkspaceProps) {
             Models
           </h1>
           <p className="text-[12px] text-[var(--text-muted)]">
-            Pull Hugging Face models, manage loaded Metal / R9700 pool slots, and configure LoRAs & custom overlays.
+            Pull Hugging Face models, manage loaded Metal / eGPU pool slots, and configure LoRAs & custom overlays.
           </p>
         </div>
 

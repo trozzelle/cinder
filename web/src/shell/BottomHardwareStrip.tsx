@@ -18,13 +18,14 @@ export function BottomHardwareStrip() {
   const umaTotal =
     hw?.uma_total_bytes ?? hw?.host_ram_bytes ?? childStatus?.hardware?.uma_total_bytes;
 
-  const hipAvailable =
+  const isExternalGpu = (gpu?: string) => gpu === 'hip' || gpu === 'cuda';
+  const egpuAvailable =
     serverMode === 'router'
       ? Boolean(hw?.hip_available)
       : Boolean(
           childStatus?.placement &&
-            (childStatus.placement.first_gpu === 'hip' ||
-              childStatus.placement.second_gpu === 'hip')
+            (isExternalGpu(childStatus.placement.first_gpu) ||
+              isExternalGpu(childStatus.placement.second_gpu))
         );
 
   const kvTotal = childStatus?.kv_pool.total_blocks ?? 0;
@@ -42,15 +43,15 @@ export function BottomHardwareStrip() {
           {umaTotal ? `${formatGiB(umaUsed)}/${formatGiB(umaTotal)}` : '—'}
         </span>
 
-        {hipAvailable ? (
+        {egpuAvailable ? (
           <>
-            <span>
-              <strong className="font-semibold text-[var(--text-muted)]">R9700</strong>{' '}
+            <span title={daemon?.product_name || 'External GPU'}>
+              <strong className="font-semibold text-[var(--text-muted)]">eGPU</strong>{' '}
               {formatGiB(daemon?.vram_used_bytes ?? hw?.hip_reserved_bytes)}
               {daemon?.gpu_temp_c != null ? ` · ${daemon.gpu_temp_c.toFixed(0)}°C` : ''}
             </span>
             <span className="hidden sm:inline">
-              <strong className="font-semibold text-[var(--text-muted)]">TB5 DART</strong>{' '}
+              <strong className="font-semibold text-[var(--text-muted)]">DART</strong>{' '}
               {daemon
                 ? `${formatGiB(daemon.dart_used_bytes)}/${formatGiB(daemon.dart_pool_bytes)}`
                 : '—'}
@@ -58,7 +59,7 @@ export function BottomHardwareStrip() {
           </>
         ) : (
           <span>
-            <strong className="font-semibold text-[var(--text-muted)]">Compute</strong> Metal 4
+            <strong className="font-semibold text-[var(--text-muted)]">Compute</strong> Metal
           </span>
         )}
 

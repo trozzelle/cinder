@@ -37,7 +37,7 @@ export function LiveChartsGrid() {
       </Card>
       <Card>
         <SparklineCanvas
-          label="R9700 Temperature"
+          label="eGPU Temperature"
           values={tempHistory}
           color="#dc2626"
           maxValue={100}

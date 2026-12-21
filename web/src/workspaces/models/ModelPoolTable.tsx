@@ -214,7 +214,7 @@ export function ModelPoolTable({ transport }: ModelPoolTableProps) {
                 <th className="px-3.5 py-2">State</th>
                 <th className="px-3.5 py-2">Placement</th>
                 <th className="px-3.5 py-2">Metal</th>
-                <th className="px-3.5 py-2">R9700</th>
+                <th className="px-3.5 py-2">eGPU</th>
                 <th className="px-3.5 py-2">Context</th>
                 <th className="px-3.5 py-2 text-right">Actions</th>
               </tr>
@@ -299,7 +299,7 @@ export function ModelPoolTable({ transport }: ModelPoolTableProps) {
         }
         description={
           pending?.kind === 'load'
-            ? `Allocate Metal / R9700 memory and start ${pending.modelId}.`
+            ? `Allocate Metal / eGPU memory and start ${pending.modelId}.`
             : pending?.kind === 'unload'
               ? pending.force
                 ? `${pending.modelId} has active in-flight requests (409 model_busy). Force unloading will cancel active requests.`

@@ -33,7 +33,7 @@ export function MessageStream({ transport }: MessageStreamProps) {
             <span className="text-[var(--accent-primary)]">◆</span> Cinder Workbench
           </div>
           <p className="text-[13px] text-[var(--text-secondary)]">
-            Local heterogeneous inference across Apple Silicon Metal 4 and AMD R9700.
+            Local heterogeneous inference across Apple Silicon Metal and external GPUs.
             Send a prompt below, inspect token logprobs, or branch any turn.
           </p>
         </div>

@@ -18,7 +18,7 @@ export function MonitorWorkspace({ transport }: MonitorWorkspaceProps) {
             Monitor
           </h1>
           <p className="text-[12px] text-[var(--text-muted)]">
-            Live heterogeneous Apple Silicon Metal 4 ⇄ Thunderbolt 5 ⇄ AMD R9700 telemetry and engine internals.
+            Live heterogeneous Apple Silicon Metal ⇄ external GPU telemetry and engine internals.
           </p>
         </div>
 
