@@ -197,10 +197,9 @@ struct RouterRequestLogScope {
 		if (!log::should_log(lvl))
 			return;
 
-		const double elapsed_ms =
-			std::chrono::duration<double, std::milli>(
-				std::chrono::steady_clock::now() - ctx.t_start)
-				.count();
+		const double elapsed_ms = std::chrono::duration<double, std::milli>(
+						  std::chrono::steady_clock::now() - ctx.t_start)
+		                                  .count();
 		log::LogRecord rec;
 		rec.level = lvl;
 		rec.component = "router";
@@ -823,17 +822,19 @@ void print_router_usage()
 		"children\n"
 		"  --no-calibration             Disable calibration auto-loading for router and "
 		"children\n"
-	"  --socket PATH                macrdnad Unix socket for telemetry (default: "
-	"$MACRDNA_SOCKET)\n"
-	"  --log-level LVL              Log level: error|warn|info|debug (default: info)\n"
-	"  --log-format FMT             Log format: text|json (default: text)\n"
-	"  --log-file PATH              Optional rotating log file path (0600)\n"
-	"  --log-max-mb N               Max size per log file in MiB (1..1024, default: 50)\n"
-	"  --log-backups N              Max rotated log backups (0..20, default: 3)\n"
-	"  --os-log / --no-os-log       Emit or disable macOS unified log (dev.cinder.engine)\n"
-	"  --log-prompts                Record full prompt inputs in logs (emits warning)\n"
-	"  --full-logging               Enable debug level + untruncated payload logging\n"
-	"  -h, --help                   Show this help text\n");
+		"  --socket PATH                macrdnad Unix socket for telemetry (default: "
+		"$MACRDNA_SOCKET)\n"
+		"  --log-level LVL              Log level: error|warn|info|debug (default: info)\n"
+		"  --log-format FMT             Log format: text|json (default: text)\n"
+		"  --log-file PATH              Optional rotating log file path (0600)\n"
+		"  --log-max-mb N               Max size per log file in MiB (1..1024, default: "
+		"50)\n"
+		"  --log-backups N              Max rotated log backups (0..20, default: 3)\n"
+		"  --os-log / --no-os-log       Emit or disable macOS unified log "
+		"(dev.cinder.engine)\n"
+		"  --log-prompts                Record full prompt inputs in logs (emits warning)\n"
+		"  --full-logging               Enable debug level + untruncated payload logging\n"
+		"  -h, --help                   Show this help text\n");
 }
 
 int g_router_sig_pipe[2] = {-1, -1};
@@ -1006,15 +1007,18 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			if (!need_val("--socket", v)) return -EINVAL;
 			out.socket_path = v;
 		} else if (a == "--log-level" || split_eq("--log-level", v)) {
-			if (!need_val("--log-level", v)) return -EINVAL;
+			if (!need_val("--log-level", v))
+				return -EINVAL;
 			log::LogLevel lvl = log::LogLevel::Info;
 			if (!log::parse_log_level(v, lvl)) {
-				err = "invalid --log-level '" + v + "' (expected error|warn|info|debug)";
+				err = "invalid --log-level '" + v +
+				      "' (expected error|warn|info|debug)";
 				return -EINVAL;
 			}
 			out.log.level = lvl;
 		} else if (a == "--log-format" || split_eq("--log-format", v)) {
-			if (!need_val("--log-format", v)) return -EINVAL;
+			if (!need_val("--log-format", v))
+				return -EINVAL;
 			log::LogFormat fmt = log::LogFormat::Text;
 			if (!log::parse_log_format(v, fmt)) {
 				err = "invalid --log-format '" + v + "' (expected text|json)";
@@ -1022,14 +1026,16 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			}
 			out.log.format = fmt;
 		} else if (a == "--log-file" || split_eq("--log-file", v)) {
-			if (!need_val("--log-file", v)) return -EINVAL;
+			if (!need_val("--log-file", v))
+				return -EINVAL;
 			if (v.empty()) {
 				err = "--log-file must not be empty";
 				return -EINVAL;
 			}
 			out.log.file_path = v;
 		} else if (a == "--log-max-mb" || split_eq("--log-max-mb", v)) {
-			if (!need_val("--log-max-mb", v)) return -EINVAL;
+			if (!need_val("--log-max-mb", v))
+				return -EINVAL;
 			uint32_t mb = 0u;
 			if (!parse_u32_range(v, 1u, 1024u, mb)) {
 				err = "invalid --log-max-mb '" + v + "' (expected 1..1024)";
@@ -1037,7 +1043,8 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			}
 			out.log.max_file_mb = mb;
 		} else if (a == "--log-backups" || split_eq("--log-backups", v)) {
-			if (!need_val("--log-backups", v)) return -EINVAL;
+			if (!need_val("--log-backups", v))
+				return -EINVAL;
 			uint32_t nb = 0u;
 			if (!parse_u32_range(v, 0u, 20u, nb)) {
 				err = "invalid --log-backups '" + v + "' (expected 0..20)";
@@ -2475,10 +2482,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 	if (auto it = req.headers.find("x-request-id"); it != req.headers.end())
 		incoming_req_id = it->second;
 	const std::string req_id = log::sanitize_or_generate_request_id(incoming_req_id);
-	RouterRequestLogScope req_log(
-		client_fd, req.method.empty() ? "UNKNOWN" : req.method,
-		req.path.empty() ? "/" : req.path, req_id,
-		is_router_quiet_poll(req.method, req.path));
+	RouterRequestLogScope req_log(client_fd, req.method.empty() ? "UNKNOWN" : req.method,
+	                              req.path.empty() ? "/" : req.path, req_id,
+	                              is_router_quiet_poll(req.method, req.path));
 
 	const ErrorEnvelope err_env =
 		req.path.empty() ? ErrorEnvelope::OpenAi : error_envelope_for_path(req.path);
@@ -2506,8 +2512,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			send_error_envelope(
 				client_fd, 403, err_env, "invalid_request_error", "host_forbidden",
 				"permission_error",
-				"non-loopback Host header rejected on loopback listener",
-				base_ctx);
+				"non-loopback Host header rejected on loopback listener", base_ctx);
 			return;
 		}
 	}
@@ -2538,8 +2543,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	    cors_cfg_.allowed.empty() && http::is_cross_site_fetch(req.headers)) {
 		send_error_envelope(client_fd, 403, err_env, "invalid_request_error",
 		                    "cross_site_forbidden", "permission_error",
-		                    "cross-site browser " + req.method + " rejected",
-		                    base_ctx);
+		                    "cross-site browser " + req.method + " rejected", base_ctx);
 		return;
 	}
 	/* Health endpoints are always unauthenticated */
@@ -2962,7 +2966,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		root["hardware"]    = std::move(hw);
 		root["models"]      = std::move(models);
 		root["keep_awake_active"] = keep_awake_ && keep_awake_->is_active();
-		root["logging"]     = make_router_logging_config_json(log::runtime_state());
+		root["logging"] = make_router_logging_config_json(log::runtime_state());
 		send_http_response(client_fd, 200, "application/json", json_stringify(root), cors);
 		return;
 	}
@@ -4345,9 +4349,9 @@ int CinderRouterServer::forward_http_to_child(
 	const bool is_ndjson = ct_low.find("application/x-ndjson") != std::string::npos;
 	const bool is_json       = ct_low.find("application/json") != std::string::npos;
 	const bool is_audio = ct_low.rfind("audio/", 0u) == 0u;
-	record_router_req_status(
-		client_fd, up_status, canonical_id,
-		is_sse || is_ndjson || (is_audio && (up_chunked || !up_content_len.has_value())));
+	record_router_req_status(client_fd, up_status, canonical_id,
+	                         is_sse || is_ndjson ||
+	                                 (is_audio && (up_chunked || !up_content_len.has_value())));
 
 	/* Path A: Streaming SSE / NDJSON / chunked audio relay */
 	if (is_sse || is_ndjson || (is_audio && (up_chunked || !up_content_len.has_value()))) {
@@ -4862,17 +4866,21 @@ void CinderRouterServer::handle_logs_stream(
 	}
 
 	int cur = active_log_streams_.load(std::memory_order_relaxed);
-	while (cur < 8 && !active_log_streams_.compare_exchange_weak(
-	                        cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-	}
+	while (cur < 8 &&
+	       !active_log_streams_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+	                                                  std::memory_order_relaxed)) {}
 	if (cur >= 8) {
 		send_error_json(client_fd, 429, false, "rate_limit_error", "too_many_log_streams",
-		                "rate_limit_error", "too many concurrent log streams (max 8)", cors);
+		                "rate_limit_error", "too many concurrent log streams (max 8)",
+		                cors);
 		return;
 	}
 	struct StreamGuard {
 		std::atomic<int> &ctr;
-		~StreamGuard() { ctr.fetch_sub(1, std::memory_order_acq_rel); }
+		~StreamGuard()
+		{
+			ctr.fetch_sub(1, std::memory_order_acq_rel);
+		}
 	} stream_guard{active_log_streams_};
 
 	if (!http::send_sse_headers(client_fd, cors, "text/event-stream; charset=utf-8"))
@@ -4924,7 +4932,8 @@ void CinderRouterServer::handle_logs_stream(
 			if (client_gone())
 				return;
 			for (int slice = 0; slice < 4; ++slice) {
-				if (stop_requested_.load(std::memory_order_acquire) || client_gone())
+				if (stop_requested_.load(std::memory_order_acquire) ||
+				    client_gone())
 					return;
 				std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			}
@@ -5050,8 +5059,8 @@ void CinderRouterServer::handle_logs_config(int client_fd, const http::HttpReply
 	}
 
 	std::string warning;
-	const log::LogRuntimeState st = log::update_runtime_config(
-		level_opt, log_prompts_opt, full_logging_opt, &warning);
+	const log::LogRuntimeState st =
+		log::update_runtime_config(level_opt, log_prompts_opt, full_logging_opt, &warning);
 
 	if (pool_) {
 		pool_->set_runtime_log_overrides(st.configured_level, st.log_prompts,
@@ -5124,10 +5133,10 @@ int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &
 	{
 		const char *xpc = std::getenv("XPC_SERVICE_NAME");
 		const bool under_launchd =
-			(::getppid() == 1) ||
-			(xpc && std::strncmp(xpc, "com.cinder.", 11) == 0);
+			(::getppid() == 1) || (xpc && std::strncmp(xpc, "com.cinder.", 11) == 0);
 		std::string lerr;
-		if (log::init(log::resolve_log_config(ov.log, cfg.log, under_launchd), &lerr) != 0) {
+		if (log::init(log::resolve_log_config(ov.log, cfg.log, under_launchd), &lerr) !=
+		    0) {
 			std::fprintf(stderr, "cinder serve --router: logger init failed: %s\n",
 			             lerr.c_str());
 			return 1;

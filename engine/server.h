@@ -421,7 +421,7 @@ private:
 	std::atomic<uint64_t> rerank_requests_total_{0u};
 	std::atomic<uint64_t> audio_requests_total_{0u};
 	std::atomic<uint64_t> tts_requests_total_{0u};
-	std::atomic<int>      active_log_streams_{0};
+	std::atomic<int> active_log_streams_{0};
 
 	/* Shared token trie and thinking tag IDs (built on first use, cleared on unload/stop). */
 	std::mutex trie_mu_;

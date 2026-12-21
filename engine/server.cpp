@@ -264,10 +264,9 @@ struct RequestLogScope {
 		if (!log::should_log(lvl))
 			return;
 
-		const double elapsed_ms =
-			std::chrono::duration<double, std::milli>(
-				std::chrono::steady_clock::now() - ctx.t_start)
-				.count();
+		const double elapsed_ms = std::chrono::duration<double, std::milli>(
+						  std::chrono::steady_clock::now() - ctx.t_start)
+		                                  .count();
 
 		log::LogRecord rec;
 		rec.level = lvl;
@@ -281,12 +280,10 @@ struct RequestLogScope {
 		if (ctx.has_stream)
 			rec.fields.push_back(log::LogField::boolean("stream", ctx.stream));
 		if (ctx.has_inference_stats) {
-			rec.fields.push_back(
-				log::LogField::i64("prompt_tokens",
-				                   static_cast<int64_t>(ctx.prompt_tokens)));
-			rec.fields.push_back(
-				log::LogField::i64("completion_tokens",
-				                   static_cast<int64_t>(ctx.completion_tokens)));
+			rec.fields.push_back(log::LogField::i64(
+				"prompt_tokens", static_cast<int64_t>(ctx.prompt_tokens)));
+			rec.fields.push_back(log::LogField::i64(
+				"completion_tokens", static_cast<int64_t>(ctx.completion_tokens)));
 			rec.fields.push_back(log::LogField::f64("ttft_ms", ctx.ttft_ms));
 			rec.fields.push_back(log::LogField::f64("tok_s", ctx.tok_s));
 			if (!ctx.finish_reason.empty()) {
@@ -347,8 +344,8 @@ std::string url_decode_query(std::string_view raw)
 			out.push_back(' ');
 		} else if (raw[i] == '%' && i + 2u < raw.size() && hexv(raw[i + 1u]) >= 0 &&
 		           hexv(raw[i + 2u]) >= 0) {
-			out.push_back(static_cast<char>(hexv(raw[i + 1u]) * 16 +
-			                                hexv(raw[i + 2u])));
+			out.push_back(
+				static_cast<char>(hexv(raw[i + 1u]) * 16 + hexv(raw[i + 2u])));
 			i += 2u;
 		} else {
 			out.push_back(raw[i]);
@@ -441,8 +438,7 @@ void send_http_response(int fd, int code, const char *content_type, const std::s
 
 void send_json_error(int fd, int code, const std::string &msg,
                      const http::HttpReplyContext &reply_ctx,
-                     const char *err_type = "invalid_request_error",
-                     const char *err_code = nullptr)
+                     const char *err_type = "invalid_request_error", const char *err_code = nullptr)
 {
 	record_req_log_error(fd, msg);
 	JsonValue root = JsonValue::make_object();
@@ -3862,7 +3858,8 @@ int CinderServer::enqueue_and_wait(int fd,
 							job->on_logprob(tk.id, tk.logprob);
 					} else {
 						if (capture_output &&
-						    !(tk.id >= 0 && engine_.tokenizer().is_eos(tk.id))) {
+						    !(tk.id >= 0 &&
+						      engine_.tokenizer().is_eos(tk.id))) {
 							full_output.append(tk.piece);
 						}
 						if (job->on_token)
@@ -3909,11 +3906,10 @@ int CinderServer::enqueue_and_wait(int fd,
 		}
 		rl->prompt_tokens = job->stats.prompt_tokens;
 		rl->completion_tokens = job->stats.generated_tokens;
-		rl->ttft_ms = first_token
-		                      ? std::chrono::duration<double, std::milli>(first_token_at -
-		                                                                rl->t_start)
-		                                .count()
-		                      : job->stats.prefill_ms;
+		rl->ttft_ms = first_token ? std::chrono::duration<double, std::milli>(
+						    first_token_at - rl->t_start)
+		                                    .count()
+		                          : job->stats.prefill_ms;
 		rl->tok_s = job->stats.decode_tok_s();
 		if (job->rc == 0 && !job->stats.cancelled && rl->finish_reason.empty()) {
 			rl->finish_reason =
@@ -4077,11 +4073,10 @@ int CinderServer::enqueue_and_wait_many(int fd,
 		for (const auto &jp : jobs)
 			comp_sum += jp->stats.generated_tokens;
 		rl->completion_tokens = comp_sum;
-		rl->ttft_ms = any_first_token
-		                      ? std::chrono::duration<double, std::milli>(first_token_at -
-		                                                                rl->t_start)
-		                                .count()
-		                      : jobs[0]->stats.prefill_ms;
+		rl->ttft_ms = any_first_token ? std::chrono::duration<double, std::milli>(
+							first_token_at - rl->t_start)
+		                                        .count()
+		                              : jobs[0]->stats.prefill_ms;
 		rl->tok_s = jobs[0]->stats.decode_tok_s();
 		if (jobs[0]->rc == 0 && !jobs[0]->stats.cancelled && rl->finish_reason.empty()) {
 			rl->finish_reason = compute_finish_reason(jobs[0]->req, jobs[0]->stats,
@@ -7854,9 +7849,9 @@ void CinderServer::handle_logs_stream(int fd, const std::string &query,
 	}
 
 	int cur = active_log_streams_.load(std::memory_order_relaxed);
-	while (cur < 8 && !active_log_streams_.compare_exchange_weak(
-	                        cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-	}
+	while (cur < 8 &&
+	       !active_log_streams_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+	                                                  std::memory_order_relaxed)) {}
 	if (cur >= 8) {
 		send_json_error(fd, 429, "too many concurrent log streams (max 8)", reply_ctx,
 		                "rate_limit_error", "too_many_log_streams");
@@ -7864,7 +7859,10 @@ void CinderServer::handle_logs_stream(int fd, const std::string &query,
 	}
 	struct StreamGuard {
 		std::atomic<int> &ctr;
-		~StreamGuard() { ctr.fetch_sub(1, std::memory_order_acq_rel); }
+		~StreamGuard()
+		{
+			ctr.fetch_sub(1, std::memory_order_acq_rel);
+		}
 	} stream_guard{active_log_streams_};
 
 	if (!start_sse_response(fd, reply_ctx, "text/event-stream; charset=utf-8"))
@@ -7919,7 +7917,8 @@ void CinderServer::handle_logs_stream(int fd, const std::string &query,
 		if (!batch.empty()) {
 			if (!send_batch(batch))
 				return;
-		} else if (std::chrono::steady_clock::now() - last_send >= std::chrono::seconds(15)) {
+		} else if (std::chrono::steady_clock::now() - last_send >=
+		           std::chrono::seconds(15)) {
 			if (!http::send_chunked_frame(fd, ": keepalive\n\n"))
 				return;
 			last_send = std::chrono::steady_clock::now();
@@ -7937,8 +7936,7 @@ void CinderServer::handle_logs_config(int fd, const std::string &body,
 	JsonValue j;
 	std::string jerr;
 	if (json_parse(body, j, &jerr) != 0 || !j.is_object()) {
-		send_json_error(fd, 400,
-		                jerr.empty() ? "request body must be a JSON object" : jerr,
+		send_json_error(fd, 400, jerr.empty() ? "request body must be a JSON object" : jerr,
 		                reply_ctx);
 		return;
 	}
@@ -7984,8 +7982,8 @@ void CinderServer::handle_logs_config(int fd, const std::string &body,
 	}
 
 	std::string warning;
-	const log::LogRuntimeState st = log::update_runtime_config(
-		level_opt, log_prompts_opt, full_logging_opt, &warning);
+	const log::LogRuntimeState st =
+		log::update_runtime_config(level_opt, log_prompts_opt, full_logging_opt, &warning);
 
 	JsonValue resp = JsonValue::make_object();
 	resp["status"] = "ok";

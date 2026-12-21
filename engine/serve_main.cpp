@@ -320,9 +320,8 @@ int main(int argc, char **argv)
 			const char *v = req_arg(i, "--log-level");
 			log::LogLevel lvl = log::LogLevel::Info;
 			if (!v || !log::parse_log_level(v, lvl)) {
-				std::fprintf(stderr,
-				             "Error: invalid --log-level (expected "
-				             "error|warn|info|debug)\n");
+				std::fprintf(stderr, "Error: invalid --log-level (expected "
+				                     "error|warn|info|debug)\n");
 				return 2;
 			}
 			log_ov.level = lvl;
@@ -428,8 +427,7 @@ int main(int argc, char **argv)
 	{
 		const char *xpc = std::getenv("XPC_SERVICE_NAME");
 		const bool under_launchd =
-			(::getppid() == 1) ||
-			(xpc && std::strncmp(xpc, "com.cinder.", 11) == 0);
+			(::getppid() == 1) || (xpc && std::strncmp(xpc, "com.cinder.", 11) == 0);
 		std::string lerr;
 		if (log::init(log::resolve_log_config(log_ov, {}, under_launchd), &lerr) != 0) {
 			std::fprintf(stderr, "Error initializing logger: %s\n", lerr.c_str());

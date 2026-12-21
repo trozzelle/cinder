@@ -2324,7 +2324,8 @@ std::string read_child_log_tail(const std::string &runtime_dir, const std::strin
 	return out;
 }
 
-namespace {
+namespace
+{
 
 bool child_ascii_icontains(std::string_view haystack, std::string_view needle)
 {
@@ -2368,18 +2369,16 @@ bool match_child_log_filter(const log::LogRecord &rec, const log::LogFilter &fil
 	return true;
 }
 
-void parse_child_log_lines(std::string_view data, std::string_view model_id,
-                           int64_t fallback_ts_ms, uint64_t &synthetic_seq,
-                           const log::LogFilter &filter, uint64_t &max_seen_seq,
-                           std::vector<log::LogRecord> &out)
+void parse_child_log_lines(std::string_view data, std::string_view model_id, int64_t fallback_ts_ms,
+                           uint64_t &synthetic_seq, const log::LogFilter &filter,
+                           uint64_t &max_seen_seq, std::vector<log::LogRecord> &out)
 {
 	size_t line_no = 0u;
 	size_t pos = 0u;
 	while (pos < data.size()) {
 		const size_t nl = data.find('\n', pos);
-		std::string_view line = (nl == std::string_view::npos)
-		                                ? data.substr(pos)
-		                                : data.substr(pos, nl - pos);
+		std::string_view line = (nl == std::string_view::npos) ? data.substr(pos)
+		                                                       : data.substr(pos, nl - pos);
 		pos = (nl == std::string_view::npos) ? data.size() : (nl + 1u);
 		if (!line.empty() && line.back() == '\r')
 			line.remove_suffix(1u);
@@ -2534,7 +2533,8 @@ std::vector<log::LogRecord> poll_child_log_records(const std::string &runtime_di
 
 	const uint64_t avail = std::min<uint64_t>(size - cursor.offset, kMaxScanBytes);
 	std::string buf;
-	if (!read_fd_range(fd, static_cast<off_t>(cursor.offset), static_cast<size_t>(avail), buf)) {
+	if (!read_fd_range(fd, static_cast<off_t>(cursor.offset), static_cast<size_t>(avail),
+	                   buf)) {
 		::close(fd);
 		return out;
 	}

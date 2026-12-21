@@ -226,8 +226,8 @@ bool http_req(uint16_t port, const std::string &method, const std::string &targe
 	if (fd < 0)
 		return false;
 
-	std::string req = method + " " + target + " HTTP/1.1\r\n" + "Host: 127.0.0.1:" +
-	                  std::to_string(port) + "\r\n" + extra_hdrs;
+	std::string req = method + " " + target + " HTTP/1.1\r\n" +
+	                  "Host: 127.0.0.1:" + std::to_string(port) + "\r\n" + extra_hdrs;
 	if (!body.empty() || method == "POST") {
 		req += "Content-Type: application/json\r\n";
 		req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -334,15 +334,15 @@ void run_tests(const fs::path &tmp_root)
 	/* 2. X-Request-Id sanitization & echo */
 	{
 		RawResp r;
-		CHECK(http_req(port, "GET", "/health", "",
-		               "X-Request-Id: trace-client_1.2:3\r\n", r),
+		CHECK(http_req(port, "GET", "/health", "", "X-Request-Id: trace-client_1.2:3\r\n",
+		               r),
 		      "GET /health");
 		CHECK(r.head.status_code == 200, "health 200");
 		CHECK(r.head.headers["x-request-id"] == "trace-client_1.2:3",
 		      "expected valid X-Request-Id echoed");
 
-		CHECK(http_req(port, "GET", "/health", "", "X-Request-Id: invalid id with spaces\r\n",
-		               r),
+		CHECK(http_req(port, "GET", "/health", "",
+		               "X-Request-Id: invalid id with spaces\r\n", r),
 		      "GET /health bad id");
 		CHECK(r.head.status_code == 200, "health 200 bad id");
 		CHECK(r.head.headers["x-request-id"].rfind("req_", 0u) == 0u,
@@ -410,12 +410,10 @@ void run_tests(const fs::path &tmp_root)
 					saw_chat = true;
 					CHECK(jstr(rv, "request_id") == "req-chat-1",
 					      "record request_id");
-					CHECK(jstr(rv, "model") == "tiny-qwen3",
-					      "record model");
+					CHECK(jstr(rv, "model") == "tiny-qwen3", "record model");
 					CHECK(jint(*fv, "status") == 200, "status == 200");
 					CHECK(!jbool(*fv, "stream"), "stream == false");
-					CHECK(jint(*fv, "prompt_tokens") > 0,
-					      "prompt_tokens > 0");
+					CHECK(jint(*fv, "prompt_tokens") > 0, "prompt_tokens > 0");
 					CHECK(jint(*fv, "completion_tokens") > 0,
 					      "completion_tokens > 0");
 					CHECK(fv->find("ttft_ms") != nullptr, "ttft_ms present");
@@ -558,8 +556,8 @@ void run_tests(const fs::path &tmp_root)
 	/* 6. GET /v1/logs filters (component, q, limit) */
 	{
 		RawResp r_f;
-		CHECK(http_req(port, "GET", "/v1/logs?component=server&q=req-fl-stream&limit=10", "",
-		               auth, r_f),
+		CHECK(http_req(port, "GET", "/v1/logs?component=server&q=req-fl-stream&limit=10",
+		               "", auth, r_f),
 		      "GET /v1/logs filtered");
 		CHECK(r_f.head.status_code == 200, "filtered 200");
 		JsonValue jf;

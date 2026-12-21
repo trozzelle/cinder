@@ -66,7 +66,7 @@ struct RouterCliOverrides {
 	bool                        no_discover_cache = false;
 	std::optional<bool> keep_awake; /* --keep-awake / --no-keep-awake */
 	bool                        allow_auto_pull   = false;
-	log::LogConfigOverrides     log;
+	log::LogConfigOverrides log;
 };
 using PullModelFn = std::function<int(const PullModelOptions &,
                                       const PullProgressCallback &,
@@ -84,7 +84,7 @@ struct RouterServerOptions {
 	uint32_t     idle_reaper_interval_ms  = 5000u;
 	bool         allow_auto_pull          = false;
 	bool         enable_daemon_telemetry  = true;
-	bool         logger_initialized       = false;
+	bool logger_initialized = false;
 	std::optional<RouterCliOverrides> cli_overrides;
 	PullModelFn  pull_model_fn; /* optional test override; defaults to pull_hf_model() */
 	uint32_t keep_awake_grace_ms =
@@ -228,7 +228,7 @@ private:
 	std::atomic<size_t> max_request_body_bytes_{128u * 1024u * 1024u};
 	std::atomic<bool> stop_requested_{false};
 	bool              started_ = false;
-	std::atomic<int>  active_log_streams_{0};
+	std::atomic<int> active_log_streams_{0};
 
 	std::thread accept_thread_;
 

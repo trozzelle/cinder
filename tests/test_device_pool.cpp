@@ -3906,8 +3906,8 @@ void test_child_log_args_and_readers()
 
 		ChildLogCursor cursor;
 		uint64_t next_seq = 0u;
-		const auto recs =
-			read_child_log_records(dir, "org/model-1", log::LogFilter{}, &next_seq, &cursor);
+		const auto recs = read_child_log_records(dir, "org/model-1", log::LogFilter{},
+		                                         &next_seq, &cursor);
 		CHECK(recs.size() == 2u);
 		CHECK(recs[0].seq == 10u);
 		CHECK_STR(recs[0].component, "server");

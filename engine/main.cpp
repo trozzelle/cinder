@@ -530,9 +530,8 @@ int main(int argc, char **argv)
 			const char *v = require_arg(i, "--log-level");
 			log::LogLevel lvl = log::LogLevel::Info;
 			if (!v || !log::parse_log_level(v, lvl)) {
-				std::fprintf(stderr,
-				             "Error: invalid --log-level (expected "
-				             "error|warn|info|debug)\n");
+				std::fprintf(stderr, "Error: invalid --log-level (expected "
+				                     "error|warn|info|debug)\n");
 				return 2;
 			}
 			log_ov.level = lvl;

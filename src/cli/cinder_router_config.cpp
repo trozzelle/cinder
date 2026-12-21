@@ -1471,13 +1471,15 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		if (p == "~" || p.rfind("~/", 0u) == 0u) {
 			const char *home = std::getenv("HOME");
 			if (!home || home[0] == '\0')
-				return d.fail(fpv->line,
-				              "'log_file': cannot expand '~' because $HOME is not set");
+				return d.fail(
+					fpv->line,
+					"'log_file': cannot expand '~' because $HOME is not set");
 			p = std::string(home) + p.substr(1u);
 		} else if (p[0] != '/') {
 			if (config_dir.empty())
-				return d.fail(fpv->line,
-				              "'log_file' must be an absolute path or start with '~/'");
+				return d.fail(
+					fpv->line,
+					"'log_file' must be an absolute path or start with '~/'");
 			p = normalize_lexical(config_dir + "/" + p);
 		}
 		cfg.log.file_path = std::move(p);

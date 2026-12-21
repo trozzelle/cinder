@@ -291,7 +291,7 @@ struct MockChildServer {
 	/* Observability for assertions */
 	mutable std::mutex mu;
 	std::string        last_auth_header;
-	std::string        last_request_id_header;
+	std::string last_request_id_header;
 	std::string        last_method;
 	std::string        last_path;
 	std::string        last_body;
@@ -299,7 +299,7 @@ struct MockChildServer {
 	std::map<std::string, std::string> stored_responses;
 	std::atomic<int>   resp_seq{1};
 	std::atomic<int>   requests_seen{0};
-	std::atomic<int>   logs_config_posts{0};
+	std::atomic<int> logs_config_posts{0};
 	std::atomic<bool>  sse_disconnect_observed{false};
 	std::atomic<int64_t> sse_disconnect_ms{0};
 	std::atomic<bool>  slow_hold_active{false};
@@ -506,7 +506,8 @@ struct MockChildServer {
 			const std::string resp_b = R"({"status":"ok","warning":""})";
 			std::ostringstream oss;
 			oss << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-			    << "Content-Length: " << resp_b.size() << "\r\nConnection: close\r\n\r\n"
+			    << "Content-Length: " << resp_b.size()
+			    << "\r\nConnection: close\r\n\r\n"
 			    << resp_b;
 			std::string s = oss.str();
 			(void)send_all(cfd, s.data(), s.size());
@@ -5810,12 +5811,11 @@ bool test_router_logging_api_and_propagation()
 	{
 		std::vector<std::pair<std::string, std::string>> hdrs = auth;
 		hdrs.emplace_back("X-Request-Id", "req-rtr-fwd-1");
-		auto r = http_request(port, "POST", "/v1/chat/completions",
-		                      R"({"model":"m1","messages":[{"role":"user","content":"hi"}]})",
-		                      hdrs);
+		auto r = http_request(
+			port, "POST", "/v1/chat/completions",
+			R"({"model":"m1","messages":[{"role":"user","content":"hi"}]})", hdrs);
 		CHECK(r.status == 200, "forwarded chat 200");
-		CHECK(r.headers["x-request-id"] == "req-rtr-fwd-1",
-		      "router echoes X-Request-Id");
+		CHECK(r.headers["x-request-id"] == "req-rtr-fwd-1", "router echoes X-Request-Id");
 		{
 			std::lock_guard<std::mutex> lk(mc.mu);
 			auto pid_it = mc.latest_pid_by_model.find("m1");
@@ -5863,7 +5863,8 @@ bool test_router_logging_api_and_propagation()
 		const std::string req =
 			"GET /v1/logs/stream?model=m2-dormant HTTP/1.1\r\nHost: 127.0.0.1:" +
 			std::to_string(port) +
-			"\r\nAuthorization: Bearer router-log-key\r\nLast-Event-ID: 1\r\nConnection: close\r\n\r\n";
+			"\r\nAuthorization: Bearer router-log-key\r\nLast-Event-ID: "
+			"1\r\nConnection: close\r\n\r\n";
 		CHECK(send_all(sfd, req.data(), req.size()), "send SSE req");
 		http::HttpResponseHead sh;
 		std::string leftover;
