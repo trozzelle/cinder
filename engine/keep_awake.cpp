@@ -2,6 +2,7 @@
  * Cinder Workstream 6C: engine/keep_awake.cpp
  */
 #include "keep_awake.h"
+#include "log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -165,10 +166,9 @@ void ActiveKeepAwake::ensure_assertion()
 	if (!ops_.acquire(opts_.reason, id, &err)) {
 		if (!warned_fail_) {
 			warned_fail_ = true;
-			std::fprintf(stderr,
-			             "cinder: warning: could not prevent idle sleep (%s); "
-			             "continuing without it\n",
-			             err.empty() ? "unknown error" : err.c_str());
+			CINDER_LOG_WARN("server",
+			                "could not prevent idle sleep (%s); continuing without it",
+			                err.empty() ? "unknown error" : err.c_str());
 		}
 		return;
 	}

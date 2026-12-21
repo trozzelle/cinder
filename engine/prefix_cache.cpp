@@ -5,6 +5,7 @@
  * for hybrid and pure-attention models.
  */
 #include "prefix_cache.h"
+#include "log.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -154,7 +155,7 @@ PrefixCache::PrefixCache(const PrefixCacheConfig &cfg, std::string *disk_err)
 	if (rc != 0) {
 		if (disk_err)
 			*disk_err = err;
-		std::fprintf(stderr, "[cinder] persistent prefix cache disabled: %s\n", err.c_str());
+		CINDER_LOG_WARN("scheduler", "persistent prefix cache disabled: %s", err.c_str());
 		return;
 	}
 	disk_       = std::move(store);

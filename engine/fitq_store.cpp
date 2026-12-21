@@ -10,6 +10,7 @@
 #include "ggml_dequant.h"
 #include "hf_config.h"
 #include "json.h"
+#include "log.h"
 #include "quant_format.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -1373,8 +1374,9 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			if (!is_vision && rkv.second.kind != "packed" && rkv.second.kind != "plain8" &&
 			    rkv.second.kind != "int8row" && rkv.second.kind != "packedrow" &&
 			    rkv.second.kind != "exact") {
-				std::fprintf(stderr, "FitqStore: skipping unneeded unknown record '%s' (kind '%s')\n",
-					     rname.c_str(), rkv.second.kind.c_str());
+				CINDER_LOG_WARN("loader",
+				                "skipping unneeded unknown record '%s' (kind '%s')",
+				                rname.c_str(), rkv.second.kind.c_str());
 			}
 			continue;
 		}

@@ -1030,7 +1030,7 @@ $(ASAN_DIR)/test_engine_options_roundtrip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(filter %.o,$^) -lpthread -o $@
 
-$(ASAN_DIR)/test_keep_awake: $(ASAN_OBJ_DIR)/test_cpp_test_keep_awake.o $(ASAN_OBJ_DIR)/engine_keep_awake.o
+$(ASAN_DIR)/test_keep_awake: $(ASAN_OBJ_DIR)/test_cpp_test_keep_awake.o $(ASAN_OBJ_DIR)/engine_keep_awake.o $(ASAN_OBJ_DIR)/engine_log.o $(ASAN_OBJ_DIR)/engine_json.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 
@@ -3051,9 +3051,9 @@ build/test_engine_options_roundtrip: tests/test_engine_options_roundtrip.cpp $(C
 test-engine-options-roundtrip: build/test_engine_options_roundtrip
 	./build/test_engine_options_roundtrip
 
-build/test_keep_awake: tests/test_keep_awake.cpp engine/keep_awake.h $(ENGINE_OBJ_DIR)/keep_awake.o
+build/test_keep_awake: tests/test_keep_awake.cpp engine/keep_awake.h $(ENGINE_OBJ_DIR)/keep_awake.o $(ENGINE_OBJ_DIR)/log.o $(ENGINE_OBJ_DIR)/json.o
 	@mkdir -p build $(TEST_DEP_DIR)
-	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_keep_awake.cpp $(ENGINE_OBJ_DIR)/keep_awake.o $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_keep_awake.cpp $(ENGINE_OBJ_DIR)/keep_awake.o $(ENGINE_OBJ_DIR)/log.o $(ENGINE_OBJ_DIR)/json.o $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 .PHONY: test-keep-awake
 test-keep-awake: build/test_keep_awake

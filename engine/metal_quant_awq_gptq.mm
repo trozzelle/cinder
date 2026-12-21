@@ -11,6 +11,7 @@
 
 #include "metal_quant_awq_gptq.h"
 #include "kernels/metal_params.h"
+#include "log.h"
 #include "quant_awq_gptq.h"
 
 #include <cerrno>
@@ -39,8 +40,7 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> device, id<MTLLibrary> librar
 	NSString *name = [NSString stringWithUTF8String:fn_name];
 	id<MTLFunction> fn = [library newFunctionWithName:name];
 	if (fn == nil) {
-		std::fprintf(stderr, "MetalQuantRegistry: kernel function '%s' not found\n",
-		             fn_name);
+		CINDER_LOG_ERROR("metal", "kernel function '%s' not found", fn_name);
 		return nil;
 	}
 	NSError *err = nil;
@@ -50,7 +50,7 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> device, id<MTLLibrary> librar
 	if (pso == nil) {
 		const char *desc =
 			err != nil ? [[err localizedDescription] UTF8String] : "unknown error";
-		std::fprintf(stderr, "MetalQuantRegistry: PSO '%s' failed: %s\n", fn_name, desc);
+		CINDER_LOG_ERROR("metal", "PSO '%s' failed: %s", fn_name, desc);
 	}
 	return pso;
 }

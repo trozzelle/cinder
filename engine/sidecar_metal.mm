@@ -17,6 +17,7 @@
 #include "ggml_dequant.h"
 #include "head_screen.h"
 #include "kernels/metal_params.h"
+#include "log.h"
 
 #include <algorithm>
 #include <atomic>
@@ -478,10 +479,10 @@ struct SidecarMetalHost::Impl {
 									  UTF8String]
 								: "unknown Metal command buffer "
 								  "error";
-						std::fprintf(stderr,
-						             "SidecarMetalHost: async command "
-						             "buffer error: %s\n",
-						             desc);
+						CINDER_LOG_ERROR("metal",
+						                 "sidecar async command buffer "
+						                 "error: %s",
+						                 desc);
 					}
 					pending_error = true;
 				}
@@ -522,10 +523,11 @@ struct SidecarMetalHost::Impl {
 						cb_err != nil
 							? [[cb_err localizedDescription] UTF8String]
 							: "unknown Metal command buffer error";
-					std::fprintf(stderr,
-					             "SidecarMetalHost: command buffer failed "
-					             "(status=%lu): %s\n",
-					             static_cast<unsigned long>([cb status]), desc);
+					CINDER_LOG_ERROR("metal",
+					                 "sidecar command buffer failed "
+					                 "(status=%lu): %s",
+					                 static_cast<unsigned long>([cb status]),
+					                 desc);
 					rc = -EIO;
 				}
 				[cb release];

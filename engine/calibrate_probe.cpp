@@ -5,6 +5,7 @@
  * optional model-targeted sweeps via DualGpuEngine and serializes structured JSON.
  */
 #include "calibrate_probe.h"
+#include "log.h"
 #include "model_fit.h"
 #include "model_store.h"
 
@@ -243,8 +244,8 @@ int run_model_probe(const CalibrateProbeOptions &opts, const CalibrationHostFing
 		rc = engine.benchmark_prefill_chunk(prompt_tokens, c, engine.options().matmul_path,
 		                                    pf_warmup, pf_timed, median_ms, &berr);
 		if (rc != 0 || !std::isfinite(median_ms) || median_ms <= 0.0) {
-			std::fprintf(stderr, "[calibrate-probe] prefill chunk %u skipped: %s\n", c,
-			             berr.c_str());
+			CINDER_LOG_WARN("calibrate", "prefill chunk %u skipped: %s", c,
+			                berr.c_str());
 			continue;
 		}
 		const double tps = static_cast<double>(prompt_len) / (median_ms * 1.0e-3);
@@ -256,9 +257,8 @@ int run_model_probe(const CalibrateProbeOptions &opts, const CalibrationHostFing
 			best_tps = tps;
 			best_chunk = c;
 		}
-		std::fprintf(stderr,
-		             "[calibrate-probe] model prefill chunk=%u: %.1f tok/s (%.2f ms)\n", c,
-		             tps, median_ms);
+		CINDER_LOG_INFO("calibrate", "model prefill chunk=%u: %.1f tok/s (%.2f ms)", c, tps,
+		                median_ms);
 	}
 
 	/* 2. On Metal 4 single-metal, compare WMMA vs MPP at the winning chunk */
@@ -311,8 +311,7 @@ int run_model_probe(const CalibrateProbeOptions &opts, const CalibrationHostFing
 		                                   &berr) == 0 &&
 		    std::isfinite(median_ms) && median_ms > 0.0) {
 			out.hold_samples.push_back({m, median_ms});
-			std::fprintf(stderr, "[calibrate-probe] verify window M=%u: %.2f ms\n", m,
-			             median_ms);
+			CINDER_LOG_INFO("calibrate", "verify window M=%u: %.2f ms", m, median_ms);
 		}
 	}
 
@@ -404,10 +403,10 @@ int run_calibrate_probe(const CalibrateProbeOptions &opts, CalibrateProbeOutput 
 				out.measurements.has_hip = false;
 				out.hip_note =
 					herr.empty() ? "R9700 / macrdnad not available" : herr;
-				std::fprintf(stderr,
-				             "[calibrate-probe] R9700 unavailable (%s); continuing "
-				             "with Metal-only calibration\n",
-				             out.hip_note.c_str());
+				CINDER_LOG_WARN("calibrate",
+				                "R9700 unavailable (%s); continuing "
+				                "with Metal-only calibration",
+				                out.hip_note.c_str());
 			}
 		}
 	} else {

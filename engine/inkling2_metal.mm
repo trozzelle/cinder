@@ -25,6 +25,7 @@
 #include "ggml_dequant.h"
 #include "inkling2_model.h"
 #include "kernels/metal_params.h"
+#include "log.h"
 #include "metal_quant_ops.h"
 #include "metal_runtime.h"
 #include "moe_grouping.h"
@@ -425,7 +426,7 @@ public:
 		rc = resolve_inkling2_weights_slice(store, cfg, plan, w, &err);
 		if (rc != 0) {
 			if (!err.empty())
-				std::fprintf(stderr, "Inkling2MetalBackend: %s\n", err.c_str());
+				CINDER_LOG_ERROR("metal", "inkling2: %s", err.c_str());
 			return rc;
 		}
 
@@ -1601,9 +1602,10 @@ public:
 					const char *desc = cb_err != nil
 						? [[cb_err localizedDescription] UTF8String]
 						: "unknown Metal command buffer error";
-					std::fprintf(stderr,
-						     "Inkling2MetalBackend: command buffer failed (status=%lu): %s\n",
-						     static_cast<unsigned long>([cb status]), desc);
+					CINDER_LOG_ERROR(
+						"metal",
+						"inkling2: command buffer failed (status=%lu): %s",
+						static_cast<unsigned long>([cb status]), desc);
 					rc = -EIO;
 				}
 				[cb release];
@@ -1658,7 +1660,7 @@ private:
 		std::string pso_err;
 		id<MTLComputePipelineState> pso = rt_.new_pso(fn_name, &pso_err);
 		if (pso == nil)
-			std::fprintf(stderr, "Inkling2MetalBackend: %s\n", pso_err.c_str());
+			CINDER_LOG_ERROR("metal", "inkling2: %s", pso_err.c_str());
 		return pso;
 	}
 
@@ -1668,9 +1670,10 @@ private:
 			this->*(spec.slot) = make_pso(spec.name);
 			if (this->*(spec.slot) == nil ||
 			    [this->*(spec.slot) maxTotalThreadsPerThreadgroup] < spec.min_threads) {
-				std::fprintf(stderr,
-					     "Inkling2MetalBackend: '%s' cannot run %lu threads per threadgroup\n",
-					     spec.name, static_cast<unsigned long>(spec.min_threads));
+				CINDER_LOG_ERROR(
+					"metal",
+					"inkling2: '%s' cannot run %lu threads per threadgroup",
+					spec.name, static_cast<unsigned long>(spec.min_threads));
 				release_pipelines();
 				return -EINVAL;
 			}
@@ -1735,9 +1738,10 @@ private:
 						const char *desc = cb_err != nil
 							? [[cb_err localizedDescription] UTF8String]
 							: "unknown Metal command buffer error";
-						std::fprintf(stderr,
-							     "Inkling2MetalBackend: async command buffer error: %s\n",
-							     desc);
+						CINDER_LOG_ERROR(
+							"metal",
+							"inkling2: async command buffer error: %s",
+							desc);
 					}
 					pending_error_ = true;
 				}
@@ -1788,12 +1792,13 @@ private:
 			  ik.situ_beta != 0.0f && ik.situ_linear_beta != 0.0f &&
 			  cfg.vocab_size > 0u && cfg.vocab_size <= ik.vocab_padded;
 		if (!ok) {
-			std::fprintf(stderr,
-				     "Inkling2MetalBackend: configuration exceeds the Metal kernel limits "
-				     "(head_dim %% 4 == 0 and <= %u, rel_dim <= %u, conv taps in [2, %u], "
-				     "experts <= %u, top_k <= %u, block states < %u)\n",
-				     kMaxHeadDim, kMaxRelDim, kMaxConvTaps, kMaxExperts, kMaxTopK,
-				     kMaxMixStates);
+			CINDER_LOG_ERROR("metal",
+			                 "inkling2: configuration exceeds the Metal kernel limits "
+			                 "(head_dim %% 4 == 0 and <= %u, rel_dim <= %u, conv taps "
+			                 "in [2, %u], "
+			                 "experts <= %u, top_k <= %u, block states < %u)",
+			                 kMaxHeadDim, kMaxRelDim, kMaxConvTaps, kMaxExperts,
+			                 kMaxTopK, kMaxMixStates);
 			return -ENOTSUP;
 		}
 		return 0;
@@ -2236,7 +2241,7 @@ private:
 
 	void note_error(int rc, const char *what)
 	{
-		std::fprintf(stderr, "Inkling2MetalBackend: %s failed (rc=%d)\n", what, rc);
+		CINDER_LOG_ERROR("metal", "inkling2: %s failed (rc=%d)", what, rc);
 		if (enc_err_ == 0)
 			enc_err_ = rc != 0 ? rc : -EIO;
 	}

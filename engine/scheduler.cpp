@@ -12,6 +12,7 @@
 #include "eagle3_model.h"
 #include "glm5_model.h"
 #include "hip_runtime.h"
+#include "log.h"
 #include "metal_runtime.h"
 #include "mla_model.h"
 #include "model_memory_geometry.h"
@@ -889,11 +890,11 @@ uint32_t clamp_kv_pool_to_buffer_limit(const ModelConfig &cfg,
 	const uint32_t out = clamp_kv_pool_tokens_for_max_buffer(
 		cfg, opts.kv_type_k, opts.kv_type_v, pool_tokens, max_buffer_bytes, &clamped, &cap);
 	if (clamped) {
-		std::fprintf(stderr,
-		             "DualGpuEngine: kv pool limited to %llu tokens (largest KV buffer "
-		             "would exceed the device maxBufferLength of %llu bytes)\n",
-		             static_cast<unsigned long long>(cap),
-		             static_cast<unsigned long long>(max_buffer_bytes));
+		CINDER_LOG_WARN("scheduler",
+		                "kv pool limited to %llu tokens (largest KV buffer "
+		                "would exceed the device maxBufferLength of %llu bytes)",
+		                static_cast<unsigned long long>(cap),
+		                static_cast<unsigned long long>(max_buffer_bytes));
 	}
 	return out;
 }
@@ -1131,8 +1132,8 @@ void maybe_load_engine_calibration(const ModelStore &store, const ModelConfig &c
 	const int crc = load_calibration_profile(cal_path, cal_prof, &cal_err);
 	if (crc != 0) {
 		if (crc != -ENOENT) {
-			std::fprintf(stderr, "[cinder] calibration ignored (%s): %s\n",
-			             cal_path.c_str(), cal_err.c_str());
+			CINDER_LOG_WARN("scheduler", "calibration ignored (%s): %s",
+			                cal_path.c_str(), cal_err.c_str());
 		}
 		return;
 	}
@@ -2062,12 +2063,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			opts_.isq.is_auto = false;
 			opts_.isq.scheme = resolved;
 			if (resolved == IsqScheme::None) {
-				std::fprintf(
-					stderr,
-					"[cinder] ISQ (auto): keeping native checkpoint weights\n");
+				CINDER_LOG_INFO("loader",
+				                "ISQ (auto): keeping native checkpoint weights");
 			} else {
-				std::fprintf(stderr, "[cinder] ISQ (auto): selected scheme '%s'\n",
-				             isq_scheme_name(resolved));
+				CINDER_LOG_INFO("loader", "ISQ (auto): selected scheme '%s'",
+				                isq_scheme_name(resolved));
 			}
 		}
 		if (opts_.isq.scheme != IsqScheme::None) {
@@ -2076,26 +2076,25 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			            dynamic_cast<const IsqModelStore *>(store_.get())) {
 				if (isq_store->quantized_tensor_count() > 0u) {
 					constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-					std::fprintf(stderr,
-					             "[cinder] ISQ (%s): %zu tensors (%.2f GiB -> "
-					             "%.2f GiB, "
-					             "saved %.2f GiB)\n",
-					             isq_scheme_name(isq_store->scheme()),
-					             isq_store->quantized_tensor_count(),
-					             static_cast<double>(
-							     isq_store->original_weight_bytes()) /
-					                     kGiB,
-					             static_cast<double>(
-							     isq_store->quantized_weight_bytes()) /
-					                     kGiB,
-					             static_cast<double>(isq_store->saved_bytes()) /
-					                     kGiB);
+					CINDER_LOG_INFO(
+						"loader",
+						"ISQ (%s): %zu tensors (%.2f GiB -> %.2f GiB, "
+						"saved %.2f GiB)",
+						isq_scheme_name(isq_store->scheme()),
+						isq_store->quantized_tensor_count(),
+						static_cast<double>(
+							isq_store->original_weight_bytes()) /
+							kGiB,
+						static_cast<double>(
+							isq_store->quantized_weight_bytes()) /
+							kGiB,
+						static_cast<double>(isq_store->saved_bytes()) /
+							kGiB);
 				} else {
-					std::fprintf(stderr,
-					             "[cinder] ISQ (%s): no eligible unquantized "
-					             "tensors "
-					             "(keeping checkpoint weights as-is)\n",
-					             isq_scheme_name(isq_store->scheme()));
+					CINDER_LOG_INFO("loader",
+					                "ISQ (%s): no eligible unquantized tensors "
+					                "(keeping checkpoint weights as-is)",
+					                isq_scheme_name(isq_store->scheme()));
 				}
 			}
 		}
@@ -2162,7 +2161,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				opts_.moe_cache_slots = plan.moe_cache_slots;
 			if (opts_.context_len == 0u)
 				opts_.context_len = plan.resolved_context_len;
-			std::fprintf(stderr, "[cinder] auto-fit: %s\n", plan.reason.c_str());
+			CINDER_LOG_INFO("scheduler", "auto-fit: %s", plan.reason.c_str());
 		} else if (opts_.context_len == 0u) {
 			/* --context-len auto: never fall back to the checkpoint's full context when sizing fails. */
 			if (!plan.fits || plan.resolved_context_len == 0u) {
