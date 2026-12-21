@@ -1,7 +1,28 @@
+import { useEffect } from 'react';
+import { AppShell } from './shell/AppShell';
+import { useChatStore } from './stores/chat';
+import { getTransport } from './stores/runtime';
+import { useTelemetryStore } from './stores/telemetry';
+import { useUiStore } from './stores/ui';
+import { ChatWorkspace } from './workspaces/chat/ChatWorkspace';
+import { ModelsWorkspace } from './workspaces/models/ModelsWorkspace';
+import { MonitorWorkspace } from './workspaces/monitor/MonitorWorkspace';
+
 export default function App() {
+  const activeWorkspace = useUiStore((s) => s.activeWorkspace);
+  const transport = getTransport();
+
+  useEffect(() => {
+    useUiStore.getState().hydratePreferences();
+    void useChatStore.getState().initFromStorage();
+    return useTelemetryStore.getState().startPolling(transport);
+  }, [transport]);
+
   return (
-    <div className="flex h-full items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <div className="text-sm font-medium">Cinder Web UI</div>
-    </div>
+    <AppShell transport={transport}>
+      {activeWorkspace === 'chat' && <ChatWorkspace transport={transport} />}
+      {activeWorkspace === 'monitor' && <MonitorWorkspace transport={transport} />}
+      {activeWorkspace === 'models' && <ModelsWorkspace transport={transport} />}
+    </AppShell>
   );
 }

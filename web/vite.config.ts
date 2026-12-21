@@ -120,5 +120,6 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     target: 'es2022',
+    chunkSizeWarningLimit: 850,
   },
 });
