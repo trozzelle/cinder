@@ -163,7 +163,8 @@ bool valid_header_token(std::string_view s)
 std::string build_http_request_head(const char *method, const cinder::HttpEndpoint &u,
                                     const std::string &bearer_token, const char *accept,
                                     const std::string *body,
-                                    const char *content_type = "application/json")
+                                    const char *content_type = "application/json",
+                                    const std::string &last_event_id = {})
 {
 	std::string req;
 	req.reserve(256u);
@@ -177,6 +178,10 @@ std::string build_http_request_head(const char *method, const cinder::HttpEndpoi
 	if (!bearer_token.empty()) {
 		req += "\r\nAuthorization: Bearer ";
 		req += bearer_token;
+	}
+	if (!last_event_id.empty()) {
+		req += "\r\nLast-Event-ID: ";
+		req += last_event_id;
 	}
 	if (body != nullptr) {
 		req += "\r\nContent-Type: ";
@@ -405,12 +410,15 @@ bool is_sse_content_type(std::string_view content_type)
 	return http::is_sse_content_type(content_type);
 }
 
-int http_post_stream(const std::string &url, const std::string &content_type,
-                     const std::string &request_body, const HttpRequestOptions &opts,
+namespace
+{
+
+int http_stream_impl(const char *method, const std::string &url, const std::string &content_type,
+                     const std::string *request_body, const HttpRequestOptions &opts,
                      HttpStreamResult &out,
                      const std::function<bool(std::string_view chunk)> &on_body_chunk,
-                     const std::function<bool(std::string_view event_data)> &on_sse_event,
-                     std::string *err)
+                     const std::function<bool(const http::SseEvent &ev)> &on_sse_event,
+                     bool require_sse_done, std::string *err)
 {
 	out = HttpStreamResult{};
 	if (!on_body_chunk && !on_sse_event) {
@@ -421,7 +429,12 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		set_err(err, "bearer token contains CR/LF characters");
 		return -EINVAL;
 	}
-	if (content_type.empty() || !valid_header_token(content_type)) {
+	if (!valid_header_token(opts.last_event_id)) {
+		set_err(err, "Last-Event-ID contains CR/LF characters");
+		return -EINVAL;
+	}
+	if (request_body != nullptr &&
+	    (content_type.empty() || !valid_header_token(content_type))) {
 		set_err(err, "invalid Content-Type header");
 		return -EINVAL;
 	}
@@ -438,10 +451,11 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		return rc;
 
 	const char *accept = (on_sse_event && !on_body_chunk) ? "text/event-stream" : "*/*";
-	const std::string req_head = build_http_request_head("POST", u, opts.bearer_token, accept,
-	                                                     &request_body, content_type.c_str());
+	const std::string req_head = build_http_request_head(
+		method, u, opts.bearer_token, accept, request_body,
+		request_body ? content_type.c_str() : nullptr, opts.last_event_id);
 	const int send_rc =
-		send_http_request(sock.fd, req_head, &request_body, dl, opts.cancel_flag, err);
+		send_http_request(sock.fd, req_head, request_body, dl, opts.cancel_flag, err);
 	if (send_rc == -ECANCELED || send_rc == -ETIMEDOUT)
 		return send_rc;
 	const std::string send_err_msg = (send_rc != 0 && err) ? *err : std::string{};
@@ -583,7 +597,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 			saw_done = true;
 			return false;
 		}
-		if (!on_sse_event(ev.data)) {
+		if (!on_sse_event(ev)) {
 			stopped_by_callback = true;
 			return false;
 		}
@@ -713,7 +727,7 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 			return -EPROTO;
 		}
 		out.sse_saw_done = saw_done;
-		if (stopped_by_callback || saw_done || !opts.require_sse_done)
+		if (stopped_by_callback || saw_done || !require_sse_done)
 			return 0;
 		set_err(err, "SSE stream ended without [DONE] marker");
 		return -ECONNRESET;
@@ -730,6 +744,40 @@ int http_post_stream(const std::string &url, const std::string &content_type,
 		return -ECONNRESET;
 	}
 	return 0;
+}
+
+} /* namespace */
+
+int http_post_stream(const std::string &url, const std::string &content_type,
+                     const std::string &request_body, const HttpRequestOptions &opts,
+                     HttpStreamResult &out,
+                     const std::function<bool(std::string_view chunk)> &on_body_chunk,
+                     const std::function<bool(std::string_view event_data)> &on_sse_event,
+                     std::string *err)
+{
+	std::function<bool(const http::SseEvent &)> wrapped;
+	if (on_sse_event) {
+		wrapped = [&](const http::SseEvent &ev) -> bool { return on_sse_event(ev.data); };
+	}
+	return http_stream_impl("POST", url, content_type, &request_body, opts, out, on_body_chunk,
+	                        wrapped, opts.require_sse_done, err);
+}
+
+int http_get_sse(const std::string &url, const HttpRequestOptions &opts, int &out_status,
+                 const std::function<bool(const http::SseEvent &ev)> &on_event, std::string *err)
+{
+	out_status = 0;
+	if (!on_event) {
+		set_err(err, "SSE callback is required");
+		return -EINVAL;
+	}
+	HttpRequestOptions stream_opts = opts;
+	stream_opts.sse_unbounded = true;
+	HttpStreamResult res;
+	const int rc = http_stream_impl("GET", url, "", nullptr, stream_opts, res, {}, on_event,
+	                                false, err);
+	out_status = res.status;
+	return rc;
 }
 
 int http_post_sse(const std::string &url, const std::string &json_body,

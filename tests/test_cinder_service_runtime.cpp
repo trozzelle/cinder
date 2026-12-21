@@ -8,14 +8,22 @@
 
 #include "cli/cinder_paths.h"
 #include "cli/cinder_service.h"
+#include "log.h"
 
+#include <arpa/inet.h>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -383,6 +391,136 @@ int main()
 	test_service_plist_environment_and_path();
 	test_dock_agent_python_selection();
 	test_stable_homebrew_opt_paths_in_plists();
+
+	/* cinder logs --server snapshot, JSON, and SSE follow mode */
+	{
+		InstallPaths empty_paths;
+		assert(cmd_logs(empty_paths, {"--level", "info"}) == 2);
+		assert(cmd_logs(empty_paths,
+		                {"--server", "http://127.0.0.1:18080", "--level", "bogus"}) == 2);
+
+		int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(lfd >= 0);
+		int one = 1;
+		(void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_port = 0;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		assert(::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+		assert(::listen(lfd, 8) == 0);
+		socklen_t alen = sizeof(addr);
+		assert(::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0);
+		const uint16_t port = ntohs(addr.sin_port);
+
+		std::atomic<bool> stop_srv{false};
+		std::string captured_target;
+		std::string captured_auth;
+		std::thread srv_thr([&]() {
+			while (!stop_srv.load()) {
+				int cfd = ::accept(lfd, nullptr, nullptr);
+				if (cfd < 0)
+					break;
+				char buf[2048];
+				ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+				if (n > 0) {
+					std::string req(buf, static_cast<size_t>(n));
+					const size_t sp1 = req.find(' ');
+					const size_t sp2 = req.find(' ', sp1 + 1u);
+					if (sp1 != std::string::npos && sp2 != std::string::npos)
+						captured_target =
+							req.substr(sp1 + 1u, sp2 - sp1 - 1u);
+					const size_t auth_p = req.find("Authorization: ");
+					if (auth_p != std::string::npos) {
+						const size_t eol = req.find("\r\n", auth_p);
+						captured_auth = req.substr(auth_p + 15u,
+						                           eol - (auth_p + 15u));
+					}
+					cinder::log::LogRecord rec;
+					rec.seq = 7u;
+					rec.ts_ms = 1700000000000LL;
+					rec.level = cinder::log::LogLevel::Info;
+					rec.component = "server";
+					rec.message = "cli_logs_probe";
+					rec.model = "qwen";
+					const std::string rj = cinder::log::format_record_json(rec);
+
+					if (captured_target.rfind("/v1/logs/stream", 0u) == 0u) {
+						const std::string frame =
+							"id: 7\nevent: log\ndata: " + rj + "\n\n";
+						char ch[32];
+						std::snprintf(ch, sizeof(ch), "%zx\r\n",
+						              frame.size());
+						const std::string resp =
+							"HTTP/1.1 200 OK\r\nContent-Type: "
+							"text/event-stream\r\n"
+							"Transfer-Encoding: chunked\r\nConnection: "
+							"close\r\n\r\n" +
+							std::string(ch) + frame + "\r\n0\r\n\r\n";
+						(void)::send(cfd, resp.data(), resp.size(), 0);
+					} else {
+						const std::string body =
+							"{\"records\":[" + rj +
+							"],\"next_seq\":7,\"config\":{}}";
+						const std::string resp =
+							"HTTP/1.1 200 OK\r\nContent-Type: "
+							"application/json\r\nContent-Length: " +
+							std::to_string(body.size()) +
+							"\r\nConnection: close\r\n\r\n" + body;
+						(void)::send(cfd, resp.data(), resp.size(), 0);
+					}
+				}
+				::close(cfd);
+			}
+		});
+
+		const std::string url = "http://127.0.0.1:" + std::to_string(port);
+		auto read_tmp = [](FILE *fp) {
+			std::rewind(fp);
+			std::string s;
+			char buf[512];
+			while (size_t k = std::fread(buf, 1u, sizeof(buf), fp))
+				s.append(buf, k);
+			return s;
+		};
+
+		/* Snapshot text mode + $CINDER_API_KEY fallback */
+		{
+			EnvGuard key_env("CINDER_API_KEY", "env-cli-key");
+			FILE *fp = std::tmpfile();
+			assert(fp != nullptr);
+			assert(run_logs_server(url, "", "qwen", "info", "server", false, 50u, false,
+			                       fp) == 0);
+			const std::string out = read_tmp(fp);
+			std::fclose(fp);
+			assert(out.find("cli_logs_probe") != std::string::npos);
+			assert(out.find("[server]") != std::string::npos);
+			assert(captured_auth == "Bearer env-cli-key");
+			assert(captured_target.find("limit=50") != std::string::npos);
+			assert(captured_target.find("model=qwen") != std::string::npos);
+			assert(captured_target.find("level=info") != std::string::npos);
+			assert(captured_target.find("component=server") != std::string::npos);
+		}
+
+		/* Follow JSON mode */
+		{
+			FILE *fp = std::tmpfile();
+			assert(fp != nullptr);
+			assert(run_logs_server(url, "explicit-key", "", "", "", true, 200u, true,
+			                       fp) == 0);
+			const std::string out = read_tmp(fp);
+			std::fclose(fp);
+			assert(out.find("\"cli_logs_probe\"") != std::string::npos);
+			assert(captured_auth == "Bearer explicit-key");
+		}
+
+		stop_srv.store(true);
+		::shutdown(lfd, SHUT_RDWR);
+		::close(lfd);
+		srv_thr.join();
+		std::printf("  [PASS] cinder logs --server snapshot, JSON, and SSE follow\n");
+	}
+
 	std::printf("=== ALL test_cinder_service_runtime PASSED ===\n");
 	return 0;
 }

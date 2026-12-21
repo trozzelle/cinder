@@ -1301,6 +1301,83 @@ int main()
 	test_content_length_zero_and_stalled_error_cancel();
 	test_managed_serve_rejects_owned_extra_args();
 	test_managed_serve_atomic_port_file_discovery();
+
+	/* http_get_sse(): Last-Event-ID, Bearer auth, keepalive comments, EOF without [DONE] */
+	{
+		std::string captured_req;
+		MockTcpServer srv([&](int cfd, const std::string &req) {
+			captured_req = req;
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; "
+				"charset=utf-8\r\n"
+				"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+				"d\r\n: keepalive\n\n\r\n"
+				"2f\r\nid: 42\nevent: log\ndata: "
+				"{\"seq\":42,\"msg\":\"hi\"}\n\n\r\n"
+				"0\r\n\r\n";
+			send_all(cfd, resp);
+		});
+
+		HttpRequestOptions opts;
+		opts.bearer_token = "sse-tok";
+		opts.last_event_id = "41";
+		int status = 0;
+		std::vector<cinder::http::SseEvent> evs;
+		std::string err;
+		const int rc = http_get_sse(
+			srv.url("/v1/logs/stream"), opts, status,
+			[&](const cinder::http::SseEvent &ev) {
+				evs.push_back(ev);
+				return true;
+			},
+			&err);
+		assert(rc == 0);
+		assert(status == 200);
+		assert(captured_req.find("GET /v1/logs/stream HTTP/1.1\r\n") == 0u);
+		assert(captured_req.find("Authorization: Bearer sse-tok\r\n") != std::string::npos);
+		assert(captured_req.find("Last-Event-ID: 41\r\n") != std::string::npos);
+		assert(evs.size() == 1u);
+		assert(evs[0].event == "log");
+		assert(evs[0].id == "42");
+		assert(evs[0].data == "{\"seq\":42,\"msg\":\"hi\"}");
+	}
+
+	/* http_get_sse(): unix:PATH + inactivity_timeout + SIGINT/cancel_flag */
+	{
+		MockTcpServer srv(UnixTag{}, [](int cfd, const std::string &) {
+			const std::string hdr =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+				"16\r\nevent: log\ndata: one\n\n\r\n";
+			send_all(cfd, hdr);
+			::usleep(600000);
+		});
+
+		volatile sig_atomic_t cancel = 0;
+		std::thread canceller([&]() {
+			::usleep(120000);
+			cancel = 1;
+		});
+		HttpRequestOptions opts;
+		opts.inactivity_timeout = true;
+		opts.timeout_ms = 5000;
+		opts.cancel_flag = &cancel;
+		int status = 0;
+		std::vector<std::string> got;
+		std::string err;
+		const int rc = http_get_sse(
+			normalized_unix_base(srv) + "/v1/logs/stream", opts, status,
+			[&](const cinder::http::SseEvent &ev) {
+				got.push_back(ev.data);
+				return true;
+			},
+			&err);
+		canceller.join();
+		assert(rc == -ECANCELED);
+		assert(status == 200);
+		assert(got.size() == 1u && got[0] == "one");
+	}
+
 	std::printf("test_cinder_http_client: ALL PASSED\n");
 	return 0;
 }

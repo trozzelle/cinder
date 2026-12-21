@@ -38,6 +38,12 @@ Common server flags:
 | `--responses-store-ttl <dur>` | `24h` | TTL for stored `/v1/responses` records (`off`/`0`, seconds, `10m`, `24h`). |
 | `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer <key>` or `X-Api-Key: <key>` (prefer `$CINDER_API_KEY` so secrets stay out of `ps`). |
 | `--cors-origin <origins>` | `$CINDER_CORS_ORIGIN` or loopback only | Allowed CORS origin(s) for `/v1/*`: `*` or comma-separated `http(s)` origins. Never applies to `/scope/*`. |
+| `--log-level <lvl>` | `info` (`$CINDER_LOG_LEVEL`) | Minimum severity (`error`, `warn`, `info`, `debug`). |
+| `--log-format <fmt>` | `text` (`$CINDER_LOG_FORMAT`) | Console log format (`text` or `json`). |
+| `--log-file <path>` | unset (`$CINDER_LOG_FILE`) | Optional size-rotated `0600` log file (paired with `--log-max-mb`, default `50`, and `--log-backups`, default `3`). |
+| `--os-log` / `--no-os-log` | off (`$CINDER_OS_LOG`) | Emit or disable macOS unified `os_log` output. |
+| `--log-prompts` | off (`$CINDER_LOG_PROMPTS`) | Include redacted prompt/request payloads in structured request logs (emits a startup/runtime warning). |
+| `--full-logging` | off (`$CINDER_FULL_LOGGING`) | Force `debug` severity plus untruncated redacted input and output payloads in logs (emits a warning). |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`), including overlapped multi-slot `prefill-decode` and `prefill-accel`. |
 | `--pd-min-prompt-tokens <N>` | `256` | Short-prompt / uncached-suffix decode-GPU bypass threshold for `prefill-decode` and `prefill-accel` (`0` = always offload). |
 | `--max-queue <N>` | `16` | Maximum queued HTTP requests before returning `503`. |
@@ -128,6 +134,19 @@ A wedged GPU dispatch can otherwise leave a server accepting requests it can nev
 - **Scope of the restart:** The watchdog only ever exits the `cinder-serve` process. It never kills, restarts, or unloads the DriverKit `.dext` or `macrdnad`.
 - **Observability:** `GET /v1/status` reports `watchdog_enabled`, `watchdog_timeout_sec`, `watchdog_tripped`, `watchdog_trips_total`, `watchdog_op` (the last armed operation), and `watchdog_stall_ms`; `phase` reads `"degraded"` after a trip. `GET /metrics` exports `cinder_serve_watchdog_trips_total` (counter) and `cinder_serve_watchdog_tripped` (gauge, `1` once tripped).
 
+### Structured Logging, Request Tracing & Live Log API
+
+Both `cinder-serve` and `cinder serve --router` emit structured component logs and one-line request completion records carrying a `request_id`:
+
+- **Configuration precedence:** `CLI flags` > `[router]` keys in `router.toml` > environment variables (`CINDER_LOG_LEVEL`, `CINDER_LOG_FORMAT`, `CINDER_LOG_FILE`, `CINDER_LOG_MAX_MB`, `CINDER_LOG_BACKUPS`, `CINDER_OS_LOG`, `CINDER_LOG_PROMPTS`, `CINDER_FULL_LOGGING`) > defaults (`info`, `text`, stderr only, prompt/output capture off).
+- **`X-Request-Id` tracing:** Incoming valid `X-Request-Id` request headers are preserved; otherwise a fresh `req_<16-hex>` ID is generated. Responses echo `X-Request-Id` on both JSON and SSE responses, and the router forwards `X-Request-Id` to upstream model children.
+- **Privacy & redaction defaults:** Prompt and output bodies are omitted by default, and common credentials (`Authorization: Bearer ...`, API keys, query secrets, PEM blocks) are automatically redacted from logged messages and error strings. Enabling `--log-prompts` records redacted `input_payload`; enabling `--full-logging` switches severity to `debug` and captures both redacted `input_payload` and untruncated `output_payload` across streaming and non-streaming responses (emitting an explicit warning).
+- **Quiet polling paths:** `/health`, `/v1/health`, `/v1/status`, `/metrics`, `/slots`, `/v1/models`, and `/v1/logs*` log completions at `debug` (or `warn`/`error` when HTTP status is `>= 400`).
+- **Live HTTP/SSE & dynamic config (`/v1/logs*`):**
+  - `GET /v1/logs` (`after`, `limit` `1..2000` default `200`, `level`, `component`, `model`, `q`) returns `{"records":[...],"next_seq":<n>,"config":{...}}`.
+  - `GET /v1/logs/stream` streams `text/event-stream` `event: log` frames with `id: <seq>`, `Last-Event-ID` resume, 15s `: keepalive` comments, and a cap of 8 concurrent streams (`429 too_many_log_streams`).
+  - `POST /v1/logs/config` validates JSON `{ "level"?, "log_prompts"?, "full_logging"? }` and applies changes live without restarting (`{"status":"ok","config":{...},"warning":"..."}`).
+
 ## Endpoints
 
 | Endpoint | Description |
@@ -154,7 +173,8 @@ A wedged GPU dispatch can otherwise leave a server accepting requests it can nev
 | `POST /api/embed`, `/api/embeddings` | Native Ollama-compatible single/batch (`input`) and legacy single (`prompt`) embedding endpoints. |
 | `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show` | Native Ollama-compatible model catalog, resident VRAM/context status (with `expires_at`), server version, and model template/metadata inspection. |
 | `POST /api/pull`, `DELETE /api/delete`, `POST /api/copy`, `POST /api/create` | Ollama model lifecycle routes, available in router mode only (`cinder serve --router`); single-model `cinder-serve` answers them with HTTP `501`. See [Ollama Model Lifecycle](#ollama-model-lifecycle-router-mode). |
-| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.moe_cache`, `cinder.chat_template_source`, and `cinder.tool_call_parser`, plus prefix cache hit/miss and SSD write counters, `keep_awake_active`, and the `watchdog_*` fields. |
+| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.moe_cache`, `cinder.chat_template_source`, `cinder.tool_call_parser`, and top-level `logging` state, plus prefix cache hit/miss and SSD write counters, `keep_awake_active`, and the `watchdog_*` fields. |
+| `GET /v1/logs`, `GET /v1/logs/stream`, `POST /v1/logs/config` | Query recent structured log records, stream live SSE log events (`Last-Event-ID`, max 8 streams), or adjust `level` / `log_prompts` / `full_logging` live (loopback / `--api-key` gated). |
 | `GET /v1/loras` | List loaded runtime LoRA adapters (`id`, `name`, `path`, `format`, `default_scale`, `default_active`, `rank_max`, `target_count`, `memory_bytes`, `draining`). |
 | `POST /v1/loras` | Hot-load a named LoRA adapter (`{"name":"coder","path":"/path/to/adapter","scale":1.0,"default_active":false}`) without restarting (loopback or `--api-key`). |
 | `DELETE /v1/loras/<name>` | Drain and unload a named LoRA adapter once in-flight slots finish (loopback or `--api-key`). |
@@ -396,6 +416,12 @@ idle_ttl = "10m"
 discover_cache = true
 keep_awake = true      # macOS: hold an idle-sleep assertion while requests, loads, or pulls are active; false disables
 gpu_watchdog_sec = 120 # hung-GPU watchdog timeout for every child in seconds (0 disables; per-model override allowed)
+log_level = "info"     # error | warn | info | debug
+log_format = "text"    # text | json
+# log_file = "~/.local/state/cinder/router.log"  # optional rotating log file (0600); also log_max_mb, log_backups
+# os_log = false
+# log_prompts = false
+# full_logging = false
 # host = "unix:/tmp/cinder.sock"  # listen on an owner-only Unix-domain socket instead of TCP (port is ignored)
 
 [[models]]
@@ -473,6 +499,7 @@ Router models accept `draft_mode = "external"`, `"mtp"`, `"dflash2"`, or `"eagle
   - `POST /v1/router/reload` (or `SIGHUP`) — atomically reload `router.toml` without dropping in-flight traffic.
   - `GET /v1/status` and `GET /metrics` — live per-device pool usage, loaded/pinned slots, active in-flight counts, and load/eviction counters.
   - `GET /v1/status?model=<id>`, `GET /metrics?model=<id>`, and `GET /slots?model=<id>` — read-only non-waking telemetry proxy forwarding to an already-loaded child (supporting canonical IDs, profile aliases, and percent-encoded model names) without exposing internal child bearer tokens, triggering cold loads, incrementing `active_requests`, or resetting idle-unload TTLs. Returns `400` (`model_required`) when `model` is empty (or omitted on `/slots`), `404` (`model_not_found`) for unknown/removed models, `409` (`model_not_loaded`) when the model is unloaded/loading/unloading, `502` (`model_telemetry_unavailable`, never marking the child crashed) on upstream telemetry error/timeout, and `503` (`shutting_down`) during shutdown.
+  - `GET /v1/logs[?model=<id>]`, `GET /v1/logs/stream[?model=<id>]`, and `POST /v1/logs/config` — query/stream router logs or tail a child's JSONL log file directly from disk when `model` is supplied (supporting inactive/unloaded models without waking them), and propagate `POST /v1/logs/config` updates to newly spawned children and currently `Ready` children via observer leases without waking dormant slots.
 - **Unix-domain socket:** `host = "unix:/path/to/cinder.sock"` in `[router]` (or `--host unix:/path/to/cinder.sock`) serves the router on an owner-only `0600` socket; see [Unix-Domain Socket Transport](#unix-domain-socket-transport). Router-managed children still listen on loopback TCP, and `[router] host` is not changed by `POST /v1/router/reload`.
 - **Keep-awake & watchdog:** The router holds the single macOS keep-awake assertion for the whole pool (`--no-keep-awake`, `keep_awake = false`) and reports it as `keep_awake_active` in `GET /v1/status` and `cinder_router_keep_awake_active` in `GET /metrics`. Children run with `--no-keep-awake` and `--gpu-watchdog-exit`, so a child whose GPU stalls exits with status `75`, is reaped, and is replaced by a fresh child on the next request; see [Active-Request Keep-Awake](#active-request-keep-awake-macos) and [Hung-GPU Watchdog](#hung-gpu-watchdog).
 - **Background service:** Install as a persistent LaunchAgent via `cinder service install --router --router-config ~/.config/cinder/router.toml --port 18080`.
