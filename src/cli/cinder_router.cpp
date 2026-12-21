@@ -2269,7 +2269,7 @@ bool CinderRouterServer::is_slot_ready_with_pid(const std::string &model_id,
 	return false;
 }
 
-static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &ov)
+void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &ov)
 {
 	if (ov.host.has_value())                  cfg.host                  = *ov.host;
 	if (ov.port.has_value())                  cfg.port                  = *ov.port;
@@ -2606,6 +2606,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 			const webui::StaticServeResult sr =
 				webui::try_serve_static(wcfg, req.method, req.path, req.headers);
 			if (sr.handled) {
+				req_log.ctx.quiet_poll = true;
+				record_router_req_status(client_fd, sr.status);
 				webui::send_static_response(client_fd, sr, cors);
 				return;
 			}
@@ -2965,6 +2967,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 
 		HostUmaStats uma;
 		if (probe_host_uma_stats(uma)) {
+			hw["uma_total_bytes"] = static_cast<int64_t>(uma.total_bytes);
 			hw["uma_used_bytes"] = static_cast<int64_t>(uma.used_bytes);
 			hw["uma_wired_bytes"] = static_cast<int64_t>(uma.wired_bytes);
 			hw["uma_active_bytes"] = static_cast<int64_t>(uma.active_bytes);

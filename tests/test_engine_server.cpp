@@ -288,9 +288,9 @@ void run_webui_and_status_tests(const std::string &gguf)
 		      "GET /v1/status must include data[0]");
 		cinder::JsonValue &pl = sj["data"].as_array()[0u]["cinder"]["placement"];
 		CHECK(pl.is_object() && pl["n_layers"].as_int() == 2 &&
-		              pl["split_layer"].is_int() && pl["first_gpu"].is_string() &&
-		              pl["second_gpu"].is_string(),
-		      "GET /v1/status must include data[0].cinder.placement");
+		              pl["split_layer"].is_int() && pl["first_gpu"].as_string() == "cpu" &&
+		              pl["second_gpu"].as_string() == "cpu",
+		      "GET /v1/status SingleCpu server must report cpu/cpu placement");
 
 		srv.stop();
 	}
@@ -328,6 +328,53 @@ int main()
 {
 	::unsetenv("CINDER_UI_DIR");
 	::unsetenv("CINDER_NO_UI");
+
+	{
+		cinder::EngineOptions eo;
+		eo.first_gpu = cinder::GpuChoice::Hip;
+		eo.second_gpu = cinder::GpuChoice::Metal;
+		eo.prefill_gpu = cinder::GpuChoice::Metal;
+		eo.decode_gpu = cinder::GpuChoice::Cpu;
+		eo.target_gpu = cinder::GpuChoice::Metal;
+		eo.draft_gpu = cinder::GpuChoice::Hip;
+
+		eo.mode = cinder::ExecMode::SingleCpu;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Cpu, cinder::GpuChoice::Cpu}),
+		      "SingleCpu placement must be cpu/cpu");
+		eo.mode = cinder::ExecMode::SingleMetal;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Metal, cinder::GpuChoice::Metal}),
+		      "SingleMetal placement must be metal/metal");
+		eo.mode = cinder::ExecMode::SingleHip;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Hip, cinder::GpuChoice::Hip}),
+		      "SingleHip placement must be hip/hip");
+		eo.mode = cinder::ExecMode::SingleCuda;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Cuda, cinder::GpuChoice::Cuda}),
+		      "SingleCuda placement must be cuda/cuda");
+		eo.mode = cinder::ExecMode::LayerSplit;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Hip, cinder::GpuChoice::Metal}),
+		      "LayerSplit placement must use first_gpu/second_gpu");
+		eo.mode = cinder::ExecMode::ExpertSplit;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Hip, cinder::GpuChoice::Metal}),
+		      "ExpertSplit placement must use first_gpu/second_gpu");
+		eo.mode = cinder::ExecMode::PrefillDecode;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Metal, cinder::GpuChoice::Cpu}),
+		      "PrefillDecode placement must use prefill_gpu/decode_gpu");
+		eo.mode = cinder::ExecMode::PrefillAccel;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Metal, cinder::GpuChoice::Cpu}),
+		      "PrefillAccel placement must use prefill_gpu/decode_gpu");
+		eo.mode = cinder::ExecMode::Speculative;
+		CHECK((cinder::resolve_status_placement_gpus(eo) ==
+		       std::pair{cinder::GpuChoice::Metal, cinder::GpuChoice::Hip}),
+		      "Speculative placement must use target_gpu/draft_gpu");
+	}
 
 	TempDir gguf_dir;
 	const std::string gguf = write_test_gguf(gguf_dir.at("mini.gguf"));

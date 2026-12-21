@@ -146,6 +146,14 @@ bool accepts_gzip(const std::unordered_map<std::string, std::string> &headers)
 	return false;
 }
 
+std::string_view strip_weak_etag_prefix(std::string_view tag)
+{
+	/* RFC 9110 §8.8.3: weak indicator `W/` is case-sensitive. */
+	if (tag.size() >= 2u && tag[0] == 'W' && tag[1] == '/')
+		tag.remove_prefix(2u);
+	return tag;
+}
+
 bool if_none_match_matches(const std::unordered_map<std::string, std::string> &headers,
                            std::string_view etag)
 {
@@ -155,13 +163,17 @@ bool if_none_match_matches(const std::unordered_map<std::string, std::string> &h
 	if (inm == "*")
 		return true;
 
+	const std::string_view target = strip_weak_etag_prefix(etag);
+	if (target.empty())
+		return false;
+
 	size_t pos = 0u;
 	while (pos <= inm.size()) {
 		const size_t comma = inm.find(',', pos);
 		std::string_view tok = trim_ascii((comma == std::string_view::npos)
 		                                          ? inm.substr(pos)
 		                                          : inm.substr(pos, comma - pos));
-		if (tok == etag)
+		if (tok == "*" || strip_weak_etag_prefix(tok) == target)
 			return true;
 		if (comma == std::string_view::npos)
 			break;
@@ -378,15 +390,20 @@ bool has_file_extension(std::string_view rel_path)
 
 } /* namespace */
 
-StaticServeConfig resolve_webui_config(const std::string &cli_ui_dir, bool cli_no_ui,
+StaticServeConfig resolve_webui_config(const std::string &cli_ui_dir,
+                                       std::optional<bool> explicit_no_ui,
                                        const std::string &exe_dir)
 {
 	StaticServeConfig cfg;
-	if (cli_no_ui || env_flag_truthy("CINDER_NO_UI")) {
-		cfg.enabled = false;
-		return cfg;
+	if (explicit_no_ui.has_value()) {
+		cfg.enabled = !(*explicit_no_ui);
+	} else if (!cli_ui_dir.empty()) {
+		cfg.enabled = true;
+	} else {
+		cfg.enabled = !env_flag_truthy("CINDER_NO_UI");
 	}
-	cfg.enabled = true;
+	if (!cfg.enabled)
+		return cfg;
 
 	if (!cli_ui_dir.empty()) {
 		cfg.root_dir = validate_ui_root_dir(cli_ui_dir);
@@ -585,6 +602,8 @@ bool send_static_response(int fd, const StaticServeResult &res,
 		if (reply_ctx.vary)
 			hdr += "Vary: Origin\r\n";
 	}
+	if (!reply_ctx.request_id.empty() && !cinder::http::has_bare_cr_or_lf(reply_ctx.request_id))
+		hdr += "X-Request-Id: " + reply_ctx.request_id + "\r\n";
 	hdr += extra;
 	hdr += "Connection: close\r\n\r\n";
 	return cinder::http::send_all_fd(fd, hdr.data(), hdr.size());

@@ -6268,7 +6268,7 @@ bool test_webui_static_toml_cli_auth_reload_and_uma()
 		CHECK(load_router_config(toml_ok, models_dir, false, parsed, &err) == 0,
 		      ("load_router_config failed: " + err).c_str());
 		CHECK(parsed.ui_dir == ui1, "TOML ui_dir mismatch");
-		CHECK(parsed.no_ui, "TOML no_ui must be true");
+		CHECK(parsed.no_ui.has_value() && *parsed.no_ui, "TOML no_ui must be true");
 
 		const std::string toml_bad_key = tmp_root + "/bad_key.toml";
 		write_text(toml_bad_key, "[router]\nui_unknown = true\n");
@@ -6344,6 +6344,7 @@ bool test_webui_static_toml_cli_auth_reload_and_uma()
 		      "router /v1/status must parse");
 		JsonValue &hw = sj["hardware"];
 		CHECK(hw.is_object() && hw["host_ram_bytes"].as_int() > 0 &&
+		              hw["uma_total_bytes"].as_int() > 0 &&
 		              hw["uma_used_bytes"].as_int() > 0 &&
 		              hw["uma_wired_bytes"].as_int() > 0 &&
 		              hw["uma_active_bytes"].as_int() > 0 &&
@@ -6404,6 +6405,63 @@ bool test_webui_static_toml_cli_auth_reload_and_uma()
 		const auto r = http_request(srv2.bound_port(), "GET", "/", "");
 		CHECK(r.status == 404, "GET / with no_ui=true must return 404");
 		srv2.stop();
+	}
+
+	/* 6. CLI > TOML > $CINDER_NO_UI precedence in router config + CLI overrides */
+	{
+		::setenv("CINDER_NO_UI", "1", 1);
+
+		const std::string toml_false = tmp_root + "/no_ui_false.toml";
+		write_text(toml_false, "[router]\n"
+		                       "host = \"127.0.0.1\"\n"
+		                       "port = 0\n"
+		                       "discover_cache = false\n"
+		                       "ui_dir = \"" +
+		                               ui1 +
+		                               "\"\n"
+		                               "no_ui = false\n");
+
+		RouterConfig cfg_toml;
+		CHECK(load_router_config(toml_false, models_dir, false, cfg_toml, &err) == 0,
+		      ("load no_ui_false failed: " + err).c_str());
+		CHECK(cfg_toml.no_ui.has_value() && !(*cfg_toml.no_ui),
+		      "TOML no_ui = false must stay explicitly set");
+
+		RouterServerOptions env_override_opts;
+		env_override_opts.config = cfg_toml;
+		env_override_opts.enable_daemon_telemetry = false;
+		CinderRouterServer srv_toml(InstallPaths{}, env_override_opts, cluster.make_ops());
+		CHECK(srv_toml.start(&err) == 0, ("srv_toml.start failed: " + err).c_str());
+		const auto r_toml = http_request(srv_toml.bound_port(), "GET", "/", "");
+		CHECK(r_toml.status == 200 && r_toml.body == "<html>ui-one</html>",
+		      "[router] no_ui = false must override ambient CINDER_NO_UI=1");
+		srv_toml.stop();
+
+		/* CLI --no-ui overrides [router] no_ui = false */
+		RouterCliOverrides ov_no_ui;
+		CHECK(parse_router_cli_args({"--router", "--no-ui"}, ov_no_ui, err) == 0,
+		      ("parse --no-ui failed: " + err).c_str());
+		RouterConfig cfg_cli_off = cfg_toml;
+		apply_cli_overrides_to_config(cfg_cli_off, ov_no_ui);
+		CHECK(cfg_cli_off.no_ui.has_value() && *cfg_cli_off.no_ui,
+		      "CLI --no-ui must override [router] no_ui = false");
+		const auto wcfg_off =
+			webui::resolve_webui_config(cfg_cli_off.ui_dir, cfg_cli_off.no_ui);
+		CHECK(!wcfg_off.enabled, "CLI --no-ui must disable Web UI over TOML no_ui=false");
+
+		/* CLI --ui-dir without --no-ui overrides ambient CINDER_NO_UI=1 */
+		RouterCliOverrides ov_dir;
+		CHECK(parse_router_cli_args({"--router", "--ui-dir", ui2}, ov_dir, err) == 0,
+		      ("parse --ui-dir failed: " + err).c_str());
+		RouterConfig cfg_cli_dir;
+		cfg_cli_dir.discover_cache = false;
+		apply_cli_overrides_to_config(cfg_cli_dir, ov_dir);
+		const auto wcfg_dir =
+			webui::resolve_webui_config(cfg_cli_dir.ui_dir, cfg_cli_dir.no_ui);
+		CHECK(wcfg_dir.enabled && wcfg_dir.root_dir == ui2,
+		      "CLI --ui-dir must override ambient CINDER_NO_UI=1");
+
+		::unsetenv("CINDER_NO_UI");
 	}
 
 	const std::string rm_cmd = "rm -rf '" + tmp_root + "'";

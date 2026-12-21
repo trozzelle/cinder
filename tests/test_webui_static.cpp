@@ -250,6 +250,35 @@ void test_serving_gzip_etag_head_spa_and_wire()
 			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
 		CHECK(r.handled && r.status == 304, "comma-list If-None-Match must return 304");
 	}
+	{
+		std::unordered_map<std::string, std::string> hdrs;
+		hdrs["accept-encoding"] = "gzip";
+		hdrs["if-none-match"] = "W/" + gz_etag;
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
+		CHECK(r.handled && r.status == 304,
+		      "weak W/ If-None-Match matching gz ETag must return 304");
+		CHECK(r.body.empty(), "weak ETag 304 response must have empty body");
+	}
+	{
+		std::unordered_map<std::string, std::string> hdrs;
+		hdrs["accept-encoding"] = "gzip";
+		hdrs["if-none-match"] = "W/\"mismatch-tag\"";
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
+		CHECK(r.handled && r.status == 200,
+		      "mismatched weak W/ If-None-Match must return 200");
+		CHECK(r.body == js_gz, "mismatched weak ETag must return full gz body");
+	}
+	{
+		std::unordered_map<std::string, std::string> hdrs;
+		hdrs["accept-encoding"] = "gzip";
+		hdrs["if-none-match"] = "w/" + gz_etag;
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
+		CHECK(r.handled && r.status == 200,
+		      "lowercase w/ prefix must not match per RFC 9110 §8.8.3");
+	}
 
 	/* 6. HEAD /assets/app-abc.js returns 200 with headers and empty body */
 	{
@@ -432,10 +461,31 @@ void test_resolve_layouts_and_candidates()
 		      "InTreeBuildSubdir resolve mismatch");
 	}
 
-	/* cli_no_ui overrides everything */
+	/* explicit_no_ui and explicit ui_dir vs $CINDER_NO_UI precedence */
 	{
 		const auto cfg = cinder::webui::resolve_webui_config(inst_ui, true, inst_exe);
 		CHECK(!cfg.enabled && cfg.root_dir.empty(), "cli_no_ui must disable Web UI");
+	}
+	{
+		::setenv("CINDER_NO_UI", "1", 1);
+		const auto cfg_env =
+			cinder::webui::resolve_webui_config("", std::nullopt, inst_exe);
+		CHECK(!cfg_env.enabled && cfg_env.root_dir.empty(),
+		      "CINDER_NO_UI=1 must disable Web UI when unset");
+
+		const auto cfg_dir =
+			cinder::webui::resolve_webui_config(inst_ui, std::nullopt, inst_exe);
+		CHECK(cfg_dir.enabled && cfg_dir.root_dir == inst_ui,
+		      "explicit ui_dir must override ambient CINDER_NO_UI=1");
+
+		const auto cfg_false = cinder::webui::resolve_webui_config("", false, inst_exe);
+		CHECK(cfg_false.enabled && cfg_false.root_dir == inst_ui,
+		      "explicit no_ui=false must override ambient CINDER_NO_UI=1");
+
+		const auto cfg_true = cinder::webui::resolve_webui_config(inst_ui, true, inst_exe);
+		CHECK(!cfg_true.enabled && cfg_true.root_dir.empty(),
+		      "explicit no_ui=true must override explicit ui_dir");
+		::unsetenv("CINDER_NO_UI");
 	}
 }
 

@@ -924,7 +924,7 @@ void emit_tts_arch_opt(const EngineOptionSpec &spec, const EngineOptions &opts,
 /* ---- Canonical EngineOptionSpec Table -------------------------------------------------------- */
 
 constexpr EngineOptionSpec kEngineOptionSpecs[] = {
-	/* Router-owned / server-only options (72 router_reserved total across table). */
+	/* Router-owned / server-only options (74 router_reserved total across table). */
 	{"--host", OptionValueKind::String, true, "", false, false, "", OptionHelpGroup::ServerOnly,
          "<addr>", "Listen address or unix:/path socket (server/router)"},
 	{"--port",
@@ -944,6 +944,11 @@ constexpr EngineOptionSpec kEngineOptionSpecs[] = {
          OptionHelpGroup::ServerOnly, "<secret>", "Require bearer/X-Api-Key auth (server/router)"},
 	{"--cors-origin", OptionValueKind::String, true, "", false, false, "",
          OptionHelpGroup::ServerOnly, "<origins>", "Allowed CORS origins for /v1/* (server)"},
+	{"--ui-dir", OptionValueKind::String, true, "[router] ui_dir", false, false, "",
+         OptionHelpGroup::ServerOnly, "<path>",
+         "Serve embedded Web UI static assets from this directory (server/router)"},
+	{"--no-ui", OptionValueKind::Flag, true, "[router] no_ui", false, false, "",
+         OptionHelpGroup::ServerOnly, "", "Disable embedded Web UI static serving (server/router)"},
 	{"--model",
          OptionValueKind::String,
          true,

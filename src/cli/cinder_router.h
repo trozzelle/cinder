@@ -102,6 +102,9 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			  RouterCliOverrides &out,
 			  std::string &err);
 
+/* Apply parsed CLI overrides onto a loaded RouterConfig (CLI > TOML > env). */
+void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &ov);
+
 class CinderRouterServer {
 public:
 	CinderRouterServer(const InstallPaths &paths,

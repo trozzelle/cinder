@@ -866,6 +866,29 @@ bool parse_idle_release_duration(std::string_view text, uint32_t &seconds_out)
 	return true;
 }
 
+std::pair<GpuChoice, GpuChoice> resolve_status_placement_gpus(const EngineOptions &eo)
+{
+	switch (eo.mode) {
+	case ExecMode::SingleCpu:
+		return {GpuChoice::Cpu, GpuChoice::Cpu};
+	case ExecMode::SingleMetal:
+		return {GpuChoice::Metal, GpuChoice::Metal};
+	case ExecMode::SingleHip:
+		return {GpuChoice::Hip, GpuChoice::Hip};
+	case ExecMode::SingleCuda:
+		return {GpuChoice::Cuda, GpuChoice::Cuda};
+	case ExecMode::LayerSplit:
+	case ExecMode::ExpertSplit:
+		return {eo.first_gpu, eo.second_gpu};
+	case ExecMode::PrefillDecode:
+	case ExecMode::PrefillAccel:
+		return {eo.prefill_gpu, eo.decode_gpu};
+	case ExecMode::Speculative:
+		return {eo.target_gpu, eo.draft_gpu};
+	}
+	return {eo.first_gpu, eo.second_gpu};
+}
+
 CinderServer::CinderServer() : scope_server_(std::make_unique<scope::ScopeServer>()) {}
 
 CinderServer::~CinderServer()
@@ -2633,11 +2656,13 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	}
 
 	if (engine_resident && !is_dedicated) {
+		const auto [first_gpu, second_gpu] =
+			resolve_status_placement_gpus(engine_.options());
 		JsonValue pl = JsonValue::make_object();
 		pl["split_layer"] = static_cast<int64_t>(engine_.resolved_split_layer());
 		pl["n_layers"] = static_cast<int64_t>(engine_.config().n_layers);
-		pl["first_gpu"] = fit_gpu_choice_name(engine_.options().first_gpu);
-		pl["second_gpu"] = fit_gpu_choice_name(engine_.options().second_gpu);
+		pl["first_gpu"] = fit_gpu_choice_name(first_gpu);
+		pl["second_gpu"] = fit_gpu_choice_name(second_gpu);
 		cobj["placement"] = std::move(pl);
 	}
 
@@ -3038,6 +3063,8 @@ void CinderServer::handle_connection(int fd)
 		const webui::StaticServeResult sr =
 			webui::try_serve_static(webui_cfg_, req.method, req.path, req.headers);
 		if (sr.handled) {
+			req_log.ctx.quiet_poll = true;
+			record_req_log_status(fd, sr.status);
 			webui::send_static_response(fd, sr, reply_ctx);
 			return;
 		}

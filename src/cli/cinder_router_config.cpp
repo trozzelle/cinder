@@ -595,13 +595,6 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 		const std::string flag = (eq != std::string::npos) ? a.substr(0u, eq) : a;
 		const std::string_view lookup_flag =
 			(flag == "-m") ? std::string_view("--model") : std::string_view(flag);
-		if (flag == "--ui-dir" || flag == "--no-ui") {
-			return d.fail(v->line,
-			              "extra_args must not contain '" + flag +
-			                      "': set it with the '[router] " +
-			                      std::string(flag == "--ui-dir" ? "ui_dir" : "no_ui") +
-			                      "' key instead");
-		}
 		const EngineOptionSpec *spec = find_engine_option_spec(lookup_flag);
 		if (spec && spec->router_reserved) {
 			if (!spec->router_toml_key.empty()) {
@@ -1562,8 +1555,11 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		return rc;
 	if (int rc = parse_router_dir_key(d, t, "ui_dir", config_dir, cfg.ui_dir))
 		return rc;
-	if (int rc = get_bool(d, t, "no_ui", cfg.no_ui, present))
+	bool no_ui_val = false;
+	if (int rc = get_bool(d, t, "no_ui", no_ui_val, present))
 		return rc;
+	if (present)
+		cfg.no_ui = no_ui_val;
 	return 0;
 }
 

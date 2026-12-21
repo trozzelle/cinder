@@ -87,7 +87,8 @@ struct ServerOptions {
 	std::string     cors_origin; /* empty = loopback browser origins only; "*" or comma-separated http(s) origins */
 	std::string     api_key;     /* optional shared secret for Authorization: Bearer / X-Api-Key */
 	std::string ui_dir; /* override directory for embedded Web UI static assets (--ui-dir) */
-	bool no_ui = false; /* disable embedded Web UI static serving (--no-ui) */
+	std::optional<bool>
+		no_ui; /* disable embedded Web UI static serving (--no-ui); unset = consult $CINDER_NO_UI */
 	uint32_t        idle_release_sec        = 0u; /* release the engine after this many idle seconds; the next request reloads it; 0 = never (--idle-release) */
 	std::string     port_file;   /* write the bound port here once the socket listens, remove it on stop() (--port-file) */
 	std::string     tool_call_parser        = "auto"; /* auto | none | hermes | qwen_xml | llama3 | inkling2 | glm_xml | kimi_k2 | mistral | deepseek | gemma | minimax */
@@ -120,6 +121,9 @@ bool parse_idle_release_duration(std::string_view text, uint32_t &seconds_out);
 
 /* Compute the dynamic HTTP request body limit (64 MiB floor; scales up only for vision/audio). */
 size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision, bool has_audio);
+
+/* Derive (first_gpu, second_gpu) reported in /v1/status `cinder.placement` from active mode. */
+std::pair<GpuChoice, GpuChoice> resolve_status_placement_gpus(const EngineOptions &eo);
 
 class CinderServer {
 public:

@@ -10,6 +10,7 @@
 #include "http_transport.h"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -46,11 +47,14 @@ struct StaticServeResult {
 
 /*
  * Resolve UI static root directory without consulting cwd:
- *   cli_no_ui / CINDER_NO_UI=1 -> enabled = false
+ *   explicit_no_ui = true  -> enabled = false
+ *   explicit_no_ui = false -> enabled = true (overrides $CINDER_NO_UI)
+ *   explicit_no_ui unset   -> enabled = !cli_ui_dir.empty() || !env_flag_truthy("CINDER_NO_UI")
  *   cli_ui_dir -> $CINDER_UI_DIR -> executable-relative share/cinder/ui candidates
  * If no directory containing index.html exists, enabled stays true and root_dir is empty.
  */
-StaticServeConfig resolve_webui_config(const std::string &cli_ui_dir, bool cli_no_ui,
+StaticServeConfig resolve_webui_config(const std::string &cli_ui_dir,
+                                       std::optional<bool> explicit_no_ui,
                                        const std::string &exe_dir = {});
 
 /* True for all API/telemetry namespaces that MUST never fall back to SPA index.html. */

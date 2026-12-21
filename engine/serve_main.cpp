@@ -144,13 +144,6 @@ int main(int argc, char **argv)
 		sopts.cors_origin = env_cors;
 	if (const char *env_key = std::getenv("CINDER_API_KEY"); env_key && env_key[0] != '\0')
 		sopts.api_key = env_key;
-	if (const char *env_ui = std::getenv("CINDER_UI_DIR"); env_ui && env_ui[0] != '\0')
-		sopts.ui_dir = env_ui;
-	if (const char *env_noui = std::getenv("CINDER_NO_UI");
-	    env_noui && (std::strcmp(env_noui, "1") == 0 || std::strcmp(env_noui, "true") == 0 ||
-	                 std::strcmp(env_noui, "yes") == 0)) {
-		sopts.no_ui = true;
-	}
 	cli::EngineCliState cli_state;
 	log::LogConfigOverrides log_ov;
 	bool estimate_only = false;
