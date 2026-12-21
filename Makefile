@@ -835,6 +835,9 @@ $(ASAN_DIR)/test_net_socket: $(ASAN_OBJ_DIR)/test_cpp_test_net_socket.o $(ASAN_O
 $(ASAN_DIR)/test_http_transport: $(ASAN_OBJ_DIR)/test_cpp_test_http_transport.o $(ASAN_OBJ_DIR)/engine_http_transport.o $(ASAN_OBJ_DIR)/engine_net_socket.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+$(ASAN_DIR)/test_engine_log: $(ASAN_OBJ_DIR)/test_cpp_test_engine_log.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_log.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 $(ASAN_DIR)/test_engine_sampling: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sampling.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_sampling.o $(ASAN_OBJ_DIR)/engine_thinking_budget.o $(ASAN_OBJ_DIR)/engine_grammar.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
@@ -855,9 +858,9 @@ $(ASAN_DIR)/test_engine_moe_cache: $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_cach
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_cache.o $(ASAN_ENGINE_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Accelerate -lpthread -o $@
 
-$(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fp4.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fitq.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_fitq.o $(ASAN_OBJ_DIR)/engine_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_format.o $(ASAN_OBJ_DIR)/engine_ggml_dequant.o | $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
+$(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fp4.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fitq.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_fitq.o $(ASAN_OBJ_DIR)/engine_quant_awq_gptq.o $(ASAN_OBJ_DIR)/engine_quant_format.o $(ASAN_OBJ_DIR)/engine_ggml_dequant.o $(ASAN_OBJ_DIR)/engine_log.o $(ASAN_OBJ_DIR)/engine_json.o | $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $^ -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -o $@
+	$(CXX) $(ASAN_LDFLAGS) $^ -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_awq_gptq_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_awq_gptq_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1027,7 +1030,7 @@ $(ASAN_DIR)/test_engine_options_roundtrip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(filter %.o,$^) -lpthread -o $@
 
-$(ASAN_DIR)/test_keep_awake: $(ASAN_OBJ_DIR)/test_cpp_test_keep_awake.o $(ASAN_OBJ_DIR)/engine_keep_awake.o
+$(ASAN_DIR)/test_keep_awake: $(ASAN_OBJ_DIR)/test_cpp_test_keep_awake.o $(ASAN_OBJ_DIR)/engine_keep_awake.o $(ASAN_OBJ_DIR)/engine_log.o $(ASAN_OBJ_DIR)/engine_json.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 
@@ -1199,6 +1202,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_jinja \
 	$(ASAN_DIR)/test_net_socket \
 	$(ASAN_DIR)/test_http_transport \
+	$(ASAN_DIR)/test_engine_log \
 	$(ASAN_DIR)/test_engine_ollama \
 	$(ASAN_DIR)/test_engine_sampling \
 	$(ASAN_DIR)/test_cinder_cli \
@@ -2331,10 +2335,10 @@ build/test_engine_glm5: tests/test_engine_glm5.cpp $(ENGINE_CORE_OBJS) $(ENGINE_
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_metal_quant: tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/metal_quant_fp4.o $(ENGINE_OBJ_DIR)/metal_quant_fitq.o $(ENGINE_OBJ_DIR)/metal_quant_awq_gptq.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/quant_fitq.o $(ENGINE_OBJ_DIR)/quant_awq_gptq.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
+build/test_engine_metal_quant: tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/metal_quant_fp4.o $(ENGINE_OBJ_DIR)/metal_quant_fitq.o $(ENGINE_OBJ_DIR)/metal_quant_awq_gptq.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/quant_fitq.o $(ENGINE_OBJ_DIR)/quant_awq_gptq.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/log.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	@mkdir -p build $(TEST_DEP_DIR)
-	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_OBJCXXFLAGS) tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/metal_quant_fp4.o $(ENGINE_OBJ_DIR)/metal_quant_fitq.o $(ENGINE_OBJ_DIR)/metal_quant_awq_gptq.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/quant_fitq.o $(ENGINE_OBJ_DIR)/quant_awq_gptq.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/ggml_dequant.o \
-		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -o $@
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_OBJCXXFLAGS) tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/metal_quant_fp4.o $(ENGINE_OBJ_DIR)/metal_quant_fitq.o $(ENGINE_OBJ_DIR)/metal_quant_awq_gptq.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/quant_fitq.o $(ENGINE_OBJ_DIR)/quant_awq_gptq.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/log.o $(ENGINE_OBJ_DIR)/json.o \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
 build/test_engine_awq_gptq_metal: tests/test_engine_awq_gptq_metal.mm $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk
@@ -3047,9 +3051,9 @@ build/test_engine_options_roundtrip: tests/test_engine_options_roundtrip.cpp $(C
 test-engine-options-roundtrip: build/test_engine_options_roundtrip
 	./build/test_engine_options_roundtrip
 
-build/test_keep_awake: tests/test_keep_awake.cpp engine/keep_awake.h $(ENGINE_OBJ_DIR)/keep_awake.o
+build/test_keep_awake: tests/test_keep_awake.cpp engine/keep_awake.h $(ENGINE_OBJ_DIR)/keep_awake.o $(ENGINE_OBJ_DIR)/log.o $(ENGINE_OBJ_DIR)/json.o
 	@mkdir -p build $(TEST_DEP_DIR)
-	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_keep_awake.cpp $(ENGINE_OBJ_DIR)/keep_awake.o $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
+	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_keep_awake.cpp $(ENGINE_OBJ_DIR)/keep_awake.o $(ENGINE_OBJ_DIR)/log.o $(ENGINE_OBJ_DIR)/json.o $(MACOS_IOKIT_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 .PHONY: test-keep-awake
 test-keep-awake: build/test_keep_awake

@@ -10,6 +10,7 @@
 #include "grammar_gbnf.h"
 #include "json.h"
 #include "keep_awake.h"
+#include "log.h"
 #include "media_ingest.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
@@ -652,10 +653,11 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		port_file_written_ = true;
 	}
 	if (!bound_loopback_ && opts_.api_key.empty()) {
-		std::fprintf(stderr,
-			     "[cinder-serve] WARNING: listening on non-loopback address '%s' without "
-			     "--api-key / $CINDER_API_KEY; inference endpoints are unauthenticated\n",
-			     opts_.host.c_str());
+		CINDER_LOG_WARN(
+			"server",
+			"listening on non-loopback address '%s' without "
+			"--api-key / $CINDER_API_KEY; inference endpoints are unauthenticated",
+			opts_.host.c_str());
 	}
 
 	stop_requested_.store(false, std::memory_order_release);
@@ -925,9 +927,8 @@ void CinderServer::on_gpu_watchdog_trip(const GpuWatchdogTripInfo &info)
 		set_phase_locked(Phase::Degraded);
 	}
 	if (opts_.gpu_watchdog_exit) {
-		std::fprintf(stderr,
-		             "[cinder-serve] ERROR: %s (model=%s); exiting with status 75\n",
-		             msg.c_str(), model_alias_.c_str());
+		CINDER_LOG_ERROR("server", "%s (model=%s); exiting with status 75", msg.c_str(),
+		                 model_alias_.c_str());
 		std::fflush(stderr);
 		if (opts_.gpu_watchdog_exit_fn)
 			opts_.gpu_watchdog_exit_fn(75);
@@ -935,9 +936,7 @@ void CinderServer::on_gpu_watchdog_trip(const GpuWatchdogTripInfo &info)
 			std::_Exit(75);
 		return;
 	}
-	std::fprintf(stderr, "[cinder-serve] ERROR: %s (model=%s)\n", msg.c_str(),
-	             model_alias_.c_str());
-	std::fflush(stderr);
+	CINDER_LOG_ERROR("server", "%s (model=%s)", msg.c_str(), model_alias_.c_str());
 }
 
 std::string CinderServer::lease_failure_reason() const
@@ -1448,8 +1447,8 @@ int CinderServer::init_engine_and_scope(std::string *err)
 						     &scope_err, std::move(runner),
 						     std::move(lease_runner), std::move(gen_runner));
 		if (src != 0 && !(src == -ECANCELED && stop_requested_.load(std::memory_order_acquire))) {
-			std::fprintf(stderr, "cinder-serve: scope bind warning (%d): %s\n",
-				     src, scope_err.c_str());
+			CINDER_LOG_WARN("scope", "scope bind warning (%d): %s", src,
+			                scope_err.c_str());
 		}
 	}
 	if (rc == 0) {
@@ -1535,7 +1534,7 @@ void CinderServer::unload_engine_to_dormant()
 		++unloads_completed_;
 		set_phase_locked(Phase::Dormant);
 	}
-	std::fprintf(stderr, "[cinder-serve] entered dormant state (memory released)\n");
+	CINDER_LOG_INFO("server", "entered dormant state (memory released)");
 }
 
 /*
@@ -1555,14 +1554,14 @@ bool CinderServer::wake_engine()
 		reloading_.store(true, std::memory_order_release);
 		set_phase_locked(Phase::Loading);
 	}
-	std::fprintf(stderr, "[cinder-serve] waking from dormant state (reloading model)\n");
+	CINDER_LOG_INFO("server", "waking from dormant state (reloading model)");
 	std::string err;
 	const int   rc = init_engine_and_scope(&err);
 	if (rc == 0)
 		touch_activity(); /* the idle clock restarts once the model is back, not when the wake began */
 	finish_engine_load(rc, err);
 	if (rc != 0) {
-		std::fprintf(stderr, "[cinder-serve] model reload failed: %s\n", err.c_str());
+		CINDER_LOG_ERROR("server", "model reload failed: %s", err.c_str());
 		return false;
 	}
 	return !stop_requested_.load(std::memory_order_acquire);

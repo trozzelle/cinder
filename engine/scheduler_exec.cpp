@@ -11,6 +11,7 @@
 #include "scheduler.h"
 #include "scheduler_topology.h"
 #include "hip_runtime.h"
+#include "log.h"
 #include "metal_runtime.h"
 #include "prediction_cursor.h"
 #include "prefix_cache.h"
@@ -3982,10 +3983,10 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 			return rc;
 	}
 	if (cout.tap_commit_failed) {
-		std::fprintf(stderr,
-		             "cinder: sidecar tap commit failed (%d); decoding this request "
-		             "without speculation\n",
-		             cout.tap_commit_rc);
+		CINDER_LOG_WARN("scheduler",
+		                "sidecar tap commit failed (%d); decoding this request "
+		                "without speculation",
+		                cout.tap_commit_rc);
 		transition_slot0_from_spec(slot);
 	}
 	return 0;
@@ -4218,11 +4219,11 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		rc = drafter->propose_slot0_round(pctx, pout, &propose_err);
 		if (rc != 0) {
 			if (drafter->fallback_to_plain_on_propose_error()) {
-				std::fprintf(stderr,
-				             "cinder: speculative draft failed (%d%s%s); decoding "
-				             "this request without speculation\n",
-				             rc, propose_err.empty() ? "" : ": ",
-				             propose_err.c_str());
+				CINDER_LOG_WARN("scheduler",
+				                "speculative draft failed (%d%s%s); decoding "
+				                "this request without speculation",
+				                rc, propose_err.empty() ? "" : ": ",
+				                propose_err.c_str());
 				window.restore();
 				transition_slot0_from_spec(slot);
 				return run_decode_batch({0u}, err);

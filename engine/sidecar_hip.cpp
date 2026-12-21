@@ -10,6 +10,7 @@
 
 #include "ggml_dequant.h"
 #include "head_screen.h"
+#include "log.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -118,8 +119,11 @@ void *SidecarHipHost::alloc_dev(size_t bytes) const
 	void *ptr = nullptr;
 	std::string err;
 	if (rt_.malloc_device(&ptr, bytes, &err) != 0 || !ptr) {
-		if (!err.empty())
-			std::fprintf(stderr, "SidecarHipHost: %s\n", err.c_str());
+		if (!err.empty()) {
+			const char *comp =
+				rt_.api().flavor == GpuRuntimeFlavor::Cuda ? "cuda" : "hip";
+			CINDER_LOG_ERROR(comp, "sidecar: %s", err.c_str());
+		}
 		return nullptr;
 	}
 	return ptr;
@@ -140,8 +144,11 @@ int SidecarHipHost::memcpy_async(void *dst, const void *src, size_t bytes, int k
 		std::string err;
 		const int rc = rt_.copy_d2d(dst, src, bytes, nullptr, &err);
 		if (rc != 0) {
-			if (!err.empty())
-				std::fprintf(stderr, "SidecarHipHost: %s\n", err.c_str());
+			if (!err.empty()) {
+				const char *comp =
+					rt_.api().flavor == GpuRuntimeFlavor::Cuda ? "cuda" : "hip";
+				CINDER_LOG_ERROR(comp, "sidecar: %s", err.c_str());
+			}
 			return rc;
 		}
 		mark_stream_dirty();
@@ -173,8 +180,9 @@ int SidecarHipHost::memcpy_async(void *dst, const void *src, size_t bytes, int k
 		return -ENOSYS;
 	}
 	if (hrc != kHipSuccess) {
-		std::fprintf(stderr, "SidecarHipHost: memcpyAsync(bytes=%zu, kind=%d) failed: %s\n",
-		             bytes, kind, rt_.format_error(hrc).c_str());
+		const char *comp = api.flavor == GpuRuntimeFlavor::Cuda ? "cuda" : "hip";
+		CINDER_LOG_ERROR(comp, "sidecar: memcpyAsync(bytes=%zu, kind=%d) failed: %s", bytes,
+		                 kind, rt_.format_error(hrc).c_str());
 		return -EIO;
 	}
 	mark_stream_dirty();
@@ -192,8 +200,11 @@ int SidecarHipHost::upload_raw_dev_rc(const void *data, size_t bytes, void *&out
 	std::string err;
 	const int rc = rt_.copy_h2d_chunked(ptr, data, bytes, nullptr, &err);
 	if (rc != 0) {
-		if (!err.empty())
-			std::fprintf(stderr, "SidecarHipHost: %s\n", err.c_str());
+		if (!err.empty()) {
+			const char *comp =
+				rt_.api().flavor == GpuRuntimeFlavor::Cuda ? "cuda" : "hip";
+			CINDER_LOG_ERROR(comp, "sidecar: %s", err.c_str());
+		}
 		mark_stream_dirty();
 		if (sync() != 0)
 			(void)rt_.sync_stream();
@@ -221,8 +232,11 @@ int SidecarHipHost::launch_kernel(hipFunction_t fn, unsigned int gx, unsigned in
 	const int rc =
 		rt_.launch_kernel(fn, gx, gy, gz, bx, by, bz, shared_bytes, params, nullptr, &err);
 	if (rc != 0) {
-		if (!err.empty())
-			std::fprintf(stderr, "SidecarHipHost: %s\n", err.c_str());
+		if (!err.empty()) {
+			const char *comp =
+				rt_.api().flavor == GpuRuntimeFlavor::Cuda ? "cuda" : "hip";
+			CINDER_LOG_ERROR(comp, "sidecar: %s", err.c_str());
+		}
 		return rc;
 	}
 	mark_stream_dirty();
@@ -330,8 +344,11 @@ int SidecarHipHost::drafter_upload_f16_buf(std::vector<void *> &allocs, const fl
 		const int rc = rt_.copy_h2d_chunked(ptr_add_bytes(buf, r0 * row_bytes), tmp.data(),
 		                                    nr * row_bytes, nullptr, &err);
 		if (rc != 0) {
-			if (!err.empty())
-				std::fprintf(stderr, "SidecarHipHost: %s\n", err.c_str());
+			if (!err.empty()) {
+				const char *comp =
+					rt_.api().flavor == GpuRuntimeFlavor::Cuda ? "cuda" : "hip";
+				CINDER_LOG_ERROR(comp, "sidecar: %s", err.c_str());
+			}
 			mark_stream_dirty();
 			if (sync() != 0)
 				(void)rt_.sync_stream();

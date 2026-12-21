@@ -29,6 +29,7 @@
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "hip_runtime.h"
+#include "log.h"
 #include "mla_model.h"
 #include "model_memory_geometry.h"
 #include "model_weight_manifest.h"
@@ -169,13 +170,13 @@ constexpr size_t kMlaPrefillScratchBytes = static_cast<size_t>(kGeomMlaPrefillSc
  * state row in kMamba2StateRegs registers per lane (d_state <= 256), and the decoder's non-gated FFN activation is ReLU^2.
  * Checked before any device state changes.
  */
-int validate_hybrid_support(const char *tag, const ModelConfig &cfg,
+int validate_hybrid_support(const char *log_comp, const ModelConfig &cfg,
                             const ModelWeightManifest &manifest)
 {
 	if (manifest.has_any_mamba2 && (cfg.ssm_key_dim > 256u || cfg.ssm_val_dim == 0u)) {
-		std::fprintf(stderr,
-		             "%s: Mamba-2 d_state=%u exceeds the supported 256 (head_dim=%u)\n",
-		             tag, cfg.ssm_key_dim, cfg.ssm_val_dim);
+		CINDER_LOG_ERROR(log_comp,
+		                 "Mamba-2 d_state=%u exceeds the supported 256 (head_dim=%u)",
+		                 cfg.ssm_key_dim, cfg.ssm_val_dim);
 		return -ENOTSUP;
 	}
 	if (!cfg.is_bidirectional()) {
@@ -184,10 +185,9 @@ int validate_hybrid_support(const char *tag, const ModelConfig &cfg,
 		const bool moe_bad = cfg.is_moe() && ffn_activation_is_non_gated(cfg.moe_ffn_act) &&
 		                     cfg.moe_ffn_act != FfnActivation::ReLU2;
 		if (dense_bad || moe_bad) {
-			std::fprintf(stderr,
-			             "%s: decoder non-gated FFN activation other than ReLU^2 is "
-			             "not supported\n",
-			             tag);
+			CINDER_LOG_ERROR(log_comp,
+			                 "decoder non-gated FFN activation other than ReLU^2 is "
+			                 "not supported");
 			return -ENOTSUP;
 		}
 	}
@@ -195,11 +195,12 @@ int validate_hybrid_support(const char *tag, const ModelConfig &cfg,
 }
 
 /* 0, or -ENOTSUP when the MLA / GLM-5.3 kernels cannot serve the model; checked before any device state changes. */
-int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &manifest)
+int validate_mla_support(const char *log_comp, const ModelConfig &cfg,
+                         const ModelWeightManifest &manifest)
 {
-	const auto reject = [](const char *what, uint32_t value, uint32_t limit) {
-		std::fprintf(stderr, "HipBackend: MLA/noaux_tc %s=%u exceeds the kernel limit %u\n",
-		             what, value, limit);
+	const auto reject = [log_comp](const char *what, uint32_t value, uint32_t limit) {
+		CINDER_LOG_ERROR(log_comp, "MLA/noaux_tc %s=%u exceeds the kernel limit %u", what,
+		                 value, limit);
 		return -ENOTSUP;
 	};
 	if (!manifest.experts_only && manifest.has_any_moe && cfg.uses_noaux_tc_router()) {
@@ -243,8 +244,10 @@ int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &mani
 				if (p.rope_dim() > dp.head_dim)
 					return reject("qk_rope_head_dim", p.rope_dim(), dp.head_dim);
 				if (dp.topk < dp.kpool || (dp.topk % dp.kpool) != 0u) {
-					std::fprintf(stderr, "HipBackend: index_topk=%u must be a positive multiple of index_kpool=%u\n",
-						     dp.topk, dp.kpool);
+					CINDER_LOG_ERROR(log_comp,
+					                 "index_topk=%u must be a positive "
+					                 "multiple of index_kpool=%u",
+					                 dp.topk, dp.kpool);
 					return -ENOTSUP;
 				}
 			}
@@ -654,7 +657,7 @@ public:
 		const int rrc = rt_.init(rcfg, &rerr);
 		if (rrc != 0) {
 			if (!rerr.empty())
-				std::fprintf(stderr, "%s: %s\n", spec_.tag, rerr.c_str());
+				CINDER_LOG_ERROR(log_component(), "%s", rerr.c_str());
 			return rrc;
 		}
 		hip_ = &rt_.api();
@@ -806,7 +809,7 @@ public:
 		std::string err;
 		const int rc = rt_.bind_current_thread(&err);
 		if (rc != 0 && !err.empty())
-			std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
+			CINDER_LOG_ERROR(log_component(), "%s", err.c_str());
 		return rc;
 	}
 
@@ -829,10 +832,10 @@ public:
 					return -EINVAL;
 				if (cfg.qsa_compress_ratio(l) > 0u &&
 				    cfg.layer_sliding_window(l) > 0u) {
-					std::fprintf(stderr,
-					             "%s: combined QSA sparse attention and "
-					             "sliding-window layer %u is not supported\n",
-					             spec_.tag, l);
+					CINDER_LOG_ERROR(log_component(),
+					                 "combined QSA sparse attention and "
+					                 "sliding-window layer %u is not supported",
+					                 l);
 					return -ENOTSUP;
 				}
 			}
@@ -842,10 +845,10 @@ public:
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);
 		if (rc != 0)
 			return rc;
-		rc = validate_mla_support(cfg, manifest);
+		rc = validate_mla_support(log_component(), cfg, manifest);
 		if (rc != 0)
 			return rc;
-		rc = validate_hybrid_support(spec_.tag, cfg, manifest);
+		rc = validate_hybrid_support(log_component(), cfg, manifest);
 		if (rc != 0)
 			return rc;
 		if (cfg.has_altup() && manifest.experts_only)
@@ -964,10 +967,10 @@ public:
 		if (cfg_.is_bidirectional() &&
 		    (cfg_.head_dim == 0u || cfg_.head_dim > 256u || cfg_.n_kv_heads == 0u ||
 		     (cfg_.n_heads % cfg_.n_kv_heads) != 0u)) {
-			std::fprintf(stderr,
-			             "HipBackend: unsupported bidirectional attention geometry "
-			             "(heads=%u kv_heads=%u head_dim=%u)\n",
-			             cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim);
+			CINDER_LOG_ERROR(log_component(),
+			                 "unsupported bidirectional attention geometry "
+			                 "(heads=%u kv_heads=%u head_dim=%u)",
+			                 cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim);
 			rc = -ENOTSUP;
 			goto fail;
 		}
@@ -1172,18 +1175,17 @@ public:
 					~size_t{15u};
 				const size_t attn_lds = attn_dyn + 16u * sizeof(float); /* sh_m[8] + sh_l[8] */
 				if (attn_lds > kMaxLdsBytes) {
-					std::fprintf(stderr,
-					             "HipBackend: head_dim=%u requires %zu B LDS "
-					             "(max %zu B)\n",
-					             max_hd, attn_lds, kMaxLdsBytes);
+					CINDER_LOG_ERROR(
+						log_component(),
+						"head_dim=%u requires %zu B LDS (max %zu B)",
+						max_hd, attn_lds, kMaxLdsBytes);
 					rc = -EINVAL;
 					goto fail;
 				}
 				if (max_hd > 512u) {
-					std::fprintf(stderr,
-					             "HipBackend: head_dim=%u exceeds max "
-					             "supported 512\n",
-					             max_hd);
+					CINDER_LOG_ERROR(log_component(),
+					                 "head_dim=%u exceeds max supported 512",
+					                 max_hd);
 					rc = -ENOTSUP;
 					goto fail;
 				}
@@ -1195,9 +1197,9 @@ public:
 					~size_t{15u};
 				const size_t dn_lds = dn_dyn + 64u * sizeof(float); /* sh_red0[32] + sh_red1[32] */
 				if (dn_lds > kMaxLdsBytes) {
-					std::fprintf(stderr,
-						     "HipBackend: DeltaNet requires %zu B LDS (max %zu B)\n",
-						     dn_lds, kMaxLdsBytes);
+					CINDER_LOG_ERROR(log_component(),
+					                 "DeltaNet requires %zu B LDS (max %zu B)",
+					                 dn_lds, kMaxLdsBytes);
 					rc = -EINVAL;
 					goto fail;
 				}
@@ -1207,9 +1209,10 @@ public:
 					(static_cast<size_t>(cfg_.n_experts) * sizeof(float) + 15u) & ~size_t{15u};
 				const size_t router_lds = router_dyn + 64u * sizeof(float); /* sh_red[32] + sh_red2[32] */
 				if (router_lds > kMaxLdsBytes) {
-					std::fprintf(stderr,
-						     "HipBackend: moe_router_topk n_experts=%u requires %zu B LDS (max %zu B)\n",
-						     cfg_.n_experts, router_lds, kMaxLdsBytes);
+					CINDER_LOG_ERROR(log_component(),
+					                 "moe_router_topk n_experts=%u requires "
+					                 "%zu B LDS (max %zu B)",
+					                 cfg_.n_experts, router_lds, kMaxLdsBytes);
 					rc = -EINVAL;
 					goto fail;
 				}
@@ -1219,9 +1222,11 @@ public:
 					(static_cast<size_t>(cfg_.indexer_head_dim) * sizeof(float) + 15u) & ~size_t{15u};
 				const size_t qsa_lds = qsa_dyn + 32u * sizeof(float); /* sh_red[32] */
 				if (qsa_lds > kMaxLdsBytes) {
-					std::fprintf(stderr,
-						     "HipBackend: qsa_pool_keys indexer_head_dim=%u requires %zu B LDS (max %zu B)\n",
-						     cfg_.indexer_head_dim, qsa_lds, kMaxLdsBytes);
+					CINDER_LOG_ERROR(log_component(),
+					                 "qsa_pool_keys indexer_head_dim=%u "
+					                 "requires %zu B LDS (max %zu B)",
+					                 cfg_.indexer_head_dim, qsa_lds,
+					                 kMaxLdsBytes);
 					rc = -EINVAL;
 					goto fail;
 				}
@@ -2653,7 +2658,9 @@ public:
 		const int rc = head_screen_topk(n_tokens, last_token_only, top_k, out_rows);
 		if (rc == 0 || rc == -ENOTSUP || rc == -EINVAL)
 			return rc;
-		std::fprintf(stderr, "cinder: HeadScreen top-k failed (%d); using the dense LM head from now on\n", rc);
+		CINDER_LOG_WARN(log_component(),
+		                "HeadScreen top-k failed (%d); using the dense LM head from now on",
+		                rc);
 		(void)sync(); /* launches queued before the failure still read the index: drain before freeing it */
 		clear_head_screen_weights();
 		clear_head_screen_scratch();
@@ -4267,7 +4274,7 @@ public:
 		const int rc = rt_.sync_stream(nullptr, &err);
 		if (rc != 0) {
 			if (!err.empty())
-				std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
+				CINDER_LOG_ERROR(log_component(), "%s", err.c_str());
 			return rc;
 		}
 		clear_stream_pending_flags();
@@ -4957,8 +4964,8 @@ private:
 			out = nullptr;
 			if (optional && spec_.kind == BackendKind::Cuda && is_cuda_symbol_missing(hrc, out))
 				return -ENOTSUP;
-			std::fprintf(stderr, "%s: get_function('%s') failed: %s\n", spec_.tag, name,
-			             rt_.format_error(hrc).c_str());
+			CINDER_LOG_ERROR(log_component(), "get_function('%s') failed: %s", name,
+			                 rt_.format_error(hrc).c_str());
 			if (hrc < 0 && hrc != -ENOTSUP)
 				return hrc;
 			return -EINVAL;
@@ -5159,8 +5166,10 @@ private:
 		for (const auto &spec : kGraphSpecs) {
 			hipFunction_t &fn = this->*(spec.slot);
 			if (rt_.get_function(spec.name, &fn) != 0 || !fn) {
-				std::fprintf(stderr, "%s: code object has no '%s'; %s decode capture disabled\n",
-					     spec_.tag, spec.name, spec_.graph_label);
+				CINDER_LOG_WARN(
+					log_component(),
+					"code object has no '%s'; %s decode capture disabled",
+					spec.name, spec_.graph_label);
 				for (const auto &cleared : kGraphSpecs)
 					this->*(cleared.slot) = nullptr;
 				qsa_graph_ready_ = false;
@@ -5178,9 +5187,10 @@ private:
 		for (const auto &spec : kQsaGraphSpecs) {
 			hipFunction_t &fn = this->*(spec.slot);
 			if (rt_.get_function(spec.name, &fn) != 0 || !fn) {
-				std::fprintf(stderr,
-					     "HipBackend: QSA graph kernel '%s' unavailable; disabling QSA HIP Graph decode\n",
-					     spec.name);
+				CINDER_LOG_WARN(log_component(),
+				                "QSA graph kernel '%s' unavailable; disabling QSA "
+				                "HIP Graph decode",
+				                spec.name);
 				for (const auto &cleared : kQsaGraphSpecs)
 					this->*(cleared.slot) = nullptr;
 				qsa_graph_ready_ = false;
@@ -5202,7 +5212,7 @@ private:
 		std::string err;
 		if (rt_.malloc_device(&ptr, bytes, &err) != 0 || !ptr) {
 			if (!err.empty())
-				std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
+				CINDER_LOG_ERROR(log_component(), "%s", err.c_str());
 			return nullptr;
 		}
 		return ptr;
@@ -5224,7 +5234,7 @@ private:
 			const int rc = rt_.copy_d2d(dst, src, bytes, nullptr, &err);
 			if (rc != 0) {
 				if (!err.empty())
-					std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
+					CINDER_LOG_ERROR(log_component(), "%s", err.c_str());
 				return rc;
 			}
 			stream_dirty_ = true;
@@ -5255,8 +5265,9 @@ private:
 			return -ENOSYS;
 		}
 		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "%s: memcpyAsync(bytes=%zu, kind=%d) failed: %s\n",
-			             spec_.tag, bytes, kind, rt_.format_error(hrc).c_str());
+			CINDER_LOG_ERROR(log_component(),
+			                 "memcpyAsync(bytes=%zu, kind=%d) failed: %s", bytes, kind,
+			                 rt_.format_error(hrc).c_str());
 			return -EIO;
 		}
 		stream_dirty_ = true;
@@ -5271,7 +5282,7 @@ private:
 		const int rc = rt_.memset_async(dst, value, bytes, nullptr, &err);
 		if (rc != 0) {
 			if (!err.empty())
-				std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
+				CINDER_LOG_ERROR(log_component(), "%s", err.c_str());
 			return rc;
 		}
 		stream_dirty_ = true;
@@ -5309,7 +5320,7 @@ private:
 		const int rc = rt_.copy_h2d_chunked(ptr, data, bytes, nullptr, &err);
 		if (rc != 0) {
 			if (!err.empty())
-				std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
+				CINDER_LOG_ERROR(log_component(), "%s", err.c_str());
 			/* Drain the stream before the allocation an in-flight chunk may target is released. */
 			stream_dirty_ = true;
 			if (sync() != 0)
@@ -5333,7 +5344,7 @@ private:
 		                                 nullptr, &err);
 		if (rc != 0) {
 			if (!err.empty())
-				std::fprintf(stderr, "%s: %s\n", spec_.tag, err.c_str());
+				CINDER_LOG_ERROR(log_component(), "%s", err.c_str());
 			return rc;
 		}
 		stream_dirty_ = true;
@@ -5958,8 +5969,8 @@ private:
 		int rc = active_store_->materialize_expert_slice(tv, exp_start, plane_scratch_, wb,
 		                                                 &err);
 		if (rc != 0) {
-			std::fprintf(stderr, "%s: expert slice layout for '%s' failed: %s\n",
-			             spec_.tag, tv.name.c_str(), err.c_str());
+			CINDER_LOG_ERROR(log_component(), "expert slice layout for '%s' failed: %s",
+			                 tv.name.c_str(), err.c_str());
 			return rc;
 		}
 		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
@@ -11122,8 +11133,8 @@ private:
 		int rc = cached_store_->materialize_expert_slice(tv, global_expert,
 		                                                 moe_slice_scratch_, wb, &err);
 		if (rc != 0) {
-			std::fprintf(stderr, "%s: expert %u slice of '%s' failed: %s\n", spec_.tag,
-			             global_expert, tv.name.c_str(), err.c_str());
+			CINDER_LOG_ERROR(log_component(), "expert %u slice of '%s' failed: %s",
+			                 global_expert, tv.name.c_str(), err.c_str());
 			return rc;
 		}
 		if (!wb.materialized || wb.n_planes != ew.n_planes)
@@ -12591,8 +12602,10 @@ private:
 		/* The DSA top-k select keeps one bit per pooled block of a sequence in LDS. */
 		if ((has_any_dsa_ || (mtp_.loaded && mtp_.layer.has_dsa)) && cfg_.glm5.dsa.kpool > 0u &&
 		    static_cast<uint64_t>(plan.max_seq_len / cfg_.glm5.dsa.kpool) + 2u > kDsaMaxBlocks) {
-			std::fprintf(stderr, "HipBackend: DSA context %u tokens exceeds the %u pooled blocks the top-k select holds\n",
-				     plan.max_seq_len, kDsaMaxBlocks);
+			CINDER_LOG_ERROR(log_component(),
+			                 "DSA context %u tokens exceeds the %u pooled blocks the "
+			                 "top-k select holds",
+			                 plan.max_seq_len, kDsaMaxBlocks);
 			return -EINVAL;
 		}
 
@@ -14017,9 +14030,10 @@ private:
 		if (have_info) {
 			const size_t slack = std::min<size_t>(total_b / 4u, 2048ull << 20);
 			if (free_b < est_bytes + reserve_bytes + slack) {
-				std::fprintf(stderr,
-					     "HipBackend: skipping HeadScreen index (%zu MiB) due to VRAM headroom (%zu MiB free)\n",
-					     est_bytes >> 20, free_b >> 20);
+				CINDER_LOG_WARN(log_component(),
+				                "skipping HeadScreen index (%zu MiB) due to VRAM "
+				                "headroom (%zu MiB free)",
+				                est_bytes >> 20, free_b >> 20);
 				return;
 			}
 		}
@@ -14038,7 +14052,8 @@ private:
 		plane_scratch_.clear();
 		plane_scratch_.shrink_to_fit();
 		if (rc != 0) {
-			std::fprintf(stderr, "HipBackend: HeadScreen build failed (rc=%d); using dense lm_head\n", rc);
+			CINDER_LOG_WARN(log_component(),
+			                "HeadScreen build failed (rc=%d); using dense lm_head", rc);
 			return;
 		}
 
@@ -14053,11 +14068,17 @@ private:
 		    !upload_hs(hs.scales2, hs_scales2_buf_) ||
 		    !upload_hs(hs.enorm6, hs_enorm6_buf_)) {
 			clear_head_screen_weights();
-			std::fprintf(stderr, "HipBackend: HeadScreen VRAM upload failed; using dense lm_head\n");
+			CINDER_LOG_WARN(log_component(),
+			                "HeadScreen VRAM upload failed; using dense lm_head");
 			return;
 		}
 		head_screen_ready_ = true;
 	}
+	const char *log_component() const
+	{
+		return spec_.kind == BackendKind::Cuda ? "cuda" : "hip";
+	}
+
 	void *scope_steer_buf_     = nullptr;
 	size_t scope_steer_cap_    = 0u;
 	mutable std::vector<float> host_steer_buf_;

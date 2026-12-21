@@ -6,6 +6,7 @@
  */
 #include "tokenizer.h"
 #include "json.h"
+#include "log.h"
 
 #include <algorithm>
 #include <array>
@@ -514,10 +515,10 @@ void Tokenizer::set_chat_template(std::string tmpl)
 	if (JinjaTemplate::compile(chat_template_, compiled_template_, &cerr) == 0) {
 		template_source_ = ChatTemplateSource::Embedded;
 	} else {
-		std::fprintf(stderr,
-			     "[cinder] warning: failed to compile embedded chat_template (%s); "
-			     "falling back to built-in renderer\n",
-			     cerr.c_str());
+		CINDER_LOG_WARN("tokenizer",
+		                "failed to compile embedded chat_template (%s); falling back to "
+		                "built-in renderer",
+		                cerr.c_str());
 		compiled_template_ = JinjaTemplate();
 		template_source_   = ChatTemplateSource::Builtin;
 	}
@@ -3833,10 +3834,10 @@ std::vector<ChatSegment> Tokenizer::render_messages(ArchKind arch,
 		}
 		if (template_source_ == ChatTemplateSource::Embedded && runtime_fallback_warned_ &&
 		    !runtime_fallback_warned_->exchange(true, std::memory_order_relaxed)) {
-			std::fprintf(stderr,
-				     "[cinder] warning: embedded chat_template runtime error (%s); "
-				     "falling back to built-in renderer\n",
-				     rerr.c_str());
+			CINDER_LOG_WARN("tokenizer",
+			                "embedded chat_template runtime error (%s); falling back "
+			                "to built-in renderer",
+			                rerr.c_str());
 		}
 	}
 	return render_messages_builtin(arch, messages, add_generation_prompt, enable_thinking,
@@ -3988,10 +3989,10 @@ int Tokenizer::format_messages(ArchKind arch,
 		}
 		if (runtime_fallback_warned_ &&
 		    !runtime_fallback_warned_->exchange(true, std::memory_order_relaxed)) {
-			std::fprintf(stderr,
-				     "[cinder] warning: embedded chat_template runtime error (%s); "
-				     "falling back to built-in renderer\n",
-				     rerr.c_str());
+			CINDER_LOG_WARN("tokenizer",
+			                "embedded chat_template runtime error (%s); falling back "
+			                "to built-in renderer",
+			                rerr.c_str());
 		}
 	}
 

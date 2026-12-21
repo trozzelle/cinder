@@ -26,6 +26,7 @@
 #include "hip_quant_ops.h"
 #include "hip_runtime.h"
 #include "inkling2_model.h"
+#include "log.h"
 #include "moe_grouping.h"
 #include "quant_format.h"
 #include "scope_capture.h"
@@ -250,16 +251,16 @@ public:
 		std::string rerr;
 		const int rrc = rt_.init(rcfg, &rerr);
 		if (rrc != 0) {
-			std::fprintf(stderr, "%s: %s\n", spec_.tag, rerr.c_str());
+			CINDER_LOG_ERROR(log_component(), "inkling2: %s", rerr.c_str());
 			return rrc;
 		}
 		const HipRuntimeApi &api = rt_.api();
 		if (spec_.kind == BackendKind::Hip) {
 			if (!api.hipHostMalloc || !api.hipHostGetDevicePointer ||
 			    !api.hipHostFree) {
-				std::fprintf(stderr,
-				             "%s: missing hipHostMalloc/GetDevicePointer/Free\n",
-				             spec_.tag);
+				CINDER_LOG_ERROR(
+					log_component(),
+					"inkling2: missing hipHostMalloc/GetDevicePointer/Free");
 				rt_.shutdown();
 				return -ENODEV;
 			}
@@ -347,7 +348,7 @@ public:
 		std::string berr;
 		const int rc = rt_.bind_current_thread(&berr);
 		if (rc != 0) {
-			std::fprintf(stderr, "%s: %s\n", spec_.tag, berr.c_str());
+			CINDER_LOG_ERROR(log_component(), "inkling2: %s", berr.c_str());
 			return -EIO;
 		}
 		return 0;
@@ -396,7 +397,7 @@ public:
 		std::string     err;
 		rc = resolve_inkling2_weights_slice(store, cfg, plan, w, &err);
 		if (rc != 0) {
-			std::fprintf(stderr, "Inkling2HipBackend: %s\n", err.c_str());
+			CINDER_LOG_ERROR(log_component(), "inkling2: %s", err.c_str());
 			return rc;
 		}
 
@@ -1618,7 +1619,7 @@ public:
 		std::string serr;
 		const int rc = rt_.sync_stream(nullptr, &serr);
 		if (rc != 0) {
-			std::fprintf(stderr, "Inkling2HipBackend: %s\n", serr.c_str());
+			CINDER_LOG_ERROR(log_component(), "inkling2: %s", serr.c_str());
 			return rc;
 		}
 		stream_dirty_        = false;
@@ -1631,6 +1632,11 @@ public:
 	}
 
 private:
+	const char *log_component() const
+	{
+		return spec_.kind == BackendKind::Cuda ? "cuda" : "hip";
+	}
+
 	/* ------------------------------------------------------------------ */
 	/* HIP runtime helpers                                                */
 	/* ------------------------------------------------------------------ */
@@ -1647,7 +1653,7 @@ private:
 		void *ptr = nullptr;
 		std::string merr;
 		if (rt_.malloc_device(&ptr, bytes, &merr) != 0 || !ptr) {
-			std::fprintf(stderr, "Inkling2HipBackend: %s\n", merr.c_str());
+			CINDER_LOG_ERROR(log_component(), "inkling2: %s", merr.c_str());
 			return nullptr;
 		}
 		pool.ptrs.push_back(ptr);
@@ -1746,7 +1752,7 @@ private:
 			return 0;
 		std::string merr;
 		if (rt_.memset_async(dst, value, bytes, nullptr, &merr) != 0) {
-			std::fprintf(stderr, "Inkling2HipBackend: %s\n", merr.c_str());
+			CINDER_LOG_ERROR(log_component(), "inkling2: %s", merr.c_str());
 			return -EIO;
 		}
 		stream_dirty_ = true;
@@ -1785,7 +1791,7 @@ private:
 		const int rc = rt_.launch_kernel(fn, gx, gy, gz, bx, by, bz, shared_bytes, params,
 		                                 nullptr, &lerr);
 		if (rc != 0) {
-			std::fprintf(stderr, "Inkling2HipBackend: %s\n", lerr.c_str());
+			CINDER_LOG_ERROR(log_component(), "inkling2: %s", lerr.c_str());
 			return rc;
 		}
 		stream_dirty_ = true;
@@ -1937,10 +1943,10 @@ private:
 			out = nullptr;
 			if (optional && spec_.kind == BackendKind::Cuda && missing)
 				return -ENOTSUP;
-			std::fprintf(stderr, "%s: %s('%s') failed: %d\n", spec_.tag,
-			             spec_.kind == BackendKind::Cuda ? "cuModuleGetFunction"
-			                                             : "hipModuleGetFunction",
-			             name, hrc);
+			CINDER_LOG_ERROR(log_component(), "inkling2: %s('%s') failed: %d",
+			                 spec_.kind == BackendKind::Cuda ? "cuModuleGetFunction"
+			                                                 : "hipModuleGetFunction",
+			                 name, hrc);
 			if (hrc < 0 && hrc != -ENOTSUP)
 				return hrc;
 			return -EINVAL;
@@ -2068,9 +2074,10 @@ private:
 		for (const auto &spec : kGraphSpecs) {
 			hipFunction_t &fn = this->*(spec.slot);
 			if (rt_.get_function(spec.name, &fn, nullptr) != 0 || !fn) {
-				std::fprintf(stderr,
-					     "%s: code object has no '%s'; %s decode capture disabled\n",
-					     spec_.tag, spec.name, spec_.graph_label);
+				CINDER_LOG_WARN(log_component(),
+				                "inkling2: code object has no '%s'; %s decode "
+				                "capture disabled",
+				                spec.name, spec_.graph_label);
 				for (const auto &cleared : kGraphSpecs)
 					this->*(cleared.slot) = nullptr;
 				return false;
@@ -2166,7 +2173,8 @@ private:
 		    cfg.n_experts_used == 0u || cfg.n_experts_used > kMaxTopK ||
 		    cfg.n_experts_used > cfg.n_experts || cfg.d_ff_expert == 0u ||
 		    cfg.vocab_size == 0u || cfg.vocab_size > ik.vocab_padded) {
-			std::fprintf(stderr, "Inkling2HipBackend: model dimensions are outside the kernel bounds\n");
+			CINDER_LOG_ERROR(
+				"hip", "inkling2: model dimensions are outside the kernel bounds");
 			return -ENOTSUP;
 		}
 		uint32_t pre = 0u, core = 0u, coda = 0u;
@@ -2181,8 +2189,10 @@ private:
 		max_blocks = pre + core + coda;
 		n_bank     = core > 0u ? core - 1u : 0u;
 		if (core == 0u || max_blocks + 1u > kMaxStates) {
-			std::fprintf(stderr, "Inkling2HipBackend: %u attention-residual blocks exceed the kernel bound\n",
-				     max_blocks);
+			CINDER_LOG_ERROR(
+				"hip",
+				"inkling2: %u attention-residual blocks exceed the kernel bound",
+				max_blocks);
 			return -ENOTSUP;
 		}
 		return 0;

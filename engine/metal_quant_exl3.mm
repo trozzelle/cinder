@@ -23,6 +23,7 @@
 
 #include "metal_quant_exl3.h"
 #include "kernels/metal_params.h"
+#include "log.h"
 #include "quant_exl3.h"
 
 #include <algorithm>
@@ -66,15 +67,14 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> device,
 		if (fn == nil) {
 			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
 						      : "unknown error";
-			std::fprintf(stderr,
-				     "MetalQuantRegistry: function '%s' (h=%u, cb=%u) failed: %s\n",
-				     fn_name, halves_fc, codebook_fc, desc);
+			CINDER_LOG_ERROR("metal", "function '%s' (h=%u, cb=%u) failed: %s", fn_name,
+			                 halves_fc, codebook_fc, desc);
 			return nil;
 		}
 	} else {
 		fn = [library newFunctionWithName:name];
 		if (fn == nil) {
-			std::fprintf(stderr, "MetalQuantRegistry: kernel function '%s' not found\n", fn_name);
+			CINDER_LOG_ERROR("metal", "kernel function '%s' not found", fn_name);
 			return nil;
 		}
 	}
@@ -85,7 +85,7 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> device,
 	if (pso == nil) {
 		const char *desc = err != nil ? [[err localizedDescription] UTF8String]
 					      : "unknown error";
-		std::fprintf(stderr, "MetalQuantRegistry: PSO '%s' failed: %s\n", fn_name, desc);
+		CINDER_LOG_ERROR("metal", "PSO '%s' failed: %s", fn_name, desc);
 	}
 	return pso;
 }
@@ -386,11 +386,12 @@ int exl3_mtl_init_pipelines(void *raw,
 			return -EIO;
 		}
 		if ([pso maxTotalThreadsPerThreadgroup] < spec.min_threads) {
-			std::fprintf(stderr,
-				     "MetalQuantRegistry: PSO '%s' supports only %lu threads per threadgroup (need %u)\n",
-				     spec.name,
-				     static_cast<unsigned long>([pso maxTotalThreadsPerThreadgroup]),
-				     static_cast<unsigned>(spec.min_threads));
+			CINDER_LOG_ERROR(
+				"metal",
+				"PSO '%s' supports only %lu threads per threadgroup (need %u)",
+				spec.name,
+				static_cast<unsigned long>([pso maxTotalThreadsPerThreadgroup]),
+				static_cast<unsigned>(spec.min_threads));
 			release_pso(pso);
 			exl3_mtl_release_pipelines(st);
 			return -EIO;

@@ -7,6 +7,7 @@
  */
 
 #include "scheduler_topology.h"
+#include "log.h"
 #include "scheduler.h"
 #include "scope_lens.h"
 
@@ -796,12 +797,12 @@ int SingleTopologyRunner::run_prefill_chunk(const PrefillStepContext &ctx)
 				const int trc = host_.spec_drafter()->commit_prefill_taps(
 					*pri, ctx.prompt_ids + ctx.pos, ctx.n_tokens);
 				if (trc != 0) {
-					std::fprintf(stderr,
-					             "cinder: sidecar tap commit failed "
-					             "during prefill (%d); "
-					             "decoding this request without "
-					             "speculation\n",
-					             trc);
+					CINDER_LOG_WARN("scheduler",
+					                "sidecar tap commit failed "
+					                "during prefill (%d); "
+					                "decoding this request without "
+					                "speculation",
+					                trc);
 					if (ctx.sidecar_taps_failed_out)
 						*ctx.sidecar_taps_failed_out = true;
 				}

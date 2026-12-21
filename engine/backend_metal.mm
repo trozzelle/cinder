@@ -22,6 +22,7 @@
 #include "ggml_dequant.h"
 #include "glm5_model.h"
 #include "head_screen.h"
+#include "log.h"
 #include "metal_quant_ops.h"
 #include "metal_residency.h"
 #include "metal_runtime.h"
@@ -624,7 +625,7 @@ public:
 		int rc = rt_.init(rcfg, &rerr);
 		if (rc != 0) {
 			if (!rerr.empty())
-				std::fprintf(stderr, "MetalBackend: %s\n", rerr.c_str());
+				CINDER_LOG_ERROR("metal", "%s", rerr.c_str());
 			return rc;
 		}
 
@@ -725,9 +726,10 @@ public:
 			break;
 		case MatmulPath::Mpp:
 			if (!quant_reg_.has_metal4_mpp()) {
-				std::fprintf(stderr, "MetalBackend: --matmul-path mpp unavailable: %s\n",
-					     metal4_status_.empty() ? "Metal 4 companion library not loaded"
-								    : metal4_status_.c_str());
+				CINDER_LOG_ERROR("metal", "--matmul-path mpp unavailable: %s",
+				                 metal4_status_.empty()
+				                         ? "Metal 4 companion library not loaded"
+				                         : metal4_status_.c_str());
 				return -ENOTSUP;
 			}
 			break;
@@ -768,10 +770,10 @@ public:
 				const int32_t kv_src = cfg.kv_source_layer(l);
 				if (kv_src >= 0 && (static_cast<uint32_t>(kv_src) < layer_start ||
 				                    static_cast<uint32_t>(kv_src) >= layer_end)) {
-					std::fprintf(stderr,
-					             "MetalBackend: KV-shared layer %u references "
-					             "producer %d outside partition [%u, %u)\n",
-					             l, kv_src, layer_start, layer_end);
+					CINDER_LOG_ERROR("metal",
+					                 "KV-shared layer %u references "
+					                 "producer %d outside partition [%u, %u)",
+					                 l, kv_src, layer_start, layer_end);
 					return -EINVAL;
 				}
 			}
@@ -783,10 +785,8 @@ public:
 			return rc;
 		if ((cfg.attn_logit_softcap > 0.0f || cfg.attn_scale_override > 0.0f) &&
 		    (manifest.has_any_qsa || manifest.mtp.present)) {
-			std::fprintf(
-				stderr,
-				"MetalBackend: attention logit softcap / scale override is not "
-				"supported with QSA sparse attention or MTP\n");
+			CINDER_LOG_ERROR("metal", "attention logit softcap / scale override is not "
+			                          "supported with QSA sparse attention or MTP");
 			return -ENOTSUP;
 		}
 		if (manifest.has_any_mamba2) {
@@ -797,39 +797,36 @@ public:
 			    (cfg.ssm_val_heads % cfg.ssm_key_heads) != 0u ||
 			    (cfg.effective_ssm_norm_groups() > 0u &&
 			     (cfg.ssm_inner_dim % cfg.effective_ssm_norm_groups()) != 0u)) {
-				std::fprintf(stderr,
-				             "MetalBackend: unsupported Mamba-2 geometry "
-				             "(d_state=%u conv_k=%u "
-				             "heads=%u groups=%u)\n",
-				             cfg.ssm_key_dim, cfg.ssm_conv_kernel,
-				             cfg.ssm_val_heads, cfg.ssm_key_heads);
+				CINDER_LOG_ERROR("metal",
+				                 "unsupported Mamba-2 geometry "
+				                 "(d_state=%u conv_k=%u "
+				                 "heads=%u groups=%u)",
+				                 cfg.ssm_key_dim, cfg.ssm_conv_kernel,
+				                 cfg.ssm_val_heads, cfg.ssm_key_heads);
 				return -ENOTSUP;
 			}
 		}
 		if (manifest.has_any_shortconv &&
 		    (cfg.shortconv_l_cache == 0u || cfg.shortconv_l_cache > 16u)) {
-			std::fprintf(stderr,
-			             "MetalBackend: unsupported ShortConv kernel length %u\n",
-			             cfg.shortconv_l_cache);
+			CINDER_LOG_ERROR("metal", "unsupported ShortConv kernel length %u",
+			                 cfg.shortconv_l_cache);
 			return -ENOTSUP;
 		}
 		if (manifest.has_any_moe && ffn_activation_is_non_gated(cfg.moe_ffn_act) &&
 		    cfg.moe_ffn_act != FfnActivation::ReLU2) {
-			std::fprintf(stderr, "MetalBackend: non-gated MoE experts support only "
-			                     "ReLU^2 on Metal\n");
+			CINDER_LOG_ERROR("metal",
+			                 "non-gated MoE experts support only ReLU^2 on Metal");
 			return -ENOTSUP;
 		}
 		if (cfg.moe_latent_size > 0u && manifest.has_any_moe &&
 		    !ffn_activation_is_non_gated(cfg.moe_ffn_act)) {
-			std::fprintf(
-				stderr,
-				"MetalBackend: latent MoE requires non-gated ReLU^2 experts\n");
+			CINDER_LOG_ERROR("metal", "latent MoE requires non-gated ReLU^2 experts");
 			return -ENOTSUP;
 		}
 		if (ffn_activation_is_non_gated(cfg.ffn_act) && !cfg.is_bidirectional() &&
 		    cfg.ffn_act != FfnActivation::ReLU2) {
-			std::fprintf(stderr, "MetalBackend: non-gated decoder FFN supports only "
-			                     "ReLU^2 on Metal\n");
+			CINDER_LOG_ERROR("metal",
+			                 "non-gated decoder FFN supports only ReLU^2 on Metal");
 			return -ENOTSUP;
 		}
 
@@ -1022,12 +1019,13 @@ public:
 					    (cfg_.n_heads % cfg_.n_kv_heads) != 0u ||
 					    [pso_bidir_attn_ maxTotalThreadsPerThreadgroup] <
 					            128u) {
-						std::fprintf(stderr,
-						             "MetalBackend: unsupported "
-						             "bidirectional attention geometry "
-						             "(heads=%u kv_heads=%u head_dim=%u)\n",
-						             cfg_.n_heads, cfg_.n_kv_heads,
-						             cfg_.head_dim);
+						CINDER_LOG_ERROR(
+							"metal",
+							"unsupported bidirectional "
+							"attention geometry "
+							"(heads=%u kv_heads=%u head_dim=%u)",
+							cfg_.n_heads, cfg_.n_kv_heads,
+							cfg_.head_dim);
 						rc = -EINVAL;
 						goto fail;
 					}
@@ -1053,12 +1051,11 @@ public:
 					}
 					const size_t attn_tg = attn_dyn + attn_static;
 					if (attn_tg > static_cast<size_t>(max_tg_mem)) {
-						std::fprintf(
-							stderr,
-							"MetalBackend: head_dim=%u requires %zu B "
-							"threadgroup memory (max %zu B)\n",
-							max_hd, attn_tg,
-							static_cast<size_t>(max_tg_mem));
+						CINDER_LOG_ERROR("metal",
+						                 "head_dim=%u requires %zu B "
+						                 "threadgroup memory (max %zu B)",
+						                 max_hd, attn_tg,
+						                 static_cast<size_t>(max_tg_mem));
 						rc = -EINVAL;
 						goto fail;
 					}
@@ -1072,9 +1069,11 @@ public:
 						static_cast<size_t>([pso_deltanet_batched_ staticThreadgroupMemoryLength]));
 					const size_t dn_tg = dn_dyn + dn_static;
 					if (dn_tg > static_cast<size_t>(max_tg_mem)) {
-						std::fprintf(stderr,
-							     "MetalBackend: DeltaNet requires %zu B threadgroup memory (max %zu B)\n",
-							     dn_tg, static_cast<size_t>(max_tg_mem));
+						CINDER_LOG_ERROR("metal",
+						                 "DeltaNet requires %zu B "
+						                 "threadgroup memory (max %zu B)",
+						                 dn_tg,
+						                 static_cast<size_t>(max_tg_mem));
 						rc = -EINVAL;
 						goto fail;
 					}
@@ -2494,7 +2493,9 @@ public:
 		const int rc = head_screen_topk(n_tokens, last_token_only, top_k, out_rows);
 		if (rc == 0 || rc == -ENOTSUP || rc == -EINVAL)
 			return rc;
-		std::fprintf(stderr, "cinder: HeadScreen top-k failed (%d); using the dense LM head from now on\n", rc);
+		CINDER_LOG_WARN("metal",
+		                "HeadScreen top-k failed (%d); using the dense LM head from now on",
+		                rc);
 		(void)sync();
 		clear_head_screen_weights();
 		clear_head_screen_scratch();
@@ -4545,9 +4546,9 @@ public:
 					const char *desc = cb_err != nil
 						? [[cb_err localizedDescription] UTF8String]
 						: "unknown Metal command buffer error";
-					std::fprintf(stderr,
-						     "MetalBackend: command buffer failed (status=%lu): %s\n",
-						     static_cast<unsigned long>([cb status]), desc);
+					CINDER_LOG_ERROR(
+						"metal", "command buffer failed (status=%lu): %s",
+						static_cast<unsigned long>([cb status]), desc);
 					rc = -EIO;
 				}
 				[cb release];
@@ -4688,7 +4689,7 @@ private:
 		std::string err;
 		id<MTLComputePipelineState> pso = rt_.new_pso(lib, fn_name, quiet ? nullptr : &err);
 		if (pso == nil && !quiet && !err.empty())
-			std::fprintf(stderr, "MetalBackend: %s\n", err.c_str());
+			CINDER_LOG_ERROR("metal", "%s", err.c_str());
 		return pso;
 	}
 
@@ -6054,10 +6055,10 @@ private:
 			static_cast<size_t>([pso_mla_router_ staticThreadgroupMemoryLength]);
 		if (tg_total > max_tg_mem ||
 		    [pso_mla_router_ maxTotalThreadsPerThreadgroup] < 128u) {
-			std::fprintf(stderr,
-			             "MetalBackend: moe_router_noaux_tc requires %zu B threadgroup "
-			             "memory for %u experts (device max %zu B)\n",
-			             tg_total, cfg_.n_experts, max_tg_mem);
+			CINDER_LOG_ERROR("metal",
+			                 "moe_router_noaux_tc requires %zu B threadgroup "
+			                 "memory for %u experts (device max %zu B)",
+			                 tg_total, cfg_.n_experts, max_tg_mem);
 			return -ENOTSUP;
 		}
 		return 0;
@@ -6118,9 +6119,10 @@ private:
 		const Glm5Params &g = cfg_.glm5;
 		const size_t max_tg_mem = static_cast<size_t>([device_ maxThreadgroupMemoryLength]);
 		if (cfg_.hc_mult > 16u || (has_any_kda_ && g.kda.head_dim > 256u) || (has_any_dsa_ && g.dsa.head_dim > 512u)) {
-			std::fprintf(stderr,
-				     "MetalBackend: unsupported GLM-5.3 geometry (hc_mult=%u, KDA head_dim=%u, indexer head_dim=%u)\n",
-				     cfg_.hc_mult, g.kda.head_dim, g.dsa.head_dim);
+			CINDER_LOG_ERROR("metal",
+			                 "unsupported GLM-5.3 geometry (hc_mult=%u, KDA "
+			                 "head_dim=%u, indexer head_dim=%u)",
+			                 cfg_.hc_mult, g.kda.head_dim, g.dsa.head_dim);
 			return -ENOTSUP;
 		}
 		int rc = ensure_glm5_pipelines();
@@ -6147,17 +6149,20 @@ private:
 		};
 		for (const Need &n : needs) {
 			if (static_cast<uint32_t>([n.pso maxTotalThreadsPerThreadgroup]) < n.threads) {
-				std::fprintf(stderr, "MetalBackend: GLM-5.3 kernel '%s' cannot run %u-thread groups on this device\n",
-					     n.name, n.threads);
+				CINDER_LOG_ERROR("metal",
+				                 "GLM-5.3 kernel '%s' cannot run %u-thread groups "
+				                 "on this device",
+				                 n.name, n.threads);
 				return -ENOTSUP;
 			}
 		}
 		const size_t sparse_tg = align16(4u * static_cast<size_t>(cfg_.mla.kv_lora_rank) * sizeof(float)) +
 					 static_cast<size_t>([pso_dsa_sparse_p1_ staticThreadgroupMemoryLength]);
 		if (sparse_tg > max_tg_mem) {
-			std::fprintf(stderr,
-				     "MetalBackend: the sparse MLA decode needs %zu B threadgroup memory (device offers %zu B): kv_lora_rank=%u\n",
-				     sparse_tg, max_tg_mem, cfg_.mla.kv_lora_rank);
+			CINDER_LOG_ERROR("metal",
+			                 "the sparse MLA decode needs %zu B threadgroup memory "
+			                 "(device offers %zu B): kv_lora_rank=%u",
+			                 sparse_tg, max_tg_mem, cfg_.mla.kv_lora_rank);
 			return -ENOTSUP;
 		}
 		return 0;
@@ -6179,14 +6184,15 @@ private:
 		/* 16 latent values and 4 rope values per lane bound the decode kernels' registers. */
 		if (cfg_.n_heads == 0u || mp.kv_lora_rank == 0u || mp.kv_lora_rank > 512u || rope > 128u ||
 		    (rope & 1u) != 0u || mp.qk_nope_head_dim == 0u || dv == 0u) {
-			std::fprintf(stderr,
-				     "MetalBackend: unsupported MLA geometry (kv_lora_rank=%u, qk_nope=%u, rope=%u, v_head=%u)\n",
-				     mp.kv_lora_rank, mp.qk_nope_head_dim, rope, dv);
+			CINDER_LOG_ERROR("metal",
+			                 "unsupported MLA geometry (kv_lora_rank=%u, qk_nope=%u, "
+			                 "rope=%u, v_head=%u)",
+			                 mp.kv_lora_rank, mp.qk_nope_head_dim, rope, dv);
 			return -ENOTSUP;
 		}
 		if (cfg_.is_moe() && cfg_.n_experts_used > 32u) {
-			std::fprintf(stderr, "MetalBackend: unsupported MLA router (%u experts, top-%u)\n",
-				     cfg_.n_experts, cfg_.n_experts_used);
+			CINDER_LOG_ERROR("metal", "unsupported MLA router (%u experts, top-%u)",
+			                 cfg_.n_experts, cfg_.n_experts_used);
 			return -ENOTSUP;
 		}
 
@@ -6210,18 +6216,22 @@ private:
 						 (2u * static_cast<size_t>(cfg_.n_experts) + 2u * groups) * sizeof(float));
 		}
 		if (!tg_ok) {
-			std::fprintf(stderr,
-				     "MetalBackend: MLA kernels need more threadgroup memory than the device offers (%zu B): "
-				     "qk_nope=%u, kv_lora_rank=%u, %u experts\n",
-				     max_tg_mem, mp.qk_nope_head_dim, mp.kv_lora_rank, cfg_.n_experts);
+			CINDER_LOG_ERROR("metal",
+			                 "MLA kernels need more threadgroup memory than the device "
+			                 "offers (%zu B): "
+			                 "qk_nope=%u, kv_lora_rank=%u, %u experts",
+			                 max_tg_mem, mp.qk_nope_head_dim, mp.kv_lora_rank,
+			                 cfg_.n_experts);
 			return -ENOTSUP;
 		}
 		for (const auto &spec : mla_pso_table()) {
 			const bool flash_tile = (this->*(spec.slot) == pso_mla_flash_) ||
 						(this->*(spec.slot) == pso_mla_decompress_);
 			if (!flash_tile && [this->*(spec.slot) maxTotalThreadsPerThreadgroup] < 128u) {
-				std::fprintf(stderr, "MetalBackend: MLA kernel '%s' cannot run 128-thread groups on this device\n",
-					     spec.name);
+				CINDER_LOG_ERROR("metal",
+				                 "MLA kernel '%s' cannot run 128-thread groups on "
+				                 "this device",
+				                 spec.name);
 				return -ENOTSUP;
 			}
 		}
@@ -7855,9 +7865,9 @@ private:
 
 		const bool use_cache = moe_layer_wants_cache(m, is_mtp);
 		if (use_cache && !moe_cache_layer_supported()) {
-			std::fprintf(stderr, "MetalBackend: MoE expert cache is not supported for "
-			                     "this architecture "
-			                     "(Inkling 2, mHC, GLM-5, or MLA swiglu_limit)\n");
+			CINDER_LOG_ERROR("metal",
+			                 "MoE expert cache is not supported for this architecture "
+			                 "(Inkling 2, mHC, GLM-5, or MLA swiglu_limit)");
 			return -ENOTSUP;
 		}
 
@@ -7889,9 +7899,8 @@ private:
 		lw.moe_latent_dim = m.latent_dim;
 		if (use_cache) {
 			if (m.non_gated || m.latent_dim > 0u) {
-				std::fprintf(stderr,
-				             "MetalBackend: MoE expert cache is not supported on "
-				             "non-gated or latent MoE layers\n");
+				CINDER_LOG_ERROR("metal", "MoE expert cache is not supported on "
+				                          "non-gated or latent MoE layers");
 				return -ENOTSUP;
 			}
 			if ((rc = upload_moe_cached_experts(m, lw, layer_index)) != 0)
@@ -8408,9 +8417,9 @@ private:
 						const char *desc = cb_err != nil
 							? [[cb_err localizedDescription] UTF8String]
 							: "unknown Metal command buffer error";
-						std::fprintf(stderr,
-							     "MetalBackend: async command buffer error: %s\n",
-							     desc);
+						CINDER_LOG_ERROR("metal",
+						                 "async command buffer error: %s",
+						                 desc);
 					}
 					pending_error_ = true;
 				}
@@ -8641,9 +8650,9 @@ private:
 		int rc = quant_reg_.encode_matmul(enc, x, x_byte_offset, n_tokens, w,
 						  bias, dummy_buf_, y, matmul_path_);
 		if (rc != 0) {
-			std::fprintf(stderr,
-				     "MetalBackend: encode_matmul failed (rc=%d, fmt=%u, type=%u)\n",
-				     rc, static_cast<unsigned>(w.format), static_cast<unsigned>(w.type));
+			CINDER_LOG_ERROR("metal", "encode_matmul failed (rc=%d, fmt=%u, type=%u)",
+			                 rc, static_cast<unsigned>(w.format),
+			                 static_cast<unsigned>(w.type));
 			pending_error_ = true;
 			return;
 		}
@@ -11269,9 +11278,8 @@ private:
 				return false;
 		}
 		if (rc != 0) {
-			std::fprintf(stderr,
-				     "MetalBackend: grouped MoE experts failed (rc=%d, fmt=%u)\n",
-				     rc, static_cast<unsigned>(gate_w.format));
+			CINDER_LOG_ERROR("metal", "grouped MoE experts failed (rc=%d, fmt=%u)", rc,
+			                 static_cast<unsigned>(gate_w.format));
 			pending_error_ = true;
 			return true;
 		}
@@ -11365,10 +11373,9 @@ private:
 			enc, moe_sorted_x_buf_, lw.ffn_up_exps, moe_exp_ids_buf_, moe_ones_buf_,
 			moe_act_buf_, n_rows, 1u, d_in, d_ff_exp, lw.exp_start, lw.exp_end);
 		if (rc != 0) {
-			std::fprintf(stderr,
-			             "MetalBackend: non-gated expert up projection failed (rc=%d, "
-			             "fmt=%u)\n",
-			             rc, static_cast<unsigned>(lw.ffn_up_exps.format));
+			CINDER_LOG_ERROR("metal",
+			                 "non-gated expert up projection failed (rc=%d, fmt=%u)",
+			                 rc, static_cast<unsigned>(lw.ffn_up_exps.format));
 			pending_error_ = true;
 			return;
 		}
@@ -11394,10 +11401,9 @@ private:
 			enc, moe_act_buf_, lw.ffn_down_exps, moe_exp_ids_buf_, moe_exp_weights_buf_,
 			out_buf, n_tokens, top_k, d_ff_exp, d_in, lw.exp_start, lw.exp_end);
 		if (rc != 0) {
-			std::fprintf(stderr,
-			             "MetalBackend: non-gated expert down projection failed "
-			             "(rc=%d, fmt=%u)\n",
-			             rc, static_cast<unsigned>(lw.ffn_down_exps.format));
+			CINDER_LOG_ERROR("metal",
+			                 "non-gated expert down projection failed (rc=%d, fmt=%u)",
+			                 rc, static_cast<unsigned>(lw.ffn_down_exps.format));
 			pending_error_ = true;
 			return;
 		}
@@ -11514,9 +11520,8 @@ private:
 				moe_window_end(lw));
 		}
 		if (rc != 0) {
-			std::fprintf(stderr,
-				     "MetalBackend: encode_moe_gate_up failed (rc=%d, fmt=%u)\n",
-				     rc, static_cast<unsigned>(gate_w.format));
+			CINDER_LOG_ERROR("metal", "encode_moe_gate_up failed (rc=%d, fmt=%u)", rc,
+			                 static_cast<unsigned>(gate_w.format));
 			pending_error_ = true;
 			return;
 		}
@@ -11529,9 +11534,8 @@ private:
 		                                top_k, d_ff_exp, d_in, moe_window_start(lw),
 		                                moe_window_end(lw));
 		if (rc != 0) {
-			std::fprintf(stderr,
-				     "MetalBackend: encode_moe_down failed (rc=%d, fmt=%u)\n",
-				     rc, static_cast<unsigned>(lw.ffn_down_exps.format));
+			CINDER_LOG_ERROR("metal", "encode_moe_down failed (rc=%d, fmt=%u)", rc,
+			                 static_cast<unsigned>(lw.ffn_down_exps.format));
 			pending_error_ = true;
 			return;
 		}
@@ -12708,9 +12712,8 @@ private:
 						    n_tokens, top_k, d_ff_exp, cfg_.d_model,
 						    lw.exp_start, lw.exp_end);
 		if (rc != 0) {
-			std::fprintf(stderr,
-				     "MetalBackend: encode_moe_down failed (rc=%d, fmt=%u)\n",
-				     rc, static_cast<unsigned>(lw.ffn_down_exps.format));
+			CINDER_LOG_ERROR("metal", "encode_moe_down failed (rc=%d, fmt=%u)", rc,
+			                 static_cast<unsigned>(lw.ffn_down_exps.format));
 			pending_error_ = true;
 		}
 	}
@@ -14461,7 +14464,8 @@ private:
 		plane_scratch_.clear();
 		plane_scratch_.shrink_to_fit();
 		if (rc != 0) {
-			std::fprintf(stderr, "MetalBackend: HeadScreen build failed (rc=%d); using dense lm_head\n", rc);
+			CINDER_LOG_WARN("metal",
+			                "HeadScreen build failed (rc=%d); using dense lm_head", rc);
 			return;
 		}
 		staged_hs_ = std::move(hs);
@@ -14487,10 +14491,11 @@ private:
 			const uint64_t free_b = (total_b > used_b) ? (total_b - used_b) : 0u;
 			const uint64_t slack  = std::min<uint64_t>(total_b / 4u, 2048ull << 20);
 			if (reserve_bytes > free_b || est_bytes + slack > free_b - reserve_bytes) {
-				std::fprintf(stderr,
-					     "MetalBackend: skipping HeadScreen index (%llu MiB) due to working-set headroom (%llu MiB free)\n",
-					     static_cast<unsigned long long>(est_bytes >> 20),
-					     static_cast<unsigned long long>(free_b >> 20));
+				CINDER_LOG_WARN("metal",
+				                "skipping HeadScreen index (%llu MiB) due to "
+				                "working-set headroom (%llu MiB free)",
+				                static_cast<unsigned long long>(est_bytes >> 20),
+				                static_cast<unsigned long long>(free_b >> 20));
 				return;
 			}
 		}
@@ -14508,7 +14513,9 @@ private:
 			    !upload_hs(hs.scales2, hs_scales2_buf_) ||
 			    !upload_hs(hs.enorm6, hs_enorm6_buf_)) {
 				clear_head_screen_weights();
-				std::fprintf(stderr, "MetalBackend: HeadScreen buffer upload failed; using dense lm_head\n");
+				CINDER_LOG_WARN(
+					"metal",
+					"HeadScreen buffer upload failed; using dense lm_head");
 				return;
 			}
 			head_screen_ready_ = true;

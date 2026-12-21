@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "log.h"
 #include "metal_runtime.h"
 #include "whisper_backend.h"
 
@@ -515,7 +516,7 @@ private:
 		std::string pso_err;
 		id<MTLComputePipelineState> pso = rt_->new_pso(name, &pso_err);
 		if (pso == nil)
-			std::fprintf(stderr, "MetalWhisperBackend: %s\n", pso_err.c_str());
+			CINDER_LOG_ERROR("metal", "%s", pso_err.c_str());
 		return pso;
 	}
 
