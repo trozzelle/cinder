@@ -193,6 +193,8 @@ struct RouterConfig {
 	std::string calibration_path; /* explicit --calibration path ("" = default path) */
 	bool no_calibration = false;  /* --no-calibration / CINDER_NO_CALIBRATION=1 */
 	log::LogConfigOverrides log;
+	std::string ui_dir;           /* embedded Web UI static directory (--ui-dir) */
+	bool no_ui = false;           /* disable embedded Web UI static serving (--no-ui) */
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */
 
 	/* Explicit [[models]] entries in file order, then discovered cache entries sorted by id. */

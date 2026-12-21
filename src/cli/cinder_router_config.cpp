@@ -595,6 +595,13 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 		const std::string flag = (eq != std::string::npos) ? a.substr(0u, eq) : a;
 		const std::string_view lookup_flag =
 			(flag == "-m") ? std::string_view("--model") : std::string_view(flag);
+		if (flag == "--ui-dir" || flag == "--no-ui") {
+			return d.fail(v->line,
+			              "extra_args must not contain '" + flag +
+			                      "': set it with the '[router] " +
+			                      std::string(flag == "--ui-dir" ? "ui_dir" : "no_ui") +
+			                      "' key instead");
+		}
 		const EngineOptionSpec *spec = find_engine_option_spec(lookup_flag);
 		if (spec && spec->router_reserved) {
 			if (!spec->router_toml_key.empty()) {
@@ -1306,6 +1313,45 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 
 /* ---- [router] -------------------------------------------------------------------------------- */
 
+int parse_router_dir_key(const Diag &d, const TomlTable &t, const char *key,
+                         const std::string &config_dir, std::string &out)
+{
+	const TomlValue *dv = t.find(key);
+	if (!dv)
+		return 0;
+	bool ok = dv->is_string() && !dv->str.empty();
+	if (ok) {
+		for (unsigned char c : dv->str) {
+			if (c < 0x20u || c == 0x7Fu)
+				ok = false;
+		}
+	}
+	if (!ok) {
+		return d.fail(dv->line,
+		              "'" + std::string(key) +
+		                      "' must be a non-empty string without control characters");
+	}
+	std::string dir = dv->str;
+	if (dir == "~" || dir.rfind("~/", 0u) == 0u) {
+		const char *home = std::getenv("HOME");
+		if (!home || home[0] == '\0') {
+			return d.fail(dv->line,
+			              "'" + std::string(key) + "' '" + shorten(dir) +
+			                      "': cannot expand '~' because $HOME is not set");
+		}
+		dir = std::string(home) + dir.substr(1u);
+	} else if (dir[0] != '/') {
+		if (config_dir.empty()) {
+			return d.fail(dv->line,
+			              "'" + std::string(key) + "' '" + shorten(dir) +
+			                      "' must be an absolute path or start with '~/'");
+		}
+		dir = normalize_lexical(config_dir + "/" + dir);
+	}
+	out = std::move(dir);
+	return 0;
+}
+
 int parse_router_table(const Diag &d, const TomlTable &t, const std::string &config_dir, RouterConfig &cfg)
 {
 	if (int rc = reject_unknown_keys(d, t,
@@ -1339,7 +1385,9 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                  "log_backups",
 	                                  "os_log",
 	                                  "log_prompts",
-	                                  "full_logging"},
+	                                  "full_logging",
+	                                  "ui_dir",
+	                                  "no_ui"},
 	                                 "[router]"))
 		return rc;
 
@@ -1507,68 +1555,15 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		if (present)
 			cfg.log.full_logging = b;
 	}
-	if (const TomlValue *pv = t.find("prefix_cache_dir")) {
-		bool ok = pv->is_string() && !pv->str.empty();
-		if (ok) {
-			for (unsigned char c : pv->str) {
-				if (c < 0x20u || c == 0x7Fu)
-					ok = false;
-			}
-		}
-		if (!ok) {
-			return d.fail(pv->line,
-				      "'prefix_cache_dir' must be a non-empty string without control characters");
-		}
-		std::string dir = pv->str;
-		if (dir == "~" || dir.rfind("~/", 0u) == 0u) {
-			const char *home = std::getenv("HOME");
-			if (!home || home[0] == '\0') {
-				return d.fail(pv->line,
-					      "'prefix_cache_dir' '" + shorten(dir) + "': cannot expand '~' because $HOME is not set");
-			}
-			dir = std::string(home) + dir.substr(1u);
-		} else if (dir[0] != '/') {
-			if (config_dir.empty()) {
-				return d.fail(pv->line,
-					      "'prefix_cache_dir' '" + shorten(dir) + "' must be an absolute path or start with '~/'");
-			}
-			dir = normalize_lexical(config_dir + "/" + dir);
-		}
-		cfg.prefix_cache_dir = std::move(dir);
-	}
-	if (const TomlValue *sv = t.find("kv_swap_dir")) {
-		bool ok = sv->is_string() && !sv->str.empty();
-		if (ok) {
-			for (unsigned char c : sv->str) {
-				if (c < 0x20u || c == 0x7Fu)
-					ok = false;
-			}
-		}
-		if (!ok) {
-			return d.fail(sv->line, "'kv_swap_dir' must be a non-empty string without "
-			                        "control characters");
-		}
-		std::string dir = sv->str;
-		if (dir == "~" || dir.rfind("~/", 0u) == 0u) {
-			const char *home = std::getenv("HOME");
-			if (!home || home[0] == '\0') {
-				return d.fail(
-					sv->line,
-					"'kv_swap_dir' '" + shorten(dir) +
-						"': cannot expand '~' because $HOME is not set");
-			}
-			dir = std::string(home) + dir.substr(1u);
-		} else if (dir[0] != '/') {
-			if (config_dir.empty()) {
-				return d.fail(
-					sv->line,
-					"'kv_swap_dir' '" + shorten(dir) +
-						"' must be an absolute path or start with '~/'");
-			}
-			dir = normalize_lexical(config_dir + "/" + dir);
-		}
-		cfg.kv_swap_dir = std::move(dir);
-	}
+	if (int rc = parse_router_dir_key(d, t, "prefix_cache_dir", config_dir,
+	                                  cfg.prefix_cache_dir))
+		return rc;
+	if (int rc = parse_router_dir_key(d, t, "kv_swap_dir", config_dir, cfg.kv_swap_dir))
+		return rc;
+	if (int rc = parse_router_dir_key(d, t, "ui_dir", config_dir, cfg.ui_dir))
+		return rc;
+	if (int rc = get_bool(d, t, "no_ui", cfg.no_ui, present))
+		return rc;
 	return 0;
 }
 

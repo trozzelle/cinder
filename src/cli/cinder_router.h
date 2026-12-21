@@ -27,6 +27,7 @@
 #include "keep_awake.h"
 #include "log.h"
 #include "net_socket.h"
+#include "webui_static.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -63,6 +64,8 @@ struct RouterCliOverrides {
 	std::optional<std::string>  socket_path;
 	std::optional<std::string> calibration_path;
 	bool no_calibration = false;
+	std::optional<std::string> ui_dir;
+	std::optional<bool> no_ui;
 	bool                        no_discover_cache = false;
 	std::optional<bool> keep_awake; /* --keep-awake / --no-keep-awake */
 	bool                        allow_auto_pull   = false;
@@ -219,6 +222,7 @@ private:
 	std::condition_variable pull_cv_;
 	std::set<std::string>   pulling_models_;
 	RouterConfig       cfg_;
+	webui::StaticServeConfig webui_cfg_;
 
 	std::unique_ptr<DevicePoolManager> pool_;
 	std::unique_ptr<OllamaModelStore>  ollama_store_;
