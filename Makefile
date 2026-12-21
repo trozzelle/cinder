@@ -1,6 +1,7 @@
 CC ?= clang
 CXX ?= clang++
 CARGO ?= cargo
+NPM ?= npm
 MACOS_MIN_VERSION ?= 15.0
 MACOS_MIN_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
 MACOS_HEADERPAD_FLAG := -Wl,-headerpad_max_install_names
@@ -233,16 +234,16 @@ test-tui:
 	$(CARGO) test --locked --manifest-path tui/Cargo.toml
 
 webui:
-	npm --prefix web ci --no-audit --no-fund
-	npm --prefix web run build
+	$(NPM) --prefix web ci --no-audit --no-fund
+	$(NPM) --prefix web run build
 	rm -rf build/share/cinder/ui
 	mkdir -p build/share/cinder/ui
 	cp -R web/dist/. build/share/cinder/ui/
 
-test-webui:
-	npm --prefix web run typecheck
-	npm --prefix web run test
-	npm --prefix web run test:e2e
+test-webui: webui
+	$(NPM) --prefix web run typecheck
+	$(NPM) --prefix web run test
+	$(NPM) --prefix web run test:e2e
 test-cinder-cli: build/test_cinder_cli
 	./build/test_cinder_cli
 test-cinder-models-chat: build/test_cinder_models_chat

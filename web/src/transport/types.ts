@@ -242,6 +242,10 @@ export interface ModelEntry {
   tts?: boolean;
   parent?: string;
   lora?: string;
+  loras?: string[];
+  aliases?: string[];
+  profiles?: string[];
+  custom_from?: string;
   profile_of?: string;
   alias_of?: string;
 }
@@ -341,13 +345,31 @@ export interface ChatCompletionRequestPayload {
   seed?: number;
   logprobs?: boolean;
   top_logprobs?: number;
-  enable_thinking?: boolean;
-  thinking_budget_tokens?: number;
+  chat_template_kwargs?: { enable_thinking?: boolean };
+  thinking_token_budget?: number;
   adapters?: Array<{ name: string; scale?: number }>;
   response_format?:
     | { type: 'text' }
     | { type: 'json_object' }
     | { type: 'json_schema'; json_schema: { name: string; strict?: boolean; schema: Record<string, unknown> } };
+  grammar?: string;
+}
+
+export interface CompletionRequestPayload {
+  model: string;
+  prompt: string;
+  stream: boolean;
+  stream_options?: { include_usage: boolean };
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  min_p?: number;
+  repeat_penalty?: number;
+  max_tokens?: number;
+  seed?: number;
+  logprobs?: number;
+  stop?: string[];
+  adapters?: Array<{ name: string; scale?: number }>;
   grammar?: string;
 }
 
@@ -384,6 +406,14 @@ export interface CinderTransport {
     req: ChatCompletionRequestPayload,
     opts: {
       signal?: AbortSignal;
+      onDelta: (delta: SseDelta) => void;
+    }
+  ): Promise<SseStreamSummary>;
+  streamCompletion(
+    req: CompletionRequestPayload,
+    opts: {
+      signal?: AbortSignal;
+      initialInThink?: boolean;
       onDelta: (delta: SseDelta) => void;
     }
   ): Promise<SseStreamSummary>;

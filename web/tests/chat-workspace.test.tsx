@@ -12,10 +12,13 @@ import { ChatWorkspace } from '../src/workspaces/chat/ChatWorkspace';
 function makeChatTransport(opts: {
   vision?: boolean;
   audio?: boolean;
+  audioVlm?: boolean;
   streamImpl?: CinderTransport['streamChat'];
+  streamCompletionImpl?: CinderTransport['streamCompletion'];
 } = {}): CinderTransport {
   const vision = opts.vision ?? false;
   const audio = opts.audio ?? false;
+  const audioVlm = opts.audioVlm ?? audio;
   return {
     getStatus: vi.fn().mockResolvedValue({
       kind: 'server',
@@ -27,7 +30,7 @@ function makeChatTransport(opts: {
         vision,
         video: false,
         audio,
-        audio_vlm: audio,
+        audio_vlm: audioVlm,
         tts: false,
         status: {
           phase: 'ready',
@@ -177,6 +180,20 @@ function makeChatTransport(opts: {
           rawEvents: [{ id: 'chunk-1', reqModel: req.model }],
         };
       }),
+    streamCompletion:
+      opts.streamCompletionImpl ??
+      vi.fn(async (_req, { onDelta }) => {
+        onDelta({ content: ' continued.' });
+        return {
+          content: ' continued.',
+          reasoningContent: '',
+          toolCalls: [],
+          logprobs: [],
+          finishReason: 'stop',
+          totalMs: 40,
+          rawEvents: [],
+        };
+      }),
     loadModel: vi.fn(),
     unloadModel: vi.fn(),
     releaseMemory: vi.fn(),
@@ -267,6 +284,7 @@ describe('ChatWorkspace', () => {
 
     await waitFor(() => {
       expect(screen.getByText('2 / 2')).toBeInTheDocument();
+      expect(transport.streamCompletion).toHaveBeenCalledTimes(1);
     });
 
     act(() => {
@@ -303,12 +321,50 @@ describe('ChatWorkspace', () => {
     expect(lastReq.top_logprobs).toBe(5);
     expect(lastReq.response_format?.type).toBe('json_schema');
 
-    // Capability-enabled model unlocks attachments
-    const transportVision = makeChatTransport({ vision: true, audio: true });
+    // audio=true without audio_vlm=true must keep Attach disabled
+    const transportAsrOnly = makeChatTransport({ vision: false, audio: true, audioVlm: false });
     await act(async () => {
-      await useTelemetryStore.getState().pollOnce(transportVision);
+      await useTelemetryStore.getState().pollOnce(transportAsrOnly);
     });
-    rerender(<ChatWorkspace transport={transportVision} />);
+    rerender(<ChatWorkspace transport={transportAsrOnly} />);
+    expect(screen.getByRole('button', { name: /Attach/i })).toBeDisabled();
+
+    // audio_vlm=true unlocks attachments
+    const transportAudioVlm = makeChatTransport({ vision: false, audio: false, audioVlm: true });
+    await act(async () => {
+      await useTelemetryStore.getState().pollOnce(transportAudioVlm);
+    });
+    rerender(<ChatWorkspace transport={transportAudioVlm} />);
     expect(screen.getByRole('button', { name: /Attach/i })).not.toBeDisabled();
+  });
+
+  it('renders untagged single-line fenced code blocks with copy button and without nested <pre>', async () => {
+    const transport = makeChatTransport({
+      streamImpl: vi.fn(async (_req, { onDelta }) => {
+        const md = 'Before\n\n```\necho hello\n```\n\nInline `ok`';
+        onDelta({ content: md });
+        return {
+          content: md,
+          reasoningContent: '',
+          toolCalls: [],
+          logprobs: [],
+          finishReason: 'stop',
+          totalMs: 20,
+          rawEvents: [],
+        };
+      }),
+    });
+    await useTelemetryStore.getState().pollOnce(transport);
+
+    const { container } = render(<ChatWorkspace transport={transport} />);
+    const user = userEvent.setup();
+    await user.type(screen.getByPlaceholderText(/Message Cinder/i), 'Show code{enter}');
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Copy code/i })).toBeInTheDocument();
+    });
+    expect(screen.getByText('echo hello')).toBeInTheDocument();
+    expect(screen.getByText('ok').tagName).toBe('CODE');
+    expect(container.querySelectorAll('pre pre')).toHaveLength(0);
   });
 });

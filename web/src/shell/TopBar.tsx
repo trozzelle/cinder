@@ -24,9 +24,13 @@ const VIEW_MODES: ReadonlyArray<{ value: ChatViewMode; label: string }> = [
   { value: 'raw', label: 'Raw' },
 ];
 
+function isResidentState(state: string | undefined): boolean {
+  return state === 'ready' || state === 'idle' || state === 'active';
+}
+
 function stateTone(state: string | undefined): BadgeTone {
-  if (state === 'ready') return 'green';
-  if (state === 'loading') return 'amber';
+  if (isResidentState(state)) return 'green';
+  if (state === 'loading' || state === 'starting') return 'amber';
   if (state === 'error' || state === 'failed') return 'red';
   return 'neutral';
 }
@@ -49,25 +53,43 @@ export function TopBar({ transport }: TopBarProps) {
   const connectionState = useTelemetryStore((s) => s.connectionState);
   const setSelectedModelId = useTelemetryStore((s) => s.setSelectedModelId);
 
-  const activeSlot = routerModels?.find((m) => m.id === selectedModelId);
+  const selectedMeta = models.find((m) => m.id === selectedModelId);
+  const slotLookupId =
+    selectedMeta?.parent ?? selectedMeta?.profile_of ?? selectedMeta?.alias_of ?? selectedModelId;
+  const activeSlot = routerModels?.find((m) => m.id === slotLookupId);
   const activeState =
-    activeSlot?.state ?? (childStatus ? childStatus.status.phase : 'ready');
-  const activeMode = activeSlot?.mode ?? childStatus?.mode;
+    activeSlot?.state ?? selectedMeta?.state ?? (childStatus ? childStatus.status.phase : 'ready');
+  const activeMode = activeSlot?.mode ?? selectedMeta?.mode ?? childStatus?.mode;
 
-  const modelChoices =
-    routerModels && routerModels.length > 0
-      ? routerModels.map((m) => ({
-          id: m.id,
-          state: m.state,
-          mode: m.mode,
-          pinned: m.pinned,
-        }))
-      : models.map((m) => ({
-          id: m.id,
-          state: m.state ?? (m.loaded ? 'ready' : 'unloaded'),
-          mode: m.mode,
-          pinned: m.pinned ?? false,
-        }));
+  const modelChoices = (() => {
+    if (routerModels && routerModels.length > 0) {
+      const base = routerModels.map((m) => ({
+        id: m.id,
+        state: m.state,
+        mode: m.mode,
+        pinned: m.pinned,
+      }));
+      const seen = new Set(base.map((c) => c.id));
+      for (const m of models) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          base.push({
+            id: m.id,
+            state: m.state ?? (m.loaded ? 'ready' : 'unloaded'),
+            mode: m.mode,
+            pinned: m.pinned ?? false,
+          });
+        }
+      }
+      return base;
+    }
+    return models.map((m) => ({
+      id: m.id,
+      state: m.state ?? (m.loaded ? 'ready' : 'unloaded'),
+      mode: m.mode,
+      pinned: m.pinned ?? false,
+    }));
+  })();
 
   return (
     <header className="flex h-[44px] shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-3">
@@ -102,7 +124,7 @@ export function TopBar({ transport }: TopBarProps) {
               <span
                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                   connectionState === 'connected'
-                    ? activeState === 'ready'
+                    ? isResidentState(activeState)
                       ? 'bg-[var(--status-green)]'
                       : 'bg-[var(--status-amber)]'
                     : 'bg-[var(--status-red)]'

@@ -14,21 +14,27 @@ export interface LorasAndOverlaysPanelProps {
 }
 
 export function LorasAndOverlaysPanel({ transport }: LorasAndOverlaysPanelProps) {
+  const serverMode = useTelemetryStore((s) => s.serverMode);
   const loras = useTelemetryStore((s) => s.loras);
   const models = useTelemetryStore((s) => s.models);
   const pollOnce = useTelemetryStore((s) => s.pollOnce);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [overlayName, setOverlayName] = useState('');
-  const [baseModel, setBaseModel] = useState('');
+  const [baseModel, setBaseModel] = useState<string | null>(null);
   const [systemPrompt, setSystemPrompt] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState('');
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  const removableModels = models.filter((m) => !m.lora && !m.profile_of);
+  const effectiveBaseModel = baseModel ?? models[0]?.id ?? '';
+  const validDeleteTarget = removableModels.some((m) => m.id === deleteTarget) ? deleteTarget : '';
 
   async function handleCreateOverlay(e: FormEvent) {
     e.preventDefault();
     const name = overlayName.trim();
-    const from = (baseModel || models[0]?.id || '').trim();
+    const from = effectiveBaseModel.trim();
     if (!name || !from) return;
 
     setSubmitting(true);
@@ -50,12 +56,13 @@ export function LorasAndOverlaysPanel({ transport }: LorasAndOverlaysPanelProps)
   }
 
   async function confirmDelete() {
-    if (!deleteTarget) return;
+    if (!validDeleteTarget) return;
     setSubmitting(true);
     try {
-      const res = await transport.deleteOllamaModel(deleteTarget);
+      const res = await transport.deleteOllamaModel(validDeleteTarget);
       pushToast(res.summary, 'success');
-      setDeleteTarget(null);
+      setConfirmOpen(false);
+      setDeleteTarget('');
       await pollOnce(transport);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Failed to delete model', 'error');
@@ -67,7 +74,10 @@ export function LorasAndOverlaysPanel({ transport }: LorasAndOverlaysPanelProps)
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       {/* Runtime LoRAs */}
-      <Card title="Runtime LoRA Adapters" subtitle="/v1/loras">
+      <Card
+        title="Runtime LoRA Adapters"
+        subtitle={serverMode === 'router' ? 'Synthesized from /v1/models' : '/v1/loras'}
+      >
         {loras.length === 0 ? (
           <div className="text-[12px] text-[var(--text-muted)]">
             No runtime LoRA adapters loaded on the active model.
@@ -82,7 +92,9 @@ export function LorasAndOverlaysPanel({ transport }: LorasAndOverlaysPanelProps)
                 <div className="min-w-0">
                   <div className="truncate font-medium text-[var(--text-primary)]">{l.name}</div>
                   <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                    {l.format} · rank≤{l.rank_max} · {formatBytes(l.memory_bytes)}
+                    {l.format}
+                    {l.rank_max > 0 ? ` · rank≤${l.rank_max}` : ''}
+                    {l.memory_bytes > 0 ? ` · ${formatBytes(l.memory_bytes)}` : ''}
                   </div>
                 </div>
                 <Badge tone={l.draining ? 'amber' : l.default_active ? 'green' : 'neutral'}>
@@ -96,61 +108,89 @@ export function LorasAndOverlaysPanel({ transport }: LorasAndOverlaysPanelProps)
 
       {/* Ollama Custom Overlays */}
       <Card title="Custom Model Overlays" subtitle="POST /api/create & DELETE /api/delete">
-        <form onSubmit={(e) => void handleCreateOverlay(e)} className="space-y-2.5">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <input
-              type="text"
-              value={overlayName}
-              onChange={(e) => setOverlayName(e.target.value)}
-              placeholder="Overlay name (e.g. coder-strict)"
-              className="rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-            />
-            <input
-              type="text"
-              value={baseModel || models[0]?.id || ''}
-              onChange={(e) => setBaseModel(e.target.value)}
-              placeholder="Base model ID"
-              className="rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-            />
+        {serverMode !== 'router' ? (
+          <div className="text-[12px] text-[var(--text-muted)]">
+            Custom overlay creation and deletion require{' '}
+            <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+              cinder serve --router
+            </code>
+            .
           </div>
-          <input
-            type="text"
-            value={systemPrompt}
-            onChange={(e) => setSystemPrompt(e.target.value)}
-            placeholder="Optional system prompt override"
-            className="w-full rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-          />
-          <div className="flex items-center justify-between gap-2">
-            <Button
-              type="submit"
-              variant="secondary"
-              size="sm"
-              disabled={submitting || !overlayName.trim()}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Create Overlay</span>
-            </Button>
-            {models.length > 0 && (
+        ) : (
+          <form onSubmit={(e) => void handleCreateOverlay(e)} className="space-y-2.5">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                value={overlayName}
+                onChange={(e) => setOverlayName(e.target.value)}
+                placeholder="Overlay name (e.g. coder-strict)"
+                className="rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+              />
+              <input
+                type="text"
+                value={effectiveBaseModel}
+                onChange={(e) => setBaseModel(e.target.value)}
+                placeholder="Base model ID"
+                aria-label="Base model ID"
+                className="rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+              />
+            </div>
+            <input
+              type="text"
+              value={systemPrompt}
+              onChange={(e) => setSystemPrompt(e.target.value)}
+              placeholder="Optional system prompt override"
+              className="w-full rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => setDeleteTarget(models[0]!.id)}
+                type="submit"
+                variant="secondary"
+                size="sm"
+                disabled={submitting || !overlayName.trim() || !effectiveBaseModel.trim()}
               >
-                <Trash2 className="h-3 w-3 text-[var(--status-red)]" />
-                <span>Delete Selected</span>
+                <Plus className="h-3.5 w-3.5" />
+                <span>Create Overlay</span>
               </Button>
-            )}
-          </div>
-        </form>
+              {removableModels.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Select model or overlay to delete"
+                    value={validDeleteTarget}
+                    onChange={(e) => setDeleteTarget(e.target.value)}
+                    className="h-7 max-w-[190px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11.5px] text-[var(--text-primary)]"
+                  >
+                    <option value="">Select target to delete…</option>
+                    {removableModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.custom_from ? `${m.id} (overlay of ${m.custom_from})` : m.id}
+                      </option>
+                    ))}
+                  </select>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={!validDeleteTarget || submitting}
+                    onClick={() => setConfirmOpen(true)}
+                  >
+                    <Trash2 className="h-3 w-3 text-[var(--status-red)]" />
+                    <span>Delete</span>
+                  </Button>
+                </div>
+              )}
+            </div>
+          </form>
+        )}
       </Card>
 
       <ConfirmDialog
-        open={deleteTarget !== null}
+        open={confirmOpen && Boolean(validDeleteTarget)}
         onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
+          setConfirmOpen(open);
         }}
-        title={`Delete ${deleteTarget ?? ''}?`}
-        description="Removes a custom overlay or deletes cached model weights via DELETE /api/delete."
+        title={`Delete ${validDeleteTarget}?`}
+        description={`Removes ${validDeleteTarget} via DELETE /api/delete.`}
         confirmLabel="Delete"
         danger
         busy={submitting}

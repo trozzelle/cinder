@@ -37,8 +37,8 @@ function workspaceIcon(id: string) {
 }
 
 function slotTone(state: string): BadgeTone {
-  if (state === 'ready') return 'green';
-  if (state === 'loading') return 'amber';
+  if (state === 'ready' || state === 'idle' || state === 'active') return 'green';
+  if (state === 'loading' || state === 'starting') return 'amber';
   return 'neutral';
 }
 

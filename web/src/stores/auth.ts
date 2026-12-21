@@ -68,7 +68,10 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   requireAuth(error) {
+    writeSessionKey(null);
     set({
+      apiKey: null,
+      rememberSession: false,
       authRequired: true,
       authError: error ?? null,
     });
@@ -80,7 +83,6 @@ export const useAuthStore = create<AuthState>((set) => ({
       set({ authError: 'Enter an API key to unlock.' });
       return false;
     }
-    const prevKey = useAuthStore.getState().apiKey;
     set({ verifying: true, authError: null, apiKey: trimmed, rememberSession });
     const transport = transportOverride ?? getTransport();
     try {
@@ -103,7 +105,8 @@ export const useAuthStore = create<AuthState>((set) => ({
             ? err.message
             : 'Unable to verify API key';
       set({
-        apiKey: prevKey,
+        apiKey: null,
+        rememberSession: false,
         authRequired: true,
         authError: message,
         verifying: false,

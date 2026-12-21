@@ -523,6 +523,68 @@ export function startMockServer({ port = 0, apiKey = '' } = {}) {
       return;
     }
 
+    if (pathname === '/v1/completions' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+      const lastOpen = prompt.lastIndexOf('<think>');
+      const lastClose = prompt.lastIndexOf('</think>');
+      const insideThink = lastOpen >= 0 && lastOpen > lastClose;
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+
+      const writeChunk = (obj) => {
+        res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      };
+
+      if (insideThink) {
+        writeChunk({
+          id: 'cmpl-1',
+          object: 'text_completion',
+          choices: [
+            {
+              index: 0,
+              text: ' done thinking.</think>',
+              finish_reason: null,
+            },
+          ],
+        });
+      }
+
+      writeChunk({
+        id: 'cmpl-1',
+        object: 'text_completion',
+        choices: [
+          {
+            index: 0,
+            text: ' continued smoothly.',
+            logprobs: {
+              tokens: [' continued', ' smoothly.'],
+              token_logprobs: [-0.1, -0.05],
+              top_logprobs: [
+                { ' continued': -0.1, ' onwards': -1.5 },
+                { ' smoothly.': -0.05, ' cleanly.': -2.1 },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      });
+
+      writeChunk({
+        id: 'cmpl-1',
+        object: 'text_completion',
+        choices: [{ index: 0, text: '', finish_reason: 'stop' }],
+        usage: { prompt_tokens: 20, completion_tokens: 2, total_tokens: 22 },
+      });
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+
     if (pathname === '/v1/models/load' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const slot = modelStates.get(body.model);

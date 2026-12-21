@@ -13,6 +13,7 @@ import {
   type ChatContentPart,
   type ChatWireMessage,
   type CinderTransport,
+  type CompletionRequestPayload,
   type LogprobToken,
   type ToolCall,
 } from '../transport/types';
@@ -88,7 +89,7 @@ function buildWireMessages(
         } else if (att.kind === 'audio') {
           const comma = att.dataUrl.indexOf(',');
           const b64 = comma >= 0 ? att.dataUrl.slice(comma + 1) : att.dataUrl;
-          const fmt = att.mimeType.includes('wav') ? 'wav' : 'mp3';
+          const fmt = resolveAudioFormat(att.mimeType, att.name);
           parts.push({ type: 'input_audio', input_audio: { data: b64, format: fmt } });
         } else {
           parts.push({
@@ -158,7 +159,14 @@ export interface ChatState {
     nodeId: string,
     tokenIndex: number,
     altToken: string
-  ) => { prefix: string; parentId: string | null; newNodeId: string };
+  ) => {
+    prefix: string;
+    content: string;
+    reasoningContent: string;
+    inThink: boolean;
+    parentId: string | null;
+    newNodeId: string;
+  };
   forkAndContinueTokenAlternative: (
     threadId: string,
     nodeId: string,
@@ -206,6 +214,93 @@ function savePrefsPatch(systemPrompt: string, sampler: SamplerSettings): void {
   });
 }
 
+export function resolveAudioFormat(
+  mimeType: string,
+  filename: string
+): 'wav' | 'mp3' | 'flac' | 'm4a' | 'ogg' {
+  const lowerMime = mimeType.toLowerCase();
+  const lowerName = filename.toLowerCase();
+  if (lowerMime.includes('wav') || lowerName.endsWith('.wav')) return 'wav';
+  if (lowerMime.includes('flac') || lowerName.endsWith('.flac')) return 'flac';
+  if (
+    lowerMime.includes('mp4') ||
+    lowerMime.includes('m4a') ||
+    lowerMime.includes('aac') ||
+    lowerName.endsWith('.m4a')
+  ) {
+    return 'm4a';
+  }
+  if (lowerMime.includes('ogg') || lowerMime.includes('opus') || lowerName.endsWith('.ogg')) {
+    return 'ogg';
+  }
+  return 'mp3';
+}
+
+export function splitThinkPrefix(raw: string): {
+  reasoningContent: string;
+  content: string;
+  inThink: boolean;
+} {
+  const OPEN_TAG = '<think>';
+  const CLOSE_TAG = '</think>';
+  let input = raw;
+  let inThink = false;
+  let reasoningContent = '';
+  let content = '';
+
+  while (input.length > 0) {
+    if (!inThink) {
+      const idx = input.indexOf(OPEN_TAG);
+      if (idx >= 0) {
+        content += input.slice(0, idx);
+        input = input.slice(idx + OPEN_TAG.length);
+        inThink = true;
+      } else {
+        content += input;
+        input = '';
+      }
+    } else {
+      const idx = input.indexOf(CLOSE_TAG);
+      if (idx >= 0) {
+        reasoningContent += input.slice(0, idx);
+        input = input.slice(idx + CLOSE_TAG.length);
+        inThink = false;
+      } else {
+        reasoningContent += input;
+        input = '';
+      }
+    }
+  }
+
+  return { reasoningContent, content, inThink };
+}
+
+export function buildContinuationPrompt(
+  ancestorNodes: MessageNode[],
+  rawForkPrefix: string,
+  systemPrompt = ''
+): string {
+  const lines: string[] = [];
+  const sys = systemPrompt.trim();
+  if (sys) {
+    lines.push(`System: ${sys}`);
+  }
+  for (const node of ancestorNodes) {
+    if (node.role === 'system') {
+      if (node.content.trim()) lines.push(`System: ${node.content}`);
+    } else if (node.role === 'user') {
+      lines.push(`User: ${node.content}`);
+    } else {
+      const body = node.reasoningContent
+        ? `<think>${node.reasoningContent}</think>${node.content}`
+        : node.content;
+      lines.push(`Assistant: ${body}`);
+    }
+  }
+  lines.push(`Assistant: ${rawForkPrefix}`);
+  return lines.join('\n');
+}
+
 function buildPayload(
   modelId: string,
   wireMessages: ChatWireMessage[],
@@ -223,8 +318,8 @@ function buildPayload(
     min_p: sampler.minP,
     repeat_penalty: sampler.repeatPenalty,
     max_tokens: sampler.maxTokens,
-    enable_thinking: sampler.thinkingEnabled,
-    thinking_budget_tokens: sampler.thinkingEnabled ? sampler.thinkingBudgetTokens : 0,
+    chat_template_kwargs: { enable_thinking: sampler.thinkingEnabled },
+    thinking_token_budget: sampler.thinkingEnabled ? sampler.thinkingBudgetTokens : 0,
     logprobs: sampler.logprobsEnabled,
     top_logprobs: sampler.logprobsEnabled ? sampler.topLogprobs : undefined,
   };
@@ -254,27 +349,68 @@ function buildPayload(
   return { payload };
 }
 
+function buildCompletionPayload(
+  modelId: string,
+  prompt: string,
+  sampler: SamplerSettings
+): { payload: CompletionRequestPayload; error?: string } {
+  const payload: CompletionRequestPayload = {
+    model: modelId,
+    prompt,
+    stream: true,
+    stream_options: { include_usage: true },
+    temperature: sampler.temperature,
+    top_p: sampler.topP,
+    top_k: sampler.topK,
+    min_p: sampler.minP,
+    repeat_penalty: sampler.repeatPenalty,
+    max_tokens: sampler.maxTokens,
+    logprobs: Math.max(1, sampler.topLogprobs || 5),
+    stop: ['\nUser:', '\nAssistant:'],
+  };
+  if (sampler.seed !== null && Number.isFinite(sampler.seed)) {
+    payload.seed = sampler.seed;
+  }
+  if (sampler.selectedLora) {
+    payload.adapters = [{ name: sampler.selectedLora, scale: 1.0 }];
+  }
+  if (sampler.structuredMode === 'gbnf') {
+    if (!sampler.gbnfText.trim()) {
+      return { payload, error: 'GBNF grammar cannot be empty' };
+    }
+    payload.grammar = sampler.gbnfText;
+  }
+  return { payload };
+}
+
 export const useChatStore = create<ChatState>((set, get) => {
-  async function runCompletionOnAssistantNode(
+  async function runStreamOnAssistantNode(
     threadId: string,
     assistantNodeId: string,
-    wireMessages: ChatWireMessage[],
+    requestSpec:
+      | { kind: 'chat'; wireMessages: ChatWireMessage[] }
+      | { kind: 'completion'; prompt: string; initialInThink: boolean },
     modelId: string,
-    seedPrefix: string,
+    seed: { content: string; reasoningContent: string },
     transportOverride?: CinderTransport
   ): Promise<void> {
     const transport = transportOverride ?? getTransport();
     const { systemPrompt, sampler } = get();
-    const built = buildPayload(modelId, wireMessages, systemPrompt, sampler);
+    const built =
+      requestSpec.kind === 'chat'
+        ? buildPayload(modelId, requestSpec.wireMessages, systemPrompt, sampler)
+        : buildCompletionPayload(modelId, requestSpec.prompt, sampler);
     if (built.error) {
       useUiStore.getState().pushToast(built.error, 'error');
       return;
     }
 
     const abortController = new AbortController();
-    let bufContent = seedPrefix;
-    let bufReasoning = '';
-    const bufLogprobs: LogprobToken[] = [];
+    let bufContent = seed.content;
+    let bufReasoning = seed.reasoningContent;
+    const seededLogprobs =
+      get().threads.find((t) => t.id === threadId)?.nodes[assistantNodeId]?.logprobs ?? [];
+    const bufLogprobs: LogprobToken[] = [...seededLogprobs];
     const bufTools = new Map<number, ToolCall>();
     let rafId: number | null = null;
 
@@ -284,6 +420,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         .sort(([a], [b]) => a - b)
         .map(([, v]) => v);
       set((s) => {
+        const isCurrent = s.abortController === abortController;
         const nextThreads = s.threads.map((t) => {
           if (t.id !== threadId) return t;
           const prevNode = t.nodes[assistantNodeId];
@@ -303,6 +440,9 @@ export const useChatStore = create<ChatState>((set, get) => {
             },
           };
         });
+        if (!isCurrent) {
+          return { threads: nextThreads };
+        }
         return {
           threads: nextThreads,
           streaming: {
@@ -334,49 +474,60 @@ export const useChatStore = create<ChatState>((set, get) => {
         active: true,
         threadId,
         nodeId: assistantNodeId,
-        content: seedPrefix,
-        reasoningContent: '',
+        content: seed.content,
+        reasoningContent: seed.reasoningContent,
         toolCalls: [],
-        logprobs: [],
+        logprobs: [...seededLogprobs],
       },
     });
 
+    const onDelta = (delta: import('../transport/types').SseDelta) => {
+      if (delta.content) bufContent += delta.content;
+      if (delta.reasoningContent) bufReasoning += delta.reasoningContent;
+      if (delta.logprobs) bufLogprobs.push(...delta.logprobs);
+      if (delta.toolCalls) {
+        for (const tc of delta.toolCalls) {
+          const cur = bufTools.get(tc.index) ?? {
+            id: tc.id ?? `call_${tc.index}`,
+            type: 'function' as const,
+            function: { name: '', arguments: '' },
+          };
+          if (tc.id) cur.id = tc.id;
+          if (tc.name) cur.function.name += tc.name;
+          if (tc.argumentsChunk) cur.function.arguments += tc.argumentsChunk;
+          bufTools.set(tc.index, cur);
+        }
+      }
+      scheduleFlush();
+    };
+
     try {
-      const summary = await transport.streamChat(built.payload, {
-        signal: abortController.signal,
-        onDelta(delta) {
-          if (delta.content) bufContent += delta.content;
-          if (delta.reasoningContent) bufReasoning += delta.reasoningContent;
-          if (delta.logprobs) bufLogprobs.push(...delta.logprobs);
-          if (delta.toolCalls) {
-            for (const tc of delta.toolCalls) {
-              const cur = bufTools.get(tc.index) ?? {
-                id: tc.id ?? `call_${tc.index}`,
-                type: 'function' as const,
-                function: { name: '', arguments: '' },
-              };
-              if (tc.id) cur.id = tc.id;
-              if (tc.name) cur.function.name += tc.name;
-              if (tc.argumentsChunk) cur.function.arguments += tc.argumentsChunk;
-              bufTools.set(tc.index, cur);
-            }
-          }
-          scheduleFlush();
-        },
-      });
+      const summary =
+        requestSpec.kind === 'chat'
+          ? await transport.streamChat(built.payload as ChatCompletionRequestPayload, {
+              signal: abortController.signal,
+              onDelta,
+            })
+          : await transport.streamCompletion(built.payload as CompletionRequestPayload, {
+              signal: abortController.signal,
+              initialInThink: requestSpec.initialInThink,
+              onDelta,
+            });
 
       if (rafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId);
         rafId = null;
       }
 
-      const finalContent = seedPrefix + summary.content;
-      const finalReasoning = summary.reasoningContent;
+      const finalContent = seed.content + summary.content;
+      const finalReasoning = seed.reasoningContent + summary.reasoningContent;
       const finalTools = summary.toolCalls;
       const finalLogprobs =
         summary.logprobs.length > 0
-          ? [...(get().threads.find((t) => t.id === threadId)?.nodes[assistantNodeId]?.logprobs ?? []), ...summary.logprobs]
-          : get().threads.find((t) => t.id === threadId)?.nodes[assistantNodeId]?.logprobs;
+          ? [...seededLogprobs, ...summary.logprobs]
+          : seededLogprobs.length > 0
+            ? seededLogprobs
+            : undefined;
       const completionTokens = summary.usage?.completion_tokens ?? finalLogprobs?.length ?? 0;
       const tokPerSec =
         summary.totalMs > 0 && completionTokens > 0
@@ -384,8 +535,9 @@ export const useChatStore = create<ChatState>((set, get) => {
           : undefined;
 
       set((s) => ({
-        abortController: null,
-        streaming: emptyStreaming(),
+        ...(s.abortController === abortController
+          ? { abortController: null, streaming: emptyStreaming() }
+          : {}),
         threads: s.threads.map((t) => {
           if (t.id !== threadId) return t;
           const prevNode = t.nodes[assistantNodeId];
@@ -433,27 +585,14 @@ export const useChatStore = create<ChatState>((set, get) => {
       } else if (!aborted) {
         const msg = err instanceof Error ? err.message : 'Streaming failed';
         useUiStore.getState().pushToast(msg, 'error');
-        set((s) => ({
-          threads: s.threads.map((t) => {
-            if (t.id !== threadId) return t;
-            const prevNode = t.nodes[assistantNodeId];
-            if (!prevNode) return t;
-            return {
-              ...t,
-              nodes: {
-                ...t.nodes,
-                [assistantNodeId]: {
-                  ...prevNode,
-                  content: bufContent || `[Error: ${msg}]`,
-                  reasoningContent: bufReasoning,
-                },
-              },
-            };
-          }),
-        }));
+        if (bufContent === '') {
+          bufContent = `[Error: ${msg}]`;
+        }
       }
       flushStreamingToState();
-      set({ abortController: null, streaming: emptyStreaming() });
+      if (get().abortController === abortController) {
+        set({ abortController: null, streaming: emptyStreaming() });
+      }
       const finalThread = get().threads.find((t) => t.id === threadId);
       if (finalThread) void storageRef().saveThread(finalThread);
     }
@@ -509,6 +648,10 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     async deleteThread(threadId) {
+      if (get().streaming.threadId === threadId && get().abortController) {
+        get().abortController?.abort();
+        set({ abortController: null, streaming: emptyStreaming() });
+      }
       await storageRef().deleteThread(threadId);
       set((s) => {
         const remaining = s.threads.filter((t) => t.id !== threadId);
@@ -633,7 +776,8 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
       const lpPrefix = node.logprobs ? node.logprobs.slice(0, Math.max(0, tokenIndex)) : [];
       const prefixText = lpPrefix.map((t) => t.token).join('');
-      const seededContent = prefixText + altToken;
+      const rawPrefix = prefixText + altToken;
+      const split = splitThinkPrefix(rawPrefix);
       const altCandidate = node.logprobs?.[tokenIndex]?.top_logprobs.find(
         (t) => t.token === altToken
       );
@@ -648,12 +792,16 @@ export const useChatStore = create<ChatState>((set, get) => {
       const created = get().appendMessage(threadId, {
         parentId: node.parentId,
         role: 'assistant',
-        content: seededContent,
+        content: split.content,
+        reasoningContent: split.reasoningContent,
         logprobs: seededLogprobs,
         modelId: node.modelId,
       });
       return {
-        prefix: seededContent,
+        prefix: rawPrefix,
+        content: split.content,
+        reasoningContent: split.reasoningContent,
+        inThink: split.inThink,
         parentId: node.parentId,
         newNodeId: created.id,
       };
@@ -666,19 +814,24 @@ export const useChatStore = create<ChatState>((set, get) => {
       altToken,
       transportOverride
     ) {
+      const existingThread = get().threads.find((t) => t.id === threadId);
+      if (!existingThread?.nodes[nodeId]) return;
+      get().abortController?.abort();
+
       const fork = get().forkFromTokenAlternative(threadId, nodeId, tokenIndex, altToken);
       const thread = get().threads.find((t) => t.id === threadId);
       if (!thread) return;
       const path = getThreadActivePath(thread);
+      const ancestorNodes = path.slice(0, -1);
       const modelId =
         useTelemetryStore.getState().selectedModelId ?? thread.modelId ?? 'default';
-      const wireMessages = buildWireMessages(path, get().systemPrompt);
-      await runCompletionOnAssistantNode(
+      const prompt = buildContinuationPrompt(ancestorNodes, fork.prefix, get().systemPrompt);
+      await runStreamOnAssistantNode(
         threadId,
         fork.newNodeId,
-        wireMessages,
+        { kind: 'completion', prompt, initialInThink: fork.inThink },
         modelId,
-        fork.prefix,
+        { content: fork.content, reasoningContent: fork.reasoningContent },
         transportOverride
       );
     },
@@ -686,6 +839,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     async sendPrompt(content, attachments = [], transportOverride) {
       const trimmed = content.trim();
       if (!trimmed && attachments.length === 0) return;
+
+      get().abortController?.abort();
 
       const modelId =
         useTelemetryStore.getState().selectedModelId ?? 'default';
@@ -716,12 +871,12 @@ export const useChatStore = create<ChatState>((set, get) => {
         modelId,
       });
 
-      await runCompletionOnAssistantNode(
+      await runStreamOnAssistantNode(
         threadId,
         assistantNode.id,
-        wireMessages,
+        { kind: 'chat', wireMessages },
         modelId,
-        '',
+        { content: '', reasoningContent: '' },
         transportOverride
       );
     },
@@ -730,6 +885,8 @@ export const useChatStore = create<ChatState>((set, get) => {
       const thread = get().threads.find((t) => t.id === threadId);
       const target = thread?.nodes[assistantNodeId];
       if (!thread || !target) return;
+
+      get().abortController?.abort();
 
       const modelId =
         useTelemetryStore.getState().selectedModelId ?? thread.modelId ?? 'default';
@@ -752,12 +909,12 @@ export const useChatStore = create<ChatState>((set, get) => {
         modelId,
       });
       const wireMessages = buildWireMessages(history, get().systemPrompt);
-      await runCompletionOnAssistantNode(
+      await runStreamOnAssistantNode(
         threadId,
         newAssistant.id,
-        wireMessages,
+        { kind: 'chat', wireMessages },
         modelId,
-        '',
+        { content: '', reasoningContent: '' },
         transportOverride
       );
     },

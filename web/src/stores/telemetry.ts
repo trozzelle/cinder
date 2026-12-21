@@ -28,6 +28,42 @@ function pushRing(buf: number[], value: number): number[] {
   return next;
 }
 
+function synthesizeRouterLoras(modelsRes: ModelEntry[], targetId: string | null): LoraInfo[] {
+  if (!targetId) return [];
+  const seen = new Set<string>();
+  const names: string[] = [];
+
+  for (const m of modelsRes) {
+    if (m.parent === targetId && m.lora && !seen.has(m.lora)) {
+      seen.add(m.lora);
+      names.push(m.lora);
+    }
+  }
+
+  const baseModel = modelsRes.find((m) => m.id === targetId);
+  if (Array.isArray(baseModel?.loras)) {
+    for (const name of baseModel.loras) {
+      if (typeof name === 'string' && name && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+  }
+
+  return names.map((name, idx) => ({
+    id: idx + 1,
+    name,
+    path: '',
+    format: 'router',
+    default_scale: 1.0,
+    default_active: false,
+    rank_max: 0,
+    target_count: 0,
+    memory_bytes: 0,
+    draining: false,
+  }));
+}
+
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'auth_required';
 
 export interface TelemetryState {
@@ -59,7 +95,7 @@ export interface TelemetryState {
 }
 
 let rateTracker = new RateTracker();
-let pollInFlight = false;
+let activePollPromise: Promise<void> | null = null;
 
 export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   connectionState: 'connecting',
@@ -82,35 +118,50 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   lastUpdatedAt: null,
   lastError: null,
 
-  async pollOnce(transportOverride) {
-    if (pollInFlight) return;
-    pollInFlight = true;
+  pollOnce(transportOverride) {
+    if (activePollPromise) return activePollPromise;
     const transport = transportOverride ?? getTransport();
-    try {
-      const parsed = await transport.getStatus();
+    const run = (async () => {
+      try {
+        const parsed = await transport.getStatus();
       const modelsRes = await transport.getModels().catch(() => get().models);
       const nowMs = Date.now();
 
       if (parsed.kind === 'router') {
         const router = parsed.router;
         const prevSelected = get().selectedModelId;
-        const hasPrev = prevSelected && router.models.some((m) => m.id === prevSelected);
+        const hasPrev = Boolean(
+          prevSelected &&
+            (router.models.some((m) => m.id === prevSelected) ||
+              modelsRes.some((m) => m.id === prevSelected))
+        );
         const firstReady = router.models.find((m) => m.state === 'ready')?.id;
-        const targetId = hasPrev ? prevSelected : (firstReady ?? router.models[0]?.id ?? null);
-        const targetSlot = targetId ? router.models.find((m) => m.id === targetId) : undefined;
+        const selectedId = hasPrev
+          ? prevSelected!
+          : (firstReady ?? router.models[0]?.id ?? null);
+        const selectedEntry = selectedId
+          ? modelsRes.find((m) => m.id === selectedId)
+          : undefined;
+        const slotId =
+          selectedId && router.models.some((m) => m.id === selectedId)
+            ? selectedId
+            : (selectedEntry?.parent ??
+              selectedEntry?.profile_of ??
+              selectedEntry?.alias_of ??
+              selectedId);
+        const targetSlot = slotId ? router.models.find((m) => m.id === slotId) : undefined;
         const isReady = targetSlot?.state === 'ready';
 
         let childStatus: ServerStatus | null = isReady ? get().childStatus : null;
         let childSlots: SlotInfo[] = isReady ? get().childSlots : [];
-        let loras: LoraInfo[] = isReady ? get().loras : [];
+        const loras = synthesizeRouterLoras(modelsRes, slotId);
         let metricsText = '';
 
-        if (isReady && targetId) {
-          const [csRes, mRes, slRes, lrRes] = await Promise.allSettled([
-            transport.getModelStatus(targetId),
-            transport.getMetrics(targetId),
-            transport.getSlots(targetId),
-            transport.getLoras(targetId),
+        if (isReady && slotId) {
+          const [csRes, mRes, slRes] = await Promise.allSettled([
+            transport.getModelStatus(slotId),
+            transport.getMetrics(slotId),
+            transport.getSlots(slotId),
           ]);
           if (csRes.status === 'fulfilled') {
             childStatus = csRes.value;
@@ -121,14 +172,13 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           }
           if (mRes.status === 'fulfilled') metricsText = mRes.value;
           if (slRes.status === 'fulfilled') childSlots = slRes.value;
-          if (lrRes.status === 'fulfilled') loras = lrRes.value;
         } else {
           metricsText = await transport.getMetrics().catch(() => '');
         }
 
         const parsedProm = metricsText ? parsePrometheusMetrics(metricsText) : null;
         const rates = parsedProm
-          ? rateTracker.sample(nowMs, parsedProm, targetId ?? 'router')
+          ? rateTracker.sample(nowMs, parsedProm, slotId ?? 'router')
           : { decodeTokS: 0, promptTokS: 0, specAcceptPct: null };
 
         const hw = router.hardware;
@@ -141,7 +191,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           connectionState: 'connected',
           serverMode: 'router',
           routerStatus: router,
-          selectedModelId: targetId,
+          selectedModelId: selectedId,
           childStatus,
           childSlots,
           models: modelsRes,
@@ -174,6 +224,45 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           ? rateTracker.sample(nowMs, parsedProm, srv.model_id)
           : { decodeTokS: 0, promptTokS: 0, specAcceptPct: null };
 
+        const isLoaded =
+          srv.status.phase === 'idle' ||
+          srv.status.phase === 'active' ||
+          srv.status.phase === 'ready';
+        const normalizedModels: ModelEntry[] =
+          modelsRes.length > 0
+            ? modelsRes.map((m) => ({
+                ...m,
+                loaded: isLoaded,
+                state: srv.status.phase,
+                mode: m.mode ?? srv.mode,
+                vision: m.vision ?? srv.vision,
+                video: m.video ?? srv.video,
+                audio: m.audio ?? srv.audio,
+                audio_vlm: m.audio_vlm ?? srv.audio_vlm,
+                tts: m.tts ?? srv.tts,
+              }))
+            : [
+                {
+                  id: srv.model_id,
+                  object: 'model',
+                  owned_by: 'cinder',
+                  loaded: isLoaded,
+                  state: srv.status.phase,
+                  mode: srv.mode,
+                  vision: srv.vision,
+                  video: srv.video,
+                  audio: srv.audio,
+                  audio_vlm: srv.audio_vlm,
+                  tts: srv.tts,
+                },
+              ];
+
+        const prevSelected = get().selectedModelId;
+        const hasPrev = Boolean(
+          prevSelected && normalizedModels.some((m) => m.id === prevSelected)
+        );
+        const nextSelectedId = hasPrev ? prevSelected! : srv.model_id;
+
         const hw = srv.hardware;
         const umaPct =
           hw?.uma_total_bytes && hw.uma_total_bytes > 0 && hw.uma_used_bytes != null
@@ -186,27 +275,10 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           connectionState: 'connected',
           serverMode: 'single',
           routerStatus: null,
-          selectedModelId: srv.model_id,
+          selectedModelId: nextSelectedId,
           childStatus: srv,
           childSlots,
-          models:
-            modelsRes.length > 0
-              ? modelsRes
-              : [
-                  {
-                    id: srv.model_id,
-                    object: 'model',
-                    owned_by: 'cinder',
-                    loaded: true,
-                    state: srv.status.phase,
-                    mode: srv.mode,
-                    vision: srv.vision,
-                    video: srv.video,
-                    audio: srv.audio,
-                    audio_vlm: srv.audio_vlm,
-                    tts: srv.tts,
-                  },
-                ],
+          models: normalizedModels,
           loras,
           promMetrics: parsedProm,
           rates,
@@ -234,8 +306,11 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         }));
       }
     } finally {
-      pollInFlight = false;
+      activePollPromise = null;
     }
+    })();
+    activePollPromise = run;
+    return run;
   },
 
   startPolling(transportOverride) {
@@ -268,6 +343,10 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       if (stopped) return;
       if (typeof document !== 'undefined' && document.hidden) {
         set({ paused: true });
+        return;
+      }
+      if (useAuthStore.getState().authRequired) {
+        scheduleNext();
         return;
       }
       await get().pollOnce(transportOverride);
@@ -320,7 +399,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 
   reset() {
     rateTracker = new RateTracker();
-    pollInFlight = false;
+    activePollPromise = null;
     set({
       connectionState: 'connecting',
       serverMode: 'single',

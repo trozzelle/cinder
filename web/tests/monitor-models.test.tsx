@@ -3,10 +3,13 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FabricTopology } from '../src/shell/FabricTopology';
 import { createBrowserStorageAdapter } from '../src/storage/browser';
+import { SparklineCanvas } from '../src/design-system/SparklineCanvas';
 import { useAuthStore } from '../src/stores/auth';
+import { usePullStore } from '../src/stores/pull';
 import { useTelemetryStore } from '../src/stores/telemetry';
 import { useUiStore } from '../src/stores/ui';
 import { ModelBusyError, type CinderTransport } from '../src/transport/types';
+import { LorasAndOverlaysPanel } from '../src/workspaces/models/LorasAndOverlaysPanel';
 import { ModelsWorkspace } from '../src/workspaces/models/ModelsWorkspace';
 import { MonitorWorkspace } from '../src/workspaces/monitor/MonitorWorkspace';
 
@@ -205,6 +208,7 @@ function makeRouterTransport(opts: {
     ]),
     getLoras: vi.fn().mockResolvedValue([]),
     streamChat: vi.fn(),
+    streamCompletion: vi.fn(),
     loadModel: vi.fn().mockResolvedValue({ status: 'loaded', summary: 'Loaded gemma3-12b' }),
     unloadModel: vi.fn(async (model: string, force?: boolean) => {
       unloadCalls += 1;
@@ -251,11 +255,85 @@ describe('MonitorWorkspace & FabricTopology', () => {
     expect(screen.getByText(/Metal 4 Single-Node/i)).toBeInTheDocument();
     expect(screen.queryByText(/AMD Radeon AI PRO R9700/i)).not.toBeInTheDocument();
   });
+
+  it('renders SingleHip, SingleMetal, Cpu, and dual-GPU split_layer===0 topology labels accurately', async () => {
+    const baseTransport = makeRouterTransport({ hipAvailable: true });
+    await useTelemetryStore.getState().pollOnce(baseTransport);
+
+    // SingleHip: split_layer=0, first_gpu='hip', second_gpu='hip'
+    act(() => {
+      useTelemetryStore.setState((s) => ({
+        childStatus: s.childStatus
+          ? {
+              ...s.childStatus,
+              mode: 'hip',
+              placement: { split_layer: 0, n_layers: 40, first_gpu: 'hip', second_gpu: 'hip' },
+            }
+          : null,
+      }));
+    });
+    const { rerender } = render(<FabricTopology />);
+    expect(screen.getByText('Idle')).toBeInTheDocument();
+    expect(screen.getByText('L0..L39')).toBeInTheDocument();
+
+    // Dual-GPU expert-split: split_layer=0, first_gpu='metal', second_gpu='hip'
+    act(() => {
+      useTelemetryStore.setState((s) => ({
+        childStatus: s.childStatus
+          ? {
+              ...s.childStatus,
+              mode: 'expert-split',
+              placement: { split_layer: 0, n_layers: 40, first_gpu: 'metal', second_gpu: 'hip' },
+            }
+          : null,
+      }));
+    });
+    rerender(<FabricTopology />);
+    expect(screen.getByText('Shared / Cold (40L)')).toBeInTheDocument();
+    expect(screen.getByText('Hot Experts (40L)')).toBeInTheDocument();
+    expect(screen.queryByText('Idle')).not.toBeInTheDocument();
+
+    // Cpu: split_layer=0, first_gpu='cpu', second_gpu='cpu'
+    act(() => {
+      useTelemetryStore.setState((s) => ({
+        childStatus: s.childStatus
+          ? {
+              ...s.childStatus,
+              mode: 'cpu',
+              placement: { split_layer: 0, n_layers: 40, first_gpu: 'cpu', second_gpu: 'cpu' },
+            }
+          : null,
+      }));
+    });
+    rerender(<FabricTopology />);
+    expect(screen.getByText('CPU')).toBeInTheDocument();
+    expect(screen.getByText('Idle')).toBeInTheDocument();
+  });
+
+  it('observes and disconnects ResizeObserver in SparklineCanvas', () => {
+    const observeSpy = vi.fn();
+    const disconnectSpy = vi.fn();
+    class MockResizeObserver {
+      observe = observeSpy;
+      unobserve = vi.fn();
+      disconnect = disconnectSpy;
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver);
+    try {
+      const { unmount } = render(<SparklineCanvas values={[1, 2, 3]} label="Decode" />);
+      expect(observeSpy).toHaveBeenCalledTimes(1);
+      unmount();
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('ModelsWorkspace', () => {
   beforeEach(() => {
     useAuthStore.getState().reset();
+    usePullStore.getState().reset();
     useTelemetryStore.getState().reset();
     useUiStore.getState().reset(createBrowserStorageAdapter());
   });
@@ -301,6 +379,89 @@ describe('ModelsWorkspace', () => {
         expect.any(Object)
       );
       expect(screen.getByText(/100%/i)).toBeInTheDocument();
+    });
+  });
+
+  it('gates router-only controls in single-server mode while keeping Release Idle and /v1/loras', async () => {
+    const transport: CinderTransport = {
+      ...makeRouterTransport(),
+      getStatus: vi.fn().mockResolvedValue({
+        kind: 'server',
+        server: {
+          model_id: 'qwen3-32b',
+          registration: 'single',
+          mode: 'metal',
+          zero_copy: true,
+          vision: false,
+          video: false,
+          audio: false,
+          audio_vlm: false,
+          tts: false,
+          status: {
+            phase: 'idle',
+            active_requests: 0,
+            queued_requests: 0,
+            keep_awake_active: false,
+            watchdog_enabled: false,
+            watchdog_timeout_sec: 30,
+            watchdog_tripped: false,
+            watchdog_trips_total: 0,
+            watchdog_stall_ms: 0,
+            watchdog_op: '',
+          },
+          prefix_cache: { entries: 0, bytes: 0, hits: 0, misses: 0, saved_tokens: 0, disk_enabled: false, disk_entries: 0, disk_bytes: 0, disk_hits: 0, disk_writes: 0, disk_bytes_written: 0, disk_evictions: 0 },
+          batch: { batch_size: 1, max_batch_size: 4, decoding_slots: 0, prefilling_slots: 0, spec_mode_active: false },
+          kv_pool: { block_size: 16, total_blocks: 100, initial_blocks: 100, max_blocks: 100, grow_count: 0, used_blocks: 10, warm_blocks: 0, free_blocks: 90, shared_block_hits: 0, block_evictions: 0, preemptions: 0, kv_type_k: 'q8_0', kv_type_v: 'q8_0', state_format: 'paged', cached_state_format: 'paged' },
+          kv_swap: { disk_enabled: false, ram_entries: 0, ram_bytes: 0, disk_entries: 0, disk_bytes: 0, disk_spills: 0, disk_restores: 0, disk_bytes_written: 0, disk_bytes_read: 0, prefetch_hits: 0, errors: 0 },
+          moe_cache: { enabled: false, cold_tier: 'cpu', slots_per_layer: 0, total_experts: 0, n_cached_layers: 0, cache_vram_bytes: 0, hits: 0, misses: 0, hit_rate: 0, evictions: 0, cpu_cold_evals: 0, stream_bytes: 0, waves_total: 0 },
+        },
+      }),
+      getModels: vi.fn().mockResolvedValue([{ id: 'qwen3-32b', object: 'model', owned_by: 'cinder' }]),
+      getLoras: vi.fn().mockResolvedValue([
+        { id: 1, name: 'coder-lora', path: '/tmp/c.safetensors', format: 'peft', default_scale: 1, default_active: false, rank_max: 8, target_count: 4, memory_bytes: 1024, draining: false },
+      ]),
+    };
+    await useTelemetryStore.getState().pollOnce(transport);
+
+    render(<ModelsWorkspace transport={transport} />);
+    expect(screen.getByTestId('single-server-models-notice')).toHaveTextContent(/cinder serve --router/i);
+    expect(screen.queryByPlaceholderText(/org\/model/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Reload Config/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Unload /i })).not.toBeInTheDocument();
+    expect(screen.getByText('coder-lora')).toBeInTheDocument();
+    expect(screen.getByText('idle')).toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /Release Idle/i }));
+    await waitFor(() => {
+      expect(transport.releaseMemory).toHaveBeenCalledWith('all', false);
+    });
+  });
+
+  it('keeps baseModel cleared to empty string and requires explicit delete target selection', async () => {
+    const user = userEvent.setup();
+    const transport = makeRouterTransport();
+    await useTelemetryStore.getState().pollOnce(transport);
+
+    render(<LorasAndOverlaysPanel transport={transport} />);
+
+    const baseInput = screen.getByLabelText('Base model ID') as HTMLInputElement;
+    expect(baseInput.value).toBe('qwen3-32b');
+    await user.clear(baseInput);
+    expect(baseInput.value).toBe('');
+
+    const deleteBtn = screen.getByRole('button', { name: /^Delete$/i });
+    expect(deleteBtn).toBeDisabled();
+
+    const select = screen.getByLabelText(/Select model or overlay to delete/i);
+    await user.selectOptions(select, 'gemma3-12b');
+    expect(deleteBtn).toBeEnabled();
+
+    await user.click(deleteBtn);
+    expect(screen.getByText('Delete gemma3-12b?')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await waitFor(() => {
+      expect(transport.deleteOllamaModel).toHaveBeenCalledWith('gemma3-12b');
     });
   });
 });

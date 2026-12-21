@@ -63,10 +63,11 @@ function CodeBlock({
   children?: ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
-  const raw = String(children ?? '').replace(/\n$/, '');
+  const rawChildren = String(children ?? '');
+  const isInline = !className && !rawChildren.includes('\n');
+  const raw = rawChildren.replace(/\n$/, '');
   const langMatch = /language-([^\s]+)/.exec(className ?? '');
   const language = langMatch?.[1];
-  const isInline = !className && !raw.includes('\n');
 
   if (isInline) {
     return (
@@ -225,6 +226,7 @@ export const MessageCard = memo(function MessageCard({
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
             components={{
+              pre: ({ children }) => <>{children}</>,
               code: ({ className, children }) => (
                 <CodeBlock className={className}>{children}</CodeBlock>
               ),

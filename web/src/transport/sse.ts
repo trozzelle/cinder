@@ -1,10 +1,14 @@
-import type { ChatUsage, LogprobToken, SseDelta, ToolCallDelta } from './types';
+import type { ChatUsage, LogprobToken, SseDelta, ToolCallDelta, TopLogprobEntry } from './types';
 
 export interface SseParserHandlers {
   onDelta: (delta: SseDelta) => void;
   onDone: () => void;
   onError: (err: Error) => void;
   onRawEvent?: (raw: unknown) => void;
+}
+
+export interface SseParserOptions {
+  initialInThink?: boolean;
 }
 
 const OPEN_TAG = '<think>';
@@ -32,8 +36,12 @@ interface RawSseChunk {
         function?: { name?: string; arguments?: string };
       }>;
     };
+    text?: string | null;
     logprobs?: {
       content?: LogprobToken[] | null;
+      tokens?: string[];
+      token_logprobs?: Array<number | null>;
+      top_logprobs?: Array<Record<string, number> | null>;
     } | null;
     finish_reason?: string | null;
   }>;
@@ -47,12 +55,15 @@ export interface SseParser {
   end(): void;
 }
 
-export function createSseParser(handlers: SseParserHandlers): SseParser {
+export function createSseParser(
+  handlers: SseParserHandlers,
+  options?: SseParserOptions
+): SseParser {
   const decoder = new TextDecoder('utf-8', { fatal: false });
   let lineBuffer = '';
   let dataLines: string[] = [];
   let doneEmitted = false;
-  let inThink = false;
+  let inThink = Boolean(options?.initialInThink);
   let thinkPending = '';
 
   function splitThinkText(chunk: string): { content: string; reasoning: string } {
@@ -148,7 +159,7 @@ export function createSseParser(handlers: SseParserHandlers): SseParser {
           hasFields = true;
         }
         if (split.content.length > 0) {
-          out.content = split.content;
+          out.content = (out.content ?? '') + split.content;
           hasFields = true;
         }
       }
@@ -163,15 +174,58 @@ export function createSseParser(handlers: SseParserHandlers): SseParser {
         out.toolCalls = mapped;
         hasFields = true;
       }
+    } else if (typeof choice?.text === 'string' && choice.text.length > 0) {
+      const split = splitThinkText(choice.text);
+      if (split.reasoning.length > 0) {
+        out.reasoningContent = (out.reasoningContent ?? '') + split.reasoning;
+        hasFields = true;
+      }
+      if (split.content.length > 0) {
+        out.content = (out.content ?? '') + split.content;
+        hasFields = true;
+      }
     }
 
     if (Array.isArray(choice?.logprobs?.content) && choice.logprobs.content.length > 0) {
       out.logprobs = choice.logprobs.content;
       hasFields = true;
+    } else if (Array.isArray(choice?.logprobs?.tokens) && choice.logprobs.tokens.length > 0) {
+      const tokens = choice.logprobs.tokens;
+      const tokenLps = choice.logprobs.token_logprobs ?? [];
+      const topLps = choice.logprobs.top_logprobs ?? [];
+      const converted: LogprobToken[] = tokens.map((tok, i) => {
+        const lp = typeof tokenLps[i] === 'number' ? tokenLps[i]! : 0;
+        const rawTop = topLps[i];
+        const topEntries: TopLogprobEntry[] =
+          rawTop && typeof rawTop === 'object'
+            ? Object.entries(rawTop)
+                .map(([token, logprob]) => ({
+                  token,
+                  logprob: typeof logprob === 'number' ? logprob : 0,
+                }))
+                .sort((a, b) => b.logprob - a.logprob)
+            : [{ token: tok, logprob: lp }];
+        return {
+          token: tok,
+          logprob: lp,
+          top_logprobs: topEntries,
+        };
+      });
+      if (converted.length > 0) {
+        out.logprobs = converted;
+        hasFields = true;
+      }
     }
 
     if (choice && 'finish_reason' in choice && choice.finish_reason != null) {
-      flushThinkPending();
+      if (thinkPending) {
+        if (inThink) {
+          out.reasoningContent = (out.reasoningContent ?? '') + thinkPending;
+        } else {
+          out.content = (out.content ?? '') + thinkPending;
+        }
+        thinkPending = '';
+      }
       out.finishReason = choice.finish_reason;
       hasFields = true;
     }

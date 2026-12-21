@@ -24,9 +24,13 @@ interface PoolRow {
   activeRequests: number;
 }
 
+function isResidentState(state: string): boolean {
+  return state === 'ready' || state === 'idle' || state === 'active';
+}
+
 function badgeToneForState(state: string): BadgeTone {
-  if (state === 'ready') return 'green';
-  if (state === 'loading') return 'amber';
+  if (isResidentState(state)) return 'green';
+  if (state === 'loading' || state === 'starting') return 'amber';
   if (state === 'error' || state === 'failed') return 'red';
   return 'neutral';
 }
@@ -79,7 +83,7 @@ export function ModelPoolTable({ transport }: ModelPoolTableProps) {
     const q = search.trim().toLowerCase();
     return rows.filter((r) => {
       if (q && !r.id.toLowerCase().includes(q)) return false;
-      if (stateFilter === 'ready' && r.state !== 'ready') return false;
+      if (stateFilter === 'ready' && !isResidentState(r.state)) return false;
       if (stateFilter === 'unloaded' && r.state !== 'unloaded') return false;
       return true;
     });
@@ -247,7 +251,9 @@ export function ModelPoolTable({ transport }: ModelPoolTableProps) {
                       {row.contextLength > 0 ? row.contextLength.toLocaleString() : '—'}
                     </td>
                     <td className="px-3.5 py-2.5 text-right">
-                      {row.state === 'ready' || row.state === 'loading' ? (
+                      {serverMode !== 'router' ? (
+                        <span className="text-[11px] text-[var(--text-muted)]">Router only</span>
+                      ) : isResidentState(row.state) || row.state === 'loading' ? (
                         <Button
                           variant="secondary"
                           size="xs"

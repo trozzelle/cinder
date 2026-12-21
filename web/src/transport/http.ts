@@ -8,6 +8,7 @@ import {
   type ChatCompletionRequestPayload,
   type ChatUsage,
   type CinderTransport,
+  type CompletionRequestPayload,
   type CreateOllamaModelRequest,
   type LogprobToken,
   type LoraInfo,
@@ -162,10 +163,12 @@ export class HttpCinderTransport implements CinderTransport {
     return json.data ?? [];
   }
 
-  async streamChat(
-    req: ChatCompletionRequestPayload,
+  private async streamSseEndpoint(
+    path: string,
+    payload: ChatCompletionRequestPayload | CompletionRequestPayload,
     opts: {
       signal?: AbortSignal;
+      initialInThink?: boolean;
       onDelta: (delta: SseDelta) => void;
     }
   ): Promise<SseStreamSummary> {
@@ -179,16 +182,16 @@ export class HttpCinderTransport implements CinderTransport {
     const rawEvents: unknown[] = [];
     const toolMap = new Map<number, ToolCall>();
 
-    const res = await this.request('/v1/chat/completions', {
+    const res = await this.request(path, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },
       body: JSON.stringify({
-        ...req,
+        ...payload,
         stream: true,
-        stream_options: req.stream_options ?? { include_usage: true },
+        stream_options: payload.stream_options ?? { include_usage: true },
       }),
       signal: opts.signal,
     });
@@ -199,43 +202,46 @@ export class HttpCinderTransport implements CinderTransport {
     }
 
     let parseError: Error | null = null;
-    const parser = createSseParser({
-      onRawEvent: (raw) => {
-        if (rawEvents.length < 128) rawEvents.push(raw);
-      },
-      onDelta: (delta) => {
-        if (
-          ttftMs === undefined &&
-          ((delta.content && delta.content.length > 0) ||
-            (delta.reasoningContent && delta.reasoningContent.length > 0))
-        ) {
-          ttftMs = Math.max(0, performance.now() - startedAt);
-        }
-        if (delta.content) content += delta.content;
-        if (delta.reasoningContent) reasoningContent += delta.reasoningContent;
-        if (delta.logprobs) logprobs.push(...delta.logprobs);
-        if (delta.finishReason !== undefined) finishReason = delta.finishReason;
-        if (delta.usage) usage = delta.usage;
-        if (delta.toolCalls) {
-          for (const tc of delta.toolCalls) {
-            const existing = toolMap.get(tc.index) ?? {
-              id: tc.id ?? `call_${tc.index}`,
-              type: 'function' as const,
-              function: { name: '', arguments: '' },
-            };
-            if (tc.id) existing.id = tc.id;
-            if (tc.name) existing.function.name += tc.name;
-            if (tc.argumentsChunk) existing.function.arguments += tc.argumentsChunk;
-            toolMap.set(tc.index, existing);
+    const parser = createSseParser(
+      {
+        onRawEvent: (raw) => {
+          if (rawEvents.length < 128) rawEvents.push(raw);
+        },
+        onDelta: (delta) => {
+          if (
+            ttftMs === undefined &&
+            ((delta.content && delta.content.length > 0) ||
+              (delta.reasoningContent && delta.reasoningContent.length > 0))
+          ) {
+            ttftMs = Math.max(0, performance.now() - startedAt);
           }
-        }
-        opts.onDelta(delta);
+          if (delta.content) content += delta.content;
+          if (delta.reasoningContent) reasoningContent += delta.reasoningContent;
+          if (delta.logprobs) logprobs.push(...delta.logprobs);
+          if (delta.finishReason !== undefined) finishReason = delta.finishReason;
+          if (delta.usage) usage = delta.usage;
+          if (delta.toolCalls) {
+            for (const tc of delta.toolCalls) {
+              const existing = toolMap.get(tc.index) ?? {
+                id: tc.id ?? `call_${tc.index}`,
+                type: 'function' as const,
+                function: { name: '', arguments: '' },
+              };
+              if (tc.id) existing.id = tc.id;
+              if (tc.name) existing.function.name += tc.name;
+              if (tc.argumentsChunk) existing.function.arguments += tc.argumentsChunk;
+              toolMap.set(tc.index, existing);
+            }
+          }
+          opts.onDelta(delta);
+        },
+        onDone: () => {},
+        onError: (err) => {
+          parseError = err;
+        },
       },
-      onDone: () => {},
-      onError: (err) => {
-        parseError = err;
-      },
-    });
+      { initialInThink: opts.initialInThink }
+    );
 
     try {
       while (true) {
@@ -266,6 +272,27 @@ export class HttpCinderTransport implements CinderTransport {
       totalMs,
       rawEvents,
     };
+  }
+
+  async streamChat(
+    req: ChatCompletionRequestPayload,
+    opts: {
+      signal?: AbortSignal;
+      onDelta: (delta: SseDelta) => void;
+    }
+  ): Promise<SseStreamSummary> {
+    return this.streamSseEndpoint('/v1/chat/completions', req, opts);
+  }
+
+  async streamCompletion(
+    req: CompletionRequestPayload,
+    opts: {
+      signal?: AbortSignal;
+      initialInThink?: boolean;
+      onDelta: (delta: SseDelta) => void;
+    }
+  ): Promise<SseStreamSummary> {
+    return this.streamSseEndpoint('/v1/completions', req, opts);
   }
 
   async loadModel(model: string): Promise<ActionResult> {

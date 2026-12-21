@@ -64,6 +64,51 @@ describe('createSseParser', () => {
     expect(lp[0]?.token).toBe('!');
     expect(lp[0]?.top_logprobs).toHaveLength(2);
   });
+
+  it('parses legacy /v1/completions chunks with initialInThink and top_logprobs dict, and flushes thinkPending in-order on finish_reason', () => {
+    const deltas: SseDelta[] = [];
+    const errors: Error[] = [];
+    const parser = createSseParser(
+      {
+        onDelta: (d) => deltas.push(d),
+        onDone: () => {},
+        onError: (e) => errors.push(e),
+      },
+      { initialInThink: true }
+    );
+
+    parser.feedText(
+      [
+        'data: {"choices":[{"text":" more thinking</think>Answer<","logprobs":{"tokens":["Answer"],"token_logprobs":[-0.1],"top_logprobs":[{"Answer":-0.1,"Reply":-1.2}]},"finish_reason":null}]}\n\n',
+        'data: {"choices":[{"text":"","finish_reason":"stop"}]}\n\n',
+        'data: [DONE]\n\n',
+      ].join('')
+    );
+    parser.end();
+
+    expect(errors).toEqual([]);
+    expect(deltas[0]?.reasoningContent).toBe(' more thinking');
+    expect(deltas[0]?.content).toBe('Answer');
+    expect(deltas[0]?.logprobs?.[0]?.top_logprobs[0]).toEqual({ token: 'Answer', logprob: -0.1 });
+    expect(deltas[0]?.logprobs?.[0]?.top_logprobs[1]).toEqual({ token: 'Reply', logprob: -1.2 });
+    // thinkPending "<" must be flushed inside the finish_reason delta in-order, not before it
+    expect(deltas[1]).toEqual({ content: '<', finishReason: 'stop' });
+    expect(deltas).toHaveLength(2);
+
+    // Also verify inThink=true flushes thinkPending into reasoningContent on finish_reason
+    const thinkDeltas: SseDelta[] = [];
+    const thinkParser = createSseParser(
+      {
+        onDelta: (d) => thinkDeltas.push(d),
+        onDone: () => {},
+        onError: () => {},
+      },
+      { initialInThink: true }
+    );
+    thinkParser.feedText('data: {"choices":[{"delta":{"content":"partial</"},"finish_reason":"length"}]}\n\n');
+    thinkParser.end();
+    expect(thinkDeltas[0]).toEqual({ reasoningContent: 'partial</', finishReason: 'length' });
+  });
 });
 
 describe('createNdjsonParser', () => {
@@ -167,5 +212,48 @@ describe('HttpCinderTransport', () => {
 
     await expect(transport.getModels()).rejects.toBeInstanceOf(AuthRequiredError);
     await expect(transport.unloadModel('qwen3-32b', false)).rejects.toBeInstanceOf(ModelBusyError);
+  });
+
+  it('streams POST /v1/completions with initialInThink and converts completion logprobs', async () => {
+    const encoder = new TextEncoder();
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"text":" step 2</think>Final","logprobs":{"tokens":["Final"],"token_logprobs":[-0.02],"top_logprobs":[{"Final":-0.02,"End":-2.5}]},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+          )
+        );
+        controller.close();
+      },
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    );
+
+    const transport = new HttpCinderTransport({ fetchImpl: fetchMock });
+    const deltas: SseDelta[] = [];
+    const summary = await transport.streamCompletion(
+      {
+        model: 'qwen3-32b',
+        prompt: 'User: hi\nAssistant: <think>step 1',
+        stream: true,
+        logprobs: 5,
+        stop: ['\nUser:', '\nAssistant:'],
+      },
+      { initialInThink: true, onDelta: (d) => deltas.push(d) }
+    );
+
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('/v1/completions');
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      model: 'qwen3-32b',
+      stream: true,
+      logprobs: 5,
+      stop: ['\nUser:', '\nAssistant:'],
+    });
+    expect(summary.reasoningContent).toBe(' step 2');
+    expect(summary.content).toBe('Final');
+    expect(summary.logprobs).toHaveLength(1);
+    expect(summary.logprobs[0]?.token).toBe('Final');
   });
 });

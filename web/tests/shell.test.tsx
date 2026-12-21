@@ -161,6 +161,7 @@ function makeShellTransport(authorized = true): CinderTransport {
     getModels: vi.fn().mockResolvedValue([{ id: 'qwen3-32b', object: 'model', owned_by: 'cinder', loaded: true }]),
     getLoras: vi.fn().mockResolvedValue([]),
     streamChat: vi.fn(),
+    streamCompletion: vi.fn(),
     loadModel: vi.fn(),
     unloadModel: vi.fn(),
     releaseMemory: vi.fn().mockResolvedValue({ status: 'ok', summary: 'Released 0 models' }),
@@ -233,5 +234,55 @@ describe('AppShell A1.5 layout and interactions', () => {
       expect(useAuthStore.getState().authRequired).toBe(false);
       expect(useAuthStore.getState().apiKey).toBe('valid-token');
     });
+  });
+
+  it('treats idle and active single-server states as green resident models in TopBar', async () => {
+    const base = makeShellTransport(true);
+    const singleIdleTransport: CinderTransport = {
+      ...base,
+      getStatus: vi.fn().mockResolvedValue({
+        kind: 'server',
+        server: {
+          model_id: 'qwen3-32b',
+          registration: 'single',
+          mode: 'metal',
+          zero_copy: true,
+          vision: false,
+          video: false,
+          audio: false,
+          audio_vlm: false,
+          tts: false,
+          status: {
+            phase: 'idle',
+            active_requests: 0,
+            queued_requests: 0,
+            keep_awake_active: false,
+            watchdog_enabled: false,
+            watchdog_timeout_sec: 30,
+            watchdog_tripped: false,
+            watchdog_trips_total: 0,
+            watchdog_stall_ms: 0,
+            watchdog_op: '',
+          },
+          prefix_cache: { entries: 0, bytes: 0, hits: 0, misses: 0, saved_tokens: 0, disk_enabled: false, disk_entries: 0, disk_bytes: 0, disk_hits: 0, disk_writes: 0, disk_bytes_written: 0, disk_evictions: 0 },
+          batch: { batch_size: 1, max_batch_size: 4, decoding_slots: 0, prefilling_slots: 0, spec_mode_active: false },
+          kv_pool: { block_size: 16, total_blocks: 100, initial_blocks: 100, max_blocks: 100, grow_count: 0, used_blocks: 10, warm_blocks: 0, free_blocks: 90, shared_block_hits: 0, block_evictions: 0, preemptions: 0, kv_type_k: 'q8_0', kv_type_v: 'q8_0', state_format: 'paged', cached_state_format: 'paged' },
+          kv_swap: { disk_enabled: false, ram_entries: 0, ram_bytes: 0, disk_entries: 0, disk_bytes: 0, disk_spills: 0, disk_restores: 0, disk_bytes_written: 0, disk_bytes_read: 0, prefetch_hits: 0, errors: 0 },
+          moe_cache: { enabled: false, cold_tier: 'cpu', slots_per_layer: 0, total_experts: 0, n_cached_layers: 0, cache_vram_bytes: 0, hits: 0, misses: 0, hit_rate: 0, evictions: 0, cpu_cold_evals: 0, stream_bytes: 0, waves_total: 0 },
+        },
+      }),
+      getModels: vi.fn().mockResolvedValue([{ id: 'qwen3-32b', object: 'model', owned_by: 'cinder' }]),
+    };
+
+    await useTelemetryStore.getState().pollOnce(singleIdleTransport);
+    render(
+      <AppShell transport={singleIdleTransport}>
+        <div>Single Server</div>
+      </AppShell>
+    );
+
+    const pill = screen.getByTestId('model-pill');
+    const dot = pill.querySelector('span.rounded-full');
+    expect(dot?.className).toContain('--status-green');
   });
 });

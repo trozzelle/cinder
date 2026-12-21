@@ -30,19 +30,57 @@ export function FabricTopology({ compact = false }: FabricTopologyProps) {
 
   let metalLayers = 'All layers';
   let hipLayers = 'Idle';
+  const mode = childStatus?.mode;
   if (placement && placement.n_layers > 0) {
-    if (hipAvailable && placement.split_layer > 0 && placement.split_layer < placement.n_layers) {
-      if (placement.first_gpu === 'metal') {
-        metalLayers = `L0..L${placement.split_layer - 1}`;
-        hipLayers = `L${placement.split_layer}..L${placement.n_layers - 1}`;
+    const { split_layer, n_layers, first_gpu, second_gpu } = placement;
+    if (!hipAvailable) {
+      metalLayers =
+        first_gpu === 'cpu' && second_gpu === 'cpu' ? 'CPU' : `L0..L${n_layers - 1}`;
+      hipLayers = 'Idle';
+    } else if (split_layer > 0 && split_layer < n_layers) {
+      if (first_gpu === 'hip') {
+        hipLayers = `L0..L${split_layer - 1}`;
+        metalLayers = second_gpu === 'metal' ? `L${split_layer}..L${n_layers - 1}` : 'Idle';
+      } else if (first_gpu === 'metal') {
+        metalLayers = `L0..L${split_layer - 1}`;
+        hipLayers = second_gpu === 'hip' ? `L${split_layer}..L${n_layers - 1}` : 'Idle';
       } else {
-        hipLayers = `L0..L${placement.split_layer - 1}`;
-        metalLayers = `L${placement.split_layer}..L${placement.n_layers - 1}`;
+        metalLayers = `L0..L${split_layer - 1}`;
+        hipLayers = second_gpu === 'hip' ? `L${split_layer}..L${n_layers - 1}` : 'Idle';
       }
-    } else if (placement.first_gpu === 'hip' && !hipAvailable) {
-      metalLayers = `L0..L${placement.n_layers - 1}`;
+    } else if (split_layer === 0) {
+      if (first_gpu === 'hip' && second_gpu === 'hip') {
+        hipLayers = `L0..L${n_layers - 1}`;
+        metalLayers = 'Idle';
+      } else if (first_gpu === 'metal' && second_gpu === 'metal') {
+        metalLayers = `L0..L${n_layers - 1}`;
+        hipLayers = 'Idle';
+      } else if (first_gpu === 'cpu' && second_gpu === 'cpu') {
+        metalLayers = 'CPU';
+        hipLayers = 'Idle';
+      } else if (first_gpu !== second_gpu) {
+        if (mode === 'expert-split' || mode === 'expert_split') {
+          metalLayers = `Shared / Cold (${n_layers}L)`;
+          hipLayers = `Hot Experts (${n_layers}L)`;
+        } else if (mode === 'prefill-decode' || mode === 'prefill_decode') {
+          metalLayers = first_gpu === 'metal' ? `Prefill (${n_layers}L)` : `Decode (${n_layers}L)`;
+          hipLayers = first_gpu === 'hip' ? `Prefill (${n_layers}L)` : `Decode (${n_layers}L)`;
+        } else if (mode === 'prefill-accel' || mode === 'prefill_accel') {
+          metalLayers = `Decode (${n_layers}L)`;
+          hipLayers = `Prefill Accel (${n_layers}L)`;
+        } else if (mode === 'speculative') {
+          metalLayers = first_gpu === 'metal' ? `Target (${n_layers}L)` : 'Draft';
+          hipLayers = first_gpu === 'hip' ? `Target (${n_layers}L)` : 'Draft';
+        } else {
+          const activeLabel = mode ? `${mode} (${n_layers}L)` : `Active (${n_layers}L)`;
+          metalLayers = first_gpu === 'metal' || second_gpu === 'metal' ? activeLabel : 'Idle';
+          hipLayers = first_gpu === 'hip' || second_gpu === 'hip' ? activeLabel : 'Idle';
+        }
+      } else {
+        metalLayers = `L0..L${n_layers - 1}`;
+      }
     } else {
-      metalLayers = `L0..L${placement.n_layers - 1}`;
+      metalLayers = `L0..L${n_layers - 1}`;
     }
   }
 

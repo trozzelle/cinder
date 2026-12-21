@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 export interface SparklineCanvasProps {
   values: readonly number[];
@@ -18,6 +18,17 @@ export function SparklineCanvas({
   label,
 }: SparklineCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [resizeTick, setResizeTick] = useState(0);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      setResizeTick((n) => n + 1);
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -86,7 +97,7 @@ export function SparklineCanvas({
     ctx.fillStyle = color;
     ctx.fill();
     ctx.globalAlpha = 1;
-  }, [values, color, height, maxValue]);
+  }, [values, color, height, maxValue, resizeTick]);
 
   const latest = values.length > 0 ? values[values.length - 1] : undefined;
 

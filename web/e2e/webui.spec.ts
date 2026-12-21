@@ -49,8 +49,14 @@ test.describe('Cinder Embedded Web UI E2E', () => {
 
       await page.getByRole('tab', { name: 'Logprobs' }).click();
       await page.getByRole('button', { name: 'Hello' }).click();
+      const completionsReq = page.waitForResponse(
+        (res) => res.url().endsWith('/v1/completions') && res.status() === 200
+      );
       await page.getByRole('button', { name: /Greetings/i }).click();
+      await completionsReq;
       await expect(page.getByText('2 / 2')).toBeVisible();
+      await page.getByRole('tab', { name: 'Chat' }).click();
+      await expect(page.getByText('Greetings continued smoothly.')).toBeVisible();
 
       // Monitor workspace: Apple Silicon ⇄ TB5 ⇄ R9700 topology + /slots
       await page.getByRole('button', { name: /^Monitor/i }).click();

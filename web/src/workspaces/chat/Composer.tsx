@@ -45,9 +45,7 @@ export function Composer({ transport }: ComposerProps) {
 
   const activeModelMeta = models.find((m) => m.id === selectedModelId);
   const supportsVision = Boolean(childStatus?.vision || activeModelMeta?.vision);
-  const supportsAudio = Boolean(
-    childStatus?.audio || childStatus?.audio_vlm || activeModelMeta?.audio || activeModelMeta?.audio_vlm
-  );
+  const supportsAudio = Boolean(childStatus?.audio_vlm || activeModelMeta?.audio_vlm);
   const supportsAttachments = supportsVision || supportsAudio;
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);

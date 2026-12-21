@@ -1,59 +1,40 @@
 import { Download, X } from 'lucide-react';
-import { useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Button } from '../../design-system/Button';
 import { Card } from '../../design-system/Card';
 import { MeterBar } from '../../design-system/MeterBar';
 import { formatBytes } from '../../lib/format';
+import { usePullStore } from '../../stores/pull';
 import { useTelemetryStore } from '../../stores/telemetry';
-import { useUiStore } from '../../stores/ui';
-import type { CinderTransport, PullProgressEvent } from '../../transport/types';
+import type { CinderTransport } from '../../transport/types';
 
 export interface PullModelBarProps {
   transport: CinderTransport;
 }
 
 export function PullModelBar({ transport }: PullModelBarProps) {
-  const pushToast = useUiStore((s) => s.pushToast);
-  const pollOnce = useTelemetryStore((s) => s.pollOnce);
+  const serverMode = useTelemetryStore((s) => s.serverMode);
+  const pulling = usePullStore((s) => s.pulling);
+  const repo = usePullStore((s) => s.repo);
+  const progress = usePullStore((s) => s.progress);
+  const error = usePullStore((s) => s.error);
+  const startPull = usePullStore((s) => s.startPull);
+  const cancelPull = usePullStore((s) => s.cancelPull);
 
-  const [repoInput, setRepoInput] = useState('');
-  const [pulling, setPulling] = useState(false);
-  const [progress, setProgress] = useState<PullProgressEvent | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
+  const [repoInput, setRepoInput] = useState(() => usePullStore.getState().repo);
 
-  async function handleSubmit(e: FormEvent) {
+  if (serverMode !== 'router') {
+    return null;
+  }
+
+  function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const target = repoInput.trim();
     if (!target || pulling) return;
-
-    const ac = new AbortController();
-    abortRef.current = ac;
-    setPulling(true);
-    setProgress({ status: 'starting' });
-
-    try {
-      await transport.pullModel(target, {
-        signal: ac.signal,
-        onProgress: (ev) => setProgress(ev),
-      });
-      pushToast(`Pulled ${target}`, 'success');
-      await pollOnce(transport);
-    } catch (err) {
-      if (!ac.signal.aborted) {
-        pushToast(err instanceof Error ? err.message : 'Model pull failed', 'error');
-      } else {
-        pushToast(`Cancelled pull for ${target}`, 'info');
-      }
-    } finally {
-      abortRef.current = null;
-      setPulling(false);
-    }
+    void startPull(target, transport);
   }
 
-  function handleCancel() {
-    abortRef.current?.abort();
-  }
-
+  const displayedRepo = pulling ? repo : repoInput;
   const pct =
     progress?.total && progress.total > 0 && progress.completed != null
       ? Math.round((100 * progress.completed) / progress.total)
@@ -63,17 +44,17 @@ export function PullModelBar({ transport }: PullModelBarProps) {
 
   return (
     <Card title="Pull Model from Hugging Face" subtitle="Streams /api/pull NDJSON progress directly into Cinder cache">
-      <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-wrap items-center gap-2">
+      <form onSubmit={handleSubmit} className="flex flex-wrap items-center gap-2">
         <input
           type="text"
-          value={repoInput}
+          value={displayedRepo}
           onChange={(e) => setRepoInput(e.target.value)}
           disabled={pulling}
           placeholder="org/model (e.g. mlx-community/Qwen3-8B-4bit)"
           className="min-w-[260px] flex-1 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
         />
         {pulling ? (
-          <Button variant="danger" size="md" onClick={handleCancel}>
+          <Button variant="danger" size="md" type="button" onClick={cancelPull}>
             <X className="h-3.5 w-3.5" />
             <span>Cancel</span>
           </Button>
@@ -88,7 +69,7 @@ export function PullModelBar({ transport }: PullModelBarProps) {
       {progress && (
         <div className="mt-3">
           <MeterBar
-            label={progress.status}
+            label={pulling && repo ? `${repo}: ${progress.status}` : progress.status}
             valueLabel={
               progress.total
                 ? `${pct}% (${formatBytes(progress.completed)} / ${formatBytes(progress.total)})`
@@ -97,6 +78,12 @@ export function PullModelBar({ transport }: PullModelBarProps) {
             pct={pct}
             tone={progress.status === 'success' ? 'green' : 'accent'}
           />
+        </div>
+      )}
+
+      {error && !pulling && (
+        <div className="mt-2 rounded-[7px] bg-[var(--status-red-bg)] px-3 py-1.5 text-[11.5px] text-[var(--status-red)]">
+          {error}
         </div>
       )}
     </Card>
