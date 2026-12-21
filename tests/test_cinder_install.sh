@@ -39,12 +39,13 @@ dry_no_hip="$(bash "$ROOT/install.sh" --dry-run --no-hip)"
 grep -q "R9700 HSACO:   skipped" <<<"$dry_no_hip" || fail "--no-hip dry-run did not mark HSACO skipped"
 
 # 3. Build core artifacts needed for staging check
-echo "  [3/9] building cli, cinder-infer, cinder-serve, and cinder-tui"
+echo "  [3/9] building cli, cinder-infer, cinder-serve, cinder-tui, and embedded Web UI"
 if ! command -v cargo >/dev/null 2>&1 && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 make -C "$ROOT" -s -j"$(sysctl -n hw.ncpu)" cli engine serve
 make -C "$ROOT" -s tui
+make -C "$ROOT" -s webui
 
 METAL_LIB="$ROOT/build/engine/metal_ops.metallib"
 if [[ ! -f "$METAL_LIB" ]]; then
@@ -82,6 +83,9 @@ bash "$ROOT/scripts/install-prefix.sh" \
 [[ -f "$TMP_PREFIX/share/cinder/install.json" ]] || fail "missing staged share/cinder/install.json"
 [[ -f "$TMP_PREFIX/share/cinder/metal_ops.metallib" ]] || fail "missing staged share/cinder/metal_ops.metallib"
 [[ -f "$TMP_PREFIX/share/cinder/metal4_ops.metallib" ]] || fail "missing staged share/cinder/metal4_ops.metallib"
+[[ -s "$TMP_PREFIX/share/cinder/ui/index.html" ]] || fail "missing staged share/cinder/ui/index.html"
+[[ -s "$TMP_PREFIX/share/cinder/ui/index.html.gz" ]] || fail "missing staged share/cinder/ui/index.html.gz"
+find "$TMP_PREFIX/share/cinder/ui/assets" -maxdepth 1 -name '*.js.gz' -size +0c | grep -q . || fail "missing staged pre-gzipped JS asset under share/cinder/ui/assets"
 for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
   [[ -s "$TMP_PREFIX/share/cinder/licenses/$lic" ]] || fail "missing staged license: $lic"
 done
@@ -150,6 +154,9 @@ tar -xzf "$ARCHIVE" -C "$TMP_EXTRACT"
 EXTRACTED_ROOT="$TMP_EXTRACT/cinder-0.1.0-test-macos-arm64"
 [[ -x "$EXTRACTED_ROOT/bin/cinder" ]] || fail "extracted archive missing bin/cinder"
 [[ ! -e "$EXTRACTED_ROOT/lib/libmacrdna_metal.dylib" ]] || fail "dist archive must not bundle libmacrdna_metal.dylib symlink"
+[[ -s "$EXTRACTED_ROOT/share/cinder/ui/index.html" ]] || fail "extracted archive missing share/cinder/ui/index.html"
+[[ -s "$EXTRACTED_ROOT/share/cinder/ui/index.html.gz" ]] || fail "extracted archive missing share/cinder/ui/index.html.gz"
+find "$EXTRACTED_ROOT/share/cinder/ui/assets" -maxdepth 1 -name '*.js.gz' -size +0c | grep -q . || fail "extracted archive missing pre-gzipped JS asset under share/cinder/ui/assets"
 for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
   [[ -s "$EXTRACTED_ROOT/share/cinder/licenses/$lic" ]] || fail "extracted archive missing license: $lic"
 done
@@ -160,6 +167,9 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 assert "source_root" not in doc, f"dist install.json must omit source_root: {doc}"
 assert doc["version"] == "0.1.0-test", doc
 assert "core" in doc.get("runtimes", {}), doc
+core_files = doc["runtimes"]["core"].get("files", [])
+assert "share/cinder/ui/index.html" in core_files, f"install.json missing Web UI index.html: {core_files}"
+assert "share/cinder/ui/index.html.gz" in core_files, f"install.json missing Web UI index.html.gz: {core_files}"
 PYEOF
 
 dist_ver_json="$(cd /tmp && "$EXTRACTED_ROOT/bin/cinder" version --json)"
@@ -405,6 +415,7 @@ assert len(sign_lines) == 4, f"expected 4 executable sign calls (cinder, cinder-
 for l in sign_lines:
     assert "--entitlements" in l, f"executable missing --entitlements: {l}"
     assert ".metallib" not in l, f"metallib must not be codesigned: {l}"
+    assert "/share/cinder/ui/" not in l, f"Web UI assets must not be codesigned: {l}"
 xc_lines = [l.strip() for l in open(sys.argv[2], encoding="utf-8") if l.strip()]
 assert len(xc_lines) == 1 and "notarytool submit" in xc_lines[0], f"unexpected xcrun calls: {xc_lines}"
 assert "--key-id TESTKEY123" in xc_lines[0] and "--issuer" not in xc_lines[0], f"unexpected notary args: {xc_lines[0]}"
@@ -508,6 +519,8 @@ PKG_PAYLOAD="$PKG_EXPAND/cinder-core-0.1.0-test.pkg/Payload"
 [[ -x "$PKG_PAYLOAD/opt/cinder/bin/cinder" ]] || fail ".pkg payload missing /opt/cinder/bin/cinder"
 [[ -x "$PKG_PAYLOAD/opt/cinder/libexec/cinder/cinder-infer" ]] || fail ".pkg payload missing cinder-infer"
 [[ -x "$PKG_PAYLOAD/opt/cinder/libexec/cinder/cinder-serve" ]] || fail ".pkg payload missing cinder-serve"
+[[ -s "$PKG_PAYLOAD/opt/cinder/share/cinder/ui/index.html" ]] || fail ".pkg payload missing share/cinder/ui/index.html"
+[[ -s "$PKG_PAYLOAD/opt/cinder/share/cinder/ui/index.html.gz" ]] || fail ".pkg payload missing share/cinder/ui/index.html.gz"
 [[ -x "$PKG_PAYLOAD/opt/cinder/libexec/cinder/cinder-tui" ]] || fail ".pkg payload missing cinder-tui"
 [[ "$(cat "$PKG_PAYLOAD/etc/paths.d/cinder")" == "/opt/cinder/bin" ]] || fail ".pkg payload /etc/paths.d/cinder mismatch"
 
