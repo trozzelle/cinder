@@ -295,7 +295,36 @@ void test_router_reserved_extra_args_rejected()
 		check_rejected(std::string(spec.flag), std::string(spec.router_toml_key),
 		               spec.value_kind == OptionValueKind::Flag, true);
 	}
-	CHECK(reserved_count == 63u);
+	CHECK(reserved_count == 72u);
+
+	/* Verify arity and router_reserved schema metadata for all 9 logging flags. */
+	struct LoggingFlagExpect {
+		const char *flag;
+		size_t arity;
+		OptionValueKind kind;
+		const char *toml_key;
+	};
+	const LoggingFlagExpect logging_flags[] = {
+		{"--log-level", 1u, OptionValueKind::String, "[router] log_level"},
+		{"--log-format", 1u, OptionValueKind::String, "[router] log_format"},
+		{"--log-file", 1u, OptionValueKind::String, "[router] log_file"},
+		{"--log-max-mb", 1u, OptionValueKind::Int, "[router] log_max_mb"},
+		{"--log-backups", 1u, OptionValueKind::Int, "[router] log_backups"},
+		{"--os-log", 0u, OptionValueKind::Flag, "[router] os_log"},
+		{"--no-os-log", 0u, OptionValueKind::Flag, "[router] os_log"},
+		{"--log-prompts", 0u, OptionValueKind::Flag, "[router] log_prompts"},
+		{"--full-logging", 0u, OptionValueKind::Flag, "[router] full_logging"},
+	};
+	for (const auto &lf : logging_flags) {
+		const EngineOptionSpec *spec = find_engine_option_spec(lf.flag);
+		CHECK(spec != nullptr);
+		CHECK(spec->router_reserved);
+		CHECK(spec->help_group == OptionHelpGroup::ServerOnly);
+		CHECK(spec->value_kind == lf.kind);
+		CHECK_STR(std::string(spec->router_toml_key), lf.toml_key);
+		CHECK(engine_serve_flag_value_arity(lf.flag) == lf.arity);
+		CHECK(engine_serve_flag_value_arity(std::string(lf.flag) + "=x") == 0u);
+	}
 
 	/* `-m` short alias is also rejected as router-owned. */
 	check_rejected("-m", "", false, false);
