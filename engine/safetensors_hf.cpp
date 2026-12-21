@@ -39,8 +39,7 @@ void set_err(std::string *err, const std::string &msg)
 
 bool starts_with(const std::string &s, const std::string &pre)
 {
-	return s.size() >= pre.size() &&
-	       s.compare(0u, pre.size(), pre) == 0;
+	return s.size() >= pre.size() && s.compare(0u, pre.size(), pre) == 0;
 }
 
 bool ends_with(const std::string &s, const std::string &suf)
@@ -535,12 +534,10 @@ int sf_materialize_direct(const SafetensorsHfArchive &archive, const Safetensors
 bool sf_is_ple_metadata_canonical(const std::string &canon)
 {
 	return ends_with(canon, ".ple_layer_multipliers") ||
-	       ends_with(canon, ".ple_head_offsets") ||
-	       ends_with(canon, ".ple_head_vocab_sizes");
+	       ends_with(canon, ".ple_head_offsets") || ends_with(canon, ".ple_head_vocab_sizes");
 }
 
-int sf_extract_ple_metadata(const SafetensorsHfArchive &archive, ModelConfig &cfg,
-                            std::string *err)
+int sf_extract_ple_metadata(const SafetensorsHfArchive &archive, ModelConfig &cfg, std::string *err)
 {
 	constexpr uint64_t kMaxPleConstElems = 65536u;
 	constexpr uint64_t kU32Max = std::numeric_limits<uint32_t>::max();
@@ -561,19 +558,21 @@ int sf_extract_ple_metadata(const SafetensorsHfArchive &archive, ModelConfig &cf
 			continue;
 
 		const bool is_ple_mult = ends_with(canon, ".ple_layer_multipliers");
-		const bool is_ple_off  = ends_with(canon, ".ple_head_offsets");
-		const bool is_ple_vsz  = ends_with(canon, ".ple_head_vocab_sizes");
+		const bool is_ple_off = ends_with(canon, ".ple_head_offsets");
+		const bool is_ple_vsz = ends_with(canon, ".ple_head_vocab_sizes");
 		if (!is_ple_mult && !is_ple_off && !is_ple_vsz)
 			continue;
 
 		const SafetensorsRawTensor &rt = kv.second;
-		const std::string dt_str = !rt.raw_dtype.empty()
-		                               ? rt.raw_dtype
-		                               : (rt.dtype == PlaneDtype::I64
-		                                      ? "I64"
-		                                      : (rt.dtype == PlaneDtype::I32
-		                                             ? "I32"
-		                                             : (rt.dtype == PlaneDtype::U32 ? "U32" : "")));
+		const std::string dt_str =
+			!rt.raw_dtype.empty()
+				? rt.raw_dtype
+				: (rt.dtype == PlaneDtype::I64
+		                           ? "I64"
+		                           : (rt.dtype == PlaneDtype::I32
+		                                      ? "I32"
+		                                      : (rt.dtype == PlaneDtype::U32 ? "U32"
+		                                                                     : "")));
 		size_t elem_bytes = 0u;
 		if (dt_str == "I64" || dt_str == "U64")
 			elem_bytes = 8u;
@@ -614,7 +613,8 @@ int sf_extract_ple_metadata(const SafetensorsHfArchive &archive, ModelConfig &cf
 			}
 		}
 		if (!layer_ok) {
-			set_err(err, "invalid or out-of-range PLE metadata layer in '" + rname + "'");
+			set_err(err,
+			        "invalid or out-of-range PLE metadata layer in '" + rname + "'");
 			return -EINVAL;
 		}
 
@@ -655,15 +655,18 @@ int sf_extract_ple_metadata(const SafetensorsHfArchive &archive, ModelConfig &cf
 				}
 			}
 			if (!ple_mult_by_layer.emplace(pl_layer, std::move(vals)).second) {
-				set_err(err, "duplicate PLE multiplier metadata in '" + rname + "'");
+				set_err(err,
+				        "duplicate PLE multiplier metadata in '" + rname + "'");
 				return -EINVAL;
 			}
 		} else {
 			std::vector<uint32_t> vals(cnt);
 			for (size_t i = 0u; i < cnt; i++) {
 				uint64_t v = 0u;
-				if (!read_u64_elem(i, v) || v > kU32Max || (is_ple_vsz && v == 0u)) {
-					set_err(err, "invalid PLE head metadata constant in '" + rname + "'");
+				if (!read_u64_elem(i, v) || v > kU32Max ||
+				    (is_ple_vsz && v == 0u)) {
+					set_err(err, "invalid PLE head metadata constant in '" +
+					                     rname + "'");
 					return -EINVAL;
 				}
 				vals[i] = static_cast<uint32_t>(v);
@@ -676,49 +679,45 @@ int sf_extract_ple_metadata(const SafetensorsHfArchive &archive, ModelConfig &cf
 		}
 	}
 
+	std::vector<uint32_t> expected_layers = cfg.ple_layers;
+	if (expected_layers.empty()) {
+		if (!ple_mult_by_layer.empty()) {
+			for (const auto &kv : ple_mult_by_layer)
+				expected_layers.push_back(kv.first);
+		} else if (!ple_off_by_layer.empty()) {
+			for (const auto &kv : ple_off_by_layer)
+				expected_layers.push_back(kv.first);
+		} else if (!ple_vsz_by_layer.empty()) {
+			for (const auto &kv : ple_vsz_by_layer)
+				expected_layers.push_back(kv.first);
+		}
+	}
+
 	auto validate_and_flatten = [&](const auto &by_layer, auto &dst_vec,
 	                                const char *label) -> int {
 		if (by_layer.empty())
 			return 0;
+		if (expected_layers.size() != by_layer.size()) {
+			set_err(err, std::string("PLE ") + label + " layer count mismatch");
+			return -EINVAL;
+		}
 		dst_vec.clear();
 		size_t per_layer_len = 0u;
-		if (!cfg.ple_layers.empty()) {
-			if (cfg.ple_layers.size() != by_layer.size()) {
-				set_err(err, std::string("PLE ") + label + " layer count mismatch");
+		for (uint32_t pl : expected_layers) {
+			auto it = by_layer.find(pl);
+			if (it == by_layer.end() || it->second.empty()) {
+				set_err(err, std::string("PLE ") + label + " missing layer " +
+				                     std::to_string(pl));
 				return -EINVAL;
 			}
-			for (uint32_t pl : cfg.ple_layers) {
-				auto it = by_layer.find(pl);
-				if (it == by_layer.end() || it->second.empty()) {
-					set_err(err, std::string("PLE ") + label + " missing layer " +
-					                     std::to_string(pl));
-					return -EINVAL;
-				}
-				if (per_layer_len == 0u)
-					per_layer_len = it->second.size();
-				else if (it->second.size() != per_layer_len) {
-					set_err(err, std::string("PLE ") + label +
-					                     " inconsistent per-layer length");
-					return -EINVAL;
-				}
-				dst_vec.insert(dst_vec.end(), it->second.begin(), it->second.end());
+			if (per_layer_len == 0u)
+				per_layer_len = it->second.size();
+			else if (it->second.size() != per_layer_len) {
+				set_err(err, std::string("PLE ") + label +
+				                     " inconsistent per-layer length");
+				return -EINVAL;
 			}
-		} else {
-			for (const auto &kv : by_layer) {
-				if (kv.second.empty()) {
-					set_err(err, std::string("PLE ") + label + " empty layer " +
-					                     std::to_string(kv.first));
-					return -EINVAL;
-				}
-				if (per_layer_len == 0u)
-					per_layer_len = kv.second.size();
-				else if (kv.second.size() != per_layer_len) {
-					set_err(err, std::string("PLE ") + label +
-					                     " inconsistent per-layer length");
-					return -EINVAL;
-				}
-				dst_vec.insert(dst_vec.end(), kv.second.begin(), kv.second.end());
-			}
+			dst_vec.insert(dst_vec.end(), it->second.begin(), it->second.end());
 		}
 		return 0;
 	};
@@ -1067,6 +1066,12 @@ int SafetensorsRecipeStore::open(const std::string &path, std::string *err)
 	if (rc != 0)
 		return rc;
 	rc = build_canonical_recipes(err);
+	if (rc != 0) {
+		close();
+		return rc;
+	}
+	/* Re-validate and re-flatten PLE metadata against the reconciled cfg.ple_layers. */
+	rc = sf_extract_ple_metadata(archive_, archive_.mutable_config(), err);
 	if (rc != 0) {
 		close();
 		return rc;

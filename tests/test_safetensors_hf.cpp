@@ -1060,8 +1060,8 @@ void test_safetensors_recipe_store()
 
 void write_mini_safetensors(
 	const std::string &path,
-	const std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<uint8_t>>>
-		&tensors)
+	const std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>,
+                                     std::vector<uint8_t>>> &tensors)
 {
 	std::string hdr = "{";
 	uint64_t off = 0u;
@@ -1097,8 +1097,7 @@ void write_mini_safetensors(
 	write_bytes(path, blob);
 }
 
-template <typename T>
-std::vector<uint8_t> encode_int_vec(const std::vector<T> &vals)
+template <typename T> std::vector<uint8_t> encode_int_vec(const std::vector<T> &vals)
 {
 	std::vector<uint8_t> out(vals.size() * sizeof(T));
 	for (size_t i = 0u; i < vals.size(); ++i)
@@ -1137,48 +1136,52 @@ void test_ple_metadata_extraction()
 	{
 		TempDir dir;
 		write_bytes(dir.path + "/config.json", qwen4_cfg);
-		write_mini_safetensors(
-			dir.path + "/model.safetensors",
-			{
-				{"model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
-				 "I64",
-				 {3u},
-				 encode_int_vec<int64_t>({11, 29, 47})},
-				{"model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
-				 "U64",
-				 {4u},
-				 encode_int_vec<uint64_t>({0u, 100u, 250u, 500u})},
-				{"model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
-				 "I32",
-				 {4u},
-				 encode_int_vec<int32_t>({100, 150, 250, 300})},
-			});
+		write_mini_safetensors(dir.path + "/model.safetensors",
+		                       {
+					       {"model.language_model.layers.1.ple.ple_embedding."
+		                                "layer_multipliers",
+		                                "I64",
+		                                {3u},
+		                                encode_int_vec<int64_t>({11, 29, 47})},
+					       {"model.language_model.layers.1.ple.ple_embedding."
+		                                "ngram_heads_offsets",
+		                                "U64",
+		                                {4u},
+		                                encode_int_vec<uint64_t>({0u, 100u, 250u, 500u})},
+					       {"model.language_model.layers.1.ple.ple_embedding."
+		                                "ngram_heads_vocab_sizes",
+		                                "I32",
+		                                {4u},
+		                                encode_int_vec<int32_t>({100, 150, 250, 300})},
+				       });
 
 		SafetensorsHfArchive arch;
 		std::string err;
 		assert(arch.open(dir.path, &err) == 0);
 		assert(arch.config().ple_layers == (std::vector<uint32_t>{1u}));
-		assert(arch.config().ple_layer_multipliers == (std::vector<uint64_t>{11u, 29u, 47u}));
-		assert(arch.config().ple_head_offsets == (std::vector<uint32_t>{0u, 100u, 250u, 500u}));
+		assert(arch.config().ple_layer_multipliers ==
+		       (std::vector<uint64_t>{11u, 29u, 47u}));
+		assert(arch.config().ple_head_offsets ==
+		       (std::vector<uint32_t>{0u, 100u, 250u, 500u}));
 		assert(arch.config().ple_head_vocab_sizes ==
 		       (std::vector<uint32_t>{100u, 150u, 250u, 300u}));
 		/* Raw entries stay visible for safetensors copy/quantize tools. */
-		assert(arch.raw_tensors().count(
-			       "model.language_model.layers.1.ple.ple_embedding.layer_multipliers") == 1u);
+		assert(arch.raw_tensors().count("model.language_model.layers.1.ple.ple_embedding."
+		                                "layer_multipliers") == 1u);
 	}
 
 	/* 2. Negative multiplier fails cleanly with -EINVAL. */
 	{
 		TempDir dir;
 		write_bytes(dir.path + "/config.json", qwen4_cfg);
-		write_mini_safetensors(
-			dir.path + "/model.safetensors",
-			{
-				{"model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
-				 "I64",
-				 {3u},
-				 encode_int_vec<int64_t>({11, -1, 47})},
-			});
+		write_mini_safetensors(dir.path + "/model.safetensors",
+		                       {
+					       {"model.language_model.layers.1.ple.ple_embedding."
+		                                "layer_multipliers",
+		                                "I64",
+		                                {3u},
+		                                encode_int_vec<int64_t>({11, -1, 47})},
+				       });
 		SafetensorsHfArchive arch;
 		std::string err;
 		assert(arch.open(dir.path, &err) == -EINVAL);
@@ -1188,14 +1191,14 @@ void test_ple_metadata_extraction()
 	{
 		TempDir dir;
 		write_bytes(dir.path + "/config.json", qwen4_cfg);
-		write_mini_safetensors(
-			dir.path + "/model.safetensors",
-			{
-				{"model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
-				 "I64",
-				 {2u},
-				 encode_int_vec<int64_t>({100, 0})},
-			});
+		write_mini_safetensors(dir.path + "/model.safetensors",
+		                       {
+					       {"model.language_model.layers.1.ple.ple_embedding."
+		                                "ngram_heads_vocab_sizes",
+		                                "I64",
+		                                {2u},
+		                                encode_int_vec<int64_t>({100, 0})},
+				       });
 		SafetensorsHfArchive arch;
 		std::string err;
 		assert(arch.open(dir.path, &err) == -EINVAL);
@@ -1205,14 +1208,59 @@ void test_ple_metadata_extraction()
 	{
 		TempDir dir;
 		write_bytes(dir.path + "/config.json", qwen4_cfg);
-		write_mini_safetensors(
-			dir.path + "/model.safetensors",
-			{
-				{"model.language_model.layers.0.ple.ple_embedding.layer_multipliers",
-				 "I64",
-				 {3u},
-				 encode_int_vec<int64_t>({11, 29, 47})},
-			});
+		write_mini_safetensors(dir.path + "/model.safetensors",
+		                       {
+					       {"model.language_model.layers.0.ple.ple_embedding."
+		                                "layer_multipliers",
+		                                "I64",
+		                                {3u},
+		                                encode_int_vec<int64_t>({11, 29, 47})},
+				       });
+		SafetensorsHfArchive arch;
+		std::string err;
+		assert(arch.open(dir.path, &err) == -EINVAL);
+	}
+
+	/* 5. Empty cfg.ple_layers enforces cross-map layer-set consistency across PLE maps. */
+	{
+		const std::string qwen4_no_ple_ids = R"({
+			"model_type": "qwen4_moe",
+			"text_config": {
+				"model_type": "qwen4_moe_text",
+				"hidden_size": 128,
+				"num_hidden_layers": 2,
+				"num_attention_heads": 4,
+				"num_key_value_heads": 2,
+				"head_dim": 32,
+				"vocab_size": 256,
+				"num_experts": 4,
+				"num_experts_per_tok": 2,
+				"moe_intermediate_size": 64,
+				"ple_embed_dim": 128,
+				"heads_per_ngram": 2,
+				"ngram_size": 3
+			}
+		})";
+		TempDir dir;
+		write_bytes(dir.path + "/config.json", qwen4_no_ple_ids);
+		write_mini_safetensors(dir.path + "/model.safetensors",
+		                       {
+					       {"model.language_model.layers.0.ple.ple_embedding."
+		                                "ngram_heads_offsets",
+		                                "I64",
+		                                {2u},
+		                                encode_int_vec<int64_t>({0, 100})},
+					       {"model.language_model.layers.1.ple.ple_embedding."
+		                                "ngram_heads_offsets",
+		                                "I64",
+		                                {2u},
+		                                encode_int_vec<int64_t>({0, 100})},
+					       {"model.language_model.layers.0.ple.ple_embedding."
+		                                "ngram_heads_vocab_sizes",
+		                                "I64",
+		                                {2u},
+		                                encode_int_vec<int64_t>({100, 150})},
+				       });
 		SafetensorsHfArchive arch;
 		std::string err;
 		assert(arch.open(dir.path, &err) == -EINVAL);
