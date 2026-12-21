@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import {
+  ApiError,
   AuthRequiredError,
   type CinderTransport,
   type LogConfigUpdatePayload,
@@ -57,13 +58,24 @@ export function filterLogRecords(
   });
 }
 
+interface MergeResult {
+  records: LogRecord[];
+  epochReset: boolean;
+}
+
 function mergeLogRecord(
   records: LogRecord[],
   rec: LogRecord,
   maxRecords: number
-): LogRecord[] {
-  if (records.some((r) => r.seq === rec.seq)) {
-    return records;
+): MergeResult {
+  const existing = records.find((r) => r.seq === rec.seq);
+  if (existing) {
+    if (existing.ts === rec.ts && existing.msg === rec.msg) {
+      return { records, epochReset: false };
+    }
+    // Same sequence number with a different timestamp or message indicates a
+    // process/log respawn epoch reset.
+    return { records: [rec], epochReset: true };
   }
   let next: LogRecord[];
   if (records.length === 0 || rec.seq > records[records.length - 1]!.seq) {
@@ -74,7 +86,7 @@ function mergeLogRecord(
   if (next.length > maxRecords) {
     next = next.slice(next.length - maxRecords);
   }
-  return next;
+  return { records: next, epochReset: false };
 }
 
 export interface LogsState {
@@ -110,6 +122,7 @@ let activeAbortController: AbortController | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let streamGeneration = 0;
 let lastStreamFilterKey: string | null = null;
+let lastTailStartSeq = 0;
 
 function clearReconnectTimer(): void {
   if (reconnectTimer !== null) {
@@ -137,10 +150,20 @@ export const useLogsStore = create<LogsState>((set, get) => ({
   configBusy: false,
 
   pushRecord(rec) {
-    set((s) => ({
-      records: mergeLogRecord(s.records, rec, s.maxRecords),
-      lastSeq: Math.max(s.lastSeq, rec.seq),
-    }));
+    set((s) => {
+      const merged = mergeLogRecord(s.records, rec, s.maxRecords);
+      if (merged.epochReset) {
+        lastTailStartSeq = rec.seq;
+        return {
+          records: merged.records,
+          lastSeq: rec.seq,
+        };
+      }
+      return {
+        records: merged.records,
+        lastSeq: Math.max(s.lastSeq, rec.seq),
+      };
+    });
   },
 
   pushRecords(recs) {
@@ -149,8 +172,14 @@ export const useLogsStore = create<LogsState>((set, get) => ({
       let next = s.records;
       let maxSeq = s.lastSeq;
       for (const rec of recs) {
-        next = mergeLogRecord(next, rec, s.maxRecords);
-        if (rec.seq > maxSeq) maxSeq = rec.seq;
+        const merged = mergeLogRecord(next, rec, s.maxRecords);
+        next = merged.records;
+        if (merged.epochReset) {
+          maxSeq = rec.seq;
+          lastTailStartSeq = rec.seq;
+        } else if (rec.seq > maxSeq) {
+          maxSeq = rec.seq;
+        }
       }
       return { records: next, lastSeq: maxSeq };
     });
@@ -171,6 +200,7 @@ export const useLogsStore = create<LogsState>((set, get) => ({
 
     const transport = transportOverride ?? getTransport();
     let attempt = 0;
+    let isReconnect = false;
 
     const connect = async () => {
       if (gen !== streamGeneration) return;
@@ -182,13 +212,22 @@ export const useLogsStore = create<LogsState>((set, get) => ({
       const state = get();
       const streamKey = currentStreamKey(state);
       const sameStream = lastStreamFilterKey === streamKey;
+      if (!sameStream) {
+        lastTailStartSeq = 0;
+      }
       lastStreamFilterKey = streamKey;
 
       const controller = new AbortController();
       activeAbortController = controller;
       set({ streaming: true, error: null });
 
-      const lastEventId = sameStream && state.lastSeq > 0 ? state.lastSeq : undefined;
+      // Only send Last-Event-ID on automatic reconnect retries within an active
+      // stream session so fresh mounts/unpauses always receive a respawned
+      // child's seq=1..M tail instead of filtering it out behind a stale cursor.
+      const lastEventId =
+        isReconnect && sameStream && state.lastSeq > 0 ? state.lastSeq : undefined;
+      let streamSeq = 0;
+      let firstRecordInConn = true;
 
       try {
         await transport.streamLogs(
@@ -201,7 +240,41 @@ export const useLogsStore = create<LogsState>((set, get) => ({
             onRecord: (rec) => {
               if (gen !== streamGeneration || controller.signal.aborted) return;
               attempt = 0;
-              get().pushRecord(rec);
+              const isFirst = firstRecordInConn;
+              const prevStreamSeq = streamSeq;
+              firstRecordInConn = false;
+              streamSeq = rec.seq;
+
+              set((s) => {
+                const liveRegression = !isFirst && rec.seq <= prevStreamSeq;
+                const freshTailRegression =
+                  isFirst &&
+                  lastEventId === undefined &&
+                  s.records.length > 0 &&
+                  ((lastTailStartSeq > 0 && rec.seq < lastTailStartSeq) ||
+                    rec.seq < s.records[0]!.seq);
+                const reconnectRegression =
+                  isFirst && lastEventId !== undefined && rec.seq <= s.lastSeq;
+
+                if (liveRegression || freshTailRegression || reconnectRegression) {
+                  lastTailStartSeq = rec.seq;
+                  return { records: [rec], lastSeq: rec.seq };
+                }
+
+                const merged = mergeLogRecord(s.records, rec, s.maxRecords);
+                if (merged.epochReset) {
+                  lastTailStartSeq = rec.seq;
+                  return { records: merged.records, lastSeq: rec.seq };
+                }
+
+                if (isFirst && lastEventId === undefined && rec.seq > lastTailStartSeq) {
+                  lastTailStartSeq = rec.seq;
+                }
+                return {
+                  records: merged.records,
+                  lastSeq: Math.max(s.lastSeq, rec.seq),
+                };
+              });
             },
             onError: (err) => {
               if (gen !== streamGeneration || controller.signal.aborted) return;
@@ -217,6 +290,7 @@ export const useLogsStore = create<LogsState>((set, get) => ({
         }
         set({ streaming: false });
         if (!get().paused && !useAuthStore.getState().authRequired) {
+          isReconnect = true;
           const delay = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * 2 ** Math.min(attempt, 4));
           attempt += 1;
           clearReconnectTimer();
@@ -233,9 +307,14 @@ export const useLogsStore = create<LogsState>((set, get) => ({
           set({ streaming: false, error: err.message });
           return;
         }
+        if (err instanceof ApiError && err.status === 404) {
+          set({ streaming: false, error: err.message });
+          return;
+        }
         const message = err instanceof Error ? err.message : 'Log stream disconnected';
         set({ streaming: false, error: message });
         if (!get().paused && !useAuthStore.getState().authRequired) {
+          isReconnect = true;
           const delay = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * 2 ** Math.min(attempt, 4));
           attempt += 1;
           clearReconnectTimer();
@@ -272,6 +351,7 @@ export const useLogsStore = create<LogsState>((set, get) => ({
   },
 
   clear() {
+    lastTailStartSeq = 0;
     set({ records: [], lastSeq: 0, error: null });
   },
 
@@ -279,6 +359,9 @@ export const useLogsStore = create<LogsState>((set, get) => ({
     set((s) => {
       const sourceChanged =
         patch.sourceModel !== undefined && patch.sourceModel !== s.sourceModel;
+      if (sourceChanged) {
+        lastTailStartSeq = 0;
+      }
       return {
         levelFilter: patch.levelFilter ?? s.levelFilter,
         componentFilter: patch.componentFilter ?? s.componentFilter,
@@ -324,6 +407,7 @@ export const useLogsStore = create<LogsState>((set, get) => ({
       activeAbortController = null;
     }
     lastStreamFilterKey = null;
+    lastTailStartSeq = 0;
     set({
       maxRecords: DEFAULT_MAX_LOG_RECORDS,
       records: [],

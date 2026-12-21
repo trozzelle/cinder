@@ -323,13 +323,13 @@ describe('useLogsStore & Monitor Logs UI', () => {
         request_id: i === 1004 ? 'req_jump_77' : undefined,
       });
     }
-    // Duplicate seq 1005 is ignored
+    // Exact same-epoch duplicate seq 1005 is ignored
     store.pushRecord({
       seq: 1005,
       ts: '2026-12-21T00:00:00.000Z',
-      level: 'error',
+      level: 'info',
       component: 'router',
-      msg: 'duplicate',
+      msg: 'event 1005',
     });
 
     const state = useLogsStore.getState();
@@ -459,5 +459,207 @@ describe('useLogsStore & Monitor Logs UI', () => {
     expect(useUiStore.getState().activeWorkspace).toBe('monitor');
     expect(useUiStore.getState().monitorTab).toBe('logs');
     expect(useLogsStore.getState().searchQuery).toBe('req_trace_42');
+  });
+
+  it('handles child respawn seq resets across live streaming and stopStream/startStream remounts', async () => {
+    const seenLastEventIds: Array<number | undefined> = [];
+    let emitOnActive: ((rec: LogRecord) => void) | null = null;
+    let callIdx = 0;
+
+    const transport = makeLoggingTransport();
+    transport.streamLogs = vi.fn(async (_opts, handlers, signal, lastEventId) => {
+      seenLastEventIds.push(lastEventId);
+      const thisCall = callIdx++;
+      if (thisCall === 0) {
+        for (let seq = 1; seq <= 5; seq += 1) {
+          handlers.onRecord({
+            seq,
+            ts: `2026-12-21T12:00:0${seq}.000Z`,
+            level: 'info',
+            component: 'server',
+            msg: `epoch1-${seq}`,
+          });
+        }
+        emitOnActive = handlers.onRecord;
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) return resolve();
+          signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      } else {
+        for (let seq = 1; seq <= 3; seq += 1) {
+          handlers.onRecord({
+            seq,
+            ts: `2026-12-21T12:05:0${seq}.000Z`,
+            level: 'info',
+            component: 'server',
+            msg: `epoch3-${seq}`,
+          });
+        }
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) return resolve();
+          signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      }
+    });
+
+    useLogsStore.getState().setFilters({ sourceModel: 'qwen3-32b' });
+    useLogsStore.getState().startStream(transport);
+
+    await waitFor(() => {
+      expect(useLogsStore.getState().records).toHaveLength(5);
+    });
+    expect(seenLastEventIds[0]).toBeUndefined();
+    expect(useLogsStore.getState().lastSeq).toBe(5);
+
+    // Live respawn on the same active stream (seq resets to 1..2)
+    act(() => {
+      emitOnActive?.({
+        seq: 1,
+        ts: '2026-12-21T12:02:01.000Z',
+        level: 'info',
+        component: 'server',
+        msg: 'epoch2-1',
+      });
+      emitOnActive?.({
+        seq: 2,
+        ts: '2026-12-21T12:02:02.000Z',
+        level: 'info',
+        component: 'server',
+        msg: 'epoch2-2',
+      });
+    });
+
+    expect(useLogsStore.getState().records.map((r) => r.msg)).toEqual(['epoch2-1', 'epoch2-2']);
+    expect(useLogsStore.getState().lastSeq).toBe(2);
+
+    // Unmount/remount while child respawns again -> fresh startStream omits Last-Event-ID
+    useLogsStore.getState().stopStream();
+    useLogsStore.getState().startStream(transport);
+
+    await waitFor(() => {
+      expect(useLogsStore.getState().records.map((r) => r.msg)).toEqual([
+        'epoch3-1',
+        'epoch3-2',
+        'epoch3-3',
+      ]);
+    });
+    expect(seenLastEventIds[1]).toBeUndefined();
+    expect(useLogsStore.getState().lastSeq).toBe(3);
+
+    useLogsStore.getState().stopStream();
+  });
+
+  it('normalizes Log source choices to canonical router slots and stops retrying on HTTP 404', async () => {
+    const transport = makeLoggingTransport();
+    transport.getModels = vi.fn().mockResolvedValue([
+      { id: 'qwen3-32b', object: 'model', owned_by: 'cinder', loaded: true, state: 'ready' },
+      {
+        id: 'my-custom-overlay',
+        object: 'model',
+        owned_by: 'ollama',
+        custom_from: 'qwen3-32b',
+      },
+      {
+        id: 'qwen3-32b:coding-lora',
+        object: 'model',
+        owned_by: 'cinder',
+        parent: 'qwen3-32b',
+      },
+      {
+        id: 'qwen3-32b:fast',
+        object: 'model',
+        owned_by: 'cinder',
+        profile_of: 'qwen3-32b',
+      },
+      {
+        id: 'qwen-alias',
+        object: 'model',
+        owned_by: 'cinder',
+        alias_of: 'qwen3-32b',
+      },
+    ]);
+    await useTelemetryStore.getState().pollOnce(transport);
+
+    const { unmount } = render(<LogsConsole transport={transport} />);
+    const sourceSelect = screen.getByRole('combobox', { name: 'Log source' });
+    const optionValues = Array.from(sourceSelect.querySelectorAll('option')).map(
+      (opt) => (opt as HTMLOptionElement).value
+    );
+    expect(optionValues).toEqual(['', 'qwen3-32b']);
+    unmount();
+
+    // HTTP 404 ApiError stops reconnect retries immediately
+    vi.useFakeTimers();
+    try {
+      const stream404 = vi
+        .fn()
+        .mockRejectedValue(new ApiError(404, 'model_not_found', 'model_not_found'));
+      const t404 = makeLoggingTransport();
+      t404.streamLogs = stream404;
+
+      useLogsStore.getState().stopStream();
+      useLogsStore.getState().startStream(t404);
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(stream404).toHaveBeenCalledTimes(1);
+      expect(useLogsStore.getState().streaming).toBe(false);
+      expect(useLogsStore.getState().error).toBe('model_not_found');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pauses stream and search backfill while authRequired is true and resumes on AuthGate unlock', async () => {
+    const transport = makeLoggingTransport();
+    await useTelemetryStore.getState().pollOnce(transport);
+    useAuthStore.getState().requireAuth('API key required');
+    useLogsStore.getState().setFilters({ searchQuery: 'req_abc123' });
+
+    render(<LogsConsole transport={transport} />);
+
+    // Wait past search debounce — neither streamLogs nor getLogs should fire while locked
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(transport.streamLogs).not.toHaveBeenCalled();
+    expect(transport.getLogs).not.toHaveBeenCalled();
+    expect(screen.getByText('Auth required')).toBeInTheDocument();
+
+    // Unlock AuthGate -> LogsConsole automatically resumes streaming and search backfill
+    act(() => {
+      useAuthStore.setState({ authRequired: false, authError: null });
+    });
+
+    await waitFor(() => {
+      expect(transport.streamLogs).toHaveBeenCalledTimes(1);
+      expect(transport.getLogs).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('POST /v1/chat/completions 200')).toBeInTheDocument();
+    });
+  });
+
+  it('locks Runtime Level and Log Prompts controls while Full Logging is active', async () => {
+    const transport = makeLoggingTransport({
+      initialLogging: {
+        level: 'debug',
+        format: 'text',
+        log_prompts: true,
+        full_logging: true,
+        os_log: false,
+        file_enabled: false,
+      },
+    });
+    await useTelemetryStore.getState().pollOnce(transport);
+
+    render(<LogsConsole transport={transport} />);
+
+    const levelSelect = screen.getByRole('combobox', { name: 'Runtime log level' });
+    const promptsSwitch = screen.getByRole('switch', { name: 'Log Prompts' });
+    const fullSwitch = screen.getByRole('switch', { name: 'Full Logging' });
+    const disableBtn = screen.getByRole('button', { name: 'Disable Verbose Capture' });
+
+    expect(levelSelect).toBeDisabled();
+    expect(promptsSwitch).toBeDisabled();
+    expect(fullSwitch).not.toBeDisabled();
+    expect(disableBtn).not.toBeDisabled();
+    expect(levelSelect).toHaveAttribute('title', expect.stringContaining('Full Logging'));
+    expect(promptsSwitch).toHaveAttribute('title', expect.stringContaining('Full Logging'));
   });
 });

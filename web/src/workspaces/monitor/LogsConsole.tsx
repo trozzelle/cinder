@@ -15,9 +15,15 @@ import { Badge, type BadgeTone } from '../../design-system/Badge';
 import { Button } from '../../design-system/Button';
 import { Card } from '../../design-system/Card';
 import { ConfirmDialog } from '../../design-system/ConfirmDialog';
+import { useAuthStore } from '../../stores/auth';
 import { filterLogRecords, useLogsStore } from '../../stores/logs';
 import { useTelemetryStore } from '../../stores/telemetry';
-import type { CinderTransport, LogLevel, LogRecord } from '../../transport/types';
+import {
+  AuthRequiredError,
+  type CinderTransport,
+  type LogLevel,
+  type LogRecord,
+} from '../../transport/types';
 
 export interface LogsConsoleProps {
   transport: CinderTransport;
@@ -93,6 +99,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
 }
 
 export function LogsConsole({ transport }: LogsConsoleProps) {
+  const authRequired = useAuthStore((s) => s.authRequired);
   const logging = useTelemetryStore((s) => s.logging);
   const serverMode = useTelemetryStore((s) => s.serverMode);
   const models = useTelemetryStore((s) => s.models);
@@ -119,11 +126,11 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
   const updateLogConfig = useLogsStore((s) => s.updateLogConfig);
 
   const [pendingEnable, setPendingEnable] = useState<PendingVerboseToggle>(null);
-  const [expandedSeqs, setExpandedSeqs] = useState<Record<number, boolean>>({});
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (paused) {
+    if (paused || authRequired) {
       stopStream();
       return;
     }
@@ -131,11 +138,11 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
     return () => {
       stopStream();
     };
-  }, [transport, paused, sourceModel, startStream, stopStream]);
+  }, [transport, paused, authRequired, sourceModel, startStream, stopStream]);
 
   useEffect(() => {
     const q = searchQuery.trim();
-    if (!q) return;
+    if (!q || authRequired) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void transport
@@ -149,13 +156,17 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
             pushRecords(res.records);
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (!cancelled && err instanceof AuthRequiredError) {
+            useAuthStore.getState().requireAuth(err.message);
+          }
+        });
     }, 100);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [transport, sourceModel, searchQuery, pushRecords]);
+  }, [transport, authRequired, sourceModel, searchQuery, pushRecords]);
 
   const filteredRecords = useMemo(
     () => filterLogRecords(records, { levelFilter, componentFilter, searchQuery }),
@@ -178,13 +189,25 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
       }
     }
     for (const m of models) {
-      if (m.id && !seen.has(m.id)) {
-        seen.add(m.id);
-        list.push(m.id);
+      const canonicalId = m.custom_from ?? m.parent ?? m.profile_of ?? m.alias_of ?? m.id;
+      if (canonicalId && !seen.has(canonicalId)) {
+        seen.add(canonicalId);
+        list.push(canonicalId);
       }
     }
     return list;
   }, [serverMode, routerModels, models]);
+
+  useEffect(() => {
+    if (
+      serverMode === 'router' &&
+      sourceModel &&
+      sourceModelChoices.length > 0 &&
+      !sourceModelChoices.includes(sourceModel)
+    ) {
+      setFilters({ sourceModel: '' });
+    }
+  }, [serverMode, sourceModel, sourceModelChoices, setFilters]);
 
   const componentChoices = useMemo(() => {
     const set = new Set<string>();
@@ -196,9 +219,13 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
   }, [records, componentFilter]);
 
   const verboseCaptureActive = Boolean(logging?.full_logging || logging?.log_prompts);
+  const fullLoggingLocked = Boolean(logging?.full_logging);
+  const fullLoggingLockTitle =
+    'Effective level (debug) and prompt capture are locked on while Full Logging is enabled. Disable Full Logging first to change.';
 
   const connectionBadge = (() => {
     if (paused) return { tone: 'amber' as BadgeTone, label: 'Paused' };
+    if (authRequired) return { tone: 'amber' as BadgeTone, label: 'Auth required' };
     if (error) return { tone: 'red' as BadgeTone, label: error };
     if (streaming) return { tone: 'green' as BadgeTone, label: 'Live' };
     return { tone: 'neutral' as BadgeTone, label: 'Connecting' };
@@ -231,8 +258,8 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
     }
   }
 
-  function toggleRowExpand(seq: number) {
-    setExpandedSeqs((prev) => ({ ...prev, [seq]: !prev[seq] }));
+  function toggleRowExpand(rowKey: string) {
+    setExpandedRows((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
   }
 
   return (
@@ -298,12 +325,13 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
               <span className="font-medium text-[var(--text-secondary)]">Runtime Level</span>
               <select
                 aria-label="Runtime log level"
-                disabled={configBusy}
+                disabled={configBusy || fullLoggingLocked}
+                title={fullLoggingLocked ? fullLoggingLockTitle : undefined}
                 value={logging?.level ?? 'info'}
                 onChange={(e) =>
                   void updateLogConfig(transport, { level: e.target.value as LogLevel })
                 }
-                className="rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                className="rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {LEVEL_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -323,9 +351,10 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
               <Switch.Root
                 aria-label="Log Prompts"
                 checked={Boolean(logging?.log_prompts)}
-                disabled={configBusy}
+                disabled={configBusy || fullLoggingLocked}
+                title={fullLoggingLocked ? fullLoggingLockTitle : undefined}
                 onCheckedChange={handleToggleLogPrompts}
-                className="relative h-5 w-9 cursor-pointer rounded-full bg-[var(--border-strong)] transition-colors disabled:opacity-50 data-[state=checked]:bg-[var(--status-amber)]"
+                className="relative h-5 w-9 cursor-pointer rounded-full bg-[var(--border-strong)] transition-colors disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-[var(--status-amber)]"
               >
                 <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition-transform data-[state=checked]:translate-x-4.5" />
               </Switch.Root>
@@ -464,16 +493,17 @@ export function LogsConsole({ transport }: LogsConsoleProps) {
             <table className="w-full border-collapse text-left">
               <tbody>
                 {filteredRecords.map((rec) => {
-                  const expanded = Boolean(expandedSeqs[rec.seq]);
+                  const rowKey = `${rec.seq}:${rec.ts}`;
+                  const expanded = Boolean(expandedRows[rowKey]);
                   const hasDetails = Boolean(
                     rec.fields || rec.input_payload || rec.output_payload || rec.model
                   );
                   const fieldSummary = formatFieldSummary(rec);
                   return (
-                    <Fragment key={rec.seq}>
+                    <Fragment key={rowKey}>
                       <tr
                         data-testid={`log-row-${rec.seq}`}
-                        onClick={() => toggleRowExpand(rec.seq)}
+                        onClick={() => toggleRowExpand(rowKey)}
                         className={`cursor-pointer border-b border-[var(--border-hairline)] transition-colors hover:bg-[var(--bg-hover)] ${
                           expanded ? 'bg-[var(--bg-subtle)]/70' : ''
                         }`}
