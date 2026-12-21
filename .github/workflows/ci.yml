@@ -310,6 +310,29 @@ jobs:
           make tui
           make test-tui
 
+      - name: Cache npm and Playwright browsers for embedded Web UI
+        if: steps.changes.outputs.code == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.npm
+            ~/Library/Caches/ms-playwright
+          key: webui-macos15-v1-${{ hashFiles('web/package-lock.json') }}
+          restore-keys: |
+            webui-macos15-v1-
+
+      - name: Build and test embedded Web UI (React 19)
+        if: steps.changes.outputs.code == 'true'
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          make webui
+          npm --prefix web run typecheck
+          npm --prefix web run test
+          npx --prefix web playwright install chromium
+          npm --prefix web run test:e2e
+
       - name: Build CPU ASAN test binaries
         if: steps.changes.outputs.code == 'true'
         run: make -j"$(sysctl -n hw.ncpu)" test-asan-cpu-bins
