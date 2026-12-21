@@ -114,6 +114,11 @@ int sf_materialize_direct(const SafetensorsHfArchive &archive, const Safetensors
                           const TensorView &tv, std::vector<uint8_t> &out,
                           std::string *err = nullptr);
 
+bool sf_is_ple_metadata_canonical(const std::string &canon);
+
+int sf_extract_ple_metadata(const SafetensorsHfArchive &archive, ModelConfig &cfg,
+                            std::string *err = nullptr);
+
 int sf_classify_common_unquantized_tensor(const ModelConfig &cfg, const std::string &canon,
                                           const SafetensorsTensorEntry &entry,
                                           SfCommonTransform &out_kind, TensorView &out_tv,

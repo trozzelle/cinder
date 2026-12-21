@@ -1581,6 +1581,103 @@ void test_exl3_golden_tile_and_extra_paths()
 	std::printf("[PASS] exl3_golden_tile_and_extra_paths (ExLlamaV3 4bpw mcg + 4D shared-suh + odd-offset + legacy stacked)\n");
 }
 
+void test_exl3_qwen4_ple_metadata()
+{
+	TempDir tmp("exl3_qwen4_ple");
+	write_text(tmp.path / "config.json", R"({
+		"architectures": ["Qwen4MoeForConditionalGeneration"],
+		"model_type": "qwen4_moe",
+		"quantization_config": { "quant_method": "exl3", "codebook": "mcg", "bits": 3 },
+		"text_config": {
+			"model_type": "qwen4_moe_text",
+			"hidden_size": 128,
+			"num_hidden_layers": 2,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"head_dim": 32,
+			"vocab_size": 128,
+			"num_experts": 2,
+			"num_experts_per_tok": 1,
+			"moe_intermediate_size": 128,
+			"ple_layer_ids": [2],
+			"ple_embed_dim": 128,
+			"heads_per_ngram": 2,
+			"ngram_size": 3
+		}
+	})");
+
+	std::vector<SfTensor> tensors;
+	auto push_i64 = [&](const std::string &name, const std::vector<int64_t> &vals) {
+		SfTensor t;
+		t.name = name;
+		t.dtype = "I64";
+		t.shape = {vals.size()};
+		t.bytes.resize(vals.size() * 8u);
+		for (size_t i = 0u; i < vals.size(); ++i)
+			std::memcpy(t.bytes.data() + i * 8u, &vals[i], 8u);
+		tensors.push_back(std::move(t));
+	};
+
+	/* Minimal EXL3 mcg tensor (128x128, 3bpw -> halves=6 -> W16=48) */
+	{
+		const uint32_t K = 128u, N = 128u, halves = 6u;
+		SfTensor tr;
+		tr.name = "model.language_model.layers.1.ple.value_proj.trellis";
+		tr.dtype = "I16";
+		tr.shape = {K / 16u, N / 16u, 8u * halves};
+		tr.bytes.assign(exl3_trellis_nbytes(K, N, halves), 0u);
+		tensors.push_back(std::move(tr));
+
+		add_float_sf_tensor(tensors, "model.language_model.layers.1.ple.value_proj.suh", {K},
+		                    std::vector<float>(K, 1.0f), PlaneDtype::F16);
+		add_float_sf_tensor(tensors, "model.language_model.layers.1.ple.value_proj.svh", {N},
+		                    std::vector<float>(N, 1.0f), PlaneDtype::F16);
+
+		SfTensor mcg;
+		mcg.name = "model.language_model.layers.1.ple.value_proj.mcg";
+		mcg.dtype = "I32";
+		mcg.shape = {};
+		mcg.bytes.assign(4u, 0u);
+		tensors.push_back(std::move(mcg));
+	}
+
+	/* Qwen4 PLE I64 metadata constants + BF16 n-gram shard */
+	push_i64("model.language_model.layers.1.ple.ple_embedding.layer_multipliers", {13, 37, 71});
+	push_i64("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+	         {0, 64, 128, 192});
+	push_i64("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+	         {64, 64, 64, 64});
+	add_float_sf_tensor(
+		tensors,
+		"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+		{16u, 32u}, std::vector<float>(16u * 32u, 0.25f), PlaneDtype::BF16);
+
+	write_safetensors_file(tmp.path / "model.safetensors", tensors);
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(tmp.path.string(), store, &err) == 0 && store != nullptr,
+	      "open_model_store must succeed on Qwen4 EXL3 checkpoint with I64 PLE metadata");
+	if (store) {
+		ModelConfig cfg{};
+		CHECK(store->parse_model_config(cfg, &err) == 0, "parse_model_config Qwen4 EXL3");
+		CHECK(cfg.arch == ArchKind::Qwen4Exp, "Qwen4 EXL3 arch must be Qwen4Exp");
+		CHECK(cfg.ple_layer_multipliers == (std::vector<uint64_t>{13u, 37u, 71u}),
+		      "Qwen4 EXL3 ple_layer_multipliers must populate from I64 tensor");
+		CHECK(cfg.ple_head_offsets == (std::vector<uint32_t>{0u, 64u, 128u, 192u}),
+		      "Qwen4 EXL3 ple_head_offsets must populate from I64 tensor");
+		CHECK(cfg.ple_head_vocab_sizes == (std::vector<uint32_t>{64u, 64u, 64u, 64u}),
+		      "Qwen4 EXL3 ple_head_vocab_sizes must populate from I64 tensor");
+		CHECK(store->find_tensor("blk.1.ple_value.weight") != nullptr,
+		      "EXL3 ple_value.weight must resolve");
+		CHECK(store->find_tensor("per_layer_token_embd.shard.0.weight") != nullptr,
+		      "BF16 PLE shard_0 must resolve");
+		CHECK(store->find_tensor("blk.1.ple_layer_multipliers") == nullptr,
+		      "PLE I64 metadata tensor must not emit a weight recipe");
+	}
+	std::printf("[PASS] exl3_qwen4_ple_metadata\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1592,6 +1689,7 @@ int main()
 	test_exl3_cpu_e2e_dense_parity();
 	test_exl3_cpu_e2e_qwen35_moe_parity();
 	test_exl3_golden_tile_and_extra_paths();
+	test_exl3_qwen4_ple_metadata();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_exl3: %d FAILURES\n", g_fails);
