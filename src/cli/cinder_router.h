@@ -25,6 +25,7 @@
 #include "cli/cinder_router_config.h"
 #include "http_transport.h"
 #include "keep_awake.h"
+#include "log.h"
 #include "net_socket.h"
 
 #include <atomic>
@@ -65,6 +66,7 @@ struct RouterCliOverrides {
 	bool                        no_discover_cache = false;
 	std::optional<bool> keep_awake; /* --keep-awake / --no-keep-awake */
 	bool                        allow_auto_pull   = false;
+	log::LogConfigOverrides     log;
 };
 using PullModelFn = std::function<int(const PullModelOptions &,
                                       const PullProgressCallback &,
@@ -82,6 +84,7 @@ struct RouterServerOptions {
 	uint32_t     idle_reaper_interval_ms  = 5000u;
 	bool         allow_auto_pull          = false;
 	bool         enable_daemon_telemetry  = true;
+	bool         logger_initialized       = false;
 	std::optional<RouterCliOverrides> cli_overrides;
 	PullModelFn  pull_model_fn; /* optional test override; defaults to pull_hf_model() */
 	uint32_t keep_awake_grace_ms =
@@ -155,6 +158,13 @@ private:
 	ActiveKeepAwake::Lease keep_awake_lease();
 	void handle_observer_child_get(int client_fd, const http::HttpReplyContext &cors,
 	                               std::string_view req_target, std::string_view child_path);
+	void handle_logs_list(int client_fd, const http::HttpReplyContext &cors,
+	                      std::string_view req_target);
+	void handle_logs_stream(int client_fd, const http::HttpReplyContext &cors,
+	                        std::string_view req_target,
+	                        const std::unordered_map<std::string, std::string> &headers);
+	void handle_logs_config(int client_fd, const http::HttpReplyContext &cors,
+	                        const std::string &body);
 
 	/* Returns upstream HTTP status code, or 0 on transport / 502 / aborted forward. */
 	int forward_http_to_child(int client_fd, const http::HttpReplyContext &cors,
@@ -218,6 +228,7 @@ private:
 	std::atomic<size_t> max_request_body_bytes_{128u * 1024u * 1024u};
 	std::atomic<bool> stop_requested_{false};
 	bool              started_ = false;
+	std::atomic<int>  active_log_streams_{0};
 
 	std::thread accept_thread_;
 

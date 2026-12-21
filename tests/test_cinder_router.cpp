@@ -9,7 +9,9 @@
 #include "cli/cinder_router.h"
 #include "cli/cinder_service.h"
 #include "dflash2_model.h"
+#include "http_transport.h"
 #include "json.h"
+#include "log.h"
 
 #include <arpa/inet.h>
 #include <algorithm>
@@ -289,6 +291,7 @@ struct MockChildServer {
 	/* Observability for assertions */
 	mutable std::mutex mu;
 	std::string        last_auth_header;
+	std::string        last_request_id_header;
 	std::string        last_method;
 	std::string        last_path;
 	std::string        last_body;
@@ -296,6 +299,7 @@ struct MockChildServer {
 	std::map<std::string, std::string> stored_responses;
 	std::atomic<int>   resp_seq{1};
 	std::atomic<int>   requests_seen{0};
+	std::atomic<int>   logs_config_posts{0};
 	std::atomic<bool>  sse_disconnect_observed{false};
 	std::atomic<int64_t> sse_disconnect_ms{0};
 	std::atomic<bool>  slow_hold_active{false};
@@ -448,18 +452,24 @@ struct MockChildServer {
 			rl >> method >> target;
 		}
 		std::string auth_hdr;
+		std::string req_id_hdr;
 		std::string line;
 		while (std::getline(iss, line)) {
 			size_t c = line.find(':');
-			if (c != std::string::npos &&
-			    lower_str(trim_str(line.substr(0u, c))) == "authorization") {
-				auth_hdr = trim_str(line.substr(c + 1u));
-			}
+			if (c == std::string::npos)
+				continue;
+			const std::string k = lower_str(trim_str(line.substr(0u, c)));
+			const std::string v = trim_str(line.substr(c + 1u));
+			if (k == "authorization")
+				auth_hdr = v;
+			else if (k == "x-request-id")
+				req_id_hdr = v;
 		}
 
 		{
 			std::lock_guard<std::mutex> lk(mu);
 			last_auth_header = auth_hdr;
+			last_request_id_header = req_id_hdr;
 			last_method      = method;
 			last_path        = target;
 			last_body        = body;
@@ -491,6 +501,18 @@ struct MockChildServer {
 			}
 		}
 
+		if (method == "POST" && target == "/v1/logs/config") {
+			logs_config_posts.fetch_add(1);
+			const std::string resp_b = R"({"status":"ok","warning":""})";
+			std::ostringstream oss;
+			oss << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+			    << "Content-Length: " << resp_b.size() << "\r\nConnection: close\r\n\r\n"
+			    << resp_b;
+			std::string s = oss.str();
+			(void)send_all(cfd, s.data(), s.size());
+			::close(cfd);
+			return;
+		}
 		if (method == "GET" || method == "DELETE") {
 			std::string req_path = target;
 			std::string query;
@@ -5658,6 +5680,267 @@ bool test_observer_telemetry_proxy_routes()
 	return true;
 }
 
+bool test_router_logging_api_and_propagation()
+{
+	/* 1. [router] TOML keys + CLI flag parsing */
+	{
+		const std::string dir = make_temp_dir("rlog_cfg");
+		const std::string mdir = dir + "/models";
+		std::filesystem::create_directories(mdir);
+		const std::string toml_path = dir + "/router.toml";
+		{
+			std::ofstream ofs(toml_path);
+			ofs << "[router]\n"
+			    << "discover_cache = false\n"
+			    << "log_level = \"warn\"\n"
+			    << "log_format = \"json\"\n"
+			    << "log_max_mb = 25\n"
+			    << "log_backups = 4\n"
+			    << "os_log = false\n"
+			    << "log_prompts = true\n"
+			    << "full_logging = false\n";
+		}
+		RouterConfig cfg;
+		std::string err;
+		CHECK(load_router_config(toml_path, mdir, false, cfg, &err) == 0, err.c_str());
+		CHECK(cfg.log.level && *cfg.log.level == log::LogLevel::Warn, "toml log_level");
+		CHECK(cfg.log.format && *cfg.log.format == log::LogFormat::Json, "toml log_format");
+		CHECK(cfg.log.max_file_mb && *cfg.log.max_file_mb == 25u, "toml log_max_mb");
+		CHECK(cfg.log.max_backups && *cfg.log.max_backups == 4u, "toml log_backups");
+		CHECK(cfg.log.os_log && !*cfg.log.os_log, "toml os_log");
+		CHECK(cfg.log.log_prompts && *cfg.log.log_prompts, "toml log_prompts");
+		CHECK(cfg.log.full_logging && !*cfg.log.full_logging, "toml full_logging");
+
+		RouterCliOverrides ov;
+		std::string cli_err;
+		CHECK(parse_router_cli_args({"--router", "--log-level", "debug", "--log-format",
+		                             "text", "--log-max-mb=10", "--log-backups=2",
+		                             "--no-os-log", "--log-prompts", "--full-logging"},
+		                            ov, cli_err) == 0,
+		      cli_err.c_str());
+		CHECK(ov.log.level && *ov.log.level == log::LogLevel::Debug, "cli log_level");
+		CHECK(ov.log.format && *ov.log.format == log::LogFormat::Text, "cli log_format");
+		CHECK(ov.log.max_file_mb && *ov.log.max_file_mb == 10u, "cli log_max_mb");
+		CHECK(ov.log.max_backups && *ov.log.max_backups == 2u, "cli log_backups");
+		CHECK(ov.log.os_log && !*ov.log.os_log, "cli no-os-log");
+		CHECK(ov.log.log_prompts && *ov.log.log_prompts, "cli log_prompts");
+		CHECK(ov.log.full_logging && *ov.log.full_logging, "cli full_logging");
+
+		CHECK(parse_router_cli_args({"--log-max-mb", "0"}, ov, cli_err) != 0,
+		      "reject out-of-range --log-max-mb");
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+	}
+
+	/* 2. Live router server: X-Request-Id forwarding, ?model=<id> JSONL + SSE tailing without
+	 *    waking dormant models, and POST /v1/logs/config propagation to Ready children only. */
+	log::LogConfig lcfg;
+	lcfg.level = log::LogLevel::Info;
+	lcfg.stderr_enabled = false;
+	CHECK(log::init(lcfg) == 0, "log::init");
+
+	const std::string dir = make_temp_dir("rlog_srv");
+	const std::string rdir = dir + "/runtime";
+	std::filesystem::create_directories(rdir);
+
+	MockCluster mc;
+	std::atomic<int> dormant_spawns{0};
+
+	RouterConfig cfg;
+	cfg.discover_cache = false;
+	cfg.max_loaded = 4u;
+	cfg.idle_ttl_sec = 0u;
+	cfg.host = "127.0.0.1";
+	cfg.port = 0u;
+	{
+		RouterModelConfig m1;
+		m1.id = "m1";
+		m1.model = "m1";
+		m1.model_path = "/models/m1.gguf";
+		m1.pin = false;
+		m1.context_len = 4096u;
+		cfg.models.push_back(m1);
+
+		RouterModelConfig m2;
+		m2.id = "m2-dormant";
+		m2.model = "m2-dormant";
+		m2.model_path = "/models/m2.gguf";
+		m2.pin = false;
+		m2.context_len = 4096u;
+		cfg.models.push_back(m2);
+	}
+
+	ChildProcessOps ops = mc.make_ops();
+	auto orig_spawn = ops.spawn_and_wait_ready;
+	ops.spawn_and_wait_ready = [&](const RouterModelConfig &m, const FitPlan &pl,
+	                               const std::string &tok, uint16_t &out_port, pid_t &out_pid,
+	                               std::string &serr) -> int {
+		if (m.id == "m2-dormant") {
+			++dormant_spawns;
+			return -EIO;
+		}
+		return orig_spawn(m, pl, tok, out_port, out_pid, serr);
+	};
+
+	RouterServerOptions sopts;
+	sopts.config = cfg;
+	sopts.api_key = "router-log-key";
+	sopts.runtime_dir = rdir;
+	sopts.logger_initialized = true;
+	sopts.keep_awake_ops = KeepAwakeOps{};
+
+	CinderRouterServer srv(InstallPaths{}, sopts, ops);
+	std::string err;
+	CHECK(srv.start(&err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth{
+		{"Authorization", "Bearer router-log-key"}};
+
+	/* /v1/status includes "logging" block */
+	{
+		auto r = http_request(port, "GET", "/v1/status", "", auth);
+		CHECK(r.status == 200, "status 200");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0 && j.find("logging") != nullptr,
+		      "router /v1/status has logging block");
+	}
+
+	std::shared_ptr<MockChildServer> child_m1;
+	/* Load m1 via chat request with X-Request-Id and verify forwarding + echo */
+	{
+		std::vector<std::pair<std::string, std::string>> hdrs = auth;
+		hdrs.emplace_back("X-Request-Id", "req-rtr-fwd-1");
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+		                      R"({"model":"m1","messages":[{"role":"user","content":"hi"}]})",
+		                      hdrs);
+		CHECK(r.status == 200, "forwarded chat 200");
+		CHECK(r.headers["x-request-id"] == "req-rtr-fwd-1",
+		      "router echoes X-Request-Id");
+		{
+			std::lock_guard<std::mutex> lk(mc.mu);
+			auto pid_it = mc.latest_pid_by_model.find("m1");
+			CHECK(pid_it != mc.latest_pid_by_model.end(), "m1 spawned");
+			child_m1 = mc.children[pid_it->second];
+			CHECK(child_m1 != nullptr, "m1 child pointer");
+		}
+		std::lock_guard<std::mutex> lk(child_m1->mu);
+		CHECK(child_m1->last_request_id_header == "req-rtr-fwd-1",
+		      "child received forwarded X-Request-Id");
+	}
+
+	/* Write JSONL + plain stderr lines for m2-dormant WITHOUT waking it */
+	const std::string m2_log = rdir + "/" + child_runtime_stem("m2-dormant") + ".log";
+	{
+		log::LogRecord r1;
+		r1.seq = 1u;
+		r1.ts_ms = 1700000000000LL;
+		r1.level = log::LogLevel::Info;
+		r1.component = "server";
+		r1.message = "dormant_prev_run";
+		std::ofstream ofs(m2_log, std::ios::app);
+		ofs << log::format_record_json(r1) << "\n";
+		ofs << "unstructured stderr line\n";
+	}
+	{
+		auto r = http_request(port, "GET", "/v1/logs?model=m2-dormant", "", auth);
+		CHECK(r.status == 200, "GET /v1/logs?model=m2-dormant 200");
+		JsonValue j;
+		CHECK(json_parse(r.body, j) == 0, "parse child logs");
+		CHECK(j["records"].as_array().size() == 2u, "expected 2 child log records");
+		CHECK(dormant_spawns.load() == 0,
+		      "reading ?model= logs must NOT wake dormant model");
+
+		auto r404 = http_request(port, "GET", "/v1/logs?model=does-not-exist", "", auth);
+		CHECK(r404.status == 404, "unknown ?model= returns 404");
+		auto rempty = http_request(port, "GET", "/v1/logs?model=", "", auth);
+		CHECK(rempty.status == 404, "empty ?model= returns 404");
+	}
+
+	/* SSE GET /v1/logs/stream?model=m2-dormant tails new JSONL lines */
+	{
+		int sfd = connect_loopback(port);
+		CHECK(sfd >= 0, "connect SSE");
+		const std::string req =
+			"GET /v1/logs/stream?model=m2-dormant HTTP/1.1\r\nHost: 127.0.0.1:" +
+			std::to_string(port) +
+			"\r\nAuthorization: Bearer router-log-key\r\nLast-Event-ID: 1\r\nConnection: close\r\n\r\n";
+		CHECK(send_all(sfd, req.data(), req.size()), "send SSE req");
+		http::HttpResponseHead sh;
+		std::string leftover;
+		CHECK(http::read_http_response_head(sfd, leftover, sh, 3000, nullptr) == 0,
+		      "read SSE head");
+		CHECK(sh.status_code == 200, "child SSE 200");
+
+		log::LogRecord r_live;
+		r_live.seq = 3u;
+		r_live.ts_ms = 1700000002000LL;
+		r_live.level = log::LogLevel::Warn;
+		r_live.component = "metal";
+		r_live.message = "child_tail_live_event";
+		{
+			std::ofstream ofs(m2_log, std::ios::app);
+			ofs << log::format_record_json(r_live) << "\n";
+		}
+
+		http::IncrementalChunkDecoder cdec;
+		http::SseFrameParser sse_parser;
+		std::vector<http::SseEvent> evs;
+		auto feed = [&](std::string_view sv) {
+			std::string dec;
+			(void)cdec.feed(sv, dec);
+			if (!dec.empty()) {
+				sse_parser.feed(dec, [&](const http::SseEvent &ev) {
+					evs.push_back(ev);
+					return true;
+				});
+			}
+		};
+		if (!leftover.empty())
+			feed(leftover);
+		const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		char buf[2048];
+		while (evs.size() < 2u && std::chrono::steady_clock::now() < dl) {
+			pollfd pfd{sfd, POLLIN, 0};
+			if (::poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
+				ssize_t n = ::recv(sfd, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				feed(std::string_view(buf, static_cast<size_t>(n)));
+			}
+		}
+		::close(sfd);
+		bool saw_tail = false;
+		for (const auto &ev : evs) {
+			if (ev.data.find("child_tail_live_event") != std::string::npos)
+				saw_tail = true;
+		}
+		CHECK(saw_tail, "expected live tailed child SSE event");
+	}
+
+	/* POST /v1/logs/config propagates to Ready m1 without waking m2-dormant */
+	{
+		std::vector<std::pair<std::string, std::string>> hdrs = auth;
+		hdrs.emplace_back("X-Request-Id", "req-cfg-prop");
+		auto r = http_request(port, "POST", "/v1/logs/config",
+		                      R"({"level":"debug","log_prompts":true})", hdrs);
+		CHECK(r.status == 200, "POST /v1/logs/config 200");
+		CHECK(dormant_spawns.load() == 0,
+		      "POST /v1/logs/config must NOT wake dormant models");
+		CHECK(child_m1->logs_config_posts.load() == 1,
+		      "Ready child received forwarded POST /v1/logs/config");
+		std::lock_guard<std::mutex> lk(child_m1->mu);
+		CHECK(child_m1->last_request_id_header == "req-cfg-prop",
+		      "child config forward carried X-Request-Id");
+	}
+
+	srv.stop();
+	log::shutdown();
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::printf("[PASS] test_router_logging_api_and_propagation\n");
+	return true;
+}
+
 int main()
 {
 	(void)test_health_auth_and_cors();
@@ -5688,6 +5971,7 @@ int main()
 	(void)test_upstream_malformed_response_headers_return_502();
 	(void)test_multiline_sse_model_rewrite_and_response_id_capture();
 	(void)test_observer_telemetry_proxy_routes();
+	(void)test_router_logging_api_and_propagation();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

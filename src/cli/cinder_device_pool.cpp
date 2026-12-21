@@ -12,6 +12,7 @@
 #include "eagle3_model.h"
 #include "engine_options.h"
 #include "http_transport.h"
+#include "log.h"
 #include "lora.h"
 #include "model_memory_geometry.h"
 
@@ -1013,6 +1014,15 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 	calibration_match_ = cal_hints.match;
 	if (ops_.update_calibration_options)
 		ops_.update_calibration_options(cfg.calibration_path, cfg.no_calibration);
+	if (cfg.log.level.has_value())
+		runtime_log_overrides_.level = cfg.log.level;
+	if (cfg.log.log_prompts.has_value())
+		runtime_log_overrides_.log_prompts = cfg.log.log_prompts;
+	if (cfg.log.full_logging.has_value())
+		runtime_log_overrides_.full_logging = cfg.log.full_logging;
+	runtime_log_overrides_.format = log::LogFormat::Json;
+	if (ops_.update_log_options)
+		ops_.update_log_options(runtime_log_overrides_);
 
 	std::vector<std::unique_ptr<Slot>> next;
 	next.reserve(cfg.models.size() + slots_.size());
@@ -1833,6 +1843,30 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 	return 0;
 }
 
+void DevicePoolManager::set_runtime_log_overrides(std::optional<log::LogLevel> level,
+                                                  std::optional<bool> log_prompts,
+                                                  std::optional<bool> full_logging)
+{
+	std::lock_guard<std::mutex> lk(mu_);
+	if (level.has_value())
+		runtime_log_overrides_.level = level;
+	if (log_prompts.has_value())
+		runtime_log_overrides_.log_prompts = log_prompts;
+	if (full_logging.has_value())
+		runtime_log_overrides_.full_logging = full_logging;
+	if (runtime_log_overrides_.full_logging.value_or(false))
+		runtime_log_overrides_.log_prompts = true;
+	runtime_log_overrides_.format = log::LogFormat::Json;
+	if (ops_.update_log_options)
+		ops_.update_log_options(runtime_log_overrides_);
+}
+
+log::LogConfigOverrides DevicePoolManager::runtime_log_overrides() const
+{
+	std::lock_guard<std::mutex> lk(mu_);
+	return runtime_log_overrides_;
+}
+
 PoolStatusSnapshot DevicePoolManager::snapshot() const
 {
 	std::lock_guard<std::mutex> lk(mu_);
@@ -1999,7 +2033,8 @@ bool is_mid_engine_spec(const EngineOptionSpec &spec)
 std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, const FitPlan &plan,
                                                 const std::string &port_file,
                                                 const std::string &calibration_path,
-                                                bool no_calibration)
+                                                bool no_calibration,
+                                                const log::LogConfigOverrides *log_ov)
 {
 	std::vector<std::string> a;
 	auto add = [&](const char *flag, const std::string &value) {
@@ -2215,6 +2250,15 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m, cons
 
 	/* The router owns the single keep-awake power assertion; children must not take their own. */
 	a.push_back("--no-keep-awake");
+	if (log_ov != nullptr) {
+		add("--log-format", "json");
+		if (log_ov->level.has_value())
+			add("--log-level", log::log_level_name(*log_ov->level));
+		if (log_ov->log_prompts.value_or(false))
+			a.push_back("--log-prompts");
+		if (log_ov->full_logging.value_or(false))
+			a.push_back("--full-logging");
+	}
 	for (size_t i = 0u; i < m.extra_args.size();) {
 		const size_t next_i = next_engine_serve_arg_index(m.extra_args, i);
 		if (emit_resolved_chunk && m.extra_args[i] == "--prefill-chunk") {
@@ -2277,6 +2321,235 @@ std::string read_child_log_tail(const std::string &runtime_dir, const std::strin
 	::close(fd);
 	while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' '))
 		out.pop_back();
+	return out;
+}
+
+namespace {
+
+bool child_ascii_icontains(std::string_view haystack, std::string_view needle)
+{
+	if (needle.empty())
+		return true;
+	if (haystack.size() < needle.size())
+		return false;
+	for (size_t i = 0u; i + needle.size() <= haystack.size(); ++i) {
+		bool ok = true;
+		for (size_t j = 0u; j < needle.size(); ++j) {
+			if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+			    std::tolower(static_cast<unsigned char>(needle[j]))) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok)
+			return true;
+	}
+	return false;
+}
+
+bool match_child_log_filter(const log::LogRecord &rec, const log::LogFilter &filter)
+{
+	if (rec.seq <= filter.after_seq)
+		return false;
+	if (static_cast<uint8_t>(rec.level) > static_cast<uint8_t>(filter.min_level))
+		return false;
+	if (!filter.component.empty() && rec.component != filter.component)
+		return false;
+	if (!filter.model.empty() && rec.model != filter.model)
+		return false;
+	if (!filter.query.empty()) {
+		const bool hit = child_ascii_icontains(rec.message, filter.query) ||
+		                 child_ascii_icontains(rec.component, filter.query) ||
+		                 child_ascii_icontains(rec.request_id, filter.query) ||
+		                 child_ascii_icontains(rec.model, filter.query);
+		if (!hit)
+			return false;
+	}
+	return true;
+}
+
+void parse_child_log_lines(std::string_view data, std::string_view model_id,
+                           int64_t fallback_ts_ms, uint64_t &synthetic_seq,
+                           const log::LogFilter &filter, uint64_t &max_seen_seq,
+                           std::vector<log::LogRecord> &out)
+{
+	size_t line_no = 0u;
+	size_t pos = 0u;
+	while (pos < data.size()) {
+		const size_t nl = data.find('\n', pos);
+		std::string_view line = (nl == std::string_view::npos)
+		                                ? data.substr(pos)
+		                                : data.substr(pos, nl - pos);
+		pos = (nl == std::string_view::npos) ? data.size() : (nl + 1u);
+		if (!line.empty() && line.back() == '\r')
+			line.remove_suffix(1u);
+		if (line.empty())
+			continue;
+
+		++line_no;
+		log::LogRecord rec;
+		if (!log::parse_record_json(line, rec)) {
+			rec = log::LogRecord{};
+			rec.ts_ms = fallback_ts_ms;
+			rec.level = log::LogLevel::Info;
+			rec.component = "child";
+			rec.message = std::string(line);
+		}
+		if (rec.model.empty())
+			rec.model.assign(model_id);
+		if (rec.seq == 0u) {
+			rec.seq = std::max<uint64_t>(static_cast<uint64_t>(line_no),
+			                             synthetic_seq + 1u);
+		}
+		if (rec.seq > synthetic_seq)
+			synthetic_seq = rec.seq;
+		if (rec.seq > max_seen_seq)
+			max_seen_seq = rec.seq;
+
+		if (match_child_log_filter(rec, filter) &&
+		    (filter.limit == 0u || out.size() < filter.limit)) {
+			out.push_back(std::move(rec));
+		}
+	}
+}
+
+bool read_fd_range(int fd, off_t start, size_t want, std::string &out)
+{
+	out.resize(want);
+	size_t got = 0u;
+	while (got < want) {
+		const ssize_t n =
+			::pread(fd, out.data() + got, want - got, start + static_cast<off_t>(got));
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			out.clear();
+			return false;
+		}
+		if (n == 0)
+			break;
+		got += static_cast<size_t>(n);
+	}
+	out.resize(got);
+	return true;
+}
+
+} /* namespace */
+
+std::vector<log::LogRecord> read_child_log_records(const std::string &runtime_dir,
+                                                   const std::string &model_id,
+                                                   const log::LogFilter &filter,
+                                                   uint64_t *next_seq_out,
+                                                   ChildLogCursor *cursor_out)
+{
+	constexpr uint64_t kMaxScanBytes = 4u * 1024u * 1024u;
+	std::vector<log::LogRecord> out;
+	uint64_t max_seen_seq = filter.after_seq;
+	if (next_seq_out)
+		*next_seq_out = filter.after_seq;
+	if (cursor_out)
+		*cursor_out = ChildLogCursor{};
+
+	const std::string path = runtime_dir + "/" + child_runtime_stem(model_id) + ".log";
+	const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return out;
+
+	struct stat st{};
+	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		::close(fd);
+		return out;
+	}
+
+	const uint64_t size = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
+	const uint64_t start = (size > kMaxScanBytes) ? (size - kMaxScanBytes) : 0u;
+	const size_t want = static_cast<size_t>(size - start);
+
+	std::string buf;
+	if (want > 0u)
+		(void)read_fd_range(fd, static_cast<off_t>(start), want, buf);
+	::close(fd);
+
+	size_t view_off = 0u;
+	if (start > 0u) {
+		const size_t nl = buf.find('\n');
+		if (nl == std::string::npos)
+			buf.clear();
+		else
+			view_off = nl + 1u;
+	}
+
+	const std::string_view slice(buf.data() + view_off, buf.size() - view_off);
+	uint64_t synthetic_seq = 0u;
+	const int64_t fallback_ts_ms = static_cast<int64_t>(st.st_mtime) * 1000LL;
+	parse_child_log_lines(slice, model_id, fallback_ts_ms, synthetic_seq, filter, max_seen_seq,
+	                      out);
+
+	if (cursor_out) {
+		cursor_out->dev = static_cast<uint64_t>(st.st_dev);
+		cursor_out->ino = static_cast<uint64_t>(st.st_ino);
+		const size_t last_nl = slice.rfind('\n');
+		cursor_out->offset = (last_nl == std::string_view::npos)
+		                             ? (start + view_off)
+		                             : (start + view_off + last_nl + 1u);
+		cursor_out->synthetic_seq = synthetic_seq;
+	}
+	if (next_seq_out)
+		*next_seq_out = out.empty() ? max_seen_seq : out.back().seq;
+	return out;
+}
+
+std::vector<log::LogRecord> poll_child_log_records(const std::string &runtime_dir,
+                                                   const std::string &model_id,
+                                                   const log::LogFilter &filter,
+                                                   ChildLogCursor &cursor)
+{
+	constexpr uint64_t kMaxScanBytes = 4u * 1024u * 1024u;
+	std::vector<log::LogRecord> out;
+
+	const std::string path = runtime_dir + "/" + child_runtime_stem(model_id) + ".log";
+	const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return out;
+
+	struct stat st{};
+	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		::close(fd);
+		return out;
+	}
+
+	const uint64_t cur_dev = static_cast<uint64_t>(st.st_dev);
+	const uint64_t cur_ino = static_cast<uint64_t>(st.st_ino);
+	const uint64_t size = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
+
+	if (cur_dev != cursor.dev || cur_ino != cursor.ino || size < cursor.offset) {
+		cursor.dev = cur_dev;
+		cursor.ino = cur_ino;
+		cursor.offset = (size > kMaxScanBytes) ? (size - kMaxScanBytes) : 0u;
+	}
+	if (size == cursor.offset) {
+		::close(fd);
+		return out;
+	}
+
+	const uint64_t avail = std::min<uint64_t>(size - cursor.offset, kMaxScanBytes);
+	std::string buf;
+	if (!read_fd_range(fd, static_cast<off_t>(cursor.offset), static_cast<size_t>(avail), buf)) {
+		::close(fd);
+		return out;
+	}
+	::close(fd);
+
+	const size_t last_nl = buf.rfind('\n');
+	if (last_nl == std::string::npos)
+		return out; /* wait for complete line */
+
+	const std::string_view complete(buf.data(), last_nl + 1u);
+	uint64_t max_seen = cursor.synthetic_seq;
+	const int64_t fallback_ts_ms = static_cast<int64_t>(st.st_mtime) * 1000LL;
+	parse_child_log_lines(complete, model_id, fallback_ts_ms, cursor.synthetic_seq, filter,
+	                      max_seen, out);
+	cursor.offset += static_cast<uint64_t>(last_nl + 1u);
 	return out;
 }
 
@@ -2480,13 +2753,16 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 	/* Everything the child needs is built before fork(): only async-signal-safe calls follow it. */
 	std::string cal_path;
 	bool no_cal = false;
+	log::LogConfigOverrides log_ov;
 	{
 		std::lock_guard<std::mutex> lk(st.mu);
 		cal_path = st.opts.calibration_path;
 		no_cal = st.opts.no_calibration;
+		log_ov = st.opts.log;
 	}
+	log_ov.format = log::LogFormat::Json;
 	std::vector<std::string> argv_s{bin};
-	for (auto &a : build_child_serve_args(m, plan, port_file, cal_path, no_cal))
+	for (auto &a : build_child_serve_args(m, plan, port_file, cal_path, no_cal, &log_ov))
 		argv_s.push_back(std::move(a));
 	std::vector<char *> argv;
 	for (auto &s : argv_s)
@@ -2726,6 +3002,10 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 		std::lock_guard<std::mutex> lk(st->mu);
 		st->opts.calibration_path = cal_path;
 		st->opts.no_calibration = no_cal;
+	};
+	ops.update_log_options = [st](const log::LogConfigOverrides &log_ov) {
+		std::lock_guard<std::mutex> lk(st->mu);
+		st->opts.log = log_ov;
 	};
 	return ops;
 }

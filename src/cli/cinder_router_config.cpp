@@ -1331,7 +1331,15 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	                                  "weights",
 	                                  "moe_cache_gb",
 	                                  "moe_cache_slots",
-	                                  "moe_cold_tier"},
+	                                  "moe_cold_tier",
+	                                  "log_level",
+	                                  "log_format",
+	                                  "log_file",
+	                                  "log_max_mb",
+	                                  "log_backups",
+	                                  "os_log",
+	                                  "log_prompts",
+	                                  "full_logging"},
 	                                 "[router]"))
 		return rc;
 
@@ -1438,6 +1446,65 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 	if (int rc = get_enum(d, t, "moe_cold_tier", "auto, gpu-stream or cpu",
 	                      parse_moe_cold_tier_str, cfg.moe_cold_tier, present))
 		return rc;
+	if (const TomlValue *lv = t.find("log_level")) {
+		log::LogLevel lvl = log::LogLevel::Info;
+		if (!lv->is_string() || !log::parse_log_level(lv->str, lvl))
+			return d.fail(lv->line,
+			              "'log_level' must be one of: error, warn, info, debug");
+		cfg.log.level = lvl;
+	}
+	if (const TomlValue *fv = t.find("log_format")) {
+		log::LogFormat fmt = log::LogFormat::Text;
+		if (!fv->is_string() || !log::parse_log_format(fv->str, fmt))
+			return d.fail(fv->line, "'log_format' must be 'text' or 'json'");
+		cfg.log.format = fmt;
+	}
+	if (const TomlValue *fpv = t.find("log_file")) {
+		if (!fpv->is_string() || fpv->str.empty())
+			return d.fail(fpv->line, "'log_file' must be a non-empty string");
+		for (unsigned char c : fpv->str) {
+			if (c < 0x20u || c == 0x7Fu)
+				return d.fail(fpv->line,
+				              "'log_file' must not contain control characters");
+		}
+		std::string p = fpv->str;
+		if (p == "~" || p.rfind("~/", 0u) == 0u) {
+			const char *home = std::getenv("HOME");
+			if (!home || home[0] == '\0')
+				return d.fail(fpv->line,
+				              "'log_file': cannot expand '~' because $HOME is not set");
+			p = std::string(home) + p.substr(1u);
+		} else if (p[0] != '/') {
+			if (config_dir.empty())
+				return d.fail(fpv->line,
+				              "'log_file' must be an absolute path or start with '~/'");
+			p = normalize_lexical(config_dir + "/" + p);
+		}
+		cfg.log.file_path = std::move(p);
+	}
+	if (int rc = get_spec_uint(d, t, "log_max_mb", "--log-max-mb", u, present))
+		return rc;
+	if (present)
+		cfg.log.max_file_mb = u;
+	if (int rc = get_spec_uint(d, t, "log_backups", "--log-backups", u, present))
+		return rc;
+	if (present)
+		cfg.log.max_backups = u;
+	{
+		bool b = false;
+		if (int rc = get_bool(d, t, "os_log", b, present))
+			return rc;
+		if (present)
+			cfg.log.os_log = b;
+		if (int rc = get_bool(d, t, "log_prompts", b, present))
+			return rc;
+		if (present)
+			cfg.log.log_prompts = b;
+		if (int rc = get_bool(d, t, "full_logging", b, present))
+			return rc;
+		if (present)
+			cfg.log.full_logging = b;
+	}
 	if (const TomlValue *pv = t.find("prefix_cache_dir")) {
 		bool ok = pv->is_string() && !pv->str.empty();
 		if (ok) {

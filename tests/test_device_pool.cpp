@@ -3839,6 +3839,109 @@ static void test_observer_lease_invariants()
 	std::printf("  [PASS] observer lease invariants\n");
 }
 
+void test_child_log_args_and_readers()
+{
+	/* 1. build_child_serve_args with explicit LogConfigOverrides */
+	{
+		RouterModelConfig m;
+		m.id = "m1";
+		m.model_path = "/models/m1.gguf";
+		FitPlan plan;
+		plan.chosen_mode = FitExecMode::SingleMetal;
+		plan.resolved_context_len = 4096u;
+		log::LogConfigOverrides lov;
+		lov.level = log::LogLevel::Debug;
+		lov.format = log::LogFormat::Json;
+		lov.log_prompts = true;
+		lov.full_logging = true;
+		const std::vector<std::string> args =
+			build_child_serve_args(m, plan, "/run/m1.port", {}, false, &lov);
+		auto contains_flag = [&](const char *flag) {
+			return std::find(args.begin(), args.end(), flag) != args.end();
+		};
+		CHECK_STR(flag_value(args, "--log-format"), "json");
+		CHECK_STR(flag_value(args, "--log-level"), "debug");
+		CHECK(contains_flag("--log-prompts"));
+		CHECK(contains_flag("--full-logging"));
+	}
+
+	/* 2. read_child_log_records & poll_child_log_records (JSONL + plain stderr + O_NOFOLLOW) */
+	char tmpl[] = "/tmp/cinder_dp_log_XXXXXX";
+	char *dir_c = ::mkdtemp(tmpl);
+	CHECK(dir_c != nullptr);
+	const std::string dir = dir_c;
+	const std::string stem = child_runtime_stem("org/model-1");
+	const std::string log_path = dir + "/" + stem + ".log";
+
+	{
+		log::LogFilter f;
+		CHECK(read_child_log_records(dir, "org/model-1", f).empty());
+	}
+	/* Symlink refusal */
+	{
+		const std::string target = dir + "/real.log";
+		{
+			std::ofstream ofs(target);
+			ofs << "plain\n";
+		}
+		CHECK(::symlink(target.c_str(), log_path.c_str()) == 0);
+		CHECK(read_child_log_records(dir, "org/model-1", log::LogFilter{}).empty());
+		::unlink(log_path.c_str());
+		::unlink(target.c_str());
+	}
+
+	{
+		log::LogRecord r1;
+		r1.seq = 10u;
+		r1.ts_ms = 1700000000000LL;
+		r1.level = log::LogLevel::Info;
+		r1.component = "server";
+		r1.message = "child_ready";
+		r1.request_id = "req_1";
+		{
+			std::ofstream ofs(log_path, std::ios::app);
+			ofs << log::format_record_json(r1) << "\n";
+			ofs << "plain stderr startup line\n";
+		}
+
+		ChildLogCursor cursor;
+		uint64_t next_seq = 0u;
+		const auto recs =
+			read_child_log_records(dir, "org/model-1", log::LogFilter{}, &next_seq, &cursor);
+		CHECK(recs.size() == 2u);
+		CHECK(recs[0].seq == 10u);
+		CHECK_STR(recs[0].component, "server");
+		CHECK_STR(recs[0].message, "child_ready");
+		CHECK(recs[1].seq == 11u);
+		CHECK_STR(recs[1].component, "child");
+		CHECK_STR(recs[1].message, "plain stderr startup line");
+		CHECK_STR(recs[1].model, "org/model-1");
+		CHECK(next_seq == 11u);
+
+		/* Incremental poll picks up newly appended JSONL line */
+		log::LogRecord r2;
+		r2.seq = 12u;
+		r2.ts_ms = 1700000001000LL;
+		r2.level = log::LogLevel::Warn;
+		r2.component = "metal";
+		r2.message = "kv pressure";
+		{
+			std::ofstream ofs(log_path, std::ios::app);
+			ofs << log::format_record_json(r2) << "\n";
+		}
+		const auto polled =
+			poll_child_log_records(dir, "org/model-1", log::LogFilter{}, cursor);
+		CHECK(polled.size() == 1u);
+		CHECK(polled[0].seq == 12u);
+		CHECK(polled[0].level == log::LogLevel::Warn);
+		CHECK_STR(polled[0].component, "metal");
+	}
+	::unlink(log_path.c_str());
+	::rmdir(dir.c_str());
+
+	std::printf("  [PASS] child log args and JSONL/stderr readers\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -3884,6 +3987,7 @@ int main(int argc, char **argv)
 	test_router_kv_pool_tokens_and_grow_reservations_and_auto_isq();
 	test_router_auto_chunk_reservation_and_forwarding();
 	test_observer_lease_invariants();
+	test_child_log_args_and_readers();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }
