@@ -3,6 +3,7 @@
 
 ENGINE_STORE_NAMES := \
 	json \
+	log \
 	net_socket \
 	http_transport \
 	engine_options \
