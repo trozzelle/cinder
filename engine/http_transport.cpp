@@ -1397,6 +1397,11 @@ bool send_http_response(int fd, int status, std::string_view content_type, std::
 	if (status == 401)
 		hdr += "WWW-Authenticate: Bearer\r\n";
 	hdr += format_cors_reply_headers(reply_ctx);
+	if (!reply_ctx.request_id.empty() && !has_bare_cr_or_lf(reply_ctx.request_id)) {
+		hdr += "X-Request-Id: ";
+		hdr += reply_ctx.request_id;
+		hdr += "\r\n";
+	}
 	if (!extra_headers.empty()) {
 		hdr.append(extra_headers.data(), extra_headers.size());
 		if (hdr.size() < 2u || hdr.compare(hdr.size() - 2u, 2u, "\r\n") != 0)
@@ -1422,6 +1427,11 @@ bool send_sse_headers(int fd, const HttpReplyContext &reply_ctx, std::string_vie
 	hdr += "Cache-Control: no-cache\r\n";
 	hdr += "Transfer-Encoding: chunked\r\n";
 	hdr += format_cors_reply_headers(reply_ctx);
+	if (!reply_ctx.request_id.empty() && !has_bare_cr_or_lf(reply_ctx.request_id)) {
+		hdr += "X-Request-Id: ";
+		hdr += reply_ctx.request_id;
+		hdr += "\r\n";
+	}
 	hdr += "Connection: close\r\n\r\n";
 	return send_all_fd(fd, hdr.data(), hdr.size());
 }
@@ -1529,7 +1539,9 @@ void evaluate_cors_policy(const std::unordered_map<std::string, std::string> &he
                           const CorsOriginConfig &cfg, bool allow_scope_hdr, bool is_preflight,
                           HttpReplyContext &policy_out, bool &origin_rejected_out)
 {
+	std::string preserved_req_id = std::move(policy_out.request_id);
 	policy_out = HttpReplyContext{};
+	policy_out.request_id = std::move(preserved_req_id);
 	origin_rejected_out = false;
 
 	auto oit = headers.find("origin");

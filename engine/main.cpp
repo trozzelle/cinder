@@ -10,6 +10,7 @@
 #include "audio_encode.h"
 #include "calibrate_probe.h"
 #include "cli_options.h"
+#include "log.h"
 #include "model_alias.h"
 #include "model_fit.h"
 #include "model_session_bootstrap.h"
@@ -92,6 +93,11 @@ void print_usage(const char *prog)
 		"  --disable-lookup            Disable PLE/Engram n-gram lookup layers during "
 		"inference\n"
 		"  --dump-logits               Print top-5 final step logits to stderr\n"
+		"  --log-level <lvl>           Log level: error|warn|info|debug (default: info)\n"
+		"  --log-format <fmt>          Log format: text|json (default: text)\n"
+		"  --log-file <path>           Optional rotating log file path (0600)\n"
+		"  --os-log / --no-os-log      Emit or disable macOS unified log "
+		"(dev.cinder.engine)\n"
 		"  --help / -h                 Show this help message\n\n%s",
 		prog ? prog : "cinder-infer",
 		format_engine_options_usage(EngineUsageTarget::Infer).c_str());
@@ -312,6 +318,7 @@ int main(int argc, char **argv)
 	bool calibrate_device_set = false;
 	bool mode_flag_seen = false;
 	CalibrateDeviceTarget calibrate_device = CalibrateDeviceTarget::Auto;
+	log::LogConfigOverrides log_ov;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -519,6 +526,36 @@ int main(int argc, char **argv)
 			calibrate_quick = true;
 		} else if (arg == "--skip-host-probe") {
 			calibrate_skip_host = true;
+		} else if (arg == "--log-level") {
+			const char *v = require_arg(i, "--log-level");
+			log::LogLevel lvl = log::LogLevel::Info;
+			if (!v || !log::parse_log_level(v, lvl)) {
+				std::fprintf(stderr,
+				             "Error: invalid --log-level (expected "
+				             "error|warn|info|debug)\n");
+				return 2;
+			}
+			log_ov.level = lvl;
+		} else if (arg == "--log-format") {
+			const char *v = require_arg(i, "--log-format");
+			log::LogFormat fmt = log::LogFormat::Text;
+			if (!v || !log::parse_log_format(v, fmt)) {
+				std::fprintf(stderr,
+				             "Error: invalid --log-format (expected text|json)\n");
+				return 2;
+			}
+			log_ov.format = fmt;
+		} else if (arg == "--log-file") {
+			const char *v = require_arg(i, "--log-file");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: --log-file must not be empty\n");
+				return 2;
+			}
+			log_ov.file_path = v;
+		} else if (arg == "--os-log") {
+			log_ov.os_log = true;
+		} else if (arg == "--no-os-log") {
+			log_ov.os_log = false;
 		} else if (arg == "--json") {
 			calibrate_json = true;
 		} else {
@@ -529,6 +566,14 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(opts, cli_state);
+
+	{
+		std::string lerr;
+		if (log::init(log::resolve_log_config(log_ov, {}), &lerr) != 0) {
+			std::fprintf(stderr, "Error initializing logger: %s\n", lerr.c_str());
+			return 1;
+		}
+	}
 
 	if (!calibrate_probe &&
 	    (calibrate_device_set || calibrate_quick || calibrate_skip_host || calibrate_json)) {

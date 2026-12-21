@@ -59,6 +59,7 @@ struct HttpReplyContext {
 	bool vary = false;
 	bool allow_scope_hdr = false;
 	bool is_preflight = false;
+	std::string request_id;
 };
 
 /* RFC 9112 strict validators & parsers */

@@ -153,20 +153,304 @@ int write_port_file_atomic(const std::string &path, uint16_t port, dev_t &dev_ou
 	return rc;
 }
 
+struct RequestLogContext {
+	std::string method;
+	std::string path;
+	std::string request_id;
+	std::string model;
+	bool has_stream = false;
+	bool stream = false;
+	bool has_inference_stats = false;
+	uint64_t prompt_tokens = 0u;
+	uint64_t completion_tokens = 0u;
+	double ttft_ms = 0.0;
+	double tok_s = 0.0;
+	std::string finish_reason;
+	std::string error;
+	std::string input_payload;
+	std::string output_payload;
+	int status = 0;
+	bool quiet_poll = false;
+	bool suppress = false;
+	std::chrono::steady_clock::time_point t_start;
+};
+
+std::mutex g_req_log_mu;
+std::unordered_map<int, RequestLogContext *> g_req_log_by_fd;
+
+RequestLogContext *find_req_log(int fd)
+{
+	std::lock_guard<std::mutex> lk(g_req_log_mu);
+	auto it = g_req_log_by_fd.find(fd);
+	return (it != g_req_log_by_fd.end()) ? it->second : nullptr;
+}
+
+void record_req_log_status(int fd, int status, bool is_stream = false)
+{
+	std::lock_guard<std::mutex> lk(g_req_log_mu);
+	if (auto it = g_req_log_by_fd.find(fd); it != g_req_log_by_fd.end() && it->second) {
+		it->second->status = status;
+		if (is_stream) {
+			it->second->has_stream = true;
+			it->second->stream = true;
+		}
+	}
+}
+
+void record_req_log_error(int fd, const std::string &msg)
+{
+	std::lock_guard<std::mutex> lk(g_req_log_mu);
+	if (auto it = g_req_log_by_fd.find(fd); it != g_req_log_by_fd.end() && it->second) {
+		if (it->second->error.empty() && !msg.empty())
+			it->second->error = msg;
+	}
+}
+
+void record_req_log_model(int fd, std::string model, std::optional<bool> stream_opt = std::nullopt)
+{
+	std::lock_guard<std::mutex> lk(g_req_log_mu);
+	if (auto it = g_req_log_by_fd.find(fd); it != g_req_log_by_fd.end() && it->second) {
+		if (!model.empty())
+			it->second->model = std::move(model);
+		if (stream_opt.has_value()) {
+			it->second->has_stream = true;
+			it->second->stream = *stream_opt;
+		}
+	}
+}
+
+void record_req_log_finish_reason(int fd, std::string fr)
+{
+	std::lock_guard<std::mutex> lk(g_req_log_mu);
+	if (auto it = g_req_log_by_fd.find(fd); it != g_req_log_by_fd.end() && it->second) {
+		if (!fr.empty())
+			it->second->finish_reason = std::move(fr);
+	}
+}
+
+struct RequestLogScope {
+	int fd = -1;
+	RequestLogContext ctx;
+
+	explicit RequestLogScope(int client_fd, std::string method, std::string path,
+	                         std::string request_id)
+	    : fd(client_fd)
+	{
+		ctx.method = std::move(method);
+		ctx.path = std::move(path);
+		ctx.request_id = std::move(request_id);
+		ctx.t_start = std::chrono::steady_clock::now();
+		std::lock_guard<std::mutex> lk(g_req_log_mu);
+		g_req_log_by_fd[fd] = &ctx;
+	}
+
+	~RequestLogScope()
+	{
+		{
+			std::lock_guard<std::mutex> lk(g_req_log_mu);
+			g_req_log_by_fd.erase(fd);
+		}
+		if (ctx.suppress || ctx.status == 0)
+			return;
+
+		log::LogLevel lvl = log::LogLevel::Info;
+		if (ctx.status >= 500)
+			lvl = log::LogLevel::Error;
+		else if (ctx.status >= 400)
+			lvl = log::LogLevel::Warn;
+		else if (ctx.quiet_poll)
+			lvl = log::LogLevel::Debug;
+
+		if (!log::should_log(lvl))
+			return;
+
+		const double elapsed_ms =
+			std::chrono::duration<double, std::milli>(
+				std::chrono::steady_clock::now() - ctx.t_start)
+				.count();
+
+		log::LogRecord rec;
+		rec.level = lvl;
+		rec.component = "server";
+		rec.request_id = ctx.request_id;
+		rec.model = ctx.model;
+		rec.message = ctx.method + " " + ctx.path + " " + std::to_string(ctx.status);
+		rec.fields.push_back(log::LogField::str("method", ctx.method));
+		rec.fields.push_back(log::LogField::str("path", ctx.path));
+		rec.fields.push_back(log::LogField::i64("status", ctx.status));
+		if (ctx.has_stream)
+			rec.fields.push_back(log::LogField::boolean("stream", ctx.stream));
+		if (ctx.has_inference_stats) {
+			rec.fields.push_back(
+				log::LogField::i64("prompt_tokens",
+				                   static_cast<int64_t>(ctx.prompt_tokens)));
+			rec.fields.push_back(
+				log::LogField::i64("completion_tokens",
+				                   static_cast<int64_t>(ctx.completion_tokens)));
+			rec.fields.push_back(log::LogField::f64("ttft_ms", ctx.ttft_ms));
+			rec.fields.push_back(log::LogField::f64("tok_s", ctx.tok_s));
+			if (!ctx.finish_reason.empty()) {
+				rec.fields.push_back(
+					log::LogField::str("finish_reason", ctx.finish_reason));
+			}
+		}
+		rec.fields.push_back(log::LogField::f64("elapsed_ms", elapsed_ms));
+		if (!ctx.error.empty()) {
+			rec.fields.push_back(
+				log::LogField::str("error", log::redact_secrets(ctx.error)));
+		}
+		if (log::log_prompts_enabled() && !ctx.input_payload.empty())
+			rec.input_payload = std::move(ctx.input_payload);
+		if (log::full_logging_enabled() && !ctx.output_payload.empty())
+			rec.output_payload = std::move(ctx.output_payload);
+		log::emit(std::move(rec));
+	}
+};
+
+bool is_quiet_poll_path(std::string_view method, std::string_view path)
+{
+	if (method != "GET" && method != "HEAD")
+		return false;
+	return path == "/health" || path == "/v1/health" || path == "/v1/status" ||
+	       path == "/metrics" || path == "/slots" || path == "/v1/models" ||
+	       path == "/v1/logs" || path == "/v1/logs/stream" || path == "/api/version" ||
+	       path == "/api/tags" || path == "/api/ps" || path.rfind("/scope/", 0u) == 0u;
+}
+
+bool is_prompt_payload_path(std::string_view method, std::string_view path)
+{
+	if (method != "POST")
+		return false;
+	return path == "/v1/chat/completions" || path == "/v1/completions" ||
+	       path == "/v1/embeddings" || path == "/v1/rerank" || path == "/rerank" ||
+	       path == "/v1/audio/speech" || path == "/v1/messages" ||
+	       path == "/v1/messages/count_tokens" || path == "/v1/responses" ||
+	       path == "/tokenize" || path == "/detokenize" || path == "/api/chat" ||
+	       path == "/api/generate" || path == "/api/embed" || path == "/api/embeddings";
+}
+
+std::string url_decode_query(std::string_view raw)
+{
+	std::string out;
+	out.reserve(raw.size());
+	auto hexv = [](char c) -> int {
+		if (c >= '0' && c <= '9')
+			return c - '0';
+		if (c >= 'a' && c <= 'f')
+			return c - 'a' + 10;
+		if (c >= 'A' && c <= 'F')
+			return c - 'A' + 10;
+		return -1;
+	};
+	for (size_t i = 0u; i < raw.size(); ++i) {
+		if (raw[i] == '+') {
+			out.push_back(' ');
+		} else if (raw[i] == '%' && i + 2u < raw.size() && hexv(raw[i + 1u]) >= 0 &&
+		           hexv(raw[i + 2u]) >= 0) {
+			out.push_back(static_cast<char>(hexv(raw[i + 1u]) * 16 +
+			                                hexv(raw[i + 2u])));
+			i += 2u;
+		} else {
+			out.push_back(raw[i]);
+		}
+	}
+	return out;
+}
+
+bool parse_strict_u64(std::string_view s, uint64_t &out)
+{
+	if (s.empty())
+		return false;
+	for (unsigned char c : s) {
+		if (c < '0' || c > '9')
+			return false;
+	}
+	std::string tmp(s);
+	char *endp = nullptr;
+	errno = 0;
+	unsigned long long v = std::strtoull(tmp.c_str(), &endp, 10);
+	if (errno != 0 || !endp || *endp != '\0')
+		return false;
+	out = static_cast<uint64_t>(v);
+	return true;
+}
+
+JsonValue make_logging_config_json(const log::LogRuntimeState &st)
+{
+	JsonValue cfg = JsonValue::make_object();
+	cfg["level"] = log::log_level_name(st.effective_level);
+	cfg["format"] = log::log_format_name(st.format);
+	cfg["log_prompts"] = st.log_prompts;
+	cfg["full_logging"] = st.full_logging;
+	cfg["os_log"] = st.os_log;
+	cfg["file_enabled"] = st.file_enabled;
+	return cfg;
+}
+
+bool find_query_param(std::string_view query, std::string_view key, std::string &out_val);
+
+bool parse_log_query_filter(std::string_view query, log::LogFilter &filter, std::string &err)
+{
+	filter = log::LogFilter{};
+	std::string val;
+	if (find_query_param(query, "after", val)) {
+		val = url_decode_query(val);
+		if (!val.empty() && !parse_strict_u64(val, filter.after_seq)) {
+			err = "'after' must be a non-negative integer";
+			return false;
+		}
+	}
+	if (find_query_param(query, "limit", val)) {
+		val = url_decode_query(val);
+		uint64_t lim = 0u;
+		if (!parse_strict_u64(val, lim) || lim < 1u || lim > 2000u) {
+			err = "'limit' must be an integer between 1 and 2000";
+			return false;
+		}
+		filter.limit = static_cast<size_t>(lim);
+	}
+	if (find_query_param(query, "level", val)) {
+		val = url_decode_query(val);
+		if (!val.empty() && !log::parse_log_level(val, filter.min_level)) {
+			err = "invalid 'level' (expected error, warn, info, or debug)";
+			return false;
+		}
+	}
+	if (find_query_param(query, "component", val))
+		filter.component = url_decode_query(val);
+	if (find_query_param(query, "model", val))
+		filter.model = url_decode_query(val);
+	if (find_query_param(query, "q", val))
+		filter.query = url_decode_query(val);
+	return true;
+}
+
+bool has_any_log_override(const log::LogConfigOverrides &ov)
+{
+	return ov.level.has_value() || ov.format.has_value() || ov.file_path.has_value() ||
+	       ov.max_file_mb.has_value() || ov.max_backups.has_value() || ov.os_log.has_value() ||
+	       ov.log_prompts.has_value() || ov.full_logging.has_value();
+}
+
 void send_http_response(int fd, int code, const char *content_type, const std::string &body,
                         const http::HttpReplyContext &reply_ctx)
 {
+	record_req_log_status(fd, code);
 	(void)http::send_http_response(fd, code, content_type ? content_type : "", body, reply_ctx);
 }
 
 void send_json_error(int fd, int code, const std::string &msg,
                      const http::HttpReplyContext &reply_ctx,
-                     const char *err_type = "invalid_request_error")
+                     const char *err_type = "invalid_request_error",
+                     const char *err_code = nullptr)
 {
+	record_req_log_error(fd, msg);
 	JsonValue root = JsonValue::make_object();
 	JsonValue err  = JsonValue::make_object();
 	err["message"] = msg;
 	err["type"]    = err_type;
+	if (err_code && err_code[0] != '\0')
+		err["code"] = err_code;
 	root["error"]  = std::move(err);
 	send_http_response(fd, code, "application/json", json_stringify(root), reply_ctx);
 }
@@ -174,6 +458,7 @@ void send_json_error(int fd, int code, const std::string &msg,
 bool start_sse_response(int fd, const http::HttpReplyContext &reply_ctx,
                         const char *content_type = "text/event-stream; charset=utf-8")
 {
+	record_req_log_status(fd, 200, /*is_stream=*/true);
 	return http::send_sse_headers(
 		fd, reply_ctx, content_type ? content_type : "text/event-stream; charset=utf-8");
 }
@@ -525,6 +810,7 @@ bool is_anthropic_path(std::string_view path)
 void send_anthropic_error(int fd, int code, const std::string &msg,
                           const http::HttpReplyContext &reply_ctx)
 {
+	record_req_log_error(fd, msg);
 	send_http_response(fd, code, "application/json",
 	                   format_anthropic_error(anthropic_error_type_for_status(code), msg),
 	                   reply_ctx);
@@ -540,6 +826,7 @@ bool is_ollama_path(const std::string &path)
 void send_ollama_error(int fd, int code, const std::string &msg,
                        const http::HttpReplyContext &reply_ctx)
 {
+	record_req_log_error(fd, msg);
 	send_http_response(fd, code, "application/json", format_ollama_error(msg), reply_ctx);
 }
 
@@ -594,6 +881,10 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	if (listen_ep.is_unix && !opts_.port_file.empty()) {
 		set_err(err, "--port-file cannot be combined with a unix: listen address");
 		return -EINVAL;
+	}
+	if (has_any_log_override(opts_.log)) {
+		if (int lrc = log::init(log::resolve_log_config(opts_.log, {}), err); lrc != 0)
+			return lrc;
 	}
 	if (int crc = http::parse_cors_origin_config(opts_.cors_origin, cors_cfg_, err); crc != 0)
 		return crc;
@@ -780,6 +1071,7 @@ void CinderServer::stop()
 	}
 	phase_cv_.notify_all();
 	life_cv_.notify_all();
+	log::notify_ring_shutdown();
 
 	/* Stop advertising the port before anything else goes away. Only the file this server published is removed: a
 	 * successor that was handed the same --port-file may have swapped in its own since. */
@@ -2346,6 +2638,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	JsonValue root = JsonValue::make_object();
 	root["object"] = "list";
 	root["data"]   = std::move(data);
+	root["logging"] = make_logging_config_json(log::runtime_state());
 	return json_stringify(root);
 }
 
@@ -2595,21 +2888,39 @@ void CinderServer::handle_connection(int fd)
 		fd, req, compute_max_http_body_bytes(opts_.engine, vision_capable, audio_capable));
 	if (rrc < 0)
 		return;
+
+	std::string incoming_req_id;
+	if (auto it = req.headers.find("x-request-id"); it != req.headers.end())
+		incoming_req_id = it->second;
+	const std::string req_id = log::sanitize_or_generate_request_id(incoming_req_id);
+	RequestLogScope req_log(fd, req.method.empty() ? "UNKNOWN" : req.method,
+	                        req.path.empty() ? "/" : req.path, req_id);
+	req_log.ctx.quiet_poll = is_quiet_poll_path(req.method, req.path);
+	if (log::log_prompts_enabled() && is_prompt_payload_path(req.method, req.path) &&
+	    !req.body.empty()) {
+		req_log.ctx.input_payload = log::redact_secrets(req.body);
+	}
+
+	http::HttpReplyContext reply_ctx{};
+	reply_ctx.request_id = req_id;
+
 	if (rrc > 0) {
 		/* The request line may have named the endpoint already: its clients expect its own error envelope. */
-		const http::HttpReplyContext empty_ctx{};
+		http::HttpReplyContext err_ctx{};
+		err_ctx.request_id = req_id;
 		if (is_anthropic_path(req.path))
-			send_anthropic_error(fd, rrc, http::http_status_text(rrc), empty_ctx);
+			send_anthropic_error(fd, rrc, http::http_status_text(rrc), err_ctx);
 		else if (is_ollama_path(req.path))
-			send_ollama_error(fd, rrc, http::http_status_text(rrc), empty_ctx);
+			send_ollama_error(fd, rrc, http::http_status_text(rrc), err_ctx);
 		else
-			send_json_error(fd, rrc, http::http_status_text(rrc), empty_ctx);
+			send_json_error(fd, rrc, http::http_status_text(rrc), err_ctx);
 		return;
 	}
 
 	/* Scope routes enforce their own strict loopback peer + Host + Origin + Sec-Fetch-Site gate
 	 * (including OPTIONS preflight) and never inherit --cors-origin. */
 	if (req.path.rfind("/scope/", 0u) == 0u) {
+		req_log.ctx.suppress = true; /* ScopeServer writes directly to fd */
 		/* Scope routes read the engine, so a resident one is pinned for the request. The live stream never touches
 		 * the engine and stays open indefinitely: it must not keep an idle engine from being released, and it stays
 		 * available while the model is listed (dormant or reloading) so a subscriber sees the requests that wake it. */
@@ -2630,20 +2941,20 @@ void CinderServer::handle_connection(int fd)
 		return;
 	}
 
-	http::HttpReplyContext reply_ctx{};
 	bool origin_rejected = false;
 	http::evaluate_cors_policy(req.headers, cors_cfg_, /*allow_scope_hdr=*/true,
 	                           /*is_preflight=*/(req.method == "OPTIONS"), reply_ctx,
 	                           origin_rejected);
 
 	auto send_forbidden = [&](const std::string &msg) {
-		const http::HttpReplyContext empty_ctx{};
+		http::HttpReplyContext err_ctx{};
+		err_ctx.request_id = req_id;
 		if (is_anthropic_path(req.path))
-			send_anthropic_error(fd, 403, msg, empty_ctx);
+			send_anthropic_error(fd, 403, msg, err_ctx);
 		else if (is_ollama_path(req.path))
-			send_ollama_error(fd, 403, msg, empty_ctx);
+			send_ollama_error(fd, 403, msg, err_ctx);
 		else
-			send_json_error(fd, 403, msg, empty_ctx, "forbidden");
+			send_json_error(fd, 403, msg, err_ctx, "forbidden");
 	};
 	/* Block DNS rebinding on loopback listeners (when a non-loopback Host header is sent). */
 	if (bound_loopback_) {
@@ -2781,6 +3092,24 @@ void CinderServer::handle_connection(int fd)
 			json = format_status_json(acquire_engine_lease(lease, /*wake=*/false));
 		}
 		send_http_response(fd, 200, "application/json", json, reply_ctx);
+		return;
+	}
+	if (req.path == "/v1/logs") {
+		if (!require_method("GET"))
+			return;
+		handle_logs_list(fd, req.query, reply_ctx);
+		return;
+	}
+	if (req.path == "/v1/logs/stream") {
+		if (!require_method("GET"))
+			return;
+		handle_logs_stream(fd, req.query, req.headers, reply_ctx);
+		return;
+	}
+	if (req.path == "/v1/logs/config") {
+		if (!require_method("POST"))
+			return;
+		handle_logs_config(fd, req.body, reply_ctx);
 		return;
 	}
 	if (req.path == "/metrics") {
@@ -3479,7 +3808,10 @@ int CinderServer::enqueue_and_wait(int fd,
 	const auto poll_period = use_ka ? std::min(std::chrono::milliseconds(25), keepalive)
 	                                : std::chrono::milliseconds(25);
 	Clock::time_point last_write = queued_at;
+	Clock::time_point first_token_at{};
 	bool first_token = false;
+	const bool capture_output = log::full_logging_enabled();
+	std::string full_output;
 	std::deque<QueuedToken> local_tokens;
 	std::deque<PrefillEvent> local_events;
 	for (;;) {
@@ -3517,7 +3849,10 @@ int CinderServer::enqueue_and_wait(int fd,
 		}
 
 		if (!local_tokens.empty()) {
-			first_token = true;
+			if (!first_token) {
+				first_token = true;
+				first_token_at = Clock::now();
+			}
 			try {
 				for (const auto &tk : local_tokens) {
 					if (job->cancel_flag.load(std::memory_order_relaxed))
@@ -3525,8 +3860,13 @@ int CinderServer::enqueue_and_wait(int fd,
 					if (tk.is_logprob) {
 						if (job->on_logprob)
 							job->on_logprob(tk.id, tk.logprob);
-					} else if (job->on_token) {
-						job->on_token(tk.id, tk.piece);
+					} else {
+						if (capture_output &&
+						    !(tk.id >= 0 && engine_.tokenizer().is_eos(tk.id))) {
+							full_output.append(tk.piece);
+						}
+						if (job->on_token)
+							job->on_token(tk.id, tk.piece);
 					}
 				}
 			} catch (...) {
@@ -3558,6 +3898,29 @@ int CinderServer::enqueue_and_wait(int fd,
 			job->cancel_flag.store(true, std::memory_order_relaxed);
 			queue_cv_.notify_one();
 		}
+	}
+	if (RequestLogContext *rl = find_req_log(fd)) {
+		rl->has_inference_stats = true;
+		if (rl->model.empty())
+			rl->model = model_alias_;
+		if (!rl->has_stream) {
+			rl->has_stream = true;
+			rl->stream = static_cast<bool>(job->on_keepalive);
+		}
+		rl->prompt_tokens = job->stats.prompt_tokens;
+		rl->completion_tokens = job->stats.generated_tokens;
+		rl->ttft_ms = first_token
+		                      ? std::chrono::duration<double, std::milli>(first_token_at -
+		                                                                rl->t_start)
+		                                .count()
+		                      : job->stats.prefill_ms;
+		rl->tok_s = job->stats.decode_tok_s();
+		if (job->rc == 0 && !job->stats.cancelled && rl->finish_reason.empty()) {
+			rl->finish_reason =
+				compute_finish_reason(job->req, job->stats, engine_.tokenizer());
+		}
+		if (capture_output && !full_output.empty())
+			rl->output_payload = log::redact_secrets(full_output);
 	}
 	return 0;
 }
@@ -3598,8 +3961,11 @@ int CinderServer::enqueue_and_wait_many(int fd,
 	const auto poll_period = use_ka ? std::min(std::chrono::milliseconds(25), keepalive)
 	                                : std::chrono::milliseconds(25);
 	Clock::time_point last_write = queued_at;
+	Clock::time_point first_token_at{};
 	bool any_first_token = false;
 	bool cancelled_all = false;
+	const bool capture_output = log::full_logging_enabled();
+	std::string full_output;
 	std::deque<QueuedToken> local_tokens;
 	std::deque<PrefillEvent> local_events;
 
@@ -3645,7 +4011,10 @@ int CinderServer::enqueue_and_wait_many(int fd,
 			}
 			if (!local_tokens.empty()) {
 				any_work = true;
-				any_first_token = true;
+				if (!any_first_token) {
+					any_first_token = true;
+					first_token_at = Clock::now();
+				}
 				try {
 					for (const auto &tk : local_tokens) {
 						if (j->cancel_flag.load(std::memory_order_relaxed))
@@ -3653,8 +4022,14 @@ int CinderServer::enqueue_and_wait_many(int fd,
 						if (tk.is_logprob) {
 							if (j->on_logprob)
 								j->on_logprob(tk.id, tk.logprob);
-						} else if (j->on_token) {
-							j->on_token(tk.id, tk.piece);
+						} else {
+							if (capture_output &&
+							    !(tk.id >= 0 &&
+							      engine_.tokenizer().is_eos(tk.id))) {
+								full_output.append(tk.piece);
+							}
+							if (j->on_token)
+								j->on_token(tk.id, tk.piece);
 						}
 					}
 				} catch (...) {
@@ -3688,6 +4063,32 @@ int CinderServer::enqueue_and_wait_many(int fd,
 				wake->cv.wait_for(wlk, poll_period, [&]() { return wake->notified; });
 			wake->notified = false;
 		}
+	}
+	if (RequestLogContext *rl = find_req_log(fd)) {
+		rl->has_inference_stats = true;
+		if (rl->model.empty())
+			rl->model = model_alias_;
+		if (!rl->has_stream) {
+			rl->has_stream = true;
+			rl->stream = static_cast<bool>(on_keepalive);
+		}
+		rl->prompt_tokens = jobs[0]->stats.prompt_tokens;
+		uint64_t comp_sum = 0u;
+		for (const auto &jp : jobs)
+			comp_sum += jp->stats.generated_tokens;
+		rl->completion_tokens = comp_sum;
+		rl->ttft_ms = any_first_token
+		                      ? std::chrono::duration<double, std::milli>(first_token_at -
+		                                                                rl->t_start)
+		                                .count()
+		                      : jobs[0]->stats.prefill_ms;
+		rl->tok_s = jobs[0]->stats.decode_tok_s();
+		if (jobs[0]->rc == 0 && !jobs[0]->stats.cancelled && rl->finish_reason.empty()) {
+			rl->finish_reason = compute_finish_reason(jobs[0]->req, jobs[0]->stats,
+			                                          engine_.tokenizer());
+		}
+		if (capture_output && !full_output.empty())
+			rl->output_payload = log::redact_secrets(full_output);
 	}
 	return 0;
 }
@@ -4325,6 +4726,11 @@ void CinderServer::handle_embeddings(int fd, const std::string &body,
 		send_json_error(fd, 500, perr, reply_ctx, "server_error");
 		return;
 	}
+	if (RequestLogContext *rl = find_req_log(fd)) {
+		rl->model = model_alias_;
+		rl->has_inference_stats = true;
+		rl->prompt_tokens = parsed.prompt_tokens;
+	}
 	send_http_response(fd, 200, "application/json", out_json, reply_ctx);
 }
 
@@ -4386,6 +4792,11 @@ void CinderServer::handle_rerank(int fd, const std::string &body,
 	                                  parsed.return_documents, out_json, perr) != 0) {
 		send_json_error(fd, 500, perr, reply_ctx, "server_error");
 		return;
+	}
+	if (RequestLogContext *rl = find_req_log(fd)) {
+		rl->model = model_alias_;
+		rl->has_inference_stats = true;
+		rl->prompt_tokens = job->out.prompt_tokens;
 	}
 	send_http_response(fd, 200, "application/json", out_json, reply_ctx);
 }
@@ -4498,6 +4909,13 @@ void CinderServer::handle_audio_transcription(
 		return;
 	}
 
+	if (RequestLogContext *rl = find_req_log(fd)) {
+		rl->model = model_alias_;
+		rl->has_stream = true;
+		rl->stream = parsed.stream;
+		if (log::full_logging_enabled() && !job->result.text.empty())
+			rl->output_payload = log::redact_secrets(job->result.text);
+	}
 	if (parsed.stream) {
 		if (!job->cancel_flag.load(std::memory_order_relaxed) && sse.ok)
 			(void)sse.send_raw(format_audio_transcription_done_sse(job->result.text));
@@ -4815,6 +5233,7 @@ void CinderServer::handle_audio_speech(int fd, const std::string &body,
 		                reply_ctx, "server_error");
 		return;
 	}
+	record_req_log_model(fd, model_alias_, stream);
 	std::string resp_body(reinterpret_cast<const char *>(encoded.data()), encoded.size());
 	send_http_response(fd, 200, tts_audio_mime_type(fmt), resp_body, reply_ctx);
 }
@@ -5070,6 +5489,8 @@ void CinderServer::handle_chat_completions(
 	}
 	const OpenAiUsage usage_stats = to_openai_usage(
 		intake.jobs[0]->stats, parsed.extras.has_prediction, total_comp_tokens);
+	record_req_log_model(fd, model_alias_, stream);
+	record_req_log_finish_reason(fd, finish_reasons[0]);
 
 	if (stream) {
 		for (uint32_t ci = 0u; ci < n_choices; ci++)
@@ -5301,6 +5722,8 @@ void CinderServer::handle_completions(int fd, const std::string &body,
 	}
 	const OpenAiUsage usage_stats =
 		to_openai_usage(intake.jobs[0]->stats, false, total_comp_tokens);
+	record_req_log_model(fd, model_alias_, stream);
+	record_req_log_finish_reason(fd, finish_reasons[0]);
 
 	if (stream) {
 		for (uint32_t ci = 0u; ci < n_choices; ci++) {
@@ -5476,6 +5899,8 @@ void CinderServer::handle_anthropic_messages(
 		std::strcmp(stop_reason, "stop_sequence") == 0 ? st.matched_stop : std::string();
 	const AnthropicUsage usage = anthropic_usage(st.prompt_tokens, st.cached_prompt_tokens,
 	                                             st.cache_created_tokens, st.generated_tokens);
+	record_req_log_model(fd, model_alias_, p.stream);
+	record_req_log_finish_reason(fd, stop_reason);
 	emit(builder.finish(stop_reason, stop_sequence, usage));
 	if (p.stream) {
 		sse.finish_eof();
@@ -5836,6 +6261,8 @@ void CinderServer::handle_responses(int fd, const std::string &body,
 		tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
 	const ResponsesUsage usage =
 		responses_usage(st.prompt_tokens, st.cached_prompt_tokens, st.generated_tokens, router.reasoning_tokens());
+	record_req_log_model(fd, model_alias_, p.stream);
+	record_req_log_finish_reason(fd, hit_length ? "length" : "completed");
 	const std::string finish_frames = builder.finish(hit_length, usage);
 	const std::string final_json    = builder.response_json();
 	if (p.store && responses_store_ && responses_store_->enabled()) {
@@ -6759,6 +7186,8 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g,
 		nd.finish_eof();
 		return;
 	}
+	record_req_log_model(fd, g.model, g.stream);
+	record_req_log_finish_reason(fd, done.done_reason);
 	done.model = g.model;
 	done.created_at = format_ollama_timestamp(wall_clock_ns());
 	send_http_response(fd, 200, "application/json",
@@ -7375,6 +7804,193 @@ void CinderServer::handle_loras_delete(int fd, const std::string &name,
 	JsonValue resp = JsonValue::make_object();
 	resp["deleted"] = true;
 	resp["name"] = name;
+	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
+}
+
+void CinderServer::handle_logs_list(int fd, const std::string &query,
+                                    const http::HttpReplyContext &reply_ctx)
+{
+	log::LogFilter filter;
+	std::string perr;
+	if (!parse_log_query_filter(query, filter, perr)) {
+		send_json_error(fd, 400, perr, reply_ctx);
+		return;
+	}
+
+	uint64_t next_seq = 0u;
+	const std::vector<log::LogRecord> recs = log::snapshot_ring(filter, &next_seq);
+
+	std::string out;
+	out.reserve(recs.size() * 256u + 256u);
+	out += "{\"records\":[";
+	for (size_t i = 0u; i < recs.size(); ++i) {
+		if (i > 0u)
+			out.push_back(',');
+		out += log::format_record_json(recs[i]);
+	}
+	out += "],\"next_seq\":";
+	out += std::to_string(next_seq);
+	out += ",\"config\":";
+	out += json_stringify(make_logging_config_json(log::runtime_state()));
+	out += "}";
+	send_http_response(fd, 200, "application/json", out, reply_ctx);
+}
+
+void CinderServer::handle_logs_stream(int fd, const std::string &query,
+                                      const std::unordered_map<std::string, std::string> &headers,
+                                      const http::HttpReplyContext &reply_ctx)
+{
+	log::LogFilter filter;
+	std::string perr;
+	if (!parse_log_query_filter(query, filter, perr)) {
+		send_json_error(fd, 400, perr, reply_ctx);
+		return;
+	}
+	if (auto it = headers.find("last-event-id"); it != headers.end()) {
+		uint64_t last_id = 0u;
+		const std::string trimmed = trim_ws(it->second);
+		if (!trimmed.empty() && parse_strict_u64(trimmed, last_id))
+			filter.after_seq = last_id;
+	}
+
+	int cur = active_log_streams_.load(std::memory_order_relaxed);
+	while (cur < 8 && !active_log_streams_.compare_exchange_weak(
+	                        cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+	}
+	if (cur >= 8) {
+		send_json_error(fd, 429, "too many concurrent log streams (max 8)", reply_ctx,
+		                "rate_limit_error", "too_many_log_streams");
+		return;
+	}
+	struct StreamGuard {
+		std::atomic<int> &ctr;
+		~StreamGuard() { ctr.fetch_sub(1, std::memory_order_acq_rel); }
+	} stream_guard{active_log_streams_};
+
+	if (!start_sse_response(fd, reply_ctx, "text/event-stream; charset=utf-8"))
+		return;
+
+	uint64_t last_seq = filter.after_seq;
+	auto last_send = std::chrono::steady_clock::now();
+
+	auto send_batch = [&](const std::vector<log::LogRecord> &recs) -> bool {
+		for (const log::LogRecord &rec : recs) {
+			std::string frame;
+			frame.reserve(256u);
+			frame += "id: ";
+			frame += std::to_string(rec.seq);
+			frame += "\nevent: log\ndata: ";
+			frame += log::format_record_json(rec);
+			frame += "\n\n";
+			if (!http::send_chunked_frame(fd, frame))
+				return false;
+			if (rec.seq > last_seq)
+				last_seq = rec.seq;
+			last_send = std::chrono::steady_clock::now();
+		}
+		return true;
+	};
+
+	const size_t backlog_batch = filter.limit > 0u ? filter.limit : 200u;
+	while (!stop_requested_.load(std::memory_order_acquire)) {
+		uint64_t snap_next = last_seq;
+		filter.after_seq = last_seq;
+		filter.limit = backlog_batch;
+		const std::vector<log::LogRecord> batch = log::snapshot_ring(filter, &snap_next);
+		if (!send_batch(batch))
+			return;
+		if (snap_next > last_seq)
+			last_seq = snap_next;
+		if (batch.size() < backlog_batch)
+			break;
+	}
+
+	while (!stop_requested_.load(std::memory_order_acquire)) {
+		if (http::peer_disconnected(fd))
+			return;
+		(void)log::wait_for_ring(last_seq, 250);
+		if (stop_requested_.load(std::memory_order_acquire) || http::peer_disconnected(fd))
+			return;
+
+		uint64_t snap_next = last_seq;
+		filter.after_seq = last_seq;
+		filter.limit = 2000u;
+		const std::vector<log::LogRecord> batch = log::snapshot_ring(filter, &snap_next);
+		if (!batch.empty()) {
+			if (!send_batch(batch))
+				return;
+		} else if (std::chrono::steady_clock::now() - last_send >= std::chrono::seconds(15)) {
+			if (!http::send_chunked_frame(fd, ": keepalive\n\n"))
+				return;
+			last_send = std::chrono::steady_clock::now();
+		}
+		if (snap_next > last_seq)
+			last_seq = snap_next;
+	}
+
+	(void)http::send_chunked_eof(fd);
+}
+
+void CinderServer::handle_logs_config(int fd, const std::string &body,
+                                      const http::HttpReplyContext &reply_ctx)
+{
+	JsonValue j;
+	std::string jerr;
+	if (json_parse(body, j, &jerr) != 0 || !j.is_object()) {
+		send_json_error(fd, 400,
+		                jerr.empty() ? "request body must be a JSON object" : jerr,
+		                reply_ctx);
+		return;
+	}
+
+	std::optional<log::LogLevel> level_opt;
+	std::optional<bool> log_prompts_opt;
+	std::optional<bool> full_logging_opt;
+
+	for (const auto &[k, v] : j.as_object()) {
+		if (k == "level") {
+			if (!v.is_string()) {
+				send_json_error(fd, 400, "'level' must be a string", reply_ctx);
+				return;
+			}
+			log::LogLevel lvl = log::LogLevel::Info;
+			if (!log::parse_log_level(v.as_string(), lvl)) {
+				send_json_error(
+					fd, 400,
+					"invalid 'level' (expected error, warn, info, or debug)",
+					reply_ctx);
+				return;
+			}
+			level_opt = lvl;
+		} else if (k == "log_prompts") {
+			if (!v.is_bool()) {
+				send_json_error(fd, 400, "'log_prompts' must be a boolean",
+				                reply_ctx);
+				return;
+			}
+			log_prompts_opt = v.as_bool();
+		} else if (k == "full_logging") {
+			if (!v.is_bool()) {
+				send_json_error(fd, 400, "'full_logging' must be a boolean",
+				                reply_ctx);
+				return;
+			}
+			full_logging_opt = v.as_bool();
+		} else {
+			send_json_error(fd, 400, "unknown field '" + k + "' in /v1/logs/config",
+			                reply_ctx);
+			return;
+		}
+	}
+
+	std::string warning;
+	const log::LogRuntimeState st = log::update_runtime_config(
+		level_opt, log_prompts_opt, full_logging_opt, &warning);
+
+	JsonValue resp = JsonValue::make_object();
+	resp["status"] = "ok";
+	resp["config"] = make_logging_config_json(st);
+	resp["warning"] = warning;
 	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
