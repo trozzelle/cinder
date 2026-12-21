@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -230,11 +231,116 @@ void test_secret_redaction()
 	CHECK_STR(
 		redact_secrets("{\"Authorization\":\"Bearer abc\",\"X-Api-Key\":\"sec\",\"ok\":1}"),
 		"{\"Authorization\":\"[REDACTED]\",\"X-Api-Key\":\"[REDACTED]\",\"ok\":1}");
+	CHECK_STR(redact_secrets("X-Api-Key: \"secret\""), "X-Api-Key: \"[REDACTED]\"");
+	CHECK_STR(redact_secrets("Cookie: \"sid=123\""), "Cookie: \"[REDACTED]\"");
+	CHECK_STR(redact_secrets("Authorization: \"sk-abc\""), "Authorization: \"[REDACTED]\"");
+	CHECK_STR(redact_secrets("{'x-api-key': 'secret'}"), "{'x-api-key': '[REDACTED]'}");
+	CHECK_STR(redact_secrets("\"X-Api-Key\": \"secret\""), "\"X-Api-Key\": \"[REDACTED]\"");
+	CHECK_STR(redact_secrets("{\\\"X-Api-Key\\\":\\\"secret\\\"}"),
+	          "{\\\"X-Api-Key\\\":\\\"[REDACTED]\\\"}");
+	CHECK_STR(redact_secrets("{\\\"Authorization\\\":\\\"Basic dXNlcjpwYXNz\\\"}"),
+	          "{\\\"Authorization\\\":\\\"[REDACTED]\\\"}");
+	CHECK_STR(redact_secrets("{\\\"X-Api-Key\\\":\\\"a\\\\\\\"b\\\",\\\"ok\\\":1}"),
+	          "{\\\"X-Api-Key\\\":\\\"[REDACTED]\\\",\\\"ok\\\":1}");
+	CHECK_STR(redact_secrets("X-Api-Key: \"secret\" Cookie: \"sid=123\""),
+	          "X-Api-Key: \"[REDACTED]\" Cookie: \"[REDACTED]\"");
 	CHECK_STR(redact_secrets("model=qwen3-8b prompt_tokens=42 tok_s=115.2"),
 	          "model=qwen3-8b prompt_tokens=42 tok_s=115.2");
 	CHECK_STR(redact_secrets("prefix hf_short stays"), "prefix hf_short stays");
 
 	std::printf("  [PASS] secret redaction\n");
+}
+
+void test_sensitive_log_fields_redacted()
+{
+	TempDir td;
+	const std::string log_path = td.at("fields_redact.log");
+
+	LogConfig cfg;
+	cfg.level = LogLevel::Info;
+	cfg.format = LogFormat::Json;
+	cfg.file_path = log_path;
+	cfg.os_log = true;
+	cfg.stderr_enabled = true;
+	std::string err;
+	CHECK(init(cfg, &err) == 0);
+
+	auto sink = std::make_shared<CaptureSink>();
+	register_sink(sink);
+
+	/* Capture stderr output across emit() via pipe */
+	int pipe_fds[2]{-1, -1};
+	CHECK(::pipe(pipe_fds) == 0);
+	std::fflush(stderr);
+	const int saved_stderr = ::dup(STDERR_FILENO);
+	CHECK(saved_stderr >= 0);
+	CHECK(::dup2(pipe_fds[1], STDERR_FILENO) >= 0);
+	::close(pipe_fds[1]);
+
+	{
+		LogRecord rec;
+		rec.level = LogLevel::Info;
+		rec.component = "server";
+		rec.message = "sensitive_fields_check";
+		rec.fields = {
+			LogField::str("x-api-key", "sk-secret"),
+			LogField::str("cookie", "sid=123"),
+			LogField::str("authorization", "Basic abc"),
+			LogField::str("Proxy-Authorization", "Digest xyz"),
+			LogField::str("API-Key", "raw-key-1"),
+			LogField::str("api_key", "raw-key-2"),
+			LogField::str("X_API_KEY", "raw-key-3"),
+			LogField::str("safe_field", "ok-value"),
+		};
+		emit(std::move(rec));
+	}
+
+	std::fflush(stderr);
+	CHECK(::dup2(saved_stderr, STDERR_FILENO) >= 0);
+	::close(saved_stderr);
+
+	std::string stderr_out;
+	char buf[1024];
+	for (;;) {
+		const ssize_t n = ::read(pipe_fds[0], buf, sizeof(buf));
+		if (n <= 0)
+			break;
+		stderr_out.append(buf, static_cast<size_t>(n));
+	}
+	::close(pipe_fds[0]);
+
+	for (const char *secret : {"sk-secret", "sid=123", "Basic abc", "Digest xyz", "raw-key-1",
+	                           "raw-key-2", "raw-key-3"}) {
+		CHECK(stderr_out.find(secret) == std::string::npos);
+	}
+	CHECK(stderr_out.find("[REDACTED]") != std::string::npos);
+	CHECK(stderr_out.find("ok-value") != std::string::npos);
+
+	const std::string file_out = read_file_all(log_path);
+	for (const char *secret : {"sk-secret", "sid=123", "Basic abc", "Digest xyz", "raw-key-1",
+	                           "raw-key-2", "raw-key-3"}) {
+		CHECK(file_out.find(secret) == std::string::npos);
+	}
+	CHECK(file_out.find("[REDACTED]") != std::string::npos);
+	CHECK(file_out.find("ok-value") != std::string::npos);
+
+	const std::vector<LogRecord> ring = snapshot_ring(LogFilter{});
+	CHECK(!ring.empty());
+	const LogRecord &ring_rec = ring.back();
+	CHECK(ring_rec.fields.size() == 8u);
+	for (size_t i = 0; i < 7u; ++i)
+		CHECK_STR(ring_rec.fields[i].str_val, "[REDACTED]");
+	CHECK_STR(ring_rec.fields[7].str_val, "ok-value");
+
+	auto extra = sink->snapshot();
+	CHECK(!extra.empty());
+	for (size_t i = 0; i < 7u; ++i)
+		CHECK_STR(extra.back().rec.fields[i].str_val, "[REDACTED]");
+	CHECK_STR(extra.back().rec.fields[7].str_val, "ok-value");
+
+	clear_extra_sinks();
+	shutdown();
+	std::printf("  [PASS] sensitive LogField keys redacted across all sinks\n");
 }
 
 void test_text_and_json_roundtrip()
@@ -466,6 +572,30 @@ void test_rotating_file_sink()
 		CHECK(active_contents.find("output_tail_marker") != std::string::npos);
 	}
 
+	/* Pre-existing 0644 file has permissions tightened to 0600 on open */
+	{
+		const std::string existing_path = td.at("preexisting_0644.log");
+		const int fd = ::open(existing_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		CHECK(fd >= 0);
+		::close(fd);
+		CHECK(::chmod(existing_path.c_str(), 0644) == 0);
+
+		struct stat st_before{};
+		CHECK(::stat(existing_path.c_str(), &st_before) == 0);
+		CHECK((st_before.st_mode & 0777) == 0644);
+
+		LogConfig cfg;
+		cfg.file_path = existing_path;
+		cfg.stderr_enabled = false;
+		std::string err;
+		CHECK(init(cfg, &err) == 0);
+
+		struct stat st_after{};
+		CHECK(::stat(existing_path.c_str(), &st_after) == 0);
+		CHECK((st_after.st_mode & 0777) == 0600);
+		shutdown();
+	}
+
 	std::printf("  [PASS] RotatingFileSink 0600, O_NOFOLLOW, rotation, untruncated payloads\n");
 }
 
@@ -577,6 +707,73 @@ void test_ring_buffer_and_pubsub()
 	CHECK(returned_on_shutdown.load());
 
 	shutdown();
+
+	/* 4. UTF-8 boundary preservation, JSON round-trip, and bounded capacity on truncation */
+	{
+		LogConfig ucfg;
+		ucfg.level = LogLevel::Info;
+		ucfg.full_logging = true;
+		ucfg.log_prompts = true;
+		ucfg.stderr_enabled = false;
+		ucfg.ring_max_entries = 4u;
+		ucfg.ring_max_bytes = 64u * 1024u;
+		ucfg.ring_entry_cap = 128u; /* 128 - 66 = 62 bytes kept (splits 4B and 3B UTF-8) */
+		std::string uerr;
+		CHECK(init(ucfg, &uerr) == 0);
+
+		const std::string emoji = "\xf0\x9f\x98\x80"; /* 4-byte UTF-8 */
+		const std::string euro = "\xe2\x82\xac";      /* 3-byte UTF-8 */
+		std::string big_in;
+		big_in.reserve(65536u);
+		for (int i = 0; i < 16384; ++i)
+			big_in.append(emoji);
+
+		std::string big_out;
+		big_out.reserve(65536u);
+		for (int i = 0; i < 21845; ++i)
+			big_out.append(euro);
+
+		LogRecord rec;
+		rec.level = LogLevel::Info;
+		rec.component = "server";
+		rec.message = "utf8_trunc_test";
+		rec.input_payload = std::move(big_in);
+		rec.output_payload = std::move(big_out);
+		emit(std::move(rec));
+
+		std::vector<LogRecord> snap = snapshot_ring(LogFilter{});
+		CHECK(!snap.empty());
+		const LogRecord &last = snap.back();
+		CHECK(last.input_payload.size() <= 128u);
+		CHECK(last.output_payload.size() <= 128u);
+		CHECK(last.input_payload.capacity() <= 512u);
+		CHECK(last.output_payload.capacity() <= 512u);
+
+		const std::string suffix =
+			"... [truncated in memory ring; full payload written to file/stderr]";
+		const size_t in_pos = last.input_payload.find(suffix);
+		CHECK(in_pos != std::string::npos);
+		CHECK(in_pos + suffix.size() == last.input_payload.size());
+		CHECK(in_pos % emoji.size() == 0u);
+		for (size_t k = 0; k < in_pos; k += emoji.size())
+			CHECK(last.input_payload.compare(k, emoji.size(), emoji) == 0);
+
+		const size_t out_pos = last.output_payload.find(suffix);
+		CHECK(out_pos != std::string::npos);
+		CHECK(out_pos + suffix.size() == last.output_payload.size());
+		CHECK(out_pos % euro.size() == 0u);
+		for (size_t k = 0; k < out_pos; k += euro.size())
+			CHECK(last.output_payload.compare(k, euro.size(), euro) == 0);
+
+		const std::string json_line = format_record_json(last);
+		LogRecord parsed;
+		CHECK(parse_record_json(json_line, parsed));
+		CHECK_STR(parsed.input_payload, last.input_payload);
+		CHECK_STR(parsed.output_payload, last.output_payload);
+
+		shutdown();
+	}
+
 	std::printf("  [PASS] RingBufferSink caps, truncation, filtering, and condvar pub/sub\n");
 }
 
@@ -631,7 +828,131 @@ void test_runtime_config_updates()
 
 	clear_extra_sinks();
 	shutdown();
-	std::printf("  [PASS] update_runtime_config level restore and WARN audit banner\n");
+
+	/* Restore configured log_prompts=false after toggling full_logging on then off */
+	{
+		LogConfig pcfg;
+		pcfg.level = LogLevel::Info;
+		pcfg.log_prompts = false;
+		pcfg.full_logging = false;
+		pcfg.stderr_enabled = false;
+		CHECK(init(pcfg, &err) == 0);
+		CHECK(!log_prompts_enabled());
+		CHECK(!runtime_state().log_prompts);
+
+		LogRuntimeState s_on = update_runtime_config(std::nullopt, std::nullopt, true);
+		CHECK(s_on.full_logging);
+		CHECK(s_on.log_prompts);
+		CHECK(log_prompts_enabled());
+
+		LogRuntimeState s_off = update_runtime_config(std::nullopt, std::nullopt, false);
+		CHECK(!s_off.full_logging);
+		CHECK(!s_off.log_prompts);
+		CHECK(!log_prompts_enabled());
+		CHECK(!runtime_state().log_prompts);
+
+		/* Explicit log_prompts=true survives disabling full_logging */
+		LogRuntimeState s_both = update_runtime_config(std::nullopt, true, true);
+		CHECK(s_both.full_logging);
+		CHECK(s_both.log_prompts);
+		CHECK(log_prompts_enabled());
+
+		LogRuntimeState s_keep = update_runtime_config(std::nullopt, std::nullopt, false);
+		CHECK(!s_keep.full_logging);
+		CHECK(s_keep.log_prompts);
+		CHECK(log_prompts_enabled());
+		CHECK(runtime_state().log_prompts);
+
+		shutdown();
+	}
+
+	std::printf(
+		"  [PASS] update_runtime_config level/log_prompts restore and WARN audit banner\n");
+}
+
+void test_extra_sink_reentrancy_and_dtor_logging()
+{
+	class ReentrantSink final : public LogSink
+	{
+	public:
+		void write(const LogRecord &rec, std::string_view, std::string_view) override
+		{
+			calls.fetch_add(1);
+			if (rec.component == "outer") {
+				CINDER_LOG_INFO("reentrant", "logged inside write()");
+				LogRecord inner;
+				inner.level = LogLevel::Info;
+				inner.component = "reentrant_emit";
+				inner.message = "emitted inside write()";
+				emit(std::move(inner));
+			}
+		}
+
+		std::atomic<int> calls{0};
+	};
+
+	class DtorLogSink final : public LogSink
+	{
+	public:
+		explicit DtorLogSink(std::atomic<bool> &flag) : dtor_logged_(flag) {}
+
+		~DtorLogSink() override
+		{
+			CINDER_LOG_INFO("dtor_sink", "logged inside ~DtorLogSink()");
+			dtor_logged_.store(true);
+		}
+
+		void write(const LogRecord &, std::string_view, std::string_view) override {}
+
+	private:
+		std::atomic<bool> &dtor_logged_;
+	};
+
+	LogConfig cfg;
+	cfg.level = LogLevel::Info;
+	cfg.stderr_enabled = false;
+	std::string err;
+	CHECK(init(cfg, &err) == 0);
+
+	auto reentrant = std::make_shared<ReentrantSink>();
+	register_sink(reentrant);
+
+	{
+		LogRecord outer;
+		outer.level = LogLevel::Info;
+		outer.component = "outer";
+		outer.message = "trigger reentrant sink";
+		emit(std::move(outer));
+	}
+
+	CHECK(reentrant->calls.load() == 1);
+	{
+		LogFilter f;
+		f.component = "reentrant";
+		CHECK(snapshot_ring(f).size() == 1u);
+		f.component = "reentrant_emit";
+		CHECK(snapshot_ring(f).size() == 1u);
+	}
+
+	clear_extra_sinks();
+
+	std::atomic<bool> dtor_logged{false};
+	register_sink(std::make_shared<DtorLogSink>(dtor_logged));
+	clear_extra_sinks();
+	CHECK(dtor_logged.load());
+	{
+		LogFilter f;
+		f.component = "dtor_sink";
+		CHECK(snapshot_ring(f).size() == 1u);
+	}
+
+	/* Also verify shutdown() destroys extra sinks outside g_sink_mu without deadlocking */
+	std::atomic<bool> dtor_logged_shutdown{false};
+	register_sink(std::make_shared<DtorLogSink>(dtor_logged_shutdown));
+	shutdown();
+	CHECK(dtor_logged_shutdown.load());
+
+	std::printf("  [PASS] extra-sink write re-entrancy guard and destructor lock safety\n");
 }
 
 void test_pluggable_and_os_log_sinks()
@@ -683,12 +1004,14 @@ int main()
 	test_iso8601_timestamp();
 	test_request_id_sanitization();
 	test_secret_redaction();
+	test_sensitive_log_fields_redacted();
 	test_text_and_json_roundtrip();
 	test_config_precedence();
 	test_rotating_file_sink();
 	test_ring_buffer_and_pubsub();
 	test_runtime_config_updates();
 	test_pluggable_and_os_log_sinks();
+	test_extra_sink_reentrancy_and_dtor_logging();
 	std::printf("test_engine_log: ALL PASSED\n");
 	return 0;
 }

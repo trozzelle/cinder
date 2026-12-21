@@ -296,6 +296,9 @@ private:
 			return rc != 0 ? rc : -EINVAL;
 		}
 
+		if ((st.st_mode & 0777) != 0600)
+			(void)::fchmod(fd, 0600);
+
 		fd_ = fd;
 		current_bytes_ = truncate ? 0u : static_cast<size_t>(st.st_size);
 		return 0;
@@ -320,8 +323,9 @@ private:
 				const std::string dst = path_ + "." + std::to_string(i);
 				(void)::rename(src.c_str(), dst.c_str());
 			}
-			(void)::rename(path_.c_str(), (path_ + ".1").c_str());
-			(void)open_fd(false, nullptr);
+			const std::string dst1 = path_ + ".1";
+			const bool moved = (::rename(path_.c_str(), dst1.c_str()) == 0);
+			(void)open_fd(/*truncate=*/!moved, nullptr);
 		} else {
 			(void)open_fd(true, nullptr);
 		}
@@ -463,9 +467,30 @@ std::atomic<bool> g_full_logging{false};
 std::mutex g_sink_mu;
 LogConfig g_cfg{};
 LogLevel g_configured_level = LogLevel::Info;
+bool g_configured_log_prompts = false;
 std::unique_ptr<RotatingFileSink> g_file_sink;
 std::vector<std::shared_ptr<LogSink>> g_extra_sinks;
 uint64_t g_next_seq = 1u;
+
+thread_local bool g_in_extra_sink = false;
+
+struct ExtraSinkGuard {
+	bool active = false;
+	ExtraSinkGuard()
+	{
+		if (!g_in_extra_sink) {
+			g_in_extra_sink = true;
+			active = true;
+		}
+	}
+	~ExtraSinkGuard()
+	{
+		if (active)
+			g_in_extra_sink = false;
+	}
+	ExtraSinkGuard(const ExtraSinkGuard &) = delete;
+	ExtraSinkGuard &operator=(const ExtraSinkGuard &) = delete;
+};
 
 std::mutex g_ring_mu;
 std::condition_variable g_ring_cv;
@@ -477,6 +502,19 @@ size_t g_ring_entry_cap = 2u * 1024u * 1024u;
 uint64_t g_ring_latest_seq = 0u;
 bool g_ring_shutdown = false;
 
+bool is_sensitive_field_key(std::string_view key)
+{
+	static constexpr std::string_view kSensitiveKeys[] = {
+		"authorization", "x-api-key", "proxy-authorization", "cookie",
+		"api-key",       "api_key",   "x_api_key",
+	};
+	for (std::string_view k : kSensitiveKeys) {
+		if (ascii_iequals(key, k))
+			return true;
+	}
+	return false;
+}
+
 void sanitize_record_secrets(LogRecord &rec)
 {
 	rec.message = redact_secrets(rec.message);
@@ -485,33 +523,58 @@ void sanitize_record_secrets(LogRecord &rec)
 	if (!rec.output_payload.empty())
 		rec.output_payload = redact_secrets(rec.output_payload);
 	for (LogField &f : rec.fields) {
-		if (f.kind == LogField::Kind::String && !f.str_val.empty())
-			f.str_val = redact_secrets(f.str_val);
+		if (f.kind == LogField::Kind::String && !f.str_val.empty()) {
+			if (is_sensitive_field_key(f.key))
+				f.str_val = "[REDACTED]";
+			else
+				f.str_val = redact_secrets(f.str_val);
+		}
 	}
 }
 
-void push_ring_locked(LogRecord ring_rec)
+std::string copy_capped_ring_payload(std::string_view src, size_t cap)
 {
-	auto cap_payload = [](std::string &p, size_t cap) {
-		if (cap > 0u && p.size() > cap) {
-			const size_t keep = (cap > kRingTruncSuffix.size())
-			                            ? (cap - kRingTruncSuffix.size())
-			                            : 0u;
-			p.resize(keep);
-			p.append(kRingTruncSuffix);
-		}
-	};
+	if (cap == 0u || src.size() <= cap)
+		return std::string(src);
 
+	size_t keep = (cap > kRingTruncSuffix.size()) ? (cap - kRingTruncSuffix.size()) : 0u;
+	while (keep > 0u && (static_cast<unsigned char>(src[keep]) & 0xC0u) == 0x80u)
+		--keep;
+
+	std::string out;
+	if (keep > 0u) {
+		out.reserve(keep + kRingTruncSuffix.size());
+		out.append(src.substr(0u, keep));
+		out.append(kRingTruncSuffix);
+	} else {
+		out.assign(kRingTruncSuffix.substr(0u, cap));
+	}
+	return out;
+}
+
+void push_ring_locked(const LogRecord &src)
+{
 	std::lock_guard<std::mutex> rlk(g_ring_mu);
-	cap_payload(ring_rec.input_payload, g_ring_entry_cap);
-	cap_payload(ring_rec.output_payload, g_ring_entry_cap);
-
-	g_ring_latest_seq = std::max(g_ring_latest_seq, ring_rec.seq);
+	g_ring_latest_seq = std::max(g_ring_latest_seq, src.seq);
 
 	if (g_ring_max_entries == 0u) {
 		g_ring_entries.clear();
 		g_ring_bytes = 0u;
 	} else {
+		LogRecord ring_rec;
+		ring_rec.seq = src.seq;
+		ring_rec.ts_ms = src.ts_ms;
+		ring_rec.level = src.level;
+		ring_rec.component = src.component;
+		ring_rec.message = src.message;
+		ring_rec.request_id = src.request_id;
+		ring_rec.model = src.model;
+		ring_rec.fields = src.fields;
+		ring_rec.input_payload =
+			copy_capped_ring_payload(src.input_payload, g_ring_entry_cap);
+		ring_rec.output_payload =
+			copy_capped_ring_payload(src.output_payload, g_ring_entry_cap);
+
 		const size_t bytes = estimate_record_bytes(ring_rec);
 		g_ring_entries.push_back(std::move(ring_rec));
 		g_ring_bytes += bytes;
@@ -566,13 +629,19 @@ void emit_internal(LogRecord rec, bool bypass_level_filter)
 			write_os_log_metadata(rec);
 #endif
 
-		extras_copy = g_extra_sinks;
+		if (!g_in_extra_sink)
+			extras_copy = g_extra_sinks;
 		push_ring_locked(rec);
 	}
 
-	for (const std::shared_ptr<LogSink> &sink : extras_copy) {
-		if (sink)
-			sink->write(rec, text_line, json_line);
+	if (!extras_copy.empty()) {
+		ExtraSinkGuard guard;
+		if (guard.active) {
+			for (const std::shared_ptr<LogSink> &sink : extras_copy) {
+				if (sink)
+					sink->write(rec, text_line, json_line);
+			}
+		}
 	}
 }
 
@@ -856,9 +925,9 @@ LogConfig resolve_log_config(const LogConfigOverrides &cli, const LogConfigOverr
 
 int init(const LogConfig &cfg, std::string *err)
 {
+	const bool configured_log_prompts = cfg.log_prompts;
 	LogConfig normalized = cfg;
-	if (normalized.full_logging)
-		normalized.log_prompts = true;
+	normalized.log_prompts = configured_log_prompts || normalized.full_logging;
 
 	std::unique_ptr<RotatingFileSink> new_file;
 	if (!normalized.file_path.empty()) {
@@ -878,6 +947,7 @@ int init(const LogConfig &cfg, std::string *err)
 		}
 		g_cfg = normalized;
 		g_configured_level = normalized.level;
+		g_configured_log_prompts = configured_log_prompts;
 		g_file_sink = std::move(new_file);
 
 		const LogLevel effective =
@@ -901,16 +971,16 @@ int init(const LogConfig &cfg, std::string *err)
 
 void shutdown()
 {
+	std::unique_ptr<RotatingFileSink> old_file;
+	std::vector<std::shared_ptr<LogSink>> old_extras;
 	{
 		std::lock_guard<std::mutex> lk(g_sink_mu);
-		if (g_file_sink) {
-			g_file_sink->flush();
-			g_file_sink.reset();
-		}
+		old_file = std::move(g_file_sink);
+		old_extras.swap(g_extra_sinks);
 		std::fflush(stderr);
-		g_extra_sinks.clear();
 		g_cfg = LogConfig{};
 		g_configured_level = LogLevel::Info;
+		g_configured_log_prompts = false;
 		g_effective_level.store(static_cast<uint8_t>(LogLevel::Info),
 		                        std::memory_order_relaxed);
 		g_log_prompts.store(false, std::memory_order_relaxed);
@@ -922,6 +992,11 @@ void shutdown()
 		g_ring_bytes = 0u;
 		g_ring_cv.notify_all();
 	}
+	if (old_file) {
+		old_file->flush();
+		old_file.reset();
+	}
+	old_extras.clear();
 }
 
 LogRuntimeState update_runtime_config(std::optional<LogLevel> level,
@@ -936,24 +1011,24 @@ LogRuntimeState update_runtime_config(std::optional<LogLevel> level,
 		if (level.has_value())
 			g_configured_level = *level;
 		if (log_prompts.has_value())
-			g_cfg.log_prompts = *log_prompts;
+			g_configured_log_prompts = *log_prompts;
 		if (full_logging.has_value())
 			g_cfg.full_logging = *full_logging;
-		if (g_cfg.full_logging)
-			g_cfg.log_prompts = true;
 
+		const bool effective_log_prompts = g_configured_log_prompts || g_cfg.full_logging;
 		g_cfg.level = g_configured_level;
+		g_cfg.log_prompts = effective_log_prompts;
 		const LogLevel effective =
 			g_cfg.full_logging ? LogLevel::Debug : g_configured_level;
 
 		g_effective_level.store(static_cast<uint8_t>(effective), std::memory_order_relaxed);
-		g_log_prompts.store(g_cfg.log_prompts, std::memory_order_relaxed);
+		g_log_prompts.store(effective_log_prompts, std::memory_order_relaxed);
 		g_full_logging.store(g_cfg.full_logging, std::memory_order_relaxed);
 
 		st.configured_level = g_configured_level;
 		st.effective_level = effective;
 		st.format = g_cfg.format;
-		st.log_prompts = g_cfg.log_prompts;
+		st.log_prompts = effective_log_prompts;
 		st.full_logging = g_cfg.full_logging;
 		st.os_log = g_cfg.os_log;
 		st.file_enabled = (g_file_sink != nullptr);
@@ -962,7 +1037,7 @@ LogRuntimeState update_runtime_config(std::optional<LogLevel> level,
 			if (warning_out)
 				*warning_out = std::string(kFullLoggingWarning);
 			emit_warn_full = true;
-		} else if (g_cfg.log_prompts) {
+		} else if (effective_log_prompts) {
 			if (warning_out)
 				*warning_out = std::string(kLogPromptsWarning);
 			emit_warn_prompts = true;
@@ -985,7 +1060,7 @@ LogRuntimeState runtime_state()
 	st.effective_level =
 		static_cast<LogLevel>(g_effective_level.load(std::memory_order_relaxed));
 	st.format = g_cfg.format;
-	st.log_prompts = g_cfg.log_prompts;
+	st.log_prompts = g_configured_log_prompts || g_cfg.full_logging;
 	st.full_logging = g_cfg.full_logging;
 	st.os_log = g_cfg.os_log;
 	st.file_enabled = (g_file_sink != nullptr);
@@ -1058,8 +1133,12 @@ void register_sink(std::shared_ptr<LogSink> sink)
 
 void clear_extra_sinks()
 {
-	std::lock_guard<std::mutex> lk(g_sink_mu);
-	g_extra_sinks.clear();
+	std::vector<std::shared_ptr<LogSink>> old_extras;
+	{
+		std::lock_guard<std::mutex> lk(g_sink_mu);
+		old_extras.swap(g_extra_sinks);
+	}
+	old_extras.clear();
 }
 
 std::vector<LogRecord> snapshot_ring(const LogFilter &filter, uint64_t *next_seq_out)
@@ -1336,9 +1415,9 @@ std::string redact_secrets(std::string_view text)
 					continue;
 
 				size_t j = i + hdr.size();
-				bool quoted_key = false;
-				if (j < n && text[j] == '"') {
-					quoted_key = true;
+				if (j + 1u < n && text[j] == '\\' && text[j + 1u] == '"') {
+					j += 2u;
+				} else if (j < n && (text[j] == '"' || text[j] == '\'')) {
 					++j;
 				}
 				while (j < n && (text[j] == ' ' || text[j] == '\t'))
@@ -1349,7 +1428,45 @@ std::string redact_secrets(std::string_view text)
 				while (j < n && (text[j] == ' ' || text[j] == '\t'))
 					++j;
 
-				if (quoted_key && j < n && text[j] == '"') {
+				if (j + 1u < n && text[j] == '\\' && text[j + 1u] == '"') {
+					j += 2u;
+					const size_t val_start = j;
+					while (j < n && text[j] != '\r' && text[j] != '\n' &&
+					       text[j] != '"') {
+						if (text[j] == '\\') {
+							size_t bs = 0u;
+							while (j + bs < n && text[j + bs] == '\\')
+								++bs;
+							if (j + bs < n && text[j + bs] == '"') {
+								if (bs % 4u == 1u) {
+									j += bs - 1u;
+									break;
+								}
+								if (bs % 2u == 0u) {
+									j += bs;
+									break;
+								}
+								j += bs + 1u;
+								continue;
+							}
+							j += bs;
+							if (j < n && (bs % 2u == 1u) &&
+							    text[j] != '\r' && text[j] != '\n') {
+								++j;
+							}
+							continue;
+						}
+						++j;
+					}
+					if (j > val_start) {
+						out.append(text.substr(i, val_start - i));
+						out.append("[REDACTED]");
+						i = j; /* keep closing \" */
+						matched_header = true;
+						break;
+					}
+				} else if (j < n && (text[j] == '"' || text[j] == '\'')) {
+					const char quote = text[j];
 					++j;
 					const size_t val_start = j;
 					while (j < n && text[j] != '\r' && text[j] != '\n') {
@@ -1357,7 +1474,7 @@ std::string redact_secrets(std::string_view text)
 							j += 2u;
 							continue;
 						}
-						if (text[j] == '"')
+						if (text[j] == quote)
 							break;
 						++j;
 					}
