@@ -14,7 +14,8 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace cinder::webui {
+namespace cinder::webui
+{
 
 inline constexpr size_t kMaxStaticFileBytes = 16u * 1024u * 1024u;
 
@@ -24,21 +25,22 @@ inline constexpr std::string_view kWebUiCsp =
 	"object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
 struct StaticServeConfig {
-	std::string root_dir; /* canonicalized directory containing index.html; empty if unavailable */
-	bool        enabled = true;
+	std::string
+		root_dir; /* canonicalized directory containing index.html; empty if unavailable */
+	bool enabled = true;
 };
 
 struct StaticServeResult {
-	bool        handled              = false;
-	int         status               = 200;
+	bool handled = false;
+	int status = 200;
 	std::string content_type;
 	std::string content_encoding; /* "" or "gzip" */
 	std::string cache_control;
 	std::string etag;
 	std::string csp;
-	bool        vary_accept_encoding = false;
-	size_t      content_length       = 0u;
-	bool        is_head              = false;
+	bool vary_accept_encoding = false;
+	size_t content_length = 0u;
+	bool is_head = false;
 	std::string body; /* empty for HEAD or 304 */
 };
 

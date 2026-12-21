@@ -28,7 +28,8 @@
 #include <unistd.h>
 #include <vector>
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
@@ -50,7 +51,7 @@ struct TempDir {
 		CHECK(made != nullptr, "mkdtemp failed");
 		if (made) {
 			char *real = ::realpath(made, nullptr);
-			path       = real ? std::string(real) : std::string(made);
+			path = real ? std::string(real) : std::string(made);
 			std::free(real);
 		}
 	}
@@ -159,7 +160,7 @@ std::string write_test_gguf(const std::string &path)
 }
 
 struct HttpRes {
-	int         status = 0;
+	int status = 0;
 	std::string headers;
 	std::string body;
 };
@@ -173,7 +174,7 @@ HttpRes http_call(uint16_t port, const std::string &method, const std::string &t
 		return res;
 	sockaddr_in sa{};
 	sa.sin_family = AF_INET;
-	sa.sin_port   = htons(port);
+	sa.sin_port = htons(port);
 	::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
 	if (::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0) {
 		::close(fd);
@@ -182,8 +183,7 @@ HttpRes http_call(uint16_t port, const std::string &method, const std::string &t
 	std::ostringstream req;
 	req << method << " " << target << " HTTP/1.1\r\n"
 	    << "Host: 127.0.0.1:" << port << "\r\n"
-	    << extra_headers
-	    << "Connection: close\r\n\r\n";
+	    << extra_headers << "Connection: close\r\n\r\n";
 	const std::string wire = req.str();
 	size_t off = 0u;
 	while (off < wire.size()) {
@@ -217,10 +217,12 @@ void run_webui_and_status_tests(const std::string &gguf)
 {
 	TempDir tmp;
 	const std::string ui_dir = tmp.at("ui");
-	const std::string html   = "<!doctype html><html><body>Cinder Server UI</body></html>";
-	const std::string html_gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff" "gz-html";
-	const std::string js_raw  = "export const x = 1;";
-	const std::string js_gz   = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff" "gz-js";
+	const std::string html = "<!doctype html><html><body>Cinder Server UI</body></html>";
+	const std::string html_gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
+				    "gz-html";
+	const std::string js_raw = "export const x = 1;";
+	const std::string js_gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
+				  "gz-js";
 	write_bytes(ui_dir + "/index.html", html);
 	write_bytes(ui_dir + "/index.html.gz", html_gz);
 	write_bytes(ui_dir + "/assets/app-123.js", js_raw);
@@ -229,14 +231,14 @@ void run_webui_and_status_tests(const std::string &gguf)
 	/* 1. ui_dir + api_key: static UI unauthenticated, API strictly gated, telemetry enriched */
 	{
 		cinder::ServerOptions sopts;
-		sopts.host                  = "127.0.0.1";
-		sopts.port                  = 0u;
-		sopts.model_alias           = "webui-test-model";
-		sopts.api_key               = "secret-key";
-		sopts.ui_dir                = ui_dir;
-		sopts.engine.model_path     = gguf;
-		sopts.engine.mode           = cinder::ExecMode::SingleCpu;
-		sopts.engine.context_len    = 256u;
+		sopts.host = "127.0.0.1";
+		sopts.port = 0u;
+		sopts.model_alias = "webui-test-model";
+		sopts.api_key = "secret-key";
+		sopts.ui_dir = ui_dir;
+		sopts.engine.model_path = gguf;
+		sopts.engine.mode = cinder::ExecMode::SingleCpu;
+		sopts.engine.context_len = 256u;
 		sopts.engine.max_batch_size = 2u;
 
 		cinder::CinderServer srv;
@@ -296,14 +298,14 @@ void run_webui_and_status_tests(const std::string &gguf)
 	/* 2. no_ui = true disables static UI serving */
 	{
 		cinder::ServerOptions sopts;
-		sopts.host                 = "127.0.0.1";
-		sopts.port                 = 0u;
-		sopts.model_alias          = "webui-disabled";
-		sopts.ui_dir               = ui_dir;
-		sopts.no_ui                = true;
-		sopts.engine.model_path    = gguf;
-		sopts.engine.mode          = cinder::ExecMode::SingleCpu;
-		sopts.engine.context_len   = 256u;
+		sopts.host = "127.0.0.1";
+		sopts.port = 0u;
+		sopts.model_alias = "webui-disabled";
+		sopts.ui_dir = ui_dir;
+		sopts.no_ui = true;
+		sopts.engine.model_path = gguf;
+		sopts.engine.mode = cinder::ExecMode::SingleCpu;
+		sopts.engine.context_len = 256u;
 
 		cinder::CinderServer srv;
 		std::string err;

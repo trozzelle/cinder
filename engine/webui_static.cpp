@@ -18,8 +18,10 @@
 #include <unistd.h>
 #include <vector>
 
-namespace cinder::webui {
-namespace {
+namespace cinder::webui
+{
+namespace
+{
 
 std::string ascii_lower(std::string_view s)
 {
@@ -85,20 +87,21 @@ bool accepts_gzip(const std::unordered_map<std::string, std::string> &headers)
 	if (raw.empty())
 		return false;
 
-	bool has_gzip    = false;
+	bool has_gzip = false;
 	bool gzip_q_zero = false;
-	bool has_star    = false;
+	bool has_star = false;
 	bool star_q_zero = false;
 
 	size_t pos = 0u;
 	while (pos <= raw.size()) {
 		const size_t comma = raw.find(',', pos);
-		const std::string_view item =
-			(comma == std::string_view::npos) ? raw.substr(pos) : raw.substr(pos, comma - pos);
+		const std::string_view item = (comma == std::string_view::npos)
+		                                      ? raw.substr(pos)
+		                                      : raw.substr(pos, comma - pos);
 
 		const size_t semi = item.find(';');
-		const std::string coding =
-			ascii_lower(trim_ascii(semi == std::string_view::npos ? item : item.substr(0u, semi)));
+		const std::string coding = ascii_lower(
+			trim_ascii(semi == std::string_view::npos ? item : item.substr(0u, semi)));
 
 		bool q_zero = false;
 		if (semi != std::string_view::npos) {
@@ -111,7 +114,8 @@ bool accepts_gzip(const std::unordered_map<std::string, std::string> &headers)
 				                           : item.substr(ppos, next_semi - ppos));
 				const std::string lower_param = ascii_lower(param);
 				if (lower_param.rfind("q=", 0u) == 0u) {
-					q_zero = is_q_zero(std::string_view(lower_param).substr(2u));
+					q_zero =
+						is_q_zero(std::string_view(lower_param).substr(2u));
 					break;
 				}
 				if (next_semi == std::string_view::npos)
@@ -154,8 +158,9 @@ bool if_none_match_matches(const std::unordered_map<std::string, std::string> &h
 	size_t pos = 0u;
 	while (pos <= inm.size()) {
 		const size_t comma = inm.find(',', pos);
-		std::string_view tok = trim_ascii(
-			(comma == std::string_view::npos) ? inm.substr(pos) : inm.substr(pos, comma - pos));
+		std::string_view tok = trim_ascii((comma == std::string_view::npos)
+		                                          ? inm.substr(pos)
+		                                          : inm.substr(pos, comma - pos));
 		if (tok == etag)
 			return true;
 		if (comma == std::string_view::npos)
@@ -170,8 +175,10 @@ bool contains_encoded_traversal(std::string_view s)
 	for (size_t i = 0u; i + 2u < s.size(); ++i) {
 		if (s[i] != '%')
 			continue;
-		const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i + 1u])));
-		const char b = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i + 2u])));
+		const char a =
+			static_cast<char>(std::tolower(static_cast<unsigned char>(s[i + 1u])));
+		const char b =
+			static_cast<char>(std::tolower(static_cast<unsigned char>(s[i + 2u])));
 		if ((a == '2' && (b == 'e' || b == 'f')) || (a == '5' && b == 'c'))
 			return true;
 	}
@@ -203,8 +210,9 @@ bool sanitize_rel_path(std::string_view clean_path, std::string &rel_out)
 	size_t pos = 0u;
 	while (pos <= rest.size()) {
 		const size_t slash = rest.find('/', pos);
-		const std::string_view seg =
-			(slash == std::string_view::npos) ? rest.substr(pos) : rest.substr(pos, slash - pos);
+		const std::string_view seg = (slash == std::string_view::npos)
+		                                     ? rest.substr(pos)
+		                                     : rest.substr(pos, slash - pos);
 		if (seg.empty() || seg == "." || seg == "..")
 			return false;
 		segs.push_back(seg);
@@ -239,11 +247,10 @@ int open_regular_confined(const std::string &root_real, const std::string &rel_p
 	if (::realpath(parent_dir.c_str(), parent_real_buf) == nullptr)
 		return -errno;
 	const std::string_view parent_real(parent_real_buf);
-	const bool confined =
-		(parent_real == root_real) ||
-		(parent_real.size() > root_real.size() &&
-		 parent_real.compare(0u, root_real.size(), root_real) == 0 &&
-		 parent_real[root_real.size()] == '/');
+	const bool confined = (parent_real == root_real) ||
+	                      (parent_real.size() > root_real.size() &&
+	                       parent_real.compare(0u, root_real.size(), root_real) == 0 &&
+	                       parent_real[root_real.size()] == '/');
 	if (!confined)
 		return -EACCES;
 
@@ -347,11 +354,11 @@ StaticServeResult make_json_error(int status, bool is_head, std::string_view mes
                                   std::string_view err_type)
 {
 	StaticServeResult r;
-	r.handled      = true;
-	r.status       = status;
+	r.handled = true;
+	r.status = status;
 	r.content_type = "application/json; charset=utf-8";
 	r.cache_control = "no-store";
-	r.is_head      = is_head;
+	r.is_head = is_head;
 	const std::string payload = std::string("{\"error\":{\"message\":\"") +
 	                            std::string(message) + "\",\"type\":\"" +
 	                            std::string(err_type) + "\"}}\n";
@@ -410,15 +417,8 @@ bool is_api_path(std::string_view path)
 		path = path.substr(0u, q);
 
 	static constexpr std::string_view kApiPrefixes[] = {
-		"/v1",
-		"/api",
-		"/scope",
-		"/slots",
-		"/metrics",
-		"/health",
-		"/tokenize",
-		"/detokenize",
-		"/rerank",
+		"/v1",     "/api",      "/scope",      "/slots",  "/metrics",
+		"/health", "/tokenize", "/detokenize", "/rerank",
 	};
 	for (const std::string_view pfx : kApiPrefixes) {
 		if (path == pfx)
@@ -442,7 +442,8 @@ StaticServeResult try_serve_static(const StaticServeConfig &cfg, std::string_vie
 	const bool is_head = (method == "HEAD");
 
 	if (path.find('\0') != std::string_view::npos)
-		return make_json_error(400, is_head, "invalid static asset path", "invalid_request_error");
+		return make_json_error(400, is_head, "invalid static asset path",
+		                       "invalid_request_error");
 
 	std::string_view clean_path = path;
 	if (const size_t q = clean_path.find_first_of("?#"); q != std::string_view::npos)
@@ -460,28 +461,30 @@ StaticServeResult try_serve_static(const StaticServeConfig &cfg, std::string_vie
 
 	std::string rel_path;
 	if (!sanitize_rel_path(clean_path, rel_path))
-		return make_json_error(400, is_head, "invalid static asset path", "invalid_request_error");
+		return make_json_error(400, is_head, "invalid static asset path",
+		                       "invalid_request_error");
 
 	const bool is_assets_prefix =
 		(clean_path == "/assets" || clean_path.rfind("/assets/", 0u) == 0u);
 	const bool has_ext = has_file_extension(rel_path);
 
 	std::string served_rel = rel_path;
-	bool        is_spa_fallback = false;
-	int         fd = -1;
+	bool is_spa_fallback = false;
+	int fd = -1;
 	struct stat st{};
 	int rc = open_regular_confined(cfg.root_dir, served_rel, fd, st);
 	if (rc != 0) {
 		if ((rc == -ENOENT || rc == -EISDIR) && !is_assets_prefix && !has_ext &&
 		    served_rel != "index.html") {
-			served_rel      = "index.html";
+			served_rel = "index.html";
 			is_spa_fallback = true;
-			rc              = open_regular_confined(cfg.root_dir, served_rel, fd, st);
+			rc = open_regular_confined(cfg.root_dir, served_rel, fd, st);
 		}
 		if (rc != 0) {
 			const int err_status = (rc == -ELOOP || rc == -EACCES) ? 403 : 404;
 			return make_json_error(err_status, is_head, "static asset not found",
-			                       err_status == 403 ? "permission_error" : "not_found");
+			                       err_status == 403 ? "permission_error"
+			                                         : "not_found");
 		}
 	}
 
@@ -489,12 +492,12 @@ StaticServeResult try_serve_static(const StaticServeConfig &cfg, std::string_vie
 	const bool gz_ext = served_rel.size() >= 3u &&
 	                    served_rel.compare(served_rel.size() - 3u, 3u, ".gz") == 0;
 	if (!gz_ext && accepts_gzip(headers)) {
-		int         gz_fd = -1;
+		int gz_fd = -1;
 		struct stat gz_st{};
 		if (open_regular_confined(cfg.root_dir, served_rel + ".gz", gz_fd, gz_st) == 0) {
 			::close(fd);
-			fd    = gz_fd;
-			st    = gz_st;
+			fd = gz_fd;
+			st = gz_st;
 			is_gz = true;
 		}
 	}
@@ -509,24 +512,24 @@ StaticServeResult try_serve_static(const StaticServeConfig &cfg, std::string_vie
 #endif
 
 	StaticServeResult res;
-	res.handled              = true;
-	res.status               = 200;
-	res.content_type         = mime_type_for_path(served_rel);
-	res.content_encoding     = is_gz ? "gzip" : "";
+	res.handled = true;
+	res.status = 200;
+	res.content_type = mime_type_for_path(served_rel);
+	res.content_encoding = is_gz ? "gzip" : "";
 	res.vary_accept_encoding = true;
-	res.cache_control        = (!is_spa_fallback && served_rel.rfind("assets/", 0u) == 0u)
-	                                   ? "public, max-age=31536000, immutable"
-	                                   : "no-cache";
-	res.etag                 = "\"" + std::to_string(static_cast<uint64_t>(st.st_size)) + "-" +
-	                           std::to_string(mtime_ns) + (is_gz ? "-gz\"" : "-raw\"");
+	res.cache_control = (!is_spa_fallback && served_rel.rfind("assets/", 0u) == 0u)
+	                            ? "public, max-age=31536000, immutable"
+	                            : "no-cache";
+	res.etag = "\"" + std::to_string(static_cast<uint64_t>(st.st_size)) + "-" +
+	           std::to_string(mtime_ns) + (is_gz ? "-gz\"" : "-raw\"");
 	if (res.content_type.rfind("text/html", 0u) == 0u)
 		res.csp = std::string(kWebUiCsp);
-	res.is_head        = is_head;
+	res.is_head = is_head;
 	res.content_length = static_cast<size_t>(st.st_size);
 
 	if (if_none_match_matches(headers, res.etag)) {
 		::close(fd);
-		res.status         = 304;
+		res.status = 304;
 		res.content_length = 0u;
 		res.body.clear();
 		return res;
@@ -571,13 +574,13 @@ bool send_static_response(int fd, const StaticServeResult &res,
 
 	const char *status_text =
 		(res.status == 304) ? "Not Modified" : cinder::http::http_status_text(res.status);
-	std::string hdr =
-		"HTTP/1.1 " + std::to_string(res.status) + " " + status_text + "\r\n";
+	std::string hdr = "HTTP/1.1 " + std::to_string(res.status) + " " + status_text + "\r\n";
 	if (res.status != 304 && !res.content_type.empty())
 		hdr += "Content-Type: " + res.content_type + "\r\n";
 	if (res.status != 304)
 		hdr += "Content-Length: " + std::to_string(res.content_length) + "\r\n";
-	if (!reply_ctx.allow_origin.empty() && !cinder::http::has_bare_cr_or_lf(reply_ctx.allow_origin)) {
+	if (!reply_ctx.allow_origin.empty() &&
+	    !cinder::http::has_bare_cr_or_lf(reply_ctx.allow_origin)) {
 		hdr += "Access-Control-Allow-Origin: " + reply_ctx.allow_origin + "\r\n";
 		if (reply_ctx.vary)
 			hdr += "Vary: Origin\r\n";

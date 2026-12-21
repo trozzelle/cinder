@@ -20,7 +20,8 @@
 #include <unistd.h>
 #include <unordered_map>
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
@@ -147,7 +148,8 @@ void test_serving_gzip_etag_head_spa_and_wire()
 	const std::string html = "<!doctype html><html><body>Cinder UI</body></html>";
 	const std::string js_raw = "console.log('cinder');";
 	/* Fake distinct gz payload bytes to verify exact representation & ETag distinction. */
-	const std::string js_gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff" "gzip-js";
+	const std::string js_gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
+				  "gzip-js";
 
 	write_file(ui_dir + "/index.html", html);
 	write_file(ui_dir + "/assets/app-abc.js", js_raw);
@@ -176,7 +178,8 @@ void test_serving_gzip_etag_head_spa_and_wire()
 		CHECK(wire.find("HTTP/1.1 200 OK\r\n") == 0u, "wire status line");
 		CHECK(wire.find("X-Content-Type-Options: nosniff\r\n") != std::string::npos,
 		      "wire nosniff header");
-		CHECK(wire.find("Content-Security-Policy: ") != std::string::npos, "wire CSP header");
+		CHECK(wire.find("Content-Security-Policy: ") != std::string::npos,
+		      "wire CSP header");
 	}
 
 	/* 3. Serving /assets/app-abc.js with Accept-Encoding: br, gzip */
@@ -184,10 +187,10 @@ void test_serving_gzip_etag_head_spa_and_wire()
 	{
 		std::unordered_map<std::string, std::string> hdrs;
 		hdrs["accept-encoding"] = "br, gzip";
-		const auto r = cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
 		CHECK(r.handled && r.status == 200, "GET /assets/app-abc.js gzip must return 200");
-		CHECK(r.content_type == "application/javascript; charset=utf-8",
-		      "JS content-type");
+		CHECK(r.content_type == "application/javascript; charset=utf-8", "JS content-type");
 		CHECK(r.content_encoding == "gzip", "Content-Encoding must be gzip");
 		CHECK(r.vary_accept_encoding, "Vary: Accept-Encoding must be set");
 		CHECK(r.cache_control == "public, max-age=31536000, immutable",
@@ -203,7 +206,8 @@ void test_serving_gzip_etag_head_spa_and_wire()
 	{
 		std::unordered_map<std::string, std::string> hdrs;
 		hdrs["accept-encoding"] = "gzip;q=0, identity";
-		const auto r = cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
 		CHECK(r.handled && r.status == 200, "gzip;q=0 must return 200");
 		CHECK(r.content_encoding.empty(), "gzip;q=0 must not set Content-Encoding");
 		CHECK(r.etag.size() > 5u && r.etag.rfind("-raw\"") == r.etag.size() - 5u,
@@ -217,21 +221,24 @@ void test_serving_gzip_etag_head_spa_and_wire()
 	{
 		std::unordered_map<std::string, std::string> hdrs;
 		hdrs["accept-encoding"] = "gzip";
-		hdrs["if-none-match"]   = gz_etag;
-		const auto r = cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
+		hdrs["if-none-match"] = gz_etag;
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
 		CHECK(r.handled && r.status == 304, "matching If-None-Match must return 304");
 		CHECK(r.body.empty(), "304 response must have empty body");
 
 		const std::string wire = capture_wire_response(r);
 		CHECK(wire.find("HTTP/1.1 304 Not Modified\r\n") == 0u,
 		      "304 wire response must say Not Modified");
-		CHECK(wire.rfind("\r\n\r\n") == wire.size() - 4u, "304 wire response has empty body");
+		CHECK(wire.rfind("\r\n\r\n") == wire.size() - 4u,
+		      "304 wire response has empty body");
 	}
 	{
 		std::unordered_map<std::string, std::string> hdrs;
 		hdrs["accept-encoding"] = "gzip";
-		hdrs["if-none-match"]   = raw_etag;
-		const auto r = cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
+		hdrs["if-none-match"] = raw_etag;
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
 		CHECK(r.handled && r.status == 200,
 		      "mismatched -raw ETag under gzip must return 200");
 		CHECK(r.body == js_gz, "mismatched ETag must return full gz body");
@@ -239,16 +246,19 @@ void test_serving_gzip_etag_head_spa_and_wire()
 	{
 		std::unordered_map<std::string, std::string> hdrs;
 		hdrs["if-none-match"] = "\"other\", " + raw_etag;
-		const auto r = cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/app-abc.js", hdrs);
 		CHECK(r.handled && r.status == 304, "comma-list If-None-Match must return 304");
 	}
 
 	/* 6. HEAD /assets/app-abc.js returns 200 with headers and empty body */
 	{
-		const auto r = cinder::webui::try_serve_static(cfg, "HEAD", "/assets/app-abc.js", no_hdrs);
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "HEAD", "/assets/app-abc.js", no_hdrs);
 		CHECK(r.handled && r.status == 200, "HEAD /assets/app-abc.js must return 200");
 		CHECK(r.body.empty(), "HEAD StaticServeResult body must be empty");
-		CHECK(r.content_length == js_raw.size(), "HEAD content_length must match file size");
+		CHECK(r.content_length == js_raw.size(),
+		      "HEAD content_length must match file size");
 		CHECK(r.etag == raw_etag, "HEAD ETag must match");
 
 		const std::string wire = capture_wire_response(r);
@@ -256,7 +266,8 @@ void test_serving_gzip_etag_head_spa_and_wire()
 			"Content-Length: " + std::to_string(js_raw.size()) + "\r\n";
 		CHECK(wire.find(expected_cl) != std::string::npos,
 		      "HEAD wire response must report accurate Content-Length");
-		CHECK(wire.rfind("\r\n\r\n") == wire.size() - 4u, "HEAD wire response has empty body");
+		CHECK(wire.rfind("\r\n\r\n") == wire.size() - 4u,
+		      "HEAD wire response has empty body");
 	}
 
 	/* 7. SPA fallback vs missing hashed asset */
@@ -267,7 +278,8 @@ void test_serving_gzip_etag_head_spa_and_wire()
 		CHECK(r1.csp == std::string(cinder::webui::kWebUiCsp), "SPA fallback must set CSP");
 		CHECK(r1.body == html, "SPA fallback body must be index.html");
 
-		const auto r2 = cinder::webui::try_serve_static(cfg, "GET", "/models/qwen", no_hdrs);
+		const auto r2 =
+			cinder::webui::try_serve_static(cfg, "GET", "/models/qwen", no_hdrs);
 		CHECK(r2.handled && r2.status == 200 && r2.body == html,
 		      "GET /models/qwen must fall back to index.html");
 
@@ -319,7 +331,8 @@ void test_security_traversal_and_symlinks()
 
 	/* 9. Symlink inside root_dir pointing outside is rejected */
 	{
-		const auto r = cinder::webui::try_serve_static(cfg, "GET", "/assets/evil.js", no_hdrs);
+		const auto r =
+			cinder::webui::try_serve_static(cfg, "GET", "/assets/evil.js", no_hdrs);
 		CHECK(r.handled && (r.status == 403 || r.status == 404),
 		      "symlink file outside root_dir must be rejected");
 		CHECK(r.body.find("TOP_SECRET_VALUE") == std::string::npos,
@@ -364,9 +377,10 @@ void test_resolve_layouts_and_candidates()
 {
 	/* 12. Layout candidate probing */
 	{
-		const auto c_inst = cinder::engine::webui_dir_candidates("/opt/cinder/libexec/cinder");
+		const auto c_inst =
+			cinder::engine::webui_dir_candidates("/opt/cinder/libexec/cinder");
 		CHECK(c_inst.size() == 1u &&
-		      c_inst[0] == "/opt/cinder/libexec/cinder/../../share/cinder/ui",
+		              c_inst[0] == "/opt/cinder/libexec/cinder/../../share/cinder/ui",
 		      "Installed layout candidate mismatch");
 
 		const auto c_build = cinder::engine::webui_dir_candidates("/repo/build");
@@ -378,16 +392,15 @@ void test_resolve_layouts_and_candidates()
 		      "InTreeBuildSubdir layout candidate mismatch");
 
 		const auto c_other = cinder::engine::webui_dir_candidates("/opt/cinder/bin");
-		CHECK(c_other.size() == 2u &&
-		      c_other[0] == "/opt/cinder/bin/../share/cinder/ui" &&
-		      c_other[1] == "/opt/cinder/bin/share/cinder/ui",
+		CHECK(c_other.size() == 2u && c_other[0] == "/opt/cinder/bin/../share/cinder/ui" &&
+		              c_other[1] == "/opt/cinder/bin/share/cinder/ui",
 		      "Other layout candidate mismatch");
 	}
 
 	TempDir tmp;
 	/* Installed layout: <prefix>/libexec/cinder -> <prefix>/share/cinder/ui */
 	const std::string inst_exe = tmp.at("inst/libexec/cinder");
-	const std::string inst_ui  = tmp.at("inst/share/cinder/ui");
+	const std::string inst_ui = tmp.at("inst/share/cinder/ui");
 	mkdir_p(inst_exe);
 	write_file(inst_ui + "/index.html", "<html>installed</html>");
 	{
@@ -397,7 +410,7 @@ void test_resolve_layouts_and_candidates()
 
 	/* Bin layout: <prefix>/bin -> <prefix>/share/cinder/ui */
 	const std::string bin_exe = tmp.at("binpfx/bin");
-	const std::string bin_ui  = tmp.at("binpfx/share/cinder/ui");
+	const std::string bin_ui = tmp.at("binpfx/share/cinder/ui");
 	mkdir_p(bin_exe);
 	write_file(bin_ui + "/index.html", "<html>bin</html>");
 	{
@@ -407,15 +420,16 @@ void test_resolve_layouts_and_candidates()
 
 	/* InTreeBuild + InTreeBuildSubdir: <repo>/build and <repo>/build/asan -> <repo>/build/share/cinder/ui */
 	const std::string repo_build = tmp.at("repo/build");
-	const std::string repo_asan  = tmp.at("repo/build/asan");
-	const std::string repo_ui    = tmp.at("repo/build/share/cinder/ui");
+	const std::string repo_asan = tmp.at("repo/build/asan");
+	const std::string repo_ui = tmp.at("repo/build/share/cinder/ui");
 	mkdir_p(repo_asan);
 	write_file(repo_ui + "/index.html", "<html>build</html>");
 	{
 		const auto cfg1 = cinder::webui::resolve_webui_config("", false, repo_build);
 		CHECK(cfg1.enabled && cfg1.root_dir == repo_ui, "InTreeBuild resolve mismatch");
 		const auto cfg2 = cinder::webui::resolve_webui_config("", false, repo_asan);
-		CHECK(cfg2.enabled && cfg2.root_dir == repo_ui, "InTreeBuildSubdir resolve mismatch");
+		CHECK(cfg2.enabled && cfg2.root_dir == repo_ui,
+		      "InTreeBuildSubdir resolve mismatch");
 	}
 
 	/* cli_no_ui overrides everything */
