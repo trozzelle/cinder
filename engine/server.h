@@ -606,12 +606,18 @@ private:
 	void handle_loras_delete(int fd, const std::string &name,
 	                         const std::unordered_map<std::string, std::string> &headers,
 	                         const http::HttpReplyContext &reply_ctx);
+	bool require_logs_loopback(int fd,
+	                           const std::unordered_map<std::string, std::string> &headers,
+	                           const http::HttpReplyContext &reply_ctx,
+	                           const char *endpoint_label);
 	void handle_logs_list(int fd, const std::string &query,
+	                      const std::unordered_map<std::string, std::string> &headers,
 	                      const http::HttpReplyContext &reply_ctx);
 	void handle_logs_stream(int fd, const std::string &query,
 	                        const std::unordered_map<std::string, std::string> &headers,
 	                        const http::HttpReplyContext &reply_ctx);
 	void handle_logs_config(int fd, const std::string &body,
+	                        const std::unordered_map<std::string, std::string> &headers,
 	                        const http::HttpReplyContext &reply_ctx);
 	int parse_request_lora_selection(const JsonValue &j, GenerateRequest &req,
 	                                 std::string &err) const;

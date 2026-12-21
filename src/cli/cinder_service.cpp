@@ -904,6 +904,7 @@ int run_logs_server(const std::string &server_url, const std::string &api_key,
 
 	opts.inactivity_timeout = true;
 	opts.timeout_ms = 30000;
+	opts.max_sse_event_bytes = 8u * 1024u * 1024u;
 	int status = 0;
 	const int rc = http_get_sse(
 		base + "/v1/logs/stream" + query, opts, status,

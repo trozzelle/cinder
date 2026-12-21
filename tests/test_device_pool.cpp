@@ -3929,12 +3929,89 @@ void test_child_log_args_and_readers()
 			std::ofstream ofs(log_path, std::ios::app);
 			ofs << log::format_record_json(r2) << "\n";
 		}
-		const auto polled =
-			poll_child_log_records(dir, "org/model-1", log::LogFilter{}, cursor);
+		bool reset_flag = true;
+		const auto polled = poll_child_log_records(dir, "org/model-1", log::LogFilter{},
+		                                           cursor, &reset_flag);
+		CHECK(!reset_flag);
 		CHECK(polled.size() == 1u);
 		CHECK(polled[0].seq == 12u);
 		CHECK(polled[0].level == log::LogLevel::Warn);
 		CHECK_STR(polled[0].component, "metal");
+
+		/* 3. Forward cursor pagination (after_seq > 0, limit = 2) advances cursor ONLY
+		 *    through last emitted line; tail mode (has_cursor = false) returns trailing 2. */
+		const std::string pag_model = "org/model-pag";
+		const std::string pag_path = dir + "/" + child_runtime_stem(pag_model) + ".log";
+		{
+			std::ofstream ofs(pag_path, std::ios::trunc);
+			for (uint64_t s = 1u; s <= 5u; ++s) {
+				log::LogRecord lr;
+				lr.seq = s;
+				lr.ts_ms = 1700000000000LL + static_cast<int64_t>(s);
+				lr.level = log::LogLevel::Info;
+				lr.component = "server";
+				lr.message = "pag_" + std::to_string(s);
+				ofs << log::format_record_json(lr) << "\n";
+			}
+		}
+		{
+			log::LogFilter f;
+			f.after_seq = 1u;
+			f.limit = 2u;
+			ChildLogCursor pcur;
+			uint64_t pnext = 0u;
+			const auto batch1 = read_child_log_records(dir, pag_model, f, &pnext, &pcur,
+			                                           /*has_cursor=*/true);
+			CHECK(batch1.size() == 2u);
+			CHECK(batch1[0].seq == 2u && batch1[1].seq == 3u);
+			CHECK(pnext == 3u);
+
+			f.after_seq = pnext;
+			bool rst = true;
+			const auto batch2 = poll_child_log_records(dir, pag_model, f, pcur, &rst);
+			CHECK(!rst);
+			CHECK(batch2.size() == 2u);
+			CHECK(batch2[0].seq == 4u && batch2[1].seq == 5u);
+		}
+		{
+			log::LogFilter tf;
+			tf.limit = 2u;
+			uint64_t tnext = 0u;
+			const auto tbatch = read_child_log_records(dir, pag_model, tf, &tnext,
+			                                           nullptr, /*has_cursor=*/false);
+			CHECK(tbatch.size() == 2u);
+			CHECK(tbatch[0].seq == 4u && tbatch[1].seq == 5u);
+			CHECK(tnext == 5u);
+		}
+
+		/* 4. Unlink + respawn reset detection resets synthetic_seq & reports reset_out */
+		{
+			ChildLogCursor rcur;
+			const auto init_recs = read_child_log_records(
+				dir, pag_model, log::LogFilter{}, nullptr, &rcur, false);
+			CHECK(init_recs.size() == 5u);
+			::unlink(pag_path.c_str());
+			{
+				std::ofstream ofs(pag_path, std::ios::app);
+				log::LogRecord lr;
+				lr.seq = 1u;
+				lr.ts_ms = 1700000010000LL;
+				lr.level = log::LogLevel::Info;
+				lr.component = "server";
+				lr.message = "respawn_1";
+				ofs << log::format_record_json(lr) << "\n";
+				ofs << "plain after respawn\n";
+			}
+			log::LogFilter pf;
+			pf.after_seq = 5u;
+			bool rst = false;
+			const auto rbatch = poll_child_log_records(dir, pag_model, pf, rcur, &rst);
+			CHECK(rst);
+			CHECK(rbatch.size() == 2u);
+			CHECK(rbatch[0].seq == 1u && rbatch[0].message == "respawn_1");
+			CHECK(rbatch[1].seq == 2u && rbatch[1].message == "plain after respawn");
+		}
+		::unlink(pag_path.c_str());
 	}
 	::unlink(log_path.c_str());
 	::rmdir(dir.c_str());

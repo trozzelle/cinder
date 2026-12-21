@@ -665,11 +665,146 @@ void run_tests(const fs::path &tmp_root)
 		for (size_t k = 1u; k < stream_fds.size(); ++k)
 			::close(stream_fds[k]);
 
+		/* Wait for stream slots to release before tail-limit test */
+		std::this_thread::sleep_for(std::chrono::milliseconds(350));
+
+		/* 8. Trailing limit (no after / no Last-Event-ID) returns MOST RECENT records */
+		for (int i = 0; i < 6; ++i)
+			CINDER_LOG_INFO("server", "tail_seq_%d", i);
+		{
+			RawResp r_tail;
+			CHECK(http_req(port, "GET", "/v1/logs?limit=3", "", auth, r_tail),
+			      "GET /v1/logs?limit=3");
+			CHECK(r_tail.head.status_code == 200, "tail 200");
+			JsonValue jt;
+			CHECK(json_parse(r_tail.body, jt) == 0, "parse tail logs");
+			const auto &arr = jt["records"].as_array();
+			CHECK(arr.size() == 3u, "expected 3 trailing records");
+			CHECK(jstr(arr[0], "msg") == "tail_seq_3",
+			      "oldest of tail == 3, got: " + r_tail.body);
+			CHECK(jstr(arr[1], "msg") == "tail_seq_4", "middle of tail == 4");
+			CHECK(jstr(arr[2], "msg") == "tail_seq_5", "newest of tail == 5");
+		}
+		{
+			int tfd = connect_loopback(port);
+			CHECK(tfd >= 0, "connect SSE tail");
+			const std::string treq =
+				"GET /v1/logs/stream?limit=2 HTTP/1.1\r\nHost: 127.0.0.1:" +
+				std::to_string(port) + "\r\n" + auth + "Connection: close\r\n\r\n";
+			CHECK(http::send_all_fd(tfd, treq.data(), treq.size()), "send SSE tail");
+			http::HttpResponseHead th;
+			std::string tleft;
+			CHECK(http::read_http_response_head(tfd, tleft, th, 3000, nullptr) == 0,
+			      "read SSE tail head");
+			CHECK(th.status_code == 200, "SSE tail 200");
+
+			http::IncrementalChunkDecoder tcdec;
+			http::SseFrameParser tparser;
+			std::vector<http::SseEvent> tevs;
+			auto tfeed = [&](std::string_view sv) {
+				std::string dec;
+				(void)tcdec.feed(sv, dec);
+				if (!dec.empty()) {
+					tparser.feed(dec, [&](const http::SseEvent &ev) {
+						tevs.push_back(ev);
+						return true;
+					});
+				}
+			};
+			if (!tleft.empty())
+				tfeed(tleft);
+			const auto dl1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			char tbuf[2048];
+			while (tevs.size() < 2u && std::chrono::steady_clock::now() < dl1) {
+				pollfd pfd{tfd, POLLIN, 0};
+				if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+					ssize_t n = ::recv(tfd, tbuf, sizeof(tbuf), 0);
+					if (n <= 0)
+						break;
+					tfeed(std::string_view(tbuf, static_cast<size_t>(n)));
+				}
+			}
+			CHECK(tevs.size() == 2u, "SSE tail backlog must emit exactly 2 events");
+			CHECK(tevs[0].data.find("tail_seq_4") != std::string::npos,
+			      "SSE tail backlog[0] == tail_seq_4");
+			CHECK(tevs[1].data.find("tail_seq_5") != std::string::npos,
+			      "SSE tail backlog[1] == tail_seq_5");
+
+			CINDER_LOG_INFO("server", "tail_live_after_2");
+			const auto dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while (tevs.size() < 3u && std::chrono::steady_clock::now() < dl2) {
+				pollfd pfd{tfd, POLLIN, 0};
+				if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+					ssize_t n = ::recv(tfd, tbuf, sizeof(tbuf), 0);
+					if (n <= 0)
+						break;
+					tfeed(std::string_view(tbuf, static_cast<size_t>(n)));
+				}
+			}
+			::close(tfd);
+			CHECK(tevs.size() >= 3u &&
+			              tevs[2].data.find("tail_live_after_2") != std::string::npos,
+			      "SSE tail receives live event after 2-record backlog");
+		}
+
 		srv.stop();
 		::close(stream_fds[0]);
 	}
 
 	log::shutdown();
+
+	/* 9. Loopback & Origin gate when --api-key is unset, even with --cors-origin '*' */
+	{
+		CHECK(log::init(lcfg) == 0, "log::init #2 failed");
+		ServerOptions sopts2;
+		sopts2.engine.model_path = model_dir.string();
+		sopts2.engine.mode = ExecMode::SingleCpu;
+		sopts2.engine.context_len = 128u;
+		sopts2.engine.max_tokens = 4u;
+		sopts2.host = "127.0.0.1";
+		sopts2.port = 0u;
+		sopts2.model_alias = "tiny-qwen3";
+		sopts2.api_key = "";
+		sopts2.cors_origin = "*";
+		sopts2.keep_awake = false;
+
+		CinderServer srv2;
+		std::string err2;
+		CHECK(srv2.start(sopts2, &err2) == 0, "srv2.start failed: " + err2);
+		CHECK(srv2.wait_ready(30000u, &err2) == 0, "srv2.wait_ready failed: " + err2);
+		const uint16_t port2 = srv2.bound_port();
+
+		const std::string evil_hdr =
+			"Origin: https://evil.example\r\nX-Request-Id: req-cors-deny\r\n";
+		for (const auto &[method, path, body] :
+		     std::vector<std::tuple<std::string, std::string, std::string>>{
+			     {"GET", "/v1/logs", ""},
+			     {"GET", "/v1/logs/stream", ""},
+			     {"POST", "/v1/logs/config", R"({"level":"debug"})"},
+		     }) {
+			RawResp r;
+			CHECK(http_req(port2, method, path, body, evil_hdr, r),
+			      "cross-origin " + method + " " + path);
+			CHECK(r.head.status_code == 403,
+			      "expected 403 for cross-origin " + method + " " + path);
+			CHECK(r.head.headers.count("access-control-allow-origin") == 0u,
+			      "403 must NOT emit Access-Control-Allow-Origin");
+			CHECK(r.head.headers["x-request-id"] == "req-cors-deny",
+			      "403 must preserve X-Request-Id");
+			JsonValue ej;
+			CHECK(json_parse(r.body, ej) == 0, "parse 403 JSON");
+			CHECK(jstr(ej["error"], "type") == "permission_error",
+			      "403 error.type == permission_error");
+		}
+
+		RawResp r_ok;
+		CHECK(http_req(port2, "GET", "/v1/logs", "", "", r_ok),
+		      "loopback GET /v1/logs without Origin");
+		CHECK(r_ok.head.status_code == 200, "loopback GET /v1/logs 200");
+
+		srv2.stop();
+		log::shutdown();
+	}
 }
 
 } /* namespace */

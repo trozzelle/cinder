@@ -386,15 +386,22 @@ JsonValue make_logging_config_json(const log::LogRuntimeState &st)
 
 bool find_query_param(std::string_view query, std::string_view key, std::string &out_val);
 
-bool parse_log_query_filter(std::string_view query, log::LogFilter &filter, std::string &err)
+bool parse_log_query_filter(std::string_view query, log::LogFilter &filter, std::string &err,
+                            bool *has_after_out = nullptr)
 {
 	filter = log::LogFilter{};
+	if (has_after_out)
+		*has_after_out = false;
 	std::string val;
 	if (find_query_param(query, "after", val)) {
 		val = url_decode_query(val);
-		if (!val.empty() && !parse_strict_u64(val, filter.after_seq)) {
-			err = "'after' must be a non-negative integer";
-			return false;
+		if (!val.empty()) {
+			if (!parse_strict_u64(val, filter.after_seq)) {
+				err = "'after' must be a non-negative integer";
+				return false;
+			}
+			if (has_after_out)
+				*has_after_out = true;
 		}
 	}
 	if (find_query_param(query, "limit", val)) {
@@ -3093,7 +3100,7 @@ void CinderServer::handle_connection(int fd)
 	if (req.path == "/v1/logs") {
 		if (!require_method("GET"))
 			return;
-		handle_logs_list(fd, req.query, reply_ctx);
+		handle_logs_list(fd, req.query, req.headers, reply_ctx);
 		return;
 	}
 	if (req.path == "/v1/logs/stream") {
@@ -3105,7 +3112,7 @@ void CinderServer::handle_connection(int fd)
 	if (req.path == "/v1/logs/config") {
 		if (!require_method("POST"))
 			return;
-		handle_logs_config(fd, req.body, reply_ctx);
+		handle_logs_config(fd, req.body, req.headers, reply_ctx);
 		return;
 	}
 	if (req.path == "/metrics") {
@@ -7802,18 +7809,55 @@ void CinderServer::handle_loras_delete(int fd, const std::string &name,
 	send_http_response(fd, 200, "application/json", json_stringify(resp), reply_ctx);
 }
 
+bool CinderServer::require_logs_loopback(
+	int fd, const std::unordered_map<std::string, std::string> &headers,
+	const http::HttpReplyContext &reply_ctx, const char *endpoint_label)
+{
+	if (!opts_.api_key.empty())
+		return true;
+	http::HttpReplyContext err_ctx{};
+	err_ctx.request_id = reply_ctx.request_id;
+	if (!http::is_loopback_peer(fd)) {
+		send_json_error(fd, 403,
+		                std::string(endpoint_label) +
+		                        " requires loopback access or --api-key authentication",
+		                err_ctx, "permission_error");
+		return false;
+	}
+	std::string hdr_err;
+	if (!http::validate_loopback_request_headers(headers, &hdr_err)) {
+		send_json_error(fd, 403,
+		                hdr_err.empty() ? "cross-origin log request rejected" : hdr_err,
+		                err_ctx, "permission_error");
+		return false;
+	}
+	return true;
+}
+
 void CinderServer::handle_logs_list(int fd, const std::string &query,
+                                    const std::unordered_map<std::string, std::string> &headers,
                                     const http::HttpReplyContext &reply_ctx)
 {
+	if (!require_logs_loopback(fd, headers, reply_ctx, "GET /v1/logs"))
+		return;
+
 	log::LogFilter filter;
 	std::string perr;
-	if (!parse_log_query_filter(query, filter, perr)) {
+	bool has_after = false;
+	if (!parse_log_query_filter(query, filter, perr, &has_after)) {
 		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
 
+	const bool has_cursor = has_after;
+	log::LogFilter snap_filter = filter;
+	if (!has_cursor)
+		snap_filter.limit = SIZE_MAX;
+
 	uint64_t next_seq = 0u;
-	const std::vector<log::LogRecord> recs = log::snapshot_ring(filter, &next_seq);
+	std::vector<log::LogRecord> recs = log::snapshot_ring(snap_filter, &next_seq);
+	if (!has_cursor && filter.limit > 0u && recs.size() > filter.limit)
+		recs.erase(recs.begin(), recs.end() - static_cast<std::ptrdiff_t>(filter.limit));
 
 	std::string out;
 	out.reserve(recs.size() * 256u + 256u);
@@ -7835,18 +7879,26 @@ void CinderServer::handle_logs_stream(int fd, const std::string &query,
                                       const std::unordered_map<std::string, std::string> &headers,
                                       const http::HttpReplyContext &reply_ctx)
 {
+	if (!require_logs_loopback(fd, headers, reply_ctx, "GET /v1/logs/stream"))
+		return;
+
 	log::LogFilter filter;
 	std::string perr;
-	if (!parse_log_query_filter(query, filter, perr)) {
+	bool has_after = false;
+	if (!parse_log_query_filter(query, filter, perr, &has_after)) {
 		send_json_error(fd, 400, perr, reply_ctx);
 		return;
 	}
+	bool has_last_event_id = false;
 	if (auto it = headers.find("last-event-id"); it != headers.end()) {
 		uint64_t last_id = 0u;
 		const std::string trimmed = trim_ws(it->second);
-		if (!trimmed.empty() && parse_strict_u64(trimmed, last_id))
+		if (!trimmed.empty() && parse_strict_u64(trimmed, last_id)) {
 			filter.after_seq = last_id;
+			has_last_event_id = true;
+		}
 	}
+	const bool has_cursor = has_after || has_last_event_id;
 
 	int cur = active_log_streams_.load(std::memory_order_relaxed);
 	while (cur < 8 &&
@@ -7889,18 +7941,34 @@ void CinderServer::handle_logs_stream(int fd, const std::string &query,
 		return true;
 	};
 
-	const size_t backlog_batch = filter.limit > 0u ? filter.limit : 200u;
-	while (!stop_requested_.load(std::memory_order_acquire)) {
+	if (!has_cursor) {
+		log::LogFilter snap_filter = filter;
+		snap_filter.limit = SIZE_MAX;
 		uint64_t snap_next = last_seq;
-		filter.after_seq = last_seq;
-		filter.limit = backlog_batch;
-		const std::vector<log::LogRecord> batch = log::snapshot_ring(filter, &snap_next);
+		std::vector<log::LogRecord> batch = log::snapshot_ring(snap_filter, &snap_next);
+		if (filter.limit > 0u && batch.size() > filter.limit) {
+			batch.erase(batch.begin(),
+			            batch.end() - static_cast<std::ptrdiff_t>(filter.limit));
+		}
 		if (!send_batch(batch))
 			return;
 		if (snap_next > last_seq)
 			last_seq = snap_next;
-		if (batch.size() < backlog_batch)
-			break;
+	} else {
+		const size_t backlog_batch = filter.limit > 0u ? filter.limit : 200u;
+		while (!stop_requested_.load(std::memory_order_acquire)) {
+			uint64_t snap_next = last_seq;
+			filter.after_seq = last_seq;
+			filter.limit = backlog_batch;
+			const std::vector<log::LogRecord> batch =
+				log::snapshot_ring(filter, &snap_next);
+			if (!send_batch(batch))
+				return;
+			if (snap_next > last_seq)
+				last_seq = snap_next;
+			if (batch.size() < backlog_batch)
+				break;
+		}
 	}
 
 	while (!stop_requested_.load(std::memory_order_acquire)) {
@@ -7931,8 +7999,12 @@ void CinderServer::handle_logs_stream(int fd, const std::string &query,
 }
 
 void CinderServer::handle_logs_config(int fd, const std::string &body,
+                                      const std::unordered_map<std::string, std::string> &headers,
                                       const http::HttpReplyContext &reply_ctx)
 {
+	if (!require_logs_loopback(fd, headers, reply_ctx, "POST /v1/logs/config"))
+		return;
+
 	JsonValue j;
 	std::string jerr;
 	if (json_parse(body, j, &jerr) != 0 || !j.is_object()) {

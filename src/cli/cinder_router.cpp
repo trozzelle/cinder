@@ -2979,7 +2979,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			                "method not allowed", cors);
 			return;
 		}
-		handle_logs_list(client_fd, cors, req.target);
+		handle_logs_list(client_fd, cors, req.target, req.headers);
 		return;
 	}
 
@@ -3003,7 +3003,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			                "method not allowed", cors);
 			return;
 		}
-		handle_logs_config(client_fd, cors, req.body);
+		handle_logs_config(client_fd, cors, req.body, req.headers);
 		return;
 	}
 
@@ -4335,8 +4335,9 @@ int CinderRouterServer::forward_http_to_child(
 	std::vector<std::pair<std::string, std::string>> up_headers;
 	up_headers.reserve(up_head.headers.size());
 	for (const auto &[low_k, val] : up_head.headers) {
-		if (low_k == "connection" || low_k == "transfer-encoding" || low_k == "keep-alive" ||
-		    low_k == "access-control-allow-origin" || low_k == "vary") {
+		if (low_k == "connection" || low_k == "transfer-encoding" ||
+		    low_k == "keep-alive" || low_k == "access-control-allow-origin" ||
+		    low_k == "vary" || low_k == "x-request-id") {
 			continue;
 		}
 		up_headers.emplace_back(low_k, val);
@@ -4734,16 +4735,24 @@ int CinderRouterServer::forward_http_to_child(
 	return (client_ok && body_ok) ? up_status : 0;
 }
 
-void CinderRouterServer::handle_logs_list(int client_fd, const http::HttpReplyContext &cors,
-                                          std::string_view req_target)
+namespace
 {
-	log::LogFilter filter;
+
+bool parse_router_log_query_filter(int client_fd, const http::HttpReplyContext &cors,
+                                   std::string_view req_target, log::LogFilter &filter,
+                                   bool &has_after_out)
+{
+	filter = log::LogFilter{};
+	has_after_out = false;
 	if (auto v = find_query_param(req_target, "after")) {
-		if (!v->empty() && !parse_strict_u64(*v, filter.after_seq)) {
-			send_error_json(client_fd, 400, false, "invalid_request_error",
-			                "invalid_after", "invalid_request_error",
-			                "'after' must be a non-negative integer", cors);
-			return;
+		if (!v->empty()) {
+			if (!parse_strict_u64(*v, filter.after_seq)) {
+				send_error_json(client_fd, 400, false, "invalid_request_error",
+				                "invalid_after", "invalid_request_error",
+				                "'after' must be a non-negative integer", cors);
+				return false;
+			}
+			has_after_out = true;
 		}
 	}
 	if (auto v = find_query_param(req_target, "limit")) {
@@ -4752,7 +4761,7 @@ void CinderRouterServer::handle_logs_list(int client_fd, const http::HttpReplyCo
 			send_error_json(client_fd, 400, false, "invalid_request_error",
 			                "invalid_limit", "invalid_request_error",
 			                "'limit' must be an integer between 1 and 2000", cors);
-			return;
+			return false;
 		}
 		filter.limit = static_cast<size_t>(lim);
 	}
@@ -4762,13 +4771,57 @@ void CinderRouterServer::handle_logs_list(int client_fd, const http::HttpReplyCo
 			                "invalid_level", "invalid_request_error",
 			                "invalid 'level' (expected error, warn, info, or debug)",
 			                cors);
-			return;
+			return false;
 		}
 	}
 	if (auto v = find_query_param(req_target, "component"))
 		filter.component = *v;
 	if (auto v = find_query_param(req_target, "q"))
 		filter.query = *v;
+	return true;
+}
+
+} /* namespace */
+
+bool CinderRouterServer::require_logs_loopback(
+	int client_fd, const std::unordered_map<std::string, std::string> &headers,
+	const http::HttpReplyContext &cors, const char *endpoint_label)
+{
+	if (!opts_.api_key.empty())
+		return true;
+	http::HttpReplyContext err_ctx{};
+	err_ctx.request_id = cors.request_id;
+	if (!http::is_loopback_peer(client_fd)) {
+		send_error_json(client_fd, 403, false, "permission_error", "loopback_required",
+		                "permission_error",
+		                std::string(endpoint_label) +
+		                        " requires loopback access or --api-key authentication",
+		                err_ctx);
+		return false;
+	}
+	std::string hdr_err;
+	if (!http::validate_loopback_request_headers(headers, &hdr_err)) {
+		send_error_json(client_fd, 403, false, "permission_error", "origin_forbidden",
+		                "permission_error",
+		                hdr_err.empty() ? "cross-origin log request rejected" : hdr_err,
+		                err_ctx);
+		return false;
+	}
+	return true;
+}
+
+void CinderRouterServer::handle_logs_list(
+	int client_fd, const http::HttpReplyContext &cors, std::string_view req_target,
+	const std::unordered_map<std::string, std::string> &headers)
+{
+	if (!require_logs_loopback(client_fd, headers, cors, "GET /v1/logs"))
+		return;
+
+	log::LogFilter filter;
+	bool has_after = false;
+	if (!parse_router_log_query_filter(client_fd, cors, req_target, filter, has_after))
+		return;
+	const bool has_cursor = has_after;
 
 	const std::optional<std::string> model_q = find_query_param(req_target, "model");
 	uint64_t next_seq = 0u;
@@ -4784,9 +4837,16 @@ void CinderRouterServer::handle_logs_list(int client_fd, const http::HttpReplyCo
 			return;
 		}
 		record_router_req_status(client_fd, 200, m->id);
-		recs = read_child_log_records(runtime_dir_, m->id, filter, &next_seq);
+		recs = read_child_log_records(runtime_dir_, m->id, filter, &next_seq, nullptr,
+		                              has_cursor);
 	} else {
-		recs = log::snapshot_ring(filter, &next_seq);
+		log::LogFilter snap_filter = filter;
+		if (!has_cursor)
+			snap_filter.limit = SIZE_MAX;
+		recs = log::snapshot_ring(snap_filter, &next_seq);
+		if (!has_cursor && filter.limit > 0u && recs.size() > filter.limit)
+			recs.erase(recs.begin(),
+			           recs.end() - static_cast<std::ptrdiff_t>(filter.limit));
 	}
 
 	std::string out;
@@ -4809,44 +4869,23 @@ void CinderRouterServer::handle_logs_stream(
 	int client_fd, const http::HttpReplyContext &cors, std::string_view req_target,
 	const std::unordered_map<std::string, std::string> &headers)
 {
+	if (!require_logs_loopback(client_fd, headers, cors, "GET /v1/logs/stream"))
+		return;
+
 	log::LogFilter filter;
-	if (auto v = find_query_param(req_target, "after")) {
-		if (!v->empty() && !parse_strict_u64(*v, filter.after_seq)) {
-			send_error_json(client_fd, 400, false, "invalid_request_error",
-			                "invalid_after", "invalid_request_error",
-			                "'after' must be a non-negative integer", cors);
-			return;
-		}
-	}
-	if (auto v = find_query_param(req_target, "limit")) {
-		uint64_t lim = 0u;
-		if (!parse_strict_u64(*v, lim) || lim < 1u || lim > 2000u) {
-			send_error_json(client_fd, 400, false, "invalid_request_error",
-			                "invalid_limit", "invalid_request_error",
-			                "'limit' must be an integer between 1 and 2000", cors);
-			return;
-		}
-		filter.limit = static_cast<size_t>(lim);
-	}
-	if (auto v = find_query_param(req_target, "level")) {
-		if (!v->empty() && !log::parse_log_level(*v, filter.min_level)) {
-			send_error_json(client_fd, 400, false, "invalid_request_error",
-			                "invalid_level", "invalid_request_error",
-			                "invalid 'level' (expected error, warn, info, or debug)",
-			                cors);
-			return;
-		}
-	}
-	if (auto v = find_query_param(req_target, "component"))
-		filter.component = *v;
-	if (auto v = find_query_param(req_target, "q"))
-		filter.query = *v;
+	bool has_after = false;
+	if (!parse_router_log_query_filter(client_fd, cors, req_target, filter, has_after))
+		return;
+	bool has_last_event_id = false;
 	if (auto it = headers.find("last-event-id"); it != headers.end()) {
 		uint64_t last_id = 0u;
 		const std::string trimmed = trim_ws(it->second);
-		if (!trimmed.empty() && parse_strict_u64(trimmed, last_id))
+		if (!trimmed.empty() && parse_strict_u64(trimmed, last_id)) {
 			filter.after_seq = last_id;
+			has_last_event_id = true;
+		}
 	}
+	const bool has_cursor = has_after || has_last_event_id;
 
 	const std::optional<std::string> model_q = find_query_param(req_target, "model");
 	bool child_mode = false;
@@ -4922,29 +4961,38 @@ void CinderRouterServer::handle_logs_stream(
 		ChildLogCursor cursor;
 		uint64_t snap_next = last_seq;
 		const std::vector<log::LogRecord> backlog = read_child_log_records(
-			runtime_dir_, target_model_id, filter, &snap_next, &cursor);
+			runtime_dir_, target_model_id, filter, &snap_next, &cursor, has_cursor);
 		if (!send_batch(backlog))
 			return;
 		if (snap_next > last_seq)
 			last_seq = snap_next;
 
+		const size_t backlog_limit = filter.limit > 0u ? filter.limit : 200u;
+		bool drain_immediately = has_cursor && (backlog.size() >= backlog_limit);
+
 		while (!stop_requested_.load(std::memory_order_acquire)) {
 			if (client_gone())
 				return;
-			for (int slice = 0; slice < 4; ++slice) {
-				if (stop_requested_.load(std::memory_order_acquire) ||
-				    client_gone())
-					return;
-				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			if (!drain_immediately) {
+				for (int slice = 0; slice < 4; ++slice) {
+					if (stop_requested_.load(std::memory_order_acquire) ||
+					    client_gone())
+						return;
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				}
 			}
 			if (stop_requested_.load(std::memory_order_acquire) || client_gone())
 				return;
 
+			bool reset = false;
 			log::LogFilter poll_filter = filter;
 			poll_filter.after_seq = last_seq;
 			poll_filter.limit = 2000u;
 			const std::vector<log::LogRecord> batch = poll_child_log_records(
-				runtime_dir_, target_model_id, poll_filter, cursor);
+				runtime_dir_, target_model_id, poll_filter, cursor, &reset);
+			if (reset)
+				last_seq = 0u;
+			drain_immediately = (batch.size() >= poll_filter.limit);
 			if (!batch.empty()) {
 				if (!send_batch(batch))
 					return;
@@ -4956,19 +5004,36 @@ void CinderRouterServer::handle_logs_stream(
 			}
 		}
 	} else {
-		const size_t backlog_batch = filter.limit > 0u ? filter.limit : 200u;
-		while (!stop_requested_.load(std::memory_order_acquire)) {
+		if (!has_cursor) {
+			log::LogFilter snap_filter = filter;
+			snap_filter.limit = SIZE_MAX;
 			uint64_t snap_next = last_seq;
-			filter.after_seq = last_seq;
-			filter.limit = backlog_batch;
-			const std::vector<log::LogRecord> batch =
-				log::snapshot_ring(filter, &snap_next);
+			std::vector<log::LogRecord> batch =
+				log::snapshot_ring(snap_filter, &snap_next);
+			if (filter.limit > 0u && batch.size() > filter.limit) {
+				batch.erase(batch.begin(),
+				            batch.end() -
+				                    static_cast<std::ptrdiff_t>(filter.limit));
+			}
 			if (!send_batch(batch))
 				return;
 			if (snap_next > last_seq)
 				last_seq = snap_next;
-			if (batch.size() < backlog_batch)
-				break;
+		} else {
+			const size_t backlog_batch = filter.limit > 0u ? filter.limit : 200u;
+			while (!stop_requested_.load(std::memory_order_acquire)) {
+				uint64_t snap_next = last_seq;
+				filter.after_seq = last_seq;
+				filter.limit = backlog_batch;
+				const std::vector<log::LogRecord> batch =
+					log::snapshot_ring(filter, &snap_next);
+				if (!send_batch(batch))
+					return;
+				if (snap_next > last_seq)
+					last_seq = snap_next;
+				if (batch.size() < backlog_batch)
+					break;
+			}
 		}
 
 		while (!stop_requested_.load(std::memory_order_acquire)) {
@@ -5000,9 +5065,13 @@ void CinderRouterServer::handle_logs_stream(
 	(void)http::send_chunked_eof(client_fd);
 }
 
-void CinderRouterServer::handle_logs_config(int client_fd, const http::HttpReplyContext &cors,
-                                            const std::string &body)
+void CinderRouterServer::handle_logs_config(
+	int client_fd, const http::HttpReplyContext &cors, const std::string &body,
+	const std::unordered_map<std::string, std::string> &headers)
 {
+	if (!require_logs_loopback(client_fd, headers, cors, "POST /v1/logs/config"))
+		return;
+
 	JsonValue j;
 	std::string jerr;
 	if (json_parse(body, j, &jerr) != 0 || !j.is_object()) {
@@ -5062,9 +5131,22 @@ void CinderRouterServer::handle_logs_config(int client_fd, const http::HttpReply
 	const log::LogRuntimeState st =
 		log::update_runtime_config(level_opt, log_prompts_opt, full_logging_opt, &warning);
 
+	{
+		std::lock_guard<std::mutex> clk(cfg_mu_);
+		cfg_.log.level = st.configured_level;
+		cfg_.log.log_prompts = st.log_prompts;
+		cfg_.log.full_logging = st.full_logging;
+	}
+
 	if (pool_) {
 		pool_->set_runtime_log_overrides(st.configured_level, st.log_prompts,
 		                                 st.full_logging);
+		JsonValue fwd = JsonValue::make_object();
+		fwd["level"] = log::log_level_name(st.configured_level);
+		fwd["log_prompts"] = st.log_prompts;
+		fwd["full_logging"] = st.full_logging;
+		const std::string fwd_body = json_stringify(fwd);
+
 		const PoolStatusSnapshot snap = pool_->snapshot();
 		for (const SlotStatus &sl : snap.slots) {
 			if (sl.state != SlotState::Ready)
@@ -5081,10 +5163,10 @@ void CinderRouterServer::handle_logs_config(int client_fd, const http::HttpReply
 			       << "Host: 127.0.0.1:" << child_port << "\r\n"
 			       << "Authorization: Bearer " << acq.lease.child_token() << "\r\n"
 			       << "Content-Type: application/json\r\n"
-			       << "Content-Length: " << body.size() << "\r\n";
+			       << "Content-Length: " << fwd_body.size() << "\r\n";
 			if (!cors.request_id.empty() && !http::has_bare_cr_or_lf(cors.request_id))
 				up_req << "X-Request-Id: " << cors.request_id << "\r\n";
-			up_req << "Connection: close\r\n\r\n" << body;
+			up_req << "Connection: close\r\n\r\n" << fwd_body;
 			const std::string req_str = up_req.str();
 			if (http::send_all_fd(up_fd, req_str.data(), req_str.size(), 1500)) {
 				http::HttpResponseHead ignore_head;

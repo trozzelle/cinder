@@ -129,6 +129,8 @@ public:
 	}
 	size_t max_request_body_bytes() const;
 	PoolStatusSnapshot pool_snapshot() const;
+	RouterConfig copy_config() const;
+	int refresh_discovered_catalog(std::string *err = nullptr);
 
 private:
 	struct ResponseRouteEntry {
@@ -158,13 +160,18 @@ private:
 	ActiveKeepAwake::Lease keep_awake_lease();
 	void handle_observer_child_get(int client_fd, const http::HttpReplyContext &cors,
 	                               std::string_view req_target, std::string_view child_path);
+	bool require_logs_loopback(int client_fd,
+	                           const std::unordered_map<std::string, std::string> &headers,
+	                           const http::HttpReplyContext &cors, const char *endpoint_label);
 	void handle_logs_list(int client_fd, const http::HttpReplyContext &cors,
-	                      std::string_view req_target);
+	                      std::string_view req_target,
+	                      const std::unordered_map<std::string, std::string> &headers);
 	void handle_logs_stream(int client_fd, const http::HttpReplyContext &cors,
 	                        std::string_view req_target,
 	                        const std::unordered_map<std::string, std::string> &headers);
 	void handle_logs_config(int client_fd, const http::HttpReplyContext &cors,
-	                        const std::string &body);
+	                        const std::string &body,
+	                        const std::unordered_map<std::string, std::string> &headers);
 
 	/* Returns upstream HTTP status code, or 0 on transport / 502 / aborted forward. */
 	int forward_http_to_child(int client_fd, const http::HttpReplyContext &cors,
@@ -177,9 +184,8 @@ private:
 	                          const std::string &requested_model, bool record_responses_route,
 	                          const std::string &prune_resp_id);
 
-	RouterConfig copy_config() const;
-	int refresh_discovered_catalog_locked(std::string *err = nullptr); /* caller holds reload_mu_ */
-	int refresh_discovered_catalog(std::string *err = nullptr);
+	int
+	refresh_discovered_catalog_locked(std::string *err = nullptr); /* caller holds reload_mu_ */
 	bool name_collides_with_base_catalog(const RouterConfig &cfg, std::string_view name) const;
 	bool resolve_custom_or_router_model(const RouterConfig &cfg,
 	                                    std::string_view requested,

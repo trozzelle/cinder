@@ -2370,8 +2370,9 @@ bool match_child_log_filter(const log::LogRecord &rec, const log::LogFilter &fil
 }
 
 void parse_child_log_lines(std::string_view data, std::string_view model_id, int64_t fallback_ts_ms,
-                           uint64_t &synthetic_seq, const log::LogFilter &filter,
-                           uint64_t &max_seen_seq, std::vector<log::LogRecord> &out)
+                           uint64_t &synthetic_seq, const log::LogFilter &filter, bool tail_mode,
+                           uint64_t &max_seen_seq, std::vector<log::LogRecord> &out,
+                           size_t *consumed_bytes_out = nullptr)
 {
 	size_t line_no = 0u;
 	size_t pos = 0u;
@@ -2405,11 +2406,16 @@ void parse_child_log_lines(std::string_view data, std::string_view model_id, int
 		if (rec.seq > max_seen_seq)
 			max_seen_seq = rec.seq;
 
-		if (match_child_log_filter(rec, filter) &&
-		    (filter.limit == 0u || out.size() < filter.limit)) {
+		if (match_child_log_filter(rec, filter)) {
 			out.push_back(std::move(rec));
+			if (!tail_mode && filter.limit > 0u && out.size() >= filter.limit)
+				break;
 		}
 	}
+	if (tail_mode && filter.limit > 0u && out.size() > filter.limit)
+		out.erase(out.begin(), out.end() - static_cast<std::ptrdiff_t>(filter.limit));
+	if (consumed_bytes_out)
+		*consumed_bytes_out = pos;
 }
 
 bool read_fd_range(int fd, off_t start, size_t want, std::string &out)
@@ -2439,7 +2445,7 @@ std::vector<log::LogRecord> read_child_log_records(const std::string &runtime_di
                                                    const std::string &model_id,
                                                    const log::LogFilter &filter,
                                                    uint64_t *next_seq_out,
-                                                   ChildLogCursor *cursor_out)
+                                                   ChildLogCursor *cursor_out, bool has_cursor)
 {
 	constexpr uint64_t kMaxScanBytes = 4u * 1024u * 1024u;
 	std::vector<log::LogRecord> out;
@@ -2479,18 +2485,21 @@ std::vector<log::LogRecord> read_child_log_records(const std::string &runtime_di
 	}
 
 	const std::string_view slice(buf.data() + view_off, buf.size() - view_off);
+	const bool tail_mode = !has_cursor && (filter.after_seq == 0u);
 	uint64_t synthetic_seq = 0u;
 	const int64_t fallback_ts_ms = static_cast<int64_t>(st.st_mtime) * 1000LL;
-	parse_child_log_lines(slice, model_id, fallback_ts_ms, synthetic_seq, filter, max_seen_seq,
-	                      out);
+	size_t consumed = 0u;
+	parse_child_log_lines(slice, model_id, fallback_ts_ms, synthetic_seq, filter, tail_mode,
+	                      max_seen_seq, out, &consumed);
 
 	if (cursor_out) {
 		cursor_out->dev = static_cast<uint64_t>(st.st_dev);
 		cursor_out->ino = static_cast<uint64_t>(st.st_ino);
 		const size_t last_nl = slice.rfind('\n');
-		cursor_out->offset = (last_nl == std::string_view::npos)
-		                             ? (start + view_off)
-		                             : (start + view_off + last_nl + 1u);
+		const size_t complete_end =
+			(last_nl == std::string_view::npos) ? 0u : (last_nl + 1u);
+		const size_t adv = tail_mode ? complete_end : std::min(consumed, complete_end);
+		cursor_out->offset = start + view_off + adv;
 		cursor_out->synthetic_seq = synthetic_seq;
 	}
 	if (next_seq_out)
@@ -2501,9 +2510,11 @@ std::vector<log::LogRecord> read_child_log_records(const std::string &runtime_di
 std::vector<log::LogRecord> poll_child_log_records(const std::string &runtime_dir,
                                                    const std::string &model_id,
                                                    const log::LogFilter &filter,
-                                                   ChildLogCursor &cursor)
+                                                   ChildLogCursor &cursor, bool *reset_out)
 {
 	constexpr uint64_t kMaxScanBytes = 4u * 1024u * 1024u;
+	if (reset_out)
+		*reset_out = false;
 	std::vector<log::LogRecord> out;
 
 	const std::string path = runtime_dir + "/" + child_runtime_stem(model_id) + ".log";
@@ -2521,10 +2532,27 @@ std::vector<log::LogRecord> poll_child_log_records(const std::string &runtime_di
 	const uint64_t cur_ino = static_cast<uint64_t>(st.st_ino);
 	const uint64_t size = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
 
-	if (cur_dev != cursor.dev || cur_ino != cursor.ino || size < cursor.offset) {
+	const bool reset = (cur_dev != cursor.dev || cur_ino != cursor.ino || size < cursor.offset);
+	if (reset) {
 		cursor.dev = cur_dev;
 		cursor.ino = cur_ino;
-		cursor.offset = (size > kMaxScanBytes) ? (size - kMaxScanBytes) : 0u;
+		cursor.synthetic_seq = 0u;
+		if (size > kMaxScanBytes) {
+			uint64_t start = size - kMaxScanBytes;
+			std::string probe;
+			if (read_fd_range(fd, static_cast<off_t>(start),
+			                  static_cast<size_t>(size - start), probe)) {
+				const size_t nl = probe.find('\n');
+				start = (nl != std::string::npos)
+				                ? (start + static_cast<uint64_t>(nl) + 1u)
+				                : size;
+			}
+			cursor.offset = start;
+		} else {
+			cursor.offset = 0u;
+		}
+		if (reset_out)
+			*reset_out = true;
 	}
 	if (size == cursor.offset) {
 		::close(fd);
@@ -2545,11 +2573,15 @@ std::vector<log::LogRecord> poll_child_log_records(const std::string &runtime_di
 		return out; /* wait for complete line */
 
 	const std::string_view complete(buf.data(), last_nl + 1u);
+	log::LogFilter effective_filter = filter;
+	if (reset)
+		effective_filter.after_seq = 0u;
 	uint64_t max_seen = cursor.synthetic_seq;
 	const int64_t fallback_ts_ms = static_cast<int64_t>(st.st_mtime) * 1000LL;
-	parse_child_log_lines(complete, model_id, fallback_ts_ms, cursor.synthetic_seq, filter,
-	                      max_seen, out);
-	cursor.offset += static_cast<uint64_t>(last_nl + 1u);
+	size_t consumed = 0u;
+	parse_child_log_lines(complete, model_id, fallback_ts_ms, cursor.synthetic_seq,
+	                      effective_filter, /*tail_mode=*/false, max_seen, out, &consumed);
+	cursor.offset += static_cast<uint64_t>(std::min(consumed, last_nl + 1u));
 	return out;
 }
 
@@ -2743,6 +2775,9 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 	const std::string port_file = st.runtime_dir + "/" + stem + ".port";
 	const std::string log_path  = st.runtime_dir + "/" + stem + ".log";
 	::unlink(port_file.c_str()); /* never mistake a previous run's port for this child's */
+	struct stat log_st{};
+	if (::lstat(log_path.c_str(), &log_st) == 0 && S_ISREG(log_st.st_mode))
+		::unlink(log_path.c_str()); /* fresh inode so SSE tailing detects respawn cleanly */
 	const int log_fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (log_fd < 0) {
 		const int e = errno;

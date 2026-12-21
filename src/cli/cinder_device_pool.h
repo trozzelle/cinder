@@ -154,17 +154,17 @@ struct ChildLogCursor {
 
 /* Read bounded (last 4 MiB) JSONL / plain stderr records from <runtime_dir>/<stem>.log without
  * waking dormant models. */
-std::vector<log::LogRecord> read_child_log_records(const std::string &runtime_dir,
-                                                   const std::string &model_id,
-                                                   const log::LogFilter &filter,
-                                                   uint64_t *next_seq_out = nullptr,
-                                                   ChildLogCursor *cursor_out = nullptr);
+std::vector<log::LogRecord>
+read_child_log_records(const std::string &runtime_dir, const std::string &model_id,
+                       const log::LogFilter &filter, uint64_t *next_seq_out = nullptr,
+                       ChildLogCursor *cursor_out = nullptr, bool has_cursor = false);
 
 /* Incremental inode/size-aware poll from `cursor` for SSE tailing. */
 std::vector<log::LogRecord> poll_child_log_records(const std::string &runtime_dir,
                                                    const std::string &model_id,
                                                    const log::LogFilter &filter,
-                                                   ChildLogCursor &cursor);
+                                                   ChildLogCursor &cursor,
+                                                   bool *reset_out = nullptr);
 
 /* cinder-serve arguments (without argv[0]) that realize `plan` for `model`: the placement the
  * pool budgeted for (mode, GPUs, split layer, expert ratio, context) is always passed explicitly
