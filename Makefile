@@ -841,6 +841,9 @@ $(ASAN_DIR)/test_http_transport: $(ASAN_OBJ_DIR)/test_cpp_test_http_transport.o 
 $(ASAN_DIR)/test_engine_log: $(ASAN_OBJ_DIR)/test_cpp_test_engine_log.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_log.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+$(ASAN_DIR)/test_webui_static: $(ASAN_OBJ_DIR)/test_cpp_test_webui_static.o $(ASAN_ENGINE_STORE_OBJS)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 $(ASAN_DIR)/test_engine_sampling: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sampling.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_sampling.o $(ASAN_OBJ_DIR)/engine_thinking_budget.o $(ASAN_OBJ_DIR)/engine_grammar.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
@@ -1207,6 +1210,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_http_transport \
 	$(ASAN_DIR)/test_engine_log \
 	$(ASAN_DIR)/test_engine_server_logging \
+	$(ASAN_DIR)/test_webui_static \
 	$(ASAN_DIR)/test_engine_ollama \
 	$(ASAN_DIR)/test_engine_sampling \
 	$(ASAN_DIR)/test_cinder_cli \
