@@ -648,19 +648,21 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     async deleteThread(threadId) {
-      if (get().streaming.threadId === threadId && get().abortController) {
-        get().abortController?.abort();
-        set({ abortController: null, streaming: emptyStreaming() });
-      }
-      await storageRef().deleteThread(threadId);
+      const controllerToAbort =
+        get().streaming.threadId === threadId ? get().abortController : null;
       set((s) => {
         const remaining = s.threads.filter((t) => t.id !== threadId);
         return {
           threads: remaining,
           activeThreadId:
             s.activeThreadId === threadId ? (remaining[0]?.id ?? null) : s.activeThreadId,
+          ...(controllerToAbort
+            ? { abortController: null, streaming: emptyStreaming() }
+            : {}),
         };
       });
+      controllerToAbort?.abort();
+      await storageRef().deleteThread(threadId);
     },
 
     setDraftText(draftText) {

@@ -344,25 +344,39 @@ describe('useChatStore conversation tree & token forking', () => {
 
     // Prior stream abort when starting a new sendPrompt and when deleting active thread
     const signals: AbortSignal[] = [];
-    const hangingTransport = makeMockTransport({
+    const abortableTransport = makeMockTransport({
       streamChat: vi.fn((_req, { signal }) => {
         if (signal) signals.push(signal);
-        return new Promise<import('../src/transport/types').SseStreamSummary>(() => {});
+        return new Promise<import('../src/transport/types').SseStreamSummary>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              const abortErr = new Error('Aborted');
+              abortErr.name = 'AbortError';
+              reject(abortErr);
+            },
+            { once: true },
+          );
+        });
       }),
     });
 
-    void useChatStore.getState().sendPrompt('First stream', [], hangingTransport);
+    const firstDone = useChatStore.getState().sendPrompt('First stream', [], abortableTransport);
     expect(signals).toHaveLength(1);
     expect(signals[0]!.aborted).toBe(false);
 
-    void useChatStore.getState().sendPrompt('Second stream', [], hangingTransport);
+    const secondDone = useChatStore.getState().sendPrompt('Second stream', [], abortableTransport);
     expect(signals[0]!.aborted).toBe(true);
     expect(signals).toHaveLength(2);
     expect(signals[1]!.aborted).toBe(false);
 
     const activeId = useChatStore.getState().activeThreadId!;
     await useChatStore.getState().deleteThread(activeId);
+    await Promise.all([firstDone, secondDone]);
     expect(signals[1]!.aborted).toBe(true);
+    expect(useChatStore.getState().threads.find((t) => t.id === activeId)).toBeUndefined();
+    const persisted = await storage.listThreads();
+    expect(persisted.find((t) => t.id === activeId)).toBeUndefined();
   });
 });
 
