@@ -27,6 +27,10 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#endif
 
 namespace cinder {
 namespace {
@@ -2570,6 +2574,60 @@ HardwareProfile detect_host_hardware_profile(bool hip_available,
 	hw.hip_vram_free_bytes  = hip_free_bytes;
 	hw.hip_dart_pool_bytes  = hip_dart_bytes;
 	return hw;
+}
+
+bool probe_host_uma_stats(HostUmaStats &out)
+{
+	out = HostUmaStats{};
+#if defined(__APPLE__)
+	uint64_t memsize = 0u;
+	size_t sz = sizeof(memsize);
+	if (::sysctlbyname("hw.memsize", &memsize, &sz, nullptr, 0u) != 0 || memsize == 0u)
+		return false;
+	out.total_bytes = memsize;
+
+	uint64_t wired_limit_mb = 0u;
+	sz = sizeof(wired_limit_mb);
+	if (::sysctlbyname("iogpu.wired_limit_mb", &wired_limit_mb, &sz, nullptr, 0u) == 0 &&
+	    wired_limit_mb > 0u) {
+		out.metal_wired_limit_bytes = wired_limit_mb * 1024ull * 1024ull;
+	} else {
+		out.metal_wired_limit_bytes = (memsize / 4u) * 3u;
+	}
+	if (out.metal_wired_limit_bytes > memsize)
+		out.metal_wired_limit_bytes = memsize;
+
+	vm_size_t page_size = 0u;
+	mach_port_t host = ::mach_host_self();
+	bool ok = false;
+	if (host != MACH_PORT_NULL) {
+		if (::host_page_size(host, &page_size) == KERN_SUCCESS && page_size > 0u) {
+			vm_statistics64_data_t vm{};
+			mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+			if (::host_statistics64(host, HOST_VM_INFO64,
+			                        reinterpret_cast<host_info64_t>(&vm),
+			                        &count) == KERN_SUCCESS) {
+				const uint64_t ps = static_cast<uint64_t>(page_size);
+				out.wired_bytes = static_cast<uint64_t>(vm.wire_count) * ps;
+				out.active_bytes = static_cast<uint64_t>(vm.active_count) * ps;
+				out.inactive_bytes = static_cast<uint64_t>(vm.inactive_count) * ps;
+				out.compressed_bytes =
+					static_cast<uint64_t>(vm.compressor_page_count) * ps;
+				out.free_bytes = static_cast<uint64_t>(vm.free_count) * ps;
+				out.used_bytes =
+					out.wired_bytes + out.active_bytes + out.compressed_bytes;
+				if (out.used_bytes > out.total_bytes)
+					out.used_bytes = out.total_bytes;
+				ok = true;
+			}
+		}
+		::mach_port_deallocate(::mach_task_self(), host);
+	}
+	return ok;
+#else
+	(void)out;
+	return false;
+#endif
 }
 
 int inspect_model_footprint_store(const ModelStore &store,
