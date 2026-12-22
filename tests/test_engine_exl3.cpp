@@ -1776,6 +1776,213 @@ void test_exl3_qwen4_ple_metadata()
 	std::printf("[PASS] exl3_qwen4_ple_metadata\n");
 }
 
+void test_exl3_cpu_e2e_fused_pairs_parity()
+{
+	/* 2-layer hybrid MoE checkpoint exercising all 4 non-row-sliceable fused-pair EXL3
+	 * projections on CPU against an F32 reference:
+	 *   Layer 0 (full_attention + QSA): fused self_attn.indexer.index_qk_proj + fused shared_mlp.input_linear
+	 *   Layer 1 (linear_attention):     fused linear_attn.in_proj_qkvz + fused linear_attn.in_proj_ba */
+	const uint32_t V = 128u, D = 128u, NH = 4u, NKV = 4u, HD = 32u;
+	const uint32_t NE = 4u, DFF_E = 128u, DFF_S = 128u;
+	const uint32_t IDX_NH = 2u, IDX_HD = 128u;
+	const uint32_t SSM_KH = 2u, SSM_KD = 64u, SSM_VH = 64u, SSM_VD = 4u;
+	const uint32_t SSM_INNER = SSM_VH * SSM_VD;                /* 256 */
+	const uint32_t SSM_QKV = 2u * SSM_KH * SSM_KD + SSM_INNER; /* 512 */
+	TempDir td_exl3("e2e_fused_pairs_exl3");
+	TempDir td_ref("e2e_fused_pairs_ref");
+	std::mt19937 rng(505059u);
+
+	const std::string tc_json =
+		R"({"model_type":"qwen3_5_moe_text","vocab_size":128,"num_hidden_layers":2,"hidden_size":128,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":32,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":true,"full_attention_interval":2,"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":8,"indexer_compress_ratio":2,"linear_num_key_heads":2,"linear_key_head_dim":64,"linear_num_value_heads":64,"linear_value_head_dim":4,"linear_conv_kernel_dim":4,"layer_types":["full_attention","linear_attention"]})";
+	const std::string cfg_exl3 =
+		std::string(R"({"model_type":"qwen3_5_moe","text_config":)") + tc_json +
+		R"(,"quantization_config":{"quant_method":"exl3","version":1}})";
+	const std::string cfg_ref =
+		std::string(R"({"model_type":"qwen3_5_moe","text_config":)") + tc_json + "}";
+
+	write_text(td_exl3.path / "config.json", cfg_exl3);
+	write_text(td_ref.path / "config.json", cfg_ref);
+
+	std::vector<SfTensor> exl3_ts, ref_ts;
+	auto add_shared = [&](const std::string &name, const std::vector<uint64_t> &shape,
+	                      const std::vector<float> &vals) {
+		add_float_sf_tensor(exl3_ts, name, shape, vals, PlaneDtype::BF16);
+		add_float_sf_tensor(ref_ts, name, shape, vals, PlaneDtype::BF16);
+	};
+
+	std::uniform_real_distribution<float> edist(-0.25f, 0.25f);
+	std::vector<float> emb_vals(V * D);
+	for (float &v : emb_vals)
+		v = edist(rng);
+	add_shared("language_model.model.embed_tokens.weight", {V, D}, emb_vals);
+	add_shared("language_model.model.norm.weight", {D}, std::vector<float>(D, 0.05f));
+
+	auto add_moe_layer = [&](const std::string &p) {
+		std::vector<float> gate_w(NE * D);
+		for (float &v : gate_w)
+			v = edist(rng);
+		add_shared(p + "mlp.gate.weight", {NE, D}, gate_w);
+		for (uint32_t e = 0u; e < NE; e++) {
+			const std::string pe = p + "mlp.experts." + std::to_string(e) + ".";
+			add_exl3_projection(exl3_ts, &ref_ts, pe + "gate_proj", DFF_E, D, DFF_E, 6u,
+			                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16,
+			                    rng, 0.1f);
+			add_exl3_projection(exl3_ts, &ref_ts, pe + "up_proj", DFF_E, D, DFF_E, 6u,
+			                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16,
+			                    rng, 0.1f);
+			add_exl3_projection(exl3_ts, &ref_ts, pe + "down_proj", D, DFF_E, D, 6u,
+			                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16,
+			                    rng, 0.1f);
+		}
+		/* Fused shared_mlp.input_linear (ffn_gate_up_shexp.weight) */
+		add_exl3_projection(exl3_ts, &ref_ts, p + "shared_mlp.input_linear", 2u * DFF_S, D,
+		                    2u * DFF_S, 8u, Exl3Codebook::Mcg, PlaneDtype::F16,
+		                    PlaneDtype::F16, rng, 0.1f);
+		add_exl3_projection(exl3_ts, &ref_ts, p + "shared_mlp.output_linear", D, DFF_S, D,
+		                    8u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng,
+		                    0.1f);
+		std::vector<float> shg(D);
+		for (float &v : shg)
+			v = edist(rng);
+		add_shared(p + "mlp.shared_expert_gate.weight", {1u, D}, shg);
+	};
+
+	/* Layer 0: FullAttention + fused QSA index_qk_proj + fused shared_gate_up */
+	{
+		const std::string p0 = "language_model.model.layers.0.";
+		add_shared(p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.05f));
+		add_shared(p0 + "post_attention_layernorm.weight", {D},
+		           std::vector<float>(D, -0.05f));
+		add_shared(p0 + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 0.0f));
+		add_shared(p0 + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 0.0f));
+		add_shared(p0 + "self_attn.indexer.q_layernorm.weight", {IDX_HD},
+		           std::vector<float>(IDX_HD, 0.05f));
+		add_shared(p0 + "self_attn.indexer.k_layernorm.weight", {IDX_HD},
+		           std::vector<float>(IDX_HD, 0.05f));
+		add_exl3_projection(exl3_ts, &ref_ts, p0 + "self_attn.q_proj", 2u * NH * HD, D,
+		                    2u * NH * HD, 8u, Exl3Codebook::Mcg, PlaneDtype::F16,
+		                    PlaneDtype::F16, rng, 0.12f);
+		add_exl3_projection(exl3_ts, &ref_ts, p0 + "self_attn.k_proj", NKV * HD, D,
+		                    NKV * HD, 8u, Exl3Codebook::Mcg, PlaneDtype::F16,
+		                    PlaneDtype::F16, rng, 0.12f);
+		add_exl3_projection(exl3_ts, &ref_ts, p0 + "self_attn.v_proj", NKV * HD, D,
+		                    NKV * HD, 8u, Exl3Codebook::Mcg, PlaneDtype::F16,
+		                    PlaneDtype::F16, rng, 0.12f);
+		add_exl3_projection(exl3_ts, &ref_ts, p0 + "self_attn.o_proj", D, NH * HD, D, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng,
+		                    0.12f);
+		add_exl3_projection(exl3_ts, &ref_ts, p0 + "self_attn.indexer.index_qk_proj",
+		                    IDX_NH * IDX_HD + IDX_HD, D, IDX_NH * IDX_HD + IDX_HD, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng,
+		                    0.12f);
+		add_moe_layer(p0);
+	}
+
+	/* Layer 1: LinearAttention with fused in_proj_qkvz + fused in_proj_ba + fused shared_gate_up */
+	{
+		const std::string p1 = "language_model.model.layers.1.";
+		add_shared(p1 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.05f));
+		add_shared(p1 + "post_attention_layernorm.weight", {D},
+		           std::vector<float>(D, -0.05f));
+		add_exl3_projection(exl3_ts, &ref_ts, p1 + "linear_attn.in_proj_qkvz",
+		                    SSM_QKV + SSM_INNER, D, SSM_QKV + SSM_INNER, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+		add_exl3_projection(exl3_ts, &ref_ts, p1 + "linear_attn.in_proj_ba", 2u * SSM_VH, D,
+		                    2u * SSM_VH, 8u, Exl3Codebook::Mcg, PlaneDtype::F16,
+		                    PlaneDtype::F16, rng, 0.1f);
+		add_exl3_projection(exl3_ts, &ref_ts, p1 + "linear_attn.out_proj", D, SSM_INNER, D,
+		                    8u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng,
+		                    0.1f);
+		add_shared(p1 + "linear_attn.A_log", {SSM_VH}, std::vector<float>(SSM_VH, -0.5f));
+		add_shared(p1 + "linear_attn.dt_bias", {SSM_VH}, std::vector<float>(SSM_VH, 0.1f));
+		add_shared(p1 + "linear_attn.norm.weight", {SSM_VD},
+		           std::vector<float>(SSM_VD, 1.0f));
+		std::vector<float> conv_w(SSM_QKV * 4u);
+		for (float &v : conv_w)
+			v = edist(rng) * 0.25f;
+		add_shared(p1 + "linear_attn.conv1d.weight", {SSM_QKV, 1u, 4u}, conv_w);
+		add_moe_layer(p1);
+	}
+
+	write_safetensors_file(td_exl3.path / "model.safetensors", exl3_ts);
+	write_safetensors_file(td_ref.path / "model.safetensors", ref_ts);
+
+	std::unique_ptr<ModelStore> st_exl3, st_ref;
+	std::string err;
+	CHECK(open_model_store(td_exl3.path.string(), st_exl3, &err) == 0 && st_exl3 != nullptr,
+	      "open fused-pair EXL3 store");
+	CHECK(open_model_store(td_ref.path.string(), st_ref, &err) == 0 && st_ref != nullptr,
+	      "open fused-pair F32 ref store");
+
+	ModelConfig cfg_e{}, cfg_r{};
+	CHECK(st_exl3->parse_model_config(cfg_e, &err) == 0 &&
+	              st_ref->parse_model_config(cfg_r, &err) == 0,
+	      "parse fused-pair configs");
+
+	auto cpu_exl3 = create_cpu_backend();
+	auto cpu_ref = create_cpu_backend();
+	CHECK(cpu_exl3 != nullptr && cpu_ref != nullptr, "create CPU backends");
+	CHECK(cpu_exl3->load_model(*st_exl3, cfg_e, 0u, 2u, true, true) == 0,
+	      "cpu_exl3 load_model with all 4 fused EXL3 pair weights");
+	CHECK(cpu_ref->load_model(*st_ref, cfg_r, 0u, 2u, true, true) == 0,
+	      "cpu_ref load_model with fused F32 pair weights");
+
+	KvPoolConfig kv_cfg{};
+	kv_cfg.max_seq_len = 64u;
+	kv_cfg.kv_pool_tokens = 64u;
+	kv_cfg.max_slots = 1u;
+	CHECK(cpu_exl3->alloc_state_paged(kv_cfg) == 0 && cpu_ref->alloc_state_paged(kv_cfg) == 0,
+	      "alloc_state_paged for QSA + linear_attn");
+
+	/* 12-token prefill (> indexer_budget=8 so QSA sparse attention executes) + 1-token decode */
+	const int32_t prefill_toks[12] = {1, 5, 19, 42, 7, 13, 29, 64, 3, 18, 55, 11};
+	std::vector<float> logits_exl3(V, 0.0f), logits_ref(V, 0.0f);
+	CHECK(cpu_exl3->embed_tokens(prefill_toks, 12u) == 0 &&
+	              cpu_exl3->run_layer_range(0u, 2u, 0u, 12u) == 0 &&
+	              cpu_exl3->final_norm_and_lm_head(12u, true, logits_exl3.data()) == 0,
+	      "cpu_exl3 fused-pairs prefill");
+	CHECK(cpu_ref->embed_tokens(prefill_toks, 12u) == 0 &&
+	              cpu_ref->run_layer_range(0u, 2u, 0u, 12u) == 0 &&
+	              cpu_ref->final_norm_and_lm_head(12u, true, logits_ref.data()) == 0,
+	      "cpu_ref fused-pairs prefill");
+
+	float max_prefill_diff = 0.0f;
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_exl3[i]) && std::isfinite(logits_ref[i]),
+		      "fused-pairs prefill logits must be finite");
+		max_prefill_diff =
+			std::max(max_prefill_diff, std::fabs(logits_exl3[i] - logits_ref[i]));
+	}
+	CHECK(max_prefill_diff < 1e-3f, "fused-pairs EXL3 prefill max_abs must be < 1e-3");
+	CHECK(argmax_f32(logits_exl3) == argmax_f32(logits_ref),
+	      "fused-pairs EXL3 prefill argmax must match F32 reference");
+
+	const int32_t dec_tok = 23;
+	CHECK(cpu_exl3->embed_tokens(&dec_tok, 1u) == 0 &&
+	              cpu_exl3->run_layer_range(0u, 2u, 12u, 1u) == 0 &&
+	              cpu_exl3->final_norm_and_lm_head(1u, true, logits_exl3.data()) == 0,
+	      "cpu_exl3 fused-pairs decode");
+	CHECK(cpu_ref->embed_tokens(&dec_tok, 1u) == 0 &&
+	              cpu_ref->run_layer_range(0u, 2u, 12u, 1u) == 0 &&
+	              cpu_ref->final_norm_and_lm_head(1u, true, logits_ref.data()) == 0,
+	      "cpu_ref fused-pairs decode");
+
+	float max_decode_diff = 0.0f;
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_exl3[i]) && std::isfinite(logits_ref[i]),
+		      "fused-pairs decode logits must be finite");
+		max_decode_diff =
+			std::max(max_decode_diff, std::fabs(logits_exl3[i] - logits_ref[i]));
+	}
+	CHECK(max_decode_diff < 1e-3f, "fused-pairs EXL3 decode max_abs must be < 1e-3");
+	CHECK(argmax_f32(logits_exl3) == argmax_f32(logits_ref),
+	      "fused-pairs EXL3 decode argmax must match F32 reference");
+
+	std::printf("[PASS] exl3_cpu_e2e_fused_pairs_parity (qsa.idx_qk + shared_gate_up + qkvz + "
+	            "ba: prefill=%.3e, decode=%.3e)\n",
+	            max_prefill_diff, max_decode_diff);
+}
+
 } /* namespace */
 
 int main()
@@ -1788,6 +1995,7 @@ int main()
 	test_exl3_cpu_e2e_qwen35_moe_parity();
 	test_exl3_golden_tile_and_extra_paths();
 	test_exl3_qwen4_ple_metadata();
+	test_exl3_cpu_e2e_fused_pairs_parity();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_exl3: %d FAILURES\n", g_fails);

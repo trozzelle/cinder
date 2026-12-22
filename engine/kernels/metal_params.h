@@ -58,6 +58,13 @@ struct SplitQkvParams {
 	cinder_u32 pad0;
 };
 
+struct SplitPairParams {
+	cinder_u32 n_tokens;
+	cinder_u32 a_dim;
+	cinder_u32 b_dim;
+	cinder_u32 pad0;
+};
+
 struct RopeParams {
 	cinder_u32 n_tokens;
 	cinder_u32 n_heads;
@@ -2209,6 +2216,7 @@ static_assert(sizeof(MetalPosTypeEmbedParams) % 16u == 0u,
 static_assert(sizeof(MetalBidirAttnParams) % 16u == 0u,
               "MetalBidirAttnParams must be 16-byte multiple");
 static_assert(sizeof(SplitQkvParams) % 16u == 0u, "SplitQkvParams must be 16-byte multiple");
+static_assert(sizeof(SplitPairParams) % 16u == 0u, "SplitPairParams must be 16-byte multiple");
 static_assert(sizeof(MetalAwqGptqMatmulParams) % 16u == 0u,
               "MetalAwqGptqMatmulParams must be 16-byte multiple");
 static_assert(sizeof(MetalAwqGptqMoeParams) % 16u == 0u,

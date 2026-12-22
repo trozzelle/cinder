@@ -341,18 +341,24 @@ struct HipLayerWeights {
 	bool      has_output_gate  = false;
 
 	/* QSA Sparse Indexer (qwen4exp) */
-	bool      has_qsa      = false;
-	uint32_t  qsa_kpool    = 0u;
+	bool has_qsa = false;
+	bool has_fused_idx_qk = false;
+	uint32_t qsa_kpool = 0u;
 	HipWeight idx_q;
 	HipWeight idx_k;
-	void     *idx_q_norm_w = nullptr;
-	void     *idx_k_norm_w = nullptr;
+	HipWeight idx_qk; /* fused fallback for non-row-sliceable formats */
+	void *idx_q_norm_w = nullptr;
+	void *idx_k_norm_w = nullptr;
 
 	/* LinearAttention (Gated DeltaNet) */
+	bool has_fused_qkvz = false;
+	bool has_fused_ba = false;
 	HipWeight attn_qkv;
 	HipWeight attn_gate;
+	HipWeight attn_qkvz; /* fused fallback for non-row-sliceable formats */
 	HipWeight ssm_alpha;
 	HipWeight ssm_beta;
+	HipWeight ssm_ba; /* fused [beta | alpha] fallback for non-row-sliceable formats */
 	HipWeight ssm_out;
 	void     *ssm_dt_bias  = nullptr;
 	void     *ssm_a        = nullptr;
@@ -425,8 +431,10 @@ struct HipLayerWeights {
 	HipExpertWeight ffn_up_exps;
 	HipExpertWeight ffn_gate_up_exps;
 	HipExpertWeight ffn_down_exps;
+	bool has_fused_shexp_gu = false;
 	HipWeight       ffn_gate_shexp;
 	HipWeight       ffn_up_shexp;
+	HipWeight ffn_gate_up_shexp; /* fused fallback for non-row-sliceable formats */
 	HipWeight       ffn_down_shexp;
 	void *ffn_gate_inp_shexp = nullptr;
 	void *moe_router_bias =
@@ -2825,6 +2833,10 @@ public:
 		return !experts_only_ && any_fused_qkv_ && cfg_.n_heads > 0u &&
 		       cfg_.n_kv_heads > 0u && cfg_.head_dim > 0u;
 	}
+	bool needs_fused_pair_buf() const
+	{
+		return !experts_only_ && fused_pair_max_dim_ > 0u;
+	}
 	bool enc_type_ids_wanted() const
 	{
 		return !experts_only_ && token_type_embd_ != nullptr;
@@ -5042,6 +5054,7 @@ private:
 			{"gelu_tanh_mul", &HipBackend::fn_gelu_tanh_mul_},
 			{"split_q_gate", &HipBackend::fn_split_q_},
 			{"split_qkv_rows", &HipBackend::fn_split_qkv_},
+			{"split_pair_rows", &HipBackend::fn_split_pair_},
 			{"rope_apply", &HipBackend::fn_rope_},
 			{"rope_apply_batched", &HipBackend::fn_rope_batched_},
 			{"q_temp_scale", &HipBackend::fn_q_temp_scale_},
@@ -5802,6 +5815,28 @@ private:
 		return upload_matrix_row_ranges(tv, rows, 2u, outs);
 	}
 
+	int upload_matrix_split_or_fused(const TensorView &tv, uint32_t rows_a, uint32_t rows_b,
+	                                 HipWeight &out_a, HipWeight &out_b, HipWeight &out_fused,
+	                                 bool &has_fused)
+	{
+		has_fused = false;
+		int rc = upload_matrix_split_rows(tv, rows_a, rows_b, out_a, out_b);
+		if (rc == 0 || rc != -ENOTSUP)
+			return rc;
+		const uint64_t total_rows =
+			static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b);
+		if (tv.ndims < 2u || tv.dims[1] != total_rows ||
+		    total_rows > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		rc = upload_matrix_weight(tv, out_fused);
+		if (rc != 0)
+			return rc;
+		has_fused = true;
+		fused_pair_max_dim_ =
+			std::max<uint32_t>(fused_pair_max_dim_, static_cast<uint32_t>(total_rows));
+		return 0;
+	}
+
 	/* Decodes a fused 1D F32 vector once and uploads contiguous sub-ranges into separate device buffers. */
 	int upload_f32_split_ranges(const TensorView *tv, const size_t *counts, uint32_t n_slices,
 	                            void **const *outs)
@@ -6146,12 +6181,18 @@ private:
 		lw.has_fused_qkv = false;
 		release_weight(lw.idx_q);
 		release_weight(lw.idx_k);
+		release_weight(lw.idx_qk);
+		lw.has_fused_idx_qk = false;
 		free_dev(lw.idx_q_norm_w);
 		free_dev(lw.idx_k_norm_w);
 		release_weight(lw.attn_qkv);
 		release_weight(lw.attn_gate);
+		release_weight(lw.attn_qkvz);
+		lw.has_fused_qkvz = false;
 		release_weight(lw.ssm_alpha);
 		release_weight(lw.ssm_beta);
+		release_weight(lw.ssm_ba);
+		lw.has_fused_ba = false;
 		release_weight(lw.ssm_out);
 		free_dev(lw.ssm_dt_bias);
 		free_dev(lw.ssm_a);
@@ -6193,6 +6234,8 @@ private:
 		release_expert_weight(lw.ffn_down_exps);
 		release_weight(lw.ffn_gate_shexp);
 		release_weight(lw.ffn_up_shexp);
+		release_weight(lw.ffn_gate_up_shexp);
+		lw.has_fused_shexp_gu = false;
 		release_weight(lw.ffn_down_shexp);
 		free_dev(lw.ffn_gate_inp_shexp);
 		release_weight(lw.mla_q);
@@ -6291,6 +6334,7 @@ private:
 		enc_embed_extras_ = false;
 		any_fused_gate_up_ = false;
 		any_fused_qkv_ = false;
+		fused_pair_max_dim_ = 0u;
 		release_mhc(hc_head_);
 		free_dev(mla_inv_freq_buf_);
 		free_dev(d_rope_inv_freq_);
@@ -6923,6 +6967,7 @@ private:
 		free_dev(proj_buf_);
 		free_dev(h_nextn_buf_);
 		free_dev(fused_qkv_buf_);
+		free_dev(fused_pair_buf_);
 		free_dev(q_raw_buf_);
 		free_dev(q_buf_);
 		free_dev(gate_buf_);
@@ -7168,6 +7213,7 @@ private:
 		    (moe_lat_in_buf_ != nullptr || moe_latent_max_dim() == 0u) &&
 		    (enc_gu_buf_ != nullptr || !needs_fused_gate_up_buf()) &&
 		    (fused_qkv_buf_ != nullptr || !needs_fused_qkv_buf()) &&
+		    (fused_pair_buf_ != nullptr || !needs_fused_pair_buf()) &&
 		    (enc_type_ids_buf_ != nullptr || !enc_type_ids_wanted()) &&
 		    (gemma4_ple_buf_ != nullptr ||
 		     !(!experts_only_ && has_gemma4_ple_ && !layers_.empty())) &&
@@ -7229,6 +7275,12 @@ private:
 			fused_qkv_buf_ = alloc_dev(static_cast<size_t>(cap) *
 			                           (q_dim + 2u * kv_dim) * sizeof(float));
 			if (!fused_qkv_buf_)
+				goto oom;
+		}
+		if (needs_fused_pair_buf()) {
+			fused_pair_buf_ = alloc_dev(static_cast<size_t>(cap) * fused_pair_max_dim_ *
+			                            sizeof(float));
+			if (!fused_pair_buf_)
 				goto oom;
 		}
 		if (enc_type_ids_wanted()) {
@@ -7877,8 +7929,10 @@ private:
 					return rc;
 				lw.shared_non_gated = true;
 			} else if (m.shared_fused_gate_up) {
-				if ((rc = upload_matrix_split_rows(*m.shared_gate_up, m.d_ff_shared, m.d_ff_shared,
-								   lw.ffn_gate_shexp, lw.ffn_up_shexp)) != 0)
+				if ((rc = upload_matrix_split_or_fused(
+					     *m.shared_gate_up, m.d_ff_shared, m.d_ff_shared,
+					     lw.ffn_gate_shexp, lw.ffn_up_shexp,
+					     lw.ffn_gate_up_shexp, lw.has_fused_shexp_gu)) != 0)
 					return rc;
 			} else {
 				if ((rc = upload_matrix_weight(*m.shared_gate, lw.ffn_gate_shexp)) != 0 ||
@@ -8330,9 +8384,11 @@ private:
 								   cfg_.indexer_head_dim;
 					if (idx_q_out > std::numeric_limits<uint32_t>::max())
 						return -EINVAL;
-					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk,
-									   static_cast<uint32_t>(idx_q_out),
-									   cfg_.indexer_head_dim, lw.idx_q, lw.idx_k)) != 0)
+					if ((rc = upload_matrix_split_or_fused(
+						     *m.full_attn.qsa.idx_qk,
+						     static_cast<uint32_t>(idx_q_out),
+						     cfg_.indexer_head_dim, lw.idx_q, lw.idx_k,
+						     lw.idx_qk, lw.has_fused_idx_qk)) != 0)
 						return rc;
 				} else {
 					if ((rc = upload_matrix_weight(*m.full_attn.qsa.idx_q, lw.idx_q)) != 0 ||
@@ -8360,8 +8416,10 @@ private:
 			/* Nemotron-H MlpOnly / MoeOnly: the norm above is the whole mixer stage */
 		} else {
 			if (m.linear_attn.fused_qkvz) {
-				if ((rc = upload_matrix_split_rows(*m.linear_attn.qkvz, cfg_.ssm_qkv_dim,
-								   cfg_.ssm_inner_dim, lw.attn_qkv, lw.attn_gate)) != 0)
+				if ((rc = upload_matrix_split_or_fused(
+					     *m.linear_attn.qkvz, cfg_.ssm_qkv_dim,
+					     cfg_.ssm_inner_dim, lw.attn_qkv, lw.attn_gate,
+					     lw.attn_qkvz, lw.has_fused_qkvz)) != 0)
 					return rc;
 			} else {
 				if ((rc = upload_matrix_weight(*m.linear_attn.qkv, lw.attn_qkv)) != 0 ||
@@ -8369,8 +8427,10 @@ private:
 					return rc;
 			}
 			if (m.linear_attn.fused_ba) {
-				if ((rc = upload_matrix_split_rows(*m.linear_attn.ba, cfg_.ssm_val_heads,
-								   cfg_.ssm_val_heads, lw.ssm_beta, lw.ssm_alpha)) != 0)
+				if ((rc = upload_matrix_split_or_fused(
+					     *m.linear_attn.ba, cfg_.ssm_val_heads,
+					     cfg_.ssm_val_heads, lw.ssm_beta, lw.ssm_alpha,
+					     lw.ssm_ba, lw.has_fused_ba)) != 0)
 					return rc;
 			} else {
 				if ((rc = upload_matrix_weight(*m.linear_attn.alpha, lw.ssm_alpha)) != 0 ||
@@ -9471,7 +9531,14 @@ private:
 			void *idx_raw_slot  = slot_ptr(st.idx_k_raw, slot_id, st.idx_k_raw_bytes);
 			void *idx_pool_slot = slot_ptr(st.idx_k_pool, slot_id, st.idx_k_pool_bytes);
 
-			rc = launch_matmul(attn_in, n_tokens, lw.idx_k, nullptr, qsa_k_buf_);
+			if (lw.has_fused_idx_qk) {
+				rc = launch_matmul_split_pair(attn_in, n_tokens, lw.idx_qk,
+				                              idx_nh * idx_hd, idx_hd, qsa_q_buf_,
+				                              qsa_k_buf_);
+			} else {
+				rc = launch_matmul(attn_in, n_tokens, lw.idx_k, nullptr,
+				                   qsa_k_buf_);
+			}
 			if (rc != 0)
 				return rc;
 			{
@@ -9514,10 +9581,12 @@ private:
 
 			if (should_run_qsa_sparse(lw, pos + n_tokens)) {
 				run_sparse = true;
-				rc = launch_matmul(attn_in, n_tokens, lw.idx_q, nullptr,
-				                   qsa_q_buf_);
-				if (rc != 0)
-					return rc;
+				if (!lw.has_fused_idx_qk) {
+					rc = launch_matmul(attn_in, n_tokens, lw.idx_q, nullptr,
+					                   qsa_q_buf_);
+					if (rc != 0)
+						return rc;
+				}
 				if (lw.idx_q_norm_w) {
 					rc = launch_rmsnorm(qsa_q_buf_, 0u, lw.idx_q_norm_w, qsa_q_buf_,
 							    n_tokens * idx_nh, idx_hd, cfg_.rms_eps);
@@ -9672,7 +9741,13 @@ private:
 			const uint32_t idx_nh = cfg_.indexer_n_heads;
 			const uint32_t idx_hd = cfg_.indexer_head_dim;
 
-			rc = launch_matmul(attn_in, n_items, lw.idx_k, nullptr, qsa_k_buf_);
+			if (lw.has_fused_idx_qk) {
+				rc = launch_matmul_split_pair(attn_in, n_items, lw.idx_qk,
+				                              idx_nh * idx_hd, idx_hd, qsa_q_buf_,
+				                              qsa_k_buf_);
+			} else {
+				rc = launch_matmul(attn_in, n_items, lw.idx_k, nullptr, qsa_k_buf_);
+			}
 			if (rc != 0)
 				return rc;
 			for (uint32_t i = 0u; i < n_items; i++) {
@@ -9699,9 +9774,12 @@ private:
 			}
 
 			if (any_sparse) {
-				rc = launch_matmul(attn_in, n_items, lw.idx_q, nullptr, qsa_q_buf_);
-				if (rc != 0)
-					return rc;
+				if (!lw.has_fused_idx_qk) {
+					rc = launch_matmul(attn_in, n_items, lw.idx_q, nullptr,
+					                   qsa_q_buf_);
+					if (rc != 0)
+						return rc;
+				}
 				if (lw.idx_q_norm_w) {
 					rc = launch_rmsnorm(qsa_q_buf_, 0u, lw.idx_q_norm_w, qsa_q_buf_,
 							    n_items * idx_nh, idx_hd, cfg_.rms_eps);
@@ -9798,21 +9876,55 @@ private:
 		       dn_u_buf_ && dn_g_cum_buf_ && dn_y_raw_buf_;
 	}
 
+	int launch_matmul_split_pair(void *x, uint32_t n_tokens, const HipWeight &w, uint32_t a_dim,
+	                             uint32_t b_dim, void *out_a, void *out_b) const
+	{
+		if (!fused_pair_buf_)
+			return -EINVAL;
+		int rc = launch_matmul(x, n_tokens, w, nullptr, fused_pair_buf_);
+		if (rc != 0)
+			return rc;
+		const uint64_t total =
+			static_cast<uint64_t>(n_tokens) * (static_cast<uint64_t>(a_dim) + b_dim);
+		if (total > 0u) {
+			const unsigned int grid_x =
+				static_cast<unsigned int>((total + 255u) / 256u);
+			rc = launch(fn_split_pair_, grid_x, 1u, 256u, 0u, fused_pair_buf_, out_a,
+			            out_b, n_tokens, a_dim, b_dim);
+		}
+		return rc;
+	}
+
 	int run_linear_attention(const HipLayerWeights &lw,
 				 HipLayerState &st,
 				 uint32_t n_tokens,
 				 uint32_t slot_id = 0u) const
 	{
-		int rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_qkv,  nullptr, lin_qkv_buf_);
+		int rc = 0;
+		if (lw.has_fused_qkvz) {
+			rc = launch_matmul_split_pair(x_norm_buf_, n_tokens, lw.attn_qkvz,
+			                              cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
+			                              lin_qkv_buf_, lin_z_buf_);
+		} else {
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_qkv, nullptr,
+			                   lin_qkv_buf_);
+			if (rc == 0)
+				rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_gate, nullptr,
+				                   lin_z_buf_);
+		}
 		if (rc != 0)
 			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_gate, nullptr, lin_z_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.ssm_alpha, nullptr, lin_a_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.ssm_beta,  nullptr, lin_b_buf_);
+		if (lw.has_fused_ba) {
+			rc = launch_matmul_split_pair(x_norm_buf_, n_tokens, lw.ssm_ba,
+			                              cfg_.ssm_val_heads, cfg_.ssm_val_heads,
+			                              lin_b_buf_, lin_a_buf_);
+		} else {
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ssm_alpha, nullptr,
+			                   lin_a_buf_);
+			if (rc == 0)
+				rc = launch_matmul(x_norm_buf_, n_tokens, lw.ssm_beta, nullptr,
+				                   lin_b_buf_);
+		}
 		if (rc != 0)
 			return rc;
 
@@ -9894,16 +10006,30 @@ private:
 					 HipLayerState &st,
 					 uint32_t n_items) const
 	{
-		int rc = launch_matmul(x_norm_buf_, n_items, lw.attn_qkv,  nullptr, lin_qkv_buf_);
+		int rc = 0;
+		if (lw.has_fused_qkvz) {
+			rc = launch_matmul_split_pair(x_norm_buf_, n_items, lw.attn_qkvz,
+			                              cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
+			                              lin_qkv_buf_, lin_z_buf_);
+		} else {
+			rc = launch_matmul(x_norm_buf_, n_items, lw.attn_qkv, nullptr,
+			                   lin_qkv_buf_);
+			if (rc == 0)
+				rc = launch_matmul(x_norm_buf_, n_items, lw.attn_gate, nullptr,
+				                   lin_z_buf_);
+		}
 		if (rc != 0)
 			return rc;
-		rc = launch_matmul(x_norm_buf_, n_items, lw.attn_gate, nullptr, lin_z_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_items, lw.ssm_alpha, nullptr, lin_a_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_items, lw.ssm_beta,  nullptr, lin_b_buf_);
+		if (lw.has_fused_ba) {
+			rc = launch_matmul_split_pair(x_norm_buf_, n_items, lw.ssm_ba,
+			                              cfg_.ssm_val_heads, cfg_.ssm_val_heads,
+			                              lin_b_buf_, lin_a_buf_);
+		} else {
+			rc = launch_matmul(x_norm_buf_, n_items, lw.ssm_alpha, nullptr, lin_a_buf_);
+			if (rc == 0)
+				rc = launch_matmul(x_norm_buf_, n_items, lw.ssm_beta, nullptr,
+				                   lin_b_buf_);
+		}
 		if (rc != 0)
 			return rc;
 
@@ -12040,7 +12166,10 @@ private:
 	                          void *x_in = nullptr) const
 	{
 		void *shexp_in = x_in ? x_in : x_norm_buf_;
-		const uint32_t d_sh = lw.shared_non_gated ? lw.ffn_up_shexp.R : lw.ffn_gate_shexp.R;
+		const uint32_t d_sh =
+			lw.shared_non_gated ? lw.ffn_up_shexp.R
+					    : (lw.has_fused_shexp_gu ? (lw.ffn_gate_up_shexp.R / 2u)
+		                                                     : lw.ffn_gate_shexp.R);
 		const uint32_t n_sh = n_tokens * d_sh;
 
 		int rc = -ENOTSUP;
@@ -12052,20 +12181,28 @@ private:
 				rc = launch_relu2(shexp_gate_buf_, n_sh);
 			if (rc != 0)
 				return rc;
-		} else if (cfg_.swiglu_limit <= 0.0f && n_sh > 0u) {
+		} else if (!lw.has_fused_shexp_gu && cfg_.swiglu_limit <= 0.0f && n_sh > 0u) {
 			rc = quant_registry_.launch_gate_up_swiglu(
 				quant_launch_ctx(), shexp_in, n_tokens, lw.ffn_gate_shexp,
 				lw.ffn_up_shexp, shexp_gate_buf_);
 		}
 		if (rc == -ENOTSUP && !lw.shared_non_gated) {
-			rc = launch_matmul(shexp_in, n_tokens, lw.ffn_gate_shexp, nullptr,
-			                   shexp_gate_buf_);
-			if (rc != 0)
-				return rc;
-			rc = launch_matmul(shexp_in, n_tokens, lw.ffn_up_shexp, nullptr,
-			                   shexp_up_buf_);
-			if (rc != 0)
-				return rc;
+			if (lw.has_fused_shexp_gu) {
+				rc = launch_matmul_split_pair(shexp_in, n_tokens,
+				                              lw.ffn_gate_up_shexp, d_sh, d_sh,
+				                              shexp_gate_buf_, shexp_up_buf_);
+				if (rc != 0)
+					return rc;
+			} else {
+				rc = launch_matmul(shexp_in, n_tokens, lw.ffn_gate_shexp, nullptr,
+				                   shexp_gate_buf_);
+				if (rc != 0)
+					return rc;
+				rc = launch_matmul(shexp_in, n_tokens, lw.ffn_up_shexp, nullptr,
+				                   shexp_up_buf_);
+				if (rc != 0)
+					return rc;
+			}
 			if (n_sh > 0u) {
 				void    *gp = shexp_gate_buf_;
 				void    *up = shexp_up_buf_;
@@ -13138,8 +13275,10 @@ private:
 		false; /* position / token-type / embedding-norm / embed_scale stage present */
 	bool any_fused_gate_up_ = false;
 	bool any_fused_qkv_ = false;
+	uint32_t fused_pair_max_dim_ = 0u;
 	hipFunction_t fn_split_q_           = nullptr;
 	hipFunction_t fn_split_qkv_ = nullptr;
+	hipFunction_t fn_split_pair_ = nullptr;
 	hipFunction_t fn_rope_              = nullptr;
 	hipFunction_t fn_kv_write_          = nullptr;
 	hipFunction_t fn_gqa_attn_          = nullptr;
@@ -13676,6 +13815,7 @@ private:
 	void *proj_buf_            = nullptr;
 	void *h_nextn_buf_         = nullptr;
 	void *fused_qkv_buf_ = nullptr;
+	void *fused_pair_buf_ = nullptr;
 	void *q_raw_buf_           = nullptr;
 	void *q_buf_               = nullptr;
 	void *gate_buf_            = nullptr;

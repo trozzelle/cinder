@@ -1501,6 +1501,186 @@ void test_e2e_qwen35_moe(bool have_mpp)
 	run_e2e_paths("qwen35moe", *store, cfg, 1u, V, prefill, 23, have_mpp);
 }
 
+void test_e2e_fused_pairs(bool have_mpp)
+{
+	/* 2-layer hybrid MoE checkpoint exercising all 4 non-row-sliceable fused-pair EXL3
+	 * projections (qsa.idx_qk, shared_gate_up, linear_attn.qkvz, linear_attn.ba) across
+	 * MetalBackend vs CpuRefBackend on paged KV (engaging QSA sparse attention + split_pair_rows). */
+	const uint32_t V = 128u, D = 128u, NH = 4u, NKV = 4u, HD = 32u;
+	const uint32_t NE = 4u, DFF_E = 128u, DFF_S = 128u;
+	const uint32_t IDX_NH = 2u, IDX_HD = 128u;
+	const uint32_t SSM_KH = 2u, SSM_KD = 64u, SSM_VH = 64u, SSM_VD = 4u;
+	const uint32_t SSM_INNER = SSM_VH * SSM_VD;
+	const uint32_t SSM_QKV = 2u * SSM_KH * SSM_KD + SSM_INNER;
+	TempDir td("fused_pairs");
+	std::mt19937 rng(8609u);
+
+	const std::string tc_json =
+		R"({"model_type":"qwen3_5_moe_text","vocab_size":128,"num_hidden_layers":2,"hidden_size":128,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":32,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":true,"full_attention_interval":2,"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":8,"indexer_compress_ratio":2,"linear_num_key_heads":2,"linear_key_head_dim":64,"linear_num_value_heads":64,"linear_value_head_dim":4,"linear_conv_kernel_dim":4,"layer_types":["full_attention","linear_attention"]})";
+	write_text(td.path / "config.json",
+	           std::string(R"({"model_type":"qwen3_5_moe","text_config":)") + tc_json +
+	                   R"(,"quantization_config":{"quant_method":"exl3","version":1}})");
+
+	std::vector<SfTensor> ts;
+	std::uniform_real_distribution<float> edist(-0.25f, 0.25f);
+	std::vector<float> emb(static_cast<size_t>(V) * D);
+	for (float &v : emb)
+		v = edist(rng);
+	add_float_tensor(ts, "language_model.model.embed_tokens.weight", {V, D}, emb,
+	                 PlaneDtype::BF16);
+	add_float_tensor(ts, "language_model.model.norm.weight", {D}, std::vector<float>(D, 0.05f),
+	                 PlaneDtype::BF16);
+
+	auto add_moe = [&](const std::string &p) {
+		std::vector<float> gate_w(NE * D);
+		for (float &v : gate_w)
+			v = edist(rng);
+		add_float_tensor(ts, p + "mlp.gate.weight", {NE, D}, gate_w, PlaneDtype::BF16);
+		for (uint32_t e = 0u; e < NE; e++) {
+			const std::string pe = p + "mlp.experts." + std::to_string(e) + ".";
+			add_exl3_projection(ts, pe + "gate_proj", DFF_E, D, 6u, Exl3Codebook::Mcg,
+			                    PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+			add_exl3_projection(ts, pe + "up_proj", DFF_E, D, 6u, Exl3Codebook::Mcg,
+			                    PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+			add_exl3_projection(ts, pe + "down_proj", D, DFF_E, 6u, Exl3Codebook::Mcg,
+			                    PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+		}
+		add_exl3_projection(ts, p + "shared_mlp.input_linear", 2u * DFF_S, D, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+		add_exl3_projection(ts, p + "shared_mlp.output_linear", D, DFF_S, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+		std::vector<float> shg(D);
+		for (float &v : shg)
+			v = edist(rng);
+		add_float_tensor(ts, p + "mlp.shared_expert_gate.weight", {1u, D}, shg,
+		                 PlaneDtype::BF16);
+	};
+
+	{
+		const std::string p0 = "language_model.model.layers.0.";
+		add_float_tensor(ts, p0 + "input_layernorm.weight", {D},
+		                 std::vector<float>(D, 0.05f), PlaneDtype::BF16);
+		add_float_tensor(ts, p0 + "post_attention_layernorm.weight", {D},
+		                 std::vector<float>(D, -0.05f), PlaneDtype::BF16);
+		add_float_tensor(ts, p0 + "self_attn.q_norm.weight", {HD},
+		                 std::vector<float>(HD, 0.0f), PlaneDtype::BF16);
+		add_float_tensor(ts, p0 + "self_attn.k_norm.weight", {HD},
+		                 std::vector<float>(HD, 0.0f), PlaneDtype::BF16);
+		add_float_tensor(ts, p0 + "self_attn.indexer.q_layernorm.weight", {IDX_HD},
+		                 std::vector<float>(IDX_HD, 0.05f), PlaneDtype::BF16);
+		add_float_tensor(ts, p0 + "self_attn.indexer.k_layernorm.weight", {IDX_HD},
+		                 std::vector<float>(IDX_HD, 0.05f), PlaneDtype::BF16);
+		add_exl3_projection(ts, p0 + "self_attn.q_proj", 2u * NH * HD, D, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng,
+		                    0.12f);
+		add_exl3_projection(ts, p0 + "self_attn.k_proj", NKV * HD, D, 8u, Exl3Codebook::Mcg,
+		                    PlaneDtype::F16, PlaneDtype::F16, rng, 0.12f);
+		add_exl3_projection(ts, p0 + "self_attn.v_proj", NKV * HD, D, 8u, Exl3Codebook::Mcg,
+		                    PlaneDtype::F16, PlaneDtype::F16, rng, 0.12f);
+		add_exl3_projection(ts, p0 + "self_attn.o_proj", D, NH * HD, 8u, Exl3Codebook::Mcg,
+		                    PlaneDtype::F16, PlaneDtype::F16, rng, 0.12f);
+		add_exl3_projection(ts, p0 + "self_attn.indexer.index_qk_proj",
+		                    IDX_NH * IDX_HD + IDX_HD, D, 8u, Exl3Codebook::Mcg,
+		                    PlaneDtype::F16, PlaneDtype::F16, rng, 0.12f);
+		add_moe(p0);
+	}
+	{
+		const std::string p1 = "language_model.model.layers.1.";
+		add_float_tensor(ts, p1 + "input_layernorm.weight", {D},
+		                 std::vector<float>(D, 0.05f), PlaneDtype::BF16);
+		add_float_tensor(ts, p1 + "post_attention_layernorm.weight", {D},
+		                 std::vector<float>(D, -0.05f), PlaneDtype::BF16);
+		add_exl3_projection(ts, p1 + "linear_attn.in_proj_qkvz", SSM_QKV + SSM_INNER, D, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+		add_exl3_projection(ts, p1 + "linear_attn.in_proj_ba", 2u * SSM_VH, D, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+		add_exl3_projection(ts, p1 + "linear_attn.out_proj", D, SSM_INNER, 8u,
+		                    Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16, rng, 0.1f);
+		add_float_tensor(ts, p1 + "linear_attn.A_log", {SSM_VH},
+		                 std::vector<float>(SSM_VH, -0.5f), PlaneDtype::BF16);
+		add_float_tensor(ts, p1 + "linear_attn.dt_bias", {SSM_VH},
+		                 std::vector<float>(SSM_VH, 0.1f), PlaneDtype::BF16);
+		add_float_tensor(ts, p1 + "linear_attn.norm.weight", {SSM_VD},
+		                 std::vector<float>(SSM_VD, 1.0f), PlaneDtype::BF16);
+		std::vector<float> conv_w(SSM_QKV * 4u);
+		for (float &v : conv_w)
+			v = edist(rng) * 0.25f;
+		add_float_tensor(ts, p1 + "linear_attn.conv1d.weight", {SSM_QKV, 1u, 4u}, conv_w,
+		                 PlaneDtype::BF16);
+		add_moe(p1);
+	}
+	write_safetensors_file(td.path / "model.safetensors", ts);
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(td.path.string(), store, &err) == 0 && store != nullptr,
+	      err.c_str());
+	ModelConfig cfg{};
+	CHECK(store->parse_model_config(cfg, &err) == 0, err.c_str());
+
+	const std::vector<int32_t> prefill = {1, 5, 19, 42, 7, 13, 29, 64, 3, 18, 55, 11};
+	const int32_t dec_tok = 23;
+	KvPoolConfig kv_cfg{};
+	kv_cfg.max_seq_len = 64u;
+	kv_cfg.kv_pool_tokens = 64u;
+	kv_cfg.max_slots = 1u;
+
+	auto run_paged = [&](ComputeBackend &be, E2eResult &out) -> bool {
+		out.prefill.assign(V, 0.0f);
+		out.decode.assign(V, 0.0f);
+		const uint32_t n = static_cast<uint32_t>(prefill.size());
+		return be.load_model(*store, cfg, 0u, 2u, true, true) == 0 &&
+		       be.alloc_state_paged(kv_cfg) == 0 &&
+		       be.embed_tokens(prefill.data(), n) == 0 &&
+		       be.run_layer_range(0u, 2u, 0u, n) == 0 &&
+		       be.final_norm_and_lm_head(n, true, out.prefill.data()) == 0 &&
+		       be.embed_tokens(&dec_tok, 1u) == 0 &&
+		       be.run_layer_range(0u, 2u, n, 1u) == 0 &&
+		       be.final_norm_and_lm_head(1u, true, out.decode.data()) == 0;
+	};
+
+	E2eResult cpu;
+	{
+		auto be = create_cpu_backend();
+		CHECK(be != nullptr && run_paged(*be, cpu), "CPU paged fused-pair EXL3 forward");
+	}
+	const MatmulPath paths[] = {MatmulPath::Scalar, MatmulPath::Wmma, MatmulPath::Mpp,
+	                            MatmulPath::Auto};
+	double worst = 0.0;
+	for (MatmulPath path : paths) {
+		auto mtl = create_metal_backend(nullptr);
+		CHECK(mtl != nullptr, "MetalBackend created");
+		const int src = mtl->set_matmul_path(path);
+		if (path == MatmulPath::Mpp && !have_mpp) {
+			CHECK(src == -ENOTSUP,
+			      "set_matmul_path(Mpp) must be -ENOTSUP without Metal 4");
+			continue;
+		}
+		CHECK(src == 0, "set_matmul_path");
+		E2eResult gpu;
+		CHECK(run_paged(*mtl, gpu), "Metal paged fused-pair EXL3 forward");
+		for (int phase = 0; phase < 2; phase++) {
+			const std::vector<float> &c = (phase == 0) ? cpu.prefill : cpu.decode;
+			const std::vector<float> &g = (phase == 0) ? gpu.prefill : gpu.decode;
+			float max_diff = 0.0f;
+			for (uint32_t i = 0u; i < V; i++) {
+				CHECK(std::isfinite(c[i]) && std::isfinite(g[i]),
+				      "fused-pair EXL3 logits must be finite");
+				max_diff = std::max(max_diff, std::fabs(c[i] - g[i]));
+			}
+			worst = std::max(worst, static_cast<double>(max_diff));
+			CHECK(max_diff < 5e-2f,
+			      "Metal fused-pair EXL3 logits must match CPU oracle");
+			if (top2_margin(c) > 2.0f * max_diff + 1e-6f)
+				CHECK(argmax_f32(c) == argmax_f32(g),
+				      "Metal fused-pair EXL3 argmax must match CPU");
+		}
+	}
+	std::printf("[PASS] exl3_metal_e2e_fused_pairs (qsa.idx_qk + shared_gate_up + qkvz + ba, "
+	            "Scalar/Wmma/%sAuto, worst max_abs=%.3e)\n",
+	            have_mpp ? "Mpp/" : "", worst);
+}
+
 void test_init_pipelines_rollback(id<MTLDevice> dev, id<MTLLibrary> lib31, id<MTLLibrary> lib4)
 {
 	/* 1. Direct EXL3 handler rollback: builds all 6 Metal 3.1 PSOs from lib31, then fails
@@ -1567,6 +1747,7 @@ int main()
 
 		test_e2e_dense(have_mpp);
 		test_e2e_qwen35_moe(have_mpp);
+		test_e2e_fused_pairs(have_mpp);
 
 		if (lib4 != nil) [lib4 release];
 		[lib31 release];
