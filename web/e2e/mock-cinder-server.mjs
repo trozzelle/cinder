@@ -134,9 +134,97 @@ function serveStatic(req, res, pathname) {
   }
 }
 
+const LOG_LEVEL_RANK = { error: 0, warn: 1, info: 2, debug: 3 };
+const LOG_PROMPTS_WARNING =
+  'WARNING: --log-prompts is ENABLED — full prompt inputs are being recorded to logs. Disable when handling sensitive data.';
+const FULL_LOGGING_WARNING =
+  'WARNING: --full-logging is ENABLED — verbose debug logs plus UNTRUNCATED inputs and outputs are being recorded. Do not leave enabled in production or with sensitive data.';
+
+function matchLogRecord(rec, filter) {
+  if (rec.seq <= filter.afterSeq) return false;
+  const recRank = LOG_LEVEL_RANK[rec.level] ?? 2;
+  const maxRank = LOG_LEVEL_RANK[filter.level] ?? 3;
+  if (recRank > maxRank) return false;
+  if (filter.component && rec.component !== filter.component) return false;
+  if (filter.model && rec.model !== filter.model) return false;
+  if (filter.q) {
+    const q = filter.q.toLowerCase();
+    const hit =
+      rec.msg.toLowerCase().includes(q) ||
+      rec.component.toLowerCase().includes(q) ||
+      (rec.request_id?.toLowerCase().includes(q) ?? false) ||
+      (rec.model?.toLowerCase().includes(q) ?? false);
+    if (!hit) return false;
+  }
+  return true;
+}
+
+function parseLogFilter(searchParams) {
+  const afterRaw = searchParams.get('after');
+  const limitRaw = searchParams.get('limit');
+  const levelRaw = searchParams.get('level');
+  const afterSeq = afterRaw ? Math.max(0, Number.parseInt(afterRaw, 10) || 0) : 0;
+  const limit = limitRaw ? Math.min(2000, Math.max(1, Number.parseInt(limitRaw, 10) || 200)) : 200;
+  const level = levelRaw && levelRaw in LOG_LEVEL_RANK ? levelRaw : 'debug';
+  return {
+    hasAfter: Boolean(afterRaw && afterRaw.trim()),
+    afterSeq,
+    limit,
+    level,
+    component: searchParams.get('component') ?? '',
+    model: searchParams.get('model') ?? '',
+    q: searchParams.get('q') ?? '',
+  };
+}
+
 export function startMockServer({ port = 0, apiKey = '' } = {}) {
   let outputTokens = 120;
   let promptTokens = 400;
+  let configuredLevel = 'info';
+  let configuredLogPrompts = false;
+  const logConfig = {
+    level: 'info',
+    format: 'text',
+    log_prompts: false,
+    full_logging: false,
+    os_log: false,
+    file_enabled: false,
+  };
+  let nextLogSeq = 1;
+  const logRing = [];
+  const logSubscribers = new Set();
+
+  function emitLog(entry) {
+    const rec = {
+      seq: nextLogSeq++,
+      ts: new Date().toISOString(),
+      level: entry.level ?? 'info',
+      component: entry.component ?? 'router',
+      msg: entry.msg,
+      ...(entry.request_id ? { request_id: entry.request_id } : {}),
+      ...(entry.model ? { model: entry.model } : {}),
+      ...(entry.fields ? { fields: entry.fields } : {}),
+      ...(entry.input_payload ? { input_payload: entry.input_payload } : {}),
+      ...(entry.output_payload ? { output_payload: entry.output_payload } : {}),
+    };
+    logRing.push(rec);
+    if (logRing.length > 2000) logRing.shift();
+
+    for (const sub of logSubscribers) {
+      if (!matchLogRecord(rec, { ...sub.filter, afterSeq: sub.lastSeq })) continue;
+      sub.res.write(`id: ${rec.seq}\nevent: log\ndata: ${JSON.stringify(rec)}\n\n`);
+      sub.lastSeq = rec.seq;
+    }
+    return rec;
+  }
+
+  emitLog({
+    level: 'info',
+    component: 'router',
+    msg: 'Mock router initialized',
+    fields: { port: 18080, models: 2 },
+  });
+
   const modelStates = new Map([
     [
       'qwen3-32b-q4',
@@ -313,6 +401,7 @@ export function startMockServer({ port = 0, apiKey = '' } = {}) {
               },
             },
           ],
+          logging: { ...logConfig },
         });
         return;
       }
@@ -355,6 +444,110 @@ export function startMockServer({ port = 0, apiKey = '' } = {}) {
           },
         },
         models,
+        logging: { ...logConfig },
+      });
+      return;
+    }
+
+    if (pathname === '/v1/logs' && req.method === 'GET') {
+      const filter = parseLogFilter(url.searchParams);
+      const matched = logRing.filter((rec) => matchLogRecord(rec, filter));
+      const records = filter.hasAfter
+        ? matched.slice(0, filter.limit)
+        : matched.slice(-filter.limit);
+      const nextSeq =
+        records.length > 0
+          ? records[records.length - 1].seq
+          : Math.max(filter.afterSeq, logRing[logRing.length - 1]?.seq ?? 0);
+      sendJson(res, 200, {
+        records,
+        next_seq: nextSeq,
+        config: { ...logConfig },
+      });
+      return;
+    }
+
+    if (pathname === '/v1/logs/stream' && req.method === 'GET') {
+      if (logSubscribers.size >= 8) {
+        sendJson(res, 429, {
+          error: {
+            code: 'too_many_log_streams',
+            message: 'too many concurrent log streams (max 8)',
+          },
+        });
+        return;
+      }
+      const filter = parseLogFilter(url.searchParams);
+      const lastEventHdr = req.headers['last-event-id'];
+      if (typeof lastEventHdr === 'string' && lastEventHdr.trim() !== '') {
+        const parsed = Number.parseInt(lastEventHdr.trim(), 10);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          filter.afterSeq = parsed;
+          filter.hasAfter = true;
+        }
+      }
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+
+      const matched = logRing.filter((rec) => matchLogRecord(rec, filter));
+      const backlog = filter.hasAfter
+        ? matched.slice(0, filter.limit)
+        : matched.slice(-filter.limit);
+      let lastSeq = filter.afterSeq;
+      for (const rec of backlog) {
+        res.write(`id: ${rec.seq}\nevent: log\ndata: ${JSON.stringify(rec)}\n\n`);
+        if (rec.seq > lastSeq) lastSeq = rec.seq;
+      }
+      if (logRing.length > 0 && logRing[logRing.length - 1].seq > lastSeq) {
+        lastSeq = logRing[logRing.length - 1].seq;
+      }
+
+      const sub = { res, filter, lastSeq };
+      logSubscribers.add(sub);
+      const keepalive = setInterval(() => {
+        res.write(': keepalive\n\n');
+      }, 15000);
+      req.on('close', () => {
+        clearInterval(keepalive);
+        logSubscribers.delete(sub);
+      });
+      return;
+    }
+
+    if (pathname === '/v1/logs/config' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (typeof body.level === 'string' && body.level in LOG_LEVEL_RANK) {
+        configuredLevel = body.level;
+      }
+      if (typeof body.log_prompts === 'boolean') {
+        configuredLogPrompts = body.log_prompts;
+      }
+      if (typeof body.full_logging === 'boolean') {
+        logConfig.full_logging = body.full_logging;
+      }
+      logConfig.log_prompts = configuredLogPrompts || logConfig.full_logging;
+      logConfig.level = logConfig.full_logging ? 'debug' : configuredLevel;
+
+      const warning = logConfig.full_logging
+        ? FULL_LOGGING_WARNING
+        : logConfig.log_prompts
+          ? LOG_PROMPTS_WARNING
+          : '';
+      if (warning) {
+        emitLog({
+          level: 'warn',
+          component: 'log',
+          msg: warning,
+        });
+      }
+      sendJson(res, 200, {
+        status: 'ok',
+        config: { ...logConfig },
+        warning,
       });
       return;
     }
@@ -444,11 +637,17 @@ export function startMockServer({ port = 0, apiKey = '' } = {}) {
       const msgs = Array.isArray(body.messages) ? body.messages : [];
       const last = msgs[msgs.length - 1];
       const isPrefillContinue = last && last.role === 'assistant';
+      const incomingId = req.headers['x-request-id'];
+      const requestId =
+        typeof incomingId === 'string' && incomingId.trim()
+          ? incomingId.trim()
+          : `req_${crypto.randomBytes(8).toString('hex')}`;
 
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
+        'X-Request-Id': requestId,
       });
 
       const writeChunk = (obj) => {
@@ -520,6 +719,20 @@ export function startMockServer({ port = 0, apiKey = '' } = {}) {
       });
       res.write('data: [DONE]\n\n');
       res.end();
+      emitLog({
+        level: 'info',
+        component: 'router',
+        msg: 'POST /v1/chat/completions 200',
+        request_id: requestId,
+        model: typeof body.model === 'string' ? body.model : 'qwen3-32b-q4',
+        fields: { status: 200, stream: true, completion_tokens: 8 },
+        ...(logConfig.log_prompts
+          ? { input_payload: JSON.stringify(msgs) }
+          : {}),
+        ...(logConfig.full_logging
+          ? { output_payload: 'Hello from Cinder.' }
+          : {}),
+      });
       return;
     }
 
@@ -529,11 +742,17 @@ export function startMockServer({ port = 0, apiKey = '' } = {}) {
       const lastOpen = prompt.lastIndexOf('<think>');
       const lastClose = prompt.lastIndexOf('</think>');
       const insideThink = lastOpen >= 0 && lastOpen > lastClose;
+      const incomingId = req.headers['x-request-id'];
+      const requestId =
+        typeof incomingId === 'string' && incomingId.trim()
+          ? incomingId.trim()
+          : `req_${crypto.randomBytes(8).toString('hex')}`;
 
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
+        'X-Request-Id': requestId,
       });
 
       const writeChunk = (obj) => {
@@ -582,6 +801,18 @@ export function startMockServer({ port = 0, apiKey = '' } = {}) {
       });
       res.write('data: [DONE]\n\n');
       res.end();
+      emitLog({
+        level: 'info',
+        component: 'router',
+        msg: 'POST /v1/completions 200',
+        request_id: requestId,
+        model: typeof body.model === 'string' ? body.model : 'qwen3-32b-q4',
+        fields: { status: 200, stream: true, completion_tokens: 2 },
+        ...(logConfig.log_prompts ? { input_payload: prompt } : {}),
+        ...(logConfig.full_logging
+          ? { output_payload: ' continued smoothly.' }
+          : {}),
+      });
       return;
     }
 

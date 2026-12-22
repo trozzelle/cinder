@@ -169,6 +169,17 @@ function makeShellTransport(authorized = true): CinderTransport {
     pullModel: vi.fn(),
     createOllamaModel: vi.fn(),
     deleteOllamaModel: vi.fn(),
+    getLogs: vi.fn().mockResolvedValue({
+      records: [],
+      next_seq: 0,
+      config: { level: 'info', format: 'text', log_prompts: false, full_logging: false, os_log: false, file_enabled: false },
+    }),
+    streamLogs: vi.fn().mockResolvedValue(undefined),
+    updateLogsConfig: vi.fn().mockResolvedValue({
+      status: 'ok',
+      config: { level: 'info', format: 'text', log_prompts: false, full_logging: false, os_log: false, file_enabled: false },
+      warning: '',
+    }),
   };
 }
 
@@ -284,5 +295,30 @@ describe('AppShell A1.5 layout and interactions', () => {
     const pill = screen.getByTestId('model-pill');
     const dot = pill.querySelector('span.rounded-full');
     expect(dot?.className).toContain('--status-green');
+  });
+
+  it('wraps long unbreakable error messages inside ToastHost without clipping dismiss button', async () => {
+    const user = userEvent.setup();
+    const transport = makeShellTransport(true);
+    await useTelemetryStore.getState().pollOnce(transport);
+
+    const longMsg =
+      "cannot inspect model 'Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB': unsupported unquantized dtype on 'model.language_model.layers.1.ple.ple_embedding.layer_multipliers'";
+    useUiStore.getState().pushToast(longMsg, 'error');
+
+    render(
+      <AppShell transport={transport}>
+        <div>Body</div>
+      </AppShell>
+    );
+
+    const text = screen.getByText(longMsg);
+    expect(text.className).toContain('[overflow-wrap:anywhere]');
+    expect(text.className).toContain('min-w-0');
+    const dismiss = screen.getByRole('button', { name: 'Dismiss notification' });
+    expect(dismiss.className).toContain('shrink-0');
+
+    await user.click(dismiss);
+    expect(screen.queryByText(longMsg)).not.toBeInTheDocument();
   });
 });

@@ -1,6 +1,7 @@
 export interface SegmentedOption<T extends string> {
   value: T;
   label: string;
+  dotTone?: 'amber' | 'red' | null;
 }
 
 export interface SegmentedControlProps<T extends string> {
@@ -31,13 +32,21 @@ export function SegmentedControl<T extends string>({
             role="tab"
             aria-selected={active}
             onClick={() => onChange(opt.value)}
-            className={`cursor-pointer rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
               active
                 ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
                 : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
             }`}
           >
-            {opt.label}
+            <span>{opt.label}</span>
+            {opt.dotTone && (
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  opt.dotTone === 'red' ? 'bg-[var(--status-red)]' : 'bg-[var(--status-amber)]'
+                }`}
+              />
+            )}
           </button>
         );
       })}

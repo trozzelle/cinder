@@ -22,14 +22,14 @@ export function ToastHost() {
       {toasts.map((t) => (
         <div
           key={t.id}
-          className={`flex items-center justify-between gap-3 rounded-[9px] border px-3 py-2 text-[12px] font-medium shadow-[var(--shadow-popover)] ${TONE_CLASSES[t.tone]}`}
+          className={`flex max-w-full items-start justify-between gap-3 overflow-hidden rounded-[9px] border px-3 py-2 text-[12px] font-medium shadow-[var(--shadow-popover)] ${TONE_CLASSES[t.tone]}`}
         >
-          <span>{t.title}</span>
+          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{t.title}</span>
           <button
             type="button"
             aria-label="Dismiss notification"
             onClick={() => dismissToast(t.id)}
-            className="cursor-pointer opacity-70 hover:opacity-100"
+            className="mt-0.5 shrink-0 cursor-pointer opacity-70 hover:opacity-100"
           >
             <X className="h-3.5 w-3.5" />
           </button>

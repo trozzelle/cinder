@@ -2,9 +2,11 @@ import { create } from 'zustand';
 import { DEFAULT_UI_PREFERENCES } from '../storage/browser';
 import type { StorageAdapter } from '../storage/types';
 import type { WorkspaceId } from '../workspaces/registry';
+import { useLogsStore } from './logs';
 import { getStorage } from './runtime';
 
 export type ChatViewMode = 'chat' | 'logprobs' | 'raw';
+export type MonitorTab = 'overview' | 'logs';
 
 export interface ToastItem {
   id: string;
@@ -20,6 +22,7 @@ function syncDomTheme(theme: 'light' | 'dark'): void {
 
 export interface UiState {
   activeWorkspace: WorkspaceId;
+  monitorTab: MonitorTab;
   chatViewMode: ChatViewMode;
   theme: 'light' | 'dark';
   sidebarCollapsed: boolean;
@@ -28,6 +31,8 @@ export interface UiState {
   commandPaletteOpen: boolean;
   toasts: ToastItem[];
   setActiveWorkspace: (ws: WorkspaceId) => void;
+  setMonitorTab: (tab: MonitorTab) => void;
+  openLogsForRequest: (requestId: string) => void;
   setChatViewMode: (mode: ChatViewMode) => void;
   setTheme: (theme: 'light' | 'dark') => void;
   toggleTheme: () => void;
@@ -61,6 +66,7 @@ let toastSeq = 0;
 
 export const useUiStore = create<UiState>((set, get) => ({
   activeWorkspace: 'chat',
+  monitorTab: 'overview',
   chatViewMode: 'chat',
   theme: DEFAULT_UI_PREFERENCES.theme,
   sidebarCollapsed: DEFAULT_UI_PREFERENCES.sidebarCollapsed,
@@ -71,6 +77,15 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   setActiveWorkspace(activeWorkspace) {
     set({ activeWorkspace });
+  },
+
+  setMonitorTab(monitorTab) {
+    set({ monitorTab });
+  },
+
+  openLogsForRequest(requestId) {
+    useLogsStore.getState().setFilters({ searchQuery: requestId });
+    set({ activeWorkspace: 'monitor', monitorTab: 'logs' });
   },
 
   setChatViewMode(chatViewMode) {
@@ -153,6 +168,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     syncDomTheme(prefs.theme);
     set({
       activeWorkspace: 'chat',
+      monitorTab: 'overview',
       chatViewMode: 'chat',
       theme: prefs.theme,
       sidebarCollapsed: false,

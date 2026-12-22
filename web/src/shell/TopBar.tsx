@@ -1,5 +1,6 @@
 import * as Popover from '@radix-ui/react-popover';
 import {
+  AlertTriangle,
   ChevronDown,
   Command,
   Moon,
@@ -40,6 +41,8 @@ export function TopBar({ transport }: TopBarProps) {
   const chatViewMode = useUiStore((s) => s.chatViewMode);
   const theme = useUiStore((s) => s.theme);
   const inspectorOpen = useUiStore((s) => s.inspectorOpen);
+  const setActiveWorkspace = useUiStore((s) => s.setActiveWorkspace);
+  const setMonitorTab = useUiStore((s) => s.setMonitorTab);
   const setChatViewMode = useUiStore((s) => s.setChatViewMode);
   const toggleTheme = useUiStore((s) => s.toggleTheme);
   const toggleSidebar = useUiStore((s) => s.toggleSidebar);
@@ -50,8 +53,11 @@ export function TopBar({ transport }: TopBarProps) {
   const routerModels = useTelemetryStore((s) => s.routerStatus?.models ?? null);
   const models = useTelemetryStore((s) => s.models);
   const childStatus = useTelemetryStore((s) => s.childStatus);
+  const logging = useTelemetryStore((s) => s.logging);
   const connectionState = useTelemetryStore((s) => s.connectionState);
   const setSelectedModelId = useTelemetryStore((s) => s.setSelectedModelId);
+
+  const verboseCaptureActive = Boolean(logging?.full_logging || logging?.log_prompts);
 
   const selectedMeta = models.find((m) => m.id === selectedModelId);
   const slotLookupId =
@@ -196,8 +202,32 @@ export function TopBar({ transport }: TopBarProps) {
         )}
       </div>
 
-      {/* Right: Palette, Inspector, Theme */}
+      {/* Right: Verbose Logging Badge, Palette, Inspector, Theme */}
       <div className="flex items-center gap-1.5">
+        {verboseCaptureActive && (
+          <button
+            type="button"
+            data-testid="verbose-logging-badge"
+            onClick={() => {
+              setMonitorTab('logs');
+              setActiveWorkspace('monitor');
+            }}
+            title={
+              logging?.full_logging
+                ? 'Full verbose logging active: untruncated prompt inputs and model outputs are being recorded. Click to review or disable.'
+                : 'Prompt logging active: full prompt inputs are being recorded. Click to review or disable.'
+            }
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-bold tracking-wide transition-opacity hover:opacity-90 ${
+              logging?.full_logging
+                ? 'border-[var(--status-red)]/50 bg-[var(--status-red-bg)] text-[var(--status-red)]'
+                : 'border-[var(--status-amber)]/50 bg-[var(--status-amber-bg)] text-[var(--status-amber)]'
+            }`}
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>{logging?.full_logging ? 'FULL LOGGING' : 'LOGGING PROMPTS'}</span>
+          </button>
+        )}
+
         <Button
           variant="secondary"
           size="xs"

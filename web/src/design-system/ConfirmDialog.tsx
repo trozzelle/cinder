@@ -11,6 +11,8 @@ export interface ConfirmDialogProps {
   cancelLabel?: string;
   danger?: boolean;
   busy?: boolean;
+  size?: 'md' | 'lg';
+  icon?: ReactNode;
   extraContent?: ReactNode;
   onConfirm: () => void | Promise<void>;
 }
@@ -24,19 +26,25 @@ export function ConfirmDialog({
   cancelLabel = 'Cancel',
   danger = false,
   busy = false,
+  size = 'md',
+  icon,
   extraContent,
   onConfirm,
 }: ConfirmDialogProps) {
+  const widthClass = size === 'lg' ? 'w-[min(94vw,540px)]' : 'w-[min(92vw,420px)]';
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[1px]" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed top-1/2 left-1/2 z-50 w-[min(92vw,420px)] -translate-x-1/2 -translate-y-1/2 rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-5 shadow-[var(--shadow-popover)]"
+          className={`fixed top-1/2 left-1/2 z-50 ${widthClass} -translate-x-1/2 -translate-y-1/2 rounded-[12px] border ${
+            danger ? 'border-[var(--status-red)]/50' : 'border-[var(--border-strong)]'
+          } bg-[var(--bg-elevated)] p-5 shadow-[var(--shadow-popover)]`}
         >
-          <Dialog.Title className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-            {title}
+          <Dialog.Title className="flex items-center gap-2 text-[14.5px] font-semibold text-[var(--text-primary)]">
+            {icon}
+            <span>{title}</span>
           </Dialog.Title>
           <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
             {description}

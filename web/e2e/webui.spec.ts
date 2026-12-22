@@ -83,6 +83,68 @@ test.describe('Cinder Embedded Web UI E2E', () => {
     }
   });
 
+  test('correlates Chat X-Request-Id to Monitor Logs and guards Full Logging with warning confirmation and TopBar badge', async ({
+    page,
+  }) => {
+    const mock = await startMockServer({ port: 0 });
+    const consoleErrors = [];
+    const pageErrors = [];
+    const failedRequests = [];
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('requestfailed', (req) => {
+      failedRequests.push(`${req.method()} ${req.url()} (${req.failure()?.errorText ?? 'failed'})`);
+    });
+
+    try {
+      await page.goto(mock.url, { waitUntil: 'networkidle' });
+
+      const composer = page.getByPlaceholder(/Message Cinder/i);
+      await composer.fill('Trace request id in logs');
+      await composer.press('Enter');
+      await expect(page.getByText('Hello from Cinder.')).toBeVisible();
+
+      // Raw view exposes X-Request-Id and jumps to Monitor Logs
+      await page.getByRole('tab', { name: 'Raw' }).click();
+      await expect(page.getByText(/X-Request-Id: req_/)).toBeVisible();
+      await page.getByRole('button', { name: 'View in Logs' }).click();
+
+      await expect(page.getByRole('heading', { name: 'Monitor' })).toBeVisible();
+      await expect(page.getByRole('tab', { name: 'Logs', selected: true })).toBeVisible();
+      await expect(page.getByText('POST /v1/chat/completions 200')).toBeVisible();
+
+      // Clear search filter so audit WARN record from Full Logging toggle appears live
+      await page.getByRole('button', { name: 'Clear search' }).click();
+      await expect(page.getByText('Mock router initialized')).toBeVisible();
+
+      // Enabling Full Logging requires big warning confirmation modal and surfaces TopBar badge
+      await page.getByRole('switch', { name: 'Full Logging' }).click();
+      await expect(page.getByText('Enable Full Verbose Logging?')).toBeVisible();
+      await expect(page.getByText(/Sensitive Data Warning/i)).toBeVisible();
+      await page.getByRole('button', { name: 'Enable Full Logging' }).click();
+
+      await expect(page.getByTestId('verbose-logging-badge')).toHaveText(/FULL LOGGING/);
+      await expect(page.getByTestId('verbose-logging-banner')).toBeVisible();
+      await expect(page.getByText(/--full-logging is ENABLED/i).first()).toBeVisible();
+
+      // One-click Disable Verbose Capture clears warning banner and TopBar badge
+      await page.getByRole('button', { name: 'Disable Verbose Capture' }).click();
+      await expect(page.getByTestId('verbose-logging-badge')).toBeHidden();
+      await expect(page.getByTestId('verbose-logging-banner')).toBeHidden();
+
+      expect(consoleErrors).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(failedRequests).toEqual([]);
+    } finally {
+      await mock.close();
+    }
+  });
+
   test('enforces API key unlock gate when server is protected with --api-key', async ({
     page,
   }) => {
