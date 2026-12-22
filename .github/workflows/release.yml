@@ -151,6 +151,7 @@ jobs:
           NCPU="$(sysctl -n hw.ncpu)"
           make -j"$NCPU" cli engine serve CINDER_VERSION="$VERSION" MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION" make tui
+          make webui
           if [[ "$INCLUDE_HIP" == "true" ]]; then
             make engine-hsaco MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           fi
@@ -190,6 +191,11 @@ jobs:
           if [[ "$INCLUDE_HIP" == "true" ]]; then
             test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
           fi
+
+          # Verify embedded Web UI static assets (pre-gzipped HTML + hashed JS assets).
+          test -s "$EXTRACTED/share/cinder/ui/index.html"
+          test -s "$EXTRACTED/share/cinder/ui/index.html.gz"
+          find "$EXTRACTED/share/cinder/ui/assets" -maxdepth 1 -name '*.js.gz' -size +0c | grep -q .
 
           # Verify license notices (MIT Cinder, NCSA rocm-device-libs for HSACO, Apache-2.0 + NOTICE for FITQ).
           for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
@@ -723,6 +729,8 @@ jobs:
           test -x "$PAYLOAD/opt/cinder/libexec/cinder/cinder-infer"
           test -x "$PAYLOAD/opt/cinder/libexec/cinder/cinder-serve"
           test -x "$PAYLOAD/opt/cinder/libexec/cinder/cinder-tui"
+          test -s "$PAYLOAD/opt/cinder/share/cinder/ui/index.html"
+          test -s "$PAYLOAD/opt/cinder/share/cinder/ui/index.html.gz"
           test "$(cat "$PAYLOAD/etc/paths.d/cinder")" = "/opt/cinder/bin"
           codesign --verify --strict "$PAYLOAD/opt/cinder/bin/cinder"
           if [[ "${SIGNED:-false}" == "true" ]]; then

@@ -165,7 +165,7 @@ eval "$(cinder launch env --url unix:/tmp/cinder.sock)"
 - **Chat templates & tool-call parsers (`infer` and `serve`):** `--chat-template-file <path>` overrides the checkpoint's embedded Jinja2 chat template (fails fast on bad files or syntax errors); `--tool-call-parser <auto|none|hermes|qwen_xml|llama3|inkling2|glm_xml|kimi_k2|mistral|deepseek|gemma|minimax>` (for `serve`) overrides automatic tool-call format detection. See [docs/SERVER.md](SERVER.md#chat-templates-jinja2).
 - **Samplers & thinking budgets:** Full `llama.cpp`-style host-side sampler controls (`--min-p`, `--typical-p`, `--repeat-penalty`, `--repeat-last-n`, `--xtc-probability`, `--xtc-threshold`, `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`, repeatable `--dry-sequence-breaker`) on `infer` and `serve`, plus enforced `<think>…</think>` budgets (`--thinking-token-budget <N>`, `--strict-thinking`) on `serve`. See [docs/SERVER.md](SERVER.md#samplers-thinking-budgets--ollama-compatibility).
 
-### Router Power & Watchdog Settings (`router.toml`)
+### Router Power, Watchdog & Web UI Settings (`router.toml`)
 
 ```toml
 [router]
@@ -180,7 +180,13 @@ log_format = "text"               # text | json (router console; children emit J
 # os_log = false
 # log_prompts = false
 # full_logging = false
+# ui_dir = "/path/to/ui"          # override embedded Web UI static directory (CLI --ui-dir > TOML > $CINDER_UI_DIR > share/cinder/ui)
+# no_ui = false                   # disable embedded Web UI static serving (CLI --no-ui > TOML > $CINDER_NO_UI)
+```
 
+`cinder serve --router` serves the embedded Web UI on `GET /` (unless disabled via `--no-ui`, `[router] no_ui = true`, or `$CINDER_NO_UI=1`) and reloads `ui_dir` / `no_ui` atomically on `SIGHUP` or `POST /v1/router/reload`. `--ui-dir` and `--no-ui` are router-owned flags and are rejected inside per-model `extra_args`.
+
+```toml
 [[models]]
 id = "coder"
 model = "mlx-community/Qwen3-8B-4bit"

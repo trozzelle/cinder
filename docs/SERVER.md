@@ -44,6 +44,8 @@ Common server flags:
 | `--os-log` / `--no-os-log` | off (`$CINDER_OS_LOG`) | Emit or disable macOS unified `os_log` output. |
 | `--log-prompts` | off (`$CINDER_LOG_PROMPTS`) | Include redacted prompt/request payloads in structured request logs (emits a startup/runtime warning). |
 | `--full-logging` | off (`$CINDER_FULL_LOGGING`) | Force `debug` severity plus untruncated redacted input and output payloads in logs (emits a warning). |
+| `--ui-dir <path>` | `$CINDER_UI_DIR` or executable-relative `share/cinder/ui` | Override the static asset directory served for the embedded Web UI (`GET /`). Overrides ambient `$CINDER_NO_UI`. |
+| `--no-ui` | off (`$CINDER_NO_UI=1`) | Disable serving the embedded Web UI static assets on `GET`/`HEAD` non-API routes. |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`), including overlapped multi-slot `prefill-decode` and `prefill-accel`. |
 | `--pd-min-prompt-tokens <N>` | `256` | Short-prompt / uncached-suffix decode-GPU bypass threshold for `prefill-decode` and `prefill-accel` (`0` = always offload). |
 | `--max-queue <N>` | `16` | Maximum queued HTTP requests before returning `503`. |
@@ -173,8 +175,9 @@ Both `cinder-serve` and `cinder serve --router` emit structured component logs a
 | `POST /api/embed`, `/api/embeddings` | Native Ollama-compatible single/batch (`input`) and legacy single (`prompt`) embedding endpoints. |
 | `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show` | Native Ollama-compatible model catalog, resident VRAM/context status (with `expires_at`), server version, and model template/metadata inspection. |
 | `POST /api/pull`, `DELETE /api/delete`, `POST /api/copy`, `POST /api/create` | Ollama model lifecycle routes, available in router mode only (`cinder serve --router`); single-model `cinder-serve` answers them with HTTP `501`. See [Ollama Model Lifecycle](#ollama-model-lifecycle-router-mode). |
-| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.moe_cache`, `cinder.chat_template_source`, `cinder.tool_call_parser`, and top-level `logging` state, plus prefix cache hit/miss and SSD write counters, `keep_awake_active`, and the `watchdog_*` fields. |
+| `GET /v1/status` | Runtime status including top-level `hardware` host UMA memory metrics (`uma_total_bytes`, `uma_used_bytes`, `uma_wired_bytes`, `uma_active_bytes`, `uma_free_bytes`, `metal_wired_limit_bytes`), `cinder.placement` (`split_layer`, `n_layers`, `first_gpu`, `second_gpu`), `cinder.batch`, `cinder.kv_pool`, `cinder.kv_swap`, `cinder.moe_cache`, `cinder.chat_template_source`, `cinder.tool_call_parser`, and top-level `logging` state, plus prefix cache hit/miss and SSD write counters, `keep_awake_active`, and the `watchdog_*` fields. |
 | `GET /v1/logs`, `GET /v1/logs/stream`, `POST /v1/logs/config` | Query recent structured log records, stream live SSE log events (`Last-Event-ID`, max 8 streams), or adjust `level` / `log_prompts` / `full_logging` live (loopback / `--api-key` gated). |
+| `GET /`, `GET /assets/*` | Embedded offline Web UI (`share/cinder/ui/`, built with `make webui`): pre-gzipped static assets with encoding-distinct strong `ETag`/`304`, `immutable` caching on `/assets/*`, `no-cache` + strict offline CSP on HTML, SPA fallback strictly excluding API routes, and unauthenticated static shell delivery before `--api-key` checks (browsers prompt for the key in-app while all API routes remain authenticated). |
 | `GET /v1/loras` | List loaded runtime LoRA adapters (`id`, `name`, `path`, `format`, `default_scale`, `default_active`, `rank_max`, `target_count`, `memory_bytes`, `draining`). |
 | `POST /v1/loras` | Hot-load a named LoRA adapter (`{"name":"coder","path":"/path/to/adapter","scale":1.0,"default_active":false}`) without restarting (loopback or `--api-key`). |
 | `DELETE /v1/loras/<name>` | Drain and unload a named LoRA adapter once in-flight slots finish (loopback or `--api-key`). |
