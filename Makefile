@@ -759,6 +759,9 @@ $(ASAN_DIR)/test_engine_server_logging: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ser
 $(ASAN_DIR)/test_engine_server_ws6a: $(ASAN_OBJ_DIR)/test_cpp_test_engine_server_ws6a.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_server_ws6a.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+$(ASAN_DIR)/test_engine_server: $(ASAN_OBJ_DIR)/test_cpp_test_engine_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 $(ASAN_DIR)/test_engine_lora_serve: $(ASAN_OBJ_DIR)/test_cpp_test_engine_lora_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_lora_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
@@ -839,6 +842,9 @@ $(ASAN_DIR)/test_http_transport: $(ASAN_OBJ_DIR)/test_cpp_test_http_transport.o 
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 $(ASAN_DIR)/test_engine_log: $(ASAN_OBJ_DIR)/test_cpp_test_engine_log.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/engine_log.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+$(ASAN_DIR)/test_webui_static: $(ASAN_OBJ_DIR)/test_cpp_test_webui_static.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 $(ASAN_DIR)/test_engine_sampling: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sampling.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_sampling.o $(ASAN_OBJ_DIR)/engine_thinking_budget.o $(ASAN_OBJ_DIR)/engine_grammar.o
@@ -1192,6 +1198,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_server_openai_audio \
 	$(ASAN_DIR)/test_server_output_router \
 	$(ASAN_DIR)/test_engine_serve \
+	$(ASAN_DIR)/test_engine_server \
 	$(ASAN_DIR)/test_engine_server_ws6a \
 	$(ASAN_DIR)/test_engine_lora_serve \
 	$(ASAN_DIR)/test_engine_rerank \
@@ -1207,6 +1214,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_http_transport \
 	$(ASAN_DIR)/test_engine_log \
 	$(ASAN_DIR)/test_engine_server_logging \
+	$(ASAN_DIR)/test_webui_static \
 	$(ASAN_DIR)/test_engine_ollama \
 	$(ASAN_DIR)/test_engine_sampling \
 	$(ASAN_DIR)/test_cinder_cli \
@@ -1326,6 +1334,7 @@ ASAN_CPU_ARGS_test_engine_kv_pool           := --cpu-only
 ASAN_CPU_ARGS_test_engine_verify_batched    := --cpu-only
 ASAN_CPU_ARGS_test_engine_multislot_spec    := --cpu-only
 ASAN_CPU_ARGS_test_engine_ws6a              := --cpu-only
+ASAN_CPU_ARGS_test_engine_server            := --cpu-only
 ASAN_CPU_ARGS_test_engine_server_ws6a       := --cpu-only
 ASAN_CPU_ARGS_test_engine_eagle3_e2e        := --cpu-only
 ASAN_CPU_ARGS_test_device_runtimes           := ./$(ASAN_DIR)/test_mock_hip.dylib ./$(ASAN_DIR)/test_mock_cuda.dylib

@@ -834,6 +834,9 @@ void print_router_usage()
 		"(dev.cinder.engine)\n"
 		"  --log-prompts                Record full prompt inputs in logs (emits warning)\n"
 		"  --full-logging               Enable debug level + untruncated payload logging\n"
+		"  --ui-dir PATH                Embedded Web UI static asset directory (default: "
+		"$CINDER_UI_DIR or share/cinder/ui)\n"
+		"  --no-ui                      Disable the embedded Web UI (or $CINDER_NO_UI=1)\n"
 		"  -h, --help                   Show this help text\n");
 }
 
@@ -1059,6 +1062,16 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			out.log.log_prompts = true;
 		} else if (a == "--full-logging") {
 			out.log.full_logging = true;
+		} else if (a == "--ui-dir" || split_eq("--ui-dir", v)) {
+			if (!need_val("--ui-dir", v))
+				return -EINVAL;
+			if (v.empty()) {
+				err = "--ui-dir requires a non-empty value";
+				return -EINVAL;
+			}
+			out.ui_dir = v;
+		} else if (a == "--no-ui") {
+			out.no_ui = true;
 		} else {
 			err = "unknown router option: " + a;
 			return -EINVAL;
@@ -2053,6 +2066,12 @@ int CinderRouterServer::start(std::string *err)
 			}
 		}
 	}
+	{
+		const webui::StaticServeConfig init_wcfg =
+			webui::resolve_webui_config(cfg_.ui_dir, cfg_.no_ui);
+		std::lock_guard<std::mutex> lk(cfg_mu_);
+		webui_cfg_ = init_wcfg;
+	}
 	max_request_body_bytes_.store(compute_router_max_request_body_bytes(cfg_),
 	                              std::memory_order_release);
 	pool_ = std::make_unique<DevicePoolManager>(std::move(ops));
@@ -2250,7 +2269,7 @@ bool CinderRouterServer::is_slot_ready_with_pid(const std::string &model_id,
 	return false;
 }
 
-static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &ov)
+void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &ov)
 {
 	if (ov.host.has_value())                  cfg.host                  = *ov.host;
 	if (ov.port.has_value())                  cfg.port                  = *ov.port;
@@ -2300,6 +2319,10 @@ static void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOver
 			cfg.calibration_path = env_cp;
 		}
 	}
+	if (ov.ui_dir.has_value())
+		cfg.ui_dir = *ov.ui_dir;
+	if (ov.no_ui.has_value())
+		cfg.no_ui = *ov.no_ui;
 }
 
 int CinderRouterServer::reload_config(std::string *err)
@@ -2327,9 +2350,12 @@ int CinderRouterServer::reload_config(std::string *err)
 	rc = pool_->reload_config(next, err);
 	if (rc != 0)
 		return rc;
+	const webui::StaticServeConfig next_webui =
+		webui::resolve_webui_config(next.ui_dir, next.no_ui);
 	{
 		std::lock_guard<std::mutex> lk(cfg_mu_);
 		cfg_ = next;
+		webui_cfg_ = next_webui;
 	}
 	max_request_body_bytes_.store(compute_router_max_request_body_bytes(next),
 	                              std::memory_order_release);
@@ -2346,9 +2372,12 @@ int CinderRouterServer::reload_config(const RouterConfig &new_cfg, std::string *
 	int rc = pool_->reload_config(new_cfg, err);
 	if (rc != 0)
 		return rc;
+	const webui::StaticServeConfig next_webui =
+		webui::resolve_webui_config(new_cfg.ui_dir, new_cfg.no_ui);
 	{
 		std::lock_guard<std::mutex> lk(cfg_mu_);
 		cfg_ = new_cfg;
+		webui_cfg_ = next_webui;
 	}
 	max_request_body_bytes_.store(compute_router_max_request_body_bytes(new_cfg),
 	                              std::memory_order_release);
@@ -2563,6 +2592,26 @@ void CinderRouterServer::handle_connection(int client_fd)
 		out["configured_models"] = static_cast<int64_t>(cfg.models.size());
 		send_http_response(client_fd, 200, "application/json", json_stringify(out), cors);
 		return;
+	}
+
+	/* Serve embedded Web UI unauthenticated before API-key check so the UI can prompt for keys. */
+	{
+		webui::StaticServeConfig wcfg;
+		{
+			std::lock_guard<std::mutex> lk(cfg_mu_);
+			wcfg = webui_cfg_;
+		}
+		if (wcfg.enabled && (req.method == "GET" || req.method == "HEAD") &&
+		    !webui::is_api_path(req.path)) {
+			const webui::StaticServeResult sr =
+				webui::try_serve_static(wcfg, req.method, req.path, req.headers);
+			if (sr.handled) {
+				req_log.ctx.quiet_poll = true;
+				record_router_req_status(client_fd, sr.status);
+				webui::send_static_response(client_fd, sr, cors);
+				return;
+			}
+		}
 	}
 
 	/* Enforce external API key on all other endpoints */
@@ -2915,6 +2964,17 @@ void CinderRouterServer::handle_connection(int client_fd)
 		hw["pinned_hip_bytes"]     = static_cast<int64_t>(snap.pinned_hip_bytes);
 		hw["loaded_count"]         = static_cast<int64_t>(snap.loaded_count);
 		hw["max_loaded"]           = static_cast<int64_t>(snap.max_loaded);
+
+		HostUmaStats uma;
+		if (probe_host_uma_stats(uma)) {
+			hw["uma_total_bytes"] = static_cast<int64_t>(uma.total_bytes);
+			hw["uma_used_bytes"] = static_cast<int64_t>(uma.used_bytes);
+			hw["uma_wired_bytes"] = static_cast<int64_t>(uma.wired_bytes);
+			hw["uma_active_bytes"] = static_cast<int64_t>(uma.active_bytes);
+			hw["uma_free_bytes"] = static_cast<int64_t>(uma.free_bytes);
+			hw["metal_wired_limit_bytes"] =
+				static_cast<int64_t>(uma.metal_wired_limit_bytes);
+		}
 
 		if (opts_.enable_daemon_telemetry) {
 			DaemonTelemetry tel;

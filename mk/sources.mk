@@ -6,6 +6,7 @@ ENGINE_STORE_NAMES := \
 	log \
 	net_socket \
 	http_transport \
+	webui_static \
 	engine_options \
 	gguf \
 	gguf_writer \

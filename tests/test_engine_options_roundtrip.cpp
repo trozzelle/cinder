@@ -229,6 +229,8 @@ void test_spec_table_invariants()
 	}
 	CHECK(find_engine_option_spec("--nonexistent-engine-flag") == nullptr);
 	CHECK(find_engine_option_spec("-m") == nullptr);
+	CHECK(engine_serve_flag_value_arity("--ui-dir") == 1u);
+	CHECK(engine_serve_flag_value_arity("--no-ui") == 0u);
 
 	for (const char *two_arg : {"--target-gpu", "--draft-gpu", "--prefill-chunk"}) {
 		const EngineOptionSpec *spec = find_engine_option_spec(two_arg);
@@ -295,7 +297,7 @@ void test_router_reserved_extra_args_rejected()
 		check_rejected(std::string(spec.flag), std::string(spec.router_toml_key),
 		               spec.value_kind == OptionValueKind::Flag, true);
 	}
-	CHECK(reserved_count == 72u);
+	CHECK(reserved_count == 74u);
 
 	/* Verify arity and router_reserved schema metadata for all 9 logging flags. */
 	struct LoggingFlagExpect {

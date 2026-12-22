@@ -203,6 +203,36 @@ inline std::vector<std::string> hsaco_candidates(const std::string &exe_dir)
 	return metallib_candidates(exe_dir, artifact_paths_detail::kHsacoName);
 }
 
+/* Candidate Web UI static root directories in probe order; never derived from cwd. */
+inline std::vector<std::string> webui_dir_candidates(const std::string &raw_exe_dir)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	if (raw_exe_dir.empty())
+		return out;
+	const std::string exe_dir = strip_trailing_slashes(raw_exe_dir);
+	switch (classify_exe_dir(exe_dir)) {
+	case ExeLayout::Installed:
+		/* <prefix>/libexec/cinder -> <prefix>/share/cinder/ui */
+		out.push_back(join_rel(exe_dir, "../../share/cinder/ui"));
+		break;
+	case ExeLayout::InTreeBuild:
+		/* <repo>/build -> <repo>/build/share/cinder/ui */
+		out.push_back(join_rel(exe_dir, "share/cinder/ui"));
+		break;
+	case ExeLayout::InTreeBuildSubdir:
+		/* <repo>/build/asan -> <repo>/build/share/cinder/ui */
+		out.push_back(join_rel(exe_dir, "../share/cinder/ui"));
+		break;
+	case ExeLayout::Other:
+		/* Handles <prefix>/bin/cinder -> <prefix>/share/cinder/ui and relocated builds */
+		out.push_back(join_rel(exe_dir, "../share/cinder/ui"));
+		out.push_back(join_rel(exe_dir, "share/cinder/ui"));
+		break;
+	}
+	return out;
+}
+
 /* Canonical external macnv SDK prefix candidates (never derived from cwd). */
 inline std::vector<std::string> macnv_prefix_candidates(const std::string &env_macnv_home,
 							const std::string &env_home)

@@ -3309,6 +3309,25 @@ void test_replicated_latent_moe_expert_split_and_sym_layer_cap()
 	            "tight-budget fallback, and tie rounding\n");
 }
 
+void test_host_uma_stats_probe()
+{
+#if defined(__APPLE__)
+	HostUmaStats uma;
+	assert(probe_host_uma_stats(uma));
+	assert(uma.total_bytes > 0u);
+	assert(uma.used_bytes > 0u && uma.used_bytes <= uma.total_bytes);
+	assert(uma.metal_wired_limit_bytes > 0u && uma.metal_wired_limit_bytes <= uma.total_bytes);
+
+	/* Tight loop exercises mach_host_self() / mach_port_deallocate() discipline. */
+	for (int i = 0; i < 200; ++i) {
+		HostUmaStats iter;
+		assert(probe_host_uma_stats(iter));
+		assert(iter.total_bytes == uma.total_bytes);
+	}
+	std::printf("  [PASS] host UMA memory telemetry probe (200 iterations clean)\n");
+#endif
+}
+
 } /* namespace */
 
 int main()
@@ -3334,6 +3353,7 @@ int main()
 	test_spec_verify_rows_matmul_path_and_tight_split_cache_auto_ctx();
 	test_routed_expert_suffixes_and_token_embd_layer_split();
 	test_replicated_latent_moe_expert_split_and_sym_layer_cap();
+	test_host_uma_stats_probe();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }
