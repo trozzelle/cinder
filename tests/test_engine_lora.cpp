@@ -261,6 +261,44 @@ void test_spec_parsing_and_fused_binding()
 	              res.out_dim == 128u,
 	      "fused gate_up Up offset == d_ff");
 
+	cfg.ssm_qkv_dim = 96u;
+	cfg.ssm_inner_dim = 48u;
+	LoraTensor t_lin_qkv{};
+	t_lin_qkv.key = {3, LoraTarget::AttnQkv};
+	t_lin_qkv.in_dim = 64u;
+	t_lin_qkv.out_dim = 96u;
+	t_lin_qkv.rank = 4u;
+	CHECK(resolve_lora_target_for_model(t_lin_qkv, cfg, false, false, res, &err, true),
+	      "resolve split LinearAttention AttnQkv into fused attn_qkvz");
+	CHECK(res.base_key == (LoraSlotKey{3, LoraTarget::AttnQkv}) && res.out_offset == 0u &&
+	              res.out_dim == 96u,
+	      "fused attn_qkvz AttnQkv offset == 0");
+
+	LoraTensor t_lin_gate{};
+	t_lin_gate.key = {3, LoraTarget::AttnGate};
+	t_lin_gate.in_dim = 64u;
+	t_lin_gate.out_dim = 48u;
+	t_lin_gate.rank = 4u;
+	CHECK(resolve_lora_target_for_model(t_lin_gate, cfg, false, false, res, &err, true),
+	      "resolve split LinearAttention AttnGate into fused attn_qkvz");
+	CHECK(res.base_key == (LoraSlotKey{3, LoraTarget::AttnQkv}) && res.out_offset == 96u &&
+	              res.out_dim == 48u,
+	      "fused attn_qkvz AttnGate offset == ssm_qkv_dim");
+
+	LoraTensor t_bad_qkv = t_lin_qkv;
+	t_bad_qkv.out_dim = 64u;
+	err.clear();
+	CHECK(!resolve_lora_target_for_model(t_bad_qkv, cfg, false, false, res, &err, true) &&
+	              !err.empty(),
+	      "mismatched AttnQkv out_dim against fused attn_qkvz must fail");
+
+	LoraTensor t_bad_gate = t_lin_gate;
+	t_bad_gate.out_dim = 32u;
+	err.clear();
+	CHECK(!resolve_lora_target_for_model(t_bad_gate, cfg, false, false, res, &err, true) &&
+	              !err.empty(),
+	      "mismatched AttnGate out_dim against fused attn_qkvz must fail");
+
 	std::printf("[PASS] lora_spec_parsing_and_fused_binding\n");
 }
 

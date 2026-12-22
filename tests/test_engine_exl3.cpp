@@ -18,6 +18,7 @@
  */
 #include "backend.h"
 #include "ggml_dequant.h"
+#include "lora.h"
 #include "model_store.h"
 #include "quant_exl3.h"
 #include "quant_format.h"
@@ -1978,8 +1979,80 @@ void test_exl3_cpu_e2e_fused_pairs_parity()
 	CHECK(argmax_f32(logits_exl3) == argmax_f32(logits_ref),
 	      "fused-pairs EXL3 decode argmax must match F32 reference");
 
+	/* LoRA parity on layer 1 fused attn_qkvz (EXL3) vs split attn_qkv + attn_gate (F32). */
+	{
+		const std::vector<float> base_decode_exl3 = logits_exl3;
+		auto make_lt = [&](const std::string &canon, uint32_t out_d) {
+			LoraTensor lt{};
+			lt.key = lora_slot_key_from_canonical(canon);
+			lt.canonical_name = canon;
+			lt.in_dim = D;
+			lt.out_dim = out_d;
+			lt.rank = 4u;
+			lt.base_scale = 2.0f;
+			std::uniform_real_distribution<float> ldist(-0.35f, 0.35f);
+			lt.a_f16.resize(static_cast<size_t>(lt.rank) * D);
+			lt.b_f16.resize(static_cast<size_t>(out_d) * lt.rank);
+			for (uint16_t &h : lt.a_f16)
+				h = f32_to_f16(ldist(rng));
+			for (uint16_t &h : lt.b_f16)
+				h = f32_to_f16(ldist(rng));
+			return lt;
+		};
+		LoraAdapter ad;
+		ad.name = "fused_qkvz_lora";
+		ad.tensors.push_back(make_lt("blk.1.attn_qkv.weight", SSM_QKV));
+		ad.tensors.push_back(make_lt("blk.1.attn_gate.weight", SSM_INNER));
+
+		std::string lerr;
+		CHECK(cpu_exl3->lora_capability()->load_lora_adapter(1u, ad, &lerr) == 0,
+		      lerr.c_str());
+		CHECK(cpu_ref->lora_capability()->load_lora_adapter(1u, ad, &lerr) == 0,
+		      lerr.c_str());
+		const ActiveLoraBinding bind{1u, 1.0f};
+		CHECK(cpu_exl3->lora_capability()->set_active_loras(&bind, 1u) == 0 &&
+		              cpu_ref->lora_capability()->set_active_loras(&bind, 1u) == 0,
+		      "activate AttnQkv + AttnGate LoRA on fused attn_qkvz and split F32");
+
+		CHECK(cpu_exl3->alloc_state_paged(kv_cfg) == 0 &&
+		              cpu_ref->alloc_state_paged(kv_cfg) == 0,
+		      "reset paged state for LoRA fused-qkvz parity");
+		CHECK(cpu_exl3->embed_tokens(prefill_toks, 12u) == 0 &&
+		              cpu_exl3->run_layer_range(0u, 2u, 0u, 12u) == 0 &&
+		              cpu_exl3->final_norm_and_lm_head(12u, true, logits_exl3.data()) == 0,
+		      "cpu_exl3 LoRA prefill");
+		CHECK(cpu_ref->embed_tokens(prefill_toks, 12u) == 0 &&
+		              cpu_ref->run_layer_range(0u, 2u, 0u, 12u) == 0 &&
+		              cpu_ref->final_norm_and_lm_head(12u, true, logits_ref.data()) == 0,
+		      "cpu_ref LoRA prefill");
+		CHECK(cpu_exl3->embed_tokens(&dec_tok, 1u) == 0 &&
+		              cpu_exl3->run_layer_range(0u, 2u, 12u, 1u) == 0 &&
+		              cpu_exl3->final_norm_and_lm_head(1u, true, logits_exl3.data()) == 0,
+		      "cpu_exl3 LoRA decode");
+		CHECK(cpu_ref->embed_tokens(&dec_tok, 1u) == 0 &&
+		              cpu_ref->run_layer_range(0u, 2u, 12u, 1u) == 0 &&
+		              cpu_ref->final_norm_and_lm_head(1u, true, logits_ref.data()) == 0,
+		      "cpu_ref LoRA decode");
+
+		float lora_diff = 0.0f;
+		float lora_shift = 0.0f;
+		for (uint32_t i = 0u; i < V; i++) {
+			CHECK(std::isfinite(logits_exl3[i]) && std::isfinite(logits_ref[i]),
+			      "LoRA fused-qkvz logits must be finite");
+			lora_diff = std::max(lora_diff, std::fabs(logits_exl3[i] - logits_ref[i]));
+			lora_shift = std::max(lora_shift,
+			                      std::fabs(logits_exl3[i] - base_decode_exl3[i]));
+		}
+		CHECK(lora_shift > 1e-3f,
+		      "AttnQkv + AttnGate LoRA on fused attn_qkvz must shift logits");
+		CHECK(lora_diff < 1e-3f,
+		      "fused EXL3 attn_qkvz LoRA logits must match split F32 LoRA reference");
+		CHECK(argmax_f32(logits_exl3) == argmax_f32(logits_ref),
+		      "fused EXL3 attn_qkvz LoRA argmax must match F32 reference");
+	}
+
 	std::printf("[PASS] exl3_cpu_e2e_fused_pairs_parity (qsa.idx_qk + shared_gate_up + qkvz + "
-	            "ba: prefill=%.3e, decode=%.3e)\n",
+	            "ba + qkvz-LoRA: prefill=%.3e, decode=%.3e)\n",
 	            max_prefill_diff, max_decode_diff);
 }
 

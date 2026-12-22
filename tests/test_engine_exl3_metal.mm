@@ -25,6 +25,7 @@
 #include "backend.h"
 #include "ggml_dequant.h"
 #include "kernels/metal_params.h"
+#include "lora.h"
 #include "metal_quant_ops.h"
 #include "metal_quant_exl3.h"
 #include "model_config.h"
@@ -1676,8 +1677,79 @@ void test_e2e_fused_pairs(bool have_mpp)
 				      "Metal fused-pair EXL3 argmax must match CPU");
 		}
 	}
-	std::printf("[PASS] exl3_metal_e2e_fused_pairs (qsa.idx_qk + shared_gate_up + qkvz + ba, "
-	            "Scalar/Wmma/%sAuto, worst max_abs=%.3e)\n",
+	/* LoRA parity on layer 1 fused attn_qkvz (AttnQkv + AttnGate): Metal vs CPU oracle. */
+	{
+		auto make_lt = [&](const std::string &canon, uint32_t out_d) {
+			LoraTensor lt{};
+			lt.key = lora_slot_key_from_canonical(canon);
+			lt.canonical_name = canon;
+			lt.in_dim = D;
+			lt.out_dim = out_d;
+			lt.rank = 4u;
+			lt.base_scale = 2.0f;
+			std::uniform_real_distribution<float> ldist(-0.35f, 0.35f);
+			lt.a_f16.resize(static_cast<size_t>(lt.rank) * D);
+			lt.b_f16.resize(static_cast<size_t>(out_d) * lt.rank);
+			for (uint16_t &h : lt.a_f16)
+				h = f32_to_f16(ldist(rng));
+			for (uint16_t &h : lt.b_f16)
+				h = f32_to_f16(ldist(rng));
+			return lt;
+		};
+		LoraAdapter ad;
+		ad.name = "metal_fused_qkvz_lora";
+		ad.tensors.push_back(make_lt("blk.1.attn_qkv.weight", SSM_QKV));
+		ad.tensors.push_back(make_lt("blk.1.attn_gate.weight", SSM_INNER));
+
+		auto run_paged_lora = [&](ComputeBackend &be, E2eResult &out) -> bool {
+			out.prefill.assign(V, 0.0f);
+			out.decode.assign(V, 0.0f);
+			std::string lerr;
+			const ActiveLoraBinding bind{1u, 1.0f};
+			const uint32_t n = static_cast<uint32_t>(prefill.size());
+			return be.load_model(*store, cfg, 0u, 2u, true, true) == 0 &&
+			       be.alloc_state_paged(kv_cfg) == 0 &&
+			       be.lora_capability()->load_lora_adapter(1u, ad, &lerr) == 0 &&
+			       be.lora_capability()->set_active_loras(&bind, 1u) == 0 &&
+			       be.embed_tokens(prefill.data(), n) == 0 &&
+			       be.run_layer_range(0u, 2u, 0u, n) == 0 &&
+			       be.final_norm_and_lm_head(n, true, out.prefill.data()) == 0 &&
+			       be.embed_tokens(&dec_tok, 1u) == 0 &&
+			       be.run_layer_range(0u, 2u, n, 1u) == 0 &&
+			       be.final_norm_and_lm_head(1u, true, out.decode.data()) == 0;
+		};
+
+		E2eResult cpu_lora, gpu_lora;
+		auto cpu_be = create_cpu_backend();
+		auto mtl_be = create_metal_backend(nullptr);
+		CHECK(cpu_be != nullptr && mtl_be != nullptr, "create backends for LoRA parity");
+		CHECK(run_paged_lora(*cpu_be, cpu_lora), "CPU fused-qkvz LoRA forward");
+		CHECK(run_paged_lora(*mtl_be, gpu_lora), "Metal fused-qkvz LoRA forward");
+
+		float lora_shift = 0.0f;
+		for (int phase = 0; phase < 2; phase++) {
+			const std::vector<float> &c =
+				(phase == 0) ? cpu_lora.prefill : cpu_lora.decode;
+			const std::vector<float> &g =
+				(phase == 0) ? gpu_lora.prefill : gpu_lora.decode;
+			const std::vector<float> &b = (phase == 0) ? cpu.prefill : cpu.decode;
+			float max_diff = 0.0f;
+			for (uint32_t i = 0u; i < V; i++) {
+				CHECK(std::isfinite(c[i]) && std::isfinite(g[i]),
+				      "Metal fused-qkvz LoRA logits must be finite");
+				max_diff = std::max(max_diff, std::fabs(c[i] - g[i]));
+				lora_shift = std::max(lora_shift, std::fabs(g[i] - b[i]));
+			}
+			worst = std::max(worst, static_cast<double>(max_diff));
+			CHECK(max_diff < 5e-2f,
+			      "Metal fused-qkvz LoRA logits must match CPU oracle");
+		}
+		CHECK(lora_shift > 1e-3f,
+		      "Metal fused-qkvz LoRA must measurably shift output logits");
+	}
+
+	std::printf("[PASS] exl3_metal_e2e_fused_pairs (qsa.idx_qk + shared_gate_up + qkvz + ba "
+	            "+ qkvz-LoRA, Scalar/Wmma/%sAuto, worst max_abs=%.3e)\n",
 	            have_mpp ? "Mpp/" : "", worst);
 }
 

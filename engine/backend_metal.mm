@@ -2861,6 +2861,7 @@ public:
 
 				bool fused_qkv = false;
 				bool fused_gu = false;
+				bool fused_qkvz = false;
 				bool split_qkv = false;
 				if (t.key.layer_idx >= 0) {
 					const size_t local_idx =
@@ -2870,12 +2871,13 @@ public:
 					const MetalLayerWeights &lw = layers_[local_idx];
 					fused_qkv = lw.has_fused_qkv && lw.attn_qkv_full.valid();
 					fused_gu = lw.has_ffn_gate_up && lw.ffn_gate_up.valid();
+					fused_qkvz = lw.has_fused_qkvz && lw.attn_qkvz.valid();
 					split_qkv = lw.split_fused_qkv;
 				}
 
 				ResolvedLoraTarget resolved{};
 				if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu,
-				                                   resolved, err))
+				                                   resolved, err, fused_qkvz))
 					return -EINVAL;
 
 				if (t.key.target == LoraTarget::AttnQkv && split_qkv) {
@@ -6897,7 +6899,10 @@ private:
 		case LoraTarget::AttnQkv:
 			if (lw.has_fused_qkv && lw.attn_qkv_full.valid())
 				return &lw.attn_qkv_full;
+			if (lw.has_fused_qkvz && lw.attn_qkvz.valid())
+				return &lw.attn_qkvz;
 			return lw.attn_qkv.valid() ? &lw.attn_qkv : nullptr;
+
 		case LoraTarget::AttnGate:
 			return lw.attn_gate.valid() ? &lw.attn_gate : nullptr;
 		case LoraTarget::AttnQA:

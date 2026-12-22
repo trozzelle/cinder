@@ -779,7 +779,8 @@ const LoraTensor *LoraAdapter::find_tensor(LoraSlotKey key) const
 
 bool resolve_lora_target_for_model(const LoraTensor &t, const ModelConfig &cfg,
                                    bool layer_has_fused_qkv, bool layer_has_fused_gate_up,
-                                   ResolvedLoraTarget &out, std::string *err)
+                                   ResolvedLoraTarget &out, std::string *err,
+                                   bool layer_has_fused_qkvz)
 {
 	out = ResolvedLoraTarget{};
 	if (!t.key.valid()) {
@@ -820,8 +821,33 @@ bool resolve_lora_target_for_model(const LoraTensor &t, const ModelConfig &cfg,
 		return true;
 	}
 
+	if (layer_has_fused_qkvz &&
+	    (t.key.target == LoraTarget::AttnQkv || t.key.target == LoraTarget::AttnGate)) {
+		const uint32_t qkv_dim = cfg.ssm_qkv_dim;
+		const uint32_t inner_dim = cfg.ssm_inner_dim;
+		out.base_key = LoraSlotKey{t.key.layer_idx, LoraTarget::AttnQkv};
+		if (t.key.target == LoraTarget::AttnQkv) {
+			if (t.out_dim != qkv_dim) {
+				set_err(err,
+				        "LoRA attn_qkv out_dim mismatch against fused attn_qkvz");
+				return false;
+			}
+			out.out_offset = 0u;
+		} else {
+			if (t.out_dim != inner_dim) {
+				set_err(err,
+				        "LoRA attn_gate out_dim mismatch against fused attn_qkvz");
+				return false;
+			}
+			out.out_offset = qkv_dim;
+		}
+		out.out_dim = t.out_dim;
+		return true;
+	}
+
 	if (layer_has_fused_gate_up &&
 	    (t.key.target == LoraTarget::FfnGate || t.key.target == LoraTarget::FfnUp)) {
+
 		const uint32_t d_ff = cfg.d_ff;
 		if (t.out_dim != d_ff) {
 			set_err(err,

@@ -4575,16 +4575,18 @@ private:
 
 			bool fused_qkv = false;
 			bool fused_gu = false;
+			bool fused_qkvz = false;
 			if (t.key.layer_idx >= 0) {
 				const CpuLayerWeights &lw =
 					layers_[static_cast<size_t>(t.key.layer_idx) -
 				                layer_start_];
 				fused_qkv = lw.attn_qkv_full.ndims >= 2u;
 				fused_gu = lw.ffn_gate_up.ndims >= 2u;
+				fused_qkvz = lw.has_fused_qkvz && lw.attn_qkvz.ndims >= 2u;
 			}
 			ResolvedLoraTarget resolved{};
 			if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu, resolved,
-			                                   err))
+			                                   err, fused_qkvz))
 				return -EINVAL;
 
 			const TensorView *base = find_loaded_base_weight(resolved.base_key);
@@ -4686,7 +4688,10 @@ private:
 		case LoraTarget::AttnQkv:
 			if (lw.attn_qkv_full.ndims >= 2u)
 				return &lw.attn_qkv_full;
+			if (lw.has_fused_qkvz && lw.attn_qkvz.ndims >= 2u)
+				return &lw.attn_qkvz;
 			return lw.attn_qkv.ndims >= 2u ? &lw.attn_qkv : nullptr;
+
 		case LoraTarget::AttnGate:
 			return lw.attn_gate.ndims >= 2u ? &lw.attn_gate : nullptr;
 		case LoraTarget::AttnQA:
