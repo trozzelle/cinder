@@ -932,6 +932,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		                                &exp_layer)) {
 			continue;
 		}
+		if (sf_is_ple_metadata_canonical(canon))
+			continue;
 		if (cfg.arch == ArchKind::Llama4 && cfg.n_experts > 0u &&
 		    kv.second.shape.size() == 3u && kv.second.shape[0] == cfg.n_experts) {
 			const uint64_t r1 = kv.second.shape[1];

@@ -534,6 +534,8 @@ int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
 						 &exp_idx, &exp_kind, &exp_layer)) {
 			continue;
 		}
+		if (sf_is_ple_metadata_canonical(canon))
+			continue;
 		if (exp_idx >= 0) {
 			set_err(err, "unquantized per-expert tensor '" + raw_name +
 				     "' is not supported in an EXL3 checkpoint");

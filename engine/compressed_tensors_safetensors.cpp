@@ -1156,6 +1156,8 @@ int CompressedTensorsSafetensorsStore::build_canonical_recipes(std::string *err)
 						 canon, &exp_idx, &exp_kind, &exp_layer)) {
 			continue;
 		}
+		if (sf_is_ple_metadata_canonical(canon))
+			continue;
 
 		const SafetensorsRawTensor &rt = raw_tensors.at(raw_name);
 		Recipe rec;
