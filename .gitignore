@@ -9,3 +9,6 @@ third_party/
 __pycache__/
 *.pyc
 tui/target/
+web/node_modules/
+web/dist/
+web/test-results/
