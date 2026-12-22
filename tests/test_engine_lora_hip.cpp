@@ -100,6 +100,7 @@ void register_signatures()
 {
 	g_mock.set_signature("lora_project_a_f16", "pppuiu");
 	g_mock.set_signature("lora_project_b_add_f16", "pppuuuuuf");
+	g_mock.set_signature("split_pair_rows", "pppuuu");
 }
 
 int count_launches_in_log(const mock_hip_launch_record *log, int count, const char *name)
@@ -1175,6 +1176,183 @@ void test_embed_only_shard_lora_noop(const std::string &mock_path, const std::st
 	std::printf("  [PASS] mock-HIP embed-only pipeline shard LoRA zero-target no-op\n");
 }
 
+struct TempDirHip {
+	std::filesystem::path path;
+	TempDirHip()
+	{
+		char tmpl[] = "/tmp/cinder_lora_hip_dir_XXXXXX";
+		char *d = ::mkdtemp(tmpl);
+		if (d)
+			path = d;
+	}
+	~TempDirHip()
+	{
+		if (!path.empty()) {
+			std::error_code ec;
+			std::filesystem::remove_all(path, ec);
+		}
+	}
+};
+
+struct RawSfEntry {
+	std::string name;
+	std::string dtype;
+	std::vector<uint64_t> shape;
+	std::vector<uint8_t> bytes;
+};
+
+void write_simple_safetensors(const std::filesystem::path &dst,
+                              const std::vector<RawSfEntry> &entries)
+{
+	std::string hdr = "{";
+	uint64_t off = 0u;
+	for (size_t i = 0u; i < entries.size(); i++) {
+		const RawSfEntry &e = entries[i];
+		if (i > 0u)
+			hdr += ",";
+		hdr += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+		for (size_t d = 0u; d < e.shape.size(); d++) {
+			if (d > 0u)
+				hdr += ",";
+			hdr += std::to_string(e.shape[d]);
+		}
+		const uint64_t end = off + static_cast<uint64_t>(e.bytes.size());
+		hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) +
+		       "]}";
+		off = end;
+	}
+	hdr += "}";
+	while ((hdr.size() & 7u) != 0u)
+		hdr.push_back(' ');
+
+	std::ofstream ofs(dst, std::ios::binary);
+	const uint64_t hdr_len = static_cast<uint64_t>(hdr.size());
+	ofs.write(reinterpret_cast<const char *>(&hdr_len), 8);
+	ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+	for (const RawSfEntry &e : entries) {
+		if (!e.bytes.empty()) {
+			ofs.write(reinterpret_cast<const char *>(e.bytes.data()),
+			          static_cast<std::streamsize>(e.bytes.size()));
+		}
+	}
+}
+
+void test_fused_qkvz_exl3_lora_dispatch(const std::string &mock_path, const std::string &hsaco_path)
+{
+	reset_mock();
+	const uint32_t V = 32u, D = 128u, DFF = 128u;
+	const uint32_t SSM_KH = 2u, SSM_KD = 64u, SSM_VH = 64u, SSM_VD = 4u;
+	const uint32_t SSM_INNER = SSM_VH * SSM_VD;                /* 256 */
+	const uint32_t SSM_QKV = 2u * SSM_KH * SSM_KD + SSM_INNER; /* 512 */
+	const uint32_t QKVZ_R = SSM_QKV + SSM_INNER;               /* 768 */
+
+	TempDirHip td;
+	CHECK(!td.path.empty());
+	{
+		std::ofstream ofs(td.path / "config.json");
+		ofs << R"({"model_type":"qwen3_5_text","vocab_size":32,"num_hidden_layers":1,"hidden_size":128,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":32,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":true,"linear_num_key_heads":2,"linear_key_head_dim":64,"linear_num_value_heads":64,"linear_value_head_dim":4,"linear_conv_kernel_dim":4,"layer_types":["linear_attention"],"quantization_config":{"quant_method":"exl3","version":1}})";
+	}
+
+	std::vector<RawSfEntry> ts;
+	auto add_bf16 = [&](const std::string &name, const std::vector<uint64_t> &shape) {
+		uint64_t nelem = 1u;
+		for (uint64_t s : shape)
+			nelem *= s;
+		ts.push_back(RawSfEntry{name, "BF16", shape,
+		                        std::vector<uint8_t>(static_cast<size_t>(nelem) * 2u, 0u)});
+	};
+	auto add_f32 = [&](const std::string &name, const std::vector<uint64_t> &shape) {
+		uint64_t nelem = 1u;
+		for (uint64_t s : shape)
+			nelem *= s;
+		ts.push_back(RawSfEntry{name, "F32", shape,
+		                        std::vector<uint8_t>(static_cast<size_t>(nelem) * 4u, 0u)});
+	};
+
+	add_bf16("model.embed_tokens.weight", {V, D});
+	add_bf16("model.norm.weight", {D});
+	const std::string p0 = "model.layers.0.";
+	add_bf16(p0 + "input_layernorm.weight", {D});
+	add_bf16(p0 + "post_attention_layernorm.weight", {D});
+
+	/* Non-row-sliceable EXL3 fused in_proj_qkvz ([K/16=8, R/16=48, 8*8=64] I16, 4 bpw). */
+	ts.push_back(RawSfEntry{p0 + "linear_attn.in_proj_qkvz.trellis",
+	                        "I16",
+	                        {D / 16u, QKVZ_R / 16u, 64u},
+	                        std::vector<uint8_t>((D / 16u) * (QKVZ_R / 16u) * 64u * 2u, 0u)});
+	ts.push_back(RawSfEntry{
+		p0 + "linear_attn.in_proj_qkvz.suh", "F16", {D}, std::vector<uint8_t>(D * 2u, 0u)});
+	ts.push_back(RawSfEntry{p0 + "linear_attn.in_proj_qkvz.svh",
+	                        "F16",
+	                        {QKVZ_R},
+	                        std::vector<uint8_t>(QKVZ_R * 2u, 0u)});
+
+	add_bf16(p0 + "linear_attn.in_proj_a.weight", {SSM_VH, D});
+	add_bf16(p0 + "linear_attn.in_proj_b.weight", {SSM_VH, D});
+	add_bf16(p0 + "linear_attn.out_proj.weight", {D, SSM_INNER});
+	add_f32(p0 + "linear_attn.A_log", {SSM_VH});
+	add_bf16(p0 + "linear_attn.dt_bias", {SSM_VH});
+	add_bf16(p0 + "linear_attn.norm.weight", {SSM_VD});
+	add_bf16(p0 + "linear_attn.conv1d.weight", {SSM_QKV, 1u, 4u});
+	add_bf16(p0 + "mlp.gate_proj.weight", {DFF, D});
+	add_bf16(p0 + "mlp.up_proj.weight", {DFF, D});
+	add_bf16(p0 + "mlp.down_proj.weight", {D, DFF});
+	write_simple_safetensors(td.path / "model.safetensors", ts);
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK_EQ(open_model_store(td.path.string(), store, &err), 0);
+	CHECK(store != nullptr);
+	ModelConfig cfg{};
+	CHECK_EQ(store->parse_model_config(cfg, &err), 0);
+
+	{
+		auto hip = create_hip_backend(mock_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK_EQ(hip->load_model(*store, cfg, 0u, 1u, true, true), 0);
+		CHECK_EQ(hip->alloc_state_paged(KvPoolConfig{16u, 1u, 16u}), 0);
+
+		LoraAdapter ad;
+		ad.name = "hip_fused_qkvz_lora";
+		ad.tensors.push_back(
+			make_lora_tensor("blk.0.attn_qkv.weight", D, SSM_QKV, 4u, 1.5f));
+		ad.tensors.push_back(
+			make_lora_tensor("blk.0.attn_gate.weight", D, SSM_INNER, 4u, 0.75f));
+
+		err.clear();
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(1u, ad, &err), 0);
+		const ActiveLoraBinding bind{1u, 1.0f};
+		CHECK_EQ(hip->lora_capability()->set_active_loras(&bind, 1u), 0);
+
+		clear_logs();
+		const int32_t toks[2] = {1, 2};
+		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
+		CHECK_EQ(hip->run_layer_range(0u, 1u, 0u, 2u), 0);
+
+		CHECK_EQ(count_launches_named("split_pair_rows"), 1);
+		CHECK_EQ(count_launches_named("lora_project_a_f16"), 2);
+		CHECK_EQ(count_launches_named("lora_project_b_add_f16"), 2);
+
+		const mock_hip_launch_record *b0 = find_launch("lora_project_b_add_f16", 0);
+		const mock_hip_launch_record *b1 = find_launch("lora_project_b_add_f16", 1);
+		CHECK(b0 != nullptr && b1 != nullptr);
+		/* Signature: pppuuuuuf -> args[3]=rank, args[4]=out_dim, args[5]=out_stride, args[6]=out_offset */
+		CHECK_EQ(b0->args[4], SSM_QKV);
+		CHECK_EQ(b0->args[5], QKVZ_R);
+		CHECK_EQ(b0->args[6], 0u);
+		CHECK_EQ(b1->args[4], SSM_INNER);
+		CHECK_EQ(b1->args[5], QKVZ_R);
+		CHECK_EQ(b1->args[6], SSM_QKV);
+
+		hip->lora_capability()->unload_lora_adapter(1u);
+	}
+
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->host_malloc_count, st()->host_free_count);
+	CHECK_EQ(st()->free_while_async_pending, 0);
+	std::printf("  [PASS] mock-HIP fused EXL3 attn_qkvz LoRA dispatch (AttnQkv + AttnGate)\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1212,6 +1390,7 @@ int main(int argc, char **argv)
 	test_bidirectional_split_wqkv(mock_path, elf_hsaco.path);
 	test_scratch_growth_oom_rollback_and_graph_safety(mock_path, elf_hsaco.path);
 	test_embed_only_shard_lora_noop(mock_path, elf_hsaco.path);
+	test_fused_qkvz_exl3_lora_dispatch(mock_path, elf_hsaco.path);
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "test_engine_lora_hip: %d FAILED\n", g_failures);

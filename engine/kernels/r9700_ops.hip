@@ -247,6 +247,29 @@ extern "C" __global__ __launch_bounds__(256) void split_qkv_rows(const float *qk
 	}
 }
 
+/* split_pair_rows: split fused [n_tokens, a_dim + b_dim] rows into separate a and b buffers. */
+extern "C" __global__ __launch_bounds__(256) void split_pair_rows(const float *ab,
+								   float       *a,
+								   float       *b,
+								   uint32_t     n_tokens,
+								   uint32_t     a_dim,
+								   uint32_t     b_dim)
+{
+	const uint64_t gid     = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t row_dim = static_cast<uint64_t>(a_dim) + static_cast<uint64_t>(b_dim);
+	const uint64_t total   = static_cast<uint64_t>(n_tokens) * row_dim;
+	if (gid >= total)
+		return;
+	const uint64_t t   = gid / row_dim;
+	const uint64_t col = gid - t * row_dim;
+	const float    val = ab[gid];
+	if (col < a_dim) {
+		a[t * static_cast<uint64_t>(a_dim) + col] = val;
+	} else {
+		b[t * static_cast<uint64_t>(b_dim) + (col - a_dim)] = val;
+	}
+}
+
 __device__ __forceinline__ void rope_apply_pair(float   *vec,
 						uint32_t t,
 						uint32_t h,

@@ -161,6 +161,26 @@ kernel void split_qkv_rows(device const float      *qkv [[buffer(0)]],
 	}
 }
 
+kernel void split_pair_rows(device const float       *ab  [[buffer(0)]],
+			    device float             *a   [[buffer(1)]],
+			    device float             *b   [[buffer(2)]],
+			    constant SplitPairParams &p   [[buffer(3)]],
+			    uint gid                      [[thread_position_in_grid]])
+{
+	const uint row_dim = p.a_dim + p.b_dim;
+	const ulong total  = ulong(p.n_tokens) * ulong(row_dim);
+	if (ulong(gid) >= total)
+		return;
+
+	const uint t = gid / row_dim;
+	const uint c = gid - t * row_dim;
+	if (c < p.a_dim) {
+		a[ulong(t) * ulong(p.a_dim) + ulong(c)] = ab[gid];
+	} else {
+		b[ulong(t) * ulong(p.b_dim) + ulong(c - p.a_dim)] = ab[gid];
+	}
+}
+
 inline void rope_apply_pair(device float       *vec,
 			    uint                t,
 			    uint                h,

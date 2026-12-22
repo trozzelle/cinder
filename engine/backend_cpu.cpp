@@ -185,16 +185,22 @@ struct CpuLayerWeights {
 	std::vector<float> mla_w_uv;        /* [n_heads][v_head][kv_lora], dequantized at load */
 
 	/* QSA indexer weights (when has_qsa) */
-	TensorView         indexer_q_proj; /* [d_model, indexer_n_heads * indexer_head_dim] */
-	TensorView         indexer_k_proj; /* [d_model, indexer_head_dim] */
+	TensorView indexer_q_proj;  /* [d_model, indexer_n_heads * indexer_head_dim] */
+	TensorView indexer_k_proj;  /* [d_model, indexer_head_dim] */
+	TensorView indexer_qk_proj; /* fused fallback for non-row-sliceable formats */
+	bool has_fused_idx_qk = false;
 	std::vector<float> indexer_q_norm; /* [indexer_head_dim] */
 	std::vector<float> indexer_k_norm; /* [indexer_head_dim] */
 
 	/* LinearAttention (Qwen3.5/3.6/3.8 Gated DeltaNet) & Mamba-2 (kind == Mamba2) weights */
 	TensorView         attn_qkv;
 	TensorView         attn_gate;
+	TensorView attn_qkvz; /* fused fallback for non-row-sliceable formats */
+	bool has_fused_qkvz = false;
 	TensorView         ssm_alpha;
 	TensorView         ssm_beta;
+	TensorView ssm_ba; /* fused [beta | alpha] fallback for non-row-sliceable formats */
+	bool has_fused_ba = false;
 	TensorView         ssm_out;
 	std::vector<float> ssm_dt_bias;
 	std::vector<float> ssm_a;
@@ -271,6 +277,8 @@ struct CpuLayerWeights {
 	std::vector<float> ffn_gate_inp_shexp; /* [d_model] */
 	TensorView         ffn_gate_shexp;     /* [d_model, d_ff_shared] */
 	TensorView         ffn_up_shexp;       /* [d_model, d_ff_shared] */
+	TensorView ffn_gate_up_shexp;          /* fused fallback for non-row-sliceable formats */
+	bool has_fused_shexp_gu = false;
 	TensorView         ffn_down_shexp;     /* [d_ff_shared, d_model] */
 	uint32_t           d_ff_shared         = 0u;
 
@@ -4567,16 +4575,18 @@ private:
 
 			bool fused_qkv = false;
 			bool fused_gu = false;
+			bool fused_qkvz = false;
 			if (t.key.layer_idx >= 0) {
 				const CpuLayerWeights &lw =
 					layers_[static_cast<size_t>(t.key.layer_idx) -
 				                layer_start_];
 				fused_qkv = lw.attn_qkv_full.ndims >= 2u;
 				fused_gu = lw.ffn_gate_up.ndims >= 2u;
+				fused_qkvz = lw.has_fused_qkvz && lw.attn_qkvz.ndims >= 2u;
 			}
 			ResolvedLoraTarget resolved{};
 			if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu, resolved,
-			                                   err))
+			                                   err, fused_qkvz))
 				return -EINVAL;
 
 			const TensorView *base = find_loaded_base_weight(resolved.base_key);
@@ -4678,7 +4688,10 @@ private:
 		case LoraTarget::AttnQkv:
 			if (lw.attn_qkv_full.ndims >= 2u)
 				return &lw.attn_qkv_full;
+			if (lw.has_fused_qkvz && lw.attn_qkvz.ndims >= 2u)
+				return &lw.attn_qkvz;
 			return lw.attn_qkv.ndims >= 2u ? &lw.attn_qkv : nullptr;
+
 		case LoraTarget::AttnGate:
 			return lw.attn_gate.ndims >= 2u ? &lw.attn_gate : nullptr;
 		case LoraTarget::AttnQA:
@@ -4719,6 +4732,25 @@ private:
 				if (eff == 0.0f || !ct.base_weight)
 					continue;
 				active_lora_by_weight_[ct.base_weight].push_back({&ct, eff});
+			}
+		}
+	}
+
+	void matmul_split_pair(const float *x, uint32_t n_tokens, const TensorView &w,
+	                       uint32_t a_dim, uint32_t b_dim, float *out_a, float *out_b) const
+	{
+		const size_t row_dim = static_cast<size_t>(a_dim) + static_cast<size_t>(b_dim);
+		std::vector<float> tmp(static_cast<size_t>(n_tokens) * row_dim);
+		matmul(x, n_tokens, w, nullptr, tmp.data());
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *src = tmp.data() + static_cast<size_t>(t) * row_dim;
+			if (a_dim > 0u) {
+				std::memcpy(out_a + static_cast<size_t>(t) * a_dim, src,
+				            static_cast<size_t>(a_dim) * sizeof(float));
+			}
+			if (b_dim > 0u) {
+				std::memcpy(out_b + static_cast<size_t>(t) * b_dim, src + a_dim,
+				            static_cast<size_t>(b_dim) * sizeof(float));
 			}
 		}
 	}
@@ -5242,6 +5274,16 @@ private:
 					return -EIO;
 				lw.ffn_gate_shexp = slice_matrix_rows(*sgu, 0u, m.d_ff_shared);
 				lw.ffn_up_shexp   = slice_matrix_rows(*sgu, m.d_ff_shared, m.d_ff_shared);
+				if (lw.ffn_gate_shexp.ndims == 0u || lw.ffn_up_shexp.ndims == 0u) {
+					if (sgu->ndims < 2u ||
+					    sgu->dims[1] !=
+					            2ull * static_cast<uint64_t>(m.d_ff_shared))
+						return -EINVAL;
+					lw.ffn_gate_shexp = TensorView{};
+					lw.ffn_up_shexp = TensorView{};
+					lw.ffn_gate_up_shexp = *sgu;
+					lw.has_fused_shexp_gu = true;
+				}
 			} else {
 				const TensorView *sg = materialize_view(store, m.shared_gate);
 				const TensorView *su = materialize_view(store, m.shared_up);
@@ -5428,8 +5470,17 @@ private:
 								   cfg_.indexer_head_dim;
 					lw.indexer_q_proj = slice_matrix_rows(*iqk, 0u, idx_q_out);
 					lw.indexer_k_proj = slice_matrix_rows(*iqk, idx_q_out, cfg_.indexer_head_dim);
-					if (lw.indexer_q_proj.ndims == 0u || lw.indexer_k_proj.ndims == 0u)
-						return -EINVAL;
+					if (lw.indexer_q_proj.ndims == 0u ||
+					    lw.indexer_k_proj.ndims == 0u) {
+						if (iqk->ndims < 2u ||
+						    iqk->dims[1] !=
+						            idx_q_out + cfg_.indexer_head_dim)
+							return -EINVAL;
+						lw.indexer_q_proj = TensorView{};
+						lw.indexer_k_proj = TensorView{};
+						lw.indexer_qk_proj = *iqk;
+						lw.has_fused_idx_qk = true;
+					}
 				} else {
 					const TensorView *iq = materialize_view(store, m.full_attn.qsa.idx_q);
 					const TensorView *ik = materialize_view(store, m.full_attn.qsa.idx_k);
@@ -5506,6 +5557,17 @@ private:
 					return -EIO;
 				lw.attn_qkv  = slice_matrix_rows(*qkvz, 0u, cfg_.ssm_qkv_dim);
 				lw.attn_gate = slice_matrix_rows(*qkvz, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim);
+				if (lw.attn_qkv.ndims == 0u || lw.attn_gate.ndims == 0u) {
+					if (qkvz->ndims < 2u ||
+					    qkvz->dims[1] !=
+					            static_cast<uint64_t>(cfg_.ssm_qkv_dim) +
+					                    cfg_.ssm_inner_dim)
+						return -EINVAL;
+					lw.attn_qkv = TensorView{};
+					lw.attn_gate = TensorView{};
+					lw.attn_qkvz = *qkvz;
+					lw.has_fused_qkvz = true;
+				}
 			} else {
 				const TensorView *qkv  = materialize_view(store, m.linear_attn.qkv);
 				const TensorView *gate = materialize_view(store, m.linear_attn.gate);
@@ -5521,6 +5583,16 @@ private:
 					return -EIO;
 				lw.ssm_beta  = slice_matrix_rows(*ba, 0u, cfg_.ssm_val_heads);
 				lw.ssm_alpha = slice_matrix_rows(*ba, cfg_.ssm_val_heads, cfg_.ssm_val_heads);
+				if (lw.ssm_beta.ndims == 0u || lw.ssm_alpha.ndims == 0u) {
+					if (ba->ndims < 2u ||
+					    ba->dims[1] != 2ull * static_cast<uint64_t>(
+									  cfg_.ssm_val_heads))
+						return -EINVAL;
+					lw.ssm_beta = TensorView{};
+					lw.ssm_alpha = TensorView{};
+					lw.ssm_ba = *ba;
+					lw.has_fused_ba = true;
+				}
 			} else {
 				const TensorView *alpha = materialize_view(store, m.linear_attn.alpha);
 				const TensorView *beta  = materialize_view(store, m.linear_attn.beta);
@@ -6867,13 +6939,19 @@ private:
 							  : idx_hd;
 
 			std::vector<float> k_idx_raw(static_cast<size_t>(n_tokens) * idx_hd);
-			matmul(x_norm, n_tokens, lw.indexer_k_proj, nullptr, k_idx_raw.data());
+			q_idx.resize(static_cast<size_t>(n_tokens) * idx_nh * idx_hd);
+			if (lw.has_fused_idx_qk) {
+				matmul_split_pair(x_norm, n_tokens, lw.indexer_qk_proj,
+				                  idx_nh * idx_hd, idx_hd, q_idx.data(),
+				                  k_idx_raw.data());
+			} else {
+				matmul(x_norm, n_tokens, lw.indexer_k_proj, nullptr,
+				       k_idx_raw.data());
+				matmul(x_norm, n_tokens, lw.indexer_q_proj, nullptr, q_idx.data());
+			}
 			std::memcpy(st.idx_k_raw.data() + static_cast<size_t>(pos) * idx_hd,
 				    k_idx_raw.data(), k_idx_raw.size() * sizeof(float));
 			update_qsa_kpool(lw, st, pos, n_tokens);
-
-			q_idx.resize(static_cast<size_t>(n_tokens) * idx_nh * idx_hd);
-			matmul(x_norm, n_tokens, lw.indexer_q_proj, nullptr, q_idx.data());
 			for (uint32_t t = 0; t < n_tokens; t++) {
 				for (uint32_t ih = 0; ih < idx_nh; ih++) {
 					float *qi = q_idx.data() +
@@ -7146,13 +7224,19 @@ private:
 							  : idx_hd;
 
 			std::vector<float> k_idx_raw(static_cast<size_t>(n_tokens) * idx_hd);
-			matmul(x_norm, n_tokens, lw.indexer_k_proj, nullptr, k_idx_raw.data());
+			q_idx.resize(static_cast<size_t>(n_tokens) * idx_nh * idx_hd);
+			if (lw.has_fused_idx_qk) {
+				matmul_split_pair(x_norm, n_tokens, lw.indexer_qk_proj,
+				                  idx_nh * idx_hd, idx_hd, q_idx.data(),
+				                  k_idx_raw.data());
+			} else {
+				matmul(x_norm, n_tokens, lw.indexer_k_proj, nullptr,
+				       k_idx_raw.data());
+				matmul(x_norm, n_tokens, lw.indexer_q_proj, nullptr, q_idx.data());
+			}
 			std::memcpy(st.idx_k_raw.data() + static_cast<size_t>(pos) * idx_hd,
 				    k_idx_raw.data(), k_idx_raw.size() * sizeof(float));
 			update_qsa_kpool(lw, st, pos, n_tokens);
-
-			q_idx.resize(static_cast<size_t>(n_tokens) * idx_nh * idx_hd);
-			matmul(x_norm, n_tokens, lw.indexer_q_proj, nullptr, q_idx.data());
 			for (uint32_t t = 0; t < n_tokens; t++) {
 				for (uint32_t ih = 0; ih < idx_nh; ih++) {
 					float *qi = q_idx.data() +
@@ -7318,10 +7402,20 @@ private:
 		std::vector<float> a_all(static_cast<size_t>(n_tokens) * v_heads);
 		std::vector<float> b_all(static_cast<size_t>(n_tokens) * v_heads);
 
-		matmul(x_norm, n_tokens, lw.attn_qkv,  nullptr, qkv_all.data());
-		matmul(x_norm, n_tokens, lw.attn_gate, nullptr, z_all.data());
-		matmul(x_norm, n_tokens, lw.ssm_alpha, nullptr, a_all.data());
-		matmul(x_norm, n_tokens, lw.ssm_beta,  nullptr, b_all.data());
+		if (lw.has_fused_qkvz) {
+			matmul_split_pair(x_norm, n_tokens, lw.attn_qkvz, qkv_dim, inner_dim,
+			                  qkv_all.data(), z_all.data());
+		} else {
+			matmul(x_norm, n_tokens, lw.attn_qkv, nullptr, qkv_all.data());
+			matmul(x_norm, n_tokens, lw.attn_gate, nullptr, z_all.data());
+		}
+		if (lw.has_fused_ba) {
+			matmul_split_pair(x_norm, n_tokens, lw.ssm_ba, v_heads, v_heads,
+			                  b_all.data(), a_all.data());
+		} else {
+			matmul(x_norm, n_tokens, lw.ssm_alpha, nullptr, a_all.data());
+			matmul(x_norm, n_tokens, lw.ssm_beta, nullptr, b_all.data());
+		}
 
 		std::vector<float> qkv_conv(qkv_dim);
 		std::vector<float> delta(v_dim);
@@ -8175,8 +8269,13 @@ private:
 			}
 		} else {
 			std::vector<float> su(n_ff);
-			matmul(x_norm, n_tokens, lw.ffn_gate_shexp, nullptr, sg.data());
-			matmul(x_norm, n_tokens, lw.ffn_up_shexp, nullptr, su.data());
+			if (lw.has_fused_shexp_gu) {
+				matmul_split_pair(x_norm, n_tokens, lw.ffn_gate_up_shexp, d_ff_sh,
+				                  d_ff_sh, sg.data(), su.data());
+			} else {
+				matmul(x_norm, n_tokens, lw.ffn_gate_shexp, nullptr, sg.data());
+				matmul(x_norm, n_tokens, lw.ffn_up_shexp, nullptr, su.data());
+			}
 			for (size_t i = 0; i < n_ff; i++)
 				sg[i] = (cfg_.swiglu_limit > 0.0f)
 				                ? mla_swiglu(sg[i], su[i], cfg_.swiglu_limit)

@@ -137,9 +137,10 @@ struct ActiveLoraBinding {
 
 /*
  * Mapping from a LoRA tensor onto the base projection tensor loaded by a backend.
- * When a base model uses fused attn_qkv (Phi-3/4, ModernBERT) or fused ffn_gate_up,
- * split adapter tensors (AttnQ/AttnK/AttnV or FfnGate/FfnUp) accumulate into the
- * corresponding [out_offset, out_offset + out_dim) slice of the fused output.
+ * When a base model uses fused attn_qkv (Phi-3/4, ModernBERT), fused ffn_gate_up, or
+ * fused LinearAttention attn_qkvz, split adapter tensors (AttnQ/AttnK/AttnV,
+ * FfnGate/FfnUp, or AttnQkv/AttnGate) accumulate into the corresponding
+ * [out_offset, out_offset + out_dim) slice of the fused output.
  */
 struct ResolvedLoraTarget {
 	LoraSlotKey base_key{};
@@ -149,7 +150,8 @@ struct ResolvedLoraTarget {
 
 bool resolve_lora_target_for_model(const LoraTensor &t, const ModelConfig &cfg,
                                    bool layer_has_fused_qkv, bool layer_has_fused_gate_up,
-                                   ResolvedLoraTarget &out, std::string *err = nullptr);
+                                   ResolvedLoraTarget &out, std::string *err = nullptr,
+                                   bool layer_has_fused_qkvz = false);
 
 /*
  * Load and validate a LoRA adapter from a local path (directory or .safetensors / .gguf file).
