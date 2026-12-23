@@ -10,6 +10,9 @@ Please read these core project documents to understand Cinder's architecture, te
 - [AGENTS.md](AGENTS.md) — Contributor engineering standards, verification discipline, and PR workflow.
 - [docs/DESIGN.md](docs/DESIGN.md) — System architecture (external `macrdna` boundary, dual-GPU inference engine, CLI, and packaging).
 - [docs/adr/0002-weight-format-encapsulation-contract.md](docs/adr/0002-weight-format-encapsulation-contract.md) — Weight-format encapsulation seams (enforced by `make check-format-seams`).
+- [docs/adr/0003-device-runtime-and-backend-seams.md](docs/adr/0003-device-runtime-and-backend-seams.md) — Shared Metal/HIP device runtimes, zero-GPU isolation, and backend decomposition seams (enforced by `make check-runtime-seams`).
+- [docs/adr/0004-single-source-state-and-memory-geometry.md](docs/adr/0004-single-source-state-and-memory-geometry.md) — Single-source zero-GPU state, scratch, and partition memory geometry (enforced by `make check-format-seams`, `make check-runtime-seams`, and `make check-serving-seams`).
+- [docs/adr/0005-shared-http-transport-and-option-schema.md](docs/adr/0005-shared-http-transport-and-option-schema.md) — Shared RFC 9112 HTTP/1.1 transport, serving intake, and zero-GPU option schema (enforced by `make check-serving-seams`).
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community standards.
 
 ## Development Setup
@@ -22,8 +25,8 @@ Cinder targets Apple Silicon macOS (`arm64`, macOS 15.0+) with **System Integrit
 ## Building & Testing
 
 ```sh
-# Format-encapsulation seam guard (required for all changes)
-make check-format-seams
+# Architecture seam guards for ADRs 0002–0005 (also run automatically by test-asan-cpu / test-asan)
+make check-format-seams check-runtime-seams check-serving-seams
 
 # Core CLI, engine, and server (no eGPU required)
 make -j"$(sysctl -n hw.ncpu)" cli engine serve
@@ -62,6 +65,6 @@ If you are running concurrent Metal and R9700 jobs across terminals or `git work
 
 1. **Branching:** Never commit directly to `main`. Create a typed branch from `main` (e.g., `feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, `test/<topic>`, `docs/<topic>`).
 2. **Conventional Commits:** Use `<type>(<scope>): <summary>` for commit messages and PR titles (e.g., `feat(engine): ...`, `fix(cli): ...`, `docs: ...`).
-3. **Clean builds & tests:** Code and build changes must compile cleanly with `-Wall -Wextra -Werror` and pass `make check-format-seams`, relevant offline unit tests, and `make test-asan-cpu` (plus `make test-asan` when touching Metal or engine code).
+3. **Clean builds & tests:** Code and build changes must compile cleanly with `-Wall -Wextra -Werror` and pass `make check-format-seams check-runtime-seams check-serving-seams`, relevant offline unit tests, and `make test-asan-cpu` (plus `make test-asan` when touching Metal or engine code).
 4. **Honest backend verification:** In every code PR description, explicitly state each affected backend/platform as **`verified`** (with exact commands/models run) or **`unrun`** (for example: `CPU: verified | Metal 4: verified | R9700 HIP: unrun (mock-only)`). Never claim live R9700 parity without output from an attached R9700.
 5. **Licensing:** By contributing to Cinder, you agree that your contributions will be licensed under the repository's [MIT License](LICENSE) (see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for upstream component license boundaries).
