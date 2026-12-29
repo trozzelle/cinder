@@ -12,6 +12,7 @@ function(cinder_add_test)
     "${CMAKE_SOURCE_DIR}/tests"
     "${CMAKE_SOURCE_DIR}/src"
     "${CMAKE_SOURCE_DIR}/engine"
+    "${CMAKE_SOURCE_DIR}/kernels"
   )
   target_link_libraries("${ARG_NAME}" PRIVATE cinder_common_cxx ${ARG_LIBS} Threads::Threads)
   if(ARG_DEPENDS_TARGETS)

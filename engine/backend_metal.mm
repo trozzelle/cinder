@@ -39,7 +39,7 @@
 #include "core/scope_types.h"
 #include "sidecar_metal.h"
 #include "spec_drafter.h"
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "vision_preprocess.h"
 #include <unordered_map>
 

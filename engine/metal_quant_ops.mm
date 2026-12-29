@@ -16,7 +16,7 @@
 #include "metal_quant_fp4.h"
 #include "metal_quant_fitq.h"
 #include "metal_quant_awq_gptq.h"
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "base/log.h"
 #include "quant/quant_format.h"
 

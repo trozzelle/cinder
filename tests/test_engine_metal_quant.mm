@@ -17,7 +17,7 @@
 #import <mach-o/dyld.h>
 
 #include "quant/ggml_dequant.h"
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "metal_quant_ops.h"
 #include "core/model_config.h"
 #include "core/moe_grouping.h"

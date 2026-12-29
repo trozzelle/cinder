@@ -25,7 +25,7 @@
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
 #ifndef CINDER_LIVE_HIP_TEST
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #endif
 #include "kv_block_pool.h"
 #ifndef CINDER_LIVE_HIP_TEST

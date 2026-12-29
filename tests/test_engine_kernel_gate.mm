@@ -79,7 +79,7 @@
 #include "hip_quant_ops.h"
 #include "base/json.h"
 #include "metal_quant_ops.h"
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "core/moe_grouping.h"

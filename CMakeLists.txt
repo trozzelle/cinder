@@ -133,7 +133,7 @@ add_library(cinder_metal STATIC
 )
 cinder_configure_objcxx(cinder_metal)
 add_dependencies(cinder_metal cinder_metal_embed)
-target_include_directories(cinder_metal PUBLIC "${CINDER_GENERATED_INC_DIR}")
+target_include_directories(cinder_metal PUBLIC "${CINDER_GENERATED_INC_DIR}" "${CMAKE_SOURCE_DIR}/kernels")
 target_link_libraries(cinder_metal PUBLIC cinder_cpu macrdna::metal "-framework Metal" "-framework Foundation")
 
 # Non-Metal modality codecs & CPU/HIP modality backends

@@ -1,5 +1,5 @@
 CUDA_ARCH ?= auto
-ENGINE_CUDA_KERNEL_SRCS := $(ENGINE_HIP_KERNEL_SRCS) engine/kernels/cuda_wmma.cuh
+ENGINE_CUDA_KERNEL_SRCS := $(ENGINE_HIP_KERNEL_SRCS) kernels/hip/core/cuda_wmma.cuh
 
 ifeq ($(strip $(CUDA_ARCH)),auto)
 RESOLVED_CUDA_ARCHS := $(shell "$(MACNV_STAT)" --sm-arch 2>/dev/null || echo sm_86)
@@ -22,5 +22,5 @@ engine-cubin: $(ENGINE_CUBINS)
 build/engine/cuda_sm%_ops.cubin: $(ENGINE_CUDA_KERNEL_SRCS) | check-macnv-sdk
 	@mkdir -p build/engine
 	"$(MACNV_NVCC)" -x cu -cubin -std=c++17 -arch=sm_$* -O3 --fmad=true \
-		-Xcompiler -Wall -Iengine/kernels engine/kernels/r9700_ops.hip -o $@
+		-Xcompiler -Wall -Ikernels kernels/hip/r9700_ops.hip -o $@
 	@echo "Built $@ (NVIDIA sm_$* CUDA kernels)"
