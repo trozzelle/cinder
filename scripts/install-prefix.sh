@@ -145,10 +145,14 @@ if (( ! STAGE_EXISTING )); then
   fi
   command -v cargo >/dev/null 2>&1 || die "Rust cargo toolchain not found; install Rust (rustup) to build cinder-tui"
   step "Building cinder-tui (cinder top)"
-  MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION" make -C "$ROOT" tui
+  MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION" make -C "$ROOT" tui \
+    CINDER_VERSION="$VERSION" \
+    MACOS_MIN_VERSION="$MACOS_MIN_VERSION" \
+    MACRDNA_PREFIX="$MACRDNA_PREFIX"
   if (( WITH_HIP )); then
     step "Compiling R9700 gfx1201 HIP kernels via macrdna-hipcc"
     make -C "$ROOT" engine-hsaco \
+      CINDER_VERSION="$VERSION" \
       MACOS_MIN_VERSION="$MACOS_MIN_VERSION" \
       MACRDNA_PREFIX="$MACRDNA_PREFIX"
   fi

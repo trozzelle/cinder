@@ -30,6 +30,7 @@ echo "=== test_cinder_install.sh ==="
 # 1. ./install.sh --dry-run (default)
 echo "  [1/9] testing ./install.sh --dry-run (default)"
 dry_default="$(bash "$ROOT/install.sh" --dry-run)"
+grep -q "Build tools:" <<<"$dry_default" || fail "default dry-run missing Build tools status"
 grep -q "macrdna SDK:" <<<"$dry_default" || fail "default dry-run missing macrdna SDK status"
 grep -q "install-prefix.sh" <<<"$dry_default" || fail "default dry-run missing install-prefix.sh"
 

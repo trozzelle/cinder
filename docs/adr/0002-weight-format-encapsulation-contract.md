@@ -23,7 +23,7 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 - **Only** format-owning modules in `src/` may reference concrete `WeightFormat::*` values:
   - Data contract: `src/core/model_config.h`
   - Format loaders & dequantizers: `src/formats/gguf.{h,cpp}`, `src/quant/ggml_dequant.{h,cpp}`, `src/formats/fitq_store.{h,cpp}`, `src/formats/*_safetensors.{h,cpp}`
-  - Backend quant registries & handlers: `src/quant/quant_format.{h,cpp}`, `src/quant/quant_*.{h,cpp}`, `src/backend/metal/quant/metal_quant_ops.{h,mm}`, `src/backend/metal/quant/metal_quant_*.{h,mm}`, `src/backend/hip/quant/hip_quant_ops.{h,cpp}`, `src/backend/hip/quant/hip_quant_*.{h,cpp}`
+  - Backend quant registries & handlers: `src/quant/quant_format.{h,cpp}`, `src/quant/quant_*.{h,cpp}`, `src/fit/quant_isq.{h,cpp}`, `src/backend/metal/quant/metal_quant_ops.{h,mm}`, `src/backend/metal/quant/metal_quant_*.{h,mm}`, `src/backend/hip/quant/hip_quant_ops.{h,cpp}`, `src/backend/hip/quant/hip_quant_*.{h,cpp}`
 - **Every other file in `src/` and `apps/`** — including `backend_cpu.cpp`, `backend_metal.mm`, `backend_hip.cpp`, `model_weight_manifest.cpp`, `scheduler.cpp`, `scheduler_exec.cpp`, `backend_state_coordinator.cpp`, `kv_block_pool.cpp`, `prefix_cache.cpp`, `server.cpp`, and any newly added core engine file — MUST NOT branch on `WeightFormat::*` or hardcode per-format byte layouts, element alignments, or plane counts.
 - All format-specific validation, slicing, dequantization, and kernel launch logic MUST dispatch through:
   - **CPU:** `QuantCpuOps` (`src/quant/quant_format.{h,cpp}`)
@@ -116,7 +116,7 @@ Follow the shallow 2-level fan-out PR split (`AGENTS.md`). To keep registry file
 ## Automated Enforcement
 
 `scripts/check-format-seams.sh` (`make check-format-seams`, automatically invoked by `make test-asan`) mechanically verifies:
-1. **Allowlisted `WeightFormat::` usage:** zero `WeightFormat::` references anywhere in `src/` or `apps/` outside the explicit format-owning modules (`model_config.h`, `gguf.*`, `ggml_dequant.*`, `fitq_store.*`, `*_safetensors.*`, `quant_format.*`, `quant_*.*`, `metal_quant_*.*`, `hip_quant_*.*`).
+1. **Allowlisted `WeightFormat::` usage:** zero `WeightFormat::` references anywhere in `src/` or `apps/` outside the explicit format-owning modules (`src/core/model_config.h`, `src/formats/gguf.*`, `src/quant/ggml_dequant.*`, `src/formats/fitq_store.*`, `src/formats/*_safetensors.*`, `src/quant/quant_format.*`, `src/quant/quant_*.*`, `src/fit/quant_isq.*`, `src/backend/metal/quant/metal_quant_*.*`, `src/backend/hip/quant/hip_quant_*.*`).
 2. **Pure `GgmlType`:** no private non-GGUF (`>= 100`, non-literal, or `MLX_`/`EXL*`/`FP8`/`FP4`/`FITQ`/`AWQ`/`GPTQ`/`PARO*`) IDs inside `enum class GgmlType` in `src/core/model_config.h`, and zero `GgmlType::MLX_*` references anywhere in `src/` or `apps/`.
 3. **Multi-plane VRAM accounting:** no raw `.nbytes` / `->nbytes` accesses in `src/runtime/scheduler/scheduler.cpp`, `src/runtime/scheduler/scheduler_exec.cpp`, `src/backend/metal/backend_metal.mm`, `src/backend/hip/backend_hip.cpp`, `src/fit/model_fit.cpp`, or `src/fit/model_memory_geometry.cpp` (must use `total_nbytes()` or `weight_plane_*_span()`).
 4. **Loader header isolation:** no cross-format `#include` coupling across `gguf.{h,cpp}`, `fitq_store.{h,cpp}`, `hf_config.{h,cpp}`, `safetensors_hf.{h,cpp}`, and `*_safetensors.{h,cpp}` (and `hf_config.{h,cpp}` stays container-agnostic with zero format-loader includes).

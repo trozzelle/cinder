@@ -25,20 +25,29 @@ CINDER_VERSION := $(VERSION)
 endif
 endif
 
+_CINDER_GIT_BUILD_ID := $(shell git describe --always --dirty 2>/dev/null)
+_CINDER_DEFAULT_BUILD_ID := $(if $(_CINDER_GIT_BUILD_ID),$(_CINDER_GIT_BUILD_ID),nogit)
+ifeq ($(origin CINDER_BUILD_ID),undefined)
+CINDER_BUILD_ID := $(_CINDER_DEFAULT_BUILD_ID)
+endif
+
 _MACRDNA_PREFIX_ARG := $(or $(MACRDNA_PREFIX),$(MACRDNA_HOME))
 _MACNV_PREFIX_ARG := $(or $(MACNV_PREFIX),$(MACNV_HOME))
+_CARGO_PATH := $(shell command -v "$(CARGO)" 2>/dev/null)
+_CMAKE_CARGO_ARG := $(if $(filter-out file,$(origin CARGO)),-DCARGO_EXECUTABLE=$(or $(_CARGO_PATH),$(CARGO)),$(if $(_CARGO_PATH),-DCARGO_EXECUTABLE=$(_CARGO_PATH)))
 
 CMAKE_RELEASE_ARGS := \
 	-DCINDER_MACOS_MIN_VERSION=$(MACOS_MIN_VERSION) \
 	-DCINDER_VERSION=$(CINDER_VERSION) \
+	-DCINDER_BUILD_ID=$(CINDER_BUILD_ID) \
 	-DCINDER_CUDA_ARCH=$(CUDA_ARCH) \
-	$(if $(CINDER_BUILD_ID),-DCINDER_BUILD_ID=$(CINDER_BUILD_ID)) \
 	$(if $(_MACRDNA_PREFIX_ARG),-DMACRDNA_PREFIX=$(_MACRDNA_PREFIX_ARG)) \
 	$(if $(_MACNV_PREFIX_ARG),-DMACNV_PREFIX=$(_MACNV_PREFIX_ARG))
 
 CMAKE_ASAN_ARGS := \
 	-DCINDER_MACOS_MIN_VERSION=$(MACOS_MIN_VERSION) \
 	-DCINDER_VERSION=$(CINDER_VERSION) \
+	-DCINDER_BUILD_ID=$(CINDER_BUILD_ID) \
 	$(if $(_MACRDNA_PREFIX_ARG),-DMACRDNA_PREFIX=$(_MACRDNA_PREFIX_ARG))
 
 .PHONY: all cli engine serve tui test-tui engine-metallib engine-hsaco engine-cubin \
@@ -79,7 +88,7 @@ engine-cubin:
 	@MAKEFLAGS= $(CMAKE) --build --preset release --target cinder_cubin
 
 tui:
-	@$(CMAKE) --preset release $(CMAKE_RELEASE_ARGS)
+	@$(CMAKE) --preset release $(CMAKE_RELEASE_ARGS) $(_CMAKE_CARGO_ARG)
 	@MAKEFLAGS= $(CMAKE) --build --preset release --target cinder_tui
 
 test-tui:
@@ -111,10 +120,10 @@ test-asan-cpu-bins:
 
 test-asan-metal-bins: test-asan-cpu-bins
 
-run-asan-cpu-tests:
+run-asan-cpu-tests: test-asan-cpu-bins
 	@$(CTEST) --preset asan-cpu -j "$(NCPU)" --output-on-failure
 
-test-asan-cpu: check-format-seams check-runtime-seams check-serving-seams check-architecture test-asan-cpu-bins run-asan-cpu-tests
+test-asan-cpu: check-format-seams check-runtime-seams check-serving-seams check-architecture run-asan-cpu-tests
 
 test-asan: test-asan-cpu
 	@$(CTEST) --preset asan-metal --output-on-failure
@@ -143,11 +152,10 @@ fuzz-bins:
 	@$(CMAKE) --preset fuzz -DCMAKE_C_COMPILER="$(FUZZ_CC)" -DCMAKE_CXX_COMPILER="$(FUZZ_CXX)" -DCINDER_FUZZ_SECONDS=$(FUZZ_SECONDS) -DCINDER_MACOS_MIN_VERSION=$(MACOS_MIN_VERSION)
 	@MAKEFLAGS= $(CMAKE) --build --preset fuzz
 
-run-fuzz:
-	@$(CMAKE) --preset fuzz -DCMAKE_C_COMPILER="$(FUZZ_CC)" -DCMAKE_CXX_COMPILER="$(FUZZ_CXX)" -DCINDER_FUZZ_SECONDS=$(FUZZ_SECONDS) -DCINDER_MACOS_MIN_VERSION=$(MACOS_MIN_VERSION)
+run-fuzz: fuzz-bins
 	@$(CTEST) --preset fuzz -j "$(NCPU)" --output-on-failure
 
-fuzz: fuzz-bins run-fuzz
+fuzz: run-fuzz
 
 LLVM_PROFDATA ?= $(or $(shell xcrun --find llvm-profdata 2>/dev/null),$(shell command -v llvm-profdata 2>/dev/null),llvm-profdata)
 LLVM_COV ?= $(or $(shell xcrun --find llvm-cov 2>/dev/null),$(shell command -v llvm-cov 2>/dev/null),llvm-cov)

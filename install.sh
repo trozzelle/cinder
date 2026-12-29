@@ -2,9 +2,9 @@
 #
 # install.sh — one-command source installer for Cinder on Apple Silicon macOS.
 #
-# Checks prerequisites (Xcode CLT, external macrdna SDK, and optional LLVM/LLD
-# when compiling R9700 HIP kernels), builds Cinder, and stages a relocatable
-# installation prefix.
+# Checks prerequisites (Xcode CLT, CMake + Ninja, external macrdna SDK, and
+# optional LLVM/LLD when compiling R9700 HIP kernels), builds Cinder, and
+# stages a relocatable installation prefix.
 
 set -euo pipefail
 
@@ -27,7 +27,7 @@ Options:
   --bin-dir PATH    Directory for 'cinder' symlink (default: ~/.local/bin)
   --no-symlink      Do not create <bin-dir>/cinder symlink
   --no-hip          Skip compiling r9700_ops.hsaco (Metal/CPU-only build)
-  --no-deps         Skip automatic prerequisite installation (macrdna, LLVM/LLD)
+  --no-deps         Skip automatic prerequisite installation (cmake, ninja, macrdna, LLVM/LLD)
   --dry-run         Print planned installation actions without modifying the system
   --stage-existing  Stage already-built artifacts from build/ without rebuilding
   -h, --help        Show this help
@@ -109,6 +109,11 @@ STAGE_ARGS=(--prefix "$PREFIX" --bin-dir "$BIN_DIR")
 (( STAGE_EXISTING )) && STAGE_ARGS+=(--stage-existing)
 
 FOUND_MACRDNA="$(detect_macrdna_prefix || true)"
+missing_build_tools=()
+if (( ! STAGE_EXISTING )); then
+  command -v cmake >/dev/null 2>&1 || missing_build_tools+=(cmake)
+  command -v ninja >/dev/null 2>&1 || missing_build_tools+=(ninja)
+fi
 
 if (( DRY_RUN )); then
   step "Cinder source installer dry-run plan"
@@ -116,6 +121,15 @@ if (( DRY_RUN )); then
   printf '  Prefix:        %s\n' "$PREFIX"
   printf '  Bin dir:       %s (symlink=%s)\n' "$BIN_DIR" "$( (( NO_SYMLINK )) && echo no || echo yes )"
   printf '  R9700 HSACO:   %s\n' "$( (( NO_HIP )) && echo skipped || echo enabled )"
+  if (( STAGE_EXISTING )); then
+    printf '  Build tools:   skipped (--stage-existing)\n'
+  elif (( ${#missing_build_tools[@]} == 0 )); then
+    printf '  Build tools:   cmake and ninja found\n'
+  elif (( NO_DEPS )); then
+    printf '  Build tools:   missing %s (--no-deps set; install cmake and ninja first)\n' "${missing_build_tools[*]}"
+  else
+    printf '  Build tools:   will install missing %s via Homebrew\n' "${missing_build_tools[*]}"
+  fi
   if [[ -n "$FOUND_MACRDNA" ]]; then
     printf '  macrdna SDK:   found at %s\n' "$FOUND_MACRDNA"
   elif (( NO_DEPS )); then
@@ -134,7 +148,22 @@ if ! xcode-select -p >/dev/null 2>&1; then
   die "Xcode Command Line Tools are required. Run: xcode-select --install"
 fi
 
-# 2. Ensure macrdna SDK is installed (latest release, unpinned)
+# 2. Ensure CMake and Ninja are installed when building from source
+if (( ! STAGE_EXISTING && ${#missing_build_tools[@]} > 0 )); then
+  if (( NO_DEPS )); then
+    die "missing build tools (${missing_build_tools[*]}) with --no-deps set. Install with: brew install ${missing_build_tools[*]}"
+  fi
+  if ! command -v brew >/dev/null 2>&1; then
+    die "missing build tools (${missing_build_tools[*]}) and Homebrew is not installed. Install CMake (>= 3.25) and Ninja first."
+  fi
+  step "Installing build tools: ${missing_build_tools[*]}"
+  brew install "${missing_build_tools[@]}"
+  for tool in "${missing_build_tools[@]}"; do
+    command -v "$tool" >/dev/null 2>&1 || die "installed '$tool' via Homebrew but it was not found on PATH"
+  done
+fi
+
+# 3. Ensure macrdna SDK is installed (latest release, unpinned)
 if [[ -z "$FOUND_MACRDNA" ]]; then
   if (( NO_DEPS )); then
     die "macrdna SDK not found (--no-deps set). Install with: brew install trozzelle/tap/macrdna"
@@ -149,7 +178,7 @@ if [[ -z "$FOUND_MACRDNA" ]]; then
   [[ -n "$FOUND_MACRDNA" ]] || die "macrdna installation succeeded but SDK prefix was not detected; set MACRDNA_HOME"
 fi
 
-# 3. Ensure LLVM/LLD for macrdna-hipcc when building r9700_ops.hsaco
+# 4. Ensure LLVM/LLD for macrdna-hipcc when building r9700_ops.hsaco
 if (( ! NO_HIP && ! STAGE_EXISTING && ! NO_DEPS )); then
   if command -v brew >/dev/null 2>&1; then
     missing_llvm=()
@@ -163,7 +192,7 @@ if (( ! NO_HIP && ! STAGE_EXISTING && ! NO_DEPS )); then
   fi
 fi
 
-# 4. Build and stage Cinder
+# 5. Build and stage Cinder
 bash "$SCRIPT_DIR/scripts/install-prefix.sh" "${STAGE_ARGS[@]}"
 
 cat <<'EOF'
