@@ -225,6 +225,29 @@ add_test(
 set_tests_properties(test_model_session_bootstrap_metal PROPERTIES LABELS "metal")
 add_dependencies(cinder_asan_metal_tests test_model_session_bootstrap test_mock_hip test_mock_hip_nomemset)
 
+set(_cinder_metal_kernel_deps)
+if(APPLE)
+  set(_cinder_metal_kernel_deps cinder_metallib cinder_metal4_metallib)
+endif()
+
+# Companion Metal targets for tests whose offline CPU ASan target sets *_CPU_ONLY=1
+cinder_add_test(NAME test_engine_mlx_metal SRCS test_engine_mlx.cpp LIBS cinder_backend_metal cinder_backend_cpu LABELS metal_extra DEPENDS_TARGETS ${_cinder_metal_kernel_deps})
+cinder_add_test(NAME test_engine_batch_metal SRCS test_engine_batch.cpp LIBS cinder_runtime LABELS metal_extra DEPENDS_TARGETS ${_cinder_metal_kernel_deps})
+
+# ---------------------------------------------------------------------------
+# Live R9700 HIP test suite (requires attached R9700; excluded from offline CI)
+# ---------------------------------------------------------------------------
+cinder_add_test(NAME test_engine_swa_hip SRCS test_engine_swa_hip.cpp LIBS cinder_runtime LABELS hip)
+cinder_add_test(NAME test_engine_encoder_hip SRCS test_engine_encoder_hip.cpp LIBS cinder_runtime LABELS hip)
+cinder_add_test(NAME test_engine_gemma_hip SRCS test_engine_gemma_hip.cpp LIBS cinder_runtime LABELS hip)
+cinder_add_test(NAME test_engine_gemma4_hip SRCS test_engine_gemma4_hip.cpp LIBS cinder_runtime LABELS hip)
+cinder_add_test(NAME test_engine_ws1d_hip SRCS test_engine_ws1d_hip.cpp LIBS cinder_runtime LABELS hip)
+cinder_add_test(NAME test_engine_phi4_hip SRCS test_engine_phi4_hip.cpp LIBS cinder_runtime LABELS hip)
+cinder_add_test(NAME test_engine_gptoss_hip SRCS test_engine_gptoss_hip.cpp LIBS cinder_runtime LABELS hip)
+cinder_add_test(NAME test_engine_llama4_hip SRCS test_engine_llama4_hip.cpp LIBS cinder_runtime LABELS hip)
+cinder_add_test(NAME test_engine_mla_hip SRCS test_engine_mla_metal.mm LIBS cinder_runtime LABELS hip DEFINES CINDER_LIVE_HIP_TEST=1 DEPENDS_TARGETS ${_cinder_metal_kernel_deps})
+cinder_add_test(NAME test_engine_glm5_hip SRCS test_engine_glm5_metal.mm LIBS cinder_runtime LABELS hip DEFINES CINDER_LIVE_HIP_TEST=1 DEPENDS_TARGETS ${_cinder_metal_kernel_deps})
+
 # Kernel exactness / performance gate binary (mirrors build/test_engine_kernel_gate)
 cinder_add_test(
   NAME test_engine_kernel_gate

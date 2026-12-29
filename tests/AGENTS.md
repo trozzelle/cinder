@@ -9,6 +9,8 @@ All C++20/Objective-C++ unit, integration, mock-driver, Metal 4, fuzz, and archi
 | `cpu` (`ctest --preset asan-cpu`) | None (offline CI) | `ctest --preset asan-cpu -j"$(sysctl -n hw.ncpu)" --output-on-failure` |
 | `guard` | None (fast `<20s`) | `ctest --test-dir build/cmake-asan -L guard --output-on-failure` |
 | `metal` (`ctest --preset asan-metal`) | Apple Silicon Metal 4 | `macrdna gpu run --device metal -- ctest --preset asan-metal --output-on-failure` |
+| `metal_extra` (`test_engine_{mlx,batch}_metal`) | Apple Silicon Metal 4 | `macrdna gpu run --device metal -- ctest --test-dir build/cmake-release -L metal_extra --output-on-failure` |
+| `hip` (`test_engine_*_hip`) | Attached R9700 (`gfx1201`) | `macrdna gpu run --device r9700 -- ctest --test-dir build/cmake-release -L hip --output-on-failure` |
 | `fuzz` (`ctest --preset fuzz`) | None (Linux/macOS zero-GPU) | `make fuzz FUZZ_SECONDS=10` |
 | `kernel_gate` | Apple Silicon Metal 4 | `macrdna gpu run --device metal -- make exact-gate` |
 
