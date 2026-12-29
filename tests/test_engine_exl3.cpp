@@ -17,11 +17,11 @@
  *      Qwen3 and 1-layer qwen35moe (FullAttention) EXL3 checkpoints vs F32.
  */
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "lora.h"
-#include "model_store.h"
-#include "quant_exl3.h"
-#include "quant_format.h"
+#include "quant/ggml_dequant.h"
+#include "formats/lora.h"
+#include "formats/model_store.h"
+#include "quant/quant_exl3.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cerrno>

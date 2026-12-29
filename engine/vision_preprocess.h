@@ -8,10 +8,10 @@
 #ifndef CINDER_ENGINE_VISION_PREPROCESS_H
 #define CINDER_ENGINE_VISION_PREPROCESS_H
 
-#include "model_config.h"
-#include "vision_config.h"
+#include "core/model_config.h"
+#include "core/vision_config.h"
 #include "vision_image.h"
-#include "vision_types.h"
+#include "core/vision_types.h"
 #include "vision_video.h"
 
 #include <array>

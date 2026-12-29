@@ -9,7 +9,7 @@
  *   - the callback may call status() without deadlocking
  *   - stop() mid-dispatch (even with a huge poll interval) returns promptly and is idempotent
  */
-#include "gpu_watchdog.h"
+#include "base/gpu_watchdog.h"
 
 #include <atomic>
 #include <chrono>

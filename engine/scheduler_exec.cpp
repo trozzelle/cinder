@@ -8,18 +8,18 @@
  * paged KV CoW prefix sharing, host-RAM PrefixCache, and graceful preemption.
  */
 #include "scheduler.h"
-#include "encoder_tokenizer.h"
+#include "text/encoder_tokenizer.h"
 #include "scheduler_topology.h"
 #include "hip_runtime.h"
-#include "log.h"
+#include "base/log.h"
 #include "metal_runtime.h"
-#include "prediction_cursor.h"
+#include "text/prediction_cursor.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
-#include "reasoning_parser.h"
-#include "sampling.h"
+#include "text/reasoning_parser.h"
+#include "text/sampling.h"
 #include "scope_lens.h"
-#include "quant_format.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <atomic>

@@ -7,7 +7,7 @@
 
 #include "metal_runtime.h"
 
-#include "artifact_paths.h"
+#include "base/artifact_paths.h"
 #include "metal_ops_embedded.inc"
 
 #include <cerrno>

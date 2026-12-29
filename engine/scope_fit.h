@@ -14,7 +14,7 @@
 
 #include "scheduler.h"
 #include "scope_lens.h"
-#include "scope_types.h"
+#include "core/scope_types.h"
 
 #include <atomic>
 #include <cstdint>

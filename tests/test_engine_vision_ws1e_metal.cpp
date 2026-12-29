@@ -18,10 +18,10 @@
  */
 #include "backend.h"
 #include "kv_block_pool.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "vision_backend.h"
-#include "vision_config.h"
+#include "core/vision_config.h"
 #include "vision_preprocess.h"
 
 #include <algorithm>

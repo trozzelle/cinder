@@ -15,7 +15,7 @@
 #include "cli/cinder_mcp_protocol.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
-#include "model_fit.h"
+#include "fit/model_fit.h"
 
 #include <cstddef>
 #include <functional>

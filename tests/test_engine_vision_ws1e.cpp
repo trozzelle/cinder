@@ -11,13 +11,13 @@
  *   6. Gemma 4 text-decoder SWA blockwise bidirectional vs global causal attention
  */
 #include "backend.h"
-#include "gguf.h"
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "formats/gguf.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "vision_backend.h"
-#include "vision_config.h"
+#include "core/vision_config.h"
 #include "vision_preprocess.h"
 
 #include <algorithm>

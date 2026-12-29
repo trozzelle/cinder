@@ -11,12 +11,12 @@
 #ifndef CINDER_ENGINE_SERVER_OPENAI_H
 #define CINDER_ENGINE_SERVER_OPENAI_H
 
-#include "encoder_model.h"
-#include "json.h"
+#include "formats/encoder_model.h"
+#include "base/json.h"
 #include "media_ingest.h"
 #include "server_responses.h"
-#include "tokenizer.h"
-#include "tool_call.h"
+#include "text/tokenizer.h"
+#include "text/tool_call.h"
 
 #include <cstddef>
 #include <cstdint>

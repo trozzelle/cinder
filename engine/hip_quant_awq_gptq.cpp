@@ -19,7 +19,7 @@
 
 #include "hip_quant_awq_gptq.h"
 
-#include "quant_awq_gptq.h"
+#include "quant/quant_awq_gptq.h"
 
 #include <cerrno>
 #include <cstdint>

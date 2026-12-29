@@ -8,8 +8,8 @@
 #ifndef CINDER_TESTS_MINI_GGUF_H
 #define CINDER_TESTS_MINI_GGUF_H
 
-#include "ggml_dequant.h"
-#include "gguf.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
 
 #include <algorithm>
 #include <cmath>

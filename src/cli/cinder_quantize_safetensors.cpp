@@ -8,12 +8,12 @@
  */
 
 #include "cli/cinder_quantize_safetensors.h"
-#include "hf_config.h"
-#include "json.h"
-#include "model_store.h"
-#include "quant_encode.h"
-#include "quant_format.h"
-#include "safetensors_hf.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "formats/model_store.h"
+#include "quant/quant_encode.h"
+#include "quant/quant_format.h"
+#include "formats/safetensors_hf.h"
 
 #include <algorithm>
 #include <cerrno>

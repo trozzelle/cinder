@@ -7,13 +7,13 @@
  * and StateSnapshot round-trip.
  */
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "json.h"
-#include "mlx_safetensors.h"
-#include "model_store.h"
-#include "model_weight_manifest.h"
-#include "quant_format.h"
-#include "tokenizer.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "formats/mlx_safetensors.h"
+#include "formats/model_store.h"
+#include "formats/model_weight_manifest.h"
+#include "quant/quant_format.h"
+#include "text/tokenizer.h"
 
 #include <cmath>
 #include <cstdint>

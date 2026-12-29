@@ -7,7 +7,7 @@
 #ifndef CINDER_ENGINE_SCOPE_LENS_H
 #define CINDER_ENGINE_SCOPE_LENS_H
 
-#include "scope_types.h"
+#include "core/scope_types.h"
 
 #include <cstdint>
 #include <map>

@@ -6,9 +6,9 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
-#include "http_transport.h"
-#include "json.h"
-#include "net_socket.h"
+#include "base/http_transport.h"
+#include "base/json.h"
+#include "base/net_socket.h"
 
 #include <algorithm>
 #include <cctype>

@@ -11,14 +11,14 @@
  *   - CustomVoice invariance (supports_voice_cloning() == false, -ENOTSUP,
  *     synthesis parity unaffected) & clean re-init unload
  */
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "qwen3_tts_model.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 #include "tts_backend.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 
 #include <algorithm>
 #include <array>

@@ -12,8 +12,8 @@
 
 #include "backend.h"
 #include "kv_block_pool.h"
-#include "model_config.h"
-#include "model_memory_geometry.h"
+#include "core/model_config.h"
+#include "fit/model_memory_geometry.h"
 
 namespace cinder {
 

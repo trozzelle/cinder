@@ -6,9 +6,9 @@
 
 #include "moe_cold_cpu.h"
 
-#include "ggml_dequant.h"
-#include "mla_model.h"
-#include "quant_format.h"
+#include "quant/ggml_dequant.h"
+#include "core/mla_model.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cerrno>

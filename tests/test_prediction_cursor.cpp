@@ -10,7 +10,7 @@
  *   6. Empty/exhausted behavior, propose(max_draft=0), accepted clamping, and reset().
  */
 
-#include "prediction_cursor.h"
+#include "text/prediction_cursor.h"
 
 #include <cstdio>
 #include <vector>

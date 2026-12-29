@@ -6,10 +6,10 @@
  */
 #include "scope_fit.h"
 
-#include "grammar.h"
-#include "json.h"
+#include "text/grammar.h"
+#include "base/json.h"
 #include "scope_steer.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 
 #ifdef __APPLE__
 #ifndef ACCELERATE_NEW_LAPACK

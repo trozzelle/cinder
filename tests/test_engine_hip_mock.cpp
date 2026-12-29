@@ -13,33 +13,33 @@
  *   8. Native EXL3 (3-plane trellis + Hadamard) registry: symbol rollback, bundle validation, embedding
  *      rejection, GEMV / WMMA / MoE decode / token-grouped MoE routing, grid geometry and grouped veto
  */
-#include "artifact_paths.h"
+#include "base/artifact_paths.h"
 #include "backend.h"
-#include "cli_options.h"
-#include "head_screen.h"
+#include "fit/cli_options.h"
+#include "fit/head_screen.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
-#include "gguf.h"
+#include "formats/gguf.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_awq_gptq.h"
 #include "hip_quant_exl3.h"
 #include "hip_quant_fitq.h"
 #include "hip_quant_fp4.h"
 #include "hip_quant_ops.h"
-#include "json.h"
-#include "lora.h"
+#include "base/json.h"
+#include "formats/lora.h"
 #include "mini_gguf.h"
 #include "mock_hip.h"
-#include "model_store.h"
-#include "quant_awq_gptq.h"
-#include "quant_exl3.h"
-#include "quant_fitq.h"
-#include "quant_format.h"
-#include "quant_fp4.h"
-#include "rope_math.h"
+#include "formats/model_store.h"
+#include "quant/quant_awq_gptq.h"
+#include "quant/quant_exl3.h"
+#include "quant/quant_fitq.h"
+#include "quant/quant_format.h"
+#include "quant/quant_fp4.h"
+#include "core/rope_math.h"
 #include "scheduler.h"
 #include "spec_drafter.h"
-#include "scope_types.h"
+#include "core/scope_types.h"
 
 #include <algorithm>
 #include <cerrno>

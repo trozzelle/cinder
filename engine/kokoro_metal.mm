@@ -14,7 +14,7 @@
 #import <Metal/Metal.h>
 
 #include "kokoro_backend.h"
-#include "log.h"
+#include "base/log.h"
 #include "metal_runtime.h"
 
 #include <algorithm>

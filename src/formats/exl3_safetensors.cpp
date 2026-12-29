@@ -1,0 +1,703 @@
+/*
+ * Cinder: engine/exl3_safetensors.cpp
+ *
+ * Native ExLlamaV3 (EXL3) safetensors ModelStore built atop SafetensorsHfArchive.
+ * Groups <stem>.trellis / .suh|.su / .svh|.sv (+ .mcg|.mul1 codebook markers)
+ * into 3-plane WeightFormat::Exl3 bundles. Modern dense / pre-stacked tensors
+ * are zero-copy mmap views; legacy bit-packed su/sv signs are unpacked to F16
+ * and per-expert 2D stems are stacked contiguously inside plane scratch.
+ */
+
+#include "formats/exl3_safetensors.h"
+#include "quant/ggml_dequant.h"
+#include "quant/quant_format.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <limits>
+#include <map>
+
+namespace cinder {
+namespace {
+
+void set_err(std::string *err, const std::string &msg)
+{
+	if (err)
+		*err = msg;
+}
+
+bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
+{
+	return !__builtin_mul_overflow(a, b, &out);
+}
+
+bool exl3_split_suffix(const std::string &name, std::string &stem, std::string &suffix)
+{
+	static constexpr const char *kSuffixes[] = {
+		".trellis", ".suh", ".svh", ".su", ".sv", ".mcg", ".mul1", ".weight", ".bias",
+	};
+	for (const char *suf : kSuffixes) {
+		const size_t slen = std::strlen(suf);
+		if (name.size() > slen &&
+		    name.compare(name.size() - slen, slen, suf) == 0) {
+			stem   = name.substr(0u, name.size() - slen);
+			suffix = suf + 1u;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool is_exl3_sidecar_suffix(const std::string &suffix)
+{
+	return suffix == "trellis" || suffix == "suh" || suffix == "svh" ||
+	       suffix == "su" || suffix == "sv" || suffix == "mcg" || suffix == "mul1";
+}
+
+struct StemGroup {
+	const SafetensorsRawTensor *trellis = nullptr;
+	const SafetensorsRawTensor *suh     = nullptr;
+	const SafetensorsRawTensor *svh     = nullptr;
+	const SafetensorsRawTensor *su      = nullptr;
+	const SafetensorsRawTensor *sv      = nullptr;
+	const SafetensorsRawTensor *mcg     = nullptr;
+	const SafetensorsRawTensor *mul1    = nullptr;
+};
+
+/*
+ * Validate one sign/scale vector tensor (modern float suh/svh or legacy
+ * bit-packed I16 su/sv) of logical length `len` per expert.
+ * `shared` is set when a rank-1 [len] vector is reused by E > 1 experts.
+ */
+int validate_vec(const SafetensorsRawTensor &rt,
+		 bool legacy,
+		 uint64_t len,
+		 uint64_t E,
+		 bool allow_shared,
+		 bool &shared,
+		 std::string *err)
+{
+	shared = false;
+	if (legacy) {
+		if (rt.dtype != PlaneDtype::I16) {
+			set_err(err, "legacy EXL3 sign vector '" + rt.raw_name + "' must be I16");
+			return -EINVAL;
+		}
+	} else if (!plane_dtype_is_float(rt.dtype)) {
+		set_err(err, "EXL3 vector '" + rt.raw_name + "' must be a float dtype");
+		return -EINVAL;
+	}
+	const uint64_t n = legacy ? (len / 16u) : len;
+	if (rt.shape.size() == 1u && rt.shape[0] == n) {
+		if (E > 1u) {
+			if (!allow_shared) {
+				set_err(err, "EXL3 vector '" + rt.raw_name + "' must be [E, len] for stacked experts");
+				return -EINVAL;
+			}
+			shared = true;
+		}
+		return 0;
+	}
+	if (rt.shape.size() == 2u && rt.shape[0] == E && rt.shape[1] == n)
+		return 0;
+	set_err(err, "unexpected EXL3 vector shape on '" + rt.raw_name + "'");
+	return -EINVAL;
+}
+
+/* Bit 1 -> -1.0 (F16 0xBC00), bit 0 -> +1.0 (F16 0x3C00); LSB-first within each I16 word. */
+void unpack_signs_f16(const uint8_t *src, uint64_t n, uint8_t *dst)
+{
+	for (uint64_t i = 0u; i < n; i++) {
+		const uint16_t word = read_u16_le(src + (i >> 4) * 2u);
+		const uint16_t h    = ((word >> (i & 15u)) & 1u) ? 0xBC00u : 0x3C00u;
+		dst[i * 2u]         = static_cast<uint8_t>(h & 0xFFu);
+		dst[i * 2u + 1u]    = static_cast<uint8_t>(h >> 8);
+	}
+}
+
+void append_vec(std::vector<uint8_t> &dst,
+		const SafetensorsRawTensor &rt,
+		bool legacy,
+		uint64_t n_elems)
+{
+	if (legacy) {
+		const size_t old = dst.size();
+		dst.resize(old + static_cast<size_t>(n_elems) * 2u);
+		unpack_signs_f16(rt.data, n_elems, dst.data() + old);
+	} else {
+		dst.insert(dst.end(), rt.data, rt.data + rt.nbytes);
+	}
+}
+
+} /* namespace */
+
+Exl3SafetensorsStore::~Exl3SafetensorsStore()
+{
+	close();
+}
+
+int Exl3SafetensorsStore::build_canonical_recipes(std::string *err)
+{
+	ModelConfig &cfg        = archive_.mutable_config();
+	const auto &raw_tensors = archive_.raw_tensors();
+
+	/* ---- Bucket raw tensors into EXL3 stem groups and plain passthrough tensors ---- */
+	std::map<std::string, StemGroup>          groups;
+	std::vector<const SafetensorsRawTensor *> plain;
+	for (const auto &kv : raw_tensors) {
+		const std::string &raw_name = kv.first;
+		std::string stem, suf;
+		if (exl3_split_suffix(raw_name, stem, suf) && is_exl3_sidecar_suffix(suf)) {
+			StemGroup &g = groups[stem];
+			const SafetensorsRawTensor *p = &kv.second;
+			if (suf == "trellis")   g.trellis = p;
+			else if (suf == "suh")  g.suh = p;
+			else if (suf == "svh")  g.svh = p;
+			else if (suf == "su")   g.su = p;
+			else if (suf == "sv")   g.sv = p;
+			else if (suf == "mcg")  g.mcg = p;
+			else                    g.mul1 = p;
+		} else {
+			plain.push_back(&kv.second);
+		}
+	}
+	std::sort(plain.begin(), plain.end(),
+		  [](const SafetensorsRawTensor *a, const SafetensorsRawTensor *b) {
+			  return a->raw_name < b->raw_name;
+		  });
+
+	/* ---- Native 3-plane bundle construction (data pointers filled by callers) ---- */
+	auto make_bundle = [&](const Exl3Info &in,
+			       uint64_t        E_total,
+			       bool            suh_shared,
+			       const std::string &canon,
+			       WeightBundle   &wb) -> int {
+		const uint64_t suh_elem = static_cast<uint64_t>(plane_dtype_bytes(in.suh_dtype));
+		const uint64_t svh_elem = static_cast<uint64_t>(plane_dtype_bytes(in.svh_dtype));
+		const uint64_t tb       = exl3_trellis_nbytes(in.K, in.N_pad, in.halves);
+		uint64_t suh_vec = 0u, svh_vec = 0u, p0 = 0u, p1 = 0u, p2 = 0u;
+		if (suh_elem == 0u || svh_elem == 0u ||
+		    !checked_mul_u64(in.K, suh_elem, suh_vec) ||
+		    !checked_mul_u64(in.N_pad, svh_elem, svh_vec) ||
+		    !checked_mul_u64(E_total, tb, p0) ||
+		    !checked_mul_u64(suh_shared ? 1u : E_total, suh_vec, p1) ||
+		    !checked_mul_u64(E_total, svh_vec, p2) ||
+		    p0 > std::numeric_limits<size_t>::max() ||
+		    p1 > std::numeric_limits<size_t>::max() ||
+		    p2 > std::numeric_limits<size_t>::max() ||
+		    svh_elem * 128u > std::numeric_limits<uint32_t>::max()) {
+			set_err(err, "EXL3 plane byte size overflow for " + canon);
+			return -EINVAL;
+		}
+		const bool tiled = (in.R != in.N_pad);
+
+		wb              = WeightBundle{};
+		wb.format       = WeightFormat::Exl3;
+		wb.ggml_type    = GgmlType::Unknown;
+		wb.n_planes     = 3u;
+		wb.bits         = in.halves / 2u;
+		wb.group_size   = kExl3HadamardDim;
+		wb.format_flags = static_cast<uint32_t>(in.codebook) |
+				  ((in.halves & 1u) ? kExl3FlagHalfBit : 0u);
+		wb.format_meta[0] = in.halves;
+		wb.format_meta[1] = in.N_pad;
+		wb.materialized   = true;
+
+		wb.planes[0] = WeightPlane{
+			nullptr,
+			static_cast<size_t>(p0),
+			0u,
+			tb,
+			PlaneDtype::I16,
+			PlaneLayout::OpaqueBlob,
+			static_cast<uint16_t>(kExl3TileDim),
+			static_cast<uint16_t>(kExl3TileDim),
+			0u,
+		};
+		wb.planes[1] = WeightPlane{
+			nullptr,
+			static_cast<size_t>(p1),
+			0u,
+			suh_shared ? 0u : suh_vec,
+			in.suh_dtype,
+			PlaneLayout::InputVec,
+			1u,
+			1u,
+			0u,
+		};
+		wb.planes[2] = WeightPlane{
+			nullptr,
+			static_cast<size_t>(p2),
+			static_cast<uint32_t>(tiled ? svh_elem * kExl3HadamardDim : svh_elem),
+			svh_vec,
+			in.svh_dtype,
+			tiled ? PlaneLayout::Tiled2D : PlaneLayout::OutputVec,
+			static_cast<uint16_t>(tiled ? kExl3HadamardDim : 1u),
+			1u,
+			0u,
+		};
+		return 0;
+	};
+
+	/* ---- Validate one stem's tensors into an Exl3Source ---- */
+	auto build_source = [&](const StemGroup   &g,
+				const std::string &canon,
+				Exl3Codebook       cb,
+				Exl3Source        &src) -> int {
+		const SafetensorsRawTensor &tr = *g.trellis;
+		if (tr.dtype != PlaneDtype::I16) {
+			set_err(err, "EXL3 trellis '" + tr.raw_name + "' must be I16");
+			return -EINVAL;
+		}
+		if (tr.shape.size() != 3u && tr.shape.size() != 4u) {
+			set_err(err, "EXL3 trellis '" + tr.raw_name +
+				     "' must be [K/16, N_pad/16, 8*halves] or [E, K/16, N_pad/16, 8*halves]");
+			return -EINVAL;
+		}
+		const bool     stacked = (tr.shape.size() == 4u);
+		const size_t   off     = stacked ? 1u : 0u;
+		const uint64_t E       = stacked ? tr.shape[0] : 1u;
+		const uint64_t Kt      = tr.shape[off];
+		const uint64_t Nt      = tr.shape[off + 1u];
+		const uint64_t W16     = tr.shape[off + 2u];
+		if (E == 0u || Kt == 0u || Nt == 0u || W16 == 0u ||
+		    E > std::numeric_limits<uint32_t>::max() ||
+		    Kt > std::numeric_limits<uint32_t>::max() / 16u ||
+		    Nt > std::numeric_limits<uint32_t>::max() / 16u ||
+		    W16 > std::numeric_limits<uint32_t>::max()) {
+			set_err(err, "invalid EXL3 trellis dimensions on '" + tr.raw_name + "'");
+			return -EINVAL;
+		}
+		if ((W16 % 8u) != 0u) {
+			set_err(err, "EXL3 trellis last dim must be a multiple of 8 on '" + tr.raw_name + "'");
+			return -EINVAL;
+		}
+		const uint32_t halves = static_cast<uint32_t>(W16 / 8u);
+		if (!exl3_halves_valid(halves, cb)) {
+			set_err(err, "EXL3 trellis '" + tr.raw_name + "' has halves=" +
+				     std::to_string(halves) + " invalid for the selected codebook");
+			return -EINVAL;
+		}
+		const uint64_t K     = Kt * 16u;
+		const uint64_t N_pad = Nt * 16u;
+		if ((K % kExl3HadamardDim) != 0u || (N_pad % kExl3HadamardDim) != 0u) {
+			set_err(err, "EXL3 trellis '" + tr.raw_name +
+				     "' K and N_pad must be multiples of 128");
+			return -EINVAL;
+		}
+		const uint64_t tb = exl3_trellis_nbytes(K, N_pad, halves);
+		uint64_t       tb_total = 0u;
+		if (tb == 0u || !checked_mul_u64(tb, E, tb_total) ||
+		    tb_total != static_cast<uint64_t>(tr.nbytes)) {
+			set_err(err, "EXL3 trellis byte size mismatch on '" + tr.raw_name + "'");
+			return -EINVAL;
+		}
+
+		Exl3Info in;
+		in.K        = static_cast<uint32_t>(K);
+		in.N_pad    = static_cast<uint32_t>(N_pad);
+		in.halves   = halves;
+		in.E        = static_cast<uint32_t>(E);
+		in.stacked  = stacked;
+		in.codebook = cb;
+		in.R        = in.N_pad;
+		if (canon == "output.weight" && cfg.vocab_size > 0u &&
+		    cfg.vocab_size < in.N_pad && (in.N_pad - cfg.vocab_size) < kExl3HadamardDim)
+			in.R = cfg.vocab_size;
+
+		in.suh_legacy = (g.suh == nullptr);
+		in.svh_legacy = (g.svh == nullptr);
+		const SafetensorsRawTensor &suh = in.suh_legacy ? *g.su : *g.suh;
+		const SafetensorsRawTensor &svh = in.svh_legacy ? *g.sv : *g.svh;
+
+		bool shared = false, unused = false;
+		int  rc = validate_vec(suh, in.suh_legacy, K, E, true, shared, err);
+		if (rc != 0)
+			return rc;
+		in.suh_shared = shared;
+		rc = validate_vec(svh, in.svh_legacy, N_pad, E, false, unused, err);
+		if (rc != 0)
+			return rc;
+		in.suh_dtype = in.suh_legacy ? PlaneDtype::F16 : suh.dtype;
+		in.svh_dtype = in.svh_legacy ? PlaneDtype::F16 : svh.dtype;
+
+		src.info   = in;
+		src.trellis = tr;
+		src.suh     = suh;
+		src.svh     = svh;
+		return 0;
+	};
+
+	std::map<SfExpertKey, std::map<uint32_t, Exl3Source>> per_expert_map;
+
+	/* ---- EXL3 stems ---- */
+	for (const auto &gk : groups) {
+		const std::string &stem = gk.first;
+		const StemGroup   &g    = gk.second;
+
+		std::string canon;
+		int32_t     exp_idx   = -1;
+		std::string exp_kind;
+		uint32_t    exp_layer = 0u;
+		if (!hf_map_to_canonical(hf_strip_prefix(stem + ".weight"), cfg, canon,
+					 &exp_idx, &exp_kind, &exp_layer))
+			continue;
+
+		if (!g.trellis) {
+			set_err(err, "EXL3 sidecar tensors without '" + stem + ".trellis'");
+			return -EINVAL;
+		}
+		if (raw_tensors.count(stem + ".weight") != 0u) {
+			set_err(err, "ambiguous EXL3 stem '" + stem +
+				     "' (both .trellis and .weight present)");
+			return -EINVAL;
+		}
+		if (g.mcg && g.mul1) {
+			set_err(err, "conflicting EXL3 codebook markers (.mcg and .mul1) on '" + stem + "'");
+			return -EINVAL;
+		}
+		if (g.suh && g.su) {
+			set_err(err, "conflicting EXL3 input vectors (.suh and .su) on '" + stem + "'");
+			return -EINVAL;
+		}
+		if (g.svh && g.sv) {
+			set_err(err, "conflicting EXL3 output vectors (.svh and .sv) on '" + stem + "'");
+			return -EINVAL;
+		}
+		if (!g.suh && !g.su) {
+			set_err(err, "missing EXL3 input vector (.suh or .su) on '" + stem + "'");
+			return -EINVAL;
+		}
+		if (!g.svh && !g.sv) {
+			set_err(err, "missing EXL3 output vector (.svh or .sv) on '" + stem + "'");
+			return -EINVAL;
+		}
+		const Exl3Codebook cb = g.mul1 ? Exl3Codebook::Mul1
+				      : g.mcg  ? Exl3Codebook::Mcg
+					       : Exl3Codebook::Inst3;
+
+		Exl3Source src;
+		int rc = build_source(g, canon, cb, src);
+		if (rc != 0)
+			return rc;
+
+		if (exp_idx >= 0) {
+			if (src.info.stacked) {
+				set_err(err, "per-expert EXL3 stem '" + stem +
+					     "' must not carry a pre-stacked 4D trellis");
+				return -EINVAL;
+			}
+			auto &emap = per_expert_map[SfExpertKey{exp_layer, exp_kind}];
+			const uint32_t eidx = static_cast<uint32_t>(exp_idx);
+			if (emap.count(eidx) != 0u) {
+				set_err(err, "duplicate expert index " + std::to_string(eidx) +
+					     " for layer " + std::to_string(exp_layer) + " " +
+					     exp_kind + " (stem '" + stem + "')");
+				return -EINVAL;
+			}
+			emap.emplace(eidx, std::move(src));
+			continue;
+		}
+
+		if (recipe_index_.count(canon) != 0u) {
+			set_err(err, "duplicate canonical tensor '" + canon + "' (stem '" + stem + "')");
+			return -EINVAL;
+		}
+		Exl3CustomRecipe custom;
+		custom.is_experts = false;
+		custom.matrix = std::move(src);
+
+		Recipe rec;
+		rec.is_custom = true;
+		rec.custom_index = static_cast<uint32_t>(exl3_recipes_.size());
+		const Exl3Info &in = custom.matrix.info;
+		rec.view.name   = canon;
+		rec.view.format = WeightFormat::Exl3;
+		rec.view.type   = GgmlType::Unknown;
+		rec.view.ndims  = in.stacked ? 3u : 2u;
+		rec.view.dims[0] = in.K;
+		rec.view.dims[1] = in.R;
+		rec.view.dims[2] = in.stacked ? in.E : 1u;
+		rec.view.dims[3] = 1u;
+		rec.view.data = custom.matrix.trellis.data;
+		rec.view.nbytes = custom.matrix.trellis.nbytes;
+		rc = make_bundle(in, in.E, in.suh_shared, canon, rec.view.bundle);
+		if (rc != 0)
+			return rc;
+		WeightBundle &wb = rec.view.bundle;
+		wb.planes[0].data = custom.matrix.trellis.data;
+		wb.planes[1].data = in.suh_legacy ? nullptr : custom.matrix.suh.data;
+		wb.planes[2].data = in.svh_legacy ? nullptr : custom.matrix.svh.data;
+		wb.materialized   = !(in.suh_legacy || in.svh_legacy);
+
+		exl3_recipes_.push_back(std::move(custom));
+		rc = add_recipe(std::move(rec), err);
+		if (rc != 0)
+			return rc;
+	}
+
+	/* ---- Stack per-expert 2D EXL3 stems into 3D [K, R, E] ---- */
+	for (auto &ekv : per_expert_map) {
+		const SfExpertKey &ek = ekv.first;
+		auto &emap = ekv.second;
+		if (emap.empty())
+			continue;
+		const std::string canon =
+			"blk." + std::to_string(ek.layer) + ".ffn_" + ek.base_name + "_exps.weight";
+		const uint32_t E = (cfg.n_experts > 0u) ? cfg.n_experts
+							: static_cast<uint32_t>(emap.size());
+		if (emap.size() != E) {
+			set_err(err, "incomplete experts for " + canon + ": found " +
+				     std::to_string(emap.size()) + " of " + std::to_string(E));
+			return -EINVAL;
+		}
+
+		Exl3CustomRecipe custom;
+		custom.is_experts = true;
+		custom.experts.reserve(E);
+		for (uint32_t e = 0u; e < E; e++) {
+			auto it = emap.find(e);
+			if (it == emap.end()) {
+				set_err(err, "missing expert " + std::to_string(e) + " for " + canon);
+				return -EINVAL;
+			}
+			if (!custom.experts.empty()) {
+				const Exl3Info &a = custom.experts.front().info;
+				const Exl3Info &b = it->second.info;
+				const char *bad = nullptr;
+				if (a.K != b.K)                      bad = "K";
+				else if (a.R != b.R)                 bad = "R";
+				else if (a.N_pad != b.N_pad)         bad = "N_pad";
+				else if (a.halves != b.halves)       bad = "bit width (halves)";
+				else if (a.codebook != b.codebook)   bad = "codebook";
+				else if (a.suh_dtype != b.suh_dtype) bad = "suh dtype";
+				else if (a.svh_dtype != b.svh_dtype) bad = "svh dtype";
+				if (bad) {
+					set_err(err, std::string("unsupported mixed EXL3 experts inside ") + canon +
+						     ": expert " + std::to_string(e) +
+						     " differs from expert 0 in " + bad +
+						     " (per-expert mixed widths/codebooks cannot be stacked)");
+					return -ENOTSUP;
+				}
+			}
+			custom.experts.push_back(std::move(it->second));
+		}
+
+		if (recipe_index_.count(canon) != 0u) {
+			set_err(err, "duplicate canonical tensor '" + canon +
+			                     "' (conflicting native 3D and per-expert 2D experts)");
+			return -EINVAL;
+		}
+
+		Recipe stacked;
+		stacked.is_custom = true;
+		stacked.custom_index = static_cast<uint32_t>(exl3_recipes_.size());
+		const Exl3Info &in = custom.experts.front().info;
+		stacked.view.name    = canon;
+		stacked.view.format  = WeightFormat::Exl3;
+		stacked.view.type    = GgmlType::Unknown;
+		stacked.view.ndims   = 3u;
+		stacked.view.dims[0] = in.K;
+		stacked.view.dims[1] = in.R;
+		stacked.view.dims[2] = E;
+		stacked.view.dims[3] = 1u;
+		stacked.view.data    = nullptr; /* unmaterialized until materialize_bundle() */
+		int rc = make_bundle(in, E, false, canon, stacked.view.bundle);
+		if (rc != 0)
+			return rc;
+		stacked.view.bundle.materialized = false;
+		stacked.view.nbytes = stacked.view.bundle.planes[0].nbytes;
+
+		exl3_recipes_.push_back(std::move(custom));
+		rc = add_recipe(std::move(stacked), err);
+		if (rc != 0)
+			return rc;
+	}
+
+	/* ---- Unquantized passthrough tensors ---- */
+	for (const SafetensorsRawTensor *prt : plain) {
+		const SafetensorsRawTensor &rt = *prt;
+		const std::string &raw_name    = rt.raw_name;
+
+		std::string canon;
+		int32_t     exp_idx   = -1;
+		std::string exp_kind;
+		uint32_t    exp_layer = 0u;
+		if (hf_is_vision_key(raw_name)) {
+			if (!hf_map_vision_tensor_name(raw_name, canon))
+				continue;
+			if (canon == "vision.patch_embed.weight")
+				has_vision_ = true;
+
+		} else if (!hf_map_to_canonical(hf_strip_prefix(raw_name), cfg, canon,
+						 &exp_idx, &exp_kind, &exp_layer)) {
+			continue;
+		}
+		if (sf_is_ple_metadata_canonical(canon))
+			continue;
+		if (exp_idx >= 0) {
+			set_err(err, "unquantized per-expert tensor '" + raw_name +
+				     "' is not supported in an EXL3 checkpoint");
+			return -ENOTSUP;
+		}
+
+		Recipe rec;
+		rec.primary = rt;
+		SfCommonTransform common_kind = SfCommonTransform::Direct;
+		TensorView tv{};
+		const int crc =
+			sf_classify_common_unquantized_tensor(cfg, canon, rt, common_kind, tv, err);
+		if (crc != 0)
+			return crc;
+		rec.is_custom = false;
+		rec.common = common_kind;
+		rec.view = std::move(tv);
+
+		const int add_rc = add_recipe(std::move(rec), err);
+		if (add_rc != 0)
+			return add_rc;
+	}
+
+	hf_reconcile_model_config([this](const std::string &name) { return find_tensor(name); },
+	                          cfg);
+
+	return 0;
+}
+
+int Exl3SafetensorsStore::materialize_custom_bundle(
+	const Recipe &rec, std::vector<std::vector<uint8_t>> &plane_scratch, WeightBundle &out,
+	std::string *err) const
+{
+	plane_scratch.clear();
+	out = rec.view.bundle;
+	if (out.n_planes != 3u || out.format != WeightFormat::Exl3 ||
+	    rec.custom_index >= exl3_recipes_.size()) {
+		set_err(err, "invalid Exl3 bundle for '" + rec.view.name + "'");
+		return -EINVAL;
+	}
+	const Exl3CustomRecipe &custom = exl3_recipes_[rec.custom_index];
+
+	if (!custom.is_experts) {
+		const Exl3Info &in = custom.matrix.info;
+		out.materialized = true;
+		if (!in.suh_legacy && !in.svh_legacy)
+			return 0; /* fully zero-copy */
+
+		/* Trellis stays zero-copy; only legacy bit-packed sign planes are repacked. */
+		plane_scratch.resize(3u);
+		if (in.suh_legacy) {
+			const uint64_t n = out.planes[1].nbytes / 2u;
+			plane_scratch[1].resize(out.planes[1].nbytes);
+			unpack_signs_f16(custom.matrix.suh.data, n, plane_scratch[1].data());
+			out.planes[1].data = plane_scratch[1].data();
+		}
+		if (in.svh_legacy) {
+			const uint64_t n = out.planes[2].nbytes / 2u;
+			plane_scratch[2].resize(out.planes[2].nbytes);
+			unpack_signs_f16(custom.matrix.svh.data, n, plane_scratch[2].data());
+			out.planes[2].data = plane_scratch[2].data();
+		}
+		return 0;
+	}
+
+	if (custom.experts.empty())
+		return -EINVAL;
+
+	const Exl3Info &first = custom.experts.front().info;
+	plane_scratch.resize(3u);
+	for (uint32_t p = 0u; p < 3u; p++)
+		plane_scratch[p].reserve(out.planes[p].nbytes);
+	for (const Exl3Source &ex : custom.experts) {
+		plane_scratch[0].insert(plane_scratch[0].end(), ex.trellis.data,
+					ex.trellis.data + ex.trellis.nbytes);
+		append_vec(plane_scratch[1], ex.suh, ex.info.suh_legacy, first.K);
+		append_vec(plane_scratch[2], ex.svh, ex.info.svh_legacy, first.N_pad);
+	}
+	for (uint32_t p = 0u; p < 3u; p++) {
+		if (plane_scratch[p].size() != out.planes[p].nbytes) {
+			set_err(err, "stacked EXL3 plane size mismatch for '" + rec.view.name + "'");
+			plane_scratch.clear();
+			return -EINVAL;
+		}
+		out.planes[p].data = plane_scratch[p].data();
+	}
+	out.materialized = true;
+	return 0;
+}
+
+int Exl3SafetensorsStore::materialize_custom_expert_slice(
+	const Recipe &rec, uint32_t expert_id, std::vector<std::vector<uint8_t>> &plane_scratch,
+	WeightBundle &out, std::string *err) const
+{
+	if (rec.custom_index >= exl3_recipes_.size()) {
+		set_err(err, "invalid Exl3 bundle for '" + rec.view.name + "'");
+		return -EINVAL;
+	}
+	const Exl3CustomRecipe &custom = exl3_recipes_[rec.custom_index];
+	if (!custom.is_experts)
+		return ModelStore::materialize_expert_slice(rec.view, expert_id, plane_scratch, out,
+		                                            err);
+
+	if (expert_id >= custom.experts.size()) {
+		set_err(err, "expert_id out of range in Exl3SafetensorsStore: " + rec.view.name);
+		return -EINVAL;
+	}
+	out = rec.view.bundle;
+	if (out.n_planes != 3u || out.format != WeightFormat::Exl3) {
+		set_err(err, "invalid Exl3 bundle for '" + rec.view.name + "'");
+		return -EINVAL;
+	}
+	const Exl3Info &first = custom.experts.front().info;
+	const Exl3Source &ex = custom.experts[expert_id];
+
+	/* Plane 0 (trellis): zero-copy direct mmap view for this expert. */
+	out.planes[0].data = ex.trellis.data;
+	out.planes[0].nbytes = ex.trellis.nbytes;
+
+	/* Planes 1 (suh) & 2 (svh): zero-copy if modern float dtype (F16/BF16/F32), else unpack only this expert. */
+	const size_t suh_elem = plane_dtype_bytes(first.suh_dtype);
+	const size_t svh_elem = plane_dtype_bytes(first.svh_dtype);
+	if (suh_elem == 0u || svh_elem == 0u) {
+		set_err(err, "invalid EXL3 sign vector dtype for '" + rec.view.name + "'");
+		return -EINVAL;
+	}
+	const size_t suh_bytes = static_cast<size_t>(first.K) * suh_elem;
+	const size_t svh_bytes = static_cast<size_t>(first.N_pad) * svh_elem;
+	if (ex.info.suh_legacy || ex.info.svh_legacy)
+		plane_scratch.resize(3u);
+
+	if (ex.info.suh_legacy) {
+		plane_scratch[1].resize(suh_bytes);
+		unpack_signs_f16(ex.suh.data, first.K, plane_scratch[1].data());
+		out.planes[1].data = plane_scratch[1].data();
+		out.planes[1].nbytes = suh_bytes;
+	} else {
+		if (ex.suh.nbytes != suh_bytes) {
+			set_err(err, "EXL3 suh plane size mismatch for '" + rec.view.name +
+			                     "' expert " + std::to_string(expert_id));
+			return -EINVAL;
+		}
+		out.planes[1].data = ex.suh.data;
+		out.planes[1].nbytes = suh_bytes;
+	}
+
+	if (ex.info.svh_legacy) {
+		plane_scratch[2].resize(svh_bytes);
+		unpack_signs_f16(ex.svh.data, first.N_pad, plane_scratch[2].data());
+		out.planes[2].data = plane_scratch[2].data();
+		out.planes[2].nbytes = svh_bytes;
+	} else {
+		if (ex.svh.nbytes != svh_bytes) {
+			set_err(err, "EXL3 svh plane size mismatch for '" + rec.view.name +
+			                     "' expert " + std::to_string(expert_id));
+			return -EINVAL;
+		}
+		out.planes[2].data = ex.svh.data;
+		out.planes[2].nbytes = svh_bytes;
+	}
+	out.materialized = true;
+	return 0;
+}
+
+} /* namespace cinder */

@@ -9,8 +9,8 @@
 #ifndef CINDER_ENGINE_TTS_BACKEND_H
 #define CINDER_ENGINE_TTS_BACKEND_H
 
-#include "model_store.h"
-#include "tts_config.h"
+#include "formats/model_store.h"
+#include "core/tts_config.h"
 
 #include <cerrno>
 #include <cstddef>

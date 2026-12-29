@@ -5,7 +5,7 @@
  * mid-generation preempted slots.
  */
 #include "kv_swap_store.h"
-#include "snapshot_disk_codec.h"
+#include "core/snapshot_disk_codec.h"
 
 #include <algorithm>
 #include <cerrno>

@@ -7,7 +7,7 @@
  */
 #include "scope_store.h"
 
-#include "json.h"
+#include "base/json.h"
 #include "scope_lens.h"
 
 #include <sqlite3.h>

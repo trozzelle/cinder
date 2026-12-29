@@ -8,7 +8,7 @@
 #ifndef CINDER_ENGINE_SCOPE_LIVE_H
 #define CINDER_ENGINE_SCOPE_LIVE_H
 
-#include "scope_types.h"
+#include "core/scope_types.h"
 
 #include <atomic>
 #include <condition_variable>

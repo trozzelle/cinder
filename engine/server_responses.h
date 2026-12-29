@@ -20,9 +20,9 @@
 #ifndef CINDER_ENGINE_SERVER_RESPONSES_H
 #define CINDER_ENGINE_SERVER_RESPONSES_H
 
-#include "json.h"
+#include "base/json.h"
 #include "media_ingest.h"
-#include "tool_call.h"
+#include "text/tool_call.h"
 
 #include <cstdint>
 #include <optional>

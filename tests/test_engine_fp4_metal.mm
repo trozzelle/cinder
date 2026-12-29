@@ -27,16 +27,16 @@
 #import <mach-o/dyld.h>
 
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "json.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
 #include "kernels/metal_params.h"
 #include "metal_quant_fp4.h"
 #include "metal_quant_ops.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "moe_grouping.h"
-#include "quant_format.h"
-#include "quant_fp4.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "core/moe_grouping.h"
+#include "quant/quant_format.h"
+#include "quant/quant_fp4.h"
 #include "metal_ops_embedded.inc"
 
 #include <algorithm>

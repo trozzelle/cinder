@@ -8,8 +8,8 @@
 #ifndef CINDER_ENGINE_MOE_COLD_CPU_H
 #define CINDER_ENGINE_MOE_COLD_CPU_H
 
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "moe_expert_cache.h"
 
 #include <cstddef>

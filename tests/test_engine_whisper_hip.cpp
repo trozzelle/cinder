@@ -12,10 +12,10 @@
  *   - Live R9700 HIP-vs-CPU parity (max_abs < 5e-3 + exact argmax) when an R9700 is attached
  */
 
-#include "artifact_paths.h"
-#include "audio_config.h"
+#include "base/artifact_paths.h"
+#include "core/audio_config.h"
 #include "mock_hip.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 #include "whisper_backend.h"
 
 #include <algorithm>

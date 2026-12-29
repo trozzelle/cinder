@@ -7,7 +7,7 @@
 
 #include "cli/cinder_quantize.h"
 #include "cli/cinder_models.h"
-#include "json.h"
+#include "base/json.h"
 
 #include <algorithm>
 #include <cctype>

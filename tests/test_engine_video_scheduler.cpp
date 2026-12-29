@@ -11,11 +11,11 @@
  *   - Test 4: Interleaved [image_0, video_0, image_1] request succeeds end-to-end
  *   - Test 5: Invalid slice_offset out of range or missing video_index fails cleanly with -EINVAL
  */
-#include "json.h"
+#include "base/json.h"
 #include "scheduler.h"
 #include "scripted_qwen3_synth.h"
-#include "tokenizer.h"
-#include "vision_config.h"
+#include "text/tokenizer.h"
+#include "core/vision_config.h"
 #include "vision_embed_cache.h"
 #include "vision_image.h"
 #include "vision_preprocess.h"

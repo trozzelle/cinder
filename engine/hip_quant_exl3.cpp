@@ -17,7 +17,7 @@
 
 #include "hip_quant_exl3.h"
 
-#include "quant_exl3.h"
+#include "quant/quant_exl3.h"
 
 #include <cerrno>
 #include <cstdint>

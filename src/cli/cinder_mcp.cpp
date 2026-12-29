@@ -10,9 +10,9 @@
 
 #include "cli/cinder_speak.h"
 #include "cli/cinder_transcribe.h"
-#include "engine_options.h"
-#include "json.h"
-#include "net_socket.h"
+#include "core/engine_options.h"
+#include "base/json.h"
+#include "base/net_socket.h"
 
 #include <algorithm>
 #include <atomic>

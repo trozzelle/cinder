@@ -15,13 +15,13 @@
  * Run with `--metal` to additionally compare SingleMetal (with the PrefixCache) against SingleCpu.
  */
 
-#include "gguf.h"
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "quant_encode.h"
-#include "quant_format.h"
+#include "formats/gguf.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "quant/quant_encode.h"
+#include "quant/quant_format.h"
 #include "scheduler.h"
 #include "server.h"
 

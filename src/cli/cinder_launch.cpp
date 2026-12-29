@@ -6,10 +6,10 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
-#include "engine_options.h"
-#include "json.h"
-#include "model_alias.h"
-#include "net_socket.h"
+#include "core/engine_options.h"
+#include "base/json.h"
+#include "base/model_alias.h"
+#include "base/net_socket.h"
 
 #include <algorithm>
 #include <cctype>

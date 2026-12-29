@@ -6,7 +6,7 @@
  * release after the grace period, non-fatal acquire failure with recovery, Lease move semantics, and an idempotent
  * shutdown() that releases immediately (including when it races an in-flight acquire).
  */
-#include "keep_awake.h"
+#include "base/keep_awake.h"
 
 #include <atomic>
 #include <chrono>

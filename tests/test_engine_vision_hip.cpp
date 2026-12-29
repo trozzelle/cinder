@@ -18,13 +18,13 @@
  *                                  Requires CINDER_HSACO (see `make test-engine-vision-hip`).
  */
 #include "backend.h"
-#include "artifact_paths.h"
+#include "base/artifact_paths.h"
 #include "hip_graph_cache.h"
 #include "mock_hip.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "vision_backend.h"
-#include "vision_config.h"
+#include "core/vision_config.h"
 #include "vision_preprocess.h"
 
 #include <algorithm>

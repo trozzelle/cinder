@@ -9,7 +9,7 @@
 #include "cli/cinder_scope.h"
 #include "scope_router.h"
 #include "scope_store.h"
-#include "json.h"
+#include "base/json.h"
 #include "scope_lens.h"
 
 #include <arpa/inet.h>

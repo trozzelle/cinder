@@ -9,7 +9,7 @@
 #ifndef CINDER_ENGINE_AUDIO_ENCODE_H
 #define CINDER_ENGINE_AUDIO_ENCODE_H
 
-#include "audio_encode_pcm.h"
+#include "base/audio_encode_pcm.h"
 
 #include <cstddef>
 #include <cstdint>

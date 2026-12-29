@@ -3,8 +3,8 @@
  */
 
 #include "cli/cinder_http_client.h"
-#include "http_transport.h"
-#include "net_socket.h"
+#include "base/http_transport.h"
+#include "base/net_socket.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

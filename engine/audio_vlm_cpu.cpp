@@ -10,8 +10,8 @@
 #include "audio_vlm_backend.h"
 
 #include "audio_mel.h"
-#include "quant_format.h"
-#include "weight_materializer.h"
+#include "quant/quant_format.h"
+#include "formats/weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>

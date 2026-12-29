@@ -7,7 +7,7 @@
 #ifndef CINDER_ENGINE_TTS_ENGINE_H
 #define CINDER_ENGINE_TTS_ENGINE_H
 
-#include "tts_config.h"
+#include "core/tts_config.h"
 #include "tts_voice_cache.h"
 
 #include <cerrno>

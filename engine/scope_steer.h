@@ -9,7 +9,7 @@
 #define CINDER_ENGINE_SCOPE_STEER_H
 
 #include "scope_lens.h"
-#include "scope_types.h"
+#include "core/scope_types.h"
 
 #include <cstdint>
 #include <map>

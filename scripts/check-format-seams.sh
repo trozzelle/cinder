@@ -273,9 +273,12 @@ def check_no_legacy_mlx_ggml_refs(relpath: str, src: str) -> list[str]:
 
 def is_weight_format_allowed(relpath: str) -> bool:
     parts = pathlib.PurePosixPath(relpath).parts
-    if len(parts) != 2 or parts[0] != "engine":
+    if len(parts) == 2 and parts[0] == "engine":
+        base = parts[1]
+    elif len(parts) == 3 and parts[0] == "src" and parts[1] in ("core", "quant", "formats", "fit"):
+        base = parts[2]
+    else:
         return False
-    base = parts[1]
     return any(fnmatch.fnmatchcase(base, pat) for pat in WEIGHT_FORMAT_ALLOWLIST_PATTERNS)
 
 
@@ -743,7 +746,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/backend_cpu.cpp",
         "engine/backend_metal.mm",
         "engine/backend_hip.cpp",
-        "engine/model_weight_manifest.cpp",
+        "src/formats/model_weight_manifest.cpp",
         "engine/scheduler.cpp",
         "engine/scheduler_exec.cpp",
     )
@@ -751,21 +754,25 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         if not (root / rel).is_file():
             errors.append(f"missing expected file: {rel}")
 
-    for path in sorted((root / "engine").rglob("*")):
-        if not path.is_file() or path.suffix not in (".h", ".cpp", ".mm", ".metal", ".hip"):
-            continue
+    scan_files: list[pathlib.Path] = []
+    for scan_root in (root / "engine", root / "src"):
+        if scan_root.is_dir():
+            for path in sorted(scan_root.rglob("*")):
+                if path.is_file() and path.suffix in (".h", ".cpp", ".mm", ".metal", ".hip"):
+                    scan_files.append(path)
+
+    for path in scan_files:
         rel = path.relative_to(root).as_posix()
         if not is_weight_format_allowed(rel):
             errors.extend(check_no_weight_format_in_code(rel, path.read_text(encoding="utf-8")))
 
     # 2. GgmlType must stay strictly pure GGUF, with zero legacy GgmlType::MLX_* refs.
-    mc_src = read_rel("engine/model_config.h")
+    mc_src = read_rel("src/core/model_config.h")
     if mc_src:
-        errors.extend(check_ggml_type_pure("engine/model_config.h", mc_src))
-    for path in sorted((root / "engine").rglob("*")):
-        if path.is_file() and path.suffix in (".h", ".cpp", ".mm", ".metal", ".hip"):
-            rel = path.relative_to(root).as_posix()
-            errors.extend(check_no_legacy_mlx_ggml_refs(rel, path.read_text(encoding="utf-8")))
+        errors.extend(check_ggml_type_pure("src/core/model_config.h", mc_src))
+    for path in scan_files:
+        rel = path.relative_to(root).as_posix()
+        errors.extend(check_no_legacy_mlx_ggml_refs(rel, path.read_text(encoding="utf-8")))
 
     # 3. Multi-plane VRAM/upload accounting must use TensorView::total_nbytes() / weight_plane_*_span().
     for rel in (
@@ -773,8 +780,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/scheduler_exec.cpp",
         "engine/backend_metal.mm",
         "engine/backend_hip.cpp",
-        "engine/model_fit.cpp",
-        "engine/model_memory_geometry.cpp",
+        "src/fit/model_fit.cpp",
+        "src/fit/model_memory_geometry.cpp",
     ):
         src = read_rel(rel)
         if src:
@@ -782,19 +789,19 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
 
     # 4. Format loader header isolation (covers gguf, hf_config, fitq_store, safetensors_hf, and all *_safetensors.{h,cpp}).
     fixed_include_rules = {
-        "engine/gguf.h": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
-        "engine/gguf.cpp": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
-        "engine/hf_config.h": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
-        "engine/hf_config.cpp": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
-        "engine/safetensors_hf.h": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
-        "engine/safetensors_hf.cpp": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "src/formats/gguf.h": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "src/formats/gguf.cpp": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "src/formats/hf_config.h": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "src/formats/hf_config.cpp": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "src/formats/safetensors_hf.h": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "src/formats/safetensors_hf.cpp": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
     }
     for rel, (forbidden, allow) in fixed_include_rules.items():
         src = read_rel(rel)
         if src:
             errors.extend(check_forbidden_includes(rel, src, forbidden, allow))
 
-    for rel in ("engine/fitq_store.h", "engine/fitq_store.cpp"):
+    for rel in ("src/formats/fitq_store.h", "src/formats/fitq_store.cpp"):
         p = root / rel
         if p.is_file():
             errors.extend(
@@ -806,18 +813,20 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                 )
             )
 
-    for path in sorted((root / "engine").glob("*_safetensors.*")):
-        if path.is_file() and path.suffix in (".h", ".cpp"):
-            rel = path.relative_to(root).as_posix()
-            own_hdr = path.stem + ".h"
-            errors.extend(
-                check_forbidden_includes(
-                    rel,
-                    path.read_text(encoding="utf-8"),
-                    ["gguf.h", "*_safetensors.h", "fitq_store.h"],
-                    allow={own_hdr},
+    formats_dir = root / "src/formats"
+    if formats_dir.is_dir():
+        for path in sorted(formats_dir.glob("*_safetensors.*")):
+            if path.is_file() and path.suffix in (".h", ".cpp"):
+                rel = path.relative_to(root).as_posix()
+                own_hdr = path.stem + ".h"
+                errors.extend(
+                    check_forbidden_includes(
+                        rel,
+                        path.read_text(encoding="utf-8"),
+                        ["gguf.h", "*_safetensors.h", "fitq_store.h"],
+                        allow={own_hdr},
+                    )
                 )
-            )
     # 5. Modular per-format GPU kernels, cross-include isolation, and build wiring.
     metal_ops_src = read_rel("engine/kernels/metal_ops.metal")
     hip_ops_src = read_rel("engine/kernels/r9700_ops.hip")
@@ -899,9 +908,15 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
 
 def run_self_tests() -> None:
     # 1. Comment stripping + WeightFormat allowlist.
+    assert is_weight_format_allowed("src/core/model_config.h")
+    assert is_weight_format_allowed("src/quant/quant_format.cpp")
+    assert is_weight_format_allowed("src/quant/quant_exl3.cpp")
+    assert is_weight_format_allowed("src/fit/quant_isq.cpp")
+    assert is_weight_format_allowed("src/formats/fitq_store.cpp")
     assert is_weight_format_allowed("engine/model_config.h")
-    assert is_weight_format_allowed("engine/quant_format.cpp")
-    assert is_weight_format_allowed("engine/quant_exl3.cpp")
+    assert not is_weight_format_allowed("src/formats/model_store.cpp")
+    assert not is_weight_format_allowed("src/formats/hf_config.cpp")
+    assert not is_weight_format_allowed("src/base/json.cpp")
     assert is_weight_format_allowed("engine/metal_quant_ops.mm")
     assert is_weight_format_allowed("engine/metal_quant_exl3.mm")
     assert is_weight_format_allowed("engine/hip_quant_ops.cpp")

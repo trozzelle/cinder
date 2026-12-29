@@ -10,12 +10,12 @@
 
 #include "cli/cinder_models.h"
 #include "cli/cinder_toml.h"
-#include "engine_config.h"
-#include "engine_options.h"
-#include "net_socket.h"
-#include "lora.h"
-#include "tts_config.h"
-#include "vision_config.h"
+#include "core/engine_config.h"
+#include "core/engine_options.h"
+#include "base/net_socket.h"
+#include "formats/lora.h"
+#include "core/tts_config.h"
+#include "core/vision_config.h"
 
 #include <algorithm>
 #include <cctype>

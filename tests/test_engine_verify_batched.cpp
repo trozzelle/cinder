@@ -15,7 +15,7 @@
 
 #include "backend.h"
 #include "mini_gguf.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 
 #include <cmath>
 #include <cstdio>

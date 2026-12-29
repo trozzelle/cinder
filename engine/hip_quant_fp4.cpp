@@ -18,7 +18,7 @@
 
 #include "hip_quant_fp4.h"
 
-#include "quant_fp4.h"
+#include "quant/quant_fp4.h"
 
 #include <cerrno>
 #include <cstdint>

@@ -6,9 +6,9 @@
  * and scheduler calibration override resolution.
  */
 
-#include "calibration.h"
-#include "cli_options.h"
-#include "model_fit.h"
+#include "fit/calibration.h"
+#include "fit/cli_options.h"
+#include "fit/model_fit.h"
 #include "scheduler.h"
 
 #include <cassert>

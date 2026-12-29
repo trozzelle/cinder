@@ -15,13 +15,13 @@
  *   - Live R9700 CPU-vs-HIP numerical parity when an R9700 is attached
  */
 
-#include "hf_config.h"
-#include "json.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
 #include "mock_hip.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "tts_backend.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 
 #include <algorithm>
 #include <array>

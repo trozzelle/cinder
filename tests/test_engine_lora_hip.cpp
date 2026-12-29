@@ -16,12 +16,12 @@
  */
 
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "lora.h"
+#include "quant/ggml_dequant.h"
+#include "formats/lora.h"
 #include "mini_gguf.h"
 #include "mock_hip.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 
 #include <algorithm>
 #include <cerrno>

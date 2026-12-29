@@ -12,8 +12,8 @@
 
 #include "metal_quant_fitq.h"
 #include "kernels/metal_params.h"
-#include "log.h"
-#include "quant_fitq.h"
+#include "base/log.h"
+#include "quant/quant_fitq.h"
 
 #include <algorithm>
 #include <cerrno>

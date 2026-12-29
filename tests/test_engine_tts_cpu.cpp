@@ -12,17 +12,17 @@
  *   - AudioWsola time-scaling (1.0x bypass + NaN/Inf clamping, 0.5x/2.0x 440 Hz pitch preservation,
  *     streaming chunked smoothness) & audio_encode_pcm (WAV header, S16LE clamping, rejections)
  */
-#include "audio_encode_pcm.h"
+#include "base/audio_encode_pcm.h"
 #include "audio_wsola.h"
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_fit.h"
-#include "model_store.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
 #include "qwen3_tts_model.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 #include "tts_backend.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 
 #include <algorithm>
 #include <array>

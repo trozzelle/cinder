@@ -9,7 +9,7 @@
 #define CINDER_CLI_HTTP_CLIENT_H
 
 #include "cli/cinder_paths.h"
-#include "http_transport.h"
+#include "base/http_transport.h"
 
 #include <csignal>
 #include <cstddef>

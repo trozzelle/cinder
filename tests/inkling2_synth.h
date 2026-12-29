@@ -9,7 +9,7 @@
 #ifndef CINDER_TESTS_INKLING2_SYNTH_H
 #define CINDER_TESTS_INKLING2_SYNTH_H
 
-#include "ggml_dequant.h"
+#include "quant/ggml_dequant.h"
 
 #include <cstdint>
 #include <cstring>

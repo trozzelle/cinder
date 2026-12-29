@@ -8,9 +8,9 @@
 #include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
 #include "cli/cinder_daemon_check.h"
-#include "http_transport.h"
-#include "json.h"
-#include "net_socket.h"
+#include "base/http_transport.h"
+#include "base/json.h"
+#include "base/net_socket.h"
 #include "scope_router.h"
 #include "scope_store.h"
 

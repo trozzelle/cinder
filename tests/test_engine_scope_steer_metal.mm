@@ -18,9 +18,9 @@
 #include "backend.h"
 #include "inkling2_synth.h"
 #include "kv_block_pool.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "scope_types.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "core/scope_types.h"
 
 #include <algorithm>
 #include <cmath>

@@ -7,7 +7,7 @@
  */
 
 #include "scheduler_topology.h"
-#include "log.h"
+#include "base/log.h"
 #include "scheduler.h"
 #include "scope_lens.h"
 

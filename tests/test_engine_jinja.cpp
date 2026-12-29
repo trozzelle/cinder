@@ -5,9 +5,9 @@
  * engine (engine/jinja.{h,cpp}), JsonDumpsOptions extensions, and Tokenizer
  * chat-template integration.
  */
-#include "jinja.h"
-#include "json.h"
-#include "tokenizer.h"
+#include "text/jinja.h"
+#include "base/json.h"
+#include "text/tokenizer.h"
 
 #include <cerrno>
 #include <cstdio>

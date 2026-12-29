@@ -16,11 +16,11 @@
 
 #include "backend.h"
 #include "cli/cinder_quantize_gguf.h"
-#include "ggml_dequant.h"
-#include "gguf.h"
-#include "gguf_writer.h"
-#include "model_config.h"
-#include "quant_encode.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
+#include "formats/gguf_writer.h"
+#include "core/model_config.h"
+#include "quant/quant_encode.h"
 
 #include <cerrno>
 #include <cmath>

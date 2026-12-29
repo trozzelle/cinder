@@ -14,9 +14,9 @@
  */
 
 #include "backend.h"
-#include "eagle3_model.h"
+#include "formats/eagle3_model.h"
 #include "mini_gguf.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 #include "spec_drafter.h"
 
 #include <cmath>

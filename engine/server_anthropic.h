@@ -19,9 +19,9 @@
 #ifndef CINDER_ENGINE_SERVER_ANTHROPIC_H
 #define CINDER_ENGINE_SERVER_ANTHROPIC_H
 
-#include "json.h"
-#include "tool_call.h"
-#include "vision_config.h"
+#include "base/json.h"
+#include "text/tool_call.h"
+#include "core/vision_config.h"
 #include "vision_image.h"
 
 #include <cstdint>

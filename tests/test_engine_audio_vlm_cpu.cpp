@@ -13,9 +13,9 @@
 #include "audio_embed_cache.h"
 #include "audio_mel.h"
 #include "audio_vlm_backend.h"
-#include "audio_vlm_config.h"
-#include "hf_config.h"
-#include "model_store.h"
+#include "core/audio_vlm_config.h"
+#include "formats/hf_config.h"
+#include "formats/model_store.h"
 
 #include <cmath>
 #include <cstdint>

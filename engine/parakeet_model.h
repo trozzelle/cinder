@@ -10,7 +10,7 @@
 #define CINDER_ENGINE_PARAKEET_MODEL_H
 
 #include "parakeet_backend.h"
-#include "parakeet_config.h"
+#include "core/parakeet_config.h"
 #include "stt_engine.h"
 
 #include <cstdint>

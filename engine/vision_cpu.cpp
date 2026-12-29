@@ -8,9 +8,9 @@
 
 #include "vision_backend.h"
 
-#include "model_config.h"
-#include "quant_format.h"
-#include "weight_materializer.h"
+#include "core/model_config.h"
+#include "quant/quant_format.h"
+#include "formats/weight_materializer.h"
 
 #include <algorithm>
 #include <cerrno>

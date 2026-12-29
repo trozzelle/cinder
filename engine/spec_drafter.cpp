@@ -8,9 +8,9 @@
 #include "spec_drafter.h"
 
 #include "backend.h"
-#include "sampling.h"
-#include "token_constraint.h"
-#include "tokenizer.h"
+#include "text/sampling.h"
+#include "text/token_constraint.h"
+#include "text/tokenizer.h"
 
 #include <macrdna/metal.h>
 

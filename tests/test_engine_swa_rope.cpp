@@ -7,20 +7,20 @@
  * SWA ring lifecycle/snapshots, and CpuRefBackend SWA + RoPE reference execution.
  */
 #include "backend_state_coordinator.h"
-#include "gguf.h"
-#include "hf_config.h"
+#include "formats/gguf.h"
+#include "formats/hf_config.h"
 #include "kv_block_pool.h"
-#include "mla_model.h"
-#include "model_config.h"
-#include "json.h"
-#include "model_fit.h"
-#include "model_store.h"
+#include "core/mla_model.h"
+#include "core/model_config.h"
+#include "base/json.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
 #include <unistd.h>
 #include "backend.h"
 #include <map>
 #include <memory>
-#include "rope_math.h"
-#include "tokenizer.h"
+#include "core/rope_math.h"
+#include "text/tokenizer.h"
 #include "scheduler.h"
 
 #include <cerrno>

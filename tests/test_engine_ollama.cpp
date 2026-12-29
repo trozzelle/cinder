@@ -8,7 +8,7 @@
  *     versus non-streaming parity, tool calls, format json / JSON Schema, think and thinking budgets, error
  *     envelopes, --api-key, the loopback Host check and request-size limits.
  */
-#include "json.h"
+#include "base/json.h"
 #include "scheduler.h"
 #include "scripted_qwen3_synth.h"
 #include "server.h"

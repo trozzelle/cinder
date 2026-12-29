@@ -23,8 +23,8 @@
 
 #include "metal_quant_exl3.h"
 #include "kernels/metal_params.h"
-#include "log.h"
-#include "quant_exl3.h"
+#include "base/log.h"
+#include "quant/quant_exl3.h"
 
 #include <algorithm>
 #include <atomic>

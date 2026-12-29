@@ -10,8 +10,8 @@
 #define CINDER_ENGINE_AUDIO_VLM_BACKEND_H
 
 #include "audio_embed_cache.h"
-#include "audio_vlm_config.h"
-#include "model_store.h"
+#include "core/audio_vlm_config.h"
+#include "formats/model_store.h"
 
 #include <cerrno>
 #include <cstddef>

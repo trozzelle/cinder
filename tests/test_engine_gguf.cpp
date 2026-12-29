@@ -5,12 +5,12 @@
  * engine/tokenizer.cpp using an in-process synthetic GGUF v2/v3 writer.
  */
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "gguf.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "quant_format.h"
-#include "tokenizer.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "quant/quant_format.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <cerrno>

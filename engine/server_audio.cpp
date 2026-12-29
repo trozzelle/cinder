@@ -5,11 +5,11 @@
  * /v1/audio/speech, and /v1/audio/voices*.
  */
 #include "server_audio.h"
-#include "audio_config.h"
-#include "http_multipart.h"
-#include "json.h"
+#include "core/audio_config.h"
+#include "base/http_multipart.h"
+#include "base/json.h"
 #include "media_ingest.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 #include "whisper_model.h"
 
 #include <algorithm>

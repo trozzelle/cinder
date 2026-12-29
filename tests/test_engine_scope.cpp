@@ -12,13 +12,13 @@
  */
 #include "backend.h"
 #include "inkling2_synth.h"
-#include "json.h"
-#include "model_store.h"
-#include "sampling.h"
+#include "base/json.h"
+#include "formats/model_store.h"
+#include "text/sampling.h"
 #include "scheduler.h"
 #include "scope_lens.h"
-#include "scope_types.h"
-#include "tokenizer.h"
+#include "core/scope_types.h"
+#include "text/tokenizer.h"
 #include <cmath>
 #include <cstdio>
 #include <filesystem>

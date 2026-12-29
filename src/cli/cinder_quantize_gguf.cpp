@@ -8,10 +8,10 @@
  */
 #include "cli/cinder_quantize_gguf.h"
 
-#include "gguf.h"
-#include "gguf_writer.h"
-#include "quant_encode.h"
-#include "quant_format.h"
+#include "formats/gguf.h"
+#include "formats/gguf_writer.h"
+#include "quant/quant_encode.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <atomic>

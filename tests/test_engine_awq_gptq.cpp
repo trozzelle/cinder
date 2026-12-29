@@ -3,13 +3,13 @@
  * AutoGPTQ/GPTQModel 4-bit & 8-bit, gptq/gptq_v2, sym/asym, desc_act false/true).
  */
 
-#include "awq_gptq_safetensors.h"
+#include "formats/awq_gptq_safetensors.h"
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "json.h"
-#include "model_store.h"
-#include "quant_awq_gptq.h"
-#include "quant_format.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "formats/model_store.h"
+#include "quant/quant_awq_gptq.h"
+#include "quant/quant_format.h"
 #include "test_fixtures.h"
 
 #include <algorithm>

@@ -14,7 +14,7 @@
  */
 #include "backend.h"
 #include "backend_state_coordinator.h"
-#include "model_config.h"
+#include "core/model_config.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
 

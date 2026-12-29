@@ -9,7 +9,7 @@
  *   - Uniform STT/TTS backend factory validation
  */
 #include "model_session_bootstrap.h"
-#include "json.h"
+#include "base/json.h"
 #include "metal_runtime.h"
 #include "mini_gguf.h"
 #include "mock_hip.h"

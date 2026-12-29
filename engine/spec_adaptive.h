@@ -8,7 +8,7 @@
 #ifndef CINDER_ENGINE_SPEC_ADAPTIVE_H
 #define CINDER_ENGINE_SPEC_ADAPTIVE_H
 
-#include "spec_config.h"
+#include "core/spec_config.h"
 
 #include <cstdint>
 

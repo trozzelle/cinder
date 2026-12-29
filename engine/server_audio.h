@@ -12,7 +12,7 @@
 #ifndef CINDER_ENGINE_SERVER_AUDIO_H
 #define CINDER_ENGINE_SERVER_AUDIO_H
 
-#include "audio_encode_pcm.h"
+#include "base/audio_encode_pcm.h"
 #include "stt_engine.h"
 #include "tts_voice_cache.h"
 

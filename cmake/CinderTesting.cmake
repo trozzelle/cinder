@@ -66,7 +66,6 @@ function(cinder_add_fuzz_target)
   add_executable("${ARG_NAME}" ${ARG_SRCS})
   target_include_directories("${ARG_NAME}" PRIVATE
     "${CMAKE_SOURCE_DIR}/src"
-    "${CMAKE_SOURCE_DIR}/engine"
     "${CMAKE_SOURCE_DIR}/tests"
   )
   target_link_libraries("${ARG_NAME}" PRIVATE cinder_common_cxx Threads::Threads)

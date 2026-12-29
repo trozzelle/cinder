@@ -9,7 +9,7 @@
  *      transfer_batch (-EIO) with zero leaked physical blocks and non-KV reset
  */
 #include "backend_state_coordinator.h"
-#include "snapshot_disk_codec.h"
+#include "core/snapshot_disk_codec.h"
 
 #include <atomic>
 #include <cassert>

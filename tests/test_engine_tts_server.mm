@@ -19,16 +19,16 @@
  */
 #include "audio_decode.h"
 #include "audio_encode.h"
-#include "audio_encode_pcm.h"
+#include "base/audio_encode_pcm.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router.h"
 #include "cli/cinder_router_config.h"
 #include "cli/cinder_speak.h"
-#include "json.h"
-#include "model_fit.h"
+#include "base/json.h"
+#include "fit/model_fit.h"
 #include "scripted_qwen3_synth.h"
 #include "server.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

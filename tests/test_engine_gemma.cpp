@@ -7,18 +7,18 @@
  * chat fallback, Gemma tool format), and CpuRefBackend parity.
  */
 #include "backend.h"
-#include "gguf.h"
-#include "hf_config.h"
-#include "json.h"
+#include "formats/gguf.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
 #include "kv_block_pool.h"
-#include "model_fit.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "model_weight_manifest.h"
-#include "rope_math.h"
+#include "fit/model_fit.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "formats/model_weight_manifest.h"
+#include "core/rope_math.h"
 #include "scheduler.h"
-#include "tokenizer.h"
-#include "tool_call.h"
+#include "text/tokenizer.h"
+#include "text/tool_call.h"
 
 #include <cerrno>
 #include <cmath>

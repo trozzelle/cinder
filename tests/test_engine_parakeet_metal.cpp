@@ -10,12 +10,12 @@
  *   - Joint ReLU network + end-to-end ParakeetEngine text & timestamps parity
  *   - MLX channels-last, PyTorch channels-first, and MLX 4-bit quantized weights
  */
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "parakeet_backend.h"
-#include "parakeet_config.h"
+#include "core/parakeet_config.h"
 #include "parakeet_model.h"
 #include "stt_engine.h"
 

@@ -20,11 +20,11 @@
 
 #include "backend.h"
 #include "backend_state_coordinator.h"
-#include "ggml_dequant.h"
-#include "gguf.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
 #include "kv_block_pool.h"
-#include "model_config.h"
-#include "quant_format.h"
+#include "core/model_config.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cerrno>

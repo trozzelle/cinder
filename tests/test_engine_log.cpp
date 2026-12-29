@@ -14,7 +14,7 @@
  *  10. Pluggable register_sink() and macOS OsLogSink smoke check
  */
 
-#include "log.h"
+#include "base/log.h"
 
 #include <atomic>
 #include <chrono>

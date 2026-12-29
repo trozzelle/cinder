@@ -11,7 +11,7 @@
 #include "scope_jobs.h"
 #include "scope_lens.h"
 #include "scope_router.h"
-#include "scope_types.h"
+#include "core/scope_types.h"
 
 #include <atomic>
 #include <condition_variable>

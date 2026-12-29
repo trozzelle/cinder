@@ -15,10 +15,10 @@
  */
 
 #include "backend.h"
-#include "gguf.h"
+#include "formats/gguf.h"
 #include "mock_hip.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>

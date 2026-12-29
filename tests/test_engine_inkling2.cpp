@@ -12,14 +12,14 @@
 
 #include "backend.h"
 #include <macrdna/metal.h>
-#include "ggml_dequant.h"
-#include "gguf.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
 #include "hip_quant_ops.h"
 #include "inkling2_model.h"
 #include "inkling2_synth.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "quant_format.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "quant/quant_format.h"
 #include "scheduler.h"
 
 #include <algorithm>

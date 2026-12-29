@@ -22,10 +22,10 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
-#include "eagle3_model.h"
-#include "ggml_dequant.h"
+#include "formats/eagle3_model.h"
+#include "quant/ggml_dequant.h"
 #include "mini_gguf.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 #include "sidecar_metal.h"
 #include "spec_drafter.h"
 

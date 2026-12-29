@@ -23,10 +23,10 @@
 #include "cli/cinder_ollama_store.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router_config.h"
-#include "http_transport.h"
-#include "keep_awake.h"
-#include "log.h"
-#include "net_socket.h"
+#include "base/http_transport.h"
+#include "base/keep_awake.h"
+#include "base/log.h"
+#include "base/net_socket.h"
 
 #include <atomic>
 #include <condition_variable>

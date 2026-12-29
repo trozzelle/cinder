@@ -17,8 +17,8 @@
 #include "metal_quant_fitq.h"
 #include "metal_quant_awq_gptq.h"
 #include "kernels/metal_params.h"
-#include "log.h"
-#include "quant_format.h"
+#include "base/log.h"
+#include "quant/quant_format.h"
 
 #include <cerrno>
 #include <cmath>

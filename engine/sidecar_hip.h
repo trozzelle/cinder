@@ -10,8 +10,8 @@
 #define CINDER_ENGINE_SIDECAR_HIP_H
 
 #include "backend.h"
-#include "dflash2_model.h"
-#include "eagle3_model.h"
+#include "formats/dflash2_model.h"
+#include "formats/eagle3_model.h"
 #include "hip_quant_ops.h"
 #include "hip_runtime.h"
 #include "spec_drafter.h"

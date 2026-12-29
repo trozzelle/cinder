@@ -8,13 +8,13 @@
  * CpuRefBackend forward-pass parity (dense + Qwen3.5 MoE).
  */
 #include "backend.h"
-#include "fp8_safetensors.h"
-#include "ggml_dequant.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "quant_format.h"
-#include "safetensors_hf.h"
+#include "formats/fp8_safetensors.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "quant/quant_format.h"
+#include "formats/safetensors_hf.h"
 #include "test_fixtures.h"
 
 #include <algorithm>

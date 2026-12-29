@@ -23,18 +23,18 @@
 #import <Metal/Metal.h>
 #import <mach-o/dyld.h>
 
-#include "awq_gptq_safetensors.h"
+#include "formats/awq_gptq_safetensors.h"
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "json.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
 #include "kernels/metal_params.h"
 #include "metal_quant_awq_gptq.h"
 #include "metal_quant_ops.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "moe_grouping.h"
-#include "quant_awq_gptq.h"
-#include "quant_format.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "core/moe_grouping.h"
+#include "quant/quant_awq_gptq.h"
+#include "quant/quant_format.h"
 #include "metal_ops_embedded.inc"
 
 #include <algorithm>

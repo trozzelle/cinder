@@ -10,11 +10,11 @@
  */
 
 #include "backend.h"
-#include "cli_options.h"
-#include "dflash2_model.h"
-#include "ggml_dequant.h"
+#include "fit/cli_options.h"
+#include "formats/dflash2_model.h"
+#include "quant/ggml_dequant.h"
 #include "mini_gguf.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 #include "scheduler.h"
 
 #include <algorithm>

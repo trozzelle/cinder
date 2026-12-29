@@ -194,6 +194,7 @@ def check_forbidden_zero_gpu_inc(inc: str) -> bool:
 
 def walk_zero_gpu_includes(root: pathlib.Path, entry_rel: str) -> list[str]:
     errs: list[str] = []
+    src_dir = root / "src"
     engine_dir = root / "engine"
     visited: set[str] = set()
 
@@ -213,13 +214,11 @@ def walk_zero_gpu_includes(root: pathlib.Path, entry_rel: str) -> list[str]:
                 )
                 continue
             if delim == '"':
-                cand_local = cur_dir / inc
-                cand_eng = engine_dir / inc
                 nxt: pathlib.Path | None = None
-                if cand_local.is_file():
-                    nxt = cand_local
-                elif cand_eng.is_file():
-                    nxt = cand_eng
+                for cand in (cur_dir / inc, src_dir / inc, engine_dir / inc):
+                    if cand.is_file():
+                        nxt = cand
+                        break
                 if nxt is not None:
                     nxt_rel = nxt.resolve().relative_to(root.resolve()).as_posix()
                     visit(nxt_rel, [*chain, nxt_rel])
@@ -243,21 +242,22 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/metal_runtime.mm",
         "engine/hip_runtime.h",
         "engine/hip_runtime.cpp",
-        "engine/weight_materializer.h",
-        "engine/weight_materializer.cpp",
-        "engine/quant_format.h",
+        "src/formats/weight_materializer.h",
+        "src/formats/weight_materializer.cpp",
+        "src/quant/quant_format.h",
         "engine/metal_quant_ops.mm",
         "engine/hip_quant_ops.cpp",
-        "engine/model_fit.h",
+        "src/fit/model_fit.h",
         "engine/backend.h",
         "engine/spec_drafter.h",
     ):
         if not (root / req).is_file():
             errors.append(f"missing expected file: {req}")
 
-    engine_dir = root / "engine"
-    if engine_dir.is_dir():
-        for path in sorted(engine_dir.rglob("*")):
+    for scan_dir in (root / "engine", root / "src"):
+        if not scan_dir.is_dir():
+            continue
+        for path in sorted(scan_dir.rglob("*")):
             if not path.is_file() or path.suffix not in (".h", ".cpp", ".mm", ".metal", ".hip"):
                 continue
             rel = path.relative_to(root).as_posix()
@@ -283,37 +283,37 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                     )
 
             # Check 3: No duplicate ggml_type_index / legacy ggml_variant
-            if rel != "engine/quant_format.h":
+            if rel != "src/quant/quant_format.h":
                 if GGML_INDEX_DEF_PAT.search(code):
                     errors.append(
-                        f"{rel}: duplicate ggml_type_index() definition; use engine/quant_format.h"
+                        f"{rel}: duplicate ggml_type_index() definition; use src/quant/quant_format.h"
                     )
                 if GGML_VARIANT_PAT.search(code):
                     errors.append(
-                        f"{rel}: legacy ggml_variant() reference; use ggml_type_index() from engine/quant_format.h"
+                        f"{rel}: legacy ggml_variant() reference; use ggml_type_index() from src/quant/quant_format.h"
                     )
 
-    qf_src = read_rel("engine/quant_format.h")
+    qf_src = read_rel("src/quant/quant_format.h")
     if qf_src:
         qf_code = strip_c_comments_and_strings(qf_src, keep_strings=False)
         if not GGML_INDEX_DEF_PAT.search(qf_code) or "kGgmlTypeCount" not in qf_code:
             errors.append(
-                "engine/quant_format.h: missing canonical kGgmlTypeCount / ggml_type_index()"
+                "src/quant/quant_format.h: missing canonical kGgmlTypeCount / ggml_type_index()"
             )
 
     # Check 4: Zero-GPU transitive include isolation (ADR 0004 & ADR 0005)
     for rel in (
-        "engine/model_fit.h",
-        "engine/model_fit.cpp",
-        "engine/engine_options.h",
-        "engine/engine_config.h",
-        "engine/cli_options.h",
-        "engine/model_memory_geometry.h",
-        "engine/model_memory_geometry.cpp",
+        "src/fit/model_fit.h",
+        "src/fit/model_fit.cpp",
+        "src/core/engine_options.h",
+        "src/core/engine_config.h",
+        "src/fit/cli_options.h",
+        "src/fit/model_memory_geometry.h",
+        "src/fit/model_memory_geometry.cpp",
         "engine/scope_capture.h",
         "engine/scope_capture.cpp",
-        "engine/snapshot_disk_codec.h",
-        "engine/snapshot_disk_codec.cpp",
+        "src/core/snapshot_disk_codec.h",
+        "src/core/snapshot_disk_codec.cpp",
     ):
         if (root / rel).is_file():
             errors.extend(walk_zero_gpu_includes(root, rel))
@@ -360,17 +360,17 @@ def run_self_tests() -> None:
         "engine/metal_runtime.mm": "int x = macrdna_metal_ctx_create(nullptr);\n",
         "engine/hip_runtime.h": "#pragma once\n",
         "engine/hip_runtime.cpp": "void *p = dlopen(\"x\", 0); hipModuleLoadData(nullptr, nullptr);\n",
-        "engine/weight_materializer.h": "#pragma once\n",
-        "engine/weight_materializer.cpp": "int f() { return 0; }\n",
-        "engine/quant_format.h": (
+        "src/formats/weight_materializer.h": "#pragma once\n",
+        "src/formats/weight_materializer.cpp": "int f() { return 0; }\n",
+        "src/quant/quant_format.h": (
             "inline constexpr size_t kGgmlTypeCount = 26u;\n"
             "inline int ggml_type_index(GgmlType t) { return 0; }\n"
         ),
         "engine/metal_quant_ops.mm": "int k() { return ggml_type_index(GgmlType::F32); }\n",
         "engine/hip_quant_ops.cpp": "int k() { return ggml_type_index(GgmlType::F32); }\n",
         "engine/kokoro_g2p.cpp": "void *h = ::dlopen(\"libespeak-ng.dylib\", 0);\n",
-        "engine/engine_options.h": "#pragma once\n",
-        "engine/model_fit.h": '#include "engine_options.h"\n',
+        "src/core/engine_options.h": "#pragma once\n",
+        "src/fit/model_fit.h": '#include "core/engine_options.h"\n',
         "engine/backend.h": (
             "// (DFlash2, EAGLE-3 sidecar capability)\n"
             "class ComputeBackend { public: virtual SidecarDrafterHost *sidecar_drafter_host(); };\n"
@@ -455,50 +455,50 @@ def run_self_tests() -> None:
     # Negative 4: transitive GPU/scheduler include or #import in model_fit.h
     errs = run_tree(
         {
-            "engine/helper.h": '#include "backend.h"\n',
-            "engine/model_fit.h": '#include "helper.h"\n',
+            "src/fit/helper.h": '#include "backend.h"\n',
+            "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
     assert len(errs) == 1 and "forbidden GPU/scheduler include 'backend.h'" in errs[0], errs
     errs = run_tree(
         {
-            "engine/helper.h": "#include <macrdna/metal.h>\n",
-            "engine/model_fit.h": '#include "helper.h"\n',
+            "src/fit/helper.h": "#include <macrdna/metal.h>\n",
+            "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
     assert len(errs) == 1 and "macrdna/metal.h" in errs[0], errs
     errs = run_tree(
         {
-            "engine/helper.h": "#import <Metal/Metal.h>\n",
-            "engine/model_fit.h": '#include "helper.h"\n',
+            "src/fit/helper.h": "#import <Metal/Metal.h>\n",
+            "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
     assert len(errs) == 1 and "Metal/Metal.h" in errs[0], errs
     errs = run_tree(
         {
-            "engine/helper.h": "#include <hip/hip_runtime.h>\n",
-            "engine/model_fit.h": '#include "helper.h"\n',
+            "src/fit/helper.h": "#include <hip/hip_runtime.h>\n",
+            "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
     assert len(errs) == 1 and "hip/hip_runtime.h" in errs[0], errs
     errs = run_tree(
         {
-            "engine/helper.h": "#include <cuda_runtime.h>\n",
-            "engine/model_fit.h": '#include "helper.h"\n',
+            "src/fit/helper.h": "#include <cuda_runtime.h>\n",
+            "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
     assert len(errs) == 1 and "cuda_runtime.h" in errs[0], errs
     errs = run_tree(
         {
-            "engine/helper.h": "#import <objc/runtime.h>\n",
-            "engine/model_fit.h": '#include "helper.h"\n',
+            "src/fit/helper.h": "#import <objc/runtime.h>\n",
+            "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
     assert len(errs) == 1 and "objc/runtime.h" in errs[0], errs
     errs = run_tree(
         {
-            "engine/helper.h": "constexpr int n = 1'000;\n#include \"backend.h\"\n",
-            "engine/model_fit.h": '#include "helper.h"\n',
+            "src/fit/helper.h": "constexpr int n = 1'000;\n#include \"backend.h\"\n",
+            "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
     assert len(errs) == 1 and "forbidden GPU/scheduler include 'backend.h'" in errs[0], errs

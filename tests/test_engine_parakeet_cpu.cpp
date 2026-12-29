@@ -15,18 +15,18 @@
  *   - SttEngine polymorphism (WhisperEngine + ParakeetEngine via SttEngine*)
  *   - Full synthetic end-to-end ModelStore -> CpuParakeetBackend -> ParakeetEngine
  */
-#include "audio_config.h"
+#include "core/audio_config.h"
 #include "audio_mel.h"
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_fit.h"
-#include "model_store.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
 #include "parakeet_backend.h"
-#include "parakeet_config.h"
+#include "core/parakeet_config.h"
 #include "parakeet_model.h"
 #include "stt_engine.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
 

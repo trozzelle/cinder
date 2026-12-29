@@ -13,7 +13,7 @@
 #import <Metal/Metal.h>
 
 #include "kernels/metal_params.h"
-#include "log.h"
+#include "base/log.h"
 #include "metal_runtime.h"
 #include "vision_backend.h"
 

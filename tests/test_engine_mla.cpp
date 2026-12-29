@@ -12,13 +12,13 @@
  *     slots, snapshots and embedded MTP.
  */
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "gguf.h"
-#include "json.h"
-#include "mla_model.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "model_weight_manifest.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
+#include "base/json.h"
+#include "core/mla_model.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "formats/model_weight_manifest.h"
 #include "scheduler.h"
 
 #include <algorithm>

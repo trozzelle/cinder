@@ -11,10 +11,10 @@
  *  - End-to-end SafetensorsHfArchive mmap-backed transform and direct materialization
  */
 
-#include "ggml_dequant.h"
-#include "model_config.h"
-#include "safetensors_hf.h"
-#include "tokenizer.h"
+#include "quant/ggml_dequant.h"
+#include "core/model_config.h"
+#include "formats/safetensors_hf.h"
+#include "text/tokenizer.h"
 
 #include <cassert>
 #include <cerrno>

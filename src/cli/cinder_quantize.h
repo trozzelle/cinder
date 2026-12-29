@@ -14,7 +14,7 @@
 #include "cli/cinder_paths.h"
 #include "cli/cinder_quantize_gguf.h"
 #include "cli/cinder_quantize_safetensors.h"
-#include "model_config.h"
+#include "core/model_config.h"
 
 #include <cstdint>
 #include <string>

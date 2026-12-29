@@ -9,8 +9,8 @@
 #ifndef CINDER_ENGINE_BACKEND_CAPABILITIES_H
 #define CINDER_ENGINE_BACKEND_CAPABILITIES_H
 
-#include "lora.h"
-#include "model_config.h"
+#include "formats/lora.h"
+#include "core/model_config.h"
 
 #include <cstddef>
 #include <cstdint>

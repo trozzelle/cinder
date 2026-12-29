@@ -26,8 +26,8 @@
 
 #include "hip_quant_fitq.h"
 
-#include "quant_fitq.h"
-#include "quant_format.h"
+#include "quant/quant_fitq.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cerrno>

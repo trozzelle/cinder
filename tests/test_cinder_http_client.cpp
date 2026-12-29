@@ -8,8 +8,8 @@
 
 #include "cli/cinder_http_client.h"
 #include "cli/cinder_power.h"
-#include "http_transport.h"
-#include "net_socket.h"
+#include "base/http_transport.h"
+#include "base/net_socket.h"
 #include "test_fixtures.h"
 
 #include <arpa/inet.h>

@@ -11,7 +11,7 @@
 #ifndef CINDER_CLI_TRANSCRIBE_H
 #define CINDER_CLI_TRANSCRIBE_H
 
-#include "audio_config.h"
+#include "core/audio_config.h"
 #include "cli/cinder_paths.h"
 
 #include <cstddef>

@@ -20,16 +20,16 @@
  *      (t2p5, t3p5, t4, plain8) vs F32 reference.
  */
 #include "backend.h"
-#include "fitq_store.h"
+#include "formats/fitq_store.h"
 #include "fitq_test_helpers.h"
-#include "ggml_dequant.h"
-#include "hf_config.h"
-#include "json.h"
-#include "model_store.h"
-#include "model_weight_manifest.h"
-#include "quant_fitq.h"
-#include "quant_format.h"
-#include "tokenizer.h"
+#include "quant/ggml_dequant.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "formats/model_store.h"
+#include "formats/model_weight_manifest.h"
+#include "quant/quant_fitq.h"
+#include "quant/quant_format.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <array>

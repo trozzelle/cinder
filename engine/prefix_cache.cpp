@@ -5,7 +5,7 @@
  * for hybrid and pure-attention models.
  */
 #include "prefix_cache.h"
-#include "log.h"
+#include "base/log.h"
 
 #include <algorithm>
 #include <cerrno>

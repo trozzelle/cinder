@@ -17,10 +17,10 @@
 #include "cli/cinder_router.h"
 #include "cli/cinder_router_config.h"
 #include "cli/cinder_transcribe.h"
-#include "http_multipart.h"
-#include "json.h"
-#include "model_fit.h"
-#include "parakeet_config.h"
+#include "base/http_multipart.h"
+#include "base/json.h"
+#include "fit/model_fit.h"
+#include "core/parakeet_config.h"
 #include "server.h"
 
 #include <arpa/inet.h>

@@ -15,16 +15,16 @@
  */
 #include "audio_decode.h"
 #include "audio_encode.h"
-#include "audio_encode_pcm.h"
+#include "base/audio_encode_pcm.h"
 #include "cli/cinder_speak.h"
-#include "cli_options.h"
-#include "json.h"
-#include "kokoro_config.h"
-#include "model_fit.h"
-#include "orpheus_config.h"
+#include "fit/cli_options.h"
+#include "base/json.h"
+#include "core/kokoro_config.h"
+#include "fit/model_fit.h"
+#include "core/orpheus_config.h"
 #include "scheduler.h"
 #include "server.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

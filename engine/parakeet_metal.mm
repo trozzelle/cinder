@@ -13,7 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "log.h"
+#include "base/log.h"
 #include "metal_runtime.h"
 #include "parakeet_backend.h"
 

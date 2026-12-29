@@ -7,7 +7,7 @@
 #ifndef CINDER_ENGINE_SCOPE_ROUTER_H
 #define CINDER_ENGINE_SCOPE_ROUTER_H
 
-#include "json.h"
+#include "base/json.h"
 #include "scope_lens.h"
 #include "scope_store.h"
 

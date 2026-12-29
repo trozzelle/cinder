@@ -17,8 +17,8 @@
 #include "server_responses.h"
 #include "server_work_queue.h"
 
-#include "json.h"
-#include "tokenizer.h"
+#include "base/json.h"
+#include "text/tokenizer.h"
 
 #include <atomic>
 #include <cerrno>
