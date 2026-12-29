@@ -144,6 +144,9 @@ jobs:
       - name: Run shell, Python, workflow, and Markdown linters
         run: make lint
 
+      - name: Check architecture and LOC ratchet
+        run: make check-architecture
+
       - name: Check formatting on changed lines
         env:
           EVENT_NAME: ${{ github.event_name }}
