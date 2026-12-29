@@ -646,7 +646,7 @@ int bootstrap_speech_session_impl(const EngineOptions &opts, const ProbedModelSe
 
 	if (mod == SessionModality::Whisper) {
 		Tokenizer tok;
-		rc = store->load_tokenizer(tok, err);
+		rc = tok.load_from_store(*store, err);
 		if (rc != 0)
 			return rc;
 		std::unique_ptr<WhisperBackend> wb;
@@ -685,7 +685,7 @@ int bootstrap_speech_session_impl(const EngineOptions &opts, const ProbedModelSe
 
 	/* SessionModality::Qwen3Tts */
 	Tokenizer tok;
-	rc = store->load_tokenizer(tok, err);
+	rc = tok.load_from_store(*store, err);
 	if (rc != 0)
 		return rc;
 	std::unique_ptr<TtsBackend> tb;

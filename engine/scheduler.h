@@ -15,6 +15,7 @@
 #include "engine_options.h"
 #include "kv_swap_store.h"
 #include "lora.h"
+#include "sampling.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_ring.h>
 #include "model_config.h"
@@ -93,20 +94,6 @@ struct LoadedLoraInfo {
 	size_t target_count = 0u;
 	size_t memory_bytes = 0u;
 	bool draining = false;
-};
-
-/*
- * Log-probability of one sampled token. It is the log-softmax of the very logits row the token was
- * sampled from: after frequency/presence penalties, logit_bias and the grammar mask, before temperature,
- * top-k and top-p, so grammar-forbidden tokens (-inf) are never counted. `logprob` is -inf only when the
- * sampled token's own logit is -inf. `top` lists the most likely tokens sorted by descending probability
- * (lower token id first on ties) and never contains a -inf entry.
- */
-struct TokenLogprob {
-	int32_t token_id = -1;
-	float   logprob  = 0.0f;
-	float   entropy  = 0.0f; /* Shannon entropy H = -sum(p * ln(p)) in nats over finite logits */
-	std::vector<std::pair<int32_t, float>> top; /* sorted desc, size <= top_logprobs */
 };
 
 struct GenerateRequest {

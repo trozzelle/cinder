@@ -913,7 +913,7 @@ void test_engine_end_to_end_cloning()
 	ModelConfig cfg{};
 	CHECK(store->parse_model_config(cfg, &err) == 0);
 	Tokenizer tok;
-	CHECK(store->load_tokenizer(tok, &err) == 0);
+	CHECK(tok.load_from_store(*store, &err) == 0);
 
 	Qwen3TtsEngine eng;
 	CHECK(eng.init(*store, cfg.tts, tok, create_cpu_tts_backend(), &err) == 0);
@@ -1025,7 +1025,7 @@ void test_engine_end_to_end_cloning()
 		ModelConfig cv_cfg{};
 		CHECK(cv_store->parse_model_config(cv_cfg, &err) == 0);
 		Tokenizer cv_tok;
-		CHECK(cv_store->load_tokenizer(cv_tok, &err) == 0);
+		CHECK(cv_tok.load_from_store(*cv_store, &err) == 0);
 		Qwen3TtsEngine cv_eng;
 		CHECK(cv_eng.init(*cv_store, cv_cfg.tts, cv_tok, create_cpu_tts_backend(), &err) ==
 		      0);

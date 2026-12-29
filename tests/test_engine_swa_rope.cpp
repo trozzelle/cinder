@@ -735,10 +735,6 @@ void test_model_fit_swa_accounting()
 		{
 			return -ENOTSUP;
 		}
-		int load_tokenizer(Tokenizer &, std::string *) const override
-		{
-			return -ENOTSUP;
-		}
 		const TensorView *find_tensor(const std::string &) const override
 		{
 			return nullptr;
@@ -1062,10 +1058,6 @@ public:
 	{
 		out = cfg_;
 		return 0;
-	}
-	int load_tokenizer(Tokenizer &, std::string *) const override
-	{
-		return -ENOTSUP;
 	}
 	const TensorView *find_tensor(const std::string &name) const override
 	{

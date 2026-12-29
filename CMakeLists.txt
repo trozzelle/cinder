@@ -43,7 +43,7 @@ add_library(cinder_store STATIC
   engine/fp8_safetensors.cpp engine/fp4_safetensors.cpp engine/exl3_safetensors.cpp
   engine/compressed_tensors_safetensors.cpp engine/awq_gptq_safetensors.cpp engine/model_store.cpp
   engine/weight_materializer.cpp engine/mla_model.cpp engine/rope_math.cpp engine/glm5_model.cpp
-  engine/dflash2_model.cpp engine/eagle3_model.cpp engine/encoder_model.cpp engine/jinja.cpp
+  engine/dflash2_model.cpp engine/eagle3_model.cpp engine/encoder_model.cpp engine/encoder_tokenizer.cpp engine/jinja.cpp
   engine/tokenizer.cpp engine/head_screen.cpp engine/calibration.cpp engine/model_memory_geometry.cpp
   engine/model_fit.cpp engine/vision_preprocess.cpp engine/audio_mel.cpp
   engine/http_multipart.cpp engine/ollama_protocol.cpp

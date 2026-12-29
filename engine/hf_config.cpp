@@ -10,7 +10,6 @@
 #include "glm5_model.h"
 #include "mla_model.h"
 #include "rope_math.h"
-#include "tokenizer.h"
 
 #include <cerrno>
 #include <cmath>
@@ -5053,17 +5052,6 @@ int hf_parse_vision_config(const std::string &dir_path,
 		return -EINVAL;
 	}
 	return 0;
-}
-
-int hf_load_tokenizer_from_dir(const std::string &dir_path,
-			       Tokenizer &tok,
-			       std::string *err)
-{
-	if (dir_path.empty()) {
-		set_err(err, "missing model directory for tokenizer loading");
-		return -EINVAL;
-	}
-	return tok.load_from_hf_json(dir_path, err);
 }
 
 void hf_reconcile_gptoss_moe_layout(

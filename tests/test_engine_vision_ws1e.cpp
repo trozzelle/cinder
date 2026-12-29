@@ -143,12 +143,6 @@ public:
 		out = vis_cfg;
 		return 0;
 	}
-	int load_tokenizer(Tokenizer & /*tok*/, std::string *err) const override
-	{
-		if (err)
-			*err = "not implemented";
-		return -ENOTSUP;
-	}
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> & /*scratch*/,
 	                       const uint8_t **out_ptr, size_t *out_nbytes,
 	                       std::string * /*err*/) const override

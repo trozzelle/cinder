@@ -986,7 +986,7 @@ void open_fixture(const char *tag, const SyntheticTtsSpec &sp, LoadedTtsFixture 
 	CHECK(fx.store->parse_model_config(fx.mc, &err) == 0);
 	CHECK(fx.mc.arch == ArchKind::Qwen3Tts);
 	CHECK(fx.mc.tts.valid());
-	CHECK(fx.store->load_tokenizer(fx.tok, &err) == 0);
+	CHECK(fx.tok.load_from_store(*fx.store, &err) == 0);
 }
 
 /* ---- 2 & 3. ModelStore loading + CpuTtsBackend exactness & edge cases ---- */

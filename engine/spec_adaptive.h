@@ -8,6 +8,8 @@
 #ifndef CINDER_ENGINE_SPEC_ADAPTIVE_H
 #define CINDER_ENGINE_SPEC_ADAPTIVE_H
 
+#include "spec_config.h"
+
 #include <cstdint>
 
 namespace cinder {
@@ -45,16 +47,6 @@ struct SpecHoldCostCurve {
 
 	/* Argmax k in [min_k, max_k] maximizing expected_tok_per_ms (k = 0 means plain decode). */
 	uint32_t optimal_draft_k(double alpha, uint32_t max_k, uint32_t min_k = 0u) const;
-};
-
-struct AdaptiveDraftConfig {
-	bool     enabled           = false; /* --adaptive-draft / --no-adaptive-draft (auto-on for GPU when --draft-tokens unset) */
-	uint32_t min_k             = 0u;    /* 0 allows dynamic backoff to plain decode */
-	uint32_t max_k             = 16u;
-	double   ema_beta          = 0.25;  /* EMA smoothing factor for acceptance probability */
-	uint32_t hysteresis_rounds = 3u;    /* consecutive rounds favoring a new K before stepping */
-	uint32_t probe_interval    = 16u;   /* plain rounds between low-cost re-probes when K == 0 */
-	double   min_gain_ratio    = 1.03;  /* require >= 3% predicted gain to step K upward */
 };
 
 class AdaptiveDraftController {

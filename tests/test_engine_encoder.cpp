@@ -9,6 +9,7 @@
  */
 #include "backend.h"
 #include "encoder_model.h"
+#include "encoder_tokenizer.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "hf_config.h"
@@ -17,7 +18,6 @@
 #include "model_store.h"
 #include "model_weight_manifest.h"
 #include "tokenizer.h"
-
 #include <cerrno>
 #include <cmath>
 #include <cstdio>

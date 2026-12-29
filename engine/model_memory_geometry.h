@@ -11,7 +11,7 @@
 #include "dflash2_model.h"
 #include "eagle3_model.h"
 #include "engine_config.h"
-#include "kv_block_pool.h"
+#include "kv_types.h"
 #include "model_config.h"
 #include "quant_format.h"
 

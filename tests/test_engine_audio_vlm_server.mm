@@ -521,7 +521,7 @@ void test_mixed_span_shifting(const fs::path &model_dir)
 	ModelConfig cfg;
 	REQUIRE(store->parse_model_config(cfg, &err) == 0);
 	Tokenizer tok;
-	REQUIRE(store->load_tokenizer(tok, &err) == 0);
+	REQUIRE(tok.load_from_store(*store, &err) == 0);
 
 	/* Prompt: [BOS=2, IMG0(1..2), AUDIO_BOS=6, AUDIO=7, AUDIO_EOS=8, IMG1(6..8), 10] */
 	std::vector<int32_t> raw = {2, 20, 20, 6, 7, 8, 21, 21, 21, 10};

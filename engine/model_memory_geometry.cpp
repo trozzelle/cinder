@@ -177,9 +177,8 @@ LayerStateBreakdown estimate_layer_state_breakdown(const ModelConfig &cfg, uint3
 					1ull;
 				const uint64_t ring_blocks =
 					(ctx_len > 0u)
-						? std::min<uint64_t>(
-							  need,
-							  KvBlockPool::blocks_for_tokens(ctx_len))
+						? std::min<uint64_t>(need,
+				                                     kv_blocks_for_tokens(ctx_len))
 						: need;
 				out.swa_ring_bytes_per_slot += visits * ring_blocks *
 				                               static_cast<uint64_t>(kKvBlockSize) *
@@ -216,7 +215,7 @@ LayerStateBreakdown estimate_layer_state_breakdown(const ModelConfig &cfg, uint3
 				const uint32_t eff_chunk =
 					(prefill_chunk > 0u) ? prefill_chunk : kDefaultPrefillChunk;
 				const uint64_t rblks =
-					KvBlockPool::swa_ring_blocks_for(sw, ctx_len, eff_chunk);
+					kv_swa_ring_blocks_for(sw, ctx_len, eff_chunk);
 				out.swa_ring_bytes_per_slot +=
 					rblks * static_cast<uint64_t>(kKvBlockSize) * row;
 			} else if (include_paged_kv) {
@@ -290,20 +289,17 @@ uint64_t fit_physical_kv_token_rows(uint32_t ctx_len, uint32_t slots, uint32_t k
 {
 	const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
 	if (kv_pool_tokens > 0u) {
-		return static_cast<uint64_t>(
-			       KvBlockPool::default_pool_blocks(1u, 0u, kv_pool_tokens)) *
+		return static_cast<uint64_t>(kv_default_pool_blocks(1u, 0u, kv_pool_tokens)) *
 		       static_cast<uint64_t>(kKvBlockSize);
 	}
 	if (ctx_len == 0u)
 		return 0u;
 	uint64_t num_blocks = 0u;
 	if (eff_slots <= 0xFFFFFFFFull) {
-		num_blocks = KvBlockPool::default_pool_blocks(static_cast<uint32_t>(eff_slots),
-		                                              ctx_len, 0u);
+		num_blocks = kv_default_pool_blocks(static_cast<uint32_t>(eff_slots), ctx_len, 0u);
 	}
 	if (num_blocks == 0u) {
-		num_blocks =
-			eff_slots * static_cast<uint64_t>(KvBlockPool::blocks_for_tokens(ctx_len));
+		num_blocks = eff_slots * static_cast<uint64_t>(kv_blocks_for_tokens(ctx_len));
 	}
 	return num_blocks * static_cast<uint64_t>(kKvBlockSize);
 }

@@ -10,7 +10,7 @@
 
 #include "engine_config.h"
 #include "engine_options.h"
-#include "kv_block_pool.h"
+#include "kv_types.h"
 #include "model_config.h"
 #include "model_store.h"
 #include "quant_isq.h"

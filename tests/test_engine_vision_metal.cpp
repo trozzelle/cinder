@@ -167,7 +167,6 @@ public:
 		out = vis_cfg;
 		return 0;
 	}
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &, const uint8_t **out_ptr,
 			       size_t *out_nbytes, std::string *) const override
 	{
@@ -273,7 +272,6 @@ static void run_vision_parity(const std::string &label, const SyntheticVisionSto
 		}
 	if (g_skip_metal)
 		return;
-
 	auto mtl = create_metal_vision_backend();
 	CHECKF(mtl != nullptr, "%s: create_metal_vision_backend", label.c_str());
 	if (!mtl)
@@ -283,8 +281,8 @@ static void run_vision_parity(const std::string &label, const SyntheticVisionSto
 	CHECK(mtl->memory_bytes() > 0u);
 	CHECK(mtl->memory_bytes() < cpu->memory_bytes());
 	VisionOutput got;
-	CHECKF(mtl->encode(prep, got, &err) == 0, "%s: metal encode: %s", label.c_str(), err.c_str());
-
+	CHECKF(mtl->encode(prep, got, &err) == 0, "%s: metal encode: %s", label.c_str(),
+	       err.c_str());
 	CHECKF(got.n_tokens == ref.n_tokens && got.d_model == ref.d_model, "%s: shape %ux%u vs %ux%u",
 	       label.c_str(), got.n_tokens, got.d_model, ref.n_tokens, ref.d_model);
 	CHECK(got.grid_t == ref.grid_t && got.grid_h == ref.grid_h && got.grid_w == ref.grid_w);
@@ -599,8 +597,11 @@ public:
 	bool   is_open() const override { return true; }
 	size_t file_size() const override { return 0u; }
 	size_t shard_count() const override { return 1u; }
-	int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg_; return 0; }
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int parse_model_config(ModelConfig &out, std::string *) const override
+	{
+		out = cfg_;
+		return 0;
+	}
 	const TensorView *find_tensor(const std::string &name) const override
 	{
 		auto it = views_.find(name);
@@ -1202,7 +1203,6 @@ static void test_split_moe_multimodal(bool mhc)
 	expect_parity(tag + " chunk after mismatch", mtl_tr.after_mismatch_logits, cpu_tr.after_mismatch_logits);
 	CHECKF(max_abs_diff(mtl_tr.mm_logits, mtl_tr.text_logits) > 1e-3, "%s: hooks were no-ops", tag.c_str());
 }
-
 int main()
 {
 	const char *skip = std::getenv("CINDER_TEST_SKIP_METAL");

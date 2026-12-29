@@ -374,7 +374,6 @@ bool parse_args(int argc, char **argv, Options &o)
 			out = argv[++i];
 			return true;
 		};
-
 		std::string v;
 		if (a == "--help" || a == "-h") {
 			o.help = true;
@@ -656,7 +655,6 @@ struct HostWeight {
 	/* EXL3 only: production block dequantization ([R, K] row-major; empty for perf weights) and the
 	 * decoded suh [K] / svh [N_pad] plane values (oracle weights / CPU numerics simulation). */
 	std::vector<float> dense, suh_f, svh_f;
-
 	HostWeight() = default;
 	HostWeight(const HostWeight &) = delete;
 	HostWeight &operator=(const HostWeight &) = delete;
@@ -4442,9 +4440,10 @@ public:
 		return inner_.parse_model_config(out, err);
 	}
 
-	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+	int resolve_tokenizer_source(TokenizerSource &tok,
+	                             std::string *err = nullptr) const override
 	{
-		return inner_.load_tokenizer(tok, err);
+		return inner_.resolve_tokenizer_source(tok, err);
 	}
 
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch, const uint8_t **out_ptr,
@@ -4565,9 +4564,10 @@ public:
 		return inner_.parse_model_config(out, err);
 	}
 
-	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+	int resolve_tokenizer_source(TokenizerSource &tok,
+	                             std::string *err = nullptr) const override
 	{
-		return inner_.load_tokenizer(tok, err);
+		return inner_.resolve_tokenizer_source(tok, err);
 	}
 
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch, const uint8_t **out_ptr,

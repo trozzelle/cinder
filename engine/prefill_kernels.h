@@ -12,7 +12,7 @@
 #ifndef CINDER_ENGINE_PREFILL_KERNELS_H
 #define CINDER_ENGINE_PREFILL_KERNELS_H
 
-#include "kv_block_pool.h"
+#include "kv_types.h"
 
 #include <algorithm>
 #include <cmath>

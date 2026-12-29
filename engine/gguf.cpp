@@ -12,7 +12,6 @@
 #include "mla_model.h"
 #include "rope_math.h"
 #include "encoder_model.h"
-#include "tokenizer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -175,7 +174,6 @@ int read_meta_value(BufReader &r, GgufValType t, GgufMetaEntry &entry, std::stri
 {
 	entry = GgufMetaEntry{};
 	entry.type = t;
-
 	switch (t) {
 	case GgufValType::Uint8: {
 		uint8_t v = 0;
@@ -283,14 +281,12 @@ int read_meta_value(BufReader &r, GgufValType t, GgufMetaEntry &entry, std::stri
 		}
 		auto elem_t = static_cast<GgufValType>(raw_elem);
 		entry.elem_type = elem_t;
-
 		size_t min_sz = min_elem_bytes(elem_t);
 		if (count > r.remaining() / min_sz) {
 			set_err(err, "GGUF array count exceeds remaining file bytes");
 			return -EOVERFLOW;
 		}
 		size_t n = static_cast<size_t>(count);
-
 		switch (elem_t) {
 		case GgufValType::String:
 			entry.str_arr.resize(n);
@@ -443,7 +439,6 @@ bool raw_ggml_row_nbytes(uint32_t raw, uint64_t ne0, size_t &out_bytes)
 {
 	if (ne0 == 0)
 		return false;
-
 	uint32_t bs = 0;
 	size_t ts = 0;
 
@@ -3690,9 +3685,14 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	return 0;
 }
 
-int GgufFile::load_tokenizer(Tokenizer &tok, std::string *err) const
+int GgufFile::resolve_tokenizer_source(TokenizerSource &out, std::string *err) const
 {
-	return tok.load_from_gguf(*this, err);
+	if (!is_open()) {
+		set_err(err, "GGUF file is not open");
+		return -EINVAL;
+	}
+	out = TokenizerSource{TokenizerSource::Kind::Gguf, this, {}};
+	return 0;
 }
 
 int GgufFile::materialize_tensor(const TensorView &tv,

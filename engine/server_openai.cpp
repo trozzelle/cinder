@@ -5,8 +5,8 @@
  * centralized engine return-code to HTTP error mapping.
  */
 #include "server_openai.h"
+#include "encoder_tokenizer.h"
 #include "thinking_budget.h"
-
 #include <algorithm>
 #include <cerrno>
 #include <cmath>

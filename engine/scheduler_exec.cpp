@@ -7,8 +7,8 @@
  * chunked prefill interleaving, solo overlapped dual-GPU prefill pipelines,
  * paged KV CoW prefix sharing, host-RAM PrefixCache, and graceful preemption.
  */
-
 #include "scheduler.h"
+#include "encoder_tokenizer.h"
 #include "scheduler_topology.h"
 #include "hip_runtime.h"
 #include "log.h"

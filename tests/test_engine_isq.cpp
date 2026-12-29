@@ -626,10 +626,6 @@ void test_moe_3d_isq_and_auto_fit_ladder()
 			out = cfg_;
 			return 0;
 		}
-		int load_tokenizer(Tokenizer &, std::string *) const override
-		{
-			return -ENOTSUP;
-		}
 		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **,
 		                       size_t *, std::string *) const override
 		{
@@ -891,10 +887,6 @@ void test_round1_regressions()
 			{
 				return true;
 			}
-			int load_tokenizer(Tokenizer &, std::string *) const override
-			{
-				return -ENOTSUP;
-			}
 			int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
 			                       const uint8_t **out_ptr, size_t *out_nbytes,
 			                       std::string *) const override
@@ -1039,10 +1031,6 @@ void test_auto_isq_replaces_embedded_vision_with_external_mmproj()
 		{
 			out = cfg_;
 			return 0;
-		}
-		int load_tokenizer(Tokenizer &, std::string *) const override
-		{
-			return -ENOTSUP;
 		}
 		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **,
 		                       size_t *, std::string *) const override

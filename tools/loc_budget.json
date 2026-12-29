@@ -16,7 +16,7 @@
     "engine/compressed_tensors_safetensors.cpp": 1205,
     "engine/dflash2_model.cpp": 1546,
     "engine/eagle3_model.cpp": 1156,
-    "engine/encoder_model.cpp": 1228,
+    "engine/encoder_model.cpp": 1010,
     "engine/engine_options.cpp": 2869,
     "engine/fitq_store.cpp": 2558,
     "engine/fp4_safetensors.cpp": 825,

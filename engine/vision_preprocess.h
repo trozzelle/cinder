@@ -11,6 +11,7 @@
 #include "model_config.h"
 #include "vision_config.h"
 #include "vision_image.h"
+#include "vision_types.h"
 #include "vision_video.h"
 
 #include <array>
@@ -19,22 +20,6 @@
 #include <vector>
 
 namespace cinder {
-
-struct VisionGridGeometry {
-	uint32_t resized_w       = 0u;
-	uint32_t resized_h       = 0u;
-	uint32_t grid_t          = 1u; /* 1 for still images */
-	uint32_t grid_h          = 0u; /* patches vertically before spatial merge */
-	uint32_t grid_w          = 0u; /* patches horizontally before spatial merge */
-	uint32_t merged_h        = 0u; /* post-merge height */
-	uint32_t merged_w        = 0u; /* post-merge width */
-	uint32_t tile_rows = 1u;       /* Llama 4: local tile grid height (ratio_h) */
-	uint32_t tile_cols = 1u;       /* Llama 4: local tile grid width (ratio_w) */
-	uint32_t n_patches       = 0u; /* grid_t * grid_h * grid_w */
-	uint32_t n_visual_tokens = 0u; /* embeddings emitted to text decoder */
-	uint32_t n_prompt_tokens =
-		0u; /* total placeholder tokens (includes Pixtral/Llama 4 separators) */
-};
 
 struct PreprocessedImage {
 	VisionGridGeometry      geom{};

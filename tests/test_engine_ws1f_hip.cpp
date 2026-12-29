@@ -307,7 +307,6 @@ public:
 		}
 		while ((hdr.size() & 31u) != 0u)
 			hdr.push_back(0u);
-
 		std::ofstream f(path, std::ios::binary);
 		if (!f)
 			return false;
@@ -1897,7 +1896,8 @@ void run_mock(const std::string &lib, const std::string &hsaco_in)
 				out = cfg;
 				return 0;
 			}
-			int load_tokenizer(Tokenizer &, std::string *) const override
+			int resolve_tokenizer_source(TokenizerSource &,
+			                             std::string *) const override
 			{
 				return 0;
 			}

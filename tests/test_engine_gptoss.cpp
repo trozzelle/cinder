@@ -463,10 +463,6 @@ void test_gptoss_loaders_manifest_tokenizer_fit()
 			{
 				return -ENOTSUP;
 			}
-			int load_tokenizer(Tokenizer &, std::string *) const override
-			{
-				return -ENOTSUP;
-			}
 			const TensorView *find_tensor(const std::string &n) const override
 			{
 				return (n == fake_bias.name) ? &fake_bias : nullptr;

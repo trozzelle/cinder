@@ -2559,7 +2559,7 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 			if (store->parse_model_config(cfg) == 0 && !cfg.arch_name.empty())
 				report.model.arch = cfg.arch_name;
 			auto tok = std::make_unique<cinder::Tokenizer>();
-			if (store->load_tokenizer(*tok) == 0)
+			if (tok->load_from_store(*store) == 0)
 				local_tok = std::move(tok);
 		}
 	}

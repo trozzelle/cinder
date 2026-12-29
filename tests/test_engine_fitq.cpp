@@ -135,8 +135,11 @@ public:
 		for (const auto &kv : views_)
 			fn(kv.first, kv.second);
 	}
-	int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg_; return 0; }
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int parse_model_config(ModelConfig &out, std::string *) const override
+	{
+		out = cfg_;
+		return 0;
+	}
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
 			       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
 	{
@@ -246,18 +249,16 @@ void test_fitq_normative_19_vectors()
 		 {108, 60, 52, 172, 100, 153, 146, 84}, {}, false},
 	};
 	CHECK(vectors.size() == 19u, "expected exactly 19 normative test vectors");
-
 	for (const NormVector &v : vectors) {
 		const FitqCodeSpec *spec = fitq_code_spec_by_name(v.code_name);
 		CHECK(spec != nullptr, "code spec lookup failed");
 		const uint32_t nw = fitq_packedrow_row_words(*spec, v.nvals);
 		std::vector<uint32_t> words = v.custom_words.empty() ? xorshift32_words(nw) : v.custom_words;
 		CHECK(words.size() == nw, "word count mismatch for vector");
-		CHECK(fitq_check_pad_bits(*spec, words.data(), v.nvals) == 0, "pad bits check failed");
-
+		CHECK(fitq_check_pad_bits(*spec, words.data(), v.nvals) == 0,
+		      "pad bits check failed");
 		std::vector<uint8_t> q(v.nvals, 0u);
 		fitq_decode_ring(*spec, words.data(), v.nvals, q.data());
-
 		uint32_t sum = 0u, check = 0u;
 		for (uint32_t i = 0u; i < v.nvals; i++) {
 			sum += q[i];
@@ -267,7 +268,6 @@ void test_fitq_normative_19_vectors()
 		CHECK(check == v.expected_check, "check mismatch");
 		for (uint32_t i = 0u; i < 8u; i++)
 			CHECK(q[i] == v.q_head[i], "q[0:8] mismatch");
-
 		if (v.check_w) {
 			const float centre = static_cast<float>(spec->centre256) * (1.0f / 256.0f);
 			const float unit   = fitq_unit_from_bits(v.unit_bits);
@@ -319,20 +319,18 @@ void test_fitq_rotation_and_cpu_ops()
 		uint32_t rot_out_log2;
 	};
 	const Case cases[] = {
-		{FitqKind::Packed, FitqCode::T2,   64u,   32u,  0u, 0u},
-		{FitqKind::Packed, FitqCode::T3p5, 128u, 128u,  7u, 7u},
-		{FitqKind::Packed, FitqCode::T4,   4096u, 16u, 12u, 4u},
-		{FitqKind::Packed, FitqCode::T6,   64u,   64u,  4u, 5u},
-		{FitqKind::Plain8, FitqCode::None, 128u,  64u,  7u, 0u},
-		{FitqKind::Plain8, FitqCode::None, 64u,   64u,  6u, 6u},
+		{FitqKind::Packed, FitqCode::T2, 64u, 32u, 0u, 0u},
+		{FitqKind::Packed, FitqCode::T3p5, 128u, 128u, 7u, 7u},
+		{FitqKind::Packed, FitqCode::T4, 4096u, 16u, 12u, 4u},
+		{FitqKind::Packed, FitqCode::T6, 64u, 64u, 4u, 5u},
+		{FitqKind::Plain8, FitqCode::None, 128u, 64u, 7u, 0u},
+		{FitqKind::Plain8, FitqCode::None, 64u, 64u, 6u, 6u},
 	};
-
 	std::mt19937 rng(42u);
 	for (const Case &tc : cases) {
 		const uint32_t ri = 1u << tc.rot_in_log2;
 		const uint32_t ro = 1u << tc.rot_out_log2;
 		const bool has_si = (ri > 1u), has_so = (ro > 1u);
-
 		std::vector<uint8_t> p0;
 		std::vector<uint16_t> srow(tc.R);
 		std::vector<uint32_t> sign_in((tc.K + 31u) / 32u, 0u);
@@ -342,12 +340,11 @@ void test_fitq_rotation_and_cpu_ops()
 		for (uint32_t &w : sign_in) w = rng();
 		for (uint32_t &w : out_signs) w = rng();
 		if (tc.K % 32u != 0u) sign_in.back() &= (1u << (tc.K % 32u)) - 1u;
-		if (tc.R % 32u != 0u) out_signs.back() &= (1u << (tc.R % 32u)) - 1u;
-
+		if (tc.R % 32u != 0u)
+			out_signs.back() &= (1u << (tc.R % 32u)) - 1u;
 		const uint32_t unit_bits = (tc.kind == FitqKind::Packed) ? 0x3DF62ACFu : 0x3F800000u;
 		const FitqCodeSpec *spec = (tc.kind == FitqKind::Packed) ? fitq_code_spec(tc.code) : nullptr;
 		const uint32_t W = spec ? spec->W : 0u;
-
 		if (tc.kind == FitqKind::Packed) {
 			p0.resize((tc.R / 16u) * (tc.K / 16u) * W * 4u);
 			for (size_t i = 0u; i < p0.size(); i += 4u) {
@@ -362,8 +359,8 @@ void test_fitq_rotation_and_cpu_ops()
 		TensorView tv{};
 		tv.name = "test.weight"; tv.format = WeightFormat::Fitq; tv.type = GgmlType::Unknown;
 		tv.ndims = 2u; tv.dims[0] = tc.K; tv.dims[1] = tc.R;
-		tv.data = p0.data(); tv.nbytes = p0.size();
-
+		tv.data = p0.data();
+		tv.nbytes = p0.size();
 		WeightBundle &wb = tv.bundle;
 		wb.format = WeightFormat::Fitq; wb.ggml_type = GgmlType::Unknown;
 		wb.format_flags = fitq_pack_flags(tc.kind, tc.code, tc.rot_in_log2, tc.rot_out_log2, has_si, has_so, false);
@@ -371,7 +368,6 @@ void test_fitq_rotation_and_cpu_ops()
 		wb.n_planes = fitq_expected_n_planes(wb.format_flags);
 		wb.bits = (tc.kind == FitqKind::Packed) ? (spec->bits_half / 2u) : 8u;
 		wb.materialized = true;
-
 		wb.planes[0].data = p0.data(); wb.planes[0].nbytes = p0.size();
 		if (tc.kind == FitqKind::Packed) {
 			wb.planes[0].dtype = PlaneDtype::U32; wb.planes[0].layout = PlaneLayout::Tiled2D;
@@ -401,8 +397,8 @@ void test_fitq_rotation_and_cpu_ops()
 			wb.planes[idx].row_bytes = 4u;
 		}
 
-		CHECK(validate_weight_matrix(&tv, tc.K, tc.R) == 0, "validate_weight_matrix failed");
-
+		CHECK(validate_weight_matrix(&tv, tc.K, tc.R) == 0,
+		      "validate_weight_matrix failed");
 		std::vector<double> Wref(static_cast<size_t>(tc.R) * tc.K, 0.0);
 		for (uint32_t r = 0u; r < tc.R; r++) {
 			const float sr = f16_to_f32(srow[r]);
@@ -445,7 +441,6 @@ void test_fitq_rotation_and_cpu_ops()
 		std::vector<float> x(tc.K);
 		for (uint32_t c = 0u; c < tc.K; c++)
 			x[c] = (static_cast<float>(rng() & 1023u) - 512.0f) * 0.01f;
-
 		std::vector<float> row_out(tc.K);
 		const uint32_t check_rows[3] = {0u, tc.R / 2u, tc.R - 1u};
 		for (uint32_t r : check_rows) {
@@ -842,7 +837,7 @@ void test_fitq_store_conformance_and_refusals()
 		CHECK(cfg.has_qk_norm, "has_qk_norm must be reconciled when q_norm & k_norm exist");
 	}
 	{
-		/* Sidecar integrity on load_tokenizer(): tampered chat_template.jinja & unlisted sidecar refused */
+		/* Sidecar integrity on Tokenizer::load_from_store(): tampered chat_template.jinja & unlisted sidecar refused */
 		const std::string min_tok_json =
 			R"({"model":{"type":"BPE","vocab":{"<unk>":0,"a":1},"merges":[]},"added_tokens":[]})";
 		const std::string min_tok_cfg =
@@ -859,11 +854,11 @@ void test_fitq_store_conformance_and_refusals()
 			std::unique_ptr<ModelStore> store;
 			std::string err;
 			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
-			/* Tamper chat_template.jinja after open and verify load_tokenizer refuses it */
+			/* Tamper chat_template.jinja after open and verify load_from_store refuses it */
 			write_text(td.path / "chat_template.jinja", "{{ 'tampered' }}");
 			Tokenizer tok;
-			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
-			      "tampered chat_template.jinja must be rejected by load_tokenizer");
+			CHECK(tok.load_from_store(*store, &err) == -EINVAL,
+			      "tampered chat_template.jinja must be rejected by load_from_store");
 		}
 		{
 			TempDir td("tok_unlisted_jinja");
@@ -878,8 +873,9 @@ void test_fitq_store_conformance_and_refusals()
 			/* Drop an unlisted chat_template.jinja on disk when source_files manifest is active */
 			write_text(td.path / "chat_template.jinja", min_chat_tmpl);
 			Tokenizer tok;
-			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
-			      "unlisted chat_template.jinja on disk must be rejected when source_files is present");
+			CHECK(tok.load_from_store(*store, &err) == -EINVAL,
+			      "unlisted chat_template.jinja on disk must be rejected when "
+			      "source_files is present");
 		}
 		{
 			TempDir td("tok_oversized_source_file");
@@ -899,9 +895,10 @@ void test_fitq_store_conformance_and_refusals()
 			std::string err;
 			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
 			Tokenizer tok;
-			CHECK(store->load_tokenizer(tok, &err) == -EINVAL &&
-			      err.find("exceeds size limit") != std::string::npos,
-			      "source_files entry with bytes > kMaxFitqHeaderBytes must fail size-limit cap before reading");
+			CHECK(tok.load_from_store(*store, &err) == -EINVAL &&
+			              err.find("exceeds size limit") != std::string::npos,
+			      "source_files entry with bytes > kMaxFitqHeaderBytes must fail "
+			      "size-limit cap before reading");
 		}
 	}
 	{
@@ -1620,8 +1617,11 @@ void test_fitq_ple_ngram_gather_and_manifest()
 		{
 			for (const auto &kv : views) fn(kv.first, kv.second);
 		}
-		int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg; return 0; }
-		int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+		int parse_model_config(ModelConfig &out, std::string *) const override
+		{
+			out = cfg;
+			return 0;
+		}
 		int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
 				       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
 		{
@@ -1920,7 +1920,6 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 			CHECK(!hf_map_to_canonical("layers.1.ple.ple_embedding.ngram_embedding.shard_00.weight", cfg, bad_c),
 			      "leading-zero shard_00 must be rejected");
 		}
-
 		/* Expected in_dim coverage for new Qwen4 canonical names */
 		CHECK(hf_expected_in_dim_for_canonical("output_hc_down.weight", cfg) == 256u &&
 		      hf_expected_in_dim_for_canonical("output_hc_up.weight", cfg) == 32u &&
@@ -1980,7 +1979,6 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 			      canon == "blk.2.ffn_down_exps.weight" && eidx == 3 && ekind == "down" && elayer == 2u,
 			      "MTP down expert mapping mismatch");
 		}
-
 		const char *const kZeroNorms[] = {
 			"output_hc_norm.weight", "blk.1.hc_attn_norm.weight", "blk.1.hc_ffn_norm.weight",
 			"blk.2.nextn.hc_head_norm.weight", "blk.1.ple_norm_key.weight",
@@ -2119,7 +2117,6 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 		fb.add_packed(ep + "gate_up", "experts", (e == 0u ? "t3" : "t4"), 2u * DFF_E, D, 64u, 32u, "s_moe", rng, 0.02f);
 		fb.add_packed(ep + "down",    "experts", "t4", D, DFF_E, 64u, 16u, ds, rng, 0.02f);
 	}
-
 	auto bytes = fb.build_bytes(&td.path);
 	write_bytes(td.path / "model.fitq", bytes.data(), bytes.size());
 
@@ -2378,7 +2375,11 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 					fn(extra.name, extra);
 				}
 				int parse_model_config(ModelConfig &o, std::string *e) const override { return base.parse_model_config(o, e); }
-				int load_tokenizer(Tokenizer &t, std::string *e) const override { return base.load_tokenizer(t, e); }
+				int resolve_tokenizer_source(TokenizerSource &t,
+				                             std::string *e) const override
+				{
+					return base.resolve_tokenizer_source(t, e);
+				}
 				int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &s,
 						       const uint8_t **p, size_t *nb, std::string *e) const override
 				{
@@ -2405,7 +2406,6 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 		}
 	}
 }
-
 } /* namespace */
 
 int main()
