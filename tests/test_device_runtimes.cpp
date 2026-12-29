@@ -9,21 +9,21 @@
  *      optional/missing handling, shape rejection, and NaN/Inf rejection.
  *   3. Canonical ggml_type_index() 26-type bijection and Unknown/-1 handling.
  */
-#include "audio_vlm_backend.h"
+#include "modalities/audio/audio_vlm/audio_vlm_backend.h"
 #include "backend/hip/hip_runtime.h"
 #include "base/json.h"
-#include "kokoro_backend.h"
+#include "modalities/tts/kokoro/kokoro_backend.h"
 #include "mini_gguf.h"
 #include "mock_cuda.h"
 #include "mock_hip.h"
 #include "formats/model_store.h"
-#include "parakeet_backend.h"
+#include "modalities/stt/parakeet/parakeet_backend.h"
 #include "quant/quant_format.h"
-#include "snac_decoder_backend.h"
-#include "tts_backend.h"
-#include "vision_backend.h"
+#include "modalities/tts/snac/snac_decoder_backend.h"
+#include "modalities/tts/core/tts_backend.h"
+#include "modalities/vision/vision_backend.h"
 #include "formats/weight_materializer.h"
-#include "whisper_backend.h"
+#include "modalities/stt/whisper/whisper_backend.h"
 
 #include <algorithm>
 #include <array>

@@ -21,9 +21,9 @@
 #include "formats/model_store.h"
 #include "quant/quant_format.h"
 #include "core/scope_types.h"
-#include "vision_backend.h"
+#include "modalities/vision/vision_backend.h"
 #include "core/vision_config.h"
-#include "vision_preprocess.h"
+#include "modalities/vision/vision_preprocess.h"
 
 #include <algorithm>
 #include <cerrno>

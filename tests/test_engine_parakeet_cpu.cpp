@@ -16,19 +16,19 @@
  *   - Full synthetic end-to-end ModelStore -> CpuParakeetBackend -> ParakeetEngine
  */
 #include "core/audio_config.h"
-#include "audio_mel.h"
+#include "modalities/audio/audio_mel.h"
 #include "formats/hf_config.h"
 #include "base/json.h"
 #include "core/model_config.h"
 #include "fit/model_fit.h"
 #include "formats/model_store.h"
-#include "parakeet_backend.h"
+#include "modalities/stt/parakeet/parakeet_backend.h"
 #include "core/parakeet_config.h"
-#include "parakeet_model.h"
-#include "stt_engine.h"
+#include "modalities/stt/parakeet/parakeet_model.h"
+#include "modalities/stt/stt_engine.h"
 #include "text/tokenizer.h"
-#include "whisper_backend.h"
-#include "whisper_model.h"
+#include "modalities/stt/whisper/whisper_backend.h"
+#include "modalities/stt/whisper/whisper_model.h"
 
 #include <algorithm>
 #include <cerrno>

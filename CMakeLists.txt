@@ -142,71 +142,135 @@ add_library(cinder_backend_hip STATIC
 )
 target_link_libraries(cinder_backend_hip PUBLIC cinder_backend_common ${CMAKE_DL_LIBS})
 
-# Transitional umbrella bridging L3 fit + remaining Phase 2c engine/{vision_preprocess,audio_mel}
-add_library(cinder_store STATIC
-  engine/vision_preprocess.cpp engine/audio_mel.cpp
+# ---------------------------------------------------------------------------
+# L5: Modality Static Libraries (ADR 0006: -Isrc [+ -Ikernels], zero -Iengine)
+# ---------------------------------------------------------------------------
+
+add_library(cinder_modality_vision STATIC
+  src/modalities/vision/vision_preprocess.cpp
+  src/modalities/vision/vision_embed_cache.cpp
+  src/modalities/vision/vision_cpu.cpp
+  src/modalities/vision/vision_hip.cpp
+  src/modalities/vision/vision_image.mm
+  src/modalities/vision/vision_video.mm
+  src/modalities/vision/vision_metal.mm
 )
-target_include_directories(cinder_store PUBLIC "${CMAKE_SOURCE_DIR}/engine")
-target_link_libraries(cinder_store PUBLIC cinder_fit)
+cinder_configure_objcxx(cinder_modality_vision)
+target_link_libraries(cinder_modality_vision PUBLIC cinder_backend_metal cinder_backend_hip)
+if(APPLE)
+  target_link_libraries(cinder_modality_vision PUBLIC
+    "-framework ImageIO" "-framework CoreGraphics" "-framework AVFoundation"
+    "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation"
+  )
+endif()
+
+add_library(cinder_modality_audio STATIC
+  src/modalities/audio/audio_mel.cpp
+  src/modalities/audio/audio_wsola.cpp
+  src/modalities/audio/audio_embed_cache.cpp
+  src/modalities/audio/audio_decode.mm
+  src/modalities/audio/audio_encode.mm
+  src/modalities/audio/audio_vlm/audio_vlm_cpu.cpp
+  src/modalities/audio/audio_vlm/audio_vlm_hip.cpp
+  src/modalities/audio/audio_vlm/audio_vlm_metal.mm
+)
+cinder_configure_objcxx(cinder_modality_audio)
+target_link_libraries(cinder_modality_audio PUBLIC cinder_backend_metal cinder_backend_hip)
+if(APPLE)
+  target_link_libraries(cinder_modality_audio PUBLIC
+    "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
+    "-framework AudioToolbox" "-framework Foundation"
+  )
+endif()
+
+add_library(cinder_modality_stt STATIC
+  src/modalities/stt/whisper/whisper_model.cpp
+  src/modalities/stt/whisper/whisper_cpu.cpp
+  src/modalities/stt/whisper/whisper_hip.cpp
+  src/modalities/stt/whisper/whisper_metal.mm
+  src/modalities/stt/parakeet/parakeet_model.cpp
+  src/modalities/stt/parakeet/parakeet_cpu.cpp
+  src/modalities/stt/parakeet/parakeet_hip.cpp
+  src/modalities/stt/parakeet/parakeet_metal.mm
+)
+cinder_configure_objcxx(cinder_modality_stt)
+target_link_libraries(cinder_modality_stt PUBLIC cinder_modality_audio)
+
+add_library(cinder_modality_tts STATIC
+  src/modalities/tts/core/tts_voice_cache.cpp
+  src/modalities/tts/core/tts_clone_cpu.cpp
+  src/modalities/tts/core/tts_cpu.cpp
+  src/modalities/tts/core/tts_hip.cpp
+  src/modalities/tts/core/tts_metal.mm
+  src/modalities/tts/kokoro/kokoro_g2p.cpp
+  src/modalities/tts/kokoro/kokoro_tts_model.cpp
+  src/modalities/tts/kokoro/kokoro_cpu.cpp
+  src/modalities/tts/kokoro/kokoro_hip.cpp
+  src/modalities/tts/kokoro/kokoro_metal.mm
+  src/modalities/tts/orpheus/orpheus_tts_model.cpp
+  src/modalities/tts/qwen3/qwen3_tts_model.cpp
+  src/modalities/tts/snac/snac_decoder_cpu.cpp
+  src/modalities/tts/snac/snac_decoder_hip.cpp
+  src/modalities/tts/snac/snac_decoder_metal.mm
+)
+cinder_configure_objcxx(cinder_modality_tts)
+target_link_libraries(cinder_modality_tts PUBLIC cinder_modality_audio z)
+
+add_library(cinder_modality_inkling2 STATIC
+  src/modalities/inkling2/inkling2_model.cpp
+  src/modalities/inkling2/inkling2_cpu.cpp
+  src/modalities/inkling2/inkling2_hip.cpp
+  src/modalities/inkling2/inkling2_metal.mm
+)
+cinder_configure_objcxx(cinder_modality_inkling2)
+target_link_libraries(cinder_modality_inkling2 PUBLIC cinder_backend_metal cinder_backend_hip)
+
+add_library(cinder_modalities INTERFACE)
+target_link_libraries(cinder_modalities INTERFACE
+  cinder_backend_cpu
+  cinder_modality_vision
+  cinder_modality_audio
+  cinder_modality_stt
+  cinder_modality_tts
+  cinder_modality_inkling2
+)
 
 # Shared Scope storage/lens/steering slice (SQLite-backed; shared by CLI, infer, serve)
 add_library(cinder_scope_base STATIC
   engine/scope_lens.cpp engine/scope_store.cpp engine/scope_steer.cpp
 )
 # engine/scope_lens.cpp includes backend/common/backend.h -> <macrdna/metal.h> (header-only here; CLI does not link libmacrdna_metal)
+target_include_directories(cinder_scope_base PUBLIC "${CMAKE_SOURCE_DIR}/engine")
 target_include_directories(cinder_scope_base PRIVATE "${MACRDNA_INC_DIR}")
-target_link_libraries(cinder_scope_base PUBLIC cinder_store sqlite3)
+target_link_libraries(cinder_scope_base PUBLIC cinder_fit sqlite3)
 if(APPLE)
   target_link_libraries(cinder_scope_base PUBLIC "-framework Accelerate")
 endif()
 
-# Transitional CPU execution umbrella (bridges cinder_backend_cpu + remaining Phase 2c/3 CPU modules)
+# Transitional CPU execution umbrella (bridges cinder_backend_cpu + remaining Phase 3 runtime modules)
 add_library(cinder_cpu STATIC
-  engine/inkling2_model.cpp engine/inkling2_cpu.cpp
   engine/draft_hybrid.cpp engine/spec_adaptive.cpp
 )
-target_link_libraries(cinder_cpu PUBLIC cinder_backend_cpu cinder_store)
+target_include_directories(cinder_cpu PUBLIC "${CMAKE_SOURCE_DIR}/engine")
+target_link_libraries(cinder_cpu PUBLIC cinder_backend_cpu cinder_modality_inkling2)
 
-# Transitional Metal umbrella (bridges cinder_backend_metal + remaining Phase 2c/3 Metal modules)
+# Transitional Metal umbrella (bridges cinder_backend_metal + modalities + remaining Phase 3 probe)
 add_library(cinder_metal STATIC
-  engine/inkling2_metal.mm engine/calibrate_probe_metal.mm engine/vision_metal.mm
-  engine/whisper_metal.mm engine/tts_metal.mm engine/snac_decoder_metal.mm
-  engine/kokoro_metal.mm engine/audio_vlm_metal.mm engine/parakeet_metal.mm
+  engine/calibrate_probe_metal.mm
 )
 cinder_configure_objcxx(cinder_metal)
-target_link_libraries(cinder_metal PUBLIC cinder_backend_metal cinder_cpu)
+target_include_directories(cinder_metal PUBLIC "${CMAKE_SOURCE_DIR}/engine")
+target_link_libraries(cinder_metal PUBLIC cinder_backend_metal cinder_cpu cinder_modalities)
 
-# Non-Metal modality codecs & CPU/HIP modality backends
-add_library(cinder_modalities STATIC
-  engine/vision_image.mm engine/vision_video.mm engine/vision_cpu.cpp engine/vision_hip.cpp
-  engine/vision_embed_cache.cpp engine/audio_decode.mm engine/audio_encode.mm
-  engine/audio_embed_cache.cpp engine/audio_vlm_cpu.cpp engine/audio_vlm_hip.cpp
-  engine/whisper_cpu.cpp engine/whisper_model.cpp engine/whisper_hip.cpp
-  engine/parakeet_cpu.cpp engine/parakeet_model.cpp engine/parakeet_hip.cpp
-  engine/audio_wsola.cpp engine/tts_voice_cache.cpp
-  engine/tts_clone_cpu.cpp engine/tts_cpu.cpp engine/qwen3_tts_model.cpp
-  engine/snac_decoder_cpu.cpp engine/orpheus_tts_model.cpp engine/kokoro_g2p.cpp
-  engine/kokoro_cpu.cpp engine/kokoro_tts_model.cpp engine/tts_hip.cpp
-  engine/snac_decoder_hip.cpp engine/kokoro_hip.cpp
-)
-cinder_configure_objcxx(cinder_modalities)
-target_link_libraries(cinder_modalities PUBLIC cinder_cpu cinder_backend_hip z)
-if(APPLE)
-  target_link_libraries(cinder_modalities PUBLIC
-    "-framework ImageIO" "-framework CoreGraphics" "-framework AVFoundation"
-    "-framework CoreMedia" "-framework CoreVideo" "-framework AudioToolbox"
-    "-framework Foundation"
-  )
-endif()
-
-# Full runtime + scheduler (bridges cinder_backend_hip + remaining Phase 3 runtime modules)
+# Full runtime + scheduler (remaining Phase 3 runtime modules)
 add_library(cinder_full STATIC
   engine/prefix_disk_store.cpp engine/prefix_cache.cpp engine/kv_swap_store.cpp
-  engine/inkling2_hip.cpp engine/spec_drafter.cpp engine/scheduler.cpp
+  engine/spec_drafter.cpp engine/scheduler.cpp
   engine/scheduler_topology.cpp engine/scheduler_exec.cpp
   engine/model_session_bootstrap.cpp engine/calibrate_probe.cpp
   engine/calibrate_probe_hip.cpp
 )
+target_include_directories(cinder_full PUBLIC "${CMAKE_SOURCE_DIR}/engine")
 target_link_libraries(cinder_full PUBLIC cinder_cpu cinder_scope_base cinder_modalities cinder_metal cinder_backend_hip)
 
 # Serving stack + Scope server (mirrors ENGINE_SERVER_NAMES)
@@ -237,7 +301,7 @@ add_library(cinder_cli STATIC
 set_source_files_properties(src/cli/cinder_paths.cpp PROPERTIES
   COMPILE_DEFINITIONS "CINDER_VERSION_STRING=\"${CINDER_VERSION}\";CINDER_BUILD_ID=\"${CINDER_BUILD_ID}\""
 )
-target_link_libraries(cinder_cli PUBLIC cinder_store cinder_scope_base)
+target_link_libraries(cinder_cli PUBLIC cinder_fit cinder_scope_base)
 if(APPLE)
   target_link_libraries(cinder_cli PUBLIC "-framework Accelerate")
 endif()

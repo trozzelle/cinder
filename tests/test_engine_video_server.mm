@@ -20,7 +20,7 @@
 #include "scripted_qwen3_synth.h"
 #include "server.h"
 #include "core/vision_config.h"
-#include "vision_video.h"
+#include "modalities/vision/vision_video.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>

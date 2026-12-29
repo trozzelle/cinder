@@ -9,15 +9,15 @@
 #define CINDER_ENGINE_MEDIA_INGEST_H
 
 #include "core/audio_config.h"
-#include "audio_decode.h"
+#include "modalities/audio/audio_decode.h"
 #include "core/audio_vlm_config.h"
 #include "core/engine_options.h"
 #include "base/json.h"
 #include "text/tokenizer.h"
 #include "core/vision_config.h"
-#include "vision_image.h"
-#include "vision_preprocess.h"
-#include "vision_video.h"
+#include "modalities/vision/vision_image.h"
+#include "modalities/vision/vision_preprocess.h"
+#include "modalities/vision/vision_video.h"
 
 #include <cstddef>
 #include <cstdint>

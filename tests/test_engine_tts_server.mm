@@ -17,8 +17,8 @@
  *   - cinder speak CLI parsing, JSON builder, live --server wav/pcm/--stream, IPv6 [::1],
  *     CRLF/URL rejection, chunked overflow/truncation cleanup, and early 413/400 on EPIPE
  */
-#include "audio_decode.h"
-#include "audio_encode.h"
+#include "modalities/audio/audio_decode.h"
+#include "modalities/audio/audio_encode.h"
 #include "base/audio_encode_pcm.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router.h"

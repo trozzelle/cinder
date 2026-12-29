@@ -8,7 +8,7 @@
  *   - Variable-length scratch growth & reuse across multiple encode() calls
  *   - Non-finite / empty PCM rejection and unload() memory accounting
  */
-#include "audio_vlm_backend.h"
+#include "modalities/audio/audio_vlm/audio_vlm_backend.h"
 #include "formats/model_store.h"
 
 #include <algorithm>

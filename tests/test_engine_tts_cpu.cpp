@@ -13,15 +13,15 @@
  *     streaming chunked smoothness) & audio_encode_pcm (WAV header, S16LE clamping, rejections)
  */
 #include "base/audio_encode_pcm.h"
-#include "audio_wsola.h"
+#include "modalities/audio/audio_wsola.h"
 #include "formats/hf_config.h"
 #include "base/json.h"
 #include "core/model_config.h"
 #include "fit/model_fit.h"
 #include "formats/model_store.h"
-#include "qwen3_tts_model.h"
+#include "modalities/tts/qwen3/qwen3_tts_model.h"
 #include "text/tokenizer.h"
-#include "tts_backend.h"
+#include "modalities/tts/core/tts_backend.h"
 #include "core/tts_config.h"
 
 #include <algorithm>

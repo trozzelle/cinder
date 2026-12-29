@@ -15,12 +15,12 @@
 
 #include "formats/hf_config.h"
 #include "base/json.h"
-#include "kokoro_backend.h"
+#include "modalities/tts/kokoro/kokoro_backend.h"
 #include "core/kokoro_config.h"
 #include "mock_hip.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "snac_decoder_backend.h"
+#include "modalities/tts/snac/snac_decoder_backend.h"
 
 #include <algorithm>
 #include <array>

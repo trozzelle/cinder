@@ -10,7 +10,7 @@
 #include "base/json.h"
 #include "media_ingest.h"
 #include "core/tts_config.h"
-#include "whisper_model.h"
+#include "modalities/stt/whisper/whisper_model.h"
 
 #include <algorithm>
 #include <cctype>

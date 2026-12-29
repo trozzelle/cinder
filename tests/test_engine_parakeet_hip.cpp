@@ -19,7 +19,7 @@
 
 #include "mock_hip.h"
 #include "formats/model_store.h"
-#include "parakeet_backend.h"
+#include "modalities/stt/parakeet/parakeet_backend.h"
 #include "core/parakeet_config.h"
 
 #include <algorithm>

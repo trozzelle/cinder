@@ -10,7 +10,7 @@
  *     hipModuleLaunchKernel), and invalid argument rejection
  *   - Live R9700: CPU vs HIP parity (max abs diff < 5e-3, cosine >= 0.9999)
  */
-#include "audio_vlm_backend.h"
+#include "modalities/audio/audio_vlm/audio_vlm_backend.h"
 #include "mock_hip.h"
 #include "formats/model_store.h"
 

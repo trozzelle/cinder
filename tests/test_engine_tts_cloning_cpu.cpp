@@ -10,16 +10,16 @@
  *   - TtsVoiceCache (SHA-256 keys, LRU eviction, named profile CRUD & validation)
  *   - End-to-end Qwen3TtsEngine Base cloning (x-vector, full ICL, cache hits, named voices)
  */
-#include "audio_mel.h"
+#include "modalities/audio/audio_mel.h"
 #include "formats/hf_config.h"
 #include "base/json.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "qwen3_tts_model.h"
+#include "modalities/tts/qwen3/qwen3_tts_model.h"
 #include "text/tokenizer.h"
-#include "tts_backend.h"
+#include "modalities/tts/core/tts_backend.h"
 #include "core/tts_config.h"
-#include "tts_voice_cache.h"
+#include "modalities/tts/core/tts_voice_cache.h"
 
 #include <algorithm>
 #include <array>

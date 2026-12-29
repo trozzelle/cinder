@@ -22,7 +22,7 @@
 #include "base/json.h"
 #include "text/tool_call.h"
 #include "core/vision_config.h"
-#include "vision_image.h"
+#include "modalities/vision/vision_image.h"
 
 #include <cstdint>
 #include <string>

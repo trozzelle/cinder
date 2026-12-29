@@ -12,15 +12,15 @@
  *     long-form sliding-window seek, streaming deltas, cancellation, and output formatters
  */
 #include "core/audio_config.h"
-#include "audio_mel.h"
+#include "modalities/audio/audio_mel.h"
 #include "formats/hf_config.h"
 #include "base/http_multipart.h"
 #include "base/json.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "text/tokenizer.h"
-#include "whisper_backend.h"
-#include "whisper_model.h"
+#include "modalities/stt/whisper/whisper_backend.h"
+#include "modalities/stt/whisper/whisper_model.h"
 
 #include <algorithm>
 #include <cerrno>

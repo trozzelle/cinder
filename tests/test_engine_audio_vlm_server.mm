@@ -13,9 +13,9 @@
  *   - DualGpuEngine Gemma 4 PLE + audio embedding scatter + AudioEmbedCache reuse
  *   - Tokenizer::expand_audio_prompt mixed image + audio span offset shifting
  */
-#include "audio_decode.h"
+#include "modalities/audio/audio_decode.h"
 #include "base/audio_encode_pcm.h"
-#include "audio_vlm_backend.h"
+#include "modalities/audio/audio_vlm/audio_vlm_backend.h"
 #include "core/audio_vlm_config.h"
 #include "base/json.h"
 #include "fit/model_fit.h"

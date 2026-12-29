@@ -9,7 +9,7 @@
  *   - Error & security boundaries: empty (-EINVAL), corrupt (-EINVAL), oversized (-EFBIG),
  *     duration cap (-EFBIG), directory (-EISDIR), non-blocking FIFO (-EINVAL), zero temp leaks
  */
-#include "audio_decode.h"
+#include "modalities/audio/audio_decode.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>

@@ -16,7 +16,7 @@
 #import <Metal/Metal.h>
 
 #include "backend/common/backend.h"
-#include "inkling2_model.h"
+#include "modalities/inkling2/inkling2_model.h"
 #include "shared/metal_params.h"
 #include "quant/ggml_dequant.h"
 #include "inkling2_synth.h"

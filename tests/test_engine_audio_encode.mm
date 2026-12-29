@@ -8,8 +8,8 @@
  *   - NaN/Inf/out-of-range sample clamping
  *   - Invalid argument & empty input handling, and zero leaked temp files
  */
-#include "audio_decode.h"
-#include "audio_encode.h"
+#include "modalities/audio/audio_decode.h"
+#include "modalities/audio/audio_encode.h"
 
 #import <Foundation/Foundation.h>
 
