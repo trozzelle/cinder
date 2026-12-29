@@ -35,6 +35,7 @@ ENGINE_STORE_NAMES := \
 	dflash2_model \
 	eagle3_model \
 	encoder_model \
+	encoder_tokenizer \
 	jinja \
 	tokenizer \
 	head_screen \

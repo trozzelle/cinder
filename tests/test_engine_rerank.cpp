@@ -13,6 +13,7 @@
 #include "cli/cinder_router.h"
 #include "cli/cinder_router_config.h"
 #include "encoder_model.h"
+#include "encoder_tokenizer.h"
 #include "json.h"
 #include "model_config.h"
 #include "model_fit.h"
@@ -20,7 +21,6 @@
 #include "scheduler.h"
 #include "server.h"
 #include "test_fixtures.h"
-
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>

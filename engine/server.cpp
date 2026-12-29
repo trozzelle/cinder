@@ -7,6 +7,7 @@
 #include "server.h"
 #include "audio_decode.h"
 #include "audio_encode.h"
+#include "encoder_tokenizer.h"
 #include "grammar_gbnf.h"
 #include "json.h"
 #include "keep_awake.h"
@@ -31,7 +32,6 @@
 #include "vision_preprocess.h"
 #include "stt_engine.h"
 #include "tts_engine.h"
-
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
