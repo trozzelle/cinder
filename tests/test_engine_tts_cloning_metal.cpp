@@ -853,7 +853,7 @@ void test_cloning_backend_parity()
 	/* 4. End-to-end Qwen3TtsEngine Base cloning parity (x-vector & full ICL) */
 	{
 		Tokenizer tok;
-		CHECK(store_hf->load_tokenizer(tok, &err) == 0);
+		CHECK(tok.load_from_store(*store_hf, &err) == 0);
 		ModelConfig e2e_cfg = cfg_hf;
 		e2e_cfg.tts.default_max_new_tokens = 4u;
 
@@ -928,7 +928,7 @@ void test_cloning_backend_parity()
 		ModelConfig cfg_cv{};
 		CHECK(store_cv->parse_model_config(cfg_cv, &err) == 0);
 		Tokenizer tok_cv;
-		CHECK(store_cv->load_tokenizer(tok_cv, &err) == 0);
+		CHECK(tok_cv.load_from_store(*store_cv, &err) == 0);
 
 		/* Re-init Base backend with CustomVoice -> cloning cleanly disabled */
 		CHECK(mtl_hf->init(*store_cv, cfg_cv.tts, &err) == 0);

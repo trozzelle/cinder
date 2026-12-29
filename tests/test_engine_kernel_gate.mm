@@ -4442,9 +4442,9 @@ public:
 		return inner_.parse_model_config(out, err);
 	}
 
-	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+	int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
 	{
-		return inner_.load_tokenizer(tok, err);
+		return inner_.resolve_tokenizer_source(tok, err);
 	}
 
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch, const uint8_t **out_ptr,
@@ -4565,9 +4565,9 @@ public:
 		return inner_.parse_model_config(out, err);
 	}
 
-	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+	int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
 	{
-		return inner_.load_tokenizer(tok, err);
+		return inner_.resolve_tokenizer_source(tok, err);
 	}
 
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch, const uint8_t **out_ptr,

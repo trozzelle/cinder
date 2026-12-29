@@ -116,7 +116,7 @@ public:
 		return inner_ && inner_->has_vision_weights();
 	}
 	int parse_vision_config(VisionConfig &out, std::string *err = nullptr) const override;
-	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override;
+	int resolve_tokenizer_source(TokenizerSource &out, std::string *err = nullptr) const override;
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch,
 	                       const uint8_t **out_ptr, size_t *out_nbytes,
 	                       std::string *err = nullptr) const override;

@@ -735,7 +735,7 @@ void test_model_fit_swa_accounting()
 		{
 			return -ENOTSUP;
 		}
-		int load_tokenizer(Tokenizer &, std::string *) const override
+		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 		{
 			return -ENOTSUP;
 		}
@@ -1063,7 +1063,7 @@ public:
 		out = cfg_;
 		return 0;
 	}
-	int load_tokenizer(Tokenizer &, std::string *) const override
+	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 	{
 		return -ENOTSUP;
 	}

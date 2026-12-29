@@ -167,7 +167,7 @@ public:
 		out = vis_cfg;
 		return 0;
 	}
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &, const uint8_t **out_ptr,
 			       size_t *out_nbytes, std::string *) const override
 	{
@@ -600,7 +600,7 @@ public:
 	size_t file_size() const override { return 0u; }
 	size_t shard_count() const override { return 1u; }
 	int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg_; return 0; }
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
 	const TensorView *find_tensor(const std::string &name) const override
 	{
 		auto it = views_.find(name);

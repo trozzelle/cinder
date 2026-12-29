@@ -626,7 +626,7 @@ void test_moe_3d_isq_and_auto_fit_ladder()
 			out = cfg_;
 			return 0;
 		}
-		int load_tokenizer(Tokenizer &, std::string *) const override
+		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 		{
 			return -ENOTSUP;
 		}
@@ -891,7 +891,7 @@ void test_round1_regressions()
 			{
 				return true;
 			}
-			int load_tokenizer(Tokenizer &, std::string *) const override
+			int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 			{
 				return -ENOTSUP;
 			}
@@ -1040,7 +1040,7 @@ void test_auto_isq_replaces_embedded_vision_with_external_mmproj()
 			out = cfg_;
 			return 0;
 		}
-		int load_tokenizer(Tokenizer &, std::string *) const override
+		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 		{
 			return -ENOTSUP;
 		}

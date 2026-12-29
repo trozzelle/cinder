@@ -1644,7 +1644,7 @@ void test_gemma_model_fit_and_tool_call()
 		{
 			return -ENOTSUP;
 		}
-		int load_tokenizer(Tokenizer &, std::string *) const override
+		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 		{
 			return -ENOTSUP;
 		}

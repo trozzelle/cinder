@@ -463,7 +463,7 @@ void test_gptoss_loaders_manifest_tokenizer_fit()
 			{
 				return -ENOTSUP;
 			}
-			int load_tokenizer(Tokenizer &, std::string *) const override
+			int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 			{
 				return -ENOTSUP;
 			}

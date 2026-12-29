@@ -449,13 +449,13 @@ int SafetensorsHfArchive::open_impl(const std::string &path, bool parse_model_co
 	return 0;
 }
 
-int SafetensorsHfArchive::load_tokenizer(Tokenizer &tok, std::string *err) const
+int SafetensorsHfArchive::resolve_tokenizer_source(TokenizerSource &out, std::string *err) const
 {
 	if (!is_open()) {
 		set_err(err, "SafetensorsHfArchive is not open");
 		return -EINVAL;
 	}
-	return hf_load_tokenizer_from_dir(dir_path_, tok, err);
+	out = TokenizerSource{TokenizerSource::Kind::HfDir, nullptr, dir_path_}; return 0;
 }
 
 int sf_apply_f32_transform(const SafetensorsHfArchive &archive, const SafetensorsTensorEntry &entry,
@@ -1106,9 +1106,9 @@ int SafetensorsRecipeStore::parse_model_config(ModelConfig &out, std::string *er
 	return 0;
 }
 
-int SafetensorsRecipeStore::load_tokenizer(Tokenizer &tok, std::string *err) const
+int SafetensorsRecipeStore::resolve_tokenizer_source(TokenizerSource &out, std::string *err) const
 {
-	return archive_.load_tokenizer(tok, err);
+	return archive_.resolve_tokenizer_source(out, err);
 }
 
 int SafetensorsRecipeStore::parse_vision_config(VisionConfig &out, std::string *err) const

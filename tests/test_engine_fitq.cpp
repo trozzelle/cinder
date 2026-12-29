@@ -136,7 +136,7 @@ public:
 			fn(kv.first, kv.second);
 	}
 	int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg_; return 0; }
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
 			       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
 	{
@@ -862,7 +862,7 @@ void test_fitq_store_conformance_and_refusals()
 			/* Tamper chat_template.jinja after open and verify load_tokenizer refuses it */
 			write_text(td.path / "chat_template.jinja", "{{ 'tampered' }}");
 			Tokenizer tok;
-			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
+			CHECK(tok.load_from_store(*store, &err) == -EINVAL,
 			      "tampered chat_template.jinja must be rejected by load_tokenizer");
 		}
 		{
@@ -878,7 +878,7 @@ void test_fitq_store_conformance_and_refusals()
 			/* Drop an unlisted chat_template.jinja on disk when source_files manifest is active */
 			write_text(td.path / "chat_template.jinja", min_chat_tmpl);
 			Tokenizer tok;
-			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
+			CHECK(tok.load_from_store(*store, &err) == -EINVAL,
 			      "unlisted chat_template.jinja on disk must be rejected when source_files is present");
 		}
 		{
@@ -899,7 +899,7 @@ void test_fitq_store_conformance_and_refusals()
 			std::string err;
 			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
 			Tokenizer tok;
-			CHECK(store->load_tokenizer(tok, &err) == -EINVAL &&
+			CHECK(tok.load_from_store(*store, &err) == -EINVAL &&
 			      err.find("exceeds size limit") != std::string::npos,
 			      "source_files entry with bytes > kMaxFitqHeaderBytes must fail size-limit cap before reading");
 		}
@@ -1621,7 +1621,7 @@ void test_fitq_ple_ngram_gather_and_manifest()
 			for (const auto &kv : views) fn(kv.first, kv.second);
 		}
 		int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg; return 0; }
-		int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
 		int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
 				       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
 		{
@@ -2378,7 +2378,7 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 					fn(extra.name, extra);
 				}
 				int parse_model_config(ModelConfig &o, std::string *e) const override { return base.parse_model_config(o, e); }
-				int load_tokenizer(Tokenizer &t, std::string *e) const override { return base.load_tokenizer(t, e); }
+				int resolve_tokenizer_source(TokenizerSource &t, std::string *e) const override { return base.resolve_tokenizer_source(t, e); }
 				int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &s,
 						       const uint8_t **p, size_t *nb, std::string *e) const override
 				{

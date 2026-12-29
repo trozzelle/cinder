@@ -128,9 +128,9 @@ public:
 	{
 		return raw_.parse_vision_config(out, err);
 	}
-	int load_tokenizer(Tokenizer &tok, std::string *err) const override
+	int resolve_tokenizer_source(TokenizerSource &out, std::string *err) const override
 	{
-		return raw_.load_tokenizer(tok, err);
+		return raw_.resolve_tokenizer_source(out, err);
 	}
 	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &, const uint8_t **,
 	                       size_t *, std::string *err) const override
@@ -551,13 +551,13 @@ int IsqModelStore::parse_vision_config(VisionConfig &out, std::string *err) cons
 	return inner_->parse_vision_config(out, err);
 }
 
-int IsqModelStore::load_tokenizer(Tokenizer &tok, std::string *err) const
+int IsqModelStore::resolve_tokenizer_source(TokenizerSource &out, std::string *err) const
 {
 	if (!inner_) {
 		set_err(err, "IsqModelStore has no inner store");
 		return -EINVAL;
 	}
-	return inner_->load_tokenizer(tok, err);
+	return inner_->resolve_tokenizer_source(out, err);
 }
 
 int IsqModelStore::quantize_entry(const Entry &e, std::vector<std::vector<uint8_t>> &plane_scratch,

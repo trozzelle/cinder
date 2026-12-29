@@ -1802,7 +1802,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		return rc;
 	}
 
-	rc = store_->load_tokenizer(tok_, err);
+	rc = tok_.load_from_store(*store_, err);
 	if (rc != 0) {
 		shutdown();
 		return rc;

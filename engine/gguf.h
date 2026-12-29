@@ -107,7 +107,7 @@ public:
 
 	bool has_vision_weights() const override;
 	int  parse_vision_config(VisionConfig &out, std::string *err = nullptr) const override;
-	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override;
+	int resolve_tokenizer_source(TokenizerSource &out, std::string *err = nullptr) const override;
 
 	int materialize_tensor(const TensorView &tv,
 			       std::vector<uint8_t> &scratch,

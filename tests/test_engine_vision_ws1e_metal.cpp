@@ -188,7 +188,7 @@ public:
 		out = vis_cfg;
 		return 0;
 	}
-	int load_tokenizer(Tokenizer & /*tok*/, std::string *err) const override
+	int resolve_tokenizer_source(TokenizerSource & /*tok*/, std::string *err) const override
 	{
 		if (err)
 			*err = "not implemented";

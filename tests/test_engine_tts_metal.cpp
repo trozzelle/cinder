@@ -732,7 +732,7 @@ void run_parity_suite(const std::string &label, const SyntheticTtsSpec &sp,
 	CHECK(mc.tts.valid());
 
 	Tokenizer tok;
-	CHECK(store->load_tokenizer(tok, &err) == 0);
+	CHECK(tok.load_from_store(*store, &err) == 0);
 
 	auto cpu = create_cpu_tts_backend();
 	CHECK(cpu != nullptr);

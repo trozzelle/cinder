@@ -9487,9 +9487,9 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 		{
 			return base_.parse_model_config(out, err);
 		}
-		int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+		int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
 		{
-			return base_.load_tokenizer(tok, err);
+			return base_.resolve_tokenizer_source(tok, err);
 		}
 		int materialize_tensor(const TensorView &tv,
 				       std::vector<uint8_t> &scratch,
@@ -9740,9 +9740,9 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 			{
 				return base_.parse_model_config(out, err);
 			}
-			int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+			int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
 			{
-				return base_.load_tokenizer(tok, err);
+				return base_.resolve_tokenizer_source(tok, err);
 			}
 			int materialize_tensor(const TensorView &tv,
 					       std::vector<uint8_t> &scratch,
@@ -9955,9 +9955,9 @@ void test_hip_fitq_moe_chunk_cap(const std::string &mock_lib_path,
 		{
 			return base_.parse_model_config(out, err);
 		}
-		int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+		int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
 		{
-			return base_.load_tokenizer(tok, err);
+			return base_.resolve_tokenizer_source(tok, err);
 		}
 		int materialize_tensor(const TensorView &tv,
 				       std::vector<uint8_t> &scratch,
@@ -21354,9 +21354,9 @@ void run_tests(const std::string &mock_lib_path)
 			{
 				return base_.parse_model_config(out, err);
 			}
-			int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+			int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
 			{
-				return base_.load_tokenizer(tok, err);
+				return base_.resolve_tokenizer_source(tok, err);
 			}
 			int materialize_tensor(const TensorView &tv,
 					       std::vector<uint8_t> &scratch,

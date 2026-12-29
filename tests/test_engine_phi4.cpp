@@ -706,7 +706,7 @@ void test_gguf_hf_cpu_equivalence()
 		      "GGUF Phi3 short/long factor vectors loaded");
 
 		Tokenizer tok;
-		CHECK(gf.load_tokenizer(tok, &err) == 0, "load GGUF tokenizer");
+		CHECK(tok.load_from_store(gf, &err) == 0, "load GGUF tokenizer");
 		CHECK(tok.is_eos(2), "<|end|> registered as EOG");
 		const std::string chat = tok.format_chat_prompt(ArchKind::Phi3, "Hi", "Sys");
 		CHECK(chat == "<|system|>\nSys<|end|>\n<|user|>\nHi<|end|>\n<|assistant|>\n",
@@ -863,7 +863,7 @@ void test_phi4_model_fit_and_dual_gpu_integration()
 		{
 			return -ENOTSUP;
 		}
-		int load_tokenizer(Tokenizer &, std::string *) const override
+		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 		{
 			return -ENOTSUP;
 		}

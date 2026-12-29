@@ -165,7 +165,7 @@ public:
 		out = vis_cfg;
 		return 0;
 	}
-	int load_tokenizer(Tokenizer &, std::string * = nullptr) const override
+	int resolve_tokenizer_source(TokenizerSource &, std::string * = nullptr) const override
 	{
 		return -ENOTSUP;
 	}

@@ -121,6 +121,34 @@ public:
 	Tokenizer &operator=(Tokenizer &&) noexcept = default;
 	int load_from_gguf(const GgufFile &gguf, std::string *err = nullptr);
 	int load_from_hf_json(const std::string &dir_path, std::string *err = nullptr);
+	int load_from_store(const ModelStore &store, std::string *err = nullptr)
+	{
+		TokenizerSource src{};
+		const int rc = store.resolve_tokenizer_source(src, err);
+		if (rc != 0)
+			return rc;
+		switch (src.kind) {
+		case TokenizerSource::Kind::None:
+			return 0;
+		case TokenizerSource::Kind::Gguf:
+			if (!src.gguf) {
+				if (err)
+					*err = "model store returned null GGUF tokenizer source";
+				return -EINVAL;
+			}
+			return load_from_gguf(*src.gguf, err);
+		case TokenizerSource::Kind::HfDir:
+			if (src.dir_path.empty()) {
+				if (err)
+					*err = "missing model directory for tokenizer loading";
+				return -EINVAL;
+			}
+			return load_from_hf_json(src.dir_path, err);
+		}
+		if (err)
+			*err = "unknown tokenizer source kind";
+		return -EINVAL;
+	}
 	/* Load and compile an explicit Jinja2 chat template file (--chat-template-file, max 1 MiB). */
 	int load_chat_template_file(const std::string &path, std::string *err = nullptr);
 	std::vector<int32_t> encode(const std::string &text,

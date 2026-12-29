@@ -12,7 +12,6 @@
 #include "mla_model.h"
 #include "rope_math.h"
 #include "encoder_model.h"
-#include "tokenizer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -3690,9 +3689,10 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	return 0;
 }
 
-int GgufFile::load_tokenizer(Tokenizer &tok, std::string *err) const
+int GgufFile::resolve_tokenizer_source(TokenizerSource &out, std::string *err) const
 {
-	return tok.load_from_gguf(*this, err);
+	if (!is_open()) { set_err(err, "GGUF file is not open"); return -EINVAL; }
+	out = TokenizerSource{TokenizerSource::Kind::Gguf, this, {}}; return 0;
 }
 
 int GgufFile::materialize_tensor(const TensorView &tv,

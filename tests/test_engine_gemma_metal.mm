@@ -203,7 +203,7 @@ public:
 		out = cfg_;
 		return 0;
 	}
-	int load_tokenizer(Tokenizer &, std::string *) const override
+	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
 	{
 		return -ENOTSUP;
 	}

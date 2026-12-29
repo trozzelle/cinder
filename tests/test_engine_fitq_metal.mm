@@ -1852,7 +1852,7 @@ void test_e2e_ple_fitq_metal()
 			for (const auto &kv : views) fn(kv.first, kv.second);
 		}
 		int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg; return 0; }
-		int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
 		int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
 				       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
 		{

@@ -926,7 +926,7 @@ void test_safetensors_recipe_store()
 		assert(!store.is_open());
 		assert(store.parse_model_config(cfg, &err) == -EINVAL);
 		assert(store.parse_vision_config(vcfg, &err) == -EINVAL);
-		assert(store.load_tokenizer(tok, &err) == -EINVAL);
+		assert(tok.load_from_store(store, &err) == -EINVAL);
 	}
 
 	assert(store.open(dir.path, &err) == 0);
@@ -1028,7 +1028,7 @@ void test_safetensors_recipe_store()
 		assert(vcfg.patch_embed_channels_last);
 
 		Tokenizer tok;
-		assert(store.load_tokenizer(tok, &err) != 0); /* no tokenizer.json in TempDir */
+		assert(tok.load_from_store(store, &err) != 0); /* no tokenizer.json in TempDir */
 
 		size_t fp_count = 0u;
 		bool saw_f64 = false;

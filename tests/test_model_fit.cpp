@@ -122,7 +122,7 @@ public:
 			fn(kv.first, kv.second);
 	}
 	int parse_model_config(ModelConfig &, std::string *) const override { return -ENOTSUP; }
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
 	int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **, size_t *,
 			       std::string *) const override
 	{

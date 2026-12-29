@@ -2158,7 +2158,7 @@ int FitqStore::parse_vision_config(VisionConfig &out, std::string *err) const
 	return hf_parse_vision_config(dir_path_, config_json_, out, err);
 }
 
-int FitqStore::load_tokenizer(Tokenizer &tok, std::string *err) const
+int FitqStore::resolve_tokenizer_source(TokenizerSource &out, std::string *err) const
 {
 	if (!is_open()) {
 		set_err(err, "FitqStore is not open");
@@ -2192,7 +2192,7 @@ int FitqStore::load_tokenizer(Tokenizer &tok, std::string *err) const
 			return -EINVAL;
 		}
 	}
-	return hf_load_tokenizer_from_dir(dir_path_, tok, err);
+	out = TokenizerSource{TokenizerSource::Kind::HfDir, nullptr, dir_path_}; return 0;
 }
 
 int FitqStore::materialize_exact_recipe(const TensorRecipe &rec,

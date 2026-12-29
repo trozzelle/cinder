@@ -21,7 +21,18 @@
 
 namespace cinder {
 
-class Tokenizer;
+class GgufFile;
+
+struct TokenizerSource {
+	enum class Kind : uint8_t {
+		None  = 0, /* no-op / synthetic test store with no tokenizer */
+		Gguf  = 1, /* embedded GGUF vocabulary (gguf != nullptr) */
+		HfDir = 2, /* HuggingFace directory with tokenizer.json / tokenizer_config.json */
+	};
+	Kind            kind = Kind::None;
+	const GgufFile *gguf = nullptr; /* non-owning, valid while ModelStore remains open */
+	std::string     dir_path;
+};
 
 enum class ModelStoreOpenMode : uint8_t {
 	Full     = 0, /* verify payload integrity; weights accessible */
@@ -44,7 +55,7 @@ public:
 	virtual void for_each_tensor(
 		const std::function<void(const std::string &, const TensorView &)> &fn) const = 0;
 	virtual int parse_model_config(ModelConfig &out, std::string *err = nullptr) const = 0;
-	virtual int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const = 0;
+	virtual int resolve_tokenizer_source(TokenizerSource &out, std::string *err = nullptr) const = 0;
 	virtual bool has_vision_weights() const { return false; }
 	virtual int  parse_vision_config(VisionConfig &out, std::string *err = nullptr) const
 	{

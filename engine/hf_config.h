@@ -64,9 +64,6 @@ int hf_parse_qwen3_tts_sidecars(const std::string &dir_path, Qwen3TtsConfig &out
 int hf_parse_orpheus_sidecars(const std::string &dir_path, ModelConfig &out_cfg,
                               std::string *err = nullptr);
 
-int hf_load_tokenizer_from_dir(const std::string &dir_path,
-			       Tokenizer &tok,
-			       std::string *err = nullptr);
 
 /*
  * Reconcile post-load ModelConfig fields (tied embeddings, QK-norm, attention
