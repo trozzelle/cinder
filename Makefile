@@ -3259,7 +3259,7 @@ FUZZ_MODE_FILE := $(FUZZ_DIR)/.libfuzzer
 FUZZ_SECONDS ?= 10
 FUZZ_CXX ?= $(or $(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/clang++ /opt/homebrew/opt/llvm/bin/clang++ /usr/local/opt/llvm@22/bin/clang++ /usr/local/opt/llvm/bin/clang++)),clang++)
 FUZZ_OS_FLAGS := $(if $(filter Darwin,$(UNAME_S)),$(MACOS_MIN_FLAG),-D_GNU_SOURCE)
-FUZZ_CXXFLAGS := $(FUZZ_OS_FLAGS) -std=c++20 -Wall -Wextra -Werror -O1 $(ASAN_DEBUG_FLAGS) -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP
+FUZZ_CXXFLAGS := $(FUZZ_OS_FLAGS) -std=c++20 -Wall -Wextra -Werror -O1 $(ASAN_DEBUG_FLAGS) -fno-omit-frame-pointer -Isrc -MMD -MP
 FUZZ_BINS := $(FUZZ_DIR)/fuzz_json $(FUZZ_DIR)/fuzz_toml $(FUZZ_DIR)/fuzz_jinja $(FUZZ_DIR)/fuzz_grammar
 FUZZ_RUN_TARGETS := $(addprefix fuzz-run-,$(notdir $(FUZZ_BINS)))
 
@@ -3399,7 +3399,7 @@ FORMAT_ALL ?= 0
 
 LINT_SH_FILES := install.sh $(sort $(wildcard scripts/*.sh tests/*.sh))
 LINT_PY_FILES := $(sort $(wildcard tools/*.py tests/*.py))
-FORMAT_CPP_PATHSPEC := src engine tests ':(exclude)third_party'
+FORMAT_CPP_PATHSPEC := apps src engine tests ':(exclude)third_party'
 FORMAT_CPP_EXTS := c,h,cpp,hpp,cc,mm,m
 FORMAT_CPP_REGEX := \.(c|h|cpp|hpp|cc|mm|m)$$
 
@@ -3436,14 +3436,11 @@ format:
 		files=$$(git ls-files -- $(FORMAT_CPP_PATHSPEC) | grep -E '$(FORMAT_CPP_REGEX)'); \
 		[ -z "$$files" ] || printf '%s\n' "$$files" | xargs "$(CLANG_FORMAT)" -i; \
 	else \
-		command -v "$(GIT_CLANG_FORMAT)" >/dev/null 2>&1 || { echo "error: git-clang-format not found (brew install llvm@22 or clang-format)" >&2; exit 1; }; \
 		$(format_base_sh); \
 		if ! git rev-parse --verify -q "$$base^{commit}" >/dev/null; then \
-			echo "==> git-clang-format skipped (base ref '$$base' unavailable)"; \
+			echo "==> format_diff skipped (base ref '$$base' unavailable)"; \
 		else \
-			rc=0; \
-			"$(GIT_CLANG_FORMAT)" --binary "$(CLANG_FORMAT)" --force --extensions "$(FORMAT_CPP_EXTS)" "$$base" -- $(FORMAT_CPP_PATHSPEC) || rc=$$?; \
-			[ $$rc -eq 0 ] || [ $$rc -eq 1 ] || exit $$rc; \
+			python3 tools/format_diff.py --base "$$base" --clang-format "$(CLANG_FORMAT)" --extensions "$(FORMAT_CPP_EXTS)" -- $(FORMAT_CPP_PATHSPEC); \
 		fi; \
 	fi
 	@if command -v "$(RUFF)" >/dev/null 2>&1; then "$(RUFF)" format $(LINT_PY_FILES); fi
@@ -3455,20 +3452,12 @@ format-check:
 		files=$$(git ls-files -- $(FORMAT_CPP_PATHSPEC) | grep -E '$(FORMAT_CPP_REGEX)'); \
 		[ -z "$$files" ] || printf '%s\n' "$$files" | xargs "$(CLANG_FORMAT)" --dry-run --Werror; \
 	else \
-		command -v "$(GIT_CLANG_FORMAT)" >/dev/null 2>&1 || { echo "error: git-clang-format not found (brew install llvm@22 or clang-format)" >&2; exit 1; }; \
 		$(format_base_sh); \
 		if ! git rev-parse --verify -q "$$base^{commit}" >/dev/null; then \
-			echo "==> git-clang-format skipped (base ref '$$base' unavailable)"; \
+			echo "==> format_diff skipped (base ref '$$base' unavailable)"; \
 		else \
-			echo "==> git-clang-format --diff $$base"; \
-			out=$$("$(GIT_CLANG_FORMAT)" --binary "$(CLANG_FORMAT)" --diff --extensions "$(FORMAT_CPP_EXTS)" "$$base" -- $(FORMAT_CPP_PATHSPEC)); \
-			rc=$$?; \
-			if [ $$rc -ne 0 ] && [ $$rc -ne 1 ]; then printf '%s\n' "$$out"; exit $$rc; fi; \
-			if printf '%s\n' "$$out" | grep -q '^diff --git '; then \
-				printf '%s\n' "$$out"; \
-				echo "error: C/C++ formatting mismatch; run 'make format' to fix" >&2; \
-				exit 1; \
-			fi; \
+			echo "==> format_diff --check $$base"; \
+			python3 tools/format_diff.py --check --base "$$base" --clang-format "$(CLANG_FORMAT)" --extensions "$(FORMAT_CPP_EXTS)" -- $(FORMAT_CPP_PATHSPEC); \
 		fi; \
 	fi
 	@command -v "$(RUFF)" >/dev/null 2>&1 || { echo "error: ruff not found (brew install ruff)" >&2; exit 1; }
