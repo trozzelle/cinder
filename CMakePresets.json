@@ -1,0 +1,77 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release (Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CINDER_STAGE_RELEASE_ARTIFACTS": "ON"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "ASan + UBSan (Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CINDER_ENABLE_ASAN": "ON"
+      }
+    },
+    {
+      "name": "fuzz",
+      "displayName": "Zero-GPU Fuzz (Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-fuzz",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CINDER_ENABLE_FUZZ": "ON"
+      }
+    },
+    {
+      "name": "coverage",
+      "displayName": "LLVM Coverage (Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-cov",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CINDER_ENABLE_COVERAGE": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "fuzz", "configurePreset": "fuzz" },
+    { "name": "coverage", "configurePreset": "coverage" }
+  ],
+  "testPresets": [
+    {
+      "name": "asan-cpu",
+      "configurePreset": "asan",
+      "filter": { "include": { "label": "^cpu$" } },
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "asan-metal",
+      "configurePreset": "asan",
+      "filter": { "include": { "label": "^metal$" } },
+      "execution": { "jobs": 1 },
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "fuzz",
+      "configurePreset": "fuzz",
+      "filter": { "include": { "label": "^fuzz$" } },
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}
