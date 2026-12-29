@@ -16,7 +16,7 @@
  *   5. resolve_adaptive_draft_k() integration.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "core/model_config.h"
 #include "scheduler.h"
 #include "spec_drafter.h"

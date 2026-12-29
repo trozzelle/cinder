@@ -15,7 +15,7 @@
 
 #include "kokoro_backend.h"
 #include "base/log.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 
 #include <algorithm>
 #include <cerrno>

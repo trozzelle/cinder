@@ -22,11 +22,11 @@
  *      - -ENOTSUP (!has_head_ || experts_only_) & -EINVAL error contracts
  *      - zero VRAM / host / graph handle leaks on teardown
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
 #include "formats/gguf.h"
-#include "hip_graph_cache.h"
+#include "backend/hip/hip_graph_cache.h"
 #include "inkling2_synth.h"
 #include "base/json.h"
 #include "mock_hip.h"

@@ -20,11 +20,11 @@
  * weight format with a QuantCpuOps handler works unchanged.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "base/cpu_parallel.h"
 #include "quant/ggml_dequant.h"
 #include "inkling2_model.h"
-#include "scope_capture.h"
+#include "backend/common/scope_capture.h"
 #include "core/scope_types.h"
 #include "quant/quant_format.h"
 

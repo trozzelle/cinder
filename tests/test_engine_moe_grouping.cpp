@@ -8,7 +8,7 @@
  *     bijection, scatter-gather reconstruction and argument validation
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "fit/cli_options.h"
 #include "core/moe_grouping.h"
 

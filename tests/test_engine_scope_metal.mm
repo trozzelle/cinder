@@ -26,12 +26,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "core/glm5_model.h"
 #include "inkling2_synth.h"
 #include "base/json.h"
-#include "kv_block_pool.h"
+#include "backend/common/kv_block_pool.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "scheduler.h"

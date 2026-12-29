@@ -6,11 +6,11 @@
  * resolution, HF & GGUF config/tensor loaders, tokenizer (<|end|> EOG & chat
  * fallback), and CpuRefBackend fused vs. split exactness + prefix cache tests.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"
 #include "base/json.h"
-#include "kv_block_pool.h"
+#include "backend/common/kv_block_pool.h"
 #include "core/model_config.h"
 #include "fit/model_fit.h"
 #include "formats/model_store.h"

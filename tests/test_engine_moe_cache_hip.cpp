@@ -18,7 +18,7 @@
  *      leaves no async work behind a free, forgets the torn slot, and a healthy forward recovers.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
 #include "mini_gguf.h"

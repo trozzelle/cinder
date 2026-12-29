@@ -8,7 +8,7 @@
  *   - ModelFootprint bidirectional/task accounting, router.toml `role` validation,
  *     DevicePoolManager smart auto-Metal placement, and CinderRouterServer /v1/rerank + /rerank proxying
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router.h"
 #include "cli/cinder_router_config.h"

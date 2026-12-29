@@ -19,7 +19,7 @@
  *     ExpertSplit (including latent MoE), PrefillDecode, and footprint checks.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"

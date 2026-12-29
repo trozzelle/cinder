@@ -8,7 +8,7 @@
 #import <Metal/Metal.h>
 
 #include "shared/metal_params.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 
 #include <cstdio>
 #include <cstring>

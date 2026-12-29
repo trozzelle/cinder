@@ -9,7 +9,7 @@
 #include "server.h"
 #include "fit/model_fit.h"
 #include "model_session_bootstrap.h"
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "text/tool_call.h"
 
 #include <cerrno>

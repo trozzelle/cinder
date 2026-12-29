@@ -7,7 +7,7 @@
  * Fp8SafetensorsStore loader, open_model_store() routing, and end-to-end
  * CpuRefBackend forward-pass parity (dense + Qwen3.5 MoE).
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/fp8_safetensors.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"

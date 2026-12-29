@@ -9,7 +9,7 @@
 #ifndef CINDER_ENGINE_SCHEDULER_H
 #define CINDER_ENGINE_SCHEDULER_H
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "fit/calibration.h"
 #include "core/engine_config.h"
 #include "core/engine_options.h"

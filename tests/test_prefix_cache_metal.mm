@@ -13,7 +13,7 @@
  *      - Both CpuRefBackend and MetalBackend report is_portable_pure_kv() == false
  *      - MetalBackend rejects a CSNP snapshot from CpuRefBackend with -EINVAL.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "base/json.h"
 #include "formats/model_store.h"
 #include "prefix_cache.h"

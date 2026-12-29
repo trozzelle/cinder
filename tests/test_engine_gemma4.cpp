@@ -23,7 +23,7 @@
  *      / PrefillAccel, and Cinder Scope routing capture.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"
 #include "base/json.h"

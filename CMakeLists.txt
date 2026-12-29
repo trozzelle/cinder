@@ -92,7 +92,57 @@ add_library(cinder_fit STATIC
 )
 target_link_libraries(cinder_fit PUBLIC cinder_text)
 
-# Transitional umbrella bridging L3 fit + remaining Phase 2 engine/{vision_preprocess,audio_mel}
+# ---------------------------------------------------------------------------
+# L4: Compute Backend Static Libraries (ADR 0006: -Isrc [+ -Ikernels], zero -Iengine)
+# ---------------------------------------------------------------------------
+
+add_library(cinder_backend_common STATIC
+  src/backend/common/backend_state_coordinator.cpp
+  src/backend/common/kv_block_pool.cpp
+  src/backend/common/moe_cold_cpu.cpp
+  src/backend/common/moe_expert_cache.cpp
+  src/backend/common/scope_capture.cpp
+)
+target_link_libraries(cinder_backend_common PUBLIC cinder_fit macrdna::metal)
+
+add_library(cinder_backend_cpu STATIC
+  src/backend/cpu/backend_cpu.cpp
+)
+target_link_libraries(cinder_backend_cpu PUBLIC cinder_backend_common)
+if(APPLE)
+  target_link_libraries(cinder_backend_cpu PUBLIC "-framework Accelerate")
+endif()
+
+add_library(cinder_backend_metal STATIC
+  src/backend/metal/backend_metal.mm
+  src/backend/metal/metal_runtime.mm
+  src/backend/metal/metal_residency.mm
+  src/backend/metal/sidecar_metal.mm
+  src/backend/metal/quant/metal_quant_ops.mm
+  src/backend/metal/quant/metal_quant_awq_gptq.mm
+  src/backend/metal/quant/metal_quant_exl3.mm
+  src/backend/metal/quant/metal_quant_fitq.mm
+  src/backend/metal/quant/metal_quant_fp4.mm
+)
+cinder_configure_objcxx(cinder_backend_metal)
+add_dependencies(cinder_backend_metal cinder_metal_embed)
+target_include_directories(cinder_backend_metal PUBLIC "${CINDER_GENERATED_INC_DIR}" "${CMAKE_SOURCE_DIR}/kernels")
+target_link_libraries(cinder_backend_metal PUBLIC cinder_backend_common "-framework Metal" "-framework Foundation")
+
+add_library(cinder_backend_hip STATIC
+  src/backend/hip/backend_hip.cpp
+  src/backend/hip/hip_runtime.cpp
+  src/backend/hip/hip_graph_cache.cpp
+  src/backend/hip/sidecar_hip.cpp
+  src/backend/hip/quant/hip_quant_ops.cpp
+  src/backend/hip/quant/hip_quant_awq_gptq.cpp
+  src/backend/hip/quant/hip_quant_exl3.cpp
+  src/backend/hip/quant/hip_quant_fitq.cpp
+  src/backend/hip/quant/hip_quant_fp4.cpp
+)
+target_link_libraries(cinder_backend_hip PUBLIC cinder_backend_common ${CMAKE_DL_LIBS})
+
+# Transitional umbrella bridging L3 fit + remaining Phase 2c engine/{vision_preprocess,audio_mel}
 add_library(cinder_store STATIC
   engine/vision_preprocess.cpp engine/audio_mel.cpp
 )
@@ -103,38 +153,28 @@ target_link_libraries(cinder_store PUBLIC cinder_fit)
 add_library(cinder_scope_base STATIC
   engine/scope_lens.cpp engine/scope_store.cpp engine/scope_steer.cpp
 )
-# engine/scope_lens.cpp includes backend.h -> <macrdna/metal.h> (header-only here; CLI does not link libmacrdna_metal)
+# engine/scope_lens.cpp includes backend/common/backend.h -> <macrdna/metal.h> (header-only here; CLI does not link libmacrdna_metal)
 target_include_directories(cinder_scope_base PRIVATE "${MACRDNA_INC_DIR}")
 target_link_libraries(cinder_scope_base PUBLIC cinder_store sqlite3)
 if(APPLE)
   target_link_libraries(cinder_scope_base PUBLIC "-framework Accelerate")
 endif()
 
-# CPU execution layer (mirrors ENGINE_CPU_EXTRA_NAMES minus L1/L2F modules now in cinder_core/cinder_formats)
+# Transitional CPU execution umbrella (bridges cinder_backend_cpu + remaining Phase 2c/3 CPU modules)
 add_library(cinder_cpu STATIC
-  engine/kv_block_pool.cpp engine/moe_expert_cache.cpp engine/moe_cold_cpu.cpp
-  engine/backend_state_coordinator.cpp engine/scope_capture.cpp
-  engine/backend_cpu.cpp engine/inkling2_model.cpp
-  engine/inkling2_cpu.cpp engine/draft_hybrid.cpp engine/spec_adaptive.cpp
+  engine/inkling2_model.cpp engine/inkling2_cpu.cpp
+  engine/draft_hybrid.cpp engine/spec_adaptive.cpp
 )
-target_link_libraries(cinder_cpu PUBLIC cinder_store macrdna::metal)
-if(APPLE)
-  target_link_libraries(cinder_cpu PUBLIC "-framework Accelerate")
-endif()
+target_link_libraries(cinder_cpu PUBLIC cinder_backend_cpu cinder_store)
 
-# Metal backend & modality kernels (mirrors ENGINE_METAL_CORE_NAMES + ENGINE_METAL_MODALITY_NAMES)
+# Transitional Metal umbrella (bridges cinder_backend_metal + remaining Phase 2c/3 Metal modules)
 add_library(cinder_metal STATIC
-  engine/metal_quant_ops.mm engine/metal_quant_exl3.mm engine/metal_quant_fp4.mm
-  engine/metal_quant_fitq.mm engine/metal_quant_awq_gptq.mm engine/metal_runtime.mm
-  engine/metal_residency.mm engine/sidecar_metal.mm engine/backend_metal.mm
   engine/inkling2_metal.mm engine/calibrate_probe_metal.mm engine/vision_metal.mm
   engine/whisper_metal.mm engine/tts_metal.mm engine/snac_decoder_metal.mm
   engine/kokoro_metal.mm engine/audio_vlm_metal.mm engine/parakeet_metal.mm
 )
 cinder_configure_objcxx(cinder_metal)
-add_dependencies(cinder_metal cinder_metal_embed)
-target_include_directories(cinder_metal PUBLIC "${CINDER_GENERATED_INC_DIR}" "${CMAKE_SOURCE_DIR}/kernels")
-target_link_libraries(cinder_metal PUBLIC cinder_cpu macrdna::metal "-framework Metal" "-framework Foundation")
+target_link_libraries(cinder_metal PUBLIC cinder_backend_metal cinder_cpu)
 
 # Non-Metal modality codecs & CPU/HIP modality backends
 add_library(cinder_modalities STATIC
@@ -150,7 +190,7 @@ add_library(cinder_modalities STATIC
   engine/snac_decoder_hip.cpp engine/kokoro_hip.cpp
 )
 cinder_configure_objcxx(cinder_modalities)
-target_link_libraries(cinder_modalities PUBLIC cinder_cpu macrdna::metal z)
+target_link_libraries(cinder_modalities PUBLIC cinder_cpu cinder_backend_hip z)
 if(APPLE)
   target_link_libraries(cinder_modalities PUBLIC
     "-framework ImageIO" "-framework CoreGraphics" "-framework AVFoundation"
@@ -159,18 +199,15 @@ if(APPLE)
   )
 endif()
 
-# Full runtime + HIP backend + scheduler (mirrors ENGINE_FULL_EXTRA_NAMES minus L2T modules now in cinder_text)
+# Full runtime + scheduler (bridges cinder_backend_hip + remaining Phase 3 runtime modules)
 add_library(cinder_full STATIC
   engine/prefix_disk_store.cpp engine/prefix_cache.cpp engine/kv_swap_store.cpp
-  engine/hip_runtime.cpp
-  engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/hip_quant_fp4.cpp
-  engine/hip_quant_fitq.cpp engine/hip_quant_awq_gptq.cpp engine/hip_graph_cache.cpp
-  engine/sidecar_hip.cpp engine/backend_hip.cpp engine/inkling2_hip.cpp
-  engine/spec_drafter.cpp engine/scheduler.cpp engine/scheduler_topology.cpp
-  engine/scheduler_exec.cpp engine/model_session_bootstrap.cpp
-  engine/calibrate_probe.cpp engine/calibrate_probe_hip.cpp
+  engine/inkling2_hip.cpp engine/spec_drafter.cpp engine/scheduler.cpp
+  engine/scheduler_topology.cpp engine/scheduler_exec.cpp
+  engine/model_session_bootstrap.cpp engine/calibrate_probe.cpp
+  engine/calibrate_probe_hip.cpp
 )
-target_link_libraries(cinder_full PUBLIC cinder_cpu cinder_scope_base cinder_modalities cinder_metal macrdna::metal ${CMAKE_DL_LIBS})
+target_link_libraries(cinder_full PUBLIC cinder_cpu cinder_scope_base cinder_modalities cinder_metal cinder_backend_hip)
 
 # Serving stack + Scope server (mirrors ENGINE_SERVER_NAMES)
 add_library(cinder_server STATIC

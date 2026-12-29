@@ -928,29 +928,4 @@ int vision_build_mrope_positions(uint32_t n_tokens, const std::vector<VisionImag
 	return 0;
 }
 
-void vision_build_mrope_axis_lut(const MropeParams &mrope, uint32_t rotary_dim,
-				 std::vector<uint8_t> &out_lut)
-{
-	const uint32_t half_r = rotary_dim / 2u;
-	out_lut.assign(half_r, 0u);
-	const uint32_t s0 = mrope.section[0], s1 = mrope.section[1], s2 = mrope.section[2];
-	if (mrope.interleaved) {
-		for (uint32_t k = 0u; k < s1; ++k)
-			if (1u + 3u * k < half_r)
-				out_lut[1u + 3u * k] = 1u;
-		for (uint32_t k = 0u; k < s2; ++k)
-			if (2u + 3u * k < half_r)
-				out_lut[2u + 3u * k] = 2u;
-		return;
-	}
-	for (uint32_t i = 0u; i < half_r; ++i) {
-		if (i < s0)
-			out_lut[i] = 0u;
-		else if (i < s0 + s1)
-			out_lut[i] = 1u;
-		else if (i < s0 + s1 + s2)
-			out_lut[i] = 2u;
-	}
-}
-
 } /* namespace cinder */

@@ -14,8 +14,8 @@
 
 #include "calibrate_probe.h"
 #include "quant/ggml_dequant.h"
-#include "metal_quant_ops.h"
-#include "metal_runtime.h"
+#include "backend/metal/quant/metal_quant_ops.h"
+#include "backend/metal/metal_runtime.h"
 #include "quant/quant_format.h"
 
 #include <algorithm>

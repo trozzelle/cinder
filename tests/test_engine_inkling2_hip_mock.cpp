@@ -25,12 +25,12 @@
  *   8. scheduler wiring: single-hip on an Inkling 2 model runs the Inkling 2 HIP backend.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
 #include "fit/cli_options.h"
-#include "hip_graph_cache.h"
-#include "hip_quant_ops.h"
+#include "backend/hip/hip_graph_cache.h"
+#include "backend/hip/quant/hip_quant_ops.h"
 #include "inkling2_model.h"
 #include "mock_hip.h"
 #include "formats/model_store.h"

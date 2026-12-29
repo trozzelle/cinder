@@ -10,7 +10,7 @@
  *   - DualGpuEngine dual-layer PrefixCache & paged KV CoW isolation
  *   - DualGpuEngine::extract_lm_head_row() and score_sequence() (including disable_lookup & cancel)
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "inkling2_synth.h"
 #include "base/json.h"
 #include "formats/model_store.h"

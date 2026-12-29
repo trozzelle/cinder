@@ -6,7 +6,7 @@
  */
 #include "scope_lens.h"
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "base/json.h"
 #include "text/tokenizer.h"
 #ifdef __APPLE__

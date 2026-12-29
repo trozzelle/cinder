@@ -22,14 +22,14 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "core/glm5_model.h"
 #include "base/json.h"
 #ifndef CINDER_LIVE_HIP_TEST
 #include "shared/metal_params.h"
 #endif
-#include "kv_block_pool.h"
+#include "backend/common/kv_block_pool.h"
 #ifndef CINDER_LIVE_HIP_TEST
 #include "metal_ops_embedded.inc"
 #endif

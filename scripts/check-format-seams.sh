@@ -273,10 +273,16 @@ def check_no_legacy_mlx_ggml_refs(relpath: str, src: str) -> list[str]:
 
 def is_weight_format_allowed(relpath: str) -> bool:
     parts = pathlib.PurePosixPath(relpath).parts
-    if len(parts) == 2 and parts[0] == "engine":
-        base = parts[1]
-    elif len(parts) == 3 and parts[0] == "src" and parts[1] in ("core", "quant", "formats", "fit"):
+    if len(parts) == 3 and parts[0] == "src" and parts[1] in ("core", "quant", "formats", "fit"):
         base = parts[2]
+    elif (
+        len(parts) == 5
+        and parts[0] == "src"
+        and parts[1] == "backend"
+        and parts[2] in ("metal", "hip")
+        and parts[3] == "quant"
+    ):
+        base = parts[4]
     else:
         return False
     return any(fnmatch.fnmatchcase(base, pat) for pat in WEIGHT_FORMAT_ALLOWLIST_PATTERNS)
@@ -757,9 +763,9 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
 
     # 1. Core engine files must remain 100% WeightFormat-agnostic (explicit allowlist).
     required_core_files = (
-        "engine/backend_cpu.cpp",
-        "engine/backend_metal.mm",
-        "engine/backend_hip.cpp",
+        "src/backend/cpu/backend_cpu.cpp",
+        "src/backend/metal/backend_metal.mm",
+        "src/backend/hip/backend_hip.cpp",
         "src/formats/model_weight_manifest.cpp",
         "engine/scheduler.cpp",
         "engine/scheduler_exec.cpp",
@@ -792,8 +798,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     for rel in (
         "engine/scheduler.cpp",
         "engine/scheduler_exec.cpp",
-        "engine/backend_metal.mm",
-        "engine/backend_hip.cpp",
+        "src/backend/metal/backend_metal.mm",
+        "src/backend/hip/backend_hip.cpp",
         "src/fit/model_fit.cpp",
         "src/fit/model_memory_geometry.cpp",
     ):
@@ -931,22 +937,19 @@ def run_self_tests() -> None:
     assert is_weight_format_allowed("src/quant/quant_exl3.cpp")
     assert is_weight_format_allowed("src/fit/quant_isq.cpp")
     assert is_weight_format_allowed("src/formats/fitq_store.cpp")
-    assert is_weight_format_allowed("engine/model_config.h")
+    assert is_weight_format_allowed("src/formats/exl3_safetensors.cpp")
+    assert is_weight_format_allowed("src/backend/metal/quant/metal_quant_ops.mm")
+    assert is_weight_format_allowed("src/backend/metal/quant/metal_quant_exl3.mm")
+    assert is_weight_format_allowed("src/backend/hip/quant/hip_quant_ops.cpp")
+    assert is_weight_format_allowed("src/backend/hip/quant/hip_quant_fp4.cpp")
     assert not is_weight_format_allowed("src/formats/model_store.cpp")
     assert not is_weight_format_allowed("src/formats/hf_config.cpp")
     assert not is_weight_format_allowed("src/base/json.cpp")
-    assert is_weight_format_allowed("engine/metal_quant_ops.mm")
-    assert is_weight_format_allowed("engine/metal_quant_exl3.mm")
-    assert is_weight_format_allowed("engine/hip_quant_ops.cpp")
-    assert is_weight_format_allowed("engine/hip_quant_fp8.cpp")
-    assert is_weight_format_allowed("engine/exl3_safetensors.cpp")
-    assert is_weight_format_allowed("engine/fitq_store.h")
-    assert is_weight_format_allowed("engine/fitq_store.cpp")
-    assert not is_weight_format_allowed("engine/backend_metal.mm")
-    assert not is_weight_format_allowed("engine/backend_hip.cpp")
-    assert not is_weight_format_allowed("engine/safetensors_hf.cpp")
-    assert not is_weight_format_allowed("engine/hf_config.cpp")
-    assert not is_weight_format_allowed("engine/model_store.cpp")
+    assert not is_weight_format_allowed("src/backend/metal/backend_metal.mm")
+    assert not is_weight_format_allowed("src/backend/hip/backend_hip.cpp")
+    assert not is_weight_format_allowed("src/backend/common/backend.h")
+    assert not is_weight_format_allowed("engine/model_config.h")
+    assert not is_weight_format_allowed("engine/metal_quant_ops.mm")
     assert not is_weight_format_allowed("engine/server.cpp")
     assert not is_weight_format_allowed("engine/new_core_module.cpp")
     assert not is_weight_format_allowed("engine/sub/quant_exl3.cpp")

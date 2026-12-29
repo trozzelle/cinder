@@ -21,12 +21,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/eagle3_model.h"
 #include "quant/ggml_dequant.h"
 #include "mini_gguf.h"
 #include "formats/model_store.h"
-#include "sidecar_metal.h"
+#include "backend/metal/sidecar_metal.h"
 #include "spec_drafter.h"
 
 #include <algorithm>

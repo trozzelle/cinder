@@ -15,7 +15,7 @@
  *     missing exp_probs_b.bias, n_experts > 1024).
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"

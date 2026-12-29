@@ -11,7 +11,7 @@
  *   - synthetic MLX checkpoints executed on CpuRefBackend against an
  *     independent double-precision textbook model.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "core/glm5_model.h"
 #include "base/json.h"

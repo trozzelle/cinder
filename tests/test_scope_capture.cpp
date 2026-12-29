@@ -6,7 +6,7 @@
  *   - Inkling 2 visit geometry, V==0 early return, step-0 share==0, and new_block reset
  *   - MoE routing ID clamping and sum-normalized uint8 share quantization
  */
-#include "scope_capture.h"
+#include "backend/common/scope_capture.h"
 
 #include <cassert>
 #include <cmath>

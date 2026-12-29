@@ -7,7 +7,7 @@
  */
 #include "model_session_bootstrap.h"
 #include "kokoro_tts_model.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 #include "orpheus_tts_model.h"
 #include "parakeet_model.h"
 #include "qwen3_tts_model.h"

@@ -8,7 +8,7 @@
  * loader, open_model_store() routing, negative rejections, and end-to-end
  * CpuRefBackend prefill + decode parity against equivalent F32 models.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/fp4_safetensors.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"

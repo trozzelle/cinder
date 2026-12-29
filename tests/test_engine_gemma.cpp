@@ -6,11 +6,11 @@
  * config/tensor loaders, tokenizer (<end_of_turn>, generation_config EOS,
  * chat fallback, Gemma tool format), and CpuRefBackend parity.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"
 #include "base/json.h"
-#include "kv_block_pool.h"
+#include "backend/common/kv_block_pool.h"
 #include "fit/model_fit.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"

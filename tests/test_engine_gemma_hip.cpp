@@ -12,9 +12,9 @@
  * Skips (exit 0) when no live R9700 device is attached unless CINDER_REQUIRE_HIP=1. Honors CINDER_HIP_LIB
  * and CINDER_HSACO like the other live HIP suites.
  */
-#include "backend.h"
-#include "hip_graph_cache.h"
-#include "kv_block_pool.h"
+#include "backend/common/backend.h"
+#include "backend/hip/hip_graph_cache.h"
+#include "backend/common/kv_block_pool.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 

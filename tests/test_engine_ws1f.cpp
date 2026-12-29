@@ -22,7 +22,7 @@
  *      verification against upstream transformers Gemma3nForCausalLM.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"
 #include "base/json.h"

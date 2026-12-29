@@ -12,18 +12,18 @@
  *   5. rollback_eagle3_kv (-ERANGE, rewind, 0 clearing seed_hidden) & reset_eagle3_state
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/eagle3_model.h"
 #include "quant/ggml_dequant.h"
-#include "hip_quant_ops.h"
-#include "hip_runtime.h"
+#include "backend/hip/quant/hip_quant_ops.h"
+#include "backend/hip/hip_runtime.h"
 #include "formats/lora.h"
 #include "mini_gguf.h"
 #include "mock_cuda.h"
 #include "mock_hip.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "sidecar_hip.h"
+#include "backend/hip/sidecar_hip.h"
 #include "spec_drafter.h"
 
 #include <algorithm>

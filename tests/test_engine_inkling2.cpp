@@ -10,11 +10,11 @@
  *     decode, reset_slot, and unsupported-topology / KV-format rejection.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include <macrdna/metal.h>
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
-#include "hip_quant_ops.h"
+#include "backend/hip/quant/hip_quant_ops.h"
 #include "inkling2_model.h"
 #include "inkling2_synth.h"
 #include "core/model_config.h"

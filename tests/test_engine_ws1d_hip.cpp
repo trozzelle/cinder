@@ -15,7 +15,7 @@
  * Skips with exit 0 when no live R9700 HIP device is attached unless CINDER_REQUIRE_HIP=1.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "base/json.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"

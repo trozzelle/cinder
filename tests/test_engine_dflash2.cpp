@@ -9,7 +9,7 @@
  * DualGpuEngine on plain and mHC targets (exact against single-backend greedy decode, neural drafts accepted).
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "fit/cli_options.h"
 #include "formats/dflash2_model.h"
 #include "quant/ggml_dequant.h"

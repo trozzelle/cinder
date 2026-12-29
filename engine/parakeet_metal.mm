@@ -14,7 +14,7 @@
 #import <Metal/Metal.h>
 
 #include "base/log.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 #include "parakeet_backend.h"
 
 #include <algorithm>

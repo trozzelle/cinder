@@ -16,7 +16,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "base/json.h"
 #include "core/model_config.h"
 #include "fit/model_fit.h"

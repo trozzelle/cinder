@@ -9,7 +9,7 @@
  *   - CpuVisionBackend (Qwen3-VL + DeepStack, Pixtral, SigLIP) and VisionEmbedCache
  *   - CpuRefBackend inject_token_embeddings, set_deepstack_embeddings, 3D MRoPE, and mrope_delta
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"
 #include "base/json.h"

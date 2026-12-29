@@ -10,7 +10,7 @@
  */
 #include "model_session_bootstrap.h"
 #include "base/json.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 #include "mini_gguf.h"
 #include "mock_hip.h"
 #include "scheduler.h"

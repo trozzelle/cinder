@@ -7,7 +7,7 @@
  * HF safetensors / SentenceTransformers / GGUF loaders, ModelWeightManifest,
  * and CpuRefBackend exact FP32 execution.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/encoder_model.h"
 #include "text/encoder_tokenizer.h"
 #include "quant/ggml_dequant.h"

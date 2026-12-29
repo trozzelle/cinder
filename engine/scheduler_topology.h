@@ -8,8 +8,8 @@
 #ifndef CINDER_ENGINE_SCHEDULER_TOPOLOGY_H
 #define CINDER_ENGINE_SCHEDULER_TOPOLOGY_H
 
-#include "backend.h"
-#include "backend_capabilities.h"
+#include "backend/common/backend.h"
+#include "backend/common/backend_capabilities.h"
 #include "core/engine_config.h"
 #include "core/engine_options.h"
 #include "inkling2_model.h"

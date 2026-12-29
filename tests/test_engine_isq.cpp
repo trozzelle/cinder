@@ -5,7 +5,7 @@
  * dense + MoE CPU forward-pass accuracy.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
 #include "fit/model_fit.h"

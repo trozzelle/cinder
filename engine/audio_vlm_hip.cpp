@@ -14,7 +14,7 @@
 #include "audio_vlm_backend.h"
 
 #include "audio_mel.h"
-#include "hip_runtime.h"
+#include "backend/hip/hip_runtime.h"
 
 #include <algorithm>
 #include <bit>

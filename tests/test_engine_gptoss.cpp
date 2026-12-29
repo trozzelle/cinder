@@ -11,11 +11,11 @@
  *     and official HF 4D MXFP4 (*_blocks / *_scales) safetensors, plus DualGpuEngine
  *     SingleCpu / LayerSplit / ExpertSplit / PrefillDecode / PrefillAccel / PrefixCache.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"
 #include "base/json.h"
-#include "kv_block_pool.h"
+#include "backend/common/kv_block_pool.h"
 #include "core/model_config.h"
 #include "fit/model_fit.h"
 #include "formats/model_store.h"

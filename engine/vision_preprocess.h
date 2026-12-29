@@ -9,6 +9,7 @@
 #define CINDER_ENGINE_VISION_PREPROCESS_H
 
 #include "core/model_config.h"
+#include "core/rope_math.h"
 #include "core/vision_config.h"
 #include "vision_image.h"
 #include "core/vision_types.h"
@@ -75,14 +76,6 @@ int vision_build_mrope_positions(uint32_t n_tokens,
 				 std::vector<int32_t> &out_pos_3d,
 				 int32_t &out_delta,
 				 std::string *err = nullptr);
-
-/*
- * Build per-rotary-pair axis lookup table of length rotary_dim / 2 with entries
- * in {0 = T, 1 = H, 2 = W} matching upstream contiguous and interleaved MRoPE.
- */
-void vision_build_mrope_axis_lut(const MropeParams &mrope,
-				 uint32_t rotary_dim,
-				 std::vector<uint8_t> &out_lut);
 
 } /* namespace cinder */
 

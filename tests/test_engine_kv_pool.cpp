@@ -18,11 +18,11 @@
  *     * Tight kv_pool_tokens -ENOSPC slot & recurrent-state preservation
  */
 
-#include "backend.h"
-#include "backend_state_coordinator.h"
+#include "backend/common/backend.h"
+#include "backend/common/backend_state_coordinator.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
-#include "kv_block_pool.h"
+#include "backend/common/kv_block_pool.h"
 #include "core/model_config.h"
 #include "quant/quant_format.h"
 

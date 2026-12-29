@@ -16,7 +16,7 @@
  *   5. End-to-end CpuRefBackend forward-pass parity on synthetic 1-layer dense
  *      Qwen3 and 1-layer qwen35moe (FullAttention) EXL3 checkpoints vs F32.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "formats/lora.h"
 #include "formats/model_store.h"

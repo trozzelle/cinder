@@ -22,12 +22,12 @@
 #import <Metal/Metal.h>
 #import <mach-o/dyld.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "shared/metal_params.h"
 #include "formats/lora.h"
-#include "metal_quant_ops.h"
-#include "metal_quant_exl3.h"
+#include "backend/metal/quant/metal_quant_ops.h"
+#include "backend/metal/quant/metal_quant_exl3.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "core/moe_grouping.h"

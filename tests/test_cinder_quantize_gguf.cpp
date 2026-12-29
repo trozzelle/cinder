@@ -14,7 +14,7 @@
  *      consolidation (split.* stripped), and error guards (-EINVAL, -EEXIST, -ENOTSUP).
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "cli/cinder_quantize_gguf.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"

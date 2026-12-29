@@ -13,7 +13,7 @@
  *      run_layer_range_verify_batched so callers fall back safely.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "mini_gguf.h"
 #include "formats/model_store.h"
 
