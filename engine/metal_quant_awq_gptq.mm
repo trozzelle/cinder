@@ -10,7 +10,7 @@
 #import <Metal/Metal.h>
 
 #include "metal_quant_awq_gptq.h"
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "base/log.h"
 #include "quant/quant_awq_gptq.h"
 

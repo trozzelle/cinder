@@ -24,7 +24,7 @@
 #include "backend.h"
 #include "quant/ggml_dequant.h"
 #include "inkling2_model.h"
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "base/log.h"
 #include "metal_quant_ops.h"
 #include "metal_runtime.h"

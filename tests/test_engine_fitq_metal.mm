@@ -28,7 +28,7 @@
 #include "fitq_test_helpers.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "metal_quant_fitq.h"
 #include "metal_quant_ops.h"
 #include "core/model_config.h"

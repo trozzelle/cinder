@@ -61,88 +61,88 @@ ENGINE_METAL_EMBED := build/engine/metal_ops_embedded.inc
 ENGINE_METALLIB := build/engine/metal_ops.metallib
 ENGINE_METAL4_METALLIB := build/engine/metal4_ops.metallib
 ENGINE_METAL_KERNEL_SRCS := \
-	engine/kernels/metal_params.h \
-	engine/kernels/metal_common.metal \
-	engine/kernels/metal_mma.metal \
-	engine/kernels/quant_ggml.metal \
-	engine/kernels/quant_mlx.metal \
-	engine/kernels/quant_fp8.metal \
-	engine/kernels/quant_exl3.metal \
-	engine/kernels/quant_fp4.metal \
-	engine/kernels/quant_fitq.metal \
-	engine/kernels/quant_awq_gptq.metal \
-	engine/kernels/inkling2_ops.metal \
-	engine/kernels/metal_flash_attn.metal \
-	engine/kernels/metal_deltanet_chunk.metal \
-	engine/kernels/mla_ops.metal \
-	engine/kernels/glm5_ops.metal \
-	engine/kernels/encoder_ops.metal \
-	engine/kernels/vision_ops.metal \
-	engine/kernels/whisper_ops.metal \
-	engine/kernels/tts_ops.metal \
-	engine/kernels/tts_extra_ops.metal \
-	engine/kernels/audio_vlm_ops.metal \
-	engine/kernels/parakeet_ops.metal \
-	engine/kernels/lora_ops.metal \
-	engine/kernels/head_screen_ops.metal \
-	engine/kernels/dflash2_ops.metal \
-	engine/kernels/gemma3n_ops.metal \
-	engine/kernels/eagle3_ops.metal \
-	engine/kernels/mamba2_ops.metal \
-	engine/kernels/metal_ops.metal
+	kernels/shared/metal_params.h \
+	kernels/metal/core/metal_common.metal \
+	kernels/metal/core/metal_mma.metal \
+	kernels/metal/quant/quant_ggml.metal \
+	kernels/metal/quant/quant_mlx.metal \
+	kernels/metal/quant/quant_fp8.metal \
+	kernels/metal/quant/quant_exl3.metal \
+	kernels/metal/quant/quant_fp4.metal \
+	kernels/metal/quant/quant_fitq.metal \
+	kernels/metal/quant/quant_awq_gptq.metal \
+	kernels/metal/modalities/inkling2_ops.metal \
+	kernels/metal/attn/metal_flash_attn.metal \
+	kernels/metal/attn/metal_deltanet_chunk.metal \
+	kernels/metal/models/mla_ops.metal \
+	kernels/metal/models/glm5_ops.metal \
+	kernels/metal/models/encoder_ops.metal \
+	kernels/metal/modalities/vision_ops.metal \
+	kernels/metal/modalities/whisper_ops.metal \
+	kernels/metal/modalities/tts_ops.metal \
+	kernels/metal/modalities/tts_extra_ops.metal \
+	kernels/metal/modalities/audio_vlm_ops.metal \
+	kernels/metal/modalities/parakeet_ops.metal \
+	kernels/metal/models/lora_ops.metal \
+	kernels/metal/models/head_screen_ops.metal \
+	kernels/metal/models/dflash2_ops.metal \
+	kernels/metal/models/gemma3n_ops.metal \
+	kernels/metal/models/eagle3_ops.metal \
+	kernels/metal/models/mamba2_ops.metal \
+	kernels/metal/metal_ops.metal
 # Companion Metal 4 (-std=metal4.0) library: MetalPerformancePrimitives matmul2d kernels.
 # metal4_quant_<fmt>.metal re-use their own quant_<fmt>.metal tile loaders, so those are
 # tracked as dependencies too.
 ENGINE_METAL4_KERNEL_SRCS := \
-	engine/kernels/metal_params.h \
-	engine/kernels/metal_common.metal \
-	engine/kernels/quant_ggml.metal \
-	engine/kernels/quant_mlx.metal \
-	engine/kernels/quant_fp8.metal \
-	engine/kernels/quant_exl3.metal \
-	engine/kernels/quant_fp4.metal \
-	engine/kernels/quant_fitq.metal \
-	engine/kernels/quant_awq_gptq.metal \
-	engine/kernels/metal4_mpp.metal \
-	engine/kernels/metal4_quant_ggml.metal \
-	engine/kernels/metal4_quant_mlx.metal \
-	engine/kernels/metal4_quant_fp8.metal \
-	engine/kernels/metal4_quant_exl3.metal \
-	engine/kernels/metal4_quant_fp4.metal \
-	engine/kernels/metal4_quant_fitq.metal \
-	engine/kernels/metal4_quant_awq_gptq.metal \
-	engine/kernels/metal4_flash_attn.metal \
-	engine/kernels/metal4_ops.metal
+	kernels/shared/metal_params.h \
+	kernels/metal/core/metal_common.metal \
+	kernels/metal/quant/quant_ggml.metal \
+	kernels/metal/quant/quant_mlx.metal \
+	kernels/metal/quant/quant_fp8.metal \
+	kernels/metal/quant/quant_exl3.metal \
+	kernels/metal/quant/quant_fp4.metal \
+	kernels/metal/quant/quant_fitq.metal \
+	kernels/metal/quant/quant_awq_gptq.metal \
+	kernels/metal4/core/metal4_mpp.metal \
+	kernels/metal4/quant/metal4_quant_ggml.metal \
+	kernels/metal4/quant/metal4_quant_mlx.metal \
+	kernels/metal4/quant/metal4_quant_fp8.metal \
+	kernels/metal4/quant/metal4_quant_exl3.metal \
+	kernels/metal4/quant/metal4_quant_fp4.metal \
+	kernels/metal4/quant/metal4_quant_fitq.metal \
+	kernels/metal4/quant/metal4_quant_awq_gptq.metal \
+	kernels/metal4/attn/metal4_flash_attn.metal \
+	kernels/metal4/metal4_ops.metal
 ENGINE_HIP_KERNEL_SRCS := \
-	engine/kernels/hip_common.hip \
-	engine/kernels/hip_wmma.hip \
-	engine/kernels/hip_flash_attn.hip \
-	engine/kernels/mla_ops.hip \
-	engine/kernels/glm5_ops.hip \
-	engine/kernels/hip_deltanet_chunk.hip \
-	engine/kernels/quant_ggml.hip \
-	engine/kernels/quant_mlx.hip \
-	engine/kernels/quant_fp8.hip \
-	engine/kernels/quant_fp4.hip \
-	engine/kernels/quant_exl3.hip \
-	engine/kernels/quant_fitq.hip \
-	engine/kernels/quant_awq_gptq.hip \
-	engine/kernels/vision_ops.hip \
-	engine/kernels/whisper_ops.hip \
-	engine/kernels/tts_ops.hip \
-	engine/kernels/tts_extra_ops.hip \
-	engine/kernels/audio_vlm_ops.hip \
-	engine/kernels/parakeet_ops.hip \
-	engine/kernels/inkling2_ops.hip \
-	engine/kernels/encoder_ops.hip \
-	engine/kernels/lora_ops.hip \
-	engine/kernels/eagle3_ops.hip \
-	engine/kernels/mamba2_ops.hip \
-	engine/kernels/gemma3n_ops.hip \
-	engine/kernels/r9700_ops.hip
+	kernels/hip/core/hip_common.hip \
+	kernels/hip/core/hip_wmma.hip \
+	kernels/hip/attn/hip_flash_attn.hip \
+	kernels/hip/models/mla_ops.hip \
+	kernels/hip/models/glm5_ops.hip \
+	kernels/hip/attn/hip_deltanet_chunk.hip \
+	kernels/hip/quant/quant_ggml.hip \
+	kernels/hip/quant/quant_mlx.hip \
+	kernels/hip/quant/quant_fp8.hip \
+	kernels/hip/quant/quant_fp4.hip \
+	kernels/hip/quant/quant_exl3.hip \
+	kernels/hip/quant/quant_fitq.hip \
+	kernels/hip/quant/quant_awq_gptq.hip \
+	kernels/hip/modalities/vision_ops.hip \
+	kernels/hip/modalities/whisper_ops.hip \
+	kernels/hip/modalities/tts_ops.hip \
+	kernels/hip/modalities/tts_extra_ops.hip \
+	kernels/hip/modalities/audio_vlm_ops.hip \
+	kernels/hip/modalities/parakeet_ops.hip \
+	kernels/hip/modalities/inkling2_ops.hip \
+	kernels/hip/models/encoder_ops.hip \
+	kernels/hip/models/lora_ops.hip \
+	kernels/hip/models/eagle3_ops.hip \
+	kernels/hip/models/mamba2_ops.hip \
+	kernels/hip/models/gemma3n_ops.hip \
+	kernels/hip/r9700_ops.hip
 ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 $(DEBUG_FLAGS) -Wall -Wextra -Werror -Isrc -Iengine $(MACRDNA_METAL_CFLAGS)
 ENGINE_DEPFLAGS := -MMD -MP
-ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ibuild/engine
+ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ikernels -Ibuild/engine
 ASAN_DIR         ?= build/asan
 ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
 TEST_DEP_DIR     := build/tests/deps
@@ -275,7 +275,7 @@ check-architecture:
 ASAN_SAN_FLAGS   ?= -O1 $(ASAN_DEBUG_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_SAN_LDFLAGS ?= -fsanitize=address,undefined
 ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror $(ASAN_SAN_FLAGS) -Isrc -Iengine -MMD -MP $(MACRDNA_METAL_CFLAGS)
-ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ibuild/engine
+ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ikernels -Ibuild/engine
 ASAN_LDFLAGS     := $(MACOS_MIN_FLAG) $(ASAN_SAN_LDFLAGS)
 
 # ASan engine object lists are derived in mk/sources.mk.
@@ -1449,30 +1449,14 @@ serve: build/cinder-serve $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 
 engine-hsaco: build/engine/r9700_ops.hsaco
 
-$(ENGINE_METAL_EMBED): $(ENGINE_METAL_KERNEL_SRCS)
+$(ENGINE_METAL_EMBED): tools/embed_metal_ops.py $(ENGINE_METAL_KERNEL_SRCS)
 	@mkdir -p build/engine
-	python3 -c 'import pathlib, re; \
-		root = pathlib.Path("engine/kernels").resolve(); \
-		inc = re.compile(r"^[ \t]*#include[ \t]+\"([^\"]+)\"[ \t]*$$", re.M); \
-		fail = lambda msg: (_ for _ in ()).throw(RuntimeError(msg)); \
-		expand = lambda p, seen=frozenset(): ( \
-			(lambda rp: ( \
-				fail("include escapes kernels dir: " + str(p)) if not rp.is_relative_to(root) else \
-				fail("cyclic include: " + str(rp)) if rp in seen else \
-				inc.sub(lambda m: ( \
-					fail("absolute include forbidden: " + m.group(1)) if (not m.group(1) or m.group(1).startswith("/")) else \
-					expand(rp.parent / m.group(1), seen | {rp}) \
-				), rp.read_text()) \
-			))(p.resolve()) \
-		); \
-		src = expand(root / "metal_ops.metal").encode("utf-8") + b"\0"; \
-		rows = [",".join(str(b) for b in src[i:i+24]) for i in range(0, len(src), 24)]; \
-		pathlib.Path("$@").write_text("static const unsigned char kEmbeddedMetalOpsSource[] = {\n" + ",\n".join(rows) + "\n};\n")'
+	python3 tools/embed_metal_ops.py --root kernels --entry kernels/metal/metal_ops.metal --output $@
 
 $(ENGINE_METALLIB): $(ENGINE_METAL_KERNEL_SRCS)
 	@mkdir -p build/engine
 	@if xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1 && printf '' | xcrun metal -std=metal3.1 $(MACOS_MIN_FLAG) -x metal -c - -o /dev/null >/dev/null 2>&1; then \
-		xcrun metal -std=metal3.1 $(MACOS_MIN_FLAG) -O2 -Wall -Wextra -Werror -Iengine/kernels -c engine/kernels/metal_ops.metal -o build/engine/metal_ops.air && \
+		xcrun metal -std=metal3.1 $(MACOS_MIN_FLAG) -O2 -Wall -Wextra -Werror -Ikernels -c kernels/metal/metal_ops.metal -o build/engine/metal_ops.air && \
 		xcrun metallib build/engine/metal_ops.air -o $@ && \
 		rm -f build/engine/metal_ops.air && \
 		echo "Built $@ (Metal 4 MSL kernels)"; \
@@ -1484,7 +1468,7 @@ $(ENGINE_METAL4_METALLIB): $(ENGINE_METAL4_KERNEL_SRCS)
 	@mkdir -p build/engine
 	@if xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1; then \
 		if printf '' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null >/dev/null 2>&1; then \
-			xcrun metal -std=metal4.0 -O2 -Wall -Wextra -Werror -Iengine/kernels -c engine/kernels/metal4_ops.metal -o build/engine/metal4_ops.air && \
+			xcrun metal -std=metal4.0 -O2 -Wall -Wextra -Werror -Ikernels -c kernels/metal4/metal4_ops.metal -o build/engine/metal4_ops.air && \
 			xcrun metallib build/engine/metal4_ops.air -o $@ && \
 			rm -f build/engine/metal4_ops.air && \
 			echo "Built $@ (Metal 4 MPP matmul2d kernels)"; \
@@ -1509,7 +1493,7 @@ build/engine/r9700_ops.hsaco: $(ENGINE_HIP_KERNEL_SRCS) | check-macrdna-sdk
 		exit 1; \
 	fi
 	"$(MACRDNA_HIPCC)" --genco --offload-arch=gfx1201 -O3 -Wall -Wextra -Werror \
-		-Iengine/kernels engine/kernels/r9700_ops.hip -o $@
+		-Ikernels kernels/hip/r9700_ops.hip -o $@
 	@scripts/check-hsaco-scratch.sh $@ || { rm -f $@; exit 1; }
 	@echo "Built $@ (R9700 gfx1201 HIP kernels via macrdna-hipcc)"
 
@@ -2570,7 +2554,7 @@ build/test_engine_glm5_hip: tests/test_engine_glm5_metal.mm $(ENGINE_CORE_OBJS) 
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_kernel_gate: tests/test_engine_kernel_gate.mm src/core/moe_grouping.h engine/backend.h engine/metal_quant_ops.h engine/hip_quant_ops.h engine/kernels/metal_params.h src/quant/quant_format.h src/quant/quant_exl3.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+build/test_engine_kernel_gate: tests/test_engine_kernel_gate.mm src/core/moe_grouping.h engine/backend.h engine/metal_quant_ops.h engine/hip_quant_ops.h kernels/shared/metal_params.h src/quant/quant_format.h src/quant/quant_exl3.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_OBJCXXFLAGS) tests/test_engine_kernel_gate.mm $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \

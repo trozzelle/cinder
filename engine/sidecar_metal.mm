@@ -16,7 +16,7 @@
 #include "formats/eagle3_model.h"
 #include "quant/ggml_dequant.h"
 #include "fit/head_screen.h"
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "base/log.h"
 
 #include <algorithm>

@@ -12,7 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "kernels/metal_params.h"
+#include "shared/metal_params.h"
 #include "base/log.h"
 #include "metal_runtime.h"
 #include "vision_backend.h"

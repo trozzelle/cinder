@@ -314,8 +314,9 @@ def check_forbidden_includes(
 
 
 def extract_local_quoted_includes(src: str) -> set[str]:
-    """Return local double-quoted #include basenames (matching embedded/runtime MSL inliners).
-    Rejects angle-bracket <...> includes and subdirectory paths other than optional './'."""
+    """Return normalized local double-quoted #include paths relative to kernels/
+    (matching embedded/runtime MSL inliners). Rejects angle-bracket <...> includes,
+    absolute paths, backslashes, and parent-directory traversal."""
     code = strip_c_comments(src)
     inc_pat = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
     out: set[str] = set()
@@ -324,11 +325,14 @@ def extract_local_quoted_includes(src: str) -> set[str]:
         if not m:
             continue
         hdr = m.group(1).strip()
-        if hdr.startswith("./"):
+        while hdr.startswith("./"):
             hdr = hdr[2:]
-        if "/" in hdr or "\\" in hdr or not hdr:
+        if not hdr or hdr.startswith("/") or "\\" in hdr:
             continue
-        out.add(hdr)
+        parts = pathlib.PurePosixPath(hdr).parts
+        if any(part in ("", ".", "..") for part in parts):
+            continue
+        out.add(pathlib.PurePosixPath(*parts).as_posix())
     return out
 
 
@@ -610,57 +614,66 @@ def check_kernel_modularity(relpath: str, src: str, pat: re.Pattern, reason: str
 def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
     """ADR 0002 Invariant 7: shared helpers live only in their owner files.
 
-    Owners (Metal): metal_common.metal (required), metal_mma.metal (optional matrix-core
-    primitives). Owners (HIP/CUDA): hip_common.hip (required), hip_wmma.hip (optional),
-    cuda_wmma.cuh (optional, paired with hip_wmma.hip and #included solely by it).
-    metal4_mpp.metal (optional) additionally owns helpers that metal4_quant_*.metal must
-    not redefine. Every other kernel file is checked against every owner except itself
-    (and paired hip_wmma.hip <-> cuda_wmma.cuh definitions).
+    Owners (Metal): metal/core/metal_common.metal (required), metal/core/metal_mma.metal
+    (optional matrix-core primitives). Owners (HIP/CUDA): hip/core/hip_common.hip (required),
+    hip/core/hip_wmma.hip (optional), hip/core/cuda_wmma.cuh (optional, paired with
+    hip_wmma.hip and #included solely by it). metal4/core/metal4_mpp.metal (optional)
+    additionally owns helpers that metal4_quant_*.metal must not redefine. Every other kernel
+    file is checked against every owner except itself (and paired hip_wmma.hip <->
+    cuda_wmma.cuh definitions).
     """
     errs: list[str] = []
-    kdir = root / "engine/kernels"
+    kdir = root / "kernels"
 
-    def fns_of(name: str, required: bool) -> set[str]:
-        p = kdir / name
+    def fns_of(krel: str, required: bool) -> set[str]:
+        p = kdir / krel
         if not p.is_file():
             if required:
-                errs.append(f"missing expected file: engine/kernels/{name}")
+                errs.append(f"missing expected file: kernels/{krel}")
             return set()
         names = {n for n, _ in extract_top_level_fn_defs(p.read_text(encoding="utf-8"))}
         if required and not names:
-            errs.append(f"engine/kernels/{name}: failed to extract shared helper names")
+            errs.append(f"kernels/{krel}: failed to extract shared helper names")
         return names
 
     metal_owners = {
-        "metal_common.metal": fns_of("metal_common.metal", True),
-        "metal_mma.metal": fns_of("metal_mma.metal", False),
+        "metal/core/metal_common.metal": fns_of("metal/core/metal_common.metal", True),
+        "metal/core/metal_mma.metal": fns_of("metal/core/metal_mma.metal", False),
     }
     hip_owners = {
-        "hip_common.hip": fns_of("hip_common.hip", True),
-        "hip_wmma.hip": fns_of("hip_wmma.hip", False),
-        "cuda_wmma.cuh": fns_of("cuda_wmma.cuh", False),
+        "hip/core/hip_common.hip": fns_of("hip/core/hip_common.hip", True),
+        "hip/core/hip_wmma.hip": fns_of("hip/core/hip_wmma.hip", False),
+        "hip/core/cuda_wmma.cuh": fns_of("hip/core/cuda_wmma.cuh", False),
     }
-    hip_paired = {("hip_wmma.hip", "cuda_wmma.cuh"), ("cuda_wmma.cuh", "hip_wmma.hip")}
-    mpp_fns = fns_of("metal4_mpp.metal", False)
+    hip_paired = {
+        ("hip/core/hip_wmma.hip", "hip/core/cuda_wmma.cuh"),
+        ("hip/core/cuda_wmma.cuh", "hip/core/hip_wmma.hip"),
+    }
+    mpp_fns = fns_of("metal4/core/metal4_mpp.metal", False)
 
-    for path in sorted(kdir.glob("*.metal")):
+    if not kdir.is_dir():
+        return errs
+
+    for path in sorted(kdir.rglob("*.metal")):
         rel = path.relative_to(root).as_posix()
+        krel = path.relative_to(kdir).as_posix()
         src = path.read_text(encoding="utf-8")
         owners = dict(metal_owners)
         if path.name.startswith("metal4_quant_"):
-            owners["metal4_mpp.metal"] = mpp_fns
+            owners["metal4/core/metal4_mpp.metal"] = mpp_fns
         for oname, fns in owners.items():
-            if path.name == oname:
+            if krel == oname:
                 continue
-            errs.extend(check_no_duplicated_common_helpers(rel, src, fns, f"engine/kernels/{oname}"))
+            errs.extend(check_no_duplicated_common_helpers(rel, src, fns, f"kernels/{oname}"))
 
-    for path in sorted([*kdir.glob("*.hip"), *kdir.glob("*.cuh")]):
+    for path in sorted([*kdir.rglob("*.hip"), *kdir.rglob("*.cuh")]):
         rel = path.relative_to(root).as_posix()
+        krel = path.relative_to(kdir).as_posix()
         src = path.read_text(encoding="utf-8")
         for oname, fns in hip_owners.items():
-            if path.name == oname or (path.name, oname) in hip_paired:
+            if krel == oname or (krel, oname) in hip_paired:
                 continue
-            errs.extend(check_no_duplicated_common_helpers(rel, src, fns, f"engine/kernels/{oname}"))
+            errs.extend(check_no_duplicated_common_helpers(rel, src, fns, f"kernels/{oname}"))
         if path.name.startswith("quant_") and path.suffix == ".hip":
             errs.extend(check_no_raw_hip_shuffles(rel, src))
     return errs
@@ -674,10 +687,10 @@ def check_metal4_kernel_seams(root: pathlib.Path, makefile_src: str) -> list[str
     metal4_ops.metal nor any metal4_quant_*.metal exists; wiring rules apply as soon as
     either appears. Leak checks always apply to any metal4_ops/metal4_mpp that exists."""
     errs: list[str] = []
-    kdir = root / "engine/kernels"
-    ops_p = kdir / "metal4_ops.metal"
-    mpp_p = kdir / "metal4_mpp.metal"
-    quants = sorted(kdir.glob(f"{METAL4_QUANT_PREFIX}*.metal"))
+    kdir = root / "kernels"
+    ops_p = kdir / "metal4/metal4_ops.metal"
+    mpp_p = kdir / "metal4/core/metal4_mpp.metal"
+    quants = sorted(kdir.rglob(f"{METAL4_QUANT_PREFIX}*.metal")) if kdir.is_dir() else []
 
     for p in (ops_p, mpp_p):
         if p.is_file():
@@ -686,7 +699,7 @@ def check_metal4_kernel_seams(root: pathlib.Path, makefile_src: str) -> list[str
                     p.relative_to(root).as_posix(),
                     p.read_text(encoding="utf-8"),
                     CORE_QUANT_PAT,
-                    "quantized kernel must live in engine/kernels/metal4_quant_<fmt>.metal",
+                    "quantized kernel must live in kernels/metal4/quant/metal4_quant_<fmt>.metal",
                 )
             )
 
@@ -694,9 +707,9 @@ def check_metal4_kernel_seams(root: pathlib.Path, makefile_src: str) -> list[str
         return errs
 
     if not ops_p.is_file():
-        errs.append("missing expected file: engine/kernels/metal4_ops.metal (required by metal4_quant_*.metal)")
+        errs.append("missing expected file: kernels/metal4/metal4_ops.metal (required by metal4_quant_*.metal)")
     if not mpp_p.is_file():
-        errs.append("missing expected file: engine/kernels/metal4_mpp.metal (Metal 4 shared matrix-core scaffold)")
+        errs.append("missing expected file: kernels/metal4/core/metal4_mpp.metal (Metal 4 shared matrix-core scaffold)")
 
     mk_items = extract_makefile_var_items(makefile_src, "ENGINE_METAL4_KERNEL_SRCS")
     for p in (ops_p, mpp_p):
@@ -709,6 +722,7 @@ def check_metal4_kernel_seams(root: pathlib.Path, makefile_src: str) -> list[str
     )
     for path in quants:
         rel = path.relative_to(root).as_posix()
+        krel = path.relative_to(kdir).as_posix()
         src = path.read_text(encoding="utf-8")
         fmt = path.stem[len(METAL4_QUANT_PREFIX) :]
         # May reuse its own format's Metal 3.1 file; any other format's kernels are forbidden.
@@ -724,8 +738,8 @@ def check_metal4_kernel_seams(root: pathlib.Path, makefile_src: str) -> list[str
             errs.extend(check_kernel_modularity(rel, src, MLX_IN_GGML_PAT, "MLX kernel leaked into metal4_quant_ggml"))
         elif fmt == "mlx":
             errs.extend(check_kernel_modularity(rel, src, GGML_IN_MLX_PAT, "GGML kernel leaked into metal4_quant_mlx"))
-        if ops_p.is_file() and path.name not in ops_includes:
-            errs.append(f"{rel}: not #included by engine/kernels/metal4_ops.metal")
+        if ops_p.is_file() and krel not in ops_includes:
+            errs.append(f"{rel}: not #included by kernels/metal4/metal4_ops.metal")
         if rel not in mk_items:
             errs.append(f"{rel}: missing from ENGINE_METAL4_KERNEL_SRCS in Makefile")
     return errs
@@ -755,10 +769,10 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
             errors.append(f"missing expected file: {rel}")
 
     scan_files: list[pathlib.Path] = []
-    for scan_root in (root / "engine", root / "src"):
+    for scan_root in (root / "engine", root / "src", root / "kernels"):
         if scan_root.is_dir():
             for path in sorted(scan_root.rglob("*")):
-                if path.is_file() and path.suffix in (".h", ".cpp", ".mm", ".metal", ".hip"):
+                if path.is_file() and path.suffix in (".h", ".cpp", ".mm", ".metal", ".hip", ".cuh"):
                     scan_files.append(path)
 
     for path in scan_files:
@@ -828,13 +842,13 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                     )
                 )
     # 5. Modular per-format GPU kernels, cross-include isolation, and build wiring.
-    metal_ops_src = read_rel("engine/kernels/metal_ops.metal")
-    hip_ops_src = read_rel("engine/kernels/r9700_ops.hip")
+    metal_ops_src = read_rel("kernels/metal/metal_ops.metal")
+    hip_ops_src = read_rel("kernels/hip/r9700_ops.hip")
     makefile_src = read_rel("Makefile")
 
     for rel, src in (
-        ("engine/kernels/metal_ops.metal", metal_ops_src),
-        ("engine/kernels/r9700_ops.hip", hip_ops_src),
+        ("kernels/metal/metal_ops.metal", metal_ops_src),
+        ("kernels/hip/r9700_ops.hip", hip_ops_src),
     ):
         if src:
             errors.extend(
@@ -842,18 +856,18 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                     rel,
                     src,
                     CORE_QUANT_PAT,
-                    "quantized kernel must live in engine/kernels/quant_<fmt>.{metal,hip}",
+                    "quantized kernel must live in kernels/{metal,hip}/quant/quant_<fmt>.{metal,hip}",
                 )
             )
 
-    for rel in ("engine/kernels/quant_ggml.metal", "engine/kernels/quant_ggml.hip"):
+    for rel in ("kernels/metal/quant/quant_ggml.metal", "kernels/hip/quant/quant_ggml.hip"):
         src = read_rel(rel)
         if src:
             errors.extend(
                 check_kernel_modularity(rel, src, MLX_IN_GGML_PAT, "MLX kernel leaked into quant_ggml")
             )
 
-    for rel in ("engine/kernels/quant_mlx.metal", "engine/kernels/quant_mlx.hip"):
+    for rel in ("kernels/metal/quant/quant_mlx.metal", "kernels/hip/quant/quant_mlx.hip"):
         src = read_rel(rel)
         if src:
             errors.extend(
@@ -873,30 +887,34 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         else set()
     )
 
-    kernels_dir = root / "engine/kernels"
-    for path in sorted(kernels_dir.glob("quant_*.metal")):
-        rel = path.relative_to(root).as_posix()
-        src = path.read_text(encoding="utf-8")
-        errors.extend(check_forbidden_includes(rel, src, ["quant_*.metal", "metal4_quant_*.metal"]))
-        if path.name not in metal_ops_includes:
-            errors.append(f"{rel}: not #included by engine/kernels/metal_ops.metal")
-        if rel not in makefile_metal_srcs:
-            errors.append(f"{rel}: missing from ENGINE_METAL_KERNEL_SRCS in Makefile")
+    kernels_dir = root / "kernels"
+    if kernels_dir.is_dir():
+        for path in sorted(kernels_dir.rglob("quant_*.metal")):
+            rel = path.relative_to(root).as_posix()
+            krel = path.relative_to(kernels_dir).as_posix()
+            src = path.read_text(encoding="utf-8")
+            errors.extend(check_forbidden_includes(rel, src, ["quant_*.metal", "metal4_quant_*.metal"]))
+            if krel not in metal_ops_includes:
+                errors.append(f"{rel}: not #included by kernels/metal/metal_ops.metal")
+            if rel not in makefile_metal_srcs:
+                errors.append(f"{rel}: missing from ENGINE_METAL_KERNEL_SRCS in Makefile")
 
-    for path in sorted(kernels_dir.glob("quant_*.hip")):
-        rel = path.relative_to(root).as_posix()
-        src = path.read_text(encoding="utf-8")
-        errors.extend(check_forbidden_includes(rel, src, ["quant_*.hip"]))
-        if path.name not in hip_ops_includes:
-            errors.append(f"{rel}: not #included by engine/kernels/r9700_ops.hip")
-        if makefile_src and rel not in makefile_hip_srcs:
-            errors.append(f"{rel}: missing from ENGINE_HIP_KERNEL_SRCS in Makefile")
+        for path in sorted(kernels_dir.rglob("quant_*.hip")):
+            rel = path.relative_to(root).as_posix()
+            krel = path.relative_to(kernels_dir).as_posix()
+            src = path.read_text(encoding="utf-8")
+            errors.extend(check_forbidden_includes(rel, src, ["quant_*.hip"]))
+            if krel not in hip_ops_includes:
+                errors.append(f"{rel}: not #included by kernels/hip/r9700_ops.hip")
+            if makefile_src and rel not in makefile_hip_srcs:
+                errors.append(f"{rel}: missing from ENGINE_HIP_KERNEL_SRCS in Makefile")
 
-    for path in sorted([*kernels_dir.glob("*.hip"), *kernels_dir.glob("*.cuh")]):
-        if path.name == "hip_wmma.hip":
-            continue
-        rel = path.relative_to(root).as_posix()
-        errors.extend(check_forbidden_includes(rel, path.read_text(encoding="utf-8"), ["cuda_wmma.cuh"]))
+        for path in sorted([*kernels_dir.rglob("*.hip"), *kernels_dir.rglob("*.cuh")]):
+            krel = path.relative_to(kernels_dir).as_posix()
+            if krel == "hip/core/hip_wmma.hip":
+                continue
+            rel = path.relative_to(root).as_posix()
+            errors.extend(check_forbidden_includes(rel, path.read_text(encoding="utf-8"), ["cuda_wmma.cuh"]))
     # 6. Companion Metal 4 kernel seam (vacuous until metal4_ops.metal / metal4_quant_*.metal exist).
     errors.extend(check_metal4_kernel_seams(root, makefile_src))
 
@@ -932,7 +950,7 @@ def run_self_tests() -> None:
     assert not is_weight_format_allowed("engine/server.cpp")
     assert not is_weight_format_allowed("engine/new_core_module.cpp")
     assert not is_weight_format_allowed("engine/sub/quant_exl3.cpp")
-    assert not is_weight_format_allowed("engine/kernels/quant_mlx.hip")
+    assert not is_weight_format_allowed("kernels/hip/quant/quant_mlx.hip")
 
     assert check_no_weight_format_in_code("x.cpp", "// WeightFormat::MlxAffine\n/* WeightFormat::GgmlBlock */\nint x = 0;\n") == []
     assert len(check_no_weight_format_in_code("x.cpp", "if (wb.format == WeightFormat::MlxAffine) {}\n")) == 1
@@ -968,20 +986,21 @@ def run_self_tests() -> None:
     assert len(check_kernel_modularity("quant_mlx.hip", "void matmul_q4_k() {}\nvoid moe_gate_up_swiglu_q4_0() {}\nvoid embed_lookup() {}\n", GGML_IN_MLX_PAT, "x")) == 3
     assert check_kernel_modularity("quant_mlx.hip", "void embed_lookup_mlx() {}\n", GGML_IN_MLX_PAT, "x") == []
     assert extract_local_quoted_includes(
-        '#include "quant_ggml.metal"\n#include "./quant_mlx.metal"\n'
-        '#include <quant_bad.metal>\n#include "sub/quant_bad2.metal"\n// #include "quant_comment.metal"\n'
-    ) == {"quant_ggml.metal", "quant_mlx.metal"}
+        '#include "metal/quant/quant_ggml.metal"\n#include "./metal/quant/quant_mlx.metal"\n'
+        '#include <quant_bad.metal>\n#include "/abs/quant_bad.metal"\n'
+        '#include "../escape/quant_bad2.metal"\n// #include "metal/quant/quant_comment.metal"\n'
+    ) == {"metal/quant/quant_ggml.metal", "metal/quant/quant_mlx.metal"}
     mk_items = extract_makefile_var_items(
         "ENGINE_METAL_KERNEL_SRCS := old.metal\n"
-        "ENGINE_METAL_KERNEL_SRCS ::= \\\n\tengine/kernels/quant_ggml.metal \\\n\tengine/kernels/quant_mlx.metal # comment\n"
-        "ENGINE_METAL_KERNEL_SRCS += engine/kernels/quant_exl3.metal\n"
+        "ENGINE_METAL_KERNEL_SRCS ::= \\\n\tkernels/metal/quant/quant_ggml.metal \\\n\tkernels/metal/quant/quant_mlx.metal # comment\n"
+        "ENGINE_METAL_KERNEL_SRCS += kernels/metal/quant/quant_exl3.metal\n"
         "ENGINE_METAL_KERNEL_SRCS ?= ignored.metal\n",
         "ENGINE_METAL_KERNEL_SRCS",
     )
     assert mk_items == {
-        "engine/kernels/quant_ggml.metal",
-        "engine/kernels/quant_mlx.metal",
-        "engine/kernels/quant_exl3.metal",
+        "kernels/metal/quant/quant_ggml.metal",
+        "kernels/metal/quant/quant_mlx.metal",
+        "kernels/metal/quant/quant_exl3.metal",
     }
 
     # 7. Shared kernel primitive anti-duplication & raw HIP shuffle guard.
@@ -1042,34 +1061,34 @@ def _write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
 
 
 def run_metal4_self_tests() -> None:
-    K = "engine/kernels/"
+    K = "kernels/"
     common = {
-        K + "metal_common.metal": "inline float f16_bits_to_f32(ushort b) { return 0.0f; }\n",
-        K + "hip_common.hip": "__device__ __forceinline__ float wave32_sum(float v) { return v; }\n",
+        K + "metal/core/metal_common.metal": "inline float f16_bits_to_f32(ushort b) { return 0.0f; }\n",
+        K + "hip/core/hip_common.hip": "__device__ __forceinline__ float wave32_sum(float v) { return v; }\n",
     }
     mk_full = (
         "ENGINE_METAL4_KERNEL_SRCS := \\\n"
-        "\tengine/kernels/metal4_ops.metal \\\n"
-        "\tengine/kernels/metal4_mpp.metal \\\n"
-        "\tengine/kernels/metal4_quant_ggml.metal \\\n"
-        "\tengine/kernels/metal4_quant_mlx.metal\n"
+        "\tkernels/metal4/metal4_ops.metal \\\n"
+        "\tkernels/metal4/core/metal4_mpp.metal \\\n"
+        "\tkernels/metal4/quant/metal4_quant_ggml.metal \\\n"
+        "\tkernels/metal4/quant/metal4_quant_mlx.metal\n"
     )
     good = {
         **common,
-        K + "metal4_ops.metal": (
-            '#include "metal_params.h"\n#include "metal_common.metal"\n#include "metal4_mpp.metal"\n'
-            '#include "metal4_quant_ggml.metal"\n#include "metal4_quant_mlx.metal"\n'
+        K + "metal4/metal4_ops.metal": (
+            '#include "shared/metal_params.h"\n#include "metal/core/metal_common.metal"\n#include "metal4/core/metal4_mpp.metal"\n'
+            '#include "metal4/quant/metal4_quant_ggml.metal"\n#include "metal4/quant/metal4_quant_mlx.metal"\n'
         ),
-        K + "metal4_mpp.metal": "inline float mpp_tile_helper(float x) { return x; }\n",
-        K + "metal4_quant_ggml.metal": (
-            '#include "metal_common.metal"\n#include "metal4_mpp.metal"\n#include "quant_ggml.metal"\n'
+        K + "metal4/core/metal4_mpp.metal": "inline float mpp_tile_helper(float x) { return x; }\n",
+        K + "metal4/quant/metal4_quant_ggml.metal": (
+            '#include "metal/core/metal_common.metal"\n#include "metal4/core/metal4_mpp.metal"\n#include "metal/quant/quant_ggml.metal"\n'
             "kernel void matmul_mpp_ggml() { float x = mpp_tile_helper(f16_bits_to_f32(0)); }\n"
         ),
-        K + "metal4_quant_mlx.metal": (
-            '#include "metal_common.metal"\n#include "metal4_mpp.metal"\n'
+        K + "metal4/quant/metal4_quant_mlx.metal": (
+            '#include "metal/core/metal_common.metal"\n#include "metal4/core/metal4_mpp.metal"\n'
             "kernel void matmul_mpp_mlx() { float x = mpp_tile_helper(1.0f); }\n"
         ),
-        K + "quant_ggml.metal": "kernel void matmul_q4_k() {}\n",
+        K + "metal/quant/quant_ggml.metal": "kernel void matmul_q4_k() {}\n",
         "Makefile": mk_full,
     }
 
@@ -1092,103 +1111,103 @@ def run_metal4_self_tests() -> None:
     assert run(dict(common, **{"Makefile": ""})) == []
     assert run(dict(common, **{"Makefile": "ENGINE_METAL_KERNEL_SRCS := a\n"})) == []
     # A lone metal4_mpp.metal does not activate wiring rules (no ops/quant yet).
-    assert run(dict(common, **{K + "metal4_mpp.metal": "inline float h(float x) { return x; }\n", "Makefile": ""})) == []
+    assert run(dict(common, **{K + "metal4/core/metal4_mpp.metal": "inline float h(float x) { return x; }\n", "Makefile": ""})) == []
     # Fully wired positive case (own-format quant_ggml include, shared headers, mpp helper use).
     assert run(good) == []
     # ops-only (no quant yet) is active: requires itself + mpp wired.
-    ops_only = {**common, K + "metal4_ops.metal": '#include "metal4_mpp.metal"\n', K + "metal4_mpp.metal": "", "Makefile": mk_full}
+    ops_only = {**common, K + "metal4/metal4_ops.metal": '#include "metal4/core/metal4_mpp.metal"\n', K + "metal4/core/metal4_mpp.metal": "", "Makefile": mk_full}
     assert run(ops_only) == []
     assert len(run(ops_only, makefile="")) == 2
 
     # a/b. Wiring: not #included in ops / not in Makefile / ops or mpp missing / unwired ops+mpp.
-    errs = run(with_file(K + "metal4_ops.metal", '#include "metal4_mpp.metal"\n#include "metal4_quant_ggml.metal"\n'))
-    assert len(errs) == 1 and "metal4_quant_mlx.metal: not #included by engine/kernels/metal4_ops.metal" in errs[0]
-    mk_no_mlx = mk_full.replace(" \\\n\tengine/kernels/metal4_quant_mlx.metal", "")
+    errs = run(with_file(K + "metal4/metal4_ops.metal", '#include "metal4/core/metal4_mpp.metal"\n#include "metal4/quant/metal4_quant_ggml.metal"\n'))
+    assert len(errs) == 1 and "metal4_quant_mlx.metal: not #included by kernels/metal4/metal4_ops.metal" in errs[0]
+    mk_no_mlx = mk_full.replace(" \\\n\tkernels/metal4/quant/metal4_quant_mlx.metal", "")
     errs = run(good, makefile=mk_no_mlx)
     assert len(errs) == 1 and "metal4_quant_mlx.metal: missing from ENGINE_METAL4_KERNEL_SRCS" in errs[0]
-    errs = run(with_file(K + "metal4_ops.metal", None))
+    errs = run(with_file(K + "metal4/metal4_ops.metal", None))
     assert len(errs) == 1 and "metal4_ops.metal (required by metal4_quant_*.metal)" in errs[0]
-    errs = run(with_file(K + "metal4_mpp.metal", None))
+    errs = run(with_file(K + "metal4/core/metal4_mpp.metal", None))
     assert any("metal4_mpp.metal" in e and "missing expected file" in e for e in errs)
-    errs = run(good, makefile="ENGINE_METAL4_KERNEL_SRCS := engine/kernels/metal4_quant_ggml.metal engine/kernels/metal4_quant_mlx.metal\n")
+    errs = run(good, makefile="ENGINE_METAL4_KERNEL_SRCS := kernels/metal4/quant/metal4_quant_ggml.metal kernels/metal4/quant/metal4_quant_mlx.metal\n")
     assert len(errs) == 2 and all("missing from ENGINE_METAL4_KERNEL_SRCS" in e for e in errs)
     # Only the Metal 3.1 variable present does not satisfy the Metal 4 variable.
     assert len(run(good, makefile=mk_full.replace("METAL4_", "METAL_"))) == 4
     # A metal4_quant file alone (no ops) must fail even when Makefile lists it.
-    quant_only = {**common, K + "metal4_quant_ggml.metal": "", "Makefile": mk_full}
+    quant_only = {**common, K + "metal4/quant/metal4_quant_ggml.metal": "", "Makefile": mk_full}
     assert len(run(quant_only)) >= 2
 
     # c. Cross-format includes (metal4_quant_a -> metal4_quant_b, -> other format's quant_*.metal).
-    errs = run(with_file(K + "metal4_quant_ggml.metal", '#include "metal4_quant_mlx.metal"\n'))
+    errs = run(with_file(K + "metal4/quant/metal4_quant_ggml.metal", '#include "metal4/quant/metal4_quant_mlx.metal"\n'))
     assert len(errs) == 1 and "forbidden cross-module include" in errs[0]
-    errs = run(with_file(K + "metal4_quant_mlx.metal", '#include "quant_ggml.metal"\n'))
+    errs = run(with_file(K + "metal4/quant/metal4_quant_mlx.metal", '#include "metal/quant/quant_ggml.metal"\n'))
     assert len(errs) == 1 and "forbidden cross-module include" in errs[0]
-    assert run(with_file(K + "metal4_quant_mlx.metal", '#include "./metal4_mpp.metal"\n#include <metal_stdlib>\n')) == []
+    assert run(with_file(K + "metal4/quant/metal4_quant_mlx.metal", '#include "./metal4/core/metal4_mpp.metal"\n#include <metal_stdlib>\n')) == []
     # Metal 3.1 quant files must not pull in Metal 4 kernels (guard applied in run_repo_checks).
-    assert len(check_forbidden_includes("quant_ggml.metal", '#include "metal4_quant_mlx.metal"\n', ["quant_*.metal", "metal4_quant_*.metal"])) == 1
-    assert check_forbidden_includes("quant_ggml.metal", '#include "metal_common.metal"\n', ["quant_*.metal", "metal4_quant_*.metal"]) == []
+    assert len(check_forbidden_includes("quant_ggml.metal", '#include "metal4/quant/metal4_quant_mlx.metal"\n', ["quant_*.metal", "metal4_quant_*.metal"])) == 1
+    assert check_forbidden_includes("quant_ggml.metal", '#include "metal/core/metal_common.metal"\n', ["quant_*.metal", "metal4_quant_*.metal"]) == []
 
     # Cross-format kernel names leaked between metal4_quant_ggml / metal4_quant_mlx.
-    assert len(run(with_file(K + "metal4_quant_ggml.metal", "kernel void matmul_mlx_q4_g64() {}\n"))) == 1
-    assert len(run(with_file(K + "metal4_quant_mlx.metal", "kernel void matmul_q4_k() {}\n"))) == 1
+    assert len(run(with_file(K + "metal4/quant/metal4_quant_ggml.metal", "kernel void matmul_mlx_q4_g64() {}\n"))) == 1
+    assert len(run(with_file(K + "metal4/quant/metal4_quant_mlx.metal", "kernel void matmul_q4_k() {}\n"))) == 1
 
     # d. Format-specific quantized kernels leaked into metal4_ops.metal / metal4_mpp.metal.
-    leaked_ops = good[K + "metal4_ops.metal"] + "kernel void matmul_q4_k_mpp() {}\nkernel void matmul_fp8_e4m3() {}\n"
-    assert len(run(with_file(K + "metal4_ops.metal", leaked_ops))) == 2
-    leaked_mpp = good[K + "metal4_mpp.metal"] + "kernel void moe_gate_up_swiglu_mlx_q4() {}\nDEFINE_MATMUL_FOO(x)\n"
-    assert len(run(with_file(K + "metal4_mpp.metal", leaked_mpp))) == 2
+    leaked_ops = good[K + "metal4/metal4_ops.metal"] + "kernel void matmul_q4_k_mpp() {}\nkernel void matmul_fp8_e4m3() {}\n"
+    assert len(run(with_file(K + "metal4/metal4_ops.metal", leaked_ops))) == 2
+    leaked_mpp = good[K + "metal4/core/metal4_mpp.metal"] + "kernel void moe_gate_up_swiglu_mlx_q4() {}\nDEFINE_MATMUL_FOO(x)\n"
+    assert len(run(with_file(K + "metal4/core/metal4_mpp.metal", leaked_mpp))) == 2
     # ...and comments never count.
-    assert run(with_file(K + "metal4_mpp.metal", "// matmul_q4_k\ninline float mpp_tile_helper(float x) { return x; }\n")) == []
+    assert run(with_file(K + "metal4/core/metal4_mpp.metal", "// matmul_q4_k\ninline float mpp_tile_helper(float x) { return x; }\n")) == []
 
     # e. Redefinition of helpers owned by metal_common.metal / metal4_mpp.metal / metal_mma.metal.
     dup_common = "inline float f16_bits_to_f32(ushort b) { return 1.0f; }\n"
-    errs = run(with_file(K + "metal4_quant_mlx.metal", dup_common))
-    assert len(errs) == 1 and "owned by engine/kernels/metal_common.metal" in errs[0]
+    errs = run(with_file(K + "metal4/quant/metal4_quant_mlx.metal", dup_common))
+    assert len(errs) == 1 and "owned by kernels/metal/core/metal_common.metal" in errs[0]
     dup_mpp = "inline float mpp_tile_helper(float x) { return 2.0f; }\n"
-    errs = run(with_file(K + "metal4_quant_ggml.metal", dup_mpp))
-    assert len(errs) == 1 and "owned by engine/kernels/metal4_mpp.metal" in errs[0]
+    errs = run(with_file(K + "metal4/quant/metal4_quant_ggml.metal", dup_mpp))
+    assert len(errs) == 1 and "owned by kernels/metal4/core/metal4_mpp.metal" in errs[0]
     # metal4_mpp helpers are only protected against metal4_quant_* (quant_*.metal is Metal 3.1).
-    assert run(with_file(K + "quant_ggml.metal", dup_mpp)) == []
+    assert run(with_file(K + "metal/quant/quant_ggml.metal", dup_mpp)) == []
 
     # Shared matrix-core primitive headers (metal_mma.metal / hip_wmma.hip) are recognized owners.
     mma_src = "template <typename T> inline void mma_tile_8x8(thread T &a) { }\ninline float mma_acc_zero() { return 0.0f; }\n"
-    with_mma = with_file(K + "metal_mma.metal", mma_src)
+    with_mma = with_file(K + "metal/core/metal_mma.metal", mma_src)
     assert run(with_mma) == []
-    for victim in (K + "quant_ggml.metal", K + "metal4_quant_mlx.metal", K + "metal_ops.metal"):
+    for victim in (K + "metal/quant/quant_ggml.metal", K + "metal4/quant/metal4_quant_mlx.metal", K + "metal/metal_ops.metal"):
         errs = run(with_file(victim, "inline float mma_acc_zero() { return 1.0f; }\n", base=with_mma))
-        assert len(errs) == 1 and "owned by engine/kernels/metal_mma.metal" in errs[0], (victim, errs)
+        assert len(errs) == 1 and "owned by kernels/metal/core/metal_mma.metal" in errs[0], (victim, errs)
     # metal_mma.metal itself may not redefine metal_common helpers.
-    errs = run(with_file(K + "metal_mma.metal", mma_src + dup_common))
-    assert any("metal_mma.metal:" in e and "owned by engine/kernels/metal_common.metal" in e for e in errs), errs
+    errs = run(with_file(K + "metal/core/metal_mma.metal", mma_src + dup_common))
+    assert any("metal_mma.metal:" in e and "owned by kernels/metal/core/metal_common.metal" in e for e in errs), errs
     wmma_src = "__device__ __forceinline__ void wmma_load_tile(const half *p) { }\n"
-    with_wmma = with_file(K + "hip_wmma.hip", wmma_src)
+    with_wmma = with_file(K + "hip/core/hip_wmma.hip", wmma_src)
     assert run(with_wmma) == []
-    errs = run(with_file(K + "quant_ggml.hip", "__device__ void wmma_load_tile(const half *p) { }\n", base=with_wmma))
-    assert len(errs) == 1 and "owned by engine/kernels/hip_wmma.hip" in errs[0]
-    errs = run(with_file(K + "r9700_ops.hip", "__device__ void wmma_load_tile(const half *p) { }\n", base=with_wmma))
-    assert len(errs) == 1 and "owned by engine/kernels/hip_wmma.hip" in errs[0]
+    errs = run(with_file(K + "hip/quant/quant_ggml.hip", "__device__ void wmma_load_tile(const half *p) { }\n", base=with_wmma))
+    assert len(errs) == 1 and "owned by kernels/hip/core/hip_wmma.hip" in errs[0]
+    errs = run(with_file(K + "hip/r9700_ops.hip", "__device__ void wmma_load_tile(const half *p) { }\n", base=with_wmma))
+    assert len(errs) == 1 and "owned by kernels/hip/core/hip_wmma.hip" in errs[0]
     # hip_common helpers still protected; raw shuffles in quant_*.hip still forbidden alongside hip_wmma.hip.
-    errs = run(with_file(K + "quant_mlx.hip", "__device__ float wave32_sum(float v) { return v; }\n", base=with_wmma))
-    assert len(errs) == 1 and "owned by engine/kernels/hip_common.hip" in errs[0]
-    assert len(run(with_file(K + "quant_mlx.hip", "void f(float v) { v += __shfl_down(v, 16, 32); }\n", base=with_wmma))) == 1
+    errs = run(with_file(K + "hip/quant/quant_mlx.hip", "__device__ float wave32_sum(float v) { return v; }\n", base=with_wmma))
+    assert len(errs) == 1 and "owned by kernels/hip/core/hip_common.hip" in errs[0]
+    assert len(run(with_file(K + "hip/quant/quant_mlx.hip", "void f(float v) { v += __shfl_down(v, 16, 32); }\n", base=with_wmma))) == 1
     # Missing required owner files are reported (metal_common/hip_common are mandatory).
     errs = run({"Makefile": ""})
     assert len(errs) == 2 and all("missing expected file" in e for e in errs)
 
 
 def run_cuda_self_tests() -> None:
-    K = "engine/kernels/"
+    K = "kernels/"
     base = {
-        K + "metal_common.metal": "inline float f16_bits_to_f32(ushort b) { return 0.0f; }\n",
-        K + "hip_common.hip": "__device__ __forceinline__ float wave32_sum(float v) { return v; }\n",
-        K + "hip_wmma.hip": (
-            '#ifdef __CUDACC__\n#include "cuda_wmma.cuh"\n#else\n'
+        K + "metal/core/metal_common.metal": "inline float f16_bits_to_f32(ushort b) { return 0.0f; }\n",
+        K + "hip/core/hip_common.hip": "__device__ __forceinline__ float wave32_sum(float v) { return v; }\n",
+        K + "hip/core/hip_wmma.hip": (
+            '#ifdef __CUDACC__\n#include "hip/core/cuda_wmma.cuh"\n#else\n'
             "__device__ __forceinline__ float wmma_step_f16(float a) { return a; }\n"
             "#endif\n"
         ),
-        K + "cuda_wmma.cuh": "__device__ __forceinline__ float wmma_step_f16(float a) { return a; }\n",
-        K + "quant_ggml.hip": "__device__ void ok_ggml() {}\n",
-        K + "r9700_ops.hip": '#include "hip_common.hip"\n#include "quant_ggml.hip"\n',
+        K + "hip/core/cuda_wmma.cuh": "__device__ __forceinline__ float wmma_step_f16(float a) { return a; }\n",
+        K + "hip/quant/quant_ggml.hip": "__device__ void ok_ggml() {}\n",
+        K + "hip/r9700_ops.hip": '#include "hip/core/hip_common.hip"\n#include "hip/quant/quant_ggml.hip"\n',
     }
 
     def run_cuda_tree(files: dict[str, str]) -> list[str]:
@@ -1196,8 +1215,9 @@ def run_cuda_self_tests() -> None:
             root = pathlib.Path(td)
             _write_tree(root, files)
             errs = check_shared_kernel_primitives(root)
-            for path in sorted([*(root / "engine/kernels").glob("*.hip"), *(root / "engine/kernels").glob("*.cuh")]):
-                if path.name == "hip_wmma.hip":
+            kdir = root / "kernels"
+            for path in sorted([*kdir.rglob("*.hip"), *kdir.rglob("*.cuh")]):
+                if path.relative_to(kdir).as_posix() == "hip/core/hip_wmma.hip":
                     continue
                 errs.extend(
                     check_forbidden_includes(
@@ -1210,25 +1230,25 @@ def run_cuda_self_tests() -> None:
 
     assert run_cuda_tree(base) == []
     # cuda_wmma.cuh may not be included outside hip_wmma.hip.
-    for bad_inc in (K + "quant_ggml.hip", K + "r9700_ops.hip", K + "hip_common.hip"):
+    for bad_inc in (K + "hip/quant/quant_ggml.hip", K + "hip/r9700_ops.hip", K + "hip/core/hip_common.hip"):
         bad = dict(base)
-        bad[bad_inc] = '#include "cuda_wmma.cuh"\n' + bad[bad_inc]
+        bad[bad_inc] = '#include "hip/core/cuda_wmma.cuh"\n' + bad[bad_inc]
         errs = run_cuda_tree(bad)
         assert len(errs) == 1 and "cuda_wmma.cuh" in errs[0], (bad_inc, errs)
     # Other kernel files may not redefine cuda_wmma.cuh helpers.
-    for bad_dup in (K + "quant_ggml.hip", K + "r9700_ops.hip"):
+    for bad_dup in (K + "hip/quant/quant_ggml.hip", K + "hip/r9700_ops.hip"):
         bad = dict(base)
         bad[bad_dup] = bad[bad_dup] + "__device__ float wmma_step_f16(float a) { return a; }\n"
         errs = run_cuda_tree(bad)
-        assert any("owned by engine/kernels/cuda_wmma.cuh" in e for e in errs), (bad_dup, errs)
+        assert any("owned by kernels/hip/core/cuda_wmma.cuh" in e for e in errs), (bad_dup, errs)
     # cuda_wmma.cuh may not redefine hip_common.hip helpers.
     bad_cuh = dict(base)
-    bad_cuh[K + "cuda_wmma.cuh"] += "__device__ float wave32_sum(float v) { return v; }\n"
+    bad_cuh[K + "hip/core/cuda_wmma.cuh"] += "__device__ float wave32_sum(float v) { return v; }\n"
     errs = run_cuda_tree(bad_cuh)
-    assert any("cuda_wmma.cuh:" in e and "owned by engine/kernels/hip_common.hip" in e for e in errs), errs
+    assert any("cuda_wmma.cuh:" in e and "owned by kernels/hip/core/hip_common.hip" in e for e in errs), errs
     # Raw __shfl*_sync in quant_*.hip is forbidden.
     bad_shfl = dict(base)
-    bad_shfl[K + "quant_ggml.hip"] = "void f(float v) { v = __shfl_sync(0xffffffffu, v, 0, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32); }\n"
+    bad_shfl[K + "hip/quant/quant_ggml.hip"] = "void f(float v) { v = __shfl_sync(0xffffffffu, v, 0, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32); }\n"
     errs = run_cuda_tree(bad_shfl)
     assert len(errs) == 2 and all("raw wave shuffle forbidden" in e for e in errs), errs
 
