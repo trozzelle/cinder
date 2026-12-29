@@ -352,6 +352,11 @@ class CheckArchitectureTest(unittest.TestCase):
                 "#include <macrdna/metal.h>\n",
                 encoding="utf-8",
             )
+            # Top-level src/scope/ may NOT include private scope/store/internal/ headers
+            (repo / "src" / "scope" / "bad_top_scope.cpp").write_text(
+                '#include "scope/store/internal/secret.h"\n',
+                encoding="utf-8",
+            )
             bad = run_checker(repo)
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn(
@@ -370,6 +375,10 @@ class CheckArchitectureTest(unittest.TestCase):
             )
             self.assertIn(
                 "bad_store.cpp: zero-GPU violation includes 'macrdna/metal.h'",
+                bad.stderr,
+            )
+            self.assertIn(
+                "bad_top_scope.cpp: includes private internal header 'scope/store/internal/secret.h'",
                 bad.stderr,
             )
 

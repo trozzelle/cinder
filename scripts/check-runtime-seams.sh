@@ -4,17 +4,17 @@
 # (docs/adr/0003-device-runtime-and-backend-seams.md).
 #
 # Verifies:
-#   1. Single Metal bring-up owner (engine/metal_runtime.{h,mm})
-#   2. Single HIP/CUDA bring-up owner (engine/hip_runtime.{h,cpp})
-#   3. Single canonical ggml_type_index definition in engine/quant_format.h
-#   4. Zero-GPU transitive include isolation on engine/model_fit.{h,cpp},
-#      engine/engine_{options,config}.h, engine/cli_options.h,
-#      engine/model_memory_geometry.{h,cpp}, engine/scope_capture.{h,cpp},
-#      and engine/snapshot_disk_codec.{h,cpp}
-#   5. Zero dflash2 or eagle3 method declarations in engine/backend.h
-#   6. Single-entry SpecDrafter contract in engine/spec_drafter.h (zero legacy
-#      propose_slot0( / commit_slot0( declarations; propose_slot0_round( /
-#      commit_slot0_round( present)
+#   1. Single Metal bring-up owner (src/backend/metal/metal_runtime.{h,mm})
+#   2. Single HIP/CUDA bring-up owner (src/backend/hip/hip_runtime.{h,cpp})
+#   3. Single canonical ggml_type_index definition in src/quant/quant_format.h
+#   4. Zero-GPU transitive include isolation on src/fit/model_fit.{h,cpp},
+#      src/core/engine_{options,config}.h, src/core/cli_options.h,
+#      src/fit/model_memory_geometry.{h,cpp}, src/core/scope_capture.{h,cpp},
+#      and src/core/snapshot_disk_codec.{h,cpp}
+#   5. Zero dflash2 or eagle3 method declarations in src/backend/common/backend.h
+#   6. Single-entry SpecDrafter contract in src/runtime/spec/spec_drafter.h
+#      (zero legacy propose_slot0( / commit_slot0( declarations;
+#      propose_slot0_round( / commit_slot0_round( present)
 #
 # Pass --self-test to run built-in positive/negative self-checks.
 
@@ -82,10 +82,10 @@ FORBIDDEN_ZERO_GPU_PREFIXES = (
     "objc/",
 )
 
-# Check 5: Zero dflash2 / eagle3 drafter method declarations in engine/backend.h (ADR 0003)
+# Check 5: Zero dflash2 / eagle3 drafter method declarations in src/backend/common/backend.h (ADR 0003)
 BACKEND_DRAFTER_DECL_PAT = re.compile(r"\b\w*(?:dflash2|eagle3)\w*\s*\(", re.IGNORECASE)
 
-# Check 6: Single-entry SpecDrafter contract in engine/spec_drafter.h (ADR 0003)
+# Check 6: Single-entry SpecDrafter contract in src/runtime/spec/spec_drafter.h (ADR 0003)
 LEGACY_SPEC_ENTRY_PAT = re.compile(r"\b(?:propose_slot0|commit_slot0)\s*\(")
 CANONICAL_SPEC_ENTRY_PATS = (
     re.compile(r"\bpropose_slot0_round\s*\("),
@@ -195,7 +195,6 @@ def check_forbidden_zero_gpu_inc(inc: str) -> bool:
 def walk_zero_gpu_includes(root: pathlib.Path, entry_rel: str) -> list[str]:
     errs: list[str] = []
     src_dir = root / "src"
-    engine_dir = root / "engine"
     visited: set[str] = set()
 
     def visit(rel_path: str, chain: list[str]) -> None:
@@ -215,7 +214,7 @@ def walk_zero_gpu_includes(root: pathlib.Path, entry_rel: str) -> list[str]:
                 continue
             if delim == '"':
                 nxt: pathlib.Path | None = None
-                for cand in (cur_dir / inc, src_dir / inc, engine_dir / inc):
+                for cand in (cur_dir / inc, src_dir / inc):
                     if cand.is_file():
                         nxt = cand
                         break

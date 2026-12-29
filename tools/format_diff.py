@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import fnmatch
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -13,10 +15,16 @@ import sys
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
+def _norm_pathspec(spec: str) -> str:
+    norm = posixpath.normpath(spec.strip())
+    return "" if norm == "." else norm.lstrip("/")
+
+
 def matches_pathspecs(rel_path: str, pathspecs: list[str]) -> bool:
-    """Filter repo-relative paths against git-style directory prefixes and :(exclude) specs."""
+    """Filter repo-relative paths against git-style prefixes, globs, and exclude specs."""
     if not pathspecs:
         return True
+    rel = _norm_pathspec(rel_path)
     includes: list[str] = []
     excludes: list[str] = []
     for raw in pathspecs:
@@ -24,16 +32,18 @@ def matches_pathspecs(rel_path: str, pathspecs: list[str]) -> bool:
         if not spec:
             continue
         if spec.startswith(":(exclude)"):
-            excludes.append(spec[len(":(exclude)") :].strip("/"))
-        elif spec.startswith(":!"):
-            excludes.append(spec[len(":!") :].strip("/"))
+            excludes.append(_norm_pathspec(spec[len(":(exclude)") :]))
+        elif spec.startswith((":!", ":^")):
+            excludes.append(_norm_pathspec(spec[2:]))
         else:
-            includes.append(spec.strip("/"))
+            includes.append(_norm_pathspec(spec))
 
-    def _matches(prefix: str) -> bool:
-        if not prefix or prefix == ".":
+    def _matches(pat: str) -> bool:
+        if not pat:
             return True
-        return rel_path == prefix or rel_path.startswith(prefix + "/")
+        if any(ch in pat for ch in "*?["):
+            return fnmatch.fnmatchcase(rel, pat)
+        return rel == pat or rel.startswith(pat + "/")
 
     if any(_matches(ex) for ex in excludes):
         return False

@@ -147,7 +147,7 @@
     "tests/test_cinder_quantize_gguf.cpp": 1287,
     "tests/test_cinder_quantize_safetensors.cpp": 1472,
     "tests/test_cinder_router.cpp": 6253,
-    "tests/test_cinder_scope_cli.cpp": 1943,
+    "tests/test_cinder_scope_cli.cpp": 1942,
     "tests/test_cinder_toml.cpp": 1891,
     "tests/test_device_pool.cpp": 4070,
     "tests/test_device_runtimes.cpp": 2093,

@@ -7,7 +7,6 @@
  */
 
 #include "cli/cinder_scope.h"
-#include "scope/scope_router.h"
 #include "scope/store/scope_store.h"
 #include "base/json.h"
 #include "scope/store/scope_lens.h"

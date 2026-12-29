@@ -47,8 +47,8 @@ NON_GGUF_ENUM_NAME_RE = re.compile(
     r"^(?:MLX|EXL\d*|FP8|FP4|FITQ|AWQ|GPTQ|PARO(?:QUANT)?)(?:_|$)", re.I
 )
 
-# Explicit allowlist of format-owning basenames directly under engine/ that may
-# reference WeightFormat:: (ADR 0002 Invariant 2).
+# Explicit allowlist of format-owning basenames under src/ that may reference
+# WeightFormat:: (ADR 0002 Invariant 2).
 WEIGHT_FORMAT_ALLOWLIST_PATTERNS = (
     "model_config.h",
     "gguf.h",

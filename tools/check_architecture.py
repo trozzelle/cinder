@@ -296,6 +296,15 @@ def _check_two_level_include(
     errors: list[str],
 ) -> None:
     subsys = src_rel.parts[0]
+    if (
+        subsys == "scope"
+        and len(src_rel.parts) < 3
+        and len(inc_parts) >= 3
+        and inc_parts[1] == "store"
+        and "internal" in inc_parts
+    ):
+        errors.append(f"{rel_repo}: includes private internal header {inc!r}")
+        return
     if len(src_rel.parts) < 3 or len(inc_parts) < 2:
         return
     src_subpkg = src_rel.parts[1]

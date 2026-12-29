@@ -150,7 +150,7 @@ ENGINE_TEST_DEPFLAGS = $(ENGINE_DEPFLAGS) -MF $(TEST_DEP_DIR)/$(@F).d -MT $@
 
 ENGINE_VIDEO_LDFLAGS := -framework AVFoundation -framework CoreMedia -framework CoreVideo
 ENGINE_AUDIO_LDFLAGS := $(ENGINE_VIDEO_LDFLAGS) -framework AudioToolbox -framework Foundation
-# IOPMAssertion idle-sleep prevention (engine/keep_awake.o, src/cli/cinder_power.o): every binary that links either needs these.
+# IOPMAssertion idle-sleep prevention (src/server/keep_awake.cpp, src/cli/cinder_power.cpp): every binary that links either needs these.
 MACOS_IOKIT_LDFLAGS := -framework IOKit -framework CoreFoundation
 # Every link of ENGINE_SERVER_OBJS (which holds keep_awake.o) takes ENGINE_IMAGE_LDFLAGS, so IOKit rides along with it.
 ENGINE_IMAGE_LDFLAGS := -framework ImageIO -framework CoreGraphics $(ENGINE_VIDEO_LDFLAGS) -framework AudioToolbox $(MACOS_IOKIT_LDFLAGS) -lz
