@@ -116,16 +116,18 @@ check-architecture:
 
 test-asan-cpu-bins:
 	@$(CMAKE) --preset asan $(CMAKE_ASAN_ARGS)
-	@MAKEFLAGS= $(CMAKE) --build --preset asan
+	@MAKEFLAGS= $(CMAKE) --build --preset asan --target cinder_asan_cpu_tests
 
-test-asan-metal-bins: test-asan-cpu-bins
+test-asan-metal-bins:
+	@$(CMAKE) --preset asan $(CMAKE_ASAN_ARGS)
+	@MAKEFLAGS= $(CMAKE) --build --preset asan --target cinder_asan_metal_tests
 
 run-asan-cpu-tests: test-asan-cpu-bins
 	@$(CTEST) --preset asan-cpu -j "$(NCPU)" --output-on-failure
 
 test-asan-cpu: check-format-seams check-runtime-seams check-serving-seams check-architecture run-asan-cpu-tests
 
-test-asan: test-asan-cpu
+test-asan: test-asan-cpu test-asan-metal-bins
 	@$(CTEST) --preset asan-metal --output-on-failure
 
 exact-gate:
@@ -165,7 +167,7 @@ coverage:
 	@command -v "$(LLVM_COV)" >/dev/null 2>&1 || { echo "error: llvm-cov not found" >&2; exit 1; }
 	@rm -rf build/cmake-cov
 	@$(CMAKE) --preset coverage $(CMAKE_ASAN_ARGS)
-	@MAKEFLAGS= $(CMAKE) --build --preset coverage
+	@MAKEFLAGS= $(CMAKE) --build --preset coverage --target cinder_asan_cpu_tests
 	@$(CTEST) --preset coverage -j "$(NCPU)" --output-on-failure
 	@"$(LLVM_PROFDATA)" merge -sparse build/cmake-cov/*.profraw -o build/cmake-cov/coverage.profdata
 	@objs=""; first=""; \

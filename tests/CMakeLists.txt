@@ -27,12 +27,16 @@ set_target_properties(test_mock_cuda PROPERTIES PREFIX "" SUFFIX ".dylib")
 target_link_libraries(test_mock_cuda PRIVATE cinder_common_cxx)
 target_include_directories(test_mock_cuda PRIVATE "${CMAKE_SOURCE_DIR}/src")
 
+# Umbrella targets so CPU-only CI/builds do not compile Metal ASan tests or release apps.
+add_custom_target(cinder_asan_cpu_tests)
+add_custom_target(cinder_asan_metal_tests)
+
 # ---------------------------------------------------------------------------
 # CPU / Offline ASan test suite (mirrors ASAN_CPU_TEST_BINS)
 # ---------------------------------------------------------------------------
 cinder_add_test(NAME test_gpu_watchdog SRCS test_gpu_watchdog.cpp LIBS cinder_server LABELS cpu)
 cinder_add_test(NAME test_engine_gguf SRCS test_engine_gguf.cpp LIBS cinder_backend_cpu LABELS cpu)
-cinder_add_test(NAME test_engine_mlx SRCS test_engine_mlx.cpp LIBS cinder_backend_metal cinder_backend_cpu LABELS cpu)
+cinder_add_test(NAME test_engine_mlx SRCS test_engine_mlx.cpp LIBS cinder_backend_cpu LABELS cpu DEFINES CINDER_MLX_TEST_CPU_ONLY=1)
 cinder_add_test(NAME test_engine_fp8 SRCS test_engine_fp8.cpp LIBS cinder_backend_cpu LABELS cpu)
 cinder_add_test(NAME test_engine_fp4 SRCS test_engine_fp4.cpp LIBS cinder_backend_cpu LABELS cpu)
 cinder_add_test(NAME test_engine_compressed_tensors SRCS test_engine_compressed_tensors.cpp LIBS cinder_backend_cpu LABELS cpu)
@@ -123,7 +127,7 @@ cinder_add_test(NAME test_engine_eagle3_hip SRCS test_engine_eagle3_hip.cpp LIBS
 cinder_add_test(NAME test_engine_kv_grow_hip SRCS test_engine_kv_grow_hip.cpp LIBS cinder_runtime LABELS cpu ARGS $<TARGET_FILE:test_mock_hip> $<TARGET_FILE:test_mock_cuda> DEPENDS_TARGETS test_mock_cuda test_mock_hip)
 cinder_add_test(NAME test_engine_moe_cache_hip SRCS test_engine_moe_cache_hip.cpp LIBS cinder_runtime LABELS cpu ARGS $<TARGET_FILE:test_mock_hip> $<TARGET_FILE:test_mock_cuda> DEPENDS_TARGETS test_mock_cuda test_mock_hip)
 cinder_add_test(NAME test_engine_cuda_mock SRCS test_engine_cuda_mock.cpp LIBS cinder_runtime LABELS cpu ARGS $<TARGET_FILE:test_mock_cuda> DEPENDS_TARGETS test_mock_cuda)
-cinder_add_test(NAME test_engine_batch SRCS test_engine_batch.cpp LIBS cinder_runtime LABELS cpu)
+cinder_add_test(NAME test_engine_batch SRCS test_engine_batch.cpp LIBS cinder_runtime LABELS cpu DEFINES CINDER_BATCH_TEST_CPU_ONLY=1)
 cinder_add_test(NAME test_engine_scope SRCS test_engine_scope.cpp LIBS cinder_runtime LABELS cpu)
 cinder_add_test(NAME test_scope_capture SRCS test_scope_capture.cpp LIBS cinder_backend_cpu LABELS cpu)
 cinder_add_test(NAME test_scope_store SRCS test_scope_store.cpp LIBS cinder_scope_store LABELS cpu)
@@ -219,6 +223,7 @@ add_test(
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 set_tests_properties(test_model_session_bootstrap_metal PROPERTIES LABELS "metal")
+add_dependencies(cinder_asan_metal_tests test_model_session_bootstrap test_mock_hip test_mock_hip_nomemset)
 
 # Kernel exactness / performance gate binary (mirrors build/test_engine_kernel_gate)
 cinder_add_test(
