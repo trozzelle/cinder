@@ -31,7 +31,8 @@ int compute_step_lens_rows(ComputeBackend &head_backend, uint32_t d_model, uint3
 	if (d_model == 0u || residual_dim == 0u || vocab_size == 0u)
 		return -EINVAL;
 	if (capture.lens_captured.size() < plan.lens_layers.size() ||
-	    capture.lens_hidden.size() < plan.lens_layers.size() * static_cast<size_t>(residual_dim))
+	    capture.lens_hidden.size() <
+	            plan.lens_layers.size() * static_cast<size_t>(residual_dim))
 		return 0;
 
 	std::vector<uint32_t> captured_layers;
@@ -41,7 +42,8 @@ int compute_step_lens_rows(ComputeBackend &head_backend, uint32_t d_model, uint3
 		if (!capture.lens_captured[i])
 			continue;
 		captured_layers.push_back(plan.lens_layers[i]);
-		const float *src = capture.lens_hidden.data() + i * static_cast<size_t>(residual_dim);
+		const float *src =
+			capture.lens_hidden.data() + i * static_cast<size_t>(residual_dim);
 		packed_res.insert(packed_res.end(), src, src + residual_dim);
 	}
 	const uint32_t n_cap = static_cast<uint32_t>(captured_layers.size());
@@ -93,10 +95,10 @@ int compute_step_lens_rows(ComputeBackend &head_backend, uint32_t d_model, uint3
 			extract_top10_lens_row(captured_layers[i],
 			                       logits.data() + static_cast<size_t>(i) * vocab_size,
 			                       vocab_size, lens_logit[i]);
-			extract_top10_lens_row(
-				captured_layers[i],
-				logits.data() + static_cast<size_t>(n_cap + i) * vocab_size,
-				vocab_size, lens_active[i]);
+			extract_top10_lens_row(captured_layers[i],
+			                       logits.data() +
+			                               static_cast<size_t>(n_cap + i) * vocab_size,
+			                       vocab_size, lens_active[i]);
 		}
 	} else {
 		lens_is_jlens = false;
