@@ -25,13 +25,13 @@
 #include "backend.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
-#include "gguf.h"
+#include "formats/gguf.h"
 #include "hip_graph_cache.h"
 #include "inkling2_synth.h"
-#include "json.h"
+#include "base/json.h"
 #include "mock_hip.h"
-#include "model_store.h"
-#include "scope_types.h"
+#include "formats/model_store.h"
+#include "core/scope_types.h"
 
 #include <algorithm>
 #include <cerrno>

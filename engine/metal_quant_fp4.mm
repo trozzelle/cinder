@@ -11,8 +11,8 @@
 
 #include "metal_quant_fp4.h"
 #include "kernels/metal_params.h"
-#include "log.h"
-#include "quant_fp4.h"
+#include "base/log.h"
+#include "quant/quant_fp4.h"
 
 #include <cerrno>
 #include <cstddef>

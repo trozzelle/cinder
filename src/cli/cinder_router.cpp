@@ -4,12 +4,12 @@
  * Device-aware multi-model HTTP/1.1 + SSE reverse proxy (`cinder serve --router`).
  */
 #include "cli/cinder_router.h"
-#include "http_multipart.h"
+#include "base/http_multipart.h"
 
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_models.h"
-#include "json.h"
-#include "ollama_protocol.h"
+#include "base/json.h"
+#include "base/ollama_protocol.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

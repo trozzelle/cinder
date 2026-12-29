@@ -18,9 +18,9 @@
  */
 
 #include "mock_hip.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 #include "parakeet_backend.h"
-#include "parakeet_config.h"
+#include "core/parakeet_config.h"
 
 #include <algorithm>
 #include <cerrno>

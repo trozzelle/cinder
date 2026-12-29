@@ -18,10 +18,10 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
-#include "json.h"
+#include "base/json.h"
 #include "kv_block_pool.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "scheduler.h"
 
 #include <algorithm>

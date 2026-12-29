@@ -8,10 +8,10 @@
  */
 #include "cli/cinder_router.h"
 #include "cli/cinder_service.h"
-#include "dflash2_model.h"
-#include "http_transport.h"
-#include "json.h"
-#include "log.h"
+#include "formats/dflash2_model.h"
+#include "base/http_transport.h"
+#include "base/json.h"
+#include "base/log.h"
 
 #include <arpa/inet.h>
 #include <algorithm>

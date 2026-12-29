@@ -7,8 +7,8 @@
 #include "scope_lens.h"
 
 #include "backend.h"
-#include "json.h"
-#include "tokenizer.h"
+#include "base/json.h"
+#include "text/tokenizer.h"
 #ifdef __APPLE__
 #ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK

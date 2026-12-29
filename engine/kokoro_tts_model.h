@@ -8,7 +8,7 @@
 #define CINDER_ENGINE_KOKORO_TTS_MODEL_H
 
 #include "kokoro_backend.h"
-#include "kokoro_config.h"
+#include "core/kokoro_config.h"
 #include "kokoro_g2p.h"
 #include "tts_engine.h"
 

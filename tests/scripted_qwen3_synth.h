@@ -7,7 +7,7 @@
 #ifndef CINDER_TESTS_SCRIPTED_QWEN3_SYNTH_H
 #define CINDER_TESTS_SCRIPTED_QWEN3_SYNTH_H
 
-#include "json.h"
+#include "base/json.h"
 
 #include <algorithm>
 #include <cstdint>

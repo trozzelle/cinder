@@ -10,15 +10,15 @@
  *   6. FP8 *_wmma_fp8 absent (sm_86) cleanly falls back to *_wmma_f16 (dense + grouped MoE)
  *   7. Dual-GPU modes with GpuChoice::Cuda cleanly return -ENOTSUP
  */
-#include "artifact_paths.h"
+#include "base/artifact_paths.h"
 #include "backend.h"
-#include "cli_options.h"
-#include "gguf.h"
+#include "fit/cli_options.h"
+#include "formats/gguf.h"
 #include "hip_graph_cache.h"
-#include "json.h"
+#include "base/json.h"
 #include "mini_gguf.h"
 #include "mock_cuda.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 #include "scheduler.h"
 
 #include <algorithm>

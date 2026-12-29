@@ -8,7 +8,7 @@
 #ifndef CINDER_ENGINE_SCOPE_JOBS_H
 #define CINDER_ENGINE_SCOPE_JOBS_H
 
-#include "json.h"
+#include "base/json.h"
 #include "scope_fit.h"
 #include "scope_store.h"
 

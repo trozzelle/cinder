@@ -13,11 +13,11 @@
  *   - mask latency on a synthetic 150k-token vocabulary (optional real tokenizer via
  *     CINDER_GRAMMAR_BENCH_TOKENIZER=<Hugging Face tokenizer directory>)
  */
-#include "grammar.h"
-#include "grammar_utf8.h"
-#include "json.h"
-#include "tokenizer.h"
-#include "tool_call.h"
+#include "text/grammar.h"
+#include "text/grammar_utf8.h"
+#include "base/json.h"
+#include "text/tokenizer.h"
+#include "text/tool_call.h"
 
 #include <algorithm>
 #include <atomic>

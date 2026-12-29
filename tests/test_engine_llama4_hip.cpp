@@ -21,8 +21,8 @@
 #include "backend.h"
 #include "hip_graph_cache.h"
 #include "kv_block_pool.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 
 #include <algorithm>
 #include <cerrno>

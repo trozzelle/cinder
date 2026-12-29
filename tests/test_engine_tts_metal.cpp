@@ -13,14 +13,14 @@
  *   - Full Qwen3TtsEngine synthesis CPU vs Metal parity
  *   - reset_talker_kv() / reset_code_predictor_kv() isolation & invalid input rejections (-EINVAL)
  */
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "qwen3_tts_model.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 #include "tts_backend.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 
 #include <algorithm>
 #include <array>

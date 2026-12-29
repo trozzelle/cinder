@@ -17,12 +17,12 @@
  */
 
 #include "backend.h"
-#include "model_config.h"
+#include "core/model_config.h"
 #include "scheduler.h"
 #include "spec_drafter.h"
-#include "token_constraint.h"
-#include "tokenizer.h"
-#include "weight_materializer.h"
+#include "text/token_constraint.h"
+#include "text/tokenizer.h"
+#include "formats/weight_materializer.h"
 
 #include <cerrno>
 #include <cmath>

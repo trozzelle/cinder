@@ -6,13 +6,13 @@
  */
 
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "json.h"
-#include "model_fit.h"
-#include "model_store.h"
-#include "quant_format.h"
-#include "quant_fp4.h"
-#include "quant_isq.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
+#include "quant/quant_format.h"
+#include "quant/quant_fp4.h"
+#include "fit/quant_isq.h"
 #include "test_fixtures.h"
 
 #include <algorithm>

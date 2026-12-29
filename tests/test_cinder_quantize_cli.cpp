@@ -7,11 +7,11 @@
  */
 
 #include "cli/cinder_quantize.h"
-#include "ggml_dequant.h"
-#include "gguf.h"
-#include "gguf_writer.h"
-#include "json.h"
-#include "model_store.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
+#include "formats/gguf_writer.h"
+#include "base/json.h"
+#include "formats/model_store.h"
 
 #include <cerrno>
 #include <cmath>

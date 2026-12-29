@@ -11,9 +11,9 @@
  * from final_norm_and_lm_head().
  */
 #include "backend.h"
-#include "encoder_model.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "formats/encoder_model.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 
 #include <algorithm>
 #include <cerrno>

@@ -3,10 +3,10 @@
  */
 
 #include "cli/cinder_models.h"
-#include "json.h"
+#include "base/json.h"
 #include "cli/cinder_daemon_check.h"
-#include "engine_options.h"
-#include "model_fit.h"
+#include "core/engine_options.h"
+#include "fit/model_fit.h"
 
 #include <algorithm>
 #include <cctype>

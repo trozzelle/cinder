@@ -23,10 +23,10 @@
 #define CINDER_CLI_DEVICE_POOL_H
 
 #include "cli/cinder_paths.h"
-#include "calibration.h"
+#include "fit/calibration.h"
 #include "cli/cinder_router_config.h"
-#include "log.h"
-#include "model_fit.h"
+#include "base/log.h"
+#include "fit/model_fit.h"
 
 #include <condition_variable>
 #include <cstddef>

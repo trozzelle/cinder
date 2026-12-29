@@ -11,8 +11,8 @@
 
 #include "metal_quant_awq_gptq.h"
 #include "kernels/metal_params.h"
-#include "log.h"
-#include "quant_awq_gptq.h"
+#include "base/log.h"
+#include "quant/quant_awq_gptq.h"
 
 #include <cerrno>
 #include <cstddef>

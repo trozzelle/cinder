@@ -11,18 +11,18 @@
  */
 #include "audio_vlm_backend.h"
 #include "hip_runtime.h"
-#include "json.h"
+#include "base/json.h"
 #include "kokoro_backend.h"
 #include "mini_gguf.h"
 #include "mock_cuda.h"
 #include "mock_hip.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 #include "parakeet_backend.h"
-#include "quant_format.h"
+#include "quant/quant_format.h"
 #include "snac_decoder_backend.h"
 #include "tts_backend.h"
 #include "vision_backend.h"
-#include "weight_materializer.h"
+#include "formats/weight_materializer.h"
 #include "whisper_backend.h"
 
 #include <algorithm>

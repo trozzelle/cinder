@@ -12,7 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "log.h"
+#include "base/log.h"
 #include "metal_runtime.h"
 #include "whisper_backend.h"
 

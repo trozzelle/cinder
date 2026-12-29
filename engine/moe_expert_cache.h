@@ -8,7 +8,7 @@
 #ifndef CINDER_ENGINE_MOE_EXPERT_CACHE_H
 #define CINDER_ENGINE_MOE_EXPERT_CACHE_H
 
-#include "model_config.h"
+#include "core/model_config.h"
 
 #include <cstddef>
 #include <cstdint>

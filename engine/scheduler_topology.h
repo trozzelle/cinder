@@ -10,11 +10,11 @@
 
 #include "backend.h"
 #include "backend_capabilities.h"
-#include "engine_config.h"
-#include "engine_options.h"
+#include "core/engine_config.h"
+#include "core/engine_options.h"
 #include "inkling2_model.h"
-#include "model_config.h"
-#include "scope_types.h"
+#include "core/model_config.h"
+#include "core/scope_types.h"
 
 #include <macrdna/metal.h>
 #include <macrdna/metal_ring.h>

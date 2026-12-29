@@ -11,9 +11,9 @@
  *      and grammar-constrained generation).
  */
 
-#include "cli_options.h"
+#include "fit/cli_options.h"
 #include "mini_gguf.h"
-#include "model_fit.h"
+#include "fit/model_fit.h"
 #include "scheduler.h"
 #include "spec_adaptive.h"
 

@@ -12,7 +12,7 @@
  */
 #include "audio_vlm_backend.h"
 #include "mock_hip.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 
 #include <algorithm>
 #include <cerrno>

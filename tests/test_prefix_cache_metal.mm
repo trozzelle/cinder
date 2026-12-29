@@ -14,8 +14,8 @@
  *      - MetalBackend rejects a CSNP snapshot from CpuRefBackend with -EINVAL.
  */
 #include "backend.h"
-#include "json.h"
-#include "model_store.h"
+#include "base/json.h"
+#include "formats/model_store.h"
 #include "prefix_cache.h"
 
 #include <algorithm>

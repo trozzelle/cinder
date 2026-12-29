@@ -9,9 +9,9 @@
 #ifndef CINDER_ENGINE_QWEN3_TTS_MODEL_H
 #define CINDER_ENGINE_QWEN3_TTS_MODEL_H
 
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 #include "tts_backend.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 #include "tts_engine.h"
 
 #include <cstddef>

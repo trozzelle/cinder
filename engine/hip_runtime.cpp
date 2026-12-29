@@ -5,7 +5,7 @@
  */
 #include "hip_runtime.h"
 
-#include "artifact_paths.h"
+#include "base/artifact_paths.h"
 
 #include <algorithm>
 #include <cerrno>

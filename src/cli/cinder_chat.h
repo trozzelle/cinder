@@ -9,7 +9,7 @@
 #define CINDER_CLI_CHAT_H
 
 #include "cli/cinder_paths.h"
-#include "http_transport.h"
+#include "base/http_transport.h"
 
 #include <chrono>
 #include <csignal>

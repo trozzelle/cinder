@@ -4,10 +4,10 @@
  * Offline unit & ASan/UBSan tests for HeadScreenData and the Cauchy-Schwarz
  * exact vocabulary screening builder + CPU oracle (engine/head_screen.{h,cpp}).
  */
-#include "ggml_dequant.h"
-#include "head_screen.h"
-#include "model_config.h"
-#include "quant_format.h"
+#include "quant/ggml_dequant.h"
+#include "fit/head_screen.h"
+#include "core/model_config.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cerrno>

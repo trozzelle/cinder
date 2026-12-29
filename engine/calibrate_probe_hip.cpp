@@ -17,7 +17,7 @@
 #include "hip_quant_ops.h"
 #include "hip_runtime.h"
 #include "metal_runtime.h"
-#include "quant_format.h"
+#include "quant/quant_format.h"
 
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>

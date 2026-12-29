@@ -4,10 +4,10 @@
  * composition, checkpoint rollback), and compact JSON -0.0 round-trip stability.
  */
 
-#include "grammar.h"
-#include "json.h"
-#include "sampling.h"
-#include "thinking_budget.h"
+#include "text/grammar.h"
+#include "base/json.h"
+#include "text/sampling.h"
+#include "text/thinking_budget.h"
 
 #include <cmath>
 #include <cstdio>

@@ -12,7 +12,7 @@
 #define CINDER_ENGINE_HIP_QUANT_OPS_H
 
 #include "backend.h"
-#include "model_config.h"
+#include "core/model_config.h"
 
 #include <cstdint>
 #include <memory>

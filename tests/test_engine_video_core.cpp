@@ -10,13 +10,13 @@
  *     expand_multimodal_prompt() with <t seconds> wrapper collapse, and 3D MRoPE positions
  *   - CpuVisionBackend batched grid_t=3 vs per-slice grid_t=1 exactness (with DeepStack)
  */
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "tokenizer.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "text/tokenizer.h"
 #include "vision_backend.h"
-#include "vision_config.h"
+#include "core/vision_config.h"
 #include "vision_embed_cache.h"
 #include "vision_image.h"
 #include "vision_preprocess.h"

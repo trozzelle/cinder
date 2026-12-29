@@ -10,7 +10,7 @@
 #define CINDER_ENGINE_PREFIX_DISK_STORE_H
 
 #include "backend.h"
-#include "snapshot_disk_codec.h"
+#include "core/snapshot_disk_codec.h"
 
 #include <array>
 #include <atomic>

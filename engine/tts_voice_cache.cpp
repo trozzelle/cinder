@@ -6,7 +6,7 @@
  */
 #include "tts_voice_cache.h"
 
-#include "tts_config.h"
+#include "core/tts_config.h"
 
 #include <algorithm>
 #include <cerrno>

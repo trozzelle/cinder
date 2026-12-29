@@ -12,11 +12,11 @@
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
 #include "backend_capabilities.h"
-#include "engine_options.h"
+#include "core/engine_options.h"
 #include "kv_block_pool.h"
-#include "lora.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "formats/lora.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 
 #include <algorithm>
 #include <cerrno>

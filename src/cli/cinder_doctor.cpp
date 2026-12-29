@@ -3,7 +3,7 @@
  */
 
 #include "cli/cinder_doctor.h"
-#include "json.h"
+#include "base/json.h"
 
 #include <cerrno>
 #include <cstdio>

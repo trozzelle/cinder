@@ -7,7 +7,7 @@
 #define CINDER_ENGINE_BACKEND_HIP_H
 
 #include "hip_quant_ops.h"
-#include "model_config.h"
+#include "core/model_config.h"
 
 #include <cstdint>
 

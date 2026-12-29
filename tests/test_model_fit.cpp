@@ -9,15 +9,15 @@
  *  - Speculative drafter sizing per device and the shared engine FitRequest builder
  *  - JSON/text formatting
  */
-#include "json.h"
+#include "base/json.h"
 #include "cli/cinder_daemon_check.h"
-#include "cli_options.h"
-#include "dflash2_model.h"
-#include "engine_config.h"
-#include "gguf.h"
-#include "model_fit.h"
-#include "model_memory_geometry.h"
-#include "model_store.h"
+#include "fit/cli_options.h"
+#include "formats/dflash2_model.h"
+#include "core/engine_config.h"
+#include "formats/gguf.h"
+#include "fit/model_fit.h"
+#include "fit/model_memory_geometry.h"
+#include "formats/model_store.h"
 
 #include <cassert>
 #include <cerrno>

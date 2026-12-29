@@ -10,7 +10,7 @@
  */
 
 #include "cli/cinder_launch.h"
-#include "json.h"
+#include "base/json.h"
 
 #include <arpa/inet.h>
 #include <atomic>

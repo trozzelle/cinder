@@ -15,11 +15,11 @@
  */
 
 #include "backend.h"
-#include "ggml_dequant.h"
+#include "quant/ggml_dequant.h"
 #include "mini_gguf.h"
 #include "mock_cuda.h"
 #include "mock_hip.h"
-#include "model_config.h"
+#include "core/model_config.h"
 
 #include <cerrno>
 #include <cstdint>

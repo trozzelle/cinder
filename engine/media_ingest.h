@@ -8,13 +8,13 @@
 #ifndef CINDER_ENGINE_MEDIA_INGEST_H
 #define CINDER_ENGINE_MEDIA_INGEST_H
 
-#include "audio_config.h"
+#include "core/audio_config.h"
 #include "audio_decode.h"
-#include "audio_vlm_config.h"
-#include "engine_options.h"
-#include "json.h"
-#include "tokenizer.h"
-#include "vision_config.h"
+#include "core/audio_vlm_config.h"
+#include "core/engine_options.h"
+#include "base/json.h"
+#include "text/tokenizer.h"
+#include "core/vision_config.h"
 #include "vision_image.h"
 #include "vision_preprocess.h"
 #include "vision_video.h"

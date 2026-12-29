@@ -1,6 +1,6 @@
-#include "json.h"
+#include "base/json.h"
 #include "scope_live.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 
 #include <atomic>
 #include <cassert>

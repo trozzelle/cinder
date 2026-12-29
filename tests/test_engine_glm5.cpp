@@ -12,14 +12,14 @@
  *     independent double-precision textbook model.
  */
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "glm5_model.h"
-#include "json.h"
-#include "mla_model.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "model_weight_manifest.h"
-#include "safetensors_hf.h"
+#include "quant/ggml_dequant.h"
+#include "core/glm5_model.h"
+#include "base/json.h"
+#include "core/mla_model.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "formats/model_weight_manifest.h"
+#include "formats/safetensors_hf.h"
 #include "scheduler.h"
 
 #include <algorithm>

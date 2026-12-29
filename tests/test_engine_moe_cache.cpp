@@ -9,15 +9,15 @@
  *     GPT-OSS clamped SwiGLU + biases + moe_scale_input, GeGluTanh, and ISQ formats
  */
 
-#include "ggml_dequant.h"
-#include "gguf.h"
-#include "mla_model.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
+#include "core/mla_model.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "moe_cold_cpu.h"
 #include "moe_expert_cache.h"
-#include "quant_format.h"
-#include "quant_isq.h"
+#include "quant/quant_format.h"
+#include "fit/quant_isq.h"
 #include "mini_gguf.h"
 
 #include <cmath>

@@ -9,10 +9,10 @@
  */
 #include "snac_decoder_backend.h"
 
-#include "ggml_dequant.h"
-#include "hf_config.h"
-#include "json.h"
-#include "safetensors_hf.h"
+#include "quant/ggml_dequant.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "formats/safetensors_hf.h"
 
 #include <algorithm>
 #include <cerrno>

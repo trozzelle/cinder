@@ -18,17 +18,17 @@
 #ifndef CINDER_ENGINE_SERVER_H
 #define CINDER_ENGINE_SERVER_H
 
-#include "gpu_watchdog.h"
-#include "grammar.h"
-#include "http_transport.h"
-#include "keep_awake.h"
-#include "log.h"
-#include "net_socket.h"
+#include "base/gpu_watchdog.h"
+#include "text/grammar.h"
+#include "base/http_transport.h"
+#include "base/keep_awake.h"
+#include "base/log.h"
+#include "base/net_socket.h"
 #include "responses_store.h"
 #include "scheduler.h"
 #include "server_output_router.h"
 #include "server_work_queue.h"
-#include "thinking_budget.h"
+#include "text/thinking_budget.h"
 
 #include <atomic>
 #include <chrono>

@@ -10,10 +10,10 @@
 #ifndef CINDER_ENGINE_SERVER_OUTPUT_ROUTER_H
 #define CINDER_ENGINE_SERVER_OUTPUT_ROUTER_H
 
-#include "reasoning_parser.h"
+#include "text/reasoning_parser.h"
 #include "server_openai.h"
-#include "tokenizer.h"
-#include "tool_call.h"
+#include "text/tokenizer.h"
+#include "text/tool_call.h"
 
 #include <cstddef>
 #include <cstdint>

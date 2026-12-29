@@ -7,8 +7,8 @@
 #ifndef CINDER_ENGINE_RESPONSES_STORE_H
 #define CINDER_ENGINE_RESPONSES_STORE_H
 
-#include "json.h"
-#include "tokenizer.h"
+#include "base/json.h"
+#include "text/tokenizer.h"
 
 #include <cstddef>
 #include <cstdint>

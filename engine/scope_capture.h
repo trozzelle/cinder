@@ -7,8 +7,8 @@
 #ifndef CINDER_ENGINE_SCOPE_CAPTURE_H
 #define CINDER_ENGINE_SCOPE_CAPTURE_H
 
-#include "model_config.h"
-#include "scope_types.h"
+#include "core/model_config.h"
+#include "core/scope_types.h"
 
 #include <cstdint>
 

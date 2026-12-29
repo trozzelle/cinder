@@ -8,12 +8,12 @@
 #ifndef CINDER_ENGINE_MODEL_SESSION_BOOTSTRAP_H
 #define CINDER_ENGINE_MODEL_SESSION_BOOTSTRAP_H
 
-#include "engine_options.h"
+#include "core/engine_options.h"
 #include "hip_runtime.h"
 #include "kokoro_backend.h"
-#include "model_config.h"
-#include "model_fit.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
 #include "parakeet_backend.h"
 #include "snac_decoder_backend.h"
 #include "stt_engine.h"

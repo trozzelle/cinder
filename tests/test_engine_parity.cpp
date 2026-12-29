@@ -23,14 +23,14 @@
  */
 
 #include "backend.h"
-#include "cli_options.h"
-#include "ggml_dequant.h"
-#include "gguf.h"
-#include "grammar.h"
-#include "json.h"
-#include "model_config.h"
+#include "fit/cli_options.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
+#include "text/grammar.h"
+#include "base/json.h"
+#include "core/model_config.h"
 #include "scheduler.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <cerrno>

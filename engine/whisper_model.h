@@ -9,9 +9,9 @@
 #ifndef CINDER_ENGINE_WHISPER_MODEL_H
 #define CINDER_ENGINE_WHISPER_MODEL_H
 
-#include "audio_config.h"
+#include "core/audio_config.h"
 #include "stt_engine.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 #include "whisper_backend.h"
 
 #include <cstdint>

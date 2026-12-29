@@ -7,8 +7,8 @@
 #ifndef CINDER_ENGINE_KOKORO_BACKEND_H
 #define CINDER_ENGINE_KOKORO_BACKEND_H
 
-#include "kokoro_config.h"
-#include "model_store.h"
+#include "core/kokoro_config.h"
+#include "formats/model_store.h"
 #include "tts_backend.h"
 
 #include <cstddef>

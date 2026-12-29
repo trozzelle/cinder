@@ -16,11 +16,11 @@
 
 #include "backend.h"
 #include "cli/cinder_quantize_safetensors.h"
-#include "ggml_dequant.h"
-#include "json.h"
-#include "model_store.h"
-#include "quant_encode.h"
-#include "safetensors_hf.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "formats/model_store.h"
+#include "quant/quant_encode.h"
+#include "formats/safetensors_hf.h"
 
 #include <algorithm>
 #include <cerrno>

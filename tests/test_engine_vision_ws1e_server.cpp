@@ -9,13 +9,13 @@
  *   4. DualGpuEngine Gemma 4 PrefixCache + VRAM CoW span-boundary snapping & reuse
  *   5. CinderServer HTTP E2E (/v1/status, /v1/chat/completions, /v1/responses) for Gemma 4 & Llama 4
  */
-#include "json.h"
-#include "model_fit.h"
-#include "model_store.h"
+#include "base/json.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
 #include "scheduler.h"
 #include "server.h"
-#include "tokenizer.h"
-#include "vision_config.h"
+#include "text/tokenizer.h"
+#include "core/vision_config.h"
 #include "vision_image.h"
 #include "vision_preprocess.h"
 

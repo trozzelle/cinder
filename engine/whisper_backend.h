@@ -8,8 +8,8 @@
 #ifndef CINDER_ENGINE_WHISPER_BACKEND_H
 #define CINDER_ENGINE_WHISPER_BACKEND_H
 
-#include "audio_config.h"
-#include "model_store.h"
+#include "core/audio_config.h"
+#include "formats/model_store.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -10,8 +10,8 @@
  * command line, or a built-in deterministic corpus when none are given.
  */
 
-#include "jinja.h"
-#include "tokenizer.h"
+#include "text/jinja.h"
+#include "text/tokenizer.h"
 
 #include <cstddef>
 #include <cstdint>

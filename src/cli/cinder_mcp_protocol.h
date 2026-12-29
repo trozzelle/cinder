@@ -7,7 +7,7 @@
 #ifndef CINDER_CLI_MCP_PROTOCOL_H
 #define CINDER_CLI_MCP_PROTOCOL_H
 
-#include "json.h"
+#include "base/json.h"
 
 #include <csignal>
 #include <cstddef>

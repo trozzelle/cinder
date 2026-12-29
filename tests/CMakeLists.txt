@@ -1,10 +1,10 @@
 # CMake test and fuzz target definitions (Phase 0 flat-tree parity with Makefile).
 
 if(CINDER_ENABLE_FUZZ)
-  cinder_add_fuzz_target(NAME fuzz_json SRCS fuzz/fuzz_json.cpp ../engine/json.cpp)
+  cinder_add_fuzz_target(NAME fuzz_json SRCS fuzz/fuzz_json.cpp ../src/base/json.cpp)
   cinder_add_fuzz_target(NAME fuzz_toml SRCS fuzz/fuzz_toml.cpp ../src/cli/cinder_toml.cpp)
-  cinder_add_fuzz_target(NAME fuzz_jinja SRCS fuzz/fuzz_jinja.cpp ../engine/jinja.cpp ../engine/json.cpp)
-  cinder_add_fuzz_target(NAME fuzz_grammar SRCS fuzz/fuzz_grammar.cpp ../engine/grammar.cpp ../engine/json.cpp)
+  cinder_add_fuzz_target(NAME fuzz_jinja SRCS fuzz/fuzz_jinja.cpp ../src/text/jinja.cpp ../src/base/json.cpp)
+  cinder_add_fuzz_target(NAME fuzz_grammar SRCS fuzz/fuzz_grammar.cpp ../src/text/grammar.cpp ../src/base/json.cpp)
   return()
 endif()
 

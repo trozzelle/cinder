@@ -9,9 +9,9 @@
  * Without libFuzzer, -DCINDER_FUZZ_STANDALONE adds a main() that replays the files named on the
  * command line, or a built-in deterministic corpus when none are given.
  */
-#include "grammar.h"
-#include "json.h"
-#include "tokenizer.h"
+#include "text/grammar.h"
+#include "base/json.h"
+#include "text/tokenizer.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -23,9 +23,9 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "glm5_model.h"
-#include "json.h"
+#include "quant/ggml_dequant.h"
+#include "core/glm5_model.h"
+#include "base/json.h"
 #ifndef CINDER_LIVE_HIP_TEST
 #include "kernels/metal_params.h"
 #endif
@@ -33,9 +33,9 @@
 #ifndef CINDER_LIVE_HIP_TEST
 #include "metal_ops_embedded.inc"
 #endif
-#include "mla_model.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/mla_model.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "scheduler.h"
 
 #include <algorithm>

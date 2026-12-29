@@ -9,14 +9,14 @@
  * CpuRefBackend prefill + decode parity against equivalent F32 models.
  */
 #include "backend.h"
-#include "fp4_safetensors.h"
-#include "ggml_dequant.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "quant_format.h"
-#include "quant_fp4.h"
-#include "safetensors_hf.h"
+#include "formats/fp4_safetensors.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "quant/quant_format.h"
+#include "quant/quant_fp4.h"
+#include "formats/safetensors_hf.h"
 #include "test_fixtures.h"
 
 #include <algorithm>

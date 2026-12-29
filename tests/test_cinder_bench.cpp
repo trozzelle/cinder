@@ -8,7 +8,7 @@
  */
 
 #include "cli/cinder_bench.h"
-#include "json.h"
+#include "base/json.h"
 #include "test_fixtures.h"
 
 #include <cassert>

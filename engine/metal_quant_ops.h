@@ -14,7 +14,7 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
-#include "model_config.h"
+#include "core/model_config.h"
 
 #include <cstddef>
 #include <cstdint>

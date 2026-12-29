@@ -7,7 +7,7 @@
 #ifndef CINDER_CLI_CINDER_QUANTIZE_GGUF_H
 #define CINDER_CLI_CINDER_QUANTIZE_GGUF_H
 
-#include "model_config.h"
+#include "core/model_config.h"
 
 #include <cstddef>
 #include <cstdint>

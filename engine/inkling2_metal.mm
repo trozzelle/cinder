@@ -22,16 +22,16 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
-#include "ggml_dequant.h"
+#include "quant/ggml_dequant.h"
 #include "inkling2_model.h"
 #include "kernels/metal_params.h"
-#include "log.h"
+#include "base/log.h"
 #include "metal_quant_ops.h"
 #include "metal_runtime.h"
-#include "moe_grouping.h"
-#include "quant_format.h"
+#include "core/moe_grouping.h"
+#include "quant/quant_format.h"
 #include "scope_capture.h"
-#include "scope_types.h"
+#include "core/scope_types.h"
 
 #include <algorithm>
 #include <cerrno>

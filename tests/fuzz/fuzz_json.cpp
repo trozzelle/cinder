@@ -11,7 +11,7 @@
  * command line, or a built-in deterministic corpus when none are given.
  */
 
-#include "json.h"
+#include "base/json.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -4,9 +4,9 @@
 
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
-#include "engine_config.h"
-#include "engine_options.h"
-#include "json.h"
+#include "core/engine_config.h"
+#include "core/engine_options.h"
+#include "base/json.h"
 
 #include <cerrno>
 #include <chrono>

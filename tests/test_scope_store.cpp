@@ -9,7 +9,7 @@
  *   - Accelerate dsyevr_ spectral 2D expert grid computation and persistence across reopen
  *   - Read-only ~/.metalscope/ J-lens + concept importer with shape validation
  */
-#include "json.h"
+#include "base/json.h"
 #include "scope_lens.h"
 #include "scope_store.h"
 

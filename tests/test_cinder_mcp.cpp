@@ -10,8 +10,8 @@
 #include "cli/cinder_mcp_protocol.h"
 #include "cli/cinder_speak.h"
 #include "cli/cinder_transcribe.h"
-#include "gguf.h"
-#include "json.h"
+#include "formats/gguf.h"
+#include "base/json.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

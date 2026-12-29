@@ -20,13 +20,13 @@
 #import <mach-o/dyld.h>
 
 #include "backend.h"
-#include "fp8_safetensors.h"
-#include "ggml_dequant.h"
-#include "json.h"
+#include "formats/fp8_safetensors.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
 #include "metal_quant_ops.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "quant_format.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "quant/quant_format.h"
 #include "metal_ops_embedded.inc"
 
 #include <algorithm>

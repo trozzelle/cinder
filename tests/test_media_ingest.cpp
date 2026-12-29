@@ -8,7 +8,7 @@
  *   - OpenAI input_audio decoding & format validation
  */
 #include "media_ingest.h"
-#include "json.h"
+#include "base/json.h"
 
 #include <cerrno>
 #include <cmath>

@@ -13,16 +13,16 @@
  */
 
 #include "backend.h"
-#include "eagle3_model.h"
-#include "ggml_dequant.h"
+#include "formats/eagle3_model.h"
+#include "quant/ggml_dequant.h"
 #include "hip_quant_ops.h"
 #include "hip_runtime.h"
-#include "lora.h"
+#include "formats/lora.h"
 #include "mini_gguf.h"
 #include "mock_cuda.h"
 #include "mock_hip.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "sidecar_hip.h"
 #include "spec_drafter.h"
 

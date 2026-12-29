@@ -10,13 +10,13 @@
  *   - cinder speak CLI parsing (--ref-audio, --ref-text, --x-vector-only), JSON & multipart
  *     request builders
  */
-#include "audio_encode_pcm.h"
+#include "base/audio_encode_pcm.h"
 #include "cli/cinder_speak.h"
-#include "json.h"
-#include "model_fit.h"
-#include "model_store.h"
+#include "base/json.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
 #include "server.h"
-#include "tts_config.h"
+#include "core/tts_config.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

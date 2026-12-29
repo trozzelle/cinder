@@ -10,8 +10,8 @@
 #define CINDER_CLI_OLLAMA_STORE_H
 
 #include "cli/cinder_router_config.h"
-#include "json.h"
-#include "ollama_protocol.h"
+#include "base/json.h"
+#include "base/ollama_protocol.h"
 
 #include <map>
 #include <mutex>

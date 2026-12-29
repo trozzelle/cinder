@@ -8,10 +8,10 @@
 #ifndef CINDER_ENGINE_ORPHEUS_TTS_MODEL_H
 #define CINDER_ENGINE_ORPHEUS_TTS_MODEL_H
 
-#include "orpheus_config.h"
+#include "core/orpheus_config.h"
 #include "scheduler.h"
 #include "snac_decoder_backend.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 #include "tts_engine.h"
 
 #include <atomic>

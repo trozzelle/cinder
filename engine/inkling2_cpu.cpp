@@ -21,12 +21,12 @@
  */
 
 #include "backend.h"
-#include "cpu_parallel.h"
-#include "ggml_dequant.h"
+#include "base/cpu_parallel.h"
+#include "quant/ggml_dequant.h"
 #include "inkling2_model.h"
 #include "scope_capture.h"
-#include "scope_types.h"
-#include "quant_format.h"
+#include "core/scope_types.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cerrno>

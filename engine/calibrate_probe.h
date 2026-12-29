@@ -7,7 +7,7 @@
 #ifndef CINDER_ENGINE_CALIBRATE_PROBE_H
 #define CINDER_ENGINE_CALIBRATE_PROBE_H
 
-#include "calibration.h"
+#include "fit/calibration.h"
 #include "scheduler.h"
 
 #include <string>

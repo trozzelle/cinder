@@ -6,10 +6,10 @@
  */
 #include "scope_live.h"
 
-#include "http_transport.h"
-#include "json.h"
+#include "base/http_transport.h"
+#include "base/json.h"
 #include "scope_lens.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 
 #include <chrono>
 #include <utility>

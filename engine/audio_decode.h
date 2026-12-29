@@ -8,7 +8,7 @@
 #ifndef CINDER_ENGINE_AUDIO_DECODE_H
 #define CINDER_ENGINE_AUDIO_DECODE_H
 
-#include "audio_config.h"
+#include "core/audio_config.h"
 
 #include <cstddef>
 #include <cstdint>

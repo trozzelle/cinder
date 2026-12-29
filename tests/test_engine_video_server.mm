@@ -14,12 +14,12 @@
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router.h"
 #include "cli/cinder_router_config.h"
-#include "cli_options.h"
-#include "json.h"
+#include "fit/cli_options.h"
+#include "base/json.h"
 #include "scheduler.h"
 #include "scripted_qwen3_synth.h"
 #include "server.h"
-#include "vision_config.h"
+#include "core/vision_config.h"
 #include "vision_video.h"
 
 #import <AVFoundation/AVFoundation.h>

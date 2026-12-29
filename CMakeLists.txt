@@ -33,27 +33,71 @@ function(_cinder_stage_exe target)
   endif()
 endfunction()
 
-# L0–L3 zero-GPU store/fit library (mirrors ENGINE_STORE_NAMES + shared zero-GPU utilities)
-add_library(cinder_store STATIC
-  engine/json.cpp engine/log.cpp engine/net_socket.cpp engine/http_transport.cpp
-  engine/engine_options.cpp engine/gguf.cpp engine/gguf_writer.cpp engine/ggml_dequant.cpp
-  engine/quant_format.cpp engine/quant_exl3.cpp engine/quant_fp4.cpp engine/quant_fitq.cpp
-  engine/quant_awq_gptq.cpp engine/quant_encode.cpp engine/quant_isq.cpp engine/lora.cpp
-  engine/hf_config.cpp engine/fitq_store.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp
-  engine/fp8_safetensors.cpp engine/fp4_safetensors.cpp engine/exl3_safetensors.cpp
-  engine/compressed_tensors_safetensors.cpp engine/awq_gptq_safetensors.cpp engine/model_store.cpp
-  engine/weight_materializer.cpp engine/mla_model.cpp engine/rope_math.cpp engine/glm5_model.cpp
-  engine/dflash2_model.cpp engine/eagle3_model.cpp engine/encoder_model.cpp engine/encoder_tokenizer.cpp engine/jinja.cpp
-  engine/tokenizer.cpp engine/head_screen.cpp engine/calibration.cpp engine/model_memory_geometry.cpp
-  engine/model_fit.cpp engine/vision_preprocess.cpp engine/audio_mel.cpp
-  engine/http_multipart.cpp engine/ollama_protocol.cpp
-  engine/keep_awake.cpp engine/audio_encode_pcm.cpp
+# ---------------------------------------------------------------------------
+# L0–L3 Zero-GPU Layered Static Libraries (ADR 0006: -Isrc ONLY, zero GPU/engine)
+# ---------------------------------------------------------------------------
+
+# L0: src/base
+add_library(cinder_base STATIC
+  src/base/audio_encode_pcm.cpp src/base/gpu_watchdog.cpp src/base/http_multipart.cpp
+  src/base/http_transport.cpp src/base/json.cpp src/base/keep_awake.cpp
+  src/base/log.cpp src/base/net_socket.cpp src/base/ollama_protocol.cpp
 )
-target_include_directories(cinder_store PUBLIC "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/engine")
-target_link_libraries(cinder_store PUBLIC cinder_common_cxx Threads::Threads)
+target_include_directories(cinder_base PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(cinder_base PUBLIC cinder_common_cxx Threads::Threads)
 if(APPLE)
-  target_link_libraries(cinder_store PUBLIC "-framework IOKit" "-framework CoreFoundation")
+  target_link_libraries(cinder_base PUBLIC "-framework IOKit" "-framework CoreFoundation")
 endif()
+
+# L1: src/core
+add_library(cinder_core STATIC
+  src/core/engine_options.cpp src/core/glm5_model.cpp src/core/mla_model.cpp
+  src/core/rope_math.cpp src/core/snapshot_disk_codec.cpp
+)
+target_link_libraries(cinder_core PUBLIC cinder_base)
+
+# L2Q: src/quant
+add_library(cinder_quant STATIC
+  src/quant/ggml_dequant.cpp src/quant/quant_awq_gptq.cpp src/quant/quant_encode.cpp
+  src/quant/quant_exl3.cpp src/quant/quant_fitq.cpp src/quant/quant_format.cpp
+  src/quant/quant_fp4.cpp
+)
+target_link_libraries(cinder_quant PUBLIC cinder_core)
+
+# L2F: src/formats
+add_library(cinder_formats STATIC
+  src/formats/awq_gptq_safetensors.cpp src/formats/compressed_tensors_safetensors.cpp
+  src/formats/dflash2_model.cpp src/formats/eagle3_model.cpp src/formats/encoder_model.cpp
+  src/formats/exl3_safetensors.cpp src/formats/fitq_store.cpp src/formats/fp4_safetensors.cpp
+  src/formats/fp8_safetensors.cpp src/formats/gguf.cpp src/formats/gguf_writer.cpp
+  src/formats/hf_config.cpp src/formats/lora.cpp src/formats/mlx_safetensors.cpp
+  src/formats/model_store.cpp src/formats/model_weight_manifest.cpp
+  src/formats/safetensors_hf.cpp src/formats/weight_materializer.cpp
+)
+target_link_libraries(cinder_formats PUBLIC cinder_quant)
+
+# L2T: src/text
+add_library(cinder_text STATIC
+  src/text/encoder_tokenizer.cpp src/text/grammar.cpp src/text/grammar_gbnf.cpp
+  src/text/jinja.cpp src/text/prediction_cursor.cpp src/text/sampling.cpp
+  src/text/thinking_budget.cpp src/text/tokenizer.cpp src/text/tool_call.cpp
+  src/text/tool_call_grammar.cpp
+)
+target_link_libraries(cinder_text PUBLIC cinder_formats)
+
+# L3: src/fit
+add_library(cinder_fit STATIC
+  src/fit/calibration.cpp src/fit/head_screen.cpp src/fit/model_fit.cpp
+  src/fit/model_memory_geometry.cpp src/fit/quant_isq.cpp
+)
+target_link_libraries(cinder_fit PUBLIC cinder_text)
+
+# Transitional umbrella bridging L3 fit + remaining Phase 2 engine/{vision_preprocess,audio_mel}
+add_library(cinder_store STATIC
+  engine/vision_preprocess.cpp engine/audio_mel.cpp
+)
+target_include_directories(cinder_store PUBLIC "${CMAKE_SOURCE_DIR}/engine")
+target_link_libraries(cinder_store PUBLIC cinder_fit)
 
 # Shared Scope storage/lens/steering slice (SQLite-backed; shared by CLI, infer, serve)
 add_library(cinder_scope_base STATIC
@@ -66,11 +110,11 @@ if(APPLE)
   target_link_libraries(cinder_scope_base PUBLIC "-framework Accelerate")
 endif()
 
-# CPU execution layer (mirrors ENGINE_CPU_EXTRA_NAMES)
+# CPU execution layer (mirrors ENGINE_CPU_EXTRA_NAMES minus L1/L2F modules now in cinder_core/cinder_formats)
 add_library(cinder_cpu STATIC
   engine/kv_block_pool.cpp engine/moe_expert_cache.cpp engine/moe_cold_cpu.cpp
-  engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/scope_capture.cpp
-  engine/snapshot_disk_codec.cpp engine/backend_cpu.cpp engine/inkling2_model.cpp
+  engine/backend_state_coordinator.cpp engine/scope_capture.cpp
+  engine/backend_cpu.cpp engine/inkling2_model.cpp
   engine/inkling2_cpu.cpp engine/draft_hybrid.cpp engine/spec_adaptive.cpp
 )
 target_link_libraries(cinder_cpu PUBLIC cinder_store macrdna::metal)
@@ -115,15 +159,13 @@ if(APPLE)
   )
 endif()
 
-# Full runtime + HIP backend + scheduler (mirrors ENGINE_FULL_EXTRA_NAMES)
+# Full runtime + HIP backend + scheduler (mirrors ENGINE_FULL_EXTRA_NAMES minus L2T modules now in cinder_text)
 add_library(cinder_full STATIC
   engine/prefix_disk_store.cpp engine/prefix_cache.cpp engine/kv_swap_store.cpp
-  engine/grammar.cpp engine/grammar_gbnf.cpp engine/prediction_cursor.cpp
-  engine/tool_call.cpp engine/tool_call_grammar.cpp engine/hip_runtime.cpp
+  engine/hip_runtime.cpp
   engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/hip_quant_fp4.cpp
   engine/hip_quant_fitq.cpp engine/hip_quant_awq_gptq.cpp engine/hip_graph_cache.cpp
   engine/sidecar_hip.cpp engine/backend_hip.cpp engine/inkling2_hip.cpp
-  engine/sampling.cpp engine/thinking_budget.cpp
   engine/spec_drafter.cpp engine/scheduler.cpp engine/scheduler_topology.cpp
   engine/scheduler_exec.cpp engine/model_session_bootstrap.cpp
   engine/calibrate_probe.cpp engine/calibrate_probe_hip.cpp
@@ -137,7 +179,6 @@ add_library(cinder_server STATIC
   engine/scope_jobs.cpp engine/scope_router.cpp engine/scope_server.cpp
   engine/server_openai.cpp engine/server_audio.cpp engine/server_anthropic.cpp
   engine/server_ollama.cpp engine/responses_store.cpp engine/server_responses.cpp
-  engine/gpu_watchdog.cpp
 )
 set_source_files_properties(engine/server_ollama.cpp PROPERTIES
   COMPILE_DEFINITIONS "CINDER_VERSION_STRING=\"${CINDER_VERSION}\";CINDER_BUILD_ID=\"${CINDER_BUILD_ID}\""
@@ -165,7 +206,7 @@ if(APPLE)
 endif()
 
 # Executables
-add_executable(cinder src/cli/cinder_main.cpp)
+add_executable(cinder apps/cinder/cinder_main.cpp)
 target_link_libraries(cinder PRIVATE cinder_cli)
 if(APPLE)
   target_link_options(cinder PRIVATE "-Wl,-headerpad_max_install_names")

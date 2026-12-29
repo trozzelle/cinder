@@ -12,11 +12,11 @@
  *   - reset_decoder_kv() preserves cross-attention K/V and yields deterministic replay
  *   - Invalid input and bounds checks (-EINVAL)
  */
-#include "audio_config.h"
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/audio_config.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "whisper_backend.h"
 
 #include <algorithm>

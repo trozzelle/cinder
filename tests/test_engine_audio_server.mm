@@ -13,15 +13,15 @@
  *     child argv forwarding, and live multipart/form-data JSON + SSE proxy forwarding
  *   - cinder transcribe CLI argument parsing & binary-safe multipart request builder
  */
-#include "audio_config.h"
+#include "core/audio_config.h"
 #include "audio_decode.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router.h"
 #include "cli/cinder_router_config.h"
 #include "cli/cinder_transcribe.h"
-#include "http_multipart.h"
-#include "json.h"
-#include "model_fit.h"
+#include "base/http_multipart.h"
+#include "base/json.h"
+#include "fit/model_fit.h"
 #include "scripted_qwen3_synth.h"
 #include "server.h"
 

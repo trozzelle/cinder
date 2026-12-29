@@ -6,11 +6,11 @@
 #include "cli/cinder_http_client.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_power.h"
-#include "engine_options.h"
-#include "json.h"
-#include "model_store.h"
-#include "net_socket.h"
-#include "tokenizer.h"
+#include "core/engine_options.h"
+#include "base/json.h"
+#include "formats/model_store.h"
+#include "base/net_socket.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <cctype>

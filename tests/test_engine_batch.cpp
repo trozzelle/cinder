@@ -11,12 +11,12 @@
  *     validation, and ComputeBackend base-class defaults.
  */
 #include "backend.h"
-#include "cli_options.h"
-#include "ggml_dequant.h"
-#include "gguf.h"
+#include "fit/cli_options.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
 #include "mini_gguf.h"
-#include "model_config.h"
-#include "sampling.h"
+#include "core/model_config.h"
+#include "text/sampling.h"
 #include "scheduler.h"
 
 #include <algorithm>

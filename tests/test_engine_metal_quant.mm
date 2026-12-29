@@ -16,16 +16,16 @@
 #import <Metal/Metal.h>
 #import <mach-o/dyld.h>
 
-#include "ggml_dequant.h"
+#include "quant/ggml_dequant.h"
 #include "kernels/metal_params.h"
 #include "metal_quant_ops.h"
-#include "model_config.h"
-#include "moe_grouping.h"
-#include "quant_awq_gptq.h"
-#include "quant_exl3.h"
-#include "quant_format.h"
-#include "quant_fp4.h"
-#include "quant_fitq.h"
+#include "core/model_config.h"
+#include "core/moe_grouping.h"
+#include "quant/quant_awq_gptq.h"
+#include "quant/quant_exl3.h"
+#include "quant/quant_format.h"
+#include "quant/quant_fp4.h"
+#include "quant/quant_fitq.h"
 
 #include <algorithm>
 #include <cerrno>

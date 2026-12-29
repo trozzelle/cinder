@@ -13,7 +13,7 @@
 #ifndef CINDER_ENGINE_KV_BLOCK_POOL_H
 #define CINDER_ENGINE_KV_BLOCK_POOL_H
 
-#include "kv_types.h"
+#include "core/kv_types.h"
 
 #include <algorithm>
 #include <array>

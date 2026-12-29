@@ -9,7 +9,7 @@
  *   - Non-finite / empty PCM rejection and unload() memory accounting
  */
 #include "audio_vlm_backend.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 
 #include <algorithm>
 #include <cmath>

@@ -13,10 +13,10 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
-#include "calibration.h"
-#include "engine_options.h"
-#include "json.h"
-#include "quant_isq.h"
+#include "fit/calibration.h"
+#include "core/engine_options.h"
+#include "base/json.h"
+#include "fit/quant_isq.h"
 
 #include <algorithm>
 #include <cctype>

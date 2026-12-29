@@ -8,7 +8,7 @@
 
 #include "cli/cinder_paths.h"
 #include "cli/cinder_service.h"
-#include "log.h"
+#include "base/log.h"
 
 #include <arpa/inet.h>
 #include <atomic>

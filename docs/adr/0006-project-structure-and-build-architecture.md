@@ -16,10 +16,10 @@ This ADR defines the binding target repository layout, acyclic static-library de
 
 ### 1. Layered Acyclic Static-Library DAG (`src/` + `kernels/` + `apps/` + `tui/`)
 Every top-level directory under `src/` maps to a CMake `STATIC` library (or sibling backend/modality family) arranged in a strictly acyclic layer hierarchy:
-- **L0 `src/base/` (`cinder_base`):** Zero-GPU utilities, JSON, logging, sockets, HTTP transport/multipart, artifact paths, RoPE math, Ollama protocol helpers, power/watchdog helpers (`if(APPLE)`-guarded IOKit).
-- **L1 `src/core/` (`cinder_core`):** Pure model/engine/modality/KV/scope configuration types, option schema, LoRA descriptors, snapshot disk codec, model-family metadata descriptors.
-- **L2 `src/quant/` (`cinder_quant`), `src/formats/` (`cinder_formats`), `src/text/` (`cinder_text`):** Zero-GPU CPU dequantization/ISQ (ADR 0002), GGUF/Safetensors/HF config/ModelStore loaders (ADR 0002), tokenizer/Jinja/grammar/tool-call/sampling. Dependency order: `core -> quant -> formats -> text`.
-- **L3 `src/fit/` (`cinder_fit`):** Zero-GPU memory geometry, placement planner, calibration math, CLI option binding (ADR 0004/0005).
+- **L0 `src/base/` (`cinder_base`):** Zero-GPU utilities, JSON, logging, sockets, HTTP transport/multipart, artifact paths, pure PCM/WAV codec (`audio_encode_pcm`), Ollama protocol helpers, power/watchdog helpers (`if(APPLE)`-guarded IOKit).
+- **L1 `src/core/` (`cinder_core`):** Pure model/engine/modality/KV/spec/ISQ/LoRA/calibration/scope configuration types, option schema, RoPE math, snapshot disk codec, model-family metadata descriptors.
+- **L2 `src/quant/` (`cinder_quant`), `src/formats/` (`cinder_formats`), `src/text/` (`cinder_text`):** Zero-GPU CPU dequantization/encoders (ADR 0002), GGUF/Safetensors/HF config/FITQ/LoRA/encoder-model/ModelStore loaders (ADR 0002), tokenizer/encoder-tokenizer/Jinja/grammar/tool-call/sampling. Dependency order: `core -> quant -> formats -> text`.
+- **L3 `src/fit/` (`cinder_fit`):** Zero-GPU memory geometry, placement planner, calibration math, HeadScreen index, load-time ISQ decorator/resolver, CLI option binding (ADR 0004/0005).
 - **L4 `src/backend/{common,cpu,metal,hip}/`:** Shared backend interface/state/KV pool/MoE cache and backend implementations (`cinder_backend_{common,cpu,metal,hip}`, ADR 0003).
 - **L5 `src/modalities/{vision,audio,stt,tts,inkling2}/`:** Vertical multimodal libraries.
 - **L6 `src/runtime/` (`cinder_runtime`):** Scheduler, prefix/KV caches, speculative drafting, calibration probes, session bootstrap.

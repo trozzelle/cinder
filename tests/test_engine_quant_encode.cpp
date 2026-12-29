@@ -5,10 +5,10 @@
  * multi-threaded determinism tests for engine/quant_encode.{h,cpp}.
  */
 
-#include "ggml_dequant.h"
-#include "quant_encode.h"
-#include "quant_format.h"
-#include "quant_fp4.h"
+#include "quant/ggml_dequant.h"
+#include "quant/quant_encode.h"
+#include "quant/quant_format.h"
+#include "quant/quant_fp4.h"
 #include "test_fixtures.h"
 
 #include <cerrno>

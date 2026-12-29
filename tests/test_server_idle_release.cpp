@@ -12,9 +12,9 @@
  *   - stop() while dormant or mid-wake, requests and status polling racing a loop of releases, a failed reload
  *   - --idle-release duration syntax
  */
-#include "json.h"
-#include "keep_awake.h"
-#include "model_store.h"
+#include "base/json.h"
+#include "base/keep_awake.h"
+#include "formats/model_store.h"
 #include "scheduler.h"
 #include "server.h"
 

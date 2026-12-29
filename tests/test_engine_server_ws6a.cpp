@@ -12,7 +12,7 @@
  *      GET /v1/responses/{id}, GET /v1/responses/{id}/input_items, DELETE /v1/responses/{id}).
  */
 
-#include "json.h"
+#include "base/json.h"
 #include "mini_gguf.h"
 #include "server.h"
 

@@ -9,7 +9,7 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
 #include "cli/cinder_paths.h"
-#include "json.h"
+#include "base/json.h"
 
 #include <cassert>
 #include <cerrno>

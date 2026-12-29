@@ -13,18 +13,18 @@
  *     max_abs < 5e-3, SNR > 55 dB
  *   - Lifecycle, re-initialization, and invalid-input error paths (-EINVAL / -ENOENT)
  */
-#include "hf_config.h"
-#include "json.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
 #include "kokoro_backend.h"
-#include "kokoro_config.h"
+#include "core/kokoro_config.h"
 #include "kokoro_g2p.h"
 #include "kokoro_tts_model.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "orpheus_config.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "core/orpheus_config.h"
 #include "orpheus_tts_model.h"
 #include "snac_decoder_backend.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 #include "tts_engine.h"
 
 #include <algorithm>

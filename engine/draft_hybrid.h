@@ -9,7 +9,7 @@
 #ifndef CINDER_ENGINE_DRAFT_HYBRID_H
 #define CINDER_ENGINE_DRAFT_HYBRID_H
 
-#include "spec_config.h"
+#include "core/spec_config.h"
 
 #include <cstddef>
 #include <cstdint>

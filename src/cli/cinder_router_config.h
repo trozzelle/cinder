@@ -21,9 +21,9 @@
 #ifndef CINDER_CLI_ROUTER_CONFIG_H
 #define CINDER_CLI_ROUTER_CONFIG_H
 
-#include "json.h"
-#include "log.h"
-#include "model_fit.h"
+#include "base/json.h"
+#include "base/log.h"
+#include "fit/model_fit.h"
 
 #include <cstdint>
 #include <optional>

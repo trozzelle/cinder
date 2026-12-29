@@ -4,13 +4,13 @@
  * OpenAI-compatible HTTP/SSE server binary (`cinder-serve`) with clean
  * SIGINT/SIGTERM self-pipe shutdown for llama-swap and launchd.
  */
-#include "cli_options.h"
-#include "log.h"
+#include "fit/cli_options.h"
+#include "base/log.h"
 #include "server.h"
-#include "model_fit.h"
+#include "fit/model_fit.h"
 #include "model_session_bootstrap.h"
 #include "backend.h"
-#include "tool_call.h"
+#include "text/tool_call.h"
 
 #include <cerrno>
 #include <csignal>

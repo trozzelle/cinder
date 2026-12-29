@@ -10,7 +10,7 @@
 #include "scheduler.h"
 #include "scope_jobs.h"
 #include "scope_steer.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <cctype>

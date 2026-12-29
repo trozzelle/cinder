@@ -13,12 +13,12 @@
  */
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router_config.h"
-#include "dflash2_model.h"
-#include "eagle3_model.h"
-#include "json.h"
-#include "lora.h"
-#include "model_fit.h"
-#include "model_memory_geometry.h"
+#include "formats/dflash2_model.h"
+#include "formats/eagle3_model.h"
+#include "base/json.h"
+#include "formats/lora.h"
+#include "fit/model_fit.h"
+#include "fit/model_memory_geometry.h"
 
 #include <arpa/inet.h>
 #include <atomic>

@@ -12,7 +12,7 @@
 #ifndef CINDER_ENGINE_KOKORO_G2P_H
 #define CINDER_ENGINE_KOKORO_G2P_H
 
-#include "kokoro_config.h"
+#include "core/kokoro_config.h"
 
 #include <cstdint>
 #include <functional>

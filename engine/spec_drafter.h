@@ -15,8 +15,8 @@
 #define CINDER_ENGINE_SPEC_DRAFTER_H
 
 #include "draft_hybrid.h"
-#include "engine_options.h"
-#include "prediction_cursor.h"
+#include "core/engine_options.h"
+#include "text/prediction_cursor.h"
 #include "spec_adaptive.h"
 
 #include <cstddef>

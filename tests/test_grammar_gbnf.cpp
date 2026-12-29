@@ -3,8 +3,8 @@
  *
  * Zero-GPU unit tests for the llama.cpp-compatible GBNF parser and compiler.
  */
-#include "grammar_gbnf.h"
-#include "grammar_utf8.h"
+#include "text/grammar_gbnf.h"
+#include "text/grammar_utf8.h"
 
 #include <cerrno>
 #include <cstdio>

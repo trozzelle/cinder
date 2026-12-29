@@ -10,10 +10,10 @@
 #ifndef CINDER_CLI_SPEAK_H
 #define CINDER_CLI_SPEAK_H
 
-#include "audio_encode_pcm.h"
+#include "base/audio_encode_pcm.h"
 #include "cli/cinder_paths.h"
-#include "json.h"
-#include "tts_config.h"
+#include "base/json.h"
+#include "core/tts_config.h"
 
 #include <csignal>
 #include <cstddef>

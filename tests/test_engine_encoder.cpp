@@ -8,16 +8,16 @@
  * and CpuRefBackend exact FP32 execution.
  */
 #include "backend.h"
-#include "encoder_model.h"
-#include "encoder_tokenizer.h"
-#include "ggml_dequant.h"
-#include "gguf.h"
-#include "hf_config.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "model_weight_manifest.h"
-#include "tokenizer.h"
+#include "formats/encoder_model.h"
+#include "text/encoder_tokenizer.h"
+#include "quant/ggml_dequant.h"
+#include "formats/gguf.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "formats/model_weight_manifest.h"
+#include "text/tokenizer.h"
 #include <cerrno>
 #include <cmath>
 #include <cstdio>

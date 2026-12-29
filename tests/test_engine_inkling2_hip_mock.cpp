@@ -28,14 +28,14 @@
 #include "backend.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
-#include "cli_options.h"
+#include "fit/cli_options.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "inkling2_model.h"
 #include "mock_hip.h"
-#include "model_store.h"
-#include "moe_grouping.h"
-#include "quant_format.h"
+#include "formats/model_store.h"
+#include "core/moe_grouping.h"
+#include "quant/quant_format.h"
 #include "scheduler.h"
 
 #include <algorithm>

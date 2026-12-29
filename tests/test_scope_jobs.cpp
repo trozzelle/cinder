@@ -11,7 +11,7 @@
  *      and /concept learn + /concept calibrate (version 4 schema + chats.json).
  */
 #include "inkling2_synth.h"
-#include "json.h"
+#include "base/json.h"
 #include "scheduler.h"
 #include "scope_fit.h"
 #include "scope_jobs.h"

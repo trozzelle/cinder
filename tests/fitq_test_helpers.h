@@ -8,9 +8,9 @@
 #ifndef CINDER_TESTS_FITQ_TEST_HELPERS_H
 #define CINDER_TESTS_FITQ_TEST_HELPERS_H
 
-#include "ggml_dequant.h"
-#include "json.h"
-#include "quant_fitq.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "quant/quant_fitq.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>

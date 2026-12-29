@@ -12,12 +12,12 @@
 
 #include "sidecar_metal.h"
 
-#include "dflash2_model.h"
-#include "eagle3_model.h"
-#include "ggml_dequant.h"
-#include "head_screen.h"
+#include "formats/dflash2_model.h"
+#include "formats/eagle3_model.h"
+#include "quant/ggml_dequant.h"
+#include "fit/head_screen.h"
 #include "kernels/metal_params.h"
-#include "log.h"
+#include "base/log.h"
 
 #include <algorithm>
 #include <atomic>

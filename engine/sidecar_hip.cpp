@@ -8,9 +8,9 @@
 
 #include "sidecar_hip.h"
 
-#include "ggml_dequant.h"
-#include "head_screen.h"
-#include "log.h"
+#include "quant/ggml_dequant.h"
+#include "fit/head_screen.h"
+#include "base/log.h"
 
 #include <algorithm>
 #include <cerrno>

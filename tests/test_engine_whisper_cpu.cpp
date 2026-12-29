@@ -11,14 +11,14 @@
  *   - WhisperEngine decoding rules, zlib compression_ratio, temperature fallback,
  *     long-form sliding-window seek, streaming deltas, cancellation, and output formatters
  */
-#include "audio_config.h"
+#include "core/audio_config.h"
 #include "audio_mel.h"
-#include "hf_config.h"
-#include "http_multipart.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_store.h"
-#include "tokenizer.h"
+#include "formats/hf_config.h"
+#include "base/http_multipart.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "text/tokenizer.h"
 #include "whisper_backend.h"
 #include "whisper_model.h"
 

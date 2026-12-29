@@ -17,11 +17,11 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
-#include "json.h"
-#include "model_config.h"
-#include "model_fit.h"
-#include "model_store.h"
-#include "quant_isq.h"
+#include "base/json.h"
+#include "core/model_config.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
+#include "fit/quant_isq.h"
 #include "scheduler.h"
 
 #include <algorithm>

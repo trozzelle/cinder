@@ -13,13 +13,13 @@
  *   - Live R9700 CPU-vs-HIP numerical parity when an R9700 is attached
  */
 
-#include "hf_config.h"
-#include "json.h"
+#include "formats/hf_config.h"
+#include "base/json.h"
 #include "kokoro_backend.h"
-#include "kokoro_config.h"
+#include "core/kokoro_config.h"
 #include "mock_hip.h"
-#include "model_config.h"
-#include "model_store.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
 #include "snac_decoder_backend.h"
 
 #include <algorithm>

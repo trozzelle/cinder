@@ -13,12 +13,12 @@
 
 #include "backend.h"
 #include "cli/cinder_merge.h"
-#include "ggml_dequant.h"
-#include "json.h"
-#include "lora.h"
-#include "model_store.h"
-#include "quant_isq.h"
-#include "safetensors_hf.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "formats/lora.h"
+#include "formats/model_store.h"
+#include "fit/quant_isq.h"
+#include "formats/safetensors_hf.h"
 #include "test_fixtures.h"
 
 #include <algorithm>

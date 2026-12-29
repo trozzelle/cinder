@@ -3,7 +3,7 @@
  * codec, and PrefillDecode layer-state transfer coordinator.
  */
 #include "backend_state_coordinator.h"
-#include "ggml_dequant.h"
+#include "quant/ggml_dequant.h"
 
 #include <algorithm>
 #include <cerrno>

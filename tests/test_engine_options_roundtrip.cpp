@@ -17,9 +17,9 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router_config.h"
-#include "cli_options.h"
-#include "engine_options.h"
-#include "model_fit.h"
+#include "fit/cli_options.h"
+#include "core/engine_options.h"
+#include "fit/model_fit.h"
 
 #include <cmath>
 #include <cstdio>

@@ -14,12 +14,12 @@
  *      (gqa_attention_paged_flash_d64) and scalar prefill (gqa_attention_paged), transient clear,
  *      mismatch -EINVAL, graph bypass on 1-token bidir span, reset_state() & batched clear, zero leaks
  */
-#include "artifact_paths.h"
+#include "base/artifact_paths.h"
 #include "backend.h"
 #include "mock_hip.h"
-#include "model_store.h"
+#include "formats/model_store.h"
 #include "vision_backend.h"
-#include "vision_config.h"
+#include "core/vision_config.h"
 #include "vision_preprocess.h"
 
 #include <algorithm>

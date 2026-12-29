@@ -7,8 +7,8 @@
 
 #include "kv_block_pool.h"
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "quant_format.h"
+#include "quant/ggml_dequant.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cmath>

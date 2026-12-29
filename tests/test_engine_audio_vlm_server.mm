@@ -14,14 +14,14 @@
  *   - Tokenizer::expand_audio_prompt mixed image + audio span offset shifting
  */
 #include "audio_decode.h"
-#include "audio_encode_pcm.h"
+#include "base/audio_encode_pcm.h"
 #include "audio_vlm_backend.h"
-#include "audio_vlm_config.h"
-#include "json.h"
-#include "model_fit.h"
+#include "core/audio_vlm_config.h"
+#include "base/json.h"
+#include "fit/model_fit.h"
 #include "scheduler.h"
 #include "server.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 
 #include <arpa/inet.h>
 #include <algorithm>

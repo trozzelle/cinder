@@ -15,7 +15,7 @@
 #include "hip_quant_exl3.h"
 #include "hip_quant_fitq.h"
 #include "hip_quant_fp4.h"
-#include "quant_format.h"
+#include "quant/quant_format.h"
 
 #include <cerrno>
 #include <cmath>

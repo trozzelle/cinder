@@ -5,9 +5,9 @@
 #include "cli/cinder_service.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_http_client.h"
-#include "json.h"
-#include "log.h"
-#include "net_socket.h"
+#include "base/json.h"
+#include "base/log.h"
+#include "base/net_socket.h"
 
 #include <cerrno>
 #include <csignal>

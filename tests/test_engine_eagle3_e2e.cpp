@@ -14,11 +14,11 @@
  *      - Mid-request drafter failure (NaN logits) falls back to plain decode cleanly.
  */
 
-#include "cli_options.h"
-#include "eagle3_model.h"
-#include "grammar.h"
+#include "fit/cli_options.h"
+#include "formats/eagle3_model.h"
+#include "text/grammar.h"
 #include "mini_gguf.h"
-#include "model_fit.h"
+#include "fit/model_fit.h"
 #include "scheduler.h"
 
 #include <algorithm>

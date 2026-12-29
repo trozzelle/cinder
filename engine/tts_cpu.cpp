@@ -7,11 +7,11 @@
  */
 #include "tts_backend.h"
 
-#include "ggml_dequant.h"
-#include "hf_config.h"
-#include "quant_format.h"
-#include "safetensors_hf.h"
-#include "weight_materializer.h"
+#include "quant/ggml_dequant.h"
+#include "formats/hf_config.h"
+#include "quant/quant_format.h"
+#include "formats/safetensors_hf.h"
+#include "formats/weight_materializer.h"
 
 #include <algorithm>
 #include <array>

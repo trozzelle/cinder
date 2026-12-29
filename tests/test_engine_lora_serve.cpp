@@ -10,8 +10,8 @@
  *      /v1/chat/completions, /v1/completions, Anthropic /v1/messages, and /v1/responses.
  */
 
-#include "json.h"
-#include "lora.h"
+#include "base/json.h"
+#include "formats/lora.h"
 #include "scheduler.h"
 #include "server.h"
 

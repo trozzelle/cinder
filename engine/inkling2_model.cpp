@@ -7,7 +7,7 @@
 
 #include "inkling2_model.h"
 
-#include "quant_format.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cerrno>

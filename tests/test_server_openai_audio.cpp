@@ -9,8 +9,8 @@
 #include "server_audio.h"
 #include "server_openai.h"
 
-#include "json.h"
-#include "tokenizer.h"
+#include "base/json.h"
+#include "text/tokenizer.h"
 
 #include <cerrno>
 #include <cmath>

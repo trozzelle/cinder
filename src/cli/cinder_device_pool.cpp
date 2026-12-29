@@ -4,17 +4,17 @@
  * Device-aware multi-model pool and the production POSIX child-process operations.
  * See cinder_device_pool.h for the model of operation and the locking discipline.
  */
-#include "calibration.h"
+#include "fit/calibration.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
-#include "dflash2_model.h"
-#include "eagle3_model.h"
-#include "engine_options.h"
-#include "http_transport.h"
-#include "log.h"
-#include "lora.h"
-#include "model_memory_geometry.h"
+#include "formats/dflash2_model.h"
+#include "formats/eagle3_model.h"
+#include "core/engine_options.h"
+#include "base/http_transport.h"
+#include "base/log.h"
+#include "formats/lora.h"
+#include "fit/model_memory_geometry.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

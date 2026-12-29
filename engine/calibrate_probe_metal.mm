@@ -13,10 +13,10 @@
 #import <Metal/Metal.h>
 
 #include "calibrate_probe.h"
-#include "ggml_dequant.h"
+#include "quant/ggml_dequant.h"
 #include "metal_quant_ops.h"
 #include "metal_runtime.h"
-#include "quant_format.h"
+#include "quant/quant_format.h"
 
 #include <algorithm>
 #include <cerrno>

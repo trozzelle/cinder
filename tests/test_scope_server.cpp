@@ -1,5 +1,5 @@
 #include "inkling2_synth.h"
-#include "json.h"
+#include "base/json.h"
 #include "scope_lens.h"
 #include "scope_router.h"
 #include "scope_store.h"

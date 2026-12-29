@@ -15,13 +15,13 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
-#include "ggml_dequant.h"
-#include "json.h"
-#include "lora.h"
+#include "quant/ggml_dequant.h"
+#include "base/json.h"
+#include "formats/lora.h"
 #include "metal_ops_embedded.inc"
-#include "model_config.h"
-#include "model_store.h"
-#include "quant_isq.h"
+#include "core/model_config.h"
+#include "formats/model_store.h"
+#include "fit/quant_isq.h"
 
 #include <algorithm>
 #include <cerrno>

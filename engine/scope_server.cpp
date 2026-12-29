@@ -6,12 +6,12 @@
  */
 #include "scope_server.h"
 
-#include "http_transport.h"
-#include "json.h"
+#include "base/http_transport.h"
+#include "base/json.h"
 #include "scheduler.h"
 #include "scope_store.h"
 #include "scope_steer.h"
-#include "tokenizer.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <cctype>

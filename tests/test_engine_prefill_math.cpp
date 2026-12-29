@@ -8,7 +8,7 @@
  *     of backend_cpu.cpp on both y_out and the final recurrent state.
  */
 
-#include "prefill_kernels.h"
+#include "core/prefill_kernels.h"
 
 #include <cmath>
 #include <cstdint>

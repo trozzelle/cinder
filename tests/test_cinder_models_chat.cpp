@@ -12,7 +12,7 @@
 
 #include "cli/cinder_chat.h"
 #include "cli/cinder_models.h"
-#include "json.h"
+#include "base/json.h"
 
 #include <arpa/inet.h>
 #include <atomic>

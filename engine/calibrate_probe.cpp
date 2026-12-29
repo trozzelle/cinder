@@ -5,9 +5,9 @@
  * optional model-targeted sweeps via DualGpuEngine and serializes structured JSON.
  */
 #include "calibrate_probe.h"
-#include "log.h"
-#include "model_fit.h"
-#include "model_store.h"
+#include "base/log.h"
+#include "fit/model_fit.h"
+#include "formats/model_store.h"
 
 #include <algorithm>
 #include <cerrno>

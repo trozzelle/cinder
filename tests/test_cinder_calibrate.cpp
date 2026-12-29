@@ -6,7 +6,7 @@
  * generation.
  */
 
-#include "calibration.h"
+#include "fit/calibration.h"
 #include "cli/cinder_calibrate.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_paths.h"

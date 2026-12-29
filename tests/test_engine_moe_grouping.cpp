@@ -9,8 +9,8 @@
  */
 
 #include "backend.h"
-#include "cli_options.h"
-#include "moe_grouping.h"
+#include "fit/cli_options.h"
+#include "core/moe_grouping.h"
 
 #include <cerrno>
 #include <cstdint>

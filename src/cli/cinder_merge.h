@@ -10,7 +10,7 @@
 #define CINDER_CLI_MERGE_H
 
 #include "cli/cinder_paths.h"
-#include "lora.h"
+#include "formats/lora.h"
 
 #include <cstddef>
 #include <cstdint>
