@@ -46,7 +46,7 @@ METAL_CREATE_PAT = re.compile(r"\b(?:macrdna_metal_ctx_create|MTLCreateSystemDef
 HIP_OWNERS = frozenset({"src/backend/hip/hip_runtime.h", "src/backend/hip/hip_runtime.cpp"})
 NON_GPU_DLOPEN_ALLOWLIST = frozenset(
     {
-        "engine/kokoro_g2p.cpp",  # dynamic lookup of libespeak-ng C API (non-GPU)
+        "src/modalities/tts/kokoro/kokoro_g2p.cpp",  # dynamic lookup of libespeak-ng C API (non-GPU)
     }
 )
 HIP_TRANSITIONAL_ALLOWLIST = frozenset()
@@ -368,7 +368,7 @@ def run_self_tests() -> None:
         ),
         "src/backend/metal/quant/metal_quant_ops.mm": "int k() { return ggml_type_index(GgmlType::F32); }\n",
         "src/backend/hip/quant/hip_quant_ops.cpp": "int k() { return ggml_type_index(GgmlType::F32); }\n",
-        "engine/kokoro_g2p.cpp": "void *h = ::dlopen(\"libespeak-ng.dylib\", 0);\n",
+        "src/modalities/tts/kokoro/kokoro_g2p.cpp": "void *h = ::dlopen(\"libespeak-ng.dylib\", 0);\n",
         "src/core/engine_options.h": "#pragma once\n",
         "src/fit/model_fit.h": '#include "core/engine_options.h"\n',
         "src/backend/common/backend.h": (

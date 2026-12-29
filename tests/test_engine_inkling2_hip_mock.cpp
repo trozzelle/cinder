@@ -31,7 +31,7 @@
 #include "fit/cli_options.h"
 #include "backend/hip/hip_graph_cache.h"
 #include "backend/hip/quant/hip_quant_ops.h"
-#include "inkling2_model.h"
+#include "modalities/inkling2/inkling2_model.h"
 #include "mock_hip.h"
 #include "formats/model_store.h"
 #include "core/moe_grouping.h"

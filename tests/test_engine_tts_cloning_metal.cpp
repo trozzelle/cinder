@@ -15,9 +15,9 @@
 #include "base/json.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "qwen3_tts_model.h"
+#include "modalities/tts/qwen3/qwen3_tts_model.h"
 #include "text/tokenizer.h"
-#include "tts_backend.h"
+#include "modalities/tts/core/tts_backend.h"
 #include "core/tts_config.h"
 
 #include <algorithm>

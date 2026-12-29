@@ -13,8 +13,8 @@
 #define CINDER_ENGINE_SERVER_AUDIO_H
 
 #include "base/audio_encode_pcm.h"
-#include "stt_engine.h"
-#include "tts_voice_cache.h"
+#include "modalities/stt/stt_engine.h"
+#include "modalities/tts/core/tts_voice_cache.h"
 
 #include <cstdint>
 #include <memory>

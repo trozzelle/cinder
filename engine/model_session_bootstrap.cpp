@@ -6,13 +6,13 @@
  * factories.
  */
 #include "model_session_bootstrap.h"
-#include "kokoro_tts_model.h"
+#include "modalities/tts/kokoro/kokoro_tts_model.h"
 #include "backend/metal/metal_runtime.h"
-#include "orpheus_tts_model.h"
-#include "parakeet_model.h"
-#include "qwen3_tts_model.h"
+#include "modalities/tts/orpheus/orpheus_tts_model.h"
+#include "modalities/stt/parakeet/parakeet_model.h"
+#include "modalities/tts/qwen3/qwen3_tts_model.h"
 #include "scheduler.h"
-#include "whisper_model.h"
+#include "modalities/stt/whisper/whisper_model.h"
 
 #include <cerrno>
 #include <cstring>
@@ -749,8 +749,31 @@ int bootstrap_orpheus_tts_session(const EngineOptions &opts, const ProbedModelSe
 
 	OrpheusTtsConfig ocfg = probed.cfg.orpheus;
 	ocfg.snac_model_path = snac_path;
+	const std::string blabel =
+		std::string(exec_mode_name(chosen)) + "+" + (snac ? snac->name() : "none");
+	OrpheusTokenStreamFn stream_fn = [&llm_engine](const OrpheusGenParams &gp,
+	                                               const std::function<void(int32_t)> &on_tok,
+	                                               bool &out_cancelled,
+	                                               std::string *gerr) -> int {
+		GenerateRequest greq;
+		greq.prompt_ids = gp.prompt_ids;
+		greq.max_tokens = gp.max_tokens;
+		greq.temperature = gp.temperature;
+		greq.top_p = gp.top_p;
+		greq.repeat_penalty = gp.repeat_penalty;
+		greq.seed = gp.seed;
+		greq.has_seed = gp.has_seed;
+		greq.cancel_flag = gp.cancel_flag;
+		RunStats stats;
+		const int gen_rc = llm_engine.generate(
+			greq, stats, [&on_tok](int32_t tid, const std::string &) { on_tok(tid); },
+			gerr);
+		out_cancelled = stats.cancelled;
+		return gen_rc;
+	};
 	auto oeng = std::make_unique<OrpheusTtsEngine>();
-	rc = oeng->init(&llm_engine, ocfg, std::move(snac), err);
+	rc = oeng->init_with_token_stream(llm_engine.tokenizer(), ocfg, std::move(snac),
+	                                  std::move(stream_fn), blabel, err);
 	if (rc != 0)
 		return rc;
 

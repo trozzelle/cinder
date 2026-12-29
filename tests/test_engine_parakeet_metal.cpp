@@ -14,10 +14,10 @@
 #include "base/json.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "parakeet_backend.h"
+#include "modalities/stt/parakeet/parakeet_backend.h"
 #include "core/parakeet_config.h"
-#include "parakeet_model.h"
-#include "stt_engine.h"
+#include "modalities/stt/parakeet/parakeet_model.h"
+#include "modalities/stt/stt_engine.h"
 
 #include <algorithm>
 #include <cerrno>

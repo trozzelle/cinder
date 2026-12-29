@@ -15,7 +15,7 @@
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
 #include "backend/hip/quant/hip_quant_ops.h"
-#include "inkling2_model.h"
+#include "modalities/inkling2/inkling2_model.h"
 #include "inkling2_synth.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"

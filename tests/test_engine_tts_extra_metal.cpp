@@ -15,17 +15,17 @@
  */
 #include "formats/hf_config.h"
 #include "base/json.h"
-#include "kokoro_backend.h"
+#include "modalities/tts/kokoro/kokoro_backend.h"
 #include "core/kokoro_config.h"
-#include "kokoro_g2p.h"
-#include "kokoro_tts_model.h"
+#include "modalities/tts/kokoro/kokoro_g2p.h"
+#include "modalities/tts/kokoro/kokoro_tts_model.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "core/orpheus_config.h"
-#include "orpheus_tts_model.h"
-#include "snac_decoder_backend.h"
+#include "modalities/tts/orpheus/orpheus_tts_model.h"
+#include "modalities/tts/snac/snac_decoder_backend.h"
 #include "text/tokenizer.h"
-#include "tts_engine.h"
+#include "modalities/tts/tts_engine.h"
 
 #include <algorithm>
 #include <array>

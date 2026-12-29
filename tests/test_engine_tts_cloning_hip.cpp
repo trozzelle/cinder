@@ -20,7 +20,7 @@
 #include "mock_hip.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "tts_backend.h"
+#include "modalities/tts/core/tts_backend.h"
 #include "core/tts_config.h"
 
 #include <algorithm>

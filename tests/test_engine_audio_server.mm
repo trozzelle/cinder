@@ -14,7 +14,7 @@
  *   - cinder transcribe CLI argument parsing & binary-safe multipart request builder
  */
 #include "core/audio_config.h"
-#include "audio_decode.h"
+#include "modalities/audio/audio_decode.h"
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router.h"
 #include "cli/cinder_router_config.h"

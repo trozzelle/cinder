@@ -10,9 +10,9 @@
  *   5. Synthetic Qwen2.5-Omni Audio Tower CPU forward pass + HF/MLX layout parity
  *   6. Error handling (empty/NaN PCM, missing tensors, uninitialized encode)
  */
-#include "audio_embed_cache.h"
-#include "audio_mel.h"
-#include "audio_vlm_backend.h"
+#include "modalities/audio/audio_embed_cache.h"
+#include "modalities/audio/audio_mel.h"
+#include "modalities/audio/audio_vlm/audio_vlm_backend.h"
 #include "core/audio_vlm_config.h"
 #include "formats/hf_config.h"
 #include "formats/model_store.h"

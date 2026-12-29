@@ -12,7 +12,7 @@
 #include "backend/common/backend_capabilities.h"
 #include "core/engine_config.h"
 #include "core/engine_options.h"
-#include "inkling2_model.h"
+#include "modalities/inkling2/inkling2_model.h"
 #include "core/model_config.h"
 #include "core/scope_types.h"
 

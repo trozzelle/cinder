@@ -5,8 +5,8 @@
  * Anthropic Messages (/v1/messages) and OpenAI Responses (/v1/responses) adapters over the same engine queue.
  */
 #include "server.h"
-#include "audio_decode.h"
-#include "audio_encode.h"
+#include "modalities/audio/audio_decode.h"
+#include "modalities/audio/audio_encode.h"
 #include "text/encoder_tokenizer.h"
 #include "text/grammar_gbnf.h"
 #include "base/json.h"
@@ -29,9 +29,9 @@
 #include "server_responses.h"
 #include "text/thinking_budget.h"
 #include "text/tool_call.h"
-#include "vision_preprocess.h"
-#include "stt_engine.h"
-#include "tts_engine.h"
+#include "modalities/vision/vision_preprocess.h"
+#include "modalities/stt/stt_engine.h"
+#include "modalities/tts/tts_engine.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>

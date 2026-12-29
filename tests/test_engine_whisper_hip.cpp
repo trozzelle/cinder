@@ -16,7 +16,7 @@
 #include "core/audio_config.h"
 #include "mock_hip.h"
 #include "formats/model_store.h"
-#include "whisper_backend.h"
+#include "modalities/stt/whisper/whisper_backend.h"
 
 #include <algorithm>
 #include <cerrno>

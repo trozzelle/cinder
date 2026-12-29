@@ -9,8 +9,8 @@
  *     deterministic SHA-256, max_frame_dim downscale cap, zero temp file leaks
  *   - Security & error paths: allow_local_files=false, SSRF, max_raw_bytes, corrupt/PNG bytes
  */
-#include "vision_image.h"
-#include "vision_video.h"
+#include "modalities/vision/vision_image.h"
+#include "modalities/vision/vision_video.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>

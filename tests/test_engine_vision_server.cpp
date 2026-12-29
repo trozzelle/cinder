@@ -26,8 +26,8 @@
 #include "server.h"
 #include "text/tokenizer.h"
 #include "core/vision_config.h"
-#include "vision_image.h"
-#include "vision_preprocess.h"
+#include "modalities/vision/vision_image.h"
+#include "modalities/vision/vision_preprocess.h"
 
 #include <arpa/inet.h>
 #include <algorithm>

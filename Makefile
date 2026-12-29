@@ -324,6 +324,50 @@ $(ASAN_OBJ_DIR)/engine_%.o: src/backend/hip/quant/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
 
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/vision/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/audio/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/audio/audio_vlm/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/stt/whisper/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/stt/parakeet/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/tts/core/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/tts/kokoro/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/tts/orpheus/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/tts/qwen3/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/tts/snac/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/modalities/inkling2/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
 $(ASAN_OBJ_DIR)/engine_server_ollama.o: engine/server_ollama.cpp $(CINDER_VERSION_STAMP) | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) $(CINDER_VERSION_FLAG) -c $< -o $@
@@ -340,55 +384,87 @@ $(ASAN_OBJ_DIR)/engine_mm_%.o: src/backend/metal/quant/%.mm $(ENGINE_METAL_EMBED
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/engine_vision_image.o: engine/vision_image.mm engine/vision_image.h engine/prefix_disk_store.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/vision/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/audio/audio_vlm/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/stt/whisper/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/stt/parakeet/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/tts/core/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/tts/kokoro/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/tts/snac/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/inkling2/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_vision_image.o: src/modalities/vision/vision_image.mm src/modalities/vision/vision_image.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/engine_vision_video.o: engine/vision_video.mm engine/vision_video.h engine/vision_image.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/engine_vision_video.o: src/modalities/vision/vision_video.mm src/modalities/vision/vision_video.h src/modalities/vision/vision_image.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/engine_audio_decode.o: engine/audio_decode.mm engine/audio_decode.h src/core/audio_config.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/engine_audio_decode.o: src/modalities/audio/audio_decode.mm src/modalities/audio/audio_decode.h src/core/audio_config.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_decode.o: tests/test_engine_audio_decode.mm engine/audio_decode.h src/core/audio_config.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_decode.o: tests/test_engine_audio_decode.mm src/modalities/audio/audio_decode.h src/core/audio_config.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/engine_audio_encode.o: engine/audio_encode.mm engine/audio_encode.h src/base/audio_encode_pcm.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/engine_audio_encode.o: src/modalities/audio/audio_encode.mm src/modalities/audio/audio_encode.h src/base/audio_encode_pcm.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_encode.o: tests/test_engine_audio_encode.mm engine/audio_encode.h src/base/audio_encode_pcm.h engine/audio_decode.h src/core/audio_config.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_encode.o: tests/test_engine_audio_encode.mm src/modalities/audio/audio_encode.h src/base/audio_encode_pcm.h src/modalities/audio/audio_decode.h src/core/audio_config.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_video_decode.o: tests/test_engine_video_decode.mm engine/vision_video.h engine/vision_image.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_video_decode.o: tests/test_engine_video_decode.mm src/modalities/vision/vision_video.h src/modalities/vision/vision_image.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_video_server.o: tests/test_engine_video_server.mm engine/server.h engine/vision_video.h src/cli/cinder_chat.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_video_server.o: tests/test_engine_video_server.mm engine/server.h src/modalities/vision/vision_video.h src/cli/cinder_chat.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_server.o: tests/test_engine_audio_server.mm engine/server.h engine/audio_decode.h src/base/http_multipart.h src/fit/model_fit.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_server.o: tests/test_engine_audio_server.mm engine/server.h src/modalities/audio/audio_decode.h src/base/http_multipart.h src/fit/model_fit.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_parakeet_server.o: tests/test_engine_parakeet_server.mm engine/server.h engine/audio_decode.h src/base/http_multipart.h src/fit/model_fit.h src/core/parakeet_config.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_parakeet_server.o: tests/test_engine_parakeet_server.mm engine/server.h src/modalities/audio/audio_decode.h src/base/http_multipart.h src/fit/model_fit.h src/core/parakeet_config.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o: tests/test_engine_tts_server.mm engine/server.h engine/audio_decode.h engine/audio_encode.h src/base/audio_encode_pcm.h src/core/tts_config.h src/fit/model_fit.h src/cli/cinder_speak.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o: tests/test_engine_tts_server.mm engine/server.h src/modalities/audio/audio_decode.h src/modalities/audio/audio_encode.h src/base/audio_encode_pcm.h src/core/tts_config.h src/fit/model_fit.h src/cli/cinder_speak.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_extra_server.o: tests/test_engine_tts_extra_server.mm engine/server.h engine/audio_decode.h engine/audio_encode.h src/base/audio_encode_pcm.h src/core/tts_config.h src/core/orpheus_config.h src/core/kokoro_config.h src/fit/model_fit.h src/fit/cli_options.h engine/scheduler.h src/cli/cinder_speak.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_extra_server.o: tests/test_engine_tts_extra_server.mm engine/server.h src/modalities/audio/audio_decode.h src/modalities/audio/audio_encode.h src/base/audio_encode_pcm.h src/core/tts_config.h src/core/orpheus_config.h src/core/kokoro_config.h src/fit/model_fit.h src/fit/cli_options.h engine/scheduler.h src/cli/cinder_speak.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o: tests/test_engine_audio_vlm_server.mm engine/server.h src/core/audio_vlm_config.h engine/audio_vlm_backend.h engine/audio_decode.h src/base/audio_encode_pcm.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o: tests/test_engine_audio_vlm_server.mm engine/server.h src/core/audio_vlm_config.h src/modalities/audio/audio_vlm/audio_vlm_backend.h src/modalities/audio/audio_decode.h src/base/audio_encode_pcm.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
@@ -1980,6 +2056,50 @@ $(ENGINE_OBJ_DIR)/%.o: src/backend/hip/quant/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/vision/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/audio/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/audio/audio_vlm/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/stt/whisper/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/stt/parakeet/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/core/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/kokoro/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/orpheus/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/qwen3/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/snac/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/inkling2/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/server_ollama.o: engine/server_ollama.cpp $(CINDER_VERSION_STAMP) | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(CINDER_VERSION_FLAG) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1996,19 +2116,51 @@ $(ENGINE_OBJ_DIR)/%.o: src/backend/metal/quant/%.mm $(ENGINE_METAL_EMBED) | chec
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/vision_image.o: engine/vision_image.mm | check-macrdna-sdk
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/vision/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/audio/audio_vlm/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/stt/whisper/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/stt/parakeet/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/core/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/kokoro/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/snac/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/modalities/inkling2/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/vision_image.o: src/modalities/vision/vision_image.mm | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/vision_video.o: engine/vision_video.mm | check-macrdna-sdk
+$(ENGINE_OBJ_DIR)/vision_video.o: src/modalities/vision/vision_video.mm | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/audio_decode.o: engine/audio_decode.mm | check-macrdna-sdk
+$(ENGINE_OBJ_DIR)/audio_decode.o: src/modalities/audio/audio_decode.mm | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/audio_encode.o: engine/audio_encode.mm | check-macrdna-sdk
+$(ENGINE_OBJ_DIR)/audio_encode.o: src/modalities/audio/audio_encode.mm | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -2143,37 +2295,37 @@ build/test_engine_tts_cloning_metal: tests/test_engine_tts_cloning_metal.cpp $(E
 		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.h engine/whisper_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.h src/modalities/stt/whisper/whisper_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_parakeet_hip: tests/test_engine_parakeet_hip.cpp tests/mock_hip.h engine/parakeet_backend.h src/core/parakeet_config.h $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+build/test_engine_parakeet_hip: tests/test_engine_parakeet_hip.cpp tests/mock_hip.h src/modalities/stt/parakeet/parakeet_backend.h src/core/parakeet_config.h $(ENGINE_STORE_OBJS) $(ENGINE_PARAKEET_CPU_OBJS) $(ENGINE_OBJ_DIR)/parakeet_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_parakeet_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_hip: tests/test_engine_tts_hip.cpp tests/mock_hip.h engine/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+build/test_engine_tts_hip: tests/test_engine_tts_hip.cpp tests/mock_hip.h src/modalities/tts/core/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_extra_hip: tests/test_engine_tts_extra_hip.cpp tests/mock_hip.h engine/snac_decoder_backend.h engine/kokoro_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/snac_decoder_hip.o $(ENGINE_OBJ_DIR)/kokoro_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+build/test_engine_tts_extra_hip: tests/test_engine_tts_extra_hip.cpp tests/mock_hip.h src/modalities/tts/snac/snac_decoder_backend.h src/modalities/tts/kokoro/kokoro_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/snac_decoder_hip.o $(ENGINE_OBJ_DIR)/kokoro_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_extra_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_audio_vlm_hip: tests/test_engine_audio_vlm_hip.cpp tests/mock_hip.h engine/audio_vlm_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_AUDIO_VLM_CPU_OBJS) $(ENGINE_OBJ_DIR)/audio_vlm_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+build/test_engine_audio_vlm_hip: tests/test_engine_audio_vlm_hip.cpp tests/mock_hip.h src/modalities/audio/audio_vlm/audio_vlm_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_AUDIO_VLM_CPU_OBJS) $(ENGINE_OBJ_DIR)/audio_vlm_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_audio_vlm_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_tts_cloning_hip: tests/test_engine_tts_cloning_hip.cpp tests/mock_hip.h engine/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
+build/test_engine_tts_cloning_hip: tests/test_engine_tts_cloning_hip.cpp tests/mock_hip.h src/modalities/tts/core/tts_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_TTS_CPU_OBJS) $(ENGINE_OBJ_DIR)/tts_hip.o $(ENGINE_HIP_RUNTIME_OBJ) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_tts_cloning_hip.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -ldl -o $@
@@ -2187,14 +2339,14 @@ build/test_engine_vision_ws1e_metal: tests/test_engine_vision_ws1e_metal.cpp $(E
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_vision_ws1e_metal.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
-build/test_engine_vision_hip: tests/test_engine_vision_hip.cpp tests/mock_hip.h engine/vision_backend.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+build/test_engine_vision_hip: tests/test_engine_vision_hip.cpp tests/mock_hip.h src/modalities/vision/vision_backend.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_vision_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_vision_ws1e_hip: tests/test_engine_vision_ws1e_hip.cpp tests/mock_hip.h engine/vision_backend.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+build/test_engine_vision_ws1e_hip: tests/test_engine_vision_ws1e_hip.cpp tests/mock_hip.h src/modalities/vision/vision_backend.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_vision_ws1e_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \

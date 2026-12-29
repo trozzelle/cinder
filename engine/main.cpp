@@ -6,8 +6,8 @@
  * (external & native MTP), and prefill-decode modes.
  */
 
-#include "audio_decode.h"
-#include "audio_encode.h"
+#include "modalities/audio/audio_decode.h"
+#include "modalities/audio/audio_encode.h"
 #include "calibrate_probe.h"
 #include "fit/cli_options.h"
 #include "base/log.h"
@@ -18,9 +18,9 @@
 #include "scheduler.h"
 #include "scope_steer.h"
 #include "scope_store.h"
-#include "stt_engine.h"
-#include "tts_engine.h"
-#include "whisper_model.h"
+#include "modalities/stt/stt_engine.h"
+#include "modalities/tts/tts_engine.h"
+#include "modalities/stt/whisper/whisper_model.h"
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>

@@ -10,16 +10,16 @@
 
 #include "core/engine_options.h"
 #include "backend/hip/hip_runtime.h"
-#include "kokoro_backend.h"
+#include "modalities/tts/kokoro/kokoro_backend.h"
 #include "core/model_config.h"
 #include "fit/model_fit.h"
 #include "formats/model_store.h"
-#include "parakeet_backend.h"
-#include "snac_decoder_backend.h"
-#include "stt_engine.h"
-#include "tts_backend.h"
-#include "tts_engine.h"
-#include "whisper_backend.h"
+#include "modalities/stt/parakeet/parakeet_backend.h"
+#include "modalities/tts/snac/snac_decoder_backend.h"
+#include "modalities/stt/stt_engine.h"
+#include "modalities/tts/core/tts_backend.h"
+#include "modalities/tts/tts_engine.h"
+#include "modalities/stt/whisper/whisper_backend.h"
 
 #include <cstdint>
 #include <memory>

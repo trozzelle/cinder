@@ -16,11 +16,11 @@
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "prefix_disk_store.h"
-#include "vision_backend.h"
+#include "modalities/vision/vision_backend.h"
 #include "core/vision_config.h"
-#include "vision_embed_cache.h"
-#include "vision_image.h"
-#include "vision_preprocess.h"
+#include "modalities/vision/vision_embed_cache.h"
+#include "modalities/vision/vision_image.h"
+#include "modalities/vision/vision_preprocess.h"
 
 #include <arpa/inet.h>
 #include <algorithm>

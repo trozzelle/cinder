@@ -18,9 +18,9 @@
 #include "backend/common/backend.h"
 #include "mock_hip.h"
 #include "formats/model_store.h"
-#include "vision_backend.h"
+#include "modalities/vision/vision_backend.h"
 #include "core/vision_config.h"
-#include "vision_preprocess.h"
+#include "modalities/vision/vision_preprocess.h"
 
 #include <algorithm>
 #include <bit>

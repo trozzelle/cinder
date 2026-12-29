@@ -20,7 +20,7 @@
 #include <macrdna/metal_ring.h>
 #include "core/model_config.h"
 #include "formats/encoder_model.h"
-#include "inkling2_model.h"
+#include "modalities/inkling2/inkling2_model.h"
 #include "draft_hybrid.h"
 #include "spec_adaptive.h"
 #include "spec_drafter.h"
@@ -30,13 +30,13 @@
 #include "text/tokenizer.h"
 #include "core/scope_types.h"
 #include "core/vision_config.h"
-#include "vision_image.h"
-#include "vision_video.h"
-#include "vision_backend.h"
-#include "vision_embed_cache.h"
-#include "audio_decode.h"
-#include "audio_vlm_backend.h"
-#include "audio_embed_cache.h"
+#include "modalities/vision/vision_image.h"
+#include "modalities/vision/vision_video.h"
+#include "modalities/vision/vision_backend.h"
+#include "modalities/vision/vision_embed_cache.h"
+#include "modalities/audio/audio_decode.h"
+#include "modalities/audio/audio_vlm/audio_vlm_backend.h"
+#include "modalities/audio/audio_embed_cache.h"
 
 namespace cinder::scope {
 struct LoadedJlens;

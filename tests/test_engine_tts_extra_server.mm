@@ -13,8 +13,8 @@
  *   - HTTP 400 with supported voice list on unknown voice (non-streaming & streaming)
  *   - Live Metal 4 CinderServer parity when run without ASan (`make test-engine-tts-extra-server`)
  */
-#include "audio_decode.h"
-#include "audio_encode.h"
+#include "modalities/audio/audio_decode.h"
+#include "modalities/audio/audio_encode.h"
 #include "base/audio_encode_pcm.h"
 #include "cli/cinder_speak.h"
 #include "fit/cli_options.h"
