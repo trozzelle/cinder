@@ -19,11 +19,11 @@
 #import <Metal/Metal.h>
 #import <mach-o/dyld.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/fp8_safetensors.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
-#include "metal_quant_ops.h"
+#include "backend/metal/quant/metal_quant_ops.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "quant/quant_format.h"

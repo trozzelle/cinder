@@ -15,7 +15,7 @@
  *      mismatch -EINVAL, graph bypass on 1-token bidir span, reset_state() & batched clear, zero leaks
  */
 #include "base/artifact_paths.h"
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "mock_hip.h"
 #include "formats/model_store.h"
 #include "vision_backend.h"

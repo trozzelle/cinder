@@ -7,7 +7,7 @@
  */
 #include "spec_drafter.h"
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "text/sampling.h"
 #include "text/token_constraint.h"
 #include "text/tokenizer.h"

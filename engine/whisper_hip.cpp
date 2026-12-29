@@ -13,7 +13,7 @@
 
 #include "whisper_backend.h"
 
-#include "hip_runtime.h"
+#include "backend/hip/hip_runtime.h"
 
 #include <algorithm>
 #include <bit>

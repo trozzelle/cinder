@@ -7,7 +7,7 @@
  * hot-swap, unload, and quantized base weights).
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
 #include "formats/lora.h"

@@ -12,8 +12,8 @@
  *      secondary-snap preservation on SSD, record_hit() disk-hit accounting,
  *      flush_to_disk + reopen, clear semantics, and multi-thread stress)
  */
-#include "backend.h"
-#include "backend_state_coordinator.h"
+#include "backend/common/backend.h"
+#include "backend/common/backend_state_coordinator.h"
 #include "core/model_config.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"

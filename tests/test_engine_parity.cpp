@@ -22,7 +22,7 @@
  * Pass --cpu-only for pure CPU+scheduler ASan/UBSan execution.
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "fit/cli_options.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"

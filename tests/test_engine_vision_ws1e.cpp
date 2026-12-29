@@ -10,7 +10,7 @@
  *   5. Llama 4 ViT CPU oracle parity (single-tile + multi-tile + GGUF llama4 mmproj)
  *   6. Gemma 4 text-decoder SWA blockwise bidirectional vs global causal attention
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"
 #include "base/json.h"

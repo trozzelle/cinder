@@ -4,7 +4,7 @@
  */
 
 #include "formats/awq_gptq_safetensors.h"
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
 #include "formats/model_store.h"

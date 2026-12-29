@@ -15,8 +15,8 @@
  *    CINDER_REQUIRE_HIP=1; a skip is never a hardware pass.
  */
 
-#include "backend.h"
-#include "backend_hip.h"
+#include "backend/common/backend.h"
+#include "backend/hip/backend_hip.h"
 #include "formats/gguf.h"
 #include "formats/hf_config.h"
 #include "base/json.h"

@@ -9,7 +9,7 @@
 #define CINDER_ENGINE_MODEL_SESSION_BOOTSTRAP_H
 
 #include "core/engine_options.h"
-#include "hip_runtime.h"
+#include "backend/hip/hip_runtime.h"
 #include "kokoro_backend.h"
 #include "core/model_config.h"
 #include "fit/model_fit.h"

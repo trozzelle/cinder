@@ -10,7 +10,7 @@
  *   3. Canonical ggml_type_index() 26-type bijection and Unknown/-1 handling.
  */
 #include "audio_vlm_backend.h"
-#include "hip_runtime.h"
+#include "backend/hip/hip_runtime.h"
 #include "base/json.h"
 #include "kokoro_backend.h"
 #include "mini_gguf.h"

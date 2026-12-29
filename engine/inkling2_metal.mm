@@ -21,16 +21,16 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "inkling2_model.h"
 #include "shared/metal_params.h"
 #include "base/log.h"
-#include "metal_quant_ops.h"
-#include "metal_runtime.h"
+#include "backend/metal/quant/metal_quant_ops.h"
+#include "backend/metal/metal_runtime.h"
 #include "core/moe_grouping.h"
 #include "quant/quant_format.h"
-#include "scope_capture.h"
+#include "backend/common/scope_capture.h"
 #include "core/scope_types.h"
 
 #include <algorithm>

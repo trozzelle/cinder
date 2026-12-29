@@ -38,12 +38,12 @@ SELF_TEST = "--self-test" in ARGS
 RAW_STR_START_RE = re.compile(r'(?:u8|u|U|L)?R"([^\s()\\]{0,16})\(')
 
 # Check 1: Metal bring-up owner
-METAL_OWNERS = frozenset({"engine/metal_runtime.h", "engine/metal_runtime.mm"})
+METAL_OWNERS = frozenset({"src/backend/metal/metal_runtime.h", "src/backend/metal/metal_runtime.mm"})
 METAL_TRANSITIONAL_ALLOWLIST = frozenset()
 METAL_CREATE_PAT = re.compile(r"\b(?:macrdna_metal_ctx_create|MTLCreateSystemDefaultDevice)\b")
 
 # Check 2: HIP/CUDA bring-up owner
-HIP_OWNERS = frozenset({"engine/hip_runtime.h", "engine/hip_runtime.cpp"})
+HIP_OWNERS = frozenset({"src/backend/hip/hip_runtime.h", "src/backend/hip/hip_runtime.cpp"})
 NON_GPU_DLOPEN_ALLOWLIST = frozenset(
     {
         "engine/kokoro_g2p.cpp",  # dynamic lookup of libespeak-ng C API (non-GPU)
@@ -238,17 +238,17 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         return p.read_text(encoding="utf-8")
 
     for req in (
-        "engine/metal_runtime.h",
-        "engine/metal_runtime.mm",
-        "engine/hip_runtime.h",
-        "engine/hip_runtime.cpp",
+        "src/backend/metal/metal_runtime.h",
+        "src/backend/metal/metal_runtime.mm",
+        "src/backend/hip/hip_runtime.h",
+        "src/backend/hip/hip_runtime.cpp",
         "src/formats/weight_materializer.h",
         "src/formats/weight_materializer.cpp",
         "src/quant/quant_format.h",
-        "engine/metal_quant_ops.mm",
-        "engine/hip_quant_ops.cpp",
+        "src/backend/metal/quant/metal_quant_ops.mm",
+        "src/backend/hip/quant/hip_quant_ops.cpp",
         "src/fit/model_fit.h",
-        "engine/backend.h",
+        "src/backend/common/backend.h",
         "engine/spec_drafter.h",
     ):
         if not (root / req).is_file():
@@ -268,18 +268,18 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
             if rel not in METAL_OWNERS and rel not in METAL_TRANSITIONAL_ALLOWLIST:
                 if METAL_CREATE_PAT.search(code):
                     errors.append(
-                        f"{rel}: direct Metal bring-up forbidden outside engine/metal_runtime.{{h,mm}} (ADR 0003)"
+                        f"{rel}: direct Metal bring-up forbidden outside src/backend/metal/metal_runtime.{{h,mm}} (ADR 0003)"
                     )
 
             # Check 2: Single HIP/CUDA bring-up owner
             if rel not in HIP_OWNERS and rel not in HIP_TRANSITIONAL_ALLOWLIST:
                 if rel not in NON_GPU_DLOPEN_ALLOWLIST and HIP_DLOPEN_PAT.search(code):
                     errors.append(
-                        f"{rel}: direct dlopen() forbidden outside engine/hip_runtime.{{h,cpp}} (ADR 0003)"
+                        f"{rel}: direct dlopen() forbidden outside src/backend/hip/hip_runtime.{{h,cpp}} (ADR 0003)"
                     )
                 if HIP_MODLOAD_PAT.search(code):
                     errors.append(
-                        f"{rel}: direct HIP/CUDA module load forbidden outside engine/hip_runtime.{{h,cpp}} (ADR 0003)"
+                        f"{rel}: direct HIP/CUDA module load forbidden outside src/backend/hip/hip_runtime.{{h,cpp}} (ADR 0003)"
                     )
 
             # Check 3: No duplicate ggml_type_index / legacy ggml_variant
@@ -310,21 +310,21 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "src/fit/cli_options.h",
         "src/fit/model_memory_geometry.h",
         "src/fit/model_memory_geometry.cpp",
-        "engine/scope_capture.h",
-        "engine/scope_capture.cpp",
+        "src/backend/common/scope_capture.h",
+        "src/backend/common/scope_capture.cpp",
         "src/core/snapshot_disk_codec.h",
         "src/core/snapshot_disk_codec.cpp",
     ):
         if (root / rel).is_file():
             errors.extend(walk_zero_gpu_includes(root, rel))
 
-    # Check 5: Zero dflash2 or eagle3 method declarations in engine/backend.h
-    backend_src = read_rel("engine/backend.h")
+    # Check 5: Zero dflash2 or eagle3 method declarations in src/backend/common/backend.h
+    backend_src = read_rel("src/backend/common/backend.h")
     if backend_src:
         backend_code = strip_c_comments_and_strings(backend_src, keep_strings=False)
         for m in BACKEND_DRAFTER_DECL_PAT.finditer(backend_code):
             errors.append(
-                f"engine/backend.h: drafter-specific declaration '{m.group(0).rstrip('(').strip()}' "
+                f"src/backend/common/backend.h: drafter-specific declaration '{m.group(0).rstrip('(').strip()}' "
                 "forbidden; use SidecarDrafterHost (ADR 0003)"
             )
 
@@ -356,22 +356,22 @@ def _write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
 
 def run_self_tests() -> None:
     good = {
-        "engine/metal_runtime.h": "#pragma once\n",
-        "engine/metal_runtime.mm": "int x = macrdna_metal_ctx_create(nullptr);\n",
-        "engine/hip_runtime.h": "#pragma once\n",
-        "engine/hip_runtime.cpp": "void *p = dlopen(\"x\", 0); hipModuleLoadData(nullptr, nullptr);\n",
+        "src/backend/metal/metal_runtime.h": "#pragma once\n",
+        "src/backend/metal/metal_runtime.mm": "int x = macrdna_metal_ctx_create(nullptr);\n",
+        "src/backend/hip/hip_runtime.h": "#pragma once\n",
+        "src/backend/hip/hip_runtime.cpp": "void *p = dlopen(\"x\", 0); hipModuleLoadData(nullptr, nullptr);\n",
         "src/formats/weight_materializer.h": "#pragma once\n",
         "src/formats/weight_materializer.cpp": "int f() { return 0; }\n",
         "src/quant/quant_format.h": (
             "inline constexpr size_t kGgmlTypeCount = 26u;\n"
             "inline int ggml_type_index(GgmlType t) { return 0; }\n"
         ),
-        "engine/metal_quant_ops.mm": "int k() { return ggml_type_index(GgmlType::F32); }\n",
-        "engine/hip_quant_ops.cpp": "int k() { return ggml_type_index(GgmlType::F32); }\n",
+        "src/backend/metal/quant/metal_quant_ops.mm": "int k() { return ggml_type_index(GgmlType::F32); }\n",
+        "src/backend/hip/quant/hip_quant_ops.cpp": "int k() { return ggml_type_index(GgmlType::F32); }\n",
         "engine/kokoro_g2p.cpp": "void *h = ::dlopen(\"libespeak-ng.dylib\", 0);\n",
         "src/core/engine_options.h": "#pragma once\n",
         "src/fit/model_fit.h": '#include "core/engine_options.h"\n',
-        "engine/backend.h": (
+        "src/backend/common/backend.h": (
             "// (DFlash2, EAGLE-3 sidecar capability)\n"
             "class ComputeBackend { public: virtual SidecarDrafterHost *sidecar_drafter_host(); };\n"
         ),
@@ -421,11 +421,11 @@ def run_self_tests() -> None:
 
     # Negative 3: duplicate ggml_type_index or legacy ggml_variant
     errs = run_tree(
-        {"engine/hip_quant_ops.cpp": "int ggml_type_index(GgmlType t) { return 0; }\n"}
+        {"src/backend/hip/quant/hip_quant_ops.cpp": "int ggml_type_index(GgmlType t) { return 0; }\n"}
     )
     assert len(errs) == 1 and "duplicate ggml_type_index" in errs[0], errs
     errs = run_tree(
-        {"engine/metal_quant_ops.mm": "int ggml_variant(GgmlType t) { return 0; }\n"}
+        {"src/backend/metal/quant/metal_quant_ops.mm": "int ggml_variant(GgmlType t) { return 0; }\n"}
     )
     assert len(errs) == 1 and "legacy ggml_variant" in errs[0], errs
 
@@ -507,7 +507,7 @@ def run_self_tests() -> None:
     assert (
         run_tree(
             {
-                "engine/backend.h": (
+                "src/backend/common/backend.h": (
                     "/* DFlash2 / EAGLE-3 */\n"
                     'const char *note = "dflash2_step() eagle3_step()";\n'
                     "class ComputeBackend { virtual SidecarDrafterHost *sidecar_drafter_host(); };\n"
@@ -517,10 +517,10 @@ def run_self_tests() -> None:
         == []
     )
 
-    # Negative 5: dflash2 or eagle3 method declarations in engine/backend.h
+    # Negative 5: dflash2 or eagle3 method declarations in src/backend/common/backend.h
     errs = run_tree(
         {
-            "engine/backend.h": (
+            "src/backend/common/backend.h": (
                 "class ComputeBackend { virtual int load_dflash2_drafter(const char *p); };\n"
             )
         }
@@ -528,7 +528,7 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "drafter-specific declaration" in errs[0], errs
     errs = run_tree(
         {
-            "engine/backend.h": (
+            "src/backend/common/backend.h": (
                 "class ComputeBackend { virtual int eagle3_forward(int tok); };\n"
             )
         }

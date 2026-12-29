@@ -24,13 +24,13 @@
 #import <Metal/Metal.h>
 #import <mach-o/dyld.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "fitq_test_helpers.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
 #include "shared/metal_params.h"
-#include "metal_quant_fitq.h"
-#include "metal_quant_ops.h"
+#include "backend/metal/quant/metal_quant_fitq.h"
+#include "backend/metal/quant/metal_quant_ops.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "quant/quant_fitq.h"

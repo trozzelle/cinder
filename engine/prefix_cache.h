@@ -9,7 +9,7 @@
 #ifndef CINDER_ENGINE_PREFIX_CACHE_H
 #define CINDER_ENGINE_PREFIX_CACHE_H
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "prefix_disk_store.h"
 #include "scheduler.h"
 

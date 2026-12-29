@@ -21,15 +21,15 @@
  * window. One in-order stream carries the forward pass.
  */
 
-#include "backend.h"
-#include "hip_graph_cache.h"
-#include "hip_quant_ops.h"
-#include "hip_runtime.h"
+#include "backend/common/backend.h"
+#include "backend/hip/hip_graph_cache.h"
+#include "backend/hip/quant/hip_quant_ops.h"
+#include "backend/hip/hip_runtime.h"
 #include "inkling2_model.h"
 #include "base/log.h"
 #include "core/moe_grouping.h"
 #include "quant/quant_format.h"
-#include "scope_capture.h"
+#include "backend/common/scope_capture.h"
 #include "core/scope_types.h"
 
 #include <algorithm>

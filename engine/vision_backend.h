@@ -8,7 +8,7 @@
 #ifndef CINDER_ENGINE_VISION_BACKEND_H
 #define CINDER_ENGINE_VISION_BACKEND_H
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/model_store.h"
 #include "core/vision_config.h"
 #include "vision_preprocess.h"

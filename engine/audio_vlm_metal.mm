@@ -18,7 +18,7 @@
 #include "audio_mel.h"
 #include "audio_vlm_backend.h"
 #include "base/log.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 
 #include <algorithm>
 #include <cerrno>

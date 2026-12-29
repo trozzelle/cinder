@@ -10,7 +10,7 @@
  *     StateSnapshot isolation (including QSA kpool + PLE), negative/contract
  *     validation, and ComputeBackend base-class defaults.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "fit/cli_options.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"

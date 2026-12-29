@@ -14,7 +14,7 @@
 
 #include "shared/metal_params.h"
 #include "base/log.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 #include "vision_backend.h"
 
 #include <algorithm>

@@ -72,13 +72,13 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
-#include "backend_state_coordinator.h"
+#include "backend/common/backend.h"
+#include "backend/common/backend_state_coordinator.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
-#include "hip_quant_ops.h"
+#include "backend/hip/quant/hip_quant_ops.h"
 #include "base/json.h"
-#include "metal_quant_ops.h"
+#include "backend/metal/quant/metal_quant_ops.h"
 #include "shared/metal_params.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"

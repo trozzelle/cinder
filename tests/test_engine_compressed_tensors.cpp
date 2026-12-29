@@ -15,7 +15,7 @@
  *   - end-to-end CpuRefBackend prefill + decode parity against equivalent
  *     dequantized F32 reference models.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
 #include "core/model_config.h"

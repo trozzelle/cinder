@@ -41,6 +41,13 @@ int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScali
 /* True when layer `l` should use the unscaled local SWA RoPE table (rope_theta_local). */
 bool rope_uses_local_table(const ModelConfig &cfg, uint32_t layer);
 
+/*
+ * Build per-rotary-pair axis lookup table of length rotary_dim / 2 with entries
+ * in {0 = T, 1 = H, 2 = W} matching upstream contiguous and interleaved MRoPE.
+ */
+void vision_build_mrope_axis_lut(const MropeParams &mrope, uint32_t rotary_dim,
+                                 std::vector<uint8_t> &out_lut);
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_ROPE_MATH_H */

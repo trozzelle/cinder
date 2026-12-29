@@ -15,12 +15,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "inkling2_model.h"
 #include "shared/metal_params.h"
 #include "quant/ggml_dequant.h"
 #include "inkling2_synth.h"
-#include "metal_quant_ops.h"
+#include "backend/metal/quant/metal_quant_ops.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "core/moe_grouping.h"

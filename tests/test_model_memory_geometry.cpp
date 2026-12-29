@@ -10,7 +10,7 @@
  *    and Qwen35 (GatedDeltaNet + SWA)
  *  - Drafter sizing monotonicity and MLA/partition scratch estimators
  */
-#include "backend_state_coordinator.h"
+#include "backend/common/backend_state_coordinator.h"
 #include "fit/model_fit.h"
 #include "fit/model_memory_geometry.h"
 

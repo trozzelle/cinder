@@ -18,7 +18,7 @@
 
 #include "quant/ggml_dequant.h"
 #include "shared/metal_params.h"
-#include "metal_quant_ops.h"
+#include "backend/metal/quant/metal_quant_ops.h"
 #include "core/model_config.h"
 #include "core/moe_grouping.h"
 #include "quant/quant_awq_gptq.h"

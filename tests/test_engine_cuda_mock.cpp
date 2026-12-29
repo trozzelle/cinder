@@ -11,10 +11,10 @@
  *   7. Dual-GPU modes with GpuChoice::Cuda cleanly return -ENOTSUP
  */
 #include "base/artifact_paths.h"
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "fit/cli_options.h"
 #include "formats/gguf.h"
-#include "hip_graph_cache.h"
+#include "backend/hip/hip_graph_cache.h"
 #include "base/json.h"
 #include "mini_gguf.h"
 #include "mock_cuda.h"

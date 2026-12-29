@@ -16,7 +16,7 @@
 
 #include "audio_mel.h"
 #include "base/log.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 #include "tts_backend.h"
 
 #include <algorithm>

@@ -9,7 +9,7 @@
  *   - Live loopback CinderServer (/health, /v1/models, /v1/status, /metrics,
  *     /v1/chat/completions streaming & non-streaming, /v1/completions, disconnect cancel, stop())
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "inkling2_synth.h"
 #include "base/json.h"
 #include "base/model_alias.h"

@@ -17,9 +17,9 @@
  *                                  broadcast, odd-shape FP16 GEMM, segmented bidirectional attention).
  *                                  Requires CINDER_HSACO (see `make test-engine-vision-hip`).
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "base/artifact_paths.h"
-#include "hip_graph_cache.h"
+#include "backend/hip/hip_graph_cache.h"
 #include "mock_hip.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"

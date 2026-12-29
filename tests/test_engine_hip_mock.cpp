@@ -14,18 +14,18 @@
  *      rejection, GEMV / WMMA / MoE decode / token-grouped MoE routing, grid geometry and grouped veto
  */
 #include "base/artifact_paths.h"
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "fit/cli_options.h"
 #include "fit/head_screen.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
 #include "formats/gguf.h"
-#include "hip_graph_cache.h"
-#include "hip_quant_awq_gptq.h"
-#include "hip_quant_exl3.h"
-#include "hip_quant_fitq.h"
-#include "hip_quant_fp4.h"
-#include "hip_quant_ops.h"
+#include "backend/hip/hip_graph_cache.h"
+#include "backend/hip/quant/hip_quant_awq_gptq.h"
+#include "backend/hip/quant/hip_quant_exl3.h"
+#include "backend/hip/quant/hip_quant_fitq.h"
+#include "backend/hip/quant/hip_quant_fp4.h"
+#include "backend/hip/quant/hip_quant_ops.h"
 #include "base/json.h"
 #include "formats/lora.h"
 #include "mini_gguf.h"

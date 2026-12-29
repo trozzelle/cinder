@@ -10,7 +10,7 @@
  * bidirectional models must own no KV blocks, and every model without an LM head must report -ENOTSUP
  * from final_norm_and_lm_head().
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/encoder_model.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"

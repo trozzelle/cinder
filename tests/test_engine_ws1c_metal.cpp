@@ -14,7 +14,7 @@
  *   dt clamps, prefill vs step decode, batched vs solo decode, StateSnapshot (Fp32 / Bf16 / Q8_0), recurrent history
  *   rollback, and DualGpuEngine SingleMetal / PrefixCache / LayerSplit / ExpertSplit / PrefillDecode.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
 #include "base/json.h"

@@ -15,8 +15,8 @@
  *
  * Set CINDER_TEST_SKIP_METAL=1 to run only the CPU halves (fixture validation without a GPU).
  */
-#include "backend.h"
-#include "kv_block_pool.h"
+#include "backend/common/backend.h"
+#include "backend/common/kv_block_pool.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "quant/quant_format.h"

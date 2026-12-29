@@ -10,7 +10,7 @@
  *     and exact top_logprobs trimming when client requests smaller top_logprobs
  *   - StopSequenceFilter holdback alignment for scope token events
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "inkling2_synth.h"
 #include "base/json.h"
 #include "formats/model_store.h"

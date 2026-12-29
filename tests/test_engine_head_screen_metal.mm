@@ -9,14 +9,14 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf_writer.h"
 #include "fit/head_screen.h"
 #include "base/json.h"
 #include "formats/lora.h"
-#include "metal_quant_ops.h"
-#include "metal_residency.h"
+#include "backend/metal/quant/metal_quant_ops.h"
+#include "backend/metal/metal_residency.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "quant/quant_encode.h"

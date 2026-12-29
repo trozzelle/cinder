@@ -9,7 +9,7 @@
 #ifndef CINDER_ENGINE_PREFIX_DISK_STORE_H
 #define CINDER_ENGINE_PREFIX_DISK_STORE_H
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "core/snapshot_disk_codec.h"
 
 #include <array>

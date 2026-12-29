@@ -14,9 +14,9 @@
 
 #include "calibrate_probe.h"
 
-#include "hip_quant_ops.h"
-#include "hip_runtime.h"
-#include "metal_runtime.h"
+#include "backend/hip/quant/hip_quant_ops.h"
+#include "backend/hip/hip_runtime.h"
+#include "backend/metal/metal_runtime.h"
 #include "quant/quant_format.h"
 
 #include <macrdna/metal.h>

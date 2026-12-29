@@ -8,7 +8,7 @@
  *   3. BackendStateCoordinator::restore_state_snapshot_slot rollback on failing
  *      transfer_batch (-EIO) with zero leaked physical blocks and non-KV reset
  */
-#include "backend_state_coordinator.h"
+#include "backend/common/backend_state_coordinator.h"
 #include "core/snapshot_disk_codec.h"
 
 #include <atomic>

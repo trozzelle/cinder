@@ -19,7 +19,7 @@
  *      and 1-layer Qwen35Moe with heterogeneous mixed-code routed experts
  *      (t2p5, t3p5, t4, plain8) vs F32 reference.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/fitq_store.h"
 #include "fitq_test_helpers.h"
 #include "quant/ggml_dequant.h"

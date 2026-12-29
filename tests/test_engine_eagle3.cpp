@@ -13,7 +13,7 @@
  *      standalone Eagle3CpuRunner, and rollback/reset).
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "formats/eagle3_model.h"
 #include "mini_gguf.h"
 #include "formats/model_store.h"

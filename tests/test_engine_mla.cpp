@@ -11,7 +11,7 @@
  *     independent textbook model: prefill, chunked prefill, decode, batched
  *     slots, snapshots and embedded MTP.
  */
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "formats/gguf.h"
 #include "base/json.h"

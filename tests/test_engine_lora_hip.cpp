@@ -15,7 +15,7 @@
  *      keep HeadScreen active and deactivation restores HeadScreen)
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "quant/ggml_dequant.h"
 #include "formats/lora.h"
 #include "mini_gguf.h"

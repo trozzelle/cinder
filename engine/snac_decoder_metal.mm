@@ -13,7 +13,7 @@
 #import <Metal/Metal.h>
 
 #include "base/log.h"
-#include "metal_runtime.h"
+#include "backend/metal/metal_runtime.h"
 #include "snac_decoder_backend.h"
 
 #include <algorithm>

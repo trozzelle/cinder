@@ -11,7 +11,7 @@
  *      base without --dequantize (-ENOTSUP).
  */
 
-#include "backend.h"
+#include "backend/common/backend.h"
 #include "cli/cinder_merge.h"
 #include "quant/ggml_dequant.h"
 #include "base/json.h"
