@@ -14,8 +14,8 @@
 #include "fit/cli_options.h"
 #include "mini_gguf.h"
 #include "fit/model_fit.h"
-#include "scheduler.h"
-#include "spec_adaptive.h"
+#include "runtime/scheduler/scheduler.h"
+#include "runtime/spec/spec_adaptive.h"
 
 #include <cmath>
 #include <cstdio>

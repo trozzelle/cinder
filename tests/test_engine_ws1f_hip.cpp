@@ -29,7 +29,7 @@
 #include "quant/quant_format.h"
 #include "quant/quant_fp4.h"
 #include "core/scope_types.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>

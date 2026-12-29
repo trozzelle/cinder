@@ -3,7 +3,7 @@
  *
  * Offline + ASan unit tests for engine/responses_store.{h,cpp}.
  */
-#include "responses_store.h"
+#include "server/responses_store.h"
 
 #include <atomic>
 #include <cstdio>

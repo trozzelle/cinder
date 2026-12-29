@@ -6,8 +6,8 @@
  *   - engine/server_openai.{h,cpp} request parsers and JSON/SSE formatters
  *   - engine/server_audio.{h,cpp} multipart/JSON parsers and response formatters
  */
-#include "server_audio.h"
-#include "server_openai.h"
+#include "server/routes/server_audio.h"
+#include "server/routes/server_openai.h"
 
 #include "base/json.h"
 #include "text/tokenizer.h"

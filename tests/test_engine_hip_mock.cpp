@@ -37,8 +37,8 @@
 #include "quant/quant_format.h"
 #include "quant/quant_fp4.h"
 #include "core/rope_math.h"
-#include "scheduler.h"
-#include "spec_drafter.h"
+#include "runtime/scheduler/scheduler.h"
+#include "runtime/spec/spec_drafter.h"
 #include "core/scope_types.h"
 
 #include <algorithm>

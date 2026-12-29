@@ -9,7 +9,7 @@
 #include "fit/calibration.h"
 #include "fit/cli_options.h"
 #include "fit/model_fit.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 
 #include <cassert>
 #include <cerrno>

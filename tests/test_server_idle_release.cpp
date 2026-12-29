@@ -15,8 +15,8 @@
 #include "base/json.h"
 #include "base/keep_awake.h"
 #include "formats/model_store.h"
-#include "scheduler.h"
-#include "server.h"
+#include "runtime/scheduler/scheduler.h"
+#include "server/server.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

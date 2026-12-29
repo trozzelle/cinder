@@ -25,6 +25,38 @@ def _find_clang_format() -> str | None:
 
 
 class FormatDiffTest(unittest.TestCase):
+    def test_matches_pathspecs(self) -> None:
+        self.assertTrue(format_diff.matches_pathspecs("src/base/a.cpp", []))
+        self.assertTrue(
+            format_diff.matches_pathspecs(
+                "src/base/a.cpp", ["apps", "src", ":(exclude)third_party"]
+            )
+        )
+        # Sibling prefix boundary: "src" must not match "src_other/a.cpp"
+        self.assertFalse(format_diff.matches_pathspecs("src_other/a.cpp", ["src"]))
+        # Leading ./ normalization on both includes and excludes
+        self.assertTrue(format_diff.matches_pathspecs("src/a.cpp", ["./src/"]))
+        self.assertFalse(
+            format_diff.matches_pathspecs(
+                "third_party/foo.cpp", [".", ":(exclude)./third_party"]
+            )
+        )
+        # :! and :^ exclude shorthands
+        self.assertFalse(
+            format_diff.matches_pathspecs("third_party/a.cpp", [".", ":!third_party"])
+        )
+        self.assertFalse(
+            format_diff.matches_pathspecs("third_party/a.cpp", [".", ":^third_party"])
+        )
+        # Glob wildcards in includes and excludes
+        self.assertTrue(format_diff.matches_pathspecs("src/base/a.cpp", ["src/*.cpp"]))
+        self.assertFalse(format_diff.matches_pathspecs("src/base/a.h", ["src/*.cpp"]))
+        self.assertFalse(
+            format_diff.matches_pathspecs(
+                "src/base/foo_gen.cpp", ["src", ":(exclude)*_gen.cpp"]
+            )
+        )
+
     def test_parse_changed_ranges_skips_deletions_and_filters_extensions(self) -> None:
         diff = (
             "diff --git a/engine/a.cpp b/src/base/a.cpp\n"
@@ -112,7 +144,6 @@ class FormatDiffTest(unittest.TestCase):
                     "--check",
                     "--",
                     "src",
-                    "engine",
                 ],
                 capture_output=True,
                 text=True,
@@ -137,7 +168,6 @@ class FormatDiffTest(unittest.TestCase):
                     "--check",
                     "--",
                     "src",
-                    "engine",
                 ],
                 capture_output=True,
                 text=True,

@@ -72,6 +72,10 @@ MODALITY_FAMILIES = frozenset({"vision", "audio", "stt", "tts", "inkling2"})
 ZERO_GPU_SUBSYSTEMS = frozenset(
     {"base", "core", "quant", "formats", "text", "fit", "cli"}
 )
+ZERO_GPU_SCOPE_STORE_DEPS = frozenset(
+    {"base", "core", "quant", "formats", "text", "fit"}
+)
+SCOPE_STORE_CONSUMERS = frozenset({"cli", "runtime"})
 FORBIDDEN_GPU_INCLUDE_PREFIXES = (
     "Metal/",
     "Foundation/",
@@ -292,6 +296,15 @@ def _check_two_level_include(
     errors: list[str],
 ) -> None:
     subsys = src_rel.parts[0]
+    if (
+        subsys == "scope"
+        and len(src_rel.parts) < 3
+        and len(inc_parts) >= 3
+        and inc_parts[1] == "store"
+        and "internal" in inc_parts
+    ):
+        errors.append(f"{rel_repo}: includes private internal header {inc!r}")
+        return
     if len(src_rel.parts) < 3 or len(inc_parts) < 2:
         return
     src_subpkg = src_rel.parts[1]
@@ -319,6 +332,11 @@ def _check_two_level_include(
     ):
         if src_subpkg != tgt_subpkg and "internal" in inc_parts:
             errors.append(f"{rel_repo}: includes private internal header {inc!r}")
+    elif subsys == "scope" and src_subpkg == "store":
+        if len(inc_parts) < 3 or inc_parts[1] != "store":
+            errors.append(
+                f"{rel_repo}: layer violation (scope/store cannot include non-store scope via {inc!r})"
+            )
 
 
 def check_src_dag_and_zero_gpu(repo_root: pathlib.Path, errors: list[str]) -> None:
@@ -358,16 +376,23 @@ def check_src_dag_and_zero_gpu(repo_root: pathlib.Path, errors: list[str]) -> No
                 )
                 continue
 
-        if subsys in ZERO_GPU_SUBSYSTEMS and p.suffix in OBJC_EXTS:
+        is_scope_store = (
+            subsys == "scope" and len(rel.parts) >= 3 and rel.parts[1] == "store"
+        )
+        is_zero_gpu = (subsys in ZERO_GPU_SUBSYSTEMS) or is_scope_store
+        if is_zero_gpu and p.suffix in OBJC_EXTS:
+            layer_label = "scope/store" if is_scope_store else subsys
             errors.append(
-                f"{rel_repo}: zero-GPU violation (Objective-C/C++ file in src/{subsys}/)"
+                f"{rel_repo}: zero-GPU violation (Objective-C/C++ file in src/{layer_label}/)"
             )
 
-        allowed = ALLOWED_LAYER_DEPS[subsys]
+        allowed = (
+            ZERO_GPU_SCOPE_STORE_DEPS if is_scope_store else ALLOWED_LAYER_DEPS[subsys]
+        )
         raw_text = p.read_text(encoding="utf-8", errors="ignore")
         cleaned = strip_comments_and_raw_strings(raw_text)
 
-        if subsys in ZERO_GPU_SUBSYSTEMS:
+        if is_zero_gpu:
             for mod in AT_IMPORT_RE.findall(cleaned):
                 errors.append(f"{rel_repo}: zero-GPU violation uses @import {mod}")
 
@@ -381,7 +406,7 @@ def check_src_dag_and_zero_gpu(repo_root: pathlib.Path, errors: list[str]) -> No
                 )
                 continue
 
-            if subsys in ZERO_GPU_SUBSYSTEMS:
+            if is_zero_gpu:
                 for pref in FORBIDDEN_GPU_INCLUDE_PREFIXES:
                     if norm_inc.startswith(pref):
                         errors.append(
@@ -398,9 +423,15 @@ def check_src_dag_and_zero_gpu(repo_root: pathlib.Path, errors: list[str]) -> No
                     errors.append(
                         f"{rel_repo}: includes private internal header {inc!r}"
                     )
+                target_is_scope_store = (
+                    target_subsys == "scope" and len(parts) >= 3 and parts[1] == "store"
+                )
+                if target_is_scope_store and subsys in SCOPE_STORE_CONSUMERS:
+                    continue
                 if target_subsys not in allowed:
+                    layer_label = "scope/store" if is_scope_store else subsys
                     errors.append(
-                        f"{rel_repo}: layer violation ({subsys} cannot include {target_subsys} via {inc!r})"
+                        f"{rel_repo}: layer violation ({layer_label} cannot include {target_subsys} via {inc!r})"
                     )
             else:
                 _check_two_level_include(rel_repo, src_posix, inc, parts, errors)

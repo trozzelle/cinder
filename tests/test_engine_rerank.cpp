@@ -18,8 +18,8 @@
 #include "core/model_config.h"
 #include "fit/model_fit.h"
 #include "formats/model_store.h"
-#include "scheduler.h"
-#include "server.h"
+#include "runtime/scheduler/scheduler.h"
+#include "server/server.h"
 #include "test_fixtures.h"
 #include <algorithm>
 #include <arpa/inet.h>

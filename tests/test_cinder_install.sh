@@ -272,9 +272,9 @@ if CINDER_RELEASE_BASE_URL="file://$TMP_DIST" sh "$RENDERED_INSTALL" --no-deps -
 fi
 
 FAKE_SRC_CHECKOUT="$TMP_ROOT/fake_checkout"
-mkdir -p "$FAKE_SRC_CHECKOUT/engine"
-: > "$FAKE_SRC_CHECKOUT/Makefile"
-: > "$FAKE_SRC_CHECKOUT/engine/server.cpp"
+mkdir -p "$FAKE_SRC_CHECKOUT/src/server"
+: > "$FAKE_SRC_CHECKOUT/CMakeLists.txt"
+: > "$FAKE_SRC_CHECKOUT/src/server/server.cpp"
 if CINDER_RELEASE_BASE_URL="file://$TMP_DIST" sh "$RENDERED_INSTALL" --no-deps --prefix "$FAKE_SRC_CHECKOUT" --dry-run >/dev/null 2>&1; then
   fail "install-release.sh must refuse source checkout prefix"
 fi

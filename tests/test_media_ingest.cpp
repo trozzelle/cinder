@@ -7,7 +7,7 @@
  *   - Reference audio data URI decoding, extension hint inference & size limit
  *   - OpenAI input_audio decoding & format validation
  */
-#include "media_ingest.h"
+#include "server/media_ingest.h"
 #include "base/json.h"
 
 #include <cerrno>

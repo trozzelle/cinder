@@ -9,10 +9,10 @@
  *     envelopes, --api-key, the loopback Host check and request-size limits.
  */
 #include "base/json.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 #include "scripted_qwen3_synth.h"
-#include "server.h"
-#include "server_ollama.h"
+#include "server/server.h"
+#include "server/routes/server_ollama.h"
 
 #include <arpa/inet.h>
 #include <cerrno>

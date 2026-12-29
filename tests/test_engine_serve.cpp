@@ -15,14 +15,14 @@
 #include "base/model_alias.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "prefix_cache.h"
+#include "runtime/cache/prefix_cache.h"
 #include "quant/quant_format.h"
 #include "text/reasoning_parser.h"
 #include "text/sampling.h"
-#include "scheduler.h"
-#include "server.h"
-#include "server_anthropic.h"
-#include "server_responses.h"
+#include "runtime/scheduler/scheduler.h"
+#include "server/server.h"
+#include "server/routes/server_anthropic.h"
+#include "server/routes/server_responses.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

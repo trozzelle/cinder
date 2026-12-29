@@ -15,8 +15,8 @@
 #include "base/json.h"
 #include "formats/model_store.h"
 #include "text/sampling.h"
-#include "scheduler.h"
-#include "scope_lens.h"
+#include "runtime/scheduler/scheduler.h"
+#include "scope/store/scope_lens.h"
 #include "core/scope_types.h"
 #include "text/tokenizer.h"
 #include <cmath>

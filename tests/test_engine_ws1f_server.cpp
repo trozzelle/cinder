@@ -22,8 +22,8 @@
 #include "formats/model_store.h"
 #include "quant/quant_encode.h"
 #include "quant/quant_format.h"
-#include "scheduler.h"
-#include "server.h"
+#include "runtime/scheduler/scheduler.h"
+#include "server/server.h"
 
 #include <arpa/inet.h>
 #include <algorithm>

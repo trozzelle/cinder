@@ -17,7 +17,7 @@
 #include "mini_gguf.h"
 #include "core/model_config.h"
 #include "text/sampling.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 
 #include <algorithm>
 #include <atomic>

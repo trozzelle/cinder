@@ -15,7 +15,7 @@
 #include "base/json.h"
 #include "fit/model_fit.h"
 #include "formats/model_store.h"
-#include "server.h"
+#include "server/server.h"
 #include "core/tts_config.h"
 
 #include <algorithm>

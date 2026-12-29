@@ -29,7 +29,7 @@
 #include "text/grammar.h"
 #include "base/json.h"
 #include "core/model_config.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 #include "text/tokenizer.h"
 
 #include <algorithm>

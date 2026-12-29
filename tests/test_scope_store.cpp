@@ -10,8 +10,8 @@
  *   - Read-only ~/.metalscope/ J-lens + concept importer with shape validation
  */
 #include "base/json.h"
-#include "scope_lens.h"
-#include "scope_store.h"
+#include "scope/store/scope_lens.h"
+#include "scope/store/scope_store.h"
 
 #include <sqlite3.h>
 #include <cerrno>

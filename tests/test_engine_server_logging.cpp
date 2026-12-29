@@ -15,7 +15,7 @@
 #include "base/http_transport.h"
 #include "base/json.h"
 #include "base/log.h"
-#include "server.h"
+#include "server/server.h"
 
 #include <arpa/inet.h>
 #include <atomic>

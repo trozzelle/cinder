@@ -11,8 +11,7 @@
 #include "base/http_transport.h"
 #include "base/json.h"
 #include "base/net_socket.h"
-#include "scope_router.h"
-#include "scope_store.h"
+#include "scope/store/scope_store.h"
 
 #include <algorithm>
 #include <arpa/inet.h>

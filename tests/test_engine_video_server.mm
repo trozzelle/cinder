@@ -16,9 +16,9 @@
 #include "cli/cinder_router_config.h"
 #include "fit/cli_options.h"
 #include "base/json.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 #include "scripted_qwen3_synth.h"
-#include "server.h"
+#include "server/server.h"
 #include "core/vision_config.h"
 #include "modalities/vision/vision_video.h"
 

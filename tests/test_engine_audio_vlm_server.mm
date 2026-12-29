@@ -19,8 +19,8 @@
 #include "core/audio_vlm_config.h"
 #include "base/json.h"
 #include "fit/model_fit.h"
-#include "scheduler.h"
-#include "server.h"
+#include "runtime/scheduler/scheduler.h"
+#include "server/server.h"
 #include "text/tokenizer.h"
 
 #include <arpa/inet.h>

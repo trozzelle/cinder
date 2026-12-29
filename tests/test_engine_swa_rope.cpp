@@ -21,7 +21,7 @@
 #include <memory>
 #include "core/rope_math.h"
 #include "text/tokenizer.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 
 #include <cerrno>
 #include <cmath>

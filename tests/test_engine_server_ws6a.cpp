@@ -14,7 +14,7 @@
 
 #include "base/json.h"
 #include "mini_gguf.h"
-#include "server.h"
+#include "server/server.h"
 
 #include <arpa/inet.h>
 #include <cerrno>

@@ -12,11 +12,11 @@
  */
 #include "inkling2_synth.h"
 #include "base/json.h"
-#include "scheduler.h"
-#include "scope_fit.h"
-#include "scope_jobs.h"
-#include "scope_lens.h"
-#include "scope_store.h"
+#include "runtime/scheduler/scheduler.h"
+#include "scope/scope_fit.h"
+#include "scope/scope_jobs.h"
+#include "scope/store/scope_lens.h"
+#include "scope/store/scope_store.h"
 
 #include <atomic>
 #include <cassert>

@@ -12,7 +12,7 @@
  *   - Test 5: Invalid slice_offset out of range or missing video_index fails cleanly with -EINVAL
  */
 #include "base/json.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 #include "scripted_qwen3_synth.h"
 #include "text/tokenizer.h"
 #include "core/vision_config.h"
