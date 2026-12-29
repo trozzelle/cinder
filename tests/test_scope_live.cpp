@@ -1,5 +1,5 @@
 #include "base/json.h"
-#include "scope_live.h"
+#include "scope/scope_live.h"
 #include "text/tokenizer.h"
 
 #include <atomic>

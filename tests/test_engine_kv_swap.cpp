@@ -6,8 +6,8 @@
  * concurrent cancellation, security/symlink checks, disk/wear caps, and
  * dead-PID orphan directory sweep).
  */
-#include "kv_swap_store.h"
-#include "prefix_disk_store.h"
+#include "runtime/cache/kv_swap_store.h"
+#include "runtime/cache/prefix_disk_store.h"
 
 #include <cassert>
 #include <cerrno>

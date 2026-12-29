@@ -18,8 +18,8 @@
 
 #include "backend/common/backend.h"
 #include "core/model_config.h"
-#include "scheduler.h"
-#include "spec_drafter.h"
+#include "runtime/scheduler/scheduler.h"
+#include "runtime/spec/spec_drafter.h"
 #include "text/token_constraint.h"
 #include "text/tokenizer.h"
 #include "formats/weight_materializer.h"

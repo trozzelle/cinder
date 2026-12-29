@@ -140,7 +140,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	kernels/hip/models/mamba2_ops.hip \
 	kernels/hip/models/gemma3n_ops.hip \
 	kernels/hip/r9700_ops.hip
-ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 $(DEBUG_FLAGS) -Wall -Wextra -Werror -Isrc -Iengine $(MACRDNA_METAL_CFLAGS)
+ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 $(DEBUG_FLAGS) -Wall -Wextra -Werror -Isrc $(MACRDNA_METAL_CFLAGS)
 ENGINE_DEPFLAGS := -MMD -MP
 ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ikernels -Ibuild/engine
 ASAN_DIR         ?= build/asan
@@ -184,7 +184,7 @@ $(strip $(call _cinder_validate_token,CINDER_BUILD_ID))
 CINDER_VERSION_FLAG := -DCINDER_VERSION_STRING=\"$(CINDER_VERSION)\" -DCINDER_BUILD_ID=\"$(CINDER_BUILD_ID)\"
 CINDER_VERSION_STAMP := build/cli/version.stamp
 CLI_OBJ_DIR := build/cli/obj
-CLI_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 $(DEBUG_FLAGS) -Wall -Wextra -Werror -Isrc -Iengine
+CLI_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 $(DEBUG_FLAGS) -Wall -Wextra -Werror -Isrc
 CLI_CORE_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_paths.o \
 	$(CLI_OBJ_DIR)/cinder_daemon_check.o \
@@ -274,15 +274,11 @@ check-architecture:
 	python3 tools/check_architecture.py --self-test
 ASAN_SAN_FLAGS   ?= -O1 $(ASAN_DEBUG_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_SAN_LDFLAGS ?= -fsanitize=address,undefined
-ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror $(ASAN_SAN_FLAGS) -Isrc -Iengine -MMD -MP $(MACRDNA_METAL_CFLAGS)
+ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror $(ASAN_SAN_FLAGS) -Isrc -MMD -MP $(MACRDNA_METAL_CFLAGS)
 ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ikernels -Ibuild/engine
 ASAN_LDFLAGS     := $(MACOS_MIN_FLAG) $(ASAN_SAN_LDFLAGS)
 
 # ASan engine object lists are derived in mk/sources.mk.
-
-$(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp | check-macrdna-sdk
-	@mkdir -p $(ASAN_OBJ_DIR)
-	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
 
 $(ASAN_OBJ_DIR)/engine_%.o: src/base/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
@@ -368,13 +364,53 @@ $(ASAN_OBJ_DIR)/engine_%.o: src/modalities/inkling2/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/engine_server_ollama.o: engine/server_ollama.cpp $(CINDER_VERSION_STAMP) | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/engine_%.o: src/runtime/scheduler/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/runtime/cache/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/runtime/spec/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/runtime/calibrate/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/runtime/session/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/scope/store/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/scope/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/server/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: src/server/routes/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_main.o: apps/cinder-infer/main.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_serve_main.o: apps/cinder-serve/serve_main.cpp | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_server_ollama.o: src/server/routes/server_ollama.cpp $(CINDER_VERSION_STAMP) | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) $(CINDER_VERSION_FLAG) -c $< -o $@
-
-$(ASAN_OBJ_DIR)/engine_mm_%.o: engine/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
-	@mkdir -p $(ASAN_OBJ_DIR)
-	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
 
 $(ASAN_OBJ_DIR)/engine_mm_%.o: src/backend/metal/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
@@ -416,6 +452,10 @@ $(ASAN_OBJ_DIR)/engine_mm_%.o: src/modalities/inkling2/%.mm $(ENGINE_METAL_EMBED
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
 
+$(ASAN_OBJ_DIR)/engine_mm_%.o: src/runtime/calibrate/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
 $(ASAN_OBJ_DIR)/engine_vision_image.o: src/modalities/vision/vision_image.mm src/modalities/vision/vision_image.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
@@ -444,31 +484,31 @@ $(ASAN_OBJ_DIR)/test_mm_test_engine_video_decode.o: tests/test_engine_video_deco
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_video_server.o: tests/test_engine_video_server.mm engine/server.h src/modalities/vision/vision_video.h src/cli/cinder_chat.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_video_server.o: tests/test_engine_video_server.mm src/server/server.h src/modalities/vision/vision_video.h src/cli/cinder_chat.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_server.o: tests/test_engine_audio_server.mm engine/server.h src/modalities/audio/audio_decode.h src/base/http_multipart.h src/fit/model_fit.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_server.o: tests/test_engine_audio_server.mm src/server/server.h src/modalities/audio/audio_decode.h src/base/http_multipart.h src/fit/model_fit.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_parakeet_server.o: tests/test_engine_parakeet_server.mm engine/server.h src/modalities/audio/audio_decode.h src/base/http_multipart.h src/fit/model_fit.h src/core/parakeet_config.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_parakeet_server.o: tests/test_engine_parakeet_server.mm src/server/server.h src/modalities/audio/audio_decode.h src/base/http_multipart.h src/fit/model_fit.h src/core/parakeet_config.h src/cli/cinder_transcribe.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o: tests/test_engine_tts_server.mm engine/server.h src/modalities/audio/audio_decode.h src/modalities/audio/audio_encode.h src/base/audio_encode_pcm.h src/core/tts_config.h src/fit/model_fit.h src/cli/cinder_speak.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_server.o: tests/test_engine_tts_server.mm src/server/server.h src/modalities/audio/audio_decode.h src/modalities/audio/audio_encode.h src/base/audio_encode_pcm.h src/core/tts_config.h src/fit/model_fit.h src/cli/cinder_speak.h src/cli/cinder_router_config.h src/cli/cinder_device_pool.h src/cli/cinder_router.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_extra_server.o: tests/test_engine_tts_extra_server.mm engine/server.h src/modalities/audio/audio_decode.h src/modalities/audio/audio_encode.h src/base/audio_encode_pcm.h src/core/tts_config.h src/core/orpheus_config.h src/core/kokoro_config.h src/fit/model_fit.h src/fit/cli_options.h engine/scheduler.h src/cli/cinder_speak.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_extra_server.o: tests/test_engine_tts_extra_server.mm src/server/server.h src/modalities/audio/audio_decode.h src/modalities/audio/audio_encode.h src/base/audio_encode_pcm.h src/core/tts_config.h src/core/orpheus_config.h src/core/kokoro_config.h src/fit/model_fit.h src/fit/cli_options.h src/runtime/scheduler/scheduler.h src/cli/cinder_speak.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o: tests/test_engine_audio_vlm_server.mm engine/server.h src/core/audio_vlm_config.h src/modalities/audio/audio_vlm/audio_vlm_backend.h src/modalities/audio/audio_decode.h src/base/audio_encode_pcm.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_vlm_server.o: tests/test_engine_audio_vlm_server.mm src/server/server.h src/core/audio_vlm_config.h src/modalities/audio/audio_vlm/audio_vlm_backend.h src/modalities/audio/audio_decode.h src/base/audio_encode_pcm.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_cloning_server.o: tests/test_engine_tts_cloning_server.mm engine/server.h src/base/audio_encode_pcm.h src/core/tts_config.h src/fit/model_fit.h src/cli/cinder_speak.h | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/test_mm_test_engine_tts_cloning_server.o: tests/test_engine_tts_cloning_server.mm src/server/server.h src/base/audio_encode_pcm.h src/core/tts_config.h src/fit/model_fit.h src/cli/cinder_speak.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
@@ -2012,10 +2052,6 @@ test-engine-sampling: build/test_engine_sampling
 	./build/test_engine_sampling
 
 # Release engine object pattern rules (with automatic -MMD -MP header dependencies).
-$(ENGINE_OBJ_DIR)/%.o: engine/%.cpp | check-macrdna-sdk
-	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
-
 $(ENGINE_OBJ_DIR)/%.o: src/base/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -2100,13 +2136,53 @@ $(ENGINE_OBJ_DIR)/%.o: src/modalities/inkling2/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/server_ollama.o: engine/server_ollama.cpp $(CINDER_VERSION_STAMP) | check-macrdna-sdk
+$(ENGINE_OBJ_DIR)/%.o: src/runtime/scheduler/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/runtime/cache/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/runtime/spec/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/runtime/calibrate/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/runtime/session/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/scope/store/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/scope/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/server/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/server/routes/%.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/main.o: apps/cinder-infer/main.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/serve_main.o: apps/cinder-serve/serve_main.cpp | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/server_ollama.o: src/server/routes/server_ollama.cpp $(CINDER_VERSION_STAMP) | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(CINDER_VERSION_FLAG) $(ENGINE_DEPFLAGS) -c $< -o $@
-
-$(ENGINE_OBJ_DIR)/%.o: engine/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
-	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/%.o: src/backend/metal/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
@@ -2145,6 +2221,10 @@ $(ENGINE_OBJ_DIR)/%.o: src/modalities/tts/snac/%.mm $(ENGINE_METAL_EMBED) | chec
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/%.o: src/modalities/inkling2/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/%.o: src/runtime/calibrate/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -2760,7 +2840,7 @@ build/test_engine_kernel_gate: tests/test_engine_kernel_gate.mm src/core/moe_gro
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
-build/test_engine_moe_grouping: tests/test_engine_moe_grouping.cpp src/core/moe_grouping.h src/backend/common/backend.h src/fit/cli_options.h engine/scheduler.h src/core/scope_types.h $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/scope_capture.o $(ENGINE_OBJ_DIR)/backend_cpu.o | check-macrdna-sdk
+build/test_engine_moe_grouping: tests/test_engine_moe_grouping.cpp src/core/moe_grouping.h src/backend/common/backend.h src/fit/cli_options.h src/runtime/scheduler/scheduler.h src/core/scope_types.h $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/scope_capture.o $(ENGINE_OBJ_DIR)/backend_cpu.o | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_moe_grouping.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
@@ -2771,12 +2851,12 @@ build/test_engine_prefill_math: tests/test_engine_prefill_math.cpp src/core/pref
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_prefill_math.cpp -o $@
 	@echo "Built $@"
 
-build/test_engine_draft_hybrid: tests/test_engine_draft_hybrid.cpp engine/draft_hybrid.h $(ENGINE_OBJ_DIR)/draft_hybrid.o
+build/test_engine_draft_hybrid: tests/test_engine_draft_hybrid.cpp src/runtime/spec/draft_hybrid.h $(ENGINE_OBJ_DIR)/draft_hybrid.o
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_draft_hybrid.cpp $(ENGINE_OBJ_DIR)/draft_hybrid.o -o $@
 	@echo "Built $@"
 
-build/test_engine_spec_adaptive: tests/test_engine_spec_adaptive.cpp tests/mini_gguf.h engine/spec_adaptive.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+build/test_engine_spec_adaptive: tests/test_engine_spec_adaptive.cpp tests/mini_gguf.h src/runtime/spec/spec_adaptive.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_spec_adaptive.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
@@ -2790,7 +2870,7 @@ build/test_engine_verify_batched: tests/test_engine_verify_batched.cpp tests/min
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_multislot_spec: tests/test_engine_multislot_spec.cpp tests/mini_gguf.h engine/scheduler.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+build/test_engine_multislot_spec: tests/test_engine_multislot_spec.cpp tests/mini_gguf.h src/runtime/scheduler/scheduler.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_multislot_spec.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
@@ -2804,40 +2884,40 @@ test-engine-ws6a: build/test_engine_ws6a
 test-engine-server-ws6a: build/test_engine_server_ws6a
 	./build/test_engine_server_ws6a --cpu-only
 
-build/test_engine_server_ws6a: tests/test_engine_server_ws6a.cpp tests/mini_gguf.h engine/server.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+build/test_engine_server_ws6a: tests/test_engine_server_ws6a.cpp tests/mini_gguf.h src/server/server.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_server_ws6a.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_ws6a: tests/test_engine_ws6a.cpp tests/mini_gguf.h engine/scheduler.h engine/prefix_cache.h engine/prefix_disk_store.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+build/test_engine_ws6a: tests/test_engine_ws6a.cpp tests/mini_gguf.h src/runtime/scheduler/scheduler.h src/runtime/cache/prefix_cache.h src/runtime/cache/prefix_disk_store.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_ws6a.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_calibration: tests/test_engine_calibration.cpp src/fit/calibration.h src/fit/cli_options.h src/fit/model_fit.h engine/scheduler.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+build/test_engine_calibration: tests/test_engine_calibration.cpp src/fit/calibration.h src/fit/cli_options.h src/fit/model_fit.h src/runtime/scheduler/scheduler.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_calibration.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_calibrate_probe: tests/test_engine_calibrate_probe.cpp tests/mini_gguf.h engine/calibrate_probe.h src/fit/calibration.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+build/test_engine_calibrate_probe: tests/test_engine_calibrate_probe.cpp tests/mini_gguf.h src/runtime/calibrate/calibrate_probe.h src/fit/calibration.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_calibrate_probe.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_spec_drafter: tests/test_spec_drafter.cpp engine/spec_drafter.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+build/test_spec_drafter: tests/test_spec_drafter.cpp src/runtime/spec/spec_drafter.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_spec_drafter.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_scheduler_topology: tests/test_scheduler_topology.cpp engine/scheduler_topology.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+build/test_scheduler_topology: tests/test_scheduler_topology.cpp src/runtime/scheduler/scheduler_topology.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_scheduler_topology.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
@@ -2868,7 +2948,7 @@ build/test_engine_eagle3: tests/test_engine_eagle3.cpp tests/mini_gguf.h src/for
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_eagle3_e2e: tests/test_engine_eagle3_e2e.cpp tests/mini_gguf.h src/formats/eagle3_model.h engine/scheduler.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+build/test_engine_eagle3_e2e: tests/test_engine_eagle3_e2e.cpp tests/mini_gguf.h src/formats/eagle3_model.h src/runtime/scheduler/scheduler.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build $(TEST_DEP_DIR)
 	$(CXX) $(ENGINE_TEST_DEPFLAGS) $(ENGINE_CXXFLAGS) tests/test_engine_eagle3_e2e.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
@@ -3500,9 +3580,6 @@ endef
 $(FUZZ_OBJ_DIR)/fuzz_%.o: tests/fuzz/fuzz_%.cpp $(FUZZ_MODE_FILE)
 	$(fuzz_compile)
 
-$(FUZZ_OBJ_DIR)/engine_%.o: engine/%.cpp $(FUZZ_MODE_FILE)
-	$(fuzz_compile)
-
 $(FUZZ_OBJ_DIR)/engine_%.o: src/base/%.cpp $(FUZZ_MODE_FILE)
 	$(fuzz_compile)
 
@@ -3583,7 +3660,7 @@ FORMAT_ALL ?= 0
 
 LINT_SH_FILES := install.sh $(sort $(wildcard scripts/*.sh tests/*.sh))
 LINT_PY_FILES := $(sort $(wildcard tools/*.py tests/*.py))
-FORMAT_CPP_PATHSPEC := apps src engine tests ':(exclude)third_party'
+FORMAT_CPP_PATHSPEC := apps src tests ':(exclude)third_party'
 FORMAT_CPP_EXTS := c,h,cpp,hpp,cc,mm,m
 FORMAT_CPP_REGEX := \.(c|h|cpp|hpp|cc|mm|m)$$
 

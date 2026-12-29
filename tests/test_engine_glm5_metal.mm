@@ -36,7 +36,7 @@
 #include "core/mla_model.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 
 #include <algorithm>
 #include <cerrno>

@@ -22,8 +22,8 @@
 #include "core/kokoro_config.h"
 #include "fit/model_fit.h"
 #include "core/orpheus_config.h"
-#include "scheduler.h"
-#include "server.h"
+#include "runtime/scheduler/scheduler.h"
+#include "server/server.h"
 #include "core/tts_config.h"
 
 #include <algorithm>

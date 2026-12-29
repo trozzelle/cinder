@@ -10,8 +10,8 @@
  *      PrefillAccel, with clean worker/ring shutdown.
  */
 #include "mini_gguf.h"
-#include "scheduler.h"
-#include "scheduler_topology.h"
+#include "runtime/scheduler/scheduler.h"
+#include "runtime/scheduler/scheduler_topology.h"
 
 #include <atomic>
 #include <condition_variable>

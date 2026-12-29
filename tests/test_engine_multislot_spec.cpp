@@ -14,8 +14,8 @@
  */
 
 #include "mini_gguf.h"
-#include "scheduler.h"
-#include "spec_adaptive.h"
+#include "runtime/scheduler/scheduler.h"
+#include "runtime/spec/spec_adaptive.h"
 
 #include <cstdio>
 #include <cstdlib>

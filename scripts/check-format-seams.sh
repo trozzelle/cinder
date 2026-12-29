@@ -767,15 +767,15 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "src/backend/metal/backend_metal.mm",
         "src/backend/hip/backend_hip.cpp",
         "src/formats/model_weight_manifest.cpp",
-        "engine/scheduler.cpp",
-        "engine/scheduler_exec.cpp",
+        "src/runtime/scheduler/scheduler.cpp",
+        "src/runtime/scheduler/scheduler_exec.cpp",
     )
     for rel in required_core_files:
         if not (root / rel).is_file():
             errors.append(f"missing expected file: {rel}")
 
     scan_files: list[pathlib.Path] = []
-    for scan_root in (root / "engine", root / "src", root / "kernels"):
+    for scan_root in (root / "src", root / "apps", root / "kernels"):
         if scan_root.is_dir():
             for path in sorted(scan_root.rglob("*")):
                 if path.is_file() and path.suffix in (".h", ".cpp", ".mm", ".metal", ".hip", ".cuh"):
@@ -796,8 +796,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
 
     # 3. Multi-plane VRAM/upload accounting must use TensorView::total_nbytes() / weight_plane_*_span().
     for rel in (
-        "engine/scheduler.cpp",
-        "engine/scheduler_exec.cpp",
+        "src/runtime/scheduler/scheduler.cpp",
+        "src/runtime/scheduler/scheduler_exec.cpp",
         "src/backend/metal/backend_metal.mm",
         "src/backend/hip/backend_hip.cpp",
         "src/fit/model_fit.cpp",

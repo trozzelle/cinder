@@ -130,6 +130,7 @@ ENGINE_FULL_EXTRA_NAMES := \
 	scheduler_topology \
 	scheduler_exec \
 	model_session_bootstrap \
+	scope_lens_exec \
 	calibrate_probe \
 	calibrate_probe_hip
 

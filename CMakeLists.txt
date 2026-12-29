@@ -235,58 +235,75 @@ target_link_libraries(cinder_modalities INTERFACE
   cinder_modality_inkling2
 )
 
-# Shared Scope storage/lens/steering slice (SQLite-backed; shared by CLI, infer, serve)
-add_library(cinder_scope_base STATIC
-  engine/scope_lens.cpp engine/scope_store.cpp engine/scope_steer.cpp
+# ---------------------------------------------------------------------------
+# L3S: Zero-GPU Scope Storage & Artifacts (ADR 0006: -Isrc ONLY, zero GPU)
+# ---------------------------------------------------------------------------
+add_library(cinder_scope_store STATIC
+  src/scope/store/scope_lens.cpp
+  src/scope/store/scope_store.cpp
+  src/scope/store/scope_steer.cpp
 )
-# engine/scope_lens.cpp includes backend/common/backend.h -> <macrdna/metal.h> (header-only here; CLI does not link libmacrdna_metal)
-target_include_directories(cinder_scope_base PUBLIC "${CMAKE_SOURCE_DIR}/engine")
-target_include_directories(cinder_scope_base PRIVATE "${MACRDNA_INC_DIR}")
-target_link_libraries(cinder_scope_base PUBLIC cinder_fit sqlite3)
+target_link_libraries(cinder_scope_store PUBLIC cinder_text sqlite3)
 if(APPLE)
-  target_link_libraries(cinder_scope_base PUBLIC "-framework Accelerate")
+  target_link_libraries(cinder_scope_store PUBLIC "-framework Accelerate")
 endif()
 
-# Transitional CPU execution umbrella (bridges cinder_backend_cpu + remaining Phase 3 runtime modules)
-add_library(cinder_cpu STATIC
-  engine/draft_hybrid.cpp engine/spec_adaptive.cpp
+# ---------------------------------------------------------------------------
+# L6: Runtime (Scheduler, Prefix/KV Caches, Speculation, Calibration, Session)
+# ---------------------------------------------------------------------------
+add_library(cinder_runtime STATIC
+  src/runtime/scheduler/scheduler.cpp
+  src/runtime/scheduler/scheduler_topology.cpp
+  src/runtime/scheduler/scheduler_exec.cpp
+  src/runtime/cache/prefix_disk_store.cpp
+  src/runtime/cache/prefix_cache.cpp
+  src/runtime/cache/kv_swap_store.cpp
+  src/runtime/spec/draft_hybrid.cpp
+  src/runtime/spec/spec_adaptive.cpp
+  src/runtime/spec/spec_drafter.cpp
+  src/runtime/calibrate/calibrate_probe.cpp
+  src/runtime/calibrate/calibrate_probe_metal.mm
+  src/runtime/calibrate/calibrate_probe_hip.cpp
+  src/runtime/session/model_session_bootstrap.cpp
+  src/runtime/session/scope_lens_exec.cpp
 )
-target_include_directories(cinder_cpu PUBLIC "${CMAKE_SOURCE_DIR}/engine")
-target_link_libraries(cinder_cpu PUBLIC cinder_backend_cpu cinder_modality_inkling2)
-
-# Transitional Metal umbrella (bridges cinder_backend_metal + modalities + remaining Phase 3 probe)
-add_library(cinder_metal STATIC
-  engine/calibrate_probe_metal.mm
+cinder_configure_objcxx(cinder_runtime)
+target_link_libraries(cinder_runtime PUBLIC
+  cinder_backend_cpu
+  cinder_backend_metal
+  cinder_backend_hip
+  cinder_modalities
+  cinder_scope_store
 )
-cinder_configure_objcxx(cinder_metal)
-target_include_directories(cinder_metal PUBLIC "${CMAKE_SOURCE_DIR}/engine")
-target_link_libraries(cinder_metal PUBLIC cinder_backend_metal cinder_cpu cinder_modalities)
 
-# Full runtime + scheduler (remaining Phase 3 runtime modules)
-add_library(cinder_full STATIC
-  engine/prefix_disk_store.cpp engine/prefix_cache.cpp engine/kv_swap_store.cpp
-  engine/spec_drafter.cpp engine/scheduler.cpp
-  engine/scheduler_topology.cpp engine/scheduler_exec.cpp
-  engine/model_session_bootstrap.cpp engine/calibrate_probe.cpp
-  engine/calibrate_probe_hip.cpp
+# ---------------------------------------------------------------------------
+# L7: Scope Engine/Server, HTTP Serving Stack, Zero-GPU CLI
+# ---------------------------------------------------------------------------
+add_library(cinder_scope STATIC
+  src/scope/scope_fit.cpp
+  src/scope/scope_jobs.cpp
+  src/scope/scope_live.cpp
+  src/scope/scope_router.cpp
+  src/scope/scope_server.cpp
 )
-target_include_directories(cinder_full PUBLIC "${CMAKE_SOURCE_DIR}/engine")
-target_link_libraries(cinder_full PUBLIC cinder_cpu cinder_scope_base cinder_modalities cinder_metal cinder_backend_hip)
+target_link_libraries(cinder_scope PUBLIC cinder_runtime cinder_scope_store)
 
-# Serving stack + Scope server (mirrors ENGINE_SERVER_NAMES)
 add_library(cinder_server STATIC
-  engine/media_ingest.cpp engine/server.cpp engine/server_output_router.cpp
-  engine/scope_live.cpp engine/scope_fit.cpp
-  engine/scope_jobs.cpp engine/scope_router.cpp engine/scope_server.cpp
-  engine/server_openai.cpp engine/server_audio.cpp engine/server_anthropic.cpp
-  engine/server_ollama.cpp engine/responses_store.cpp engine/server_responses.cpp
+  src/server/media_ingest.cpp
+  src/server/responses_store.cpp
+  src/server/server.cpp
+  src/server/server_output_router.cpp
+  src/server/routes/server_openai.cpp
+  src/server/routes/server_audio.cpp
+  src/server/routes/server_anthropic.cpp
+  src/server/routes/server_ollama.cpp
+  src/server/routes/server_responses.cpp
 )
-set_source_files_properties(engine/server_ollama.cpp PROPERTIES
+set_source_files_properties(src/server/routes/server_ollama.cpp PROPERTIES
   COMPILE_DEFINITIONS "CINDER_VERSION_STRING=\"${CINDER_VERSION}\";CINDER_BUILD_ID=\"${CINDER_BUILD_ID}\""
 )
-target_link_libraries(cinder_server PUBLIC cinder_full cinder_scope_base)
+target_link_libraries(cinder_server PUBLIC cinder_runtime cinder_scope)
 
-# Zero-GPU CLI library (mirrors CLI_ALL_OBJS)
 add_library(cinder_cli STATIC
   src/cli/cinder_paths.cpp src/cli/cinder_daemon_check.cpp src/cli/cinder_doctor.cpp
   src/cli/cinder_models.cpp src/cli/cinder_toml.cpp src/cli/cinder_router_config.cpp
@@ -301,12 +318,14 @@ add_library(cinder_cli STATIC
 set_source_files_properties(src/cli/cinder_paths.cpp PROPERTIES
   COMPILE_DEFINITIONS "CINDER_VERSION_STRING=\"${CINDER_VERSION}\";CINDER_BUILD_ID=\"${CINDER_BUILD_ID}\""
 )
-target_link_libraries(cinder_cli PUBLIC cinder_fit cinder_scope_base)
+target_link_libraries(cinder_cli PUBLIC cinder_fit cinder_scope_store)
 if(APPLE)
   target_link_libraries(cinder_cli PUBLIC "-framework Accelerate")
 endif()
 
-# Executables
+# ---------------------------------------------------------------------------
+# L8: Executables (apps/)
+# ---------------------------------------------------------------------------
 add_executable(cinder apps/cinder/cinder_main.cpp)
 target_link_libraries(cinder PRIVATE cinder_cli)
 if(APPLE)
@@ -314,15 +333,15 @@ if(APPLE)
 endif()
 _cinder_stage_exe(cinder)
 
-add_executable(cinder-infer engine/main.cpp)
-target_link_libraries(cinder-infer PRIVATE cinder_full cinder_scope_base)
+add_executable(cinder-infer apps/cinder-infer/main.cpp)
+target_link_libraries(cinder-infer PRIVATE cinder_runtime cinder_scope_store)
 if(APPLE)
   add_dependencies(cinder-infer cinder_metallib cinder_metal4_metallib)
   target_link_options(cinder-infer PRIVATE "-Wl,-rpath,@executable_path/../../lib" "-Wl,-headerpad_max_install_names")
 endif()
 _cinder_stage_exe(cinder-infer)
 
-add_executable(cinder-serve engine/serve_main.cpp)
+add_executable(cinder-serve apps/cinder-serve/serve_main.cpp)
 target_link_libraries(cinder-serve PRIVATE cinder_server)
 if(APPLE)
   add_dependencies(cinder-serve cinder_metallib cinder_metal4_metallib)

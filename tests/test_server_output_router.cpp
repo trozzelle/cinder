@@ -10,12 +10,12 @@
  *     rejection, exclusive-pause rejection, cancel-sweep removal, disconnect
  *     cancellation during 25 ms poll, and atomic fail_all drain.
  */
-#include "server_anthropic.h"
-#include "server_ollama.h"
-#include "server_openai.h"
-#include "server_output_router.h"
-#include "server_responses.h"
-#include "server_work_queue.h"
+#include "server/routes/server_anthropic.h"
+#include "server/routes/server_ollama.h"
+#include "server/routes/server_openai.h"
+#include "server/server_output_router.h"
+#include "server/routes/server_responses.h"
+#include "server/server_work_queue.h"
 
 #include "base/json.h"
 #include "text/tokenizer.h"

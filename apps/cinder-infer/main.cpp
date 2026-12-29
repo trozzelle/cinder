@@ -1,0 +1,1352 @@
+/*
+ * Cinder Stage 2b.1 / 2b.2: engine/main.cpp
+ *
+ * CLI frontend (`cinder-infer`) for DualGpuEngine supporting single-cpu,
+ * single-metal, single-hip, layer-split, expert-split, speculative
+ * (external & native MTP), and prefill-decode modes.
+ */
+
+#include "modalities/audio/audio_decode.h"
+#include "modalities/audio/audio_encode.h"
+#include "runtime/calibrate/calibrate_probe.h"
+#include "fit/cli_options.h"
+#include "base/log.h"
+#include "base/model_alias.h"
+#include "fit/model_fit.h"
+#include "runtime/session/model_session_bootstrap.h"
+#include "formats/model_store.h"
+#include "runtime/scheduler/scheduler.h"
+#include "scope/store/scope_steer.h"
+#include "scope/store/scope_store.h"
+#include "modalities/stt/stt_engine.h"
+#include "modalities/tts/tts_engine.h"
+#include "modalities/stt/whisper/whisper_model.h"
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <initializer_list>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace cinder;
+
+void print_usage(const char *prog)
+{
+	std::fprintf(
+		stderr,
+		"Usage: %s --model <path> [options]\n\n"
+		"Prompt, Audio & Steering Options:\n"
+		"  --prompt <text>             Input prompt (default: \"Hello\")\n"
+		"  --system <text>             Optional system prompt for chat template\n"
+		"  --image <path>              Attach an image or PDF (repeatable; max 32 decoded "
+		"images/pages;\n"
+		"                              requires a vision-capable model or --mmproj)\n"
+		"  --video <path>              Attach a video or animated GIF (MP4, MOV, M4V, "
+		"WebM, GIF; repeatable;\n"
+		"                              requires a vision-capable model or --mmproj)\n"
+		"  --audio-input <path>        Attach an audio clip (WAV, MP3, FLAC, M4A, etc.; "
+		"repeatable, max 4;\n"
+		"                              requires an audio-capable VLM (Gemma 4 E2B/E4B or "
+		"Qwen2.5-Omni))\n"
+		"  --audio <path>              Transcribe or translate an audio/video file using a "
+		"Whisper or Parakeet STT model\n"
+		"  --language <code>           Force STT language (ISO-639-1 code or name; "
+		"default: auto-detect)\n"
+		"  --translate                 Translate speech to English (Whisper only)\n"
+		"  --audio-format <fmt>        STT output format: text | json | verbose_json | "
+		"srt | vtt (default: text)\n"
+		"  --output <path>             Write STT transcription output to a file\n"
+		"  --tts <text>                Synthesize speech from text using a TTS model "
+		"(Qwen3-TTS, Orpheus-3B, or Kokoro-82M)\n"
+		"  --tts-file <path>           Read TTS input text from a file (or '-' for stdin)\n"
+		"  --voice <name>              TTS speaker name or OpenAI voice alias (default: "
+		"alloy)\n"
+		"  --instructions <text>       Optional TTS style/emotion or VoiceDesign persona\n"
+		"  --tts-format <fmt>          TTS output format: wav | pcm | flac | aac "
+		"(default: wav)\n"
+		"  --speed <float>             TTS speaking speed in [0.25, 4.0] (default: 1.0)\n"
+		"  --stdout                    Allow writing binary TTS audio directly to stdout\n"
+		"  --no-chat / --raw           Pass prompt directly without chat template\n"
+		"  --chat                      Wrap prompt in model chat template (default)\n"
+		"  --temp <float>              Sampling temperature, 0 = greedy (default: 0.0)\n"
+		"  --top-k <N>                 Top-k filter when temp > 0 (default: 40)\n"
+		"  --top-p <float>             Top-p nucleus filter when temp > 0 (default: 0.95)\n"
+		"  --seed <N>                  RNG seed (default: 42)\n"
+		"  --steer <spec>              Apply Cinder Scope activation steering spec (e.g. "
+		"concept@0.4/24)\n"
+		"  --scope-dir <path>          Cinder Scope store directory for --steer (default: "
+		"$CINDER_SCOPE_DIR or ~/.cache/cinder/scope)\n"
+		"  --scope-model <id>          Model/checkpoint id in ScopeStore for --steer "
+		"(default: model filename; HF cache snapshots use org/repo)\n"
+		"  --disable-lookup            Disable PLE/Engram n-gram lookup layers during "
+		"inference\n"
+		"  --dump-logits               Print top-5 final step logits to stderr\n"
+		"  --log-level <lvl>           Log level: error|warn|info|debug (default: info)\n"
+		"  --log-format <fmt>          Log format: text|json (default: text)\n"
+		"  --log-file <path>           Optional rotating log file path (0600)\n"
+		"  --os-log / --no-os-log      Emit or disable macOS unified log "
+		"(dev.cinder.engine)\n"
+		"  --help / -h                 Show this help message\n\n%s",
+		prog ? prog : "cinder-infer",
+		format_engine_options_usage(EngineUsageTarget::Infer).c_str());
+}
+
+const char *arch_fallback_name(const ModelConfig &cfg)
+{
+	if (!cfg.arch_name.empty())
+		return cfg.arch_name.c_str();
+	return arch_descriptor(cfg.arch).canonical_name.data();
+}
+
+constexpr size_t kMaxCliImages = 32u;
+
+int32_t first_special_id(const Tokenizer &tok, std::initializer_list<const char *> names)
+{
+	for (const char *n : names) {
+		const int32_t id = tok.find_special_token_id(n);
+		if (id >= 0)
+			return id;
+	}
+	return -1;
+}
+
+/* Token ids framing one image in a raw (--no-chat) prompt: [start?] placeholder [end?]. */
+bool raw_image_marker(const Tokenizer &tok, const VisionConfig &vcfg, std::vector<int32_t> &marker)
+{
+	int32_t image_id = vcfg.image_token_id;
+	int32_t start_id = vcfg.vision_start_token_id;
+	int32_t end_id   = vcfg.vision_end_token_id;
+	switch (vcfg.arch) {
+	case VisionArch::Qwen3Vl:
+		if (image_id < 0) image_id = first_special_id(tok, {"<|image_pad|>", "<|vision_pad|>"});
+		if (start_id < 0) start_id = first_special_id(tok, {"<|vision_start|>"});
+		if (end_id < 0)   end_id   = first_special_id(tok, {"<|vision_end|>"});
+		break;
+	case VisionArch::Pixtral:
+		if (image_id < 0) image_id = first_special_id(tok, {"[IMG]"});
+		start_id = end_id = -1;
+		break;
+	case VisionArch::SigLip:
+		if (image_id < 0) image_id = first_special_id(tok, {"<image_soft_token>", "<start_of_image>"});
+		if (start_id < 0) start_id = first_special_id(tok, {"<start_of_image>"});
+		if (end_id < 0)   end_id   = first_special_id(tok, {"<end_of_image>"});
+		break;
+	case VisionArch::Gemma4:
+		if (image_id < 0)
+			image_id = first_special_id(
+				tok, {"<|image|>", "<image_soft_token>", "<start_of_image>"});
+		if (start_id < 0)
+			start_id = first_special_id(tok, {"<|image>", "<start_of_image>"});
+		if (end_id < 0)
+			end_id = first_special_id(tok, {"<image|>", "<end_of_image>"});
+		break;
+	case VisionArch::Llama4:
+		if (image_id < 0)
+			image_id = first_special_id(tok, {"<|image|>"});
+		start_id = end_id = -1;
+		break;
+	default:
+		break;
+	}
+	if (image_id < 0)
+		image_id = first_special_id(tok, {"<image>"});
+	if (image_id < 0)
+		return false;
+	marker.clear();
+	if (start_id >= 0 && start_id != image_id)
+		marker.push_back(start_id);
+	marker.push_back(image_id);
+	if (end_id >= 0 && end_id != image_id)
+		marker.push_back(end_id);
+	return true;
+}
+
+bool raw_video_marker(const Tokenizer &tok, const VisionConfig &cfg, std::vector<int32_t> &out)
+{
+	out.clear();
+	int32_t vid_id = cfg.video_token_id;
+	if (vid_id < 0)
+		vid_id = tok.find_special_token_id("<|video_pad|>");
+	if (vid_id < 0)
+		return false;
+	const int32_t s = cfg.vision_start_token_id >= 0
+	                          ? cfg.vision_start_token_id
+	                          : tok.find_special_token_id("<|vision_start|>");
+	const int32_t e = cfg.vision_end_token_id >= 0
+	                          ? cfg.vision_end_token_id
+	                          : tok.find_special_token_id("<|vision_end|>");
+	if (s >= 0)
+		out.push_back(s);
+	out.push_back(vid_id);
+	if (e >= 0)
+		out.push_back(e);
+	return true;
+}
+
+/* Loads every --image path (images or PDFs, one DecodedImage per image/page). Returns 0 or -1 (message on stderr). */
+int load_cli_images(const std::vector<std::string> &paths, const EngineOptions &opts,
+		    std::vector<DecodedImage> &decoded)
+{
+	MediaLoadOptions mopt;
+	mopt.allow_local_files = true;
+	mopt.max_pdf_pages     = opts.max_pdf_pages;
+	mopt.pdf_dpi           = opts.pdf_dpi;
+	for (const std::string &path : paths) {
+		std::string merr;
+		const int   mrc = vision_load_media_file(path, mopt, decoded, &merr);
+		if (mrc != 0) {
+			std::fprintf(stderr, "Error: failed to load --image '%s': %s\n", path.c_str(),
+				     merr.empty() ? "decode failed" : merr.c_str());
+			return -1;
+		}
+		if (decoded.size() > kMaxCliImages) {
+			std::fprintf(stderr, "Error: too many images/pages (max %zu per request)\n", kMaxCliImages);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+int load_cli_videos(const std::vector<std::string> &paths, const EngineOptions &opts,
+                    bool native_video, std::vector<DecodedImage> &images,
+                    std::vector<DecodedVideo> &videos)
+{
+	VideoLoadOptions base_vopt;
+	base_vopt.allow_local_files = true;
+	base_vopt.fps = opts.video_fps;
+	base_vopt.min_frames = 2u;
+	base_vopt.max_frames = opts.max_video_frames;
+	base_vopt.max_raw_bytes = opts.max_video_bytes;
+	for (const std::string &path : paths) {
+		VideoLoadOptions vopt = base_vopt;
+		if (!native_video) {
+			if (images.size() >= kMaxCliImages) {
+				std::fprintf(
+					stderr,
+					"Error: too many images/frames (max %zu per request)\n",
+					kMaxCliImages);
+				return -1;
+			}
+			const uint32_t remaining =
+				static_cast<uint32_t>(kMaxCliImages - images.size());
+			vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
+			vopt.min_frames = std::min<uint32_t>(vopt.min_frames, vopt.max_frames);
+		}
+		DecodedVideo vid;
+		std::string verr;
+		if (vision_load_video_file(path, vopt, vid, &verr) != 0) {
+			std::fprintf(stderr, "Error: failed to load --video '%s': %s\n",
+			             path.c_str(), verr.empty() ? "decode failed" : verr.c_str());
+			return -1;
+		}
+		if (!vision_decoded_video_pixels_within_budget(images, videos, vid)) {
+			std::fprintf(
+				stderr,
+				"Error: total decoded image/video pixels exceed 64 MP limit\n");
+			return -1;
+		}
+		if (native_video) {
+			videos.push_back(std::move(vid));
+		} else {
+			if (images.size() + vid.frames.size() > kMaxCliImages) {
+				std::fprintf(
+					stderr,
+					"Error: too many images/frames (max %zu per request)\n",
+					kMaxCliImages);
+				return -1;
+			}
+			for (DecodedImage &f : vid.frames)
+				images.push_back(std::move(f));
+		}
+	}
+	return 0;
+}
+
+} /* anonymous namespace */
+
+int main(int argc, char **argv)
+{
+	EngineOptions opts;
+	opts.prefix_cache_slots = 0u; /* single-shot CLI disables prefix cache by default */
+	cli::apply_engine_env_defaults(opts);
+	cli::EngineCliState cli_state;
+
+	std::string prompt = "Hello";
+	std::string system_prompt;
+	bool use_chat = true;
+	std::string steer_spec;
+	std::string scope_dir;
+	std::string scope_model;
+	bool        disable_lookup = false;
+	std::vector<std::string> image_paths;
+	std::vector<std::string> video_paths;
+	std::vector<std::string> audio_input_paths;
+	std::string audio_path;
+	std::string audio_language;
+	bool audio_translate = false;
+	std::string audio_format = "text";
+	std::string audio_output_path;
+	std::string tts_text;
+	std::string tts_file;
+	std::string tts_voice = "alloy";
+	bool tts_voice_explicit = false;
+	std::string tts_instructions;
+	std::string tts_ref_audio;
+	std::string tts_ref_text;
+	bool tts_x_vector_only = false;
+	std::string tts_format_str = "wav";
+	float tts_speed = 1.0f;
+	bool tts_to_stdout = false;
+	bool seed_explicit = false;
+	bool prompt_explicit = false;
+	bool calibrate_probe = false;
+	bool calibrate_quick = false;
+	bool calibrate_skip_host = false;
+	bool calibrate_json = false;
+	bool calibrate_device_set = false;
+	bool mode_flag_seen = false;
+	CalibrateDeviceTarget calibrate_device = CalibrateDeviceTarget::Auto;
+	log::LogConfigOverrides log_ov;
+
+	auto require_arg = [&](int &i, const char *flag) -> const char * {
+		if (i + 1 >= argc) {
+			std::fprintf(stderr, "Error: %s requires a value\n", flag);
+			return nullptr;
+		}
+		return argv[++i];
+	};
+
+	for (int i = 1; i < argc; i++) {
+		std::string arg = argv[i];
+		if (arg == "--help" || arg == "-h") {
+			print_usage(argv[0]);
+			return 0;
+		}
+		if (arg == "--mode")
+			mode_flag_seen = true;
+		int shared = cli::try_parse_engine_flag(argc, argv, i, opts, cli_state);
+		if (shared < 0)
+			return 2;
+		if (shared > 0)
+			continue;
+
+		if (arg == "--prompt") {
+			const char *v = require_arg(i, "--prompt");
+			if (!v) return 2;
+			prompt = v;
+			prompt_explicit = true;
+		} else if (arg == "--system") {
+			const char *v = require_arg(i, "--system");
+			if (!v) return 2;
+			system_prompt = v;
+		} else if (arg == "--image") {
+			const char *v = require_arg(i, "--image");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --image\n");
+				return 2;
+			}
+			image_paths.emplace_back(v);
+		} else if (arg == "--video") {
+			const char *v = require_arg(i, "--video");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --video\n");
+				return 2;
+			}
+			video_paths.emplace_back(v);
+		} else if (arg == "--audio-input") {
+			const char *v = require_arg(i, "--audio-input");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --audio-input\n");
+				return 2;
+			}
+			audio_input_paths.emplace_back(v);
+		} else if (arg == "--audio") {
+			const char *v = require_arg(i, "--audio");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --audio\n");
+				return 2;
+			}
+			audio_path = v;
+		} else if (arg == "--language") {
+			const char *v = require_arg(i, "--language");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --language\n");
+				return 2;
+			}
+			audio_language = v;
+		} else if (arg == "--translate") {
+			audio_translate = true;
+		} else if (arg == "--audio-format") {
+			const char *v = require_arg(i, "--audio-format");
+			if (!v || (std::string_view(v) != "text" && std::string_view(v) != "json" &&
+			           std::string_view(v) != "verbose_json" &&
+			           std::string_view(v) != "srt" && std::string_view(v) != "vtt")) {
+				std::fprintf(stderr,
+				             "Error: invalid --audio-format (must be text, json, "
+				             "verbose_json, srt, or vtt)\n");
+				return 2;
+			}
+			audio_format = v;
+		} else if (arg == "--output") {
+			const char *v = require_arg(i, "--output");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --output\n");
+				return 2;
+			}
+			audio_output_path = v;
+		} else if (arg == "--tts") {
+			const char *v = require_arg(i, "--tts");
+			if (!v)
+				return 2;
+			tts_text = v;
+		} else if (arg == "--tts-file") {
+			const char *v = require_arg(i, "--tts-file");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --tts-file\n");
+				return 2;
+			}
+			tts_file = v;
+		} else if (arg == "--voice") {
+			const char *v = require_arg(i, "--voice");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --voice\n");
+				return 2;
+			}
+			tts_voice = v;
+			tts_voice_explicit = true;
+		} else if (arg == "--instructions") {
+			const char *v = require_arg(i, "--instructions");
+			if (!v)
+				return 2;
+			tts_instructions = v;
+		} else if (arg == "--ref-audio") {
+			const char *v = require_arg(i, "--ref-audio");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --ref-audio\n");
+				return 2;
+			}
+			tts_ref_audio = v;
+		} else if (arg == "--ref-text") {
+			const char *v = require_arg(i, "--ref-text");
+			if (!v)
+				return 2;
+			tts_ref_text = v;
+		} else if (arg == "--x-vector-only") {
+			tts_x_vector_only = true;
+		} else if (arg == "--tts-format") {
+			const char *v = require_arg(i, "--tts-format");
+			TtsAudioFormat parsed_fmt = TtsAudioFormat::Wav;
+			if (!v || !parse_tts_audio_format(v, parsed_fmt)) {
+				std::fprintf(stderr,
+				             "Error: invalid --tts-format (must be wav, pcm, "
+				             "flac, or aac)\n");
+				return 2;
+			}
+			tts_format_str = tts_audio_format_name(parsed_fmt);
+		} else if (arg == "--speed") {
+			const char *v = require_arg(i, "--speed");
+			if (!v || !cli::parse_f32(v, tts_speed) || !std::isfinite(tts_speed) ||
+			    tts_speed < 0.25f || tts_speed > 4.0f) {
+				std::fprintf(stderr,
+				             "Error: invalid --speed (must be in 0.25..4.0)\n");
+				return 2;
+			}
+		} else if (arg == "--stdout") {
+			tts_to_stdout = true;
+		} else if (arg == "--no-chat" || arg == "--raw") {
+			use_chat = false;
+		} else if (arg == "--chat") {
+			use_chat = true;
+		} else if (arg == "--temp") {
+			const char *v = require_arg(i, "--temp");
+			if (!v || !cli::parse_f32(v, opts.temperature) || opts.temperature < 0.0f) {
+				std::fprintf(stderr, "Error: invalid --temp\n");
+				return 2;
+			}
+		} else if (arg == "--top-k") {
+			const char *v = require_arg(i, "--top-k");
+			if (!v || !cli::parse_u32(v, opts.top_k)) {
+				std::fprintf(stderr, "Error: invalid --top-k\n");
+				return 2;
+			}
+		} else if (arg == "--top-p") {
+			const char *v = require_arg(i, "--top-p");
+			if (!v || !cli::parse_f32(v, opts.top_p) || opts.top_p <= 0.0f || opts.top_p > 1.0f) {
+				std::fprintf(stderr, "Error: invalid --top-p\n");
+				return 2;
+			}
+		} else if (arg == "--seed") {
+			const char *v = require_arg(i, "--seed");
+			if (!v || !cli::parse_u64(v, opts.seed)) {
+				std::fprintf(stderr, "Error: invalid --seed\n");
+				return 2;
+			}
+			seed_explicit = true;
+		} else if (arg == "--dump-logits") {
+			opts.dump_logits = true;
+		} else if (arg == "--steer") {
+			const char *v = require_arg(i, "--steer");
+			if (!v) return 2;
+			steer_spec = v;
+		} else if (arg == "--scope-dir") {
+			const char *v = require_arg(i, "--scope-dir");
+			if (!v) return 2;
+			scope_dir = v;
+		} else if (arg == "--scope-model") {
+			const char *v = require_arg(i, "--scope-model");
+			if (!v) return 2;
+			scope_model = v;
+		} else if (arg == "--disable-lookup") {
+			disable_lookup = true;
+		} else if (arg == "--calibrate-probe") {
+			calibrate_probe = true;
+		} else if (arg == "--calibrate-device") {
+			const char *v = require_arg(i, "--calibrate-device");
+			if (!v || !parse_calibrate_device_target(v, calibrate_device)) {
+				std::fprintf(stderr,
+				             "Error: invalid --calibrate-device '%s' (expected "
+				             "auto|metal|hip|both)\n",
+				             v ? v : "");
+				return 2;
+			}
+			calibrate_device_set = true;
+		} else if (arg == "--quick") {
+			calibrate_quick = true;
+		} else if (arg == "--skip-host-probe") {
+			calibrate_skip_host = true;
+		} else if (arg == "--log-level") {
+			const char *v = require_arg(i, "--log-level");
+			log::LogLevel lvl = log::LogLevel::Info;
+			if (!v || !log::parse_log_level(v, lvl)) {
+				std::fprintf(stderr, "Error: invalid --log-level (expected "
+				                     "error|warn|info|debug)\n");
+				return 2;
+			}
+			log_ov.level = lvl;
+		} else if (arg == "--log-format") {
+			const char *v = require_arg(i, "--log-format");
+			log::LogFormat fmt = log::LogFormat::Text;
+			if (!v || !log::parse_log_format(v, fmt)) {
+				std::fprintf(stderr,
+				             "Error: invalid --log-format (expected text|json)\n");
+				return 2;
+			}
+			log_ov.format = fmt;
+		} else if (arg == "--log-file") {
+			const char *v = require_arg(i, "--log-file");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: --log-file must not be empty\n");
+				return 2;
+			}
+			log_ov.file_path = v;
+		} else if (arg == "--os-log") {
+			log_ov.os_log = true;
+		} else if (arg == "--no-os-log") {
+			log_ov.os_log = false;
+		} else if (arg == "--json") {
+			calibrate_json = true;
+		} else {
+			std::fprintf(stderr, "Error: unknown argument '%s'\n", arg.c_str());
+			print_usage(argv[0]);
+			return 2;
+		}
+	}
+
+	cli::finalize_engine_options(opts, cli_state);
+
+	{
+		std::string lerr;
+		if (log::init(log::resolve_log_config(log_ov, {}), &lerr) != 0) {
+			std::fprintf(stderr, "Error initializing logger: %s\n", lerr.c_str());
+			return 1;
+		}
+	}
+
+	if (!calibrate_probe &&
+	    (calibrate_device_set || calibrate_quick || calibrate_skip_host || calibrate_json)) {
+		std::fprintf(stderr, "Error: --calibrate-device/--quick/--skip-host-probe/--json "
+		                     "require --calibrate-probe\n");
+		return 2;
+	}
+
+	if (calibrate_probe) {
+		CalibrateProbeOptions popts;
+		popts.device = calibrate_device;
+		popts.quick = calibrate_quick;
+		popts.skip_host = calibrate_skip_host;
+		popts.mode_explicit = mode_flag_seen;
+		popts.engine_opts = opts;
+		popts.engine_opts.no_calibration = true;
+		CalibrateProbeOutput pout;
+		std::string perr;
+		const int prc = run_calibrate_probe(popts, pout, &perr);
+		if (prc != 0) {
+			std::fprintf(stderr, "Error: calibration probe failed: %s\n", perr.c_str());
+			return 1;
+		}
+		JsonDumpsOptions jopts;
+		jopts.indent = calibrate_json ? 2 : -1;
+		const std::string text =
+			json_dumps_python(calibrate_probe_output_to_json(pout), jopts);
+		std::printf("%s\n", text.c_str());
+		return 0;
+	}
+
+	if (opts.model_path.empty()) {
+		std::fprintf(stderr, "Error: --model <path> is required\n");
+		print_usage(argv[0]);
+		return 2;
+	}
+
+	scope::ParsedSteerSpec parsed_steer;
+	if (!steer_spec.empty()) {
+		std::string perr;
+		if (scope::parse_steer_header(steer_spec, parsed_steer, &perr) != 0) {
+			std::fprintf(stderr, "Error: invalid --steer spec: %s\n", perr.c_str());
+			return 2;
+		}
+	}
+
+	/* Detect dedicated Whisper / Parakeet STT or TTS checkpoints via canonical session probe. */
+	{
+		ProbedModelSession probed;
+		std::string perr;
+		const int prc = probe_model_session(opts, probed, &perr);
+		if (prc != 0) {
+			std::fprintf(stderr, "Error: %s\n",
+			             perr.empty() ? std::strerror(-prc) : perr.c_str());
+			return probed.usage_error ? 2 : 1;
+		}
+		const ModelConfig &probe_cfg = probed.cfg;
+		if (probed.modality == SessionModality::Whisper ||
+		    probed.modality == SessionModality::Parakeet) {
+			const char *stt_label = probed.modality == SessionModality::Parakeet
+			                                ? "Parakeet"
+			                                : "Whisper";
+			if (audio_path.empty()) {
+				std::fprintf(
+					stderr,
+					"Error: %s speech-to-text models require --audio <path>\n",
+					stt_label);
+				return 2;
+			}
+			if (probed.modality == SessionModality::Parakeet && audio_translate) {
+				std::fprintf(stderr,
+				             "Error: Parakeet speech-to-text models do not support "
+				             "--translate (use transcription only)\n");
+				return 2;
+			}
+			std::string norm_lang;
+			if (!audio_language.empty()) {
+				norm_lang = whisper_normalize_language(audio_language);
+				if (norm_lang.empty()) {
+					if (probed.modality == SessionModality::Whisper) {
+						std::fprintf(stderr,
+						             "Error: unsupported Whisper language "
+						             "'%s'\n",
+						             audio_language.c_str());
+						return 2;
+					}
+					norm_lang = audio_language;
+				}
+			}
+			SessionRuntimeOwner speech_rt;
+			BootstrappedSpeechSession session;
+			std::string serr;
+			const int brc =
+				bootstrap_speech_session(opts, probed, speech_rt, session, &serr);
+			if (brc != 0) {
+				std::fprintf(stderr, "Error: %s\n",
+				             serr.empty() ? std::strerror(-brc) : serr.c_str());
+				return session.usage_error ? 2 : 1;
+			}
+			std::unique_ptr<SttEngine> stt_eng = std::move(session.stt);
+			AudioDecodeOptions dopt{};
+			dopt.target_sample_rate = stt_eng->sample_rate();
+			dopt.max_raw_bytes = opts.max_audio_bytes;
+			dopt.max_duration_sec = opts.max_audio_seconds;
+			DecodedAudio audio{};
+			if (audio_decode_file(audio_path, dopt, audio, &serr) != 0) {
+				std::fprintf(stderr, "Error decoding audio '%s': %s\n",
+				             audio_path.c_str(), serr.c_str());
+				return 1;
+			}
+					SttRequest sreq{};
+					sreq.language = norm_lang;
+					sreq.prompt = prompt_explicit ? prompt : std::string();
+					sreq.translate = audio_translate;
+					sreq.temperature = opts.temperature;
+					sreq.seed = opts.seed;
+					const bool stream_stdout = (audio_format == "text" &&
+					                            audio_output_path.empty());
+					if (stream_stdout) {
+						sreq.on_text_delta = [](std::string_view delta) {
+							if (!delta.empty()) {
+								std::fwrite(delta.data(), 1u,
+								            delta.size(), stdout);
+								std::fflush(stdout);
+							}
+							return true;
+						};
+					}
+					SttResult sres{};
+					if (stt_eng->transcribe(audio.pcm.data(), audio.pcm.size(),
+					                        sreq, sres, &serr) != 0) {
+						std::fprintf(stderr,
+						             "Error transcribing audio: %s\n",
+						             serr.c_str());
+						return 1;
+					}
+					if (stream_stdout) {
+						std::fputc('\n', stdout);
+						std::fflush(stdout);
+						return 0;
+					}
+					std::string formatted;
+					if (audio_format == "json")
+						formatted = whisper_format_json(sres) + "\n";
+					else if (audio_format == "verbose_json")
+						formatted =
+							whisper_format_verbose_json(sres) + "\n";
+					else if (audio_format == "srt")
+						formatted = whisper_format_srt(sres);
+					else if (audio_format == "vtt")
+						formatted = whisper_format_vtt(sres);
+					else
+						formatted = whisper_format_text(sres);
+					if (!audio_output_path.empty()) {
+						std::ofstream outf(audio_output_path,
+						                   std::ios::binary |
+						                           std::ios::trunc);
+						if (!outf) {
+							std::fprintf(
+								stderr,
+								"Error opening output file '%s'\n",
+								audio_output_path.c_str());
+							return 1;
+						}
+						outf.write(formatted.data(),
+						           static_cast<std::streamsize>(
+								   formatted.size()));
+						if (!outf.good()) {
+							std::fprintf(
+								stderr,
+								"Error writing output file '%s'\n",
+								audio_output_path.c_str());
+							return 1;
+						}
+					} else {
+						std::fwrite(formatted.data(), 1u, formatted.size(),
+						            stdout);
+						std::fflush(stdout);
+					}
+					return 0;
+		} else if (probe_cfg.is_tts()) {
+			if (!audio_path.empty()) {
+				std::fprintf(stderr, "Error: --audio requires a Whisper or "
+				                     "Parakeet speech-to-text model\n");
+				return 2;
+			}
+			if (!tts_text.empty() && !tts_file.empty()) {
+				std::fprintf(stderr, "Error: --tts and --tts-file are mutually "
+				                     "exclusive\n");
+				return 2;
+			}
+			std::string input_text = tts_text;
+			if (!tts_file.empty()) {
+				if (tts_file == "-") {
+					char buf[4096];
+					while (true) {
+						const size_t n =
+							std::fread(buf, 1u, sizeof(buf), stdin);
+						if (n > 0u)
+							input_text.append(buf, n);
+						if (input_text.size() > opts.max_tts_chars + 1u)
+							break;
+						if (n < sizeof(buf))
+							break;
+					}
+				} else {
+					const int tfd = ::open(tts_file.c_str(),
+					                       O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+					if (tfd < 0) {
+						std::fprintf(stderr,
+						             "Error opening TTS input "
+						             "file '%s': %s\n",
+						             tts_file.c_str(),
+						             std::strerror(errno));
+						return 1;
+					}
+					struct stat tst;
+					std::memset(&tst, 0, sizeof(tst));
+					if (::fstat(tfd, &tst) != 0) {
+						const int e = errno;
+						::close(tfd);
+						std::fprintf(stderr,
+						             "Error stating TTS input "
+						             "file '%s': %s\n",
+						             tts_file.c_str(), std::strerror(e));
+						return 1;
+					}
+					if (S_ISDIR(tst.st_mode) || !S_ISREG(tst.st_mode)) {
+						::close(tfd);
+						std::fprintf(stderr,
+						             "Error: TTS input path "
+						             "'%s' must be a regular "
+						             "file\n",
+						             tts_file.c_str());
+						return 2;
+					}
+					char buf[4096];
+					for (;;) {
+						const ssize_t got = ::read(tfd, buf, sizeof(buf));
+						if (got < 0) {
+							if (errno == EINTR)
+								continue;
+							const int e = errno;
+							::close(tfd);
+							std::fprintf(stderr,
+							             "Error reading TTS "
+							             "input file '%s': "
+							             "%s\n",
+							             tts_file.c_str(),
+							             std::strerror(e));
+							return 1;
+						}
+						if (got == 0)
+							break;
+						input_text.append(buf, static_cast<size_t>(got));
+						if (input_text.size() > opts.max_tts_chars + 1u)
+							break;
+					}
+					::close(tfd);
+				}
+			}
+			if (input_text.empty()) {
+				std::fprintf(stderr, "Error: TTS models require --tts <text> "
+				                     "or --tts-file <path>\n");
+				return 2;
+			}
+			if (input_text.size() > opts.max_tts_chars) {
+				std::fprintf(stderr,
+				             "Error: TTS input exceeds --max-tts-chars "
+				             "(%zu > %u)\n",
+				             input_text.size(), opts.max_tts_chars);
+				return 2;
+			}
+			if (audio_output_path.empty() && !tts_to_stdout &&
+			    ::isatty(STDOUT_FILENO) != 0) {
+				std::fprintf(stderr, "Error: refusing to write binary audio to "
+				                     "a terminal; pass --output <path> or "
+				                     "--stdout\n");
+				return 2;
+			}
+			TtsAudioFormat tts_fmt = TtsAudioFormat::Wav;
+			if (!parse_tts_audio_format(tts_format_str, tts_fmt)) {
+				std::fprintf(stderr, "Error: invalid --tts-format '%s'\n",
+				             tts_format_str.c_str());
+				return 2;
+			}
+
+			SessionRuntimeOwner speech_rt;
+			DualGpuEngine orpheus_llm;
+			std::unique_ptr<TtsEngine> tts_engine;
+			std::string terr;
+			BootstrappedSpeechSession session;
+
+			if (probed.modality == SessionModality::OrpheusTts) {
+				std::string snac_path;
+				if (resolve_orpheus_snac_path(opts, probed, snac_path, &terr) !=
+				    0) {
+					std::fprintf(stderr,
+					             "Error resolving SNAC 24 kHz "
+					             "model: %s\n",
+					             terr.c_str());
+					return 1;
+				}
+				if (orpheus_llm.init(opts, &terr) != 0) {
+					std::fprintf(stderr,
+					             "Error initializing Orpheus-3B "
+					             "backbone: %s\n",
+					             terr.c_str());
+					return 1;
+				}
+				SessionRuntimeHandles snac_rt{};
+				int orc = prepare_orpheus_snac_runtime(opts, orpheus_llm, snac_rt,
+				                                       &terr);
+				if (orc == 0) {
+					orc = bootstrap_orpheus_tts_session(opts, probed, snac_path,
+					                                    orpheus_llm, snac_rt,
+					                                    session, &terr);
+				}
+				if (orc != 0) {
+					orpheus_llm.shutdown();
+					std::fprintf(stderr, "Error: %s\n",
+					             terr.empty() ? std::strerror(-orc)
+					                          : terr.c_str());
+					return session.usage_error ? 2 : 1;
+				}
+				tts_engine = std::move(session.tts);
+			} else {
+				const int trc = bootstrap_speech_session(opts, probed, speech_rt,
+				                                         session, &terr);
+				if (trc != 0) {
+					std::fprintf(stderr, "Error: %s\n",
+					             terr.empty() ? std::strerror(-trc)
+					                          : terr.c_str());
+					return session.usage_error ? 2 : 1;
+				}
+				tts_engine = std::move(session.tts);
+			}
+
+			TtsRequest treq;
+			treq.input = input_text;
+			treq.voice = (tts_engine->requires_explicit_voice() && !tts_voice_explicit)
+			                     ? std::string()
+			                     : tts_voice;
+			treq.instructions = tts_instructions;
+			treq.language = audio_language.empty() ? "auto" : audio_language;
+			treq.speed = tts_speed;
+			treq.max_audio_seconds = opts.max_tts_seconds;
+			treq.seed = opts.seed;
+			treq.has_seed = seed_explicit;
+			treq.ref_text = tts_ref_text;
+			treq.x_vector_only = tts_x_vector_only;
+			if (!tts_ref_audio.empty()) {
+				AudioDecodeOptions ropt;
+				const uint32_t ref_sr = tts_engine->ref_sample_rate();
+				ropt.target_sample_rate = ref_sr > 0u ? ref_sr : 24000u;
+				ropt.max_raw_bytes = kDefaultMaxRefAudioBytes;
+				ropt.max_duration_sec = kDefaultMaxRefAudioSec;
+				DecodedAudio rdec;
+				if (audio_decode_file(tts_ref_audio, ropt, rdec, &terr) != 0) {
+					tts_engine.reset();
+					orpheus_llm.shutdown();
+					std::fprintf(stderr,
+					             "Error decoding --ref-audio '%s': "
+					             "%s\n",
+					             tts_ref_audio.c_str(), terr.c_str());
+					return 1;
+				}
+				treq.ref_audio_pcm_24k = std::move(rdec.pcm);
+			}
+			TtsResult tres;
+			if (tts_engine->synthesize(treq, tres, &terr) != 0) {
+				tts_engine.reset();
+				orpheus_llm.shutdown();
+				std::fprintf(stderr, "Error synthesizing speech: %s\n",
+				             terr.c_str());
+				return 1;
+			}
+			tts_engine.reset();
+			orpheus_llm.shutdown();
+			std::vector<uint8_t> encoded;
+			if (audio_encode_bytes(tres.pcm_24k.data(), tres.pcm_24k.size(),
+			                       tres.sample_rate, tts_fmt, encoded, &terr) != 0) {
+				std::fprintf(stderr, "Error encoding TTS audio: %s\n",
+				             terr.c_str());
+				return 1;
+			}
+			if (!audio_output_path.empty()) {
+				std::ofstream outf(audio_output_path,
+				                   std::ios::binary | std::ios::trunc);
+				if (!outf) {
+					std::fprintf(stderr, "Error opening output file '%s'\n",
+					             audio_output_path.c_str());
+					return 1;
+				}
+				outf.write(reinterpret_cast<const char *>(encoded.data()),
+				           static_cast<std::streamsize>(encoded.size()));
+				if (!outf.good()) {
+					std::fprintf(stderr, "Error writing output file '%s'\n",
+					             audio_output_path.c_str());
+					return 1;
+				}
+			} else {
+				if (!encoded.empty()) {
+					std::fwrite(encoded.data(), 1u, encoded.size(), stdout);
+				}
+				std::fflush(stdout);
+			}
+			return 0;
+		} else if (!audio_path.empty()) {
+			std::fprintf(stderr, "Error: --audio requires a Whisper or Parakeet "
+			                     "speech-to-text model\n");
+			return 2;
+		} else if (!tts_text.empty() || !tts_file.empty()) {
+			std::fprintf(stderr, "Error: --tts requires a TTS text-to-speech model "
+			                     "(Qwen3-TTS, Orpheus-3B, or Kokoro-82M)\n");
+			return 2;
+		}
+	}
+
+	DualGpuEngine engine;
+	std::string err;
+	int rc = engine.init(opts, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "Error initializing engine (%d): %s\n", rc, err.c_str());
+		return 1;
+	}
+
+	const ModelConfig &cfg = engine.config();
+	const Tokenizer &tok = engine.tokenizer();
+
+	std::vector<DecodedImage> images;
+	std::vector<DecodedVideo> videos;
+	std::vector<DecodedAudio> audios;
+	std::vector<uint32_t> audio_soft_counts;
+	std::vector<VisionGridGeometry> geoms;
+	std::vector<VideoPromptSpec> vspecs;
+	if (!image_paths.empty() || !video_paths.empty()) {
+		if (!engine.has_vision()) {
+			std::fprintf(stderr,
+			             "Error: --image/--video requires a vision-capable model "
+			             "(embedded vision.* "
+			             "tensors or --mmproj) and vision enabled (not --no-vision)\n");
+			engine.shutdown();
+			return 1;
+		}
+		if (!image_paths.empty() && load_cli_images(image_paths, opts, images) != 0) {
+			engine.shutdown();
+			return 1;
+		}
+		const bool native_vid = vision_uses_native_video(engine.vision_config());
+		if (!video_paths.empty() &&
+		    load_cli_videos(video_paths, opts, native_vid, images, videos) != 0) {
+			engine.shutdown();
+			return 1;
+		}
+		geoms.resize(images.size());
+		for (size_t k = 0; k < images.size(); k++) {
+			std::string gerr;
+			if (vision_compute_grid(engine.vision_config(), images[k].width, images[k].height,
+						VisionDetailLevel::Auto, geoms[k], &gerr) != 0) {
+				std::fprintf(stderr, "Error: image %zu geometry: %s\n", k, gerr.c_str());
+				engine.shutdown();
+				return 1;
+			}
+		}
+		vspecs.resize(videos.size());
+		for (size_t k = 0; k < videos.size(); k++) {
+			std::string gerr;
+			if (videos[k].frames.empty() ||
+			    vision_compute_video_grid(
+				    engine.vision_config(),
+				    static_cast<uint32_t>(videos[k].frames.size()),
+				    videos[k].frames[0].width, videos[k].frames[0].height,
+				    VisionDetailLevel::Auto, vspecs[k].geom, &gerr) != 0) {
+				std::fprintf(stderr, "Error: video %zu geometry: %s\n", k,
+				             gerr.empty() ? "invalid video" : gerr.c_str());
+				engine.shutdown();
+				return 1;
+			}
+			vspecs[k].slice_timestamps_sec = vision_video_slice_timestamps(
+				videos[k].timestamps_sec,
+				engine.vision_config().temporal_patch_size);
+			if (vspecs[k].slice_timestamps_sec.size() != vspecs[k].geom.grid_t)
+				vspecs[k].slice_timestamps_sec.assign(vspecs[k].geom.grid_t, 0.0);
+		}
+	}
+
+	if (!audio_input_paths.empty()) {
+		if (!engine.has_audio_vlm()) {
+			std::fprintf(stderr, "Error: --audio-input requires an audio-capable VLM "
+			                     "(e.g. Gemma 4 E2B/E4B or Qwen2.5-Omni)\n");
+			engine.shutdown();
+			return 1;
+		}
+		if (audio_input_paths.size() > kDefaultMaxVlmAudiosPerReq) {
+			std::fprintf(stderr, "Error: too many --audio-input clips (max %u)\n",
+			             kDefaultMaxVlmAudiosPerReq);
+			engine.shutdown();
+			return 1;
+		}
+		AudioDecodeOptions aopt;
+		aopt.target_sample_rate = engine.audio_vlm_config().sample_rate > 0u
+		                                  ? engine.audio_vlm_config().sample_rate
+		                                  : 16000u;
+		aopt.max_raw_bytes = kDefaultMaxVlmAudioBytes;
+		aopt.max_duration_sec = kDefaultMaxVlmAudioSec;
+		for (const std::string &ap : audio_input_paths) {
+			DecodedAudio dec;
+			std::string aerr;
+			if (audio_decode_file(ap, aopt, dec, &aerr) != 0) {
+				std::fprintf(stderr,
+				             "Error: failed to decode --audio-input '%s': %s\n",
+				             ap.c_str(), aerr.c_str());
+				engine.shutdown();
+				return 1;
+			}
+			const uint32_t cnt =
+				engine.audio_vlm_config().compute_soft_token_count_for_samples(
+					dec.pcm.size());
+			if (cnt == 0u) {
+				std::fprintf(stderr,
+				             "Error: --audio-input '%s' produced 0 audio tokens\n",
+				             ap.c_str());
+				engine.shutdown();
+				return 1;
+			}
+			audio_soft_counts.push_back(cnt);
+			audios.push_back(std::move(dec));
+		}
+	}
+
+	std::vector<int32_t> prompt_ids;
+	if (use_chat) {
+		std::vector<ChatMessage> msgs;
+		if (!system_prompt.empty())
+			msgs.push_back(ChatMessage{"system", system_prompt});
+		ChatMessage user_msg{"user", prompt};
+		for (size_t k = 0; k < images.size(); k++) {
+			ChatContentPart part;
+			part.kind        = ChatContentPart::Kind::Image;
+			part.image_index = k;
+			user_msg.parts.push_back(std::move(part));
+		}
+		for (size_t k = 0; k < videos.size(); k++) {
+			ChatContentPart part;
+			part.kind = ChatContentPart::Kind::Video;
+			part.video_index = k;
+			user_msg.parts.push_back(std::move(part));
+		}
+		for (size_t k = 0; k < audios.size(); k++) {
+			ChatContentPart part;
+			part.kind = ChatContentPart::Kind::Audio;
+			part.audio_index = k;
+			user_msg.parts.push_back(std::move(part));
+		}
+		if (!images.empty() || !videos.empty() || !audios.empty()) {
+			ChatContentPart text;
+			text.kind = ChatContentPart::Kind::Text;
+			text.text = prompt;
+			user_msg.parts.push_back(std::move(text));
+		}
+		msgs.push_back(std::move(user_msg));
+		std::string terr;
+		if (tok.format_messages(cfg.arch, msgs, true, true, prompt_ids, nullptr, nullptr, nullptr, &terr) != 0) {
+			std::fprintf(stderr, "Error formatting chat prompt: %s\n",
+				     terr.empty() ? "template evaluation failed" : terr.c_str());
+			engine.shutdown();
+			return 1;
+		}
+	} else {
+		const bool add_bos = tok.should_add_bos(prompt);
+		prompt_ids = tok.encode(prompt, add_bos);
+		if (!images.empty() || !videos.empty() || !audios.empty()) {
+			std::vector<int32_t> imarker, vmarker, amarker;
+			if (!images.empty() &&
+			    !raw_image_marker(tok, engine.vision_config(), imarker)) {
+				std::fprintf(stderr, "Error: image placeholder token not found in vocabulary\n");
+				engine.shutdown();
+				return 1;
+			}
+			if (!videos.empty() &&
+			    !raw_video_marker(tok, engine.vision_config(), vmarker)) {
+				std::fprintf(
+					stderr,
+					"Error: video placeholder token not found in vocabulary\n");
+				engine.shutdown();
+				return 1;
+			}
+			if (!audios.empty()) {
+				const AudioVlmConfig &acfg = engine.audio_vlm_config();
+				int32_t aid = acfg.audio_token_id;
+				if (aid < 0)
+					aid = tok.find_special_token_id("<|audio|>");
+				if (aid < 0)
+					aid = tok.find_special_token_id("<|AUDIO|>");
+				if (aid < 0) {
+					std::fprintf(stderr, "Error: audio placeholder token not "
+					                     "found in vocabulary\n");
+					engine.shutdown();
+					return 1;
+				}
+				if (acfg.boa_token_id >= 0)
+					amarker.push_back(acfg.boa_token_id);
+				amarker.push_back(aid);
+				if (acfg.eoa_token_id >= 0)
+					amarker.push_back(acfg.eoa_token_id);
+			}
+			std::vector<int32_t> with_media;
+			with_media.reserve(prompt_ids.size() + images.size() * imarker.size() +
+			                   videos.size() * vmarker.size() +
+			                   audios.size() * amarker.size());
+			size_t head = (add_bos && !prompt_ids.empty()) ? 1u : 0u;
+			with_media.insert(with_media.end(), prompt_ids.begin(),
+			                  prompt_ids.begin() + static_cast<ptrdiff_t>(head));
+			for (size_t k = 0; k < images.size(); k++)
+				with_media.insert(with_media.end(), imarker.begin(), imarker.end());
+			for (size_t k = 0; k < videos.size(); k++)
+				with_media.insert(with_media.end(), vmarker.begin(), vmarker.end());
+			for (size_t k = 0; k < audios.size(); k++)
+				with_media.insert(with_media.end(), amarker.begin(), amarker.end());
+			with_media.insert(with_media.end(),
+			                  prompt_ids.begin() + static_cast<ptrdiff_t>(head),
+			                  prompt_ids.end());
+			prompt_ids = std::move(with_media);
+		}
+	}
+	std::vector<VisionImageSpan> image_spans;
+	if (!images.empty() || !videos.empty()) {
+		std::vector<int32_t> expanded;
+		std::string          xerr;
+		if (tok.expand_multimodal_prompt(engine.vision_config(), geoms, vspecs, prompt_ids,
+		                                 expanded, image_spans, &xerr) != 0) {
+			std::fprintf(stderr, "Error expanding multimodal placeholders: %s\n",
+			             xerr.c_str());
+			engine.shutdown();
+			return 1;
+		}
+		prompt_ids = std::move(expanded);
+	}
+	std::vector<AudioVlmSpan> audio_spans;
+	if (!audios.empty()) {
+		std::vector<int32_t> expanded;
+		std::string xerr;
+		if (tok.expand_audio_prompt(engine.audio_vlm_config(), audio_soft_counts,
+		                            prompt_ids, expanded, audio_spans,
+		                            image_spans.empty() ? nullptr : &image_spans,
+		                            &xerr) != 0) {
+			std::fprintf(stderr, "Error expanding audio placeholders: %s\n",
+			             xerr.c_str());
+			engine.shutdown();
+			return 1;
+		}
+		prompt_ids = std::move(expanded);
+	}
+	if (prompt_ids.empty()) {
+		std::fprintf(stderr, "Error: prompt tokenized to 0 tokens\n");
+		engine.shutdown();
+		return 1;
+	}
+
+	GenerateRequest req;
+	req.prompt_ids = prompt_ids;
+	req.max_tokens = opts.max_tokens;
+	if (!images.empty() || !videos.empty()) {
+		req.image_details.assign(images.size(), VisionDetailLevel::Auto);
+		req.images = std::move(images);
+		req.video_details.assign(videos.size(), VisionDetailLevel::Auto);
+		req.videos = std::move(videos);
+		req.image_spans = std::move(image_spans);
+	}
+	if (!audios.empty()) {
+		req.audios = std::move(audios);
+		req.audio_spans = std::move(audio_spans);
+	}
+	if (!steer_spec.empty() || disable_lookup) {
+		auto plan            = std::make_shared<scope::ScopePlan>();
+		plan->disable_lookup = disable_lookup;
+		if (!parsed_steer.clauses.empty()) {
+			scope::ScopeStore store;
+			const std::string sdir = scope_dir.empty() ? scope::default_scope_dir() : scope_dir;
+			std::string       serr;
+			if (store.open(sdir, &serr) != 0) {
+				std::fprintf(stderr, "Error: failed to open scope store '%s': %s\n",
+					     sdir.c_str(), serr.c_str());
+				engine.shutdown();
+				return 1;
+			}
+			std::string smodel = scope_model;
+			if (smodel.empty())
+				smodel = cinder::engine::derive_default_model_alias(opts.model_path);
+			const uint32_t n_depth = cfg.is_inkling2()
+							 ? cfg.inkling2.n_visits(cfg.n_layers)
+							 : cfg.n_layers;
+			if (scope::compile_steer_spec(store, smodel, n_depth, cfg.d_model,
+						      parsed_steer, /*only_at_pos=*/-1,
+						      plan->steer_ops, &serr) != 0) {
+				std::fprintf(stderr, "Error: failed to compile --steer '%s': %s\n",
+					     steer_spec.c_str(), serr.c_str());
+				store.close();
+				engine.shutdown();
+				return 1;
+			}
+			store.close();
+		}
+		plan->steer_signature = scope::compute_steer_signature(plan->steer_ops, plan->disable_lookup);
+		req.scope_plan        = std::move(plan);
+	}
+
+	RunStats stats;
+	bool printed_any = false;
+	rc = engine.generate(
+		req, stats,
+		[&](int32_t token_id, const std::string &piece) {
+			(void)token_id;
+			if (!piece.empty()) {
+				std::fwrite(piece.data(), 1u, piece.size(), stdout);
+				std::fflush(stdout);
+				printed_any = true;
+			}
+		},
+		&err);
+
+	if (printed_any)
+		std::fputc('\n', stdout);
+	std::fflush(stdout);
+
+	if (rc != 0) {
+		std::fprintf(stderr, "Error during generation (%d): %s\n", rc, err.c_str());
+		engine.shutdown();
+		return 1;
+	}
+
+	std::fprintf(stderr,
+		"[cinder-infer] mode=%s arch=%s prompt_tokens=%u generated_tokens=%u "
+		"prefill_tok_s=%.2f decode_tok_s=%.2f handoff_us=%.1f "
+		"state_transfer_ms=%.2f spec_accept_rate=%.3f spec_zero_replay=%s "
+		"expert_split_active=%llu expert_split_skip=%llu zero_copy=%s\n",
+		cli::mode_name(engine.options().mode),
+		arch_fallback_name(cfg),
+		stats.prompt_tokens,
+		stats.generated_tokens,
+		stats.prefill_tok_s(),
+		stats.decode_tok_s(),
+		stats.mean_handoff_us(),
+		stats.state_transfer_ms,
+		stats.spec_accept_rate(),
+		stats.spec_zero_replay ? "true" : "false",
+		static_cast<unsigned long long>(stats.expert_split_active_layers),
+		static_cast<unsigned long long>(stats.expert_split_skip_layers),
+		stats.shared_zero_copy ? "true" : "false");
+
+	if (opts.dump_logits && !stats.last_logits.empty()) {
+		const size_t n = stats.last_logits.size();
+		const size_t k = std::min<size_t>(5u, n);
+		std::vector<std::pair<float, uint32_t>> top;
+		top.reserve(n);
+		for (size_t i = 0; i < n; i++)
+			top.emplace_back(stats.last_logits[i], static_cast<uint32_t>(i));
+		std::partial_sort(top.begin(), top.begin() + static_cast<ptrdiff_t>(k), top.end(),
+				  [](const auto &a, const auto &b) {
+					  const bool an = std::isnan(a.first);
+					  const bool bn = std::isnan(b.first);
+					  if (an != bn)
+						  return !an;
+					  if (a.first != b.first)
+						  return a.first > b.first;
+					  return a.second < b.second;
+				  });
+		std::fprintf(stderr, "[cinder-infer] top-%zu logits:", k);
+		for (size_t i = 0; i < k; i++)
+			std::fprintf(stderr, " %u=%.6f", top[i].second, top[i].first);
+		std::fprintf(stderr, "\n");
+	}
+
+	engine.shutdown();
+	return 0;
+}

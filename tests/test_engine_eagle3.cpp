@@ -17,7 +17,7 @@
 #include "formats/eagle3_model.h"
 #include "mini_gguf.h"
 #include "formats/model_store.h"
-#include "spec_drafter.h"
+#include "runtime/spec/spec_drafter.h"
 
 #include <cmath>
 #include <cstdio>

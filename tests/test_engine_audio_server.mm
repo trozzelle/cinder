@@ -23,7 +23,7 @@
 #include "base/json.h"
 #include "fit/model_fit.h"
 #include "scripted_qwen3_synth.h"
-#include "server.h"
+#include "server/server.h"
 
 #include <arpa/inet.h>
 #include <cerrno>

@@ -5,7 +5,7 @@
  * benchmark_prefill_chunk / benchmark_verify_window methods.
  */
 
-#include "calibrate_probe.h"
+#include "runtime/calibrate/calibrate_probe.h"
 #include "mini_gguf.h"
 
 #include <cerrno>

@@ -1,10 +1,10 @@
 #include "inkling2_synth.h"
 #include "base/json.h"
-#include "scope_lens.h"
-#include "scope_router.h"
-#include "scope_store.h"
-#include "scope_server.h"
-#include "server.h"
+#include "scope/store/scope_lens.h"
+#include "scope/scope_router.h"
+#include "scope/store/scope_store.h"
+#include "scope/scope_server.h"
+#include "server/server.h"
 
 #include <arpa/inet.h>
 #include <cassert>

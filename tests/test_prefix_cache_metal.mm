@@ -16,7 +16,7 @@
 #include "backend/common/backend.h"
 #include "base/json.h"
 #include "formats/model_store.h"
-#include "prefix_cache.h"
+#include "runtime/cache/prefix_cache.h"
 
 #include <algorithm>
 #include <cassert>

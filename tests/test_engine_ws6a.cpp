@@ -14,9 +14,9 @@
  */
 
 #include "mini_gguf.h"
-#include "prefix_cache.h"
-#include "prefix_disk_store.h"
-#include "scheduler.h"
+#include "runtime/cache/prefix_cache.h"
+#include "runtime/cache/prefix_disk_store.h"
+#include "runtime/scheduler/scheduler.h"
 
 #include <cerrno>
 #include <cstdio>

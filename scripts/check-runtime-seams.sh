@@ -249,12 +249,12 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "src/backend/hip/quant/hip_quant_ops.cpp",
         "src/fit/model_fit.h",
         "src/backend/common/backend.h",
-        "engine/spec_drafter.h",
+        "src/runtime/spec/spec_drafter.h",
     ):
         if not (root / req).is_file():
             errors.append(f"missing expected file: {req}")
 
-    for scan_dir in (root / "engine", root / "src"):
+    for scan_dir in (root / "src", root / "apps"):
         if not scan_dir.is_dir():
             continue
         for path in sorted(scan_dir.rglob("*")):
@@ -328,19 +328,19 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                 "forbidden; use SidecarDrafterHost (ADR 0003)"
             )
 
-    # Check 6: Single-entry SpecDrafter contract in engine/spec_drafter.h
-    spec_src = read_rel("engine/spec_drafter.h")
+    # Check 6: Single-entry SpecDrafter contract in src/runtime/spec/spec_drafter.h
+    spec_src = read_rel("src/runtime/spec/spec_drafter.h")
     if spec_src:
         spec_code = strip_c_comments_and_strings(spec_src, keep_strings=False)
         for m in LEGACY_SPEC_ENTRY_PAT.finditer(spec_code):
             errors.append(
-                f"engine/spec_drafter.h: legacy entry '{m.group(0).rstrip('(').strip()}()' "
+                f"src/runtime/spec/spec_drafter.h: legacy entry '{m.group(0).rstrip('(').strip()}()' "
                 "forbidden; use propose_slot0_round()/commit_slot0_round() (ADR 0003)"
             )
         for pat in CANONICAL_SPEC_ENTRY_PATS:
             if not pat.search(spec_code):
                 errors.append(
-                    f"engine/spec_drafter.h: missing canonical SpecDrafter entry matching "
+                    f"src/runtime/spec/spec_drafter.h: missing canonical SpecDrafter entry matching "
                     f"'{pat.pattern}' (ADR 0003)"
                 )
 
@@ -375,7 +375,7 @@ def run_self_tests() -> None:
             "// (DFlash2, EAGLE-3 sidecar capability)\n"
             "class ComputeBackend { public: virtual SidecarDrafterHost *sidecar_drafter_host(); };\n"
         ),
-        "engine/spec_drafter.h": (
+        "src/runtime/spec/spec_drafter.h": (
             "class SpecDrafter {\n"
             "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
             "  virtual int commit_slot0_round(const SpecCommitContext &, SpecCommitOutcome &) = 0;\n"
@@ -400,7 +400,7 @@ def run_self_tests() -> None:
     # Comments/strings mentioning forbidden APIs must not trigger false positives
     assert run_tree(
         {
-            "engine/foo.cpp": (
+            "src/runtime/foo.cpp": (
                 '// macrdna_metal_ctx_create dlopen("x", 0) hipModuleLoadData\n'
                 'const char *s = "MTLCreateSystemDefaultDevice ggml_variant(x)";\n'
             )
@@ -408,15 +408,15 @@ def run_self_tests() -> None:
     ) == []
 
     # Negative 1: stray Metal bring-up outside owner + allowlist
-    errs = run_tree({"engine/stray.mm": "void f() { macrdna_metal_ctx_create(nullptr); }\n"})
+    errs = run_tree({"src/runtime/stray.mm": "void f() { macrdna_metal_ctx_create(nullptr); }\n"})
     assert len(errs) == 1 and "direct Metal bring-up" in errs[0], errs
-    errs = run_tree({"engine/stray2.mm": "void f() { MTLCreateSystemDefaultDevice(); }\n"})
+    errs = run_tree({"src/runtime/stray2.mm": "void f() { MTLCreateSystemDefaultDevice(); }\n"})
     assert len(errs) == 1 and "direct Metal bring-up" in errs[0], errs
 
     # Negative 2: stray HIP/CUDA dlopen or module load outside owner + allowlist
-    errs = run_tree({"engine/stray_hip.cpp": 'void f() { dlopen("libamdhip64.dylib", 0); }\n'})
+    errs = run_tree({"src/runtime/stray_hip.cpp": 'void f() { dlopen("libamdhip64.dylib", 0); }\n'})
     assert len(errs) == 1 and "direct dlopen()" in errs[0], errs
-    errs = run_tree({"engine/stray_cu.cpp": "void f() { cuModuleLoad(nullptr, nullptr); }\n"})
+    errs = run_tree({"src/runtime/stray_cu.cpp": "void f() { cuModuleLoad(nullptr, nullptr); }\n"})
     assert len(errs) == 1 and "direct HIP/CUDA module load" in errs[0], errs
 
     # Negative 3: duplicate ggml_type_index or legacy ggml_variant
@@ -433,7 +433,7 @@ def run_self_tests() -> None:
     assert (
         run_tree(
             {
-                "engine/foo.cpp": (
+                "src/runtime/foo.cpp": (
                     "constexpr int a = 1'000;\n"
                     "constexpr unsigned long long b = 0x1'0000ULL;\n"
                 )
@@ -445,7 +445,7 @@ def run_self_tests() -> None:
     # Negative: C++14 digit separators must not mask forbidden calls or includes
     errs = run_tree(
         {
-            "engine/stray_sep.cpp": (
+            "src/runtime/stray_sep.cpp": (
                 'void f() { int a = 1\'000; dlopen("libamdhip64.dylib", 0); int b = 2\'000; }\n'
             )
         }
@@ -539,7 +539,7 @@ def run_self_tests() -> None:
     assert (
         run_tree(
             {
-                "engine/spec_drafter.h": (
+                "src/runtime/spec/spec_drafter.h": (
                     "/* Legacy propose_slot0() and commit_slot0() removed */\n"
                     'const char *note = "propose_slot0() commit_slot0()";\n'
                     "class SpecDrafter {\n"
@@ -555,7 +555,7 @@ def run_self_tests() -> None:
     # Negative 6: legacy propose_slot0( / commit_slot0( or missing canonical entries in spec_drafter.h
     errs = run_tree(
         {
-            "engine/spec_drafter.h": (
+            "src/runtime/spec/spec_drafter.h": (
                 "class SpecDrafter {\n"
                 "  virtual int propose_slot0(int tok) = 0;\n"
                 "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
@@ -567,7 +567,7 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "legacy entry 'propose_slot0()'" in errs[0], errs
     errs = run_tree(
         {
-            "engine/spec_drafter.h": (
+            "src/runtime/spec/spec_drafter.h": (
                 "class SpecDrafter {\n"
                 "  virtual int commit_slot0(const int *t) = 0;\n"
                 "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
@@ -579,7 +579,7 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "legacy entry 'commit_slot0()'" in errs[0], errs
     errs = run_tree(
         {
-            "engine/spec_drafter.h": (
+            "src/runtime/spec/spec_drafter.h": (
                 "class SpecDrafter {\n"
                 "  virtual int propose_slot0_round(const SpecProposeContext &, SpecProposeOutcome &) = 0;\n"
                 "};\n"

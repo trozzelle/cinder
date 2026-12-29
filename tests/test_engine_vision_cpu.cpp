@@ -15,7 +15,7 @@
 #include "base/json.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "prefix_disk_store.h"
+#include "runtime/cache/prefix_disk_store.h"
 #include "modalities/vision/vision_backend.h"
 #include "core/vision_config.h"
 #include "modalities/vision/vision_embed_cache.h"

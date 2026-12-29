@@ -34,12 +34,12 @@
 #include "backend/common/kv_block_pool.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "scheduler.h"
-#include "scope_lens.h"
+#include "runtime/scheduler/scheduler.h"
+#include "runtime/session/scope_lens_exec.h"
 #include "core/scope_types.h"
-#include "scope_fit.h"
-#include "scope_jobs.h"
-#include "scope_store.h"
+#include "scope/scope_fit.h"
+#include "scope/scope_jobs.h"
+#include "scope/store/scope_store.h"
 
 #include <algorithm>
 #include <atomic>

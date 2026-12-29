@@ -23,13 +23,14 @@ Every top-level directory under `src/` maps to a CMake `STATIC` library (or sibl
 - **L4 `src/backend/{common,cpu,metal,hip}/`:** Shared backend interface/state/KV pool/MoE cache and backend implementations (`cinder_backend_{common,cpu,metal,hip}`, ADR 0003).
 - **L5 `src/modalities/{vision,audio,stt,tts,inkling2}/`:** Vertical multimodal libraries.
 - **L6 `src/runtime/` (`cinder_runtime`):** Scheduler, prefix/KV caches, speculative drafting, calibration probes, session bootstrap.
-- **L7 `src/scope/` (`cinder_scope`), `src/server/` (`cinder_server`), `src/cli/` (`cinder_cli`):** Mechanistic interpretability engine/server, OpenAI/Anthropic/Ollama/Responses/Audio HTTP server, and zero-GPU CLI/router/MCP library.
+- **L3S `src/scope/store/` (`cinder_scope_store`):** Zero-GPU Scope SQLite persistence, safetensors lens/vector artifact I/O, and steering vector math shared by `cinder_cli`, `cinder_runtime`, and `cinder_scope` (allowed deps: `L0`–`L3` only; never GPU headers or non-`store` `src/scope/`).
+- **L7 `src/scope/` (`cinder_scope`), `src/server/` (`cinder_server`), `src/cli/` (`cinder_cli`):** Mechanistic interpretability engine/server, OpenAI/Anthropic/Ollama/Responses/Audio HTTP server, and zero-GPU CLI/router/MCP library (`src/cli/` and `src/runtime/` may include `scope/store/*` only, never non-`store` `src/scope/*`).
 - **L8 `apps/{cinder,cinder-infer,cinder-serve}/` + `tui/`:** Thin executable entrypoints and the Rust TUI workspace.
 - **GPU Shaders (`kernels/{shared,metal,metal4,hip}/`):** Organized by target backend and functional category (`core/`, `attn/`, `quant/`, `models/`, `modalities/`) with thin umbrella TUs (`metal_ops.metal`, `metal4_ops.metal`, `r9700_ops.hip`) preserving single-TU `.metallib` / `.hsaco` / `.cubin` compilation.
 - **Narrow Public ABI (`include/cinder/`):** Reserved strictly for stable external consumer headers; internal engine headers never reside under `include/`.
 
 ### 2. Zero-GPU Compile-Time Isolation
-Libraries `L0`–`L3` (`base`, `core`, `quant`, `formats`, `text`, `fit`) and `cli` MUST NOT receive Metal, HIP, CUDA, Objective-C++, or `<macrdna/...>` include paths or link dependencies. Zero-GPU fuzz targets compile on Linux without macOS stubs.
+Libraries `L0`–`L3` (`base`, `core`, `quant`, `formats`, `text`, `fit`), `scope/store`, and `cli` MUST NOT receive Metal, HIP, CUDA, Objective-C++, or `<macrdna/...>` include paths or link dependencies. Zero-GPU fuzz targets compile on Linux without macOS stubs.
 
 ### 3. Subsystem-Qualified `#include`s & Private `internal/` Headers
 - Internal C++ headers are included relative to `src/` (e.g., `#include "formats/model_store.h"`, `#include "backend/common/backend.h"`). Subdirectory `-I` search paths are forbidden.
@@ -53,7 +54,7 @@ CMake + Ninja (`CMakeLists.txt`, `CMakePresets.json`, `cmake/*.cmake`) is the ca
 `tools/check_architecture.py` (`make check-architecture`, invoked automatically by `make test-asan` and lint CI) mechanically verifies:
 1. Per-file `<= 800` LOC ceiling on unbudgeted files and non-increasing compliance with `tools/loc_budget.json`.
 2. Acyclic layer DAG and zero external includes of `*/internal/*` across `src/`.
-3. Zero-GPU include isolation across `src/{base,core,quant,formats,text,fit,cli}/`.
+3. Zero-GPU include isolation across `src/{base,core,quant,formats,text,fit,cli}/` and `src/scope/store/`.
 4. Root `AGENTS.md` size `<= 16 KiB`, `CLAUDE.md` `@AGENTS.md` import, and valid relative repo links in `AGENTS.md` and `docs/adr/*.md`.
 
 Any intentional change to these invariants MUST update this ADR and `tools/check_architecture.py` in the same PR.

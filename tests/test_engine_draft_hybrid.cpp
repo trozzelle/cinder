@@ -10,7 +10,7 @@
  *   6. Truncate / rollback + preference for longest / most recent match
  */
 
-#include "draft_hybrid.h"
+#include "runtime/spec/draft_hybrid.h"
 
 #include <cstdint>
 #include <cstdio>

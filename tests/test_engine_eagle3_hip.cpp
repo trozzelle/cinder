@@ -24,7 +24,7 @@
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "backend/hip/sidecar_hip.h"
-#include "spec_drafter.h"
+#include "runtime/spec/spec_drafter.h"
 
 #include <algorithm>
 #include <cerrno>

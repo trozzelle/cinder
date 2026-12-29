@@ -13,6 +13,35 @@ import sys
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
+def matches_pathspecs(rel_path: str, pathspecs: list[str]) -> bool:
+    """Filter repo-relative paths against git-style directory prefixes and :(exclude) specs."""
+    if not pathspecs:
+        return True
+    includes: list[str] = []
+    excludes: list[str] = []
+    for raw in pathspecs:
+        spec = raw.strip()
+        if not spec:
+            continue
+        if spec.startswith(":(exclude)"):
+            excludes.append(spec[len(":(exclude)") :].strip("/"))
+        elif spec.startswith(":!"):
+            excludes.append(spec[len(":!") :].strip("/"))
+        else:
+            includes.append(spec.strip("/"))
+
+    def _matches(prefix: str) -> bool:
+        if not prefix or prefix == ".":
+            return True
+        return rel_path == prefix or rel_path.startswith(prefix + "/")
+
+    if any(_matches(ex) for ex in excludes):
+        return False
+    if includes and not any(_matches(inc) for inc in includes):
+        return False
+    return True
+
+
 def parse_changed_ranges(
     diff_text: str, extensions: frozenset[str]
 ) -> dict[str, list[tuple[int, int]]]:
@@ -93,6 +122,8 @@ def main() -> int:
         e.strip().lstrip(".").lower() for e in args.extensions.split(",") if e.strip()
     )
 
+    # Run git diff -M over the full tree so renames out of removed directories
+    # (e.g. engine/ -> src/) are still paired before pathspec filtering.
     diff_cmd = [
         "git",
         "-c",
@@ -102,8 +133,6 @@ def main() -> int:
         "--no-color",
         "-M",
         args.base,
-        "--",
-        *args.pathspecs,
     ]
     diff_res = subprocess.run(
         diff_cmd, cwd=repo_root, capture_output=True, text=True, check=False
@@ -112,7 +141,11 @@ def main() -> int:
         print(diff_res.stderr, file=sys.stderr)
         return diff_res.returncode
 
-    file_ranges = parse_changed_ranges(diff_res.stdout, exts)
+    file_ranges = {
+        path: ranges
+        for path, ranges in parse_changed_ranges(diff_res.stdout, exts).items()
+        if matches_pathspecs(path, args.pathspecs)
+    }
     mismatches = 0
     changed_files: list[str] = []
 

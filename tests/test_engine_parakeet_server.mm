@@ -21,7 +21,7 @@
 #include "base/json.h"
 #include "fit/model_fit.h"
 #include "core/parakeet_config.h"
-#include "server.h"
+#include "server/server.h"
 
 #include <arpa/inet.h>
 #include <cerrno>

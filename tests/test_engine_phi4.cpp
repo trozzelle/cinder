@@ -16,7 +16,7 @@
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
 #include "core/rope_math.h"
-#include "scheduler.h"
+#include "runtime/scheduler/scheduler.h"
 #include "text/tokenizer.h"
 #include "text/tool_call.h"
 

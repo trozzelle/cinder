@@ -403,7 +403,7 @@ def check_no_thread_local_reply(
 ) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"\bthread_local\b.*(?:cors|reply_origin|CorsReplyPolicy|g_scope_reply)", re.I)
-    for rel in ("engine/server.cpp", "engine/scope_server.cpp"):
+    for rel in ("src/server/server.cpp", "src/scope/scope_server.cpp"):
         if rel in allowlist:
             continue
         p = root / rel
@@ -416,7 +416,7 @@ def check_no_thread_local_reply(
 
 
 def _is_scope_forwarding_wrapper(rel: str, name: str, body: str) -> bool:
-    if rel not in ("engine/scope_server.cpp", "engine/scope_server.h") or name != "is_loopback_origin":
+    if rel not in ("src/scope/scope_server.cpp", "src/scope/scope_server.h") or name != "is_loopback_origin":
         return False
     compact = " ".join(body.split())
     return bool(
@@ -432,7 +432,7 @@ def check_no_duplicate_http_transport(
 ) -> list[str]:
     errs: list[str] = []
     class_pat = re.compile(r"\b(?:class|struct)\s+IncrementalChunkDecoder\b(?:\s+final)?\s*\{")
-    scan_dirs = [root / "engine", root / "src"]
+    scan_dirs = [root / "src", root / "apps"]
     files: list[pathlib.Path] = []
     for d in scan_dirs:
         if not d.is_dir():
@@ -466,7 +466,7 @@ def _resolve_local_include(
     cand_rel = (cur_file.parent / inc).resolve()
     if cand_rel.is_file():
         return cand_rel
-    for base in (root / "engine", root / "src", root):
+    for base in (root / "src", root / "apps", root):
         cand = (base / inc).resolve()
         if cand.is_file():
             return cand
@@ -539,7 +539,7 @@ def check_option_schema_dups(
     gpu_cast_pat = re.compile(r"\bstatic_cast\s*<\s*(?:cinder::)?(?:Fit)?GpuChoice\s*>")
 
     files: list[pathlib.Path] = []
-    for d in (root / "engine", root / "src", root / "tests"):
+    for d in (root / "src", root / "apps", root / "tests"):
         if not d.is_dir():
             continue
         for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
@@ -574,7 +574,7 @@ def check_option_schema_dups(
 def check_no_duplicate_placement_solver(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"\bresolve_(?:split_layer|prefill_accel_split_layer|hip_experts)\b")
-    for rel in ("engine/scheduler.h", "engine/scheduler.cpp"):
+    for rel in ("src/runtime/scheduler/scheduler.h", "src/runtime/scheduler/scheduler.cpp"):
         p = root / rel
         if not p.is_file():
             continue
@@ -614,7 +614,7 @@ def check_no_duplicate_auto_isq_ladder(root: pathlib.Path) -> list[str]:
         re.MULTILINE,
     )
     files: list[pathlib.Path] = []
-    for d in (root / "engine", root / "src"):
+    for d in (root / "src", root / "apps"):
         if not d.is_dir():
             continue
         for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
@@ -901,7 +901,7 @@ def check_centralized_bound_engine_options(
                     f"src/fit/cli_options.h:{ln}: ad-hoc bound option branch '{flag}' must live in src/core/engine_options.cpp"
                 )
 
-    for rel in ("engine/main.cpp", "engine/serve_main.cpp"):
+    for rel in ("apps/cinder-infer/main.cpp", "apps/cinder-serve/serve_main.cpp"):
         p = root / rel
         if p.is_file():
             src = p.read_text(encoding="utf-8")
@@ -944,15 +944,15 @@ def check_centralized_bound_engine_options(
             )
 
     files: list[pathlib.Path] = []
-    for d in (root / "engine", root / "src/cli"):
+    for d in (root / "src", root / "apps"):
         if not d.is_dir():
             continue
         for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
             files.extend(d.rglob(ext))
 
     strict_thresholds = {
-        "engine/serve_main.cpp": 0,
-        "engine/main.cpp": 1,
+        "apps/cinder-serve/serve_main.cpp": 0,
+        "apps/cinder-infer/main.cpp": 1,
         "src/cli/cinder_device_pool.cpp": 1,
     }
     for p in sorted(set(files)):
@@ -1040,8 +1040,8 @@ def run_self_tests() -> None:
         "src/core/engine_options.h": '#pragma once\n#include "core/kv_types.h"\n',
         "src/core/engine_options.cpp": real_rows_sample,
         "src/fit/model_fit.h": "#pragma once\nusing FitExecMode = ExecMode;\n",
-        "engine/server.cpp": '#include "base/http_transport.h"\nvoid ok() {}\n',
-        "engine/scope_server.cpp": (
+        "src/server/server.cpp": '#include "base/http_transport.h"\nvoid ok() {}\n',
+        "src/scope/scope_server.cpp": (
             '#include "base/http_transport.h"\n'
             "namespace cinder::scope {\n"
             "bool is_loopback_origin(std::string_view origin) { return cinder::http::is_loopback_origin(origin); }\n"
@@ -1054,9 +1054,9 @@ def run_self_tests() -> None:
             "  return parse_bound_engine_flag(argv[i], i, argc, argv, opts, handled, err, &st);\n"
             "}\n"
         ),
-        "engine/main.cpp": "void print_usage() { (void)format_engine_options_usage(); }\n",
-        "engine/serve_main.cpp": "void print_usage() { (void)format_engine_options_usage(); }\n",
-        "engine/scheduler.cpp": "void ok() {}\n",
+        "apps/cinder-infer/main.cpp": "void print_usage() { (void)format_engine_options_usage(); }\n",
+        "apps/cinder-serve/serve_main.cpp": "void print_usage() { (void)format_engine_options_usage(); }\n",
+        "src/runtime/scheduler/scheduler.cpp": "void ok() {}\n",
         "src/cli/cinder_router.cpp": '#include "http_transport.h"\nvoid ok() {}\n',
         "src/cli/cinder_device_pool.cpp": (
             "void parse_extra_args_via_schema() { std::string e; (void)parse_bound_engine_args_with_arity(args, opts, &st, e, false); }\n"
@@ -1110,21 +1110,21 @@ def run_self_tests() -> None:
     assert check_all(base) == []
     assert check_all(
         with_file(
-            "engine/scope_server.cpp",
+            "src/scope/scope_server.cpp",
             '#include "http_transport.h"\nnamespace cinder::scope {\nbool is_loopback_origin(std::string_view origin) { return http::is_loopback_origin(origin); }\n}\n',
         )
     ) == []
     assert check_all(
         with_file(
-            "engine/scope_server.h",
+            "src/scope/scope_server.h",
             '#pragma once\n#include "http_transport.h"\nnamespace cinder::scope {\ninline bool is_loopback_origin(std::string_view origin) { return http::is_loopback_origin(origin); }\n}\n',
         )
     ) == []
 
     # 1. thread_local CORS/reply globals rejected.
-    errs = check_all(with_file("engine/server.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
+    errs = check_all(with_file("src/server/server.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
     assert len(errs) == 1 and "thread_local" in errs[0], errs
-    errs = check_all(with_file("engine/scope_server.cpp", "thread_local std::string g_scope_reply_origin;\n"))
+    errs = check_all(with_file("src/scope/scope_server.cpp", "thread_local std::string g_scope_reply_origin;\n"))
     assert len(errs) == 1 and "thread_local" in errs[0], errs
 
     # 2. Duplicate HTTP/auth/CORS/chunked definitions rejected.
@@ -1133,7 +1133,7 @@ def run_self_tests() -> None:
         assert len(errs) == 1 and sym in errs[0], (sym, errs)
     errs = check_all(with_file("src/cli/cinder_router.cpp", "bool is_loopback_origin(std::string_view) { return false; }\n"))
     assert len(errs) == 1 and "is_loopback_origin" in errs[0], errs
-    errs = check_all(with_file("engine/scope_server.cpp", "bool is_loopback_origin(std::string_view) { return false; }\n"))
+    errs = check_all(with_file("src/scope/scope_server.cpp", "bool is_loopback_origin(std::string_view) { return false; }\n"))
     assert len(errs) == 1 and "is_loopback_origin" in errs[0], errs
     errs = check_all(with_file("src/cli/cinder_router.cpp", "class IncrementalChunkDecoder {\n};\n"))
     assert len(errs) == 1 and "IncrementalChunkDecoder" in errs[0], errs
@@ -1172,7 +1172,7 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "static_cast<GpuChoice>" in errs[0], errs
     errs = check_all(
         with_file(
-            "engine/scheduler.cpp",
+            "src/runtime/scheduler/scheduler.cpp",
             "uint32_t resolve_split_layer() { return 1; }\n"
             "uint32_t resolve_prefill_accel_split_layer() { return 1; }\n"
             "uint32_t resolve_hip_experts() { return 1; }\n",
@@ -1279,7 +1279,7 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "try_parse_engine_flag()" in errs[0], errs
     errs = check_all(
         with_file(
-            "engine/main.cpp",
+            "apps/cinder-infer/main.cpp",
             'void print_usage() { const char *s = "format_engine_options_usage()"; (void)s; legacy_format_engine_options_usage(); }\n',
         )
     )
@@ -1294,24 +1294,24 @@ def run_self_tests() -> None:
     assert len(errs) == 2 and "build_child_serve_args()" in errs[0] and "parse_extra_args_via_schema()" in errs[1], errs
     errs = check_all(with_file("src/fit/cli_options.h", '#pragma once\n#include "scheduler.h"\nint f() { return parse_bound_engine_flag(); }\n'))
     assert any("scheduler.h" in e for e in errs), errs
-    errs = check_all(with_file("engine/main.cpp", "void other() { (void)format_engine_options_usage(); }\nvoid print_usage() {}\n"))
+    errs = check_all(with_file("apps/cinder-infer/main.cpp", "void other() { (void)format_engine_options_usage(); }\nvoid print_usage() {}\n"))
     assert len(errs) == 1 and "print_usage()" in errs[0], errs
-    errs = check_all(with_file("engine/serve_main.cpp", "void other() { (void)format_engine_options_usage(); }\nvoid print_usage() {}\n"))
+    errs = check_all(with_file("apps/cinder-serve/serve_main.cpp", "void other() { (void)format_engine_options_usage(); }\nvoid print_usage() {}\n"))
     assert len(errs) == 1 and "print_usage()" in errs[0], errs
     errs = check_all(with_file("src/cli/cinder_device_pool.cpp", "void other() { append_bound_engine_argv(); parse_bound_engine_flag(); }\nvoid parse_extra_args_via_schema() {}\nvoid build_child_serve_args() {}\n"))
     assert len(errs) == 2 and "build_child_serve_args()" in errs[0] and "parse_extra_args_via_schema()" in errs[1], errs
     # Tightened branch thresholds (serve_main.cpp=0, main.cpp=1, other=6).
     errs = check_all(
         with_file(
-            "engine/serve_main.cpp",
-            base["engine/serve_main.cpp"] + 'void f(const std::string &a) { if (a == "--model") {} }\n',
+            "apps/cinder-serve/serve_main.cpp",
+            base["apps/cinder-serve/serve_main.cpp"] + 'void f(const std::string &a) { if (a == "--model") {} }\n',
         )
     )
     assert len(errs) == 1 and "exceeds limit (0)" in errs[0], errs
     errs = check_all(
         with_file(
-            "engine/main.cpp",
-            base["engine/main.cpp"] + 'void f(const std::string &a) { if (a == "--mode" || a == "--model") {} }\n',
+            "apps/cinder-infer/main.cpp",
+            base["apps/cinder-infer/main.cpp"] + 'void f(const std::string &a) { if (a == "--mode" || a == "--model") {} }\n',
         )
     )
     assert len(errs) == 1 and "exceeds limit (1)" in errs[0], errs

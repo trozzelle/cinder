@@ -12,8 +12,8 @@
 
 #include "base/json.h"
 #include "formats/lora.h"
-#include "scheduler.h"
-#include "server.h"
+#include "runtime/scheduler/scheduler.h"
+#include "server/server.h"
 
 #include <arpa/inet.h>
 #include <cerrno>

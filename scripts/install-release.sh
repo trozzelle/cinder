@@ -254,7 +254,7 @@ check_protected_prefix
 
 # A source checkout is never an install prefix.
 is_source_checkout() {
-  [ -e "$1/.git" ] || [ -L "$1/.git" ] || { [ -e "$1/Makefile" ] && [ -e "$1/engine/server.cpp" ]; }
+  [ -e "$1/.git" ] || [ -L "$1/.git" ] || { [ -e "$1/Makefile" ] && [ -e "$1/engine/server.cpp" ]; } || { [ -e "$1/CMakeLists.txt" ] && [ -e "$1/src/server/server.cpp" ]; }
 }
 is_cinder_prefix() {
   ! is_source_checkout "$1" &&

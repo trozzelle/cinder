@@ -318,6 +318,61 @@ class CheckArchitectureTest(unittest.TestCase):
             )
             self.assertEqual(res_st.returncode, 0, res_st.stderr + res_st.stdout)
 
+    def test_scope_store_zero_gpu_and_subpackage_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_minimal_repo(pathlib.Path(td))
+            (repo / "src" / "scope" / "store").mkdir(parents=True, exist_ok=True)
+            (repo / "src" / "cli").mkdir(parents=True, exist_ok=True)
+            (repo / "src" / "scope" / "store" / "scope_store.h").write_text(
+                '#include "base/json.h"\n', encoding="utf-8"
+            )
+            (repo / "src" / "scope" / "scope_router.h").write_text(
+                '#include "scope/store/scope_store.h"\n', encoding="utf-8"
+            )
+            (repo / "src" / "cli" / "ok_cli.cpp").write_text(
+                '#include "scope/store/scope_store.h"\n', encoding="utf-8"
+            )
+            (repo / "src" / "runtime" / "ok_rt.cpp").write_text(
+                '#include "scope/store/scope_store.h"\n', encoding="utf-8"
+            )
+            ok = run_checker(repo)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            # cli and runtime may NOT include non-store src/scope/*
+            (repo / "src" / "cli" / "bad_cli.cpp").write_text(
+                '#include "scope/scope_router.h"\n', encoding="utf-8"
+            )
+            (repo / "src" / "runtime" / "bad_rt.cpp").write_text(
+                '#include "scope/scope_router.h"\n', encoding="utf-8"
+            )
+            # scope/store may NOT include non-store scope, backend, or GPU headers
+            (repo / "src" / "scope" / "store" / "bad_store.cpp").write_text(
+                '#include "scope/scope_router.h"\n'
+                '#include "backend/common/backend.h"\n'
+                "#include <macrdna/metal.h>\n",
+                encoding="utf-8",
+            )
+            bad = run_checker(repo)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(
+                "bad_cli.cpp: layer violation (cli cannot include scope", bad.stderr
+            )
+            self.assertIn(
+                "bad_rt.cpp: layer violation (runtime cannot include scope", bad.stderr
+            )
+            self.assertIn(
+                "bad_store.cpp: layer violation (scope/store cannot include non-store scope",
+                bad.stderr,
+            )
+            self.assertIn(
+                "bad_store.cpp: layer violation (scope/store cannot include backend",
+                bad.stderr,
+            )
+            self.assertIn(
+                "bad_store.cpp: zero-GPU violation includes 'macrdna/metal.h'",
+                bad.stderr,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
