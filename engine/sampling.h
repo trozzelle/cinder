@@ -12,7 +12,7 @@
 #ifndef CINDER_ENGINE_SAMPLING_H
 #define CINDER_ENGINE_SAMPLING_H
 
-#include "scheduler.h"
+#include "engine_config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -145,6 +145,20 @@ void apply_sampling_penalties_and_bias(float *logits, uint32_t vocab_size,
                                        const SamplingPenalties &p,
                                        const std::unordered_map<int32_t, uint32_t> &gen_counts,
                                        const std::vector<int32_t> *recent_tokens = nullptr);
+
+/*
+ * Log-probability of one sampled token. It is the log-softmax of the very logits row the token was
+ * sampled from: after frequency/presence penalties, logit_bias and the grammar mask, before temperature,
+ * top-k and top-p, so grammar-forbidden tokens (-inf) are never counted. `logprob` is -inf only when the
+ * sampled token's own logit is -inf. `top` lists the most likely tokens sorted by descending probability
+ * (lower token id first on ties) and never contains a -inf entry.
+ */
+struct TokenLogprob {
+	int32_t token_id = -1;
+	float   logprob  = 0.0f;
+	float   entropy  = 0.0f; /* Shannon entropy H = -sum(p * ln(p)) in nats over finite logits */
+	std::vector<std::pair<int32_t, float>> top; /* sorted desc, size <= top_logprobs */
+};
 
 /*
  * Exact log-softmax (max-subtracted, accumulated in double) of chosen_id and of the top_k most likely

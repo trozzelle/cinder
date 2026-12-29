@@ -6,6 +6,7 @@
  * Pure host math over a logits row; nothing here knows about a backend or a GPU.
  */
 #include "sampling.h"
+#include "tokenizer.h"
 
 #include <algorithm>
 #include <cerrno>

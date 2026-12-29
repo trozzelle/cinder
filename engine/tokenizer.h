@@ -12,7 +12,7 @@
 #include "jinja.h"
 #include "vision_config.h"
 #include "audio_vlm_config.h"
-#include "vision_preprocess.h"
+#include "vision_types.h"
 
 #include <array>
 #include <atomic>

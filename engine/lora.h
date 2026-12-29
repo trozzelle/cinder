@@ -8,6 +8,7 @@
 #ifndef CINDER_ENGINE_LORA_H
 #define CINDER_ENGINE_LORA_H
 
+#include "lora_types.h"
 #include "model_config.h"
 
 #include <array>
@@ -118,22 +119,6 @@ struct LoraAdapter {
 	const LoraTensor *find_tensor(LoraSlotKey key) const;
 };
 
-/* CLI / router LoRA specification: "[<name>=]<path>[:<scale>]" */
-struct LoraSpec {
-	std::string name;
-	std::string path;
-	float scale = 1.0f;
-	bool default_active = true; /* true for unnamed specs, false for named specs */
-};
-
-/* Parse "[<name>=]<path>[:<scale>]"; validates name charset and finite scale. */
-bool parse_lora_spec(std::string_view s, LoraSpec &out, std::string *err = nullptr);
-
-/* Active runtime adapter binding handed to LoraCapability::set_active_loras(). */
-struct ActiveLoraBinding {
-	uint32_t adapter_id = 0u;
-	float scale = 1.0f;
-};
 
 /*
  * Mapping from a LoRA tensor onto the base projection tensor loaded by a backend.

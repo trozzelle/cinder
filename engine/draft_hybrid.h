@@ -9,19 +9,13 @@
 #ifndef CINDER_ENGINE_DRAFT_HYBRID_H
 #define CINDER_ENGINE_DRAFT_HYBRID_H
 
+#include "spec_config.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace cinder {
-
-struct HybridDraftConfig {
-	bool     enable_prompt_copy   = true;
-	uint32_t min_match_tokens     = 8u;   /* rejects coincidental indentation */
-	uint32_t copy_agree_tokens    = 1u;   /* --draft-hybrid-agree N */
-	uint32_t max_verify_window    = 16u;  /* 16-row verify window */
-	uint32_t max_spec_concurrency = 4u;   /* auto-disable speculation at C >= 4 */
-};
 
 class PromptCopyMatcher {
 public:

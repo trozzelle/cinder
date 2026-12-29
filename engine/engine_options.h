@@ -7,7 +7,7 @@
 #ifndef CINDER_ENGINE_OPTIONS_H
 #define CINDER_ENGINE_OPTIONS_H
 
-#include "kv_block_pool.h"
+#include "kv_types.h"
 
 #include <cctype>
 #include <cerrno>

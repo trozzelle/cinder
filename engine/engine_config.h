@@ -8,14 +8,11 @@
 #define CINDER_ENGINE_CONFIG_H
 
 #include "audio_vlm_config.h"
-#include "calibration.h"
-#include "draft_hybrid.h"
+#include "calibration_types.h"
 #include "engine_options.h"
-#include "head_screen.h"
-#include "lora.h"
-#include "moe_cold_cpu.h"
-#include "quant_isq.h"
-#include "spec_adaptive.h"
+#include "isq_types.h"
+#include "lora_types.h"
+#include "spec_config.h"
 #include "vision_config.h"
 
 #include <algorithm>
