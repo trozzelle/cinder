@@ -72,6 +72,15 @@
       "configurePreset": "fuzz",
       "filter": { "include": { "label": "^fuzz$" } },
       "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage",
+      "filter": { "include": { "label": "^cpu$" } },
+      "environment": {
+        "LLVM_PROFILE_FILE": "${sourceDir}/build/cmake-cov/prof-%p-%m.profraw"
+      },
+      "output": { "outputOnFailure": true }
     }
   ]
 }

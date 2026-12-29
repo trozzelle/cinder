@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 
@@ -46,12 +47,18 @@ def main() -> int:
     src = expand_file(args.entry, root).encode("utf-8") + b"\0"
     rows = [",".join(str(b) for b in src[i : i + 24]) for i in range(0, len(src), 24)]
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(
-        "static const unsigned char kEmbeddedMetalOpsSource[] = {\n"
-        + ",\n".join(rows)
-        + "\n};\n",
-        encoding="utf-8",
-    )
+    tmp = args.output.with_name(f"{args.output.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(
+            "static const unsigned char kEmbeddedMetalOpsSource[] = {\n"
+            + ",\n".join(rows)
+            + "\n};\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, args.output)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
     return 0
 
 

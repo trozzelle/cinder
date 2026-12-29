@@ -17,15 +17,22 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$(dirname "$OUTPUT")"
 
 tmp="${OUTPUT}.tmp"
-trap 'rm -f "$tmp"' EXIT
+stage_tmp=""
+cleanup() {
+  rm -f "$tmp" ${stage_tmp:+"$stage_tmp"}
+}
+trap cleanup EXIT
 
 "$HIPCC" --genco --offload-arch=gfx1201 -O3 -Wall -Wextra -Werror "-I$INC_DIR" "$INPUT" -o "$tmp"
 bash "$SCRIPT_DIR/check-hsaco-scratch.sh" "$tmp"
 mv -f "$tmp" "$OUTPUT"
-trap - EXIT
 
 if [[ -n "$STAGE_COPY" ]]; then
   mkdir -p "$(dirname "$STAGE_COPY")"
-  cp "$OUTPUT" "$STAGE_COPY"
+  stage_tmp="${STAGE_COPY}.tmp.$$"
+  cp "$OUTPUT" "$stage_tmp"
+  mv -f "$stage_tmp" "$STAGE_COPY"
+  stage_tmp=""
 fi
+trap - EXIT
 echo "Built $OUTPUT (R9700 gfx1201 HIP kernels)"

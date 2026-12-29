@@ -27,6 +27,7 @@ function(_cinder_stage_exe target)
   if(CINDER_STAGE_RELEASE_ARTIFACTS)
     add_custom_command(TARGET "${target}" POST_BUILD
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_SOURCE_DIR}/build"
+      COMMAND "${CMAKE_COMMAND}" -E rm -f "${CMAKE_SOURCE_DIR}/build/${target}"
       COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:${target}>" "${CMAKE_SOURCE_DIR}/build/${target}"
     )
   endif()
@@ -58,6 +59,7 @@ endif()
 add_library(cinder_scope_base STATIC
   engine/scope_lens.cpp engine/scope_store.cpp engine/scope_steer.cpp
 )
+# engine/scope_lens.cpp includes backend.h -> <macrdna/metal.h> (header-only here; CLI does not link libmacrdna_metal)
 target_include_directories(cinder_scope_base PRIVATE "${MACRDNA_INC_DIR}")
 target_link_libraries(cinder_scope_base PUBLIC cinder_store sqlite3)
 if(APPLE)
@@ -173,6 +175,7 @@ _cinder_stage_exe(cinder)
 add_executable(cinder-infer engine/main.cpp)
 target_link_libraries(cinder-infer PRIVATE cinder_full cinder_scope_base)
 if(APPLE)
+  add_dependencies(cinder-infer cinder_metallib cinder_metal4_metallib)
   target_link_options(cinder-infer PRIVATE "-Wl,-rpath,@executable_path/../../lib" "-Wl,-headerpad_max_install_names")
 endif()
 _cinder_stage_exe(cinder-infer)
@@ -180,6 +183,7 @@ _cinder_stage_exe(cinder-infer)
 add_executable(cinder-serve engine/serve_main.cpp)
 target_link_libraries(cinder-serve PRIVATE cinder_server)
 if(APPLE)
+  add_dependencies(cinder-serve cinder_metallib cinder_metal4_metallib)
   target_link_options(cinder-serve PRIVATE "-Wl,-rpath,@executable_path/../../lib" "-Wl,-headerpad_max_install_names")
 endif()
 _cinder_stage_exe(cinder-serve)

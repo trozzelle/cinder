@@ -100,47 +100,56 @@ add_custom_command(
 add_custom_target(cinder_metal_embed DEPENDS "${CINDER_METAL_EMBED_FILE}")
 
 if(APPLE)
-  set(_metal3_stage "")
-  set(_metal4_stage "")
-  if(CINDER_STAGE_RELEASE_ARTIFACTS)
-    set(_metal3_stage "${CMAKE_SOURCE_DIR}/build/engine/metal_ops.metallib")
-    set(_metal4_stage "${CMAKE_SOURCE_DIR}/build/engine/metal4_ops.metallib")
-  endif()
-
   set(_metal3_out "${CINDER_KERNEL_OUT_DIR}/metal_ops.metallib")
+  set(_metal3_stamp "${_metal3_out}.stamp")
+  set(_metal3_cmd
+    bash "${CMAKE_SOURCE_DIR}/scripts/compile-metallib.sh"
+    metal3.1 "${CINDER_MACOS_MIN_VERSION}" "${CINDER_KERNELS_DIR}"
+    "${CINDER_KERNELS_DIR}/metal_ops.metal" "${_metal3_out}" "${_metal3_stamp}"
+  )
+  if(CINDER_STAGE_KERNELS OR CINDER_STAGE_RELEASE_ARTIFACTS)
+    list(APPEND _metal3_cmd "${CMAKE_SOURCE_DIR}/build/engine/metal_ops.metallib")
+  endif()
   add_custom_command(
-    OUTPUT "${_metal3_out}"
-    COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/compile-metallib.sh"
-            metal3.1 "${CINDER_MACOS_MIN_VERSION}" "${CINDER_KERNELS_DIR}"
-            "${CINDER_KERNELS_DIR}/metal_ops.metal" "${_metal3_out}" ${_metal3_stage}
+    OUTPUT "${_metal3_stamp}"
+    COMMAND ${_metal3_cmd}
     DEPENDS "${CMAKE_SOURCE_DIR}/scripts/compile-metallib.sh" ${CINDER_METAL_KERNEL_SRCS}
     COMMENT "Building Metal 3.1 metallib"
   )
-  add_custom_target(cinder_metallib ALL DEPENDS "${_metal3_out}")
+  add_custom_target(cinder_metallib ALL DEPENDS "${_metal3_stamp}")
 
   set(_metal4_out "${CINDER_KERNEL_OUT_DIR}/metal4_ops.metallib")
+  set(_metal4_stamp "${_metal4_out}.stamp")
+  set(_metal4_cmd
+    bash "${CMAKE_SOURCE_DIR}/scripts/compile-metallib.sh"
+    metal4.0 "${CINDER_MACOS_MIN_VERSION}" "${CINDER_KERNELS_DIR}"
+    "${CINDER_KERNELS_DIR}/metal4_ops.metal" "${_metal4_out}" "${_metal4_stamp}"
+  )
+  if(CINDER_STAGE_KERNELS OR CINDER_STAGE_RELEASE_ARTIFACTS)
+    list(APPEND _metal4_cmd "${CMAKE_SOURCE_DIR}/build/engine/metal4_ops.metallib")
+  endif()
   add_custom_command(
-    OUTPUT "${_metal4_out}"
-    COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/compile-metallib.sh"
-            metal4.0 "${CINDER_MACOS_MIN_VERSION}" "${CINDER_KERNELS_DIR}"
-            "${CINDER_KERNELS_DIR}/metal4_ops.metal" "${_metal4_out}" ${_metal4_stage}
+    OUTPUT "${_metal4_stamp}"
+    COMMAND ${_metal4_cmd}
     DEPENDS "${CMAKE_SOURCE_DIR}/scripts/compile-metallib.sh" ${CINDER_METAL4_KERNEL_SRCS}
     COMMENT "Building Metal 4.0 metallib"
   )
-  add_custom_target(cinder_metal4_metallib ALL DEPENDS "${_metal4_out}")
+  add_custom_target(cinder_metal4_metallib ALL DEPENDS "${_metal4_stamp}")
 endif()
 
 if(MACRDNA_FOUND AND EXISTS "${MACRDNA_HIPCC}")
-  set(_hsaco_stage "")
-  if(CINDER_STAGE_RELEASE_ARTIFACTS)
-    set(_hsaco_stage "${CMAKE_SOURCE_DIR}/build/engine/r9700_ops.hsaco")
-  endif()
   set(_hsaco_out "${CINDER_KERNEL_OUT_DIR}/r9700_ops.hsaco")
+  set(_hsaco_cmd
+    bash "${CMAKE_SOURCE_DIR}/scripts/compile-hsaco.sh"
+    "${MACRDNA_HIPCC}" "${CINDER_KERNELS_DIR}" "${CINDER_KERNELS_DIR}/r9700_ops.hip"
+    "${_hsaco_out}"
+  )
+  if(CINDER_STAGE_KERNELS OR CINDER_STAGE_RELEASE_ARTIFACTS)
+    list(APPEND _hsaco_cmd "${CMAKE_SOURCE_DIR}/build/engine/r9700_ops.hsaco")
+  endif()
   add_custom_command(
     OUTPUT "${_hsaco_out}"
-    COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/compile-hsaco.sh"
-            "${MACRDNA_HIPCC}" "${CINDER_KERNELS_DIR}" "${CINDER_KERNELS_DIR}/r9700_ops.hip"
-            "${_hsaco_out}" ${_hsaco_stage}
+    COMMAND ${_hsaco_cmd}
     DEPENDS "${CMAKE_SOURCE_DIR}/scripts/compile-hsaco.sh"
             "${CMAKE_SOURCE_DIR}/scripts/check-hsaco-scratch.sh"
             ${CINDER_HIP_KERNEL_SRCS}
@@ -160,20 +169,32 @@ if(MACNV_FOUND AND EXISTS "${MACNV_NVCC}")
     if(NOT _cuda_archs)
       set(_cuda_archs "sm_86")
     endif()
-    string(REPLACE " " ";" _cuda_arch_list "${_cuda_archs}")
   else()
-    set(_cuda_arch_list ${CINDER_CUDA_ARCH})
+    set(_cuda_archs "${CINDER_CUDA_ARCH}")
   endif()
+  string(STRIP "${_cuda_archs}" _cuda_archs)
+  string(REGEX REPLACE "[ \t\r\n;]+" ";" _cuda_arch_list "${_cuda_archs}")
 
   set(_cubin_outs "")
   foreach(_arch ${_cuda_arch_list})
+    if(NOT _arch)
+      continue()
+    endif()
     string(REPLACE "_" "" _arch_compact "${_arch}")
     set(_cubin_out "${CINDER_KERNEL_OUT_DIR}/cuda_${_arch_compact}_ops.cubin")
+    set(_cubin_stage_cmds "")
+    if(CINDER_STAGE_KERNELS OR CINDER_STAGE_RELEASE_ARTIFACTS)
+      set(_cubin_stage_cmds
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_SOURCE_DIR}/build/engine"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_cubin_out}" "${CMAKE_SOURCE_DIR}/build/engine/cuda_${_arch_compact}_ops.cubin"
+      )
+    endif()
     add_custom_command(
       OUTPUT "${_cubin_out}"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${CINDER_KERNEL_OUT_DIR}"
       COMMAND "${MACNV_NVCC}" -x cu -cubin -std=c++17 "-arch=${_arch}" -O3 --fmad=true
               -Xcompiler -Wall "-I${CINDER_KERNELS_DIR}" "${CINDER_KERNELS_DIR}/r9700_ops.hip" -o "${_cubin_out}"
+      ${_cubin_stage_cmds}
       DEPENDS ${CINDER_HIP_KERNEL_SRCS} "${CINDER_KERNELS_DIR}/cuda_wmma.cuh"
       COMMENT "Building NVIDIA ${_arch} CUDA cubin"
     )

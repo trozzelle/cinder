@@ -17,6 +17,9 @@ function(cinder_add_test)
   if(ARG_DEPENDS_TARGETS)
     add_dependencies("${ARG_NAME}" ${ARG_DEPENDS_TARGETS})
   endif()
+  if(APPLE AND "metal" IN_LIST ARG_LABELS)
+    add_dependencies("${ARG_NAME}" cinder_metallib cinder_metal4_metallib)
+  endif()
 
   if(ARG_SHARDS)
     foreach(_spec ${ARG_SHARDS})
@@ -50,7 +53,7 @@ function(cinder_probe_libfuzzer out_var)
   try_compile(_has_fuzzer
     "${CMAKE_BINARY_DIR}/_libfuzzer_probe_build"
     SOURCES "${_probe_src}"
-    COMPILE_DEFINITIONS "-fsanitize=fuzzer,address,undefined"
+    COMPILE_DEFINITIONS "-fsanitize=fuzzer-no-link,address,undefined"
     LINK_OPTIONS "-fsanitize=fuzzer,address,undefined"
   )
   set(CINDER_HAS_LIBFUZZER "${_has_fuzzer}" CACHE BOOL "Compiler supports libFuzzer")
@@ -67,10 +70,18 @@ function(cinder_add_fuzz_target)
     "${CMAKE_SOURCE_DIR}/tests"
   )
   target_link_libraries("${ARG_NAME}" PRIVATE cinder_common_cxx Threads::Threads)
-  if(_has_libfuzzer)
-    target_compile_options("${ARG_NAME}" PRIVATE -O1 -gline-tables-only -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+  if(NOT APPLE)
+    target_compile_definitions("${ARG_NAME}" PRIVATE _GNU_SOURCE)
+  endif()
+  if(_has_fuzzer)
+    target_compile_options("${ARG_NAME}" PRIVATE -O1 -gline-tables-only -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
     target_link_options("${ARG_NAME}" PRIVATE -fsanitize=fuzzer,address,undefined)
-    add_test(NAME "${ARG_NAME}" COMMAND "${ARG_NAME}" -max_total_time=10 -print_final_stats=1)
+    add_test(
+      NAME "${ARG_NAME}"
+      COMMAND "${ARG_NAME}" "-max_total_time=${CINDER_FUZZ_SECONDS}"
+              "-artifact_prefix=${CMAKE_CURRENT_BINARY_DIR}/${ARG_NAME}-"
+              -print_final_stats=1
+    )
   else()
     target_compile_definitions("${ARG_NAME}" PRIVATE CINDER_FUZZ_STANDALONE=1)
     target_compile_options("${ARG_NAME}" PRIVATE -O1 -gline-tables-only -fsanitize=address,undefined -fno-omit-frame-pointer)

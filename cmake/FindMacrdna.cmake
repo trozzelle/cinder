@@ -1,5 +1,5 @@
 # Discover external macrdna SDK following AGENTS.md precedence:
-# MACRDNA_HOME -> pkg-config -> macrdna sdk prefix -> standard prefixes.
+# explicit -DMACRDNA_PREFIX -> MACRDNA_HOME -> pkg-config -> macrdna sdk prefix -> standard prefixes.
 
 function(_cinder_is_valid_macrdna_prefix prefix out_var)
   if(prefix AND EXISTS "${prefix}/include/macrdna/metal.h" AND EXISTS "${prefix}/lib/libmacrdna_metal.dylib")
@@ -11,7 +11,19 @@ endfunction()
 
 set(_macrdna_prefix "")
 
-if(DEFINED ENV{MACRDNA_HOME} AND NOT "$ENV{MACRDNA_HOME}" STREQUAL "")
+if(DEFINED MACRDNA_PREFIX AND NOT "${MACRDNA_PREFIX}" STREQUAL "")
+  string(REGEX REPLACE "/+$" "" _cand "${MACRDNA_PREFIX}")
+  _cinder_is_valid_macrdna_prefix("${_cand}" _ok)
+  if(_ok)
+    set(_macrdna_prefix "${_cand}")
+  elseif(Macrdna_FIND_REQUIRED)
+    message(FATAL_ERROR
+      "Explicit MACRDNA_PREFIX='${MACRDNA_PREFIX}' is invalid "
+      "(expected include/macrdna/metal.h and lib/libmacrdna_metal.dylib).")
+  endif()
+endif()
+
+if(NOT _macrdna_prefix AND DEFINED ENV{MACRDNA_HOME} AND NOT "$ENV{MACRDNA_HOME}" STREQUAL "")
   string(REGEX REPLACE "/+$" "" _cand "$ENV{MACRDNA_HOME}")
   _cinder_is_valid_macrdna_prefix("${_cand}" _ok)
   if(_ok)
@@ -75,7 +87,7 @@ if(NOT _macrdna_prefix)
 endif()
 
 if(_macrdna_prefix)
-  set(MACRDNA_PREFIX "${_macrdna_prefix}" CACHE PATH "macrdna SDK prefix")
+  set(MACRDNA_PREFIX "${_macrdna_prefix}" CACHE PATH "macrdna SDK prefix" FORCE)
   set(MACRDNA_INC_DIR "${MACRDNA_PREFIX}/include")
   set(MACRDNA_LIB_DIR "${MACRDNA_PREFIX}/lib")
   set(MACRDNA_METAL_LIB "${MACRDNA_LIB_DIR}/libmacrdna_metal.dylib")
@@ -93,7 +105,7 @@ else()
   set(MACRDNA_FOUND FALSE)
   if(Macrdna_FIND_REQUIRED)
     message(FATAL_ERROR
-      "macrdna SDK not found (checked MACRDNA_HOME, pkg-config, macrdna sdk prefix, "
+      "macrdna SDK not found (checked MACRDNA_PREFIX, MACRDNA_HOME, pkg-config, macrdna sdk prefix, "
       "~/.local/macrdna, /opt/macrdna, Homebrew). Install via 'brew install trozzelle/tap/macrdna' "
       "or set MACRDNA_HOME=/path/to/macrdna.")
   endif()

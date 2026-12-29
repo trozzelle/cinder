@@ -10,21 +10,17 @@ endif()
 
 # Mock GPU driver shared libraries for offline HIP/CUDA tests
 add_library(test_mock_hip SHARED mock_hip.c)
-set_target_properties(test_mock_hip PROPERTIES PREFIX "" SUFFIX ".dylib")
-target_compile_options(test_mock_hip PRIVATE -Wall -Wextra -Werror)
-if(CINDER_ENABLE_ASAN)
-  target_compile_options(test_mock_hip PRIVATE -O1 -gline-tables-only -fsanitize=address,undefined -fno-omit-frame-pointer)
-  target_link_options(test_mock_hip PRIVATE -fsanitize=address,undefined)
-endif()
+set_target_properties(test_mock_hip PROPERTIES
+  PREFIX "" SUFFIX ".dylib" C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON
+)
+target_link_libraries(test_mock_hip PRIVATE cinder_common_cxx)
 
 add_library(test_mock_hip_nomemset SHARED mock_hip.c)
-set_target_properties(test_mock_hip_nomemset PROPERTIES PREFIX "" SUFFIX ".dylib")
+set_target_properties(test_mock_hip_nomemset PROPERTIES
+  PREFIX "" SUFFIX ".dylib" C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON
+)
 target_compile_definitions(test_mock_hip_nomemset PRIVATE MOCK_HIP_NO_MEMSET=1)
-target_compile_options(test_mock_hip_nomemset PRIVATE -Wall -Wextra -Werror)
-if(CINDER_ENABLE_ASAN)
-  target_compile_options(test_mock_hip_nomemset PRIVATE -O1 -gline-tables-only -fsanitize=address,undefined -fno-omit-frame-pointer)
-  target_link_options(test_mock_hip_nomemset PRIVATE -fsanitize=address,undefined)
-endif()
+target_link_libraries(test_mock_hip_nomemset PRIVATE cinder_common_cxx)
 
 add_library(test_mock_cuda SHARED test_mock_cuda.cpp)
 set_target_properties(test_mock_cuda PROPERTIES PREFIX "" SUFFIX ".dylib")
@@ -164,7 +160,7 @@ cinder_add_test(NAME test_device_pool SRCS test_device_pool.cpp LIBS cinder_cli 
 cinder_add_test(NAME test_engine_options_roundtrip SRCS test_engine_options_roundtrip.cpp LIBS cinder_cli LABELS cpu)
 cinder_add_test(NAME test_ollama_store SRCS test_ollama_store.cpp LIBS cinder_cli LABELS cpu)
 cinder_add_test(NAME test_cinder_router SRCS test_cinder_router.cpp LIBS cinder_cli LABELS cpu)
-cinder_add_test(NAME test_cinder_scope_cli SRCS test_cinder_scope_cli.cpp LIBS cinder_scope_base cinder_cli LABELS cpu)
+cinder_add_test(NAME test_cinder_scope_cli SRCS test_cinder_scope_cli.cpp LIBS cinder_cli LABELS cpu)
 cinder_add_test(NAME test_model_memory_geometry SRCS test_model_memory_geometry.cpp LIBS cinder_cpu LABELS cpu)
 cinder_add_test(NAME test_model_fit SRCS test_model_fit.cpp LIBS cinder_cli LABELS cpu)
 cinder_add_test(NAME test_safetensors_hf SRCS test_safetensors_hf.cpp LIBS cinder_store LABELS cpu)
@@ -223,3 +219,22 @@ add_test(
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 set_tests_properties(test_model_session_bootstrap_metal PROPERTIES LABELS "metal")
+
+# Kernel exactness / performance gate binary (mirrors build/test_engine_kernel_gate)
+cinder_add_test(
+  NAME test_engine_kernel_gate
+  SRCS test_engine_kernel_gate.mm
+  LIBS cinder_full
+  LABELS kernel_gate
+  DEPENDS_TARGETS cinder_metallib cinder_metal4_metallib
+)
+
+# Fast architecture and seam guard checks (mirrors Makefile check-*-seams / check-architecture)
+add_test(NAME check_format_seams COMMAND bash scripts/check-format-seams.sh --self-test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME check_runtime_seams COMMAND bash scripts/check-runtime-seams.sh --self-test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME check_serving_seams COMMAND bash scripts/check-serving-seams.sh --self-test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME check_architecture COMMAND "${Python3_EXECUTABLE}" tools/check_architecture.py --self-test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(
+  check_format_seams check_runtime_seams check_serving_seams check_architecture
+  PROPERTIES LABELS "guard"
+)
