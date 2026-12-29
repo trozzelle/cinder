@@ -123,7 +123,6 @@ int encoder_apply_classifier_head(const EncoderHeadWeights &hw, const ModelConfi
                                   const std::vector<float> &pooled, bool raw_score,
                                   float &out_score, std::string *err = nullptr);
 
-
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_ENCODER_MODEL_H */

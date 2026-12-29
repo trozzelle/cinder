@@ -96,7 +96,6 @@ struct LoadedLoraInfo {
 	bool draining = false;
 };
 
-
 struct GenerateRequest {
 	std::vector<int32_t> prompt_ids;
 	uint32_t             max_tokens            = 64u;

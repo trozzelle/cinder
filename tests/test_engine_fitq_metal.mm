@@ -268,9 +268,8 @@ HostFitqMatrix make_host_matrix(FitqKind kind,
 	HostFitqMatrix m;
 	const bool has_si = (rot_in > 1u);
 	const bool has_so = (rot_out > 1u);
-	const uint32_t flags = fitq_pack_flags(kind, code, ulog2(rot_in), ulog2(rot_out),
-					       has_si, has_so, false);
-
+	const uint32_t flags =
+		fitq_pack_flags(kind, code, ulog2(rot_in), ulog2(rot_out), has_si, has_so, false);
 	m.p1.resize(static_cast<size_t>(R) * 2u);
 	for (uint32_t r = 0u; r < R; r++) {
 		uint16_t h = f32_to_f16_bits(scale_base * (0.75f + 0.03f * (r % 13u)));
@@ -280,14 +279,12 @@ HostFitqMatrix make_host_matrix(FitqKind kind,
 		fill_random_signs(m.si, K, rng);
 	if (has_so)
 		fill_random_signs(m.so, R, rng);
-
 	WeightBundle &wb = m.tv.bundle;
 	wb.format       = WeightFormat::Fitq;
 	wb.ggml_type    = GgmlType::Unknown;
 	wb.n_planes     = fitq_expected_n_planes(flags);
 	wb.format_flags = flags;
 	wb.materialized = true;
-
 	if (kind == FitqKind::Packed) {
 		const FitqCodeSpec *sp = fitq_code_spec(code);
 		const uint32_t strip_b = (K / 16u) * sp->W * 4u;
@@ -1851,8 +1848,11 @@ void test_e2e_ple_fitq_metal()
 		{
 			for (const auto &kv : views) fn(kv.first, kv.second);
 		}
-		int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg; return 0; }
-		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
+		int parse_model_config(ModelConfig &out, std::string *) const override
+		{
+			out = cfg;
+			return 0;
+		}
 		int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
 				       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
 		{

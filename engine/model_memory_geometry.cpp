@@ -177,9 +177,8 @@ LayerStateBreakdown estimate_layer_state_breakdown(const ModelConfig &cfg, uint3
 					1ull;
 				const uint64_t ring_blocks =
 					(ctx_len > 0u)
-						? std::min<uint64_t>(
-							  need,
-							  kv_blocks_for_tokens(ctx_len))
+						? std::min<uint64_t>(need,
+				                                     kv_blocks_for_tokens(ctx_len))
 						: need;
 				out.swa_ring_bytes_per_slot += visits * ring_blocks *
 				                               static_cast<uint64_t>(kKvBlockSize) *
@@ -290,8 +289,7 @@ uint64_t fit_physical_kv_token_rows(uint32_t ctx_len, uint32_t slots, uint32_t k
 {
 	const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
 	if (kv_pool_tokens > 0u) {
-		return static_cast<uint64_t>(
-			       kv_default_pool_blocks(1u, 0u, kv_pool_tokens)) *
+		return static_cast<uint64_t>(kv_default_pool_blocks(1u, 0u, kv_pool_tokens)) *
 		       static_cast<uint64_t>(kKvBlockSize);
 	}
 	if (ctx_len == 0u)

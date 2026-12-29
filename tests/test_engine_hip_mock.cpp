@@ -187,7 +187,6 @@ void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u,
 		push_pod(static_cast<uint32_t>(GgufValType::Uint32));
 		push_pod(v);
 	};
-
 	const uint32_t n_layers = 2;
 
 	struct TSpec {
@@ -230,7 +229,6 @@ void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u,
 	push_pod(static_cast<uint32_t>(3u));
 	push_pod(static_cast<uint64_t>(tensors.size()));
 	push_pod(static_cast<uint64_t>(7u));
-
 	add_kv_str("general.architecture", "qwen3");
 	add_kv_u32("qwen3.block_count", n_layers);
 	add_kv_u32("qwen3.embedding_length", d);
@@ -9487,7 +9485,8 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 		{
 			return base_.parse_model_config(out, err);
 		}
-		int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
+		int resolve_tokenizer_source(TokenizerSource &tok,
+		                             std::string *err = nullptr) const override
 		{
 			return base_.resolve_tokenizer_source(tok, err);
 		}
@@ -9740,7 +9739,8 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 			{
 				return base_.parse_model_config(out, err);
 			}
-			int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
+			int resolve_tokenizer_source(TokenizerSource &tok,
+			                             std::string *err = nullptr) const override
 			{
 				return base_.resolve_tokenizer_source(tok, err);
 			}
@@ -9955,7 +9955,8 @@ void test_hip_fitq_moe_chunk_cap(const std::string &mock_lib_path,
 		{
 			return base_.parse_model_config(out, err);
 		}
-		int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
+		int resolve_tokenizer_source(TokenizerSource &tok,
+		                             std::string *err = nullptr) const override
 		{
 			return base_.resolve_tokenizer_source(tok, err);
 		}
@@ -21165,7 +21166,6 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(get_state()->active_allocs == 0);
 	}
 
-
 	/* 13. Direct HipQuantRegistry vtable/dispatch + native 3-plane MLX Affine HipBackend tests */
 	test_hip_quant_registry();
 	test_hip_mlx_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
@@ -21354,7 +21354,8 @@ void run_tests(const std::string &mock_lib_path)
 			{
 				return base_.parse_model_config(out, err);
 			}
-			int resolve_tokenizer_source(TokenizerSource &tok, std::string *err = nullptr) const override
+			int resolve_tokenizer_source(TokenizerSource &tok,
+			                             std::string *err = nullptr) const override
 			{
 				return base_.resolve_tokenizer_source(tok, err);
 			}
@@ -21671,7 +21672,6 @@ void run_tests(const std::string &mock_lib_path)
 		}
 		CHECK_EQ(s->active_allocs, 0);
 	}
-
 
 	/* 20. HeadScreen 2-stage exact LM head pruning & compact top-k handoff */
 	test_hip_head_screen(mock_lib_path, elf_hsaco.path, get_state, reset_state);

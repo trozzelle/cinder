@@ -1644,10 +1644,6 @@ void test_gemma_model_fit_and_tool_call()
 		{
 			return -ENOTSUP;
 		}
-		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
-		{
-			return -ENOTSUP;
-		}
 		const TensorView *find_tensor(const std::string &) const override
 		{
 			return nullptr;

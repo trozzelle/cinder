@@ -128,7 +128,6 @@ struct CalibrationMatchResult {
 	std::string reason;
 };
 
-
 /* Raw inputs collected by a model-targeted probe (`cinder-infer --calibrate-probe --model ...`). */
 struct CalibrationChunkSample {
 	uint32_t chunk_size = 0u;

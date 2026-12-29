@@ -190,7 +190,8 @@ public:
 	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn)
 		const override;
 	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override;
-	int resolve_tokenizer_source(TokenizerSource &out, std::string *err = nullptr) const override;
+	int resolve_tokenizer_source(TokenizerSource &out,
+	                             std::string *err = nullptr) const override;
 	bool has_vision_weights() const override
 	{
 		return has_vision_;

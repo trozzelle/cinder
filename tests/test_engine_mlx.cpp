@@ -93,7 +93,6 @@ void write_safetensors_file(const fs::path &path, const std::vector<SfTensor> &t
 	std::string hstr = json_stringify(hdr);
 	while ((hstr.size() % 8u) != 0u)
 		hstr.push_back(' ');
-
 	std::ofstream f(path, std::ios::binary);
 	uint64_t hlen = hstr.size();
 	f.write(reinterpret_cast<const char *>(&hlen), 8);
@@ -152,8 +151,7 @@ void add_mlx_quant_tensor(std::vector<SfTensor> &list,
 		rows *= logical_shape[i];
 	const uint64_t w_cols   = (in_dim >> 5) * bits;
 	const uint64_t n_groups = in_dim / group_size;
-	const uint64_t w_per_g  = (group_size >> 5) * bits;
-
+	const uint64_t w_per_g = (group_size >> 5) * bits;
 	std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
 	std::vector<uint32_t> w_u32(static_cast<size_t>(rows * w_cols), 0u);
 	std::vector<float> scales_f(static_cast<size_t>(rows * n_groups), 0.0f);
@@ -950,8 +948,10 @@ public:
 		for (const auto &kv : tensors)
 			fn(kv.first, kv.second.tv);
 	}
-	int parse_model_config(ModelConfig &, std::string *) const override { return -ENOTSUP; }
-	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
+	int parse_model_config(ModelConfig &, std::string *) const override
+	{
+		return -ENOTSUP;
+	}
 	int materialize_tensor(const TensorView &tv,
 			       std::vector<uint8_t> &,
 			       const uint8_t **out_ptr,

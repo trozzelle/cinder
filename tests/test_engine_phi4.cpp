@@ -863,10 +863,6 @@ void test_phi4_model_fit_and_dual_gpu_integration()
 		{
 			return -ENOTSUP;
 		}
-		int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
-		{
-			return -ENOTSUP;
-		}
 		const TensorView *find_tensor(const std::string &) const override
 		{
 			return nullptr;

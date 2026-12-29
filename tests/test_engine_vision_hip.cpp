@@ -131,10 +131,6 @@ public:
 		out = vis_cfg;
 		return 0;
 	}
-	int resolve_tokenizer_source(TokenizerSource & /*tok*/, std::string * /*err*/) const override
-	{
-		return -ENOTSUP;
-	}
 	int materialize_tensor(const TensorView &tv,
 			       std::vector<uint8_t> & /*scratch*/,
 			       const uint8_t **out_ptr,

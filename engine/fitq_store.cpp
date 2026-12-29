@@ -1412,7 +1412,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 		}
 		const ParsedRecord &pr = flatten ? pr_flat : rkv.second;
 
-
 		if (pr.kind == "packed") {
 			static const std::set<std::string_view> kPackedKeys = {
 				"kind", "role", "shape", "parts", "layer",
@@ -2192,7 +2191,8 @@ int FitqStore::resolve_tokenizer_source(TokenizerSource &out, std::string *err) 
 			return -EINVAL;
 		}
 	}
-	out = TokenizerSource{TokenizerSource::Kind::HfDir, nullptr, dir_path_}; return 0;
+	out = TokenizerSource{TokenizerSource::Kind::HfDir, nullptr, dir_path_};
+	return 0;
 }
 
 int FitqStore::materialize_exact_recipe(const TensorRecipe &rec,

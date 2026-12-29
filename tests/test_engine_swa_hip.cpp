@@ -110,10 +110,6 @@ public:
 		out = cfg_;
 		return 0;
 	}
-	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override
-	{
-		return -ENOTSUP;
-	}
 	const TensorView *find_tensor(const std::string &name) const override
 	{
 		auto it = views_.find(name);

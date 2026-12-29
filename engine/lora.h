@@ -119,7 +119,6 @@ struct LoraAdapter {
 	const LoraTensor *find_tensor(LoraSlotKey key) const;
 };
 
-
 /*
  * Mapping from a LoRA tensor onto the base projection tensor loaded by a backend.
  * When a base model uses fused attn_qkv (Phi-3/4, ModernBERT), fused ffn_gate_up, or

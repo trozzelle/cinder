@@ -49,7 +49,6 @@ struct SpecHoldCostCurve {
 	uint32_t optimal_draft_k(double alpha, uint32_t max_k, uint32_t min_k = 0u) const;
 };
 
-
 class AdaptiveDraftController {
 public:
 	explicit AdaptiveDraftController(const AdaptiveDraftConfig &cfg = {});

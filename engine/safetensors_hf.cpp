@@ -179,7 +179,6 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 	uint8_t *base = static_cast<uint8_t *>(p);
 	shards_.push_back(ShardMapping{fd, base, fsize});
 	total_file_size_ += fsize;
-
 	uint64_t header_len = 0;
 	std::memcpy(&header_len, base, sizeof(header_len));
 	if (header_len == 0u || header_len > kMaxSafetensorsHeaderBytes ||
@@ -455,7 +454,8 @@ int SafetensorsHfArchive::resolve_tokenizer_source(TokenizerSource &out, std::st
 		set_err(err, "SafetensorsHfArchive is not open");
 		return -EINVAL;
 	}
-	out = TokenizerSource{TokenizerSource::Kind::HfDir, nullptr, dir_path_}; return 0;
+	out = TokenizerSource{TokenizerSource::Kind::HfDir, nullptr, dir_path_};
+	return 0;
 }
 
 int sf_apply_f32_transform(const SafetensorsHfArchive &archive, const SafetensorsTensorEntry &entry,

@@ -155,8 +155,8 @@ void apply_sampling_penalties_and_bias(float *logits, uint32_t vocab_size,
  */
 struct TokenLogprob {
 	int32_t token_id = -1;
-	float   logprob  = 0.0f;
-	float   entropy  = 0.0f; /* Shannon entropy H = -sum(p * ln(p)) in nats over finite logits */
+	float logprob = 0.0f;
+	float entropy = 0.0f; /* Shannon entropy H = -sum(p * ln(p)) in nats over finite logits */
 	std::vector<std::pair<int32_t, float>> top; /* sorted desc, size <= top_logprobs */
 };
 

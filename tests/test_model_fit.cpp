@@ -121,8 +121,10 @@ public:
 		for (const auto &kv : tensors_)
 			fn(kv.first, kv.second);
 	}
-	int parse_model_config(ModelConfig &, std::string *) const override { return -ENOTSUP; }
-	int resolve_tokenizer_source(TokenizerSource &, std::string *) const override { return -ENOTSUP; }
+	int parse_model_config(ModelConfig &, std::string *) const override
+	{
+		return -ENOTSUP;
+	}
 	int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **, size_t *,
 			       std::string *) const override
 	{
@@ -279,7 +281,6 @@ FitPlan plan_for(const FitRequest &req, const ModelFootprint &fp)
 void test_policy_parse()
 {
 	static_assert(std::is_same_v<FitExecMode, ExecMode>);
-
 	AutoPolicy p = AutoPolicy::MetalOnly;
 	assert(parse_auto_policy("hip-first", p) && p == AutoPolicy::HipFirst);
 	assert(parse_auto_policy("egpu-first", p) && p == AutoPolicy::HipFirst);
@@ -293,7 +294,6 @@ void test_policy_parse()
 	assert(std::string(auto_policy_name(AutoPolicy::UnifiedFirst)) == "unified-first");
 	assert(std::string(auto_policy_name(AutoPolicy::MetalOnly)) == "metal-only");
 	assert(std::string(auto_policy_name(AutoPolicy::PrefillFirst)) == "prefill-first");
-
 	ExecMode m = ExecMode::SingleCpu;
 	assert(parse_exec_mode("single-cuda", m) && m == ExecMode::SingleCuda);
 	assert(std::string(exec_mode_name(ExecMode::SingleCuda)) == "single-cuda");

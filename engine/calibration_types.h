@@ -13,7 +13,8 @@
 #include <cstdint>
 #include <string>
 
-namespace cinder {
+namespace cinder
+{
 
 inline constexpr uint32_t kCalHoldCostsLen = 16u;
 

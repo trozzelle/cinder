@@ -64,7 +64,6 @@ int hf_parse_qwen3_tts_sidecars(const std::string &dir_path, Qwen3TtsConfig &out
 int hf_parse_orpheus_sidecars(const std::string &dir_path, ModelConfig &out_cfg,
                               std::string *err = nullptr);
 
-
 /*
  * Reconcile post-load ModelConfig fields (tied embeddings, QK-norm, attention
  * output gate, MTP presence, and Qwen4 PLE layers/head_dim) against the set of

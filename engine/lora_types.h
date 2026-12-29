@@ -11,14 +11,15 @@
 #include <string>
 #include <string_view>
 
-namespace cinder {
+namespace cinder
+{
 
 /* CLI / router LoRA specification: "[<name>=]<path>[:<scale>]" */
 struct LoraSpec {
 	std::string name;
 	std::string path;
-	float       scale          = 1.0f;
-	bool        default_active = true; /* true for unnamed specs, false for named specs */
+	float scale = 1.0f;
+	bool default_active = true; /* true for unnamed specs, false for named specs */
 };
 
 /* Parse "[<name>=]<path>[:<scale>]"; validates name charset and finite scale. */
@@ -27,7 +28,7 @@ bool parse_lora_spec(std::string_view s, LoraSpec &out, std::string *err = nullp
 /* Active runtime adapter binding handed to LoraCapability::set_active_loras(). */
 struct ActiveLoraBinding {
 	uint32_t adapter_id = 0u;
-	float    scale      = 1.0f;
+	float scale = 1.0f;
 };
 
 } /* namespace cinder */

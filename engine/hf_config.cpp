@@ -5054,7 +5054,6 @@ int hf_parse_vision_config(const std::string &dir_path,
 	return 0;
 }
 
-
 void hf_reconcile_gptoss_moe_layout(
 	const std::function<const TensorView *(const std::string &)> &find_tensor, ModelConfig &cfg)
 {
